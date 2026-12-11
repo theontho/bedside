@@ -708,10 +708,36 @@ impl SummaryAcc<'_> {
     }
 }
 
+/// What `bedside summary` reports, before it is formatted.
+struct Summary {
+    label: String,
+    /// the range: `start` is aligned down to a bucket boundary
+    start: i64,
+    end: i64,
+    step: u32,
+    tier: String,
+    /// % of the range's `cpu` samples recorded (0 without `cpu`)
+    coverage: f64,
+    stats: Vec<Stats>,
+    energy: EnergyStats,
+    /// totals of AGENT_SERIES over the range (None: the host records none)
+    agents: Option<[f64; 6]>,
+    /// mean by local hour of day of the HOURLY series the host has
+    hours: Vec<(&'static str, [Option<f64>; 24])>,
+    price: Option<f64>,
+    currency: String,
+}
+
 pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: bool) -> io::Result<()> {
     let mut src = Source::open(cfg, host)?;
     let now = sys::now();
     let start_raw = parse_since(since, "7d")?;
+    let s = compute_summary(&mut src, &cfg.thresholds, start_raw, now)?;
+    write_out(&if as_json { summary_json(&s, &cfg.thresholds) } else { summary_text(&s) })
+}
+
+/// Statistics of every series from `start_raw` to `now`.
+fn compute_summary(src: &mut Source, thresholds: &[Threshold], start_raw: i64, now: i64) -> io::Result<Summary> {
     let step = pick_step(src.interval, now - start_raw, MAX_BUCKETS);
     let start = start_raw - start_raw.rem_euclid(step as i64);
     let wanted_names: Vec<String> = src.names.iter().filter(|n| wanted(n)).cloned().collect();
@@ -741,7 +767,7 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
     let accs: Vec<SeriesAccum> = wanted_names
         .iter()
         .map(|n| {
-            let mut a = SeriesAccum::new(n.clone(), &cfg.thresholds);
+            let mut a = SeriesAccum::new(n.clone(), thresholds);
             a.vals.reserve(est_nb);
             a
         })
@@ -769,13 +795,13 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
     let sliced = if !src.is_remote() {
         // Keep the reusable QueryResult L3-resident (~4-10 MB) and skip RFrame/Bucket conversion.
         let max_slice = (327_680 / query_names.len().max(1)).clamp(256, 4096);
-        tier = query_local_sliced(&src, &query_names, start, now, step, max_slice, |res| {
+        tier = query_local_sliced(src, &query_names, start, now, step, max_slice, |res| {
             acc.feed(&res.series, res.start, res.step, res.nb);
             Ok(())
         })?;
         true
     } else {
-        query_time_sliced(&mut src, &query_names, start, now, step, |f| {
+        query_time_sliced(src, &query_names, start, now, step, |f| {
             acc.feed(&f.series, f.start, f.step, f.nb as usize);
             tier = f.tier;
             Ok(())
@@ -803,11 +829,11 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
         // Rare fallback: remote daemon query spanning across a retention boundary.
         let mut stats = Vec::with_capacity(wanted_count);
         let mut coverage = 0.0;
-        let mut hours: Vec<(&str, [Option<f64>; 24])> = Vec::new();
+        let mut hours: Vec<(&'static str, [Option<f64>; 24])> = Vec::new();
         let mut nb_fb = 0u32;
         let mut energy_series: Vec<Option<RSeries>> = (0..energy_inputs.len()).map(|_| None).collect();
         let mut seen = 0usize;
-        query_batched(&mut src, &query_names, start, now, step, |f| {
+        query_batched(src, &query_names, start, now, step, |f| {
             tier = f.tier;
             nb_fb = f.nb;
             let f_start = f.start;
@@ -821,7 +847,7 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
                         let per_bucket = step as f64 / interval.max(1) as f64;
                         coverage = 100.0 * n / (per_bucket * nb_fb as f64);
                     }
-                    if let Some(st) = compute_stats(&s, &cfg.thresholds) {
+                    if let Some(st) = compute_stats(&s, thresholds) {
                         stats.push(st);
                     }
                     if let Some(k) = HOURLY.iter().position(|h| *h == s.name)
@@ -843,99 +869,116 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
         let es = compute_energy_from(&ef, &all_names, params, interval, step);
         (stats, coverage, hours, es)
     };
-    let ag = has_agents.then_some(acc.ag_totals);
-    let price = src.num("price_per_kwh");
-    let cur = src.get("currency").unwrap_or("$").to_string();
+    Ok(Summary {
+        label: src.label.clone(),
+        start,
+        end: now,
+        step,
+        tier,
+        coverage,
+        stats,
+        energy: es,
+        agents: has_agents.then_some(acc.ag_totals),
+        hours,
+        price: src.num("price_per_kwh"),
+        currency: src.get("currency").unwrap_or("$").to_string(),
+    })
+}
+
+/// `summary --json`: `thresholds` are the [thresholds] entries in effect.
+fn summary_json(s: &Summary, thresholds: &[Threshold]) -> String {
+    let Summary { label, start, end, step, tier, coverage, stats, energy: es, agents: ag, hours, price, currency: cur } = s;
+    let price = *price;
     let mut o = String::new();
-    if as_json {
-        let _ = write!(
-            o,
-            "{{\"host\":{},\"start\":{start},\"end\":{now},\"step\":{step},\"tier\":{},\"coverage_pct\":",
-            json::quote(&src.label),
-            json::quote(&tier)
-        );
-        json_num(&mut o, Some(coverage));
-        o.push_str(",\"series\":[");
-        for (i, s) in stats.iter().enumerate() {
-            if i > 0 {
-                o.push(',');
-            }
-            let _ = write!(o, "{{\"name\":{},\"unit\":{}", json::quote(&s.name), json::quote(s.unit));
-            for (k, v) in [("avg", s.avg), ("p5", s.p5), ("p50", s.p50), ("p95", s.p95), ("max", s.max)] {
-                let _ = write!(o, ",\"{k}\":");
-                json_num(&mut o, Some(v));
-            }
-            o.push_str(",\"threshold\":");
-            json_num(&mut o, s.thr);
-            o.push_str(",\"above_pct\":");
-            json_num(&mut o, s.above);
-            o.push('}');
+    let _ = write!(o, "{{\"host\":{},\"start\":{start},\"end\":{end},\"step\":{step},\"tier\":{},\"coverage_pct\":", json::quote(label), json::quote(tier));
+    json_num(&mut o, Some(*coverage));
+    o.push_str(",\"series\":[");
+    for (i, s) in stats.iter().enumerate() {
+        if i > 0 {
+            o.push(',');
         }
-        o.push_str("],\"energy\":{\"kwh\":");
-        json_num(&mut o, Some(es.kwh));
-        o.push_str(",\"avg_w\":");
-        json_num(&mut o, Some(es.avg_w));
-        o.push_str(",\"covered_s\":");
-        json_num(&mut o, Some(es.covered_s));
-        o.push_str(",\"cost\":");
-        json_num(&mut o, price.map(|p| es.kwh * p));
-        let _ = write!(o, ",\"currency\":{},\"idle_w\":", json::quote(&cur));
-        json_num(&mut o, es.idle_w);
-        o.push_str(",\"idle_kwh_year\":");
-        json_num(&mut o, es.idle_w.map(|w| w * 8.766));
-        o.push_str(",\"idle_cost_year\":");
-        json_num(&mut o, es.idle_w.zip(price).map(|(w, p)| w * 8.766 * p));
-        let _ = write!(o, ",\"method\":{}}}", json::quote(es.method.map_or("none", |m| m.tag())));
-        // coding-agent tokens from the per-minute series (null: none recorded)
-        o.push_str(",\"agents\":");
-        match &ag {
-            Some(a) => {
-                let _ = write!(
-                    o,
-                    "{{\"tokens\":{:.0},\"in\":{:.0},\"out\":{:.0},\"cache_r\":{:.0},\"cache_w\":{:.0},\"reason\":{:.0},\"cost_usd\":",
-                    a[0] + a[1] + a[2] + a[3],
-                    a[0],
-                    a[1],
-                    a[2],
-                    a[3],
-                    a[4]
-                );
-                json_num(&mut o, Some(a[5]));
-                o.push('}');
-            }
-            None => o.push_str("null"),
+        let _ = write!(o, "{{\"name\":{},\"unit\":{}", json::quote(&s.name), json::quote(s.unit));
+        for (k, v) in [("avg", s.avg), ("p5", s.p5), ("p50", s.p50), ("p95", s.p95), ("max", s.max)] {
+            let _ = write!(o, ",\"{k}\":");
+            json_num(&mut o, Some(v));
         }
-        // local hour of day -> mean, 24 entries each (null = no data)
-        o.push_str(",\"by_hour\":{");
-        for (k, (name, hs)) in hours.iter().enumerate() {
-            if k > 0 {
-                o.push(',');
-            }
-            let _ = write!(o, "{}:[", json::quote(name));
-            for (h, v) in hs.iter().enumerate() {
-                if h > 0 {
-                    o.push(',');
-                }
-                json_num(&mut o, *v);
-            }
-            o.push(']');
-        }
-        // the [thresholds] entries in effect (before the built-in defaults)
-        o.push_str("},\"thresholds\":[");
-        for (k, t) in cfg.thresholds.iter().enumerate() {
-            if k > 0 {
-                o.push(',');
-            }
-            let _ = write!(o, "{{\"pattern\":{},\"limit\":", json::quote(&t.pattern));
-            json_num(&mut o, t.limit);
-            o.push('}');
-        }
-        o.push_str("]}\n");
-        return write_out(&o);
+        o.push_str(",\"threshold\":");
+        json_num(&mut o, s.thr);
+        o.push_str(",\"above_pct\":");
+        json_num(&mut o, s.above);
+        o.push('}');
     }
-    let _ = writeln!(o, "{}  ·  {} → {}  ·  coverage {coverage:.1}%  ·  {tier} tier, {step}s buckets\n", src.label, sys::fmt_local(start), sys::fmt_local(now));
+    o.push_str("],\"energy\":{\"kwh\":");
+    json_num(&mut o, Some(es.kwh));
+    o.push_str(",\"avg_w\":");
+    json_num(&mut o, Some(es.avg_w));
+    o.push_str(",\"covered_s\":");
+    json_num(&mut o, Some(es.covered_s));
+    o.push_str(",\"cost\":");
+    json_num(&mut o, price.map(|p| es.kwh * p));
+    let _ = write!(o, ",\"currency\":{},\"idle_w\":", json::quote(cur));
+    json_num(&mut o, es.idle_w);
+    o.push_str(",\"idle_kwh_year\":");
+    json_num(&mut o, es.idle_w.map(|w| w * 8.766));
+    o.push_str(",\"idle_cost_year\":");
+    json_num(&mut o, es.idle_w.zip(price).map(|(w, p)| w * 8.766 * p));
+    let _ = write!(o, ",\"method\":{}}}", json::quote(es.method.map_or("none", |m| m.tag())));
+    // coding-agent tokens from the per-minute series (null: none recorded)
+    o.push_str(",\"agents\":");
+    match &ag {
+        Some(a) => {
+            let _ = write!(
+                o,
+                "{{\"tokens\":{:.0},\"in\":{:.0},\"out\":{:.0},\"cache_r\":{:.0},\"cache_w\":{:.0},\"reason\":{:.0},\"cost_usd\":",
+                a[0] + a[1] + a[2] + a[3],
+                a[0],
+                a[1],
+                a[2],
+                a[3],
+                a[4]
+            );
+            json_num(&mut o, Some(a[5]));
+            o.push('}');
+        }
+        None => o.push_str("null"),
+    }
+    // local hour of day -> mean, 24 entries each (null = no data)
+    o.push_str(",\"by_hour\":{");
+    for (k, (name, hs)) in hours.iter().enumerate() {
+        if k > 0 {
+            o.push(',');
+        }
+        let _ = write!(o, "{}:[", json::quote(name));
+        for (h, v) in hs.iter().enumerate() {
+            if h > 0 {
+                o.push(',');
+            }
+            json_num(&mut o, *v);
+        }
+        o.push(']');
+    }
+    // the [thresholds] entries in effect (before the built-in defaults)
+    o.push_str("},\"thresholds\":[");
+    for (k, t) in thresholds.iter().enumerate() {
+        if k > 0 {
+            o.push(',');
+        }
+        let _ = write!(o, "{{\"pattern\":{},\"limit\":", json::quote(&t.pattern));
+        json_num(&mut o, t.limit);
+        o.push('}');
+    }
+    o.push_str("]}\n");
+    o
+}
+
+/// `summary` as text.
+fn summary_text(s: &Summary) -> String {
+    let Summary { label, start, end, step, tier, coverage, stats, energy: es, agents: ag, hours, price, currency: cur } = s;
+    let price = *price;
+    let mut o = String::new();
+    let _ = writeln!(o, "{}  ·  {} → {}  ·  coverage {coverage:.1}%  ·  {tier} tier, {step}s buckets\n", label, sys::fmt_local(*start), sys::fmt_local(*end));
     let _ = writeln!(o, "{:<18} {:>6} {:>9} {:>9} {:>9} {:>9} {:>9}  time above", "series", "unit", "avg", "p5", "p50", "p95", "max");
-    for s in &stats {
+    for s in stats {
         let above = match (s.above, s.thr) {
             (Some(p), Some(t)) => format!("{p:>5.1}% >{t}"),
             _ => String::new(),
@@ -959,7 +1002,7 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
         }
         None => o.push_str("energy   no power series recorded\n"),
     }
-    if let Some(a) = &ag {
+    if let Some(a) = ag {
         use crate::agents::report::count;
         let _ = writeln!(
             o,
@@ -972,8 +1015,8 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
             a[5]
         );
     }
-    hour_table(&mut o, &hours);
-    write_out(&o)
+    hour_table(&mut o, hours);
+    o
 }
 
 /// `--metrics a,b,g0.*`: names as given, globs expanded in the host's
@@ -1377,6 +1420,46 @@ pub fn export_csv(
     if end <= start_raw {
         return Err(bad_args("--until must be later than --since".into()));
     }
+    let plan = export_plan(&src.names, src.interval, start_raw, end, step_arg, metrics, with_wall)?;
+    let params = src.params();
+    let mut so = io::stdout().lock();
+    let r = export_rows(&mut src, &plan, params, &mut |b| so.write_all(b)).and_then(|_| so.flush());
+    match r {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        r => r,
+    }
+}
+
+/// What `bedside export` writes: the bucket grid and the columns.
+#[derive(Debug, PartialEq)]
+struct ExportPlan {
+    /// the first bucket (aligned down to `step`), and the end of the range
+    start: i64,
+    end: i64,
+    step: u32,
+    nb: usize,
+    /// the exported columns
+    names: Vec<String>,
+    /// the series the wall estimate reads (empty without `--wall`)
+    energy_inputs: Vec<String>,
+    /// `names`, then the energy inputs not among them
+    query_names: Vec<String>,
+    /// a `wall_w` column: `--wall` and the host has power inputs
+    has_wall: bool,
+}
+
+/// The export of `[start_raw, end)` from a host with series `all_names`
+/// sampled every `interval` s: a `--step` (at least the interval, and at
+/// most 200 000 rows) and the columns.
+fn export_plan(
+    all_names: &[String],
+    interval: u32,
+    start_raw: i64,
+    end: i64,
+    step_arg: Option<&str>,
+    metrics: Option<&str>,
+    with_wall: bool,
+) -> io::Result<ExportPlan> {
     let span = end - start_raw;
     let mut step = match step_arg {
         Some(s) => {
@@ -1384,35 +1467,40 @@ pub fn export_csv(
             let v = sys::parse_duration(s).ok_or_else(bad)?;
             u32::try_from(v).map_err(|_| bad())?.max(1)
         }
-        None => pick_step(src.interval, span, 200_000),
+        None => pick_step(interval, span, 200_000),
     };
-    step = step.max(src.interval);
+    step = step.max(interval);
     if span / step as i64 > 200_000 {
-        step = pick_step(src.interval, span, 200_000);
+        step = pick_step(interval, span, 200_000);
     }
     let start = start_raw - start_raw.rem_euclid(step as i64);
     // before the columns are allocated (daemon or not)
     proto::check_query::<&str>(start, end, step, &[]).map_err(io::Error::other)?;
     let names: Vec<String> = match metrics {
         // names, or globs (`g0.*`, `stall.*`) over the series the host has
-        Some(list) => expand_metrics(list, &src.names),
-        None => src.names.iter().filter(|n| wanted(n)).cloned().collect(),
+        Some(list) => expand_metrics(list, all_names),
+        None => all_names.iter().filter(|n| wanted(n)).cloned().collect(),
     };
     let nb = (end - start + step as i64 - 1).div_euclid(step as i64) as usize;
-    let energy_inputs = if with_wall { energy::inputs(&src.names) } else { Vec::new() };
+    let energy_inputs = if with_wall { energy::inputs(all_names) } else { Vec::new() };
     let has_wall = with_wall && !energy_inputs.is_empty();
-    let mut query_names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut query_names = names.clone();
     for inp in &energy_inputs {
-        if !query_names.contains(&inp.as_str()) {
-            query_names.push(inp.as_str());
+        if !query_names.contains(inp) {
+            query_names.push(inp.clone());
         }
     }
+    Ok(ExportPlan { start, end, step, nb, names, energy_inputs, query_names, has_wall })
+}
+
+/// The CSV text of `plan`, handed to `sink` in pieces of about 64 KiB.
+fn export_rows(src: &mut Source, plan: &ExportPlan, params: Params, sink: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+    let ExportPlan { start, end, step, nb, ref names, ref energy_inputs, ref query_names, has_wall } = *plan;
+    let query_names: Vec<&str> = query_names.iter().map(String::as_str).collect();
     let n_export = names.len();
-    let params = src.params();
     let all_names = src.names.clone();
     let wall_plan = has_wall.then(|| energy::WallPlan::new(&all_names, |nm| query_names.iter().position(|&q| q == nm), params));
 
-    let mut so = io::stdout().lock();
     let mut out: Vec<u8> = Vec::with_capacity(128 * 1024);
     let mut cached_min: i64 = i64::MIN;
     let mut min_prefix = Vec::with_capacity(20);
@@ -1446,156 +1534,150 @@ pub fn export_csv(
         push_i64(out, t);
     };
 
-    let mut body = || -> io::Result<()> {
-        out.extend_from_slice(b"time,unix");
-        for n in &names {
-            out.push(b',');
-            out.extend_from_slice(n.as_bytes());
-        }
-        if has_wall {
-            out.extend_from_slice(b",wall_w");
-        }
-        out.push(b'\n');
-
-        // Compact L3-resident 4-byte i32 slab (n_query x slice_nb) + per-row presence
-        // bitmap so the CSV row loop avoids 16-byte Bucket/32-byte Agg cache strides.
-        let mut slab: Vec<i32> = Vec::new();
-        let mut scales: Vec<u32> = vec![1; query_names.len()];
-        let mut has_row: Vec<u8> = Vec::new();
-
-        let emit_slab = |so: &mut io::StdoutLock<'_>,
-                         out: &mut Vec<u8>,
-                         write_ts: &mut dyn FnMut(&mut Vec<u8>, i64),
-                         slab: &[i32],
-                         scales: &[u32],
-                         has_row: &[u8],
-                         slice_start: i64,
-                         slice_step: i64,
-                         snb: usize|
-         -> io::Result<()> {
-            for (i, &present) in has_row.iter().enumerate().take(snb) {
-                if present == 0 {
-                    continue;
-                }
-                out.reserve(n_export * 12 + 64);
-                write_ts(out, slice_start + i as i64 * slice_step);
-                for si in 0..n_export {
-                    out.push(b',');
-                    let v = slab[si * snb + i];
-                    if v != proto::NONE {
-                        push_scaled(out, v, scales[si]);
-                    }
-                }
-                if let Some(plan) = &wall_plan {
-                    out.push(b',');
-                    if let Some(w) = plan.eval(|idx| {
-                        let v = slab[idx * snb + i];
-                        (v != proto::NONE).then(|| v as f64 / scales[idx] as f64)
-                    }) {
-                        let _ = write!(out, "{:.1}", w.w);
-                    }
-                }
-                out.push(b'\n');
-                if out.len() >= 65536 {
-                    so.write_all(out)?;
-                    out.clear();
-                }
-            }
-            Ok(())
-        };
-
-        let sliced = if !src.is_remote() {
-            // 1 chunk (3600 buckets = ~10 MB QueryResult + 1.3 MB i32 slab) stays L3-resident.
-            let max_slice = (327_680 / query_names.len().max(1)).clamp(256, 3600);
-            query_local_sliced(&src, &query_names, start, end, step, max_slice, |res| {
-                let snb = res.nb;
-                if snb == 0 || n_export == 0 {
-                    return Ok(());
-                }
-                fill_slab(&res.series, snb, n_export, &mut slab, &mut scales, &mut has_row);
-                emit_slab(&mut so, &mut out, &mut write_ts, &slab, &scales, &has_row, res.start, res.step as i64, snb)
-            })?;
-            true
-        } else {
-            query_time_sliced(&mut src, &query_names, start, end, step, |f| {
-                let snb = f.nb as usize;
-                if snb == 0 || n_export == 0 {
-                    return Ok(());
-                }
-                fill_slab(&f.series, snb, n_export, &mut slab, &mut scales, &mut has_row);
-                emit_slab(&mut so, &mut out, &mut write_ts, &slab, &scales, &has_row, f.start, f.step as i64, snb)
-            })?
-        };
-
-        if !sliced {
-            // Rare fallback: remote daemon query spanning across a retention boundary.
-            let mut cols: Vec<(u32, Vec<i32>)> = Vec::with_capacity(n_export);
-            let mut wall_series_cols: Vec<Option<(u32, Vec<i32>)>> = (0..energy_inputs.len()).map(|_| None).collect();
-            let mut seen = 0usize;
-            query_batched(&mut src, &query_names, start, end, step, |f| {
-                for s in f.series {
-                    let scale = s.scale.max(1);
-                    let mut col = vec![proto::NONE; nb];
-                    for (dst, bk) in col.iter_mut().zip(&s.b) {
-                        if bk.n > 0 {
-                            *dst = bk.avg;
-                        }
-                    }
-                    if let Some(pos) = energy_inputs.iter().position(|e| e == &s.name) {
-                        if seen < n_export {
-                            wall_series_cols[pos] = Some((scale, col.clone()));
-                        } else {
-                            wall_series_cols[pos] = Some((scale, col));
-                            seen += 1;
-                            continue;
-                        }
-                    }
-                    if seen < n_export {
-                        cols.push((scale, col));
-                    }
-                    seen += 1;
-                }
-            })?;
-            let fb_wall = has_wall.then(|| energy::WallPlan::new(&all_names, |nm| energy_inputs.iter().position(|e| e == nm), params));
-            for i in 0..nb {
-                if cols.iter().all(|(_, c)| c[i] == proto::NONE) {
-                    continue;
-                }
-                let t = start + i as i64 * step as i64;
-                write_ts(&mut out, t);
-                for (scale, c) in &cols {
-                    out.push(b',');
-                    let v = c[i];
-                    if v != proto::NONE {
-                        push_scaled(&mut out, v, *scale);
-                    }
-                }
-                if let Some(plan) = &fb_wall {
-                    out.push(b',');
-                    if let Some(w) = plan.eval(|idx| {
-                        let (sc, v) = wall_series_cols[idx].as_ref()?;
-                        let x = v[i];
-                        (x != proto::NONE).then(|| x as f64 / *sc as f64)
-                    }) {
-                        let _ = write!(out, "{:.1}", w.w);
-                    }
-                }
-                out.push(b'\n');
-                if out.len() >= 65536 {
-                    so.write_all(&out)?;
-                    out.clear();
-                }
-            }
-        }
-        if !out.is_empty() {
-            so.write_all(&out)?;
-        }
-        so.flush()
-    };
-    match body() {
-        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-        r => r,
+    out.extend_from_slice(b"time,unix");
+    for n in names {
+        out.push(b',');
+        out.extend_from_slice(n.as_bytes());
     }
+    if has_wall {
+        out.extend_from_slice(b",wall_w");
+    }
+    out.push(b'\n');
+
+    // Compact L3-resident 4-byte i32 slab (n_query x slice_nb) + per-row presence
+    // bitmap so the CSV row loop avoids 16-byte Bucket/32-byte Agg cache strides.
+    let mut slab: Vec<i32> = Vec::new();
+    let mut scales: Vec<u32> = vec![1; query_names.len()];
+    let mut has_row: Vec<u8> = Vec::new();
+
+    let emit_slab = |so: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+                     out: &mut Vec<u8>,
+                     write_ts: &mut dyn FnMut(&mut Vec<u8>, i64),
+                     slab: &[i32],
+                     scales: &[u32],
+                     has_row: &[u8],
+                     slice_start: i64,
+                     slice_step: i64,
+                     snb: usize|
+     -> io::Result<()> {
+        for (i, &present) in has_row.iter().enumerate().take(snb) {
+            if present == 0 {
+                continue;
+            }
+            out.reserve(n_export * 12 + 64);
+            write_ts(out, slice_start + i as i64 * slice_step);
+            for si in 0..n_export {
+                out.push(b',');
+                let v = slab[si * snb + i];
+                if v != proto::NONE {
+                    push_scaled(out, v, scales[si]);
+                }
+            }
+            if let Some(plan) = &wall_plan {
+                out.push(b',');
+                if let Some(w) = plan.eval(|idx| {
+                    let v = slab[idx * snb + i];
+                    (v != proto::NONE).then(|| v as f64 / scales[idx] as f64)
+                }) {
+                    let _ = write!(out, "{:.1}", w.w);
+                }
+            }
+            out.push(b'\n');
+            if out.len() >= 65536 {
+                so(out)?;
+                out.clear();
+            }
+        }
+        Ok(())
+    };
+
+    let sliced = if !src.is_remote() {
+        // 1 chunk (3600 buckets = ~10 MB QueryResult + 1.3 MB i32 slab) stays L3-resident.
+        let max_slice = (327_680 / query_names.len().max(1)).clamp(256, 3600);
+        query_local_sliced(src, &query_names, start, end, step, max_slice, |res| {
+            let snb = res.nb;
+            if snb == 0 || n_export == 0 {
+                return Ok(());
+            }
+            fill_slab(&res.series, snb, n_export, &mut slab, &mut scales, &mut has_row);
+            emit_slab(sink, &mut out, &mut write_ts, &slab, &scales, &has_row, res.start, res.step as i64, snb)
+        })?;
+        true
+    } else {
+        query_time_sliced(src, &query_names, start, end, step, |f| {
+            let snb = f.nb as usize;
+            if snb == 0 || n_export == 0 {
+                return Ok(());
+            }
+            fill_slab(&f.series, snb, n_export, &mut slab, &mut scales, &mut has_row);
+            emit_slab(sink, &mut out, &mut write_ts, &slab, &scales, &has_row, f.start, f.step as i64, snb)
+        })?
+    };
+
+    if !sliced {
+        // Rare fallback: remote daemon query spanning across a retention boundary.
+        let mut cols: Vec<(u32, Vec<i32>)> = Vec::with_capacity(n_export);
+        let mut wall_series_cols: Vec<Option<(u32, Vec<i32>)>> = (0..energy_inputs.len()).map(|_| None).collect();
+        let mut seen = 0usize;
+        query_batched(src, &query_names, start, end, step, |f| {
+            for s in f.series {
+                let scale = s.scale.max(1);
+                let mut col = vec![proto::NONE; nb];
+                for (dst, bk) in col.iter_mut().zip(&s.b) {
+                    if bk.n > 0 {
+                        *dst = bk.avg;
+                    }
+                }
+                if let Some(pos) = energy_inputs.iter().position(|e| e == &s.name) {
+                    if seen < n_export {
+                        wall_series_cols[pos] = Some((scale, col.clone()));
+                    } else {
+                        wall_series_cols[pos] = Some((scale, col));
+                        seen += 1;
+                        continue;
+                    }
+                }
+                if seen < n_export {
+                    cols.push((scale, col));
+                }
+                seen += 1;
+            }
+        })?;
+        let fb_wall = has_wall.then(|| energy::WallPlan::new(&all_names, |nm| energy_inputs.iter().position(|e| e == nm), params));
+        for i in 0..nb {
+            if cols.iter().all(|(_, c)| c[i] == proto::NONE) {
+                continue;
+            }
+            let t = start + i as i64 * step as i64;
+            write_ts(&mut out, t);
+            for (scale, c) in &cols {
+                out.push(b',');
+                let v = c[i];
+                if v != proto::NONE {
+                    push_scaled(&mut out, v, *scale);
+                }
+            }
+            if let Some(plan) = &fb_wall {
+                out.push(b',');
+                if let Some(w) = plan.eval(|idx| {
+                    let (sc, v) = wall_series_cols[idx].as_ref()?;
+                    let x = v[i];
+                    (x != proto::NONE).then(|| x as f64 / *sc as f64)
+                }) {
+                    let _ = write!(out, "{:.1}", w.w);
+                }
+            }
+            out.push(b'\n');
+            if out.len() >= 65536 {
+                sink(&out)?;
+                out.clear();
+            }
+        }
+    }
+    if !out.is_empty() {
+        sink(&out)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1746,6 +1828,153 @@ mod tests {
                 let want = format!("{}", v as f64 / scale as f64);
                 assert_eq!(got, want, "v={v} scale={scale}");
             }
+        }
+    }
+
+    /// An hour of 1 s samples, sealed into chunk files, read without a
+    /// daemon: `cpu` 20 % for half an hour, then 60 % with its last six
+    /// minutes missing; a 100 W plug; 60 input tokens a minute at $2 an
+    /// hour; a per-core series. Returns the data dir and the hour.
+    fn hour_of_data() -> (crate::store::TmpDir, i64) {
+        use crate::codec::MISSING;
+        use crate::db::Db;
+        let data = crate::store::TmpDir::new("report");
+        let hour = (sys::now() / 3600 - 3) * 3600;
+        let mut reg = crate::series::Registry::new();
+        let mut db = Db::new(&data.0, store::Tiers::default()).unwrap();
+        db.quiet = true;
+        db.recover(&mut reg, hour).unwrap();
+        for (n, scale) in [("cpu", 10), ("c.0", 10), ("p.wall", 1), ("tok.in", 1), ("tok.cost", 100)] {
+            reg.add(n, scale);
+        }
+        // the append past the hour seals it
+        for t in hour..hour + 3600 + 10 {
+            let off = t - hour;
+            let cpu = if off < 1800 {
+                200
+            } else if off < 3240 {
+                600
+            } else {
+                MISSING
+            };
+            db.append(&mut reg, t, &[cpu, 5, 100, 60, 200]).unwrap();
+        }
+        db.close();
+        (data, hour)
+    }
+
+    fn local_cfg(data: &std::path::Path) -> Config {
+        Config { data_dir: data.to_path_buf(), socket: data.join("no-daemon").to_string_lossy().into_owned(), interval: 1, ..Config::default() }
+    }
+
+    #[test]
+    fn summary_computes_stats_energy_agents_and_hours() {
+        let (data, hour) = hour_of_data();
+        let cfg = local_cfg(&data.0);
+        let mut src = Source::open(&cfg, None).unwrap();
+        let thr = [Threshold { pattern: "cpu".into(), limit: Some(50.0) }];
+        let s = compute_summary(&mut src, &thr, hour + 7, hour + 3600).unwrap();
+        // 1 s buckets: the start is not moved
+        assert_eq!((s.start, s.end, s.step, s.tier.as_str()), (hour + 7, hour + 3600, 1, "raw"));
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        // 3593 buckets, 3233 with cpu samples
+        assert!(close(s.coverage, 100.0 * 3233.0 / 3593.0), "{}", s.coverage);
+        let names: Vec<&str> = s.stats.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, ["cpu", "p.wall", "tok.in", "tok.cost"], "per-core series are left out");
+        let cpu = &s.stats[0];
+        assert_eq!(cpu.unit, "%");
+        assert!(close(cpu.avg, (1793.0 * 20.0 + 1440.0 * 60.0) / 3233.0), "{}", cpu.avg);
+        // 1793 buckets at 20 and 1440 at 60: the median is 20
+        assert_eq!((cpu.p5, cpu.p50, cpu.p95, cpu.max), (20.0, 20.0, 60.0, 60.0));
+        assert_eq!(cpu.thr, Some(50.0));
+        assert!(close(cpu.above.unwrap(), 100.0 * 1440.0 / 3233.0));
+        assert_eq!(s.stats[3].avg, 2.0);
+        // the plug: 100 W over 3593 s
+        assert_eq!(s.energy.method, Some(energy::Method::Plug));
+        assert!(close(s.energy.kwh, 100.0 * 3593.0 / 3.6e6) && close(s.energy.covered_s, 3593.0));
+        assert_eq!((s.energy.avg_w, s.energy.idle_w), (100.0, Some(100.0)));
+        // tokens a minute and dollars an hour, summed over the range
+        let ag = s.agents.unwrap();
+        assert!(close(ag[0], 3593.0) && close(ag[5], 2.0 * 3593.0 / 3600.0), "{ag:?}");
+        assert_eq!(&ag[1..5], &[0.0; 4]);
+        // only cpu of the hourly series, averaged by local hour
+        assert_eq!(s.hours.len(), 1);
+        assert_eq!(s.hours[0].0, "cpu");
+        let mut want = [(0.0, 0.0); 24];
+        for t in hour + 7..hour + 3240 {
+            let h = local_hour(t) as usize;
+            want[h].0 += if t - hour < 1800 { 20.0 } else { 60.0 };
+            want[h].1 += 1.0;
+        }
+        for (h, (v, n)) in want.iter().enumerate() {
+            match s.hours[0].1[h] {
+                Some(got) => assert!(n > &0.0 && close(got, v / n), "hour {h}: {got}"),
+                None => assert_eq!(*n, 0.0, "hour {h}"),
+            }
+        }
+        // the computed data is what both outputs show
+        assert_eq!((s.price, s.currency.as_str()), (None, "$"));
+        let j = summary_json(&s, &thr);
+        let v = json::parse(&j).unwrap();
+        assert_eq!(v.get("series").and_then(json::Value::as_arr).map(|a| a.len()), Some(4));
+        assert_eq!(v.get("agents").and_then(|a| a.num_of("in")), Some(3593.0));
+        let t = summary_text(&s);
+        assert!(t.contains("energy   0.10 kWh over 1.0 h  ·  avg 100 W"), "{t}");
+        assert!(t.contains("\nagents   3.6k tokens (in 3.6k · out 0 · cache read 0 · cache write 0)  ·  est. $2.00\n"), "{t}");
+    }
+
+    #[test]
+    fn export_plan_picks_step_start_and_columns() {
+        let names: Vec<String> = ["cpu", "c.0", "p.wall", "g0.pw", "mem.used"].iter().map(|s| s.to_string()).collect();
+        let p = export_plan(&names, 2, 1000, 4600, Some("1m"), None, false).unwrap();
+        assert_eq!((p.start, p.end, p.step, p.nb), (960, 4600, 60, 61));
+        assert_eq!(p.names, ["cpu", "p.wall", "g0.pw", "mem.used"]);
+        assert!(p.energy_inputs.is_empty() && !p.has_wall);
+        assert_eq!(p.query_names, p.names);
+        // a step under the interval is the interval; none: the finest under 200 000 rows
+        assert_eq!(export_plan(&names, 2, 1000, 4600, Some("1s"), None, false).unwrap().step, 2);
+        assert_eq!(export_plan(&names, 1, 0, 86400, None, None, false).unwrap().step, 1);
+        assert_eq!(export_plan(&names, 1, 0, 30 * 86400, None, None, false).unwrap().step, 13);
+        // too many rows for the step asked
+        assert_eq!(export_plan(&names, 1, 0, 30 * 86400, Some("1s"), None, false).unwrap().step, 13);
+        // --wall reads the power inputs, also when they are not exported
+        let p = export_plan(&names, 1, 0, 600, Some("1m"), Some("cpu,g0.*"), true).unwrap();
+        assert_eq!(p.names, ["cpu", "g0.pw"]);
+        assert_eq!(p.energy_inputs, ["p.wall", "g0.pw"]);
+        assert_eq!(p.query_names, ["cpu", "g0.pw", "p.wall"]);
+        assert!(p.has_wall);
+        let no_power: Vec<String> = vec!["cpu".into()];
+        assert!(!export_plan(&no_power, 1, 0, 600, None, None, true).unwrap().has_wall);
+        for bad in ["1x", "-5s", "200000d"] {
+            assert!(export_plan(&names, 1, 0, 600, Some(bad), None, false).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn export_rows_write_minute_averages_and_wall() {
+        let (data, hour) = hour_of_data();
+        let cfg = local_cfg(&data.0);
+        let mut src = Source::open(&cfg, None).unwrap();
+        // the last minutes of cpu data and the minutes without it
+        let plan = export_plan(&src.names, src.interval, hour + 3180 + 30, hour + 3600, Some("1m"), Some("cpu,tok.*,nope"), true).unwrap();
+        assert_eq!((plan.start, plan.nb), (hour + 3180, 7));
+        let mut out = Vec::new();
+        export_rows(&mut src, &plan, Params::default(), &mut |b| {
+            out.extend_from_slice(b);
+            Ok(())
+        })
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "time,unix,cpu,tok.in,tok.cost,nope,wall_w");
+        assert_eq!(lines.len(), 8, "{text}");
+        for (i, l) in lines[1..].iter().enumerate() {
+            let t = hour + 3180 + 60 * i as i64;
+            let (stamp, rest) = l.split_once(',').unwrap();
+            let tm = sys::local_tm(t);
+            assert_eq!(stamp, format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}", tm.year, tm.mon, tm.mday, tm.hour, tm.min, tm.sec));
+            let cpu = if i == 0 { "60" } else { "" };
+            assert_eq!(rest, format!("{t},{cpu},60,2,,100.0"), "row {i}");
         }
     }
 }
