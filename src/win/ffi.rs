@@ -479,16 +479,7 @@ unsafe extern "system" {
     ) -> BOOL;
     pub fn GetFileInformationByHandle(h: HANDLE, info: *mut BY_HANDLE_FILE_INFORMATION) -> BOOL;
     pub fn CreateFileW(name: *const u16, access: u32, share: u32, sa: *mut c_void, disp: u32, flags: u32, tmpl: HANDLE) -> HANDLE;
-    pub fn DeviceIoControl(
-        h: HANDLE,
-        code: u32,
-        inb: *mut c_void,
-        in_n: u32,
-        outb: *mut c_void,
-        out_n: u32,
-        ret: *mut u32,
-        ov: *mut c_void,
-    ) -> BOOL;
+    pub fn DeviceIoControl(h: HANDLE, code: u32, inb: *mut c_void, in_n: u32, outb: *mut c_void, out_n: u32, ret: *mut u32, ov: *mut c_void) -> BOOL;
     pub fn GetStdHandle(which: u32) -> HANDLE;
     pub fn SetStdHandle(which: u32, h: HANDLE) -> BOOL;
     pub fn GetConsoleProcessList(list: *mut u32, n: u32) -> u32;
@@ -640,7 +631,16 @@ pub const SDDL_REVISION_1: u32 = 1;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    pub fn CreateNamedPipeW(name: *const u16, open_mode: u32, pipe_mode: u32, max: u32, out_n: u32, in_n: u32, timeout: u32, sa: *mut SECURITY_ATTRIBUTES) -> HANDLE;
+    pub fn CreateNamedPipeW(
+        name: *const u16,
+        open_mode: u32,
+        pipe_mode: u32,
+        max: u32,
+        out_n: u32,
+        in_n: u32,
+        timeout: u32,
+        sa: *mut SECURITY_ATTRIBUTES,
+    ) -> HANDLE;
     pub fn ConnectNamedPipe(h: HANDLE, ov: *mut OVERLAPPED) -> BOOL;
     pub fn WaitNamedPipeW(name: *const u16, ms: u32) -> BOOL;
     pub fn GetOverlappedResult(h: HANDLE, ov: *mut OVERLAPPED, n: *mut u32, wait: BOOL) -> BOOL;
@@ -653,5 +653,14 @@ unsafe extern "system" {
 #[link(name = "advapi32")]
 unsafe extern "system" {
     pub fn ConvertStringSecurityDescriptorToSecurityDescriptorW(s: *const u16, rev: u32, sd: *mut *mut c_void, len: *mut u32) -> BOOL;
-    pub fn GetSecurityInfo(h: HANDLE, kind: u32, info: u32, owner: *mut *mut c_void, group: *mut *mut c_void, dacl: *mut *mut c_void, sacl: *mut *mut c_void, sd: *mut *mut c_void) -> u32;
+    pub fn GetSecurityInfo(
+        h: HANDLE,
+        kind: u32,
+        info: u32,
+        owner: *mut *mut c_void,
+        group: *mut *mut c_void,
+        dacl: *mut *mut c_void,
+        sacl: *mut *mut c_void,
+        sd: *mut *mut c_void,
+    ) -> u32;
 }

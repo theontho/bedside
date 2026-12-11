@@ -90,14 +90,7 @@ pub fn cpu_split(prev: &CpuTicks, cur: &CpuTicks) -> Option<CpuSplit> {
         return None;
     }
     let k = 100.0 / total;
-    Some(CpuSplit {
-        busy: (total - d[3] - d[4]) * k,
-        usr: d[0] * k,
-        sys: (d[2] + d[5] + d[6]) * k,
-        iow: d[4] * k,
-        nice: d[1] * k,
-        steal: d[7] * k,
-    })
+    Some(CpuSplit { busy: (total - d[3] - d[4]) * k, usr: d[0] * k, sys: (d[2] + d[5] + d[6]) * k, iow: d[4] * k, nice: d[1] * k, steal: d[7] * k })
 }
 
 // ---------------------------------------------------------------- meminfo

@@ -1,0 +1,5 @@
+# `cargo fmt` is the standard; CI runs `cargo fmt --check`. Stable options only.
+# Wide lines match the code's existing style (see docs/DEV-NOTES.md, rustfmt).
+max_width = 160
+use_small_heuristics = "Max"
+short_array_element_width_threshold = 30

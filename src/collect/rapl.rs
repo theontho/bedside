@@ -34,8 +34,7 @@ pub struct Rapl {
 }
 
 const ZONE_E: [&str; 2] = ["/sys/class/powercap/intel-rapl:0/energy_uj", "/sys/class/powercap/intel-rapl:0:0/energy_uj"];
-const ZONE_M: [&str; 2] =
-    ["/sys/class/powercap/intel-rapl:0/max_energy_range_uj", "/sys/class/powercap/intel-rapl:0:0/max_energy_range_uj"];
+const ZONE_M: [&str; 2] = ["/sys/class/powercap/intel-rapl:0/max_energy_range_uj", "/sys/class/powercap/intel-rapl:0:0/max_energy_range_uj"];
 
 fn read_counter(f: &File) -> Option<u64> {
     let mut b = [0u8; 32];
@@ -45,13 +44,7 @@ fn read_counter(f: &File) -> Option<u64> {
 
 impl Helper {
     fn spawn(path: &Path) -> Option<Helper> {
-        let mut child = Command::new(path)
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
+        let mut child = Command::new(path).env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
         let to = child.stdin.take()?;
         let from = child.stdout.take()?;
         Some(Helper { child, to, from, pending: Vec::new() })
@@ -113,15 +106,7 @@ impl Helper {
 impl Rapl {
     /// Not probed yet (mode None, no problem note).
     pub fn new_inactive() -> Rapl {
-        Rapl {
-            mode: Mode::None,
-            problem: "",
-            files: [None, None],
-            max: [0, 0],
-            helper: None,
-            prev: [None, None],
-            prev_ns: 0,
-        }
+        Rapl { mode: Mode::None, problem: "", files: [None, None], max: [0, 0], helper: None, prev: [None, None], prev_ns: 0 }
     }
 
     /// Probe powercap, then the helper.
@@ -259,11 +244,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bedside-rapl-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let script = write_script(
-            &dir,
-            "fake-rapl",
-            "#!/bin/sh\nwhile read -r line; do\n  echo \"2000000 500000 10000000 10000000\"\ndone\n",
-        );
+        let script = write_script(&dir, "fake-rapl", "#!/bin/sh\nwhile read -r line; do\n  echo \"2000000 500000 10000000 10000000\"\ndone\n");
 
         let mut r = Rapl::new_inactive();
         assert!(r.try_helper(&script));

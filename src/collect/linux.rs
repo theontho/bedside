@@ -1,17 +1,17 @@
 //! Linux sampler: /proc and /sys through files kept open and re-read with
 //! pread, NVML through dlopen, RAPL directly or through the bedside-rapl
 //! helper. No process is spawned per sample.
+use super::fs::Fs;
 use super::nvml::{self, Nvml};
 use super::parse::{self, CpuTicks};
 use super::rapl::{Mode, Rapl};
-use super::fs::Fs;
 use super::{Prof, Shared, agent_kind, clean_cpu_name};
-use crate::series::{Registry, Sample};
 use crate::sensors::{self, Hwmon};
+use crate::series::{Registry, Sample};
 use crate::sys;
+use crate::sys::{pread_all, pread_one};
 use std::fs::File;
 use std::io;
-use crate::sys::{pread_all, pread_one};
 use std::path::Path;
 
 pub const MAX_CORES: usize = 256;
@@ -551,8 +551,7 @@ impl Linux {
             } else if name.starts_with("wg") {
                 "vpn"
             } else if exists(&format!("/sys/class/net/{name}/device")) {
-                let wireless =
-                    exists(&format!("/sys/class/net/{name}/wireless")) || exists(&format!("/sys/class/net/{name}/phy80211"));
+                let wireless = exists(&format!("/sys/class/net/{name}/wireless")) || exists(&format!("/sys/class/net/{name}/phy80211"));
                 if wireless { "wifi" } else { "ether" }
             } else {
                 continue;
@@ -588,9 +587,7 @@ impl Linux {
             match name.as_str() {
                 // ARM SoCs: the thermal zone's hwmon (Raspberry Pi
                 // "cpu_thermal", Rockchip "soc_thermal", ...)
-                "k10temp" | "zenpower" | "cpu_thermal" | "cpu-thermal" | "soc_thermal" | "soc-thermal" | "cpu0_thermal" => {
-                    self.add_temp(reg, "cpu", &input)
-                }
+                "k10temp" | "zenpower" | "cpu_thermal" | "cpu-thermal" | "soc_thermal" | "soc-thermal" | "cpu0_thermal" => self.add_temp(reg, "cpu", &input),
                 "rpi_volt" if self.uv.is_none() => {
                     if let Some(f) = open(format!("{base}/in0_lcrit_alarm")) {
                         self.uv = Some((f, reg.add("pi.uv", 1)));
@@ -864,8 +861,7 @@ impl Linux {
                 s.set_f(id.sys, 1, sp.sys);
                 s.set_f(id.iow, 1, sp.iow);
                 s.set_f(id.nice, 1, sp.nice);
-                let busy_ticks: f64 =
-                    (0..8).filter(|&k| k != 3 && k != 4).map(|k| st.total[k].saturating_sub(p[k]) as f64).sum();
+                let busy_ticks: f64 = (0..8).filter(|&k| k != 3 && k != 4).map(|k| st.total[k].saturating_sub(p[k]) as f64).sum();
                 self.shared.busy_us = busy_ticks * (1e6 / USER_HZ);
             }
             if st.ncores == self.ncores {
