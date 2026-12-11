@@ -216,9 +216,12 @@ impl Nvml {
     }
 
     /// Read device i. `slow` also reads the rarely changing, expensive fields
-    /// (fan: ~0.5 ms CPU; limit, pstate). The energy counter is never read
-    /// per sample (~4 ms of CPU per call on recent drivers).
-    pub fn read(&self, i: usize, slow: bool) -> Stats {
+    /// (fan: ~0.5 ms CPU; limit, pstate, encoder and decoder use); `mem` the
+    /// memory use, which costs ~80 us of CPU and ten opens of the caller's
+    /// cgroup directories per call (driver 580), against ~5 us for the other
+    /// queries. The energy counter is never read per sample (~4 ms of CPU
+    /// per call on recent drivers).
+    pub fn read(&self, i: usize, slow: bool, mem: bool) -> Stats {
         let h = self.devs[i];
         let mut s = Stats::default();
         let f = &self.f;
@@ -233,7 +236,7 @@ impl Nvml {
                     s.mem_util = Some(u.memory);
                 }
             }
-            if let Some(g) = f.mem {
+            if mem && let Some(g) = f.mem {
                 let mut m = Memory::default();
                 if g(h, &mut m) == 0 {
                     s.mem_used = Some(m.used);
@@ -270,18 +273,20 @@ impl Nvml {
                     s.reasons = Some(r);
                 }
             }
-            let mut period: c_uint = 0;
-            if let Some(g) = f.enc
-                && g(h, &mut x, &mut period) == 0
-            {
-                s.enc = Some(x);
-            }
-            if let Some(g) = f.dec
-                && g(h, &mut x, &mut period) == 0
-            {
-                s.dec = Some(x);
-            }
             if slow {
+                // encoder / decoder use: averages over the driver's own
+                // sampling period, rarely nonzero; every 10 s
+                let mut period: c_uint = 0;
+                if let Some(g) = f.enc
+                    && g(h, &mut x, &mut period) == 0
+                {
+                    s.enc = Some(x);
+                }
+                if let Some(g) = f.dec
+                    && g(h, &mut x, &mut period) == 0
+                {
+                    s.dec = Some(x);
+                }
                 if let Some(g) = f.fan
                     && g(h, &mut x) == 0
                 {
