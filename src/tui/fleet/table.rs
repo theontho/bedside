@@ -83,8 +83,10 @@ pub struct AgPeriod {
 // ------------------------------------------------------------- periods
 
 /// The local midnight that starts the last `days` calendar days, today
-/// included (as the agents' periods count them). Counted from local noon,
-/// so a 23- or 25-hour day does not land on the wrong day.
+/// included (as the agents' periods count them). The day is found from
+/// local noon stepped back whole days (a 23- or 25-hour day does not land
+/// on the wrong day), and its start from its date (subtracting the clock
+/// time is an hour off on a DST change day).
 pub fn period_start(days: u16, now: i64) -> i64 {
     let since_midnight = |t: i64| {
         let tm = sys::local_tm(t);
@@ -92,7 +94,8 @@ pub fn period_start(days: u16, now: i64) -> i64 {
     };
     let noon = now - since_midnight(now) + 12 * 3600;
     let t = noon - (days.max(1) as i64 - 1) * 86400;
-    t - since_midnight(t)
+    let tm = sys::local_tm(t);
+    sys::parse_time(&format!("{:04}-{:02}-{:02}", tm.year, tm.mon, tm.mday), now).unwrap_or(t - since_midnight(t))
 }
 
 /// The agents' name of the period: "today", "7d", ...
@@ -589,7 +592,7 @@ fn host_cell(cx: &Ctx, s: &mut Screen, y: usize, cw: usize, h: &FHost) {
 
 /// The table: a heading, one line per host, the footer.
 pub(super) fn draw_table(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str, mut hits: Option<&mut Hits>, order: &[usize]) {
-    let (w, hh) = (s.w, s.h);
+    let (w, hh) = (s.w, view_h(s));
     if w < 8 || hh == 0 {
         return;
     }
@@ -702,6 +705,12 @@ pub(super) fn draw_table(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str, 
     }
 }
 
+/// Rows for the table or the period view: on a phone-sized screen the
+/// touch dock takes the last 3 (`State::draw_view` draws it over the view).
+pub(super) fn view_h(s: &Screen) -> usize {
+    if s.w < btop::BARE_BELOW && s.w >= 16 && s.h >= 16 { s.h - 3 } else { s.h }
+}
+
 fn pct(v: Option<f64>) -> SBuf<24> {
     v.map_or(sf!(24, "-"), |p| sf!(24, "{p:.0}%"))
 }
@@ -746,6 +755,9 @@ pub(super) struct PRow {
     pub ses: Option<f64>,
     pub jobs: Option<f64>,
     pub job_kwh: Option<f64>,
+    /// the daemon left some job labels out (`groups_more`): jobs and job
+    /// kWh are at least these
+    pub jobs_partial: bool,
     pub hours: Option<f64>,
 }
 
@@ -764,9 +776,10 @@ fn prow(h: &FHost, start: i64, pname: &str) -> PRow {
     }
     // totals by label from the same start (within a few minutes: the
     // daemon caches them)
-    if let Some((_, jobs, wh)) = h.jobs_feed.group_totals().filter(|g| (g.0 - start).abs() < 600) {
-        r.jobs = Some(jobs);
-        r.job_kwh = Some(wh / 1000.0);
+    if let Some(g) = h.jobs_feed.group_totals().filter(|g| (g.from - start).abs() < 600) {
+        r.jobs = Some(g.jobs);
+        r.job_kwh = Some(g.wh / 1000.0);
+        r.jobs_partial = g.partial;
     }
     r
 }
@@ -779,6 +792,11 @@ fn refresh_agents(f: &mut Fleet) {
             h.ag_periods = if h.agents.raw.is_empty() { Vec::new() } else { ag_periods(&h.agents.raw) };
         }
     }
+}
+
+/// "≥" before job totals the daemon left labels out of.
+fn at_least(r: &PRow) -> &'static str {
+    if r.jobs_partial { "≥" } else { "" }
 }
 
 fn kwh_str(k: f64) -> SBuf<24> {
@@ -800,7 +818,7 @@ fn cur_str(cur: &str, v: f64) -> SBuf<24> {
 /// The period view: a title with the period, a heading, a line per host,
 /// the fleet's totals and the footer.
 pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str, mut hits: Option<&mut Hits>) {
-    let (w, hh) = (s.w, s.h);
+    let (w, hh) = (s.w, view_h(s));
     if w < 8 || hh == 0 {
         return;
     }
@@ -841,8 +859,8 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
             PCol::Tok => (r.tok.map_or(wait(PEND_AGENTS), |v| sf!(24, "{}", count(v))), cx.hi_st()),
             PCol::AgCost => (r.ag_cost.map_or(if r.tok.is_some() { sf!(24, "-") } else { wait(PEND_AGENTS) }, |v| sf!(24, "{}", money(Some(v)))), Style::PLAIN),
             PCol::Ses => (r.ses.map_or(wait(PEND_AGENTS), |v| sf!(24, "{v:.0}")), Style::PLAIN),
-            PCol::Jobs => (r.jobs.map_or(wait(PEND_JOBS), |v| sf!(24, "{v:.0}")), Style::PLAIN),
-            PCol::JobKwh => (r.job_kwh.map_or(wait(PEND_JOBS), kwh_str), Style::PLAIN),
+            PCol::Jobs => (r.jobs.map_or(wait(PEND_JOBS), |v| sf!(24, "{}{v:.0}", at_least(r))), Style::PLAIN),
+            PCol::JobKwh => (r.job_kwh.map_or(wait(PEND_JOBS), |v| sf!(24, "{}{}", at_least(r), kwh_str(v))), Style::PLAIN),
         };
         let st = if &*txt == "-" || &*txt == "…" { Style::DIM } else { st };
         let tl = ulen(&txt).min(cw);
@@ -862,6 +880,8 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
             ht.add(0, y, w, 1, Act::Host(h.idx));
         }
     }
+    // a host's daemon left job labels out: its job totals are lower bounds
+    let partial = rows.iter().any(|(_, r)| r.jobs_partial);
     if total {
         let y = hh - 1 - usize::from(footer);
         let sum = |g: &dyn Fn(&PRow) -> Option<f64>| rows.iter().filter_map(|(_, r)| g(r)).reduce(|a, b| a + b);
@@ -877,11 +897,14 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
             ses: sum(&|r| r.ses),
             jobs: sum(&|r| r.jobs),
             job_kwh: sum(&|r| r.job_kwh),
+            jobs_partial: partial,
             hours: None,
         };
         for &(c, x, cw) in &cols {
             if c == PCol::Host {
-                s.text(0, y, &sf!(32, "Σ {} hosts", rows.len()), Style::BOLD, cw);
+                let l = sf!(32, "Σ {} hosts", rows.len());
+                let l = if ulen(&l) <= cw { l } else { sf!(32, "Σ {}", rows.len()) };
+                s.text(0, y, &l, Style::BOLD, cw);
             } else if c == PCol::Cost && !one_cur {
                 s.text(x + cw.saturating_sub(5), y, "mixed", Style::DIM, cw.min(5));
             } else if c != PCol::Hours {
@@ -908,6 +931,7 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
             let hb = count_hint(f, rows.len());
             let segs = [
                 Hint::act("e back", Act::Key(b'e')),
+                Hint::new(if partial { "≥: job labels left out" } else { "" }).styled(cx.warn_st()),
                 Hint::new(if f.filter.is_empty() { "" } else { &hb }).styled(cx.hi_st()),
                 Hint::new("q quits"),
                 Hint::act("d period", Act::Key(b'd')),
@@ -1237,7 +1261,9 @@ mod tests {
                 assert!(line(&s, 0).contains("cpu▼"), "{w}x{h}\n{txt}");
                 // the busiest host first: host-23 has 99%
                 assert!(line(&s, 1).contains("host-23") && line(&s, 1).contains("99%"), "{w}x{h}\n{txt}");
-                assert_eq!(h - 2 < 60, line(&s, h - 1).contains("▼ ") && line(&s, h - 1).contains("more"), "{w}x{h}\n{txt}");
+                // (a phone-sized screen leaves the touch dock 3 rows)
+                let vh = view_h(&s);
+                assert_eq!(vh - 2 < 60, line(&s, vh - 1).contains("▼ ") && line(&s, vh - 1).contains("more"), "{w}x{h}\n{txt}");
                 assert_eq!(hits.at(3, 1), Some(Act::Host(23)));
                 assert_eq!(hits.at(1, 0), Some(Act::FleetSort(0)));
             }
@@ -1252,6 +1278,35 @@ mod tests {
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None);
         assert!(line(&s, 23).contains("▲") && !line(&s, 23).contains("▼"), "{}", all(&s));
         assert!(!f.nav(Nav::Down));
+    }
+
+    /// The local date of `t`.
+    fn day(t: i64) -> (i32, u32, u32) {
+        let tm = sys::local_tm(t);
+        (tm.year, tm.mon, tm.mday)
+    }
+
+    /// Every hour of a year, DST changes included (run with TZ set to a
+    /// zone that has them, e.g. America/New_York, or Australia/Lord_Howe,
+    /// whose change is 30 minutes): the period starts at the local
+    /// midnight of the right calendar day. Regression: the start was the
+    /// clock time subtracted, an hour off on a change day (noon in New
+    /// York on 2026-03-08 gave 23:00 the day before).
+    #[test]
+    fn period_start_is_the_local_midnight_through_dst_changes() {
+        let base = sys::now();
+        for h in 0..366 * 24 {
+            for t in [base + h * 3600, base + h * 3600 + 1800] {
+                for days in [1u16, 2, 7] {
+                    let st = period_start(days, t);
+                    let tm = sys::local_tm(st);
+                    assert_eq!((tm.hour, tm.min, tm.sec), (0, 0, 0), "{days}d at {t}: starts {st}");
+                    assert_ne!(day(st - 1), day(st), "{days}d at {t}");
+                    // days - 1 whole days later (noon of that day): today
+                    assert_eq!(day(st + (days as i64 - 1) * 86400 + 12 * 3600), day(t), "{days}d at {t}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1363,6 +1418,17 @@ mod tests {
                 }
             }
         }
+        // a daemon that left job labels out: its totals and the fleet's are
+        // lower bounds, marked, and the footer says why
+        let groups = format!(r#"{{"live":[],"from":{start},"groups":[{{"label":"build","jobs":4,"wh":2000}}],"groups_more":3}}"#);
+        assert!(f.hosts[29].jobs_feed.merge(groups.as_bytes(), sys::now()));
+        s.resize(160, 40);
+        s.clear();
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None);
+        let txt = all(&s);
+        assert!(line(&s, 2).contains("≥4") && line(&s, 2).contains("≥2.00"), "{txt}");
+        assert!(line(&s, 38).contains("≥4"), "{txt}");
+        assert!(line(&s, 39).contains("≥: job labels left out"), "{txt}");
         // d: the next period (7 days): nothing for it yet
         assert!(f.on_key(b'd', 0));
         assert_eq!(f.period_days(0), 7);
