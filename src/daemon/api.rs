@@ -725,6 +725,52 @@ mod tests {
         assert_eq!(clients.len(), 20);
     }
 
+    /// Regression (review of #109): with 57 authenticated subscribers, an
+    /// older legitimate handshake and six pending connections from one
+    /// attacker filled the 64 slots; the attacker's seventh was within its
+    /// per-source quota, so the oldest pending connection, the legitimate
+    /// one, made room. Now the attacker's own oldest does, and a newcomer
+    /// from a third source takes room from the source holding the most.
+    #[test]
+    fn a_full_table_takes_room_from_the_flooding_source_not_a_handshake() {
+        let (_root, cfg) = auth_daemon("dauthfull", "required");
+        let mut d = test_daemon(&cfg);
+        let mode = d.mode;
+        let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+        let key = |s: &str| ip(s).map(auth::source_key);
+        let mut far = Vec::new();
+        for k in 0..57u64 {
+            let (a, b) = pair_stream();
+            far.push(a);
+            add_peer(&mut d.clients, b, true, ip(&format!("100.64.1.{k}")), mode, k).unwrap();
+            let c = d.clients.last_mut().unwrap();
+            c.gate = Gate::Open;
+            c.subscribed = true;
+        }
+        let (mut legit, b) = pair_stream();
+        add_peer(&mut d.clients, b, true, ip("100.64.0.60"), mode, 100).unwrap();
+        for k in 0..7u64 {
+            let (a, b) = pair_stream();
+            far.push(a);
+            add_peer(&mut d.clients, b, true, ip("100.64.0.66"), mode, 200 + k).unwrap();
+            assert!(d.clients.len() <= MAX_CLIENTS);
+        }
+        let from = |d: &Daemon, s: &str| d.clients.iter().filter(|c| c.peer.map(auth::source_key) == key(s)).count();
+        assert_eq!(d.clients.len(), MAX_CLIENTS);
+        assert_eq!(from(&d, "100.64.0.60"), 1, "the legitimate handshake stays");
+        assert_eq!(from(&d, "100.64.0.66"), 6);
+        assert!(d.clients.iter().all(|c| c.born_ns != 200), "the attacker's oldest made room");
+        // a newcomer from a third source: room comes from the attacker (6) not the legit client (1)
+        let (_c, b) = pair_stream();
+        add_peer(&mut d.clients, b, true, ip("100.64.0.70"), mode, 300).unwrap();
+        assert_eq!((from(&d, "100.64.0.60"), from(&d, "100.64.0.66"), from(&d, "100.64.0.70")), (1, 5, 1));
+        // and the legitimate client still finishes its handshake
+        let i = d.clients.iter().position(|c| c.born_ns == 100).unwrap();
+        let (_, n) = hello(&mut d, i, &mut legit);
+        let (ty, _) = roundtrip(&mut d, i, &mut legit, &response("laptop", &auth::mac(&SECRET, &n.unwrap())));
+        assert_eq!(ty, auth::resp::OK);
+    }
+
     /// Regression (review of #109): a client being closed after an error
     /// frame had all its further input drained in one loop, so one that kept
     /// streaming held the daemon. The drain now takes a bounded turn, and
