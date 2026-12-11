@@ -454,6 +454,10 @@ mod tests {
         assert_eq!(check_query(5, 5, 1, &names), Err("BadRange"));
         assert_eq!(check_query(0, 200_001, 1, &names), Err("BadRange"));
         assert!(check_query(0, 200_000, 1, &names[..1]).is_ok());
+        // the limit is on the rounded-up bucket count the answer holds
+        assert!(check_query(0, 400_000, 2, &names[..1]).is_ok());
+        assert_eq!(check_query(0, 400_001, 2, &names[..1]), Err("BadRange"));
+        assert_eq!(crate::store::QueryResult::new(&["cpu"], 0, 400_001, 2, "raw").nb as u64, proto::MAX_BUCKETS + 1);
         let many = ["x"; 80];
         assert_eq!(check_query(0, 200_000, 1, &many), Err("TooLarge"));
         assert!(check_query(0, 3600, 1, &many).is_ok());
