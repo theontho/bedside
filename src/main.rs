@@ -9,6 +9,7 @@ mod config;
 mod daemon;
 mod db;
 mod energy;
+mod jobgpu;
 // the job tracker runs on Linux only (cgroup v2); elsewhere it is compiled for tests
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod jobs;
