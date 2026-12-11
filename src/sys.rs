@@ -280,6 +280,105 @@ pub fn pread_one<'a>(f: &File, buf: &'a mut [u8]) -> Option<&'a [u8]> {
     }
 }
 
+// ---------------------------------------------------------------- process directory
+
+/// The numeric entries of a process directory (/proc, or a fake root in
+/// tests): one opendir, closed when dropped, yielding each pid with its
+/// name bytes (for openat relative to `fd()`). Entries that are not all
+/// digits or do not fit an i32 are skipped.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // Linux walkers; tests everywhere
+pub struct ProcDir {
+    dir: std::ptr::NonNull<libc::DIR>,
+}
+
+/// One process entry of a `ProcDir`.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Copy)]
+pub struct ProcEntry {
+    pub pid: i32,
+    name: [u8; 10],
+    len: u8,
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl ProcEntry {
+    /// The entry's name: the pid in decimal, as the directory lists it.
+    pub fn name(&self) -> &[u8] {
+        &self.name[..self.len as usize]
+    }
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl ProcDir {
+    pub fn open(path: &std::ffi::CStr) -> Option<ProcDir> {
+        // SAFETY: path is NUL-terminated.
+        let dir = unsafe { libc::opendir(path.as_ptr()) };
+        std::ptr::NonNull::new(dir).map(|dir| ProcDir { dir })
+    }
+
+    /// The directory's fd, for openat (valid while self lives; -1 if the
+    /// platform has none).
+    pub fn fd(&self) -> RawFd {
+        // SAFETY: dir is a live DIR* until drop.
+        unsafe { libc::dirfd(self.dir.as_ptr()) }
+    }
+}
+
+#[cfg(unix)]
+impl Iterator for ProcDir {
+    type Item = ProcEntry;
+
+    fn next(&mut self) -> Option<ProcEntry> {
+        loop {
+            // SAFETY: dir is a live DIR* until drop; readdir returns NULL
+            // at the end, and the entry stays valid until the next call.
+            let ent = unsafe { libc::readdir(self.dir.as_ptr()) };
+            if ent.is_null() {
+                return None;
+            }
+            // SAFETY: d_name is NUL-terminated inside the dirent.
+            let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
+            if let Some(e) = proc_entry(name) {
+                return Some(e);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcDir {
+    fn drop(&mut self) {
+        // SAFETY: dir came from opendir and is closed only here.
+        unsafe { libc::closedir(self.dir.as_ptr()) };
+    }
+}
+
+/// A directory entry name as a pid: all digits, fitting an i32.
+#[cfg(unix)]
+fn proc_entry(name: &[u8]) -> Option<ProcEntry> {
+    if name.is_empty() || name.len() > 10 || !name.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let v = name.iter().fold(0u64, |v, &c| v * 10 + u64::from(c - b'0'));
+    let pid = i32::try_from(v).ok()?;
+    let mut e = ProcEntry { pid, name: [0; 10], len: name.len() as u8 };
+    e.name[..name.len()].copy_from_slice(name);
+    Some(e)
+}
+
+/// Tests: whether `fd` is open on the file with this (dev, ino); false
+/// once it is closed (or reused for another file by a parallel test).
+#[cfg(all(test, unix))]
+pub(crate) fn fd_is(fd: RawFd, id: (u64, u64)) -> bool {
+    // SAFETY: st is a valid out-pointer; a closed fd fails with EBADF.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    (unsafe { libc::fstat(fd, &mut st) }) == 0 && (st.st_dev as u64, st.st_ino as u64) == id
+}
+
 pub fn mkdirp(path: impl AsRef<Path>) -> io::Result<()> {
     let mut b = fs::DirBuilder::new();
     b.recursive(true);
@@ -857,6 +956,34 @@ mod tests {
         write_atomic(&d, "b", b"y").unwrap();
         write_atomic(&d, "b", b"z").unwrap();
         assert_eq!(fs::read(d.join("b")).unwrap(), b"z");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proc_dir_yields_numeric_entries_and_closes_on_drop() {
+        let d = std::env::temp_dir().join(format!("bedside-procdir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        for n in ["1", "42", "2147483647", "self", "12a", "a12", "2147483648", "99999999999", "0x1f"] {
+            mkdirp(d.join(n)).unwrap();
+        }
+        File::create(d.join("777")).unwrap();
+        File::create(d.join("uptime")).unwrap();
+        let c = std::ffi::CString::new(d.to_str().unwrap()).unwrap();
+        let mut dir = ProcDir::open(&c).unwrap();
+        let fd = dir.fd();
+        assert!(fd >= 0);
+        let m = fs::metadata(&d).unwrap();
+        let id = (m.dev(), m.ino());
+        assert!(fd_is(fd, id));
+        let mut got: Vec<(i32, Vec<u8>)> = dir.by_ref().map(|e| (e.pid, e.name().to_vec())).collect();
+        got.sort();
+        let want: Vec<(i32, Vec<u8>)> = [1, 42, 777, i32::MAX].iter().map(|&p| (p, p.to_string().into_bytes())).collect();
+        assert_eq!(got, want);
+        assert!(dir.next().is_none());
+        drop(dir);
+        assert!(!fd_is(fd, id), "closedir on drop");
+        assert!(ProcDir::open(c"/nonexistent-bedside-procdir").is_none());
         let _ = fs::remove_dir_all(&d);
     }
 
