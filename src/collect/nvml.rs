@@ -135,16 +135,13 @@ impl Nvml {
                 limit: sym(lib, c"nvmlDeviceGetEnforcedPowerLimit"),
                 temp: sym(lib, c"nvmlDeviceGetTemperature"),
                 clock: sym(lib, c"nvmlDeviceGetClockInfo"),
-                reasons: sym(lib, c"nvmlDeviceGetCurrentClocksEventReasons")
-                    .or_else(|| sym(lib, c"nvmlDeviceGetCurrentClocksThrottleReasons")),
+                reasons: sym(lib, c"nvmlDeviceGetCurrentClocksEventReasons").or_else(|| sym(lib, c"nvmlDeviceGetCurrentClocksThrottleReasons")),
                 fan: sym(lib, c"nvmlDeviceGetFanSpeed"),
                 pstate: sym(lib, c"nvmlDeviceGetPerformanceState"),
                 enc: sym(lib, c"nvmlDeviceGetEncoderUtilization"),
                 dec: sym(lib, c"nvmlDeviceGetDecoderUtilization"),
-                compute: sym(lib, c"nvmlDeviceGetComputeRunningProcesses_v3")
-                    .or_else(|| sym(lib, c"nvmlDeviceGetComputeRunningProcesses_v2")),
-                graphics: sym(lib, c"nvmlDeviceGetGraphicsRunningProcesses_v3")
-                    .or_else(|| sym(lib, c"nvmlDeviceGetGraphicsRunningProcesses_v2")),
+                compute: sym(lib, c"nvmlDeviceGetComputeRunningProcesses_v3").or_else(|| sym(lib, c"nvmlDeviceGetComputeRunningProcesses_v2")),
+                graphics: sym(lib, c"nvmlDeviceGetGraphicsRunningProcesses_v3").or_else(|| sym(lib, c"nvmlDeviceGetGraphicsRunningProcesses_v2")),
                 putil: sym(lib, c"nvmlDeviceGetProcessUtilization"),
             };
             if init() != 0 {

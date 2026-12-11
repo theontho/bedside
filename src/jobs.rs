@@ -212,8 +212,7 @@ impl Job {
     }
 
     fn open_files(&mut self, cdir: &Path) {
-        const FILES: [&str; 8] =
-            ["cpu.stat", "memory.current", "memory.peak", "io.stat", "cpu.pressure", "memory.pressure", "io.pressure", "cgroup.procs"];
+        const FILES: [&str; 8] = ["cpu.stat", "memory.current", "memory.peak", "io.stat", "cpu.pressure", "memory.pressure", "io.pressure", "cgroup.procs"];
         for (f, name) in self.files.iter_mut().zip(FILES) {
             *f = File::open(cdir.join(name)).ok();
         }
@@ -442,10 +441,7 @@ impl Tracker {
     }
 
     fn find_lease_by_unit(&self, unit: &str) -> Option<Lease> {
-        self.leases
-            .iter()
-            .find(|l| (!l.run_unit.is_empty() && l.run_unit == unit) || (!l.unit.is_empty() && l.unit == unit))
-            .cloned()
+        self.leases.iter().find(|l| (!l.run_unit.is_empty() && l.run_unit == unit) || (!l.unit.is_empty() && l.unit == unit)).cloned()
     }
 
     // ------------------------------------------------------------ discovery
@@ -802,7 +798,8 @@ impl Tracker {
             let _ = writeln!(
                 b,
                 "{} {} {:.3} {:.3} {:.3} {} {} {:.1} {} {:.1}",
-                j.unit, j.start, j.e_cpu_j, j.e_gpu_j, j.cores_max, j.mem_peak, j.vram_peak, j.sm_sum, j.sm_n, j.gpu_active_s);
+                j.unit, j.start, j.e_cpu_j, j.e_gpu_j, j.cores_max, j.mem_peak, j.vram_peak, j.sm_sum, j.sm_n, j.gpu_active_s
+            );
         }
         // unchanged (no live jobs, most of the time): no rewrite, which is
         // two F_FULLFSYNCs on macOS
@@ -1328,14 +1325,10 @@ impl ProcTable {
                 continue;
             }
             let rd32 = |r: &[u8], o: usize| i32::from_le_bytes(r[o..o + 4].try_into().unwrap());
-            for r in self.raw[..len].chunks_exact(KP) {
+            for r in self.raw[..len].as_chunks::<KP>().0 {
                 let sec = i64::from_le_bytes(r[0..8].try_into().unwrap());
                 let usec = rd32(r, 8);
-                self.procs.push(ProcEntry {
-                    pid: rd32(r, 40),
-                    ppid: rd32(r, 560),
-                    start_us: (sec.max(0) as u64) * 1_000_000 + usec.max(0) as u64,
-                });
+                self.procs.push(ProcEntry { pid: rd32(r, 40), ppid: rd32(r, 560), start_us: (sec.max(0) as u64) * 1_000_000 + usec.max(0) as u64 });
             }
             self.procs.sort_unstable_by_key(|p| (p.ppid, p.pid));
             return true;
@@ -1417,17 +1410,7 @@ impl RusageReader {
         let v6 = self.raw(pid, &mut ri)?;
         let f = &ri.f;
         let ns = |x: u64| x.saturating_mul(self.tb_num) / self.tb_den;
-        Some(Usage {
-            u: ns(f[0]),
-            s: ns(f[1]),
-            cu: ns(f[10]),
-            cs: ns(f[11]),
-            rd: f[16],
-            wr: f[17],
-            e: if v6 { f[40] } else { 0 },
-            mem: f[7],
-            has_e: v6,
-        })
+        Some(Usage { u: ns(f[0]), s: ns(f[1]), cu: ns(f[10]), cs: ns(f[11]), rd: f[16], wr: f[17], e: if v6 { f[40] } else { 0 }, mem: f[7], has_e: v6 })
     }
 }
 
@@ -1581,11 +1564,7 @@ fn common_json(b: &mut String, j: &Job, now: i64) {
     kv(b, "cpu_seen_s", format_args!("{:.1}", user_s + sys_s));
     let wall = (now - j.start).max(1) as f64;
     // without a grant time the cgroup may predate what we saw: use observed CPU only
-    let avg = if j.lease.granted > 0.0 {
-        (total_user + total_sys) / wall
-    } else {
-        (user_s + sys_s) / (now - j.seen_start).max(1) as f64
-    };
+    let avg = if j.lease.granted > 0.0 { (total_user + total_sys) / wall } else { (user_s + sys_s) / (now - j.seen_start).max(1) as f64 };
     kv(b, "cores_avg", format_args!("{avg:.2}"));
     kv(b, "cores_p95", format_args!("{:.2}", cores_p95(j)));
     kv(b, "cores_max", format_args!("{:.2}", j.cores_max));
@@ -1929,8 +1908,8 @@ mod tests {
         let dir = TmpDir::new("jobs");
         let mut scratch = Scratch::new();
         let mut block: Box<Block> = Box::new([[i32::MIN; BLOCK_SLOTS]; NS]);
-        for i in 0..BLOCK_SLOTS {
-            block[s::CPU][i] = (i * 10) as i32;
+        for (i, v) in block[s::CPU].iter_mut().enumerate() {
+            *v = (i * 10) as i32;
         }
         block[s::MEM][3] = 512;
         let mut p = Vec::new();
@@ -2083,7 +2062,15 @@ mod tests {
         let mut t = Tracker::new(&cfg).unwrap();
         let now = sys::now();
         for i in 0..200i64 {
-            let lease = Lease { id: format!("L{i}"), label: format!("cargo test -p crate{i}"), agent: "agent-x".into(), cores: 4.0, mem: 8e9, granted: (now - 86000 + i * 400) as f64, ..Default::default() };
+            let lease = Lease {
+                id: format!("L{i}"),
+                label: format!("cargo test -p crate{i}"),
+                agent: "agent-x".into(),
+                cores: 4.0,
+                mem: 8e9,
+                granted: (now - 86000 + i * 400) as f64,
+                ..Default::default()
+            };
             let mut j = Job::new(lease, &format!("agent-coord-L{i}-1.scope"), now - 86000 + i * 400);
             t.finish(&mut j, now - 85000 + i * 420);
         }

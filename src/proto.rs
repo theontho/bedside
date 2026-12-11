@@ -4,9 +4,9 @@
 //! Strings (str16): u16 LE length + bytes.
 use crate::codec::{Corrupt, Put, Reader};
 use crate::store::{Agg, QueryResult};
+use crate::sys::{AsRawFd, LocalStream, RawFd};
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use crate::sys::{AsRawFd, RawFd, LocalStream};
 use std::time::Duration;
 
 pub const MAX_FRAME: u32 = 16 << 20;
@@ -38,6 +38,15 @@ pub mod req {
 
 /// `g` flags: leave out session ids, paths, branches and titles.
 pub const AGENTS_NO_DETAILS: u8 = 1;
+/// `g` flag: add `periods` (per-kind totals for today, yesterday, the last
+/// 7 and 30 days); daemons without it answer as before
+pub const AGENTS_PERIODS: u8 = 2;
+/// `g` flags: leave a kind of token out of the rates (tokens per minute
+/// and the graphs). An older daemon ignores them and counts every kind.
+pub const AGENTS_SKIP_INPUT: u8 = 0x10;
+pub const AGENTS_SKIP_CACHED: u8 = 0x20;
+pub const AGENTS_SKIP_OUTPUT: u8 = 0x40;
+pub const AGENTS_SKIP: u8 = AGENTS_SKIP_INPUT | AGENTS_SKIP_CACHED | AGENTS_SKIP_OUTPUT;
 
 pub mod resp {
     pub const INFO: u8 = b'I';
@@ -418,8 +427,7 @@ impl Stream {
 /// daemon closes the connection; the end of stdin half-closes it.
 pub fn stdio_bridge(socket: &str) -> io::Result<()> {
     let path = socket.strip_prefix("unix:").unwrap_or(socket);
-    let daemon = LocalStream::connect(path)
-        .map_err(|e| io::Error::new(e.kind(), format!("cannot connect to the daemon at {path}: {e}")))?;
+    let daemon = LocalStream::connect(path).map_err(|e| io::Error::new(e.kind(), format!("cannot connect to the daemon at {path}: {e}")))?;
     let daemon = Stream::Local(daemon);
     let mut up = daemon.try_clone()?;
     std::thread::spawn(move || {
@@ -456,11 +464,12 @@ pub fn stdio_bridge(socket: &str) -> io::Result<()> {
 /// Split "host:port" (IPv6 in brackets); the port defaults to `default_port`.
 pub fn split_host_port(addr: &str, default_port: u16) -> (String, u16) {
     if let Some(rest) = addr.strip_prefix('[')
-        && let Some(close) = rest.find(']') {
-            let host = &rest[..close];
-            let port = rest[close + 1..].strip_prefix(':').and_then(|p| p.parse().ok()).unwrap_or(default_port);
-            return (host.to_string(), port);
-        }
+        && let Some(close) = rest.find(']')
+    {
+        let host = &rest[..close];
+        let port = rest[close + 1..].strip_prefix(':').and_then(|p| p.parse().ok()).unwrap_or(default_port);
+        return (host.to_string(), port);
+    }
     match addr.rfind(':') {
         // a bare IPv6 address has several colons and no port
         Some(i) if addr[..i].contains(':') => (addr.to_string(), default_port),
@@ -494,7 +503,6 @@ pub fn check_query<N: AsRef<[u8]>>(start: i64, stop: i64, step: u32, names: &[N]
     }
     Ok(())
 }
-
 
 /// Connect to "unix:/path", "/path", "./path" or "host[:port]" (default port 7777).
 pub fn connect(addr: &str) -> io::Result<Stream> {
@@ -725,8 +733,8 @@ mod tests {
             res.series[0].aggs[i].add_raw(v);
         }
         res.series[1].scale = 1;
-        for i in 0..20 {
-            res.series[1].aggs[i].add_raw(if i % 2 == 0 { i32::MAX as i64 } else { NONE as i64 + 1 });
+        for (i, a) in res.series[1].aggs.iter_mut().enumerate() {
+            a.add_raw(if i % 2 == 0 { i32::MAX as i64 } else { NONE as i64 + 1 });
         }
         let (mut r, mut c) = (Vec::new(), Vec::new());
         encode_result(&mut r, &res);

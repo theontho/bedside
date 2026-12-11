@@ -293,7 +293,8 @@ strings):
   counted, so a restart reads only what was appended (a file with another
   inode, or shorter than the offset, is read from 0). `ctx` is a JSON object
   of what later lines need (session id, working directory, model, title,
-  the last request ids, Codex's cumulative totals; for Claude, the
+  the last request id, Codex's cumulative totals, whether a turn is in
+  progress; for Claude, the
   estimated cost per model, the last `cost-state` figure per model and what
   it has added to the day rows).
 - `D day kind model repo in out cache_r cache_w reason cost reqs sessions active_min`:
@@ -306,11 +307,22 @@ strings):
   sessions are `F` lines of kind `opencode` with the path `<db>#<session>`,
   dev, inode and offset 0, and the time of the session's last message as
   mtime; they are dropped once older than `[retention] agents`.
-- `K day hashes`: Claude responses already counted, so a copy of one in
-  another log (a forked or resumed subagent, a session moved to the
-  background) is not counted again. `day` is the Unix time of the UTC day
-  of the response; `hashes` is a comma-separated list of hex FNV-1a 64-bit
-  hashes of `<message id>/<request id>`. Kept for 7 days.
+- `S path head minutes`: a log's tokens per minute over the last hour
+  (`minute:tokens,...`, Unix minutes) and `head`, the hex FNV-1a hash of
+  its first line (at most 512 bytes): a log replaced by a file that starts
+  the same (a sync, an editor) is read on from its offset, not counted
+  again. `P minutes`: the host's tokens per minute. Both keep the graphs
+  and tokens/min across a restart.
+
+Claude responses already counted are in `agents/seen`, the same header and
+`K day hashes` lines, so a copy of one in another log (a forked or resumed
+subagent, a session moved to the background) is not counted again. `day`
+is the Unix time of the UTC day of the response; `hashes` is a
+comma-separated list of hex FNV-1a 64-bit hashes of
+`<message id>/<request id>`. New keys are appended at each save; the file
+is rewritten when keys older than 7 days are dropped (at most daily). An
+older version kept the `K` lines in `agents/state`; they are read from
+there and moved.
 
 Unknown or malformed lines are skipped. `D` rows older than
 `[retention] agents` (default 30 days) are dropped. The file holds paths of

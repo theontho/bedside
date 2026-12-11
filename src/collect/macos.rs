@@ -11,7 +11,7 @@
 //!   AppleSmartBattery PowerTelemetryData (SystemLoad).
 //! - Temperatures: IOHIDEventSystem sensors (no SMC, no sudo), every 10 s.
 //! - Thermal pressure via notify(3); battery percent and AC state.
-use super::darwin::{self as d, Cf, CFTypeRef, io_object_t};
+use super::darwin::{self as d, CFTypeRef, Cf, io_object_t};
 use super::fs::Fs;
 use super::parse::sig;
 use super::{Prof, Shared, agent_kind, kib_per_s};
@@ -307,11 +307,8 @@ impl Mac {
         let mem_total = d::sysctl_int::<u64>(c"hw.memsize").unwrap_or(0);
         let ncores = (d::sysctl_int::<u32>(c"hw.ncpu").unwrap_or(1) as usize).min(MAX_CORES);
         // On Apple Silicon the efficiency cores come first.
-        let n_e = if d::sysctl_int::<u32>(c"hw.nperflevels").unwrap_or(1) > 1 {
-            d::sysctl_int::<u32>(c"hw.perflevel1.logicalcpu").unwrap_or(0) as usize
-        } else {
-            0
-        };
+        let n_e =
+            if d::sysctl_int::<u32>(c"hw.nperflevels").unwrap_or(1) > 1 { d::sysctl_int::<u32>(c"hw.perflevel1.logicalcpu").unwrap_or(0) as usize } else { 0 };
         let cpu_name = d::sysctl_str(c"machdep.cpu.brand_string").unwrap_or_else(|| "Mac".into());
         let id = Ids {
             cpu: reg.add("cpu", 10),
@@ -540,9 +537,8 @@ impl Mac {
         // SAFETY: default allocator; result is +1.
         let client = Cf::new(unsafe { (h.client_create)(std::ptr::null()) })?;
         // SAFETY: CF-provided callback structs; result is +1.
-        let matching = Cf::new(unsafe {
-            d::CFDictionaryCreateMutable(std::ptr::null(), 0, &d::kCFTypeDictionaryKeyCallBacks, &d::kCFTypeDictionaryValueCallBacks)
-        })?;
+        let matching =
+            Cf::new(unsafe { d::CFDictionaryCreateMutable(std::ptr::null(), 0, &d::kCFTypeDictionaryKeyCallBacks, &d::kCFTypeDictionaryValueCallBacks) })?;
         for (key, v) in [("PrimaryUsagePage", 0xff00i32), ("PrimaryUsage", 5)] {
             // SAFETY: v is a valid i32 for kCFNumberSInt32Type; result is +1.
             let n = Cf::new(unsafe { d::CFNumberCreate(std::ptr::null(), d::kCFNumberSInt32Type, &v as *const i32 as *const c_void) })?;
@@ -1439,9 +1435,10 @@ impl Mac {
         if self.ior.is_none() {
             out.push_str("note.power=IOReport unavailable\n");
         }
-        for k in 0..self.fan_ids.len() {
+        // fan_max runs parallel to fan_ids
+        for (k, max) in self.fan_max.iter().enumerate() {
             let _ = writeln!(out, "fan.{k}=Fan {}", k + 1);
-            if let Some(x) = self.fan_max[k] {
+            if let Some(x) = max {
                 let _ = writeln!(out, "fan.{k}.max={:.0}", x);
             }
         }

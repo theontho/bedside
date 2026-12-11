@@ -54,6 +54,9 @@ pub fn classify(comm: &str, args: &[&str]) -> Option<Kind> {
             "copilot" => Some(Kind::Copilot),
             "agy" => Some(Kind::Agy),
             "opencode" => Some(Kind::OpenCode),
+            // grok, or its versioned binary (grok-1.0.104)
+            "grok" => Some(Kind::Grok),
+            n if n.starts_with("grok-1.") => Some(Kind::Grok),
             _ => None,
         }
     };
@@ -222,7 +225,6 @@ pub fn cwd(pid: i32) -> String {
     }
     String::from_utf8_lossy(&buf[..k as usize]).into_owned()
 }
-
 
 #[cfg(target_os = "macos")]
 pub fn table() -> Vec<PInfo> {
