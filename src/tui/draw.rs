@@ -100,7 +100,14 @@ impl State<'_> {
             for x in 0..s.w {
                 s.put(x, y, ' ', Style::PLAIN);
             }
-            let what = if *agents { "agent totals" } else { "jobs" };
+            let fleet_period = self.show_fleet && !self.show_agents && !self.show_jobs && self.fleet.as_ref().is_some_and(|f| f.period_on);
+            let what = if fleet_period {
+                "the fleet's totals"
+            } else if *agents {
+                "agent totals"
+            } else {
+                "jobs"
+            };
             let line = format!("{what} over the last {buf}\u{2588} days · Enter sets · Esc cancels (1-{})", btheme::MAX_DAYS);
             s.text(0, y, &line, Style::BOLD, s.w);
         }
