@@ -151,8 +151,12 @@ pub struct Ctx {
     /// Claude: a turn is in progress (the last entry is the user's prompt or
     /// a tool result the model has not answered yet, or a response that
     /// called a tool): the session is working even while its log is quiet
-    /// (a long generation, a long tool run). Not persisted.
+    /// (a long generation, a long tool run). Codex, pi, Copilot, Grok and
+    /// OpenCode have their own events for it (see each adapter).
     pub turn_open: bool,
+    /// Copilot: subagents started and not finished yet (they run in the
+    /// background and log into the session's own log)
+    pub bg: u32,
 }
 
 /// Add `x` to the entry for `model`.
@@ -615,6 +619,19 @@ fn claude_meta(v: &Value, ctx: &mut Ctx) {
 /// repeated event adds nothing), with `last_token_usage` when the total
 /// goes backwards.
 fn codex(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
+    // a turn: `task_started` until `task_complete` or `turn_aborted`
+    // (interrupted); these lines are short, the prefix tells
+    let head = &line[..line.len().min(160)];
+    if has(head, b"\"type\":\"event_msg\"") {
+        if has(head, b"{\"type\":\"task_started\"") {
+            ctx.turn_open = true;
+            return;
+        }
+        if has(head, b"{\"type\":\"task_complete\"") || has(head, b"{\"type\":\"turn_aborted\"") {
+            ctx.turn_open = false;
+            return;
+        }
+    }
     if !has(line, b"\"token_count\"") && !has(line, b"\"turn_context\"") && !has(line, b"\"session_meta\"") {
         return;
     }
@@ -681,14 +698,36 @@ fn codex(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
 
 /// Pi (and oh-my-pi): `~/.pi/agent/sessions/<cwd-slug>/*.jsonl`; assistant
 /// `message` lines carry `usage` with the cost Pi computed.
+///
+/// A turn is open from the user's prompt (or a tool result) until a
+/// response that does not call a tool (`stopReason` other than `toolUse`:
+/// `stop`, `length`, `error`, `aborted`). A subagent's log (`session` line
+/// with a `parentSession`, the parent's log path) joins its parent's
+/// session, whose id ends the parent's file name.
 fn pi(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
+    // the role comes right after the entry's id, parent and time: the
+    // line's start tells (without parsing a large tool result)
+    let head = &line[..line.len().min(256)];
+    if has(head, b"{\"type\":\"message\"") && (has(head, b"\"message\":{\"role\":\"user\"") || has(head, b"\"message\":{\"role\":\"toolResult\"")) {
+        ctx.turn_open = true;
+        return;
+    }
     if !has(line, b"\"usage\"") && !has(line, b"\"session\"") && !has(line, b"\"model_change\"") {
         return;
     }
     let Some(v) = parse(line) else { return };
     match text(&v, &["type"]) {
         "session" => {
-            set_if(&mut ctx.session, text(&v, &["id"]));
+            let parent = text(&v, &["parentSession"]);
+            if parent.is_empty() {
+                set_if(&mut ctx.session, text(&v, &["id"]));
+            } else {
+                // `.../<time>_<id>.jsonl`
+                let stem = parent.rsplit(['/', '\\']).next().unwrap_or("").trim_end_matches(".jsonl");
+                let id = stem.rsplit_once('_').map_or(stem, |(_, id)| id);
+                ctx.sub = true;
+                set_if(&mut ctx.session, if id.is_empty() { text(&v, &["id"]) } else { id });
+            }
             set_if(&mut ctx.cwd, text(&v, &["cwd"]));
         }
         "model_change" => {
@@ -697,6 +736,13 @@ fn pi(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
         }
         "message" => {
             let Some(m) = v.get("message") else { return };
+            if text(m, &["role"]) == "assistant" {
+                match text(m, &["stopReason"]) {
+                    "" => {}
+                    "toolUse" => ctx.turn_open = true,
+                    _ => ctx.turn_open = false,
+                }
+            }
             let Some(u) = m.get("usage").filter(|u| matches!(u, Value::Obj(_))) else { return };
             let mut us = Usage { cost: cost_of(at(u, &["cost", "total"]).and_then(Value::as_f64)), ..PI_KEYS.usage(u) };
             let model = text(m, &["model"]).to_string();
@@ -712,7 +758,45 @@ fn pi(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
 
 /// GitHub Copilot CLI: `~/.copilot/session-state/<session>/events.jsonl`.
 /// Copilot bills in premium requests, not dollars: no cost.
+///
+/// A turn: from the user's message (or the model's turn starting) until a
+/// response that requests no tool (`assistant.message` with empty
+/// `toolRequests`), an `abort`, a `session.error`, the end of an autopilot
+/// task (`session.task_complete`) or the session's shutdown. A subagent's events (in the same log, their `data` has a
+/// `parentToolCallId`) do not change the main turn; `subagent.started`
+/// and `.completed`/`.failed` count the running ones (`Ctx::bg`): those
+/// often run in the background after the main turn ended.
 fn copilot(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
+    let head = &line[..line.len().min(48)];
+    let pre = |t: &[u8]| head.starts_with(b"{\"type\":\"") && head[9..].starts_with(t) && head.get(9 + t.len()) == Some(&b'"');
+    if pre(b"user.message") || pre(b"assistant.turn_start") || pre(b"assistant.message") {
+        // the subagent's own: `"parentToolCallId"` in its data (after the
+        // content in an `assistant.message`, so that is parsed)
+        let Some(v) = parse(line) else { return };
+        let Some(d) = v.get("data") else { return };
+        if !text(d, &["parentToolCallId"]).is_empty() {
+            return;
+        }
+        ctx.turn_open = !pre(b"assistant.message") || d.get("toolRequests").and_then(Value::as_arr).is_some_and(|a| !a.is_empty());
+        return;
+    }
+    if pre(b"abort") || pre(b"session.error") || pre(b"session.task_complete") {
+        ctx.turn_open = false;
+        return;
+    }
+    if pre(b"session.shutdown") {
+        ctx.turn_open = false;
+        ctx.bg = 0;
+        return;
+    }
+    if pre(b"subagent.started") {
+        ctx.bg = ctx.bg.saturating_add(1).min(1000);
+        return;
+    }
+    if pre(b"subagent.completed") || pre(b"subagent.failed") {
+        ctx.bg = ctx.bg.saturating_sub(1);
+        return;
+    }
     if !has(line, b"\"session.usage_record\"") && !has(line, b"\"session.start\"") && !has(line, b"\"session.model_change\"") {
         return;
     }
@@ -871,6 +955,9 @@ pub fn write_ctx_json(c: &Ctx, s: &mut String) {
     if c.turn_open {
         s.push_str(",\"open\":true");
     }
+    if c.bg > 0 {
+        let _ = write!(s, ",\"bg\":{}", c.bg);
+    }
     s.push('}');
 }
 
@@ -923,6 +1010,7 @@ pub fn ctx_from_json(text: &str) -> Option<Ctx> {
         pending: matches!(v.get("pending"), Some(Value::Bool(true))),
         foreign: matches!(v.get("foreign"), Some(Value::Bool(true))),
         turn_open: matches!(v.get("open"), Some(Value::Bool(true))),
+        bg: v.num_of("bg").unwrap_or(0.0).clamp(0.0, 1000.0) as u32,
     })
 }
 
@@ -956,6 +1044,95 @@ mod tests {
         let mut s = String::new();
         write_ctx_json(&ctx, &mut s);
         assert!(ctx_from_json(&s).unwrap().turn_open, "kept in the state file");
+    }
+
+    /// `lines` read one by one: whether the turn is open after each.
+    fn turns(kind: Kind, lines: &[&str]) -> Vec<bool> {
+        let (mut ctx, mut seen, mut f) = (Ctx::default(), Seen::default(), Found::default());
+        lines
+            .iter()
+            .map(|l| {
+                parse_line(kind, l.as_bytes(), &mut ctx, &mut seen, &mut f);
+                ctx.turn_open
+            })
+            .collect()
+    }
+
+    // Excerpts of real logs: event types and the fields that matter kept,
+    // ids, paths, prompts and content replaced.
+
+    #[test]
+    fn codex_turn_is_open_from_task_started_to_complete_or_aborted() {
+        let started = r#"{"timestamp":"2026-11-21T19:39:25.698Z","ordinal":2,"type":"event_msg","payload":{"type":"task_started","turn_attribution":{"turn_id":"t1","turn_trigger":null,"parent_turn_id":null,"initiating_agent_path":null,"root_turn_id":"t1"},"turn_id":"t1","root_turn_id":"t1","model_context_window":258400}}"#;
+        let call = r#"{"timestamp":"2026-11-21T19:39:32.334Z","type":"response_item","payload":{"type":"custom_tool_call","status":"completed","call_id":"c1","name":"apply_patch","input":"made-up"}}"#;
+        let tokens = r#"{"timestamp":"2026-11-21T19:39:32.535Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":110}},"rate_limits":null}}"#;
+        let output = r#"{"timestamp":"2026-11-21T19:39:32.534Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c1","output":"made-up task_complete"}}"#;
+        let complete = r#"{"timestamp":"2026-11-21T19:41:09.592Z","ordinal":368,"type":"event_msg","payload":{"type":"task_complete","root_turn_id":"t1","turn_id":"t1","last_agent_message":"made-up"}}"#;
+        let aborted = r#"{"timestamp":"2026-11-04T09:48:37.880Z","ordinal":243,"type":"event_msg","payload":{"type":"turn_aborted","root_turn_id":"t2","turn_id":"t2","reason":"interrupted","started_at":1793785171,"completed_at":1793785717,"duration_ms":5467}}"#;
+        assert_eq!(turns(Kind::Codex, &[started, call, tokens, output, complete]), [true, true, true, true, false]);
+        assert_eq!(turns(Kind::Codex, &[started, call, aborted, started]), [true, true, false, true]);
+        let (_, f) = run(Kind::Codex, &[started, tokens, complete]);
+        assert_eq!(f.events.len(), 1, "usage still counted");
+    }
+
+    #[test]
+    fn pi_turn_is_open_until_a_response_calls_no_tool() {
+        let session =
+            r#"{"type":"session","version":3,"id":"01a24935-0000-7000-8000-000000000001","timestamp":"2026-12-06T02:36:28.926Z","cwd":"/nonexistent/pi"}"#;
+        let user = r#"{"type":"message","id":"a1","parentId":"a0","timestamp":"2026-12-06T02:36:56.713Z","message":{"role":"user","content":[{"type":"text","text":"made-up"}],"timestamp":1796524616713}}"#;
+        let tool = |stop: &str| {
+            format!(
+                r#"{{"type":"message","id":"a2","parentId":"a1","timestamp":"2026-12-06T02:37:01.326Z","message":{{"role":"assistant","content":[{{"type":"toolCall","id":"c1","name":"bash","arguments":{{}}}}],"api":"openai-completions","provider":"made-up","model":"made-up-model","usage":{{"input":10,"output":2,"cacheRead":0,"cacheWrite":0,"reasoning":0,"totalTokens":12,"cost":{{"total":0.001}}}},"stopReason":"{stop}","timestamp":1796524621326}}}}"#
+            )
+        };
+        let result = r#"{"type":"message","id":"a3","parentId":"a2","timestamp":"2026-12-06T02:37:02.045Z","message":{"role":"toolResult","toolCallId":"c1","toolName":"bash","content":[{"type":"text","text":"made-up \"usage\""}],"isError":false,"timestamp":1796524622045}}"#;
+        let (call, stop, aborted) = (tool("toolUse"), tool("stop"), tool("aborted"));
+        assert_eq!(turns(Kind::Pi, &[session, user, &call, result, &stop]), [false, true, true, true, false]);
+        assert_eq!(turns(Kind::Pi, &[user, &call, &aborted]), [true, true, false]);
+        let (ctx, f) = run(Kind::Pi, &[session, user, &call, result, &stop]);
+        assert_eq!((f.events.len(), ctx.sub, ctx.session.as_str()), (2, false, "01a24935-0000-7000-8000-000000000001"));
+
+        // a subagent's log names its parent's: it joins that session
+        let sub = r#"{"type":"session","version":3,"id":"01a24937-0000-7000-8000-000000000002","timestamp":"2026-12-06T02:38:39.918Z","cwd":"/nonexistent/wt","parentSession":"/nonexistent/.pi/agent/sessions/--nonexistent-pi--/2026-12-06T02-36-28-926Z_01a24935-0000-7000-8000-000000000001.jsonl"}"#;
+        let (ctx, _) = run(Kind::Pi, &[sub, user]);
+        assert_eq!((ctx.sub, ctx.session.as_str(), ctx.turn_open), (true, "01a24935-0000-7000-8000-000000000001", true));
+    }
+
+    #[test]
+    fn copilot_turn_and_background_subagents() {
+        let user = r#"{"type":"user.message","data":{"content":"made-up","transformedContent":"made-up","attachments":[],"interactionId":"i1"},"id":"e1","timestamp":"2026-12-02T01:31:38.000Z","parentId":"e0"}"#;
+        let start =
+            r#"{"type":"assistant.turn_start","data":{"turnId":"0","interactionId":"i1"},"id":"e2","timestamp":"2026-12-02T01:31:38.100Z","parentId":"e1"}"#;
+        let msg = |tools: &str, sub: &str| {
+            format!(
+                r#"{{"type":"assistant.message","data":{{"messageId":"m1","content":"made-up","toolRequests":[{tools}],"interactionId":"i1","turnId":"0"{sub}}},"id":"e3","timestamp":"2026-12-02T01:31:42.000Z","parentId":"e2"}}"#
+            )
+        };
+        let calls = msg(r#"{"toolCallId":"call_1","name":"task","arguments":{"agent_type":"code-review"},"type":"function"}"#, "");
+        let fin = msg("", "");
+        let end = r#"{"type":"assistant.turn_end","data":{"turnId":"0"},"id":"e4","timestamp":"2026-12-02T01:31:48.000Z","parentId":"e3"}"#;
+        let started = r#"{"type":"subagent.started","data":{"toolCallId":"call_1","agentName":"code-review","agentDisplayName":"made-up","model":"made-up-model","interactionId":"i1","agentType":"code-review"},"agentId":"a1","id":"e5","timestamp":"2026-12-02T01:31:43.000Z","parentId":"e3"}"#;
+        let sub_start = r#"{"type":"assistant.turn_start","data":{"turnId":"0","interactionId":"i1","agentMode":"interactive","parentToolCallId":"call_1"},"agentId":"a1","id":"e6","timestamp":"2026-12-02T01:31:44.000Z","parentId":"e5"}"#;
+        let sub_fin = msg("", r#","parentToolCallId":"call_1""#);
+        let completed = r#"{"type":"subagent.completed","data":{"toolCallId":"call_1","agentName":"code-review","model":"made-up-model","totalToolCalls":40,"totalTokens":1027008,"durationMs":60000},"agentId":"a1","id":"e7","timestamp":"2026-12-02T01:32:43.000Z","parentId":"e6"}"#;
+        let abort = r#"{"type":"abort","data":{"reason":"user_initiated"},"id":"e8","timestamp":"2026-12-02T01:33:00.000Z","parentId":"e7"}"#;
+        let task_done = r#"{"type":"session.task_complete","data":{"summary":"made-up"},"id":"e9","timestamp":"2026-12-02T01:34:00.000Z","parentId":"e8"}"#;
+        let shutdown = r#"{"type":"session.shutdown","data":{"shutdownType":"routine","totalPremiumRequests":0},"id":"e10","timestamp":"2026-12-02T01:35:00.000Z","parentId":"e9"}"#;
+        // a subagent runs in the background: the main turn ends without it,
+        // its own messages do not touch the main turn
+        let lines = [user, start, &calls, started, sub_start, &sub_fin, end, start, &fin, end, completed];
+        assert_eq!(turns(Kind::Copilot, &lines), [true, true, true, true, true, true, true, true, false, false, false]);
+        let (mut ctx, mut seen, mut f) = (Ctx::default(), Seen::default(), Found::default());
+        let mut bg = Vec::new();
+        for l in lines {
+            parse_line(Kind::Copilot, l.as_bytes(), &mut ctx, &mut seen, &mut f);
+            bg.push(ctx.bg);
+        }
+        assert_eq!(bg, [0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 0]);
+        assert_eq!(turns(Kind::Copilot, &[user, start, &calls, abort]), [true, true, true, false]);
+        assert_eq!(turns(Kind::Copilot, &[user, &calls, task_done]), [true, true, false]);
+        let (ctx, _) = run(Kind::Copilot, &[user, &calls, started, shutdown]);
+        assert_eq!((ctx.turn_open, ctx.bg), (false, 0), "a shutdown ends everything");
     }
 
     fn run_seen(kind: Kind, lines: &[&str], seen: &mut Seen) -> (Ctx, Found) {
