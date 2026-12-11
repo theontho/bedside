@@ -45,27 +45,148 @@
   <nav class="section-tabs" aria-label="Shootout pages"><a class="is-active" aria-current="page" href="shootout.html">Performance</a><a href="shootout-dev.html">Dev experience</a></nav>
   <h1>Performance</h1>
   <p class="lede">How sixteen implementations of the same monitor behave once installed on three machines (Mac M1 Pro, Linux GPU workstation, and Linux NAS), plus a Raspberry Pi 4 measured on 11 December: idle daemon cost, scaling with thousands of processes, TUI and fleet overhead, CLI latency, and deployed footprint. The eleven original ports, Rust included, were re-measured alongside five later ones: Java, C#, Kotlin (one codebase built for Kotlin/Native and the JVM), and Common Lisp (SBCL). Rust was the language chosen for <code>bedside</code>; the Rust row here is a frozen copy of that implementation in <a href="https://github.com/theontho/bedside/tree/main/testlangs">testlangs/</a>, measured on equal terms with the rest.</p>
-  <p class="dateline">Measured 10 to 11 December 2026 (round 2: every daemon sampling once a second). <a href="#round2">What changed from round 1</a>; <a href="#pi">the Raspberry Pi</a>.</p>
+  <p class="dateline">Measured 10 to 11 December 2026 (round 2: every daemon sampling once a second). <a href="#notes">How it was measured</a>; <a href="#round2">what changed from round 1</a>; <a href="#pi">the Raspberry Pi</a>.</p>
   <noscript><p class="noscript">Charts and expandable tables require JavaScript. The static report is in <a href="https://github.com/theontho/bedside/blob/main/docs/SHOOTOUT.md">docs/SHOOTOUT.md</a>.</p></noscript>
 
   <nav class="subnav" aria-label="On this page">
-    <a href="#even">Leveling</a>
-    <a href="#pi">Raspberry Pi</a>
-    <a href="#round2">Round 2</a>
     <a href="#idle">Idle daemon</a>
     <a href="#procs">Many processes</a>
     <a href="#tui">Daemon + TUI</a>
     <a href="#fleet">Fleet view</a>
     <a href="#latency">Latency</a>
     <a href="#size">Size &amp; runtime deps</a>
-    <a href="#machines">Machines &amp; notes</a>
+    <a href="#notes">Notes &amp; method</a>
   </nav>
 
-  <div class="callout"><strong>Shared-host measurements.</strong> All three hosts ran other people's work during these windows (1-minute load averages of 9 to 19 on the Mac, 7 to 16 on nas, and 27 to 44 on gpu-box, which also ran other users' Python and Chromium jobs and a VM); load averages and process counts appear above each chart. The Raspberry Pi was quiet (load averages of 0.05 to 1.9). All sixteen ran side by side in every window, so compare implementations within a window. Process CPU time is largely insensitive to load, while wall-clock latencies absorb load noise below ~25%.</div>
 
   <p class="small muted">One colour per language across all charts, with direct labels on every bar:</p>
   <ul id="langkey" class="langkey" aria-label="Language colours"></ul>
 </header>
+
+<section id="idle" aria-labelledby="idle-h">
+  <h2 id="idle-h">Idle daemon</h2>
+  <div class="chart">
+    <p class="chart-title">Idle daemon CPU, % of one core (lower is better)</p>
+    <div id="c-idle-cpu"></div>
+  </div>
+  <div class="chart">
+    <p class="chart-title">Idle daemon memory, RSS in MB (lower is better)</p>
+    <div id="c-idle-rss"></div>
+  </div>
+  <div id="t-idle"></div>
+  <div class="notes">
+    <p>All sixteen daemons running with zero clients, sampled by PID every 10 s for 15 minutes (21:20 to 21:35 PST on 10 December). Every daemon samples its host once a second. Whiskers mark the lowest and highest of three 5-minute sub-windows.</p>
+    <p>Kernel calls dominate an idle daemon (IOReport and SMC on macOS; <code>/proc</code>, NVML and RAPL on Linux), so Zig, Rust, C, C++, Odin, Nim and Swift land within about 0.03 points of each other: 0.23 to 0.26% of a core on the Mac, 0.14 to 0.16% on gpu-box and 0.09% on nas, a tie (<a href="#ties">tie groups</a>). Objective-C matches them on the Mac and sits 0.01 to 0.03 points above on Linux, where it runs on GNUstep. Common Lisp, C#, Go and Kotlin/Native follow 0.02 to 0.05 points above the leaders (Go 0.08 on the Mac), the JVM ports 0.06 to 0.10, Python 0.08 to 0.18, and TypeScript on Bun 0.30 to 0.37 points (see <a href="#round2">its garbage collection</a>). Memory separates them further: Zig, Rust, C, C++, Odin, Nim and Swift use 6 to 19 MB, Objective-C 11 to 27 MB, C# and Kotlin/Native 12 to 25 MB, Go 15 to 22 MB, Python 21 to 33 MB, Common Lisp 24 to 69 MB (its core image), the JVM ports 39 to 85 MB and TypeScript 64 to 124 MB. On the Raspberry Pi the compiled ports tie at 0.063 to 0.069% (Swift 0.077, Objective-C 0.090) with 3.4 to 8.7 MB, while Python (0.319%) and TypeScript (0.748%) cost more than on any Linux host; <a href="#pi">why the Pi is cheapest</a>. What separates the hosts is how much hardware the collector reads every second, not how many processes they run: an idle daemon lists the processes only every 30 s.</p>
+  </div>
+
+</section>
+
+<section id="procs" aria-labelledby="procs-h">
+  <h2 id="procs-h">Idle with many processes (gpu-box and Raspberry Pi)</h2>
+  <div class="chart">
+    <p class="chart-title">Idle daemon CPU, idle window vs. many-process window (% of one core)</p>
+    <div id="c-procs"></div>
+  </div>
+  <div id="t-procs"></div>
+  <div class="notes">
+    <p>The same 15-minute idle measurement on gpu-box with 1,700 extra <code>sleep</code> processes (22:06 to 22:21). Other users' jobs added more during this window than in round 1: 3,723 processes on average (2,637 to 5,632), against 2,180 in round 1. The Raspberry Pi ran the same window with 1,700 added processes (1,885 in all, against 186) at 11:18 to 11:33 on 11 December.</p>
+    <p>Walking <code>/proc</code> for the process and job counts added 0.09 to 0.10 percentage points to every compiled port and 0.11 to 0.13 to Go, C#, Common Lisp, Python and the Kotlin and Java ports, against 0.03 to 0.05 in round 1, when this window held 2,180 processes. TypeScript added 0.05, because its idle window included the garbage collection described above. The compiled ports remain a tie at 0.24 to 0.26%. The walk runs once every 30 s with no client, reading each process's <code>comm</code>, so the cost grows with the process count but stays small at ordinary counts. On the Raspberry Pi the 1,700 added processes added 0.06 to 0.07 points to the compiled ports (0.122 to 0.160%), 0.08 to 0.11 to Kotlin, Java and Common Lisp, about the same 0.03 points per 1,000 processes as on gpu-box; Python and TypeScript came out lower than in their own idle window, inside TypeScript's wide spread (0.58 to 0.93% in its idle window).</p>
+  </div>
+
+</section>
+
+<section id="tui" aria-labelledby="tui-h">
+  <h2 id="tui-h">Daemon + TUI</h2>
+  <div class="chart">
+    <p class="chart-title">TUI CPU, % of one core (lower is better)</p>
+    <div id="c-tui-cpu"></div>
+  </div>
+  <div class="chart">
+    <p class="chart-title">TUI memory, RSS in MB (lower is better)</p>
+    <div id="c-tui-rss"></div>
+  </div>
+  <div id="t-tui"></div>
+  <div class="chart">
+    <p class="chart-title">Daemon CPU while serving its TUI, % of one core (lower is better)</p>
+    <p class="chart-sub">Adds 2 s process scans, sensor reads, and live frames. The compiled ports' bars differ by less than the run-to-run spread on every host: read them as a tie.</p>
+    <div id="c-tuid-cpu"></div>
+  </div>
+  <div id="t-tuid"></div>
+  <div class="notes">
+    <p>Each implementation's TUI attached to its own daemon in a 160x48 tmux pane for 10 minutes (21:36:30 to 21:46:30, after 60 s warm-up), showing both the CPU-sorted process box and the sensors box. Whiskers span five 2-minute sub-windows.</p>
+    <p>Zig is the cheapest TUI on the Mac, gpu-box and nas (0.065 to 0.097% of a core), as in round 1; C, C++, Rust and Odin follow at 0.07 to 0.13%, Nim, Swift, Objective-C and C# at 0.09 to 0.15%, and Go and Kotlin/Native at 0.12 to 0.24%. Common Lisp costs 0.21 to 0.61%, the JVM TUIs 0.24 to 0.48% with 56 to 64 MB, TypeScript 0.67 to 0.81% with 86 to 138 MB, and Python 1.8 to 2.4%. Serving a client lifts each compiled daemon to 0.59 to 0.65% on the Mac, 0.70 to 0.78% on gpu-box and 0.33 to 0.37% on nas, a tie on each host. C#, Go, Kotlin/Native and Common Lisp add up to a further 0.14 points on Linux, the JVM ports up to 0.35, Python and TypeScript up to 0.6. On the Raspberry Pi, C is the cheapest TUI (0.147%, Zig 0.162%), the compiled TUIs cost 0.15 to 0.30%, the JVM TUIs 0.57 to 0.70%, TypeScript 1.78% and Python 4.20%; the compiled daemons serving them cost 0.31 to 0.42%.</p>
+  </div>
+
+</section>
+
+<section id="fleet" aria-labelledby="fleet-h">
+  <h2 id="fleet-h">Fleet view and remote daemon cost</h2>
+  <div class="chart">
+    <p class="chart-title">Fleet view TUI CPU on Mac and gpu-box, % of one core (lower is better)</p>
+    <div id="c-fleet"></div>
+  </div>
+  <div id="t-fleet"></div>
+  <div class="chart">
+    <p class="chart-title">Remote daemon CPU with one fleet TUI watching over TCP, % of one core</p>
+    <div id="c-fleet-remote"></div>
+  </div>
+  <div id="t-fleet-remote"></div>
+  <div class="notes">
+    <p>All sixteen TUIs running <code>--fleet</code> (160x48) for 5 minutes on gpu-box (21:53:35 to 21:58:35) and then on the Mac (21:59:55 to 22:04:55), each holding live TCP connections to its own implementation's daemons on all three hosts. During the same windows the remote daemons on nas and the Mac were sampled with no client, then while watched by one remote fleet TUI.</p>
+    <p>The compiled fleet TUIs cost 0.11 to 0.18% of a core on both hosts (Zig lowest, level with C++ on the Mac), Go 0.25 to 0.27%, C# and Kotlin/Native 0.16 to 0.27%, the JVM ports and Common Lisp 0.30 to 0.44%, TypeScript 0.64 to 0.73% and Python 3.1 to 4.9%. The daemons serving them are a tie among the compiled ports (<a href="#ties">tie groups</a>).</p>
+    <p>One remote fleet TUI adds 0.15 to 0.19 percentage points to a compiled daemon on nas and 0.19 to 0.21 on the Mac, with under 1 MB of added memory. Go, C#, both Kotlin builds and Common Lisp add 0.18 to 0.25; Java 0.23 to 0.26; Python 0.35 to 0.49. TypeScript adds 0.27 on the Mac; on nas its no-client baseline was 0.41% this round (0.22% in round 1), so its added 0.09 to 0.20 there is less certain than the others'.</p>
+  </div>
+
+</section>
+
+<section id="latency" aria-labelledby="latency-h">
+  <h2 id="latency-h">Latency</h2>
+  <div class="chart"><p class="chart-title">Time to first paint, ms</p><div id="c-lat-first"></div></div>
+  <div class="chart"><p class="chart-title">Export throughput, MB/s</p><div id="c-lat-export"></div></div>
+  <div class="chart"><p class="chart-title"><code>summary</code> over one day, ms</p><div id="c-lat-summary"></div></div>
+  <div class="chart"><p class="chart-title">Import throughput, rows/s</p><div id="c-lat-import"></div></div>
+  <div id="t-lat"></div>
+  <div class="notes">
+    <p>Every implementation served the same data: the 77,157-row ht-day2 archive imported into a scratch data directory and served by a scratch daemon of that implementation, so each one does exactly the same work. Median of 10 runs (import: 5). The scratch daemons also sample once a second this round. Because wall-clock timing absorbs host load, gaps under ~25% are noise, and every host was busier than in round 1 (load averages of 13 to 35 against 7 to 17), so compare ports within this round.</p>
+    <div class="tablewrap">
+    <table>
+      <caption>Host load during latency runs</caption>
+      <thead><tr><th scope="col">host</th><th scope="col">window</th><th scope="col">1-min load: mean (min-max)</th><th scope="col">processes</th><th scope="col">background jobs</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Mac (M1 Pro)</th><td>22:05-22:23 (11 ports)</td><td>19.1 (6.6-47.7)</td><td>1,103-1,156</td><td>an unrelated Python job (about 1.3 cores), browser, backup agent</td></tr>
+        <tr><th scope="row">Mac (M1 Pro)</th><td>01:23-01:30 (Java, C#, Kotlin/Native, Kotlin/JVM, Common Lisp)</td><td>17.7 (8.6-26.9)</td><td>1,154-1,187</td><td>other agents' work</td></tr>
+        <tr><th scope="row">gpu-box</th><td>22:21-22:50</td><td>35.4 (11.8-71.0)</td><td>935-3,027</td><td>other users' Chromium and Python jobs (about 3.5 cores)</td></tr>
+        <tr><th scope="row">nas</th><td>22:06-22:33</td><td>12.8 (6.8-19.2)</td><td>417-489</td><td>Python jobs</td></tr>
+        <tr><th scope="row">Raspberry Pi 4 (arm64)</th><td>06:48-08:07 on 11 December (dump, export, summary, import; 12 ports)</td><td>1.1 (0.1-4.0)</td><td>181-192</td><td>the latency harness</td></tr>
+        <tr><th scope="row">Raspberry Pi 4 (arm64)</th><td>09:37-09:47 (first frames, all ports)</td><td>0.7 (0.1-1.8)</td><td>184-195</td><td>the latency harness</td></tr>
+        <tr><th scope="row">Raspberry Pi 4 (arm64)</th><td>11:33-11:49 (Java, C#, Kotlin/JVM, Common Lisp after their arm64 fixes)</td><td>1.9 (0.2-3.4)</td><td>187-195</td><td>the latency harness</td></tr>
+      </tbody>
+    </table>
+  </div>
+    <p class="small">The Mac switched to battery power at 22:17, while Java was running in the main run. Java, C#, both Kotlin builds and Common Lisp were therefore rerun on AC power at 01:23 on 11 December, at a load comparable to the main run, and their Mac rows come from that rerun. Two earlier reruns were discarded: one had an 8-second battery blip and picked a JVM without AOT-cache support for Kotlin/JVM, and both ran at loads of 42 to 258 from other work.</p>
+    <p class="small muted">Metrics: <code>first paint</code> = exec to first rendered 160x48 pty frame; <code>export MB/s</code> = <code>export --csv</code> over one fixed day, output divided by elapsed time; <code>summary</code> = <code>summary --since</code> the same day; <code>import</code> = <code>import-host-telemetry</code> of the archive into a fresh data directory. The export output is the same for every implementation on a host: 9.46 MB for the one-day export on the Mac, 13.39 MB on nas and 16.45 MB on gpu-box. In round 1 the Mac's was 4.74 MB, half as much, because its scratch daemons stepped at 2 s; the rest of the difference between hosts is the different set of series each host collects. Mac export and summary times are therefore not comparable with round 1's.</p>
+    <p>Every natively compiled implementation, C#, Kotlin/Native and Common Lisp included, paints in 30 to 64 ms. TypeScript and Python take 84 to 145 ms to boot their runtimes, and the JVM ports 156 to 271 ms even with an ahead-of-time class cache. Full frames follow 40 to 160 ms later. On the Raspberry Pi everything takes about 3 times as long: Zig, Rust, C, C++, Odin, Go, Nim, Swift, C# and Kotlin/Native paint in 148 to 156 ms and reach a full frame in 279 to 290 ms, Objective-C and Common Lisp in about 340 ms, Python and TypeScript in about 550 ms and the JVM ports in 1.0 s.</p>
+    <p>With the formatting gaps closed, C, Zig, Rust, Nim and Swift lead export on Linux at 21 to 32 MB/s, and on the Mac the compiled group, Go included, sits at 21 to 32 MB/s. C# and Go manage 11 to 13 MB/s on Linux, C# 22 MB/s on the Mac. Java, both Kotlin builds and TypeScript manage 6 to 21 MB/s, Common Lisp 4 to 6 MB/s and Python 1.5 to 4 MB/s. C and Nim are among the quickest at <code>summary</code> on every host. The Raspberry Pi exports at 5.7 to 9.0 MB/s from the compiled ports and 0.5 MB/s from Python.</p>
+    <p>Zig, Rust, C and C++ import 106k to 229k rows/s on every host, Odin, Nim, Swift and Objective-C 73k to 209k, Go 88k to 148k. C# and Kotlin/Native reach 68k to 148k, Java 54k to 113k, Kotlin/JVM and Common Lisp 42k to 78k, TypeScript 38k to 65k and Python 5k to 9k rows/s (9 to 15 s per day of 1-second data). On nas, at nearly twice round 1's load, the tests took a median 1.23 times as long as in round 1 (half of them between 1.13 and 1.34 times); on gpu-box, at twice the load, they took 0.96 times as long, with ports moving both ways. Every port pays the same durable syncs: <code>F_FULLFSYNC</code> on macOS, <code>fsync</code> on Linux. The Raspberry Pi, writing to an SD card, imports 31k to 41k rows/s in the compiled ports and 2k in Python. <code>--dump</code> (in the tables) takes 2.6 s in every compiled port on every host, the Pi included: a floor common to all ports.</p>
+  </div>
+
+</section>
+
+<section id="size" aria-labelledby="size-h">
+  <h2 id="size-h">Binary size and runtime dependencies</h2>
+  <div class="chart"><p class="chart-title">Self-contained binary size, MB</p><p class="chart-sub">Python, TypeScript, Java and Kotlin/JVM are left out of the bars because they need a 60 to 300 MB runtime (shown in the table).</p><div id="c-size"></div></div>
+  <div id="t-size"></div>
+  <div class="notes">
+    <p>C stays near 0.5 MB; Objective-C, C++ and Nim sit near 1 MB; Rust, Zig, Odin and Swift on macOS at 1.2 to 1.8 MB; C# (NativeAOT) and Kotlin/Native at 2.6 to 3.3 MB; Go at about 5 MB. Common Lisp ships its whole SBCL image, 46 MB. Swift on Linux bundles an 8.7 MB runtime, Objective-C on Linux needs a hand-built GNUstep, the JVM ports need a JDK (about 300 MB), and Python and TypeScript need 60 to 100 MB runtimes. Every implementation uses only its standard library except Rust's single <code>libc</code> crate. Most arm64 binaries on the Raspberry Pi are slightly smaller than gpu-box's x86-64 ones (C 0.46 MB, Zig 1.57 MB, Go 4.6 MB, Swift 8.0 MB); Common Lisp's image is 47.1 MB.</p>
+  </div>
+
+</section>
+
+<div class="notes-part" id="notes">
+<h2 class="part-h">Notes and method</h2>
+<p class="small muted">How the numbers above were made, what changed between rounds, and where differences are noise.</p>
+<div class="callout"><strong>Shared-host measurements.</strong> All three hosts ran other people's work during these windows (1-minute load averages of 9 to 19 on the Mac, 7 to 16 on nas, and 27 to 44 on gpu-box, which also ran other users' Python and Chromium jobs and a VM); load averages and process counts appear above each chart. The Raspberry Pi was quiet (load averages of 0.05 to 1.9). All sixteen ran side by side in every window, so compare implementations within a window. Process CPU time is largely insensitive to load, while wall-clock latencies absorb load noise below ~25%.</div>
+</div>
 
 <section id="even" aria-labelledby="even-h">
   <h2 id="even-h">Same work, same methods</h2>
@@ -159,111 +280,6 @@
   <p>The TUIs are the exception: their order repeated (0 to 2 pairs swapped on each host), with Zig the cheapest TUI on all three hosts in both rounds. The sub-window spread of the daemon windows is large on gpu-box because load spikes there lift every port at once; it still shows that a difference of a few hundredths of a point between two compiled daemons says nothing about the languages.</p>
 </section>
 
-<section id="idle" aria-labelledby="idle-h">
-  <h2 id="idle-h">Idle daemon</h2>
-  <p>All sixteen daemons running with zero clients, sampled by PID every 10 s for 15 minutes (21:20 to 21:35 PST on 10 December). Every daemon samples its host once a second. Whiskers mark the lowest and highest of three 5-minute sub-windows.</p>
-  <div class="chart">
-    <p class="chart-title">Idle daemon CPU, % of one core (lower is better)</p>
-    <div id="c-idle-cpu"></div>
-  </div>
-  <div class="chart">
-    <p class="chart-title">Idle daemon memory, RSS in MB (lower is better)</p>
-    <div id="c-idle-rss"></div>
-  </div>
-  <div id="t-idle"></div>
-  <p>Kernel calls dominate an idle daemon (IOReport and SMC on macOS; <code>/proc</code>, NVML and RAPL on Linux), so Zig, Rust, C, C++, Odin, Nim and Swift land within about 0.03 points of each other: 0.23 to 0.26% of a core on the Mac, 0.14 to 0.16% on gpu-box and 0.09% on nas, a tie (<a href="#ties">tie groups</a>). Objective-C matches them on the Mac and sits 0.01 to 0.03 points above on Linux, where it runs on GNUstep. Common Lisp, C#, Go and Kotlin/Native follow 0.02 to 0.05 points above the leaders (Go 0.08 on the Mac), the JVM ports 0.06 to 0.10, Python 0.08 to 0.18, and TypeScript on Bun 0.30 to 0.37 points (see <a href="#round2">its garbage collection</a>). Memory separates them further: Zig, Rust, C, C++, Odin, Nim and Swift use 6 to 19 MB, Objective-C 11 to 27 MB, C# and Kotlin/Native 12 to 25 MB, Go 15 to 22 MB, Python 21 to 33 MB, Common Lisp 24 to 69 MB (its core image), the JVM ports 39 to 85 MB and TypeScript 64 to 124 MB. On the Raspberry Pi the compiled ports tie at 0.063 to 0.069% (Swift 0.077, Objective-C 0.090) with 3.4 to 8.7 MB, while Python (0.319%) and TypeScript (0.748%) cost more than on any Linux host; <a href="#pi">why the Pi is cheapest</a>. What separates the hosts is how much hardware the collector reads every second, not how many processes they run: an idle daemon lists the processes only every 30 s.</p>
-</section>
-
-<section id="procs" aria-labelledby="procs-h">
-  <h2 id="procs-h">Idle with many processes (gpu-box and Raspberry Pi)</h2>
-  <p>The same 15-minute idle measurement on gpu-box with 1,700 extra <code>sleep</code> processes (22:06 to 22:21). Other users' jobs added more during this window than in round 1: 3,723 processes on average (2,637 to 5,632), against 2,180 in round 1. The Raspberry Pi ran the same window with 1,700 added processes (1,885 in all, against 186) at 11:18 to 11:33 on 11 December.</p>
-  <div class="chart">
-    <p class="chart-title">Idle daemon CPU, idle window vs. many-process window (% of one core)</p>
-    <div id="c-procs"></div>
-  </div>
-  <div id="t-procs"></div>
-  <p>Walking <code>/proc</code> for the process and job counts added 0.09 to 0.10 percentage points to every compiled port and 0.11 to 0.13 to Go, C#, Common Lisp, Python and the Kotlin and Java ports, against 0.03 to 0.05 in round 1, when this window held 2,180 processes. TypeScript added 0.05, because its idle window included the garbage collection described above. The compiled ports remain a tie at 0.24 to 0.26%. The walk runs once every 30 s with no client, reading each process's <code>comm</code>, so the cost grows with the process count but stays small at ordinary counts. On the Raspberry Pi the 1,700 added processes added 0.06 to 0.07 points to the compiled ports (0.122 to 0.160%), 0.08 to 0.11 to Kotlin, Java and Common Lisp, about the same 0.03 points per 1,000 processes as on gpu-box; Python and TypeScript came out lower than in their own idle window, inside TypeScript's wide spread (0.58 to 0.93% in its idle window).</p>
-</section>
-
-<section id="tui" aria-labelledby="tui-h">
-  <h2 id="tui-h">Daemon + TUI</h2>
-  <p>Each implementation's TUI attached to its own daemon in a 160x48 tmux pane for 10 minutes (21:36:30 to 21:46:30, after 60 s warm-up), showing both the CPU-sorted process box and the sensors box. Whiskers span five 2-minute sub-windows.</p>
-  <div class="chart">
-    <p class="chart-title">TUI CPU, % of one core (lower is better)</p>
-    <div id="c-tui-cpu"></div>
-  </div>
-  <div class="chart">
-    <p class="chart-title">TUI memory, RSS in MB (lower is better)</p>
-    <div id="c-tui-rss"></div>
-  </div>
-  <div id="t-tui"></div>
-  <div class="chart">
-    <p class="chart-title">Daemon CPU while serving its TUI, % of one core (lower is better)</p>
-    <p class="chart-sub">Adds 2 s process scans, sensor reads, and live frames. The compiled ports' bars differ by less than the run-to-run spread on every host: read them as a tie.</p>
-    <div id="c-tuid-cpu"></div>
-  </div>
-  <div id="t-tuid"></div>
-  <p>Zig is the cheapest TUI on the Mac, gpu-box and nas (0.065 to 0.097% of a core), as in round 1; C, C++, Rust and Odin follow at 0.07 to 0.13%, Nim, Swift, Objective-C and C# at 0.09 to 0.15%, and Go and Kotlin/Native at 0.12 to 0.24%. Common Lisp costs 0.21 to 0.61%, the JVM TUIs 0.24 to 0.48% with 56 to 64 MB, TypeScript 0.67 to 0.81% with 86 to 138 MB, and Python 1.8 to 2.4%. Serving a client lifts each compiled daemon to 0.59 to 0.65% on the Mac, 0.70 to 0.78% on gpu-box and 0.33 to 0.37% on nas, a tie on each host. C#, Go, Kotlin/Native and Common Lisp add up to a further 0.14 points on Linux, the JVM ports up to 0.35, Python and TypeScript up to 0.6. On the Raspberry Pi, C is the cheapest TUI (0.147%, Zig 0.162%), the compiled TUIs cost 0.15 to 0.30%, the JVM TUIs 0.57 to 0.70%, TypeScript 1.78% and Python 4.20%; the compiled daemons serving them cost 0.31 to 0.42%.</p>
-</section>
-
-<section id="fleet" aria-labelledby="fleet-h">
-  <h2 id="fleet-h">Fleet view and remote daemon cost</h2>
-  <p>All sixteen TUIs running <code>--fleet</code> (160x48) for 5 minutes on gpu-box (21:53:35 to 21:58:35) and then on the Mac (21:59:55 to 22:04:55), each holding live TCP connections to its own implementation's daemons on all three hosts. During the same windows the remote daemons on nas and the Mac were sampled with no client, then while watched by one remote fleet TUI.</p>
-  <div class="chart">
-    <p class="chart-title">Fleet view TUI CPU on Mac and gpu-box, % of one core (lower is better)</p>
-    <div id="c-fleet"></div>
-  </div>
-  <div id="t-fleet"></div>
-  <p>The compiled fleet TUIs cost 0.11 to 0.18% of a core on both hosts (Zig lowest, level with C++ on the Mac), Go 0.25 to 0.27%, C# and Kotlin/Native 0.16 to 0.27%, the JVM ports and Common Lisp 0.30 to 0.44%, TypeScript 0.64 to 0.73% and Python 3.1 to 4.9%. The daemons serving them are a tie among the compiled ports (<a href="#ties">tie groups</a>).</p>
-
-  <div class="chart">
-    <p class="chart-title">Remote daemon CPU with one fleet TUI watching over TCP, % of one core</p>
-    <div id="c-fleet-remote"></div>
-  </div>
-  <div id="t-fleet-remote"></div>
-  <p>One remote fleet TUI adds 0.15 to 0.19 percentage points to a compiled daemon on nas and 0.19 to 0.21 on the Mac, with under 1 MB of added memory. Go, C#, both Kotlin builds and Common Lisp add 0.18 to 0.25; Java 0.23 to 0.26; Python 0.35 to 0.49. TypeScript adds 0.27 on the Mac; on nas its no-client baseline was 0.41% this round (0.22% in round 1), so its added 0.09 to 0.20 there is less certain than the others'.</p>
-</section>
-
-<section id="latency" aria-labelledby="latency-h">
-  <h2 id="latency-h">Latency</h2>
-  <p>Every implementation served the same data: the 77,157-row ht-day2 archive imported into a scratch data directory and served by a scratch daemon of that implementation, so each one does exactly the same work. Median of 10 runs (import: 5). The scratch daemons also sample once a second this round. Because wall-clock timing absorbs host load, gaps under ~25% are noise, and every host was busier than in round 1 (load averages of 13 to 35 against 7 to 17), so compare ports within this round.</p>
-  <div class="tablewrap">
-    <table>
-      <caption>Host load during latency runs</caption>
-      <thead><tr><th scope="col">host</th><th scope="col">window</th><th scope="col">1-min load: mean (min-max)</th><th scope="col">processes</th><th scope="col">background jobs</th></tr></thead>
-      <tbody>
-        <tr><th scope="row">Mac (M1 Pro)</th><td>22:05-22:23 (11 ports)</td><td>19.1 (6.6-47.7)</td><td>1,103-1,156</td><td>an unrelated Python job (about 1.3 cores), browser, backup agent</td></tr>
-        <tr><th scope="row">Mac (M1 Pro)</th><td>01:23-01:30 (Java, C#, Kotlin/Native, Kotlin/JVM, Common Lisp)</td><td>17.7 (8.6-26.9)</td><td>1,154-1,187</td><td>other agents' work</td></tr>
-        <tr><th scope="row">gpu-box</th><td>22:21-22:50</td><td>35.4 (11.8-71.0)</td><td>935-3,027</td><td>other users' Chromium and Python jobs (about 3.5 cores)</td></tr>
-        <tr><th scope="row">nas</th><td>22:06-22:33</td><td>12.8 (6.8-19.2)</td><td>417-489</td><td>Python jobs</td></tr>
-        <tr><th scope="row">Raspberry Pi 4 (arm64)</th><td>06:48-08:07 on 11 December (dump, export, summary, import; 12 ports)</td><td>1.1 (0.1-4.0)</td><td>181-192</td><td>the latency harness</td></tr>
-        <tr><th scope="row">Raspberry Pi 4 (arm64)</th><td>09:37-09:47 (first frames, all ports)</td><td>0.7 (0.1-1.8)</td><td>184-195</td><td>the latency harness</td></tr>
-        <tr><th scope="row">Raspberry Pi 4 (arm64)</th><td>11:33-11:49 (Java, C#, Kotlin/JVM, Common Lisp after their arm64 fixes)</td><td>1.9 (0.2-3.4)</td><td>187-195</td><td>the latency harness</td></tr>
-      </tbody>
-    </table>
-  </div>
-  <p class="small">The Mac switched to battery power at 22:17, while Java was running in the main run. Java, C#, both Kotlin builds and Common Lisp were therefore rerun on AC power at 01:23 on 11 December, at a load comparable to the main run, and their Mac rows come from that rerun. Two earlier reruns were discarded: one had an 8-second battery blip and picked a JVM without AOT-cache support for Kotlin/JVM, and both ran at loads of 42 to 258 from other work.</p>
-  <p class="small muted">Metrics: <code>first paint</code> = exec to first rendered 160x48 pty frame; <code>export MB/s</code> = <code>export --csv</code> over one fixed day, output divided by elapsed time; <code>summary</code> = <code>summary --since</code> the same day; <code>import</code> = <code>import-host-telemetry</code> of the archive into a fresh data directory. The export output is the same for every implementation on a host: 9.46 MB for the one-day export on the Mac, 13.39 MB on nas and 16.45 MB on gpu-box. In round 1 the Mac's was 4.74 MB, half as much, because its scratch daemons stepped at 2 s; the rest of the difference between hosts is the different set of series each host collects. Mac export and summary times are therefore not comparable with round 1's.</p>
-
-  <div class="chart"><p class="chart-title">Time to first paint, ms</p><div id="c-lat-first"></div></div>
-  <p>Every natively compiled implementation, C#, Kotlin/Native and Common Lisp included, paints in 30 to 64 ms. TypeScript and Python take 84 to 145 ms to boot their runtimes, and the JVM ports 156 to 271 ms even with an ahead-of-time class cache. Full frames follow 40 to 160 ms later. On the Raspberry Pi everything takes about 3 times as long: Zig, Rust, C, C++, Odin, Go, Nim, Swift, C# and Kotlin/Native paint in 148 to 156 ms and reach a full frame in 279 to 290 ms, Objective-C and Common Lisp in about 340 ms, Python and TypeScript in about 550 ms and the JVM ports in 1.0 s.</p>
-
-  <div class="chart"><p class="chart-title">Export throughput, MB/s</p><div id="c-lat-export"></div></div>
-  <div class="chart"><p class="chart-title"><code>summary</code> over one day, ms</p><div id="c-lat-summary"></div></div>
-  <p>With the formatting gaps closed, C, Zig, Rust, Nim and Swift lead export on Linux at 21 to 32 MB/s, and on the Mac the compiled group, Go included, sits at 21 to 32 MB/s. C# and Go manage 11 to 13 MB/s on Linux, C# 22 MB/s on the Mac. Java, both Kotlin builds and TypeScript manage 6 to 21 MB/s, Common Lisp 4 to 6 MB/s and Python 1.5 to 4 MB/s. C and Nim are among the quickest at <code>summary</code> on every host. The Raspberry Pi exports at 5.7 to 9.0 MB/s from the compiled ports and 0.5 MB/s from Python.</p>
-
-  <div class="chart"><p class="chart-title">Import throughput, rows/s</p><div id="c-lat-import"></div></div>
-  <p>Zig, Rust, C and C++ import 106k to 229k rows/s on every host, Odin, Nim, Swift and Objective-C 73k to 209k, Go 88k to 148k. C# and Kotlin/Native reach 68k to 148k, Java 54k to 113k, Kotlin/JVM and Common Lisp 42k to 78k, TypeScript 38k to 65k and Python 5k to 9k rows/s (9 to 15 s per day of 1-second data). On nas, at nearly twice round 1's load, the tests took a median 1.23 times as long as in round 1 (half of them between 1.13 and 1.34 times); on gpu-box, at twice the load, they took 0.96 times as long, with ports moving both ways. Every port pays the same durable syncs: <code>F_FULLFSYNC</code> on macOS, <code>fsync</code> on Linux. The Raspberry Pi, writing to an SD card, imports 31k to 41k rows/s in the compiled ports and 2k in Python. <code>--dump</code> (in the tables) takes 2.6 s in every compiled port on every host, the Pi included: a floor common to all ports.</p>
-  <div id="t-lat"></div>
-</section>
-
-<section id="size" aria-labelledby="size-h">
-  <h2 id="size-h">Binary size and runtime dependencies</h2>
-  <div class="chart"><p class="chart-title">Self-contained binary size, MB</p><p class="chart-sub">Python, TypeScript, Java and Kotlin/JVM are left out of the bars because they need a 60 to 300 MB runtime (shown in the table).</p><div id="c-size"></div></div>
-  <div id="t-size"></div>
-  <p>C stays near 0.5 MB; Objective-C, C++ and Nim sit near 1 MB; Rust, Zig, Odin and Swift on macOS at 1.2 to 1.8 MB; C# (NativeAOT) and Kotlin/Native at 2.6 to 3.3 MB; Go at about 5 MB. Common Lisp ships its whole SBCL image, 46 MB. Swift on Linux bundles an 8.7 MB runtime, Objective-C on Linux needs a hand-built GNUstep, the JVM ports need a JDK (about 300 MB), and Python and TypeScript need 60 to 100 MB runtimes. Every implementation uses only its standard library except Rust's single <code>libc</code> crate. Most arm64 binaries on the Raspberry Pi are slightly smaller than gpu-box's x86-64 ones (C 0.46 MB, Zig 1.57 MB, Go 4.6 MB, Swift 8.0 MB); Common Lisp's image is 47.1 MB.</p>
-</section>
-
 <section id="machines" aria-labelledby="machines-h">
   <h2 id="machines-h">Test machines and runtime notes</h2>
   <div class="tablewrap">
@@ -295,6 +311,7 @@
     </a>
   </nav>
 </section>
+
 </main>
 
 <footer>

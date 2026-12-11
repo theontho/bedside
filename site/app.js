@@ -211,29 +211,38 @@ function renderPanels(el, panels, opts = {}) {
   }).map(([r]) => r);
   const svgFor = (p, mode) => barSVG(mode === "original" ? p.rows : bestOrder(p.rows),
     { ...opts, max: m, title: (opts.title || "") + (p.title ? ": " + p.title : "") });
-  // A chart can be drawn again (a variant toggle): each column keeps its sort.
-  const modes = el._sortModes || (el._sortModes = []);
+  // One sort button per chart sorts every column at once, each by its own
+  // values; the chart keeps its sort when it is drawn again (a variant toggle).
+  el._sortMode = el._sortMode || "original";
   el._panels = panels;
   el._svgFor = svgFor;
-  el.innerHTML = `<div class="panels">${panels.map((p, k) => {
-    const mode = modes[k] || "original";
-    return `<div class="panel" data-k="${k}" data-mode="${mode}">` +
-      `<div class="panel-head">${p.title ? `<h4>${esc(p.title)}</h4>` : "<span></span>"}${sortButton(mode)}</div>` +
-      `${p.ctx ? `<p class="ctx">${p.ctx}</p>` : ""}<div class="panel-svg">${svgFor(p, mode)}</div></div>`;
-  }).join("")}</div>`;
-  if (el._sortBound) return;
-  el._sortBound = true;
-  el.addEventListener("click", (e) => {
-    const btn = e.target.closest(".sortbtn");
-    if (!btn) return;
-    const pe = btn.closest(".panel");
-    const k = +pe.dataset.k;
-    const mode = pe.dataset.mode === "best" ? "original" : "best";
-    pe.dataset.mode = el._sortModes[k] = mode;
-    btn.outerHTML = sortButton(mode);
-    pe.querySelector(".panel-svg").innerHTML = el._svgFor(el._panels[k], mode);
-    pe.querySelector(".sortbtn").focus();
-  });
+  el.innerHTML = `<div class="panels" style="--cols:${Math.min(panels.length, 4)};--cols2:${Math.min(panels.length, 2)}">${panels.map((p, k) =>
+    `<div class="panel" data-k="${k}">` +
+    `${p.title ? `<h4>${esc(p.title)}</h4>` : ""}` +
+    `${p.ctx ? `<p class="ctx">${p.ctx}</p>` : ""}<div class="panel-svg">${svgFor(p, el._sortMode)}</div></div>`).join("")}</div>`;
+  const chart = el.closest(".chart");
+  const title = chart && chart.querySelector(":scope > .chart-title");
+  let host = title;
+  if (!host) {
+    el.insertAdjacentHTML("afterbegin", '<div class="chart-tools"></div>');
+    host = el.querySelector(".chart-tools");
+  }
+  const old = host.querySelector(".sortbtn");
+  if (old) old.remove();
+  host.insertAdjacentHTML("beforeend", sortButton(el._sortMode));
+  if (!host._sortBound) {
+    host._sortBound = true;
+    host.addEventListener("click", (e) => {
+      const btn = e.target.closest(".sortbtn");
+      if (!btn) return;
+      el._sortMode = el._sortMode === "best" ? "original" : "best";
+      btn.outerHTML = sortButton(el._sortMode);
+      el.querySelectorAll(".panel").forEach((pe) => {
+        pe.querySelector(".panel-svg").innerHTML = el._svgFor(el._panels[+pe.dataset.k], el._sortMode);
+      });
+      host.querySelector(".sortbtn").focus();
+    });
+  }
 }
 
 // Icon button: bars of falling length when sorted best to worst, even rows
@@ -243,7 +252,7 @@ function sortButton(mode) {
   const icon = best
     ? '<rect x="2" y="3" width="12" height="2" rx="1"/><rect x="2" y="7" width="8.5" height="2" rx="1"/><rect x="2" y="11" width="5" height="2" rx="1"/>'
     : '<rect x="2" y="3" width="7" height="2" rx="1"/><rect x="2" y="7" width="12" height="2" rx="1"/><rect x="2" y="11" width="9" height="2" rx="1"/>';
-  const label = best ? "Sorted best to worst; show the original order" : "In the original order; sort best to worst";
+  const label = best ? "Each column sorted best to worst; show the original order" : "In the original order; sort each column best to worst";
   return `<button type="button" class="sortbtn" aria-label="${label}" title="${label}"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="currentColor">${icon}</svg></button>`;
 }
 
