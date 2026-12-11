@@ -1695,8 +1695,13 @@ fn order_fixture(now: i64) -> Vec<(String, String, i64)> {
             side(a("a3", 2, 0, 30) + &a("a4", 2, 5, 40) + &a("a5", 2, 5, 50) + &a("f1", 2, 20, 7) + &a("f2", 1, 0, 8)),
             at(1, 0),
         ),
-        // a resumed subagent: copies of the first one's responses
-        (format!("{p}/sess-a/subagents/agent-2.jsonl"), side(a("f1", 2, 20, 7) + &a("f2", 1, 0, 8) + &a("g1", 1, 30, 9)), at(1, 30)),
+        // a resumed subagent: a copy of the first one's log, then a
+        // response in the minute of its last
+        (
+            format!("{p}/sess-a/subagents/agent-2.jsonl"),
+            side(a("a3", 2, 0, 30) + &a("a4", 2, 5, 40) + &a("a5", 2, 5, 50) + &a("f1", 2, 20, 7) + &a("f2", 1, 0, 8) + &a("g1", 1, 0, 9)),
+            at(1, 30),
+        ),
         // a fork that copies one of two responses of a minute
         (format!("{p}/sess-e.jsonl"), e("e1", 1, 0, 11) + &e("e2", 1, 0, 12) + &e("e3", 1, 3, 13) + &cost_state("sess-e", 0.3), at(1, 5)),
         (format!("{p}/sess-e/subagents/agent-3.jsonl"), side(e("e2", 1, 0, 12) + &e("h1", 0, 0, 14)), at(0, 1)),
@@ -1741,8 +1746,8 @@ type Counted = (BTreeMap<DayKey, DayRow>, Vec<(String, u64, u64, f64, f64)>);
 
 /// Read the fixture to its end, `budget` bytes per pass. `seed` 0: the
 /// logs' real last writes (newest first); otherwise they are shuffled
-/// among the logs (a resumed subagent's still after the one it resumes),
-/// as is the order the logs are made in (a copy after what it copies).
+/// among the logs, as is the order the logs are made in (a copy still
+/// after what it copies).
 fn read_fixture(seed: u64, budget: usize) -> (Counted, u64) {
     let st = setup();
     let now = sys::now();
@@ -1757,12 +1762,6 @@ fn read_fixture(seed: u64, budget: usize) -> (Counted, u64) {
             let j = next(i + 1);
             let (ti, tj) = (logs[i].2, logs[j].2);
             (logs[i].2, logs[j].2) = (tj, ti);
-        }
-        // a resumed subagent's log is written after the one it resumes
-        let (a1, a2) = (logs.iter().position(|l| l.0.ends_with("agent-1.jsonl")).unwrap(), logs.iter().position(|l| l.0.ends_with("agent-2.jsonl")).unwrap());
-        if logs[a1].2 > logs[a2].2 {
-            let (t1, t2) = (logs[a1].2, logs[a2].2);
-            (logs[a1].2, logs[a2].2) = (t2, t1);
         }
     }
     // made in a shuffled order, each copy after its original
@@ -1841,11 +1840,24 @@ fn backlog_order_does_not_change_the_totals() {
                 assert_eq!((g.sessions, g.active_min), (w.sessions, w.active_min), "{what}");
             }
         }
-        for (g, w) in files.iter().zip(&want_files) {
-            if g.0.contains("proj2") {
-                continue;
+        // every log read to its end; a session's totals, estimates and
+        // logged-cost adjustment (its subagents' copies counted in one of
+        // them or another)
+        let per_session = |files: &[(String, u64, u64, f64, f64)]| {
+            let mut m: BTreeMap<String, (u64, f64, f64)> = BTreeMap::new();
+            for (p, _, tok, est, adj) in files {
+                let s = p.split("/subagents/").next().unwrap().trim_end_matches(".jsonl").to_string();
+                let e = m.entry(s).or_default();
+                (e.0, e.1, e.2) = (e.0 + tok, e.1 + est, e.2 + adj);
             }
-            assert!(g.0 == w.0 && g.1 == w.1 && g.2 == w.2 && near(g.3, w.3) && near(g.4, w.4), "seed {seed}: {g:?} vs {w:?}");
+            m
+        };
+        let offsets = |files: &[(String, u64, u64, f64, f64)]| files.iter().map(|f| (f.0.clone(), f.1)).collect::<Vec<_>>();
+        assert_eq!(offsets(&files), offsets(&want_files), "seed {seed}");
+        for ((s, g), (_, w)) in per_session(&files).iter().zip(&per_session(&want_files)) {
+            if !s.contains("proj2") {
+                assert!(g.0 == w.0 && near(g.1, w.1) && near(g.2, w.2), "seed {seed}: {s}: {g:?} vs {w:?}");
+            }
         }
     }
 }
