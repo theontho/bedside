@@ -120,6 +120,11 @@ pub struct Ctx {
     /// Claude: a session that continues another one (moved to the
     /// background): its logged cost includes the other session's
     pub foreign: bool,
+    /// Claude: a turn is in progress (the last entry is the user's prompt or
+    /// a tool result the model has not answered yet, or a response that
+    /// called a tool): the session is working even while its log is quiet
+    /// (a long generation, a long tool run). Not persisted.
+    pub turn_open: bool,
 }
 
 /// Add `x` to the entry for `model`.
@@ -360,12 +365,28 @@ fn claude(line: &[u8], ctx: &mut Ctx, seen: &mut Seen, out: &mut Found) {
         }
         return;
     }
+    // a user entry (prompt or tool result) opens a turn; an interrupted
+    // one ends it. The top-level type comes before the message, so the
+    // line's start tells (without parsing a large tool result).
+    if has(&line[..line.len().min(512)], b"\"type\":\"user\",\"message\"") {
+        ctx.turn_open = !has(line, b"[Request interrupted by user");
+        return;
+    }
     if !has(line, b"\"usage\"") || !has(line, b"\"assistant\"") {
         return;
     }
     let Some(v) = parse(line) else { return };
     if text(&v, &["type"]) != "assistant" {
         return;
+    }
+    // every line of a response carries its stop reason: a tool call keeps
+    // the turn open, anything else (end_turn, max_tokens, ...) ends it
+    if let Some(m) = v.get("message") {
+        match text(m, &["stop_reason"]) {
+            "" => {}
+            "tool_use" => ctx.turn_open = true,
+            _ => ctx.turn_open = false,
+        }
     }
     set_if(&mut ctx.session, text(&v, &["sessionId"]));
     set_if(&mut ctx.cwd, text(&v, &["cwd"]));
@@ -693,6 +714,9 @@ pub fn write_ctx_json(c: &Ctx, s: &mut String) {
     if c.foreign {
         s.push_str(",\"foreign\":true");
     }
+    if c.turn_open {
+        s.push_str(",\"open\":true");
+    }
     s.push('}');
 }
 
@@ -744,6 +768,7 @@ pub fn ctx_from_json(text: &str) -> Option<Ctx> {
         adj: model_list(v.get("adj")),
         pending: matches!(v.get("pending"), Some(Value::Bool(true))),
         foreign: matches!(v.get("foreign"), Some(Value::Bool(true))),
+        turn_open: matches!(v.get("open"), Some(Value::Bool(true))),
     })
 }
 
@@ -753,6 +778,23 @@ mod tests {
 
     fn run(kind: Kind, lines: &[&str]) -> (Ctx, Found) {
         run_seen(kind, lines, &mut Seen::default())
+    }
+
+    #[test]
+    fn claude_turn_is_open_until_a_response_ends_it() {
+        let user = r#"{"parentUuid":null,"isSidechain":false,"type":"user","message":{"role":"user","content":"do it"}}"#;
+        let tool = r#"{"type":"assistant","sessionId":"s","requestId":"r1","message":{"id":"m1","model":"claude-opus-5-5","stop_reason":"tool_use","usage":{"input_tokens":1,"output_tokens":2}}}"#;
+        let result = r#"{"parentUuid":"a","isSidechain":false,"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"ok"}]}}"#;
+        let done = r#"{"type":"assistant","sessionId":"s","requestId":"r2","message":{"id":"m2","model":"claude-opus-5-5","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":2}}}"#;
+        let stop = r#"{"parentUuid":"b","isSidechain":false,"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}"#;
+        for (lines, open) in [(vec![user], true), (vec![user, tool], true), (vec![user, tool, result], true), (vec![user, tool, result, done], false), (vec![user, stop], false)] {
+            let (ctx, _) = run(Kind::Claude, &lines);
+            assert_eq!(ctx.turn_open, open, "{lines:?}");
+        }
+        let (ctx, _) = run(Kind::Claude, &[user]);
+        let mut s = String::new();
+        write_ctx_json(&ctx, &mut s);
+        assert!(ctx_from_json(&s).unwrap().turn_open, "kept in the state file");
     }
 
     fn run_seen(kind: Kind, lines: &[&str], seen: &mut Seen) -> (Ctx, Found) {

@@ -39,6 +39,9 @@ const DISCOVER_SECS: i64 = 30;
 pub const ACTIVE_SECS: i64 = 300;
 /// ... and working when written in the last 30 s (or its processes are busy).
 const WORKING_SECS: i64 = 30;
+/// An open turn (see `Ctx::turn_open`) keeps a running session "working"
+/// this long after its log's last write.
+const OPEN_SECS: i64 = 1800;
 /// Usage dated more than this before the pass is history only: it goes to
 /// the per-day table, not to the per-minute series.
 const LIVE_LAG_SECS: i64 = 600;
@@ -100,6 +103,14 @@ pub fn roots(o: &Opts) -> Vec<(Kind, PathBuf, &'static [&'static str])> {
         (Kind::Copilot, h.join(".copilot/session-state"), &["*", "events.jsonl"]),
         (Kind::Agy, h.join(".gemini/antigravity-cli/brain"), &["*", ".system_generated", "logs", "transcript_full.jsonl"]),
     ]
+}
+
+/// oh-my-pi keeps copies of other machines' sessions in
+/// `~/.omp/agent/sessions/remote-<host>/`: those are counted on their own
+/// machine (and rewritten on every sync), never here.
+fn is_remote_mirror(base: &Path, p: &Path) -> bool {
+    base.ends_with(".omp/agent/sessions")
+        && p.strip_prefix(base).ok().and_then(|r| r.components().next()).is_some_and(|c| c.as_os_str().to_string_lossy().starts_with("remote-"))
 }
 
 /// One row of the per-day table: a local day, kind, model and repository.
@@ -438,6 +449,9 @@ impl Tracker {
             pbuf.clear();
             pbuf.push(&base);
             self.collect_cached(&mut pbuf, pat, &mut v);
+            if kind == Kind::Pi {
+                v.retain(|p| !is_remote_mirror(&base, p));
+            }
             found.extend(v.into_iter().map(|p| (kind, p)));
         }
         for f in &mut self.files {
@@ -984,6 +998,7 @@ impl Tracker {
                 e.branch = f.ctx.branch.clone();
                 e.model = f.ctx.model.clone();
                 e.title = f.ctx.title.clone();
+                e.open = f.ctx.turn_open;
                 e.main = true;
                 if k == Kind::Claude {
                     e.launch = f.path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1056,7 +1071,10 @@ impl Tracker {
             l.repo = repo;
             l.worktree = wt;
             let busy = l.cpu.is_some_and(|c| c > 5.0);
-            l.state = if l.last >= now - WORKING_SECS || (l.pid > 0 && busy) {
+            // a running agent whose turn is open is working while its log is
+            // quiet (a long generation or tool run), for up to OPEN_SECS
+            let open = l.pid > 0 && l.open && l.last >= now - OPEN_SECS;
+            l.state = if l.last >= now - WORKING_SECS || (l.pid > 0 && busy) || open {
                 "working"
             } else if l.pid > 0 {
                 "idle"
@@ -1085,6 +1103,23 @@ impl Tracker {
             json::write_str(&mut s, &p);
             s.push('\t');
             parse::write_ctx_json(&f.ctx, &mut s);
+            s.push('\n');
+        }
+        // per-minute tokens of the last hour, and each log's start hash: the
+        // graphs and tokens/min survive a restart, a rewrite after one too
+        for f in &self.files {
+            if f.spark.is_empty() && f.head == 0 {
+                continue;
+            }
+            s.push_str("S\t");
+            json::write_str(&mut s, &f.path.to_string_lossy());
+            let _ = write!(s, "\t{:x}\t", f.head);
+            write_minutes(&mut s, &f.spark);
+            s.push('\n');
+        }
+        if !self.spark.is_empty() {
+            s.push_str("P\t");
+            write_minutes(&mut s, &self.spark);
             s.push('\n');
         }
         for ((d, k, m, r), row) in &self.days {
@@ -1168,6 +1203,13 @@ impl Tracker {
             self.index.insert(f.path.clone(), self.files.len());
             self.files.push(f);
         }
+        for (path, head, spark) in st.minutes {
+            if let Some(&i) = self.index.get(&path) {
+                self.files[i].head = head;
+                self.files[i].spark = spark;
+            }
+        }
+        self.spark = st.spark;
     }
 
     pub fn shutdown(&mut self) {
@@ -1199,6 +1241,8 @@ struct Live {
     last: i64,
     main_mtime: i64,
     main: bool,
+    /// the main log's turn is in progress
+    open: bool,
     /// Claude: the project folder of the main log (the launch directory,
     /// each non-alphanumeric character as '-')
     launch: String,
@@ -1231,6 +1275,7 @@ impl Default for Live {
             last: 0,
             main_mtime: 0,
             main: false,
+            open: false,
             launch: String::new(),
             subs: 0,
             cpu: None,
@@ -1406,6 +1451,27 @@ pub struct State {
     /// OpenCode databases: path, cursor (ms) and the ids counted near it
     pub opencode: Vec<(PathBuf, i64, opencode::Counted)>,
     pub seen: parse::Seen,
+    /// `S` lines: a log's per-minute tokens and start hash
+    pub minutes: Vec<(PathBuf, u64, Minutes)>,
+    /// `P` line: the host's per-minute tokens
+    pub spark: Vec<(i64, u64)>,
+}
+
+/// Per-minute token totals: (Unix minute, tokens).
+pub type Minutes = Vec<(i64, u64)>;
+
+/// "minute:tokens,..." (an `S` or `P` line's list).
+fn write_minutes(s: &mut String, v: &[(i64, u64)]) {
+    for (i, (m, t)) in v.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        let _ = write!(s, "{m}:{t}");
+    }
+}
+
+fn read_minutes(s: &str) -> Vec<(i64, u64)> {
+    s.split(',').filter_map(|e| e.split_once(':')).filter_map(|(m, t)| Some((m.parse().ok()?, t.parse().ok()?))).collect()
 }
 
 fn unq(s: &str) -> Option<String> {
@@ -1472,6 +1538,12 @@ pub fn parse_state(text: &str) -> State {
                 }
                 st.opencode.push((PathBuf::from(path), cursor, ids));
             }
+            Some("S") if f.len() == 4 => {
+                let Some(path) = unq(f[1]) else { continue };
+                let head = u64::from_str_radix(f[2], 16).unwrap_or(0);
+                st.minutes.push((PathBuf::from(path), head, read_minutes(f[3])));
+            }
+            Some("P") if f.len() == 2 => st.spark = read_minutes(f[1]),
             Some("K") if f.len() == 3 => {
                 let Some(day) = num(1) else { continue };
                 for h in f[2].split(',').filter_map(|x| u64::from_str_radix(x, 16).ok()) {
