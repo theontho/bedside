@@ -1332,3 +1332,281 @@ fn scaling_with_a_year_of_logs() {
     tr.reconcile(now + 300);
     println!("reconcile of {} pending logs: {:?}", n * 3 / 4, t2.elapsed());
 }
+
+// ---------------------------------------------------------------- mod.rs pieces
+//
+// Unit tests of single parts of the tracker (agents/mod.rs): the rules
+// above are checked end to end, these pin down the edges of each one.
+
+/// The last local midnight at or before `t`.
+fn local_midnight(t: i64) -> i64 {
+    let tm = sys::local_tm(t);
+    let m = t - (tm.hour * 3600 + tm.min * 60 + tm.sec) as i64;
+    // a DST change earlier in the day moves the wall clock by an hour
+    [m, m - 3600, m + 3600].into_iter().find(|&c| local_day(c - 1) != local_day(c)).unwrap_or(m)
+}
+
+/// A session that runs past local midnight is a session on both days;
+/// each day counts its own requests and active minutes.
+#[test]
+fn day_rows_roll_over_at_local_midnight() {
+    let st = setup();
+    let now = sys::now();
+    let m = local_midnight(now);
+    let (before, after) = (local_day(m - 1), local_day(m));
+    assert_ne!(before, after);
+    let cl = st.home.join(".claude/projects/-nonexistent-u-proj/sess-a.jsonl");
+    // two minutes before midnight, then two responses in its first minute
+    append(&cl, &(claude_line(m - 90, "1", 1) + &claude_line(m - 30, "2", 2) + &claude_line(m + 10, "3", 4) + &claude_line(m + 20, "4", 8)));
+    let other = st.home.join(".claude/projects/-nonexistent-u-proj/sess-b.jsonl");
+    append(&other, &claude_line(m + 30, "5", 16).replace("sess-a", "sess-b"));
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(now);
+    let row = |d: &str| tr.days.get(&(d.to_string(), Kind::Claude, "claude-haiku-5-5".into(), "/nonexistent/u/proj".into())).cloned().unwrap();
+    let (y, t) = (row(&before), row(&after));
+    assert_eq!((y.u.out, y.reqs, y.sessions, y.active_min), (3, 2, 1, 2));
+    assert_eq!((t.u.out, t.reqs, t.sessions, t.active_min), (28, 3, 2, 2), "sess-a again, and sess-b");
+    assert_eq!(tr.days.len(), 2);
+    // a day row sum saturates
+    let mut big = DayRow { reqs: u64::MAX - 1, ..DayRow::default() };
+    big.add(&t);
+    assert_eq!(big.reqs, u64::MAX);
+}
+
+/// The periods are calendar days back from today, both ends included;
+/// a custom period is added unless it is one of the usual ones; `oldest`
+/// is the first day row's day, and absent without rows; the `days` table
+/// starts on the local day of `since`.
+#[test]
+fn period_totals_and_their_edges() {
+    let st = setup();
+    let now = sys::now();
+    let mut tr = Tracker::new(opts(&st));
+    let mut o = String::new();
+    tr.write_json_with_jobs(&mut o, now, 0, false, &[], crate::proto::AGENTS_PERIODS, 0);
+    assert!(!o.contains("\"oldest\""), "{o}");
+    let row = |out: u64| DayRow { u: Usage { out, ..Usage::default() }, reqs: 1, sessions: 1, active_min: 1 };
+    for (ago, out) in [(0, 1), (1, 2), (6, 4), (7, 8), (29, 16), (30, 32)] {
+        tr.days.insert((local_day(now - ago * 86400), Kind::Claude, "m".into(), "/r".into()), row(out));
+    }
+    tr.days.insert((local_day(now), Kind::Codex, "m".into(), "/r".into()), row(100));
+    let periods = |tr: &mut Tracker, days: u16, since: i64| {
+        let mut o = String::new();
+        tr.write_json_with_jobs(&mut o, now, since, false, &[], crate::proto::AGENTS_PERIODS, days);
+        json::parse(&o).unwrap()
+    };
+    let v = periods(&mut tr, 1, 0);
+    let ps = v.get("periods").and_then(json::Value::as_arr).unwrap();
+    // (name, from, "kind:out ...")
+    let got: Vec<(String, String, String)> = ps
+        .iter()
+        .map(|p| {
+            let kinds = p.get("kinds").and_then(json::Value::as_arr).unwrap();
+            let outs: Vec<String> = kinds.iter().map(|k| format!("{}:{}", k.str_of("kind"), k.num_of("out").unwrap())).collect();
+            (p.str_of("name").to_string(), p.str_of("from").to_string(), outs.join(" "))
+        })
+        .collect();
+    let day = |ago: i64| local_day(now - ago * 86400);
+    let want = |name: &str, ago: i64, outs: &str| (name.to_string(), day(ago), outs.to_string());
+    assert_eq!(
+        got,
+        [
+            want("today", 0, "claude:1 codex:100"),
+            want("yesterday", 1, "claude:2"),
+            want("7d", 6, "claude:7 codex:100"),
+            want("30d", 29, "claude:31 codex:100"),
+            want("1d", 0, "claude:1 codex:100"),
+        ]
+    );
+    assert_eq!(v.str_of("oldest"), day(30));
+    assert_eq!(v.get("days").and_then(json::Value::as_arr).map(|d| d.len()), Some(0), "since 0: no table");
+    // 7 is one of the usual periods; the table from yesterday's local day
+    let v = periods(&mut tr, 7, now - 86400);
+    assert_eq!(v.get("periods").and_then(json::Value::as_arr).unwrap().len(), 4);
+    let days = v.get("days").and_then(json::Value::as_arr).unwrap();
+    let mut listed: Vec<(&str, &str)> = days.iter().map(|d| (d.str_of("day"), d.str_of("kind"))).collect();
+    listed.sort();
+    let (y, t) = (day(1), day(0));
+    assert_eq!(listed, [(y.as_str(), "claude"), (t.as_str(), "claude"), (t.as_str(), "codex")]);
+}
+
+/// At a save, day rows past the retention are dropped; today and the two
+/// days before stay in the state file; older ones go to the days file.
+#[test]
+fn saved_day_rows_split_between_state_and_days_files() {
+    let st = setup();
+    let now = sys::now();
+    let mut tr = Tracker::new(opts(&st));
+    for ago in [0, 2, 3, 29, 31] {
+        tr.days.insert((local_day(now - ago * 86400), Kind::Pi, "m".into(), "/r".into()), DayRow { reqs: ago as u64 + 1, ..DayRow::default() });
+    }
+    tr.save(now);
+    let dir = st.data.join("agents");
+    let lines = |f: &str| -> Vec<String> {
+        let text = std::fs::read_to_string(dir.join(f)).unwrap();
+        text.lines().filter(|l| l.starts_with("D\t")).map(|l| l.split('\t').nth(1).unwrap().to_string()).collect()
+    };
+    let day = |ago: i64| local_day(now - ago * 86400);
+    assert_eq!(lines(STATE_FILE), [day(2), day(0)]);
+    assert_eq!(lines(DAYS_FILE), [day(29), day(3)]);
+    assert_eq!(tr.days.len(), 4, "the row past the 30 days is gone");
+}
+
+/// The cold file takes the logs quiet for a week that are read to their
+/// end, with nothing pending and no minutes of the last hour. It is chosen
+/// again at most daily, or sooner once COLD_BATCH quiet logs wait.
+#[test]
+fn cold_file_rules_and_cadence() {
+    let st = setup();
+    let now = sys::now();
+    let mut tr = Tracker::new(opts(&st));
+    let quiet = now - COLD_SECS - 60;
+    let add = |tr: &mut Tracker, name: &str, mtime: i64, edit: &dyn Fn(&mut tail::Tail)| {
+        let mut f = tail::Tail::new(PathBuf::from(format!("/nonexistent/logs/{name}.jsonl")), Kind::Claude);
+        (f.mtime, f.off, f.size) = (mtime, 10, 10);
+        edit(&mut f);
+        tr.index.insert(f.path.clone(), tr.files.len());
+        tr.files.push(f);
+    };
+    add(&mut tr, "quiet", quiet, &|_| {});
+    add(&mut tr, "recent", now - COLD_SECS + 60, &|_| {});
+    add(&mut tr, "unread", quiet, &|f| f.off = 5);
+    add(&mut tr, "skipping", quiet, &|f| f.skipping = true);
+    add(&mut tr, "pending", quiet, &|f| f.ctx.pending = true);
+    add(&mut tr, "minutes", quiet, &|f| f.spark.push((now / 60, [1, 0, 0])));
+    let cold = |tr: &Tracker| tr.files.iter().filter(|f| f.cold).map(|f| f.path.file_stem().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+    let cold_lines = || std::fs::read_to_string(st.data.join("agents").join(COLD_FILE)).unwrap().matches("\nC\t").count();
+    tr.save_cold(now);
+    assert_eq!(cold(&tr), ["quiet"]);
+    assert_eq!(cold_lines(), 1);
+    // within the day: not chosen again
+    tr.files[1].mtime = quiet;
+    tr.save_cold(now + 3600);
+    assert_eq!(cold(&tr), ["quiet"]);
+    // ... unless COLD_BATCH quiet logs wait in the state file
+    for i in 0..COLD_BATCH - 2 {
+        add(&mut tr, &format!("batch-{i:03}"), quiet, &|_| {});
+    }
+    tr.save_cold(now + 7200);
+    assert_eq!(cold(&tr).len(), 1, "one short of the batch");
+    add(&mut tr, "batch-last", quiet, &|_| {});
+    tr.save_cold(now + 7200);
+    assert_eq!(cold(&tr).len(), COLD_BATCH + 1);
+    assert_eq!(cold_lines(), COLD_BATCH + 1);
+    // a day later: chosen again, the unread log now read to its end
+    tr.files[2].off = 10;
+    tr.save_cold(now + 7200 + COLD_EVERY_SECS);
+    assert_eq!(cold(&tr).len(), COLD_BATCH + 2);
+}
+
+/// Reconciling a session's logged cost: the estimate is the sum over its
+/// log and the logs below `<session>/` (not a sibling session whose name
+/// starts the same); it waits until each of them is read; a lower logged
+/// figure takes back what an earlier one added; a session that continues
+/// another one, or a subagent, is skipped; a day past the retention keeps
+/// its row as it is.
+#[test]
+fn reconcile_finds_a_sessions_logs_and_adjusts_its_day() {
+    let st = setup();
+    let now = sys::now();
+    let mut tr = Tracker::new(opts(&st));
+    let add = |tr: &mut Tracker, path: &str, cost: f64, edit: &dyn Fn(&mut tail::Tail)| {
+        let mut f = tail::Tail::new(PathBuf::from(path), Kind::Claude);
+        (f.off, f.size, f.mtime) = (10, 10, now - 100);
+        f.ctx.cwd = "/nonexistent/p".into();
+        f.ctx.last_ts = now - 100;
+        f.ctx.costs = vec![("m".into(), cost)];
+        edit(&mut f);
+        tr.index.insert(f.path.clone(), tr.files.len());
+        tr.files.push(f);
+        tr.files.len() - 1
+    };
+    let log = |f: &mut tail::Tail, usd: f64| {
+        f.ctx.logged = vec![("m".into(), usd)];
+        f.ctx.pending = true;
+    };
+    let a = add(&mut tr, "/nonexistent/p/sess-a.jsonl", 0.1, &|f| log(f, 0.5));
+    add(&mut tr, "/nonexistent/p/sess-a/subagents/agent-1.jsonl", 0.15, &|f| f.ctx.sub = true);
+    let unread = add(&mut tr, "/nonexistent/p/sess-a/subagents/agent-2.jsonl", 0.05, &|f| {
+        f.ctx.sub = true;
+        f.off = 0;
+    });
+    // another session, not read yet and expensive: not one of sess-a's logs
+    add(&mut tr, "/nonexistent/p/sess-a-2.jsonl", 9.0, &|f| f.off = 0);
+    let repo = tr.repo_of("/nonexistent/p").0;
+    let key = (local_day(now - 100), Kind::Claude, "m".to_string(), repo.clone());
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+
+    tr.reconcile(now);
+    assert!(tr.files[a].ctx.pending && tr.days.is_empty(), "a subagent log is not read to its end");
+    tr.files[unread].off = 10;
+    tr.reconcile(now);
+    let f = &tr.files[a];
+    assert!(!f.ctx.pending);
+    // logged 0.5 over an estimate of 0.1 + 0.15 + 0.05
+    assert!(near(tr.days[&key].u.cost.unwrap(), 0.2) && near(f.ctx.sum.cost.unwrap(), 0.2) && near(parse::get_of(&f.ctx.adj, "m"), 0.2));
+    // a lower figure: back to the estimate, not below
+    log(&mut tr.files[a], 0.25);
+    tr.reconcile(now);
+    assert!(near(tr.days[&key].u.cost.unwrap(), 0.0) && near(parse::get_of(&tr.files[a].ctx.adj, "m"), 0.0));
+
+    // continues another session / a subagent: cleared, nothing added
+    let b = add(&mut tr, "/nonexistent/p/sess-b.jsonl", 0.0, &|f| {
+        log(f, 3.0);
+        f.ctx.foreign = true;
+    });
+    let sub = add(&mut tr, "/nonexistent/p/sess-c/subagents/agent-1.jsonl", 0.0, &|f| {
+        log(f, 3.0);
+        f.ctx.sub = true;
+    });
+    // its last response is past the retention
+    let old = add(&mut tr, "/nonexistent/p/sess-d.jsonl", 0.0, &|f| {
+        log(f, 1.0);
+        f.ctx.last_ts = now - 40 * 86400;
+    });
+    let rows = tr.days.len();
+    tr.reconcile(now);
+    assert!(!tr.files[b].ctx.pending && !tr.files[sub].ctx.pending && !tr.files[old].ctx.pending);
+    assert_eq!((tr.files[b].ctx.sum.cost, tr.files[sub].ctx.sum.cost), (None, None));
+    assert_eq!(tr.files[old].ctx.sum.cost, Some(1.0));
+    assert_eq!(tr.days.len(), rows, "no row for a day past the retention");
+}
+
+/// The live list's claiming: processes in one directory take its sessions
+/// newest first, one each; a process of another kind takes none; a
+/// process left without a log is listed on its own; a recent session no
+/// process took is listed without one. Working rows come first, then the
+/// newest write.
+#[test]
+fn live_processes_claim_sessions_newest_first() {
+    let st = setup();
+    let now = sys::now();
+    let line = |sess: &str, id: &str, t: i64| claude_line(t, id, 5).replace("/nonexistent/u/proj", "/nonexistent/c").replace("sess-a", sess);
+    for (sess, id, age) in [("s-old", "1", 600), ("s-new", "2", 100)] {
+        let p = st.home.join(format!(".claude/projects/-nonexistent-c/{sess}.jsonl"));
+        append(&p, &line(sess, id, now - age));
+        set_mtime(&p, now - age);
+    }
+    let cx = st.home.join(".codex/sessions/2026/12/08/rollout-c.jsonl");
+    append(
+        &cx,
+        &(format!(r#"{{"timestamp":"{}","type":"session_meta","payload":{{"id":"th-c","cwd":"/nonexistent/d"}}}}"#, iso(now))
+            + "\n"
+            + &codex_lines(now, 10, 1)),
+    );
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(now);
+    let agent = |kind: Kind, pid: i32, cwd: &str| procs::Agent { kind: Some(kind), pid, cwd: cwd.into(), rss: 1, nprocs: 1, ..procs::Agent::default() };
+    tr.procs = vec![
+        agent(Kind::Claude, 1, "/nonexistent/c"),
+        agent(Kind::Claude, 2, "/nonexistent/c/"),
+        agent(Kind::Claude, 3, "/nonexistent/c"),
+        agent(Kind::Codex, 4, "/nonexistent/c"),
+    ];
+    // pid 3 is busy: working without a log
+    tr.cpu_pct.insert((3, 0), 50.0);
+    let live = tr.live(now, 0);
+    let rows: Vec<(i32, &str, &str)> = live.iter().map(|l| (l.pid, l.session.as_str(), l.state)).collect();
+    // (a process without a log has no last write: last of its group)
+    assert_eq!(rows, [(0, "th-c", "working"), (3, "", "working"), (1, "s-new", "idle"), (2, "s-old", "idle"), (4, "", "idle")]);
+}

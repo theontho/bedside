@@ -1850,7 +1850,13 @@ mod tests {
         // the append past the hour seals it
         for t in hour..hour + 3600 + 10 {
             let off = t - hour;
-            let cpu = if off < 1800 { 200 } else if off < 3240 { 600 } else { MISSING };
+            let cpu = if off < 1800 {
+                200
+            } else if off < 3240 {
+                600
+            } else {
+                MISSING
+            };
             db.append(&mut reg, t, &[cpu, 5, 100, 60, 200]).unwrap();
         }
         db.close();
