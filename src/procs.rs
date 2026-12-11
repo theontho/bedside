@@ -25,6 +25,8 @@ use crate::sensors::field;
 use crate::sys;
 use std::collections::HashMap;
 use std::fmt::Write as _;
+#[cfg(unix)]
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 
 /// Signal numbers for the signal menu (Windows has no kill(2): see
 /// `crate::win::procs::signal` for what each one does there).
@@ -105,8 +107,10 @@ pub struct Proc {
 }
 
 impl Proc {
+    /// Linux `comm` may hold any byte but NUL: control characters become
+    /// '?' so a name never carries a terminal escape sequence.
     fn set_name(&mut self, s: &[u8]) {
-        self.name = String::from_utf8_lossy(sys::utf8_prefix(s, 32)).into_owned();
+        self.name = no_controls(String::from_utf8_lossy(sys::utf8_prefix(s, 32)).into_owned(), '?');
     }
 
     /// The value a sort key ranks by (higher first); -1 when unknown.
@@ -266,7 +270,18 @@ pub fn cmdline(raw: &[u8], max: usize) -> String {
     }
     let n = s.len().min(max);
     let b: Vec<u8> = s[..n].iter().map(|&ch| if ch < 0x20 || ch == 0x7f { b' ' } else { ch }).collect();
-    String::from_utf8_lossy(sys::utf8_prefix(&b, n)).into_owned()
+    no_controls(String::from_utf8_lossy(sys::utf8_prefix(&b, n)).into_owned(), ' ')
+}
+
+/// `s` with C0, DEL and C1 control characters replaced by `with` (C1 ones
+/// arrive UTF-8 encoded, so a byte filter alone misses them; some terminals
+/// act on them like ESC sequences).
+fn no_controls(s: String, with: char) -> String {
+    let ctrl = |c: char| c < ' ' || ('\u{7f}'..='\u{9f}').contains(&c);
+    if !s.contains(ctrl) {
+        return s;
+    }
+    s.chars().map(|c| if ctrl(c) { with } else { c }).collect()
 }
 
 /// macOS KERN_PROCARGS2 buffer: i32 argc, exec path, NULs, argc strings.
@@ -307,7 +322,7 @@ pub fn proc_args2(raw: &[u8], max: usize) -> String {
     }
     o.truncate(max);
     let n = o.len();
-    String::from_utf8_lossy(sys::utf8_prefix(&o, n)).into_owned()
+    no_controls(String::from_utf8_lossy(sys::utf8_prefix(&o, n)).into_owned(), ' ')
 }
 
 /// A process's metadata from libproc (macOS), as the helper's `M` query
@@ -592,7 +607,7 @@ impl Users {
 
 // ---------------------------------------------------------------- scanner
 
-#[derive(Clone, Copy)]
+#[derive(Default)]
 struct Prev {
     start: u64,
     /// Linux clock ticks; macOS ns
@@ -604,13 +619,27 @@ struct Prev {
     energy: Option<u64>,
     io_denied: bool,
     /// Linux: /proc/<pid>/stat kept open (pread is ~2.5x cheaper than
-    /// openat + read + close); owned by whichever map holds the entry
-    stat_fd: i32,
+    /// openat + read + close); closed with the entry. Counted in
+    /// `Scanner::open_fds`, so taken out (or closed) through the scanner.
+    #[cfg(unix)]
+    stat_fd: Option<OwnedFd>,
+    /// Linux: /proc/<pid>/io kept open the same way (read only for a
+    /// process that used CPU since the last scan)
+    #[cfg(unix)]
+    io_fd: Option<OwnedFd>,
 }
 
-impl Default for Prev {
-    fn default() -> Prev {
-        Prev { start: 0, cpu: 0, rd: None, wr: None, energy: None, io_denied: false, stat_fd: -1 }
+impl Prev {
+    /// The readings without the fds.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn values(&self) -> Prev {
+        Prev {
+            #[cfg(unix)]
+            stat_fd: None,
+            #[cfg(unix)]
+            io_fd: None,
+            ..*self
+        }
     }
 }
 
@@ -698,7 +727,9 @@ pub struct Scanner {
     root: String,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     dtks: Vec<u64>,
-    proc_fd: i32,
+    #[cfg(unix)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    proc_fd: Option<OwnedFd>,
     page: u64,
     /// stat files kept open, and how many may be (below RLIMIT_NOFILE)
     pub open_fds: usize,
@@ -763,7 +794,8 @@ impl Scanner {
             energy_est: sys::IS_LINUX,
             root: root.to_string(),
             dtks: Vec::new(),
-            proc_fd: -1,
+            #[cfg(unix)]
+            proc_fd: None,
             page: 4096,
             open_fds: 0,
             fd_budget: 0,
@@ -792,8 +824,12 @@ impl Scanner {
         #[cfg(target_os = "linux")]
         {
             let croot = std::ffi::CString::new(root).unwrap_or_default();
-            // SAFETY: croot is NUL-terminated; flags are valid for open(2).
-            s.proc_fd = unsafe { libc::open(croot.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+            // SAFETY: croot is NUL-terminated; flags are valid for open(2); a
+            // returned fd is new and owned by nothing else.
+            s.proc_fd = unsafe {
+                let fd = libc::open(croot.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC);
+                (fd >= 0).then(|| OwnedFd::from_raw_fd(fd))
+            };
             // SAFETY: sysconf has no memory arguments.
             let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
             if ps > 0 {
@@ -824,15 +860,18 @@ impl Scanner {
         s
     }
 
+    /// Close the fds the entries of `map` hold (the entries stay).
     fn close_fds(map: &mut HashMap<i32, Prev, sys::FastBuildHasher>, open_fds: &mut usize) {
+        #[cfg(unix)]
         for v in map.values_mut() {
-            if v.stat_fd >= 0 {
-                // SAFETY: the fd is owned by this entry.
-                unsafe { libc::close(v.stat_fd) };
-                v.stat_fd = -1;
-                *open_fds = open_fds.saturating_sub(1);
+            for fd in [&mut v.stat_fd, &mut v.io_fd] {
+                if fd.take().is_some() {
+                    *open_fds = open_fds.saturating_sub(1);
+                }
             }
         }
+        #[cfg(not(unix))]
+        let _ = (map, open_fds);
     }
 
     /// Forget previous readings (a scan after a long pause would average
@@ -929,72 +968,55 @@ impl Scanner {
         }
     }
 
+    /// The process root's fd, for openat (-1 when it could not be opened).
+    #[cfg(target_os = "linux")]
+    fn proc_raw(&self) -> i32 {
+        self.proc_fd.as_ref().map_or(-1, |f| f.as_raw_fd())
+    }
+
     #[cfg(target_os = "linux")]
     fn scan_linux(&mut self, dt: f64, cpu_w: Option<f64>) {
-        if self.proc_fd < 0 {
+        let pfd = self.proc_raw();
+        if pfd < 0 {
             return;
         }
         let Ok(croot) = std::ffi::CString::new(self.root.as_str()) else { return };
-        // SAFETY: croot is NUL-terminated.
-        let dir = unsafe { libc::opendir(croot.as_ptr()) };
-        if dir.is_null() {
-            return;
-        }
+        let Some(dir) = sys::ProcDir::open(&croot) else { return };
         let mut total_dticks: u64 = 0;
         let mut buf = [0u8; 1024];
         self.dtks.clear();
-        loop {
-            // SAFETY: dir is a live DIR* from opendir; readdir returns NULL at end.
-            let ent = unsafe { libc::readdir(dir) };
-            if ent.is_null() {
-                break;
-            }
-            // SAFETY: d_name is NUL-terminated inside dirent.
-            let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
-            if !name.first().is_some_and(u8::is_ascii_digit) {
-                continue;
-            }
-            let Some(pid) = parse_i32_bytes(name) else { continue };
+        for e in dir {
+            let pid = e.pid;
+            let name = e.name();
             // the stat fd kept from the last scan (a read fails once its
             // process is gone, even if the pid was reused), else open it
-            let mut fd = -1;
+            let mut fd: Option<OwnedFd> = None;
             let mut n: Option<usize> = None;
             let old = if let Some(o) = self.prev.get_mut(&pid) {
-                let copy = *o;
-                if o.stat_fd >= 0 {
-                    fd = o.stat_fd;
-                    o.stat_fd = -1;
-                    n = pread_all(fd, &mut buf);
-                    if n.is_none() {
-                        // SAFETY: fd was owned by the entry, now by us.
-                        unsafe { libc::close(fd) };
+                if let Some(f) = o.stat_fd.take() {
+                    n = pread_all(f.as_fd(), &mut buf);
+                    if n.is_some() {
+                        fd = Some(f);
+                    } else {
+                        // f closes here
                         self.open_fds = self.open_fds.saturating_sub(1);
-                        fd = -1;
                     }
                 }
-                Some(copy)
+                Some(o.values())
             } else {
                 None
             };
             if n.is_none() {
-                fd = open_at_parts(self.proc_fd, name, b"/stat");
-                if fd < 0 {
-                    continue;
-                }
-                n = pread_all(fd, &mut buf);
-                if n.is_none() || self.open_fds >= self.fd_budget {
-                    // SAFETY: fd was opened above.
-                    unsafe { libc::close(fd) };
-                    fd = -1;
-                } else {
+                let Some(f) = open_at_parts(pfd, name, b"/stat") else { continue };
+                n = pread_all(f.as_fd(), &mut buf);
+                if n.is_some() && self.open_fds < self.fd_budget {
+                    fd = Some(f);
                     self.open_fds += 1;
                 }
             }
             let Some(n) = n else { continue };
             let Some(st) = parse_stat(&buf[..n]) else {
-                if fd >= 0 {
-                    // SAFETY: fd is ours.
-                    unsafe { libc::close(fd) };
+                if fd.take().is_some() {
                     self.open_fds = self.open_fds.saturating_sub(1);
                 }
                 continue;
@@ -1003,11 +1025,12 @@ impl Scanner {
             let mut p = Proc { pid, ppid: st.ppid, state, threads: st.threads, mem: Some(st.rss_pages * self.page), ..Default::default() };
             p.set_name(st.comm);
             p.time_s = Some(st.ticks as f64 / 100.0);
-            let same = old.is_some_and(|o| o.start == st.start);
+            let same = old.as_ref().is_some_and(|o| o.start == st.start);
+            let o = old.unwrap_or_default();
             let mut np = Prev { start: st.start, cpu: st.ticks, stat_fd: fd, ..Default::default() };
             let mut dtk_for_energy = u64::MAX;
             if same && dt > 0.0 {
-                let dtk = st.ticks.saturating_sub(old.unwrap().cpu);
+                let dtk = st.ticks.saturating_sub(o.cpu);
                 total_dticks += dtk;
                 dtk_for_energy = dtk;
                 p.cpu = Some((dtk as f64 / 100.0 / dt * 100.0) as f32);
@@ -1015,20 +1038,43 @@ impl Scanner {
             // storage I/O: readable for our own processes only; a denied
             // process is not retried. /proc/<pid>/io sums every thread and
             // costs as much as stat, so a process that used no CPU since the
-            // last scan (it cannot have issued I/O) keeps its counters
-            let o = old.unwrap_or_default();
+            // last scan (it cannot have issued I/O) keeps its counters.
+            // The io fd kept from the last scan, if the same process (one
+            // left in prev is closed after the scan)
+            let mut io_fd = if same { self.prev.get_mut(&pid).and_then(|e| e.io_fd.take()) } else { None };
             let idle = same && st.ticks == o.cpu && !o.io_denied;
             if idle {
                 np.rd = o.rd;
                 np.wr = o.wr;
                 np.io_denied = o.io_denied;
+                np.io_fd = io_fd;
                 if dt > 0.0 && np.rd.is_some() {
                     p.rd = Some(0.0);
                     p.wr = Some(0.0);
                 }
             } else if !(same && o.io_denied) {
                 let mut ib = [0u8; 512];
-                match read_at_parts(self.proc_fd, name, b"/io", &mut ib) {
+                let mut got = None;
+                if let Some(f) = io_fd.take() {
+                    got = pread_all(f.as_fd(), &mut ib);
+                    if got.is_some() {
+                        io_fd = Some(f);
+                    } else {
+                        // f closes here
+                        self.open_fds = self.open_fds.saturating_sub(1);
+                    }
+                }
+                if got.is_none()
+                    && let Some(f) = open_at_parts(pfd, name, b"/io")
+                {
+                    got = pread_all(f.as_fd(), &mut ib);
+                    if got.is_some() && self.open_fds < self.fd_budget {
+                        io_fd = Some(f);
+                        self.open_fds += 1;
+                    }
+                }
+                np.io_fd = io_fd;
+                match got {
                     Some(k) => {
                         if let Some(io) = parse_io(&ib[..k]) {
                             np.rd = Some(io[0]);
@@ -1046,6 +1092,9 @@ impl Scanner {
                 }
             } else {
                 np.io_denied = true;
+                if io_fd.take().is_some() {
+                    self.open_fds = self.open_fds.saturating_sub(1);
+                }
             }
             p.rdtot = np.rd;
             p.wrtot = np.wr;
@@ -1053,8 +1102,6 @@ impl Scanner {
             self.list.push(p);
             self.dtks.push(dtk_for_energy);
         }
-        // SAFETY: dir came from opendir above.
-        unsafe { libc::closedir(dir) };
         // energy estimate: package power split by each process's CPU time
         if let Some(w) = cpu_w
             && total_dticks > 0
@@ -1145,7 +1192,7 @@ impl Scanner {
     #[allow(clippy::too_many_arguments)]
     fn push_mac_proc(&mut self, dt: f64, pid: i32, start: u64, cpu_ns: u64, mem: u64, rd: u64, wr: u64, energy: Option<u64>) {
         let mut p = Proc { pid, mem: Some(mem), time_s: Some(cpu_ns as f64 / 1e9), rdtot: Some(rd), wrtot: Some(wr), ..Default::default() };
-        let np = Prev { start, cpu: cpu_ns, rd: Some(rd), wr: Some(wr), energy, io_denied: false, stat_fd: -1 };
+        let np = Prev { start, cpu: cpu_ns, rd: Some(rd), wr: Some(wr), energy, ..Default::default() };
         if let Some(old) = self.prev.get(&pid)
             && old.start == np.start
             && dt > 0.0
@@ -1283,14 +1330,14 @@ impl Scanner {
                 let mut pbuf = [0u8; 12];
                 let pbytes = fmt_pid_bytes(&mut pbuf, pid);
                 let mut sb = [0u8; 2048];
-                if let Some(k) = read_at_parts(self.proc_fd, pbytes, b"/status", &mut sb)
+                if let Some(k) = read_at_parts(self.proc_raw(), pbytes, b"/status", &mut sb)
                     && let Some(uid) = parse_status_uid(&sb[..k])
                 {
                     user = self.users.name(uid).to_string();
                 }
                 if o.args {
                     let mut cb = [0u8; 512];
-                    if let Some(k) = read_at_parts(self.proc_fd, pbytes, b"/cmdline", &mut cb) {
+                    if let Some(k) = read_at_parts(self.proc_raw(), pbytes, b"/cmdline", &mut cb) {
                         args = cmdline(&cb[..k], 512);
                     }
                 }
@@ -1347,10 +1394,6 @@ impl Drop for Scanner {
     fn drop(&mut self) {
         Self::close_fds(&mut self.prev, &mut self.open_fds);
         Self::close_fds(&mut self.next, &mut self.open_fds);
-        if self.proc_fd >= 0 {
-            // SAFETY: proc_fd is owned by the scanner.
-            unsafe { libc::close(self.proc_fd) };
-        }
     }
 }
 
@@ -1675,17 +1718,21 @@ fn inspect_mac(pid: i32, out: &mut Inspect) {
 
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn open_at_parts(dirfd: i32, pid: &[u8], suffix: &[u8]) -> i32 {
+pub(crate) fn open_at_parts(dirfd: i32, pid: &[u8], suffix: &[u8]) -> Option<OwnedFd> {
     let total = pid.len() + suffix.len();
-    if total >= 48 || pid.contains(&0) {
-        return -1;
+    if total >= 48 || pid.contains(&0) || suffix.contains(&0) {
+        return None;
     }
     let mut path = [0u8; 48];
     path[..pid.len()].copy_from_slice(pid);
     path[pid.len()..total].copy_from_slice(suffix);
     // path[total] is already 0 (NUL terminator)
-    // SAFETY: path is NUL-terminated; dirfd is an open directory or the call fails.
-    unsafe { libc::openat(dirfd, path.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) }
+    // SAFETY: path is NUL-terminated; dirfd is an open directory or the call
+    // fails; a returned fd is new and owned by nothing else.
+    unsafe {
+        let fd = libc::openat(dirfd, path.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC);
+        (fd >= 0).then(|| OwnedFd::from_raw_fd(fd))
+    }
 }
 
 #[cfg(unix)]
@@ -1694,14 +1741,7 @@ pub(crate) fn read_at_parts(dirfd: i32, pid: &[u8], suffix: &[u8], buf: &mut [u8
     if dirfd < 0 {
         return None;
     }
-    let fd = open_at_parts(dirfd, pid, suffix);
-    if fd < 0 {
-        return None;
-    }
-    let r = pread_all(fd, buf);
-    // SAFETY: fd was opened above.
-    unsafe { libc::close(fd) };
-    r
+    pread_all(open_at_parts(dirfd, pid, suffix)?.as_fd(), buf)
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -1739,15 +1779,15 @@ pub(crate) fn proc_path(buf: &mut [u8; 48], pid: i32, suffix: &[u8]) -> *const l
 pub(crate) fn read_proc(pid: i32, suffix: &[u8], buf: &mut [u8]) -> Option<usize> {
     let mut path = [0u8; 48];
     let p = proc_path(&mut path, pid, suffix);
-    // SAFETY: p is NUL-terminated.
-    let fd = unsafe { libc::open(p, libc::O_RDONLY | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return None;
-    }
-    let r = pread_all(fd, buf);
-    // SAFETY: fd was opened above.
-    unsafe { libc::close(fd) };
-    r.filter(|&k| k > 0)
+    // SAFETY: p is NUL-terminated; a returned fd is new and owned by nothing else.
+    let fd = unsafe {
+        let fd = libc::open(p, libc::O_RDONLY | libc::O_CLOEXEC);
+        if fd < 0 {
+            return None;
+        }
+        OwnedFd::from_raw_fd(fd)
+    };
+    pread_all(fd.as_fd(), buf).filter(|&k| k > 0)
 }
 
 #[cfg(unix)]
@@ -1755,10 +1795,10 @@ pub(crate) fn read_proc(pid: i32, suffix: &[u8], buf: &mut [u8]) -> Option<usize
 /// Procfs seq_files (stat, io, status, cmdline) return their full contents
 /// in one syscall when smaller than `buf.len()`, halving syscalls per scan.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn pread_all(fd: i32, buf: &mut [u8]) -> Option<usize> {
+pub(crate) fn pread_all(fd: std::os::fd::BorrowedFd<'_>, buf: &mut [u8]) -> Option<usize> {
     loop {
-        // SAFETY: buf is valid for writes of its length.
-        let r = unsafe { libc::pread(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
+        // SAFETY: buf is valid for writes of its length; fd is open.
+        let r = unsafe { libc::pread(fd.as_raw_fd(), buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
         if r < 0 {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
@@ -1780,7 +1820,6 @@ fn run_capture(_prog: &str, _args: &[&str], _ms: u64) -> Option<Vec<u8>> {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn run_capture(prog: &str, args: &[&str], ms: u64) -> Option<Vec<u8>> {
     use std::io::Read;
-    use std::os::fd::AsRawFd;
     use std::process::{Command, Stdio};
     let mut child = Command::new(prog).args(args).env_clear().stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped()).spawn().ok()?;
     let mut so = child.stdout.take()?;
@@ -1839,6 +1878,8 @@ mod tests {
         assert_eq!(parse_status_uid(b"Name:\tbash\nUmask:\t0022\nState:\tS (sleeping)\nUid:\t1000\t1000\t1000\t1000\n"), Some(1000));
         assert_eq!(cmdline(b"python3\x00-c\x00print(1)\t\x00", 64), "python3 -c print(1) ");
         assert_eq!(cmdline(b"", 64), "");
+        // C1 controls (UTF-8 encoded) and ESC never reach the terminal
+        assert_eq!(cmdline("a\u{9b}2J\x1b]0;x\x07b".as_bytes(), 64), "a 2J ]0;x b");
     }
 
     #[test]
@@ -1868,6 +1909,15 @@ mod tests {
     }
 
     #[test]
+    fn process_names_lose_control_characters() {
+        let mut p = Proc::default();
+        p.set_name(b"\x1b]0;pwned\x07x\x7f\xc2\x9b");
+        assert_eq!(p.name, "?]0;pwned?x??");
+        p.set_name("ok 名前".as_bytes());
+        assert_eq!(p.name, "ok 名前");
+    }
+
+    #[test]
     fn p_payload_round_trip() {
         let mut b = String::from("sort=mem\nkeys=cpu,mem,disk,energy\nenergy=est\nprocs=412\nunreadable=3\nwindow=1.00\ninterval=4\nfuture=ignored\n\n");
         let mut p = Proc {
@@ -1882,7 +1932,8 @@ mod tests {
             wrtot: Some(0),
             ..Default::default()
         };
-        p.set_name(b"my\tproc");
+        // set_name would clean the tab; the wire format must cope anyway
+        p.name = "my\tproc".to_string();
         write_row(&mut b, &p, "alice", "my proc --flag\twith tab");
         b += "88\tbob\t1.0\t-\t-\t-\t-\t-\t-\tsh\t\textra\tcolumns\n";
         let (hdr, rows) = parse(b.as_bytes(), 4);
@@ -1956,7 +2007,7 @@ mod tests {
         s.scan(sys::mono_ns(), Some(10.0));
         // the same processes reuse their fds: no growth beyond new arrivals
         assert!(s.open_fds <= n1 + 64);
-        let held = s.prev.values().filter(|v| v.stat_fd >= 0).count();
+        let held: usize = s.prev.values().map(|v| usize::from(v.stat_fd.is_some()) + usize::from(v.io_fd.is_some())).sum();
         assert_eq!(s.open_fds, held);
         s.reset();
         assert_eq!(s.open_fds, 0);
@@ -1982,6 +2033,76 @@ mod tests {
         m.add(Some(20.0));
         assert_eq!(m.take(Some(99.0)), Some(15.0));
         assert_eq!(m.take(Some(99.0)), Some(99.0)); // cleared
+    }
+
+    /// (raw fd, (dev, ino)) of a kept fd, to see it closed later.
+    #[cfg(unix)]
+    fn fd_id(fd: &Option<OwnedFd>) -> (i32, (u64, u64)) {
+        let f = fd.as_ref().expect("fd kept");
+        let m = std::fs::File::from(f.try_clone().unwrap()).metadata().unwrap();
+        (f.as_raw_fd(), (sys::MetadataExt::dev(&m), sys::MetadataExt::ino(&m)))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prev_fds_close_with_their_entry_and_are_counted() {
+        let d = std::env::temp_dir().join(format!("bedside-prevfd-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let open = |n: &str| -> Option<OwnedFd> {
+            std::fs::write(d.join(n), n).unwrap();
+            Some(std::fs::File::open(d.join(n)).unwrap().into())
+        };
+        let mut map: HashMap<i32, Prev, sys::FastBuildHasher> = HashMap::default();
+        map.insert(1, Prev { stat_fd: open("s1"), io_fd: open("i1"), ..Default::default() });
+        map.insert(2, Prev { stat_fd: open("s2"), ..Default::default() });
+        let ids = [fd_id(&map[&1].stat_fd), fd_id(&map[&1].io_fd), fd_id(&map[&2].stat_fd)];
+        assert!(ids.iter().all(|&(fd, id)| sys::fd_is(fd, id)));
+        // values() copies the readings, not the fds
+        assert!(map[&1].values().stat_fd.is_none());
+        // removing an entry closes its fds
+        drop(map.remove(&2));
+        assert!(!sys::fd_is(ids[2].0, ids[2].1));
+        assert!(sys::fd_is(ids[0].0, ids[0].1));
+        // close_fds closes and uncounts what the entries hold
+        let mut open_fds = 2;
+        Scanner::close_fds(&mut map, &mut open_fds);
+        assert_eq!(open_fds, 0);
+        assert!(ids[..2].iter().all(|&(fd, id)| !sys::fd_is(fd, id)));
+        assert!(map[&1].stat_fd.is_none() && map[&1].io_fd.is_none());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_fake_proc_fds_close_when_the_process_goes_or_the_scanner_drops() {
+        let root = std::env::temp_dir().join(format!("bedside-fakeproc-fds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        fake_proc(&root, 100, 1000, 77, 0);
+        fake_proc(&root, 200, 500, 88, 0);
+        fake_write(&root, "uptime", "1 1\n"); // not a process
+        let mut s = Scanner::new_at(root.to_str().unwrap());
+        let ms = 1_000_000u64;
+        s.scan(1000 * ms, None);
+        assert_eq!(s.list.len(), 2);
+        assert_eq!(s.open_fds, 4); // stat and io of each
+        let (st100, io100, st200) = (fd_id(&s.prev[&100].stat_fd), fd_id(&s.prev[&100].io_fd), fd_id(&s.prev[&200].stat_fd));
+        // kept fds are reused while the process lives
+        fake_proc(&root, 100, 1100, 77, 4096);
+        s.scan(3000 * ms, None);
+        assert_eq!(s.open_fds, 4);
+        assert_eq!(fd_id(&s.prev[&100].stat_fd), st100);
+        assert_eq!(fd_id(&s.prev[&100].io_fd), io100);
+        assert_eq!(s.list.iter().find(|p| p.pid == 100).unwrap().rd, Some(2048.0));
+        // a process that is gone: its fds close after the next scan
+        std::fs::remove_dir_all(root.join("100")).unwrap();
+        s.scan(5000 * ms, None);
+        assert_eq!(s.list.len(), 1);
+        assert_eq!(s.open_fds, 2);
+        assert!(!sys::fd_is(st100.0, st100.1) && !sys::fd_is(io100.0, io100.1));
+        assert!(sys::fd_is(st200.0, st200.1));
+        drop(s);
+        assert!(!sys::fd_is(st200.0, st200.1));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[cfg(target_os = "linux")]

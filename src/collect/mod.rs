@@ -152,6 +152,25 @@ pub fn agent_kind(comm: &str) -> Option<usize> {
     None
 }
 
+/// `agent_kind` of a Windows image name in UTF-16 ("Claude.EXE"):
+/// ASCII-lowercased with ".exe" stripped, as a lossy `String` would be, but
+/// without allocating for the usual short ASCII names.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn agent_kind_utf16(name: &[u16]) -> Option<usize> {
+    let mut b = [0u8; 64];
+    if name.len() <= b.len() && name.iter().all(|&c| c < 0x80) {
+        for (o, &c) in b.iter_mut().zip(name) {
+            *o = (c as u8).to_ascii_lowercase();
+        }
+        // ASCII, so always UTF-8
+        let s = std::str::from_utf8(&b[..name.len()]).unwrap_or_default();
+        return agent_kind(s.strip_suffix(".exe").unwrap_or(s));
+    }
+    let mut lower = String::from_utf16_lossy(name);
+    lower.make_ascii_lowercase();
+    agent_kind(lower.strip_suffix(".exe").unwrap_or(&lower))
+}
+
 /// "AMD Ryzen 5 5600X 6-Core Processor" -> "Ryzen 5 5600X 6-Core" (first four words).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn clean_cpu_name(raw: &str) -> String {
@@ -186,6 +205,31 @@ mod tests {
         assert_eq!(agent_kind("node-MainThread"), Some(2));
         assert_eq!(agent_kind("bash"), None);
         assert_eq!(clean_cpu_name("AMD Ryzen 5 5600X 6-Core Processor"), "Ryzen 5 5600X 6-Core");
+    }
+
+    /// The UTF-16 path gives what the lossy-String path did.
+    #[test]
+    fn agent_kind_utf16_matches_lossy_string() {
+        let old = |w: &[u16]| {
+            let mut lower = String::from_utf16_lossy(w);
+            lower.make_ascii_lowercase();
+            agent_kind(lower.strip_suffix(".exe").unwrap_or(&lower))
+        };
+        let long = format!("node-{}.exe", "x".repeat(80));
+        let names = [
+            "claude.exe", "Claude.EXE", "claude", "2.1.30.exe", "2.1.exe", "codex.exe", "CODEX.exe", "node.exe", "Node-Helper.exe", "node-\u{e9}.exe",
+            "n\u{f6}de.exe", "svchost.exe", "", ".exe", "claude.exe.exe", "\u{c9}CLAUDE.exe", &long,
+        ];
+        for n in names {
+            let w: Vec<u16> = n.encode_utf16().collect();
+            assert_eq!(agent_kind_utf16(&w), old(&w), "{n:?}");
+        }
+        assert_eq!(agent_kind_utf16(&"Claude.EXE".encode_utf16().collect::<Vec<_>>()), Some(0));
+        assert_eq!(agent_kind_utf16(&"node-\u{e9}.exe".encode_utf16().collect::<Vec<_>>()), Some(2));
+        assert_eq!(agent_kind_utf16(&long.encode_utf16().collect::<Vec<_>>()), Some(2));
+        // an unpaired surrogate (lossy: U+FFFD)
+        let bad = [b'n' as u16, b'o' as u16, b'd' as u16, b'e' as u16, b'-' as u16, 0xd800];
+        assert_eq!(agent_kind_utf16(&bad), old(&bad));
     }
 
     #[test]

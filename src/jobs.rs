@@ -4,13 +4,16 @@
 //! user manager (`agent-coord-<lease>-<pid>.scope` and the leases'
 //! `run_unit`/`unit` services), map them to lease id, label and requester
 //! from agent-coord's state.json (read-only), and sample cpu.stat,
-//! memory.current/peak, io.stat, pressure and NVML per-process VRAM/SM.
+//! memory.current/peak, io.stat, pressure and per-process GPU use: NVML
+//! VRAM/SM on NVIDIA, DRM fdinfo engine time and VRAM on other drivers
+//! (see jobgpu.rs).
 //!
 //! macOS (no cgroups), every 2 s: read state.json when it changed, take one
 //! process table snapshot (sysctl KERN_PROC_ALL) and walk each lease's
 //! process tree from its `pid`, summing proc_pid_rusage: CPU time (own plus
-//! reaped children), phys_footprint, disk bytes and ri_energy_nj. Pressure and
-//! GPU fields are unavailable there (null in the JSON, series absent).
+//! reaped children), phys_footprint, disk bytes and ri_energy_nj, plus GPU
+//! time from the Apple GPU's user clients (jobgpu.rs). Pressure and VRAM are
+//! unavailable there (null in the JSON, series absent).
 //!
 //! Series go to jobs/<day>.vjs in 5-minute blocks; a summary line goes to
 //! jobs/<YYYY-MM>.jsonl when the job ends. See docs/FORMAT.md ("Job files").
@@ -21,6 +24,7 @@ use crate::config::Config;
 use crate::json::{self, Value};
 use crate::store::QueryResult;
 use crate::sys;
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Write as _};
@@ -128,6 +132,16 @@ struct Job {
     vram_now: u64,
     sm_now: f64,
     sm_seen: bool,
+    /// mono ns of the job's previous per-process GPU scan, or of its
+    /// discovery when the tracker was already running (GPU time of clients
+    /// seen first counts from then); 0: baseline at the first scan
+    gpu_scan_ns: u64,
+    /// a per-process GPU scan covered the job (macOS: GPU fields not null)
+    gpu_read: bool,
+    /// the previous DRM/AGX scan found a GPU client of the job
+    gpu_had: bool,
+    /// macOS: measured energy of this tick (J), for the w series
+    tick_e_j: f64,
     cpu_delta_us: f64,
     // current block
     block_start: i64,
@@ -184,6 +198,10 @@ impl Job {
             vram_now: 0,
             sm_now: 0.0,
             sm_seen: false,
+            gpu_scan_ns: 0,
+            gpu_read: false,
+            gpu_had: false,
+            tick_e_j: 0.0,
             cpu_delta_us: 0.0,
             block_start: 0,
             block: Box::new([[i32::MIN; BLOCK_SLOTS]; NS]),
@@ -308,7 +326,15 @@ fn dir_stamp(p: &Path) -> Option<DirStamp> {
 struct SliceCache {
     path: PathBuf,
     stamp: Option<DirStamp>,
-    units: Vec<(String, bool)>, // (unit_name, is_scope)
+    units: Vec<SliceUnit>,
+}
+
+struct SliceUnit {
+    name: String,
+    is_scope: bool,
+    /// a service no lease named, as of this state.json mtime: skipped until
+    /// the leases are re-read (they change only then)
+    no_lease_at: Option<Option<SystemTime>>,
 }
 
 /// Lightweight summary of a live job for linking with live agent sessions.
@@ -331,7 +357,8 @@ pub struct AgentLink {
     pub session: String,
 }
 
-const PROF_NAMES: [&str; 8] = ["leases", "discover", "cgroups", "nvml", "files", "other", "nv.procs", "nv.util"];
+const NPROF: usize = 10;
+const PROF_NAMES: [&str; NPROF] = ["leases", "discover", "cgroups", "gpu", "files", "other", "nv.procs", "nv.util", "drm", "agx"];
 
 pub struct Tracker {
     agent_coord_dir: PathBuf,
@@ -354,20 +381,35 @@ pub struct Tracker {
     persisted: Option<String>,
     last_retention: i64,
     files: Files,
+    /// summaries of the jobs that ended in the last 25 h
+    recent: Recent,
+    /// the last per-label totals answered: (since, computed at, JSON);
+    /// reused for a minute by requests for about the same window
+    groups_cache: Option<(i64, i64, String)>,
     #[cfg(target_os = "linux")]
     procs_buf: Vec<crate::collect::nvml::ProcessInfo>,
     #[cfg(target_os = "linux")]
     putil_buf: Vec<crate::collect::nvml::ProcessUtil>,
     #[cfg(target_os = "linux")]
     gpu_pid_map: Vec<(u32, Option<usize>)>,
-    prof_ns: [u64; 8],
+    /// DRM fdinfo scanner (hosts with a non-NVIDIA DRM device)
+    #[cfg(target_os = "linux")]
+    drm: Option<crate::jobgpu::DrmScan>,
+    #[cfg(target_os = "linux")]
+    pid_buf: Vec<u8>,
+    /// Apple GPU user clients
+    #[cfg(target_os = "macos")]
+    agx: Option<crate::jobgpu::AgxScan>,
+    prof_ns: [u64; NPROF],
+    /// a tick has run: jobs found from now on started under this tracker
+    ticked: bool,
     shut: bool,
     // macOS process trees
     table: ProcTable,
     reader: RusageReader,
 }
 
-fn mark(prof: &mut [u64; 8], slot: usize, t: &mut u64) {
+fn mark(prof: &mut [u64; NPROF], slot: usize, t: &mut u64) {
     let n = sys::thread_cpu_ns();
     prof[slot] += n.saturating_sub(*t);
     *t = n;
@@ -377,6 +419,7 @@ impl Tracker {
     pub fn new(cfg: &Config) -> io::Result<Tracker> {
         let dir = cfg.data_dir.join("jobs");
         sys::mkdirp(&dir)?;
+        let recent = Recent::load(&dir, sys::now());
         Ok(Tracker {
             agent_coord_dir: cfg.agent_coord_dir.clone(),
             cgroup_root: cfg.cgroup_root.clone(),
@@ -396,13 +439,22 @@ impl Tracker {
             persisted: None,
             last_retention: 0,
             files: Files { dir, scratch: Scratch::new() },
+            recent,
+            groups_cache: None,
             #[cfg(target_os = "linux")]
             procs_buf: vec![Default::default(); 256],
             #[cfg(target_os = "linux")]
             putil_buf: vec![Default::default(); 256],
             #[cfg(target_os = "linux")]
             gpu_pid_map: Vec::new(),
-            prof_ns: [0; 8],
+            #[cfg(target_os = "linux")]
+            drm: crate::jobgpu::has_drm().then(crate::jobgpu::DrmScan::new),
+            #[cfg(target_os = "linux")]
+            pid_buf: Vec::new(),
+            #[cfg(target_os = "macos")]
+            agx: crate::jobgpu::AgxScan::new(),
+            prof_ns: [0; NPROF],
+            ticked: false,
             shut: false,
             table: ProcTable::default(),
             reader: RusageReader::new(),
@@ -472,7 +524,7 @@ impl Tracker {
                         let is_scope = unit.starts_with("agent-coord-L") && unit.ends_with(".scope");
                         let is_service = unit.ends_with(".service") && unit != "agent-coord.service";
                         if is_scope || is_service {
-                            sc.units.push((unit, is_scope));
+                            sc.units.push(SliceUnit { name: unit, is_scope, no_lease_at: None });
                         }
                     }
                 }
@@ -482,12 +534,23 @@ impl Tracker {
         for si in 0..self.slice_cache.len() {
             let n_units = self.slice_cache[si].units.len();
             for ui in 0..n_units {
-                let is_scope = self.slice_cache[si].units[ui].1;
-                if let Some(j) = self.jobs.iter_mut().find(|j| j.unit == self.slice_cache[si].units[ui].0) {
+                let su = &self.slice_cache[si].units[ui];
+                let is_scope = su.is_scope;
+                if let Some(j) = self.jobs.iter_mut().find(|j| j.unit == su.name) {
                     j.last_seen = now;
                     continue;
                 }
-                let unit = self.slice_cache[si].units[ui].0.clone();
+                if !is_scope && su.no_lease_at == Some(self.state_mtime) {
+                    continue;
+                }
+                // a service is a job only if a lease names it: look it up
+                // before copying anything
+                let by_unit = if is_scope { None } else { self.find_lease_by_unit(&su.name) };
+                if !is_scope && by_unit.is_none() {
+                    self.slice_cache[si].units[ui].no_lease_at = Some(self.state_mtime);
+                    continue;
+                }
+                let unit = self.slice_cache[si].units[ui].name.clone();
                 let lease = if is_scope {
                     let rest = &unit["agent-coord-".len()..];
                     let id = &rest[..rest.find('-').unwrap_or(rest.len())];
@@ -499,8 +562,7 @@ impl Tracker {
                         }
                     }
                 } else {
-                    let Some(l) = self.find_lease_by_unit(&unit) else { continue };
-                    l
+                    by_unit.unwrap_or_default()
                 };
                 if self.jobs.len() >= MAX_JOBS {
                     return;
@@ -529,6 +591,9 @@ impl Tracker {
             return;
         }
         let mut j = Job::new(lease, unit, now);
+        if self.ticked {
+            j.gpu_scan_ns = sys::mono_ns();
+        }
         j.open_files(cdir);
         self.restore(&mut j);
         self.jobs.push(j);
@@ -554,11 +619,14 @@ impl Tracker {
         }
         let mut pt = sys::thread_cpu_ns();
         if sys::IS_MACOS {
+            let gpu_j: f64 = self.acc_gpu_j.iter().sum();
             self.acc_busy_us = 0.0;
             self.acc_pkg_j = 0.0;
             self.acc_pkg_known = false;
             self.acc_gpu_j = [0.0; crate::collect::MAX_GPUS];
             self.tick_trees(now, &mut pt);
+            self.gpu_trees(now, gpu_j);
+            mark(&mut self.prof_ns, 3, &mut pt);
             self.end_tick(now, &mut pt);
             return;
         }
@@ -619,6 +687,7 @@ impl Tracker {
 
     /// Drop finished jobs (summary line), persist and apply retention.
     fn end_tick(&mut self, now: i64, pt: &mut u64) {
+        self.ticked = true;
         // finished jobs: cgroup (or process tree) gone
         let mut i = 0;
         while i < self.jobs.len() {
@@ -629,6 +698,7 @@ impl Tracker {
                 i += 1;
             }
         }
+        self.recent.prune(now);
         mark(&mut self.prof_ns, 5, pt);
         if now - self.last_persist >= 60 {
             self.persist();
@@ -688,6 +758,9 @@ impl Tracker {
                 }
                 let l = l.clone();
                 let mut j = Job::new(l.clone(), &tree_unit(&l), now);
+                if self.ticked {
+                    j.gpu_scan_ns = sys::mono_ns();
+                }
                 j.tree = Some(Box::default());
                 j.tree_root = l.pid as i32;
                 self.restore(&mut j);
@@ -701,12 +774,15 @@ impl Tracker {
         mark(&mut self.prof_ns, 2, pt);
     }
 
-    /// Map NVML per-process VRAM and SM util to jobs via /proc/PID/cgroup.
-    /// NVML per-process queries cost ~1.5 ms each, so they run every 10 s and
-    /// the values are held in between (also skipped when no job is running).
+    /// Per-process GPU use of the jobs every GPU_EVERY s (values held in
+    /// between; nothing runs while no job is alive): NVML per-process VRAM and
+    /// SM util mapped to jobs via /proc/PID/cgroup (the queries cost ~1.5 ms
+    /// each), then DRM fdinfo of the jobs' own processes (other drivers).
     #[cfg(target_os = "linux")]
     fn sample_gpu(&mut self, col: &mut Collector, now: i64) {
-        let Some(nv) = col.nv.as_mut() else { return };
+        if col.nv.is_none() && self.drm.is_none() {
+            return;
+        }
         let any = self.jobs.iter().any(|j| j.alive);
         if any && now - self.last_gpu_query >= GPU_EVERY {
             self.last_gpu_query = now;
@@ -715,41 +791,83 @@ impl Tracker {
                 j.sm_now = 0.0;
                 j.sm_seen = false;
             }
-            self.gpu_pid_map.clear();
-            for d in 0..nv.n() {
-                let mut pt = sys::thread_cpu_ns();
-                let np = nv.processes(d, &mut self.procs_buf);
-                mark(&mut self.prof_ns, 6, &mut pt);
-                for p in &self.procs_buf[..np] {
-                    let Some(ji) = cached_job_of_pid(&self.jobs, &mut self.gpu_pid_map, p.pid) else { continue };
-                    if p.used_gpu_memory < (1 << 50) {
-                        self.jobs[ji].vram_now += p.used_gpu_memory;
+            if let Some(nv) = col.nv.as_mut() {
+                self.gpu_pid_map.clear();
+                for d in 0..nv.n() {
+                    let mut pt = sys::thread_cpu_ns();
+                    let np = nv.processes(d, &mut self.procs_buf);
+                    mark(&mut self.prof_ns, 6, &mut pt);
+                    for p in &self.procs_buf[..np] {
+                        let Some(ji) = cached_job_of_pid(&self.jobs, &mut self.gpu_pid_map, p.pid) else { continue };
+                        if p.used_gpu_memory < (1 << 50) {
+                            self.jobs[ji].vram_now += p.used_gpu_memory;
+                        }
                     }
-                }
-                mark(&mut self.prof_ns, 6, &mut pt);
-                let nu = nv.process_util(d, &mut self.putil_buf);
-                mark(&mut self.prof_ns, 7, &mut pt);
-                // several samples per pid are possible: average them per pid
-                let ps = &self.putil_buf[..nu];
-                for (k, u) in ps.iter().enumerate() {
-                    if ps[..k].iter().any(|e| e.pid == u.pid) {
-                        continue;
+                    mark(&mut self.prof_ns, 6, &mut pt);
+                    let nu = nv.process_util(d, &mut self.putil_buf);
+                    mark(&mut self.prof_ns, 7, &mut pt);
+                    // several samples per pid are possible: average them per pid
+                    let ps = &self.putil_buf[..nu];
+                    for (k, u) in ps.iter().enumerate() {
+                        if ps[..k].iter().any(|e| e.pid == u.pid) {
+                            continue;
+                        }
+                        let (mut sum, mut cnt) = (0.0, 0.0);
+                        for e in ps[k..].iter().filter(|e| e.pid == u.pid) {
+                            sum += e.sm_util as f64;
+                            cnt += 1.0;
+                        }
+                        let Some(ji) = cached_job_of_pid(&self.jobs, &mut self.gpu_pid_map, u.pid) else { continue };
+                        let j = &mut self.jobs[ji];
+                        j.sm_now += sum / cnt;
+                        j.sm_seen = true;
                     }
-                    let (mut sum, mut cnt) = (0.0, 0.0);
-                    for e in ps[k..].iter().filter(|e| e.pid == u.pid) {
-                        sum += e.sm_util as f64;
-                        cnt += 1.0;
-                    }
-                    let Some(ji) = cached_job_of_pid(&self.jobs, &mut self.gpu_pid_map, u.pid) else { continue };
-                    let j = &mut self.jobs[ji];
-                    j.sm_now += sum / cnt;
-                    j.sm_seen = true;
                 }
             }
+            self.sample_drm();
             for j in &mut self.jobs {
                 j.sm_now = j.sm_now.min(100.0);
             }
         }
+        self.accumulate_gpu();
+    }
+
+    /// DRM fdinfo of each live job's processes (its cgroup.procs).
+    #[cfg(target_os = "linux")]
+    fn sample_drm(&mut self) {
+        let Some(drm) = self.drm.as_mut() else { return };
+        let mut pt = sys::thread_cpu_ns();
+        let now_ns = sys::mono_ns();
+        drm.begin(now_ns);
+        let mut pids = Vec::new();
+        if self.pid_buf.is_empty() {
+            self.pid_buf = vec![0; 64 << 10];
+        }
+        for j in self.jobs.iter_mut().filter(|j| j.alive) {
+            pids.clear();
+            if let Some(f) = j.files[7].as_ref()
+                && let Some(b) = sys::pread_all(f, &mut self.pid_buf)
+            {
+                pids.extend(std::str::from_utf8(b).unwrap_or("").lines().filter_map(|l| l.trim().parse::<i32>().ok()));
+            }
+            let fresh = (j.gpu_scan_ns > 0).then_some(j.gpu_scan_ns);
+            let g = drm.job(&pids, fresh);
+            if let Some(g) = g {
+                j.vram_now = j.vram_now.saturating_add(g.vram);
+                j.sm_now += g.busy;
+                j.sm_seen = true;
+                backfill_gpu(j, g.busy, now_ns);
+            }
+            j.gpu_had = g.is_some();
+            j.gpu_scan_ns = now_ns;
+            j.gpu_read = true;
+        }
+        drm.end();
+        mark(&mut self.prof_ns, 8, &mut pt);
+    }
+
+    /// Peaks, averages and active time from the held GPU readings (every tick).
+    fn accumulate_gpu(&mut self) {
         for j in self.jobs.iter_mut().filter(|j| j.alive) {
             j.vram_peak = j.vram_peak.max(j.vram_now);
             if j.sm_seen {
@@ -763,7 +881,58 @@ impl Tracker {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn sample_gpu(&mut self, _col: &mut Collector, _now: i64) {
+    fn sample_gpu(&mut self, _col: &mut Collector, _now: i64) {}
+
+    /// macOS: GPU time of each job's process tree from the Apple GPU's user
+    /// clients (every GPU_EVERY s), the sm series, and the GPU energy of the
+    /// tick (`gpu_j`) split by each job's share of GPU time.
+    #[cfg(target_os = "macos")]
+    fn gpu_trees(&mut self, now: i64, gpu_j: f64) {
+        let Some(agx) = self.agx.as_mut() else { return };
+        if !self.jobs.iter().any(|j| j.alive) {
+            return;
+        }
+        if now - self.last_gpu_query >= GPU_EVERY {
+            self.last_gpu_query = now;
+            let mut pt = sys::thread_cpu_ns();
+            let now_ns = sys::mono_ns();
+            let jobs = &self.jobs;
+            agx.scan(now_ns, |pid| jobs.iter().position(|j| j.alive && j.tree.as_ref().is_some_and(|t| t.has(pid))));
+            for (ji, j) in self.jobs.iter_mut().enumerate() {
+                j.sm_now = 0.0;
+                j.sm_seen = false;
+                if !j.alive {
+                    continue;
+                }
+                let fresh = (j.gpu_scan_ns > 0).then_some(j.gpu_scan_ns);
+                let g = agx.job(ji, fresh);
+                if let Some(g) = g {
+                    j.sm_now = g.busy;
+                    j.sm_seen = true;
+                    backfill_gpu(j, g.busy, now_ns);
+                }
+                j.gpu_had = g.is_some();
+                j.gpu_scan_ns = now_ns;
+                j.gpu_read = true;
+            }
+            mark(&mut self.prof_ns, 9, &mut pt);
+        }
+        self.accumulate_gpu();
+        // GPU time shares of the whole GPU; scaled down if they add up past it
+        let total: f64 = self.jobs.iter().filter(|j| j.alive && j.sm_seen).map(|j| j.sm_now / 100.0).sum();
+        let scale = if total > 1.0 { 1.0 / total } else { 1.0 };
+        for j in self.jobs.iter_mut().filter(|j| j.alive && j.sm_seen) {
+            let eg = gpu_j * j.sm_now / 100.0 * scale;
+            j.e_gpu_j += eg;
+            self.files.record(j, now, s::SM, j.sm_now.round() as i64);
+            if eg > 0.0 {
+                self.files.record(j, now, s::W, ((j.tick_e_j + eg) / INTERVAL as f64 * 10.0).round() as i64);
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn gpu_trees(&mut self, _now: i64, _gpu_j: f64) {
         let _ = GPU_EVERY;
     }
 
@@ -776,10 +945,13 @@ impl Tracker {
         summary_json(&mut b, j, now);
         b.push('\n');
         let path = self.files.dir.join(format!("{}.jsonl", month_name(now)));
-        let Ok(mut f) = sys::open_append(&path) else { return };
-        if f.write_all(b.as_bytes()).is_ok() {
+        if let Ok(mut f) = sys::open_append(&path)
+            && f.write_all(b.as_bytes()).is_ok()
+        {
             let _ = sys::fsync(&f);
         }
+        b.pop();
+        self.recent.push(now, b);
     }
 
     /// Persist live accumulators so a daemon restart keeps job energy and peaks.
@@ -896,12 +1068,41 @@ impl Tracker {
             live_json_with_agent(out, j, now, al);
         }
         out.push_str("],\"done\":[");
-        if since > 0 {
+        // from memory; only a request reaching back past 25 h reads the files
+        if since > 0 && !self.recent.write(since, out) {
             append_summaries(&self.files.dir, since, out);
         }
         // agent-coord is optional: say whether its state file exists
         let found = std::fs::metadata(self.agent_coord_dir.join("state.json")).is_ok();
         out.push_str(if found { "],\"agent_coord\":true}" } else { "],\"agent_coord\":false}" });
+    }
+
+    /// The `j` answer with `proto::JOBS_GROUPS`: the running jobs and, in
+    /// place of every finished one, their totals by label since `since`
+    /// (`groups`), and `oldest`, the end of the oldest finished job kept
+    /// when the files keep less than asked.
+    pub fn write_groups_json(&mut self, out: &mut String, since: i64, agents: &[AgentLink]) {
+        let now = sys::now();
+        out.push_str("{\"live\":[");
+        for (i, j) in self.jobs.iter().filter(|j| j.alive).enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let al = agents.iter().find(|a| !a.lease.is_empty() && a.lease == j.lease.id);
+            live_json_with_agent(out, j, now, al);
+        }
+        let _ = write!(out, "],\"from\":{since}");
+        let fresh = matches!(&self.groups_cache, Some((s, at, _)) if (s - since).abs() < 300 && now - at < 60);
+        if !fresh {
+            let mut g = String::new();
+            groups_json(&self.files.dir, since, &mut g);
+            self.groups_cache = Some((since, now, g));
+        }
+        if let Some((_, _, g)) = &self.groups_cache {
+            out.push_str(g);
+        }
+        let found = std::fs::metadata(self.agent_coord_dir.join("state.json")).is_ok();
+        out.push_str(if found { ",\"agent_coord\":true}" } else { ",\"agent_coord\":false}" });
     }
 
     /// Series of one job (lease id or unit) as a query result (tier "job").
@@ -920,6 +1121,11 @@ impl Tracker {
     }
 
     /// Flush blocks and persist live accumulators (also done on Drop).
+    /// A reloaded `[retention] jobs` (used from the next daily pass).
+    pub fn set_retention(&mut self, secs: i64) {
+        self.retention_s = secs;
+    }
+
     pub fn shutdown(&mut self) {
         if self.shut {
             return;
@@ -943,13 +1149,31 @@ impl Tracker {
     }
 
     pub fn reset_profile(&mut self) {
-        self.prof_ns = [0; 8];
+        self.prof_ns = [0; NPROF];
     }
 }
 
 impl Drop for Tracker {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// A job's GPU clients appeared since its previous scan (or its discovery):
+/// their busy time was measured over the ticks since then, which held no
+/// reading. Count those ticks too, so a short job's GPU time is not cut by
+/// the scan phase. Not for NVML (instantaneous readings).
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+fn backfill_gpu(j: &mut Job, busy: f64, now_ns: u64) {
+    if j.gpu_had || j.gpu_scan_ns == 0 {
+        return;
+    }
+    let ticks = now_ns.saturating_sub(j.gpu_scan_ns) / (INTERVAL as u64 * 1_000_000_000);
+    let extra = ticks.saturating_sub(1).min(GPU_EVERY as u64 / INTERVAL as u64);
+    j.sm_sum += busy * extra as f64;
+    j.sm_n += extra;
+    if busy > 0.0 {
+        j.gpu_active_s += (extra * INTERVAL as u64) as f64;
     }
 }
 
@@ -1097,12 +1321,14 @@ fn sample_tree(files: &mut Files, table: &ProcTable, reader: &mut RusageReader, 
     record_cpu(files, j, now, dt, CpuStat { usage_us: user_us + sys_us, user_us, system_us: sys_us });
     record_mem(files, j, now, mem);
     record_io(files, j, now, dt, [rd, wr]);
+    j.tick_e_j = 0.0;
     if has_e {
         if let Some(e0) = j.prev_e
             && dt > 0.0
         {
             let ej = e.saturating_sub(e0) as f64 / 1e9;
             j.e_cpu_j += ej;
+            j.tick_e_j = ej;
             files.record(j, now, s::W, (ej / dt * 10.0).round() as i64);
         }
         j.prev_e = Some(e);
@@ -1180,6 +1406,12 @@ fn find_in(list: &[Member], pid: i32, start_us: u64) -> Option<usize> {
 }
 
 impl Tree {
+    /// `pid` was a member at the last sample.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn has(&self, pid: i32) -> bool {
+        by_pid(&self.members, pid).is_some()
+    }
+
     /// Walk the tree of `root` in `procs` (sorted by ppid, then pid) and add
     /// what its members used since the last call. `read(pid)` gives a
     /// process's counters or None when it cannot be read. False: the root is
@@ -1563,9 +1795,17 @@ fn common_json(b: &mut String, j: &Job, now: i64) {
     kv(b, "io_r", format_args!("{}", j.io[0]));
     kv(b, "io_w", format_args!("{}", j.io[1]));
     if j.tree.is_some() {
-        // macOS process trees: no pressure, no per-process GPU
-        for k in ["psi_cpu_s", "psi_mem_s", "psi_io_s", "vram_peak", "sm_avg", "gpu_active_s"] {
+        // macOS process trees: no pressure, no VRAM; GPU time when the
+        // Apple GPU was read
+        for k in ["psi_cpu_s", "psi_mem_s", "psi_io_s", "vram_peak"] {
             kv(b, k, format_args!("null"));
+        }
+        if j.gpu_read {
+            kv(b, "sm_avg", format_args!("{:.1}", if j.sm_n > 0 { j.sm_sum / j.sm_n as f64 } else { 0.0 }));
+            kv(b, "gpu_active_s", format_args!("{:.0}", j.gpu_active_s));
+        } else {
+            kv(b, "sm_avg", format_args!("null"));
+            kv(b, "gpu_active_s", format_args!("null"));
         }
     } else {
         kv(b, "psi_cpu_s", format_args!("{:.1}", j.psi_us[0] as f64 / 1e6));
@@ -1763,10 +2003,110 @@ fn month_start(y: i32, m: i32) -> i64 {
 
 /// Append summary objects (comma-separated) of jobs that ended at or after `since`.
 pub fn append_summaries(dir: &Path, since: i64, out: &mut String) {
+    let mut first = true;
+    for_each_summary(dir, since, |_, line| {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str(line);
+    });
+}
+
+/// Most labels a `groups` answer lists (the most energy first).
+const MAX_GROUPS: usize = 200;
+
+/// `,"groups":[...]` (and `,"oldest":T`): the finished jobs that ended at
+/// or after `since`, summed by label.
+fn groups_json(dir: &Path, since: i64, out: &mut String) {
+    #[derive(Default)]
+    struct G {
+        jobs: u64,
+        wall: f64,
+        used_core_s: f64,
+        res_core_s: f64,
+        p95_max: f64,
+        mem_peak: f64,
+        vram_peak: f64,
+        gpu_s: f64,
+        e_gpu_wh: f64,
+        wh: f64,
+        last: i64,
+    }
+    let mut by: std::collections::HashMap<String, G> = std::collections::HashMap::new();
+    for_each_summary(dir, since, |end, line| {
+        let Ok(v) = crate::json::parse(line) else { return };
+        let n = |k: &str| v.num_of(k).unwrap_or(0.0);
+        let label = v.str_of("label");
+        let g = by.entry(if label.is_empty() { v.str_of("unit").to_string() } else { label.to_string() }).or_default();
+        let wall = n("wall");
+        g.jobs += 1;
+        g.wall += wall;
+        g.used_core_s += n("cores_avg") * wall;
+        g.res_core_s += n("res_cores") * wall;
+        g.p95_max = g.p95_max.max(n("cores_p95"));
+        g.mem_peak = g.mem_peak.max(n("mem_peak"));
+        g.vram_peak = g.vram_peak.max(n("vram_peak"));
+        g.gpu_s += n("gpu_active_s");
+        g.e_gpu_wh += n("e_gpu_wh");
+        g.wh += n("e_wh");
+        g.last = g.last.max(end);
+    });
+    let mut list: Vec<(String, G)> = by.into_iter().collect();
+    list.sort_by(|a, b| b.1.wh.total_cmp(&a.1.wh).then(b.1.jobs.cmp(&a.1.jobs)));
+    out.push_str(",\"groups\":[");
+    for (i, (label, g)) in list.iter().take(MAX_GROUPS).enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"label\":");
+        crate::json::write_str(out, label);
+        let _ = write!(
+            out,
+            ",\"jobs\":{},\"wall_s\":{:.0},\"used_core_h\":{:.3},\"res_core_h\":{:.3},\"cores_p95_max\":{:.2},\"mem_peak\":{:.0},\"vram_peak\":{:.0},\"gpu_h\":{:.3},\"e_gpu_wh\":{:.3},\"wh\":{:.3},\"last\":{}}}",
+            g.jobs,
+            g.wall,
+            g.used_core_s / 3600.0,
+            g.res_core_s / 3600.0,
+            g.p95_max,
+            g.mem_peak,
+            g.vram_peak,
+            g.gpu_s / 3600.0,
+            g.e_gpu_wh,
+            g.wh,
+            g.last
+        );
+    }
+    let _ = write!(out, "],\"groups_more\":{}", list.len().saturating_sub(MAX_GROUPS));
+    // the files reach back less far than asked (a day of slack)
+    if let Some(oldest) = oldest_kept(dir)
+        && oldest > since + 86400
+    {
+        let _ = write!(out, ",\"oldest\":{oldest}");
+    }
+}
+
+/// The end of the oldest finished job kept: the first summary of the
+/// oldest month file.
+fn oldest_kept(dir: &Path) -> Option<i64> {
+    let mut names: Vec<String> = sys::list_dir(dir).into_iter().filter(|n| n.len() == 13 && n.ends_with(".jsonl")).collect();
+    names.sort();
+    for name in names {
+        let Ok(data) = sys::read_file(dir.join(&name), 256 << 20) else { continue };
+        let data = String::from_utf8_lossy(&data);
+        if let Some(end) = data.split('\n').filter(|l| l.starts_with('{') && l.ends_with('}')).filter_map(summary_end).min() {
+            return Some(end);
+        }
+    }
+    None
+}
+
+/// Call `f(end, line)` for each summary line of the month files that ended
+/// at or after `since`, in file order (oldest month first).
+fn for_each_summary(dir: &Path, since: i64, mut f: impl FnMut(i64, &str)) {
     let mut names: Vec<String> = sys::list_dir(dir).into_iter().filter(|n| n.len() == 13 && n.ends_with(".jsonl")).collect();
     names.sort();
     let since_month = month_name(since);
-    let mut first = true;
     for name in names {
         if name.as_bytes()[..7] < *since_month.as_bytes() {
             continue;
@@ -1777,19 +2117,87 @@ pub fn append_summaries(dir: &Path, since: i64, out: &mut String) {
             if line.len() < 2 || !line.starts_with('{') || !line.ends_with('}') {
                 continue;
             }
-            let Some(e) = line.find("\"end\":") else { continue };
-            let rest = &line[e + 6..];
-            let k = rest.find(|c: char| !(c.is_ascii_digit() || c == '-')).unwrap_or(rest.len());
-            let Ok(end) = rest[..k].parse::<i64>() else { continue };
-            if end < since {
-                continue;
+            let Some(end) = summary_end(line) else { continue };
+            if end >= since {
+                f(end, line);
             }
+        }
+    }
+}
+
+/// The `end` field of a summary line.
+fn summary_end(line: &str) -> Option<i64> {
+    let e = line.find("\"end\":")?;
+    let rest = &line[e + 6..];
+    let k = rest.find(|c: char| !(c.is_ascii_digit() || c == '-')).unwrap_or(rest.len());
+    rest[..k].parse::<i64>().ok()
+}
+
+/// Seconds of finished-job summaries the daemon keeps in memory: the 24 h
+/// the clients ask for, plus an hour of slack for clock differences.
+const RECENT_S: i64 = 25 * 3600;
+/// Bounds of that memory (a summary line is about 600 bytes: 20,000 jobs a
+/// day fit). Past either, the oldest go first and older requests read the
+/// month files.
+const RECENT_MAX_LINES: usize = 20_000;
+const RECENT_MAX_BYTES: usize = 16 << 20;
+
+/// Summaries of the jobs that ended lately (one JSON line each, as in the
+/// month files), so a 'j' request does not re-read the files.
+#[derive(Default)]
+struct Recent {
+    lines: VecDeque<(i64, String)>,
+    bytes: usize,
+    /// every summary that ended at or after this is held
+    floor: i64,
+}
+
+impl Recent {
+    /// Load the summaries of the last RECENT_S from the month files.
+    fn load(dir: &Path, now: i64) -> Recent {
+        let floor = now.saturating_sub(RECENT_S);
+        let mut r = Recent { floor, ..Recent::default() };
+        for_each_summary(dir, floor, |end, line| r.push(end, line.to_string()));
+        r
+    }
+
+    fn push(&mut self, end: i64, line: String) {
+        self.bytes += line.len();
+        self.lines.push_back((end, line));
+        while self.lines.len() > RECENT_MAX_LINES || self.bytes > RECENT_MAX_BYTES {
+            let Some((e, l)) = self.lines.pop_front() else { break };
+            self.bytes -= l.len();
+            self.floor = self.floor.max(e.saturating_add(1));
+        }
+    }
+
+    /// Forget summaries older than RECENT_S.
+    fn prune(&mut self, now: i64) {
+        self.floor = self.floor.max(now.saturating_sub(RECENT_S));
+        while let Some((e, l)) = self.lines.front() {
+            if *e >= self.floor {
+                break;
+            }
+            self.bytes -= l.len();
+            self.lines.pop_front();
+        }
+    }
+
+    /// Append the summaries that ended at or after `since` (comma-separated);
+    /// false, writing nothing, when `since` reaches back past what is held.
+    fn write(&self, since: i64, out: &mut String) -> bool {
+        if since < self.floor {
+            return false;
+        }
+        let mut first = true;
+        for (_, l) in self.lines.iter().filter(|(e, _)| *e >= since) {
             if !first {
                 out.push(',');
             }
             first = false;
-            out.push_str(line);
+            out.push_str(l);
         }
+        true
     }
 }
 
@@ -1797,6 +2205,42 @@ pub fn append_summaries(dir: &Path, since: i64, out: &mut String) {
 mod tests {
     use super::*;
     use crate::store::TmpDir;
+
+    /// A service no lease names is remembered as not a job until state.json
+    /// changes; then it is looked up again and found.
+    #[test]
+    fn discovery_skips_non_job_services_until_the_leases_change() {
+        let tmp = TmpDir::new("discover");
+        let cg = tmp.0.join("cg");
+        let ac = tmp.0.join("ac");
+        std::fs::create_dir_all(cg.join("user.slice/foo.service")).unwrap();
+        std::fs::create_dir_all(cg.join("user.slice/bar.service")).unwrap();
+        std::fs::create_dir_all(&ac).unwrap();
+        let state = ac.join("state.json");
+        let write_state = |leases: &str, secs: u64| {
+            std::fs::write(&state, format!(r#"{{"leases": {leases}}}"#)).unwrap();
+            let f = std::fs::File::options().write(true).open(&state).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)).unwrap();
+        };
+        write_state(r#"[{"id": "L1", "run_unit": "bar.service"}]"#, 1_000_000);
+        let cfg = Config { data_dir: tmp.0.join("data"), cgroup_root: cg.clone(), agent_coord_dir: ac.clone(), ..Default::default() };
+        let mut t = Tracker::new(&cfg).unwrap();
+        t.refresh_leases(true);
+        let now = sys::now();
+        t.discover(now);
+        assert_eq!(t.jobs.iter().map(|j| j.lease.id.as_str()).collect::<Vec<_>>(), ["L1"]);
+        let foo = |t: &Tracker| t.slice_cache[0].units.iter().find(|u| u.name == "foo.service").unwrap().no_lease_at;
+        assert_eq!(foo(&t), Some(t.state_mtime));
+        t.discover(now + 2);
+        assert_eq!(t.jobs.len(), 1);
+        // a lease now names foo.service: found once the leases are re-read
+        write_state(r#"[{"id": "L1", "run_unit": "bar.service"}, {"id": "L2", "unit": "foo.service"}]"#, 1_000_100);
+        t.refresh_leases(true);
+        t.discover(now + 4);
+        let mut ids: Vec<&str> = t.jobs.iter().map(|j| j.lease.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["L1", "L2"]);
+    }
 
     #[test]
     fn leases_slice_extracts_the_array() {
@@ -1895,6 +2339,137 @@ mod tests {
         j.last[s::CPU] = 150;
         live_json(&mut live, &j, 1100);
         assert!(live.contains(r#","now":{"cpu":1.5},"spark":[null,"#));
+    }
+
+    /// Totals by label: summed per label (the most energy first), the
+    /// window from `since`, and `oldest` when the files keep less.
+    #[test]
+    fn groups_sum_by_label_and_say_how_far_back() {
+        let dir = TmpDir::new("jobgroups");
+        let now = 1_800_000_000;
+        let line = |l: &str, end: i64, wh: f64, gpu: &str| {
+            format!(
+                r#"{{"lease":"x","label":"{l}","end":{end},"wall":3600,"res_cores":4,"cores_avg":2,"cores_p95":3.5,"mem_peak":1000,"vram_peak":{gpu},"gpu_active_s":{gpu},"e_gpu_wh":1,"e_wh":{wh}}}"#
+            )
+        };
+        let body = [
+            line("build", now - 5 * 86400, 2.0, "null"),
+            line("train", now - 3 * 86400, 50.0, "1800"),
+            line("build", now - 86400, 3.0, "null"),
+            line("old", now - 40 * 86400, 1.0, "null"),
+        ]
+        .join("\n");
+        std::fs::write(dir.0.join(format!("{}.jsonl", month_name(now))), body).unwrap();
+        let mut out = String::new();
+        groups_json(&dir.0, now - 7 * 86400, &mut out);
+        let v = crate::json::parse(&format!("{{\"x\":0{out}}}")).unwrap();
+        let g = v.get("groups").and_then(crate::json::Value::as_arr).unwrap();
+        assert_eq!(g.len(), 2, "{out}");
+        assert_eq!((g[0].str_of("label"), g[0].num_of("gpu_h"), g[0].num_of("vram_peak")), ("train", Some(0.5), Some(1800.0)));
+        assert_eq!((g[1].str_of("label"), g[1].num_of("jobs"), g[1].num_of("wh")), ("build", Some(2.0), Some(5.0)));
+        assert_eq!((g[1].num_of("used_core_h"), g[1].num_of("res_core_h")), (Some(4.0), Some(8.0)));
+        assert_eq!(v.num_of("oldest"), None, "the files reach back far enough");
+        // a year asked, the files keep from the oldest job on
+        let mut out = String::new();
+        groups_json(&dir.0, now - 365 * 86400, &mut out);
+        assert!(out.contains(&format!(r#""oldest":{}"#, now - 40 * 86400)), "{out}");
+    }
+
+    #[test]
+    fn recent_summaries_load_append_cap_and_fall_back() {
+        let dir = TmpDir::new("jobrecent");
+        let now = 1_800_000_000;
+        let line = |l: &str, end: i64| format!(r#"{{"lease":"{l}","end":{end}}}"#);
+        // two months of history: one job too old for the cache
+        let old = now - RECENT_S - 10;
+        let body = |ls: &[(&str, i64)]| ls.iter().map(|(l, e)| line(l, *e) + "\n").collect::<String>();
+        std::fs::write(dir.0.join(format!("{}.jsonl", month_name(old))), body(&[("old", old)])).unwrap();
+        std::fs::write(dir.0.join(format!("{}.jsonl", month_name(now))), body(&[("a", now - 3600), ("b", now - 60)])).unwrap();
+        let mut r = Recent::load(&dir.0, now);
+        assert_eq!(r.lines.len(), 2);
+        assert_eq!(r.floor, now - RECENT_S);
+        let mut out = String::new();
+        assert!(r.write(now - 86400, &mut out));
+        assert_eq!(out, format!("{},{}", line("a", now - 3600), line("b", now - 60)));
+        // same as reading the files
+        let mut files = String::new();
+        append_summaries(&dir.0, now - 86400, &mut files);
+        assert_eq!(out, files);
+        // incremental: only what ended since
+        out.clear();
+        assert!(r.write(now - 120, &mut out));
+        assert_eq!(out, line("b", now - 60));
+        // older than the cache: the caller reads the files
+        out.clear();
+        assert!(!r.write(old, &mut out));
+        assert!(out.is_empty());
+        // a job ends: appended; time passes: the old ones go
+        r.push(now + 5, line("c", now + 5));
+        r.prune(now + RECENT_S - 1800);
+        assert_eq!(r.lines.len(), 2, "a ended before the new floor");
+        assert_eq!(r.lines.front().unwrap().1, line("b", now - 60));
+        assert_eq!(r.bytes, r.lines.iter().map(|(_, l)| l.len()).sum::<usize>());
+        // the line cap drops the oldest and raises the floor past them
+        for i in 0..RECENT_MAX_LINES as i64 + 3 {
+            r.push(now + 10 + i, line("x", now + 10 + i));
+        }
+        assert_eq!(r.lines.len(), RECENT_MAX_LINES);
+        assert_eq!(r.floor, now + 10 + 3);
+        assert!(!r.write(now, &mut out));
+        assert!(r.write(now + 13, &mut out));
+    }
+
+    #[test]
+    fn finished_job_is_answered_from_memory() {
+        let tmp = TmpDir::new("jobfin");
+        let cfg = Config { data_dir: tmp.0.clone(), ..Default::default() };
+        let mut t = Tracker::new(&cfg).unwrap();
+        let now = sys::now();
+        let lease = Lease { id: "L5".into(), label: "lint".into(), granted: (now - 100) as f64, ..Default::default() };
+        let mut j = Job::new(lease, "agent-coord-L5-1.scope", now - 100);
+        t.finish(&mut j, now);
+        let mut out = String::new();
+        t.write_json(&mut out, now - 86400);
+        assert!(out.contains(r#""done":[{"v":1,"lease":"L5""#), "{out}");
+        // the file holds it too (a restart loads it back)
+        let again = Recent::load(&t.files.dir, now);
+        assert_eq!(again.lines.len(), 1);
+        assert_eq!(again.lines[0].1, t.recent.lines[0].1);
+        // incremental: nothing ended since
+        out.clear();
+        t.write_json(&mut out, now + 1);
+        assert!(out.contains(r#""done":[]"#), "{out}");
+    }
+
+    /// Answer bytes per 'j' request with a synthetic busy day of 200 finished
+    /// jobs: the full 24 h window against the incremental ask.
+    #[test]
+    fn incremental_answer_is_small() {
+        let tmp = TmpDir::new("jobbytes");
+        let _no_flush = sys::test_no_flush();
+        let cfg = Config { data_dir: tmp.0.clone(), ..Default::default() };
+        let mut t = Tracker::new(&cfg).unwrap();
+        let now = sys::now();
+        for i in 0..200i64 {
+            let lease = Lease {
+                id: format!("L{i}"),
+                label: format!("cargo test -p crate{i}"),
+                agent: "agent-x".into(),
+                cores: 4.0,
+                mem: 8e9,
+                granted: (now - 86000 + i * 400) as f64,
+                ..Default::default()
+            };
+            let mut j = Job::new(lease, &format!("agent-coord-L{i}-1.scope"), now - 86000 + i * 400);
+            t.finish(&mut j, now - 85000 + i * 420);
+        }
+        let newest = t.recent.lines.back().unwrap().0;
+        let (mut full, mut inc) = (String::new(), String::new());
+        t.write_json(&mut full, now - 86400);
+        t.write_json(&mut inc, newest - 60);
+        eprintln!("j answer: full 24 h {} B, incremental {} B", full.len(), inc.len());
+        assert!(full.len() > 90_000, "{}", full.len());
+        assert!(inc.len() < 1000, "{}", inc.len());
     }
 
     /// Live, read-only check against the running agent-coord jobs (writes only
@@ -2002,5 +2577,31 @@ mod tests {
         let mut b = String::new();
         summary_json(&mut b, &j, 160);
         assert!(b.contains(r#""psi_cpu_s":null,"psi_mem_s":null,"psi_io_s":null,"vram_peak":null,"sm_avg":null,"gpu_active_s":null,"e_cpu_wh""#), "{b}");
+        // once the Apple GPU was read: busy figures, VRAM still null
+        j.gpu_read = true;
+        j.sm_sum = 150.0;
+        j.sm_n = 3;
+        j.gpu_active_s = 4.0;
+        b.clear();
+        summary_json(&mut b, &j, 160);
+        assert!(b.contains(r#""vram_peak":null,"sm_avg":50.0,"gpu_active_s":4,"e_cpu_wh""#), "{b}");
+    }
+
+    #[test]
+    fn gpu_backfill_counts_the_ticks_before_a_new_client() {
+        let s = 1_000_000_000u64;
+        let mut j = Job::new(Lease::default(), "agent-coord-L1-1.scope", 100);
+        // found at daemon start (no time base): no backfill
+        backfill_gpu(&mut j, 80.0, 10 * s);
+        assert_eq!((j.sm_n, j.gpu_active_s), (0, 0.0));
+        // clients new since the scan 10 s ago: 4 earlier ticks (this one is
+        // counted by accumulate_gpu)
+        j.gpu_scan_ns = 10 * s;
+        backfill_gpu(&mut j, 80.0, 20 * s);
+        assert_eq!((j.sm_n, j.sm_sum, j.gpu_active_s), (4, 320.0, 8.0));
+        // clients already seen at the previous scan: nothing to add
+        j.gpu_had = true;
+        backfill_gpu(&mut j, 80.0, 30 * s);
+        assert_eq!(j.sm_n, 4);
     }
 }

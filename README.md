@@ -20,19 +20,20 @@ Its only dependency is `libc`. It has three parts:
 
 It also tracks [agent-coord](https://github.com/theontho/skill-dump) jobs
 and compares what each job reserved with what it used. On Linux it reads
-each job's cgroup: CPU, memory, IO, pressure, GPU memory and utilization,
-and apportioned energy. On macOS, which has no cgroups, it walks each
-lease's process tree: CPU, memory (phys_footprint), disk IO and measured
-energy; pressure and per-process GPU are not available there ("n/a"), and
-the disk IO and energy of children that exit between 2 s samples are
-undercounted (details in [docs/FORMAT.md](docs/FORMAT.md#job-files-jobs)).
+each job's cgroup: CPU, memory, IO, pressure, GPU memory and utilization
+(NVIDIA through NVML; AMD, Intel and other DRM drivers through the
+processes' DRM fdinfo), and apportioned energy. On macOS, which has no
+cgroups, it walks each lease's process tree: CPU, memory (phys_footprint),
+disk IO, measured energy and Apple GPU busy time; pressure and VRAM are not
+available there ("n/a"), and the disk IO and energy of
+children that exit between 2 s samples are undercounted (details in [docs/FORMAT.md](docs/FORMAT.md#job-files-jobs)).
 agent-coord is optional: without it (no `state.json` in `agent_coord_dir`)
 everything else works, the jobs view says "agent-coord not found on this
 host" and `bedside jobs` lists nothing. `jobs = false` in the config turns job
 tracking off; the jobs view and `bedside jobs` then say so.
 
 It also follows the coding agents on the host: Claude Code, Codex, Pi
-(and oh-my-pi), GitHub Copilot CLI, Antigravity (`agy`) and OpenCode. From the session
+(and oh-my-pi), GitHub Copilot CLI, Antigravity (`agy`), Grok Build and OpenCode. From the session
 logs each agent already writes (nothing needs a provider login or a web
 request) it records tokens per minute (input, output, cache read and write,
 reasoning) and an estimated cost as series (`tok.*`), active sessions
@@ -361,6 +362,7 @@ bedside --version
 bedside daemon [--data DIR] [--socket P]      collector + read-only API
        [--log FILE]                          messages to FILE (kept under 1 MiB), not stderr
 bedside status                                daemon, storage use per tier, projection
+bedside reload                                daemon re-reads [retention] and [budget] (or SIGHUP)
 bedside show [-n 30]                          the latest samples, one line each
 bedside tail [-n 10]                          the same, then follow new samples
 bedside summary --since 7d [--json]           avg/p5/p50/p95/max, time above thresholds,
@@ -369,6 +371,7 @@ bedside summary --since 7d [--json]           avg/p5/p50/p95/max, time above thr
 bedside jobs [--since 7d] [--by label|as|repo] [--json]
 bedside agents [--since 7d] [--by kind|repo|model|day] [--json] [--privacy 1]
 bedside agents --live [--json] [--privacy 1]  running coding-agent sessions
+bedside agents-backfill [--since 30d] [--apply]  rebuild the tok.*/ses.* series from the agents' logs
 bedside export --since 2h [--until T] [--step 1m] [--metrics a,b] [--wall] --csv
 bedside fsck                                  verify every chunk (CRC and decode)
 bedside import-btop [--from PATH] [--theme T] import btop.conf + theme into config.toml
@@ -377,13 +380,17 @@ bedside service enable | disable | status | helper-plist
 bedside macos-helper [--socket P] [--gid G]   optional read-only root helper (macOS)
 ```
 
-Every command also accepts `--config PATH`, `--data DIR` and `--socket PATH`.
+Every command except `import-btop` and `macos-helper` also accepts
+`--config PATH`, `--data DIR` and `--socket PATH`.
 
 `--since` accepts `30m`, `12h`, `7d`, `2w`, `3mo`, `1y`, or a local time such
 as `2026-12-01` or `2026-12-01 08:00`.
 
-Unknown options are rejected. The TUI needs a terminal; without one, use
-`--dump WxH`.
+Each command takes only the options listed for it: an unknown option, one
+the command does not use, a bad value (`--interval abc`, `-n 0`,
+`--privacy 3`) or an option missing its value is an error (exit code 2)
+that lists the options the command takes. The TUI needs a terminal;
+without one, use `--dump WxH`.
 
 `show`, `tail`, `summary` and `export` read through the daemon (the local
 socket, or `--host`), which includes the current hour. Without a running
@@ -426,6 +433,13 @@ in a loop:
 - `bedside agents --since 7d --by repo`: coding-agent tokens and estimated
   cost per repository (or `--by kind|model|day`); `bedside agents --live`:
   the sessions running now.
+- `bedside agents-backfill --since 30d`: compare the stored token series
+  with a fresh count of the agents' logs; `--apply` (daemon stopped)
+  rewrites them from the logs, filling hours the daemon missed and dropping
+  what a tracker bug counted. Rewritten chunks are copied to
+  `<data>/backfill-backup-<time>/` first. It also adds the per-day totals
+  of days before the oldest one kept, from the logs still on disk;
+  `--since 400d --days-only` does only that (no token series).
 
 Add `--host NAME` to ask another machine's daemon. Running the daemon is
 opt-in (`bedside service enable`); do not enable or disable it, change its
@@ -436,6 +450,7 @@ TUI keys:
 | Key | Action |
 |---|---|
 | `q` | quit |
+| `?` | help and options over any view: the keys of the view shown and the options (saved on change) |
 | `tab` / `shift-tab` | switch host (or press `f` for fleet view, where `1`–`9` or click opens a host) |
 | `+` / `z` | zoom in |
 | `-` / `Z` | zoom out (live → 1h → 1d → 1w → 1mo) |
@@ -443,16 +458,16 @@ TUI keys:
 | `L` / `g` | back to live |
 | `b` | switch between the btop-style and the classic view |
 | `s` | one scale for download and upload (btop view) |
-| `j` | jobs view |
-| `a` | agents view (in it, `t` `c` `m` `n` sort by tokens/min, CPU, memory, most recent) |
-| `f` | fleet view |
+| `j` | jobs view (in it, `d` switches between each job of the last 24 h and totals by label over 7 or 30 days or the last `D` days, typed in (`job_days` in `[btop]`): jobs, wall time, core-hours used/reserved, p95 cores, peak memory, GPU hours and VRAM peak, energy and cost; in the fleet view: every host's jobs, tagged with their host) |
+| `a` | agents view: sessions with input, cached input, output and total tokens (in it, `t` `c` `m` `n` sort by tokens/min, CPU, memory, most recent; `d` shows the totals of today, yesterday, the last 7 or 30 days, or the last `D` days (typed in, 1-3650; `agent_days` in `[btop]`, saved); `i` picks the token kinds tokens/min and the graphs count: all, input+output, output, ... (`agent_rate` in `[btop]`, saved); a session's subagents show as `+5`, or `+2/5` while 2 of them work; in the fleet view: every host's sessions with a host column, the totals summed) |
+| `f` | fleet view (from the jobs or agents view: the same view for every host) |
 | `p` | privacy level for screenshots |
 | `r` | reconnect now |
 | `c` `m` `d` `n` `e` | sort the process box by CPU, memory, disk, network or energy; `T` by cumulative CPU time, TIME+ (only the keys the host offers); the active key again (or a tap on its tag) reverses the order |
 | `Enter` | detail card of the selected process: totals (TIME+, disk and network bytes) and, on the local host, nice, open files and sockets, memory split (Linux private/file/shared/swap; macOS resident/footprint), architecture (Apple or Intel under Rosetta 2) and idle wakeups (macOS) |
 | `K` / `X` | local host only, after a `y`: SIGTERM the selected process / signal menu (`1`–`6` TERM KILL HUP INT STOP CONT, `+`/`-` renice by 5) |
 | `o` / `C` | process scope: only your own processes / CPU% of one core or of all cores (`proc_per_core`, saved) |
-| `↑` `↓` `PgUp` `PgDn` | scroll the process list while it is on screen, else a page taller than the window |
+| `↑` `↓` `PgUp` `PgDn` | scroll the jobs or agents list, else the process list while it is on screen, else a page taller than the window |
 | `Home` `End`, `shift-↑` `shift-↓`, `shift-PgUp` `shift-PgDn` | scroll the page |
 | `1`–`8` | show or hide individual panels in the btop view (`¹cpu`, `²mem`, `³disks`, `⁴net`, `⁵power`, `⁶proc`, `⁷sensors`, `⁸gpu`) |
 
@@ -623,22 +638,40 @@ client asks the daemon not to send them at all.
 
 ### Coding-agent cost
 
-Cost is what the log records where it records one in dollars (Pi), else an
-estimate from list API prices per million tokens in
-[src/agents/prices.rs](src/agents/prices.rs) (input, output, cache read,
-cache write by duration, web searches, fast mode, US-only inference, Claude
-Haiku 5.5's long-prompt tier). Claude Code also logs its own running cost
+Cost is what the log records where it records one: in dollars (Pi, Grok
+Build) or in Copilot AI credits (at `copilot_usd_per_credit`, $0.01 by
+default). Otherwise it is an estimate from list prices per million tokens
+(input, output, cache read, cache write by duration, web searches, fast
+mode, US-only inference, Claude Haiku 5.5's long-prompt tier).
+
+The prices are a TOML file, not code:
+[src/agents/prices.toml](src/agents/prices.toml) holds the defaults
+(Anthropic's list prices, and for OpenAI and Google models the per-token
+rates Copilot logs), and a `prices.toml` next to your config file overrides
+them entry by entry, in the same format:
+
+```toml
+[settings]
+copilot_usd_per_credit = 0.01
+[models]   # USD per million tokens: [input, output, cache read, cache write 5m, cache write 1h]
+"gpt-6.1-sol" = [1.25, 10, 0.125]   # write prices default to 1.25x and 2x input
+```
+
+`bedside prices` prints the table in use and where each entry came from;
+`bedside prices --defaults` prints the default file to start from. Claude Code also logs its own running cost
 when a session exits; where that figure is higher than the estimate (it
 includes calls that leave no response in the log, such as titles and
 compaction), it replaces the estimate for that session and model, on the
 day of its last response. It is not a bill: subscriptions, discounts and
-batch pricing are not known to bedside. Models without a known price (and Copilot, whose
-log counts premium requests, not dollars) show no cost. Add or override
-prices in the config (`[agent_prices]`).
+batch pricing are not known to bedside. Models without a known price show
+no cost. The config's `[agent_prices]` also overrides entries, after
+`prices.toml`.
 
 ## Configuration
 
-`~/.config/bedside/config.toml` (every key is optional). On Windows the
+`~/.config/bedside/config.toml` (every key is optional; a number that is
+not finite or is outside the key's range, such as `scan_seconds = nan` or
+`psu_efficiency = 90`, is an error naming the key and line). On Windows the
 configuration is in `%APPDATA%\bedside`, the data in `%LOCALAPPDATA%\bedside`
 and the daemon listens on a named pipe; `~` in paths is your profile
 folder.
@@ -660,14 +693,22 @@ mem_graphs = "merged"         # btop memory box: "merged" or "split"
 raw = 30
 1m = 730
 15m = 3650
-agents = 30                   # how far back a first start reads agent logs; per-day rows kept
+jobs = 180                    # per-job series and summaries (jobs/)
+agents = 365                  # how far back a first start reads agent logs; per-day rows kept
+
+[budget]                      # size limits on top of the retention; unset = unlimited
+raw = "500M"                  # 500M, 2G, 800k (binary units); a bare number is MB
+1m = "1G"
+15m = "250M"
+jobs = "100M"
+total = "2G"                  # raw + 1m + 15m + jobs together
 
 [agents]                      # coding-agent tracking (agents = false at the top turns it off)
 scan_seconds = 5              # how often appended log bytes are read
 read_kib = 4096               # at most this much log per pass (a backlog is read over several)
 
 [agent_prices]                # USD per million tokens: "in, out, cache read[, write 5m, write 1h]"
-"claude-opus-5-5" = "4, 20, 0.2"   # longest model-name prefix wins; overrides the built-in table
+"claude-opus-5-5" = "4, 20, 0.2"   # longest model-name prefix wins; overrides prices.toml
 
 [cache]
 ttl = "15m"                   # TUI: how long a host you tab away from keeps its data
@@ -698,6 +739,24 @@ url = "http://192.0.2.10"
 Data lives in `~/.local/state/bedside` (`data_dir` in the config, or
 `--data`), the socket is `$XDG_RUNTIME_DIR/bedside.sock` (else `sock` in the
 data dir), and TCP listeners and host addresses default to port 7777.
+
+Retention deletes whole files once they are older than their tier's
+retention. `[budget]` caps the size as well: after each hourly retention
+pass, a category over its budget loses its oldest whole files (raw hours,
+1m days, 15m weeks, jobs days and months) until it fits; over `total`, the
+file deleted is the oldest one of the category furthest through its own
+retention (oldest file's age ÷ retention; ties go raw, 1m, 15m, jobs), so
+each loses about the same share of its history. The newest file of each
+kind, today's and this week's or month's files, the WAL (the open hour),
+`jobs/live.state` and `agents/` are never deleted, so a budget below
+those can be exceeded. The daemon logs each pass that deletes files.
+`bedside status` shows each category's use, growth per day (from the last
+week's complete files), the size its retention leads to, and how many days
+a budget holds. In the TUI, `S` in the `?` overlay opens the same figures
+for the host shown; on the local host ←/→ change the retention and budgets
+and Enter writes them into this config file (only those keys) and has the
+daemon reload them (`bedside reload` or SIGHUP after editing by hand).
+Remote hosts are read-only there.
 
 The TCP API is read-only. It can require a per-client token (below);
 without one, anything that can reach the port can read every series, the

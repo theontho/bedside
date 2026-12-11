@@ -10,6 +10,7 @@ use crate::sensors::{self, Hwmon};
 use crate::series::{Registry, Sample};
 use crate::sys;
 use crate::sys::{pread_all, pread_one};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::path::Path;
@@ -41,9 +42,119 @@ struct NetState {
 
 struct TempState {
     name: String,
+    /// the temp1_input it was opened from; a device that comes back under a
+    /// new hwmonN is reopened at its new path
+    path: String,
     file: File,
     id: u32,
+    /// the last reading, None after a failed read
     last: Option<i64>,
+    /// not read yet (drive sensors are read at once, then every 10 s)
+    fresh: bool,
+}
+
+/// Bring the temperature list in line with what hwmon offers now: entries
+/// whose device is gone (or moved to another hwmonN) are dropped, new and
+/// returned devices are opened. Series ids are kept by name in the registry.
+fn sync_temps(temps: &mut Vec<TempState>, reg: &mut Registry, sources: &[(String, String)]) {
+    temps.retain(|t| sources.iter().any(|(n, p)| *n == t.name && *p == t.path) && Path::new(&t.path).exists());
+    for (name, path) in sources {
+        if temps.iter().any(|t| t.name == *name) || temps.len() == MAX_ITEMS {
+            continue;
+        }
+        let Some(file) = open(path) else { continue };
+        let id = reg.add(&format!("t.{name}"), 1);
+        temps.push(TempState { name: name.clone(), path: path.clone(), file, id, last: None, fresh: true });
+    }
+}
+
+/// Whether the hwmon tree at `root` changed since `last` (then updated):
+/// a chip came, went or was re-created. Always true at the first call.
+fn hwmon_changed(last: &mut Option<Vec<(String, u64)>>, root: &str) -> bool {
+    let sig = sensors::hwmon_sig(root);
+    let changed = last.as_ref() != Some(&sig);
+    *last = Some(sig);
+    changed
+}
+
+/// Read the temperatures due this sample (the CPU every time, the rest on
+/// `slow_tick` or when new) and publish them. A failed read publishes
+/// nothing, rather than the value from before the device went away.
+fn sample_temps(temps: &mut [TempState], slow_tick: bool, s: &mut Sample) {
+    for t in temps {
+        if slow_tick || t.fresh || t.name == "cpu" {
+            t.last = read_temp(&t.file);
+            t.fresh = false;
+        }
+        if let Some(v) = t.last {
+            s.set(t.id, v);
+        }
+    }
+}
+
+/// Process and agent counts from every /proc/<pid>/comm. The comm files
+/// are kept open between walks and re-read with one pread each (a read
+/// fails once its process is gone, even if the pid was reused; then the
+/// file is reopened), instead of openat + read + close per process.
+struct CommWalk {
+    root: std::ffi::CString,
+    fds: HashMap<i32, File, sys::FastBuildHasher>,
+    next: HashMap<i32, File, sys::FastBuildHasher>,
+}
+
+impl CommWalk {
+    fn new(root: &str) -> CommWalk {
+        CommWalk { root: std::ffi::CString::new(root).unwrap_or_default(), fds: HashMap::default(), next: HashMap::default() }
+    }
+
+    /// How many comm files may stay open: an eighth of the soft fd limit,
+    /// at most 2048 (the process scanner keeps a stat file per process too).
+    fn cap() -> usize {
+        let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: rl is a valid out-pointer.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } != 0 {
+            return 0;
+        }
+        (rl.rlim_cur / 8).min(2048) as usize
+    }
+
+    /// (processes, agents by kind), None when the root cannot be listed.
+    fn count(&mut self) -> Option<(i64, [i64; 3])> {
+        use sys::FileExt;
+        let dir = sys::ProcDir::open(&self.root)?;
+        let dfd = dir.fd();
+        let cap = Self::cap();
+        let mut total = 0i64;
+        let mut ag = [0i64; 3];
+        let mut comm_buf = [0u8; 64];
+        self.next.clear();
+        for e in dir {
+            total += 1;
+            let pid = e.pid;
+            let mut read = |f: &File| f.read_at(&mut comm_buf, 0).ok().filter(|&n| n > 0);
+            let mut got = self.fds.remove(&pid).and_then(|f| read(&f).map(|n| (f, n)));
+            if got.is_none()
+                && dfd >= 0
+                && let Some(fd) = crate::procs::open_at_parts(dfd, e.name(), b"/comm")
+            {
+                let f = File::from(fd);
+                got = read(&f).map(|n| (f, n));
+            }
+            let Some((f, n)) = got else { continue };
+            if let Ok(text) = std::str::from_utf8(&comm_buf[..n])
+                && let Some(k) = agent_kind(text.trim())
+            {
+                ag[k] += 1;
+            }
+            if self.next.len() < cap {
+                self.next.insert(pid, f);
+            }
+        }
+        // files of processes not seen this walk close here
+        std::mem::swap(&mut self.fds, &mut self.next);
+        self.next.clear();
+        Some((total, ag))
+    }
 }
 
 struct AmdState {
@@ -128,7 +239,10 @@ pub struct Linux {
     temps: Vec<TempState>,
     amd: Vec<AmdState>,
     nv_ids: Vec<[u32; 14]>,
-    nv_slow: Vec<[Option<f64>; 3]>,
+    /// held between slow ticks: limit, fan, pstate, enc, dec
+    nv_slow: Vec<[Option<f64>; 5]>,
+    /// held between medium ticks: memory used, total (bytes)
+    nv_mem: Vec<(Option<u64>, Option<u64>)>,
     last_slow_dev: Option<u64>,
     nv_paged: usize,
     rapl: Rapl,
@@ -159,8 +273,14 @@ pub struct Linux {
     batt_id: Option<u32>,
     /// batt (%), ac (0/1) and batt.min (to empty, or to full when on AC)
     batt_ids: Option<[u32; 3]>,
-    /// the power_supply the battery was found under (see `battery`)
-    batt_dir: Option<String>,
+    /// the battery's uevent, kept open (see `battery`), and its reading
+    /// from the last slow tick
+    batt_file: Option<sensors::BatteryFile>,
+    batt_last: Option<sensors::Battery>,
+    /// /proc/<pid>/comm files for the process and agent counts
+    comm: CommWalk,
+    /// `sensors::hwmon_sig` at the last rescan (None: not scanned yet)
+    hw_sig: Option<Vec<(String, u64)>>,
     /// /proc/net/wireless: wifi.rssi and wifi.noise (dBm), registered once a
     /// wireless interface reports a level
     f_wifi: Option<File>,
@@ -244,6 +364,7 @@ impl Linux {
             amd: Vec::new(),
             nv_ids: Vec::new(),
             nv_slow: Vec::new(),
+            nv_mem: Vec::new(),
             last_slow_dev: None,
             nv_paged: 0,
             rapl: Rapl::new_inactive(),
@@ -268,7 +389,10 @@ impl Linux {
             fan_ids: Vec::new(),
             batt_id: None,
             batt_ids: None,
-            batt_dir: None,
+            batt_file: None,
+            batt_last: None,
+            hw_sig: None,
+            comm: CommWalk::new("/proc"),
             f_wifi: open("/proc/net/wireless"),
             wifi_ids: None,
             board: None,
@@ -280,7 +404,7 @@ impl Linux {
         l.open_freq(reg);
         l.nv = Nvml::load();
         if let Some(nv) = &l.nv {
-            let _ = nv.read(0, true);
+            let _ = nv.read(0, true, true);
             l.nv_paged = Nvml::page_out_init_memory();
             const NAMES: [&str; 14] = ["u", "mu", "mem", "memt", "pw", "pl", "t", "sm", "mclk", "thr", "fan", "ps", "enc", "dec"];
             for i in 0..nv.n() {
@@ -289,7 +413,8 @@ impl Linux {
                     ids[k] = reg.add(&format!("g{i}.{n}"), if k == 4 { 10 } else { 1 });
                 }
                 l.nv_ids.push(ids);
-                l.nv_slow.push([None; 3]);
+                l.nv_slow.push([None; 5]);
+                l.nv_mem.push((None, None));
             }
         }
         l.rapl = Rapl::new();
@@ -377,8 +502,9 @@ impl Linux {
     /// Map coretemp "Core K" inputs of package P to the logical CPUs whose
     /// topology says (package P, core K). AMD k10temp has no per-core value.
     fn scan_core_temps(&mut self, reg: &mut Registry, hw: &str) {
+        let dir = format!("{}/{hw}", self.hw.root);
         // package index from the device name "coretemp.P"
-        let pkg: u64 = std::fs::read_link(format!("/sys/class/hwmon/{hw}/device"))
+        let pkg: u64 = std::fs::read_link(format!("{dir}/device"))
             .ok()
             .and_then(|t| {
                 let base = t.file_name()?.to_str()?.to_string();
@@ -387,7 +513,7 @@ impl Linux {
             })
             .unwrap_or(0);
         for k in 1..256 {
-            let Some(label) = sys::read_small(format!("/sys/class/hwmon/{hw}/temp{k}_label")) else {
+            let Some(label) = sys::read_small(format!("{dir}/temp{k}_label")) else {
                 if k > 2 {
                     break;
                 }
@@ -397,7 +523,7 @@ impl Linux {
             if self.ct_files.len() == MAX_CORETEMPS {
                 return;
             }
-            let Some(f) = open(format!("/sys/class/hwmon/{hw}/temp{k}_input")) else { continue };
+            let Some(f) = open(format!("{dir}/temp{k}_input")) else { continue };
             let slot = self.ct_files.len();
             self.ct_files.push(f);
             self.ct_last.push(None);
@@ -442,44 +568,53 @@ impl Linux {
     fn rescan(&mut self, reg: &mut Registry) {
         self.scan_disks(reg);
         self.scan_nets(reg);
-        self.scan_temps(reg);
-        self.ct_scanned = true; // coretemp inputs are fixed; map them once
+        // hwmon: reopen every file only when a chip came, went or was
+        // re-created since the last scan
+        let hw_changed = hwmon_changed(&mut self.hw_sig, &self.hw.root);
+        if hw_changed {
+            self.scan_temps(reg);
+            self.ct_scanned = true; // coretemp inputs are fixed; map them once
+        }
         self.scan_zram(reg);
         self.scan_amd(reg);
         self.scan_v3d(reg);
-        self.scan_sensors(reg);
+        self.scan_sensors(reg, hw_changed);
     }
 
     /// Board temperatures and chassis fans become series (t.board, fan.N);
     /// a battery gives batt.w. The rest of hwmon is read only for the panel.
-    fn scan_sensors(&mut self, reg: &mut Registry) {
-        self.hw.scan();
-        self.hw.scan_ns = sys::mono_ns();
-        self.fan_ids.clear();
-        for (i, it) in self.hw.items.iter().enumerate() {
-            if it.board && self.board_id.is_none() {
-                self.board_id = Some(reg.add("t.board", 1));
-            }
-            if it.kind == sensors::Kind::Fan && it.group == "fans" && self.fan_ids.len() < 16 {
-                self.fan_ids.push((reg.add(&format!("fan.{}", self.fan_ids.len()), 1), i));
+    fn scan_sensors(&mut self, reg: &mut Registry, hw_changed: bool) {
+        if hw_changed {
+            self.hw.scan();
+            self.hw.scan_ns = sys::mono_ns();
+            self.fan_ids.clear();
+            for (i, it) in self.hw.items.iter().enumerate() {
+                if it.board && self.board_id.is_none() {
+                    self.board_id = Some(reg.add("t.board", 1));
+                }
+                if it.kind == sensors::Kind::Fan && it.group == "fans" && self.fan_ids.len() < 16 {
+                    self.fan_ids.push((reg.add(&format!("fan.{}", self.fan_ids.len()), 1), i));
+                }
             }
         }
-        let found = sensors::find_linux_battery();
-        if self.batt_id.is_none() && found.is_some() {
+        // the open battery is kept while it answers; else look again
+        if self.batt_file.as_ref().is_none_or(|f| f.read().is_none()) {
+            self.batt_file = sensors::BatteryFile::find().map(|(f, _)| f);
+        }
+        if self.batt_id.is_none() && self.batt_file.is_some() {
             self.batt_id = Some(reg.add("batt.w", 10));
             self.batt_ids = Some([reg.add("batt", 1), reg.add("ac", 1), reg.add("batt.min", 1)]);
         }
-        self.batt_dir = found.map(|(name, _)| name);
     }
 
-    /// The battery found at the last rescan, read without listing
-    /// power_supply again; searched for anew if it stops answering.
+    /// The battery found at the last rescan, read with one pread of its open
+    /// uevent; searched for anew if it stops answering.
     fn battery(&mut self) -> Option<sensors::Battery> {
-        if let Some(b) = self.batt_dir.as_deref().and_then(sensors::linux_battery_at) {
+        if let Some(b) = self.batt_file.as_ref().and_then(sensors::BatteryFile::read) {
             return Some(b);
         }
-        let (name, b) = sensors::find_linux_battery()?;
-        self.batt_dir = Some(name);
+        let (f, b) = sensors::BatteryFile::find()?;
+        self.batt_file = Some(f);
         Some(b)
     }
 
@@ -568,51 +703,20 @@ impl Linux {
         }
     }
 
-    fn add_temp(&mut self, reg: &mut Registry, name: &str, path: &str) {
-        if self.temps.iter().any(|t| t.name == name) || self.temps.len() == MAX_ITEMS {
-            return;
-        }
-        let Some(file) = open(path) else { return };
-        let id = reg.add(&format!("t.{name}"), 1);
-        self.temps.push(TempState { name: name.to_string(), file, id, last: None });
-    }
-
     fn scan_temps(&mut self, reg: &mut Registry) {
-        let Ok(rd) = std::fs::read_dir("/sys/class/hwmon") else { return };
-        let mut nvme_n = 0;
-        for hw in rd.filter_map(|e| e.ok()?.file_name().into_string().ok()) {
-            let base = format!("/sys/class/hwmon/{hw}");
-            let Some(name) = sys::read_small(format!("{base}/name")) else { continue };
-            let input = format!("{base}/temp1_input");
-            match name.as_str() {
-                // ARM SoCs: the thermal zone's hwmon (Raspberry Pi
-                // "cpu_thermal", Rockchip "soc_thermal", ...)
-                "k10temp" | "zenpower" | "cpu_thermal" | "cpu-thermal" | "soc_thermal" | "soc-thermal" | "cpu0_thermal" => self.add_temp(reg, "cpu", &input),
-                "rpi_volt" if self.uv.is_none() => {
-                    if let Some(f) = open(format!("{base}/in0_lcrit_alarm")) {
-                        self.uv = Some((f, reg.add("pi.uv", 1)));
-                    }
-                }
-                "coretemp" => {
-                    self.add_temp(reg, "cpu", &input);
-                    if !self.ct_scanned {
-                        self.scan_core_temps(reg, &hw);
-                    }
-                }
-                "nvme" => {
-                    let target = std::fs::read_link(format!("{base}/device")).ok();
-                    let dev = target.as_ref().and_then(|t| t.file_name()).and_then(|s| s.to_str()).unwrap_or("");
-                    let key = if dev.starts_with("nvme") { dev.to_string() } else { format!("nvme{nvme_n}") };
-                    nvme_n += 1;
-                    self.add_temp(reg, &key, &input);
-                }
-                "drivetemp" => {
-                    let Some(disk) = sys::list_dir(format!("{base}/device/block")).into_iter().next() else { continue };
-                    self.add_temp(reg, &disk, &input);
-                }
-                _ => {}
+        let found = sensors::temp_sources(&self.hw.root);
+        if self.uv.is_none()
+            && let Some(base) = &found.rpi_volt
+            && let Some(f) = open(format!("{base}/in0_lcrit_alarm"))
+        {
+            self.uv = Some((f, reg.add("pi.uv", 1)));
+        }
+        if !self.ct_scanned {
+            for hw in &found.coretemp {
+                self.scan_core_temps(reg, hw);
             }
         }
+        sync_temps(&mut self.temps, reg, &found.temps);
     }
 
     fn scan_zram(&mut self, reg: &mut Registry) {
@@ -733,20 +837,12 @@ impl Linux {
         // and drive sensors issue device commands (milliseconds of blocking),
         // so they refresh every 10 s.
         let slow_tick = self.last_slow_dev.is_none_or(|t| now_ns - t >= SLOW_DEV_NS);
-        for t in &mut self.temps {
-            if (slow_tick || t.last.is_none() || t.name == "cpu")
-                && let Some(v) = read_temp(&t.file)
-            {
-                t.last = Some(v);
-            }
-            if let Some(v) = t.last {
-                s.set(t.id, v);
-            }
-        }
+        sample_temps(&mut self.temps, slow_tick, s);
         self.sample_pi(s);
         // CPU frequency and per-core temperatures change slowly and some of
         // their reads cost an IPI per CPU, so they are read every 5 s and held.
-        if self.last_medium.is_none_or(|t| now_ns - t >= MEDIUM_NS) {
+        let medium_tick = self.last_medium.is_none_or(|t| now_ns - t >= MEDIUM_NS);
+        if medium_tick {
             self.last_medium = Some(now_ns);
             for (last, f) in self.ct_last.iter_mut().zip(&self.ct_files) {
                 *last = read_temp(f);
@@ -778,8 +874,13 @@ impl Linux {
                 s.set(id, v.round() as i64);
             }
         }
+        // the battery every 10 s, like macOS: a uevent read evaluates the
+        // ACPI battery methods (embedded-controller transactions)
+        if slow_tick && self.batt_id.is_some() {
+            self.batt_last = self.battery();
+        }
         if let Some(bid) = self.batt_id
-            && let Some(b) = self.battery()
+            && let Some(b) = &self.batt_last
         {
             if let Some(w) = b.watts {
                 s.set_f(bid, 10, w);
@@ -811,7 +912,7 @@ impl Linux {
         }
         self.prof.mark(1, &mut pt);
 
-        self.sample_nvml(s, slow_tick);
+        self.sample_nvml(s, slow_tick, medium_tick);
         self.prof.mark(2, &mut pt);
         self.sample_amd(s);
         self.prof.mark(3, &mut pt);
@@ -1007,22 +1108,32 @@ impl Linux {
         }
     }
 
-    fn sample_nvml(&mut self, s: &mut Sample, slow_tick: bool) {
+    /// NVIDIA GPUs: the fast fields every sample, memory use every 5 s and
+    /// the slow fields every 10 s, held in between.
+    fn sample_nvml(&mut self, s: &mut Sample, slow_tick: bool, medium_tick: bool) {
         let Some(nv) = &self.nv else { return };
         for i in 0..nv.n() {
-            let mut g = nv.read(i, slow_tick);
+            let mut g = nv.read(i, slow_tick, medium_tick || slow_tick);
+            if g.suspended {
+                // powered down: nothing in VRAM; the size held from before
+                g.mem_used = Some(0);
+                g.mem_total = self.nv_mem[i].1;
+            } else if medium_tick || slow_tick {
+                self.nv_mem[i] = (g.mem_used, g.mem_total);
+            } else {
+                (g.mem_used, g.mem_total) = self.nv_mem[i];
+            }
             let ids = self.nv_ids[i];
             // hold the slow fields between refreshes
             if slow_tick {
-                self.nv_slow[i] = [g.limit_w, g.fan.map(|f| f as f64), g.pstate.map(|p| p as f64)];
+                self.nv_slow[i] = [g.limit_w, g.fan.map(f64::from), g.pstate.map(f64::from), g.enc.map(f64::from), g.dec.map(f64::from)];
             } else {
-                g.limit_w = self.nv_slow[i][0];
-                if let Some(f) = self.nv_slow[i][1] {
-                    g.fan = Some(f as u32);
-                }
-                if let Some(p) = self.nv_slow[i][2] {
-                    g.pstate = Some(p as i32);
-                }
+                let held = self.nv_slow[i];
+                g.limit_w = held[0];
+                g.fan = held[1].map(|f| f as u32);
+                g.pstate = held[2].map(|p| p as i32);
+                g.enc = held[3].map(|v| v as u32);
+                g.dec = held[4].map(|v| v as u32);
             }
             let set = |s: &mut Sample, k: usize, v: Option<i64>| {
                 if let Some(v) = v {
@@ -1095,52 +1206,8 @@ impl Linux {
         }
     }
 
-    fn scan_procs(&self, s: &mut Sample) {
-        // SAFETY: literal NUL-terminated path.
-        let dir = unsafe { libc::opendir(c"/proc".as_ptr()) };
-        if dir.is_null() {
-            return;
-        }
-        // SAFETY: dir is a live DIR* from opendir.
-        let dfd = unsafe { libc::dirfd(dir) };
-        let mut total = 0i64;
-        let mut ag = [0i64; 3];
-        let mut path = [0u8; 32];
-        let mut comm_buf = [0u8; 64];
-        loop {
-            // SAFETY: dir is live; readdir returns NULL at end.
-            let ent = unsafe { libc::readdir(dir) };
-            if ent.is_null() {
-                break;
-            }
-            // SAFETY: d_name is NUL-terminated inside dirent.
-            let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
-            if !name.first().is_some_and(u8::is_ascii_digit) {
-                continue;
-            }
-            total += 1;
-            if dfd < 0 || name.len() + 6 > path.len() {
-                continue;
-            }
-            path[..name.len()].copy_from_slice(name);
-            path[name.len()..name.len() + 6].copy_from_slice(b"/comm\0");
-            // SAFETY: path is NUL-terminated; dfd is open.
-            let fd = unsafe { libc::openat(dfd, path.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
-            if fd < 0 {
-                continue;
-            }
-            // SAFETY: comm_buf is valid for its length.
-            let n = unsafe { libc::read(fd, comm_buf.as_mut_ptr().cast(), comm_buf.len()) };
-            unsafe { libc::close(fd) };
-            if n > 0
-                && let Ok(text) = std::str::from_utf8(&comm_buf[..n as usize])
-                && let Some(k) = agent_kind(text.trim())
-            {
-                ag[k] += 1;
-            }
-        }
-        // SAFETY: dir came from opendir above.
-        unsafe { libc::closedir(dir) };
+    fn scan_procs(&mut self, s: &mut Sample) {
+        let Some((total, ag)) = self.comm.count() else { return };
         s.set(self.id.procs, total);
         for (&id, n) in self.id.ag.iter().zip(ag) {
             s.set(id, n);
@@ -1234,6 +1301,101 @@ const _: () = assert!(nvml::MAX_DEVS == super::MAX_GPUS);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn put(root: &Path, p: &str, body: &str) {
+        let path = root.join(p);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+
+    /// A failed read publishes nothing; a device that goes away is dropped
+    /// at the rescan and picked up again under its new hwmonN.
+    #[test]
+    fn temps_no_stale_value_and_device_moves() {
+        let tmp = crate::store::TmpDir::new("temps");
+        let root = tmp.0.to_string_lossy().into_owned();
+        put(&tmp.0, "hwmon0/name", "k10temp\n");
+        put(&tmp.0, "hwmon0/temp1_input", "61400\n");
+        put(&tmp.0, "hwmon1/name", "drivetemp\n");
+        put(&tmp.0, "hwmon1/temp1_input", "38000\n");
+        put(&tmp.0, "hwmon1/device/block/sda/size", "1\n");
+        let mut reg = Registry::new();
+        let mut temps = Vec::new();
+        let mut s = Sample::new();
+        let mut sig = None;
+        let mut step = |temps: &mut Vec<TempState>, reg: &mut Registry, rescan: bool, slow: bool| {
+            // a rescan with the tree unchanged keeps every open file
+            if rescan && hwmon_changed(&mut sig, &root) {
+                sync_temps(temps, reg, &sensors::temp_sources(&root).temps);
+            }
+            s.reset(reg.count(), sys::now());
+            sample_temps(temps, slow, &mut s);
+            let get = |n: &str| reg.find(n).map(|id| s.get(id)).filter(|&v| v != crate::codec::MISSING);
+            (get("t.cpu"), get("t.sda"))
+        };
+        assert_eq!(step(&mut temps, &mut reg, true, false), (Some(61), Some(38)));
+        let sda = reg.find("t.sda").unwrap();
+
+        // between slow ticks the drive value is held
+        put(&tmp.0, "hwmon1/temp1_input", "39000\n");
+        assert_eq!(step(&mut temps, &mut reg, false, false), (Some(61), Some(38)));
+        assert_eq!(step(&mut temps, &mut reg, false, true), (Some(61), Some(39)));
+
+        // failed reads (sysfs answers ENODEV; here, unparsable): no value
+        put(&tmp.0, "hwmon0/temp1_input", "");
+        put(&tmp.0, "hwmon1/temp1_input", "");
+        assert_eq!(step(&mut temps, &mut reg, false, true), (None, None));
+        put(&tmp.0, "hwmon0/temp1_input", "62000\n");
+        assert_eq!(step(&mut temps, &mut reg, false, false), (Some(62), None));
+
+        // a rescan of an unchanged tree reopens nothing: the files kept open
+        // still answer
+        let paths: Vec<String> = temps.iter().map(|t| t.path.clone()).collect();
+        let mut sig2 = None;
+        assert!(hwmon_changed(&mut sig2, &root));
+        assert!(!hwmon_changed(&mut sig2, &root));
+        assert_eq!(step(&mut temps, &mut reg, true, true), (Some(62), None));
+        assert_eq!(temps.iter().map(|t| t.path.clone()).collect::<Vec<_>>(), paths);
+
+        // the drive disappears: dropped at the rescan
+        std::fs::remove_dir_all(tmp.0.join("hwmon1")).unwrap();
+        assert!(hwmon_changed(&mut sig2, &root));
+        assert_eq!(step(&mut temps, &mut reg, true, true), (Some(62), None));
+        assert_eq!(temps.len(), 1);
+
+        // and returns as hwmon7: reopened there, same series id, read at once
+        put(&tmp.0, "hwmon7/name", "drivetemp\n");
+        put(&tmp.0, "hwmon7/temp1_input", "41000\n");
+        put(&tmp.0, "hwmon7/device/block/sda/size", "1\n");
+        assert_eq!(step(&mut temps, &mut reg, true, false), (Some(62), Some(41)));
+        assert_eq!(reg.find("t.sda"), Some(sda));
+        assert!(temps.iter().any(|t| t.name == "sda" && t.path.ends_with("hwmon7/temp1_input")));
+    }
+
+    /// Counts match a fresh read every walk; comm files stay open between
+    /// walks and close when their process is gone.
+    #[test]
+    fn comm_walk_counts_and_keeps_files_open() {
+        let tmp = crate::store::TmpDir::new("comm");
+        put(&tmp.0, "1/comm", "systemd\n");
+        put(&tmp.0, "20/comm", "claude\n");
+        put(&tmp.0, "31/comm", "bash\n");
+        put(&tmp.0, "4/comm", "node-MainThread\n");
+        put(&tmp.0, "self/comm", "x\n");
+        put(&tmp.0, "5/other", "");
+        let mut w = CommWalk::new(&tmp.0.to_string_lossy());
+        assert_eq!(w.count(), Some((5, [1, 0, 1])));
+        assert_eq!(w.fds.len(), 4);
+        // a process changes its name (exec): read through the open file
+        put(&tmp.0, "31/comm", "codex\n");
+        assert_eq!(w.count(), Some((5, [1, 1, 1])));
+        // a process exits: no longer counted, its file closed
+        std::fs::remove_dir_all(tmp.0.join("20")).unwrap();
+        assert_eq!(w.count(), Some((4, [0, 1, 1])));
+        assert_eq!(w.fds.len(), 3);
+        assert!(!w.fds.contains_key(&20));
+        assert_eq!(CommWalk::new("/nonexistent-bedside").count(), None);
+    }
 
     /// Live check on a real host: `cargo test sample_live -- --ignored --nocapture`.
     /// Prints every series after a second sample, the info keys, and the

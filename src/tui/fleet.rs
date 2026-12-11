@@ -3,7 +3,12 @@
 //! is shown, separate from the main single-host connection) with the same
 //! reconnect backoff as the main view, and a short in-memory history per
 //! host from live frames.
-use super::btop::{self, Rect, Reg, gtext, hi_st, paint_theme, pct_style, st_, t, tag, tag_r, title_st, warn_st};
+//!
+//! The agents (`a`) and jobs (`j`) views have fleet versions: while one is
+//! shown, every host that tracks them is asked every 2 s over the same
+//! connections, and the answers are merged into one list with a host
+//! column (`agentsview::View::set_fleet`, `jobsview::View::set_fleet`).
+use super::btop::{self, Rect, Reg, gtext, hi_st, pct_style, st_, t, tag, tag_r, title_st, warn_st};
 use super::graph::{self, ColorBy, Grad};
 use super::input::{Act, Hint, Hits, Nav};
 use super::term::{Ink, Screen, Style};
@@ -21,8 +26,30 @@ pub const MAX_HOSTS: usize = 256;
 const MAX_ADDRS: usize = 8;
 const MAX_GPU_ROWS: usize = 2;
 const PREFILL_SAMPLES: i64 = 300;
+/// How often a fleet sub-view asks each host.
+const SUB_EVERY_NS: u64 = 2_000_000_000;
+/// A host's answer older than this is dropped from a fleet sub-view (the
+/// host stopped answering: down, or lost its tracking).
+const SUB_STALE_NS: u64 = 10_000_000_000;
 const PREFILL_NAMES: [&str; 14] =
     ["cpu", "mem.used", "mem.total", "p.sys", "p.cpu", "p.gpu", "p.ane", "p.dram", "p.display", "p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx", "p.pkg"];
+
+/// The fleet's sub-view: the cards, or every host's agents or jobs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Sub {
+    #[default]
+    Cards,
+    Agents,
+    Jobs,
+}
+
+/// One host's last answer for a sub-view.
+#[derive(Default)]
+struct SubAnswer {
+    raw: Vec<u8>,
+    req_ns: u64,
+    at_ns: u64,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HostState {
@@ -83,6 +110,13 @@ pub struct FHost {
     top_req_ns: u64,
     /// reusable buffer for incoming frames (avoids per-frame Vec allocation)
     frame_buf: Vec<u8>,
+    /// last agents (`g`) and jobs (`j`) answers, for the fleet sub-views
+    /// (the jobs answers are merged into `jobs_feed`, not kept raw)
+    agents: SubAnswer,
+    jobs: SubAnswer,
+    jobs_feed: super::jobsview::Feed,
+    /// when the jobs' totals by label were last asked for (a long period)
+    groups_req_ns: u64,
 }
 
 impl FHost {
@@ -302,6 +336,11 @@ pub struct Fleet {
     pub scroll: usize,
     /// the grid of the last frame (scroll limits, drag step)
     pub grid: Grid,
+    /// the sub-view shown (agents, jobs) and its merged lists
+    sub: Sub,
+    sub_dirty: bool,
+    pub agents: super::agentsview::View,
+    pub jobs: super::jobsview::View,
 }
 
 impl Fleet {
@@ -344,9 +383,24 @@ impl Fleet {
                 top_cpu: None,
                 top_req_ns: 0,
                 frame_buf: Vec::new(),
+                agents: SubAnswer::default(),
+                jobs: SubAnswer::default(),
+                jobs_feed: Default::default(),
+                groups_req_ns: 0,
             })
             .collect();
-        Fleet { hosts, fd_host: Vec::new(), open: false, extra, scroll: 0, grid: Grid::default() }
+        Fleet {
+            hosts,
+            fd_host: Vec::new(),
+            open: false,
+            extra,
+            scroll: 0,
+            grid: Grid::default(),
+            sub: Sub::Cards,
+            sub_dirty: false,
+            agents: Default::default(),
+            jobs: Default::default(),
+        }
     }
 
     /// Start connecting to every host (non-blocking).
@@ -421,7 +475,11 @@ impl Fleet {
                 match cn.fill(0) {
                     Ok(true) => {
                         h.last_frame_ns = sys::mono_ns();
+                        let before = (h.agents.at_ns, h.jobs.at_ns);
                         drain(h);
+                        if before != (h.agents.at_ns, h.jobs.at_ns) {
+                            self.sub_dirty = true;
+                        }
                         self.mark_dups();
                     }
                     Ok(false) | Err(ConnError::Io(_)) | Err(ConnError::Corrupt) => h.lost(),
@@ -546,6 +604,151 @@ impl Fleet {
         }
     }
 
+    /// Show the cards, or every host's agents or jobs. Called before each
+    /// wait of the main loop: while a sub-view is shown it asks each host
+    /// that tracks it every 2 s (at once when the sub-view opens) and drops
+    /// answers that stopped coming.
+    /// Ask every host for the agents and jobs again at the next `set_sub` (a
+    /// setting of the request changed).
+    pub fn ask_sub_now(&mut self) {
+        for h in &mut self.hosts {
+            h.agents.req_ns = 0;
+            h.jobs.req_ns = 0;
+            h.groups_req_ns = 0;
+        }
+        self.sub_dirty = true;
+    }
+
+    pub fn set_sub(&mut self, sub: Sub) {
+        if sub != self.sub {
+            for h in &mut self.hosts {
+                h.agents.req_ns = 0;
+                h.jobs.req_ns = 0;
+            }
+            self.sub = sub;
+            self.sub_dirty = true;
+        }
+        if sub == Sub::Cards || !self.open {
+            return;
+        }
+        let now = sys::mono_ns();
+        let no_details = super::privacy() >= 1;
+        let days = self.jobs.days();
+        for h in &mut self.hosts {
+            if h.dup {
+                continue;
+            }
+            for a in [&mut h.agents, &mut h.jobs] {
+                if a.at_ns != 0 && now.saturating_sub(a.at_ns) > SUB_STALE_NS {
+                    a.raw.clear();
+                    a.at_ns = 0;
+                    self.sub_dirty = true;
+                }
+            }
+            if h.jobs.at_ns == 0 && h.jobs_feed.have() {
+                h.jobs_feed = Default::default();
+            }
+            // tracked: the daemon's info has `agents=` / `jobs=1`; only once
+            // the handshake is done (see tick)
+            // a long period of jobs: the totals by label, every minute
+            if sub == Sub::Jobs
+                && h.hs.is_none()
+                && h.state == HostState::Live
+                && h.info.get("job_groups") == Some("1")
+                && super::jobsview::groups_due(&h.jobs_feed, days, h.groups_req_ns, now)
+                && let Some(cn) = h.conn.as_mut()
+            {
+                h.groups_req_ns = now;
+                let mut b = Vec::with_capacity(16);
+                super::jobsview::encode_groups_request(&mut b, days, sys::now());
+                let _ = cn.send(&b);
+            }
+            let (tracked, a) = match sub {
+                Sub::Agents => (h.info.get("agents").is_some(), &mut h.agents),
+                _ => (h.info.get("jobs") == Some("1"), &mut h.jobs),
+            };
+            if !tracked || h.hs.is_some() || h.state != HostState::Live || (a.req_ns != 0 && now.saturating_sub(a.req_ns) < SUB_EVERY_NS) {
+                continue;
+            }
+            let Some(cn) = h.conn.as_mut() else { continue };
+            a.req_ns = now;
+            let mut b = Vec::with_capacity(16);
+            if sub == Sub::Agents {
+                let o = super::btheme::opts();
+                proto::encode_agents_days(&mut b, 0, proto::AGENTS_PERIODS | o.rate_skip | if no_details { proto::AGENTS_NO_DETAILS } else { 0 }, o.agent_days);
+            } else {
+                super::jobsview::encode_request(&mut b, h.jobs_feed.since(sys::now()));
+            }
+            let _ = cn.send(&b);
+        }
+    }
+
+    /// Whether the hosts track the sub-view: Some(true) when one does,
+    /// None while some host's info is still on its way, else Some(false).
+    fn sub_tracked(&self, sub: Sub) -> Option<bool> {
+        let mut pending = false;
+        for h in self.hosts.iter().filter(|h| !h.dup) {
+            let on = match sub {
+                Sub::Agents => h.info.get("agents").is_some(),
+                _ => h.info.get("jobs") == Some("1"),
+            };
+            if on {
+                return Some(true);
+            }
+            if h.info.get("host").is_none() && !matches!(h.state, HostState::Down | HostState::AuthFailed) {
+                pending = true;
+            }
+        }
+        if pending { None } else { Some(false) }
+    }
+
+    /// Merge the hosts' answers into the sub-view's list when one changed.
+    fn rebuild_sub(&mut self) {
+        if !std::mem::take(&mut self.sub_dirty) {
+            return;
+        }
+        if self.sub == Sub::Agents {
+            let answers: Vec<(String, &[u8])> =
+                self.hosts.iter().filter(|h| !h.dup && !h.agents.raw.is_empty()).map(|h| (h.label().into_owned(), h.agents.raw.as_slice())).collect();
+            self.agents.set_fleet(&answers);
+        } else {
+            let shown = || self.hosts.iter().filter(|h| !h.dup && h.jobs_feed.have());
+            let feeds: Vec<(String, &super::jobsview::Feed)> = shown().map(|h| (h.label().into_owned(), &h.jobs_feed)).collect();
+            let prices: Vec<(Option<f64>, String)> =
+                shown().map(|h| (h.info.num("price_per_kwh"), h.info.get("currency").unwrap_or("$").to_string())).collect();
+            self.jobs.set_fleet(&feeds, &prices);
+            self.jobs.groups_supported = self.hosts.iter().any(|h| !h.dup && h.info.get("job_groups") == Some("1"));
+        }
+    }
+
+    /// Headless: after gather(), ask for the sub-view and wait (at most
+    /// `ms`) until every host that tracks it has answered.
+    pub fn gather_sub(&mut self, sub: Sub, ms: u64) {
+        let until = sys::mono_ns() + ms * 1_000_000;
+        let mut pfds = Vec::new();
+        self.set_sub(sub);
+        while sys::mono_ns() < until {
+            let waiting = self.hosts.iter().any(|h| {
+                let (on, a) = match sub {
+                    Sub::Agents => (h.info.get("agents").is_some(), &h.agents),
+                    _ => (h.info.get("jobs") == Some("1"), &h.jobs),
+                };
+                !h.dup && on && h.conn.is_some() && a.at_ns == 0
+            });
+            if !waiting {
+                break;
+            }
+            pfds.clear();
+            self.fds(&mut pfds);
+            if pfds.is_empty() {
+                break;
+            }
+            super::poll_fds(&mut pfds, 100);
+            self.handle(&pfds);
+            self.set_sub(sub);
+        }
+    }
+
     /// Hide every host that reports the same name as an earlier, visible
     /// one. Run over all hosts after each read, so the earlier entry wins
     /// whichever host answers first.
@@ -572,6 +775,12 @@ impl Fleet {
 }
 
 // ---------------------------------------------------------------- frames
+
+fn keep_answer(a: &mut SubAnswer, p: &[u8]) {
+    a.raw.clear();
+    a.raw.extend_from_slice(p);
+    a.at_ns = sys::mono_ns().max(1);
+}
 
 fn drain(h: &mut FHost) {
     let mut p = std::mem::take(&mut h.frame_buf);
@@ -620,6 +829,11 @@ fn drain(h: &mut FHost) {
             }
             resp::RESULT | resp::COMPACT => on_result(h, ty, &p),
             resp::PROCS => h.on_top(&p),
+            resp::AGENTS => keep_answer(&mut h.agents, &p),
+            resp::JOBS => {
+                h.jobs_feed.merge(&p, sys::now());
+                h.jobs.at_ns = sys::mono_ns().max(1);
+            }
             resp::INFO => {
                 h.info.set(&p);
                 if let Some(iv) = h.info.num("interval") {
@@ -821,11 +1035,33 @@ pub(crate) fn draw(f: &mut Fleet, s: &mut Screen, status: &str, mut hits: Option
             let hb = sf!(24, "{nv} hosts");
             // past the fleet's MAX_HOSTS: counted, never shown
             let mb = if f.extra > 0 { sf!(32, "+{} not shown", f.extra) } else { sf!(32, "") };
-            let segs = [Hint::new("q quits"), Hint::act("f host view", Act::Key(b'f')), Hint::new(&nb), Hint::new(&hb), Hint::new(&mb), more[0], more[1]];
+            let segs = [
+                Hint::new("q quits"),
+                Hint::act("f host view", Act::Key(b'f')),
+                Hint::act("a agents", Act::Key(b'a')),
+                Hint::act("j jobs", Act::Key(b'j')),
+                Hint::new(&nb),
+                Hint::new(&hb),
+                Hint::new(&mb),
+                more[0],
+                more[1],
+            ];
             super::input::hint_line(s, fy, s.w, &segs, segs.len() - 2, hits);
         }
     }
-    paint_theme(s);
+}
+
+/// The fleet's agents or jobs view: every host's list merged.
+pub(crate) fn draw_sub(f: &mut Fleet, s: &mut Screen) {
+    let sub = f.sub;
+    f.rebuild_sub();
+    let tracked = f.sub_tracked(sub);
+    let connected = f.hosts.iter().any(|h| !h.dup && (h.conn.is_some() || h.have));
+    if sub == Sub::Agents {
+        f.agents.draw(s, "fleet", connected, tracked, &super::agentsview::Zoom::default());
+    } else {
+        f.jobs.draw(s, "fleet", connected, tracked, None, "$", false);
+    }
 }
 
 fn state_label(h: &FHost) -> (super::SBuf<64>, bool) {
@@ -1300,6 +1536,47 @@ mod tests {
         assert!(matches!(h.conn.as_mut().unwrap().fill(1000), Ok(true)));
         drain(h);
         assert_eq!(&*state_label(h).0, "live");
+    }
+
+    #[test]
+    fn fleet_jobs_asks_for_the_day_once_then_only_what_ended_since() {
+        use std::io::{Read, Write};
+        // the `since` of the jobs request the fleet sends now
+        fn ask(f: &mut Fleet, srv: &mut crate::sys::LocalStream) -> i64 {
+            f.hosts[0].jobs.req_ns = 0;
+            f.set_sub(Sub::Jobs);
+            let mut fr = [0u8; 13];
+            srv.read_exact(&mut fr).unwrap();
+            assert_eq!(fr[4], proto::req::JOBS);
+            i64::from_le_bytes(fr[5..].try_into().unwrap())
+        }
+        let mut f = Fleet::new(&hosts(&[("gpu-box", "127.0.0.1:1")]));
+        fake_host(&mut f, 0, b'g');
+        let (a, mut srv) = crate::sys::LocalStream::pair().unwrap();
+        srv.set_read_timeout(Some(std::time::Duration::from_millis(500))).unwrap();
+        let h = &mut f.hosts[0];
+        h.info.set(b"host=gpu-box\njobs=1\n");
+        h.conn = Some(Conn::new(Stream::Local(a)));
+        f.open = true;
+        let now = sys::now();
+        let s0 = ask(&mut f, &mut srv);
+        assert!((now - 86400..=now - 86400 + 5).contains(&s0), "the whole day first");
+        // the answer: one job ended 100 s ago
+        let end = now - 100;
+        let body = format!(r#"{{"live":[],"done":[{{"lease":"L3","unit":"u","start":{},"end":{end},"label":"lint"}}]}}"#, end - 50);
+        let mut fr = ((body.len() + 1) as u32).to_le_bytes().to_vec();
+        fr.push(resp::JOBS);
+        fr.extend_from_slice(body.as_bytes());
+        srv.write_all(&fr).unwrap();
+        let h = &mut f.hosts[0];
+        assert!(matches!(h.conn.as_mut().unwrap().fill(1000), Ok(true)));
+        drain(h);
+        assert!(h.jobs_feed.have());
+        assert_eq!(ask(&mut f, &mut srv), end - 120, "then only what ended since the newest end held");
+        f.sub_dirty = true;
+        f.rebuild_sub();
+        assert!(f.jobs.feed.have());
+        assert_eq!(f.jobs.feed.since(now), end - 120);
     }
 
     #[test]

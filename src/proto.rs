@@ -3,7 +3,7 @@
 //! Frame: u32 LE length N, then N bytes: u8 type, payload. All integers LE.
 //! Strings (str16): u16 LE length + bytes.
 use crate::codec::{Corrupt, Put, Reader};
-use crate::store::{Agg, QueryResult};
+use crate::store::{Agg, QueryResult, SeriesResult};
 use crate::sys::{AsRawFd, LocalStream, RawFd};
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -34,10 +34,23 @@ pub mod req {
     pub const SENSORS: u8 = b'n';
     /// i64 since, u8 flags: coding agents (answer `G`, JSON)
     pub const AGENTS: u8 = b'g';
+    /// no payload: re-read `[retention]` and `[budget]` from the daemon's
+    /// config file (answer `O`, text). Local socket or pipe only: a TCP
+    /// client gets `E` "LocalOnly".
+    pub const RELOAD: u8 = b'l';
 }
 
 /// `g` flags: leave out session ids, paths, branches and titles.
 pub const AGENTS_NO_DETAILS: u8 = 1;
+/// `g` flag: add `periods` (per-kind totals for today, yesterday, the last
+/// 7 and 30 days); daemons without it answer as before
+pub const AGENTS_PERIODS: u8 = 2;
+/// `g` flags: leave a kind of token out of the rates (tokens per minute
+/// and the graphs). An older daemon ignores them and counts every kind.
+pub const AGENTS_SKIP_INPUT: u8 = 0x10;
+pub const AGENTS_SKIP_CACHED: u8 = 0x20;
+pub const AGENTS_SKIP_OUTPUT: u8 = 0x40;
+pub const AGENTS_SKIP: u8 = AGENTS_SKIP_INPUT | AGENTS_SKIP_CACHED | AGENTS_SKIP_OUTPUT;
 
 pub mod resp {
     pub const INFO: u8 = b'I';
@@ -50,6 +63,7 @@ pub mod resp {
     pub const PROCS: u8 = b'P';
     pub const SENSORS: u8 = b'N';
     pub const AGENTS: u8 = b'G';
+    pub const RELOADED: u8 = b'O';
 }
 
 /// Start a frame of `ty` in `b`; returns the offset to pass to `end`.
@@ -97,17 +111,30 @@ pub fn encode_result(b: &mut Vec<u8>, res: &QueryResult) {
     encode_result_raw(b, res, None)
 }
 
-/// As `encode_result`, with each series named by the request's raw bytes.
-pub fn encode_result_raw(b: &mut Vec<u8>, res: &QueryResult, raw: Option<&[&[u8]]>) {
-    let at = begin(b, resp::RESULT);
+/// The header `R` and `C` share: start, step, bucket count, tier, number
+/// of series.
+fn write_result_head(b: &mut Vec<u8>, res: &QueryResult) {
     b.i64le(res.start);
     b.u32le(res.step);
     b.u32le(res.nb as u32);
     str16(b, &res.tier);
     b.u16le(res.series.len() as u16);
+}
+
+/// What starts each series in `R` and `C`: its name (the request's raw
+/// bytes when given, so a name that is not UTF-8 is echoed back) and its
+/// scale (0 goes out as 1).
+fn write_series_head(b: &mut Vec<u8>, s: &SeriesResult, raw: Option<&[u8]>) {
+    bytes16(b, raw.unwrap_or(s.name.as_bytes()));
+    b.u32le(if s.scale == 0 { 1 } else { s.scale });
+}
+
+/// As `encode_result`, with each series named by the request's raw bytes.
+pub fn encode_result_raw(b: &mut Vec<u8>, res: &QueryResult, raw: Option<&[&[u8]]>) {
+    let at = begin(b, resp::RESULT);
+    write_result_head(b, res);
     for (i, s) in res.series.iter().enumerate() {
-        bytes16(b, raw.and_then(|r| r.get(i)).copied().unwrap_or(s.name.as_bytes()));
-        b.u32le(if s.scale == 0 { 1 } else { s.scale });
+        write_series_head(b, s, raw.and_then(|r| r.get(i)).copied());
         for a in &s.aggs {
             let bk = Bucket::of(a);
             b.i32le(bk.n);
@@ -135,14 +162,9 @@ fn result_len(res: &QueryResult, raw: Option<&[&[u8]]>) -> usize {
 /// then the varint count of trailing empty buckets, if any.
 pub fn encode_result_compact(b: &mut Vec<u8>, res: &QueryResult, raw: Option<&[&[u8]]>) {
     let at = begin(b, resp::COMPACT);
-    b.i64le(res.start);
-    b.u32le(res.step);
-    b.u32le(res.nb as u32);
-    str16(b, &res.tier);
-    b.u16le(res.series.len() as u16);
+    write_result_head(b, res);
     for (i, s) in res.series.iter().enumerate() {
-        bytes16(b, raw.and_then(|r| r.get(i)).copied().unwrap_or(s.name.as_bytes()));
-        b.u32le(if s.scale == 0 { 1 } else { s.scale });
+        write_series_head(b, s, raw.and_then(|r| r.get(i)).copied());
         let len_at = b.len();
         b.u32le(0);
         let mut empty = 0u64;
@@ -277,6 +299,12 @@ pub fn decode_compact(payload: &[u8]) -> Result<RFrame, Corrupt> {
     let nb_us = nb as usize;
     let tier = read_str16(&mut r)?.to_string();
     let ns = r.u16le()?;
+    // gaps expand to empty buckets without costing wire bytes, so bound the
+    // total the way check_query bounds the answer on the server: the 'R'
+    // form of the same result (16 bytes a bucket) must fit in one frame
+    if ns as u64 * nb as u64 > MAX_FRAME as u64 / 16 {
+        return Err(Corrupt);
+    }
     let mut series = Vec::with_capacity(ns as usize);
     let empty = Bucket { n: 0, min: NONE, avg: NONE, max: NONE };
     let i32_of = |v: Option<i64>| v.and_then(|v| i32::try_from(v).ok()).ok_or(Corrupt);
@@ -337,15 +365,36 @@ pub fn encode_query(b: &mut Vec<u8>, start: i64, stop: i64, step: u32, names: &[
 }
 
 pub fn encode_agents(b: &mut Vec<u8>, since: i64, flags: u8) {
+    encode_agents_days(b, since, flags, 0);
+}
+
+/// With `AGENTS_PERIODS`, `days` > 0 adds the period of the last `days`
+/// days (named "<days>d"); an older daemon ignores it.
+pub fn encode_agents_days(b: &mut Vec<u8>, since: i64, flags: u8, days: u16) {
     let at = begin(b, req::AGENTS);
     b.i64le(since);
     b.push(flags);
+    if days > 0 {
+        b.u16le(days);
+    }
     end(b, at);
 }
 
 pub fn encode_jobs(b: &mut Vec<u8>, since: i64) {
+    encode_jobs_flags(b, since, 0);
+}
+
+/// `j` flags: with `JOBS_GROUPS`, the finished jobs since `since` come
+/// summed by label (`groups`) instead of one by one; a daemon that
+/// advertises `job_groups=1` in its info understands it.
+pub const JOBS_GROUPS: u8 = 1;
+
+pub fn encode_jobs_flags(b: &mut Vec<u8>, since: i64, flags: u8) {
     let at = begin(b, req::JOBS);
     b.i64le(since);
+    if flags != 0 {
+        b.push(flags);
+    }
     end(b, at);
 }
 
@@ -786,6 +835,41 @@ mod tests {
         assert!(decode_compact(&extra).is_err());
     }
 
+    /// A hostile daemon: 65535 series of one gap of 200k buckets each is about
+    /// 13 bytes a series on the wire but 210 GB decoded. It must be refused
+    /// before any bucket is allocated, while the largest answer check_query
+    /// lets the server send still decodes.
+    #[test]
+    fn compact_frame_rejects_bucket_bomb() {
+        fn frame(ns: u16, nb: u32) -> Vec<u8> {
+            let mut b = Vec::new();
+            b.i64le(0);
+            b.u32le(1);
+            b.u32le(nb);
+            str16(&mut b, "raw");
+            b.u16le(ns);
+            for _ in 0..ns {
+                str16(&mut b, "x");
+                b.u32le(1);
+                let mut body = Vec::new();
+                body.varint(nb as u64);
+                b.u32le(body.len() as u32);
+                b.extend_from_slice(&body);
+            }
+            b
+        }
+        let bomb = frame(u16::MAX, MAX_BUCKETS as u32);
+        assert!(bomb.len() < 1 << 20);
+        assert!(decode_compact(&bomb).is_err());
+        // the most check_query allows for 5 one-letter series still decodes
+        let names = ["a"; 5];
+        let nb = ((MAX_FRAME as u64 - 24) / 5 / (2 + 1 + 4 + 16)).min(MAX_BUCKETS) as u32;
+        assert!(check_query(0, nb as i64, 1, &names).is_ok());
+        let ok = decode_compact(&frame(5, nb)).unwrap();
+        assert_eq!(ok.series.len(), 5);
+        assert!(ok.series.iter().all(|s| s.b.len() == nb as usize && s.b.iter().all(|b| b.n == 0)));
+    }
+
     #[test]
     fn frame_sizes() {
         assert!(matches!(frame_size(&[3, 0, 0], 9), Ok(None)));
@@ -801,5 +885,40 @@ mod tests {
         assert_eq!(split_host_port("nas.example", 7777), ("nas.example".into(), 7777));
         assert_eq!(split_host_port("[::1]:9", 7777), ("::1".into(), 9));
         assert_eq!(split_host_port("::1", 7777), ("::1".into(), 7777));
+    }
+
+    /// The exact bytes of an `R` and a `C` frame (raw names, a scale of 0,
+    /// empty and trailing empty buckets), so a refactor of the encoders
+    /// cannot change what goes on the wire.
+    #[test]
+    fn result_frames_are_byte_for_byte_stable() {
+        let mut res = QueryResult::new(&["cpu", "mem.used", "x"], 1000, 1080, 10, "1m");
+        res.series[0].scale = 10;
+        for v in [55, 65, -3] {
+            res.series[0].aggs[1].add_raw(v);
+        }
+        res.series[0].aggs[5].add_raw(1 << 40);
+        res.series[1].scale = 1;
+        res.series[1].aggs[0].add_raw(7);
+        let raw: [&[u8]; 3] = [b"cpu", b"\xff\xfe", b"x"];
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let mut r = Vec::new();
+        encode_result_raw(&mut r, &res, Some(&raw));
+        let mut c = Vec::new();
+        encode_result_compact(&mut c, &res, Some(&raw));
+        let mut c2 = Vec::new();
+        encode_result_compact(&mut c2, &res, None);
+        assert_eq!(
+            hex(&r),
+            "af01000052e8030000000000000a000000080000000200316d030003006370750a0000000000000000000080000000800000008003000000fdffffff270000004100000000000000000000800000008000000080000000000000008000000080000000800000000000000080000000800000008001000000ffffff7fffffff7fffffff7f00000000000000800000008000000080000000000000008000000080000000800200fffe010000000100000007000000070000000700000000000000000000800000008000000080000000000000008000000080000000800000000000000080000000800000008000000000000000800000008000000080000000000000008000000080000000800000000000000080000000800000008000000000000000800000008000000080010078010000000000000000000080000000800000008000000000000000800000008000000080000000000000008000000080000000800000000000000080000000800000008000000000000000800000008000000080000000000000008000000080000000800000000000000080000000800000008000000000000000800000008000000080"
+        );
+        assert_eq!(
+            hex(&c),
+            "5100000043e8030000000000000a000000080000000200316d030003006370750a0000000f00000001034e54340301b0ffffff0f0000020200fffe010000000600000000010e000007010078010000000100000008"
+        );
+        assert_eq!(
+            hex(&c2),
+            "5700000043e8030000000000000a000000080000000200316d030003006370750a0000000f00000001034e54340301b0ffffff0f00000208006d656d2e75736564010000000600000000010e000007010078010000000100000008"
+        );
     }
 }
