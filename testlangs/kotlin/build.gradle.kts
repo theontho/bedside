@@ -10,7 +10,7 @@ kotlin {
     jvm {
         compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_27) }
     }
-    listOf(macosArm64(), linuxX64()).forEach { t ->
+    listOf(macosArm64(), linuxX64(), linuxArm64()).forEach { t ->
         t.compilations.getByName("main").cinterops.create("vsys") {
             definitionFile.set(project.file(if (t.name.startsWith("macos")) "src/cinterop/vsys_macos.def" else "src/cinterop/vsys_linux.def"))
             includeDirs(project.file("src/cinterop"))
