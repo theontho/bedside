@@ -1846,6 +1846,8 @@ fn backlog_order_does_not_change_the_totals() {
         let per_session = |files: &[(String, u64, u64, f64, f64)]| {
             let mut m: BTreeMap<String, (u64, f64, f64)> = BTreeMap::new();
             for (p, _, tok, est, adj) in files {
+                // Windows paths use `\`: group by the same session either way
+                let p = p.replace('\\', "/");
                 let s = p.split("/subagents/").next().unwrap().trim_end_matches(".jsonl").to_string();
                 let e = m.entry(s).or_default();
                 (e.0, e.1, e.2) = (e.0 + tok, e.1 + est, e.2 + adj);
