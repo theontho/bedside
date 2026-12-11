@@ -272,6 +272,8 @@ pub(crate) struct State<'c> {
     scr_h: usize,
     /// reusable buffer for incoming daemon frames (avoids a Vec alloc per tick)
     frame_buf: Vec<u8>,
+    /// the palette and `[btop]` options in use, and where they come from
+    look: btheme::Look,
 }
 
 pub struct App<'c> {
@@ -382,6 +384,7 @@ impl<'c> State<'c> {
             scr_w: 0,
             scr_h: 0,
             frame_buf: Vec::new(),
+            look: btheme::Look::default(),
         }
     }
 
@@ -480,9 +483,9 @@ impl<'c> State<'c> {
         if privacy() >= 2 {
             return Cow::Borrowed("CPU");
         }
-        let custom = btheme::with_text(|t| t.custom_cpu_name.clone());
+        let custom = &self.look.text().custom_cpu_name;
         if !custom.is_empty() {
-            return Cow::Owned(custom);
+            return Cow::Borrowed(custom);
         }
         Cow::Borrowed(self.info.get("cpu").unwrap_or("CPU"))
     }

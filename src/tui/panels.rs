@@ -6,7 +6,7 @@
 use super::btop::{self, PLAIN, Rect, Reg, Seg};
 use super::input::Act;
 use super::term::{Screen, Style};
-use super::{BLOCKS, Info, State, cut, human, privacy, sf, ulen};
+use super::{BLOCKS, Info, State, btheme, cut, privacy, sf, ulen};
 use crate::procs::{self, KEY_NAMES, Key};
 use crate::proto::Conn;
 use crate::sensors;
@@ -632,11 +632,11 @@ pub fn has_key(info: &Info, k: Key) -> bool {
 // ---------------------------------------------------------------- drawing
 
 /// A byte rate for a column headed "/s": "1.2M", "0".
-fn rate(v: Option<f64>) -> super::SBuf<24> {
+fn rate(cx: &btop::Ctx, v: Option<f64>) -> super::SBuf<24> {
     match v {
         None => sf!(24, "-"),
         Some(x) if x < 0.5 => sf!(24, "0"),
-        Some(x) => human(x, ""),
+        Some(x) => cx.human(x, ""),
     }
 }
 
@@ -709,8 +709,8 @@ pub fn fmt_time(secs: f64) -> super::SBuf<16> {
 
 /// Process CPU% as shown: of one core, or (proc_per_core off) of the whole
 /// machine (`cores` logical CPUs).
-fn cpu_shown(v: Option<f64>, cores: f64) -> Option<f64> {
-    if super::btheme::opts().proc_per_core || cores <= 1.0 { v } else { v.map(|x| x / cores) }
+fn cpu_shown(o: &btheme::Opts, v: Option<f64>, cores: f64) -> Option<f64> {
+    if o.proc_per_core || cores <= 1.0 { v } else { v.map(|x| x / cores) }
 }
 
 /// The process box: a header row and one row per process, sorted by the
@@ -721,7 +721,7 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
     st.pv.want_procs = true;
     // the wheel over the box scrolls the list
     st.procs_on_screen = st.hits.add(r.x, r.y, r.w, r.h, Act::Procs);
-    let col = btop::t().proc_box;
+    let col = cx.th.proc_box;
     let in_ = btop::box_(cx, s, r, col, btop::BOX_PROCS, "proc");
     let mem_total_bytes = st.dir.get("mem.total").map(|m| m * 1048576.0).filter(|&b| b > 0.0);
     let st_local = st.is_local_host();
@@ -732,20 +732,20 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
     let mut left_end = 10usize;
     if pv.filter_edit || !pv.filter.is_empty() {
         let ftxt = if pv.filter_edit { sf!(56, "/{}_", pv.filter) } else { sf!(56, "/{}", pv.filter) };
-        let w = btop::tag(s, r, left_end, 0, col, &[(&ftxt, btop::hi_st())], false);
+        let w = btop::tag(cx, s, r, left_end, 0, col, &[(&ftxt, cx.hi_st())], false);
         left_end += w;
     }
     if pv.paused {
-        left_end += btop::tag(s, r, left_end, 0, col, &[("paused", btop::warn_st())], false);
+        left_end += btop::tag(cx, s, r, left_end, 0, col, &[("paused", cx.warn_st())], false);
     }
     if pv.tree {
-        left_end += btop::tag(s, r, left_end, 0, col, &[("tree", btop::title_st())], false);
+        left_end += btop::tag(cx, s, r, left_end, 0, col, &[("tree", cx.title_st())], false);
     }
     if pv.sticky {
-        left_end += btop::tag(s, r, left_end, 0, col, &[("lazy", btop::title_st())], false);
+        left_end += btop::tag(cx, s, r, left_end, 0, col, &[("lazy", cx.title_st())], false);
     }
     if pv.scope_mine {
-        left_end += btop::tag(s, r, left_end, 0, col, &[("mine", btop::title_st())], false);
+        left_end += btop::tag(cx, s, r, left_end, 0, col, &[("mine", cx.title_st())], false);
     }
     // sort keys, right-aligned in the top border: "cpu" with its hotkey
     // letter lit (TIME+ is "Time", for T), as "Io" and "sync" are;
@@ -783,11 +783,11 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
             let ks = std::str::from_utf8(&kb).unwrap_or("?");
             let name =
                 if mode == 2 { sf!(16, "{}{}", &KEY_NAMES[i][1..], if active { arrow } else { "" }) } else { sf!(16, "{}", if active { arrow } else { "" }) };
-            let segs: [Seg; 2] = [(ks, btop::hi_st()), (&name, if active { btop::title_st() } else { btop::inactive() })];
+            let segs: [Seg; 2] = [(ks, cx.hi_st()), (&name, if active { cx.title_st() } else { cx.inactive() })];
             if end < left_end + btop::tag_width(&segs) {
                 break;
             }
-            let w = btop::tag_r(s, r, end, 0, col, &segs, false);
+            let w = btop::tag_r(cx, s, r, end, 0, col, &segs, false);
             if w == 0 {
                 break;
             }
@@ -800,9 +800,9 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
         // (The order reverses with the active sort key, tapped again.)
         for (name, on) in [("tree", pv.tree), ("own", pv.scope_mine)] {
             let (ks, rest) = name.split_at(1);
-            let rest_st = if on { btop::title_st() } else { btop::inactive() };
-            let full: [Seg; 2] = [(ks, btop::hi_st()), (rest, rest_st)];
-            let short: [Seg; 1] = [(ks, if on { btop::hi_st() } else { btop::inactive() })];
+            let rest_st = if on { cx.title_st() } else { cx.inactive() };
+            let full: [Seg; 2] = [(ks, cx.hi_st()), (rest, rest_st)];
+            let short: [Seg; 1] = [(ks, if on { cx.hi_st() } else { cx.inactive() })];
             let segs: &[Seg] = if end > left_end + btop::tag_width(&full) {
                 &full
             } else if end > left_end + btop::tag_width(&short) {
@@ -810,7 +810,7 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
             } else {
                 break;
             };
-            let w = btop::tag_r(s, r, end, 0, col, segs, false);
+            let w = btop::tag_r(cx, s, r, end, 0, col, segs, false);
             if w == 0 {
                 break;
             }
@@ -831,7 +831,7 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
     }
     let view = PanelState::view_of(&pv.rows, pv);
     let cores = info.num("cores").unwrap_or(1.0);
-    let per_core = super::btheme::opts().proc_per_core;
+    let per_core = cx.o.proc_per_core;
     pv.view_pids.clear();
     pv.view_pids.extend(view.iter().map(|vr| vr.row.pid));
     // Follow selected PID across refreshes
@@ -933,7 +933,7 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
     // name comes first
     {
         let mut x = 0;
-        let hs = btop::title_st();
+        let hs = cx.title_st();
         let prog = if privacy() == 0 && any_args && name_w >= 18 { "Program  Command" } else { "Program" };
         if !on[0] {
             table_in.text(s, 0, 0, prog, hs);
@@ -981,7 +981,7 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
             if c.0 == Col::User {
                 table_in.text(s, x, 0, label, hs);
             } else {
-                table_in.text_r(s, x + c.1, 0, label, if is_sort_col(c.0, pv.key) { btop::hi_st() } else { hs });
+                table_in.text_r(s, x + c.1, 0, label, if is_sort_col(c.0, pv.key) { cx.hi_st() } else { hs });
             }
             x += c.1;
         }
@@ -1006,45 +1006,45 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
             let cw = c.1;
             match c.0 {
                 Col::Pid => {
-                    table_in.text_r(s, x + cw - 1, y, &sf!(24, "{}", row.pid), if selected { btop::hi_st() } else { btop::gtext() });
+                    table_in.text_r(s, x + cw - 1, y, &sf!(24, "{}", row.pid), if selected { cx.hi_st() } else { cx.gtext() });
                     x += cw;
                     proc_name(s, table_in, x, y, name_w, vr, ri, selected);
                     x += name_w;
                     continue;
                 }
                 Col::User => {
-                    table_in.text(s, x, y, cut(&row.user, cw - 1), btop::inactive());
+                    table_in.text(s, x, y, cut(&row.user, cw - 1), cx.inactive());
                 }
                 Col::Cpu => {
-                    let c = cpu_shown(row.cpu, cores);
+                    let c = cpu_shown(cx.o, row.cpu, cores);
                     let t = match c {
                         Some(v) if v >= 100.0 => sf!(24, "{:.0}", v),
                         Some(v) => sf!(24, "{:.1}", v),
                         None => sf!(24, "-"),
                     };
-                    table_in.text_r(s, x + cw, y, &t, btop::pct_style(c.map(|v| v.min(100.0))));
+                    table_in.text_r(s, x + cw, y, &t, cx.pct_style(c.map(|v| v.min(100.0))));
                 }
                 Col::Time => {
                     let t = row.time.map_or_else(|| sf!(16, "-"), fmt_time);
-                    table_in.text_r(s, x + cw, y, &t, if is_sort_col(Col::Time, pv.key) { btop::title_st() } else { PLAIN });
+                    table_in.text_r(s, x + cw, y, &t, if is_sort_col(Col::Time, pv.key) { cx.title_st() } else { PLAIN });
                 }
                 Col::Mem => {
                     let t = match row.mem {
                         Some(v) if pv.mem_pct => match mem_total_bytes {
                             Some(tot) => sf!(24, "{:.1}%", v / tot * 100.0),
-                            None => human(v, ""),
+                            None => cx.human(v, ""),
                         },
-                        Some(v) => human(v, ""),
+                        Some(v) => cx.human(v, ""),
                         None => sf!(24, "-"),
                     };
-                    table_in.text_r(s, x + cw, y, &t, if selected { btop::title_st() } else { PLAIN });
+                    table_in.text_r(s, x + cw, y, &t, if selected { cx.title_st() } else { PLAIN });
                 }
                 Col::Disk => {
-                    let t = if row.rd.is_none() && row.wr.is_none() { sf!(24, "-") } else { rate(Some(row.rd.unwrap_or(0.0) + row.wr.unwrap_or(0.0))) };
+                    let t = if row.rd.is_none() && row.wr.is_none() { sf!(24, "-") } else { rate(cx, Some(row.rd.unwrap_or(0.0) + row.wr.unwrap_or(0.0))) };
                     table_in.text_r(s, x + cw, y, &t, PLAIN);
                 }
                 Col::Net => {
-                    let t = if row.rx.is_none() && row.tx.is_none() { sf!(24, "-") } else { rate(Some(row.rx.unwrap_or(0.0) + row.tx.unwrap_or(0.0))) };
+                    let t = if row.rx.is_none() && row.tx.is_none() { sf!(24, "-") } else { rate(cx, Some(row.rx.unwrap_or(0.0) + row.tx.unwrap_or(0.0))) };
                     table_in.text_r(s, x + cw, y, &t, PLAIN);
                 }
                 Col::Energy => {
@@ -1062,7 +1062,7 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
         ri += 1;
     }
     if view.is_empty() {
-        table_in.text(s, 0, 1, if pv.filter.is_empty() { "no readable processes" } else { "no matching processes" }, btop::inactive());
+        table_in.text(s, 0, 1, if pv.filter.is_empty() { "no readable processes" } else { "no matching processes" }, cx.inactive());
     }
     // bottom border: position, interactive hint / kill prompt, and unreadable count
     if !cx.bare && r.h >= 3 {
@@ -1080,32 +1080,32 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
             sf!(64, "{total} processes")
         };
         let prompt = pv.kill_confirm.is_some() || pv.sig_menu.is_some();
-        let psty = if prompt { btop::warn_st() } else { btop::gtext() };
-        let w1 = btop::tag(s, r, 2, r.h - 1, col, &[(&pos, psty)], true);
+        let psty = if prompt { cx.warn_st() } else { cx.gtext() };
+        let w1 = btop::tag(cx, s, r, 2, r.h - 1, col, &[(&pos, psty)], true);
         // touch: each menu entry / y / n of the prompt is tappable
         if prompt && w1 > 0 {
             let x0 = r.x + 3; // tag: corner, bracket, then the text
             let yb = r.y + r.h - 1;
-            let mut cx = 0usize;
+            let mut bx = 0usize;
             for word in pos.split(' ') {
                 let ww = ulen(word);
                 let first = word.as_bytes().first().copied().unwrap_or(0);
                 if pv.sig_menu.is_some() && first >= b'1' && first < b'1' + procs::SIGNALS.len() as u8 {
-                    st.hits.add(x0 + cx, yb, ww, 1, Act::Key(first));
+                    st.hits.add(x0 + bx, yb, ww, 1, Act::Key(first));
                 } else if word == "y/n" {
-                    st.hits.add(x0 + cx, yb, 1, 1, Act::Key(b'y'));
-                    st.hits.add(x0 + cx + 2, yb, 1, 1, Act::Key(b'n'));
+                    st.hits.add(x0 + bx, yb, 1, 1, Act::Key(b'y'));
+                    st.hits.add(x0 + bx + 2, yb, 1, 1, Act::Key(b'n'));
                 } else if word == "+/-nice" || word == "+/-priority" {
-                    st.hits.add(x0 + cx, yb, 1, 1, Act::Key(b'+'));
-                    st.hits.add(x0 + cx + 2, yb, 1, 1, Act::Key(b'-'));
+                    st.hits.add(x0 + bx, yb, 1, 1, Act::Key(b'+'));
+                    st.hits.add(x0 + bx + 2, yb, 1, 1, Act::Key(b'-'));
                 }
-                cx += ww + 1;
+                bx += ww + 1;
             }
         }
         if hdr.unreadable > 0 {
             let t = sf!(48, "{} other users' not readable", hdr.unreadable);
             if 2 + w1 + ulen(&t) + 6 <= r.w {
-                btop::tag_r(s, r, r.w.saturating_sub(1), r.h - 1, col, &[(&t, btop::inactive())], true);
+                btop::tag_r(cx, s, r, r.w.saturating_sub(1), r.h - 1, col, &[(&t, cx.inactive())], true);
             }
         }
     }
@@ -1126,16 +1126,16 @@ struct Detail<'a> {
 }
 
 /// Bytes for the detail card: "1.2G", "-".
-fn bytes(v: Option<f64>) -> super::SBuf<24> {
+fn bytes(cx: &btop::Ctx, v: Option<f64>) -> super::SBuf<24> {
     match v {
-        Some(x) if x >= 0.5 => human(x, ""),
+        Some(x) if x >= 0.5 => cx.human(x, ""),
         Some(_) => sf!(24, "0"),
         None => sf!(24, "-"),
     }
 }
 
 /// The inspector line: nice, descriptors, architecture, wakeups, memory split.
-fn inspect_line(d: &procs::Inspect, wake_rate: Option<f64>) -> String {
+fn inspect_line(cx: &btop::Ctx, d: &procs::Inspect, wake_rate: Option<f64>) -> String {
     use std::fmt::Write as _;
     let mut l = String::with_capacity(128);
     if let Some(n) = d.nice {
@@ -1174,19 +1174,19 @@ fn inspect_line(d: &procs::Inspect, wake_rate: Option<f64>) -> String {
     }
     if let (Some(res), Some(fp)) = (d.resident, d.footprint) {
         sep(&mut l);
-        let _ = write!(l, "res {} footprint {}", human(res as f64, ""), human(fp as f64, ""));
+        let _ = write!(l, "res {} footprint {}", cx.human(res as f64, ""), cx.human(fp as f64, ""));
     }
     if let Some(a) = d.anon {
         sep(&mut l);
-        let _ = write!(l, "private {}", human(a as f64, ""));
+        let _ = write!(l, "private {}", cx.human(a as f64, ""));
         if let Some(f) = d.file {
-            let _ = write!(l, " file {}", human(f as f64, ""));
+            let _ = write!(l, " file {}", cx.human(f as f64, ""));
         }
         if let Some(sh) = d.shmem {
-            let _ = write!(l, " shared {}", human(sh as f64, ""));
+            let _ = write!(l, " shared {}", cx.human(sh as f64, ""));
         }
         if let Some(sw) = d.swap.filter(|&x| x > 0) {
-            let _ = write!(l, " swap {}", human(sw as f64, ""));
+            let _ = write!(l, " swap {}", cx.human(sw as f64, ""));
         }
     }
     if let Some((v, i)) = d.ctx {
@@ -1202,6 +1202,7 @@ fn inspect_line(d: &procs::Inspect, wake_rate: Option<f64>) -> String {
 /// (local host: nice, open files and sockets, architecture, wakeups, memory
 /// split).
 fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail) {
+    let cx = g.cx;
     let w = g.r.w;
     if w < 12 || g.r.h < 3 {
         return;
@@ -1212,28 +1213,28 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail) {
     let user = if privacy() == 0 && !row.user.is_empty() { sf!(24, " {}", row.user) } else { sf!(24, "") };
     let name = if privacy() >= 2 { "process" } else { row.name.as_str() };
     let l0 = sf!(128, "{} pid {}{ppid} state {st_ch}{thr}{user}", name, row.pid);
-    g.text(s, 0, 0, cut(&l0, w), btop::title_st());
+    g.text(s, 0, 0, cut(&l0, w), cx.title_st());
     if let Some((kpid, act)) = d.confirm {
         let kp = sf!(40, " {} {kpid}? y/n ", act.label());
         if ulen(&kp) + 2 < w {
-            g.text_r(s, w, 0, &kp, btop::warn_st());
+            g.text_r(s, w, 0, &kp, cx.warn_st());
         }
     } else if d.menu.is_some() {
         let kp = procs::MENU.1;
         if ulen(kp) + 2 < w {
-            g.text_r(s, w, 0, kp, btop::warn_st());
+            g.text_r(s, w, 0, kp, cx.warn_st());
         }
     } else if w >= 16 {
-        g.text_r(s, w, 0, " ×", btop::hi_st());
+        g.text_r(s, w, 0, " ×", cx.hi_st());
     }
     // Line 1: metrics + per-process CPU% sparkline
     let mem_s = match (row.mem, d.mem_total) {
-        (Some(m), Some(tot)) => sf!(32, "{} ({:.1}%)", human(m, ""), m / tot * 100.0),
-        (Some(m), None) => sf!(32, "{}", human(m, "")),
+        (Some(m), Some(tot)) => sf!(32, "{} ({:.1}%)", cx.human(m, ""), m / tot * 100.0),
+        (Some(m), None) => sf!(32, "{}", cx.human(m, "")),
         _ => sf!(32, "-"),
     };
-    let cpu_s = cpu_shown(row.cpu, d.cores).map_or_else(|| sf!(16, "-"), |c| sf!(16, "{:.1}%", c));
-    let io_s = if row.rd.is_some() || row.wr.is_some() { sf!(32, " io {}/{}", rate(row.rd), rate(row.wr)) } else { sf!(32, "") };
+    let cpu_s = cpu_shown(cx.o, row.cpu, d.cores).map_or_else(|| sf!(16, "-"), |c| sf!(16, "{:.1}%", c));
+    let io_s = if row.rd.is_some() || row.wr.is_some() { sf!(32, " io {}/{}", rate(cx, row.rd), rate(cx, row.wr)) } else { sf!(32, "") };
     let w_s = row.watts.map_or_else(|| sf!(16, ""), |wt| sf!(16, " {:.2}W", wt));
     // short cards have no totals line: TIME+ goes here
     let t_s = match row.time {
@@ -1253,7 +1254,7 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail) {
         for i in 0..sw {
             let v = h[start + i];
             let lvl = if v > 0.0 { ((v / top * 8.0).round() as usize).clamp(1, 8) } else { 0 };
-            g.put(s, x0 + i, 1, BLOCKS[lvl], btop::pct_style(Some(v.min(100.0) as f64)));
+            g.put(s, x0 + i, 1, BLOCKS[lvl], cx.pct_style(Some(v.min(100.0) as f64)));
         }
     }
     // Line 2: full command line (when privacy == 0)
@@ -1265,7 +1266,7 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail) {
         } else {
             name
         };
-        g.text(s, 0, 2, cut(cmd, w), btop::inactive());
+        g.text(s, 0, 2, cut(cmd, w), cx.inactive());
     }
     let mut y = 3;
     if g.r.h >= 6 {
@@ -1275,21 +1276,21 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail) {
             use std::fmt::Write as _;
             let _ = write!(l, "TIME+ {}", row.time.map_or_else(|| sf!(16, "-"), fmt_time));
             if row.rdtot.is_some() || row.wrtot.is_some() {
-                let _ = write!(l, "  read {}  written {}", bytes(row.rdtot), bytes(row.wrtot));
+                let _ = write!(l, "  read {}  written {}", bytes(cx, row.rdtot), bytes(cx, row.wrtot));
             }
             if row.rxtot.is_some() || row.txtot.is_some() {
-                let _ = write!(l, "  net rx {} tx {}", bytes(row.rxtot), bytes(row.txtot));
+                let _ = write!(l, "  net rx {} tx {}", bytes(cx, row.rxtot), bytes(cx, row.txtot));
             }
         }
         g.text(s, 0, y, cut(&l, w), PLAIN);
         y += 1;
         let il = match d.insp {
-            Some(ins) => inspect_line(ins, d.wake_rate),
+            Some(ins) => inspect_line(cx, ins, d.wake_rate),
             None if d.local => "reading…".to_string(),
             None if sys::IS_WINDOWS => "handles and priority: local host only".to_string(),
             None => "open files, sockets and nice: local host only".to_string(),
         };
-        g.text(s, 0, y, cut(&il, w), btop::gtext());
+        g.text(s, 0, y, cut(&il, w), cx.gtext());
         y += 1;
     }
     if g.r.h > y + 1 && !d.extras.is_empty() {
@@ -1305,7 +1306,7 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail) {
         } else {
             "Enter close · / filter · t tree · x fold · o mine · C cpu% · T time · u lazy · Space pause · % mem"
         };
-        g.text(s, 0, y, cut(hint, w), btop::gtext());
+        g.text(s, 0, y, cut(hint, w), cx.gtext());
     }
 }
 
@@ -1341,29 +1342,30 @@ pub(crate) fn mac_extras(row: &procs::Row, e12span: f64) -> String {
 /// Privacy 1 hides command lines and users, 2 also program names.
 #[allow(clippy::too_many_arguments)]
 fn proc_name(s: &mut Screen, in_: Reg, x: usize, y: usize, w: usize, vr: &ViewRow<'_>, i: usize, selected: bool) {
+    let cx = in_.cx;
     if w < 2 {
         return;
     }
     let row = &vr.row;
-    let mut cx = x;
+    let mut nx = x;
     let mut avail = w;
     if selected && avail >= 2 {
-        in_.put(s, cx, y, '▸', btop::hi_st());
-        cx += 1;
+        in_.put(s, nx, y, '▸', cx.hi_st());
+        nx += 1;
         avail -= 1;
     }
     if !vr.prefix.is_empty() {
         let pw = ulen(&vr.prefix).min(avail.saturating_sub(2));
         if pw > 0 {
-            in_.text(s, cx, y, cut(&vr.prefix, pw), btop::gtext());
-            cx += pw;
+            in_.text(s, nx, y, cut(&vr.prefix, pw), cx.gtext());
+            nx += pw;
             avail = avail.saturating_sub(pw);
         }
     }
     if vr.has_children && avail >= 3 {
         let mark = if vr.collapsed_n > 0 { '+' } else { '-' };
-        in_.put(s, cx, y, mark, btop::hi_st());
-        cx += 1;
+        in_.put(s, nx, y, mark, cx.hi_st());
+        nx += 1;
         avail -= 1;
     }
     let masked = sf!(32, "process {}", i + 1);
@@ -1375,12 +1377,12 @@ fn proc_name(s: &mut Screen, in_: Reg, x: usize, y: usize, w: usize, vr: &ViewRo
         "?"
     };
     let nw = ulen(name).min(avail.saturating_sub(1));
-    in_.text(s, cx, y, cut(name, nw), if selected { btop::hi_st() } else { PLAIN });
+    in_.text(s, nx, y, cut(name, nw), if selected { cx.hi_st() } else { PLAIN });
     if vr.collapsed_n > 0 {
         let tag = sf!(16, " [+{}]", vr.collapsed_n);
         let tw = ulen(&tag);
         if nw + tw < avail {
-            in_.text(s, cx + nw, y, &tag, btop::title_st());
+            in_.text(s, nx + nw, y, &tag, cx.title_st());
         }
         return;
     }
@@ -1393,18 +1395,18 @@ fn proc_name(s: &mut Screen, in_: Reg, x: usize, y: usize, w: usize, vr: &ViewRo
     }
     let tail = args_tail(&row.name, &row.args);
     if !tail.is_empty() {
-        in_.text(s, cx + nw + 1, y, cut(tail, room), btop::inactive());
+        in_.text(s, nx + nw + 1, y, cut(tail, room), cx.inactive());
     }
 }
 
 // ---------------------------------------------------------------- sensors
 
-fn unit_text(e: &sensors::Entry) -> super::SBuf<24> {
+fn unit_text(cx: &btop::Ctx, e: &sensors::Entry) -> super::SBuf<24> {
     let Some(v) = e.value else {
         return if e.text.is_empty() { sf!(24, "-") } else { sf!(24, "{}", e.text) };
     };
     match e.unit.as_str() {
-        "C" => sf!(24, "{}", super::fmt_temp(v)),
+        "C" => sf!(24, "{}", cx.temp(v)),
         "rpm" => sf!(24, "{:.0}rpm", v),
         "V" => sf!(24, "{:.2}V", v),
         "A" => sf!(24, "{:.2}A", v),
@@ -1421,15 +1423,15 @@ fn unit_text(e: &sensors::Entry) -> super::SBuf<24> {
     }
 }
 
-fn value_style(e: &sensors::Entry) -> Style {
-    let Some(v) = e.value else { return btop::inactive() };
+fn value_style(cx: &btop::Ctx, e: &sensors::Entry) -> Style {
+    let Some(v) = e.value else { return cx.inactive() };
     if e.unit == "C" {
-        return btop::temp_style(v);
+        return cx.temp_style(v);
     }
     if let Some(m) = e.max
         && m > 0.0
     {
-        return btop::pct_style(Some(100.0 * v / m));
+        return cx.pct_style(Some(100.0 * v / m));
     }
     PLAIN
 }
@@ -1451,7 +1453,7 @@ pub(crate) fn sensors_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rec
     let loading = st.loading_msg();
     st.pv.want_sensors = true;
     let pv = &st.pv;
-    let col = btop::t().cpu_box;
+    let col = cx.th.cpu_box;
     let in_ = btop::box_(cx, s, r, col, btop::BOX_SENSORS, "sensors");
     if in_.r.w < 12 || in_.r.h < 1 {
         return;
@@ -1462,7 +1464,7 @@ pub(crate) fn sensors_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rec
         return;
     }
     if pv.ents.is_empty() {
-        in_.text(s, 0, 0, "no sensors readable on this host", btop::inactive());
+        in_.text(s, 0, 0, "no sensors readable on this host", cx.inactive());
         return;
     }
     let ents = &pv.ents;
@@ -1494,11 +1496,11 @@ pub(crate) fn sensors_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rec
     // per group (its hottest or largest reading)
     if budget < 2 * ns {
         for (gi, sp) in spans.iter().enumerate() {
-            let cx = gi / in_.r.h;
-            if cx >= ncols {
+            let col_i = gi / in_.r.h;
+            if col_i >= ncols {
                 break;
             }
-            let g = in_.sub(cx * cw, 0, cw - 1, in_.r.h);
+            let g = in_.sub(col_i * cw, 0, cw - 1, in_.r.h);
             let y = gi % in_.r.h;
             let mut best: Option<usize> = None;
             for e in sp.first..sp.first + sp.n {
@@ -1510,13 +1512,13 @@ pub(crate) fn sensors_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rec
                     best = Some(e);
                 }
             }
-            g.text(s, 0, y, sp.name, btop::title_st());
+            g.text(s, 0, y, sp.name, cx.title_st());
             let cnt = sf!(16, " {}", sp.n);
             if ulen(sp.name) + ulen(&cnt) + 10 <= g.r.w {
-                g.text(s, ulen(sp.name), y, &cnt, btop::inactive());
+                g.text(s, ulen(sp.name), y, &cnt, cx.inactive());
             }
             if let Some(e) = best {
-                g.text_r(s, g.r.w, y, &unit_text(&ents[e]), value_style(&ents[e]));
+                g.text_r(s, g.r.w, y, &unit_text(cx, &ents[e]), value_style(cx, &ents[e]));
             }
         }
         return;
@@ -1538,29 +1540,29 @@ pub(crate) fn sensors_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rec
         }
     }
     // a group whose header alone would end a column moves to the next one
-    let mut cx = 0;
+    let mut col_i = 0;
     let mut cy = 0;
     for sp in &spans {
-        if cx >= ncols {
+        if col_i >= ncols {
             break;
         }
         if cy + 1 >= in_.r.h && sp.shown > 0 && cy > 0 {
-            cx += 1;
+            col_i += 1;
             cy = 0;
-            if cx >= ncols {
+            if col_i >= ncols {
                 break;
             }
         }
-        let g = in_.sub(cx * cw, 0, cw - 1, in_.r.h);
+        let g = in_.sub(col_i * cw, 0, cw - 1, in_.r.h);
         // header: name, and "+N" / max temperature when entries are hidden
-        g.text(s, 0, cy, sp.name, btop::title_st());
+        g.text(s, 0, cy, sp.name, cx.title_st());
         if sp.shown < sp.n {
             let more = match sp.max {
-                Some(m) if sp.temps => sf!(32, "+{} max {}", sp.n - sp.shown, super::fmt_temp(m)),
+                Some(m) if sp.temps => sf!(32, "+{} max {}", sp.n - sp.shown, cx.temp(m)),
                 _ => sf!(32, "+{}", sp.n - sp.shown),
             };
             if ulen(sp.name) + 1 + ulen(&more) <= g.r.w {
-                g.text_r(s, g.r.w, cy, &more, btop::inactive());
+                g.text_r(s, g.r.w, cy, &more, cx.inactive());
             }
         }
         cy += 1;
@@ -1580,15 +1582,15 @@ pub(crate) fn sensors_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rec
             }
             let e = if sorted.is_empty() { sp.first + k } else { sorted[k] };
             if cy >= in_.r.h {
-                cx += 1;
+                col_i += 1;
                 cy = 0;
-                if cx >= ncols {
+                if col_i >= ncols {
                     break;
                 }
             }
-            let gg = in_.sub(cx * cw, 0, cw - 1, in_.r.h);
+            let gg = in_.sub(col_i * cw, 0, cw - 1, in_.r.h);
             let ent = &ents[e];
-            let val = unit_text(ent);
+            let val = unit_text(cx, ent);
             let masked;
             let label: &str = if privacy() >= 2 {
                 masked = super::fmt_cut(32, format_args!("{} {}", sp.name, k + 1));
@@ -1598,7 +1600,7 @@ pub(crate) fn sensors_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rec
             };
             let room = gg.r.w.saturating_sub(ulen(&val) + 1);
             gg.text(s, 0, cy, cut(label, room), PLAIN);
-            gg.text_r(s, gg.r.w, cy, &val, value_style(ent));
+            gg.text_r(s, gg.r.w, cy, &val, value_style(cx, ent));
             cy += 1;
         }
     }
@@ -1795,13 +1797,13 @@ mod tests {
         assert_eq!(&*fmt_time(f64::NAN), "0:00.00");
         let d =
             procs::Inspect { nice: Some(5), fds: Some(10), sockets: 2, files: 6, pipes: 1, arch: Some("Intel"), idle_wakeups: Some(900), ..Default::default() };
-        let l = inspect_line(&d, Some(12.4));
+        let l = inspect_line(&btop::Ctx::DEFAULT, &d, Some(12.4));
         #[cfg(unix)]
         assert_eq!(l, "nice 5 · 10 fds (2 sock 6 file 1 pipe) · Intel · 12 wakeups/s");
         #[cfg(windows)]
         assert_eq!(l, "priority below normal · 10 handles · Intel · 12 wakeups/s");
         let d = procs::Inspect { anon: Some(2 << 20), file: Some(1 << 20), shmem: Some(0), swap: Some(0), ctx: Some((7, 3)), ..Default::default() };
-        let l = inspect_line(&d, None);
+        let l = inspect_line(&btop::Ctx::DEFAULT, &d, None);
         assert!(l.starts_with("private 2") && l.contains(" shared 0") && !l.contains("swap") && l.ends_with("ctxsw 7/3"), "{l}");
     }
 }

@@ -4,8 +4,8 @@ use super::*;
 
 /// bedside' four memory kinds in the theme's hues: app = used, wired =
 /// available, comp = a blend of used and cached, cache = cached.
-pub(crate) fn mem_inks() -> [Ink; 4] {
-    let th = t();
+pub(crate) fn mem_inks(cx: &Ctx) -> [Ink; 4] {
+    let th = cx.th;
     [th.used.e, th.available.e, blend(th.used.e, th.cached.e), th.cached.m]
 }
 
@@ -39,7 +39,8 @@ pub(crate) fn mem_parts(d: &crate::tui::Dir, total: f64, used_as_app: bool) -> M
 
 /// The segments stacked in one "■" meter `bw` cells wide from column x.
 pub(crate) fn mem_meter(s: &mut Screen, g: Reg, x: usize, bw: usize, v: &[f64; 4], total: f64) {
-    let inks = mem_inks();
+    let cx = g.cx;
+    let inks = mem_inks(cx);
     let (mut acc, mut drawn) = (0.0, 0);
     for k in 0..4 {
         acc += v[k];
@@ -50,7 +51,7 @@ pub(crate) fn mem_meter(s: &mut Screen, g: Reg, x: usize, bw: usize, v: &[f64; 4
         }
     }
     while drawn < bw {
-        g.put(s, x + drawn, 0, '■', st_(t().meter_bg));
+        g.put(s, x + drawn, 0, '■', st_(cx.th.meter_bg));
         drawn += 1;
     }
 }
@@ -64,22 +65,22 @@ const MEM_NAMES_LINUX: [&str; 4] = ["used", "kernel", "zram", "cache"];
 
 pub(super) fn mem_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect) {
     let d = &st.dir;
-    let in_ = box_(cx, s, r, t().mem_box, BOX_MEM, "mem");
+    let in_ = box_(cx, s, r, cx.th.mem_box, BOX_MEM, "mem");
     if in_.r.w < 8 || in_.r.h == 0 {
         return;
     }
     if let Some(pm) = d.get("psi.mem").filter(|&pm| pm >= 1.0) {
         if cx.bare {
-            tag_r(s, r, r.w - 1, 0, t().mem_box, &[(&sf!(24, "psi {pm:.0}%"), warn_st())], false);
+            tag_r(cx, s, r, r.w - 1, 0, cx.th.mem_box, &[(&sf!(24, "psi {pm:.0}%"), cx.warn_st())], false);
         } else {
-            border_text(s, r, 2, r.h - 1, &sf!(64, " memory pressure {pm:.0}% stalled · io {:.0}% ", d.get("psi.io").unwrap_or(0.0)), warn_st());
+            border_text(cx, s, r, 2, r.h - 1, &sf!(64, " memory pressure {pm:.0}% stalled · io {:.0}% ", d.get("psi.io").unwrap_or(0.0)), cx.warn_st());
         }
     } else if let Some((lbl, warn)) = crate::tui::mem_press_label(d.get("mem.press.pct"), d.get("mem.press")) {
-        let pst = if warn { warn_st() } else { gtext() };
+        let pst = if warn { cx.warn_st() } else { cx.gtext() };
         if cx.bare {
-            tag_r(s, r, r.w - 1, 0, t().mem_box, &[(&sf!(24, "press {lbl}"), pst)], false);
+            tag_r(cx, s, r, r.w - 1, 0, cx.th.mem_box, &[(&sf!(24, "press {lbl}"), pst)], false);
         } else {
-            border_text(s, r, 2, r.h - 1, &sf!(64, " memory pressure {lbl} "), pst);
+            border_text(cx, s, r, 2, r.h - 1, &sf!(64, " memory pressure {lbl} "), pst);
         }
     }
     let Some(total) = d.get("mem.total") else {
@@ -89,12 +90,12 @@ pub(super) fn mem_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect) {
     if st.mem_split {
         return mem_split(st, s, in_, total);
     }
-    let inks = mem_inks();
+    let inks = mem_inks(cx);
     let MemParts { mut v, free, comp: comp_name } = mem_parts(d, total, false);
     // ZFS ARC counts as used on Linux (it is outside MemAvailable); btop's
     // zfs_arc_cached moves it to the cached segment, as it can be evicted
     let arc = d.get("arc.size");
-    let arc_cached = btheme::opts().zfs_arc_cached;
+    let arc_cached = cx.o.zfs_arc_cached;
     if arc_cached && let Some(a) = arc {
         let moved = a.min(v[0]).max(0.0);
         v[0] -= moved;
@@ -104,12 +105,12 @@ pub(super) fn mem_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect) {
     let pct = 100.0 * used / total.max(1.0);
     // row 0: RAM ■■■■■■■■■■ 38% 23.5G/62.7G (narrow boxes: used only, so
     // the meter keeps at least 6 cells)
-    let full = sf!(40, "{}/{}", mib(used), mib(total));
-    let right = if in_.r.w > 4 + 6 + 5 + ulen(&full) { full } else { sf!(40, "{}", mib(used)) };
+    let full = sf!(40, "{}/{}", cx.mib(used), cx.mib(total));
+    let right = if in_.r.w > 4 + 6 + 5 + ulen(&full) { full } else { sf!(40, "{}", cx.mib(used)) };
     in_.text(s, 0, 0, "RAM", BOLD);
     let bw = in_.r.w.saturating_sub(4 + 5 + ulen(&right) + 1);
     mem_meter(s, in_, 4, bw, &v, total);
-    in_.text_r(s, 4 + bw + 5, 0, &sf!(8, "{pct:.0}%"), pct_style(Some(pct)));
+    in_.text_r(s, 4 + bw + 5, 0, &sf!(8, "{pct:.0}%"), cx.pct_style(Some(pct)));
     in_.text_r(s, in_.r.w, 0, &right, PLAIN);
     if in_.r.h < 2 {
         return;
@@ -131,18 +132,18 @@ pub(super) fn mem_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect) {
             continue;
         }
         let txt = match k {
-            0..4 => sf!(32, "{} {}", names[k], mib(v[k])),
-            4 => sf!(32, "free {}", mib(free)),
-            5 => sf!(32, "avail {}", mib(avail.unwrap_or(0.0))),
+            0..4 => sf!(32, "{} {}", names[k], cx.mib(v[k])),
+            4 => sf!(32, "free {}", cx.mib(free)),
+            5 => sf!(32, "avail {}", cx.mib(avail.unwrap_or(0.0))),
             _ => match d.get("arc.hit") {
-                Some(h) => sf!(32, "arc {} {h:.0}%hit", mib(arc.unwrap_or(0.0))),
-                None => sf!(32, "arc {}", mib(arc.unwrap_or(0.0))),
+                Some(h) => sf!(32, "arc {} {h:.0}%hit", cx.mib(arc.unwrap_or(0.0))),
+                None => sf!(32, "arc {}", cx.mib(arc.unwrap_or(0.0))),
             },
         };
         let tst = match k {
             0..4 => PLAIN,
-            6 => gtext(),
-            _ => st_(t().free.m),
+            6 => cx.gtext(),
+            _ => st_(cx.th.free.m),
         };
         let need = ulen(&txt) + usize::from(k < 4);
         if x > 0 && x + need > in_.r.w {
@@ -188,10 +189,10 @@ pub(super) fn mem_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect) {
             in_.r.w,
             ph,
             &src,
-            graph::Opts { top, color: ColorBy::Value, grad: t().cpu, baseline: Some(t().meter_bg), ..graph::Opts::default() },
+            graph::Opts { top, color: ColorBy::Value, grad: cx.th.cpu, baseline: Some(cx.th.meter_bg), ..graph::Opts::default() },
         );
         if in_.r.w > 14 {
-            in_.text(s, 0, y, label, gtext());
+            in_.text(s, 0, y, label, cx.gtext());
         }
     }
 }
@@ -233,13 +234,14 @@ impl Src for ArcShift<'_> {
 
 /// Stacked area chart: each sample stacks srcs[0..] from the bottom; a cell
 /// takes the colour of the segment covering most of its vertical sub-levels.
-/// Honours `btheme::opts().graph_symbol` (`braille`, `block`, `tty`).
+/// Honours `cx.o.graph_symbol` (`braille`, `block`, `tty`).
 pub(super) fn stacked_graph(s: &mut Screen, g: Reg, srcs: &[&dyn Src], inks: &[Ink], top: f64) {
+    let cx = g.cx;
     let (w, h) = (g.r.w, g.r.h);
     if w == 0 || h == 0 || !graph::positive(top) {
         return;
     }
-    let sym = btheme::opts().graph_symbol;
+    let sym = cx.o.graph_symbol;
     let ns = srcs.len();
     if sym != graph::Symbol::Braille {
         const BLOCK_UP: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
@@ -247,18 +249,18 @@ pub(super) fn stacked_graph(s: &mut Screen, g: Reg, srcs: &[&dyn Src], inks: &[I
         let per_row = if sym == graph::Symbol::Block { 8usize } else { 4usize };
         let levels = (h * per_row) as f64;
         let mut cum = [0usize; 5];
-        for cx in 0..w {
+        for ci in 0..w {
             let mut acc = 0.0;
             cum[0] = 0;
             for (k, src) in srcs.iter().enumerate() {
-                acc += src.at(w, cx).unwrap_or(0.0) as f64;
+                acc += src.at(w, ci).unwrap_or(0.0) as f64;
                 cum[k + 1] = ((acc / top).clamp(0.0, 1.0) * levels).round() as usize;
             }
             for row in 0..h {
                 let base = (h - 1 - row) * per_row;
                 let f = cum[ns].saturating_sub(base).min(per_row);
                 if f == 0 {
-                    g.put(s, cx, row, ' ', PLAIN);
+                    g.put(s, ci, row, ' ', PLAIN);
                     continue;
                 }
                 let (mut best, mut best_n) = (0, 0);
@@ -272,7 +274,7 @@ pub(super) fn stacked_graph(s: &mut Screen, g: Reg, srcs: &[&dyn Src], inks: &[I
                     }
                 }
                 let ch = if sym == graph::Symbol::Block { BLOCK_UP[f] } else { TTY_UP[f] };
-                g.put(s, cx, row, ch, st_(inks[best]));
+                g.put(s, ci, row, ch, st_(inks[best]));
             }
         }
         return;
@@ -280,12 +282,12 @@ pub(super) fn stacked_graph(s: &mut Screen, g: Reg, srcs: &[&dyn Src], inks: &[I
     let n = 2 * w;
     let dots = (h * 4) as f64;
     let mut cum = [[0usize; 5]; 2];
-    for cx in 0..w {
+    for ci in 0..w {
         for (sub, c) in cum.iter_mut().enumerate() {
             let mut acc = 0.0;
             c[0] = 0;
             for (k, src) in srcs.iter().enumerate() {
-                acc += src.at(n, 2 * cx + sub).unwrap_or(0.0) as f64;
+                acc += src.at(n, 2 * ci + sub).unwrap_or(0.0) as f64;
                 c[k + 1] = ((acc / top).clamp(0.0, 1.0) * dots).round() as usize;
             }
         }
@@ -294,7 +296,7 @@ pub(super) fn stacked_graph(s: &mut Screen, g: Reg, srcs: &[&dyn Src], inks: &[I
             let fl = cum[0][ns].saturating_sub(base).min(4) as u8;
             let fr = cum[1][ns].saturating_sub(base).min(4) as u8;
             if fl == 0 && fr == 0 {
-                g.put(s, cx, row, ' ', PLAIN);
+                g.put(s, ci, row, ' ', PLAIN);
                 continue;
             }
             let (mut best, mut best_n) = (0, 0);
@@ -311,14 +313,14 @@ pub(super) fn stacked_graph(s: &mut Screen, g: Reg, srcs: &[&dyn Src], inks: &[I
                     best = k;
                 }
             }
-            g.put(s, cx, row, graph::cell(fl, fr, graph::Dir::Up), st_(inks[best]));
+            g.put(s, ci, row, graph::cell(fl, fr, graph::Dir::Up), st_(inks[best]));
         }
     }
 }
 
 /// btop's gradient for a memory kind (split view).
-fn mem_grad(series: &str) -> Grad {
-    let th = t();
+fn mem_grad(cx: &Ctx, series: &str) -> Grad {
+    let th = cx.th;
     if series.ends_with(".avail") {
         th.available
     } else if series.ends_with(".cache") {
@@ -332,6 +334,7 @@ fn mem_grad(series: &str) -> Grad {
 
 /// mem_graphs = "split": one labelled history per kind.
 fn mem_split(st: &State, s: &mut Screen, in_: Reg, total: f64) {
+    let cx = in_.cx;
     let d = &st.dir;
     let mac = st.info.get("os") == Some("macos");
     let items: &[(&str, &str)] = if mac {
@@ -340,22 +343,22 @@ fn mem_split(st: &State, s: &mut Screen, in_: Reg, total: f64) {
         &[("Used", "mem.app"), ("Kernel", "mem.wired"), ("Zram", "zram.mem"), ("Cached", "mem.cache"), ("Free", "mem.free"), ("Available", "mem.avail")]
     };
     in_.text(s, 0, 0, "Total:", BOLD);
-    in_.text_r(s, in_.r.w, 0, &mib(total), BOLD);
+    in_.text_r(s, in_.r.w, 0, &cx.mib(total), BOLD);
     let rows = in_.r.h - 1;
     let per = rows / items.len();
     for (i, &(label, series)) in items.iter().enumerate() {
         let v = d.get(series);
         let pct = v.map(|x| 100.0 * x / total.max(1.0));
-        let val = v.map_or(sf!(24, "-"), mib);
+        let val = v.map_or(sf!(24, "-"), |v| cx.mib(v));
         let ptxt = pct_txt(pct, "");
         let src = track(st, series);
         if per >= 2 {
             // "Used:      42%      13.3G" then its history below
             let y = 1 + i * per;
             let x = in_.text(s, 0, y, &sf!(16, "{label}:"), PLAIN);
-            in_.text_r(s, (x + 5).max(16), y, &ptxt, pct_style(pct));
+            in_.text_r(s, (x + 5).max(16), y, &ptxt, cx.pct_style(pct));
             in_.text_r(s, in_.r.w, y, &val, PLAIN);
-            in_.graph_at(s, 0, y + 1, in_.r.w, per - 1, &src, graph::Opts { top: total, grad: mem_grad(series), ..graph::Opts::default() });
+            in_.graph_at(s, 0, y + 1, in_.r.w, per - 1, &src, graph::Opts { top: total, grad: mem_grad(cx, series), ..graph::Opts::default() });
         } else {
             let y = 1 + i;
             if y >= in_.r.h {
@@ -363,7 +366,7 @@ fn mem_split(st: &State, s: &mut Screen, in_: Reg, total: f64) {
             }
             let lw = if in_.r.w >= 30 { 12 } else { 6 };
             in_.text(s, 0, y, &sf!(16, "{}:", cut(label, lw - 1)), PLAIN);
-            in_.text_r(s, lw + 4, y, &ptxt, pct_style(pct));
+            in_.text_r(s, lw + 4, y, &ptxt, cx.pct_style(pct));
             let vw = ulen(&val);
             let gx = lw + 5;
             if in_.r.w > gx + vw + 2 {
@@ -374,7 +377,7 @@ fn mem_split(st: &State, s: &mut Screen, in_: Reg, total: f64) {
                     in_.r.w - gx - vw - 1,
                     1,
                     &src,
-                    graph::Opts { top: total, color: ColorBy::Value, grad: mem_grad(series), ..graph::Opts::default() },
+                    graph::Opts { top: total, color: ColorBy::Value, grad: mem_grad(cx, series), ..graph::Opts::default() },
                 );
             }
             in_.text_r(s, in_.r.w, y, &val, PLAIN);

@@ -83,14 +83,14 @@ pub(super) fn disks_filter_allows(filter: &str, label: &str) -> bool {
 
 pub(super) fn disk_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut Hits) {
     let d = &st.dir;
-    let col = t().mem_box;
+    let col = cx.th.mem_box;
     let in_ = box_(cx, s, r, col, BOX_DISKS, "disks");
     if in_.r.w < 12 || in_.r.h == 0 {
         return;
     }
     // top-right `Io` toggle tag (clickable -> 'I')
-    let io_st = if st.disk_io_mode { title_st() } else { inactive() };
-    let tw = tag_r(s, r, r.w - 1, 0, col, &[("I", hi_st()), ("o", io_st)], false);
+    let io_st = if st.disk_io_mode { cx.title_st() } else { cx.inactive() };
+    let tw = tag_r(cx, s, r, r.w - 1, 0, col, &[("I", cx.hi_st()), ("o", io_st)], false);
     if tw > 0 {
         hits.add(r.x + r.w - 1 - tw, r.y, tw, 1, Act::Key(b'I'));
     }
@@ -103,7 +103,7 @@ pub(super) fn disk_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut
     const MAX_ENTS: usize = 24;
     let mut ents: Vec<DiskEnt> = Vec::new();
     let only_disk = if disks.len() == 1 { Some(disks[0]) } else { None };
-    let filter = btheme::with_text(|t| t.disks_filter.clone());
+    let filter = st.look.text().disks_filter.clone();
     for name in &d.names {
         if ents.len() + 2 >= MAX_ENTS {
             break;
@@ -131,7 +131,7 @@ pub(super) fn disk_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut
         ents.push(e);
     }
     let swap_total = d.get("swap.total").unwrap_or(0.0);
-    if btheme::opts().swap_disk && swap_total > 0.0 {
+    if cx.o.swap_disk && swap_total > 0.0 {
         let mut e = DiskEnt::new("swap", DiskKind::Swap);
         e.size = swap_total;
         e.used = d.get("swap.used").unwrap_or(0.0);
@@ -185,6 +185,7 @@ pub(super) fn disk_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut
 }
 
 fn disk_entry(s: &mut Screen, g: Reg, e: &DiskEnt, mode: usize) {
+    let cx = g.cx;
     let w = g.r.w;
     let lw = ulen(&e.label).clamp(4, 12);
     let pct = (e.size > 0.0).then(|| 100.0 * e.used / e.size);
@@ -192,29 +193,29 @@ fn disk_entry(s: &mut Screen, g: Reg, e: &DiskEnt, mode: usize) {
     let label = cut(&e.label, lw);
     if mode == 1 {
         // name ■■■■ 45% 420G/1.9T   (or: name IO ⣀⣤ ▼1M ▲2M 12%)
-        g.text(s, 0, 0, label, title_st());
+        g.text(s, 0, 0, label, cx.title_st());
         if e.kind == DiskKind::Bare {
             return io_line(s, g, lw + 1, e, true);
         }
-        let tail = sf!(40, "{}/{}", mib(e.used), mib(e.size));
+        let tail = sf!(40, "{}/{}", cx.mib(e.used), cx.mib(e.size));
         let mx = lw + 1;
         let room = w.saturating_sub(mx + 5 + ulen(&tail) + 1);
         if room > 0 {
-            g.meter_g(s, mx, 0, room, pct, t().used);
+            g.meter_g(s, mx, 0, room, pct, cx.th.used);
         }
-        g.text_r(s, mx + room + 5, 0, &pt, pct_style(pct));
+        g.text_r(s, mx + room + 5, 0, &pt, cx.pct_style(pct));
         g.text_r(s, w, 0, &tail, PLAIN);
         return;
     }
     // header: "name ───── ▼1.2M ▲300K ── 1.81T"
-    g.text(s, 0, 0, label, title_st());
-    let size_s = if e.kind == DiskKind::Bare { sf!(24, "") } else { mib(e.size) };
+    g.text(s, 0, 0, label, cx.title_st());
+    let size_s = if e.kind == DiskKind::Bare { sf!(24, "") } else { cx.mib(e.size) };
     let mut x = e.label.len().min(lw);
     let end = w.saturating_sub(ulen(&size_s) + 1);
-    let rates = if e.has_io && btheme::opts().io_stat { sf!(48, " ▼{} ▲{} ", human(e.rd * 1024.0, ""), human(e.wr * 1024.0, "")) } else { sf!(48, "") };
+    let rates = if e.has_io && cx.o.io_stat { sf!(48, " ▼{} ▲{} ", cx.human(e.rd * 1024.0, ""), cx.human(e.wr * 1024.0, "")) } else { sf!(48, "") };
     let rx = end.saturating_sub(ulen(&rates));
     while x < w.saturating_sub(ulen(&size_s)) {
-        g.put(s, x, 0, '─', div_st());
+        g.put(s, x, 0, '─', cx.div_st());
         x += 1;
     }
     if !rates.is_empty() && rx > lw + 2 {
@@ -234,13 +235,13 @@ fn disk_entry(s: &mut Screen, g: Reg, e: &DiskEnt, mode: usize) {
     }
     // Used / Free
     let rows_left = g.r.h.saturating_sub(y);
-    let th = t();
+    let th = cx.th;
     let fields = [("Used:", e.used, th.used), ("Free:", (e.size - e.used).max(0.0), th.free)];
     for &(l, v, grad) in &fields[..rows_left.min(2)] {
         let fp = (e.size > 0.0).then(|| 100.0 * v / e.size);
-        let vs = mib(v);
+        let vs = cx.mib(v);
         g.text(s, 1, y, l, PLAIN);
-        g.text_r(s, 11, y, &pct_txt(fp, ""), pct_style(fp));
+        g.text_r(s, 11, y, &pct_txt(fp, ""), cx.pct_style(fp));
         let mx = 12;
         if w > mx + ulen(&vs) + 2 {
             g.meter_g(s, mx, y, w - mx - ulen(&vs) - 1, fp, grad);
@@ -252,10 +253,11 @@ fn disk_entry(s: &mut Screen, g: Reg, e: &DiskEnt, mode: usize) {
 
 /// " IO% ⣀⣀⣤⣶" (and with `rates`: "▼1M ▲2M 12%" at the end).
 fn io_line(s: &mut Screen, g: Reg, x0: usize, e: &DiskEnt, rates: bool) {
+    let cx = g.cx;
     let w = g.r.w;
     let tail = if rates {
         let u = e.util.map_or(sf!(8, ""), |v| sf!(8, "{v:3.0}%"));
-        sf!(48, "▼{} ▲{} {u}", human(e.rd * 1024.0, ""), human(e.wr * 1024.0, ""))
+        sf!(48, "▼{} ▲{} {u}", cx.human(e.rd * 1024.0, ""), cx.human(e.wr * 1024.0, ""))
     } else {
         sf!(48, "")
     };
@@ -267,17 +269,18 @@ fn io_line(s: &mut Screen, g: Reg, x0: usize, e: &DiskEnt, rates: bool) {
     let gx = x0 + 5;
     let gend = if tail.is_empty() { w.saturating_sub(1) } else { tx.saturating_sub(1) };
     if gend > gx + 2 {
-        g.graph_at(s, gx, 0, gend - gx, 1, &e.ms, spark_opts(t().cpu));
+        g.graph_at(s, gx, 0, gend - gx, 1, &e.ms, spark_opts(cx, cx.th.cpu));
     }
 }
 
 /// Mirrored Read ▲ / Write ▼ throughput graphs per disk (`I` toggle / `io_mode`).
 fn disk_io_graphs(st: &State, s: &mut Screen, in_: Reg, disks: &[&str]) {
+    let cx = in_.cx;
     let d = &st.dir;
-    let th = t();
+    let th = cx.th;
     let max_show = (in_.r.h / 2).max(1).min(disks.len());
     let per = (in_.r.h / max_show).max(1);
-    let cols = btheme::opts().graph_symbol.cols();
+    let cols = cx.o.graph_symbol.cols();
     let mut y = 0;
     for (di, &dev) in disks.iter().take(max_show).enumerate() {
         let h = if di + 1 == max_show { in_.r.h.saturating_sub(y) } else { per };
@@ -291,11 +294,11 @@ fn disk_io_graphs(st: &State, s: &mut Screen, in_: Reg, disks: &[&str]) {
         let wr = d.get(&sf!(96, "d.{dev}.w")).unwrap_or(0.0) * 1024.0;
         let util = d.get(&sf!(96, "d.{dev}.u"));
         let u_s = util.map_or(sf!(8, ""), |u| sf!(8, " {u:.0}%"));
-        let rates = sf!(64, " ▲{} ▼{}{u_s}", rate_str(rd), rate_str(wr));
+        let rates = sf!(64, " ▲{} ▼{}{u_s}", cx.rate(rd), cx.rate(wr));
         let lw = ulen(&lbl).min(g.r.w.saturating_sub(ulen(&rates) + 1));
-        g.text(s, 0, 0, cut(&lbl, lw), title_st());
+        g.text(s, 0, 0, cut(&lbl, lw), cx.title_st());
         for x in lw..g.r.w.saturating_sub(ulen(&rates)) {
-            g.put(s, x, 0, '─', div_st());
+            g.put(s, x, 0, '─', cx.div_st());
         }
         g.text_r(s, g.r.w, 0, &rates, PLAIN);
         if h <= 1 {
@@ -307,20 +310,20 @@ fn disk_io_graphs(st: &State, s: &mut Screen, in_: Reg, disks: &[&str]) {
         let rd_src = ScaleSrc(track(st, &sf!(96, "d.{dev}.r")), 1024.0);
         let wr_src = ScaleSrc(track(st, &sf!(96, "d.{dev}.w")), 1024.0);
         let n = g.r.w * cols;
-        let top = nice_rate((rd_src.max(n) as f64).max(wr_src.max(n) as f64));
+        let top = cx.nice_rate((rd_src.max(n) as f64).max(wr_src.max(n) as f64));
         g.graph_at(s, 0, 1, g.r.w, up_h, &rd_src, graph::Opts { top, dir: graph::Dir::Up, grad: th.available, ..graph::Opts::default() });
         if dn_h > 0 {
             g.graph_at(s, 0, 1 + up_h, g.r.w, dn_h, &wr_src, graph::Opts { top, dir: graph::Dir::Down, grad: th.used, ..graph::Opts::default() });
         }
         if g.r.w > 8 {
-            g.text(s, 0, 1, &human(top, "/s"), gtext());
+            g.text(s, 0, 1, &cx.human(top, "/s"), cx.gtext());
         }
     }
 }
 
 pub(super) fn net_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut Hits) {
     let d = &st.dir;
-    let th = t();
+    let th = cx.th;
     let col = th.net_box;
     let in_ = box_(cx, s, r, col, BOX_NET, "net");
     if in_.r.w < 10 || in_.r.h < 2 {
@@ -354,19 +357,19 @@ pub(super) fn net_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut 
     {
         let mut x = 2 + tag_width(&[("⁴", PLAIN), ("net", PLAIN)]);
         let ip = if best.is_empty() || crate::tui::privacy() > 0 { "" } else { st.info.get2("addr.", best).unwrap_or("") };
-        x += tag(s, r, x, 0, col, &[(ip, title_st())], false);
+        x += tag(cx, s, r, x, 0, col, &[(ip, cx.title_st())], false);
         let mut end = r.w - 1;
         if crate::tui::privacy() < 2 && !best.is_empty() {
-            let if_st = if pinned.is_some() { hi_st() } else { title_st() };
-            let tw = tag_r(s, r, end, 0, col, &[(best, if_st)], false);
+            let if_st = if pinned.is_some() { cx.hi_st() } else { cx.title_st() };
+            let tw = tag_r(cx, s, r, end, 0, col, &[(best, if_st)], false);
             if tw > 0 {
                 hits.add(r.x + end - tw, r.y, tw, 1, Act::Key(b'i'));
                 end = end.saturating_sub(tw);
             }
         }
-        let sync_st = if st.net_sync { title_st() } else { inactive() };
+        let sync_st = if st.net_sync { cx.title_st() } else { cx.inactive() };
         if end > x + 8 {
-            let tw = tag_r(s, r, end, 0, col, &[("s", hi_st()), ("ync", sync_st)], false);
+            let tw = tag_r(cx, s, r, end, 0, col, &[("s", cx.hi_st()), ("ync", sync_st)], false);
             if tw > 0 {
                 hits.add(r.x + end - tw, r.y, tw, 1, Act::Key(b's'));
             }
@@ -377,8 +380,8 @@ pub(super) fn net_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut 
         if let Some((ts_rx, ts_tx)) = st.vpn_rates()
             && !cx.bare
         {
-            let tl = sf!(80, "{} ▼{} ▲{}", crate::tui::vpn_label(), rate_str(ts_rx), rate_str(ts_tx));
-            ts_w = tag_r(s, r, r.w - 1, r.h - 1, col, &[(&tl, gtext())], true);
+            let tl = sf!(80, "{} ▼{} ▲{}", crate::tui::vpn_label(), cx.rate(ts_rx), cx.rate(ts_tx));
+            ts_w = tag_r(cx, s, r, r.w - 1, r.h - 1, col, &[(&tl, cx.gtext())], true);
         }
         // Wi-Fi PHY on the bottom border when the shown interface is Wi-Fi:
         // "-54dBm snr 38 · 866Mb/s", the signal coloured by quality
@@ -388,11 +391,11 @@ pub(super) fn net_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut 
         {
             let sig = sf!(24, "{rssi:.0}dBm");
             let sig_st = if rssi >= -60.0 {
-                st_(t().cpu.s)
+                st_(cx.th.cpu.s)
             } else if rssi >= -70.0 {
-                st_(t().cpu.m)
+                st_(cx.th.cpu.m)
             } else {
-                warn_st()
+                cx.warn_st()
             };
             let mut rest = crate::tui::SBuf::<48>::new();
             if let Some(n) = d.get("wifi.noise") {
@@ -401,12 +404,12 @@ pub(super) fn net_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut 
             if let Some(rate) = d.get("wifi.rate").filter(|&x| x > 0.0) {
                 let _ = write!(rest, " · {:.0}Mb/s", rate);
             }
-            let parts = [(&*sig, sig_st), (&*rest, gtext())];
+            let parts = [(&*sig, sig_st), (&*rest, cx.gtext())];
             let full_w = tag_width(&parts);
             if 2 + full_w + ts_w + 1 < r.w {
-                tag(s, r, 2, r.h - 1, col, &parts, true);
+                tag(cx, s, r, 2, r.h - 1, col, &parts, true);
             } else if 2 + tag_width(&parts[..1]) + ts_w + 1 < r.w {
-                tag(s, r, 2, r.h - 1, col, &parts[..1], true);
+                tag(cx, s, r, 2, r.h - 1, col, &parts[..1], true);
             }
         }
     }
@@ -433,12 +436,12 @@ pub(super) fn net_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut 
     let gh_total = in_.r.h - info_rows;
     let up_h = gh_total.div_ceil(2);
     let dn_h = gh_total - up_h;
-    let n = gw * btheme::opts().graph_symbol.cols();
+    let n = gw * cx.o.graph_symbol.cols();
     let rx_max = rx_src.max(n) as f64;
     let tx_max = tx_src.max(n) as f64;
-    let bo = btheme::opts();
-    let mut rtop = if !bo.net_auto && bo.net_download_mbit > 0 { bo.net_download_mbit as f64 * 125_000.0 } else { nice_rate(rx_max) };
-    let mut ttop = if !bo.net_auto && bo.net_upload_mbit > 0 { bo.net_upload_mbit as f64 * 125_000.0 } else { nice_rate(tx_max) };
+    let bo = cx.o;
+    let mut rtop = if !bo.net_auto && bo.net_download_mbit > 0 { bo.net_download_mbit as f64 * 125_000.0 } else { cx.nice_rate(rx_max) };
+    let mut ttop = if !bo.net_auto && bo.net_upload_mbit > 0 { bo.net_upload_mbit as f64 * 125_000.0 } else { cx.nice_rate(tx_max) };
     if st.net_sync {
         rtop = rtop.max(ttop);
         ttop = rtop;
@@ -447,9 +450,9 @@ pub(super) fn net_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut 
     in_.graph_at(s, 0, up_h, gw, dn_h, tx_src, graph::Opts { top: ttop, dir: graph::Dir::Down, grad: th.upload, ..graph::Opts::default() });
     // scale labels: top-left and bottom-left
     if gw > 8 {
-        in_.text(s, 0, 0, &human(rtop, ""), gtext());
+        in_.text(s, 0, 0, &cx.human(rtop, ""), cx.gtext());
         if dn_h > 0 {
-            in_.text(s, 0, gh_total - 1, &human(ttop, ""), gtext());
+            in_.text(s, 0, gh_total - 1, &cx.human(ttop, ""), cx.gtext());
         }
     }
     let rx = pinned.map_or_else(|| der.rx.unwrap_or(0.0), |ifn| d.get(&sf!(96, "n.{ifn}.rx")).unwrap_or(0.0) * 1024.0);
@@ -467,18 +470,18 @@ pub(super) fn net_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut 
         let bh = 2 * per + gap + 2;
         let br = Rect { x: in_.r.x + gw, y: in_.r.y + in_.r.h.saturating_sub(bh) / 2, w: ib_w, h: bh.min(in_.r.h) };
         frame(cx, s, br, th.div_line);
-        tag(s, br, 2, 0, th.div_line, &[("download", title_st())], false);
-        tag(s, br, 2, br.h - 1, th.div_line, &[("upload", title_st())], true);
-        let g = Reg { r: br }.sub(1, 1, br.w - 2, br.h.saturating_sub(2));
+        tag(cx, s, br, 2, 0, th.div_line, &[("download", cx.title_st())], false);
+        tag(cx, s, br, 2, br.h - 1, th.div_line, &[("upload", cx.title_st())], true);
+        let g = cx.reg(br).sub(1, 1, br.w - 2, br.h.saturating_sub(2));
         net_info(s, g, 0, per, "▼", th.download.e, rx, rx_max, rx_tot, zoomed);
         net_info(s, g, per + gap, per, "▲", th.upload.e, tx, tx_max, tx_tot, zoomed);
     } else if info_rows > 0 {
         let y0 = gh_total;
-        in_.text(s, 0, y0, &sf!(96, "▼ {}  ▲ {}", rate_str(rx), rate_str(tx)), PLAIN);
+        in_.text(s, 0, y0, &sf!(96, "▼ {}  ▲ {}", cx.rate(rx), cx.rate(tx)), PLAIN);
         if info_rows > 1 {
             let t2 = match rx_tot {
-                Some(rt) => sf!(96, "Total ▼ {} ▲ {}", mib(rt), mib(tx_tot.unwrap_or(0.0))),
-                None => sf!(96, "Top ▼ {} ▲ {}", rate_str(rx_max), rate_str(tx_max)),
+                Some(rt) => sf!(96, "Total ▼ {} ▲ {}", cx.mib(rt), cx.mib(tx_tot.unwrap_or(0.0))),
+                None => sf!(96, "Top ▼ {} ▲ {}", cx.rate(rx_max), cx.rate(tx_max)),
             };
             in_.text(s, 0, y0 + 1, &t2, PLAIN);
         }
@@ -487,15 +490,16 @@ pub(super) fn net_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut 
 
 #[allow(clippy::too_many_arguments)]
 fn net_info(s: &mut Screen, g: Reg, y: usize, rows: usize, arrow: &str, col: Ink, now: f64, top: f64, total: Option<f64>, zoomed: bool) {
+    let cx = g.cx;
     if rows == 0 || y >= g.r.h {
         return;
     }
     g.text(s, 0, y, arrow, st_(col));
-    g.text(s, 2, y, &sf!(64, "{} ({})", rate_str(now), mbps(now)), PLAIN);
+    g.text(s, 2, y, &sf!(64, "{} ({})", cx.rate(now), mbps(now)), PLAIN);
     if rows > 1 && y + 1 < g.r.h {
         g.text(s, 0, y + 1, arrow, st_(col));
         g.text(s, 2, y + 1, if zoomed { "Peak:" } else { "Top:" }, PLAIN);
-        g.text_r(s, g.r.w, y + 1, &rate_str(top), PLAIN);
+        g.text_r(s, g.r.w, y + 1, &cx.rate(top), PLAIN);
     }
     if rows > 2
         && y + 2 < g.r.h
@@ -503,6 +507,6 @@ fn net_info(s: &mut Screen, g: Reg, y: usize, rows: usize, arrow: &str, col: Ink
     {
         g.text(s, 0, y + 2, arrow, st_(col));
         g.text(s, 2, y + 2, "Total:", PLAIN);
-        g.text_r(s, g.r.w, y + 2, &mib(tt), PLAIN);
+        g.text_r(s, g.r.w, y + 2, &cx.mib(tt), PLAIN);
     }
 }

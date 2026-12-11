@@ -4,11 +4,6 @@
 
 use super::*;
 
-/// The theme in use (btheme::load reads the user's btop.conf and theme).
-pub(crate) fn t() -> btheme::Theme {
-    btheme::cur()
-}
-
 pub(crate) fn st_(k: Ink) -> Style {
     Style::ink(k)
 }
@@ -18,42 +13,6 @@ pub(crate) fn st_(k: Ink) -> Style {
 pub(crate) const PLAIN: Style = Style::PLAIN;
 
 pub(super) const BOLD: Style = Style::BOLD;
-
-pub(crate) fn title_st() -> Style {
-    Style { fg: t().title, bold: true, ..PLAIN }
-}
-
-pub(crate) fn hi_st() -> Style {
-    Style { fg: t().hi_fg, bold: true, ..PLAIN }
-}
-
-pub(crate) fn gtext() -> Style {
-    st_(t().graph_text)
-}
-
-pub(super) fn div_st() -> Style {
-    st_(t().div_line)
-}
-
-pub(crate) fn inactive() -> Style {
-    st_(t().inactive_fg)
-}
-
-pub(crate) fn warn_st() -> Style {
-    st_(t().available.e)
-}
-
-/// Number coloured by value on the cpu gradient (btop colours percentages so).
-pub(crate) fn pct_style(p: Option<f64>) -> Style {
-    match p {
-        Some(v) => st_(t().cpu.at(v / 100.0)),
-        None => inactive(),
-    }
-}
-
-pub(crate) fn temp_style(c: f64) -> Style {
-    st_(t().temp.at(c / 100.0))
-}
 
 /// The battery tag's symbol: full on AC, charging, or discharging.
 pub(crate) fn batt_sym(pct: f64, charging: bool) -> &'static str {
@@ -91,21 +50,120 @@ pub(super) fn blend(a: Ink, b: Ink) -> Ink {
     Ink::rgb(((a.0 as u16 + b.0 as u16) / 2) as u8, ((a.1 as u16 + b.1 as u16) / 2) as u8, ((a.2 as u16 + b.2 as u16) / 2) as u8)
 }
 
-/// The power box has no btop theme key: a blend of mem_box and proc_box.
-pub(super) fn pwr_box_ink() -> Ink {
-    blend(t().mem_box, t().proc_box)
+/// What drawing needs besides the screen and the data: the palette and
+/// options in use (borrowed from the frame's copy), and how boxes are drawn.
+/// The view being drawn makes it once per frame and passes it down; `Reg`
+/// carries it into the boxes' rows.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Ctx<'a> {
+    pub th: &'a btheme::Theme,
+    pub o: &'a btheme::Opts,
+    /// Narrow / phone terminals (under 64 columns) in the btop host view:
+    /// boxes keep only their top rule with its tags; no sides or bottom, so
+    /// the content gets the full edge-to-edge width and one more row per box.
+    pub bare: bool,
+}
+
+pub const BARE_BELOW: usize = 64;
+
+impl Ctx<'static> {
+    /// btop's default palette and options, not bare (tests).
+    #[cfg(test)]
+    pub const DEFAULT: Ctx<'static> = Ctx { th: &btheme::DEFAULT_THEME, o: &btheme::Opts::DEFAULT, bare: false };
+}
+
+impl<'a> Ctx<'a> {
+    pub fn new(th: &'a btheme::Theme, o: &'a btheme::Opts) -> Self {
+        Ctx { th, o, bare: false }
+    }
+
+    /// A region of the screen to draw in with this context.
+    pub fn reg(&'a self, r: Rect) -> Reg<'a> {
+        Reg { r, cx: self }
+    }
+
+    pub fn title_st(&self) -> Style {
+        Style { fg: self.th.title, bold: true, ..PLAIN }
+    }
+
+    pub fn hi_st(&self) -> Style {
+        Style { fg: self.th.hi_fg, bold: true, ..PLAIN }
+    }
+
+    pub fn gtext(&self) -> Style {
+        st_(self.th.graph_text)
+    }
+
+    pub fn div_st(&self) -> Style {
+        st_(self.th.div_line)
+    }
+
+    pub fn inactive(&self) -> Style {
+        st_(self.th.inactive_fg)
+    }
+
+    pub fn warn_st(&self) -> Style {
+        st_(self.th.available.e)
+    }
+
+    /// Number coloured by value on the cpu gradient (btop colours percentages so).
+    pub fn pct_style(&self, p: Option<f64>) -> Style {
+        match p {
+            Some(v) => st_(self.th.cpu.at(v / 100.0)),
+            None => self.inactive(),
+        }
+    }
+
+    pub fn temp_style(&self, c: f64) -> Style {
+        st_(self.th.temp.at(c / 100.0))
+    }
+
+    /// The power box has no btop theme key: a blend of mem_box and proc_box.
+    pub fn pwr_box_ink(&self) -> Ink {
+        blend(self.th.mem_box, self.th.proc_box)
+    }
+
+    /// The theme's background, or the terminal's own with theme_background off.
+    pub fn bg_ink(&self) -> Ink {
+        if self.o.background { self.th.main_bg } else { Ink::Default }
+    }
+
+    /// Compact size, in SI units when `base_10_sizes`.
+    pub fn human(&self, n: f64, suffix: &str) -> crate::tui::SBuf<24> {
+        crate::tui::human_in(self.o.base_10_sizes, n, suffix)
+    }
+
+    /// A size given in MiB.
+    pub fn mib(&self, v: f64) -> crate::tui::SBuf<24> {
+        self.human(v * 1048576.0, "")
+    }
+
+    /// A temperature in °C, shown in the `temp_scale` chosen.
+    pub fn temp(&self, c: f64) -> crate::tui::SBuf<16> {
+        crate::tui::fmt_temp(c, self.o.temp_scale)
+    }
+
+    /// A byte rate in the units `base_10_sizes` picks.
+    pub fn rate(&self, bps: f64) -> crate::tui::SBuf<24> {
+        rate_str(bps, self.o.base_10_sizes)
+    }
+
+    /// Graph scale for a byte rate in the units `base_10_sizes` picks.
+    pub fn nice_rate(&self, max: f64) -> f64 {
+        nice_rate(max, self.o.base_10_sizes)
+    }
 }
 
 /// Fill default colours with the theme's: main_fg for text, main_bg for the
 /// background when theme_background is on. `State::draw` does this once
 /// per frame, after every overlay; the views themselves do not.
-pub(crate) fn paint_theme(s: &mut Screen) {
-    paint_theme_cells(&mut s.back);
+pub(crate) fn paint_theme(cx: &Ctx, s: &mut Screen) {
+    paint_theme_cells(cx, &mut s.back);
 }
 
-fn paint_theme_cells(cells: &mut [crate::tui::term::Cell]) {
-    let th = t();
-    let paint_bg = btheme::opts().background && !th.main_bg.is_default();
+fn paint_theme_cells(cx: &Ctx, cells: &mut [crate::tui::term::Cell]) {
+    let th = cx.th;
+    let paint_bg = cx.o.background && !th.main_bg.is_default();
     let paint_fg = !th.main_fg.is_default();
     if !paint_fg && !paint_bg {
         return;
@@ -123,11 +181,12 @@ fn paint_theme_cells(cells: &mut [crate::tui::term::Cell]) {
 /// Writes clipped to a rectangle; a write that starts outside it counts in
 /// Screen::clipped (layout tests require none).
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Reg {
+pub(crate) struct Reg<'a> {
     pub r: Rect,
+    pub cx: &'a Ctx<'a>,
 }
 
-impl Reg {
+impl<'a> Reg<'a> {
     pub fn put(self, s: &mut Screen, x: usize, y: usize, ch: char, sty: Style) {
         if x >= self.r.w || y >= self.r.h {
             s.clipped += 1;
@@ -159,10 +218,10 @@ impl Reg {
         let m = cut(str, self.r.w);
         self.text(s, (self.r.w - ulen(m)) / 2, self.r.h / 2, m, sty);
     }
-    pub fn sub(self, x: usize, y: usize, w: usize, h: usize) -> Reg {
+    pub fn sub(self, x: usize, y: usize, w: usize, h: usize) -> Reg<'a> {
         let cx = x.min(self.r.w);
         let cy = y.min(self.r.h);
-        Reg { r: Rect { x: self.r.x + cx, y: self.r.y + cy, w: w.min(self.r.w - cx), h: h.min(self.r.h - cy) } }
+        Reg { r: Rect { x: self.r.x + cx, y: self.r.y + cy, w: w.min(self.r.w - cx), h: h.min(self.r.h - cy) }, cx: self.cx }
     }
     #[allow(clippy::too_many_arguments)]
     pub fn graph_at(self, s: &mut Screen, x: usize, y: usize, w: usize, h: usize, src: &dyn Src, mut o: graph::Opts) {
@@ -173,11 +232,11 @@ impl Reg {
             s.clipped += 1;
             return;
         }
-        o.symbol = btheme::opts().graph_symbol;
+        o.symbol = self.cx.o.graph_symbol;
         graph::draw(s, self.r.x + x, self.r.y + y, w, h, src, o);
     }
     pub(super) fn meter_at(self, s: &mut Screen, x: usize, y: usize, w: usize, pct: Option<f64>) {
-        self.meter_g(s, x, y, w, pct, t().cpu);
+        self.meter_g(s, x, y, w, pct, self.cx.th.cpu);
     }
     #[allow(clippy::too_many_arguments)]
     pub fn meter_g(self, s: &mut Screen, x: usize, y: usize, w: usize, pct: Option<f64>, grad: Grad) {
@@ -188,25 +247,13 @@ impl Reg {
             s.clipped += 1;
             return;
         }
-        graph::meter(s, self.r.x + x, self.r.y + y, w, pct, graph::MeterOpts { grad, empty: t().meter_bg, reverse: false });
+        graph::meter(s, self.r.x + x, self.r.y + y, w, pct, graph::MeterOpts { grad, empty: self.cx.th.meter_bg, reverse: false });
     }
 }
 
-/// What drawing needs besides the screen and the data, made once per frame
-/// by the view being drawn and passed down to every box.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Ctx {
-    /// Narrow / phone terminals (under 64 columns) in the btop host view:
-    /// boxes keep only their top rule with its tags; no sides or bottom, so
-    /// the content gets the full edge-to-edge width and one more row per box.
-    pub bare: bool,
-}
-
-pub const BARE_BELOW: usize = 64;
-
 /// Box frame in `col` (rounded corners unless btop.conf says otherwise).
 pub(crate) fn frame(cx: &Ctx, s: &mut Screen, r: Rect, col: Ink) {
-    let g = Reg { r };
+    let g = cx.reg(r);
     if r.w < 2 || r.h < 2 {
         return;
     }
@@ -217,7 +264,7 @@ pub(crate) fn frame(cx: &Ctx, s: &mut Screen, r: Rect, col: Ink) {
         }
         return;
     }
-    let rd = btheme::opts().rounded;
+    let rd = cx.o.rounded;
     g.put(s, 0, 0, if rd { '╭' } else { '┌' }, b);
     g.put(s, r.w - 1, 0, if rd { '╮' } else { '┐' }, b);
     g.put(s, 0, r.h - 1, if rd { '╰' } else { '└' }, b);
@@ -234,16 +281,16 @@ pub(crate) fn frame(cx: &Ctx, s: &mut Screen, r: Rect, col: Ink) {
 
 /// btop's box: frame plus "─┐¹cpu┌─" (superscript highlighted, title bold);
 /// returns the inner region.
-pub(crate) fn box_(cx: &Ctx, s: &mut Screen, r: Rect, col: Ink, num: usize, title: &str) -> Reg {
-    let g = Reg { r };
+pub(crate) fn box_<'a>(cx: &'a Ctx<'a>, s: &mut Screen, r: Rect, col: Ink, num: usize, title: &str) -> Reg<'a> {
+    let g = cx.reg(r);
     if r.w < 4 || r.h < 2 {
         return g.sub(0, 0, 0, 0);
     }
     frame(cx, s, r, col);
     if let Some(&sup) = BOX_SUP.get(num) {
-        tag(s, r, 2, 0, col, &[(sup, hi_st()), (title, title_st())], false);
+        tag(cx, s, r, 2, 0, col, &[(sup, cx.hi_st()), (title, cx.title_st())], false);
     } else {
-        tag(s, r, 2, 0, col, &[(title, title_st())], false);
+        tag(cx, s, r, 2, 0, col, &[(title, cx.title_st())], false);
     }
     if cx.bare {
         return g.sub(0, 1, r.w, r.h - 1);
@@ -260,12 +307,13 @@ pub(crate) fn tag_width(segs: &[Seg]) -> usize {
 
 /// "┐text┌" set into the top border (or "┘text└" into the bottom one) of r
 /// at column x; skipped when it does not fit. Returns its width (0 if not).
-pub(crate) fn tag(s: &mut Screen, r: Rect, x: usize, y: usize, col: Ink, segs: &[Seg], bottom: bool) -> usize {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tag(cx: &Ctx, s: &mut Screen, r: Rect, x: usize, y: usize, col: Ink, segs: &[Seg], bottom: bool) -> usize {
     let w = tag_width(segs);
     if x < 1 || x + w + 1 > r.w || w == 2 {
         return 0;
     }
-    let g = Reg { r };
+    let g = cx.reg(r);
     g.put(s, x, y, if bottom { '┘' } else { '┐' }, st_(col));
     let mut cx = x + 1;
     for &(t, sty) in segs {
@@ -276,21 +324,22 @@ pub(crate) fn tag(s: &mut Screen, r: Rect, x: usize, y: usize, col: Ink, segs: &
 }
 
 /// A tag right-aligned to end before column `end`.
-pub(crate) fn tag_r(s: &mut Screen, r: Rect, end: usize, y: usize, col: Ink, segs: &[Seg], bottom: bool) -> usize {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tag_r(cx: &Ctx, s: &mut Screen, r: Rect, end: usize, y: usize, col: Ink, segs: &[Seg], bottom: bool) -> usize {
     let w = tag_width(segs);
     if end < w + 1 {
         return 0;
     }
-    tag(s, r, end - w, y, col, segs, bottom)
+    tag(cx, s, r, end - w, y, col, segs, bottom)
 }
 
 /// Text set into a border row of `r` at column x (skipped if it won't fit).
-pub(super) fn border_text(s: &mut Screen, r: Rect, x: usize, y: usize, str: &str, sty: Style) {
+pub(super) fn border_text(cx: &Ctx, s: &mut Screen, r: Rect, x: usize, y: usize, str: &str, sty: Style) {
     let n = ulen(str);
     if x < 1 || x + n + 1 > r.w {
         return;
     }
-    Reg { r }.text(s, x, y, str, sty);
+    cx.reg(r).text(s, x, y, str, sty);
 }
 
 /// A graph source: the live ring, or zoom buckets resampled to the graph
@@ -378,8 +427,7 @@ pub(super) fn track<'a>(st: &'a State, name: &str) -> BSrc<'a> {
 }
 
 /// Byte rate with binary (KiB/s) or SI (kB/s, when `base_10_sizes`) units.
-pub fn rate_str(bps: f64) -> crate::tui::SBuf<24> {
-    let dec = btheme::opts().base_10_sizes;
+pub fn rate_str(bps: f64, dec: bool) -> crate::tui::SBuf<24> {
     let base = if dec { 1000.0 } else { 1024.0 };
     let units = if dec { ["B/s", "kB/s", "MB/s", "GB/s"] } else { ["B/s", "KiB/s", "MiB/s", "GiB/s"] };
     let mut v = bps;
@@ -400,8 +448,8 @@ pub fn rate_str(bps: f64) -> crate::tui::SBuf<24> {
 }
 
 /// Graph scale for a byte rate: 1, 2 or 5 × 10^k of the unit it is shown in.
-pub fn nice_rate(max: f64) -> f64 {
-    let base = if btheme::opts().base_10_sizes { 1000.0 } else { 1024.0 };
+pub fn nice_rate(max: f64, dec: bool) -> f64 {
+    let base = if dec { 1000.0 } else { 1024.0 };
     let mut unit = base;
     while max >= unit * (base * 0.5) && unit < (1u64 << 40) as f64 {
         unit *= base;
@@ -418,10 +466,6 @@ pub(super) fn mbps(bps: f64) -> crate::tui::SBuf<24> {
     } else {
         sf!(24, "{:.2} Gbps", m / 1000.0)
     }
-}
-
-pub(super) fn mib(v: f64) -> crate::tui::SBuf<24> {
-    human(v * 1048576.0, "")
 }
 
 pub fn uptime_str(secs: i64) -> crate::tui::SBuf<32> {
@@ -442,10 +486,10 @@ pub(super) fn meter_line(s: &mut Screen, g: Reg, label: &str, pct: Option<f64>, 
     let spark = if !matches!(hist, BSrc::None) && room >= 20 { room / 3 } else { 0 };
     let mw = room.saturating_sub(if spark > 0 { spark + 1 } else { 0 });
     if mw > 0 {
-        g.meter_g(s, lw, 0, mw, pct, t().used);
+        g.meter_g(s, lw, 0, mw, pct, g.cx.th.used);
     }
     let pt = pct_txt(pct, "n/a");
-    g.text_r(s, lw + mw + 5, 0, &pt, pct_style(pct));
+    g.text_r(s, lw + mw + 5, 0, &pt, g.cx.pct_style(pct));
     if spark > 0 {
         g.graph_at(
             s,
@@ -454,7 +498,7 @@ pub(super) fn meter_line(s: &mut Screen, g: Reg, label: &str, pct: Option<f64>, 
             spark,
             1,
             hist,
-            graph::Opts { top, color: ColorBy::Value, grad: t().used, baseline: Some(t().inactive_fg), ..graph::Opts::default() },
+            graph::Opts { top, color: ColorBy::Value, grad: g.cx.th.used, baseline: Some(g.cx.th.inactive_fg), ..graph::Opts::default() },
         );
     }
     g.text_r(s, w, 0, right, PLAIN);
