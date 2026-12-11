@@ -326,7 +326,15 @@ fn dir_stamp(p: &Path) -> Option<DirStamp> {
 struct SliceCache {
     path: PathBuf,
     stamp: Option<DirStamp>,
-    units: Vec<(String, bool)>, // (unit_name, is_scope)
+    units: Vec<SliceUnit>,
+}
+
+struct SliceUnit {
+    name: String,
+    is_scope: bool,
+    /// a service no lease named, as of this state.json mtime: skipped until
+    /// the leases are re-read (they change only then)
+    no_lease_at: Option<Option<SystemTime>>,
 }
 
 /// Lightweight summary of a live job for linking with live agent sessions.
@@ -516,7 +524,7 @@ impl Tracker {
                         let is_scope = unit.starts_with("agent-coord-L") && unit.ends_with(".scope");
                         let is_service = unit.ends_with(".service") && unit != "agent-coord.service";
                         if is_scope || is_service {
-                            sc.units.push((unit, is_scope));
+                            sc.units.push(SliceUnit { name: unit, is_scope, no_lease_at: None });
                         }
                     }
                 }
@@ -526,12 +534,23 @@ impl Tracker {
         for si in 0..self.slice_cache.len() {
             let n_units = self.slice_cache[si].units.len();
             for ui in 0..n_units {
-                let is_scope = self.slice_cache[si].units[ui].1;
-                if let Some(j) = self.jobs.iter_mut().find(|j| j.unit == self.slice_cache[si].units[ui].0) {
+                let su = &self.slice_cache[si].units[ui];
+                let is_scope = su.is_scope;
+                if let Some(j) = self.jobs.iter_mut().find(|j| j.unit == su.name) {
                     j.last_seen = now;
                     continue;
                 }
-                let unit = self.slice_cache[si].units[ui].0.clone();
+                if !is_scope && su.no_lease_at == Some(self.state_mtime) {
+                    continue;
+                }
+                // a service is a job only if a lease names it: look it up
+                // before copying anything
+                let by_unit = if is_scope { None } else { self.find_lease_by_unit(&su.name) };
+                if !is_scope && by_unit.is_none() {
+                    self.slice_cache[si].units[ui].no_lease_at = Some(self.state_mtime);
+                    continue;
+                }
+                let unit = self.slice_cache[si].units[ui].name.clone();
                 let lease = if is_scope {
                     let rest = &unit["agent-coord-".len()..];
                     let id = &rest[..rest.find('-').unwrap_or(rest.len())];
@@ -543,8 +562,7 @@ impl Tracker {
                         }
                     }
                 } else {
-                    let Some(l) = self.find_lease_by_unit(&unit) else { continue };
-                    l
+                    by_unit.unwrap_or_default()
                 };
                 if self.jobs.len() >= MAX_JOBS {
                     return;
@@ -2187,6 +2205,42 @@ impl Recent {
 mod tests {
     use super::*;
     use crate::store::TmpDir;
+
+    /// A service no lease names is remembered as not a job until state.json
+    /// changes; then it is looked up again and found.
+    #[test]
+    fn discovery_skips_non_job_services_until_the_leases_change() {
+        let tmp = TmpDir::new("discover");
+        let cg = tmp.0.join("cg");
+        let ac = tmp.0.join("ac");
+        std::fs::create_dir_all(cg.join("user.slice/foo.service")).unwrap();
+        std::fs::create_dir_all(cg.join("user.slice/bar.service")).unwrap();
+        std::fs::create_dir_all(&ac).unwrap();
+        let state = ac.join("state.json");
+        let write_state = |leases: &str, secs: u64| {
+            std::fs::write(&state, format!(r#"{{"leases": {leases}}}"#)).unwrap();
+            let f = std::fs::File::options().write(true).open(&state).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)).unwrap();
+        };
+        write_state(r#"[{"id": "L1", "run_unit": "bar.service"}]"#, 1_000_000);
+        let cfg = Config { data_dir: tmp.0.join("data"), cgroup_root: cg.clone(), agent_coord_dir: ac.clone(), ..Default::default() };
+        let mut t = Tracker::new(&cfg).unwrap();
+        t.refresh_leases(true);
+        let now = sys::now();
+        t.discover(now);
+        assert_eq!(t.jobs.iter().map(|j| j.lease.id.as_str()).collect::<Vec<_>>(), ["L1"]);
+        let foo = |t: &Tracker| t.slice_cache[0].units.iter().find(|u| u.name == "foo.service").unwrap().no_lease_at;
+        assert_eq!(foo(&t), Some(t.state_mtime));
+        t.discover(now + 2);
+        assert_eq!(t.jobs.len(), 1);
+        // a lease now names foo.service: found once the leases are re-read
+        write_state(r#"[{"id": "L1", "run_unit": "bar.service"}, {"id": "L2", "unit": "foo.service"}]"#, 1_000_100);
+        t.refresh_leases(true);
+        t.discover(now + 4);
+        let mut ids: Vec<&str> = t.jobs.iter().map(|j| j.lease.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["L1", "L2"]);
+    }
 
     #[test]
     fn leases_slice_extracts_the_array() {
