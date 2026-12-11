@@ -282,7 +282,8 @@ The daemon looks for the helper next to its own binary, then in
 While the helper is missing or lacks its capability, the daemon stats those
 files once a minute and starts using the helper within about a minute of
 `setcap` or an install, without a restart. A helper that dies is restarted
-after a minute, waiting twice as long each time it dies again soon after.
+within a minute, waiting up to twice as long each time it dies again soon
+after (at most an hour).
 
 ### Raspberry Pi
 

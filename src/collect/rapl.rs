@@ -250,7 +250,7 @@ impl Rapl {
             return true;
         }
         if restart_due {
-            self.restart_at_ns = Some(now_ns + self.backoff_ns);
+            self.plan_restart(now_ns);
             self.backoff_ns = (self.backoff_ns * 2).min(RESTART_MAX_NS);
         }
         false
@@ -266,9 +266,15 @@ impl Rapl {
         if now_ns.saturating_sub(self.started_ns) >= STABLE_NS {
             self.backoff_ns = RETRY_NS;
         }
-        crate::elog!("CPU power: bedside-rapl stopped answering; restarting it in {} s", self.backoff_ns / 1_000_000_000);
-        self.restart_at_ns = Some(now_ns + self.backoff_ns);
+        crate::elog!("CPU power: bedside-rapl stopped answering; restarting it within {} s", self.backoff_ns / 1_000_000_000);
+        self.plan_restart(now_ns);
         self.backoff_ns = (self.backoff_ns * 2).min(RESTART_MAX_NS);
+    }
+
+    /// Restart within the backoff: checks come once per RETRY_NS, so the
+    /// first one at least (backoff - RETRY_NS) from now.
+    fn plan_restart(&mut self, now_ns: u64) {
+        self.restart_at_ns = Some(now_ns + self.backoff_ns - RETRY_NS);
     }
 
     fn try_helper(&mut self, path: &Path) -> bool {
@@ -445,8 +451,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A helper that dies is restarted after 1 min, then 2 min, ... while it
-    /// keeps dying soon after starting.
+    /// A helper that dies is restarted at the next check (within 1 min), then
+    /// within 2 min, 4 min, ... while it keeps dying soon after starting.
     #[test]
     fn dead_helper_restarts_with_backoff() {
         let dir = scratch("backoff");
@@ -466,18 +472,26 @@ mod tests {
         let _ = r.watts(2 * S); // dies here
         assert_eq!(r.mode, Mode::None);
         assert_eq!(r.problem, "bedside-rapl helper stopped answering");
-        assert!(!r.retry(61 * S), "restart due at 62 s");
+        assert!(!r.retry(59 * S), "next check at 60 s");
         assert_eq!(spawns(&dir), 1);
-        assert!(r.retry(122 * S));
+        assert!(r.retry(60 * S));
         assert_eq!(spawns(&dir), 2);
-        let _ = r.watts(123 * S);
-        let _ = r.watts(124 * S); // dies again soon after starting: 2 min wait
+        let _ = r.watts(61 * S);
+        let _ = r.watts(62 * S); // dies again soon after starting: restart due at 122 s
         assert_eq!(r.mode, Mode::None);
-        assert!(!r.retry(184 * S));
-        assert!(!r.retry(244 * S - 1));
+        assert!(!r.retry(120 * S));
         assert_eq!(spawns(&dir), 2);
-        assert!(r.retry(245 * S));
+        assert!(!r.retry(180 * S - 1), "next check at 180 s");
+        assert!(r.retry(180 * S));
         assert_eq!(spawns(&dir), 3);
+        let _ = r.watts(181 * S);
+        let _ = r.watts(182 * S); // and again: due at 182 + 240 - 60 = 362 s
+        assert!(!r.retry(240 * S));
+        assert!(!r.retry(300 * S));
+        assert!(!r.retry(360 * S));
+        assert_eq!(spawns(&dir), 3);
+        assert!(r.retry(420 * S));
+        assert_eq!(spawns(&dir), 4);
 
         drop(r);
         let _ = std::fs::remove_dir_all(&dir);
