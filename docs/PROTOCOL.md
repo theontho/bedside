@@ -375,6 +375,9 @@ included), `kinds` (agents with logs on the host), and:
   `name` (`5h`, `week`), `used_pct`, `resets_at`, `ts`.
 - `spark`: the host's tokens per minute over the last 60 minutes, oldest
   first.
+- `unsaved` (only then): why the daemon saves none of its agent totals
+  (its agents files are a newer build's format, FORMAT.md); it counts
+  from scratch in memory.
 
 Details are sent to Unix-socket clients and withheld from TCP clients
 unless `[api] agent_details = "all"`; `"none"` withholds them from both.
