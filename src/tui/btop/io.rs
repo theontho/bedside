@@ -1,0 +1,508 @@
+//! The disks and network boxes.
+
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiskKind {
+    Fs,
+    Swap,
+    Bare,
+}
+
+struct DiskEnt<'a> {
+    label: Cow<'a, str>,
+    kind: DiskKind,
+    size: f64,
+    used: f64,
+    ms: MaxSrc<'a>,
+    has_io: bool,
+    rd: f64,
+    wr: f64,
+    util: Option<f64>,
+}
+
+impl<'a> DiskEnt<'a> {
+    fn new(label: &'a str, kind: DiskKind) -> Self {
+        DiskEnt { label: Cow::Borrowed(label), kind, size: 0.0, used: 0.0, ms: MaxSrc::default(), has_io: false, rd: 0.0, wr: 0.0, util: None }
+    }
+    /// Rows this entry takes in layout mode m (4: name, IO, Used, Free;
+    /// 3: no Free; 2: name with rates, Used; 1: one line).
+    fn rows(&self, m: usize) -> usize {
+        match self.kind {
+            DiskKind::Fs => m,
+            DiskKind::Swap => {
+                if m == 4 {
+                    3
+                } else if m >= 2 {
+                    2
+                } else {
+                    1
+                }
+            }
+            DiskKind::Bare => {
+                if m >= 2 {
+                    2
+                } else {
+                    1
+                }
+            }
+        }
+    }
+}
+
+fn dev_list<'a>(st: &'a State, label: &str) -> Option<&'a str> {
+    st.info.get2("fs.", &sf!(96, "{label}.dev"))
+}
+
+pub(super) fn disks_filter_allows(filter: &str, label: &str) -> bool {
+    let f = filter.trim();
+    if f.is_empty() {
+        return true;
+    }
+    let (exclude, rest) = match f.strip_prefix("exclude=") {
+        Some(r) => (true, r),
+        None => (false, f),
+    };
+    let mut any = false;
+    let mut matched = false;
+    for tok in rest.split_whitespace() {
+        any = true;
+        let t = tok.trim_end_matches('/');
+        let norm_tok = if t.is_empty() { "/" } else { t };
+        let norm_lbl = if label == "root" { "/" } else { label };
+        if label == tok || norm_lbl == norm_tok || (norm_tok == "/" && label == "root") {
+            matched = true;
+            break;
+        }
+    }
+    if !any {
+        return true;
+    }
+    if exclude { !matched } else { matched }
+}
+
+pub(super) fn disk_box(st: &State, s: &mut Screen, r: Rect, hits: &mut Hits) {
+    let d = &st.dir;
+    let col = t().mem_box;
+    let in_ = box_(s, r, col, BOX_DISKS, "disks");
+    if in_.r.w < 12 || in_.r.h == 0 {
+        return;
+    }
+    // top-right `Io` toggle tag (clickable -> 'I')
+    let io_st = if st.disk_io_mode { title_st() } else { inactive() };
+    let tw = tag_r(s, r, r.w - 1, 0, col, &[("I", hi_st()), ("o", io_st)], false);
+    if tw > 0 {
+        hits.add(r.x + r.w - 1 - tw, r.y, tw, 1, Act::Key(b'I'));
+    }
+    // all disks present in series directory
+    let disks: Vec<&str> = d.disks().map(|(_, dev)| dev).collect();
+    if st.disk_io_mode && !disks.is_empty() {
+        disk_io_graphs(st, s, in_, &disks);
+        return;
+    }
+    const MAX_ENTS: usize = 24;
+    let mut ents: Vec<DiskEnt> = Vec::new();
+    let only_disk = if disks.len() == 1 { Some(disks[0]) } else { None };
+    let filter = btheme::with_text(|t| t.disks_filter.clone());
+    for name in &d.names {
+        if ents.len() + 2 >= MAX_ENTS {
+            break;
+        }
+        let Some(label) = name.strip_prefix("fs.").and_then(|x| x.strip_suffix(".size")) else { continue };
+        if !disks_filter_allows(&filter, label) {
+            continue;
+        }
+        let mut e = DiskEnt::new(label, DiskKind::Fs);
+        e.size = d.get(name).unwrap_or(0.0);
+        e.used = d.get(&sf!(96, "fs.{label}.used")).unwrap_or(0.0);
+        for dev in dev_list(st, label).or(only_disk).unwrap_or("").split(',') {
+            if dev.is_empty() {
+                continue;
+            }
+            let src = track(st, &sf!(96, "d.{dev}.u"));
+            if matches!(src, BSrc::None) {
+                continue;
+            }
+            e.ms.push(src);
+            e.has_io = true;
+            e.rd += d.get(&sf!(96, "d.{dev}.r")).unwrap_or(0.0);
+            e.wr += d.get(&sf!(96, "d.{dev}.w")).unwrap_or(0.0);
+        }
+        ents.push(e);
+    }
+    let swap_total = d.get("swap.total").unwrap_or(0.0);
+    if btheme::opts().swap_disk && swap_total > 0.0 {
+        let mut e = DiskEnt::new("swap", DiskKind::Swap);
+        e.size = swap_total;
+        e.used = d.get("swap.used").unwrap_or(0.0);
+        ents.push(e);
+    }
+    // disks under no listed filesystem get an I/O entry (as classic shows)
+    if only_disk.is_none() {
+        for &dev in &disks {
+            if ents.len() == MAX_ENTS {
+                break;
+            }
+            let claimed = ents.iter().any(|e| e.kind == DiskKind::Fs && dev_list(st, &e.label).unwrap_or("").split(',').any(|x| x == dev));
+            if claimed {
+                continue;
+            }
+            let mut e = DiskEnt::new(dev, DiskKind::Bare);
+            e.has_io = true;
+            e.ms.push(track(st, &sf!(96, "d.{dev}.u")));
+            e.rd = d.get(&sf!(96, "d.{dev}.r")).unwrap_or(0.0);
+            e.wr = d.get(&sf!(96, "d.{dev}.w")).unwrap_or(0.0);
+            e.util = d.get(&sf!(96, "d.{dev}.u"));
+            ents.push(e);
+        }
+    }
+    if ents.is_empty() {
+        in_.text(s, 0, 0, "no filesystems", PLAIN);
+        return;
+    }
+    // the most detailed mode that fits every entry
+    let mut mode = 4;
+    while mode > 1 {
+        if ents.iter().map(|e| e.rows(mode)).sum::<usize>() <= in_.r.h {
+            break;
+        }
+        mode -= 1;
+    }
+    let mut y = 0;
+    for (ei, e) in ents.iter_mut().enumerate() {
+        if y >= in_.r.h {
+            break;
+        }
+        if e.kind != DiskKind::Swap
+            && let Cow::Owned(m) = crate::tui::masked(2, "disk", ei + 1, &e.label)
+        {
+            e.label = Cow::Owned(m);
+        }
+        let g = in_.sub(0, y, in_.r.w, e.rows(mode));
+        y += e.rows(mode);
+        disk_entry(s, g, e, mode);
+    }
+}
+
+fn disk_entry(s: &mut Screen, g: Reg, e: &DiskEnt, mode: usize) {
+    let w = g.r.w;
+    let lw = ulen(&e.label).clamp(4, 12);
+    let pct = (e.size > 0.0).then(|| 100.0 * e.used / e.size);
+    let pt = pct_txt(pct, "");
+    let label = cut(&e.label, lw);
+    if mode == 1 {
+        // name ■■■■ 45% 420G/1.9T   (or: name IO ⣀⣤ ▼1M ▲2M 12%)
+        g.text(s, 0, 0, label, title_st());
+        if e.kind == DiskKind::Bare {
+            return io_line(s, g, lw + 1, e, true);
+        }
+        let tail = sf!(40, "{}/{}", mib(e.used), mib(e.size));
+        let mx = lw + 1;
+        let room = w.saturating_sub(mx + 5 + ulen(&tail) + 1);
+        if room > 0 {
+            g.meter_g(s, mx, 0, room, pct, t().used);
+        }
+        g.text_r(s, mx + room + 5, 0, &pt, pct_style(pct));
+        g.text_r(s, w, 0, &tail, PLAIN);
+        return;
+    }
+    // header: "name ───── ▼1.2M ▲300K ── 1.81T"
+    g.text(s, 0, 0, label, title_st());
+    let size_s = if e.kind == DiskKind::Bare { sf!(24, "") } else { mib(e.size) };
+    let mut x = e.label.len().min(lw);
+    let end = w.saturating_sub(ulen(&size_s) + 1);
+    let rates = if e.has_io && btheme::opts().io_stat { sf!(48, " ▼{} ▲{} ", human(e.rd * 1024.0, ""), human(e.wr * 1024.0, "")) } else { sf!(48, "") };
+    let rx = end.saturating_sub(ulen(&rates));
+    while x < w.saturating_sub(ulen(&size_s)) {
+        g.put(s, x, 0, '─', div_st());
+        x += 1;
+    }
+    if !rates.is_empty() && rx > lw + 2 {
+        g.text(s, rx, 0, &rates, PLAIN);
+    }
+    if !size_s.is_empty() {
+        g.text_r(s, w, 0, &size_s, PLAIN);
+    }
+    let mut y = 1;
+    // IO row (modes 3 and 4)
+    if (mode >= 3 || e.kind == DiskKind::Bare) && e.has_io && y < g.r.h {
+        io_line(s, g.sub(0, y, w, 1), 0, e, false);
+        y += 1;
+    }
+    if e.kind == DiskKind::Bare {
+        return;
+    }
+    // Used / Free
+    let rows_left = g.r.h.saturating_sub(y);
+    let th = t();
+    let fields = [("Used:", e.used, th.used), ("Free:", (e.size - e.used).max(0.0), th.free)];
+    for &(l, v, grad) in &fields[..rows_left.min(2)] {
+        let fp = (e.size > 0.0).then(|| 100.0 * v / e.size);
+        let vs = mib(v);
+        g.text(s, 1, y, l, PLAIN);
+        g.text_r(s, 11, y, &pct_txt(fp, ""), pct_style(fp));
+        let mx = 12;
+        if w > mx + ulen(&vs) + 2 {
+            g.meter_g(s, mx, y, w - mx - ulen(&vs) - 1, fp, grad);
+        }
+        g.text_r(s, w, y, &vs, PLAIN);
+        y += 1;
+    }
+}
+
+/// " IO% ⣀⣀⣤⣶" (and with `rates`: "▼1M ▲2M 12%" at the end).
+fn io_line(s: &mut Screen, g: Reg, x0: usize, e: &DiskEnt, rates: bool) {
+    let w = g.r.w;
+    let tail = if rates {
+        let u = e.util.map_or(sf!(8, ""), |v| sf!(8, "{v:3.0}%"));
+        sf!(48, "▼{} ▲{} {u}", human(e.rd * 1024.0, ""), human(e.wr * 1024.0, ""))
+    } else {
+        sf!(48, "")
+    };
+    let tx = w.saturating_sub(ulen(&tail));
+    if !tail.is_empty() && tx > x0 + 1 {
+        g.text_r(s, w, 0, &tail, PLAIN);
+    }
+    g.text(s, x0 + 1, 0, "IO%", PLAIN);
+    let gx = x0 + 5;
+    let gend = if tail.is_empty() { w.saturating_sub(1) } else { tx.saturating_sub(1) };
+    if gend > gx + 2 {
+        g.graph_at(s, gx, 0, gend - gx, 1, &e.ms, spark_opts(t().cpu));
+    }
+}
+
+/// Mirrored Read ▲ / Write ▼ throughput graphs per disk (`I` toggle / `io_mode`).
+fn disk_io_graphs(st: &State, s: &mut Screen, in_: Reg, disks: &[&str]) {
+    let d = &st.dir;
+    let th = t();
+    let max_show = (in_.r.h / 2).max(1).min(disks.len());
+    let per = (in_.r.h / max_show).max(1);
+    let cols = btheme::opts().graph_symbol.cols();
+    let mut y = 0;
+    for (di, &dev) in disks.iter().take(max_show).enumerate() {
+        let h = if di + 1 == max_show { in_.r.h.saturating_sub(y) } else { per };
+        if h == 0 || y >= in_.r.h {
+            break;
+        }
+        let g = in_.sub(0, y, in_.r.w, h);
+        y += h;
+        let lbl = crate::tui::masked(2, "disk", di + 1, dev);
+        let rd = d.get(&sf!(96, "d.{dev}.r")).unwrap_or(0.0) * 1024.0;
+        let wr = d.get(&sf!(96, "d.{dev}.w")).unwrap_or(0.0) * 1024.0;
+        let util = d.get(&sf!(96, "d.{dev}.u"));
+        let u_s = util.map_or(sf!(8, ""), |u| sf!(8, " {u:.0}%"));
+        let rates = sf!(64, " ▲{} ▼{}{u_s}", rate_str(rd), rate_str(wr));
+        let lw = ulen(&lbl).min(g.r.w.saturating_sub(ulen(&rates) + 1));
+        g.text(s, 0, 0, cut(&lbl, lw), title_st());
+        for x in lw..g.r.w.saturating_sub(ulen(&rates)) {
+            g.put(s, x, 0, '─', div_st());
+        }
+        g.text_r(s, g.r.w, 0, &rates, PLAIN);
+        if h <= 1 {
+            continue;
+        }
+        let gh = h - 1;
+        let up_h = gh.div_ceil(2);
+        let dn_h = gh - up_h;
+        let rd_src = ScaleSrc(track(st, &sf!(96, "d.{dev}.r")), 1024.0);
+        let wr_src = ScaleSrc(track(st, &sf!(96, "d.{dev}.w")), 1024.0);
+        let n = g.r.w * cols;
+        let top = nice_rate((rd_src.max(n) as f64).max(wr_src.max(n) as f64));
+        g.graph_at(s, 0, 1, g.r.w, up_h, &rd_src, graph::Opts { top, dir: graph::Dir::Up, grad: th.available, ..graph::Opts::default() });
+        if dn_h > 0 {
+            g.graph_at(s, 0, 1 + up_h, g.r.w, dn_h, &wr_src, graph::Opts { top, dir: graph::Dir::Down, grad: th.used, ..graph::Opts::default() });
+        }
+        if g.r.w > 8 {
+            g.text(s, 0, 1, &human(top, "/s"), gtext());
+        }
+    }
+}
+
+pub(super) fn net_box(st: &State, s: &mut Screen, r: Rect, hits: &mut Hits) {
+    let d = &st.dir;
+    let th = t();
+    let col = th.net_box;
+    let in_ = box_(s, r, col, BOX_NET, "net");
+    if in_.r.w < 10 || in_.r.h < 2 {
+        return;
+    }
+    // pinned interface (`i` key / `[btop] net_iface`), or summed physical interfaces
+    let pinned = st.net_iface.as_deref().filter(|ifn| d.has(&sf!(96, "n.{ifn}.rx")));
+    let mut best = pinned.unwrap_or("");
+    let mut best_tot = -1.0;
+    let (mut rx_tot, mut tx_tot) = (None::<f64>, None::<f64>);
+    if let Some(ifn) = pinned {
+        rx_tot = d.get(&sf!(96, "n.{ifn}.rxtot"));
+        tx_tot = d.get(&sf!(96, "n.{ifn}.txtot"));
+    } else {
+        for name in &d.names {
+            let Some(ifn) = name.strip_prefix("n.").and_then(|x| x.strip_suffix(".rxtot")) else { continue };
+            if !matches!(st.iface_kind(ifn), "ether" | "wifi") {
+                continue;
+            }
+            let rt = d.get(name).unwrap_or(0.0);
+            let tt = d.get(&sf!(96, "n.{ifn}.txtot")).unwrap_or(0.0);
+            rx_tot = Some(rx_tot.unwrap_or(0.0) + rt);
+            tx_tot = Some(tx_tot.unwrap_or(0.0) + tt);
+            if rt + tt > best_tot {
+                best_tot = rt + tt;
+                best = ifn;
+            }
+        }
+    }
+    // title: "┐192.168.1.5┌" after the name; right: "┐sync┌┐en0┌"
+    {
+        let mut x = 2 + tag_width(&[("⁴", PLAIN), ("net", PLAIN)]);
+        let ip = if best.is_empty() || crate::tui::privacy() > 0 { "" } else { st.info.get2("addr.", best).unwrap_or("") };
+        x += tag(s, r, x, 0, col, &[(ip, title_st())], false);
+        let mut end = r.w - 1;
+        if crate::tui::privacy() < 2 && !best.is_empty() {
+            let if_st = if pinned.is_some() { hi_st() } else { title_st() };
+            let tw = tag_r(s, r, end, 0, col, &[(best, if_st)], false);
+            if tw > 0 {
+                hits.add(r.x + end - tw, r.y, tw, 1, Act::Key(b'i'));
+                end = end.saturating_sub(tw);
+            }
+        }
+        let sync_st = if st.net_sync { title_st() } else { inactive() };
+        if end > x + 8 {
+            let tw = tag_r(s, r, end, 0, col, &[("s", hi_st()), ("ync", sync_st)], false);
+            if tw > 0 {
+                hits.add(r.x + end - tw, r.y, tw, 1, Act::Key(b's'));
+            }
+        }
+    }
+    {
+        let mut ts_w = 0;
+        if let Some((ts_rx, ts_tx)) = st.vpn_rates()
+            && !bare()
+        {
+            let tl = sf!(80, "{} ▼{} ▲{}", crate::tui::vpn_label(), rate_str(ts_rx), rate_str(ts_tx));
+            ts_w = tag_r(s, r, r.w - 1, r.h - 1, col, &[(&tl, gtext())], true);
+        }
+        // Wi-Fi PHY on the bottom border when the shown interface is Wi-Fi:
+        // "-54dBm snr 38 · 866Mb/s", the signal coloured by quality
+        if !bare()
+            && st.iface_kind(best) == "wifi"
+            && let Some(rssi) = d.get("wifi.rssi")
+        {
+            let sig = sf!(24, "{rssi:.0}dBm");
+            let sig_st = if rssi >= -60.0 {
+                st_(t().cpu.s)
+            } else if rssi >= -70.0 {
+                st_(t().cpu.m)
+            } else {
+                warn_st()
+            };
+            let mut rest = crate::tui::SBuf::<48>::new();
+            if let Some(n) = d.get("wifi.noise") {
+                let _ = write!(rest, " snr {:.0}", rssi - n);
+            }
+            if let Some(rate) = d.get("wifi.rate").filter(|&x| x > 0.0) {
+                let _ = write!(rest, " · {:.0}Mb/s", rate);
+            }
+            let parts = [(&*sig, sig_st), (&*rest, gtext())];
+            let full_w = tag_width(&parts);
+            if 2 + full_w + ts_w + 1 < r.w {
+                tag(s, r, 2, r.h - 1, col, &parts, true);
+            } else if 2 + tag_width(&parts[..1]) + ts_w + 1 < r.w {
+                tag(s, r, 2, r.h - 1, col, &parts[..1], true);
+            }
+        }
+    }
+    let der = st.derive(&|n| d.get(n));
+    let zoomed = st.zoomed();
+    let z = &st.z;
+    let rx_all = pick(st, &st.h_rx, &z.rx[..z.n]);
+    let tx_all = pick(st, &st.h_tx, &z.tx[..z.n]);
+    let rx_one = pinned.map(|ifn| ScaleSrc(track(st, &sf!(96, "n.{ifn}.rx")), 1024.0));
+    let tx_one = pinned.map(|ifn| ScaleSrc(track(st, &sf!(96, "n.{ifn}.tx")), 1024.0));
+    let rx_src: &dyn Src = match &rx_one {
+        Some(o) => o,
+        None => &rx_all,
+    };
+    let tx_src: &dyn Src = match &tx_one {
+        Some(o) => o,
+        None => &tx_all,
+    };
+    // rates box on the right when there is room, else two lines below
+    let ib_w = 27;
+    let side = in_.r.w >= ib_w + 20 && in_.r.h >= 6;
+    let info_rows = if side { 0 } else { in_.r.h.saturating_sub(2).min(2) };
+    let gw = if side { in_.r.w - ib_w } else { in_.r.w };
+    let gh_total = in_.r.h - info_rows;
+    let up_h = gh_total.div_ceil(2);
+    let dn_h = gh_total - up_h;
+    let n = gw * btheme::opts().graph_symbol.cols();
+    let rx_max = rx_src.max(n) as f64;
+    let tx_max = tx_src.max(n) as f64;
+    let bo = btheme::opts();
+    let mut rtop = if !bo.net_auto && bo.net_download_mbit > 0 { bo.net_download_mbit as f64 * 125_000.0 } else { nice_rate(rx_max) };
+    let mut ttop = if !bo.net_auto && bo.net_upload_mbit > 0 { bo.net_upload_mbit as f64 * 125_000.0 } else { nice_rate(tx_max) };
+    if st.net_sync {
+        rtop = rtop.max(ttop);
+        ttop = rtop;
+    }
+    in_.graph_at(s, 0, 0, gw, up_h, rx_src, graph::Opts { top: rtop, dir: graph::Dir::Up, grad: th.download, ..graph::Opts::default() });
+    in_.graph_at(s, 0, up_h, gw, dn_h, tx_src, graph::Opts { top: ttop, dir: graph::Dir::Down, grad: th.upload, ..graph::Opts::default() });
+    // scale labels: top-left and bottom-left
+    if gw > 8 {
+        in_.text(s, 0, 0, &human(rtop, ""), gtext());
+        if dn_h > 0 {
+            in_.text(s, 0, gh_total - 1, &human(ttop, ""), gtext());
+        }
+    }
+    let rx = pinned.map_or_else(|| der.rx.unwrap_or(0.0), |ifn| d.get(&sf!(96, "n.{ifn}.rx")).unwrap_or(0.0) * 1024.0);
+    let tx = pinned.map_or_else(|| der.tx.unwrap_or(0.0), |ifn| d.get(&sf!(96, "n.{ifn}.tx")).unwrap_or(0.0) * 1024.0);
+    if side {
+        // "▼ 5.97 KiB/s (0.05 Mbps)" / "▼ Top: …" / "▼ Total: …", then ▲
+        let per = if in_.r.h >= 10 {
+            3
+        } else if in_.r.h >= 8 {
+            2
+        } else {
+            1
+        };
+        let gap = usize::from(in_.r.h >= 2 * per + 3);
+        let bh = 2 * per + gap + 2;
+        let br = Rect { x: in_.r.x + gw, y: in_.r.y + in_.r.h.saturating_sub(bh) / 2, w: ib_w, h: bh.min(in_.r.h) };
+        frame(s, br, th.div_line);
+        tag(s, br, 2, 0, th.div_line, &[("download", title_st())], false);
+        tag(s, br, 2, br.h - 1, th.div_line, &[("upload", title_st())], true);
+        let g = Reg { r: br }.sub(1, 1, br.w - 2, br.h.saturating_sub(2));
+        net_info(s, g, 0, per, "▼", th.download.e, rx, rx_max, rx_tot, zoomed);
+        net_info(s, g, per + gap, per, "▲", th.upload.e, tx, tx_max, tx_tot, zoomed);
+    } else if info_rows > 0 {
+        let y0 = gh_total;
+        in_.text(s, 0, y0, &sf!(96, "▼ {}  ▲ {}", rate_str(rx), rate_str(tx)), PLAIN);
+        if info_rows > 1 {
+            let t2 = match rx_tot {
+                Some(rt) => sf!(96, "Total ▼ {} ▲ {}", mib(rt), mib(tx_tot.unwrap_or(0.0))),
+                None => sf!(96, "Top ▼ {} ▲ {}", rate_str(rx_max), rate_str(tx_max)),
+            };
+            in_.text(s, 0, y0 + 1, &t2, PLAIN);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn net_info(s: &mut Screen, g: Reg, y: usize, rows: usize, arrow: &str, col: Ink, now: f64, top: f64, total: Option<f64>, zoomed: bool) {
+    if rows == 0 || y >= g.r.h {
+        return;
+    }
+    g.text(s, 0, y, arrow, st_(col));
+    g.text(s, 2, y, &sf!(64, "{} ({})", rate_str(now), mbps(now)), PLAIN);
+    if rows > 1 && y + 1 < g.r.h {
+        g.text(s, 0, y + 1, arrow, st_(col));
+        g.text(s, 2, y + 1, if zoomed { "Peak:" } else { "Top:" }, PLAIN);
+        g.text_r(s, g.r.w, y + 1, &rate_str(top), PLAIN);
+    }
+    if rows > 2
+        && y + 2 < g.r.h
+        && let Some(tt) = total
+    {
+        g.text(s, 0, y + 2, arrow, st_(col));
+        g.text(s, 2, y + 2, "Total:", PLAIN);
+        g.text_r(s, g.r.w, y + 2, &mib(tt), PLAIN);
+    }
+}
