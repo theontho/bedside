@@ -14,7 +14,6 @@ use super::input::{Act, Hits};
 use super::term::{Ink, Screen, Style};
 use super::{CoreWrap, GpuKind, Hist, Power, Src, State, btheme, cut, fmt_temp, human, sf, sys, ulen, watts_str};
 use std::borrow::Cow;
-use std::cell::Cell;
 use std::fmt::Write as _;
 
 mod cpu;
@@ -98,55 +97,55 @@ pub(crate) fn draw(st: &mut State, s: &mut Screen) {
     let p = plan_with(s.w, s.h, o);
     st.pv.want_procs = false;
     st.pv.want_sensors = false;
-    BARE.with(|b| b.set(s.w < BARE_BELOW && p.kind == Kind::Narrow));
+    let cx = Ctx { bare: s.w < BARE_BELOW && p.kind == Kind::Narrow };
     if p.kind == Kind::Ticker {
         return draw_ticker(st, s);
     }
     if p.kind == Kind::Narrow
         && let Some(tp) = tall_plan(s.w, p.footer_y, o)
     {
-        return draw_paged(st, s, tp, p.footer_y);
+        return draw_paged(st, &cx, s, tp, p.footer_y);
     }
     st.vscroll = 0;
-    draw_boxes(st, s, p);
+    draw_boxes(st, &cx, s, p);
     st.footer(s, p.footer_y, s.w);
 }
 
-fn draw_boxes(st: &mut State, s: &mut Screen, p: Plan) {
+fn draw_boxes(st: &mut State, cx: &Ctx, s: &mut Screen, p: Plan) {
     let mut hits = std::mem::take(&mut st.hits);
     {
         let st: &State = st;
         let pw = st.power(&|n| st.dir.get(n));
         if p.cpu.h > 0 {
-            cpu_box(st, s, p.cpu, p.kind == Kind::Narrow || (p.kind == Kind::Strip && p.cpu.w < 90), p.gpu.h == 0, &mut hits);
+            cpu_box(st, cx, s, p.cpu, p.kind == Kind::Narrow || (p.kind == Kind::Strip && p.cpu.w < 90), p.gpu.h == 0, &mut hits);
         }
         if p.mem.h > 0 {
-            mem_box(st, s, p.mem);
+            mem_box(st, cx, s, p.mem);
         }
         if p.disks.h > 0 {
-            disk_box(st, s, p.disks, &mut hits);
+            disk_box(st, cx, s, p.disks, &mut hits);
         }
         if p.net.h > 0 {
-            net_box(st, s, p.net, &mut hits);
+            net_box(st, cx, s, p.net, &mut hits);
         }
         if p.gpu.h > 0 {
-            gpu_box(st, s, p.gpu);
+            gpu_box(st, cx, s, p.gpu);
         }
         if p.power.h > 0 {
-            power_box(st, s, p.power, &pw);
+            power_box(st, cx, s, p.power, &pw);
         }
     }
     st.hits = hits;
     if p.procs.h > 0 {
-        super::panels::proc_box(st, s, p.procs);
+        super::panels::proc_box(st, cx, s, p.procs);
     }
     if p.sensors.h > 0 {
-        super::panels::sensors_box(st, s, p.sensors);
+        super::panels::sensors_box(st, cx, s, p.sensors);
     }
 }
 
 /// Draw the tall page off screen, then show its rows from st.vscroll.
-fn draw_paged(st: &mut State, s: &mut Screen, tp: Plan, avail: usize) {
+fn draw_paged(st: &mut State, cx: &Ctx, s: &mut Screen, tp: Plan, avail: usize) {
     let w = s.w;
     let total = tp.footer_y;
     let mut v = std::mem::take(&mut st.vscr);
@@ -158,7 +157,7 @@ fn draw_paged(st: &mut State, s: &mut Screen, tp: Plan, avail: usize) {
     v.clipped = 0;
     st.hits.dy = st.vscroll;
     st.hits.clip_h = avail;
-    draw_boxes(st, &mut v, tp);
+    draw_boxes(st, cx, &mut v, tp);
     st.hits.dy = 0;
     st.hits.clip_h = usize::MAX;
     s.clipped += v.clipped;
@@ -173,7 +172,7 @@ fn draw_loading(st: &mut State, s: &mut Screen, msg: &str) {
     // the boxes the host will have (or the screen had), so nothing moves
     // when the data arrives
     let p = plan_with(s.w, s.h, st.loading_layout());
-    BARE.with(|b| b.set(s.w < BARE_BELOW && p.kind == Kind::Narrow));
+    let cx = Ctx { bare: s.w < BARE_BELOW && p.kind == Kind::Narrow };
     if p.kind == Kind::Ticker {
         s.text(0, 0, &st.host_name(), title_st(), s.w);
         if s.h > 1 {
@@ -196,7 +195,7 @@ fn draw_loading(st: &mut State, s: &mut Screen, msg: &str) {
         if r.h == 0 {
             continue;
         }
-        let in_ = box_(s, r, col, num, title);
+        let in_ = box_(&cx, s, r, col, num, title);
         if in_.r.w == 0 || in_.r.h == 0 {
             continue;
         }
@@ -215,8 +214,8 @@ fn batt_eta(d: &super::Dir) -> Option<(super::SBuf<16>, bool)> {
 
 /// Total watts and its source, battery, a braille history, the per-part
 /// bars, the cost line (or the zoom window's kWh and cost) and any note.
-fn power_box(st: &State, s: &mut Screen, r: Rect, pw: &Power) {
-    let in_ = box_(s, r, pwr_box_ink(), BOX_POWER, "power");
+fn power_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, pw: &Power) {
+    let in_ = box_(cx, s, r, pwr_box_ink(), BOX_POWER, "power");
     if in_.r.w < 12 || in_.r.h < 1 {
         return;
     }

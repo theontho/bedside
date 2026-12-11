@@ -994,7 +994,6 @@ pub fn grid_for(w: usize, h: usize, n: usize, scroll: usize) -> Grid {
 /// The whole fleet view: boxes in a grid, then the footer (or `status`).
 /// Clickable things (cards, the footer's keys and "more" counts) go to `hits`.
 pub(crate) fn draw(f: &mut Fleet, s: &mut Screen, status: &str, mut hits: Option<&mut Hits>) {
-    btop::set_bare(false);
     let nv = f.hosts.iter().filter(|h| !h.dup).count();
     let g = grid_for(s.w, s.h, nv, f.scroll);
     f.grid = g;
@@ -1089,7 +1088,7 @@ fn host_box(s: &mut Screen, r: Rect, h: &FHost, i: usize) {
         return;
     }
     let col = box_ink(i);
-    btop::frame(s, r, col);
+    btop::frame(&btop::Ctx::default(), s, r, col);
     let num = SUPERSCRIPT.get(h.idx).copied().unwrap_or("");
     let name = h.label();
     let name = super::cut(&name, r.w.saturating_sub(6));

@@ -82,11 +82,11 @@ pub(super) fn gpu_rows<'a>(st: &'a State<'_>) -> Vec<GpuRow<'a>> {
 
 /// `with_gpu`: the GPU rows, detail lines and the mirrored GPU graph are
 /// drawn here (false when the dedicated GPU box is on).
-pub(super) fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool, with_gpu: bool, hits: &mut Hits) {
+pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: bool, with_gpu: bool, hits: &mut Hits) {
     let d = &st.dir;
     let th = t();
     let col = th.cpu_box;
-    let in_ = box_(s, r, col, BOX_CPU, "cpu");
+    let in_ = box_(cx, s, r, col, BOX_CPU, "cpu");
     if in_.r.w == 0 || in_.r.h == 0 {
         return;
     }
@@ -184,7 +184,7 @@ pub(super) fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool, with_gp
             tag(s, r, cx, 0, col, &[(&clock, title_st())], false);
         }
     }
-    if st.zoomed() && !bare() {
+    if st.zoomed() && !cx.bare {
         let (a, b) = (sys::fmt_local(st.z.start), sys::fmt_local(st.z.end));
         let zl = sf!(80, "{} → {} ({})", a.get(5..).unwrap_or(""), b.get(5..).unwrap_or(""), st.z.tier);
         tag(s, r, 2, r.h - 1, col, &[(&zl, warn_st())], true);
@@ -271,7 +271,7 @@ pub(super) fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool, with_gp
     let graph_w = in_.r.w - panel_w;
     cpu_graph(st, s, in_.sub(0, 0, graph_w, in_.r.h), ng, false);
     let pr = Rect { x: in_.r.x + graph_w, y: in_.r.y + (in_.r.h - panel_h) / 2, w: panel_w, h: panel_h };
-    frame(s, pr, th.div_line);
+    frame(cx, s, pr, th.div_line);
     let pin = Reg { r: pr }.sub(1, 1, pr.w.saturating_sub(2), pr.h.saturating_sub(2));
     {
         let model = st.cpu_model();
@@ -395,8 +395,8 @@ fn dot_parts<'p>(s: &mut Screen, g: Reg, mut x: usize, y: usize, parts: impl Ite
 /// has no data for are left out (a Raspberry Pi V3D has utilization only).
 /// When the box is too short to give every GPU a graph, each GPU gets its
 /// one-line row instead.
-pub(super) fn gpu_box(st: &State, s: &mut Screen, r: Rect) {
-    let in_ = box_(s, r, t().cpu_box, BOX_GPU, "gpu");
+pub(super) fn gpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect) {
+    let in_ = box_(cx, s, r, t().cpu_box, BOX_GPU, "gpu");
     if in_.r.w < 8 || in_.r.h < 1 {
         return;
     }

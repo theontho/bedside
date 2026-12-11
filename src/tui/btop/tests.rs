@@ -640,7 +640,7 @@ fn process_box_below_35_columns_the_header_lines_up_with_the_rows() {
     for w in [22, 28, 30, 34, 36, 40, 60] {
         s.resize(w, 12);
         s.clear();
-        super::super::panels::proc_box(&mut st, &mut s, Rect { x: 0, y: 0, w, h: 12 });
+        super::super::panels::proc_box(&mut st, &Ctx::default(), &mut s, Rect { x: 0, y: 0, w, h: 12 });
         let row = |y: usize| -> String { s.back[y * s.w..(y + 1) * s.w].iter().map(|c| if c.ch.is_ascii() { c.ch } else { '?' }).collect() };
         let (head, first) = (row(1), row(2));
         // fake_panels' first row: cpu 99.5, name sshd-session

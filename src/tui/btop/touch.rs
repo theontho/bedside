@@ -13,10 +13,7 @@ pub(crate) fn panel(s: &mut Screen, r: Rect, border: Ink, fill: Style) {
     for y in r.y..r.y + r.h {
         s.repeat(r.x, y, ' ', r.w, fill);
     }
-    let was_bare = bare();
-    set_bare(false);
-    frame(s, r, border);
-    set_bare(was_bare);
+    frame(&Ctx { bare: false }, s, r, border);
 }
 
 /// Draw one framed big button tile (`r.h >= 3`) with optional highlighted

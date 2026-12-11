@@ -81,10 +81,10 @@ pub(super) fn disks_filter_allows(filter: &str, label: &str) -> bool {
     if exclude { !matched } else { matched }
 }
 
-pub(super) fn disk_box(st: &State, s: &mut Screen, r: Rect, hits: &mut Hits) {
+pub(super) fn disk_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut Hits) {
     let d = &st.dir;
     let col = t().mem_box;
-    let in_ = box_(s, r, col, BOX_DISKS, "disks");
+    let in_ = box_(cx, s, r, col, BOX_DISKS, "disks");
     if in_.r.w < 12 || in_.r.h == 0 {
         return;
     }
@@ -318,11 +318,11 @@ fn disk_io_graphs(st: &State, s: &mut Screen, in_: Reg, disks: &[&str]) {
     }
 }
 
-pub(super) fn net_box(st: &State, s: &mut Screen, r: Rect, hits: &mut Hits) {
+pub(super) fn net_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut Hits) {
     let d = &st.dir;
     let th = t();
     let col = th.net_box;
-    let in_ = box_(s, r, col, BOX_NET, "net");
+    let in_ = box_(cx, s, r, col, BOX_NET, "net");
     if in_.r.w < 10 || in_.r.h < 2 {
         return;
     }
@@ -375,14 +375,14 @@ pub(super) fn net_box(st: &State, s: &mut Screen, r: Rect, hits: &mut Hits) {
     {
         let mut ts_w = 0;
         if let Some((ts_rx, ts_tx)) = st.vpn_rates()
-            && !bare()
+            && !cx.bare
         {
             let tl = sf!(80, "{} ▼{} ▲{}", crate::tui::vpn_label(), rate_str(ts_rx), rate_str(ts_tx));
             ts_w = tag_r(s, r, r.w - 1, r.h - 1, col, &[(&tl, gtext())], true);
         }
         // Wi-Fi PHY on the bottom border when the shown interface is Wi-Fi:
         // "-54dBm snr 38 · 866Mb/s", the signal coloured by quality
-        if !bare()
+        if !cx.bare
             && st.iface_kind(best) == "wifi"
             && let Some(rssi) = d.get("wifi.rssi")
         {
@@ -466,7 +466,7 @@ pub(super) fn net_box(st: &State, s: &mut Screen, r: Rect, hits: &mut Hits) {
         let gap = usize::from(in_.r.h >= 2 * per + 3);
         let bh = 2 * per + gap + 2;
         let br = Rect { x: in_.r.x + gw, y: in_.r.y + in_.r.h.saturating_sub(bh) / 2, w: ib_w, h: bh.min(in_.r.h) };
-        frame(s, br, th.div_line);
+        frame(cx, s, br, th.div_line);
         tag(s, br, 2, 0, th.div_line, &[("download", title_st())], false);
         tag(s, br, 2, br.h - 1, th.div_line, &[("upload", title_st())], true);
         let g = Reg { r: br }.sub(1, 1, br.w - 2, br.h.saturating_sub(2));
