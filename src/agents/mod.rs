@@ -179,9 +179,10 @@ pub struct DayRow {
 impl DayRow {
     fn add(&mut self, o: &DayRow) {
         self.u.add(&o.u);
-        self.reqs += o.reqs;
-        self.sessions += o.sessions;
-        self.active_min += o.active_min;
+        // saturating, like `Usage::add`: sums of log data must not abort
+        self.reqs = self.reqs.saturating_add(o.reqs);
+        self.sessions = self.sessions.saturating_add(o.sessions);
+        self.active_min = self.active_min.saturating_add(o.active_min);
     }
 }
 
@@ -815,9 +816,9 @@ impl Tracker {
             f.last_min = ts / 60;
             let row = self.days.entry((day, kind, ev.model, repo.clone())).or_default();
             row.u.add(&ev.usage);
-            row.reqs += 1;
-            row.sessions += new_session as u64;
-            row.active_min += new_min as u64;
+            row.reqs = row.reqs.saturating_add(1);
+            row.sessions = row.sessions.saturating_add(new_session as u64);
+            row.active_min = row.active_min.saturating_add(new_min as u64);
         }
         for l in found.limits {
             match self.limits.iter_mut().find(|(k, x)| *k == kind && x.name == l.name) {
@@ -1107,10 +1108,11 @@ impl Tracker {
             if f.ctx.first_ts > 0 && (e.start == 0 || f.ctx.first_ts < e.start) {
                 e.start = f.ctx.first_ts;
             }
-            e.tok_min += f.recent.iter().filter(|(ts, _)| *ts > now - 60).map(|(_, v)| parse::counted(v, skip)).sum::<u64>();
+            e.tok_min = f.recent.iter().filter(|(ts, _)| *ts > now - 60).fold(e.tok_min, |a, (_, v)| a.saturating_add(parse::counted(v, skip)));
             for (m, v) in &f.spark {
                 if *m >= m0 && *m < m0 + 60 {
-                    e.spark[(m - m0) as usize] += parse::counted(v, skip);
+                    let x = &mut e.spark[(m - m0) as usize];
+                    *x = x.saturating_add(parse::counted(v, skip));
                 }
             }
             if !f.ctx.sub && f.mtime >= e.main_mtime {

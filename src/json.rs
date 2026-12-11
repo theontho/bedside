@@ -192,10 +192,19 @@ impl P<'_> {
                         b'u' => {
                             let mut cp = self.hex4()?;
                             if (0xD800..0xDC00).contains(&cp) && self.s[self.i..].starts_with(b"\\u") {
+                                // a pair only with a low surrogate; else the
+                                // high one is lone (U+FFFD) and the next
+                                // escape stands on its own
+                                let at = self.i;
                                 self.i += 2;
                                 let lo = self.hex4()?;
-                                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo.wrapping_sub(0xDC00) & 0x3ff);
+                                if (0xDC00..0xE000).contains(&lo) {
+                                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                } else {
+                                    self.i = at;
+                                }
                             }
+                            // a lone surrogate is not a char: U+FFFD
                             char::from_u32(cp).unwrap_or('\u{fffd}')
                         }
                         _ => return self.err(),
@@ -259,5 +268,17 @@ mod tests {
         assert_eq!(parse(r#""\tab\u00e9cd\\ef\ud83d\ude00""#), Ok(Value::Str("\tab\u{e9}cd\\ef\u{1f600}".into())));
         assert_eq!(parse(r#""abc"#), Err(ParseError(4)));
         assert_eq!(parse(r#""ab\"#), Err(ParseError(4)));
+    }
+
+    /// Regression (#56): a high surrogate followed by an escape that is not
+    /// a low surrogate was merged with it into one wrong char.
+    #[test]
+    fn lone_surrogates_become_replacement_chars() {
+        let s = |t: &str| parse(t).unwrap().as_str().unwrap().to_string();
+        assert_eq!(s(r#""\ud83d\u0041""#), "\u{fffd}A");
+        assert_eq!(s(r#""\ud83d\ud83d\ude00""#), "\u{fffd}\u{1f600}");
+        assert_eq!(s(r#""\ud83d\n""#), "\u{fffd}\n");
+        assert_eq!(s(r#""\ude00x\ud83d""#), "\u{fffd}x\u{fffd}");
+        assert!(parse(r#""\ud83d\uZZZZ""#).is_err());
     }
 }
