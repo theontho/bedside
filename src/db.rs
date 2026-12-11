@@ -51,6 +51,8 @@ pub struct Db {
     /// before writing again
     wal_torn: bool,
     wal_failing: bool,
+    /// Sealed chunks and series that earlier queries read (`query`)
+    pub cache: store::ChunkCache,
     /// Steps that fail as on a full disk (see `fault`)
     #[cfg(test)]
     faults: Vec<&'static str>,
@@ -111,6 +113,7 @@ impl Db {
             retry_every_ns: 60_000_000_000,
             wal_torn: false,
             wal_failing: false,
+            cache: store::ChunkCache::new(store::CACHE_BYTES),
             #[cfg(test)]
             faults: Vec::new(),
         }
@@ -590,6 +593,17 @@ impl Db {
     /// written too: running them again is harmless, since an hour only
     /// overwrites its own buckets.
     fn store(&mut self, start: i64, chunk: &[u8]) -> io::Result<()> {
+        let r = self.store_files(start, chunk);
+        // what it wrote or moved aside, even when a later step failed
+        let mut paths = vec![self.root.join("raw").join(store::chunk_name(start))];
+        for t in self.tiers.rollups() {
+            paths.push(store::tier_dir(&self.root, t.name).join(store::chunk_name(t.chunk_start(start))));
+        }
+        self.cache.changed(&self.root, &paths);
+        r
+    }
+
+    fn store_files(&mut self, start: i64, chunk: &[u8]) -> io::Result<()> {
         self.retention(sys::now());
         let Ok(mut series) = store::decode_raw(chunk, start, self.interval, self.slots) else {
             // cannot happen (encode_open wrote it); do not block the queue
@@ -631,13 +645,18 @@ impl Db {
 
     /// Time retention per tier, then the size budgets (which also cover
     /// jobs/). Returns what the budgets deleted.
-    pub fn retention(&self, now: i64) -> crate::budget::Trimmed {
+    pub fn retention(&mut self, now: i64) -> crate::budget::Trimmed {
+        let mut removed = 0;
         for t in self.tiers.all() {
-            store::apply_retention(&self.root, &t, now);
+            removed += store::apply_retention(&self.root, &t, now);
         }
         let t = crate::budget::enforce(&self.root, &self.tiers, self.jobs_retention, &self.budgets, now);
         if t.count() > 0 && !self.quiet {
             elog!("storage budget: {}", t.describe());
+        }
+        // deleted files are no longer listed, so nothing to forget
+        if removed + t.files[..3].iter().sum::<usize>() > 0 {
+            self.cache.changed(&self.root, &[]);
         }
         t
     }
@@ -650,10 +669,13 @@ impl Db {
     // ------------------------------------------------------------ queries
 
     /// Range query across files of the chosen tier plus the open chunk.
-    pub fn query(&self, reg: &Registry, names: &[&str], start: i64, end: i64, step: u32) -> QueryResult {
+    pub fn query(&mut self, reg: &Registry, names: &[&str], start: i64, end: i64, step: u32) -> QueryResult {
         let tier = store::pick_tier(&self.tiers, start, step, sys::now());
         let mut res = QueryResult::new(names, start, end, step, tier.name);
-        store::query_files(&self.root, &tier, &mut res);
+        if res.nb > 0 && !res.series.is_empty() {
+            self.cache.begin(&self.root);
+            store::FileQuerySession::new(&self.root, tier, names).fill_cached(&mut res, &mut self.cache);
+        }
         // neither the raw nor the rollup files hold the open hour
         self.add_open_to_result(reg, &mut res);
         res
@@ -696,6 +718,53 @@ mod tests {
         let mut db = Db::new(root, Tiers::default()).unwrap();
         db.quiet = true;
         (db, Registry::new())
+    }
+
+    /// The daemon's queries answer from its chunk cache as from the files,
+    /// across its own seals, which forget only the chunks they rewrote and
+    /// count each seal in the generation.
+    #[test]
+    fn cached_queries_follow_seals() {
+        let root = TmpDir::new("dbcache");
+        let root = &root.0;
+        let (mut db, mut reg) = fresh_db(root);
+        reg.add("cpu", 1);
+        let hour = recent_hour();
+        let uncached = |db: &Db, reg: &Registry, step: u32| {
+            let tier = store::pick_tier(&db.tiers, hour, step, sys::now());
+            let mut res = QueryResult::new(&["cpu", "x"], hour, hour + 4 * 3600, step, tier.name);
+            store::query_files(root, &tier, &mut res);
+            db.add_open_to_result(reg, &mut res);
+            res
+        };
+        let gen_len = || store::generation(root).map_or(0, |g| g.0);
+        for h in 0..3 {
+            for t in (hour + h * 3600..hour + (h + 1) * 3600).step_by(7) {
+                db.append(&mut reg, t, &[t % 1000]).unwrap();
+            }
+            let g = gen_len();
+            // the first sample of the next hour seals this one
+            db.append(&mut reg, hour + (h + 1) * 3600, &[1]).unwrap();
+            assert!(gen_len() > g, "a seal counts in the generation");
+            let held = db.cache.bytes();
+            let (hits, misses) = (db.cache.hits, db.cache.misses);
+            for step in [1, 60, 900] {
+                for _ in 0..2 {
+                    let got = db.query(&reg, &["cpu", "x"], hour, hour + 4 * 3600, step);
+                    let want = uncached(&db, &reg, step);
+                    for (a, b) in got.series.iter().zip(&want.series) {
+                        for (x, y) in a.aggs.iter().zip(&b.aggs) {
+                            assert_eq!((x.n, x.min, x.max, x.sum.to_bits()), (y.n, y.min, y.max, y.sum.to_bits()));
+                        }
+                    }
+                }
+            }
+            if h > 0 {
+                // the raw hours sealed before stay cached
+                assert!(held > 0 && db.cache.hits >= hits + h as u64, "hits {} -> {}", hits, db.cache.hits);
+                assert!(db.cache.misses > misses, "the rewritten rollups are read again");
+            }
+        }
     }
 
     #[test]
