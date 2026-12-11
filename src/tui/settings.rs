@@ -82,7 +82,6 @@ impl<'c> State<'c> {
         self.net_sync = o.net_sync;
         self.disk_io_mode = o.io_mode;
         self.net_iface = Some(self.look.text().net_iface.clone()).filter(|i| !i.is_empty());
-        self.layout.valid = false;
     }
 
     /// `C`: process CPU% of one core (can exceed 100) or of the whole machine.

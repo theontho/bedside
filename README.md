@@ -1,6 +1,6 @@
 # <img src="docs/bedside.svg" width="48" height="48" alt="" align="top"> bedside
 
-![bedside in ten pane sizes at once: btop style, classic style and fleet views, from a full window down to a phone-width column, a narrow sidebar and a bottom strip](docs/screenshot.png)
+![bedside in ten pane sizes at once: btop style, classic style (since removed) and fleet views, from a full window down to a phone-width column, a narrow sidebar and a bottom strip](docs/screenshot.png)
 
 A small native system monitor for Linux, macOS and Windows, written in Rust.
 Its only dependency is `libc`. It has three parts:
@@ -10,8 +10,8 @@ Its only dependency is `libc`. It has three parts:
   data for 30 days, 1-minute rollups for 2 years and 15-minute rollups for 10
   years, and serves a read-only API.
 - **`bedside`** is a terminal UI. It reads from the local daemon or a remote
-  one, and falls back to sampling by itself. It has a btop-style and a
-  classic view, a fleet view, process and sensors boxes, history zoom
+  one, and falls back to sampling by itself. It has a btop-style view, a
+  fleet view, process and sensors boxes, history zoom
   (live/1h/1d/1w/1mo) with scrollback, a per-job view, and a power and cost
   line.
 - **`bedside show | tail | summary | jobs | agents | export | status | fsck`**
@@ -360,7 +360,7 @@ this. For tests, use `--data DIR --socket PATH`.
 
 ```
 bedside [--host NAME|ADDR]                    TUI (local daemon by default)
-       [--style btop|classic] [--fleet] [--privacy 1|2] [--no-mouse]
+       [--style btop] [--fleet] [--privacy 1|2] [--no-mouse]
        [--dump WxH | --dump-ansi WxH] [--zoom N] [--jobs | --agents]
        [--keys STR] [--scroll N]             one frame as text (with colours), then exit
 bedside --version
@@ -461,7 +461,6 @@ TUI keys:
 | `-` / `Z` | zoom out (live → 1h → 1d → 1w → 1mo) |
 | `←` / `→`, or `h` / `l` | scroll back and forth |
 | `L` / `g` | back to live |
-| `b` | switch between the btop-style and the classic view |
 | `s` | one scale for download and upload (btop view) |
 | `j` | jobs view (in it, `d` switches between each job of the last 24 h and totals by label over 7 or 30 days or the last `D` days, typed in (`job_days` in `[btop]`): jobs, wall time, core-hours used/reserved, p95 cores, peak memory, GPU hours and VRAM peak, energy and cost; in the fleet view: every host's jobs, tagged with their host) |
 | `a` | agents view: sessions with input, cached input, output and total tokens (in it, `t` `c` `m` `n` sort by tokens/min, CPU, memory, most recent; `d` shows the totals of today, yesterday, the last 7 or 30 days, or the last `D` days (typed in, 1-3650; `agent_days` in `[btop]`, saved); `i` picks the token kinds tokens/min and the graphs count: all, input+output, output, ... (`agent_rate` in `[btop]`, saved); a session's subagents show as `+5`, or `+2/5` while 2 of them work; in the fleet view: every host's sessions with a host column, the totals summed) |
@@ -514,9 +513,9 @@ The screenshot is `bedside --privacy 2` in the Rex iPhone app.
 ### btop-style view
 
 The default view is modelled on [btop](https://github.com/aristocratos/btop).
-It keeps bedside' own panels and adds a process box and a sensors box. `b` switches to the
-classic layout; so do `--style classic` and `style = "classic"` in the
-config.
+It keeps bedside' own panels and adds a process box and a sensors box. It is
+the only view: the classic view was removed, and `--style classic` or
+`style = "classic"` in the config show this one with a one-line warning.
 
 - **cpu:** a braille graph of total CPU. On hosts with any GPU (discrete,
   Apple, or an APU's Radeon), the GPU total is mirrored below it; on other
@@ -545,7 +544,9 @@ config.
   filesystem, plus swap and disks without a filesystem.
 - **net:** download above the centre line and upload below it, with a rates
   box.
-- **power:** as in the classic view.
+- **power:** total watts and what they cover, the battery, a power graph,
+  each part against its limit or its share of the total, and the energy
+  cost line.
 - **proc:** the top processes with pid, program and command line, user,
   CPU %, memory, disk and network rates and watts (measured on macOS, an
   estimate from CPU share of package power on Linux). Narrow boxes drop
@@ -686,7 +687,7 @@ price_per_kwh = 0.55          # enables cost figures
 currency = "$"
 baseline_watts = 30           # unmeasured parts, for the wall estimate
 psu_efficiency = 0.9
-style = "btop"                # TUI look: "btop" (default) or "classic"
+style = "btop"                # TUI look: "btop" ("classic" was removed: warns, shows btop)
 mouse = true                  # TUI clicks, wheel and swipes (false: the terminal keeps its selection)
 mem_graphs = "merged"         # btop memory box: "merged" or "split"
 # [btop] and [theme] sections hold btop-view options and palette colours
@@ -879,6 +880,11 @@ Measured on the machines it was developed on (details in
 
 ## Other implementations
 
+The shootout is moving to its own repository,
+[bedside-testlangs](https://github.com/theontho/bedside-testlangs), which
+has the full history; `testlangs/` will be removed from this one once the
+last pending port has moved over. New work on the ports goes there.
+
 [testlangs/](testlangs/README.md) holds the ten other implementations from
 the shootout: Zig (the former reference) and ports to C, C++, Odin, Go,
 Nim, Swift, Objective-C, Python and TypeScript. They are frozen: no new
@@ -905,16 +911,16 @@ in any terminal: `python3 tools/wall-mon.py`.
 
 `tools/showcase.sh` shows how one TUI adapts to its pane: a Rex tab
 "bedside showcase" with ten panes of deliberately different sizes and
-views, each labelled with what it shows: a large btop style view, a
-classic style view, the fleet view, a small btop style and a small classic
-style pane, a tiny pane (unboxed CPU/RAM/GPU lines), a four-row fleet, a
+views, each labelled with what it shows: a large btop style view, a wide
+btop style view, the fleet view, a small btop style pane and a narrow
+fleet, a tiny pane (unboxed CPU/RAM/GPU lines), a four-row fleet, a
 phone-shaped portrait pane, a narrow sidebar and a short strip across
 the bottom. Every pane runs with `--privacy 2`, so the tab can be
 screenshotted as is. `BEDSIDE=vitals-zig tools/showcase.sh` shows another
 implementation; `tools/showcase.sh HOST` opens it in a Rex session on HOST.
 `tools/showcase.sh --phone [HOST]` opens a Rex session "bedside phone" for
-the Rex phone app (or any client) instead: tabs `bedside`, `fleet` and
-`classic`, one full-screen pane each, sized by whichever client shows them.
+the Rex phone app (or any client) instead: tabs `bedside` and `fleet`, one
+full-screen pane each, sized by whichever client shows them.
 
 ## History
 
