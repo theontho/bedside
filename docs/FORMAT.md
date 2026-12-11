@@ -452,6 +452,21 @@ state file (every log an `F` line) is read as it is, and its quiet logs
 move at the first save. A version from before `agents/cold` does not read
 it: going back to one reads those logs again from their start.
 
+**Format version.** The number on the first line of `agents/state`,
+`agents/cold`, `agents/days` and `agents/seen` is the format version,
+`1` so far (every version up to now wrote `bedside-agents 1`, so existing
+files are version 1 and load as they are). It goes up only with a change
+an older build would misread, for instance counting some tokens twice
+as a build from before `agents/cold` does; new line kinds an older build
+can skip, and new fields at the end of a line, keep it. A build that
+finds a higher version in any of the four files reads none of them and
+never writes them: it logs why once (`bedside: agents: ... is format N,
+newer than this build's 1 ...`), counts from scratch in memory, and its
+`g` answer carries `"unsaved"` with that reason. `bedside agents-backfill`
+refuses to run on them. Going back to an older build after a format
+change is safe: it saves nothing, and the newer build, once back, reads
+the logs on from its own offsets.
+
 Unknown or malformed lines are skipped. `D` rows older than
 `[retention] agents` (default 365 days) are dropped. The file holds paths of
 session logs and repositories; it lives in the data directory like
