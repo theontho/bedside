@@ -562,7 +562,7 @@ impl Tracker {
             if let Ok(m) = std::fs::metadata(&p) {
                 use crate::sys::MetadataExt;
                 if m.mtime() < now - self.o.retention
-                    && let Ok((dev, ino)) = crate::sys::file_id(&p)
+                    && let Ok((dev, ino)) = tail::id_of(&m, &p)
                 {
                     t.dev = dev;
                     t.ino = ino;
