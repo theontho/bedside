@@ -236,8 +236,9 @@ pub(crate) fn watts_str(w: f64) -> SBuf<16> {
     if w < 10.0 { sf!(16, "{w:.1}W") } else { sf!(16, "{w:.0}W") }
 }
 
+/// Terminal cells `s` takes (wide glyphs two, combining marks none).
 pub(crate) fn ulen(s: &str) -> usize {
-    s.chars().count()
+    term::str_width(s)
 }
 
 // ---------------------------------------------------------------- history
@@ -400,11 +401,13 @@ impl Tracks {
 
     /// Sum zoomed token-rate buckets across `in`/`out`/`cache_r`/`cache_w`
     /// for all kinds (`kind == None`) or one kind (`Some("claude")`).
-    pub(crate) fn tok_zoom(&self, kind: Option<&str>, n: usize) -> Option<Vec<f32>> {
+    /// Into `out` (a buffer reused across rows); false when no series has data.
+    pub(crate) fn tok_zoom(&self, kind: Option<&str>, n: usize, out: &mut Vec<f64>) -> bool {
+        out.clear();
         if n == 0 {
-            return None;
+            return false;
         }
-        let mut out = vec![0.0f32; n];
+        out.resize(n, 0.0);
         let mut any = false;
         // the token kinds the rates count (`i` in the agents view)
         let skip = btheme::opts().rate_skip;
@@ -425,12 +428,12 @@ impl Tracks {
             let src = &self.z[ti];
             for (o, &v) in out.iter_mut().zip(src.iter()) {
                 if !v.is_nan() {
-                    *o += v;
+                    *o += f64::from(v);
                     any = true;
                 }
             }
         }
-        any.then_some(out)
+        any
     }
     /// Add tracks for wanted names new in the directory and refresh cached indices.
     fn sync(&mut self, names: &[String]) {
@@ -1056,6 +1059,10 @@ pub(crate) struct State<'c> {
     /// The current host refused our token (or wants one we do not have):
     /// shown instead of "loading", not retried until `r` or a host switch.
     auth_err: Option<String>,
+    /// How long the history fill-in may take (PREFILL_NS; short in tests).
+    prefill_ns: u64,
+    /// Live samples shown so far (`--dump` waits for two).
+    live_n: u32,
     /// an escape sequence cut at the end of a read, and when a lone ESC
     /// at the end of a read was held back
     key_pend: Vec<u8>,
@@ -1183,6 +1190,8 @@ impl<'c> State<'c> {
             show_fleet: false,
             want_connect: false,
             auth_err: None,
+            prefill_ns: PREFILL_NS,
+            live_n: 0,
             key_pend: Vec::with_capacity(input::KEY_PEND_MAX),
             key_pend_ns: 0,
             bg_known: false,
@@ -1393,7 +1402,7 @@ impl<'c> State<'c> {
                 self.connected(cn, retry);
                 self.start_prefill(since);
                 // without a terminal nothing else runs meanwhile: wait for it
-                let until = sys::mono_ns() + PREFILL_NS;
+                let until = sys::mono_ns() + self.prefill_ns;
                 while self.prefill.is_some() && sys::mono_ns() < until {
                     let Some(cn) = self.conn.as_mut() else { break };
                     match cn.fill(100) {
@@ -1452,6 +1461,7 @@ impl<'c> State<'c> {
         }
         self.have_data = true;
         self.last_t = l.sample.t;
+        self.live_n += 1;
         self.push_hist();
         self.local_panels();
     }
@@ -1655,6 +1665,7 @@ impl<'c> State<'c> {
         if let Ok(t) = self.dir.on_live(p) {
             self.last_t = t;
             self.have_data = true;
+            self.live_n += 1;
             self.cached_at = 0;
             if self.await_live {
                 self.await_live = false;
@@ -2161,8 +2172,13 @@ impl<'c> State<'c> {
                     if len <= input::KEY_PEND_MAX {
                         self.key_pend.clear();
                         self.key_pend.extend_from_slice(&keys[i..i + len]);
+                        break;
                     }
-                    break;
+                    // longer than any sequence or reply a terminal sends:
+                    // a stray ESC [, ESC O or ESC ] (alt+[) before typed
+                    // keys. Drop the introducer, not the keys after it.
+                    i += 2;
+                    continue;
                 }
                 Key::Ignored => {
                     i += len;
@@ -3194,8 +3210,19 @@ pub fn dump_size(spec: &str) -> Option<(usize, usize)> {
 }
 
 /// The first `n` codepoints of `s` (labels cut to a column width).
+/// The longest prefix of `s` that takes at most `n` terminal cells.
 fn cut(s: &str, n: usize) -> &str {
-    sys::ucut(s, n)
+    if s.is_ascii() {
+        return &s[..s.len().min(n)];
+    }
+    let mut w = 0;
+    for (i, c) in s.char_indices() {
+        w += term::char_width(c);
+        if w > n {
+            return &s[..i];
+        }
+    }
+    s
 }
 
 fn right_width(w: usize) -> usize {
@@ -3206,7 +3233,9 @@ impl State<'_> {
     fn draw(&mut self, s: &mut Screen) {
         // `?` over whichever view is shown (not over the touch menu, nor a
         // window too small for any view)
-        if self.draw_view(s) && (self.show_help || self.show_storage) {
+        let full = self.draw_view(s);
+        // the storage page captures keys, so it shows even over "too small"
+        if (full && self.show_help) || (self.show_storage && (full || !self.show_menu)) {
             self.draw_overlays(s);
         }
         if let Some((agents, buf)) = &self.days_prompt
@@ -3329,7 +3358,7 @@ impl State<'_> {
                 }
                 np
             };
-            let key = LayoutKey { w: cols, h: rows, host: me.host_i, np: measure(0, &mut heights), ng: me.gpus().count(), style: 0 };
+            let key = LayoutKey { w: cols, h: rows, host: me.host_i, np: me.panel_count(heights.len()), ng: me.gpus().count(), style: 0 };
             layout.plan(key, rows, if two { 2 } else { 1 }, &mut measure, &mut heights)
         };
         let gh = layout.gh;
@@ -3480,6 +3509,12 @@ impl State<'_> {
             Hint::act(&down, Act::Nav(Nav::PageDown)),
         ];
         input::hint_line(s, y, w, &segs, segs.len() - 2, Some(&mut self.hits));
+    }
+
+    /// How many panels `panel` lays out: cpu, each gpu, power, network and
+    /// disk when there is one (what a dry measure of them all would count).
+    fn panel_count(&self, max: usize) -> usize {
+        (self.gpus().count() + 3 + usize::from(self.has_disk_panel())).min(max)
     }
 
     /// Lay out the k-th panel (cpu, each gpu, power, network, disk); None past the end.
@@ -3695,9 +3730,13 @@ impl State<'_> {
 
     /// Disks: read/write rates and busy % per physical disk, then space per
     /// filesystem. Returns false when the host reports neither.
+    fn has_disk_panel(&self) -> bool {
+        self.dir.names.iter().any(|n| n.starts_with("d.") || n.starts_with("fs."))
+    }
+
     fn disk_panel(&self, p: &mut P) -> bool {
         let d = &self.dir;
-        if !d.names.iter().any(|n| n.starts_with("d.") || n.starts_with("fs.")) {
+        if !self.has_disk_panel() {
             return false;
         }
         p.section("Disk");
@@ -4004,7 +4043,7 @@ impl App<'_> {
             if self.finish_connect() {
                 dirty = true;
             }
-            if self.st.prefill.as_ref().is_some_and(|pf| sys::mono_ns().saturating_sub(pf.at_ns) > PREFILL_NS) {
+            if self.st.prefill.as_ref().is_some_and(|pf| sys::mono_ns().saturating_sub(pf.at_ns) > self.st.prefill_ns) {
                 self.st.end_prefill();
                 dirty = true;
             }
@@ -4119,13 +4158,18 @@ impl App<'_> {
                 }
             }
         } else {
+            let n0 = st.live_n;
             st.connect_host();
-            // gather ~2 samples
+            // gather 2 samples, at most 2.5 s; the jobs and agents views
+            // take the whole time (their answers and totals come later)
             let until = sys::mono_ns() + 2_500_000_000;
-            while sys::mono_ns() < until {
+            let lists = st.show_jobs || st.show_agents;
+            while sys::mono_ns() < until && !(st.live_n - n0 >= 2 && !lists) {
                 if st.local.is_some() {
                     st.local_sample();
-                    std::thread::sleep(std::time::Duration::from_secs(st.interval_s as u64));
+                    if st.live_n - n0 < 2 || lists {
+                        std::thread::sleep(std::time::Duration::from_secs(st.interval_s as u64));
+                    }
                 } else if let Some(cn) = st.conn.as_mut() {
                     if st.show_jobs {
                         st.jobs.maybe_request(cn, st.info.get("job_groups") == Some("1"));
@@ -4133,10 +4177,14 @@ impl App<'_> {
                     if st.show_agents {
                         st.agents.maybe_request(cn);
                     }
-                    let _ = cn.fill(200);
+                    let gone = matches!(cn.fill(200), Ok(false) | Err(ConnError::Io(_)) | Err(ConnError::Corrupt));
                     st.drain_frames();
+                    if gone {
+                        break;
+                    }
                 } else {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    // auth failed or no connection: nothing more comes
+                    break;
                 }
             }
         }
@@ -4211,6 +4259,9 @@ impl App<'_> {
             line.clear();
             let mut cur: Option<Style> = None;
             for c in &self.scr.back[y * w..(y + 1) * w] {
+                if c.ch == term::WIDE_TAIL {
+                    continue;
+                }
                 if ansi && cur != Some(c.st) {
                     Screen::sgr(&mut line, c.st);
                     cur = Some(c.st);
@@ -4412,6 +4463,43 @@ mod tests {
     /// `S` in the `?` overlay opens the storage page: it draws inside the
     /// screen at every size; on the local host a change is written into the
     /// config file (nothing else in it changes); remote hosts are read-only.
+    #[test]
+    fn classic_panel_count_matches_a_dry_measure() {
+        let cfg = Config::default();
+        for case in 0..3 {
+            let mut st = fake_state(&cfg, case == 1);
+            if case == 2 {
+                // no GPU, no disks
+                st.dir.set_all([("cpu", 1), ("n.eno1.rx", 1)].into_iter());
+            }
+            let mut s = Screen::default();
+            s.resize(100, 40);
+            let mut np = 0;
+            while st.panel(np, &mut P { scr: &mut s, x: 0, w: 60, y: 0, dry: true, lines: 0 }, 0).is_some() {
+                np += 1;
+            }
+            assert_eq!(st.panel_count(16), np, "case {case}");
+            assert!(np >= if case == 2 { 3 } else { 5 }, "case {case}: {np}");
+        }
+    }
+
+    #[test]
+    fn storage_page_too_small_says_so_and_still_closes() {
+        let cfg = Config::default();
+        let mut st = fake_state(&cfg, false);
+        let mut s = Screen::default();
+        for (w, h) in [(23, 30), (80, 7), (20, 6), (12, 1)] {
+            st.open_storage();
+            s.resize(w, h);
+            st.draw(&mut s);
+            assert!(screen_has(&s, "storage: too"), "{w}x{h}");
+            assert_eq!(s.clipped, 0, "{w}x{h}");
+            assert!(st.on_keys(b"q") && !st.show_storage);
+            st.draw(&mut s);
+            assert!(!screen_has(&s, "storage: too"), "{w}x{h}");
+        }
+    }
+
     #[test]
     fn storage_page_edits_the_local_config_and_stays_inside() {
         let cfg = Config::default();
@@ -4867,6 +4955,17 @@ mod tests {
         st.key_pend_ns = st.key_pend_ns.saturating_sub(2 * input::ESC_JOIN_NS);
         st.on_keys(b"p");
         assert_eq!(privacy(), (priv0 + 1) % 3);
+        // an unfinished sequence longer than any reply is not waited for:
+        // the keys after its introducer still work, nothing stays pending
+        for intro in [&b"\x1b]"[..], b"\x1b[", b"\x1bO"] {
+            st.show_help = false;
+            let mut k = intro.to_vec();
+            k.extend_from_slice(&[b'x'; input::KEY_PEND_MAX]);
+            k.push(b'?');
+            st.on_keys(&k);
+            assert!(st.show_help && st.key_pend.is_empty(), "{intro:?}");
+        }
+        st.show_help = false;
     }
 
     #[test]

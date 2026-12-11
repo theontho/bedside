@@ -2392,6 +2392,7 @@ mod tests {
     #[test]
     fn incremental_answer_is_small() {
         let tmp = TmpDir::new("jobbytes");
+        let _no_flush = sys::test_no_flush();
         let cfg = Config { data_dir: tmp.0.clone(), ..Default::default() };
         let mut t = Tracker::new(&cfg).unwrap();
         let now = sys::now();

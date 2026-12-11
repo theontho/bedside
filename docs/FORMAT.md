@@ -62,6 +62,7 @@ span reaches `now` are never deleted (`src/budget.rs`).
 <data>/                      default $XDG_STATE_HOME/bedside or ~/.local/state/bedside
   lock                       flock(2) held by the running daemon
   wal                        write-ahead log of the open raw chunk
+  wal.<n>                    WAL of a sealed hour not yet stored (a full disk)
   raw/<start>.vch            sealed raw chunks (start = Unix seconds, decimal)
   1m/<start>.vch             1-minute rollup chunks
   15m/<start>.vch            15-minute rollup chunks
@@ -82,7 +83,10 @@ by a crash is an unfinished write and may be deleted.
 leaves the data in the drive's write cache, and `fsync()` elsewhere. bedside
 syncs at these points: the WAL every `fsync_seconds`, each
 atomically written file and then its directory, and each append to a job
-file (`.vjs`, `.jsonl`).
+file (`.vjs`, `.jsonl`). The WAL is the exception on macOS: it uses
+`fcntl(F_BARRIERFSYNC)`, a write barrier without the full drive cache
+flush, since its replay drops a torn tail anyway; a power loss can cost
+the last seconds of the open hour, as a crash can.
 
 ## Chunk file (`.vch`)
 
@@ -206,10 +210,37 @@ record whose deltas overflow it (wrap, or stop the replay there).
 Records are appended every tick and the file is fsynced every 5 s (so a crash
 loses at most ~5 s). On start, the daemon replays the WAL: it stops at the
 first record that is short or fails its CRC (a torn tail; it is dropped and
-the WAL rewritten). If the WAL's chunk is no longer the current hour, it is
-sealed (written as a raw chunk, rolled up) unless that chunk file already
-exists, in which case the WAL is discarded. When an hour ends the open chunk
-is sealed and the WAL restarts with a new `H` record.
+the WAL rewritten). If the WAL's chunk is not the current hour (it is over,
+or ahead of a clock that was set back), or a raw chunk file for that hour
+exists already, it is sealed. When an hour ends the open chunk is sealed and
+the WAL restarts with a new `H` record. When the clock is set back before
+the open hour, that hour is sealed too and the hour of the new time is opened.
+
+Sealing an hour stores it in this order:
+
+1. Time retention and `[budget]` limits run first, so that a full disk can
+   free the space the seal needs.
+2. If a raw chunk file for the hour exists already (sealed before a crash
+   cut the WAL short, or an hour reopened after the clock was set back), the
+   two are merged: each slot keeps the sealed hour's value and takes the
+   file's only where the sealed hour has none. A file there that does not
+   decode is moved aside (`.vch.bad`).
+3. The `1m` and `15m` rollups are written.
+4. The raw chunk file is written.
+
+Rollups come before the raw chunk, so an existing raw chunk means its
+rollups were written; writing them again (step 3 after a crash) is harmless,
+since an hour only overwrites its own buckets.
+
+If any step fails (a full disk), the hour stays queued in memory and its WAL
+is renamed `wal.<n>` (n counts up), so that a crash does not lose it. The
+daemon keeps collecting the next hour in a fresh `wal` and retries the queue,
+oldest first, about once a minute; a stored hour's `wal.<n>` is deleted. On
+start, each `wal.<n>` is replayed like `wal` and queued in order of n before
+the current WAL. Until stored, a queued hour is missing from query results.
+
+A WAL write that fails part way is cut back to the last complete record
+before the next write, so that a torn record never sits in front of good ones.
 
 ## Job files (`jobs/`)
 
