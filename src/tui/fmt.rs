@@ -168,8 +168,8 @@ pub(super) fn cut(s: &str, n: usize) -> &str {
 
 /// Where compact per-core numbers go ("51 50 │ 72 53 ..."): a space
 /// between numbers, "│ " before core `brk` (the E|P cluster break), and a
-/// new row when the next one does not fit in `w` cells. The classic panel,
-/// the btop CPU box and its height measurement all wrap with this.
+/// new row when the next one does not fit in `w` cells. The btop CPU box
+/// and its height measurement both wrap with this.
 pub(super) struct CoreWrap {
     w: usize,
     brk: Option<usize>,

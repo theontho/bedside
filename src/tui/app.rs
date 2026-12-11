@@ -98,7 +98,7 @@ impl App<'_> {
             }
             // after the history fill-in: its answer is the next result frame
             if self.st.mode != Mode::Live && self.st.prefill.is_none() && (self.st.z_dirty || sys::mono_ns() - self.st.z_last_ns > 30_000_000_000) {
-                self.st.refresh_zoom(graph_width(self.scr.w), self.scr.w);
+                self.st.refresh_zoom(self.scr.w);
             }
             if !self.st.have_data && self.st.conn.is_some() && !self.st.slow_painted && sys::mono_ns().saturating_sub(self.st.connect_ns) > 10_000_000_000 {
                 self.st.slow_painted = true; // "still waiting for data from …"
@@ -335,7 +335,7 @@ impl App<'_> {
             }
         }
         if st.mode != Mode::Live {
-            st.refresh_zoom(graph_width(w), w);
+            st.refresh_zoom(w);
             let t_end = sys::mono_ns() + 3_000_000_000;
             while st.z.n == 0 && sys::mono_ns() < t_end {
                 let Some(cn) = st.conn.as_mut() else { break };
@@ -477,8 +477,9 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
     // from the resolved options: btop.conf's when following it
     st.sync_btop_opts();
     st.privacy = opts.privacy.min(2);
-    if let Some(s) = &opts.style {
-        st.style = if s == "classic" { ViewStyle::Classic } else { ViewStyle::Btop };
+    // the classic style was removed: old configs and scripts get btop
+    if opts.style.as_deref().unwrap_or(&cfg.style) == "classic" {
+        eprintln!("bedside: the classic style was removed; showing the btop style");
     }
     st.hosts.push(Host { name: "local".into(), addr: cfg.socket.clone(), token: String::new() });
     // a hosts entry for this machine (its tailnet address) would be a second

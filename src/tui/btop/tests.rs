@@ -1,4 +1,4 @@
-use super::super::{Dir, Mode, ViewStyle, jobsview};
+use super::super::{Dir, Mode, fleet, jobsview};
 use super::*;
 use crate::config::{Config, Host};
 use crate::proto::{Conn, Stream};
@@ -159,7 +159,6 @@ pub(crate) fn fake_state(cfg: &Config, mac: bool) -> State<'_> {
         let dir = &st.dir;
         st.tracks.push(&|n| dir.get(n));
     }
-    st.style = ViewStyle::Btop;
     st.have_data = true;
     st
 }
@@ -373,11 +372,12 @@ fn process_box_sort_keys_scrolling_only_offered_keys_shown() {
 }
 
 #[test]
-fn classic_and_fleet_views_do_not_ask_for_processes_or_sensors() {
+fn the_fleet_view_does_not_ask_for_processes_or_sensors() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, true);
     fake_panels(&mut st);
-    st.style = ViewStyle::Classic;
+    st.fleet = Some(Box::new(fleet::Fleet::new(&st.hosts)));
+    st.show_fleet = true;
     let mut s = Screen::default();
     s.resize(200, 55);
     st.pv.want_procs = false;
@@ -439,7 +439,7 @@ fn a_first_switch_holds_frames_and_keeps_the_box_layout() {
 #[test]
 fn leaving_the_btop_view_stops_the_process_and_sensor_requests() {
     // regression: want_procs was reset only when the btop view drew,
-    // so after `b` (classic) or `j` (jobs) the TUI kept asking every
+    // so after `j` (jobs) the TUI kept asking every
     // interval; here a loading screen kept the last frame's flags
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
@@ -448,16 +448,6 @@ fn leaving_the_btop_view_stops_the_process_and_sensor_requests() {
     s.resize(200, 55);
     st.draw(&mut s);
     assert!(st.pv.want_procs && st.pv.want_sensors);
-    st.style = ViewStyle::Classic;
-    st.draw(&mut s);
-    assert!(!st.pv.want_procs && !st.pv.want_sensors);
-    // the sort keys do nothing in the classic view
-    let key = st.pv.key;
-    st.on_keys(b"m");
-    assert_eq!(st.pv.key, key);
-    st.style = ViewStyle::Btop;
-    st.draw(&mut s);
-    assert!(st.pv.want_procs);
     st.show_jobs = true;
     st.draw(&mut s);
     assert!(!st.pv.want_procs && !st.pv.want_sensors);
@@ -727,25 +717,22 @@ fn before_data_arrives_every_view_says_loading() {
     let mut s = Screen::default();
     s.resize(120, 40);
     st.have_data = false;
-    for sty in [ViewStyle::Btop, ViewStyle::Classic] {
-        for jobs in [false, true] {
-            for conning in [true, false] {
-                st.style = sty;
-                st.show_jobs = jobs;
-                st.connecting = conning;
-                // waiting for the first frame on an open connection
-                st.conn = if conning { None } else { Some(dummy_conn()) };
-                st.jobs = jobsview::View::default();
-                st.connect_ns = sys::mono_ns();
-                s.clear();
-                s.clipped = 0;
-                st.draw(&mut s);
-                assert_eq!(s.clipped, 0);
-                assert!(screen_has(&s, if conning { "connecting to local" } else { "loading…" }), "{sty:?} jobs={jobs} conning={conning}");
-                assert!(!screen_has(&s, "no agent-coord jobs running"));
-                assert!(!screen_has(&s, "n/a"));
-                st.conn = None;
-            }
+    for jobs in [false, true] {
+        for conning in [true, false] {
+            st.show_jobs = jobs;
+            st.connecting = conning;
+            // waiting for the first frame on an open connection
+            st.conn = if conning { None } else { Some(dummy_conn()) };
+            st.jobs = jobsview::View::default();
+            st.connect_ns = sys::mono_ns();
+            s.clear();
+            s.clipped = 0;
+            st.draw(&mut s);
+            assert_eq!(s.clipped, 0);
+            assert!(screen_has(&s, if conning { "connecting to local" } else { "loading…" }), "jobs={jobs} conning={conning}");
+            assert!(!screen_has(&s, "no agent-coord jobs running"));
+            assert!(!screen_has(&s, "n/a"));
+            st.conn = None;
         }
     }
     // after 10 s without data it says so
@@ -794,43 +781,40 @@ fn host_switch_a_b_a_never_shows_a_under_b() {
     // A's distinctive state: a job and the host name in info
     st.jobs.on_jobs(br#"{"live":[{"label":"train-on-A","lease":"L1"}],"done":[]}"#);
     st.conn = Some(dummy_conn()); // connected, frames pending
-    for sty in [ViewStyle::Btop, ViewStyle::Classic] {
-        for jobs in [false, true] {
-            st.style = sty;
-            st.show_jobs = jobs;
-            // A -> B: B's data is delayed (no frames delivered)
-            st.host_i = 1;
-            assert!(st.switch_state().is_none());
-            s.clear();
-            st.draw(&mut s);
-            assert!(!screen_has(&s, "gpu-box"));
-            assert!(!screen_has(&s, "train-on-A"));
-            assert!(!screen_has(&s, "Ryzen"));
-            assert!(screen_has(&s, "loading…"));
-            assert!(screen_has(&s, "nas"));
-            // B -> A within the TTL: A's own snapshot, marked cached with age
-            st.host_i = 0;
-            assert!(st.switch_state().is_some());
-            s.clear();
-            st.draw(&mut s);
-            assert!(screen_has(&s, "gpu-box"));
-            assert!(screen_has(&s, "cached 0s ago"), "{sty:?} jobs={jobs}");
-            if jobs {
-                assert!(screen_has(&s, "train-on-A"));
-            }
-            // a fresh live frame (and jobs answer) drops the label
-            let mut b = Vec::new();
-            b.extend_from_slice(&sys::now().to_le_bytes());
-            b.extend_from_slice(&(st.dir.vals.len() as u16).to_le_bytes());
-            for &v in &st.dir.vals {
-                b.extend_from_slice(&(v as i32).to_le_bytes());
-            }
-            st.on_live(&b);
-            st.jobs.on_jobs(br#"{"live":[{"label":"train-on-A","lease":"L1"}],"done":[]}"#);
-            s.clear();
-            st.draw(&mut s);
-            assert!(!screen_has(&s, "cached"));
+    for jobs in [false, true] {
+        st.show_jobs = jobs;
+        // A -> B: B's data is delayed (no frames delivered)
+        st.host_i = 1;
+        assert!(st.switch_state().is_none());
+        s.clear();
+        st.draw(&mut s);
+        assert!(!screen_has(&s, "gpu-box"));
+        assert!(!screen_has(&s, "train-on-A"));
+        assert!(!screen_has(&s, "Ryzen"));
+        assert!(screen_has(&s, "loading…"));
+        assert!(screen_has(&s, "nas"));
+        // B -> A within the TTL: A's own snapshot, marked cached with age
+        st.host_i = 0;
+        assert!(st.switch_state().is_some());
+        s.clear();
+        st.draw(&mut s);
+        assert!(screen_has(&s, "gpu-box"));
+        assert!(screen_has(&s, "cached 0s ago"), "jobs={jobs}");
+        if jobs {
+            assert!(screen_has(&s, "train-on-A"));
         }
+        // a fresh live frame (and jobs answer) drops the label
+        let mut b = Vec::new();
+        b.extend_from_slice(&sys::now().to_le_bytes());
+        b.extend_from_slice(&(st.dir.vals.len() as u16).to_le_bytes());
+        for &v in &st.dir.vals {
+            b.extend_from_slice(&(v as i32).to_le_bytes());
+        }
+        st.on_live(&b);
+        st.jobs.on_jobs(br#"{"live":[{"label":"train-on-A","lease":"L1"}],"done":[]}"#);
+        s.clear();
+        st.draw(&mut s);
+        assert!(!screen_has(&s, "cached"));
     }
 }
 
@@ -850,15 +834,12 @@ fn privacy_2_shows_the_tailnet_traffic_as_vpn() {
     st.info.set(format!("{cur}if.tailscale0=tailscale\n").as_bytes());
     let mut s = Screen::default();
     s.resize(200, 55);
-    for sty in [ViewStyle::Btop, ViewStyle::Classic] {
-        st.style = sty;
-        for lvl in 0..3 {
-            st.privacy = lvl;
-            s.clear();
-            st.draw(&mut s);
-            assert_eq!(screen_has(&s, "tailscale"), lvl < 2, "{sty:?} {lvl}");
-            assert_eq!(screen_has(&s, "vpn ▼"), lvl >= 2, "{sty:?} {lvl}");
-        }
+    for lvl in 0..3 {
+        st.privacy = lvl;
+        s.clear();
+        st.draw(&mut s);
+        assert_eq!(screen_has(&s, "tailscale"), lvl < 2, "{lvl}");
+        assert_eq!(screen_has(&s, "vpn ▼"), lvl >= 2, "{lvl}");
     }
 }
 
@@ -867,25 +848,22 @@ fn privacy_modes_hide_names_then_hardware() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
     let mut s = Screen::default();
-    for sty in [ViewStyle::Btop, ViewStyle::Classic] {
-        st.style = sty;
-        for (w, h) in [(200, 55), (120, 40), (60, 40), (160, 12)] {
-            s.resize(w, h);
-            for lvl in 0..3 {
-                st.privacy = lvl;
-                s.clear();
-                st.draw(&mut s);
-                // the names are there to hide in the first place
-                if lvl == 0 && sty == ViewStyle::Btop && w == 200 {
-                    assert!(screen_has(&s, "gpu-box") && screen_has(&s, "Ryzen"));
-                }
-                if lvl >= 1 {
-                    assert!(!screen_has(&s, "gpu-box") && !screen_has(&s, "192.168"), "{sty:?} {w}x{h} {lvl}");
-                }
-                if lvl >= 2 {
-                    for bad in ["Ryzen", "RTX", "models", "nvme"] {
-                        assert!(!screen_has(&s, bad), "{bad} at {sty:?} {w}x{h}");
-                    }
+    for (w, h) in [(200, 55), (120, 40), (60, 40), (160, 12)] {
+        s.resize(w, h);
+        for lvl in 0..3 {
+            st.privacy = lvl;
+            s.clear();
+            st.draw(&mut s);
+            // the names are there to hide in the first place
+            if lvl == 0 && w == 200 {
+                assert!(screen_has(&s, "gpu-box") && screen_has(&s, "Ryzen"));
+            }
+            if lvl >= 1 {
+                assert!(!screen_has(&s, "gpu-box") && !screen_has(&s, "192.168"), "{w}x{h} {lvl}");
+            }
+            if lvl >= 2 {
+                for bad in ["Ryzen", "RTX", "models", "nvme"] {
+                    assert!(!screen_has(&s, bad), "{bad} at {w}x{h}");
                 }
             }
         }
