@@ -716,13 +716,13 @@ fn cpu_shown(v: Option<f64>, cores: f64) -> Option<f64> {
 /// The process box: a header row and one row per process, sorted by the
 /// chosen key; the sort keys the host offers are tags in the top border,
 /// the scroll position in the bottom one.
-pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
+pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) {
     let loading = st.loading_msg();
     st.pv.want_procs = true;
     // the wheel over the box scrolls the list
     st.procs_on_screen = st.hits.add(r.x, r.y, r.w, r.h, Act::Procs);
     let col = btop::t().proc_box;
-    let in_ = btop::box_(s, r, col, btop::BOX_PROCS, "proc");
+    let in_ = btop::box_(cx, s, r, col, btop::BOX_PROCS, "proc");
     let mem_total_bytes = st.dir.get("mem.total").map(|m| m * 1048576.0).filter(|&b| b > 0.0);
     let st_local = st.is_local_host();
     st.pv.refresh_inspect(st_local);
@@ -1065,7 +1065,7 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
         table_in.text(s, 0, 1, if pv.filter.is_empty() { "no readable processes" } else { "no matching processes" }, btop::inactive());
     }
     // bottom border: position, interactive hint / kill prompt, and unreadable count
-    if !btop::bare() && r.h >= 3 {
+    if !cx.bare && r.h >= 3 {
         let total = pv.total();
         let n = view.len();
         let first = (pv.scroll + 1).min(n);
@@ -1447,12 +1447,12 @@ struct GroupSpan<'a> {
 /// board, power, other, voltage, current) flowing down columns. When not
 /// every reading fits, each group shows its hottest (largest) readings and
 /// how many more it has.
-pub(crate) fn sensors_box(st: &mut State, s: &mut Screen, r: Rect) {
+pub(crate) fn sensors_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) {
     let loading = st.loading_msg();
     st.pv.want_sensors = true;
     let pv = &st.pv;
     let col = btop::t().cpu_box;
-    let in_ = btop::box_(s, r, col, btop::BOX_SENSORS, "sensors");
+    let in_ = btop::box_(cx, s, r, col, btop::BOX_SENSORS, "sensors");
     if in_.r.w < 12 || in_.r.h < 1 {
         return;
     }

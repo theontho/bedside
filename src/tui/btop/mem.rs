@@ -62,21 +62,21 @@ const MEM_NAMES_MAC: [&str; 4] = ["app", "wired", "comp", "cache"];
 
 const MEM_NAMES_LINUX: [&str; 4] = ["used", "kernel", "zram", "cache"];
 
-pub(super) fn mem_box(st: &State, s: &mut Screen, r: Rect) {
+pub(super) fn mem_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect) {
     let d = &st.dir;
-    let in_ = box_(s, r, t().mem_box, BOX_MEM, "mem");
+    let in_ = box_(cx, s, r, t().mem_box, BOX_MEM, "mem");
     if in_.r.w < 8 || in_.r.h == 0 {
         return;
     }
     if let Some(pm) = d.get("psi.mem").filter(|&pm| pm >= 1.0) {
-        if bare() {
+        if cx.bare {
             tag_r(s, r, r.w - 1, 0, t().mem_box, &[(&sf!(24, "psi {pm:.0}%"), warn_st())], false);
         } else {
             border_text(s, r, 2, r.h - 1, &sf!(64, " memory pressure {pm:.0}% stalled · io {:.0}% ", d.get("psi.io").unwrap_or(0.0)), warn_st());
         }
     } else if let Some((lbl, warn)) = crate::tui::mem_press_label(d.get("mem.press.pct"), d.get("mem.press")) {
         let pst = if warn { warn_st() } else { gtext() };
-        if bare() {
+        if cx.bare {
             tag_r(s, r, r.w - 1, 0, t().mem_box, &[(&sf!(24, "press {lbl}"), pst)], false);
         } else {
             border_text(s, r, 2, r.h - 1, &sf!(64, " memory pressure {lbl} "), pst);

@@ -192,31 +192,26 @@ impl Reg {
     }
 }
 
-thread_local! {
-    /// Narrow / phone terminals (under 64 columns): boxes keep only their top
-    /// rule with its tags; no sides or bottom, so the content gets the full
-    /// edge-to-edge width and one more row per box.
-    pub(super) static BARE: Cell<bool> = const { Cell::new(false) };
+/// What drawing needs besides the screen and the data, made once per frame
+/// by the view being drawn and passed down to every box.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Ctx {
+    /// Narrow / phone terminals (under 64 columns) in the btop host view:
+    /// boxes keep only their top rule with its tags; no sides or bottom, so
+    /// the content gets the full edge-to-edge width and one more row per box.
+    pub bare: bool,
 }
 
 pub const BARE_BELOW: usize = 64;
 
-pub(crate) fn bare() -> bool {
-    BARE.with(Cell::get)
-}
-
-pub(crate) fn set_bare(b: bool) {
-    BARE.with(|c| c.set(b));
-}
-
 /// Box frame in `col` (rounded corners unless btop.conf says otherwise).
-pub(crate) fn frame(s: &mut Screen, r: Rect, col: Ink) {
+pub(crate) fn frame(cx: &Ctx, s: &mut Screen, r: Rect, col: Ink) {
     let g = Reg { r };
     if r.w < 2 || r.h < 2 {
         return;
     }
     let b = st_(col);
-    if bare() {
+    if cx.bare {
         for x in 0..r.w {
             g.put(s, x, 0, '─', b);
         }
@@ -239,18 +234,18 @@ pub(crate) fn frame(s: &mut Screen, r: Rect, col: Ink) {
 
 /// btop's box: frame plus "─┐¹cpu┌─" (superscript highlighted, title bold);
 /// returns the inner region.
-pub(crate) fn box_(s: &mut Screen, r: Rect, col: Ink, num: usize, title: &str) -> Reg {
+pub(crate) fn box_(cx: &Ctx, s: &mut Screen, r: Rect, col: Ink, num: usize, title: &str) -> Reg {
     let g = Reg { r };
     if r.w < 4 || r.h < 2 {
         return g.sub(0, 0, 0, 0);
     }
-    frame(s, r, col);
+    frame(cx, s, r, col);
     if let Some(&sup) = BOX_SUP.get(num) {
         tag(s, r, 2, 0, col, &[(sup, hi_st()), (title, title_st())], false);
     } else {
         tag(s, r, 2, 0, col, &[(title, title_st())], false);
     }
-    if bare() {
+    if cx.bare {
         return g.sub(0, 1, r.w, r.h - 1);
     }
     g.sub(1, 1, r.w - 2, r.h - 2)
