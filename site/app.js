@@ -140,11 +140,20 @@ function ticks(max) {
 }
 function tickText(t, fmt) { return fmt ? fmt(t) : (t >= 1000 ? int(t) : String(+t.toPrecision(4))); }
 
-function barSVG(rows, { max, title, labelW = 96, width = 380, rowH = 22, tickFmt, valW = 60 } = {}) {
+// px: the column's real width. The chart is then drawn at 1:1 so text keeps
+// its size in a narrow column, and label and value gutters fit their text.
+function barSVG(rows, { max, title, labelW = 96, width = 380, rowH = 22, tickFmt, valW = 60, px } = {}) {
+  if (px) {
+    const longest = (f) => rows.reduce((a, r) => Math.max(a, String(f(r) || "").length), 0);
+    labelW = Math.min(labelW, Math.ceil(longest((r) => r.label) * 6.7) + 10);
+    valW = Math.min(valW, Math.ceil(longest((r) => r.na ? "" : r.text) * 6.3) + 10);
+    width = Math.max(px, labelW + valW + 60);
+  }
   const top = 4, plotX = labelW, plotW = width - labelW - valW;
   const h = top + rows.length * rowH + 20;
   const sx = (v) => plotX + (Math.max(0, v) / max) * plotW;
-  let s = `<svg class="bars" viewBox="0 0 ${width} ${h}" style="max-width:${Math.round(width * 1.2)}px" role="img" aria-label="${esc(title || "")}">`;
+  const size = px ? `width:${width}px;max-width:100%` : `max-width:${Math.round(width * 1.2)}px`;
+  let s = `<svg class="bars" viewBox="0 0 ${width} ${h}" style="${size}" role="img" aria-label="${esc(title || "")}">`;
   for (const t of ticks(max)) {
     if (t > max * 1.0001) continue;
     const x = sx(t);
@@ -209,17 +218,23 @@ function renderPanels(el, panels, opts = {}) {
     if (a[0].na || b[0].na) return (a[0].na ? 1 : 0) - (b[0].na ? 1 : 0) || a[1] - b[1];
     return (higher ? val(b[0]) - val(a[0]) : val(a[0]) - val(b[0])) || a[1] - b[1];
   }).map(([r]) => r);
-  const svgFor = (p, mode) => barSVG(mode === "original" ? p.rows : bestOrder(p.rows),
-    { ...opts, max: m, title: (opts.title || "") + (p.title ? ": " + p.title : "") });
+  const svgFor = (p, mode, px) => barSVG(mode === "original" ? p.rows : bestOrder(p.rows),
+    { ...opts, max: m, px, title: (opts.title || "") + (p.title ? ": " + p.title : "") });
   // One sort button per chart sorts every column at once, each by its own
   // values; the chart keeps its sort when it is drawn again (a variant toggle).
   el._sortMode = el._sortMode || "original";
   el._panels = panels;
   el._svgFor = svgFor;
-  el.innerHTML = `<div class="panels" style="--cols:${Math.min(panels.length, 4)};--cols2:${Math.min(panels.length, 2)}">${panels.map((p, k) =>
+  el.innerHTML = `<div class="panels${panels.length === 1 && !panels[0].title ? " single" : ""}" style="--cols:${Math.min(panels.length, 4)};--cols2:${Math.min(panels.length, 2)}">${panels.map((p, k) =>
     `<div class="panel" data-k="${k}">` +
-    `${p.title ? `<h4>${esc(p.title)}</h4>` : ""}` +
-    `${p.ctx ? `<p class="ctx">${p.ctx}</p>` : ""}<div class="panel-svg">${svgFor(p, el._sortMode)}</div></div>`).join("")}</div>`;
+    `<h4>${p.title ? esc(p.title) : ""}</h4>` +
+    `<p class="ctx">${p.ctx || ""}</p><div class="panel-svg"></div></div>`).join("")}</div>`;
+  el._redraw = () => el.querySelectorAll(".panel").forEach((pe) => {
+    const box = pe.querySelector(".panel-svg");
+    box.innerHTML = el._svgFor(el._panels[+pe.dataset.k], el._sortMode, Math.floor(box.clientWidth) || undefined);
+  });
+  el._redraw();
+  drawnCharts.add(el);
   const chart = el.closest(".chart");
   const title = chart && chart.querySelector(":scope > .chart-title");
   let host = title;
@@ -237,12 +252,23 @@ function renderPanels(el, panels, opts = {}) {
       if (!btn || btn.dataset.mode === el._sortMode) return;
       el._sortMode = btn.dataset.mode;
       host.querySelectorAll(".sortseg button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.mode === el._sortMode)));
-      el.querySelectorAll(".panel").forEach((pe) => {
-        pe.querySelector(".panel-svg").innerHTML = el._svgFor(el._panels[+pe.dataset.k], el._sortMode);
-      });
+      el._redraw();
     });
   }
 }
+
+// Charts are drawn at their columns' pixel widths: draw them again when the
+// window's width changes.
+const drawnCharts = new Set();
+let lastW = window.innerWidth, resizeT = 0;
+window.addEventListener("resize", () => {
+  clearTimeout(resizeT);
+  resizeT = setTimeout(() => {
+    if (window.innerWidth === lastW) return;
+    lastW = window.innerWidth;
+    drawnCharts.forEach((el) => el.isConnected ? el._redraw() : drawnCharts.delete(el));
+  }, 120);
+});
 
 // Order switch for a chart: the shared order (a language keeps its row in
 // every column) or each column best to worst by its own values.

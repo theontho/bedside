@@ -24,9 +24,9 @@
 <meta name="theme-color" content="#111419">
 <meta name="color-scheme" content="light dark">
 <link rel="icon" href="img/bedside.svg" type="image/svg+xml">
-<link rel="stylesheet" href="style.css?v=4">
+<link rel="stylesheet" href="style.css?v=8">
 </head>
-<body>
+<body class="wide">
 <a class="skip" href="#main">Skip to content</a>
 <nav class="topnav" aria-label="Site sections">
   <div class="inner">
@@ -66,58 +66,67 @@
 
 <section id="build" aria-labelledby="build-h">
   <h2 id="build-h">Build times and toolchains</h2>
+  <p class="takeaway">C, Go, Objective-C, Common Lisp and Java build clean in under 10 s. Swift, Kotlin/JVM and Kotlin/Native take 44 to 106 s, and Zig 84 to 120 s from empty caches.</p>
   <div class="chart"><p class="chart-title">Clean release build, seconds</p><div id="c-build-clean"></div></div>
   <div class="chart"><p class="chart-title">No-op rebuild, seconds</p><div id="c-build-noop"></div></div>
   <div id="t-build"></div>
   <div id="t-toolchains"></div>
-  <div class="notes">
+  <details class="notes"><summary>How it was measured, and the detailed reading</summary>
+  <div class="notes-body">
     <p>Clean release build and immediate no-op rebuild from a fresh source copy with empty compiler caches (downloaded dependencies reused), capped at 4 jobs under a 4-core lease, 2 to 3 runs per cell, on the Mac and on gpu-box (round 1 timed the Mac only). Both machines carried other work: load averages of 6.5 to 34 on the Mac during the timed runs, whose start overlapped the end of the ports' reinstall and may inflate the first clean times, and 3.3 to 15 on gpu-box, alongside other projects' leases. The Mac figures repeat round 1's within 15% (most within 5%); C, Objective-C and Nim take two to three times their quieter 7 December times. Compare the implementations with each other.</p>
     <p>C, Go, Objective-C, Common Lisp and Java build clean in under 10 s on both hosts (Python and TypeScript skip compilation); C# with NativeAOT takes 10 s on the Mac and 17 s on gpu-box, Nim 12 and 17 s. Rust, Odin and C++ take 18 to 32 s, Zig 23 to 33 s with its standard library already cached and 84 to 120 s from empty caches, Kotlin/JVM 44 to 63 s, Swift 47 to 56 s and Kotlin/Native 74 to 106 s, most of it Gradle and the Kotlin/Native compiler. gpu-box is the slower host for most ports. No-op rebuilds finish in under 2 s except where the build tool always recompiles: Odin (20 s on the Mac, 33 s on gpu-box; one LLVM thread every time), Nim (9 to 15 s, its script always calls the compiler), Java (7 to 9 s, its script always rebuilds the jar and AOT cache) and Gradle's 5 to 8 s for both Kotlin builds.</p>
-  </div>
+  </div></details>
 
 </section>
 
 <section id="disk" aria-labelledby="disk-h">
   <h2 id="disk-h">Disk used by builds and toolchains</h2>
+  <p class="takeaway">The JDK, .NET and Kotlin/Native bring the biggest toolchains (2.5 to 2.6 GB with LLVM). The checkbox leaves out the per-machine caches that Zig, Go and Gradle share across projects.</p>
   <div class="chart"><p class="chart-title">Development build disk usage, Mac and gpu-box (MB, lower is better)</p><div id="c-build-disk"></div></div>
   <div class="chart"><p class="chart-title">Installed toolchain size, Mac and gpu-box (MB)</p><div id="c-toolchain-disk"></div></div>
   <div id="t-build-disk"></div>
-  <div class="notes">
+  <details class="notes"><summary>How it was measured, and the detailed reading</summary>
+  <div class="notes-body">
     <p>Measured on the Mac and on gpu-box from a fresh source copy with empty compiler caches, counting everything written inside the tree and caches. "Development" is the normal edit loop (debug build plus test build, including ASan for C and <code>bun install</code> + <code>tsc</code> for TypeScript; the Common Lisp development build also runs its tests, since it has no compile-only path). On macOS every native port also requires Apple's Command Line Tools (1.35 GB). The toolchain sizes of the original eleven are the 7 December measurements; on the Mac, Zig, Go, Nim, Bun and Odin re-checked identical.</p>
     <p>Project build columns count this project's own output. Zig and Go also compile their standard library on first use into a per-machine shared cache (58 to 79 MB), and both Kotlin builds fill a Gradle user home that every Gradle project on the machine shares (87 to 88 MB); the checkbox on the chart leaves those caches out. On gpu-box the development builds of Zig, C, C++, Rust and Objective-C take 1.4 to 2.6 times their Mac size, and Swift's half. Rust stays small here only because it has a single dependency (<code>libc</code>). The managed runtimes bring the largest toolchains: a JDK for Java and Kotlin, the .NET SDK with its NativeAOT compiler for C#, and the Kotlin/Native distribution with its bundled LLVM (2.5 to 2.6 GB in all); Odin pulls 1.6 GB of LLVM on macOS, and Swift on Linux is a 3.2 GB tarball.</p>
-  </div>
+  </div></details>
 
 </section>
 
 <section id="loc" aria-labelledby="loc-h">
   <h2 id="loc-h">Lines of code</h2>
+  <p class="takeaway">Every port is 15,700 (Nim) to 24,300 lines (Go). Kotlin's two builds share 88% of their code.</p>
   <div class="chart"><p class="chart-title">Source and test lines per port</p><div id="c-loc"></div></div>
   <div id="t-loc"></div>
-  <div class="notes">
+  <details class="notes"><summary>How it was measured, and the detailed reading</summary>
+  <div class="notes-body">
     <p>Non-blank, non-comment lines (Rust and Zig inline <code>test</code> blocks count as tests).</p>
     <p>Source size stays clustered between 15,700 (Nim) and 24,300 lines (Go). Nim, Swift, Python and TypeScript are shortest; Kotlin needs 19,700 lines for both its builds, with 88% of the code shared between them; Common Lisp, Java and C# sit at 19,000 to 22,700; Go, C, C# and Objective-C are longest because of explicit error handling, hand-written containers and wrapper classes. Matching Zig's output quirks byte for byte inflates every port slightly compared to idiomatic code.</p>
-  </div>
+  </div></details>
 
 </section>
 
 <section id="correctness" aria-labelledby="correctness-h">
   <h2 id="correctness-h">Parity with the Zig reference</h2>
+  <p class="takeaway">Where a port differs from Zig, it is a timeout under load or a summary time anchored to the clock, not the protocol. The Pi run found four arm64 bugs, now fixed.</p>
   <div id="t-parity-sum"></div>
   <div id="t-parity-mac"></div>
   <div id="t-parity-gpu"></div>
   <div id="t-parity-pi"></div>
-  <div class="notes">
+  <details class="notes"><summary>How it was measured, and the detailed reading</summary>
+  <div class="notes-body">
     <p>The parity harness runs every implementation against the Zig reference: CLI flags, <code>--dump</code> frames across views and sizes, history dumps, live cross-implementation daemon/TUI pairs, hostile daemons and clients, stall recovery, standalone fallback, and key parsing. Round 2 ran the full harness, not its quick mode, for all sixteen.</p>
     <p><strong>Mac</strong> (22:23 on 10 December to 00:54 on 11 December): every implementation matched Zig in every check group except one case. Go, Python and Common Lisp each differed in 1 of the 41 <code>hostile-client-answers</code> cases, the 1.5 MiB pipelined burst: the probe gave up after its 5-second socket timeout because the daemon had not read the burst yet. The daemons stayed alive and answered normally. The run used 4 parallel jobs on a busy Mac (15-minute load average about 21 at its end). Rerun alone with one job, all three answered all 41 cases exactly like Zig, so the difference is timing under load, not protocol. <a href="https://github.com/theontho/bedside/blob/main/docs/PARITY.md">PARITY.md</a> already noted that Python needs 4.2 s to read that burst; under load, Go and Common Lisp are now as close to the limit.</p>
     <p><strong>gpu-box</strong> (third run, 01:27 to 04:00 on 11 December, on kernel 7.3.6; the first two were cut off when gpu-box shut down at 23:11 and when both Linux hosts rebooted for a system update at 01:24): Rust, C, C++, Odin, Go, Nim, Swift, Objective-C, TypeScript and C# matched Zig in every check group. The other five each differed in one or two groups, for two reasons, neither a protocol difference. Timing under load: Python missed the same 1.5 MiB burst as on the Mac, and Common Lisp also timed out on a query for 65,535 series; rerun alone, Common Lisp matched Zig, while Python still needs longer than the 5-second probe on gpu-box, as PARITY.md records. Clock-anchored summaries: Java, Kotlin/Native, Kotlin/JVM and Common Lisp start 1 to 2 s after Zig, and their summary windows end at "now", so only the start and end times differ (the end minute in the text output); every other field matched, and a recheck reproduced it.</p>
     <p><strong>Raspberry Pi 4, arm64</strong> (11 December, quick mode only, <code>--quick --skip hostile-auth</code>, since the quick run alone took about 1.5 hours there): the arm64 run found four ABI bugs that the x86 runs could not catch. C#, Java and Kotlin/JVM used x86-64's <code>O_DIRECTORY</code> (0x10000), which is <code>O_DIRECT</code> on arm64, so opening <code>/proc</code> failed and their daemons served empty process lists; C# also had x86-64's <code>O_NOFOLLOW</code>. Common Lisp read <code>st_atim</code> where it meant <code>st_mtim</code>, at offset 72 instead of 88. Parity had passed the empty lists because its <code>dump-real-daemon</code> checks compare clients against the same daemon. The four were fixed, their parity rows rerun and merged, and every port's export matched Zig's byte for byte. In the quick run, every port except Zig and Rust shows the clock-anchored <code>cli</code> summary differences seen on the other hosts; Python hangs on the 1.5 MiB pipelined burst, and Common Lisp has one hostile-client hang and one differing answer that recur when it runs alone, because it is too slow on the Pi. Odin, Go, Nim, Objective-C, TypeScript and Kotlin/Native each differ in 1 of the 41 <code>hostile-client-answers</code> cases; the Pi run did not look into these.</p>
     <p>The <code>hostile-auth</code> group tests the token authentication that only today's <code>bedside</code> implements, so it does not apply to the frozen implementations and is left out of the score, as are the live <code>dump-real-daemon-*</code> rows, whose values change between sequential runs. The 7 December full-mode results, with the three real issues they found and their fixes, are in <a href="https://github.com/theontho/bedside/blob/main/docs/SHOOTOUT.md">docs/SHOOTOUT.md</a>.</p>
-  </div>
+  </div></details>
 
 </section>
 
 <section id="bugs" aria-labelledby="bugs-h">
   <h2 id="bugs-h">Zig bugs found while porting</h2>
+  <p class="takeaway">Re-reading Zig in other languages found bugs its tests missed. Porting order and audit effort shaped the counts as much as the language.</p>
   <div class="chart"><p class="chart-title">New Zig bugs found, by port</p><div id="c-bugs"></div></div>
   <div class="tablewrap">
     <table>
@@ -141,15 +150,17 @@
       </tbody>
     </table>
   </div>
-  <div class="notes">
+  <details class="notes"><summary>How it was measured, and the detailed reading</summary>
+  <div class="notes-body">
     <p>Re-reading the Zig reference in fourteen other languages exposed bugs that unit tests missed. Counts list new bugs per port (duplicates omitted). The original eleven's are fixed or logged in <a href="https://github.com/theontho/bedside/blob/main/docs/PARITY.md">parity/REPORT.md</a>; the later four's are listed in each port's <code>docs/COMPARISON.md</code>. The later four ported a Zig source in which the earlier findings were already fixed, and their brief had them read earlier ports' notes first; the Lisp notes say the Rust, Odin, C and Nim notes served as a list of Zig bugs not to copy.</p>
     <p>Order and audit effort shaped these counts as much as language strictness. Rust was ported first while Zig was still moving and received ~350 audit tool calls (versus 1 to 8 for most later ports); subsequent ports compared against a Zig that already had earlier findings fixed. Within that caveat, languages requiring explicit arithmetic and type boundaries caught the harshest defects early (C's untrusted-integer review found the remote crash, Rust's byte/UTF-8 split exposed the fleet overflow, and Odin's wrapping arithmetic forced a review of every cast).</p>
-  </div>
+  </div></details>
 
 </section>
 
 <section id="safety" aria-labelledby="safety-h">
   <h2 id="safety-h">Safety checks, sanitizers, and fuzzing</h2>
+  <p class="takeaway">Which runtime checks each release binary keeps, which checkers ran, and how far each port was fuzzed.</p>
   <div class="tablewrap">
     <table>
       <thead><tr><th scope="col">port</th><th scope="col">checks left on in release</th><th scope="col">sanitizers / checkers</th><th scope="col">peak fuzz runs</th></tr></thead>
@@ -172,29 +183,34 @@
       </tbody>
     </table>
   </div>
-  <div class="notes">
+  <details class="notes"><summary>How it was measured, and the detailed reading</summary>
+  <div class="notes-body">
     <p>Runtime checks enabled in the installed release binaries, static/dynamic checkers, and peak recorded fuzz runs. The original eleven each passed the 440-archive LZMA bit-flip corpus identically to Zig; the later four's notes record no run of that corpus, though C# matched Zig on 800 truncations and bit flips of 15 xz archives. Java, C# and both Kotlin builds are memory-safe with bounds checks, with native calls confined to a small FFI layer; Java and Kotlin integers wrap silently, so the ports spell out Zig's checks, while C# turns on checked arithmetic for the whole build. Common Lisp compiles everything at safety 1 or higher, which keeps type and bounds checks, and has no integer overflow at all, since integers grow into bignums.</p>
-  </div>
+  </div></details>
 
 </section>
 
 <section id="effort" aria-labelledby="effort-h">
   <h2 id="effort-h">Agent effort</h2>
+  <p class="takeaway">First versions took 1.6 to 3.9 active agent hours for the original eleven, and 3.9 to 7.7 h for the later four, which also had to pass full parity first.</p>
   <div class="chart"><p class="chart-title">Writing the first version, active hours</p><div id="c-effort-first"></div></div>
   <div class="chart"><p class="chart-title">All active hours, by phase</p><div id="c-effort-total"></div></div>
   <div id="t-effort"></div>
-  <div class="notes">
+  <details class="notes"><summary>How it was measured, and the detailed reading</summary>
+  <div class="notes-body">
     <p>Attributed heuristically from Claude Code session logs by whichever port each tool call mentions most (or the agent's primary port). Active hours sum inter-event gaps capped at 5 minutes, excluding build waits and pauses; parallel agents add up. Treat figures as indicative.</p>
     <p class="small muted">Phases: <strong>first version</strong> (initial working port); <strong>features + catch-up</strong> (process/sensors boxes, mouse/touch, scan tuning); <strong>fixes</strong> (post-audit fixes); <strong>audit/QA</strong> (parity harness development and runs).</p>
     <p>The original eleven's first versions took 1.6 to 3.9 active hours and 370 to 660 tool calls (Python, Odin, TypeScript, and Rust fastest at 1.6 to 2.2 h; C++, Zig, Objective-C, Go, and C at 3.2 to 3.9 h). Zig's total includes initial feature design plus harness commands naming <code>vitals-zig</code>; Rust and C carry larger catch-up and QA totals because they were written first while Zig still changed. Every port had to reimplement Zig's <code>{d}</code> float formatter (<code>zfmt</code>) to match output byte for byte.</p>
     <p>The later four come from the second session's logs, read again at 01:43 on 11 December, and are not directly comparable. Their first versions took 3.9 h and 543 calls (Java), 5.2 h and 630 (C#), 7.5 h and 713 (Kotlin, both targets) and 7.7 h and 859 (Common Lisp); each port used 5 to 10 helper agents on separate modules in parallel, and parallel hours add up. They were written after the others, with the earlier ports as references: the port brief had each agent read earlier ports' notes and port C's <code>zigfmt.c</code>, and 137 of their calls (1.2 h) named earlier ports' files. Their first-version phase also includes what the brief required before an agent reported done: full parity runs on the Mac and gpu-box, fuzzing, and 5-minute runtime-setting measurements. Calls that named the Zig reference (4.6 h, reading and building it) or earlier ports are not in their rows. Fixes are the leveling passes that evened out hot paths across ports. Audit/QA covers each port's own audits and final checks: Java 0.3 h (82 calls), C# 0.4 h (41), Kotlin 4.0 h (279; two targets to check) and Common Lisp 0.1 h (56). Work done across all ports at once (the two re-measurement rounds and the cross-port hot-path audit, 357 calls and 3.5 active hours counted so far) is shared and not added to any port's row. Their totals are 4.7 h (Java), 6.0 h (C#), 12.0 h (Kotlin) and 8.3 h (Common Lisp). The second session's leveling of the original eleven (1,630 calls, 10.8 active hours) is not added to their rows.</p>
-  </div>
+  </div></details>
 
 </section>
 
 <section id="friction" aria-labelledby="friction-h">
   <h2 id="friction-h">Per-language engineering notes</h2>
-  <p>Concrete wins and friction points logged in each port's <code>COMPARISON.md</code> during development.</p>
+  <div class="prose">
+    <p>Concrete wins and friction points logged in each port's <code>COMPARISON.md</code> during development.</p>
+  </div>
   <div class="cols-2">
     <article class="lang-note">
       <h3><span class="sw" style="background:var(--rs)"></span>Rust</h3>
@@ -257,7 +273,6 @@
       <p>Interactive development and compile-time macros (the format strings are resolved when compiled), with type and bounds checks left on. Friction: 64-bit arithmetic boxes into bignums unless every hot path is typed; strings are 4 bytes per character, so byte data needs octet vectors; and the saved image makes a 46 MB binary.</p>
     </article>
   </div>
-
   <nav class="pager" aria-label="Page navigation">
     <a class="pager-link" href="shootout.html">
       <span class="small muted">Previous</span>
@@ -268,6 +283,7 @@
       <strong>Overview</strong>
     </a>
   </nav>
+
 </section>
 </main>
 
@@ -277,6 +293,6 @@
     <p>Measured 7, 10 and 11 December 2026.</p>
   </div>
 </footer>
-<script src="app.js?v=4" defer></script>
+<script src="app.js?v=8" defer></script>
 </body>
 </html>

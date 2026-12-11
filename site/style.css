@@ -1,5 +1,6 @@
 /* bedside site. No external fonts or assets. */
 :root {
+  --gutter: clamp(1.25rem, 4vw, 3rem);
   color-scheme: light;
   --bg: #ffffff;
   --bg-2: #f6f7f9;
@@ -119,7 +120,7 @@ code { font-family: var(--mono); font-size: 0.88em; background: var(--bg-3); pad
   background: var(--bg);
   border-bottom: 1px solid var(--line);
 }
-.topnav .inner { max-width: 1160px; margin: 0 auto; padding: 0.55rem 1.25rem; display: flex; gap: 1.25rem; align-items: center; overflow-x: auto; scrollbar-width: thin; }
+.topnav .inner { max-width: 1200px; margin: 0 auto; padding: 0.55rem var(--gutter); display: flex; gap: 1.25rem; align-items: center; overflow-x: auto; scrollbar-width: thin; }
 .topnav .brand { font-weight: 700; white-space: nowrap; color: var(--text); text-decoration: none; letter-spacing: -0.015em; font-size: 1.02rem; display: inline-flex; align-items: center; gap: 0.45rem; }
 .topnav .brand img { width: 26px; height: 26px; display: block; }
 .topnav ul.page-tabs { list-style: none; display: flex; gap: 0.25rem; margin: 0; padding: 0; align-items: center; }
@@ -155,7 +156,7 @@ code { font-family: var(--mono); font-size: 0.88em; background: var(--bg-3); pad
 }
 .subnav a { font-size: 0.9rem; }
 
-main { max-width: 1160px; margin: 0 auto; padding: 0 1.25rem 4rem; }
+main { max-width: 1200px; margin: 0 auto; padding: 0 var(--gutter) 4rem; }
 section { padding-top: 2.5rem; }
 h1 { font-size: clamp(2rem, 4.5vw, 3rem); line-height: 1.12; margin: 0.5rem 0 0.85rem; letter-spacing: -0.025em; max-width: 22ch; }
 h2 { font-size: 1.6rem; line-height: 1.25; margin: 0 0 0.75rem; letter-spacing: -0.015em; border-top: 1px solid var(--line); padding-top: 1.75rem; }
@@ -318,19 +319,11 @@ details.data > summary:hover { text-decoration: underline; }
 .chart { margin: 1rem 0 0.5rem; }
 .chart-title { font-weight: 600; margin: 0 0 0.15rem; }
 .chart-sub { font-size: 0.85rem; color: var(--text-2); margin: 0 0 0.5rem; }
-.panels { display: grid; gap: 0.75rem 1.25rem; grid-template-columns: repeat(var(--cols, 3), minmax(0, 1fr)); }
-@media (max-width: 1100px) { .panels { grid-template-columns: repeat(var(--cols2, 2), minmax(0, 1fr)); } }
-@media (max-width: 640px) { .panels { grid-template-columns: minmax(0, 1fr); } }
-/* Charts may use more width than the text column, so four hosts fit in a row. */
-.chart { width: min(1480px, calc(100vw - 2.5rem)); position: relative; left: 50%; transform: translateX(-50%); }
 .chart-title { display: flex; align-items: center; gap: 0.75rem; max-width: none; }
 .chart-title .sortseg { margin-left: auto; }
 .chart-tools { display: flex; justify-content: flex-end; }
-.notes { margin-top: 0.75rem; color: var(--text-2); }
 .notes-part { margin-top: 3.5rem; padding-top: 1.5rem; border-top: 1px solid var(--line); }
 .part-h { font-size: 1.6rem; margin: 0 0 0.35rem; }
-.panel h4 { margin: 0.25rem 0 0.1rem; font-size: 0.92rem; }
-.panel .ctx { font-size: 0.78rem; color: var(--text-3); margin: 0 0 0.25rem; }
 svg.bars { width: 100%; height: auto; display: block; overflow: visible; }
 svg.bars text { fill: var(--text); font-family: var(--sans); }
 svg.bars .lbl { font-size: 12px; }
@@ -380,8 +373,8 @@ svg.bars .na { font-size: 11px; fill: var(--text-3); font-style: italic; }
 .cols-2 > *, .cols-3 > * { min-width: 0; }  /* let wide code blocks scroll inside their column */
 @media (max-width: 800px) { .cols-2 { grid-template-columns: 1fr; } }
 
-footer { border-top: 1px solid var(--line); margin-top: 3rem; padding: 1.5rem 1.25rem 3rem; color: var(--text-2); font-size: 0.9rem; }
-footer .inner { max-width: 1160px; margin: 0 auto; }
+footer { border-top: 1px solid var(--line); margin-top: 3rem; padding: 1.5rem 0 3rem; color: var(--text-2); font-size: 0.9rem; }
+footer .inner { max-width: 1200px; margin: 0 auto; padding: 0 var(--gutter); }
 
 .noscript, .loaderr { background: var(--bad-bg); color: var(--bad); padding: 0.75rem 1rem; border-radius: 8px; }
 
@@ -412,3 +405,39 @@ pre.copyable { padding-right: 4.75rem; }
   position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
   overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
 }
+
+
+/* ---- Shootout pages (body.wide) ----
+   One column for everything: text, charts and tables share the same edges.
+   Each section is a heading, a one-line takeaway, the charts, then the
+   method and detailed reading folded away underneath. */
+.wide main p, .wide main li, .wide .lede, .wide h1 { max-width: none; }
+.wide section { padding-top: 3rem; }
+.wide h2 { margin-bottom: 0.35rem; }
+.takeaway { font-size: 1.08rem; line-height: 1.5; color: var(--text); margin: 0 0 1.5rem; }
+
+/* Charts: a title row with the order switch, a legend, then one panel per
+   host. Panels share rows through a subgrid so host names, context lines
+   and plots line up across a row whatever their text length. */
+.chart { margin: 1.5rem 0 0.5rem; }
+.panels { display: grid; gap: 0 1.5rem; grid-template-columns: repeat(var(--cols, 3), minmax(0, 1fr)); margin-top: 0.75rem; }
+.panel { display: grid; grid-row: span 3; grid-template-rows: subgrid; border-top: 2px solid var(--line); padding-top: 0.5rem; margin-bottom: 1.25rem; }
+.panel h4 { margin: 0; font-size: 0.9rem; }
+.panels.single .panel { border-top: 0; padding-top: 0; }
+.panel h4:empty, .panel .ctx:empty { margin: 0; }
+.panel .ctx { font-size: 0.76rem; line-height: 1.35; color: var(--text-3); margin: 0.15rem 0 0.5rem; }
+@media (max-width: 1000px) { .panels { grid-template-columns: repeat(var(--cols2, 2), minmax(0, 1fr)); } }
+@media (max-width: 600px) { .panels { grid-template-columns: minmax(0, 1fr); } }
+
+/* Method and detailed reading, folded under each section's charts. */
+details.notes { margin: 1rem 0 0; border-top: 1px solid var(--line); }
+details.notes > summary { cursor: pointer; list-style: none; padding: 0.7rem 0; color: var(--text-2); font-size: 0.92rem; font-weight: 500; }
+details.notes > summary::-webkit-details-marker { display: none; }
+details.notes > summary::before { content: "\25B8"; display: inline-block; width: 1.2em; font-size: 1.1em; line-height: 1; transition: transform 0.15s; }
+details.notes[open] > summary::before { transform: rotate(90deg); }
+details.notes > summary:hover { color: var(--text); }
+.notes-body { color: var(--text-2); padding-bottom: 0.5rem; }
+.notes-body > :first-child { margin-top: 0; }
+.prose > :first-child { margin-top: 0; }
+.notes-part { margin-top: 4rem; }
+.notes-part .part-h { border-top: 0; padding-top: 0; font-size: 2rem; }
