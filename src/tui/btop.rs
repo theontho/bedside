@@ -4575,8 +4575,7 @@ pub(crate) mod tests {
                     b.extend_from_slice(&(v as i32).to_le_bytes());
                 }
                 st.on_live(&b);
-                let again = st.jobs.raw.clone();
-                st.jobs.on_jobs(&again);
+                st.jobs.on_jobs(br#"{"live":[{"label":"train-on-A","lease":"L1"}],"done":[]}"#);
                 s.clear();
                 st.draw(&mut s);
                 assert!(!screen_has(&s, "cached"));

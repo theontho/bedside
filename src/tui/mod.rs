@@ -951,7 +951,7 @@ struct HostCache {
     h_ram: Hist,
     h_rx: Hist,
     h_tx: Hist,
-    jobs: Vec<u8>,
+    jobs: jobsview::Feed,
     agents: Vec<u8>,
     panels: panels::PanelData,
 }
@@ -1221,7 +1221,7 @@ impl<'c> State<'c> {
             h_ram: self.h_ram.clone(),
             h_rx: self.h_rx.clone(),
             h_tx: self.h_tx.clone(),
-            jobs: std::mem::take(&mut self.jobs.raw),
+            jobs: std::mem::take(&mut self.jobs.feed),
             agents: std::mem::take(&mut self.agents.raw),
             panels: self.pv.take_data(),
         }));
@@ -1246,8 +1246,8 @@ impl<'c> State<'c> {
         self.h_ram = hc.h_ram;
         self.h_rx = hc.h_rx;
         self.h_tx = hc.h_tx;
-        if !hc.jobs.is_empty() {
-            self.jobs.restore(&hc.jobs, hc.saved);
+        if hc.jobs.have() {
+            self.jobs.restore(hc.jobs, hc.saved);
         }
         if !hc.agents.is_empty() {
             self.agents.restore(&hc.agents, hc.saved);
