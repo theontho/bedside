@@ -38,6 +38,15 @@ pub mod req {
 
 /// `g` flags: leave out session ids, paths, branches and titles.
 pub const AGENTS_NO_DETAILS: u8 = 1;
+/// `g` flag: add `periods` (per-kind totals for today, yesterday, the last
+/// 7 and 30 days); daemons without it answer as before
+pub const AGENTS_PERIODS: u8 = 2;
+/// `g` flags: leave a kind of token out of the rates (tokens per minute
+/// and the graphs). An older daemon ignores them and counts every kind.
+pub const AGENTS_SKIP_INPUT: u8 = 0x10;
+pub const AGENTS_SKIP_CACHED: u8 = 0x20;
+pub const AGENTS_SKIP_OUTPUT: u8 = 0x40;
+pub const AGENTS_SKIP: u8 = AGENTS_SKIP_INPUT | AGENTS_SKIP_CACHED | AGENTS_SKIP_OUTPUT;
 
 pub mod resp {
     pub const INFO: u8 = b'I';

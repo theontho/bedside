@@ -48,9 +48,28 @@ pub struct Tail {
     /// missing at the last discovery
     pub gone: bool,
     /// (time, tokens) of recent events, for tokens per minute (not persisted)
-    pub recent: Vec<(i64, u64)>,
-    /// per-minute token totals over the last hour (minute, tokens; not persisted)
-    pub spark: Vec<(i64, u64)>,
+    pub recent: Vec<(i64, super::parse::Tk)>,
+    /// per-minute token totals over the last hour (minute, tokens; kept in
+    /// the state file's `S` lines)
+    pub spark: Vec<(i64, super::parse::Tk)>,
+    /// hash of the log's start (first line, at most HEAD bytes): a file
+    /// replaced by one that starts the same is the same log rewritten (a
+    /// sync, an editor), read on from where it was instead of counted again
+    pub head: u64,
+}
+
+/// Bytes of a log's start that identify it.
+pub const HEAD: usize = 512;
+
+/// FNV-1a of the file's first line (at most HEAD bytes); 0 when empty.
+fn head_of(f: &File) -> u64 {
+    let mut b = [0u8; HEAD];
+    let n = f.read_at(&mut b, 0).unwrap_or(0);
+    let end = b[..n].iter().position(|&c| c == b'\n').unwrap_or(n);
+    if end == 0 {
+        return 0;
+    }
+    b[..end].iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &c| (h ^ c as u64).wrapping_mul(0x100_0000_01b3))
 }
 
 impl Tail {
@@ -77,7 +96,12 @@ impl Tail {
         let ((dev, ino), size) = (sys::file_id_of(&f)?, m.len());
         self.size = size;
         self.mtime = m.mtime();
-        if dev != self.dev || ino != self.ino || size < self.off {
+        let replaced = dev != self.dev || ino != self.ino;
+        if replaced && size >= self.off && self.off > 0 && self.head != 0 && head_of(&f) == self.head {
+            // the same log rewritten (same start, at least as long): read on
+            self.dev = dev;
+            self.ino = ino;
+        } else if replaced || size < self.off {
             // replaced or truncated: a new log at the same path. What it has
             // counted before stays counted; Codex totals start again.
             if self.dev != 0 || self.ino != 0 || self.off != 0 {
@@ -88,6 +112,10 @@ impl Tail {
             self.ino = ino;
             self.off = 0;
             self.skipping = false;
+            self.head = 0;
+        }
+        if self.head == 0 && size > 0 {
+            self.head = head_of(&f);
         }
         let mut pos = self.off;
         let mut read = 0u64;
@@ -187,6 +215,25 @@ mod tests {
         assert_eq!(lines_of(&mut t, 6), ["new1"]);
         assert_eq!(t.off, 5);
         assert_eq!(lines_of(&mut t, 1 << 20), ["new2", "new3"]);
+    }
+
+    #[test]
+    fn a_log_rewritten_with_the_same_start_is_read_on_not_counted_again() {
+        let d = crate::store::TmpDir::new("agents-rewrite");
+        let p = d.0.join("a.jsonl");
+        append(&p, b"{\"type\":\"session\",\"id\":\"s1\"}\nmsg1\n");
+        let mut t = Tail::new(p.clone(), Kind::Pi);
+        assert_eq!(lines_of(&mut t, 1 << 20).len(), 2);
+        // a sync writes the whole log again (new inode) with one more line
+        let q = d.0.join("a.tmp");
+        std::fs::write(&q, b"{\"type\":\"session\",\"id\":\"s1\"}\nmsg1\nmsg2\n").unwrap();
+        std::fs::rename(&q, &p).unwrap();
+        assert!(t.changed().unwrap());
+        assert_eq!(lines_of(&mut t, 1 << 20), ["msg2"]);
+        // another log at the same path: from 0
+        std::fs::write(&q, b"{\"type\":\"session\",\"id\":\"s2\"}\nother\n").unwrap();
+        std::fs::rename(&q, &p).unwrap();
+        assert_eq!(lines_of(&mut t, 1 << 20).len(), 2);
     }
 
     #[test]
