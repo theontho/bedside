@@ -267,6 +267,38 @@ fn hostile_names_and_info_draw_without_panicking() {
     }
 }
 
+/// An AMD GPU's temperature: the SoC sensor `t.agpu` when the host has one,
+/// else the GPU's own `.t`, in both styles (classic showed none without
+/// `t.agpu`).
+#[test]
+fn amd_gpu_temperature_falls_back_to_its_own_sensor() {
+    let cfg = Config::default();
+    for (agpu, want) in [(None, "61°C"), (Some(55), "55°C")] {
+        for style in [ViewStyle::Classic, ViewStyle::Btop] {
+            let mut st = State::new(&cfg);
+            st.style = style;
+            st.have_data = true;
+            st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
+            st.info.set(b"host=testbox\ncpu=Test CPU\ngpu.a0=Test APU\ninterval=1\n");
+            let mut names = vec!["cpu", "mem.used", "mem.total", "a0.u", "a0.t"];
+            let mut vals = vec![42, 4096, 16384, 30, 61];
+            if let Some(t) = agpu {
+                names.push("t.agpu");
+                vals.push(t);
+            }
+            st.dir.set_all(names.iter().map(|&n| (n, 1)));
+            st.dir.vals.copy_from_slice(&vals);
+            st.interval_s = 1;
+            st.push_hist();
+            let mut s = Screen::default();
+            s.resize(160, 50);
+            st.draw(&mut s);
+            let all = (0..50).map(|y| screen_row(&s, y)).collect::<Vec<_>>().join("\n");
+            assert!(all.contains(want), "{style:?} {agpu:?}: {all}");
+        }
+    }
+}
+
 /// Regression R4: at privacy 2 the classic disk panel looked up the
 /// rates of the masked name (`d.disk1.r`) and showed 0 B.
 #[test]
