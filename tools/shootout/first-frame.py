@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Time from exec to the first complete TUI frame, in a pty.
 
-    first-frame.py [--size 160x48] [--timeout 8] [--trace] -- CMD ARGS...
+    first-frame.py [--size 160x48] [--timeout 8] [--min-sensors 4] [--trace] -- CMD ARGS...
 
 Runs CMD in a pseudo-terminal of the given size, timestamps every chunk of
 output and feeds it to a terminal emulator (pyte). Prints JSON with:
@@ -12,7 +12,9 @@ output and feeds it to a terminal emulator (pyte). Prints JSON with:
                 message, a clock in the top border, a per-core CPU row, at
                 least three rows in the process box and readings in the
                 sensors box: everything a 160x48 btop view shows once the
-                daemon has answered every request
+                daemon has answered every request (--min-sensors: how many
+                readings count as "readings"; 4 by default, fewer for a host
+                with fewer sensors, e.g. a Raspberry Pi's single SoC temperature)
 
 then sends "q" and waits up to 3 s for the TUI to exit (killing it after).
 Needs pyte (pip install pyte). --trace prints the screen at each step.
@@ -26,7 +28,7 @@ CLOCK = re.compile(r"\d\d:\d\d:\d\d")
 PCT = re.compile(r"\d+%")
 
 
-def complete(lines):
+def complete(lines, min_sensors=4):
     text = "\n".join(lines)
     if "q quits" not in lines[-1] and "q quits" not in lines[-2]:
         return False
@@ -36,7 +38,7 @@ def complete(lines):
         return False
     # process box: rows with a pid-like number followed by a name and a % value
     proc_rows = sum(1 for l in lines if re.search(r"│\s*\d{1,7} \S.*\d\.\d", l))
-    sensors = any("sensors" in l for l in lines) and len(re.findall(r"\d+°C|\d+(\.\d+)?W\b|\d+ ?rpm", text)) >= 4
+    sensors = any("sensors" in l for l in lines) and len(re.findall(r"\d+°C|\d+(\.\d+)?W\b|\d+ ?rpm", text)) >= min_sensors
     cores = sum(1 for l in lines if PCT.search(l))
     return proc_rows >= 3 and sensors and cores >= 4
 
@@ -45,6 +47,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--size", default="160x48")
     ap.add_argument("--timeout", type=float, default=8.0)
+    ap.add_argument("--min-sensors", type=int, default=4)
     ap.add_argument("--trace", action="store_true")
     ap.add_argument("cmd", nargs=argparse.REMAINDER)
     a = ap.parse_args()
@@ -82,7 +85,7 @@ def main():
             res["first_paint"] = round(now * 1000, 1)
             if a.trace:
                 print(f"--- first paint {now*1000:.1f} ms\n" + "\n".join(lines), file=sys.stderr)
-        if complete(lines):
+        if complete(lines, a.min_sensors):
             res["full_frame"] = round(now * 1000, 1)
             if a.trace:
                 print(f"--- full frame {now*1000:.1f} ms\n" + "\n".join(lines), file=sys.stderr)

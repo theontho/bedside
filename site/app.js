@@ -30,7 +30,12 @@ const HOSTS = [
   { id: "mac", name: "Mac (M1 Pro)" },
   { id: "gpu-box", name: "gpu-box" },
   { id: "nas", name: "nas" },
+  { id: "pi", name: "Raspberry Pi 4 (arm64)" },
 ];
+// The Raspberry Pi was measured separately (docs/shootout/*-pi-ROUND.csv,
+// copied to data/NAME-pi.csv by the deploy). Its rows (host "pi") are
+// appended to the main files' rows when those files are loaded.
+const PI_APPEND = ["idle", "idle-background", "procs", "procs-background", "tui", "tui-background", "latency"];
 
 // ---------------------------------------------------------------- CSV
 function parseCSV(text) {
@@ -332,26 +337,36 @@ function idleSections(D) {
   runtimeWindow(D, { file: "idle", role: "daemon", bgFile: "idle-background", chartId: "c-idle-rss", tableId: "t-idle", title: "Idle daemon memory", what: "rss" });
 
   // Many processes: idle window vs the many-process window, gpu-box.
-  const idle = D.idle.filter((r) => r.host === "gpu-box" && r.role === "daemon");
-  const procs = D.procs.filter((r) => r.role === "daemon");
-  const pb = D["procs-background"][0], ib = D["idle-background"].find((b) => b.host === "gpu-box");
-  const order = LANGS.map((l) => l.id).sort((a, b) => +procs.find((r) => lid(r.impl) === a).cpu_pct - +procs.find((r) => lid(r.impl) === b).cpu_pct);
-  const mk = (src, light, name) => order.map((id) => {
+  // gpu-box, and the Raspberry Pi when its file is present.
+  const pHosts = HOSTS.filter((h) => D.procs.some((r) => r.host === h.id && r.role === "daemon"));
+  const idleOf = (h) => D.idle.filter((r) => r.host === h && r.role === "daemon");
+  const procsOf = (h) => D.procs.filter((r) => r.host === h && r.role === "daemon");
+  const gp = procsOf("gpu-box");
+  const order = LANGS.map((l) => l.id).sort((a, b) => +gp.find((r) => lid(r.impl) === a).cpu_pct - +gp.find((r) => lid(r.impl) === b).cpu_pct);
+  const mk = (src, light, hn, name) => order.map((id) => {
     const r = src.find((x) => lid(x.impl) === id);
+    if (!r) return { id, label: LANG[id].name, na: "not measured" };
     return { id, label: LANG[id].name, v: +r.cpu_pct, lo: +r.cpu_pct_min, hi: +r.cpu_pct_max, text: fx(+r.cpu_pct, 3), light,
-      tip: `<b>${LANG[id].name}</b> · gpu-box, ${name}<br>CPU ${cpuCell(r)} %<br>RSS ${rssCell(r)} MB`,
-      tipText: `${LANG[id].name}, ${name}: CPU ${cpuCell(r)} percent` };
+      tip: `<b>${LANG[id].name}</b> · ${hn}, ${name}<br>CPU ${cpuCell(r)} %<br>RSS ${rssCell(r)} MB`,
+      tipText: `${LANG[id].name}, ${hn}, ${name}: CPU ${cpuCell(r)} percent` };
   });
   const el = $("c-procs");
   if (el) {
-    renderPanels(el, [
-      { title: `Idle window (mean ${int(+ib.procs_mean)} processes)`, ctx: bgLine(ib), rows: mk(idle, true, "idle window") },
-      { title: `Many-process window (mean ${int(+pb.procs_mean)} processes)`, ctx: bgLine(pb), rows: mk(procs, false, "many-process window") },
-    ], { title: "Idle daemon CPU on gpu-box with many processes" });
+    renderPanels(el, pHosts.flatMap((h) => {
+      const ib = D["idle-background"].find((b) => b.host === h.id), pb = D["procs-background"].find((b) => b.host === h.id);
+      return [
+        { title: `${h.name}: idle window (mean ${int(+ib.procs_mean)} processes)`, ctx: bgLine(ib), rows: mk(idleOf(h.id), true, h.name, "idle window") },
+        { title: `${h.name}: many-process window (mean ${int(+pb.procs_mean)} processes)`, ctx: bgLine(pb), rows: mk(procsOf(h.id), false, h.name, "many-process window") },
+      ];
+    }), { title: "Idle daemon CPU with many processes" });
     el.insertAdjacentHTML("afterbegin", legendHTML(["bar: % of one core", LEG_WHISK]));
   }
-  const trs = LANGS.map((l) => { const r = procs.find((x) => lid(x.impl) === l.id); return [langCell(l.id), cpuCell(r), rssCell(r)]; });
-  put("t-procs", details("Show the table", table(["port", "gpu-box: CPU %", "gpu-box: RSS MB mean / max"], trs, { numCols: [1, 2] })));
+  const trs = LANGS.map((l) => [langCell(l.id), ...pHosts.flatMap((h) => {
+    const r = procsOf(h.id).find((x) => lid(x.impl) === l.id);
+    return r ? [cpuCell(r), rssCell(r)] : ["-", "-"];
+  })]);
+  const head = ["port", ...pHosts.flatMap((h) => [`${h.name}: CPU %`, `${h.name}: RSS MB mean / max`])];
+  put("t-procs", details("Show the table", table(head, trs, { numCols: head.map((_, i) => i).slice(1) })));
 }
 
 function tuiSections(D) {
@@ -452,8 +467,9 @@ function latencySections(D) {
   // Runs per test, from the data (round 1 and 2: 10, import 5).
   const nOf = (test) => { const ns = [...new Set(L.filter((r) => r.test === test).map((r) => r.n))]; return ns.length === 1 ? ns[0] : ns.join(" to "); };
 
+  const latHosts = HOSTS.filter((h) => L.some((r) => r.host === h.id));
   const chart = (id, test, { value, text, unit, better, title, tipExtra }) => {
-    const hs = HOSTS;
+    const hs = latHosts;
     const key = {};
     for (const l of LANGS) key[l.id] = hs.reduce((a, h) => a + value(get(h.id, l.id, test)), 0);
     const order = LANGS.map((l) => l.id).sort((a, b) => better === "higher" ? key[b] - key[a] : key[a] - key[b]);
@@ -481,7 +497,7 @@ function latencySections(D) {
     ["export-1d", "export 1d MB/s"], ["export-7d", "export 7d"], ["summary-1d", "summary 1d"], ["summary-7d", "summary 7d"],
     ["import", "import (ms)"], ["import", "import rows/s"]];
   let html = "";
-  for (const h of HOSTS) {
+  for (const h of latHosts) {
     const trs = LANGS.map((l) => [langCell(l.id), ...tests.map(([t, lab]) => {
       const r = get(h.id, l.id, t);
       if (lab === "import rows/s") return rpsCell(r);
@@ -490,7 +506,7 @@ function latencySections(D) {
     })]);
     html += table(["port", ...tests.map((t) => t[1])], trs, { caption: `<strong>${h.name}</strong> (median of ${nOf("first-paint")}; import median of ${nOf("import")}; ms)`, numCols: tests.map((_, i) => i + 1) });
   }
-  put("t-lat", details("Show the full latency tables (all three hosts)", html));
+  put("t-lat", details(`Show the full latency tables (all ${latHosts.length} hosts)`, html));
 }
 
 // ------------------------------------------------ builds (tools/shootout/build-table.py)
@@ -627,18 +643,33 @@ function sizeSections(D) {
       tip: `<b>${LANG[id].name}</b><br>Mac: ${mb(+r.mac_installed_bytes)} MB<br>gpu-box: ${mb(+r.linux_installed_bytes)} MB installed, ${mb(+r.linux_stripped_bytes)} MB stripped<br>third-party deps: ${esc(r.third_party_deps)}`,
       tipText: `${LANG[id].name}: ${mb(v)} megabytes` };
   });
+  // Raspberry Pi (arm64), when data/binaries-pi.csv is present.
+  const P = D["binaries-pi"] || [];
+  const macBytes = Object.fromEntries(D.binaries.map((r) => [lid(r.port), +r.mac_installed_bytes]));
+  const piRows = P.filter((r) => !NEEDS_RUNTIME.includes(r.port) && /^\d+$/.test(r.pi_installed_bytes)).map((r) => {
+    const id = lid(r.port), v = +(r.pi_stripped_bytes || r.pi_installed_bytes);
+    return { id, label: LANG[id].name, v: v / 1e6, text: mb(v) + " MB" + (id === "objc" ? " + 5.6 MB GNUstep" : ""), sortKey: macBytes[id],
+      tip: `<b>${LANG[id].name}</b> · Raspberry Pi 4 (arm64)<br>${mb(+r.pi_installed_bytes)} MB installed${r.pi_stripped_bytes ? `, ${mb(+r.pi_stripped_bytes)} MB stripped` : ""}<br>third-party deps: ${esc(r.third_party_deps)}`,
+      tipText: `${LANG[id].name} on the Raspberry Pi: ${mb(v)} megabytes` };
+  });
   const el = $("c-size");
   renderPanels(el, [
     { title: "Mac (installed, stripped)", rows: sortRows(mk("mac_installed_bytes")) },
     { title: "gpu-box (stripped)", rows: sortRows(mk(null, { objc: " + 5.5 MB GNUstep" })) },
+    ...(piRows.length ? [{ title: "Raspberry Pi 4 (arm64, stripped)", rows: sortRows(piRows) }] : []),
   ], { title: "Binary size", valW: 130 });
   el.insertAdjacentHTML("afterbegin", legendHTML(["bar: binary size in MB (1 MB = 1,000,000 bytes); smaller is better"]));
   const sz = (s) => /^\d+$/.test(s) ? mb(+s) + " MB" : esc(s.replace(/(\d{4,})/g, (n) => mb(+n) + " MB"));
-  const trs = D.binaries.map((r) => [langCell(lid(r.port)), sz(r.mac_installed_bytes),
-    r.linux_stripped_bytes && r.linux_stripped_bytes !== r.linux_installed_bytes ? `${sz(r.linux_installed_bytes)} / ${sz(r.linux_stripped_bytes)}` : sz(r.linux_installed_bytes),
-    esc(r.linux_runtime_needed), esc(r.third_party_deps)]);
-  put("t-size", table(["port", "Mac", "gpu-box (installed / stripped)", "needs on Linux beyond libc", "third-party packages"], trs,
-    { caption: "Installed artifacts. macOS binaries are stripped as installed; on macOS every port uses only system libraries except where the runtime is named.", numCols: [1, 2] }));
+  const both = (inst, strip) => strip && strip !== inst ? `${sz(inst)} / ${sz(strip)}` : sz(inst);
+  const piOf = (id) => P.find((x) => lid(x.port) === id);
+  const trs = D.binaries.map((r) => {
+    const pr = piOf(lid(r.port));
+    return [langCell(lid(r.port)), sz(r.mac_installed_bytes), both(r.linux_installed_bytes, r.linux_stripped_bytes),
+      ...(P.length ? [pr ? both(pr.pi_installed_bytes, pr.pi_stripped_bytes) : "-"] : []),
+      esc(r.linux_runtime_needed), esc(r.third_party_deps)];
+  });
+  put("t-size", table(["port", "Mac", "gpu-box (installed / stripped)", ...(P.length ? ["Raspberry Pi 4, arm64 (installed / stripped)"] : []), "needs on Linux beyond libc", "third-party packages"], trs,
+    { caption: "Installed artifacts. macOS binaries are stripped as installed; on macOS every port uses only system libraries except where the runtime is named." + (P.length ? " The Raspberry Pi needs the same runtimes as gpu-box, built for arm64 (its Python is Debian's 3.13)." : ""), numCols: P.length ? [1, 2, 3] : [1, 2] }));
 }
 
 function locSections(D) {
@@ -665,34 +696,37 @@ function paritySections(D) {
     const bad = rs.filter((r) => !["ok", "identical"].includes(r.status));
     return { txt: `${rs.length - bad.length}/${rs.length}`, bad: bad.map((r) => `${esc(r.check)} (${r.status}${r.bad ? ` ${r.bad}/${r.n}` : ""})`) };
   };
-  const sTrs = LANGS.filter((l) => l.id !== "zig" && ["parity-mac", "parity-gpu"].some((f) => (D[f] || []).some((r) => lid(r.impl) === l.id))).map((l) => {
-    const m = sumRow("parity-mac", l.id), g = sumRow("parity-gpu", l.id);
-    const notes = [...m.bad.map((b) => "Mac: " + b), ...g.bad.map((b) => "gpu-box: " + b)];
-    return [langCell(l.id), m.txt, g.txt, notes.length ? notes.join("; ") : "none"];
+  const hasPi = (D["parity-pi"] || []).length > 0;
+  const sTrs = LANGS.filter((l) => l.id !== "zig" && ["parity-mac", "parity-gpu", "parity-pi"].some((f) => (D[f] || []).some((r) => lid(r.impl) === l.id))).map((l) => {
+    const m = sumRow("parity-mac", l.id), g = sumRow("parity-gpu", l.id), pi = sumRow("parity-pi", l.id);
+    const notes = [...m.bad.map((b) => "Mac: " + b), ...g.bad.map((b) => "gpu-box: " + b), ...pi.bad.map((b) => "Raspberry Pi: " + b)];
+    return [langCell(l.id), m.txt, g.txt, ...(hasPi ? [pi.txt] : []), notes.length ? notes.join("; ") : "none"];
   });
   // gpu-box may still be an earlier run that covered fewer implementations
   // (the site falls back to it until the current round's file exists).
   const nImpl = (f) => new Set((D[f] || []).map((r) => lid(r.impl))).size;
   const gpuOlder = nImpl("parity-gpu") < nImpl("parity-mac");
   const gpuNote = gpuOlder ? ` The gpu-box column is the 7 December run, which covered ${nImpl("parity-gpu")} implementations (– = not in that run); this round's gpu-box run is not in yet.` : "";
-  put("t-parity-sum", table(["implementation", "Mac", "gpu-box", "differences"], sTrs,
-    { caption: "Check groups matching the Zig reference (live-daemon rows and the auth group left out)." + gpuNote, numCols: [1, 2] }));
+  const piNote = hasPi ? " The Raspberry Pi column is the harness's quick mode (fewer cases per group), run after the arm64 fixes; its <code>cli</code> differences are the clock-anchored summary start and end times." : "";
+  put("t-parity-sum", table(["implementation", "Mac", "gpu-box", ...(hasPi ? ["Raspberry Pi 4 (quick)"] : []), "differences"], sTrs,
+    { caption: "Check groups matching the Zig reference (live-daemon rows and the auth group left out)." + gpuNote + piNote, numCols: hasPi ? [1, 2, 3] : [1, 2] }));
 
-  const label = { ok: "✓", identical: "✓", differs: "≠", crash: "✕" };
-  const cls = { ok: "st-ok", identical: "st-ok", differs: "st-diff", crash: "st-crash" };
-  const word = { ok: "ok", identical: "identical", differs: "differs", crash: "crash" };
-  for (const [f, hn0, id] of [["parity-mac", "Mac (M1 Pro)", "t-parity-mac"], ["parity-gpu", "gpu-box", "t-parity-gpu"]]) {
+  const label = { ok: "✓", identical: "✓", differs: "≠", crash: "✕", hang: "⧗" };
+  const cls = { ok: "st-ok", identical: "st-ok", differs: "st-diff", crash: "st-crash", hang: "st-crash" };
+  const word = { ok: "ok", identical: "identical", differs: "differs", crash: "crash", hang: "hang" };
+  for (const [f, hn0, id] of [["parity-mac", "Mac (M1 Pro)", "t-parity-mac"], ["parity-gpu", "gpu-box", "t-parity-gpu"], ["parity-pi", "Raspberry Pi 4 (arm64), quick mode", "t-parity-pi"]]) {
+    if (!(D[f] || []).length || !$(id)) continue;
     const hn = f === "parity-gpu" && gpuOlder ? "gpu-box, 7 December run" : hn0;
     const checks = [...new Set(D[f].map((r) => r.check))];
     const trs = checks.map((c) => [esc(c), ...LANGS.filter((l) => D[f].some((x) => lid(x.impl) === l.id)).map((l) => {
       const r = D[f].find((x) => x.check === c && lid(x.impl) === l.id);
       if (!r) return `<span class="st st-na" title="not run">–</span>`;
       const t = `${word[r.status] || r.status}: ${r.bad} of ${r.n} cases differ`;
-      const shown = r.status === "differs" || r.status === "crash" ? `${label[r.status]} ${r.bad}/${r.n}` : label[r.status] || r.status;
+      const shown = r.status === "differs" || r.status === "crash" || r.status === "hang" ? `${label[r.status]} ${r.bad}/${r.n}` : label[r.status] || r.status;
       return `<span class="st ${cls[r.status] || ""}" title="${esc(t)}">${shown}</span>`;
     })]);
     put(id, details(`Show every check on ${hn} (${checks.length} checks × ${new Set(D[f].map((r) => lid(r.impl))).size} implementations)`,
-      `<p class="small muted">✓ identical to Zig or ok · ≠ differs (cases that differ / cases run) · ✕ crash. The <code>dump-real-daemon-*</code> rows render live daemons one after another and are left out of the score.</p>` +
+      `<p class="small muted">✓ identical to Zig or ok · ≠ differs (cases that differ / cases run) · ✕ crash · ⧗ hang. The <code>dump-real-daemon-*</code> rows render live daemons one after another and are left out of the score.</p>` +
       table(["check", ...LANGS.filter((l) => D[f].some((x) => lid(x.impl) === l.id)).map((l) => esc(l.name))], trs, { cls: "matrix" })));
   }
 }
@@ -781,6 +815,19 @@ async function main() {
   try {
     const texts = await Promise.all(needed.map((f) => fetch(`data/${f}.csv`).then((r) => { if (!r.ok) throw new Error(`data/${f}.csv: HTTP ${r.status}`); return r.text(); })));
     D = Object.fromEntries(needed.map((f, i) => [f, parseCSV(texts[i])]));
+    // Optional Raspberry Pi files: appended rows, or (binaries, parity) a
+    // dataset of their own. A missing file leaves the page as it was.
+    const extra = [...needed.filter((f) => PI_APPEND.includes(f)), ...needed.filter((f) => f === "binaries" || f === "parity-mac")];
+    const piTexts = await Promise.all(extra.map((f) => {
+      const name = f === "parity-mac" ? "parity-pi" : `${f}-pi`;
+      return fetch(`data/${name}.csv`).then((r) => (r.ok ? r.text() : null), () => null);
+    }));
+    extra.forEach((f, i) => {
+      if (piTexts[i] == null) return;
+      const rows = parseCSV(piTexts[i]);
+      if (PI_APPEND.includes(f)) D[f] = D[f].concat(rows);
+      else D[f === "parity-mac" ? "parity-pi" : `${f}-pi`] = rows;
+    });
   } catch (e) {
     for (const el of document.querySelectorAll(".chart")) el.innerHTML = `<p class="loaderr">Could not load the data (${esc(e.message)}). Serve the site over HTTP, e.g. <code>python3 -m http.server --directory site</code>.</p>`;
     return;
