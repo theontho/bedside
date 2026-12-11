@@ -834,56 +834,44 @@ impl Tracker {
 
     /// Newest first, so a backlog (first start, or after a pause) does not
     /// hold up the sessions that are running: the logs written in the last
-    /// day, then older ones backwards. A Claude session's log and the
-    /// `<session>/` logs of its subagents are a unit placed by its newest
-    /// log, the session's log first: a forked subagent's log starts with
-    /// copies of some of the session's responses (counted once, see
-    /// `parse::Seen`), which the session's log then counts, as it did when
-    /// they were written. A resumed subagent's log starts with a copy of
-    /// the whole log it resumes; whichever of the two is read first counts
-    /// the copies, and both logs' active minutes follow them
-    /// (`Found::copied`), so the day rows come out the same. Other kinds'
-    /// logs are units of their own.
+    /// day, then older ones backwards. A Claude session's log comes before
+    /// the pending logs of its subagents (`<session>/`), as if written with
+    /// the newest of them: a forked subagent's log starts with copies of
+    /// some of the session's responses (counted once, see `parse::Seen`),
+    /// which the session's log then counts, as it did when they were
+    /// written. A resumed subagent's log starts with a copy of the whole log
+    /// it resumes; whichever of the two is read first counts the copies,
+    /// and both logs' active minutes follow them (`Found::copied`), so the
+    /// day rows come out the same.
     fn read_order(&self, todo: &mut [usize]) {
         if todo.len() < 2 {
             return;
         }
         let files = &self.files;
-        // (unit, is a subagent's log)
-        let unit = |i: usize| -> (&Path, bool) {
+        // a subagent's log: its session's log, `<session>.jsonl`
+        let session_of = |i: usize| -> Option<PathBuf> {
             let p = files[i].path.as_path();
-            if files[i].kind == Some(Kind::Claude)
-                && let Some(d) = p.parent().filter(|d| d.file_name().is_some_and(|n| n == "subagents"))
-            {
-                return (d.parent().unwrap_or(d), true);
-            }
-            (p, false)
+            let d = p.parent().filter(|d| files[i].kind == Some(Kind::Claude) && d.file_name().is_some_and(|n| n == "subagents"))?;
+            let s = d.parent()?;
+            Some(s.with_extension("jsonl"))
         };
-        // a session's log stands for its unit: `<session>.jsonl` for `<session>/`
-        let key = |i: usize| -> std::borrow::Cow<'_, Path> {
-            match unit(i) {
-                (d, true) => d.into(),
-                (p, false) if files[i].kind == Some(Kind::Claude) => p.with_extension("").into(),
-                (p, false) => p.into(),
-            }
-        };
-        let mut newest: HashMap<std::borrow::Cow<'_, Path>, i64> = HashMap::with_capacity(todo.len());
+        let mut newest: HashMap<PathBuf, i64> = HashMap::new();
         for &i in todo.iter() {
-            let e = newest.entry(key(i)).or_insert(i64::MIN);
-            *e = (*e).max(files[i].mtime);
+            if let Some(s) = session_of(i) {
+                let e = newest.entry(s).or_insert(i64::MIN);
+                *e = (*e).max(files[i].mtime);
+            }
         }
-        let mut keyed: Vec<(i64, std::borrow::Cow<'_, Path>, bool, i64, usize)> = todo
+        let mut keyed: Vec<(i64, bool, usize)> = todo
             .iter()
-            .map(|&i| {
-                let k = key(i);
-                (newest[&k], k, unit(i).1, -files[i].mtime, i)
+            .map(|&i| match session_of(i) {
+                Some(_) => (files[i].mtime, true, i),
+                None => (newest.get(&files[i].path).map_or(files[i].mtime, |&n| n.max(files[i].mtime)), false, i),
             })
             .collect();
-        keyed.sort_by(|a, b| {
-            b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then(a.2.cmp(&b.2)).then(a.3.cmp(&b.3)).then_with(|| files[a.4].path.cmp(&files[b.4].path))
-        });
+        keyed.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then_with(|| files[a.2].path.cmp(&files[b.2].path)));
         for (slot, k) in todo.iter_mut().zip(keyed) {
-            *slot = k.4;
+            *slot = k.2;
         }
     }
 
