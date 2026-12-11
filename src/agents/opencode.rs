@@ -163,7 +163,17 @@ pub struct Db {
     pub queries: u64,
     pub errors: u64,
     pub last_err: String,
+    /// its directory is watched: stat'ed only when an event names the
+    /// database or its -wal (`poke`), and every `RESYNC_SECS`
+    pub watched: bool,
+    pub poke: bool,
+    next_sig: i64,
+    /// stats made (the tracker's `fs_ops`)
+    pub fs_ops: u64,
 }
+
+/// A watched database's files are stat'ed this often without an event.
+const RESYNC_SECS: i64 = 1800;
 
 fn wal_path(p: &Path) -> PathBuf {
     let mut s = p.as_os_str().to_owned();
@@ -358,6 +368,10 @@ impl Db {
             queries: 0,
             errors: 0,
             last_err: String::new(),
+            watched: false,
+            poke: false,
+            next_sig: 0,
+            fs_ops: 0,
         }
     }
 
@@ -365,6 +379,18 @@ impl Db {
     /// change not read yet).
     pub fn pending(&self, now: i64) -> bool {
         self.job.is_some() || (now >= self.retry_at && self.sig().is_some_and(|s| self.more || Some(s) != self.done_sig))
+    }
+
+    /// `sig`, unless the database is watched and no event named it: then
+    /// as it was.
+    fn sig_now(&mut self, now: i64) -> Option<Sig> {
+        if self.watched && !self.poke && !self.more && now < self.next_sig && self.done_sig.is_some() {
+            return self.done_sig;
+        }
+        self.poke = false;
+        self.next_sig = now + RESYNC_SECS;
+        self.fs_ops += 2;
+        self.sig()
     }
 
     fn sig(&self) -> Option<Sig> {
@@ -438,7 +464,7 @@ impl Db {
             }
         }
         if self.job.is_none() && now >= self.retry_at {
-            let sig = self.sig();
+            let sig = self.sig_now(now);
             if let Some(sig) = sig
                 && (self.more || Some(sig) != self.done_sig)
             {
