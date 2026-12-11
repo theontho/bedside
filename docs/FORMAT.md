@@ -63,6 +63,7 @@ span reaches `now` are never deleted (`src/budget.rs`).
   lock                       flock(2) held by the running daemon
   wal                        write-ahead log of the open raw chunk
   wal.<n>                    WAL of a sealed hour not yet stored (a full disk)
+  generation                 counts changes to sealed chunk files (one byte each)
   raw/<start>.vch            sealed raw chunks (start = Unix seconds, decimal)
   1m/<start>.vch             1-minute rollup chunks
   15m/<start>.vch            15-minute rollup chunks
@@ -228,6 +229,7 @@ Sealing an hour stores it in this order:
    decode is moved aside (`.vch.bad`).
 3. The `1m` and `15m` rollups are written.
 4. The raw chunk file is written.
+5. One byte is appended to `generation`, also when a step failed.
 
 Rollups come before the raw chunk, so an existing raw chunk means its
 rollups were written; writing them again (step 3 after a crash) is harmless,
@@ -242,6 +244,28 @@ the current WAL. Until stored, a queued hour is missing from query results.
 
 A WAL write that fails part way is cut back to the last complete record
 before the next write, so that a torn record never sits in front of good ones.
+
+## Generation (`generation`)
+
+The daemon keeps the chunk files that queries read, and the series decoded
+from them, in memory (64 MiB at most; the chunks read least recently go
+first). Every writer that rewrites, moves aside or deletes sealed chunk
+files appends one byte (any byte) to `generation` after the change, never
+before: the daemon's seal and its retention and `[budget]` passes, and
+`bedside agents-backfill --apply` (when it ends, even on an error). The
+file's length counts the changes; appends are atomic, so writers in
+several processes never lose a count. Its contents mean nothing and it is
+never truncated (a few bytes per stored hour: tens of KB a year).
+
+Before each query the daemon stats `generation` and drops everything it
+holds when the length or modification time differ from the last query's.
+Its own writes drop only the files they rewrote: it appends, and keeps the
+rest when the length then is exactly one more than it saw last. Each held
+chunk is also checked against its file's length and modification time
+(chunk files are replaced by rename, never written in place), so a writer
+that does not count its change (an older bedside) is still seen. A missing
+`generation` counts as length 0. A tool that edits chunk files by hand
+should append to `generation` afterwards, or restart the daemon.
 
 ## Job files (`jobs/`)
 

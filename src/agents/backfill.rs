@@ -281,6 +281,8 @@ pub fn run(cfg: &Config, args: &crate::Args) -> io::Result<()> {
             return Err(io::Error::other(format!("{} is format {v}, newer than this build's {}", path.display(), super::FORMAT)));
         }
     }
+    // count the rewrite in the generation that a daemon's chunk cache checks
+    let _bump = apply.then(|| store::BumpOnDrop(root));
     super::prices::install(cfg);
 
     // read every log from the start with a throwaway tracker

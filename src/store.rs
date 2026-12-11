@@ -1,6 +1,6 @@
 //! Chunk files, rollup tiers, retention and range queries. See docs/FORMAT.md.
 use crate::codec::{self, Corrupt, MISSING, Put, Reader, Scratch};
-use crate::sys;
+use crate::{elog, sys};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -600,6 +600,8 @@ pub struct FileQuerySession {
     cols: Vec<i64>,
     u: Vec<u64>,
     file_buf: Vec<u8>,
+    /// (entry index, series index) of the entries a cached chunk adds
+    matches: Vec<(usize, usize)>,
 }
 
 impl FileQuerySession {
@@ -615,10 +617,23 @@ impl FileQuerySession {
         } else {
             None
         };
-        FileQuerySession { dir, tier, chunks, cursor: 0, name_idx, cols: Vec::new(), u: Vec::new(), file_buf: Vec::new() }
+        FileQuerySession { dir, tier, chunks, cursor: 0, name_idx, cols: Vec::new(), u: Vec::new(), file_buf: Vec::new(), matches: Vec::new() }
     }
 
+    /// Fill `res` from the chunk files, reading and decoding each one.
     pub fn fill(&mut self, res: &mut QueryResult) {
+        self.fill_with(res, None);
+    }
+
+    /// Fill `res` as `fill` does, taking the chunks (and the series decoded
+    /// from them) from `cache` where it holds them, and adding what it reads
+    /// to the cache. The answer is the same as `fill`'s. The caller checks
+    /// the generation first (`ChunkCache::begin`).
+    pub fn fill_cached(&mut self, res: &mut QueryResult, cache: &mut ChunkCache) {
+        self.fill_with(res, Some(cache));
+    }
+
+    fn fill_with(&mut self, res: &mut QueryResult, mut cache: Option<&mut ChunkCache>) {
         if res.nb == 0 || res.series.is_empty() {
             return;
         }
@@ -636,44 +651,125 @@ impl FileQuerySession {
             if s.saturating_add(chunk_secs) <= res.start {
                 continue;
             }
-            if read_chunk_into(&self.dir, s, &mut self.file_buf).is_err() {
-                continue;
-            }
-            let Ok(mut cr) = ChunkReader::open(&self.file_buf) else { continue };
-            // A CRC-valid header with an absurd start (far from the file name)
-            // would overflow the slot times below; it cannot hold real data.
-            if !sys::sane_time(cr.start) {
-                continue;
-            }
-            let slots = cr.slots as usize;
-            let Some(w) = slot_window(cr.start, cr.interval, slots, res) else { continue };
-            while let Ok(Some(e)) = cr.next_entry() {
-                let si = match &self.name_idx {
-                    Some(m) => match m.get(e.name.as_ref()) {
-                        Some(&i) => i,
-                        None => continue,
-                    },
-                    None => match res.series.iter().position(|r| r.name == e.name.as_ref()) {
-                        Some(i) => i,
-                        None => continue,
-                    },
-                };
-                self.cols.resize(slots * e.ncols, 0);
-                if decode_entry(&e, &mut self.cols, slots, &mut self.u).is_err() {
-                    continue;
-                }
-                let sr = &mut res.series[si];
-                if sr.scale == 0 {
-                    sr.scale = e.scale;
-                }
-                let to_scale = sr.scale;
-                if cr.kind == Kind::Raw {
-                    fold_raw(&w, &self.cols, &mut sr.aggs, e.scale, to_scale);
-                } else {
-                    fold_rollup(&w, &self.cols, slots, &mut sr.aggs, e.scale, to_scale);
-                }
+            match cache.as_deref_mut() {
+                Some(c) => self.fill_chunk_cached(s, res, c),
+                None => self.fill_chunk(s, res),
             }
         }
+    }
+
+    /// The series of `res` an entry named `name` adds to.
+    fn series_index(&self, res: &QueryResult, name: &str) -> Option<usize> {
+        match &self.name_idx {
+            Some(m) => m.get(name).copied(),
+            None => res.series.iter().position(|r| r.name == name),
+        }
+    }
+
+    fn fill_chunk(&mut self, s: i64, res: &mut QueryResult) {
+        if read_chunk_into(&self.dir, s, &mut self.file_buf).is_err() {
+            return;
+        }
+        let Ok(mut cr) = ChunkReader::open(&self.file_buf) else { return };
+        // A CRC-valid header with an absurd start (far from the file name)
+        // would overflow the slot times below; it cannot hold real data.
+        if !sys::sane_time(cr.start) {
+            return;
+        }
+        let slots = cr.slots as usize;
+        let Some(w) = slot_window(cr.start, cr.interval, slots, res) else { return };
+        while let Ok(Some(e)) = cr.next_entry() {
+            let Some(si) = self.series_index(res, &e.name) else { continue };
+            self.cols.resize(slots * e.ncols, 0);
+            if decode_entry(&e, &mut self.cols, slots, &mut self.u).is_err() {
+                continue;
+            }
+            fold_entry(cr.kind, &w, &self.cols, slots, &mut res.series[si], e.scale);
+        }
+    }
+
+    fn fill_chunk_cached(&mut self, s: i64, res: &mut QueryResult, cache: &mut ChunkCache) {
+        let path = self.dir.join(chunk_name(s));
+        // a chunk that does not fit (the chunks this query read already
+        // fill the cache) is read for this query alone
+        let mut alone = None;
+        if !cache.lookup(&path) {
+            let Some(c) = CachedChunk::load(&path) else { return };
+            if cache.make_room(c.bytes) {
+                cache.insert(path.clone(), c);
+            } else {
+                alone = Some(c);
+            }
+        }
+        let c = match alone.as_mut() {
+            Some(c) => c,
+            None => cache.map.get_mut(&path).expect("looked up or inserted above"),
+        };
+        if !sys::sane_time(c.start) {
+            return;
+        }
+        let slots = c.slots as usize;
+        let Some(w) = slot_window(c.start, c.interval, slots, res) else { return };
+        // the entries this query reads, in file order, and the memory those
+        // not yet decoded need
+        self.matches.clear();
+        let mut need = 0;
+        for (ei, e) in c.entries.iter().enumerate() {
+            let Some(si) = self.series_index(res, &e.name) else { continue };
+            self.matches.push((ei, si));
+            if matches!(e.vals, Decoded::Not) {
+                need += e.ncols * slots * std::mem::size_of::<i64>();
+            }
+        }
+        let keep = alone.is_none() && need > 0 && cache.make_room(need);
+        let c = match alone.as_mut() {
+            Some(c) => c,
+            None => cache.map.get_mut(&path).expect("make_room keeps the chunks of this query"),
+        };
+        let mut added = 0;
+        for &(ei, si) in &self.matches {
+            let e = &mut c.entries[ei];
+            if let Decoded::Not = e.vals {
+                let entry = Entry { name: std::borrow::Cow::Borrowed(""), scale: e.scale, ncols: e.ncols, body: &c.data[e.body.0..e.body.1] };
+                let n = slots * e.ncols;
+                if !keep {
+                    self.cols.resize(n, 0);
+                    if decode_entry(&entry, &mut self.cols, slots, &mut self.u).is_err() {
+                        e.vals = Decoded::Bad;
+                        continue;
+                    }
+                    fold_entry(c.kind, &w, &self.cols, slots, &mut res.series[si], e.scale);
+                    continue;
+                }
+                let mut v = vec![0; n];
+                e.vals = match decode_entry(&entry, &mut v, slots, &mut self.u) {
+                    Ok(()) => {
+                        added += n * std::mem::size_of::<i64>();
+                        Decoded::Yes(v.into_boxed_slice())
+                    }
+                    Err(_) => Decoded::Bad,
+                };
+            }
+            let Decoded::Yes(v) = &e.vals else { continue };
+            fold_entry(c.kind, &w, v, slots, &mut res.series[si], e.scale);
+        }
+        c.bytes += added;
+        if alone.is_none() {
+            cache.bytes += added;
+        }
+    }
+}
+
+/// Fold one decoded entry (at `scale`) into its series' buckets.
+fn fold_entry(kind: Kind, w: &SlotWindow, cols: &[i64], slots: usize, sr: &mut SeriesResult, scale: u32) {
+    if sr.scale == 0 {
+        sr.scale = scale;
+    }
+    let to_scale = sr.scale;
+    if kind == Kind::Raw {
+        fold_raw(w, cols, &mut sr.aggs, scale, to_scale);
+    } else {
+        fold_rollup(w, cols, slots, &mut sr.aggs, scale, to_scale);
     }
 }
 
@@ -826,6 +922,229 @@ fn fold_rollup(w: &SlotWindow, cols: &[i64], slots: usize, aggs: &mut [Agg], fro
             }
         }
         w.advance(&mut b, &mut rem);
+    }
+}
+
+// ---------------------------------------------------------------- query cache
+
+/// `<data>/generation`: every writer that rewrites or deletes sealed chunk
+/// files appends one byte to it afterwards, so its length counts the
+/// changes (appends are atomic, so writers in several processes never lose
+/// a count). See docs/FORMAT.md.
+pub const GENERATION: &str = "generation";
+
+/// The generation file's length and modification time; None while it does
+/// not exist (no change counted yet).
+pub type Generation = Option<(u64, Option<std::time::SystemTime>)>;
+
+pub fn generation(root: &Path) -> Generation {
+    let m = std::fs::metadata(root.join(GENERATION)).ok()?;
+    Some((m.len(), m.modified().ok()))
+}
+
+/// Count a change to the chunk files under `root`: call it after the
+/// change, never before. Returns the generation right after this append.
+pub fn bump_generation(root: &Path) -> io::Result<Generation> {
+    use std::io::Write;
+    let mut f = sys::private(std::fs::OpenOptions::new().append(true).create(true)).open(root.join(GENERATION))?;
+    f.write_all(b"+")?;
+    let m = f.metadata()?;
+    Ok(Some((m.len(), m.modified().ok())))
+}
+
+/// Bumps the generation of `root` when dropped: for a writer outside the
+/// daemon that may stop part way.
+pub struct BumpOnDrop<'a>(pub &'a Path);
+
+impl Drop for BumpOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = bump_generation(self.0) {
+            eprintln!("{}: {e} (a running daemon may answer from chunks read before this change)", self.0.join(GENERATION).display());
+        }
+    }
+}
+
+/// The default bound of a `ChunkCache`.
+pub const CACHE_BYTES: usize = 64 << 20;
+
+/// Chunk files read by earlier queries, with the series decoded from them,
+/// keyed by path. Bounded by `cap` bytes (the files plus the decoded
+/// values); the chunks least recently read are dropped first, but never one
+/// the current query read, so a query that reads more than the cap holds
+/// keeps the chunks it read first instead of cycling through all of them.
+///
+/// Valid while the generation stays what `begin` saw last (the daemon's own
+/// writes go through `changed`), and each chunk while its file keeps the
+/// length and modification time it was read with.
+pub struct ChunkCache {
+    map: std::collections::HashMap<PathBuf, CachedChunk>,
+    bytes: usize,
+    cap: usize,
+    /// queries begun; a chunk's `used` is the last one that read it
+    tick: u64,
+    /// the generation the contents are valid for; None: unknown (cleared
+    /// at the next `begin`)
+    seen: Option<Generation>,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+struct CachedChunk {
+    /// length and modification time of the file read
+    stamp: (u64, Option<std::time::SystemTime>),
+    /// the whole file, CRC verified
+    data: Box<[u8]>,
+    kind: Kind,
+    start: i64,
+    interval: u32,
+    slots: u32,
+    /// in file order, up to the first that does not parse (as ChunkReader)
+    entries: Vec<CachedEntry>,
+    /// memory held: the file, the entries and the values decoded
+    bytes: usize,
+    used: u64,
+}
+
+struct CachedEntry {
+    name: Box<str>,
+    scale: u32,
+    ncols: usize,
+    /// the encoded columns: data[body.0..body.1]
+    body: (usize, usize),
+    vals: Decoded,
+}
+
+enum Decoded {
+    /// not decoded yet (no query read it, or it did not fit)
+    Not,
+    /// does not decode: skipped, as an uncached read skips it
+    Bad,
+    /// the columns (ncols * slots values, column-major)
+    Yes(Box<[i64]>),
+}
+
+impl CachedChunk {
+    /// Read and index the chunk at `path`; None when it cannot be read or
+    /// fails its CRC (it is skipped then, as an uncached read skips it).
+    fn load(path: &Path) -> Option<CachedChunk> {
+        use std::io::Read;
+        const MAX: usize = 256 << 20;
+        let mut f = std::fs::File::open(path).ok()?;
+        // the file read: chunk files are replaced by rename, never written
+        // in place
+        let m = f.metadata().ok()?;
+        // sized up front, so that boxing it below does not reallocate
+        let mut data = Vec::with_capacity((m.len() as usize).min(MAX));
+        if (&mut f).take(MAX as u64 + 1).read_to_end(&mut data).ok()? > MAX {
+            return None;
+        }
+        let data = data.into_boxed_slice();
+        let mut cr = ChunkReader::open(&data).ok()?;
+        let mut entries = Vec::with_capacity(cr.nseries.min(4096) as usize);
+        let base = data.as_ptr() as usize;
+        // the boxed file, this struct and its key (a copy of `path`)
+        let mut bytes = data.len() + std::mem::size_of::<CachedChunk>() + path.as_os_str().len();
+        while let Ok(Some(e)) = cr.next_entry() {
+            let at = e.body.as_ptr() as usize - base;
+            bytes += e.name.len();
+            entries.push(CachedEntry { name: e.name.into(), scale: e.scale, ncols: e.ncols, body: (at, at + e.body.len()), vals: Decoded::Not });
+        }
+        // the header's series count only sized the vector: keep (and count)
+        // room for the entries that parsed, not for the ones it claimed
+        entries.shrink_to_fit();
+        bytes += entries.capacity() * std::mem::size_of::<CachedEntry>();
+        let (kind, start, interval, slots) = (cr.kind, cr.start, cr.interval, cr.slots);
+        Some(CachedChunk { stamp: (m.len(), m.modified().ok()), data, kind, start, interval, slots, entries, bytes, used: 0 })
+    }
+}
+
+impl ChunkCache {
+    pub fn new(cap: usize) -> Self {
+        ChunkCache { map: Default::default(), bytes: 0, cap, tick: 0, seen: None, hits: 0, misses: 0 }
+    }
+
+    /// Memory held (bytes).
+    #[cfg(test)]
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.bytes = 0;
+    }
+
+    /// Start a query on the data under `root`: drop everything when the
+    /// generation changed since the last query (one stat).
+    pub fn begin(&mut self, root: &Path) {
+        self.tick += 1;
+        let g = generation(root);
+        if self.seen != Some(g) {
+            self.clear();
+            self.seen = Some(g);
+        }
+    }
+
+    /// This process rewrote (or moved aside) the chunk files `paths`, or
+    /// deleted chunk files: forget those, bump the generation, and keep the
+    /// rest unless another writer bumped it too.
+    pub fn changed(&mut self, root: &Path, paths: &[PathBuf]) {
+        for p in paths {
+            if let Some(c) = self.map.remove(p) {
+                self.bytes -= c.bytes;
+            }
+        }
+        let len = |g: Generation| g.map_or(0, |(n, _)| n);
+        self.seen = match (self.seen, bump_generation(root)) {
+            // nobody else appended since `begin` saw `before`
+            (Some(before), Ok(after)) if len(after) == len(before) + 1 => Some(after),
+            (_, Err(e)) => {
+                elog!("{}: {e}", root.join(GENERATION).display());
+                None
+            }
+            _ => None,
+        };
+    }
+
+    /// Whether `path` is cached and unchanged (one stat); marks it read by
+    /// this query.
+    fn lookup(&mut self, path: &Path) -> bool {
+        let Some(c) = self.map.get_mut(path) else {
+            self.misses += 1;
+            return false;
+        };
+        let now = std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
+        if now != Some(c.stamp) {
+            let b = c.bytes;
+            self.map.remove(path);
+            self.bytes -= b;
+            self.misses += 1;
+            return false;
+        }
+        c.used = self.tick;
+        self.hits += 1;
+        true
+    }
+
+    fn insert(&mut self, path: PathBuf, mut c: CachedChunk) {
+        c.used = self.tick;
+        self.bytes += c.bytes;
+        if let Some(old) = self.map.insert(path, c) {
+            self.bytes -= old.bytes;
+        }
+    }
+
+    /// Drop the chunks least recently read until `need` more bytes fit,
+    /// never one this query read; false when they would still not fit.
+    fn make_room(&mut self, need: usize) -> bool {
+        while self.bytes + need > self.cap {
+            let Some(p) = self.map.iter().filter(|(_, c)| c.used < self.tick).min_by_key(|(_, c)| c.used).map(|(p, _)| p.clone()) else {
+                return false;
+            };
+            let c = self.map.remove(&p).expect("found above");
+            self.bytes -= c.bytes;
+        }
+        true
     }
 }
 
@@ -1160,5 +1479,263 @@ mod tests {
             w.add_series(&mut s, &e.name, e.scale, &cols.refs()).unwrap();
         }
         assert!(w.finish() == after, "the same bytes as encoding every series again");
+    }
+
+    /// Every bucket of `a` and `b` is the same, bit for bit.
+    fn assert_same(a: &QueryResult, b: &QueryResult, what: &str) {
+        assert_eq!((a.start, a.step, a.nb, &a.tier), (b.start, b.step, b.nb, &b.tier), "{what}");
+        assert_eq!(a.series.len(), b.series.len(), "{what}");
+        for (x, y) in a.series.iter().zip(&b.series) {
+            assert_eq!((&x.name, x.scale), (&y.name, y.scale), "{what}");
+            for (i, (g, w)) in x.aggs.iter().zip(&y.aggs).enumerate() {
+                assert_eq!((g.n, g.min, g.max, g.sum.to_bits()), (w.n, w.min, w.max, w.sum.to_bits()), "{what}: {} bucket {i}", x.name);
+            }
+        }
+    }
+
+    fn cached_query(root: &Path, tier: &Tier, names: &[&str], start: i64, end: i64, step: u32, cache: &mut ChunkCache) -> QueryResult {
+        let mut res = QueryResult::new(names, start, end, step, tier.name);
+        cache.begin(root);
+        FileQuerySession::new(root, *tier, names).fill_cached(&mut res, cache);
+        res
+    }
+
+    fn uncached_query(root: &Path, tier: &Tier, names: &[&str], start: i64, end: i64, step: u32) -> QueryResult {
+        let mut res = QueryResult::new(names, start, end, step, tier.name);
+        query_files(root, tier, &mut res);
+        res
+    }
+
+    /// Six raw hours with a few series (one at another scale, one twice in
+    /// a chunk, one whose columns do not decode), their rollups, and a
+    /// chunk file that is not one. Returns the first hour.
+    fn cache_data(root: &Path) -> i64 {
+        let tiers = Tiers::default();
+        let mut s = Scratch::new();
+        let mut rng = codec::Rng(5);
+        let day: i64 = 1_796_515_200;
+        let raw_dir = tier_dir(root, "raw");
+        sys::mkdirp(&raw_dir).unwrap();
+        for h in 0..6 {
+            let start = day + h * 3600;
+            let mut series = Vec::new();
+            for (name, scale) in [("a", 1u32), ("b", if h % 2 == 0 { 10 } else { 100 }), ("c", 1), ("a", 1)] {
+                let vals: Vec<i64> = (0..3600).map(|i| if (i + h) % 13 == 2 { MISSING } else { rng.range(-1000, 1_000_000) }).collect();
+                series.push(OwnedSeries { name: name.into(), scale, vals });
+            }
+            let mut w = ChunkWriter::new(Kind::Raw, start, 1, 3600);
+            for o in &series {
+                w.add_series(&mut s, &o.name, o.scale, &[&o.vals]).unwrap();
+            }
+            w.add_encoded("bad", 1, &[9, 9, 9]);
+            sys::write_atomic(&raw_dir, &chunk_name(start), &w.finish()).unwrap();
+            let raws: Vec<RawSeries> = series.iter().map(|o| RawSeries { name: &o.name, scale: o.scale, vals: &o.vals }).collect();
+            for t in tiers.rollups() {
+                rollup_into(&mut s, root, &t, start, 1, &raws).unwrap();
+            }
+        }
+        sys::write_atomic(&raw_dir, &chunk_name(day + 6 * 3600), b"junk").unwrap();
+        day
+    }
+
+    #[test]
+    fn cached_queries_answer_as_uncached_ones_and_hit_the_cache() {
+        let root = TmpDir::new("qcache");
+        let root = &root.0;
+        let day = cache_data(root);
+        let tiers = Tiers::default();
+        let many: Vec<String> = (0..12).map(|i| format!("m{i}")).collect();
+        let mut many: Vec<&str> = many.iter().map(|s| s.as_str()).collect();
+        many.extend(["c", "a", "bad"]);
+        let queries: Vec<(Tier, &[&str], i64, i64, u32)> = vec![
+            (tiers.raw, &["a", "b"], day, day + 7 * 3600, 1),
+            (tiers.raw, &["b", "a", "bad", "zz"], day + 13, day + 5 * 3600 + 7, 7),
+            (tiers.raw, &["c"], day + 3590, day + 3700, 3600),
+            (tiers.raw, &many, day, day + 7 * 3600, 60),
+            (tiers.m1, &["a", "b", "c"], day, day + 86400, 60),
+            (tiers.m1, &["b"], day + 59, day + 20000, 90),
+            (tiers.m15, &["a", "c", "b"], day - 86400, day + 7 * 86400, 900),
+            (tiers.m15, &many, day, day + 86400, 3600),
+        ];
+        for cap in [CACHE_BYTES, 300_000, 1] {
+            let mut cache = ChunkCache::new(cap);
+            for round in 0..3 {
+                let (h0, m0) = (cache.hits, cache.misses);
+                for (t, names, s0, e0, step) in &queries {
+                    let want = uncached_query(root, t, names, *s0, *e0, *step);
+                    let got = cached_query(root, t, names, *s0, *e0, *step, &mut cache);
+                    assert_same(&got, &want, &format!("cap {cap} round {round} {} {s0}..{e0} step {step}", t.name));
+                    assert!(cache.bytes() <= cap, "{} > {cap}", cache.bytes());
+                }
+                if cap == CACHE_BYTES && round > 0 {
+                    // only the file that is not a chunk is read again (by
+                    // the two queries that reach it)
+                    assert!(cache.hits > h0 && cache.misses == m0 + 2, "round {round}: {} hits, {} misses", cache.hits - h0, cache.misses - m0);
+                }
+            }
+        }
+        // a session reused across time slices (report.rs's export)
+        let mut cache = ChunkCache::new(CACHE_BYTES);
+        for _ in 0..2 {
+            cache.begin(root);
+            let mut sess = FileQuerySession::new(root, tiers.raw, &["a", "b"]);
+            let mut plain = FileQuerySession::new(root, tiers.raw, &["a", "b"]);
+            let mut got = QueryResult::new(&["a", "b"], day, day, 10, "raw");
+            let mut want = QueryResult::new(&["a", "b"], day, day, 10, "raw");
+            for k in 0..7 {
+                let (s0, s1) = (day + k * 3600, day + (k + 1) * 3600 - 1800 * (k % 2));
+                got.reset(s0, s1);
+                want.reset(s0, s1);
+                sess.fill_cached(&mut got, &mut cache);
+                plain.fill(&mut want);
+                assert_same(&got, &want, &format!("slice {k}"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_query_that_reads_more_than_the_cap_keeps_what_it_read_first() {
+        let root = TmpDir::new("qcap");
+        let root = &root.0;
+        let day = cache_data(root);
+        let raw = Tiers::default().raw;
+        let mut cache = ChunkCache::new(200_000);
+        let q = |cache: &mut ChunkCache| cached_query(root, &raw, &["a", "b", "c"], day, day + 6 * 3600, 60, cache);
+        let first = q(&mut cache);
+        assert!(cache.bytes() <= 200_000 && cache.bytes() > 0, "{}", cache.bytes());
+        let (h, m) = (cache.hits, cache.misses);
+        let again = q(&mut cache);
+        assert_same(&again, &first, "again");
+        assert!(cache.hits > h && cache.misses > m, "some chunks fit, the others are read again");
+        assert!(cache.bytes() <= 200_000);
+    }
+
+    #[test]
+    fn a_rewrite_by_another_writer_is_read_after_it() {
+        let root = TmpDir::new("qrewrite");
+        let root = &root.0;
+        let m1 = Tiers::default().m1;
+        let day: i64 = 1_796_515_200;
+        let mut s = Scratch::new();
+        let write = |s: &mut Scratch, v: i64| {
+            // the same size each time: only the modification time differs
+            let vals = vec![v; 3600];
+            rollup_into(s, root, &m1, day, 1, &[RawSeries { name: "x", scale: 1, vals: &vals }]).unwrap();
+        };
+        write(&mut s, 100);
+        let mut cache = ChunkCache::new(CACHE_BYTES);
+        let max = |cache: &mut ChunkCache| cached_query(root, &m1, &["x"], day, day + 3600, 3600, cache).series[0].aggs[0].max;
+        assert_eq!(max(&mut cache), 100);
+        assert_eq!(max(&mut cache), 100);
+        assert!(cache.bytes() > 0);
+        // another process rewrites the chunk and counts it: all is dropped
+        write(&mut s, 200);
+        bump_generation(root).unwrap();
+        cache.begin(root);
+        assert_eq!(cache.bytes(), 0, "the generation changed");
+        assert_eq!(max(&mut cache), 200);
+        // one that does not count it (an older bedside) is caught by the
+        // file's changed modification time
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        write(&mut s, 300);
+        assert_eq!(max(&mut cache), 300);
+        assert_same(&cached_query(root, &m1, &["x"], day, day + 86400, 60, &mut cache), &uncached_query(root, &m1, &["x"], day, day + 86400, 60), "after");
+        // a writer of this process forgets what it wrote and keeps the rest
+        let day2 = day + 86400;
+        let vals = vec![7; 3600];
+        rollup_into(&mut s, root, &m1, day2, 1, &[RawSeries { name: "x", scale: 1, vals: &vals }]).unwrap();
+        let _ = cached_query(root, &m1, &["x"], day, day + 2 * 86400, 60, &mut cache);
+        let len = |r: &Path| generation(r).map_or(0, |g| g.0);
+        let g0 = len(root);
+        write(&mut s, 400);
+        cache.changed(root, &[tier_dir(root, m1.name).join(chunk_name(day))]);
+        assert_eq!(len(root), g0 + 1);
+        let held = cache.bytes();
+        assert!(held > 0, "the other day is kept");
+        let (h, m) = (cache.hits, cache.misses);
+        assert_eq!(max(&mut cache), 400);
+        assert_eq!((cache.hits, cache.misses), (h, m + 1));
+        // ... unless another writer counted a change meanwhile
+        bump_generation(root).unwrap();
+        cache.changed(root, &[]);
+        cache.begin(root);
+        assert_eq!(cache.bytes(), 0);
+    }
+
+    #[test]
+    fn a_seal_racing_queries_never_mixes_versions_within_a_chunk() {
+        // one process rewrites a rollup chunk over and over (each version
+        // holds "a" = "b" = k everywhere) while another queries it through
+        // a cache; every answer is one version, and the last is the last
+        let root = TmpDir::new("qrace");
+        let root = &root.0;
+        let m15 = Tiers::default().m15;
+        let week = m15.chunk_start(1_796_515_200);
+        let write = |s: &mut Scratch, k: i64| {
+            // a whole day at once: one file write per version
+            let vals = vec![k; 86400];
+            let raws = [RawSeries { name: "a", scale: 1, vals: &vals }, RawSeries { name: "b", scale: 1, vals: &vals }];
+            rollup_into(s, root, &m15, week, 1, &raws).unwrap();
+        };
+        write(&mut Scratch::new(), 0);
+        const N: i64 = 40;
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                let mut s = Scratch::new();
+                for k in 1..=N {
+                    write(&mut s, k);
+                    bump_generation(root).unwrap();
+                }
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            let mut cache = ChunkCache::new(CACHE_BYTES);
+            let mut last = -1;
+            loop {
+                let finished = done.load(std::sync::atomic::Ordering::SeqCst);
+                let r = cached_query(root, &m15, &["a", "b"], week, week + 86400, 3600, &mut cache);
+                let k = r.series[0].aggs[0].max;
+                for sr in &r.series {
+                    assert!(sr.aggs[..24].iter().all(|g| g.min == k && g.max == k), "one version per answer");
+                }
+                assert!(k >= last, "versions only move forward");
+                last = k;
+                if finished {
+                    break;
+                }
+            }
+            assert_eq!(last, N);
+        });
+    }
+
+    #[test]
+    fn a_header_claiming_more_series_than_parse_is_charged_for_what_is_kept() {
+        // a CRC-valid chunk whose header claims 4096 series but holds one
+        let root = TmpDir::new("qclaim");
+        let dir = tier_dir(&root.0, "raw");
+        sys::mkdirp(&dir).unwrap();
+        let mut s = Scratch::new();
+        let day: i64 = 1_796_515_200;
+        let vals = vec![5i64; 3600];
+        let mut w = ChunkWriter::new(Kind::Raw, day, 1, 3600);
+        w.add_series(&mut s, "x", 1, &[&vals]).unwrap();
+        let mut data = w.finish();
+        data.truncate(data.len() - 4);
+        data[24..28].copy_from_slice(&4096u32.to_le_bytes());
+        let crc = codec::crc32(&data);
+        data.u32le(crc);
+        sys::write_atomic(&dir, &chunk_name(day), &data).unwrap();
+        let path = dir.join(chunk_name(day));
+        let c = CachedChunk::load(&path).unwrap();
+        assert_eq!((c.entries.len(), c.entries.capacity()), (1, 1));
+        let held = data.len() + std::mem::size_of::<CachedChunk>() + path.as_os_str().len() + std::mem::size_of::<CachedEntry>() + 1;
+        assert_eq!(c.bytes, held);
+        // the query reads it like any other, and the cache counts it so
+        let raw = Tiers::default().raw;
+        let mut cache = ChunkCache::new(CACHE_BYTES);
+        let got = cached_query(&root.0, &raw, &["x"], day, day + 3600, 3600, &mut cache);
+        assert_same(&got, &uncached_query(&root.0, &raw, &["x"], day, day + 3600, 3600), "claimed");
+        assert_eq!(got.series[0].aggs[0].n, 3600);
+        assert_eq!(cache.bytes(), held + 3600 * 8);
     }
 }
