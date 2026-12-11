@@ -44,9 +44,9 @@ Notes:
   fuzz tests slow.
 - Peak RSS on mac comes from `/usr/bin/time -l`, which reports the largest
   child, rustc. On gpu-box it comes from `getrusage` of the children.
-- CI on GitHub Actions (ubuntu-latest and macos-latest: test, clippy,
-  release build, collector and daemon smoke tests) takes about 1 min 20 s
-  per push. Zig's CI takes about 3 min.
+- CI on GitHub Actions (ubuntu-latest, macos-latest and windows-latest:
+  `cargo fmt --check`, test, clippy, release build, collector and daemon
+  smoke tests) takes about 1 min 20 s per push. Zig's CI takes about 3 min.
 
 ### Binary size
 
@@ -323,9 +323,12 @@ There were no panics or crashes on the test hosts.
 - **Edition 2024:** `extern` blocks must be `unsafe extern`; let-chains
   (`if let … && …`) are stable and shortened several parsers; `std::env`
   setters are `unsafe`, but they are not used.
-- **rustfmt:** the code uses wider lines than rustfmt's default of 100. The
-  forks noticed that `cargo fmt --check` would rewrap everything, so CI
-  does not run it.
+- **rustfmt:** `cargo fmt` is the standard and CI runs `cargo fmt
+  --check`. `rustfmt.toml` keeps the code's wide lines (`max_width = 160`,
+  `use_small_heuristics = "Max"`); with rustfmt's defaults the first run
+  rewrote 57 files (+14k lines), with this config 50 files (+1.1k/-0.6k).
+  The mechanical reformat is listed in `.git-blame-ignore-revs`
+  (`git config blame.ignoreRevsFile .git-blame-ignore-revs`).
 - **Cross-compiling.** Zig cross-compiles to Linux from the Mac with no
   setup. Rust needs a target toolchain and a linker (for example
   `cargo-zigbuild`), so the Linux binaries were built on gpu-box instead.
