@@ -252,7 +252,7 @@ fn check_value(name: &str, val: Val, v: &str) -> Result<(), String> {
 /// tables: every option must be one its command takes, with a valid value,
 /// and the command at most as many arguments as it takes. Err is the
 /// message for the usage error (exit code 2), starting with "bedside".
-fn parse_args(list: &[String]) -> Result<Args, String> {
+pub(crate) fn parse_args(list: &[String]) -> Result<Args, String> {
     let mut a = Args { opts: Vec::new(), pos: Vec::new() };
     let mut i = 0;
     while i < list.len() {
