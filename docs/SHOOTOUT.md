@@ -1404,11 +1404,20 @@ test lines). Data: `builds-dec11.csv`, `build-disk-dec11.csv`,
   timing, not protocol. [PARITY.md](PARITY.md) already records that
   Python needs 4.2 s to read the burst; under load, Go and Common Lisp
   are now as close to the limit.
-- **gpu-box**: the full run started at 22:50 on 10 December and was
-  restarted twice (see the deviations). Its third run started at 01:27 on
-  11 December, on kernel 7.3.6. Its results go in `parity-gpu-dec11.csv`;
-  until that file exists, the site's gpu-box parity table falls back to
-  the 7 December run of the original eleven and says so.
+- **gpu-box** (third run, 01:27 to 04:00 on 11 December, kernel 7.3.6;
+  the first two were cut off by gpu-box's shutdown at 23:11 and by the
+  system-update reboot of both Linux hosts at 01:24, see the deviations):
+  Rust, C, C++, Odin, Go, Nim, Swift, Objective-C, TypeScript and C#
+  matched Zig in every check group. The other five differed in one or two
+  groups, for two reasons, neither a protocol difference:
+  - timing under load: Python missed the same 1.5 MiB burst as on the
+    Mac, and Common Lisp also timed out on a 65,535-series query. Rerun
+    alone, Common Lisp matched Zig; Python still needs longer than the
+    5-second probe on gpu-box, as [PARITY.md](PARITY.md) records;
+  - clock-anchored summaries: Java, Kotlin/Native, Kotlin/JVM and Common
+    Lisp start 1 to 2 s after Zig and their summary windows end at "now",
+    so only the start and end times differ (the end minute in the text
+    output). Every other field matched, and a recheck reproduced it.
 
 **Deviations, in order.**
 - The Mac ports were rebuilt and reinstalled at 19:53 to 19:54, on battery
@@ -1484,8 +1493,8 @@ Builds: [builds-dec11.csv](shootout/builds-dec11.csv),
 [binaries-dec11.csv](shootout/binaries-dec11.csv),
 [loc-dec11.csv](shootout/loc-dec11.csv),
 [toolchains-dec11.csv](shootout/toolchains-dec11.csv). Parity:
-[parity-mac-dec11.csv](shootout/parity-mac-dec11.csv) (gpu-box:
-`parity-gpu-dec11.csv`, to come). Raw samples: `shootout/raw/*-dec11/`.
+[parity-mac-dec11.csv](shootout/parity-mac-dec11.csv),
+[parity-gpu-dec11.csv](shootout/parity-gpu-dec11.csv). Raw samples: `shootout/raw/*-dec11/`.
 `shootout/CURRENT` is `dec11`, so the site shows these files.
 
 ## 10 December: sixteen implementations, leveled
