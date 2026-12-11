@@ -1,21 +1,21 @@
 //! `bedside daemon`: sample every interval, append to the store, serve the
 //! read-only API on a Unix socket and optional TCP listeners.
+use crate::agents;
 use crate::auth::{self, Mode};
 use crate::codec::{MISSING, Put, Reader};
 use crate::collect::Collector;
 use crate::config::Config;
 use crate::db::Db;
-use crate::agents;
 use crate::jobs::Tracker;
 use crate::plug::Plug;
 use crate::procs;
 use crate::proto::{self, check_query, req, resp};
 use crate::series::{Registry, Sample};
+use crate::sys::{AsRawFd, LocalListener, RawFd};
 use crate::{elog, sys};
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
-use crate::sys::{AsRawFd, RawFd, LocalListener};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -535,11 +535,7 @@ impl<'a> Daemon<'a> {
         db.sync_every_ns = cfg.fsync_seconds as u64 * 1_000_000_000;
         let mut reg = Registry::new();
         let col = Collector::new(&mut reg)?;
-        let plug = if cfg.plug.url.is_empty() {
-            None
-        } else {
-            Plug::new(&cfg.plug, &mut reg).map_err(|e| elog!("plug: {e}")).ok()
-        };
+        let plug = if cfg.plug.url.is_empty() { None } else { Plug::new(&cfg.plug, &mut reg).map_err(|e| elog!("plug: {e}")).ok() };
         let jobs = if cfg.jobs { Some(Tracker::new(cfg)?) } else { None };
         agents::prices::set_extra(cfg.agent_prices.clone());
         let agents = cfg.agents.then(|| agents::Tracker::new(agents::Opts::from_config(cfg)));
@@ -588,12 +584,7 @@ impl<'a> Daemon<'a> {
 
     fn build_info(&mut self) {
         let c = self.cfg;
-        let mut s = format!(
-            "host={}\nversion={VERSION}\nproto={}\ninterval={}\nsource=daemon\nimpl=bedside\n",
-            self.host,
-            proto::VERSION,
-            c.interval
-        );
+        let mut s = format!("host={}\nversion={VERSION}\nproto={}\ninterval={}\nsource=daemon\nimpl=bedside\n", self.host, proto::VERSION, c.interval);
         self.col.info(&mut s);
         if let Some(p) = c.price_per_kwh {
             s += &format!("price_per_kwh={p}\ncurrency={}\n", c.currency);
@@ -1130,11 +1121,7 @@ pub fn main(cfg: &Config) -> io::Result<()> {
         elog!("TCP API auth: {}", d.auth_mode().name());
     }
     d.run()?;
-    elog!(
-        "stopping after {} samples (avg {} us/sample)",
-        d.ticks,
-        d.sample_ns_total.checked_div(d.ticks).unwrap_or(0) / 1000
-    );
+    elog!("stopping after {} samples (avg {} us/sample)", d.ticks, d.sample_ns_total.checked_div(d.ticks).unwrap_or(0) / 1000);
     Ok(())
 }
 

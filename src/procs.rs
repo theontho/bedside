@@ -1208,10 +1208,7 @@ impl Scanner {
         let ttl = 8 + (pid as u32 % 5);
         let hit = start != 0
             && self.meta.get(&pid).is_some_and(|m| {
-                m.start == start
-                    && self.scan_gen.wrapping_sub(m.epoch) < ttl
-                    && (!args || m.args.is_some())
-                    && (!sys::IS_LINUX || m.name == self.list[i].name)
+                m.start == start && self.scan_gen.wrapping_sub(m.epoch) < ttl && (!args || m.args.is_some()) && (!sys::IS_LINUX || m.name == self.list[i].name)
             });
         (start, hit)
     }
@@ -1239,11 +1236,7 @@ impl Scanner {
         #[cfg(target_os = "macos")]
         let helper_meta: HashMap<i32, crate::macos_helper::MetaRow, sys::FastBuildHasher> = if self.helper.is_active() {
             let missed: Vec<i32> = top.iter().filter(|&&i| !self.meta_hit(i, o.args).1).map(|&i| self.list[i].pid).collect();
-            if missed.is_empty() {
-                HashMap::default()
-            } else {
-                self.helper.meta(&missed, o.args).unwrap_or_default().into_iter().map(|r| (r.pid, r)).collect()
-            }
+            if missed.is_empty() { HashMap::default() } else { self.helper.meta(&missed, o.args).unwrap_or_default().into_iter().map(|r| (r.pid, r)).collect() }
         } else {
             HashMap::default()
         };
@@ -1275,7 +1268,11 @@ impl Scanner {
             #[cfg(windows)]
             let (user, args) = (
                 crate::win::procs::user_of(pid as u32).unwrap_or_default(),
-                if o.args { crate::win::command_line(pid as u32, &mut Vec::new()).map(|a| sys::str_prefix(&a, 512).to_string()).unwrap_or_default() } else { String::new() },
+                if o.args {
+                    crate::win::command_line(pid as u32, &mut Vec::new()).map(|a| sys::str_prefix(&a, 512).to_string()).unwrap_or_default()
+                } else {
+                    String::new()
+                },
             );
             #[cfg(unix)]
             let mut user = String::new();
@@ -1473,11 +1470,7 @@ pub fn act(pid: i32, a: PAction) -> Result<String, String> {
                 false => Err(format!("cannot {name} pid {pid}: {e}")),
             };
             #[cfg(unix)]
-            if sent {
-                Ok(format!("sent SIG{name} to pid {pid}"))
-            } else {
-                Err(format!("cannot SIG{name} pid {pid}: {e}"))
-            }
+            if sent { Ok(format!("sent SIG{name} to pid {pid}")) } else { Err(format!("cannot SIG{name} pid {pid}: {e}")) }
         }
         #[cfg(windows)]
         PAction::Renice(d) => {
@@ -1877,7 +1870,18 @@ mod tests {
     #[test]
     fn p_payload_round_trip() {
         let mut b = String::from("sort=mem\nkeys=cpu,mem,disk,energy\nenergy=est\nprocs=412\nunreadable=3\nwindow=1.00\ninterval=4\nfuture=ignored\n\n");
-        let mut p = Proc { pid: 77, cpu: Some(12.34), mem: Some(1 << 30), rd: Some(512.0), wr: None, watts: Some(1.5), time_s: Some(65.432), rdtot: Some(4096), wrtot: Some(0), ..Default::default() };
+        let mut p = Proc {
+            pid: 77,
+            cpu: Some(12.34),
+            mem: Some(1 << 30),
+            rd: Some(512.0),
+            wr: None,
+            watts: Some(1.5),
+            time_s: Some(65.432),
+            rdtot: Some(4096),
+            wrtot: Some(0),
+            ..Default::default()
+        };
         p.set_name(b"my\tproc");
         write_row(&mut b, &p, "alice", "my proc --flag\twith tab");
         b += "88\tbob\t1.0\t-\t-\t-\t-\t-\t-\tsh\t\textra\tcolumns\n";
@@ -2110,7 +2114,11 @@ mod tests {
 
     #[test]
     fn time_key_menu_actions_and_status_detail() {
-        let list = vec![Proc { pid: 1, time_s: Some(5.0), ..Default::default() }, Proc { pid: 2, time_s: Some(50.0), ..Default::default() }, Proc { pid: 3, ..Default::default() }];
+        let list = vec![
+            Proc { pid: 1, time_s: Some(5.0), ..Default::default() },
+            Proc { pid: 2, time_s: Some(50.0), ..Default::default() },
+            Proc { pid: 3, ..Default::default() },
+        ];
         let top = top_n(&list, Key::Time, 3);
         assert_eq!(top.iter().map(|&i| list[i].pid).collect::<Vec<_>>(), vec![2, 1, 3]);
         assert_eq!(Key::from_u8(5), Some(Key::Time));
@@ -2130,14 +2138,23 @@ mod tests {
             assert_eq!(PAction::Signal(sig::SIGTERM, "end").label(), "end");
             assert_eq!(PAction::Renice(5).label(), "priority down");
             use crate::win::procs::{priority_name, step_nice};
-            assert_eq!([step_nice(0, true), step_nice(10, true), step_nice(19, true), step_nice(10, false), step_nice(-10, false), step_nice(-20, true)], [10, 19, 19, 0, -10, -5]);
-            assert_eq!([priority_name(19), priority_name(10), priority_name(0), priority_name(-5), priority_name(-10)], ["low", "below normal", "normal", "above normal", "high"]);
+            assert_eq!(
+                [step_nice(0, true), step_nice(10, true), step_nice(19, true), step_nice(10, false), step_nice(-10, false), step_nice(-20, true)],
+                [10, 19, 19, 0, -10, -5]
+            );
+            assert_eq!(
+                [priority_name(19), priority_name(10), priority_name(0), priority_name(-5), priority_name(-10)],
+                ["low", "below normal", "normal", "above normal", "high"]
+            );
         }
         assert_eq!(PAction::from_menu_key(b'-'), Some(PAction::Renice(-RENICE_STEP)));
         assert!(act(1, PAction::Signal(sig::SIGCONT, "CONT")).is_err());
         assert!(act(0, PAction::Renice(5)).is_err());
         let mut d = Inspect::default();
-        parse_status_detail("Name:\tx\nVmSwap:\t     8 kB\nRssAnon:\t    1024 kB\nRssFile:\t  512 kB\nRssShmem:\t       0 kB\nvoluntary_ctxt_switches:\t12\nnonvoluntary_ctxt_switches:\t3\n", &mut d);
+        parse_status_detail(
+            "Name:\tx\nVmSwap:\t     8 kB\nRssAnon:\t    1024 kB\nRssFile:\t  512 kB\nRssShmem:\t       0 kB\nvoluntary_ctxt_switches:\t12\nnonvoluntary_ctxt_switches:\t3\n",
+            &mut d,
+        );
         assert_eq!((d.anon, d.file, d.shmem, d.swap, d.ctx), (Some(1 << 20), Some(512 << 10), Some(0), Some(8 << 10), Some((12, 3))));
         assert_eq!([fd_kind(b"socket:[123]"), fd_kind(b"/dev/null"), fd_kind(b"pipe:[9]"), fd_kind(b"anon_inode:[eventfd]")], [0, 1, 2, 3]);
     }

@@ -68,7 +68,6 @@ fn new_socket(af: i32) -> io::Result<SOCKET> {
     if s == INVALID_SOCKET { Err(last_err()) } else { Ok(s) }
 }
 
-
 /// A connected pair of loopback TCP sockets, as socketpair() would give:
 /// the listener lives only until its own connection is accepted, and a
 /// connection from anyone else meanwhile is dropped.

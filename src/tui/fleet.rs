@@ -3,16 +3,16 @@
 //! is shown, separate from the main single-host connection) with the same
 //! reconnect backoff as the main view, and a short in-memory history per
 //! host from live frames.
-use super::btop::{self, Reg, Rect, gtext, hi_st, paint_theme, pct_style, st_, t, tag, tag_r, title_st, warn_st};
+use super::btop::{self, Rect, Reg, gtext, hi_st, paint_theme, pct_style, st_, t, tag, tag_r, title_st, warn_st};
 use super::graph::{self, ColorBy, Grad};
+use super::input::{Act, Hint, Hits, Nav};
 use super::term::{Ink, Screen, Style};
 use super::{Dir, GpuKind, Hist, Info, gpus_of, human, power_of, sf, ulen, watts_str};
 use crate::config::Host as CfgHost;
 use crate::proto::{self, Conn, ConnError, Stream, resp};
-use super::input::{Act, Hint, Hits, Nav};
 use crate::sys;
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use crate::sys::AsRawFd;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc;
 
 /// Hosts the fleet view connects to and shows (more are counted in the
@@ -21,7 +21,8 @@ pub const MAX_HOSTS: usize = 256;
 const MAX_ADDRS: usize = 8;
 const MAX_GPU_ROWS: usize = 2;
 const PREFILL_SAMPLES: i64 = 300;
-const PREFILL_NAMES: [&str; 14] = ["cpu", "mem.used", "mem.total", "p.sys", "p.cpu", "p.gpu", "p.ane", "p.dram", "p.display", "p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx", "p.pkg"];
+const PREFILL_NAMES: [&str; 14] =
+    ["cpu", "mem.used", "mem.total", "p.sys", "p.cpu", "p.gpu", "p.ane", "p.dram", "p.display", "p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx", "p.pkg"];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HostState {
@@ -1016,7 +1017,15 @@ fn meter_row(s: &mut Screen, g: Reg, label: &str, pct: Option<f64>, hist: &Hist,
     }
     g.text_r(s, lw + mw + 5, 0, &pt, pct_style(pct));
     if spark > 0 {
-        g.graph_at(s, lw + mw + 6, 0, spark, 1, hist, graph::Opts { top: 100.0, color: ColorBy::Value, grad, baseline: Some(t().inactive_fg), ..graph::Opts::default() });
+        g.graph_at(
+            s,
+            lw + mw + 6,
+            0,
+            spark,
+            1,
+            hist,
+            graph::Opts { top: 100.0, color: ColorBy::Value, grad, baseline: Some(t().inactive_fg), ..graph::Opts::default() },
+        );
     }
     if !right.is_empty() {
         g.text_r(s, w, 0, right, Style::PLAIN);
@@ -1117,13 +1126,20 @@ mod tests {
             h.reconnect_at_ns = sys::mono_ns() + 4_000_000_000;
             return;
         }
-        let names = ["cpu", "load1", "t.cpu", "mem.total", "mem.used", "mem.free", "mem.app", "mem.wired", "mem.comp", "mem.cache", "g0.u", "g0.mem", "g0.memt", "g0.t", "g0.pw", "g0.pl", "p.pkg", "d.nvme0n1.u", "n.eno1.rx", "n.eno1.tx"];
+        let names = [
+            "cpu", "load1", "t.cpu", "mem.total", "mem.used", "mem.free", "mem.app", "mem.wired", "mem.comp", "mem.cache", "g0.u", "g0.mem", "g0.memt", "g0.t",
+            "g0.pw", "g0.pl", "p.pkg", "d.nvme0n1.u", "n.eno1.rx", "n.eno1.tx",
+        ];
         h.dir.set_all(names.iter().map(|&n| (n, 1)));
         for (k, v) in h.dir.vals.iter_mut().enumerate() {
             *v = (5 + (k * 37) % 90) as i64;
         }
         h.dir.vals[3] = 64000;
-        h.info.set(if kind == b'g' { b"host=gpu-box\ncpu=Ryzen 5 5600X 6-Core\ngpu.g0=RTX 3090\nif.eno1=ether\ninterval=1\n" } else { b"host=nas\ncpu=Ryzen 3 PRO 5350GE\nif.eno1=ether\n" });
+        h.info.set(if kind == b'g' {
+            b"host=gpu-box\ncpu=Ryzen 5 5600X 6-Core\ngpu.g0=RTX 3090\nif.eno1=ether\ninterval=1\n"
+        } else {
+            b"host=nas\ncpu=Ryzen 3 PRO 5350GE\nif.eno1=ether\n"
+        });
         h.have = true;
         h.live_seen = true;
         h.state = HostState::Live;
@@ -1205,8 +1221,8 @@ mod tests {
         let mut f = Fleet::new(&hs);
         let h = &mut f.hosts[0];
         let cases = [
-            ("Ä".repeat(20), "Ä".repeat(16)),  // 2-byte: 32 bytes exactly
-            ("€".repeat(20), "€".repeat(10)),  // 3-byte: 30, not 33
+            ("Ä".repeat(20), "Ä".repeat(16)), // 2-byte: 32 bytes exactly
+            ("€".repeat(20), "€".repeat(10)), // 3-byte: 30, not 33
             ("😀".repeat(9), "😀".repeat(8)), // 4-byte: 32
             ("a".repeat(40), "a".repeat(32)),
             ("x".repeat(31) + "Ä", "x".repeat(31)), // a character straddling byte 32
@@ -1403,7 +1419,7 @@ mod tests {
             let mut f = Fleet::new(&list[..n]);
             assert_eq!(f.extra, 0);
             for i in 0..n {
-                fake_host(&mut f, i, [b'g', b'n', b'x'][i % 3]);
+                fake_host(&mut f, i, b"gnx"[i % 3]);
             }
             let mut s = Screen::default();
             for (w, h) in [(40, 80), (80, 24), (120, 40), (200, 60)] {

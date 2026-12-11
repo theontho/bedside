@@ -105,11 +105,9 @@ pub fn parse_meta_response(text: &str) -> Vec<MetaRow> {
             break;
         }
         let mut f = line.split('\t');
-        let (Some(pid), Some(uid), Some(ppid)) = (
-            f.next().and_then(|s| s.parse::<i32>().ok()),
-            f.next().and_then(|s| s.parse::<u32>().ok()),
-            f.next().and_then(|s| s.parse::<i32>().ok()),
-        ) else {
+        let (Some(pid), Some(uid), Some(ppid)) =
+            (f.next().and_then(|s| s.parse::<i32>().ok()), f.next().and_then(|s| s.parse::<u32>().ok()), f.next().and_then(|s| s.parse::<i32>().ok()))
+        else {
             continue;
         };
         let state = f.next().and_then(|s| s.chars().next()).filter(|&c| c != '-').unwrap_or('\0');
@@ -148,12 +146,8 @@ pub fn parse_wdutil_info(text: &str) -> WifiInfo {
             "Noise" => w.noise = first_num(v).map(|x| x.round() as i32),
             "Tx Rate" => w.tx_rate = first_num(v),
             "CCA" => {
-                w.cca = v
-                    .split_whitespace()
-                    .next()
-                    .and_then(|t| t.trim_end_matches('%').parse::<f64>().ok())
-                    .filter(|x| x.is_finite())
-                    .map(|x| x.round() as i32);
+                w.cca =
+                    v.split_whitespace().next().and_then(|t| t.trim_end_matches('%').parse::<f64>().ok()).filter(|x| x.is_finite()).map(|x| x.round() as i32);
             }
             "Channel" => w.channel = v.to_string(),
             _ => {}
@@ -458,7 +452,8 @@ mod imp {
 
     fn run_wdutil(ms: u64) -> Option<Vec<u8>> {
         use std::process::{Command, Stdio};
-        let mut child = Command::new("/usr/bin/wdutil").arg("info").env_clear().stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped()).spawn().ok()?;
+        let mut child =
+            Command::new("/usr/bin/wdutil").arg("info").env_clear().stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped()).spawn().ok()?;
         let mut so = child.stdout.take()?;
         let deadline = sys::mono_ns() + ms * 1_000_000;
         let mut out = Vec::new();
@@ -609,9 +604,7 @@ mod imp {
                             if clients[i].buf.len() > 8192 {
                                 drop_it = true;
                             }
-                            while !drop_it
-                                && let Some(nl) = clients[i].buf.iter().position(|&b| b == b'\n')
-                            {
+                            while !drop_it && let Some(nl) = clients[i].buf.iter().position(|&b| b == b'\n') {
                                 let line = String::from_utf8_lossy(&clients[i].buf[..=nl]).into_owned();
                                 clients[i].buf.drain(..=nl);
                                 state.handle(&line, &mut out);
@@ -642,10 +635,10 @@ mod imp {
     }
 }
 
-#[cfg(target_os = "macos")]
-pub use imp::{Client, probe_default, probe_path, run};
 #[cfg(all(target_os = "macos", test))]
 pub use imp::serve;
+#[cfg(target_os = "macos")]
+pub use imp::{Client, probe_default, probe_path, run};
 
 #[cfg(not(target_os = "macos"))]
 pub fn run(_sock_path: Option<&str>, _allow_uid: Option<u32>, _allow_gid: Option<u32>) -> std::io::Result<()> {

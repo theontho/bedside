@@ -140,9 +140,7 @@ pub fn reg_string(key: &str, value: &str) -> Option<String> {
     let mut buf = [0u16; 512];
     let mut n = (buf.len() * 2) as u32;
     // SAFETY: buf holds n bytes; the key and value names are NUL-terminated.
-    let r = unsafe {
-        RegGetValueW(HKEY_LOCAL_MACHINE, k.as_ptr(), v.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut n)
-    };
+    let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, k.as_ptr(), v.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut n) };
     if r != 0 {
         return None;
     }
