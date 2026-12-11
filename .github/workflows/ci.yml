@@ -1,6 +1,9 @@
 name: ci
+# pull requests, and pushes to main: a push to a PR's branch is covered by
+# the pull_request run, so it does not run twice
 on:
   push:
+    branches: [main]
   pull_request:
 
 env:
