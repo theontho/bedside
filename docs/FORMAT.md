@@ -83,7 +83,10 @@ by a crash is an unfinished write and may be deleted.
 leaves the data in the drive's write cache, and `fsync()` elsewhere. bedside
 syncs at these points: the WAL every `fsync_seconds`, each
 atomically written file and then its directory, and each append to a job
-file (`.vjs`, `.jsonl`).
+file (`.vjs`, `.jsonl`). The WAL is the exception on macOS: it uses
+`fcntl(F_BARRIERFSYNC)`, a write barrier without the full drive cache
+flush, since its replay drops a torn tail anyway; a power loss can cost
+the last seconds of the open hour, as a crash can.
 
 ## Chunk file (`.vch`)
 
