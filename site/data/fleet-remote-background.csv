@@ -1,6 +1,6 @@
 host,window,seconds,load1_mean,load1_min,load1_max,procs_mean,procs_min,procs_max,busiest_other (mean % of a core over the window)
-nas,no-client,300,12.93,8.72,17.91,457,447,466,python3.13 127%; node 30%; pi 8%; python 8%; modkit 6%; pixi 5%; VerifyBamID 3%; [kswapd0] 1%
-nas,fleet-from-gpu-box,300,9.67,6.58,13.67,453,437,535,python3.13 107%; python3 62%; pi 10%; python 7%; freebayes 5%; VerifyBamID 3%; dockerd 0%; [btrfs-transaction] 0%
-nas,fleet-from-mac,300,6.20,2.53,11.64,441,420,460,python3 52%; python3.13 36%; python 17%; pi 7%; tailscaled 6%; sshd-session: 1%; [kcompactd0] 1%; u32:19-btrfs-endio-meta] 0%
-mac,no-client,300,5.40,3.44,8.50,1090,1088,1094,Brave 46%; ArqAgent 22%; WindowServer 19%; CodexBar 12%; runningboardd 7%; Raycast 6%; Shortcuts 5%; fseventsd 4%
-mac,fleet-from-gpu-box,300,6.98,3.66,12.56,1091,1088,1101,Brave 51%; WindowServer 22%; ArqAgent 21%; runningboardd 7%; io.tailscale.ipn.macsys.network-extension 6%; Shortcuts 5%; 1Password 2%; com.apple.DriverKit-AppleBCMWLAN 1%
+nas,no-client,300,15.63,13.22,18.76,432,421,441,python3.13 170%; node 19%; pi 19%; chrome-headless-shell 12%; tailscaled 2%; find 2%; [btrfs-transaction] 0%; python3 0%
+nas,fleet-from-gpu-box,300,10.67,7.75,13.54,432,420,453,python3.13 117%; python 33%; node 15%; pi 14%; chrome-headless-shell 4%; python3 3%; tailscaled 2%; find 1%
+nas,fleet-from-mac,300,6.95,5.30,7.74,428,417,444,python3.13 56%; pi 27%; python 24%; node 16%; pixi 12%; VerifyBamID 3%; [chrome-headless] 3%; bedside 2%
+mac,no-client,300,13.12,5.88,24.84,1106,1102,1113,WindowServer 20%; ArqAgent 14%; runningboardd 8%; Rex 6%; claude 6%; Shortcuts 5%; io.tailscale.ipn.macsys.network-extension 4%; syspolicyd 3%
+mac,fleet-from-gpu-box,300,9.54,5.52,16.32,1109,1104,1116,WindowServer 19%; OrbStack 19%; ArqAgent 16%; Python 10%; runningboardd 7%; CodexBar 7%; rustc 6%; Rex 6%

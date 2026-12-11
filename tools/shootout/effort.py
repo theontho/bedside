@@ -60,7 +60,10 @@ def ts(s):
 
 NOT_VITALS = re.compile(r"telemetry deep dive|AI token usage|agent-coord|macmon|host telemetry tool", re.I)
 # agents that write the shootout site itself, not the ports
-NOT_PORT_WORK = re.compile(r"^dev page", re.I)
+NOT_PORT_WORK = re.compile(r"^dev page|round-2 report", re.I)
+# Work across every port (measuring all of them, auditing all at once) is
+# nobody's port effort: it all goes to "shared".
+SHARED_WORK = re.compile(r"re-measurement|shootout runtime measurement|hot-path methods across", re.I)
 
 
 def phase_of(desc, prompt):
@@ -142,7 +145,7 @@ def main():
         span = (evt[-1] - evt[0]) if len(evt) > 1 else 0
         tot_calls = sum(n for _, n, _, _ in msgs) or 1
         for v, n, u, t in msgs:
-            port = v.most_common(1)[0][0] if v else main_port
+            port = "shared" if SHARED_WORK.search(desc) else (v.most_common(1)[0][0] if v else main_port)
             out = u.get("output_tokens", 0) or 0
             inp = (u.get("input_tokens", 0) or 0) + (u.get("cache_creation_input_tokens", 0) or 0) + (u.get("cache_read_input_tokens", 0) or 0)
             rows.append(dict(agent=aid, desc=desc, phase=ph, port=port, calls=n, out=out, inp=inp,

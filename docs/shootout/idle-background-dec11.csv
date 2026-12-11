@@ -1,0 +1,4 @@
+host,window,seconds,load1_mean,load1_min,load1_max,procs_mean,procs_min,procs_max,busiest_other (mean % of a core over the window)
+mac,idle,900,13.49,6.73,33.37,1118,1105,1136,syspolicyd 59%; spindump 34%; photolibraryd 28%; ArqAgent 18%; corespotlightd 10%; XProtectRemediatorAdload 9%; cloudd 6%; runningboardd 5%
+gpu-box,idle,900,39.35,5.28,81.51,644,554,708,chromium 159%; python 158%; qemu-system-x86_64 48%; python3 33%; [chromium] 2%; [qemu-system-x86] 2%; [pt_main_thread] 1%; node 1%
+nas,idle,900,12.26,9.93,16.11,451,424,474,node 98%; python3.13 74%; pi 21%; chrome-headless-shell 15%; python 14%; python3 5%; chromium 3%; tailscaled 2%
