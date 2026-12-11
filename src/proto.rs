@@ -533,10 +533,12 @@ pub fn check_query<N: AsRef<[u8]>>(start: i64, stop: i64, step: u32, names: &[N]
     }
     let span = (stop - start) as u64;
     let step = step.max(1) as u64;
-    if span / step > MAX_BUCKETS {
+    // the answer holds the rounded-up count (QueryResult::new), and clients
+    // refuse an answer of more than MAX_BUCKETS
+    let nb = span.div_ceil(step);
+    if nb > MAX_BUCKETS {
         return Err("BadRange");
     }
-    let nb = span.div_ceil(step);
     // 'R' frame: type, start, step, nb, tier, count, then per series its
     // name, scale and 16 bytes per bucket
     let mut size: u64 = 1 + 8 + 4 + 4 + 2 + 3 + 2;
