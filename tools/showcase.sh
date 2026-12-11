@@ -10,7 +10,7 @@
 #   tools/showcase.sh --phone [HOST]
 #                                 a new Rex session "bedside phone" for a phone
 #                                 (or any client) to open: tabs "bedside"
-#                                 (host page), "fleet" and "classic", each one
+#                                 (host page) and "fleet", each one
 #                                 full-screen pane that takes the size of
 #                                 whichever client shows it
 #   BEDSIDE=vitals-zig tools/showcase.sh  another port (default bedside)
@@ -50,8 +50,7 @@ if [ -n "$phone" ]; then
   fi
   s=$(rex new "$title" --window bedside --json -- sh -c "$(cmd)" | jq -er .session_id)
   rex window new fleet -s "$s" --focus=false --json -- sh -c "$(cmd --fleet)" >/dev/null
-  rex window new classic -s "$s" --focus=false --json -- sh -c "$(cmd --style classic)" >/dev/null
-  echo "opened: session $title${host:+ on $host} (tabs bedside, fleet, classic)"
+  echo "opened: session $title${host:+ on $host} (tabs bedside, fleet)"
   exit 0
 fi
 
@@ -69,9 +68,9 @@ rex block rename "$a" "btop style" >/dev/null 2>&1 || true
 #   | btop style (big)       | fleet       | btop    | s |
 #   |                        |             | style   | i |
 #   |                        +------+------+ phone   | d |
-#   +------------------------+ btop |class-|(portrait| e |
-#   | classic style          | style| ic   | shape)  | b |
-#   |                        |small |small |         | a |
+#   +------------------------+ btop |fleet |(portrait| e |
+#   | btop style wide        | style|narrow| shape)  | b |
+#   |                        |small |      |         | a |
 #   |                        +----+-+------+         | r |
 #   |                        |tiny|fleet 4r|         |   |
 #   +------------------------+----+--------+---------+---+
@@ -81,10 +80,10 @@ strip=$(pane "$a" below 12 "btop style strip")
 side=$(pane "$a" right 8 "btop style sidebar")
 phonep=$(pane "$a" right 25 "btop style phone")
 fleet=$(pane "$a" right 35 fleet --fleet)
-classic=$(pane "$a" below 40 "classic style" --style classic)
+wide=$(pane "$a" below 40 "btop style wide")
 small=$(pane "$fleet" below 55 "btop style small")
 tiny=$(pane "$small" below 18 "btop style tiny")
-csmall=$(pane "$small" right 55 "classic style small" --style classic)
+fnarrow=$(pane "$small" right 55 "fleet narrow" --fleet)
 fmini=$(pane "$tiny" right 60 "fleet small" --fleet)
 
 echo "opened: $title${host:+ on $host}"
