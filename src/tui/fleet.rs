@@ -1419,7 +1419,7 @@ mod tests {
             let mut f = Fleet::new(&list[..n]);
             assert_eq!(f.extra, 0);
             for i in 0..n {
-                fake_host(&mut f, i, [b'g', b'n', b'x'][i % 3]);
+                fake_host(&mut f, i, b"gnx"[i % 3]);
             }
             let mut s = Screen::default();
             for (w, h) in [(40, 80), (80, 24), (120, 40), (200, 60)] {

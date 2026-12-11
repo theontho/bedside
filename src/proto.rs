@@ -724,8 +724,8 @@ mod tests {
             res.series[0].aggs[i].add_raw(v);
         }
         res.series[1].scale = 1;
-        for i in 0..20 {
-            res.series[1].aggs[i].add_raw(if i % 2 == 0 { i32::MAX as i64 } else { NONE as i64 + 1 });
+        for (i, a) in res.series[1].aggs.iter_mut().enumerate() {
+            a.add_raw(if i % 2 == 0 { i32::MAX as i64 } else { NONE as i64 + 1 });
         }
         let (mut r, mut c) = (Vec::new(), Vec::new());
         encode_result(&mut r, &res);

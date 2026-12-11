@@ -1315,7 +1315,7 @@ impl ProcTable {
                 continue;
             }
             let rd32 = |r: &[u8], o: usize| i32::from_le_bytes(r[o..o + 4].try_into().unwrap());
-            for r in self.raw[..len].chunks_exact(KP) {
+            for r in self.raw[..len].as_chunks::<KP>().0 {
                 let sec = i64::from_le_bytes(r[0..8].try_into().unwrap());
                 let usec = rd32(r, 8);
                 self.procs.push(ProcEntry { pid: rd32(r, 40), ppid: rd32(r, 560), start_us: (sec.max(0) as u64) * 1_000_000 + usec.max(0) as u64 });
@@ -1818,8 +1818,8 @@ mod tests {
         let dir = TmpDir::new("jobs");
         let mut scratch = Scratch::new();
         let mut block: Box<Block> = Box::new([[i32::MIN; BLOCK_SLOTS]; NS]);
-        for i in 0..BLOCK_SLOTS {
-            block[s::CPU][i] = (i * 10) as i32;
+        for (i, v) in block[s::CPU].iter_mut().enumerate() {
+            *v = (i * 10) as i32;
         }
         block[s::MEM][3] = 512;
         let mut p = Vec::new();

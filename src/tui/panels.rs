@@ -19,7 +19,7 @@ pub const MAX_SENSORS: usize = 1024;
 const PROC_HIST_LEN: usize = 40;
 
 /// Hotkeys of the sort keys, in procs::Key order (`T`: TIME+, as `t` is tree).
-pub const SORT_KEYS: [u8; procs::KEY_COUNT] = [b'c', b'm', b'd', b'n', b'e', b'T'];
+pub const SORT_KEYS: [u8; procs::KEY_COUNT] = *b"cmdneT";
 
 /// Seconds between inspector reads while the detail card is open.
 const INSPECT_EVERY_NS: u64 = 2_000_000_000;
@@ -307,10 +307,7 @@ impl PanelState {
             self.scroll = 0;
             return true;
         }
-        if self.selected_pid.take().is_some() {
-            return true;
-        }
-        false
+        self.selected_pid.take().is_some()
     }
 
     /// Select a PID (clicking the same PID toggles the detail box).
