@@ -27,6 +27,9 @@
 //! message counts once, when it is completed: the cursor is the latest
 //! completion time counted, each query looks 5 minutes back from it (two
 //! OpenCode processes commit in any order) and skips the ids it has counted.
+//! Rows not updated since then are passed over by `time_updated` before
+//! their JSON is read: the JSON holds the message text (hundreds of MB after
+//! a busy day), and an OpenCode at work changes the database every pass.
 use super::mtime_ns;
 use super::parse::Usage;
 use crate::sys::FileExt;
@@ -41,6 +44,10 @@ pub const LOOKBACK_MS: i64 = 5 * 60_000;
 /// A message is looked for if it was created at most this long before the
 /// cursor (an index range; a reply can run for hours).
 const CREATED_LOOKBACK_MS: i64 = 24 * 3_600_000;
+/// A completed message's `time_updated` is never earlier than its
+/// `time.completed` (both are OpenCode's clock at the write; seen 0 to 53 ms
+/// apart): the query skips rows updated more than this before its bound.
+const UPDATED_SLACK_MS: i64 = 60_000;
 /// Sessions with a message updated in this window are reported as active.
 const ACTIVE_MS: i64 = 15 * 60_000;
 /// Messages per query; a full batch queries again at the next pass.
@@ -50,6 +57,10 @@ const JOB_TIMEOUT_NS: u64 = 10_000_000_000;
 /// After a failure (locked, unreadable, a schema it does not know)
 const RETRY_SECS: i64 = 15;
 const MAX_OUT: u64 = 64 << 20;
+/// Read the database through a memory map, not a `pread` per page: a query
+/// touches tens of MB of pages, already in the page cache. Its output row
+/// (the size) has no `M`/`A` tag, and one column, so it is skipped.
+const MMAP_SQL: &str = "PRAGMA mmap_size=1073741824;\n";
 /// ASCII unit and record separators (`sqlite3 -ascii`)
 const US: u8 = 0x1f;
 const RS: u8 = 0x1e;
@@ -234,6 +245,11 @@ pub fn query_sql(s: &Schema, lo: i64, after: Option<&(i64, String)>, active_lo: 
         )
     };
     let c = x("time.completed");
+    // OpenCode stamps time_updated on every write of a row, so a message
+    // completed at or after the lower bound was updated after it too: rows
+    // older than that are skipped before their JSON (most of the file:
+    // message text) is read
+    let updated_lo = after.map_or(lo, |a| a.0) - UPDATED_SLACK_MS;
     let from = match after {
         Some((t, id)) => format!("({c} > {t} OR ({c} = {t} AND m.id > '{}'))", id.replace('\'', "''")),
         None => format!("{c} >= {lo}"),
@@ -242,7 +258,7 @@ pub fn query_sql(s: &Schema, lo: i64, after: Option<&(i64, String)>, active_lo: 
         "{} SELECT 'M', m.id, m.session_id, {}, {}, {}, CAST({} AS INTEGER), {}, {}, {}, {}, {}, {}, {} FROM m {join} \
          WHERE {from} {role} ORDER BY 7, 2 LIMIT {BATCH};\n\
          {} SELECT 'A', m.session_id, {}, {}, {}, max(m.u) FROM m {join} WHERE 1 {role} GROUP BY m.session_id;",
-        cte("", ""),
+        cte("", &format!("AND time_updated >= {updated_lo}")),
         scol(s.parent, "parent_id"),
         clean(&format!("coalesce({}, {dir})", x("path.cwd"))),
         scol(s.title, "title"),
@@ -483,7 +499,7 @@ impl Db {
             .args(["-init", "/dev/null", "-readonly", "-batch", "-bail", "-noheader", "-ascii", "-cmd"])
             .arg(format!(".timeout {BUSY_MS}"))
             .arg(&target)
-            .arg(&sql)
+            .arg(format!("{MMAP_SQL}{sql}"))
             .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::from(o2))

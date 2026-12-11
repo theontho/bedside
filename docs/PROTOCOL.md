@@ -146,16 +146,25 @@ would only run into the rate limit.
 | `i`  | info        | none | `I` |
 | `s`  | subscribe   | none | `D`, then `L` every sample (and a new `D` before the first `L` whose directory changed) |
 | `c`  | query       | i64 start, i64 end, u32 step, u16 n, n × str16 name | `C`, or `R` when that is not larger |
-| `j`  | jobs        | i64 since (0 = live jobs only) | `J` |
+| `j`  | jobs        | i64 since (0 = live jobs only), optional u8 flags (1 = `groups`: the finished jobs since `since` summed by label instead of listed; daemons with `job_groups=1` in their info) | `J`; with `groups`: `live`, `from`, `groups` (label, jobs, wall_s, used_core_h, res_core_h, cores_p95_max, mem_peak, vram_peak, gpu_h, e_gpu_wh, wh, last; the most energy first, at most 200), `groups_more`, and `oldest` when the files keep less than asked |
 | `k`  | job series  | str16 key (lease id such as `L123`, or the job's unit name) | `C` or `R` (tier `job`), as for `c` |
 | `p`  | processes   | u8 sort key (0 cpu, 1 mem, 2 disk, 3 net, 4 energy, 5 time), u16 n | `P` |
 | `n`  | sensors     | none | `N` |
-| `g`  | agents      | i64 since (0 = no per-day rows), u8 flags (1 = no details) | `G` |
+| `g`  | agents      | i64 since (0 = no per-day rows), u8 flags (1 = no details, 2 = `periods`: per-kind totals for today, yesterday, the last 7 and 30 days), optional u16 days (with 2: a period of the last that many days too, named `<days>d`) | `G`; with `periods`, `oldest`: the first day kept |
+| `l`  | reload      | none | `O`; over TCP always `E` `LocalOnly` |
 
 The info says which of `p`, `n` and `g` a daemon serves (`procs=…`;
 `sensors=1`, absent where the platform has no sensor readings; `agents=…`,
 absent with `agents = false`); clients send them only then, and show no
 process, sensors or agents box otherwise.
+
+`l` makes the daemon re-read `[retention]` and `[budget]` from its config
+file, as SIGHUP does (`bedside reload` sends it); the tiers and budgets
+apply from the next retention pass (the hourly seal), jobs' retention from
+its next daily pass. It is the only request that changes anything, so it is
+served on the local socket or pipe only: a TCP client gets `E` `LocalOnly`
+(authenticated or not). A config file the daemon cannot parse is answered
+`E` `ReloadFailed` and the settings stay as they were.
 
 ### Processes (`p` → `P`)
 
@@ -286,6 +295,7 @@ is included. Unknown names yield a series with scale 0 and no data.
 | `J`  | jobs | JSON: `{"live":[...],"done":[...],"agent_coord":true}` |
 | `P`  | processes | text (see "Processes") |
 | `N`  | sensors | text (see "Sensors") |
+| `O`  | reloaded | text: the retention and budgets now in use |
 | `A`  | auth challenge | u8 mode (0 off, 2 required), 32-byte nonce with mode 2 |
 | `K`  | authenticated | text, the client's token name |
 | `E`  | error | text (error name) |
@@ -317,7 +327,21 @@ installed, so there is nothing to track); a daemon with tracking off answers
 `{"live":[],"done":[]}`. Clients treat a missing `agent_coord` as true.
 
 `done` holds the summaries of jobs that ended at or after `since` (fields as
-in [FORMAT.md](FORMAT.md#yyyy-mmjsonl-summaries)). `live` holds running jobs
+in [FORMAT.md](FORMAT.md#yyyy-mmjsonl-summaries)). The daemon keeps the
+summaries of the last 25 hours in memory (loaded from the month files at
+start, appended as jobs end; at most 20,000 jobs or 16 MiB, oldest dropped
+first), so a `since` within them reads no file; one reaching back further
+reads the month files.
+
+Clients ask incrementally: the first request has `since` = now − 24 h; once
+they hold an answer, `since` = the newest `end` they hold − 120 s (never
+earlier than now − 24 h). They merge each answer's `done` into their list,
+keep a job once (same `lease`, `unit`, `start` and `end`; the overlap
+repeats a few), drop jobs that ended more than 24 h ago, and replace `live`
+with the answer's. So after the first answer a request carries the running
+jobs and only the few that ended since, not the whole day (on a busy host,
+about 450 KB every 2 s before). An answer covering more than asked is merged
+the same way. `live` holds running jobs
 with the same fields except `end`, plus `"now"`: an object of the latest
 value of each job series (real units: `cpu` cores, `mem` MiB, `vram` MiB,
 `sm` %, `w` watts, `psi.*` %; a series without a value is left out), and
@@ -386,6 +410,8 @@ A daemon with tracking off answers `E` `NoAgents`.
 | `sensors` | `1` | the daemon answers `n` |
 | `agents` | `claude,codex` or `none` | the daemon answers `g`; the agents with logs on the host (absent: `agents = false`) |
 | `fan.N`, `fan.N.max` | `fan.0=Fan 1`, `fan.0.max=5779` | label and maximum rpm of fan series `fan.N` |
+| `store.<c>` | `store.raw=9646899,2306867,2592000,52428800,102` | disk use of `raw`, `1m`, `15m` or `jobs`: bytes, bytes per day (recent growth; empty until known), retention seconds, budget bytes (empty: none), files. Measured every 5 minutes and after each seal or reload |
+| `store.total` | `store.total=12416613,2563787,,1073741824,144` | the four together: bytes, bytes per day, (empty), `[budget] total`, files |
 
 Unknown keys must be ignored.
 

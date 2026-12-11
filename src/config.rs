@@ -49,6 +49,8 @@ pub struct Config {
     pub psu_efficiency: f64,
     pub tiers: Tiers,
     pub jobs_retention: i64,
+    /// [budget]: size limits on top of the retention (crate::budget)
+    pub budgets: crate::budget::Budgets,
     pub listen: Vec<String>,
     pub hosts: Vec<Host>,
     pub plug: Plug,
@@ -110,6 +112,7 @@ impl Default for Config {
             psu_efficiency: 0.9,
             tiers: Tiers::default(),
             jobs_retention: 180 * 86400,
+            budgets: crate::budget::Budgets::default(),
             listen: Vec::new(),
             hosts: Vec::new(),
             plug: Plug::default(),
@@ -128,7 +131,7 @@ impl Default for Config {
             cache_ttl: 900,
             thresholds: Vec::new(),
             agents: true,
-            agents_retention: 30 * 86400,
+            agents_retention: 365 * 86400,
             agents_scan: 5,
             agents_read_kib: 4096,
             agent_details: "local".into(),
@@ -315,6 +318,7 @@ fn parse_array(v: &str) -> Vec<String> {
 /// A bare number in the retention section means days.
 fn duration(v: &str) -> Result<i64, String> {
     let d = match v.parse::<i64>() {
+        Ok(n) if n < 0 => return Err(format!("bad duration '{v}' (negative)")),
         Ok(n) => n.checked_mul(86400).ok_or_else(|| format!("bad duration '{v}'"))?,
         Err(_) => sys::parse_duration(v).ok_or_else(|| format!("bad duration '{v}'"))?,
     };
@@ -322,8 +326,23 @@ fn duration(v: &str) -> Result<i64, String> {
     Ok(d.clamp(0, sys::SANE_TIME))
 }
 
-fn num(v: &str) -> Result<f64, String> {
-    v.parse::<f64>().map_err(|_| format!("bad number '{v}'"))
+/// A finite number in lo..=hi; errors name the key.
+fn num(key: &str, v: &str, lo: f64, hi: f64) -> Result<f64, String> {
+    match v.parse::<f64>() {
+        Ok(x) if x.is_finite() && (lo..=hi).contains(&x) => Ok(x),
+        Ok(x) if x.is_finite() => Err(format!("{key} = {v}: out of range ({lo} to {hi})")),
+        _ if lo == f64::MIN => Err(format!("{key} = {v}: want a finite number")),
+        _ => Err(format!("{key} = {v}: want a number from {lo} to {hi}")),
+    }
+}
+
+/// A whole number in lo..=hi; errors name the key.
+fn whole(key: &str, v: &str, lo: u32, hi: u32) -> Result<u32, String> {
+    let x = num(key, v, lo as f64, hi as f64).map_err(|_| format!("{key} = {v}: want a whole number from {lo} to {hi}"))?;
+    if x.fract() != 0.0 {
+        return Err(format!("{key} = {v}: want a whole number from {lo} to {hi}"));
+    }
+    Ok(x as u32)
 }
 
 pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
@@ -343,99 +362,258 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
         let key = unquote(line[..eq].trim_matches(|c| c == ' ' || c == '\t'));
         let val_raw = line[eq + 1..].trim_matches(|c| c == ' ' || c == '\t');
         let val = unquote(val_raw);
-        match section.as_str() {
-            "" | "power" => match key {
-                "data_dir" | "dir" => cfg.data_dir = PathBuf::from(expand(val)),
-                "interval" => cfg.interval = num(val)?.max(1.0).min(3600.0) as u32,
-                "fsync_seconds" => cfg.fsync_seconds = num(val)?.max(1.0) as u32,
-                "price_per_kwh" => cfg.price_per_kwh = Some(num(val)?),
-                "currency" => cfg.currency = val.to_string(),
-                "baseline_watts" => cfg.baseline_watts = num(val)?,
-                "psu_efficiency" => cfg.psu_efficiency = num(val)?,
-                "agent_coord_dir" => cfg.agent_coord_dir = PathBuf::from(expand(val)),
-                "cgroup_root" => cfg.cgroup_root = PathBuf::from(val),
-                "jobs" => cfg.jobs = val != "false",
-                "agents" => cfg.agents = val != "false",
-                "style" => cfg.style = val.to_string(),
-                "mouse" => cfg.mouse = val != "false",
-                "mem_graphs" => cfg.mem_graphs = val.to_string(),
-                _ => {}
-            },
-            "retention" => {
-                let d = duration(val)?;
-                match key {
-                    "raw" => cfg.tiers.raw.retention = d,
-                    "1m" => cfg.tiers.m1.retention = d,
-                    "15m" => cfg.tiers.m15.retention = d,
-                    "jobs" => cfg.jobs_retention = d,
-                    "agents" => cfg.agents_retention = d,
-                    _ => {}
-                }
-            }
-            "cache" => {
-                if key == "ttl" {
-                    cfg.cache_ttl = sys::parse_duration(val).ok_or_else(|| format!("bad duration '{val}'"))?;
-                }
-            }
-            "api" => match key {
-                "socket" => cfg.socket = expand(val),
-                "listen" => cfg.listen = parse_array(val_raw),
-                "proc_args" => cfg.proc_args = val.to_string(),
-                "auth" => {
-                    if crate::auth::Mode::parse(val).is_none() {
-                        return Err(format!("line {}: auth = \"{val}\": must be \"required\" or \"off\"", lineno + 1));
-                    }
-                    cfg.auth = val.to_string()
-                }
-                "tokens" => cfg.tokens = PathBuf::from(expand(val)),
-                "agent_details" => {
-                    if !matches!(val, "local" | "all" | "none") {
-                        return Err(format!("line {}: agent_details must be \"local\", \"all\" or \"none\"", lineno + 1));
-                    }
-                    cfg.agent_details = val.to_string()
-                }
-                _ => {}
-            },
-            "agents" => match key {
-                "enabled" => cfg.agents = val != "false",
-                "scan_seconds" => cfg.agents_scan = num(val)?.clamp(1.0, 3600.0) as i64,
-                "read_kib" => cfg.agents_read_kib = num(val)?.clamp(64.0, 1048576.0) as usize,
-                _ => {}
-            },
-            "agent_prices" => {
-                let p = crate::agents::prices::parse_entry(val)
-                    .ok_or_else(|| format!("line {}: want \"input, output, cache_read[, write_5m, write_1h]\" in USD per million tokens", lineno + 1))?;
-                cfg.agent_prices.retain(|(m, _)| m != key);
-                cfg.agent_prices.push((key.to_string(), p));
-            }
-            "thresholds" => {
-                // a number, or false / "off" to turn a built-in default off
-                let limit = match val {
-                    "false" | "off" => None,
-                    v => Some(num(v).map_err(|e| format!("line {}: {e}", lineno + 1))?),
-                };
-                cfg.thresholds.retain(|t| t.pattern != key);
-                cfg.thresholds.push(crate::series::Threshold { pattern: key.to_string(), limit });
-            }
-            "btop" => {
-                crate::tui::btheme::apply_opt_text(&mut cfg.btop_opts, &mut cfg.btop_text, key, val);
-            }
-            "theme" => {
-                cfg.theme_entries.retain(|(k, _)| k != key);
-                cfg.theme_entries.push((key.to_string(), val.to_string()));
-            }
-            "hosts" => cfg.hosts.push(parse_host(key, val_raw).map_err(|e| format!("line {}: {e}", lineno + 1))?),
-            "plug" | "power.plug" => match key {
-                "type" => cfg.plug.kind = val.to_string(),
-                "url" => cfg.plug.url = val.to_string(),
-                "channel" => cfg.plug.channel = num(val)? as u32,
-                "interval" => cfg.plug.interval = num(val)?.max(1.0) as u32,
-                _ => {}
-            },
-            _ => {}
-        }
+        apply_kv(cfg, &section, key, val, val_raw).map_err(|e| format!("line {}: {e}", lineno + 1))?;
     }
     Ok(())
+}
+
+/// One `key = value` of `[section]`.
+fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str) -> Result<(), String> {
+    match section {
+        "" | "power" => match key {
+            "data_dir" | "dir" => cfg.data_dir = PathBuf::from(expand(val)),
+            "interval" => cfg.interval = whole(key, val, 1, 3600)?,
+            "fsync_seconds" => cfg.fsync_seconds = whole(key, val, 1, 86400)?,
+            "price_per_kwh" => cfg.price_per_kwh = Some(num(key, val, 0.0, 1e9)?),
+            "currency" => cfg.currency = val.to_string(),
+            "baseline_watts" => cfg.baseline_watts = num(key, val, 0.0, 1e6)?,
+            // estimated wall power divides by it
+            "psu_efficiency" => cfg.psu_efficiency = num(key, val, 0.1, 1.0)?,
+            "agent_coord_dir" => cfg.agent_coord_dir = PathBuf::from(expand(val)),
+            "cgroup_root" => cfg.cgroup_root = PathBuf::from(val),
+            "jobs" => cfg.jobs = val != "false",
+            "agents" => cfg.agents = val != "false",
+            "style" => cfg.style = val.to_string(),
+            "mouse" => cfg.mouse = val != "false",
+            "mem_graphs" => cfg.mem_graphs = val.to_string(),
+            _ => {}
+        },
+        "retention" => {
+            let d = duration(val).map_err(|e| format!("[retention] {key}: {e}"))?;
+            match key {
+                "raw" => cfg.tiers.raw.retention = d,
+                "1m" => cfg.tiers.m1.retention = d,
+                "15m" => cfg.tiers.m15.retention = d,
+                "jobs" => cfg.jobs_retention = d,
+                "agents" => cfg.agents_retention = d,
+                _ => {}
+            }
+        }
+        "budget" => {
+            let b = crate::budget::parse_size(val)?;
+            match cfg.budgets.slot(key) {
+                Some(slot) => *slot = b,
+                None => return Err(format!("[budget] {key}: want raw, 1m, 15m, jobs or total")),
+            }
+        }
+        "cache" => {
+            if key == "ttl" {
+                cfg.cache_ttl = sys::parse_duration(val).ok_or_else(|| format!("[cache] ttl: bad duration '{val}'"))?;
+            }
+        }
+        "api" => match key {
+            "socket" => cfg.socket = expand(val),
+            "listen" => cfg.listen = parse_array(val_raw),
+            "proc_args" => cfg.proc_args = val.to_string(),
+            "auth" => {
+                if crate::auth::Mode::parse(val).is_none() {
+                    return Err(format!("auth = \"{val}\": must be \"required\" or \"off\""));
+                }
+                cfg.auth = val.to_string()
+            }
+            "tokens" => cfg.tokens = PathBuf::from(expand(val)),
+            "agent_details" => {
+                if !matches!(val, "local" | "all" | "none") {
+                    return Err("agent_details must be \"local\", \"all\" or \"none\"".into());
+                }
+                cfg.agent_details = val.to_string()
+            }
+            _ => {}
+        },
+        "agents" => match key {
+            "enabled" => cfg.agents = val != "false",
+            "scan_seconds" => cfg.agents_scan = whole(key, val, 1, 3600)? as i64,
+            "read_kib" => cfg.agents_read_kib = whole(key, val, 64, 1 << 20)? as usize,
+            _ => {}
+        },
+        "agent_prices" => {
+            let p = crate::agents::prices::parse_entry(val)
+                .ok_or_else(|| format!("{key}: want \"input, output, cache_read[, write_5m, write_1h]\" in USD per million tokens"))?;
+            cfg.agent_prices.retain(|(m, _)| m != key);
+            cfg.agent_prices.push((key.to_string(), p));
+        }
+        "thresholds" => {
+            // a number, or false / "off" to turn a built-in default off
+            let limit = match val {
+                "false" | "off" => None,
+                v => Some(num(key, v, f64::MIN, f64::MAX)?),
+            };
+            cfg.thresholds.retain(|t| t.pattern != key);
+            cfg.thresholds.push(crate::series::Threshold { pattern: key.to_string(), limit });
+        }
+        "btop" => {
+            crate::tui::btheme::apply_opt_text(&mut cfg.btop_opts, &mut cfg.btop_text, key, val);
+        }
+        "theme" => {
+            cfg.theme_entries.retain(|(k, _)| k != key);
+            cfg.theme_entries.push((key.to_string(), val.to_string()));
+        }
+        "hosts" => cfg.hosts.push(parse_host(key, val_raw)?),
+        "plug" | "power.plug" => match key {
+            "type" => cfg.plug.kind = val.to_string(),
+            "url" => cfg.plug.url = val.to_string(),
+            "channel" => cfg.plug.channel = whole(key, val, 0, 255)?,
+            "interval" => cfg.plug.interval = whole(key, val, 1, 3600)?,
+            _ => {}
+        },
+        _ => {}
+    }
+    Ok(())
+}
+
+/// `text` with the keys of `[section]` set (Some) or removed (None), every
+/// other line, comment and section kept as it is. A set key keeps its
+/// line, spelling and trailing comment; a missing one is added after the
+/// section's last line, or in a new section at the end.
+pub fn set_keys(text: &str, section: &str, keys: &[(&str, Option<String>)]) -> String {
+    let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+    if lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    let mut done = vec![false; keys.len()];
+    let mut cur = String::new();
+    // where the first [section] ends: after its last key line
+    let mut insert_at: Option<usize> = None;
+    let (mut seen, mut in_first) = (false, false);
+    let mut i = 0;
+    while i < lines.len() {
+        let code = strip_comment(&lines[i]).trim_matches(|c| c == ' ' || c == '\t' || c == '\r');
+        if code.starts_with('[') {
+            cur = code.trim_matches(|c| c == ' ' || c == '[' || c == ']').to_string();
+            in_first = cur == section && !seen;
+            if in_first {
+                seen = true;
+                insert_at = Some(i + 1);
+            }
+            i += 1;
+            continue;
+        }
+        if cur == section && !code.is_empty() {
+            if in_first {
+                insert_at = Some(i + 1);
+            }
+            if let Some(eq) = code.find('=') {
+                let k = unquote(code[..eq].trim_matches(|c| c == ' ' || c == '\t'));
+                if let Some(ki) = keys.iter().position(|(name, _)| *name == k) {
+                    done[ki] = true;
+                    match &keys[ki].1 {
+                        None => {
+                            lines.remove(i);
+                            if insert_at.is_some_and(|at| at > i) {
+                                insert_at = insert_at.map(|at| at - 1);
+                            }
+                            continue;
+                        }
+                        Some(v) => {
+                            let line = &lines[i];
+                            let code_raw = strip_comment(line);
+                            let comment = &line[code_raw.len()..];
+                            let eqpos = code_raw.find('=').unwrap_or(code_raw.len());
+                            let mut new = format!("{} = {v}", code_raw[..eqpos].trim_end());
+                            if !comment.is_empty() {
+                                // the comment stays in its column when the value fits
+                                let pad = code_raw.len().max(new.len() + 1);
+                                while new.len() < pad {
+                                    new.push(' ');
+                                }
+                                new.push_str(comment);
+                            }
+                            lines[i] = new;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    let missing: Vec<String> = keys.iter().zip(&done).filter(|(_, d)| !**d).filter_map(|((k, v), _)| v.as_ref().map(|v| format!("{k} = {v}"))).collect();
+    if !missing.is_empty() {
+        match insert_at {
+            Some(at) => {
+                for (n, l) in missing.into_iter().enumerate() {
+                    lines.insert(at + n, l);
+                }
+            }
+            None => {
+                if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                    lines.push(String::new());
+                }
+                lines.push(format!("[{section}]"));
+                lines.extend(missing);
+            }
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+/// A retention as written to the config: whole days bare ("30"), else "90m".
+pub fn fmt_retention(secs: i64) -> String {
+    if secs % 86400 == 0 { (secs / 86400).to_string() } else { format!("\"{}m\"", secs.div_euclid(60).max(1)) }
+}
+
+/// The `[retention]` and `[budget]` settings the TUI's storage page edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Storage {
+    /// raw, 1m, 15m, jobs (seconds)
+    pub retention: [i64; 4],
+    pub budgets: crate::budget::Budgets,
+}
+
+impl Storage {
+    pub fn of(cfg: &Config) -> Storage {
+        Storage { retention: [cfg.tiers.raw.retention, cfg.tiers.m1.retention, cfg.tiers.m15.retention, cfg.jobs_retention], budgets: cfg.budgets }
+    }
+}
+
+/// Write the settings of `st` that differ from `old` into the config file
+/// at `path` (created when missing), changing only those `[retention]` and
+/// `[budget]` keys. A budget set to unlimited loses its line.
+pub fn save_storage(path: &std::path::Path, old: &Storage, st: &Storage) -> io::Result<()> {
+    let text = match sys::read_file(path, 1 << 20) {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let names = crate::budget::NAMES;
+    let ret: Vec<(&str, Option<String>)> =
+        (0..4).filter(|&i| st.retention[i] != old.retention[i]).map(|i| (names[i], Some(fmt_retention(st.retention[i])))).collect();
+    let size = |b: Option<u64>| b.map(|b| format!("\"{}\"", crate::budget::fmt_size(b)));
+    let mut bud: Vec<(&str, Option<String>)> =
+        (0..4).filter(|&i| st.budgets.cat[i] != old.budgets.cat[i]).map(|i| (names[i], size(st.budgets.cat[i]))).collect();
+    if st.budgets.total != old.budgets.total {
+        bud.push(("total", size(st.budgets.total)));
+    }
+    if ret.is_empty() && bud.is_empty() && path.exists() {
+        return Ok(());
+    }
+    let text = if ret.is_empty() { text } else { set_keys(&text, "retention", &ret) };
+    let text = if bud.is_empty() { text } else { set_keys(&text, "budget", &bud) };
+    // a mistake here must not leave a config the daemon refuses
+    let mut check = Config::default();
+    apply(&mut check, &text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
+    let file = path.file_name().and_then(|n| n.to_str()).unwrap_or("config.toml");
+    sys::mkdirp(dir)?;
+    sys::write_atomic(dir, file, text.as_bytes())
+}
+
+/// Re-read only `[retention]` and `[budget]` from the config file at `path`.
+pub fn load_storage(path: &std::path::Path) -> io::Result<Storage> {
+    let mut cfg = load(Some(&path.to_string_lossy()))?;
+    finish(&mut cfg);
+    Ok(Storage::of(&cfg))
 }
 
 #[cfg(test)]
@@ -503,20 +681,127 @@ url = "http://192.0.2.10"
         assert_eq!((cfg.auth.as_str(), cfg.tokens.to_str().unwrap()), ("off", "/etc/t"));
     }
 
+    /// Regression: `scan_seconds = nan` clamped to NaN and became 0 (an
+    /// agent pass every tick); out-of-range numbers were clamped silently.
+    /// Every numeric key now rejects non-finite, out-of-range and (for
+    /// counts) fractional values, naming the key and line.
     #[test]
-    fn config_numbers_out_of_range_saturate() {
+    fn config_numbers_must_be_finite_and_in_range() {
+        let keys = [
+            ("", "interval", "1", "3600"),
+            ("", "fsync_seconds", "1", "86400"),
+            ("", "price_per_kwh", "0", "1000000000"),
+            ("", "baseline_watts", "0", "1000000"),
+            ("", "psu_efficiency", "0.1", "1"),
+            ("[power]", "baseline_watts", "0", "1000000"),
+            ("[agents]", "scan_seconds", "1", "3600"),
+            ("[agents]", "read_kib", "64", "1048576"),
+            ("[plug]", "channel", "0", "255"),
+            ("[plug]", "interval", "1", "3600"),
+            ("[power.plug]", "interval", "1", "3600"),
+        ];
+        for (sec, key, lo, hi) in keys {
+            // the ends of the range are fine
+            for v in [lo, hi] {
+                let mut cfg = Config::default();
+                if let Err(e) = apply(&mut cfg, &format!("{sec}\n{key} = {v}\n")) {
+                    panic!("{sec} {key} = {v}: {e}");
+                }
+            }
+            let mut bad = vec!["nan", "NaN", "inf", "-inf", "infinity", "1e400", "-1", "lots"];
+            let below = format!("{}", lo.parse::<f64>().unwrap() - 0.05);
+            let above = format!("{}", hi.parse::<f64>().unwrap() * 2.0 + 1.0);
+            bad.extend([below.as_str(), above.as_str()]);
+            for v in bad {
+                let mut cfg = Config::default();
+                let e = apply(&mut cfg, &format!("{sec}\n{key} = {v}\n")).err().unwrap_or_else(|| panic!("{sec} {key} = {v} accepted"));
+                assert!(e.starts_with(&format!("line 2: {key} = {v}: want ")) || e.starts_with(&format!("line 2: {key} = {v}: out of range")), "{e}");
+            }
+        }
+        // counts are whole numbers
         let mut cfg = Config::default();
-        apply(&mut cfg, "interval = 1e30\nfsync_seconds = nan\n[retention]\nraw = 999999999y\n1m = -106751991167300\n[plug]\nchannel = -3\ninterval = inf\n")
-            .unwrap();
-        assert_eq!(cfg.interval, 3600);
-        assert_eq!(cfg.fsync_seconds, 1);
-        assert_eq!(cfg.plug.channel, 0);
-        assert_eq!(cfg.plug.interval, u32::MAX);
-        assert_eq!(cfg.tiers.m1.retention, 0);
+        assert_eq!(apply(&mut cfg, "interval = 2.5").unwrap_err(), "line 1: interval = 2.5: want a whole number from 1 to 3600");
+        assert_eq!(apply(&mut cfg, "[agents]\nscan_seconds = nan").unwrap_err(), "line 2: scan_seconds = nan: want a whole number from 1 to 3600");
+        assert_eq!(apply(&mut cfg, "psu_efficiency = 90").unwrap_err(), "line 1: psu_efficiency = 90: out of range (0.1 to 1)");
+        apply(
+            &mut cfg,
+            "interval = 2\nfsync_seconds = 60\npsu_efficiency = 0.85\n[agents]\nscan_seconds = 10\nread_kib = 8192\n[plug]\nchannel = 1\ninterval = 5\n",
+        )
+        .unwrap();
+        assert_eq!((cfg.interval, cfg.fsync_seconds, cfg.psu_efficiency, cfg.agents_scan, cfg.agents_read_kib), (2, 60, 0.85, 10, 8192));
+        assert_eq!((cfg.plug.channel, cfg.plug.interval), (1, 5));
+        // thresholds take any finite number
+        apply(&mut cfg, "[thresholds]\ncpu = -5\n").unwrap();
+        for v in ["nan", "inf", "-inf"] {
+            assert_eq!(apply(&mut cfg, &format!("[thresholds]\ncpu = {v}")).unwrap_err(), format!("line 2: cpu = {v}: want a finite number"));
+        }
+        // retention: a huge one is kept (and clamped to SANE_TIME), a negative one
+        // or one that overflows is an error
+        apply(&mut cfg, "[retention]\nraw = 999999999y\n").unwrap();
+        assert_eq!(cfg.tiers.raw.retention, 999_999_999 * 365 * 86400);
+        let e = apply(&mut cfg, "[retention]\n1m = -106751991167300").unwrap_err();
+        assert!(e.starts_with("line 2: [retention] 1m: bad duration"), "{e}");
         assert!(apply(&mut cfg, "[retention]\nraw = 999999999999999999").is_err());
-        apply(&mut cfg, "interval = 2.5\nfsync_seconds = 1e10").unwrap();
-        assert_eq!(cfg.interval, 2);
-        assert_eq!(cfg.fsync_seconds, u32::MAX);
+        assert!(apply(&mut cfg, "[retention]\njobs = nan").is_err());
+        assert!(apply(&mut cfg, "[cache]\nttl = inf").unwrap_err().starts_with("line 2: [cache] ttl: bad duration"));
+    }
+
+    #[test]
+    fn budget_section() {
+        let mut cfg = Config::default();
+        assert!(!cfg.budgets.any(), "no budget by default");
+        apply(&mut cfg, "[budget]\nraw = \"500MB\"\n1m = 2G\n15m = 800k\njobs = 50\ntotal = \"off\"\n").unwrap();
+        assert_eq!(cfg.budgets.cat, [Some(500 << 20), Some(2 << 30), Some(800 << 10), Some(50 << 20)]);
+        assert_eq!(cfg.budgets.total, None);
+        apply(&mut cfg, "[budget]\ntotal = 1.5G").unwrap();
+        assert_eq!(cfg.budgets.total, Some(3 << 29));
+        let e = apply(&mut cfg, "[budget]\nraw = lots").unwrap_err();
+        assert!(e.starts_with("line 2: bad size 'lots'"), "{e}");
+        assert!(apply(&mut cfg, "[budget]\nraw = -1G").is_err());
+        assert!(apply(&mut cfg, "[budget]\nraw = 99999999999999T").is_err(), "overflow");
+        assert!(apply(&mut cfg, "[budget]\nagents = 1G").unwrap_err().contains("want raw, 1m, 15m, jobs or total"));
+        apply(&mut cfg, "[retention]\njobs = 20").unwrap();
+        assert_eq!(cfg.jobs_retention, 20 * 86400);
+    }
+
+    /// Saving the storage page's settings changes only those keys: comments,
+    /// other sections and key spellings stay; a removed budget loses its line.
+    #[test]
+    fn storage_settings_rewrite_only_their_keys() {
+        let text = "# my bedside\nprice_per_kwh = 0.3   # cheap\n\n[retention]   # days\nraw = 30      # a month\n\"1m\" = 730\n# keep agents short\nagents = 7\n\n[budget]\njobs = \"100M\" # tiny\n\n[hosts]\nnas = \"nas:7777\"\n";
+        let dir = crate::store::TmpDir::new("cfg-storage");
+        let p = dir.0.join("config.toml");
+        std::fs::write(&p, text).unwrap();
+        let before = load(Some(p.to_str().unwrap())).unwrap();
+        let mut st = Storage::of(&before);
+        assert_eq!(st.retention, [30 * 86400, 730 * 86400, 3650 * 86400, 180 * 86400]);
+        st.retention[0] = 7 * 86400;
+        st.retention[2] = 90 * 60; // not whole days
+        st.budgets.cat[0] = Some(250 << 20);
+        st.budgets.cat[3] = None;
+        st.budgets.total = Some(2 << 30);
+        save_storage(&p, &Storage::of(&before), &st).unwrap();
+        let out = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(
+            out,
+            "# my bedside\nprice_per_kwh = 0.3   # cheap\n\n[retention]   # days\nraw = 7       # a month\n\"1m\" = 730\n# keep agents short\nagents = 7\n15m = \"90m\"\n\n[budget]\nraw = \"250M\"\ntotal = \"2G\"\n\n[hosts]\nnas = \"nas:7777\"\n"
+        );
+        let after = load(Some(p.to_str().unwrap())).unwrap();
+        assert_eq!(Storage::of(&after), st);
+        assert_eq!((after.price_per_kwh, after.agents_retention, after.hosts.len()), (Some(0.3), 7 * 86400, 1));
+        // no file yet: sections are created; unchanged settings write nothing
+        let q = dir.0.join("new.toml");
+        let mut s2 = Storage::of(&Config::default());
+        save_storage(&q, &s2, &s2).unwrap();
+        assert_eq!(std::fs::read_to_string(&q).unwrap(), "");
+        s2.budgets.cat[1] = Some(1 << 30);
+        save_storage(&q, &Storage::of(&Config::default()), &s2).unwrap();
+        assert_eq!(std::fs::read_to_string(&q).unwrap(), "[budget]\n1m = \"1G\"\n");
+        // set_keys: a key in a repeated section is changed where it is
+        assert_eq!(
+            set_keys("[budget]\nraw = 1\n[x]\n[budget]\ntotal = 2\n", "budget", &[("total", Some("3".into())), ("jobs", Some("4".into()))]),
+            "[budget]\nraw = 1\njobs = 4\n[x]\n[budget]\ntotal = 3\n"
+        );
     }
 
     #[test]

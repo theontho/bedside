@@ -22,13 +22,38 @@ pub struct WinProc {
     pub handles: u32,
     /// 'R' a thread runs or is ready, 'T' every thread suspended, 'S' else
     pub state: char,
-    /// threads running or ready to run (for the load average)
-    pub runnable: u32,
 }
 
 /// Call `f` for every process; `buf` is kept between calls. False when the
 /// list could not be read.
 pub fn scan(buf: &mut Vec<u64>, mut f: impl FnMut(WinProc)) -> bool {
+    walk(buf, |e, name, state, _| {
+        f(WinProc {
+            pid: e.UniqueProcessId as u32,
+            ppid: e.InheritedFromUniqueProcessId as u32,
+            name: String::from_utf16_lossy(name),
+            start: e.CreateTime as u64,
+            // 100 ns ticks; saturating, as an overflow would abort the daemon
+            cpu_ns: (e.UserTime as u64).saturating_add(e.KernelTime as u64).saturating_mul(100),
+            mem: e.WorkingSetPrivateSize as u64,
+            rd: e.ReadTransferCount as u64,
+            wr: e.WriteTransferCount as u64,
+            threads: e.NumberOfThreads,
+            handles: e.HandleCount,
+            state,
+        })
+    })
+}
+
+/// Like `scan` with only the image name (UTF-16, borrowed from `buf`) and
+/// the threads running or ready to run (for the load average): nothing is
+/// allocated per process.
+pub fn scan_brief(buf: &mut Vec<u64>, mut f: impl FnMut(&[u16], u32)) -> bool {
+    walk(buf, |_, name, _, runnable| f(name, runnable))
+}
+
+/// Every process entry with its image name, state and runnable threads.
+fn walk(buf: &mut Vec<u64>, mut f: impl FnMut(&SYSTEM_PROCESS_INFORMATION, &[u16], char, u32)) -> bool {
     if buf.is_empty() {
         buf.resize(64 * 1024, 0);
     }
@@ -59,12 +84,11 @@ pub fn scan(buf: &mut Vec<u64>, mut f: impl FnMut(WinProc)) -> bool {
         let e = unsafe { &*(base.add(off) as *const SYSTEM_PROCESS_INFORMATION) };
         let pid = e.UniqueProcessId as u32;
         if pid != 0 {
-            let name = if e.ImageName.Buffer.is_null() {
-                String::new()
+            let name: &[u16] = if e.ImageName.Buffer.is_null() {
+                &[]
             } else {
                 // SAFETY: ImageName points into buf, Length bytes long.
-                let s = unsafe { std::slice::from_raw_parts(e.ImageName.Buffer, e.ImageName.Length as usize / 2) };
-                String::from_utf16_lossy(s)
+                unsafe { std::slice::from_raw_parts(e.ImageName.Buffer, e.ImageName.Length as usize / 2) }
             };
             let mut state = 'S';
             let mut runnable = 0;
@@ -91,20 +115,7 @@ pub fn scan(buf: &mut Vec<u64>, mut f: impl FnMut(WinProc)) -> bool {
                     state = 'T';
                 }
             }
-            f(WinProc {
-                pid,
-                ppid: e.InheritedFromUniqueProcessId as u32,
-                name,
-                start: e.CreateTime as u64,
-                cpu_ns: (e.UserTime as u64 + e.KernelTime as u64) * 100,
-                mem: e.WorkingSetPrivateSize as u64,
-                rd: e.ReadTransferCount as u64,
-                wr: e.WriteTransferCount as u64,
-                threads: e.NumberOfThreads,
-                handles: e.HandleCount,
-                state,
-                runnable,
-            });
+            f(e, name, state, runnable);
         }
         if e.NextEntryOffset == 0 {
             break;
@@ -313,9 +324,10 @@ pub fn cwd(pid: u32) -> Option<String> {
     if !read_mem(p.0, pbi.PebBaseAddress + 0x20, &mut w) {
         return None;
     }
+    // read from the process's own memory: any value, so no plain `+`
     let params = usize::from_ne_bytes(w);
     let mut us = [0u8; 16];
-    if params == 0 || !read_mem(p.0, params + 0x38, &mut us) {
+    if params == 0 || !read_mem(p.0, params.checked_add(0x38)?, &mut us) {
         return None;
     }
     let len = u16::from_ne_bytes([us[0], us[1]]) as usize;

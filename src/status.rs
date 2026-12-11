@@ -1,6 +1,7 @@
 //! `bedside status`, `bedside fsck` and development commands
 //! (chunk-stats, bench-sample, bench-jobs, fuzz-chunks).
 use crate::Args;
+use crate::budget;
 use crate::codec::{self, MISSING};
 use crate::collect::Collector;
 use crate::config::Config;
@@ -11,31 +12,6 @@ use crate::sys;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::path::Path;
-
-#[derive(Default)]
-struct TierUse {
-    files: usize,
-    bytes: u64,
-    oldest: i64,
-    full_bytes: u64,
-    full_files: usize,
-}
-
-fn tier_use(root: &Path, tier: &Tier, now: i64) -> TierUse {
-    let dir = store::tier_dir(root, tier.name);
-    let starts = store::list_chunks(&dir);
-    let mut u = TierUse { files: starts.len(), oldest: starts.first().copied().unwrap_or(0), ..Default::default() };
-    for (i, &s) in starts.iter().enumerate() {
-        let size = sys::file_size(dir.join(store::chunk_name(s))).unwrap_or(0);
-        u.bytes += size;
-        // only complete, fully covered chunks count toward the per-day rate
-        if s + tier.chunk_secs as i64 <= now && i > 0 {
-            u.full_bytes += size;
-            u.full_files += 1;
-        }
-    }
-    u
-}
 
 fn print(s: &str) -> io::Result<()> {
     let mut o = io::stdout().lock();
@@ -54,7 +30,7 @@ pub fn status(cfg: &Config) -> io::Result<()> {
             proto::simple(&mut b, proto::req::INFO);
             let info = cn.request(&b, resp::INFO, 3000).unwrap_or_default();
             let _ = writeln!(o, "daemon     running ({})", cfg.socket);
-            for line in String::from_utf8_lossy(&info).split('\n').filter(|l| !l.is_empty()) {
+            for line in String::from_utf8_lossy(&info).split('\n').filter(|l| !l.is_empty() && !l.starts_with("store.")) {
                 let _ = writeln!(o, "  {line}");
             }
         }
@@ -66,31 +42,46 @@ pub fn status(cfg: &Config) -> io::Result<()> {
     if let Some(w) = sys::file_size(cfg.data_dir.join("wal")) {
         let _ = writeln!(o, "wal        {}", sys::human_bytes(w as f64));
     }
-    let _ = writeln!(o, "{:<6} {:>6} {:>11} {:>12} {:>17}  retention", "tier", "files", "size", "per day", "oldest");
-    let mut projected = 0.0;
-    for t in cfg.tiers.all() {
-        let u = tier_use(&cfg.data_dir, &t, now);
-        let per_day = if u.full_files > 0 { u.full_bytes as f64 / u.full_files as f64 * 86400.0 / t.chunk_secs as f64 } else { 0.0 };
-        projected += per_day * t.retention.div_euclid(86400) as f64;
+    storage(&mut o, cfg, now);
+    print(&o)
+}
+
+/// `bedside reload`: the local daemon re-reads `[retention]` and `[budget]`
+/// (as SIGHUP does; the request is refused over TCP).
+pub fn reload(cfg: &Config) -> io::Result<()> {
+    let mut cn = Conn::open(&cfg.socket).map_err(|e| io::Error::new(e.kind(), format!("no daemon on {}: {e}", cfg.socket)))?;
+    let mut b = Vec::new();
+    proto::simple(&mut b, proto::req::RELOAD);
+    let m = cn.request(&b, resp::RELOADED, 5000).map_err(|e| io::Error::other(format!("reload: {e}")))?;
+    print(&format!("{}\n", String::from_utf8_lossy(&m)))
+}
+
+/// Disk use per category (tiers and jobs), the budgets, and the steady
+/// size each retention leads to at the recent growth (stat only).
+fn storage(o: &mut String, cfg: &Config, now: i64) {
+    let u = budget::usage(&cfg.data_dir, &cfg.tiers, cfg.jobs_retention, &cfg.budgets, now);
+    storage_table(o, &u);
+}
+
+fn storage_table(o: &mut String, u: &[budget::Usage; 5]) {
+    let _ = writeln!(o, "{:<6} {:>6} {:>11} {:>12} {:>17}  retention", "store", "files", "size", "per day", "oldest");
+    for (i, x) in u[..4].iter().enumerate() {
         let _ = writeln!(
             o,
             "{:<6} {:>6} {:>11} {:>12} {:>17}  {}d",
-            t.name,
-            u.files,
-            sys::human_bytes(u.bytes as f64),
-            if u.full_files > 0 { sys::human_bytes(per_day) } else { "-".into() },
-            if u.files > 0 { sys::fmt_local(u.oldest) } else { "-".into() },
-            t.retention.div_euclid(86400)
+            budget::NAMES[i],
+            x.files,
+            sys::human_bytes(x.bytes as f64),
+            x.per_day.map_or("-".into(), sys::human_bytes),
+            if x.files > 0 { sys::fmt_local(x.oldest) } else { "-".into() },
+            x.retention.div_euclid(86400)
         );
     }
-    let _ = writeln!(o, "full-retention projection: {} (from complete chunks so far)", sys::human_bytes(projected));
-    let jdir = cfg.data_dir.join("jobs");
-    let names = sys::list_dir(&jdir);
-    if !names.is_empty() {
-        let bytes: u64 = names.iter().filter_map(|n| sys::file_size(jdir.join(n))).sum();
-        let _ = writeln!(o, "jobs       {} files, {}", names.len(), sys::human_bytes(bytes as f64));
+    let st = budget::total_steady(u);
+    let _ = writeln!(o, "projection (growth from the last week's complete files):");
+    for (i, x) in u.iter().enumerate() {
+        let _ = writeln!(o, "  {}", budget::projection_line(if i == 4 { "total" } else { budget::NAMES[i] }, x, st));
     }
-    print(&o)
 }
 
 /// Fully decode one chunk file. The header is returned whenever it parsed,
@@ -390,4 +381,77 @@ pub fn recode(input: &str, output: &str) -> io::Result<()> {
     let out = w.finish();
     std::fs::write(output, &out)?;
     print(&format!("{} -> {} bytes ({})\n", data.len(), out.len(), if out == data { "identical" } else { "DIFFERENT" }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `fuzz-chunks` over chunks a store sealed (raw, 1m and 15m), with
+    /// series of the shapes the codec encodes differently: constant,
+    /// counters, noise, large and negative values, gaps. CI runs it with
+    /// the other tests; `bedside fuzz-chunks -n N` runs more.
+    #[test]
+    fn fuzz_chunks_over_sealed_chunks() {
+        use crate::db::Db;
+        use crate::store::{Tiers, TmpDir};
+        let data = TmpDir::new("fuzz-from");
+        let out = TmpDir::new("fuzz-out");
+        let hour = (sys::now() / 3600 - 2) * 3600;
+        let mut reg = Registry::new();
+        let mut db = Db::new(&data.0, Tiers::default()).unwrap();
+        db.quiet = true;
+        db.recover(&mut reg, hour).unwrap();
+        let names = ["cpu", "mem.used", "p.sys", "c.0", "net.rx", "big", "neg"];
+        for (i, n) in names.iter().enumerate() {
+            reg.add(n, [10, 1, 100, 1000, 1, 1, 10][i]);
+        }
+        let mut rng = codec::Rng(67);
+        let mut ctr = 0i64;
+        // an hour and a bit: the append past the hour seals it (raw, and
+        // its 1m and 15m rollups)
+        for t in (hour..hour + 3600 + 10).step_by(2) {
+            ctr += rng.below(5000) as i64;
+            let gap = t % 600 < 30;
+            let v = [
+                rng.below(1000) as i64,
+                1 << 30,
+                if gap { MISSING } else { (t % 97) * 3 },
+                rng.range(-5, 5),
+                ctr,
+                if gap { MISSING } else { i64::MAX / 4 + rng.below(1 << 40) as i64 },
+                -(rng.below(1 << 20) as i64),
+            ];
+            db.append(&mut reg, t, &v).unwrap();
+        }
+        db.close();
+        for tier in ["raw", "1m", "15m"] {
+            assert!(!store::list_chunks(&data.0.join(tier)).is_empty(), "a {tier} chunk");
+        }
+        let a = |v: &[&str]| crate::parse_args(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        let (from, to) = (data.0.to_str().unwrap(), out.0.to_str().unwrap());
+        fuzz_chunks(&a(&["fuzz-chunks", "--from", from, "--out", to, "-n", "150", "--seed", "67"])).unwrap();
+        // without --out: decode only
+        fuzz_chunks(&a(&["fuzz-chunks", "--from", from, "-n", "300", "--seed", "68"])).unwrap();
+    }
+
+    #[test]
+    fn storage_table_shows_use_budgets_and_projection() {
+        let day = 86400;
+        let raw = budget::Usage { files: 73, bytes: 10 << 20, oldest: 0, per_day: Some(2.0 * 1048576.0), retention: 30 * day, budget: Some(50 << 20) };
+        let m1 = budget::Usage { files: 0, bytes: 0, oldest: 0, per_day: None, retention: 730 * day, budget: None };
+        let jobs = budget::Usage { files: 4, bytes: 4096, oldest: 0, per_day: Some(1024.0), retention: 180 * day, budget: None };
+        let total =
+            budget::Usage { files: 77, bytes: (10 << 20) + 4096, oldest: 0, per_day: Some(2.0 * 1048576.0 + 1024.0), retention: 0, budget: Some(1 << 30) };
+        let mut o = String::new();
+        storage_table(&mut o, &[raw, m1, m1, jobs, total]);
+        let lines: Vec<&str> = o.lines().collect();
+        assert_eq!(lines[0], "store   files        size      per day            oldest  retention");
+        assert!(lines[1].starts_with("raw        73    10.0 MiB      2.0 MiB ") && lines[1].ends_with("  30d"), "{}", lines[1]);
+        assert!(lines[2].starts_with("1m          0         0 B            -                 -  730d"), "{}", lines[2]);
+        assert_eq!(lines[6], "  raw   10.0 MiB, ~2.0 MiB/day, 30 d → ~60.0 MiB steady; budget 50.0 MiB holds ~25 d");
+        assert_eq!(lines[7], "  1m    0 B, 730 d retention (no complete files yet); no budget");
+        assert_eq!(lines[9], "  jobs  4.0 KiB, ~1.0 KiB/day, 180 d → ~180.0 KiB steady; no budget");
+        assert_eq!(lines[10], "  total 10.0 MiB, ~2.0 MiB/day → ~60.2 MiB steady; budget 1.0 GiB, fits");
+    }
 }
