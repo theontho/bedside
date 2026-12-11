@@ -274,6 +274,13 @@ pub fn run(cfg: &Config, args: &crate::Args) -> io::Result<()> {
         return Err(io::Error::other("the daemon is running: stop it first (its next seal would overwrite the rollups)"));
     }
     let root = &cfg.data_dir;
+    // a newer build's files are not ours to rewrite (see `super::FORMAT`)
+    for name in [super::STATE_FILE, super::DAYS_FILE] {
+        let path = root.join("agents").join(name);
+        if let Some(v) = std::fs::read_to_string(&path).ok().as_deref().and_then(super::format_of).filter(|&v| v > super::FORMAT) {
+            return Err(io::Error::other(format!("{} is format {v}, newer than this build's {}", path.display(), super::FORMAT)));
+        }
+    }
     super::prices::install(cfg);
 
     // read every log from the start with a throwaway tracker
@@ -427,7 +434,7 @@ pub fn run(cfg: &Config, args: &crate::Args) -> io::Result<()> {
             for (k, r) in &older {
                 days.insert((*k).clone(), (*r).clone());
             }
-            let mut s = String::from("bedside-agents 1\n");
+            let mut s = super::header();
             super::write_day_rows(&mut s, days.iter());
             sys::mkdirp(&adir)?;
             sys::write_atomic(&adir, super::DAYS_FILE, s.as_bytes())?;

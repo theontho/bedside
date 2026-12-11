@@ -177,6 +177,10 @@ pub struct Seen {
     pub keys: std::collections::HashMap<u64, i64>,
     /// keys added since the seen file was last written (appended to it)
     pub fresh: Vec<(u64, i64)>,
+    /// keys first counted in a session that continues another one (moved
+    /// to the background): its log can be read before the one it copied
+    /// from, whose cost estimate still needs them (`claude`). Not saved.
+    pub foreign: std::collections::HashSet<u64>,
 }
 
 /// How long a response key is remembered.
@@ -202,6 +206,8 @@ impl Seen {
     pub fn prune(&mut self, before: i64) -> bool {
         let n = self.keys.len();
         self.keys.retain(|_, ts| *ts >= before);
+        let keys = &self.keys;
+        self.foreign.retain(|h| keys.contains_key(h));
         self.keys.len() != n
     }
 }
@@ -508,20 +514,43 @@ fn claude(line: &[u8], ctx: &mut Ctx, seen: &mut Seen, out: &mut Found) {
     // that all carry the same usage: count it once, and only in the first
     // log it is seen in (forks and background sessions copy earlier ones)
     let key = format!("{}/{}", text(m, &["id"]), text(&v, &["requestId"]));
+    let model = text(m, &["model"]);
     if key.len() > 1 {
         if ctx.last_ids.contains(&key) {
             return;
         }
         let first = seen.first(&key, ts);
+        let h = Seen::hash(&key);
         ctx.last_ids.push(key);
         if ctx.last_ids.len() > 8 {
             ctx.last_ids.remove(0);
         }
         if !first {
+            // counted from a session moved to the background, read first:
+            // still this session's own response, in the estimate its logged
+            // cost is reconciled with (else that would count it again)
+            if !ctx.sub
+                && !ctx.foreign
+                && seen.foreign.contains(&h)
+                && let Some(c) = claude_usage(model, u).cost
+            {
+                add_to(&mut ctx.costs, model, c);
+            }
             return;
         }
+        if ctx.foreign {
+            seen.foreign.insert(h);
+        }
     }
-    let model = text(m, &["model"]);
+    let us = claude_usage(model, u);
+    if let Some(c) = us.cost {
+        add_to(&mut ctx.costs, model, c);
+    }
+    push(ctx, out, ts, model, us);
+}
+
+/// A Claude response's tokens and estimated cost.
+fn claude_usage(model: &str, u: &Value) -> Usage {
     let mut us = CLAUDE_KEYS.usage(u);
     let x = prices::Extra {
         cw_1h: num(u, &["cache_creation", "ephemeral_1h_input_tokens"]).min(us.cache_w),
@@ -530,10 +559,7 @@ fn claude(line: &[u8], ctx: &mut Ctx, seen: &mut Seen, out: &mut Found) {
         us_only: text(u, &["inference_geo"]) == "us",
     };
     us.cost = prices::estimate_with(model, &us, &x);
-    if let Some(c) = us.cost {
-        add_to(&mut ctx.costs, model, c);
-    }
-    push(ctx, out, ts, model, us);
+    us
 }
 
 /// `derived-from` and `cost-state` lines of a Claude session log.
