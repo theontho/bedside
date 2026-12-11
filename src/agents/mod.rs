@@ -834,16 +834,16 @@ impl Tracker {
 
     /// Newest first, so a backlog (first start, or after a pause) does not
     /// hold up the sessions that are running: the logs written in the last
-    /// day, then older ones backwards. The unit is a Claude session (its
-    /// log and the `<session>/` logs of its subagents), placed by its newest
-    /// log; within it, the session's log comes first, then its subagents'
-    /// oldest write first. A forked subagent's log starts with copies of
-    /// the session's responses, a resumed one's with copies of the
-    /// subagent's before it (counted once, see `parse::Seen`): this way the
-    /// log they were copied from counts them, as it did when they were
-    /// written, whichever session is read first. (A subagent is not written
-    /// to once it is resumed into a new log.) Other kinds' logs are units of
-    /// their own.
+    /// day, then older ones backwards. A Claude session's log and the
+    /// `<session>/` logs of its subagents are a unit placed by its newest
+    /// log, the session's log first: a forked subagent's log starts with
+    /// copies of some of the session's responses (counted once, see
+    /// `parse::Seen`), which the session's log then counts, as it did when
+    /// they were written. A resumed subagent's log starts with a copy of
+    /// the whole log it resumes; whichever of the two is read first counts
+    /// the copies, and both logs' active minutes follow them
+    /// (`Found::copied`), so the day rows come out the same. Other kinds'
+    /// logs are units of their own.
     fn read_order(&self, todo: &mut [usize]) {
         if todo.len() < 2 {
             return;
@@ -876,7 +876,7 @@ impl Tracker {
             .iter()
             .map(|&i| {
                 let k = key(i);
-                (newest[&k], k, unit(i).1, files[i].mtime, i)
+                (newest[&k], k, unit(i).1, -files[i].mtime, i)
             })
             .collect();
         keyed.sort_by(|a, b| {
@@ -894,7 +894,19 @@ impl Tracker {
         };
         let repo = if found.events.is_empty() { String::new() } else { self.repo_of(&cwd).0 };
         let cutoff = t - self.o.retention;
-        for ev in found.events {
+        let mut copied = found.copied.into_iter().peekable();
+        let n = found.events.len();
+        for (j, ev) in found.events.into_iter().map(Some).chain(std::iter::once(None)).enumerate() {
+            // a response counted from the log it was copied from: this
+            // log's minute moves on, as it does there
+            while let Some(&(_, ts)) = copied.peek().filter(|(at, _)| *at <= j || j == n) {
+                let ts = if ts > 0 { ts } else { mtime };
+                if ts >= cutoff {
+                    self.files[i].last_min = ts / 60;
+                }
+                copied.next();
+            }
+            let Some(ev) = ev else { break };
             let ts = if ev.ts > 0 { ev.ts } else { mtime };
             if let Some(c) = self.capture.as_mut() {
                 c.push(backfill::Captured { kind, ts, u: ev.usage, file: i, sub });

@@ -217,6 +217,11 @@ impl Seen {
 pub struct Found {
     pub events: Vec<Event>,
     pub limits: Vec<Limit>,
+    /// Claude responses counted from another log, as (number of `events`
+    /// before it, time): they count nothing here, but the log's last active
+    /// minute moves on to theirs as if they did, so the minutes come out
+    /// the same whichever copy is read first (`Tracker::account`)
+    pub copied: Vec<(usize, i64)>,
 }
 
 fn at<'a>(v: &'a Value, path: &[&str]) -> Option<&'a Value> {
@@ -536,6 +541,7 @@ fn claude(line: &[u8], ctx: &mut Ctx, seen: &mut Seen, out: &mut Found) {
             {
                 add_to(&mut ctx.costs, model, c);
             }
+            out.copied.push((out.events.len(), ts));
             return;
         }
         if ctx.foreign {
