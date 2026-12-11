@@ -281,6 +281,12 @@ pub fn run(cfg: &Config, args: &crate::Args) -> io::Result<()> {
             return Err(io::Error::other(format!("{} is format {v}, newer than this build's {}", path.display(), super::FORMAT)));
         }
     }
+    // the state file's lines are edited below: the journal goes into it first
+    if apply && root.join("agents").join(super::JOURNAL_FILE).exists() {
+        let mut o = super::Opts::from_config(cfg);
+        o.dir = root.join("agents");
+        Tracker::new(o).compact_now();
+    }
     // count the rewrite in the generation that a daemon's chunk cache checks
     let _bump = apply.then(|| store::BumpOnDrop(root));
     super::prices::install(cfg);

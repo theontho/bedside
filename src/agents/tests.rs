@@ -60,6 +60,11 @@ fn opts(s: &Setup) -> Opts {
     }
 }
 
+/// The state file's text and its journal's after it.
+fn state_text(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join(STATE_FILE)).unwrap() + &std::fs::read_to_string(dir.join(JOURNAL_FILE)).unwrap_or_default()
+}
+
 fn value(reg: &Registry, s: &Sample, name: &str) -> Option<f64> {
     crate::collect::sval(reg, s, reg.find(name)?)
 }
@@ -1128,8 +1133,8 @@ fn a_cold_log_that_grows_resumes_from_its_offset() {
     let f = tr.files.iter().find(|f| f.path == cx).unwrap();
     assert!(!f.cold);
     tr.save(now + 100);
-    let state = std::fs::read_to_string(dir.join(STATE_FILE)).unwrap();
-    assert!(state.contains("rollout-x"), "back in the state file: {state}");
+    let state = state_text(&dir);
+    assert!(state.contains("rollout-x"), "back in the state file (its journal): {state}");
     let cold = std::fs::read_to_string(dir.join(COLD_FILE)).unwrap();
     assert!(cold.contains("rollout-x"), "the cold file is not rewritten for it yet");
     // a restart now: the state file's newer line wins over the cold one
@@ -1902,7 +1907,7 @@ fn backlog_logs_wait_for_their_turn_unpolled() {
 
 /// Files of a newer format are neither read nor written: this run counts
 /// from scratch in memory and says so in its answer. Files of this one
-/// (`bedside-agents 1`, what every version so far wrote) load as before.
+/// (`bedside-agents 1`, before the journal) load as before.
 #[test]
 fn a_newer_format_is_left_alone() {
     let st = setup();
@@ -1914,7 +1919,7 @@ fn a_newer_format_is_left_alone() {
     let day = local_day(now);
     let row = format!("D\t{day}\tclaude\t\"claude-haiku-5-5\"\t\"/nonexistent/u/proj\"\t1\t2\t3\t4\t5\t-\t1\t1\t1\n");
     let files = [
-        (STATE_FILE, format!("bedside-agents 2\nF\tclaude\t1\t2\t3\t4\t\"\"\t0\t\"/x\"\t{{}}\n{row}")),
+        (STATE_FILE, format!("bedside-agents 3\nF\tclaude\t1\t2\t3\t4\t\"\"\t0\t\"/x\"\t{{}}\n{row}")),
         (COLD_FILE, "bedside-agents 1\n".to_string()),
         (DAYS_FILE, format!("bedside-agents 1\n{row}")),
         (SEEN_FILE, "bedside-agents 1\nK\t0\tabc\n".to_string()),
@@ -1923,7 +1928,7 @@ fn a_newer_format_is_left_alone() {
         std::fs::write(dir.join(name), text).unwrap();
     }
     let mut tr = Tracker::new(opts(&st));
-    assert!(tr.unsaved.as_deref().is_some_and(|w| w.contains("format 2")), "{:?}", tr.unsaved);
+    assert!(tr.unsaved.as_deref().is_some_and(|w| w.contains("format 3")), "{:?}", tr.unsaved);
     assert!(tr.days.is_empty() && tr.seen.keys.is_empty(), "nothing read, the older days file neither");
     tr.pass(now);
     tr.save(now + 1);
@@ -1933,14 +1938,15 @@ fn a_newer_format_is_left_alone() {
     let mut js = String::new();
     tr.write_json(&mut js, now, now - 86400, false);
     let v = json::parse(&js).unwrap();
-    assert!(v.str_of("unsaved").contains("newer than this build's 1"), "{js}");
+    assert!(v.str_of("unsaved").contains("newer than this build's 2"), "{js}");
     for (name, text) in &files {
         assert_eq!(&std::fs::read_to_string(dir.join(name)).unwrap(), text, "{name} untouched");
     }
     drop(tr);
 
-    // the same files at format 1 (as written so far): loaded, and saved
-    std::fs::write(dir.join(STATE_FILE), files[0].1.replace("bedside-agents 2", "bedside-agents 1")).unwrap();
+    // the same files at format 1 (before the journal): loaded, and saved
+    // at this build's format
+    std::fs::write(dir.join(STATE_FILE), files[0].1.replace("bedside-agents 3", "bedside-agents 1")).unwrap();
     let mut tr = Tracker::new(opts(&st));
     assert!(tr.unsaved.is_none());
     assert_eq!(tr.days[&(day, Kind::Claude, "claude-haiku-5-5".into(), "/nonexistent/u/proj".into())].reqs, 1);
@@ -1950,7 +1956,7 @@ fn a_newer_format_is_left_alone() {
     assert!(!js.contains("unsaved"));
     tr.pass(now);
     tr.save(now + 1);
-    assert!(std::fs::read_to_string(dir.join(STATE_FILE)).unwrap().starts_with("bedside-agents 1\n"));
+    assert!(std::fs::read_to_string(dir.join(STATE_FILE)).unwrap().starts_with("bedside-agents 2\n"));
     assert_eq!(format_of("bedside-agents 1\n"), Some(1));
     assert_eq!(format_of("bedside-agents 12 more\n"), Some(12));
     assert_eq!(format_of("bedside-agents\n"), None);
@@ -2062,4 +2068,131 @@ fn partly_priced_rows_stay_unpriced_across_a_restart() {
     let old = parse_state(&format!("{}{d}\nU\t2026-01-01\tpi\t\"x\"\t\"y\"\t5\n", header()));
     assert_eq!(old.days.len(), 1);
     assert_eq!(old.days.values().next().unwrap().unpriced, 0);
+}
+
+/// The state as a fresh start reads it: day rows and each log's offset.
+fn loaded(st: &Setup) -> (BTreeMap<DayKey, DayRow>, Vec<(PathBuf, u64)>) {
+    let tr = Tracker::new(opts(st));
+    let mut offs: Vec<(PathBuf, u64)> = tr.files.iter().map(|f| (f.path.clone(), f.off)).collect();
+    offs.sort();
+    (tr.days.clone(), offs)
+}
+
+/// Saves after the first append what changed to the journal (a few lines,
+/// not the state file); a start replays it. A crash at any byte of an
+/// append (a torn batch), a damaged batch, or between a compaction's state
+/// file and its new journal loads the state as of the last whole batch,
+/// and reading the logs on from there counts every token once.
+#[test]
+fn the_journal_replays_and_survives_crashes() {
+    let st = setup();
+    let now = sys::now();
+    let dir = st.data.join("agents");
+    let cl = st.home.join(".claude/projects/-nonexistent-u-proj/sess-a.jsonl");
+    // Codex without a model: unpriced tokens, `U` lines
+    let cx = st.home.join(".codex/sessions/2026/12/01/rollout-j.jsonl");
+    let quiet = st.home.join(".claude/projects/-nonexistent-u-proj/sess-quiet.jsonl");
+    append(&quiet, &claude_line(now - 100, "q", 1));
+    append(&cl, &claude_line(now - 60, "0", 10));
+    append(&cx, &(codex_meta(now - 60) + &codex_lines(now - 60, 100, 5)));
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(now);
+    tr.save(now);
+    let state0 = std::fs::read(dir.join(STATE_FILE)).unwrap();
+    let journal0 = std::fs::read(dir.join(JOURNAL_FILE)).unwrap();
+    assert!(String::from_utf8_lossy(&state0).contains("\nG\t1\n"));
+    // each round: one append to two logs, a pass, a save; the seen file
+    // (Claude responses counted) is appended after the journal
+    let seen = || std::fs::read(dir.join(SEEN_FILE)).unwrap();
+    let mut snaps = vec![(journal0.len(), loaded(&st), seen())];
+    let mut t = now;
+    for k in 1..=4u64 {
+        t += 10;
+        append(&cl, &claude_line(t, &format!("r{k}"), 10 * k));
+        append(&cx, &codex_lines(t, 100 + 50 * k, 5 + k));
+        tr.pass(t);
+        let before = tr.state_bytes;
+        tr.save(t);
+        assert_eq!(std::fs::read(dir.join(STATE_FILE)).unwrap(), state0, "the state file is not written again");
+        let wrote = tr.state_bytes - before;
+        assert!(wrote > 0 && wrote < 3000, "a batch of the changed lines: {wrote} bytes");
+        snaps.push((std::fs::metadata(dir.join(JOURNAL_FILE)).unwrap().len() as usize, loaded(&st), seen()));
+    }
+    let journal = std::fs::read(dir.join(JOURNAL_FILE)).unwrap();
+    let text = String::from_utf8(journal.clone()).unwrap();
+    assert!(!text.contains("sess-quiet"), "an unchanged log is not journaled");
+    assert!(text.contains("\nU\t") && text.contains("\nM\n") && text.matches("\nE\t").count() == 4, "{text}");
+    let total = out_total(&tr);
+    let last = snaps.last().unwrap().1.clone();
+    assert_eq!(last.0, tr.days, "a start replays the journal");
+    drop(tr);
+
+    // the state as each prefix of the journal leaves it, then reading on
+    // (a crash in a batch's append comes before that save's seen keys)
+    let check = |what: &str, journal: &[u8], k: usize| {
+        let want = &snaps[k];
+        std::fs::write(dir.join(JOURNAL_FILE), journal).unwrap();
+        std::fs::write(dir.join(SEEN_FILE), &want.2).unwrap();
+        assert_eq!(loaded(&st), want.1, "{what}");
+        let mut tr = Tracker::new(opts(&st));
+        tr.pass(t + 5);
+        assert_eq!(out_total(&tr), total, "{what}: each token once");
+    };
+    for cut in journal0.len()..=journal.len() {
+        let k = snaps.iter().rposition(|(len, ..)| *len <= cut).unwrap();
+        check(&format!("cut at {cut}"), &journal[..cut], k);
+    }
+    // a damaged byte in the third batch: the first two count
+    let mut bad = journal.clone();
+    let at = snaps[2].0 + 3;
+    bad[at] ^= 0x20;
+    check("damaged", &bad, 2);
+    // a torn batch with whole batches written after it (a later run): it
+    // and what follows are left out
+    let mut torn = journal[..snaps[3].0 - 5].to_vec();
+    torn.extend_from_slice(&journal[snaps[1].0..snaps[2].0]);
+    check("torn in the middle", &torn, 2);
+
+    // a torn tail is cut off by the next save (a compaction)
+    std::fs::write(dir.join(JOURNAL_FILE), &journal[..journal.len() - 3]).unwrap();
+    std::fs::write(dir.join(SEEN_FILE), &snaps[3].2).unwrap();
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(t + 5);
+    tr.dirty = true;
+    tr.save(t + 5);
+    assert!(String::from_utf8_lossy(&std::fs::read(dir.join(STATE_FILE)).unwrap()).contains("\nG\t2\n"));
+    assert_eq!(std::fs::read_to_string(dir.join(JOURNAL_FILE)).unwrap(), format!("{}G\t2\n", header()));
+    let compacted = loaded(&st);
+    assert_eq!(out_total(&tr), total);
+    // a crash after a compaction's state file, before its new journal:
+    // the old generation's journal is not read over the new state
+    std::fs::write(dir.join(JOURNAL_FILE), &journal).unwrap();
+    assert_eq!(loaded(&st), compacted);
+    drop(tr);
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(t + 10);
+    assert_eq!(out_total(&tr), total);
+    tr.dirty = true;
+    tr.save(t + 10);
+    let generation = tr.generation;
+    append(&cl, &claude_line(t + 20, "same-day", 1));
+    tr.pass(t + 20);
+    tr.save(t + 20);
+    assert_eq!(tr.generation, generation, "journaled");
+
+    // the next day: compacted again (the pass saves)
+    append(&cl, &claude_line(t + 86400, "next", 1));
+    tr.pass(t + 86400);
+    assert_eq!(tr.generation, generation + 1);
+    // the offline answer reads the journal too
+    append(&cl, &claude_line(t + 86410, "late", 2));
+    tr.pass(t + 86410);
+    tr.save(t + 86410);
+    let js = offline_json(&st.data, t + 86410, t - 86400);
+    let days = json::parse(&js).unwrap();
+    let out: f64 = days.get("days").and_then(json::Value::as_arr).unwrap().iter().filter_map(|d| d.num_of("out")).sum();
+    // (the state file's days: the last three)
+    let recent = local_day_back(t + 86410, RECENT_DAYS - 1);
+    let want: u64 = tr.days.iter().filter(|((d, ..), _)| *d >= recent).map(|(_, r)| r.u.out).sum();
+    assert!(want > 0 && out as u64 == want, "{want}: {js}");
 }

@@ -59,6 +59,9 @@ pub struct Tail {
     /// kept in the cold file (a log quiet for a week), not the state file:
     /// cleared when it changes again
     pub cold: bool,
+    /// hash of its lines as the state file or journal last got them (not
+    /// persisted; see `Tracker::append_journal`)
+    pub saved: u64,
 }
 
 /// Bytes of a log's start that identify it.
