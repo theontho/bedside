@@ -1726,14 +1726,14 @@ pub fn parse_state(text: &str) -> State {
                     cache_r: unum(7).unwrap_or(0),
                     cache_w: unum(8).unwrap_or(0),
                     reason: unum(9).unwrap_or(0),
-                    cost: f[10].parse::<f64>().ok(),
+                    cost: f[10].parse::<f64>().ok().filter(|c| c.is_finite() && *c >= 0.0),
                 };
                 let row = DayRow { u, reqs: unum(11).unwrap_or(0), sessions: unum(12).unwrap_or(0), active_min: unum(13).unwrap_or(0) };
                 st.days.insert((f[1].to_string(), k, m, r), row);
             }
             Some("L") if f.len() == 6 => {
                 let (Some(k), Some(name)) = (Kind::from_name(f[1]), unq(f[2])) else { continue };
-                let used_pct = f[3].parse::<f64>().unwrap_or(0.0);
+                let used_pct = f[3].parse::<f64>().ok().filter(|p| p.is_finite()).unwrap_or(0.0);
                 st.limits.push((k, Limit { name, used_pct, resets_at: num(4).unwrap_or(0), ts: num(5).unwrap_or(0) }));
             }
             Some("O") if f.len() == 4 => {
