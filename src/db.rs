@@ -910,7 +910,7 @@ mod tests {
     fn append_recover_torn_tail_seal() {
         let root = TmpDir::new("db");
         let root = &root.0;
-        let hour: i64 = 1_796_594_400;
+        let hour = recent_hour();
         {
             let mut reg = Registry::new();
             let mut db = Db::new(root, Tiers::default()).unwrap();

@@ -179,12 +179,28 @@ pub fn private(o: &mut OpenOptions) -> &mut OpenOptions {
 
 /// Unix seconds (wall clock).
 pub fn now() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) + test_skew()
 }
 
 /// Unix nanoseconds (wall clock).
 pub fn now_ns() -> i128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i128).unwrap_or(0)
+        + test_skew() as i128 * 1_000_000_000
+}
+
+/// Tests only: BEDSIDE_TEST_SKEW_DAYS=N moves the wall clock N days ahead,
+/// to catch tests that only pass near the date they were written.
+#[cfg(test)]
+fn test_skew() -> i64 {
+    static SKEW: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *SKEW.get_or_init(|| {
+        std::env::var("BEDSIDE_TEST_SKEW_DAYS").ok().and_then(|d| d.parse::<i64>().ok()).unwrap_or(0) * 86400
+    })
+}
+
+#[cfg(not(test))]
+fn test_skew() -> i64 {
+    0
 }
 
 /// CLOCK_MONOTONIC in nanoseconds (time since boot, as in bedside): large from
