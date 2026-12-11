@@ -555,7 +555,7 @@ impl<'a> Daemon<'a> {
         let col = Collector::new(&mut reg)?;
         let plug = if cfg.plug.url.is_empty() { None } else { Plug::new(&cfg.plug, &mut reg).map_err(|e| elog!("plug: {e}")).ok() };
         let jobs = if cfg.jobs { Some(Tracker::new(cfg)?) } else { None };
-        agents::prices::set_extra(cfg.agent_prices.clone());
+        agents::prices::install(cfg);
         let agents = cfg.agents.then(|| agents::Tracker::new(agents::Opts::from_config(cfg)));
         let (mode, tokens) = auth_setup(cfg).map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
         Ok(Daemon {
@@ -1155,7 +1155,7 @@ impl<'a> Daemon<'a> {
                 let details = flags & proto::AGENTS_NO_DETAILS == 0 && disclose(&self.cfg.agent_details, self.clients[ci].tcp);
                 let jlinks = self.jobs.as_ref().map(|j| j.live_links()).unwrap_or_default();
                 let a = self.agents.as_mut().ok_or("NoAgents")?;
-                text_frame(&mut self.text_buf, out, resp::AGENTS, |s| a.write_json_with_jobs(s, sys::now(), since, details, &jlinks));
+                text_frame(&mut self.text_buf, out, resp::AGENTS, |s| a.write_json_with_jobs(s, sys::now(), since, details, &jlinks, flags));
             }
             req::SENSORS => {
                 use std::fmt::Write as _;

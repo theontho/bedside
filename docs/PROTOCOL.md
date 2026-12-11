@@ -150,7 +150,7 @@ would only run into the rate limit.
 | `k`  | job series  | str16 key (lease id such as `L123`, or the job's unit name) | `C` or `R` (tier `job`), as for `c` |
 | `p`  | processes   | u8 sort key (0 cpu, 1 mem, 2 disk, 3 net, 4 energy, 5 time), u16 n | `P` |
 | `n`  | sensors     | none | `N` |
-| `g`  | agents      | i64 since (0 = no per-day rows), u8 flags (1 = no details) | `G` |
+| `g`  | agents      | i64 since (0 = no per-day rows), u8 flags (1 = no details, 2 = `periods`: per-kind totals for today, yesterday, the last 7 and 30 days) | `G` |
 | `l`  | reload      | none | `O`; over TCP always `E` `LocalOnly` |
 
 The info says which of `p`, `n` and `g` a daemon serves (`procs=…`;
@@ -327,7 +327,21 @@ installed, so there is nothing to track); a daemon with tracking off answers
 `{"live":[],"done":[]}`. Clients treat a missing `agent_coord` as true.
 
 `done` holds the summaries of jobs that ended at or after `since` (fields as
-in [FORMAT.md](FORMAT.md#yyyy-mmjsonl-summaries)). `live` holds running jobs
+in [FORMAT.md](FORMAT.md#yyyy-mmjsonl-summaries)). The daemon keeps the
+summaries of the last 25 hours in memory (loaded from the month files at
+start, appended as jobs end; at most 20,000 jobs or 16 MiB, oldest dropped
+first), so a `since` within them reads no file; one reaching back further
+reads the month files.
+
+Clients ask incrementally: the first request has `since` = now − 24 h; once
+they hold an answer, `since` = the newest `end` they hold − 120 s (never
+earlier than now − 24 h). They merge each answer's `done` into their list,
+keep a job once (same `lease`, `unit`, `start` and `end`; the overlap
+repeats a few), drop jobs that ended more than 24 h ago, and replace `live`
+with the answer's. So after the first answer a request carries the running
+jobs and only the few that ended since, not the whole day (on a busy host,
+about 450 KB every 2 s before). An answer covering more than asked is merged
+the same way. `live` holds running jobs
 with the same fields except `end`, plus `"now"`: an object of the latest
 value of each job series (real units: `cpu` cores, `mem` MiB, `vram` MiB,
 `sm` %, `w` watts, `psi.*` %; a series without a value is left out), and
