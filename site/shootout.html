@@ -24,9 +24,9 @@
 <meta name="theme-color" content="#111419">
 <meta name="color-scheme" content="light dark">
 <link rel="icon" href="img/bedside.svg" type="image/svg+xml">
-<link rel="stylesheet" href="style.css?v=4">
+<link rel="stylesheet" href="style.css?v=8">
 </head>
-<body>
+<body class="wide">
 <a class="skip" href="#main">Skip to content</a>
 <nav class="topnav" aria-label="Site sections">
   <div class="inner">
@@ -65,6 +65,7 @@
 
 <section id="idle" aria-labelledby="idle-h">
   <h2 id="idle-h">Idle daemon</h2>
+  <p class="takeaway">Seven compiled ports (Zig, Rust, C, C++, Odin, Nim, Swift) tie within 0.03 points of a core on every host. C#, Go, Kotlin/Native and Common Lisp sit a little above, then the JVM ports, Python and TypeScript. Memory runs from about 3 MB (C on the Pi) to 124 MB (TypeScript on gpu-box).</p>
   <div class="chart">
     <p class="chart-title">Idle daemon CPU, % of one core (lower is better)</p>
     <div id="c-idle-cpu"></div>
@@ -74,29 +75,33 @@
     <div id="c-idle-rss"></div>
   </div>
   <div id="t-idle"></div>
-  <div class="notes">
+  <details class="notes"><summary>How it was measured, and the detailed reading</summary>
+  <div class="notes-body">
     <p>All sixteen daemons running with zero clients, sampled by PID every 10 s for 15 minutes (21:20 to 21:35 PST on 10 December). Every daemon samples its host once a second. Whiskers mark the lowest and highest of three 5-minute sub-windows.</p>
     <p>Kernel calls dominate an idle daemon (IOReport and SMC on macOS; <code>/proc</code>, NVML and RAPL on Linux), so Zig, Rust, C, C++, Odin, Nim and Swift land within about 0.03 points of each other: 0.23 to 0.26% of a core on the Mac, 0.14 to 0.16% on gpu-box and 0.09% on nas, a tie (<a href="#ties">tie groups</a>). Objective-C matches them on the Mac and sits 0.01 to 0.03 points above on Linux, where it runs on GNUstep. Common Lisp, C#, Go and Kotlin/Native follow 0.02 to 0.05 points above the leaders (Go 0.08 on the Mac), the JVM ports 0.06 to 0.10, Python 0.08 to 0.18, and TypeScript on Bun 0.30 to 0.37 points (see <a href="#round2">its garbage collection</a>). Memory separates them further: Zig, Rust, C, C++, Odin, Nim and Swift use 6 to 19 MB, Objective-C 11 to 27 MB, C# and Kotlin/Native 12 to 25 MB, Go 15 to 22 MB, Python 21 to 33 MB, Common Lisp 24 to 69 MB (its core image), the JVM ports 39 to 85 MB and TypeScript 64 to 124 MB. On the Raspberry Pi the compiled ports tie at 0.063 to 0.069% (Swift 0.077, Objective-C 0.090) with 3.4 to 8.7 MB, while Python (0.319%) and TypeScript (0.748%) cost more than on any Linux host; <a href="#pi">why the Pi is cheapest</a>. What separates the hosts is how much hardware the collector reads every second, not how many processes they run: an idle daemon lists the processes only every 30 s.</p>
-  </div>
+  </div></details>
 
 </section>
 
 <section id="procs" aria-labelledby="procs-h">
   <h2 id="procs-h">Idle with many processes (gpu-box and Raspberry Pi)</h2>
+  <p class="takeaway">1,700 extra processes add about 0.1 point of a core to every port, and the compiled ports still tie.</p>
   <div class="chart">
     <p class="chart-title">Idle daemon CPU, idle window vs. many-process window (% of one core)</p>
     <div id="c-procs"></div>
   </div>
   <div id="t-procs"></div>
-  <div class="notes">
+  <details class="notes"><summary>How it was measured, and the detailed reading</summary>
+  <div class="notes-body">
     <p>The same 15-minute idle measurement on gpu-box with 1,700 extra <code>sleep</code> processes (22:06 to 22:21). Other users' jobs added more during this window than in round 1: 3,723 processes on average (2,637 to 5,632), against 2,180 in round 1. The Raspberry Pi ran the same window with 1,700 added processes (1,885 in all, against 186) at 11:18 to 11:33 on 11 December.</p>
     <p>Walking <code>/proc</code> for the process and job counts added 0.09 to 0.10 percentage points to every compiled port and 0.11 to 0.13 to Go, C#, Common Lisp, Python and the Kotlin and Java ports, against 0.03 to 0.05 in round 1, when this window held 2,180 processes. TypeScript added 0.05, because its idle window included the garbage collection described above. The compiled ports remain a tie at 0.24 to 0.26%. The walk runs once every 30 s with no client, reading each process's <code>comm</code>, so the cost grows with the process count but stays small at ordinary counts. On the Raspberry Pi the 1,700 added processes added 0.06 to 0.07 points to the compiled ports (0.122 to 0.160%), 0.08 to 0.11 to Kotlin, Java and Common Lisp, about the same 0.03 points per 1,000 processes as on gpu-box; Python and TypeScript came out lower than in their own idle window, inside TypeScript's wide spread (0.58 to 0.93% in its idle window).</p>
-  </div>
+  </div></details>
 
 </section>
 
 <section id="tui" aria-labelledby="tui-h">
   <h2 id="tui-h">Daemon + TUI</h2>
+  <p class="takeaway">Zig's TUI is the cheapest on the Mac, gpu-box and nas, and C's on the Pi. The compiled TUIs follow within about 0.1 point; Python's costs 1.8 to 2.4% of a core, and 4.2% on the Pi.</p>
   <div class="chart">
     <p class="chart-title">TUI CPU, % of one core (lower is better)</p>
     <div id="c-tui-cpu"></div>
@@ -112,15 +117,17 @@
     <div id="c-tuid-cpu"></div>
   </div>
   <div id="t-tuid"></div>
-  <div class="notes">
+  <details class="notes"><summary>How it was measured, and the detailed reading</summary>
+  <div class="notes-body">
     <p>Each implementation's TUI attached to its own daemon in a 160x48 tmux pane for 10 minutes (21:36:30 to 21:46:30, after 60 s warm-up), showing both the CPU-sorted process box and the sensors box. Whiskers span five 2-minute sub-windows.</p>
     <p>Zig is the cheapest TUI on the Mac, gpu-box and nas (0.065 to 0.097% of a core), as in round 1; C, C++, Rust and Odin follow at 0.07 to 0.13%, Nim, Swift, Objective-C and C# at 0.09 to 0.15%, and Go and Kotlin/Native at 0.12 to 0.24%. Common Lisp costs 0.21 to 0.61%, the JVM TUIs 0.24 to 0.48% with 56 to 64 MB, TypeScript 0.67 to 0.81% with 86 to 138 MB, and Python 1.8 to 2.4%. Serving a client lifts each compiled daemon to 0.59 to 0.65% on the Mac, 0.70 to 0.78% on gpu-box and 0.33 to 0.37% on nas, a tie on each host. C#, Go, Kotlin/Native and Common Lisp add up to a further 0.14 points on Linux, the JVM ports up to 0.35, Python and TypeScript up to 0.6. On the Raspberry Pi, C is the cheapest TUI (0.147%, Zig 0.162%), the compiled TUIs cost 0.15 to 0.30%, the JVM TUIs 0.57 to 0.70%, TypeScript 1.78% and Python 4.20%; the compiled daemons serving them cost 0.31 to 0.42%.</p>
-  </div>
+  </div></details>
 
 </section>
 
 <section id="fleet" aria-labelledby="fleet-h">
   <h2 id="fleet-h">Fleet view and remote daemon cost</h2>
+  <p class="takeaway">A compiled fleet TUI costs 0.11 to 0.18% of a core and Python's 3.1 to 4.9%. Being watched adds about 0.2 point to the daemon on the other end.</p>
   <div class="chart">
     <p class="chart-title">Fleet view TUI CPU on Mac and gpu-box, % of one core (lower is better)</p>
     <div id="c-fleet"></div>
@@ -131,22 +138,25 @@
     <div id="c-fleet-remote"></div>
   </div>
   <div id="t-fleet-remote"></div>
-  <div class="notes">
+  <details class="notes"><summary>How it was measured, and the detailed reading</summary>
+  <div class="notes-body">
     <p>All sixteen TUIs running <code>--fleet</code> (160x48) for 5 minutes on gpu-box (21:53:35 to 21:58:35) and then on the Mac (21:59:55 to 22:04:55), each holding live TCP connections to its own implementation's daemons on all three hosts. During the same windows the remote daemons on nas and the Mac were sampled with no client, then while watched by one remote fleet TUI.</p>
     <p>The compiled fleet TUIs cost 0.11 to 0.18% of a core on both hosts (Zig lowest, level with C++ on the Mac), Go 0.25 to 0.27%, C# and Kotlin/Native 0.16 to 0.27%, the JVM ports and Common Lisp 0.30 to 0.44%, TypeScript 0.64 to 0.73% and Python 3.1 to 4.9%. The daemons serving them are a tie among the compiled ports (<a href="#ties">tie groups</a>).</p>
     <p>One remote fleet TUI adds 0.15 to 0.19 percentage points to a compiled daemon on nas and 0.19 to 0.21 on the Mac, with under 1 MB of added memory. Go, C#, both Kotlin builds and Common Lisp add 0.18 to 0.25; Java 0.23 to 0.26; Python 0.35 to 0.49. TypeScript adds 0.27 on the Mac; on nas its no-client baseline was 0.41% this round (0.22% in round 1), so its added 0.09 to 0.20 there is less certain than the others'.</p>
-  </div>
+  </div></details>
 
 </section>
 
 <section id="latency" aria-labelledby="latency-h">
   <h2 id="latency-h">Latency</h2>
+  <p class="takeaway">Most ports draw a full first frame in about 0.1 s (0.28 s on the Pi), the JVM ports in 0.3 to 0.4 s. A 7-day export takes 0.4 to 0.8 s in the fastest ports and 3 to 12 s in Python.</p>
   <div class="chart"><p class="chart-title">Time to first paint, ms</p><div id="c-lat-first"></div></div>
   <div class="chart"><p class="chart-title">Export throughput, MB/s</p><div id="c-lat-export"></div></div>
   <div class="chart"><p class="chart-title"><code>summary</code> over one day, ms</p><div id="c-lat-summary"></div></div>
   <div class="chart"><p class="chart-title">Import throughput, rows/s</p><div id="c-lat-import"></div></div>
   <div id="t-lat"></div>
-  <div class="notes">
+  <details class="notes"><summary>How it was measured, and the detailed reading</summary>
+  <div class="notes-body">
     <p>Every implementation served the same data: the 77,157-row ht-day2 archive imported into a scratch data directory and served by a scratch daemon of that implementation, so each one does exactly the same work. Median of 10 runs (import: 5). The scratch daemons also sample once a second this round. Because wall-clock timing absorbs host load, gaps under ~25% are noise, and every host was busier than in round 1 (load averages of 13 to 35 against 7 to 17), so compare ports within this round.</p>
     <div class="tablewrap">
     <table>
@@ -168,17 +178,19 @@
     <p>Every natively compiled implementation, C#, Kotlin/Native and Common Lisp included, paints in 30 to 64 ms. TypeScript and Python take 84 to 145 ms to boot their runtimes, and the JVM ports 156 to 271 ms even with an ahead-of-time class cache. Full frames follow 40 to 160 ms later. On the Raspberry Pi everything takes about 3 times as long: Zig, Rust, C, C++, Odin, Go, Nim, Swift, C# and Kotlin/Native paint in 148 to 156 ms and reach a full frame in 279 to 290 ms, Objective-C and Common Lisp in about 340 ms, Python and TypeScript in about 550 ms and the JVM ports in 1.0 s.</p>
     <p>With the formatting gaps closed, C, Zig, Rust, Nim and Swift lead export on Linux at 21 to 32 MB/s, and on the Mac the compiled group, Go included, sits at 21 to 32 MB/s. C# and Go manage 11 to 13 MB/s on Linux, C# 22 MB/s on the Mac. Java, both Kotlin builds and TypeScript manage 6 to 21 MB/s, Common Lisp 4 to 6 MB/s and Python 1.5 to 4 MB/s. C and Nim are among the quickest at <code>summary</code> on every host. The Raspberry Pi exports at 5.7 to 9.0 MB/s from the compiled ports and 0.5 MB/s from Python.</p>
     <p>Zig, Rust, C and C++ import 106k to 229k rows/s on every host, Odin, Nim, Swift and Objective-C 73k to 209k, Go 88k to 148k. C# and Kotlin/Native reach 68k to 148k, Java 54k to 113k, Kotlin/JVM and Common Lisp 42k to 78k, TypeScript 38k to 65k and Python 5k to 9k rows/s (9 to 15 s per day of 1-second data). On nas, at nearly twice round 1's load, the tests took a median 1.23 times as long as in round 1 (half of them between 1.13 and 1.34 times); on gpu-box, at twice the load, they took 0.96 times as long, with ports moving both ways. Every port pays the same durable syncs: <code>F_FULLFSYNC</code> on macOS, <code>fsync</code> on Linux. The Raspberry Pi, writing to an SD card, imports 31k to 41k rows/s in the compiled ports and 2k in Python. <code>--dump</code> (in the tables) takes 2.6 s in every compiled port on every host, the Pi included: a floor common to all ports.</p>
-  </div>
+  </div></details>
 
 </section>
 
 <section id="size" aria-labelledby="size-h">
   <h2 id="size-h">Binary size and runtime dependencies</h2>
+  <p class="takeaway">Native binaries run from 0.5 MB (C) to 5 MB (Go). Common Lisp ships a 46 MB image, and the JVM, Python and TypeScript ports need a separate 60 to 300 MB runtime.</p>
   <div class="chart"><p class="chart-title">Self-contained binary size, MB</p><p class="chart-sub">Python, TypeScript, Java and Kotlin/JVM are left out of the bars because they need a 60 to 300 MB runtime (shown in the table).</p><div id="c-size"></div></div>
   <div id="t-size"></div>
-  <div class="notes">
+  <details class="notes"><summary>How it was measured, and the detailed reading</summary>
+  <div class="notes-body">
     <p>C stays near 0.5 MB; Objective-C, C++ and Nim sit near 1 MB; Rust, Zig, Odin and Swift on macOS at 1.2 to 1.8 MB; C# (NativeAOT) and Kotlin/Native at 2.6 to 3.3 MB; Go at about 5 MB. Common Lisp ships its whole SBCL image, 46 MB. Swift on Linux bundles an 8.7 MB runtime, Objective-C on Linux needs a hand-built GNUstep, the JVM ports need a JDK (about 300 MB), and Python and TypeScript need 60 to 100 MB runtimes. Every implementation uses only its standard library except Rust's single <code>libc</code> crate. Most arm64 binaries on the Raspberry Pi are slightly smaller than gpu-box's x86-64 ones (C 0.46 MB, Zig 1.57 MB, Go 4.6 MB, Swift 8.0 MB); Common Lisp's image is 47.1 MB.</p>
-  </div>
+  </div></details>
 
 </section>
 
@@ -190,28 +202,35 @@
 
 <section id="even" aria-labelledby="even-h">
   <h2 id="even-h">Same work, same methods</h2>
-  <p>The first round of measurements (7 December) showed gaps with ordinary causes: C formatted floats with repeated <code>snprintf</code>/<code>strtod</code> calls, Odin grew its read buffer linearly, Go registered every <code>/proc</code> file with its network poller, Python cached what other ports recomputed. Before this round every port was audited hot path by hot path and brought to the same method, so the differences left are the languages and runtimes, not the code:</p>
-  <ul class="clean-list">
+  <div class="prose">
+    <p>The first round of measurements (7 December) showed gaps with ordinary causes: C formatted floats with repeated <code>snprintf</code>/<code>strtod</code> calls, Odin grew its read buffer linearly, Go registered every <code>/proc</code> file with its network poller, Python cached what other ports recomputed. Before this round every port was audited hot path by hot path and brought to the same method, so the differences left are the languages and runtimes, not the code:</p>
+    <ul class="clean-list">
     <li><strong>Same work.</strong> Shortcuts only some ports took were removed (Python's frame caches, Go's skipped hours, Java's plain <code>fsync</code> on macOS), even where that made a port slower: Python's TUI frame went from 1.5 to 6 ms.</li>
     <li><strong>Same techniques.</strong> Every port formats numbers straight into a 64 KiB output buffer with an integer fast path, reads <code>/proc</code> with one <code>pread</code> per file and keeps per-process file descriptors open, parses in place, grows buffers geometrically, and syncs with <code>F_FULLFSYNC</code> on macOS.</li>
     <li><strong>Same build care.</strong> Link-time optimisation for C, C++, Objective-C, Nim and Rust; NativeAOT for C#; the JVM ports run the daemon and TUI on the C1 compiler and one-shot commands with full tiering.</li>
     <li><strong>Checks stay on.</strong> Bounds and overflow checks remain enabled wherever the language has them.</li>
     <li><strong>One known difference.</strong> CRC-32 comes from the standard library where there is one (Go, Odin, Java, Kotlin/JVM, Python, Bun, often hardware-accelerated); the others use a hand-written slicing-by-8 table.</li>
   </ul>
-  <p>Every change kept the output byte-identical (millions of differential cases per port), and every port passes its unit tests and the parity harness against the Zig reference.</p>
+    <p>Every change kept the output byte-identical (millions of differential cases per port), and every port passes its unit tests and the parity harness against the Zig reference.</p>
+  </div>
+
 </section>
 
 <section id="pi" aria-labelledby="pi-h">
   <h2 id="pi-h">A fourth host: Raspberry Pi 4 (arm64)</h2>
-  <p>On 11 December all sixteen implementations were also measured on a Raspberry Pi 4 (Cortex-A72 at 1.5 GHz, 4 GB, Debian 13, root file system on the SD card), with the round 2 method and settings: every daemon at <code>interval = 1</code>, the same windows and the same latency data. The binaries were built in arm64 Debian containers on the Mac and only run on the Pi. The CPU governor was set to <code>performance</code> for the run and no window was throttled (38 to 45 °C at 1.5 GHz throughout). The Pi was otherwise quiet: 186 processes and a 1-minute load average of 0.37 in the idle window. Its charts are the fourth panel in each section below; the fleet charts have no Pi panel because the Pi was not part of the fleet.</p>
-  <ul class="clean-list">
+  <div class="prose">
+    <p>On 11 December all sixteen implementations were also measured on a Raspberry Pi 4 (Cortex-A72 at 1.5 GHz, 4 GB, Debian 13, root file system on the SD card), with the round 2 method and settings: every daemon at <code>interval = 1</code>, the same windows and the same latency data. The binaries were built in arm64 Debian containers on the Mac and only run on the Pi. The CPU governor was set to <code>performance</code> for the run and no window was throttled (38 to 45 °C at 1.5 GHz throughout). The Pi was otherwise quiet: 186 processes and a 1-minute load average of 0.37 in the idle window. Its charts are the fourth panel in each section below; the fleet charts have no Pi panel because the Pi was not part of the fleet.</p>
+    <ul class="clean-list">
     <li><strong>The compiled ports still tie.</strong> Idle daemons: C++ 0.063, C 0.064, Odin 0.066, Rust 0.067, Zig 0.068 and Nim 0.069% of a core; Swift 0.077 and Objective-C 0.090.</li>
     <li><strong>The spread widens a lot.</strong> TypeScript's idle daemon costs 11.7 times C's on the Pi (0.748% against 0.064%), against 3.1 times on gpu-box, 5.3 times on nas and 2.1 times on the Mac. Python costs 5.0 times C, against 1.6 to 1.9 times elsewhere. The compiled floor is lower on the Pi, but the runtime ports cost more in absolute terms: TypeScript 0.748% against about 0.46% on the Linux hosts, Python 0.319% against 0.16 to 0.25%.</li>
     <li><strong>TUI window.</strong> The TUIs run from C at 0.147% (Zig 0.162%) to TypeScript at 1.78% and Python at 4.20%. Under a TUI the daemons run from C at 0.310% to Java at 0.855% and TypeScript at 1.33%.</li>
     <li><strong>Latency is about 3 times slower.</strong> Zig, Rust, C, C++, Odin, Go, Nim, Swift, C# and Kotlin/Native paint their first frame in 148 to 156 ms and a full frame in 279 to 290 ms; C's full frame takes 279 ms against 97 to 121 ms on the other hosts. Objective-C and Common Lisp take about 340 ms to a full frame, Python and TypeScript about 550 ms, and Java about 1,006 ms. <code>--dump</code> takes 2.6 s in every compiled port, as it does on the other three hosts (2.8 to 3.4 s for the runtime ports on the Pi), so it is a floor common to every port, not a difference between them.</li>
   </ul>
+  </div>
   <h3>Why the Pi's idle cost is the lowest</h3>
-  <p>Not mainly because it runs fewer processes. With no client attached, Zig's daemon reads <code>/proc/stat</code>, <code>loadavg</code>, <code>meminfo</code>, <code>vmstat</code>, <code>diskstats</code>, <code>net/dev</code> and the PSI files every second, plus each hwmon temperature, CPU frequencies, RAPL, NVML or amdgpu, ZFS statistics and file-system statistics, and appends the sample to its database; none of that depends on the number of processes. Every 2 s the jobs tracker walks the cgroup slices (units, not processes). Only every 30 s does it list <code>/proc</code> and read each process's <code>comm</code> for the process and agent counts; the full per-process scan runs only while a client asks for the process box. Zig's collector, timed with <code>bench-sample</code> (60 samples) and <code>bench-jobs</code> on each Linux host:</p>
+  <div class="prose">
+    <p>Not mainly because it runs fewer processes. With no client attached, Zig's daemon reads <code>/proc/stat</code>, <code>loadavg</code>, <code>meminfo</code>, <code>vmstat</code>, <code>diskstats</code>, <code>net/dev</code> and the PSI files every second, plus each hwmon temperature, CPU frequencies, RAPL, NVML or amdgpu, ZFS statistics and file-system statistics, and appends the sample to its database; none of that depends on the number of processes. Every 2 s the jobs tracker walks the cgroup slices (units, not processes). Only every 30 s does it list <code>/proc</code> and read each process's <code>comm</code> for the process and agent counts; the full per-process scan runs only while a client asks for the process box. Zig's collector, timed with <code>bench-sample</code> (60 samples) and <code>bench-jobs</code> on each Linux host:</p>
+  </div>
   <div class="tablewrap">
     <table>
       <caption>Zig's collector on each Linux host. Sub-timings are wall time; the hosts were live (gpu-box at a load of 7.75 with 5 jobs).</caption>
@@ -227,37 +246,49 @@
       </tbody>
     </table>
   </div>
-  <p>The collector alone predicts the idle cost: 0.065% against 0.064% measured on the Pi, 0.085% against 0.088% on nas. gpu-box adds RAPL and the jobs tracker's NVML and cgroup reads for its live jobs, about 0.04 points more. Process count is a small term: the many-process windows add about 0.034 points per 1,000 processes on the Pi (186 to 1,885) and 0.032 on gpu-box (644 to 3,723), which matches one <code>comm</code> read per process every 30 s. At idle that is about 0.006% on the Pi, 0.015% on nas and 0.021% on gpu-box, so process count explains about 0.015 of the 0.085-point gap to gpu-box and 0.009 of the 0.024-point gap to nas. The rest is hardware: gpu-box has many hwmon sensors, NVML, RAPL and live jobs, nas has hwmon, amdgpu and ZFS, and the Pi has one thermal zone, no GPU and no RAPL, so its slower cores still do the least work. The Mac uses a different collector and is not comparable.</p>
+  <div class="prose">
+    <p>The collector alone predicts the idle cost: 0.065% against 0.064% measured on the Pi, 0.085% against 0.088% on nas. gpu-box adds RAPL and the jobs tracker's NVML and cgroup reads for its live jobs, about 0.04 points more. Process count is a small term: the many-process windows add about 0.034 points per 1,000 processes on the Pi (186 to 1,885) and 0.032 on gpu-box (644 to 3,723), which matches one <code>comm</code> read per process every 30 s. At idle that is about 0.006% on the Pi, 0.015% on nas and 0.021% on gpu-box, so process count explains about 0.015 of the 0.085-point gap to gpu-box and 0.009 of the 0.024-point gap to nas. The rest is hardware: gpu-box has many hwmon sensors, NVML, RAPL and live jobs, nas has hwmon, amdgpu and ZFS, and the Pi has one thermal zone, no GPU and no RAPL, so its slower cores still do the least work. The Mac uses a different collector and is not comparable.</p>
+  </div>
   <h3>Four arm64 bugs that parity on x86 could not catch</h3>
-  <ul class="clean-list">
+  <div class="prose">
+    <ul class="clean-list">
     <li><strong>C#, Java and Kotlin/JVM served empty process lists.</strong> They used x86-64's value of <code>O_DIRECTORY</code> (0x10000), which on arm64 is <code>O_DIRECT</code>, so opening <code>/proc</code> failed. C# also had x86-64's <code>O_NOFOLLOW</code>; arm64's is 0x8000. Fixed in <code>Libc.cs</code>, <code>Native.java</code> and <code>FdJvm.kt</code>.</li>
     <li><strong>Common Lisp read the wrong file time.</strong> On arm64 it read <code>st_mtim</code> at offset 72, which is <code>st_atim</code>; the offset is 88 on Linux on both architectures.</li>
     <li><strong>Kotlin/Native had no arm64 Linux target.</strong> <code>linuxArm64()</code> was added to the build.</li>
   </ul>
-  <p>A probe compared the open flags, <code>struct stat</code>, <code>statfs</code>, <code>dirent</code>, <code>epoll_event</code>, ioctl, termios, socket, errno and signal values on both architectures; only the open flags and the stat layout differ, and on x86 the fixes leave every value unchanged. The parity harness had passed the empty process lists because its <code>dump-real-daemon</code> checks compare clients against the same daemon, so a daemon that returns no processes looks the same to every client. Under a TUI, the Java and Kotlin/JVM daemons now cost about 3 times their first (broken) figures on the Pi, since they now return processes. All sixteen windows were rerun after the fixes, and every port's export was byte-identical to Zig's on the Pi.</p>
+    <p>A probe compared the open flags, <code>struct stat</code>, <code>statfs</code>, <code>dirent</code>, <code>epoll_event</code>, ioctl, termios, socket, errno and signal values on both architectures; only the open flags and the stat layout differ, and on x86 the fixes leave every value unchanged. The parity harness had passed the empty process lists because its <code>dump-real-daemon</code> checks compare clients against the same daemon, so a daemon that returns no processes looks the same to every client. Under a TUI, the Java and Kotlin/JVM daemons now cost about 3 times their first (broken) figures on the Pi, since they now return processes. All sixteen windows were rerun after the fixes, and every port's export was byte-identical to Zig's on the Pi.</p>
+  </div>
   <h3>How the Pi run differs from the other hosts</h3>
-  <ul class="clean-list">
+  <div class="prose">
+    <ul class="clean-list">
     <li><strong>Toolchains.</strong> GCC 14.2 instead of 16.2.1 for C, C++, Nim and Go's cgo; Objective-C built with clang 23.1.8 from apt.llvm.org, because Debian's clang 19 crashed in the LTO link; Kotlin/Native built in an amd64 container under Rosetta, because Kotlin/Native has no arm64 Linux compiler host; Zig built with <code>-Dcpu=cortex_a72</code>, because native detection picked the Mac's CPU; Python is Debian's 3.13.5, not 3.14.8; Swift from the Ubuntu 24.04 tarball; SBCL, Nim and Odin built from source.</li>
     <li><strong>Windows.</strong> Idle 10:50 to 11:05, TUI 11:06 to 11:16 and many processes (1,700 added <code>sleep</code> processes) 11:18 to 11:33 PST on 11 December.</li>
     <li><strong>Latency was merged from three passes:</strong> dump, export, summary and import for twelve ports (06:48 to 08:07); first frames only for all ports (09:37 to 09:47), with the first-frame probe waiting for one sensor reading instead of several, since the Pi has only one; and every test for Java, C#, Kotlin/JVM and Common Lisp after their fixes (11:33 to 11:49).</li>
     <li><strong>Parity ran in quick mode only</strong> (<code>--quick --skip hostile-auth</code>), which alone took about 1.5 hours on the Pi. The leases were 6 GB rather than 8 GB, and the client check used <code>ss</code>, since the Pi has no <code>lsof</code>. Memory was never short: at least 2.87 GB stayed available with all sixteen daemons and the TUIs running.</li>
   </ul>
+  </div>
+
 </section>
 
 <section id="round2" aria-labelledby="round2-h">
   <h2 id="round2-h">Round 2: one sampling interval everywhere</h2>
-  <p>Round 1 (the afternoon of 10 December) sampled every 2 s on the Mac, macOS's default, and every 1 s on Linux. For round 2 every daemon on all three hosts was set to <code>interval = 1</code> and the measurement was repeated that evening at the same window offsets, starting 21:20 PST, after the daemons had run for 81 to 85 minutes. On the Mac, a 20 s export showed 19 to 20 samples for every port, so every port honoured the setting. Round 2 also timed the builds on gpu-box as well as the Mac, and ran the full parity harness instead of its quick mode. The charts on this page are round 2; round 1 is in <a href="https://github.com/theontho/bedside/blob/main/docs/SHOOTOUT.md">docs/SHOOTOUT.md</a>.</p>
-  <ul class="clean-list">
+  <div class="prose">
+    <p>Round 1 (the afternoon of 10 December) sampled every 2 s on the Mac, macOS's default, and every 1 s on Linux. For round 2 every daemon on all three hosts was set to <code>interval = 1</code> and the measurement was repeated that evening at the same window offsets, starting 21:20 PST, after the daemons had run for 81 to 85 minutes. On the Mac, a 20 s export showed 19 to 20 samples for every port, so every port honoured the setting. Round 2 also timed the builds on gpu-box as well as the Mac, and ran the full parity harness instead of its quick mode. The charts on this page are round 2; round 1 is in <a href="https://github.com/theontho/bedside/blob/main/docs/SHOOTOUT.md">docs/SHOOTOUT.md</a>.</p>
+    <ul class="clean-list">
     <li><strong>Linux repeated round 1.</strong> Per port, idle and TUI CPU came to ×0.98 to ×1.00 of round 1 (medians over the sixteen) on gpu-box and nas, with the same leaders and the same trailers. Two gpu-box windows rose for every port, and in both the host held more processes than in round 1: the daemons serving a TUI ×1.19 (mean 1,927 processes against 1,580) and the many-process window ×1.28 (3,723 against 2,180).</li>
     <li><strong>On the Mac, sampling every second raised costs by about the same factor for every port:</strong> idle daemons ×1.37, daemons serving a TUI ×1.44, TUIs ×1.52 (medians over ports). Go's idle daemon rose most, ×1.61 against ×1.31 to ×1.40 for the other compiled ports. Splitting each port's Mac idle cost into a fixed part and a part per sample: going from one sample every 2 s to one a second added 0.117 points to Go, against 0.057 to 0.091 for the other compiled ports, while Go's fixed part (0.076) is the smallest. That points at the work Go does on each sample, probably its cgo calls into IOReport, SMC and IOKit; it was not profiled. Python (×1.53) and TypeScript (×1.85) show the same pattern more strongly.</li>
     <li><strong>The compiled ports often tie.</strong> Where their differences are smaller than the spread between sub-windows and between rounds, the order of the compiled ports changes from round to round; <a href="#ties">the tie groups</a> below list where.</li>
     <li><strong>TypeScript's idle daemon rose on Linux</strong> (nas 0.312 to 0.463%, gpu-box 0.396 to 0.466%) because of one JavaScriptCore full collection inside the 15-minute window: one 10-second interval with 1.1 to 1.6 s of CPU, next to a drop in resident memory (on nas from 89 to 52 MB). Without that interval the means are 0.294% (nas) and 0.345% (gpu-box), at or below round 1. The heap grows by roughly 0.1 to 0.2 MB/s and is collected in such a burst every so often, so a 15-minute window catches none or one; both figures are real costs of a garbage-collected daemon, the mean over time and the steady state between collections.</li>
   </ul>
+  </div>
+
 </section>
 
 <section id="ties" aria-labelledby="ties-h">
   <h2 id="ties-h">Where the order is noise: tie groups</h2>
-  <p>The spread is taken two ways: the lowest to highest sub-window of each port (the whiskers in the charts, median over the eight compiled ports), and, on Linux, how far each compiled port moved between round 1 and round 2 with the same settings. Where the compiled ports' whole range is about that size, their order is not a result, and the pairs that swapped places between rounds show it. Zig, Rust, C, C++, Odin, Nim, Swift and Objective-C are the compiled ports here.</p>
+  <div class="prose">
+    <p>The spread is taken two ways: the lowest to highest sub-window of each port (the whiskers in the charts, median over the eight compiled ports), and, on Linux, how far each compiled port moved between round 1 and round 2 with the same settings. Where the compiled ports' whole range is about that size, their order is not a result, and the pairs that swapped places between rounds show it. Zig, Rust, C, C++, Odin, Nim, Swift and Objective-C are the compiled ports here.</p>
+  </div>
   <div class="tablewrap">
     <table>
       <caption>CPU, % of one core, round 2. Pairs swapped: of the 28 pairs of compiled ports, how many changed order between rounds.</caption>
@@ -277,7 +308,10 @@
       </tbody>
     </table>
   </div>
-  <p>The TUIs are the exception: their order repeated (0 to 2 pairs swapped on each host), with Zig the cheapest TUI on all three hosts in both rounds. The sub-window spread of the daemon windows is large on gpu-box because load spikes there lift every port at once; it still shows that a difference of a few hundredths of a point between two compiled daemons says nothing about the languages.</p>
+  <div class="prose">
+    <p>The TUIs are the exception: their order repeated (0 to 2 pairs swapped on each host), with Zig the cheapest TUI on all three hosts in both rounds. The sub-window spread of the daemon windows is large on gpu-box because load spikes there lift every port at once; it still shows that a difference of a few hundredths of a point between two compiled daemons says nothing about the languages.</p>
+  </div>
+
 </section>
 
 <section id="machines" aria-labelledby="machines-h">
@@ -293,13 +327,14 @@
       </tbody>
     </table>
   </div>
-  <ul class="clean-list">
+  <div class="prose">
+    <ul class="clean-list">
     <li>Each implementation ran installed as its own LaunchAgent (macOS) or systemd user unit (Linux), all with <code>Nice=5</code> and no other scheduling weights, with separate data directories, sockets and TCP ports, and <code>interval = 1</code> in its configuration. The daemons ran for 81 to 85 minutes before the first window. Every runtime and latency measurement on Linux ran on kernel 7.2.15 and had finished before both Linux hosts rebooted into 7.3.6 for a system update at 01:24 on 11 December.</li>
     <li>On gpu-box the Python daemon runs on a copied interpreter so its power-reading helper can be given permission to read the CPU's energy counters, as every other daemon's is.</li>
     <li>Windows were split into sub-windows (5-minute for idle, 2-minute for the TUI, 1-minute for the fleet views); whiskers show their spread.</li>
     <li>Charts read directly from the <code>*-dec11.csv</code> files (the Raspberry Pi's from <code>*-pi-dec11.csv</code>) in <a href="https://github.com/theontho/bedside/tree/main/docs/shootout">docs/shootout/</a>. Full tables, round 1 (10 December), the 7 December round and reproduction scripts are in <a href="https://github.com/theontho/bedside/blob/main/docs/SHOOTOUT.md">docs/SHOOTOUT.md</a>.</li>
   </ul>
-
+  </div>
   <nav class="pager" aria-label="Page navigation">
     <a class="pager-link" href="performance.html">
       <span class="small muted">Previous</span>
@@ -310,6 +345,7 @@
       <strong>Shootout: dev experience</strong>
     </a>
   </nav>
+
 </section>
 
 </main>
@@ -320,6 +356,6 @@
     <p>Measured 10 to 11 December 2026.</p>
   </div>
 </footer>
-<script src="app.js?v=4" defer></script>
+<script src="app.js?v=8" defer></script>
 </body>
 </html>
