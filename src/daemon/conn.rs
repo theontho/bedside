@@ -70,6 +70,10 @@ pub(super) enum Gate {
 pub(super) struct Client {
     pub(super) stream: proto::Stream,
     pub(super) inbuf: Vec<u8>,
+    /// bytes of `inbuf` already answered: a read of many small requests
+    /// takes them out by moving this, and the buffer is compacted once
+    /// before the next read instead of after every frame
+    pub(super) in_pos: usize,
     pub(super) out: Vec<u8>,
     /// bytes of `out` already written to the socket
     pub(super) out_pos: usize,
@@ -103,6 +107,7 @@ impl Client {
         Client {
             stream,
             inbuf: Vec::new(),
+            in_pos: 0,
             out: Vec::new(),
             out_pos: 0,
             subscribed: false,
@@ -136,6 +141,12 @@ impl Client {
         self.closing = true;
         self.close_at_ns = now + LINGER_NS;
         self.inbuf.clear();
+        self.in_pos = 0;
+    }
+
+    /// Buffered input not answered yet.
+    pub(super) fn unanswered(&self) -> &[u8] {
+        &self.inbuf[self.in_pos..]
     }
 
     /// Unread output.
@@ -203,6 +214,10 @@ impl Client {
                 }
             }
         }
+        if self.in_pos > 0 {
+            self.inbuf.drain(..self.in_pos);
+            self.in_pos = 0;
+        }
         while !self.eof && self.pending() <= MAX_OUT && self.inbuf.len() < 4 + self.limit {
             let room = buf.len().min(4 + self.limit - self.inbuf.len());
             match self.stream.read(&mut buf[..room]) {
@@ -219,7 +234,7 @@ impl Client {
                 }
             }
             // whole frames are taken out by next_frame between reads
-            match proto::frame_size(&self.inbuf, self.limit) {
+            match proto::frame_size(self.unanswered(), self.limit) {
                 Ok(None) => {}
                 Ok(Some(_)) => break,
                 Err(_) => {
@@ -236,7 +251,7 @@ impl Client {
         if self.dead || self.closing || self.pending() > MAX_OUT {
             return None;
         }
-        let size = proto::frame_size(&self.inbuf, self.limit);
+        let size = proto::frame_size(self.unanswered(), self.limit);
         self.dead = size.is_err();
         size.ok().flatten()
     }
@@ -370,11 +385,11 @@ impl Daemon<'_> {
     pub(super) fn read_client(&mut self, i: usize) {
         let mut rbuf = std::mem::take(&mut self.read_buf);
         while !self.clients[i].dead {
-            let before = self.clients[i].inbuf.len();
+            let before = self.clients[i].unanswered().len();
             self.clients[i].read_input(&mut rbuf);
             self.answer(i);
             // stop when the socket had nothing new or output is over the cap
-            if self.clients[i].inbuf.len() == before || self.clients[i].pending() > MAX_OUT {
+            if self.clients[i].unanswered().len() == before || self.clients[i].pending() > MAX_OUT {
                 break;
             }
         }
@@ -385,8 +400,9 @@ impl Daemon<'_> {
     pub(super) fn answer(&mut self, i: usize) {
         while let Some(size) = self.clients[i].next_frame() {
             let inbuf = std::mem::take(&mut self.clients[i].inbuf);
+            let pos = self.clients[i].in_pos;
             let mut out = std::mem::take(&mut self.clients[i].out);
-            if let Err(e) = self.handle(i, inbuf[4], &inbuf[5..size], &mut out) {
+            if let Err(e) = self.handle(i, inbuf[pos + 4], &inbuf[pos + 5..pos + size], &mut out) {
                 let at = proto::begin(&mut out, resp::ERR);
                 out.extend_from_slice(e.as_bytes());
                 proto::end(&mut out, at);
@@ -394,10 +410,10 @@ impl Daemon<'_> {
             let c = &mut self.clients[i];
             c.out = out;
             c.inbuf = inbuf;
-            if size == c.inbuf.len() {
+            c.in_pos = pos + size;
+            if c.in_pos == c.inbuf.len() {
                 c.inbuf.clear();
-            } else {
-                c.inbuf.drain(..size);
+                c.in_pos = 0;
             }
             c.active_ns = sys::mono_ns();
         }
@@ -451,6 +467,51 @@ mod tests {
         assert!(held.len() <= LISTEN_BACKLOG as usize + 2, "{} connects queued", held.len());
         drop(l);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Many small requests sent back to back, cut across reads at odd
+    /// places, are each answered once and in order (the input is consumed
+    /// through a read offset, not by moving the buffer after every frame).
+    #[test]
+    fn pipelined_small_requests_are_answered_in_order() {
+        let (_root, cfg) = test_cfg("dpipe");
+        let mut d = test_daemon(&cfg);
+        let mut c = attach(&mut d);
+        c.set_nonblocking(true).unwrap();
+        let n = 20_000;
+        let mut reqs = Vec::new();
+        let mut want = Vec::new();
+        for k in 0..n {
+            let at = proto::begin(&mut reqs, if k % 3 == 2 { b'z' } else { proto::req::INFO });
+            reqs.extend(std::iter::repeat_n(b'.', k % 7));
+            proto::end(&mut reqs, at);
+            want.push(if k % 3 == 2 { resp::ERR } else { resp::INFO });
+        }
+        let (mut sent, mut got, mut types) = (0, Vec::new(), Vec::new());
+        let mut buf = vec![0u8; 1 << 16];
+        let t0 = std::time::Instant::now();
+        while types.len() < n {
+            if sent < reqs.len()
+                && let Ok(k) = c.write(&reqs[sent..reqs.len().min(sent + 7777)])
+            {
+                sent += k;
+            }
+            d.read_client(0);
+            d.clients[0].flush();
+            assert!(!d.clients[0].dead);
+            while let Ok(k) = c.read(&mut buf) {
+                got.extend_from_slice(&buf[..k]);
+            }
+            let mut at = 0;
+            while let Ok(Some(size)) = proto::frame_size(&got[at..], proto::MAX_FRAME as usize) {
+                types.push(got[at + 4]);
+                at += size;
+            }
+            got.drain(..at);
+            assert!(t0.elapsed().as_secs() < 60, "{} of {n} answers", types.len());
+        }
+        assert_eq!(types, want);
+        assert!(got.is_empty());
     }
 
     /// Regression: a client pipelining large
