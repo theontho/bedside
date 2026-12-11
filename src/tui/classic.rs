@@ -776,12 +776,8 @@ impl State<'_> {
                 p.graph(&self.h_gpu[gi], gh, 100.0, None);
             }
         }
-        let mems: &[(&str, &str, &str)] = match g.kind {
-            GpuKind::Nvidia => &[("VRAM", "mem", "memt")],
-            GpuKind::Amd => &[("VRAM", "vram", "vramt"), ("SHRD", "gtt", "gttt")],
-            GpuKind::Apple => &[("GMEM", "mem", "memt")],
-            GpuKind::Other => &[("MEM", "mem", "memt")],
-        };
+        let mems = [g.kind.mem_keys(), ("SHRD", "gtt", "gttt")];
+        let mems = if g.kind == GpuKind::Amd { &mems[..] } else { &mems[..1] };
         for &(label, used_k, total_k) in mems {
             let (Some(used), Some(total)) = (d.get(&sf!(32, "{pre}.{used_k}")), d.get(&sf!(32, "{pre}.{total_k}"))) else { continue };
             if total <= 0.0 {
@@ -812,9 +808,7 @@ impl State<'_> {
             x += p.txt(x, "total n/a", Style::DIM);
         }
         // extras (right aligned)
-        if let Some(b) = self.dir.get("batt") {
-            let ac = if self.dir.get("ac").unwrap_or(0.0) > 0.0 { " AC" } else { "" };
-            let extra = sf!(96, "batt {b:.0}%{ac}");
+        if let Some(extra) = self.dir.batt_label() {
             let el = ulen(&extra);
             if x + 2 + el <= p.w {
                 p.txt(p.w - el, &extra, Style::DIM);
@@ -872,12 +866,9 @@ impl State<'_> {
         }
         p.section("Disk");
         let rw = right_width(p.w);
-        let busy = |n: &&String| n.starts_with("d.") && n.ends_with(".u");
-        let lw = d.names.iter().filter(busy).map(|n| (ulen(n).saturating_sub(4)).min(10)).fold(4, usize::max);
-        // "d.u" (3 bytes) names no disk
-        for (di, name) in d.names.iter().filter(busy).filter(|n| n.len() >= 4).enumerate() {
+        let lw = d.disks().map(|(_, real)| ulen(real).min(10)).fold(4, usize::max);
+        for (di, (name, real)) in d.disks().enumerate() {
             // rates are looked up by the real device; privacy masks the label only
-            let real = &name[2..name.len() - 2];
             let r = d.get(&sf!(64, "d.{real}.r")).unwrap_or(0.0);
             let w = d.get(&sf!(64, "d.{real}.w")).unwrap_or(0.0);
             let dn = masked(2, "disk", di + 1, real);

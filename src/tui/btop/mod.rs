@@ -228,9 +228,7 @@ fn power_box(st: &State, s: &mut Screen, r: Rect, pw: &Power) {
     } else {
         x += in_.text(s, x, 0, "total n/a", PLAIN);
     }
-    if let Some(b) = d.get("batt") {
-        let ac = if d.get("ac").unwrap_or(0.0) > 0.0 { " AC" } else { "" };
-        let e = sf!(32, "batt {b:.0}%{ac}");
+    if let Some(e) = d.batt_label() {
         // "batt 80% 3:08 left" / "batt 60% AC 1:10 to full", else without the time
         let long = batt_eta(d).map(|(eta, full)| sf!(48, "{e} {eta} {}", if full { "to full" } else { "left" }));
         match long {
