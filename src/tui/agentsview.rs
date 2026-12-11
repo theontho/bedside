@@ -378,9 +378,11 @@ impl View {
         }
         // top-right tokens/min sparkline: live 60m spark, or zoomed tok.* series
         let zoomed_hist = zm.mode != Mode::Live && !(zm.mode == Mode::H1 && zm.offset == 0);
-        let hdr_zoom: Option<Vec<f64>> =
-            if zm.mode != Mode::Live { zm.tracks.and_then(|(tr, zn)| tr.tok_zoom(None, zn)).map(|v| v.into_iter().map(f64::from).collect()) } else { None };
-        let hdr_src: &[f64] = hdr_zoom.as_deref().unwrap_or(&self.spark);
+        // one buffer for the header's and every row's zoomed series
+        let mut zbuf: Vec<f64> = Vec::new();
+        let hdr_zoomed = zm.mode != Mode::Live && zm.tracks.is_some_and(|(tr, zn)| tr.tok_zoom(None, zn, &mut zbuf));
+        let hdr_zoom: Option<&[f64]> = hdr_zoomed.then_some(&zbuf[..]);
+        let hdr_src: &[f64] = hdr_zoom.unwrap_or(&self.spark);
         let max_sw = w.saturating_sub(tx + 14) / 2;
         let sw = if hdr_zoom.is_some() && !hdr_src.is_empty() { max_sw.min(60) } else { hdr_src.len().min(max_sw).min(60) };
         if sw >= 8 {
@@ -512,13 +514,8 @@ impl View {
                     continue;
                 }
                 if *name == "graph" {
-                    let kind_z: Option<Vec<f64>> = if zoomed_hist {
-                        zm.tracks.and_then(|(tr, zn)| tr.tok_zoom(Some(&r.kind), zn)).map(|v| v.into_iter().map(f64::from).collect())
-                    } else {
-                        None
-                    };
-                    if let Some(kz) = kind_z.as_deref() {
-                        draw_spark_row(s, x + 1, y, *cw, kz, Style::fg(Color::Cyan));
+                    if zoomed_hist && zm.tracks.is_some_and(|(tr, zn)| tr.tok_zoom(Some(&r.kind), zn, &mut zbuf)) {
+                        draw_spark_row(s, x + 1, y, *cw, &zbuf, Style::fg(Color::Cyan));
                     } else if !r.spark.is_empty() {
                         draw_spark_row(s, x + 1, y, *cw, &r.spark, Style::fg(Color::Cyan));
                     }

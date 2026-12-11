@@ -41,9 +41,45 @@ struct NetState {
 
 struct TempState {
     name: String,
+    /// the temp1_input it was opened from; a device that comes back under a
+    /// new hwmonN is reopened at its new path
+    path: String,
     file: File,
     id: u32,
+    /// the last reading, None after a failed read
     last: Option<i64>,
+    /// not read yet (drive sensors are read at once, then every 10 s)
+    fresh: bool,
+}
+
+/// Bring the temperature list in line with what hwmon offers now: entries
+/// whose device is gone (or moved to another hwmonN) are dropped, new and
+/// returned devices are opened. Series ids are kept by name in the registry.
+fn sync_temps(temps: &mut Vec<TempState>, reg: &mut Registry, sources: &[(String, String)]) {
+    temps.retain(|t| sources.iter().any(|(n, p)| *n == t.name && *p == t.path) && Path::new(&t.path).exists());
+    for (name, path) in sources {
+        if temps.iter().any(|t| t.name == *name) || temps.len() == MAX_ITEMS {
+            continue;
+        }
+        let Some(file) = open(path) else { continue };
+        let id = reg.add(&format!("t.{name}"), 1);
+        temps.push(TempState { name: name.clone(), path: path.clone(), file, id, last: None, fresh: true });
+    }
+}
+
+/// Read the temperatures due this sample (the CPU every time, the rest on
+/// `slow_tick` or when new) and publish them. A failed read publishes
+/// nothing, rather than the value from before the device went away.
+fn sample_temps(temps: &mut [TempState], slow_tick: bool, s: &mut Sample) {
+    for t in temps {
+        if slow_tick || t.fresh || t.name == "cpu" {
+            t.last = read_temp(&t.file);
+            t.fresh = false;
+        }
+        if let Some(v) = t.last {
+            s.set(t.id, v);
+        }
+    }
 }
 
 struct AmdState {
@@ -377,8 +413,9 @@ impl Linux {
     /// Map coretemp "Core K" inputs of package P to the logical CPUs whose
     /// topology says (package P, core K). AMD k10temp has no per-core value.
     fn scan_core_temps(&mut self, reg: &mut Registry, hw: &str) {
+        let dir = format!("{}/{hw}", self.hw.root);
         // package index from the device name "coretemp.P"
-        let pkg: u64 = std::fs::read_link(format!("/sys/class/hwmon/{hw}/device"))
+        let pkg: u64 = std::fs::read_link(format!("{dir}/device"))
             .ok()
             .and_then(|t| {
                 let base = t.file_name()?.to_str()?.to_string();
@@ -387,7 +424,7 @@ impl Linux {
             })
             .unwrap_or(0);
         for k in 1..256 {
-            let Some(label) = sys::read_small(format!("/sys/class/hwmon/{hw}/temp{k}_label")) else {
+            let Some(label) = sys::read_small(format!("{dir}/temp{k}_label")) else {
                 if k > 2 {
                     break;
                 }
@@ -397,7 +434,7 @@ impl Linux {
             if self.ct_files.len() == MAX_CORETEMPS {
                 return;
             }
-            let Some(f) = open(format!("/sys/class/hwmon/{hw}/temp{k}_input")) else { continue };
+            let Some(f) = open(format!("{dir}/temp{k}_input")) else { continue };
             let slot = self.ct_files.len();
             self.ct_files.push(f);
             self.ct_last.push(None);
@@ -568,51 +605,20 @@ impl Linux {
         }
     }
 
-    fn add_temp(&mut self, reg: &mut Registry, name: &str, path: &str) {
-        if self.temps.iter().any(|t| t.name == name) || self.temps.len() == MAX_ITEMS {
-            return;
-        }
-        let Some(file) = open(path) else { return };
-        let id = reg.add(&format!("t.{name}"), 1);
-        self.temps.push(TempState { name: name.to_string(), file, id, last: None });
-    }
-
     fn scan_temps(&mut self, reg: &mut Registry) {
-        let Ok(rd) = std::fs::read_dir("/sys/class/hwmon") else { return };
-        let mut nvme_n = 0;
-        for hw in rd.filter_map(|e| e.ok()?.file_name().into_string().ok()) {
-            let base = format!("/sys/class/hwmon/{hw}");
-            let Some(name) = sys::read_small(format!("{base}/name")) else { continue };
-            let input = format!("{base}/temp1_input");
-            match name.as_str() {
-                // ARM SoCs: the thermal zone's hwmon (Raspberry Pi
-                // "cpu_thermal", Rockchip "soc_thermal", ...)
-                "k10temp" | "zenpower" | "cpu_thermal" | "cpu-thermal" | "soc_thermal" | "soc-thermal" | "cpu0_thermal" => self.add_temp(reg, "cpu", &input),
-                "rpi_volt" if self.uv.is_none() => {
-                    if let Some(f) = open(format!("{base}/in0_lcrit_alarm")) {
-                        self.uv = Some((f, reg.add("pi.uv", 1)));
-                    }
-                }
-                "coretemp" => {
-                    self.add_temp(reg, "cpu", &input);
-                    if !self.ct_scanned {
-                        self.scan_core_temps(reg, &hw);
-                    }
-                }
-                "nvme" => {
-                    let target = std::fs::read_link(format!("{base}/device")).ok();
-                    let dev = target.as_ref().and_then(|t| t.file_name()).and_then(|s| s.to_str()).unwrap_or("");
-                    let key = if dev.starts_with("nvme") { dev.to_string() } else { format!("nvme{nvme_n}") };
-                    nvme_n += 1;
-                    self.add_temp(reg, &key, &input);
-                }
-                "drivetemp" => {
-                    let Some(disk) = sys::list_dir(format!("{base}/device/block")).into_iter().next() else { continue };
-                    self.add_temp(reg, &disk, &input);
-                }
-                _ => {}
+        let found = sensors::temp_sources(&self.hw.root);
+        if self.uv.is_none()
+            && let Some(base) = &found.rpi_volt
+            && let Some(f) = open(format!("{base}/in0_lcrit_alarm"))
+        {
+            self.uv = Some((f, reg.add("pi.uv", 1)));
+        }
+        if !self.ct_scanned {
+            for hw in &found.coretemp {
+                self.scan_core_temps(reg, hw);
             }
         }
+        sync_temps(&mut self.temps, reg, &found.temps);
     }
 
     fn scan_zram(&mut self, reg: &mut Registry) {
@@ -733,16 +739,7 @@ impl Linux {
         // and drive sensors issue device commands (milliseconds of blocking),
         // so they refresh every 10 s.
         let slow_tick = self.last_slow_dev.is_none_or(|t| now_ns - t >= SLOW_DEV_NS);
-        for t in &mut self.temps {
-            if (slow_tick || t.last.is_none() || t.name == "cpu")
-                && let Some(v) = read_temp(&t.file)
-            {
-                t.last = Some(v);
-            }
-            if let Some(v) = t.last {
-                s.set(t.id, v);
-            }
-        }
+        sample_temps(&mut self.temps, slow_tick, s);
         self.sample_pi(s);
         // CPU frequency and per-core temperatures change slowly and some of
         // their reads cost an IPI per CPU, so they are read every 5 s and held.
@@ -1234,6 +1231,64 @@ const _: () = assert!(nvml::MAX_DEVS == super::MAX_GPUS);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn put(root: &Path, p: &str, body: &str) {
+        let path = root.join(p);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+
+    /// A failed read publishes nothing; a device that goes away is dropped
+    /// at the rescan and picked up again under its new hwmonN.
+    #[test]
+    fn temps_no_stale_value_and_device_moves() {
+        let tmp = crate::store::TmpDir::new("temps");
+        let root = tmp.0.to_string_lossy().into_owned();
+        put(&tmp.0, "hwmon0/name", "k10temp\n");
+        put(&tmp.0, "hwmon0/temp1_input", "61400\n");
+        put(&tmp.0, "hwmon1/name", "drivetemp\n");
+        put(&tmp.0, "hwmon1/temp1_input", "38000\n");
+        put(&tmp.0, "hwmon1/device/block/sda/size", "1\n");
+        let mut reg = Registry::new();
+        let mut temps = Vec::new();
+        let mut s = Sample::new();
+        let mut step = |temps: &mut Vec<TempState>, reg: &mut Registry, rescan: bool, slow: bool| {
+            if rescan {
+                sync_temps(temps, reg, &sensors::temp_sources(&root).temps);
+            }
+            s.reset(reg.count(), sys::now());
+            sample_temps(temps, slow, &mut s);
+            let get = |n: &str| reg.find(n).map(|id| s.get(id)).filter(|&v| v != crate::codec::MISSING);
+            (get("t.cpu"), get("t.sda"))
+        };
+        assert_eq!(step(&mut temps, &mut reg, true, false), (Some(61), Some(38)));
+        let sda = reg.find("t.sda").unwrap();
+
+        // between slow ticks the drive value is held
+        put(&tmp.0, "hwmon1/temp1_input", "39000\n");
+        assert_eq!(step(&mut temps, &mut reg, false, false), (Some(61), Some(38)));
+        assert_eq!(step(&mut temps, &mut reg, false, true), (Some(61), Some(39)));
+
+        // failed reads (sysfs answers ENODEV; here, unparsable): no value
+        put(&tmp.0, "hwmon0/temp1_input", "");
+        put(&tmp.0, "hwmon1/temp1_input", "");
+        assert_eq!(step(&mut temps, &mut reg, false, true), (None, None));
+        put(&tmp.0, "hwmon0/temp1_input", "62000\n");
+        assert_eq!(step(&mut temps, &mut reg, false, false), (Some(62), None));
+
+        // the drive disappears: dropped at the rescan
+        std::fs::remove_dir_all(tmp.0.join("hwmon1")).unwrap();
+        assert_eq!(step(&mut temps, &mut reg, true, true), (Some(62), None));
+        assert_eq!(temps.len(), 1);
+
+        // and returns as hwmon7: reopened there, same series id, read at once
+        put(&tmp.0, "hwmon7/name", "drivetemp\n");
+        put(&tmp.0, "hwmon7/temp1_input", "41000\n");
+        put(&tmp.0, "hwmon7/device/block/sda/size", "1\n");
+        assert_eq!(step(&mut temps, &mut reg, true, false), (Some(62), Some(41)));
+        assert_eq!(reg.find("t.sda"), Some(sda));
+        assert!(temps.iter().any(|t| t.name == "sda" && t.path.ends_with("hwmon7/temp1_input")));
+    }
 
     /// Live check on a real host: `cargo test sample_live -- --ignored --nocapture`.
     /// Prints every series after a second sample, the info keys, and the

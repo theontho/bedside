@@ -96,7 +96,8 @@ pub fn scan(buf: &mut Vec<u64>, mut f: impl FnMut(WinProc)) -> bool {
                 ppid: e.InheritedFromUniqueProcessId as u32,
                 name,
                 start: e.CreateTime as u64,
-                cpu_ns: (e.UserTime as u64 + e.KernelTime as u64) * 100,
+                // 100 ns ticks; saturating, as an overflow would abort the daemon
+                cpu_ns: (e.UserTime as u64).saturating_add(e.KernelTime as u64).saturating_mul(100),
                 mem: e.WorkingSetPrivateSize as u64,
                 rd: e.ReadTransferCount as u64,
                 wr: e.WriteTransferCount as u64,
@@ -313,9 +314,10 @@ pub fn cwd(pid: u32) -> Option<String> {
     if !read_mem(p.0, pbi.PebBaseAddress + 0x20, &mut w) {
         return None;
     }
+    // read from the process's own memory: any value, so no plain `+`
     let params = usize::from_ne_bytes(w);
     let mut us = [0u8; 16];
-    if params == 0 || !read_mem(p.0, params + 0x38, &mut us) {
+    if params == 0 || !read_mem(p.0, params.checked_add(0x38)?, &mut us) {
         return None;
     }
     let len = u16::from_ne_bytes([us[0], us[1]]) as usize;

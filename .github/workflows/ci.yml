@@ -11,6 +11,19 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
+  msrv:
+    # the oldest toolchain Cargo.toml's rust-version promises (read from
+    # there, so the two cannot drift apart); one OS is enough
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: msrv
+        run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - name: Check on rust-version ${{ steps.msrv.outputs.version }}
+        run: cargo check --locked --all-targets
   rust:
     strategy:
       fail-fast: false
@@ -28,6 +41,9 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --check
       - name: Unit tests
+        # includes the seeded mutation tests of the parsers of untrusted
+        # input (agents/fuzz_tests.rs) and a short run of the chunk fuzzer
+        # over freshly sealed chunks (status::tests::fuzz_chunks_over_sealed_chunks)
         run: cargo test --locked
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings

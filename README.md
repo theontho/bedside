@@ -20,12 +20,13 @@ Its only dependency is `libc`. It has three parts:
 
 It also tracks [agent-coord](https://github.com/theontho/skill-dump) jobs
 and compares what each job reserved with what it used. On Linux it reads
-each job's cgroup: CPU, memory, IO, pressure, GPU memory and utilization,
-and apportioned energy. On macOS, which has no cgroups, it walks each
-lease's process tree: CPU, memory (phys_footprint), disk IO and measured
-energy; pressure and per-process GPU are not available there ("n/a"), and
-the disk IO and energy of children that exit between 2 s samples are
-undercounted (details in [docs/FORMAT.md](docs/FORMAT.md#job-files-jobs)).
+each job's cgroup: CPU, memory, IO, pressure, GPU memory and utilization
+(NVIDIA through NVML; AMD, Intel and other DRM drivers through the
+processes' DRM fdinfo), and apportioned energy. On macOS, which has no
+cgroups, it walks each lease's process tree: CPU, memory (phys_footprint),
+disk IO, measured energy and Apple GPU busy time; pressure and VRAM are not
+available there ("n/a"), and the disk IO and energy of
+children that exit between 2 s samples are undercounted (details in [docs/FORMAT.md](docs/FORMAT.md#job-files-jobs)).
 agent-coord is optional: without it (no `state.json` in `agent_coord_dir`)
 everything else works, the jobs view says "agent-coord not found on this
 host" and `bedside jobs` lists nothing. `jobs = false` in the config turns job
@@ -379,13 +380,17 @@ bedside service enable | disable | status | helper-plist
 bedside macos-helper [--socket P] [--gid G]   optional read-only root helper (macOS)
 ```
 
-Every command also accepts `--config PATH`, `--data DIR` and `--socket PATH`.
+Every command except `import-btop` and `macos-helper` also accepts
+`--config PATH`, `--data DIR` and `--socket PATH`.
 
 `--since` accepts `30m`, `12h`, `7d`, `2w`, `3mo`, `1y`, or a local time such
 as `2026-12-01` or `2026-12-01 08:00`.
 
-Unknown options are rejected. The TUI needs a terminal; without one, use
-`--dump WxH`.
+Each command takes only the options listed for it: an unknown option, one
+the command does not use, a bad value (`--interval abc`, `-n 0`,
+`--privacy 3`) or an option missing its value is an error (exit code 2)
+that lists the options the command takes. The TUI needs a terminal;
+without one, use `--dump WxH`.
 
 `show`, `tail`, `summary` and `export` read through the daemon (the local
 socket, or `--host`), which includes the current hour. Without a running
@@ -664,7 +669,9 @@ no cost. The config's `[agent_prices]` also overrides entries, after
 
 ## Configuration
 
-`~/.config/bedside/config.toml` (every key is optional). On Windows the
+`~/.config/bedside/config.toml` (every key is optional; a number that is
+not finite or is outside the key's range, such as `scan_seconds = nan` or
+`psu_efficiency = 90`, is an error naming the key and line). On Windows the
 configuration is in `%APPDATA%\bedside`, the data in `%LOCALAPPDATA%\bedside`
 and the daemon listens on a named pipe; `~` in paths is your profile
 folder.

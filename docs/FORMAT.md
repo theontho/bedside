@@ -62,6 +62,7 @@ span reaches `now` are never deleted (`src/budget.rs`).
 <data>/                      default $XDG_STATE_HOME/bedside or ~/.local/state/bedside
   lock                       flock(2) held by the running daemon
   wal                        write-ahead log of the open raw chunk
+  wal.<n>                    WAL of a sealed hour not yet stored (a full disk)
   raw/<start>.vch            sealed raw chunks (start = Unix seconds, decimal)
   1m/<start>.vch             1-minute rollup chunks
   15m/<start>.vch            15-minute rollup chunks
@@ -83,7 +84,10 @@ by a crash is an unfinished write and may be deleted.
 leaves the data in the drive's write cache, and `fsync()` elsewhere. bedside
 syncs at these points: the WAL every `fsync_seconds`, each
 atomically written file and then its directory, and each append to a job
-file (`.vjs`, `.jsonl`).
+file (`.vjs`, `.jsonl`). The WAL is the exception on macOS: it uses
+`fcntl(F_BARRIERFSYNC)`, a write barrier without the full drive cache
+flush, since its replay drops a torn tail anyway; a power loss can cost
+the last seconds of the open hour, as a crash can.
 
 ## Chunk file (`.vch`)
 
@@ -207,10 +211,37 @@ record whose deltas overflow it (wrap, or stop the replay there).
 Records are appended every tick and the file is fsynced every 5 s (so a crash
 loses at most ~5 s). On start, the daemon replays the WAL: it stops at the
 first record that is short or fails its CRC (a torn tail; it is dropped and
-the WAL rewritten). If the WAL's chunk is no longer the current hour, it is
-sealed (written as a raw chunk, rolled up) unless that chunk file already
-exists, in which case the WAL is discarded. When an hour ends the open chunk
-is sealed and the WAL restarts with a new `H` record.
+the WAL rewritten). If the WAL's chunk is not the current hour (it is over,
+or ahead of a clock that was set back), or a raw chunk file for that hour
+exists already, it is sealed. When an hour ends the open chunk is sealed and
+the WAL restarts with a new `H` record. When the clock is set back before
+the open hour, that hour is sealed too and the hour of the new time is opened.
+
+Sealing an hour stores it in this order:
+
+1. Time retention and `[budget]` limits run first, so that a full disk can
+   free the space the seal needs.
+2. If a raw chunk file for the hour exists already (sealed before a crash
+   cut the WAL short, or an hour reopened after the clock was set back), the
+   two are merged: each slot keeps the sealed hour's value and takes the
+   file's only where the sealed hour has none. A file there that does not
+   decode is moved aside (`.vch.bad`).
+3. The `1m` and `15m` rollups are written.
+4. The raw chunk file is written.
+
+Rollups come before the raw chunk, so an existing raw chunk means its
+rollups were written; writing them again (step 3 after a crash) is harmless,
+since an hour only overwrites its own buckets.
+
+If any step fails (a full disk), the hour stays queued in memory and its WAL
+is renamed `wal.<n>` (n counts up), so that a crash does not lose it. The
+daemon keeps collecting the next hour in a fresh `wal` and retries the queue,
+oldest first, about once a minute; a stored hour's `wal.<n>` is deleted. On
+start, each `wal.<n>` is replayed like `wal` and queued in order of n before
+the current WAL. Until stored, a queued hour is missing from query results.
+
+A WAL write that fails part way is cut back to the last complete record
+before the next write, so that a torn record never sits in front of good ones.
 
 ## Job files (`jobs/`)
 
@@ -235,10 +266,11 @@ nseries times: varint+bytes name, varint scale, one encoded column of `slots` sl
 Job series (scale in parentheses): `cpu` cores used (100), `cpu.sys` (100),
 `mem` memory.current MiB (1), `io.r`/`io.w` KiB/s (1, 2 significant
 digits), `psi.cpu`/`psi.mem`/`psi.io` % of time stalled (1), `vram` MiB (1),
-`sm` % SM utilization (1), `w` apportioned watts (10). On macOS `mem` is the
-process tree's phys_footprint, `io.*` its disk bytes, `w` its measured
-energy (`ri_energy_nj`), and the `psi.*`, `vram` and `sm` series have no
-data.
+`sm` % GPU busy (1: NVIDIA SM utilization, other GPUs engine busy time),
+`w` apportioned watts (10). On macOS `mem` is the process tree's
+phys_footprint, `io.*` its disk bytes, `w` its measured energy
+(`ri_energy_nj`) plus its share of GPU power, `sm` its Apple GPU busy %,
+and the `psi.*` and `vram` series have no data.
 
 ### `YYYY-MM.jsonl`: summaries
 
@@ -252,12 +284,47 @@ bedside), `cores_avg`, `cores_p95`, `cores_max`, `mem_peak`, `mem_avg`
 (stalled seconds), `vram_peak` (bytes), `sm_avg` (%), `gpu_active_s`,
 `e_cpu_wh`, `e_gpu_wh`, `e_wh` (apportioned energy). A field that the host
 cannot measure is `null`: on macOS `psi_cpu_s`, `psi_mem_s`, `psi_io_s`,
-`vram_peak`, `sm_avg` and `gpu_active_s`.
+`vram_peak`, and `sm_avg` and `gpu_active_s` on a Mac without an Apple GPU.
+`sm_avg` is the mean GPU busy % over the samples in which the job had a GPU
+client; `gpu_active_s` the seconds in which it was above 0.
+
+Per-process GPU use is read every 10 s while a job is alive (values held in
+between):
+
+- NVIDIA (Linux): NVML per-process used memory and SM utilization, mapped
+  pid → cgroup.
+- Other Linux GPUs (amdgpu, i915, xe and any driver with the standard DRM
+  fdinfo keys): the DRM file descriptors of the processes in each job's
+  `cgroup.procs`, from `/proc/PID/fdinfo/FD`. Busy % is the growth of the
+  compute/render engines' `drm-engine-<name>` ns (divided by
+  `drm-engine-capacity-<name>`; video, copy and DMA engines are left out),
+  or of `drm-cycles-<name>` against `drm-total-cycles-<name>` (xe), over
+  the wall time, summed over the job's clients and capped at 100. VRAM is
+  the `drm-resident-` (else `drm-memory-`, else `drm-total-`) size of the
+  `vram*`/`local*` regions. `drm-client-id` (with `drm-pdev`) counts a
+  client shared by several fds or processes once. Only processes directly
+  in the job's cgroup are read (not nested child cgroups). Work submitted
+  through ROCm's `/dev/kfd` user queues is not in the DRM engine counters.
+- macOS (Apple GPU): the `AGXDeviceUserClient` entries under
+  `AGXAccelerator`, whose `IOUserClientCreator` names the pid; the
+  `accumulatedGPUTime` (ns) of their `AppUsage` entries summed per process
+  of the job's tree. No per-process VRAM (unified memory).
+
+For DRM and Apple GPU clients, a client that appeared since the job's
+previous read (or since the job was found) counts from zero, and its busy %
+also fills the 2 s ticks since then, so a short job's GPU time does not
+depend on where the 10 s reads fall. GPU time of a client that closes
+between two reads is lost for that interval, and the clients of a job that
+was already running when the daemon started only set the baseline at the
+first read.
 
 Energy apportioning (Linux): CPU package energy over each 2 s tick is split
-by each job's share of busy CPU time; GPU energy is split by per-process SM
-utilization (NVML, mapped pid → cgroup), or evenly among jobs holding the
-`gpu` lock when no utilization is reported.
+by each job's share of busy CPU time; GPU energy is split by per-process GPU
+busy % (SM utilization or DRM engine time), or evenly among jobs holding the
+`gpu` lock when no utilization is reported. GPU energy comes from NVML power
+readings, so a GPU without them (an AMD APU) gives `e_gpu_wh` 0. macOS: GPU
+power over each tick goes to each job in proportion to its GPU busy %
+(shares scaled down when they add up past 100%).
 
 macOS (no cgroups): a job is a lease of agent-coord's `state.json` with a
 `pid` (`run`, `hold --pid`, and `--pidfile`/`--unit` leases, whose pid
@@ -267,7 +334,7 @@ each lease's descendants by parent pid and sums `proc_pid_rusage`
 (`RUSAGE_INFO_V6`, V4 before macOS 14, then without energy): user and
 system CPU time, `phys_footprint` (the same memory figure agent-coord
 reports as `mem_used`), disk bytes read and written, and `ri_energy_nj`
-(`e_cpu_wh`; `e_gpu_wh` is 0). The totals are monotonic: a process that
+(`e_cpu_wh`; `e_gpu_wh` is the GPU power share above). The totals are monotonic: a process that
 leaves the tree stops adding. CPU of children that exit between samples is
 counted exactly when a tree member reaps them (the reaper's
 `ri_child_user/system_time` grows by their total; the part already counted

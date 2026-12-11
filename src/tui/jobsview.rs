@@ -45,6 +45,8 @@ struct Row {
     vram: Option<f64>,    // MiB
     vram_peak: f64,
     sm: Option<f64>,
+    /// a finished job's seconds with GPU work (null: not measured)
+    gpu_s: f64,
     watts: Option<f64>,
     e_wh: f64,
     end: f64,
@@ -69,6 +71,7 @@ impl Row {
             cores_p95: n("cores_p95"),
             mem_peak: n("mem_peak"),
             vram_peak: n("vram_peak"),
+            gpu_s: n("gpu_active_s"),
             e_wh: n("e_wh"),
             end: n("end"),
             spark: vec![None; 60],
@@ -492,8 +495,14 @@ impl View {
             let res = if r.res_mem > 0.0 { human(r.res_mem, "") } else { sf!(24, "-") };
             let mem = sf!(64, "mem {} pk {}/{}", human(r.mem_now.unwrap_or(0.0) * 1048576.0, ""), human(r.mem_peak, ""), res);
             x += s.text(x, y, &mem, Style::PLAIN, w.saturating_sub(x)) + 2;
-            if r.vram.is_some() || r.vram_peak > 0.0 {
-                let g = sf!(48, "GPU {:.0}% {}", r.sm.unwrap_or(0.0), human(r.vram.unwrap_or(0.0) * 1048576.0, ""));
+            // GPU busy, and VRAM where the driver has it per process (not
+            // on Apple's unified memory)
+            if r.vram.is_some() || r.vram_peak > 0.0 || r.sm.is_some_and(|v| v > 0.0) {
+                let g = match r.vram {
+                    Some(v) => sf!(48, "GPU {:.0}% {}", r.sm.unwrap_or(0.0), human(v * 1048576.0, "")),
+                    None if r.vram_peak > 0.0 => sf!(48, "GPU {:.0}% pk {}", r.sm.unwrap_or(0.0), human(r.vram_peak, "")),
+                    None => sf!(48, "GPU {:.0}%", r.sm.unwrap_or(0.0)),
+                };
                 x += s.text(x, y, &g, pct_color(r.sm), w.saturating_sub(x)) + 2;
             }
             let pw = match r.watts {
@@ -526,7 +535,7 @@ impl View {
             let host = if r.host.is_empty() { sf!(24, "") } else { sf!(24, "{} ", super::cut(&r.host, 16)) };
             let line = sf!(
                 256,
-                "{}{:02}:{:02} {:>7} cores {:.1}/{:.1} p95 {:.1}  pk {}  {:.1}Wh{}",
+                "{}{:02}:{:02} {:>7} cores {:.1}/{:.1} p95 {:.1}  pk {}{}  {:.1}Wh{}",
                 host,
                 tm.hour,
                 tm.min,
@@ -535,6 +544,7 @@ impl View {
                 r.res_cores,
                 r.cores_p95,
                 human(r.mem_peak, ""),
+                gpu_tag(r),
                 r.e_wh,
                 cost(r)
             );
@@ -549,7 +559,7 @@ impl View {
         let foot = if self.fleet {
             "j back · q quits · f host view · 1-9 open a host · d period · D days · ↑↓ scroll"
         } else if macos {
-            "j back · q quits · d period · D days · cores used/reserved · energy measured per process"
+            "j back · q quits · d period · D days · cores used/reserved · energy measured per process · GPU busy, no VRAM"
         } else {
             "j back · q quits · d period · D days · cores used/reserved · energy by CPU share and GPU SM"
         };
@@ -625,6 +635,17 @@ impl View {
     }
 }
 
+/// A finished job's GPU use: time with GPU work and the VRAM peak (when
+/// measured), or nothing for a job that did not use the GPU.
+fn gpu_tag(r: &Row) -> SBuf<48> {
+    match (r.gpu_s > 0.0, r.vram_peak > 0.0) {
+        (true, true) => sf!(48, "  GPU {} {}", &*dur(r.gpu_s), human(r.vram_peak, "")),
+        (true, false) => sf!(48, "  GPU {}", &*dur(r.gpu_s)),
+        (false, true) => sf!(48, "  VRAM {}", human(r.vram_peak, "")),
+        _ => SBuf::new(),
+    }
+}
+
 fn parse_obj(payload: &[u8]) -> Option<Value> {
     let v = json::parse(std::str::from_utf8(payload).ok()?).ok()?;
     matches!(v, Value::Obj(_)).then_some(v)
@@ -663,6 +684,32 @@ mod tests {
         assert!(row(5).contains("CPU  3.50/4.0"), "{}", row(5));
         assert!(row(6).contains(" ended in 24h: 2 "));
         assert!(row(11).starts_with("j back"));
+    }
+
+    /// GPU busy shows without VRAM (Apple GPU), and a finished job's GPU
+    /// time and VRAM peak show on its line.
+    #[test]
+    fn gpu_busy_without_vram_and_finished_gpu_time() {
+        let now = sys::now();
+        let mut v = View::default();
+        v.on_jobs(
+            format!(
+                r#"{{"live":[{{"lease":"L1","label":"metal","now":{{"cpu":1,"sm":70,"w":5}}}}],
+                   "done":[{{"lease":"D1","label":"train","end":{},"wall":600,"gpu_active_s":300,"vram_peak":2147483648}},
+                           {{"lease":"D2","label":"cpu-only","end":{},"wall":60,"gpu_active_s":null,"vram_peak":null}}]}}"#,
+                now - 100,
+                now - 50
+            )
+            .as_bytes(),
+        );
+        let mut s = Screen::default();
+        s.resize(160, 12);
+        v.draw(&mut s, "mac", true, Some(true), None, "$", true);
+        let all: String = (0..s.h).map(|y| s.back[y * 160..(y + 1) * 160].iter().map(|c| c.ch).collect::<String>() + "\n").collect();
+        assert!(all.contains("GPU 70%") && !all.contains("GPU 70% 0"), "{all}");
+        assert!(all.contains("GPU 5m00s 2.0G"), "{all}");
+        let cpu_only = all.lines().find(|l| l.starts_with("cpu-only")).unwrap();
+        assert!(!cpu_only.contains("GPU"), "{cpu_only}");
     }
 
     /// `d` moves to totals by label over 7 days; an answer for another
