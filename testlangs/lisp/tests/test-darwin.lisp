@@ -81,13 +81,17 @@
         (check= 0 (darwin-host-statistics64 (darwin-mach-host-self) +darwin-host-vm-info64+ buf (darwin-ptr-of cnt))))
       (darwin-vm-stats64-read v buf)
       (darwin-c-free buf)
-      ;; the pages add up to about the machine's memory
+      ;; the struct is read at the right offsets: every count is a plausible
+      ;; page count and together they do not exceed the machine's memory (on a
+      ;; virtual Mac, such as a CI runner, they can add up to much less than it)
       (let ((pages (+ (darwin-vm-stats64-free-count v) (darwin-vm-stats64-active-count v)
                       (darwin-vm-stats64-inactive-count v) (darwin-vm-stats64-wire-count v)
                       (darwin-vm-stats64-speculative-count v) (darwin-vm-stats64-compressor-page-count v)
                       (darwin-vm-stats64-throttled-count v)))
             (total (floor (darwin-sysctl-int :u64 "hw.memsize") (darwin-sysctl-int :u64 "hw.pagesize"))))
-        (check (< (* 0.8 total) pages (* 1.05 total)))))
+        (check (< 0 pages (* 1.05 total)))
+        (check (< 0 (darwin-vm-stats64-free-count v) total))
+        (check (< 0 (darwin-vm-stats64-wire-count v) total))))
     (let ((la (make-array 3 :element-type 'double-float :initial-element -1d0)))
       (check= 3 (darwin-getloadavg la 3))
       (check (>= (aref la 0) 0))))
