@@ -383,11 +383,52 @@ fn set_backlog(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
+/// The user id at the other end of a Unix socket connection.
+#[cfg(unix)]
+pub(super) fn peer_uid(fd: RawFd) -> Option<u32> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: fd is a socket we own; cred and len are valid out pointers.
+        let r = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len) };
+        (r == 0).then_some(cred.uid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let (mut uid, mut gid) = (u32::MAX, u32::MAX);
+        // SAFETY: fd is a socket we own; uid and gid are valid out pointers.
+        let r = unsafe { libc::getpeereid(fd, &mut uid, &mut gid) };
+        (r == 0).then_some(uid)
+    }
+}
+
+/// Whether a local client running as `uid` is served: the daemon's own
+/// user, or root. The socket's mode 0600 is meant to ensure this already,
+/// but the mode is set just after bind, a configured socket path can sit
+/// in a shared directory, and some systems ignore a socket's mode.
+#[cfg(unix)]
+pub(super) fn local_uid_allowed(uid: Option<u32>) -> bool {
+    // SAFETY: geteuid cannot fail.
+    uid.is_some_and(|u| u == 0 || u == unsafe { libc::geteuid() })
+}
+
 impl Daemon<'_> {
     pub(super) fn accept(&mut self, li: usize) {
         loop {
             let Ok((s, peer)) = self.listeners[li].accept() else { return };
             let tcp = matches!(self.listeners[li], Listener::Tcp(_));
+            #[cfg(unix)]
+            if !tcp {
+                let uid = peer_uid(s.as_raw_fd());
+                if !local_uid_allowed(uid) {
+                    if !self.refused_local {
+                        self.refused_local = true;
+                        elog!("refusing local connections from other users (uid {}); further refusals are not logged", uid.map_or(-1, |u| u as i64));
+                    }
+                    continue;
+                }
+            }
             // refused: dropping the stream closes the connection
             let _ = add_peer(&mut self.clients, s, tcp, peer, self.mode, sys::mono_ns());
         }
@@ -492,6 +533,31 @@ mod tests {
         assert!(held.len() <= LISTEN_BACKLOG as usize + 2, "{} connects queued", held.len());
         drop(l);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The local socket serves its own user (and root) only, whatever the
+    /// socket file's mode: the peer's uid is checked at accept.
+    #[test]
+    #[cfg(unix)]
+    fn local_connections_from_other_users_are_refused() {
+        let me = unsafe { libc::geteuid() };
+        let (a, b) = LocalStream::pair().unwrap();
+        assert_eq!(peer_uid(a.as_raw_fd()), Some(me));
+        assert_eq!(peer_uid(b.as_raw_fd()), Some(me));
+        assert!(local_uid_allowed(Some(me)));
+        assert!(local_uid_allowed(Some(0)));
+        assert!(!local_uid_allowed(Some(me.wrapping_add(1).max(1))));
+        assert!(!local_uid_allowed(None), "unknown peer");
+        // our own connection through the listener is served
+        let (root, cfg) = test_cfg("dpeer");
+        let mut d = test_daemon(&cfg);
+        let path = root.0.join("s");
+        let path = path.to_str().unwrap();
+        d.listeners.push(Listener::Local(listen_local(path).unwrap()));
+        let _c = LocalStream::connect(path).unwrap();
+        d.accept(0);
+        assert_eq!(d.clients.len(), 1);
+        assert!(!d.refused_local);
     }
 
     /// Many small requests sent back to back, cut across reads at odd
