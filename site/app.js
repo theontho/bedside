@@ -206,17 +206,27 @@ function renderPanels(el, panels, opts = {}) {
   }).map(([r]) => r);
   const svgFor = (p, mode) => barSVG(mode === "original" ? p.rows : bestOrder(p.rows),
     { ...opts, max: m, title: (opts.title || "") + (p.title ? ": " + p.title : "") });
-  el.innerHTML = `<div class="panels">${panels.map((p, k) => `<div class="panel" data-k="${k}" data-mode="original">` +
-    `<div class="panel-head">${p.title ? `<h4>${esc(p.title)}</h4>` : "<span></span>"}${sortButton("original")}</div>` +
-    `${p.ctx ? `<p class="ctx">${p.ctx}</p>` : ""}<div class="panel-svg">${svgFor(p, "original")}</div></div>`).join("")}</div>`;
+  // A chart can be drawn again (a variant toggle): each column keeps its sort.
+  const modes = el._sortModes || (el._sortModes = []);
+  el._panels = panels;
+  el._svgFor = svgFor;
+  el.innerHTML = `<div class="panels">${panels.map((p, k) => {
+    const mode = modes[k] || "original";
+    return `<div class="panel" data-k="${k}" data-mode="${mode}">` +
+      `<div class="panel-head">${p.title ? `<h4>${esc(p.title)}</h4>` : "<span></span>"}${sortButton(mode)}</div>` +
+      `${p.ctx ? `<p class="ctx">${p.ctx}</p>` : ""}<div class="panel-svg">${svgFor(p, mode)}</div></div>`;
+  }).join("")}</div>`;
+  if (el._sortBound) return;
+  el._sortBound = true;
   el.addEventListener("click", (e) => {
     const btn = e.target.closest(".sortbtn");
     if (!btn) return;
     const pe = btn.closest(".panel");
+    const k = +pe.dataset.k;
     const mode = pe.dataset.mode === "best" ? "original" : "best";
-    pe.dataset.mode = mode;
+    pe.dataset.mode = el._sortModes[k] = mode;
     btn.outerHTML = sortButton(mode);
-    pe.querySelector(".panel-svg").innerHTML = svgFor(panels[+pe.dataset.k], mode);
+    pe.querySelector(".panel-svg").innerHTML = el._svgFor(el._panels[k], mode);
     pe.querySelector(".sortbtn").focus();
   });
 }
@@ -541,8 +551,8 @@ function buildDiskSections(D) {
   })).sort((a, b) => a.mDevP - b.mDevP);
   const fmtMB = (x) => (x < 10 ? fx(x, 1) : fx(x, 0)) + " MB";
   const fmtTC = (x) => (x === 0 ? "CLT only" : x >= 1000 ? fx(x / 1000, 2) + " GB" : fx(x, 0) + " MB");
-  const mkDev = (projKey, shKey, totKey, relKey, hn) => rows.map((r) => {
-    const p = r[projKey], sh = r[shKey];
+  const mkDev = (projKey, shKey, totKey, relKey, hn, withShared) => rows.map((r) => {
+    const p = r[projKey], sh = withShared ? r[shKey] : 0;
     const segs = sh > 0
       ? [{ v: p, fill: color(r.id) }, { v: sh, fill: color(r.id), opacity: 0.35 }]
       : [{ v: p, fill: color(r.id) }];
@@ -555,15 +565,21 @@ function buildDiskSections(D) {
   const linux = D["build-disk"].every((r) => r.linux_dev_project_kb !== "" && r.linux_toolchain_mb !== "");
   const el = $("c-build-disk");
   if (el) {
-    renderPanels(el, [
-      { title: "Mac (M1 Pro): dev build (MB)", rows: mkDev("mDevP", "mSh", "mDevT", "mRelP", "Mac (M1 Pro)") },
-      ...(linux ? [{ title: "gpu-box (Linux): dev build (MB)", rows: mkDev("lDevP", "lSh", "lDevT", "lRelP", "gpu-box") }] : []),
-    ], { title: "Development build disk usage", valW: 112 });
-    el.insertAdjacentHTML("afterbegin", legendHTML([
-      `<span class="sw" style="background:var(--text-2)"></span> project dev build (debug + tests, MiB)`,
-      `<span class="sw" style="background:var(--text-2);opacity:.35"></span> shared std cache (written once per machine)`,
-      "smaller is better",
-    ]));
+    // The shared std cache is written once per machine, not per project:
+    // a switch leaves it out of the bars, the scale and the best-to-worst sort.
+    const draw = (withShared) => {
+      renderPanels(el, [
+        { title: "Mac (M1 Pro): dev build (MB)", rows: mkDev("mDevP", "mSh", "mDevT", "mRelP", "Mac (M1 Pro)", withShared) },
+        ...(linux ? [{ title: "gpu-box (Linux): dev build (MB)", rows: mkDev("lDevP", "lSh", "lDevT", "lRelP", "gpu-box", withShared) }] : []),
+      ], { title: "Development build disk usage", valW: 112 });
+      el.insertAdjacentHTML("afterbegin", legendHTML([
+        `<span class="sw" style="background:var(--text-2)"></span> project dev build (debug + tests, MiB)`,
+        ...(withShared ? [`<span class="sw" style="background:var(--text-2);opacity:.35"></span> shared std cache (written once per machine)`] : []),
+        "smaller is better",
+      ]) + `<label class="segswitch"><input type="checkbox" ${withShared ? "checked" : ""}> include the shared std cache</label>`);
+      el.querySelector(".segswitch input").addEventListener("change", (e) => draw(e.target.checked));
+    };
+    draw(true);
   }
   const tel = $("c-toolchain-disk");
   if (tel) {
