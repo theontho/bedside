@@ -35,6 +35,10 @@ pub struct Db {
     pub last_t: i64,
     pub sealed: u64,
     pub quiet: bool,
+    /// [budget] size limits, applied after time retention, and the jobs
+    /// retention they weigh `total` with (crate::budget)
+    pub budgets: crate::budget::Budgets,
+    pub jobs_retention: i64,
 }
 
 struct Replay {
@@ -71,6 +75,8 @@ impl Db {
             last_t: 0,
             sealed: 0,
             quiet: false,
+            budgets: crate::budget::Budgets::default(),
+            jobs_retention: 180 * 86400,
         }
     }
 
@@ -416,10 +422,17 @@ impl Db {
         Ok(())
     }
 
-    pub fn retention(&self, now: i64) {
+    /// Time retention per tier, then the size budgets (which also cover
+    /// jobs/). Returns what the budgets deleted.
+    pub fn retention(&self, now: i64) -> crate::budget::Trimmed {
         for t in self.tiers.all() {
             store::apply_retention(&self.root, &t, now);
         }
+        let t = crate::budget::enforce(&self.root, &self.tiers, self.jobs_retention, &self.budgets, now);
+        if t.count() > 0 && !self.quiet {
+            elog!("storage budget: {}", t.describe());
+        }
+        t
     }
 
     /// Flush (the open chunk stays in the WAL for the next start).
