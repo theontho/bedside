@@ -72,6 +72,7 @@ span reaches `now` are never deleted (`src/budget.rs`).
   jobs/live.state            accumulators of running jobs (text)
   agents/state               coding-agent log offsets and per-day totals (text)
   agents/days                per-day totals older than three days (text)
+  agents/cold                logs not written for a week (text)
 ```
 
 Every complete file is written atomically: write `.tmp-<name>`, fsync,
@@ -405,6 +406,27 @@ there and moved.
 header and `D` lines): they rarely change, so it is rewritten only when
 they do, not at every save. Rows of a day in both files are read from
 `agents/state`.
+
+Logs not written for 7 days (read to their end, no cost figure waiting to
+be reconciled) are in `agents/cold` instead of `agents/state`, the same
+header and one line each:
+
+- `C kind dev ino offset mtime head last_day last_minute path ctx`: the
+  fields of the `F` line, with the `S` line's `head` after the mtime (a
+  quiet log has no minutes of the last hour). The whole context is kept,
+  so a session resumed after weeks reads on from its offset (Codex's
+  cumulative totals and Claude's logged cost included) and counts nothing
+  twice.
+
+The logs in it are chosen at the first save after a start, then at most
+daily (sooner when 256 quiet logs wait in `agents/state`, as on a first
+start), and the file is written only when that choice differs from what
+it holds. A log in it that changes again goes back to `agents/state`
+right away; when a log is in both files the `agents/state` line wins. A
+deleted log leaves `agents/cold` at its next write. An older version's
+state file (every log an `F` line) is read as it is, and its quiet logs
+move at the first save. A version from before `agents/cold` does not read
+it: going back to one reads those logs again from their start.
 
 Unknown or malformed lines are skipped. `D` rows older than
 `[retention] agents` (default 365 days) are dropped. The file holds paths of
