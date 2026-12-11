@@ -24,9 +24,13 @@ fn codex_lines(t: i64, total_in: u64, total_out: u64) -> String {
     ) + "\n"
 }
 
+/// Append to a log, stamped with sys::now() as its mtime (the same as the
+/// real clock, except when a test run moves the clock ahead).
 fn append(p: &Path, s: &str) {
     sys::mkdirp(p.parent().unwrap()).unwrap();
-    std::fs::OpenOptions::new().append(true).create(true).open(p).unwrap().write_all(s.as_bytes()).unwrap();
+    let mut f = std::fs::OpenOptions::new().append(true).create(true).open(p).unwrap();
+    f.write_all(s.as_bytes()).unwrap();
+    f.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(sys::now_ns() as u64)).unwrap();
 }
 
 struct Setup {

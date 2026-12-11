@@ -912,7 +912,7 @@ mod tests {
     fn append_recover_torn_tail_seal() {
         let root = TmpDir::new("db");
         let root = &root.0;
-        let hour: i64 = 1_796_594_400;
+        let hour = recent_hour();
         {
             let mut reg = Registry::new();
             let mut db = Db::new(root, Tiers::default()).unwrap();
@@ -971,6 +971,7 @@ mod tests {
     #[test]
     fn wal_garbage_is_tolerated() {
         let root = TmpDir::new("walfuzz");
+        let _no_flush = sys::test_no_flush();
         let mut rng = codec::Rng(99);
         for _ in 0..200 {
             let mut reg = Registry::new();
@@ -978,7 +979,7 @@ mod tests {
             db.quiet = true;
             let n = rng.below(300) as usize;
             let junk: Vec<u8> = (0..n).map(|_| rng.next() as u8).collect();
-            sys::write_atomic(&root.0, "wal", &junk).unwrap();
+            std::fs::write(root.0.join("wal"), &junk).unwrap();
             db.recover(&mut reg, 1_796_594_400 + 5).unwrap();
         }
     }
