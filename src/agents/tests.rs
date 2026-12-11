@@ -239,6 +239,21 @@ fn state_file_lines_that_do_not_parse_are_skipped() {
 }
 
 #[test]
+fn state_file_keeps_minutes_and_start_hashes() {
+    let st = parse_state("bedside-agents 1\nS\t\"/l/a.jsonl\"\tff\t29000:10,29001:20\nP\t29001:30\nS\tbroken\n");
+    assert_eq!(st.minutes, vec![(PathBuf::from("/l/a.jsonl"), 0xff, vec![(29000, 10), (29001, 20)])]);
+    assert_eq!(st.spark, vec![(29001, 30)]);
+}
+
+#[test]
+fn omp_remote_mirrors_are_not_this_machines_sessions() {
+    let base = Path::new("/h/.omp/agent/sessions");
+    assert!(super::is_remote_mirror(base, &base.join("remote-nas/--home-x--/s.jsonl")));
+    assert!(!super::is_remote_mirror(base, &base.join("--Users-x--/s.jsonl")));
+    assert!(!super::is_remote_mirror(Path::new("/h/.pi/agent/sessions"), Path::new("/h/.pi/agent/sessions/remote-x/s.jsonl")));
+}
+
+#[test]
 fn git_roots_and_worktrees() {
     let d = TmpDir::new("agents-git");
     let repo = d.0.join("repo");
