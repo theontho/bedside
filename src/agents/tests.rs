@@ -957,3 +957,294 @@ fn link_sessions_to_jobs_and_session_spark() {
     assert_eq!(nodet[0].kind, "claude");
     assert!(nodet[0].session.is_empty());
 }
+
+fn set_mtime(p: &Path, t: i64) {
+    let m = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(t as u64);
+    std::fs::File::options().write(true).open(p).unwrap().set_modified(m).unwrap();
+}
+
+fn codex_meta(t: i64) -> String {
+    format!(r#"{{"timestamp":"{}","type":"session_meta","payload":{{"id":"th-1","cwd":"/nonexistent/u/other"}}}}"#, iso(t)) + "\n"
+}
+
+fn out_total(tr: &Tracker) -> u64 {
+    tr.days.values().map(|r| r.u.out).sum()
+}
+
+/// A log quiet for a week moves to the cold file at the first save; the
+/// state file keeps only the others; a restart reads both and counts
+/// nothing twice; an unchanged cold file is not written again.
+#[test]
+fn quiet_logs_move_to_the_cold_file_and_survive_a_restart() {
+    let st = setup();
+    let now = sys::now();
+    let old = st.home.join(".claude/projects/-nonexistent-u-proj/sess-old.jsonl");
+    append(&old, &claude_line(now - 10 * 86400, "1", 30).replace("sess-a", "sess-old"));
+    set_mtime(&old, now - 10 * 86400);
+    let cl = st.home.join(".claude/projects/-nonexistent-u-proj/sess-a.jsonl");
+    append(&cl, &claude_line(now, "2", 5));
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(now);
+    assert_eq!(out_total(&tr), 35);
+    tr.save(now);
+    let dir = st.data.join("agents");
+    let state = std::fs::read_to_string(dir.join(STATE_FILE)).unwrap();
+    let cold = std::fs::read_to_string(dir.join(COLD_FILE)).unwrap();
+    assert!(!state.contains("sess-old") && state.contains("sess-a.jsonl"), "{state}");
+    assert_eq!(cold.matches("\nC\t").count(), 1, "{cold}");
+    assert!(cold.contains("sess-old") && !cold.contains("sess-a.jsonl"), "{cold}");
+    let t0 = std::fs::metadata(dir.join(COLD_FILE)).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    drop(tr);
+    let mut tr = Tracker::new(opts(&st));
+    assert_eq!(tr.file_count(), 2);
+    let f = tr.files.iter().find(|f| f.path == old).unwrap();
+    assert!(f.cold && f.head != 0 && f.off > 0 && f.ctx.session == "sess-old" && f.ctx.sum.out == 30);
+    tr.pass(now + 5);
+    tr.pass(now + 70);
+    assert_eq!(out_total(&tr), 35, "a restart reads nothing twice");
+    // the first save after a start chooses the cold logs again: the same
+    // ones, so the file is left as it is
+    tr.dirty = true;
+    tr.save(now + 70);
+    assert_eq!(std::fs::metadata(dir.join(COLD_FILE)).unwrap().modified().unwrap(), t0);
+    assert!(!std::fs::read_to_string(dir.join(STATE_FILE)).unwrap().contains("sess-old"));
+}
+
+/// A cold log that grows again is read on from its offset (Codex's
+/// cumulative totals kept: only the new tokens count), goes back to the
+/// state file, whose line wins after a restart before the cold file is
+/// written again; a deleted cold log leaves the cold file at its next write.
+#[test]
+fn a_cold_log_that_grows_resumes_from_its_offset() {
+    let st = setup();
+    let now = sys::now();
+    let cx = st.home.join(".codex/sessions/2026/12/01/rollout-x.jsonl");
+    append(&cx, &(codex_meta(now - 9 * 86400) + &codex_lines(now - 9 * 86400, 500, 50)));
+    set_mtime(&cx, now - 9 * 86400);
+    let gone = st.home.join(".codex/sessions/2026/12/01/rollout-y.jsonl");
+    append(&gone, &(codex_meta(now - 9 * 86400) + &codex_lines(now - 9 * 86400, 100, 10)));
+    set_mtime(&gone, now - 9 * 86400);
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(now);
+    assert_eq!(out_total(&tr), 60);
+    tr.save(now);
+    let dir = st.data.join("agents");
+    assert_eq!(std::fs::read_to_string(dir.join(COLD_FILE)).unwrap().matches("\nC\t").count(), 2);
+    drop(tr);
+    let mut tr = Tracker::new(opts(&st));
+    // the first save after a start chooses the cold logs: the same two
+    tr.pass(now + 5);
+    tr.dirty = true;
+    tr.save(now + 5);
+    // resumed: the cumulative totals go on from the cold line's
+    append(&cx, &codex_lines(now + 30, 700, 58));
+    tr.pass(now + 30);
+    tr.pass(now + 100);
+    assert_eq!(out_total(&tr), 68, "only the new tokens");
+    let f = tr.files.iter().find(|f| f.path == cx).unwrap();
+    assert!(!f.cold);
+    tr.save(now + 100);
+    let state = std::fs::read_to_string(dir.join(STATE_FILE)).unwrap();
+    assert!(state.contains("rollout-x"), "back in the state file: {state}");
+    let cold = std::fs::read_to_string(dir.join(COLD_FILE)).unwrap();
+    assert!(cold.contains("rollout-x"), "the cold file is not rewritten for it yet");
+    // a restart now: the state file's newer line wins over the cold one
+    drop(tr);
+    let mut tr = Tracker::new(opts(&st));
+    assert_eq!(tr.file_count(), 2);
+    tr.pass(now + 105);
+    tr.pass(now + 170);
+    assert_eq!(out_total(&tr), 68, "nothing counted twice");
+    append(&cx, &codex_lines(now + 171, 800, 60));
+    tr.pass(now + 175);
+    assert_eq!(out_total(&tr), 70);
+    // a day later: the cold file is chosen again, without the deleted log
+    // and the active one
+    std::fs::remove_file(&gone).unwrap();
+    tr.next_discover = 0;
+    tr.pass(now + 86400 + 200);
+    tr.dirty = true;
+    tr.save(now + 86400 + 200);
+    let cold = std::fs::read_to_string(dir.join(COLD_FILE)).unwrap();
+    assert_eq!(cold.matches("\nC\t").count(), 0, "{cold}");
+}
+
+/// A state file from before the cold file (every log an `F` line) loads
+/// as it is; the first save moves its quiet logs to the cold file.
+#[test]
+fn an_older_state_file_migrates_on_the_first_save() {
+    let st = setup();
+    let now = sys::now();
+    let old = st.home.join(".claude/projects/-nonexistent-u-proj/sess-old.jsonl");
+    let text = claude_line(now - 20 * 86400, "1", 30).replace("sess-a", "sess-old");
+    append(&old, &text);
+    set_mtime(&old, now - 20 * 86400);
+    let (dev, ino) = sys::file_id(&old).unwrap();
+    let dir = st.data.join("agents");
+    sys::mkdirp(&dir).unwrap();
+    let ctx = r#"{"session":"sess-old","cwd":"/nonexistent/u/proj","branch":"main","model":"claude-haiku-5-5","title":"","sub":false,"seq":0,"first":1,"last":1,"ids":[],"tot":[0,0,0,0,0],"sum":[100,30,1000,0,0],"cost":null}"#;
+    let day = local_day(now - 20 * 86400);
+    let state = format!(
+        "bedside-agents 1\nF\tclaude\t{dev}\t{ino}\t{}\t{}\t\"{day}\"\t0\t\"{}\"\t{ctx}\nS\t\"{}\"\tab\t\nD\t{day}\tclaude\t\"claude-haiku-5-5\"\t\"\"\t100\t30\t1000\t0\t0\t-\t1\t1\t1\n",
+        text.len(),
+        now - 20 * 86400,
+        old.display(),
+        old.display()
+    );
+    std::fs::write(dir.join(STATE_FILE), state).unwrap();
+    let mut tr = Tracker::new(opts(&st));
+    assert_eq!(tr.file_count(), 1);
+    assert!(!tr.files[0].cold);
+    tr.pass(now);
+    tr.pass(now + 70);
+    assert_eq!(out_total(&tr), 30, "the old line's offset holds");
+    tr.dirty = true;
+    tr.save(now + 70);
+    let state = std::fs::read_to_string(dir.join(STATE_FILE)).unwrap();
+    let cold = std::fs::read_to_string(dir.join(COLD_FILE)).unwrap();
+    assert!(!state.contains("\nF\t") && !state.contains("\nS\t"), "{state}");
+    assert!(cold.contains("sess-old") && cold.contains("\tab\t"), "head kept: {cold}");
+    drop(tr);
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(now + 80);
+    tr.pass(now + 150);
+    assert_eq!(out_total(&tr), 30);
+}
+
+/// The live list leaves out sessions quiet for 15 minutes unless a running
+/// process can take one; reconciling a session finds its subagent logs.
+#[test]
+fn live_list_skips_quiet_sessions_no_process_can_take() {
+    let st = setup();
+    let now = sys::now();
+    let line = |cwd: &str, sess: &str, id: &str, t: i64| claude_line(t, id, 5).replace("/nonexistent/u/proj", cwd).replace("sess-a", sess);
+    let a = st.home.join(".claude/projects/-nonexistent-a/s-a.jsonl");
+    append(&a, &line("/nonexistent/a", "s-a", "1", now - 3600));
+    set_mtime(&a, now - 3600);
+    let b = st.home.join(".claude/projects/-nonexistent-b/s-b.jsonl");
+    append(&b, &line("/nonexistent/b", "s-b", "2", now - 3600));
+    set_mtime(&b, now - 3600);
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(now);
+    assert!(tr.live(now, 0).is_empty());
+    tr.procs = vec![procs::Agent { kind: Some(Kind::Claude), pid: 7, cwd: "/nonexistent/b/".into(), rss: 1, nprocs: 1, ..procs::Agent::default() }];
+    let live = tr.live(now, 0);
+    assert_eq!(live.len(), 1);
+    assert_eq!((live[0].session.as_str(), live[0].pid, live[0].u.out), ("s-b", 7, 5));
+}
+
+/// Scaling with a year of logs (issue #55): 8000 synthetic Claude logs over
+/// 365 days. Prints the bytes a steady-state save writes, the time of a live
+/// request and of reconciling every pending log. Run with
+/// `cargo test --release scaling_with_a_year_of_logs -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn scaling_with_a_year_of_logs() {
+    let st = setup();
+    let now = sys::now();
+    let n = 8000usize;
+    let cost_state = |sess: &str| {
+        format!(
+            r#"{{"type":"cost-state","sessionId":"{sess}","totalCostUSD":0.5,"modelUsage":{{"claude-haiku-5-5":{{"inputTokens":1,"outputTokens":1,"costUSD":0.5}}}},"hasUnknownModelCost":false}}"#
+        ) + "\n"
+    };
+    let mut hot = PathBuf::new();
+    for i in 0..n {
+        let age = (i as i64) * 365 * 86400 / n as i64;
+        let t = now - age;
+        let proj = format!("-nonexistent-u-proj{}", i % 400);
+        let cwd = format!("/nonexistent/u/proj{}", i % 400);
+        let sess = format!("{:08x}-0000-4000-8000-{:012x}", i, i);
+        let dir = st.home.join(".claude/projects").join(&proj);
+        let (p, side) = if i % 4 == 3 {
+            let parent = format!("{:08x}-0000-4000-8000-{:012x}", i - 1, i - 1);
+            (dir.join(&parent).join("subagents").join(format!("agent-{i}.jsonl")), true)
+        } else {
+            (dir.join(format!("{sess}.jsonl")), false)
+        };
+        let mut s = String::new();
+        for r in 0..3 {
+            let mut l =
+                claude_line(t - 10 + r, &format!("{i}-{r}-0123456789abcdef0123456789abcdef"), 40).replace("/nonexistent/u/proj", &cwd).replace("sess-a", &sess);
+            if side {
+                l = l.replace("\"isSidechain\":false", "\"isSidechain\":true");
+            }
+            s.push_str(&l);
+        }
+        if !side {
+            s.push_str(&format!(r#"{{"type":"ai-title","aiTitle":"Synthetic session number {i} doing some work","sessionId":"{sess}"}}"#));
+            s.push('\n');
+            s.push_str(&cost_state(&sess));
+        }
+        append(&p, &s);
+        let m = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(t as u64);
+        std::fs::File::options().write(true).open(&p).unwrap().set_modified(m).unwrap();
+        if i == 0 {
+            hot = p;
+        }
+    }
+    let mut o = opts(&st);
+    o.retention = 365 * 86400 + 86400;
+    o.read_per_pass = usize::MAX / 2;
+    let mut tr = Tracker::new(o);
+    let t0 = std::time::Instant::now();
+    tr.pass(now);
+    println!("first pass: {} logs, {:?}", tr.file_count(), t0.elapsed());
+    tr.save(now);
+    let dir = st.data.join("agents");
+    let sizes = |d: &Path| -> BTreeMap<String, (u64, std::time::SystemTime)> {
+        std::fs::read_dir(d)
+            .unwrap()
+            .flatten()
+            .map(|e| {
+                let m = e.metadata().unwrap();
+                (e.file_name().to_string_lossy().into_owned(), (m.len(), m.modified().unwrap()))
+            })
+            .collect()
+    };
+    let a = sizes(&dir);
+    println!("after first save: {a:?}");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    // steady state: one session active
+    append(&hot, &claude_line(now + 5, "hot-1", 7).replace("sess-a", "hot"));
+    tr.pass(now + 5);
+    tr.save(now + 300);
+    let b = sizes(&dir);
+    let written: u64 = b.iter().filter(|(k, v)| a.get(*k).is_none_or(|x| x.1 != v.1)).map(|(_, v)| v.0).sum();
+    println!("steady-state save writes {written} bytes: {b:?}");
+    // a live request, with a few agent processes running
+    tr.procs = (0..8)
+        .map(|j| procs::Agent {
+            kind: Some(Kind::Claude),
+            pid: 100 + j,
+            cwd: format!("/nonexistent/u/proj{}", j * 7),
+            rss: 1,
+            nprocs: 1,
+            ..procs::Agent::default()
+        })
+        .collect();
+    let t1 = std::time::Instant::now();
+    let reps = 50;
+    let mut listed = 0;
+    for _ in 0..reps {
+        listed = tr.live(now + 300, 0).len();
+    }
+    println!("live(): {:?} per call, {listed} sessions", t1.elapsed() / reps);
+    let procs = std::mem::take(&mut tr.procs);
+    let t1 = std::time::Instant::now();
+    for _ in 0..reps {
+        listed = tr.live(now + 300, 0).len();
+    }
+    println!("live() without processes: {:?} per call, {listed} sessions", t1.elapsed() / reps);
+    tr.procs = procs;
+    // reconcile with every main log pending (first start)
+    for f in &mut tr.files {
+        if !f.ctx.sub {
+            f.ctx.pending = true;
+        }
+    }
+    let t2 = std::time::Instant::now();
+    tr.reconcile(now + 300);
+    println!("reconcile of {} pending logs: {:?}", n * 3 / 4, t2.elapsed());
+}
