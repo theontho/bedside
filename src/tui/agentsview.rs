@@ -416,13 +416,12 @@ impl View {
                 draw_spark_row(s, w - sw, 0, sw, slice, Style::fg(Color::Cyan));
             }
         }
-        // a hint above the footer when a row or total has no price (and the
-        // window has room for it)
-        let any_unpriced = self.rows.iter().any(|r| r.unpriced.is_some()) || self.totals().1.iter().any(|t| !t.unpriced.is_empty());
-        let hint_y = (any_unpriced && s.h >= 8).then(|| s.h - 2);
+        // a hint above the footer when a row or total shown with that line
+        // taken has no price (and the window has room for it); else the
+        // full layout
+        let missing = if s.h >= 8 { self.unpriced_shown(s.h - 2) } else { Vec::new() };
+        let hint_y = (!missing.is_empty()).then(|| s.h - 2);
         let foot_y = hint_y.unwrap_or(s.h - 1);
-        // the models without a price among the rows and totals shown
-        let mut missing: Vec<&str> = Vec::new();
         let mut y = 1;
         let working = self.rows.iter().filter(|r| r.state == "working").count();
         if y < foot_y {
@@ -500,11 +499,6 @@ impl View {
         for r in &self.rows[first..] {
             if y >= row_end {
                 break;
-            }
-            if let Some(m) = &r.unpriced
-                && !missing.contains(&m.as_str())
-            {
-                missing.push(m);
             }
             let st = if r.state == "working" { Style::fg(Color::Green) } else { Style::PLAIN };
             if host_w > 0 {
@@ -613,11 +607,6 @@ impl View {
                 let mut x = s.text(0, y, &head, Style::PLAIN, w);
                 x += s.text(x, y, mark, Style::DIM, w.saturating_sub(x));
                 s.text(x, y, &sf!(40, "  {:.0} sessions", t.sessions), Style::PLAIN, w.saturating_sub(x));
-                for m in &t.unpriced {
-                    if !missing.contains(&m.as_str()) {
-                        missing.push(m);
-                    }
-                }
                 y += 1;
             }
         }
@@ -645,6 +634,43 @@ impl View {
             sf!(160, "a back · q quits · {} · +/- zoom · d period · i tokens · sort {} (t tok/min c cpu m mem n recent)", zm.mode.name(), self.sort.name())
         };
         s.text(0, foot_y, &foot, Style::DIM, w);
+    }
+}
+
+impl View {
+    /// The models without a price among the sessions and totals `draw`
+    /// shows with the footer at `foot_y` (the same layout), in order.
+    fn unpriced_shown(&self, foot_y: usize) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        // the section rule and the header (or "no agent sessions")
+        let y = 1 + usize::from(foot_y > 1) + usize::from(foot_y > 2);
+        let limit_lines = usize::from(!self.limits.is_empty());
+        let (_, totals) = self.totals();
+        let reserve = 1 + totals.len().clamp(1, 4) + limit_lines;
+        let avail = foot_y.saturating_sub(y);
+        let rows_room = if avail > reserve + 1 { avail - reserve } else { avail };
+        let first = self.scroll.layout(self.rows.len(), rows_room);
+        let shown = rows_room.min(self.rows.len() - first);
+        for r in self.rows[first..].iter().take(shown) {
+            if let Some(m) = &r.unpriced
+                && !out.contains(&m.as_str())
+            {
+                out.push(m);
+            }
+        }
+        let mut y = y + shown;
+        if y + 1 < foot_y {
+            y += 1;
+            let room = foot_y.saturating_sub(limit_lines).saturating_sub(y);
+            for t in totals.iter().take(room) {
+                for m in &t.unpriced {
+                    if !out.contains(&m.as_str()) {
+                        out.push(m);
+                    }
+                }
+            }
+        }
+        out
     }
 }
 
@@ -841,6 +867,25 @@ mod tests {
             let (s, _) = render(&f, "fleet", w, h);
             assert_eq!(s.clipped, 0, "{w}x{h}");
         }
+        // review of #103: 8 rows, two priced sessions, one unpriced total, no
+        // limits: taking a line for the hint would push the total off, so
+        // the full layout shows the total (marked) and no blank hint line
+        let tight: &[u8] = br#"{"t":1796724000,"live":[
+            {"kind":"claude","state":"working","model":"claude-opus-5-5","start":1796720000,"last":1796723990,"tok_min":9,"tok":50,"cost":0.5},
+            {"kind":"claude","state":"idle","model":"claude-opus-5-5","start":1796720000,"last":1796723000,"tok_min":0,"tok":50,"cost":0.5}],
+          "unpriced":[],
+          "today":[{"kind":"codex","tok":99,"cost":null,"sessions":1,"unpriced":["gpt-x"]}],
+          "limits":[],"spark":[]}"#;
+        let mut t = View::default();
+        t.on_agents(tight, 0);
+        let (s, all) = render(&t, "box", 160, 8);
+        assert!(row(&s, 6).starts_with("codex ") && row(&s, 6).contains("-?"), "{all}");
+        assert!(!all.contains("no price"), "{all}");
+        assert!(row(&s, 7).starts_with("a back"), "{all}");
+        // one more row of room: the hint fits with the total
+        let (s, all) = render(&t, "box", 160, 9);
+        assert!(row(&s, 6).starts_with("codex "), "{all}");
+        assert_eq!(row(&s, 7).trim_end(), "no price for gpt-x: add it to prices.toml (bedside prices)", "{all}");
         // no unpriced model visible (all priced): no hint line reserved
         let (s, _) = render(&View::default(), "box", 160, 12);
         assert!(!row(&s, 10).contains("no price"));

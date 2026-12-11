@@ -202,11 +202,21 @@ pub struct DayRow {
     pub reqs: u64,
     pub sessions: u64,
     pub active_min: u64,
+    /// tokens of responses without a cost (the model has no price): a row
+    /// partly priced by logged costs still names its model in `unpriced`
+    pub unpriced: u64,
 }
 
 impl DayRow {
+    /// Some of its tokens have no cost: counted as such, or (a row saved
+    /// before that was counted) no cost at all.
+    fn has_unpriced(&self) -> bool {
+        self.unpriced > 0 || (self.u.cost.is_none() && self.u.tokens() > 0)
+    }
+
     fn add(&mut self, o: &DayRow) {
         self.u.add(&o.u);
+        self.unpriced = self.unpriced.saturating_add(o.unpriced);
         // saturating, like `Usage::add`: sums of log data must not abort
         self.reqs = self.reqs.saturating_add(o.reqs);
         self.sessions = self.sessions.saturating_add(o.sessions);
@@ -933,6 +943,9 @@ impl Tracker {
             let new_min = ts / 60 != f.last_min;
             f.last_min = ts / 60;
             let row = self.days.entry((day, kind, ev.model, repo.clone())).or_default();
+            if ev.usage.cost.is_none() {
+                row.unpriced = row.unpriced.saturating_add(ev.usage.tokens());
+            }
             row.u.add(&ev.usage);
             row.reqs = row.reqs.saturating_add(1);
             row.sessions = row.sessions.saturating_add(new_session as u64);
@@ -1176,7 +1189,7 @@ impl Tracker {
             let mut models = self
                 .days
                 .iter()
-                .filter(|((d, kk, _, _), r)| kk == k && d.as_str() >= from && d.as_str() <= to && r.u.cost.is_none() && r.u.tokens() > 0)
+                .filter(|((d, kk, _, _), r)| kk == k && d.as_str() >= from && d.as_str() <= to && r.has_unpriced())
                 .map(|((_, _, m, _), _)| m.as_str())
                 .filter(|m| !m.is_empty() && !prices::has_price(m))
                 .peekable();
@@ -1916,6 +1929,14 @@ pub(super) fn write_day_rows<'a>(s: &mut String, rows: impl Iterator<Item = (&'a
             None => s.push('-'),
         }
         let _ = writeln!(s, "\t{}\t{}\t{}", row.reqs, row.sessions, row.active_min);
+        // a line kind of its own: older builds skip it and keep the D line
+        if row.unpriced > 0 {
+            let _ = write!(s, "U\t{d}\t{}\t", k.name());
+            json::write_str(s, m);
+            s.push('\t');
+            json::write_str(s, r);
+            let _ = writeln!(s, "\t{}", row.unpriced);
+        }
     }
 }
 
@@ -2043,8 +2064,15 @@ pub fn parse_state(text: &str) -> State {
                     reason: unum(9).unwrap_or(0),
                     cost: f[10].parse::<f64>().ok().filter(|c| c.is_finite() && *c >= 0.0),
                 };
-                let row = DayRow { u, reqs: unum(11).unwrap_or(0), sessions: unum(12).unwrap_or(0), active_min: unum(13).unwrap_or(0) };
+                let row = DayRow { u, reqs: unum(11).unwrap_or(0), sessions: unum(12).unwrap_or(0), active_min: unum(13).unwrap_or(0), unpriced: 0 };
                 st.days.insert((f[1].to_string(), k, m, r), row);
+            }
+            // the unpriced tokens of the D row before it
+            Some("U") if f.len() == 6 => {
+                let (Some(k), Some(m), Some(r), Some(n)) = (Kind::from_name(f[2]), unq(f[3]), unq(f[4]), unum(5)) else { continue };
+                if let Some(row) = st.days.get_mut(&(f[1].to_string(), k, m, r)) {
+                    row.unpriced = n;
+                }
             }
             Some("L") if f.len() == 6 => {
                 let (Some(k), Some(name)) = (Kind::from_name(f[1]), unq(f[2])) else { continue };
