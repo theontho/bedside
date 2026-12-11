@@ -5,8 +5,9 @@
 //! the list. In the fleet view (`f`, then `j`) it
 //! lists every host's jobs at once, each tagged with its host and priced at
 //! its host's price per kWh.
+use super::btop::Ctx;
 use super::term::{Color, Screen, Style};
-use super::{BLOCKS, ListScroll, SBuf, human, more_tag, pct_color, sf, ulen, watts_str};
+use super::{BLOCKS, ListScroll, SBuf, more_tag, pct_color, sf, ulen, watts_str};
 use crate::json::{self, Value};
 use crate::proto::{Conn, req};
 use crate::sys;
@@ -239,9 +240,8 @@ const GROUPS_EVERY_NS: u64 = 60_000_000_000;
 
 /// The periods `d` cycles through, in days: 1 (each job of the last 24 h),
 /// 7, 30 and the custom one (`job_days`, `D`).
-pub fn periods() -> Vec<u16> {
+pub fn periods(c: u16) -> Vec<u16> {
     let mut p = vec![1, 7, 30];
-    let c = super::btheme::opts().job_days;
     if c > 0 && !p.contains(&c) {
         p.push(c);
     }
@@ -280,27 +280,27 @@ pub fn groups_due(feed: &Feed, days: u16, req_ns: u64, now_ns: u64) -> bool {
 }
 
 impl View {
-    /// The period shown, in days (1: each job of the last 24 h).
-    pub fn days(&self) -> u16 {
-        let p = periods();
+    /// The period shown, in days (1: each job of the last 24 h), with
+    /// `job_days` the custom one.
+    pub fn days(&self, job_days: u16) -> u16 {
+        let p = periods(job_days);
         p[self.period.min(p.len() - 1)]
     }
 
     /// `d`: the next period.
-    pub fn on_key(&mut self, k: u8) -> bool {
+    pub fn on_key(&mut self, k: u8, job_days: u16) -> bool {
         if k != b'd' {
             return false;
         }
-        self.period = (self.period + 1) % periods().len();
+        self.period = (self.period + 1) % periods(job_days).len();
         self.groups_req_ns = 0;
         self.scroll = ListScroll::default();
         true
     }
 
     /// Show the custom period (`job_days`, just set).
-    pub fn want_custom(&mut self) {
-        let c = super::btheme::opts().job_days;
-        self.period = periods().iter().position(|&d| d == c).unwrap_or(0);
+    pub fn want_custom(&mut self, c: u16) {
+        self.period = periods(c).iter().position(|&d| d == c).unwrap_or(0);
         self.groups_req_ns = 0;
         self.scroll = ListScroll::default();
     }
@@ -308,12 +308,13 @@ impl View {
     /// Ask for the jobs list at most every 2 s, and for the totals by label
     /// of a long period when due (`groups`: the daemon has them,
     /// `job_groups=1` in its info).
-    pub fn maybe_request(&mut self, cn: &mut Conn, groups: bool) {
+    pub fn maybe_request(&mut self, cn: &mut Conn, groups: bool, job_days: u16) {
         let now = sys::mono_ns();
-        if groups && groups_due(&self.feed, self.days(), self.groups_req_ns, now) {
+        let days = self.days(job_days);
+        if groups && groups_due(&self.feed, days, self.groups_req_ns, now) {
             self.groups_req_ns = now;
             let mut b = Vec::with_capacity(16);
-            encode_groups_request(&mut b, self.days(), sys::now());
+            encode_groups_request(&mut b, days, sys::now());
             let _ = cn.send(&b);
         }
         if self.last_req_ns != 0 && now - self.last_req_ns < 2_000_000_000 {
@@ -351,10 +352,10 @@ impl View {
 
     /// The fleet view: every host's list (label, feed) together, with each
     /// host's (price per kWh, currency) in `prices`.
-    pub fn set_fleet(&mut self, hosts: &[(String, &Feed)], prices: &[(Option<f64>, String)]) {
+    pub fn set_fleet(&mut self, hosts: &[(String, &Feed)], prices: &[(Option<f64>, String)], job_days: u16) {
         self.fleet = true;
         self.cached_at = 0;
-        let days = self.days();
+        let days = self.days(job_days);
         let f = &mut self.feed;
         f.live.clear();
         f.done.clear();
@@ -397,7 +398,7 @@ impl View {
     /// its config). `macos`: jobs are process trees (measured energy, no pressure
     /// or per-process GPU).
     #[allow(clippy::too_many_arguments)]
-    pub fn draw(&self, s: &mut Screen, host: &str, connected: bool, tracked: Option<bool>, price: Option<f64>, cur: &str, macos: bool) {
+    pub fn draw(&self, cx: &Ctx, s: &mut Screen, host: &str, connected: bool, tracked: Option<bool>, price: Option<f64>, cur: &str, macos: bool) {
         // a fleet row carries its host's price
         let cost = |r: &Row| match r.price.or(price) {
             Some(p) => sf!(32, " {}{:.4}", if r.cur.is_empty() { cur } else { &r.cur }, r.e_wh / 1000.0 * p),
@@ -426,7 +427,7 @@ impl View {
             return;
         }
         // a long period: totals by label in place of each finished job
-        let days = self.days();
+        let days = self.days(cx.o.job_days);
         let long = days > 1;
         let groups_ok = long && (self.fleet || self.feed.groups_for(days, sys::now()));
         let second = if !long {
@@ -467,7 +468,7 @@ impl View {
             }
             x += s.text(x, y, &super::fmt_cut(256, format_args!("{} {}", r.who, r.lease)), Style::DIM, w.saturating_sub(x));
             if !r.agent_kind.is_empty() && x + 4 < w {
-                let tag = if !r.agent_session.is_empty() && super::privacy() == 0 {
+                let tag = if !r.agent_session.is_empty() && cx.privacy == 0 {
                     sf!(48, " · {} {}", r.agent_kind, super::cut(&r.agent_session, 8))
                 } else {
                     sf!(48, " · {}", r.agent_kind)
@@ -492,15 +493,15 @@ impl View {
                 s.put(x + i, y, BLOCKS[lvl], Style::fg(if red { Color::Red } else { Color::Cyan }));
             }
             x += sw + 2;
-            let res = if r.res_mem > 0.0 { human(r.res_mem, "") } else { sf!(24, "-") };
-            let mem = sf!(64, "mem {} pk {}/{}", human(r.mem_now.unwrap_or(0.0) * 1048576.0, ""), human(r.mem_peak, ""), res);
+            let res = if r.res_mem > 0.0 { cx.human(r.res_mem, "") } else { sf!(24, "-") };
+            let mem = sf!(64, "mem {} pk {}/{}", cx.human(r.mem_now.unwrap_or(0.0) * 1048576.0, ""), cx.human(r.mem_peak, ""), res);
             x += s.text(x, y, &mem, Style::PLAIN, w.saturating_sub(x)) + 2;
             // GPU busy, and VRAM where the driver has it per process (not
             // on Apple's unified memory)
             if r.vram.is_some() || r.vram_peak > 0.0 || r.sm.is_some_and(|v| v > 0.0) {
                 let g = match r.vram {
-                    Some(v) => sf!(48, "GPU {:.0}% {}", r.sm.unwrap_or(0.0), human(v * 1048576.0, "")),
-                    None if r.vram_peak > 0.0 => sf!(48, "GPU {:.0}% pk {}", r.sm.unwrap_or(0.0), human(r.vram_peak, "")),
+                    Some(v) => sf!(48, "GPU {:.0}% {}", r.sm.unwrap_or(0.0), cx.human(v * 1048576.0, "")),
+                    None if r.vram_peak > 0.0 => sf!(48, "GPU {:.0}% pk {}", r.sm.unwrap_or(0.0), cx.human(r.vram_peak, "")),
                     None => sf!(48, "GPU {:.0}%", r.sm.unwrap_or(0.0)),
                 };
                 x += s.text(x, y, &g, pct_color(r.sm), w.saturating_sub(x)) + 2;
@@ -518,7 +519,7 @@ impl View {
             y += 1;
         }
         if long {
-            self.draw_groups(s, &mut y, skip_done, &mut shown, name_w, groups_ok, price, cur);
+            self.draw_groups(cx, s, &mut y, skip_done, &mut shown, name_w, groups_ok, price, cur);
         }
         // finished jobs: one line each
         if !long && y + 2 < s.h {
@@ -543,8 +544,8 @@ impl View {
                 r.cores_avg,
                 r.res_cores,
                 r.cores_p95,
-                human(r.mem_peak, ""),
-                gpu_tag(r),
+                cx.human(r.mem_peak, ""),
+                gpu_tag(cx, r),
                 r.e_wh,
                 cost(r)
             );
@@ -571,12 +572,12 @@ impl View {
     /// The totals by label of a long period: a rule with the period's sums,
     /// then one line per label (the most energy first).
     #[allow(clippy::too_many_arguments)]
-    fn draw_groups(&self, s: &mut Screen, y: &mut usize, skip: usize, shown: &mut usize, name_w: usize, ok: bool, price: Option<f64>, cur: &str) {
+    fn draw_groups(&self, cx: &Ctx, s: &mut Screen, y: &mut usize, skip: usize, shown: &mut usize, name_w: usize, ok: bool, price: Option<f64>, cur: &str) {
         let w = s.w;
         if *y + 2 >= s.h {
             return;
         }
-        let days = self.days();
+        let days = self.days(cx.o.job_days);
         let gs = &self.feed.groups;
         let jobs: f64 = gs.iter().map(|g| g.jobs).sum();
         let wh: f64 = gs.iter().map(|g| g.wh).sum();
@@ -604,7 +605,7 @@ impl View {
             *shown += 1;
             s.text(0, *y, if g.label.is_empty() { "-" } else { &g.label }, Style::PLAIN, name_w);
             let host = if g.host.is_empty() { sf!(24, "") } else { sf!(24, "{} ", super::cut(&g.host, 16)) };
-            let gpu = if g.gpu_h > 0.0 || g.vram_peak > 0.0 { sf!(48, "  GPU {:.1}h {}", g.gpu_h, human(g.vram_peak, "")) } else { sf!(48, "") };
+            let gpu = if g.gpu_h > 0.0 || g.vram_peak > 0.0 { sf!(48, "  GPU {:.1}h {}", g.gpu_h, cx.human(g.vram_peak, "")) } else { sf!(48, "") };
             let cost = match g.price.or(price) {
                 Some(p) => sf!(32, " {}{:.4}", if g.cur.is_empty() { cur } else { &g.cur }, g.wh / 1000.0 * p),
                 None => SBuf::new(),
@@ -623,7 +624,7 @@ impl View {
                 g.used_core_h,
                 g.res_core_h,
                 g.p95,
-                human(g.mem_peak, "")
+                cx.human(g.mem_peak, "")
             );
             s.text(name_w + 1, *y, &line, Style::DIM, w.saturating_sub(name_w + 1));
             *y += 1;
@@ -637,11 +638,11 @@ impl View {
 
 /// A finished job's GPU use: time with GPU work and the VRAM peak (when
 /// measured), or nothing for a job that did not use the GPU.
-fn gpu_tag(r: &Row) -> SBuf<48> {
+fn gpu_tag(cx: &Ctx, r: &Row) -> SBuf<48> {
     match (r.gpu_s > 0.0, r.vram_peak > 0.0) {
-        (true, true) => sf!(48, "  GPU {} {}", &*dur(r.gpu_s), human(r.vram_peak, "")),
+        (true, true) => sf!(48, "  GPU {} {}", &*dur(r.gpu_s), cx.human(r.vram_peak, "")),
         (true, false) => sf!(48, "  GPU {}", &*dur(r.gpu_s)),
-        (false, true) => sf!(48, "  VRAM {}", human(r.vram_peak, "")),
+        (false, true) => sf!(48, "  VRAM {}", cx.human(r.vram_peak, "")),
         _ => SBuf::new(),
     }
 }
@@ -676,7 +677,7 @@ mod tests {
         assert_eq!(&*dur(90000.0), "1d01h");
         let mut s = Screen::default();
         s.resize(100, 12);
-        v.draw(&mut s, "box", true, Some(true), Some(0.5), "$", false);
+        v.draw(&Ctx::DEFAULT, &mut s, "box", true, Some(true), Some(0.5), "$", false);
         let row = |y: usize| s.back[y * 100..(y + 1) * 100].iter().map(|c| c.ch).collect::<String>();
         assert!(row(0).starts_with("box · jobs"));
         assert!(row(1).contains(" running 2 "));
@@ -704,7 +705,7 @@ mod tests {
         );
         let mut s = Screen::default();
         s.resize(160, 12);
-        v.draw(&mut s, "mac", true, Some(true), None, "$", true);
+        v.draw(&Ctx::DEFAULT, &mut s, "mac", true, Some(true), None, "$", true);
         let all: String = (0..s.h).map(|y| s.back[y * 160..(y + 1) * 160].iter().map(|c| c.ch).collect::<String>() + "\n").collect();
         assert!(all.contains("GPU 70%") && !all.contains("GPU 70% 0"), "{all}");
         assert!(all.contains("GPU 5m00s 2.0G"), "{all}");
@@ -725,14 +726,14 @@ mod tests {
         };
         let mut v = View::default();
         v.on_jobs(b"{\"live\":[],\"done\":[],\"agent_coord\":true}");
-        assert_eq!(v.days(), 1);
-        assert!(v.on_key(b'd'));
-        assert_eq!(v.days(), 7);
+        assert_eq!(v.days(0), 1);
+        assert!(v.on_key(b'd', 0));
+        assert_eq!(v.days(0), 7);
         assert!(groups_due(&v.feed, 7, 0, 1));
         let draw = |v: &View| {
             let mut s = Screen::default();
             s.resize(140, 14);
-            v.draw(&mut s, "box", true, Some(true), Some(0.5), "$", false);
+            v.draw(&Ctx::DEFAULT, &mut s, "box", true, Some(true), Some(0.5), "$", false);
             (0..s.h).map(|y| s.back[y * 140..(y + 1) * 140].iter().map(|c| c.ch).collect::<String>() + "\n").collect::<String>()
         };
         v.groups_supported = true;
@@ -754,7 +755,7 @@ mod tests {
         a.merge(ans(now - 7 * DAY).as_bytes(), now);
         b.merge(ans(now - 7 * DAY).as_bytes(), now);
         let mut f = View { period: 1, ..View::default() };
-        f.set_fleet(&[("mac".into(), &a), ("gpu-box".into(), &b)], &[(Some(0.5), "$".into()), (Some(0.2), "€".into())]);
+        f.set_fleet(&[("mac".into(), &a), ("gpu-box".into(), &b)], &[(Some(0.5), "$".into()), (Some(0.2), "€".into())], 0);
         let all = draw(&f);
         assert!(all.contains("gpu-box") && all.contains("€0.1000") && all.contains(" 30 jobs "), "{all}");
     }
@@ -770,13 +771,13 @@ mod tests {
         );
         gpu.merge(br#"{"live":[{"lease":"L9","label":"train","as":"b","now":{"w":300},"e_wh":2000}],"done":[],"agent_coord":true}"#, now);
         let mut v = View::default();
-        v.set_fleet(&[("mac".into(), &mac), ("gpu-box".into(), &gpu)], &[(Some(0.5), "$".into()), (Some(0.2), "€".into())]);
+        v.set_fleet(&[("mac".into(), &mac), ("gpu-box".into(), &gpu)], &[(Some(0.5), "$".into()), (Some(0.2), "€".into())], 0);
         assert_eq!((v.feed.live.len(), v.feed.done.len()), (2, 1));
         assert_eq!(v.feed.live[0].host, "gpu-box", "busiest first across hosts");
         assert!(!v.feed.no_agent_coord);
         let mut s = Screen::default();
         s.resize(120, 12);
-        v.draw(&mut s, "fleet", true, Some(true), None, "$", false);
+        v.draw(&Ctx::DEFAULT, &mut s, "fleet", true, Some(true), None, "$", false);
         let row = |s: &Screen, y: usize| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>();
         let all: String = (0..s.h).map(|y| row(&s, y) + "\n").collect();
         assert!(row(&s, 0).starts_with("fleet · jobs"), "{all}");
@@ -790,18 +791,18 @@ mod tests {
             for h in [5usize, 6, 8, 30] {
                 let mut s = Screen::default();
                 s.resize(w, h);
-                v.draw(&mut s, "fleet", true, Some(true), None, "$", false);
+                v.draw(&Ctx::DEFAULT, &mut s, "fleet", true, Some(true), None, "$", false);
                 assert_eq!(s.clipped, 0, "{w}x{h}");
             }
         }
         // 3 jobs, room for 2 (one running and one ended): scrolls
         s.resize(120, 7);
         s.clear();
-        v.draw(&mut s, "fleet", true, Some(true), None, "$", false);
+        v.draw(&Ctx::DEFAULT, &mut s, "fleet", true, Some(true), None, "$", false);
         assert!(row(&s, 1).contains("▼"), "{}", row(&s, 1));
         assert!(v.scroll.nav(super::super::Nav::Down));
         s.clear();
-        v.draw(&mut s, "fleet", true, Some(true), None, "$", false);
+        v.draw(&Ctx::DEFAULT, &mut s, "fleet", true, Some(true), None, "$", false);
         assert!(row(&s, 2).contains("mac a L1"), "{}", row(&s, 2));
     }
 
@@ -812,25 +813,25 @@ mod tests {
         let v = View { feed: Feed { have: true, ..Feed::default() }, ..View::default() };
         let has = |s: &Screen, needle: &str| (0..s.h).any(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>().contains(needle));
         s.clear();
-        v.draw(&mut s, "mac", true, Some(false), None, "$", false);
+        v.draw(&Ctx::DEFAULT, &mut s, "mac", true, Some(false), None, "$", false);
         assert!(has(&s, "job tracking is off on this host"));
         assert!(!has(&s, "no agent-coord jobs running"));
         let mut off = View { feed: Feed { have: true, ..Feed::default() }, ..View::default() };
         // no state.json: agent-coord is not installed (an answer without the key: found)
         off.on_jobs(br#"{"live":[],"done":[],"agent_coord":false}"#);
         s.clear();
-        off.draw(&mut s, "gpu-box", true, Some(true), None, "$", false);
+        off.draw(&Ctx::DEFAULT, &mut s, "gpu-box", true, Some(true), None, "$", false);
         assert!(has(&s, "agent-coord not found on this host"));
         assert!(!has(&s, "no agent-coord jobs running"));
         off.on_jobs(br#"{"live":[],"done":[]}"#);
         s.clear();
-        off.draw(&mut s, "gpu-box", true, Some(true), None, "$", false);
+        off.draw(&Ctx::DEFAULT, &mut s, "gpu-box", true, Some(true), None, "$", false);
         assert!(has(&s, "no agent-coord jobs running"));
         s.clear();
-        v.draw(&mut s, "mac", true, None, None, "$", false);
+        v.draw(&Ctx::DEFAULT, &mut s, "mac", true, None, None, "$", false);
         assert!(has(&s, "loading"));
         s.clear();
-        v.draw(&mut s, "gpu-box", true, Some(true), None, "$", false);
+        v.draw(&Ctx::DEFAULT, &mut s, "gpu-box", true, Some(true), None, "$", false);
         assert!(has(&s, "no agent-coord jobs running"));
     }
 

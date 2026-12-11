@@ -69,7 +69,7 @@ fn classic_panel_count_matches_a_dry_measure() {
         let mut s = Screen::default();
         s.resize(100, 40);
         let mut np = 0;
-        while st.panel(np, &mut P { scr: &mut s, x: 0, w: 60, y: 0, dry: true, lines: 0 }, 0).is_some() {
+        while st.panel(np, &mut P { scr: &mut s, cx: &btop::Ctx::DEFAULT, x: 0, w: 60, y: 0, dry: true, lines: 0 }, 0).is_some() {
             np += 1;
         }
         assert_eq!(st.panel_count(16), np, "case {case}");
@@ -267,6 +267,38 @@ fn hostile_names_and_info_draw_without_panicking() {
     }
 }
 
+/// An AMD GPU's temperature: the SoC sensor `t.agpu` when the host has one,
+/// else the GPU's own `.t`, in both styles (classic showed none without
+/// `t.agpu`).
+#[test]
+fn amd_gpu_temperature_falls_back_to_its_own_sensor() {
+    let cfg = Config::default();
+    for (agpu, want) in [(None, "61°C"), (Some(55), "55°C")] {
+        for style in [ViewStyle::Classic, ViewStyle::Btop] {
+            let mut st = State::new(&cfg);
+            st.style = style;
+            st.have_data = true;
+            st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
+            st.info.set(b"host=testbox\ncpu=Test CPU\ngpu.a0=Test APU\ninterval=1\n");
+            let mut names = vec!["cpu", "mem.used", "mem.total", "a0.u", "a0.t"];
+            let mut vals = vec![42, 4096, 16384, 30, 61];
+            if let Some(t) = agpu {
+                names.push("t.agpu");
+                vals.push(t);
+            }
+            st.dir.set_all(names.iter().map(|&n| (n, 1)));
+            st.dir.vals.copy_from_slice(&vals);
+            st.interval_s = 1;
+            st.push_hist();
+            let mut s = Screen::default();
+            s.resize(160, 50);
+            st.draw(&mut s);
+            let all = (0..50).map(|y| screen_row(&s, y)).collect::<Vec<_>>().join("\n");
+            assert!(all.contains(want), "{style:?} {agpu:?}: {all}");
+        }
+    }
+}
+
 /// Regression R4: at privacy 2 the classic disk panel looked up the
 /// rates of the masked name (`d.disk1.r`) and showed 0 B.
 #[test]
@@ -282,11 +314,10 @@ fn classic_disk_rates_use_the_real_device_at_privacy_2() {
     st.dir.vals.copy_from_slice(&[42, 4096, 16384, 30, 4096, 8192]);
     st.interval_s = 1;
     st.push_hist();
-    set_privacy(2);
+    st.privacy = 2;
     let mut s = Screen::default();
     s.resize(160, 50);
     st.draw(&mut s);
-    set_privacy(0);
     let all = (0..50).map(|y| s.back[y * 160..(y + 1) * 160].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n");
     assert!(all.contains("disk1"), "{all}");
     assert!(!all.contains("nvme0n1"), "{all}");
@@ -308,13 +339,6 @@ fn click(st: &mut State, s: &mut Screen, x: usize, y: usize) -> bool {
 
 fn hit_of(st: &State, a: Act) -> Option<input::Hit> {
     st.hits.items.iter().copied().find(|h| h.act == a)
-}
-
-struct PrivacyGuard(u8);
-impl Drop for PrivacyGuard {
-    fn drop(&mut self) {
-        set_privacy(self.0);
-    }
 }
 
 #[test]
@@ -341,11 +365,10 @@ fn f1_f2_and_modified_arrows_are_not_read_as_their_bytes() {
     let mut st = fake_state(&cfg, false);
     st.hosts.push(Host { name: "two".into(), addr: "/nonexistent-2".into(), token: String::new() });
     st.hosts.push(Host { name: "five".into(), addr: "/nonexistent-5".into(), token: String::new() });
-    let priv0 = privacy();
-    let _g = PrivacyGuard(priv0);
+    let priv0 = st.privacy;
     for seq in [&b"\x1bOP"[..], b"\x1bOQ", b"\x1bOS", b"\x1b[1;2C", b"\x1b[1;5C", b"\x1b[15~", b"\x1b[2~", b"\x1b[1;2D"] {
         st.on_keys(seq);
-        assert_eq!(privacy(), priv0);
+        assert_eq!(st.privacy, priv0);
         assert!(!st.quit);
         assert_eq!(st.host_i, 0);
         assert_eq!(st.mode, Mode::Live);
@@ -355,7 +378,7 @@ fn f1_f2_and_modified_arrows_are_not_read_as_their_bytes() {
     st.on_keys(b"\x1b[1;");
     st.on_keys(b"2Q");
     assert!(!st.quit);
-    assert_eq!(privacy(), priv0);
+    assert_eq!(st.privacy, priv0);
     // plain arrows still work (left scrolls back), also in application mode
     st.on_keys(b"\x1b[D");
     assert_eq!(st.mode, Mode::H1);
@@ -499,8 +522,7 @@ fn mouse_reports_never_act_as_keys_split_or_in_bursts() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
     st.hosts.push(Host { name: "two".into(), addr: "/nonexistent-2".into(), token: String::new() });
-    let priv0 = privacy();
-    let _g = PrivacyGuard(priv0);
+    let priv0 = st.privacy;
     let mut s = Screen::default();
     s.resize(120, 40);
     st.draw(&mut s);
@@ -530,7 +552,7 @@ fn mouse_reports_never_act_as_keys_split_or_in_bursts() {
     st.on_keys(&rep[1..]);
     assert_eq!(st.key_pend.len(), 0);
     assert!(!st.quit);
-    assert_eq!(privacy(), priv0);
+    assert_eq!(st.privacy, priv0);
     assert_eq!(st.host_i, 0);
     // one typed Escape closes an overlay by itself once no sequence
     // follows (the loop wakes for it), without a second key
@@ -545,7 +567,7 @@ fn mouse_reports_never_act_as_keys_split_or_in_bursts() {
     assert_eq!(st.key_pend.len(), 1);
     st.key_pend_ns = st.key_pend_ns.saturating_sub(2 * input::ESC_JOIN_NS);
     st.on_keys(b"p");
-    assert_eq!(privacy(), (priv0 + 1) % 3);
+    assert_eq!(st.privacy, (priv0 + 1) % 3);
     // an unfinished sequence longer than any reply is not waited for:
     // the keys after its introducer still work, nothing stays pending
     for intro in [&b"\x1b]"[..], b"\x1b[", b"\x1bO"] {
@@ -564,8 +586,7 @@ fn clicks_sort_tags_footer_keys_nothing_else_drags_do_not_click() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, true);
     fake_panels(&mut st);
-    let priv0 = privacy();
-    let _g = PrivacyGuard(priv0);
+    let priv0 = st.privacy;
     let mut s = Screen::default();
     s.resize(200, 55);
     st.draw(&mut s);
@@ -578,7 +599,7 @@ fn clicks_sort_tags_footer_keys_nothing_else_drags_do_not_click() {
     let ph = hit_of(&st, Act::Key(b'p')).expect("privacy hint");
     assert_eq!(ph.y, s.h - 1);
     assert!(click(&mut st, &mut s, ph.x, ph.y));
-    assert_eq!(privacy(), (priv0 + 1) % 3);
+    assert_eq!(st.privacy, (priv0 + 1) % 3);
     // a drag that starts on a hint is not a click
     let bh = hit_of(&st, Act::Key(b'b')).expect("style hint");
     st.on_keys(b"\x1b[<0;1;1M");
@@ -805,9 +826,9 @@ fn signals_are_refused_on_remote_hosts_and_per_core_toggles() {
     st.on_keys(b"K");
     assert!(st.pv.kill_confirm.is_none());
     assert!(st.status.contains("local-host only"));
-    let o0 = btheme::opts();
+    let o0 = *st.look.opts();
     st.on_keys(b"C");
-    assert_eq!(btheme::opts().proc_per_core, !o0.proc_per_core);
+    assert_eq!(st.look.opts().proc_per_core, !o0.proc_per_core);
     st.on_keys(b"C");
-    assert_eq!(btheme::opts().proc_per_core, o0.proc_per_core);
+    assert_eq!(st.look.opts().proc_per_core, o0.proc_per_core);
 }

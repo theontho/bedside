@@ -12,9 +12,8 @@
 use super::graph::{self, ColorBy, Grad};
 use super::input::{Act, Hits};
 use super::term::{Ink, Screen, Style};
-use super::{CoreWrap, GpuKind, Hist, Power, Src, State, btheme, cut, fmt_temp, human, sf, sys, ulen, watts_str};
+use super::{CoreWrap, GpuKind, Hist, Power, Src, State, btheme, cut, sf, sys, ulen, watts_str};
 use std::borrow::Cow;
-use std::cell::Cell;
 use std::fmt::Write as _;
 
 mod cpu;
@@ -37,15 +36,15 @@ pub(crate) use widgets::*;
 
 /// Under 6 rows: no boxes, one line each for CPU, GPUs, RAM and net/power,
 /// as many as fit.
-fn draw_ticker(st: &State, s: &mut Screen) {
-    let g = Reg { r: Rect { x: 0, y: 0, w: s.w, h: s.h } };
+fn draw_ticker(st: &State, cx: &Ctx, s: &mut Screen) {
+    let g = cx.reg(Rect { x: 0, y: 0, w: s.w, h: s.h });
     let dv = st.derive(&|n| st.dir.get(n));
     // line 0: host (cache age) and the totals the other lines may not reach
     {
         let cl = st.cached_label();
-        let mut x = g.text(s, 0, 0, &st.host_name(), title_st());
+        let mut x = g.text(s, 0, 0, &st.host_name(), cx.title_st());
         if !cl.is_empty() {
-            x += g.text(s, x, 0, &cl, gtext());
+            x += g.text(s, x, 0, &cl, cx.gtext());
         }
         let pw = st.power(&|n| st.dir.get(n));
         let pws = match pw.total {
@@ -67,7 +66,7 @@ fn draw_ticker(st: &State, s: &mut Screen) {
         && let Some(ram) = dv.ram
     {
         let tot = st.dir.get("mem.total").unwrap_or(0.0);
-        let right = sf!(40, "{}/{}", mib(tot * ram / 100.0), mib(tot));
+        let right = sf!(40, "{}/{}", cx.mib(tot * ram / 100.0), cx.mib(tot));
         meter_line(s, g.sub(0, y, s.w, 1), "RAM", dv.ram, &BSrc::None, 100.0, &right);
         y += 1;
     }
@@ -79,16 +78,16 @@ fn draw_ticker(st: &State, s: &mut Screen) {
         y += 1;
     }
     if y < s.h && !st.status.is_empty() {
-        g.text(s, 0, y, &st.status, warn_st());
+        g.text(s, 0, y, &st.status, cx.warn_st());
     }
 }
 
-pub(crate) fn draw(st: &mut State, s: &mut Screen) {
+pub(crate) fn draw(st: &mut State, cx: &Ctx, s: &mut Screen) {
     // a page taller than the window only where draw_paged says so
     st.vmax = 0;
     st.vpage = 0;
     if let Some(lm) = st.loading_msg() {
-        return draw_loading(st, s, &lm);
+        return draw_loading(st, cx, s, &lm);
     }
     // presence from the series directory, not from this sample's values
     let has_power = st.has_power();
@@ -98,55 +97,55 @@ pub(crate) fn draw(st: &mut State, s: &mut Screen) {
     let p = plan_with(s.w, s.h, o);
     st.pv.want_procs = false;
     st.pv.want_sensors = false;
-    BARE.with(|b| b.set(s.w < BARE_BELOW && p.kind == Kind::Narrow));
+    let cx = &Ctx { bare: s.w < BARE_BELOW && p.kind == Kind::Narrow, ..*cx };
     if p.kind == Kind::Ticker {
-        return draw_ticker(st, s);
+        return draw_ticker(st, cx, s);
     }
     if p.kind == Kind::Narrow
         && let Some(tp) = tall_plan(s.w, p.footer_y, o)
     {
-        return draw_paged(st, s, tp, p.footer_y);
+        return draw_paged(st, cx, s, tp, p.footer_y);
     }
     st.vscroll = 0;
-    draw_boxes(st, s, p);
-    st.footer(s, p.footer_y, s.w);
+    draw_boxes(st, cx, s, p);
+    st.footer(cx, s, p.footer_y, s.w);
 }
 
-fn draw_boxes(st: &mut State, s: &mut Screen, p: Plan) {
+fn draw_boxes(st: &mut State, cx: &Ctx, s: &mut Screen, p: Plan) {
     let mut hits = std::mem::take(&mut st.hits);
     {
         let st: &State = st;
         let pw = st.power(&|n| st.dir.get(n));
         if p.cpu.h > 0 {
-            cpu_box(st, s, p.cpu, p.kind == Kind::Narrow || (p.kind == Kind::Strip && p.cpu.w < 90), p.gpu.h == 0, &mut hits);
+            cpu_box(st, cx, s, p.cpu, p.kind == Kind::Narrow || (p.kind == Kind::Strip && p.cpu.w < 90), p.gpu.h == 0, &mut hits);
         }
         if p.mem.h > 0 {
-            mem_box(st, s, p.mem);
+            mem_box(st, cx, s, p.mem);
         }
         if p.disks.h > 0 {
-            disk_box(st, s, p.disks, &mut hits);
+            disk_box(st, cx, s, p.disks, &mut hits);
         }
         if p.net.h > 0 {
-            net_box(st, s, p.net, &mut hits);
+            net_box(st, cx, s, p.net, &mut hits);
         }
         if p.gpu.h > 0 {
-            gpu_box(st, s, p.gpu);
+            gpu_box(st, cx, s, p.gpu);
         }
         if p.power.h > 0 {
-            power_box(st, s, p.power, &pw);
+            power_box(st, cx, s, p.power, &pw);
         }
     }
     st.hits = hits;
     if p.procs.h > 0 {
-        super::panels::proc_box(st, s, p.procs);
+        super::panels::proc_box(st, cx, s, p.procs);
     }
     if p.sensors.h > 0 {
-        super::panels::sensors_box(st, s, p.sensors);
+        super::panels::sensors_box(st, cx, s, p.sensors);
     }
 }
 
 /// Draw the tall page off screen, then show its rows from st.vscroll.
-fn draw_paged(st: &mut State, s: &mut Screen, tp: Plan, avail: usize) {
+fn draw_paged(st: &mut State, cx: &Ctx, s: &mut Screen, tp: Plan, avail: usize) {
     let w = s.w;
     let total = tp.footer_y;
     let mut v = std::mem::take(&mut st.vscr);
@@ -158,37 +157,37 @@ fn draw_paged(st: &mut State, s: &mut Screen, tp: Plan, avail: usize) {
     v.clipped = 0;
     st.hits.dy = st.vscroll;
     st.hits.clip_h = avail;
-    draw_boxes(st, &mut v, tp);
+    draw_boxes(st, cx, &mut v, tp);
     st.hits.dy = 0;
     st.hits.clip_h = usize::MAX;
     s.clipped += v.clipped;
     let from = st.vscroll * w;
     s.back[..avail * w].copy_from_slice(&v.back[from..from + avail * w]);
     st.vscr = v;
-    st.footer(s, avail, w);
+    st.footer(cx, s, avail, w);
 }
 
 /// Box frames with the message in each body until the host's data arrives.
-fn draw_loading(st: &mut State, s: &mut Screen, msg: &str) {
+fn draw_loading(st: &mut State, cx: &Ctx, s: &mut Screen, msg: &str) {
     // the boxes the host will have (or the screen had), so nothing moves
     // when the data arrives
     let p = plan_with(s.w, s.h, st.loading_layout());
-    BARE.with(|b| b.set(s.w < BARE_BELOW && p.kind == Kind::Narrow));
+    let cx = &Ctx { bare: s.w < BARE_BELOW && p.kind == Kind::Narrow, ..*cx };
     if p.kind == Kind::Ticker {
-        s.text(0, 0, &st.host_name(), title_st(), s.w);
+        s.text(0, 0, &st.host_name(), cx.title_st(), s.w);
         if s.h > 1 {
             s.text(0, 1, msg, PLAIN, s.w);
         }
         return;
     }
-    let th = t();
+    let th = cx.th;
     let boxes = [
         (p.cpu, th.cpu_box, BOX_CPU, "cpu"),
         (p.mem, th.mem_box, BOX_MEM, "mem"),
         (p.disks, th.mem_box, BOX_DISKS, "disks"),
         (p.net, th.net_box, BOX_NET, "net"),
         (p.gpu, th.cpu_box, BOX_GPU, "gpu"),
-        (p.power, pwr_box_ink(), BOX_POWER, "power"),
+        (p.power, cx.pwr_box_ink(), BOX_POWER, "power"),
         (p.procs, th.proc_box, BOX_PROCS, "proc"),
         (p.sensors, th.cpu_box, BOX_SENSORS, "sensors"),
     ];
@@ -196,14 +195,14 @@ fn draw_loading(st: &mut State, s: &mut Screen, msg: &str) {
         if r.h == 0 {
             continue;
         }
-        let in_ = box_(s, r, col, num, title);
+        let in_ = box_(cx, s, r, col, num, title);
         if in_.r.w == 0 || in_.r.h == 0 {
             continue;
         }
         in_.text_mid(s, msg, PLAIN);
     }
-    tag(s, p.cpu, 9, 0, th.cpu_box, &[(&st.host_name(), title_st())], false);
-    st.footer(s, p.footer_y, s.w);
+    tag(cx, s, p.cpu, 9, 0, th.cpu_box, &[(&st.host_name(), cx.title_st())], false);
+    st.footer(cx, s, p.footer_y, s.w);
 }
 
 /// Battery time remaining from `batt.min` as "H:MM", and whether it is the
@@ -215,13 +214,13 @@ fn batt_eta(d: &super::Dir) -> Option<(super::SBuf<16>, bool)> {
 
 /// Total watts and its source, battery, a braille history, the per-part
 /// bars, the cost line (or the zoom window's kWh and cost) and any note.
-fn power_box(st: &State, s: &mut Screen, r: Rect, pw: &Power) {
-    let in_ = box_(s, r, pwr_box_ink(), BOX_POWER, "power");
+fn power_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, pw: &Power) {
+    let in_ = box_(cx, s, r, cx.pwr_box_ink(), BOX_POWER, "power");
     if in_.r.w < 12 || in_.r.h < 1 {
         return;
     }
     let d = &st.dir;
-    let mut x = in_.text(s, 0, 0, "↯ ", warn_st());
+    let mut x = in_.text(s, 0, 0, "↯ ", cx.warn_st());
     if let Some(tot) = pw.total {
         x += in_.text(s, x, 0, &watts_str(tot), BOLD);
         x += in_.text(s, x, 0, &sf!(96, " total · {}", pw.label), PLAIN);
@@ -254,7 +253,7 @@ fn power_box(st: &State, s: &mut Screen, r: Rect, pw: &Power) {
         let src = pick(st, &st.h_watts, &z.watts[..z.n]);
         let limits: f64 = pw.parts.iter().filter_map(|p| p.limit).sum();
         let top = graph::nice_top((src.max(2 * in_.r.w) as f64).max(limits).max(1.0));
-        in_.graph_at(s, 0, y, in_.r.w, gh, &src, graph::Opts { top, grad: t().cpu, ..graph::Opts::default() });
+        in_.graph_at(s, 0, y, in_.r.w, gh, &src, graph::Opts { top, grad: cx.th.cpu, ..graph::Opts::default() });
         if in_.r.w > 10 {
             in_.text(s, 0, y, &watts_str(top), PLAIN);
         }

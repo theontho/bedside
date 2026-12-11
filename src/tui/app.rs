@@ -28,13 +28,13 @@ impl App<'_> {
         t.mouse = self.mouse;
         // a first guess at light or dark until the terminal answers
         if let Some(light) = std::env::var("COLORFGBG").ok().and_then(|v| btheme::colorfgbg_light(&v)) {
-            btheme::set_light(light);
+            self.st.look.set_light(light);
         }
-        if btheme::is_auto()
+        if self.st.look.is_auto()
             && let Some(light) = os_light()
         {
             self.st.os_scheme = true;
-            btheme::set_light(light);
+            self.st.look.set_light(light);
         }
         t.enter();
         self.st.tty = true;
@@ -67,7 +67,7 @@ impl App<'_> {
             // follow_btop: a theme switch (Omarchy's) or an edit to btop.conf
             if sys::mono_ns() >= next_btop_poll_ns {
                 next_btop_poll_ns = sys::mono_ns() + BTOP_POLL_NS;
-                if btheme::poll_btop() {
+                if self.st.look.poll_btop() {
                     self.st.sync_btop_opts();
                     dirty = true;
                 }
@@ -76,16 +76,16 @@ impl App<'_> {
             // then, since not every one reports a change by itself
             if sys::mono_ns() >= next_bg_query_ns {
                 next_bg_query_ns = sys::mono_ns() + BG_QUERY_NS;
-                if btheme::is_auto() && (self.st.bg_known || self.st.scheme_reports) {
+                if self.st.look.is_auto() && (self.st.bg_known || self.st.scheme_reports) {
                     let _ = stdout.write_all(term::BG_QUERY.as_bytes());
                     let _ = stdout.flush();
                 }
-                if btheme::is_auto()
+                if self.st.look.is_auto()
                     && self.st.os_scheme
                     && !self.st.bg_known
                     && let Some(light) = os_light()
                 {
-                    dirty |= btheme::set_light(light);
+                    dirty |= self.st.look.set_light(light);
                 }
             }
             let (w, h) = t.size();
@@ -132,19 +132,20 @@ impl App<'_> {
                 && let Some(cn) = self.st.conn.as_mut()
             {
                 let groups = self.st.info.get("job_groups") == Some("1");
-                self.st.jobs.maybe_request(cn, groups);
+                self.st.jobs.maybe_request(cn, groups, self.st.look.opts().job_days);
             }
             if self.st.show_agents
                 && let Some(cn) = self.st.conn.as_mut()
             {
-                self.st.agents.maybe_request(cn);
+                self.st.agents.maybe_request(cn, self.st.look.opts(), self.st.privacy);
             }
             if !self.st.show_jobs
                 && !self.st.show_agents
                 && !self.st.show_fleet
                 && let Some(cn) = self.st.conn.as_mut()
             {
-                let eff_s = if btheme::opts().update_ms > 0 { self.st.interval_s.max((btheme::opts().update_ms / 1000).max(1)) } else { self.st.interval_s };
+                let eff_s =
+                    if self.st.look.opts().update_ms > 0 { self.st.interval_s.max((self.st.look.opts().update_ms / 1000).max(1)) } else { self.st.interval_s };
                 self.st.pv.maybe_request(cn, &self.st.info, eff_s);
             }
             // stdin, wake pipe, the main connection (fd -1 when there is
@@ -156,7 +157,7 @@ impl App<'_> {
             let mut timeout: i32 = 1000;
             let sub = self.st.fleet_sub();
             if let Some(f) = self.st.fleet.as_mut() {
-                f.set_sub(sub);
+                f.set_sub(sub, self.st.look.opts(), self.st.privacy);
                 f.fds(&mut pfds);
                 timeout = timeout.min(f.timeout_ms());
             }
@@ -249,7 +250,7 @@ impl App<'_> {
                     }
                     Err(_) => {}
                 }
-                let min_ns = btheme::opts().update_ms as u64 * 1_000_000;
+                let min_ns = self.st.look.opts().update_ms as u64 * 1_000_000;
                 if closed || at_once || min_ns == 0 || sys::mono_ns().saturating_sub(last_draw_ns) >= min_ns {
                     dirty = true;
                 } else {
@@ -275,8 +276,11 @@ impl App<'_> {
             }
             if self.st.local.is_some() && sys::mono_ns() >= next_local_ns {
                 self.st.local_sample();
-                let step_ns =
-                    if btheme::opts().update_ms > 0 { btheme::opts().update_ms as u64 * 1_000_000 } else { self.st.interval_s as u64 * 1_000_000_000 };
+                let step_ns = if self.st.look.opts().update_ms > 0 {
+                    self.st.look.opts().update_ms as u64 * 1_000_000
+                } else {
+                    self.st.interval_s as u64 * 1_000_000_000
+                };
                 next_local_ns = sys::mono_ns() + step_ns;
                 dirty = true;
             }
@@ -296,7 +300,7 @@ impl App<'_> {
             if let Some(f) = st.fleet.as_mut() {
                 f.gather(3000);
                 if sub != fleet::Sub::Cards {
-                    f.gather_sub(sub, 3000);
+                    f.gather_sub(sub, 3000, st.look.opts(), st.privacy);
                 }
             }
         } else {
@@ -314,10 +318,10 @@ impl App<'_> {
                     }
                 } else if let Some(cn) = st.conn.as_mut() {
                     if st.show_jobs {
-                        st.jobs.maybe_request(cn, st.info.get("job_groups") == Some("1"));
+                        st.jobs.maybe_request(cn, st.info.get("job_groups") == Some("1"), st.look.opts().job_days);
                     }
                     if st.show_agents {
-                        st.agents.maybe_request(cn);
+                        st.agents.maybe_request(cn, st.look.opts(), st.privacy);
                     }
                     let gone = matches!(cn.fill(200), Ok(false) | Err(ConnError::Io(_)) | Err(ConnError::Corrupt));
                     st.drain_frames();
@@ -465,14 +469,14 @@ pub const ZOOM_LEVELS: usize = Mode::ALL.len();
 
 pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) -> io::Result<()> {
     term::set_truecolor(dump.as_ref().is_some_and(|d| d.ansi) || term::detect_truecolor());
-    btheme::apply_config(cfg.btop_opts, cfg.btop_text.clone(), &cfg.theme_entries);
     let mut st = State::new(cfg);
+    st.look.apply_config(cfg.btop_opts, cfg.btop_text.clone(), &cfg.theme_entries);
     if dump.is_none() && !cfg.config_path.as_os_str().is_empty() {
         st.persist_cfg = Some(cfg.config_path.clone());
     }
     // from the resolved options: btop.conf's when following it
     st.sync_btop_opts();
-    set_privacy(opts.privacy);
+    st.privacy = opts.privacy.min(2);
     if let Some(s) = &opts.style {
         st.style = if s == "classic" { ViewStyle::Classic } else { ViewStyle::Btop };
     }

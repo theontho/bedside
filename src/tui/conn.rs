@@ -144,9 +144,9 @@ impl<'c> State<'c> {
         let h = self.hosts[self.host_i].clone();
         if self.host_i == 0 {
             self.start_local();
-            let addr = if privacy() >= 1 { "this host" } else { &h.addr };
+            let addr = if self.privacy >= 1 { "this host" } else { &h.addr };
             self.set_status(format_args!("no daemon on {addr}: sampling locally, retrying in {wait}s"));
-        } else if privacy() >= 1 {
+        } else if self.privacy >= 1 {
             let name = self.host_name().into_owned();
             self.set_status(format_args!("cannot connect to {name}; retrying in {wait}s (r now)"));
         } else {
@@ -375,7 +375,7 @@ impl<'c> State<'c> {
                     }
                 }
                 resp::JOBS => self.jobs.on_jobs(&p),
-                resp::AGENTS => self.agents.on_agents(&p),
+                resp::AGENTS => self.agents.on_agents(&p, self.look.opts().agent_days),
                 resp::RESULT | resp::COMPACT if self.prefill.as_ref().is_some_and(|pf| pf.sent) => self.prefill_answer(ty, &p),
                 resp::RESULT | resp::COMPACT => self.on_result(ty, &p),
                 // the history query failed: go on without it

@@ -417,14 +417,19 @@ impl Linux {
                 l.nv_mem.push((None, None));
             }
         }
-        l.rapl = Rapl::new();
+        let now_ns = sys::mono_ns();
+        l.rapl = Rapl::new(now_ns);
         if l.rapl.mode != Mode::None {
-            l.id.pkg = reg.add("p.pkg", 10);
-            l.id.core = reg.add("p.core", 10);
+            l.add_rapl(reg);
         }
-        l.rescan(reg);
-        l.last_scan = sys::mono_ns();
+        l.rescan(reg, now_ns);
+        l.last_scan = now_ns;
         Ok(l)
+    }
+
+    fn add_rapl(&mut self, reg: &mut Registry) {
+        self.id.pkg = reg.add("p.pkg", 10);
+        self.id.core = reg.add("p.core", 10);
     }
 
     fn register_fixed(&mut self, r: &mut Registry) {
@@ -565,7 +570,8 @@ impl Linux {
 
     // ------------------------------------------------------------ discovery
 
-    fn rescan(&mut self, reg: &mut Registry) {
+    /// `now_ns` is the timestamp the minute gate in `sample` records.
+    fn rescan(&mut self, reg: &mut Registry, now_ns: u64) {
         self.scan_disks(reg);
         self.scan_nets(reg);
         // hwmon: reopen every file only when a chip came, went or was
@@ -579,6 +585,10 @@ impl Linux {
         self.scan_amd(reg);
         self.scan_v3d(reg);
         self.scan_sensors(reg, hw_changed);
+        // a missing CPU power helper: one stat per candidate, spawn on change
+        if self.rapl.retry(now_ns) {
+            self.add_rapl(reg);
+        }
     }
 
     /// Board temperatures and chassis fans become series (t.board, fan.N);
@@ -818,7 +828,7 @@ impl Linux {
         let now_ns = sys::mono_ns();
         let mut pt = self.prof.start();
         if now_ns - self.last_scan >= RESCAN_NS {
-            self.rescan(reg);
+            self.rescan(reg, now_ns);
             self.last_scan = now_ns;
         }
         let dt = if self.prev_ns != 0 { (now_ns - self.prev_ns) as f64 / 1e9 } else { 0.0 };
@@ -909,6 +919,8 @@ impl Linux {
                 s.set_f(self.id.core, 10, v);
             }
             self.shared.pkg_w = w[0];
+        } else {
+            self.shared.pkg_w = None;
         }
         self.prof.mark(1, &mut pt);
 

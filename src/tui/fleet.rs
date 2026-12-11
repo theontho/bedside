@@ -8,11 +8,11 @@
 //! shown, every host that tracks them is asked every 2 s over the same
 //! connections, and the answers are merged into one list with a host
 //! column (`agentsview::View::set_fleet`, `jobsview::View::set_fleet`).
-use super::btop::{self, Rect, Reg, gtext, hi_st, pct_style, st_, t, tag, tag_r, title_st, warn_st};
+use super::btop::{self, Ctx, Rect, Reg, st_, tag, tag_r};
 use super::graph::{self, ColorBy, Grad};
 use super::input::{Act, Hint, Hits, Nav};
 use super::term::{Ink, Screen, Style};
-use super::{Dir, GpuKind, Hist, Info, gpus_of, human, power_of, sf, ulen, watts_str};
+use super::{Dir, GpuKind, Hist, Info, gpus_of, power_of, sf, ulen, watts_str};
 use crate::config::Host as CfgHost;
 use crate::proto::{self, Conn, ConnError, Stream, resp};
 use crate::sys;
@@ -120,8 +120,8 @@ pub struct FHost {
 }
 
 impl FHost {
-    fn label(&self) -> std::borrow::Cow<'_, str> {
-        super::masked(1, "host ", self.idx + 1, self.info.get("host").unwrap_or(&self.name))
+    fn label(&self, privacy: u8) -> std::borrow::Cow<'_, str> {
+        super::masked(privacy, 1, "host ", self.idx + 1, self.info.get("host").unwrap_or(&self.name))
     }
 
     fn schedule(&mut self) {
@@ -619,7 +619,8 @@ impl Fleet {
         self.sub_dirty = true;
     }
 
-    pub fn set_sub(&mut self, sub: Sub) {
+    /// `o`: the options the requests follow (periods, token kinds).
+    pub fn set_sub(&mut self, sub: Sub, o: &super::btheme::Opts, privacy: u8) {
         if sub != self.sub {
             for h in &mut self.hosts {
                 h.agents.req_ns = 0;
@@ -632,8 +633,8 @@ impl Fleet {
             return;
         }
         let now = sys::mono_ns();
-        let no_details = super::privacy() >= 1;
-        let days = self.jobs.days();
+        let no_details = privacy >= 1;
+        let days = self.jobs.days(o.job_days);
         for h in &mut self.hosts {
             if h.dup {
                 continue;
@@ -674,7 +675,6 @@ impl Fleet {
             a.req_ns = now;
             let mut b = Vec::with_capacity(16);
             if sub == Sub::Agents {
-                let o = super::btheme::opts();
                 proto::encode_agents_days(&mut b, 0, proto::AGENTS_PERIODS | o.rate_skip | if no_details { proto::AGENTS_NO_DETAILS } else { 0 }, o.agent_days);
             } else {
                 super::jobsview::encode_request(&mut b, h.jobs_feed.since(sys::now()));
@@ -703,30 +703,30 @@ impl Fleet {
     }
 
     /// Merge the hosts' answers into the sub-view's list when one changed.
-    fn rebuild_sub(&mut self) {
+    fn rebuild_sub(&mut self, o: &super::btheme::Opts, privacy: u8) {
         if !std::mem::take(&mut self.sub_dirty) {
             return;
         }
         if self.sub == Sub::Agents {
             let answers: Vec<(String, &[u8])> =
-                self.hosts.iter().filter(|h| !h.dup && !h.agents.raw.is_empty()).map(|h| (h.label().into_owned(), h.agents.raw.as_slice())).collect();
-            self.agents.set_fleet(&answers);
+                self.hosts.iter().filter(|h| !h.dup && !h.agents.raw.is_empty()).map(|h| (h.label(privacy).into_owned(), h.agents.raw.as_slice())).collect();
+            self.agents.set_fleet(&answers, o.agent_days);
         } else {
             let shown = || self.hosts.iter().filter(|h| !h.dup && h.jobs_feed.have());
-            let feeds: Vec<(String, &super::jobsview::Feed)> = shown().map(|h| (h.label().into_owned(), &h.jobs_feed)).collect();
+            let feeds: Vec<(String, &super::jobsview::Feed)> = shown().map(|h| (h.label(privacy).into_owned(), &h.jobs_feed)).collect();
             let prices: Vec<(Option<f64>, String)> =
                 shown().map(|h| (h.info.num("price_per_kwh"), h.info.get("currency").unwrap_or("$").to_string())).collect();
-            self.jobs.set_fleet(&feeds, &prices);
+            self.jobs.set_fleet(&feeds, &prices, o.job_days);
             self.jobs.groups_supported = self.hosts.iter().any(|h| !h.dup && h.info.get("job_groups") == Some("1"));
         }
     }
 
     /// Headless: after gather(), ask for the sub-view and wait (at most
     /// `ms`) until every host that tracks it has answered.
-    pub fn gather_sub(&mut self, sub: Sub, ms: u64) {
+    pub fn gather_sub(&mut self, sub: Sub, ms: u64, o: &super::btheme::Opts, privacy: u8) {
         let until = sys::mono_ns() + ms * 1_000_000;
         let mut pfds = Vec::new();
-        self.set_sub(sub);
+        self.set_sub(sub, o, privacy);
         while sys::mono_ns() < until {
             let waiting = self.hosts.iter().any(|h| {
                 let (on, a) = match sub {
@@ -745,7 +745,7 @@ impl Fleet {
             }
             super::poll_fds(&mut pfds, 100);
             self.handle(&pfds);
-            self.set_sub(sub);
+            self.set_sub(sub, o, privacy);
         }
     }
 
@@ -908,8 +908,8 @@ fn ram_pct(look: super::Look) -> Option<f64> {
 
 // ---------------------------------------------------------------- drawing
 
-fn box_ink(i: usize) -> Ink {
-    let th = t();
+fn box_ink(cx: &Ctx, i: usize) -> Ink {
+    let th = cx.th;
     match i % 4 {
         0 => th.cpu_box,
         1 => th.mem_box,
@@ -993,8 +993,7 @@ pub fn grid_for(w: usize, h: usize, n: usize, scroll: usize) -> Grid {
 
 /// The whole fleet view: boxes in a grid, then the footer (or `status`).
 /// Clickable things (cards, the footer's keys and "more" counts) go to `hits`.
-pub(crate) fn draw(f: &mut Fleet, s: &mut Screen, status: &str, mut hits: Option<&mut Hits>) {
-    btop::set_bare(false);
+pub(crate) fn draw(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str, mut hits: Option<&mut Hits>) {
     let nv = f.hosts.iter().filter(|h| !h.dup).count();
     let g = grid_for(s.w, s.h, nv, f.scroll);
     f.grid = g;
@@ -1010,7 +1009,7 @@ pub(crate) fn draw(f: &mut Fleet, s: &mut Screen, status: &str, mut hits: Option
         for ci in 0..in_row {
             let bw = s.w / in_row + usize::from(ci < s.w % in_row);
             let (i, h) = vis[first + ci];
-            host_box(s, Rect { x, y, w: bw, h: bh }, h, i);
+            host_box(cx, s, Rect { x, y, w: bw, h: bh }, h, i);
             if let Some(ht) = hits.as_deref_mut() {
                 ht.add(x, y, bw, bh, Act::Host(h.idx));
             }
@@ -1028,7 +1027,7 @@ pub(crate) fn draw(f: &mut Fleet, s: &mut Screen, status: &str, mut hits: Option
         let bb = if down > 0 { sf!(24, "▼ {down} more") } else { sf!(24, "") };
         let more = [Hint::act(&ab, Act::Nav(Nav::PageUp)), Hint::act(&bb, Act::Nav(Nav::PageDown))];
         if !status.is_empty() {
-            let segs = [Hint::new(status).styled(warn_st()), more[0], more[1]];
+            let segs = [Hint::new(status).styled(cx.warn_st()), more[0], more[1]];
             super::input::hint_line(s, fy, s.w, &segs, 1, hits);
         } else {
             let nb = sf!(24, "1-{} open a host", f.hosts.len().clamp(1, 9));
@@ -1052,15 +1051,15 @@ pub(crate) fn draw(f: &mut Fleet, s: &mut Screen, status: &str, mut hits: Option
 }
 
 /// The fleet's agents or jobs view: every host's list merged.
-pub(crate) fn draw_sub(f: &mut Fleet, s: &mut Screen) {
+pub(crate) fn draw_sub(f: &mut Fleet, cx: &Ctx, s: &mut Screen) {
     let sub = f.sub;
-    f.rebuild_sub();
+    f.rebuild_sub(cx.o, cx.privacy);
     let tracked = f.sub_tracked(sub);
     let connected = f.hosts.iter().any(|h| !h.dup && (h.conn.is_some() || h.have));
     if sub == Sub::Agents {
-        f.agents.draw(s, "fleet", connected, tracked, &super::agentsview::Zoom::default());
+        f.agents.draw(cx, s, "fleet", connected, tracked, &super::agentsview::Zoom::default());
     } else {
-        f.jobs.draw(s, "fleet", connected, tracked, None, "$", false);
+        f.jobs.draw(cx, s, "fleet", connected, tracked, None, "$", false);
     }
 }
 
@@ -1084,24 +1083,24 @@ fn state_label(h: &FHost) -> (super::SBuf<64>, bool) {
     }
 }
 
-fn host_box(s: &mut Screen, r: Rect, h: &FHost, i: usize) {
+fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize) {
     if r.w < 4 || r.h < 2 {
         return;
     }
-    let col = box_ink(i);
-    btop::frame(s, r, col);
+    let col = box_ink(cx, i);
+    btop::frame(cx, s, r, col);
     let num = SUPERSCRIPT.get(h.idx).copied().unwrap_or("");
-    let name = h.label();
+    let name = h.label(cx.privacy);
     let name = super::cut(&name, r.w.saturating_sub(6));
     let mut x = 2;
-    x += tag(s, r, x, 0, col, &[(num, hi_st()), (name, title_st())], false);
+    x += tag(cx, s, r, x, 0, col, &[(num, cx.hi_st()), (name, cx.title_st())], false);
     let (sl, warn) = state_label(h);
     let pw = if h.have { power_of(&h.info, &|n| h.dir.get(n)).total } else { None };
     let mut end = r.w - 1;
     if let Some(w) = pw {
         let txt = sf!(24, "↯{}", watts_str(w));
         if end > x + ulen(&txt) + 4 {
-            end = end.saturating_sub(tag_r(s, r, end, 0, col, &[(&txt, warn_st())], false));
+            end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(&txt, cx.warn_st())], false));
         }
     }
     // battery, as the host view shows it: BAT▼ 82% with a short meter
@@ -1111,48 +1110,49 @@ fn host_box(s: &mut Screen, r: Rect, h: &FHost, i: usize) {
         let charging = h.dir.get("ac").unwrap_or(0.0) > 0.0;
         let sym = btop::batt_sym(bp, charging);
         let bt = sf!(24, "BAT{sym} {bp:.0}%");
-        let bst = if bp < 20.0 && !charging { warn_st() } else { title_st() };
+        let bst = if bp < 20.0 && !charging { cx.warn_st() } else { cx.title_st() };
         let mw = 8;
         if end > x + ulen(&bt) + mw + 3 + 12 {
             let w = ulen(&bt) + 1 + mw + 2;
             let bx = end - w;
-            tag(s, r, bx, 0, col, &[(&bt, bst)], false);
+            tag(cx, s, r, bx, 0, col, &[(&bt, bst)], false);
             let mx = bx + 1 + ulen(&bt);
             // the meter sits inside the tag, before its closing corner
             s.put(r.x + mx, r.y, ' ', Style::PLAIN);
-            graph::meter(s, r.x + mx + 1, r.y, mw, Some(bp), graph::MeterOpts { grad: t().cpu, empty: t().meter_bg, reverse: true });
+            graph::meter(s, r.x + mx + 1, r.y, mw, Some(bp), graph::MeterOpts { grad: cx.th.cpu, empty: cx.th.meter_bg, reverse: true });
             s.put(r.x + mx + 1 + mw, r.y, '┌', st_(col));
             end = bx;
         } else if end > x + ulen(&bt) + 4 + 12 {
-            end = end.saturating_sub(tag_r(s, r, end, 0, col, &[(&bt, bst)], false));
+            end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(&bt, bst)], false));
         }
     }
     if !sl.is_empty() && end > x + ulen(&sl) + 3 {
-        tag_r(s, r, end, 0, col, &[(&sl, if warn { warn_st() } else { gtext() })], false);
+        tag_r(cx, s, r, end, 0, col, &[(&sl, if warn { cx.warn_st() } else { cx.gtext() })], false);
     }
     // bottom border: CPU model
     if let Some(model) = h.info.get("cpu")
         && r.h > 2
-        && super::privacy() < 2
+        && cx.privacy < 2
     {
         let ml = model.len().min(r.w.saturating_sub(8));
         if ml > 4 {
-            tag(s, r, 2, r.h - 1, col, &[(super::cut(model, ml), gtext())], true);
+            tag(cx, s, r, 2, r.h - 1, col, &[(super::cut(model, ml), cx.gtext())], true);
         }
     }
-    let in_ = Reg { r }.sub(1, 1, r.w - 2, r.h - 2);
+    let in_ = cx.reg(r).sub(1, 1, r.w - 2, r.h - 2);
     if in_.r.w == 0 || in_.r.h == 0 {
         return;
     }
     if !h.have {
         let msg = if sl.is_empty() { "waiting…" } else { &sl };
-        in_.text_mid(s, msg, if warn { warn_st() } else { gtext() });
+        in_.text_mid(s, msg, if warn { cx.warn_st() } else { cx.gtext() });
         return;
     }
     body(s, in_, h);
 }
 
 fn body(s: &mut Screen, in_: Reg, h: &FHost) {
+    let cx = in_.cx;
     let d = &h.dir;
     let gpus: Vec<_> = gpus_of(&h.info).collect();
     let ng_all = gpus.len();
@@ -1181,24 +1181,24 @@ fn body(s: &mut Screen, in_: Reg, h: &FHost) {
         let body_h = if divider { gh - 1 } else { gh };
         let up_h = if mirror { body_h - body_h / 2 } else { gh };
         let down_y = if divider { up_h + 1 } else { up_h };
-        let o = graph::Opts { grad: t().cpu, ..graph::Opts::default() };
+        let o = graph::Opts { grad: cx.th.cpu, ..graph::Opts::default() };
         in_.graph_at(s, 0, 0, w, up_h, &h.h_cpu, o);
         if mirror {
             in_.graph_at(s, 0, down_y, w, gh - down_y, &h.h_gpu[0], graph::Opts { dir: graph::Dir::Down, ..o });
         }
         if divider {
             for x in 0..w {
-                in_.put(s, x, up_h, '─', st_(t().div_line));
+                in_.put(s, x, up_h, '─', st_(cx.th.div_line));
             }
-            in_.text(s, 1, up_h, " ▲ cpu ", gtext());
+            in_.text(s, 1, up_h, " ▲ cpu ", cx.gtext());
             if w >= 20 {
-                in_.text(s, w - 8, up_h, " gpu ▼ ", gtext());
+                in_.text(s, w - 8, up_h, " gpu ▼ ", cx.gtext());
             }
         } else {
             // labels over the graph's left edge
-            in_.text(s, 0, 0, "cpu", gtext());
+            in_.text(s, 0, 0, "cpu", cx.gtext());
             if mirror {
-                in_.text(s, 0, gh - 1, "gpu", gtext());
+                in_.text(s, 0, gh - 1, "gpu", cx.gtext());
             }
         }
         y = gh;
@@ -1206,7 +1206,7 @@ fn body(s: &mut Screen, in_: Reg, h: &FHost) {
     // CPU ■■■■■■ 42% ⣀⣤⣶ 66°C
     {
         let right = d.get("t.cpu").map_or(sf!(16, ""), |c| sf!(16, "{c:.0}°C"));
-        meter_row(s, in_.sub(0, y, in_.r.w, 1), "CPU", d.get("cpu"), &h.h_cpu, &right, t().cpu);
+        meter_row(s, in_.sub(0, y, in_.r.w, 1), "CPU", d.get("cpu"), &h.h_cpu, &right, cx.th.cpu);
         y += 1;
     }
     for (gi, g) in gpus.iter().take(want_gpu).enumerate() {
@@ -1215,11 +1215,11 @@ fn body(s: &mut Screen, in_: Reg, h: &FHost) {
         let used = d.get(&sf!(32, "{pre}.{}", if amd { "vram" } else { "mem" }));
         let total = d.get(&sf!(32, "{pre}.{}", if amd { "vramt" } else { "memt" }));
         let right = match (used, total) {
-            (Some(u), Some(tt)) if tt > 0.0 => sf!(40, "{}/{}", human(u * 1048576.0, ""), human(tt * 1048576.0, "")),
+            (Some(u), Some(tt)) if tt > 0.0 => sf!(40, "{}/{}", cx.human(u * 1048576.0, ""), cx.human(tt * 1048576.0, "")),
             _ => sf!(40, ""),
         };
         let label = if ng_all > 1 { sf!(8, "GPU{gi}") } else { sf!(8, "GPU") };
-        meter_row(s, in_.sub(0, y, in_.r.w, 1), &label, d.get(&sf!(32, "{pre}.u")), &h.h_gpu[gi], &right, t().cpu);
+        meter_row(s, in_.sub(0, y, in_.r.w, 1), &label, d.get(&sf!(32, "{pre}.u")), &h.h_gpu[gi], &right, cx.th.cpu);
         y += 1;
     }
     if ram_on {
@@ -1234,12 +1234,13 @@ fn body(s: &mut Screen, in_: Reg, h: &FHost) {
 /// "LBL ■■■■■■ 42% ⣀⣤⣶ right": label, meter, %, optional history, right text
 /// (dropped first when narrow).
 fn meter_row(s: &mut Screen, g: Reg, label: &str, pct: Option<f64>, hist: &Hist, right_in: &str, grad: Grad) {
+    let cx = g.cx;
     let w = g.r.w;
     let lw = ulen(label).max(3) + 1;
     let pt = btop::pct_txt(pct, "n/a");
     if w < lw + 5 {
         g.text(s, 0, 0, label, Style::BOLD);
-        g.text_r(s, w, 0, &pt, pct_style(pct));
+        g.text_r(s, w, 0, &pt, cx.pct_style(pct));
         return;
     }
     let right = if w < lw + 5 + 4 + ulen(right_in) + 1 { "" } else { right_in };
@@ -1251,7 +1252,7 @@ fn meter_row(s: &mut Screen, g: Reg, label: &str, pct: Option<f64>, hist: &Hist,
     if mw > 0 {
         g.meter_g(s, lw, 0, mw, pct, grad);
     }
-    g.text_r(s, lw + mw + 5, 0, &pt, pct_style(pct));
+    g.text_r(s, lw + mw + 5, 0, &pt, cx.pct_style(pct));
     if spark > 0 {
         g.graph_at(
             s,
@@ -1260,7 +1261,7 @@ fn meter_row(s: &mut Screen, g: Reg, label: &str, pct: Option<f64>, hist: &Hist,
             spark,
             1,
             hist,
-            graph::Opts { top: 100.0, color: ColorBy::Value, grad, baseline: Some(t().inactive_fg), ..graph::Opts::default() },
+            graph::Opts { top: 100.0, color: ColorBy::Value, grad, baseline: Some(cx.th.inactive_fg), ..graph::Opts::default() },
         );
     }
     if !right.is_empty() {
@@ -1270,13 +1271,14 @@ fn meter_row(s: &mut Screen, g: Reg, label: &str, pct: Option<f64>, hist: &Hist,
 
 /// RAM ■■■■■■■■ 33% 20.4G/62.7G with app / wired / comp / cache stacked.
 fn ram_row(s: &mut Screen, g: Reg, d: &Dir) {
+    let cx = g.cx;
     let Some(total) = d.get("mem.total") else { return };
     // hosts without the split: everything used is "app"
     let v = btop::mem_parts(d, total, true).v;
     let used = v[0] + v[1] + v[2];
     let pct = 100.0 * used / total.max(1.0);
     let w = g.r.w;
-    let mut right = sf!(40, "{}/{}", human(used * 1048576.0, ""), human(total * 1048576.0, ""));
+    let mut right = sf!(40, "{}/{}", cx.human(used * 1048576.0, ""), cx.human(total * 1048576.0, ""));
     if w < 4 + 5 + 4 + ulen(&right) + 1 {
         right = sf!(40, "");
     }
@@ -1285,7 +1287,7 @@ fn ram_row(s: &mut Screen, g: Reg, d: &Dir) {
     let bw = w.saturating_sub(4 + 5 + rw);
     btop::mem_meter(s, g, 4, bw, &v, total);
     if w >= 4 + bw + 5 {
-        g.text_r(s, 4 + bw + 5, 0, &sf!(8, "{pct:.0}%"), pct_style(Some(pct)));
+        g.text_r(s, 4 + bw + 5, 0, &sf!(8, "{pct:.0}%"), cx.pct_style(Some(pct)));
     }
     if !right.is_empty() {
         g.text_r(s, w, 0, &right, Style::PLAIN);
@@ -1295,6 +1297,7 @@ fn ram_row(s: &mut Screen, g: Reg, d: &Dir) {
 /// "▼ 38K/s ▲ 14K/s · disk 12% · max 76°C · load 11.8", parts that do not
 /// fit are left out.
 fn info_row(s: &mut Screen, g: Reg, h: &FHost) {
+    let cx = g.cx;
     let d = &h.dir;
     let mut parts: Vec<super::SBuf<48>> = Vec::new();
     let mut disk: Option<f64> = None;
@@ -1313,7 +1316,7 @@ fn info_row(s: &mut Screen, g: Reg, h: &FHost) {
     }
     // network: physical interfaces only (as the main view's totals)
     if let Some((rx, tx)) = super::phys_net(&h.info, &d.names, &|n| d.get(n)) {
-        parts.push(sf!(48, "▼{} ▲{}", human(rx, "/s"), human(tx, "/s")));
+        parts.push(sf!(48, "▼{} ▲{}", cx.human(rx, "/s"), cx.human(tx, "/s")));
     }
     if let Some(u) = disk {
         parts.push(sf!(48, "disk {u:.0}%"));
@@ -1334,7 +1337,7 @@ fn info_row(s: &mut Screen, g: Reg, h: &FHost) {
     if !h.top_name.is_empty()
         && let Some(cpu) = h.top_cpu
     {
-        parts.push(if super::privacy() >= 2 { sf!(48, "top {:.0}%", cpu) } else { sf!(48, "top {} {:.0}%", h.top_name, cpu) });
+        parts.push(if cx.privacy >= 2 { sf!(48, "top {:.0}%", cpu) } else { sf!(48, "top {} {:.0}%", h.top_name, cpu) });
     }
     let mut x = 0;
     for (i, p) in parts.iter().enumerate() {
@@ -1343,7 +1346,7 @@ fn info_row(s: &mut Screen, g: Reg, h: &FHost) {
             continue;
         }
         if i > 0 && x > 0 {
-            x += g.text(s, x, 0, " · ", gtext());
+            x += g.text(s, x, 0, " · ", cx.gtext());
         }
         x += g.text(s, x, 0, p, Style::PLAIN);
     }
@@ -1403,7 +1406,7 @@ mod tests {
             s.resize(w, h);
             s.clear();
             s.clipped = 0;
-            draw(&mut f, &mut s, "", None);
+            draw(&mut f, &Ctx::DEFAULT, &mut s, "", None);
             assert_eq!(s.clipped, 0, "fleet clipped at {w}x{h}");
         }
     }
@@ -1510,7 +1513,7 @@ mod tests {
         for (w, ht) in [(120, 40), (50, 20), (23, 9)] {
             s.resize(w, ht);
             s.clear();
-            draw(&mut f, &mut s, "", None);
+            draw(&mut f, &Ctx::DEFAULT, &mut s, "", None);
         }
     }
 
@@ -1544,7 +1547,7 @@ mod tests {
         // the `since` of the jobs request the fleet sends now
         fn ask(f: &mut Fleet, srv: &mut crate::sys::LocalStream) -> i64 {
             f.hosts[0].jobs.req_ns = 0;
-            f.set_sub(Sub::Jobs);
+            f.set_sub(Sub::Jobs, &crate::tui::btheme::Opts::DEFAULT, 0);
             let mut fr = [0u8; 13];
             srv.read_exact(&mut fr).unwrap();
             assert_eq!(fr[4], proto::req::JOBS);
@@ -1574,7 +1577,7 @@ mod tests {
         assert!(h.jobs_feed.have());
         assert_eq!(ask(&mut f, &mut srv), end - 120, "then only what ended since the newest end held");
         f.sub_dirty = true;
-        f.rebuild_sub();
+        f.rebuild_sub(&crate::tui::btheme::Opts::DEFAULT, 0);
         assert!(f.jobs.feed.have());
         assert_eq!(f.jobs.feed.since(now), end - 120);
     }
@@ -1707,7 +1710,7 @@ mod tests {
                     s.clear();
                     s.clipped = 0;
                     let mut hits = Hits::default();
-                    draw(&mut f, &mut s, "", Some(&mut hits));
+                    draw(&mut f, &Ctx::DEFAULT, &mut s, "", Some(&mut hits));
                     assert_eq!(s.clipped, 0);
                     let g = f.grid;
                     let foot = screen_line(&s, s.h - 1);
@@ -1746,7 +1749,7 @@ mod tests {
         let mut s = Screen::default();
         s.resize(200, 60);
         s.clear();
-        draw(&mut f, &mut s, "", None);
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None);
         assert!(screen_line(&s, s.h - 1).contains("+4 not shown"));
     }
 }
