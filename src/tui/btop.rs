@@ -471,7 +471,6 @@ fn draw_ticker(st: &State, s: &mut Screen) {
     if y < s.h && !st.status.is_empty() {
         g.text(s, 0, y, &st.status, warn_st());
     }
-    paint_theme(s);
 }
 
 // ---------------------------------------------------------------- colours
@@ -555,7 +554,8 @@ fn pwr_box_ink() -> Ink {
 }
 
 /// Fill default colours with the theme's: main_fg for text, main_bg for the
-/// background when theme_background is on.
+/// background when theme_background is on. `State::draw` does this once
+/// per frame, after every overlay; the views themselves do not.
 pub(crate) fn paint_theme(s: &mut Screen) {
     paint_theme_cells(&mut s.back);
 }
@@ -928,7 +928,6 @@ pub(crate) fn draw(st: &mut State, s: &mut Screen) {
     st.vscroll = 0;
     draw_boxes(st, s, p);
     st.footer(s, p.footer_y, s.w);
-    paint_theme(s);
 }
 
 fn draw_boxes(st: &mut State, s: &mut Screen, p: Plan) {
@@ -1015,7 +1014,6 @@ fn draw_paged(st: &mut State, s: &mut Screen, tp: Plan, avail: usize) {
     st.hits.dy = st.vscroll;
     st.hits.clip_h = avail;
     draw_boxes(st, &mut v, tp);
-    paint_theme(&mut v);
     st.hits.dy = 0;
     st.hits.clip_h = usize::MAX;
     s.clipped += v.clipped;
@@ -1023,9 +1021,6 @@ fn draw_paged(st: &mut State, s: &mut Screen, tp: Plan, avail: usize) {
     s.back[..avail * w].copy_from_slice(&v.back[from..from + avail * w]);
     st.vscr = v;
     st.footer(s, avail, w);
-    if avail < s.h {
-        paint_theme_cells(&mut s.back[avail * w..]);
-    }
 }
 
 /// Box frames with the message in each body until the host's data arrives.
@@ -1039,7 +1034,7 @@ fn draw_loading(st: &mut State, s: &mut Screen, msg: &str) {
         if s.h > 1 {
             s.text(0, 1, msg, PLAIN, s.w);
         }
-        return paint_theme(s);
+        return;
     }
     let th = t();
     let boxes = [
@@ -1064,7 +1059,6 @@ fn draw_loading(st: &mut State, s: &mut Screen, msg: &str) {
     }
     tag(s, p.cpu, 9, 0, th.cpu_box, &[(&st.host_name(), title_st())], false);
     st.footer(s, p.footer_y, s.w);
-    paint_theme(s);
 }
 
 /// "LBL ■■■■■■ 31% ⣀⣤⣶ right": meter, % and an optional history (top = `top`).

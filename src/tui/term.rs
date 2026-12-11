@@ -221,23 +221,64 @@ impl Screen {
         self.back.fill(Cell::default());
     }
 
+    /// Draw one character into one cell. Control characters (C0, DEL, C1)
+    /// become '?': names come from processes and remote daemons, and an
+    /// escape sequence among them would move the cursor or retitle the
+    /// terminal. A wide glyph here takes one cell; `text` gives it two.
+    #[inline]
     pub fn put(&mut self, x: usize, y: usize, ch: char, st: Style) {
+        self.set(x, y, clean_char(ch), st);
+    }
+
+    #[inline]
+    fn set(&mut self, x: usize, y: usize, ch: char, st: Style) {
         if x >= self.w || y >= self.h {
             self.clipped += 1;
             return;
         }
-        self.back[y * self.w + x] = Cell { ch, st };
+        let i = y * self.w + x;
+        // overwriting half of a wide glyph: blank its other half
+        if self.back[i].ch == WIDE_TAIL {
+            if x > 0 {
+                self.back[i - 1].ch = ' ';
+            }
+        } else if x + 1 < self.w && self.back[i + 1].ch == WIDE_TAIL {
+            self.back[i + 1].ch = ' ';
+        }
+        self.back[i] = Cell { ch, st };
     }
 
     /// Write text at (x, y), clipped at `maxw` cells; returns cells used.
+    /// Wide glyphs (CJK, emoji) take two cells, or '…' when only one is
+    /// left; zero-width ones (combining marks, joiners) are dropped.
     pub fn text(&mut self, x: usize, y: usize, s: &str, st: Style, maxw: usize) -> usize {
         let mut n = 0;
         for ch in s.chars() {
             if n >= maxw {
                 break;
             }
-            self.put(x + n, y, ch, st);
-            n += 1;
+            if (ch as u32) < 0x7f {
+                self.put(x + n, y, ch, st);
+                n += 1;
+                continue;
+            }
+            match char_width(ch) {
+                0 => {}
+                1 => {
+                    self.put(x + n, y, ch, st);
+                    n += 1;
+                }
+                _ => {
+                    if n + 2 > maxw || x + n + 2 > self.w {
+                        self.put(x + n, y, '…', st);
+                        n += 1;
+                        break;
+                    }
+                    self.set(x + n, y, ch, st);
+                    self.set(x + n + 1, y, WIDE_TAIL, st);
+                    n += 2;
+                }
+            }
         }
         n
     }
@@ -386,6 +427,10 @@ impl Screen {
                 if !full && b == front_row[x] {
                     continue;
                 }
+                if b.ch == WIDE_TAIL {
+                    // drawn by the wide glyph to its left
+                    continue;
+                }
                 if cy != y || cx != x {
                     o.extend_from_slice(b"\x1b[");
                     Self::push_usize(&mut o, y + 1);
@@ -416,19 +461,115 @@ impl Screen {
                 cy = y;
             }
         }
-        let n = if o.is_empty() {
-            0
+        let (n, ok) = if o.is_empty() {
+            (0, true)
         } else {
             o.extend_from_slice(b"\x1b[0m");
-            let _ = w.write_all(&o);
-            let _ = w.flush();
+            let ok = w.write_all(&o).is_ok() && w.flush().is_ok();
             self.front.copy_from_slice(&self.back);
-            o.len()
+            (o.len(), ok)
         };
-        self.full = false;
+        // after a failed write what the terminal shows is unknown: the next
+        // flush repaints everything rather than diff against it
+        self.full = !ok;
         self.out = o;
         n
     }
+}
+
+/// The right half of a wide glyph drawn in the cell to its left: never
+/// written to the terminal. A control character, so no content can carry it.
+pub const WIDE_TAIL: char = '\0';
+
+/// A character safe to send to the terminal: C0 controls, DEL and C1
+/// controls (which some terminals treat as ESC-sequences) become '?'.
+#[inline]
+pub fn clean_char(c: char) -> char {
+    let u = c as u32;
+    if (0x20..0x7f).contains(&u) || u > 0x9f { c } else { '?' }
+}
+
+/// Terminal cells a character takes: 0 for combining marks, joiners and
+/// variation selectors, 2 for East Asian wide and full-width characters
+/// and emoji, else 1. A small table of the common blocks, not all of
+/// Unicode's East Asian Width data.
+#[inline]
+pub fn char_width(c: char) -> usize {
+    let u = c as u32;
+    if u < 0x300 {
+        return 1;
+    }
+    match u {
+        0x300..=0x36f | 0x200b..=0x200f | 0x20d0..=0x20ff | 0xfe00..=0xfe0f | 0xfe20..=0xfe2f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0xe0100..=0xe01ef => 0,
+        0x1100..=0x115f
+        | 0x231a..=0x231b
+        | 0x2329..=0x232a
+        | 0x23e9..=0x23ec
+        | 0x23f0
+        | 0x23f3
+        | 0x25fd..=0x25fe
+        | 0x2614..=0x2615
+        | 0x2648..=0x2653
+        | 0x267f
+        | 0x2693
+        | 0x26a1
+        | 0x26aa..=0x26ab
+        | 0x26bd..=0x26be
+        | 0x26c4..=0x26c5
+        | 0x26ce
+        | 0x26d4
+        | 0x26ea
+        | 0x26f2..=0x26f3
+        | 0x26f5
+        | 0x26fa
+        | 0x26fd
+        | 0x2705
+        | 0x270a..=0x270b
+        | 0x2728
+        | 0x274c
+        | 0x274e
+        | 0x2753..=0x2755
+        | 0x2757
+        | 0x2795..=0x2797
+        | 0x27b0
+        | 0x27bf
+        | 0x2b1b..=0x2b1c
+        | 0x2b50
+        | 0x2b55
+        | 0x2e80..=0x303e
+        | 0x3041..=0x33ff
+        | 0x3400..=0x4dbf
+        | 0x4e00..=0x9fff
+        | 0xa000..=0xa4cf
+        | 0xa960..=0xa97f
+        | 0xac00..=0xd7a3
+        | 0xf900..=0xfaff
+        | 0xfe10..=0xfe19
+        | 0xfe30..=0xfe6f
+        | 0xff00..=0xff60
+        | 0xffe0..=0xffe6
+        | 0x16fe0..=0x16fe4
+        | 0x17000..=0x18cff
+        | 0x1b000..=0x1b2ff
+        | 0x1f004
+        | 0x1f0cf
+        | 0x1f18e
+        | 0x1f191..=0x1f19a
+        | 0x1f200..=0x1f251
+        | 0x1f300..=0x1f64f
+        | 0x1f680..=0x1f6ff
+        | 0x1f7e0..=0x1f7eb
+        | 0x1f90c..=0x1f9ff
+        | 0x1fa70..=0x1faff
+        | 0x20000..=0x3fffd => 2,
+        _ => 1,
+    }
+}
+
+/// Cells a string takes when drawn with `Screen::text`.
+#[inline]
+pub fn str_width(s: &str) -> usize {
+    if s.is_ascii() { s.len() } else { s.chars().map(char_width).sum() }
 }
 
 /// Painted blanks as no-break spaces (see `flush`).
@@ -448,8 +589,11 @@ fn narrow_everywhere(c: char) -> bool {
 /// limit, releases say which button). Wheel and swipe arrive as buttons 64/65.
 pub const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
 pub const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
-const SCREEN_ON: &str = "\x1b[?1049h\x1b[?25l";
-const SCREEN_OFF: &str = "\x1b[0m\x1b[?25h\x1b[?1049l";
+/// Alternate screen, cursor hidden, autowrap off: a glyph in the last
+/// column (a wide one, or one the terminal draws wider than we think)
+/// must not wrap and scroll the whole screen.
+const SCREEN_ON: &str = "\x1b[?1049h\x1b[?25l\x1b[?7l";
+const SCREEN_OFF: &str = "\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l";
 /// Colour-scheme reports on (mode 2031: the terminal says when it turns
 /// light or dark) and queries for the scheme now (DSR 996) and the
 /// background colour (OSC 11), so `preset = "auto"` can follow the terminal.
@@ -879,6 +1023,96 @@ mod tests {
         let t = String::from_utf8(out).unwrap();
         // after ▼ the cursor is placed for b; braille and box drawing run on
         assert!(t.contains("a▼\x1b[1;3Hb⣿─c"), "{t:?}");
+    }
+
+    fn flushed(s: &mut Screen) -> String {
+        let mut out = Vec::new();
+        s.flush(&mut out);
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn control_characters_in_names_never_reach_the_terminal() {
+        let mut s = Screen::default();
+        s.resize(40, 2);
+        s.clear();
+        // a process or job name from a remote daemon
+        let name = "x\x1b]0;pwned\x07\x1b[2J\u{9b}31m\u{7f}\ty";
+        s.text(0, 0, name, Style::PLAIN, 40);
+        s.put(0, 1, '\x1b', Style::PLAIN);
+        s.repeat(1, 1, '\u{85}', 2, Style::PLAIN);
+        let t = flushed(&mut s);
+        let row: String = s.back[..40].iter().map(|c| c.ch).collect();
+        assert_eq!(row.trim_end(), "x?]0;pwned??[2J?31m??y");
+        assert!(s.back[40..43].iter().all(|c| c.ch == '?'));
+        // only our own sequences: every ESC starts a CSI we wrote
+        assert!(!t.contains('\x07') && !t.contains('\u{9b}') && !t.contains('\u{85}') && !t.contains('\x7f') && !t.contains('\t'), "{t:?}");
+        // the ESCs are ours: clear, two cursor moves and three SGR resets
+        assert_eq!(t.matches('\x1b').count(), 6, "{t:?}");
+    }
+
+    #[test]
+    fn wide_characters_take_two_cells() {
+        assert_eq!(str_width("ab"), 2);
+        assert_eq!(str_width("名前"), 4);
+        assert_eq!(str_width("😀x"), 3);
+        assert_eq!(str_width("e\u{301}"), 1);
+        assert_eq!(str_width("▲■↯€…"), 5);
+        let mut s = Screen::default();
+        s.resize(8, 2);
+        s.clear();
+        assert_eq!(s.text(0, 0, "a名😀b", Style::PLAIN, 8), 6);
+        let row: Vec<char> = s.back[..8].iter().map(|c| c.ch).collect();
+        assert_eq!(row, ['a', '名', WIDE_TAIL, '😀', WIDE_TAIL, 'b', ' ', ' ']);
+        // the tails are never sent; the cell after a wide glyph is placed
+        let t = flushed(&mut s);
+        assert!(!t.contains('\0'), "{t:?}");
+        assert!(t.contains("a名\x1b[1;4H😀\x1b[1;6Hb"), "{t:?}");
+        // no room for both halves: '…' instead, at maxw and at the edge
+        assert_eq!(s.text(0, 1, "ab名", Style::PLAIN, 3), 3);
+        assert_eq!(s.back[8 + 2].ch, '…');
+        assert_eq!(s.text(6, 1, "x名", Style::PLAIN, 9), 2);
+        assert_eq!(s.back[8 + 7].ch, '…');
+        assert_eq!(s.clipped, 0);
+        // a narrow glyph over either half blanks the other half
+        s.put(2, 0, 'z', Style::PLAIN);
+        s.put(3, 0, 'y', Style::PLAIN);
+        let row: Vec<char> = s.back[..8].iter().map(|c| c.ch).collect();
+        assert_eq!(row, ['a', ' ', 'z', 'y', ' ', 'b', ' ', ' ']);
+        let t = flushed(&mut s);
+        assert!(t.contains("\x1b[1;2H\x1b[0m zy "), "{t:?}");
+        assert!(!t.contains('\0'));
+    }
+
+    #[test]
+    fn a_failed_write_repaints_everything_next_time() {
+        struct Fail;
+        impl Write for Fail {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("gone"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut s = Screen::default();
+        s.resize(10, 2);
+        s.clear();
+        flushed(&mut s);
+        s.text(0, 0, "hello", Style::PLAIN, 10);
+        assert!(s.flush(&mut Fail) > 0);
+        // the same frame again: not "unchanged" but a full repaint
+        let t = flushed(&mut s);
+        assert!(t.starts_with("\x1b[0m\x1b[2J") && t.contains("hello"), "{t:?}");
+        assert_eq!(flushed(&mut s), "");
+    }
+
+    #[test]
+    fn autowrap_is_off_on_the_alternate_screen() {
+        assert!(SCREEN_ON.contains("\x1b[?7l") && SCREEN_OFF.contains("\x1b[?7h"));
+        // the fixed buffers in enter_tty and leave hold every sequence
+        assert!(SCREEN_ON.len() + MOUSE_ON.len() + APPEAR_ON.len() <= 96);
+        assert!(MOUSE_OFF.len() + APPEAR_OFF.len() + SCREEN_OFF.len() <= 64);
     }
 
     #[test]
