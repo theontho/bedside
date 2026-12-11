@@ -20,12 +20,13 @@ Its only dependency is `libc`. It has three parts:
 
 It also tracks [agent-coord](https://github.com/theontho/skill-dump) jobs
 and compares what each job reserved with what it used. On Linux it reads
-each job's cgroup: CPU, memory, IO, pressure, GPU memory and utilization,
-and apportioned energy. On macOS, which has no cgroups, it walks each
-lease's process tree: CPU, memory (phys_footprint), disk IO and measured
-energy; pressure and per-process GPU are not available there ("n/a"), and
-the disk IO and energy of children that exit between 2 s samples are
-undercounted (details in [docs/FORMAT.md](docs/FORMAT.md#job-files-jobs)).
+each job's cgroup: CPU, memory, IO, pressure, GPU memory and utilization
+(NVIDIA through NVML; AMD, Intel and other DRM drivers through the
+processes' DRM fdinfo), and apportioned energy. On macOS, which has no
+cgroups, it walks each lease's process tree: CPU, memory (phys_footprint),
+disk IO, measured energy and Apple GPU busy time; pressure and VRAM are not
+available there ("n/a"), and the disk IO and energy of
+children that exit between 2 s samples are undercounted (details in [docs/FORMAT.md](docs/FORMAT.md#job-files-jobs)).
 agent-coord is optional: without it (no `state.json` in `agent_coord_dir`)
 everything else works, the jobs view says "agent-coord not found on this
 host" and `bedside jobs` lists nothing. `jobs = false` in the config turns job
