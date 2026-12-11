@@ -596,6 +596,9 @@ fn pi(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
 
 /// GitHub Copilot CLI: `~/.copilot/session-state/<session>/events.jsonl`.
 /// Copilot bills in premium requests, not dollars: no cost.
+/// GitHub's price of one Copilot AI credit.
+pub const COPILOT_USD_PER_CREDIT: f64 = 0.01;
+
 fn copilot(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
     if !has(line, b"\"session.usage_record\"") && !has(line, b"\"session.start\"") && !has(line, b"\"session.model_change\"") {
         return;
@@ -626,7 +629,8 @@ fn copilot(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
                 cache_r: cr,
                 cache_w: cw,
                 reason: num(u, &["reasoningTokens"]),
-                cost: None,
+                // what the call cost in AI credits, in billionths
+                cost: at(u, &["copilotUsage", "totalNanoAiu"]).and_then(Value::as_f64).map(|n| n / 1e9 * COPILOT_USD_PER_CREDIT),
             };
             let ts = time_of(v.get("timestamp")).unwrap_or(0);
             let model = text(u, &["model"]).to_string();
@@ -960,8 +964,12 @@ mod tests {
         );
         assert_eq!(f.events.len(), 2, "sequence dedupes");
         assert_eq!((f.events[0].usage.inp, f.events[0].usage.cache_r, f.events[0].usage.cache_w), (100, 600, 300));
-        assert_eq!(f.events[0].usage.cost, None);
+        assert_eq!(f.events[0].usage.cost, None, "no credits recorded: cost unknown");
         assert_eq!(ctx.cwd, "/home/u/c");
+        // copilotUsage.totalNanoAiu: billionths of an AI credit, $0.01 each
+        let priced = rec(3).replace(r#""cost":1.0"#, r#""copilotUsage":{"totalNanoAiu":3854320000},"cost":1.0"#);
+        let (_, f) = run(Kind::Copilot, &[&priced]);
+        assert!((f.events[0].usage.cost.unwrap() - 0.0385432).abs() < 1e-12);
 
         let step = |i: u32| format!(r#"{{"step_index":{i},"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-08T10:00:00Z","model":"g-1","input_tokens":50,"cache_read_tokens":70,"output_tokens":9,"tool_calls":[]}}"#);
         let (_, f) = run(Kind::Agy, &[&step(1), r#"{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","input_tokens":5}"#, &step(3), &step(3), &step(2)]);

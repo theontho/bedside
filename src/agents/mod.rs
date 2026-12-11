@@ -178,7 +178,7 @@ impl DayRow {
     }
 }
 
-type DayKey = (String, Kind, String, String);
+pub type DayKey = (String, Kind, String, String);
 
 #[derive(Default)]
 struct DirEnt {
