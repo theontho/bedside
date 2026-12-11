@@ -428,7 +428,7 @@ mod tests {
         for tier in ["raw", "1m", "15m"] {
             assert!(!store::list_chunks(&data.0.join(tier)).is_empty(), "a {tier} chunk");
         }
-        let a = |v: &[&str]| Args { list: v.iter().map(|s| s.to_string()).collect() };
+        let a = |v: &[&str]| crate::parse_args(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
         let (from, to) = (data.0.to_str().unwrap(), out.0.to_str().unwrap());
         fuzz_chunks(&a(&["fuzz-chunks", "--from", from, "--out", to, "-n", "150", "--seed", "67"])).unwrap();
         // without --out: decode only
