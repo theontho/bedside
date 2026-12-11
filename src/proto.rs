@@ -679,7 +679,10 @@ impl Conn {
         Ok(self.poll_frame_ref()?.map(|(ty, p)| (ty, p.to_vec())))
     }
 
-    /// Read more bytes (wait up to timeout_ms). Ok(false) at EOF.
+    /// Read more bytes (wait up to timeout_ms). Ok(false) at EOF; Corrupt
+    /// when the next frame claims a length over `MAX_FRAME` (the callers'
+    /// drain loops stop at the first frame they cannot take, so without this
+    /// a peer could make the buffer grow for as long as it keeps sending).
     pub fn fill(&mut self, timeout_ms: i32) -> Result<bool, ConnError> {
         if self.start > 0 {
             if self.start == self.inbuf.len() {
@@ -689,6 +692,7 @@ impl Conn {
             }
             self.start = 0;
         }
+        frame_size(&self.inbuf, MAX_FRAME as usize)?;
         if !wait_readable(self.fd(), timeout_ms)? {
             return Err(ConnError::Timeout);
         }
@@ -696,6 +700,7 @@ impl Conn {
             Ok(0) => Ok(false),
             Ok(k) => {
                 self.inbuf.extend_from_slice(&self.read_buf[..k]);
+                frame_size(&self.inbuf, MAX_FRAME as usize)?;
                 Ok(true)
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted || e.kind() == io::ErrorKind::WouldBlock => Ok(true),
@@ -877,6 +882,49 @@ mod tests {
         assert!(matches!(frame_size(&[3, 0, 0, 0, 1, 2, 3, 4], 9), Ok(Some(7))));
         assert!(matches!(frame_size(&[0, 0, 0, 0], 9), Err(ConnError::Corrupt)));
         assert!(matches!(frame_size(&[10, 0, 0, 0], 9), Err(ConnError::Corrupt)));
+    }
+
+    /// Regression: a peer that announced a frame over `MAX_FRAME` and kept
+    /// sending made the TUI and fleet buffers grow without end (their drain
+    /// loops stop quietly at a frame they cannot take, and `fill` kept
+    /// appending). `fill` now reports Corrupt, which every caller treats as
+    /// a lost connection.
+    #[test]
+    fn fill_refuses_an_oversized_frame_instead_of_buffering_it() {
+        let (a, b) = LocalStream::pair().unwrap();
+        let mut cn = Conn::new(Stream::Local(b));
+        let mut peer = Stream::Local(a);
+        // good frames first, then a length past the limit and junk after it
+        let mut data = Vec::new();
+        simple(&mut data, resp::INFO);
+        simple(&mut data, resp::LIVE);
+        data.extend_from_slice(&(MAX_FRAME + 1).to_le_bytes());
+        data.extend_from_slice(&[0x55; 1000]);
+        peer.write_all(&data).unwrap();
+        // the good frames are delivered ...
+        let mut got = Vec::new();
+        loop {
+            match cn.fill(1000) {
+                Ok(true) => {}
+                Err(ConnError::Corrupt) => break,
+                other => panic!("{other:?}"),
+            }
+            while let Ok(Some((ty, _))) = cn.poll_frame() {
+                got.push(ty);
+            }
+        }
+        assert_eq!(got, [resp::INFO, resp::LIVE]);
+        // ... and every later fill refuses, without buffering what follows
+        peer.write_all(&[0x55; 2000]).unwrap();
+        for _ in 0..3 {
+            assert!(matches!(cn.fill(1000), Err(ConnError::Corrupt)));
+        }
+        assert!(cn.inbuf.len() < 4 + 1000 + 2000, "{} bytes buffered", cn.inbuf.len());
+        // a zero length too
+        let (a, b) = LocalStream::pair().unwrap();
+        let mut cn = Conn::new(Stream::Local(b));
+        Stream::Local(a).write_all(&[0, 0, 0, 0, 9]).unwrap();
+        assert!(matches!(cn.fill(1000), Err(ConnError::Corrupt)));
     }
 
     #[test]
