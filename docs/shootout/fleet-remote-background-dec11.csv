@@ -1,0 +1,6 @@
+host,window,seconds,load1_mean,load1_min,load1_max,procs_mean,procs_min,procs_max,busiest_other (mean % of a core over the window)
+nas,no-client,300,15.63,13.22,18.76,432,421,441,python3.13 170%; node 19%; pi 19%; chrome-headless-shell 12%; tailscaled 2%; find 2%; [btrfs-transaction] 0%; python3 0%
+nas,fleet-from-gpu-box,300,10.67,7.75,13.54,432,420,453,python3.13 117%; python 33%; node 15%; pi 14%; chrome-headless-shell 4%; python3 3%; tailscaled 2%; find 1%
+nas,fleet-from-mac,300,6.95,5.30,7.74,428,417,444,python3.13 56%; pi 27%; python 24%; node 16%; pixi 12%; VerifyBamID 3%; [chrome-headless] 3%; bedside 2%
+mac,no-client,300,13.12,5.88,24.84,1106,1102,1113,WindowServer 20%; ArqAgent 14%; runningboardd 8%; Rex 6%; claude 6%; Shortcuts 5%; io.tailscale.ipn.macsys.network-extension 4%; syspolicyd 3%
+mac,fleet-from-gpu-box,300,9.54,5.52,16.32,1109,1104,1116,WindowServer 19%; OrbStack 19%; ArqAgent 16%; Python 10%; runningboardd 7%; CodexBar 7%; rustc 6%; Rex 6%

@@ -338,6 +338,8 @@ svg.bars .na { font-size: 11px; fill: var(--text-3); font-style: italic; }
 .sortbtn { display: inline-flex; align-items: center; justify-content: center; width: 1.7rem; height: 1.7rem; padding: 0; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text-2); cursor: pointer; flex: none; }
 .sortbtn:hover { color: var(--text); background: var(--bg-2); }
 .sortbtn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.segswitch { display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.82rem; color: var(--text-2); margin: 0 0 0.4rem; cursor: pointer; }
+.segswitch input { accent-color: var(--accent); margin: 0; }
 .legend { display: flex; flex-wrap: wrap; gap: 0.3rem 1.1rem; font-size: 0.82rem; color: var(--text-2); margin: 0.25rem 0 0.5rem; padding: 0; list-style: none; }
 .legend li { display: inline-flex; align-items: center; gap: 0.35rem; }
 .legend .tick { width: 2px; height: 0.9rem; background: var(--text); display: inline-block; }
