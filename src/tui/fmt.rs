@@ -89,9 +89,14 @@ pub(crate) fn pct_color(p: Option<f64>) -> Style {
     }
 }
 
-/// Compact size: binary (1024) by default, or SI (1000) when `base_10_sizes`.
-pub(crate) fn human(mut n: f64, suffix: &str) -> SBuf<24> {
-    let dec = btheme::opts().base_10_sizes;
+/// Compact size in binary units (1024), as outside the TUI. The TUI follows
+/// `base_10_sizes` (`Ctx::human`).
+pub(crate) fn human(n: f64, suffix: &str) -> SBuf<24> {
+    human_in(false, n, suffix)
+}
+
+/// Compact size: binary (1024), or SI (1000) when `dec`.
+pub(crate) fn human_in(dec: bool, mut n: f64, suffix: &str) -> SBuf<24> {
     let base = if dec { 1000.0 } else { 1024.0 };
     let units = if dec { ["B", "k", "M", "G", "T"] } else { ["B", "K", "M", "G", "T"] };
     for (i, u) in units.iter().enumerate() {
@@ -108,8 +113,8 @@ pub(crate) fn human(mut n: f64, suffix: &str) -> SBuf<24> {
 }
 
 /// Format a temperature in °C according to `[btop] temp_scale`.
-pub(crate) fn fmt_temp(c: f64) -> SBuf<16> {
-    match btheme::opts().temp_scale {
+pub(crate) fn fmt_temp(c: f64, scale: btheme::TempScale) -> SBuf<16> {
+    match scale {
         btheme::TempScale::Celsius => sf!(16, "{:.0}°C", c),
         btheme::TempScale::Fahrenheit => sf!(16, "{:.0}°F", c * 9.0 / 5.0 + 32.0),
         btheme::TempScale::Kelvin => sf!(16, "{:.0}K", c + 273.15),

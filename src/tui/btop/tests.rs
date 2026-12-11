@@ -108,6 +108,7 @@ fn plan_boxes_tile_the_screen_at_every_size() {
 
 #[test]
 fn formatting() {
+    let (rate_str, nice_rate) = (|v| rate_str(v, false), |v| nice_rate(v, false));
     assert_eq!(&*rate_str(1.21 * 1048576.0), "1.21 MiB/s");
     assert_eq!(&*rate_str(512.0), "512 B/s");
     assert_eq!(&*mbps(1.25e6), "10.0 Mbps");
@@ -583,11 +584,11 @@ fn gpu_box_is_off_by_default_and_key_8_shows_it() {
     assert!(text.contains("core ") && text.contains("fan "), "{text}");
     // details that do not fit the width are dropped from the right
     let rows = gpu_rows(&st);
-    let parts: Vec<String> = gpu_info_parts(&st, &rows[0]).iter().map(|(p, _)| p.to_string()).collect();
+    let parts: Vec<String> = gpu_info_parts(&st, &Ctx::DEFAULT, &rows[0]).iter().map(|(p, _)| p.to_string()).collect();
     for want in ["enc ", "dec ", "of 350W", "P"] {
         assert!(parts.iter().any(|p| p.starts_with(want) || p.contains(want)), "{want} in {parts:?}");
     }
-    assert!(gpu_info_parts(&st, &rows[1]).is_empty(), "V3D has utilization only");
+    assert!(gpu_info_parts(&st, &Ctx::DEFAULT, &rows[1]).is_empty(), "V3D has utilization only");
     // the GPU rows left the CPU box
     assert!(!screen_has(&s, "gpu-totals"));
     // and 8 again hides it
@@ -640,7 +641,7 @@ fn process_box_below_35_columns_the_header_lines_up_with_the_rows() {
     for w in [22, 28, 30, 34, 36, 40, 60] {
         s.resize(w, 12);
         s.clear();
-        super::super::panels::proc_box(&mut st, &mut s, Rect { x: 0, y: 0, w, h: 12 });
+        super::super::panels::proc_box(&mut st, &Ctx::DEFAULT, &mut s, Rect { x: 0, y: 0, w, h: 12 });
         let row = |y: usize| -> String { s.back[y * s.w..(y + 1) * s.w].iter().map(|c| if c.ch.is_ascii() { c.ch } else { '?' }).collect() };
         let (head, first) = (row(1), row(2));
         // fake_panels' first row: cpu 99.5, name sshd-session
@@ -686,27 +687,28 @@ fn stacked_braille_graph_colours_cells_by_the_segment_with_most_dots() {
     let b = [40.0f32; 8];
     let c = [50.0f32; 8];
     let inks = [Ink::rgb(1, 0, 0), Ink::rgb(2, 0, 0), Ink::rgb(3, 0, 0)];
-    let g = Reg { r: Rect { x: 0, y: 0, w: 4, h: 2 } };
+    let r = Rect { x: 0, y: 0, w: 4, h: 2 };
+    let g = Ctx::DEFAULT.reg(r);
     stacked_graph(&mut s, g, &[&BSrc::Zoom(&a), &BSrc::Zoom(&b), &BSrc::Zoom(&c)], &inks, 100.0);
     assert_eq!(s.clipped, 0);
     assert_eq!(s.back[4].st.fg, inks[1]);
     assert_eq!(s.back[0].st.fg, inks[2]);
     assert_eq!(s.back[0].ch, graph::cell(4, 4, graph::Dir::Up));
 
-    let saved = btheme::opts();
-    btheme::set_opts(btheme::Opts { graph_symbol: graph::Symbol::Block, ..saved });
+    let o = btheme::Opts { graph_symbol: graph::Symbol::Block, ..btheme::Opts::DEFAULT };
+    let cx = Ctx { o: &o, ..Ctx::DEFAULT };
     s.clear();
-    stacked_graph(&mut s, g, &[&BSrc::Zoom(&a), &BSrc::Zoom(&b), &BSrc::Zoom(&c)], &inks, 100.0);
+    stacked_graph(&mut s, cx.reg(r), &[&BSrc::Zoom(&a), &BSrc::Zoom(&b), &BSrc::Zoom(&c)], &inks, 100.0);
     assert_eq!(s.back[0].ch, '█');
     assert_eq!(s.back[0].st.fg, inks[2]);
     assert_eq!(s.back[4].st.fg, inks[1]);
 
-    btheme::set_opts(btheme::Opts { graph_symbol: graph::Symbol::Tty, ..saved });
+    let o = btheme::Opts { graph_symbol: graph::Symbol::Tty, ..btheme::Opts::DEFAULT };
+    let cx = Ctx { o: &o, ..Ctx::DEFAULT };
     s.clear();
-    stacked_graph(&mut s, g, &[&BSrc::Zoom(&a), &BSrc::Zoom(&b), &BSrc::Zoom(&c)], &inks, 100.0);
+    stacked_graph(&mut s, cx.reg(r), &[&BSrc::Zoom(&a), &BSrc::Zoom(&b), &BSrc::Zoom(&c)], &inks, 100.0);
     assert_eq!(s.back[0].ch, '#');
     assert!(s.back.iter().all(|c| c.ch.is_ascii()));
-    btheme::set_opts(saved);
 }
 
 pub(crate) fn screen_has(s: &Screen, needle: &str) -> bool {
@@ -851,14 +853,13 @@ fn privacy_2_shows_the_tailnet_traffic_as_vpn() {
     for sty in [ViewStyle::Btop, ViewStyle::Classic] {
         st.style = sty;
         for lvl in 0..3 {
-            super::super::set_privacy(lvl);
+            st.privacy = lvl;
             s.clear();
             st.draw(&mut s);
             assert_eq!(screen_has(&s, "tailscale"), lvl < 2, "{sty:?} {lvl}");
             assert_eq!(screen_has(&s, "vpn ▼"), lvl >= 2, "{sty:?} {lvl}");
         }
     }
-    super::super::set_privacy(0);
 }
 
 #[test]
@@ -871,7 +872,7 @@ fn privacy_modes_hide_names_then_hardware() {
         for (w, h) in [(200, 55), (120, 40), (60, 40), (160, 12)] {
             s.resize(w, h);
             for lvl in 0..3 {
-                super::super::set_privacy(lvl);
+                st.privacy = lvl;
                 s.clear();
                 st.draw(&mut s);
                 // the names are there to hide in the first place
@@ -889,7 +890,6 @@ fn privacy_modes_hide_names_then_hardware() {
             }
         }
     }
-    super::super::set_privacy(0);
 }
 
 #[test]
@@ -902,7 +902,6 @@ fn dir_and_mode_helpers() {
 
 #[test]
 fn help_overlay_options_presets_disk_io_net_iface_temp_scale_and_base10() {
-    let saved = btheme::opts();
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
     let mut s = Screen::default();
@@ -930,13 +929,14 @@ fn help_overlay_options_presets_disk_io_net_iface_temp_scale_and_base10() {
 
     // 2. Toggle Graph symbol -> block, Temp scale -> fahrenheit, Base-10 -> on
     assert!(st.on_keys(b" ")); // opt 0: graph_symbol -> block
-    assert_eq!(btheme::opts().graph_symbol, graph::Symbol::Block);
+    assert_eq!(st.look.opts().graph_symbol, graph::Symbol::Block);
     assert!(st.on_keys(b"jj ")); // opt 2: temp_scale -> fahrenheit
-    assert_eq!(btheme::opts().temp_scale, btheme::TempScale::Fahrenheit);
+    assert_eq!(st.look.opts().temp_scale, btheme::TempScale::Fahrenheit);
     assert!(st.on_keys(b"j ")); // opt 3: base_10_sizes -> on
-    assert!(btheme::opts().base_10_sizes);
-    assert_eq!(&*super::super::fmt_temp(0.0), "32°F");
-    assert_eq!(&*rate_str(1000.0), "1.00 kB/s");
+    assert!(st.look.opts().base_10_sizes);
+    let o = st.look.opts();
+    assert_eq!(&*super::super::fmt_temp(0.0, o.temp_scale), "32°F");
+    assert_eq!(&*rate_str(1000.0, o.base_10_sizes), "1.00 kB/s");
 
     // 3. Presets inside `?`: preset 1 = CPU+Procs, preset 0 = default
     assert!(st.on_keys(b"1"));
@@ -967,14 +967,10 @@ fn help_overlay_options_presets_disk_io_net_iface_temp_scale_and_base10() {
     assert!(!disks_filter_allows("/ /home", "/var"));
     assert!(!disks_filter_allows("exclude=/boot", "/boot"));
     assert!(disks_filter_allows("exclude=/boot", "root"));
-
-    // Restore thread-local opts so other tests in this thread see defaults
-    btheme::set_opts(saved);
 }
 
 #[test]
 fn mobile_bare_layout_and_keyboard_free_tap_targets() {
-    let saved = btheme::opts();
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
     st.hosts.push(Host { name: "nas".into(), addr: "/nonexistent".into(), token: String::new() });
@@ -1012,23 +1008,21 @@ fn mobile_bare_layout_and_keyboard_free_tap_targets() {
     std::fs::write(&cfg_file, "interval = 2\n").unwrap();
     st.persist_cfg = Some(cfg_file.clone());
     assert!(st.act(Act::HelpOpt(0)));
-    assert_eq!(btheme::opts().graph_symbol, graph::Symbol::Block);
+    assert_eq!(st.look.opts().graph_symbol, graph::Symbol::Block);
     let loaded = crate::config::load(Some(cfg_file.to_str().unwrap())).unwrap();
     assert_eq!(loaded.btop_opts.graph_symbol, graph::Symbol::Block);
     assert_eq!(loaded.interval, 2);
     // Tap THEME -> next built-in palette, applied live and saved by name
-    let saved_theme = btheme::cur();
     assert!(st.hits.has(Act::HelpOpt(12)));
     assert!(st.act(Act::HelpOpt(12)));
-    assert_eq!(btheme::theme_name(), "dark");
-    assert_eq!(t().main_bg, btheme::DARK_THEME.main_bg);
+    assert_eq!(st.look.theme_name(), "dark");
+    assert_eq!(st.look.theme().main_bg, btheme::DARK_THEME.main_bg);
     let loaded = crate::config::load(Some(cfg_file.to_str().unwrap())).unwrap();
     assert_eq!(btheme::resolve_theme(&loaded.theme_entries), btheme::DARK_THEME);
     s.clear();
     s.clipped = 0;
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    btheme::apply_config(btheme::opts(), btheme::text_opts(), &[("preset".to_string(), btheme::preset_of(&saved_theme).unwrap_or("default").to_string())]);
     // Tap FLEET VIEW -> closes menu and opens fleet view
     assert!(st.act(Act::MenuDo(b'f')));
     assert!(!st.show_menu && st.show_fleet);
@@ -1052,5 +1046,4 @@ fn mobile_bare_layout_and_keyboard_free_tap_targets() {
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
     assert!(screen_has(&s, "PANELS") && st.hits.has(Act::HelpPanel(BOX_PROCS)));
-    btheme::set_opts(saved);
 }
