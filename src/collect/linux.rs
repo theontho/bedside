@@ -417,14 +417,18 @@ impl Linux {
                 l.nv_mem.push((None, None));
             }
         }
-        l.rapl = Rapl::new();
+        l.rapl = Rapl::new(sys::mono_ns());
         if l.rapl.mode != Mode::None {
-            l.id.pkg = reg.add("p.pkg", 10);
-            l.id.core = reg.add("p.core", 10);
+            l.add_rapl(reg);
         }
         l.rescan(reg);
         l.last_scan = sys::mono_ns();
         Ok(l)
+    }
+
+    fn add_rapl(&mut self, reg: &mut Registry) {
+        self.id.pkg = reg.add("p.pkg", 10);
+        self.id.core = reg.add("p.core", 10);
     }
 
     fn register_fixed(&mut self, r: &mut Registry) {
@@ -579,6 +583,10 @@ impl Linux {
         self.scan_amd(reg);
         self.scan_v3d(reg);
         self.scan_sensors(reg, hw_changed);
+        // a missing CPU power helper: one stat per candidate, spawn on change
+        if self.rapl.retry(sys::mono_ns()) {
+            self.add_rapl(reg);
+        }
     }
 
     /// Board temperatures and chassis fans become series (t.board, fan.N);
@@ -909,6 +917,8 @@ impl Linux {
                 s.set_f(self.id.core, 10, v);
             }
             self.shared.pkg_w = w[0];
+        } else {
+            self.shared.pkg_w = None;
         }
         self.prof.mark(1, &mut pt);
 

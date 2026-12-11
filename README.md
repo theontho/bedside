@@ -279,6 +279,10 @@ capability lets any user who can run the helper read them.
 
 The daemon looks for the helper next to its own binary, then in
 `/usr/local/bin`. Without the helper, power figures cover the GPUs only.
+While the helper is missing or lacks its capability, the daemon stats those
+files once a minute and starts using the helper within about a minute of
+`setcap` or an install, without a restart. A helper that dies is restarted
+after a minute, waiting twice as long each time it dies again soon after.
 
 ### Raspberry Pi
 
