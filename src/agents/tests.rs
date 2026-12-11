@@ -1085,12 +1085,13 @@ fn an_older_state_file_migrates_on_the_first_save() {
     sys::mkdirp(&dir).unwrap();
     let ctx = r#"{"session":"sess-old","cwd":"/nonexistent/u/proj","branch":"main","model":"claude-haiku-5-5","title":"","sub":false,"seq":0,"first":1,"last":1,"ids":[],"tot":[0,0,0,0,0],"sum":[100,30,1000,0,0],"cost":null}"#;
     let day = local_day(now - 20 * 86400);
+    // the path as a JSON string, as a save writes it (Windows backslashes)
+    let mut path = String::new();
+    json::write_str(&mut path, &old.to_string_lossy());
     let state = format!(
-        "bedside-agents 1\nF\tclaude\t{dev}\t{ino}\t{}\t{}\t\"{day}\"\t0\t\"{}\"\t{ctx}\nS\t\"{}\"\tab\t\nD\t{day}\tclaude\t\"claude-haiku-5-5\"\t\"\"\t100\t30\t1000\t0\t0\t-\t1\t1\t1\n",
+        "bedside-agents 1\nF\tclaude\t{dev}\t{ino}\t{}\t{}\t\"{day}\"\t0\t{path}\t{ctx}\nS\t{path}\tab\t\nD\t{day}\tclaude\t\"claude-haiku-5-5\"\t\"\"\t100\t30\t1000\t0\t0\t-\t1\t1\t1\n",
         text.len(),
         now - 20 * 86400,
-        old.display(),
-        old.display()
     );
     std::fs::write(dir.join(STATE_FILE), state).unwrap();
     let mut tr = Tracker::new(opts(&st));
