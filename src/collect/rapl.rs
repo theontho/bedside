@@ -1,6 +1,11 @@
 //! RAPL energy counters (CPU package and cores): read directly from powercap
 //! when readable, else through the `bedside-rapl` helper (docs/PROTOCOL.md,
 //! "RAPL helper"), which is installed separately with cap_dac_read_search.
+//!
+//! While the helper is missing or lacks its capability, `retry` looks again
+//! about once a minute: one stat of each candidate file, and a new spawn only
+//! when a file changed (installed, replaced, or `setcap` changed its ctime).
+//! A helper that dies is restarted with a doubling backoff.
 use super::parse::{fields, parse_u64};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -29,8 +34,55 @@ pub struct Rapl {
     files: [Option<File>; 2],
     max: [u64; 2],
     helper: Option<Helper>,
+    helper_path: Option<PathBuf>,
     prev: [Option<u64>; 2],
     prev_ns: u64,
+    /// keep looking for the helper (powercap is there but root-only)
+    want_helper: bool,
+    /// helper candidates, and each file's signature at the last failed try
+    paths: Vec<PathBuf>,
+    sigs: Vec<Option<Sig>>,
+    next_check_ns: u64,
+    /// after the helper died: when to restart it, and the next backoff
+    restart_at_ns: Option<u64>,
+    backoff_ns: u64,
+    started_ns: u64,
+}
+
+/// What `setcap`, a reinstall or a chmod changes about a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Sig {
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    size: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+fn sig(p: &Path) -> Option<Sig> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(p).ok()?;
+    Some(Sig { dev: m.dev(), ino: m.ino(), mode: m.mode(), size: m.size(), mtime: (m.mtime(), m.mtime_nsec()), ctime: (m.ctime(), m.ctime_nsec()) })
+}
+
+/// How often to look for a missing helper.
+const RETRY_NS: u64 = 60_000_000_000;
+/// Longest wait before restarting a helper that keeps dying.
+const RESTART_MAX_NS: u64 = 3_600_000_000_000;
+/// A helper that ran this long before dying restarts after RETRY_NS again.
+const STABLE_NS: u64 = 600_000_000_000;
+const NO_HELPER: &str = "RAPL is root-only; install bedside-rapl with cap_dac_read_search (see README)";
+
+fn helper_paths() -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::fs::read_link("/proc/self/exe")
+        && let Some(dir) = exe.parent()
+    {
+        paths.push(dir.join("bedside-rapl"));
+    }
+    paths.push(PathBuf::from("/usr/local/bin/bedside-rapl"));
+    paths
 }
 
 const ZONE_E: [&str; 2] = ["/sys/class/powercap/intel-rapl:0/energy_uj", "/sys/class/powercap/intel-rapl:0:0/energy_uj"];
@@ -106,11 +158,27 @@ impl Helper {
 impl Rapl {
     /// Not probed yet (mode None, no problem note).
     pub fn new_inactive() -> Rapl {
-        Rapl { mode: Mode::None, problem: "", files: [None, None], max: [0, 0], helper: None, prev: [None, None], prev_ns: 0 }
+        Rapl {
+            mode: Mode::None,
+            problem: "",
+            files: [None, None],
+            max: [0, 0],
+            helper: None,
+            helper_path: None,
+            prev: [None, None],
+            prev_ns: 0,
+            want_helper: false,
+            paths: Vec::new(),
+            sigs: Vec::new(),
+            next_check_ns: 0,
+            restart_at_ns: None,
+            backoff_ns: RETRY_NS,
+            started_ns: 0,
+        }
     }
 
     /// Probe powercap, then the helper.
-    pub fn new() -> Rapl {
+    pub fn new(now_ns: u64) -> Rapl {
         let mut r = Rapl::new_inactive();
         if !Path::new(ZONE_E[0]).exists() {
             r.problem = "no RAPL powercap zone";
@@ -129,29 +197,78 @@ impl Rapl {
                 return r;
             }
         }
-        r.spawn_helper();
+        r.use_helpers(helper_paths(), now_ns);
         r
     }
 
-    fn spawn_helper(&mut self) {
-        let mut paths: Vec<PathBuf> = Vec::new();
-        if let Ok(exe) = std::fs::read_link("/proc/self/exe")
-            && let Some(dir) = exe.parent()
-        {
-            paths.push(dir.join("bedside-rapl"));
+    /// Read through the helper found among `paths`, now or by `retry` later.
+    fn use_helpers(&mut self, paths: Vec<PathBuf>, now_ns: u64) {
+        self.want_helper = true;
+        self.sigs = vec![None; paths.len()];
+        self.paths = paths;
+        self.next_check_ns = now_ns + RETRY_NS;
+        if !self.spawn_helper(now_ns) {
+            self.problem = NO_HELPER;
         }
-        paths.push(PathBuf::from("/usr/local/bin/bedside-rapl"));
-        for p in paths {
-            use std::os::unix::fs::PermissionsExt;
+    }
+
+    /// Start the first candidate that answers, noting each file's signature.
+    fn spawn_helper(&mut self, now_ns: u64) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        for i in 0..self.paths.len() {
+            let p = self.paths[i].clone();
+            self.sigs[i] = sig(&p);
             let executable = std::fs::metadata(&p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
-            if !executable {
-                continue;
-            }
-            if self.try_helper(&p) {
-                return;
+            if executable && self.try_helper(&p) {
+                self.started_ns = now_ns;
+                self.problem = "";
+                return true;
             }
         }
-        self.problem = "RAPL is root-only; install bedside-rapl with cap_dac_read_search (see README)";
+        false
+    }
+
+    /// While the helper is wanted but not running, look again at most once
+    /// per RETRY_NS: spawn when a candidate file changed since the last
+    /// failed try, or when a helper that died is due for a restart. True
+    /// when CPU power has just become available.
+    pub fn retry(&mut self, now_ns: u64) -> bool {
+        if !self.want_helper || self.mode != Mode::None || now_ns < self.next_check_ns {
+            return false;
+        }
+        self.next_check_ns = now_ns + RETRY_NS;
+        let restart_due = self.restart_at_ns.is_some_and(|t| now_ns >= t);
+        let changed = self.paths.iter().zip(&self.sigs).any(|(p, s)| sig(p) != *s);
+        if !restart_due && !changed {
+            return false;
+        }
+        if self.spawn_helper(now_ns) {
+            self.restart_at_ns = None;
+            if let Some(p) = &self.helper_path {
+                crate::elog!("CPU power: using {}", p.display());
+            }
+            return true;
+        }
+        if restart_due {
+            self.restart_at_ns = Some(now_ns + self.backoff_ns);
+            self.backoff_ns = (self.backoff_ns * 2).min(RESTART_MAX_NS);
+        }
+        false
+    }
+
+    /// The helper stopped answering: stop it and plan a restart.
+    fn helper_died(&mut self, now_ns: u64) {
+        if let Some(h) = self.helper.take() {
+            h.stop();
+        }
+        self.mode = Mode::None;
+        self.problem = "bedside-rapl helper stopped answering";
+        if now_ns.saturating_sub(self.started_ns) >= STABLE_NS {
+            self.backoff_ns = RETRY_NS;
+        }
+        crate::elog!("CPU power: bedside-rapl stopped answering; restarting it in {} s", self.backoff_ns / 1_000_000_000);
+        self.restart_at_ns = Some(now_ns + self.backoff_ns);
+        self.backoff_ns = (self.backoff_ns * 2).min(RESTART_MAX_NS);
     }
 
     fn try_helper(&mut self, path: &Path) -> bool {
@@ -163,12 +280,13 @@ impl Rapl {
             return false;
         }
         self.helper = Some(h);
+        self.helper_path = Some(path.to_path_buf());
         self.mode = Mode::Helper;
         true
     }
 
     /// Current (pkg, core) energy counters in microjoules.
-    fn read(&mut self) -> [Option<u64>; 2] {
+    fn read(&mut self, now_ns: u64) -> [Option<u64>; 2] {
         let mut out = [None, None];
         match self.mode {
             Mode::None => {}
@@ -179,11 +297,7 @@ impl Rapl {
             }
             Mode::Helper => {
                 let Some(resp) = self.helper.as_mut().and_then(Helper::request) else {
-                    if let Some(h) = self.helper.take() {
-                        h.stop();
-                    }
-                    self.mode = Mode::None;
-                    self.problem = "bedside-rapl helper stopped answering";
+                    self.helper_died(now_ns);
                     return out;
                 };
                 let mut f = fields(&resp);
@@ -202,7 +316,7 @@ impl Rapl {
 
     /// Watts for (pkg, core) since the previous call.
     pub fn watts(&mut self, now_ns: u64) -> [Option<f64>; 2] {
-        let e = self.read();
+        let e = self.read(now_ns);
         let mut out = [None, None];
         let dt = now_ns.wrapping_sub(self.prev_ns) as f64 / 1e9;
         for i in 0..2 {
@@ -257,6 +371,115 @@ mod tests {
         // Helper must be reaped and gone after Drop.
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn spawns(dir: &Path) -> usize {
+        std::fs::read_to_string(dir.join("count")).map_or(0, |s| s.lines().count())
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("bedside-rapl-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    const S: u64 = 1_000_000_000;
+
+    /// A helper without its capability answers "-"; once it gets it (here a
+    /// flag file plus a chmod, which like setcap changes only the ctime) the
+    /// next retry picks it up, and retries spawn at most once a minute.
+    #[test]
+    fn missing_helper_is_picked_up_without_restart() {
+        let dir = scratch("retry");
+        let d = dir.display();
+        let script = write_script(
+            &dir,
+            "fake-rapl",
+            &format!(
+                "#!/bin/sh\necho x >> {d}/count\nwhile read -r line; do\n  if [ -f {d}/cap ]; then echo \"2000000 500000 10000000 10000000\"; else echo \"- - - -\"; fi\ndone\n"
+            ),
+        );
+        let missing = dir.join("absent-rapl");
+
+        let mut r = Rapl::new_inactive();
+        r.use_helpers(vec![missing.clone(), script.clone()], 0);
+        assert_eq!(r.mode, Mode::None);
+        assert_eq!(r.problem, NO_HELPER);
+        assert_eq!(spawns(&dir), 1);
+
+        // nothing changed: no spawn, whenever asked
+        for t in [1, 30, 59, 60, 61, 120, 180] {
+            assert!(!r.retry(t * S));
+        }
+        assert_eq!(spawns(&dir), 1);
+
+        // "setcap": the file's ctime changes, content does not
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dir.join("cap"), "").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!r.retry(200 * S), "checked at 180 s, next look at 240 s");
+        assert_eq!(spawns(&dir), 1);
+        assert!(r.retry(240 * S));
+        assert_eq!(spawns(&dir), 2);
+        assert_eq!(r.mode, Mode::Helper);
+        assert_eq!(r.problem, "");
+        let _ = r.watts(241 * S);
+        assert_eq!(r.watts(242 * S)[0], Some(0.0));
+        // working: retry does nothing at all
+        assert!(!r.retry(400 * S));
+        assert_eq!(spawns(&dir), 2);
+
+        // a helper appearing at another candidate path is noticed too
+        let mut r2 = Rapl::new_inactive();
+        std::fs::remove_file(dir.join("cap")).unwrap();
+        r2.use_helpers(vec![missing.clone()], 0);
+        assert!(!r2.retry(60 * S));
+        std::fs::copy(&script, &missing).unwrap();
+        std::fs::write(dir.join("cap"), "").unwrap();
+        assert!(r2.retry(120 * S));
+        assert_eq!(r2.mode, Mode::Helper);
+
+        drop((r, r2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A helper that dies is restarted after 1 min, then 2 min, ... while it
+    /// keeps dying soon after starting.
+    #[test]
+    fn dead_helper_restarts_with_backoff() {
+        let dir = scratch("backoff");
+        let d = dir.display();
+        // answers the probe and one read, then exits
+        let script = write_script(
+            &dir,
+            "fake-rapl",
+            &format!(
+                "#!/bin/sh\necho x >> {d}/count\nread -r line; echo \"2000000 500000 10000000 10000000\"\nread -r line; echo \"2000000 500000 10000000 10000000\"\n"
+            ),
+        );
+        let mut r = Rapl::new_inactive();
+        r.use_helpers(vec![script], 0);
+        assert_eq!(r.mode, Mode::Helper);
+        let _ = r.watts(S);
+        let _ = r.watts(2 * S); // dies here
+        assert_eq!(r.mode, Mode::None);
+        assert_eq!(r.problem, "bedside-rapl helper stopped answering");
+        assert!(!r.retry(61 * S), "restart due at 62 s");
+        assert_eq!(spawns(&dir), 1);
+        assert!(r.retry(122 * S));
+        assert_eq!(spawns(&dir), 2);
+        let _ = r.watts(123 * S);
+        let _ = r.watts(124 * S); // dies again soon after starting: 2 min wait
+        assert_eq!(r.mode, Mode::None);
+        assert!(!r.retry(184 * S));
+        assert!(!r.retry(244 * S - 1));
+        assert_eq!(spawns(&dir), 2);
+        assert!(r.retry(245 * S));
+        assert_eq!(spawns(&dir), 3);
+
+        drop(r);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
