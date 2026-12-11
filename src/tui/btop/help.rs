@@ -44,6 +44,98 @@ fn help_keys(st: &State) -> Vec<(&'static str, &'static str)> {
     k
 }
 
+/// The bed of the bedside icon (docs/bedside.svg) as 16x8 pixels, drawn two
+/// to a cell with half blocks: `W` wood, `w` dark wood, `P` pillow, `C`
+/// mattress, `B`/`b` blanket top and side, `H` the heartbeat.
+#[rustfmt::skip]
+const LOGO_BED: [&str; 8] = [
+    "WW..............",
+    "WW..............",
+    "WWPPP...........",
+    "WWPPPBBBBBHBBBBB",
+    "WWCCCbHHHHHbHHHb",
+    "WWCCCbbbbbbHbbbb",
+    "WWWWWWWWWWWWWWWW",
+    "ww............ww",
+];
+
+/// "bedside" in an 8-pixel-tall face, one string of rows per letter.
+const LOGO_GLYPHS: [(char, [&str; 8]); 5] = [
+    ('b', ["##...", "##...", "##...", "####.", "##.##", "##.##", "##.##", "####."]),
+    ('e', [".....", ".....", ".....", ".###.", "##.##", "#####", "##...", ".####"]),
+    ('d', ["...##", "...##", "...##", ".####", "##.##", "##.##", "##.##", ".####"]),
+    ('s', [".....", ".....", ".....", ".####", "##...", ".###.", "...##", "####."]),
+    ('i', ["..", "##", "..", "##", "##", "##", "##", "##"]),
+];
+
+/// Rows of the help banner: a margin, the half-block art, the version and a
+/// margin above the lists.
+const BANNER_H: usize = 7;
+/// Columns of the help banner: bed, gap, wordmark.
+const BANNER_W: usize = 16 + 3 + 38;
+/// Rows and columns of the compact banner for phone widths: the bed with the
+/// name and version as text beside it.
+const BANNER_SMALL_H: usize = 6;
+const BANNER_SMALL_W: usize = 16 + 2 + 8;
+
+/// The bedside banner at the top of the `?` overlay, like btop's logo: the
+/// bed icon and the name in pixel letters shaded orange to blue, the version
+/// under the name's right end. `small` keeps the bed and puts the name and
+/// version beside it as text, for phone widths.
+fn draw_banner(s: &mut Screen, rg: Reg, bg: Ink, small: bool) {
+    const WOOD: (u8, u8, u8) = (0xef, 0x8f, 0x2a);
+    const BLUE: (u8, u8, u8) = (0x4d, 0x86, 0xf0);
+    let ink = |(r, g, b): (u8, u8, u8)| Ink::rgb(r, g, b);
+    let mut px = [[None::<Ink>; BANNER_W]; 8];
+    for (y, row) in LOGO_BED.iter().enumerate() {
+        for (x, c) in row.chars().enumerate() {
+            px[y][x] = match c {
+                'W' => Some(ink(WOOD)),
+                'w' => Some(Ink::rgb(0xc4, 0x6f, 0x18)),
+                'P' => Some(Ink::rgb(0xff, 0xff, 0xff)),
+                'C' => Some(Ink::rgb(0xf6, 0xea, 0xd6)),
+                'B' => Some(Ink::rgb(0x7a, 0xa6, 0xf4)),
+                'b' => Some(ink(BLUE)),
+                'H' => Some(Ink::rgb(0xff, 0xff, 0xff)),
+                _ => None,
+            };
+        }
+    }
+    let mut x0 = 19;
+    for ch in (if small { "" } else { "bedside" }).chars() {
+        let Some((_, g)) = LOGO_GLYPHS.iter().find(|(c, _)| *c == ch) else { continue };
+        for (y, row) in g.iter().enumerate() {
+            for (dx, c) in row.chars().enumerate() {
+                if c == '#' {
+                    let t = (x0 + dx - 19) as f32 / 37.0;
+                    let m = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
+                    px[y][x0 + dx] = Some(Ink::rgb(m(WOOD.0, BLUE.0), m(WOOD.1, BLUE.1), m(WOOD.2, BLUE.2)));
+                }
+            }
+        }
+        x0 += g[0].len() + 1;
+    }
+    let left = (rg.r.w - if small { BANNER_SMALL_W } else { BANNER_W }) / 2;
+    for (cy, pair) in px.chunks(2).enumerate() {
+        for (x, (&top, &bot)) in pair[0].iter().zip(&pair[1]).enumerate() {
+            let (ch, fg, cbg) = match (top, bot) {
+                (Some(t), Some(b)) => ('▀', t, b),
+                (Some(t), None) => ('▀', t, bg),
+                (None, Some(b)) => ('▄', b, bg),
+                (None, None) => continue,
+            };
+            rg.put(s, left + x, 1 + cy, ch, Style { fg, bg: cbg, bold: false, dim: false });
+        }
+    }
+    let ver = sf!(24, "v{}", crate::daemon::VERSION);
+    if small {
+        rg.text(s, left + 18, 2, "bedside", Style { bold: true, ..title_st() });
+        rg.text(s, left + 18, 3, &ver, gtext());
+    } else {
+        rg.text_r(s, left + BANNER_W, 5, &ver, gtext());
+    }
+}
+
 /// Draw the centered `?` Help, Live Options, Panels & Layout Presets modal
 /// over `s`, registering tap/click hits for every option, panel and action so
 /// phone/Rex users never need a keyboard.
@@ -57,6 +149,17 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
     // title, every option, divider, panels row (host view), actions row
     let host_view = !st.show_agents && !st.show_jobs && !st.show_fleet;
     let want_h = HELP_OPT_COUNT + 1 + 3 + 2 - usize::from(!host_view);
+    // the banner only when it fits beside a full list of options; a compact
+    // one (bed and plain name) on phone widths
+    let room = |w: usize, h: usize| mw >= w + 2 && s.h.saturating_sub(2) >= want_h + h;
+    let banner = if room(BANNER_W, BANNER_H) {
+        Some((BANNER_H, false))
+    } else if room(BANNER_SMALL_W, BANNER_SMALL_H) {
+        Some((BANNER_SMALL_H, true))
+    } else {
+        None
+    };
+    let want_h = want_h + banner.map_or(0, |(h, _)| h);
     let mh = s.h.saturating_sub(2).min(want_h);
     let r = Rect { x: (s.w - mw) / 2, y: (s.h - mh) / 2, w: mw, h: mh };
     let bg = bg_ink();
@@ -67,7 +170,11 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
     if cw > 0 {
         hits.add(r.x + r.w - 1 - cw, r.y, cw, 1, Act::Key(b'?'));
     }
-    let in_ = Reg { r }.sub(1, 1, r.w.saturating_sub(2), r.h.saturating_sub(2));
+    let mut in_ = Reg { r }.sub(1, 1, r.w.saturating_sub(2), r.h.saturating_sub(2));
+    if let Some((bh, small)) = banner {
+        draw_banner(s, in_.sub(0, 0, in_.r.w, bh), bg, small);
+        in_ = in_.sub(0, bh, in_.r.w, in_.r.h - bh);
+    }
     if in_.r.w < 10 || in_.r.h < 4 {
         return;
     }
