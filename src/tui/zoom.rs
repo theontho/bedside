@@ -47,7 +47,7 @@ impl Default for Zoom {
 }
 
 impl<'c> State<'c> {
-    pub(super) fn refresh_zoom(&mut self, width: usize, scr_w: usize) {
+    pub(super) fn refresh_zoom(&mut self, scr_w: usize) {
         self.z_dirty = false;
         self.z_last_ns = sys::mono_ns();
         if self.conn.is_none() {
@@ -58,7 +58,7 @@ impl<'c> State<'c> {
         let span = self.mode.span();
         let end = sys::now() - self.offset;
         // braille graphs show two samples per cell
-        let want = if self.style == ViewStyle::Btop { 2 * scr_w } else { width };
+        let want = 2 * scr_w;
         let nb = want.clamp(8, ZMAX) as i64;
         let step = (span / nb).max(1) as u32;
         let mut b = Vec::new();
