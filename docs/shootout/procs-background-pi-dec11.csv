@@ -1,0 +1,2 @@
+host,window,seconds,load1_mean,load1_min,load1_max,procs_mean,procs_min,procs_max,busiest_other (mean % of a core over the window)
+pi,procs,900,0.50,0.00,2.59,1885,1882,1887,avahi-daemon: 0%
