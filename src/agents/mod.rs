@@ -59,6 +59,16 @@ pub const DAYS_FILE: &str = "days";
 /// Days kept in the state file itself: today and the two before (a late
 /// Claude cost figure or a slow log still changes them).
 const RECENT_DAYS: i64 = 3;
+/// Logs not written for a week (`C` lines): rewritten at most daily, and
+/// only when they changed, so a year of logs does not ride along in every
+/// state file write. A week: past the window in which Claude responses are
+/// remembered (`parse::SEEN_SECS`) and a session is usually resumed.
+pub const COLD_FILE: &str = "cold";
+const COLD_SECS: i64 = 7 * 86400;
+const COLD_EVERY_SECS: i64 = 86400;
+/// ... or sooner when this many quiet logs wait in the state file (the
+/// first start reads a year of them)
+const COLD_BATCH: usize = 256;
 
 /// The token series of one kind (and of the host totals): tokens per minute
 /// (scale 1) and the cost in USD per hour (scale 1000).
@@ -209,11 +219,16 @@ pub struct Tracker {
     seen_written: bool,
     /// hash of the days file's text as last written (0: not yet)
     days_hash: u64,
+    /// hash of the cold file's text as last written or read, and when the
+    /// logs in it were last chosen (0: not since the start)
+    cold_hash: u64,
+    cold_t: i64,
     /// last time old keys were forgotten
     seen_pruned_t: i64,
     o: Opts,
     files: Vec<Tail>,
-    index: HashMap<PathBuf, usize>,
+    /// sorted: a Claude session's subagent logs are a range of it
+    index: BTreeMap<PathBuf, usize>,
     dirs: HashMap<PathBuf, DirEnt>,
     start_t: i64,
     last_pass_t: i64,
@@ -357,8 +372,10 @@ impl Tracker {
             capture: None,
             seen_written: false,
             days_hash: 0,
+            cold_hash: 0,
+            cold_t: 0,
             seen_pruned_t: 0,
-            index: HashMap::new(),
+            index: BTreeMap::new(),
             dirs: HashMap::new(),
             start_t: now,
             last_pass_t: 0,
@@ -606,6 +623,7 @@ impl Tracker {
                 self.files.len() - 1
             }
         };
+        self.files[i].cold = false;
         let c = &mut self.files[i].ctx;
         // a subagent's session joins its parent's, as a Claude sidechain does
         c.sub = !parent.is_empty();
@@ -687,7 +705,14 @@ impl Tracker {
                 // spread the cold stats over the minute
                 f.next_stat = t + COLD_STAT_SECS + (i % 12) as i64 * 5 - 30;
             }
-            if let Ok(true) = f.changed() {
+            let before = f.mtime;
+            let changed = matches!(f.changed(), Ok(true));
+            if f.cold && (changed || f.mtime != before) {
+                // back to the state file (the cold file's line is older)
+                f.cold = false;
+                self.dirty = true;
+            }
+            if changed {
                 todo.push(i);
             }
         }
@@ -844,8 +869,11 @@ impl Tracker {
                 self.files[i].ctx.pending = false;
                 continue;
             }
+            // the session's log and the logs below `<session>/`: a range
+            // of the sorted index
             let dir = f.path.with_extension("");
-            let ours: Vec<usize> = (0..self.files.len()).filter(|&j| j == i || self.files[j].path.starts_with(&dir)).collect();
+            let mut ours = vec![i];
+            ours.extend(self.index.range(dir.clone()..).take_while(|(p, _)| p.starts_with(&dir)).map(|(_, &j)| j).filter(|&j| j != i));
             if ours.iter().any(|&j| self.files[j].off < self.files[j].size || self.files[j].skipping) {
                 continue;
             }
@@ -1095,12 +1123,56 @@ impl Tracker {
     /// `skip`: the kinds of token the rates leave out (`proto::AGENTS_SKIP_*`).
     fn live(&mut self, now: i64, skip: u8) -> Vec<Live> {
         self.git_dirs.clear();
+        // the sessions that can be listed: one written in the last 15
+        // minutes, or one a running process could take (below), and not
+        // the year of others
+        let pc: Vec<(Kind, &str, String)> = self
+            .procs
+            .iter()
+            .filter_map(|a| {
+                let cwd = a.cwd.trim_end_matches('/');
+                let k = a.kind.filter(|_| !cwd.is_empty())?;
+                Some((k, cwd, cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()))
+            })
+            .collect();
+        let claimable = |f: &Tail, k: Kind| {
+            if f.ctx.sub || !pc.iter().any(|(pk, ..)| *pk == k) {
+                return false;
+            }
+            let lc = f.ctx.cwd.trim_end_matches('/');
+            // a Claude log's project folder (bytes: no path parsing for
+            // each of a year of logs)
+            let launch: &[u8] = if k == Kind::Claude {
+                let p = f.path.as_os_str().as_encoded_bytes();
+                let dir = p.iter().rposition(|&c| c == b'/').map_or(&p[..0], |e| &p[..e]);
+                dir.iter().rposition(|&c| c == b'/').map_or(dir, |s| &dir[s + 1..])
+            } else {
+                b""
+            };
+            pc.iter().any(|(pk, cwd, enc)| {
+                *pk == k
+                    && (lc == *cwd
+                        || (lc.len() > cwd.len() && lc.starts_with(cwd) && lc.as_bytes()[cwd.len()] == b'/')
+                        || (!launch.is_empty() && launch == enc.as_bytes()))
+            })
+        };
+        let mut want: std::collections::HashSet<(Kind, std::borrow::Cow<str>)> = std::collections::HashSet::new();
+        for f in &self.files {
+            let Some(k) = f.kind else { continue };
+            if f.mtime >= now - HOT_SECS || claimable(f, k) {
+                want.insert((k, session_of(f)));
+            }
+        }
         // group logs by session (a Claude subagent log joins its parent)
         let m0 = now / 60 - 59;
         let mut by: HashMap<(Kind, String), Live> = HashMap::new();
         for f in &self.files {
             let Some(k) = f.kind else { continue };
-            let key = if f.ctx.session.is_empty() { f.path.to_string_lossy().into_owned() } else { f.ctx.session.clone() };
+            let key = session_of(f);
+            if !want.contains(&(k, std::borrow::Cow::Borrowed(key.as_ref()))) {
+                continue;
+            }
+            let key = key.into_owned();
             let e = by.entry((k, key.clone())).or_insert_with(|| Live { kind: Some(k), session: key, ..Live::default() });
             e.u.add(&f.ctx.sum);
             e.last = e.last.max(f.mtime);
@@ -1218,22 +1290,18 @@ impl Tracker {
     pub fn save(&mut self, now: i64) {
         let cutoff = local_day(now - self.o.retention);
         self.days.retain(|(d, ..), _| *d >= cutoff);
-        let mut s = String::with_capacity(self.files.len() * 320 + self.days.len() * 96 + 64);
+        // first: a log moved to the cold file leaves the state file after
+        // it is written there
+        self.save_cold(now);
+        let hot = self.files.iter().filter(|f| !f.cold).count();
+        let mut s = String::with_capacity(hot * 320 + self.days.len() * 96 + 64);
         s.push_str("bedside-agents 1\n");
-        for f in &self.files {
-            let Some(k) = f.kind else { continue };
-            let p = f.path.to_string_lossy();
-            let _ = write!(s, "F\t{}\t{}\t{}\t{}\t{}\t", k.name(), f.dev, f.ino, f.off, f.mtime);
-            json::write_str(&mut s, &f.last_day);
-            let _ = write!(s, "\t{}\t", f.last_min);
-            json::write_str(&mut s, &p);
-            s.push('\t');
-            parse::write_ctx_json(&f.ctx, &mut s);
-            s.push('\n');
+        for f in self.files.iter().filter(|f| !f.cold) {
+            write_log(&mut s, 'F', f);
         }
         // per-minute tokens of the last hour, and each log's start hash: the
         // graphs and tokens/min survive a restart, a rewrite after one too
-        for f in &self.files {
+        for f in self.files.iter().filter(|f| !f.cold) {
             if f.spark.is_empty() && f.head == 0 {
                 continue;
             }
@@ -1275,6 +1343,40 @@ impl Tracker {
         }
         self.save_seen(now);
         self.last_save_t = now;
+    }
+
+    /// Choose the logs of the cold file (quiet for COLD_SECS, read to their
+    /// end, nothing pending, no minutes of the last hour) and write it when
+    /// they differ from what it holds: at the first save, then at most
+    /// daily, or sooner when COLD_BATCH quiet logs wait in the state file.
+    /// A log that changed since went back to the state file (whose line
+    /// wins when both have one) and leaves the cold file at its next write;
+    /// a deleted one is forgotten then.
+    fn save_cold(&mut self, now: i64) {
+        let cutoff = now - COLD_SECS;
+        let quiet = |f: &Tail| f.kind.is_some() && f.mtime < cutoff && f.off >= f.size && !f.skipping && !f.ctx.pending && f.spark.is_empty();
+        let waiting = self.files.iter().filter(|f| !f.cold && quiet(f)).count();
+        if self.cold_t != 0 && now - self.cold_t < COLD_EVERY_SECS && waiting < COLD_BATCH {
+            return;
+        }
+        let mut list: Vec<&Tail> = self.files.iter().filter(|f| quiet(f)).collect();
+        list.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut s = String::with_capacity(list.len() * 400 + 32);
+        s.push_str("bedside-agents 1\n");
+        for f in list {
+            write_log(&mut s, 'C', f);
+        }
+        let h = parse::Seen::hash(&s);
+        if h != self.cold_hash {
+            if !(sys::mkdirp(&self.o.dir).is_ok() && sys::write_atomic(&self.o.dir, COLD_FILE, s.as_bytes()).is_ok()) {
+                return;
+            }
+            self.cold_hash = h;
+        }
+        for f in &mut self.files {
+            f.cold = quiet(f);
+        }
+        self.cold_t = now;
     }
 
     /// The days file, when its rows differ from what was last written.
@@ -1331,6 +1433,16 @@ impl Tracker {
         if let Ok(raw) = std::fs::read(self.o.dir.join(DAYS_FILE)) {
             self.days = parse_state(&String::from_utf8_lossy(&raw)).days;
         }
+        // quiet logs from the cold file; the state file's line of a log in
+        // both (it changed since the cold file was written) wins
+        if let Ok(raw) = std::fs::read(self.o.dir.join(COLD_FILE)) {
+            let text = String::from_utf8_lossy(&raw);
+            self.cold_hash = parse::Seen::hash(&text);
+            for f in parse_state(&text).files {
+                self.index.insert(f.path.clone(), self.files.len());
+                self.files.push(f);
+            }
+        }
         let Ok(raw) = std::fs::read(self.o.dir.join(STATE_FILE)) else { return };
         let text = String::from_utf8_lossy(&raw);
         let st = parse_state(&text);
@@ -1350,8 +1462,13 @@ impl Tracker {
             self.oc.push(db);
         }
         for f in st.files {
-            self.index.insert(f.path.clone(), self.files.len());
-            self.files.push(f);
+            match self.index.get(&f.path) {
+                Some(&i) => self.files[i] = f,
+                None => {
+                    self.index.insert(f.path.clone(), self.files.len());
+                    self.files.push(f);
+                }
+            }
         }
         for (path, head, spark) in st.minutes {
             if let Some(&i) = self.index.get(&path) {
@@ -1377,6 +1494,11 @@ impl Tracker {
     pub fn file_count(&self) -> usize {
         self.files.len()
     }
+}
+
+/// The session a log belongs to (its path when it has no session id).
+fn session_of(f: &Tail) -> std::borrow::Cow<'_, str> {
+    if f.ctx.session.is_empty() { f.path.to_string_lossy() } else { std::borrow::Cow::Borrowed(f.ctx.session.as_str()) }
 }
 
 /// A session row of the live list.
@@ -1638,6 +1760,22 @@ pub(super) fn write_day_rows<'a>(s: &mut String, rows: impl Iterator<Item = (&'a
     }
 }
 
+/// A log's `F` line (state file), or its `C` line (cold file: the start
+/// hash after the mtime, as it has no `S` line).
+fn write_log(s: &mut String, tag: char, f: &Tail) {
+    let Some(k) = f.kind else { return };
+    let _ = write!(s, "{tag}\t{}\t{}\t{}\t{}\t{}\t", k.name(), f.dev, f.ino, f.off, f.mtime);
+    if tag == 'C' {
+        let _ = write!(s, "{:x}\t", f.head);
+    }
+    json::write_str(s, &f.last_day);
+    let _ = write!(s, "\t{}\t", f.last_min);
+    json::write_str(s, &f.path.to_string_lossy());
+    s.push('\t');
+    parse::write_ctx_json(&f.ctx, s);
+    s.push('\n');
+}
+
 /// `K` lines: response key hashes by UTC day.
 fn write_seen(s: &mut String, keys: &[(u64, i64)]) {
     let mut by_day: BTreeMap<i64, Vec<u64>> = BTreeMap::new();
@@ -1713,6 +1851,25 @@ pub fn parse_state(text: &str) -> State {
                     ctx,
                     last_day: unq(f[6]).unwrap_or_default(),
                     last_min: num(7).unwrap_or(0),
+                    ..Tail::default()
+                });
+            }
+            Some("C") if f.len() == 11 => {
+                let (Some(k), Some(path), Some(ctx)) = (Kind::from_name(f[1]), unq(f[9]), parse::ctx_from_json(f[10])) else { continue };
+                let (Some(dev), Some(ino), Some(off), Some(mtime)) = (unum(2), unum(3), unum(4), num(5)) else { continue };
+                st.files.push(Tail {
+                    path: PathBuf::from(path),
+                    kind: Some(k),
+                    dev,
+                    ino,
+                    off,
+                    size: off,
+                    mtime,
+                    head: u64::from_str_radix(f[6], 16).unwrap_or(0),
+                    ctx,
+                    last_day: unq(f[7]).unwrap_or_default(),
+                    last_min: num(8).unwrap_or(0),
+                    cold: true,
                     ..Tail::default()
                 });
             }
