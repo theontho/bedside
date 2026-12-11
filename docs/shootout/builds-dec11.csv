@@ -1,0 +1,167 @@
+host,port,kind,seconds,command
+mac,zig,clean,80.48,cd testlangs/zig && ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$C/zig-global zig build -Drelease -j4
+mac,zig,noop,0.21,cd testlangs/zig && ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$C/zig-global zig build -Drelease -j4
+mac,zig-warm,clean,22.78,cd testlangs/zig && ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$WARM/zig-global zig build -Drelease -j4
+mac,zig-warm,noop,0.24,cd testlangs/zig && ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$WARM/zig-global zig build -Drelease -j4
+mac,rs,clean,22.47,cd testlangs/rust && CARGO_TARGET_DIR=$C/target CARGO_BUILD_BUILD_DIR=$C/build cargo build --release --offline -j 4
+mac,rs,noop,0.06,cd testlangs/rust && CARGO_TARGET_DIR=$C/target CARGO_BUILD_BUILD_DIR=$C/build cargo build --release --offline -j 4
+mac,c,clean,7.02,cd testlangs/c && make -j4
+mac,c,noop,0.05,cd testlangs/c && make -j4
+mac,cpp,clean,17.50,cd testlangs/cpp && make -j4
+mac,cpp,noop,0.09,cd testlangs/cpp && make -j4
+mac,odin,clean,20.98,cd testlangs/odin && ./build.sh release
+mac,odin,noop,19.51,cd testlangs/odin && ./build.sh release
+mac,go,clean,6.73,cd testlangs/go && GOCACHE=$C/go go build -p 4 -trimpath -ldflags=-s -o build/vitals-go ./cmd/vitals-go
+mac,go,noop,0.15,cd testlangs/go && GOCACHE=$C/go go build -p 4 -trimpath -ldflags=-s -o build/vitals-go ./cmd/vitals-go
+mac,nim,clean,11.97,cd testlangs/nim && NIMCACHE=$C/nim JOBS=4 ./build.sh release
+mac,nim,noop,9.31,cd testlangs/nim && NIMCACHE=$C/nim JOBS=4 ./build.sh release
+mac,swift,clean,47.67,cd testlangs/swift && swift build -c release -j 4 --scratch-path $C/swift
+mac,swift,noop,1.31,cd testlangs/swift && swift build -c release -j 4 --scratch-path $C/swift
+mac,objc,clean,7.50,cd testlangs/objc && make -j4
+mac,objc,noop,0.06,cd testlangs/objc && make -j4
+mac,ts,clean,0.25,cd testlangs/ts && BUN_INSTALL_CACHE_DIR=$C/bun ./build.sh local
+mac,ts,noop,0.07,cd testlangs/ts && BUN_INSTALL_CACHE_DIR=$C/bun ./build.sh local
+mac,py,clean,0.29,cd testlangs/python && python3 -m compileall -q -j 4 vitals_py
+mac,py,noop,0.25,cd testlangs/python && python3 -m compileall -q -j 4 vitals_py
+mac,java,clean,7.16,cd testlangs/java && ./build.sh
+mac,java,noop,6.81,cd testlangs/java && ./build.sh
+mac,cs,clean,9.65,cd testlangs/csharp && DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 LIBRARY_PATH=/opt/homebrew/lib dotnet publish src/vitals-cs.csproj -c Release -p:Aot=true -o build --disable-build-servers -m:4
+mac,cs,noop,1.31,cd testlangs/csharp && DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 LIBRARY_PATH=/opt/homebrew/lib dotnet publish src/vitals-cs.csproj -c Release -p:Aot=true -o build --disable-build-servers -m:4
+mac,kt,clean,78.40,cd testlangs/kotlin && mkdir -p $C/gradle/wrapper && ln -sfn $GRADLE_DISTS $C/gradle/wrapper/dists && GRADLE_USER_HOME=$C/gradle GRADLE_RO_DEP_CACHE=$GRADLE_RO ./gradlew --no-daemon --offline --no-build-cache --no-configuration-cache --max-workers=4 -Pkotlin.compiler.execution.strategy=in-process linkReleaseExecutableMacosArm64
+mac,kt,noop,6.46,cd testlangs/kotlin && mkdir -p $C/gradle/wrapper && ln -sfn $GRADLE_DISTS $C/gradle/wrapper/dists && GRADLE_USER_HOME=$C/gradle GRADLE_RO_DEP_CACHE=$GRADLE_RO ./gradlew --no-daemon --offline --no-build-cache --no-configuration-cache --max-workers=4 -Pkotlin.compiler.execution.strategy=in-process linkReleaseExecutableMacosArm64
+mac,ktjvm,clean,44.20,cd testlangs/kotlin && mkdir -p $C/gradle/wrapper && ln -sfn $GRADLE_DISTS $C/gradle/wrapper/dists && GRADLE_USER_HOME=$C/gradle GRADLE_RO_DEP_CACHE=$GRADLE_RO ./gradlew --no-daemon --offline --no-build-cache --no-configuration-cache --max-workers=4 -Pkotlin.compiler.execution.strategy=in-process ktjvmAot
+mac,ktjvm,noop,4.69,cd testlangs/kotlin && mkdir -p $C/gradle/wrapper && ln -sfn $GRADLE_DISTS $C/gradle/wrapper/dists && GRADLE_USER_HOME=$C/gradle GRADLE_RO_DEP_CACHE=$GRADLE_RO ./gradlew --no-daemon --offline --no-build-cache --no-configuration-cache --max-workers=4 -Pkotlin.compiler.execution.strategy=in-process ktjvmAot
+mac,lisp,clean,6.16,cd testlangs/lisp && BUILD_DIR=$C/lisp XDG_CACHE_HOME=$C/xdg ./build.sh
+mac,lisp,noop,0.51,cd testlangs/lisp && BUILD_DIR=$C/lisp XDG_CACHE_HOME=$C/xdg ./build.sh
+mac,zig,clean,86.62,cd testlangs/zig && ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$C/zig-global zig build -Drelease -j4
+mac,zig,noop,0.27,cd testlangs/zig && ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$C/zig-global zig build -Drelease -j4
+mac,zig-warm,clean,23.86,cd testlangs/zig && ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$WARM/zig-global zig build -Drelease -j4
+mac,zig-warm,noop,0.26,cd testlangs/zig && ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$WARM/zig-global zig build -Drelease -j4
+mac,rs,clean,21.40,cd testlangs/rust && CARGO_TARGET_DIR=$C/target CARGO_BUILD_BUILD_DIR=$C/build cargo build --release --offline -j 4
+mac,rs,noop,0.06,cd testlangs/rust && CARGO_TARGET_DIR=$C/target CARGO_BUILD_BUILD_DIR=$C/build cargo build --release --offline -j 4
+mac,c,clean,4.85,cd testlangs/c && make -j4
+mac,c,noop,0.06,cd testlangs/c && make -j4
+mac,cpp,clean,18.56,cd testlangs/cpp && make -j4
+mac,cpp,noop,0.07,cd testlangs/cpp && make -j4
+mac,odin,clean,21.54,cd testlangs/odin && ./build.sh release
+mac,odin,noop,20.59,cd testlangs/odin && ./build.sh release
+mac,go,clean,5.32,cd testlangs/go && GOCACHE=$C/go go build -p 4 -trimpath -ldflags=-s -o build/vitals-go ./cmd/vitals-go
+mac,go,noop,0.13,cd testlangs/go && GOCACHE=$C/go go build -p 4 -trimpath -ldflags=-s -o build/vitals-go ./cmd/vitals-go
+mac,nim,clean,11.89,cd testlangs/nim && NIMCACHE=$C/nim JOBS=4 ./build.sh release
+mac,nim,noop,9.54,cd testlangs/nim && NIMCACHE=$C/nim JOBS=4 ./build.sh release
+mac,swift,clean,46.30,cd testlangs/swift && swift build -c release -j 4 --scratch-path $C/swift
+mac,swift,noop,1.53,cd testlangs/swift && swift build -c release -j 4 --scratch-path $C/swift
+mac,objc,clean,6.47,cd testlangs/objc && make -j4
+mac,objc,noop,0.06,cd testlangs/objc && make -j4
+mac,ts,clean,0.31,cd testlangs/ts && BUN_INSTALL_CACHE_DIR=$C/bun ./build.sh local
+mac,ts,noop,0.06,cd testlangs/ts && BUN_INSTALL_CACHE_DIR=$C/bun ./build.sh local
+mac,py,clean,0.29,cd testlangs/python && python3 -m compileall -q -j 4 vitals_py
+mac,py,noop,0.19,cd testlangs/python && python3 -m compileall -q -j 4 vitals_py
+mac,java,clean,7.97,cd testlangs/java && ./build.sh
+mac,java,noop,6.55,cd testlangs/java && ./build.sh
+mac,cs,clean,9.38,cd testlangs/csharp && DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 LIBRARY_PATH=/opt/homebrew/lib dotnet publish src/vitals-cs.csproj -c Release -p:Aot=true -o build --disable-build-servers -m:4
+mac,cs,noop,1.36,cd testlangs/csharp && DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 LIBRARY_PATH=/opt/homebrew/lib dotnet publish src/vitals-cs.csproj -c Release -p:Aot=true -o build --disable-build-servers -m:4
+mac,kt,clean,70.29,cd testlangs/kotlin && mkdir -p $C/gradle/wrapper && ln -sfn $GRADLE_DISTS $C/gradle/wrapper/dists && GRADLE_USER_HOME=$C/gradle GRADLE_RO_DEP_CACHE=$GRADLE_RO ./gradlew --no-daemon --offline --no-build-cache --no-configuration-cache --max-workers=4 -Pkotlin.compiler.execution.strategy=in-process linkReleaseExecutableMacosArm64
+mac,kt,noop,4.82,cd testlangs/kotlin && mkdir -p $C/gradle/wrapper && ln -sfn $GRADLE_DISTS $C/gradle/wrapper/dists && GRADLE_USER_HOME=$C/gradle GRADLE_RO_DEP_CACHE=$GRADLE_RO ./gradlew --no-daemon --offline --no-build-cache --no-configuration-cache --max-workers=4 -Pkotlin.compiler.execution.strategy=in-process linkReleaseExecutableMacosArm64
+mac,ktjvm,clean,43.69,cd testlangs/kotlin && mkdir -p $C/gradle/wrapper && ln -sfn $GRADLE_DISTS $C/gradle/wrapper/dists && GRADLE_USER_HOME=$C/gradle GRADLE_RO_DEP_CACHE=$GRADLE_RO ./gradlew --no-daemon --offline --no-build-cache --no-configuration-cache --max-workers=4 -Pkotlin.compiler.execution.strategy=in-process ktjvmAot
+mac,ktjvm,noop,5.06,cd testlangs/kotlin && mkdir -p $C/gradle/wrapper && ln -sfn $GRADLE_DISTS $C/gradle/wrapper/dists && GRADLE_USER_HOME=$C/gradle GRADLE_RO_DEP_CACHE=$GRADLE_RO ./gradlew --no-daemon --offline --no-build-cache --no-configuration-cache --max-workers=4 -Pkotlin.compiler.execution.strategy=in-process ktjvmAot
+mac,lisp,clean,6.16,cd testlangs/lisp && BUILD_DIR=$C/lisp XDG_CACHE_HOME=$C/xdg ./build.sh
+mac,lisp,noop,0.43,cd testlangs/lisp && BUILD_DIR=$C/lisp XDG_CACHE_HOME=$C/xdg ./build.sh
+mac,c,clean,4.64,cd testlangs/c && make -j4
+mac,c,noop,0.06,cd testlangs/c && make -j4
+mac,go,clean,5.34,cd testlangs/go && GOCACHE=$C/go go build -p 4 -trimpath -ldflags=-s -o build/vitals-go ./cmd/vitals-go
+mac,go,noop,0.14,cd testlangs/go && GOCACHE=$C/go go build -p 4 -trimpath -ldflags=-s -o build/vitals-go ./cmd/vitals-go
+mac,objc,clean,6.23,cd testlangs/objc && make -j4
+mac,objc,noop,0.05,cd testlangs/objc && make -j4
+mac,ts,clean,0.12,cd testlangs/ts && BUN_INSTALL_CACHE_DIR=$C/bun ./build.sh local
+mac,ts,noop,0.07,cd testlangs/ts && BUN_INSTALL_CACHE_DIR=$C/bun ./build.sh local
+mac,py,clean,0.28,cd testlangs/python && python3 -m compileall -q -j 4 vitals_py
+mac,py,noop,0.21,cd testlangs/python && python3 -m compileall -q -j 4 vitals_py
+mac,java,clean,6.35,cd testlangs/java && ./build.sh
+mac,java,noop,6.46,cd testlangs/java && ./build.sh
+mac,cs,clean,11.47,cd testlangs/csharp && DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 LIBRARY_PATH=/opt/homebrew/lib dotnet publish src/vitals-cs.csproj -c Release -p:Aot=true -o build --disable-build-servers -m:4
+mac,cs,noop,1.35,cd testlangs/csharp && DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 LIBRARY_PATH=/opt/homebrew/lib dotnet publish src/vitals-cs.csproj -c Release -p:Aot=true -o build --disable-build-servers -m:4
+mac,lisp,clean,6.06,cd testlangs/lisp && BUILD_DIR=$C/lisp XDG_CACHE_HOME=$C/xdg ./build.sh
+mac,lisp,noop,0.45,cd testlangs/lisp && BUILD_DIR=$C/lisp XDG_CACHE_HOME=$C/xdg ./build.sh
+gpu-box,zig,clean,114.10,cd testlangs/zig && ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$C/zig-global zig build -Drelease -j4
+gpu-box,zig,noop,0.05,cd testlangs/zig && ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$C/zig-global zig build -Drelease -j4
+gpu-box,zig-warm,clean,30.88,cd testlangs/zig && ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$WARM/zig-global zig build -Drelease -j4
+gpu-box,zig-warm,noop,0.04,cd testlangs/zig && ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$WARM/zig-global zig build -Drelease -j4
+gpu-box,rs,clean,19.58,cd testlangs/rust && CARGO_TARGET_DIR=$C/target CARGO_BUILD_BUILD_DIR=$C/build cargo build --release --offline -j 4
+gpu-box,rs,noop,0.05,cd testlangs/rust && CARGO_TARGET_DIR=$C/target CARGO_BUILD_BUILD_DIR=$C/build cargo build --release --offline -j 4
+gpu-box,c,clean,3.65,cd testlangs/c && make -j4
+gpu-box,c,noop,0.02,cd testlangs/c && make -j4
+gpu-box,cpp,clean,25.07,cd testlangs/cpp && make -j4
+gpu-box,cpp,noop,0.07,cd testlangs/cpp && make -j4
+gpu-box,odin,clean,33.77,cd testlangs/odin && ./build.sh release
+gpu-box,odin,noop,29.13,cd testlangs/odin && ./build.sh release
+gpu-box,go,clean,6.76,cd testlangs/go && GOCACHE=$C/go go build -p 4 -trimpath -ldflags=-s -o build/vitals-go ./cmd/vitals-go
+gpu-box,go,noop,0.05,cd testlangs/go && GOCACHE=$C/go go build -p 4 -trimpath -ldflags=-s -o build/vitals-go ./cmd/vitals-go
+gpu-box,nim,clean,16.00,cd testlangs/nim && NIMCACHE=$C/nim JOBS=4 ./build.sh release
+gpu-box,nim,noop,14.97,cd testlangs/nim && NIMCACHE=$C/nim JOBS=4 ./build.sh release
+gpu-box,swift,clean,58.26,cd testlangs/swift && swift build -c release -j 4 --static-swift-stdlib --scratch-path $C/swift
+gpu-box,swift,noop,0.52,cd testlangs/swift && swift build -c release -j 4 --static-swift-stdlib --scratch-path $C/swift
+gpu-box,objc,clean,10.10,cd testlangs/objc && make -j4
+gpu-box,objc,noop,0.03,cd testlangs/objc && make -j4
+gpu-box,ts,clean,0.45,cd testlangs/ts && BUN_INSTALL_CACHE_DIR=$C/bun ./build.sh linux
+gpu-box,ts,noop,0.32,cd testlangs/ts && BUN_INSTALL_CACHE_DIR=$C/bun ./build.sh linux
+gpu-box,py,clean,0.26,cd testlangs/python && python3 -m compileall -q -j 4 vitals_py
+gpu-box,py,noop,0.18,cd testlangs/python && python3 -m compileall -q -j 4 vitals_py
+gpu-box,java,clean,8.17,cd testlangs/java && ./build.sh
+gpu-box,java,noop,8.02,cd testlangs/java && ./build.sh
+gpu-box,cs,clean,15.20,cd testlangs/csharp && DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 dotnet publish src/vitals-cs.csproj -c Release -p:Aot=true -o build --disable-build-servers -m:4
+gpu-box,cs,noop,1.59,cd testlangs/csharp && DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 dotnet publish src/vitals-cs.csproj -c Release -p:Aot=true -o build --disable-build-servers -m:4
+gpu-box,kt,clean,92.95,cd testlangs/kotlin && mkdir -p $C/gradle/wrapper && ln -sfn $GRADLE_DISTS $C/gradle/wrapper/dists && GRADLE_USER_HOME=$C/gradle GRADLE_RO_DEP_CACHE=$GRADLE_RO ./gradlew --no-daemon --offline --no-build-cache --no-configuration-cache --max-workers=4 -Pkotlin.compiler.execution.strategy=in-process linkReleaseExecutableLinuxX64
+gpu-box,kt,noop,5.64,cd testlangs/kotlin && mkdir -p $C/gradle/wrapper && ln -sfn $GRADLE_DISTS $C/gradle/wrapper/dists && GRADLE_USER_HOME=$C/gradle GRADLE_RO_DEP_CACHE=$GRADLE_RO ./gradlew --no-daemon --offline --no-build-cache --no-configuration-cache --max-workers=4 -Pkotlin.compiler.execution.strategy=in-process linkReleaseExecutableLinuxX64
+gpu-box,ktjvm,clean,47.59,cd testlangs/kotlin && mkdir -p $C/gradle/wrapper && ln -sfn $GRADLE_DISTS $C/gradle/wrapper/dists && GRADLE_USER_HOME=$C/gradle GRADLE_RO_DEP_CACHE=$GRADLE_RO ./gradlew --no-daemon --offline --no-build-cache --no-configuration-cache --max-workers=4 -Pkotlin.compiler.execution.strategy=in-process ktjvmAot
+gpu-box,ktjvm,noop,5.09,cd testlangs/kotlin && mkdir -p $C/gradle/wrapper && ln -sfn $GRADLE_DISTS $C/gradle/wrapper/dists && GRADLE_USER_HOME=$C/gradle GRADLE_RO_DEP_CACHE=$GRADLE_RO ./gradlew --no-daemon --offline --no-build-cache --no-configuration-cache --max-workers=4 -Pkotlin.compiler.execution.strategy=in-process ktjvmAot
+gpu-box,lisp,clean,6.59,cd testlangs/lisp && BUILD_DIR=$C/lisp XDG_CACHE_HOME=$C/xdg ./build.sh
+gpu-box,lisp,noop,1.22,cd testlangs/lisp && BUILD_DIR=$C/lisp XDG_CACHE_HOME=$C/xdg ./build.sh
+gpu-box,zig,clean,125.10,cd testlangs/zig && ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$C/zig-global zig build -Drelease -j4
+gpu-box,zig,noop,0.04,cd testlangs/zig && ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$C/zig-global zig build -Drelease -j4
+gpu-box,zig-warm,clean,34.42,cd testlangs/zig && ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$WARM/zig-global zig build -Drelease -j4
+gpu-box,zig-warm,noop,0.05,cd testlangs/zig && ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$WARM/zig-global zig build -Drelease -j4
+gpu-box,rs,clean,20.92,cd testlangs/rust && CARGO_TARGET_DIR=$C/target CARGO_BUILD_BUILD_DIR=$C/build cargo build --release --offline -j 4
+gpu-box,rs,noop,0.05,cd testlangs/rust && CARGO_TARGET_DIR=$C/target CARGO_BUILD_BUILD_DIR=$C/build cargo build --release --offline -j 4
+gpu-box,c,clean,3.50,cd testlangs/c && make -j4
+gpu-box,c,noop,0.02,cd testlangs/c && make -j4
+gpu-box,cpp,clean,25.61,cd testlangs/cpp && make -j4
+gpu-box,cpp,noop,0.05,cd testlangs/cpp && make -j4
+gpu-box,odin,clean,30.63,cd testlangs/odin && ./build.sh release
+gpu-box,odin,noop,35.77,cd testlangs/odin && ./build.sh release
+gpu-box,go,clean,8.63,cd testlangs/go && GOCACHE=$C/go go build -p 4 -trimpath -ldflags=-s -o build/vitals-go ./cmd/vitals-go
+gpu-box,go,noop,0.09,cd testlangs/go && GOCACHE=$C/go go build -p 4 -trimpath -ldflags=-s -o build/vitals-go ./cmd/vitals-go
+gpu-box,nim,clean,17.75,cd testlangs/nim && NIMCACHE=$C/nim JOBS=4 ./build.sh release
+gpu-box,nim,noop,15.19,cd testlangs/nim && NIMCACHE=$C/nim JOBS=4 ./build.sh release
+gpu-box,swift,clean,53.38,cd testlangs/swift && swift build -c release -j 4 --static-swift-stdlib --scratch-path $C/swift
+gpu-box,swift,noop,0.38,cd testlangs/swift && swift build -c release -j 4 --static-swift-stdlib --scratch-path $C/swift
+gpu-box,objc,clean,7.08,cd testlangs/objc && make -j4
+gpu-box,objc,noop,0.02,cd testlangs/objc && make -j4
+gpu-box,ts,clean,0.29,cd testlangs/ts && BUN_INSTALL_CACHE_DIR=$C/bun ./build.sh linux
+gpu-box,ts,noop,0.29,cd testlangs/ts && BUN_INSTALL_CACHE_DIR=$C/bun ./build.sh linux
+gpu-box,py,clean,0.22,cd testlangs/python && python3 -m compileall -q -j 4 vitals_py
+gpu-box,py,noop,0.14,cd testlangs/python && python3 -m compileall -q -j 4 vitals_py
+gpu-box,java,clean,7.35,cd testlangs/java && ./build.sh
+gpu-box,java,noop,8.48,cd testlangs/java && ./build.sh
+gpu-box,cs,clean,18.89,cd testlangs/csharp && DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 dotnet publish src/vitals-cs.csproj -c Release -p:Aot=true -o build --disable-build-servers -m:4
+gpu-box,cs,noop,1.92,cd testlangs/csharp && DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 dotnet publish src/vitals-cs.csproj -c Release -p:Aot=true -o build --disable-build-servers -m:4
+gpu-box,kt,clean,118.42,cd testlangs/kotlin && mkdir -p $C/gradle/wrapper && ln -sfn $GRADLE_DISTS $C/gradle/wrapper/dists && GRADLE_USER_HOME=$C/gradle GRADLE_RO_DEP_CACHE=$GRADLE_RO ./gradlew --no-daemon --offline --no-build-cache --no-configuration-cache --max-workers=4 -Pkotlin.compiler.execution.strategy=in-process linkReleaseExecutableLinuxX64
+gpu-box,kt,noop,9.95,cd testlangs/kotlin && mkdir -p $C/gradle/wrapper && ln -sfn $GRADLE_DISTS $C/gradle/wrapper/dists && GRADLE_USER_HOME=$C/gradle GRADLE_RO_DEP_CACHE=$GRADLE_RO ./gradlew --no-daemon --offline --no-build-cache --no-configuration-cache --max-workers=4 -Pkotlin.compiler.execution.strategy=in-process linkReleaseExecutableLinuxX64
+gpu-box,ktjvm,clean,78.33,cd testlangs/kotlin && mkdir -p $C/gradle/wrapper && ln -sfn $GRADLE_DISTS $C/gradle/wrapper/dists && GRADLE_USER_HOME=$C/gradle GRADLE_RO_DEP_CACHE=$GRADLE_RO ./gradlew --no-daemon --offline --no-build-cache --no-configuration-cache --max-workers=4 -Pkotlin.compiler.execution.strategy=in-process ktjvmAot
+gpu-box,ktjvm,noop,10.00,cd testlangs/kotlin && mkdir -p $C/gradle/wrapper && ln -sfn $GRADLE_DISTS $C/gradle/wrapper/dists && GRADLE_USER_HOME=$C/gradle GRADLE_RO_DEP_CACHE=$GRADLE_RO ./gradlew --no-daemon --offline --no-build-cache --no-configuration-cache --max-workers=4 -Pkotlin.compiler.execution.strategy=in-process ktjvmAot
+gpu-box,lisp,clean,11.50,cd testlangs/lisp && BUILD_DIR=$C/lisp XDG_CACHE_HOME=$C/xdg ./build.sh
+gpu-box,lisp,noop,1.71,cd testlangs/lisp && BUILD_DIR=$C/lisp XDG_CACHE_HOME=$C/xdg ./build.sh
+gpu-box,c,clean,6.21,cd testlangs/c && make -j4
+gpu-box,c,noop,0.02,cd testlangs/c && make -j4
+gpu-box,go,clean,10.84,cd testlangs/go && GOCACHE=$C/go go build -p 4 -trimpath -ldflags=-s -o build/vitals-go ./cmd/vitals-go
+gpu-box,go,noop,0.09,cd testlangs/go && GOCACHE=$C/go go build -p 4 -trimpath -ldflags=-s -o build/vitals-go ./cmd/vitals-go
+gpu-box,objc,clean,12.36,cd testlangs/objc && make -j4
+gpu-box,objc,noop,0.03,cd testlangs/objc && make -j4
+gpu-box,ts,clean,0.39,cd testlangs/ts && BUN_INSTALL_CACHE_DIR=$C/bun ./build.sh linux
+gpu-box,ts,noop,0.38,cd testlangs/ts && BUN_INSTALL_CACHE_DIR=$C/bun ./build.sh linux
+gpu-box,py,clean,0.44,cd testlangs/python && python3 -m compileall -q -j 4 vitals_py
+gpu-box,py,noop,0.23,cd testlangs/python && python3 -m compileall -q -j 4 vitals_py
+gpu-box,java,clean,10.26,cd testlangs/java && ./build.sh
+gpu-box,java,noop,9.91,cd testlangs/java && ./build.sh
+gpu-box,lisp,clean,11.04,cd testlangs/lisp && BUILD_DIR=$C/lisp XDG_CACHE_HOME=$C/xdg ./build.sh
+gpu-box,lisp,noop,1.38,cd testlangs/lisp && BUILD_DIR=$C/lisp XDG_CACHE_HOME=$C/xdg ./build.sh

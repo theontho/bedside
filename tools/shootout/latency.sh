@@ -38,6 +38,8 @@ res="$out/$tag-latency.jsonl"
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/shootout-import.XXXXXX")
 cfg="$scratch/empty.toml"
 : > "$cfg"
+# SCRATCH_INTERVAL=N: the scratch daemons (and every client) get `interval = N`
+[ -n "${SCRATCH_INTERVAL:-}" ] && echo "interval = $SCRATCH_INTERVAL" > "$cfg"
 for i in $impls; do
   case $i in  # rs is vitals-rs (testlangs/rust); VITALS_RS_BIN overrides
     rs) b="$HOME/.local/bin/${VITALS_RS_BIN:-vitals-rs}" ;;
