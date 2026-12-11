@@ -449,6 +449,8 @@ function latencySections(D) {
   const rps = (r) => ROWS / (+r.ms_median / 1000);
   const mbsCell = (r) => fx(mbs(r), 1);
   const rpsCell = (r) => fx(rps(r) / 1000, 0) + "k";
+  // Runs per test, from the data (round 1 and 2: 10, import 5).
+  const nOf = (test) => { const ns = [...new Set(L.filter((r) => r.test === test).map((r) => r.n))]; return ns.length === 1 ? ns[0] : ns.join(" to "); };
 
   const chart = (id, test, { value, text, unit, better, title, tipExtra }) => {
     const hs = HOSTS;
@@ -467,7 +469,8 @@ function latencySections(D) {
     }));
     const el = $(id);
     renderPanels(el, panels, { title, better, tickFmt: unit === "rows/s" ? (t) => (t >= 1000 ? t / 1000 + "k" : String(t)) : null });
-    el.insertAdjacentHTML("afterbegin", legendHTML([`bar: ${better === "higher" ? "median throughput" : "median of 5 runs"} (${unit}); ${better} is better`, ...(better === "lower" ? [`<span class="whisk" aria-hidden="true"></span> fastest to slowest run`] : [])]));
+    const nRuns = nOf(test);
+    el.insertAdjacentHTML("afterbegin", legendHTML([`bar: ${better === "higher" ? `median throughput of ${nRuns} runs` : `median of ${nRuns} runs`} (${unit}); ${better} is better`, ...(better === "lower" ? [`<span class="whisk" aria-hidden="true"></span> fastest to slowest run`] : [])]));
   };
   chart("c-lat-first", "first-paint", { value: (r) => +r.ms_median, text: msCell, unit: "ms", better: "lower", title: "First paint" });
   chart("c-lat-export", "export-1d", { value: mbs, text: mbsCell, unit: "MB/s", better: "higher", title: "Export 1d throughput", tipExtra: (r) => `<br>output ${r.out_mb} MB` });
@@ -485,7 +488,7 @@ function latencySections(D) {
       if (lab.endsWith("MB/s")) return mbsCell(r);
       return msCell(r);
     })]);
-    html += table(["port", ...tests.map((t) => t[1])], trs, { caption: `<strong>${h.name}</strong> (median of 5, ms)`, numCols: tests.map((_, i) => i + 1) });
+    html += table(["port", ...tests.map((t) => t[1])], trs, { caption: `<strong>${h.name}</strong> (median of ${nOf("first-paint")}; import median of ${nOf("import")}; ms)`, numCols: tests.map((_, i) => i + 1) });
   }
   put("t-lat", details("Show the full latency tables (all three hosts)", html));
 }
@@ -667,14 +670,19 @@ function paritySections(D) {
     const notes = [...m.bad.map((b) => "Mac: " + b), ...g.bad.map((b) => "gpu-box: " + b)];
     return [langCell(l.id), m.txt, g.txt, notes.length ? notes.join("; ") : "none"];
   });
+  // gpu-box may still be an earlier run that covered fewer implementations
+  // (the site falls back to it until the current round's file exists).
+  const nImpl = (f) => new Set((D[f] || []).map((r) => lid(r.impl))).size;
+  const gpuOlder = nImpl("parity-gpu") < nImpl("parity-mac");
+  const gpuNote = gpuOlder ? ` The gpu-box column is the 7 December run, which covered ${nImpl("parity-gpu")} implementations (– = not in that run); this round's gpu-box run is not in yet.` : "";
   put("t-parity-sum", table(["implementation", "Mac", "gpu-box", "differences"], sTrs,
-    { caption: "Check groups matching the Zig reference (live-daemon rows and the auth group left out)", numCols: [1, 2] }));
+    { caption: "Check groups matching the Zig reference (live-daemon rows and the auth group left out)." + gpuNote, numCols: [1, 2] }));
 
   const label = { ok: "✓", identical: "✓", differs: "≠", crash: "✕" };
   const cls = { ok: "st-ok", identical: "st-ok", differs: "st-diff", crash: "st-crash" };
   const word = { ok: "ok", identical: "identical", differs: "differs", crash: "crash" };
-  const hostTables = [["parity-mac", "Mac (M1 Pro)"], ["parity-gpu", "gpu-box"]];
-  for (const [f, hn, id] of [["parity-mac", "Mac (M1 Pro)", "t-parity-mac"], ["parity-gpu", "gpu-box", "t-parity-gpu"]]) {
+  for (const [f, hn0, id] of [["parity-mac", "Mac (M1 Pro)", "t-parity-mac"], ["parity-gpu", "gpu-box", "t-parity-gpu"]]) {
+    const hn = f === "parity-gpu" && gpuOlder ? "gpu-box, 7 December run" : hn0;
     const checks = [...new Set(D[f].map((r) => r.check))];
     const trs = checks.map((c) => [esc(c), ...LANGS.filter((l) => D[f].some((x) => lid(x.impl) === l.id)).map((l) => {
       const r = D[f].find((x) => x.check === c && lid(x.impl) === l.id);
