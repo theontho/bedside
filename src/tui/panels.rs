@@ -6,7 +6,7 @@
 use super::btop::{self, PLAIN, Rect, Reg, Seg};
 use super::input::Act;
 use super::term::{Screen, Style};
-use super::{BLOCKS, Info, State, btheme, cut, privacy, sf, ulen};
+use super::{BLOCKS, Info, State, btheme, cut, sf, ulen};
 use crate::procs::{self, KEY_NAMES, Key};
 use crate::proto::Conn;
 use crate::sensors;
@@ -896,7 +896,7 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
     // columns (right to left priority: what is dropped first when narrow)
     let want: [(Col, usize, bool); 8] = [
         (Col::Pid, 8, true), // Linux pids reach 7 digits
-        (Col::User, 9, privacy() == 0 && w_ >= 66),
+        (Col::User, 9, cx.privacy == 0 && w_ >= 66),
         (Col::Cpu, 6, true),
         (Col::Mem, 7, true),
         (Col::Disk, 8, has(Key::Disk)),
@@ -934,7 +934,7 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
     {
         let mut x = 0;
         let hs = cx.title_st();
-        let prog = if privacy() == 0 && any_args && name_w >= 18 { "Program  Command" } else { "Program" };
+        let prog = if cx.privacy == 0 && any_args && name_w >= 18 { "Program  Command" } else { "Program" };
         if !on[0] {
             table_in.text(s, 0, 0, prog, hs);
             x = name_w;
@@ -1210,8 +1210,8 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail) {
     let st_ch = if row.state != '\0' { row.state } else { '-' };
     let thr = if row.threads > 0 { sf!(16, " thr {}", row.threads) } else { sf!(16, "") };
     let ppid = if row.ppid > 0 { sf!(16, " ppid {}", row.ppid) } else { sf!(16, "") };
-    let user = if privacy() == 0 && !row.user.is_empty() { sf!(24, " {}", row.user) } else { sf!(24, "") };
-    let name = if privacy() >= 2 { "process" } else { row.name.as_str() };
+    let user = if cx.privacy == 0 && !row.user.is_empty() { sf!(24, " {}", row.user) } else { sf!(24, "") };
+    let name = if cx.privacy >= 2 { "process" } else { row.name.as_str() };
     let l0 = sf!(128, "{} pid {}{ppid} state {st_ch}{thr}{user}", name, row.pid);
     g.text(s, 0, 0, cut(&l0, w), cx.title_st());
     if let Some((kpid, act)) = d.confirm {
@@ -1259,7 +1259,7 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail) {
     }
     // Line 2: full command line (when privacy == 0)
     if g.r.h >= 3 {
-        let cmd = if privacy() > 0 {
+        let cmd = if cx.privacy > 0 {
             "(hidden by privacy mode)"
         } else if !row.args.is_empty() {
             &row.args
@@ -1369,7 +1369,7 @@ fn proc_name(s: &mut Screen, in_: Reg, x: usize, y: usize, w: usize, vr: &ViewRo
         avail -= 1;
     }
     let masked = sf!(32, "process {}", i + 1);
-    let name: &str = if privacy() >= 2 {
+    let name: &str = if cx.privacy >= 2 {
         &masked
     } else if !row.name.is_empty() {
         &row.name
@@ -1386,7 +1386,7 @@ fn proc_name(s: &mut Screen, in_: Reg, x: usize, y: usize, w: usize, vr: &ViewRo
         }
         return;
     }
-    if privacy() > 0 || row.args.is_empty() {
+    if cx.privacy > 0 || row.args.is_empty() {
         return;
     }
     let room = avail.saturating_sub(nw + 2);
@@ -1592,7 +1592,7 @@ pub(crate) fn sensors_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rec
             let ent = &ents[e];
             let val = unit_text(cx, ent);
             let masked;
-            let label: &str = if privacy() >= 2 {
+            let label: &str = if cx.privacy >= 2 {
                 masked = super::fmt_cut(32, format_args!("{} {}", sp.name, k + 1));
                 &masked
             } else {

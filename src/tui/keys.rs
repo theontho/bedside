@@ -197,7 +197,7 @@ impl<'c> State<'c> {
                         self.show_help = false;
                     }
                     b'p' | b'P' => {
-                        set_privacy((privacy() + 1) % 3);
+                        self.privacy = (self.privacy + 1) % 3;
                         self.layout.valid = false;
                     }
                     b'W' | b'w' => self.save_btop_config(),
@@ -369,7 +369,7 @@ impl<'c> State<'c> {
                 }
                 b'f' | b'F' => self.toggle_fleet(),
                 b'p' | b'P' => {
-                    set_privacy((privacy() + 1) % 3);
+                    self.privacy = (self.privacy + 1) % 3;
                     self.layout.valid = false;
                 }
                 b'0' if self.show_menu => self.apply_preset(0),

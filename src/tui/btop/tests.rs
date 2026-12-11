@@ -853,14 +853,13 @@ fn privacy_2_shows_the_tailnet_traffic_as_vpn() {
     for sty in [ViewStyle::Btop, ViewStyle::Classic] {
         st.style = sty;
         for lvl in 0..3 {
-            super::super::set_privacy(lvl);
+            st.privacy = lvl;
             s.clear();
             st.draw(&mut s);
             assert_eq!(screen_has(&s, "tailscale"), lvl < 2, "{sty:?} {lvl}");
             assert_eq!(screen_has(&s, "vpn ▼"), lvl >= 2, "{sty:?} {lvl}");
         }
     }
-    super::super::set_privacy(0);
 }
 
 #[test]
@@ -873,7 +872,7 @@ fn privacy_modes_hide_names_then_hardware() {
         for (w, h) in [(200, 55), (120, 40), (60, 40), (160, 12)] {
             s.resize(w, h);
             for lvl in 0..3 {
-                super::super::set_privacy(lvl);
+                st.privacy = lvl;
                 s.clear();
                 st.draw(&mut s);
                 // the names are there to hide in the first place
@@ -891,7 +890,6 @@ fn privacy_modes_hide_names_then_hardware() {
             }
         }
     }
-    super::super::set_privacy(0);
 }
 
 #[test]

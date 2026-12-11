@@ -489,7 +489,7 @@ pub(crate) fn draw_touch_menu(st: &mut State, cx: &Ctx, s: &mut Screen) {
         y += row_h;
     }
     {
-        let pv_sub = match crate::tui::privacy() {
+        let pv_sub = match cx.privacy {
             0 => "off",
             1 => "hide names",
             _ => "hide all",
@@ -502,7 +502,7 @@ pub(crate) fn draw_touch_menu(st: &mut State, cx: &Ctx, s: &mut Screen) {
             "p",
             "PRIVACY",
             Some(pv_sub),
-            if crate::tui::privacy() > 0 { th.hi_fg } else { th.div_line },
+            if cx.privacy > 0 { th.hi_fg } else { th.div_line },
             cx.title_st(),
             Some(Act::Key(b'p')),
         );

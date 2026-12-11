@@ -11,7 +11,7 @@
 //! kind, plan limits at their highest use and the tokens/min line summed.
 use super::btop::Ctx;
 use super::term::{Color, Screen, Style};
-use super::{BLOCKS, ListScroll, Mode, SBuf, Tracks, btheme, more_tag, privacy, sf, ulen};
+use super::{BLOCKS, ListScroll, Mode, SBuf, Tracks, btheme, more_tag, sf, ulen};
 use crate::agents::report::{age, count, money, repo_label, short_model};
 use crate::json::{self, Value};
 use crate::proto::{self, Conn};
@@ -160,14 +160,14 @@ pub struct View {
 impl View {
     /// Ask for the live list at most every 2 s (without details at
     /// privacy 1 and above).
-    pub fn maybe_request(&mut self, cn: &mut Conn, o: &btheme::Opts) {
+    pub fn maybe_request(&mut self, cn: &mut Conn, o: &btheme::Opts, privacy: u8) {
         let now = sys::mono_ns();
         if self.last_req_ns != 0 && now - self.last_req_ns < 2_000_000_000 {
             return;
         }
         self.last_req_ns = now;
         let mut b = Vec::new();
-        proto::encode_agents_days(&mut b, 0, proto::AGENTS_PERIODS | o.rate_skip | if privacy() >= 1 { proto::AGENTS_NO_DETAILS } else { 0 }, o.agent_days);
+        proto::encode_agents_days(&mut b, 0, proto::AGENTS_PERIODS | o.rate_skip | if privacy >= 1 { proto::AGENTS_NO_DETAILS } else { 0 }, o.agent_days);
         let _ = cn.send(&b);
     }
 
@@ -413,7 +413,7 @@ impl View {
             super::section_rule(s, y, &sf!(72, " sessions {} · working {working} {hosts}", self.rows.len()));
             y += 1;
         }
-        let hide = privacy() >= 1;
+        let hide = cx.privacy >= 1;
         let has_jobs = self.rows.iter().any(|r| !r.jobs.is_empty());
         // columns: (title, width); dropped from the end of this priority list
         // as the window narrows; repo takes the rest
@@ -700,11 +700,9 @@ mod tests {
         // per-session sparkline drawn in the graph column
         assert!(row(&s, 3).contains('█'), "missing per-session sparkline: {}", row(&s, 3));
         assert!(row(&s, 11).starts_with("a back"), "{all}");
-        set_privacy_for_test(1);
         s.clear();
-        v.draw(&Ctx::DEFAULT, &mut s, "box", true, Some(true), &Zoom::default());
+        v.draw(&Ctx { privacy: 1, ..Ctx::DEFAULT }, &mut s, "box", true, Some(true), &Zoom::default());
         let all: String = (0..s.h).map(|y| row(&s, y) + "\n").collect();
-        set_privacy_for_test(0);
         assert!(!all.contains("proj") && !all.contains("Made-up"), "{all}");
         // zoomed mode: draws zoomed tok.* series for header and per-kind rows
         let mut tr = Tracks::default();
@@ -824,10 +822,6 @@ mod tests {
         o.on_agents(br#"{"t":1,"live":[],"today":[{"kind":"pi","tok":3}],"limits":[],"spark":[]}"#, 0);
         o.on_key(b'd');
         assert!(draw(&o, &mut s).contains(" today "));
-    }
-
-    fn set_privacy_for_test(l: u8) {
-        super::super::set_privacy(l);
     }
 
     /// Nothing is written outside the screen at any size, and the states

@@ -480,7 +480,7 @@ fn gpu_section(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) {
     let pre = row.prefix;
     // title: name, then "37% 61°C 182W" on the right
     let name = match st.gpus().nth(row.gi) {
-        Some(gp) if crate::tui::privacy() < 2 => sf!(48, "{}", gp.name),
+        Some(gp) if cx.privacy < 2 => sf!(48, "{}", gp.name),
         _ => sf!(48, "{}", &*row.label),
     };
     let util = if st.zoomed() { crate::tui::last_z(&st.z.gpu[row.gi][..st.z.n]) } else { row.util };

@@ -137,7 +137,7 @@ impl App<'_> {
             if self.st.show_agents
                 && let Some(cn) = self.st.conn.as_mut()
             {
-                self.st.agents.maybe_request(cn, self.st.look.opts());
+                self.st.agents.maybe_request(cn, self.st.look.opts(), self.st.privacy);
             }
             if !self.st.show_jobs
                 && !self.st.show_agents
@@ -157,7 +157,7 @@ impl App<'_> {
             let mut timeout: i32 = 1000;
             let sub = self.st.fleet_sub();
             if let Some(f) = self.st.fleet.as_mut() {
-                f.set_sub(sub, self.st.look.opts());
+                f.set_sub(sub, self.st.look.opts(), self.st.privacy);
                 f.fds(&mut pfds);
                 timeout = timeout.min(f.timeout_ms());
             }
@@ -300,7 +300,7 @@ impl App<'_> {
             if let Some(f) = st.fleet.as_mut() {
                 f.gather(3000);
                 if sub != fleet::Sub::Cards {
-                    f.gather_sub(sub, 3000, st.look.opts());
+                    f.gather_sub(sub, 3000, st.look.opts(), st.privacy);
                 }
             }
         } else {
@@ -321,7 +321,7 @@ impl App<'_> {
                         st.jobs.maybe_request(cn, st.info.get("job_groups") == Some("1"), st.look.opts().job_days);
                     }
                     if st.show_agents {
-                        st.agents.maybe_request(cn, st.look.opts());
+                        st.agents.maybe_request(cn, st.look.opts(), st.privacy);
                     }
                     let gone = matches!(cn.fill(200), Ok(false) | Err(ConnError::Io(_)) | Err(ConnError::Corrupt));
                     st.drain_frames();
@@ -476,7 +476,7 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
     }
     // from the resolved options: btop.conf's when following it
     st.sync_btop_opts();
-    set_privacy(opts.privacy);
+    st.privacy = opts.privacy.min(2);
     if let Some(s) = &opts.style {
         st.style = if s == "classic" { ViewStyle::Classic } else { ViewStyle::Btop };
     }

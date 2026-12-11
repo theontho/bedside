@@ -62,6 +62,9 @@ pub(crate) struct Ctx<'a> {
     /// boxes keep only their top rule with its tags; no sides or bottom, so
     /// the content gets the full edge-to-edge width and one more row per box.
     pub bare: bool,
+    /// Screenshot privacy (`State::privacy`): 1 hides host names and
+    /// addresses, 2 also hardware and OS identity.
+    pub privacy: u8,
 }
 
 pub const BARE_BELOW: usize = 64;
@@ -69,12 +72,12 @@ pub const BARE_BELOW: usize = 64;
 impl Ctx<'static> {
     /// btop's default palette and options, not bare (tests).
     #[cfg(test)]
-    pub const DEFAULT: Ctx<'static> = Ctx { th: &btheme::DEFAULT_THEME, o: &btheme::Opts::DEFAULT, bare: false };
+    pub const DEFAULT: Ctx<'static> = Ctx { th: &btheme::DEFAULT_THEME, o: &btheme::Opts::DEFAULT, bare: false, privacy: 0 };
 }
 
 impl<'a> Ctx<'a> {
-    pub fn new(th: &'a btheme::Theme, o: &'a btheme::Opts) -> Self {
-        Ctx { th, o, bare: false }
+    pub fn new(th: &'a btheme::Theme, o: &'a btheme::Opts, privacy: u8) -> Self {
+        Ctx { th, o, bare: false, privacy }
     }
 
     /// A region of the screen to draw in with this context.

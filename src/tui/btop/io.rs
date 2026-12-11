@@ -174,7 +174,7 @@ pub(super) fn disk_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut
             break;
         }
         if e.kind != DiskKind::Swap
-            && let Cow::Owned(m) = crate::tui::masked(2, "disk", ei + 1, &e.label)
+            && let Cow::Owned(m) = crate::tui::masked(cx.privacy, 2, "disk", ei + 1, &e.label)
         {
             e.label = Cow::Owned(m);
         }
@@ -289,7 +289,7 @@ fn disk_io_graphs(st: &State, s: &mut Screen, in_: Reg, disks: &[&str]) {
         }
         let g = in_.sub(0, y, in_.r.w, h);
         y += h;
-        let lbl = crate::tui::masked(2, "disk", di + 1, dev);
+        let lbl = crate::tui::masked(cx.privacy, 2, "disk", di + 1, dev);
         let rd = d.get(&sf!(96, "d.{dev}.r")).unwrap_or(0.0) * 1024.0;
         let wr = d.get(&sf!(96, "d.{dev}.w")).unwrap_or(0.0) * 1024.0;
         let util = d.get(&sf!(96, "d.{dev}.u"));
@@ -356,10 +356,10 @@ pub(super) fn net_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut 
     // title: "┐192.168.1.5┌" after the name; right: "┐sync┌┐en0┌"
     {
         let mut x = 2 + tag_width(&[("⁴", PLAIN), ("net", PLAIN)]);
-        let ip = if best.is_empty() || crate::tui::privacy() > 0 { "" } else { st.info.get2("addr.", best).unwrap_or("") };
+        let ip = if best.is_empty() || cx.privacy > 0 { "" } else { st.info.get2("addr.", best).unwrap_or("") };
         x += tag(cx, s, r, x, 0, col, &[(ip, cx.title_st())], false);
         let mut end = r.w - 1;
-        if crate::tui::privacy() < 2 && !best.is_empty() {
+        if cx.privacy < 2 && !best.is_empty() {
             let if_st = if pinned.is_some() { cx.hi_st() } else { cx.title_st() };
             let tw = tag_r(cx, s, r, end, 0, col, &[(best, if_st)], false);
             if tw > 0 {
@@ -380,7 +380,7 @@ pub(super) fn net_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut 
         if let Some((ts_rx, ts_tx)) = st.vpn_rates()
             && !cx.bare
         {
-            let tl = sf!(80, "{} ▼{} ▲{}", crate::tui::vpn_label(), cx.rate(ts_rx), cx.rate(ts_tx));
+            let tl = sf!(80, "{} ▼{} ▲{}", crate::tui::vpn_label(cx.privacy), cx.rate(ts_rx), cx.rate(ts_tx));
             ts_w = tag_r(cx, s, r, r.w - 1, r.h - 1, col, &[(&tl, cx.gtext())], true);
         }
         // Wi-Fi PHY on the bottom border when the shown interface is Wi-Fi:

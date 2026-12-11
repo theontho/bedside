@@ -468,7 +468,7 @@ impl View {
             }
             x += s.text(x, y, &super::fmt_cut(256, format_args!("{} {}", r.who, r.lease)), Style::DIM, w.saturating_sub(x));
             if !r.agent_kind.is_empty() && x + 4 < w {
-                let tag = if !r.agent_session.is_empty() && super::privacy() == 0 {
+                let tag = if !r.agent_session.is_empty() && cx.privacy == 0 {
                     sf!(48, " · {} {}", r.agent_kind, super::cut(&r.agent_session, 8))
                 } else {
                     sf!(48, " · {}", r.agent_kind)
