@@ -231,6 +231,68 @@ fn cost_of(x: Option<f64>) -> Option<f64> {
     x.filter(|c| c.is_finite() && *c >= 0.0).map(|c| c.min(1e12))
 }
 
+/// How a vendor's input count relates to its cache counts.
+#[derive(Clone, Copy)]
+enum Input {
+    /// fresh input only (Anthropic usage)
+    Fresh,
+    /// includes cache reads
+    WithReads,
+    /// includes cache reads and cache writes (OpenAI usage)
+    WithCache,
+}
+
+/// Where a vendor's usage object keeps each token count, in `Ctx::tot`
+/// order: input, cache read, output, reasoning, cache write. An empty path:
+/// the vendor has no such count.
+struct UsageKeys {
+    paths: [&'static [&'static str]; 5],
+    input: Input,
+}
+
+const CLAUDE_KEYS: UsageKeys = UsageKeys {
+    paths: [
+        &["input_tokens"],
+        &["cache_read_input_tokens"],
+        &["output_tokens"],
+        &["output_tokens_details", "thinking_tokens"],
+        &["cache_creation_input_tokens"],
+    ],
+    input: Input::Fresh,
+};
+const CODEX_KEYS: UsageKeys = UsageKeys {
+    paths: [&["input_tokens"], &["cached_input_tokens"], &["output_tokens"], &["reasoning_output_tokens"], &["cache_write_input_tokens"]],
+    input: Input::WithCache,
+};
+const PI_KEYS: UsageKeys = UsageKeys { paths: [&["input"], &["cacheRead"], &["output"], &["reasoning"], &["cacheWrite"]], input: Input::Fresh };
+const COPILOT_KEYS: UsageKeys =
+    UsageKeys { paths: [&["inputTokens"], &["cacheReadTokens"], &["outputTokens"], &["reasoningTokens"], &["cacheWriteTokens"]], input: Input::WithCache };
+const AGY_KEYS: UsageKeys =
+    UsageKeys { paths: [&["input_tokens"], &["cache_read_tokens"], &["output_tokens"], &["thinking_tokens"], &[]], input: Input::Fresh };
+const GROK_KEYS: UsageKeys =
+    UsageKeys { paths: [&["inputTokens"], &["cachedReadTokens"], &["outputTokens"], &["reasoningTokens"], &["cacheCreationTokens"]], input: Input::WithReads };
+
+impl UsageKeys {
+    /// The counts of `v`, in `Ctx::tot` order (missing or invalid: 0).
+    fn counts(&self, v: &Value) -> [u64; 5] {
+        self.paths.map(|p| if p.is_empty() { 0 } else { num(v, p) })
+    }
+
+    /// `Usage` (without a cost) of counts in `Ctx::tot` order.
+    fn usage_of(&self, c: [u64; 5]) -> Usage {
+        let inp = match self.input {
+            Input::Fresh => c[0],
+            Input::WithReads => c[0].saturating_sub(c[1]),
+            Input::WithCache => c[0].saturating_sub(c[1]).saturating_sub(c[4]),
+        };
+        Usage { inp, out: c[2], cache_r: c[1], cache_w: c[4], reason: c[3], cost: None }
+    }
+
+    fn usage(&self, v: &Value) -> Usage {
+        self.usage_of(self.counts(v))
+    }
+}
+
 fn text<'a>(v: &'a Value, path: &[&str]) -> &'a str {
     at(v, path).and_then(Value::as_str).unwrap_or("")
 }
@@ -460,17 +522,9 @@ fn claude(line: &[u8], ctx: &mut Ctx, seen: &mut Seen, out: &mut Found) {
         }
     }
     let model = text(m, &["model"]);
-    let cw = num(u, &["cache_creation_input_tokens"]);
-    let mut us = Usage {
-        inp: num(u, &["input_tokens"]),
-        out: num(u, &["output_tokens"]),
-        cache_r: num(u, &["cache_read_input_tokens"]),
-        cache_w: cw,
-        reason: num(u, &["output_tokens_details", "thinking_tokens"]),
-        cost: None,
-    };
+    let mut us = CLAUDE_KEYS.usage(u);
     let x = prices::Extra {
-        cw_1h: num(u, &["cache_creation", "ephemeral_1h_input_tokens"]).min(cw),
+        cw_1h: num(u, &["cache_creation", "ephemeral_1h_input_tokens"]).min(us.cache_w),
         fast: text(u, &["speed"]) == "fast",
         web_searches: num(u, &["server_tool_use", "web_search_requests"]),
         us_only: text(u, &["inference_geo"]) == "us",
@@ -568,15 +622,7 @@ fn codex(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
                 }
             }
             let Some(info) = p.get("info").filter(|i| matches!(i, Value::Obj(_))) else { return };
-            let f = |o: &Value| {
-                [
-                    num(o, &["input_tokens"]),
-                    num(o, &["cached_input_tokens"]),
-                    num(o, &["output_tokens"]),
-                    num(o, &["reasoning_output_tokens"]),
-                    num(o, &["cache_write_input_tokens"]),
-                ]
-            };
+            let f = |o: &Value| CODEX_KEYS.counts(o);
             let d = match info.get("total_token_usage") {
                 Some(t) => {
                     let now = f(t);
@@ -592,7 +638,7 @@ fn codex(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
                 None => info.get("last_token_usage").map(f).unwrap_or_default(),
             };
             // input includes the cached part (OpenAI usage)
-            let mut us = Usage { inp: d[0].saturating_sub(d[1]).saturating_sub(d[4]), out: d[2], cache_r: d[1], cache_w: d[4], reason: d[3], cost: None };
+            let mut us = CODEX_KEYS.usage_of(d);
             let model = ctx.model.clone();
             us.cost = prices::estimate(&model, &us, 0, false);
             push(ctx, out, ts, &model, us);
@@ -620,14 +666,7 @@ fn pi(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
         "message" => {
             let Some(m) = v.get("message") else { return };
             let Some(u) = m.get("usage").filter(|u| matches!(u, Value::Obj(_))) else { return };
-            let mut us = Usage {
-                inp: num(u, &["input"]),
-                out: num(u, &["output"]),
-                cache_r: num(u, &["cacheRead"]),
-                cache_w: num(u, &["cacheWrite"]),
-                reason: num(u, &["reasoning"]),
-                cost: cost_of(at(u, &["cost", "total"]).and_then(Value::as_f64)),
-            };
+            let mut us = Usage { cost: cost_of(at(u, &["cost", "total"]).and_then(Value::as_f64)), ..PI_KEYS.usage(u) };
             let model = text(m, &["model"]).to_string();
             if us.cost.is_none() {
                 us.cost = prices::estimate(&model, &us, 0, false);
@@ -663,16 +702,11 @@ fn copilot(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
                 }
                 ctx.seq = seq;
             }
-            let (cr, cw) = (num(u, &["cacheReadTokens"]), num(u, &["cacheWriteTokens"]));
             // inputTokens includes the cached and cache-written part
             let mut us = Usage {
-                inp: num(u, &["inputTokens"]).saturating_sub(cr).saturating_sub(cw),
-                out: num(u, &["outputTokens"]),
-                cache_r: cr,
-                cache_w: cw,
-                reason: num(u, &["reasoningTokens"]),
                 // what the call cost in AI credits, in billionths
                 cost: cost_of(at(u, &["copilotUsage", "totalNanoAiu"]).and_then(Value::as_f64).map(|n| n / 1e9 * prices::copilot_usd_per_credit())),
+                ..COPILOT_KEYS.usage(u)
             };
             let ts = time_of(v.get("timestamp")).unwrap_or(0);
             let model = text(u, &["model"]).to_string();
@@ -703,14 +737,7 @@ fn agy(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
         }
         ctx.seq = step;
     }
-    let mut us = Usage {
-        inp: num(&v, &["input_tokens"]),
-        out: num(&v, &["output_tokens"]),
-        cache_r: num(&v, &["cache_read_tokens"]),
-        cache_w: 0,
-        reason: num(&v, &["thinking_tokens"]),
-        cost: None,
-    };
+    let mut us = AGY_KEYS.usage(&v);
     let model = text(&v, &["model"]).to_string();
     us.cost = prices::estimate(&model, &us, 0, false);
     let ts = time_of(v.get("created_at")).unwrap_or(0);
@@ -749,15 +776,7 @@ pub fn grok_usage(text_: &str, ctx: &mut Ctx, out: &mut Found) {
     list.sort_by_key(|(n, _)| *n);
     for (n, t) in list {
         ctx.seq = n;
-        let cached = num(t, &["cachedReadTokens"]);
-        let us = Usage {
-            inp: num(t, &["inputTokens"]).saturating_sub(cached),
-            out: num(t, &["outputTokens"]),
-            cache_r: cached,
-            cache_w: num(t, &["cacheCreationTokens"]),
-            reason: num(t, &["reasoningTokens"]),
-            cost: cost_of(t.num_of("costUsdTicks").map(|x| x / 1e10)),
-        };
+        let us = Usage { cost: cost_of(t.num_of("costUsdTicks").map(|x| x / 1e10)), ..GROK_KEYS.usage(t) };
         let model = text(t, &["primaryModelId"]).to_string();
         push(ctx, out, time_of(t.get("endedAt")).unwrap_or(0), &model, us);
     }
@@ -1205,5 +1224,41 @@ mod tests {
             let want = line.windows(pat.len()).any(|w| w == pat.as_slice());
             assert_eq!(has(&line, &pat), want, "line={line:?} pat={pat:?}");
         }
+    }
+
+    /// Each vendor's key table puts each count in its own `Usage` field and
+    /// takes the cache counts out of an input that includes them.
+    #[test]
+    fn usage_keys_map_each_count() {
+        // counts in `Ctx::tot` order: input, cache read, output, reasoning, cache write
+        let vals = [1000u64, 100, 50, 7, 3];
+        let obj = |k: &UsageKeys| {
+            // nested objects for two-key paths
+            let mut top: Vec<(String, String)> = Vec::new();
+            for (p, v) in k.paths.iter().zip(vals) {
+                match p {
+                    [] => {}
+                    [a] => top.push((a.to_string(), v.to_string())),
+                    [a, b] => top.push((a.to_string(), format!("{{\"{b}\":{v}}}"))),
+                    _ => unreachable!(),
+                }
+            }
+            let body: Vec<String> = top.iter().map(|(k, v)| format!("\"{k}\":{v}")).collect();
+            json::parse(&format!("{{{}}}", body.join(","))).unwrap()
+        };
+        let u = |inp, cache_w| Usage { inp, out: 50, cache_r: 100, cache_w, reason: 7, cost: None };
+        for (name, k, want) in [
+            ("claude", &CLAUDE_KEYS, u(1000, 3)),
+            ("codex", &CODEX_KEYS, u(897, 3)),
+            ("pi", &PI_KEYS, u(1000, 3)),
+            ("copilot", &COPILOT_KEYS, u(897, 3)),
+            ("agy", &AGY_KEYS, u(1000, 0)),
+            ("grok", &GROK_KEYS, u(900, 3)),
+        ] {
+            assert_eq!(k.usage(&obj(k)), want, "{name}");
+        }
+        // an input below its cache counts (a broken log) does not wrap
+        assert_eq!(CODEX_KEYS.usage_of([5, 100, 0, 0, 3]).inp, 0);
+        assert_eq!(GROK_KEYS.usage_of([5, 100, 0, 0, 3]).inp, 0);
     }
 }
