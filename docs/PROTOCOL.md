@@ -1,11 +1,10 @@
-# bedside daemon protocol (version 2)
+# bedside daemon protocol (version 3)
 
 The daemon serves a **read-only** binary protocol on a Unix socket (default
 `$XDG_RUNTIME_DIR/bedside.sock`, else `<data>/sock`, mode 0600) and on optional
 TCP listeners (`[api] listen = ["100.x.y.z:7777"]`). TCP clients can be
 required to authenticate with a per-client token (see
-[Authentication](#authentication-protocol-version-2)); version 2 differs
-from version 1 only in that handshake. All integers are little-endian.
+[Authentication](#authentication)). All integers are little-endian.
 
 ## Framing
 
@@ -42,7 +41,15 @@ Limits:
   longest-idle client that has not subscribed; only if all 64 are
   subscribed is the new connection closed at once.
 
-## Authentication (protocol version 2)
+## Over a byte stream
+
+`bedside connect --stdio` copies bytes unchanged between stdin/stdout and the
+daemon's local socket, so the same frames run over any transport that gives
+a pair of pipes, such as `ssh HOST bedside connect --stdio`. The daemon sees
+a local client: no authentication step. The connection ends when the daemon
+closes it; the end of stdin half-closes it.
+
+## Authentication
 
 TCP clients can be required to prove they hold a per-client secret before
 anything else is served. The Unix socket never asks: its file mode already
@@ -56,8 +63,10 @@ link for that).
 | mode | TCP clients |
 |------|-------------|
 | `required` | must authenticate first; anything else gets `E AuthRequired` and the connection is closed |
-| `optional` | a client that offers a token is checked (a wrong one is refused); one that does not is served and logged (at most once a minute per address) |
-| `off` | no authentication: protocol version 1 behaviour |
+| `off` | no authentication: every request is served |
+
+Any other value (including the former `optional`) is a config error and
+the daemon does not start.
 
 When `auth` is not set it is `required` if the tokens file exists and `off`
 (with a warning at start when TCP listeners are configured) if it does not.
@@ -82,18 +91,17 @@ a   (no payload)                  ->
                                   <-    A   u8 mode, 32-byte nonce
 h   str16 name, 32-byte MAC       ->
                                   <-    K   name           (or E, then close)
-i, s, q, ... as in version 1
+i, s, q, ... (see Requests)
 ```
 
-- `a` asks for a challenge. `A` carries the daemon's mode (`0` off, `1`
-  optional, `2` required) and, unless the mode is 0, a nonce from the OS
+- `a` asks for a challenge. `A` carries the daemon's mode (`0` off, `2`
+  required; `1` is not used) and, with mode 2, a nonce from the OS
   random source, new for every connection. On the Unix socket and with auth
   off the answer is `A` with mode 0 and no nonce: nothing more is needed.
 - `h` answers with the client's name and
   `MAC = HMAC-SHA256(secret, nonce || "bedside-auth-v1")` (32 bytes). The
   daemon compares it in constant time (an unknown name costs the same HMAC)
-  and answers `K` with the name; from then on the connection is served as
-  in version 1.
+  and answers `K` with the name; from then on every request is served.
 - Each nonce takes one response, and each connection gets one challenge.
   A response seen on the network is useless on another connection, whose
   nonce differs.
@@ -104,7 +112,7 @@ reset):
 
 | `E` text | when |
 |----------|------|
-| `AuthRequired` | auth = required and the first request is not `a` (e.g. a version 1 client) |
+| `AuthRequired` | auth = required and the first request is not `a` |
 | `AuthFailed` | unknown name, wrong or revoked secret |
 | `AuthCorrupt` | a malformed `h` |
 | `AuthState` | `h` without a challenge, a second `a`, or `a` after authenticating |
@@ -120,15 +128,10 @@ failures within 10 minutes block it for 5 minutes (`E RateLimited` at `a`).
 A success clears its record. Failures are logged with the address and the
 claimed name, never the MAC; the daemon keeps at most 256 addresses.
 
-**Old and new clients and daemons.**
-
-| client | daemon | result |
-|--------|--------|--------|
-| version 1 | version 2, auth off or optional | served as before (optional logs it) |
-| version 1 | version 2, auth required | its first request gets `E AuthRequired`, then the connection closes; no hang |
-| version 2 | version 1 | `a` gets `E UnknownRequest` (any `E` that is not one of the names above): the client goes on without auth |
-| version 2, no token | version 2, required | the client stops after `A` and reports that the host needs a token |
-| version 2, token | version 2, optional | the token is checked; a wrong one fails rather than falling back |
+**Clients.** A client always starts with `a`. Mode 0 (no nonce): it goes
+on without a token. Mode 2 without a token for the host: it stops after
+`A` and reports that the host needs a token. Any `E` during the handshake
+is an authentication failure.
 
 Clients show an authentication failure as its own state ("auth failed"),
 not as an unreachable host, and do not retry it on their own: retries
@@ -142,18 +145,17 @@ would only run into the rate limit.
 | `h`  | auth response | str16 name, 32-byte HMAC | `K`, or `E` and close |
 | `i`  | info        | none | `I` |
 | `s`  | subscribe   | none | `D`, then `L` every sample (and a new `D` before the first `L` whose directory changed) |
-| `q`  | query       | i64 start, i64 end, u32 step, u16 n, n × str16 name | `R` |
+| `c`  | query       | i64 start, i64 end, u32 step, u16 n, n × str16 name | `C`, or `R` when that is not larger |
 | `j`  | jobs        | i64 since (0 = live jobs only) | `J` |
-| `k`  | job series  | str16 key (lease id such as `L123`, or the job's unit name) | `R` (tier `job`) |
+| `k`  | job series  | str16 key (lease id such as `L123`, or the job's unit name) | `C` or `R` (tier `job`), as for `c` |
 | `p`  | processes   | u8 sort key (0 cpu, 1 mem, 2 disk, 3 net, 4 energy, 5 time), u16 n | `P` |
 | `n`  | sensors     | none | `N` |
 | `g`  | agents      | i64 since (0 = no per-day rows), u8 flags (1 = no details) | `G` |
 
-`p` and `n` are newer than protocol version 1 itself. A daemon that serves
-them says so in its info (`procs=…`, `sensors=1`); clients must not send
-them otherwise, since an older daemon answers an unknown request with `E`.
-Clients of an older daemon simply show no process or sensors box.
-Likewise `g` only when the info has `agents=`.
+The info says which of `p`, `n` and `g` a daemon serves (`procs=…`;
+`sensors=1`, absent where the platform has no sensor readings; `agents=…`,
+absent with `agents = false`); clients send them only then, and show no
+process, sensors or agents box otherwise.
 
 ### Processes (`p` → `P`)
 
@@ -183,8 +185,7 @@ procs=412                      processes seen
 unreadable=3                   processes whose counters could not be read (other users' on macOS)
 window=2.00                    seconds the rates are averaged over (0: first scan, no rates)
 interval=2                     seconds between the daemon's scans now (2, or 4 above ~1,000
-                               processes); clients need not ask more often. Absent from
-                               older daemons: assume 2
+                               processes); clients need not ask more often
 e12span=3600                   macOS: seconds the e12 column covers (the daemon's 12-hour
                                energy ledger has run this long, at most 43200; 0 or absent:
                                no ledger yet)
@@ -197,13 +198,10 @@ The second line continues the same row (one line per process on the wire).
 `time_s` is cumulative CPU time (user + system, seconds, TIME+);
 `read_total`/`write_total` are cumulative disk bytes (`-` where the rate is
 not readable either), `rx_total`/`tx_total` cumulative network bytes of the
-open sockets (macOS nettop, only while sorting by network). Daemons that send
-`time_s` list `time` in `keys=` and in the info's `procs=`, and accept it as
-sort key 5 (`p` key byte); older daemons answer key 5 with `sort=cpu`.
-Clients of older daemons see these columns missing and treat them as `-`.
+open sockets (macOS nettop, only while sorting by network). Sort key 5
+(`p` key byte) sorts by `time_s`.
 
-The last three columns (`gpu%`, `e12_J`, `sleep`) are macOS only (`-` elsewhere and from older
-daemons):
+The last three columns (`gpu%`, `e12_J`, `sleep`) are macOS only (`-` elsewhere):
 
 - `gpu%`: share of wall time the GPU ran this process's work over the scan
   window, from the `accumulatedGPUTime` (ns) of each of its Metal clients
@@ -225,7 +223,7 @@ on Linux, net everywhere but macOS). `cpu%` is of one core (can exceed 100).
 `ri_phys_footprint`). `args` is the command line (spaces between arguments)
 and is sent only to Unix-socket clients unless `[api] proc_args = "all"`
 (`"none"` never sends it): command lines can carry secrets, and a TCP client
-may be unauthenticated (auth off or optional). More columns may be appended; clients must ignore
+may be unauthenticated (auth off). More columns may be appended; clients must ignore
 them.
 
 ### Sensors (`n` → `N`)
@@ -284,10 +282,11 @@ is included. Unknown names yield a series with scale 0 and no data.
 | `D`  | directory | u32 generation, u16 n, n × (str16 name, u32 scale) |
 | `L`  | live sample | i64 t, u16 n, n × i32 value (index = directory position; `NONE` = -2147483648 missing) |
 | `R`  | result | i64 start, u32 step, u32 nb, str16 tier, u16 ns, then per series: str16 name, u32 scale, nb × (i32 n, i32 min, i32 avg, i32 max) |
+| `C`  | compact result | as `R`, but per series: str16 name, u32 scale, u32 len, then `len` bytes of packed buckets (below) |
 | `J`  | jobs | JSON: `{"live":[...],"done":[...],"agent_coord":true}` |
 | `P`  | processes | text (see "Processes") |
 | `N`  | sensors | text (see "Sensors") |
-| `A`  | auth challenge | u8 mode (0 off, 1 optional, 2 required), 32-byte nonce unless mode 0 |
+| `A`  | auth challenge | u8 mode (0 off, 2 required), 32-byte nonce with mode 2 |
 | `K`  | authenticated | text, the client's token name |
 | `E`  | error | text (error name) |
 
@@ -297,6 +296,18 @@ samples. `avg` is the n-weighted mean, rounded. The directory only grows
 while the daemon runs (new disks, interfaces or GPUs append entries); the
 generation number changes whenever it does. An `L` frame may have fewer
 values than the directory has entries; missing trailing values are `NONE`.
+
+`C` carries the same buckets as `R` in less space (a 7-day query of every
+series is about a seventh of the `R` size, as most buckets are empty or
+close to the one before). Its packed buckets are, for each bucket with
+`n > 0`: varint count of empty buckets before it, varint `n`, svarint
+`avg` minus the previous such bucket's `avg` (0 before the first), svarint
+`avg - min`, svarint `max - avg`; then the varint count of trailing empty
+buckets, if any. (varint: unsigned LEB128; svarint: zigzag, then varint.)
+The daemon answers with `R` instead when that would be no larger, so an
+answer never exceeds the `R` size the limits are stated in. Clients accept
+both. (Protocol 2 had a query `q` answered only by `R`; it is gone, and a
+daemon answers it `E` `UnknownRequest`.)
 
 ### `J` objects
 
@@ -350,8 +361,8 @@ A daemon with tracking off answers `E` `NoAgents`.
 |-----|---------|---------|
 | `host` | `gpu-box` | hostname |
 | `version` | `0.1.0` | bedside version |
-| `proto` | `2` | protocol version (2: TCP authentication) |
-| `auth` | `required` | the TCP auth mode: `required`, `optional` or `off` |
+| `proto` | `3` | protocol version (2: TCP authentication; 3: the query is `c`, answered in packed form) |
+| `auth` | `required` | the TCP auth mode: `required` or `off` |
 | `interval` | `1` | raw sampling interval, seconds |
 | `source` | `daemon` | `daemon`, or `local` in a standalone TUI |
 | `os` | `linux` | `linux` or `macos` |
@@ -365,15 +376,15 @@ A daemon with tracking off answers `E` `NoAgents`.
 | `fs.<label>.dev` | `fs.nas.dev=sdb,sdc,sdd` | block devices (`d.<d>` series) under the filesystem: the disk of a partition, the slaves of a dm/md device, the member disks of a ZFS pool (Linux) |
 | `boot` | `1795946074` | boot time, Unix seconds (uptime = sample time − boot) |
 | `addr.<if>` | `addr.eth0=192.168.1.5` | first IPv4 address of the interface when the host description was made |
-| `rapl` | `helper` | how CPU package power is read: `direct`, `helper`, `helper-legacy` |
+| `rapl` | `helper` | how CPU package power is read: `direct`, `helper` |
 | `note.rapl` | text | why CPU power is unavailable |
 | `nvml_paged_kib` | `18868` | NVML init memory paged out at start |
 | `price_per_kwh`, `currency` | `0.55`, `$` | from the config |
 | `baseline_watts`, `psu_efficiency` | `30`, `0.9` | wall-power estimate parameters |
-| `jobs` | `1` or `0` | `1`: per-job tracking of agent-coord leases is active (Linux: cgroups; macOS: process trees); `0`: off (`jobs = false`). Daemons before this key are older |
+| `jobs` | `1` or `0` | `1`: per-job tracking of agent-coord leases is active (Linux: cgroups; macOS: process trees); `0`: off (`jobs = false`) |
 | `procs` | `cpu,mem,disk,energy` | the daemon answers `p`; the sort keys it supports |
 | `sensors` | `1` | the daemon answers `n` |
-| `agents` | `claude,codex` or `none` | the daemon answers `g`; the agents with logs on the host |
+| `agents` | `claude,codex` or `none` | the daemon answers `g`; the agents with logs on the host (absent: `agents = false`) |
 | `fan.N`, `fan.N.max` | `fan.0=Fan 1`, `fan.0.max=5779` | label and maximum rpm of fan series `fan.N` |
 
 Unknown keys must be ignored.
@@ -410,7 +421,6 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `arc.size` | MiB | 1 | ZFS ARC; `arc.hit` % |
 | `d.<d>.r`, `d.<d>.w` | KiB/s | 1 | 2 significant digits |
 | `d.<d>.u` | % | 1 | busy time |
-| `d.<d>.io` | KiB/s | 1 | reads and writes together; only in data imported from host-telemetry on macOS |
 | `n.<if>.rx`, `n.<if>.tx` | KiB/s | 1 | 2 significant digits; physical interfaces plus Tailscale and WireGuard (Linux), Wi-Fi/Ethernet/Tailscale (macOS); loopback, veth, docker and bridges are skipped |
 | `n.<if>.rxtot`, `n.<if>.txtot` | MiB | 1 | bytes received / sent since the interface came up (normally boot) |
 | `t.cpu`, `t.nvmeN`, `t.<d>`, `t.agpu`, `t.ssd`, `t.batt` | °C | 1 | |
@@ -460,41 +470,17 @@ On macOS every physical disk is a `d.<d>` series (up to 16): disks are
 looked for again every 60 s, so an external drive attached later is added
 once it has done I/O. Disk images are skipped.
 
-### host-telemetry names
-
-`bedside import-host-telemetry` maps the older collector's columns to these
-series (each keeps its scale unless shown):
-
-| host-telemetry | bedside |
-|----------------|--------|
-| `cpu`, `usr`, `sys`, `iow`, `nic` | `cpu`, `cpu.usr`, `cpu.sys`, `cpu.iow`, `cpu.nice` |
-| `cmax`, `cbusy` | `cpu.max`, `cpu.nbusy` |
-| `load1`, `run`, `blk`, `forks`, `procs` | `load1`, `procs.run`, `procs.blk`, `forks`, `procs` |
-| `st.cpu`, `st.cpuf`, `st.mem`, `st.memf`, `st.io`, `st.iof` | `stall.cpu`, `stall.cpu.f`, `stall.mem`, `stall.mem.f`, `stall.io`, `stall.io.f`, and also `psi.*` (÷ 10, %) |
-| `psi.*` (avg10) | dropped: bedside keeps the exact totals above |
-| `mused`, `mavail`, `mcache`, `mwired`, `mcomp`, `mcsrc` | `mem.used`, `mem.avail`, `mem.cache`, `mem.wired`, `mem.comp`, `mem.comp.orig` |
-| `mpress`, `dcmp` | `mem.press`, `mem.dcmp` |
-| `swap`, `swin`, `swout`, `majflt`, `pgin` (macOS) | `swap.used`, `swap.in`, `swap.out`, `majflt`, `majflt` |
-| `zorig`, `zmem`, `arc` | `zram.orig`, `zram.mem`, `arc.size` |
-| `d.<d>.r/.w/.u`, `n.<if>.rx/.tx`, `t.*`, `gN.*`, `ag.*`, `p.*` | the same names |
-| `d.<d>.io` (macOS) | `d.<d>.io` |
-| `p.in`, `p.batt` | `p.in`, `batt.w` |
-| `therm`, `batt`, `ac` | `thermal`, `batt`, `ac` |
-| anything else | `ht.<name>` |
-
 Whole-machine power for cost figures is `p.wall` if present, else `p.sys`,
 else `(measured parts + baseline_watts) / psu_efficiency`, where parts are
 `p.apu`, or `p.cpu + p.gpu + p.ane + p.dram`, or `p.pkg + Σ gN.pw + Σ aN.pw`.
 
-## vitals-rapl helper protocol
+## bedside-rapl helper protocol
 
-`vitals-rapl` (installed with `cap_dac_read_search`) talks over its stdin and
+`bedside-rapl` (installed with `cap_dac_read_search`) talks over its stdin and
 stdout, one line each way:
 
-- at start it prints `<pkg_uj>\n`;
-- request `z\n` → `<pkg_uj> <core_uj> <pkg_max_uj> <core_max_uj>\n` (`-` for
-  an unavailable field);
-- any other line → `<pkg_uj>\n`;
+- each request line (bedside sends `z\n`) → `<pkg_uj> <core_uj> <pkg_max_uj>
+  <core_max_uj>\n`, `-` for an unavailable field;
 - it exits at EOF.
 
 Counters are the raw `energy_uj` values of `intel-rapl:0` and `intel-rapl:0:0`

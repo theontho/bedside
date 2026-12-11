@@ -8,6 +8,12 @@ today's `bedside`, and "bedside" for the Zig build is today's `vitals-zig`
 These are measurements and lessons from porting bedside to Rust 1.96.1. They
 are meant to compare directly with the [bedside DEV-NOTES](https://github.com/theontho/bedside/blob/24df663/docs/DEV-NOTES.md).
 
+They are a record of the port. bedside is now standalone: it shares the
+on-disk format and wire protocol with the frozen ports, but its output is no
+longer kept identical to Zig's (numbers, for one, round as Rust's `{:.N}`
+does), and the parity harness that compared them is gone
+([PARITY.md](PARITY.md) keeps its last results).
+
 The hosts:
 
 | host | hardware | notes |
@@ -51,8 +57,8 @@ Notes:
 | debug | 1.5 MB | — |
 | bedside (Zig) ReleaseSafe, for comparison | 822 KB | 1.05 MB |
 
-The release profile keeps `overflow-checks = true` on purpose, to match Zig
-ReleaseSafe: arithmetic overflow panics instead of wrapping silently.
+The release profile keeps `overflow-checks = true` on purpose: arithmetic
+overflow panics instead of wrapping silently.
 
 ## Dependencies
 
@@ -69,7 +75,6 @@ Deliberately **not** used, and written by hand instead:
 |---|---|
 | serde/serde_json | `json.rs`: a 250-line value parser and escaper for agent-coord's `state.json` and the jobs API |
 | crc32fast | a const-built table (`codec.rs`) |
-| lzma-rs | `import.rs`: an LZMA2 decoder of about 300 lines with Zig's rules (lzma-rs was used until December 2026; it did not check that a chunk's range coder ends at code 0, as liblzma and Zig do, and its state is not reachable from outside) |
 | crossterm/ratatui | `tui/term.rs`, about 290 lines: a cell grid with diffed output, the same design as `term.zig` |
 | core-foundation and io-kit-sys | `collect/darwin.rs`: hand-declared `extern "C"` and an RAII guard for CF objects |
 | nvml-wrapper | `collect/nvml.rs`: dlopen and the 15 functions actually used |
@@ -78,7 +83,7 @@ Deliberately **not** used, and written by hand instead:
 
 Each of these would have added tens to hundreds of crates, and binary size,
 for a few hundred lines saved. The Zig version has zero dependencies; Rust's
-std lacks only JSON, xz and the C bindings.
+std lacks only JSON and the C bindings.
 
 ## Code size
 
@@ -144,7 +149,7 @@ Development commands (not in the usage text):
 
 | command | does |
 |---|---|
-| `vitals-rs chunk-stats FILE.vch` | bytes and bits per value for each series (as Zig, except `mode`: Zig printed the first column's presence-run count there, not its mode byte) |
+| `vitals-rs chunk-stats FILE.vch` | bytes and bits per value for each series, and its first column's mode byte |
 | `vitals-rs bench-sample [-n N] [--sleep-ms MS]` | collector cost, per phase |
 | `vitals-rs bench-jobs [-n N]` | job-tracker tick cost, per phase |
 | `vitals-rs recode IN OUT` | decode and re-encode a chunk; reports whether the bytes are identical |

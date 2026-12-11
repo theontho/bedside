@@ -95,12 +95,12 @@ impl Nvml {
     pub fn load() -> Option<Nvml> {
         // SAFETY: every symbol is cast to the signature documented in nvml.h;
         // a library that found a GPU is never closed, so the pointers stay
-        // valid. As in Zig, a library that finds no GPU is shut down and
+        // valid. A library that finds no GPU is shut down and
         // unloaded: on a host with NVIDIA's userspace but no NVIDIA GPU,
         // nvmlInit's ~18 MiB would otherwise stay resident in the daemon.
         unsafe {
             // no NVIDIA kernel driver: nvmlInit would fail, and it loads
-            // libcuda first, which stays mapped after dlclose (as Zig)
+            // libcuda first, which stays mapped after dlclose
             if libc::access(c"/proc/driver/nvidia/version".as_ptr(), libc::F_OK) != 0 {
                 return None;
             }

@@ -14,7 +14,7 @@ Its only dependency is `libc`. It has three parts:
   classic view, a fleet view, process and sensors boxes, history zoom
   (live/1h/1d/1w/1mo) with scrollback, a per-job view, and a power and cost
   line.
-- **`bedside show | tail | summary | jobs | agents | export | status | fsck | import-host-telemetry`**
+- **`bedside show | tail | summary | jobs | agents | export | status | fsck`**
   report on the stored data; `bedside service enable` runs the daemon as a
   user service.
 
@@ -185,7 +185,7 @@ echo "deb [signed-by=/etc/apt/keyrings/bedside.asc] https://theontho.github.io/b
 sudo apt update && sudo apt install bedside
 ```
 
-Fedora and RHEL:
+Fedora:
 
 ```sh
 sudo curl -fsSL https://theontho.github.io/bedside/rpm/bedside.repo -o /etc/yum.repos.d/bedside.repo
@@ -253,8 +253,7 @@ Dependencies:
 
 - `libc`, for system calls.
 
-Everything else is written by hand, including CRC32, the xz/LZMA2 decoder
-for `import-host-telemetry`, JSON, the terminal UI, the plug's HTTP client
+Everything else is written by hand, including CRC32, JSON, the terminal UI, the plug's HTTP client
 and the macOS framework bindings. [docs/DEV-NOTES.md](docs/DEV-NOTES.md)
 explains why.
 
@@ -263,16 +262,19 @@ explains why.
 Since 2020 the RAPL energy counters are readable by root only. `bedside-rapl`
 is a tiny helper: it opens the counters, drops every capability, sets
 `no_new_privs` and then only answers "read the counter" requests over a pipe
-(protocol in [docs/PROTOCOL.md](docs/PROTOCOL.md#vitals-rapl-helper-protocol)).
-The helper is built from the Zig sources in testlangs/zig (Zig 0.17.1),
-where it keeps its old name, `vitals-rapl`; install it once as
-`bedside-rapl`:
+(protocol in [docs/PROTOCOL.md](docs/PROTOCOL.md#bedside-rapl-helper-protocol)).
+It is part of bedside: `install.sh`, the release archives and the Linux
+packages install it next to `bedside`, which looks for it there and in
+`/usr/local/bin`. Give it its capability once (again after each update,
+since a capability belongs to the file):
 
 ```sh
-cd testlangs/zig && zig build -Drelease
-sudo install -m 0755 zig-out/bin/vitals-rapl /usr/local/bin/bedside-rapl
-sudo setcap cap_dac_read_search=ep /usr/local/bin/bedside-rapl
+sudo setcap cap_dac_read_search=ep "$(dirname "$(command -v bedside)")/bedside-rapl"
 ```
+
+It is not granted by default: the counters were made root-only because
+other users can learn about the machine's work from its power use, and the
+capability lets any user who can run the helper read them.
 
 The daemon looks for the helper next to its own binary, then in
 `/usr/local/bin`. Without the helper, power figures cover the GPUs only.
@@ -370,7 +372,6 @@ bedside agents --live [--json] [--privacy 1]  running coding-agent sessions
 bedside export --since 2h [--until T] [--step 1m] [--metrics a,b] [--wall] --csv
 bedside fsck                                  verify every chunk (CRC and decode)
 bedside import-btop [--from PATH] [--theme T] import btop.conf + theme into config.toml
-bedside import-host-telemetry DIR             import the older Python collector's archives
 bedside service enable | disable | status | helper-plist
                                              the daemon as a user service (opt-in)
 bedside macos-helper [--socket P] [--gid G]   optional read-only root helper (macOS)
@@ -675,7 +676,7 @@ ttl = "15m"                   # TUI: how long a host you tab away from keeps its
 listen = ["100.64.0.1:7777"]  # read-only TCP API; retried every 30 s until it binds
 proc_args = "local"           # process command lines: "local" (local socket or pipe only), "all", "none"
 agent_details = "local"       # agent repos, paths and titles: "local" (local socket or pipe only), "all", "none"
-auth = "required"             # TCP clients: "required", "optional" or "off"; unset: required
+auth = "required"             # TCP clients: "required" or "off"; unset: required
                               # when the tokens file exists, else off (with a warning)
 tokens = "~/.config/bedside/tokens"   # client tokens (bedside token add NAME), mode 0600
 
@@ -703,6 +704,14 @@ without one, anything that can reach the port can read every series, the
 process list, jobs, disks, network and power, so bind it to a private
 interface such as a Tailscale address.
 
+### Over SSH
+
+`bedside connect --stdio` carries the protocol between its stdin and stdout
+and the host's local daemon socket. A client that already reaches a host
+over SSH runs `ssh HOST bedside connect --stdio` and talks to that host's
+daemon through it: no TCP listener, no token, and SSH authenticates and
+encrypts the traffic. It ends when the client closes its end.
+
 ### API tokens
 
 Each client that reads a host over TCP gets its own token on that host.
@@ -711,7 +720,7 @@ client answers with an HMAC-SHA256 of it, so no secret crosses the network
 and a captured answer cannot be replayed (the traffic itself is not
 encrypted). The local socket (the named pipe on Windows) never needs a
 token. The wire format is in
-[docs/PROTOCOL.md](docs/PROTOCOL.md#authentication-protocol-version-2).
+[docs/PROTOCOL.md](docs/PROTOCOL.md#authentication).
 
 On the host running the daemon (here `nas`), for a client called `laptop`:
 
@@ -749,18 +758,11 @@ address may retry after 1 s; five failures in 10 minutes block it for 5
 minutes. Failures are logged with the address and claimed name, never the
 secret.
 
-**Rolling it out across hosts.** `auth` defaults to `required` once a
-tokens file exists, so set it explicitly while upgrading:
-
-1. Upgrade every host to this version with `[api] auth = "optional"`:
-   old and new clients both work; clients without a token are logged
-   (`auth: serving a client without a token from …`, once a minute per
-   address).
-2. On each daemon host, `bedside token add` one token per client host, and
-   put the key files and `token = "file:…"` entries on the clients.
-3. Watch the daemon logs until no unauthenticated clients appear, then set
-   `auth = "required"` (or remove the line) and restart the daemons. An old
-   client then gets a clear `AuthRequired` error, not a hang.
+`auth` defaults to `required` once a tokens file exists, and `off` (with
+a warning when TCP listeners are configured) when it does not. Any other
+value, including the former `"optional"`, stops the daemon with a config
+error. A TCP request sent before authenticating gets `AuthRequired` and the
+connection closes.
 
 ## Storage
 
@@ -808,7 +810,8 @@ Measured on the machines it was developed on (details in
   eleven implementations, and why Rust was kept.
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md): post-shootout optimization
   benchmarks and the 3-host `bedside` vs `btop` comparison.
-- [parity/REPORT.md](parity/REPORT.md): the parity harness and its results.
+- [docs/PARITY.md](docs/PARITY.md): the parity audit of the implementations
+  against Zig, from the shootout (historical).
 
 ## Other implementations
 
@@ -825,10 +828,6 @@ socket, so it can run beside bedside.
 In the shootout documents and the parity report, written before the
 rename, "vitals-rs" (the Rust port) is today's `bedside`, and "vitals (Zig)"
 there is today's `vitals-zig`.
-
-`parity/run.sh` compares any set of implementations against the first one,
-by default `bedside` against Zig, C, Odin, Nim and Swift, each taken from
-PATH or else from its build directory under testlangs/.
 
 The shootout tools in tools/ and tools/shootout/ ran every implementation
 installed side by side as `vitals-<impl>` with its own service; they still

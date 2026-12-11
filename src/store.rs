@@ -116,7 +116,7 @@ impl ChunkWriter {
 // ---------------------------------------------------------------- reader
 
 pub struct Entry<'a> {
-    /// UTF-8 per FORMAT.md; invalid bytes are replaced (Zig keeps them raw)
+    /// UTF-8 per FORMAT.md; invalid bytes are replaced
     pub name: std::borrow::Cow<'a, str>,
     pub scale: u32,
     pub ncols: usize,
@@ -223,99 +223,6 @@ pub fn read_chunk(dir: &Path, start: i64) -> io::Result<Vec<u8>> {
     sys::read_file(dir.join(chunk_name(start)), 256 << 20)
 }
 
-// ---------------------------------------------------------------- batch
-
-/// Deferred durable writes, for `import-host-telemetry` (see "Durability of
-/// import-host-telemetry" in docs/FORMAT.md). A chunk written through a
-/// batch goes to its temp file `.tmp-<name>` with no sync and is not
-/// renamed; reads of it through the batch (`path`) see the temp file.
-/// `flush` full-syncs every pending temp file once, then renames the
-/// rollup-tier files and full-syncs their directories, then renames the raw
-/// chunks and full-syncs the raw directory. So until a flush the store is
-/// unchanged, a crash in a flush can leave rollups updated for raw hours
-/// that are still missing (an import run again writes those hours and the
-/// same buckets again) but never a raw chunk whose rollups were not
-/// written, and no rename can become durable ahead of its file's data.
-/// Dropping a batch without a flush deletes the pending temp files.
-pub struct Batch {
-    root: PathBuf,
-    pub pending: Vec<(PathBuf, String)>,
-}
-
-impl Batch {
-    /// Import flushes, at a whole raw hour or a whole source file, once this
-    /// many files are pending: about ten days of raw hours with their
-    /// rollups. Bounds the temp files, the batch's memory and the imported
-    /// data a crash can lose.
-    pub const LIMIT: usize = 256;
-
-    pub fn new(root: &Path) -> Self {
-        Batch { root: root.to_path_buf(), pending: Vec::new() }
-    }
-
-    fn tmp(dir: &Path, name: &str) -> PathBuf {
-        dir.join(format!(".tmp-{name}"))
-    }
-
-    fn find(&self, dir: &Path, name: &str) -> bool {
-        self.pending.iter().any(|(d, n)| d == dir && n == name)
-    }
-
-    /// The file to read for dir/name: its pending temp file, or itself.
-    pub fn path(&self, dir: &Path, name: &str) -> PathBuf {
-        if self.find(dir, name) { Self::tmp(dir, name) } else { dir.join(name) }
-    }
-
-    pub fn write(&mut self, dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
-        use std::io::Write;
-        if !self.find(dir, name) {
-            self.pending.push((dir.to_path_buf(), name.to_string()));
-        }
-        let mut f = crate::sys::private(std::fs::OpenOptions::new().write(true).create(true).truncate(true)).open(Self::tmp(dir, name))?;
-        f.write_all(data)
-    }
-
-    pub fn flush(&mut self) -> io::Result<()> {
-        if self.pending.is_empty() {
-            return Ok(());
-        }
-        let raw_dir = tier_dir(&self.root, "raw");
-        for (d, n) in &self.pending {
-            sys::fsync_path(Self::tmp(d, n))?;
-        }
-        sys::fsync_dir(&self.root); // tier directories this import created
-        for raw in [false, true] {
-            for (d, n) in &self.pending {
-                if (*d == raw_dir) == raw {
-                    std::fs::rename(Self::tmp(d, n), d.join(n))?;
-                }
-            }
-            for (i, (d, _)) in self.pending.iter().enumerate() {
-                if (*d == raw_dir) == raw && !self.pending[..i].iter().any(|(q, _)| q == d) {
-                    sys::fsync_dir(d);
-                }
-            }
-        }
-        self.pending.clear();
-        Ok(())
-    }
-}
-
-impl Drop for Batch {
-    fn drop(&mut self) {
-        for (d, n) in &self.pending {
-            let _ = std::fs::remove_file(Self::tmp(d, n));
-        }
-    }
-}
-
-fn write_chunk(batch: Option<&mut Batch>, dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
-    match batch {
-        Some(b) => b.write(dir, name, data),
-        None => sys::write_atomic(dir, name, data),
-    }
-}
-
 /// Move an unreadable chunk aside (name.bad) instead of overwriting it.
 pub fn preserve_corrupt(dir: &Path, start: i64) {
     let _ = std::fs::rename(dir.join(chunk_name(start)), dir.join(format!("{start}.vch.bad")));
@@ -370,12 +277,8 @@ impl Cols {
 
 /// Read the existing rollup chunk at `cstart`, if valid; a corrupt or
 /// mismatched one is moved aside. Its entries are read with `entries_of`.
-fn old_rollup(dir: &Path, tier: &Tier, cstart: i64, batch: Option<&Batch>) -> Option<Vec<u8>> {
-    let data = match batch {
-        Some(b) => sys::read_file(b.path(dir, &chunk_name(cstart)), 256 << 20),
-        None => read_chunk(dir, cstart),
-    }
-    .ok()?;
+fn old_rollup(dir: &Path, tier: &Tier, cstart: i64) -> Option<Vec<u8>> {
+    let data = read_chunk(dir, cstart).ok()?;
     match ChunkReader::open(&data) {
         Ok(o) if o.slots == tier.slots() && o.interval == tier.interval && o.start == cstart && o.kind == Kind::Rollup => {
             Some(data)
@@ -397,13 +300,12 @@ pub fn rollup_into(
     raw_start: i64,
     raw_interval: u32,
     raw: &[RawSeries],
-    batch: Option<&mut Batch>,
 ) -> io::Result<()> {
     let dir = tier_dir(root, tier.name);
     sys::mkdirp(&dir)?;
     let cstart = tier.chunk_start(raw_start);
     let slots = tier.slots() as usize;
-    let old_data = old_rollup(&dir, tier, cstart, batch.as_deref());
+    let old_data = old_rollup(&dir, tier, cstart);
     let mut w = ChunkWriter::new(Kind::Rollup, cstart, tier.interval, slots as u32);
     let mut cols = Cols::new(slots);
     let mut u = Vec::new();
@@ -428,90 +330,7 @@ pub fn rollup_into(
         bucketize(&mut cols, cstart, tier.interval, rs.vals, raw_start, raw_interval, rs.scale, rs.scale);
         w.add_series(scratch, rs.name, rs.scale, &cols.refs())?;
     }
-    write_chunk(batch, &dir, &chunk_name(cstart), &w.finish())
-}
-
-/// In-memory accumulator for a single rollup chunk across multiple raw hours
-/// (used by `import-host-telemetry` to avoid decoding and re-encoding the same
-/// day's 1m chunk and week's 15m chunk for every hour). Produces byte-identical
-/// chunks to repeated `rollup_into` calls.
-pub struct RollupAccum {
-    tier: Tier,
-    cstart: i64,
-    loaded: bool,
-    series: Vec<(String, u32, Cols)>,
-}
-
-impl RollupAccum {
-    pub fn new(tier: Tier) -> Self {
-        RollupAccum { tier, cstart: 0, loaded: false, series: Vec::new() }
-    }
-
-    pub fn add_hour(
-        &mut self,
-        scratch: &mut Scratch,
-        root: &Path,
-        raw_start: i64,
-        raw_interval: u32,
-        raw: &[RawSeries],
-        mut batch: Option<&mut Batch>,
-    ) -> io::Result<()> {
-        let cstart = self.tier.chunk_start(raw_start);
-        if self.loaded && self.cstart != cstart {
-            self.flush(scratch, root, batch.as_deref_mut())?;
-        }
-        let slots = self.tier.slots() as usize;
-        if !self.loaded {
-            self.cstart = cstart;
-            self.loaded = true;
-            self.series.clear();
-            let dir = tier_dir(root, self.tier.name);
-            sys::mkdirp(&dir)?;
-            if let Some(d) = old_rollup(&dir, &self.tier, cstart, batch.as_deref()) {
-                let mut o = entries_of(&d);
-                let mut u = Vec::new();
-                while let Ok(Some(e)) = o.next_entry() {
-                    let mut cols = Cols::new(slots);
-                    if decode_entry(&e, &mut cols.buf, slots, &mut u).is_err() {
-                        continue;
-                    }
-                    self.series.push((e.name.into_owned(), e.scale, cols));
-                }
-            }
-        }
-        let mut used = vec![false; raw.len()];
-        for (name, scale, cols) in &mut self.series {
-            if let Some(i) = take_raw(raw, &mut used, name) {
-                bucketize(cols, cstart, self.tier.interval, raw[i].vals, raw_start, raw_interval, *scale, raw[i].scale);
-            }
-        }
-        for (i, rs) in raw.iter().enumerate() {
-            if used[i] || rs.vals.iter().all(|&v| v == MISSING) {
-                continue;
-            }
-            let mut cols = Cols::new(slots);
-            bucketize(&mut cols, cstart, self.tier.interval, rs.vals, raw_start, raw_interval, rs.scale, rs.scale);
-            self.series.push((rs.name.to_string(), rs.scale, cols));
-        }
-        Ok(())
-    }
-
-    pub fn flush(&mut self, scratch: &mut Scratch, root: &Path, batch: Option<&mut Batch>) -> io::Result<()> {
-        if !self.loaded {
-            return Ok(());
-        }
-        let dir = tier_dir(root, self.tier.name);
-        sys::mkdirp(&dir)?;
-        let slots = self.tier.slots();
-        let mut w = ChunkWriter::new(Kind::Rollup, self.cstart, self.tier.interval, slots);
-        for (name, scale, cols) in &self.series {
-            w.add_series(scratch, name, *scale, &cols.refs())?;
-        }
-        write_chunk(batch, &dir, &chunk_name(self.cstart), &w.finish())?;
-        self.series.clear();
-        self.loaded = false;
-        Ok(())
-    }
+    sys::write_atomic(&dir, &chunk_name(cstart), &w.finish())
 }
 
 /// Overwrite the buckets covered by the raw window with n/min/avg/max of the
@@ -549,124 +368,6 @@ fn bucketize(cols: &mut Cols, cstart: i64, interval: u32, vals: &[i64], raw_star
         cols.col(COL_AVG)[b] = rescale(avg, from_scale, to_scale);
         cols.col(COL_MAX)[b] = rescale(hi, from_scale, to_scale);
     }
-}
-
-/// Pre-aggregated buckets for one series (e.g. imported rollups); buckets
-/// with n <= 0 are absent.
-pub struct BucketSeries<'a> {
-    pub name: &'a str,
-    pub scale: u32,
-    pub start: i64,
-    pub interval: u32,
-    pub n: &'a [i64],
-    pub min: &'a [i64],
-    pub avg: &'a [i64],
-    pub max: &'a [i64],
-}
-
-/// Merge pre-aggregated buckets into the `tier` chunk(s) they fall in:
-/// n summed, n-weighted avg, min of mins, max of maxes. Tier buckets that
-/// receive input are replaced, others kept. `in.interval` must divide the
-/// tier interval.
-pub fn merge_buckets(scratch: &mut Scratch, root: &Path, tier: &Tier, input: &[BucketSeries], mut batch: Option<&mut Batch>) -> io::Result<()> {
-    let dir = tier_dir(root, tier.name);
-    sys::mkdirp(&dir)?;
-    let mut lo = i64::MAX;
-    let mut hi = i64::MIN;
-    for bs in input.iter().filter(|b| !b.n.is_empty() && sys::sane_time(b.start)) {
-        lo = lo.min(tier.chunk_start(bs.start));
-        hi = hi.max(tier.chunk_start(bs.start.saturating_add((bs.n.len() as i64 - 1).saturating_mul(bs.interval as i64))));
-    }
-    if lo > hi {
-        return Ok(());
-    }
-    let slots = tier.slots() as usize;
-    let mut cols = Cols::new(slots);
-    let mut sums = vec![0f64; slots];
-    let mut hit = vec![false; slots];
-    let mut u = Vec::new();
-    let mut cstart = lo;
-    while cstart <= hi {
-        let old_data = old_rollup(&dir, tier, cstart, batch.as_deref());
-        let mut w = ChunkWriter::new(Kind::Rollup, cstart, tier.interval, slots as u32);
-        let mut used = vec![false; input.len()];
-        let mut any = false;
-        if let Some(d) = &old_data {
-            let mut o = entries_of(d);
-            while let Ok(Some(e)) = o.next_entry() {
-                if decode_entry(&e, &mut cols.buf, slots, &mut u).is_err() {
-                    continue;
-                }
-                for (i, bs) in input.iter().enumerate() {
-                    if !used[i] && bs.name == e.name.as_ref() {
-                        used[i] = true;
-                        combine(&mut cols, &mut sums, &mut hit, cstart, tier.interval, bs, e.scale);
-                    }
-                }
-                w.add_series(scratch, &e.name, e.scale, &cols.refs())?;
-                any = true;
-            }
-        }
-        for (i, bs) in input.iter().enumerate() {
-            if used[i] {
-                continue;
-            }
-            cols.buf.fill(MISSING);
-            if !combine(&mut cols, &mut sums, &mut hit, cstart, tier.interval, bs, bs.scale) {
-                continue;
-            }
-            w.add_series(scratch, bs.name, bs.scale, &cols.refs())?;
-            any = true;
-        }
-        if any {
-            write_chunk(batch.as_deref_mut(), &dir, &chunk_name(cstart), &w.finish())?;
-        }
-        cstart += tier.chunk_secs as i64;
-    }
-    Ok(())
-}
-
-/// Fold `bs` into the rollup columns of the chunk at `cstart`, replacing every
-/// bucket it has data for; returns whether any bucket received data.
-fn combine(cols: &mut Cols, sums: &mut [f64], hit: &mut [bool], cstart: i64, interval: u32, bs: &BucketSeries, to_scale: u32) -> bool {
-    let slots = cols.slots;
-    let cend = cstart + slots as i64 * interval as i64;
-    sums.fill(0.0);
-    hit.fill(false);
-    let mut touched = false;
-    if !sys::sane_time(bs.start) {
-        return false;
-    }
-    for (i, &n) in bs.n.iter().enumerate() {
-        if n <= 0 {
-            continue;
-        }
-        let t = bs.start + i as i64 * bs.interval as i64;
-        if t < cstart || t >= cend {
-            continue;
-        }
-        let b = (t - cstart).div_euclid(interval as i64) as usize;
-        if !hit[b] {
-            hit[b] = true;
-            cols.col(COL_N)[b] = 0;
-            cols.col(COL_MIN)[b] = i64::MAX;
-            cols.col(COL_MAX)[b] = i64::MIN;
-        }
-        cols.col(COL_N)[b] = cols.col(COL_N)[b].saturating_add(n);
-        let mn = rescale(bs.min[i], bs.scale, to_scale);
-        let mx = rescale(bs.max[i], bs.scale, to_scale);
-        cols.col(COL_MIN)[b] = cols.col(COL_MIN)[b].min(mn);
-        cols.col(COL_MAX)[b] = cols.col(COL_MAX)[b].max(mx);
-        sums[b] += rescale(bs.avg[i], bs.scale, to_scale) as f64 * n as f64;
-        touched = true;
-    }
-    for b in 0..slots {
-        if hit[b] {
-            let n = cols.col(COL_N)[b];
-            cols.col(COL_AVG)[b] = (sums[b] / n as f64).round() as i64;
-        }
-    }
-    touched
 }
 
 // ---------------------------------------------------------------- retention
@@ -1118,8 +819,8 @@ mod tests {
         let tiers = Tiers::default();
         let day: i64 = 1_796_515_200;
         let mut vals: Vec<i64> = (0..3600).collect();
-        rollup_into(&mut s, root, &tiers.m1, day, 1, &[RawSeries { name: "x", scale: 1, vals: &vals }], None).unwrap();
-        rollup_into(&mut s, root, &tiers.m15, day, 1, &[RawSeries { name: "x", scale: 1, vals: &vals }], None).unwrap();
+        rollup_into(&mut s, root, &tiers.m1, day, 1, &[RawSeries { name: "x", scale: 1, vals: &vals }]).unwrap();
+        rollup_into(&mut s, root, &tiers.m15, day, 1, &[RawSeries { name: "x", scale: 1, vals: &vals }]).unwrap();
         for (i, v) in vals.iter_mut().enumerate() {
             *v = if i < 600 { MISSING } else { 50 };
         }
@@ -1130,7 +831,6 @@ mod tests {
             day + 3600,
             1,
             &[RawSeries { name: "x", scale: 1, vals: &vals }, RawSeries { name: "y", scale: 10, vals: &vals }],
-            None,
         )
         .unwrap();
         let mut res = QueryResult::new(&["x", "y", "z"], day, day + 7200, 60, "1m");
@@ -1191,44 +891,6 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_changes_nothing_until_flush_then_renames_everything() {
-        let root = TmpDir::new("batch");
-        let refd = TmpDir::new("batchref");
-        let root = &root.0;
-        let mut s = Scratch::new();
-        let tiers = Tiers::default();
-        let day: i64 = 1_796_515_200;
-        let vals: Vec<i64> = (0..3600).collect();
-        let raw = [RawSeries { name: "x", scale: 1, vals: &vals }];
-        for k in 0..2 {
-            rollup_into(&mut s, &refd.0, &tiers.m1, day + k * 3600, 1, &raw, None).unwrap();
-            rollup_into(&mut s, &refd.0, &tiers.m15, day + k * 3600, 1, &raw, None).unwrap();
-        }
-        let m1 = tier_dir(root, "1m");
-        let name = chunk_name(day);
-        {
-            // dropped without a flush: no chunk, no temp file left
-            let mut b = Batch::new(root);
-            rollup_into(&mut s, root, &tiers.m1, day, 1, &raw, Some(&mut b)).unwrap();
-            assert!(!m1.join(&name).exists());
-        }
-        assert!(list_chunks(&m1).is_empty());
-        assert!(!m1.join(format!(".tmp-{name}")).exists());
-        let mut b = Batch::new(root);
-        for k in 0..2 {
-            rollup_into(&mut s, root, &tiers.m1, day + k * 3600, 1, &raw, Some(&mut b)).unwrap();
-            rollup_into(&mut s, root, &tiers.m15, day + k * 3600, 1, &raw, Some(&mut b)).unwrap();
-        }
-        assert_eq!(b.pending.len(), 2); // one file per tier, rewritten
-        assert!(!m1.join(&name).exists());
-        b.flush().unwrap();
-        assert!(b.pending.is_empty());
-        for (tn, cs) in [("1m", day), ("15m", tiers.m15.chunk_start(day))] {
-            assert_eq!(read_chunk(&tier_dir(root, tn), cs).unwrap(), read_chunk(&tier_dir(&refd.0, tn), cs).unwrap());
-        }
-    }
-
-    #[test]
     fn pick_tier_rules() {
         let t = Tiers::default();
         let now = 1_800_000_000;
@@ -1236,31 +898,6 @@ mod tests {
         assert_eq!(pick_tier(&t, now - 86400, 120, now).name, "1m");
         assert_eq!(pick_tier(&t, now - 40 * 86400, 1, now).name, "1m");
         assert_eq!(pick_tier(&t, now - 30 * 86400, 3600, now).name, "15m");
-    }
-
-    #[test]
-    fn merge_buckets_folds_1m_into_15m() {
-        let root = TmpDir::new("merge");
-        let mut scratch = Scratch::new();
-        let tiers = Tiers::default();
-        let start: i64 = 1_796_601_600;
-        let mut n = [60i64; 30];
-        let mn: Vec<i64> = (0..30).collect();
-        let av: Vec<i64> = (10..40).collect();
-        let mx: Vec<i64> = (100..130).collect();
-        n[5] = 0;
-        let bs = [BucketSeries { name: "cpu", scale: 10, start, interval: 60, n: &n, min: &mn, avg: &av, max: &mx }];
-        merge_buckets(&mut scratch, &root.0, &tiers.m15, &bs, None).unwrap();
-        let mut res = QueryResult::new(&["cpu"], start, start + 1800, 900, "15m");
-        query_files(&root.0, &tiers.m15, &mut res);
-        let s = res.find("cpu").unwrap();
-        assert_eq!(s.aggs[0].n, 14 * 60);
-        assert_eq!(s.aggs[0].min, 0);
-        assert_eq!(s.aggs[0].max, 114);
-        assert_eq!(s.aggs[1].n, 15 * 60);
-        assert_eq!(s.aggs[1].max, 129);
-        let want = (255 - 15) as f64 / 14.0;
-        assert!((s.aggs[0].sum / s.aggs[0].n as f64 - want).abs() <= 0.5);
     }
 
     #[test]

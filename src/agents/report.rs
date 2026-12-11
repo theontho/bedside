@@ -18,16 +18,16 @@ pub fn count(v: f64) -> String {
     } else if a >= 1e3 {
         (1e3, "k")
     } else {
-        return format!("{:.0}", sys::zf(v));
+        return format!("{:.0}", v);
     };
     let x = v / d;
-    if x.abs() >= 100.0 { format!("{:.0}{s}", sys::zf(x)) } else { format!("{:.1}{s}", sys::zf(x)) }
+    if x.abs() >= 100.0 { format!("{:.0}{s}", x) } else { format!("{:.1}{s}", x) }
 }
 
 pub fn money(c: Option<f64>) -> String {
     match c {
-        Some(c) if c >= 100.0 => format!("${:.0}", sys::zf(c)),
-        Some(c) => format!("${:.2}", sys::zf(c)),
+        Some(c) if c >= 100.0 => format!("${:.0}", c),
+        Some(c) => format!("${:.2}", c),
         None => "-".into(),
     }
 }
@@ -86,8 +86,8 @@ fn row_line(o: &mut String, key: &str, r: &Row) {
         count(r.tok[3]),
         count(r.tok[4]),
         money(r.cost),
-        format!("{:.0}", sys::zf(r.sessions)),
-        format!("{:.1}", sys::zf(r.active_min / 60.0)),
+        format!("{:.0}", r.sessions),
+        format!("{:.1}", r.active_min / 60.0),
         count(r.reqs)
     );
 }
@@ -130,7 +130,7 @@ pub fn run(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&st
                 sys::ucut(&repo, 28),
                 sys::ucut(short_model(r.str_of("model")), 16),
                 if start > 0 { age(now - start).to_string() } else { "-".into() },
-                r.num_of("cpu").map_or("-".into(), |c| format!("{:.0}", sys::zf(c))),
+                r.num_of("cpu").map_or("-".into(), |c| format!("{:.0}", c)),
                 r.num_of("rss").map_or("-".into(), |m| crate::tui::human(m, "").to_string()),
                 count(r.num_of("tok_min").unwrap_or(0.0)),
                 count(r.num_of("tok").unwrap_or(0.0)),
@@ -191,7 +191,7 @@ pub fn run(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&st
             if i > 0 {
                 o.push_str(" · ");
             }
-            let _ = write!(o, "{} {} {:.0}%", l.str_of("kind"), l.str_of("name"), sys::zf(l.num_of("used_pct").unwrap_or(0.0)));
+            let _ = write!(o, "{} {} {:.0}%", l.str_of("kind"), l.str_of("name"), l.num_of("used_pct").unwrap_or(0.0));
             let r = l.num_of("resets_at").unwrap_or(0.0) as i64;
             if r > now {
                 let _ = write!(o, " (resets {})", sys::fmt_local(r));

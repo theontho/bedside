@@ -1,12 +1,12 @@
 //! The btop view's process and sensors boxes: request state (answers from
 //! the daemon's `p` / `n` requests, or the local collector), key handling and
 //! drawing. Requests are sent only while a box is on screen and only to
-//! daemons that advertise them (`procs=` / `sensors=1` info keys), so older
-//! daemons never see an unknown request.
+//! daemons that advertise them (`procs=` / `sensors=1` info keys: no
+//! sensors on Windows, nothing before the host's info has arrived).
 use super::btop::{self, Rect, Reg, Seg, PLAIN};
 use super::input::Act;
 use super::term::{Screen, Style};
-use super::{BLOCKS, Info, State, cut, human, privacy, sf, ulen, zf};
+use super::{BLOCKS, Info, State, cut, human, privacy, sf, ulen};
 use crate::procs::{self, KEY_NAMES, Key};
 use crate::proto::Conn;
 use crate::sensors;
@@ -83,9 +83,43 @@ pub struct PanelState {
     proc_hist: HashMap<i32, VecDeque<f32>, sys::FastBuildHasher>,
 }
 
+/// A host's last process list and sensor readings, kept in the host cache.
+#[derive(Default)]
+pub struct PanelData {
+    hdr: procs::Header,
+    rows: Vec<procs::Row>,
+    have_procs: bool,
+    ents: Vec<sensors::Entry>,
+    have_sensors: bool,
+    proc_hist: HashMap<i32, VecDeque<f32>, sys::FastBuildHasher>,
+}
+
 impl PanelState {
     pub fn new() -> Self {
         PanelState { visible: 20, ..Default::default() }
+    }
+
+    /// The host's process and sensor data, moved out for the host cache.
+    pub fn take_data(&mut self) -> PanelData {
+        PanelData {
+            hdr: std::mem::take(&mut self.hdr),
+            rows: std::mem::take(&mut self.rows),
+            have_procs: self.have_procs,
+            ents: std::mem::take(&mut self.ents),
+            have_sensors: self.have_sensors,
+            proc_hist: std::mem::take(&mut self.proc_hist),
+        }
+    }
+
+    /// Show a cached host's process and sensor data until fresh answers
+    /// arrive (after `reset`, which asks for them at once).
+    pub fn restore_data(&mut self, d: PanelData) {
+        self.hdr = d.hdr;
+        self.rows = d.rows;
+        self.have_procs = d.have_procs;
+        self.ents = d.ents;
+        self.have_sensors = d.have_sensors;
+        self.proc_hist = d.proc_hist;
     }
 
     /// Another host: nothing of the previous one stays.
@@ -155,8 +189,8 @@ impl PanelState {
     /// Ask the daemon for what the visible boxes show: processes every
     /// sampling interval, at least 2 s and at least the daemon's scan
     /// interval (`interval=` in the P header: 4 s on hosts with many
-    /// processes), sensors every 5 s. Old daemons (no info key) are never
-    /// asked.
+    /// processes), sensors every 5 s. A host whose info does not offer a
+    /// box is never asked for it.
     pub fn maybe_request(&mut self, cn: &mut Conn, info: &Info, interval_s: u32) {
         let now = sys::mono_ns();
         // the first answer after a pause has no rates (window=0): ask again
@@ -946,8 +980,8 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
                 Col::Cpu => {
                     let c = cpu_shown(row.cpu, cores);
                     let t = match c {
-                        Some(v) if v >= 100.0 => sf!(24, "{:.0}", zf(v)),
-                        Some(v) => sf!(24, "{:.1}", zf(v)),
+                        Some(v) if v >= 100.0 => sf!(24, "{:.0}", v),
+                        Some(v) => sf!(24, "{:.1}", v),
                         None => sf!(24, "-"),
                     };
                     table_in.text_r(s, x + cw, y, &t, btop::pct_style(c.map(|v| v.min(100.0))));
@@ -959,7 +993,7 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
                 Col::Mem => {
                     let t = match row.mem {
                         Some(v) if pv.mem_pct => match mem_total_bytes {
-                            Some(tot) => sf!(24, "{:.1}%", zf(v / tot * 100.0)),
+                            Some(tot) => sf!(24, "{:.1}%", v / tot * 100.0),
                             None => human(v, ""),
                         },
                         Some(v) => human(v, ""),
@@ -977,8 +1011,8 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
                 }
                 Col::Energy => {
                     let t = match row.watts {
-                        Some(v) if v >= 10.0 => sf!(24, "{:.1}", zf(v)),
-                        Some(v) => sf!(24, "{:.2}", zf(v)),
+                        Some(v) if v >= 10.0 => sf!(24, "{:.1}", v),
+                        Some(v) => sf!(24, "{:.2}", v),
                         None => sf!(24, "-"),
                     };
                     table_in.text_r(s, x + cw, y, &t, PLAIN);
@@ -1093,7 +1127,7 @@ fn inspect_line(d: &procs::Inspect, wake_rate: Option<f64>) -> String {
         sep(&mut l);
         match wake_rate {
             Some(r) => {
-                let _ = write!(l, "{:.0} wakeups/s", zf(r));
+                let _ = write!(l, "{:.0} wakeups/s", r);
             }
             None => {
                 let _ = write!(l, "{w} wakeups");
@@ -1156,17 +1190,17 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail) {
     }
     // Line 1: metrics + per-process CPU% sparkline
     let mem_s = match (row.mem, d.mem_total) {
-        (Some(m), Some(tot)) => sf!(32, "{} ({:.1}%)", human(m, ""), zf(m / tot * 100.0)),
+        (Some(m), Some(tot)) => sf!(32, "{} ({:.1}%)", human(m, ""), m / tot * 100.0),
         (Some(m), None) => sf!(32, "{}", human(m, "")),
         _ => sf!(32, "-"),
     };
-    let cpu_s = cpu_shown(row.cpu, d.cores).map_or_else(|| sf!(16, "-"), |c| sf!(16, "{:.1}%", zf(c)));
+    let cpu_s = cpu_shown(row.cpu, d.cores).map_or_else(|| sf!(16, "-"), |c| sf!(16, "{:.1}%", c));
     let io_s = if row.rd.is_some() || row.wr.is_some() {
         sf!(32, " io {}/{}", rate(row.rd), rate(row.wr))
     } else {
         sf!(32, "")
     };
-    let w_s = row.watts.map_or_else(|| sf!(16, ""), |wt| sf!(16, " {:.2}W", zf(wt)));
+    let w_s = row.watts.map_or_else(|| sf!(16, ""), |wt| sf!(16, " {:.2}W", wt));
     // short cards have no totals line: TIME+ goes here
     let t_s = match row.time {
         Some(t) if g.r.h < 6 => sf!(24, " time {}", fmt_time(t)),
@@ -1247,7 +1281,7 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail) {
 pub(crate) fn mac_extras(row: &procs::Row, e12span: f64) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(g) = row.gpu {
-        parts.push(format!("GPU {:.1}%", zf(g)));
+        parts.push(format!("GPU {:.1}%", g));
     }
     if let Some(j) = row.e12
         && e12span > 0.0
@@ -1260,7 +1294,7 @@ pub(crate) fn mac_extras(row: &procs::Row, e12span: f64) -> String {
             format!("{:.0}m", (e12span / 60.0).max(1.0).floor())
         };
         let wh = j / 3600.0;
-        let e = if wh >= 0.1 { format!("{:.1} Wh", zf(wh)) } else { format!("{:.0} J", zf(j)) };
+        let e = if wh >= 0.1 { format!("{:.1} Wh", wh) } else { format!("{:.0} J", j) };
         parts.push(format!("{span} energy {e}"));
     }
     if !row.sleep.is_empty() {
@@ -1337,19 +1371,19 @@ fn unit_text(e: &sensors::Entry) -> super::SBuf<24> {
     };
     match e.unit.as_str() {
         "C" => sf!(24, "{}", super::fmt_temp(v)),
-        "rpm" => sf!(24, "{:.0}rpm", zf(v)),
-        "V" => sf!(24, "{:.2}V", zf(v)),
-        "A" => sf!(24, "{:.2}A", zf(v)),
-        "W" if v.abs() < 10.0 => sf!(24, "{:.2}W", zf(v)),
-        "W" => sf!(24, "{:.1}W", zf(v)),
-        "%" => sf!(24, "{:.0}%", zf(v)),
+        "rpm" => sf!(24, "{:.0}rpm", v),
+        "V" => sf!(24, "{:.2}V", v),
+        "A" => sf!(24, "{:.2}A", v),
+        "W" if v.abs() < 10.0 => sf!(24, "{:.2}W", v),
+        "W" => sf!(24, "{:.1}W", v),
+        "%" => sf!(24, "{:.0}%", v),
         "min" => {
             let m = v.max(0.0) as u64;
             sf!(24, "{}h{:02}m", m / 60, m % 60)
         }
-        "mAh" => sf!(24, "{:.0}mAh", zf(v)),
-        "Wh" => sf!(24, "{:.1}Wh", zf(v)),
-        _ => sf!(24, "{:.0}", zf(v)),
+        "mAh" => sf!(24, "{:.0}mAh", v),
+        "Wh" => sf!(24, "{:.1}Wh", v),
+        _ => sf!(24, "{:.0}", v),
     }
 }
 
@@ -1557,12 +1591,12 @@ mod tests {
         r.gpu = Some(3.25);
         r.e12 = Some(7200.0);
         r.sleep = "sys,disp".into();
-        assert_eq!(mac_extras(&r, 43200.0), "GPU 3.3% · 12h energy 2.0 Wh · preventing system sleep, display sleep");
+        assert_eq!(mac_extras(&r, 43200.0), "GPU 3.2% · 12h energy 2.0 Wh · preventing system sleep, display sleep");
         r.e12 = Some(42.0);
-        assert_eq!(mac_extras(&r, 3.5 * 3600.0), "GPU 3.3% · 3h energy 42 J · preventing system sleep, display sleep");
+        assert_eq!(mac_extras(&r, 3.5 * 3600.0), "GPU 3.2% · 3h energy 42 J · preventing system sleep, display sleep");
         // no ledger yet (the daemon just started): the energy part is left out
         r.sleep.clear();
-        assert_eq!(mac_extras(&r, 0.0), "GPU 3.3%");
+        assert_eq!(mac_extras(&r, 0.0), "GPU 3.2%");
     }
 
     #[test]
@@ -1589,7 +1623,7 @@ mod tests {
         assert!(!st.on_key(b'n', &info)); // no per-process network here
         assert_eq!(st.key, Key::Mem);
         assert!(!st.on_key(b'x', &info));
-        info.set(b"host=x\n"); // an older daemon
+        info.set(b"host=x\n"); // no info keys: nothing is offered
         assert!(!st.on_key(b'c', &info));
         assert!(!supports_procs(&info) && !supports_sensors(&info));
     }
@@ -1602,13 +1636,13 @@ mod tests {
         st.want_procs = true;
         st.want_sensors = true;
         let mut info = Info::default();
-        // an older daemon: nothing is sent
-        info.set(b"host=x\nproto=1\n");
+        // the host's info has not arrived: nothing is sent
+        info.set(b"");
         st.maybe_request(&mut cn, &info, 1);
         b.set_read_timeout(Some(std::time::Duration::from_millis(50))).unwrap();
         let mut buf = [0u8; 64];
         assert!(std::io::Read::read(&mut b, &mut buf).is_err());
-        // a new one: `p` (key, n) and `n`
+        // the info offers both: `p` (key, n) and `n`
         info.set(b"host=x\nprocs=cpu,mem,disk,energy\nsensors=1\n");
         st.on_key(b'm', &info);
         st.maybe_request(&mut cn, &info, 1);
@@ -1692,13 +1726,13 @@ mod tests {
         let payload = b"sort=time\nkeys=cpu,mem,time\nprocs=3\nwindow=2.00\n\n\
             100\tmac\t50.0\t1024\t-\t-\t-\t-\t-\tmine\t\t1\tR\t4\t3725.50\t1048576\t2048\t-\t-\n\
             101\troot\t20.0\t1024\t-\t-\t-\t-\t-\ttheirs\t\t1\tS\t2\t61.25\t-\t-\t-\t-\n\
-            102\tmac\t5.0\t1024\t-\t-\t-\t-\t-\told-daemon-row\t\t1\tS\t1\n";
+            102\tmac\t5.0\t1024\t-\t-\t-\t-\t-\tshort-row\t\t1\tS\t1\n";
         st.on_procs(payload);
         assert!(st.hdr.keys[Key::Time as usize]);
         assert_eq!(st.rows[0].time, Some(3725.5));
         assert_eq!(st.rows[0].rdtot, Some(1048576.0));
         assert_eq!(st.rows[1].rdtot, None);
-        assert_eq!(st.rows[2].time, None); // an older daemon: no such columns
+        assert_eq!(st.rows[2].time, None); // a short row: missing columns read as -
         // T sorts by TIME+ (offered), twice reverses
         assert!(st.on_key(b'T', &info));
         assert_eq!(st.key, Key::Time);
@@ -1716,12 +1750,6 @@ mod tests {
         st.tree = false;
         assert!(st.on_key(b'o', &info));
         assert_eq!(st.build_view().len(), 3);
-        // a daemon without TIME+ ignores T
-        let mut old = Info::default();
-        old.set(b"procs=cpu,mem\n");
-        st.key = Key::Cpu;
-        assert!(!st.on_key(b'T', &old));
-        assert_eq!(st.key, Key::Cpu);
     }
 
     #[test]

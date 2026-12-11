@@ -10,7 +10,7 @@
 <meta property="og:site_name" content="bedside">
 <meta property="og:url" content="https://theontho.github.io/bedside/">
 <meta property="og:title" content="bedside: overoptimized system monitoring">
-<meta property="og:description" content="1-second daemon, local time-series store, and fleet TUI for Linux, macOS and Windows, implemented in Zig, Rust, C, C++, Odin, Go, Nim, Swift, Objective-C, Python, and TypeScript and benchmarked side by side.">
+<meta property="og:description" content="A 1-second daemon, local time-series store and fleet TUI in one small Rust binary, for Linux, macOS and Windows.">
 <meta property="og:image" content="https://theontho.github.io/bedside/img/og-card.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
@@ -18,7 +18,7 @@
 <meta property="og:image:alt" content="bedside terminal UI showing CPU, GPU, memory, disks, network, and power panels">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="bedside: overoptimized system monitoring">
-<meta name="twitter:description" content="1-second daemon, local time-series store, and fleet TUI for Linux, macOS and Windows, in one small Rust binary.">
+<meta name="twitter:description" content="A 1-second daemon, local time-series store and fleet TUI in one small Rust binary, for Linux, macOS and Windows.">
 <meta name="twitter:image" content="https://theontho.github.io/bedside/img/og-card.png">
 <meta name="twitter:image:alt" content="bedside terminal UI showing CPU, GPU, memory, disks, network, and power panels">
 <meta name="theme-color" content="#111419">
@@ -94,16 +94,26 @@
 
 <section id="install" aria-labelledby="install-h">
   <h2 id="install-h">Install and use</h2>
-  <h3>Package managers</h3>
-  <pre class="code-block"><code>brew install theontho/tap/bedside            # macOS and Linux
-cargo install bedside                        # anywhere, from source
-scoop bucket add theontho https://github.com/theontho/scoop-bucket
-scoop install bedside                        # Windows</code></pre>
+  <div class="cols-3">
+    <div>
+      <h3>macOS and Linux (Homebrew)</h3>
+      <pre class="code-block copyable"><code>brew install theontho/tap/bedside</code></pre>
+    </div>
+    <div>
+      <h3>Windows (Scoop)</h3>
+      <pre class="code-block copyable"><code>scoop bucket add theontho https://github.com/theontho/scoop-bucket
+scoop install bedside</code></pre>
+    </div>
+    <div>
+      <h3>Anywhere, from source (Rust)</h3>
+      <pre class="code-block copyable"><code>cargo install bedside</code></pre>
+    </div>
+  </div>
 
   <div class="cols-3">
     <div>
       <h3>Debian, Ubuntu</h3>
-      <pre class="code-block"><code>sudo install -d /etc/apt/keyrings
+      <pre class="code-block copyable"><code>sudo install -d /etc/apt/keyrings
 curl -fsSL https://theontho.github.io/bedside/bedside.asc \
   | sudo tee /etc/apt/keyrings/bedside.asc &gt; /dev/null
 echo "deb [signed-by=/etc/apt/keyrings/bedside.asc] https://theontho.github.io/bedside/apt ./" \
@@ -111,14 +121,14 @@ echo "deb [signed-by=/etc/apt/keyrings/bedside.asc] https://theontho.github.io/b
 sudo apt update &amp;&amp; sudo apt install bedside</code></pre>
     </div>
     <div>
-      <h3>Fedora, RHEL</h3>
-      <pre class="code-block"><code>sudo curl -fsSL https://theontho.github.io/bedside/rpm/bedside.repo \
+      <h3>Fedora</h3>
+      <pre class="code-block copyable"><code>sudo curl -fsSL https://theontho.github.io/bedside/rpm/bedside.repo \
   -o /etc/yum.repos.d/bedside.repo
 sudo dnf install bedside</code></pre>
     </div>
     <div>
       <h3>Arch Linux</h3>
-      <pre class="code-block"><code>curl -fsSL https://theontho.github.io/bedside/bedside.asc \
+      <pre class="code-block copyable"><code>curl -fsSL https://theontho.github.io/bedside/bedside.asc \
   | sudo pacman-key --add -
 sudo pacman-key --lsign-key 3037DB8B9FD873CBDDA20A5685BF277C716E851C
 printf '\n[bedside]\nServer = https://theontho.github.io/bedside/arch/$arch\n' \
@@ -126,7 +136,8 @@ printf '\n[bedside]\nServer = https://theontho.github.io/bedside/arch/$arch\n' \
 sudo pacman -Sy bedside-bin</code></pre>
     </div>
   </div>
-  <p class="small muted">The Linux packages run the daemon with <code>systemctl --user enable --now bedside</code>; with Homebrew, <code>brew services start bedside</code>.</p>
+  <p class="small muted">The Linux packages need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, current Fedora and Arch) and run the daemon with <code>systemctl --user enable --now bedside</code>; with Homebrew, <code>brew services start bedside</code>. Archives for every platform are on the <a href="https://github.com/theontho/bedside/releases/latest">releases page</a>.</p>
+  <p class="small muted">On Omarchy, use the Arch commands, then add bedside to the launcher with Super + Space → Install → TUI and the command <code>bedside</code>.</p>
 
   <div class="cols-2">
     <div>
@@ -134,10 +145,8 @@ sudo pacman -Sy bedside-bin</code></pre>
       <pre class="code-block"><code>./install.sh                  # cargo build --release, ~/.local/bin/bedside
 ./install.sh --service        # plus a systemd user unit or LaunchAgent
 
-# Optional: Linux RAPL CPU watts without running the daemon as root
-(cd testlangs/zig &amp;&amp; zig build -Drelease)
-sudo install -m 0755 testlangs/zig/zig-out/bin/vitals-rapl /usr/local/bin/bedside-rapl
-sudo setcap cap_dac_read_search=ep /usr/local/bin/bedside-rapl</code></pre>
+# Optional, Linux: CPU package watts through the bedside-rapl helper
+sudo setcap cap_dac_read_search=ep ~/.local/bin/bedside-rapl</code></pre>
     </div>
     <div>
       <h3>Everyday commands</h3>
@@ -233,5 +242,6 @@ bedside fsck                   # verify every chunk CRC and decode</code></pre>
     <p>Measured 7 December 2026.</p>
   </div>
 </footer>
+<script src="copy.js" defer></script>
 </body>
 </html>
