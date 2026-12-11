@@ -619,11 +619,14 @@ struct Prev {
     /// Linux: /proc/<pid>/stat kept open (pread is ~2.5x cheaper than
     /// openat + read + close); owned by whichever map holds the entry
     stat_fd: i32,
+    /// Linux: /proc/<pid>/io kept open the same way (read only for a
+    /// process that used CPU since the last scan)
+    io_fd: i32,
 }
 
 impl Default for Prev {
     fn default() -> Prev {
-        Prev { start: 0, cpu: 0, rd: None, wr: None, energy: None, io_denied: false, stat_fd: -1 }
+        Prev { start: 0, cpu: 0, rd: None, wr: None, energy: None, io_denied: false, stat_fd: -1, io_fd: -1 }
     }
 }
 
@@ -839,11 +842,13 @@ impl Scanner {
 
     fn close_fds(map: &mut HashMap<i32, Prev, sys::FastBuildHasher>, open_fds: &mut usize) {
         for v in map.values_mut() {
-            if v.stat_fd >= 0 {
-                // SAFETY: the fd is owned by this entry.
-                unsafe { libc::close(v.stat_fd) };
-                v.stat_fd = -1;
-                *open_fds = open_fds.saturating_sub(1);
+            for fd in [&mut v.stat_fd, &mut v.io_fd] {
+                if *fd >= 0 {
+                    // SAFETY: the fd is owned by this entry.
+                    unsafe { libc::close(*fd) };
+                    *fd = -1;
+                    *open_fds = open_fds.saturating_sub(1);
+                }
             }
         }
     }
@@ -1030,18 +1035,46 @@ impl Scanner {
             // costs as much as stat, so a process that used no CPU since the
             // last scan (it cannot have issued I/O) keeps its counters
             let o = old.unwrap_or_default();
+            // the io fd kept from the last scan, if the same process (one
+            // left in prev is closed after the scan)
+            let mut io_fd = if same { self.prev.get_mut(&pid).map_or(-1, |e| std::mem::replace(&mut e.io_fd, -1)) } else { -1 };
             let idle = same && st.ticks == o.cpu && !o.io_denied;
             if idle {
                 np.rd = o.rd;
                 np.wr = o.wr;
                 np.io_denied = o.io_denied;
+                np.io_fd = io_fd;
                 if dt > 0.0 && np.rd.is_some() {
                     p.rd = Some(0.0);
                     p.wr = Some(0.0);
                 }
             } else if !(same && o.io_denied) {
                 let mut ib = [0u8; 512];
-                match read_at_parts(self.proc_fd, name, b"/io", &mut ib) {
+                let mut got = None;
+                if io_fd >= 0 {
+                    got = pread_all(io_fd, &mut ib);
+                    if got.is_none() {
+                        // SAFETY: io_fd was owned by the entry, now by us.
+                        unsafe { libc::close(io_fd) };
+                        self.open_fds = self.open_fds.saturating_sub(1);
+                        io_fd = -1;
+                    }
+                }
+                if got.is_none() {
+                    let fd = open_at_parts(self.proc_fd, name, b"/io");
+                    if fd >= 0 {
+                        got = pread_all(fd, &mut ib);
+                        if got.is_some() && self.open_fds < self.fd_budget {
+                            io_fd = fd;
+                            self.open_fds += 1;
+                        } else {
+                            // SAFETY: fd was opened above.
+                            unsafe { libc::close(fd) };
+                        }
+                    }
+                }
+                np.io_fd = io_fd;
+                match got {
                     Some(k) => {
                         if let Some(io) = parse_io(&ib[..k]) {
                             np.rd = Some(io[0]);
@@ -1059,6 +1092,11 @@ impl Scanner {
                 }
             } else {
                 np.io_denied = true;
+                if io_fd >= 0 {
+                    // SAFETY: io_fd was owned by the entry, now by us.
+                    unsafe { libc::close(io_fd) };
+                    self.open_fds = self.open_fds.saturating_sub(1);
+                }
             }
             p.rdtot = np.rd;
             p.wrtot = np.wr;
@@ -1158,7 +1196,7 @@ impl Scanner {
     #[allow(clippy::too_many_arguments)]
     fn push_mac_proc(&mut self, dt: f64, pid: i32, start: u64, cpu_ns: u64, mem: u64, rd: u64, wr: u64, energy: Option<u64>) {
         let mut p = Proc { pid, mem: Some(mem), time_s: Some(cpu_ns as f64 / 1e9), rdtot: Some(rd), wrtot: Some(wr), ..Default::default() };
-        let np = Prev { start, cpu: cpu_ns, rd: Some(rd), wr: Some(wr), energy, io_denied: false, stat_fd: -1 };
+        let np = Prev { start, cpu: cpu_ns, rd: Some(rd), wr: Some(wr), energy, io_denied: false, stat_fd: -1, io_fd: -1 };
         if let Some(old) = self.prev.get(&pid)
             && old.start == np.start
             && dt > 0.0
@@ -1981,7 +2019,7 @@ mod tests {
         s.scan(sys::mono_ns(), Some(10.0));
         // the same processes reuse their fds: no growth beyond new arrivals
         assert!(s.open_fds <= n1 + 64);
-        let held = s.prev.values().filter(|v| v.stat_fd >= 0).count();
+        let held: usize = s.prev.values().map(|v| usize::from(v.stat_fd >= 0) + usize::from(v.io_fd >= 0)).sum();
         assert_eq!(s.open_fds, held);
         s.reset();
         assert_eq!(s.open_fds, 0);
