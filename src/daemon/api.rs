@@ -33,11 +33,8 @@ fn text_frame(buf: &mut String, out: &mut Vec<u8>, ty: u8, f: impl FnOnce(&mut S
 /// machine: a loopback IP or `localhost`. A bare port, a wildcard or a name
 /// that is not `localhost` counts as the network.
 fn loopback_only(addr: &str) -> bool {
-    let host = match addr.rsplit_once(':') {
-        Some((h, _)) => h,
-        None => addr,
-    };
-    let host = host.trim_start_matches('[').trim_end_matches(']');
+    // the same split `listen_tcp` binds with, so both agree on the host
+    let (host, _) = proto::split_host_port(addr, proto::PORT_DEFAULT);
     host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
@@ -688,7 +685,7 @@ mod tests {
         assert_eq!(auth_setup(&cfg).unwrap().0, Mode::Off);
         // ... but reachable from the network: refused unless auth is off
         // on purpose
-        for a in ["0.0.0.0:47123", "192.168.1.5:47123", "[::]:47123", ":47123", "nas.local:47123"] {
+        for a in ["0.0.0.0:47123", "192.168.1.5:47123", "[::]:47123", ":47123", "nas.local:47123", "::1:1234", "[::1:1234]", "fe80::1"] {
             cfg.listen = vec!["127.0.0.1:0".into(), a.into()];
             let e = auth_setup(&cfg).unwrap_err();
             assert!(e.contains(a) && e.contains("auth = \"off\""), "{a}: {e}");
@@ -696,7 +693,7 @@ mod tests {
             assert_eq!(auth_setup(&cfg).unwrap().0, Mode::Off, "{a}");
             cfg.auth = String::new();
         }
-        for a in ["127.0.0.1:1", "[::1]:1", "localhost:1", "LOCALHOST:1", "127.1.2.3:1"] {
+        for a in ["127.0.0.1:1", "[::1]:1", "localhost:1", "LOCALHOST:1", "127.1.2.3:1", "::1", "[::1]", "localhost", "127.0.0.1"] {
             cfg.listen = vec![a.into()];
             assert_eq!(auth_setup(&cfg).unwrap().0, Mode::Off, "{a}");
         }
