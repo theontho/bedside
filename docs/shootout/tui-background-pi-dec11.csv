@@ -1,0 +1,2 @@
+host,window,seconds,load1_mean,load1_min,load1_max,procs_mean,procs_min,procs_max,busiest_other (mean % of a core over the window)
+pi,tui,600,0.05,0.00,0.67,203,201,204,tmux 3%; avahi-daemon: 0%
