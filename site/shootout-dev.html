@@ -24,7 +24,7 @@
 <meta name="theme-color" content="#111419">
 <meta name="color-scheme" content="light dark">
 <link rel="icon" href="img/bedside.svg" type="image/svg+xml">
-<link rel="stylesheet" href="style.css?v=12">
+<link rel="stylesheet" href="style.css?v=13">
 </head>
 <body class="wide">
 <a class="skip" href="#main">Skip to content</a>
@@ -56,6 +56,7 @@
     <a href="#safety">Safety &amp; fuzzing</a>
     <a href="#effort">Agent effort</a>
     <a href="#friction">Per-language notes</a>
+    <a href="#opinions">Opinions</a>
   </nav>
 
   <p><strong>How the ports were built.</strong> Every implementation was written by Claude agents (<code>claude-opus-5-5</code>), using the Zig source, format and protocol specs, and earlier ports' notes. The original eleven came from one long Claude Code session (19.75 active coordinator hours across 22.3 wall hours); first versions took 1.6 to 3.9 active hours in every language, and most debugging hours went into matching Zig's output quirks byte for byte. Java, C#, Kotlin and Common Lisp followed on 10 December from a second session (9.05 active coordinator hours across 14.8 wall hours, a session that also ran the leveling fixes and both rounds of re-measurement), written to the same rules and checked with the same parity harness. Kotlin is one codebase that builds both a native binary and a JVM jar.</p>
@@ -275,6 +276,61 @@
       <p>Interactive development and compile-time macros (the format strings are resolved when compiled), with type and bounds checks left on. Friction: 64-bit arithmetic boxes into bignums unless every hot path is typed; strings are 4 bytes per character, so byte data needs octet vectors; and the saved image makes a 46 MB binary.</p>
     </article>
   </div>
+
+</section>
+
+<section id="opinions" aria-labelledby="opinions-h">
+  <h2 id="opinions-h">Opinions: what to pick, and what we learned</h2>
+  <p class="takeaway">This part is opinion: Claude's reading of the measurements on these two pages and of writing sixteen ports of the same program, not a measurement in itself.</p>
+  <div class="verdict">
+    <h3>What I would pick, by case</h3>
+    <dl class="verdict-list">
+      <div><dt>An always-on daemon on machines you care about: Rust</dt><dd>The compiled ports tie on CPU, so the choice comes down to safety and tooling, and Rust has the best combination: checks on in release, a stable toolchain, one dependency. Zig is the runner-up, held back by its churn. C++, Odin and Nim run just as cheaply.</dd></div>
+      <div><dt>The smallest footprint (a Pi, a router, a container): C, Zig or Rust</dt><dd>0.5 to 1.8 MB binaries and 3 to 15 MB of memory. C is smallest, but pay for it with a bounds-checked reader and sanitizers on every test.</dd></div>
+      <div><dt>A team on .NET: C# with NativeAOT</dt><dd>The surprise of the shootout. A 2.6 MB self-contained binary that starts as fast as Zig, idles just above the compiled tie, and checks every arithmetic overflow.</dd></div>
+      <div><dt>A team on the JVM: Kotlin/Native, or the JVM for one-shot jobs</dt><dd>Java and Kotlin/JVM work, but every command pays 0.3 to 0.4 s of start-up and 40 to 85 MB of memory. Kotlin/Native shares 88% of the code and runs like a compiled port, at the price of the slowest builds.</dd></div>
+      <div><dt>Network services and fast iteration: Go</dt><dd>Simple, quick to build, with the race detector and fuzzing included. Avoid it where cgo is unavoidable, as with the macOS hardware APIs here.</dd></div>
+      <div><dt>A tool you run now and then: Python</dt><dd>The fastest to a working version, with no build at all. Don't leave it running: a Python TUI costs more than ten times a compiled one, and its exports and imports are 7 to 30 times slower.</dd></div>
+      <div><dt>Mac-only system tooling: Swift or Objective-C</dt><dd>Both reach IOKit and CoreFoundation cleanly. Both get painful as soon as Linux is a target.</dd></div>
+      <div><dt>Not for an always-on monitor: TypeScript on Bun</dt><dd>Good FFI and a familiar language, but splitting every 64-bit integer was a steady source of bugs, and 64 to 138 MB plus garbage-collection bursts is a lot for a background process.</dd></div>
+    </dl>
+  </div>
+  <div class="tablewrap">
+    <table>
+      <caption>Upsides and downsides, as they showed up in this project.</caption>
+      <thead><tr><th scope="col">language</th><th scope="col">upside</th><th scope="col">downside</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Rust</th><td>Checks on in release, one dependency, the strictest compiler caught logic early; tied for the lowest runtime cost.</td><td>Borrow rules reshape draw code; 118 unsafe blocks at the C boundary; 18 to 32 s clean builds.</td></tr>
+        <tr><th scope="row">Zig</th><td>Zero-setup cross-compilation; tiny binaries; the cheapest TUI on three hosts.</td><td>A moving language: 0.17 broke ~15 APIs, and its young standard library accepted truncated xz archives.</td></tr>
+        <tr><th scope="row">C</th><td>Smallest binary (0.5 MB) and memory; builds in seconds; its untrusted-integer review found the worst Zig bug.</td><td>Silent overflow everywhere: safe only with a bounds-checked reader and UBSan on every test.</td></tr>
+        <tr><th scope="row">C++</th><td>RAII and <code>std::expected</code> make cleanup and errors explicit; in the tie on every host.</td><td>Silent overflow; clang and GCC disagree, so CI needs both; slow header rebuilds.</td></tr>
+        <tr><th scope="row">Odin</th><td>The easiest C-style port: slices, <code>defer</code>, direct FFI, bounds checks in release.</td><td>Silent wrapping, unchecked errors, one flat namespace, and a 20 to 33 s no-op rebuild.</td></tr>
+        <tr><th scope="row">Go</th><td>Goroutines, race detector and fuzzing out of the box; fast, simple builds.</td><td>cgo for macOS and NVML breaks easy cross-compiling; the highest per-sample cost of the compiled ports on the Mac.</td></tr>
+        <tr><th scope="row">Nim</th><td>Release builds keep bounds, overflow and range checks; small and fast; C bindings are easy.</td><td>Style-insensitive names clash; no signed wrapping operators; its build always recompiles.</td></tr>
+        <tr><th scope="row">Swift</th><td>Overflow and bounds traps stay on; first-class macOS APIs.</td><td>On Linux, an 8.7 MB runtime, version mismatches and an Ubuntu tarball; slow whole-module builds.</td></tr>
+        <tr><th scope="row">Objective-C</th><td>ARC and Foundation fit IOKit and CoreFoundation cleanly; plain C in hot paths.</td><td>Silent overflow; on Linux, GNUstep had to be built from source.</td></tr>
+        <tr><th scope="row">Python</th><td>No build, standard library only, among the fastest first versions.</td><td>1.8 to 4.2% of a core for a TUI, 7 to 30 times slower exports and imports, and a 60 MB+ runtime.</td></tr>
+        <tr><th scope="row">TypeScript (Bun)</th><td>FFI without a C compiler; quick type checks; familiar to most teams.</td><td>Every 64-bit integer splits into <code>number</code>/<code>bigint</code>; 64 to 138 MB of memory and garbage-collection bursts.</td></tr>
+        <tr><th scope="row">Java</th><td>FFM reaches libc and IOKit without JNI; a big standard library.</td><td>Needs a JDK, a class cache and compiler flags to stay small; 0.3 to 0.4 s before the first frame.</td></tr>
+        <tr><th scope="row">C#</th><td>NativeAOT: a 2.6 MB binary that starts like Zig, checked arithmetic for the whole build, allocation-free parsing.</td><td>Arm64 variadic calls need shims; the server-sized GC nursery must be shrunk by hand.</td></tr>
+        <tr><th scope="row">Kotlin</th><td>One codebase builds a native binary and a jar, 88% shared.</td><td>The slowest clean builds here (Gradle and the Kotlin/Native compiler); the JVM build needs Java's start-up care.</td></tr>
+        <tr><th scope="row">Common Lisp (SBCL)</th><td>Interactive development, compile-time macros, checks left on and no integer overflow.</td><td>Hot paths need type declarations to avoid bignums; 4-byte strings; a 46 MB image.</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <h3>Lessons learned</h3>
+  <div class="prose">
+    <ol>
+      <li><strong>Method beats language.</strong> The first measurements showed large gaps between ports, and almost all came from the code: C's repeated float formatting, Odin's linear buffer growth, Go's poller registrations, Python's caches. Once every port used the same methods, the compiled ports tied. Most "language X is faster" results are comparisons of two programs.</li>
+      <li><strong>The costs that differ are not steady CPU.</strong> Memory, start-up, binary size, build time and toolchain weight separate the languages far more than idle CPU does, and those are what decide a background tool.</li>
+      <li><strong>A reference plus a byte-for-byte harness made sixteen ports possible.</strong> Comparing every port with Zig's output turned each port into a test of the reference: re-reading Zig in other languages found bugs its own tests had missed.</li>
+      <li><strong>Test where the assumptions change.</strong> x86 parity passed ports that hard-coded x86's <code>O_DIRECTORY</code>; only the arm64 Pi exposed it. The harness also compared every client against the same daemon, so it could not see a daemon returning empty lists. Comparing daemons with each other now closes that gap.</li>
+      <li><strong>Checks left on pay for themselves.</strong> Languages that trap on overflow and bounds errors (Rust, Swift, Nim, C#, Common Lisp) turned the worst bugs into loud failures. In C, C++, Odin and Objective-C the same safety had to be built and enforced by hand.</li>
+      <li><strong>On shared machines, measure side by side and repeat.</strong> Running all sixteen in the same windows, and measuring each window twice, showed which differences repeat and which are noise. Without the repeat, a noise-level order would have read as a ranking.</li>
+      <li><strong>Writing is cheap; matching is not.</strong> Agents wrote first versions in 1.6 to 7.7 active hours. The long tail was reproducing Zig's quirks byte for byte (every port reimplemented its float formatter), auditing, and leveling.</li>
+      <li><strong>Young toolchains cost time.</strong> Zig 0.17's breaking changes, Swift version mismatches, GNUstep builds from source and a Kotlin/Native compiler with no arm64 Linux host all took real hours that a stable toolchain does not.</li>
+    </ol>
+  </div>
   <nav class="pager" aria-label="Page navigation">
     <a class="pager-link" href="shootout.html">
       <span class="small muted">Previous</span>
@@ -285,8 +341,8 @@
       <strong>Overview</strong>
     </a>
   </nav>
-
 </section>
+
 </main>
 
 <footer>
@@ -295,6 +351,6 @@
     <p>Measured 7, 10 and 11 December 2026.</p>
   </div>
 </footer>
-<script src="app.js?v=12" defer></script>
+<script src="app.js?v=13" defer></script>
 </body>
 </html>
