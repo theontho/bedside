@@ -69,7 +69,7 @@ fn classic_panel_count_matches_a_dry_measure() {
         let mut s = Screen::default();
         s.resize(100, 40);
         let mut np = 0;
-        while st.panel(np, &mut P { scr: &mut s, x: 0, w: 60, y: 0, dry: true, lines: 0 }, 0).is_some() {
+        while st.panel(np, &mut P { scr: &mut s, cx: &btop::Ctx::DEFAULT, x: 0, w: 60, y: 0, dry: true, lines: 0 }, 0).is_some() {
             np += 1;
         }
         assert_eq!(st.panel_count(16), np, "case {case}");
@@ -805,9 +805,9 @@ fn signals_are_refused_on_remote_hosts_and_per_core_toggles() {
     st.on_keys(b"K");
     assert!(st.pv.kill_confirm.is_none());
     assert!(st.status.contains("local-host only"));
-    let o0 = btheme::opts();
+    let o0 = *st.look.opts();
     st.on_keys(b"C");
-    assert_eq!(btheme::opts().proc_per_core, !o0.proc_per_core);
+    assert_eq!(st.look.opts().proc_per_core, !o0.proc_per_core);
     st.on_keys(b"C");
-    assert_eq!(btheme::opts().proc_per_core, o0.proc_per_core);
+    assert_eq!(st.look.opts().proc_per_core, o0.proc_per_core);
 }

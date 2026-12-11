@@ -162,7 +162,7 @@ impl Tracks {
     /// Sum zoomed token-rate buckets across `in`/`out`/`cache_r`/`cache_w`
     /// for all kinds (`kind == None`) or one kind (`Some("claude")`).
     /// Into `out` (a buffer reused across rows); false when no series has data.
-    pub(crate) fn tok_zoom(&self, kind: Option<&str>, n: usize, out: &mut Vec<f64>) -> bool {
+    pub(crate) fn tok_zoom(&self, kind: Option<&str>, skip: u8, n: usize, out: &mut Vec<f64>) -> bool {
         out.clear();
         if n == 0 {
             return false;
@@ -170,7 +170,6 @@ impl Tracks {
         out.resize(n, 0.0);
         let mut any = false;
         // the token kinds the rates count (`i` in the agents view)
-        let skip = btheme::opts().rate_skip;
         for (suf, bit) in [
             ("in", proto::AGENTS_SKIP_INPUT),
             ("cache_w", proto::AGENTS_SKIP_INPUT),

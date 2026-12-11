@@ -375,7 +375,7 @@ impl<'c> State<'c> {
                     }
                 }
                 resp::JOBS => self.jobs.on_jobs(&p),
-                resp::AGENTS => self.agents.on_agents(&p),
+                resp::AGENTS => self.agents.on_agents(&p, self.look.opts().agent_days),
                 resp::RESULT | resp::COMPACT if self.prefill.as_ref().is_some_and(|pf| pf.sent) => self.prefill_answer(ty, &p),
                 resp::RESULT | resp::COMPACT => self.on_result(ty, &p),
                 // the history query failed: go on without it

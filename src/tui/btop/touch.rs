@@ -2,33 +2,28 @@
 
 use super::*;
 
-/// The theme's background, or the terminal's own with theme_background off.
-pub(crate) fn bg_ink() -> Ink {
-    if btheme::opts().background { t().main_bg } else { Ink::Default }
-}
-
 /// An opaque framed panel over whatever is below (overlays and tiles keep
 /// their sides on bare narrow screens too).
-pub(crate) fn panel(s: &mut Screen, r: Rect, border: Ink, fill: Style) {
+pub(crate) fn panel(cx: &Ctx, s: &mut Screen, r: Rect, border: Ink, fill: Style) {
     for y in r.y..r.y + r.h {
         s.repeat(r.x, y, ' ', r.w, fill);
     }
-    frame(&Ctx { bare: false }, s, r, border);
+    frame(&Ctx { bare: false, ..*cx }, s, r, border);
 }
 
 /// Draw one framed big button tile (`r.h >= 3`) with optional highlighted
 /// keyboard shortcut prefix, centered label/subtitle, and full-tile tap hit.
 #[allow(clippy::too_many_arguments)]
-fn touch_tile(s: &mut Screen, hits: &mut Hits, r: Rect, key: &str, label: &str, sub: Option<&str>, border: Ink, text_st: Style, act: Option<Act>) {
+fn touch_tile(cx: &Ctx, s: &mut Screen, hits: &mut Hits, r: Rect, key: &str, label: &str, sub: Option<&str>, border: Ink, text_st: Style, act: Option<Act>) {
     if r.w < 4 || r.h < 3 {
         return;
     }
-    let th = t();
-    let bg = bg_ink();
-    panel(s, r, border, Style { fg: th.main_fg, bg, bold: false, dim: false });
+    let th = cx.th;
+    let bg = cx.bg_ink();
+    panel(cx, s, r, border, Style { fg: th.main_fg, bg, bold: false, dim: false });
     let inner_w = r.w.saturating_sub(2);
     let tst = Style { bg, ..text_st };
-    let kst = Style { bg, ..hi_st() };
+    let kst = Style { bg, ..cx.hi_st() };
     // the key, a gap and the label, centred on row cy
     let draw_line = |s: &mut Screen, cy: usize, label: &str| {
         if key.is_empty() {
@@ -66,12 +61,12 @@ fn touch_tile(s: &mut Screen, hits: &mut Hits, r: Rect, key: &str, label: &str, 
 
 /// 3-row thumb-friendly bottom dock for narrow phone screens (`w < BARE_BELOW`).
 /// Left = `f FLEET` (or `j JOBS`), Center = `≡ MENU`, Right = `Tab NEXT` (or `a AGENTS`).
-pub(crate) fn draw_touch_dock(st: &State, s: &mut Screen, y: usize, w: usize, hits: &mut Hits) {
+pub(crate) fn draw_touch_dock(st: &State, cx: &Ctx, s: &mut Screen, y: usize, w: usize, hits: &mut Hits) {
     let h = s.h.saturating_sub(y);
     if h < 3 || w < 16 {
         return;
     }
-    let th = t();
+    let th = cx.th;
     let lw = (w * 28 / 100).max(7);
     let rw = (w * 28 / 100).max(7);
     let cw = w.saturating_sub(lw + rw);
@@ -79,9 +74,9 @@ pub(crate) fn draw_touch_dock(st: &State, s: &mut Screen, y: usize, w: usize, hi
     let cr = Rect { x: lw, y, w: cw, h: 3 };
     let rr = Rect { x: lw + cw, y, w: rw, h: 3 };
     if st.hosts.len() > 1 {
-        touch_tile(s, hits, lr, "f", "FLEET", None, th.net_box, title_st(), Some(Act::Key(b'f')));
+        touch_tile(cx, s, hits, lr, "f", "FLEET", None, th.net_box, cx.title_st(), Some(Act::Key(b'f')));
     } else {
-        touch_tile(s, hits, lr, "j", "JOBS", None, th.net_box, title_st(), Some(Act::Key(b'j')));
+        touch_tile(cx, s, hits, lr, "j", "JOBS", None, th.net_box, cx.title_st(), Some(Act::Key(b'j')));
     }
     let scroll_ind = match (st.vscroll > 0, st.vscroll < st.vmax) {
         (true, true) => " ▲▼",
@@ -98,40 +93,40 @@ pub(crate) fn draw_touch_dock(st: &State, s: &mut Screen, y: usize, w: usize, hi
     } else {
         sf!(48, "≡  MENU")
     };
-    touch_tile(s, hits, cr, "", &menu_lbl, None, th.cpu_box, hi_st(), Some(Act::TouchMenu));
+    touch_tile(cx, s, hits, cr, "", &menu_lbl, None, th.cpu_box, cx.hi_st(), Some(Act::TouchMenu));
     if st.hosts.len() > 1 {
-        touch_tile(s, hits, rr, "Tab", "NEXT", None, th.net_box, title_st(), Some(Act::Key(b'\t')));
+        touch_tile(cx, s, hits, rr, "Tab", "NEXT", None, th.net_box, cx.title_st(), Some(Act::Key(b'\t')));
     } else {
-        touch_tile(s, hits, rr, "a", "AGENTS", None, th.net_box, title_st(), Some(Act::Key(b'a')));
+        touch_tile(cx, s, hits, rr, "a", "AGENTS", None, th.net_box, cx.title_st(), Some(Act::Key(b'a')));
     }
 }
 
 /// 3-row bottom dock for sub-views (`jobs`, `agents`, `fleet`) on mobile.
-pub(crate) fn draw_subview_dock(s: &mut Screen, back_key_lbl: &str, back_label: &str, back_key: u8, hits: &mut Hits) {
+pub(crate) fn draw_subview_dock(cx: &Ctx, s: &mut Screen, back_key_lbl: &str, back_label: &str, back_key: u8, hits: &mut Hits) {
     if s.h < 6 || s.w < 16 {
         return;
     }
     let y = s.h - 3;
-    let th = t();
+    let th = cx.th;
     let lw = s.w / 2;
     let rw = s.w - lw;
-    touch_tile(s, hits, Rect { x: 0, y, w: lw, h: 3 }, back_key_lbl, back_label, None, th.net_box, title_st(), Some(Act::Key(back_key)));
-    touch_tile(s, hits, Rect { x: lw, y, w: rw, h: 3 }, "", "≡  MENU", None, th.cpu_box, hi_st(), Some(Act::TouchMenu));
+    touch_tile(cx, s, hits, Rect { x: 0, y, w: lw, h: 3 }, back_key_lbl, back_label, None, th.net_box, cx.title_st(), Some(Act::Key(back_key)));
+    touch_tile(cx, s, hits, Rect { x: lw, y, w: rw, h: 3 }, "", "≡  MENU", None, th.cpu_box, cx.hi_st(), Some(Act::TouchMenu));
 }
 
 /// Full-screen big-button touch menu panel opened by tapping `≡ MENU` on mobile.
 /// Scrollable via swipe/drag/wheel, arrows, or the pinned ▲/▼ dock buttons so
 /// every tile stays reachable even when an on-screen phone keyboard halves the
 /// terminal height.
-pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
+pub(crate) fn draw_touch_menu(st: &mut State, cx: &Ctx, s: &mut Screen) {
     st.hits.clear();
     st.menu_vmax = 0;
     st.menu_page = 0;
     if s.w < 20 || s.h < 10 {
         return;
     }
-    let th = t();
-    let bg = bg_ink();
+    let th = cx.th;
+    let bg = cx.bg_ink();
     let fill = crate::tui::term::Cell { ch: ' ', st: Style { fg: th.main_fg, bg, bold: false, dim: false } };
     s.back.fill(fill);
     let w = s.w;
@@ -180,6 +175,7 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
     {
         let fl_sub = if st.show_fleet { Some("active") } else { Some("all hosts") };
         touch_tile(
+            cx,
             &mut v,
             &mut hits,
             Rect { x: 0, y, w: half, h: row_h },
@@ -187,11 +183,12 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
             "FLEET VIEW",
             fl_sub,
             if st.show_fleet { th.hi_fg } else { th.net_box },
-            title_st(),
+            cx.title_st(),
             Some(Act::MenuDo(b'f')),
         );
         let h_sub = sf!(24, "{}/{} {}", st.host_i + 1, st.hosts.len().max(1), cut(&host, 12));
         touch_tile(
+            cx,
             &mut v,
             &mut hits,
             Rect { x: half, y, w: r_w, h: row_h },
@@ -199,13 +196,14 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
             "NEXT HOST",
             Some(&h_sub),
             th.net_box,
-            title_st(),
+            cx.title_st(),
             Some(Act::MenuDo(b'\t')),
         );
         y += row_h;
     }
     {
         touch_tile(
+            cx,
             &mut v,
             &mut hits,
             Rect { x: 0, y, w: half, h: row_h },
@@ -213,10 +211,11 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
             "JOBS",
             if st.show_jobs { Some("active") } else { Some("agent-coord") },
             if st.show_jobs { th.hi_fg } else { th.mem_box },
-            title_st(),
+            cx.title_st(),
             Some(Act::MenuDo(b'j')),
         );
         touch_tile(
+            cx,
             &mut v,
             &mut hits,
             Rect { x: half, y, w: r_w, h: row_h },
@@ -224,7 +223,7 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
             "AGENTS",
             if st.show_agents { Some("active") } else { Some("tokens & cost") },
             if st.show_agents { th.hi_fg } else { th.mem_box },
-            title_st(),
+            cx.title_st(),
             Some(Act::MenuDo(b'a')),
         );
         y += row_h;
@@ -237,24 +236,25 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
     {
         let q = w / 4;
         let q4 = w - 3 * q;
-        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: q, h: sm_h }, "+", "ZOOM", None, th.cpu_box, title_st(), Some(Act::Key(b'+')));
-        touch_tile(&mut v, &mut hits, Rect { x: q, y, w: q, h: sm_h }, "-", "ZOOM", None, th.cpu_box, title_st(), Some(Act::Key(b'-')));
-        touch_tile(&mut v, &mut hits, Rect { x: 2 * q, y, w: q, h: sm_h }, "h", "◀", None, th.cpu_box, title_st(), Some(Act::Key(b'h')));
+        touch_tile(cx, &mut v, &mut hits, Rect { x: 0, y, w: q, h: sm_h }, "+", "ZOOM", None, th.cpu_box, cx.title_st(), Some(Act::Key(b'+')));
+        touch_tile(cx, &mut v, &mut hits, Rect { x: q, y, w: q, h: sm_h }, "-", "ZOOM", None, th.cpu_box, cx.title_st(), Some(Act::Key(b'-')));
+        touch_tile(cx, &mut v, &mut hits, Rect { x: 2 * q, y, w: q, h: sm_h }, "h", "◀", None, th.cpu_box, cx.title_st(), Some(Act::Key(b'h')));
         if st.mode != crate::tui::Mode::Live && st.offset == 0 {
-            touch_tile(&mut v, &mut hits, Rect { x: 3 * q, y, w: q4, h: sm_h }, "L", "LIVE", None, th.hi_fg, title_st(), Some(Act::MenuDo(b'L')));
+            touch_tile(cx, &mut v, &mut hits, Rect { x: 3 * q, y, w: q4, h: sm_h }, "L", "LIVE", None, th.hi_fg, cx.title_st(), Some(Act::MenuDo(b'L')));
         } else {
-            touch_tile(&mut v, &mut hits, Rect { x: 3 * q, y, w: q4, h: sm_h }, "l", "▶", None, th.cpu_box, title_st(), Some(Act::Key(b'l')));
+            touch_tile(cx, &mut v, &mut hits, Rect { x: 3 * q, y, w: q4, h: sm_h }, "l", "▶", None, th.cpu_box, cx.title_st(), Some(Act::Key(b'l')));
         }
         y += sm_h;
     }
 
     // 3. All Settings (every option directly settable & auto-saved to config.toml)
     sec(&mut v, &mut y, "SETTINGS (auto-saved)");
-    let bo = btheme::opts();
+    let bo = cx.o;
     let onoff = |b: bool| if b { "on" } else { "off" };
     {
         let rate_sub = btheme::rate_label(bo.update_ms, st.interval_s);
         touch_tile(
+            cx,
             &mut v,
             &mut hits,
             Rect { x: 0, y, w: half, h: row_h },
@@ -262,10 +262,11 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
             "SAMPLE RATE",
             Some(&rate_sub),
             if bo.update_ms > 0 { th.hi_fg } else { th.cpu_box },
-            title_st(),
+            cx.title_st(),
             Some(Act::HelpOpt(11)),
         );
         touch_tile(
+            cx,
             &mut v,
             &mut hits,
             Rect { x: half, y, w: r_w, h: row_h },
@@ -273,7 +274,7 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
             "GRAPH STYLE",
             Some(bo.graph_symbol.as_str()),
             th.mem_box,
-            title_st(),
+            cx.title_st(),
             Some(Act::HelpOpt(0)),
         );
         y += row_h;
@@ -281,6 +282,7 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
     {
         let d_sub = if st.disk_io_mode { "I/O graphs" } else { "space bars" };
         touch_tile(
+            cx,
             &mut v,
             &mut hits,
             Rect { x: 0, y, w: half, h: row_h },
@@ -288,11 +290,12 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
             "DISKS MODE",
             Some(d_sub),
             if st.disk_io_mode { th.hi_fg } else { th.mem_box },
-            title_st(),
+            cx.title_st(),
             Some(Act::Key(b'I')),
         );
         let n_sub = st.net_iface.as_deref().unwrap_or("all NICs");
         touch_tile(
+            cx,
             &mut v,
             &mut hits,
             Rect { x: half, y, w: r_w, h: row_h },
@@ -300,13 +303,14 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
             "NET IFACE",
             Some(n_sub),
             if st.net_iface.is_some() { th.hi_fg } else { th.net_box },
-            title_st(),
+            cx.title_st(),
             Some(Act::Key(b'i')),
         );
         y += row_h;
     }
     {
         touch_tile(
+            cx,
             &mut v,
             &mut hits,
             Rect { x: 0, y, w: half, h: row_h },
@@ -314,10 +318,11 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
             "NET SYNC",
             Some(onoff(st.net_sync)),
             if st.net_sync { th.hi_fg } else { th.net_box },
-            title_st(),
+            cx.title_st(),
             Some(Act::Key(b's')),
         );
         touch_tile(
+            cx,
             &mut v,
             &mut hits,
             Rect { x: half, y, w: r_w, h: row_h },
@@ -325,15 +330,27 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
             "TEMP UNIT",
             Some(bo.temp_scale.as_str()),
             th.net_box,
-            title_st(),
+            cx.title_st(),
             Some(Act::HelpOpt(2)),
         );
         y += row_h;
     }
     {
         let sz_sub = if bo.base_10_sizes { "base-10 (kB)" } else { "base-2 (KiB)" };
-        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "SIZE UNITS", Some(sz_sub), th.net_box, title_st(), Some(Act::HelpOpt(3)));
         touch_tile(
+            cx,
+            &mut v,
+            &mut hits,
+            Rect { x: 0, y, w: half, h: row_h },
+            "",
+            "SIZE UNITS",
+            Some(sz_sub),
+            th.net_box,
+            cx.title_st(),
+            Some(Act::HelpOpt(3)),
+        );
+        touch_tile(
+            cx,
             &mut v,
             &mut hits,
             Rect { x: half, y, w: r_w, h: row_h },
@@ -341,13 +358,14 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
             "CPU UPPER",
             Some(bo.cpu_upper.as_str()),
             th.cpu_box,
-            title_st(),
+            cx.title_st(),
             Some(Act::HelpOpt(6)),
         );
         y += row_h;
     }
     {
         touch_tile(
+            cx,
             &mut v,
             &mut hits,
             Rect { x: 0, y, w: half, h: row_h },
@@ -355,10 +373,11 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
             "CPU LOWER",
             Some(bo.cpu_lower.as_str()),
             th.cpu_box,
-            title_st(),
+            cx.title_st(),
             Some(Act::HelpOpt(7)),
         );
         touch_tile(
+            cx,
             &mut v,
             &mut hits,
             Rect { x: half, y, w: r_w, h: row_h },
@@ -366,13 +385,14 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
             "CPU SINGLE",
             Some(onoff(bo.single_graph)),
             if bo.single_graph { th.hi_fg } else { th.cpu_box },
-            title_st(),
+            cx.title_st(),
             Some(Act::HelpOpt(8)),
         );
         y += row_h;
     }
     {
         touch_tile(
+            cx,
             &mut v,
             &mut hits,
             Rect { x: 0, y, w: half, h: row_h },
@@ -380,10 +400,11 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
             "16-COLOR TTY",
             Some(onoff(bo.low_color)),
             if bo.low_color { th.hi_fg } else { th.div_line },
-            title_st(),
+            cx.title_st(),
             Some(Act::HelpOpt(1)),
         );
         touch_tile(
+            cx,
             &mut v,
             &mut hits,
             Rect { x: half, y, w: r_w, h: row_h },
@@ -391,24 +412,26 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
             "ROUNDED BOX",
             Some(onoff(bo.rounded)),
             th.div_line,
-            title_st(),
+            cx.title_st(),
             Some(Act::HelpOpt(4)),
         );
         y += row_h;
     }
     {
         touch_tile(
+            cx,
             &mut v,
             &mut hits,
             Rect { x: 0, y, w: half, h: row_h },
             "",
             "THEME",
-            Some(btheme::theme_name()),
+            Some(st.look.theme_name()),
             th.hi_fg,
-            title_st(),
+            cx.title_st(),
             Some(Act::HelpOpt(12)),
         );
         touch_tile(
+            cx,
             &mut v,
             &mut hits,
             Rect { x: half, y, w: r_w, h: row_h },
@@ -416,13 +439,14 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
             "THEME BG",
             Some(onoff(bo.background)),
             th.div_line,
-            title_st(),
+            cx.title_st(),
             Some(Act::HelpOpt(5)),
         );
         y += row_h;
     }
     {
         touch_tile(
+            cx,
             &mut v,
             &mut hits,
             Rect { x: 0, y, w: half, h: row_h },
@@ -430,7 +454,7 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
             "VIM KEYS j/k",
             Some(onoff(bo.vim_keys)),
             if bo.vim_keys { th.hi_fg } else { th.div_line },
-            title_st(),
+            cx.title_st(),
             Some(Act::HelpOpt(10)),
         );
         y += row_h;
@@ -438,6 +462,7 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
     {
         let pc_sub = if bo.proc_per_core { "of one core" } else { "of all cores" };
         touch_tile(
+            cx,
             &mut v,
             &mut hits,
             Rect { x: 0, y, w: half, h: row_h },
@@ -445,11 +470,12 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
             "PROC CPU%",
             Some(pc_sub),
             if bo.proc_per_core { th.proc_box } else { th.hi_fg },
-            title_st(),
+            cx.title_st(),
             Some(Act::HelpOpt(13)),
         );
         let sc_sub = if st.pv.scope_mine { "my processes" } else { "all users" };
         touch_tile(
+            cx,
             &mut v,
             &mut hits,
             Rect { x: half, y, w: r_w, h: row_h },
@@ -457,7 +483,7 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
             "PROC SCOPE",
             Some(sc_sub),
             if st.pv.scope_mine { th.hi_fg } else { th.proc_box },
-            title_st(),
+            cx.title_st(),
             Some(Act::Key(b'o')),
         );
         y += row_h;
@@ -469,6 +495,7 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
             _ => "hide all",
         };
         touch_tile(
+            cx,
             &mut v,
             &mut hits,
             Rect { x: 0, y, w: half, h: row_h },
@@ -476,15 +503,27 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
             "PRIVACY",
             Some(pv_sub),
             if crate::tui::privacy() > 0 { th.hi_fg } else { th.div_line },
-            title_st(),
+            cx.title_st(),
             Some(Act::Key(b'p')),
         );
         let v_sub = if st.style == crate::tui::ViewStyle::Btop { "btop" } else { "classic" };
-        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "b", "VIEW STYLE", Some(v_sub), th.div_line, title_st(), Some(Act::MenuDo(b'b')));
+        touch_tile(
+            cx,
+            &mut v,
+            &mut hits,
+            Rect { x: half, y, w: r_w, h: row_h },
+            "b",
+            "VIEW STYLE",
+            Some(v_sub),
+            th.div_line,
+            cx.title_st(),
+            Some(Act::MenuDo(b'b')),
+        );
         y += row_h;
     }
     {
         touch_tile(
+            cx,
             &mut v,
             &mut hits,
             Rect { x: 0, y, w: half, h: row_h },
@@ -492,10 +531,11 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
             "RECONNECT",
             Some("refresh daemon"),
             th.div_line,
-            title_st(),
+            cx.title_st(),
             Some(Act::MenuDo(b'r')),
         );
         touch_tile(
+            cx,
             &mut v,
             &mut hits,
             Rect { x: half, y, w: r_w, h: row_h },
@@ -503,7 +543,7 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
             "RESET PANELS",
             Some("show defaults"),
             th.div_line,
-            title_st(),
+            cx.title_st(),
             Some(Act::Key(b'0')),
         );
         y += row_h;
@@ -520,6 +560,7 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
         let tw = if col_i == 3 { q4 } else { q };
         let on = vis[bi];
         touch_tile(
+            cx,
             &mut v,
             &mut hits,
             Rect { x: col_i * q, y, w: tw, h: sm_h },
@@ -527,7 +568,7 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
             nm,
             None,
             if on { th.cpu_box } else { th.div_line },
-            if on { title_st() } else { inactive() },
+            if on { cx.title_st() } else { cx.inactive() },
             Some(Act::HelpPanel(bi)),
         );
     }
@@ -536,6 +577,7 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
     for (col_i, (bi, k, nm)) in row2.into_iter().enumerate() {
         let on = vis[bi];
         touch_tile(
+            cx,
             &mut v,
             &mut hits,
             Rect { x: col_i * q, y, w: q, h: sm_h },
@@ -543,13 +585,14 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
             nm,
             None,
             if on { th.cpu_box } else { th.div_line },
-            if on { title_st() } else { inactive() },
+            if on { cx.title_st() } else { cx.inactive() },
             Some(Act::HelpPanel(bi)),
         );
     }
     if bo.has_gpu {
         let on = vis[BOX_GPU];
         touch_tile(
+            cx,
             &mut v,
             &mut hits,
             Rect { x: 3 * q, y, w: q4, h: sm_h },
@@ -557,11 +600,11 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
             "GPU",
             None,
             if on { th.cpu_box } else { th.div_line },
-            if on { title_st() } else { inactive() },
+            if on { cx.title_st() } else { cx.inactive() },
             Some(Act::HelpPanel(BOX_GPU)),
         );
     } else {
-        touch_tile(&mut v, &mut hits, Rect { x: 3 * q, y, w: q4, h: sm_h }, "0", "ALL", None, th.div_line, title_st(), Some(Act::Key(b'0')));
+        touch_tile(cx, &mut v, &mut hits, Rect { x: 3 * q, y, w: q4, h: sm_h }, "0", "ALL", None, th.div_line, cx.title_st(), Some(Act::Key(b'0')));
     }
 
     // Shift body hits down by body_y and reset clip window for pinned dock
@@ -596,7 +639,7 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
 
     // Pinned Bottom bar: giant CLOSE MENU (2/3) + QUIT (1/3); body scrolls via swipe/wheel
     let close_w = (w * 2) / 3;
-    touch_tile(s, &mut hits, Rect { x: 0, y: bot_y, w: close_w, h: bot_h }, "Esc", "CLOSE MENU", None, th.cpu_box, title_st(), Some(Act::TouchMenu));
-    touch_tile(s, &mut hits, Rect { x: close_w, y: bot_y, w: w - close_w, h: bot_h }, "q", "QUIT", None, th.proc_box, warn_st(), Some(Act::Quit));
+    touch_tile(cx, s, &mut hits, Rect { x: 0, y: bot_y, w: close_w, h: bot_h }, "Esc", "CLOSE MENU", None, th.cpu_box, cx.title_st(), Some(Act::TouchMenu));
+    touch_tile(cx, s, &mut hits, Rect { x: close_w, y: bot_y, w: w - close_w, h: bot_h }, "q", "QUIT", None, th.proc_box, cx.warn_st(), Some(Act::Quit));
     st.hits = hits;
 }

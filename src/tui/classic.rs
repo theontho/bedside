@@ -50,10 +50,10 @@ pub(crate) fn more_tag(first: usize, shown: usize, items: usize) -> SBuf<40> {
 
 /// The way back from a sub-view: the touch dock on a phone, else the
 /// footer's "j back".
-fn subview_back(s: &mut Screen, back: u8, hits: &mut Hits) {
+fn subview_back(cx: &btop::Ctx, s: &mut Screen, back: u8, hits: &mut Hits) {
     if s.w < btop::BARE_BELOW && s.h >= 16 {
         let lbl = [back];
-        btop::draw_subview_dock(s, std::str::from_utf8(&lbl).unwrap_or("?"), "BACK", back, hits);
+        btop::draw_subview_dock(cx, s, std::str::from_utf8(&lbl).unwrap_or("?"), "BACK", back, hits);
     } else if s.w >= 6 && s.back[(s.h - 1) * s.w..][..6].iter().map(|c| c.ch).eq(std::iter::once(back as char).chain(" back".chars())) {
         hits.add(0, s.h - 1, 6, 1, Act::Key(back));
     }
@@ -87,6 +87,7 @@ pub(super) fn graph_width(cols: usize) -> usize {
 /// In a dry run nothing is drawn; only `lines` is counted.
 pub(super) struct P<'s> {
     pub(super) scr: &'s mut Screen,
+    pub(super) cx: &'s btop::Ctx<'s>,
     pub(super) x: usize,
     pub(super) w: usize,
     pub(super) y: usize,
@@ -199,6 +200,7 @@ impl P<'_> {
     /// reports the split directly; on Linux wired is unreclaimable kernel
     /// memory, compressed is zram and app the rest of used.
     fn ram_stacked(&mut self, d: &Dir, mt: f64, right: &str, rw: usize, linux: bool) {
+        let cx = self.cx;
         let app = d.get("mem.app").unwrap_or(0.0);
         let wired = d.get("mem.wired").unwrap_or(0.0);
         let comp_v = d.get("mem.comp").or_else(|| d.get("zram.mem"));
@@ -244,7 +246,7 @@ impl P<'_> {
         let mut lx = 4;
         let mut all_fit = true;
         for &(name, v, st) in &segs {
-            let t = sf!(32, "{name} {}", human(v * 1048576.0, ""));
+            let t = sf!(32, "{name} {}", cx.human(v * 1048576.0, ""));
             if lx > 5 {
                 lx += 1;
             }
@@ -257,7 +259,7 @@ impl P<'_> {
             lx += 1;
         }
         if all_fit {
-            let t = sf!(32, "free {}", human(free * 1048576.0, ""));
+            let t = sf!(32, "free {}", cx.human(free * 1048576.0, ""));
             if lx > 5 {
                 lx += 1;
             }
@@ -362,12 +364,16 @@ fn right_width(w: usize) -> usize {
 
 impl State<'_> {
     pub(super) fn draw(&mut self, s: &mut Screen) {
+        // the palette and options this frame is drawn with: copied once, so
+        // drawing borrows them while it changes the rest of the state
+        let (th, o) = (*self.look.theme(), *self.look.opts());
+        let cx = &btop::Ctx::new(&th, &o);
         // `?` over whichever view is shown (not over the touch menu, nor a
         // window too small for any view)
-        let full = self.draw_view(s);
+        let full = self.draw_view(cx, s);
         // the storage page captures keys, so it shows even over "too small"
         if (full && self.show_help) || (self.show_storage && (full || !self.show_menu)) {
-            self.draw_overlays(s);
+            self.draw_overlays(cx, s);
         }
         if let Some((agents, buf)) = &self.days_prompt
             && s.h > 1
@@ -383,13 +389,13 @@ impl State<'_> {
         // after every overlay, dock and menu: no cell keeps the terminal's
         // own colours while the theme paints the rest (classic draws plain)
         if self.style == ViewStyle::Btop || self.show_fleet || self.show_menu {
-            btop::paint_theme(s);
+            btop::paint_theme(cx, s);
         }
     }
 
     /// Draw the view; false when the window is too small for it or the
     /// touch menu is shown (nothing to put the help over).
-    fn draw_view(&mut self, s: &mut Screen) -> bool {
+    fn draw_view(&mut self, cx: &btop::Ctx, s: &mut Screen) -> bool {
         s.clear();
         self.scr_w = s.w;
         self.scr_h = s.h;
@@ -408,7 +414,7 @@ impl State<'_> {
             return false;
         }
         if self.show_menu {
-            btop::draw_touch_menu(self, s);
+            btop::draw_touch_menu(self, cx, s);
             return false;
         }
         if self.show_fleet
@@ -416,16 +422,16 @@ impl State<'_> {
             && let Some(f) = self.fleet.as_mut()
         {
             // every host's agents or jobs
-            fleet::draw_sub(f, s);
-            subview_back(s, if self.show_agents { b'a' } else { b'j' }, &mut self.hits);
+            fleet::draw_sub(f, cx, s);
+            subview_back(cx, s, if self.show_agents { b'a' } else { b'j' }, &mut self.hits);
             return true;
         }
         if self.show_fleet
             && let Some(f) = self.fleet.as_mut()
         {
-            fleet::draw(f, s, &self.status, Some(&mut self.hits));
+            fleet::draw(f, cx, s, &self.status, Some(&mut self.hits));
             if s.w < btop::BARE_BELOW && s.h >= 16 {
-                btop::draw_subview_dock(s, "f", "HOST", b'f', &mut self.hits);
+                btop::draw_subview_dock(cx, s, "f", "HOST", b'f', &mut self.hits);
             }
             return true;
         }
@@ -443,7 +449,7 @@ impl State<'_> {
                     offset: self.offset,
                     tracks: if self.zoomed() && self.z.n > 0 { Some((&self.tracks, self.z.n)) } else { None },
                 };
-                self.agents.draw(s, &self.host_name(), self.conn.is_some(), supported, &zm);
+                self.agents.draw(cx, s, &self.host_name(), self.conn.is_some(), supported, &zm);
                 b'a'
             } else {
                 // the daemon advertises job tracking with jobs=1, jobs=0 when
@@ -453,21 +459,21 @@ impl State<'_> {
                 let macos = self.info.get("os") == Some("macos");
                 let cur = self.info.get("currency").unwrap_or("$");
                 self.jobs.groups_supported = self.info.get("job_groups") == Some("1");
-                self.jobs.draw(s, &self.host_name(), self.conn.is_some(), tracked, self.info.num("price_per_kwh"), cur, macos);
+                self.jobs.draw(cx, s, &self.host_name(), self.conn.is_some(), tracked, self.info.num("price_per_kwh"), cur, macos);
                 b'j'
             };
-            subview_back(s, back, &mut self.hits);
+            subview_back(cx, s, back, &mut self.hits);
             return true;
         }
         if self.style == ViewStyle::Btop && btop::fits(s.w, s.h) {
-            btop::draw(self, s);
+            btop::draw(self, cx, s);
             return true;
         }
         if let Some(lm) = self.loading_msg() {
             // classic has no frames to keep: host line, message, footer
             s.text(0, 0, &self.host_name(), Style::BOLD, s.w);
             s.text(s.w.saturating_sub(ulen(&lm)) / 2, s.h / 2, &lm, Style::DIM, s.w);
-            self.footer(s, s.h - 1, s.w);
+            self.footer(cx, s, s.h - 1, s.w);
             return true;
         }
         let (cols, rows) = (s.w, s.h);
@@ -481,7 +487,7 @@ impl State<'_> {
             let mut measure = |gh: usize, out: &mut [usize]| {
                 let mut np = 0;
                 while np < out.len() {
-                    match me.panel(np, &mut P { scr: s, x: 0, w: colw, y: 0, dry: true, lines: 0 }, gh) {
+                    match me.panel(np, &mut P { scr: s, cx, x: 0, w: colw, y: 0, dry: true, lines: 0 }, gh) {
                         Some(h) => out[np] = h,
                         None => break,
                     }
@@ -500,18 +506,18 @@ impl State<'_> {
         if !two {
             let mut y = 1;
             for (pi, &h) in heights[..np].iter().enumerate() {
-                self.panel(pi, &mut P { scr: s, x: 0, w: colw, y, dry: false, lines: 0 }, gh);
+                self.panel(pi, &mut P { scr: s, cx, x: 0, w: colw, y, dry: false, lines: 0 }, gh);
                 y += h;
             }
-            self.footer(s, y, colw);
+            self.footer(cx, s, y, colw);
         } else {
             let (mut yl, mut yr) = (1, 1);
             for (pi, &h) in heights[..np].iter().enumerate() {
                 if side[pi] == 0 {
-                    self.panel(pi, &mut P { scr: s, x: 0, w: colw, y: yl, dry: false, lines: 0 }, gh);
+                    self.panel(pi, &mut P { scr: s, cx, x: 0, w: colw, y: yl, dry: false, lines: 0 }, gh);
                     yl += h;
                 } else {
-                    self.panel(pi, &mut P { scr: s, x: colw + 3, w: colw, y: yr, dry: false, lines: 0 }, gh);
+                    self.panel(pi, &mut P { scr: s, cx, x: colw + 3, w: colw, y: yr, dry: false, lines: 0 }, gh);
                     yr += h;
                 }
             }
@@ -519,20 +525,20 @@ impl State<'_> {
             for y in 1..bottom.min(rows) {
                 s.put(colw + 1, y, '│', Style::DIM);
             }
-            self.footer(s, bottom, cols);
+            self.footer(cx, s, bottom, cols);
         }
         true
     }
 
     /// The `?` overlay or the storage page, over whichever view is shown.
-    fn draw_overlays(&mut self, s: &mut Screen) {
+    fn draw_overlays(&mut self, cx: &btop::Ctx, s: &mut Screen) {
         let mut hits = std::mem::take(&mut self.hits);
         if self.show_storage {
             let figs = storageview::from_info(|k| self.info.get(k).map(str::to_string));
             let local = self.is_local_host() && self.storage.edit.is_some();
-            storageview::draw(&self.storage, s, &mut hits, &self.host_name(), local, figs);
+            storageview::draw(&self.storage, cx, s, &mut hits, &self.host_name(), local, figs);
         } else if self.show_help {
-            btop::draw_help_overlay(self, s, &mut hits);
+            btop::draw_help_overlay(self, cx, s, &mut hits);
         }
         self.hits = hits;
     }
@@ -559,14 +565,14 @@ impl State<'_> {
         s.text(x, 0, &clock, Style::DIM, w.saturating_sub(x));
     }
 
-    pub(super) fn footer(&mut self, s: &mut Screen, y: usize, w: usize) {
+    pub(super) fn footer(&mut self, cx: &btop::Ctx, s: &mut Screen, y: usize, w: usize) {
         if y >= s.h {
             return;
         }
         // Narrow mobile screens with a 3-row dock reserved get giant thumb buttons
         if w < btop::BARE_BELOW && s.h.saturating_sub(y) >= 3 {
             let mut hits = std::mem::take(&mut self.hits);
-            btop::draw_touch_dock(self, s, y, w, &mut hits);
+            btop::draw_touch_dock(self, cx, s, y, w, &mut hits);
             self.hits = hits;
             return;
         }
@@ -603,7 +609,7 @@ impl State<'_> {
         }
         let m = self.mode.name();
         let mode = if self.offset > 0 { sf!(32, "{m} -{}h", self.offset.div_euclid(3600)) } else { sf!(32, "{m}") };
-        let ivl = if btheme::opts().update_ms > 0 { btheme::rate_label(btheme::opts().update_ms, self.interval_s) } else { sf!(32, "{}s", self.interval_s) };
+        let ivl = if cx.o.update_ms > 0 { btheme::rate_label(cx.o.update_ms, self.interval_s) } else { sf!(32, "{}s", self.interval_s) };
         let btop_ = self.style == ViewStyle::Btop;
         let sync = match (btop_, self.net_sync) {
             (false, _) => "",
@@ -667,11 +673,12 @@ impl State<'_> {
     }
 
     fn cpu_panel(&self, p: &mut P, gh: usize) {
+        let cx = p.cx;
         let d = &self.dir;
         let model = self.cpu_model();
         p.section(&model);
         let rw = right_width(p.w);
-        let temp = d.get("t.cpu").map_or_else(SBuf::new, fmt_temp);
+        let temp = d.get("t.cpu").map_or_else(SBuf::new, |c| cx.temp(c));
         let z = &self.z;
         let cpu = if self.zoomed() { last_z(&z.cpu[..z.n]) } else { d.get("cpu") };
         p.bar_line("CPU", cpu, &temp, rw, None, 4);
@@ -729,7 +736,7 @@ impl State<'_> {
         // RAM / swap (MiB series)
         if let Some(mt) = d.get("mem.total") {
             let mu = d.get("mem.used").unwrap_or(0.0);
-            let right = sf!(40, "{}/{}", human(mu * 1048576.0, ""), human(mt * 1048576.0, ""));
+            let right = sf!(40, "{}/{}", cx.human(mu * 1048576.0, ""), cx.human(mt * 1048576.0, ""));
             if d.get("mem.app").is_some() && mt > 0.0 {
                 p.ram_stacked(d, mt, &right, rw, self.info.is_linux());
             } else {
@@ -746,7 +753,7 @@ impl State<'_> {
         }
         if let Some(st) = d.get("swap.total").filter(|&st| st > 0.0) {
             let su = d.get("swap.used").unwrap_or(0.0);
-            let right = sf!(40, "{}/{}", human(su * 1048576.0, ""), human(st * 1048576.0, ""));
+            let right = sf!(40, "{}/{}", cx.human(su * 1048576.0, ""), cx.human(st * 1048576.0, ""));
             p.bar_line("SWAP", Some(100.0 * su / st), &right, rw, None, 4);
         }
         if let Some(pm) = d.get("psi.mem").filter(|&pm| pm >= 1.0) {
@@ -760,12 +767,13 @@ impl State<'_> {
     }
 
     fn gpu_panel(&self, p: &mut P, gh: usize, g: Gpu, gi: usize) {
+        let cx = p.cx;
         let d = &self.dir;
         let pre = g.prefix;
         p.section(if privacy() >= 2 { "GPU" } else { g.name });
         let rw = right_width(p.w);
         let tkey = if g.kind == GpuKind::Amd { sf!(32, "t.agpu") } else { sf!(32, "{pre}.t") };
-        let temp = d.get(&tkey).map_or_else(SBuf::new, fmt_temp);
+        let temp = d.get(&tkey).map_or_else(SBuf::new, |c| cx.temp(c));
         let z = &self.z;
         let util = if self.zoomed() { last_z(&z.gpu[gi][..z.n]) } else { d.get(&sf!(32, "{pre}.u")) };
         p.bar_line("GPU", util, &temp, rw, None, 4);
@@ -783,7 +791,7 @@ impl State<'_> {
             if total <= 0.0 {
                 continue;
             }
-            let right = sf!(40, "{}/{}", human(used * 1048576.0, ""), human(total * 1048576.0, ""));
+            let right = sf!(40, "{}/{}", cx.human(used * 1048576.0, ""), cx.human(total * 1048576.0, ""));
             p.bar_line(label, Some(100.0 * used / total), &right, rw, None, 4);
         }
         if g.kind == GpuKind::Nvidia
@@ -860,6 +868,7 @@ impl State<'_> {
     }
 
     fn disk_panel(&self, p: &mut P) -> bool {
+        let cx = p.cx;
         let d = &self.dir;
         if !self.has_disk_panel() {
             return false;
@@ -873,7 +882,7 @@ impl State<'_> {
             let w = d.get(&sf!(64, "d.{real}.w")).unwrap_or(0.0);
             let dn = masked(2, "disk", di + 1, real);
             let dn = dn.as_ref();
-            let right = sf!(48, "▼{} ▲{}", human(r * 1024.0, ""), human(w * 1024.0, ""));
+            let right = sf!(48, "▼{} ▲{}", cx.human(r * 1024.0, ""), cx.human(w * 1024.0, ""));
             p.bar_line(cut(dn, lw), d.get(name), &right, rw.max(ulen(&right)), None, lw);
         }
         let mut vol_i = 0;
@@ -884,20 +893,21 @@ impl State<'_> {
             vol_i += 1;
             let lbl = masked(2, "vol", vol_i, lbl);
             let lbl = lbl.as_ref();
-            let right = sf!(40, "{}/{}", human(used * 1048576.0, ""), human(size * 1048576.0, ""));
+            let right = sf!(40, "{}/{}", cx.human(used * 1048576.0, ""), cx.human(size * 1048576.0, ""));
             p.bar_line(cut(lbl, lw), (size > 0.0).then(|| 100.0 * used / size), &right, rw.max(ulen(&right)), None, lw);
         }
         true
     }
 
     fn net_panel(&self, p: &mut P, gh: usize) {
+        let cx = p.cx;
         p.section("Network");
         let d = self.derive(&|n| self.dir.get(n));
         let half = p.w / 2;
         let x = p.txt(0, "▼ ", Style::fg(Color::Cyan));
-        p.txt(x, &human(d.rx.unwrap_or(0.0), "/s"), Style::BOLD);
+        p.txt(x, &cx.human(d.rx.unwrap_or(0.0), "/s"), Style::BOLD);
         let x = half + p.txt(half, "▲ ", Style::fg(Color::Magenta));
-        p.txt(x, &human(d.tx.unwrap_or(0.0), "/s"), Style::BOLD);
+        p.txt(x, &cx.human(d.tx.unwrap_or(0.0), "/s"), Style::BOLD);
         p.nl();
         let nh = if gh > 0 { (gh / 2).max(1) } else { 1 };
         let (cyan, magenta) = (Some(Style::fg(Color::Cyan)), Some(Style::fg(Color::Magenta)));
@@ -913,10 +923,10 @@ impl State<'_> {
             p.graph(&self.h_rx, nh, top, cyan);
             p.graph(&self.h_tx, nh, top, magenta);
         }
-        let mut line = sf!(192, "peak {}", human(top, "/s"));
+        let mut line = sf!(192, "peak {}", cx.human(top, "/s"));
         // tailscale separately
         if let Some((ts_rx, ts_tx)) = self.vpn_rates() {
-            let _ = write!(line, "  ·  {} ▼{} ▲{}", vpn_label(), human(ts_rx, "/s"), human(ts_tx, "/s"));
+            let _ = write!(line, "  ·  {} ▼{} ▲{}", vpn_label(), cx.human(ts_rx, "/s"), cx.human(ts_tx, "/s"));
         }
         if self.zoomed() {
             let (a, b) = (sys::fmt_local(self.z.start), sys::fmt_local(self.z.end));

@@ -30,19 +30,19 @@ impl<'c> State<'c> {
                     return;
                 }
                 if agents {
-                    btheme::update_opts(|o| o.agent_days = days);
-                    self.agents.want_custom();
+                    self.look.update_opts(|o| o.agent_days = days);
+                    self.agents.want_custom(days);
                     self.agents.last_req_ns = 0;
                     if let Some(f) = self.fleet.as_mut() {
-                        f.agents.want_custom();
+                        f.agents.want_custom(days);
                         f.ask_sub_now();
                     }
                 } else {
-                    btheme::update_opts(|o| o.job_days = days);
-                    self.jobs.want_custom();
+                    self.look.update_opts(|o| o.job_days = days);
+                    self.jobs.want_custom(days);
                     self.jobs.last_req_ns = 0;
                     if let Some(f) = self.fleet.as_mut() {
-                        f.jobs.want_custom();
+                        f.jobs.want_custom(days);
                         f.ask_sub_now();
                     }
                 }
@@ -144,7 +144,7 @@ impl<'c> State<'c> {
                     i += len;
                     if let Some(light) = btheme::osc11_light(p) {
                         self.bg_known = true;
-                        changed |= btheme::set_light(light);
+                        changed |= self.look.set_light(light);
                     }
                     continue;
                 }
@@ -154,7 +154,7 @@ impl<'c> State<'c> {
                     // a terminal that hides its background (Rex) may call
                     // itself dark while it draws light: macOS knows better
                     if !(self.os_scheme && !self.bg_known) {
-                        changed |= btheme::scheme_report_light(params, fin).is_some_and(btheme::set_light);
+                        changed |= btheme::scheme_report_light(params, fin).is_some_and(|l| self.look.set_light(l));
                     }
                     continue;
                 }
@@ -218,7 +218,7 @@ impl<'c> State<'c> {
             }
             // D: a custom period of the agents' totals or the jobs' history
             if k == b'D' && (self.show_agents || self.show_jobs) && !self.show_help && !self.show_storage {
-                let o = btheme::opts();
+                let o = *self.look.opts();
                 let d = if self.show_agents { o.agent_days } else { o.job_days };
                 self.days_prompt = Some((self.show_agents, if d > 0 { d.to_string() } else { String::new() }));
                 changed = true;
@@ -227,25 +227,25 @@ impl<'c> State<'c> {
             // i: which token kinds the agents' rates count (saved like the
             // other options; asked for again at once)
             if self.show_agents && k == b'i' {
-                btheme::update_opts(|o| o.rate_skip = btheme::next_rate_skip(o.rate_skip));
+                self.look.update_opts(|o| o.rate_skip = btheme::next_rate_skip(o.rate_skip));
                 self.persist_btop_opts();
                 self.agents.last_req_ns = 0;
                 if let Some(f) = self.fleet.as_mut() {
                     f.ask_sub_now();
                 }
-                self.set_status(format_args!("tokens/min counts: {}", btheme::rate_kinds(btheme::opts().rate_skip).replace(',', ", ")));
+                self.set_status(format_args!("tokens/min counts: {}", btheme::rate_kinds(self.look.opts().rate_skip).replace(',', ", ")));
                 changed = true;
                 continue;
             }
             // d: the jobs view's period (24 h of jobs, totals by label)
             if self.show_jobs && !self.show_help && !self.show_storage {
-                if !self.show_fleet && self.jobs.on_key(k) {
+                if !self.show_fleet && self.jobs.on_key(k, self.look.opts().job_days) {
                     changed = true;
                     continue;
                 }
                 if self.show_fleet
                     && let Some(f) = self.fleet.as_mut()
-                    && f.jobs.on_key(k)
+                    && f.jobs.on_key(k, self.look.opts().job_days)
                 {
                     f.ask_sub_now();
                     changed = true;
@@ -310,7 +310,7 @@ impl<'c> State<'c> {
                     changed = true;
                     continue;
                 }
-                if btheme::opts().vim_keys && !self.pv.filter_edit && self.procs_on_screen && matches!(k, b'j' | b'k') {
+                if self.look.opts().vim_keys && !self.pv.filter_edit && self.procs_on_screen && matches!(k, b'j' | b'k') {
                     changed |= self.nav(if k == b'k' { Nav::Up } else { Nav::Down }, false);
                     continue;
                 }
@@ -357,14 +357,14 @@ impl<'c> State<'c> {
                 b's' | b'S' => {
                     self.net_sync = !self.net_sync;
                     let on = self.net_sync;
-                    btheme::update_opts(|o| o.net_sync = on);
+                    self.look.update_opts(|o| o.net_sync = on);
                     self.persist_btop_opts();
                 }
                 b'i' => self.cycle_net_iface(),
                 b'I' => {
                     self.disk_io_mode = !self.disk_io_mode;
                     let on = self.disk_io_mode;
-                    btheme::update_opts(|o| o.io_mode = on);
+                    self.look.update_opts(|o| o.io_mode = on);
                     self.persist_btop_opts();
                 }
                 b'f' | b'F' => self.toggle_fleet(),
