@@ -1114,7 +1114,11 @@ impl Linux {
         let Some(nv) = &self.nv else { return };
         for i in 0..nv.n() {
             let mut g = nv.read(i, slow_tick, medium_tick || slow_tick);
-            if medium_tick || slow_tick {
+            if g.suspended {
+                // powered down: nothing in VRAM; the size held from before
+                g.mem_used = Some(0);
+                g.mem_total = self.nv_mem[i].1;
+            } else if medium_tick || slow_tick {
                 self.nv_mem[i] = (g.mem_used, g.mem_total);
             } else {
                 (g.mem_used, g.mem_total) = self.nv_mem[i];
