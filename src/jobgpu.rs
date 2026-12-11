@@ -455,7 +455,7 @@ mod mac {
                 }
                 self.clients += 1;
                 if let Some(cr) = d::io_property(ch, &self.k_creator)
-                    && let Some(pid) = parse_creator(&d::to_string(cr.ptr()))
+                    && let Some(pid) = parse_creator(d::to_str(cr.ptr(), &mut [0; 256]))
                     && let Some(ji) = job_of(pid)
                     && let Some(u) = d::io_property(ch, &self.k_usage)
                 {
