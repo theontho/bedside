@@ -227,33 +227,30 @@ function renderPanels(el, panels, opts = {}) {
     el.insertAdjacentHTML("afterbegin", '<div class="chart-tools"></div>');
     host = el.querySelector(".chart-tools");
   }
-  const old = host.querySelector(".sortbtn");
+  const old = host.querySelector(".sortseg");
   if (old) old.remove();
   host.insertAdjacentHTML("beforeend", sortButton(el._sortMode));
   if (!host._sortBound) {
     host._sortBound = true;
     host.addEventListener("click", (e) => {
-      const btn = e.target.closest(".sortbtn");
-      if (!btn) return;
-      el._sortMode = el._sortMode === "best" ? "original" : "best";
-      btn.outerHTML = sortButton(el._sortMode);
+      const btn = e.target.closest(".sortseg button");
+      if (!btn || btn.dataset.mode === el._sortMode) return;
+      el._sortMode = btn.dataset.mode;
+      host.querySelectorAll(".sortseg button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.mode === el._sortMode)));
       el.querySelectorAll(".panel").forEach((pe) => {
         pe.querySelector(".panel-svg").innerHTML = el._svgFor(el._panels[+pe.dataset.k], el._sortMode);
       });
-      host.querySelector(".sortbtn").focus();
     });
   }
 }
 
-// Icon button: bars of falling length when sorted best to worst, even rows
-// for the fixed language order. The label says what a click does.
+// Order switch for a chart: the shared order (a language keeps its row in
+// every column) or each column best to worst by its own values.
 function sortButton(mode) {
-  const best = mode === "best";
-  const icon = best
-    ? '<rect x="2" y="3" width="12" height="2" rx="1"/><rect x="2" y="7" width="8.5" height="2" rx="1"/><rect x="2" y="11" width="5" height="2" rx="1"/>'
-    : '<rect x="2" y="3" width="7" height="2" rx="1"/><rect x="2" y="7" width="12" height="2" rx="1"/><rect x="2" y="11" width="9" height="2" rx="1"/>';
-  const label = best ? "Each column sorted best to worst; show the original order" : "In the original order; sort each column best to worst";
-  return `<button type="button" class="sortbtn" aria-label="${label}" title="${label}"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="currentColor">${icon}</svg></button>`;
+  const b = (m, text, tip) => `<button type="button" data-mode="${m}" aria-pressed="${mode === m}" title="${tip}">${text}</button>`;
+  return `<span class="sortseg" role="group" aria-label="Bar order">` +
+    b("original", "Same order", "Every column in the same order, so a language keeps its row") +
+    b("best", "Best first", "Each column sorted best to worst by its own values") + `</span>`;
 }
 
 
