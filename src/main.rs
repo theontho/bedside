@@ -92,7 +92,7 @@ const WITH_VALUE: [&str; 25] = [
     "--by", "--config", "--data", "--dump", "--dump-ansi", "--from", "--gid", "--host", "--interval", "--keys", "--log", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style",
     "--theme", "--privacy", "--scroll", "--uid", "--until", "--zoom", "-n", "--token",
 ];
-const FLAGS: [&str; 10] = ["--jobs", "--agents", "--json", "--wall", "--csv", "--fleet", "--no-mouse", "--dry-run", "--live", "--stdio"];
+const FLAGS: [&str; 11] = ["--jobs", "--agents", "--json", "--wall", "--csv", "--fleet", "--no-mouse", "--dry-run", "--live", "--stdio", "--apply"];
 
 /// The positional words of `list` (command, then its arguments), skipping
 /// options and their values; Err(index) for an option that is not known.
@@ -277,6 +277,7 @@ fn main() {
             args.privacy(),
         ),
         "bench-agents" => agents::bench(&cfg, &args),
+        "agents-backfill" => agents::backfill::run(&cfg, &args),
         "export" => report::export_csv(
             &cfg,
             host,
