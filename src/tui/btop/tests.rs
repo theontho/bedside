@@ -1028,7 +1028,7 @@ fn mobile_bare_layout_and_keyboard_free_tap_targets() {
 
 /// Sizes the layout tests walk: tiny, phone, short splits, the usual
 /// terminals and big ones.
-const POLICY_SIZES: [(usize, usize); 20] = [
+const POLICY_SIZES: [(usize, usize); 21] = [
     (40, 10),
     (60, 15),
     (80, 24),
@@ -1049,6 +1049,7 @@ const POLICY_SIZES: [(usize, usize); 20] = [
     (45, 49),
     (300, 80),
     (8, 2),
+    (8, 5),
 ];
 
 #[test]
@@ -1142,7 +1143,11 @@ fn every_enabled_panel_is_drawn_scrolled_or_not() {
             let seen = titles_seen(&mut st, &mut s);
             let tiny = h <= TICKER_MAX_ROWS || w < BOX_MIN_W;
             if tiny {
-                // the ticker: unboxed lines, no box titles
+                // the ticker: unboxed lines with their %, no box titles
+                if h >= 3 {
+                    let ram = (0..w).map(|x| s.back[2 * w + x].ch).collect::<String>();
+                    assert!(ram.starts_with("RAM") && ram.contains('%'), "{w}x{h} {ram:?}");
+                }
                 assert!(seen.is_empty(), "{w}x{h} {seen:?}");
                 assert_eq!(st.vmax, 0);
                 continue;

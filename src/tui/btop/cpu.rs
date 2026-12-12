@@ -805,7 +805,7 @@ pub(super) fn gpu_line(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) {
         g.meter_at(s, lw, 0, mw, row.util);
     }
     let mut x = lw + mw;
-    g.text_r(s, x + 5, 0, &pct_txt(row.util, ""), cx.pct_style(row.util));
+    g.text_r(s, (x + 5).min(w), 0, &pct_txt(row.util, ""), cx.pct_style(row.util));
     x += 5;
     if lens[0] > 0 {
         let z = &st.z;

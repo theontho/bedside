@@ -671,11 +671,17 @@ impl View {
         let limit_lines = usize::from(!self.limits.is_empty());
         let (_, totals) = self.totals();
         let reserve = 1 + totals.len().clamp(1, 4) + limit_lines;
+        // the same list as draw(): the totals follow the rows when there is
+        // no room for both
         let avail = foot_y.saturating_sub(y);
-        let rows_room = if avail > reserve + 1 { avail - reserve } else { avail };
-        let first = self.scroll.layout(self.rows.len(), rows_room);
-        let shown = rows_room.min(self.rows.len() - first);
-        for r in self.rows[first..].iter().take(shown) {
+        let both = avail > reserve + 1;
+        let rows_room = if both { avail - reserve } else { avail };
+        let tail_n = if both { 0 } else { 1 + totals.len().max(1) + limit_lines };
+        let first = self.scroll.layout(self.rows.len() + tail_n, rows_room);
+        let rfirst = first.min(self.rows.len());
+        let skip = first - rfirst;
+        let shown = rows_room.min(self.rows.len() - rfirst);
+        for r in self.rows[rfirst..].iter().take(shown) {
             if let Some(m) = &r.unpriced
                 && !out.contains(&m.as_str())
             {
@@ -683,7 +689,19 @@ impl View {
             }
         }
         let mut y = y + shown;
-        if y + 1 < foot_y {
+        if !both {
+            // the totals' lines on screen: line 0 is their rule, line i + 1 total i
+            let left = foot_y.saturating_sub(y);
+            for (i, t) in totals.iter().enumerate() {
+                if i + 1 >= skip && i + 1 < skip + left {
+                    for m in &t.unpriced {
+                        if !out.contains(&m.as_str()) {
+                            out.push(m);
+                        }
+                    }
+                }
+            }
+        } else if y + 1 < foot_y {
             y += 1;
             let room = foot_y.saturating_sub(limit_lines).saturating_sub(y);
             for t in totals.iter().take(room) {
