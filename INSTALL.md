@@ -50,16 +50,19 @@ the full build on a machine where you run the TUI or track agents or jobs.
 The saving is disk and download; an idle lite daemon uses about as much
 memory as a full one with `agents = false` in its config.
 
-Stripped binary, MB (bedside-rapl, the Linux helper, is the same in both):
+The binary in each archive, MB (bedside-rapl, the Linux helper, is the
+same in both):
 
 | Target | full | lite |
 |---|---|---|
 | macOS, Apple silicon | 2.33 | 1.02 |
-| Linux, aarch64 | 2.63 | 1.18 |
-| Linux, x86_64 | 3.13 | 1.32 |
+| macOS, Intel | 2.75 | 1.17 |
+| Linux, x86_64 | 3.06 | 1.33 |
+| Linux, aarch64 | 2.55 | 1.16 |
+| Windows, x86_64 | 2.73 | 1.02 |
+| Windows, ARM | 2.25 | 0.90 |
 
-(measured 2026-12-12 at 0.3.0: macOS with rustc 1.96.1, Linux with rustc
-1.100.1 in Debian 12 containers; docs/FEATURES.md has more hosts and
+(release.yml's build of 0.3.0, rustc 1.96.1; docs/FEATURES.md has more
 feature sets.)
 
 The archive's directory is `bedside-lite-<version>-<target>` and the binary
