@@ -555,13 +555,35 @@ impl Fleet {
         let local = crate::discovery::local_ips();
         let mut added = false;
         for f in found {
-            if b.found >= crate::discovery::MAX_FOUND || self.hosts.len() >= MAX_HOSTS {
-                break;
-            }
             if f.addr.ip().is_loopback() || local.contains(f.addr.ip()) {
                 continue;
             }
             let addr = f.addr.to_string();
+            // a host found before, at a new address or port (DHCP, a
+            // restart): moved there and connected again
+            if let Some(h) = self.hosts.iter_mut().find(|h| h.found && h.name == f.name) {
+                if h.addr != addr {
+                    h.addr = addr;
+                    h.conn = None;
+                    h.hs = None;
+                    h.pend = None;
+                    h.res = None;
+                    h.addrs.clear();
+                    h.reconnect_at_ns = 0;
+                    h.backoff_ms = 0;
+                    if h.state != HostState::AuthFailed {
+                        h.state = HostState::Idle;
+                    }
+                    self.added.push((h.idx, CfgHost { name: h.name.clone(), addr: h.addr.clone(), token: h.token.clone() }, h.no_token));
+                    if self.open && !h.no_token && !h.dup {
+                        h.start_connect();
+                    }
+                }
+                continue;
+            }
+            if b.found >= crate::discovery::MAX_FOUND || self.hosts.len() >= MAX_HOSTS {
+                continue;
+            }
             let sa = SocketAddr::V4(f.addr);
             let alias = crate::discovery::safe_name(&f.name);
             let shown = |h: &FHost| {
@@ -2193,5 +2215,10 @@ mod tests {
         assert_eq!(f.hosts.len(), 1 + crate::discovery::MAX_FOUND);
         let list: Vec<_> = (0..10).map(|i| found(&format!("k{i}"), &format!("198.51.100.{i}:7777"), false)).collect();
         assert!(!f.merge_found(list), "the cap holds across browses");
+        // one found before, now at another address: moved, not added
+        f.merge_found(vec![found("h3", "192.0.2.203:7788", false)]);
+        assert_eq!(f.hosts.len(), 1 + crate::discovery::MAX_FOUND);
+        assert_eq!(f.hosts[4].addr, "192.0.2.203:7788");
+        assert_eq!(f.take_added().last().map(|(i, h, _)| (*i, h.addr.clone())), Some((4, "192.0.2.203:7788".into())));
     }
 }

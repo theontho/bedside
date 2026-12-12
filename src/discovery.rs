@@ -689,11 +689,14 @@ fn respond(sock: UdpSocket, ad: Ad, stop: &AtomicBool) {
             }
             last_mcast_ns = now;
         }
-        let Some(ip) = ad.ip.or_else(|| local_ip_toward(*src.ip())) else { continue };
+        // the interface facing the asker sends the answer; the A record
+        // names the listener's own address when it is bound to one
+        let face = local_ip_toward(*src.ip());
+        let Some(ip) = ad.ip.or(face) else { continue };
         let qs = &buf[12..q.q_end];
         let pkt = answer(&ad, &names, ip, legacy.then_some((q.id, q.qd, qs)));
         if to.ip().is_multicast() {
-            let _ = set_multicast_if(&sock, ip);
+            let _ = set_multicast_if(&sock, face.unwrap_or(ip));
         }
         if sock.send_to(&pkt, to).is_ok() {
             sent_in_sec += 1;
@@ -723,17 +726,17 @@ impl JoinOk for io::Result<()> {
 
 /// The advertisement for a daemon whose TCP listeners are bound to
 /// `bound` (their real addresses, so a port 0 is the one assigned): the
-/// first that is not loopback and takes IPv4 (an IPv4 address, or a
-/// wildcard). Err (the reason) when there is none.
+/// first IPv4 one that is not loopback. An IPv6 wildcard is passed over:
+/// whether it takes IPv4 too depends on the system (IPV6_V6ONLY). Err (the
+/// reason) when there is none.
 pub fn ad_for(d: &crate::config::Discovery, bound: &[SocketAddr], auth: bool) -> Result<Ad, String> {
     let pick = bound.iter().find_map(|a| match a.ip() {
         std::net::IpAddr::V4(ip) if ip.is_loopback() || a.port() == 0 => None,
         std::net::IpAddr::V4(ip) => Some((a.port(), (!ip.is_unspecified()).then_some(ip))),
-        std::net::IpAddr::V6(ip) if ip.is_unspecified() && a.port() != 0 => Some((a.port(), None)),
         std::net::IpAddr::V6(_) => None,
     });
     let Some((port, ip)) = pick else {
-        return Err("[discovery] advertise = true, but no TCP listener takes IPv4 from the network (discovery is IPv4 only): not advertised".into());
+        return Err("[discovery] advertise = true, but no TCP listener has an IPv4 address beyond loopback (discovery is IPv4 only; listen on 0.0.0.0 or an IPv4 address): not advertised".into());
     };
     let name = if d.name.is_empty() { crate::sys::hostname() } else { d.name.clone() };
     Ok(Ad { name, port, proto: crate::proto::VERSION, auth, ip })
@@ -803,7 +806,8 @@ pub fn tilde(p: &std::path::Path) -> String {
     let s = p.display().to_string();
     let home = crate::sys::home();
     match s.strip_prefix(&home) {
-        Some(rest) if !home.is_empty() && rest.starts_with(['/', '\\']) => format!("~{rest}"),
+        // "~/" (what config::expand reads back), also on Windows
+        Some(rest) if !home.is_empty() && rest.starts_with(['/', '\\']) => format!("~/{}", &rest[1..]),
         _ => s,
     }
 }
@@ -1050,9 +1054,10 @@ mod tests {
         let a = ad_for(&d, &sa(&["192.168.1.5:7777"]), true).unwrap();
         assert_eq!((a.name.as_str(), a.ip), ("box", Some(Ipv4Addr::new(192, 168, 1, 5))));
         assert!(ad_for(&d, &sa(&["[fd00::1]:7777"]), true).is_err(), "IPv6 only");
-        // a later IPv4 listener is found past an IPv6 one; a v6 wildcard takes IPv4
-        assert_eq!(ad_for(&d, &sa(&["[fd00::1]:7777", "0.0.0.0:7788"]), true).unwrap().port, 7788);
-        assert_eq!(ad_for(&d, &sa(&["[::]:7799"]), true).unwrap().port, 7799);
+        // a later IPv4 listener is found past IPv6 ones; a v6 wildcard is
+        // passed over (it may be IPv6 only)
+        assert_eq!(ad_for(&d, &sa(&["[fd00::1]:7777", "[::]:7799", "0.0.0.0:7788"]), true).unwrap().port, 7788);
+        assert!(ad_for(&d, &sa(&["[::]:7799"]), true).is_err());
     }
 
     #[test]

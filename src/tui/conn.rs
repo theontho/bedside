@@ -439,7 +439,14 @@ impl App<'_> {
     /// and holding Tab never waits for the network. `finish_connect` takes
     /// the connection when the thread is done.
     pub(super) fn connect_host(&mut self) {
-        if !self.st.tty || self.st.no_token.contains(&self.st.host_i) {
+        if !self.st.tty {
+            return self.st.connect_host();
+        }
+        if self.st.no_token.contains(&self.st.host_i) {
+            // refused here: drop a connection still opening for another host
+            self.opening = None;
+            self.st.connecting = false;
+            self.st.prefill = None;
             return self.st.connect_host();
         }
         self.st.conn = None;

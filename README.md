@@ -707,8 +707,9 @@ browse = true       # TUI: the fleet view looks for daemons (or bedside --discov
 - **How.** DNS-SD over multicast DNS (`_bedside._tcp`, UDP port 5353 on
   224.0.0.251, IPv4 only), written into bedside with no extra crate. A
   daemon advertises only with `advertise = true` and a bound `[api]
-  listen` address that takes IPv4 from the network (not loopback; it
-  starts once such a listener binds); it shares port 5353
+  listen` address that is IPv4 and not loopback (`0.0.0.0` or the LAN
+  address; `[::]` is passed over, as it may be IPv6 only; it starts once
+  such a listener binds); it shares port 5353
   with the system's own responder (mDNSResponder on macOS, Avahi on
   Linux, the DNS client on Windows) and answers queries from the local
   link (a subnet of one of its interfaces), never sending anything
@@ -723,7 +724,8 @@ browse = true       # TUI: the fleet view looks for daemons (or bedside --discov
   this when it opens and every 2 minutes while it is open. `bedside
   discover` does it once and prints what it found and what each is to
   this config (this machine, a `[hosts]` entry, or new), with the commands
-  to add the new ones. Browsing itself opens no connection.
+  to add the new ones. Browsing itself opens no connection. A host found
+  again at a new address or port is moved there.
 - **In the fleet view** a found host is marked `found` and numbered after
   the `[hosts]` ones. One that is this machine, has the name or address
   of a `[hosts]` entry, or reports the name of a host already shown is
