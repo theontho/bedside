@@ -1,0 +1,1 @@
+{"type":"message","id":"m1","timestamp":"2026-12-08T10:00:05.000Z","message":{"role":"assistant","model":"some-model","provider":"x","usage":{"input":100,"output":20,"cacheRead":300,"cacheWrite":0,"reasoning":5,"totalTokens":420,"cost":{"total":0.0125}}}}

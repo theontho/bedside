@@ -2615,3 +2615,26 @@ fn backfill_reads_the_journal_and_refuses_newer_files() {
     let mut tr = Tracker::new(Opts { dir: file.join("agents"), ..opts(&st) });
     assert!(tr.compact_now().is_err());
 }
+
+/// Regression (cargo-fuzz, agents_state): a saved context's strings were
+/// read at any length, and every id kept. A state line whose cwd held 400
+/// bytes that are not UTF-8 (each read as a 3-byte U+FFFD) loaded a cwd of
+/// 1200 bytes, past the 1024 a log's line can set. Now each string is cut
+/// at 1024 bytes and the last 8 ids are kept, as reading a log does.
+#[test]
+fn saved_context_strings_and_ids_are_capped() {
+    let mut text = b"bedside-agents 1\nF\tclaude\t1\t2\t300\t1796724000\t\"2026-12-08\"\t29945400\t\"/nl\"\t{\"session\":\"s\",\"cwd\":\"/a".to_vec();
+    text.extend(std::iter::repeat_n(0xff, 400));
+    text.extend_from_slice(b"\",\"title\":\"");
+    text.extend(std::iter::repeat_n(b'x', 5000));
+    text.extend_from_slice(b"\",\"ids\":[");
+    let ids: Vec<String> = (0..20).map(|i| format!("\"msg_{i}/req_{i}\"")).collect();
+    text.extend_from_slice(ids.join(",").as_bytes());
+    text.extend_from_slice(b"]}\n");
+    let st = parse_state(&String::from_utf8_lossy(&text));
+    let c = &st.files[0].ctx;
+    assert!(c.cwd.starts_with("/a\u{fffd}") && c.cwd.len() <= 1024, "cwd of {} bytes", c.cwd.len());
+    assert_eq!(c.title.len(), 1024);
+    assert_eq!(c.last_ids.len(), 8);
+    assert_eq!(c.last_ids.last().map(String::as_str), Some("msg_19/req_19"));
+}

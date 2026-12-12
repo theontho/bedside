@@ -1,0 +1,1 @@
+{"type":"session.usage_record","timestamp":"2026-12-08T10:00:00Z","data":{"usage":{"model":"m-x","inputTokens":1000,"outputTokens":10,"cacheReadTokens":600,"cacheWriteTokens":300,"reasoningTokens":4,"copilotUsage":{"totalNanoAiu":3854320000},"accounting":{"sequence":2}}}}
