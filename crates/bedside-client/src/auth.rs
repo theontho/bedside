@@ -232,7 +232,7 @@ fn read_file(path: &Path, max: usize) -> io::Result<Vec<u8>> {
     Ok(v)
 }
 
-fn getenv(name: &str) -> Option<String> {
+pub(crate) fn getenv(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|s| !s.is_empty())
 }
 
@@ -422,9 +422,9 @@ impl Handshake {
 
 /// Connect to `addr` and, over TCP, run the handshake with `token`
 /// (None: none). The local socket needs no token. `timeout` bounds the
-/// handshake (None: no limit).
+/// lookup of a TCP host's name, and the handshake (None: no limit).
 pub fn open(addr: &Addr, token: Option<&TokenSpec>, timeout: Option<Duration>) -> Result<Conn, ConnError> {
-    let cn = Conn::open(addr)?;
+    let cn = Conn::open_timeout(addr, timeout)?;
     handshake(cn, token, timeout)
 }
 
