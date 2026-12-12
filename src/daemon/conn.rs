@@ -44,6 +44,19 @@ const READS_PER_TURN: usize = 64;
 /// connection the daemon will not answer, and few dead connections pile
 /// up for the daemon to wade through when it resumes.
 const LISTEN_BACKLOG: i32 = 16;
+/// An encrypted client's output is sealed this far ahead of what the
+/// socket has taken (a 16 MiB answer is not copied whole).
+#[cfg(feature = "encrypt")]
+const SEAL_AHEAD: usize = 256 << 10;
+
+/// An encrypted client's session: its records, and the sealed output not
+/// yet written (the plaintext waits in `Client::out`).
+#[cfg(feature = "encrypt")]
+pub(super) struct Sealed {
+    ch: bedside_client::secure::Channel,
+    wire: Vec<u8>,
+    wire_pos: usize,
+}
 
 pub(super) enum Listener {
     Local(LocalListener),
@@ -112,6 +125,16 @@ pub(super) struct Client {
     /// stdin): the requests it sent are still answered and the answers
     /// sent, then the connection ends
     pub(super) eof: bool,
+    /// the encrypted session, after an `x`
+    #[cfg(feature = "encrypt")]
+    pub(super) sec: Option<Box<Sealed>>,
+    /// a session set up by the request being answered: it starts after
+    /// that request's answer (`X`, which goes out in the clear)
+    #[cfg(feature = "encrypt")]
+    pub(super) sec_next: Option<bedside_client::secure::Channel>,
+    /// the caps bytes of the `a` and of our `A`, when the `a` had one
+    #[cfg(feature = "encrypt")]
+    pub(super) caps: Option<(u8, u8)>,
 }
 
 impl Client {
@@ -136,6 +159,12 @@ impl Client {
             close_at_ns: 0,
             shut: false,
             eof: false,
+            #[cfg(feature = "encrypt")]
+            sec: None,
+            #[cfg(feature = "encrypt")]
+            sec_next: None,
+            #[cfg(feature = "encrypt")]
+            caps: None,
         }
     }
 
@@ -163,11 +192,96 @@ impl Client {
 
     /// Unread output.
     pub(super) fn pending(&self) -> usize {
+        #[cfg(feature = "encrypt")]
+        if let Some(s) = &self.sec {
+            return self.out.len() - self.out_pos + s.wire.len() - s.wire_pos;
+        }
         self.out.len() - self.out_pos
+    }
+
+    /// Whether the connection is encrypted.
+    #[cfg(test)]
+    pub(super) fn encrypted(&self) -> bool {
+        #[cfg(feature = "encrypt")]
+        return self.sec.is_some();
+        #[cfg(not(feature = "encrypt"))]
+        false
+    }
+
+    /// Encrypt from here on: what is queued (the `X` that set the session
+    /// up) goes out as it is, the input after the request that asked for
+    /// it is the first records.
+    #[cfg(feature = "encrypt")]
+    pub(super) fn start_sealed(&mut self, ch: bedside_client::secure::Channel) {
+        let mut s = Sealed { ch, wire: self.out[self.out_pos..].to_vec(), wire_pos: 0 };
+        self.out.clear();
+        self.out_pos = 0;
+        s.ch.push(&self.inbuf[self.in_pos..]);
+        self.inbuf.clear();
+        self.in_pos = 0;
+        self.sec = Some(Box::new(s));
+    }
+
+    /// Received bytes of an encrypted client, as if read from its socket
+    /// (the fuzz target of the record layer).
+    #[cfg(all(any(test, fuzzing), feature = "encrypt"))]
+    pub(super) fn feed_sealed(&mut self, data: &[u8]) {
+        if let Some(s) = self.sec.as_mut() {
+            s.ch.push(data);
+        }
+    }
+
+    /// [`Client::flush`] of an encrypted client: seal the output a piece at
+    /// a time ahead of the socket and write the records.
+    #[cfg(feature = "encrypt")]
+    fn flush_sealed(&mut self) {
+        let Client { sec, stream, out, out_pos, dead, active_ns, .. } = self;
+        let Some(s) = sec.as_mut() else { return };
+        loop {
+            if s.wire_pos == s.wire.len() {
+                s.wire.clear();
+                s.wire_pos = 0;
+            }
+            if s.wire.len() - s.wire_pos < SEAL_AHEAD && *out_pos < out.len() {
+                let n = (out.len() - *out_pos).min(SEAL_AHEAD);
+                if s.ch.seal(&out[*out_pos..*out_pos + n], &mut s.wire).is_err() {
+                    *dead = true;
+                    return;
+                }
+                *out_pos += n;
+            }
+            if s.wire_pos == s.wire.len() {
+                break;
+            }
+            match stream.write(&s.wire[s.wire_pos..]) {
+                Ok(0) => {
+                    *dead = true;
+                    return;
+                }
+                Ok(n) => {
+                    *active_ns = sys::mono_ns();
+                    s.wire_pos += n;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => break,
+                Err(_) => {
+                    *dead = true;
+                    return;
+                }
+            }
+        }
+        if s.wire_pos >= 1 << 20 && s.wire_pos >= s.wire.len() - s.wire_pos {
+            s.wire.drain(..s.wire_pos);
+            s.wire_pos = 0;
+        }
+        self.after_flush();
     }
 
     /// Write as much buffered output as the socket takes.
     pub(super) fn flush(&mut self) {
+        #[cfg(feature = "encrypt")]
+        if self.sec.is_some() {
+            return self.flush_sealed();
+        }
         while self.pending() > 0 {
             match self.stream.write(&self.out[self.out_pos..]) {
                 Ok(0) => {
@@ -185,10 +299,16 @@ impl Client {
                 }
             }
         }
+        self.after_flush();
+    }
+
+    /// The end of a flush: compact the output, apply the hard cap, and shut
+    /// a closing connection down once all is sent.
+    fn after_flush(&mut self) {
         if self.out_pos == self.out.len() {
             self.out.clear();
             self.out_pos = 0;
-        } else if self.out_pos >= 1 << 20 && self.out_pos >= self.pending() {
+        } else if self.out_pos >= 1 << 20 && self.out_pos >= self.out.len() - self.out_pos {
             // only once at least as much was sent as is left: each compaction
             // moves no more than was written since the last one (a 16 MB
             // answer drained at every MB moved ~130 MB)
@@ -233,6 +353,10 @@ impl Client {
             self.inbuf.drain(..self.in_pos);
             self.in_pos = 0;
         }
+        #[cfg(feature = "encrypt")]
+        if self.sec.is_some() {
+            return self.read_sealed(buf);
+        }
         while !self.eof && self.pending() <= MAX_OUT && self.inbuf.len() < 4 + self.limit {
             let room = buf.len().min(4 + self.limit - self.inbuf.len());
             match self.stream.read(&mut buf[..room]) {
@@ -260,10 +384,64 @@ impl Client {
         }
     }
 
+    /// [`Client::read_input`] of an encrypted client: the records read are
+    /// opened into `inbuf`, under the same bounds.
+    #[cfg(feature = "encrypt")]
+    fn read_sealed(&mut self, buf: &mut [u8]) {
+        loop {
+            if !self.unseal() {
+                return;
+            }
+            if self.eof || self.pending() > MAX_OUT || self.inbuf.len() >= 4 + self.limit {
+                return;
+            }
+            match proto::frame_size(self.unanswered(), self.limit) {
+                Ok(None) => {}
+                Ok(Some(_)) => return,
+                Err(_) => {
+                    self.dead = true;
+                    return;
+                }
+            }
+            let Some(s) = self.sec.as_mut() else { return };
+            match self.stream.read(buf) {
+                Ok(0) => {
+                    self.eof = true;
+                    return;
+                }
+                Ok(n) => s.ch.push(&buf[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => return,
+                Err(_) => {
+                    self.dead = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Open the records received into `inbuf` while its unanswered part is
+    /// under one request; false (and the client dead) when one does not
+    /// verify.
+    #[cfg(feature = "encrypt")]
+    fn unseal(&mut self) -> bool {
+        let Client { sec, inbuf, in_pos, limit, dead, .. } = self;
+        let Some(s) = sec.as_mut() else { return true };
+        if s.ch.open(inbuf, *in_pos + 4 + *limit).is_err() {
+            *dead = true;
+            return false;
+        }
+        true
+    }
+
     /// Size of the next complete request, if the client may be answered
     /// now (its unread output is at most `MAX_OUT`).
     pub(super) fn next_frame(&mut self) -> Option<usize> {
         if self.dead || self.closing || self.pending() > MAX_OUT {
+            return None;
+        }
+        // requests whose records came in with earlier ones
+        #[cfg(feature = "encrypt")]
+        if !self.unseal() {
             return None;
         }
         let size = proto::frame_size(self.unanswered(), self.limit);
@@ -530,6 +708,10 @@ impl Daemon<'_> {
                 c.in_pos = 0;
             }
             c.active_ns = sys::mono_ns();
+            #[cfg(feature = "encrypt")]
+            if let Some(ch) = c.sec_next.take() {
+                c.start_sealed(ch);
+            }
         }
         let c = &mut self.clients[i];
         c.flush();

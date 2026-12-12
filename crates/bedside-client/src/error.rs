@@ -351,6 +351,22 @@ pub enum AuthError {
     Key(KeyError),
     /// another error during the handshake (its name)
     Other(String),
+    /// `EncryptRequired`: the daemon serves TCP clients only over an
+    /// encrypted session, and this client did not ask for one
+    EncryptRequired,
+    /// encryption is required for this host ([`Encrypt::Required`](crate::auth::Encrypt)),
+    /// and the daemon does not offer it (an older daemon, one built without
+    /// the `encrypt` feature, or one with `[api] encrypt = "off"`), or does
+    /// not need a token (encryption is keyed by the token)
+    NotEncrypted,
+    /// encryption is required (by this host's setting, or by the daemon
+    /// when this host's setting asks for it) and this build cannot encrypt
+    /// (no `encrypt` feature)
+    NoEncrypt,
+    /// the daemon's half of the encrypted handshake did not verify: it does
+    /// not hold the token's secret (not the host it claims to be), or the
+    /// connection was tampered with
+    ServerProof,
 }
 
 impl AuthError {
@@ -363,6 +379,7 @@ impl AuthError {
             auth_err::REQUIRED => AuthError::Required,
             auth_err::STATE => AuthError::State,
             auth_err::CORRUPT => AuthError::Corrupt,
+            auth_err::ENCRYPT_REQUIRED => AuthError::EncryptRequired,
             _ => return None,
         })
     }
@@ -387,6 +404,10 @@ impl fmt::Display for AuthError {
             AuthError::NoRemote => f.write_str(crate::NO_NET),
             AuthError::Key(_) => f.write_str("cannot use the token"),
             AuthError::Other(s) => f.write_str(s),
+            AuthError::EncryptRequired => f.write_str("the daemon accepts only encrypted connections: set encrypt = \"on\" for this host (in a build with the encrypt feature)"),
+            AuthError::NotEncrypted => f.write_str("encrypt = \"required\" for this host, but the daemon does not offer encryption (an older daemon, one without the encrypt feature or with [api] encrypt = \"off\", or one without auth)"),
+            AuthError::NoEncrypt => f.write_str("encryption is required (by this host's encrypt setting or by the daemon), and this build cannot encrypt (no encrypt feature)"),
+            AuthError::ServerProof => f.write_str("the daemon did not prove it holds the token's secret: not the host it claims to be, or the connection was tampered with"),
         }
     }
 }

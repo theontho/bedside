@@ -26,6 +26,9 @@ hmac = { version = "0.13", default-features = false }
 # ioctl(TIOCGWINSZ), dlopen/dlsym (NVML, IOReport), madvise, sysctl, getifaddrs, Mach
 libc = "0.2"
 sha2 = { version = "0.11", default-features = false }
+# the `encrypt` feature: Noise with X25519, ChaCha20-Poly1305 and SHA-256
+# only (the sha2 above), the ephemeral keys from the OS random source
+snow = { version = "0.10.3", default-features = false, features = ["std", "use-curve25519", "use-chacha20poly1305", "use-sha2", "use-getrandom"] }
 
 # Lints that clippy 1.96 reports on code that predates CI running clippy at
 # the root. manual_clamp and neg_cmp_op_on_partial_ord would change NaN
@@ -82,6 +85,10 @@ tui = []
 # the TCP API with token (HMAC) authentication, remote hosts (`--host`,
 # `[hosts]`) and the TUI's fleet view; the local socket or pipe is always on
 net = ["bedside-client/remote"]
+# encrypted TCP connections (`[api] encrypt`, a host's `encrypt`): a Noise
+# handshake keyed by the token, then ChaCha20-Poly1305 records. Off by
+# default; adds the snow crate and its X25519 and ChaCha20-Poly1305
+encrypt = ["net", "bedside-client/encrypt"]
 # the on-disk store: chunks, WAL, rollups, budgets, the query cache, and
 # reading the files without a daemon. Without it the daemon keeps a short
 # history in memory (src/live.rs)

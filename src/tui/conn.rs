@@ -206,13 +206,13 @@ impl<'c> State<'c> {
         self.conn = None;
         let retry = self.is_retry();
         let since = self.switch_state();
-        let (addr, token) = (self.hosts[self.host_i].addr.clone(), self.hosts[self.host_i].token.clone());
+        let (addr, token, enc) = (self.hosts[self.host_i].addr.clone(), self.hosts[self.host_i].token.clone(), self.hosts[self.host_i].encrypt);
         self.auth_err = None;
         // found on the network, wants a token, has none: not connected
         if self.no_token.contains(&self.host_i) {
             return self.auth_failed("found on the network with no token; its fleet card says how to add one".into());
         }
-        match crate::auth::open(&addr, &token, 3000) {
+        match crate::auth::open(&addr, &token, enc, 3000) {
             Ok(cn) => {
                 self.connected(cn, retry);
                 self.start_prefill(since);
@@ -454,13 +454,13 @@ impl App<'_> {
         let retry = self.st.is_retry();
         let since = self.st.switch_state();
         self.st.connecting = true;
-        let (addr, token) = (self.st.hosts[self.st.host_i].addr.clone(), self.st.hosts[self.st.host_i].token.clone());
+        let (addr, token, enc) = (self.st.hosts[self.st.host_i].addr.clone(), self.st.hosts[self.st.host_i].token.clone(), self.st.hosts[self.st.host_i].encrypt);
         self.st.auth_err = None;
         let (tx, rx) = std::sync::mpsc::channel();
         let wake = self.wake.as_ref().and_then(|w| w.try_clone().ok());
         std::thread::spawn(move || {
             // after a newer switch nobody listens: the connection is dropped
-            if tx.send(crate::auth::open(&addr, &token, 3000)).is_ok()
+            if tx.send(crate::auth::open(&addr, &token, enc, 3000)).is_ok()
                 && let Some(mut w) = wake
             {
                 let _ = io::Write::write(&mut w, b"c");

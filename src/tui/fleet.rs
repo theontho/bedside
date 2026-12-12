@@ -72,6 +72,8 @@ pub struct FHost {
     addr: String,
     /// `[hosts]` token spec ("" = none)
     token: String,
+    /// `[hosts]` encrypt setting
+    encrypt: crate::config::Encrypt,
     /// handshake in progress on `conn` (TCP): info and subscription wait for it
     hs: Option<crate::auth::ClientHs>,
     /// App host index (the key that opens this host in the main view).
@@ -153,6 +155,7 @@ impl FHost {
             name: h.name.clone(),
             addr: h.addr.clone(),
             token: h.token.clone(),
+            encrypt: h.encrypt,
             hs: None,
             idx,
             conn: None,
@@ -235,11 +238,13 @@ impl FHost {
         self.hs = None;
         if cn.stream().is_tcp() {
             // protocol 2: authenticate (or learn that we need not) first
-            match crate::auth::client_hs(&self.token) {
-                Ok(hs) => self.hs = Some(hs),
+            match crate::auth::client_hs(&self.token, self.encrypt) {
+                Ok(mut hs) => {
+                    hs.first_frame(&mut b);
+                    self.hs = Some(hs);
+                }
                 Err(_) => return self.auth_failed(),
             }
-            crate::auth::ClientHs::hello(&mut b);
         } else {
             proto::simple(&mut b, proto::req::INFO);
             proto::simple(&mut b, proto::req::SUBSCRIBE);
@@ -574,7 +579,7 @@ impl Fleet {
                     if h.state != HostState::AuthFailed {
                         h.state = HostState::Idle;
                     }
-                    self.added.push((h.idx, CfgHost { name: h.name.clone(), addr: h.addr.clone(), token: h.token.clone() }, h.no_token));
+                    self.added.push((h.idx, CfgHost { name: h.name.clone(), addr: h.addr.clone(), token: h.token.clone(), encrypt: h.encrypt }, h.no_token));
                     if self.open && !h.no_token && !h.dup {
                         h.start_connect();
                     }
@@ -599,7 +604,7 @@ impl Fleet {
             // a daemon with auth off is read without a token (one that does
             // not load would stop the connection before it learns that)
             let token = if f.auth { crate::discovery::token_for(&b.disc, &f.name) } else { String::new() };
-            let ch = CfgHost { name: f.name.clone(), addr, token };
+            let ch = CfgHost { name: f.name.clone(), addr, token, ..Default::default() };
             let mut h = FHost::new(&ch, self.next_idx);
             h.found = true;
             h.no_token = f.auth && ch.token.is_empty();
@@ -633,7 +638,7 @@ impl Fleet {
             h.token = token;
             h.no_token = false;
             h.hint = Default::default();
-            self.added.push((h.idx, CfgHost { name: h.name.clone(), addr: h.addr.clone(), token: h.token.clone() }, false));
+            self.added.push((h.idx, CfgHost { name: h.name.clone(), addr: h.addr.clone(), token: h.token.clone(), encrypt: h.encrypt }, false));
             if self.open && h.conn.is_none() && h.pend.is_none() && h.res.is_none() {
                 h.start_connect();
             }
@@ -1103,6 +1108,11 @@ fn drain(h: &mut FHost) {
                     }
                 }
                 Ok(Some(_)) => {
+                    // an encrypted session starts here
+                    if hs.finish(cn).is_err() {
+                        h.lost();
+                        break;
+                    }
                     h.hs = None;
                     proto::simple(&mut out, proto::req::INFO);
                     proto::simple(&mut out, proto::req::SUBSCRIBE);
@@ -1767,7 +1777,7 @@ mod tests {
     }
 
     fn hosts(list: &[(&str, &str)]) -> Vec<CfgHost> {
-        list.iter().map(|&(n, a)| CfgHost { name: n.into(), addr: a.into(), token: String::new() }).collect()
+        list.iter().map(|&(n, a)| CfgHost { name: n.into(), addr: a.into(), ..Default::default() }).collect()
     }
 
     #[test]
@@ -2073,7 +2083,7 @@ mod tests {
 
     #[test]
     fn fleet_scrolls_past_16_hosts_counts_only_when_there_is_more_cards_clickable() {
-        let list: Vec<CfgHost> = (0..100).map(|i| CfgHost { name: format!("h{i}"), addr: "/nonexistent".into(), token: String::new() }).collect();
+        let list: Vec<CfgHost> = (0..100).map(|i| CfgHost { name: format!("h{i}"), addr: "/nonexistent".into(), ..Default::default() }).collect();
         for n in [1usize, 16, 40, 100] {
             let mut f = Fleet::new(&list[..n]);
             f.layout = table::Layout::Cards;
@@ -2123,7 +2133,7 @@ mod tests {
     #[test]
     fn fleet_footer_counts_hosts_past_the_ones_it_can_show() {
         // regression: hosts past the cap were dropped without a word
-        let list: Vec<CfgHost> = (0..MAX_HOSTS + 4).map(|_| CfgHost { name: "h".into(), addr: "/nonexistent".into(), token: String::new() }).collect();
+        let list: Vec<CfgHost> = (0..MAX_HOSTS + 4).map(|_| CfgHost { name: "h".into(), addr: "/nonexistent".into(), ..Default::default() }).collect();
         let mut f = Fleet::new(&list);
         assert_eq!(f.extra, 4);
         let mut s = Screen::default();

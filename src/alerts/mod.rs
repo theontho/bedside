@@ -184,8 +184,9 @@ pub fn in_quiet(q: Option<(u32, u32)>, t: i64) -> bool {
 /// authenticate, ask for the info. None until first checked.
 struct HostChecker {
     up: Arc<Mutex<Vec<Option<bool>>>>,
-    /// what it checks: the `[hosts]` (name, address, token) and how often
-    hosts: Vec<(String, String, String)>,
+    /// what it checks: the `[hosts]` (name, address, token, encryption)
+    /// and how often
+    hosts: Vec<(String, String, String, &'static str)>,
     every_s: i64,
     /// set when dropped (a reload that changed the hosts): the thread ends
     stop: Arc<AtomicBool>,
@@ -225,13 +226,13 @@ impl Drop for HostChecker {
     }
 }
 
-fn hosts_key(hosts: &[Host]) -> Vec<(String, String, String)> {
-    hosts.iter().map(|h| (h.name.clone(), h.addr.clone(), h.token.clone())).collect()
+fn hosts_key(hosts: &[Host]) -> Vec<(String, String, String, &'static str)> {
+    hosts.iter().map(|h| (h.name.clone(), h.addr.clone(), h.token.clone(), h.encrypt.name())).collect()
 }
 
 /// The host answers; one that refuses our token answers too (said once).
 fn check_host(h: &Host, auth_logged: &mut bool) -> bool {
-    match crate::auth::open(&h.addr, &h.token, 3000) {
+    match crate::auth::open(&h.addr, &h.token, h.encrypt, 3000) {
         Ok(mut cn) => {
             let mut b = Vec::new();
             crate::proto::simple(&mut b, crate::proto::req::INFO);

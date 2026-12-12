@@ -35,25 +35,31 @@ pub use bedside_client::auth::{fingerprint, verify};
 pub use bedside_client::auth::{Done, Key, mac};
 #[cfg(test)]
 pub use bedside_proto::auth::{MAC_LEN, encode_response, parse_challenge};
-pub use bedside_proto::auth::{MAX_NAME, Mode, NONCE_LEN, Nonce, SECRET_LEN, Secret, encode_challenge, err, hex, parse_response, req, resp, unhex, valid_name};
+#[cfg(feature = "encrypt")]
+pub use bedside_proto::auth::{noise_prologue, parse_key_exchange};
+#[cfg(all(any(test, fuzzing), feature = "encrypt"))]
+pub use bedside_proto::auth::{encode_hello, encode_key_exchange, parse_challenge_full};
+pub use bedside_proto::auth::{Encrypt, MAX_NAME, Mode, caps, encode_challenge_caps, parse_hello, NONCE_LEN, Nonce, SECRET_LEN, Secret, encode_challenge, err, hex, parse_response, req, resp, unhex, valid_name};
 
-/// The client handshake for a host's `token` setting ("" = none).
-pub fn client_hs(token: &str) -> Result<ClientHs, KeyError> {
+/// The client handshake for a host's `token` setting ("" = none) and its
+/// `encrypt` setting.
+pub fn client_hs(token: &str, encrypt: Encrypt) -> Result<ClientHs, KeyError> {
     if token.is_empty() {
-        return Ok(ClientHs::with_key(None));
+        return Ok(ClientHs::with_key(None).with_encrypt(encrypt));
     }
-    ClientHs::new(Some(&token.parse()?))
+    Ok(ClientHs::new(Some(&token.parse()?))?.with_encrypt(encrypt))
 }
 
 /// Connect to `addr` and, over TCP, authenticate with `token` ("" = none;
-/// see bedside_client::auth::TokenSpec), within `timeout_ms`. The local
-/// socket needs no token (and its setting is not read).
-pub fn open(addr: &str, token: &str, timeout_ms: u64) -> Result<Conn, ConnError> {
+/// see bedside_client::auth::TokenSpec), encrypted as `encrypt` says,
+/// within `timeout_ms`. The local socket needs no token (and its settings
+/// are not read).
+pub fn open(addr: &str, token: &str, encrypt: Encrypt, timeout_ms: u64) -> Result<Conn, ConnError> {
     let cn = crate::proto::open(addr)?;
     if !cn.stream().is_tcp() {
         return Ok(cn);
     }
-    let hs = client_hs(token).map_err(|e| ConnError::Auth(e.into()))?;
+    let hs = client_hs(token, encrypt).map_err(|e| ConnError::Auth(e.into()))?;
     bedside_client::auth::run(cn, hs, crate::proto::ms(timeout_ms))
 }
 

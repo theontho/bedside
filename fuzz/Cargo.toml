@@ -20,13 +20,15 @@ test = false
 doctest = false
 bench = false
 
-# the program's features (../Cargo.toml), all on as in a default build
+# the program's features (../Cargo.toml), all on as in a default build,
+# and `encrypt` (off by default there) for the handshake and records targets
 [features]
-default = ["agents", "jobs", "tui", "net", "storage", "alerts"]
+default = ["agents", "jobs", "tui", "net", "storage", "alerts", "encrypt"]
 agents = []
 jobs = []
 tui = []
 net = ["bedside-client/remote"]
+encrypt = ["net", "bedside-client/encrypt"]
 storage = []
 alerts = []
 
@@ -141,6 +143,20 @@ bench = false
 [[bin]]
 name = "alerts"
 path = "fuzz_targets/alerts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "handshake"
+path = "fuzz_targets/handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "records"
+path = "fuzz_targets/records.rs"
 test = false
 doc = false
 bench = false

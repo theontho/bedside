@@ -83,6 +83,24 @@ pub fn auth_setup(cfg: &Config) -> Result<(Mode, Option<auth::Tokens>), String> 
     Ok((mode, Some(t)))
 }
 
+/// `[api] encrypt` for auth mode `mode`. Encryption is keyed by the
+/// client tokens, so it needs auth = "required"; "required" in a build
+/// without the `encrypt` feature is an error, not a silent fallback to
+/// plain TCP (features::fit_config turned "on" off with a warning).
+pub fn encrypt_setup(cfg: &Config, mode: Mode) -> Result<auth::Encrypt, String> {
+    let e = cfg.encrypt;
+    if e == auth::Encrypt::Off {
+        return Ok(e);
+    }
+    if !cfg!(feature = "encrypt") {
+        return Err(format!("[api] encrypt = \"{}\": this bedside was built without the encrypt feature", e.name()));
+    }
+    if mode != Mode::Required {
+        return Err(format!("[api] encrypt = \"{}\" needs auth = \"required\": the session keys come from the client tokens", e.name()));
+    }
+    Ok(e)
+}
+
 impl Daemon<'_> {
     /// Re-read the tokens file if it changed, and drop the connections of
     /// tokens no longer in it.
@@ -141,13 +159,20 @@ impl Daemon<'_> {
     fn gate(&mut self, ci: usize, ty: u8, payload: &[u8], out: &mut Vec<u8>) -> Result<bool, &'static str> {
         let now = sys::mono_ns();
         let mode = self.mode;
+        let encrypt = self.encrypt;
         let c = &mut self.clients[ci];
         let ip = c.peer.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        // the caps byte of an `a`, answered only by a daemon that encrypts
+        // (one that does not answers as every daemon before encryption)
+        let caps = if encrypt != auth::Encrypt::Off && ty == auth::req::HELLO { auth::parse_hello(payload) } else { None };
         match ty {
             auth::req::HELLO => match c.gate {
                 // the Unix socket and auth = off: no token needed
                 Gate::Open if !c.tcp || mode == Mode::Off => {
-                    auth::encode_challenge(out, Mode::Off, None);
+                    match caps {
+                        Some(_) => auth::encode_challenge_caps(out, Mode::Off, None, 0),
+                        None => auth::encode_challenge(out, Mode::Off, None),
+                    }
                     Ok(true)
                 }
                 Gate::Pending => {
@@ -155,13 +180,28 @@ impl Daemon<'_> {
                         c.close(now);
                         return Err(auth::err::RATE);
                     }
+                    // no plaintext session: refused before any nonce
+                    if encrypt == auth::Encrypt::Required && caps.is_none_or(|b| b & auth::caps::ENCRYPT == 0) {
+                        c.close(now);
+                        return Err(auth::err::ENCRYPT_REQUIRED);
+                    }
                     let mut n = [0u8; auth::NONCE_LEN];
                     if auth::random(&mut n).is_err() {
                         c.close(now);
                         return Err("Sys");
                     }
                     c.gate = Gate::Challenged(n);
-                    auth::encode_challenge(out, mode, Some(&n));
+                    match caps {
+                        Some(b) => {
+                            #[cfg(feature = "encrypt")]
+                            {
+                                c.caps = Some((b, encrypt.caps()));
+                            }
+                            let _ = b;
+                            auth::encode_challenge_caps(out, mode, Some(&n), encrypt.caps());
+                        }
+                        None => auth::encode_challenge(out, mode, Some(&n)),
+                    }
                     Ok(true)
                 }
                 // a second challenge, or one after authenticating
@@ -170,7 +210,14 @@ impl Daemon<'_> {
                     Err(auth::err::STATE)
                 }
             },
+            #[cfg(feature = "encrypt")]
+            auth::req::KEY_EXCHANGE => self.key_exchange(ci, payload, out, now, ip),
             auth::req::RESPONSE => {
+                // the plain response is no way around required encryption
+                if encrypt == auth::Encrypt::Required {
+                    c.close(now);
+                    return Err(auth::err::ENCRYPT_REQUIRED);
+                }
                 let Gate::Challenged(nonce) = c.gate else {
                     c.close(now);
                     return Err(auth::err::STATE);
@@ -215,6 +262,66 @@ impl Daemon<'_> {
                 Err(auth::err::REQUIRED)
             }
         }
+    }
+
+    /// `x`: the Noise handshake keyed by the client's token, in place of the
+    /// HMAC response (docs/PROTOCOL.md, "Encryption"). On success the
+    /// answer is `X` and the session starts after it.
+    #[cfg(feature = "encrypt")]
+    fn key_exchange(&mut self, ci: usize, payload: &[u8], out: &mut Vec<u8>, now: u64, ip: IpAddr) -> Result<bool, &'static str> {
+        let c = &mut self.clients[ci];
+        let Gate::Challenged(nonce) = c.gate else {
+            c.close(now);
+            return Err(auth::err::STATE);
+        };
+        // only after an `a` that asked for it, from a daemon that offers it
+        let Some((ccaps, dcaps)) = c.caps.filter(|&(cc, dc)| cc & dc & auth::caps::ENCRYPT != 0) else {
+            c.close(now);
+            return Err(auth::err::STATE);
+        };
+        // one handshake per nonce
+        c.gate = Gate::Pending;
+        if !self.limiter.allowed(ip, now) {
+            c.close(now);
+            return Err(auth::err::RATE);
+        }
+        let parsed = auth::parse_key_exchange(payload).ok().map(|(n, m)| (n.to_string(), m.to_vec()));
+        self.refresh_tokens();
+        let secret = match (&parsed, &self.tokens) {
+            (Some((name, _)), Some(t)) => t.find(name).copied(),
+            _ => None,
+        };
+        let session = parsed.as_ref().and_then(|(name, msg)| {
+            let mut challenge = Vec::with_capacity(2 + auth::NONCE_LEN);
+            challenge.push(Mode::Required as u8);
+            challenge.extend_from_slice(&nonce);
+            challenge.push(dcaps);
+            let prologue = auth::noise_prologue(ccaps, &challenge, name);
+            // an unknown name costs the same handshake, keyed by a secret
+            // nobody holds
+            let r = bedside_client::secure::respond(&secret.unwrap_or([0u8; auth::SECRET_LEN]), &prologue, msg);
+            r.ok().filter(|_| secret.is_some())
+        });
+        let c = &mut self.clients[ci];
+        if let (Some((msg2, ch)), Some((name, _))) = (session, &parsed) {
+            self.limiter.success(ip);
+            c.gate = Gate::Open;
+            c.limit = MAX_REQ;
+            let at = proto::begin(out, auth::resp::KEY_EXCHANGE);
+            out.extend_from_slice(&msg2);
+            proto::end(out, at);
+            c.user = name.clone();
+            c.sec_next = Some(ch);
+            return Ok(true);
+        }
+        c.close(now);
+        let who = parsed.as_ref().map_or("(malformed key exchange)".to_string(), |p| format!("as \"{}\" (encrypted)", auth::log_name(&p.0)));
+        match self.limiter.fail(ip, now) {
+            auth::Fail::Log(n) => elog!("auth: failed attempt from {ip} {who} ({n} in the last 10 min)"),
+            auth::Fail::Blocked => elog!("auth: blocking {ip} for {} min after {} failed attempts", auth::BLOCK_NS / 60_000_000_000, auth::MAX_FAILS),
+            auth::Fail::Quiet => {}
+        }
+        Err(if parsed.is_none() { auth::err::CORRUPT } else { auth::err::FAILED })
     }
 
     /// Answer one request into `out`; Err(name) becomes an 'E' frame.
@@ -989,5 +1096,336 @@ mod tests {
         peers.push(a);
         add_client(&mut clients, b, true, 9000).unwrap();
         assert!(clients.iter().all(|c| c.stream.as_raw_fd() != pend_fd || c.active_ns == 9000));
+    }
+
+    // ------------------------------------------------------ encryption
+
+    /// `[api] encrypt` needs auth and the feature; off is always fine.
+    #[test]
+    #[cfg(feature = "net")]
+    fn encrypt_setup_needs_auth_and_the_feature() {
+        let (_root, mut cfg) = test_cfg("dencset");
+        assert_eq!(encrypt_setup(&cfg, Mode::Off), Ok(auth::Encrypt::Off));
+        for e in [auth::Encrypt::On, auth::Encrypt::Required] {
+            cfg.encrypt = e;
+            if cfg!(feature = "encrypt") {
+                assert!(encrypt_setup(&cfg, Mode::Off).unwrap_err().contains("needs auth = \"required\""));
+                assert_eq!(encrypt_setup(&cfg, Mode::Required), Ok(e));
+            } else {
+                assert!(encrypt_setup(&cfg, Mode::Required).unwrap_err().contains("without the encrypt feature"));
+            }
+        }
+        // a daemon that would serve plain TCP against its config does not start
+        let (_root, mut cfg) = auth_daemon("dencset2", "off");
+        cfg.encrypt = auth::Encrypt::Required;
+        assert!(Daemon::new(&cfg).is_err());
+    }
+
+    /// A daemon with encryption on answers an `a` without caps (every
+    /// client before encryption) exactly as before, byte for byte.
+    #[cfg(feature = "encrypt")]
+    #[test]
+    fn an_old_hello_gets_the_old_challenge() {
+        for (enc, tag) in [(auth::Encrypt::Off, "dencold0"), (auth::Encrypt::On, "dencold1")] {
+            let (_root, mut cfg) = auth_daemon(tag, "required");
+            cfg.encrypt = enc;
+            let mut d = test_daemon(&cfg);
+            let (mut c, i) = attach_tcp(&mut d, "100.64.1.1");
+            let (ty, p) = roundtrip(&mut d, i, &mut c, &frame(auth::req::HELLO, b""));
+            assert_eq!((ty, p.len()), (auth::resp::CHALLENGE, 1 + auth::NONCE_LEN));
+            // and with encryption off, an `a` that asks is answered as before too
+            let (mut c, i) = attach_tcp(&mut d, "100.64.1.2");
+            let (_, p) = roundtrip(&mut d, i, &mut c, &frame(auth::req::HELLO, &[auth::caps::ENCRYPT]));
+            assert_eq!(p.len(), 1 + auth::NONCE_LEN + usize::from(enc != auth::Encrypt::Off), "{enc:?}");
+        }
+    }
+
+    #[cfg(feature = "encrypt")]
+    mod encrypted {
+        use super::*;
+        use bedside_client::auth::{Encrypt, Handshake, Key};
+        use bedside_client::secure::{Channel, Initiator};
+        use bedside_client::{AuthError, Conn, ConnError};
+
+        fn daemon(tag: &str, enc: Encrypt) -> (crate::store::TmpDir, Config) {
+            let (root, mut cfg) = auth_daemon(tag, "required");
+            cfg.encrypt = enc;
+            (root, cfg)
+        }
+
+        fn key() -> Key {
+            Key { name: "laptop".into(), secret: SECRET }
+        }
+
+        /// Run `client` on a thread, on a socket pair the daemon serves as
+        /// a TCP client from `ip`, polling the daemon until it returns.
+        fn with_client<T: Send + 'static>(d: &mut Daemon, ip: &str, client: impl FnOnce(Conn) -> T + Send + 'static) -> T {
+            let (a, i) = attach_tcp(d, ip);
+            let t = std::thread::spawn(move || client(Conn::new(proto::Stream::Local(a))));
+            let t0 = std::time::Instant::now();
+            while !t.is_finished() {
+                if i < d.clients.len() && !d.clients[i].dead {
+                    d.read_client(i);
+                    d.clients[i].flush();
+                    d.answer(i);
+                }
+                std::thread::sleep(std::time::Duration::from_micros(300));
+                assert!(t0.elapsed().as_secs() < 30, "client stuck");
+            }
+            t.join().unwrap()
+        }
+
+        /// The handshake with `enc` and then, on success, the info asked
+        /// 2000 times at once (megabytes: many records, sealed a piece at a
+        /// time) and a history query; whether it was encrypted.
+        fn session(d: &mut Daemon, ip: &str, hs: Handshake) -> Result<bool, ConnError> {
+            with_client(d, ip, move |cn| {
+                let t = Some(std::time::Duration::from_secs(10));
+                let mut cn = bedside_client::auth::run(cn, hs, t)?;
+                let mut b = Vec::new();
+                for _ in 0..2000 {
+                    proto::simple(&mut b, req::INFO);
+                }
+                cn.send(&b)?;
+                for _ in 0..2000 {
+                    let info = cn.await_frame(resp::INFO, t)?;
+                    assert!(info.starts_with(b"host=") || info.windows(6).any(|w| w == b"proto="), "{:?}", String::from_utf8_lossy(&info[..info.len().min(40)]));
+                }
+                let now = sys::now();
+                b.clear();
+                proto::encode_query(&mut b, now - 3600, now, 1, &["cpu"]);
+                cn.send(&b)?;
+                cn.await_any(&[resp::RESULT, resp::COMPACT], t)?;
+                Ok(cn.is_encrypted())
+            })
+        }
+
+        fn new_client(enc: Encrypt) -> Handshake {
+            Handshake::with_key(Some(key())).with_encrypt(enc)
+        }
+
+        /// What a client of bedside-client 0.3.0 (or bedside before the
+        /// encrypt feature) sends: an `a` without caps, then `h`.
+        fn old_client() -> Handshake {
+            Handshake::with_key(Some(key()))
+        }
+
+        /// Every pairing of old and new clients and daemons, and the three
+        /// settings on each side.
+        #[test]
+        fn interop_old_and_new_clients_and_daemons() {
+            use Encrypt::*;
+            for (k, denc) in [Off, On, Required].into_iter().enumerate() {
+                let (_root, cfg) = daemon(&format!("denc{k}"), denc);
+                let mut d = test_daemon(&cfg);
+                d.build_info();
+                // an old client: plain unless the daemon requires encryption
+                let r = session(&mut d, &format!("100.64.2.{k}"), old_client());
+                match denc {
+                    Required => assert!(matches!(r, Err(ConnError::Auth(AuthError::EncryptRequired))), "{r:?}"),
+                    _ => assert_eq!(r.unwrap(), false),
+                }
+                for (j, cenc) in [Off, On, Required].into_iter().enumerate() {
+                    let ip = format!("100.64.{}.{}", 3 + k, j);
+                    let r = session(&mut d, &ip, new_client(cenc));
+                    match (cenc, denc) {
+                        (Off, Required) => assert!(matches!(r, Err(ConnError::Auth(AuthError::EncryptRequired))), "{r:?}"),
+                        (Required, Off) => assert!(matches!(r, Err(ConnError::Auth(AuthError::NotEncrypted))), "{r:?}"),
+                        (Off, _) | (_, Off) => assert_eq!(r.unwrap(), false, "{cenc:?} {denc:?}"),
+                        _ => assert_eq!(r.unwrap(), true, "{cenc:?} {denc:?}"),
+                    }
+                }
+            }
+            // a new client against a daemon that knows no caps (an old one,
+            // or one built without the feature): its `A` has none, which
+            // is what a daemon with encrypt = "off" sends (checked above)
+        }
+
+        /// A wrong secret or unknown name fails the encrypted handshake as
+        /// the plain one does; the client tells an impostor daemon apart.
+        #[test]
+        fn wrong_keys_are_refused_both_ways() {
+            let (_root, cfg) = daemon("dencwrong", Encrypt::On);
+            let mut d = test_daemon(&cfg);
+            let mut wrong = key();
+            wrong.secret[5] ^= 1;
+            let r = session(&mut d, "100.64.9.1", Handshake::with_key(Some(wrong)).with_encrypt(Encrypt::On));
+            assert!(matches!(r, Err(ConnError::Auth(AuthError::Rejected))), "{r:?}");
+            let r = session(&mut d, "100.64.9.2", Handshake::with_key(Some(Key { name: "nobody".into(), secret: SECRET })).with_encrypt(Encrypt::On));
+            assert!(matches!(r, Err(ConnError::Auth(AuthError::Rejected))), "{r:?}");
+        }
+
+        /// Send `a` with caps, answer with `x`: the session's channel and
+        /// the `A` payload. `ccaps` is the caps byte the client puts in
+        /// its prologue (an attacker's change shows as a mismatch).
+        fn manual(d: &mut Daemon, i: usize, c: &mut LocalStream, ccaps: u8, edit_a: impl Fn(&mut Vec<u8>)) -> Result<Channel, Vec<u8>> {
+            let (ty, mut a) = roundtrip(d, i, c, &frame(auth::req::HELLO, &[auth::caps::ENCRYPT]));
+            assert_eq!(ty, auth::resp::CHALLENGE);
+            edit_a(&mut a);
+            let p = auth::noise_prologue(ccaps, &a, "laptop");
+            let (init, m1) = Initiator::start(&SECRET, &p).unwrap();
+            let mut b = Vec::new();
+            auth::encode_key_exchange(&mut b, "laptop", &m1);
+            let (ty, m2) = roundtrip(d, i, c, &b);
+            if ty != auth::resp::KEY_EXCHANGE {
+                return Err(m2);
+            }
+            Ok(init.finish(&m2).unwrap())
+        }
+
+        /// One frame from an encrypted daemon.
+        fn read_sealed(d: &mut Daemon, i: usize, c: &mut LocalStream, ch: &mut Channel) -> (u8, Vec<u8>) {
+            c.set_read_timeout(Some(std::time::Duration::from_millis(20))).unwrap();
+            let mut plain = Vec::new();
+            let mut buf = vec![0u8; 1 << 16];
+            for _ in 0..500 {
+                d.clients[i].flush();
+                if let Ok(n) = c.read(&mut buf) {
+                    ch.push(&buf[..n]);
+                    ch.open(&mut plain, usize::MAX).unwrap();
+                }
+                if let Ok(Some(n)) = proto::frame_size(&plain, proto::MAX_FRAME as usize) {
+                    return (plain[4], plain[5..n].to_vec());
+                }
+            }
+            panic!("no answer");
+        }
+
+        /// After `X` nothing goes in the clear; a changed, replayed or
+        /// dropped record ends the connection; a plain frame on an
+        /// encrypted connection too.
+        #[test]
+        fn records_are_checked() {
+            let (_root, cfg) = daemon("dencrec", Encrypt::Required);
+            let mut d = test_daemon(&cfg);
+            d.build_info();
+            let info = frame(req::INFO, b"");
+            for case in 0..5 {
+                let (mut c, i) = attach_tcp(&mut d, &format!("100.64.10.{case}"));
+                let mut ch = manual(&mut d, i, &mut c, auth::caps::ENCRYPT, |_| {}).unwrap();
+                assert!(d.clients[i].encrypted() && d.clients[i].gate == Gate::Open && d.clients[i].user == "laptop");
+                let mut rec = Vec::new();
+                ch.seal(&info, &mut rec).unwrap();
+                c.write_all(&rec).unwrap();
+                d.read_client(i);
+                let (ty, body) = read_sealed(&mut d, i, &mut c, &mut ch);
+                assert_eq!(ty, resp::INFO);
+                assert_eq!(body, d.info);
+                let mut next = Vec::new();
+                ch.seal(&info, &mut next).unwrap();
+                let bad = match case {
+                    0 => {
+                        let mut b = next.clone();
+                        let n = b.len();
+                        b[n - 3] ^= 1; // the tag
+                        b
+                    }
+                    1 => {
+                        let mut b = next.clone();
+                        b[4] ^= 0x80; // the ciphertext
+                        b
+                    }
+                    2 => rec.clone(),                       // replayed
+                    3 => {
+                        let mut later = Vec::new();         // one dropped
+                        ch.seal(&info, &mut later).unwrap();
+                        later
+                    }
+                    _ => info.clone(), // a frame in the clear
+                };
+                c.write_all(&bad).unwrap();
+                d.read_client(i);
+                assert!(d.clients[i].dead, "case {case}");
+            }
+        }
+
+        /// No way to a session in the clear, or to one whose negotiation an
+        /// attacker changed, when the daemon requires encryption.
+        #[test]
+        fn downgrades_are_refused() {
+            let (_root, cfg) = daemon("dencdown", Encrypt::Required);
+            let mut d = test_daemon(&cfg);
+            // the caps stripped from `a`: refused before a challenge
+            let (mut c, i) = attach_tcp(&mut d, "100.64.11.1");
+            let (ty, p) = roundtrip(&mut d, i, &mut c, &frame(auth::req::HELLO, b""));
+            assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::ENCRYPT_REQUIRED.as_bytes()));
+            assert_closed(&mut d, i, &mut c);
+            // caps sent, then the plain HMAC response
+            let (mut c, i) = attach_tcp(&mut d, "100.64.11.2");
+            let (_, a) = roundtrip(&mut d, i, &mut c, &frame(auth::req::HELLO, &[auth::caps::ENCRYPT]));
+            let ch = auth::parse_challenge_full(&a).unwrap();
+            assert!(ch.offers_encryption() && ch.requires_encryption());
+            let (ty, p) = roundtrip(&mut d, i, &mut c, &response("laptop", &auth::mac(&SECRET, &ch.nonce.unwrap())));
+            assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::ENCRYPT_REQUIRED.as_bytes()));
+            // the daemon's caps changed on the way (the client would think
+            // encryption optional): the prologues differ, the handshake fails
+            d.limiter = auth::Limiter::default();
+            let (mut c, i) = attach_tcp(&mut d, "100.64.11.3");
+            let r = manual(&mut d, i, &mut c, auth::caps::ENCRYPT, |a| *a.last_mut().unwrap() = auth::caps::ENCRYPT);
+            assert_eq!(r.unwrap_err(), auth::err::FAILED.as_bytes());
+            // the client's caps changed on the way
+            let (mut c, i) = attach_tcp(&mut d, "100.64.11.4");
+            let r = manual(&mut d, i, &mut c, 0x81, |_| {});
+            assert_eq!(r.unwrap_err(), auth::err::FAILED.as_bytes());
+            // `x` without having asked in `a`
+            let (_root, cfg) = daemon("dencdown2", Encrypt::On);
+            let mut d = test_daemon(&cfg);
+            let (mut c, i) = attach_tcp(&mut d, "100.64.11.5");
+            let (_, a) = roundtrip(&mut d, i, &mut c, &frame(auth::req::HELLO, b""));
+            let (_, m1) = Initiator::start(&SECRET, &auth::noise_prologue(0, &a, "laptop")).unwrap();
+            let mut b = Vec::new();
+            auth::encode_key_exchange(&mut b, "laptop", &m1);
+            let (ty, p) = roundtrip(&mut d, i, &mut c, &b);
+            assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::STATE.as_bytes()));
+            // a recorded `x` replayed on another connection (another nonce)
+            let (mut c, i) = attach_tcp(&mut d, "100.64.11.6");
+            let (_, a) = roundtrip(&mut d, i, &mut c, &frame(auth::req::HELLO, &[auth::caps::ENCRYPT]));
+            let (_, m1) = Initiator::start(&SECRET, &auth::noise_prologue(1, &a, "laptop")).unwrap();
+            let mut x = Vec::new();
+            auth::encode_key_exchange(&mut x, "laptop", &m1);
+            let (ty, _) = roundtrip(&mut d, i, &mut c, &x);
+            assert_eq!(ty, auth::resp::KEY_EXCHANGE);
+            let (mut c, i) = attach_tcp(&mut d, "100.64.11.7");
+            roundtrip(&mut d, i, &mut c, &frame(auth::req::HELLO, &[auth::caps::ENCRYPT]));
+            let (ty, p) = roundtrip(&mut d, i, &mut c, &x);
+            assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::FAILED.as_bytes()));
+            // a malformed `x`
+            let (mut c, i) = attach_tcp(&mut d, "100.64.11.8");
+            roundtrip(&mut d, i, &mut c, &frame(auth::req::HELLO, &[auth::caps::ENCRYPT]));
+            let (ty, p) = roundtrip(&mut d, i, &mut c, &frame(auth::req::KEY_EXCHANGE, b"\x06\x00laptop\x01\x02"));
+            assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::CORRUPT.as_bytes()));
+        }
+
+        /// The live stream and pipelined requests sent with the `x` (before
+        /// the `X` came back) still work: the bytes after `x` are records.
+        #[test]
+        fn requests_pipelined_after_the_key_exchange_are_records() {
+            let (_root, cfg) = daemon("dencpipe", Encrypt::On);
+            let mut d = test_daemon(&cfg);
+            d.build_info();
+            let (mut c, i) = attach_tcp(&mut d, "100.64.12.1");
+            let (_, a) = roundtrip(&mut d, i, &mut c, &frame(auth::req::HELLO, &[auth::caps::ENCRYPT]));
+            let (init, m1) = Initiator::start(&SECRET, &auth::noise_prologue(1, &a, "laptop")).unwrap();
+            let mut b = Vec::new();
+            auth::encode_key_exchange(&mut b, "laptop", &m1);
+            c.write_all(&b).unwrap();
+            d.read_client(i);
+            let (ty, m2) = read_answer_of(&mut d, i, &mut c);
+            assert_eq!(ty, auth::resp::KEY_EXCHANGE);
+            let mut ch = init.finish(&m2).unwrap();
+            // subscribe, and a request; the daemon has a sample to send
+            let mut reqs = frame(req::SUBSCRIBE, b"");
+            reqs.extend(frame(req::INFO, b""));
+            let mut rec = Vec::new();
+            ch.seal(&reqs, &mut rec).unwrap();
+            // in two writes cut inside a record
+            c.write_all(&rec[..7]).unwrap();
+            d.read_client(i);
+            c.write_all(&rec[7..]).unwrap();
+            d.read_client(i);
+            let (ty, _) = read_sealed(&mut d, i, &mut c, &mut ch);
+            assert_eq!(ty, resp::DIRECTORY);
+            assert!(d.clients[i].subscribed);
+        }
     }
 }

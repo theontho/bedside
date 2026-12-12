@@ -1,6 +1,7 @@
 //! ~/.config/bedside/config.toml: a small TOML subset (see README "Configuration").
 //! `[section]`, `key = value` with numbers, "strings", true/false and
 //! ["string", ...] arrays, and # comments.
+pub use bedside_proto::auth::Encrypt;
 use crate::store::Tiers;
 use crate::sys;
 use std::io;
@@ -13,11 +14,14 @@ pub struct Host {
     /// the client token to authenticate with: "file:PATH" or "env:VAR"
     /// ("" = none); see bedside_client::auth::TokenSpec
     pub token: String,
+    /// `encrypt`: whether TCP connections to it are encrypted (the
+    /// `encrypt` feature; off by default)
+    pub encrypt: Encrypt,
 }
 
 impl Host {
     pub fn new(name: &str, addr: &str) -> Host {
-        Host { name: name.into(), addr: addr.into(), token: String::new() }
+        Host { name: name.into(), addr: addr.into(), token: String::new(), encrypt: Encrypt::Off }
     }
 }
 
@@ -153,6 +157,9 @@ pub struct Config {
     pub auth: String,
     /// [api] tokens: the daemon's tokens file
     pub tokens: PathBuf,
+    /// [api] encrypt: whether TCP clients get encrypted sessions (the
+    /// `encrypt` feature; needs auth = "required")
+    pub encrypt: Encrypt,
     /// btop view memory box: "merged" (stacked bar + stacked graph) or "split".
     pub mem_graphs: String,
     /// `[btop]` view option entries, in file order: the TUI reads them
@@ -215,6 +222,7 @@ impl Default for Config {
             proc_args: "local".into(),
             auth: String::new(),
             tokens: PathBuf::new(),
+            encrypt: Encrypt::Off,
             mem_graphs: "merged".into(),
             btop_entries: Vec::new(),
             theme_entries: Vec::new(),
@@ -393,6 +401,7 @@ fn parse_host(name: &str, val_raw: &str) -> Result<Host, String> {
         let val = unquote(val.trim());
         match unquote(k.trim()) {
             "addr" => h.addr = val.to_string(),
+            "encrypt" => h.encrypt = Encrypt::parse(val).ok_or_else(|| format!("host {name}: encrypt = \"{val}\": must be \"off\", \"on\" or \"required\""))?,
             "token" => {
                 h.token = match val.strip_prefix("file:") {
                     Some(p) => format!("file:{}", expand(p)),
@@ -520,6 +529,7 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
                 cfg.auth = val.to_string()
             }
             "tokens" => cfg.tokens = PathBuf::from(expand(val)),
+            "encrypt" => cfg.encrypt = Encrypt::parse(val).ok_or_else(|| format!("encrypt = \"{val}\": must be \"off\", \"on\" or \"required\""))?,
             "agent_details" => {
                 if !matches!(val, "local" | "all" | "none") {
                     return Err("agent_details must be \"local\", \"all\" or \"none\"".into());
