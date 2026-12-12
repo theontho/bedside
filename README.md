@@ -55,7 +55,7 @@ message text. Without `sqlite3` OpenCode is simply not tracked.
 Rust is the chosen implementation and the only one still developed. It was
 picked after an eleven-language shootout ([docs/SHOOTOUT.md](docs/SHOOTOUT.md));
 the other ten, including Zig, the former reference, are kept as a frozen
-comparison set in [testlangs/](testlangs/README.md).
+comparison set in [testlangs/](https://github.com/theontho/bedside-testlangs/blob/main/testlangs/README.md).
 
 ```
 gpu-box                                                ↯411W                                               16:26:17
@@ -931,7 +931,7 @@ Measured sizes, CPU and memory use are in
 [docs/DEV-NOTES.md](docs/DEV-NOTES.md). The reasoning behind the encoding
 (including why there is no general-purpose compressor) was written with the
 Zig version, in
-[testlangs/zig/docs/DEV-NOTES.md](testlangs/zig/docs/DEV-NOTES.md#storage-size).
+[testlangs/zig/docs/DEV-NOTES.md](https://github.com/theontho/bedside-testlangs/blob/main/testlangs/zig/docs/DEV-NOTES.md#storage-size).
 
 ## Footprint
 
@@ -966,12 +966,13 @@ Measured on the machines it was developed on (details in
 
 ## Other implementations
 
-The shootout is moving to its own repository,
-[bedside-testlangs](https://github.com/theontho/bedside-testlangs), which
-has the full history; `testlangs/` will be removed from this one once the
-last pending port has moved over. New work on the ports goes there.
+The other implementations, their measurement scripts and the parity harness
+live in their own repository, [bedside-testlangs](https://github.com/theontho/bedside-testlangs),
+with their full history. This repository keeps the results: the write-ups
+in `docs/` and the data in `docs/shootout/`, which the website's shootout
+pages are built from.
 
-[testlangs/](testlangs/README.md) holds the ten other implementations from
+[testlangs/](https://github.com/theontho/bedside-testlangs/blob/main/testlangs/README.md) there holds the other implementations from
 the shootout: Zig (the former reference) and ports to C, C++, Odin, Go,
 Nim, Swift, Objective-C, Python and TypeScript. They are frozen: no new
 features and no parity upkeep, but they still build and their tests still
@@ -985,7 +986,7 @@ In the shootout documents and the parity report, written before the
 rename, "vitals-rs" (the Rust port) is today's `bedside`, and "vitals (Zig)"
 there is today's `vitals-zig`.
 
-The shootout tools in tools/ and tools/shootout/ ran every implementation
+The shootout tools (bedside-testlangs' `tools/shootout/`) ran every implementation
 installed side by side as `vitals-<impl>` with its own service; they still
 expect that layout, which is no longer the default. To watch them side by
 side, `tools/wall.sh` opens every implementation's TUI in one Rex tab, a 4×3 grid of equal panes, with `tools/wall-mon.py` in
@@ -1011,7 +1012,7 @@ full-screen pane each, sized by whichever client shows them.
 ## History
 
 The project started as a single-file Python monitor with no daemon, kept as
-[testlangs/python/original/](testlangs/python/original/README.md). It was
+[testlangs/python/original/](https://github.com/theontho/bedside-testlangs/blob/main/testlangs/python/original/README.md). It was
 installed as `vitals` until the Rust implementation took the name; it is
 now `vitals-legacy`. vitals was then written in Zig, ported to ten other
 languages, compared ([docs/SHOOTOUT.md](docs/SHOOTOUT.md)), and Rust was

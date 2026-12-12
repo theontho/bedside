@@ -5,7 +5,8 @@ longer tracks the Zig port's output, and the harness this report describes
 (`parity/`) was removed from the repository after the shootout (it is in
 the git history). In this report Zig is the reference, "vitals-rs" is
 today's `bedside`, Zig's binary is today's `vitals-zig`, and the ports'
-paths are now under `testlangs/`.
+paths are now under `testlangs/` in
+[bedside-testlangs](https://github.com/theontho/bedside-testlangs).
 
 Six implementations compared against Zig main (`testlangs/zig/src/`, then the reference):
 Rust (`vitals-rs`), C (`vitals-c`), Odin (`vitals-odin`), Nim
