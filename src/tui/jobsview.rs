@@ -473,10 +473,11 @@ impl View {
             0
         };
         // running jobs take two lines, ended ones one: room for about this
-        // many jobs below the two rules and above the footer
+        // many jobs below the title, the two rules (and the "none running"
+        // line) and above the footer
         let items = self.feed.live.len() + second;
         let room = {
-            let lines = s.h.saturating_sub(4);
+            let lines = s.h.saturating_sub(4 + usize::from(self.feed.live.is_empty()));
             let live_lines = 2 * self.feed.live.len();
             if live_lines >= lines { lines / 2 } else { self.feed.live.len() + (lines - live_lines) }
         };
@@ -556,12 +557,14 @@ impl View {
         if long {
             self.draw_groups(cx, s, &mut y, skip_done, &mut shown, name_w, groups_ok, price, cur);
         }
-        // finished jobs: one line each
-        if !long && y + 2 < s.h {
+        // finished jobs: one line each, below their rule (scrolling shows
+        // them when the running jobs leave no room for both)
+        let ended_rule = !long && y + 2 < s.h;
+        if ended_rule {
             super::section_rule(s, y, &sf!(32, " ended in 24h: {} ", self.feed.done.len()));
             y += 1;
         }
-        for r in self.feed.done.iter().skip(skip_done).take(if long { 0 } else { usize::MAX }) {
+        for r in self.feed.done.iter().skip(skip_done).take(if ended_rule { usize::MAX } else { 0 }) {
             if y + 1 >= s.h {
                 break;
             }

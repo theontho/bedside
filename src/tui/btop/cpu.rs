@@ -249,10 +249,14 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
     while avail_rows > 0 && cols * avail_rows < nc {
         cols += 1;
     }
-    let core_rows = if nc == 0 { 0 } else { avail_rows.min(nc.div_ceil(cols)) };
     // per-core temperatures only where the host reports them
     let temp_on = cx.o.coretemp && d.has("t.c.0");
     let max_panel = in_.r.w * 48 / 100;
+    // no more columns than the panel has room for, each with its name and
+    // % (a short box shows the first cores rather than none legibly)
+    let min_ew = lw + 1 + 5 + if temp_on { 1 + 5 + 6 } else { 0 };
+    cols = cols.min((max_panel.saturating_sub(1) / (min_ew + 1)).max(1));
+    let core_rows = if nc == 0 { 0 } else { avail_rows.min(nc.div_ceil(cols)) };
     // entry: "C0  ⣀⣀⣀⣀⣀⣀⣀⣀⣦⣤  52% ⣀⣀⣀⣀⣤  56°C"
     let temp_w = if temp_on { 1 + 5 + 6 } else { 0 };
     let mut gw: usize = if temp_on { 10 } else { 16 };
@@ -678,13 +682,16 @@ pub(super) fn cpu_line(st: &State, s: &mut Screen, g: Reg) {
     }
     let mut x = 4 + mw;
     let pt = pct_txt(cpu, "");
-    g.text_r(s, x + 5, 0, &pt, cx.pct_style(cpu));
+    g.text_r(s, (x + 5).min(w), 0, &pt, cx.pct_style(cpu));
     x += 5;
     if spark > 0 {
         g.graph_at(s, x + 1, 0, spark, 1, &track(st, "t.cpu"), spark_opts(cx, cx.th.temp));
         x += spark + 1;
     }
-    if let Some(c) = temp {
+    // (a ticker 8 columns wide has room for "CPU" and the % only)
+    if let Some(c) = temp
+        && x + 1 < w
+    {
         x += 1;
         x += g.text(s, x, 0, &ttxt, cx.temp_style(c));
     }

@@ -705,10 +705,10 @@ pub(super) fn draw_table(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str, 
     }
 }
 
-/// Rows for the table or the period view: on a phone-sized screen the
-/// touch dock takes the last 3 (`State::draw_view` draws it over the view).
+/// Rows for the table or the period view (`State::draw_view` already
+/// left the phone's touch dock out of the screen it draws on).
 pub(super) fn view_h(s: &Screen) -> usize {
-    if s.w < btop::BARE_BELOW && s.w >= 16 && s.h >= 16 { s.h - 3 } else { s.h }
+    s.h
 }
 
 fn pct(v: Option<f64>) -> SBuf<24> {

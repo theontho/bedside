@@ -487,16 +487,23 @@ impl View {
         let limit_lines = usize::from(!self.limits.is_empty());
         let (pname, totals) = self.totals();
         let reserve = 1 + totals.len().clamp(1, 4) + limit_lines;
-        // rows first; the totals below only when there is room for both
+        // rows first, the totals below them; when there is no room for
+        // both, the totals' lines follow the rows in one list that scrolls
         let avail = foot_y.saturating_sub(y);
-        let rows_room = if avail > reserve + 1 { avail - reserve } else { avail };
-        let first = self.scroll.layout(self.rows.len(), rows_room);
-        let row_end = y + rows_room.min(self.rows.len() - first);
-        let more = more_tag(first, row_end - y, self.rows.len());
+        let both = avail > reserve + 1;
+        let rows_room = if both { avail - reserve } else { avail };
+        let tail_n = if both { 0 } else { 1 + totals.len().max(1) + limit_lines };
+        let items = self.rows.len() + tail_n;
+        let first = self.scroll.layout(items, rows_room);
+        let rfirst = first.min(self.rows.len());
+        // the totals' lines scrolled away above the window
+        let skip = first - rfirst;
+        let row_end = y + rows_room.min(self.rows.len() - rfirst);
+        let more = more_tag(first, rows_room.min(items - first), items);
         if !more.is_empty() && w > ulen(&more) + 2 && foot_y > 1 {
             s.text(w - ulen(&more) - 2, 1, &more, Style::BOLD, ulen(&more));
         }
-        for r in &self.rows[first..] {
+        for r in &self.rows[rfirst..] {
             if y >= row_end {
                 break;
             }
@@ -578,18 +585,35 @@ impl View {
             }
             y += 1;
         }
-        // the period's totals per kind
-        if y + 1 < foot_y {
-            let title = period_title(pname, &self.oldest, self.now);
-            super::section_rule(s, y, &title);
-            y += 1;
-            if totals.is_empty() && y < foot_y.saturating_sub(limit_lines) {
-                s.text(0, y, "no tokens", Style::DIM, w);
+        // the period's totals per kind; `line` counts the lines of the
+        // totals so that the first `skip` (scrolled away) are not drawn
+        // (in one list with the sessions, the lines come strictly in
+        // order: no row is kept back for the limits)
+        let mut line = 0;
+        let keep = if tail_n > 0 { 0 } else { limit_lines };
+        let mut cut = false;
+        if y + 1 < foot_y || (tail_n > 0 && y < foot_y) {
+            if skip == 0 {
+                let title = period_title(pname, &self.oldest, self.now);
+                super::section_rule(s, y, &title);
                 y += 1;
             }
+            line += 1;
+            if totals.is_empty() && y < foot_y.saturating_sub(keep) {
+                if line >= skip {
+                    s.text(0, y, "no tokens", Style::DIM, w);
+                    y += 1;
+                }
+                line += 1;
+            }
             for t in totals {
-                if y >= foot_y.saturating_sub(limit_lines) || y >= foot_y {
+                if y >= foot_y.saturating_sub(keep) || y >= foot_y {
+                    cut = true;
                     break;
+                }
+                line += 1;
+                if line <= skip {
+                    continue;
                 }
                 // no price for some of its models: a dim "?" after the cost
                 let mark = if t.unpriced.is_empty() { "" } else { "?" };
@@ -610,7 +634,7 @@ impl View {
                 y += 1;
             }
         }
-        if !self.limits.is_empty() && y < foot_y {
+        if !self.limits.is_empty() && y < foot_y && !(tail_n > 0 && cut) {
             let mut x = s.text(0, y, "limits ", Style::DIM, w);
             for (name, pct) in &self.limits {
                 let t = sf!(48, "{name} {:.0}%  ", *pct);
@@ -919,16 +943,26 @@ mod tests {
         assert!(row(&s, 3).starts_with("mac"), "{all}");
         assert!(all.contains("gpu-box claude") && all.contains("other"), "{all}");
         assert!(row(&s, 11).contains("1-9 open a host"), "{all}");
-        // 3 sessions, 2 rows of room: scrolls by one, no further
+        // 3 sessions, 2 rows of room: no room for the totals beside them,
+        // so their 3 lines (rule, claude, limits) follow the sessions in the
+        // list that scrolls, instead of being dropped
         s.resize(200, 6);
         s.clear();
         v.draw(&Ctx::DEFAULT, &mut s, "fleet", true, Some(true), &Zoom::default());
-        assert!(row(&s, 1).contains("▼ 1 more"), "{}", row(&s, 1));
+        assert!(row(&s, 1).contains("▼ 4 more"), "{}", row(&s, 1));
         assert!(v.scroll.nav(super::super::Nav::End));
         assert!(!v.scroll.nav(super::super::Nav::Down));
         s.clear();
         v.draw(&Ctx::DEFAULT, &mut s, "fleet", true, Some(true), &Zoom::default());
-        assert!(row(&s, 1).contains("▲ 1 more"), "{}", row(&s, 1));
+        let all: String = (0..s.h).map(|y| row(&s, y) + "\n").collect();
+        assert!(row(&s, 1).contains("▲ 4 more"), "{all}");
+        assert!(row(&s, 3).starts_with("claude") && row(&s, 4).starts_with("limits"), "{all}");
+        // one up: the totals' rule and the first total
+        assert!(v.scroll.nav(super::super::Nav::Up));
+        s.clear();
+        v.draw(&Ctx::DEFAULT, &mut s, "fleet", true, Some(true), &Zoom::default());
+        let all: String = (0..s.h).map(|y| row(&s, y) + "\n").collect();
+        assert!(row(&s, 3).starts_with("── today") && row(&s, 4).starts_with("claude"), "{all}");
         for w in [1usize, 5, 12, 20, 33, 60, 99, 200] {
             for h in [1usize, 2, 3, 5, 8, 30] {
                 let mut s = Screen::default();

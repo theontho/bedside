@@ -504,5 +504,8 @@ pub(super) fn meter_line(s: &mut Screen, g: Reg, label: &str, pct: Option<f64>, 
             graph::Opts { top, color: ColorBy::Value, grad: g.cx.th.used, baseline: Some(g.cx.th.inactive_fg), ..graph::Opts::default() },
         );
     }
-    g.text_r(s, w, 0, right, PLAIN);
+    // too narrow for it (a ticker under 16 columns): label and % only
+    if lw + 6 + rw <= w {
+        g.text_r(s, w, 0, right, PLAIN);
+    }
 }
