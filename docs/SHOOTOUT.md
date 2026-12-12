@@ -1,5 +1,8 @@
 # vitals: the eleven-implementation shootout
 
+> The ports, the harness and the measurement scripts named here (`testlangs/...`, `tools/shootout/...`) now live in
+> [bedside-testlangs](https://github.com/theontho/bedside-testlangs); this repository keeps the results.
+
 vitals exists in eleven implementations that share one on-disk format, one
 wire protocol, one CLI and one TUI: the Zig original (`testlangs/zig/src/`) and ports to
 Rust, C, C++, Odin, Go, Nim, Swift, Objective-C, Python and TypeScript (Bun).
@@ -10,13 +13,13 @@ that decision needs.
 
 **Outcome.** Rust was kept. It is now `vitals`, at the repository root, and
 the only implementation still developed. Zig and the other nine are a frozen
-comparison set in [testlangs/](../testlangs/README.md): they still build,
+comparison set in [testlangs/](https://github.com/theontho/bedside-testlangs/blob/main/testlangs/README.md): they still build,
 but get no new features or parity upkeep. The numbers below are unchanged
 from the shootout; in them the Rust row ("rs", `vitals-rs`) is today's
 `vitals`, and Zig's is today's `vitals-zig`.
 
 The raw numbers behind every table are in [shootout/](shootout/) and the
-scripts that produced them in [tools/shootout/](../tools/shootout/).
+scripts that produced them in [tools/shootout/](https://github.com/theontho/bedside-testlangs/tree/main/tools/shootout).
 
 All numbers are from 7 December 2026, measured with the binaries
 installed on each host at the time. The summary ranking and the
@@ -1099,7 +1102,7 @@ measured under load, so ports in the same cell are not distinguishable.
 ## Which to keep
 
 The decision that followed: **Rust was kept** and is now `vitals`; the
-others are frozen in [testlangs/](../testlangs/README.md). The analysis below is
+others are frozen in [testlangs/](https://github.com/theontho/bedside-testlangs/blob/main/testlangs/README.md). The analysis below is
 as written before it.
 
 At run time the measurements do not separate the eight compiled ports
@@ -1730,7 +1733,7 @@ after:
 
 **Measurement.** All sixteen were installed as services on the three
 hosts (the same `Nice=5` and no other scheduling weights) and measured
-with the scripts in [tools/shootout/](../tools/shootout/), as on
+with the scripts in [tools/shootout/](https://github.com/theontho/bedside-testlangs/tree/main/tools/shootout), as on
 7 December. Latency now runs against fixed data: the ht-day2 archive
 imported into a scratch data directory for every implementation, so
 each one does the same work. The numbers are in the `*-dec10.csv` files

@@ -9,7 +9,7 @@ repository = "https://github.com/theontho/bedside"
 readme = "README.md"
 keywords = ["system-monitor", "tui", "metrics", "daemon", "time-series"]
 categories = ["command-line-utilities", "os"]
-# only the Rust program: the frozen ports under testlangs/ stay out
+# only the Rust program
 include = ["/src/**/*.rs", "/tests/**/*.rs", "/contrib/*", "/docs/*.md", "/README.md", "/INSTALL.md", "/LICENSE", "/Cargo.toml", "/Cargo.lock"]
 
 [[bin]]
