@@ -1539,12 +1539,15 @@ mod tests {
         let t = std::thread::spawn(move || {
             let mut out = Vec::new();
             text_answer(&mut out, resp::INFO, &[b'x'; 400]);
+            // 2 s in all, a piece every 50 ms: twice the timeout, with
+            // room for a loaded runner's late wake-ups (20 ms pieces against
+            // 150 ms failed on macOS CI)
             for c in out.chunks(10) {
                 d2.write_all(c).unwrap();
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(50));
             }
         });
-        assert_eq!(s.info_timeout_for_test(Duration::from_millis(150)).unwrap().len(), 400);
+        assert_eq!(s.info_timeout_for_test(Duration::from_millis(1000)).unwrap().len(), 400);
         t.join().unwrap();
         // a subscribe frame with a second request in it is refused
         let (a, b) = LocalStream::pair().unwrap();
