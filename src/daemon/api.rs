@@ -29,6 +29,26 @@ fn text_frame(buf: &mut String, out: &mut Vec<u8>, ty: u8, f: impl FnOnce(&mut S
     proto::end(out, at);
 }
 
+/// Leave out the last rows of `l` (counted in `more`) until its `T` text
+/// fits in `max` bytes: environment variables can make a list of
+/// thousands of sockets larger than a frame.
+fn fit_listening(l: &mut proto::listening::Listening, max: usize) {
+    let mut s = String::new();
+    proto::listening::write_header(&mut s, l);
+    // `more=` may come into the header: room for it
+    let mut size = s.len() + 16;
+    for (i, r) in l.listeners.iter().enumerate() {
+        s.clear();
+        proto::listening::write_row(&mut s, r);
+        size += s.len();
+        if size > max {
+            l.more = l.more.saturating_add((l.listeners.len() - i) as u32);
+            l.listeners.truncate(i);
+            return;
+        }
+    }
+}
+
 /// Whether a `[api] listen` address only accepts connections from this
 /// machine: a loopback IP or `localhost`. A bare port, a wildcard or a name
 /// that is not `localhost` counts as the network.
@@ -414,11 +434,20 @@ impl Daemon<'_> {
                 });
             }
             req::LISTENING => {
-                let args = disclose(&self.cfg.proc_args, self.clients[ci].tcp);
-                let l = self.listening.collect(args).map_err(|e| {
+                let tcp = self.clients[ci].tcp;
+                let args = disclose(&self.cfg.proc_args, tcp);
+                let names = proto::listening::decode_request(payload).map_err(|_| "Corrupt")?;
+                // environments as command lines, but never over TCP
+                let env_ok = args && !tcp;
+                let got = self.listening.collect_with(args, if env_ok { &names } else { &[] });
+                let mut l = got.map_err(|e| {
                     elog!("listening sockets: {e}");
                     "Sys"
                 })?;
+                if !names.is_empty() && !env_ok {
+                    l.env = proto::listening::EnvStatus::Withheld;
+                }
+                fit_listening(&mut l, proto::MAX_FRAME as usize - 1);
                 text_frame(&mut self.text_buf, out, resp::LISTENING, |s| proto::listening::write(s, &l));
             }
             req::RELOAD => {
@@ -533,7 +562,60 @@ mod tests {
             let me = ls.listeners.iter().find(|r| r.port == port && r.pid == Some(std::process::id())).expect("our listener");
             assert_eq!(me.args.is_some(), want_args, "{proc_args} tcp={tcp}");
             assert!(!me.name.is_empty());
+            assert_eq!((ls.env, me.env.as_ref()), (proto::listening::EnvStatus::NotAsked, None));
+            // environment variables: as command lines, but never over TCP
+            let mut b = Vec::new();
+            proto::listening::encode_request(&mut b, &["PATH"]);
+            c.write_all(&b).unwrap();
+            d.read_client(0);
+            let (ty, body) = read_answer(&mut d, &mut c);
+            assert_eq!(ty, resp::LISTENING, "{}", String::from_utf8_lossy(&body));
+            let ls = proto::listening::parse(&body).unwrap();
+            let me = ls.listeners.iter().find(|r| r.port == port && r.pid == Some(std::process::id())).expect("our listener");
+            let want_env = want_args && !tcp;
+            use proto::listening::EnvStatus;
+            let want = if !want_env {
+                EnvStatus::Withheld
+            } else if cfg!(windows) {
+                EnvStatus::Unsupported
+            } else {
+                EnvStatus::Sent
+            };
+            assert_eq!(ls.env, want, "{proc_args} tcp={tcp}");
+            assert_eq!(me.env.is_some(), want == EnvStatus::Sent, "{proc_args} tcp={tcp}");
         }
+        // a payload that does not decode
+        let mut d = test_daemon(&cfg);
+        let mut c = attach(&mut d);
+        let mut b = Vec::new();
+        let at = proto::begin(&mut b, req::LISTENING);
+        b.extend_from_slice(&[2, 0, 9]);
+        proto::end(&mut b, at);
+        c.write_all(&b).unwrap();
+        d.read_client(0);
+        let (ty, body) = read_answer(&mut d, &mut c);
+        assert_eq!((ty, body.as_slice()), (resp::ERR, &b"Corrupt"[..]));
+    }
+
+    /// A list larger than a frame loses its last rows, counted in `more`.
+    #[test]
+    fn listening_answers_fit_in_a_frame() {
+        use proto::listening::{Listener, Listening, Proto};
+        let mut l = Listening::default();
+        for port in 1..=100 {
+            let mut r = Listener::new(Proto::Tcp, "127.0.0.1".parse().unwrap(), port);
+            r.env = Some(vec![("A".into(), "x".repeat(1000))]);
+            l.listeners.push(r);
+        }
+        let mut whole = String::new();
+        proto::listening::write(&mut whole, &l);
+        fit_listening(&mut l, whole.len() + 100);
+        assert_eq!((l.listeners.len(), l.more), (100, 0), "fits: untouched");
+        fit_listening(&mut l, whole.len() / 2);
+        let mut s = String::new();
+        proto::listening::write(&mut s, &l);
+        assert!(s.len() <= whole.len() / 2 && l.listeners.len() >= 45, "{} rows, {} bytes", l.listeners.len(), s.len());
+        assert_eq!(l.listeners.len() as u32 + l.more, 100);
     }
 
     /// Regression: a name that is not UTF-8 got `E:Corrupt` for the whole

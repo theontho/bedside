@@ -206,7 +206,11 @@ encrypts the traffic. It ends when the client closes its end.
 - **What it serves.** The API is read-only: no request names a file or
   writes data; `reload` re-reads the daemon's own config file and is
   refused over TCP. Command lines and agent session details go to TCP
-  clients only if `proc_args` / `agent_details` say `all`.
+  clients only if `proc_args` / `agent_details` say `all`. Environment
+  variables of processes (the ones a listening-sockets request names) go
+  to local clients only, never over TCP; with `proc_args = "none"` to
+  nobody. The macOS root helper reads them only for processes of the
+  user that asks it (any for root).
 - **The local socket** is mode 0600 in a directory created mode 0700, and the daemon
   also checks that each connecting process runs as its own user (or
   root); on Windows the pipe admits only its user and SYSTEM and refuses

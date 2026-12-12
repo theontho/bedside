@@ -193,12 +193,13 @@ mod win;
 pub use addr::Addr;
 pub use bedside_proto as proto;
 pub use bedside_proto::info::{Filesystem, Gpu, GpuVendor, Info};
-pub use bedside_proto::listening::{Listener, Listening, Proto};
+pub use bedside_proto::listening::{EnvStatus, Listener, Listening, Proto};
+pub use bedside_proto::procs::{Process, Processes, SortKey};
 pub use bedside_proto::series;
 pub use bedside_proto::{BucketStats, Directory, RFrame, RSeries};
 pub use conn::{CancelHandle, Conn, Fill};
 pub use error::{AuthError, ConnError, Failure, ServerError};
-pub use requests::AgentsRequest;
+pub use requests::{AgentsRequest, ListeningRequest};
 pub use view::{FsReading, GpuReading, Load, Memory};
 
 use bedside_proto::{req, resp};
@@ -232,7 +233,7 @@ fn history_frame(start: i64, end: i64, step: u32, names: &[&str]) -> Result<Vec<
 }
 
 /// A `T` payload as a [`Listening`].
-fn decode_listening(p: &[u8]) -> Result<Listening, ConnError> {
+pub(crate) fn decode_listening(p: &[u8]) -> Result<Listening, ConnError> {
     proto::listening::parse(p).map_err(|_| ConnError::corrupt("listening sockets"))
 }
 
@@ -518,9 +519,16 @@ impl Client {
     /// it could look into every process ([`Listening::complete`]), and how
     /// many it could not.
     pub fn listening_report(&mut self) -> Result<Listening, ConnError> {
+        self.listening_report_with_timeout(self.timeout)
+    }
+
+    /// [`Client::listening_report`] waiting `timeout` for this answer
+    /// (None: no limit) instead of the client's timeout, which stays as it
+    /// is. A host with many processes can take a while to list.
+    pub fn listening_report_with_timeout(&mut self, timeout: Option<Duration>) -> Result<Listening, ConnError> {
         let mut b = Vec::with_capacity(5);
         proto::simple(&mut b, req::LISTENING);
-        decode_listening(&self.request(&b, resp::LISTENING)?)
+        decode_listening(&self.request_with_timeout(&b, resp::LISTENING, timeout)?)
     }
 
     /// Send a request frame (built with [`proto`]) and wait for the answer
@@ -787,9 +795,15 @@ impl Subscription {
 
     /// [`Client::listening_report`] on the subscribed connection.
     pub fn listening_report(&mut self) -> Result<Listening, ConnError> {
+        self.listening_report_with_timeout(self.timeout)
+    }
+
+    /// [`Client::listening_report_with_timeout`] on the subscribed
+    /// connection.
+    pub fn listening_report_with_timeout(&mut self, timeout: Option<Duration>) -> Result<Listening, ConnError> {
         let mut b = Vec::with_capacity(5);
         proto::simple(&mut b, req::LISTENING);
-        decode_listening(&self.request(&b, resp::LISTENING)?)
+        decode_listening(&self.request_with_timeout(&b, resp::LISTENING, timeout)?)
     }
 
     fn sample(&self) -> Sample<'_> {

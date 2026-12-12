@@ -230,7 +230,8 @@ pub struct Config {
     /// terminal's own text selection without holding Shift.
     pub mouse: bool,
     /// [api] proc_args: who gets process command lines: "local" (the Unix
-    /// socket only; TCP clients get names), "all" or "none"
+    /// socket only; TCP clients get names), "all" or "none". Environment
+    /// variables follow it, but never go over TCP.
     pub proc_args: String,
     /// [api] auth: "required", "off", or "" (unset: required
     /// when the tokens file exists, else off)

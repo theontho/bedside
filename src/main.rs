@@ -102,8 +102,9 @@ usage: bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (default); -
                                                        totals from the agents' logs
        bedside prices [--defaults]                        the agent price table in use (prices.toml)
        bedside alerts [--json]                            active and recent alerts ([alerts.rules])
-       bedside ports [--json]                             listening TCP and UDP sockets and their
-                                                       processes (no daemon: read here)
+       bedside ports [--json] [--env A,B]                 listening TCP and UDP sockets and their
+                                                       processes (no daemon: read here); --env:
+                                                       those environment variables (local only)
        bedside export --since 2h [--until T] [--step S] [--metrics a,b] [--wall] --csv
        bedside fsck                                       verify stored chunks
        bedside connect --stdio                            the local daemon's protocol on stdin/stdout,
@@ -226,6 +227,7 @@ const OPTIONS: &[(&str, Val)] = &[
     ("--until", Val::Text("T")),
     ("--step", Val::Text("S")),
     ("--metrics", Val::Text("a,b")),
+    ("--env", Val::Text("A,B")),
     ("--by", Val::Text("KEY")),
     ("--json", Val::Flag),
     ("--csv", Val::Flag),
@@ -283,7 +285,7 @@ const COMMANDS: &[Cmd] = &[
     cmd("jobs", true, &["--since", "--by", "--json"], 0),
     cmd("agents", true, &["--since", "--by", "--json", "--live", "--privacy"], 0),
     cmd("alerts", true, &["--json"], 0),
-    cmd("ports", true, &["--json"], 0),
+    cmd("ports", true, &["--json", "--env"], 0),
     cmd("export", true, &["--interval", "--since", "--until", "--step", "--metrics", "--wall", "--csv"], 0),
     cmd("agents-backfill", false, &["--since", "--apply", "--days-only"], 0),
     cmd("prices", false, &["--defaults"], 0),
@@ -572,7 +574,7 @@ fn main() {
         "prices" => agents::prices::print(&cfg, args.flag("--defaults")),
         #[cfg(feature = "alerts")]
         "alerts" => alerts::report(&cfg, host, args.flag("--json")),
-        "ports" => report::ports(&cfg, host, args.flag("--json")),
+        "ports" => report::ports(&cfg, host, args.flag("--json"), args.opt("--env")),
         "export" => report::export_csv(&cfg, host, args.opt("--since"), args.opt("--until"), args.opt("--step"), args.opt("--metrics"), args.flag("--wall")),
         #[cfg(feature = "storage")]
         "chunk-stats" => status::chunk_stats(pos.get(1).map(String::as_str).unwrap_or("")),

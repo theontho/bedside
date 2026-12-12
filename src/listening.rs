@@ -19,7 +19,7 @@
 //!   (`bedside macos-helper`, its `S` query) every process is.
 //! - Windows: `GetExtendedTcpTable` and `GetExtendedUdpTable` (iphlpapi),
 //!   which give every socket's owning pid.
-use bedside_proto::listening::{Listener, Listening, Proto};
+use bedside_proto::listening::{EnvStatus, Listener, Listening, Proto};
 #[cfg(target_os = "linux")]
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -99,8 +99,18 @@ impl Collector {
 
     /// The listening sockets now, with command lines when `args`. Err when
     /// no socket table could be read at all.
+    #[cfg(test)]
     pub fn collect(&mut self, args: bool) -> Result<Listening, String> {
-        let mut l = self.collect_os(args)?;
+        self.collect_with(args, &[])
+    }
+
+    /// [`Collector::collect`], with the environment variables `env` of each
+    /// process (none asked: `env` empty).
+    pub fn collect_with(&mut self, args: bool, env: &[String]) -> Result<Listening, String> {
+        let mut l = self.collect_os(args, env)?;
+        if !env.is_empty() && l.env == EnvStatus::NotAsked {
+            l.env = EnvStatus::Sent;
+        }
         // a UDP socket not bound yet: nothing listens
         l.listeners.retain(|r| r.port != 0);
         // names and command lines may hold any byte: no terminal escapes
@@ -128,6 +138,37 @@ fn listing(unreadable: u32, source: &str) -> Listening {
     l.unreadable = unreadable;
     l.source = source.into();
     l
+}
+
+/// The variables `names` of a process's environment block (`NAME=value`
+/// entries, each ending in a NUL; an empty entry ends the block), in the
+/// order of `names`; the first entry wins when a name repeats, as for
+/// getenv. Values are cut to the protocol's limit on a character boundary.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn pick_env(block: &[u8], names: &[String]) -> Vec<(String, String)> {
+    let mut found: Vec<Option<&[u8]>> = vec![None; names.len()];
+    for e in block.split(|&b| b == 0) {
+        if e.is_empty() {
+            break;
+        }
+        let Some(eq) = e.iter().position(|&b| b == b'=') else { continue };
+        let (k, v) = (&e[..eq], &e[eq + 1..]);
+        if let Some(i) = names.iter().position(|n| n.as_bytes() == k)
+            && found[i].is_none()
+        {
+            found[i] = Some(v);
+        }
+    }
+    let max = bedside_proto::listening::MAX_ENV_VALUE;
+    names
+        .iter()
+        .zip(found)
+        .filter_map(|(n, v)| {
+            let v = v?;
+            let v = String::from_utf8_lossy(crate::sys::utf8_prefix(v, max.min(v.len()))).into_owned();
+            Some((n.clone(), crate::sys::str_prefix(&v, max).to_string()))
+        })
+        .collect()
 }
 
 /// `args` cut to the protocol's limit, on a character boundary.
@@ -198,7 +239,7 @@ impl Collector {
         Collector { proc_root: root.into(), ..Collector::new() }
     }
 
-    fn collect_os(&mut self, args: bool) -> Result<Listening, String> {
+    fn collect_os(&mut self, args: bool, env: &[String]) -> Result<Listening, String> {
         let mut socks = Vec::new();
         let mut read_any = false;
         for (file, proto) in [("tcp", Proto::Tcp), ("tcp6", Proto::Tcp), ("udp", Proto::Udp), ("udp6", Proto::Udp)] {
@@ -219,7 +260,7 @@ impl Collector {
             self.walked_ns = now;
         }
         let mut l = listing(self.unreadable, "procfs");
-        let mut meta: HashMap<u32, (Option<u32>, String, Option<String>)> = HashMap::new();
+        let mut meta: HashMap<u32, Meta> = HashMap::new();
         for s in &socks {
             let holders = self.owners.get(&s.inode).map(Vec::as_slice).unwrap_or(&[]);
             if holders.is_empty() {
@@ -236,13 +277,14 @@ impl Collector {
                     continue;
                 }
                 seen.push(pid);
-                let (ppid, name, a) = meta.entry(pid).or_insert_with(|| self.meta(pid, args)).clone();
+                let m = meta.entry(pid).or_insert_with(|| self.meta(pid, args, env)).clone();
                 let mut r = Listener::new(s.proto, s.addr, s.port);
                 r.uid = s.uid;
                 r.pid = Some(pid);
-                r.ppid = ppid;
-                r.name = name;
-                r.args = a;
+                r.ppid = m.ppid;
+                r.name = m.name;
+                r.args = m.args;
+                r.env = m.env;
                 l.listeners.push(r);
             }
         }
@@ -300,8 +342,9 @@ impl Collector {
         self.orphans = want.iter().copied().filter(|i| !self.owners.contains_key(i)).collect();
     }
 
-    /// A process's parent, name and (when `args`) command line.
-    fn meta(&self, pid: u32, args: bool) -> (Option<u32>, String, Option<String>) {
+    /// A process's parent, name, (when `args`) command line and (when
+    /// any are named) environment variables.
+    fn meta(&self, pid: u32, args: bool, env: &[String]) -> Meta {
         let stat = std::fs::read(format!("{}/{pid}/stat", self.proc_root)).unwrap_or_default();
         let (ppid, name) = match crate::procs::parse_stat(&stat) {
             Some(f) => (u32::try_from(f.ppid).ok(), String::from_utf8_lossy(f.comm).into_owned()),
@@ -312,8 +355,30 @@ impl Collector {
             .flatten()
             .map(|raw| crate::procs::cmdline(&raw, 4096))
             .map(|s| cut_args(&s));
-        (ppid, name, a)
+        // another user's environ is not readable without root
+        let env = (!env.is_empty()).then(|| read_environ(&format!("{}/{pid}/environ", self.proc_root))).flatten().map(|b| pick_env(&b, env));
+        Meta { ppid, name, args: a, env }
     }
+}
+
+/// What a listener row says of its process (Linux).
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct Meta {
+    ppid: Option<u32>,
+    name: String,
+    args: Option<String>,
+    env: Option<Vec<(String, String)>>,
+}
+
+/// A process's environment block (at most 1 MiB of it; the kernel's
+/// limit on arguments and environment together is about that much).
+#[cfg(target_os = "linux")]
+fn read_environ(path: &str) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut b = Vec::new();
+    std::fs::File::open(path).ok()?.take(1 << 20).read_to_end(&mut b).ok()?;
+    Some(b)
 }
 
 /// The target of the link at `path` into `buf`.
@@ -441,7 +506,7 @@ pub use mac::scan as mac_scan;
 
 #[cfg(target_os = "macos")]
 impl Collector {
-    fn collect_os(&mut self, args: bool) -> Result<Listening, String> {
+    fn collect_os(&mut self, args: bool, env: &[String]) -> Result<Listening, String> {
         // the root helper sees every process; without it, our own
         let mut socks = Vec::new();
         let now = crate::sys::mono_ns();
@@ -486,6 +551,21 @@ impl Collector {
                 }
             }
         }
+        // environments: the kernel gives an unprivileged process only its
+        // own; the root helper (`E`) those of the daemon's user
+        let mut envs = crate::macos_helper::Envs::new();
+        if !env.is_empty() {
+            if let Some(Some(m)) = self.helper.env(&pids, env) {
+                envs = m;
+            }
+            let me = std::process::id() as i32;
+            if pids.contains(&me)
+                && !envs.contains_key(&me)
+                && let Some(v) = crate::procs::mac_env(me, &mut Vec::new(), env)
+            {
+                envs.insert(me, v);
+            }
+        }
         let mut l = listing(unreadable, source);
         for s in socks {
             let mut r = Listener::new(s.proto, s.addr, s.port);
@@ -497,6 +577,7 @@ impl Collector {
                 r.name = name.clone();
                 r.args = a.clone();
             }
+            r.env = s.pid.and_then(|p| envs.get(&(p as i32))).cloned();
             l.listeners.push(r);
         }
         Ok(l)
@@ -547,7 +628,7 @@ pub fn parse_helper(text: &str) -> Option<(Vec<Sock>, u32)> {
 
 #[cfg(windows)]
 impl Collector {
-    fn collect_os(&mut self, args: bool) -> Result<Listening, String> {
+    fn collect_os(&mut self, args: bool, env: &[String]) -> Result<Listening, String> {
         let socks = crate::win::net::listening().map_err(|e| format!("GetExtendedTcpTable: {e}"))?;
         let mut procs: std::collections::HashMap<u32, (u32, String)> = std::collections::HashMap::new();
         let mut buf = Vec::new();
@@ -555,6 +636,10 @@ impl Collector {
             procs.insert(p.pid, (p.ppid, p.name));
         });
         let mut l = listing(0, "iphlpapi");
+        // another process's environment block is in its memory: not read
+        if !env.is_empty() {
+            l.env = EnvStatus::Unsupported;
+        }
         let mut cmd_buf = Vec::new();
         let mut cmds: std::collections::HashMap<u32, Option<String>> = std::collections::HashMap::new();
         for s in socks {
@@ -628,6 +713,39 @@ mod tests {
         assert_eq!(parse_helper("err unknown\n\n"), None);
     }
 
+    #[test]
+    fn picks_named_variables_from_an_environment_block() {
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let block = b"A=1\0B=x=y\0A=2\0NOEQ\0C=\0\0D=after the end\0";
+        let got = pick_env(block, &names(&["C", "A", "B", "D", "Z"]));
+        assert_eq!(got, [("C".into(), String::new()), ("A".into(), "1".into()), ("B".into(), "x=y".into())]);
+        // long values cut on a character boundary; bytes that are not UTF-8 replaced
+        let long = format!("L={}\0", "é".repeat(1000));
+        let v = &pick_env(long.as_bytes(), &names(&["L"]))[0].1;
+        assert!(v.len() <= bedside_proto::listening::MAX_ENV_VALUE && v.len() >= bedside_proto::listening::MAX_ENV_VALUE - 1 && v.chars().all(|c| c == 'é'));
+        assert_eq!(pick_env(b"X=\xff\0", &names(&["X"]))[0].1, "\u{fffd}");
+    }
+
+    /// The daemon's own environment, where the OS gives it (Linux, macOS;
+    /// Windows says it does not).
+    #[test]
+    fn own_listener_environment() {
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let l = Collector::new().collect_with(false, &["PATH".to_string(), "BEDSIDE_NOT_SET_ANYWHERE".to_string()]).unwrap();
+        let me = l.listeners.iter().find(|r| r.port == port && r.pid == Some(std::process::id())).unwrap();
+        if cfg!(windows) {
+            assert_eq!((l.env, me.env.as_ref()), (EnvStatus::Unsupported, None));
+        } else {
+            assert_eq!(l.env, EnvStatus::Sent);
+            let env = me.env.as_ref().expect("own environment");
+            assert_eq!(env.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["PATH"]);
+            // as it was at exec, at most MAX_ENV_VALUE bytes of it
+            let path = std::env::var("PATH").unwrap_or_default();
+            assert_eq!(env[0].1, crate::sys::str_prefix(&path, bedside_proto::listening::MAX_ENV_VALUE));
+        }
+    }
+
     /// A socket this process listens on is found, with this process.
     #[test]
     fn finds_our_own_listener() {
@@ -672,10 +790,19 @@ mod tests {
         std::os::unix::fs::symlink("/dev/null", format!("{root}/42/fd/0")).unwrap();
         std::fs::write(format!("{root}/42/stat"), "42 (srv) S 7 42 42 0 -1 0 0 0 0 0 1 1 0 0 20 0 1 0 100 0 0").unwrap();
         std::fs::write(format!("{root}/42/cmdline"), "srv\0-p\080\0").unwrap();
+        std::fs::write(format!("{root}/42/environ"), "HOME=/srv\0TERM_ID=t 1\0TERM_ID=second\0").unwrap();
         let mut c = Collector::new_at(&root);
+        let names = ["TERM_ID".to_string(), "NOPE".to_string(), "HOME".to_string()];
+        let l = c.collect_with(false, &names).unwrap();
+        assert_eq!(l.env, EnvStatus::Sent);
+        assert_eq!(l.listeners[0].env, Some(vec![("TERM_ID".into(), "t 1".into()), ("HOME".into(), "/srv".into())]));
+        assert_eq!(l.listeners[1].env, None, "no process");
+        c.walks = 0;
         let l = c.collect(true).unwrap();
-        assert_eq!(c.walks, 1);
+        assert_eq!(c.walks, 0, "kept from the first request");
+        c.walks = 1;
         assert_eq!(l.listeners.len(), 2);
+        assert_eq!((l.env, l.listeners[0].env.as_ref()), (EnvStatus::NotAsked, None));
         let r = &l.listeners[0];
         assert_eq!((r.port, r.pid, r.ppid, r.uid, r.name.as_str(), r.args.as_deref()), (80, Some(42), Some(7), Some(1000), "srv", Some("srv -p 80")));
         let r = &l.listeners[1];

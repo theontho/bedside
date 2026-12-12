@@ -104,6 +104,13 @@ pub struct Proc {
     pub gpu: Option<f32>,
     pub e12: Option<f64>,
     pub sleep: String,
+    /// start time, Unix ms (Linux: boot time + starttime ticks; macOS:
+    /// p_starttime; Windows: CreateTime)
+    pub start_ms: Option<i64>,
+    /// process group and its terminal's foreground group (Linux, macOS;
+    /// tpgid None without a terminal)
+    pub pgid: Option<i32>,
+    pub tpgid: Option<i32>,
 }
 
 impl Proc {
@@ -158,6 +165,10 @@ pub struct StatFields<'a> {
     pub comm: &'a [u8],
     pub state: u8,
     pub ppid: i32,
+    /// process group
+    pub pgrp: i32,
+    /// foreground process group of the controlling terminal (-1: none)
+    pub tpgid: i32,
     /// utime + stime
     pub ticks: u64,
     pub threads: u32,
@@ -231,6 +242,8 @@ pub fn parse_stat(text: &[u8]) -> Option<StatFields<'_>> {
         comm: &text[open + 1..close],
         state: f[0].first().copied().unwrap_or(b'?'),
         ppid: parse_i32_bytes(f[1]).unwrap_or(0),
+        pgrp: parse_i32_bytes(f[2]).unwrap_or(0),
+        tpgid: parse_i32_bytes(f[5]).unwrap_or(-1),
         ticks: u(f[11]).saturating_add(u(f[12])),
         threads: u(f[17]).min(u32::MAX as u64) as u32,
         start: u(f[19]),
@@ -299,6 +312,42 @@ pub(crate) fn procargs2_split(raw: &[u8]) -> Option<(i32, &[u8])> {
         i += 1; // padding
     }
     Some((argc, &raw[i..]))
+}
+
+/// The environment block of a KERN_PROCARGS2 buffer: the `NAME=value`
+/// strings after the arguments (empty when the kernel left them out, as
+/// current macOS does for any process but the caller's own unless root).
+pub(crate) fn procargs2_env(raw: &[u8]) -> &[u8] {
+    let Some((argc, mut rest)) = procargs2_split(raw) else { return &[] };
+    for _ in 0..argc.max(0) {
+        match rest.iter().position(|&b| b == 0) {
+            Some(i) => rest = &rest[i + 1..],
+            None => return &[],
+        }
+    }
+    rest
+}
+
+/// The variables `names` of `pid`'s environment (macOS, KERN_PROCARGS2),
+/// in `buf`; None when the kernel gives no environment for it (another
+/// process than this one, without root).
+#[cfg(target_os = "macos")]
+pub(crate) fn mac_env(pid: i32, buf: &mut Vec<u8>, names: &[String]) -> Option<Vec<(String, String)>> {
+    if buf.is_empty() {
+        *buf = vec![0u8; 256 * 1024];
+    }
+    let mut len = buf.len();
+    let mut mib = [libc::CTL_KERN, 49, pid]; // KERN_PROCARGS2
+    // SAFETY: buf holds len bytes; mib has 3 entries.
+    if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr() as *mut libc::c_void, &mut len, std::ptr::null_mut(), 0) } != 0 {
+        return None;
+    }
+    let block = procargs2_env(&buf[..len]);
+    // an empty block: left out, not a process without an environment
+    if block.first().is_none_or(|&b| b == 0) {
+        return None;
+    }
+    Some(crate::listening::pick_env(block, names))
 }
 
 /// The arguments of a KERN_PROCARGS2 buffer joined by spaces, at most
@@ -574,6 +623,15 @@ pub fn write_row(out: &mut String, p: &Proc, user: &str, args: &str) {
     } else {
         field(out, &p.sleep);
     }
+    for v in [p.start_ms.filter(|&v| v > 0), p.pgid.map(i64::from).filter(|&v| v > 0), p.tpgid.map(i64::from).filter(|&v| v > 0)] {
+        out.push('\t');
+        match v {
+            Some(v) => {
+                let _ = write!(out, "{v}");
+            }
+            None => out.push('-'),
+        }
+    }
     out.push('\n');
 }
 
@@ -727,6 +785,12 @@ pub struct Scanner {
     root: String,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     dtks: Vec<u64>,
+    /// Linux: boot time, Unix ms (`btime`), and clock ticks per second,
+    /// for start times
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    boot_ms: Option<i64>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    hz: u64,
     #[cfg(unix)]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     proc_fd: Option<OwnedFd>,
@@ -758,6 +822,9 @@ pub struct Scanner {
     /// pid -> power assertion codes, read at each scan (macOS)
     #[cfg(target_os = "macos")]
     asserts: HashMap<i32, String, sys::FastBuildHasher>,
+    /// the process table, for start times at each scan (macOS)
+    #[cfg(target_os = "macos")]
+    table: crate::rusage::ProcTable,
     // network (macOS nettop), on demand
     net_until_ns: u64,
     net_last_ns: u64,
@@ -794,6 +861,8 @@ impl Scanner {
             energy_est: sys::IS_LINUX,
             root: root.to_string(),
             dtks: Vec::new(),
+            boot_ms: None,
+            hz: 100,
             #[cfg(unix)]
             proc_fd: None,
             page: 4096,
@@ -815,6 +884,8 @@ impl Scanner {
             gpu_now: HashMap::default(),
             #[cfg(target_os = "macos")]
             asserts: HashMap::default(),
+            #[cfg(target_os = "macos")]
+            table: Default::default(),
             net_until_ns: 0,
             net_last_ns: 0,
             net_prev: HashMap::default(),
@@ -835,6 +906,13 @@ impl Scanner {
             if ps > 0 {
                 s.page = ps as u64;
             }
+            // SAFETY: as above.
+            let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+            if hz > 0 {
+                s.hz = hz as u64;
+            }
+            s.boot_ms =
+                std::fs::read_to_string(format!("{root}/stat")).ok().and_then(|t| crate::collect::parse::parse_btime(&t)).map(|b| b.saturating_mul(1000));
             // room for a stat fd per process: raise the soft limit toward
             // the hard one, and leave 512 for clients and collectors
             let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
@@ -1024,6 +1102,9 @@ impl Scanner {
             let state = if st.state.is_ascii_graphic() { st.state as char } else { '\0' };
             let mut p = Proc { pid, ppid: st.ppid, state, threads: st.threads, mem: Some(st.rss_pages * self.page), ..Default::default() };
             p.set_name(st.comm);
+            p.pgid = Some(st.pgrp);
+            p.tpgid = Some(st.tpgid);
+            p.start_ms = self.boot_ms.map(|b| b.saturating_add((st.start.saturating_mul(1000) / self.hz.max(1)).min(i64::MAX as u64) as i64));
             p.time_s = Some(st.ticks as f64 / 100.0);
             let same = old.as_ref().is_some_and(|o| o.start == st.start);
             let o = old.unwrap_or_default();
@@ -1127,6 +1208,14 @@ impl Scanner {
     #[cfg(target_os = "macos")]
     fn scan_mac(&mut self, dt: f64) {
         self.scan_mac_rusage(dt);
+        // start times of this scan's processes (one sysctl for all): the
+        // answer checks each row's against the pid's now
+        if self.table.load() {
+            let starts: HashMap<i32, u64, sys::FastBuildHasher> = self.table.procs.iter().map(|e| (e.pid, e.start_us)).collect();
+            for p in &mut self.list {
+                p.start_ms = starts.get(&p.pid).filter(|&&us| us > 0).map(|&us| (us / 1000) as i64);
+            }
+        }
         // GPU time of every Metal client, and power assertions: one
         // IORegistry walk and one powerd call per scan
         std::mem::swap(&mut self.gpu_prev, &mut self.gpu_now);
@@ -1181,6 +1270,8 @@ impl Scanner {
             self.push_mac_proc(dt, w.pid as i32, w.start, w.cpu_ns, w.mem, w.rd, w.wr, None);
             if let Some(p) = self.list.last_mut() {
                 p.ppid = w.ppid as i32;
+                // FILETIME: 100 ns ticks since 1601
+                p.start_ms = (w.start > 0).then(|| (w.start / 10_000) as i64 - 11_644_473_600_000);
                 p.state = w.state;
                 p.threads = w.threads;
                 p.set_name(w.name.strip_suffix(".exe").unwrap_or(&w.name).as_bytes());
@@ -1290,6 +1381,22 @@ impl Scanner {
         for i in top {
             let pid = self.list[i].pid;
             let (start, hit) = self.meta_hit(i, o.args);
+            // group and foreground group of any user's process (they
+            // change, so read for each answer), when it is still the
+            // process the scan saw; a pid reused since: the row is stale
+            #[cfg(target_os = "macos")]
+            if let Some(k) = kinfo(pid)
+                && k.pid == pid
+            {
+                let p = &mut self.list[i];
+                if p.start_ms.is_some_and(|s| s != k.start_ms) {
+                    continue;
+                }
+                if p.start_ms.is_some() {
+                    p.pgid = Some(k.pgid);
+                    p.tpgid = Some(k.tpgid);
+                }
+            }
             if hit {
                 let m = &self.meta[&pid];
                 #[cfg(target_os = "macos")]
@@ -1656,19 +1763,40 @@ const KINFO_SIZE: usize = 648;
 #[cfg(target_os = "macos")]
 const P_TRANSLATED: i32 = 0x0002_0000;
 
-/// (p_flag, p_pid) of any user's process, from sysctl kern.proc.pid.
+/// What sysctl kern.proc.pid says of a process (macOS, any user's).
 #[cfg(target_os = "macos")]
-pub fn kinfo_flag(pid: i32) -> Option<(i32, i32)> {
+pub struct Kinfo {
+    pub flag: i32,
+    pub pid: i32,
+    /// p_starttime, Unix ms
+    pub start_ms: i64,
+    pub pgid: i32,
+    /// the controlling terminal's foreground group (0: no terminal)
+    pub tpgid: i32,
+}
+
+/// kinfo_proc of any user's process: p_starttime (timeval) at 0, p_flag at
+/// 32, p_pid at 40, kp_eproc.e_pgid at 564 and e_tpgid at 576 (arm64 and
+/// x86_64 alike).
+#[cfg(target_os = "macos")]
+pub fn kinfo(pid: i32) -> Option<Kinfo> {
     let mut buf = [0u8; KINFO_SIZE];
     let mut len = buf.len();
     let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
     // SAFETY: buf holds len bytes; mib has 4 entries.
     let rc = unsafe { libc::sysctl(mib.as_mut_ptr(), 4, buf.as_mut_ptr() as *mut libc::c_void, &mut len, std::ptr::null_mut(), 0) };
-    if rc != 0 || len < 44 {
+    if rc != 0 || len < KINFO_SIZE {
         return None;
     }
     let rd = |o: usize| i32::from_ne_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
-    Some((rd(32), rd(40)))
+    let sec = i64::from_ne_bytes(buf[0..8].try_into().unwrap_or_default());
+    Some(Kinfo { flag: rd(32), pid: rd(40), start_ms: sec.saturating_mul(1000).saturating_add(i64::from(rd(8)) / 1000), pgid: rd(564), tpgid: rd(576) })
+}
+
+/// (p_flag, p_pid) of any user's process, from sysctl kern.proc.pid.
+#[cfg(target_os = "macos")]
+pub fn kinfo_flag(pid: i32) -> Option<(i32, i32)> {
+    kinfo(pid).map(|k| (k.flag, k.pid))
 }
 
 #[cfg(target_os = "macos")]
@@ -1862,6 +1990,7 @@ mod tests {
         assert_eq!(st.comm, b"tmux: server (x) ");
         assert_eq!(st.state, b'S');
         assert_eq!(st.ppid, 1);
+        assert_eq!((st.pgrp, st.tpgid), (4242, -1));
         assert_eq!(st.ticks, 165);
         assert_eq!(st.threads, 3);
         assert_eq!(st.start, 99887766);
@@ -1994,6 +2123,52 @@ mod tests {
         if rows.len() > 1 {
             assert!(rows[0].mem.unwrap() >= rows[1].mem.unwrap());
         }
+    }
+
+    /// The start time, process group and foreground group columns, read
+    /// back as bedside-proto's parser reads them: this process started
+    /// before now and after the machine booted, and is in a group.
+    #[test]
+    fn own_process_start_and_groups() {
+        let mut s = Scanner::new();
+        s.scan(sys::mono_ns(), None);
+        let mut b = String::new();
+        s.write(&mut b, Opts { key: Key::Mem, n: 500, args: false });
+        let p = bedside_proto::procs::parse(b.as_bytes()).unwrap();
+        let me = p.processes.iter().find(|r| r.pid == std::process::id()).expect("own process");
+        let start = me.start.expect("start time");
+        let now = std::time::SystemTime::now();
+        assert!(start <= now && start > now - std::time::Duration::from_secs(86400 * 365), "{start:?}");
+        #[cfg(unix)]
+        {
+            // SAFETY: getpgrp cannot fail.
+            assert_eq!(me.pgid, Some(unsafe { libc::getpgrp() } as u32));
+        }
+        #[cfg(windows)]
+        assert_eq!((me.pgid, me.tpgid), (None, None));
+    }
+
+    /// Linux, on a made-up /proc: start = btime + starttime ticks; the
+    /// groups from stat, no foreground group without a terminal.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_start_time_and_groups_from_a_fake_proc() {
+        let root = std::env::temp_dir().join(format!("bedside-fakeproc-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        fake_proc(&root, 100, 1000, 250, 0);
+        fake_write(&root, "stat", "cpu 1 2 3\nbtime 1700000000\n");
+        let mut s = Scanner::new_at(root.to_str().unwrap());
+        s.scan(1_000_000_000, None);
+        let mut b = String::new();
+        s.write(&mut b, Opts { key: Key::Cpu, n: 5, args: false });
+        let p = bedside_proto::procs::parse(b.as_bytes()).unwrap();
+        let r = &p.processes[0];
+        // SAFETY: sysconf has no memory arguments.
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as u64;
+        assert_eq!(r.start, Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_000_000 + 250_000 / hz)));
+        assert_eq!((r.pgid, r.tpgid), (Some(1), None));
+        drop(s);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(target_os = "linux")]

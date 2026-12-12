@@ -115,7 +115,7 @@ agent_details = "local"       # agent repos, paths and titles: "local", "all" or
 | `auth` | unset | `"required"`: TCP clients must hold a token. `"off"`: no tokens. Unset: required when the tokens file exists; without one, a listener reachable from the network stops the daemon with a config error and a loopback-only one runs with a warning. Anything else is an error |
 | `tokens` | `~/.config/bedside/tokens` | The daemon's tokens file (`bedside token`) |
 | `encrypt` | `"off"` | Encrypted TCP connections, keyed by the tokens (builds with the `encrypt` feature; docs/SECURITY.md, "Encryption"). `"on"`: clients that ask for it are encrypted, others are served as before. `"required"`: only encrypted clients. Needs `auth = "required"`. `"on"` in a build without the feature is a warning and stays off; `"required"` there stops the daemon |
-| `proc_args` | `"local"` | Who gets process command lines: local clients only, every client, or none (TCP clients then get program names) |
+| `proc_args` | `"local"` | Who gets process command lines: local clients only, every client, or none (TCP clients then get program names). The environment variables a listening-sockets request names follow it too, but never go to TCP clients, even with `"all"` |
 | `agent_details` | `"local"` | Who gets coding-agent session ids, repositories, paths and titles |
 
 ## `[hosts]`
