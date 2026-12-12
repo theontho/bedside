@@ -705,7 +705,9 @@ mod tests {
         let cpu = || t0.elapsed();
         let mut longest = std::time::Duration::ZERO;
         let mut turns = 0;
-        while t0.elapsed().as_millis() < 500 {
+        // at least 500 ms and 20 turns: a busy machine may give the loop
+        // fewer turns in 500 ms (bounded by the writer's 3 s)
+        while (t0.elapsed().as_millis() < 500 || turns < 20) && t0.elapsed().as_secs() < 3 {
             let t = cpu();
             d.read_client(0);
             longest = longest.max(cpu().saturating_sub(t));
