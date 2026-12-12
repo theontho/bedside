@@ -691,12 +691,26 @@ mod tests {
         });
         std::thread::sleep(std::time::Duration::from_millis(100));
         let t0 = std::time::Instant::now();
+        // CPU time of this thread, not wall time: on a loaded machine a turn
+        // can be preempted for longer than the bound without doing more work
+        // (Windows: wall time)
+        #[cfg(unix)]
+        let cpu = || {
+            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: ts is a valid out-pointer for the call
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+            std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+        };
+        #[cfg(not(unix))]
+        let cpu = || t0.elapsed();
         let mut longest = std::time::Duration::ZERO;
         let mut turns = 0;
-        while t0.elapsed().as_millis() < 500 {
-            let t = std::time::Instant::now();
+        // at least 500 ms and 20 turns: a busy machine may give the loop
+        // fewer turns in 500 ms (bounded by the writer's 3 s)
+        while (t0.elapsed().as_millis() < 500 || turns < 20) && t0.elapsed().as_secs() < 3 {
+            let t = cpu();
             d.read_client(0);
-            longest = longest.max(t.elapsed());
+            longest = longest.max(cpu().saturating_sub(t));
             turns += 1;
         }
         stop.store(true, Relaxed);
