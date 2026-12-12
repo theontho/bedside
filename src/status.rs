@@ -1,5 +1,5 @@
 //! `bedside status`, `bedside fsck` and development commands
-//! (chunk-stats, bench-sample, bench-jobs, fuzz-chunks).
+//! (chunk-stats, bench-sample, fuzz-chunks; bench-jobs is `jobs::bench`).
 use crate::Args;
 use crate::budget;
 use crate::codec::{self, MISSING};
@@ -239,40 +239,6 @@ pub fn bench_sample(args: &Args) -> io::Result<()> {
         }
     }
     o.push('\n');
-    print(&o)
-}
-
-/// Development: CPU per job-tracker tick (uses --data for job files).
-pub fn bench_jobs(cfg: &Config, args: &Args) -> io::Result<()> {
-    let n = arg_num(args, "-n", 20).max(1);
-    let mut reg = Registry::new();
-    let mut col = Collector::new(&mut reg)?;
-    let mut s = Sample::new();
-    let mut tr = crate::jobs::Tracker::new(cfg)?;
-    let mut t = sys::now();
-    t -= t.rem_euclid(2);
-    for _ in 0..2 {
-        s.reset(reg.count(), sys::now());
-        col.sample(&mut reg, &mut s);
-        tr.tick(t, &mut col);
-        t += 2;
-        std::thread::sleep(std::time::Duration::from_millis(1000));
-    }
-    tr.reset_profile();
-    for _ in 0..n {
-        std::thread::sleep(std::time::Duration::from_millis(2000));
-        s.reset(reg.count(), sys::now());
-        col.sample(&mut reg, &mut s);
-        tr.tick(t, &mut col);
-        t += 2;
-    }
-    let mut o = String::new();
-    let mut total = 0;
-    for (name, ns) in tr.profile() {
-        let _ = writeln!(o, "{name}: {} us/tick", ns / n / 1000);
-        total += ns;
-    }
-    let _ = writeln!(o, "total: {} us/tick ({} jobs)", total / n / 1000, tr.job_count());
     print(&o)
 }
 
