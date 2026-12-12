@@ -199,8 +199,8 @@ impl FHost {
 
     fn start_connect(&mut self) {
         self.state = HostState::Connecting;
-        let path = self.addr.strip_prefix("unix:").unwrap_or(&self.addr);
-        if sys::is_socket_path(path) {
+        let path = self.addr.strip_prefix("unix:");
+        if path.is_some() || sys::is_socket_path(&self.addr) {
             match proto::connect(&self.addr) {
                 Ok(s) => self.established(s),
                 Err(_) => self.failed(),

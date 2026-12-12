@@ -11,7 +11,7 @@ pub struct Host {
     pub name: String,
     pub addr: String,
     /// the client token to authenticate with: "file:PATH" or "env:VAR"
-    /// ("" = none); see crate::auth::load_key
+    /// ("" = none); see bedside_client::auth::load_key
     pub token: String,
 }
 
@@ -189,7 +189,7 @@ pub fn default_socket(data_dir: &std::path::Path) -> String {
     #[cfg(windows)]
     let _ = data_dir;
     #[cfg(windows)]
-    return crate::win::pipe::default_name();
+    return bedside_client::transport::default_name();
     #[cfg(unix)]
     match sys::getenv("XDG_RUNTIME_DIR") {
         Some(x) => format!("{x}/{APP}.sock"),

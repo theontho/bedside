@@ -1,0 +1,19 @@
+[package]
+name = "bedside-proto"
+description = "The bedside system monitor's wire protocol: frames, request and answer codecs, history query results, info and capability keys, token handshake messages"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/bedside-proto"
+readme = "README.md"
+keywords = ["bedside", "protocol", "metrics", "system-monitor", "time-series"]
+categories = ["encoding", "network-programming"]
+include = ["/src/**/*.rs", "/README.md", "/LICENSE", "/Cargo.toml"]
+
+# no dependencies: plain std
+
+[lints]
+workspace = true

@@ -1,0 +1,37 @@
+# bedside-proto
+
+The wire protocol of [bedside](https://github.com/theontho/bedside), a
+system monitor with history for Linux, macOS and Windows: frames, the
+request and answer codecs, history query results, the limits a query must
+keep, the info keys, and the token handshake's messages.
+
+It does no I/O and has no dependencies. To talk to a daemon, use
+[bedside-client](https://crates.io/crates/bedside-client), which is built
+on it; use this crate directly to write a client of your own (another
+event loop, another transport) or to serve the protocol.
+
+```rust
+use bedside_proto::{self as proto, req, resp};
+
+let mut out = Vec::new();
+proto::simple(&mut out, req::INFO); // the daemon answers `I`
+proto::encode_query(&mut out, 1_800_000_000, 1_800_003_600, 60, &["cpu", "mem.used"]);
+// ... send `out`, read frames back; for an answer of type `C` or `R`:
+// let history = proto::decode_any(ty, &payload)?;
+```
+
+The protocol is described in
+[docs/PROTOCOL.md](https://github.com/theontho/bedside/blob/main/docs/PROTOCOL.md):
+framing, every request and answer, the info keys, and the series with
+their units and scales. The protocol version is `bedside_proto::VERSION`
+(the `proto` info key).
+
+## Versions
+
+bedside-proto is released with bedside, with the same version number. Its
+API may change between minor versions until 1.0; the protocol itself
+changes only with a new `VERSION`.
+
+## License
+
+MIT

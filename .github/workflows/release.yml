@@ -1,7 +1,8 @@
 name: release
 
 # Builds bedside for macOS, Linux and Windows and publishes a GitHub release
-# when a v* tag is pushed. Windows archives are .zip files holding bedside.exe;
+# when a v* tag is pushed, and publishes the workspace's crates to crates.io
+# (bedside-proto, bedside-client, then bedside). Windows archives are .zip files holding bedside.exe;
 # the others are .tar.gz. Run it by hand (workflow_dispatch) to build and package
 # without publishing.
 #
@@ -221,3 +222,49 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         # a release made with this token starts no workflow by itself
         run: gh workflow run pages.yml --ref main
+
+  crates-io:
+    # The three crates share one version and pin each other with "=VERSION",
+    # so they go in dependency order: bedside-proto, bedside-client, then
+    # bedside (`cargo install bedside`). A crate whose version is on
+    # crates.io already is skipped, so a rerun after a partial publish
+    # finishes it; each one must be in the index before the next is packaged
+    # against it. ci.yml's `package` job packages all three on every pull
+    # request, so this does not fail halfway on a packaging error.
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.96.1
+      - name: Publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::warning::no CARGO_REGISTRY_TOKEN secret: nothing published to crates.io"
+            exit 0
+          fi
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          # the sparse index: one JSON line per published version
+          published() {
+            local c=$1
+            curl -fsSL -A "bedside-release (github.com/theontho/bedside)" "https://index.crates.io/${c:0:2}/${c:2:2}/$c" 2>/dev/null \
+              | grep -q "\"vers\":\"$version\""
+          }
+          for c in bedside-proto bedside-client bedside; do
+            if published "$c"; then
+              echo "$c $version is on crates.io already"
+              continue
+            fi
+            cargo publish --locked -p "$c"
+            for _ in $(seq 60); do
+              published "$c" && break
+              sleep 10
+            done
+            published "$c" || { echo "::error::$c $version is not in the crates.io index after 10 minutes"; exit 1; }
+          done

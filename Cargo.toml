@@ -1,16 +1,53 @@
-[package]
-name = "bedside"
+# The workspace: the `bedside` program at the root, and the two library
+# crates it publishes alongside under crates/ (docs/FEATURES.md, "Crates"):
+# bedside-proto (the wire protocol) and bedside-client (a client of the
+# daemon). All three share one version and are published together.
+[workspace]
+members = [".", "crates/bedside-proto", "crates/bedside-client"]
+resolver = "3"
+
+[workspace.package]
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-description = "A top-style system monitor with history for Linux, macOS and Windows: a daemon with a columnar time-series store, a TUI, a fleet view and a read-only API"
 repository = "https://github.com/theontho/bedside"
+homepage = "https://theontho.github.io/bedside/"
+
+# the crates of this workspace pin each other exactly (`=`), as they are
+# released in lockstep; keep these versions equal to the one above
+[workspace.dependencies]
+bedside-proto = { path = "crates/bedside-proto", version = "=0.2.0" }
+bedside-client = { path = "crates/bedside-client", version = "=0.2.0", default-features = false }
+hmac = { version = "0.13", default-features = false }
+# syscalls the std library does not wrap: poll, flock, pread on /proc, termios,
+# ioctl(TIOCGWINSZ), dlopen/dlsym (NVML, IOReport), madvise, sysctl, getifaddrs, Mach
+libc = "0.2"
+sha2 = { version = "0.11", default-features = false }
+
+# Lints that clippy 1.96 reports on code that predates CI running clippy at
+# the root. manual_clamp and neg_cmp_op_on_partial_ord would change NaN
+# handling if "fixed" (clamp passes NaN through; .max().min() does not).
+[workspace.lints.clippy]
+manual_clamp = "allow"
+neg_cmp_op_on_partial_ord = "allow"
+nonminimal_bool = "allow"
+collapsible_if = "allow"
+
+[package]
+name = "bedside"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "A top-style system monitor with history for Linux, macOS and Windows: a daemon with a columnar time-series store, a TUI, a fleet view and a read-only API"
+repository.workspace = true
+homepage.workspace = true
 readme = "README.md"
 keywords = ["system-monitor", "tui", "metrics", "daemon", "time-series"]
 categories = ["command-line-utilities", "os"]
 # only the Rust program
-include = ["/src/**/*.rs", "/tests/**/*.rs", "/contrib/*", "/docs/*.md", "/README.md", "/INSTALL.md", "/LICENSE", "/Cargo.toml", "/Cargo.lock"]
+include = ["/src/**/*.rs", "/src/**/*.toml", "/tests/**/*.rs", "/contrib/*", "/docs/*.md", "/README.md", "/INSTALL.md", "/LICENSE", "/Cargo.toml", "/Cargo.lock"]
 
 [[bin]]
 name = "bedside"
@@ -38,18 +75,18 @@ jobs = []
 tui = []
 # the TCP API with token (HMAC) authentication, remote hosts (`--host`,
 # `[hosts]`) and the TUI's fleet view; the local socket or pipe is always on
-net = ["dep:hmac", "dep:sha2"]
+net = ["bedside-client/remote"]
 # the on-disk store: chunks, WAL, rollups, budgets, the query cache, and
 # reading the files without a daemon. Without it the daemon keeps a short
 # history in memory (src/live.rs)
 storage = []
 
 [dependencies]
-hmac = { version = "0.13", default-features = false, optional = true }
-# syscalls the std library does not wrap: poll, flock, pread on /proc, termios,
-# ioctl(TIOCGWINSZ), dlopen/dlsym (NVML, IOReport), madvise, sysctl, getifaddrs, Mach
-libc = "0.2"
-sha2 = { version = "0.11", default-features = false, optional = true }
+bedside-proto.workspace = true
+# without `net`, only the local socket or pipe (its `remote` feature is TCP
+# and token authentication)
+bedside-client.workspace = true
+libc.workspace = true
 
 [profile.release]
 opt-level = 3
@@ -64,11 +101,5 @@ overflow-checks = true
 [profile.dev]
 opt-level = 1
 
-# Lints that clippy 1.96 reports on code that predates CI running clippy at
-# the root. manual_clamp and neg_cmp_op_on_partial_ord would change NaN
-# handling if "fixed" (clamp passes NaN through; .max().min() does not).
-[lints.clippy]
-manual_clamp = "allow"
-neg_cmp_op_on_partial_ord = "allow"
-nonminimal_bool = "allow"
-collapsible_if = "allow"
+[lints]
+workspace = true

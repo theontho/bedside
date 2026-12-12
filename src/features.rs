@@ -31,7 +31,7 @@ pub fn not_built(what: &str, name: &str) -> String {
 }
 
 /// A connection to a TCP address without the `net` feature.
-pub const NO_NET: &str = "this bedside was built without the net feature (no TCP connections or remote hosts)";
+pub use bedside_client::NO_NET;
 
 /// Switch off what `cfg` turns on that this build leaves out, each with a
 /// warning in `cfg.warnings` (a config shared between builds is not an
@@ -54,7 +54,7 @@ pub fn fit_config(cfg: &mut Config) {
         }
         // a host at a socket path still works
         let before = cfg.hosts.len();
-        cfg.hosts.retain(|h| crate::sys::is_socket_path(h.addr.strip_prefix("unix:").unwrap_or(&h.addr)));
+        cfg.hosts.retain(|h| h.addr.starts_with("unix:") || crate::sys::is_socket_path(&h.addr));
         if cfg.hosts.len() != before {
             cfg.warnings.push(format!("[hosts]: built without the net feature; {} TCP host(s) left out", before - cfg.hosts.len()));
         }

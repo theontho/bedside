@@ -51,7 +51,7 @@ pub fn pipe_name(addr: &str) -> String {
 
 /// The default local address: one pipe per Windows user.
 pub fn default_name() -> String {
-    let who = super::procs::my_sid().unwrap_or_else(|| std::env::var("USERNAME").unwrap_or_default());
+    let who = super::my_sid().unwrap_or_else(|| std::env::var("USERNAME").unwrap_or_default());
     format!("{PREFIX}bedside-{who}")
 }
 
@@ -169,6 +169,9 @@ fn bridge(pipe: Handle, sock: TcpStream) -> io::Result<()> {
 pub struct LocalStream(TcpStream);
 
 impl LocalStream {
+    /// Connect to the daemon's pipe for `addr` ([`pipe_name`]), after
+    /// checking that it belongs to this user (or to Administrators or
+    /// SYSTEM).
     pub fn connect(addr: impl AsRef<Path>) -> io::Result<LocalStream> {
         let name = pipe_name(&addr.as_ref().to_string_lossy());
         let w = super::wide(&name);
@@ -213,22 +216,27 @@ impl LocalStream {
         Ok((LocalStream(a), LocalStream(b)))
     }
 
+    /// Switch non-blocking mode on or off.
     pub fn set_nonblocking(&self, nb: bool) -> io::Result<()> {
         self.0.set_nonblocking(nb)
     }
 
+    /// A timeout for reads (None: none).
     pub fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> {
         self.0.set_read_timeout(d)
     }
 
+    /// A timeout for writes (None: none).
     pub fn set_write_timeout(&self, d: Option<Duration>) -> io::Result<()> {
         self.0.set_write_timeout(d)
     }
 
+    /// Shut down reading, writing or both.
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         self.0.shutdown(how)
     }
 
+    /// A second handle on the same connection.
     pub fn try_clone(&self) -> io::Result<LocalStream> {
         self.0.try_clone().map(LocalStream)
     }
@@ -281,10 +289,11 @@ fn check_owner(h: &Handle, name: &str) -> io::Result<()> {
     if r != 0 {
         return Err(os_err(r));
     }
-    let who = super::procs::sid_string(owner);
+    // SAFETY: GetSecurityInfo succeeded, so owner points to the SID in sd.
+    let who = unsafe { super::sid_string(owner) };
     // SAFETY: allocated by GetSecurityInfo; owner points into it.
     unsafe { LocalFree(sd) };
-    let me = super::procs::my_sid();
+    let me = super::my_sid();
     match who {
         Some(s) if me.as_deref() == Some(s.as_str()) || s == "S-1-5-32-544" || s == "S-1-5-18" => Ok(()),
         other => Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{name} belongs to another user ({})", other.unwrap_or_default()))),
@@ -306,7 +315,7 @@ impl Drop for Sd {
 
 impl Sd {
     fn owner_only() -> io::Result<Sd> {
-        let sid = super::procs::my_sid().ok_or_else(|| io::Error::other("cannot read this user's SID"))?;
+        let sid = super::my_sid().ok_or_else(|| io::Error::other("cannot read this user's SID"))?;
         let sddl = super::wide(format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})"));
         let mut sd = null_mut();
         // SAFETY: sddl is NUL-terminated; sd receives a LocalAlloc'd block.
@@ -344,6 +353,8 @@ pub struct LocalListener {
 }
 
 impl LocalListener {
+    /// Create the pipe for `addr` ([`pipe_name`]), open to this user and
+    /// SYSTEM only; fails when another program holds the name.
     pub fn bind(addr: impl AsRef<Path>) -> io::Result<LocalListener> {
         let name = pipe_name(&addr.as_ref().to_string_lossy());
         let sd = Sd::owner_only()?;
@@ -366,6 +377,7 @@ impl LocalListener {
         q.try_recv().map(|s| (s, ())).map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))
     }
 
+    /// Switch non-blocking `accept` on or off.
     pub fn set_nonblocking(&self, nb: bool) -> io::Result<()> {
         self.notify.set_nonblocking(nb)
     }

@@ -435,7 +435,7 @@ fn main() {
     // a script written for Unix) names one, shown as the pipe it opens
     #[cfg(windows)]
     if sys::is_socket_path(&cfg.socket) {
-        cfg.socket = win::pipe::pipe_name(&cfg.socket);
+        cfg.socket = bedside_client::transport::pipe_name(&cfg.socket);
     }
     if let Some(s) = args.opt("--interval") {
         // the parser checked it is 1..3600, as in config.toml (0 would

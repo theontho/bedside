@@ -952,7 +952,12 @@ Measured on the machines it was developed on (details in
   the on-disk format and the daemon's wire protocol, which every
   implementation follows.
 - [docs/FEATURES.md](docs/FEATURES.md): the Cargo features and what a build
-  without each one does.
+  without each one does, and the workspace's crates.
+- [bedside-client](crates/bedside-client/README.md) and
+  [bedside-proto](crates/bedside-proto/README.md): the library crates for
+  programs that read a daemon (connect, authenticate, live samples,
+  history); `cargo run --example remote_viewer -p bedside-client -- HOST`
+  prints a host's CPU, memory and power once a second.
 - [docs/DEV-NOTES.md](docs/DEV-NOTES.md): build times, code size, tests,
   footprint, storage size, dependencies and bugs.
 - [docs/COMPARISON.md](docs/COMPARISON.md): Rust and Zig compared, from when
