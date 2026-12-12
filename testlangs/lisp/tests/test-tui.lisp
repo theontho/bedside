@@ -37,7 +37,7 @@
       (sys-close wfd))))
 
 (deftest term-screen-diff-only-writes-changes ()
-  (let ((s (make-term-screen)) (fd (sys-open-flags "/dev/null" sb-posix:o-wronly 0)))
+  (let ((s (make-term-screen)) (fd (sys-open-flags #+win32 "NUL" #-win32 "/dev/null" sb-posix:o-wronly 0)))
     (unwind-protect
          (progn
            (term-screen-resize s 10 2)

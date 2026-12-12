@@ -24,7 +24,7 @@ use crate::sys;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Write as _};
-use std::os::unix::fs::FileExt;
+use crate::sys::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 

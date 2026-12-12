@@ -9,13 +9,11 @@ use crate::plug::Plug;
 use crate::procs;
 use crate::proto::{self, req, resp};
 use crate::series::{Registry, Sample};
-use crate::{elog, sys};
+use crate::sys::{self, AsRawFd, LocalListener, POLLERR, POLLHUP, POLLIN, POLLOUT, PollFd, RawFd};
+use crate::elog;
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener};
-use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::UnixListener;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -39,14 +37,24 @@ const LISTEN_RETRY_NS: u64 = 30_000_000_000;
 /// once, so a TUI falls back to sampling locally instead of waiting on a
 /// connection the daemon will not answer, and few dead connections pile
 /// up for the daemon to wade through when it resumes.
-const LISTEN_BACKLOG: libc::c_int = 16;
+const LISTEN_BACKLOG: i32 = 16;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::Release);
 }
 
+#[cfg(windows)]
+pub fn install_signals() {
+    crate::win::console::on_ctrl_event(|| {
+        STOP.store(true, Ordering::Release);
+        std::thread::sleep(std::time::Duration::from_secs(5));
+    });
+}
+
+#[cfg(unix)]
 pub fn install_signals() {
     // SAFETY: the handler only stores to an atomic (async-signal-safe).
     unsafe {
@@ -63,7 +71,25 @@ pub fn stopping() -> bool {
 /// Exclusive lock on <data>/lock (held for the life of the returned file).
 pub fn lock_data_dir(cfg: &Config) -> io::Result<File> {
     sys::mkdirp(&cfg.data_dir)?;
-    let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(cfg.data_dir.join("lock"))?;
+    let mut o = OpenOptions::new();
+    sys::private(o.read(true).write(true).create(true).truncate(false));
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut o, 0);
+    #[cfg(windows)]
+    let f = {
+        let mut tries = 0;
+        loop {
+            match o.open(cfg.data_dir.join("lock")) {
+                Err(e) if e.raw_os_error() == Some(32) && tries < 20 => tries += 1,
+                Err(e) if e.raw_os_error() == Some(32) => return Err(io::Error::new(ErrorKind::AddrInUse, "AlreadyRunning")),
+                r => break r?,
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    #[cfg(unix)]
+    let f = o.open(cfg.data_dir.join("lock"))?;
+    #[cfg(unix)]
     // SAFETY: valid fd owned by f.
     if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err(io::Error::new(ErrorKind::AddrInUse, "AlreadyRunning"));
@@ -72,7 +98,7 @@ pub fn lock_data_dir(cfg: &Config) -> io::Result<File> {
 }
 
 enum Listener {
-    Unix(UnixListener),
+    Unix(LocalListener),
     Tcp(TcpListener),
 }
 
@@ -239,18 +265,24 @@ fn sweep_idle(clients: &mut [Client], now: u64) {
     }
 }
 
-fn listen_unix(path: &str) -> io::Result<UnixListener> {
+fn listen_unix(path: &str) -> io::Result<LocalListener> {
     // a stale socket from a crashed daemon: remove it if nobody answers
     if proto::connect(path).is_ok() {
         return Err(io::Error::new(ErrorKind::AddrInUse, "AlreadyRunning"));
     }
-    let _ = std::fs::remove_file(path);
-    if let Some(parent) = std::path::Path::new(path).parent() {
-        sys::mkdirp(parent)?;
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_file(path);
+        if let Some(parent) = std::path::Path::new(path).parent() {
+            sys::mkdirp(parent)?;
+        }
     }
-    let l = UnixListener::bind(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    set_backlog(l.as_raw_fd())?;
+    let l = LocalListener::bind(path)?;
+    #[cfg(unix)]
+    {
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        set_backlog(l.as_raw_fd())?;
+    }
     l.set_nonblocking(true)?;
     Ok(l)
 }
@@ -269,11 +301,16 @@ fn listen_tcp(addr: &str) -> io::Result<TcpListener> {
 /// listen(2) again on a listening socket: Linux and macOS take the new
 /// queue length.
 fn set_backlog(fd: RawFd) -> io::Result<()> {
-    // SAFETY: fd is a valid listening socket owned by the caller.
-    if unsafe { libc::listen(fd, LISTEN_BACKLOG) } != 0 {
-        return Err(io::Error::last_os_error());
+    #[cfg(windows)]
+    return crate::win::net::set_backlog(fd, LISTEN_BACKLOG);
+    #[cfg(unix)]
+    {
+        // SAFETY: fd is a valid listening socket owned by the caller.
+        if unsafe { libc::listen(fd, LISTEN_BACKLOG) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 pub struct Daemon<'a> {
@@ -398,7 +435,7 @@ impl<'a> Daemon<'a> {
         self.last_info_ns = sys::mono_ns();
         let iv = self.cfg.interval as i128 * 1_000_000_000;
         let mut next_ns = sys::now_ns().div_euclid(iv) * iv + iv;
-        let mut pfds: Vec<libc::pollfd> = Vec::new();
+        let mut pfds: Vec<PollFd> = Vec::new();
         while !stopping() {
             let wait_ns = next_ns - sys::now_ns();
             if wait_ns <= 0 {
@@ -414,16 +451,16 @@ impl<'a> Daemon<'a> {
                 continue;
             }
             pfds.clear();
-            pfds.extend(self.listeners.iter().map(|l| libc::pollfd { fd: l.fd(), events: libc::POLLIN, revents: 0 }));
-            pfds.extend(self.clients.iter().map(|c| libc::pollfd {
-                fd: c.stream.as_raw_fd(),
-                // over the output cap: only write until the client catches up
-                events: if c.pending() > MAX_OUT { 0 } else { libc::POLLIN } | if c.pending() > 0 { libc::POLLOUT } else { 0 },
-                revents: 0,
+            pfds.extend(self.listeners.iter().map(|l| sys::pollfd(l.fd(), POLLIN)));
+            pfds.extend(self.clients.iter().map(|c| {
+                sys::pollfd(
+                    c.stream.as_raw_fd(),
+                    // over the output cap: only write until the client catches up
+                    if c.pending() > MAX_OUT { 0 } else { POLLIN } | if c.pending() > 0 { POLLOUT } else { 0 },
+                )
             }));
-            let ms = (wait_ns / 1_000_000 + 1).min(1000) as libc::c_int;
-            // SAFETY: pfds is a valid array of pfds.len() pollfds.
-            let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, ms) };
+            let ms = (wait_ns / 1_000_000 + 1).min(1000) as i32;
+            let n = sys::poll(&mut pfds, ms);
             sweep_idle(&mut self.clients, sys::mono_ns());
             if n <= 0 {
                 self.clients.retain(|c| !c.dead);
@@ -434,22 +471,22 @@ impl<'a> Daemon<'a> {
             let ncl = pfds.len() - nl;
             for i in 0..ncl {
                 let re = pfds[nl + i].revents;
-                if re & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                if re & (POLLIN | POLLHUP | POLLERR) != 0 {
                     self.read_client(i);
                 }
-                if re & libc::POLLOUT != 0 {
+                if re & POLLOUT != 0 {
                     self.clients[i].flush();
                     // requests held back by the output cap
                     self.answer(i);
                 }
                 // the peer is gone while output is held back: nothing to read
-                if re & (libc::POLLHUP | libc::POLLERR) != 0 && self.clients[i].pending() > MAX_OUT {
+                if re & (POLLHUP | POLLERR) != 0 && self.clients[i].pending() > MAX_OUT {
                     self.clients[i].dead = true;
                 }
             }
             self.clients.retain(|c| !c.dead);
             for (i, p) in pfds[..nl].iter().enumerate() {
-                if p.revents & libc::POLLIN != 0 {
+                if p.revents & POLLIN != 0 {
                     self.accept(i);
                 }
             }
@@ -721,6 +758,7 @@ impl Drop for Daemon<'_> {
         if let Some(j) = &mut self.jobs {
             j.shutdown();
         }
+        #[cfg(unix)]
         if !self.socket_path.is_empty() {
             let _ = std::fs::remove_file(&self.socket_path);
         }
@@ -755,12 +793,13 @@ pub fn main(cfg: &Config) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::net::UnixStream;
+    use crate::sys::LocalStream as UnixStream;
 
     /// A stalled daemon (nobody accepting) must refuse new connections
     /// after a short queue, as the Zig daemon does, so a TUI's connect fails
     /// and it samples locally instead of waiting on a dead connection.
     #[test]
+    #[cfg(unix)]
     fn stalled_listener_refuses_after_a_short_queue() {
         let dir = std::env::temp_dir().join(format!("vitals-backlog-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -1069,7 +1108,11 @@ mod tests {
 
     /// Regression: an 8-16 MiB answer the socket could not take at once
     /// dropped the client without an R or E frame.
+    // Windows' loopback sockets (the pipe bridge's) take the whole answer
+    // into the kernel at once, so the back-pressure this checks never
+    // starts there
     #[test]
+    #[cfg(unix)]
     fn an_answer_over_the_8mib_backlog_is_delivered_requests_wait_until_it_drains() {
         let (mut a, b) = pair_stream();
         let mut clients = Vec::new();

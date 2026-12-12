@@ -15,8 +15,12 @@
 ##   ri_energy_nj. Network per process comes from /usr/bin/nettop, run once
 ##   per refresh while a client sorts by network.
 
-import std/[posix, strutils, tables, algorithm, math, parseutils]
+import std/[strutils, tables, algorithm, math, parseutils]
 import sys
+when isWindows:
+  import winapi
+else:
+  import std/posix
 when isMacos:
   import darwin
 
@@ -516,10 +520,12 @@ type
     argsBuf: string
     v6Ok: bool
     readBuf: string
+    when isWindows:
+      winBuf: seq[uint64]
 
-var O_DIRECTORY {.importc, header: "<fcntl.h>".}: cint
-
-proc openat(dirfd: cint, path: cstring, flags: cint): cint {.importc, header: "<fcntl.h>", varargs.}
+when not isWindows:
+  var O_DIRECTORY {.importc, header: "<fcntl.h>".}: cint
+  proc openat(dirfd: cint, path: cstring, flags: cint): cint {.importc, header: "<fcntl.h>", varargs.}
 
 proc newScanner*(root = "/proc"): Scanner =
   result = Scanner(energyEst: isLinux, procFd: -1, page: 4096, tbNum: 1, tbDen: 1, periodNs: periodSmallNs, root: root)
@@ -548,7 +554,8 @@ proc newScanner*(root = "/proc"): Scanner =
 
 proc dropFd(s: Scanner, fd: var cint) =
   if fd < 0: return
-  discard posix.close(fd)
+  when not isWindows:
+    discard posix.close(fd)
   fd = -1
   if s.openFds > 0: dec s.openFds
 
@@ -560,9 +567,10 @@ proc closeFds(s: Scanner, m: var Table[int32, Prev]) =
 proc close*(s: Scanner) =
   s.closeFds(s.prev)
   s.closeFds(s.next)
-  if s.procFd >= 0:
-    discard posix.close(s.procFd)
-    s.procFd = -1
+  when not isWindows:
+    if s.procFd >= 0:
+      discard posix.close(s.procFd)
+      s.procFd = -1
 
 proc reset*(s: Scanner) =
   ## Forget previous readings (a scan after a long pause would average rates
@@ -585,8 +593,11 @@ proc due*(s: Scanner, now, slack: uint64): bool =
 
 proc keys*(s: Scanner): array[5, bool] =
   ## Sort keys this host can answer.
-  result = [true, true, true, true, true]
-  result[keyNet] = isMacos and s.netOk
+  when isWindows:
+    result = [true, true, true, false, false]
+  else:
+    result = [true, true, true, true, true]
+    result[keyNet] = isMacos and s.netOk
 
 proc keysText*(s: Scanner): string =
   for i, on in s.keys():
@@ -603,165 +614,149 @@ proc procPath(pb: var array[48, char], a: openArray[char], b: string): cstring =
   pb[n] = '\0'
   cast[cstring](addr pb[0])
 
-proc readAt(dirfd: cint, path: cstring, cap: int, outp: var string, once: bool): bool =
-  ## Read a file under /proc. `once`: files generated whole on each read
-  ## (see preadOnce); cmdline is read from the process's memory and keeps
-  ## preadAll.
-  if dirfd < 0 or path.len == 0: return false
-  let fd = openat(dirfd, path, O_RDONLY or O_CLOEXEC)
-  if fd < 0: return false
-  defer: discard posix.close(fd)
-  outp.setLen(cap)
-  let n = if once: preadOnce(fd, outp) else: preadAll(fd, outp)
-  if n < 0: return false
-  outp.setLen(n)
-  true
+when isLinux:
+  proc readAt(dirfd: cint, path: cstring, cap: int, outp: var string, once: bool): bool =
+    ## Read a file under /proc. `once`: files generated whole on each read
+    ## (see preadOnce); cmdline is read from the process's memory and keeps
+    ## preadAll.
+    if dirfd < 0 or path.len == 0: return false
+    let fd = openat(dirfd, path, O_RDONLY or O_CLOEXEC)
+    if fd < 0: return false
+    defer: discard posix.close(fd)
+    outp.setLen(cap)
+    let n = if once: preadOnce(fd, outp) else: preadAll(fd, outp)
+    if n < 0: return false
+    outp.setLen(n)
+    true
 
-proc readIo(s: Scanner, old: ptr Prev, name: openArray[char], keep: var cint, buf: var string): int =
-  ## /proc/<pid>/io through the fd kept for the same process (`old`), else a
-  ## fresh open; bytes read into buf, -1 when unreadable. The fd is kept in
-  ## `keep` (within the fd budget) only for a process seen before that used
-  ## CPU: a process's first read does not keep one, so idle processes do not
-  ## each pin an open file and its page-sized kernel buffer. A kept fd that
-  ## fails (the process changed its credentials) is retried by a fresh open,
-  ## as without kept fds.
-  buf.setLen(512)
-  if old != nil and old.ioFd >= 0:
-    let fd = old.ioFd
-    old.ioFd = -1
+  proc readIo(s: Scanner, old: ptr Prev, name: openArray[char], keep: var cint, buf: var string): int =
+    buf.setLen(512)
+    if old != nil and old.ioFd >= 0:
+      let fd = old.ioFd
+      old.ioFd = -1
+      let n = preadOnce(fd, buf)
+      if n >= 0:
+        keep = fd
+        return n
+      discard posix.close(fd)
+      if s.openFds > 0: dec s.openFds
+    var pb: array[48, char]
+    let z = procPath(pb, name, "/io")
+    if z.len == 0: return -1
+    let fd = openat(s.procFd, z, O_RDONLY or O_CLOEXEC)
+    if fd < 0: return -1
     let n = preadOnce(fd, buf)
-    if n >= 0:
-      keep = fd
-      return n
-    discard posix.close(fd)
-    if s.openFds > 0: dec s.openFds
-  var pb: array[48, char]
-  let z = procPath(pb, name, "/io")
-  if z.len == 0: return -1
-  let fd = openat(s.procFd, z, O_RDONLY or O_CLOEXEC)
-  if fd < 0: return -1
-  let n = preadOnce(fd, buf)
-  if n < 0:
-    discard posix.close(fd)
-    return -1
-  if old != nil and s.openFds < s.fdBudget:
-    keep = fd
-    inc s.openFds
-  else:
-    discard posix.close(fd)
-  n
-
-proc scanLinux(s: Scanner, dt: float64, cpuW: float64, hasW: bool) =
-  if s.procFd < 0: return
-  let dir = opendir(cstring(s.root))
-  if dir == nil: return
-  defer: discard closedir(dir)
-  var totalDticks = 0'u64
-  var st: StatFields
-  var ioText = newString(512)
-  while true:
-    let e = readdir(dir)
-    if e == nil: break
-    # the name in place (d_name is NUL-terminated)
-    let dn = cast[ptr UncheckedArray[char]](addr e.d_name[0])
-    var nl = 0
-    while nl < 256 and dn[nl] != '\0': inc nl
-    if nl == 0 or dn[0] notin {'0'..'9'}: continue
-    var pid: int32
-    var v = 0'i64
-    var okp = true
-    for k in 0 ..< nl:
-      let ch = dn[k]
-      if ch notin {'0'..'9'} or v > int64(high(int32)):
-        okp = false
-        break
-      v = v * 10 + (ord(ch) - ord('0'))
-    if not okp or v > int64(high(int32)): continue
-    pid = int32(v)
-    template name(): untyped = dn.toOpenArray(0, nl - 1)
-    # the previous reading; its fds move to the new one or stay for
-    # closeFds (a process that is gone)
-    var oldp: ptr Prev = nil
-    s.prev.withValue(pid, o): oldp = o
-    # the stat fd kept from the last scan (a read fails once its process is
-    # gone, even if the pid was reused), else open it
-    var fd: cint = -1
-    var n = -1
-    s.readBuf.setLen(1024)
-    if oldp != nil and oldp.statFd >= 0:
-      fd = oldp.statFd
-      oldp.statFd = -1
-      n = preadOnce(fd, s.readBuf)
-      if n < 0:
-        discard posix.close(fd)
-        if s.openFds > 0: dec s.openFds
-        fd = -1
     if n < 0:
-      var pb: array[48, char]
-      let z = procPath(pb, name, "/stat")
-      if z.len == 0: continue
-      fd = openat(s.procFd, z, O_RDONLY or O_CLOEXEC)
-      if fd < 0: continue
-      n = preadOnce(fd, s.readBuf)
-      if n < 0 or s.openFds >= s.fdBudget:
-        discard posix.close(fd)
-        fd = -1
-      else: inc s.openFds
-      if n < 0: continue
-    if not parseStat(s.readBuf.toOpenArray(0, n - 1), st):
-      if fd >= 0:
-        discard posix.close(fd)
-        if s.openFds > 0: dec s.openFds
-      continue
-    var p = newProc(pid)
-    p.mem = float64(st.rssPages * s.page)
-    p.setName(st.comm)
-    let old = if oldp != nil: oldp[] else: Prev(statFd: -1, ioFd: -1)
-    let same = oldp != nil and old.start == st.start
-    var np = Prev(start: st.start, cpu: st.ticks, statFd: fd, ioFd: -1)
-    if same and dt > 0:
-      let dtk = if st.ticks > old.cpu: st.ticks - old.cpu else: 0'u64
-      totalDticks += dtk
-      p.cpu = float32(float64(dtk) / 100.0 / dt * 100)
-    # storage I/O: readable for our own processes only; a denied process is
-    # not retried. A process that used no CPU since the last scan (it cannot
-    # have issued I/O) keeps its counters. Its fd is kept like stat's (only
-    # for the same process: a reused pid opens afresh)
-    let idle = same and st.ticks == old.cpu and not old.ioDenied
-    if idle:
-      np.rd = old.rd
-      np.wr = old.wr
-      np.hasIo = old.hasIo
-      np.ioDenied = old.ioDenied
-      np.ioFd = old.ioFd
-      oldp.ioFd = -1
-      if dt > 0 and np.hasIo:
-        p.rd = 0
-        p.wr = 0
-    elif not (same and old.ioDenied):
-      let ni = s.readIo(if same: oldp else: nil, name, np.ioFd, ioText)
-      if ni >= 0:
-        var r, w: uint64
-        if parseIo(ioText.toOpenArray(0, ni - 1), r, w):
-          np.rd = r
-          np.wr = w
-          np.hasIo = true
-          if same and dt > 0 and old.hasIo:
-            p.rd = float64(if r > old.rd: r - old.rd else: 0'u64) / dt
-            p.wr = float64(if w > old.wr: w - old.wr else: 0'u64) / dt
+      discard posix.close(fd)
+      return -1
+    if old != nil and s.openFds < s.fdBudget:
+      keep = fd
+      inc s.openFds
+    else:
+      discard posix.close(fd)
+    n
+
+  proc scanLinux(s: Scanner, dt: float64, cpuW: float64, hasW: bool) =
+    if s.procFd < 0: return
+    let dir = opendir(cstring(s.root))
+    if dir == nil: return
+    defer: discard closedir(dir)
+    var totalDticks = 0'u64
+    var st: StatFields
+    var ioText = newString(512)
+    while true:
+      let e = readdir(dir)
+      if e == nil: break
+      let dn = cast[ptr UncheckedArray[char]](addr e.d_name[0])
+      var nl = 0
+      while nl < 256 and dn[nl] != '\0': inc nl
+      if nl == 0 or dn[0] notin {'0'..'9'}: continue
+      var pid: int32
+      var v = 0'i64
+      var okp = true
+      for k in 0 ..< nl:
+        let ch = dn[k]
+        if ch notin {'0'..'9'} or v > int64(high(int32)):
+          okp = false
+          break
+        v = v * 10 + (ord(ch) - ord('0'))
+      if not okp or v > int64(high(int32)): continue
+      pid = int32(v)
+      template name(): untyped = dn.toOpenArray(0, nl - 1)
+      var oldp: ptr Prev = nil
+      s.prev.withValue(pid, o): oldp = o
+      var fd: cint = -1
+      var n = -1
+      s.readBuf.setLen(1024)
+      if oldp != nil and oldp.statFd >= 0:
+        fd = oldp.statFd
+        oldp.statFd = -1
+        n = preadOnce(fd, s.readBuf)
+        if n < 0:
+          discard posix.close(fd)
+          if s.openFds > 0: dec s.openFds
+          fd = -1
+      if n < 0:
+        var pb: array[48, char]
+        let z = procPath(pb, name, "/stat")
+        if z.len == 0: continue
+        fd = openat(s.procFd, z, O_RDONLY or O_CLOEXEC)
+        if fd < 0: continue
+        n = preadOnce(fd, s.readBuf)
+        if n < 0 or s.openFds >= s.fdBudget:
+          discard posix.close(fd)
+          fd = -1
+        else: inc s.openFds
+        if n < 0: continue
+      if not parseStat(s.readBuf.toOpenArray(0, n - 1), st):
+        if fd >= 0:
+          discard posix.close(fd)
+          if s.openFds > 0: dec s.openFds
+        continue
+      var p = newProc(pid)
+      p.mem = float64(st.rssPages * s.page)
+      p.setName(st.comm)
+      let old = if oldp != nil: oldp[] else: Prev(statFd: -1, ioFd: -1)
+      let same = oldp != nil and old.start == st.start
+      var np = Prev(start: st.start, cpu: st.ticks, statFd: fd, ioFd: -1)
+      if same and dt > 0:
+        let dtk = if st.ticks > old.cpu: st.ticks - old.cpu else: 0'u64
+        totalDticks += dtk
+        p.cpu = float32(float64(dtk) / 100.0 / dt * 100)
+      let idle = same and st.ticks == old.cpu and not old.ioDenied
+      if idle:
+        np.rd = old.rd
+        np.wr = old.wr
+        np.hasIo = old.hasIo
+        np.ioDenied = old.ioDenied
+        np.ioFd = old.ioFd
+        oldp.ioFd = -1
+        if dt > 0 and np.hasIo:
+          p.rd = 0
+          p.wr = 0
+      elif not (same and old.ioDenied):
+        let ni = s.readIo(if same: oldp else: nil, name, np.ioFd, ioText)
+        if ni >= 0:
+          var r, w: uint64
+          if parseIo(ioText.toOpenArray(0, ni - 1), r, w):
+            np.rd = r
+            np.wr = w
+            np.hasIo = true
+            if same and dt > 0 and old.hasIo:
+              p.rd = float64(if r > old.rd: r - old.rd else: 0'u64) / dt
+              p.wr = float64(if w > old.wr: w - old.wr else: 0'u64) / dt
+        else: np.ioDenied = true
       else: np.ioDenied = true
-    else: np.ioDenied = true
-    s.next[pid] = np
-    s.list.add p
-  # energy estimate: package power split by each process's CPU time
-  if hasW and totalDticks > 0 and dt > 0:
-    for p in s.list.mitems:
-      if s.prev.hasKey(p.pid) and s.next.hasKey(p.pid):
-        let old = s.prev[p.pid]
-        let cur = s.next[p.pid]
-        if old.start == cur.start:
-          let share = float64(if cur.cpu > old.cpu: cur.cpu - old.cpu else: 0'u64) / float64(totalDticks)
-          p.watts = float32(share * cpuW)
+      s.next[pid] = np
+      s.list.add p
+    if hasW and totalDticks > 0 and dt > 0:
+      for p in s.list.mitems:
+        if s.prev.hasKey(p.pid) and s.next.hasKey(p.pid):
+          let old = s.prev[p.pid]
+          let cur = s.next[p.pid]
+          if old.start == cur.start:
+            let share = float64(if cur.cpu > old.cpu: cur.cpu - old.cpu else: 0'u64) / float64(totalDticks)
+            p.watts = float32(share * cpuW)
 
 when isMacos:
   proc scanMac(s: Scanner, dt: float64) =
@@ -805,65 +800,110 @@ when isMacos:
       s.next[int32(pid)] = np
       s.list.add p
 
-proc runCapture(argv: openArray[string], ms: uint64, outp: var string): bool =
-  ## Run a program (no shell) and collect its stdout, waiting at most `ms`.
-  var p: array[2, cint]
-  if pipe(p) != 0: return false
-  let pid = fork()
-  if pid < 0:
-    discard posix.close(p[0])
+when isWindows:
+  proc scanWin(s: Scanner, dt: float64) =
+    if s.winBuf.len == 0: s.winBuf.setLen(64 * 1024)
+    var ok = false
+    for _ in 0 ..< 5:
+      var ret: DWORD = 0
+      let st = NtQuerySystemInformation(SysInfoProcess, addr s.winBuf[0], DWORD(s.winBuf.len * 8), addr ret)
+      if st == STATUS_INFO_LENGTH_MISMATCH:
+        let want = max(int(ret), s.winBuf.len * 8) * 5 div 4
+        s.winBuf.setLen((want + 7) div 8)
+        continue
+      ok = st == 0
+      break
+    if not ok: return
+    let base = cast[uint](addr s.winBuf[0])
+    let total = s.winBuf.len * 8
+    let pSz = sizeof(SYSTEM_PROCESS_INFORMATION)
+    var off = 0
+    while off + pSz <= total:
+      let e = cast[ptr SYSTEM_PROCESS_INFORMATION](base + uint(off))
+      let pid = int32(e.UniqueProcessId)
+      if pid > 0:
+        var p = newProc(pid)
+        if e.ImageName.Buffer != nil and e.ImageName.Length > 0:
+          let nm = fromWideLen(e.ImageName.Buffer, int(e.ImageName.Length) div 2)
+          p.setName(nm)
+        p.mem = float64(max(0'i64, e.WorkingSetPrivateSize))
+        let cpuNs = uint64(max(0'i64, e.UserTime) + max(0'i64, e.KernelTime)) * 100'u64
+        let rd = uint64(max(0'i64, e.ReadTransferCount))
+        let wr = uint64(max(0'i64, e.WriteTransferCount))
+        let start = uint64(max(0'i64, e.CreateTime))
+        let np = Prev(start: start, cpu: cpuNs, rd: rd, wr: wr, hasIo: true, statFd: -1, ioFd: -1)
+        if s.prev.hasKey(pid):
+          let old = s.prev[pid]
+          if old.start == np.start and dt > 0:
+            p.cpu = float32(float64(if cpuNs > old.cpu: cpuNs - old.cpu else: 0'u64) / 1e9 / dt * 100.0)
+            p.rd = float64(if rd > old.rd: rd - old.rd else: 0'u64) / dt
+            p.wr = float64(if wr > old.wr: wr - old.wr else: 0'u64) / dt
+        s.next[pid] = np
+        s.list.add p
+      if e.NextEntryOffset == 0: break
+      off += int(e.NextEntryOffset)
+
+when isMacos:
+  proc runCapture(argv: openArray[string], ms: uint64, outp: var string): bool =
+    ## Run a program (no shell) and collect its stdout, waiting at most `ms`.
+    var p: array[2, cint]
+    if pipe(p) != 0: return false
+    let pid = fork()
+    if pid < 0:
+      discard posix.close(p[0])
+      discard posix.close(p[1])
+      return false
+    if pid == 0:
+      discard dup2(p[1], 1)
+      let devnull = posix.open("/dev/null", O_RDWR)
+      if devnull >= 0:
+        discard dup2(devnull, 0)
+        discard dup2(devnull, 2)
+      var av = allocCStringArray(argv)
+      var envp = allocCStringArray([])
+      discard execve(av[0], av, envp)
+      exitnow(127)
     discard posix.close(p[1])
-    return false
-  if pid == 0:
-    discard dup2(p[1], 1)
-    let devnull = posix.open("/dev/null", O_RDWR)
-    if devnull >= 0:
-      discard dup2(devnull, 0)
-      discard dup2(devnull, 2)
-    var av = allocCStringArray(argv)
-    var envp = allocCStringArray([])
-    discard execve(av[0], av, envp)
-    exitnow(127)
-  discard posix.close(p[1])
-  defer: discard posix.close(p[0])
-  let deadline = monoNs() + ms * 1_000_000
-  var buf = newString(8192)
-  while true:
-    let now = monoNs()
-    if now >= deadline: break
-    var pfd = [TPollfd(fd: p[0], events: POLLIN, revents: 0)]
-    if poll(addr pfd[0], 1, cint((deadline - now) div 1_000_000 + 1)) <= 0: break
-    let n = read(p[0], addr buf[0], buf.len)
-    if n <= 0: break
-    outp.addBytes buf.toOpenArray(0, n - 1)
-    if outp.len > 4 shl 20: break
-  var st: cint
-  if waitpid(pid, st, WNOHANG) == 0:
-    discard kill(pid, SIGKILL)
-    discard waitpid(pid, st, 0)
-  true
+    defer: discard posix.close(p[0])
+    let deadline = monoNs() + ms * 1_000_000
+    var buf = newString(8192)
+    while true:
+      let now = monoNs()
+      if now >= deadline: break
+      var pfd = [TPollfd(fd: p[0], events: POLLIN, revents: 0)]
+      if poll(addr pfd[0], 1, cint((deadline - now) div 1_000_000 + 1)) <= 0: break
+      let n = read(p[0], addr buf[0], buf.len)
+      if n <= 0: break
+      outp.addBytes buf.toOpenArray(0, n - 1)
+      if outp.len > 4 shl 20: break
+    var st: cint
+    if waitpid(pid, st, WNOHANG) == 0:
+      discard kill(pid, SIGKILL)
+      discard waitpid(pid, st, 0)
+    true
 
 proc sampleNet(s: Scanner, now: uint64) =
   ## Per-process network bytes from one run of nettop (macOS). Its counters
   ## are per open socket, so a closed socket lowers a total: such deltas
   ## count as 0.
-  if not isMacos or not s.netOk: return
-  let dt = if s.netLastNs > 0: float64(now - s.netLastNs) / 1e9 else: 0.0
-  s.netLastNs = now
-  var outp: string
-  if not runCapture(["/usr/bin/nettop", "-P", "-L", "1", "-x", "-n", "-J", "bytes_in,bytes_out"], 1500, outp): return
-  var cur: Table[int32, (uint64, uint64)]
-  s.netRates.clear()
-  for line in outp.split('\n'):
-    var pid: int32
-    var rx, tx: uint64
-    if not parseNettopLine(line, pid, rx, tx): continue
-    cur[pid] = (rx, tx)
-    if dt > 0 and s.netPrev.hasKey(pid):
-      let p = s.netPrev[pid]
-      s.netRates[pid] = (float64(if rx > p[0]: rx - p[0] else: 0'u64) / dt,
-                         float64(if tx > p[1]: tx - p[1] else: 0'u64) / dt)
-  s.netPrev = cur
+  when isMacos:
+    if not s.netOk: return
+    let dt = if s.netLastNs > 0: float64(now - s.netLastNs) / 1e9 else: 0.0
+    s.netLastNs = now
+    var outp: string
+    if not runCapture(["/usr/bin/nettop", "-P", "-L", "1", "-x", "-n", "-J", "bytes_in,bytes_out"], 1500, outp): return
+    var cur: Table[int32, (uint64, uint64)]
+    s.netRates.clear()
+    for line in outp.split('\n'):
+      var pid: int32
+      var rx, tx: uint64
+      if not parseNettopLine(line, pid, rx, tx): continue
+      cur[pid] = (rx, tx)
+      if dt > 0 and s.netPrev.hasKey(pid):
+        let p = s.netPrev[pid]
+        s.netRates[pid] = (float64(if rx > p[0]: rx - p[0] else: 0'u64) / dt,
+                           float64(if tx > p[1]: tx - p[1] else: 0'u64) / dt)
+    s.netPrev = cur
 
 proc wantNet*(s: Scanner, now: uint64) =
   ## Keep network sampling on while a client sorts by network.
@@ -883,6 +923,7 @@ proc scan*(s: Scanner, now: uint64, cpuW: float64, hasW: bool) =
   s.unreadable = 0
   when isLinux: s.scanLinux(dt, cpuW, hasW)
   elif isMacos: s.scanMac(dt)
+  elif isWindows: s.scanWin(dt)
   s.closeFds(s.prev)   # processes that are gone
   swap(s.prev, s.next)
   s.windowS = dt
@@ -896,12 +937,13 @@ proc scan*(s: Scanner, now: uint64, cpuW: float64, hasW: bool) =
         p.rx = r[0]
         p.tx = r[1]
 
-proc userName(s: Scanner, uid: uint32): string =
-  ## uid -> user name, cached (getpwuid once per uid).
-  if s.users.hasKey(uid): return s.users[uid]
-  let pw = getpwuid(Uid(uid))
-  result = if pw != nil and pw.pw_name != nil: utf8Prefix($pw.pw_name, 23) else: $uid
-  s.users[uid] = result
+when not isWindows:
+  proc userName(s: Scanner, uid: uint32): string =
+    ## uid -> user name, cached (getpwuid once per uid).
+    if s.users.hasKey(uid): return s.users[uid]
+    let pw = getpwuid(Uid(uid))
+    result = if pw != nil and pw.pw_name != nil: utf8Prefix($pw.pw_name, 23) else: $uid
+    s.users[uid] = result
 
 proc write*(s: Scanner, outp: var string, key, n: int, args: bool) =
   ## Answer: header, then the top `n` rows for `key`.

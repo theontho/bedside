@@ -22,7 +22,7 @@ pub const Db = struct {
     cols: std.ArrayList(?[]i32) = .empty,
     scratch: codec.Scratch,
     // WAL
-    wal_fd: sys.c.fd_t = -1,
+    wal_fd: sys.Fd = sys.invalid_fd,
     wal_buf: Buf,
     wal_defined: std.ArrayList(bool) = .empty,
     wal_prev: std.ArrayList(i64) = .empty,
@@ -62,7 +62,7 @@ pub const Db = struct {
         db.wal_buf.deinit();
         db.wal_defined.deinit(db.gpa);
         db.wal_prev.deinit(db.gpa);
-        if (db.wal_fd >= 0) sys.close(db.wal_fd);
+        if (sys.isValidFd(db.wal_fd)) sys.close(db.wal_fd);
     }
 
     fn walPath(db: *Db, buf: []u8) ![:0]const u8 {
@@ -161,7 +161,7 @@ pub const Db = struct {
     /// Write buffered WAL records and fsync.
     pub fn sync(db: *Db) void {
         if (db.wal_buf.len() == 0) return;
-        if (db.wal_fd < 0) return;
+        if (!sys.isValidFd(db.wal_fd)) return;
         sys.writeAll(db.wal_fd, db.wal_buf.items()) catch |e| {
             sys.eprint("vitals: WAL write failed: {s}\n", .{@errorName(e)});
             return;
@@ -174,7 +174,7 @@ pub const Db = struct {
     fn walReset(db: *Db) !void {
         var pbuf: [1024]u8 = undefined;
         const p = try db.walPath(&pbuf);
-        if (db.wal_fd >= 0) sys.close(db.wal_fd);
+        if (sys.isValidFd(db.wal_fd)) sys.close(db.wal_fd);
         db.wal_fd = try sys.openFlags(p, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .APPEND = true }, 0o600);
         db.wal_buf.clear();
         db.wal_bytes = 0;
@@ -303,7 +303,7 @@ pub const Db = struct {
 
     /// Append a sample (values indexed by registry id) at unix time t.
     pub fn append(db: *Db, t: i64, vals: []const i64) !void {
-        if (db.wal_fd < 0) try db.recover(t);
+        if (!sys.isValidFd(db.wal_fd)) try db.recover(t);
         if (t < db.open_start) return; // clock went backwards; drop
         if (t >= db.open_start + db.tiers.raw.chunk_secs) {
             try db.sealOpen();

@@ -21,4 +21,7 @@ def Collector(reg: Any) -> Any:  # noqa: N802 (factory named like the Zig type)
     if util.IS_MACOS:
         from .macos import Mac
         return Mac(reg)
-    raise SystemExit("vitals: supports Linux and macOS")
+    if util.IS_WINDOWS:
+        from .windows import Windows
+        return Windows(reg)
+    raise SystemExit("vitals: supports Linux, macOS and Windows")

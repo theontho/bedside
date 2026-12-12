@@ -177,6 +177,8 @@ def suffixed(base: bytes, k: int) -> bytes:
 def label_for(mount: bytes, parts: int) -> bytes:
     if mount == b"/":
         return b"root"
+    if 2 <= len(mount) <= 3 and ((65 <= mount[0] <= 90) or (97 <= mount[0] <= 122)) and mount[1] == 58:
+        return bytes([mount[0] | 32])
     trimmed = mount.rstrip(b"/")
     start = len(trimmed)
     k = 0
@@ -394,9 +396,68 @@ def list_mac() -> list[Mnt]:
     return out
 
 
+# ------------------------------------------------------------------ Windows
+
+DRIVE_FIXED = 3
+
+
+def list_windows() -> list[Mnt]:
+    from ctypes import wintypes
+    k32 = C.WinDLL("kernel32", use_last_error=True)
+    k32.GetLogicalDriveStringsW.argtypes = [wintypes.DWORD, wintypes.LPWSTR]
+    k32.GetLogicalDriveStringsW.restype = wintypes.DWORD
+    k32.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
+    k32.GetDriveTypeW.restype = wintypes.UINT
+    k32.GetDiskFreeSpaceExW.argtypes = [
+        wintypes.LPCWSTR,
+        C.POINTER(C.c_uint64),
+        C.POINTER(C.c_uint64),
+        C.POINTER(C.c_uint64),
+    ]
+    k32.GetDiskFreeSpaceExW.restype = wintypes.BOOL
+    k32.GetVolumeInformationW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        C.POINTER(wintypes.DWORD),
+        C.POINTER(wintypes.DWORD),
+        C.POINTER(wintypes.DWORD),
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+    ]
+    k32.GetVolumeInformationW.restype = wintypes.BOOL
+
+    buf = C.create_unicode_buffer(512)
+    n = k32.GetLogicalDriveStringsW(512, buf)
+    if n == 0 or n > 512:
+        return []
+    raw = buf[:n]
+    out: list[Mnt] = []
+    for root in raw.split("\0"):
+        if not root:
+            continue
+        if len(out) == MAX_MOUNTS:
+            break
+        if k32.GetDriveTypeW(root) != DRIVE_FIXED:
+            continue
+        avail = C.c_uint64(0)
+        total = C.c_uint64(0)
+        free = C.c_uint64(0)
+        if not k32.GetDiskFreeSpaceExW(root, C.byref(avail), C.byref(total), C.byref(free)):
+            continue
+        serial = wintypes.DWORD(0)
+        k32.GetVolumeInformationW(root, None, 0, C.byref(serial), None, None, None, 0)
+        mnt_b = root.encode("utf-8", "surrogateescape")
+        key = f"{serial.value:08x}".encode("ascii") if serial.value else mnt_b
+        out.append(Mnt(key, mnt_b, None, total.value, avail.value, max(total.value - free.value, 0)))
+    return out
+
+
 def list_mounts() -> list[Mnt]:
     if util.IS_LINUX:
         return list_linux()
     if util.IS_MACOS:
         return list_mac()
+    if util.IS_WINDOWS:
+        return list_windows()
     return []

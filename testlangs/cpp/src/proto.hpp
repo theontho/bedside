@@ -57,8 +57,8 @@ struct RFrame {
     [[nodiscard]] const RSeries* find(std::string_view name) const;
 };
 
-// Connect to "unix:/path", "/path" or "host:port" (default port 7777).
-Result<Fd> proto_connect(std::string_view addr);
+// Connect to "unix:/path", "/path", "\\.\pipe\name" or "host:port" (default port 7777).
+Result<SockFd> proto_connect(std::string_view addr);
 
 // One received frame; views are valid until the next fill()/poll().
 struct Frame {
@@ -72,9 +72,9 @@ enum class Fill { Data, Eof, Error, Timeout };
 class Conn {
 public:
     Conn() = default;
-    explicit Conn(Fd fd) : fd_(std::move(fd)) {}
+    explicit Conn(SockFd fd) : fd_(std::move(fd)) {}
     [[nodiscard]] bool open() const { return fd_.valid(); }
-    [[nodiscard]] int fd() const { return fd_.get(); }
+    [[nodiscard]] RawSock fd() const { return fd_.get(); }
     void close();
     Result<> send(std::string_view bytes);
     // A complete buffered frame, nullopt when more bytes are needed;
@@ -90,7 +90,7 @@ public:
     Result<std::string> await(char want, int timeout_ms);
 
 private:
-    Fd fd_;
+    SockFd fd_;
     std::string in_;
     size_t start_ = 0;
     bool corrupt_ = false;

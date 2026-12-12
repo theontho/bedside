@@ -2,8 +2,12 @@
 ## `key = value` with numbers, "strings", true/false and ["string", ...]
 ## arrays, and # comments.
 
-import std/[strutils, posix]
+import std/strutils
 import sys, store
+when isWindows:
+  import winapi
+else:
+  import std/posix
 
 type
   Host* = object
@@ -95,8 +99,11 @@ proc duration(v: string): int64 =
   clamp(d, 0'i64, saneLimit)
 
 proc defaultSocket*(dataDir: string): string =
-  let x = getenvOr("XDG_RUNTIME_DIR", "")
-  if x.len > 0: x & "/vitals-nim.sock" else: dataDir & "/sock"
+  when isWindows:
+    defaultPipeName()
+  else:
+    let x = getenvOr("XDG_RUNTIME_DIR", "")
+    if x.len > 0: x & "/vitals-nim.sock" else: dataDir & "/sock"
 
 proc apply*(cfg: var Config, text: string) =
   ## Raises ConfigError.
@@ -173,16 +180,21 @@ proc load*(path: string): Config =
           else: homePath(".config/vitals-nim/config.toml")
   var text: string
   if not readFileMax(p, 1 shl 20, text):
-    if errno == ENOENT and path.len == 0: text = ""
-    elif errno == ENOENT: bad("NotFound")
+    if lastErrNotFound() and path.len == 0: text = ""
+    elif lastErrNotFound(): bad("NotFound")
     else: bad("Sys")
   result.apply(text)
   if result.dataDir.len == 0:
-    let x = getenvOr("XDG_STATE_HOME", "")
-    result.dataDir = if x.len > 0: x & "/vitals-nim" else: homePath(".local/state/vitals-nim")
+    when isWindows:
+      let la = getenvOr("LOCALAPPDATA", "")
+      result.dataDir = if la.len > 0: la & "/vitals-nim" else: homePath(".local/state/vitals-nim")
+    else:
+      let x = getenvOr("XDG_STATE_HOME", "")
+      result.dataDir = if x.len > 0: x & "/vitals-nim" else: homePath(".local/state/vitals-nim")
   if result.socket.len == 0: result.socket = defaultSocket(result.dataDir)
   if result.agentCoordDir.len == 0: result.agentCoordDir = homePath(".local/state/agent-coord")
   if result.cgroupRoot.len == 0:
-    let uid = getuid()
-    result.cgroupRoot = "/sys/fs/cgroup/user.slice/user-" & $uid & ".slice/user@" & $uid & ".service"
+    when not isWindows:
+      let uid = getuid()
+      result.cgroupRoot = "/sys/fs/cgroup/user.slice/user-" & $uid & ".slice/user@" & $uid & ".service"
   result.tiers.raw.interval = result.interval

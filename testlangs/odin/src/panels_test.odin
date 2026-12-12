@@ -3,7 +3,6 @@
 package vitals
 
 import "core:strings"
-import "core:sys/posix"
 import "core:testing"
 
 @(test)
@@ -126,7 +125,7 @@ test_procs_live_scan :: proc(t: ^testing.T) {
 	sleep_ms(50)
 	procs_scan(&s, mono_ns(), 10)
 	testing.expect(t, len(s.list) > 0)
-	me := i32(posix.getpid())
+	me := i32(get_pid())
 	found := false
 	for p in s.list {
 		if p.pid != me do continue

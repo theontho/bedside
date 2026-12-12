@@ -2,9 +2,13 @@
 
 #include <bit>
 #include <cmath>
+#if VITALS_WINDOWS
+#include <winsock2.h>
+#else
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+#endif
 
 #include "proto.hpp"
 
@@ -60,16 +64,22 @@ namespace {
 std::optional<std::string> http_get(const std::string& host, size_t hostname_len, const std::string& path) {
     auto fd = proto_connect(host);
     if (!fd) return std::nullopt;
+#if VITALS_WINDOWS
+    DWORD ms = 3000;
+    ::setsockopt(static_cast<SOCKET>(fd->get()), SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&ms), sizeof ms);
+    ::setsockopt(static_cast<SOCKET>(fd->get()), SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&ms), sizeof ms);
+#else
     timeval tv{3, 0};
     ::setsockopt(fd->get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     ::setsockopt(fd->get(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+#endif
     const std::string req = std::format("GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: vitals\r\nConnection: close\r\n\r\n", path,
                                         std::string_view(host).substr(0, hostname_len));
-    if (!write_all(fd->get(), req)) return std::nullopt;
+    if (!sock_write_all(fd->get(), req)) return std::nullopt;
     std::string buf(16 * 1024, '\0');
     size_t n = 0;
     while (n < buf.size()) {
-        const ssize_t k = ::read(fd->get(), buf.data() + n, buf.size() - n);
+        const ssize_t k = sock_read(fd->get(), buf.data() + n, buf.size() - n);
         if (k <= 0) break;
         n += static_cast<size_t>(k);
     }

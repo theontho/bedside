@@ -2,7 +2,6 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/resource.h>
 #include <unistd.h>
 
 #include "cli.h"
@@ -12,8 +11,10 @@
 #include "dev.h"
 #include "import.h"
 #include "jobs.h"
+#include "net.h"
 #include "report.h"
 #include "status.h"
+#include "term.h"
 #include "tui.h"
 
 static const char usage[] =
@@ -65,7 +66,10 @@ int main(int argc, char **argv) {
      * must not kill the TUI or a CLI command with SIGPIPE: writes fail with
      * EPIPE and the connection counts as lost (process-wide, as Rust and
      * Nim do). */
+#ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);
+#endif
+    sock_init();
     args_t args = {argv + 1, argc - 1};
     if (flag(&args, "-h") || flag(&args, "--help")) {
         out_str(usage);
@@ -121,7 +125,7 @@ int main(int argc, char **argv) {
         tui_opts_t o = {0};
         o.dump = opt(&args, "--dump");
         if (!o.dump && (o.dump = opt(&args, "--dump-ansi"))) o.dump_ansi = true;
-        if (!o.dump && (!isatty(0) || !isatty(1))) {
+        if (!o.dump && (!term_is_tty(0) || !term_is_tty(1))) {
             eprint("vitals: the TUI needs a terminal (use --dump WxH for text output)\n");
             rc = 2;
         } else {

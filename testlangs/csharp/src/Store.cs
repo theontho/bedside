@@ -748,7 +748,9 @@ public static class Store
 
     public static string TmpDir(string tag)
     {
-        string bas = B.TrimRight(Sys.Getenv("TMPDIR") ?? "/tmp", "/");
+        string bas = Sys.IsWindows
+            ? B.TrimRight(B.FromUtf16(System.IO.Path.GetTempPath()).Replace('\\', '/'), "/")
+            : B.TrimRight(Sys.Getenv("TMPDIR") ?? "/tmp", "/");
         string p = $"{bas}/vitals-test-{tag}-{Libc.getpid()}-{Sys.MonoNs()}";
         Sys.Mkdirp(p);
         return p;

@@ -737,23 +737,28 @@ keeps one Info and Dir per host)."
 mode), then stop as the default action would; SIGCONT takes it again."
   (declare (ignore sig info ctx))
   (let ((tm *tui-active-term*)) (when tm (term-term-leave tm)))
-  (sb-sys:enable-interrupt sb-unix:sigtstp :default)
-  (sb-unix:unix-kill (sb-unix:unix-getpid) sb-unix:sigtstp))
+  #-win32
+  (progn
+    (sb-sys:enable-interrupt sb-unix:sigtstp :default)
+    (sb-unix:unix-kill (sb-unix:unix-getpid) sb-unix:sigtstp)))
 
 (defun tui-on-cont (sig info ctx)
   "fg (also a SIGCONT after an outside SIGSTOP): repaint, and take the
 terminal again if it was given back."
   (declare (ignore sig info ctx))
-  (sb-sys:enable-interrupt sb-unix:sigtstp #'tui-on-tstp)
+  #-win32 (sb-sys:enable-interrupt sb-unix:sigtstp #'tui-on-tstp)
   (tui-retake))
 
 (defun tui-install-signals ()
-  (sb-sys:enable-interrupt sb-unix:sigwinch (lambda (sig info ctx) (declare (ignore sig info ctx)) (tui-wake)))
-  (dolist (sg (list sb-unix:sigterm sb-unix:sigint sb-unix:sighup sb-unix:sigquit))
-    (sb-sys:enable-interrupt sg (lambda (sig info ctx) (declare (ignore sig info ctx))
-                                  (setf *tui-quit-flag* t) (tui-wake))))
-  (sb-sys:enable-interrupt sb-unix:sigtstp #'tui-on-tstp)
-  (sb-sys:enable-interrupt sb-unix:sigcont #'tui-on-cont))
+  #-win32
+  (progn
+    (sb-sys:enable-interrupt sb-unix:sigwinch (lambda (sig info ctx) (declare (ignore sig info ctx)) (tui-wake)))
+    (dolist (sg (list sb-unix:sigterm sb-unix:sigint sb-unix:sighup sb-unix:sigquit))
+      (sb-sys:enable-interrupt sg (lambda (sig info ctx) (declare (ignore sig info ctx))
+                                    (setf *tui-quit-flag* t) (tui-wake))))
+    (sb-sys:enable-interrupt sb-unix:sigtstp #'tui-on-tstp)
+    (sb-sys:enable-interrupt sb-unix:sigcont #'tui-on-cont))
+  #+win32 nil)
 
 (defun tui-emergency-restore ()
   "Leave the TUI's terminal modes (mouse reporting first) from a signal or
@@ -1300,6 +1305,7 @@ can show them."
            (let ((t0 (sys-mono-ns)))
              (tui-app-run app)
              (when (sys-getenv "VITALS_STATS")
+               #-win32
                (let* ((ru (multiple-value-list (sb-unix:unix-getrusage sb-unix:rusage_self)))
                       (cpu-us (+ (nth 1 ru) (nth 2 ru)))
                       (wall-s (/ (f64 (- (sys-mono-ns) t0)) 1d9))
@@ -1307,6 +1313,12 @@ can show them."
                       (rss-kib (if +sys-is-macos+ (floor rss 1024) rss)))
                  (sys-eprint "tui: {d:.1}s wall, {d} ms CPU ({d:.3}% of a core), max RSS {d} KiB, {d} frames, {d} bytes out\n"
                              wall-s (floor cpu-us 1000) (/ (/ (f64 cpu-us) 1d4) wall-s) rss-kib
+                             (tui-app-frames app) (tui-app-bytes-out app)))
+               #+win32
+               (let* ((cpu-us (win-process-cpu-us))
+                      (wall-s (/ (f64 (- (sys-mono-ns) t0)) 1d9)))
+                 (sys-eprint "tui: {d:.1}s wall, {d} ms CPU ({d:.3}% of a core), {d} frames, {d} bytes out\n"
+                             wall-s (floor cpu-us 1000) (/ (/ (f64 cpu-us) 1d4) (max wall-s 1d-6))
                              (tui-app-frames app) (tui-app-bytes-out app))))))
       (tui-app-stop-local app)
       (let ((cn (tui-app-conn app))) (when cn (proto-conn-deinit cn)))

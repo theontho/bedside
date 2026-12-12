@@ -15,8 +15,11 @@ case "${1:-local}" in
   linux-arm64)
     "$BUN" build --compile --minify --target=bun-linux-arm64 src/main.ts --outfile dist/vitals-ts-linux-arm64
     ;;
+  windows)
+    "$BUN" build --compile --minify --target=bun-windows-x64 src/main.ts --outfile dist/vitals-ts.exe
+    ;;
   local)
     "$BUN" build --minify --target=bun src/main.ts --outfile dist/vitals-ts.js
     ;;
-  *) echo "usage: $0 [local|linux|linux-arm64]" >&2; exit 2 ;;
+  *) echo "usage: $0 [local|linux|linux-arm64|windows]" >&2; exit 2 ;;
 esac

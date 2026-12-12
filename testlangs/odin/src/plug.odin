@@ -5,10 +5,8 @@
 // Gen1 GET /meter/N ("power"), Tasmota GET /cm?cmnd=Status%208 ("Power").
 package vitals
 
-import "core:c"
 import "core:strings"
 import "core:sync"
-import "core:sys/posix"
 import "core:thread"
 
 Plug_Kind :: enum u32 {
@@ -126,19 +124,16 @@ plug_read_once :: proc(st: ^Plug_State, buf: []u8) -> (f64, bool) {
 plug_http_get :: proc(hostport: string, hostname: string, path: string, buf: []u8) -> (string, bool) {
 	fd, ok := proto_connect(hostport)
 	if !ok do return "", false
-	defer posix.close(fd)
-	tv := posix.timeval{tv_sec = 3}
-	posix.setsockopt(fd, posix.SOL_SOCKET, .RCVTIMEO, &tv, size_of(tv))
-	posix.setsockopt(fd, posix.SOL_SOCKET, .SNDTIMEO, &tv, size_of(tv))
+	defer sock_close(fd)
+	sock_set_timeouts(fd, 3000)
 	req := tprintf("GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: vitals\r\nConnection: close\r\n\r\n", path, hostname)
 	if len(req) > 512 do return "", false
-	if write_all(fd, transmute([]u8)req) != .None do return "", false
+	if sock_write_all(fd, transmute([]u8)req) != .None do return "", false
 	n := 0
 	for n < len(buf) {
-		room := len(buf) - n
-		k := posix.read(fd, raw_data(buf[n:]), c.size_t(room))
-		if k <= 0 do break
-		n += int(k)
+		k, wb, err := sock_read(fd, buf[n:])
+		if wb || err || k <= 0 do break
+		n += k
 	}
 	resp := string(buf[:n])
 	if !strings.has_prefix(resp, "HTTP/1.") || len(resp) < 12 || resp[9] != '2' do return "", false

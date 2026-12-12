@@ -239,6 +239,7 @@ test("WAL replay: overflowing deltas and absurd starts", () => {
     for (let slot = 0; slot < 3; slot++) { p.clear(); p.byte(0x53); p.varint(slot); p.varint(1); p.varint(18446744073709551614n); rec(wal, p); }
     sys.writeAtomic(root, "wal", wal.items());
     db.recover(now);
+    db.close();
   }
   for (const start of [9223372036854775807n - 100n, -9223372036854775808n + 7n, 1_796_594_400n]) {
     const reg = new Registry();
@@ -257,6 +258,7 @@ test("WAL replay: overflowing deltas and absurd starts", () => {
       expect(db.valueAt(id, Number(start) + 3599)).toBe(2);
       db.append(now + 1, [7]);
     } else db.append(now + 1, []);
+    db.close();
   }
   // random garbage
   let seed = 99;
@@ -268,6 +270,7 @@ test("WAL replay: overflowing deltas and absurd starts", () => {
     const junk = new Uint8Array(Math.floor(rnd() * 300)).map(() => Math.floor(rnd() * 256));
     sys.writeAtomic(root, "wal", junk);
     db.recover(1_796_594_400 + 5);
+    db.close();
   }
   fs.rmSync(root, { recursive: true });
 });

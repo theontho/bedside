@@ -2,11 +2,11 @@
 #define VITALS_DAEMON_H
 
 #include "config.h"
+#include "net.h"
 
 int daemon_main(config_t *cfg);
 void install_signals(void);
 bool daemon_stopping(void);
-#include "util.h"
 /* daemon.checkQuery: NULL, "BadRange" or "TooLarge" (also used by the CLI
  * when it reads the data files itself) */
 const char *check_query(int64_t start, int64_t stop, uint32_t step, const str_t *names, size_t n);
@@ -28,7 +28,7 @@ const char *check_query(int64_t start, int64_t stop, uint32_t step, const str_t 
 #define IDLE_NS (30ULL * 1000000000ULL)
 
 typedef struct {
-    int fd;
+    vsock_t fd;
     buf_t in, out;
     size_t out_pos; /* bytes of out already written */
     bool subscribed, tcp, dead;
@@ -39,15 +39,18 @@ typedef struct {
 static inline size_t client_pending(const client_t *c) { return c->out.len - c->out_pos; }
 
 typedef struct {
-    int fds[16];
+    vsock_t fds[16];
     bool tcp[16];
     size_t n;
     client_t *clients[MAX_CLIENTS];
     size_t nclients;
     char *socket_path;
+#ifdef _WIN32
+    win_pipe_server_t *pipe_srv;
+#endif
 } server_t;
 
-int server_add_client(server_t *s, int fd, bool tcp, uint64_t now);
+int server_add_client(server_t *s, vsock_t fd, bool tcp, uint64_t now);
 void server_sweep_idle(server_t *s, uint64_t now);
 void server_reap(server_t *s);
 void server_free(server_t *s);

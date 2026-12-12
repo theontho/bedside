@@ -54,8 +54,13 @@ pub const Config = struct {
 };
 
 pub fn homePath(a: Allocator, rel: []const u8) ![]const u8 {
-    const home = sys.getenv("HOME") orelse "/tmp";
-    return std.fmt.allocPrint(a, "{s}/{s}", .{ home, rel });
+    if (comptime sys.is_windows) {
+        const home = sys.getenv("USERPROFILE") orelse sys.getenv("HOME") orelse sys.getenv("TEMP") orelse ".";
+        return std.fmt.allocPrint(a, "{s}/{s}", .{ home, rel });
+    } else {
+        const home = sys.getenv("HOME") orelse "/tmp";
+        return std.fmt.allocPrint(a, "{s}/{s}", .{ home, rel });
+    }
 }
 
 fn expand(a: Allocator, p: []const u8) ![]const u8 {
@@ -69,8 +74,13 @@ pub fn load(gpa: Allocator, path: ?[]const u8) !Config {
     errdefer cfg.arena.deinit();
     const a = cfg.arena.allocator();
     const p = if (path) |pp| try a.dupe(u8, pp) else blk: {
-        if (sys.getenv("XDG_CONFIG_HOME")) |x| break :blk try std.fmt.allocPrint(a, "{s}/vitals-zig/config.toml", .{x});
-        break :blk try homePath(a, ".config/vitals-zig/config.toml");
+        if (comptime sys.is_windows) {
+            if (sys.getenv("APPDATA")) |x| break :blk try std.fmt.allocPrint(a, "{s}/vitals-zig/config.toml", .{x});
+            break :blk try homePath(a, ".config/vitals-zig/config.toml");
+        } else {
+            if (sys.getenv("XDG_CONFIG_HOME")) |x| break :blk try std.fmt.allocPrint(a, "{s}/vitals-zig/config.toml", .{x});
+            break :blk try homePath(a, ".config/vitals-zig/config.toml");
+        }
     };
     var pb: [1024]u8 = undefined;
     const text: []const u8 = sys.readFileAlloc(a, try sys.z(&pb, p), 1 << 20) catch |e| switch (e) {
@@ -79,14 +89,21 @@ pub fn load(gpa: Allocator, path: ?[]const u8) !Config {
     };
     try apply(&cfg, text);
     if (cfg.data_dir.len == 0) {
-        cfg.data_dir = if (sys.getenv("XDG_STATE_HOME")) |x|
-            try std.fmt.allocPrint(a, "{s}/vitals-zig", .{x})
-        else
-            try homePath(a, ".local/state/vitals-zig");
+        if (comptime sys.is_windows) {
+            cfg.data_dir = if (sys.getenv("LOCALAPPDATA")) |x|
+                try std.fmt.allocPrint(a, "{s}/vitals-zig", .{x})
+            else
+                try homePath(a, ".local/state/vitals-zig");
+        } else {
+            cfg.data_dir = if (sys.getenv("XDG_STATE_HOME")) |x|
+                try std.fmt.allocPrint(a, "{s}/vitals-zig", .{x})
+            else
+                try homePath(a, ".local/state/vitals-zig");
+        }
     }
     if (cfg.socket.len == 0) cfg.socket = try defaultSocket(a, cfg.data_dir);
     if (cfg.agent_coord_dir.len == 0) cfg.agent_coord_dir = try homePath(a, ".local/state/agent-coord");
-    if (cfg.cgroup_root.len == 0) {
+    if (cfg.cgroup_root.len == 0 and sys.is_linux) {
         cfg.cgroup_root = try std.fmt.allocPrint(a, "/sys/fs/cgroup/user.slice/user-{d}.slice/user@{d}.service", .{ sys.c.getuid(), sys.c.getuid() });
     }
     cfg.tiers.raw.interval = cfg.interval;
@@ -94,8 +111,14 @@ pub fn load(gpa: Allocator, path: ?[]const u8) !Config {
 }
 
 pub fn defaultSocket(a: Allocator, data_dir: []const u8) ![]const u8 {
-    if (sys.getenv("XDG_RUNTIME_DIR")) |x| return std.fmt.allocPrint(a, "{s}/vitals-zig.sock", .{x});
-    return std.fmt.allocPrint(a, "{s}/sock", .{data_dir});
+    if (comptime sys.is_windows) {
+        var sbuf: [128]u8 = undefined;
+        const who = sys.win.mySid(&sbuf) orelse sys.getenv("USERNAME") orelse "user";
+        return std.fmt.allocPrint(a, "\\\\.\\pipe\\vitals-zig-{s}", .{who});
+    } else {
+        if (sys.getenv("XDG_RUNTIME_DIR")) |x| return std.fmt.allocPrint(a, "{s}/vitals-zig.sock", .{x});
+        return std.fmt.allocPrint(a, "{s}/sock", .{data_dir});
+    }
 }
 
 fn unquote(v: []const u8) []const u8 {

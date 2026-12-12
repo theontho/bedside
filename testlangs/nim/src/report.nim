@@ -4,7 +4,7 @@
 ## includes the open hour; without a daemon the local chunk files are read
 ## directly (the last, unsealed hour is then missing).
 
-import std/[algorithm, json, math, strutils, posix]
+import std/[algorithm, json, math, strutils]
 import sys, codec, proto, store, series, config, energy
 import jobs
 

@@ -1,8 +1,13 @@
-// Small libc calls needed on both platforms (loaded lazily per OS).
+// Small libc / OS calls needed across platforms (loaded lazily per OS).
+import * as fs from "node:fs";
 import * as sys from "./sys.ts";
 
 export const LOCK_EX = 2;
 export const LOCK_NB = 4;
+
+export interface FileLock {
+  close(): void;
+}
 
 interface Libc {
   flock(fd: number, op: number): number;
@@ -20,7 +25,33 @@ function libc(): Libc {
 
 /** flock(2) on a numeric fd; returns 0 on success. */
 export function flock(fd: number, op: number): number {
+  if (sys.isWindows) return 0;
   return libc().flock(fd, op);
+}
+
+/** Acquire a non-blocking exclusive lock on `path` (flock on Unix, LockFileEx on Windows). */
+export function acquireLock(path: string): FileLock | null {
+  if (sys.isWindows) {
+    const w = require("./win32.ts") as typeof import("./win32.ts");
+    return w.acquireFileLock(path);
+  }
+  const fd = fs.openSync(path, fs.constants.O_RDWR | fs.constants.O_CREAT, 0o600);
+  if (flock(fd, LOCK_EX | LOCK_NB) !== 0) {
+    try {
+      fs.closeSync(fd);
+    } catch {}
+    return null;
+  }
+  let closed = false;
+  return {
+    close() {
+      if (closed) return;
+      closed = true;
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    },
+  };
 }
 
 /**
@@ -30,6 +61,7 @@ export function flock(fd: number, op: number): number {
  * macOS. Returns the number of sockets changed.
  */
 export function setBacklog(target: { path: string } | { port: number }, backlog: number): number {
+  if (sys.isWindows) return 0;
   const L = libc();
   const sa = new Uint8Array(256);
   const len = new Uint32Array(1);

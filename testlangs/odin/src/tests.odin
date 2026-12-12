@@ -5,7 +5,6 @@ package vitals
 import "base:runtime"
 import "core:math/rand"
 import "core:mem"
-import "core:sys/posix"
 import "core:strings"
 import "core:testing"
 import vmem "core:mem/virtual"
@@ -195,9 +194,11 @@ slice_eq :: proc(a, b: []i64) -> bool {
 
 test_dir :: proc(tag: string) -> string {
 	base, ok := getenv("TMPDIR")
+	if !ok do base, ok = getenv("TEMP")
+	if !ok do base, ok = getenv("TMP")
 	if !ok do base = "/tmp"
-	for len(base) > 1 && base[len(base) - 1] == '/' do base = base[:len(base) - 1]
-	p := tprintf("%s/vitals-odin-test-%s-%d-%d", base, tag, posix.getpid(), mono_ns())
+	for len(base) > 1 && (base[len(base) - 1] == '/' || base[len(base) - 1] == '\\') do base = base[:len(base) - 1]
+	p := tprintf("%s/vitals-odin-test-%s-%d-%d", base, tag, get_pid(), mono_ns())
 	mkdirp(p)
 	return p
 }
@@ -207,9 +208,9 @@ rm_tree :: proc(path: string) {
 	if !ok do return
 	for n in names {
 		p := tprintf("%s/%s", path, n)
-		if posix.unlink(cz(p)) != .OK do rm_tree(p)
+		if !unlink(p) do rm_tree(p)
 	}
-	posix.rmdir(cz(path))
+	rmdir(path)
 }
 
 @(test)
@@ -375,7 +376,7 @@ test_db_recover_torn_tail_and_seal :: proc(t: ^testing.T) {
 			db_append(&db, ts, v[:])
 		}
 		db_sync(&db)
-		fd, _ := open_flags(tprintf("%s/wal", root), {.WRONLY, .APPEND})
+		fd, _ := open_append(tprintf("%s/wal", root))
 		junk := [6]u8{50, 0, 0, 0, 1, 2}
 		write_all(fd, junk[:])
 		fd_close(fd)
@@ -678,14 +679,15 @@ tui_local_fallback_without_daemon :: proc(t: ^testing.T) {
 	context.allocator = runtime.heap_allocator()
 	cfg := new(Config)
 	config_defaults(cfg)
-	dir := tprintf("/tmp/vitals-odin-local-%d", posix.getpid())
-	posix.mkdir(strings.clone_to_cstring(dir, context.temp_allocator), {.IRUSR, .IWUSR, .IXUSR})
+	dir := clone_str(test_dir("local"))
+	defer delete(dir)
+	defer rm_tree(dir)
 	sock := tprintf("%s/sock", dir)
 	app := new(App)
 	app.cfg = cfg
 	app.loaded = -1
 	app.interval_s = 1
-	app.wake = {-1, -1}
+	app.wake = {INVALID_FD, INVALID_FD}
 	app.dir = dir_new()
 	dir_reset(app.dir, 0)
 	app.tracks = tracks_new()
@@ -702,31 +704,27 @@ tui_local_fallback_without_daemon :: proc(t: ^testing.T) {
 	testing.expect(t, app.have_data)
 	testing.expect(t, dir_get(app.dir, "cpu") != nil || dir_has(app.dir, "cpu"), "no cpu series")
 	// a daemon appears (a listener that never answers is enough to connect)
-	fd := posix.socket(.UNIX, .STREAM)
-	sa: posix.sockaddr_un
-	sa.sun_family = .UNIX
-	copy(sa.sun_path[:], sock)
-	testing.expect(t, posix.bind(fd, (^posix.sockaddr)(&sa), size_of(sa)) == .OK)
-	testing.expect(t, posix.listen(fd, 4) == .OK)
+	ls, lfd, lerr := local_server_listen(sock)
+	testing.expect_value(t, lerr, Listen_Error.None)
+	defer {
+		sock_close(lfd)
+		local_server_destroy(ls)
+	}
 	app_connect_host(app)
 	testing.expect(t, app.local == nil, "still sampling locally with a daemon")
 	testing.expect(t, app.conn != nil)
-	posix.close(fd)
-	posix.unlink(strings.clone_to_cstring(sock, context.temp_allocator))
-	posix.rmdir(strings.clone_to_cstring(dir, context.temp_allocator))
 }
 
 // ---------------------------------------------------------------- hardening (Zig 77bf9e6, 627a5cd)
 
 @(private = "file")
-test_daemon_client :: proc(d: ^Daemon) -> posix.FD {
-	fds: [2]posix.FD
-	posix.socketpair(.UNIX, .STREAM, {}, &fds)
-	set_nonblock(fds[1])
+test_daemon_client :: proc(d: ^Daemon) -> Sock {
+	a, b, _ := sock_pair()
+	sock_set_nonblock(b, true)
 	cl := new(Client)
-	cl^ = Client{fd = fds[1], out = buf_make(), dir_gen = max(u32)}
+	cl^ = Client{fd = b, out = buf_make(), dir_gen = max(u32)}
 	append(&d.server.clients, cl)
-	return fds[0]
+	return a
 }
 
 // Regression: `q` with start = min(i64), end = max(i64) wrapped `stop - start`
@@ -748,7 +746,7 @@ test_daemon_extreme_query_times :: proc(t: ^testing.T) {
 	defer daemon_destroy(d)
 	db_recover(&d.db, now())
 	cfd := test_daemon_client(d)
-	defer posix.close(cfd)
+	defer sock_close(cfd)
 	Case :: struct {
 		a, b: i64,
 		step: u32,
@@ -758,11 +756,11 @@ test_daemon_extreme_query_times :: proc(t: ^testing.T) {
 		q := buf_make()
 		defer buf_destroy(&q)
 		encode_query(&q, cs.a, cs.b, cs.step, {"cpu"})
-		posix.write(cfd, raw_data(q.list), uint(buf_len(&q)))
+		sock_write_all(cfd, q.list[:])
 		read_client(d, d.server.clients[0])
 		testing.expect(t, !d.server.clients[0].dead)
 		got: [64]u8
-		n := posix.read(cfd, &got[0], len(got))
+		n, _, _ := sock_read(cfd, got[:])
 		testing.expectf(t, n > 4 && string(got[4:n]) == "EBadRange", "%d %d %d: %v", cs.a, cs.b, cs.step, got[:max(n, 0)])
 	}
 	testing.expect_value(t, check_query(1_800_000_000, 1_800_003_600, 1, {"cpu", "mem.used"}), "")
@@ -776,10 +774,9 @@ test_daemon_extreme_query_times :: proc(t: ^testing.T) {
 }
 
 @(private = "file")
-test_pair :: proc() -> (a, b: posix.FD) {
-	fds: [2]posix.FD
-	posix.socketpair(.UNIX, .STREAM, {}, &fds)
-	return fds[0], fds[1]
+test_pair :: proc() -> (a, b: Sock) {
+	a, b, _ = sock_pair()
+	return
 }
 
 // Regression (Z2): 64 idle connections locked every other client out.
@@ -787,8 +784,8 @@ test_pair :: proc() -> (a, b: posix.FD) {
 test_daemon_idle_clients_closed_and_evicted :: proc(t: ^testing.T) {
 	s: Server
 	defer server_destroy(&s)
-	peers: [MAX_CLIENTS + 2]posix.FD
-	defer for p in peers do posix.close(p)
+	peers: [MAX_CLIENTS + 2]Sock
+	defer for p in peers do sock_close(p)
 	for i in 0 ..< MAX_CLIENTS {
 		a, b := test_pair()
 		peers[i] = b
@@ -839,8 +836,8 @@ test_daemon_request_of_1MiB_served :: proc(t: ^testing.T) {
 	defer server_destroy(&s)
 	for ln in ([2]u32{MAX_REQ, MAX_REQ + 1}) {
 		a, b := test_pair()
-		defer posix.close(b)
-		set_nonblock(b)
+		defer sock_close(b)
+		sock_set_nonblock(b, true)
 		server_add_client(&s, a, false, 0)
 		cl := s.clients[len(s.clients) - 1]
 		frame := make([]u8, 4 + int(ln))
@@ -854,9 +851,8 @@ test_daemon_request_of_1MiB_served :: proc(t: ^testing.T) {
 		size: int
 		for !cl.dead && !got {
 			if sent < len(frame) {
-				rem := len(frame) - sent
-				n := posix.write(b, &frame[sent], uint(rem))
-				if n > 0 do sent += int(n)
+				n, _, _ := sock_write(b, frame[sent:])
+				if n > 0 do sent += n
 			}
 			read_input(cl)
 			ty, payload, size, got = next_frame(cl)
@@ -880,7 +876,7 @@ test_daemon_backpressure :: proc(t: ^testing.T) {
 	s: Server
 	defer server_destroy(&s)
 	a, b := test_pair()
-	defer posix.close(b)
+	defer sock_close(b)
 	server_add_client(&s, a, false, 0)
 	cl := s.clients[0]
 	many := make([]string, 65535)
@@ -889,19 +885,20 @@ test_daemon_backpressure :: proc(t: ^testing.T) {
 	testing.expect_value(t, check_query(0, 10, 1, many), "")
 	answer_len := 11 << 20
 	for _ in 0 ..< answer_len do append(&cl.out.list, 'R')
-	testing.expect_value(t, posix.write(b, raw_data(string("\x01\x00\x00\x00i")), 5), 5)
+	ns, _, _ := sock_write(b, transmute([]u8)string("\x01\x00\x00\x00i"))
+	testing.expect_value(t, ns, 5)
 	read_input(cl)
 	flush_client(cl)
 	testing.expect(t, !cl.dead)
 	testing.expect(t, client_pending(cl) > MAX_OUT)
 	_, _, _, ok := next_frame(cl)
 	testing.expect(t, !ok)
-	set_nonblock(b)
+	sock_set_nonblock(b, true)
 	buf: [65536]u8
 	got := 0
 	for got < answer_len {
-		n := posix.read(b, &buf[0], len(buf))
-		if n > 0 do got += int(n)
+		n, _, _ := sock_read(b, buf[:])
+		if n > 0 do got += n
 		flush_client(cl)
 		testing.expect(t, !cl.dead)
 		if cl.dead do return
@@ -933,12 +930,12 @@ test_daemon_unread_output_capped :: proc(t: ^testing.T) {
 	defer daemon_destroy(d)
 	db_recover(&d.db, now())
 	cfd := test_daemon_client(d)
-	defer posix.close(cfd)
+	defer sock_close(cfd)
 	q := buf_make()
 	defer buf_destroy(&q)
 	ts := now()
 	for _ in 0 ..< 20 do encode_query(&q, ts - 200_000, ts, 1, {"cpu"})
-	posix.write(cfd, raw_data(q.list), uint(buf_len(&q)))
+	sock_write_all(cfd, q.list[:])
 	read_client(d, d.server.clients[0])
 	cl := d.server.clients[0]
 	testing.expect(t, !cl.dead)
@@ -1058,7 +1055,7 @@ test_tui_hostile_names_and_info :: proc(t: ^testing.T) {
 	app.cfg = cfg
 	app.loaded = -1
 	app.interval_s = 1
-	app.wake = {-1, -1}
+	app.wake = {INVALID_FD, INVALID_FD}
 	app.dir = dir_new()
 	app.tracks = tracks_new()
 	jobs_init(&app.jobs)

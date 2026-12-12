@@ -167,8 +167,9 @@ public final class Proto {
         }
     }
 
-    /** Connect to "unix:/path", "/path" or "host:port" (default 7788); blocking channel. */
+    /** Connect to "unix:/path", "/path", Windows pipe/path, or "host:port" (default 7788); blocking channel. */
     public static SocketChannel connect(String addr) {
+        if (Sys.IS_WINDOWS && WinPipe.isLocalAddr(addr)) return WinPipe.connect(addr);
         String path = addr;
         if (addr.startsWith("unix:")) path = addr.substring(5);
         if (!path.isEmpty() && (path.charAt(0) == '/' || path.charAt(0) == '.')) return connectUnix(path);

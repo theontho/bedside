@@ -153,10 +153,11 @@
 ;;; ------------------------------------------------------------ connections
 
 (defun proto-connect (addr)
-  "Connect to \"unix:/path\", \"/path\" or \"host:port\" (default port 7788);
+  "Connect to \"unix:/path\", \"/path\", \"\\\\.\\pipe\\...\" or \"host:port\" (default port 7788);
 a descriptor, or the errors Resolve, Connect, NameTooLong."
   (let ((path (if (starts-with addr "unix:") (subseq addr 5) addr)))
-    (when (and (plusp (length path)) (member (char path 0) '(#\/ #\.)))
+    (when #+win32 (win-local-addr-p path)
+          #-win32 (and (plusp (length path)) (member (char path 0) '(#\/ #\.)))
       (return-from proto-connect (proto-connect-unix path)))
     (let* ((colon (position #\: addr :from-end t))
            (host (if colon (subseq addr 0 colon) addr))
@@ -175,6 +176,8 @@ a descriptor, or the errors Resolve, Connect, NameTooLong."
         (zfail "Connect")))))
 
 (defun proto-connect-unix (path)
+  #+win32 (win-pipe-connect path)
+  #-win32
   (let ((sa (net-sockaddr-un path))
         (fd (net-socket +af-unix+)))
     (unless fd (zfail "Connect"))

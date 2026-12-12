@@ -34,6 +34,8 @@ actual object Tty {
 
     private val arena = Arena.ofShared()
     private var saved: MemorySegment? = null
+    private var savedWinIn: Int? = null
+    private var savedWinOut: Int? = null
     @Volatile private var active = false
     private var mouse = false
     @Volatile private var mouseOn = false
@@ -41,6 +43,14 @@ actual object Tty {
     @Volatile private var redraw = false
     private var hookInstalled = false
     private var watcher = false
+
+    private const val ENABLE_PROCESSED_INPUT = 0x0001
+    private const val ENABLE_LINE_INPUT = 0x0002
+    private const val ENABLE_ECHO_INPUT = 0x0004
+    private const val ENABLE_WINDOW_INPUT = 0x0008
+    private const val ENABLE_VIRTUAL_TERMINAL_INPUT = 0x0200
+    private const val ENABLE_PROCESSED_OUTPUT = 0x0001
+    private const val ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
 
     private val mouseOnSeq = "\u001b[?1000h\u001b[?1002h\u001b[?1006h".toBytes()
     private val mouseOffSeq = "\u001b[?1006l\u001b[?1002l\u001b[?1000l".toBytes()
@@ -51,13 +61,25 @@ actual object Tty {
     private fun setLflag(m: MemorySegment, v: Long) = if (Ffm.isMac) m.set(J, lflagOff, v) else m.set(I, lflagOff, v.toInt())
 
     private fun enterTty(outTty: Boolean) {
-        saved?.let { s0 ->
-            val tio = arena.allocate(termiosSize)
-            MemorySegment.copy(s0, 0, tio, 0, termiosSize)
-            setLflag(tio, lflag(tio) and (icanon or echo).inv())
-            tio.set(Ffm.B, ccOff + vmin, 1)
-            tio.set(Ffm.B, ccOff + vtime, 0)
-            tcsetattrH!!.invokeExact(0, TCSAFLUSH, tio) as Int
+        if (Ffm.isWindows) {
+            savedWinIn?.let { m0 ->
+                val raw = (m0 and (ENABLE_ECHO_INPUT or ENABLE_LINE_INPUT or ENABLE_PROCESSED_INPUT).inv()) or
+                    ENABLE_VIRTUAL_TERMINAL_INPUT or ENABLE_WINDOW_INPUT
+                WinKernel.setConsoleMode(WinKernel.stdHandle(0), raw)
+            }
+            savedWinOut?.let { m0 ->
+                WinKernel.setConsoleMode(WinKernel.stdHandle(1), m0 or ENABLE_PROCESSED_OUTPUT or ENABLE_VIRTUAL_TERMINAL_PROCESSING)
+            }
+            WinKernel.setUtf8Console()
+        } else {
+            saved?.let { s0 ->
+                val tio = arena.allocate(termiosSize)
+                MemorySegment.copy(s0, 0, tio, 0, termiosSize)
+                setLflag(tio, lflag(tio) and (icanon or echo).inv())
+                tio.set(Ffm.B, ccOff + vmin, 1)
+                tio.set(Ffm.B, ccOff + vtime, 0)
+                tcsetattrH!!.invokeExact(0, TCSAFLUSH, tio) as Int
+            }
         }
         var b = screenOn
         mouseOn = mouse && outTty
@@ -67,6 +89,7 @@ actual object Tty {
     }
 
     private fun rawLost(): Boolean {
+        if (Ffm.isWindows) return false
         if (saved == null) return false
         return Arena.ofConfined().use { a ->
             val tio = a.allocate(termiosSize)
@@ -85,7 +108,10 @@ actual object Tty {
 
     actual fun enter(mouse: Boolean) {
         this.mouse = mouse
-        if (Os.isatty(0)) {
+        if (Ffm.isWindows) {
+            savedWinIn = WinKernel.getConsoleMode(WinKernel.stdHandle(0))
+            savedWinOut = WinKernel.getConsoleMode(WinKernel.stdHandle(1))
+        } else if (Os.isatty(0)) {
             val tio = arena.allocate(termiosSize)
             if (tcgetattrH!!.invokeExact(0, tio) as Int == 0) saved = tio
         }
@@ -107,18 +133,26 @@ actual object Tty {
         Os.writeFd(1, b)
         mouseOn = false
         active = false
-        saved?.let { tcsetattrH!!.invokeExact(0, TCSAFLUSH, it) as Int }
+        if (Ffm.isWindows) {
+            savedWinIn?.let { WinKernel.setConsoleMode(WinKernel.stdHandle(0), it) }
+            savedWinOut?.let { WinKernel.setConsoleMode(WinKernel.stdHandle(1), it) }
+        } else {
+            saved?.let { tcsetattrH!!.invokeExact(0, TCSAFLUSH, it) as Int }
+        }
     }
 
     actual fun isActive(): Boolean = active
     actual fun mouseActive(): Boolean = mouseOn
 
-    actual fun size(): IntArray? = Arena.ofConfined().use { a ->
-        val ws = a.allocate(8)
-        val r = ioctlH!!.invokeExact(1, tiocgwinsz, ws) as Int
-        val row = ws.get(Ffm.S, 0).toInt() and 0xffff
-        val col = ws.get(Ffm.S, 2).toInt() and 0xffff
-        if (r == 0 && col > 0 && row > 0) intArrayOf(col, row) else null
+    actual fun size(): IntArray? {
+        if (Ffm.isWindows) return WinKernel.consoleSize()
+        return Arena.ofConfined().use { a ->
+            val ws = a.allocate(8)
+            val r = ioctlH!!.invokeExact(1, tiocgwinsz, ws) as Int
+            val row = ws.get(Ffm.S, 0).toInt() and 0xffff
+            val col = ws.get(Ffm.S, 2).toInt() and 0xffff
+            if (r == 0 && col > 0 && row > 0) intArrayOf(col, row) else null
+        }
     }
 
     actual fun installSignals(wake: Sock?) {

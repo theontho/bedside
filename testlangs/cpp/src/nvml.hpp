@@ -73,9 +73,13 @@ private:
     };
     std::unique_ptr<void, DlClose> lib_;
     std::unique_ptr<Fns> f_;
+#if !VITALS_WINDOWS
     std::array<void*, kNvmlMaxDevs> devs_{};
+#endif
     std::array<std::string, kNvmlMaxDevs> names_;
+#if !VITALS_WINDOWS
     std::array<unsigned long long, kNvmlMaxDevs> last_putil_ts_{};
+#endif
     size_t n_ = 0;
 };
 

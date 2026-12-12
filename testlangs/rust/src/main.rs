@@ -21,6 +21,8 @@ mod status;
 mod store;
 mod sys;
 mod tui;
+#[cfg(windows)]
+mod win;
 
 use std::process::exit;
 
@@ -106,6 +108,8 @@ fn fail(e: std::io::Error) -> ! {
 }
 
 fn main() {
+    #[cfg(windows)]
+    win::console::enable_vt_output();
     let argv: Vec<String> = std::env::args().collect();
     let args = Args { list: argv[1..].to_vec() };
     if args.flag("-h") || args.flag("--help") {
@@ -140,6 +144,10 @@ fn main() {
     if let Some(s) = args.opt("--socket") {
         cfg.socket = s.into();
     }
+    #[cfg(windows)]
+    if sys::is_socket_path(&cfg.socket) {
+        cfg.socket = win::pipe::pipe_name(&cfg.socket);
+    }
     if let Some(s) = args.opt("--interval") {
         // 0 would divide by zero (slots per chunk); as in config.toml, 1..3600
         cfg.interval = s.parse().unwrap_or(cfg.interval).clamp(1, 3600);
@@ -151,8 +159,11 @@ fn main() {
         "tui" => {
             let ansi = args.opt("--dump-ansi");
             let spec = args.opt("--dump").or(ansi);
-            // SAFETY: isatty only inspects the descriptors.
-            if spec.is_none() && unsafe { libc::isatty(0) == 0 || libc::isatty(1) == 0 } {
+            #[cfg(unix)]
+            let no_tty = unsafe { libc::isatty(0) == 0 || libc::isatty(1) == 0 };
+            #[cfg(windows)]
+            let no_tty = !win::console::is_console_in() || !win::console::is_console_out();
+            if spec.is_none() && no_tty {
                 elog!("the TUI needs a terminal (use --dump WxH for text output)");
                 exit(2);
             }
@@ -193,6 +204,8 @@ fn main() {
             tui::main(&cfg, host, dump, opts)
         }
         "daemon" => {
+            #[cfg(windows)]
+            win::console::detach_if_alone();
             if daemon::main(&cfg).is_err() {
                 exit(1);
             }

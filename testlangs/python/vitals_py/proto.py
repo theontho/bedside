@@ -13,6 +13,7 @@ import struct
 from array import array
 from dataclasses import dataclass
 
+from . import util
 from .codec import Corrupt, Reader, dec, enc
 from .util import I32_MAX, I32_MIN, round_half_away, sane_time, sat_i64
 
@@ -218,10 +219,25 @@ def encode_query(start: int, stop: int, step: int, names: list[str]) -> bytes:
 
 # ---------------------------------------------------------------- connections
 
-def connect(addr: str, timeout_ms: int = 3000) -> socket.socket:
-    """Connect to "unix:/path", "/path" or "host:port" (default port 7786)."""
+def is_local_addr(addr: str) -> bool:
+    """True when `addr` names a local Unix socket or Windows Named Pipe."""
+    if util.IS_WINDOWS:
+        from . import win_ipc
+        return win_ipc.is_local_addr(addr)
     path = addr[5:] if addr.startswith("unix:") else addr
-    if path and path[0] in "/.":
+    return bool(path) and path[0] in "/."
+
+
+def connect(addr: str, timeout_ms: int = 3000) -> socket.socket:
+    """Connect to "unix:/path", "/path", "\\\\.\\pipe\\..." or "host:port" (default port 7786)."""
+    if util.IS_WINDOWS and is_local_addr(addr):
+        from . import win_ipc
+        try:
+            return win_ipc.connect_pipe(addr, timeout_ms=timeout_ms)
+        except OSError:
+            raise ProtoError("Connect")
+    path = addr[5:] if addr.startswith("unix:") else addr
+    if not util.IS_WINDOWS and path and path[0] in "/.":
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             s.connect(path)
@@ -238,6 +254,7 @@ def connect(addr: str, timeout_ms: int = 3000) -> socket.socket:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except (OSError, UnicodeError):
         raise ProtoError("Resolve")
+    in_progress = (errno.EINPROGRESS, errno.EWOULDBLOCK, getattr(errno, "WSAEWOULDBLOCK", 10035))
     for fam, ty, pr, _, sa in infos:
         s = socket.socket(fam, ty, pr)
         s.setblocking(False)
@@ -246,9 +263,9 @@ def connect(addr: str, timeout_ms: int = 3000) -> socket.socket:
             if rc == 0:
                 s.setblocking(True)
                 return s
-            if rc in (errno.EINPROGRESS, errno.EWOULDBLOCK):
-                pw = select.poll()
-                pw.register(s.fileno(), select.POLLOUT)
+            if rc in in_progress:
+                pw = util.Poller()
+                pw.register(s.fileno(), util.POLLOUT)
                 w = pw.poll(timeout_ms)
                 if w and s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0:
                     s.setblocking(True)
@@ -305,8 +322,8 @@ class Conn:
             self.start = 0
         # poll, not select: fds past FD_SETSIZE (the process scanner keeps
         # one per process open) must work
-        p = select.poll()
-        p.register(self.fd, select.POLLIN)
+        p = util.Poller()
+        p.register(self.fd, util.POLLIN)
         try:
             r = p.poll(timeout_ms if timeout_ms >= 0 else None)
         except InterruptedError:
@@ -314,7 +331,7 @@ class Conn:
         if not r:
             raise Timeout()
         try:
-            data = os.read(self.fd, 262144)
+            data = self.sock.recv(262144)
         except OSError:
             return False
         if not data:

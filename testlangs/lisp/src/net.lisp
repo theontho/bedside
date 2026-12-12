@@ -8,44 +8,98 @@
 
 (defconstant +af-unix+ 1)
 (defconstant +af-inet+ 2)
-(defconstant +af-inet6+ #+darwin 30 #+linux 10)
+(defconstant +af-inet6+ #+darwin 30 #+linux 10 #+win32 23)
 (defconstant +sock-stream+ 1)
-(defconstant +sol-socket+ #+darwin #xFFFF #+linux 1)
-(defconstant +so-reuseaddr+ #+darwin 4 #+linux 2)
-(defconstant +so-error+ #+darwin #x1007 #+linux 4)
-(defconstant +so-rcvtimeo+ #+darwin #x1006 #+linux 20)
-(defconstant +so-sndtimeo+ #+darwin #x1005 #+linux 21)
-(defconstant +pollin+ 1)
-(defconstant +pollpri+ 2)
-(defconstant +pollout+ 4)
-(defconstant +pollerr+ 8)
-(defconstant +pollhup+ 16)
-(defconstant +pollnval+ 32)
-(defconstant +einprogress+ sb-posix:einprogress)
+(defconstant +sol-socket+ #+darwin #xFFFF #+linux 1 #+win32 #xFFFF)
+(defconstant +so-reuseaddr+ #+darwin 4 #+linux 2 #+win32 4)
+(defconstant +so-error+ #+darwin #x1007 #+linux 4 #+win32 #x1007)
+(defconstant +so-rcvtimeo+ #+darwin #x1006 #+linux 20 #+win32 #x1006)
+(defconstant +so-sndtimeo+ #+darwin #x1005 #+linux 21 #+win32 #x1005)
+(defconstant +pollin+ #-win32 1 #+win32 #x0100)
+(defconstant +pollpri+ #-win32 2 #+win32 #x0400)
+(defconstant +pollout+ #-win32 4 #+win32 #x0010)
+(defconstant +pollerr+ #-win32 8 #+win32 #x0001)
+(defconstant +pollhup+ #-win32 16 #+win32 #x0002)
+(defconstant +pollnval+ #-win32 32 #+win32 #x0004)
+(defconstant +einprogress+ #-win32 sb-posix:einprogress #+win32 10035)
 
-(sb-alien:define-alien-routine ("socket" %socket) sb-alien:int
-  (domain sb-alien:int) (type sb-alien:int) (protocol sb-alien:int))
-(sb-alien:define-alien-routine ("connect" %connect) sb-alien:int
-  (fd sb-alien:int) (addr sb-sys:system-area-pointer) (len sb-alien:unsigned-int))
-(sb-alien:define-alien-routine ("bind" %bind) sb-alien:int
-  (fd sb-alien:int) (addr sb-sys:system-area-pointer) (len sb-alien:unsigned-int))
-(sb-alien:define-alien-routine ("listen" %listen) sb-alien:int
-  (fd sb-alien:int) (backlog sb-alien:int))
-(sb-alien:define-alien-routine ("accept" %accept) sb-alien:int
-  (fd sb-alien:int) (addr sb-sys:system-area-pointer) (len sb-sys:system-area-pointer))
-(sb-alien:define-alien-routine ("setsockopt" %setsockopt) sb-alien:int
-  (fd sb-alien:int) (level sb-alien:int) (name sb-alien:int) (val sb-sys:system-area-pointer) (len sb-alien:unsigned-int))
-(sb-alien:define-alien-routine ("getsockopt" %getsockopt) sb-alien:int
-  (fd sb-alien:int) (level sb-alien:int) (name sb-alien:int) (val sb-sys:system-area-pointer) (len sb-sys:system-area-pointer))
-(sb-alien:define-alien-routine ("poll" %poll) sb-alien:int
-  (fds sb-sys:system-area-pointer) (n sb-alien:unsigned-int) (timeout sb-alien:int))
-(sb-alien:define-alien-routine ("socketpair" %socketpair) sb-alien:int
-  (domain sb-alien:int) (type sb-alien:int) (protocol sb-alien:int) (fds sb-sys:system-area-pointer))
-(sb-alien:define-alien-routine ("pipe" %pipe) sb-alien:int (fds sb-sys:system-area-pointer))
-(sb-alien:define-alien-routine ("getaddrinfo" %getaddrinfo) sb-alien:int
-  (host sb-alien:c-string) (port sb-alien:c-string) (hints sb-sys:system-area-pointer) (res sb-sys:system-area-pointer))
-(sb-alien:define-alien-routine ("freeaddrinfo" %freeaddrinfo) sb-alien:void (ai sb-sys:system-area-pointer))
-(sb-alien:define-alien-routine ("shutdown" %shutdown) sb-alien:int (fd sb-alien:int) (how sb-alien:int))
+#-win32
+(progn
+  (sb-alien:define-alien-routine ("socket" %socket) sb-alien:int
+    (domain sb-alien:int) (type sb-alien:int) (protocol sb-alien:int))
+  (sb-alien:define-alien-routine ("connect" %connect) sb-alien:int
+    (fd sb-alien:int) (addr sb-sys:system-area-pointer) (len sb-alien:unsigned-int))
+  (sb-alien:define-alien-routine ("bind" %bind) sb-alien:int
+    (fd sb-alien:int) (addr sb-sys:system-area-pointer) (len sb-alien:unsigned-int))
+  (sb-alien:define-alien-routine ("listen" %listen) sb-alien:int
+    (fd sb-alien:int) (backlog sb-alien:int))
+  (sb-alien:define-alien-routine ("accept" %accept) sb-alien:int
+    (fd sb-alien:int) (addr sb-sys:system-area-pointer) (len sb-sys:system-area-pointer))
+  (sb-alien:define-alien-routine ("setsockopt" %setsockopt) sb-alien:int
+    (fd sb-alien:int) (level sb-alien:int) (name sb-alien:int) (val sb-sys:system-area-pointer) (len sb-alien:unsigned-int))
+  (sb-alien:define-alien-routine ("getsockopt" %getsockopt) sb-alien:int
+    (fd sb-alien:int) (level sb-alien:int) (name sb-alien:int) (val sb-sys:system-area-pointer) (len sb-sys:system-area-pointer))
+  (sb-alien:define-alien-routine ("poll" %poll) sb-alien:int
+    (fds sb-sys:system-area-pointer) (n sb-alien:unsigned-int) (timeout sb-alien:int))
+  (sb-alien:define-alien-routine ("socketpair" %socketpair) sb-alien:int
+    (domain sb-alien:int) (type sb-alien:int) (protocol sb-alien:int) (fds sb-sys:system-area-pointer))
+  (sb-alien:define-alien-routine ("pipe" %pipe) sb-alien:int (fds sb-sys:system-area-pointer))
+  (sb-alien:define-alien-routine ("getaddrinfo" %getaddrinfo) sb-alien:int
+    (host sb-alien:c-string) (port sb-alien:c-string) (hints sb-sys:system-area-pointer) (res sb-sys:system-area-pointer))
+  (sb-alien:define-alien-routine ("freeaddrinfo" %freeaddrinfo) sb-alien:void (ai sb-sys:system-area-pointer))
+  (sb-alien:define-alien-routine ("shutdown" %shutdown) sb-alien:int (fd sb-alien:int) (how sb-alien:int)))
+
+#+win32
+(defun %shutdown (fd how)
+  (let ((s (win-sock-handle fd)))
+    (if s (win-wsa-shutdown s how) -1)))
+
+#+win32
+(defun net-sock-read (fd buf start end)
+  (declare (type octets buf) (type index start end))
+  (let ((s (win-sock-handle fd)))
+    (unless s (zfail "Sys"))
+    (let ((r (sb-sys:with-pinned-objects (buf)
+               (win-wsa-recv s (sb-sys:sap+ (sb-sys:vector-sap buf) start) (- end start) 0))))
+      (if (>= r 0) r (zfail "Sys")))))
+
+#+win32
+(defun net-sock-write-some (fd buf start end)
+  (declare (type octets buf) (type index start end))
+  (let ((s (win-sock-handle fd)))
+    (unless s (return-from net-sock-write-some nil))
+    (let ((r (sb-sys:with-pinned-objects (buf)
+               (win-wsa-send s (sb-sys:sap+ (sb-sys:vector-sap buf) start) (- end start) 0))))
+      (if (>= r 0) r nil))))
+
+#+win32
+(defun net-sock-read-nb (fd buf start len)
+  "Non-blocking read on socket FD: >=0 bytes, -1 on wouldblock, -2 on error."
+  (declare (type octets buf) (type fixnum start len))
+  (let ((s (win-sock-handle fd)))
+    (unless s (return-from net-sock-read-nb -2))
+    (let ((r (sb-sys:with-pinned-objects (buf)
+               (win-wsa-recv s (sb-sys:sap+ (sb-sys:vector-sap buf) start) len 0))))
+      (if (>= r 0)
+          r
+          (let ((e (win-wsa-get-last-error)))
+            (if (or (= e +win-wsaewouldblock+) (= e +win-wsaeintr+)) -1 -2))))))
+
+#+win32
+(defun net-sock-write-nb (fd buf start len)
+  "Non-blocking write on socket FD: >=0 bytes, -1 on wouldblock, -2 on error."
+  (declare (type octets buf) (type fixnum start len))
+  (let ((s (win-sock-handle fd)))
+    (unless s (return-from net-sock-write-nb -2))
+    ;; Cap each Winsock send to 64 KiB so AFD.sys does not buffer an entire
+    ;; multi-megabyte write past SO_SNDBUF and defeat non-blocking backpressure.
+    (let* ((chunk (min len 65536))
+           (r (sb-sys:with-pinned-objects (buf)
+                (win-wsa-send s (sb-sys:sap+ (sb-sys:vector-sap buf) start) chunk 0))))
+      (if (>= r 0)
+          r
+          (let ((e (win-wsa-get-last-error)))
+            (if (or (= e +win-wsaewouldblock+) (= e +win-wsaeintr+)) -1 -2))))))
 
 ;;; ------------------------------------------------------------ addresses
 
@@ -81,6 +135,13 @@
 
 (defun net-socket (family &optional (type +sock-stream+))
   "A new socket (close-on-exec), or nil."
+  #+win32
+  (progn
+    (win-wsa-init)
+    (let ((s (win-wsa-socket family type 0)))
+      (unless (= s +win-invalid-socket+)
+        (win-sock-register s))))
+  #-win32
   (let ((fd (%socket family type 0)))
     (when (>= fd 0)
       (ignore-errors (sb-posix:fcntl fd sb-posix:f-setfd 1))
@@ -88,17 +149,39 @@
 
 (defun net-connect-raw (fd sa)
   "connect(2) with SA octets; 0 or -1 with errno."
+  #+win32
+  (let ((s (win-sock-handle fd)))
+    (if s (with-octets-sap (p sa) (win-wsa-connect s p (length sa))) -1))
+  #-win32
   (loop
     (let ((r (with-octets-sap (p sa) (%connect fd p (length sa)))))
       (unless (and (< r 0) (= (sys-errno) +eintr+)) (return r)))))
 
 (defun net-bind (fd sa)
+  #+win32
+  (let ((s (win-sock-handle fd)))
+    (if s (with-octets-sap (p sa) (win-wsa-bind s p (length sa))) -1))
+  #-win32
   (with-octets-sap (p sa) (%bind fd p (length sa))))
 
-(defun net-listen (fd backlog) (%listen fd backlog))
+(defun net-listen (fd backlog)
+  #+win32
+  (let ((s (win-sock-handle fd)))
+    (if s (win-wsa-listen s backlog) -1))
+  #-win32
+  (%listen fd backlog))
 
 (defun net-accept (fd)
   "accept(2): a new descriptor (close-on-exec) or nil."
+  #+win32
+  (if (win-pipe-listener-fd-p fd)
+      (win-pipe-accept fd)
+      (let ((s (win-sock-handle fd)))
+        (when s
+          (let ((cs (win-wsa-accept s (sb-sys:int-sap 0) (sb-sys:int-sap 0))))
+            (unless (= cs +win-invalid-socket+)
+              (win-sock-register cs))))))
+  #-win32
   (loop
     (let ((r (%accept fd (sb-sys:int-sap 0) (sb-sys:int-sap 0))))
       (cond ((>= r 0)
@@ -109,10 +192,17 @@
 (defun net-setsockopt-int (fd level name v)
   (let ((b (make-octets 4)))
     (dotimes (i 4) (setf (aref b i) (ldb (cl:byte 8 (* 8 i)) v)))
+    #+win32
+    (let ((s (win-sock-handle fd)))
+      (if s (with-octets-sap (p b) (win-wsa-setsockopt s level name p 4)) -1))
+    #-win32
     (with-octets-sap (p b) (%setsockopt fd level name p 4))))
 
 (defun net-setsockopt-timeval (fd name ms)
   "SO_RCVTIMEO / SO_SNDTIMEO of MS milliseconds."
+  #+win32
+  (net-setsockopt-int fd +sol-socket+ name ms)
+  #-win32
   (let ((b (make-octets 16)) (sec (floor ms 1000)) (usec (* 1000 (mod ms 1000))))
     (dotimes (i 8) (setf (aref b i) (ldb (cl:byte 8 (* 8 i)) sec)))
     ;; struct timeval: tv_usec is 4 bytes on macOS (suseconds_t int32), 8 on Linux
@@ -123,18 +213,46 @@
   "getsockopt SO_ERROR."
   (let ((b (make-octets 4)) (l (make-octets 4)))
     (setf (aref l 0) 4)
+    #+win32
+    (let ((s (win-sock-handle fd)))
+      (unless s (return-from net-so-error -1))
+      (sb-sys:with-pinned-objects (b l)
+        (win-wsa-getsockopt s +sol-socket+ +so-error+ (sb-sys:vector-sap b) (sb-sys:vector-sap l))))
+    #-win32
     (sb-sys:with-pinned-objects (b l)
       (%getsockopt fd +sol-socket+ +so-error+ (sb-sys:vector-sap b) (sb-sys:vector-sap l)))
     (logior (aref b 0) (ash (aref b 1) 8) (ash (aref b 2) 16) (ash (aref b 3) 24))))
 
 (defun net-set-nonblock (fd on)
   "Set or clear O_NONBLOCK; returns the previous flags."
+  #+win32
+  (let ((s (win-sock-handle fd))
+        (arg (make-octets 4)))
+    (when s
+      (win-set-u32le arg 0 (if on 1 0))
+      (sb-sys:with-pinned-objects (arg)
+        (win-wsa-ioctlsocket s +win-fionbio+ (sb-sys:vector-sap arg))))
+    nil)
+  #-win32
   (let ((fl (sb-posix:fcntl fd sb-posix:f-getfl)))
     (sb-posix:fcntl fd sb-posix:f-setfl (if on (logior fl sb-posix:o-nonblock) (logandc2 fl sb-posix:o-nonblock)))
     fl))
 
 (defun net-socketpair ()
-  "Two connected Unix stream sockets, or nil."
+  "Two connected stream sockets, or nil."
+  #+win32
+  (multiple-value-bind (a b) (win-tcp-pair)
+    (when a
+      ;; Keep loopback socketpair buffers modest (64 KiB) to match POSIX socketpair backpressure.
+      (let ((sz (make-octets 4)))
+        (win-set-u32le sz 0 65536)
+        (sb-sys:with-pinned-objects (sz)
+          (win-wsa-setsockopt a +sol-socket+ #x1001 (sb-sys:vector-sap sz) 4) ; SO_SNDBUF
+          (win-wsa-setsockopt a +sol-socket+ #x1002 (sb-sys:vector-sap sz) 4) ; SO_RCVBUF
+          (win-wsa-setsockopt b +sol-socket+ #x1001 (sb-sys:vector-sap sz) 4)
+          (win-wsa-setsockopt b +sol-socket+ #x1002 (sb-sys:vector-sap sz) 4)))
+      (list (win-sock-register a) (win-sock-register b))))
+  #-win32
   (let ((b (make-octets 8)))
     (when (zerop (with-octets-sap (p b) (%socketpair +af-unix+ +sock-stream+ 0 p)))
       (flet ((rd (o) (logior (aref b o) (ash (aref b (+ o 1)) 8) (ash (aref b (+ o 2)) 16) (ash (aref b (+ o 3)) 24))))
@@ -142,6 +260,8 @@
 
 (defun net-pipe ()
   "A pipe (read-fd write-fd), both close-on-exec, or nil."
+  #+win32 (net-socketpair)
+  #-win32
   (let ((b (make-octets 8)))
     (when (zerop (with-octets-sap (p b) (%pipe p)))
       (flet ((rd (o) (logior (aref b o) (ash (aref b (+ o 1)) 8) (ash (aref b (+ o 2)) 16) (ash (aref b (+ o 3)) 24))))
@@ -155,6 +275,33 @@
   "poll(2) on the descriptors in the vector FDS with the matching EVENTS;
 returns (values count revents-vector). A descriptor of -1 is ignored by
 the kernel, as in C. EINTR counts as 0 ready (Zig retries in its loop)."
+  #+win32
+  (let* ((n (length fds))
+         (rev (make-array n :element-type 'fixnum :initial-element 0))
+         (valid 0)
+         (buf (make-octets (* 16 (max n 1)))))
+    (dotimes (i n)
+      (let* ((fd (elt fds i))
+             (ev (elt events i))
+             (s (and (win-sock-p fd) (win-sock-handle fd)))
+             (o (* 16 i)))
+        (if s
+            (progn
+              (incf valid)
+              (win-set-u64le buf o s)
+              (setf (aref buf (+ o 8)) (ldb (cl:byte 8 0) ev)
+                    (aref buf (+ o 9)) (ldb (cl:byte 8 8) ev)))
+            (win-set-u64le buf o +win-invalid-socket+))))
+    (when (zerop valid)
+      (when (> timeout-ms 0) (sys-sleep-ms timeout-ms))
+      (return-from net-poll (values 0 rev)))
+    (let ((r (with-octets-sap (p buf) (win-wsa-poll p n timeout-ms))))
+      (when (< r 0) (setf r 0))
+      (dotimes (i n)
+        (let ((o (* 16 i)))
+          (setf (aref rev i) (logior (aref buf (+ o 10)) (ash (aref buf (+ o 11)) 8)))))
+      (values r rev)))
+  #-win32
   (let* ((n (length fds))
          (buf (make-octets (* 8 (max n 1)))))
     (dotimes (i n)
@@ -183,13 +330,15 @@ the kernel, as in C. EINTR counts as 0 ready (Zig retries in its loop)."
 (defun net-resolve (host port &key passive)
   "getaddrinfo(HOST, PORT) for stream sockets: a list of net-addr, or nil
 when the name does not resolve. HOST nil means any (with PASSIVE)."
+  #+win32 (win-wsa-init)
   (let ((hints (make-octets 64)) (res (make-octets 8)))
     ;; struct addrinfo: flags, family, socktype, protocol (ints), then
-    ;; addrlen (socklen_t), and on macOS canonname before addr; on Linux addr first
+    ;; addrlen (socklen_t), and on macOS/Windows canonname before addr; on Linux addr first
     (setf (aref hints 8) +sock-stream+)
     (when passive (setf (aref hints 0) 1))
     (let ((rc (sb-sys:with-pinned-objects (hints res)
-                (%getaddrinfo host port (sb-sys:vector-sap hints) (sb-sys:vector-sap res)))))
+                (#+win32 win-wsa-getaddrinfo #-win32 %getaddrinfo
+                 host port (sb-sys:vector-sap hints) (sb-sys:vector-sap res)))))
       (unless (zerop rc) (return-from net-resolve nil))
       (let* ((head (sb-sys:sap-ref-sap (sb-sys:vector-sap res) 0))
              (out '()))
@@ -198,17 +347,29 @@ when the name does not resolve. HOST nil means any (with PASSIVE)."
                    until (zerop (sb-sys:sap-int ai))
                    do (let* ((family (sb-sys:signed-sap-ref-32 ai 4))
                              (addrlen (sb-sys:sap-ref-32 ai 16))
-                             (addr (sb-sys:sap-ref-sap ai (if +sys-is-macos+ 32 24)))
+                             (addr (sb-sys:sap-ref-sap ai (if (or +sys-is-macos+ +sys-is-windows+) 32 24)))
                              (next (sb-sys:sap-ref-sap ai 40))
                              (sa (make-octets addrlen)))
                         (dotimes (i addrlen) (setf (aref sa i) (sb-sys:sap-ref-8 addr i)))
                         (push (make-net-addr :family family :sa sa) out)
                         (setf ai next)))
-          (%freeaddrinfo head))
+          (#+win32 win-wsa-freeaddrinfo #-win32 %freeaddrinfo head))
         (nreverse out)))))
 
 (defun net-connect-timeout (fd sa ms)
   "Non-blocking connect with a poll timeout; true when connected."
+  #+win32
+  (progn
+    (net-set-nonblock fd t)
+    (unwind-protect
+         (if (zerop (net-connect-raw fd sa))
+             t
+             (let ((e (win-wsa-get-last-error)))
+               (and (or (= e +win-wsaewouldblock+) (= e +win-wsaeinprogress+))
+                    (> (net-poll1 fd +pollout+ ms) 0)
+                    (zerop (net-so-error fd)))))
+      (net-set-nonblock fd nil)))
+  #-win32
   (let ((fl (sb-posix:fcntl fd sb-posix:f-getfl)))
     (sb-posix:fcntl fd sb-posix:f-setfl (logior fl sb-posix:o-nonblock))
     (unwind-protect

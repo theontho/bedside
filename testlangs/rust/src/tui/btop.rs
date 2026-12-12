@@ -2166,7 +2166,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::config::{Config, Host};
     use crate::proto::{Conn, Stream};
-    use std::os::unix::net::UnixStream;
+    use crate::sys::LocalStream as UnixStream;
 
     #[test]
     fn plan_boxes_tile_the_screen_at_every_size() {

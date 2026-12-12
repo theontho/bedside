@@ -203,7 +203,10 @@ random/boundary bytes, insertions, deletions and runs of bytes >= 0x80
 (defun dev-fuzz-wal (iters seed)
   "WAL replay with CRC-valid mutated records (wild deltas, bad ids, huge counts)."
   (setf *dev-rng-state* seed)
-  (let ((root (zfmt "{s}/vitals-lisp-fuzzwal-{d}" (string-right-trim "/" (or (sys-getenv "TMPDIR") "/tmp"))
+  (let ((root (zfmt "{s}/vitals-lisp-fuzzwal-{d}"
+                    (string-right-trim "/\\" (or (sys-getenv "TMPDIR")
+                                                 #+win32 (sys-getenv "TEMP")
+                                                 "/tmp"))
                     (sb-posix:getpid)))
         (recovered 0)
         (hour 1796594400))
@@ -259,11 +262,15 @@ random/boundary bytes, insertions, deletions and runs of bytes >= 0x80
 ;;; ------------------------------------------------------------ benchmarks (zig/src/main.zig)
 
 (defun dev-thread-cpu-ns ()
+  #+win32 (win-thread-cpu-ns)
+  #-win32
   (multiple-value-bind (sec nsec) (sb-unix:clock-gettime #+darwin 16 #-darwin 3) ; CLOCK_THREAD_CPUTIME_ID
     (+ (* sec 1000000000) nsec)))
 
 (defun dev-rusage-us ()
   "User plus system CPU of this process, in microseconds."
+  #+win32 (win-process-cpu-us)
+  #-win32
   (multiple-value-bind (ok utime stime) (sb-unix:unix-getrusage sb-unix:rusage_self)
     (declare (ignore ok))
     (+ utime stime)))

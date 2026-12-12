@@ -152,7 +152,8 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.theontho.vitals-swif
 
 Example: `vitals-swift --host 100.64.0.2:7783`, or `vitals-zig --host 100.64.0.2:7783`.
 
-See `docs/COMPARISON.md` for how the Swift version compares with the others.
+See `docs/COMPARISON.md` for how the Swift version compares with the others,
+and `docs/WINDOWS.md` for the native Windows 11 evaluation and toolchain blocker.
 
 ## License
 

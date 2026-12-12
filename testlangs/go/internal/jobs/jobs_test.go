@@ -206,8 +206,8 @@ func TestTrackerFakeCgroup(t *testing.T) {
 		t.Fatal("series")
 	}
 	// the cgroup goes away: the job finishes > 10 s later
-	os.RemoveAll(unit)
 	closeJob(j)
+	os.RemoveAll(unit)
 	now++
 	for i := 0; i < 8; i++ {
 		now += 2

@@ -121,8 +121,17 @@ interval = inf
   (let ((fds (net-socketpair)))
     (check fds)
     (sys-close (second fds))
-    (let ((cn (make-proto-conn (first fds))))
-      (check (handler-case (progn (proto-conn-send cn (format nil "~C~C~C~Ci" (code-char 1) (code-char 0) (code-char 0) (code-char 0))) nil)
+    (let ((cn (make-proto-conn (first fds)))
+          (frame (format nil "~C~C~C~Ci" (code-char 1) (code-char 0) (code-char 0) (code-char 0))))
+      (check (handler-case
+                 (progn
+                   #+win32
+                   ;; Loopback TCP buffers the first small send before the closed peer sends RST.
+                   (dotimes (i 10 nil)
+                     (proto-conn-send cn frame)
+                     (sys-sleep-ms 10))
+                   #-win32
+                   (progn (proto-conn-send cn frame) nil))
                (zig-error () t)))
       (check (proto-conn-broken cn))
       (proto-conn-deinit cn))))

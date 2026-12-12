@@ -27,17 +27,24 @@
 #if defined(__linux__)
 #define VITALS_LINUX 1
 #define VITALS_MACOS 0
+#define VITALS_WINDOWS 0
 #elif defined(__APPLE__)
 #define VITALS_LINUX 0
 #define VITALS_MACOS 1
+#define VITALS_WINDOWS 0
+#elif defined(_WIN32)
+#define VITALS_LINUX 0
+#define VITALS_MACOS 0
+#define VITALS_WINDOWS 1
 #else
-#error "vitals supports Linux and macOS"
+#error "vitals supports Linux, macOS and Windows"
 #endif
 
 namespace vitals {
 
 inline constexpr bool kLinux = VITALS_LINUX;
 inline constexpr bool kMacos = VITALS_MACOS;
+inline constexpr bool kWindows = VITALS_WINDOWS;
 inline constexpr std::string_view kVersion = "0.1.0";
 inline constexpr int64_t kMissing = std::numeric_limits<int64_t>::min();
 inline constexpr int32_t kNone32 = std::numeric_limits<int32_t>::min();
@@ -85,6 +92,52 @@ private:
 
 // open(2) with O_CLOEXEC added; an invalid Fd (errno set) on failure.
 Fd open_fd(const std::string& path, int flags, mode_t mode = 0);
+// Non-blocking exclusive lock on fd (flock on Unix, LockFileEx on Windows).
+bool lock_file_nb(int fd);
+
+#if VITALS_WINDOWS
+using RawSock = uintptr_t;
+inline constexpr RawSock kInvalidSock = ~uintptr_t{0};
+
+// Owns a Winsock2 SOCKET; closes it on destruction. Move-only.
+class SockFd {
+public:
+    SockFd() = default;
+    explicit SockFd(RawSock s) noexcept : s_(s) {}
+    ~SockFd() { reset(); }
+    SockFd(SockFd&& o) noexcept : s_(o.release()) {}
+    SockFd& operator=(SockFd&& o) noexcept {
+        if (this != &o) reset(o.release());
+        return *this;
+    }
+    SockFd(const SockFd&) = delete;
+    SockFd& operator=(const SockFd&) = delete;
+
+    [[nodiscard]] RawSock get() const noexcept { return s_; }
+    [[nodiscard]] bool valid() const noexcept { return s_ != kInvalidSock; }
+    explicit operator bool() const noexcept { return s_ != kInvalidSock; }
+    RawSock release() noexcept { return std::exchange(s_, kInvalidSock); }
+    void reset(RawSock s = kInvalidSock) noexcept;
+
+private:
+    RawSock s_ = kInvalidSock;
+};
+#else
+using RawSock = int;
+inline constexpr RawSock kInvalidSock = -1;
+using SockFd = Fd;
+#endif
+
+// Ensure Winsock2 is initialized (no-op on Unix).
+void sock_init();
+ssize_t sock_read(RawSock s, void* buf, size_t len);
+ssize_t sock_write(RawSock s, const void* buf, size_t len);
+bool sock_would_block();
+Result<> sock_write_all(RawSock s, std::string_view data);
+ssize_t sock_read_append(RawSock s, std::string& out, size_t min_room = 65536);
+void sock_set_nonblock(RawSock s, bool nb = true);
+// Connected socket pair (socketpair on Unix, loopback TCP pair on Windows).
+std::optional<std::pair<SockFd, SockFd>> sock_pair();
 
 // Runs a callable at scope exit (for C APIs without a dedicated RAII type).
 template <class F>
@@ -230,6 +283,8 @@ std::optional<std::string> read_small(const std::string& path, size_t cap = 4096
 Result<> write_all(int fd, std::string_view data);
 // Write dir/.tmp-name, fsync, rename to dir/name, fsync dir.
 Result<> write_atomic(const std::string& dir, const std::string& name, std::string_view data);
+// Atomic replace rename (MoveFileExW MOVEFILE_REPLACE_EXISTING on Windows).
+Result<> rename_replace(const std::string& from, const std::string& to);
 Result<> mkdirp(const std::string& path);
 bool path_exists(const std::string& path);
 int64_t file_size(const std::string& path);  // -1 when missing

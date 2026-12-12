@@ -382,9 +382,10 @@ are ignored. Returns (values n header rows) with at most MAX-ROWS rows
 (defun procs-users-name (u uid)
   (or (gethash uid (procs-users-map u))
       (setf (gethash uid (procs-users-map u))
-            (let ((pw (ignore-errors (sb-posix:getpwuid uid))))
+            (let ((pw #-win32 (ignore-errors (sb-posix:getpwuid uid)) #+win32 nil))
               (if pw
-                  (sys-utf8-prefix (sb-posix:passwd-name pw) 23)
+                  #-win32 (sys-utf8-prefix (sb-posix:passwd-name pw) 23)
+                  #+win32 (zfmt "{d}" uid)
                   (zfmt "{d}" uid))))))
 
 ;;; ---------------------------------------------------------------- scan period
@@ -627,6 +628,7 @@ CPU package power for the Linux energy estimate (nil: none)."
     (setf (procs-scanner-unreadable s) 0)
     #+linux (procs-scanner-scan-linux s dt cpu-w)
     #+darwin (procs-scanner-scan-mac s dt)
+    #+win32 (procs-scanner-scan-win s dt)
     (procs-scanner-close-fds s (procs-scanner-prev s)) ; processes that are gone
     (rotatef (procs-scanner-prev s) (procs-scanner-next s))
     (setf (procs-scanner-window-s s) dt
@@ -642,6 +644,38 @@ CPU package power for the Linux energy estimate (nil: none)."
             do (let ((r (gethash (procs-proc-pid p) (procs-scanner-net-rates s))))
                  (when r
                    (setf (procs-proc-rx p) (car r) (procs-proc-tx p) (cdr r)))))))
+  nil)
+
+#+win32
+(defvar *procs-win-buf* (cons nil nil))
+
+#+win32
+(defun procs-scanner-scan-win (s dt)
+  (let ((prev-map (procs-scanner-prev s))
+        (next-map (procs-scanner-next s))
+        (list (procs-scanner-list s)))
+    (win-scan-procs *procs-win-buf*
+                    (lambda (wp)
+                      (let* ((pid (win-proc-info-pid wp))
+                             (start (win-proc-info-start wp))
+                             (cpu-ns (win-proc-info-cpu-ns wp))
+                             (rd (win-proc-info-rd wp))
+                             (wr (win-proc-info-wr wp))
+                             (old (gethash pid prev-map))
+                             (same (and old (= (procs-prev-start old) start)))
+                             (cpu-pct (when (and same (> dt 0d0) (>= cpu-ns (procs-prev-cpu old)))
+                                        (coerce (* 100d0 (/ (f64 (- cpu-ns (procs-prev-cpu old))) (* dt 1d9))) 'single-float)))
+                             (rd-s (when (and same (> dt 0d0) (procs-prev-rd old) (>= rd (procs-prev-rd old)))
+                                     (/ (f64 (- rd (procs-prev-rd old))) dt)))
+                             (wr-s (when (and same (> dt 0d0) (procs-prev-wr old) (>= wr (procs-prev-wr old)))
+                                     (/ (f64 (- wr (procs-prev-wr old))) dt))))
+                        (setf (gethash pid next-map)
+                              (make-procs-prev :start start :cpu cpu-ns :rd rd :wr wr))
+                        (vector-push-extend
+                         (make-procs-proc :pid pid :cpu cpu-pct :mem (win-proc-info-mem wp)
+                                          :rd rd-s :wr wr-s
+                                          :name (sys-utf8-prefix (win-proc-info-name wp) 32))
+                         list)))))
   nil)
 
 #+linux

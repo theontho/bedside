@@ -81,7 +81,8 @@ export function defaults(): Config {
 export const APP = "vitals-ts";
 
 export function homePath(rel: string): string {
-  return `${sys.getenv("HOME") ?? "/tmp"}/${rel}`;
+  const home = sys.getenv("HOME") ?? (sys.isWindows ? sys.getenv("USERPROFILE") : undefined) ?? (sys.isWindows ? sys.getenv("TEMP") ?? "C:/Temp" : "/tmp");
+  return `${home}/${rel}`;
 }
 
 function expand(p: string): string {
@@ -93,8 +94,13 @@ export function load(path: string | null): Config {
   const cfg = defaults();
   let p = path;
   if (p === null) {
-    const x = sys.getenv("XDG_CONFIG_HOME");
-    p = x !== undefined ? `${x}/${APP}/config.toml` : homePath(`.config/${APP}/config.toml`);
+    if (sys.isWindows) {
+      const appData = sys.getenv("APPDATA");
+      p = appData !== undefined ? `${appData}\\${APP}\\config.toml` : homePath(`.config/${APP}/config.toml`);
+    } else {
+      const x = sys.getenv("XDG_CONFIG_HOME");
+      p = x !== undefined ? `${x}/${APP}/config.toml` : homePath(`.config/${APP}/config.toml`);
+    }
   }
   let text = "";
   try {
@@ -104,8 +110,13 @@ export function load(path: string | null): Config {
   }
   apply(cfg, text);
   if (cfg.data_dir.length === 0) {
-    const x = sys.getenv("XDG_STATE_HOME");
-    cfg.data_dir = x !== undefined ? `${x}/${APP}` : homePath(`.local/state/${APP}`);
+    if (sys.isWindows) {
+      const localAppData = sys.getenv("LOCALAPPDATA");
+      cfg.data_dir = localAppData !== undefined ? `${localAppData}\\${APP}` : homePath(`.local/state/${APP}`);
+    } else {
+      const x = sys.getenv("XDG_STATE_HOME");
+      cfg.data_dir = x !== undefined ? `${x}/${APP}` : homePath(`.local/state/${APP}`);
+    }
   }
   if (cfg.socket.length === 0) cfg.socket = defaultSocket(cfg.data_dir);
   if (cfg.agent_coord_dir.length === 0) cfg.agent_coord_dir = homePath(".local/state/agent-coord");
@@ -118,6 +129,7 @@ export function load(path: string | null): Config {
 }
 
 export function defaultSocket(dataDir: string): string {
+  if (sys.isWindows) return `\\\\.\\pipe\\${APP}`;
   const x = sys.getenv("XDG_RUNTIME_DIR");
   if (x !== undefined) return `${x}/${APP}.sock`;
   return `${dataDir}/sock`;

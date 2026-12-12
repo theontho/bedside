@@ -49,12 +49,20 @@ public final class Daemon {
 
     static final class Listener {
         final ServerSocketChannel ch;
+        final WinPipe.Listener pipe;
         final boolean tcp;
         SelectionKey key;
 
         Listener(ServerSocketChannel ch, boolean tcp) {
             this.ch = ch;
+            this.pipe = null;
             this.tcp = tcp;
+        }
+
+        Listener(WinPipe.Listener pipe) {
+            this.ch = null;
+            this.pipe = pipe;
+            this.tcp = false;
         }
     }
 
@@ -76,6 +84,19 @@ public final class Daemon {
         }
 
         void listenUnix(String path) {
+            if (Sys.IS_WINDOWS) {
+                if (path.length() >= 511) throw new VErr("NameTooLong");
+                WinPipe.Listener pl = WinPipe.Listener.bind(path);
+                try {
+                    Listener l = new Listener(pl);
+                    l.key = pl.source.register(sel, SelectionKey.OP_READ, l);
+                    listeners.add(l);
+                } catch (IOException e) {
+                    pl.close();
+                    throw new VErr("Listen");
+                }
+                return;
+            }
             try {
                 SocketChannel probe = Proto.connect(path);
                 try { probe.close(); } catch (IOException e) { /* ignore */ }
@@ -159,7 +180,10 @@ public final class Daemon {
         }
 
         void deinit() {
-            for (Listener l : listeners) try { l.ch.close(); } catch (IOException e) { /* ignore */ }
+            for (Listener l : listeners) {
+                if (l.pipe != null) l.pipe.close();
+                else if (l.ch != null) try { l.ch.close(); } catch (IOException e) { /* ignore */ }
+            }
             for (Client c : clients) freeClient(c);
             clients.clear();
             if (!socketPath.isEmpty()) Sys.unlink(socketPath);
@@ -172,6 +196,13 @@ public final class Daemon {
         }
 
         void accept(Listener l) {
+            if (l.pipe != null) {
+                while (true) {
+                    SocketChannel ch = l.pipe.accept();
+                    if (ch == null) return;
+                    addClient(ch, false, Sys.monoNs());
+                }
+            }
             while (true) {
                 SocketChannel ch;
                 try {
@@ -323,6 +354,7 @@ public final class Daemon {
     Plug plug;
     String host;
     java.nio.channels.FileChannel lockCh;
+    java.nio.channels.FileLock lockObj;
     long lastInfoNs = 0;
     long ticks = 0;
     long sampleNsTotal = 0;
@@ -338,10 +370,31 @@ public final class Daemon {
         Sys.mkdirp(cfg.dataDir);
         String lp = cfg.dataDir + "/lock";
         if (lp.length() >= 1023) throw new VErr("NameTooLong");
-        int fd = Native.open(lp, Native.O_RDWR | Native.O_CREAT, 0600);
-        if (fd < 0) throw new VErr(Sys.exists(lp) ? "Access" : "NotFound");
-        lockFd = fd;
-        if (Native.flock(fd, Native.LOCK_EX | Native.LOCK_NB) != 0) throw new VErr("AlreadyRunning");
+        if (Sys.IS_WINDOWS) {
+            try {
+                lockCh = java.nio.channels.FileChannel.open(java.nio.file.Path.of(lp),
+                        java.nio.file.StandardOpenOption.READ,
+                        java.nio.file.StandardOpenOption.WRITE,
+                        java.nio.file.StandardOpenOption.CREATE);
+                lockObj = lockCh.tryLock();
+            } catch (java.nio.file.AccessDeniedException e) {
+                throw new VErr("Access");
+            } catch (java.nio.channels.OverlappingFileLockException e) {
+                lockObj = null;
+            } catch (IOException e) {
+                throw new VErr("Sys");
+            }
+            if (lockObj == null) {
+                if (lockCh != null) try { lockCh.close(); } catch (IOException e) { /* ignore */ }
+                lockCh = null;
+                throw new VErr("AlreadyRunning");
+            }
+        } else {
+            int fd = Native.open(lp, Native.O_RDWR | Native.O_CREAT, 0600);
+            if (fd < 0) throw new VErr(Sys.exists(lp) ? "Access" : "NotFound");
+            lockFd = fd;
+            if (Native.flock(fd, Native.LOCK_EX | Native.LOCK_NB) != 0) throw new VErr("AlreadyRunning");
+        }
         db = new Db(cfg.dataDir, cfg.tiers, reg);
         db.syncEveryNs = cfg.fsyncSeconds * 1_000_000_000L;
         col = Collector.create(reg);
@@ -363,6 +416,8 @@ public final class Daemon {
         server.deinit();
         col.close();
         db.deinit();
+        if (lockObj != null) try { lockObj.release(); } catch (IOException e) { /* ignore */ }
+        if (lockCh != null) try { lockCh.close(); } catch (IOException e) { /* ignore */ }
         if (lockFd >= 0) Native.close(lockFd);
     }
 

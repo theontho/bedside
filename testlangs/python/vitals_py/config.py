@@ -65,6 +65,9 @@ APP = "vitals-py"
 
 
 def home_path(rel: str) -> str:
+    if util.IS_WINDOWS:
+        base = os.environ.get("USERPROFILE") or os.path.expanduser("~")
+        return os.path.join(base, rel)
     return f"{os.environ.get('HOME', '/tmp')}/{rel}"
 
 
@@ -73,6 +76,9 @@ def _expand(p: str) -> str:
 
 
 def default_socket(data_dir: str) -> str:
+    if util.IS_WINDOWS:
+        who = os.environ.get("USERNAME", "user")
+        return rf"\\.\pipe\{APP}-{who}"
     x = os.environ.get("XDG_RUNTIME_DIR")
     if x is not None:
         return f"{x}/{APP}.sock"
@@ -83,6 +89,9 @@ def load(path: str | None) -> Config:
     cfg = Config()
     if path is not None:
         p = path
+    elif util.IS_WINDOWS:
+        base = os.environ.get("APPDATA") or os.environ.get("LOCALAPPDATA")
+        p = os.path.join(base, APP, "config.toml") if base else home_path(f".config/{APP}/config.toml")
     else:
         x = os.environ.get("XDG_CONFIG_HOME")
         p = f"{x}/{APP}/config.toml" if x is not None else home_path(f".config/{APP}/config.toml")
@@ -94,13 +103,17 @@ def load(path: str | None) -> Config:
         text = ""
     apply(cfg, text)
     if not cfg.data_dir:
-        x = os.environ.get("XDG_STATE_HOME")
-        cfg.data_dir = f"{x}/{APP}" if x is not None else home_path(f".local/state/{APP}")
+        if util.IS_WINDOWS:
+            base = os.environ.get("LOCALAPPDATA")
+            cfg.data_dir = os.path.join(base, APP) if base else home_path(f".local/state/{APP}")
+        else:
+            x = os.environ.get("XDG_STATE_HOME")
+            cfg.data_dir = f"{x}/{APP}" if x is not None else home_path(f".local/state/{APP}")
     if not cfg.socket:
         cfg.socket = default_socket(cfg.data_dir)
     if not cfg.agent_coord_dir:
         cfg.agent_coord_dir = home_path(".local/state/agent-coord")
-    if not cfg.cgroup_root:
+    if not cfg.cgroup_root and not util.IS_WINDOWS:
         uid = os.getuid()
         cfg.cgroup_root = f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"
     cfg.tiers.raw.interval = cfg.interval

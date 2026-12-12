@@ -9,7 +9,6 @@ raw chunk, and the current hour, are skipped. The daemon must not be running.
 """
 from __future__ import annotations
 
-import fcntl
 import lzma
 import os
 import re
@@ -342,10 +341,10 @@ def _err_name(e: BaseException) -> str:
 
 def run(cfg: Any, src_dir: str) -> None:
     util.mkdirp(cfg.data_dir)
-    lock_fd = os.open(f"{cfg.data_dir}/lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    lock_fd = os.open(f"{cfg.data_dir}/lock", os.O_RDWR | os.O_CREAT | util.O_CLOEXEC | util.O_BINARY, 0o600)
     try:
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            util.file_lock_nb(lock_fd)
         except OSError:
             util.eprint(f"vitals: the daemon is using {cfg.data_dir}; stop it first (or import into another --data directory)\n")
             from .report import BadArgs

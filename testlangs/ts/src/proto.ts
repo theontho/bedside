@@ -157,11 +157,22 @@ export function frame(ty: number, payload?: Uint8Array): Uint8Array {
 
 export class ConnError extends Error {}
 
+/** True for Windows named pipe paths (\\.\pipe\... or //./pipe/...). */
+export function isPipePath(s: string): boolean {
+  return s.startsWith("\\\\.\\pipe\\") || s.startsWith("//./pipe/");
+}
+
+export function normalizePipePath(s: string): string {
+  return s.startsWith("//./pipe/") ? `\\\\.\\pipe\\${s.slice(9).replace(/\//g, "\\")}` : s;
+}
+
 /** Parse an address into a socket path or host/port. */
 export function parseAddr(addr: string): { path: string } | { host: string; port: number } {
   let path = addr;
   if (addr.startsWith("unix:")) path = addr.slice(5);
-  if (path.length > 0 && (path[0] === "/" || path[0] === ".")) return { path };
+  if (path.length > 0 && (path[0] === "/" || path[0] === "." || isPipePath(path) || /^[A-Za-z]:[\\/]/.test(path))) {
+    return { path: normalizePipePath(path) };
+  }
   let host = addr;
   let port = "7777";
   const colon = addr.lastIndexOf(":");
@@ -206,7 +217,7 @@ export class Conn {
     const a = parseAddr(addr);
     return new Promise((resolve, reject) => {
       if ("port" in a && a.port < 0) return reject(new ConnError("Resolve"));
-      if ("path" in a && Buffer.byteLength(a.path) >= (sys.isMacos ? 104 : 108)) return reject(new ConnError("NameTooLong"));
+      if ("path" in a && !sys.isWindows && Buffer.byteLength(a.path) >= (sys.isMacos ? 104 : 108)) return reject(new ConnError("NameTooLong"));
       const sock = "path" in a ? net.createConnection({ path: a.path }) : net.createConnection({ host: a.host, port: a.port });
       let done = false;
       const timer = setTimeout(() => {

@@ -179,13 +179,22 @@ public static unsafe class Proto
 
     // ------------------------------------------------------------ connections
 
-    /// Connect to "unix:/path", "/path" or "host:port" (default port 7788).
+    static bool IsLocalPath(string path)
+    {
+        if (path.Length == 0) return false;
+        if (path[0] == '/' || path[0] == '.' || path[0] == '\\') return true;
+        if (Sys.IsWindows && path.Length >= 3 && char.IsAsciiLetter(path[0]) && path[1] == ':' && (path[2] == '\\' || path[2] == '/'))
+            return true;
+        return false;
+    }
+
+    /// Connect to "unix:/path", "/path", "\\.\pipe\name" or "host:port" (default port 7788).
     /// Throws ZErr Resolve / Connect / NameTooLong.
     public static int Connect(string addr)
     {
         string path = addr;
         if (addr.StartsWith("unix:", StringComparison.Ordinal)) path = addr.Substring(5);
-        if (path.Length > 0 && (path[0] == '/' || path[0] == '.')) return ConnectUnix(path);
+        if (IsLocalPath(path)) return ConnectUnix(path);
         string host = addr;
         string port = "7788";
         int colon = addr.LastIndexOf(':');
@@ -296,6 +305,15 @@ public static unsafe class Proto
 
     static int ConnectUnix(string path)
     {
+        if (Sys.IsWindows)
+        {
+            if (WinPipe.IsPipePath(path)) return WinPipe.Connect(path);
+            try { return WinPipe.Connect(path); }
+            catch (ZErr)
+            {
+                if (!System.IO.File.Exists(B.Real(path))) throw;
+            }
+        }
         var sa = UnixAddr(path);
         int fd = Libc.socket(Libc.AF_UNIX, Libc.SOCK_STREAM, 0);
         if (fd < 0) throw new ZErr("Connect");

@@ -3,8 +3,17 @@
 // collector benchmark.
 #include "dev.hpp"
 
+#include "util.hpp"
+
+#if VITALS_WINDOWS
+#include <direct.h>
+#include <io.h>
+#include <process.h>
+#include <windows.h>
+#else
 #include <sys/resource.h>
 #include <unistd.h>
+#endif
 
 #include "collect.hpp"
 #include "import.hpp"
@@ -69,11 +78,23 @@ void mutate(Rng& rng, std::string& b, size_t keep_prefix) {
 void remove_tree_files(const std::string& root) {
     for (const char* sub : {"raw", "1m", "15m"}) {
         const std::string d = tier_dir(root, sub);
-        for (const auto& n : list_dir(d).value_or(std::vector<std::string>{})) ::unlink((d + "/" + n).c_str());
+        for (const auto& n : list_dir(d).value_or(std::vector<std::string>{}))
+#if VITALS_WINDOWS
+            ::_unlink((d + "/" + n).c_str());
+        ::_rmdir(d.c_str());
+#else
+            ::unlink((d + "/" + n).c_str());
         ::rmdir(d.c_str());
+#endif
     }
-    for (const auto& n : list_dir(root).value_or(std::vector<std::string>{})) ::unlink((root + "/" + n).c_str());
+    for (const auto& n : list_dir(root).value_or(std::vector<std::string>{}))
+#if VITALS_WINDOWS
+        ::_unlink((root + "/" + n).c_str());
+    ::_rmdir(root.c_str());
+#else
+        ::unlink((root + "/" + n).c_str());
     ::rmdir(root.c_str());
+#endif
 }
 
 // Decode every series of a chunk; false when anything is malformed.
@@ -237,7 +258,11 @@ void wal_rec(std::string& w, std::string_view p) {
 // WAL replay with CRC-valid mutated records (wild deltas, bad ids, huge counts).
 int dev_fuzz_wal(uint64_t iters, uint64_t seed) {
     Rng rng{seed};
+#if VITALS_WINDOWS
+    const std::string root = std::format("{}/vitals-cpp-fuzzwal-{}", getenv_or("TEMP", "."), ::_getpid());
+#else
     const std::string root = std::format("{}/vitals-cpp-fuzzwal-{}", getenv_or("TMPDIR", "/tmp"), ::getpid());
+#endif
     size_t recovered = 0;
     const int64_t hour = 1796594400;
     for (uint64_t it = 0; it < iters; it++) {
@@ -397,6 +422,23 @@ int dev_bench_sample(size_t n, unsigned pause_ms) {
     (void)(*col)->sample(s);
     (*col)->profile(true, 0);
     const uint64_t t0 = mono_ns();
+#if VITALS_WINDOWS
+    auto proc_cpu_us = []() -> int64_t {
+        FILETIME c{}, e{}, k{}, u{};
+        ::GetProcessTimes(::GetCurrentProcess(), &c, &e, &k, &u);
+        const uint64_t kt = (uint64_t{k.dwHighDateTime} << 32) | k.dwLowDateTime;
+        const uint64_t ut = (uint64_t{u.dwHighDateTime} << 32) | u.dwLowDateTime;
+        return static_cast<int64_t>((kt + ut) / 10);
+    };
+    const int64_t cpu0 = proc_cpu_us();
+    for (size_t i = 0; i < n; i++) {
+        sleep_ms(pause_ms);
+        s.reset(reg.size(), now_s());
+        (void)(*col)->sample(s);
+    }
+    const uint64_t el = mono_ns() - t0 - uint64_t{n} * pause_ms * 1000000ULL;
+    const int64_t cpu_us = proc_cpu_us() - cpu0;
+#else
     rusage r0{}, r1{};
     ::getrusage(RUSAGE_SELF, &r0);
     for (size_t i = 0; i < n; i++) {
@@ -408,6 +450,7 @@ int dev_bench_sample(size_t n, unsigned pause_ms) {
     ::getrusage(RUSAGE_SELF, &r1);
     const int64_t cpu_us = (int64_t{r1.ru_utime.tv_sec} - r0.ru_utime.tv_sec + r1.ru_stime.tv_sec - r0.ru_stime.tv_sec) * 1000000 +
                            (r1.ru_utime.tv_usec - r0.ru_utime.tv_usec) + (r1.ru_stime.tv_usec - r0.ru_stime.tv_usec);
+#endif
     out("{} series, {} samples, avg {} us/sample wall, {} us/sample CPU\n", reg.size(), n, n ? el / n / 1000 : 0,
         n ? div_floor(cpu_us, static_cast<int64_t>(n)) : 0);
     (*col)->profile(false, n);

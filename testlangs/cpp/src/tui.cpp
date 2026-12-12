@@ -1,6 +1,15 @@
 // vitals TUI (tui.zig): data model, daemon connection with reconnect and a
 // per-host cache, zoom queries, local sampling, the event loop and --dump.
 // Views: btop.cpp (default), tui_classic.cpp, fleet.cpp, jobsview.cpp.
+#include "util.hpp"
+
+#if VITALS_WINDOWS
+#include <io.h>
+#include <winsock2.h>
+#include <windows.h>
+#include <psapi.h>
+#include "win_ipc.hpp"
+#else
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -8,6 +17,7 @@
 #include <poll.h>
 #include <sys/resource.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <csignal>
@@ -71,7 +81,11 @@ Style pct_color(OptD p) {
 std::string local_hms(int64_t t) {
     auto tt = static_cast<time_t>(t);
     std::tm tm{};
+#if VITALS_WINDOWS
+    localtime_s(&tm, &tt);
+#else
     localtime_r(&tt, &tm);
+#endif
     return std::format("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
 }
 
@@ -358,7 +372,9 @@ struct HostCache {
 
 namespace {
 volatile sig_atomic_t g_quit = 0;
+#if !VITALS_WINDOWS
 int g_wake_fd = -1;
+#endif
 bool g_no_mouse = false;
 // the terminal set up by run (restored by the signal and crash paths)
 RawTerm* volatile g_active_term = nullptr;
@@ -1481,6 +1497,49 @@ void scroll(App& app, int dir) { vitals::scroll(app, dir); }
 
 namespace {
 
+#if VITALS_WINDOWS
+BOOL WINAPI on_ctrl_event(DWORD type) {
+    if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT || type == CTRL_CLOSE_EVENT || type == CTRL_SHUTDOWN_EVENT) {
+        g_quit = 1;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+void install_tui_signals() { SetConsoleCtrlHandler(on_ctrl_event, TRUE); }
+
+// Non-blocking read of pending VT console input bytes on Windows.
+// Returns > 0 if bytes were read into buf, 0 if none pending, -1 if input closed.
+ssize_t read_console_nb(char* buf, size_t cap, bool& resized) {
+    HANDLE h_in = GetStdHandle(STD_INPUT_HANDLE);
+    if (h_in == nullptr || h_in == INVALID_HANDLE_VALUE) return -1;
+    DWORD mode = 0;
+    if (!GetConsoleMode(h_in, &mode)) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(h_in, nullptr, 0, nullptr, &avail, nullptr)) return 0;
+        if (avail == 0) return 0;
+        DWORD n = 0;
+        if (!ReadFile(h_in, buf, static_cast<DWORD>(std::min<size_t>(cap, avail)), &n, nullptr)) return -1;
+        return static_cast<ssize_t>(n);
+    }
+    for (;;) {
+        DWORD n_ev = 0;
+        if (!GetNumberOfConsoleInputEvents(h_in, &n_ev) || n_ev == 0) return 0;
+        INPUT_RECORD rec{};
+        DWORD peeked = 0;
+        if (!PeekConsoleInputA(h_in, &rec, 1, &peeked) || peeked == 0) return 0;
+        if (rec.EventType == KEY_EVENT) {
+            DWORD n = 0;
+            if (!ReadFile(h_in, buf, static_cast<DWORD>(cap), &n, nullptr)) return -1;
+            return static_cast<ssize_t>(n);
+        }
+        // Consume non-key event (resize, focus, mouse record) so it doesn't block
+        DWORD consumed = 0;
+        ReadConsoleInputA(h_in, &rec, 1, &consumed);
+        if (rec.EventType == WINDOW_BUFFER_SIZE_EVENT) resized = true;
+    }
+}
+#else
 extern "C" void on_signal(int sig) {
     if (sig != SIGWINCH) g_quit = 1;  // TERM, INT, HUP, QUIT
     if (g_wake_fd >= 0) {
@@ -1549,6 +1608,7 @@ void install_tui_signals() {
     act.sa_handler = on_crash;
     for (int sg : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) sigaction(sg, &act, nullptr);
 }
+#endif
 
 int poll_ms(uint64_t until, uint64_t now) {
     if (until <= now) return 0;
@@ -1565,6 +1625,7 @@ void run(App& app) {
         g_active_term = nullptr;
         term.leave();
     });
+#if !VITALS_WINDOWS
     int wp[2] = {-1, -1};
     if (::pipe(wp) == 0) {
         app.wake_r.reset(wp[0]);
@@ -1576,11 +1637,19 @@ void run(App& app) {
     }
     install_tui_signals();
     ScopeExit unhook([] { g_wake_fd = -1; });
+#else
+    install_tui_signals();
+    ScopeExit unhook([] { SetConsoleCtrlHandler(on_ctrl_event, FALSE); });
+#endif
     connect_host(app);
     uint64_t next_local_ns = mono_ns() + 300000000ull;
     bool dirty = true;
     int64_t last_age_s = 0;
+#if VITALS_WINDOWS
+    std::array<PollFd, 1 + Fleet::kMaxHosts> pfds{};
+#else
     std::array<pollfd, 3 + Fleet::kMaxHosts> pfds{};
+#endif
     while (g_quit == 0) {
         size_t w = 0, h = 0;
         term_size(1, w, h);
@@ -1618,15 +1687,64 @@ void run(App& app) {
         // instead of after the next live sample, up to a second later
         if (app.show_jobs && app.conn) app.jobs.maybe_request(*app.conn);
         if (!app.show_jobs && !app.show_fleet && app.conn) app.pv.maybe_request(*app.conn, app.info, app.interval_s);
+        int timeout = 1000;
+        if (app.fleet) timeout = std::min(timeout, app.fleet->timeout_ms());
+        if (app.local) timeout = poll_ms(next_local_ns, mono_ns());
+        if (app.reconnect_at_ns != 0) timeout = std::min(timeout, poll_ms(app.reconnect_at_ns, mono_ns()));
+#if VITALS_WINDOWS
+        size_t np = 0;
+        constexpr size_t kNoSlot = static_cast<size_t>(-1);
+        size_t conn_idx = kNoSlot;
+        if (app.conn && app.conn->fd() != kInvalidSock) {
+            conn_idx = np;
+            pfds[np++] = PollFd{app.conn->fd(), POLLIN, 0};
+        }
+        size_t fleet_base = np;
+        size_t fleet_n = 0;
+        if (app.fleet) {
+            fleet_n = app.fleet->fds(std::span(pfds).subspan(fleet_base));
+            np += fleet_n;
+        }
+        int win_to = std::min(timeout, 50);
+        if (np > 0) {
+            for (size_t i = 0; i < np; i++) pfds[i].revents = 0;
+            ::WSAPoll(pfds.data(), static_cast<ULONG>(np), win_to);
+        } else if (win_to > 0) {
+            sleep_ms(static_cast<uint64_t>(win_to));
+        }
+        char kb[kReadMax];
+        bool resized = false;
+        ssize_t kn = read_console_nb(kb, sizeof kb, resized);
+        if (resized) dirty = true;
+        if (kn < 0) break;
+        if (kn > 0 && app.on_keys(std::string_view(kb, static_cast<size_t>(kn)))) dirty = true;
+        if (app.fleet) {
+            if (app.fleet->handle(std::span(pfds).subspan(fleet_base, fleet_n)) && app.show_fleet) dirty = true;
+            if (app.fleet->tick() && app.show_fleet) dirty = true;
+        }
+        if (app.conn && app.conn->broken()) {
+            conn_lost(app, "closed");
+            dirty = true;
+        }
+        if (app.conn && conn_idx != kNoSlot && (pfds[conn_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+            Fill r = app.conn->fill(0);
+            if (r == Fill::Eof) {
+                conn_lost(app, "closed");
+            } else if (r == Fill::Data) {
+                app.last_frame_ns = mono_ns();
+                drain_frames(app);
+                if (app.conn && app.conn->corrupt()) conn_lost(app, "closed");
+            } else if (r == Fill::Error || (pfds[conn_idx].revents & (POLLHUP | POLLERR))) {
+                conn_lost(app, "closed");
+            }
+            dirty = true;
+        }
+#else
         size_t np = 0;
         pfds[np++] = pollfd{0, POLLIN, 0};
         pfds[np++] = pollfd{app.wake_r.get(), POLLIN, 0};
         pfds[np++] = pollfd{app.conn ? app.conn->fd() : -1, POLLIN, 0};
         if (app.fleet) np += app.fleet->fds(std::span(pfds).subspan(3));
-        int timeout = 1000;
-        if (app.fleet) timeout = std::min(timeout, app.fleet->timeout_ms());
-        if (app.local) timeout = poll_ms(next_local_ns, mono_ns());
-        if (app.reconnect_at_ns != 0) timeout = std::min(timeout, poll_ms(app.reconnect_at_ns, mono_ns()));
         for (size_t i = 0; i < np; i++) pfds[i].revents = 0;
         ::poll(pfds.data(), static_cast<nfds_t>(np), timeout);
         // the terminal went away: leave instead of spinning
@@ -1667,6 +1785,7 @@ void run(App& app) {
             }
             dirty = true;
         }
+#endif
         if (app.conn) {
             uint64_t quiet = std::max<uint64_t>(3ull * app.interval_s * 1000000000ull, 10000000000ull);
             uint64_t now = mono_ns();
@@ -1799,6 +1918,9 @@ int dump(App& app, std::string_view spec, bool ansi, const TuiOpts& opts) {
 
 // A hosts entry for this machine (one of its IPv4 addresses or localhost).
 bool is_local_addr(std::string_view addr) {
+#if VITALS_WINDOWS
+    return win_is_local_addr(addr);
+#else
     size_t colon = addr.rfind(':');
     std::string_view host = colon == std::string_view::npos ? addr : addr.substr(0, colon);
     if (host == "localhost" || host.starts_with("127.")) return true;
@@ -1813,6 +1935,7 @@ bool is_local_addr(std::string_view addr) {
         if (inet_ntop(AF_INET, &sin.sin_addr, t, sizeof t) != nullptr && host == t) return true;
     }
     return false;
+#endif
 }
 
 }  // namespace
@@ -1820,7 +1943,11 @@ bool is_local_addr(std::string_view addr) {
 int tui_main(Config& cfg, const std::optional<std::string>& host_arg, const TuiOpts& opts) {
     // a daemon that hangs up mid-write must not kill the TUI (Zig's runtime
     // ignores SIGPIPE by default)
+#if !VITALS_WINDOWS
     ::signal(SIGPIPE, SIG_IGN);
+#else
+    sock_init();
+#endif
     // main.zig (627a5cd): --zoom must name a mode
     if (opts.zoom < 0 || opts.zoom > 4) {
         eprint("vitals: --zoom takes 0 to 4\n");
@@ -1871,12 +1998,28 @@ int tui_main(Config& cfg, const std::optional<std::string>& host_arg, const TuiO
         uint64_t t0 = mono_ns();
         run(*app);
         if (std::getenv("VITALS_STATS") != nullptr) {
+            int64_t cpu_us = 0;
+            long rss_kib = 0;
+#if VITALS_WINDOWS
+            FILETIME ct{}, et{}, kt{}, ut{};
+            if (GetProcessTimes(GetCurrentProcess(), &ct, &et, &kt, &ut)) {
+                auto ft = [](FILETIME f) -> uint64_t {
+                    return (uint64_t{f.dwHighDateTime} << 32) | uint64_t{f.dwLowDateTime};
+                };
+                cpu_us = static_cast<int64_t>((ft(kt) + ft(ut)) / 10);
+            }
+            PROCESS_MEMORY_COUNTERS pmc{};
+            if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc)) {
+                rss_kib = static_cast<long>(pmc.PeakWorkingSetSize / 1024);
+            }
+#else
             struct rusage ru{};
             getrusage(RUSAGE_SELF, &ru);
-            int64_t cpu_us = (int64_t{ru.ru_utime.tv_sec} + ru.ru_stime.tv_sec) * 1000000 + ru.ru_utime.tv_usec +
-                             ru.ru_stime.tv_usec;
+            cpu_us = (int64_t{ru.ru_utime.tv_sec} + ru.ru_stime.tv_sec) * 1000000 + ru.ru_utime.tv_usec +
+                     ru.ru_stime.tv_usec;
+            rss_kib = kMacos ? ru.ru_maxrss / 1024 : ru.ru_maxrss;
+#endif
             double wall_s = static_cast<double>(mono_ns() - t0) / 1e9;
-            long rss_kib = kMacos ? ru.ru_maxrss / 1024 : ru.ru_maxrss;
             eprint("tui: {}s wall, {} ms CPU ({}% of a core), max RSS {} KiB, {} frames, {} bytes out\n", zd(wall_s, 1),
                    cpu_us / 1000, zd(static_cast<double>(cpu_us) / 1e4 / wall_s, 3), rss_kib, app->frames,
                    app->bytes_out);

@@ -73,7 +73,7 @@ test("WAL replay survives mutated CRC-valid records", () => {
     reg.add("mem.used", 1);
     reg.add("n.eth0.rx", 1);
     for (let t = hour + 10; t < hour + 200; t++) db.append(t, [(t % 7) * 10, 1e12 + (t % 3), t % 5 === 0 ? MISSING : -t]);
-    db.sync();
+    db.close();
   }
   const good = fs.readFileSync(`${root}/wal`);
   for (let it = 0; it < ITER; it++) {

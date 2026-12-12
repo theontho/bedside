@@ -80,7 +80,7 @@ class TuiAppTest {
     @Test
     fun afterReconnectStatusSaysSoUntilData() {
         val app = fakeApp(Config(), false)
-        val path = "/tmp/vitals-test-stall-kt-${Os.getpid()}.sock"
+        val path = "${tempDir()}/vitals-test-stall-kt-${Os.getpid()}.sock"
         Os.unlink(path)
         val l = Net.listenUnix(path, 4)
         try {

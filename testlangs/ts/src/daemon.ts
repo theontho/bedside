@@ -9,7 +9,7 @@ import { Buf, Reader, MISSING } from "./codec.ts";
 import * as collect from "./collect.ts";
 import type { Config } from "./config.ts";
 import { Db } from "./db.ts";
-import { flock, LOCK_EX, LOCK_NB, setBacklog } from "./libc_any.ts";
+import { acquireLock, type FileLock, setBacklog } from "./libc_any.ts";
 import * as proto from "./proto.ts";
 import { ReqError, checkQuery } from "./proto.ts";
 import { PowerMean, Scanner } from "./procs.ts";
@@ -80,7 +80,7 @@ export class Daemon {
   jobs: JobTracker | null = null;
   plug: import("./plug.ts").Plug | null = null;
   host = sys.hostname();
-  lockFd = -1;
+  lock: FileLock | null = null;
   info = new Buf(1024);
   lastInfoNs = 0;
   ticks = 0;
@@ -104,8 +104,8 @@ export class Daemon {
 
   constructor(public cfg: Config) {
     sys.mkdirp(cfg.data_dir);
-    this.lockFd = fs.openSync(`${cfg.data_dir}/lock`, fs.constants.O_RDWR | fs.constants.O_CREAT, 0o600);
-    if (flock(this.lockFd, LOCK_EX | LOCK_NB) !== 0) throw new Error("AlreadyRunning");
+    this.lock = acquireLock(`${cfg.data_dir}/lock`);
+    if (!this.lock) throw new Error("AlreadyRunning");
     this.db = new Db(cfg.data_dir, cfg.tiers, this.reg);
     this.db.syncEveryNs = cfg.fsync_seconds * 1e9;
   }
@@ -131,10 +131,11 @@ export class Daemon {
     for (const s of this.servers) s.close();
     for (const c of this.clients) c.sock.destroy();
     this.clients.clear();
-    if (this.socketPath.length > 0) sys.unlink(this.socketPath);
-    this.col.close();
+    if (this.socketPath.length > 0 && !proto.isPipePath(this.socketPath)) sys.unlink(this.socketPath);
+    this.col?.close();
     this.procs.close();
-    if (this.lockFd >= 0) fs.closeSync(this.lockFd);
+    this.lock?.close();
+    this.lock = null;
   }
 
   buildInfo(): void {
@@ -151,7 +152,9 @@ export class Daemon {
 
   // ------------------------------------------------------------ listeners
 
-  private async listenUnix(path: string): Promise<void> {
+  private async listenUnix(rawPath: string): Promise<void> {
+    const path = proto.normalizePipePath(rawPath);
+    const isPipe = proto.isPipePath(path);
     // A stale socket from a crashed daemon: remove it if nobody answers.
     const alive = await new Promise<boolean>((resolve) => {
       const s = net.connect({ path });
@@ -162,18 +165,22 @@ export class Daemon {
       s.once("error", () => resolve(false));
     });
     if (alive) throw new Error("AlreadyRunning");
-    sys.unlink(path);
-    const slash = path.lastIndexOf("/");
-    if (slash > 0) sys.mkdirp(path.slice(0, slash));
+    if (!isPipe) {
+      sys.unlink(path);
+      const slash = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+      if (slash > 0) sys.mkdirp(path.slice(0, slash));
+    }
     const srv = this.makeServer(false);
     await new Promise<void>((resolve, reject) => {
       srv.once("error", (e) => reject(new Error(listenErr(e))));
       srv.listen({ path, backlog: BACKLOG }, () => resolve());
     });
-    setBacklog({ path }, BACKLOG);
-    try {
-      fs.chmodSync(path, 0o600);
-    } catch {}
+    if (!isPipe) {
+      setBacklog({ path }, BACKLOG);
+      try {
+        fs.chmodSync(path, 0o600);
+      } catch {}
+    }
     this.servers.push(srv);
     this.socketPath = path;
   }
@@ -605,7 +612,7 @@ export class Daemon {
 }
 
 export async function main(cfg: Config): Promise<void> {
-  process.on("SIGPIPE", () => {});
+  if (!sys.isWindows) process.on("SIGPIPE", () => {});
   let d: Daemon;
   try {
     d = new Daemon(cfg);

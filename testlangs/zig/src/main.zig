@@ -127,11 +127,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const argv = try init.args.toSlice(arena.allocator());
     var args = Args{ .list = argv[1..] };
     if (args.flag("-h") or args.flag("--help")) {
-        sys.writeAll(1, usage) catch {};
+        sys.writeAll(sys.stdoutFd(), usage) catch {};
         return;
     }
     if (args.flag("-V") or args.flag("--version")) {
-        sys.writeAll(1, "vitals " ++ daemon.version_string ++ "\n") catch {};
+        sys.writeAll(sys.stdoutFd(), "vitals " ++ daemon.version_string ++ "\n") catch {};
         return;
     }
     // reject unknown options rather than ignoring them (an unknown flag used
@@ -160,7 +160,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     if (eql(u8, cmd, "tui")) {
         const tui = @import("tui.zig");
         if (args.opt("--dump") == null and args.opt("--dump-ansi") == null and
-            (std.c.isatty(0) == 0 or std.c.isatty(1) == 0))
+            (!sys.isTty(sys.stdinFd()) or !sys.isTty(sys.stdoutFd())))
         {
             sys.eprint("vitals: the TUI needs a terminal (use --dump WxH for text output)\n", .{});
             std.process.exit(2);
@@ -223,9 +223,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
 }
 
 fn threadCpuNs() u64 {
-    var ts: sys.c.timespec = undefined;
-    _ = sys.c.clock_gettime(sys.c.CLOCK.THREAD_CPUTIME_ID, &ts);
-    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    if (comptime sys.is_windows) {
+        return sys.monoNs();
+    } else {
+        var ts: sys.c.timespec = undefined;
+        _ = sys.c.clock_gettime(sys.c.CLOCK.THREAD_CPUTIME_ID, &ts);
+        return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    }
 }
 
 /// Development: CPU per process scan and per `p` answer (the daemon's
@@ -313,7 +317,7 @@ fn benchSample(gpa: std.mem.Allocator, args: *Args) !void {
     try col.sample(&s);
     if (sys.is_linux) @import("collect_linux.zig").Linux.profile = true;
     const t0 = sys.monoNs();
-    const r0 = std.posix.getrusage(0);
+    const r0 = if (comptime !sys.is_windows) std.posix.getrusage(0) else {};
     for (0..n) |_| {
         sys.sleepMs(pause);
         s.reset(reg.count(), sys.now());
@@ -322,8 +326,10 @@ fn benchSample(gpa: std.mem.Allocator, args: *Args) !void {
     const el = sys.monoNs() - t0 - n * pause * std.time.ns_per_ms;
     var out = sys.Out{};
     defer out.flush();
-    const r1 = std.posix.getrusage(0);
-    const cpu_us = (r1.utime.sec - r0.utime.sec + r1.stime.sec - r0.stime.sec) * 1000000 + (r1.utime.usec - r0.utime.usec) + (r1.stime.usec - r0.stime.usec);
+    const cpu_us: i64 = if (comptime !sys.is_windows) blk: {
+        const r1 = std.posix.getrusage(0);
+        break :blk (r1.utime.sec - r0.utime.sec + r1.stime.sec - r0.stime.sec) * 1000000 + (r1.utime.usec - r0.utime.usec) + (r1.stime.usec - r0.stime.usec);
+    } else 0;
     out.print("{d} series, {d} samples, avg {d} us/sample wall, {d} us/sample CPU\n", .{ reg.count(), n, el / n / 1000, @divFloor(cpu_us, @as(i64, @intCast(n))) });
     if (sys.is_macos) {
         const mac = @import("collect_macos.zig");
@@ -371,4 +377,8 @@ test {
     _ = @import("nvml.zig");
     if (@import("sys.zig").is_macos) _ = @import("collect_macos.zig");
     if (sys.is_linux) _ = @import("collect_linux.zig");
+    if (sys.is_windows) {
+        _ = @import("win.zig");
+        _ = @import("collect_windows.zig");
+    }
 }

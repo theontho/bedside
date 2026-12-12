@@ -24,6 +24,7 @@ public final class Sys {
 
     public static final boolean IS_MACOS = Native.MAC;
     public static final boolean IS_LINUX = Native.LINUX;
+    public static final boolean IS_WINDOWS = Native.WIN;
 
     public static final long I64_MIN = Long.MIN_VALUE, I64_MAX = Long.MAX_VALUE;
 
@@ -217,6 +218,16 @@ public final class Sys {
 
     public static void mkdirp(String path) {
         if (path.length() >= 1024) throw new VErr("NameTooLong");
+        if (IS_WINDOWS) {
+            try {
+                Files.createDirectories(Path.of(path));
+                return;
+            } catch (AccessDeniedException e) {
+                throw new VErr("Access");
+            } catch (IOException | InvalidPathException e) {
+                throw new VErr("Sys");
+            }
+        }
         for (int i = 1; i <= path.length(); i++) {
             if (i == path.length() || path.charAt(i) == '/') {
                 File f = new File(path.substring(0, i));
@@ -236,6 +247,7 @@ public final class Sys {
     }
 
     public static void fsyncDir(String dir) {
+        if (IS_WINDOWS) return;
         int fd = Native.open(dir, Native.O_RDONLY | Native.O_DIRECTORY, 0);
         if (fd < 0) return;
         Native.fsync(fd);
@@ -243,6 +255,18 @@ public final class Sys {
     }
 
     public static void fsyncPath(String path) {
+        if (IS_WINDOWS) {
+            try (FileChannel ch = FileChannel.open(Path.of(path), StandardOpenOption.WRITE)) {
+                ch.force(true);
+                return;
+            } catch (NoSuchFileException e) {
+                throw new VErr("NotFound");
+            } catch (AccessDeniedException e) {
+                throw new VErr("Access");
+            } catch (IOException | InvalidPathException e) {
+                throw new VErr("Sys");
+            }
+        }
         int fd = Native.open(path, Native.O_RDONLY, 0);
         if (fd < 0) throw new VErr(exists(path) ? "Access" : "NotFound");
         try {
@@ -289,7 +313,17 @@ public final class Sys {
             Files.move(Path.of(from), Path.of(to), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         } catch (NoSuchFileException e) {
             throw new VErr("NotFound");
-        } catch (IOException | InvalidPathException e) {
+        } catch (IOException e) {
+            if (IS_WINDOWS) {
+                try {
+                    Files.move(Path.of(from), Path.of(to), StandardCopyOption.REPLACE_EXISTING);
+                    return;
+                } catch (IOException e2) {
+                    throw new VErr("Sys");
+                }
+            }
+            throw new VErr("Sys");
+        } catch (InvalidPathException e) {
             throw new VErr("Sys");
         }
     }
@@ -372,6 +406,7 @@ public final class Sys {
 
     /** (interface name, dotted IPv4) pairs from getifaddrs, in order. */
     public static List<String[]> ipv4Addrs() {
+        if (IS_WINDOWS) return Win32.ipv4Addrs();
         List<String[]> out = new ArrayList<>();
         try (Arena a = Arena.ofConfined()) {
             MemorySegment head = a.allocate(Native.C_PTR);
@@ -617,6 +652,21 @@ public final class Sys {
     public static Tm localTm(long t) {
         long tt = clamp(t, -62_167_219_200L + 86400, 253_402_300_799L - 86400);
         Tm tm = new Tm();
+        if (IS_WINDOWS) {
+            java.time.ZoneId zid = java.time.ZoneId.systemDefault();
+            java.time.ZonedDateTime zdt = java.time.Instant.ofEpochSecond(tt).atZone(zid);
+            tm.sec = zdt.getSecond();
+            tm.min = zdt.getMinute();
+            tm.hour = zdt.getHour();
+            tm.mday = zdt.getDayOfMonth();
+            tm.mon = zdt.getMonthValue() - 1;
+            tm.year = zdt.getYear() - 1900;
+            tm.wday = zdt.getDayOfWeek().getValue() % 7;
+            tm.yday = zdt.getDayOfYear() - 1;
+            tm.isdst = zid.getRules().isDaylightSavings(zdt.toInstant()) ? 1 : 0;
+            tm.gmtoff = zdt.getOffset().getTotalSeconds();
+            return tm;
+        }
         try (Arena a = Arena.ofConfined()) {
             MemorySegment ts = a.allocate(8);
             ts.set(ValueLayout.JAVA_LONG, 0, tt);
@@ -639,6 +689,11 @@ public final class Sys {
     }
 
     static long mktime(int year, int mon, int mday, int hour, int min, int sec) {
+        if (IS_WINDOWS) {
+            java.time.LocalDateTime ldt = java.time.LocalDateTime.of(year + 1900, 1, 1, 0, 0, 0)
+                    .plusMonths(mon).plusDays(mday - 1L).plusHours(hour).plusMinutes(min).plusSeconds(sec);
+            return ldt.atZone(java.time.ZoneId.systemDefault()).toEpochSecond();
+        }
         try (Arena a = Arena.ofConfined()) {
             MemorySegment m = a.allocate(64);
             m.set(ValueLayout.JAVA_INT, 0, sec);

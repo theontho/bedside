@@ -10,6 +10,7 @@
 
 (defconstant +sys-is-linux+ #+linux t #-linux nil)
 (defconstant +sys-is-macos+ #+darwin t #-darwin nil)
+(defconstant +sys-is-windows+ #+win32 t #-win32 nil)
 
 (defun sys-init-encodings ()
   "Byte strings in and out of libc unchanged. Called at load and by main."
@@ -44,17 +45,28 @@
 
 ;;; ------------------------------------------------------------ alien calls
 
-(declaim (inline %pread %read %write))
-(sb-alien:define-alien-routine ("pread" %pread) sb-alien:long
-  (fd sb-alien:int) (buf sb-sys:system-area-pointer) (n sb-alien:unsigned-long) (off sb-alien:long))
-(sb-alien:define-alien-routine ("read" %read) sb-alien:long
-  (fd sb-alien:int) (buf sb-sys:system-area-pointer) (n sb-alien:unsigned-long))
-(sb-alien:define-alien-routine ("write" %write) sb-alien:long
-  (fd sb-alien:int) (buf sb-sys:system-area-pointer) (n sb-alien:unsigned-long))
-(sb-alien:define-alien-routine ("isatty" %isatty) sb-alien:int (fd sb-alien:int))
+#-win32
+(progn
+  (declaim (inline %pread %read %write))
+  (sb-alien:define-alien-routine ("pread" %pread) sb-alien:long
+    (fd sb-alien:int) (buf sb-sys:system-area-pointer) (n sb-alien:unsigned-long) (off sb-alien:long))
+  (sb-alien:define-alien-routine ("read" %read) sb-alien:long
+    (fd sb-alien:int) (buf sb-sys:system-area-pointer) (n sb-alien:unsigned-long))
+  (sb-alien:define-alien-routine ("write" %write) sb-alien:long
+    (fd sb-alien:int) (buf sb-sys:system-area-pointer) (n sb-alien:unsigned-long))
+  (sb-alien:define-alien-routine ("isatty" %isatty) sb-alien:int (fd sb-alien:int)))
 
-;; sb-posix in SBCL 2.6.11 does not export O_CLOEXEC
-(defconstant +sys-o-cloexec+ #+darwin #x1000000 #+linux #o2000000)
+#+win32
+(progn
+  (declaim (inline %read %write))
+  (sb-alien:define-alien-routine ("_read" %read) sb-alien:int
+    (fd sb-alien:int) (buf sb-sys:system-area-pointer) (n (sb-alien:unsigned 32)))
+  (sb-alien:define-alien-routine ("_write" %write) sb-alien:int
+    (fd sb-alien:int) (buf sb-sys:system-area-pointer) (n (sb-alien:unsigned 32)))
+  (sb-alien:define-alien-routine ("_isatty" %isatty) sb-alien:int (fd sb-alien:int)))
+
+;; sb-posix in SBCL 2.6.11 does not export O_CLOEXEC (on Windows, OR in _O_BINARY)
+(defconstant +sys-o-cloexec+ #+darwin #x1000000 #+linux #o2000000 #+win32 #x8000)
 (defconstant +eintr+ sb-posix:eintr)
 (defconstant +eagain+ sb-posix:eagain)
 
@@ -78,12 +90,22 @@
           (sys-fail-errno (sb-posix:syscall-errno c)))))))
 
 (defun sys-close (fd)
+  #+win32 (when (win-sock-p fd) (return-from sys-close (win-sock-close fd)))
   (ignore-errors (sb-posix:close fd))
   nil)
 
 (defun sys-read-at (fd buf off &optional (start 0) (end (length buf)))
   "pread into BUF[start..end) at file offset OFF; bytes read (0 at EOF)."
   (declare (type octets buf) (type index start end))
+  #+win32
+  (let ((cur (ignore-errors (sb-posix:lseek fd 0 sb-posix:seek-cur))))
+    (sys-posix () (sb-posix:lseek fd off sb-posix:seek-set))
+    (unwind-protect
+         (let ((r (sb-sys:with-pinned-objects (buf)
+                    (%read fd (sb-sys:sap+ (sb-sys:vector-sap buf) start) (- end start)))))
+           (if (>= r 0) r (sys-fail-errno)))
+      (when cur (ignore-errors (sb-posix:lseek fd cur sb-posix:seek-set)))))
+  #-win32
   (loop
     (let ((r (sb-sys:with-pinned-objects (buf)
                (%pread fd (sb-sys:sap+ (sb-sys:vector-sap buf) start) (- end start) off))))
@@ -108,6 +130,7 @@
 (defun sys-read (fd buf &optional (start 0) (end (length buf)))
   "read(2) into BUF[start..end); EAGAIN is the Zig error Sys."
   (declare (type octets buf) (type index start end))
+  #+win32 (when (win-sock-p fd) (return-from sys-read (net-sock-read fd buf start end)))
   (loop
     (let ((r (sb-sys:with-pinned-objects (buf)
                (%read fd (sb-sys:sap+ (sb-sys:vector-sap buf) start) (- end start)))))
@@ -119,6 +142,7 @@
 (defun sys-write-some (fd buf start end)
   "One write(2) of BUF[start..end); bytes written, or nil with errno on error."
   (declare (type octets buf) (type index start end))
+  #+win32 (when (win-sock-p fd) (return-from sys-write-some (net-sock-write-some fd buf start end)))
   (loop
     (let ((r (sb-sys:with-pinned-objects (buf)
                (%write fd (sb-sys:sap+ (sb-sys:vector-sap buf) start) (- end start)))))
@@ -137,12 +161,15 @@
                (incf off r)))
     nil))
 
-(defun sys-isatty (fd) (= 1 (%isatty fd)))
+(defun sys-isatty (fd)
+  #+win32 (win-console-isatty fd)
+  #-win32 (= 1 (%isatty fd)))
 
 (defun sys-ignore-sigpipe ()
   "A peer that closes first must not kill us with SIGPIPE: writes fail
 with EPIPE and the connection counts as lost."
-  (sb-sys:enable-interrupt sb-unix:sigpipe :ignore))
+  #-win32 (sb-sys:enable-interrupt sb-unix:sigpipe :ignore)
+  #+win32 nil)
 
 (defun sys-read-small (path &optional (cap 4096))
   "A small file (sysfs attribute) trimmed of whitespace, or nil."
@@ -183,29 +210,52 @@ with EPIPE and the connection counts as lost."
 (defun sys-fsync (fd)
   "Make a file's data and metadata durable; 0 or -1 like fsync. macOS uses
 F_FULLFSYNC (flushes the drive's cache) and falls back to fsync."
+  #+win32 (win-crt-commit fd)
   #+darwin
   (when (ignore-errors (sb-posix:fcntl fd 51) t) ; F_FULLFSYNC
     (return-from sys-fsync 0))
+  #-win32
   (if (ignore-errors (sb-posix:fsync fd) t) 0 -1))
 
 (defun sys-mkdirp (path)
   (when (>= (length path) 1024) (zfail "NameTooLong"))
   (loop for i from 1 to (length path)
-        when (or (= i (length path)) (char= (char path i) #\/))
+        when (or (= i (length path))
+                 (char= (char path i) #\/)
+                 #+win32 (char= (char path i) #\\))
           do (let ((p (subseq path 0 i)))
+               #+win32
+               (unless (and (= i 2) (char= (char p 1) #\:))
+                 (handler-case (sb-posix:mkdir p #o700)
+                   (sb-posix:syscall-error (c)
+                     (unless (= (sb-posix:syscall-errno c) sb-posix:eexist)
+                       (sys-fail-errno (sb-posix:syscall-errno c))))))
+               #-win32
                (handler-case (sb-posix:mkdir p #o700)
                  (sb-posix:syscall-error (c)
                    (unless (= (sb-posix:syscall-errno c) sb-posix:eexist)
                      (sys-fail-errno (sb-posix:syscall-errno c))))))))
 
 (defun sys-fsync-dir (dir)
+  #+win32 (declare (ignore dir))
+  #+win32 nil
+  #-win32
   (let ((fd (ignore-errors (sb-posix:open dir (logior sb-posix:o-rdonly +sys-o-cloexec+ sb-posix:o-directory)))))
     (when fd
       (sys-fsync fd)
       (sys-close fd))))
 
+(defun sys-rename (from to)
+  "Atomically replace TO with FROM."
+  #+win32
+  (when (zerop (win-move-file-ex-a from to +win-movefile-replace-existing+))
+    (zfail "Sys"))
+  #-win32
+  (sys-posix () (sb-posix:rename from to)))
+
 (defun sys-fsync-path (path)
-  (let ((fd (sys-open-read path)))
+  (let ((fd #+win32 (sys-open-flags path sb-posix:o-rdwr 0)
+            #-win32 (sys-open-read path)))
     (unwind-protect
          (unless (zerop (sys-fsync fd)) (sys-fail-errno))
       (sys-close fd))))
@@ -228,7 +278,7 @@ F_FULLFSYNC (flushes the drive's cache) and falls back to fsync."
                     (sys-write-all fd data)
                     (unless (zerop (sys-fsync fd)) (sys-fail-errno)))
                (sys-close fd))
-             (sys-posix () (sb-posix:rename tmp final))
+             (sys-rename tmp final)
              (setf ok t))
         (unless ok (sys-unlink tmp))))
     (sys-fsync-dir dir)))
@@ -245,6 +295,7 @@ F_FULLFSYNC (flushes the drive's cache) and falls back to fsync."
              (and end (>= end 0) end))
         (sys-close fd)))))
 
+#-win32
 (sb-alien:define-alien-routine ("stat" %stat) sb-alien:int
   (path sb-alien:c-string) (buf sb-sys:system-area-pointer))
 
@@ -252,6 +303,15 @@ F_FULLFSYNC (flushes the drive's cache) and falls back to fsync."
   "Modification time in ns, or nil (struct stat read at the platform's
 st_mtim offset: 48 on macOS arm64/x86_64, 88 on Linux glibc x86_64 and arm64;
 arm64's struct stat is laid out differently, but st_mtim lands at 88 on both)."
+  #+win32
+  (let ((info (make-octets 36)))
+    ;; WIN32_FILE_ATTRIBUTE_DATA: attr(0), creation(4..12), access(12..20), write(20..28)
+    (when (zerop (sb-sys:with-pinned-objects (info)
+                   (win-get-file-attributes-ex-a path 0 (sb-sys:vector-sap info))))
+      (return-from sys-mtime-ns nil))
+    (let ((ft (win-u64le info 20)))
+      (* (- ft +win-filetime-epoch-diff+) 100)))
+  #-win32
   (let ((buf (make-octets 256))
         (off #+darwin 48 #+linux 88))
     (sb-sys:with-pinned-objects (buf)
@@ -283,13 +343,19 @@ Returns a second value T when the directory opened."
 ;;; ------------------------------------------------------------ time
 
 (defun sys-now-ns ()
+  #+win32 (win-now-ns)
+  #-win32
   (multiple-value-bind (sec nsec) (sb-unix:clock-gettime sb-unix:clock-realtime)
     (+ (* sec 1000000000) nsec)))
 
 (defun sys-now ()
+  #+win32 (floor (win-now-ns) 1000000000)
+  #-win32
   (values (sb-unix:clock-gettime sb-unix:clock-realtime)))
 
 (defun sys-mono-ns ()
+  #+win32 (win-mono-ns)
+  #-win32
   (multiple-value-bind (sec nsec) (sb-unix:clock-gettime sb-unix:clock-monotonic)
     (+ (* sec 1000000000) nsec)))
 
@@ -301,6 +367,8 @@ Returns a second value T when the directory opened."
 
 (defun sys-hostname ()
   "gethostname up to the first dot, or \"localhost\"."
+  #+win32 (win-hostname)
+  #-win32
   (let ((h (ignore-errors (sb-unix:unix-gethostname))))
     (if (null h)
         "localhost"
@@ -308,23 +376,27 @@ Returns a second value T when the directory opened."
 
 ;;; ------------------------------------------------------------ interfaces
 
-(sb-alien:define-alien-type nil
-  (sb-alien:struct ifaddrs
-    (next (* (sb-alien:struct ifaddrs)))
-    (name sb-alien:c-string)
-    (flags sb-alien:unsigned-int)
-    (addr (* (sb-alien:array (sb-alien:unsigned 8) 16)))
-    (netmask sb-sys:system-area-pointer)
-    (ifu sb-sys:system-area-pointer)
-    (data sb-sys:system-area-pointer)))
+#-win32
+(progn
+  (sb-alien:define-alien-type nil
+    (sb-alien:struct ifaddrs
+      (next (* (sb-alien:struct ifaddrs)))
+      (name sb-alien:c-string)
+      (flags sb-alien:unsigned-int)
+      (addr (* (sb-alien:array (sb-alien:unsigned 8) 16)))
+      (netmask sb-sys:system-area-pointer)
+      (ifu sb-sys:system-area-pointer)
+      (data sb-sys:system-area-pointer)))
 
-(sb-alien:define-alien-routine ("getifaddrs" %getifaddrs) sb-alien:int
-  (out (* (* (sb-alien:struct ifaddrs)))))
-(sb-alien:define-alien-routine ("freeifaddrs" %freeifaddrs) sb-alien:void
-  (p (* (sb-alien:struct ifaddrs))))
+  (sb-alien:define-alien-routine ("getifaddrs" %getifaddrs) sb-alien:int
+    (out (* (* (sb-alien:struct ifaddrs)))))
+  (sb-alien:define-alien-routine ("freeifaddrs" %freeifaddrs) sb-alien:void
+    (p (* (sb-alien:struct ifaddrs)))))
 
 (defun sys-ipv4-list ()
   "(name . dotted-ipv4) for every interface address of family AF_INET."
+  #+win32 (win-ipv4-list)
+  #-win32
   (sb-alien:with-alien ((head (* (sb-alien:struct ifaddrs))))
     (unless (zerop (%getifaddrs (sb-alien:addr head))) (return-from sys-ipv4-list nil))
     (unwind-protect
@@ -500,21 +572,43 @@ a sys-out's buffer; other values and writers go through strings."
       (when (and n mult)
         (let ((v (* n mult))) (and (typep v 'i64) v))))))
 
-(sb-alien:define-alien-type nil
-  (sb-alien:struct tm
-    (sec sb-alien:int) (min sb-alien:int) (hour sb-alien:int) (mday sb-alien:int)
-    (mon sb-alien:int) (year sb-alien:int) (wday sb-alien:int) (yday sb-alien:int)
-    (isdst sb-alien:int) (gmtoff sb-alien:long) (zone sb-sys:system-area-pointer)))
+#-win32
+(progn
+  (sb-alien:define-alien-type nil
+    (sb-alien:struct tm
+      (sec sb-alien:int) (min sb-alien:int) (hour sb-alien:int) (mday sb-alien:int)
+      (mon sb-alien:int) (year sb-alien:int) (wday sb-alien:int) (yday sb-alien:int)
+      (isdst sb-alien:int) (gmtoff sb-alien:long) (zone sb-sys:system-area-pointer)))
 
-(sb-alien:define-alien-routine ("localtime_r" %localtime-r) sb-sys:system-area-pointer
-  (tt (* sb-alien:long)) (out (* (sb-alien:struct tm))))
-(sb-alien:define-alien-routine ("mktime" %mktime) sb-alien:long
-  (tm (* (sb-alien:struct tm))))
+  (sb-alien:define-alien-routine ("localtime_r" %localtime-r) sb-sys:system-area-pointer
+    (tt (* sb-alien:long)) (out (* (sb-alien:struct tm))))
+  (sb-alien:define-alien-routine ("mktime" %mktime) sb-alien:long
+    (tm (* (sb-alien:struct tm)))))
+
+#+win32
+(progn
+  (sb-alien:define-alien-routine ("_localtime64_s" %win-localtime64-s) sb-alien:int
+    (out sb-sys:system-area-pointer) (tt sb-sys:system-area-pointer))
+  (sb-alien:define-alien-routine ("_mktime64" %win-mktime64) (sb-alien:signed 64)
+    (tm sb-sys:system-area-pointer)))
 
 (defstruct sys-tm (sec 0) (min 0) (hour 0) (mday 0) (mon 0) (year 0) (wday 0) (yday 0) (isdst 0) (gmtoff 0))
 
 (defun sys-local-tm (tm)
   "localtime_r of TM clamped to years 0..9999."
+  #+win32
+  ;; Windows _localtime64_s supports 1970-01-01..3000-12-31; clamp safely
+  (let* ((tt (max 0 (min tm 32535215999)))
+         (tb (make-octets 8))
+         (out (make-octets 36)))
+    (win-set-u64le tb 0 (ldb (cl:byte 64 0) tt))
+    (sb-sys:with-pinned-objects (tb out)
+      (%win-localtime64-s (sb-sys:vector-sap out) (sb-sys:vector-sap tb)))
+    (flet ((i32at (o) (i32 (win-u32le out o))))
+      (make-sys-tm :sec (i32at 0) :min (i32at 4) :hour (i32at 8) :mday (i32at 12)
+                   :mon (i32at 16) :year (i32at 20) :wday (i32at 24) :yday (i32at 28)
+                   :isdst (i32at 32) :gmtoff 0)))
+  #-win32
   (let ((tt (max (+ -62167219200 86400) (min tm (- 253402300799 86400)))))
     (sb-alien:with-alien ((tv sb-alien:long tt) (out (sb-alien:struct tm)))
       (%localtime-r (sb-alien:addr tv) (sb-alien:addr out))
@@ -526,6 +620,18 @@ a sys-out's buffer; other values and writers go through strings."
 
 (defun sys-mktime (year mon mday hour min sec &optional (isdst -1))
   "mktime of a local time (YEAR is years since 1900, MON 0-based)."
+  #+win32
+  (let ((tm (make-octets 36)))
+    (win-set-u32le tm 0 (ldb (cl:byte 32 0) sec))
+    (win-set-u32le tm 4 (ldb (cl:byte 32 0) min))
+    (win-set-u32le tm 8 (ldb (cl:byte 32 0) hour))
+    (win-set-u32le tm 12 (ldb (cl:byte 32 0) mday))
+    (win-set-u32le tm 16 (ldb (cl:byte 32 0) mon))
+    (win-set-u32le tm 20 (ldb (cl:byte 32 0) year))
+    (win-set-u32le tm 32 (ldb (cl:byte 32 0) isdst))
+    (sb-sys:with-pinned-objects (tm)
+      (%win-mktime64 (sb-sys:vector-sap tm))))
+  #-win32
   (sb-alien:with-alien ((tm (sb-alien:struct tm)))
     (setf (sb-alien:slot tm 'sec) sec (sb-alien:slot tm 'min) min (sb-alien:slot tm 'hour) hour
           (sb-alien:slot tm 'mday) mday (sb-alien:slot tm 'mon) mon (sb-alien:slot tm 'year) year
@@ -565,24 +671,28 @@ a sys-out's buffer; other values and writers go through strings."
 
 ;;; ------------------------------------------------------------ dlopen
 
-(sb-alien:define-alien-routine ("dlopen" %dlopen) sb-sys:system-area-pointer
-  (path sb-alien:c-string) (mode sb-alien:int))
-(sb-alien:define-alien-routine ("dlsym" %dlsym) sb-sys:system-area-pointer
-  (handle sb-sys:system-area-pointer) (name sb-alien:c-string))
-(sb-alien:define-alien-routine ("dlclose" %dlclose) sb-alien:int
-  (handle sb-sys:system-area-pointer))
+#-win32
+(progn
+  (sb-alien:define-alien-routine ("dlopen" %dlopen) sb-sys:system-area-pointer
+    (path sb-alien:c-string) (mode sb-alien:int))
+  (sb-alien:define-alien-routine ("dlsym" %dlsym) sb-sys:system-area-pointer
+    (handle sb-sys:system-area-pointer) (name sb-alien:c-string))
+  (sb-alien:define-alien-routine ("dlclose" %dlclose) sb-alien:int
+    (handle sb-sys:system-area-pointer)))
 
 (defun sys-dlopen (path)
   "dlopen(path, RTLD_NOW|RTLD_LOCAL) as a SAP, or nil."
-  (let ((h (%dlopen path 2)))
+  (let ((h #+win32 (win-load-library-a path) #-win32 (%dlopen path 2)))
     (if (zerop (sb-sys:sap-int h)) nil h)))
 
 (defun sys-dlsym (handle name)
   "Symbol address as a SAP, or nil."
-  (let ((p (%dlsym handle name)))
+  (let ((p #+win32 (win-get-proc-address handle name) #-win32 (%dlsym handle name)))
     (if (zerop (sb-sys:sap-int p)) nil p)))
 
-(defun sys-dlclose (handle) (%dlclose handle))
+(defun sys-dlclose (handle)
+  #+win32 (win-free-library handle)
+  #-win32 (%dlclose handle))
 
 ;;; ------------------------------------------------------------ threads
 

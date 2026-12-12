@@ -653,8 +653,7 @@ test "sort keys: only offered keys respond" {
 
 test "requests reach only daemons that offer them; answers round trip" {
     const gpa = testing.allocator;
-    var fds: [2]std.c.fd_t = undefined;
-    try testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    const fds = try sys.sockPair();
     var cn = proto.Conn{ .fd = fds[0], .gpa = gpa };
     defer cn.deinit();
     var peer = proto.Conn{ .fd = fds[1], .gpa = gpa };
@@ -667,8 +666,8 @@ test "requests reach only daemons that offer them; answers round trip" {
     // an older daemon: nothing is sent
     info.set("host=x\nproto=1\n");
     st.maybeRequest(&cn, &info, 1);
-    var pfd = [1]std.c.pollfd{.{ .fd = fds[1], .events = std.c.POLL.IN, .revents = 0 }};
-    try testing.expectEqual(@as(c_int, 0), std.c.poll(&pfd, 1, 50));
+    var pfd = [1]sys.PollFd{sys.sockPollFd(fds[1], sys.POLL.IN)};
+    try testing.expectEqual(@as(c_int, 0), sys.poll(&pfd, 50));
     // a new one: `p` (key, n) and `n`
     info.set("host=x\nprocs=cpu,mem,disk,energy\nsensors=1\n");
     _ = st.onKey('m', &info);
@@ -716,5 +715,5 @@ test "requests reach only daemons that offer them; answers round trip" {
     try testing.expectEqual(@as(?f64, 5000), st.ents[0].max);
     // within the interval nothing is asked again
     st.maybeRequest(&cn, &info, 2);
-    try testing.expectEqual(@as(c_int, 0), std.c.poll(&pfd, 1, 50));
+    try testing.expectEqual(@as(c_int, 0), sys.poll(&pfd, 50));
 }

@@ -13,15 +13,13 @@ use crate::collect::Collector;
 use crate::config::{Config, Host};
 use crate::proto::{self, Conn, ConnError, resp};
 use crate::series::{MISSING, Registry, Sample};
-use crate::sys;
+use crate::sys::{self, AsRawFd, LocalStream};
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 use std::io::{self, Write as _};
 use std::ops::Deref;
-use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
 use std::sync::atomic::Ordering;
 use term::{Color, Screen, Style};
 
@@ -2661,13 +2659,12 @@ fn two_col_height(h: &[usize]) -> usize {
 // ---------------------------------------------------------------- main loop
 
 /// poll(2) over `fds`; negative fds are skipped by the kernel.
-fn poll_fds(fds: &mut [libc::pollfd], timeout_ms: i32) {
-    // SAFETY: fds is a valid, initialized pollfd slice.
-    unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+fn poll_fds(fds: &mut [sys::PollFd], timeout_ms: i32) {
+    sys::poll(fds, timeout_ms);
 }
 
-fn pfd(fd: i32) -> libc::pollfd {
-    libc::pollfd { fd, events: libc::POLLIN, revents: 0 }
+fn pfd(fd: sys::RawFd) -> sys::PollFd {
+    sys::pollfd(fd, sys::POLLIN)
 }
 
 impl App<'_> {
@@ -2722,7 +2719,7 @@ impl App<'_> {
     }
 
     fn run_loop(&mut self, t: &term::Term) -> io::Result<()> {
-        let (wake_r, wake_w) = UnixStream::pair()?;
+        let (wake_r, wake_w) = LocalStream::pair()?;
         wake_r.set_nonblocking(true)?;
         wake_w.set_nonblocking(true)?;
         term::install_signals(wake_w.as_raw_fd());
@@ -2732,7 +2729,7 @@ impl App<'_> {
         let mut last_age_s = 0;
         let mut stdout = io::stdout();
         let mut kb = [0u8; input::READ_MAX];
-        let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(3 + fleet::MAX_HOSTS);
+        let mut pfds: Vec<sys::PollFd> = Vec::with_capacity(3 + fleet::MAX_HOSTS);
         while !self.st.quit && !term::QUIT.load(Ordering::Relaxed) {
             let (w, h) = t.size();
             if w != self.scr.w || h != self.scr.h {
@@ -2782,7 +2779,7 @@ impl App<'_> {
             // stdin, wake pipe, the main connection (fd -1 when there is
             // none: poll skips it), then the fleet view's connections
             pfds.clear();
-            pfds.push(pfd(0));
+            pfds.push(pfd(term::input_fd()));
             pfds.push(pfd(wake_r.as_raw_fd()));
             pfds.push(pfd(self.st.conn.as_ref().map_or(-1, Conn::fd)));
             let mut timeout: i32 = 1000;
@@ -2803,12 +2800,12 @@ impl App<'_> {
             let rev = |i: usize| pfds[i].revents;
             // the terminal went away (hangup, closed or invalid fd): leave
             // instead of spinning on a poll that returns at once
-            if rev(0) & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 && rev(0) & libc::POLLIN == 0 {
+            if rev(0) & (sys::POLLHUP | sys::POLLERR | sys::POLLNVAL) != 0 && rev(0) & sys::POLLIN == 0 {
                 break;
             }
-            if rev(0) & libc::POLLIN != 0 {
-                let n = term::read_fd(0, &mut kb);
-                if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            if rev(0) & sys::POLLIN != 0 {
+                let n = term::read_fd(term::input_fd(), &mut kb);
+                if n < 0 && matches!(io::Error::last_os_error().kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) {
                     continue; // ^Z and back, a resize
                 }
                 if n <= 0 {
@@ -2819,7 +2816,7 @@ impl App<'_> {
                     self.connect_host();
                 }
             }
-            if rev(1) & libc::POLLIN != 0 {
+            if rev(1) & sys::POLLIN != 0 {
                 let _ = io::Read::read(&mut &wake_r, &mut kb);
                 dirty = true;
             }
@@ -2833,7 +2830,7 @@ impl App<'_> {
                     dirty = true;
                 }
             }
-            if net & (libc::POLLIN | libc::POLLHUP) != 0
+            if net & (sys::POLLIN | sys::POLLHUP) != 0
                 && let Some(cn) = self.st.conn.as_mut()
             {
                 // timeout/interrupt: nothing new yet, the liveness check decides
@@ -3308,9 +3305,9 @@ mod tests {
         let cfg = Config::default();
         let mut st = fake_state(&cfg, false);
         // a daemon that accepts and never answers
-        let path = format!("/tmp/vitals-test-stall-{}.sock", std::process::id());
+        let path = format!("{}/vitals-test-stall-{}.sock", std::env::temp_dir().display(), std::process::id());
         let _ = std::fs::remove_file(&path);
-        let _l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let _l = sys::LocalListener::bind(&path).unwrap();
         st.hosts[0].addr = path.clone();
         st.loaded = Some(0);
         st.have_data = true;

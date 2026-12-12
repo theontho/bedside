@@ -2,7 +2,11 @@
 #include "config.hpp"
 
 #include <cmath>
+#if VITALS_WINDOWS
+#include "win_ipc.hpp"
+#else
 #include <unistd.h>
+#endif
 
 namespace vitals {
 
@@ -69,8 +73,12 @@ std::optional<int64_t> duration(std::string_view v) {
 }  // namespace
 
 std::string default_socket(const std::string& data_dir) {
+#if VITALS_WINDOWS
+    return win_pipe_name(data_dir + "/sock");
+#else
     if (const char* x = std::getenv("XDG_RUNTIME_DIR")) return std::format("{}/vitals-cpp.sock", x);
     return data_dir + "/sock";
+#endif
 }
 
 Result<> Config::apply(std::string_view text) {
@@ -183,8 +191,10 @@ void Config::finish() {
     if (socket.empty()) socket = default_socket(data_dir);
     if (agent_coord_dir.empty()) agent_coord_dir = home_path(".local/state/agent-coord");
     if (cgroup_root.empty()) {
+#if !VITALS_WINDOWS
         const unsigned uid = ::getuid();
         cgroup_root = std::format("/sys/fs/cgroup/user.slice/user-{}.slice/user@{}.service", uid, uid);
+#endif
     }
     tiers.raw.interval = interval;
 }

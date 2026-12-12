@@ -82,7 +82,7 @@ func (b *Batch) Flush() error {
 	}
 	rawDir := TierDir(b.root, "raw")
 	for _, p := range b.Pending {
-		f, err := os.Open(batchTmp(p.Dir, p.Name))
+		f, err := os.OpenFile(batchTmp(p.Dir, p.Name), os.O_RDWR, 0)
 		if err != nil {
 			return err
 		}

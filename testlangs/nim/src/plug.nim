@@ -10,8 +10,12 @@
 ##   channel = 0
 ##   interval = 2
 
-import std/[atomics, posix, strutils, typedthreads]
+import std/[atomics, strutils, typedthreads]
 import sys, config, series, proto
+when isWindows:
+  import winapi
+else:
+  import std/posix
 
 type
   PlugKind* = enum
@@ -53,16 +57,24 @@ proc httpGet(hostport, hostname, path: string, body: var string): bool =
   ## Minimal HTTP/1.0 GET with 3 s timeouts.
   let fd = protoConnect(hostport)
   if fd < 0: return false
-  defer: discard close(fd)
-  var tv = Timeval(tv_sec: posix.Time(3), tv_usec: 0)
-  discard setsockopt(SocketHandle(fd), SOL_SOCKET, SO_RCVTIMEO, addr tv, SockLen(sizeof(tv)))
-  discard setsockopt(SocketHandle(fd), SOL_SOCKET, SO_SNDTIMEO, addr tv, SockLen(sizeof(tv)))
+  defer: closeSock(fd)
+  when isWindows:
+    var ms: DWORD = 3000
+    discard wsaSetsockopt(cast[WinSocket](fd), SOL_SOCKET, SO_RCVTIMEO, addr ms, int32(sizeof(ms)))
+    discard wsaSetsockopt(cast[WinSocket](fd), SOL_SOCKET, SO_SNDTIMEO, addr ms, int32(sizeof(ms)))
+  else:
+    var tv = Timeval(tv_sec: posix.Time(3), tv_usec: 0)
+    discard setsockopt(SocketHandle(fd), SOL_SOCKET, SO_RCVTIMEO, addr tv, SockLen(sizeof(tv)))
+    discard setsockopt(SocketHandle(fd), SOL_SOCKET, SO_SNDTIMEO, addr tv, SockLen(sizeof(tv)))
   let req = "GET " & path & " HTTP/1.0\r\nHost: " & hostname & "\r\nUser-Agent: vitals\r\nConnection: close\r\n\r\n"
-  if not writeAllFd(fd, req): return false
+  if not writeAllSock(fd, req): return false
   var buf = newString(16 * 1024)
   var n = 0
   while n < buf.len:
-    let k = read(fd, addr buf[n], buf.len - n)
+    when isWindows:
+      let k = int(wsaRecv(cast[WinSocket](fd), addr buf[n], int32(buf.len - n), 0))
+    else:
+      let k = read(fd, addr buf[n], buf.len - n)
     if k <= 0: break
     n += k
   buf.setLen(n)

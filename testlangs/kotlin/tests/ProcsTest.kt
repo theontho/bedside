@@ -162,7 +162,7 @@ class ProcsTest {
         Os.rmdir(p)
     }
     private fun tmpRoot(tag: String): String {
-        val r = "${Os.getenv("TMPDIR")?.trimEnd('/') ?: "/tmp"}/vitals-kt-$tag-${Os.getpid()}-${Os.monoNs()}"
+        val r = "${tempDir()}/vitals-kt-$tag-${Os.getpid()}-${Os.monoNs()}"
         mkdirp(r)
         return r
     }

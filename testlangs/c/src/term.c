@@ -2,11 +2,29 @@
 #include "term.h"
 
 #include <errno.h>
-
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <windows.h>
+#include <io.h>
+#include "net.h"
+#ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
+#define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
+#endif
+#ifndef DISABLE_NEWLINE_AUTO_RETURN
+#define DISABLE_NEWLINE_AUTO_RETURN 0x0008
+#endif
+#ifndef ENABLE_VIRTUAL_TERMINAL_INPUT
+#define ENABLE_VIRTUAL_TERMINAL_INPUT 0x0200
+#endif
+#else
 #include <sys/ioctl.h>
 #include <unistd.h>
+#endif
 
 #include "util.h"
 
@@ -268,6 +286,203 @@ size_t scr_flush(screen_t *s, int fd) {
 
 /* ------------------------------------------------------------ terminal mode */
 
+#ifdef _WIN32
+
+bool term_is_tty(int fd) {
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    if (h == INVALID_HANDLE_VALUE || !h) return false;
+    DWORD m = 0;
+    return GetConsoleMode(h, &m) != 0;
+}
+
+static void raw_write(int fd, const char *p, size_t n) {
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    if (h != INVALID_HANDLE_VALUE && h) {
+        while (n > 0) {
+            DWORD w = 0;
+            if (!WriteFile(h, p, (DWORD)(n > 0x7fffffff ? 0x7fffffff : n), &w, NULL) || w == 0) return;
+            p += w;
+            n -= w;
+        }
+        return;
+    }
+    while (n > 0) {
+        int w = _write(fd, p, (unsigned)(n > 0x7fffffff ? 0x7fffffff : n));
+        if (w <= 0) return;
+        p += w;
+        n -= (size_t)w;
+    }
+}
+
+void term_enter(term_t *t) {
+    HANDLE hi = GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE ho = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD mi = 0, mo = 0;
+    if (hi != INVALID_HANDLE_VALUE && hi && GetConsoleMode(hi, &mi)) {
+        t->saved_in = mi;
+        t->saved_in_ok = true;
+    }
+    if (ho != INVALID_HANDLE_VALUE && ho && GetConsoleMode(ho, &mo)) {
+        t->saved_out = mo;
+        t->saved_out_ok = true;
+        UINT cp = GetConsoleOutputCP();
+        if (cp != CP_UTF8) {
+            t->saved_cp = cp;
+            SetConsoleOutputCP(CP_UTF8);
+        }
+    }
+    t->saved_ok = t->saved_in_ok || t->saved_out_ok;
+    term_enter_tty(t, term_is_tty(t->fd_out));
+}
+
+void term_enter_tty(term_t *t, bool out_tty) {
+    if (t->saved_in_ok) {
+        DWORD raw = ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_WINDOW_INPUT | ENABLE_PROCESSED_INPUT | ENABLE_EXTENDED_FLAGS;
+        SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), raw);
+    }
+    if (t->saved_out_ok) {
+        DWORD mode = t->saved_out | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN;
+        SetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), mode);
+    }
+    char b[64];
+    size_t n = sizeof SCREEN_ON - 1;
+    memcpy(b, SCREEN_ON, n);
+    t->mouse_active = t->mouse && out_tty;
+    if (t->mouse_active) {
+        memcpy(b + n, MOUSE_ON, sizeof MOUSE_ON - 1);
+        n += sizeof MOUSE_ON - 1;
+    }
+    t->active = true;
+    raw_write(t->fd_out, b, n);
+}
+
+void term_leave(term_t *t) {
+    if (!t->active) return;
+    char b[64];
+    size_t n = 0;
+    if (t->mouse_active) {
+        memcpy(b, MOUSE_OFF, sizeof MOUSE_OFF - 1);
+        n = sizeof MOUSE_OFF - 1;
+    }
+    memcpy(b + n, SCREEN_OFF, sizeof SCREEN_OFF - 1);
+    n += sizeof SCREEN_OFF - 1;
+    raw_write(t->fd_out, b, n);
+    t->mouse_active = false;
+    t->active = false;
+    if (t->saved_in_ok) SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), t->saved_in);
+    if (t->saved_out_ok) SetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), t->saved_out);
+    if (t->saved_cp) {
+        SetConsoleOutputCP(t->saved_cp);
+        t->saved_cp = 0;
+    }
+}
+
+void term_size(term_t *t, size_t *w, size_t *h) {
+    (void)t;
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &info)) {
+        int cw = info.srWindow.Right - info.srWindow.Left + 1;
+        int ch = info.srWindow.Bottom - info.srWindow.Top + 1;
+        if (cw > 0 && ch > 0) {
+            *w = (size_t)cw;
+            *h = (size_t)ch;
+            return;
+        }
+    }
+    *w = 80;
+    *h = 24;
+}
+
+typedef struct {
+    vsock_t keys_w;
+    vsock_t wake_w;
+} reader_args_t;
+
+static DWORD WINAPI console_reader_thread(LPVOID param) {
+    reader_args_t *ra = (reader_args_t *)param;
+    vsock_t keys_w = ra->keys_w;
+    vsock_t wake_w = ra->wake_w;
+    free(ra);
+    HANDLE hi = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD m = 0;
+    if (!GetConsoleMode(hi, &m)) {
+        char buf[256];
+        for (;;) {
+            DWORD nr = 0;
+            if (!ReadFile(hi, buf, sizeof buf, &nr, NULL) || nr == 0) break;
+            if (sock_write_all(keys_w, buf, nr) != 0) break;
+        }
+        sock_close(keys_w);
+        return 0;
+    }
+    INPUT_RECORD recs[64];
+    char out[512];
+    uint16_t high = 0;
+    for (;;) {
+        DWORD nr = 0;
+        if (!ReadConsoleInputW(hi, recs, 64, &nr)) break;
+        size_t olen = 0;
+        bool resized = false;
+        for (DWORD i = 0; i < nr; i++) {
+            if (recs[i].EventType == KEY_EVENT) {
+                KEY_EVENT_RECORD *ke = &recs[i].Event.KeyEvent;
+                if (!ke->bKeyDown || ke->uChar.UnicodeChar == 0) continue;
+                uint16_t c = (uint16_t)ke->uChar.UnicodeChar;
+                uint32_t cp = 0;
+                if (c >= 0xD800 && c < 0xDC00) {
+                    high = c;
+                    continue;
+                } else if (c >= 0xDC00 && c < 0xE000 && high != 0) {
+                    cp = 0x10000u + (((uint32_t)(high - 0xD800) << 10) | (uint32_t)(c - 0xDC00));
+                    high = 0;
+                } else {
+                    high = 0;
+                    cp = c;
+                }
+                char u8[4];
+                size_t ul = utf8_put(u8, cp);
+                WORD rep = ke->wRepeatCount > 0 ? ke->wRepeatCount : 1;
+                for (WORD r = 0; r < rep; r++) {
+                    if (olen + ul > sizeof out) {
+                        if (sock_write_all(keys_w, out, olen) != 0) {
+                            sock_close(keys_w);
+                            return 0;
+                        }
+                        olen = 0;
+                    }
+                    memcpy(out + olen, u8, ul);
+                    olen += ul;
+                }
+            } else if (recs[i].EventType == WINDOW_BUFFER_SIZE_EVENT) {
+                resized = true;
+            }
+        }
+        if (olen > 0 && sock_write_all(keys_w, out, olen) != 0) break;
+        if (resized && wake_w != VSOCK_INVALID) {
+            char b = 'r';
+            (void)sock_write(wake_w, &b, 1);
+        }
+    }
+    sock_close(keys_w);
+    return 0;
+}
+
+void term_spawn_reader(intptr_t keys_write_sock, intptr_t wake_write_sock) {
+    reader_args_t *ra = xmalloc(sizeof *ra);
+    ra->keys_w = (vsock_t)keys_write_sock;
+    ra->wake_w = (vsock_t)wake_write_sock;
+    HANDLE h = CreateThread(NULL, 0, console_reader_thread, ra, 0, NULL);
+    if (h) CloseHandle(h);
+    else {
+        sock_close(ra->keys_w);
+        free(ra);
+    }
+}
+
+#else
+
+bool term_is_tty(int fd) { return isatty(fd) != 0; }
+
 void term_enter(term_t *t) {
     if (isatty(t->fd_in)) {
         struct termios tio;
@@ -336,3 +551,5 @@ void term_size(term_t *t, size_t *w, size_t *h) {
     *w = 80;
     *h = 24;
 }
+
+#endif

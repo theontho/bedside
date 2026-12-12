@@ -2,8 +2,11 @@
 ## only changed cells (cursor moves + SGR + UTF-8) in one write(). Buffers are
 ## sized on resize only, so steady-state rendering does not allocate.
 
-import std/[posix, termios]
 import sys
+when isWindows:
+  import winapi
+else:
+  import std/[posix, termios]
 
 type
   Color* = enum
@@ -302,8 +305,12 @@ const
 type
   Term* = object
     fdIn*, fdOut*: cint
-    saved: Termios
-    haveSaved: bool
+    when isWindows:
+      savedIn, savedOut, savedCp: DWORD
+      haveSavedIn, haveSavedOut: bool
+    else:
+      saved: Termios
+      haveSaved: bool
     mouse*: bool        ## mouse reporting wanted (unless --no-mouse / mouse = false)
     mouseActive*: bool  ## mouse reporting is on now (leave turns it off)
     active*: bool       ## in the alternate screen with the raw mode set
@@ -312,36 +319,63 @@ proc initTerm*(): Term = Term(fdIn: 0, fdOut: 1)
 
 proc rawWrite(fd: cint, s: static string) =
   ## Constant bytes, no allocation: usable from signal handlers.
-  var off = 0
-  while off < s.len:
-    let r = posix.write(fd, cast[pointer](cast[uint](cstring(s)) + uint(off)), s.len - off)
-    if r <= 0:
-      if r < 0 and errno == EINTR: continue
-      return
-    off += r
+  when isWindows:
+    discard writeAllFd(fd, s)
+  else:
+    var off = 0
+    while off < s.len:
+      let r = posix.write(fd, cast[pointer](cast[uint](cstring(s)) + uint(off)), s.len - off)
+      if r <= 0:
+        if r < 0 and errno == EINTR: continue
+        return
+      off += r
 
 proc enterTty*(t: var Term, outTty: bool) =
   ## Raw mode, alternate screen, hidden cursor and (on a terminal, when
   ## wanted) mouse reporting. Also used on SIGCONT: the saved mode stays the
   ## one from before the first enter.
-  if t.haveSaved:
-    var tio = t.saved
-    tio.c_lflag = tio.c_lflag and not Cflag(ICANON or ECHO)
-    tio.c_cc[VMIN] = char(1)
-    tio.c_cc[VTIME] = char(0)
-    discard tcSetAttr(t.fdIn, TCSAFLUSH, addr tio)
+  when isWindows:
+    if t.haveSavedIn:
+      let hi = GetStdHandle(STD_INPUT_HANDLE)
+      let raw = ENABLE_VIRTUAL_TERMINAL_INPUT or ENABLE_WINDOW_INPUT or ENABLE_PROCESSED_INPUT or ENABLE_EXTENDED_FLAGS
+      discard SetConsoleMode(hi, raw)
+    if t.haveSavedOut:
+      let ho = GetStdHandle(STD_OUTPUT_HANDLE)
+      discard SetConsoleMode(ho, t.savedOut or ENABLE_PROCESSED_OUTPUT or ENABLE_VIRTUAL_TERMINAL_PROCESSING or DISABLE_NEWLINE_AUTO_RETURN)
+      if t.savedCp != 0: discard SetConsoleOutputCP(CP_UTF8)
+  else:
+    if t.haveSaved:
+      var tio = t.saved
+      tio.c_lflag = tio.c_lflag and not Cflag(ICANON or ECHO)
+      tio.c_cc[VMIN] = char(1)
+      tio.c_cc[VTIME] = char(0)
+      discard tcSetAttr(t.fdIn, TCSAFLUSH, addr tio)
   t.mouseActive = t.mouse and outTty
   t.active = true
   if t.mouseActive: rawWrite(t.fdOut, screenOn & mouseOn)
   else: rawWrite(t.fdOut, screenOn)
 
 proc enter*(t: var Term) =
-  if isatty(t.fdIn) != 0:
-    var tio: Termios
-    if tcGetAttr(t.fdIn, addr tio) == 0:
-      t.saved = tio
-      t.haveSaved = true
-  t.enterTty(isatty(t.fdOut) != 0)
+  when isWindows:
+    let hi = GetStdHandle(STD_INPUT_HANDLE)
+    let ho = GetStdHandle(STD_OUTPUT_HANDLE)
+    var m: DWORD = 0
+    if GetConsoleMode(hi, addr m) != 0:
+      t.savedIn = m
+      t.haveSavedIn = true
+    if GetConsoleMode(ho, addr m) != 0:
+      t.savedOut = m
+      t.haveSavedOut = true
+      let cp = GetConsoleOutputCP()
+      if cp != CP_UTF8: t.savedCp = cp
+    t.enterTty(t.haveSavedOut)
+  else:
+    if isatty(t.fdIn) != 0:
+      var tio: Termios
+      if tcGetAttr(t.fdIn, addr tio) == 0:
+        t.saved = tio
+        t.haveSaved = true
+    t.enterTty(isatty(t.fdOut) != 0)
 
 proc leave*(t: var Term) =
   ## Undo enter: mouse reporting off first (a terminal never stays in mouse
@@ -353,10 +387,23 @@ proc leave*(t: var Term) =
   else: rawWrite(t.fdOut, screenOff)
   t.mouseActive = false
   t.active = false
-  if t.haveSaved: discard tcSetAttr(t.fdIn, TCSAFLUSH, addr t.saved)
+  when isWindows:
+    if t.haveSavedIn: discard SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), t.savedIn)
+    if t.haveSavedOut: discard SetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), t.savedOut)
+    if t.savedCp != 0: discard SetConsoleOutputCP(t.savedCp)
+  else:
+    if t.haveSaved: discard tcSetAttr(t.fdIn, TCSAFLUSH, addr t.saved)
 
 proc size*(t: Term): (int, int) =
-  var ws: IOctl_WinSize
-  if ioctl(t.fdOut, TIOCGWINSZ, addr ws) == 0 and ws.ws_col > 0'u16 and ws.ws_row > 0'u16:
-    return (int(ws.ws_col), int(ws.ws_row))
-  (80, 24)
+  when isWindows:
+    var csbi: CONSOLE_SCREEN_BUFFER_INFO
+    if GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), addr csbi) != 0:
+      let w = int(csbi.srWindow.Right - csbi.srWindow.Left + 1)
+      let h = int(csbi.srWindow.Bottom - csbi.srWindow.Top + 1)
+      if w > 0 and h > 0: return (w, h)
+    (80, 24)
+  else:
+    var ws: IOctl_WinSize
+    if ioctl(t.fdOut, TIOCGWINSZ, addr ws) == 0 and ws.ws_col > 0'u16 and ws.ws_row > 0'u16:
+      return (int(ws.ws_col), int(ws.ws_row))
+    (80, 24)

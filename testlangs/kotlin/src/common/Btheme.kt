@@ -218,8 +218,8 @@ object Btheme {
     private fun configDir(): String? {
         val x = Os.getenv("XDG_CONFIG_HOME")
         if (x != null && x.isNotEmpty()) return fit("$x/btop", 512).ifEmpty { null }
-        val home = Os.getenv("HOME") ?: return null
-        return fit("$home/.config/btop", 512).ifEmpty { null }
+        val home = (if (Os.isWindows) Os.getenv("USERPROFILE") ?: Os.getenv("HOME") else Os.getenv("HOME")) ?: return null
+        return fit("${home.trimEndSet("/\\")}/.config/btop", 512).ifEmpty { null }
     }
 
     /** Load options from btop.conf and the theme it names; `override` (config btop_theme) wins. */

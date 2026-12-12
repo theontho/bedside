@@ -461,12 +461,7 @@ public static unsafe partial class Jobs
     /// Per-phase thread CPU time for `vitals bench-jobs`.
     public static ulong[] ProfNs = new ulong[8];
     public static readonly string[] ProfNames = { "leases", "discover", "cgroups", "nvml", "files", "other", "nv.procs", "nv.util" };
-    static ulong CpuNs()
-    {
-        Timespec ts;
-        Libc.clock_gettime(Libc.CLOCK_THREAD_CPUTIME_ID, &ts);
-        return (ulong)ts.sec * 1_000_000_000UL + (ulong)ts.nsec;
-    }
+    static ulong CpuNs() => Sys.ThreadCpuNs();
     static void Mark(int slot, ref ulong t)
     {
         ulong n = CpuNs();

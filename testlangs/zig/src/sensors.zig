@@ -227,7 +227,7 @@ pub fn plausible(kind: Kind, v: f64) bool {
 }
 
 pub const Item = struct {
-    fd: c.fd_t,
+    fd: sys.Fd,
     kind: Kind,
     group: []const u8,
     label: [64]u8 = undefined,
@@ -301,15 +301,17 @@ pub const Hwmon = struct {
         // a drive's sensors are named after the drive (nvme0, sda)
         var db: [64]u8 = undefined;
         if (std.mem.eql(u8, chip, "nvme")) {
-            var lb: [256]u8 = undefined;
-            const n = c.readlink((sys.fmtz(&pb, "{s}/{s}/device", .{ h.root, hw }) catch return).ptr, &lb, lb.len);
-            if (n > 0) {
-                const t = lb[0..@intCast(n)];
-                const base = t[(std.mem.lastIndexOfScalar(u8, t, '/') orelse 0) + 1 ..];
-                if (std.mem.startsWith(u8, base, "nvme")) {
-                    const k = @min(base.len, db.len);
-                    @memcpy(db[0..k], base[0..k]);
-                    chip = db[0..k];
+            if (comptime sys.is_linux) {
+                var lb: [256]u8 = undefined;
+                const n = c.readlink((sys.fmtz(&pb, "{s}/{s}/device", .{ h.root, hw }) catch return).ptr, &lb, lb.len);
+                if (n > 0) {
+                    const t = lb[0..@intCast(n)];
+                    const base = t[(std.mem.lastIndexOfScalar(u8, t, '/') orelse 0) + 1 ..];
+                    if (std.mem.startsWith(u8, base, "nvme")) {
+                        const k = @min(base.len, db.len);
+                        @memcpy(db[0..k], base[0..k]);
+                        chip = db[0..k];
+                    }
                 }
             }
         } else if (std.mem.eql(u8, chip, "drivetemp")) {

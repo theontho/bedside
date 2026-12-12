@@ -373,5 +373,7 @@ InvalidCharacter."
 (defmacro while (test &body body) `(loop while ,test do (progn ,@body)))
 
 (defun now-mono-ns ()
+  #+win32 (win-mono-ns)
+  #-win32
   (multiple-value-bind (sec nsec) (sb-unix:clock-gettime sb-unix:clock-monotonic)
     (+ (* sec 1000000000) nsec)))

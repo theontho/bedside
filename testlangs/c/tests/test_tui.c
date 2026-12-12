@@ -758,29 +758,40 @@ TEST(tui_jobs_title_follows_host_by_columns) {
 /* ------------------------------------------------------------ SIGPIPE */
 
 #include <signal.h>
-#include <sys/socket.h>
 
+#include "net.h"
 #include "proto.h"
 
 /* regression (Z1): the TUI died of SIGPIPE when the daemon closed first;
  * with SIGPIPE ignored the write fails and the connection counts as lost */
 TEST(conn_send_to_a_closed_daemon_marks_the_connection_lost) {
+#ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);
-    int fds[2];
-    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
-    close(fds[1]);
+#endif
+    vsock_t fds[2];
+    CHECK(sock_pair(fds) == 0);
+    sock_close(fds[1]);
     conn_t c = {.fd = fds[0]};
-    CHECK(conn_send(&c, "\x01\x00\x00\x00i", 5) != 0);
+    /* On Windows loopback TCP, the first small send after peer close can
+     * still be buffered locally before RST arrives; loop briefly to trigger it. */
+    int rc = 0;
+    for (int i = 0; i < 64 && rc == 0; i++) {
+        rc = conn_send(&c, "\x01\x00\x00\x00i", 5);
+        if (rc == 0) sleep_ms(5);
+    }
+    CHECK(rc != 0);
     CHECK(c.broken);
-    close(fds[0]);
+    sock_close(fds[0]);
 }
 
 /* ------------------------------------------------------------ panels, input, scrolling
  * (ports of the btop.zig, panels.zig, tui.zig, term.zig and fleet.zig tests
  * for the process and sensors boxes, mouse, keys and scrolling) */
 
+#ifndef _WIN32
 #include <sys/un.h>
 #include <netinet/in.h>
+#endif
 
 static void fake_panels(app_t *app) {
     char cur[INFO_CAP + 1], ib[INFO_CAP + 64];
@@ -1012,8 +1023,8 @@ TEST(panels_sort_keys_only_offered_keys_respond) {
 }
 
 TEST(panels_requests_reach_only_daemons_that_offer_them) {
-    int fds[2];
-    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    vsock_t fds[2];
+    CHECK(sock_pair(fds) == 0);
     conn_t cn, peer;
     conn_init(&cn, fds[0]);
     conn_init(&peer, fds[1]);
@@ -1023,8 +1034,8 @@ TEST(panels_requests_reach_only_daemons_that_offer_them) {
     info_t info = {0};
     info_set(&info, "host=x\nproto=1\n", 15);
     pv_maybe_request(st, &cn, &info, 1);
-    struct pollfd pfd = {fds[1], POLLIN, 0};
-    CHECK_EQ(poll(&pfd, 1, 50), 0);
+    vpollfd_t pfd = {fds[1], POLLIN, 0};
+    CHECK_EQ(sock_poll(&pfd, 1, 50), 0);
     const char *ni = "host=x\nprocs=cpu,mem,disk,energy\nsensors=1\n";
     info_set(&info, ni, strlen(ni));
     pv_on_key(st, 'm', &info);
@@ -1065,7 +1076,7 @@ TEST(panels_requests_reach_only_daemons_that_offer_them) {
     CHECK_EQ(st->nents, 1);
     CHECK(st->ents[0].has_max && st->ents[0].max == 5000);
     pv_maybe_request(st, &cn, &info, 2);
-    CHECK_EQ(poll(&pfd, 1, 50), 0);
+    CHECK_EQ(sock_poll(&pfd, 1, 50), 0);
     pv_free(st);
     free(st);
     info_set(&info, "", 0);
@@ -1081,7 +1092,11 @@ static size_t read_all_now(int fd, char *buf, size_t cap) {
 
 TEST(term_mouse_on_only_on_a_terminal_always_off_on_leave) {
     int fds[2];
+#ifdef _WIN32
+    CHECK(_pipe(fds, 4096, O_BIN) == 0);
+#else
     CHECK(pipe(fds) == 0);
+#endif
     char buf[256];
     term_t tm = {.fd_in = -1, .fd_out = fds[1], .mouse = true};
     term_enter_tty(&tm, true);
@@ -1194,12 +1209,19 @@ TEST(tui_after_a_reconnect_the_status_says_so_until_data_arrives) {
     app_t *app = fake_app(false);
     char *dir = test_tmpdir("stall");
     char path[200];
+#ifdef _WIN32
+    snprintf(path, sizeof path, "\\\\.\\pipe\\vitals-c-test-stall-%d", (int)getpid());
+    win_pipe_server_t *srv = NULL;
+    vsock_t notify = VSOCK_INVALID;
+    CHECK_EQ(win_pipe_listen(path, &srv, &notify), 0);
+#else
     snprintf(path, sizeof path, "%s/s.sock", dir);
     int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
     struct sockaddr_un sa = {.sun_family = AF_UNIX};
     CHECK((size_t)snprintf(sa.sun_path, sizeof sa.sun_path, "%s", path) < sizeof sa.sun_path);
     CHECK(bind(lfd, (struct sockaddr *)&sa, sizeof sa) == 0);
     CHECK(listen(lfd, 4) == 0);
+#endif
     free(app->hosts[0].addr);
     app->hosts[0].addr = xstrdup(path);
     app->loaded = 0;
@@ -1217,7 +1239,11 @@ TEST(tui_after_a_reconnect_the_status_says_so_until_data_arrives) {
     app->loaded = 1;
     app_connect_host(app);
     CHECK_EQ(app->status_len, 0);
+#ifdef _WIN32
+    win_pipe_server_free(srv);
+#else
     close(lfd);
+#endif
     free_app(app);
     test_rmtree(dir);
     free(dir);
@@ -1494,7 +1520,9 @@ TEST(tui_dump_size_parsing) {
 /* ------------------------------------------------------------ fleet scrolling */
 
 TEST(fleet_reconnected_host_is_not_live_before_its_first_live_frame) {
+#ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);
+#endif
     host_t hosts[1] = {{"gpu-box", "127.0.0.1:1"}};
     fleet_t *f = fleet_new(hosts, 1);
     fake_host(f, 0, 'g');
@@ -1502,8 +1530,8 @@ TEST(fleet_reconnected_host_is_not_live_before_its_first_live_frame) {
     char buf[64];
     bool warn;
     CHECK_STR(fleet_state_label(h, buf, sizeof buf, &warn), "live");
-    int fds[2];
-    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    vsock_t fds[2];
+    CHECK(sock_pair(fds) == 0);
     fleet_lost(h);
     fleet_established(h, fds[0]);
     const char *sl = fleet_state_label(h, buf, sizeof buf, &warn);
@@ -1513,11 +1541,11 @@ TEST(fleet_reconnected_host_is_not_live_before_its_first_live_frame) {
     fleet_on_live(h, live, 10);
     CHECK_STR(fleet_state_label(h, buf, sizeof buf, &warn), "live");
     fleet_free(f);
-    close(fds[1]);
+    sock_close(fds[1]);
 }
 
 TEST(fleet_tries_every_address_of_a_host_not_only_the_first) {
-    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    vsock_t lfd = (vsock_t)socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in sa = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000001)};
     CHECK(bind(lfd, (struct sockaddr *)&sa, sizeof sa) == 0);
     CHECK(listen(lfd, 4) == 0);
@@ -1542,17 +1570,17 @@ TEST(fleet_tries_every_address_of_a_host_not_only_the_first) {
     fleet_connect_next(f, h);
     uint64_t until = mono_ns() + 3000000000ull;
     while (!h->has_conn && h->state != FS_DOWN && mono_ns() < until) {
-        struct pollfd pfds[FLEET_MAX_HOSTS];
+        vpollfd_t pfds[FLEET_MAX_HOSTS];
         size_t n = fleet_fds(f, pfds, FLEET_MAX_HOSTS);
         if (n == 0) break;
-        poll(pfds, (nfds_t)n, 100);
+        sock_poll(pfds, n, 100);
         fleet_handle(f, pfds, n);
     }
     CHECK(h->has_conn);
     CHECK_EQ(h->state, FS_LIVE);
     CHECK_EQ(h->addr_i, 1);
     fleet_free(f);
-    close(lfd);
+    sock_close(lfd);
 }
 
 TEST(fleet_lookups_run_off_the_ui_thread_and_resolve_numeric_hosts) {
@@ -1561,9 +1589,9 @@ TEST(fleet_lookups_run_off_the_ui_thread_and_resolve_numeric_hosts) {
     fleet_open(f);
     uint64_t until = mono_ns() + 5000000000ull;
     while ((f->hosts[0].state != FS_DOWN || f->hosts[1].state != FS_DOWN) && mono_ns() < until) {
-        struct pollfd pfds[FLEET_MAX_HOSTS];
+        vpollfd_t pfds[FLEET_MAX_HOSTS];
         size_t n = fleet_fds(f, pfds, FLEET_MAX_HOSTS);
-        poll(pfds, (nfds_t)n, 20);
+        sock_poll(pfds, n, 20);
         fleet_handle(f, pfds, n);
         fleet_tick(f);
     }
@@ -1792,33 +1820,35 @@ TEST(fleet_the_top_process_name_is_cut_to_32_bytes_on_a_character_boundary) {
 /* fleet.zig "duplicate hosts do not depend on which info frame arrives
  * first" (regression RC3: the later entry answering first left both) */
 TEST(fleet_duplicate_hosts_do_not_depend_on_which_info_frame_arrives_first) {
+#ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);
+#endif
     static const size_t orders[4][3] = {{0, 1, 2}, {1, 0, 2}, {2, 1, 0}, {1, 2, 0}};
     static const char *names[3] = {"host=mac\n", "host=mac\n", "host=gpu-box\n"};
     for (size_t o = 0; o < 4; o++) {
         fleet_t *f = fleet_new((host_t[]){{"local", "/x"}, {"mac", "/y"}, {"other", "/z"}}, 3);
-        int peers[3];
+        vsock_t peers[3];
         for (size_t i = 0; i < 3; i++) {
-            int fds[2];
-            CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+            vsock_t fds[2];
+            CHECK(sock_pair(fds) == 0);
             fleet_established(&f->hosts[i], fds[0]);
             peers[i] = fds[1];
         }
         /* a reconnect in progress on the duplicate is dropped too */
-        int pend[2];
-        CHECK(pipe(pend) == 0);
-        close(pend[1]);
+        vsock_t pend[2];
+        CHECK(sock_pair(pend) == 0);
+        sock_close(pend[1]);
         for (size_t k = 0; k < 3; k++) {
             size_t i = orders[o][k];
             if (k == 0 && i == 1) f->hosts[1].pend_fd = pend[0];
             fleet_on_frame(f, &f->hosts[i], 'I', (const uint8_t *)names[i], strlen(names[i]));
         }
         CHECK(!f->hosts[0].dup && f->hosts[1].dup && !f->hosts[2].dup);
-        CHECK(!f->hosts[1].has_conn && f->hosts[1].pend_fd < 0);
+        CHECK(!f->hosts[1].has_conn && f->hosts[1].pend_fd == VSOCK_INVALID);
         CHECK(f->hosts[0].has_conn && f->hosts[2].has_conn);
-        if (f->hosts[1].pend_fd < 0 && orders[o][0] != 1) close(pend[0]);
+        if (f->hosts[1].pend_fd == VSOCK_INVALID && orders[o][0] != 1) sock_close(pend[0]);
         fleet_free(f);
-        for (size_t i = 0; i < 3; i++) close(peers[i]);
+        for (size_t i = 0; i < 3; i++) sock_close(peers[i]);
     }
 }
 

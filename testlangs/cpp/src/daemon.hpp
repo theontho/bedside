@@ -38,7 +38,7 @@ inline constexpr size_t kMaxReq = size_t{1} << 20;
 inline constexpr uint64_t kIdleNs = 30ULL * 1'000'000'000;
 
 struct Client {
-    Fd fd;
+    SockFd fd;
     std::string in, out;
     size_t out_pos = 0;  // bytes of `out` already written to the socket
     bool subscribed = false, tcp = false, dead = false;
@@ -57,7 +57,7 @@ struct ReqFrame {
 // Serve a new connection. When all slots are taken, the client idle longest
 // (not subscribed) makes room; if every client is subscribed the new one is
 // closed and false returned.
-bool add_client(std::vector<std::unique_ptr<Client>>& clients, Fd fd, bool tcp, uint64_t now);
+bool add_client(std::vector<std::unique_ptr<Client>>& clients, SockFd fd, bool tcp, uint64_t now);
 // Close clients that have not subscribed and were idle for kIdleNs.
 void sweep_idle(std::vector<std::unique_ptr<Client>>& clients, uint64_t now);
 void reap(std::vector<std::unique_ptr<Client>>& clients);

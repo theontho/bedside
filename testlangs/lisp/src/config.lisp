@@ -50,12 +50,19 @@
   (setf (store-tier-interval (store-tiers-raw (config-config-tiers cfg))) iv))
 
 (defun config-home-path (rel)
-  (bstr-concat (or (sys-getenv "HOME") "/tmp") "/" rel))
+  (bstr-concat (or (sys-getenv "HOME")
+                   #+win32 (sys-getenv "USERPROFILE")
+                   #+win32 (sys-getenv "TEMP")
+                   "/tmp")
+               "/" rel))
 
 (defun config-expand (p)
   (if (starts-with p "~/") (config-home-path (subseq p 2)) p))
 
 (defun config-default-socket (data-dir)
+  (declare (ignorable data-dir))
+  #+win32 (win-default-pipe-name)
+  #-win32
   (let ((x (sys-getenv "XDG_RUNTIME_DIR")))
     (if x (bstr-concat x "/" +config-impl+ ".sock") (bstr-concat data-dir "/sock"))))
 
@@ -63,6 +70,12 @@
   "Config from PATH (or the default location); a missing default file means defaults."
   (let* ((cfg (make-config-config))
          (p (or path
+                #+win32
+                (let ((la (sys-getenv "LOCALAPPDATA")))
+                  (if la
+                      (bstr-concat la "/" +config-impl+ "/config.toml")
+                      (config-home-path (bstr-concat ".config/" +config-impl+ "/config.toml"))))
+                #-win32
                 (let ((x (sys-getenv "XDG_CONFIG_HOME")))
                   (if x
                       (bstr-concat x "/" +config-impl+ "/config.toml")
@@ -73,12 +86,17 @@
     (config-apply cfg text)
     (when (zerop (length (config-config-data-dir cfg)))
       (setf (config-config-data-dir cfg)
+            #+win32
+            (let ((la (sys-getenv "LOCALAPPDATA")))
+              (if la (bstr-concat la "/" +config-impl+) (config-home-path (bstr-concat ".local/state/" +config-impl+))))
+            #-win32
             (let ((x (sys-getenv "XDG_STATE_HOME")))
               (if x (bstr-concat x "/" +config-impl+) (config-home-path (bstr-concat ".local/state/" +config-impl+))))))
     (when (zerop (length (config-config-socket cfg)))
       (setf (config-config-socket cfg) (config-default-socket (config-config-data-dir cfg))))
     (when (zerop (length (config-config-agent-coord-dir cfg)))
       (setf (config-config-agent-coord-dir cfg) (config-home-path ".local/state/agent-coord")))
+    #-win32
     (when (zerop (length (config-config-cgroup-root cfg)))
       (let ((uid (sb-posix:getuid)))
         (setf (config-config-cgroup-root cfg)

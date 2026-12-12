@@ -5,9 +5,6 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <unistd.h>
 
 #include "proto.h"
 
@@ -70,25 +67,23 @@ bool plug_parse_power(plug_kind_t kind, const char *body, size_t len, double *ou
 
 /* Minimal HTTP/1.0 GET with 3 s timeouts; returns the body length or -1. */
 static long http_get(plug_t *p, const char *path, char *buf, size_t cap, const char **body) {
-    int fd = proto_connect(p->host);
-    if (fd < 0) return -1;
-    struct timeval tv = {3, 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    vsock_t fd = proto_connect(p->host);
+    if (fd == VSOCK_INVALID) return -1;
+    sock_set_timeout_ms(fd, 3000);
     char req[512];
     int rl = snprintf(req, sizeof req, "GET %s HTTP/1.0\r\nHost: %.*s\r\nUser-Agent: vitals\r\nConnection: close\r\n\r\n", path,
                       (int)p->hostname_len, p->host);
-    if (rl < 0 || (size_t)rl >= sizeof req || write_all(fd, req, (size_t)rl)) {
-        close(fd);
+    if (rl < 0 || (size_t)rl >= sizeof req || sock_write_all(fd, req, (size_t)rl)) {
+        sock_close(fd);
         return -1;
     }
     size_t n = 0;
     while (n < cap) {
-        ssize_t k = read(fd, buf + n, cap - n);
+        ssize_t k = sock_read(fd, buf + n, cap - n);
         if (k <= 0) break;
         n += (size_t)k;
     }
-    close(fd);
+    sock_close(fd);
     if (n < 12 || memcmp(buf, "HTTP/1.", 7) != 0 || buf[9] != '2') return -1;
     const char *h = memmem(buf, n, "\r\n\r\n", 4);
     if (!h) return -1;

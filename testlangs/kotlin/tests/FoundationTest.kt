@@ -228,7 +228,17 @@ class FoundationTest {
         val p = Net.socketPair()
         p[1].close()
         val cn = Proto.Conn(p[0])
-        assertFailsWith<VErr> { cn.send(byteArrayOf(1, 0, 0, 0, 'i'.code.toByte())) }
+        assertFailsWith<VErr> {
+            val frame = byteArrayOf(1, 0, 0, 0, 'i'.code.toByte())
+            if (Os.isWindows) {
+                for (i in 0 until 64) {
+                    cn.send(frame)
+                    Os.sleepMs(5)
+                }
+            } else {
+                cn.send(frame)
+            }
+        }
         assertTrue(cn.broken)
         cn.close()
     }

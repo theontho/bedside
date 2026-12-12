@@ -6,9 +6,8 @@ from __future__ import annotations
 
 import math
 import os
-import resource
-import select
 import signal
+import socket
 import struct
 from array import array
 from typing import Any
@@ -884,6 +883,7 @@ def parse_key(b: bytes) -> tuple[int, Any, int]:
 
 quit_flag = False
 _wake_w = -1
+_wake_sock: socket.socket | None = None
 # the terminal set up by run (restored by the signal and crash paths)
 active_term: T.Term | None = None
 # set on SIGCONT: repaint every cell
@@ -891,6 +891,12 @@ redraw_all = False
 
 
 def _wake() -> None:
+    if _wake_sock is not None:
+        try:
+            _wake_sock.send(b"x")
+        except OSError:
+            pass
+        return
     if _wake_w >= 0:
         try:
             os.write(_wake_w, b"x")
@@ -900,7 +906,8 @@ def _wake() -> None:
 
 def _on_signal(sig: int, _frame: Any) -> None:
     global quit_flag
-    if sig != signal.SIGWINCH:
+    sigwinch = getattr(signal, "SIGWINCH", None)
+    if sig != sigwinch:
         quit_flag = True  # TERM, INT, HUP, QUIT
     _wake()
 
@@ -910,6 +917,8 @@ def _on_tstp(_sig: int, _frame: Any) -> None:
     saved mode), stop as the default action would, and take it again on fg.
     When the stop is discarded (an orphaned process group) the terminal is
     taken back at once."""
+    if not hasattr(signal, "SIGTSTP"):
+        return
     t = active_term
     if t is not None:
         t.leave()
@@ -944,10 +953,14 @@ def emergency_restore() -> None:
 
 
 def _install_signals() -> None:
-    for sg in (signal.SIGWINCH, signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
-        signal.signal(sg, _on_signal)
-    signal.signal(signal.SIGTSTP, _on_tstp)
-    signal.signal(signal.SIGCONT, _on_cont)
+    for name in ("SIGWINCH", "SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT"):
+        sg = getattr(signal, name, None)
+        if sg is not None:
+            signal.signal(sg, _on_signal)
+    if hasattr(signal, "SIGTSTP"):
+        signal.signal(signal.SIGTSTP, _on_tstp)
+    if hasattr(signal, "SIGCONT"):
+        signal.signal(signal.SIGCONT, _on_cont)
 
 
 class App:
@@ -1584,29 +1597,56 @@ class App:
         return "loading…"
 
     def run(self) -> None:
-        global _wake_w, quit_flag, active_term
+        global _wake_w, _wake_sock, quit_flag, active_term
         self.t.enter()
         self.tty = True
         active_term = self.t
+        win_keys: socket.socket | None = None
+        win_wake: tuple[socket.socket, socket.socket] | None = None
         try:
-            rfd, wfd = os.pipe()
-            os.set_blocking(wfd, False)
-            self.wake = (rfd, wfd)
-            _wake_w = wfd
+            if util.IS_WINDOWS:
+                wr, ww = socket.socketpair()
+                ww.setblocking(False)
+                kr, kw = socket.socketpair()
+                win_wake = (wr, ww)
+                win_keys = kr
+                _wake_sock = ww
+                self.wake = (wr.fileno(), ww.fileno())
+                if self.t._win is not None:
+                    self.t._win.spawn_reader(kw, ww)
+            else:
+                rfd, wfd = os.pipe()
+                os.set_blocking(wfd, False)
+                self.wake = (rfd, wfd)
+                _wake_w = wfd
             _install_signals()
-            self._loop()
+            self._loop(win_keys, win_wake[0] if win_wake else None)
         finally:
             # also on an exception (Python's panic): mouse reporting off first
+            _wake_sock = None
+            _wake_w = -1
             active_term = None
             self.t.leave()
+            if win_keys is not None:
+                try:
+                    win_keys.close()
+                except OSError:
+                    pass
+            if win_wake is not None:
+                for sk in win_wake:
+                    try:
+                        sk.close()
+                    except OSError:
+                        pass
 
-    def _loop(self) -> None:
+    def _loop(self, win_keys: socket.socket | None = None, win_wake_r: socket.socket | None = None) -> None:
         global quit_flag, redraw_all
         self.connect_host()
         next_local_ns = util.mono_ns() + 300_000_000
         dirty = True
         last_age_s = 0
-        pollo = select.poll
+        pollo = util.Poller
+        in_fd = win_keys.fileno() if win_keys is not None else 0
         while not quit_flag:
             w, h = self.t.size()
             if w != self.scr.w or h != self.scr.h:
@@ -1642,11 +1682,11 @@ class App:
             if not self.show_jobs and not self.show_fleet and self.conn is not None:
                 self.pv.maybe_request(self.conn, self.info, self.interval_s)
             p = pollo()
-            p.register(0, select.POLLIN)
-            p.register(self.wake[0], select.POLLIN)
+            p.register(in_fd, util.POLLIN)
+            p.register(self.wake[0], util.POLLIN)
             conn_fd = self.conn.fd if self.conn is not None else -1
             if conn_fd >= 0:
-                p.register(conn_fd, select.POLLIN)
+                p.register(conn_fd, util.POLLIN)
             fleet_fds: list[tuple[int, int]] = []
             if self.fleet is not None:
                 fleet_fds = self.fleet.fds()
@@ -1666,12 +1706,12 @@ class App:
                 evs = dict(p.poll(timeout))
             except InterruptedError:
                 evs = {}
-            ev0 = evs.get(0, 0)
-            if ev0 & (select.POLLHUP | select.POLLERR | select.POLLNVAL) and not ev0 & select.POLLIN:
+            ev0 = evs.get(in_fd, 0)
+            if ev0 & (util.POLLHUP | util.POLLERR | util.POLLNVAL) and not ev0 & util.POLLIN:
                 break
-            if ev0 & select.POLLIN:
+            if ev0 & util.POLLIN:
                 try:
-                    kb = os.read(0, READ_MAX)
+                    kb = win_keys.recv(READ_MAX) if win_keys is not None else os.read(0, READ_MAX)
                 except InterruptedError:
                     continue  # ^Z and back, a resize
                 except OSError:
@@ -1680,9 +1720,12 @@ class App:
                     break
                 if self.on_keys(kb):
                     dirty = True
-            if evs.get(self.wake[0], 0) & select.POLLIN:
+            if evs.get(self.wake[0], 0) & util.POLLIN:
                 try:
-                    os.read(self.wake[0], 64)
+                    if win_wake_r is not None:
+                        win_wake_r.recv(64)
+                    else:
+                        os.read(self.wake[0], 64)
                 except OSError:
                     pass
                 dirty = True
@@ -1694,7 +1737,7 @@ class App:
             if self.conn is not None and self.conn.broken:
                 self.conn_lost("closed")
                 dirty = True
-            if self.conn is not None and conn_fd >= 0 and evs.get(conn_fd, 0) & (select.POLLIN | select.POLLHUP):
+            if self.conn is not None and conn_fd >= 0 and evs.get(conn_fd, 0) & (util.POLLIN | util.POLLHUP):
                 try:
                     alive = self.conn.fill(0)
                     if not alive:
@@ -2926,10 +2969,9 @@ def main(cfg: Any, host_arg: str | None, opts: Options) -> int:
         t0 = util.mono_ns()
         app.run()
         if os.environ.get("VITALS_STATS") is not None:
-            ru = resource.getrusage(resource.RUSAGE_SELF)
-            cpu_us = int((ru.ru_utime + ru.ru_stime) * 1e6)
+            cpu_us = util.process_cpu_us()
             wall_s = (util.mono_ns() - t0) / 1e9
-            rss_kib = ru.ru_maxrss // 1024 if util.IS_MACOS else ru.ru_maxrss
+            rss_kib = util.process_max_rss_kib()
             util.eprint(f"tui: {zfmt(wall_s, 1)}s wall, {cpu_us // 1000} ms CPU ({zfmt(cpu_us / 1e4 / wall_s, 3)}% of a core), "
                         f"max RSS {rss_kib} KiB, {app.frames} frames, {app.bytes_out} bytes out\n")
         return 0

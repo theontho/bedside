@@ -11,7 +11,9 @@
 #include "import.hpp"
 
 #include <fcntl.h>
+#if !VITALS_WINDOWS
 #include <sys/file.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -392,7 +394,7 @@ int run(const Config& cfg, const std::string& src_dir) {
     if (auto r = mkdirp(cfg.data_dir); !r) return fail_with(r.error());
     Fd lock = open_fd(cfg.data_dir + "/lock", O_RDWR | O_CREAT, 0600);
     if (!lock) return fail_with(Error{errno, ""});
-    if (::flock(lock.get(), LOCK_EX | LOCK_NB) != 0) {
+    if (!lock_file_nb(lock.get())) {
         eprint("vitals: the daemon is using {}; stop it first (or import into another --data directory)\n", cfg.data_dir);
         return 1;
     }

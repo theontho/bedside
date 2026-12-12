@@ -641,7 +641,11 @@ int cmd_export(Config& cfg, const std::optional<std::string>& host, const std::o
         const int64_t ts = start + static_cast<int64_t>(i) * step;
         const auto tt = static_cast<time_t>(printable_time(ts));
         std::tm tm{};
+#if VITALS_WINDOWS
+        localtime_s(&tm, &tt);
+#else
         localtime_r(&tt, &tm);
+#endif
         line = std::format("{:04}-{:02}-{:02}T{:02}:{:02}:{:02},{}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min,
                            tm.tm_sec, ts);
         for (const auto& c : cols) {

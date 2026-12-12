@@ -1,7 +1,9 @@
 #include "db.hpp"
 
 #include <fcntl.h>
+#if !VITALS_WINDOWS
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 

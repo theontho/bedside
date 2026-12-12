@@ -52,20 +52,34 @@ class Config {
 /** "vitals-kt" (native) or "vitals-ktjvm": the default config, data and socket names. */
 val IMPL_NAME: String get() = "vitals-$IMPL"
 
-fun homePath(rel: String): String = "${Os.getenv("HOME") ?: "/tmp"}/$rel"
+fun homePath(rel: String): String {
+    val home = if (Os.isWindows) {
+        Os.getenv("USERPROFILE") ?: Os.getenv("HOME") ?: tempDir()
+    } else {
+        Os.getenv("HOME") ?: "/tmp"
+    }
+    return "${home.trimEndSet("/\\")}/$rel"
+}
 
 private fun expand(p: String): String = if (p.startsWith("~/")) homePath(p.substring(2)) else p
 
 /** Load config from `path` (or the default location); a missing default file gives the defaults. */
 fun loadConfig(path: String?): Config {
     val cfg = Config()
-    val p = path ?: (Os.getenv("XDG_CONFIG_HOME")?.let { "$it/$IMPL_NAME/config.toml" } ?: homePath(".config/$IMPL_NAME/config.toml"))
+    val p = path
+        ?: Os.getenv("XDG_CONFIG_HOME")?.let { "$it/$IMPL_NAME/config.toml" }
+        ?: (if (Os.isWindows) Os.getenv("LOCALAPPDATA")?.let { "$it/$IMPL_NAME/config.toml" } else null)
+        ?: homePath(".config/$IMPL_NAME/config.toml")
     if (p.length >= 1023) verr("NameTooLong")
     val text = try { bs(Os.readFile(p, 1L shl 20)) } catch (e: VErr) {
         if (e.name == "NotFound" && path == null) "" else throw e
     }
     applyConfig(cfg, text)
-    if (cfg.dataDir.isEmpty()) cfg.dataDir = Os.getenv("XDG_STATE_HOME")?.let { "$it/$IMPL_NAME" } ?: homePath(".local/state/$IMPL_NAME")
+    if (cfg.dataDir.isEmpty()) {
+        cfg.dataDir = Os.getenv("XDG_STATE_HOME")?.let { "$it/$IMPL_NAME" }
+            ?: (if (Os.isWindows) Os.getenv("LOCALAPPDATA")?.let { "$it/$IMPL_NAME" } else null)
+            ?: homePath(".local/state/$IMPL_NAME")
+    }
     if (cfg.socket.isEmpty()) cfg.socket = defaultSocket(cfg.dataDir)
     if (cfg.agentCoordDir.isEmpty()) cfg.agentCoordDir = homePath(".local/state/agent-coord")
     if (cfg.cgroupRoot.isEmpty()) {

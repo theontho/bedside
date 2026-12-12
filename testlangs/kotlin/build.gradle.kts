@@ -20,6 +20,16 @@ kotlin {
             entryPoint = "vitals.main"
         }
     }
+    mingwX64().apply {
+        compilations.getByName("main").cinterops.create("vsys_win") {
+            definitionFile.set(project.file("src/cinterop/vsys_win.def"))
+            includeDirs(project.file("src/cinterop"))
+        }
+        binaries.executable {
+            baseName = "vitals-kt"
+            entryPoint = "vitals.main"
+        }
+    }
     applyDefaultHierarchyTemplate()
     sourceSets {
         val commonMain by getting { kotlin.srcDir("src/common") }
@@ -27,9 +37,20 @@ kotlin {
             kotlin.srcDir("tests")
             dependencies { implementation(kotlin("test")) }
         }
-        val nativeMain by getting { kotlin.srcDir("src/native") }
-        val macosMain by getting { kotlin.srcDir("src/macos") }
-        val linuxMain by getting { kotlin.srcDir("src/linux") }
+        val nativeMain by getting
+        val posixMain by creating {
+            dependsOn(nativeMain)
+            kotlin.srcDir("src/native")
+        }
+        val macosMain by getting {
+            dependsOn(posixMain)
+            kotlin.srcDir("src/macos")
+        }
+        val linuxMain by getting {
+            dependsOn(posixMain)
+            kotlin.srcDir("src/linux")
+        }
+        val mingwMain by getting { kotlin.srcDir("src/mingw") }
         val jvmMain by getting { kotlin.srcDir("src/jvm") }
         all {
             languageSettings.optIn("kotlinx.cinterop.ExperimentalForeignApi")

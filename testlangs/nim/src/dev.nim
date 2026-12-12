@@ -1,7 +1,7 @@
 ## Development commands: recode, rebuild-rollups, fuzz-chunks, fuzz-wal,
 ## bench-sample. Not in the usage text.
 
-import std/[posix, os, strutils]
+import std/[os, strutils]
 import sys, codec, series, store, db, collect, config
 
 proc o(s: string) {.inline.} = outWrite(s)
@@ -166,7 +166,8 @@ proc walRec(w: var string, p: string) =
 proc fuzzWal*(iters, seed: uint64): int =
   ## WAL replay with CRC-valid mutated records (wild deltas, bad ids, huge counts).
   rngState = seed
-  let root = getenvOr("TMPDIR", "/tmp").strip(leading = false, chars = {'/'}) & "/vitals-nim-fuzzwal-" & $getpid()
+  let tmpBase = when isWindows: getenvOr("TEMP", ".") else: getenvOr("TMPDIR", "/tmp")
+  let root = tmpBase.strip(leading = false, chars = {'/', '\\'}) & "/vitals-nim-fuzzwal-" & $curPid()
   var recovered = 0
   for it in 0'u64 ..< iters:
     discard mkdirp(root)
@@ -219,17 +220,13 @@ proc benchSample*(n: int, pauseMs: int): int =
   col.sample(s)
   profileEnabled = true
   let t0 = monoNs()
-  var r0, r1: RUsage
-  discard getrusage(RUSAGE_SELF, addr r0)
+  let cpu0 = procCpuUs()
   for i in 0 ..< n:
     sleepMs(uint64(pauseMs))
     s.reset(reg.count, nowS())
     col.sample(s)
   let el = monoNs() - t0 - uint64(n) * uint64(pauseMs) * 1_000_000'u64
-  discard getrusage(RUSAGE_SELF, addr r1)
-  let cpuUs = (int64(r1.ru_utime.tv_sec) - int64(r0.ru_utime.tv_sec) + int64(r1.ru_stime.tv_sec) -
-               int64(r0.ru_stime.tv_sec)) * 1_000_000 + (int64(r1.ru_utime.tv_usec) - int64(r0.ru_utime.tv_usec)) +
-               (int64(r1.ru_stime.tv_usec) - int64(r0.ru_stime.tv_usec))
+  let cpuUs = procCpuUs() - cpu0
   o($reg.count & " series, " & $n & " samples, avg " & $(if n > 0: el div uint64(n) div 1000 else: 0) &
     " us/sample wall, " & $(if n > 0: floorDiv64(cpuUs, int64(n)) else: 0) & " us/sample CPU\n")
   o(col.profileReport(n))

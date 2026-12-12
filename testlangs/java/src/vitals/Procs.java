@@ -709,6 +709,9 @@ public final class Procs {
         Darwin.PidList pids;
         Darwin.RusageV6 ri;
         long tbNum = 1, tbDen = 1;
+        // Windows
+        Arena winArena;
+        final MemorySegment[] winBuf = new MemorySegment[1];
         // network (macOS nettop), on demand
         long netUntilNs = 0;
         long netLastNs = 0;
@@ -769,6 +772,9 @@ public final class Procs {
                 mib = macArena.allocate(12, 4);
                 lenp = macArena.allocate(8, 8);
             }
+            if (Sys.IS_WINDOWS) {
+                winArena = Arena.ofShared();
+            }
         }
 
         private void closeFds(Map<Integer, Prev> m) {
@@ -795,6 +801,9 @@ public final class Procs {
             if (pids != null) pids.close();
             if (macArena != null) macArena.close();
             macArena = null;
+            if (winArena != null) winArena.close();
+            winArena = null;
+            winBuf[0] = null;
         }
 
         /** Forget previous readings (a scan after a long pause would average rates over the whole pause). */
@@ -842,6 +851,7 @@ public final class Procs {
             unreadable = 0;
             if (Sys.IS_LINUX) scanLinux(dt, cpuW);
             else if (Sys.IS_MACOS) scanMac(dt);
+            else if (Sys.IS_WINDOWS) scanWindows(dt);
             closeFds(prev); // processes that are gone
             HashMap<Integer, Prev> t = prev;
             prev = next;
@@ -860,6 +870,33 @@ public final class Procs {
                     }
                 }
             }
+        }
+
+        private void scanWindows(double dt) {
+            if (winArena == null) return;
+            CollectWindows.scanProcessTable(winBuf, winArena, (pid, ppid, name, start, cpuNs, mem, rd, wr, threads, state, runnable) -> {
+                Proc p = new Proc(pid);
+                p.setName(name.isEmpty() ? "System" : name);
+                p.mem = mem;
+                Prev old = prev.get(pid);
+                if (old != null && old.start == start && dt > 0.0) {
+                    if (Long.compareUnsigned(cpuNs, old.cpu) >= 0) {
+                        double dCpuS = u2d(cpuNs - old.cpu) / 1e9;
+                        p.cpu = (float) (100.0 * dCpuS / dt);
+                    }
+                    if (old.rd != NONE && Long.compareUnsigned(rd, old.rd) >= 0) {
+                        p.rd = u2d(rd - old.rd) / 1024.0 / dt;
+                    }
+                    if (old.wr != NONE && Long.compareUnsigned(wr, old.wr) >= 0) {
+                        p.wr = u2d(wr - old.wr) / 1024.0 / dt;
+                    }
+                }
+                Prev cur = new Prev(start, cpuNs);
+                cur.rd = rd;
+                cur.wr = wr;
+                next.put(pid, cur);
+                list.add(p);
+            });
         }
 
         private void scanLinux(double dt, double cpuW) {

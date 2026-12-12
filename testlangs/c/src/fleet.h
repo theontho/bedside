@@ -3,8 +3,7 @@
 #ifndef VITALS_FLEET_H
 #define VITALS_FLEET_H
 
-#include <poll.h>
-
+#include "net.h"
 #include "tui_app.h"
 
 /* Hosts the fleet view connects to and shows (more are counted in the
@@ -17,8 +16,6 @@
 #define FLEET_GPU_ROWS 2
 
 typedef enum { FS_IDLE, FS_CONNECTING, FS_LIVE, FS_DOWN } fstate_t;
-
-#include <sys/socket.h>
 
 struct resolve;
 
@@ -33,7 +30,7 @@ typedef struct {
     socklen_t lens[FLEET_MAX_ADDRS];
     int fams[FLEET_MAX_ADDRS];
     size_t n_addrs, addr_i;
-    int pend_fd;
+    vsock_t pend_fd;
     uint64_t pend_until_ns;
     fstate_t state;
     dir_t dir;
@@ -87,8 +84,8 @@ fleet_t *fleet_new(const host_t *hosts, size_t n);
 void fleet_free(fleet_t *f);
 void fleet_open(fleet_t *f);
 void fleet_close(fleet_t *f);
-size_t fleet_fds(fleet_t *f, struct pollfd *out, size_t cap);
-bool fleet_handle(fleet_t *f, const struct pollfd *pfds, size_t n);
+size_t fleet_fds(fleet_t *f, vpollfd_t *out, size_t cap);
+bool fleet_handle(fleet_t *f, const vpollfd_t *pfds, size_t n);
 bool fleet_tick(fleet_t *f);
 int fleet_timeout_ms(fleet_t *f);
 void fleet_gather(fleet_t *f, uint64_t ms);
@@ -100,7 +97,7 @@ void fleet_set_scroll(fleet_t *f, size_t n);
 /* internals, for tests */
 void fleet_connect_next(fleet_t *f, fhost_t *h);
 void fleet_lost(fhost_t *h);
-void fleet_established(fhost_t *h, int fd);
+void fleet_established(fhost_t *h, vsock_t fd);
 void fleet_on_live(fhost_t *h, const uint8_t *p, size_t len);
 const char *fleet_state_label(const fhost_t *h, char *buf, size_t cap, bool *warn);
 void fleet_mark_dups(fleet_t *f);

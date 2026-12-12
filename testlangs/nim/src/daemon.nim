@@ -1,24 +1,36 @@
 ## `vitals daemon`: sample every interval, append to the store, serve the
 ## read-only API on a Unix socket and optional TCP listeners.
 
-import std/[posix, strutils]
+import std/strutils
 import sys, series, store, db, proto, config, collect, plug, procs
 import jobs
+when isWindows:
+  import winapi
+else:
+  import std/posix
 
 var stopFlag {.volatile.}: bool
 
-proc onSignal(sig: cint) {.noconv.} = stopFlag = true
+when isWindows:
+  proc onWinCtrl(ctrlType: DWORD): WINBOOL {.stdcall.} =
+    stopFlag = true
+    1
 
-proc installSignals*() =
-  var act: Sigaction
-  act.sa_handler = onSignal
-  discard sigemptyset(act.sa_mask)
-  discard sigaction(SIGTERM, act, nil)
-  discard sigaction(SIGINT, act, nil)
-  var ign: Sigaction
-  ign.sa_handler = SIG_IGN
-  discard sigemptyset(ign.sa_mask)
-  discard sigaction(SIGPIPE, ign, nil)
+  proc installSignals*() =
+    discard SetConsoleCtrlHandler(onWinCtrl, 1)
+else:
+  proc onSignal(sig: cint) {.noconv.} = stopFlag = true
+
+  proc installSignals*() =
+    var act: Sigaction
+    act.sa_handler = onSignal
+    discard sigemptyset(act.sa_mask)
+    discard sigaction(SIGTERM, act, nil)
+    discard sigaction(SIGINT, act, nil)
+    var ign: Sigaction
+    ign.sa_handler = SIG_IGN
+    discard sigemptyset(ign.sa_mask)
+    discard sigaction(SIGPIPE, ign, nil)
 
 proc stopping*(): bool = stopFlag
 
@@ -36,7 +48,7 @@ const
 
 type
   Client* = ref object
-    fd*: cint
+    fd*: SockFd
     inp*: string
     outp*: string
     outPos*: int          ## bytes of outp already written to the socket
@@ -47,10 +59,12 @@ type
     activeNs*: uint64     ## last accept, complete request or successful write
 
   Server* = object
-    listeners: seq[cint]
+    listeners: seq[SockFd]
     tcpListeners: seq[bool]
     clients*: seq[Client]
     socketPath: string
+    when isWindows:
+      pipeListener: WinPipeListener
 
   Frame* = object
     ty*: char
@@ -59,38 +73,52 @@ type
 
   DaemonError = object of CatchableError
 
-proc setNonblock(fd: cint) =
-  let fl = fcntl(fd, F_GETFL)
-  discard fcntl(fd, F_SETFL, fl or O_NONBLOCK)
+proc setNonblock(fd: SockFd) =
+  when isWindows:
+    setSockNonblock(cast[WinSocket](fd), true)
+  else:
+    let fl = fcntl(fd, F_GETFL)
+    discard fcntl(fd, F_SETFL, fl or O_NONBLOCK)
 
-proc addListener(s: var Server, fd: cint, tcp: bool) =
-  discard fcntl(fd, F_SETFD, FD_CLOEXEC)
+proc addListener(s: var Server, fd: SockFd, tcp: bool) =
+  when not isWindows:
+    discard fcntl(fd, F_SETFD, FD_CLOEXEC)
   setNonblock(fd)
   s.listeners.add fd
   s.tcpListeners.add tcp
 
 proc listenUnix(s: var Server, path: string) =
-  # a stale socket from a crashed daemon: remove it if nobody answers
-  let probe = protoConnect(path)
-  if probe >= 0:
-    discard close(probe)
-    raise newException(DaemonError, "AlreadyRunning")
-  discard posixUnlink(path)
-  let slash = path.rfind('/')
-  if slash > 0: discard mkdirp(path[0 ..< slash])
-  var sa: UnixSockAddr
-  if not unixAddr(path, sa): raise newException(DaemonError, "NameTooLong")
-  let fd = cint(socket(AF_UNIX, SOCK_STREAM, 0))
-  if fd < 0: raise newException(DaemonError, "Socket")
-  if bindSocket(SocketHandle(fd), cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) != 0:
-    discard close(fd)
-    raise newException(DaemonError, "Bind")
-  discard chmod(path.cstring, 0o600)
-  if listen(SocketHandle(fd), 16) != 0:
-    discard close(fd)
-    raise newException(DaemonError, "Listen")
-  s.addListener(fd, false)
-  s.socketPath = path
+  when isWindows:
+    var already = false
+    let pl = winPipeListen(path, already)
+    if pl == nil:
+      if already: raise newException(DaemonError, "AlreadyRunning")
+      raise newException(DaemonError, "Bind")
+    s.pipeListener = pl
+    s.addListener(pl.notifyFd, false)
+    s.socketPath = path
+  else:
+    # a stale socket from a crashed daemon: remove it if nobody answers
+    let probe = protoConnect(path)
+    if probe >= 0:
+      discard close(probe)
+      raise newException(DaemonError, "AlreadyRunning")
+    discard posixUnlink(path)
+    let slash = path.rfind('/')
+    if slash > 0: discard mkdirp(path[0 ..< slash])
+    var sa: UnixSockAddr
+    if not unixAddr(path, sa): raise newException(DaemonError, "NameTooLong")
+    let fd = cint(socket(AF_UNIX, SOCK_STREAM, 0))
+    if fd < 0: raise newException(DaemonError, "Socket")
+    if bindSocket(SocketHandle(fd), cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) != 0:
+      discard close(fd)
+      raise newException(DaemonError, "Bind")
+    discard chmod(path.cstring, 0o600)
+    if listen(SocketHandle(fd), 16) != 0:
+      discard close(fd)
+      raise newException(DaemonError, "Listen")
+    s.addListener(fd, false)
+    s.socketPath = path
 
 proc listenTcp(s: var Server, address: string) =
   var host = address
@@ -100,30 +128,59 @@ proc listenTcp(s: var Server, address: string) =
     host = address[0 ..< colon]
     port = address[colon + 1 .. ^1]
   host = host.strip(chars = {'[', ']'})
-  var hints: AddrInfo
-  hints.ai_socktype = SOCK_STREAM
-  hints.ai_flags = AI_PASSIVE or AI_NUMERICHOST
-  var res: ptr AddrInfo
-  if getaddrinfo(host.cstring, port.cstring, addr hints, res) != 0: raise newException(DaemonError, "Resolve")
-  defer: freeaddrinfo(res)
-  let fd = cint(socket(res.ai_family, SOCK_STREAM, 0))
-  if fd < 0: raise newException(DaemonError, "Socket")
-  var one: cint = 1
-  discard setsockopt(SocketHandle(fd), SOL_SOCKET, SO_REUSEADDR, addr one, SockLen(sizeof(cint)))
-  if bindSocket(SocketHandle(fd), res.ai_addr, res.ai_addrlen) != 0:
-    discard close(fd)
-    raise newException(DaemonError, "Bind")
-  if listen(SocketHandle(fd), 16) != 0:
-    discard close(fd)
-    raise newException(DaemonError, "Listen")
-  s.addListener(fd, true)
+  when isWindows:
+    wsaInit()
+    var hints: WinAddrInfo
+    hints.ai_socktype = SOCK_STREAM
+    hints.ai_flags = AI_PASSIVE or AI_NUMERICHOST
+    var res: ptr WinAddrInfo = nil
+    if wsaGetAddrInfo(host.cstring, port.cstring, addr hints, addr res) != 0 or res == nil:
+      raise newException(DaemonError, "Resolve")
+    defer: wsaFreeAddrInfo(res)
+    let sock = wsaSocket(res.ai_family, SOCK_STREAM, IPPROTO_TCP)
+    if sock == INVALID_SOCKET: raise newException(DaemonError, "Socket")
+    var one: int32 = 1
+    discard wsaSetsockopt(sock, SOL_SOCKET, SO_REUSEADDR, addr one, int32(sizeof(one)))
+    if wsaBind(sock, res.ai_addr, int32(res.ai_addrlen)) != 0:
+      discard wsaClose(sock)
+      raise newException(DaemonError, "Bind")
+    if wsaListen(sock, 16) != 0:
+      discard wsaClose(sock)
+      raise newException(DaemonError, "Listen")
+    s.addListener(cast[SockFd](sock), true)
+  else:
+    var hints: AddrInfo
+    hints.ai_socktype = SOCK_STREAM
+    hints.ai_flags = AI_PASSIVE or AI_NUMERICHOST
+    var res: ptr AddrInfo
+    if getaddrinfo(host.cstring, port.cstring, addr hints, res) != 0: raise newException(DaemonError, "Resolve")
+    defer: freeaddrinfo(res)
+    let fd = cint(socket(res.ai_family, SOCK_STREAM, 0))
+    if fd < 0: raise newException(DaemonError, "Socket")
+    var one: cint = 1
+    discard setsockopt(SocketHandle(fd), SOL_SOCKET, SO_REUSEADDR, addr one, SockLen(sizeof(cint)))
+    if bindSocket(SocketHandle(fd), res.ai_addr, res.ai_addrlen) != 0:
+      discard close(fd)
+      raise newException(DaemonError, "Bind")
+    if listen(SocketHandle(fd), 16) != 0:
+      discard close(fd)
+      raise newException(DaemonError, "Listen")
+    s.addListener(fd, true)
 
 proc close(s: var Server) =
-  for fd in s.listeners: discard close(fd)
-  for cl in s.clients: discard close(cl.fd)
+  when isWindows:
+    for i, fd in s.listeners:
+      if s.tcpListeners[i]: closeSock(fd)
+    if s.pipeListener != nil:
+      winPipeClose(s.pipeListener)
+      s.pipeListener = nil
+  else:
+    for fd in s.listeners: discard close(fd)
+    if s.socketPath.len > 0: discard posixUnlink(s.socketPath)
+  for cl in s.clients: closeSock(cl.fd)
   s.listeners.setLen(0)
+  s.tcpListeners.setLen(0)
   s.clients.setLen(0)
-  if s.socketPath.len > 0: discard posixUnlink(s.socketPath)
 
 proc pending*(cl: Client): int {.inline.} = cl.outp.len - cl.outPos
 
@@ -131,7 +188,7 @@ proc reap*(s: var Server) =
   var i = 0
   while i < s.clients.len:
     if s.clients[i].dead:
-      discard close(s.clients[i].fd)
+      closeSock(s.clients[i].fd)
       s.clients.del(i)
     else: inc i
 
@@ -141,7 +198,7 @@ proc oldestIdle(s: Server): int =
     if cl.subscribed: continue
     if result < 0 or cl.activeNs < s.clients[result].activeNs: result = i
 
-proc addClient*(s: var Server, fd: cint, tcp: bool, now: uint64): bool =
+proc addClient*(s: var Server, fd: SockFd, tcp: bool, now: uint64): bool =
   ## Serve a new connection. When all slots are taken, the client that has
   ## been idle longest (not subscribed) makes room; if every client is
   ## subscribed, the new one is closed (false).
@@ -149,11 +206,12 @@ proc addClient*(s: var Server, fd: cint, tcp: bool, now: uint64): bool =
   if s.clients.len >= maxClients:
     let victim = s.oldestIdle()
     if victim < 0:
-      discard close(fd)
+      closeSock(fd)
       return false
-    discard close(s.clients[victim].fd)
+    closeSock(s.clients[victim].fd)
     s.clients.del(victim)
-  discard fcntl(fd, F_SETFD, FD_CLOEXEC)
+  when not isWindows:
+    discard fcntl(fd, F_SETFD, FD_CLOEXEC)
   setNonblock(fd)
   s.clients.add Client(fd: fd, tcp: tcp, dirGen: high(uint32), activeNs: now)
   true
@@ -165,19 +223,40 @@ proc sweepIdle*(s: var Server, now: uint64) =
   for cl in s.clients:
     if not cl.subscribed and (if now > cl.activeNs: now - cl.activeNs else: 0'u64) >= idleNs: cl.dead = true
 
-proc accept(s: var Server, lfd: cint, tcp: bool) =
-  while true:
-    let fd = cint(accept(SocketHandle(lfd), nil, nil))
-    if fd < 0: return
-    discard s.addClient(fd, tcp, monoNs())
+proc accept(s: var Server, lfd: SockFd, tcp: bool) =
+  when isWindows:
+    if not tcp and s.pipeListener != nil:
+      while true:
+        let fd = winPipeAccept(s.pipeListener)
+        if fd < 0: return
+        discard s.addClient(fd, false, monoNs())
+    else:
+      while true:
+        let sock = wsaAccept(cast[WinSocket](lfd), nil, nil)
+        if sock == INVALID_SOCKET: return
+        setNoDelay(sock)
+        discard s.addClient(cast[SockFd](sock), true, monoNs())
+  else:
+    while true:
+      let fd = cint(accept(SocketHandle(lfd), nil, nil))
+      if fd < 0: return
+      discard s.addClient(fd, tcp, monoNs())
 
 proc flushClient*(cl: Client) =
   while cl.pending > 0:
-    let n = write(cl.fd, addr cl.outp[cl.outPos], cl.pending)
-    if n < 0:
-      if errno == EAGAIN or errno == EWOULDBLOCK or errno == EINTR: break
-      cl.dead = true
-      return
+    when isWindows:
+      let n = int(wsaSend(cast[WinSocket](cl.fd), addr cl.outp[cl.outPos], int32(min(cl.pending, 1 shl 20)), 0))
+      if n < 0:
+        let e = WSAGetLastError()
+        if e == WSAEWOULDBLOCK or e == WSAEINTR: break
+        cl.dead = true
+        return
+    else:
+      let n = write(cl.fd, addr cl.outp[cl.outPos], cl.pending)
+      if n < 0:
+        if errno == EAGAIN or errno == EWOULDBLOCK or errno == EINTR: break
+        cl.dead = true
+        return
     if n > 0: cl.activeNs = monoNs()
     cl.outPos += n
   if cl.outPos == cl.outp.len:
@@ -197,14 +276,25 @@ proc readInput*(cl: Client) =
   var buf {.noinit.}: array[16384, char]
   while cl.pending <= maxOut and cl.inp.len < 4 + maxReq:
     let room = min(buf.len, 4 + maxReq - cl.inp.len)
-    let n = read(cl.fd, addr buf[0], room)
-    if n == 0:
-      cl.dead = true
-      return
-    if n < 0:
-      if errno == EAGAIN or errno == EWOULDBLOCK or errno == EINTR: break
-      cl.dead = true
-      return
+    when isWindows:
+      let n = int(wsaRecv(cast[WinSocket](cl.fd), addr buf[0], int32(room), 0))
+      if n == 0:
+        cl.dead = true
+        return
+      if n < 0:
+        let e = WSAGetLastError()
+        if e == WSAEWOULDBLOCK or e == WSAEINTR: break
+        cl.dead = true
+        return
+    else:
+      let n = read(cl.fd, addr buf[0], room)
+      if n == 0:
+        cl.dead = true
+        return
+      if n < 0:
+        if errno == EAGAIN or errno == EWOULDBLOCK or errno == EINTR: break
+        cl.dead = true
+        return
     cl.inp.addBytes buf.toOpenArray(0, n - 1)
     # whole frames are taken out by nextFrame between reads
     if cl.inp.len >= 4:
@@ -244,7 +334,7 @@ type
     tracker: Tracker
     plug: Plug
     host: string
-    lockFd: cint
+    lockFd: OsFile
     lastInfoNs: uint64
     ticks: uint64
     sampleNsTotal: uint64
@@ -254,16 +344,14 @@ type
     procsUntilNs: uint64
     procsW: PowerMean   ## CPU package power over the current scan window (energy split)
 
-proc flock(fd: cint, op: cint): cint {.importc, header: "<sys/file.h>".}
-var LOCK_EX {.importc, header: "<sys/file.h>".}: cint
-var LOCK_NB {.importc, header: "<sys/file.h>".}: cint
-
 proc newDaemon(cfg: Config): Daemon =
-  let d = Daemon(cfg: cfg, reg: newRegistry(), host: hostnameShort(), lockFd: -1, procs: newScanner())
+  let d = Daemon(cfg: cfg, reg: newRegistry(), host: hostnameShort(), lockFd: invalidFile, procs: newScanner())
   if not mkdirp(cfg.dataDir): raise newException(DaemonError, "cannot create " & cfg.dataDir)
-  d.lockFd = posix.open(cstring(cfg.dataDir & "/lock"), O_RDWR or O_CREAT or O_CLOEXEC, 0o600)
-  if d.lockFd < 0: raise newException(DaemonError, errnoStr())
-  if flock(d.lockFd, LOCK_EX or LOCK_NB) != 0: raise newException(DaemonError, "AlreadyRunning")
+  var already = false
+  d.lockFd = openLockFile(cfg.dataDir & "/lock", already)
+  if not fileValid(d.lockFd):
+    if already: raise newException(DaemonError, "AlreadyRunning")
+    raise newException(DaemonError, errnoStr())
   d.db = newDb(cfg.dataDir, cfg.tiers, d.reg)
   d.db.syncEveryNs = uint64(cfg.fsyncSeconds) * 1_000_000_000'u64
   d.col = newCollector(d.reg)
@@ -501,7 +589,10 @@ proc run(d: Daemon) =
   d.lastInfoNs = monoNs()
   let ivNs = int64(d.cfg.interval) * 1_000_000_000
   var nextNs = floorDiv64(nowNs(), ivNs) * ivNs + ivNs
-  var pfds: seq[TPollfd]
+  when isWindows:
+    var pfds: seq[WSAPOLLFD]
+  else:
+    var pfds: seq[TPollfd]
   while not stopping():
     let waitNs = nextNs - nowNs()
     if waitNs <= 0:
@@ -513,15 +604,28 @@ proc run(d: Daemon) =
       if behind > 0: nextNs += floorDiv64(behind, ivNs) * ivNs + ivNs
       continue
     pfds.setLen(0)
-    for fd in d.server.listeners: pfds.add TPollfd(fd: fd, events: POLLIN, revents: 0)
-    for cl in d.server.clients:
-      # over the output cap: only write until the client catches up
-      var ev: cshort = if cl.pending > maxOut: 0 else: POLLIN
-      if cl.pending > 0: ev = ev or POLLOUT
-      pfds.add TPollfd(fd: cl.fd, events: ev, revents: 0)
-    let ms = cint(min(waitNs div 1_000_000 + 1, 1000))
-    # no listener and no client (the socket could not be bound): just wait
-    let n = if pfds.len == 0: poll(nil, Tnfds(0), ms) else: poll(addr pfds[0], Tnfds(pfds.len), ms)
+    when isWindows:
+      for fd in d.server.listeners: pfds.add WSAPOLLFD(fd: cast[WinSocket](fd), events: POLLIN, revents: 0)
+      for cl in d.server.clients:
+        var ev: int16 = if cl.pending > maxOut: 0'i16 else: POLLIN
+        if cl.pending > 0: ev = ev or POLLOUT
+        pfds.add WSAPOLLFD(fd: cast[WinSocket](cl.fd), events: ev, revents: 0)
+      let ms = int32(min(waitNs div 1_000_000 + 1, 1000))
+      var n: int32 = 0
+      if pfds.len == 0:
+        sleepMs(uint64(ms))
+      else:
+        n = WSAPoll(addr pfds[0], DWORD(pfds.len), ms)
+    else:
+      for fd in d.server.listeners: pfds.add TPollfd(fd: fd, events: POLLIN, revents: 0)
+      for cl in d.server.clients:
+        # over the output cap: only write until the client catches up
+        var ev: cshort = if cl.pending > maxOut: 0 else: POLLIN
+        if cl.pending > 0: ev = ev or POLLOUT
+        pfds.add TPollfd(fd: cl.fd, events: ev, revents: 0)
+      let ms = cint(min(waitNs div 1_000_000 + 1, 1000))
+      # no listener and no client (the socket could not be bound): just wait
+      let n = if pfds.len == 0: poll(nil, Tnfds(0), ms) else: poll(addr pfds[0], Tnfds(pfds.len), ms)
     d.server.sweepIdle(monoNs())
     if n <= 0:
       d.server.reap()
@@ -541,7 +645,7 @@ proc run(d: Daemon) =
       if (p.revents and (POLLHUP or POLLERR)) != 0 and cl.pending > maxOut: cl.dead = true
     d.server.reap()
     for i in 0 ..< nl:
-      if (pfds[i].revents and POLLIN) != 0: d.server.accept(pfds[i].fd, d.server.tcpListeners[i])
+      if (pfds[i].revents and POLLIN) != 0: d.server.accept(d.server.listeners[i], d.server.tcpListeners[i])
   d.db.sync()
 
 proc close(d: Daemon) =
@@ -551,7 +655,7 @@ proc close(d: Daemon) =
   d.server.close()
   if d.col != nil: d.col.close()
   if d.procs != nil: d.procs.close()
-  if d.lockFd >= 0: discard posix.close(d.lockFd)
+  closeLockFile(d.lockFd)
 
 proc daemonMain*(cfg: Config): bool =
   installSignals()

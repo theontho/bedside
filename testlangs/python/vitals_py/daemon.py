@@ -3,9 +3,7 @@ read-only API on a Unix socket and optional TCP listeners."""
 from __future__ import annotations
 
 import errno
-import fcntl
 import os
-import select
 import signal
 import socket
 import struct
@@ -42,7 +40,8 @@ def _on_signal(_sig: int, _frm: Any) -> None:
 def install_signals() -> None:
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
-    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    if hasattr(signal, "SIGPIPE"):
+        signal.signal(signal.SIGPIPE, signal.SIG_IGN)
 
 
 class AlreadyRunning(Exception):
@@ -86,6 +85,15 @@ class Server:
         self.socket_path = ""
 
     def listen_unix(self, path: str) -> None:
+        if util.IS_WINDOWS:
+            from . import win_ipc
+            try:
+                lst = win_ipc.PipeListener(path)
+            except win_ipc.PipeAlreadyRunning:
+                raise AlreadyRunning()
+            self.listeners.append((lst, False))  # type: ignore[arg-type]
+            self.socket_path = ""
+            return
         try:
             s = proto.connect(path)
         except proto.ProtoError:
@@ -195,7 +203,7 @@ class Server:
         try:
             while cl.out_pos < len(cl.out):
                 try:
-                    n = os.write(cl.fd, mv[cl.out_pos:])
+                    n = cl.sock.send(mv[cl.out_pos:])
                 except (BlockingIOError, InterruptedError):
                     break
                 except OSError:
@@ -223,7 +231,7 @@ class Server:
         while cl.pending() <= MAX_OUT and len(cl.inb) < 4 + MAX_REQ:
             room = min(16384, 4 + MAX_REQ - len(cl.inb))
             try:
-                data = os.read(cl.fd, room)
+                data = cl.sock.recv(room)
             except (BlockingIOError, InterruptedError):
                 break
             except OSError:
@@ -290,9 +298,9 @@ class Daemon:
         # CPU package power over the current scan window (energy split)
         self.procs_w = PowerMean()
         util.mkdirp(cfg.data_dir)
-        self.lock_fd = os.open(f"{cfg.data_dir}/lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        self.lock_fd = os.open(f"{cfg.data_dir}/lock", os.O_RDWR | os.O_CREAT | util.O_CLOEXEC | util.O_BINARY, 0o600)
         try:
-            fcntl.flock(self.lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            util.file_lock_nb(self.lock_fd)
         except OSError:
             raise AlreadyRunning()
         self.db = Db(cfg.data_dir, cfg.tiers, self.reg)
@@ -357,7 +365,7 @@ class Daemon:
         self.last_info_ns = util.mono_ns()
         iv_ns = self.cfg.interval * 1_000_000_000
         next_ns = util.now_ns() // iv_ns * iv_ns + iv_ns
-        poller = select.poll()
+        poller = util.Poller()
         registered: dict[int, int] = {}
         while not _stop:
             wait_ns = next_ns - util.now_ns()
@@ -375,11 +383,11 @@ class Daemon:
             # (re)register fds; poll objects keep registrations
             want: dict[int, int] = {}
             for s, _ in self.server.listeners:
-                want[s.fileno()] = select.POLLIN
+                want[s.fileno()] = util.POLLIN
             for cl in self.server.clients:
                 # over the output cap: only write until the client catches up
                 pend = cl.pending()
-                want[cl.fd] = (0 if pend > MAX_OUT else select.POLLIN) | (select.POLLOUT if pend else 0)
+                want[cl.fd] = (0 if pend > MAX_OUT else util.POLLIN) | (util.POLLOUT if pend else 0)
             for fd in list(registered):
                 if fd not in want:
                     poller.unregister(fd)
@@ -407,20 +415,20 @@ class Daemon:
             # clients first: accepting may evict one and reorder the list
             for fd, ev in events:
                 if fd in lmap:
-                    if ev & select.POLLIN:
+                    if ev & util.POLLIN:
                         accepts.append(lmap[fd])
                     continue
                 clo = cmap.get(fd)
                 if clo is None:
                     continue
-                if ev & (select.POLLIN | select.POLLHUP | select.POLLERR):
+                if ev & (util.POLLIN | util.POLLHUP | util.POLLERR):
                     self.read_client(clo)
-                if ev & select.POLLOUT and not clo.dead:
+                if ev & util.POLLOUT and not clo.dead:
                     Server.flush_client(clo)
                     # requests held back by the output cap
                     self.answer(clo)
                 # the peer is gone while output is held back: nothing to read
-                if ev & (select.POLLHUP | select.POLLERR) and clo.pending() > MAX_OUT:
+                if ev & (util.POLLHUP | util.POLLERR) and clo.pending() > MAX_OUT:
                     clo.dead = True
             self._unregister_dead(poller, registered)
             self.server.reap()

@@ -890,6 +890,9 @@ public final class Tui {
 
     /** getrusage(RUSAGE_SELF): {user+system CPU in us, ru_maxrss}. */
     static long[] rusage() {
+        if (Native.WIN) {
+            return new long[] {Win32.processCpuNs() / 1000L, Win32.processPeakRssKib()};
+        }
         try (java.lang.foreign.Arena a = java.lang.foreign.Arena.ofConfined()) {
             java.lang.foreign.MemorySegment ru = a.allocate(144, 8);
             if ((int) GETRUSAGE.invokeExact(0, ru) != 0) return new long[] {0, 0};
@@ -1636,6 +1639,13 @@ public final class Tui {
 
         static void startStdinThread(java.nio.channels.Pipe.SinkChannel sink) {
             Thread th = new Thread(() -> {
+                if (Sys.IS_WINDOWS && Win32.isatty(0)) {
+                    Win32.readConsoleLoop(sink, Tui::wake);
+                    try {
+                        sink.close();
+                    } catch (java.io.IOException e) { /* ignore */ }
+                    return;
+                }
                 java.io.FileInputStream in = new java.io.FileInputStream(java.io.FileDescriptor.in);
                 byte[] b = new byte[READ_MAX];
                 while (true) {

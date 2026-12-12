@@ -8,7 +8,6 @@ package vitals
 
 import "core:slice"
 import "core:strings"
-import "core:sys/posix"
 
 // Group order for display. Unknown groups sort last.
 SENSOR_GROUPS := [?]string{"cpu", "gpu", "soc", "memory", "drives", "battery", "fans", "board", "power", "other", "voltage", "current"}
@@ -315,7 +314,7 @@ hw_plausible :: proc(kind: Hw_Kind, v: f64) -> bool {
 }
 
 Hw_Item :: struct {
-	fd:        posix.FD,
+	fd:        FD,
 	kind:      Hw_Kind,
 	group:     string, // static string
 	label:     [64]u8,
@@ -354,7 +353,7 @@ hwmon_destroy :: proc(h: ^Hwmon) {
 
 @(private = "file")
 hwmon_close_all :: proc(h: ^Hwmon) {
-	for it in h.items do posix.close(it.fd)
+	for it in h.items do fd_close(it.fd)
 	clear(&h.items)
 }
 
@@ -389,9 +388,7 @@ hwmon_scan_chip :: proc(h: ^Hwmon, hw: string) {
 	// a drive's sensors are named after the drive (nvme0, sda)
 	if chip == "nvme" {
 		lb: [256]u8
-		n := posix.readlink(cz(tprintf("%s/%s/device", h.root, hw)), &lb[0], len(lb))
-		if n > 0 {
-			t := string(lb[:n])
+		if t, okr := read_symlink(tprintf("%s/%s/device", h.root, hw), lb[:]); okr {
 			base := t[strings.last_index_byte(t, '/') + 1:]
 			if strings.has_prefix(base, "nvme") do chip = strings.clone(base[:min(len(base), 64)], context.temp_allocator)
 		}

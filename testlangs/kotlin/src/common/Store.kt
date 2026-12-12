@@ -532,7 +532,7 @@ object Store {
     // ------------------------------------------------------------ test helpers
 
     fun tmpDir(tag: String): String {
-        val base = (Os.getenv("TMPDIR") ?: "/tmp").trimEndSet("/")
+        val base = tempDir()
         val p = "$base/vitals-test-$tag-${Os.getpid()}-${Os.monoNs()}"
         mkdirp(p)
         return p

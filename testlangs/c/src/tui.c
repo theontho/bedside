@@ -3,23 +3,33 @@
  * Views: btop.c (default), tui_classic.c, fleet.c, jobsview.c. */
 #include "tui_app.h"
 
-#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <ifaddrs.h>
 #include <math.h>
-#include <netinet/in.h>
-#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdlib.h>
-#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <windows.h>
+#include <iphlpapi.h>
+#include <psapi.h>
+#else
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <netinet/in.h>
+#include <sys/resource.h>
+#endif
 
 #include "btheme.h"
 #include "collect.h"
 #include "fleet.h"
+#include "net.h"
 
 const int64_t mode_span[5] = {0, 3600, 86400, 7 * 86400, 30 * 86400};
 const char *const mode_name[5] = {"live", "1h", "1d", "1w", "1mo"};
@@ -539,7 +549,7 @@ struct host_cache {
 };
 
 static volatile sig_atomic_t quit_flag;
-static int wake_fd = -1;
+static vsock_t wake_fd = VSOCK_INVALID;
 /* the terminal set up by run (restored by the signal and crash paths) */
 static term_t *volatile active_term;
 /* set on SIGCONT: repaint every cell */
@@ -556,7 +566,7 @@ void app_init(app_t *app, config_t *cfg) {
     jobs_init(&app->jobs);
     app->z_dirty = true;
     app->interval_s = 1;
-    app->wake[0] = app->wake[1] = -1;
+    app->wake[0] = app->wake[1] = VSOCK_INVALID;
     app->style = STYLE_BTOP;
     app->loaded = -1;
     app->cache_ttl = 900;
@@ -594,8 +604,8 @@ void app_free(app_t *app) {
         free(app->hosts[i].addr);
     }
     free(app->hosts);
-    if (app->wake[0] >= 0) close(app->wake[0]);
-    if (app->wake[1] >= 0) close(app->wake[1]);
+    if (app->wake[0] != VSOCK_INVALID) sock_close(app->wake[0]);
+    if (app->wake[1] != VSOCK_INVALID) sock_close(app->wake[1]);
 }
 
 void app_add_host(app_t *app, const char *name, const char *addr) {
@@ -1099,8 +1109,8 @@ static void connect_host(app_t *app) {
     app->connecting = true;
     paint_now(app);
     host_t *h = &app->hosts[app->host_i];
-    int fd = proto_connect(h->addr);
-    if (fd < 0) {
+    vsock_t fd = proto_connect(h->addr);
+    if (fd == VSOCK_INVALID) {
         uint64_t wait = schedule_reconnect(app);
         if (app->host_i == 0) {
             start_local(app);
@@ -1889,11 +1899,31 @@ bool app_on_keys(app_t *app, const uint8_t *keys_in, size_t n_in) {
 /* ------------------------------------------------------------ signals */
 
 static void wake(void) {
-    if (wake_fd >= 0) {
-        ssize_t r = write(wake_fd, "x", 1);
+    if (wake_fd != VSOCK_INVALID) {
+        ssize_t r = sock_write(wake_fd, "x", 1);
         (void)r;
     }
 }
+
+/* Leave the TUI's terminal modes (mouse reporting first) from a signal or
+ * crash path; nothing when the TUI is not running. */
+void tui_emergency_restore(void) {
+    term_t *t = active_term;
+    if (t) term_leave(t);
+}
+
+#ifdef _WIN32
+
+static BOOL WINAPI on_ctrl_handler(DWORD kind) {
+    (void)kind;
+    quit_flag = 1;
+    wake();
+    return TRUE;
+}
+
+static void install_signals(void) { SetConsoleCtrlHandler(on_ctrl_handler, TRUE); }
+
+#else
 
 static void on_signal(int sig) {
     int e = errno;
@@ -1942,13 +1972,6 @@ static void on_cont(int sig) {
     errno = e;
 }
 
-/* Leave the TUI's terminal modes (mouse reporting first) from a signal or
- * crash path; nothing when the TUI is not running. */
-void tui_emergency_restore(void) {
-    term_t *t = active_term;
-    if (t) term_leave(t);
-}
-
 /* A crash: restore the terminal, then die of the same signal. */
 static void on_crash(int sig) {
     tui_emergency_restore();
@@ -1974,6 +1997,8 @@ static void install_signals(void) {
     for (size_t i = 0; i < sizeof crashes / sizeof *crashes; i++) sigaction(crashes[i], &act, NULL);
 }
 
+#endif
+
 /* ------------------------------------------------------------ main loop */
 
 static int poll_ms(uint64_t until, uint64_t now) {
@@ -1983,15 +2008,27 @@ static int poll_ms(uint64_t until, uint64_t now) {
 }
 
 static void run(app_t *app) {
+    sock_init();
     term_enter(&app->t);
     app->tty = true;
     active_term = &app->t;
-    if (pipe(app->wake) == 0) {
+    if (sock_pair(app->wake) == 0) {
         wake_fd = app->wake[1];
-        fcntl(app->wake[1], F_SETFL, fcntl(app->wake[1], F_GETFL) | O_NONBLOCK);
-        fcntl(app->wake[0], F_SETFD, FD_CLOEXEC);
-        fcntl(app->wake[1], F_SETFD, FD_CLOEXEC);
+        sock_set_nonblock(app->wake[1], true);
+        sock_set_cloexec(app->wake[0]);
+        sock_set_cloexec(app->wake[1]);
     }
+#ifdef _WIN32
+    vsock_t keys_pair[2] = {VSOCK_INVALID, VSOCK_INVALID};
+    if (sock_pair(keys_pair) == 0) {
+        sock_set_cloexec(keys_pair[0]);
+        sock_set_cloexec(keys_pair[1]);
+        term_spawn_reader(keys_pair[1], app->wake[1]);
+    }
+    vsock_t keys_fd = keys_pair[0];
+#else
+    vsock_t keys_fd = 0;
+#endif
     install_signals();
     connect_host(app);
     uint64_t next_local_ns = mono_ns() + 300000000ull;
@@ -2035,11 +2072,11 @@ static void run(app_t *app) {
         if (app->show_jobs && app->has_conn) jobs_maybe_request(&app->jobs, &app->conn);
         if (!app->show_jobs && !app->show_fleet && app->has_conn)
             pv_maybe_request(&app->pv, &app->conn, &app->info, app->interval_s);
-        struct pollfd pfds[3 + FLEET_MAX_HOSTS];
+        vpollfd_t pfds[3 + FLEET_MAX_HOSTS];
         size_t np = 0;
-        pfds[np++] = (struct pollfd){0, POLLIN, 0};
-        pfds[np++] = (struct pollfd){app->wake[0], POLLIN, 0};
-        pfds[np++] = (struct pollfd){app->has_conn ? app->conn.fd : -1, POLLIN, 0};
+        pfds[np++] = (vpollfd_t){keys_fd, POLLIN, 0};
+        pfds[np++] = (vpollfd_t){app->wake[0], POLLIN, 0};
+        pfds[np++] = (vpollfd_t){app->has_conn ? app->conn.fd : VSOCK_INVALID, POLLIN, 0};
         if (app->fleet) np += fleet_fds(app->fleet, pfds + 3, FLEET_MAX_HOSTS);
         int timeout = 1000;
         if (app->fleet) {
@@ -2051,19 +2088,19 @@ static void run(app_t *app) {
             int until = poll_ms(app->reconnect_at_ns, mono_ns());
             if (until < timeout) timeout = until;
         }
-        poll(pfds, (nfds_t)np, timeout);
+        sock_poll(pfds, np, timeout);
         /* the terminal went away: leave instead of spinning */
         if ((pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) && !(pfds[0].revents & POLLIN)) break;
         if (pfds[0].revents & POLLIN) {
             uint8_t kb[READ_MAX];
-            ssize_t n = read(0, kb, sizeof kb);
-            if (n < 0 && errno == EINTR) continue; /* ^Z and back, a resize */
+            ssize_t n = sock_read(keys_fd, kb, sizeof kb);
+            if (n < 0 && sock_wouldblock()) continue; /* ^Z and back, a resize */
             if (n <= 0) break;
             if (app_on_keys(app, kb, (size_t)n)) dirty = true;
         }
         if (pfds[1].revents & POLLIN) {
             char wb[64];
-            ssize_t r = read(app->wake[0], wb, sizeof wb);
+            ssize_t r = sock_read(app->wake[0], wb, sizeof wb);
             (void)r;
             dirty = true;
         }
@@ -2110,7 +2147,10 @@ static void run(app_t *app) {
     }
     active_term = NULL;
     term_leave(&app->t);
-    wake_fd = -1;
+    wake_fd = VSOCK_INVALID;
+#ifdef _WIN32
+    if (keys_fd != VSOCK_INVALID) sock_close(keys_fd);
+#endif
 }
 
 /* ------------------------------------------------------------ dump */
@@ -2240,6 +2280,22 @@ static bool is_local_addr(const char *addr) {
     memcpy(host, addr, hl);
     host[hl] = 0;
     if (!strcmp(host, "localhost") || starts_with(host, "127.")) return true;
+#ifdef _WIN32
+    ULONG sz = 0;
+    if (GetIpAddrTable(NULL, &sz, FALSE) != ERROR_INSUFFICIENT_BUFFER || sz == 0) return false;
+    MIB_IPADDRTABLE *tbl = (MIB_IPADDRTABLE *)xmalloc(sz);
+    bool found = false;
+    if (GetIpAddrTable(tbl, &sz, FALSE) == NO_ERROR) {
+        for (DWORD i = 0; i < tbl->dwNumEntries && !found; i++) {
+            struct in_addr a;
+            a.s_addr = tbl->table[i].dwAddr;
+            char t[INET_ADDRSTRLEN];
+            if (inet_ntop(AF_INET, &a, t, sizeof t) && !strcmp(t, host)) found = true;
+        }
+    }
+    free(tbl);
+    return found;
+#else
     struct ifaddrs *ifa = NULL;
     if (getifaddrs(&ifa) != 0) return false;
     bool found = false;
@@ -2251,9 +2307,11 @@ static bool is_local_addr(const char *addr) {
     }
     freeifaddrs(ifa);
     return found;
+#endif
 }
 
 int tui_main(config_t *cfg, const char *host_arg, const tui_opts_t *opts) {
+    sock_init();
     color_mode = opts->dump_ansi ? CM_TRUECOLOR : detect_color_mode();
     app_t *app = xmalloc(sizeof *app);
     app_init(app, cfg);
@@ -2297,12 +2355,26 @@ int tui_main(config_t *cfg, const char *host_arg, const tui_opts_t *opts) {
         uint64_t t0 = mono_ns();
         run(app);
         if (getenv("VITALS_STATS")) {
+            double wall_s = (double)(mono_ns() - t0) / 1e9;
+#ifdef _WIN32
+            FILETIME ct, et, kt, ut;
+            int64_t cpu_us = 0;
+            if (GetProcessTimes(GetCurrentProcess(), &ct, &et, &kt, &ut)) {
+                uint64_t k = ((uint64_t)kt.dwHighDateTime << 32) | kt.dwLowDateTime;
+                uint64_t u = ((uint64_t)ut.dwHighDateTime << 32) | ut.dwLowDateTime;
+                cpu_us = (int64_t)((k + u) / 10);
+            }
+            PROCESS_MEMORY_COUNTERS pmc;
+            long rss_kib = 0;
+            if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc))
+                rss_kib = (long)(pmc.PeakWorkingSetSize / 1024);
+#else
             struct rusage ru;
             getrusage(RUSAGE_SELF, &ru);
             int64_t cpu_us = (int64_t)(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1000000 + ru.ru_utime.tv_usec +
                              ru.ru_stime.tv_usec;
-            double wall_s = (double)(mono_ns() - t0) / 1e9;
             long rss_kib = IS_MACOS ? ru.ru_maxrss / 1024 : ru.ru_maxrss;
+#endif
             eprint("tui: %ss wall, %lld ms CPU (%s%% of a core), max RSS %ld KiB, %llu frames, %llu bytes out\n",
                    zd(wall_s, 1), (long long)(cpu_us / 1000), zd((double)cpu_us / 1e4 / wall_s, 3), rss_kib,
                    (unsigned long long)app->frames, (unsigned long long)app->bytes_out);

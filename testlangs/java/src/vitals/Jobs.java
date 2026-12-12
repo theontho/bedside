@@ -370,6 +370,7 @@ public final class Jobs {
     private static final ThreadLocal<MemorySegment> TS = ThreadLocal.withInitial(() -> Arena.ofAuto().allocate(16, 8));
 
     static long cpuNs() {
+        if (Sys.IS_WINDOWS) return Native.threadCpuNs();
         try {
             MemorySegment ts = TS.get();
             int r = (int) CLOCK_GETTIME.invokeExact(CLOCK_THREAD_CPUTIME_ID, ts);
@@ -1139,6 +1140,20 @@ public final class Jobs {
 
     /** open(O_WRONLY|O_CREAT|O_APPEND, 0600), write all, fsync, close; false on error. */
     static boolean appendFile(String path, Codec.Buf data) {
+        if (Sys.IS_WINDOWS) {
+            try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(
+                    java.nio.file.Path.of(path),
+                    java.nio.file.StandardOpenOption.WRITE,
+                    java.nio.file.StandardOpenOption.CREATE,
+                    java.nio.file.StandardOpenOption.APPEND)) {
+                java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(data.a, 0, data.n);
+                while (bb.hasRemaining()) ch.write(bb);
+                ch.force(true);
+                return true;
+            } catch (java.io.IOException e) {
+                return false;
+            }
+        }
         int fd = Native.open(path, Native.O_WRONLY | Native.O_CREAT | Native.O_APPEND, 0600);
         if (fd < 0) return false;
         try (Arena a = Arena.ofConfined()) {

@@ -7,7 +7,6 @@ package vitals
 
 import "core:math/rand"
 import "core:strings"
-import "core:sys/posix"
 
 @(private = "file")
 fz_rng: rand.Default_Random_State
@@ -231,7 +230,7 @@ fuzz_wal_cmd :: proc(args: ^Args) {
 		free_all(context.temp_allocator)
 	}
 	fz_rm_tree(root)
-	write_str(1, tprintf("%d mutated WALs (%d records): %d replayed, %d failed, 0 crashes\n", n, len(offs), recovered, torn))
+	write_str(FD_STDOUT, tprintf("%d mutated WALs (%d records): %d replayed, %d failed, 0 crashes\n", n, len(offs), recovered, torn))
 }
 
 @(private = "file")
@@ -240,9 +239,9 @@ fz_rm_tree :: proc(path: string) {
 	if !ok do return
 	for n in names {
 		p := tprintf("%s/%s", path, n)
-		if posix.unlink(cz(p)) != .OK do fz_rm_tree(p)
+		if !unlink(p) do fz_rm_tree(p)
 	}
-	posix.rmdir(cz(path))
+	rmdir(path)
 }
 
 @(private = "file")

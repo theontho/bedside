@@ -1,7 +1,6 @@
 ## Live time-series database: the open raw chunk in memory, an append-only
 ## WAL for crash safety, hourly sealing into chunk files, rollups, retention.
 
-import std/posix
 import sys, codec, series, store
 
 type
@@ -13,7 +12,7 @@ type
     openStart*: int64
     cols*: seq[seq[int32]]   ## per registry id: open-chunk column (empty = none)
     scratch: Scratch
-    walFd: cint
+    walFd: OsFile
     walBuf: string
     walDefined: int
     walPrev: seq[int64]
@@ -31,7 +30,7 @@ proc newDb*(root: string, tiers: Tiers, reg: Registry): Db =
   discard mkdirp(root)
   discard mkdirp(tierDir(root, "raw"))
   Db(root: root, tiers: tiers, reg: reg, interval: tiers.raw.interval, slots: tiers.raw.slots,
-     walFd: -1, syncEveryNs: 5_000_000_000'u64)
+     walFd: invalidFile, syncEveryNs: 5_000_000_000'u64)
 
 proc walPath(db: Db): string = db.root & "/wal"
 
@@ -101,18 +100,18 @@ proc walSample(db: Db, slot: int, vals: openArray[int64]) =
 
 proc sync*(db: Db) =
   ## Write buffered WAL records and fsync.
-  if db.walBuf.len == 0 or db.walFd < 0: return
-  if not writeAllFd(db.walFd, db.walBuf):
+  if db.walBuf.len == 0 or not fileValid(db.walFd): return
+  if not writeAllFile(db.walFd, db.walBuf):
     eprint("vitals: WAL write failed: " & errnoStr() & "\n")
     return
   db.walBytes += uint64(db.walBuf.len)
-  discard fsyncFull(db.walFd)
+  discard fsyncFile(db.walFd)
   db.walBuf.setLen(0)
 
 proc walReset(db: Db) =
-  if db.walFd >= 0: discard close(db.walFd)
-  db.walFd = posix.open(db.walPath.cstring, O_WRONLY or O_CREAT or O_TRUNC or O_APPEND or O_CLOEXEC, 0o600)
-  if db.walFd < 0: raise newException(SysError, "WAL: " & errnoStr())
+  closeFile(db.walFd)
+  db.walFd = openWriteTrunc(db.walPath)
+  if not fileValid(db.walFd): raise newException(SysError, "WAL: " & errnoStr())
   db.walBuf.setLen(0)
   db.walBytes = 0
   db.walHeader()
@@ -197,7 +196,7 @@ proc recover*(db: Db, now: int64) =
   ## a fresh WAL. A stale chunk (not the current hour) is sealed right away.
   var data: string
   if not readFileMax(db.walPath, 1 shl 30, data):
-    if errno != ENOENT: raise newException(SysError, "WAL: " & errnoStr())
+    if not lastErrNotFound(): raise newException(SysError, "WAL: " & errnoStr())
     db.openStart = db.tiers.raw.chunkStart(now)
     db.walReset()
     return
@@ -261,7 +260,7 @@ proc sealOpen*(db: Db) =
 
 proc append*(db: Db, t: int64, vals: openArray[int64]) =
   ## Append a sample (values indexed by registry id) at unix time t.
-  if db.walFd < 0: db.recover(t)
+  if not fileValid(db.walFd): db.recover(t)
   if t < db.openStart: return   # clock went backwards; drop
   if t >= db.openStart + int64(db.tiers.raw.chunkSecs):
     db.sealOpen()
@@ -280,9 +279,7 @@ proc append*(db: Db, t: int64, vals: openArray[int64]) =
 proc close*(db: Db) =
   ## Flush and close (the open chunk stays in the WAL for the next start).
   db.sync()
-  if db.walFd >= 0:
-    discard posix.close(db.walFd)
-    db.walFd = -1
+  closeFile(db.walFd)
 
 proc query*(db: Db, names: openArray[string], start, stop: int64, step: uint32): QResult =
   ## Range query across files of the chosen tier plus the open chunk.

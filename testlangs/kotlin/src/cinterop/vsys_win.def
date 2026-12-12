@@ -1,0 +1,5 @@
+package = vsys_win
+headers = vsys_win.h
+headerFilter = vsys_win.h
+compilerOpts = -D_WIN32_WINNT=0x0A00 -DWIN32_LEAN_AND_MEAN -DUNICODE -D_UNICODE
+linkerOpts = -lws2_32 -liphlpapi -ladvapi32 -lpsapi

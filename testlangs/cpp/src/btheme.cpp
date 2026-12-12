@@ -1,13 +1,15 @@
 // btop theme and btop.conf reader (btheme.zig).
 #include "btheme.hpp"
 
+#include "util.hpp"
+
 #include <fcntl.h>
+#if !VITALS_WINDOWS
 #include <unistd.h>
+#endif
 
 #include <array>
 #include <cstdlib>
-
-#include "util.hpp"
 
 namespace vitals {
 

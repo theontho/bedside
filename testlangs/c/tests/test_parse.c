@@ -261,13 +261,21 @@ TEST(fs_sample_local) {
     fs_info(f, &info);
     buf_byte(&info, 0);
     /* every machine this runs on has a root filesystem over 1 GiB */
+#ifdef _WIN32
+    int u = reg_find(&reg, "fs.c.used"), z = reg_find(&reg, "fs.c.size");
+#else
     int u = reg_find(&reg, "fs.root.used"), z = reg_find(&reg, "fs.root.size");
+#endif
     CHECK(u >= 0 && z >= 0);
     if (u >= 0 && z >= 0) {
         CHECK(sample_get(&s, (uint32_t)z) > 1000);
         CHECK(sample_get(&s, (uint32_t)u) <= sample_get(&s, (uint32_t)z));
     }
+#ifdef _WIN32
+    CHECK(strstr((const char *)info.p, "fs.c=C:\\\n") != NULL);
+#else
     CHECK(strstr((const char *)info.p, "fs.root=/\n") != NULL);
+#endif
     /* cached values are rewritten without a refresh */
     size_t n = reg.n;
     sample_reset(&s, reg.n, 0);
@@ -280,6 +288,7 @@ TEST(fs_sample_local) {
     reg_free(&reg);
 }
 
+#ifdef __linux__
 static char *fake_helper(const char *dir, const char *name, const char *body) {
     char *p = xasprintf("%s/%s", dir, name);
     FILE *fp = fopen(p, "w");
@@ -290,7 +299,9 @@ static char *fake_helper(const char *dir, const char *name, const char *body) {
 }
 
 TEST(rapl_helper_protocol) {
+#ifndef _WIN32
     signal(SIGPIPE, SIG_IGN); /* the daemon ignores it too */
+#endif
     char *dir = test_tmpdir("rapl");
     /* extended helper: counters advance by 2 J per request, pkg wraps once */
     char *ext = fake_helper(dir, "ext",
@@ -356,6 +367,7 @@ TEST(rapl_helper_protocol) {
     test_rmtree(dir);
     free(dir);
 }
+#endif
 
 /* Random and mutated input through every parser (run under ASan + UBSan). */
 TEST(parse_fuzz) {

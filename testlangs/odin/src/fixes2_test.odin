@@ -4,7 +4,6 @@ package vitals
 
 import "base:runtime"
 import "core:strings"
-import "core:sys/posix"
 import "core:testing"
 import vmem "core:mem/virtual"
 
@@ -71,12 +70,12 @@ test_fleet_duplicates_independent_of_arrival_order :: proc(t: ^testing.T) {
 	names := [3]string{"host=mac\n", "host=mac\n", "host=gpu-box\n"}
 	for order in ([][3]int{{0, 1, 2}, {1, 0, 2}, {2, 1, 0}, {1, 2, 0}}) {
 		f := fleet_new(hosts)
-		peers: [3]posix.FD
+		peers: [3]Sock
 		for &h, i in f.hosts {
-			fds: [2]posix.FD
-			testing.expect(t, posix.socketpair(.UNIX, .STREAM, {}, &fds) == .OK)
-			established(&h, fds[0])
-			peers[i] = fds[1]
+			a, b, ok := sock_pair()
+			testing.expect(t, ok)
+			established(&h, a)
+			peers[i] = b
 		}
 		f.hosts[1].reconnect_at_ns = 1
 		for i in order {
@@ -87,7 +86,7 @@ test_fleet_duplicates_independent_of_arrival_order :: proc(t: ^testing.T) {
 		testing.expect(t, f.hosts[1].conn == nil && f.hosts[1].reconnect_at_ns == 0)
 		testing.expect(t, f.hosts[0].conn != nil && f.hosts[2].conn != nil)
 		fleet_close(f)
-		for p in peers do posix.close(p)
+		for p in peers do sock_close(p)
 	}
 	free_all(context.temp_allocator)
 }

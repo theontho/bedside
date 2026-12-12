@@ -19,6 +19,22 @@
 // 255 bytes on a UTF-8 boundary. Difference: Zig joins the lock list in a
 // 96-byte buffer and drops the locks that do not fit; here the joined list is
 // kept up to 255 bytes. Float -> int conversions saturate.
+#include "jobs.hpp"
+
+#if VITALS_WINDOWS
+
+namespace vitals {
+
+std::unique_ptr<Tracker> make_tracker(Config&, Collector&) { return nullptr; }
+
+void tracker_bench(Config&, int) {
+    eprint("vitals: job tracking is not supported on Windows\n");
+}
+
+}  // namespace vitals
+
+#else
+
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -39,7 +55,6 @@
 
 #include "nvml.hpp"
 #endif
-#include "jobs.hpp"
 #include "json.hpp"
 #include "parse.hpp"
 
@@ -1117,3 +1132,5 @@ void tracker_bench(Config& cfg, int n) {
 }
 
 }  // namespace vitals
+
+#endif

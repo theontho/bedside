@@ -695,6 +695,7 @@ test("the daemon evicts the longest-idle client at 64 and closes idle ones", () 
     expect(socks[socks.length - 2]!.destroyed).toBe(false);
     for (const s of socks) s.destroy();
   } finally {
+    d.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
   expect(MAX_OUT).toBe(8 << 20);

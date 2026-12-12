@@ -40,6 +40,7 @@
 (defun run-all-tests (&optional filter)
   (disable-float-traps)
   (sys-init-encodings)
+  #+win32 (win-wsa-init)
   (let ((ran 0) (failed-tests 0))
     (dolist (entry (reverse *tests*))
       (when (or (null filter) (search (string-downcase filter) (string-downcase (symbol-name (car entry)))))

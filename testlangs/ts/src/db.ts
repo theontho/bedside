@@ -338,6 +338,10 @@ export class Db {
 
   close(): void {
     this.sync();
+    if (this.walFd >= 0) {
+      sys.closeFd(this.walFd);
+      this.walFd = -1;
+    }
   }
 
   /** Range query across files of the chosen tier plus the open chunk. */

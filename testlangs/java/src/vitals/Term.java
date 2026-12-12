@@ -207,6 +207,10 @@ public final class Term {
     /** write(2) all of a[0..n] to fd (loops on short writes; errors end it). */
     public static void writeAll(int fd, byte[] a, int n) {
         if (n <= 0) return;
+        if (Native.WIN) {
+            Win32.writeStd(fd, a, n);
+            return;
+        }
         synchronized (WLOCK) {
             if (wseg.byteSize() < n) wseg = Arena.global().allocate(Math.max(n, 65536));
             MemorySegment.copy(a, 0, wseg, ValueLayout.JAVA_BYTE, 0, n);
@@ -416,7 +420,7 @@ public final class Term {
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
     private static final MethodHandle TCSETATTR = Native.fn("tcsetattr",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
-    private static final MethodHandle IOCTL = Native.LINKER.downcallHandle(
+    private static final MethodHandle IOCTL = Native.WIN ? null : Native.LINKER.downcallHandle(
             Native.LIBC.find("ioctl").orElseThrow(),
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS),
             Linker.Option.firstVariadicArg(2));
@@ -437,7 +441,7 @@ public final class Term {
         private final MemorySegment ws = Arena.global().allocate(16);
 
         public void enter() {
-            if (isatty(fdIn) != 0) {
+            if (!Native.WIN && isatty(fdIn) != 0) {
                 MemorySegment tio = Arena.global().allocate(TERMIOS_SIZE);
                 try {
                     if ((int) TCGETATTR.invokeExact(fdIn, tio) == 0) saved = tio;
@@ -448,7 +452,9 @@ public final class Term {
 
         /** Raw mode, alternate screen, hidden cursor and mouse reporting. */
         public synchronized void enterTty(boolean outTty) {
-            if (saved != null) {
+            if (Native.WIN) {
+                Win32.consoleEnter();
+            } else if (saved != null) {
                 MemorySegment tio = Arena.global().allocate(TERMIOS_SIZE);
                 MemorySegment.copy(saved, 0, tio, 0, TERMIOS_SIZE);
                 if (MAC) {
@@ -481,7 +487,9 @@ public final class Term {
             if (fdOut >= 0) writeAll(fdOut, b);
             mouseActive = false;
             active = false;
-            if (saved != null) {
+            if (Native.WIN) {
+                Win32.consoleLeave();
+            } else if (saved != null) {
                 try {
                     int r = (int) TCSETATTR.invokeExact(fdIn, TCSAFLUSH, saved);
                 } catch (Throwable e) { /* ignore */ }
@@ -489,6 +497,7 @@ public final class Term {
         }
 
         public int[] size() {
+            if (Native.WIN) return Win32.consoleSize(fdOut);
             try {
                 if ((int) IOCTL.invokeExact(fdOut, TIOCGWINSZ, ws) == 0) {
                     int row = ws.get(ValueLayout.JAVA_SHORT, 0) & 0xffff;

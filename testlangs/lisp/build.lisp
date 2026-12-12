@@ -18,7 +18,7 @@
 (defparameter *build-dir*
   (let ((b (sb-posix:getenv "BUILD_DIR")))
     (if (and b (plusp (length b)))
-        (pathname (if (char= (char b (1- (length b))) #\/) b (concatenate 'string b "/")))
+        (pathname (if (member (char b (1- (length b))) '(#\/ #\\)) b (concatenate 'string b "/")))
         (merge-pathnames "build/" *root*))))
 
 ;;; Safety never below 1 anywhere: bounds checks, declared-type checks and

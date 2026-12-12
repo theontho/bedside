@@ -3,7 +3,6 @@
 package vitals
 
 import "core:math"
-import "core:sys/posix"
 import "core:strings"
 import "core:testing"
 import vmem "core:mem/virtual"
@@ -36,9 +35,9 @@ when IS_LINUX {
 	@(private = "file")
 	fake_write :: proc(dir, name, text: string) {
 		mkdirp(dir)
-		fd, err := open_flags(tprintf("%s/%s", dir, name), {.WRONLY, .CREAT, .TRUNC}, {.IRUSR, .IWUSR})
+		fd, err := open_write_trunc(tprintf("%s/%s", dir, name))
 		if err != .None do return
-		defer posix.close(fd)
+		defer fd_close(fd)
 		write_all(fd, transmute([]u8)text)
 	}
 

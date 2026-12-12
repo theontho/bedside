@@ -107,16 +107,22 @@ fn readOnce(st: *State, buf: []u8) ?f64 {
 /// Minimal HTTP/1.0 GET with 3 s timeouts; returns the body.
 fn httpGet(hostport: []const u8, hostname: []const u8, path: []const u8, buf: []u8) ?[]const u8 {
     const fd = proto.connect(hostport) catch return null;
-    defer sys.close(fd);
-    const tv = c.timeval{ .sec = 3, .usec = 0 };
-    _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.RCVTIMEO, std.mem.asBytes(&tv), @sizeOf(c.timeval));
-    _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.SNDTIMEO, std.mem.asBytes(&tv), @sizeOf(c.timeval));
+    defer sys.sockClose(fd);
+    if (comptime sys.is_windows) {
+        var ms: u32 = 3000;
+        _ = sys.win.setsockopt(fd, sys.win.SOL_SOCKET, sys.win.SO_RCVTIMEO, &ms, @sizeOf(u32));
+        _ = sys.win.setsockopt(fd, sys.win.SOL_SOCKET, sys.win.SO_SNDTIMEO, &ms, @sizeOf(u32));
+    } else {
+        const tv = c.timeval{ .sec = 3, .usec = 0 };
+        _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.RCVTIMEO, std.mem.asBytes(&tv), @sizeOf(c.timeval));
+        _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.SNDTIMEO, std.mem.asBytes(&tv), @sizeOf(c.timeval));
+    }
     var rb: [512]u8 = undefined;
     const req = std.fmt.bufPrint(&rb, "GET {s} HTTP/1.0\r\nHost: {s}\r\nUser-Agent: vitals\r\nConnection: close\r\n\r\n", .{ path, hostname }) catch return null;
-    sys.writeAll(fd, req) catch return null;
+    sys.sockWriteAll(fd, req) catch return null;
     var n: usize = 0;
     while (n < buf.len) {
-        const k = c.read(fd, buf[n..].ptr, buf.len - n);
+        const k = sys.sockReadRaw(fd, buf[n..]);
         if (k <= 0) break;
         n += @intCast(k);
     }

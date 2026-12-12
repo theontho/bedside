@@ -138,6 +138,7 @@ class FlockHandle(val fd: Int)
 actual object Os {
     actual val isLinux: Boolean = Platform.osFamily == OsFamily.LINUX
     actual val isMacos: Boolean = Platform.osFamily == OsFamily.MACOSX
+    actual val isWindows: Boolean = Platform.osFamily == OsFamily.WINDOWS
 
     private fun clock(id: Int): Long = memScoped {
         val ts = alloc<timespec>()

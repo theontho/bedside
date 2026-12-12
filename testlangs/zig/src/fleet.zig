@@ -30,6 +30,8 @@ const max_gpu_rows = 2;
 pub const State = enum { idle, connecting, live, down };
 
 const max_addrs = 8;
+const SockAddrStorage = if (sys.is_windows) [128]u8 else c.sockaddr.storage;
+const SockLen = if (sys.is_windows) c_int else c.socklen_t;
 
 /// A name lookup on its own thread, so slow DNS never freezes the UI. The
 /// fleet abandons a lookup it no longer wants; whichever side finishes last
@@ -39,8 +41,8 @@ const Resolve = struct {
     host: [256]u8 = undefined,
     port: [16]u8 = undefined,
     n: usize = 0,
-    addrs: [max_addrs]c.sockaddr.storage = undefined,
-    lens: [max_addrs]c.socklen_t = undefined,
+    addrs: [max_addrs]SockAddrStorage = undefined,
+    lens: [max_addrs]SockLen = undefined,
     fams: [max_addrs]c_int = undefined,
 
     const running = 0;
@@ -63,21 +65,40 @@ const Resolve = struct {
     }
 
     fn lookup(r: *Resolve) void {
-        var hints = std.mem.zeroes(c.addrinfo);
-        hints.socktype = c.SOCK.STREAM;
-        var res: ?*c.addrinfo = null;
-        if (@intFromEnum(c.getaddrinfo(@ptrCast(&r.host), @ptrCast(&r.port), &hints, &res)) != 0) return;
-        defer c.freeaddrinfo(res.?);
-        var it = res;
-        while (it) |ai| : (it = ai.next) {
-            if (r.n == max_addrs) break;
-            const sa = ai.addr orelse continue;
-            if (ai.addrlen > @sizeOf(c.sockaddr.storage)) continue;
-            r.addrs[r.n] = std.mem.zeroes(c.sockaddr.storage);
-            @memcpy(std.mem.asBytes(&r.addrs[r.n])[0..ai.addrlen], @as([*]const u8, @ptrCast(sa))[0..ai.addrlen]);
-            r.lens[r.n] = ai.addrlen;
-            r.fams[r.n] = @intCast(ai.family);
-            r.n += 1;
+        if (comptime sys.is_windows) {
+            sys.win.wsaInit();
+            var hints: sys.win.ADDRINFOA = .{ .ai_socktype = sys.win.SOCK_STREAM };
+            var res: ?*sys.win.ADDRINFOA = null;
+            if (sys.win.getaddrinfo(@ptrCast(&r.host), @ptrCast(&r.port), &hints, &res) != 0 or res == null) return;
+            defer sys.win.freeaddrinfo(res.?);
+            var it = res;
+            while (it) |ai| : (it = ai.ai_next) {
+                if (r.n == max_addrs) break;
+                const sa = ai.ai_addr orelse continue;
+                if (ai.ai_addrlen > @sizeOf(SockAddrStorage)) continue;
+                r.addrs[r.n] = @splat(0);
+                @memcpy(r.addrs[r.n][0..ai.ai_addrlen], @as([*]const u8, @ptrCast(sa))[0..ai.ai_addrlen]);
+                r.lens[r.n] = @intCast(ai.ai_addrlen);
+                r.fams[r.n] = ai.ai_family;
+                r.n += 1;
+            }
+        } else {
+            var hints = std.mem.zeroes(c.addrinfo);
+            hints.socktype = c.SOCK.STREAM;
+            var res: ?*c.addrinfo = null;
+            if (@intFromEnum(c.getaddrinfo(@ptrCast(&r.host), @ptrCast(&r.port), &hints, &res)) != 0) return;
+            defer c.freeaddrinfo(res.?);
+            var it = res;
+            while (it) |ai| : (it = ai.next) {
+                if (r.n == max_addrs) break;
+                const sa = ai.addr orelse continue;
+                if (ai.addrlen > @sizeOf(c.sockaddr.storage)) continue;
+                r.addrs[r.n] = std.mem.zeroes(c.sockaddr.storage);
+                @memcpy(std.mem.asBytes(&r.addrs[r.n])[0..ai.addrlen], @as([*]const u8, @ptrCast(sa))[0..ai.addrlen]);
+                r.lens[r.n] = ai.addrlen;
+                r.fams[r.n] = @intCast(ai.family);
+                r.n += 1;
+            }
         }
     }
 
@@ -103,13 +124,13 @@ pub const Host = struct {
     /// name lookup in progress (TCP hosts)
     res: ?*Resolve = null,
     /// its addresses, tried in order until one connects
-    addrs: [max_addrs]c.sockaddr.storage = undefined,
-    lens: [max_addrs]c.socklen_t = undefined,
+    addrs: [max_addrs]SockAddrStorage = undefined,
+    lens: [max_addrs]SockLen = undefined,
     fams: [max_addrs]c_int = undefined,
     n_addrs: usize = 0,
     addr_i: usize = 0,
     /// non-blocking connect in progress
-    pend_fd: c.fd_t = -1,
+    pend_fd: sys.Sock = sys.invalid_sock,
     pend_until_ns: u64 = 0,
     state: State = .idle,
     dir: tui.Dir,
@@ -181,7 +202,7 @@ pub const Fleet = struct {
         for (f.hosts) |*h| {
             h.backoff_ms = 0;
             h.reconnect_at_ns = 0;
-            if (h.conn == null and h.pend_fd < 0 and !h.dup) f.startConnect(h);
+            if (h.conn == null and !sys.isValidSock(h.pend_fd) and !h.dup) f.startConnect(h);
         }
     }
 
@@ -191,8 +212,8 @@ pub const Fleet = struct {
         for (f.hosts) |*h| {
             if (h.conn) |*cn| cn.deinit();
             h.conn = null;
-            if (h.pend_fd >= 0) sys.close(h.pend_fd);
-            h.pend_fd = -1;
+            if (sys.isValidSock(h.pend_fd)) sys.sockClose(h.pend_fd);
+            h.pend_fd = sys.invalid_sock;
             if (h.res) |r| r.abandon();
             h.res = null;
             h.reconnect_at_ns = 0;
@@ -207,7 +228,11 @@ pub const Fleet = struct {
         const addr = h.addr;
         var path = addr;
         if (std.mem.startsWith(u8, addr, "unix:")) path = addr[5..];
-        if (path.len > 0 and (path[0] == '/' or path[0] == '.')) {
+        const is_local = if (comptime sys.is_windows)
+            (std.mem.startsWith(u8, addr, "unix:") or sys.win.isLocalAddr(path))
+        else
+            (path.len > 0 and (path[0] == '/' or path[0] == '.'));
+        if (is_local) {
             const fd = proto.connect(addr) catch return f.failed(h);
             return f.established(h, fd);
         }
@@ -248,34 +273,53 @@ pub const Fleet = struct {
     fn connectNext(f: *Fleet, h: *Host) void {
         while (h.addr_i < h.n_addrs) : (h.addr_i += 1) {
             const i = h.addr_i;
-            const fd = c.socket(@intCast(h.fams[i]), c.SOCK.STREAM, 0);
-            if (fd < 0) continue;
-            const fl = c.fcntl(fd, c.F.GETFL);
-            _ = c.fcntl(fd, c.F.SETFL, fl | @as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
-            if (c.connect(fd, @ptrCast(&h.addrs[i]), h.lens[i]) == 0) {
-                _ = c.fcntl(fd, c.F.SETFL, fl);
-                return f.established(h, fd);
+            if (comptime sys.is_windows) {
+                sys.win.wsaInit();
+                const fd = sys.win.socket(h.fams[i], sys.win.SOCK_STREAM, 0);
+                if (fd == sys.win.INVALID_SOCKET) continue;
+                sys.sockSetNonblock(fd, true);
+                if (sys.win.connect(fd, @ptrCast(&h.addrs[i]), h.lens[i]) == 0) {
+                    sys.sockSetNonblock(fd, false);
+                    return f.established(h, fd);
+                }
+                const e = sys.win.WSAGetLastError();
+                if (e != sys.win.WSAEWOULDBLOCK and e != sys.win.WSAEINPROGRESS) {
+                    sys.sockClose(fd);
+                    continue;
+                }
+                h.pend_fd = fd;
+                h.pend_until_ns = sys.monoNs() + 3 * std.time.ns_per_s;
+                return;
+            } else {
+                const fd = c.socket(@intCast(h.fams[i]), c.SOCK.STREAM, 0);
+                if (fd < 0) continue;
+                const fl = c.fcntl(fd, c.F.GETFL);
+                _ = c.fcntl(fd, c.F.SETFL, fl | @as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
+                if (c.connect(fd, @ptrCast(&h.addrs[i]), h.lens[i]) == 0) {
+                    _ = c.fcntl(fd, c.F.SETFL, fl);
+                    return f.established(h, fd);
+                }
+                if (sys.errnoValue() != .INPROGRESS) {
+                    sys.close(fd);
+                    continue;
+                }
+                h.pend_fd = fd;
+                h.pend_until_ns = sys.monoNs() + 3 * std.time.ns_per_s;
+                return;
             }
-            if (sys.errnoValue() != .INPROGRESS) {
-                sys.close(fd);
-                continue;
-            }
-            h.pend_fd = fd;
-            h.pend_until_ns = sys.monoNs() + 3 * std.time.ns_per_s;
-            return;
         }
         f.failed(h);
     }
 
     /// The pending connect failed or timed out: the next address, if any.
     fn pendFailed(f: *Fleet, h: *Host) void {
-        if (h.pend_fd >= 0) sys.close(h.pend_fd);
-        h.pend_fd = -1;
+        if (sys.isValidSock(h.pend_fd)) sys.sockClose(h.pend_fd);
+        h.pend_fd = sys.invalid_sock;
         h.addr_i += 1;
         f.connectNext(h);
     }
 
-    fn established(f: *Fleet, h: *Host, fd: c.fd_t) void {
+    fn established(f: *Fleet, h: *Host, fd: sys.Sock) void {
         h.conn = .{ .fd = fd, .gpa = f.gpa };
         var b = codec.Buf.init(f.gpa);
         defer b.deinit();
@@ -301,8 +345,8 @@ pub const Fleet = struct {
 
     fn failed(f: *Fleet, h: *Host) void {
         _ = f;
-        if (h.pend_fd >= 0) sys.close(h.pend_fd);
-        h.pend_fd = -1;
+        if (sys.isValidSock(h.pend_fd)) sys.sockClose(h.pend_fd);
+        h.pend_fd = sys.invalid_sock;
         if (h.res) |r| r.abandon();
         h.res = null;
         schedule(h);
@@ -316,15 +360,15 @@ pub const Fleet = struct {
     }
 
     /// The pollfds to wait on (connections and pending connects).
-    pub fn fds(f: *Fleet, out: []c.pollfd) usize {
+    pub fn fds(f: *Fleet, out: []sys.PollFd) usize {
         f.fd_n = 0;
         if (!f.open_) return 0;
         for (f.hosts, 0..) |*h, i| {
             if (f.fd_n == out.len) break;
             if (h.conn) |cn| {
-                out[f.fd_n] = .{ .fd = cn.fd, .events = c.POLL.IN, .revents = 0 };
-            } else if (h.pend_fd >= 0) {
-                out[f.fd_n] = .{ .fd = h.pend_fd, .events = c.POLL.OUT, .revents = 0 };
+                out[f.fd_n] = sys.sockPollFd(cn.fd, sys.POLL.IN);
+            } else if (sys.isValidSock(h.pend_fd)) {
+                out[f.fd_n] = sys.sockPollFd(h.pend_fd, sys.POLL.OUT);
             } else continue;
             f.fd_host[f.fd_n] = i;
             f.fd_n += 1;
@@ -333,24 +377,29 @@ pub const Fleet = struct {
     }
 
     /// Handle poll results for the fds() set; true when something changed.
-    pub fn handle(f: *Fleet, pfds: []const c.pollfd) bool {
+    pub fn handle(f: *Fleet, pfds: []const sys.PollFd) bool {
         var changed = false;
         for (pfds[0..@min(pfds.len, f.fd_n)], 0..) |p, k| {
             if (p.revents == 0) continue;
             const h = &f.hosts[f.fd_host[k]];
             changed = true;
-            if (h.pend_fd >= 0 and p.fd == h.pend_fd) {
+            const is_pend = sys.isValidSock(h.pend_fd) and p.fd == sys.sockPollFd(h.pend_fd, 0).fd;
+            if (is_pend) {
                 var err: c_int = 0;
-                var elen: c.socklen_t = @sizeOf(c_int);
-                _ = c.getsockopt(h.pend_fd, c.SOL.SOCKET, c.SO.ERROR, @ptrCast(&err), &elen);
-                if (err != 0 or p.revents & (c.POLL.ERR | c.POLL.HUP | c.POLL.NVAL) != 0) {
+                if (comptime sys.is_windows) {
+                    var elen: c_int = @sizeOf(c_int);
+                    _ = sys.win.getsockopt(h.pend_fd, sys.win.SOL_SOCKET, sys.win.SO_ERROR, &err, &elen);
+                } else {
+                    var elen: c.socklen_t = @sizeOf(c_int);
+                    _ = c.getsockopt(h.pend_fd, c.SOL.SOCKET, c.SO.ERROR, @ptrCast(&err), &elen);
+                }
+                if (err != 0 or p.revents & (sys.POLL.ERR | sys.POLL.HUP | sys.POLL.NVAL) != 0) {
                     f.pendFailed(h);
                     continue;
                 }
                 const fd = h.pend_fd;
-                h.pend_fd = -1;
-                const fl = c.fcntl(fd, c.F.GETFL);
-                _ = c.fcntl(fd, c.F.SETFL, fl & ~@as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
+                h.pend_fd = sys.invalid_sock;
+                sys.sockSetNonblock(fd, false);
                 f.established(h, fd);
                 continue;
             }
@@ -383,7 +432,7 @@ pub const Fleet = struct {
                     changed = true;
                 }
             }
-            if (h.pend_fd >= 0 and now >= h.pend_until_ns) {
+            if (sys.isValidSock(h.pend_fd) and now >= h.pend_until_ns) {
                 f.pendFailed(h);
                 changed = true;
             }
@@ -399,7 +448,7 @@ pub const Fleet = struct {
                     changed = true;
                 }
             }
-            if (h.conn == null and h.pend_fd < 0 and h.reconnect_at_ns != 0 and now >= h.reconnect_at_ns) {
+            if (h.conn == null and !sys.isValidSock(h.pend_fd) and h.reconnect_at_ns != 0 and now >= h.reconnect_at_ns) {
                 h.reconnect_at_ns = 0;
                 f.startConnect(h);
                 changed = true;
@@ -415,7 +464,7 @@ pub const Fleet = struct {
         var t: u64 = 1000 * std.time.ns_per_ms;
         for (f.hosts) |*h| {
             if (h.reconnect_at_ns != 0) t = @min(t, h.reconnect_at_ns -| now);
-            if (h.pend_fd >= 0) t = @min(t, h.pend_until_ns -| now);
+            if (sys.isValidSock(h.pend_fd)) t = @min(t, h.pend_until_ns -| now);
             // a lookup is checked for its answer every 50 ms
             if (h.res != null) t = @min(t, 50 * std.time.ns_per_ms);
         }
@@ -437,14 +486,14 @@ pub const Fleet = struct {
                 }
             }
             if (done) break;
-            var pfds: [max_hosts]c.pollfd = undefined;
+            var pfds: [max_hosts]sys.PollFd = undefined;
             const n = f.fds(&pfds);
             if (n == 0 and !resolving) break;
-            _ = c.poll(&pfds, @intCast(n), if (resolving) 20 else 100);
+            _ = sys.poll(pfds[0..n], if (resolving) 20 else 100);
             _ = f.handle(pfds[0..n]);
             // only pending-connect timeouts here: no reconnects in a dump
             const now = sys.monoNs();
-            for (f.hosts) |*h| if (h.pend_fd >= 0 and now >= h.pend_until_ns) f.pendFailed(h);
+            for (f.hosts) |*h| if (sys.isValidSock(h.pend_fd) and now >= h.pend_until_ns) f.pendFailed(h);
         }
     }
 
@@ -567,8 +616,8 @@ pub const Fleet = struct {
                     h.dup = true;
                     if (h.conn) |*cn| cn.deinit();
                     h.conn = null;
-                    if (h.pend_fd >= 0) sys.close(h.pend_fd);
-                    h.pend_fd = -1;
+                    if (sys.isValidSock(h.pend_fd)) sys.sockClose(h.pend_fd);
+                    h.pend_fd = sys.invalid_sock;
                     if (h.res) |r| r.abandon();
                     h.res = null;
                     h.reconnect_at_ns = 0;
@@ -1222,7 +1271,7 @@ test "fleet layout writes stay inside the screen at every size" {
 }
 
 fn feedHost(f: *Fleet, h: *Host, frames: []const struct { ty: u8, p: []const u8 }) !void {
-    if (h.conn == null) h.conn = .{ .fd = -1, .gpa = f.gpa };
+    if (h.conn == null) h.conn = .{ .fd = sys.invalid_sock, .gpa = f.gpa };
     var cn = &h.conn.?;
     for (frames) |fr| {
         var hdr: [5]u8 = undefined;
@@ -1257,7 +1306,7 @@ test "fleet: a host found to be a duplicate mid-drain stops reading its closed c
     std.mem.writeInt(u16, live[8..10], 0, .little);
     // the info frame closes the connection; the live frame behind it was
     // read from freed memory
-    f.hosts[1].conn = .{ .fd = -100, .gpa = gpa }; // deinit closes it: an fd that is never open
+    f.hosts[1].conn = .{ .fd = sys.invalid_sock, .gpa = gpa }; // deinit closes it: an fd that is never open
     try feedHost(f, &f.hosts[1], &.{ .{ .ty = 'I', .p = "host=mac\n" }, .{ .ty = 'L', .p = &live }, .{ .ty = 'L', .p = &live } });
     try testing.expect(f.hosts[1].dup and f.hosts[1].conn == null and !f.hosts[1].have);
 }
@@ -1363,9 +1412,8 @@ test "fleet: a reconnected host is not live before its first live frame" {
     const h = &f.hosts[0];
     var buf: [64]u8 = undefined;
     try testing.expectEqualStrings("live", stateLabel(h, &buf).t);
-    var fds: [2]c.fd_t = undefined;
-    try testing.expectEqual(@as(c_int, 0), std.c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &fds));
-    defer sys.close(fds[1]);
+    const fds = try sys.sockPair();
+    defer sys.sockClose(fds[1]);
     f.lost(h);
     f.established(h, fds[0]);
     const sl = stateLabel(h, &buf);
@@ -1382,6 +1430,46 @@ test "fleet tries every address of a host, not only the first" {
     // regression: fleet used the first getaddrinfo result only; a name
     // resolving to ::1 first failed while the daemon listened on 127.0.0.1
     const gpa = testing.allocator;
+    if (comptime sys.is_windows) {
+        sys.win.wsaInit();
+        const lfd = sys.win.socket(sys.win.AF_INET, sys.win.SOCK_STREAM, 0);
+        defer sys.sockClose(lfd);
+        var sa: sys.win.sockaddr_in = .{ .sin_family = sys.win.AF_INET, .sin_port = 0, .sin_addr = .{ 127, 0, 0, 1 } };
+        try testing.expectEqual(@as(c_int, 0), sys.win.bind(lfd, &sa, @sizeOf(sys.win.sockaddr_in)));
+        try testing.expectEqual(@as(c_int, 0), sys.win.listen(lfd, 4));
+        var sl: c_int = @sizeOf(sys.win.sockaddr_in);
+        _ = sys.win.getsockname(lfd, &sa, &sl);
+        var sa_bad: sys.win.sockaddr_in = .{ .sin_family = sys.win.AF_INET, .sin_port = std.mem.nativeToBig(u16, 1), .sin_addr = .{ 127, 0, 0, 1 } };
+        const hosts = [_]config.Host{.{ .name = "x", .addr = "localhost:1" }};
+        const f = try Fleet.init(gpa, &hosts);
+        defer f.deinit();
+        f.open_ = true;
+        const h = &f.hosts[0];
+        h.n_addrs = 2;
+        h.addrs[0] = @splat(0);
+        @memcpy(h.addrs[0][0..@sizeOf(sys.win.sockaddr_in)], std.mem.asBytes(&sa_bad));
+        h.lens[0] = @sizeOf(sys.win.sockaddr_in);
+        h.fams[0] = sys.win.AF_INET;
+        h.addrs[1] = @splat(0);
+        @memcpy(h.addrs[1][0..@sizeOf(sys.win.sockaddr_in)], std.mem.asBytes(&sa));
+        h.lens[1] = @sizeOf(sys.win.sockaddr_in);
+        h.fams[1] = sys.win.AF_INET;
+        h.addr_i = 0;
+        h.state = .connecting;
+        f.connectNext(h);
+        const until = sys.monoNs() + 5 * std.time.ns_per_s;
+        while (h.conn == null and h.state != .down and sys.monoNs() < until) {
+            var pfds: [max_hosts]sys.PollFd = undefined;
+            const n = f.fds(&pfds);
+            if (n == 0) break;
+            _ = sys.poll(pfds[0..n], 100);
+            _ = f.handle(pfds[0..n]);
+        }
+        try testing.expect(h.conn != null);
+        try testing.expectEqual(State.live, h.state);
+        try testing.expectEqual(@as(usize, 1), h.addr_i);
+        return;
+    }
     const lfd = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
     defer sys.close(lfd);
     var sa = std.mem.zeroes(c.sockaddr.in);
@@ -1415,10 +1503,10 @@ test "fleet tries every address of a host, not only the first" {
     f.connectNext(h);
     const until = sys.monoNs() + 3 * std.time.ns_per_s;
     while (h.conn == null and h.state != .down and sys.monoNs() < until) {
-        var pfds: [max_hosts]c.pollfd = undefined;
+        var pfds: [max_hosts]sys.PollFd = undefined;
         const n = f.fds(&pfds);
         if (n == 0) break;
-        _ = c.poll(&pfds, @intCast(n), 100);
+        _ = sys.poll(pfds[0..n], 100);
         _ = f.handle(pfds[0..n]);
     }
     try testing.expect(h.conn != null);
@@ -1434,9 +1522,9 @@ test "fleet: lookups run off the UI thread and resolve numeric hosts" {
     f.open();
     const until = sys.monoNs() + 5 * std.time.ns_per_s;
     while ((f.hosts[0].state != .down or f.hosts[1].state != .down) and sys.monoNs() < until) {
-        var pfds: [max_hosts]c.pollfd = undefined;
+        var pfds: [max_hosts]sys.PollFd = undefined;
         const n = f.fds(&pfds);
-        _ = c.poll(&pfds, @intCast(n), 20);
+        _ = sys.poll(pfds[0..n], 20);
         _ = f.handle(pfds[0..n]);
         _ = f.tick();
     }

@@ -132,7 +132,7 @@ static int wal_reset(db_t *db) {
     char p[1024];
     snprintf(p, sizeof p, "%s/wal", db->root);
     if (db->wal_fd >= 0) close(db->wal_fd);
-    db->wal_fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0600);
+    db->wal_fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC | O_BIN, 0600);
     if (db->wal_fd < 0) return -errno;
     buf_clear(&db->wal_buf);
     db->wal_bytes = 0;

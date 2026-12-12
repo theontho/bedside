@@ -209,6 +209,25 @@ pub fn parse_pressure(text: &str) -> Pressure {
     p
 }
 
+/// A core counts as busy at or above this share.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const BUSY_CORE_PCT: f64 = 80.0;
+
+/// Busiest core % and the number of cores at or above BUSY_CORE_PCT, from
+/// per-core busy percentages; None without any core.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn core_summary(busy: impl IntoIterator<Item = f64>) -> Option<(f64, i64)> {
+    let mut out: Option<(f64, i64)> = None;
+    for b in busy {
+        let (mx, n) = out.get_or_insert((f64::NEG_INFINITY, 0));
+        *mx = mx.max(b);
+        if b >= BUSY_CORE_PCT {
+            *n += 1;
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------- diskstats / net
 
 #[derive(Clone, Copy, Debug)]

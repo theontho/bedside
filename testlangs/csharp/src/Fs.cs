@@ -258,6 +258,8 @@ public sealed unsafe partial class Fs
     public static string LabelFor(string mount, int parts, int cap = LabelMax)
     {
         if (mount == "/") return "root";
+        if (mount.Length >= 2 && char.IsAsciiLetter(mount[0]) && mount[1] == ':' && (mount.Length == 2 || (mount.Length == 3 && (mount[2] == '\\' || mount[2] == '/'))))
+            return char.ToLowerInvariant(mount[0]).ToString();
         string trimmed = B.TrimRight(mount, "/");
         int start = trimmed.Length;
         int k = 0;
@@ -606,10 +608,45 @@ public sealed unsafe partial class Fs
         return o;
     }
 
+    static List<Mnt> ListWin(int max)
+    {
+        var o = new List<Mnt>();
+        char* buf = stackalloc char[512];
+        uint n = Win.GetLogicalDriveStringsW(512, buf);
+        if (n == 0 || n > 512) return o;
+        int i = 0;
+        while (i < (int)n && o.Count < max)
+        {
+            int start = i;
+            while (i < (int)n && buf[i] != '\0') i++;
+            int len = i - start;
+            i++; // skip NUL
+            if (len == 0) continue;
+            char* root = buf + start;
+            if (Win.GetDriveTypeW(root) != Win.DRIVE_FIXED) continue;
+            ulong avail = 0, total = 0, free = 0;
+            if (Win.GetDiskFreeSpaceExW(root, &avail, &total, &free) == 0) continue;
+            uint serial = 0;
+            Win.GetVolumeInformationW(root, null, 0, &serial, null, null, null, 0);
+            string mount = B.FromUtf16(new string(root, 0, len));
+            string key = serial != 0 ? serial.ToString("x8", System.Globalization.CultureInfo.InvariantCulture) : mount;
+            o.Add(new Mnt
+            {
+                Key = Cut(key, PathMax),
+                Mount = Cut(mount, PathMax),
+                Size = total,
+                Avail = avail,
+                Used = Z.SatSubU(total, free),
+            });
+        }
+        return o;
+    }
+
     static List<Mnt> List(int max)
     {
         if (Sys.IsLinux) return ListLinux(max);
         if (Sys.IsMacos) return ListMac(max);
+        if (Sys.IsWindows) return ListWin(max);
         return new List<Mnt>();
     }
 }

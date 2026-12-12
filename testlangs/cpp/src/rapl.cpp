@@ -1,5 +1,25 @@
 #include "rapl.hpp"
 
+#if VITALS_WINDOWS
+
+namespace vitals {
+
+uint64_t rapl_delta(uint64_t prev, uint64_t cur, uint64_t max) {
+    if (cur >= prev) return cur - prev;
+    if (max == 0 || prev > max) return 0;
+    const uint64_t d = max - prev;
+    return cur > UINT64_MAX - d ? UINT64_MAX : cur + d;
+}
+
+Rapl::~Rapl() = default;
+void Rapl::init() {}
+std::array<std::optional<double>, 2> Rapl::watts(uint64_t) { return {}; }
+bool Rapl::try_helper(const std::string&) { return false; }
+
+}  // namespace vitals
+
+#else
+
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -208,3 +228,5 @@ std::array<std::optional<double>, 2> Rapl::watts(uint64_t now_ns) {
 }
 
 }  // namespace vitals
+
+#endif

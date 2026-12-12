@@ -492,7 +492,7 @@ impl Hwmon {
 }
 
 fn read_item(it: &mut Item) {
-    use std::os::unix::fs::FileExt;
+    use crate::sys::FileExt;
     let mut b = [0u8; 32];
     it.value = match it.fd.read_at(&mut b, 0) {
         Ok(n) => std::str::from_utf8(&b[..n]).ok().and_then(|s| s.trim_matches([' ', '\n']).parse::<f64>().ok()).map(|x| x / KIND_DIV[it.kind as usize]).filter(|&v| plausible(it.kind, v)),

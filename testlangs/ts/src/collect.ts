@@ -22,10 +22,15 @@ export interface Collector {
 export async function create(reg: Registry): Promise<Collector> {
   if (sys.isMacos) return new (await import("./collect_macos.ts")).Mac(reg);
   if (sys.isLinux) return new (await import("./collect_linux.ts")).Linux(reg);
+  if (sys.isWindows) return new (await import("./collect_windows.ts")).Win(reg);
   throw new Error("Unsupported");
 }
 
 export async function profile(): Promise<{ ns: number[]; names: string[]; set: (v: boolean) => void }> {
-  const m = sys.isMacos ? await import("./collect_macos.ts") : await import("./collect_linux.ts");
+  const m = sys.isMacos
+    ? await import("./collect_macos.ts")
+    : sys.isWindows
+      ? await import("./collect_windows.ts")
+      : await import("./collect_linux.ts");
   return { ns: m.profNs, names: m.profNames, set: m.setProfile };
 }

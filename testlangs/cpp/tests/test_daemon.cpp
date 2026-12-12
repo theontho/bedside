@@ -1,8 +1,14 @@
 // Daemon client limits (Z2, Z3, Z4), CLI argument handling and the other
 // zig-fixes behaviours ported from Zig main.
+#include "util.hpp"
+#if VITALS_WINDOWS
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 
 #include <csignal>
 
@@ -19,19 +25,47 @@ using namespace vitals::daemon_detail;
 
 namespace {
 
-std::pair<Fd, Fd> pair_fds() {
+std::pair<SockFd, SockFd> pair_fds() {
+#if VITALS_WINDOWS
+    sock_init();
+    SockFd lfd(::socket(AF_INET, SOCK_STREAM, 0));
+    CHECK(lfd.valid());
+    int buf_sz = 4096;
+    ::setsockopt(lfd.get(), SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&buf_sz), sizeof buf_sz);
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = 0;
+    CHECK_EQ(::bind(lfd.get(), reinterpret_cast<sockaddr*>(&sa), sizeof sa), 0);
+    CHECK_EQ(::listen(lfd.get(), 1), 0);
+    int sl = sizeof sa;
+    CHECK_EQ(::getsockname(lfd.get(), reinterpret_cast<sockaddr*>(&sa), &sl), 0);
+    SockFd a(::socket(AF_INET, SOCK_STREAM, 0));
+    CHECK(a.valid());
+    ::setsockopt(a.get(), SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&buf_sz), sizeof buf_sz);
+    ::setsockopt(a.get(), SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&buf_sz), sizeof buf_sz);
+    CHECK_EQ(::connect(a.get(), reinterpret_cast<sockaddr*>(&sa), sizeof sa), 0);
+    SockFd b(::accept(lfd.get(), nullptr, nullptr));
+    CHECK(b.valid());
+    ::setsockopt(b.get(), SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&buf_sz), sizeof buf_sz);
+    ::setsockopt(b.get(), SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&buf_sz), sizeof buf_sz);
+    return {std::move(a), std::move(b)};
+#else
     int fds[2] = {-1, -1};
     CHECK_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
-    return {Fd(fds[0]), Fd(fds[1])};
+    return {SockFd(fds[0]), SockFd(fds[1])};
+#endif
 }
 
 }  // namespace
 
 TEST(daemon_idle_clients_are_closed_and_evicted) {
     // regression: 64 idle connections locked every other client out
+#if !VITALS_WINDOWS
     ::signal(SIGPIPE, SIG_IGN);
+#endif
     std::vector<std::unique_ptr<Client>> cl;
-    std::vector<Fd> peers;
+    std::vector<SockFd> peers;
     for (size_t i = 0; i < kMaxClients; i++) {
         auto [a, b] = pair_fds();
         peers.push_back(std::move(b));
@@ -39,8 +73,8 @@ TEST(daemon_idle_clients_are_closed_and_evicted) {
     }
     // the TUI keeps its subscription however long it is quiet
     cl[0]->subscribed = true;
-    const int sub_fd = cl[0]->fd.get();
-    const int oldest_idle_fd = cl[1]->fd.get();
+    const RawSock sub_fd = cl[0]->fd.get();
+    const RawSock oldest_idle_fd = cl[1]->fd.get();
     {
         auto [a, b] = pair_fds();
         peers.push_back(std::move(b));
@@ -82,7 +116,7 @@ TEST(daemon_request_of_exactly_1mib_is_served) {
     for (size_t len : {kMaxReq, kMaxReq + 1}) {
         std::vector<std::unique_ptr<Client>> cl;
         auto [a, b] = pair_fds();
-        ::fcntl(b.get(), F_SETFL, ::fcntl(b.get(), F_GETFL) | O_NONBLOCK);
+        sock_set_nonblock(b.get(), true);
         CHECK(add_client(cl, std::move(a), false, 0));
         Client& c = *cl.back();
         std::string frame(4 + len, '\0');
@@ -92,7 +126,7 @@ TEST(daemon_request_of_exactly_1mib_is_served) {
         std::optional<ReqFrame> got;
         while (!c.dead && !got) {
             if (sent < frame.size()) {
-                const ssize_t n = ::write(b.get(), frame.data() + sent, frame.size() - sent);
+                const ssize_t n = sock_write(b.get(), frame.data() + sent, frame.size() - sent);
                 if (n > 0) sent += static_cast<size_t>(n);
             }
             read_input(c);
@@ -115,7 +149,9 @@ TEST(daemon_request_of_exactly_1mib_is_served) {
 TEST(daemon_answer_over_the_backlog_is_delivered) {
     // regression: an 8-16 MiB answer the socket could not take at once
     // dropped the client without an R or E frame
+#if !VITALS_WINDOWS
     ::signal(SIGPIPE, SIG_IGN);
+#endif
     std::vector<std::unique_ptr<Client>> cl;
     auto [a, b] = pair_fds();
     CHECK(add_client(cl, std::move(a), false, 0));
@@ -126,18 +162,18 @@ TEST(daemon_answer_over_the_backlog_is_delivered) {
     const size_t answer_len = size_t{11} << 20;
     c.out.append(answer_len, 'R');
     // a second request is already buffered
-    CHECK_EQ(::write(b.get(), "\x01\x00\x00\x00i", 5), ssize_t{5});
+    CHECK_EQ(sock_write(b.get(), "\x01\x00\x00\x00i", 5), ssize_t{5});
     read_input(c);
     flush_client(c);
     CHECK(!c.dead);
     CHECK(c.pending() > kMaxOut);
     CHECK(!next_frame(c));
     // the client reads its answer; then the next request is answered
-    ::fcntl(b.get(), F_SETFL, ::fcntl(b.get(), F_GETFL) | O_NONBLOCK);
+    sock_set_nonblock(b.get(), true);
     std::string buf(65536, '\0');
     size_t got = 0;
     while (got < answer_len) {
-        const ssize_t n = ::read(b.get(), buf.data(), buf.size());
+        const ssize_t n = sock_read(b.get(), buf.data(), buf.size());
         if (n > 0) got += static_cast<size_t>(n);
         flush_client(c);
         CHECK(!c.dead);
@@ -280,9 +316,18 @@ TEST(nvml_maps_path_keeps_spaces) {
 
 TEST(conn_send_to_a_closed_peer_marks_it_broken) {
     // regression (Zig): the TUI died of SIGPIPE when the daemon closed first
+#if !VITALS_WINDOWS
     ::signal(SIGPIPE, SIG_IGN);
+#endif
     auto [a, b] = pair_fds();
+#if VITALS_WINDOWS
+    linger lg{1, 0};
+    ::setsockopt(b.get(), SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&lg), sizeof lg);
     b.reset();
+    sleep_ms(10);
+#else
+    b.reset();
+#endif
     Conn cn(std::move(a));
     CHECK(!cn.send(std::string_view("\x01\x00\x00\x00i", 5)));
     CHECK(cn.broken());

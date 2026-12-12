@@ -741,7 +741,7 @@ mod tests {
 
     #[test]
     fn requests_reach_only_daemons_that_offer_them_answers_round_trip() {
-        let (a, mut b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (a, mut b) = crate::sys::LocalStream::pair().unwrap();
         let mut cn = Conn::new(crate::proto::Stream::Unix(a));
         let mut st = PanelState::new();
         st.want_procs = true;

@@ -284,19 +284,27 @@ func SplitHostPort(addr string) (string, string) {
 	return strings.Trim(host, "[]"), port
 }
 
-// IsUnixAddr reports whether addr names a Unix socket path.
+// IsUnixAddr reports whether addr names a local socket/pipe path.
 func IsUnixAddr(addr string) (string, bool) {
 	p := strings.TrimPrefix(addr, "unix:")
-	if p != "" && (p[0] == '/' || p[0] == '.') {
+	if p == "" {
+		return "", false
+	}
+	if p[0] == '/' || p[0] == '.' || strings.HasPrefix(p, `\\`) {
+		return p, true
+	}
+	if len(p) >= 3 && p[1] == ':' && (p[2] == '\\' || p[2] == '/') &&
+		((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) {
 		return p, true
 	}
 	return "", false
 }
 
-// Dial connects to "unix:/path", "/path" or "host:port" with a 3 s timeout.
+// Dial connects to "unix:/path", "/path", a Windows pipe/path, or "host:port"
+// with a 3 s timeout.
 func Dial(addr string) (net.Conn, error) {
 	if p, ok := IsUnixAddr(addr); ok {
-		c, err := net.DialTimeout("unix", p, 3*time.Second)
+		c, err := DialLocal(p, 3*time.Second)
 		if err != nil {
 			return nil, ErrConnect
 		}

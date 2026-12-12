@@ -17,7 +17,9 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/file.h>
+#endif
 #include <unistd.h>
 
 #include "store.h"
@@ -622,12 +624,12 @@ static int run(config_t *cfg, const char *src) {
         eprint("vitals: NameTooLong\n");
         return 1;
     }
-    int lock_fd = open(lp, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    int lock_fd = open(lp, O_RDWR | O_CREAT | O_CLOEXEC | O_BIN, 0600);
     if (lock_fd < 0) {
         eprint("vitals: %s\n", errno_name(-errno));
         return 1;
     }
-    if (flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+    if (lock_file_nb(lock_fd) != 0) {
         eprint("vitals: the daemon is using %s; stop it first (or import into another --data directory)\n", cfg->data_dir);
         close(lock_fd);
         return 1;

@@ -77,10 +77,16 @@ func Default() *Config {
 }
 
 func home() string {
-	if h, ok := sys.Getenv("HOME"); ok {
+	if h, ok := sys.Getenv("HOME"); ok && h != "" {
 		return h
 	}
-	return "/tmp"
+	if h, ok := sys.Getenv("USERPROFILE"); ok && h != "" {
+		return h
+	}
+	if h, err := os.UserHomeDir(); err == nil && h != "" {
+		return h
+	}
+	return os.TempDir()
 }
 
 func HomePath(rel string) string { return home() + "/" + rel }

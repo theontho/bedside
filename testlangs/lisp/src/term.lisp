@@ -334,31 +334,34 @@ from other hosts may be invalid UTF-8: each bad byte is U+FFFD."
   ;; in the alternate screen with the raw mode set
   (active nil))
 
-(sb-alien:define-alien-routine ("tcgetattr" %term-tcgetattr) sb-alien:int
-  (fd sb-alien:int) (tio sb-sys:system-area-pointer))
-(sb-alien:define-alien-routine ("tcsetattr" %term-tcsetattr) sb-alien:int
-  (fd sb-alien:int) (act sb-alien:int) (tio sb-sys:system-area-pointer))
+#-win32
+(progn
+  (sb-alien:define-alien-routine ("tcgetattr" %term-tcgetattr) sb-alien:int
+    (fd sb-alien:int) (tio sb-sys:system-area-pointer))
+  (sb-alien:define-alien-routine ("tcsetattr" %term-tcsetattr) sb-alien:int
+    (fd sb-alien:int) (act sb-alien:int) (tio sb-sys:system-area-pointer))
 
-;;; struct termios as raw bytes (macOS: 8-byte tcflag_t, cc[20]; Linux:
-;;; 4-byte tcflag_t, c_line, cc[32]): only lflag and cc are changed.
-(defconstant +term-termios-size+ #+darwin 72 #+linux 60)
-(defconstant +term-lflag-off+ #+darwin 24 #+linux 12)
-(defconstant +term-cc-off+ #+darwin 32 #+linux 17)
-(defconstant +term-icanon+ #+darwin #x100 #+linux 2)
-(defconstant +term-echo+ 8)
-(defconstant +term-vmin+ #+darwin 16 #+linux 6)
-(defconstant +term-vtime+ #+darwin 17 #+linux 5)
-(defconstant +term-tcsaflush+ 2)
+  ;;; struct termios as raw bytes (macOS: 8-byte tcflag_t, cc[20]; Linux:
+  ;;; 4-byte tcflag_t, c_line, cc[32]): only lflag and cc are changed.
+  (defconstant +term-termios-size+ #+darwin 72 #+linux 60)
+  (defconstant +term-lflag-off+ #+darwin 24 #+linux 12)
+  (defconstant +term-cc-off+ #+darwin 32 #+linux 17)
+  (defconstant +term-icanon+ #+darwin #x100 #+linux 2)
+  (defconstant +term-echo+ 8)
+  (defconstant +term-vmin+ #+darwin 16 #+linux 6)
+  (defconstant +term-vtime+ #+darwin 17 #+linux 5)
+  (defconstant +term-tcsaflush+ 2)
 
-(defun term-tcgetattr (fd)
-  (let ((b (make-octets 128)))
-    (when (zerop (sb-sys:with-pinned-objects (b) (%term-tcgetattr fd (sb-sys:vector-sap b))))
-      b)))
+  (defun term-tcgetattr (fd)
+    (let ((b (make-octets 128)))
+      (when (zerop (sb-sys:with-pinned-objects (b) (%term-tcgetattr fd (sb-sys:vector-sap b))))
+        b)))
 
-(defun term-tcsetattr (fd tio)
-  (sb-sys:with-pinned-objects (tio) (%term-tcsetattr fd +term-tcsaflush+ (sb-sys:vector-sap tio))))
+  (defun term-tcsetattr (fd tio)
+    (sb-sys:with-pinned-objects (tio) (%term-tcsetattr fd +term-tcsaflush+ (sb-sys:vector-sap tio)))))
 
 (defun term-term-enter (tm)
+  #-win32
   (when (sys-isatty (term-term-fd-in tm))
     (let ((tio (term-tcgetattr (term-term-fd-in tm))))
       (when tio (setf (term-term-saved tm) tio))))
@@ -368,6 +371,8 @@ from other hosts may be invalid UTF-8: each bad byte is U+FFFD."
   "Raw mode, alternate screen, hidden cursor and (on a terminal, when
 wanted) mouse reporting. Also used on SIGCONT: the saved mode stays the
 one from before the first enter."
+  #+win32 (win-console-enter)
+  #-win32
   (let ((s0 (term-term-saved tm)))
     (when s0
       (let ((tio (copy-seq s0)))
@@ -397,13 +402,19 @@ from the signal and panic paths."
                                +term-screen-off+)))
     (setf (term-term-mouse-active tm) nil
           (term-term-active tm) nil)
+    #+win32 (win-console-leave)
+    #-win32
     (let ((tio (term-term-saved tm)))
       (when tio (term-tcsetattr (term-term-fd-in tm) tio)))))
 
+#-win32
 (defconstant +term-tiocgwinsz+ #+darwin #x40087468 #+linux #x5413)
 
 (defun term-term-size (tm)
   "(values cols rows) of the output terminal, 80x24 when unknown."
+  (declare (ignorable tm))
+  #+win32 (win-console-size)
+  #-win32
   (let ((ws (make-octets 8)))
     (let ((r (ignore-errors
               (sb-sys:with-pinned-objects (ws)

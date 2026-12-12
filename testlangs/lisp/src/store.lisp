@@ -416,7 +416,7 @@ length). U, a codec-scratch, lends decoding space."
               do (unless (eq (string= dir raw-dir) raw)
                    (let ((tmp (store-fmtz (bstr-concat dir "/.tmp-" name)))
                          (final (store-fmtz (bstr-concat dir "/" name))))
-                     (sys-posix () (sb-posix:rename tmp final)))))
+                     (sys-rename tmp final))))
         (loop for i from 0 below (length pending)
               for dir = (car (aref pending i))
               do (unless (eq (string= dir raw-dir) raw)
@@ -647,7 +647,7 @@ HIT are scratch of slot length."
   (let ((from (zfmt "{s}/{d}.vch" dir start))
         (to (zfmt "{s}/{d}.vch.bad" dir start)))
     (when (and (<= (length from) 1023) (<= (length to) 1023))
-      (ignore-errors (sb-posix:rename from to))))
+      (zcatch (sys-rename from to) nil)))
   nil)
 
 ;;; ------------------------------------------------------------ retention
@@ -780,8 +780,11 @@ VALS is any vector of integers (i32 or i64)."
 ;;; ------------------------------------------------------------ test helpers
 
 (defun store-tmp-dir (tag)
-  (let* ((base (or (sys-getenv "TMPDIR") "/tmp"))
-         (p (zfmt "{s}/vitals-test-{s}-{d}-{d}" (string-right-trim "/" base) tag
+  (let* ((base (or (sys-getenv "TMPDIR")
+                   #+win32 (sys-getenv "TEMP")
+                   #+win32 (sys-getenv "TMP")
+                   "/tmp"))
+         (p (zfmt "{s}/vitals-test-{s}-{d}-{d}" (string-right-trim "/\\" base) tag
                   (sb-posix:getpid) (u64 (sys-mono-ns)))))
     (sys-mkdirp p)
     p))

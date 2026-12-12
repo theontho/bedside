@@ -12,7 +12,7 @@
 ##
 ## Chunk files come out byte-identical to Zig's.
 
-import std/[posix, strutils, algorithm, options, math]
+import std/[strutils, algorithm, options, math]
 import sys, codec, store, config, xz
 
 
@@ -355,21 +355,19 @@ proc importBuckets*(cfg: Config, scratch: var Scratch, t: Table, targets: openAr
     if not mergeBuckets(scratch, cfg.dataDir, tier, list, batch): fail("WriteFailed")
   inc st.bucketsFiles
 
-proc flock(fd: cint, op: cint): cint {.importc, header: "<sys/file.h>".}
-var LOCK_EX {.importc, header: "<sys/file.h>".}: cint
-var LOCK_NB {.importc, header: "<sys/file.h>".}: cint
-
 proc isDigitName(name: string): bool =
   name.len == 14 and (name.endsWith(".htz") or name.endsWith(".csv"))
 
 proc run(cfg: Config, srcDir: string): int =
   if not mkdirp(cfg.dataDir): fail("AccessDenied")
-  let lockFd = posix.open(cstring(cfg.dataDir & "/lock"), O_RDWR or O_CREAT or O_CLOEXEC, 0o600)
-  if lockFd < 0: fail("AccessDenied")
-  defer: discard posix.close(lockFd)
-  if flock(lockFd, LOCK_EX or LOCK_NB) != 0:
-    eprint("vitals: the daemon is using " & cfg.dataDir & "; stop it first (or import into another --data directory)\n")
-    return 1
+  var already = false
+  var lockFd = openLockFile(cfg.dataDir & "/lock", already)
+  if not fileValid(lockFd):
+    if already:
+      eprint("vitals: the daemon is using " & cfg.dataDir & "; stop it first (or import into another --data directory)\n")
+      return 1
+    fail("AccessDenied")
+  defer: closeLockFile(lockFd)
   var scratch: Scratch
   # Files are written without syncs and made durable together (see
   # store.Batch); on an error the unflushed ones are dropped.

@@ -113,8 +113,11 @@ TEST(jobs_tracker_fake_cgroups) {
 #include <filesystem>
 #include <map>
 
+#include "util.hpp"
+#if !VITALS_WINDOWS
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include "jobs.hpp"
 #include "test.hpp"
@@ -161,7 +164,7 @@ TEST(jobs_process_tree_reaped_children_counted_once) {
     CHECK(!tr.sample(std::vector<ProcEntry>{}, 10, 5, read));
 }
 
-#if !VITALS_LINUX
+#if !VITALS_LINUX && !VITALS_WINDOWS
 namespace {
 class NullCollector2 : public vitals::Collector {
 public:

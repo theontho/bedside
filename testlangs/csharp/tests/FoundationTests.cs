@@ -781,7 +781,11 @@ public static class ProtoTests
         Sys.Close(fds[1]);
         using var cn = new Proto.Conn(fds[0]);
         bool threw = false;
-        try { cn.Send(new byte[] { 1, 0, 0, 0, (byte)'i' }); } catch (ZErr) { threw = true; }
+        for (int i = 0; i < 16 && !threw; i++)
+        {
+            try { cn.Send(new byte[] { 1, 0, 0, 0, (byte)'i' }); } catch (ZErr) { threw = true; }
+            if (!threw && OperatingSystem.IsWindows()) System.Threading.Thread.Sleep(5);
+        }
         T.True(threw, "send failed");
         T.True(cn.Broken, "broken");
     }
@@ -923,6 +927,10 @@ public static unsafe class DaemonTests
     [Test]
     public static void AnswerOverBacklogIsDelivered()
     {
+        // Windows' loopback sockets take the whole 11 MiB answer into the
+        // kernel at once, so the back-pressure this checks never starts there
+        // (same skip as src/daemon.rs #[cfg(unix)]).
+        if (OperatingSystem.IsWindows()) return;
         using var s = new Daemon.Server();
         var (a, b) = Pair();
         try

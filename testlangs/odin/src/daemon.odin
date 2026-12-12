@@ -1,34 +1,11 @@
 // `vitals daemon`: sample every interval, append to the store, serve the
-// read-only API on a Unix socket and optional TCP listeners.
+// read-only API on a local IPC socket/pipe and optional TCP listeners.
 package vitals
 
-import "base:intrinsics"
 import "core:c"
-import "core:strings"
-import "core:sys/posix"
-
-@(private = "file")
-stop_flag: bool
-
-@(private = "file")
-on_signal :: proc "c" (_: posix.Signal) {
-	intrinsics.atomic_store(&stop_flag, true)
-}
-
-install_signals :: proc() {
-	act: posix.sigaction_t
-	act.sa_handler = on_signal
-	posix.sigaction(.SIGTERM, &act, nil)
-	posix.sigaction(.SIGINT, &act, nil)
-	posix.signal(.SIGPIPE, auto_cast posix.SIG_IGN)
-}
-
-stopping :: proc() -> bool {
-	return intrinsics.atomic_load(&stop_flag)
-}
 
 Client :: struct {
-	fd:         posix.FD,
+	fd:         Sock,
 	input:      [dynamic]u8,
 	out:        Buf,
 	subscribed: bool,
@@ -59,9 +36,10 @@ MAX_REQ :: 1 << 20
 IDLE_NS :: u64(30_000_000_000)
 
 Server :: struct {
-	listeners:     [dynamic]posix.FD,
+	listeners:     [dynamic]Sock,
 	tcp_listeners: [dynamic]bool,
 	clients:       [dynamic]^Client,
+	local_srv:     ^Local_Server,
 	socket_path:   string,
 }
 
@@ -76,86 +54,60 @@ Listen_Error :: enum {
 }
 
 server_listen_unix :: proc(s: ^Server, path: string) -> Listen_Error {
-	// A stale socket from a crashed daemon: remove it if nobody answers.
-	if fd, ok := proto_connect(path); ok {
-		posix.close(fd)
-		return .Already_Running
-	}
-	unlink(path)
-	if slash := strings.last_index_byte(path, '/'); slash > 0 do mkdirp(path[:slash])
-	sa, ok := unix_addr(path)
-	if !ok do return .Name_Too_Long
-	fd := posix.socket(.UNIX, .STREAM)
-	if fd < 0 do return .Socket
-	if posix.bind(fd, cast(^posix.sockaddr)&sa, posix.socklen_t(size_of(sa))) != .OK {
-		posix.close(fd)
-		return .Bind
-	}
-	posix.chmod(cz(path), {.IRUSR, .IWUSR})
-	if posix.listen(fd, 16) != .OK {
-		posix.close(fd)
-		return .Listen
-	}
+	ls, fd, err := local_server_listen(path)
+	if err != .None do return err
+	s.local_srv = ls
 	add_listener(s, fd, false)
 	s.socket_path = path
 	return .None
 }
 
 server_listen_tcp :: proc(s: ^Server, addr: string) -> Listen_Error {
-	host, port := split_host_port(addr)
-	hints: posix.addrinfo
-	hints.ai_socktype = .STREAM
-	hints.ai_flags = {.PASSIVE, .NUMERICHOST}
-	res: ^posix.addrinfo
-	if posix.getaddrinfo(cz(host), cz(port), &hints, &res) != nil do return .Resolve
-	defer posix.freeaddrinfo(res)
-	ai := res
-	fd := posix.socket(ai.ai_family, .STREAM)
-	if fd < 0 do return .Socket
-	one: c.int = 1
-	posix.setsockopt(fd, posix.SOL_SOCKET, .REUSEADDR, &one, size_of(c.int))
-	if posix.bind(fd, ai.ai_addr, ai.ai_addrlen) != .OK {
-		posix.close(fd)
-		return .Bind
-	}
-	if posix.listen(fd, 16) != .OK {
-		posix.close(fd)
-		return .Listen
-	}
+	fd, err := sock_tcp_listen(addr)
+	if err != .None do return err
 	add_listener(s, fd, true)
 	return .None
 }
 
 @(private = "file")
-add_listener :: proc(s: ^Server, fd: posix.FD, tcp: bool) {
-	set_cloexec(fd)
-	set_nonblock(fd)
+add_listener :: proc(s: ^Server, fd: Sock, tcp: bool) {
+	sock_set_cloexec(fd)
+	sock_set_nonblock(fd)
 	append(&s.listeners, fd)
 	append(&s.tcp_listeners, tcp)
 }
 
 server_destroy :: proc(s: ^Server) {
-	for fd in s.listeners do posix.close(fd)
+	for fd in s.listeners do sock_close(fd)
+	if s.local_srv != nil {
+		local_server_destroy(s.local_srv)
+		s.local_srv = nil
+	}
 	for cl in s.clients do free_client(cl)
 	delete(s.listeners)
 	delete(s.tcp_listeners)
 	delete(s.clients)
-	if len(s.socket_path) > 0 do unlink(s.socket_path)
 }
 
 @(private = "file")
 free_client :: proc(cl: ^Client) {
-	posix.close(cl.fd)
+	sock_close(cl.fd)
 	delete(cl.input)
 	buf_destroy(&cl.out)
 	free(cl)
 }
 
 @(private = "file")
-server_accept :: proc(s: ^Server, lfd: posix.FD, tcp: bool) {
+server_accept :: proc(s: ^Server, lfd: Sock, tcp: bool) {
 	for {
-		fd := posix.accept(lfd, nil, nil)
-		if fd < 0 do return
+		fd: Sock
+		ok: bool
+		if !tcp && s.local_srv != nil {
+			fd, ok = local_server_accept(s.local_srv, lfd)
+		} else {
+			fd, ok = sock_accept(lfd)
+		}
+		if !ok do return
 		server_add_client(s, fd, tcp, mono_ns())
 	}
 }
@@ -163,20 +115,20 @@ server_accept :: proc(s: ^Server, lfd: posix.FD, tcp: bool) {
 // Serve a new connection. When all slots are taken, the client that has been
 // idle longest (not subscribed) makes room; if every client is subscribed,
 // the new one is closed (returns false).
-server_add_client :: proc(s: ^Server, fd: posix.FD, tcp: bool, now: u64) -> bool {
+server_add_client :: proc(s: ^Server, fd: Sock, tcp: bool, now: u64) -> bool {
 	server_reap(s)
 	if len(s.clients) >= MAX_CLIENTS {
 		victim := server_oldest_idle(s)
 		if victim < 0 {
-			posix.close(fd)
+			sock_close(fd)
 			return false
 		}
 		cl := s.clients[victim]
 		unordered_remove(&s.clients, victim)
 		free_client(cl)
 	}
-	set_cloexec(fd)
-	set_nonblock(fd)
+	sock_set_cloexec(fd)
+	sock_set_nonblock(fd)
 	cl := new(Client)
 	cl^ = Client{fd = fd, out = buf_make(), tcp = tcp, dir_gen = max(u32), active_ns = now}
 	append(&s.clients, cl)
@@ -203,15 +155,14 @@ server_sweep_idle :: proc(s: ^Server, now: u64) {
 
 flush_client :: proc(cl: ^Client) {
 	for client_pending(cl) > 0 {
-		n := posix.write(cl.fd, &cl.out.list[cl.out_pos], c.size_t(client_pending(cl)))
-		if n < 0 {
-			e := posix.errno()
-			if e == .EAGAIN || e == .EWOULDBLOCK || e == .EINTR do break
+		n, wb, err := sock_write(cl.fd, cl.out.list[cl.out_pos:buf_len(&cl.out)])
+		if wb do break
+		if err {
 			cl.dead = true
 			return
 		}
 		if n > 0 do cl.active_ns = mono_ns()
-		cl.out_pos += int(n)
+		cl.out_pos += n
 	}
 	if cl.out_pos == buf_len(&cl.out) {
 		buf_clear(&cl.out)
@@ -232,14 +183,9 @@ read_input :: proc(cl: ^Client) {
 	buf: [16384]u8
 	for client_pending(cl) <= MAX_OUT && len(cl.input) < 4 + MAX_REQ {
 		room := min(len(buf), 4 + MAX_REQ - len(cl.input))
-		n := posix.read(cl.fd, &buf[0], c.size_t(room))
-		if n == 0 {
-			cl.dead = true
-			return
-		}
-		if n < 0 {
-			e := posix.errno()
-			if e == .EAGAIN || e == .EWOULDBLOCK || e == .EINTR do break
+		n, wb, err := sock_read(cl.fd, buf[:room])
+		if wb do break
+		if err || n == 0 {
 			cl.dead = true
 			return
 		}
@@ -301,7 +247,7 @@ Daemon :: struct {
 	plug:               Maybe(^Plug),
 	host_buf:           [256]u8,
 	host:               string,
-	lock_fd:            posix.FD,
+	lock_fd:            FD,
 	last_info_ns:       u64,
 	ticks:              u64,
 	sample_ns_total:    u64,
@@ -323,17 +269,15 @@ Daemon_Error :: enum {
 
 daemon_init :: proc(d: ^Daemon, cfg: ^Config) -> Daemon_Error {
 	d.cfg = cfg
-	d.lock_fd = -1
+	d.lock_fd = INVALID_FD
 	d.info = buf_make()
 	d.host = hostname(d.host_buf[:])
 	procs_init(&d.procs)
 	if mkdirp(cfg.data_dir) != .None do return .Io
-	fd, err := open_flags(tprintf("%s/lock", cfg.data_dir), {.RDWR, .CREAT}, {.IRUSR, .IWUSR})
+	fd, err := open_lock(tprintf("%s/lock", cfg.data_dir))
+	if err == .Exists do return .Already_Running
 	if err != .None do return .Io
 	d.lock_fd = fd
-	LOCK_EX :: 2
-	LOCK_NB :: 4
-	if c_flock(c.int(fd), LOCK_EX | LOCK_NB) != 0 do return .Already_Running
 	db, derr := db_init(cfg.data_dir, cfg.tiers, &d.reg)
 	if derr != .None do return .Io
 	d.db = db
@@ -370,7 +314,7 @@ daemon_destroy :: proc(d: ^Daemon) {
 	buf_destroy(&d.info)
 	delete(d.pending_listen)
 	procs_destroy(&d.procs)
-	if d.lock_fd >= 0 do posix.close(d.lock_fd)
+	if fd_valid(d.lock_fd) do fd_close(d.lock_fd)
 }
 
 @(private = "file")
@@ -408,7 +352,7 @@ daemon_run :: proc(d: ^Daemon) -> Daemon_Error {
 	d.last_info_ns = mono_ns()
 	iv := i64(d.cfg.interval) * 1_000_000_000
 	next_ns := div_floor(now_ns(), iv) * iv + iv
-	pfds: [dynamic]posix.pollfd
+	pfds: [dynamic]Poll_Fd
 	defer delete(pfds)
 	for !stopping() {
 		free_all(context.temp_allocator)
@@ -422,15 +366,15 @@ daemon_run :: proc(d: ^Daemon) -> Daemon_Error {
 			continue
 		}
 		clear(&pfds)
-		for fd in d.server.listeners do append(&pfds, posix.pollfd{fd = fd, events = {.IN}})
+		for fd in d.server.listeners do append(&pfds, pollfd_make(fd, true, false))
 		for cl in d.server.clients {
 			// over the output cap: only write until the client catches up
-			ev: posix.Poll_Event = client_pending(cl) > MAX_OUT ? {} : {.IN}
-			if client_pending(cl) > 0 do ev += {.OUT}
-			append(&pfds, posix.pollfd{fd = cl.fd, events = ev})
+			in_ev := client_pending(cl) <= MAX_OUT
+			out_ev := client_pending(cl) > 0
+			append(&pfds, pollfd_make(cl.fd, in_ev, out_ev))
 		}
 		ms := c.int(min(wait_ns / 1_000_000 + 1, 1000))
-		n := posix.poll(raw_data(pfds), posix.nfds_t(len(pfds)), ms)
+		n := sock_poll(pfds[:], ms)
 		server_sweep_idle(&d.server, mono_ns())
 		if n <= 0 {
 			server_reap(&d.server)
@@ -440,18 +384,18 @@ daemon_run :: proc(d: ^Daemon) -> Daemon_Error {
 		// clients first: accepting may evict one and reorder the list
 		for p, i in pfds[nl:] {
 			cl := d.server.clients[i]
-			if p.revents & {.IN, .HUP, .ERR} != {} do read_client(d, cl)
-			if .OUT in p.revents {
+			if pollfd_has_in(p) || pollfd_has_err(p) do read_client(d, cl)
+			if pollfd_has_out(p) {
 				flush_client(cl)
 				// requests held back by the output cap
 				answer(d, cl)
 			}
 			// the peer is gone while output is held back: nothing to read
-			if p.revents & {.HUP, .ERR} != {} && client_pending(cl) > MAX_OUT do cl.dead = true
+			if pollfd_has_err(p) && client_pending(cl) > MAX_OUT do cl.dead = true
 		}
 		server_reap(&d.server)
 		for p, i in pfds[:nl] {
-			if .IN in p.revents do server_accept(&d.server, p.fd, d.server.tcp_listeners[i])
+			if pollfd_has_in(p) do server_accept(&d.server, p.fd, d.server.tcp_listeners[i])
 		}
 	}
 	db_sync(&d.db)

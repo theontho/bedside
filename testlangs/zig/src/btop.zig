@@ -2356,7 +2356,7 @@ test "before data arrives every view says loading, never empty results" {
         app.show_jobs = jobs;
         app.connecting = conning;
         // waiting for the first frame on an open connection (fd unused)
-        app.conn = if (conning) null else .{ .fd = -1, .gpa = gpa };
+        app.conn = if (conning) null else .{ .fd = sys.invalid_sock, .gpa = gpa };
         defer app.conn = null;
         app.jobs.have = false;
         app.connect_ns = sys.monoNs();
@@ -2371,7 +2371,7 @@ test "before data arrives every view says loading, never empty results" {
         try testing.expect(!has(&app.scr, "n/a"));
     };
     // after 10 s without data it says so
-    app.conn = .{ .fd = -1, .gpa = gpa };
+    app.conn = .{ .fd = sys.invalid_sock, .gpa = gpa };
     defer app.conn = null;
     app.connecting = false;
     app.show_jobs = false;
@@ -2402,7 +2402,7 @@ test "host switch A -> B -> A: never A's data under B, cached A marked with age"
     app.loaded = 0;
     // A's distinctive state: a job and the host name in info
     app.jobs.onJobs("{\"live\":[{\"label\":\"train-on-A\",\"lease\":\"L1\"}],\"done\":[]}");
-    app.conn = .{ .fd = -1, .gpa = gpa }; // connected, frames pending
+    app.conn = .{ .fd = sys.invalid_sock, .gpa = gpa }; // connected, frames pending
     defer app.conn = null;
     for ([_]tui.Style_{ .btop, .classic }) |sty| for ([_]bool{ false, true }) |jobs| {
         app.style = sty;

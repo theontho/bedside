@@ -174,25 +174,23 @@ pub fn parseConf(o: *Opts, text: []const u8) ?[]const u8 {
 fn readSmall(buf: []u8, path: []const u8) ?[]const u8 {
     var pb: [1024]u8 = undefined;
     const pz = sys.z(&pb, path) catch return null;
-    const fd = std.c.open(pz, .{ .ACCMODE = .RDONLY });
-    if (fd < 0) return null;
-    defer _ = std.c.close(fd);
+    const fd = sys.openRead(pz) catch return null;
+    defer sys.close(fd);
     var n: usize = 0;
     while (n < buf.len) {
-        const r = std.c.read(fd, buf[n..].ptr, buf.len - n);
-        if (r <= 0) break;
-        n += @intCast(r);
+        const r = sys.read(fd, buf[n..]) catch break;
+        if (r == 0) break;
+        n += r;
     }
     return buf[0..n];
 }
 
 fn configDir(buf: []u8) ?[]const u8 {
-    if (std.c.getenv("XDG_CONFIG_HOME")) |x| {
-        const s = std.mem.span(x);
+    if (sys.getenv("XDG_CONFIG_HOME")) |s| {
         if (s.len > 0) return std.fmt.bufPrint(buf, "{s}/btop", .{s}) catch null;
     }
-    const home = std.c.getenv("HOME") orelse return null;
-    return std.fmt.bufPrint(buf, "{s}/.config/btop", .{std.mem.span(home)}) catch null;
+    const home = sys.getenv("HOME") orelse sys.getenv("USERPROFILE") orelse return null;
+    return std.fmt.bufPrint(buf, "{s}/.config/btop", .{home}) catch null;
 }
 
 /// Load options from btop.conf and the theme it names; `override` (vitals

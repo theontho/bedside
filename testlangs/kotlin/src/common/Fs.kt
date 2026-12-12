@@ -413,9 +413,22 @@ object Fs {
         return out
     }
 
+    private fun listWin(): List<Mnt> {
+        val out = ArrayList<Mnt>()
+        for (d in WinApi.fixedDrives()) {
+            if (out.size == MAX_MOUNTS) break
+            val low = d.letter.lowercaseChar()
+            val key = "$low:"
+            val mount = "${d.letter.uppercaseChar()}:\\"
+            out.add(Mnt(key, mount, null, d.total, d.avail, usatSub(d.total, d.free)))
+        }
+        return out
+    }
+
     private fun list(): List<Mnt> = when {
         Os.isLinux -> listLinux()
         Os.isMacos -> listMac()
+        Os.isWindows -> listWin()
         else -> emptyList()
     }
 }

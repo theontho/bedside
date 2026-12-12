@@ -16,7 +16,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 
 	"vitals/internal/codec"
 	"vitals/internal/config"
@@ -373,7 +372,7 @@ func Import(cfg *config.Config, srcDir string) error {
 		return err
 	}
 	defer lf.Close()
-	if syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+	if sys.LockFile(lf) != nil {
 		sys.Eprintf("vitals: the daemon is using %s; stop it first (or import into another --data directory)\n", cfg.DataDir)
 		return ErrBadArgs
 	}

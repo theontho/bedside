@@ -1,9 +1,11 @@
 ## vitals-nim: compact system stats daemon and TUI (Nim port of vitals).
 
-import std/[os, posix, strutils]
+import std/[os, strutils]
 import sys, config, daemon, status, report, dev
 import jobs
 import tui, importht
+when not isWindows:
+  import std/posix
 
 const usage = """vitals: compact system stats daemon and TUI
 
@@ -79,7 +81,8 @@ proc parseU64(s: string, dflt: uint64): uint64 =
 
 proc main(): int =
   # the RAPL helper and sockets: a closed pipe must not kill any command
-  signal(SIGPIPE, SIG_IGN)
+  when not isWindows:
+    signal(SIGPIPE, SIG_IGN)
   let argv = commandLineParams()
   let args = Args(list: argv)
   if args.flag("-h") or args.flag("--help"):
@@ -136,7 +139,7 @@ proc main(): int =
       elif args.opt("--dump-ansi", spec):
         o.dumpSpec = spec
         o.dumpAnsi = true
-      if o.dumpSpec.len == 0 and (isatty(0) == 0 or isatty(1) == 0):
+      if o.dumpSpec.len == 0 and (not isTty(0) or not isTty(1)):
         eprint("vitals: the TUI needs a terminal (use --dump WxH for text output)\n")
         return 2
       if (args.opt("--dump", v) or args.opt("--dump-ansi", v)):

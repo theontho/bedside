@@ -13,6 +13,14 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <direct.h>
+#include <io.h>
+#else
+#include <sys/file.h>
+#endif
 
 /* ------------------------------------------------------------ memory */
 
@@ -269,8 +277,21 @@ int64_t f2i(double x) {
 
 /* ------------------------------------------------------------ files */
 
+#ifdef _WIN32
+void *vitals_memmem(const void *hay, size_t hlen, const void *needle, size_t nlen) {
+    if (nlen == 0) return (void *)hay;
+    if (hlen < nlen) return NULL;
+    const uint8_t *h = (const uint8_t *)hay, *nd = (const uint8_t *)needle;
+    size_t lim = hlen - nlen + 1;
+    for (size_t i = 0; i < lim; i++) {
+        if (h[i] == nd[0] && (nlen == 1 || memcmp(h + i + 1, nd + 1, nlen - 1) == 0)) return (void *)(h + i);
+    }
+    return NULL;
+}
+#endif
+
 int read_file(const char *path, size_t max, buf_t *out) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_BIN);
     if (fd < 0) return -errno;
     out->len = 0;
     for (;;) {
@@ -294,11 +315,15 @@ int read_file(const char *path, size_t max, buf_t *out) {
 }
 
 char *read_small(const char *path, char *buf, size_t cap) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_BIN);
     if (fd < 0) return NULL;
     size_t n = 0;
     while (n + 1 < cap) {
+#ifdef _WIN32
+        ssize_t r = read(fd, buf + n, (unsigned)(cap - 1 - n));
+#else
         ssize_t r = pread(fd, buf + n, cap - 1 - n, (off_t)n);
+#endif
         if (r < 0) {
             if (errno == EINTR) continue;
             close(fd);
@@ -318,7 +343,12 @@ char *read_small(const char *path, char *buf, size_t cap) {
 int write_all(int fd, const void *p, size_t n) {
     const uint8_t *b = p;
     while (n > 0) {
+#ifdef _WIN32
+        unsigned chunk = n > 0x40000000u ? 0x40000000u : (unsigned)n;
+        ssize_t r = write(fd, b, chunk);
+#else
         ssize_t r = write(fd, b, n);
+#endif
         if (r < 0) {
             if (errno == EINTR) continue;
             return -errno;
@@ -330,29 +360,65 @@ int write_all(int fd, const void *p, size_t n) {
 }
 
 int fsync_full(int fd) {
-#ifdef __APPLE__
+#ifdef _WIN32
+    return _commit(fd);
+#elif defined(__APPLE__)
     if (fcntl(fd, F_FULLFSYNC) == 0) return 0;
-#endif
     return fsync(fd);
+#else
+    return fsync(fd);
+#endif
 }
 
 void fsync_dir(const char *dir) {
+#ifdef _WIN32
+    (void)dir;
+#else
     int fd = open(dir, O_RDONLY | O_CLOEXEC | O_DIRECTORY);
     if (fd < 0) return;
     fsync_full(fd);
     close(fd);
+#endif
+}
+
+int rename_atomic(const char *src, const char *dst) {
+#ifdef _WIN32
+    wchar_t ws[1024], wd[1024];
+    int ls = MultiByteToWideChar(CP_UTF8, 0, src, -1, ws, (int)ARRAY_LEN(ws));
+    int ld = MultiByteToWideChar(CP_UTF8, 0, dst, -1, wd, (int)ARRAY_LEN(wd));
+    if (ls <= 0 || ld <= 0) return -ENAMETOOLONG;
+    if (MoveFileExW(ws, wd, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return 0;
+    DWORD e = GetLastError();
+    if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return -ENOENT;
+    if (e == ERROR_ACCESS_DENIED || e == ERROR_SHARING_VIOLATION) return -EACCES;
+    return -EIO;
+#else
+    return rename(src, dst) == 0 ? 0 : -errno;
+#endif
+}
+
+int lock_file_nb(int fd) {
+#ifdef _WIN32
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof ov);
+    return LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov) ? 0 : -1;
+#else
+    return flock(fd, LOCK_EX | LOCK_NB) == 0 ? 0 : -1;
+#endif
 }
 
 int write_atomic(const char *dir, const char *name, const void *p, size_t n) {
     char tmp[1024], fin[1024];
     if ((size_t)snprintf(tmp, sizeof tmp, "%s/.tmp-%s", dir, name) >= sizeof tmp) return -ENAMETOOLONG;
     if ((size_t)snprintf(fin, sizeof fin, "%s/%s", dir, name) >= sizeof fin) return -ENAMETOOLONG;
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_BIN, 0600);
     if (fd < 0) return -errno;
     int rc = write_all(fd, p, n);
     if (rc == 0 && fsync_full(fd) != 0) rc = -errno;
     close(fd);
-    if (rc == 0 && rename(tmp, fin) != 0) rc = -errno;
+    if (rc == 0) rc = rename_atomic(tmp, fin);
     if (rc != 0) {
         unlink(tmp);
         return rc;
@@ -366,13 +432,37 @@ int mkdirp(const char *path) {
     size_t n = strlen(path);
     if (n >= sizeof buf) return -ENAMETOOLONG;
     for (size_t i = 1; i <= n; i++) {
+#ifdef _WIN32
+        if (i == n || path[i] == '/' || path[i] == '\\') {
+            if (i == 2 && path[1] == ':') continue;
+            if (i == 1 && (path[0] == '/' || path[0] == '\\')) continue;
+            memcpy(buf, path, i);
+            buf[i] = 0;
+            if (_mkdir(buf) != 0 && errno != EEXIST) return -errno;
+        }
+#else
         if (i == n || path[i] == '/') {
             memcpy(buf, path, i);
             buf[i] = 0;
             if (mkdir(buf, 0700) != 0 && errno != EEXIST) return -errno;
         }
+#endif
     }
     return 0;
+}
+
+const char *tmp_dir(void) {
+#ifdef _WIN32
+    const char *v = getenv("TEMP");
+    if (v && *v) return v;
+    v = getenv("TMP");
+    if (v && *v) return v;
+    v = getenv("TMPDIR");
+    if (v && *v) return v;
+    return ".";
+#else
+    return getenv_or("TMPDIR", "/tmp");
+#endif
 }
 
 bool path_exists(const char *path) { return access(path, F_OK) == 0; }
@@ -414,6 +504,35 @@ int list_dir(const char *path, strv_t *out) {
 
 /* ------------------------------------------------------------ time */
 
+#ifdef _WIN32
+int64_t now_ns(void) {
+    FILETIME ft;
+    GetSystemTimePreciseAsFileTime(&ft);
+    uint64_t t = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    const uint64_t epoch_100ns = 116444736000000000ULL;
+    return t >= epoch_100ns ? (int64_t)((t - epoch_100ns) * 100ULL) : 0;
+}
+
+int64_t now_s(void) { return now_ns() / 1000000000LL; }
+
+uint64_t mono_ns(void) {
+    static LARGE_INTEGER freq;
+    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER cnt;
+    QueryPerformanceCounter(&cnt);
+    uint64_t q = (uint64_t)cnt.QuadPart;
+    uint64_t f = (uint64_t)freq.QuadPart;
+    return (q / f) * 1000000000ULL + ((q % f) * 1000000000ULL) / f;
+}
+
+void sleep_ms(uint64_t ms) {
+    while (ms > 0) {
+        DWORD d = ms > 0x7fffffffULL ? 0x7fffffffU : (DWORD)ms;
+        Sleep(d);
+        ms -= d;
+    }
+}
+#else
 int64_t now_s(void) {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
@@ -437,6 +556,7 @@ void sleep_ms(uint64_t ms) {
     while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
     }
 }
+#endif
 
 int64_t parse_duration(const char *s) {
     size_t i = 0;
@@ -499,9 +619,37 @@ bool parse_time(const char *s, int64_t now, int64_t *out) {
 void local_tm(int64_t t, struct tm *tm) {
     /* years 0..9999 only: times can come from another host or from disk */
     const int64_t lo = INT64_C(-62167219200) + 86400, hi = INT64_C(253402300799) - 86400;
-    time_t tt = (time_t)(t < lo ? lo : t > hi ? hi : t);
+    int64_t ct = t < lo ? lo : t > hi ? hi : t;
     memset(tm, 0, sizeof *tm);
+#ifdef _WIN32
+    /* UCRT localtime_s accepts 1970-01-01 .. 3000-12-31; fall back to UTC
+     * civil calendar arithmetic outside that window. */
+    if (ct >= 86400 && ct <= INT64_C(32535215999) - 86400) {
+        time_t tt = (time_t)ct;
+        if (localtime_s(tm, &tt) == 0) return;
+    }
+    int64_t days = div_floor(ct, 86400);
+    int64_t rem = ct - days * 86400;
+    int64_t z = days + 719468;
+    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    int64_t doe = z - era * 146097;
+    int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int64_t y = yoe + era * 400;
+    int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    int64_t mp = (5 * doy + 2) / 153;
+    int64_t d = doy - (153 * mp + 2) / 5 + 1;
+    int64_t m = mp + (mp < 10 ? 3 : -9);
+    y += (m <= 2);
+    tm->tm_year = (int)(y - 1900);
+    tm->tm_mon = (int)(m - 1);
+    tm->tm_mday = (int)d;
+    tm->tm_hour = (int)(rem / 3600);
+    tm->tm_min = (int)((rem % 3600) / 60);
+    tm->tm_sec = (int)(rem % 60);
+#else
+    time_t tt = (time_t)ct;
     localtime_r(&tt, tm);
+#endif
 }
 
 void fmt_local(char *buf, size_t cap, int64_t t) {
@@ -511,8 +659,14 @@ void fmt_local(char *buf, size_t cap, int64_t t) {
 }
 
 const char *hostname_short(char *buf, size_t cap) {
+#ifdef _WIN32
+    DWORD sz = (DWORD)cap;
+    if (!GetComputerNameA(buf, &sz)) return "localhost";
+    buf[cap - 1] = 0;
+#else
     if (gethostname(buf, cap) != 0) return "localhost";
     buf[cap - 1] = 0;
+#endif
     char *dot = strchr(buf, '.');
     if (dot) *dot = 0;
     return buf;
@@ -523,7 +677,16 @@ const char *getenv_or(const char *name, const char *dflt) {
     return v ? v : dflt;
 }
 
-char *home_path(const char *rel) { return xasprintf("%s/%s", getenv_or("HOME", "/tmp"), rel); }
+char *home_path(const char *rel) {
+#ifdef _WIN32
+    const char *h = getenv("USERPROFILE");
+    if (!h || !*h) h = getenv("HOME");
+    if (!h || !*h) h = tmp_dir();
+    return xasprintf("%s/%s", h, rel);
+#else
+    return xasprintf("%s/%s", getenv_or("HOME", "/tmp"), rel);
+#endif
+}
 
 /* ------------------------------------------------------------ formatting */
 

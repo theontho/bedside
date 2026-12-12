@@ -66,10 +66,13 @@ final class ProtoTest {
             try {
                 byte[] frame = Sys.bytes("\u0001\u0000\u0000\u0000i");
                 boolean failed = false;
-                try {
-                    cn.send(frame, 0, frame.length);
-                } catch (VErr e) {
-                    failed = true;
+                for (int tries = 0; tries < (Sys.IS_WINDOWS ? 20 : 1) && !failed; tries++) {
+                    try {
+                        cn.send(frame, 0, frame.length);
+                        if (Sys.IS_WINDOWS) Sys.sleepMs(10);
+                    } catch (VErr e) {
+                        failed = true;
+                    }
                 }
                 check(failed, "send to a closed peer must fail");
                 check(cn.broken, "connection marked broken");

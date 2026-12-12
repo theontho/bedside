@@ -612,14 +612,36 @@ public final class Parse {
 
     private static final ThreadLocal<Scratch> SCRATCH = ThreadLocal.withInitial(Scratch::new);
 
+    private static final java.util.concurrent.ConcurrentHashMap<Integer, java.nio.channels.FileChannel> WIN_FDS =
+            Sys.IS_WINDOWS ? new java.util.concurrent.ConcurrentHashMap<>() : null;
+    private static final java.util.concurrent.atomic.AtomicInteger WIN_FD_SEQ =
+            Sys.IS_WINDOWS ? new java.util.concurrent.atomic.AtomicInteger(1000) : null;
+
     /** open(path, O_RDONLY | O_CLOEXEC): fd or -1. */
     public static int openRead(String path) {
         if (path.indexOf('\0') >= 0) return -1;
+        if (Sys.IS_WINDOWS) {
+            try {
+                java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(
+                        java.nio.file.Path.of(path), java.nio.file.StandardOpenOption.READ);
+                int fd = WIN_FD_SEQ.getAndIncrement();
+                WIN_FDS.put(fd, ch);
+                return fd;
+            } catch (java.io.IOException | java.nio.file.InvalidPathException e) {
+                return -1;
+            }
+        }
         return Native.open(path, Native.O_RDONLY, 0);
     }
 
     public static void close(int fd) {
-        if (fd >= 0) Native.close(fd);
+        if (fd < 0) return;
+        if (Sys.IS_WINDOWS) {
+            java.nio.channels.FileChannel ch = WIN_FDS.remove(fd);
+            if (ch != null) try { ch.close(); } catch (java.io.IOException e) { /* ignore */ }
+            return;
+        }
+        Native.close(fd);
     }
 
     private static long pread(int fd, MemorySegment buf, long len, long off) {
@@ -644,6 +666,22 @@ public final class Parse {
     public static int preadAllInto(int fd, int cap) {
         if (fd < 0) return -1;
         Scratch s = SCRATCH.get();
+        if (Sys.IS_WINDOWS) {
+            java.nio.channels.FileChannel ch = WIN_FDS.get(fd);
+            if (ch == null) return -1;
+            s.ensure(cap);
+            int n = 0;
+            try {
+                while (n < cap) {
+                    int r = ch.read(java.nio.ByteBuffer.wrap(s.arr, n, cap - n), n);
+                    if (r <= 0) break;
+                    n += r;
+                }
+                return n;
+            } catch (java.io.IOException e) {
+                return -1;
+            }
+        }
         MemorySegment seg = s.ensure(cap);
         long n = 0;
         while (n < cap) {
@@ -663,6 +701,18 @@ public final class Parse {
     public static String preadOnce(int fd, int cap) {
         if (fd < 0) return null;
         Scratch s = SCRATCH.get();
+        if (Sys.IS_WINDOWS) {
+            java.nio.channels.FileChannel ch = WIN_FDS.get(fd);
+            if (ch == null) return null;
+            s.ensure(cap);
+            try {
+                int r = ch.read(java.nio.ByteBuffer.wrap(s.arr, 0, cap), 0);
+                if (r < 0) return "";
+                return Sys.str(s.arr, 0, r);
+            } catch (java.io.IOException e) {
+                return null;
+            }
+        }
         MemorySegment seg = s.ensure(cap);
         long r = pread(fd, seg, cap, 0);
         if (r < 0) return null;
@@ -715,6 +765,7 @@ public final class Parse {
 
     /** access(2) == 0. */
     public static boolean access(String path, int mode) {
+        if (Sys.IS_WINDOWS) return Sys.exists(path);
         MemorySegment p = SCRATCH.get().cpath(path);
         if (p == null) return false;
         try {

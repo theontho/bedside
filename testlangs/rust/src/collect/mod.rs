@@ -32,8 +32,13 @@ pub mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::Mac as Collector;
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-compile_error!("vitals supports Linux and macOS");
+#[cfg(windows)]
+pub mod windows;
+#[cfg(windows)]
+pub use windows::Win as Collector;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+compile_error!("vitals supports Linux, macOS and Windows");
 
 pub const MAX_GPUS: usize = 8;
 
@@ -45,6 +50,78 @@ pub struct Shared {
     pub busy_us: f64,
     pub pkg_w: Option<f64>,
     pub gpu_w: [Option<f64>; MAX_GPUS],
+}
+
+/// Per-phase cost of `sample` for bench-sample: ns summed per phase since
+/// `set(true)`, from `clock` (wall or thread CPU time).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct Prof<const N: usize> {
+    names: [&'static str; N],
+    clock: fn() -> u64,
+    on: bool,
+    ns: [u64; N],
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl<const N: usize> Prof<N> {
+    pub fn new(names: [&'static str; N], clock: fn() -> u64) -> Self {
+        Prof { names, clock, on: false, ns: [0; N] }
+    }
+
+    pub fn set(&mut self, on: bool) {
+        self.on = on;
+        self.ns = [0; N];
+    }
+
+    pub fn start(&self) -> u64 {
+        if self.on { (self.clock)() } else { 0 }
+    }
+
+    pub fn mark(&mut self, slot: usize, t: &mut u64) {
+        if self.on {
+            let now = (self.clock)();
+            self.ns[slot] += now - *t;
+            *t = now;
+        }
+    }
+
+    pub fn list(&self) -> Vec<(&'static str, u64)> {
+        self.names.iter().copied().zip(self.ns).collect()
+    }
+}
+
+/// The ids of an interface's n.NAME.rx / tx / rxtot / txtot series.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn net_ids(reg: &mut crate::series::Registry, name: &str) -> [u32; 4] {
+    ["rx", "tx", "rxtot", "txtot"].map(|k| reg.add(&format!("n.{name}.{k}"), 1))
+}
+
+/// The ids of a disk's d.NAME.r / w / u series.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn disk_ids(reg: &mut crate::series::Registry, name: &str) -> [u32; 3] {
+    ["r", "w", "u"].map(|k| reg.add(&format!("d.{name}.{k}"), 1))
+}
+
+/// A byte count over `dt` seconds as KiB/s, to two significant digits.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn kib_per_s(bytes: u64, dt: f64) -> f64 {
+    parse::sig(bytes as f64 / 1024.0 / dt, 2)
+}
+
+/// An interface's byte counters into its `net_ids` series.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn set_net(s: &mut crate::series::Sample, ids: &[u32; 4], prev: &mut Option<[u64; 2]>, rx: u64, tx: u64, dt: f64) {
+    if let Some(p) = *prev
+        && dt > 0.0
+        && rx >= p[0]
+        && tx >= p[1]
+    {
+        s.set_f(ids[0], 1, kib_per_s(rx - p[0], dt));
+        s.set_f(ids[1], 1, kib_per_s(tx - p[1], dt));
+    }
+    *prev = Some([rx, tx]);
+    s.set(ids[2], (rx >> 20) as i64);
+    s.set(ids[3], (tx >> 20) as i64);
 }
 
 /// A sample value in real units, or None.

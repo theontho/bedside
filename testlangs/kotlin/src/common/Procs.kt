@@ -639,7 +639,9 @@ object Procs {
             list.clear()
             next.clear()
             unreadable = 0
-            if (Os.isLinux) scanLinux(dt, cpuW) else if (Os.isMacos) scanMac(dt)
+            if (Os.isLinux) scanLinux(dt, cpuW)
+            else if (Os.isMacos) scanMac(dt)
+            else if (Os.isWindows) scanWindows(dt)
             closeFds(prev) // processes that are gone
             val t = prev; prev = next; next = t
             windowS = dt
@@ -812,6 +814,28 @@ object Procs {
             }
         }
 
+        private fun scanWindows(dt: Double) {
+            val procs = WinApi.scanProcs() ?: return
+            for (wp in procs) {
+                if (wp.pid <= 0) continue
+                val p = Proc(wp.pid)
+                p.setName(wp.name)
+                p.mem = wp.workingSet
+                val cpuNs = wp.cpuTicks100ns * 100L
+                val np = Prev(0L, cpuNs)
+                np.rd = wp.readBytes
+                np.wr = wp.writeBytes
+                val old = prev[wp.pid]
+                if (old != null && dt > 0) {
+                    p.cpu = (usatSub(cpuNs, old.cpu).toULong().toDouble() / 1e9 / dt * 100).toFloat()
+                    p.rd = usatSub(wp.readBytes, old.rd ?: 0).toULong().toDouble() / dt
+                    p.wr = usatSub(wp.writeBytes, old.wr ?: 0).toULong().toDouble() / dt
+                }
+                next[wp.pid] = np
+                list.add(p)
+            }
+        }
+
         /** Per-process network bytes from one run of nettop (macOS). */
         private fun sampleNet(nowNs: Long) {
             if (!Os.isMacos || !netOk) return
@@ -873,6 +897,8 @@ object Procs {
                         val len = MacApi.sysctlInto(intArrayOf(1, 49, p.pid), ab, ab.size)
                         if (len >= 0) args = procArgs2(ab, len.toInt(), 512)
                     }
+                } else if (Os.isWindows) {
+                    user = Os.userName(0) ?: "SYSTEM"
                 }
                 writeRow(out, p, user, args)
             }
