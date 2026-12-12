@@ -688,7 +688,8 @@ millisecond.
 
 **History is per second.** The store's raw tier has one slot a second
 (or one per `interval` above a second), so a daemon that samples faster
-stores the first sample of each second; history queries (`c`, `k`) keep
+stores the first sample of each second (and readings that only a later
+one of that second has); history queries (`c`, `k`) keep
 their whole-second times and steps, and the sub-second samples are live
 only ([FORMAT.md](FORMAT.md)).
 

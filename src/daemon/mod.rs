@@ -135,6 +135,10 @@ pub struct Daemon<'a> {
     /// the last sample time appended to the store (one sample a second
     /// goes there when the interval is under a second)
     stored_t: i64,
+    /// which series of second `stored_t` the store has a value for, and
+    /// scratch for the ones a later sample of that second adds
+    stored_have: Vec<bool>,
+    store_extra: Vec<i64>,
     jobs: Option<JobsTracker>,
     agents: Option<AgentsTracker>,
     /// alert rules (None: none configured, or not built in)
@@ -221,6 +225,8 @@ impl<'a> Daemon<'a> {
             sample: Sample::new(),
             sample_ms: 0,
             stored_t: i64::MIN,
+            stored_have: Vec::new(),
+            store_extra: Vec::new(),
             jobs,
             agents,
             alerts,
@@ -562,12 +568,7 @@ impl<'a> Daemon<'a> {
         if self.sample.vals.len() < self.reg.count() {
             self.sample.vals.resize(self.reg.count(), MISSING);
         }
-        // under a second the store keeps the first sample of each second:
-        // its raw tier has one slot a second (docs/FORMAT.md)
-        if self.cfg.subsec_ms == 0 || t != self.stored_t {
-            self.db.append(&mut self.reg, t, &self.sample.vals)?;
-            self.stored_t = t;
-        }
+        self.store_sample(t)?;
         self.sample_ns_total += sys::mono_ns() - t0;
         self.ticks += 1;
         if !self.pending_listen.is_empty() && sys::mono_ns() - self.last_listen_try_ns >= LISTEN_RETRY_NS {
@@ -620,6 +621,41 @@ impl<'a> Daemon<'a> {
         self.live_buf = live;
         self.live_ms_buf = live_ms;
         self.clients.retain(|c| !c.dead);
+        Ok(())
+    }
+
+    /// Append the sample to the store. Under a second the raw tier has one
+    /// slot a second (docs/FORMAT.md): the first sample of each second goes
+    /// there, and a later one of the same second adds only the series the
+    /// slot has no value for yet (readings a collector takes now and then,
+    /// such as the process count, may come on any tick of the second; a
+    /// WAL record skips the series it leaves missing).
+    fn store_sample(&mut self, t: i64) -> io::Result<()> {
+        if self.cfg.subsec_ms == 0 || t != self.stored_t {
+            self.db.append(&mut self.reg, t, &self.sample.vals)?;
+            if self.cfg.subsec_ms > 0 {
+                self.stored_t = t;
+                self.stored_have.clear();
+                self.stored_have.extend(self.sample.vals.iter().map(|&v| v != MISSING));
+            }
+            return Ok(());
+        }
+        let mut extra = std::mem::take(&mut self.store_extra);
+        extra.clear();
+        let mut any = false;
+        for (i, &v) in self.sample.vals.iter().enumerate() {
+            let new = v != MISSING && !self.stored_have.get(i).copied().unwrap_or(false);
+            extra.push(if new { v } else { MISSING });
+            any |= new;
+        }
+        if any {
+            self.db.append(&mut self.reg, t, &extra)?;
+            self.stored_have.resize(extra.len(), false);
+            for (h, &v) in self.stored_have.iter_mut().zip(&extra) {
+                *h |= v != MISSING;
+            }
+        }
+        self.store_extra = extra;
         Ok(())
     }
 
@@ -1114,6 +1150,42 @@ interval=0.25
             assert_eq!(&o[..], &n[..n.len() - 2]);
             assert_eq!(proto::decode_live_time(o, &mut v).unwrap().millis, None);
         }
+    }
+
+    /// Under a second, a reading a collector takes now and then (Linux's
+    /// process count, every 30 s) may come on a later sample of the
+    /// second than the first: the store takes it into that second's slot,
+    /// without overwriting what the first sample stored.
+    #[cfg(feature = "storage")]
+    #[test]
+    fn subsecond_store_keeps_sparse_readings() {
+        let (_root, mut cfg) = test_cfg("dsubsparse");
+        cfg.subsec_ms = 250;
+        let mut d = test_daemon(&cfg);
+        let (a, b) = (d.reg.add("x.a", 1), d.reg.add("x.b", 1));
+        // both seconds in one hour: one WAL
+        let t = sys::now();
+        let t = if (t + 1).rem_euclid(3600) == 0 { t - 2 } else { t };
+        let put = |d: &mut Daemon, t: i64, va: i64, vb: i64| {
+            d.sample.reset(d.reg.count(), t);
+            d.sample.set(a, va);
+            d.sample.set(b, vb);
+            d.store_sample(t).unwrap();
+        };
+        put(&mut d, t, 1, MISSING);
+        put(&mut d, t, 2, 7);
+        put(&mut d, t, 4, 8);
+        put(&mut d, t + 1, 3, MISSING);
+        let res = d.db.query(&d.reg, &["x.a", "x.b"], t, t + 2, 1);
+        let avg = |s: usize, i: usize| res.series[s].aggs[i].avg();
+        assert_eq!((avg(0, 0), avg(0, 1)), (Some(1.0), Some(3.0)), "the first sample of each second");
+        assert_eq!((avg(1, 0), avg(1, 1)), (Some(7.0), None), "the sparse reading of a later sample");
+        // the same after the WAL is read back
+        d.db.sync();
+        let (mut db, reg) = crate::db::Db::read_wal(&cfg.data_dir, cfg.tiers).expect("the WAL of the open hour");
+        let res = db.query(&reg, &["x.a", "x.b"], t, t + 2, 1);
+        let avg = |s: usize, i: usize| res.series[s].aggs[i].avg();
+        assert_eq!((avg(0, 0), avg(0, 1), avg(1, 0), avg(1, 1)), (Some(1.0), Some(3.0), Some(7.0), None));
     }
 
     /// With whole-second intervals nothing changes: `interval=1` and

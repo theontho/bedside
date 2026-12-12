@@ -48,7 +48,10 @@ fixed, epoch-aligned **chunks** (`chunk_start = t - t mod chunk_secs`):
 | `15m` | 900 s                | 604800 s (7 days) | 10 years    | 4: n, min, avg, max  |
 
 A daemon whose `interval` is under a second (0.1 to 0.5 s) still stores
-one sample a second: the first of each second, its slot's time. Times stay
+one sample a second: the first of each second, at its slot's time, with
+the readings a later sample of that second has and the first lacks (a
+collector takes some only now and then, such as the process count every
+30 s). Times stay
 whole seconds everywhere in the store, so the files, the WAL and history
 queries are the same at any interval. The faster samples go to live
 clients only, with their milliseconds (docs/PROTOCOL.md, "Live sample

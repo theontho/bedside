@@ -81,8 +81,12 @@ pub fn frames(data: &[u8]) {
             resp::DIRECTORY => dir = proto::decode_directory(p).ok(),
             resp::LIVE => {
                 let t = proto::decode_live_time(p, &mut vals);
-                // the seconds alone read the same, milliseconds or not
-                assert_eq!(proto::decode_live(p, &mut Vec::new()).ok(), t.ok().map(|t| t.secs));
+                // the seconds alone read the same where the milliseconds
+                // do (decode_live does not look at them)
+                let secs = proto::decode_live(p, &mut Vec::new());
+                if let Ok(t) = &t {
+                    assert_eq!(secs.ok(), Some(t.secs));
+                }
                 if let Ok(t) = t {
                     assert!(t.millis.is_none_or(|ms| ms < 1000));
                     let _ = (t.unix_ms(), t.system_time());

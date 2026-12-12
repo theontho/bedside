@@ -733,7 +733,22 @@ impl LiveTime {
 /// ones after it are missing. Bytes after the values (the milliseconds of
 /// [`SUBSCRIBE_MS`]) are not read: [`decode_live_time`] reads them.
 pub fn decode_live(payload: &[u8], values: &mut Vec<i32>) -> Result<i64, Corrupt> {
-    decode_live_time(payload, values).map(|t| t.secs)
+    let mut r = Reader::new(payload);
+    live_values(&mut r, values)
+}
+
+/// The time and values of an `L` payload; `r` is left after the values.
+fn live_values(r: &mut Reader<'_>, values: &mut Vec<i32>) -> Result<i64, Corrupt> {
+    let secs = r.i64le()?;
+    let n = r.u16le()? as usize;
+    if n * 4 > r.rest() {
+        return Err(Corrupt);
+    }
+    values.clear();
+    for _ in 0..n {
+        values.push(r.i32le()?);
+    }
+    Ok(secs)
 }
 
 /// [`decode_live`], with the milliseconds that a daemon sends a client
@@ -755,15 +770,7 @@ pub fn decode_live(payload: &[u8], values: &mut Vec<i32>) -> Result<i64, Corrupt
 /// ```
 pub fn decode_live_time(payload: &[u8], values: &mut Vec<i32>) -> Result<LiveTime, Corrupt> {
     let mut r = Reader::new(payload);
-    let secs = r.i64le()?;
-    let n = r.u16le()? as usize;
-    if n * 4 > r.rest() {
-        return Err(Corrupt);
-    }
-    values.clear();
-    for _ in 0..n {
-        values.push(r.i32le()?);
-    }
+    let secs = live_values(&mut r, values)?;
     let millis = if r.rest() >= 2 {
         let ms = r.u16le()?;
         if ms > 999 {
@@ -895,6 +902,8 @@ mod tests {
         let mut m = l.clone();
         m.u16le(1000);
         assert!(decode_live_time(&m, &mut v).is_err());
+        // decode_live reads the values only, as in 0.3.0
+        assert_eq!(decode_live(&m, &mut v).unwrap(), 1_800_000_000);
         // before 1970: the milliseconds count forward from the second
         let neg = LiveTime { secs: -2, millis: Some(500) };
         assert_eq!((neg.unix_ms(), neg.system_time()), (-1500, UNIX_EPOCH - Duration::from_millis(1500)));
