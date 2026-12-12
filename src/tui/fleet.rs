@@ -419,6 +419,10 @@ struct Browse {
     found: usize,
 }
 
+/// A host found, or one whose token turned up since: its number, its
+/// entry, and whether it is still without a token (not to be connected).
+pub type Added = (usize, CfgHost, bool);
+
 /// How often the fleet view looks for daemons again while it is open.
 const BROWSE_EVERY_NS: u64 = 120_000_000_000;
 
@@ -429,7 +433,7 @@ pub struct Fleet {
     /// [discovery] browse: None when off
     browse: Option<Browse>,
     /// hosts found and not yet taken by `take_added`
-    added: Vec<CfgHost>,
+    added: Vec<Added>,
     /// pollfd index (from the first fleet fd) -> host index, as filled by fds()
     fd_host: Vec<usize>,
     open: bool,
@@ -559,8 +563,10 @@ impl Fleet {
             }
             let addr = f.addr.to_string();
             let sa = SocketAddr::V4(f.addr);
+            let alias = crate::discovery::safe_name(&f.name);
             let shown = |h: &FHost| {
                 h.name.eq_ignore_ascii_case(&f.name)
+                    || h.name.eq_ignore_ascii_case(&alias)
                     || h.addr == addr
                     || h.addrs.contains(&sa)
                     || h.info.get("host").is_some_and(|n| n.eq_ignore_ascii_case(&f.name))
@@ -568,7 +574,10 @@ impl Fleet {
             if self.hosts.iter().any(shown) {
                 continue;
             }
-            let ch = CfgHost { name: f.name.clone(), addr, token: crate::discovery::token_for(&b.disc, &f.name) };
+            // a daemon with auth off is read without a token (one that does
+            // not load would stop the connection before it learns that)
+            let token = if f.auth { crate::discovery::token_for(&b.disc, &f.name) } else { String::new() };
+            let ch = CfgHost { name: f.name.clone(), addr, token };
             let mut h = FHost::new(&ch, self.next_idx);
             h.found = true;
             h.no_token = f.auth && ch.token.is_empty();
@@ -578,25 +587,49 @@ impl Fleet {
             if self.open && !h.no_token {
                 h.start_connect();
             }
+            self.added.push((h.idx, ch, h.no_token));
             self.hosts.push(h);
-            self.added.push(ch);
             self.next_idx += 1;
             b.found += 1;
             added = true;
         }
+        self.refresh_tokens();
         added
     }
 
-    /// The hosts found since the last call, in the order their numbers
-    /// were given (the app's host list takes them, so `1`-`9`, a click and
-    /// tab open them).
-    pub fn take_added(&mut self) -> Vec<CfgHost> {
+    /// A found host without a token whose key file (or `[discovery]
+    /// token`) is there now: given it, and connected while the view is
+    /// open. Done at each open and after each browse, so saving the line
+    /// its card asks for is enough.
+    fn refresh_tokens(&mut self) {
+        let Some(b) = self.browse.as_ref() else { return };
+        for h in self.hosts.iter_mut().filter(|h| h.no_token) {
+            let token = crate::discovery::token_for(&b.disc, &h.name);
+            if token.is_empty() {
+                continue;
+            }
+            h.token = token;
+            h.no_token = false;
+            h.hint = Default::default();
+            self.added.push((h.idx, CfgHost { name: h.name.clone(), addr: h.addr.clone(), token: h.token.clone() }, false));
+            if self.open && h.conn.is_none() && h.pend.is_none() && h.res.is_none() {
+                h.start_connect();
+            }
+        }
+    }
+
+    /// The hosts found, or given a token, since the last call, in the order
+    /// their numbers were given (the app's host list takes them, so `1`-`9`,
+    /// a click and tab open them; one still without a token is not
+    /// connected there either).
+    pub fn take_added(&mut self) -> Vec<Added> {
         std::mem::take(&mut self.added)
     }
 
     /// Start connecting to every host (non-blocking).
     pub fn open(&mut self) {
         self.open = true;
+        self.refresh_tokens();
         self.start_browse();
         for h in &mut self.hosts {
             h.backoff_ms = 0;
@@ -2108,10 +2141,14 @@ mod tests {
         assert_eq!(names, [("local", 0, false, false), ("nas", 1, false, false), ("gpu-box", 2, true, false), ("pi", 3, true, true), ("open", 4, true, false)]);
         assert_eq!(f.hosts[2].token, format!("file:{}", dir.join("gpu-box").display()));
         assert!(f.hosts[3].token.is_empty() && f.hosts[4].token.is_empty());
-        assert!(f.hosts[3].hint[0].contains("bedside token add") && f.hosts[3].hint[1].ends_with("/pi"), "{:?}", f.hosts[3].hint);
+        assert!(
+            f.hosts[3].hint[0].contains("bedside token add") && f.hosts[3].hint[1].ends_with(&format!("{}pi", std::path::MAIN_SEPARATOR)),
+            "{:?}",
+            f.hosts[3].hint
+        );
         // the app's host list takes them in their numbers' order, once
-        let added: Vec<String> = f.take_added().into_iter().map(|h| format!("{} {}", h.name, h.addr)).collect();
-        assert_eq!(added, ["gpu-box 192.0.2.20:7777", "pi 192.0.2.40:7777", "open 192.0.2.50:7777"]);
+        let added: Vec<String> = f.take_added().into_iter().map(|(i, h, nt)| format!("{i} {} {} {nt}", h.name, h.addr)).collect();
+        assert_eq!(added, ["2 gpu-box 192.0.2.20:7777 false", "3 pi 192.0.2.40:7777 true", "4 open 192.0.2.50:7777 false"]);
         assert!(f.take_added().is_empty());
         // a second browse adds nothing new
         assert!(!f.merge_found(list));
@@ -2130,6 +2167,20 @@ mod tests {
         let all: String = (0..s.h).map(|y| screen_line(&s, y) + "\n").collect();
         assert!(all.contains("found, no token") && all.contains("bedside token add") && all.contains("found"), "{all}");
         assert_eq!(s.clipped, 0);
+        // saving its key file is enough: the next open gives it the token
+        std::fs::write(dir.join("pi"), "laptop 00\n").unwrap();
+        f.open();
+        assert!(!f.hosts[3].no_token && f.hosts[3].token.ends_with("pi"));
+        assert!(f.hosts[3].res.is_some() || f.hosts[3].pend.is_some() || f.hosts[3].state != HostState::Idle);
+        let added = f.take_added();
+        assert_eq!(added.len(), 1);
+        assert_eq!((added[0].0, added[0].1.name.as_str(), added[0].2), (3, "pi", false));
+        f.close();
+        // a daemon with auth off gets no token, even with [discovery] token set
+        let mut g = Fleet::new(&hosts(&[("local", "/x")]));
+        g.set_browse(&crate::config::Discovery { token: "env:BEDSIDE_NO_SUCH_VAR".into(), ..Default::default() });
+        g.merge_found(vec![found("open", "192.0.2.50:7777", false), found("locked", "192.0.2.51:7777", true)]);
+        assert_eq!((g.hosts[1].token.as_str(), g.hosts[2].token.as_str()), ("", "env:BEDSIDE_NO_SUCH_VAR"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -706,11 +706,13 @@ browse = true       # TUI: the fleet view looks for daemons (or bedside --discov
 
 - **How.** DNS-SD over multicast DNS (`_bedside._tcp`, UDP port 5353 on
   224.0.0.251, IPv4 only), written into bedside with no extra crate. A
-  daemon advertises only with `advertise = true` and a `[api] listen`
-  address reachable from the network (not loopback); it shares port 5353
+  daemon advertises only with `advertise = true` and a bound `[api]
+  listen` address that takes IPv4 from the network (not loopback; it
+  starts once such a listener binds); it shares port 5353
   with the system's own responder (mDNSResponder on macOS, Avahi on
-  Linux, the DNS client on Windows) and answers queries, never sending
-  anything unasked. Other tools see it too: `dns-sd -B _bedside._tcp` on
+  Linux, the DNS client on Windows) and answers queries from the local
+  link (a subnet of one of its interfaces), never sending anything
+  unasked. Other tools see it too: `dns-sd -B _bedside._tcp` on
   macOS, `avahi-browse -r _bedside._tcp` on Linux.
 - **What a daemon tells the network:** its name, the TCP API's port, the
   protocol version and whether it wants a token (`proto=3`, `auth=1`), and
@@ -726,11 +728,13 @@ browse = true       # TUI: the fleet view looks for daemons (or bedside --discov
   the `[hosts]` ones. One that is this machine, has the name or address
   of a `[hosts]` entry, or reports the name of a host already shown is
   left out. A found host connects like any other, with the usual
-  authentication: its key file `keys/NAME` if there is one, else `[discovery]
-  token`; a daemon with `auth = off` needs neither. One that wants a token
-  and has none is never connected: its card says "found, no token" and
-  shows the command to run on it (`bedside token add <this machine>`) and
-  where to save the line it prints.
+  authentication: its key file `keys/NAME` if there is one (NAME with
+  anything but letters, digits, `.`, `_` and `-` written `_`), else
+  `[discovery] token`; a daemon with `auth = off` gets no token. One that
+  wants a token and has none is never connected, from the fleet or the
+  host view: its card says "found, no token" and shows the command to run
+  on it (`bedside token add <this machine>`) and where to save the line it
+  prints; once saved, the next browse or open of the view connects it.
 
 What it costs: with `advertise = true` the daemon keeps one more thread,
 blocked on the UDP socket, waking every 5 s and for each multicast DNS

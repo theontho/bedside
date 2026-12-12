@@ -487,6 +487,7 @@ impl Daemon<'_> {
             }
         }
         self.pending_listen = still;
+        self.advertise(false);
     }
 
     /// Read and answer what client `i` sent, for at most `READS_PER_TURN`

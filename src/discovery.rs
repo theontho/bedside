@@ -636,6 +636,7 @@ fn advertise_on(ad: Ad, port: u16, wake: Duration) -> io::Result<Responder> {
 fn respond(sock: UdpSocket, ad: Ad, stop: &AtomicBool) {
     let names = Names::of(&ad);
     let mut joined: Vec<Ipv4Addr> = Vec::new();
+    let mut nets: Vec<(Ipv4Addr, Ipv4Addr)> = Vec::new();
     let mut next_join = 0u64;
     let (mut sec, mut sent_in_sec, mut last_mcast_ns) = (0u64, 0u32, 0u64);
     let mut buf = [0u8; 9000];
@@ -651,6 +652,7 @@ fn respond(sock: UdpSocket, ad: Ad, stop: &AtomicBool) {
             }
             // gone: its membership went with it
             joined.retain(|ip| ifs.contains(ip));
+            nets = crate::sys::ipv4_nets();
         }
         let (n, src) = match sock.recv_from(&mut buf) {
             Ok(x) => x,
@@ -662,6 +664,11 @@ fn respond(sock: UdpSocket, ad: Ad, stop: &AtomicBool) {
             }
         };
         let SocketAddr::V4(src) = src else { continue };
+        // only the local link: a query sent to port 5353 from another
+        // subnet (the socket takes unicast too) is not answered
+        if !on_link(*src.ip(), &nets) {
+            continue;
+        }
         let Some(q) = asks(&buf[..n], &names) else { continue };
         let now = crate::sys::mono_ns();
         if now / 1_000_000_000 != sec {
@@ -694,6 +701,12 @@ fn respond(sock: UdpSocket, ad: Ad, stop: &AtomicBool) {
     }
 }
 
+/// `ip` is this machine or on the subnet of one of its interfaces.
+fn on_link(ip: Ipv4Addr, nets: &[(Ipv4Addr, Ipv4Addr)]) -> bool {
+    let i = u32::from(ip);
+    ip.is_loopback() || nets.iter().any(|&(a, m)| u32::from(a) & u32::from(m) == i & u32::from(m))
+}
+
 /// Joining a group the socket already joined (on that interface) is fine.
 trait JoinOk {
     fn is_ok_or_in_use(&self) -> bool;
@@ -708,20 +721,21 @@ impl JoinOk for io::Result<()> {
     }
 }
 
-/// The advertisement for a daemon with `cfg`'s listeners and auth: None
-/// (with the reason) when there is none to make.
-pub fn ad_for(cfg: &crate::config::Config, auth: bool) -> Result<Ad, String> {
-    let Some(addr) = cfg.listen.iter().find(|a| !crate::daemon::loopback_only(a)) else {
-        return Err("[discovery] advertise = true, but no [api] listen address is reachable from the network: not advertised".into());
+/// The advertisement for a daemon whose TCP listeners are bound to
+/// `bound` (their real addresses, so a port 0 is the one assigned): the
+/// first that is not loopback and takes IPv4 (an IPv4 address, or a
+/// wildcard). Err (the reason) when there is none.
+pub fn ad_for(d: &crate::config::Discovery, bound: &[SocketAddr], auth: bool) -> Result<Ad, String> {
+    let pick = bound.iter().find_map(|a| match a.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_loopback() || a.port() == 0 => None,
+        std::net::IpAddr::V4(ip) => Some((a.port(), (!ip.is_unspecified()).then_some(ip))),
+        std::net::IpAddr::V6(ip) if ip.is_unspecified() && a.port() != 0 => Some((a.port(), None)),
+        std::net::IpAddr::V6(_) => None,
+    });
+    let Some((port, ip)) = pick else {
+        return Err("[discovery] advertise = true, but no TCP listener takes IPv4 from the network (discovery is IPv4 only): not advertised".into());
     };
-    let (host, port) = crate::proto::split_host_port(addr, crate::proto::PORT_DEFAULT);
-    let ip = match host.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(ip)) if ip.is_unspecified() => None,
-        Ok(std::net::IpAddr::V4(ip)) => Some(ip),
-        Ok(std::net::IpAddr::V6(ip)) if ip.is_unspecified() => None,
-        _ => return Err(format!("[discovery] advertise: the listener \"{addr}\" is not an IPv4 address; discovery is IPv4 only: not advertised")),
-    };
-    let name = if cfg.discovery.name.is_empty() { crate::sys::hostname() } else { cfg.discovery.name.clone() };
+    let name = if d.name.is_empty() { crate::sys::hostname() } else { d.name.clone() };
     Ok(Ad { name, port, proto: crate::proto::VERSION, auth, ip })
 }
 
@@ -747,23 +761,36 @@ pub fn known(cfg: &crate::config::Config, f: &Found, local: &[Ipv4Addr]) -> Know
         return Known::Local;
     }
     let addr = f.addr.to_string();
-    if let Some(h) = cfg.hosts.iter().find(|h| h.name.eq_ignore_ascii_case(&f.name) || h.addr == addr) {
+    let alias = safe_name(&f.name);
+    if let Some(h) = cfg.hosts.iter().find(|h| h.name.eq_ignore_ascii_case(&f.name) || h.name.eq_ignore_ascii_case(&alias) || h.addr == addr) {
         return Known::Configured(h.name.clone());
     }
-    Known::New(token_for(&cfg.discovery, &f.name))
+    // a daemon with auth off is read without one (a token that does not
+    // load would stop the connection before it learns that)
+    Known::New(if f.auth { token_for(&cfg.discovery, &f.name) } else { String::new() })
 }
 
-/// The key file a found host's token is read from: `keys/NAME`.
-pub fn key_path(d: &crate::config::Discovery, name: &str) -> Option<std::path::PathBuf> {
-    crate::auth::valid_name(name).then(|| d.keys.join(name))
+/// An advertised name as a file name and a `[hosts]` key: letters, digits,
+/// '.', '_' and '-' kept, anything else '_', at most 63 bytes, and never
+/// starting with '.' (so never "." or "..").
+pub fn safe_name(name: &str) -> String {
+    let mut s: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' }).take(63).collect();
+    if s.is_empty() || s.starts_with('.') {
+        s.insert(0, '_');
+    }
+    s
+}
+
+/// The key file a found host's token is read from: `keys/NAME` (NAME as
+/// `safe_name` writes it).
+pub fn key_path(d: &crate::config::Discovery, name: &str) -> std::path::PathBuf {
+    d.keys.join(safe_name(name))
 }
 
 /// The token spec for a found host named `name`.
 pub fn token_for(d: &crate::config::Discovery, name: &str) -> String {
-    match key_path(d, name) {
-        Some(p) if p.is_file() => format!("file:{}", p.display()),
-        _ => d.token.clone(),
-    }
+    let p = key_path(d, name);
+    if p.is_file() { format!("file:{}", p.display()) } else { d.token.clone() }
 }
 
 /// This machine's IPv4 addresses (to tell itself apart).
@@ -791,7 +818,7 @@ pub fn client_name() -> String {
 /// How to give a found host a token: on it, `bedside token add CLIENT`,
 /// and the line it prints saved as its key file here.
 pub fn token_hint(d: &crate::config::Discovery, name: &str) -> [String; 2] {
-    let path = key_path(d, name).map_or_else(|| "~/.config/bedside/keys/HOST".into(), |p| tilde(&p));
+    let path = tilde(&key_path(d, name));
     [format!("on it: bedside token add {}", client_name()), format!("save the line it prints in {path}")]
 }
 
@@ -846,12 +873,15 @@ pub fn report(cfg: &crate::config::Config, as_json: bool) -> io::Result<()> {
     let me = client_name();
     for (f, k) in &rows {
         let Known::New(t) = k else { continue };
+        // the key: the name as a file name has it, which the config reads
+        // back whatever the name holds ('#', '=', quotes)
+        let key = safe_name(&f.name);
         let line = |tok: &str| {
-            if tok.is_empty() { format!("{} = \"{}\"", f.name, f.addr) } else { format!("{} = {{ addr = \"{}\", token = \"{tok}\" }}", f.name, f.addr) }
+            if tok.is_empty() { format!("{key} = \"{}\"", f.addr) } else { format!("{key} = {{ addr = \"{}\", token = \"{tok}\" }}", f.addr) }
         };
         o.push('\n');
         if t.is_empty() && f.auth {
-            let path = key_path(&cfg.discovery, &f.name).map_or_else(|| "~/.config/bedside/keys/HOST".into(), |p| tilde(&p));
+            let path = tilde(&key_path(&cfg.discovery, &f.name));
             o += &format!("{}: on it, run `bedside token add {me}`; save the line it prints in {path} (mode 0600),\n", f.name);
             o += &format!("  and the fleet view (with [discovery] browse) reads it; or add it to [hosts]:\n  {}\n", line(&format!("file:{path}")));
         } else {
@@ -1010,19 +1040,53 @@ mod tests {
 
     #[test]
     fn the_advertisement_follows_the_listener() {
-        let mut cfg = crate::config::Config::default();
-        assert!(ad_for(&cfg, true).is_err());
-        cfg.listen = vec!["127.0.0.1:7777".into()];
-        assert!(ad_for(&cfg, true).is_err(), "loopback only");
-        cfg.listen = vec!["127.0.0.1:7777".into(), "0.0.0.0:7788".into()];
-        let a = ad_for(&cfg, false).unwrap();
+        let mut d = crate::config::Discovery::default();
+        let sa = |v: &[&str]| v.iter().map(|a| a.parse::<SocketAddr>().unwrap()).collect::<Vec<_>>();
+        assert!(ad_for(&d, &[], true).is_err());
+        assert!(ad_for(&d, &sa(&["127.0.0.1:7777"]), true).is_err(), "loopback only");
+        let a = ad_for(&d, &sa(&["127.0.0.1:7777", "0.0.0.0:7788"]), false).unwrap();
         assert_eq!((a.port, a.ip, a.auth, a.proto), (7788, None, false, crate::proto::VERSION));
-        cfg.listen = vec!["192.168.1.5:7777".into()];
-        cfg.discovery.name = "box".into();
-        let a = ad_for(&cfg, true).unwrap();
+        d.name = "box".into();
+        let a = ad_for(&d, &sa(&["192.168.1.5:7777"]), true).unwrap();
         assert_eq!((a.name.as_str(), a.ip), ("box", Some(Ipv4Addr::new(192, 168, 1, 5))));
-        cfg.listen = vec!["[fd00::1]:7777".into()];
-        assert!(ad_for(&cfg, true).is_err(), "IPv6 only");
+        assert!(ad_for(&d, &sa(&["[fd00::1]:7777"]), true).is_err(), "IPv6 only");
+        // a later IPv4 listener is found past an IPv6 one; a v6 wildcard takes IPv4
+        assert_eq!(ad_for(&d, &sa(&["[fd00::1]:7777", "0.0.0.0:7788"]), true).unwrap().port, 7788);
+        assert_eq!(ad_for(&d, &sa(&["[::]:7799"]), true).unwrap().port, 7799);
+    }
+
+    #[test]
+    fn only_the_local_link_is_answered() {
+        let nets = [(Ipv4Addr::new(192, 168, 1, 20), Ipv4Addr::new(255, 255, 255, 0)), (Ipv4Addr::new(100, 86, 204, 19), Ipv4Addr::BROADCAST)];
+        assert!(on_link(Ipv4Addr::new(192, 168, 1, 96), &nets));
+        assert!(on_link(Ipv4Addr::LOCALHOST, &nets));
+        assert!(on_link(Ipv4Addr::new(100, 86, 204, 19), &nets));
+        assert!(!on_link(Ipv4Addr::new(192, 168, 2, 96), &nets));
+        assert!(!on_link(Ipv4Addr::new(100, 86, 204, 20), &nets), "a /32 (a tailnet) is no link");
+        assert!(!on_link(Ipv4Addr::new(8, 8, 8, 8), &[]));
+    }
+
+    #[test]
+    fn names_become_safe_file_names_and_config_keys() {
+        assert_eq!(safe_name("gpu-box"), "gpu-box");
+        assert_eq!(safe_name("nás box"), "n_s_box");
+        assert_eq!(safe_name("rack#1=\"x\""), "rack_1__x_");
+        assert_eq!(safe_name(".."), "_..");
+        assert_eq!(safe_name(""), "_");
+        assert_eq!(safe_name(&"x".repeat(100)).len(), 63);
+        // the [hosts] line it makes reads back (TCP hosts need the net feature)
+        let mut c = crate::config::Config::default();
+        crate::config::apply(&mut c, &format!("[hosts]\n{} = \"192.0.2.1:7777\"\n", safe_name("rack#1 = \"a\""))).unwrap();
+        if cfg!(feature = "net") {
+            assert_eq!((c.hosts[0].name.as_str(), c.hosts[0].addr.as_str()), ("rack_1____a_", "192.0.2.1:7777"));
+        }
+        // a key file for an odd name, and none for a daemon with auth off
+        let d = crate::config::Discovery { keys: "/k".into(), token: "env:T".into(), ..Default::default() };
+        assert!(key_path(&d, "nás box").ends_with("n_s_box"));
+        let cfg = crate::config::Config { discovery: d, ..Default::default() };
+        let f = Found { name: "open".into(), addr: "192.0.2.9:7777".parse().unwrap(), proto: 3, auth: false };
+        assert_eq!(known(&cfg, &f, &[]), Known::New(String::new()));
+        assert_eq!(known(&cfg, &Found { auth: true, ..f }, &[]), Known::New("env:T".into()));
     }
 
     /// A responder and a browser on this machine, over multicast on the

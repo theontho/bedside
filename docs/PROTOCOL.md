@@ -728,7 +728,10 @@ bytes); `TARGET` is it in letters, digits and `-`. A query from a port
 other than 5353 (a "legacy unicast" query, which is what bedside's own
 browser sends) is answered to its address and port, with its id and
 questions repeated and TTLs of 10 s; a question with the QU bit by
-unicast; any other to the group, at most once a second. The PTR's TTL
+unicast; any other to the group, at most once a second. Only queries
+from the local link are answered: the asker's address must be on the
+subnet of one of the host's interfaces (a /32, such as a Tailscale
+address, is not a link). The PTR's TTL
 is 4500 s and the others' 120 s, with the cache-flush bit. A query that
 lists the PTR among its known answers with over half its TTL left is not
 answered, and at most 20 answers go out a second.

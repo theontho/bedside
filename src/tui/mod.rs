@@ -121,6 +121,9 @@ pub(crate) struct State<'c> {
     /// the fleet view looks for daemons on the local network
     /// (`[discovery] browse`, `--discover`)
     discover: bool,
+    /// hosts the fleet view found that want a token and have none: never
+    /// connected (their number, in `hosts`)
+    no_token: Vec<usize>,
     h_cpu: Hist,
     h_gpu: [Hist; MAX_GPUS],
     h_watts: Hist,
@@ -292,6 +295,7 @@ impl<'c> State<'c> {
             hosts: Vec::new(),
             host_i: 0,
             discover: false,
+            no_token: Vec::new(),
             h_cpu: Hist::default(),
             h_gpu: Default::default(),
             h_watts: Hist::default(),
