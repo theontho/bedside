@@ -12,7 +12,7 @@ use std::io;
 use std::path::Path;
 
 /// Every optional feature, and whether this build has it.
-pub const ALL: [(&str, bool); 7] = [
+pub const ALL: [(&str, bool); 8] = [
     ("agents", cfg!(feature = "agents")),
     ("jobs", cfg!(feature = "jobs")),
     ("tui", cfg!(feature = "tui")),
@@ -20,6 +20,7 @@ pub const ALL: [(&str, bool); 7] = [
     ("storage", cfg!(feature = "storage")),
     ("alerts", cfg!(feature = "alerts")),
     ("collector", cfg!(feature = "collector")),
+    ("encrypt", cfg!(feature = "encrypt")),
 ];
 
 /// The features this build leaves out, comma-separated ("" for none).

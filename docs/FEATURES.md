@@ -10,8 +10,9 @@ cargo build --release --no-default-features --features agents    # a daemon that
 ```
 
 Releases ship one such build next to the full one for every target:
-`bedside-lite`, built with `--features storage,net,alerts`, a headless
-collector with its on-disk history, the TCP API and alert rules
+`bedside-lite`, built with `--features storage,net,alerts,encrypt`, a
+headless collector with its on-disk history, the TCP API (with encryption)
+and alert rules
 (INSTALL.md, "The daemon-only build").
 
 | Feature | What it adds |
@@ -23,7 +24,7 @@ collector with its on-disk history, the TCP API and alert rules
 | `alerts` | Alert rules evaluated by the daemon (`src/alerts`, `[alerts.rules]`), desktop and command notifications, the history file, the `w` request, `bedside alerts`, and the TUI's alert marks and `!` list (docs/ALERTS.md). Off at run time unless rules are configured |
 | `storage` | The on-disk store: chunk files, the WAL, rollups, `[budget]`, the query cache, and reading the files when no daemon runs (`summary`, `export`, `show`, `fsck`) |
 | `collector` | The history collector (`src/collector`, `[collector]`, docs/COLLECTOR.md): a daemon pulls other hosts' history into its store, and `summary`/`export --host` and the fleet view read that copy when a host does not answer. Needs `storage` (turns it on); TCP hosts need `net` too, ssh hosts do not. Off at run time unless configured |
-| `encrypt` | **Not in the default set.** Encrypted TCP connections, keyed by the client tokens (`[api] encrypt`, a host's `encrypt`; docs/SECURITY.md and docs/PROTOCOL.md, "Encryption"). Turns on `net` and bedside-client's `encrypt` feature, which pulls in the `snow` crate with X25519 (`curve25519-dalek`), ChaCha20-Poly1305 and the OS random source (`getrandom`); its SHA-256 is the `sha2` already there. Adds 66 KB to the release binary on macOS (aarch64), 135 KB on Linux (x86_64) |
+| `encrypt` | Encrypted TCP connections, keyed by the client tokens (`[api] encrypt`, a host's `encrypt`; docs/SECURITY.md and docs/PROTOCOL.md, "Encryption"). Turns on `net` and bedside-client's `encrypt` feature, which pulls in the `snow` crate with X25519 (`curve25519-dalek`), ChaCha20-Poly1305 and the OS random source (`getrandom`); its SHA-256 is the `sha2` already there. Built by default but off at run time until `[api] encrypt` or a host's `encrypt` turns it on. Adds 66 KB to the release binary on macOS (aarch64), 132 KB on Linux (x86_64) ([below](#encryption-in-the-default-set)) |
 
 Without any feature, bedside is the collector and daemon with its local API
 (Unix socket, or a named pipe on Windows), plus `status`, `reload`, `show`, `tail`,
@@ -34,7 +35,7 @@ ports`) is part of that core in every build: it has no dependency and
 costs nothing until asked.
 
 `bedside --version` and `--help` name the features a build leaves out
-(of the default set; `--version` of a build with `encrypt` says so).
+(of the default set, `encrypt` included).
 
 ## What each feature set costs
 
@@ -119,6 +120,27 @@ What it shows:
   and download, not RAM, as the memory note in #119 expected.
 - A collector-only build (`--no-default-features`) compiles in a quarter to
   two-fifths of the time of the full program.
+
+### Encryption in the default set
+
+`encrypt` joined the default set on 2026-12-12; before, it had to be asked
+for with `--features encrypt`. Stripped release binaries without and with
+it, in bytes (rustc 1.96.1, measured on the Mac, M1 Pro, and on an
+x86_64 Linux PC, each built from the same tree with `-j 4`):
+
+| Build | macOS (aarch64) | Linux (x86_64) |
+|---|---|---|
+| default without `encrypt` | 2,646,992 | 3,482,312 |
+| default (with `encrypt`) | 2,713,232 (+66 KB, +2.5%) | 3,614,000 (+132 KB, +3.8%) |
+| `storage,net,alerts` (lite before) | 1,255,104 | 1,589,168 |
+| `storage,net,alerts,encrypt` (lite) | 1,321,328 (+66 KB, +5.3%) | 1,720,760 (+132 KB, +8.3%) |
+
+The cost is the same in both builds, and the lite build stays under half
+of the full one, so bedside-lite takes `encrypt` too: a headless collector
+is the machine most often reached over TCP. With encryption off in its
+config (the default), a build with the feature answers, draws and prints
+exactly as one without it. These sizes are larger than the table above,
+which was measured on an older tree.
 
 ## A feature left out behaves like one switched off
 

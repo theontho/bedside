@@ -13,8 +13,8 @@ with `--cfg fuzzing`, which adds the `fuzzing` module
 ([src/fuzzing.rs](../src/fuzzing.rs)): one entry point per target, which
 describes the input's layout and the checks made on it. A target in
 `fuzz/fuzz_targets/` only calls its entry point. The fuzz package builds bedside's
-default features and `encrypt` (which the default build leaves out), for
-the `handshake` and `records` targets. Under `fuzzing`, fsync does
+default features, `encrypt` among them, which the `handshake` and
+`records` targets need. Under `fuzzing`, fsync does
 nothing.
 
 | target | what it reads |
