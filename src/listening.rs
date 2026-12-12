@@ -1,0 +1,715 @@
+//! The listening sockets of this host, for the `t` request
+//! (docs/PROTOCOL.md, "Listening sockets"): every TCP socket in the listen
+//! state and every unconnected UDP socket, with the process that holds it.
+//! Read only when asked; nothing is spawned (no `lsof`, no `ss`).
+//!
+//! - Linux: `/proc/net/{tcp,tcp6,udp,udp6}` list the sockets with their
+//!   owner's uid and inode; the process holding an inode is found by
+//!   reading the `socket:[inode]` links in `/proc/<pid>/fd`. That walk is
+//!   the costly part, so its result is kept: a later request only checks
+//!   each kept link again, and walks every process only when a socket it
+//!   has not seen appears, a kept link is gone, or the last walk is over
+//!   60 s old (only a process that came to share a socket already known,
+//!   by `fork`, waits for that). Other users' `fd` directories are not
+//!   readable without root: their sockets are listed with the uid but no
+//!   process.
+//! - macOS: libproc, in-process: `PROC_PIDLISTFDS` and
+//!   `PROC_PIDFDSOCKETINFO` for each process. Other users' processes are
+//!   not readable without root; with the root helper running
+//!   (`bedside macos-helper`, its `S` query) every process is.
+//! - Windows: `GetExtendedTcpTable` and `GetExtendedUdpTable` (iphlpapi),
+//!   which give every socket's owning pid.
+use bedside_proto::listening::{Listener, Listening, Proto};
+#[cfg(target_os = "linux")]
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
+
+/// A socket as the OS lists it, before its process is looked up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sock {
+    pub proto: Proto,
+    pub addr: IpAddr,
+    pub port: u16,
+    pub uid: Option<u32>,
+    /// Linux: the socket's inode; elsewhere 0
+    pub inode: u64,
+    /// macOS and Windows: the process holding it
+    pub pid: Option<u32>,
+}
+
+/// How long a Linux walk of every process's descriptors stays good. A
+/// walk costs ~0.1 s on a host with 5,000 processes; checking the kept
+/// links is one readlink each. Sockets that appear, and holders that close theirs or
+/// exit, walk at once; only a new holder of a known socket waits for this.
+#[cfg(target_os = "linux")]
+const WALK_TTL_NS: u64 = 60_000_000_000;
+
+/// The collector, kept by the daemon between requests.
+pub struct Collector {
+    #[cfg(target_os = "linux")]
+    proc_root: String,
+    /// inode → (pid, fd) of each process holding it, from the last walk
+    #[cfg(target_os = "linux")]
+    owners: HashMap<u64, Vec<(u32, u32)>>,
+    /// inodes the last walk found no process for
+    #[cfg(target_os = "linux")]
+    orphans: HashSet<u64>,
+    #[cfg(target_os = "linux")]
+    walked_ns: u64,
+    /// processes whose descriptors the last walk could not read
+    #[cfg(target_os = "linux")]
+    unreadable: u32,
+    #[cfg(target_os = "macos")]
+    helper: crate::macos_helper::Client,
+    /// a helper that answered without knowing `S` (an older one) is not
+    /// asked again before this
+    #[cfg(target_os = "macos")]
+    helper_skip_ns: u64,
+    /// whole walks done (Linux; for tests)
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub walks: u64,
+}
+
+impl Default for Collector {
+    fn default() -> Self {
+        Collector::new()
+    }
+}
+
+impl Collector {
+    pub fn new() -> Collector {
+        Collector {
+            #[cfg(target_os = "linux")]
+            proc_root: "/proc".into(),
+            #[cfg(target_os = "linux")]
+            owners: HashMap::new(),
+            #[cfg(target_os = "linux")]
+            orphans: HashSet::new(),
+            #[cfg(target_os = "linux")]
+            walked_ns: 0,
+            #[cfg(target_os = "linux")]
+            unreadable: 0,
+            #[cfg(target_os = "macos")]
+            helper: crate::macos_helper::Client::default_path(),
+            #[cfg(target_os = "macos")]
+            helper_skip_ns: 0,
+            walks: 0,
+        }
+    }
+
+    /// The listening sockets now, with command lines when `args`. Err when
+    /// no socket table could be read at all.
+    pub fn collect(&mut self, args: bool) -> Result<Listening, String> {
+        let mut l = self.collect_os(args)?;
+        // a UDP socket not bound yet: nothing listens
+        l.listeners.retain(|r| r.port != 0);
+        // names and command lines may hold any byte: no terminal escapes
+        for r in &mut l.listeners {
+            r.name = crate::procs::no_controls(std::mem::take(&mut r.name), '?');
+            if let Some(a) = r.args.take() {
+                r.args = Some(crate::procs::no_controls(a, ' '));
+            }
+        }
+        l.time = crate::sys::now();
+        bedside_proto::listening::sort(&mut l.listeners);
+        let max = bedside_proto::listening::MAX_ROWS;
+        if l.listeners.len() > max {
+            l.more = (l.listeners.len() - max) as u32;
+            l.listeners.truncate(max);
+        }
+        Ok(l)
+    }
+}
+
+/// An empty answer: complete unless some processes were `unreadable`.
+fn listing(unreadable: u32, source: &str) -> Listening {
+    let mut l = Listening::default();
+    l.complete = unreadable == 0;
+    l.unreadable = unreadable;
+    l.source = source.into();
+    l
+}
+
+/// `args` cut to the protocol's limit, on a character boundary.
+fn cut_args(s: &str) -> String {
+    crate::sys::str_prefix(s, bedside_proto::listening::MAX_ARGS).to_string()
+}
+
+// ---------------------------------------------------------------- Linux
+
+/// Parse one of `/proc/net/{tcp,tcp6,udp,udp6}` into `out`: TCP sockets in
+/// the listen state (0A), UDP sockets not connected (state 07 with no
+/// remote port).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn parse_proc_net(text: &[u8], proto: Proto, out: &mut Vec<Sock>) {
+    for line in text.split(|&b| b == b'\n').skip(1) {
+        let mut f = line.split(|&b| b == b' ').filter(|s| !s.is_empty());
+        let (Some(_sl), Some(local), Some(remote), Some(st)) = (f.next(), f.next(), f.next(), f.next()) else { continue };
+        let ok = match proto {
+            Proto::Tcp => st == b"0A",
+            _ => st == b"07" && remote.ends_with(b":0000"),
+        };
+        if !ok {
+            continue;
+        }
+        // tx:rx, tr:when, retrnsmt, then uid, timeout, inode
+        let mut f = f.skip(3);
+        let uid = f.next().and_then(|s| std::str::from_utf8(s).ok()?.parse().ok());
+        let inode = f.nth(1).and_then(|s| std::str::from_utf8(s).ok()?.parse().ok()).unwrap_or(0);
+        let Some((addr, port)) = parse_hex_addr(local) else { continue };
+        out.push(Sock { proto, addr, port, uid, inode, pid: None });
+    }
+}
+
+/// `0100007F:1F90` (IPv4) or 32 hex digits and a port (IPv6): the kernel
+/// prints each 32-bit word of the address in the host's byte order.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_hex_addr(s: &[u8]) -> Option<(IpAddr, u16)> {
+    let s = std::str::from_utf8(s).ok()?;
+    let (a, p) = s.split_once(':')?;
+    let port = u16::from_str_radix(p, 16).ok()?;
+    let word = |i: usize| u32::from_str_radix(a.get(i * 8..i * 8 + 8)?, 16).ok().map(u32::to_ne_bytes);
+    let addr = match a.len() {
+        8 => IpAddr::from(word(0)?),
+        32 => {
+            let mut b = [0u8; 16];
+            for i in 0..4 {
+                b[i * 4..i * 4 + 4].copy_from_slice(&word(i)?);
+            }
+            IpAddr::from(b)
+        }
+        _ => return None,
+    };
+    Some((addr, port))
+}
+
+/// The inode in a descriptor's link text `socket:[12345]`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn socket_inode(link: &[u8]) -> Option<u64> {
+    let n = link.strip_prefix(b"socket:[")?.strip_suffix(b"]")?;
+    std::str::from_utf8(n).ok()?.parse().ok()
+}
+
+#[cfg(target_os = "linux")]
+impl Collector {
+    /// A collector reading `root` instead of `/proc` (tests).
+    #[cfg(test)]
+    pub fn new_at(root: &str) -> Collector {
+        Collector { proc_root: root.into(), ..Collector::new() }
+    }
+
+    fn collect_os(&mut self, args: bool) -> Result<Listening, String> {
+        let mut socks = Vec::new();
+        let mut read_any = false;
+        for (file, proto) in [("tcp", Proto::Tcp), ("tcp6", Proto::Tcp), ("udp", Proto::Udp), ("udp6", Proto::Udp)] {
+            if let Ok(t) = std::fs::read(format!("{}/net/{file}", self.proc_root)) {
+                read_any = true;
+                parse_proc_net(&t, proto, &mut socks);
+            }
+        }
+        if !read_any {
+            return Err(format!("cannot read {}/net/tcp", self.proc_root));
+        }
+        let now = crate::sys::mono_ns();
+        let stale = self.walked_ns == 0 || now.saturating_sub(self.walked_ns) >= WALK_TTL_NS;
+        let unknown = socks.iter().any(|s| s.inode != 0 && !self.owners.contains_key(&s.inode) && !self.orphans.contains(&s.inode));
+        if stale || unknown || !self.owners_still_hold(&socks) {
+            let want: HashSet<u64> = socks.iter().map(|s| s.inode).filter(|&i| i != 0).collect();
+            self.walk(&want);
+            self.walked_ns = now;
+        }
+        let mut l = listing(self.unreadable, "procfs");
+        let mut meta: HashMap<u32, (Option<u32>, String, Option<String>)> = HashMap::new();
+        for s in &socks {
+            let holders = self.owners.get(&s.inode).map(Vec::as_slice).unwrap_or(&[]);
+            if holders.is_empty() {
+                let mut r = Listener::new(s.proto, s.addr, s.port);
+                r.uid = s.uid;
+                l.listeners.push(r);
+                continue;
+            }
+            // a socket shared by several processes: one row each (a
+            // process with it on several descriptors: one)
+            let mut seen: Vec<u32> = Vec::with_capacity(holders.len());
+            for &(pid, _) in holders {
+                if seen.contains(&pid) {
+                    continue;
+                }
+                seen.push(pid);
+                let (ppid, name, a) = meta.entry(pid).or_insert_with(|| self.meta(pid, args)).clone();
+                let mut r = Listener::new(s.proto, s.addr, s.port);
+                r.uid = s.uid;
+                r.pid = Some(pid);
+                r.ppid = ppid;
+                r.name = name;
+                r.args = a;
+                l.listeners.push(r);
+            }
+        }
+        Ok(l)
+    }
+
+    /// Whether every kept (pid, fd) of the sockets still links to its inode.
+    fn owners_still_hold(&self, socks: &[Sock]) -> bool {
+        let mut buf = [0u8; 64];
+        socks.iter().all(|s| {
+            self.owners.get(&s.inode).is_none_or(|v| {
+                v.iter().all(|&(pid, fd)| {
+                    let p = format!("{}/{pid}/fd/{fd}", self.proc_root);
+                    readlink(&p, &mut buf).and_then(socket_inode) == Some(s.inode)
+                })
+            })
+        })
+    }
+
+    /// Walk every process's descriptors for the inodes in `want`.
+    fn walk(&mut self, want: &HashSet<u64>) {
+        self.walks += 1;
+        self.owners.clear();
+        self.orphans.clear();
+        self.unreadable = 0;
+        let Ok(dir) = std::fs::read_dir(&self.proc_root) else { return };
+        let mut buf = [0u8; 64];
+        for e in dir.flatten() {
+            let name = e.file_name();
+            let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
+            let fd_dir = format!("{}/{pid}/fd", self.proc_root);
+            let fds = match std::fs::read_dir(&fd_dir) {
+                Ok(d) => d,
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    self.unreadable += 1;
+                    continue;
+                }
+                // gone meanwhile
+                Err(_) => continue,
+            };
+            if want.is_empty() {
+                continue;
+            }
+            for f in fds.flatten() {
+                let fname = f.file_name();
+                let Some(fd) = fname.to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
+                let p = format!("{fd_dir}/{fd}");
+                if let Some(ino) = readlink(&p, &mut buf).and_then(socket_inode)
+                    && want.contains(&ino)
+                {
+                    self.owners.entry(ino).or_default().push((pid, fd));
+                }
+            }
+        }
+        self.orphans = want.iter().copied().filter(|i| !self.owners.contains_key(i)).collect();
+    }
+
+    /// A process's parent, name and (when `args`) command line.
+    fn meta(&self, pid: u32, args: bool) -> (Option<u32>, String, Option<String>) {
+        let stat = std::fs::read(format!("{}/{pid}/stat", self.proc_root)).unwrap_or_default();
+        let (ppid, name) = match crate::procs::parse_stat(&stat) {
+            Some(f) => (u32::try_from(f.ppid).ok(), String::from_utf8_lossy(f.comm).into_owned()),
+            None => (None, String::new()),
+        };
+        let a = args
+            .then(|| std::fs::read(format!("{}/{pid}/cmdline", self.proc_root)).ok())
+            .flatten()
+            .map(|raw| crate::procs::cmdline(&raw, 4096))
+            .map(|s| cut_args(&s));
+        (ppid, name, a)
+    }
+}
+
+/// The target of the link at `path` into `buf`.
+#[cfg(target_os = "linux")]
+fn readlink<'a>(path: &str, buf: &'a mut [u8]) -> Option<&'a [u8]> {
+    let c = std::ffi::CString::new(path).ok()?;
+    // SAFETY: c is NUL-terminated; buf holds buf.len() bytes.
+    let n = unsafe { libc::readlink(c.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    (n > 0).then(|| &buf[..n as usize])
+}
+
+// ---------------------------------------------------------------- macOS
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use super::*;
+    use crate::collect::darwin as d;
+
+    unsafe extern "C" {
+        fn proc_pidfdinfo(pid: libc::c_int, fd: libc::c_int, flavor: libc::c_int, buf: *mut libc::c_void, size: libc::c_int) -> libc::c_int;
+    }
+
+    const PROC_PIDLISTFDS: i32 = 1;
+    const PROX_FDTYPE_SOCKET: u32 = 2;
+    const PROC_PIDFDSOCKETINFO: i32 = 3;
+    /// sizeof(struct socket_fdinfo), and the offsets in it of what is read
+    /// (xnu's bsd/sys/proc_info.h; the same on arm64 and x86_64)
+    const SFI_SIZE: usize = 792;
+    const SOI_PROTOCOL: usize = 24 + 156;
+    const SOI_KIND: usize = 24 + 232;
+    const SOI_PROTO: usize = 24 + 240;
+    const INSI_FPORT: usize = SOI_PROTO;
+    const INSI_LPORT: usize = SOI_PROTO + 4;
+    const INSI_VFLAG: usize = SOI_PROTO + 24;
+    const INSI_LADDR: usize = SOI_PROTO + 48;
+    const TCPSI_STATE: usize = SOI_PROTO + 80;
+    const SOCKINFO_IN: i32 = 1;
+    const SOCKINFO_TCP: i32 = 2;
+    const TSI_S_LISTEN: i32 = 1;
+    const INI_IPV6: u8 = 2;
+
+    fn i32_at(b: &[u8], at: usize) -> i32 {
+        i32::from_ne_bytes(b[at..at + 4].try_into().unwrap_or_default())
+    }
+
+    /// A listening socket from a `socket_fdinfo`, if it is one.
+    pub fn decode(b: &[u8], pid: u32) -> Option<Sock> {
+        if b.len() < SFI_SIZE {
+            return None;
+        }
+        let kind = i32_at(b, SOI_KIND);
+        let proto = match kind {
+            SOCKINFO_TCP if i32_at(b, TCPSI_STATE) == TSI_S_LISTEN => Proto::Tcp,
+            SOCKINFO_IN if i32_at(b, SOI_PROTOCOL) == libc::IPPROTO_UDP && i32_at(b, INSI_FPORT) == 0 => Proto::Udp,
+            _ => return None,
+        };
+        // ports are in network order in the low 16 bits
+        let port = u16::from_be(i32_at(b, INSI_LPORT) as u16);
+        let la: [u8; 16] = b[INSI_LADDR..INSI_LADDR + 16].try_into().ok()?;
+        let addr = if b[INSI_VFLAG] & INI_IPV6 != 0 {
+            IpAddr::from(la)
+        } else {
+            // struct in4in6_addr: 12 bytes of padding, then the address
+            IpAddr::from(<[u8; 4]>::try_from(&la[12..16]).ok()?)
+        };
+        // the socket's own stat has no owner (uid 0): the process's is
+        // looked up with its name
+        Some(Sock { proto, addr, port, uid: None, inode: 0, pid: Some(pid) })
+    }
+
+    /// Every listening socket of the processes this one may look into, and
+    /// the number it may not.
+    pub fn scan(out: &mut Vec<Sock>) -> u32 {
+        let mut pids = Vec::with_capacity(1024);
+        let mut fds: Vec<u32> = vec![0; 2 * 256];
+        let mut sfi = vec![0u8; SFI_SIZE];
+        let mut unreadable = 0;
+        for &pid in d::list_all_pids(&mut pids) {
+            if pid <= 0 {
+                continue;
+            }
+            let cnt = loop {
+                let bytes = (fds.len() * 4) as i32;
+                // SAFETY: fds holds `bytes` bytes.
+                let n = unsafe { d::proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), bytes) };
+                if n <= 0 {
+                    break None;
+                }
+                if n >= bytes && fds.len() < 2 * 65536 {
+                    fds.resize(fds.len() * 4, 0);
+                    continue;
+                }
+                break Some(n as usize / 8);
+            };
+            let Some(cnt) = cnt else {
+                // EPERM: another user's; ESRCH: gone meanwhile
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
+                    unreadable += 1;
+                }
+                continue;
+            };
+            for i in 0..cnt {
+                if fds[2 * i + 1] != PROX_FDTYPE_SOCKET {
+                    continue;
+                }
+                let fd = fds[2 * i] as i32;
+                // SAFETY: sfi holds SFI_SIZE bytes.
+                let n = unsafe { proc_pidfdinfo(pid, fd, PROC_PIDFDSOCKETINFO, sfi.as_mut_ptr().cast(), SFI_SIZE as i32) };
+                if n as usize == SFI_SIZE
+                    && let Some(s) = decode(&sfi, pid as u32)
+                {
+                    out.push(s);
+                }
+            }
+        }
+        // a socket on several descriptors of one process: once
+        out.sort_by_key(|a| (a.proto, a.port, a.addr, a.pid));
+        out.dedup();
+        unreadable
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use mac::scan as mac_scan;
+
+#[cfg(target_os = "macos")]
+impl Collector {
+    fn collect_os(&mut self, args: bool) -> Result<Listening, String> {
+        // the root helper sees every process; without it, our own
+        let mut socks = Vec::new();
+        let now = crate::sys::mono_ns();
+        let asked = (now >= self.helper_skip_ns).then(|| self.helper.listening()).flatten();
+        let (unreadable, source) = match asked {
+            Some(Some((s, u))) => {
+                socks = s;
+                (u, "helper")
+            }
+            other => {
+                if matches!(other, Some(None)) {
+                    self.helper_skip_ns = now + 600_000_000_000;
+                }
+                (mac::scan(&mut socks), "libproc")
+            }
+        };
+        let mut pids: Vec<i32> = socks.iter().filter_map(|s| s.pid).map(|p| p as i32).collect();
+        pids.sort_unstable();
+        pids.dedup();
+        // pid → (uid, ppid, name, args)
+        type Meta = (Option<u32>, Option<u32>, String, Option<String>);
+        let mut meta: std::collections::HashMap<i32, Meta> = std::collections::HashMap::new();
+        // the helper takes at most MAX_META_PIDS a query
+        let from_helper = if source == "helper" {
+            pids.chunks(crate::macos_helper::MAX_META_PIDS).map(|c| self.helper.meta(c, args)).collect::<Option<Vec<_>>>().map(|v| v.concat())
+        } else {
+            None
+        };
+        match from_helper {
+            Some(rows) => {
+                for r in rows {
+                    let a = args.then(|| cut_args(&r.args)).filter(|a| !a.is_empty());
+                    meta.insert(r.pid, (Some(r.uid), u32::try_from(r.ppid).ok(), r.name, a));
+                }
+            }
+            None => {
+                let mut buf = Vec::new();
+                for &pid in &pids {
+                    let m = crate::procs::mac_meta(pid, args.then_some(&mut buf));
+                    let a = args.then(|| cut_args(&m.args)).filter(|a| !a.is_empty());
+                    meta.insert(pid, (m.ids.map(|i| i.0), m.ids.map(|i| i.1 as u32), m.name, a));
+                }
+            }
+        }
+        let mut l = listing(unreadable, source);
+        for s in socks {
+            let mut r = Listener::new(s.proto, s.addr, s.port);
+            r.uid = s.uid;
+            r.pid = s.pid;
+            if let Some((uid, ppid, name, a)) = s.pid.and_then(|p| meta.get(&(p as i32))) {
+                r.uid = r.uid.or(*uid);
+                r.ppid = *ppid;
+                r.name = name.clone();
+                r.args = a.clone();
+            }
+            l.listeners.push(r);
+        }
+        Ok(l)
+    }
+}
+
+/// The helper's `S` answer: one line per socket, `proto addr port pid uid`,
+/// then `unreadable N`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn format_helper(out: &mut String, socks: &[Sock], unreadable: u32) {
+    use std::fmt::Write as _;
+    for s in socks {
+        let _ = writeln!(out, "{}\t{}\t{}\t{}\t{}", s.proto.name(), s.addr, s.port, s.pid.unwrap_or(0), s.uid.map_or(-1, i64::from));
+    }
+    let _ = writeln!(out, "unreadable\t{unreadable}");
+}
+
+/// Parse the helper's `S` answer; None when it is not one (an older
+/// helper answers `err unknown`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn parse_helper(text: &str) -> Option<(Vec<Sock>, u32)> {
+    let mut socks = Vec::new();
+    let mut unreadable = None;
+    for line in text.split('\n') {
+        if line.is_empty() {
+            break;
+        }
+        if let Some(n) = line.strip_prefix("unreadable\t") {
+            unreadable = n.trim().parse().ok();
+            continue;
+        }
+        let mut f = line.split('\t');
+        let (Some(proto), Some(addr), Some(port), Some(pid), Some(uid)) = (
+            f.next().and_then(Proto::from_name),
+            f.next().and_then(|s| s.parse().ok()),
+            f.next().and_then(|s| s.parse().ok()),
+            f.next().and_then(|s| s.parse::<u32>().ok()),
+            f.next().and_then(|s| s.parse::<i64>().ok()),
+        ) else {
+            continue;
+        };
+        socks.push(Sock { proto, addr, port, uid: u32::try_from(uid).ok(), inode: 0, pid: (pid > 0).then_some(pid) });
+    }
+    Some((socks, unreadable?))
+}
+
+// ---------------------------------------------------------------- Windows
+
+#[cfg(windows)]
+impl Collector {
+    fn collect_os(&mut self, args: bool) -> Result<Listening, String> {
+        let socks = crate::win::net::listening().map_err(|e| format!("GetExtendedTcpTable: {e}"))?;
+        let mut procs: std::collections::HashMap<u32, (u32, String)> = std::collections::HashMap::new();
+        let mut buf = Vec::new();
+        crate::win::procs::scan(&mut buf, |p| {
+            procs.insert(p.pid, (p.ppid, p.name));
+        });
+        let mut l = listing(0, "iphlpapi");
+        let mut cmd_buf = Vec::new();
+        let mut cmds: std::collections::HashMap<u32, Option<String>> = std::collections::HashMap::new();
+        for s in socks {
+            let mut r = Listener::new(s.proto, s.addr, s.port);
+            r.pid = s.pid;
+            if let Some(pid) = s.pid {
+                if let Some((ppid, name)) = procs.get(&pid) {
+                    r.ppid = Some(*ppid);
+                    r.name = name.clone();
+                }
+                if args {
+                    r.args = cmds.entry(pid).or_insert_with(|| crate::win::command_line(pid, &mut cmd_buf).map(|a| cut_args(&a))).clone();
+                }
+            }
+            l.listeners.push(r);
+        }
+        Ok(l)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proc_net_lines() {
+        let tcp = b"  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1E61 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 123456 1 0000000000000000 100 0 0 10 0
+   1: 0100007F:1E61 0100007F:D3C2 01 00000000:00000000 00:00000000 00000000  1000        0 99 1 0000000000000000 20 4 30 10 -1
+   2: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 777 1 0000000000000000 100 0 0 10 0
+";
+        let mut v = Vec::new();
+        parse_proc_net(tcp, Proto::Tcp, &mut v);
+        assert_eq!(v.len(), 2, "the established one is left out");
+        assert_eq!((v[0].addr, v[0].port, v[0].uid, v[0].inode), ("127.0.0.1".parse().unwrap(), 7777, Some(1000), 123456));
+        assert_eq!((v[1].addr, v[1].port, v[1].uid, v[1].inode), ("0.0.0.0".parse().unwrap(), 22, Some(0), 777));
+        // IPv6: four host-order words
+        let tcp6 = b"  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000000000000000000001000000:1E61 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000   501        0 42 1 0000000000000000 100 0 0 10 0
+";
+        let mut v = Vec::new();
+        parse_proc_net(tcp6, Proto::Tcp, &mut v);
+        if cfg!(target_endian = "little") {
+            assert_eq!(v[0].addr, "::1".parse::<IpAddr>().unwrap());
+        }
+        assert_eq!((v[0].port, v[0].inode), (7777, 42));
+        // UDP: unconnected only
+        let udp = b"   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops
+  1: 00000000:14E9 00000000:0000 07 00000000:00000000 00:00000000 00000000   101        0 555 2 0000000000000000 0
+  2: 0100007F:A1B2 0100007F:0035 01 00000000:00000000 00:00000000 00000000  1000        0 556 2 0000000000000000 0
+";
+        let mut v = Vec::new();
+        parse_proc_net(udp, Proto::Udp, &mut v);
+        assert_eq!(v.len(), 1);
+        assert_eq!((v[0].proto, v[0].port, v[0].inode), (Proto::Udp, 5353, 555));
+        assert_eq!(socket_inode(b"socket:[555]"), Some(555));
+        assert_eq!(socket_inode(b"pipe:[555]"), None);
+        assert!(parse_hex_addr(b"0100007F").is_none());
+    }
+
+    #[test]
+    fn helper_wire_round_trip() {
+        let s = vec![
+            Sock { proto: Proto::Tcp, addr: "::".parse().unwrap(), port: 22, uid: Some(0), inode: 0, pid: Some(1) },
+            Sock { proto: Proto::Udp, addr: "127.0.0.1".parse().unwrap(), port: 53, uid: None, inode: 0, pid: None },
+        ];
+        let mut t = String::new();
+        format_helper(&mut t, &s, 3);
+        t.push('\n');
+        assert_eq!(parse_helper(&t), Some((s, 3)));
+        assert_eq!(parse_helper("err unknown\n\n"), None);
+    }
+
+    /// A socket this process listens on is found, with this process.
+    #[test]
+    fn finds_our_own_listener() {
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let uport = udp.local_addr().unwrap().port();
+        let mut c = Collector::new();
+        let l = c.collect(true).unwrap();
+        let me = std::process::id();
+        let find = |p: Proto, port: u16| l.listeners.iter().find(|r| r.proto == p && r.port == port && r.pid == Some(me));
+        let r = find(Proto::Tcp, port).unwrap_or_else(|| panic!("tcp {port} not in {:?}", l.listeners));
+        assert_eq!(r.addr, "127.0.0.1".parse::<IpAddr>().unwrap());
+        assert!(!r.name.is_empty());
+        assert!(r.args.is_some(), "args when asked");
+        assert!(find(Proto::Udp, uport).is_some(), "udp {uport}");
+        assert!(l.time > 0);
+        let l = c.collect(false).unwrap();
+        assert!(l.listeners.iter().all(|r| r.args.is_none()), "no args unless asked");
+        // a closed one is gone
+        drop(tcp);
+        let l = c.collect(false).unwrap();
+        assert!(!l.listeners.iter().any(|r| r.proto == Proto::Tcp && r.port == port && r.pid == Some(me)));
+    }
+
+    /// Linux, on a made-up /proc: the walk finds the holder, a second
+    /// request checks the kept link instead of walking, a link that
+    /// changed walks again, and a socket nobody holds has no process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_cache_on_a_fake_proc() {
+        let dir = crate::store::TmpDir::new("lsn");
+        let root = dir.0.to_str().unwrap().to_string();
+        std::fs::create_dir_all(format!("{root}/net")).unwrap();
+        std::fs::write(
+            format!("{root}/net/tcp"),
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 00000000:0050 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 100 1 0\n   1: 00000000:0051 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 101 1 0\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(format!("{root}/42/fd")).unwrap();
+        std::os::unix::fs::symlink("socket:[100]", format!("{root}/42/fd/3")).unwrap();
+        std::os::unix::fs::symlink("/dev/null", format!("{root}/42/fd/0")).unwrap();
+        std::fs::write(format!("{root}/42/stat"), "42 (srv) S 7 42 42 0 -1 0 0 0 0 0 1 1 0 0 20 0 1 0 100 0 0").unwrap();
+        std::fs::write(format!("{root}/42/cmdline"), "srv\0-p\080\0").unwrap();
+        let mut c = Collector::new_at(&root);
+        let l = c.collect(true).unwrap();
+        assert_eq!(c.walks, 1);
+        assert_eq!(l.listeners.len(), 2);
+        let r = &l.listeners[0];
+        assert_eq!((r.port, r.pid, r.ppid, r.uid, r.name.as_str(), r.args.as_deref()), (80, Some(42), Some(7), Some(1000), "srv", Some("srv -p 80")));
+        let r = &l.listeners[1];
+        assert_eq!((r.port, r.pid, r.uid), (81, None, Some(0)));
+        // nothing changed: the kept link is checked, no walk
+        c.collect(false).unwrap();
+        assert_eq!(c.walks, 1);
+        // the descriptor now holds another socket: walk again
+        std::fs::remove_file(format!("{root}/42/fd/3")).unwrap();
+        std::os::unix::fs::symlink("socket:[555]", format!("{root}/42/fd/3")).unwrap();
+        let l = c.collect(false).unwrap();
+        assert_eq!(c.walks, 2);
+        assert!(l.listeners.iter().all(|r| r.pid.is_none()));
+        // a missing /proc/net is an error
+        assert!(Collector::new_at(&format!("{root}/nope")).collect(false).is_err());
+    }
+
+    /// Linux: a second request with the same sockets reads the kept links
+    /// instead of walking every process again; a new socket walks.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_walks_only_when_needed() {
+        let _a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = Collector::new();
+        c.collect(false).unwrap();
+        let w = c.walks;
+        c.collect(false).unwrap();
+        // another test's sockets may come and go meanwhile: at most one more
+        assert!(c.walks <= w + 1);
+        let b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = b.local_addr().unwrap().port();
+        let w = c.walks;
+        let l = c.collect(false).unwrap();
+        assert!(c.walks > w, "a new socket walks");
+        assert!(l.listeners.iter().any(|r| r.port == port && r.pid == Some(std::process::id())));
+    }
+}

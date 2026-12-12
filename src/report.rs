@@ -1723,6 +1723,158 @@ fn export_rows(src: &mut Source, plan: &ExportPlan, params: Params, sink: &mut d
     Ok(())
 }
 
+// ---------------------------------------------------------------- ports
+
+/// `bedside ports`: the listening TCP and UDP sockets and their processes,
+/// from the daemon (`t`), or read here when no daemon runs.
+pub fn ports(cfg: &Config, host: Option<&str>, as_json: bool) -> io::Result<()> {
+    let l = listening(cfg, host)?;
+    let text = if as_json { ports_json(&l) } else { ports_table(&l) };
+    write_out(&text)
+}
+
+fn listening(cfg: &Config, host: Option<&str>) -> io::Result<proto::listening::Listening> {
+    let (addr, token) = match host {
+        Some(h) => cfg.hosts.iter().find(|x| x.name == h).map_or((h, ""), |x| (x.addr.as_str(), x.token.as_str())),
+        None => (cfg.socket.as_str(), ""),
+    };
+    match crate::auth::open(addr, token, 5000) {
+        Ok(mut cn) => {
+            let mut b = Vec::new();
+            proto::simple(&mut b, proto::req::LISTENING);
+            match cn.request(&b, resp::LISTENING, proto::ms(30_000)) {
+                Ok(p) => Ok(proto::listening::parse(&p)?),
+                Err(proto::ConnError::Server(e)) if e.name() == proto::err::UNKNOWN_REQUEST => {
+                    elog!("{addr}: the daemon is older than the listening-sockets request; upgrade bedside there");
+                    Err(io::Error::new(io::ErrorKind::Unsupported, "UnknownRequest"))
+                }
+                Err(e) => Err(e.into()),
+            }
+        }
+        Err(proto::ConnError::Auth(m)) => {
+            elog!("{addr}: auth failed: {}", proto::why(&m));
+            Err(io::Error::new(io::ErrorKind::InvalidInput, "AuthFailed"))
+        }
+        Err(e) if host.is_some() => {
+            elog!("cannot connect to {addr}");
+            Err(e.into())
+        }
+        // no daemon here: read them ourselves
+        Err(_) => crate::listening::Collector::new().collect(true).map_err(io::Error::other),
+    }
+}
+
+fn ports_table(l: &proto::listening::Listening) -> String {
+    let rows: Vec<[String; 6]> = l
+        .listeners
+        .iter()
+        .map(|r| {
+            let n = |v: Option<u32>| v.map_or("-".to_string(), |v| v.to_string());
+            // from another host's daemon too: no terminal escapes
+            let name = if r.name.is_empty() { "-".to_string() } else { crate::procs::no_controls(r.name.clone(), '?') };
+            let args = crate::procs::no_controls(r.args.clone().unwrap_or_default(), ' ');
+            [r.proto.name().to_string(), r.addr.to_string(), r.port.to_string(), n(r.pid), name, args]
+        })
+        .collect();
+    let head = ["PROTO", "ADDRESS", "PORT", "PID", "PROCESS", "COMMAND"];
+    let mut w = head.map(str::len);
+    for r in &rows {
+        for (i, c) in r.iter().enumerate().take(5) {
+            w[i] = w[i].max(c.chars().count());
+        }
+    }
+    let mut o = String::new();
+    let line = |o: &mut String, cells: [&str; 6]| {
+        for (i, c) in cells.iter().enumerate().take(5) {
+            // numbers right-aligned
+            if i == 2 || i == 3 {
+                let _ = write!(o, "{c:>width$}  ", width = w[i]);
+            } else {
+                let _ = write!(o, "{c:<width$}  ", width = w[i]);
+            }
+        }
+        o.push_str(cells[5]);
+        let end = o.trim_end().len();
+        o.truncate(end);
+        o.push('\n');
+    };
+    line(&mut o, head);
+    for r in &rows {
+        line(&mut o, [&r[0], &r[1], &r[2], &r[3], &r[4], &r[5]]);
+    }
+    if l.more > 0 {
+        let _ = writeln!(o, "({} more not shown)", l.more);
+    }
+    if !l.complete {
+        // the host's OS, from where its list came, not this build's
+        let mac = matches!(l.source.as_str(), "libproc" | "helper");
+        let _ = writeln!(
+            o,
+            "({} processes of other users could not be read: their sockets {}; run the daemon as root{} to see them)",
+            l.unreadable,
+            if mac { "are missing" } else { "show no process" },
+            if l.source == "libproc" { " or install the macOS helper" } else { "" }
+        );
+    }
+    o
+}
+
+fn ports_json(l: &proto::listening::Listening) -> String {
+    let mut o = format!("{{\"t\":{},\"complete\":{},\"unreadable\":{},\"more\":{},\"source\":", l.time, l.complete, l.unreadable, l.more);
+    json::write_str(&mut o, &l.source);
+    o.push_str(",\"listening\":[");
+    let n = |v: Option<u32>| v.map_or("null".to_string(), |v| v.to_string());
+    for (i, r) in l.listeners.iter().enumerate() {
+        if i > 0 {
+            o.push(',');
+        }
+        let _ = write!(
+            o,
+            "{{\"proto\":\"{}\",\"addr\":\"{}\",\"port\":{},\"pid\":{},\"ppid\":{},\"uid\":{},\"name\":",
+            r.proto.name(),
+            r.addr,
+            r.port,
+            n(r.pid),
+            n(r.ppid),
+            n(r.uid)
+        );
+        json::write_str(&mut o, &r.name);
+        o.push_str(",\"args\":");
+        match &r.args {
+            Some(a) => json::write_str(&mut o, a),
+            None => o.push_str("null"),
+        }
+        o.push('}');
+    }
+    o.push_str("]}\n");
+    o
+}
+
+#[cfg(test)]
+mod ports_tests {
+    use super::*;
+
+    /// Names and command lines lose their control characters; the note
+    /// follows the host's OS (its source), not this build's.
+    #[test]
+    fn ports_table_is_safe_and_names_the_hosts_limits() {
+        let mut l = proto::listening::Listening::default();
+        let mut r = proto::listening::Listener::new(proto::listening::Proto::Tcp, "::1".parse().unwrap(), 80);
+        r.name = "ev\u{1b}[2Jil".into();
+        r.args = Some("x\u{9b}31m y".into());
+        l.listeners.push(r);
+        l.complete = false;
+        l.unreadable = 3;
+        l.source = "procfs".into();
+        let t = ports_table(&l);
+        assert!(!t.contains('\u{1b}') && !t.contains('\u{9b}'), "{t:?}");
+        assert!(t.contains("show no process") && !t.contains("helper"), "{t}");
+        l.source = "libproc".into();
+        let t = ports_table(&l);
+        assert!(t.contains("are missing") && t.contains("macOS helper"), "{t}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
