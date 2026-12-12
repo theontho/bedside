@@ -32,7 +32,8 @@ pub fn parse_iso(s: &str) -> Option<i64> {
     if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') || b[13] != b':' || b[16] != b':' {
         return None;
     }
-    let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    // digits only: `parse` would take "-026" or "+1" as numbers
+    let n = |r: std::ops::Range<usize>| s.get(r).filter(|t| t.bytes().all(|c| c.is_ascii_digit()))?.parse::<i64>().ok();
     let (y, mo, d, h, mi, se) = (n(0..4)?, n(5..7)?, n(8..10)?, n(11..13)?, n(14..16)?, n(17..19)?);
     if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 60 {
         return None;
@@ -49,7 +50,12 @@ pub fn parse_iso(s: &str) -> Option<i64> {
     match b.get(i) {
         Some(&c) if c == b'+' || c == b'-' => {
             let zh = n(i + 1..i + 3)?;
-            let zm = if b.get(i + 3) == Some(&b':') { n(i + 4..i + 6)? } else { n(i + 3..i + 5).unwrap_or(0) };
+            // "+02:00", "+0200" or "+02": minutes that are there must be digits
+            let zm = match b.get(i + 3) {
+                Some(b':') => n(i + 4..i + 6)?,
+                Some(_) => n(i + 3..i + 5)?,
+                None => 0,
+            };
             let off = zh * 3600 + zm * 60;
             t += if c == b'+' { -off } else { off };
         }
