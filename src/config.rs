@@ -95,6 +95,9 @@ pub struct Config {
     pub agent_details: String,
     /// [agent_prices] model = "in, out, cache_read[, write_5m, write_1h]" (USD/Mtok)
     pub agent_prices: Vec<(String, [f64; 5])>,
+    /// Settings that turn on a feature this build leaves out, switched off
+    /// (`crate::features::fit_config`): main prints them as warnings
+    pub warnings: Vec<String>,
 }
 
 impl Default for Config {
@@ -117,7 +120,7 @@ impl Default for Config {
             plug: Plug::default(),
             agent_coord_dir: PathBuf::new(),
             cgroup_root: PathBuf::new(),
-            jobs: true,
+            jobs: cfg!(feature = "jobs"),
             style: "btop".into(),
             mouse: true,
             proc_args: "local".into(),
@@ -128,12 +131,13 @@ impl Default for Config {
             theme_entries: Vec::new(),
             cache_ttl: 900,
             thresholds: Vec::new(),
-            agents: true,
+            agents: cfg!(feature = "agents"),
             agents_retention: 365 * 86400,
             agents_scan: 5,
             agents_read_kib: 4096,
             agent_details: "local".into(),
             agent_prices: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 }
@@ -362,6 +366,7 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
         let val = unquote(val_raw);
         apply_kv(cfg, &section, key, val, val_raw).map_err(|e| format!("line {}: {e}", lineno + 1))?;
     }
+    crate::features::fit_config(cfg);
     Ok(())
 }
 
@@ -611,6 +616,7 @@ pub fn load_storage(path: &std::path::Path) -> io::Result<Storage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "net")]
     #[test]
     fn config_parse() {
         let mut cfg = Config::default();
@@ -668,8 +674,11 @@ url = "http://192.0.2.10"
         apply(&mut cfg, "agents = false\n[api]\nagent_details = \"none\"\n[retention]\nagents = 7\n[agents]\nscan_seconds = 10\n[agent_prices]\n\"gpt-x\" = \"1, 8, 0.1\"\n").unwrap();
         assert!(!cfg.agents);
         assert_eq!((cfg.agent_details.as_str(), cfg.agents_retention, cfg.agents_scan), ("none", 7 * 86400, 10));
-        assert_eq!(cfg.agent_prices, [("gpt-x".to_string(), [1.0, 8.0, 0.1, 1.25, 2.0])]);
-        assert!(apply(&mut cfg, "[agent_prices]\nm = \"cheap\"").is_err());
+        // [agent_prices] is read only with agent tracking built in
+        if cfg!(feature = "agents") {
+            assert_eq!(cfg.agent_prices, [("gpt-x".to_string(), [1.0, 8.0, 0.1, 1.25, 2.0])]);
+            assert!(apply(&mut cfg, "[agent_prices]\nm = \"cheap\"").is_err());
+        }
         assert_eq!((cfg.auth.as_str(), cfg.tokens.to_str().unwrap()), ("off", "/etc/t"));
     }
 
@@ -780,7 +789,8 @@ url = "http://192.0.2.10"
         );
         let after = load(Some(p.to_str().unwrap())).unwrap();
         assert_eq!(Storage::of(&after), st);
-        assert_eq!((after.price_per_kwh, after.agents_retention, after.hosts.len()), (Some(0.3), 7 * 86400, 1));
+        // a TCP host needs the net feature
+        assert_eq!((after.price_per_kwh, after.agents_retention, after.hosts.len()), (Some(0.3), 7 * 86400, cfg!(feature = "net") as usize));
         // no file yet: sections are created; unchanged settings write nothing
         let q = dir.0.join("new.toml");
         let mut s2 = Storage::of(&Config::default());

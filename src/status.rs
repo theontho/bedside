@@ -42,7 +42,11 @@ pub fn status(cfg: &Config) -> io::Result<()> {
     if let Some(w) = sys::file_size(cfg.data_dir.join("wal")) {
         let _ = writeln!(o, "wal        {}", sys::human_bytes(w as f64));
     }
-    storage(&mut o, cfg, now);
+    if cfg!(feature = "storage") {
+        storage(&mut o, cfg, now);
+    } else {
+        let _ = writeln!(o, "storage    none: the daemon keeps the last hour in memory (built without the storage feature)");
+    }
     print(&o)
 }
 
@@ -357,6 +361,7 @@ mod tests {
     /// series of the shapes the codec encodes differently: constant,
     /// counters, noise, large and negative values, gaps. CI runs it with
     /// the other tests; `bedside fuzz-chunks -n N` runs more.
+    #[cfg(feature = "storage")]
     #[test]
     fn fuzz_chunks_over_sealed_chunks() {
         use crate::db::Db;

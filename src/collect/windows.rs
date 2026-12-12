@@ -88,6 +88,9 @@ struct Net {
 
 pub struct Win {
     pub shared: Shared,
+    /// count agent processes (`ag.*`): off with agent tracking off, so
+    /// no process name is read for them (`set_count_agents`)
+    count_agents: bool,
     id: Ids,
     core_ids: Vec<u32>,
     prev: Vec<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION>,
@@ -136,8 +139,15 @@ fn damp(load: &mut [f64; 3], n: f64, dt: f64) {
 }
 
 impl Win {
+    /// Count agent processes by name (`ag.*`); off, the process count
+    /// reads no names and the `ag.*` series stay empty.
+    pub fn set_count_agents(&mut self, on: bool) {
+        self.count_agents = on;
+    }
+
     pub fn new(reg: &mut Registry) -> io::Result<Win> {
         let mut w = Win {
+            count_agents: true,
             shared: Shared::default(),
             id: Ids::default(),
             core_ids: Vec::new(),
@@ -321,11 +331,12 @@ impl Win {
     fn sample_procs(&mut self, s: &mut Sample, dt: f64) {
         let (mut n, mut run) = (0i64, 0u32);
         let mut ag = [0i64; 3];
+        let count_agents = self.count_agents;
         let mut buf = std::mem::take(&mut self.proc_buf);
         let ok = crate::win::procs::scan_brief(&mut buf, |name, runnable| {
             n += 1;
             run += runnable;
-            if let Some(k) = agent_kind_utf16(name) {
+            if count_agents && let Some(k) = agent_kind_utf16(name) {
                 ag[k] += 1;
             }
         });
@@ -339,8 +350,10 @@ impl Win {
         }
         s.set(self.id.procs, n);
         s.set(self.id.run, run as i64);
-        for (&id, &c) in self.id.ag.iter().zip(&ag) {
-            s.set(id, c);
+        if count_agents {
+            for (&id, &c) in self.id.ag.iter().zip(&ag) {
+                s.set(id, c);
+            }
         }
         let r = run as f64;
         let load = self.load.get_or_insert([r; 3]);

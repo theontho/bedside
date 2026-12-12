@@ -134,7 +134,12 @@ impl<'c> State<'c> {
             };
             v.base = st;
             v.edit = st;
-            if storageview::from_info(|k| self.info.get(k).map(str::to_string)).is_none() {
+            if self.info.get("storage") == Some("memory") {
+                // a live-only daemon (built without storage): nothing on disk
+                v.msg = "no history on disk: this daemon keeps the last hour in memory (built without the storage feature)".into();
+            } else if !cfg!(feature = "storage") {
+                v.msg = "this bedside was built without the storage feature".into();
+            } else if storageview::from_info(|k| self.info.get(k).map(str::to_string)).is_none() {
                 let c = self.cfg;
                 v.local_use = Some(crate::budget::usage(&c.data_dir, &c.tiers, c.jobs_retention, &c.budgets, sys::now()));
             }

@@ -374,11 +374,7 @@ fn dot_git(p: &Path) -> Option<(String, String)> {
     Some((p.to_string_lossy().into_owned(), String::new()))
 }
 
-/// The last path component ("" stays "").
-pub fn base(p: &str) -> &str {
-    let t = p.trim_end_matches('/');
-    t.rsplit('/').next().unwrap_or(t)
-}
+pub use crate::textfmt::base;
 
 fn q(s: &str) -> String {
     json::quote(s)
@@ -452,6 +448,13 @@ impl Tracker {
     }
 
     /// Kinds that have logs on this host (the info key `agents`).
+    /// The info's `agents=` value: the kinds whose logs exist here, or
+    /// "none".
+    pub fn info_value(&self) -> String {
+        let k: Vec<&str> = self.kinds_present().iter().map(|k| k.name()).collect();
+        if k.is_empty() { "none".to_string() } else { k.join(",") }
+    }
+
     pub fn kinds_present(&self) -> Vec<Kind> {
         let mut k: Vec<Kind> = self.files.iter().filter_map(|f| f.kind).collect();
         k.sort();

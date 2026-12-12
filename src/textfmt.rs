@@ -1,5 +1,6 @@
 //! Text formatting shared by the TUI, reports and agents: stack strings
-//! (`SBuf`, `sf!`), compact sizes and counts, money.
+//! (`SBuf`, `sf!`), compact sizes and counts, money, ages, repository and
+//! model labels.
 
 use std::fmt;
 use std::ops::Deref;
@@ -100,4 +101,30 @@ pub fn money(c: Option<f64>) -> String {
         Some(c) => format!("${:.2}", c),
         None => "-".into(),
     }
+}
+
+/// "3m", "2h05m", "4d02h".
+pub fn age(s: i64) -> crate::sys::Dur {
+    crate::sys::Dur { s: s.max(0) as u64, secs: false, days_from: 86400 }
+}
+
+/// The last path component ("" stays "").
+pub fn base(p: &str) -> &str {
+    let t = p.trim_end_matches('/');
+    t.rsplit('/').next().unwrap_or(t)
+}
+
+/// The repository column: its last component, with the worktree.
+pub fn repo_label(repo: &str, wt: &str) -> String {
+    let b = base(repo);
+    match (b.is_empty(), wt.is_empty()) {
+        (true, _) => "-".into(),
+        (false, true) => b.to_string(),
+        (false, false) => format!("{b} ({wt})"),
+    }
+}
+
+/// Model names without the vendor prefix ("claude-opus-5-5" -> "opus-5-5").
+pub fn short_model(m: &str) -> &str {
+    m.strip_prefix("claude-").unwrap_or(m)
 }

@@ -16,6 +16,9 @@ use std::io::{self, Write};
 /// averages, so they are exact while one bucket holds one sample).
 const MAX_BUCKETS: i64 = 50_000;
 
+/// Why there is no history without a daemon in a build without storage.
+pub const NO_FILES: &str = "this bedside was built without the storage feature, so it has no files to read without one";
+
 fn bad_args(msg: String) -> io::Error {
     elog!("{msg}");
     io::Error::new(io::ErrorKind::InvalidInput, msg)
@@ -24,6 +27,7 @@ fn bad_args(msg: String) -> io::Error {
 pub struct Source<'a> {
     cfg: &'a Config,
     conn: Option<Conn>,
+    #[cfg(feature = "storage")]
     wal: Option<(crate::db::Db, crate::series::Registry)>,
     info: String,
     pub names: Vec<String>,
@@ -57,7 +61,16 @@ impl<'a> Source<'a> {
                     names.push(proto::read_str16(&mut r).map_err(corrupt)?.to_string());
                     r.u32le().map_err(corrupt)?;
                 }
-                let mut s = Source { cfg, conn: Some(cn), wal: None, info, names, interval: 1, label: String::new() };
+                let mut s = Source {
+                    cfg,
+                    conn: Some(cn),
+                    #[cfg(feature = "storage")]
+                    wal: None,
+                    info,
+                    names,
+                    interval: 1,
+                    label: String::new(),
+                };
                 s.interval = remote_interval(s.num("interval"));
                 s.label = s.get("host").unwrap_or(addr).to_string();
                 Ok(s)
@@ -75,9 +88,23 @@ impl<'a> Source<'a> {
                 if let Some(p) = cfg.price_per_kwh {
                     let _ = writeln!(info, "price_per_kwh={p}");
                 }
+                #[cfg(feature = "storage")]
                 let wal = crate::db::Db::read_wal(&cfg.data_dir, cfg.tiers);
+                #[cfg(feature = "storage")]
                 let names = local_names(&cfg.data_dir, wal.as_ref().map(|(_, r)| r));
-                Ok(Source { cfg, conn: None, wal, info, names, interval: cfg.interval, label: format!("{} (files, no daemon)", sys::hostname()) })
+                // no files to read: only the agents and jobs answers work
+                #[cfg(not(feature = "storage"))]
+                let names = Vec::new();
+                Ok(Source {
+                    cfg,
+                    conn: None,
+                    #[cfg(feature = "storage")]
+                    wal,
+                    info,
+                    names,
+                    interval: cfg.interval,
+                    label: format!("{} (files, no daemon)", sys::hostname()),
+                })
             }
         }
     }
@@ -107,6 +134,10 @@ impl<'a> Source<'a> {
             }
             return Ok(f);
         }
+        if !cfg!(feature = "storage") {
+            elog!("no daemon at {}, and {}", self.cfg.socket, NO_FILES);
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "NoDaemon"));
+        }
         let tier = store::pick_tier(&self.cfg.tiers, start, step, sys::now());
         self.query_local_tier(names, start, end, step, &tier)
     }
@@ -117,6 +148,7 @@ impl<'a> Source<'a> {
         let mut res = QueryResult::new(names, start, end, step, tier.name);
         store::query_files(&self.cfg.data_dir, tier, &mut res);
         // the open hour, from the WAL cached when Source was opened
+        #[cfg(feature = "storage")]
         if let Some((db, reg)) = &self.wal {
             db.add_open_to_result(reg, &mut res);
         }
@@ -387,6 +419,7 @@ fn query_local_sliced(
         let s1 = (s0 + cnt as i64 * step64).min(end);
         res.reset(s0, s1);
         session.fill(&mut res);
+        #[cfg(feature = "storage")]
         if let Some((db, reg)) = &src.wal {
             db.add_open_to_result(reg, &mut res);
         }
@@ -1835,6 +1868,7 @@ mod tests {
     /// daemon: `cpu` 20 % for half an hour, then 60 % with its last six
     /// minutes missing; a 100 W plug; 60 input tokens a minute at $2 an
     /// hour; a per-core series. Returns the data dir and the hour.
+    #[cfg(feature = "storage")]
     fn hour_of_data() -> (crate::store::TmpDir, i64) {
         use crate::codec::MISSING;
         use crate::db::Db;
@@ -1867,6 +1901,7 @@ mod tests {
         Config { data_dir: data.to_path_buf(), socket: data.join("no-daemon").to_string_lossy().into_owned(), interval: 1, ..Config::default() }
     }
 
+    #[cfg(feature = "storage")]
     #[test]
     fn summary_computes_stats_energy_agents_and_hours() {
         let (data, hour) = hour_of_data();
@@ -1950,6 +1985,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage")]
     #[test]
     fn export_rows_write_minute_averages_and_wall() {
         let (data, hour) = hour_of_data();

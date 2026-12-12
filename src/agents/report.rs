@@ -9,27 +9,7 @@ use std::fmt::Write as _;
 use std::io;
 
 // shared with the TUI and reports; re-exported so existing paths still work
-pub use crate::textfmt::{count, money};
-
-/// "3m", "2h05m", "4d02h".
-pub fn age(s: i64) -> sys::Dur {
-    sys::Dur { s: s.max(0) as u64, secs: false, days_from: 86400 }
-}
-
-/// The repository column: its last component, with the worktree.
-pub fn repo_label(repo: &str, wt: &str) -> String {
-    let b = super::base(repo);
-    match (b.is_empty(), wt.is_empty()) {
-        (true, _) => "-".into(),
-        (false, true) => b.to_string(),
-        (false, false) => format!("{b} ({wt})"),
-    }
-}
-
-/// Model names without the vendor prefix ("claude-opus-5-5" -> "opus-5-5").
-pub fn short_model(m: &str) -> &str {
-    m.strip_prefix("claude-").unwrap_or(m)
-}
+pub use crate::textfmt::{age, count, money, repo_label, short_model};
 
 #[derive(Default)]
 struct Row {

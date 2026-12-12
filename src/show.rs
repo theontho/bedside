@@ -441,6 +441,7 @@ pub fn show_to(out: &mut dyn Write, cfg: &Config, host: Option<&str>, n: usize, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "storage")]
     use crate::db::Db;
     use crate::series::Registry;
     use crate::store::{QueryResult, Tiers, TmpDir};
@@ -544,6 +545,7 @@ mod tests {
 
     /// Without a daemon `show` reads the chunk files and the WAL: the last
     /// samples before a crash are there before the daemon starts again.
+    #[cfg(feature = "storage")]
     #[test]
     fn show_reads_the_wal_when_no_daemon_runs() {
         let dir = TmpDir::new("show");

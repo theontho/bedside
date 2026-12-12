@@ -22,12 +22,34 @@ path = "src/main.rs"
 name = "bedside-rapl"
 path = "src/bin/bedside-rapl.rs"
 
+# What a build includes (docs/FEATURES.md). Everything is on by default; a
+# build without a feature behaves like a daemon with it switched off in
+# config.toml, and a config that turns on a feature that is not built in gets
+# a warning, not an error.
+[features]
+default = ["agents", "jobs", "tui", "net", "storage"]
+# coding-agent log tracking: src/agents, prices, backfill, `bedside agents`,
+# the TUI's agents views
+agents = []
+# agent-coord job tracking: src/jobs.rs, job GPU use, `bedside jobs`, the
+# TUI's jobs views
+jobs = []
+# the terminal UI (`bedside` with no command)
+tui = []
+# the TCP API with token (HMAC) authentication, remote hosts (`--host`,
+# `[hosts]`) and the TUI's fleet view; the local socket or pipe is always on
+net = ["dep:hmac", "dep:sha2"]
+# the on-disk store: chunks, WAL, rollups, budgets, the query cache, and
+# reading the files without a daemon. Without it the daemon keeps a short
+# history in memory (src/live.rs)
+storage = []
+
 [dependencies]
-hmac = { version = "0.13", default-features = false }
+hmac = { version = "0.13", default-features = false, optional = true }
 # syscalls the std library does not wrap: poll, flock, pread on /proc, termios,
 # ioctl(TIOCGWINSZ), dlopen/dlsym (NVML, IOReport), madvise, sysctl, getifaddrs, Mach
 libc = "0.2"
-sha2 = { version = "0.11", default-features = false }
+sha2 = { version = "0.11", default-features = false, optional = true }
 
 [profile.release]
 opt-level = 3
