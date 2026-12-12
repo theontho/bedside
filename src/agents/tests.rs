@@ -10,6 +10,18 @@ fn iso(t: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.000Z", s / 3600, s % 3600 / 60, s % 60)
 }
 
+/// Local `hh:mm` on the day `days` before today: a fixed time of day, so a
+/// fixture placed around it does not move across midnight with the clock.
+fn local_at(days: i64, hh: i64, mm: i64) -> i64 {
+    let now = sys::now();
+    let tm = sys::local_tm(now);
+    let noon = now - (tm.hour * 3600 + tm.min * 60 + tm.sec) as i64 + 12 * 3600 - days * 86400;
+    // (a DST change between noon and `hh:mm` moves the clock: once more)
+    let t = noon + (hh - 12) * 3600 + mm * 60;
+    let tm = sys::local_tm(t);
+    t + ((hh - tm.hour as i64) * 60 + mm - tm.min as i64) * 60 - tm.sec as i64
+}
+
 fn claude_line(t: i64, id: &str, out: u64) -> String {
     format!(
         r#"{{"type":"assistant","sessionId":"sess-a","cwd":"/nonexistent/u/proj","gitBranch":"main","isSidechain":false,"timestamp":"{}","requestId":"req-{id}","message":{{"id":"msg-{id}","model":"claude-haiku-5-5","usage":{{"input_tokens":100,"output_tokens":{out},"cache_read_input_tokens":1000,"cache_creation_input_tokens":0}},"content":[]}}}}"#,
@@ -270,7 +282,9 @@ fn periods_sum_calendar_days_per_kind() {
     let st = setup();
     let now = sys::now();
     let cl = st.home.join(".claude/projects/-nonexistent-u-proj/sess-p.jsonl");
-    append(&cl, &(claude_line(now - 3 * 86400, "1", 30) + &claude_line(now - 86400, "2", 20) + &claude_line(now, "3", 10)));
+    // (noon: `now - 86400` is today or two days back near midnight after a
+    // DST change)
+    append(&cl, &(claude_line(local_at(3, 12, 0), "1", 30) + &claude_line(local_at(1, 12, 0), "2", 20) + &claude_line(now, "3", 10)));
     let mut tr = Tracker::new(opts(&st));
     tr.pass(now);
     let mut o = String::new();
@@ -2054,10 +2068,9 @@ type Counted = (BTreeMap<DayKey, DayRow>, Vec<(String, u64, u64, f64, f64)>);
 /// Read the fixture to its end, `budget` bytes per pass. `seed` 0: the
 /// logs' real last writes (newest first); otherwise they are shuffled
 /// among the logs, as is the order the logs are made in (a copy still
-/// after what it copies).
-fn read_fixture(seed: u64, budget: usize) -> (Counted, u64) {
+/// after what it copies). `now`: the time the fixture is read at.
+fn read_fixture(now: i64, seed: u64, budget: usize) -> (Counted, u64) {
     let st = setup();
-    let now = sys::now();
     let mut logs = order_fixture(now);
     let mut rng = seed;
     let mut next = |n: usize| {
@@ -2114,9 +2127,21 @@ fn read_fixture(seed: u64, budget: usize) -> (Counted, u64) {
 /// pass, or with the logs' times shuffled. A session moved to the
 /// background may move a copied response's session and active minute to
 /// the other session's row, but not its tokens or cost.
+///
+/// Read at every half hour of a day (the fixture spans the three hours
+/// before it): its sessions cross local midnight at some of them.
+/// Regression: a session moved to the background whose responses were all
+/// counted from the new session's log, read first, dated its logged cost
+/// by its log's last write, a day other than its last response's.
 #[test]
 fn backlog_order_does_not_change_the_totals() {
-    let ((want, want_files), _) = read_fixture(0, usize::MAX / 2);
+    for half in 0..48 {
+        backlog_order_at(local_at(2, half / 2, half % 2 * 30));
+    }
+}
+
+fn backlog_order_at(now: i64) {
+    let ((want, want_files), _) = read_fixture(now, 0, usize::MAX / 2);
     assert!(!want.is_empty());
     let claude_reqs: u64 = want.iter().filter(|((_, k, ..), _)| *k == Kind::Claude).map(|(_, r)| r.reqs).sum();
     // a1-a5, f1, f2, g1, e1-e3, h1, x1, x2, y1: each once
@@ -2126,9 +2151,10 @@ fn backlog_order_does_not_change_the_totals() {
     let mut runs = vec![(0, 700)];
     runs.extend((1..=8).map(|s| (s, 700 + s as usize * 41)));
     for (seed, budget) in runs {
-        let ((got, files), passes) = read_fixture(seed, budget);
-        assert!(passes > 10, "seed {seed}: {passes} passes: the budget interleaves the logs");
-        assert_eq!(got.keys().collect::<Vec<_>>(), want.keys().collect::<Vec<_>>(), "seed {seed}");
+        let ((got, files), passes) = read_fixture(now, seed, budget);
+        let seed = format!("{} seed {seed}", sys::fmt_local(now));
+        assert!(passes > 10, "{seed}: {passes} passes: the budget interleaves the logs");
+        assert_eq!(got.keys().collect::<Vec<_>>(), want.keys().collect::<Vec<_>>(), "{seed}");
         for (k, w) in &want {
             let g = &got[k];
             let background = k.3.ends_with("proj2");
