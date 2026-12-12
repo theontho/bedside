@@ -1,10 +1,85 @@
-# Installing bedside from a release archive
+# Installing bedside
 
-The archive holds one binary, `bedside`, with no dependencies beyond the
-system C library. Install it for your user:
+## Package managers
+
+```sh
+brew install theontho/tap/bedside           # macOS and Linux (Homebrew)
+cargo install bedside                       # any platform, builds from source
+scoop bucket add theontho https://github.com/theontho/scoop-bucket
+scoop install bedside                       # Windows (Scoop)
+```
+
+On Linux, signed apt, dnf and pacman repositories (x86_64 and arm64,
+glibc 2.35 or newer) keep bedside up to date with the rest of the system.
+They install `/usr/bin/bedside` and a systemd user unit; run the daemon
+with `systemctl --user enable --now bedside`.
+
+Debian and Ubuntu:
+
+```sh
+sudo install -d /etc/apt/keyrings
+curl -fsSL https://theontho.github.io/bedside/bedside.asc | sudo tee /etc/apt/keyrings/bedside.asc > /dev/null
+echo "deb [signed-by=/etc/apt/keyrings/bedside.asc] https://theontho.github.io/bedside/apt ./" | sudo tee /etc/apt/sources.list.d/bedside.list
+sudo apt update && sudo apt install bedside
+```
+
+Fedora:
+
+```sh
+sudo curl -fsSL https://theontho.github.io/bedside/rpm/bedside.repo -o /etc/yum.repos.d/bedside.repo
+sudo dnf install bedside
+```
+
+Arch Linux:
+
+```sh
+curl -fsSL https://theontho.github.io/bedside/bedside.asc | sudo pacman-key --add -
+sudo pacman-key --lsign-key 3037DB8B9FD873CBDDA20A5685BF277C716E851C
+printf '\n[bedside]\nServer = https://theontho.github.io/bedside/arch/$arch\n' | sudo tee -a /etc/pacman.conf
+sudo pacman -Sy bedside-bin
+```
+
+Each release also has the `.deb` and `.rpm` files for installing by hand.
+
+With Homebrew, `brew services start bedside` runs the daemon; elsewhere
+`bedside service enable` installs and starts it as a user service.
+
+## Download a release
+
+[Releases](https://github.com/theontho/bedside/releases) have a prebuilt
+`bedside` for macOS (Apple silicon and Intel), Linux (x86_64 and arm64,
+glibc 2.35 or newer) and Windows (x86_64 and ARM), as
+`bedside-<version>-<target>.tar.gz` (`.zip` on Windows), with a
+`SHA256SUMS` file. For example, on an Apple silicon Mac:
+
+```sh
+v=0.3.0 t=aarch64-apple-darwin
+curl -LO https://github.com/theontho/bedside/releases/download/v$v/bedside-$v-$t.tar.gz
+curl -LO https://github.com/theontho/bedside/releases/download/v$v/SHA256SUMS
+shasum -a 256 --ignore-missing -c SHA256SUMS     # Linux: sha256sum --ignore-missing -c SHA256SUMS
+tar -xzf bedside-$v-$t.tar.gz && cd bedside-$v-$t
+install -m 0755 bedside ~/.local/bin/bedside
+```
+
+Linux targets are `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`;
+the Intel Mac target is `x86_64-apple-darwin`. Windows archives are `.zip`
+files, `bedside-$v-x86_64-pc-windows-msvc.zip` and
+`bedside-$v-aarch64-pc-windows-msvc.zip` (ARM), holding `bedside.exe`; the PowerShell steps
+are below. Each target also has a daemon-only build,
+`bedside-lite-$v-<target>`, less than half the size, for headless machines
+watched from elsewhere ([below](#the-daemon-only-build-bedside-lite)).
+Each archive also holds README.md, this file and `contrib/` with the
+service files ([Run the daemon as a user service](#run-the-daemon-as-a-user-service)).
+
+## Installing from an archive
+
+The archive holds the binary, `bedside` (and on Linux the `bedside-rapl`
+helper), with no dependencies beyond the system C library. Install it for
+your user:
 
 ```sh
 install -m 0755 bedside ~/.local/bin/bedside      # make sure ~/.local/bin is on PATH
+install -m 0755 bedside-rapl ~/.local/bin/        # Linux: the CPU power helper (below)
 bedside --version
 bedside                                          # TUI; samples by itself until a daemon runs
 ```
@@ -49,9 +124,11 @@ same `SHA256SUMS`. It is bedside built with
 `--no-default-features --features storage,net,alerts` (docs/FEATURES.md):
 the collector and daemon with the on-disk store, the local API, the TCP
 API with token authentication, and alert rules with their notifications
-(README, "Alerts"), plus `status`, `show`, `tail`, `summary`, `export`,
-`fsck`, `token`, `service`, `alerts` and `connect --stdio`. It leaves out
-the TUI, coding-agent tracking and agent-coord job tracking;
+(docs/ALERTS.md), plus `status`, `reload`, `show`, `tail`, `summary`,
+`export`, `ports`, `fsck`, `token`, `discover`, `service`, `alerts` and
+`connect --stdio`. It leaves out
+the TUI, coding-agent tracking, agent-coord job tracking and the history
+collector;
 `bedside --version` says so.
 
 Use it on a headless machine that you watch from elsewhere, through the
@@ -84,31 +161,153 @@ place of the full one. Package managers (Homebrew, Scoop, apt, dnf, pacman)
 and `install.sh` always install the full build. From source:
 `cargo install bedside --no-default-features --features storage,net,alerts`.
 
-## Run the daemon as a user service
+## Build from source
 
-The daemon records history and serves the TUI and the read-only API.
-Running it is opt-in per machine:
+Requires Rust 1.88 or newer. Development uses 1.96.1.
 
 ```sh
-~/.local/bin/bedside service enable    # install the unit/LaunchAgent, start now and at login
-bedside service status
-bedside service disable                # stop it and keep it off
+./install.sh                     # cargo build --release, then ~/.local/bin/bedside
+./install.sh --service           # also install and start the daemon as a user service
+cargo test --workspace           # the tests of all three crates
 ```
 
-`enable` writes `~/.config/systemd/user/bedside.service` on Linux or
-`~/Library/LaunchAgents/com.theontho.bedside.plist` on macOS (log:
-`~/Library/Logs/bedside.log`) pointing at the binary that ran it, then
-(re)starts it; run it again after replacing the binary. `--dry-run` prints
-the steps. The templates are `contrib/bedside.service` and
-`contrib/com.theontho.bedside.plist` if you would rather install them by
-hand.
+`install.sh [PREFIX]` installs into another prefix. By hand:
+`cargo build --release` and `install -m 0755 target/release/bedside ~/.local/bin/`.
 
-On Windows, `enable` registers a Task Scheduler task named `bedside` from
-`contrib/bedside-task.xml` that runs the daemon at boot and at logon as you
-(log: `%LOCALAPPDATA%\bedside\bedside.log`). Windows cannot replace a running
-`bedside.exe`: `disable` first, replace it, then `enable`.
+On Windows, `cargo build --release` gives `target\release\bedside.exe`; copy
+it to a folder on your `PATH`. From Linux it cross-compiles with
+`rustup target add x86_64-pc-windows-gnu` and MinGW-w64
+(`cargo build --release --target x86_64-pc-windows-gnu`). Run the TUI in
+Windows Terminal or any console with VT support (Windows 10 or newer).
 
-The TCP API, when enabled in the config, can require per-client tokens
-(`bedside token add NAME`, `[api] auth`; see "API tokens" in README.md); without
-them it is unauthenticated, so bind it only to a private interface. See README.md for configuration, CPU power on Linux (the
-optional `bedside-rapl` helper) and the rest.
+Every part is built by default. Cargo features leave out agent tracking
+(`agents`), job tracking (`jobs`), the TUI (`tui`), the TCP API and remote
+hosts (`net`), the on-disk store (`storage`), alert rules (`alerts`) or the history
+collector (`collector`), for example
+`cargo build --release --no-default-features --features tui,net` for a
+remote viewer. [docs/FEATURES.md](docs/FEATURES.md) lists what each one
+covers and what a daemon without storage keeps.
+
+Crates it depends on:
+
+- `libc`, for system calls.
+- `bedside-proto` and `bedside-client`, this workspace's library crates
+  (the wire protocol and the client), published with it.
+- `hmac` and `sha2`, for the TCP API's token authentication (the `net`
+  feature).
+
+Everything else is written by hand, including CRC32, JSON, the terminal UI, the plug's HTTP client
+and the macOS framework bindings. [docs/DEV-NOTES.md](docs/DEV-NOTES.md)
+explains why.
+
+Development uses the same commands as CI: `cargo fmt --all --check`,
+`cargo clippy --workspace --all-targets -- -D warnings` and
+`cargo test --workspace`; docs/FUZZING.md has the fuzz targets. Nothing in
+the build or `install.sh` assumes where cargo keeps its build files beyond
+`target/` (or `CARGO_TARGET_DIR`), so a shared build cache that keeps
+`target/` in place, such as mr-boxington (`mbx`), works unchanged.
+
+## Run the daemon as a user service
+
+Running the daemon is opt-in per machine:
+
+```sh
+bedside service enable     # install the unit or LaunchAgent, start it now and at login
+bedside service status     # loaded / running, and where the socket and data are
+bedside service disable    # stop it; it stays off across logins
+bedside service enable --dry-run   # print the steps only
+```
+
+`enable` points the service at the binary that ran it, so run it as
+`~/.local/bin/bedside service enable` after installing. `./install.sh
+--service` installs and then runs `bedside service enable`; running
+`./install.sh` again later updates the binary and, with `--service`,
+restarts the daemon on it. The files it installs (or copy them by hand):
+
+- Linux: [contrib/bedside.service](contrib/bedside.service) as
+  `~/.config/systemd/user/bedside.service`, then
+  `systemctl --user daemon-reload && systemctl --user enable --now bedside`.
+- macOS: [contrib/com.theontho.bedside.plist](contrib/com.theontho.bedside.plist)
+  as `~/Library/LaunchAgents/com.theontho.bedside.plist` with `@HOME@`
+  replaced by your home directory, then
+  `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.theontho.bedside.plist`.
+  The log goes to `~/Library/Logs/bedside.log`.
+- Windows: a Task Scheduler task named `bedside`, from
+  [contrib/bedside-task.xml](contrib/bedside-task.xml) with `@BIN@` replaced
+  by the path of `bedside.exe`, `@USER@` by your account (name or SID) and
+  `@LOG@` by the log file's path, registered with
+  `schtasks /Create /TN bedside /XML bedside-task.xml`. It runs at boot and
+  at logon as you, without a stored password (S4U), and is restarted if it
+  stops. `enable` keeps the file and the log, `bedside.log` (`daemon --log`;
+  kept under 1 MiB, the previous one as `bedside.log.1`), in
+  `%LOCALAPPDATA%\bedside`. Windows cannot replace a running `bedside.exe`:
+  run `bedside service disable` before updating it, then `enable` again.
+
+Only one daemon can use a data directory at a time; `<data>/lock` enforces
+this. For tests, use `--data DIR --socket PATH`.
+
+The TCP API, when enabled in the config, needs per-client tokens
+(`bedside token add NAME`; docs/SECURITY.md). See README.md for what to do
+next, and docs/CONFIG.md for the configuration.
+
+## CPU power on Linux (optional)
+
+Since 2020 the RAPL energy counters are readable by root only. `bedside-rapl`
+is a tiny helper: it opens the counters, drops every capability, sets
+`no_new_privs` and then only answers "read the counter" requests over a pipe
+(protocol in [docs/PROTOCOL.md](docs/PROTOCOL.md#bedside-rapl-helper-protocol)).
+It is part of bedside: `install.sh`, the release archives and the Linux
+packages install it next to `bedside`, which looks for it there and in
+`/usr/local/bin`. Give it its capability once (again after each update,
+since a capability belongs to the file):
+
+```sh
+sudo setcap cap_dac_read_search=ep "$(dirname "$(command -v bedside)")/bedside-rapl"
+```
+
+It is not granted by default: the counters were made root-only because
+other users can learn about the machine's work from its power use, and the
+capability lets any user who can run the helper read them.
+
+The daemon looks for the helper next to its own binary, then in
+`/usr/local/bin`. Without the helper, power figures cover the GPUs only.
+While the helper is missing or lacks its capability, the daemon stats those
+files once a minute and starts using the helper within about a minute of
+`setcap` or an install, without a restart. A helper that dies is restarted
+within a minute, waiting up to twice as long each time it dies again soon
+after (at most an hour).
+
+## Raspberry Pi
+
+On a Pi, bedside reads the SoC temperature, the CPU clock, the V3D GPU's
+utilization (kernel 6.8 or later) and the firmware's under-voltage alarm
+(`pi.uv`, also in the sensors panel). It names the CPU by its core
+(`Cortex-A72`) and reports the board model as `board`. Two things need
+changes on the Pi itself:
+
+- **Memory and I/O stall (PSI):** Raspberry Pi OS kernels build PSI but
+  turn it off. Add `psi=1` to `/boot/firmware/cmdline.txt` and reboot to
+  get `psi.*` and the memory-stall graph.
+- **Power:** the Pi 4 has no power sensor, so there are no watts and no
+  energy totals. A smart plug (`[plug]`) gives wall power.
+
+## All-UID processes and Wi-Fi PHY on macOS (optional)
+
+Without root, macOS restricts `proc_pid_rusage` and `KERN_PROCARGS2` to the
+daemon user's own processes (hiding system daemons like `WindowServer` and
+`kernel_task`), and `/usr/bin/wdutil info` requires root for Wi-Fi PHY
+metrics (`wifi.rssi`, `wifi.noise`, `wifi.rate`). The same limit hides other
+users' sockets from `bedside ports`; through the helper it lists them all
+(a helper older than that request is skipped, so update and restart it
+with the daemon).
+
+`bedside macos-helper` is an optional, narrow, read-only LaunchDaemon
+listening on `/var/run/bedside-helper.sock` (mode `0660`, verified via
+`getpeereid`). Print the LaunchDaemon plist and install commands with:
+
+```sh
+bedside service helper-plist
+```
+
+When the helper is not installed or stopped, `bedside daemon` silently falls
+back to its unprivileged macOS collectors.

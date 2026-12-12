@@ -16,7 +16,7 @@ and off unless `[collector]` turns it on.
 ```toml
 [collector]
 enabled = true          # default: on when `hosts` or a [collector.host.NAME] names a host
-hosts = ["nas", "gpu-box"]   # [hosts] names to pull; default: every [hosts] entry
+hosts = ["nas", "gpu-box"]   # names to pull; default: every [hosts] entry and [collector.host.NAME]
 every = "15m"           # time between rounds (1m to 1d)
 concurrency = 4         # hosts pulled at once, one connection each (1 to 64)
 budget = "2G"           # disk for every host's copy together ("off": none)
@@ -45,7 +45,7 @@ the TUI already uses, and `ssh` needs nothing but bedside installed there
 an entry for its own socket, or for an address of this machine on a port
 it listens on (a `[hosts]` entry for the machine's tailnet address).
 Settings are read at start; change them with a restart (`bedside reload`
-re-reads only `[retention]` and `[budget]`).
+re-reads only `[retention]`, `[budget]` and `[alerts]`).
 
 ## What a round does
 

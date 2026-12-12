@@ -1,0 +1,91 @@
+# What it measures
+
+Every series has a short name (`cpu`, `mem.used`, `t.cpu`, `g0.u`, ...);
+[PROTOCOL.md](PROTOCOL.md#series) lists them with their units.
+`bedside export --since 10m --csv` prints the ones a host records.
+
+**Linux** (every second; sensors and slow NVML fields every 10 s; processes
+every 30 s):
+- CPU: total, per core, the busiest core and how many cores are at or
+  above 80 % (`cpu.max`, `cpu.nbusy`: single-thread saturation the average
+  hides), and the user/system/iowait/nice split; 1/5/15-minute load; mean
+  frequency and per-core temperatures (Intel coretemp) every 5 s; PSI
+  pressure from the exact `total` counters, as % of time (`psi.*`) and as
+  stalled ms per second (`stall.*`).
+- Memory split like macOS: app, wired (unreclaimable kernel memory:
+  SUnreclaim, kernel stacks, page tables, per-CPU), compressed (zram), cache
+  and free; swap and zram; ZFS ARC.
+- Devices: disk I/O (read/write rate, busy %), space per filesystem
+  (`fs.<label>.used/size`, one entry per device, ZFS pool or APFS container,
+  with the disks underneath it), and network rates and totals since boot. Tailscale is reported separately; virtual
+  interfaces are skipped.
+- Temperatures.
+- NVIDIA GPUs through NVML, loaded with dlopen: utilization, memory, power,
+  clocks, throttle reasons, fan, P-state, NVENC/NVDEC utilization,
+  per-process VRAM and SM use.
+- AMD GPUs and APUs from `gpu_metrics`, including the APU CPU/SoC/GFX power
+  split.
+- CPU package power from RAPL, via the `bedside-rapl` helper.
+- Process count and coding-agent process counts.
+- Every hwmon sensor (temperatures, fans, voltages, currents, power) for the
+  sensors box; chassis fans (`fan.N`), the hottest motherboard sensor
+  (`t.board`) and battery power (`batt.w`) are also stored.
+
+**macOS** (every 2 s, no sudo):
+- CPU per core with efficiency/performance cluster averages, the busiest
+  core and the cores at or above 80 %; 1/5/15-minute load.
+- Memory as Activity Monitor computes it, split into app, wired, compressed,
+  cached files and free, and swap; the memory-pressure percentage
+  (`mem.press.pct`, 0–100 as Activity Monitor shows) and jetsam band
+  (`mem.press`: 1 normal, 2 warn, 4 critical), decompressions per second and
+  what the compressor holds uncompressed.
+- Wi-Fi, Ethernet and Tailscale traffic, separately, with totals since boot.
+- Every physical disk, including external drives attached later (looked
+  for every 60 s); disk images are skipped.
+- From IOReport: CPU, GPU, ANE and DRAM power, and GPU utilization.
+- GPU unified memory in use and allocated (`AGXAccelerator` PerformanceStatistics).
+- From the SMC (no sudo): whole-system power (`PSTR`, every sample) and
+  built-in display power (`PDBR`/`PBwo`).
+- Whole-machine power from the battery controller when the SMC is unavailable.
+- Temperatures (IOHID sensors), thermal pressure, battery and AC state.
+- Fans (`fan.N`), battery power (`batt.w`, + charging / − discharging) and
+  on laptops the power drawn from the adapter (`p.in`);
+  for the sensors box every SMC temperature, power, voltage and current key
+  and the battery's health, cycles, charge rate, time remaining and adapter
+  watts.
+
+**Windows** (every second, no administrator rights; Windows 10 or Windows
+Server 2016 and newer, which is what Rust supports):
+- CPU per logical processor, with the busiest core and the cores at or
+  above 80 %, the user/system split and the mean clock.
+- A 1/5/15-minute load average. Windows keeps none, so bedside computes the
+  Unix one: runnable threads counted every 5 s, damped the same way.
+- Memory: app, kernel (non-paged pool), cache (the standby list and the
+  system cache), free and available, as Task Manager counts them; page
+  files as swap.
+- Disk I/O per physical disk (read/write rate, busy %), space per fixed
+  drive, and network rates and totals for Ethernet, Wi-Fi and Tailscale.
+- Battery and AC state, and process and coding-agent process counts.
+- No temperatures, fans or power: Windows exposes them only to a kernel
+  driver or to WMI with administrator rights.
+
+**Processes** (all three, on request only): the process box asks the daemon for
+the top processes by CPU, memory, disk I/O, network (macOS) or energy; the
+daemon reads them only while some client is asking (10 s after the last
+request) and stores nothing. What each system can measure without root:
+
+| sort key | Linux | macOS | Windows |
+|----------|-------|-------|---------|
+| CPU % | every process (`/proc/<pid>/stat`) | own user's processes (`proc_pid_rusage`); others are counted as not readable | every process (one system process list) |
+| memory | every process (resident, `statm`) | own user's (physical footprint) | every process (private working set) |
+| disk read/write | own user's (`/proc/<pid>/io` needs ptrace access) | own user's (`ri_diskio_*`) | every process (I/O transfer counts) |
+| network | n/a: Linux has no per-process byte counters without eBPF/root | every process, from one `nettop -L 1` run every 5 s, only while sorted by net | n/a |
+| energy | estimate: CPU-time share × CPU package power (RAPL or APU), shown as `W est` | measured by the kernel (`ri_energy_nj`) for own user's processes | n/a |
+
+On Windows the process menu (`X`) offers what Windows can do to another
+process: end it, suspend it or resume it; `K` ends it. `+` and `-` move it
+one priority class down or up, from low to high (never realtime), and the
+detail card shows the class and the handle count.
+
+Nothing spawns a process per sample. Optionally, a Shelly or Tasmota smart
+plug gives power measured at the wall.

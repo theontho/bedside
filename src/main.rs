@@ -34,7 +34,7 @@ mod features;
 pub mod fuzzing;
 #[cfg(feature = "jobs")]
 mod jobgpu;
-// the job tracker runs on Linux only (cgroup v2); elsewhere it is compiled for tests
+// the job tracker measures on Linux (cgroup v2) and macOS (process trees); elsewhere it is compiled for tests
 #[cfg(feature = "jobs")]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod jobs;
@@ -67,43 +67,59 @@ use std::process::exit;
 
 const USAGE: &str = "bedside: compact system stats daemon and TUI
 
-usage: bedside [--host NAME|ADDR] [--config PATH]         TUI (default)
-              [--token file:PATH|env:VAR]              token for --host (else its [hosts] entry's)
-       bedside --version | --help
-              [--style btop]                           TUI look (config: style; classic was
-                                                       removed and shows btop)
-              [--privacy 1|2]                          for screenshots: 1 hides host names and
-                                                       IPs, 2 also CPU/GPU, disk and NIC names (p)
+usage: bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (default); --token: for --host
               [--fleet]                                every host at once (f toggles it)
               [--discover]                             the fleet view also shows daemons found on
                                                        the local network ([discovery] browse)
+              [--privacy 1|2]                          for screenshots: 1 hides host names and
+                                                       IPs, 2 also CPU/GPU, disk and NIC names (p)
               [--no-mouse]                             no clicks/wheel; the terminal keeps its
                                                        own selection (config: mouse = false)
-       bedside daemon [--data DIR] [--socket PATH]        collector + read-only API
+              [--interval SECONDS]                     sampling period when no daemon runs
+              [--style btop]                           TUI look (classic was removed; shows btop)
+              [--dump WxH | --dump-ansi WxH]           one frame as text (with colours), then exit;
+              [--zoom N] [--jobs | --agents]           with the zoom level (0 live .. 4 1mo), the
+              [--keys STR] [--scroll ROWS]             jobs or agents view, keys pressed first and
+                                                       the page scrolled
+       bedside --version | --help
+       bedside daemon [--interval SECONDS]                collector + read-only API
               [--log FILE]                             messages to FILE, not stderr (the service's)
        bedside status                                     daemon and storage status
-       bedside reload                                     the daemon re-reads [retention] and [budget]
+       bedside reload                                     the daemon re-reads [retention], [budget]
+                                                       and [alerts] (or SIGHUP)
        bedside show [-n 30]                               the latest samples, one line each
        bedside tail [-n 10]                               the same, then follow new samples
        bedside summary --since 7d [--json]                metric statistics, power and cost
-       bedside jobs [--since 7d] [--by label] [--json]    agent-coord job efficiency
-       bedside agents [--since 7d] [--by kind|repo|model|day] [--json]
+       bedside jobs [--since 7d] [--by label|as|repo] [--json]
+                                                       agent-coord job efficiency
+       bedside agents [--since 7d] [--by kind|repo|model|day] [--json] [--privacy 1]
                                                        coding-agent tokens, cost and sessions
-       bedside agents --live [--privacy 1]              running agent sessions
+       bedside agents --live [--json] [--privacy 1]       running agent sessions
+       bedside agents-backfill [--since 30d] [--apply] [--days-only]
+                                                       rebuild the token series and per-day
+                                                       totals from the agents' logs
+       bedside prices [--defaults]                        the agent price table in use (prices.toml)
        bedside alerts [--json]                            active and recent alerts ([alerts.rules])
        bedside ports [--json]                             listening TCP and UDP sockets and their
                                                        processes (no daemon: read here)
-       bedside export --since 2h [--until T] [--step S] [--metrics a,b] --csv
+       bedside export --since 2h [--until T] [--step S] [--metrics a,b] [--wall] --csv
        bedside fsck                                       verify stored chunks
        bedside connect --stdio                            the local daemon's protocol on stdin/stdout,
                                                        for clients over SSH (ssh HOST bedside connect --stdio)
        bedside token add NAME | list | revoke NAME        API client tokens ([api] tokens)
        bedside discover [--json]                          daemons on the local network that advertise
                                                        themselves ([discovery] advertise)
-       bedside import-btop [--from PATH] [--theme NAME]   import btop.conf + theme into config.toml
+       bedside import-btop [--from PATH] [--theme NAME] [--dry-run]
+                                                       import btop.conf + theme into config.toml
        bedside service enable | disable | status | helper-plist [--dry-run]
                                                        run the daemon as a user service (opt-in)
-       bedside macos-helper [--socket PATH] [--gid GID] optional read-only root helper (macOS)
+       bedside macos-helper [--socket PATH] [--uid UID] [--gid GID]
+                                                       optional read-only root helper (macOS)
+
+Every command but import-btop and macos-helper takes --config PATH, --data DIR
+and --socket PATH; the TUI, show, tail, summary, jobs, agents, alerts, ports and
+export also take --host NAME|ADDR and --token. --since and --until take 30m,
+12h, 7d, 2w, 3mo, 1y or a local time (2026-12-01, \"2026-12-01 08:00\").
 ";
 
 /// The parsed command line: the options (`--name value`, `--name=value` or
@@ -615,6 +631,23 @@ mod tests {
         assert!(pos("--dump 80x24 --host h").is_empty());
         let a = parse("--host=h --dump 80x24 --fleet").unwrap();
         assert_eq!((a.opt("--host"), a.opt("--dump"), a.flag("--fleet"), a.flag("--jobs")), (Some("h"), Some("80x24"), true, false));
+    }
+
+    /// `--help` names every command (but the development ones) and every
+    /// option a command takes.
+    #[test]
+    fn usage_names_every_command_and_option() {
+        const DEV: [&str; 6] = ["bench-agents", "bench-sample", "bench-jobs", "fuzz-chunks", "chunk-stats", "recode"];
+        for c in COMMANDS.iter().filter(|c| !DEV.contains(&c.name)) {
+            if c.name != "tui" {
+                assert!(super::USAGE.contains(&format!("bedside {}", c.name)), "--help lacks the command {}", c.name);
+            }
+            for o in c.own.iter().chain(super::COMMON.iter()).chain(if c.host { super::HOST.as_slice() } else { &[] }) {
+                if c.takes(o) {
+                    assert!(super::USAGE.contains(o), "--help lacks {o} (bedside {})", c.name);
+                }
+            }
+        }
     }
 
     /// Every command line the docs, CI, tools, tests and the service files

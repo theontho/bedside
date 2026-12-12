@@ -3,7 +3,7 @@
 The wire protocol of [bedside](https://github.com/theontho/bedside), a
 system monitor with history for Linux, macOS and Windows: frames, the
 request and answer codecs, history query results, the limits a query must
-keep, the info keys, the error names a daemon answers with (`err`), and
+keep, the info keys, the alerts and listening-sockets answers, the error names a daemon answers with (`err`), and
 the token handshake's messages.
 
 It does no I/O and has no dependencies. To talk to a daemon, use
@@ -27,6 +27,9 @@ typed (`cores()`, `boot()`, `os()`, `gpus()`, `filesystems()`,
 `home_filesystem()`, `interval_duration()`); `RSeries::bucket(i)` gives a
 history bucket's n, min, avg and max in real units, `RFrame::buckets(name)`
 each with its start time, and `align` widens a range to whole steps.
+The text answers have parsers and writers too: `alerts` (`w` → `W`:
+`alerts::parse`, `alerts::write_line`) and `listening` (`t` → `T`, the
+listening sockets: `listening::parse`, `listening::write`).
 
 The protocol is described in
 [docs/PROTOCOL.md](https://github.com/theontho/bedside/blob/main/docs/PROTOCOL.md):

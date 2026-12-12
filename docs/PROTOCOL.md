@@ -17,7 +17,7 @@ version `N`:
 - ignores info keys, series, fields and lines it does not know, and treats
   an `E` name it does not know as a generic error;
 - checks the info before a request that came later (`listening=1`,
-  `job_groups=1`, `procs=`, `sensors=1`, `agents=`), or treats `E`
+  `job_groups=1`, `procs=`, `sensors=1`, `agents=`, `alerts=1`), or treats `E`
   `UnknownRequest` as "not served here";
 - treats a series missing from the directory (or a `NONE` value) as not
   measured on that host, and a missing info key as unknown.
@@ -202,7 +202,7 @@ would only run into the rate limit.
 | `k`  | job series  | str16 key (lease id such as `L123`, or the job's unit name) | `C` or `R` (tier `job`), as for `c` |
 | `p`  | processes   | u8 sort key (0 cpu, 1 mem, 2 disk, 3 net, 4 energy, 5 time), u16 n | `P` |
 | `n`  | sensors     | none | `N` |
-| `g`  | agents      | i64 since (0 = no per-day rows), u8 flags (1 = no details, 2 = `periods`: per-kind totals for today, yesterday, the last 7 and 30 days), optional u16 days (with 2: a period of the last that many days too, named `<days>d`) | `G`; with `periods`, `oldest`: the first day kept |
+| `g`  | agents      | i64 since (0 = no per-day rows), u8 flags (1 = no details, 2 = `periods`: per-kind totals for today, yesterday, the last 7 and 30 days; 0x10, 0x20, 0x40 = leave input, cached input or output tokens out of the rates: `tok_min`, `spark`), optional u16 days (with 2: a period of the last that many days too, named `<days>d`) | `G`; with `periods`, `oldest`: the first day kept |
 | `l`  | reload      | none | `O`; over TCP always `E` `LocalOnly` |
 | `w`  | alerts      | none | `W`; `E` `NoAlerts` from a daemon without alert rules |
 | `t`  | listening sockets | none | `T` (daemons with `listening=1` in their info) |
@@ -223,7 +223,7 @@ served on the local socket or pipe only: a TCP client gets `E` `LocalOnly`
 
 ### Alerts (`w` → `W`)
 
-A daemon with alert rules (README, "Alerts") says `alerts=1` in its info;
+A daemon with alert rules ([ALERTS.md](ALERTS.md)) says `alerts=1` in its info;
 clients send `w` only then (an older daemon answers `E` `UnknownRequest`,
 one without rules `E` `NoAlerts`). `W` is text: a header line
 `t=<unix seconds>`, then one line per alert, active ones first and then the
@@ -235,13 +235,14 @@ or newlines:
 |-----|---------|
 | `state` | `active` or `cleared` |
 | `rule` | the rule's name (`[alerts.rules]`) |
-| `subject` | what it fired on: a series (`cpu`, `t.cpu`), a percentage (`fs.root.free%`), `host.<name>.up`, `agents.cost.today`, a waiting session (`agents.<kind>.<first 8 characters of its id>`), a job that ended (`jobs.<lease>`) |
+| `subject` | what it fired on: a series (`cpu`, `t.cpu`), a percentage (`fs.root.free%`), `host.<name>.up`, `agents.cost.today` or `agents.<kind>.cost.today`, a waiting session (`agents.<kind>.<first 8 characters of its id>`), a job that ended (`jobs.<lease>`) |
 | `since` | when it fired, Unix seconds (a job's: when the job started) |
 | `until` | when it cleared (cleared alerts only; a job's: when it ended) |
 | `value` | the value that fired it (a waiting session's: seconds waited; a job's: its run time in seconds) |
 | `peak` | the furthest past the limit it went while active |
 | `limit`, `op` | the rule's limit and comparison (`>`, `>=`, `<`, `<=`); neither for a job |
 | `msg` | one line describing it |
+| `notified` | `1` when its firing was notified (desktop or command); absent: not |
 
 ```
 t=1797069060
@@ -268,7 +269,7 @@ period). Process data is **live only**: nothing is stored.
 
 `P` is text. Header lines `key=value` up to an empty line (unknown keys must
 be ignored), then one row per process, tab-separated, sorted by the key
-(descending), at most n rows:
+(descending), at most n rows (and at most 500):
 
 ```
 sort=cpu                       the key actually used (an unsupported key falls back to cpu)
@@ -518,7 +519,9 @@ with the answer's. So after the first answer a request carries the running
 jobs and only the few that ended since, not the whole day (on a busy host,
 about 450 KB every 2 s before). An answer covering more than asked is merged
 the same way. `live` holds running jobs
-with the same fields except `end`, plus `"now"`: an object of the latest
+with the same fields except `end`, plus `agent_kind` and `agent_session`
+when a coding-agent session runs the job (the session id only where `g`
+would send details), and `"now"`: an object of the latest
 value of each job series (real units: `cpu` cores, `mem` MiB, `vram` MiB,
 `sm` %, `w` watts, `psi.*` %; a series without a value is left out), and
 `"spark"`: the last 60 `cpu` readings (cores, oldest first, `null` = none).
@@ -538,18 +541,24 @@ included), `kinds` (agents with logs on the host), and:
   of the session (or of one of its subagents) still open, for up to 30
   minutes after its log's last write: a long generation or tool run; `idle`:
   a process otherwise; `recent`: no process), sorted working first, `model`, `start`, `last` (Unix seconds),
-  `subagents`, `procs`, `cpu` (% of a core over the process tree, `null`
-  until two readings), `rss` (bytes), `tok_min`, the session's tokens `in`,
-  `out`, `cache_r`, `cache_w`, `reason`, `tok` (sum of the first four),
-  `cost` (USD or `null`), and with details `session`, `cwd`, `repo` (git
-  root), `worktree`, `branch`, `title`.
+  `subagents`, `subs_active` (subagents with a turn open), `procs`, `cpu`
+  (% of a core over the process tree, `null` until two readings), `rss`
+  (bytes), `tok_min`, the session's tokens `in`, `out`, `cache_r`,
+  `cache_w`, `reason`, `tok` (sum of the first four), `cost` (USD or
+  `null`), and with details `session`, `cwd`, `repo` (git root),
+  `worktree`, `branch`, `title`. Only when there is something to say:
+  `spark` (the session's tokens per minute, oldest first) and the
+  agent-coord jobs it runs, `jobs` (lease ids), `jobs_cpu_h` (their CPU
+  hours) and `jobs_mem_peak` (bytes).
 - `unpriced`: the models of the `live` sessions whose cost is `null`
   because the price table has no entry for them (empty when every one is
   priced; absent from older daemons).
 - `today`: today's totals per kind (`in` … `tok`, `cost`, `reqs`,
   `sessions`, `active_min`, and `unpriced` when some of the kind's
-  tokens that day are of models without a price: their names). The
-  `periods` kinds carry the same fields.
+  tokens that day are of models without a price: their names).
+- `periods` (flag 2 only): one object per period, `name` (`today`,
+  `yesterday`, `7d`, `30d`, `<days>d`), `from` (its first local day) and
+  `kinds` (the fields of `today`); `oldest` is the first day kept.
 - `days`: per-day rows since `since`: `day` (local `YYYY-MM-DD`), `kind`,
   `model`, `repo` (empty without details) and the fields of `today`.
 - `limits`: plan-limit use where the log records it (Codex): `kind`,
@@ -580,6 +589,7 @@ A daemon with tracking off answers `E` `NoAgents`.
 | `auth` | `required` | the TCP auth mode: `required` or `off` |
 | `interval` | `1` | raw sampling interval, seconds |
 | `source` | `daemon` | `daemon`, or `local` in a standalone TUI |
+| `impl` | `bedside` | the daemon's implementation |
 | `os` | `linux` | `linux`, `macos` or `windows` |
 | `cpu` | `Ryzen 5 5600X 6-Core` | CPU model (ARM without a model name: the core, `Cortex-A72`) |
 | `cores` | `12` | logical CPUs |
@@ -595,10 +605,13 @@ A daemon with tracking off answers `E` `NoAgents`.
 | `addr.<if>` | `addr.eth0=192.168.1.5` | first IPv4 address of the interface when the host description was made |
 | `rapl` | `helper` | how CPU package power is read: `direct`, `helper` |
 | `note.rapl` | text | why CPU power is unavailable |
+| `note.power` | `IOReport unavailable` | macOS: why the `p.*` power series are missing |
+| `helper` | `1` | macOS: the root helper (`bedside macos-helper`) answers |
 | `nvml_paged_kib` | `18868` | NVML init memory paged out at start |
 | `price_per_kwh`, `currency` | `0.55`, `$` | from the config |
 | `baseline_watts`, `psu_efficiency` | `30`, `0.9` | wall-power estimate parameters |
 | `jobs` | `1` or `0` | `1`: per-job tracking of agent-coord leases is active (Linux: cgroups; macOS: process trees); `0`: off (`jobs = false`) |
+| `job_groups` | `1` | the daemon takes `j`'s `groups` flag (with `jobs=1`) |
 | `procs` | `cpu,mem,disk,energy` | the daemon answers `p`; the sort keys it supports |
 | `alerts` | `1` | the daemon has alert rules and answers `w` (absent: no rules, or built without the alerts feature) |
 | `sensors` | `1` | the daemon answers `n` |
@@ -691,7 +704,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `thermal` | | 1 | macOS thermal pressure (0 nominal .. 4) |
 | `procs`, `ag.claude`, `ag.codex`, `ag.node` | | 1 | every 30 s |
 | `tok.<a>.in`, `.out`, `.cache_r`, `.cache_w`, `.reason` | tokens/min | 1 | coding agent `<a>` (`claude`, `codex`, `pi`, `copilot`, `agy`, `opencode`): tokens of requests logged since the last pass (every 5 s; OpenCode: completed messages, read a pass after the database changed), as a rate; `in` excludes cached input |
-| `tok.<a>.cost` | USD/h | 1000 | logged or estimated cost (see README) |
+| `tok.<a>.cost` | USD/h | 1000 | logged or estimated cost ([CODING-AGENTS.md](CODING-AGENTS.md)) |
 | `tok.in` … `tok.reason`, `tok.cost` | | | the same summed over agents |
 | `ses.<a>`, `ses` | | 1 | sessions whose log was written in the last 5 minutes (OpenCode: with a message updated in that time) |
 | `lim.<a>.<w>` | % | 10 | plan-limit use the agent logs (Codex: `5h`, `week`) |
@@ -710,8 +723,8 @@ else `(measured parts + baseline_watts) / psu_efficiency`, where parts are
 
 ## Discovery (DNS-SD)
 
-With `[discovery] advertise = true` (README, "Finding hosts on the
-network") a daemon with a TCP listener beyond loopback answers multicast
+With `[discovery] advertise = true`
+([FLEET.md](FLEET.md#finding-hosts-on-the-network)) a daemon with a TCP listener beyond loopback answers multicast
 DNS queries (RFC 6762) for the DNS-SD service type `_bedside._tcp.local`
 (RFC 6763) on UDP port 5353, IPv4 group 224.0.0.251. It answers only:
 no announcements, probes or goodbyes. An answer holds four records and

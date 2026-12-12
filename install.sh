@@ -4,7 +4,7 @@
 #   ./install.sh [--service] [PREFIX]     (PREFIX defaults to ~/.local)
 #
 # Installs PREFIX/bin/bedside (release build), and on Linux PREFIX/bin/bedside-rapl,
-# the CPU power helper (give it its capability once; see the README). With
+# the CPU power helper (give it its capability once; see INSTALL.md). With
 # --service it then runs
 # `PREFIX/bin/bedside service enable`, which installs and (re)starts the daemon
 # as a user service: contrib/bedside.service as a systemd user unit on Linux,
@@ -27,8 +27,15 @@ prefix=${1:-$HOME/.local}
 bin=$prefix/bin/bedside
 
 (cd "$here" && cargo build --release --locked)
+# where cargo put it: target/, or CARGO_TARGET_DIR when that is set (a
+# relative one is relative to the checkout, where cargo ran)
+case ${CARGO_TARGET_DIR:-} in
+  "") out=$here/target/release ;;
+  /*) out=$CARGO_TARGET_DIR/release ;;
+  *) out=$here/$CARGO_TARGET_DIR/release ;;
+esac
 mkdir -p "$prefix/bin"
-install -m 0755 "$here/target/release/bedside" "$bin.new"
+install -m 0755 "$out/bedside" "$bin.new"
 mv -f "$bin.new" "$bin"
 echo "installed $bin"
 if [ "$(uname -s)" = Linux ]; then
@@ -40,10 +47,10 @@ if [ "$(uname -s)" = Linux ]; then
   # replace it unless it is byte for byte the same: an older helper (such as
   # the Zig one) speaks a protocol this bedside no longer reads. The
   # capability belongs to the old file, so a new one has to be given it again.
-  if [ -e "$rapl" ] && cmp -s "$here/target/release/bedside-rapl" "$rapl"; then
+  if [ -e "$rapl" ] && cmp -s "$out/bedside-rapl" "$rapl"; then
     echo "$rapl unchanged"
   else
-    install -m 0755 "$here/target/release/bedside-rapl" "$rapl.new"
+    install -m 0755 "$out/bedside-rapl" "$rapl.new"
     mv -f "$rapl.new" "$rapl"
     if [ -n "$had_cap" ]; then
       echo "installed $rapl; it lost its capability: sudo setcap cap_dac_read_search=ep $rapl"

@@ -43,7 +43,7 @@
 <main id="main">
 <header id="top" class="landing-hero">
   <h1>Overoptimized system monitoring.</h1>
-  <p class="lede">bedside pairs a 1-second background daemon and local time-series store with an adaptive terminal UI and CLI queries. Watch live CPU, memory, GPUs, sensors, and power across a fleet, scroll back through history, or summarize power cost from one executable.</p>
+  <p class="lede">bedside pairs a 1-second background daemon and local time-series store with an adaptive terminal UI and CLI queries. Watch live CPU, memory, GPUs, sensors, and power across a fleet, scroll back through history, follow your coding agents' tokens and cost, get alerts, or summarize power cost from one executable.</p>
   <p class="actions"><a class="btn btn-primary" href="#install">Install</a></p>
 
   <figure class="shot shot-hero">
@@ -63,15 +63,15 @@
   <div class="cols-3">
     <article class="card">
       <h3><code>bedside daemon</code></h3>
-      <p>Samples every 1 s on Linux (2 s on macOS) with zero subprocesses. Stores hourly raw chunks, daily 1-minute rollups, and weekly 15-minute rollups in CRC-checked Simple-8b columns with an fsynced WAL, and serves a read-only API over a local socket (a named pipe on Windows) or TCP.</p>
+      <p>Samples every 1 s on Linux and Windows (2 s on macOS) with zero subprocesses. Stores hourly raw chunks, daily 1-minute rollups, and weekly 15-minute rollups in CRC-checked Simple-8b columns with an fsynced WAL, under size budgets if you set them, and serves a read-only API over a local socket (a named pipe on Windows) or TCP with a token per client.</p>
     </article>
     <article class="card">
       <h3><code>bedside</code></h3>
-      <p>Draws a btop-style terminal UI from local daemons, remote daemons over Tailscale, or standalone sampling. Adapts from a 16-column sidebar to a multi-host fleet grid with mouse/touch scroll, live-to-1-month zoom, and screenshot privacy masks.</p>
+      <p>Draws a btop-style terminal UI from local daemons, remote daemons over TCP or SSH, or standalone sampling. Adapts from a 16-column sidebar to a multi-host fleet grid or table, with panels you pick that scroll instead of hiding, mouse/touch scroll, live-to-1-month zoom, and screenshot privacy masks.</p>
     </article>
     <article class="card">
-      <h3><code>summary · jobs · export</code></h3>
-      <p>Queries live daemons or chunk files directly for p5/p50/p95/max percentiles, kWh and dollar cost, per-cgroup <code>agent-coord</code> job accounting on Linux, CSV exports, and chunk verification via <code>fsck</code>.</p>
+      <h3><code>summary · agents · jobs · export</code></h3>
+      <p>Queries live daemons or chunk files directly for p5/p50/p95/max percentiles, kWh and dollar cost, coding-agent tokens and cost, <code>agent-coord</code> job accounting, active alerts, listening ports, CSV and JSON exports, and chunk verification via <code>fsck</code>.</p>
     </article>
   </div>
 
@@ -90,6 +90,38 @@
     </div>
   </div>
   <p class="note-line">Per-process CPU, memory, disk, network (macOS), and energy are read only while a TUI requests them and never stored. Optional Shelly or Tasmota smart plugs add wall wattage and live $/day cost.</p>
+</section>
+
+<section id="features" aria-labelledby="features-h">
+  <h2 id="features-h">Beyond one machine</h2>
+  <div class="cols-3">
+    <article class="card">
+      <h3>Fleet</h3>
+      <p>Every host at once as cards or a sortable, filterable table, plus a period view of each host's energy, cost and agent tokens. Daemons can advertise themselves on the local network over multicast DNS, and one daemon can keep a copy of every host's history so it outlives a host that is down. <a href="https://github.com/theontho/bedside/blob/main/docs/FLEET.md">Fleet docs</a></p>
+    </article>
+    <article class="card">
+      <h3>Coding agents</h3>
+      <p>Claude Code, Codex, Pi, GitHub Copilot CLI, Antigravity, Grok Build and OpenCode, read from the logs they already write: tokens per minute, cost (logged, or estimated from a price table you can override), and which sessions are working or waiting for you. No provider login. <a href="https://github.com/theontho/bedside/blob/main/docs/CODING-AGENTS.md">Agents docs</a></p>
+    </article>
+    <article class="card">
+      <h3>Jobs and GPUs</h3>
+      <p>For <code>agent-coord</code> jobs, what each reserved against what it used: cores, memory, IO pressure, GPU time and VRAM (NVIDIA, AMD, Intel, Apple) and energy, from cgroups on Linux and process trees on macOS. <a href="https://github.com/theontho/bedside/blob/main/docs/JOBS.md">Jobs docs</a></p>
+    </article>
+  </div>
+  <div class="cols-3">
+    <article class="card">
+      <h3>Alerts</h3>
+      <p>Rules such as <code>cpu &gt; 90 for 5m clear 80</code>, <code>fs.*.free% &lt; 10</code>, a host that stops answering, an agent waiting for input or a GPU job that ended, sent to the desktop or any command (ntfy, chat), with quiet hours and rate limits. <a href="https://github.com/theontho/bedside/blob/main/docs/ALERTS.md">Alerts docs</a></p>
+    </article>
+    <article class="card">
+      <h3>Secure by default</h3>
+      <p>The local socket admits only your user. A TCP listener reachable from the network needs per-client tokens, checked by HMAC challenge-response, unless you turn them off in writing; or skip TCP and read a host over <code>ssh HOST bedside connect --stdio</code>. <a href="https://github.com/theontho/bedside/blob/main/docs/SECURITY.md">Security docs</a></p>
+    </article>
+    <article class="card">
+      <h3>Build what you need</h3>
+      <p>Cargo features leave out the TUI, agents, jobs, alerts, the network or the store; <code>bedside-lite</code>, a daemon-only release build, is less than half the size. <code>bedside-client</code> and <code>bedside-proto</code> on crates.io let your own programs read a daemon. <a href="https://github.com/theontho/bedside/blob/main/docs/FEATURES.md">Features docs</a></p>
+    </article>
+  </div>
 </section>
 
 <section id="install" aria-labelledby="install-h">
@@ -150,15 +182,16 @@ sudo setcap cap_dac_read_search=ep ~/.local/bin/bedside-rapl</code></pre>
     </div>
     <div>
       <h3>Everyday commands</h3>
-      <pre class="code-block"><code>bedside daemon                 # run under systemd or launchd
+      <pre class="code-block"><code>bedside service enable         # run the daemon (systemd, launchd, Task Scheduler)
 bedside                        # live TUI (local daemon or standalone)
 bedside --fleet                # all hosts in ~/.config/bedside/config.toml
 bedside summary --since 7d     # percentiles, threshold time, kWh, cost
-bedside export --since 1d --csv
-bedside fsck                   # verify every chunk CRC and decode</code></pre>
+bedside agents --since 7d      # coding-agent tokens and cost
+bedside alerts                 # active and recent alerts
+bedside export --since 1d --csv</code></pre>
     </div>
   </div>
-  <p class="small muted">Shortcuts: <code>+/-</code> zoom (live to 1 month), <code>h/l</code> scroll history, <code>f</code> fleet, <code>j</code> jobs, <code>o</code> processes &amp; sensors, <code>p</code> privacy, <code>1-9</code> switch host. Specs: <a href="https://github.com/theontho/bedside/blob/main/docs/FORMAT.md">storage format</a> and <a href="https://github.com/theontho/bedside/blob/main/docs/PROTOCOL.md">wire protocol</a>.</p>
+  <p class="small muted">Shortcuts: <code>?</code> keys and options, <code>+/-</code> zoom (live to 1 month), <code>h/l</code> scroll history, <code>tab</code> next host, <code>f</code> fleet (<code>1-9</code> opens a host), <code>a</code> agents, <code>j</code> jobs, <code>1-8</code> panels, <code>p</code> privacy. Docs: <a href="https://github.com/theontho/bedside/blob/main/README.md">README</a>, <a href="https://github.com/theontho/bedside/blob/main/docs/CONFIG.md">configuration</a>, <a href="https://github.com/theontho/bedside/blob/main/docs/CLI.md">commands</a>, <a href="https://github.com/theontho/bedside/blob/main/docs/FORMAT.md">storage format</a> and <a href="https://github.com/theontho/bedside/blob/main/docs/PROTOCOL.md">wire protocol</a>.</p>
 </section>
 </main>
 
