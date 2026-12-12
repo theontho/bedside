@@ -9,16 +9,19 @@ mod config;
 mod daemon;
 mod db;
 mod energy;
+mod features;
 mod jobgpu;
 // the job tracker runs on Linux only (cgroup v2); elsewhere it is compiled for tests
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod jobs;
 mod json;
+mod links;
 mod macos_helper;
 mod plug;
 mod procs;
 mod proto;
 mod report;
+mod rusage;
 mod sensors;
 mod series;
 mod service;
@@ -26,6 +29,8 @@ mod show;
 mod status;
 mod store;
 mod sys;
+mod textfmt;
+mod timeutil;
 mod tui;
 #[cfg(windows)]
 mod win;
@@ -321,7 +326,7 @@ fn main() {
         return;
     }
     if list.iter().any(|x| x == "-V" || x == "--version") {
-        println!("bedside {}", daemon::VERSION);
+        println!("bedside {}", sys::VERSION);
         return;
     }
     // each command takes only its own options, with valid values (an
@@ -449,7 +454,7 @@ fn main() {
         "export" => report::export_csv(&cfg, host, args.opt("--since"), args.opt("--until"), args.opt("--step"), args.opt("--metrics"), args.flag("--wall")),
         "chunk-stats" => status::chunk_stats(pos.get(1).map(String::as_str).unwrap_or("")),
         "bench-sample" => status::bench_sample(&args),
-        "bench-jobs" => status::bench_jobs(&cfg, &args),
+        "bench-jobs" => jobs::bench(&cfg, &args),
         "fuzz-chunks" => status::fuzz_chunks(&args),
         "recode" => status::recode(pos.get(1).map(String::as_str).unwrap_or(""), pos.get(2).map(String::as_str).unwrap_or("")),
         "status" => status::status(&cfg),

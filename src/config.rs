@@ -72,10 +72,9 @@ pub struct Config {
     pub tokens: PathBuf,
     /// btop view memory box: "merged" (stacked bar + stacked graph) or "split".
     pub mem_graphs: String,
-    /// `[btop]` view options stored directly in bedside' config.toml.
-    pub btop_opts: crate::tui::btheme::Opts,
-    /// String-valued `[btop]` options (`net_iface`, `disks_filter`, `custom_cpu_name`).
-    pub btop_text: crate::tui::btheme::TextOpts,
+    /// `[btop]` view option entries, in file order: the TUI reads them
+    /// (`tui::btheme::opts_from_entries`).
+    pub btop_entries: Vec<(String, String)>,
     /// `[theme]` colour entries (`main_bg`, `cpu_box`, `cpu_start`, ...).
     pub theme_entries: Vec<(String, String)>,
     /// TUI: how long a host switched away from keeps its state ([cache] ttl).
@@ -127,8 +126,7 @@ impl Default for Config {
             auth: String::new(),
             tokens: PathBuf::new(),
             mem_graphs: "merged".into(),
-            btop_opts: crate::tui::btheme::Opts::default(),
-            btop_text: crate::tui::btheme::TextOpts::default(),
+            btop_entries: Vec::new(),
             theme_entries: Vec::new(),
             cache_ttl: 900,
             thresholds: Vec::new(),
@@ -440,12 +438,7 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
             "watch" => cfg.agents_watch = val != "false",
             _ => {}
         },
-        "agent_prices" => {
-            let p = crate::agents::prices::parse_entry(val)
-                .ok_or_else(|| format!("{key}: want \"input, output, cache_read[, write_5m, write_1h]\" in USD per million tokens"))?;
-            cfg.agent_prices.retain(|(m, _)| m != key);
-            cfg.agent_prices.push((key.to_string(), p));
-        }
+        "agent_prices" => crate::features::agent_price_entry(&mut cfg.agent_prices, key, val)?,
         "thresholds" => {
             // a number, or false / "off" to turn a built-in default off
             let limit = match val {
@@ -455,9 +448,8 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
             cfg.thresholds.retain(|t| t.pattern != key);
             cfg.thresholds.push(crate::series::Threshold { pattern: key.to_string(), limit });
         }
-        "btop" => {
-            crate::tui::btheme::apply_opt_text(&mut cfg.btop_opts, &mut cfg.btop_text, key, val);
-        }
+        // every entry is kept: the TUI applies them in order
+        "btop" => cfg.btop_entries.push((key.to_string(), val.to_string())),
         "theme" => {
             cfg.theme_entries.retain(|(k, _)| k != key);
             cfg.theme_entries.push((key.to_string(), val.to_string()));

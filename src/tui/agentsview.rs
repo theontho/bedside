@@ -12,10 +12,11 @@
 use super::btop::Ctx;
 use super::term::{Color, Screen, Style};
 use super::{BLOCKS, ListScroll, Mode, SBuf, Tracks, btheme, more_tag, sf, ulen};
-use crate::agents::report::{age, count, money, repo_label, short_model};
+use crate::agents::report::{age, repo_label, short_model};
 use crate::json::{self, Value};
 use crate::proto::{self, Conn};
 use crate::sys;
+use crate::textfmt::{count, money};
 use std::fmt::Write as _;
 
 /// Zoom window context passed from `State` so the agents view's header and
@@ -378,7 +379,7 @@ impl View {
         } else if supported.is_none() || (supported == Some(true) && !self.have) {
             Some("loading…")
         } else if supported == Some(false) {
-            Some(if self.fleet { "no host of the fleet tracks agents" } else { crate::agents::MSG_OFF })
+            Some(if self.fleet { "no host of the fleet tracks agents" } else { crate::features::agents_off_msg() })
         } else {
             None
         };

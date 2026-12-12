@@ -158,7 +158,7 @@ fn draw_banner(s: &mut Screen, rg: Reg, bg: Ink, small: bool) {
             rg.put(s, left + x, 1 + cy, ch, Style { fg, bg: cbg, bold: false, dim: false });
         }
     }
-    let ver = sf!(24, "v{}", crate::daemon::VERSION);
+    let ver = sf!(24, "v{}", crate::sys::VERSION);
     if small {
         rg.text(s, left + 18, 2, "bedside", Style { bold: true, ..rg.cx.title_st() });
         rg.text(s, left + 18, 3, &ver, rg.cx.gtext());
