@@ -1192,6 +1192,8 @@ url = "http://192.0.2.10"
         ];
         let mut n = 0;
         for (name, text) in docs {
+            // a Windows checkout has CRLF line ends
+            let text = text.replace("\r\n", "\n");
             for block in text.split("```toml\n").skip(1) {
                 let block = block.split("```").next().unwrap_or("");
                 let mut c = Config::default();
