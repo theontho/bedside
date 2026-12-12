@@ -1,0 +1,9 @@
+{"type":"session.start","data":{"sessionId":"c-1","context":{"cwd":"/home/u/c","branch":"dev"}},"timestamp":"2026-12-08T09:00:00Z"}
+{"type":"session.model_change","data":{"newModel":"gpt-5.5"},"timestamp":"2026-12-08T09:00:01Z"}
+{"type":"user.message","data":{"content":"x"}}
+{"type":"session.usage_record","timestamp":"2026-12-08T10:00:00Z","data":{"usage":{"model":"m-x","inputTokens":1000,"outputTokens":10,"cacheReadTokens":600,"cacheWriteTokens":300,"reasoningTokens":4,"copilotUsage":{"totalNanoAiu":3854320000},"accounting":{"sequence":1}}}}
+{"type":"assistant.message","data":{"toolRequests":[{"toolCallId":"c"}]}}
+{"type":"subagent.started","data":{"toolCallId":"c"}}
+{"type":"session.usage_record","timestamp":"2026-12-08T10:00:00Z","data":{"usage":{"model":"m-x","inputTokens":1000,"outputTokens":10,"cacheReadTokens":600,"cacheWriteTokens":300,"reasoningTokens":4,"copilotUsage":{"totalNanoAiu":3854320000},"accounting":{"sequence":2}}}}
+{"type":"assistant.message","data":{"toolRequests":[],"parentToolCallId":"c"}}
+{"type":"subagent.completed","data":{"toolCallId":"c"}}

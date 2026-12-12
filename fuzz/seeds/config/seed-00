@@ -1,0 +1,23 @@
+# bedside config
+price_per_kwh = 0.55   # USD
+baseline_watts = 25
+style = "btop"
+[retention]
+raw = "14d"   # two weeks
+1m = 365
+15m = 3650
+[budget]
+total = "50G"
+raw = "10G"
+[api]
+listen = ["100.64.0.1:7777", "127.0.0.1:7778"]
+auth = "off"
+[hosts]
+gpu-box = "100.64.0.1:7777"
+lab = { addr = "100.64.0.3:7777", token = "file:/keys/lab" }  # comment, with = inside
+"odd" = { token = 'env:BEDSIDE_KEY', addr = "[fd7a::1]:7777", other = "x, y" }
+[thresholds]
+cpu = 80
+'d.*.u' = off
+[agent_prices]
+"gpt-x" = "1, 8, 0.1"

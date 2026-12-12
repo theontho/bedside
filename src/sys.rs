@@ -389,7 +389,14 @@ fn no_flush() -> bool {
     NO_FLUSH.with(|f| f.get())
 }
 
-#[cfg(not(test))]
+/// The fuzz targets (`--cfg fuzzing`) write files for every input and test
+/// no durability: a flush per input would make them crawl.
+#[cfg(all(fuzzing, not(test)))]
+fn no_flush() -> bool {
+    true
+}
+
+#[cfg(not(any(test, fuzzing)))]
 fn no_flush() -> bool {
     false
 }
@@ -428,6 +435,9 @@ pub fn fsync(f: &File) -> io::Result<()> {
 #[cfg(target_os = "macos")]
 pub fn fsync_barrier(f: &File) -> io::Result<()> {
     use std::os::fd::AsRawFd;
+    if no_flush() {
+        return Ok(());
+    }
     let fd = f.as_raw_fd();
     if unsafe { libc::fcntl(fd, libc::F_BARRIERFSYNC) } == 0 {
         return Ok(());

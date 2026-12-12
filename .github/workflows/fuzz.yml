@@ -1,0 +1,136 @@
+name: fuzz
+
+# The cargo-fuzz targets in fuzz/ (docs/FUZZING.md). Every night each target
+# runs for 10 minutes, one job per target, from the corpus the last night
+# kept (a cache) and fuzz/seeds/. A pull request that touches a decoder
+# gets a smoke run instead: one job, 30 s per target. A crash, hang or
+# out-of-memory fails the job and its input is uploaded as an artifact.
+
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: seconds per target
+        default: "600"
+  pull_request:
+    paths:
+      - "crates/bedside-proto/src/**"
+      - "crates/bedside-client/src/**"
+      - "src/fuzzing.rs"
+      - "src/codec.rs"
+      - "src/store.rs"
+      - "src/db.rs"
+      - "src/status.rs"
+      - "src/series.rs"
+      - "src/json.rs"
+      - "src/timeutil.rs"
+      - "src/auth.rs"
+      - "src/config.rs"
+      - "src/daemon/**"
+      - "src/agents/**"
+      - "fuzz/**"
+      - ".github/workflows/fuzz.yml"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # -rss_limit_mb: an input that needs more is a bug; -timeout: a hang
+  LIBFUZZER_ARGS: -rss_limit_mb=2048 -timeout=10
+
+jobs:
+  smoke:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - name: Build
+        run: cargo fuzz build -O
+      - name: 30 s per target
+        run: |
+          set -euo pipefail
+          for t in $(cargo fuzz list); do
+            echo "::group::$t"
+            mkdir -p "fuzz/corpus/$t"
+            cargo fuzz run -O "$t" "fuzz/corpus/$t" "fuzz/seeds/$t" -- -max_total_time=30 $LIBFUZZER_ARGS
+            echo "::endgroup::"
+          done
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-crashes
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
+
+  nightly:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - frames
+          - query
+          - daemon_requests
+          - tokens
+          - chunk
+          - column
+          - wal
+          - agent_lines
+          - agents_state
+          - agents_files
+          - opencode
+          - json
+          - config
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+          # the build is the same for every target
+          shared-key: fuzz
+          save-if: ${{ matrix.target == 'frames' }}
+      - uses: actions/cache/restore@v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Build
+        run: cargo fuzz build -O ${{ matrix.target }}
+      - name: Fuzz
+        env:
+          SECONDS_PER_TARGET: ${{ inputs.seconds || '600' }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p "fuzz/corpus/$TARGET"
+          cargo fuzz run -O "$TARGET" "fuzz/corpus/$TARGET" "fuzz/seeds/$TARGET" -- -max_total_time="$SECONDS_PER_TARGET" $LIBFUZZER_ARGS
+      - name: Minimize the corpus
+        if: success()
+        run: cargo fuzz cmin -O ${{ matrix.target }} "fuzz/corpus/${{ matrix.target }}"
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-crashes-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}/
+          if-no-files-found: ignore

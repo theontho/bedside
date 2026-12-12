@@ -921,7 +921,7 @@ pub fn write_ctx_json(c: &Ctx, s: &mut String) {
 }
 
 /// The context as one JSON object (the state file keeps one per log).
-#[cfg(test)]
+#[cfg(any(test, fuzzing))]
 pub fn ctx_json(c: &Ctx) -> String {
     let mut s = String::with_capacity(256);
     write_ctx_json(c, &mut s);
@@ -973,10 +973,11 @@ pub fn ctx_from_json(text: &str) -> Option<Ctx> {
     })
 }
 
-// in its own file: agents/mod.rs is the parent of its other tests
-#[cfg(test)]
+// in its own file: agents/mod.rs is the parent of its other tests. The
+// fuzz targets use its seeds and checks (crate::fuzzing).
+#[cfg(any(test, fuzzing))]
 #[path = "fuzz_tests.rs"]
-mod fuzz_tests;
+pub(crate) mod fuzz_tests;
 
 #[cfg(test)]
 mod tests {

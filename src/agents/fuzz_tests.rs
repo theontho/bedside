@@ -4,8 +4,11 @@
 //! of the parser tests); each mutation edits bytes, splices in JSON tokens
 //! and replaces numbers with extreme ones. The parsers must not panic, and
 //! what they keep must stay within their caps.
+//!
+//! The cargo-fuzz targets (fuzz/, docs/FUZZING.md) run the same checks
+//! through the `fuzz_*` entry points below, from these seeds.
 use super::*;
-use crate::agents::parse_state;
+use crate::agents::{State, parse_state};
 use crate::codec::Rng;
 use crate::sys;
 
@@ -84,9 +87,9 @@ fn mutate_text(rng: &mut Rng, src: &[u8]) -> Vec<u8> {
     d
 }
 
-const CAP: u64 = 1_000_000_000_000_000; // `num`'s per-field cap
+pub(crate) const CAP: u64 = 1_000_000_000_000_000; // `num`'s per-field cap
 
-fn check_usage(u: &Usage, what: &str) {
+pub(crate) fn check_usage(u: &Usage, what: &str) {
     for x in [u.inp, u.out, u.cache_r, u.cache_w, u.reason] {
         assert!(x <= CAP, "{what}: token count {x} past the cap: {u:?}");
     }
@@ -97,7 +100,7 @@ fn check_usage(u: &Usage, what: &str) {
     }
 }
 
-fn check_found(f: &Found, what: &str) {
+pub(crate) fn check_found(f: &Found, what: &str) {
     let late = sys::now() + 86400 + 60;
     for e in &f.events {
         check_usage(&e.usage, what);
@@ -111,7 +114,7 @@ fn check_found(f: &Found, what: &str) {
     }
 }
 
-fn check_ctx(c: &Ctx, what: &str) {
+pub(crate) fn check_ctx(c: &Ctx, what: &str) {
     for s in [&c.session, &c.cwd, &c.branch, &c.model, &c.title] {
         assert!(s.len() <= 1024, "{what}: ctx string of {} bytes", s.len());
     }
@@ -132,7 +135,7 @@ fn check_ctx(c: &Ctx, what: &str) {
     assert_eq!((back.first_ts, back.last_ts, back.tot), (c.first_ts, c.last_ts, c.tot), "{what}");
 }
 
-fn seeds(kind: Kind) -> Vec<String> {
+pub(crate) fn seeds(kind: Kind) -> Vec<String> {
     let claude = |id: &str| {
         format!(
             r#"{{"type":"assistant","sessionId":"s-1","cwd":"/home/u/proj","gitBranch":"main","isSidechain":false,"timestamp":"2026-12-08T10:00:00Z","requestId":"req_{id}","message":{{"id":"msg_{id}","model":"claude-opus-5-5","stop_reason":"tool_use","usage":{{"input_tokens":10,"output_tokens":200,"cache_read_input_tokens":1000,"cache_creation_input_tokens":300,"cache_creation":{{"ephemeral_1h_input_tokens":300}},"output_tokens_details":{{"thinking_tokens":50}},"server_tool_use":{{"web_search_requests":2}},"speed":"fast","inference_geo":"us"}},"content":[{{"type":"text","text":"made-up"}}]}}}}"#
@@ -259,7 +262,7 @@ fn grok_usage_survives_mutation() {
     }
 }
 
-fn full_ctx() -> Ctx {
+pub(crate) fn full_ctx() -> Ctx {
     Ctx {
         session: "s".into(),
         cwd: "/a \"b\"\tc".into(),
@@ -346,7 +349,7 @@ fn json_survives_mutation() {
     assert!(json::parse(&"{\"a\":".repeat(100_000)).is_err());
 }
 
-fn state_seed() -> String {
+pub(crate) fn state_seed() -> String {
     let mut s = String::from("bedside-agents 1\n");
     s.push_str("F\tclaude\t1\t2\t300\t1796724000\t\"2026-12-08\"\t29945400\t\"/home/u/.claude/projects/p/s.jsonl\"\t");
     s.push_str(&ctx_json(&full_ctx()));
@@ -421,4 +424,147 @@ fn state_files_survive_mutation() {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+// ---------------------------------------------------------------- cargo-fuzz entry points
+
+/// The agent kinds whose logs are JSON lines, as the first byte picks them.
+pub(crate) const LINE_KINDS: [Kind; 6] = [Kind::Claude, Kind::Codex, Kind::Pi, Kind::Copilot, Kind::Agy, Kind::Grok];
+
+/// `fuzz/fuzz_targets/agent_lines.rs`: the first byte picks the kind (bit
+/// 7: the first line is a saved context to start from); the rest are log
+/// lines, read twice each into one context, and (Grok) as `usage.json`.
+pub(crate) fn fuzz_lines(data: &[u8]) {
+    let Some((&k, rest)) = data.split_first() else { return };
+    let kind = LINE_KINDS[(k & 0x7f) as usize % LINE_KINDS.len()];
+    let mut lines = rest.split(|&b| b == b'\n');
+    let mut ctx = Ctx::default();
+    if k & 0x80 != 0 {
+        let Some(first) = lines.next() else { return };
+        let Some(c) = ctx_from_json(&String::from_utf8_lossy(first)) else { return };
+        if let Some(x) = c.sum.cost {
+            assert!(x.is_finite() && x >= 0.0, "saved context: cost {x}");
+        }
+        ctx = c;
+    }
+    let (mut seen, mut f) = (Seen::default(), Found::default());
+    for l in lines {
+        parse_line(kind, l, &mut ctx, &mut seen, &mut f);
+        parse_line(kind, l, &mut ctx, &mut seen, &mut f);
+    }
+    if kind == Kind::Grok {
+        grok_usage(&String::from_utf8_lossy(rest), &mut ctx, &mut f);
+    }
+    check_found(&f, "lines");
+    check_ctx(&ctx, "lines");
+}
+
+/// `fuzz/fuzz_targets/agents_state.rs`: a state file, then after a NUL
+/// its journal (bit 0 of the first byte: with each batch's `E` line, and
+/// the generation, made to match, as a save writes them).
+pub(crate) fn fuzz_state(data: &[u8]) {
+    let Some((&flags, rest)) = data.split_first() else { return };
+    let text = String::from_utf8_lossy(rest);
+    let (state, journal) = text.split_once('\0').unwrap_or((&text, ""));
+    let mut st = parse_state(state);
+    let journal = if flags & 1 != 0 { stamp_journal(journal, &mut st) } else { journal.to_string() };
+    let (valid, _) = crate::agents::replay(&mut st, &journal);
+    assert!(valid <= journal.len() && journal.is_char_boundary(valid));
+    for f in &st.files {
+        check_ctx(&f.ctx, "state");
+    }
+    for row in st.days.values() {
+        if let Some(c) = row.u.cost {
+            assert!(c.is_finite() && c >= 0.0, "day cost {c}");
+        }
+    }
+    for (_, l) in &st.limits {
+        assert!(l.used_pct.is_finite(), "limit {l:?}");
+    }
+}
+
+/// The journal as a save writes it: its generation the state's, each
+/// batch closed by `E <lines> <hash>`.
+fn stamp_journal(journal: &str, st: &mut State) -> String {
+    let mut lines = journal.split_inclusive('\n');
+    let mut out = String::new();
+    // header and generation line
+    for l in lines.by_ref().take(2) {
+        out.push_str(l);
+        if let Some(g) = l.strip_prefix("G\t").and_then(|x| x.trim_end().parse().ok()) {
+            st.generation = g;
+        }
+    }
+    let (mut batch, mut n) = (String::new(), 0);
+    for l in lines {
+        if l.starts_with("E\t") && l.ends_with('\n') {
+            out.push_str(&batch);
+            out.push_str(&format!("E\t{n}\t{:x}\n", Seen::hash(&batch)));
+            batch.clear();
+            n = 0;
+        } else {
+            batch.push_str(l);
+            n += 1;
+        }
+    }
+    out + &batch
+}
+
+/// `fuzz/fuzz_targets/agents_files.rs`: the files of a tracker's data
+/// directory and one log, separated by NULs: state, journal, days, cold,
+/// seen, then the log (the first byte picks its kind). A tracker loads
+/// them, reads the log, answers `g` (which must be JSON) and saves.
+pub(crate) fn fuzz_files(data: &[u8]) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    let Some((&k, rest)) = data.split_first() else { return };
+    let mut parts = rest.split(|&b| b == 0);
+    let root = std::env::temp_dir().join(format!("bedside-fuzz-agents-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let (home, dir) = (root.join("home"), root.join("data/agents"));
+    let _ = std::fs::remove_dir_all(&root);
+    sys::mkdirp(&dir).unwrap();
+    for name in [crate::agents::STATE_FILE, crate::agents::JOURNAL_FILE, crate::agents::DAYS_FILE, crate::agents::COLD_FILE, crate::agents::SEEN_FILE] {
+        if let Some(p) = parts.next().filter(|p| !p.is_empty()) {
+            std::fs::write(dir.join(name), p).unwrap();
+        }
+    }
+    let log = [
+        ".claude/projects/-home-u-proj/s-1.jsonl",
+        ".codex/sessions/2026/12/08/rollout-2026-12-08T10-00-00-th-1.jsonl",
+        ".pi/agent/sessions/--home-u-p--/2026-12-08_p-1.jsonl",
+        ".copilot/session-state/c-1/events.jsonl",
+        ".gemini/antigravity-cli/brain/a-1/.system_generated/logs/transcript_full.jsonl",
+        ".grok/sessions/%2Fhome%2Fu%2Fg/01-sess/events.jsonl",
+    ][k as usize % 6];
+    if let Some(p) = parts.next() {
+        let path = home.join(log);
+        sys::mkdirp(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, p).unwrap();
+        // Grok's turns: the rest, as the session's usage.json
+        if let Some(u) = parts.next() {
+            std::fs::write(path.with_file_name("usage.json"), u).unwrap();
+        }
+    }
+    let o = crate::agents::Opts {
+        home,
+        claude_dir: None,
+        codex_dir: None,
+        opencode_dir: None,
+        opencode_db: None,
+        dir,
+        retention: 30 * 86400,
+        scan_secs: 5,
+        read_per_pass: 1 << 20,
+        watch: false,
+    };
+    let now = 1_796_724_600;
+    let mut tr = crate::agents::Tracker::new(o);
+    tr.pass(now);
+    // no process scan: nothing here runs
+    tr.procs_at_ns = sys::mono_ns();
+    let mut out = String::new();
+    tr.write_json(&mut out, now, now - 30 * 86400, true);
+    assert!(json::parse(&out).is_ok(), "the g answer is not JSON: {out}");
+    tr.save(now);
+    let _ = std::fs::remove_dir_all(&root);
 }

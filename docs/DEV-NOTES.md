@@ -145,6 +145,9 @@ Beyond the unit tests, this was checked against the Zig implementation
 - WAL handoff in both directions;
 - a fuzz corpus of 3000 chunks fed to both.
 
+The decoders of untrusted bytes are also fuzzed continuously with
+cargo-fuzz: see [FUZZING.md](FUZZING.md).
+
 Development commands (not in the usage text):
 
 | command | does |

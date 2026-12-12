@@ -1,0 +1,1 @@
+{"type":"message","id":"m3","message":{"role":"assistant","model":"claude-opus-5-5","timestamp":1796724005000,"usage":{"input":100,"output":20,"cacheRead":300,"cacheWrite":7}}}

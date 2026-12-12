@@ -1,0 +1,138 @@
+# The cargo-fuzz targets (docs/FUZZING.md): `cargo +nightly fuzz run TARGET`
+# from the repository root. Its own workspace, never published, and not
+# part of `cargo test --workspace`.
+[package]
+name = "bedside-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# bedside is a program, not a library: its source is compiled here as this
+# package's library, with `--cfg fuzzing` (which cargo fuzz sets), where
+# src/fuzzing.rs is the targets' entry points
+[lib]
+name = "bedside"
+path = "../src/main.rs"
+test = false
+doctest = false
+bench = false
+
+# the program's features (../Cargo.toml), all on as in a default build
+[features]
+default = ["agents", "jobs", "tui", "net", "storage"]
+agents = []
+jobs = []
+tui = []
+net = ["bedside-client/remote"]
+storage = []
+
+[dependencies]
+libfuzzer-sys = "0.4"
+bedside-proto = { path = "../crates/bedside-proto" }
+bedside-client = { path = "../crates/bedside-client", default-features = false }
+libc = "0.2"
+
+[workspace]
+members = ["."]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
+# overflow checks as in bedside's release build (../Cargo.toml)
+[profile.release]
+debug = 1
+overflow-checks = true
+
+[[bin]]
+name = "frames"
+path = "fuzz_targets/frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "query"
+path = "fuzz_targets/query.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "daemon_requests"
+path = "fuzz_targets/daemon_requests.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tokens"
+path = "fuzz_targets/tokens.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chunk"
+path = "fuzz_targets/chunk.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "column"
+path = "fuzz_targets/column.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wal"
+path = "fuzz_targets/wal.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "agent_lines"
+path = "fuzz_targets/agent_lines.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "agents_state"
+path = "fuzz_targets/agents_state.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "agents_files"
+path = "fuzz_targets/agents_files.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "opencode"
+path = "fuzz_targets/opencode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json"
+path = "fuzz_targets/json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
+test = false
+doc = false
+bench = false
