@@ -257,9 +257,10 @@ bytes. Both sides build it from what they sent and received, so:
   other, which the HMAC response does not do for the daemon;
 - the nonce in the prologue makes an `x` good for one connection: one
   recorded on the network fails on any other;
-- an attacker who changes a caps byte, the mode or the nonce on the way
-  breaks the handshake (`AuthFailed`), so cannot make either side believe
-  the other does not require encryption;
+- once both sides go on to the Noise handshake, an attacker who changed
+  a caps byte, the mode or the nonce on the way breaks it (`AuthFailed`):
+  the session's terms are the ones both sides sent (an attacker who keeps
+  them from getting there at all is the downgrade below);
 - the ephemeral keys (`ee`) give every session fresh keys: a token that
   leaks later does not decrypt a recorded session (forward secrecy).
 
@@ -306,10 +307,14 @@ computed independently with the Python
 observer sees the timing and sizes of records and the token name in `x`
 (as in `h`), not their content; an active one can delay, drop or cut the
 connection, but not read, change, replay or reorder what is in it, or pose
-as the daemon without the token's secret. With `"on"` on both sides an
-active attacker who strips the caps byte from `a` gets a plaintext
-session (as without encryption): set `"required"` on either side to rule
-that out. Anyone holding a token can still pose as the daemon to that
+as the daemon without the token's secret. A client with `"on"` gets
+none of this against an active attacker: one who strips the caps byte
+from `a`, or answers in the daemon's place with an `A` that does not
+offer encryption (or mode 0), gets it to go on as without encryption,
+and in the second case with no proof it reached the real daemon. Only
+the client's own `"required"` rules that out for the client. A daemon's
+`"required"` rules out serving anything in the clear, whatever the
+client. Anyone holding a token can still pose as the daemon to that
 token's client; a token's secret is in the daemon's tokens file, so that
 file must stay private. The daemon's resource limits (before and after
 authentication) are those above.

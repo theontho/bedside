@@ -19,7 +19,7 @@
 //! With the `encrypt` feature a client can ask for an encrypted session
 //! ([`Encrypt`], [`open_with`], [`Handshake::with_encrypt`]): where the
 //! daemon offers one, the token's secret keys a Noise handshake in place of
-//! the HMAC, and everything after it is encrypted ([`crate::secure`]).
+//! the HMAC, and everything after it is encrypted (the `secure` module).
 //! Without it, or with [`Encrypt::Off`] (the default), the bytes on the
 //! wire are those of every earlier version.
 use crate::addr::Addr;

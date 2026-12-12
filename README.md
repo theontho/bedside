@@ -1141,9 +1141,14 @@ EncryptRequired"), and a client refuses a daemon that does not offer it.
 Encryption needs tokens (`auth = "required"`); a daemon with `encrypt`
 set and auth off does not start, and neither does one with `"required"`
 built without the feature (`"on"` there gives a warning and stays off).
-Use `"required"` on at least one side where an attacker could be on the
-path: with `"on"` on both, one who strips the request for encryption from
-the first message gets a plaintext connection.
+Where an attacker could be on the path, `"on"` is not enough. One who
+strips the request for encryption from the first message gets a plaintext
+connection, and one who answers in the daemon's place with a challenge
+that offers no encryption gets an `"on"` client to go on in the clear,
+with no proof it reached the real daemon. `"required"` on the daemon
+keeps it from serving anything in the clear; `"required"` on a client is
+what makes that client's connections encrypted and to the real daemon.
+Set both.
 
 Cost, measured on 2026-12-12: the feature adds 66 KB to the release
 binary on macOS (aarch64) and 135 KB on Linux (x86_64). A handshake
@@ -1180,14 +1185,19 @@ What the TCP API protects, and what it does not:
   slow connections. Anyone who holds a token (or the daemon's tokens
   file) can pose as that daemon to that token's clients, and read what a
   recorded session of it carried only if they also held an ephemeral key,
-  which never leaves memory. With `"on"` on both sides an active attacker
-  can force the plain handshake; `"required"` on either side stops that.
+  which never leaves memory. Against an active attacker, these hold for a
+  client only with `"required"` on that client: an `"on"` client accepts
+  a forged challenge that offers no encryption (or asks for no token)
+  and goes on in the clear, with no proof it reached the real daemon. The
+  daemon's `"required"` keeps the daemon from serving in the clear, but
+  does not protect an `"on"` client from an impostor.
 - **Safe setups.** Listen on a private, encrypted network: a Tailscale or
   WireGuard address, or `127.0.0.1` behind an SSH tunnel. Simpler still,
   skip TCP and use `ssh HOST bedside connect --stdio` (see
   [Over SSH](#over-ssh)), which SSH authenticates and encrypts. On a
   trusted LAN, `listen` on the LAN address with tokens is reasonable, and
-  with `encrypt = "required"` a LAN you do not fully trust is too.
+  with `encrypt = "required"` on the daemon and its clients a LAN you do
+  not fully trust is too.
   Never expose the port to the internet, and do not run `auth = off` on
   anything but loopback or a network where every host may read
   everything.

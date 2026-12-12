@@ -338,13 +338,23 @@ mod tests {
         let mut r2 = Vec::new();
         c.seal(b"second", &mut r2).unwrap();
         for i in 0..r1.len() {
-            let (_, mut s2) = pair();
-            let mut bad = r1.clone();
+            // a fresh session for each change, its record sealed by its own
+            // sender: unchanged, that record opens
+            let (mut c2, mut s2) = pair();
+            let mut good = Vec::new();
+            c2.seal(b"first", &mut good).unwrap();
+            let mut bad = good.clone();
             bad[i] ^= 0x10;
             s2.push(&bad);
             let r = s2.open(&mut Vec::new(), usize::MAX);
             // a changed length leaves a record that is short, long or too small
             assert!(r.is_err() || r == Ok(0), "byte {i}: {r:?}");
+            // the same record unchanged, in its own session, opens
+            let (mut c3, mut s3) = pair();
+            let mut good = Vec::new();
+            c3.seal(b"first", &mut good).unwrap();
+            s3.push(&good);
+            assert_eq!(s3.open(&mut Vec::new(), usize::MAX), Ok(5), "byte {i}");
         }
         // out of order: the second record first
         let mut plain = Vec::new();

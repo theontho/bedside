@@ -298,8 +298,18 @@ impl Daemon<'_> {
             challenge.push(dcaps);
             let prologue = auth::noise_prologue(ccaps, &challenge, name);
             // an unknown name costs the same handshake, keyed by a secret
-            // nobody holds
-            let r = bedside_client::secure::respond(&secret.unwrap_or([0u8; auth::SECRET_LEN]), &prologue, msg);
+            // nobody holds: drawn now, so nobody can key a first message
+            // that passes with it (one that did would go on to the second
+            // message, and take longer than a known name's wrong secret)
+            let key = match secret {
+                Some(k) => k,
+                None => {
+                    let mut k = [0u8; auth::SECRET_LEN];
+                    auth::random(&mut k).ok()?;
+                    k
+                }
+            };
+            let r = bedside_client::secure::respond(&key, &prologue, msg);
             r.ok().filter(|_| secret.is_some())
         });
         let c = &mut self.clients[ci];
