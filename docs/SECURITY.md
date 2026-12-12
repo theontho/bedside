@@ -84,9 +84,9 @@ connection closes.
 
 ## Encryption
 
-A build with the `encrypt` Cargo feature (off by default: `cargo install
-bedside --features encrypt`, or `cargo build --release --features
-encrypt`; docs/FEATURES.md) can encrypt TCP connections, keyed by the
+A build with the `encrypt` Cargo feature (in the default set, so release
+binaries, packages and `cargo install bedside` have it; it stays off until
+configured; docs/FEATURES.md) can encrypt TCP connections, keyed by the
 token: the token's secret keys a Noise handshake
 (`Noise_NNpsk0_25519_ChaChaPoly_SHA256`, through the
 [snow](https://crates.io/crates/snow) crate) in place of the HMAC

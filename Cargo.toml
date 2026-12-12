@@ -73,7 +73,7 @@ path = "src/bin/bedside-rapl.rs"
 # config.toml, and a config that turns on a feature that is not built in gets
 # a warning, not an error.
 [features]
-default = ["agents", "jobs", "tui", "net", "storage", "alerts", "collector"]
+default = ["agents", "jobs", "tui", "net", "storage", "alerts", "collector", "encrypt"]
 # coding-agent log tracking: src/agents, prices, backfill, `bedside agents`,
 # the TUI's agents views
 agents = []
@@ -86,8 +86,9 @@ tui = []
 # `[hosts]`) and the TUI's fleet view; the local socket or pipe is always on
 net = ["bedside-client/remote"]
 # encrypted TCP connections (`[api] encrypt`, a host's `encrypt`): a Noise
-# handshake keyed by the token, then ChaCha20-Poly1305 records. Off by
-# default; adds the snow crate and its X25519 and ChaCha20-Poly1305
+# handshake keyed by the token, then ChaCha20-Poly1305 records. Built by
+# default but off at run time unless configured; adds the snow crate and its
+# X25519 and ChaCha20-Poly1305
 encrypt = ["net", "bedside-client/encrypt"]
 # the on-disk store: chunks, WAL, rollups, budgets, the query cache, and
 # reading the files without a daemon. Without it the daemon keeps a short

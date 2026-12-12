@@ -3,7 +3,7 @@
 ![bedside in ten pane sizes at once: btop style, classic style (since removed) and fleet views, from a full window down to a phone-width column, a narrow sidebar and a bottom strip](docs/screenshot.png)
 
 A small native system monitor with history for Linux, macOS and Windows,
-written in Rust. One binary of about 2.3–3.1 MB has three parts:
+written in Rust. One binary of about 2.7–3.6 MB has three parts:
 
 - **`bedside daemon`** samples the machine every second (every 2 s on
   macOS) without spawning a process per sample, and keeps the samples in a
@@ -108,7 +108,7 @@ network needs tokens unless you write `auth = "off"`. The history
 collector and programs built on bedside-client can also use `ssh HOST
 bedside connect --stdio`, which needs no TCP listener. Daemons can advertise themselves on the local network (`[discovery]`,
 `bedside discover`), and one daemon can keep a copy of every host's
-history (`[collector]`). A build with the `encrypt` feature can also
+history (`[collector]`). Daemons and clients can also
 encrypt TCP connections, keyed by the same tokens (`encrypt = "required"`
 on both sides). See [docs/FLEET.md](docs/FLEET.md),
 [docs/SECURITY.md](docs/SECURITY.md) and

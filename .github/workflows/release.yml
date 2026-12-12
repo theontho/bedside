@@ -179,8 +179,8 @@ jobs:
           rpm -qpil "dist/bedside-$VERSION-1.$rpm_arch.rpm"
       - name: Daemon-only build (bedside-lite)
         # The headless collector (docs/FEATURES.md, INSTALL.md): the daemon
-        # with its on-disk store, the TCP API and alert rules
-        # (`storage,net,alerts`), no TUI, agents or jobs. Its own target directory, so it cannot replace the
+        # with its on-disk store, the TCP API with encryption and alert rules
+        # (`storage,net,alerts,encrypt`), no TUI, agents or jobs. Its own target directory, so it cannot replace the
         # full binaries packaged above. Named bedside-lite-VERSION-TARGET:
         # packaging/render.sh, pages.yml and the README ask for
         # bedside-VERSION-TARGET, which never matches it.
@@ -191,7 +191,7 @@ jobs:
           CARGO_TARGET_DIR: target/lite
         run: |
           set -euo pipefail
-          cargo build --locked --release --target "$TARGET" --no-default-features --features storage,net,alerts
+          cargo build --locked --release --target "$TARGET" --no-default-features --features storage,net,alerts,encrypt
           rel=target/lite/$TARGET/release
           exe=
           [[ "$TARGET" == *windows* ]] && exe=.exe
@@ -202,7 +202,7 @@ jobs:
           if [[ "${run[*]-}" != skip ]]; then
             ver=$(${run[@]+"${run[@]}"} "$rel/bedside$exe" --version)
             echo "$ver"
-            [[ "$ver" == *"without agents, jobs, tui"* ]] || { echo "::error::unexpected features: $ver"; exit 1; }
+            [[ "$ver" == *"without agents, jobs, tui"* && "$ver" != *encrypt* ]] || { echo "::error::unexpected features: $ver"; exit 1; }
             ${run[@]+"${run[@]}"} "$rel/bedside$exe" bench-sample -n 3 > /dev/null
           fi
           name=bedside-lite-$VERSION-$TARGET

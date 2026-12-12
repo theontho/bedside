@@ -1,8 +1,10 @@
 //! bedside: compact system stats daemon, columnar store and TUI.
 //!
 //! Optional parts are Cargo features (all on by default; docs/FEATURES.md):
-//! `agents`, `jobs`, `tui`, `net`, `storage` and `alerts`. A build without some of
-//! them keeps shared code it no longer calls, which is not worth a warning.
+//! `agents`, `jobs`, `tui`, `net`, `storage`, `alerts`, `collector` and
+//! `encrypt`. A build without some of the first seven keeps shared code it
+//! no longer calls, which is not worth a warning (one without `encrypt`
+//! alone has none, so it is not listed below).
 #![cfg_attr(
     not(all(feature = "agents", feature = "jobs", feature = "tui", feature = "net", feature = "storage", feature = "alerts", feature = "collector")),
     allow(dead_code, unused_imports)
@@ -427,12 +429,10 @@ fn main() {
         return;
     }
     if list.iter().any(|x| x == "-V" || x == "--version") {
-        // the optional extra beyond the default set
-        let with = if cfg!(feature = "encrypt") { " (with encrypt)" } else { "" };
         if missing.is_empty() {
-            println!("bedside {}{with}", sys::VERSION);
+            println!("bedside {}", sys::VERSION);
         } else {
-            println!("bedside {} (without {missing}){with}", sys::VERSION);
+            println!("bedside {} (without {missing})", sys::VERSION);
         }
         return;
     }

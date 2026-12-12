@@ -121,9 +121,10 @@ extracting it clears that.
 Each release also has a smaller build for every target,
 `bedside-lite-<version>-<target>.tar.gz` (`.zip` on Windows), listed in the
 same `SHA256SUMS`. It is bedside built with
-`--no-default-features --features storage,net,alerts` (docs/FEATURES.md):
-the collector and daemon with the on-disk store, the local API, the TCP
-API with token authentication, and alert rules with their notifications
+`--no-default-features --features storage,net,alerts,encrypt`
+(docs/FEATURES.md): the collector and daemon with the on-disk store, the
+local API, the TCP API with token authentication and optional encryption
+(docs/SECURITY.md, "Encryption"), and alert rules with their notifications
 (docs/ALERTS.md), plus `status`, `reload`, `show`, `tail`, `summary`,
 `export`, `ports`, `fsck`, `token`, `discover`, `service`, `alerts` and
 `connect --stdio`. It leaves out
@@ -154,12 +155,15 @@ same in both):
 in `alerts`; docs/FEATURES.md has more feature sets.) Alerts add about
 0.08 MB to it: on macOS, Apple silicon, 1.11 MB with `storage,net` and
 1.19 MB with `storage,net,alerts` (main after 0.3.0, rustc 1.96.1).
+Encryption (`encrypt`, in the lite build since 2026-12-12) adds 66 KB on
+macOS, Apple silicon, and 132 KB on Linux, x86_64, to the lite and the
+full build alike (docs/FEATURES.md, "Encryption in the default set").
 
 The archive's directory is `bedside-lite-<version>-<target>` and the binary
 in it is still `bedside`, so it installs the same way as above and in
 place of the full one. Package managers (Homebrew, Scoop, apt, dnf, pacman)
 and `install.sh` always install the full build. From source:
-`cargo install bedside --no-default-features --features storage,net,alerts`.
+`cargo install bedside --no-default-features --features storage,net,alerts,encrypt`.
 
 ## Build from source
 
