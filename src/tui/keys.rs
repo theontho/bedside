@@ -738,9 +738,32 @@ impl<'c> State<'c> {
             self.set_status(format_args!("fleet view: {}", crate::features::NO_NET));
             return;
         }
-        let f = self.fleet.get_or_insert_with(|| Box::new(fleet::Fleet::new(&self.hosts)));
+        let f = self.fleet.get_or_insert_with(|| {
+            let mut f = Box::new(fleet::Fleet::new(&self.hosts));
+            if self.discover {
+                f.set_browse(&self.cfg.discovery);
+            }
+            f
+        });
         f.open();
         self.show_fleet = true;
+    }
+
+    /// The fleet view's hosts found, or given a token, since the last call:
+    /// into the host list at their numbers.
+    pub(super) fn take_found(&mut self, added: Vec<fleet::Added>) {
+        for (i, h, no_token) in added {
+            match i.cmp(&self.hosts.len()) {
+                std::cmp::Ordering::Less => self.hosts[i] = h,
+                std::cmp::Ordering::Equal => self.hosts.push(h),
+                // numbers are handed out in order: never past the end
+                std::cmp::Ordering::Greater => continue,
+            }
+            self.no_token.retain(|&x| x != i);
+            if no_token {
+                self.no_token.push(i);
+            }
+        }
     }
 
     fn next_host(&mut self) {

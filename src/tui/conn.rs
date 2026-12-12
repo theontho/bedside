@@ -208,6 +208,10 @@ impl<'c> State<'c> {
         let since = self.switch_state();
         let (addr, token) = (self.hosts[self.host_i].addr.clone(), self.hosts[self.host_i].token.clone());
         self.auth_err = None;
+        // found on the network, wants a token, has none: not connected
+        if self.no_token.contains(&self.host_i) {
+            return self.auth_failed("found on the network with no token; its fleet card says how to add one".into());
+        }
         match crate::auth::open(&addr, &token, 3000) {
             Ok(cn) => {
                 self.connected(cn, retry);
@@ -436,6 +440,13 @@ impl App<'_> {
     /// the connection when the thread is done.
     pub(super) fn connect_host(&mut self) {
         if !self.st.tty {
+            return self.st.connect_host();
+        }
+        if self.st.no_token.contains(&self.st.host_i) {
+            // refused here: drop a connection still opening for another host
+            self.opening = None;
+            self.st.connecting = false;
+            self.st.prefill = None;
             return self.st.connect_host();
         }
         self.st.conn = None;

@@ -127,6 +127,26 @@ pub fn ipv4_addrs() -> Vec<(String, String)> {
         .collect()
 }
 
+/// Every IPv4 address of this machine with its netmask.
+pub fn ipv4_nets() -> Vec<(std::net::Ipv4Addr, std::net::Ipv4Addr)> {
+    let mut n: u32 = 0;
+    // SAFETY: a size query with a null buffer.
+    unsafe { GetIpAddrTable(std::ptr::null_mut(), &mut n, 0) };
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u64; (n as usize).div_ceil(8)];
+    // SAFETY: buf holds n bytes, 8-aligned.
+    if unsafe { GetIpAddrTable(buf.as_mut_ptr().cast(), &mut n, 0) } != 0 {
+        return Vec::new();
+    }
+    let p = buf.as_ptr() as *const u8;
+    // SAFETY: MIB_IPADDRTABLE: a u32 count, then the rows.
+    let count = unsafe { *(p as *const u32) } as usize;
+    let rows = unsafe { std::slice::from_raw_parts(p.add(4) as *const MIB_IPADDRROW, count) };
+    rows.iter().map(|r| (r.dwAddr.to_ne_bytes().into(), r.dwMask.to_ne_bytes().into())).collect()
+}
+
 /// Fill `buf` from the system's preferred random source.
 pub fn random(buf: &mut [u8]) -> bool {
     // SAFETY: buf is valid for buf.len() bytes.

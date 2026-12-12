@@ -100,6 +100,24 @@ fn quiet_hours(v: &str) -> Result<(u32, u32), String> {
     }
 }
 
+/// `[discovery]`: finding daemons on the local network (src/discovery.rs,
+/// README "Finding hosts on the network"). Everything is off by default.
+#[derive(Clone, Debug, Default)]
+pub struct Discovery {
+    /// daemon: answer multicast DNS queries for `_bedside._tcp` (needs a
+    /// TCP listener reachable from the network)
+    pub advertise: bool,
+    /// TUI: the fleet view looks for daemons on the local network
+    pub browse: bool,
+    /// the name advertised ("" = the host name)
+    pub name: String,
+    /// a token spec ("file:PATH" or "env:VAR") for found hosts that have no
+    /// key file of their own in `keys`
+    pub token: String,
+    /// where a found host's key file is looked for: `keys/NAME`
+    pub keys: PathBuf,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     /// Path this config was loaded from (empty for in-memory `Config::default()`).
@@ -164,6 +182,8 @@ pub struct Config {
     pub agent_prices: Vec<(String, [f64; 5])>,
     /// [alerts], [alerts.rules]
     pub alerts: Alerts,
+    /// [discovery]
+    pub discovery: Discovery,
     /// Settings that turn on a feature this build leaves out, switched off
     /// (`crate::features::fit_config`): main prints them as warnings
     pub warnings: Vec<String>,
@@ -208,6 +228,7 @@ impl Default for Config {
             agent_details: "local".into(),
             agent_prices: Vec::new(),
             alerts: Alerts::default(),
+            discovery: Discovery::default(),
             warnings: Vec::new(),
         }
     }
@@ -307,6 +328,9 @@ pub fn finish(cfg: &mut Config) {
     }
     if cfg.tokens.as_os_str().is_empty() {
         cfg.tokens = PathBuf::from(format!("{}/tokens", config_dir()));
+    }
+    if cfg.discovery.keys.as_os_str().is_empty() {
+        cfg.discovery.keys = PathBuf::from(format!("{}/keys", config_dir()));
     }
     cfg.tiers.raw.interval = cfg.interval;
 }
@@ -553,6 +577,33 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
             cfg.theme_entries.push((key.to_string(), val.to_string()));
         }
         "hosts" => cfg.hosts.push(parse_host(key, val_raw)?),
+        "discovery" => {
+            let d = &mut cfg.discovery;
+            let flag = |v: &str| match v {
+                "true" => Ok(true),
+                "false" => Ok(false),
+                _ => Err(format!("[discovery] {key} = {v}: want true or false")),
+            };
+            match key {
+                "advertise" => d.advertise = flag(val)?,
+                "browse" => d.browse = flag(val)?,
+                "name" => {
+                    // one DNS label: no dots, no control characters
+                    if val.len() > 63 || val.contains('.') || val.chars().any(char::is_control) {
+                        return Err(format!("[discovery] name = \"{val}\": at most 63 bytes, no '.'"));
+                    }
+                    d.name = val.to_string()
+                }
+                "token" => {
+                    d.token = match val.strip_prefix("file:") {
+                        Some(p) => format!("file:{}", expand(p)),
+                        None => val.to_string(),
+                    }
+                }
+                "keys" => d.keys = PathBuf::from(expand(val)),
+                _ => {}
+            }
+        }
         "plug" | "power.plug" => match key {
             "type" => cfg.plug.kind = val.to_string(),
             "url" => cfg.plug.url = val.to_string(),
@@ -924,5 +975,26 @@ url = "http://192.0.2.10"
         let e = load(Some(d.to_str().unwrap())).err().unwrap();
         assert_eq!(e.to_string(), format!("{}: line 2: expected key = value", d.display()));
         let _ = std::fs::remove_file(&d);
+    }
+
+    #[test]
+    fn discovery_is_off_unless_turned_on() {
+        let mut c = Config::default();
+        apply(&mut c, "").unwrap();
+        finish(&mut c);
+        assert!(!c.discovery.advertise && !c.discovery.browse && c.discovery.name.is_empty() && c.discovery.token.is_empty());
+        assert!(c.discovery.keys.ends_with("keys"));
+        let mut c = Config::default();
+        apply(&mut c, "[discovery]\nadvertise = true\nbrowse = true\nname = \"box\"\ntoken = \"file:~/k\"\nkeys = \"/etc/k\"\n").unwrap();
+        let d = &c.discovery;
+        // without the net feature both stay off (with a warning)
+        assert_eq!((d.advertise, d.browse), (cfg!(feature = "net"), cfg!(feature = "net")));
+        assert_eq!((d.name.as_str(), d.keys.to_str()), ("box", Some("/etc/k")));
+        assert!(d.token.starts_with("file:") && d.token.ends_with("/k") && !d.token.contains('~'));
+        assert_eq!(c.warnings.is_empty(), cfg!(feature = "net"));
+        for bad in ["advertise = yes", "browse = 1", "name = \"a.b\""] {
+            let mut c = Config::default();
+            assert!(apply(&mut c, &format!("[discovery]\n{bad}\n")).is_err(), "{bad}");
+        }
     }
 }

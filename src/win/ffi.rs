@@ -398,6 +398,11 @@ pub const ComputerNameDnsHostname: u32 = 1;
 pub const AF_INET: i32 = 2;
 pub const AF_INET6: i32 = 23;
 pub const SOCK_STREAM: i32 = 1;
+pub const SOCK_DGRAM: i32 = 2;
+pub const SOL_SOCKET: i32 = 0xffff;
+pub const SO_REUSEADDR: i32 = 4;
+pub const IPPROTO_IP: i32 = 0;
+pub const IP_MULTICAST_IF: i32 = 9;
 pub const FIONBIO: i32 = 0x8004_667E_u32 as i32;
 pub const WSA_FLAG_OVERLAPPED: u32 = 0x01;
 pub const WSA_FLAG_NO_HANDLE_INHERIT: u32 = 0x80;
@@ -549,6 +554,7 @@ unsafe extern "system" {
     pub fn connect(s: SOCKET, addr: *const c_void, len: i32) -> i32;
     pub fn closesocket(s: SOCKET) -> i32;
     pub fn ioctlsocket(s: SOCKET, cmd: i32, arg: *mut u32) -> i32;
+    pub fn setsockopt(s: SOCKET, level: i32, name: i32, val: *const c_void, len: i32) -> i32;
     pub fn WSAPoll(fds: *mut WSAPOLLFD, n: u32, timeout: i32) -> i32;
 }
 

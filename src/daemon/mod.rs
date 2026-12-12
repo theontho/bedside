@@ -156,6 +156,9 @@ pub struct Daemon<'a> {
     /// TCP listen addresses that failed to bind (e.g. at boot before the
     /// tailnet address exists, or port in use); retried every 30 s.
     pending_listen: Vec<String>,
+    /// `[discovery] advertise`: answering on the local network, once a TCP
+    /// listener it can advertise is bound
+    advert: Option<crate::discovery::Responder>,
     last_listen_try_ns: u64,
     /// per-process statistics, scanned only while a client asks (`p`)
     procs: procs::Scanner,
@@ -223,6 +226,7 @@ impl<'a> Daemon<'a> {
             ticks: 0,
             sample_ns_total: 0,
             pending_listen: Vec::new(),
+            advert: None,
             last_listen_try_ns: 0,
             procs: procs::Scanner::new(),
             procs_until_ns: 0,
@@ -348,6 +352,52 @@ impl<'a> Daemon<'a> {
         Ok(msg)
     }
 
+    /// Start answering discovery queries (`[discovery] advertise`, on a
+    /// thread of its own, src/discovery.rs) for the first bound TCP
+    /// listener it can advertise; called again when a listener that
+    /// failed to bind binds. `first`: the call at start, which says why
+    /// there is nothing to advertise.
+    pub(super) fn advertise(&mut self, first: bool) {
+        if !self.cfg.discovery.advertise || self.advert.is_some() {
+            return;
+        }
+        let bound: Vec<std::net::SocketAddr> = self
+            .listeners
+            .iter()
+            .filter_map(|l| match l {
+                Listener::Tcp(t) => t.local_addr().ok(),
+                Listener::Local(_) => None,
+            })
+            .collect();
+        let ad = match crate::discovery::ad_for(&self.cfg.discovery, &bound, self.mode == Mode::Required) {
+            Ok(ad) => ad,
+            Err(e) => {
+                if first && self.pending_listen.is_empty() {
+                    elog!("warning: {e}");
+                }
+                return;
+            }
+        };
+        match crate::discovery::advertise(ad.clone()) {
+            Ok(r) => {
+                elog!(
+                    "discovery: answering queries for {} on the local network as \"{}\" (port {}, auth {})",
+                    crate::discovery::SERVICE,
+                    ad.name,
+                    ad.port,
+                    if ad.auth { "required" } else { "off" }
+                );
+                self.advert = Some(r);
+            }
+            // not retried: the port is shared, so this is not a passing state
+            Err(e) => {
+                if first {
+                    elog!("warning: discovery: cannot share UDP port 5353 for multicast DNS: {e}; not advertised");
+                }
+            }
+        }
+    }
+
     pub fn run(&mut self) -> io::Result<()> {
         let now = sys::now();
         self.db.recover(&mut self.reg, now)?;
@@ -376,6 +426,7 @@ impl<'a> Daemon<'a> {
             }
         }
         self.last_listen_try_ns = sys::mono_ns();
+        self.advertise(true);
         // prime rate counters
         self.sample.reset(self.reg.count(), now);
         self.col.sample(&mut self.reg, &mut self.sample);

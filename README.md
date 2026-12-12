@@ -377,7 +377,7 @@ this. For tests, use `--data DIR --socket PATH`.
 
 ```
 bedside [--host NAME|ADDR]                    TUI (local daemon by default)
-       [--style btop] [--fleet] [--privacy 1|2] [--no-mouse]
+       [--style btop] [--fleet] [--discover] [--privacy 1|2] [--no-mouse]
        [--dump WxH | --dump-ansi WxH] [--zoom N] [--jobs | --agents]
        [--keys STR] [--scroll N]             one frame as text (with colours), then exit
 bedside --version
@@ -396,6 +396,7 @@ bedside agents --live [--json] [--privacy 1]  running coding-agent sessions
 bedside alerts [--json]                       active and recent alerts ([alerts.rules]; see Alerts)
 bedside agents-backfill [--since 30d] [--apply]  rebuild the tok.*/ses.* series from the agents' logs
 bedside ports [--json]                        listening TCP and UDP sockets and their processes
+bedside discover [--json]                     daemons on the local network that advertise themselves
 bedside export --since 2h [--until T] [--step 1m] [--metrics a,b] [--wall] --csv
 bedside fsck                                  verify every chunk (CRC and decode)
 bedside import-btop [--from PATH] [--theme T] import btop.conf + theme into config.toml
@@ -688,6 +689,72 @@ every daemon already keeps: the agents'
 per-day totals, the jobs' totals by label and the power series' rollups,
 asked for once a minute.
 
+### Finding hosts on the network
+
+The fleet view can also show daemons it finds on the local network, so a
+new machine shows up without a `[hosts]` entry. Both sides opt in, and
+both are off by default:
+
+```toml
+[discovery]
+advertise = true    # daemon: answer "who runs bedside?" on the local network
+browse = true       # TUI: the fleet view looks for daemons (or bedside --discover)
+# name = "nas"      # the name advertised (default: the host name)
+# token = "file:~/.config/bedside/keys/fleet"   # for found hosts without a key file
+# keys = "~/.config/bedside/keys"               # a found host NAME's key file: keys/NAME
+```
+
+- **How.** DNS-SD over multicast DNS (`_bedside._tcp`, UDP port 5353 on
+  224.0.0.251, IPv4 only), written into bedside with no extra crate. A
+  daemon advertises only with `advertise = true` and a bound `[api]
+  listen` address that is IPv4 and not loopback (`0.0.0.0` or the LAN
+  address; `[::]` is passed over, as it may be IPv6 only; it starts once
+  such a listener binds); it shares port 5353
+  with the system's own responder (mDNSResponder on macOS, Avahi on
+  Linux, the DNS client on Windows) and answers queries from the local
+  link (a subnet of one of its interfaces), never sending anything
+  unasked. Other tools see it too: `dns-sd -B _bedside._tcp` on
+  macOS, `avahi-browse -r _bedside._tcp` on Linux.
+- **What a daemon tells the network:** its name, the TCP API's port, the
+  protocol version and whether it wants a token (`proto=3`, `auth=1`), and
+  the address the asker reaches it at. Never a token, a version string,
+  metrics or anything else.
+- **Browsing** sends one query out of every IPv4 interface (again after a
+  second) and reads answers for 2 s, at most 64 hosts; the fleet view does
+  this when it opens and every 2 minutes while it is open. `bedside
+  discover` does it once and prints what it found and what each is to
+  this config (this machine, a `[hosts]` entry, or new), with the commands
+  to add the new ones. Browsing itself opens no connection. A host found
+  again at a new address or port is moved there.
+- **In the fleet view** a found host is marked `found` and numbered after
+  the `[hosts]` ones. One that is this machine, has the name or address
+  of a `[hosts]` entry, or reports the name of a host already shown is
+  left out. A found host connects like any other, with the usual
+  authentication: its key file `keys/NAME` if there is one (NAME with
+  anything but letters, digits, `.`, `_` and `-` written `_`), else
+  `[discovery] token`; a daemon with `auth = off` gets no token. One that
+  wants a token and has none is never connected, from the fleet or the
+  host view: its card says "found, no token" and shows the command to run
+  on it (`bedside token add <this machine>`) and where to save the line it
+  prints; once saved, the next browse or open of the view connects it.
+
+What it costs: with `advertise = true` the daemon keeps one more thread,
+blocked on the UDP socket, waking every 5 s and for each multicast DNS
+packet on the network (read and dropped unless it asks for bedside); it
+answers at most 20 queries a second. On a LAN carrying about 45
+multicast DNS packets a second, the thread used 0.28 s of CPU in 10
+minutes on an M1 Pro Mac (0.05 % of a core) and 0.03 s on a Ryzen 3 PRO
+Linux box, and the daemon about 0.05 MB more memory. Off, nothing runs and
+nothing is bound. The code adds 65 KB to the binary.
+
+What it exposes: anyone on the same network segment can learn that a
+host runs bedside, on which port, and whether it wants a token, as
+anyone could by scanning for the port. Routers do not forward multicast
+DNS, so it stays on the local link; a Tailscale address is not
+advertised to the tailnet (it carries no multicast). Advertising does
+not open the API any further than `[api] listen` and `auth` already do:
+leave it off on networks you do not trust.
+
 ### Privacy for screenshots
 
 `p` cycles the privacy level; `--privacy 1|2` sets it at start, and the
@@ -804,6 +871,13 @@ cpu = 90                      # (an exact name before any glob); unset series ke
 [hosts]                       # for the TUI (tab / fleet) and --host; port 7777 if none
 gpu-box = "100.64.0.2:7777"   # no token
 nas = { addr = "nas.example.ts.net:7777", token = "file:~/.config/bedside/keys/nas" }
+
+[discovery]                   # finding hosts on the local network (multicast DNS); all off
+advertise = false             # daemon: answer for _bedside._tcp (needs a [api] listen beyond loopback)
+browse = false                # TUI: the fleet view also shows the daemons it finds (--discover)
+name = ""                     # the name advertised ("": the host name)
+token = ""                    # "file:PATH" or "env:VAR": for found hosts without a key file
+keys = "~/.config/bedside/keys"   # a found host NAME's token is read from keys/NAME
 
 [plug]                        # optional smart plug -> p.wall
 type = "shelly"               # shelly | shelly1 | tasmota
@@ -1032,6 +1106,14 @@ What the TCP API protects, and what it does not:
   Never expose the port to the internet, and do not run `auth = off` on
   anything but loopback or a network where every host may read
   everything.
+- **Discovery** (`[discovery] advertise`, off by default) tells the local
+  network segment the host's name, port, protocol version and whether
+  it wants a token; nothing that lets anyone in. A found host still needs
+  its token. Answers are not authenticated: anyone on the LAN can answer
+  a browse with a fake daemon, as they can pose as a real one (above).
+  The handshake never sends a token, only an HMAC of a fresh challenge,
+  but a fake daemon that relays it to the real one gets in as you: keep
+  `browse` to networks you trust, as you would `listen`.
 - **Before authenticating** a TCP client may only ask for a challenge
   (1 KiB frames, 10 s to finish); anything else closes the connection.
   64 connections are served at once; one address (or IPv6 /64) holds at

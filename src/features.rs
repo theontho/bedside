@@ -57,6 +57,12 @@ pub fn fit_config(cfg: &mut Config) {
             cfg.warnings.push(format!("[api] listen = {:?}: built without the net feature; no TCP listener", cfg.listen));
             cfg.listen.clear();
         }
+        let d = &mut cfg.discovery;
+        if d.advertise || d.browse {
+            cfg.warnings.push("[discovery]: built without the net feature; hosts are neither advertised nor looked for".into());
+            d.advertise = false;
+            d.browse = false;
+        }
         // a host at a socket path still works
         let before = cfg.hosts.len();
         cfg.hosts.retain(|h| h.addr.starts_with("unix:") || crate::sys::is_socket_path(&h.addr));

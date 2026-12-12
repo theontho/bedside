@@ -230,6 +230,7 @@ impl App<'_> {
             }
             let net = rev(2);
             let show_fleet = self.st.show_fleet;
+            let mut added = Vec::new();
             if let Some(f) = self.st.fleet.as_mut() {
                 if f.handle(&pfds[3..]) && show_fleet {
                     dirty = true;
@@ -237,7 +238,9 @@ impl App<'_> {
                 if f.tick() && show_fleet {
                     dirty = true;
                 }
+                added = f.take_added();
             }
+            self.st.take_found(added);
             if net & (crate::sys::POLLIN | crate::sys::POLLHUP) != 0
                 && let Some(cn) = self.st.conn.as_mut()
             {
@@ -319,6 +322,8 @@ impl App<'_> {
                     f.gather_sub(sub, 3000, st.look.opts(), st.privacy);
                 }
             }
+            let added = st.fleet.as_mut().map(|f| f.take_added()).unwrap_or_default();
+            st.take_found(added);
         } else {
             let n0 = st.live_n;
             st.connect_host();
@@ -530,6 +535,7 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
             }
         }
     }
+    st.discover = opts.discover || cfg.discovery.browse;
     if opts.fleet {
         st.toggle_fleet();
     }

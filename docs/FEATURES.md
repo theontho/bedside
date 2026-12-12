@@ -19,7 +19,7 @@ collector with its on-disk history, the TCP API and alert rules
 | `agents` | Coding-agent log tracking (`src/agents`): token and cost counting, prices, `bedside agents`, `agents-backfill`, `prices`, and the TUI's agents views |
 | `jobs` | agent-coord job tracking (`src/jobs.rs`, job GPU use): `bedside jobs` and the TUI's jobs views. Agent sessions are linked to jobs only when both `agents` and `jobs` are built in |
 | `tui` | The terminal UI (`bedside` with no command, `import-btop`) |
-| `net` | The TCP API with token (HMAC) authentication, remote hosts (`--host`, TCP `[hosts]` entries), `bedside token`, and the TUI's fleet view. Turns on bedside-client's `remote` feature, which pulls in the `hmac` and `sha2` crates |
+| `net` | The TCP API with token (HMAC) authentication, remote hosts (`--host`, TCP `[hosts]` entries), `bedside token`, the TUI's fleet view, and finding daemons on the local network (`[discovery]`, `bedside discover`; multicast DNS in `src/discovery.rs`, no extra crate). Turns on bedside-client's `remote` feature, which pulls in the `hmac` and `sha2` crates |
 | `alerts` | Alert rules evaluated by the daemon (`src/alerts`, `[alerts.rules]`), desktop and command notifications, the history file, the `w` request, `bedside alerts`, and the TUI's alert marks and `!` list (README, "Alerts"). Off at run time unless rules are configured |
 | `storage` | The on-disk store: chunk files, the WAL, rollups, `[budget]`, the query cache, and reading the files when no daemon runs (`summary`, `export`, `show`, `fsck`) |
 
@@ -125,7 +125,8 @@ What it shows:
 - A client built without a feature hides its views even when the daemon it
   reads offers them.
 - A config that turns on a feature that is not built in (`agents = true`,
-  `jobs = true`, `[api] listen`, TCP `[hosts]` entries, `[alerts.rules]`) is not an error: the
+  `jobs = true`, `[api] listen`, TCP `[hosts]` entries, `[discovery]`
+  `advertise` or `browse`, `[alerts.rules]`) is not an error: the
   feature stays off and bedside prints a warning. Other settings of a missing
   feature (`[agents]`, `[agent_prices]`, `[retention]`, `[budget]`) are
   ignored.
