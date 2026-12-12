@@ -26,7 +26,7 @@ fn bad_args(msg: String) -> io::Error {
 
 pub struct Source<'a> {
     cfg: &'a Config,
-    conn: Option<Conn>,
+    pub(crate) conn: Option<Conn>,
     #[cfg(feature = "storage")]
     wal: Option<(crate::db::Db, crate::series::Registry)>,
     info: String,

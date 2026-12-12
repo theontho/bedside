@@ -154,6 +154,7 @@ would only run into the rate limit.
 | `n`  | sensors     | none | `N` |
 | `g`  | agents      | i64 since (0 = no per-day rows), u8 flags (1 = no details, 2 = `periods`: per-kind totals for today, yesterday, the last 7 and 30 days), optional u16 days (with 2: a period of the last that many days too, named `<days>d`) | `G`; with `periods`, `oldest`: the first day kept |
 | `l`  | reload      | none | `O`; over TCP always `E` `LocalOnly` |
+| `w`  | alerts      | none | `W`; `E` `NoAlerts` from a daemon without alert rules |
 
 The info says which of `p`, `n` and `g` a daemon serves (`procs=…`;
 `sensors=1`, absent where the platform has no sensor readings; `agents=…`,
@@ -167,6 +168,37 @@ its next daily pass. It is the only request that changes anything, so it is
 served on the local socket or pipe only: a TCP client gets `E` `LocalOnly`
 (authenticated or not). A config file the daemon cannot parse is answered
 `E` `ReloadFailed` and the settings stay as they were.
+
+### Alerts (`w` → `W`)
+
+A daemon with alert rules (README, "Alerts") says `alerts=1` in its info;
+clients send `w` only then (an older daemon answers `E` `UnknownRequest`,
+one without rules `E` `NoAlerts`). `W` is text: a header line
+`t=<unix seconds>`, then one line per alert, active ones first and then the
+recent cleared ones, newest first. A line is tab-separated `key=value`
+fields in any order; unknown keys must be ignored, and values hold no tabs
+or newlines:
+
+| key | meaning |
+|-----|---------|
+| `state` | `active` or `cleared` |
+| `rule` | the rule's name (`[alerts.rules]`) |
+| `subject` | what it fired on: a series (`cpu`, `t.cpu`), a percentage (`fs.root.free%`), `host.<name>.up`, `agents.cost.today` |
+| `since` | when it fired, Unix seconds |
+| `until` | when it cleared (cleared alerts only) |
+| `value` | the value that fired it |
+| `peak` | the furthest past the limit it went while active |
+| `limit`, `op` | the rule's limit and comparison (`>`, `>=`, `<`, `<=`) |
+| `msg` | one line describing it |
+
+```
+t=1797069060
+state=active	rule=disk_full	subject=fs.root.free%	since=1797069018	value=9.2	peak=8.7	limit=10	op=<	msg=fs.root.free% 9.2 < 10
+state=cleared	rule=cpu_busy	subject=cpu	since=1797061000	until=1797061900	value=93.5	peak=99	limit=90	op=>	msg=cpu 93.5 > 90 for 5m; cpu back to 71 after 15m (worst 99)
+```
+
+`bedside_proto::alerts` parses and writes it; the daemon's history file
+(`alerts` in its data directory) holds the same lines after a `#` comment.
 
 ### Processes (`p` → `P`)
 
@@ -298,6 +330,7 @@ is included. Unknown names yield a series with scale 0 and no data.
 | `P`  | processes | text (see "Processes") |
 | `N`  | sensors | text (see "Sensors") |
 | `O`  | reloaded | text: the retention and budgets now in use |
+| `W`  | alerts | text (see "Alerts") |
 | `A`  | auth challenge | u8 mode (0 off, 2 required), 32-byte nonce with mode 2 |
 | `K`  | authenticated | text, the client's token name |
 | `E`  | error | text (error name) |
@@ -337,6 +370,7 @@ as a generic error:
 | `NoAgents` | `g` to a daemon with coding-agent tracking off |
 | `LocalOnly` | `l` over TCP |
 | `ReloadFailed` | `l` when the config file could not be applied |
+| `NoAlerts` | `w` to a daemon without alert rules |
 | `Sys` | `a` when the daemon could not draw a nonce |
 
 ### `J` objects
@@ -442,6 +476,7 @@ A daemon with tracking off answers `E` `NoAgents`.
 | `baseline_watts`, `psu_efficiency` | `30`, `0.9` | wall-power estimate parameters |
 | `jobs` | `1` or `0` | `1`: per-job tracking of agent-coord leases is active (Linux: cgroups; macOS: process trees); `0`: off (`jobs = false`) |
 | `procs` | `cpu,mem,disk,energy` | the daemon answers `p`; the sort keys it supports |
+| `alerts` | `1` | the daemon has alert rules and answers `w` (absent: no rules, or built without the alerts feature) |
 | `sensors` | `1` | the daemon answers `n` |
 | `agents` | `claude,codex` or `none` | the daemon answers `g`; the agents with logs on the host (absent: `agents = false`) |
 | `fan.N`, `fan.N.max` | `fan.0=Fan 1`, `fan.0.max=5779` | label and maximum rpm of fan series `fan.N` |

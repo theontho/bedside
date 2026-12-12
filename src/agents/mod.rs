@@ -1402,6 +1402,24 @@ impl Tracker {
     }
 
     /// Per-kind totals of the local days from..=to (YYYY-MM-DD) as a JSON array.
+    /// Today's cost (local day of `now`, USD) per kind, the kinds with any
+    /// cost only, for alert rules (`agents.<kind>.cost.today`).
+    pub fn cost_today(&self, now: i64) -> Vec<(&'static str, f64)> {
+        let today = local_day(now);
+        let mut out: Vec<(&'static str, f64)> = Vec::new();
+        for ((d, k, _, _), r) in &self.days {
+            let Some(c) = r.u.cost.filter(|c| *c > 0.0) else { continue };
+            if *d != today {
+                continue;
+            }
+            match out.iter_mut().find(|(n, _)| *n == k.name()) {
+                Some((_, v)) => *v += c,
+                None => out.push((k.name(), c)),
+            }
+        }
+        out
+    }
+
     fn write_kinds(&self, out: &mut String, from: &str, to: &str) {
         let mut per: BTreeMap<Kind, DayRow> = BTreeMap::new();
         for ((d, k, _, _), r) in &self.days {

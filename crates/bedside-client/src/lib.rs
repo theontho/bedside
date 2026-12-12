@@ -255,6 +255,18 @@ impl Client {
         proto::decode_any(ty, &p).map_err(|_| ConnError::corrupt("history answer"))
     }
 
+    /// The daemon's active alerts and its recent cleared ones
+    /// ([`proto::alerts`]). A daemon without alert rules (no `alerts=1` in
+    /// its info, [`Info::serves_alerts`]) fails it with
+    /// [`ServerError::NoAlerts`], an older one with
+    /// [`ServerError::UnknownRequest`].
+    pub fn alerts(&mut self) -> Result<proto::alerts::Alerts, ConnError> {
+        let mut b = Vec::with_capacity(5);
+        proto::simple(&mut b, req::ALERTS);
+        let p = self.conn.request(&b, resp::ALERTS, self.timeout)?;
+        Ok(proto::alerts::parse(&p))
+    }
+
     /// Send a request frame (built with [`proto`]) and wait for the answer
     /// of type `want`: its payload. For the requests this type has no
     /// method for (processes, sensors, jobs, agents).

@@ -308,6 +308,10 @@ impl Daemon<'_> {
                 elog!("{m}");
                 text_frame(&mut self.text_buf, out, resp::RELOADED, |s| s.push_str(&m));
             }
+            req::ALERTS => {
+                let a = self.alerts.as_ref().ok_or(proto::err::NO_ALERTS)?;
+                text_frame(&mut self.text_buf, out, resp::ALERTS, |s| a.write_answer(s, sys::now()));
+            }
             _ => return Err("UnknownRequest"),
         }
         Ok(())

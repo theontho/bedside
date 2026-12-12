@@ -20,6 +20,7 @@ build").
 | `jobs` | agent-coord job tracking (`src/jobs.rs`, job GPU use): `bedside jobs` and the TUI's jobs views. Agent sessions are linked to jobs only when both `agents` and `jobs` are built in |
 | `tui` | The terminal UI (`bedside` with no command, `import-btop`) |
 | `net` | The TCP API with token (HMAC) authentication, remote hosts (`--host`, TCP `[hosts]` entries), `bedside token`, and the TUI's fleet view. Turns on bedside-client's `remote` feature, which pulls in the `hmac` and `sha2` crates |
+| `alerts` | Alert rules evaluated by the daemon (`src/alerts`, `[alerts.rules]`), desktop and command notifications, the history file, the `w` request, `bedside alerts`, and the TUI's alert marks and `!` list (README, "Alerts"). Off at run time unless rules are configured |
 | `storage` | The on-disk store: chunk files, the WAL, rollups, `[budget]`, the query cache, and reading the files when no daemon runs (`summary`, `export`, `show`, `fsck`) |
 
 Without any feature, bedside is the collector and daemon with its local API
@@ -116,12 +117,12 @@ What it shows:
 ## A feature left out behaves like one switched off
 
 - The daemon leaves its info key out, as it does for `agents = false` or
-  `jobs = false` in config.toml (no `agents=`, `jobs=0`), so every client,
+  `jobs = false` in config.toml (no `agents=`, `jobs=0`, no `alerts=`), so every client,
   of any build, hides those views and never asks.
 - A client built without a feature hides its views even when the daemon it
   reads offers them.
 - A config that turns on a feature that is not built in (`agents = true`,
-  `jobs = true`, `[api] listen`, TCP `[hosts]` entries) is not an error: the
+  `jobs = true`, `[api] listen`, TCP `[hosts]` entries, `[alerts.rules]`) is not an error: the
   feature stays off and bedside prints a warning. Other settings of a missing
   feature (`[agents]`, `[agent_prices]`, `[retention]`, `[budget]`) are
   ignored.
@@ -131,7 +132,9 @@ What it shows:
 The runtime switches skip all of a tracker's work: with `agents = false`
 the daemon builds no agent tracker, reads no price table and scans no logs;
 with `jobs = false` it builds no job tracker, creates no `jobs/` directory and
-reads no agent-coord state.
+reads no agent-coord state; without `[alerts.rules]` (or with
+`[alerts] enabled = false`) it builds no alert engine, writes no `alerts`
+file and starts no host-check thread.
 
 ## Without `storage`: live only
 

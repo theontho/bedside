@@ -33,6 +33,7 @@ mod tests;
 mod zoom;
 
 pub mod agentsview;
+pub mod alertsview;
 pub mod btheme;
 pub mod btop;
 pub mod fleet;
@@ -151,6 +152,9 @@ pub(crate) struct State<'c> {
     /// (true: the agents view's, false: the jobs view's)
     days_prompt: Option<(bool, String)>,
     storage: storageview::View,
+    /// the host's alerts (daemons with `alerts=1`), and the `!` list shown
+    alerts: alertsview::View,
+    show_alerts: bool,
     /// Full-screen big-button touch menu (opened by tapping `≡ MENU` on mobile).
     show_menu: bool,
     menu_scroll: usize,
@@ -310,6 +314,8 @@ impl<'c> State<'c> {
             show_storage: false,
             days_prompt: None,
             storage: storageview::View::default(),
+            alerts: alertsview::View::default(),
+            show_alerts: false,
             show_menu: false,
             menu_scroll: 0,
             menu_vmax: 0,

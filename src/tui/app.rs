@@ -139,6 +139,11 @@ impl App<'_> {
             {
                 self.st.agents.maybe_request(cn, self.st.look.opts(), self.st.privacy);
             }
+            if !self.st.show_fleet
+                && let Some(cn) = self.st.conn.as_mut()
+            {
+                self.st.alerts.maybe_request(cn, &self.st.info);
+            }
             if !self.st.show_jobs
                 && !self.st.show_agents
                 && !self.st.show_fleet
@@ -334,6 +339,7 @@ impl App<'_> {
                     if st.show_agents {
                         st.agents.maybe_request(cn, st.look.opts(), st.privacy);
                     }
+                    st.alerts.maybe_request(cn, &st.info);
                     let gone = matches!(cn.fill(proto::ms(200)), Ok(Fill::Eof) | Err(_));
                     st.drain_frames();
                     if gone {

@@ -113,6 +113,9 @@ pub struct FHost {
     top_name: String,
     top_cpu: Option<f64>,
     top_req_ns: u64,
+    /// active alerts (daemons with `alerts=1`), asked for every 10 s
+    alerts_active: usize,
+    alerts_req_ns: u64,
     /// reusable buffer for incoming frames (avoids per-frame Vec allocation)
     frame_buf: Vec<u8>,
     /// last agents (`g`) and jobs (`j`) answers, for the fleet sub-views
@@ -424,6 +427,8 @@ impl Fleet {
                 top_name: String::new(),
                 top_cpu: None,
                 top_req_ns: 0,
+                alerts_active: 0,
+                alerts_req_ns: 0,
                 frame_buf: Vec::new(),
                 agents: SubAnswer::default(),
                 jobs: SubAnswer::default(),
@@ -589,6 +594,15 @@ impl Fleet {
             {
                 h.top_req_ns = now;
                 let _ = cn.send(&[4, 0, 0, 0, b'p', 0, 1, 0]); // cpu, n = 1
+            }
+            if h.hs.is_none()
+                && h.state == HostState::Live
+                && super::alertsview::served(&h.info)
+                && now.saturating_sub(h.alerts_req_ns) >= 10_000_000_000
+                && let Some(cn) = h.conn.as_mut()
+            {
+                h.alerts_req_ns = now;
+                let _ = cn.send(&[1, 0, 0, 0, proto::req::ALERTS]);
             }
             if h.conn.is_some() {
                 let quiet = (3 * h.interval_s as u64 * 1_000_000_000).max(10_000_000_000);
@@ -961,7 +975,15 @@ fn drain(h: &mut FHost) {
                 if let Some(iv) = h.info.num("interval") {
                     h.interval_s = iv.clamp(1.0, 3600.0) as u32;
                 }
+                // its alerts at once (a dump draws them too)
+                if super::alertsview::served(&h.info)
+                    && let Some(cn) = h.conn.as_mut()
+                {
+                    h.alerts_req_ns = sys::mono_ns();
+                    let _ = cn.send(&[1, 0, 0, 0, proto::req::ALERTS]);
+                }
             }
+            resp::ALERTS => h.alerts_active = proto::alerts::parse(&p).active().count(),
             _ => {}
         }
     }
@@ -1236,6 +1258,9 @@ fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize) {
     let name = super::cut(&name, r.w.saturating_sub(6));
     let mut x = 2;
     x += tag(cx, s, r, x, 0, col, &[(num, cx.hi_st()), (name, cx.title_st())], false);
+    if h.alerts_active > 0 && r.w > x + 8 {
+        x += tag(cx, s, r, x, 0, col, &[(&sf!(16, "!{}", h.alerts_active), cx.warn_st())], false);
+    }
     let (sl, warn) = state_label(h);
     let pw = if h.have { power_of(&h.info, &|n| h.dir.get(n)).total } else { None };
     let mut end = r.w - 1;

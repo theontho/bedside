@@ -35,6 +35,71 @@ impl Default for Plug {
     }
 }
 
+/// `[alerts]` and `[alerts.rules]` (src/alerts, README "Alerts").
+#[derive(Clone, Debug)]
+pub struct Alerts {
+    /// `enabled`: None = on when there are rules
+    pub enabled: Option<bool>,
+    /// `[alerts.rules]` name = "rule", in file order (checked when read,
+    /// with the alerts feature built in)
+    pub rules: Vec<(String, String)>,
+    /// a program run (by the shell) for each notification
+    pub command: String,
+    /// a desktop notification (macOS osascript, Linux notify-send)
+    pub desktop: bool,
+    /// notify when an alert clears too
+    pub notify_clear: bool,
+    /// an alert that fires again within this many seconds of its last
+    /// notification is not notified again
+    pub min_gap: i64,
+    /// at most this many notifications in any hour
+    pub max_per_hour: u32,
+    /// no notifications between these minutes of the local day (from, to)
+    pub quiet: Option<(u32, u32)>,
+    /// cleared alerts kept in the history file
+    pub history: usize,
+    /// seconds between checks of the `[hosts]` (`host.NAME.up` rules)
+    pub host_check: i64,
+}
+
+impl Default for Alerts {
+    fn default() -> Self {
+        Alerts {
+            enabled: None,
+            rules: Vec::new(),
+            command: String::new(),
+            desktop: true,
+            notify_clear: true,
+            min_gap: 900,
+            max_per_hour: 20,
+            quiet: None,
+            history: 200,
+            host_check: 30,
+        }
+    }
+}
+
+impl Alerts {
+    /// Rules are evaluated: some are configured and `enabled` is not false.
+    pub fn on(&self) -> bool {
+        !self.rules.is_empty() && self.enabled != Some(false)
+    }
+}
+
+/// "22:00-07:30" as minutes of the day.
+fn quiet_hours(v: &str) -> Result<(u32, u32), String> {
+    let hm = |s: &str| -> Option<u32> {
+        let (h, m) = s.trim().split_once(':')?;
+        let (h, m) = (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?);
+        (h < 24 && m < 60 && !s.trim().starts_with('+')).then_some(h * 60 + m)
+    };
+    let (a, b) = v.split_once('-').ok_or_else(|| format!("quiet = \"{v}\": want \"HH:MM-HH:MM\""))?;
+    match (hm(a), hm(b)) {
+        (Some(a), Some(b)) => Ok((a, b)),
+        _ => Err(format!("quiet = \"{v}\": want \"HH:MM-HH:MM\"")),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     /// Path this config was loaded from (empty for in-memory `Config::default()`).
@@ -97,6 +162,8 @@ pub struct Config {
     pub agent_details: String,
     /// [agent_prices] model = "in, out, cache_read[, write_5m, write_1h]" (USD/Mtok)
     pub agent_prices: Vec<(String, [f64; 5])>,
+    /// [alerts], [alerts.rules]
+    pub alerts: Alerts,
     /// Settings that turn on a feature this build leaves out, switched off
     /// (`crate::features::fit_config`): main prints them as warnings
     pub warnings: Vec<String>,
@@ -140,6 +207,7 @@ impl Default for Config {
             agents_watch: true,
             agent_details: "local".into(),
             agent_prices: Vec::new(),
+            alerts: Alerts::default(),
             warnings: Vec::new(),
         }
     }
@@ -444,6 +512,31 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
             _ => {}
         },
         "agent_prices" => crate::features::agent_price_entry(&mut cfg.agent_prices, key, val)?,
+        "alerts" => {
+            let a = &mut cfg.alerts;
+            match key {
+                "enabled" => a.enabled = Some(val != "false"),
+                "command" => a.command = val.to_string(),
+                "desktop" => a.desktop = val != "false",
+                "notify_clear" => a.notify_clear = val != "false",
+                "min_gap" => {
+                    a.min_gap = sys::parse_duration(val).filter(|d| *d <= 7 * 86400).ok_or_else(|| format!("[alerts] min_gap: bad duration '{val}'"))?
+                }
+                "max_per_hour" => a.max_per_hour = whole(key, val, 1, 3600)?,
+                "quiet" => a.quiet = if val.is_empty() || val == "off" { None } else { Some(quiet_hours(val)?) },
+                "history" => a.history = whole(key, val, 0, 100_000)? as usize,
+                "host_check" => {
+                    a.host_check =
+                        sys::parse_duration(val).filter(|d| (5..=3600).contains(d)).ok_or_else(|| format!("[alerts] host_check: want 5s to 1h, not '{val}'"))?
+                }
+                _ => {}
+            }
+        }
+        "alerts.rules" => {
+            crate::features::alert_rule_check(key, val)?;
+            cfg.alerts.rules.retain(|(k, _)| k != key);
+            cfg.alerts.rules.push((key.to_string(), val.to_string()));
+        }
         "thresholds" => {
             // a number, or false / "off" to turn a built-in default off
             let limit = match val {

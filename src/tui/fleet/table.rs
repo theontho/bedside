@@ -588,6 +588,14 @@ fn host_cell(cx: &Ctx, s: &mut Screen, y: usize, cw: usize, h: &FHost) {
     s.text(1, y, num, cx.hi_st(), cw.saturating_sub(1));
     let name = h.label(cx.privacy);
     s.text(2, y, &name, cx.title_st(), cw.saturating_sub(3));
+    // active alerts after the name, when it leaves room
+    if h.alerts_active > 0 {
+        let m = sf!(16, " !{}", h.alerts_active);
+        let x = 2 + ulen(&name);
+        if x + ulen(&m) < cw {
+            s.text(x, y, &m, cx.warn_st(), cw - x);
+        }
+    }
 }
 
 /// The table: a heading, one line per host, the footer.
@@ -600,7 +608,9 @@ pub(super) fn draw_table(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str, 
     let head = hh >= 2;
     let y0 = usize::from(head);
     let room = hh - y0 - usize::from(footer);
-    let host_want = order.iter().map(|&i| ulen(&f.hosts[i].label(cx.privacy))).max().unwrap_or(4).clamp(4, 28) + 3;
+    // room for " !N" after a name with active alerts
+    let mark_w = |h: &FHost| if h.alerts_active > 0 { 2 + h.alerts_active.to_string().len() } else { 0 };
+    let host_want = order.iter().map(|&i| ulen(&f.hosts[i].label(cx.privacy)) + mark_w(&f.hosts[i])).max().unwrap_or(4).clamp(4, 28) + 3;
     let (cols, spare) = fit(w, host_want, &Col::PRIORITY, &Col::ALL, Col::width, Col::Host);
     // the rest: each host's CPU history
     let spark = (spare >= 13).then(|| (w - spare + 1, (spare - 1).min(60)));

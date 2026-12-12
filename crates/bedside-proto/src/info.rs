@@ -72,6 +72,12 @@ impl Info {
         self.get("agents").is_some()
     }
 
+    /// The daemon evaluates alert rules and answers `w` (`alerts=1`; see
+    /// [`crate::alerts`]).
+    pub fn serves_alerts(&self) -> bool {
+        self.get("alerts") == Some("1")
+    }
+
     /// The daemon tracks agent-coord jobs (`jobs=1`).
     pub fn tracks_jobs(&self) -> bool {
         self.get("jobs") == Some("1")
@@ -97,5 +103,6 @@ mod tests {
         assert_eq!(i.interval(), None);
         assert_eq!(i.iter().count(), 6);
         assert_eq!(Info::parse(b""), Info::default());
+        assert!(Info::parse(b"alerts=1\n").serves_alerts() && !i.serves_alerts());
     }
 }

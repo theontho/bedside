@@ -64,7 +64,7 @@ path = "src/bin/bedside-rapl.rs"
 # config.toml, and a config that turns on a feature that is not built in gets
 # a warning, not an error.
 [features]
-default = ["agents", "jobs", "tui", "net", "storage"]
+default = ["agents", "jobs", "tui", "net", "storage", "alerts"]
 # coding-agent log tracking: src/agents, prices, backfill, `bedside agents`,
 # the TUI's agents views
 agents = []
@@ -80,6 +80,9 @@ net = ["bedside-client/remote"]
 # reading the files without a daemon. Without it the daemon keeps a short
 # history in memory (src/live.rs)
 storage = []
+# alert rules evaluated by the daemon ([alerts.rules]), desktop and command
+# notifications, `bedside alerts`, and the TUI's alert marks and list
+alerts = []
 
 [dependencies]
 bedside-proto.workspace = true
