@@ -3,7 +3,8 @@
 The wire protocol of [bedside](https://github.com/theontho/bedside), a
 system monitor with history for Linux, macOS and Windows: frames, the
 request and answer codecs, history query results, the limits a query must
-keep, the info keys, and the token handshake's messages.
+keep, the info keys, the error names a daemon answers with (`err`), and
+the token handshake's messages.
 
 It does no I/O and has no dependencies. To talk to a daemon, use
 [bedside-client](https://crates.io/crates/bedside-client), which is built

@@ -133,6 +133,31 @@ pub mod resp {
     pub const RELOADED: u8 = b'O';
 }
 
+/// The error names a daemon sends in an `E` frame (text) instead of the
+/// answer asked for; the handshake's own are in [`auth::err`]. A daemon may
+/// send names that are not listed here (a newer one, or another server).
+pub mod err {
+    /// a history query with `end <= start`, times outside ±2^62 s, or over
+    /// [`MAX_BUCKETS`](crate::MAX_BUCKETS) buckets
+    pub const BAD_RANGE: &str = "BadRange";
+    /// a history answer would exceed [`MAX_FRAME`](crate::MAX_FRAME)
+    pub const TOO_LARGE: &str = "TooLarge";
+    /// a request payload the daemon could not decode
+    pub const CORRUPT: &str = "Corrupt";
+    /// a request type the daemon does not know
+    pub const UNKNOWN_REQUEST: &str = "UnknownRequest";
+    /// `k` to a daemon with job tracking off
+    pub const NO_JOBS: &str = "NoJobs";
+    /// `g` to a daemon with coding-agent tracking off
+    pub const NO_AGENTS: &str = "NoAgents";
+    /// `l` over TCP: served on the local socket or pipe only
+    pub const LOCAL_ONLY: &str = "LocalOnly";
+    /// `l` when the daemon's config file could not be read or applied
+    pub const RELOAD_FAILED: &str = "ReloadFailed";
+    /// the daemon could not get randomness for a challenge (`a`)
+    pub const SYS: &str = "Sys";
+}
+
 /// Start a frame of `ty` in `b`; returns the offset to pass to `end`.
 pub fn begin(b: &mut Vec<u8>, ty: u8) -> usize {
     let at = b.len();

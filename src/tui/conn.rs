@@ -215,17 +215,17 @@ impl<'c> State<'c> {
                 let until = sys::mono_ns() + self.prefill_ns;
                 while self.prefill.is_some() && sys::mono_ns() < until {
                     let Some(cn) = self.conn.as_mut() else { break };
-                    match cn.fill(100) {
-                        Ok(true) => {
+                    match cn.fill(proto::ms(100)) {
+                        Ok(Fill::Ready) => {
                             self.drain_frames();
                         }
-                        Ok(false) | Err(ConnError::Io(_)) | Err(ConnError::Corrupt) => break,
-                        Err(_) => {}
+                        Ok(Fill::Eof) | Err(_) => break,
+                        Ok(Fill::WouldBlock) => {}
                     }
                 }
                 self.end_prefill();
             }
-            Err(ConnError::Auth(why)) => self.auth_failed(why),
+            Err(ConnError::Auth(why)) => self.auth_failed(why.to_string()),
             Err(_) => self.connect_failed(),
         }
     }
@@ -474,7 +474,7 @@ impl App<'_> {
                 self.st.connected(cn, op.retry);
                 self.st.start_prefill(op.since);
             }
-            Err(ConnError::Auth(why)) => self.st.auth_failed(why),
+            Err(ConnError::Auth(why)) => self.st.auth_failed(why.to_string()),
             Err(_) => self.st.connect_failed(),
         }
         true

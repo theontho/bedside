@@ -321,6 +321,24 @@ answer never exceeds the `R` size the limits are stated in. Clients accept
 both. (Protocol 2 had a query `q` answered only by `R`; it is gone, and a
 daemon answers it `E` `UnknownRequest`.)
 
+### Error names
+
+The text of an `E` frame is one of these names (the handshake's are under
+[Authentication](#authentication)); clients treat a name they do not know
+as a generic error:
+
+| `E` text | when |
+|----------|------|
+| `BadRange` | a history query with `end <= start`, times outside ±2^62 s, or over 200 000 buckets |
+| `TooLarge` | a history answer would exceed 16 MiB |
+| `Corrupt` | a request payload that does not decode |
+| `UnknownRequest` | a request type the daemon does not know |
+| `NoJobs` | `k` to a daemon with job tracking off |
+| `NoAgents` | `g` to a daemon with coding-agent tracking off |
+| `LocalOnly` | `l` over TCP |
+| `ReloadFailed` | `l` when the config file could not be applied |
+| `Sys` | `a` when the daemon could not draw a nonce |
+
 ### `J` objects
 
 `agent_coord` is whether agent-coord's `state.json` exists in

@@ -239,16 +239,16 @@ impl App<'_> {
                 // timeout/interrupt: nothing new yet, the liveness check decides
                 let mut closed = false;
                 let mut at_once = false;
-                match cn.fill(0) {
-                    Ok(true) => {
+                match cn.fill(proto::ms(0)) {
+                    Ok(Fill::Ready) => {
                         self.st.last_frame_ns = sys::mono_ns();
                         at_once = self.st.drain_frames();
                     }
-                    Ok(false) | Err(ConnError::Io(_)) | Err(ConnError::Corrupt) => {
+                    Ok(Fill::Eof) | Err(_) => {
                         self.st.conn_lost("closed");
                         closed = true;
                     }
-                    Err(_) => {}
+                    Ok(Fill::WouldBlock) => {}
                 }
                 let min_ns = self.st.look.opts().update_ms as u64 * 1_000_000;
                 if closed || at_once || min_ns == 0 || sys::mono_ns().saturating_sub(last_draw_ns) >= min_ns {
@@ -334,7 +334,7 @@ impl App<'_> {
                     if st.show_agents {
                         st.agents.maybe_request(cn, st.look.opts(), st.privacy);
                     }
-                    let gone = matches!(cn.fill(200), Ok(false) | Err(ConnError::Io(_)) | Err(ConnError::Corrupt));
+                    let gone = matches!(cn.fill(proto::ms(200)), Ok(Fill::Eof) | Err(_));
                     st.drain_frames();
                     if gone {
                         break;
@@ -350,7 +350,7 @@ impl App<'_> {
             let t_end = sys::mono_ns() + 3_000_000_000;
             while st.z.n == 0 && sys::mono_ns() < t_end {
                 let Some(cn) = st.conn.as_mut() else { break };
-                let _ = cn.fill(200);
+                let _ = cn.fill(proto::ms(200));
                 st.drain_frames();
             }
         }
@@ -408,9 +408,9 @@ impl App<'_> {
                         break;
                     }
                     let Some(cn) = st.conn.as_mut() else { break };
-                    match cn.fill(200) {
-                        Ok(false) | Err(ConnError::Io(_)) | Err(ConnError::Corrupt) => break,
-                        _ => {}
+                    match cn.fill(proto::ms(200)) {
+                        Ok(Fill::Eof) | Err(_) => break,
+                        Ok(_) => {}
                     }
                     st.drain_frames();
                     let Some(cn) = st.conn.as_mut() else { break };

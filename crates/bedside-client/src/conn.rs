@@ -1,60 +1,12 @@
 //! A buffered connection that reads and writes frames: the building block
 //! under [`Client`](crate::Client), for programs that drive their own event
 //! loop (poll [`Conn::fd`], then [`Conn::fill`] and [`Conn::poll_frame`]).
+use crate::addr::Addr;
+use crate::error::ConnError;
 use crate::transport::{AsRawFd, RawFd, Stream, connect, wait_readable};
-use bedside_proto::codec::Corrupt;
 use bedside_proto::{MAX_FRAME, resp};
 use std::io::{self, Read, Write};
-
-/// Why a request or a connection failed.
-#[derive(Debug)]
-pub enum ConnError {
-    /// the connection or the system failed
-    Io(io::Error),
-    /// no answer in time
-    Timeout,
-    /// the daemon closed the connection
-    Closed,
-    /// a malformed frame or payload
-    Corrupt,
-    /// the daemon answered `E` with this error name (e.g. `BadRange`)
-    Server(String),
-    /// the daemon refused our credentials, or we have none it accepts
-    Auth(String),
-}
-
-impl std::fmt::Display for ConnError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ConnError::Io(e) => write!(f, "{e}"),
-            ConnError::Timeout => f.write_str("Timeout"),
-            ConnError::Closed => f.write_str("Closed"),
-            ConnError::Corrupt => f.write_str("Corrupt"),
-            ConnError::Server(s) => write!(f, "server error: {s}"),
-            ConnError::Auth(s) => write!(f, "auth failed: {s}"),
-        }
-    }
-}
-impl std::error::Error for ConnError {}
-impl From<io::Error> for ConnError {
-    fn from(e: io::Error) -> Self {
-        ConnError::Io(e)
-    }
-}
-impl From<Corrupt> for ConnError {
-    fn from(_: Corrupt) -> Self {
-        ConnError::Corrupt
-    }
-}
-impl From<ConnError> for io::Error {
-    fn from(e: ConnError) -> Self {
-        match e {
-            ConnError::Io(e) => e,
-            ConnError::Auth(s) => io::Error::new(io::ErrorKind::PermissionDenied, format!("auth failed: {s}")),
-            other => io::Error::other(other.to_string()),
-        }
-    }
-}
+use std::time::Duration;
 
 /// Size of the frame at the start of `buf`, its 4-byte length included:
 /// None until all of it is buffered; Corrupt when its length is 0 or over
@@ -63,15 +15,40 @@ pub fn frame_size(buf: &[u8], max: usize) -> Result<Option<usize>, ConnError> {
     let Some(h) = buf.first_chunk::<4>() else { return Ok(None) };
     let n = u32::from_le_bytes(*h) as usize;
     if n == 0 || n > max {
-        return Err(ConnError::Corrupt);
+        return Err(ConnError::corrupt("frame length"));
     }
     Ok((buf.len() >= 4 + n).then_some(4 + n))
 }
 
+/// What [`Conn::fill`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fill {
+    /// bytes arrived (or may have: look with [`Conn::poll_frame`])
+    Ready,
+    /// the daemon closed the connection
+    Eof,
+    /// nothing arrived within the timeout
+    WouldBlock,
+}
+
+/// A handle that cancels a [`Conn`]'s blocking calls from another thread
+/// ([`Conn::cancel_handle`]).
+pub struct CancelHandle(Stream);
+
+impl CancelHandle {
+    /// Shut the connection down in both directions: a call blocked on it
+    /// (in [`Conn::fill`], a [`Client`](crate::Client) request,
+    /// [`Subscription::next`](crate::Subscription::next)) returns at once
+    /// with [`ConnError::Closed`] (or an I/O error), and so does every
+    /// later one. The connection cannot be used again; open a new one.
+    pub fn cancel(&self) -> io::Result<()> {
+        self.0.shutdown_both()
+    }
+}
+
 /// Buffered client connection with frame parsing.
 pub struct Conn {
-    /// the connection
-    pub stream: Stream,
+    stream: Stream,
     inbuf: Vec<u8>,
     start: usize,
     read_buf: Box<[u8; 65536]>,
@@ -84,8 +61,25 @@ impl Conn {
     }
 
     /// Connect to `addr` ([`connect`]); no handshake (see [`crate::auth::open`]).
-    pub fn open(addr: &str) -> io::Result<Conn> {
+    pub fn open(addr: &Addr) -> io::Result<Conn> {
         connect(addr).map(Conn::new)
+    }
+
+    /// The stream under it.
+    pub fn stream(&self) -> &Stream {
+        &self.stream
+    }
+
+    /// The stream, for a program that takes it from here (frames already
+    /// buffered are dropped).
+    pub fn into_stream(self) -> Stream {
+        self.stream
+    }
+
+    /// A handle that cancels this connection's blocking calls from another
+    /// thread; see [`CancelHandle::cancel`].
+    pub fn cancel_handle(&self) -> io::Result<CancelHandle> {
+        self.stream.try_clone().map(CancelHandle)
     }
 
     /// The descriptor to poll for input.
@@ -121,11 +115,12 @@ impl Conn {
         Ok(self.poll_frame_ref()?.map(|(ty, p)| (ty, p.to_vec())))
     }
 
-    /// Read more bytes (wait up to timeout_ms). Ok(false) at EOF; Corrupt
-    /// when the next frame claims a length over `MAX_FRAME` (the callers'
-    /// drain loops stop at the first frame they cannot take, so without this
-    /// a peer could make the buffer grow for as long as it keeps sending).
-    pub fn fill(&mut self, timeout_ms: i32) -> Result<bool, ConnError> {
+    /// Read more bytes, waiting up to `timeout` for them (None: until some
+    /// come; zero: only what is there). Corrupt when the next frame claims
+    /// a length over `MAX_FRAME` (the callers' drain loops stop at the first
+    /// frame they cannot take, so without this a peer could make the buffer
+    /// grow for as long as it keeps sending).
+    pub fn fill(&mut self, timeout: Option<Duration>) -> Result<Fill, ConnError> {
         if self.start > 0 {
             if self.start == self.inbuf.len() {
                 self.inbuf.clear();
@@ -135,47 +130,54 @@ impl Conn {
             self.start = 0;
         }
         frame_size(&self.inbuf, MAX_FRAME as usize)?;
-        if !wait_readable(self.fd(), timeout_ms)? {
-            return Err(ConnError::Timeout);
+        if !wait_readable(self.fd(), timeout)? {
+            return Ok(Fill::WouldBlock);
         }
         match self.stream.read(&mut self.read_buf[..]) {
-            Ok(0) => Ok(false),
+            Ok(0) => Ok(Fill::Eof),
             Ok(k) => {
                 self.inbuf.extend_from_slice(&self.read_buf[..k]);
                 frame_size(&self.inbuf, MAX_FRAME as usize)?;
-                Ok(true)
+                Ok(Fill::Ready)
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted || e.kind() == io::ErrorKind::WouldBlock => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted || e.kind() == io::ErrorKind::WouldBlock => Ok(Fill::Ready),
             Err(e) => Err(e.into()),
         }
     }
 
-    /// Wait for a frame of type `want` (skipping live frames); returns its payload.
-    pub fn await_frame(&mut self, want: u8, timeout_ms: i32) -> Result<Vec<u8>, ConnError> {
-        self.await_any(&[want], timeout_ms).map(|(_, p)| p)
+    /// Wait for a frame of type `want` (skipping live frames); returns its
+    /// payload. `timeout` is how long the connection may stay silent (None:
+    /// no limit); an answer that keeps arriving is not cut off.
+    pub fn await_frame(&mut self, want: u8, timeout: Option<Duration>) -> Result<Vec<u8>, ConnError> {
+        self.await_any(&[want], timeout).map(|(_, p)| p)
     }
 
-    /// Wait for a frame of any type in `want`; returns its type and payload.
-    pub fn await_any(&mut self, want: &[u8], timeout_ms: i32) -> Result<(u8, Vec<u8>), ConnError> {
+    /// Wait for a frame of any type in `want`; returns its type and
+    /// payload. An `E` frame is the error it names ([`ConnError::Server`],
+    /// or [`ConnError::Auth`] for the handshake's names). Timeout as for
+    /// [`Conn::await_frame`].
+    pub fn await_any(&mut self, want: &[u8], timeout: Option<Duration>) -> Result<(u8, Vec<u8>), ConnError> {
         loop {
             while let Some((ty, p)) = self.poll_frame()? {
                 if want.contains(&ty) {
                     return Ok((ty, p));
                 }
                 if ty == resp::ERR {
-                    return Err(ConnError::Server(String::from_utf8_lossy(&p).into()));
+                    return Err(ConnError::from_err_frame(&p));
                 }
             }
-            if !self.fill(timeout_ms)? {
-                return Err(ConnError::Closed);
+            match self.fill(timeout)? {
+                Fill::Ready => {}
+                Fill::Eof => return Err(ConnError::Closed),
+                Fill::WouldBlock => return Err(ConnError::Timeout),
             }
         }
     }
 
     /// Send a request and wait for its response payload.
-    pub fn request(&mut self, frame: &[u8], want: u8, timeout_ms: i32) -> Result<Vec<u8>, ConnError> {
+    pub fn request(&mut self, frame: &[u8], want: u8, timeout: Option<Duration>) -> Result<Vec<u8>, ConnError> {
         self.send(frame)?;
-        self.await_frame(want, timeout_ms)
+        self.await_frame(want, timeout)
     }
 }
 
@@ -185,13 +187,15 @@ mod tests {
     use crate::transport::LocalStream;
     use bedside_proto::simple;
 
+    const SEC: Option<Duration> = Some(Duration::from_secs(1));
+
     #[test]
     fn frame_sizes() {
         assert!(matches!(frame_size(&[3, 0, 0], 9), Ok(None)));
         assert!(matches!(frame_size(&[3, 0, 0, 0, 1, 2], 9), Ok(None)));
         assert!(matches!(frame_size(&[3, 0, 0, 0, 1, 2, 3, 4], 9), Ok(Some(7))));
-        assert!(matches!(frame_size(&[0, 0, 0, 0], 9), Err(ConnError::Corrupt)));
-        assert!(matches!(frame_size(&[10, 0, 0, 0], 9), Err(ConnError::Corrupt)));
+        assert!(matches!(frame_size(&[0, 0, 0, 0], 9), Err(ConnError::Corrupt { .. })));
+        assert!(matches!(frame_size(&[10, 0, 0, 0], 9), Err(ConnError::Corrupt { .. })));
     }
 
     /// Regression: a peer that announced a frame over `MAX_FRAME` and kept
@@ -214,9 +218,9 @@ mod tests {
         // the good frames are delivered ...
         let mut got = Vec::new();
         loop {
-            match cn.fill(1000) {
-                Ok(true) => {}
-                Err(ConnError::Corrupt) => break,
+            match cn.fill(SEC) {
+                Ok(Fill::Ready) => {}
+                Err(ConnError::Corrupt { .. }) => break,
                 other => panic!("{other:?}"),
             }
             while let Ok(Some((ty, _))) = cn.poll_frame() {
@@ -227,13 +231,13 @@ mod tests {
         // ... and every later fill refuses, without buffering what follows
         peer.write_all(&[0x55; 2000]).unwrap();
         for _ in 0..3 {
-            assert!(matches!(cn.fill(1000), Err(ConnError::Corrupt)));
+            assert!(matches!(cn.fill(SEC), Err(ConnError::Corrupt { .. })));
         }
         assert!(cn.inbuf.len() < 4 + 1000 + 2000, "{} bytes buffered", cn.inbuf.len());
         // a zero length too
         let (a, b) = LocalStream::pair().unwrap();
         let mut cn = Conn::new(Stream::Local(b));
         Stream::Local(a).write_all(&[0, 0, 0, 0, 9]).unwrap();
-        assert!(matches!(cn.fill(1000), Err(ConnError::Corrupt)));
+        assert!(matches!(cn.fill(SEC), Err(ConnError::Corrupt { .. })));
     }
 }

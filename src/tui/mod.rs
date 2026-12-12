@@ -9,7 +9,7 @@
 //! screen's cell and output buffers change only on resize.
 use crate::collect::Collector;
 use crate::config::{Config, Host};
-use crate::proto::{self, Conn, ConnError, resp};
+use crate::proto::{self, Conn, ConnError, Fill, resp};
 use crate::series::{MISSING, Registry, Sample};
 use crate::sys;
 use crate::sys::{AsRawFd, LocalStream};

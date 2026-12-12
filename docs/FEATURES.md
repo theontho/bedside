@@ -162,7 +162,7 @@ version (#119):
 |---|---|---|
 | `bedside` | The program (the package at the root, `src/`): the daemon, collectors, store, TUI, CLI, agents and jobs, as modules | the ones above |
 | `bedside-proto` (`crates/bedside-proto`) | The wire protocol (docs/PROTOCOL.md): frames, request and answer codecs, history query results, query limits (`check_query`), info keys, the token handshake's messages; the byte codecs (`Put`, `Reader`) the store shares. No I/O, no dependencies | |
-| `bedside-client` (`crates/bedside-client`) | A client of the daemon: the local socket or pipe and TCP, the buffered frame connection, the token handshake (client half) and the HMAC, and a blocking `Client` for info, history and live samples. Depends on `bedside-proto`, `libc` (Unix), and with `remote` on `hmac` and `sha2` | `remote` (default): TCP and the token handshake |
+| `bedside-client` (`crates/bedside-client`) | A client of the daemon: the local socket or pipe, TCP, and a command such as `ssh HOST bedside connect --stdio`; the buffered frame connection, the token handshake (client half) and the HMAC, and a blocking `Client` for info, history and live samples. Depends on `bedside-proto`, `libc` (Unix), and with `remote` on `hmac` and `sha2` | `remote` (default): TCP and the token handshake |
 
 The program uses the two library crates for everything it shares with
 other clients: its TUI, fleet view and CLI connect, authenticate and read

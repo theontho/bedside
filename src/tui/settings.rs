@@ -187,7 +187,7 @@ impl<'c> State<'c> {
         };
         let mut b = Vec::new();
         proto::simple(&mut b, proto::req::RELOAD);
-        let r = Conn::open(&addr).map_err(ConnError::Io).and_then(|mut c| c.request(&b, resp::RELOADED, 3000));
+        let r = proto::open(&addr).map_err(ConnError::Io).and_then(|mut c| c.request(&b, resp::RELOADED, proto::ms(3000)));
         self.storage.msg = match r {
             Ok(_) => format!("saved to {}; the daemon reloaded it", path.display()),
             Err(e) => format!("saved to {}; daemon not reached ({e}): applies when it starts", path.display()),
