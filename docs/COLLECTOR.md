@@ -97,8 +97,9 @@ budget.
 ## On disk
 
 ```
-<data>/collector/<host>/        <host>: the config's name, any character but
-                                letters, digits, `.`, `_` and `-` as `_`
+<data>/collector/<host>/        <host>: the config's name, every byte but
+                                letters, digits, `_`, `-` (and `.` after
+                                the first) as `%XX`
   1m/<start>.vch                1-minute rollup chunks (one day each)
   15m/<start>.vch               15-minute rollup chunks (one week each)
   info                          the host's info at the last pull
@@ -118,9 +119,11 @@ On the collector's machine (the same config):
 - `bedside summary --host H` and `bedside export --host H`, when H does not
   answer, say so on stderr and read the copy; the report's host line reads
   `H (collector copy, pulled 12m ago)`. Without a copy they fail as before.
-  `jobs`, `agents` and `alerts` do not fall back: the copy holds metrics
-  only.
-- The fleet view shows a card for a host that does not answer with the
+  The step is at least the copy's tier at the start of the range (1 or
+  15 minutes). `jobs`, `agents` and `alerts` do not fall back: the copy
+  holds metrics only.
+- The fleet view shows a card for a host that does not answer (or stopped
+  answering while the view was open) with the
   copy's last hours of CPU history and when it was pulled; the table its
   CPU history; and the period view (`e`) its energy and cost over the
   period from the copy. Such a host is marked `(copy)` by its name.

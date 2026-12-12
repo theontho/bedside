@@ -106,7 +106,11 @@ pub fn targets(cfg: &Config) -> Vec<Target> {
         let entry = cfg.hosts.iter().find(|h| h.name == name);
         let via = match over {
             Some(o) if !o.ssh.is_empty() => Via::Ssh(o.ssh.clone()),
-            Some(o) if !o.addr.is_empty() => Via::Addr { addr: o.addr.clone(), token: o.token.clone() },
+            // a token left out is the [hosts] entry's
+            Some(o) if !o.addr.is_empty() => {
+                let token = if o.token.is_empty() { entry.map(|h| h.token.clone()).unwrap_or_default() } else { o.token.clone() };
+                Via::Addr { addr: o.addr.clone(), token }
+            }
             _ => match entry {
                 Some(h) => Via::Addr { addr: h.addr.clone(), token: over.filter(|o| !o.token.is_empty()).map_or(h.token.clone(), |o| o.token.clone()) },
                 None => Via::Addr { addr: name.clone(), token: over.map(|o| o.token.clone()).unwrap_or_default() },
@@ -316,8 +320,9 @@ fn connect(t: &Target) -> Result<Client, ConnError> {
     match &t.via {
         Via::Addr { addr, token } => crate::auth::open(addr, token, CONNECT_MS).map(Client::from_conn),
         Via::Ssh(host) => {
-            let mut cmd = bedside_client::transport::ssh_command(host);
-            cmd.args(["-o", "ConnectTimeout=10"]);
+            // ssh_command's arguments, with a connect timeout before the host
+            let mut cmd = std::process::Command::new("ssh");
+            cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, bedside_client::transport::SSH_REMOTE]);
             // ssh's own messages would land in the daemon's log every round
             cmd.stderr(std::process::Stdio::null());
             Client::over_command(cmd)
@@ -522,11 +527,12 @@ pub fn enforce(opts: &Opts, now: i64) -> (usize, u64) {
         let c = &mut cats[i];
         let f = &c.files[c.at];
         c.at += 1;
+        // a file that cannot be removed still counts; the next one is tried
         if std::fs::remove_file(&f.path).is_ok() {
             n += 1;
             bytes += f.bytes;
+            total = total.saturating_sub(f.bytes);
         }
-        total = total.saturating_sub(f.bytes);
     }
     (n, bytes)
 }

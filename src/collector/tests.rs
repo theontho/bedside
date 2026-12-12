@@ -380,13 +380,16 @@ fn summary_and_export_read_the_copy_when_the_host_is_down() {
     crate::config::finish(&mut cfg);
     let mut s = crate::report::Source::open(&cfg, Some("src")).unwrap();
     assert!(s.label.starts_with("src (collector copy, pulled "), "{}", s.label);
-    assert_eq!(s.min_step, 60);
+    assert_eq!(s.step_floor(start), 60);
+    assert_eq!(s.step_floor(start - 30 * 86400), 900, "older than the 1-minute tier: 15-minute buckets");
     assert!(s.names.iter().any(|n| n == "cpu"));
     let f = s.query(&["cpu"], start, start + 3600, 60).unwrap();
     assert_eq!(f.tier, "1m");
     assert!(f.series[0].b.iter().all(|b| b.n == 60));
     assert_eq!(f.series[0].b[5].avg, val(0, start + 300));
     assert!(s.agents_json(0, 0).is_err() && s.jobs_json(0).is_err(), "nothing but metrics");
+    #[cfg(feature = "alerts")]
+    assert!(crate::alerts::report(&cfg, Some("src"), false).is_err(), "not this machine's alerts");
     // without [collector] the host is just unreachable
     let mut plain = cfg.clone();
     plain.collector.enabled = Some(false);
@@ -417,8 +420,12 @@ fn config_targets_and_this_daemon_left_out() {
     assert_eq!(by("pi").via, Via::Ssh("pi.lan".into()));
     assert_eq!((by("pi").m1_retention, by("pi").m15_retention), (14 * 86400, 0));
     assert_eq!(by("extra").via, Via::Addr { addr: "10.0.0.9:7777".into(), token: String::new() });
-    // a list picks hosts; another port of this machine is another daemon
+    // a list picks hosts; another port of this machine is another daemon;
+    // an address override keeps the [hosts] entry's token
     if cfg!(feature = "net") {
+        let mut cfg3 = crate::config::Config::default();
+        crate::config::apply(&mut cfg3, "[hosts]\nnas = { addr = \"nas:7777\", token = \"env:T\" }\n[collector.host.nas]\naddr = \"nas.lan:7777\"\n").unwrap();
+        assert_eq!(targets(&cfg3)[0].via, Via::Addr { addr: "nas.lan:7777".into(), token: "env:T".into() });
         let mut cfg2 = crate::config::Config::default();
         crate::config::apply(&mut cfg2, "[api]\nlisten = [\"127.0.0.1:7777\"]\n[hosts]\na = \"127.0.0.1:7801\"\nb = \"b\"\n[collector]\nhosts = [\"a\"]\n")
             .unwrap();
@@ -435,6 +442,41 @@ fn config_targets_and_this_daemon_left_out() {
     for bad in ["[collector]\nevery = \"5s\"\n", "[collector]\nconcurrency = 0\n", "[collector.host.a b]\nssh = \"x\"\n", "[collector]\ncatchup = \"1m\"\n"] {
         assert!(crate::config::apply(&mut crate::config::Config::default(), bad).is_err(), "{bad}");
     }
-    assert_eq!(copy::dir_name("a b/../c"), "a_b_.._c");
-    assert_eq!(copy::dir_name(".x"), "_.x");
+    assert_eq!(copy::dir_name("a b/../c"), "a%20b%2F..%2Fc");
+    assert_eq!(copy::dir_name(".x"), "%2Ex");
+    assert_ne!(copy::dir_name("lab one"), copy::dir_name("lab_one"));
+    assert_eq!(copy::dir_name("gpu-box.lan"), "gpu-box.lan");
+}
+
+/// A copy without one of its tiers is read from the other at any step and
+/// any start: a 1m-only copy answers a week's 15-minute query, and a
+/// 15m-only copy's finest step is 15 minutes.
+#[test]
+fn a_copy_without_a_tier_is_read_from_the_other() {
+    let td = TmpDir::new("coll-tier");
+    let now = T0 + 7 * 86400;
+    let only = |tier: Tier, name: &str| {
+        let dir = td.0.join(name);
+        let iv = tier.interval as i64;
+        let from = now - 2 * 86400;
+        let mut t = from;
+        while t < now {
+            let cstart = tier.chunk_start(t);
+            let to = (cstart + tier.chunk_secs as i64).min(now);
+            let b: Vec<Bucket> = (0..(to - t) / iv).map(|_| Bucket { n: iv as i32, min: 5, avg: 5, max: 5 }).collect();
+            let p = [store::Pulled { name: "cpu", scale: 1, first: ((t - cstart) / iv) as usize, b: &b }];
+            store::merge_pulled(&mut crate::codec::Scratch::new(), &dir, &tier, cstart, &p).unwrap();
+            t = to;
+        }
+        copy::open(&td.0, name).unwrap()
+    };
+    let c1 = only(copy::M1, "m1only");
+    let r = c1.query(&["cpu"], now - 7 * 86400, now, 900, now);
+    assert_eq!(r.tier, "1m");
+    assert_eq!(r.series[0].aggs.iter().map(|a| a.n).sum::<i64>(), 2 * 86400);
+    let c15 = only(copy::M15, "m15only");
+    let t = store::pick_tier(&c15.tiers(now), now - 3600, 60, now);
+    assert_eq!(t.interval, 900);
+    let r = c15.query(&["cpu"], now - 7 * 86400, now, 60, now);
+    assert_eq!(r.series[0].aggs.iter().map(|a| a.n).sum::<i64>(), 2 * 86400);
 }

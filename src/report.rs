@@ -39,8 +39,6 @@ pub struct Source<'a> {
     tiers: store::Tiers,
     /// reading a host's collector copy (no agents or jobs there)
     copy: bool,
-    /// the finest step worth asking for (a copy has 1-minute buckets)
-    pub min_step: u32,
 }
 
 impl<'a> Source<'a> {
@@ -81,7 +79,6 @@ impl<'a> Source<'a> {
                     root: cfg.data_dir.clone(),
                     tiers: cfg.tiers,
                     copy: false,
-                    min_step: 1,
                 };
                 s.interval = remote_interval(s.num("interval"));
                 s.label = s.get("host").unwrap_or(addr).to_string();
@@ -124,7 +121,6 @@ impl<'a> Source<'a> {
                     root: cfg.data_dir.clone(),
                     tiers: cfg.tiers,
                     copy: false,
-                    min_step: 1,
                 })
             }
         }
@@ -158,7 +154,6 @@ impl<'a> Source<'a> {
             root: c.dir,
             info,
             copy: true,
-            min_step: 60,
         })
     }
 
@@ -246,8 +241,19 @@ impl<'a> Source<'a> {
         Err(io::Error::new(io::ErrorKind::InvalidInput, "NoDaemon"))
     }
 
+    /// The finest step worth asking for from `start` on: the sampling
+    /// interval, or for a collector copy the interval of the tier that
+    /// holds `start` (1 or 15 minutes), so that a bucket is never finer
+    /// than the data and coverage and energy count whole buckets.
+    pub fn step_floor(&self, start: i64) -> u32 {
+        if !self.copy {
+            return self.interval;
+        }
+        store::pick_tier(&self.tiers, start, 60, sys::now()).interval.max(self.interval)
+    }
+
     /// A collector copy holds the metrics only.
-    fn not_copy(&self, what: &str) -> io::Result<()> {
+    pub(crate) fn not_copy(&self, what: &str) -> io::Result<()> {
         if !self.copy {
             return Ok(());
         }
@@ -845,7 +851,7 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
 
 /// Statistics of every series from `start_raw` to `now`.
 fn compute_summary(src: &mut Source, thresholds: &[Threshold], start_raw: i64, now: i64) -> io::Result<Summary> {
-    let step = pick_step(src.interval.max(src.min_step), now - start_raw, MAX_BUCKETS);
+    let step = pick_step(src.step_floor(start_raw), now - start_raw, MAX_BUCKETS);
     let start = start_raw - start_raw.rem_euclid(step as i64);
     let wanted_names: Vec<String> = src.names.iter().filter(|n| wanted(n)).cloned().collect();
     let energy_inputs = energy::inputs(&src.names);
@@ -1527,7 +1533,7 @@ pub fn export_csv(
     if end <= start_raw {
         return Err(bad_args("--until must be later than --since".into()));
     }
-    let plan = export_plan(&src.names, src.interval.max(src.min_step), start_raw, end, step_arg, metrics, with_wall)?;
+    let plan = export_plan(&src.names, src.step_floor(start_raw), start_raw, end, step_arg, metrics, with_wall)?;
     let params = src.params();
     let mut so = io::stdout().lock();
     let r = export_rows(&mut src, &plan, params, &mut |b| so.write_all(b)).and_then(|_| so.flush());

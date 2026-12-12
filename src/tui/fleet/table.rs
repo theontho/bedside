@@ -484,7 +484,8 @@ fn state_rank(h: &FHost) -> u8 {
 
 pub(super) fn row_v(h: &FHost) -> RowV {
     let mut r = RowV { state: state_rank(h), ..RowV::default() };
-    if !h.have {
+    // a host shown from the collector's copy has no current values
+    if !h.have || h.copy_shown() {
         return r;
     }
     let d = &h.dir;

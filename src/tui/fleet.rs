@@ -155,9 +155,10 @@ pub(crate) struct CopyView {
 }
 
 impl FHost {
-    /// The card shows the collector's copy: no live data, and a copy.
+    /// The card shows the collector's copy: the host does not answer (its
+    /// last live values, if any, are stale) and there is a copy.
     pub(crate) fn copy_shown(&self) -> bool {
-        !self.have && self.copy.is_some()
+        self.copy.is_some() && matches!(self.state, HostState::Down | HostState::AuthFailed)
     }
 
     fn label(&self, privacy: u8) -> std::borrow::Cow<'_, str> {
@@ -501,7 +502,7 @@ impl Fleet {
         #[cfg(feature = "collector")]
         if let Some(root) = &self.copies {
             let now_ns = sys::mono_ns();
-            for h in self.hosts.iter_mut().filter(|h| !h.dup && !h.have && matches!(h.state, HostState::Down | HostState::AuthFailed)) {
+            for h in self.hosts.iter_mut().filter(|h| !h.dup && matches!(h.state, HostState::Down | HostState::AuthFailed)) {
                 let new_period = period.is_some_and(|p| h.copy.as_ref().is_some_and(|c| c.period != p));
                 if h.copy_at_ns != 0 && now_ns.saturating_sub(h.copy_at_ns) < 60_000_000_000 && !new_period {
                     continue;
@@ -1358,7 +1359,9 @@ fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize) {
         x += tag(cx, s, r, x, 0, col, &[(&sf!(16, "!{}", h.alerts_active), cx.warn_st())], false);
     }
     let (sl, warn) = state_label(h);
-    let pw = if h.have { power_of(&h.info, &|n| h.dir.get(n)).total } else { None };
+    // the last live values of a host shown from its copy are stale
+    let live = h.have && !h.copy_shown();
+    let pw = if live { power_of(&h.info, &|n| h.dir.get(n)).total } else { None };
     let mut end = r.w - 1;
     if let Some(w) = pw {
         let txt = sf!(24, "↯{}", watts_str(w));
@@ -1367,9 +1370,7 @@ fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize) {
         }
     }
     // battery, as the host view shows it: BAT▼ 82% with a short meter
-    if h.have
-        && let Some(bp) = h.dir.get("batt")
-    {
+    if live && let Some(bp) = h.dir.get("batt") {
         let charging = h.dir.get("ac").unwrap_or(0.0) > 0.0;
         let sym = btop::batt_sym(bp, charging);
         let bt = sf!(24, "BAT{sym} {bp:.0}%");
@@ -1406,7 +1407,7 @@ fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize) {
     if in_.r.w == 0 || in_.r.h == 0 {
         return;
     }
-    if let Some(c) = h.copy.as_deref().filter(|_| !h.have) {
+    if let Some(c) = h.copy.as_deref().filter(|_| h.copy_shown()) {
         return copy_body(s, in_, h, c);
     }
     if !h.have {
@@ -1724,7 +1725,10 @@ mod tests {
         std::fs::write(dir.join("state"), format!("next.1m={}\nok={}\n", start + 6 * 3600, now - 120)).unwrap();
         let mut f = Fleet::new(&hosts(&[("nas", "127.0.0.1:1"), ("away", "127.0.0.1:2")]));
         f.copies = Some(td.0.clone());
-        fake_host(&mut f, 0, b'x');
+        // nas was live, then went down: its stale values give way to the copy
+        fake_host(&mut f, 0, b'n');
+        f.hosts[0].state = HostState::Down;
+        f.hosts[0].reconnect_at_ns = sys::mono_ns() + 4_000_000_000;
         fake_host(&mut f, 1, b'x');
         let mut s = Screen::default();
         s.resize(100, 20);

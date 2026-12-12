@@ -12,12 +12,20 @@ use std::path::{Path, PathBuf};
 pub const M1: Tier = Tier { name: "1m", interval: 60, chunk_secs: 86400, retention: i64::MAX / 4 };
 pub const M15: Tier = Tier { name: "15m", interval: 900, chunk_secs: 7 * 86400, retention: i64::MAX / 4 };
 
-/// The directory name of a host's copy: its config name with anything but
-/// letters, digits, `.`, `_` and `-` as `_` (and no leading dot).
+/// The directory name of a host's copy: its config name with every byte
+/// but letters, digits, `_` and `-` (and `.` past the first) as `%XX`, so
+/// that two names never share a directory.
 pub fn dir_name(name: &str) -> String {
-    let mut s: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
-    if s.is_empty() || s.starts_with('.') {
-        s.insert(0, '_');
+    let mut s = String::with_capacity(name.len());
+    for (i, b) in name.bytes().enumerate() {
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || (b == b'.' && i > 0) {
+            s.push(b as char);
+        } else {
+            s.push_str(&format!("%{b:02X}"));
+        }
+    }
+    if s.is_empty() {
+        s.push('%');
     }
     s
 }
@@ -84,12 +92,20 @@ impl Copy {
     /// all without one: a host kept without its 15-minute tier is read
     /// from the 1-minute one at any step).
     pub fn tiers(&self, now: i64) -> Tiers {
-        let ret = |t: &Tier| self.oldest(t).map_or(0, |o| now.saturating_sub(o).max(0));
-        Tiers {
-            raw: Tier { name: "raw", interval: 60, chunk_secs: 3600, retention: 0 },
-            m1: Tier { retention: ret(&M1), ..M1 },
-            m15: Tier { retention: ret(&M15), ..M15 },
-        }
+        let ret = |t: &Tier| self.oldest(t).map(|o| now.saturating_sub(o).max(0));
+        let (r1, r15) = (ret(&M1), ret(&M15));
+        // a tier the copy lacks stands in for by the other one, so that
+        // `pick_tier`'s fallback (the 15-minute tier) is one with data
+        let m1 = match (r1, r15) {
+            (Some(r), _) => Tier { retention: r, ..M1 },
+            (None, Some(r)) => Tier { retention: r, ..M15 },
+            (None, None) => Tier { retention: 0, ..M1 },
+        };
+        let m15 = match r15 {
+            Some(r) => Tier { retention: r, ..M15 },
+            None => Tier { retention: i64::MAX / 4, ..m1 },
+        };
+        Tiers { raw: Tier { name: "raw", interval: 60, chunk_secs: 3600, retention: 0 }, m1, m15 }
     }
 
     /// History of `names` over `[start, end)` in buckets of `step` seconds.
