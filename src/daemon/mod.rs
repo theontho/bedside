@@ -40,7 +40,7 @@ const TOKENS_CHECK_NS: u64 = 60_000_000_000;
 const STORE_INFO_NS: u64 = 300_000_000_000;
 
 static STOP: AtomicBool = AtomicBool::new(false);
-/// SIGHUP: re-read `[retention]` and `[budget]` (Daemon::reload)
+/// SIGHUP: re-read `[retention]`, `[budget]` and `[alerts]` (Daemon::reload)
 static RELOAD: AtomicBool = AtomicBool::new(false);
 
 #[cfg(unix)]

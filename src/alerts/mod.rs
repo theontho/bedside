@@ -1,4 +1,4 @@
-//! Alerts (the `alerts` feature; README "Alerts"): rules from
+//! Alerts (the `alerts` feature; docs/ALERTS.md): rules from
 //! `[alerts.rules]` evaluated by the daemon on every sample, with a
 //! duration the condition must hold and a clear level (hysteresis). An
 //! alert that fires or clears is logged, kept in a bounded history file

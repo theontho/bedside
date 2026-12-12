@@ -62,8 +62,13 @@ overflow panics instead of wrapping silently.
 
 ## Dependencies
 
-There is one direct dependency and 1 crate in total, plus vitals-rs
-itself. Everything is built from source by cargo.
+At the port there was one direct dependency and 1 crate in total, plus
+vitals-rs itself. Everything is built from source by cargo. Since then the
+wire protocol and the client moved into the workspace crates
+`bedside-proto` and `bedside-client`, and token authentication (the `net`
+feature, through bedside-client's `remote`) added `hmac` 0.13 and `sha2`
+0.11 without default features: 12 crates from crates.io in all
+(Cargo.lock).
 
 | crate | why | lines of Rust (vendored) |
 |---|---|---|
@@ -118,8 +123,9 @@ speaks its protocol and uses the installed binary, as the brief required.
 
 ## Tests
 
-There are 75 unit tests. 72 run on macOS (plus one ignored live test), and
-69 on Linux (plus 2 ignored live tests). Compared with the Zig suite:
+At the port there were 75 unit tests. 72 ran on macOS (plus one ignored
+live test), and 69 on Linux (plus 2 ignored live tests). The workspace now
+has about 560. Compared with the Zig suite:
 
 - **Added:**
   - WAL records with valid CRCs and wild deltas;

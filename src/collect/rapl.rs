@@ -72,7 +72,7 @@ const RETRY_NS: u64 = 60_000_000_000;
 const RESTART_MAX_NS: u64 = 3_600_000_000_000;
 /// A helper that ran this long before dying restarts after RETRY_NS again.
 const STABLE_NS: u64 = 600_000_000_000;
-const NO_HELPER: &str = "RAPL is root-only; install bedside-rapl with cap_dac_read_search (see README)";
+const NO_HELPER: &str = "RAPL is root-only; install bedside-rapl with cap_dac_read_search (see INSTALL.md)";
 
 fn helper_paths() -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = Vec::new();

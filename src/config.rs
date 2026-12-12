@@ -1,4 +1,4 @@
-//! ~/.config/bedside/config.toml: a small TOML subset (see README "Configuration").
+//! ~/.config/bedside/config.toml: a small TOML subset (docs/CONFIG.md lists every key).
 //! `[section]`, `key = value` with numbers, "strings", true/false and
 //! ["string", ...] arrays, and # comments.
 use crate::store::Tiers;
@@ -35,7 +35,7 @@ impl Default for Plug {
     }
 }
 
-/// `[alerts]` and `[alerts.rules]` (src/alerts, README "Alerts").
+/// `[alerts]` and `[alerts.rules]` (src/alerts, docs/ALERTS.md).
 #[derive(Clone, Debug)]
 pub struct Alerts {
     /// `enabled`: None = on when there are rules
@@ -181,7 +181,7 @@ pub struct CollectorHost {
 }
 
 /// `[discovery]`: finding daemons on the local network (src/discovery.rs,
-/// README "Finding hosts on the network"). Everything is off by default.
+/// docs/FLEET.md, "Finding hosts on the network"). Everything is off by default.
 #[derive(Clone, Debug, Default)]
 pub struct Discovery {
     /// daemon: answer multicast DNS queries for `_bedside._tcp` (needs a
@@ -1130,5 +1130,79 @@ url = "http://192.0.2.10"
             let mut c = Config::default();
             assert!(apply(&mut c, &format!("[discovery]\n{bad}\n")).is_err(), "{bad}");
         }
+    }
+
+    /// The match arms' string patterns (`"a" | "b" =>`) in `src` between
+    /// `from` and `to`: the section and key names a parser reads.
+    fn arm_names<'a>(src: &'a str, from: &str, to: &str) -> Vec<&'a str> {
+        let start = src.find(from).expect(from);
+        let end = start + src[start..].find(to).expect(to);
+        let mut out = Vec::new();
+        for line in src[start..end].lines() {
+            let Some((pat, _)) = line.split_once("=>") else { continue };
+            if !pat.trim_start().starts_with('"') {
+                continue;
+            }
+            out.extend(pat.split('|').map(|p| p.trim().trim_matches('"')));
+        }
+        out
+    }
+
+    /// docs/CONFIG.md lists every section and key the config parser and the
+    /// TUI's `[btop]` and `[theme]` readers take.
+    #[test]
+    fn every_config_key_is_documented() {
+        let doc = include_str!("../docs/CONFIG.md");
+        let listed = |k: &str| {
+            doc.contains(&format!("`{k}`"))
+                || doc.contains(&format!("[{k}]"))
+                || doc.lines().any(|l| {
+                    let l = l.trim_start_matches(['#', ' ']);
+                    l.starts_with(&format!("{k} =")) || l.starts_with(&format!("\"{k}\" ="))
+                })
+        };
+        let config = include_str!("config.rs");
+        let btheme = include_str!("tui/btheme.rs");
+        // values matched inside the arms, not names
+        const VALUES: [&str; 6] = ["", "true", "false", "off", "auto", "Auto"];
+        let mut names = arm_names(config, "fn parse_host(", "pub fn set_keys(");
+        names.extend(arm_names(btheme, "pub fn apply_opt(", "pub fn opts_from_entries("));
+        names.extend(arm_names(btheme, "pub fn apply_entries<", "let fields: [&mut Grad"));
+        names.retain(|n| !VALUES.contains(n) && !["start", "mid", "end"].contains(n));
+        names.extend(["preset", "dark", "light"]);
+        assert!(names.len() > 100, "{names:?}");
+        let missing: Vec<&str> = names.into_iter().filter(|n| !listed(n)).collect();
+        assert!(missing.is_empty(), "docs/CONFIG.md does not list {missing:?}");
+        for g in ["temp", "cpu", "free", "cached", "available", "used", "download", "upload", "process"] {
+            assert!(btheme.contains(&format!("\"{g}\"")) && listed(g), "{g}");
+        }
+    }
+
+    /// Every TOML example in the README and the docs is a config this
+    /// parser takes (rules, durations, sizes and ranges included).
+    #[test]
+    fn documented_config_examples_parse() {
+        let docs = [
+            ("README.md", include_str!("../README.md")),
+            ("docs/CONFIG.md", include_str!("../docs/CONFIG.md")),
+            ("docs/ALERTS.md", include_str!("../docs/ALERTS.md")),
+            ("docs/FLEET.md", include_str!("../docs/FLEET.md")),
+            ("docs/COLLECTOR.md", include_str!("../docs/COLLECTOR.md")),
+            ("docs/SECURITY.md", include_str!("../docs/SECURITY.md")),
+        ];
+        let mut n = 0;
+        for (name, text) in docs {
+            // a Windows checkout has CRLF line ends
+            let text = text.replace("\r\n", "\n");
+            for block in text.split("```toml\n").skip(1) {
+                let block = block.split("```").next().unwrap_or("");
+                let mut c = Config::default();
+                if let Err(e) = apply(&mut c, block) {
+                    panic!("{name}: {e}\n{block}");
+                }
+                n += 1;
+            }
+        }
+        assert!(n >= 15, "{n} examples");
     }
 }

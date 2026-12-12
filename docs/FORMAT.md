@@ -43,7 +43,7 @@ fixed, epoch-aligned **chunks** (`chunk_start = t - t mod chunk_secs`):
 
 | tier  | slot interval        | chunk length | default retention | columns per series   |
 |-------|----------------------|--------------|-------------------|----------------------|
-| `raw` | sampling interval (1 s Linux, 2 s macOS) | 3600 s (1 h) | 30 days  | 1: value      |
+| `raw` | sampling interval (2 s macOS, else 1 s) | 3600 s (1 h) | 30 days  | 1: value      |
 | `1m`  | 60 s                 | 86400 s (1 day) | 2 years       | 4: n, min, avg, max  |
 | `15m` | 900 s                | 604800 s (7 days) | 10 years    | 4: n, min, avg, max  |
 
@@ -72,8 +72,11 @@ span reaches `now` are never deleted (`src/budget.rs`).
   jobs/YYYY-MM.jsonl         per-job summaries, one JSON object per line
   jobs/live.state            accumulators of running jobs (text)
   agents/state               coding-agent log offsets and per-day totals (text)
+  agents/journal             changes since agents/state was written (text)
+  agents/seen                Claude responses already counted (text)
   agents/days                per-day totals older than three days (text)
   agents/cold                logs not written for a week (text)
+  alerts                     active and recently cleared alerts (text)
   collector/<host>/          another host's history, pulled by the collector
                              (docs/COLLECTOR.md): 1m/ and 15m/ rollup chunks
                              as above, `info` and `state` (text)
@@ -371,10 +374,9 @@ tick, is not counted (an undercount for jobs of many short processes).
 `cpu_user_s`/`cpu_sys_s` cover the tree since its root started, unless the
 root is older than the grant (`hold --pid` of a shell): then they count
 from when bedside first saw it. When the lease's pid changes (a restarted
-unit), the job follows the new tree and keeps its totals. GPU per process
-is not tracked: IOAccelerator's per-client `AppUsage` GPU time is readable
-(about 1.4 ms for 80 clients) but undocumented and lost when a Metal device
-closes.
+unit), the job follows the new tree and keeps its totals. GPU time per
+process comes from the Apple GPU clients above (src/jobgpu.rs); there is no
+per-process VRAM.
 
 ### `live.state`
 
@@ -510,7 +512,22 @@ the logs on from its own offsets.
 Unknown or malformed lines are skipped. `D` rows older than
 `[retention] agents` (default 365 days) are dropped. The file holds paths of
 session logs and repositories; it lives in the data directory like
-everything else and is not served except through `g` (README, privacy).
+everything else and is not served except through `g`
+([CODING-AGENTS.md](CODING-AGENTS.md)).
+
+## Alerts history (`alerts`)
+
+Text, written atomically after a sample in which an alert fired or
+cleared, and at shutdown (src/alerts/mod.rs). A first line
+`# bedside alerts: active, then cleared (newest first)`, then one line per
+alert in the layout of the `W` answer's lines
+([PROTOCOL.md](PROTOCOL.md#alerts-w--w)): tab-separated `key=value`
+fields, active alerts first, then cleared ones, newest first. At most
+`[alerts] history` cleared alerts are kept (default 200, at most 1000);
+rule names, subjects and messages are cut to 512 bytes. Lines starting
+with `#` and unknown keys are skipped. At start an active alert whose
+rule still exists goes on (cleared if its series does not come back within
+10 minutes); one whose rule is gone is cleared.
 
 ## Size
 
