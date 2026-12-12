@@ -10,15 +10,46 @@ use bedside_client::Client;
 fn main() -> Result<(), bedside_client::ConnError> {
     // TCP with a token; or the local daemon's socket path, with no token
     let mut c = Client::open("nas:7777", Some("file:~/.config/bedside/nas.key"))?;
-    println!("{:?}", c.info()?.host());
+    let info = c.info()?;
+    println!("{:?}: {:?} CPUs, GPUs {:?}", info.host(), info.cores().map(|c| c.logical), info.gpus());
 
     let mut live = c.subscribe()?;
     loop {
         let s = live.next()?; // one a second
-        println!("cpu {:?} %  memory {:?} MiB  GPU power {:?} W", s.get("cpu"), s.get("mem.used"), s.get("g0.pw"));
+        println!("cpu {:?} %  memory {:?} MiB", s.cpu(), s.memory().map(|m| m.used));
+        for (gpu, r) in s.gpus(&info) {
+            // the same fields for NVIDIA, AMD, Apple and Raspberry Pi GPUs
+            println!("  {}: {:?} %, {:?}/{:?} MiB, {:?} W", gpu.name, r.usage, r.mem_used, r.mem_total, r.power);
+        }
     }
 }
 ```
+
+## Typed series, info and samples
+
+`series` names the series (`series::CPU`, `series::MEM_USED`,
+`series::fs_avail("root")`, ...) and `series::unit` gives their units.
+`Info` reads the host's description: `cores()` (logical and efficiency
+cores), `boot()` (a `SystemTime`), `os()`, `cpu_model()`, `gpus()` (each
+GPU's vendor and the names of its usage, memory, power and temperature
+series), `filesystems()` (label, mount point, devices),
+`home_filesystem()` (the one that holds the daemon user's home), and
+`interval_duration()`. A sample (`Sample`, `OwnedSample`) reads the
+common series typed and in real units: `cpu()`, `memory()` (used, total,
+available, swap), `load()`, `gpus(&info)` / `gpu(&gpu)` (`GpuReading`:
+usage, memory used and total, power, temperature), `fs(label)` (used,
+size, available), and `system_time()`.
+
+History takes and gives times as `SystemTime` too:
+`Client::history_range(start..end, step, names)`, and on the answer
+`RFrame::buckets(name)` (each bucket's start time with its n, min, avg and
+max in real units: `RSeries::bucket(i)`), `bucket_time(i)`. Buckets start
+at the range's start; `proto::align(start, end, step)` widens a range to
+whole multiples of the step, for bars that stay put between requests.
+
+`Client::agents(&AgentsRequest)` asks for the coding agents with typed
+flags (per-day rows since a time, no details, periods, rates without some
+kinds of tokens) and returns the JSON text.
 
 A program that looks on its own schedule (a UI on a timer) calls
 `Subscription::latest()` instead: it takes every sample that arrived since
@@ -40,8 +71,9 @@ parent, and the command line over the local socket), from daemons whose
 info has `listening=1` (`Info::serves_listening()`); an older daemon
 answers `ServerError::UnknownRequest`.
 
-`examples/remote_viewer.rs` prints a host's CPU, memory and power once a
-second, on its own clock with `latest_or_wait()`:
+`examples/remote_viewer.rs` prints a host's CPU, memory, GPUs, home
+filesystem and power once a second with the typed readings, on its own
+clock with `latest_or_wait()`:
 
 ```sh
 cargo run --example remote_viewer -p bedside-client -- nas --token file:~/.config/bedside/nas.key
@@ -68,17 +100,22 @@ cargo run --example remote_viewer -p bedside-client -- --ssh nas
   carries the protocol on its stdin and stdout, such as
   `ssh HOST bedside connect --stdio`: no TCP listener and no token, as SSH
   authenticates and encrypts (the daemon sees a client of its local
-  socket). Unix and Windows. A command that exits is
-  `ConnError::Exited(status)`: 127 from ssh means bedside is not
-  installed on that host (or not on its `PATH`).
+  socket). Unix and Windows. `transport::ssh_command(host)` builds the
+  ssh command with `~/.local/bin`, `/usr/local/bin` and
+  `/opt/homebrew/bin` on the remote `PATH`: a command run by ssh gets a
+  non-interactive shell, which does not read the profile that adds
+  `~/.local/bin`. A command that exits is `ConnError::Exited(status)`: 127
+  means bedside is not installed on that host (or not on its `PATH`), 69
+  that no daemon runs there, 255 that ssh itself failed.
 
 Addresses are typed: `Addr::Local(path)` or `Addr::Tcp(host, port)`,
 parsed from text with the rules above (`"nas".parse::<Addr>()`); a token
 is an `Option<auth::TokenSpec>` (`file:PATH` or `env:VAR`).
 `Client::open(&str, Option<&str>)` takes both as text (a local address
-ignores the token, as the daemon does). On Unix,
-`transport::default_path()` is where a daemon with default settings
-listens.
+ignores the token, as the daemon does). `Addr::default_local()` is where
+this user's daemon listens, found as bedside's own commands find it (the
+`[api] socket` or `data_dir` of its config file, `XDG_RUNTIME_DIR`, the
+named pipe on Windows).
 
 ## Timeouts, cancelling and errors
 
@@ -97,13 +134,21 @@ that is not private: `auth::KeyError`). An error that wraps another
 shows its own text and returns the other from `source()`, as `std` and
 `thiserror` errors do: print the chain (`anyhow`'s `{:#}`) for the whole
 reason, `auth failed: cannot use the token: /home/me/nas.key: no such
-file`.
+file`. `ConnError::failure()` sorts an error into what a user can act on
+(`Failure`): `NotInstalled`, `NoDaemon`, `Transport` (ssh, the network),
+`Timeout`, `Auth`, `Protocol` or `Other`; `ConnError::is_closed()` tells a
+peer that hung up, reported as `Closed` or as a reset connection (which
+stays `Io`). Resolving a TCP host's name is bounded by the timeout too.
 
 ## Features
 
 - `remote` (default): TCP and the token handshake; adds `hmac` and `sha2`.
   Without it, only the local daemon, and the only dependency is `libc`
   (Unix).
+- `testing`: `testing::FakeDaemon`, a client connected to a fake daemon
+  in the same process (a socket pair) that a test drives frame by frame:
+  `info`, `directory`, `sample`, `history`, `error`, `request` (what the
+  client sent), or `serve` to answer requests from a thread.
 
 ## Layers
 
@@ -123,7 +168,13 @@ Series names, units and scales are listed in
 
 bedside-client is released with bedside, with the same version number. Its
 API may change between minor versions until 1.0. Daemons of other versions
-work as long as they speak the same protocol (the `proto` info key).
+work as long as they speak the same protocol (the `proto` info key): within
+a protocol version daemons only add info keys, series, requests and
+fields, which a client ignores until it knows them; a client should refuse
+a daemon whose `proto` differs from `proto::VERSION`
+([docs/PROTOCOL.md, "Compatibility"](https://github.com/theontho/bedside/blob/main/docs/PROTOCOL.md#compatibility)).
+A subscriber that sees the directory grow (a new GPU or filesystem) asks
+for the info again (`Subscription::info()`) to learn its names.
 
 ## License
 

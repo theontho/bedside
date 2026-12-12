@@ -15,7 +15,7 @@
 //! # Example
 //!
 //! ```no_run
-//! use bedside_client::{Addr, Client, auth::TokenSpec};
+//! use bedside_client::{Addr, Client, auth::TokenSpec, series};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! // "nas" or "100.64.0.2:7777" over TCP; "/run/user/1000/bedside.sock"
@@ -24,29 +24,50 @@
 //! let token: TokenSpec = "file:~/.config/bedside/nas.key".parse()?;
 //! let mut c = Client::connect_with_token(&addr, Some(&token))?;
 //! let info = c.info()?;
-//! println!("{} runs bedside {}", info.host().unwrap_or("?"), info.get("version").unwrap_or("?"));
+//! println!("{} runs bedside {} on {:?} CPUs", info.host().unwrap_or("?"), info.get("version").unwrap_or("?"), info.cores().map(|c| c.logical));
 //!
 //! // the last hour of CPU use, in 5-minute buckets
-//! let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
-//! let h = c.history(now - 3600, now, 300, &["cpu"])?;
-//! for i in 0..h.nb as usize {
-//!     println!("{}: {:?} %", h.start + i as i64 * h.step as i64, h.find("cpu").and_then(|s| s.avg(i)));
+//! use std::time::{Duration, SystemTime};
+//! let now = SystemTime::now();
+//! let h = c.history_range(now - Duration::from_secs(3600)..now, Duration::from_secs(300), &[series::CPU])?;
+//! for (t, b) in h.buckets(series::CPU) {
+//!     println!("{t:?}: {:?} % (peak {:?})", b.map(|b| b.avg), b.map(|b| b.max));
 //! }
 //!
 //! // live samples, one each sampling interval
 //! let mut live = c.subscribe()?;
 //! for _ in 0..3 {
 //!     let s = live.next()?;
-//!     println!("{}: cpu {:?} %, memory used {:?} MiB", s.time(), s.get("cpu"), s.get("mem.used"));
+//!     println!("{}: cpu {:?} %, memory used {:?} MiB", s.time(), s.cpu(), s.memory().map(|m| m.used));
+//!     for (gpu, r) in s.gpus(&info) {
+//!         println!("  {} {:?} %, {:?} of {:?} MiB", gpu.name, r.usage, r.mem_used, r.mem_total);
+//!     }
 //! }
 //! # Ok(())
 //! # }
 //! ```
 //!
-//! Series names, units and scales are listed in
-//! [docs/PROTOCOL.md](https://github.com/theontho/bedside/blob/main/docs/PROTOCOL.md#series);
-//! [`Sample::get`] and [`RSeries::avg`] return real values (the stored
-//! integer divided by the series' scale).
+//! # Series and typed readings
+//!
+//! A sample or a history answer holds series by name ([`series`] has the
+//! names, and [`series::unit()`] their units; docs/PROTOCOL.md
+//! [lists them](https://github.com/theontho/bedside/blob/main/docs/PROTOCOL.md#series)).
+//! [`Sample::get`], [`RSeries::avg`] and [`RSeries::bucket`] return real
+//! values (the stored integer divided by the series' scale). The typed
+//! readings ([`view`]) read the common ones the same way on every
+//! platform: [`Sample::cpu`], [`Sample::memory`], [`Sample::load`],
+//! [`Sample::gpus`] (usage, memory, power and temperature, whatever the
+//! vendor, with the series names from [`Info::gpus`]) and [`Sample::fs`]
+//! (used, size and available space; [`Info::home_filesystem`] says which
+//! filesystem holds the home directory). [`Info`] reads the host's
+//! description the same way: [`Info::cores`], [`Info::boot`],
+//! [`Info::os`], [`Info::filesystems`], [`Info::interval_duration`].
+//!
+//! Times are Unix seconds in the protocol; [`Sample::system_time`],
+//! [`RFrame::bucket_time`], [`RFrame::buckets`] and
+//! [`Client::history_range`] take and give [`std::time::SystemTime`].
+//! A history answer's buckets start at the range's start: widen the range
+//! with [`proto::align`] for buckets on whole multiples of the step.
 //!
 //! # Live samples on your own schedule
 //!
@@ -112,6 +133,29 @@
 //! (as `anyhow`'s `{:#}` does) to show the whole reason, such as
 //! `auth failed: cannot use the token: /home/me/nas.key: no such file`.
 //!
+//! [`ConnError::failure`] sorts an error into what a user acts on
+//! ([`Failure`]): bedside not installed on the host (a command's exit
+//! status 127), no daemon running (a missing or refusing socket, or
+//! `bedside connect --stdio`'s status 69), the transport (ssh's 255, the
+//! network), a timeout, credentials, or the protocol.
+//! [`ConnError::is_closed`] tells a peer that hung up, whether the system
+//! reported it as the end of the stream ([`ConnError::Closed`]) or as a
+//! reset connection.
+//!
+//! # Finding the daemon
+//!
+//! [`Addr::default_local`] is where this user's daemon listens, found as
+//! bedside's own commands find it (its config file, `XDG_RUNTIME_DIR`, the
+//! data directory; the named pipe on Windows). Over SSH,
+//! [`transport::ssh_command`] runs `bedside connect --stdio` with the
+//! directories bedside is installed in on the `PATH`, which a
+//! non-interactive shell does not have.
+//!
+//! # Tests
+//!
+//! The `testing` feature adds `testing::FakeDaemon`: a client connected
+//! to a fake daemon that a test drives frame by frame.
+//!
 //! # Layers
 //!
 //! [`Client`] covers the common requests on a blocking connection. Under
@@ -126,24 +170,34 @@
 //! This crate is released with each bedside version, with the same version
 //! number; its API may change between minor versions until 1.0. Daemons
 //! of other versions speak the same protocol as long as their `proto`
-//! info key ([`Info::proto`]) is the same.
+//! info key ([`Info::proto`]) is the same: within a protocol version a
+//! daemon only adds (info keys, series, requests, fields), so check
+//! [`Info::proto`] against [`proto::VERSION`] and refuse a daemon that
+//! differs (see "Compatibility" in bedside-proto and docs/PROTOCOL.md).
 #![warn(missing_docs)]
 
 pub mod addr;
 pub mod auth;
 pub mod conn;
 pub mod error;
+mod requests;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod transport;
+pub mod view;
 #[cfg(windows)]
 mod win;
 
 pub use addr::Addr;
 pub use bedside_proto as proto;
-pub use bedside_proto::info::Info;
+pub use bedside_proto::info::{Filesystem, Gpu, GpuVendor, Info};
 pub use bedside_proto::listening::{Listener, Listening, Proto};
-pub use bedside_proto::{Directory, RFrame, RSeries};
+pub use bedside_proto::series;
+pub use bedside_proto::{BucketStats, Directory, RFrame, RSeries};
 pub use conn::{CancelHandle, Conn, Fill};
-pub use error::{AuthError, ConnError, ServerError};
+pub use error::{AuthError, ConnError, Failure, ServerError};
+pub use requests::AgentsRequest;
+pub use view::{FsReading, GpuReading, Load, Memory};
 
 use bedside_proto::{req, resp};
 use std::collections::{HashMap, VecDeque};
@@ -296,6 +350,8 @@ pub struct Client {
     conn: Conn,
     timeout: Option<Duration>,
     pend: Pending,
+    /// the sampling interval of the last info read
+    interval: Option<Duration>,
 }
 
 impl Client {
@@ -314,7 +370,7 @@ impl Client {
 
     /// Connect to `addr` and, over TCP, authenticate with `key`.
     pub fn connect_with_key(addr: &Addr, key: auth::Key) -> Result<Client, ConnError> {
-        let conn = auth::handshake_with_key(Conn::open(addr)?, Some(key), Some(DEFAULT_TIMEOUT))?;
+        let conn = auth::handshake_with_key(Conn::open_timeout(addr, Some(DEFAULT_TIMEOUT))?, Some(key), Some(DEFAULT_TIMEOUT))?;
         Ok(Client::from_conn(conn))
     }
 
@@ -361,13 +417,13 @@ impl Client {
     /// # }
     /// ```
     pub fn over_command(cmd: std::process::Command) -> Result<Client, ConnError> {
-        let s = transport::ChildStream::spawn(cmd)?;
+        let s = transport::ChildStream::spawn(cmd).map_err(error::spawn_failed)?;
         Ok(Client::from_conn(Conn::new(transport::Stream::Child(s))))
     }
 
     /// A client on a connection that is ready (authenticated if needed).
     pub fn from_conn(conn: Conn) -> Client {
-        Client { conn, timeout: Some(DEFAULT_TIMEOUT), pend: Pending::default() }
+        Client { conn, timeout: Some(DEFAULT_TIMEOUT), pend: Pending::default(), interval: None }
     }
 
     /// How long to wait for each answer (default [`DEFAULT_TIMEOUT`]; None:
@@ -389,10 +445,13 @@ impl Client {
     }
 
     /// The daemon's info: host, version, protocol, and what it serves.
+    /// Its sampling interval is kept for [`Client::subscribe`].
     pub fn info(&mut self) -> Result<Info, ConnError> {
         let mut b = Vec::with_capacity(5);
         proto::simple(&mut b, req::INFO);
-        Ok(Info::parse(&self.request(&b, resp::INFO)?))
+        let info = Info::parse(&self.request(&b, resp::INFO)?);
+        self.interval = info.interval_duration().or(self.interval);
+        Ok(info)
     }
 
     /// History of `names` over `[start, end)` (Unix seconds) in buckets of
@@ -455,7 +514,7 @@ impl Client {
 
     /// Send a request frame (built with [`proto`]) and wait for the answer
     /// of type `want`: its payload. For the requests this type has no
-    /// method for (processes, sensors, jobs, agents).
+    /// method for (processes, sensors, jobs; agents have [`Client::agents`]).
     ///
     /// The answer is the next frame the daemon sends (answers come in
     /// request order): one of another type than `want` is
@@ -482,13 +541,25 @@ impl Client {
     /// interval (normally a second) until the connection closes. The
     /// answers still to come of requests that timed out are skipped; the
     /// subscription skips any that come later.
+    ///
+    /// The subscription's timeout starts as the client's; after
+    /// [`Client::info`] it is at least two sampling intervals and a second
+    /// ([`Subscription::sample_wait`]), so that [`Subscription::next`]
+    /// waits long enough for a daemon that samples less often than the
+    /// timeout. (With the usual interval of a second, that changes
+    /// nothing.)
     pub fn subscribe(mut self) -> Result<Subscription, ConnError> {
         let mut b = Vec::with_capacity(5);
         proto::simple(&mut b, req::SUBSCRIBE);
         self.conn.send_req(&b)?;
         // late answers of requests that timed out are skipped on the way
         let (_, p) = self.pend.await_answer(&mut self.conn, &[], self.timeout, true)?;
-        let mut s = Subscription { conn: self.conn, timeout: self.timeout, series: Arc::default(), values: Vec::new(), time: 0, buf: p, pend: self.pend };
+        let timeout = match (self.timeout, self.interval) {
+            (Some(t), Some(i)) => Some(t.max(two_intervals(i))),
+            (t, _) => t,
+        };
+        let mut s =
+            Subscription { conn: self.conn, timeout, series: Arc::default(), values: Vec::new(), time: 0, buf: p, pend: self.pend, interval: self.interval };
         s.set_directory()?;
         Ok(s)
     }
@@ -503,6 +574,11 @@ impl Client {
     pub fn into_conn(self) -> Conn {
         self.conn
     }
+}
+
+/// How long a sample may take: two sampling intervals and a second.
+fn two_intervals(i: Duration) -> Duration {
+    i.saturating_mul(2).saturating_add(Duration::from_secs(1))
 }
 
 /// A directory and its names' positions, shared by a subscription and the
@@ -540,6 +616,8 @@ pub struct Subscription {
     buf: Vec<u8>,
     /// samples held while a request waited, late answers to skip
     pend: Pending,
+    /// the sampling interval, from the last info read
+    interval: Option<Duration>,
 }
 
 impl Subscription {
@@ -628,11 +706,51 @@ impl Subscription {
     }
 
     /// The daemon's info, as [`Client::info`], on the subscribed
-    /// connection ([`Subscription::request`]).
+    /// connection ([`Subscription::request`]). Its sampling interval is
+    /// kept ([`Subscription::interval`]).
+    ///
+    /// The info describes the host as the daemon sees it now: when the
+    /// directory grows (a new [`Directory::generation`]: a GPU, disk,
+    /// filesystem or interface appeared), ask for it again to learn the
+    /// newcomers' names (`gpu.*`, `fs.*`, ...). A daemon after 0.3.0
+    /// updates its info before it sends the new directory; an older one
+    /// within a minute.
     pub fn info(&mut self) -> Result<Info, ConnError> {
         let mut b = Vec::with_capacity(5);
         proto::simple(&mut b, req::INFO);
-        Ok(Info::parse(&self.request(&b, resp::INFO)?))
+        let info = Info::parse(&self.request(&b, resp::INFO)?);
+        self.interval = info.interval_duration().or(self.interval);
+        Ok(info)
+    }
+
+    /// The daemon's sampling interval, as its info said
+    /// ([`Client::info`] before subscribing, or [`Subscription::info`]),
+    /// or as set with [`Subscription::set_interval`].
+    pub fn interval(&self) -> Option<Duration> {
+        self.interval
+    }
+
+    /// Say what the daemon's sampling interval is, for
+    /// [`Subscription::sample_wait`] (the timeout stays as it is).
+    pub fn set_interval(&mut self, interval: Option<Duration>) {
+        self.interval = interval;
+    }
+
+    /// How long to wait for a sample before a host counts as silent: two
+    /// sampling intervals and a second, when the interval is known
+    /// ([`Subscription::interval`]); else the subscription's timeout. For
+    /// [`Subscription::latest_or_wait`]:
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), bedside_client::ConnError> {
+    /// # let mut live = bedside_client::Client::open("/run/user/1000/bedside.sock", None)?.subscribe()?;
+    /// let wait = live.sample_wait();
+    /// let s = live.latest_or_wait(wait)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn sample_wait(&self) -> Option<Duration> {
+        self.interval.map(two_intervals).or(self.timeout)
     }
 
     /// History, as [`Client::history`], on the subscribed connection
@@ -1421,12 +1539,15 @@ mod tests {
         let t = std::thread::spawn(move || {
             let mut out = Vec::new();
             text_answer(&mut out, resp::INFO, &[b'x'; 400]);
+            // 2 s in all, a piece every 50 ms: twice the timeout, with
+            // room for a loaded runner's late wake-ups (20 ms pieces against
+            // 150 ms failed on macOS CI)
             for c in out.chunks(10) {
                 d2.write_all(c).unwrap();
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(50));
             }
         });
-        assert_eq!(s.info_timeout_for_test(Duration::from_millis(150)).unwrap().len(), 400);
+        assert_eq!(s.info_timeout_for_test(Duration::from_millis(1000)).unwrap().len(), 400);
         t.join().unwrap();
         // a subscribe frame with a second request in it is refused
         let (a, b) = LocalStream::pair().unwrap();

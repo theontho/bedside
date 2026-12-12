@@ -66,9 +66,21 @@ pub fn open(addr: &str) -> io::Result<Conn> {
 /// transport it already has (`ssh HOST bedside connect --stdio`) with no TCP
 /// port or token; the transport authenticates and encrypts. Returns when the
 /// daemon closes the connection; the end of stdin half-closes it.
+///
+/// With no daemon there (no socket or pipe, or nothing listening on it), it
+/// says so on stderr and exits with [`NO_DAEMON_EXIT`] (69), which clients
+/// tell from other failures (1); it sends nothing, so a client sees the
+/// end of the stream as before.
 pub fn stdio_bridge(socket: &str) -> io::Result<()> {
     let path = socket.strip_prefix("unix:").unwrap_or(socket);
-    let daemon = LocalStream::connect(path).map_err(|e| io::Error::new(e.kind(), format!("cannot connect to the daemon at {path}: {e}")))?;
+    let daemon = match LocalStream::connect(path) {
+        Ok(d) => d,
+        Err(e) if no_daemon(&e) => {
+            crate::elog!("no daemon at {path}: {e}");
+            std::process::exit(NO_DAEMON_EXIT);
+        }
+        Err(e) => return Err(io::Error::new(e.kind(), format!("cannot connect to the daemon at {path}: {e}"))),
+    };
     let daemon = Stream::Local(daemon);
     let mut up = daemon.try_clone()?;
     std::thread::spawn(move || {
@@ -100,6 +112,12 @@ pub fn stdio_bridge(socket: &str) -> io::Result<()> {
         stdout.write_all(&buf[..n])?;
         stdout.flush()?;
     }
+}
+
+/// Whether connecting to the local socket failed because no daemon runs:
+/// the socket or pipe is not there, or nothing listens on it.
+fn no_daemon(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused)
 }
 
 #[cfg(test)]

@@ -66,6 +66,12 @@ impl Conn {
         connect(addr).map(Conn::new)
     }
 
+    /// [`Conn::open`] with `timeout` bounding the lookup of a TCP host's
+    /// name and each connect ([`crate::transport::connect_timeout`]).
+    pub fn open_timeout(addr: &Addr, timeout: Option<Duration>) -> io::Result<Conn> {
+        crate::transport::connect_timeout(addr, timeout).map(Conn::new)
+    }
+
     /// The stream under it.
     pub fn stream(&self) -> &Stream {
         &self.stream

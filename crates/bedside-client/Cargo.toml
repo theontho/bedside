@@ -18,6 +18,9 @@ default = ["remote"]
 # TCP connections to other hosts ("host[:port]") and the token handshake
 # (HMAC-SHA256). Without it, only the local socket or pipe.
 remote = ["dep:hmac", "dep:sha2"]
+# testing::FakeDaemon: a fake daemon on a socket pair, for the tests of
+# programs that use this crate
+testing = []
 
 [dependencies]
 bedside-proto.workspace = true
@@ -27,6 +30,10 @@ sha2 = { workspace = true, optional = true }
 # poll(2) and geteuid(2)
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+# docs.rs shows testing::FakeDaemon too
+[package.metadata.docs.rs]
+features = ["testing"]
 
 [[example]]
 name = "remote_viewer"

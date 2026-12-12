@@ -146,6 +146,11 @@ pub struct Daemon<'a> {
     host: String,
     _lock: File,
     last_info_ns: u64,
+    /// the registry generation the info was built at: a new series (a GPU,
+    /// filesystem, disk or interface) rebuilds it before the new
+    /// directory goes out, so a client that sees the directory grow and
+    /// asks for the info again finds the newcomers there
+    info_gen: u32,
     pub ticks: u64,
     pub sample_ns_total: u64,
     /// TCP listen addresses that failed to bind (e.g. at boot before the
@@ -214,6 +219,7 @@ impl<'a> Daemon<'a> {
             host: sys::hostname(),
             _lock: lock,
             last_info_ns: 0,
+            info_gen: 0,
             ticks: 0,
             sample_ns_total: 0,
             pending_listen: Vec::new(),
@@ -243,6 +249,7 @@ impl<'a> Daemon<'a> {
     }
 
     fn build_info(&mut self) {
+        self.info_gen = self.reg.generation;
         let c = self.cfg;
         let mut s = format!("host={}\nversion={VERSION}\nproto={}\ninterval={}\nsource=daemon\nimpl=bedside\n", self.host, proto::VERSION, c.interval);
         self.col.info(&mut s);
@@ -480,7 +487,7 @@ impl<'a> Daemon<'a> {
             self.last_listen_try_ns = sys::mono_ns();
             self.retry_listeners();
         }
-        if sys::mono_ns() - self.last_info_ns > 60_000_000_000 {
+        if sys::mono_ns() - self.last_info_ns > 60_000_000_000 || self.info_gen != self.reg.generation {
             self.build_info();
             self.last_info_ns = sys::mono_ns();
         }
@@ -771,6 +778,26 @@ mod tests {
         std::fs::write(&file, "[budget]\nraw = lots\n").unwrap();
         assert!(d.reload().is_err());
         assert_eq!(d.db.budgets.cat[0], Some(1 << 20));
+    }
+
+    /// A new series (a filesystem, a GPU) rebuilds the info in the tick
+    /// that sends the grown directory, not a minute later.
+    #[test]
+    fn a_new_series_rebuilds_the_info() {
+        let (_root, cfg) = test_cfg("dinfogen");
+        let mut d = test_daemon(&cfg);
+        let now = sys::now();
+        d.tick(now).unwrap();
+        assert_eq!(d.info_gen, d.reg.generation);
+        d.info.clear();
+        let g = d.reg.generation;
+        d.tick(now + 1).unwrap();
+        // (a collector may register a series on its second sample)
+        assert!(d.info.is_empty() || d.reg.generation != g, "no rebuild while nothing changed");
+        d.reg.add("x.new", 1);
+        d.tick(now + 2).unwrap();
+        assert_eq!(d.info_gen, d.reg.generation);
+        assert!(String::from_utf8_lossy(&d.info).contains("\nproto=3\n"));
     }
 
     pub(super) fn pair_stream() -> (LocalStream, proto::Stream) {
