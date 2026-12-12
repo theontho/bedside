@@ -361,10 +361,26 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    /// Write an executable fake helper. Another test thread that forks while
+    /// the file is open for writing leaves the child holding that descriptor
+    /// until it execs, and exec of the script then fails with ETXTBSY: the
+    /// spawn under test would silently find no helper. Wait until a probe
+    /// run (which the script answers before doing anything else) succeeds.
     fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let p = dir.join(name);
+        let body = body.replacen('\n', "\n[ \"$1\" = probe ] && exit 0\n", 1);
         std::fs::write(&p, body).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match std::process::Command::new(&p).arg("probe").status() {
+                Ok(st) if st.success() => break,
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && std::time::Instant::now() < until => {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                other => panic!("fake helper {} does not run: {other:?}", p.display()),
+            }
+        }
         p
     }
 
