@@ -1770,8 +1770,10 @@ fn ports_table(l: &proto::listening::Listening) -> String {
         .iter()
         .map(|r| {
             let n = |v: Option<u32>| v.map_or("-".to_string(), |v| v.to_string());
-            let name = if r.name.is_empty() { "-".to_string() } else { r.name.clone() };
-            [r.proto.name().to_string(), r.addr.to_string(), r.port.to_string(), n(r.pid), name, r.args.clone().unwrap_or_default()]
+            // from another host's daemon too: no terminal escapes
+            let name = if r.name.is_empty() { "-".to_string() } else { crate::procs::no_controls(r.name.clone(), '?') };
+            let args = crate::procs::no_controls(r.args.clone().unwrap_or_default(), ' ');
+            [r.proto.name().to_string(), r.addr.to_string(), r.port.to_string(), n(r.pid), name, args]
         })
         .collect();
     let head = ["PROTO", "ADDRESS", "PORT", "PID", "PROCESS", "COMMAND"];
@@ -1804,12 +1806,14 @@ fn ports_table(l: &proto::listening::Listening) -> String {
         let _ = writeln!(o, "({} more not shown)", l.more);
     }
     if !l.complete {
+        // the host's OS, from where its list came, not this build's
+        let mac = matches!(l.source.as_str(), "libproc" | "helper");
         let _ = writeln!(
             o,
             "({} processes of other users could not be read: their sockets {}; run the daemon as root{} to see them)",
             l.unreadable,
-            if cfg!(target_os = "macos") { "are missing" } else { "show no process" },
-            if cfg!(target_os = "macos") { " or install the macOS helper" } else { "" }
+            if mac { "are missing" } else { "show no process" },
+            if l.source == "libproc" { " or install the macOS helper" } else { "" }
         );
     }
     o
@@ -1844,6 +1848,31 @@ fn ports_json(l: &proto::listening::Listening) -> String {
     }
     o.push_str("]}\n");
     o
+}
+
+#[cfg(test)]
+mod ports_tests {
+    use super::*;
+
+    /// Names and command lines lose their control characters; the note
+    /// follows the host's OS (its source), not this build's.
+    #[test]
+    fn ports_table_is_safe_and_names_the_hosts_limits() {
+        let mut l = proto::listening::Listening::default();
+        let mut r = proto::listening::Listener::new(proto::listening::Proto::Tcp, "::1".parse().unwrap(), 80);
+        r.name = "ev\u{1b}[2Jil".into();
+        r.args = Some("x\u{9b}31m y".into());
+        l.listeners.push(r);
+        l.complete = false;
+        l.unreadable = 3;
+        l.source = "procfs".into();
+        let t = ports_table(&l);
+        assert!(!t.contains('\u{1b}') && !t.contains('\u{9b}'), "{t:?}");
+        assert!(t.contains("show no process") && !t.contains("helper"), "{t}");
+        l.source = "libproc".into();
+        let t = ports_table(&l);
+        assert!(t.contains("are missing") && t.contains("macOS helper"), "{t}");
+    }
 }
 
 #[cfg(test)]

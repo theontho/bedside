@@ -103,6 +103,13 @@ impl Collector {
         let mut l = self.collect_os(args)?;
         // a UDP socket not bound yet: nothing listens
         l.listeners.retain(|r| r.port != 0);
+        // names and command lines may hold any byte: no terminal escapes
+        for r in &mut l.listeners {
+            r.name = crate::procs::no_controls(std::mem::take(&mut r.name), '?');
+            if let Some(a) = r.args.take() {
+                r.args = Some(crate::procs::no_controls(a, ' '));
+            }
+        }
         l.time = crate::sys::now();
         bedside_proto::listening::sort(&mut l.listeners);
         let max = bedside_proto::listening::MAX_ROWS;
@@ -457,7 +464,12 @@ impl Collector {
         // pid → (uid, ppid, name, args)
         type Meta = (Option<u32>, Option<u32>, String, Option<String>);
         let mut meta: std::collections::HashMap<i32, Meta> = std::collections::HashMap::new();
-        let from_helper = if source == "helper" { self.helper.meta(&pids, args) } else { None };
+        // the helper takes at most MAX_META_PIDS a query
+        let from_helper = if source == "helper" {
+            pids.chunks(crate::macos_helper::MAX_META_PIDS).map(|c| self.helper.meta(c, args)).collect::<Option<Vec<_>>>().map(|v| v.concat())
+        } else {
+            None
+        };
         match from_helper {
             Some(rows) => {
                 for r in rows {

@@ -136,6 +136,12 @@ impl Conn {
         self.inbuf.len() - self.start
     }
 
+    /// The type of the frame still arriving at the head of the buffer, once
+    /// its type byte is in.
+    pub(crate) fn partial_type(&self) -> Option<u8> {
+        self.inbuf.get(self.start + 4).copied()
+    }
+
     /// The next complete buffered frame (type, payload slice), if any, without allocating.
     pub fn poll_frame_ref(&mut self) -> Result<Option<(u8, &[u8])>, ConnError> {
         let Some(total) = frame_size(&self.inbuf[self.start..], MAX_FRAME as usize)? else { return Ok(None) };

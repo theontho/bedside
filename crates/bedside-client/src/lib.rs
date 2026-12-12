@@ -230,8 +230,11 @@ impl Pending {
     fn await_answer(&mut self, conn: &mut Conn, want: &[u8], timeout: Option<Duration>, directory: bool) -> Result<(u8, Vec<u8>), ConnError> {
         let deadline = |t: Option<Duration>| t.and_then(|t| Instant::now().checked_add(t));
         let mut until = deadline(timeout);
+        // bytes of the answer seen so far, to renew the deadline on progress
+        let mut seen = 0;
         loop {
             while let Some((ty, p)) = conn.poll_frame()? {
+                seen = 0;
                 match ty {
                     resp::DIRECTORY if directory => return Ok((ty, p)),
                     resp::LIVE | resp::DIRECTORY => self.hold(ty, p),
@@ -241,8 +244,11 @@ impl Pending {
                     _ => return Err(ConnError::corrupt("answer of another type")),
                 }
             }
-            // part of a frame is in: the answer (or a sample) is arriving
-            if conn.buffered() > 0 {
+            // this request's answer is arriving: more of it renews the
+            // deadline (a sample or an abandoned answer arriving does not)
+            let answer = |t: u8| if directory { t == resp::DIRECTORY } else { t != resp::LIVE && t != resp::DIRECTORY && self.stale == 0 };
+            if conn.partial_type().is_some_and(answer) && conn.buffered() > seen {
+                seen = conn.buffered();
                 until = deadline(timeout);
             }
             let wait = match until {
@@ -452,7 +458,8 @@ impl Client {
     /// [`Client::request`] waiting `timeout` for this answer (None: no
     /// limit) instead of the client's timeout, which stays as it is.
     pub fn request_with_timeout(&mut self, frame: &[u8], want: u8, timeout: Option<Duration>) -> Result<Vec<u8>, ConnError> {
-        if frame.get(4) == Some(&req::SUBSCRIBE) && want == resp::DIRECTORY {
+        let one = frame.first_chunk::<4>().is_some_and(|h| u32::from_le_bytes(*h) as usize + 4 == frame.len());
+        if one && frame.get(4) == Some(&req::SUBSCRIBE) && want == resp::DIRECTORY {
             self.conn.send_req(frame)?;
             return self.pend.await_answer(&mut self.conn, &[], timeout, true).map(|(_, p)| p);
         }
@@ -1368,6 +1375,63 @@ mod tests {
         directory(&mut out, &[("cpu", 10)]);
         d.write_all(&out).unwrap();
         assert!(c.subscribe().is_ok());
+    }
+
+    /// Samples arriving in pieces do not keep a request from timing out;
+    /// an answer arriving in pieces does.
+    #[test]
+    fn only_the_answer_renews_the_deadline() {
+        let (mut s, d) = subscribed();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (stop2, mut d2) = (stop.clone(), d.try_clone().unwrap());
+        let t = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            for t in 1..1000 {
+                live(&mut out, t, &[1]);
+            }
+            // a byte every few ms: a sample is always half in
+            for b in out {
+                if stop2.load(std::sync::atomic::Ordering::Relaxed) || d2.write_all(&[b]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let t0 = std::time::Instant::now();
+        let r = s.info_timeout_for_test(Duration::from_millis(200));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        t.join().unwrap();
+        assert!(matches!(r, Err(ConnError::Timeout)), "{r:?}");
+        assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+        // a big answer trickling in past the timeout is not cut off
+        let (mut s, d) = subscribed();
+        let mut d2 = d.try_clone().unwrap();
+        let t = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            text_answer(&mut out, resp::INFO, &[b'x'; 400]);
+            for c in out.chunks(10) {
+                d2.write_all(c).unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        assert_eq!(s.info_timeout_for_test(Duration::from_millis(150)).unwrap().len(), 400);
+        t.join().unwrap();
+        // a subscribe frame with a second request in it is refused
+        let (a, b) = LocalStream::pair().unwrap();
+        let _keep = a;
+        let mut c = Client::from_conn(Conn::new(Stream::Local(b)));
+        let mut f = Vec::new();
+        proto::simple(&mut f, req::SUBSCRIBE);
+        proto::simple(&mut f, req::INFO);
+        assert!(matches!(c.request(&f, resp::DIRECTORY), Err(ConnError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput));
+    }
+
+    impl Subscription {
+        fn info_timeout_for_test(&mut self, t: Duration) -> Result<Vec<u8>, ConnError> {
+            let mut b = Vec::new();
+            proto::simple(&mut b, req::INFO);
+            self.request_with_timeout(&b, resp::INFO, Some(t))
+        }
     }
 
     /// Per-call timeouts on a subscription.
