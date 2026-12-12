@@ -938,7 +938,9 @@ fn model_list(v: Option<&Value>) -> Vec<(String, f64)> {
 
 pub fn ctx_from_json(text: &str) -> Option<Ctx> {
     let v = json::parse(text).ok()?;
-    let st = |k: &str| v.str_of(k).to_string();
+    // the caps reading a log keeps (`set_if`, the last 8 ids): the state
+    // file may be damaged or come from elsewhere
+    let st = |k: &str| crate::sys::str_prefix(v.str_of(k), 1024).to_string();
     let n = |k: &str| v.num_of(k).unwrap_or(0.0) as i64;
     let arr5 = |k: &str| {
         let mut a = [0u64; 5];
@@ -957,7 +959,17 @@ pub fn ctx_from_json(text: &str) -> Option<Ctx> {
         model: st("model"),
         title: st("title"),
         sub: matches!(v.get("sub"), Some(Value::Bool(true))),
-        last_ids: v.get("ids").and_then(Value::as_arr).unwrap_or(&[]).iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
+        last_ids: {
+            let ids: Vec<String> = v
+                .get("ids")
+                .and_then(Value::as_arr)
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|x| x.as_str())
+                .map(|x| crate::sys::str_prefix(x, 1024).to_string())
+                .collect();
+            ids[ids.len().saturating_sub(8)..].to_vec()
+        },
         tot: arr5("tot"),
         seq: n("seq"),
         sum: Usage { inp: s[0], out: s[1], cache_r: s[2], cache_w: s[3], reason: s[4], cost: cost_of(v.num_of("cost")) },
