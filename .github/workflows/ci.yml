@@ -124,6 +124,7 @@ jobs:
             agents jobs tui net storage alerts
             tui,net                  # a pure remote viewer
             agents,jobs,tui,net      # the default set without storage
+            storage,net,alerts       # bedside-lite (release.yml)
           )
           for f in "${sets[@]}"; do
             echo "::group::--no-default-features --features '$f'"

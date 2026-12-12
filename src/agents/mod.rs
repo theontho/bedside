@@ -1473,6 +1473,30 @@ impl Tracker {
         out
     }
 
+    /// The sessions waiting for input (`agents.waiting` alert rules): a
+    /// running agent whose turn has ended, so its state is idle, not
+    /// working. It waits since its log's last write.
+    pub fn waiting(&mut self, now: i64) -> Vec<crate::links::AgentWaiting> {
+        self.refresh_procs();
+        self.waiting_of_procs(now)
+    }
+
+    /// `waiting` with the process list as it is.
+    fn waiting_of_procs(&mut self, now: i64) -> Vec<crate::links::AgentWaiting> {
+        self.live(now, 0)
+            .into_iter()
+            .filter(|l| l.state == "idle" && l.pid > 0 && l.main)
+            .map(|l| {
+                let place = match (base(&l.repo), l.worktree.as_str()) {
+                    ("", _) => base(&l.cwd).to_string(),
+                    (r, "") => r.to_string(),
+                    (r, w) => format!("{r}/{w}"),
+                };
+                crate::links::AgentWaiting { kind: l.kind.map_or("", Kind::name), session: l.session, since: l.last, place, title: l.title }
+            })
+            .collect()
+    }
+
     fn refresh_procs(&mut self) {
         let now = sys::mono_ns();
         if self.procs_at_ns != 0 && now - self.procs_at_ns < 1_000_000_000 {

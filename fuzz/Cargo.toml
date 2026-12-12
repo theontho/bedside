@@ -137,3 +137,10 @@ path = "fuzz_targets/config.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "alerts"
+path = "fuzz_targets/alerts.rs"
+test = false
+doc = false
+bench = false

@@ -108,6 +108,14 @@ impl Notifier {
         Notifier { command: command.to_string(), desktop, children: Vec::new() }
     }
 
+    /// New settings (`bedside reload`); the children still running stay
+    /// to be reaped.
+    pub fn reconfigure(&mut self, command: &str, desktop: bool) {
+        let children = std::mem::take(&mut self.children);
+        *self = Notifier::new(command, desktop);
+        self.children = children;
+    }
+
     pub fn sends(&self) -> bool {
         self.desktop != Desktop::None || !self.command.is_empty()
     }

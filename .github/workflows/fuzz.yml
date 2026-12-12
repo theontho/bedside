@@ -30,6 +30,7 @@ on:
       - "src/config.rs"
       - "src/daemon/**"
       - "src/agents/**"
+      - "src/alerts/**"
       - "fuzz/**"
       - ".github/workflows/fuzz.yml"
 
@@ -97,6 +98,7 @@ jobs:
           - opencode
           - json
           - config
+          - alerts
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly

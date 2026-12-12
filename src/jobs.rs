@@ -56,6 +56,8 @@ pub fn no_jobs_note(v: &crate::json::Value, jobs_info: Option<&str>) -> &'static
 pub const BLOCK_SLOTS: usize = 150;
 const GPU_EVERY: i64 = 10;
 const MAX_JOBS: usize = 64;
+/// ended jobs kept between two `take_ended` calls (one per tick)
+const MAX_ENDED: usize = 256;
 const IV: i64 = INTERVAL as i64;
 
 pub const SERIES_NAMES: [&str; 11] = ["cpu", "cpu.sys", "mem", "io.r", "io.w", "psi.cpu", "psi.mem", "psi.io", "vram", "sm", "w"];
@@ -386,6 +388,9 @@ pub struct Tracker {
     prof_ns: [u64; NPROF],
     /// a tick has run: jobs found from now on started under this tracker
     ticked: bool,
+    /// jobs that ended since the last `take_ended`; None until it is first
+    /// called (no `jobs.done` alert rule: nothing is kept)
+    ended: Option<Vec<crate::links::JobEnd>>,
     shut: bool,
     // macOS process trees
     table: ProcTable,
@@ -438,6 +443,7 @@ impl Tracker {
             agx: crate::jobgpu::AgxScan::new(),
             prof_ns: [0; NPROF],
             ticked: false,
+            ended: None,
             shut: false,
             table: ProcTable::default(),
             reader: RusageReader::new(),
@@ -935,6 +941,24 @@ impl Tracker {
         }
         b.pop();
         self.recent.push(now, b);
+        if let Some(e) = &mut self.ended
+            && e.len() < MAX_ENDED
+        {
+            e.push(crate::links::JobEnd {
+                lease: j.lease.id.clone(),
+                label: j.lease.label.clone(),
+                agent: j.lease.agent.clone(),
+                start: j.start,
+                end: now,
+                gpu: j.lease.gpu_lock || j.gpu_active_s > 0.0 || j.vram_peak > 0,
+            });
+        }
+    }
+
+    /// The jobs that ended since the last call (`jobs.done` alert rules).
+    /// The first call starts the keeping and returns none.
+    pub fn take_ended(&mut self) -> Vec<crate::links::JobEnd> {
+        self.ended.replace(Vec::new()).unwrap_or_default()
     }
 
     /// Persist live accumulators so a daemon restart keeps job energy and peaks.
@@ -2300,6 +2324,32 @@ mod tests {
         out.clear();
         t.write_json(&mut out, now + 1);
         assert!(out.contains(r#""done":[]"#), "{out}");
+    }
+
+    /// Ended jobs are kept for alert rules only once asked for, then
+    /// handed over once each.
+    #[test]
+    fn ended_jobs_for_alert_rules() {
+        let tmp = TmpDir::new("jobended");
+        let cfg = Config { data_dir: tmp.0.clone(), ..Default::default() };
+        let mut t = Tracker::new(&cfg).unwrap();
+        let now = sys::now();
+        let job = |id: &str, gpu_lock: bool| {
+            Job::new(Lease { id: id.into(), label: "train".into(), agent: "a1".into(), gpu_lock, ..Default::default() }, "u", now - 60)
+        };
+        let mut a = job("L1", false);
+        t.finish(&mut a, now);
+        assert!(t.take_ended().is_empty(), "not kept before the first call");
+        let (mut b, mut c) = (job("L2", true), job("L3", false));
+        c.vram_peak = 1 << 20;
+        let mut d = job("L4", false);
+        t.finish(&mut b, now);
+        t.finish(&mut c, now);
+        t.finish(&mut d, now);
+        let got = t.take_ended();
+        assert_eq!(got.iter().map(|e| (e.lease.as_str(), e.gpu)).collect::<Vec<_>>(), [("L2", true), ("L3", true), ("L4", false)]);
+        assert_eq!((got[0].label.as_str(), got[0].agent.as_str(), got[0].start, got[0].end), ("train", "a1", now - 60, now));
+        assert!(t.take_ended().is_empty());
     }
 
     /// Answer bytes per 'j' request with a synthetic busy day of 200 finished

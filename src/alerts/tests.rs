@@ -1,4 +1,5 @@
 use super::*;
+use crate::links::{AgentWaiting, JobEnd};
 use std::path::Path;
 
 fn cfg_with(dir: &Path, rules: &[(&str, &str)], extra: &str) -> Config {
@@ -37,7 +38,7 @@ impl Feed {
 
 fn run(e: &mut Engine, f: &mut Feed, t: i64, vals: &[(&str, f64)]) {
     f.at(t, vals);
-    e.tick(t, &f.reg, &f.s, None);
+    e.tick(t, &f.reg, &f.s, AlertFeeds::default());
 }
 
 fn active(e: &Engine) -> Vec<(String, String)> {
@@ -252,9 +253,9 @@ fn messages_and_text() {
     assert_eq!((fmt_num(97.5), fmt_num(1234.56), fmt_num(3.0), fmt_num(0.126)), ("97.5".into(), "1235".into(), "3".into(), "0.13".into()));
     assert_eq!((fmt_dur(5), fmt_dur(300), fmt_dur(90), fmt_dur(7200), fmt_dur(5400)), ("5s".into(), "5m".into(), "90s".into(), "2h".into(), "1h30m".into()));
     let r = rule::parse("nas", "host.nas.up < 1 for 2m").unwrap();
-    assert_eq!(fire_msg(&r, "host.nas.up", 0.0), "nas is not answering for 2m");
+    assert_eq!(fire_msg(&r, "host.nas.up", 0.0, None), "nas is not answering for 2m");
     let r = rule::parse("spend", "agents.cost.today > 20").unwrap();
-    assert_eq!(fire_msg(&r, "agents.cost.today", 23.4), "agents.cost.today $23.4 > $20");
+    assert_eq!(fire_msg(&r, "agents.cost.today", 23.4, None), "agents.cost.today $23.4 > $20");
     let a = Alert { state: State::Active, rule: "busy".into(), subject: "cpu".into(), since: 100, msg: "cpu 95 > 90".into(), ..Alert::default() };
     let s = to_text(std::slice::from_ref(&a), "box", 400);
     assert!(s.starts_with("box: 1 active, 0 cleared\nACTIVE   busy  ") && s.contains("(5m ago)  cpu 95 > 90"), "{s}");
@@ -281,4 +282,147 @@ fn long_intervals_are_not_gaps() {
     run(&mut e, &mut f, t0, &[("cpu", 95.0)]);
     run(&mut e, &mut f, t0 + 3600, &[("cpu", 95.0)]);
     assert!(active(&e).is_empty());
+}
+
+/// `bedside reload`: unchanged rules go on as they were (timers too), a
+/// changed rule keeps its active alert, a removed rule's alert is cleared
+/// without a notification, a new rule starts; the settings are new.
+#[test]
+fn reload_keeps_what_still_applies() {
+    let dir = crate::store::TmpDir::new("alerts-reload");
+    let out = dir.0.join("hook.out");
+    let extra = format!("command = \"cat >> '{}'\"", out.display());
+    let rules = [("busy", "cpu > 90"), ("hot", "t.cpu > 80"), ("gone", "load1 > 1"), ("slow", "cpu > 50 for 10s")];
+    let mut e = Engine::new(&cfg_with(&dir.0, &rules, &extra)).unwrap();
+    let mut f = Feed::new(&[("cpu", 10), ("t.cpu", 1), ("load1", 100)]);
+    let t0 = 1_800_000_000;
+    let vals = [("cpu", 95.0), ("t.cpu", 85.0), ("load1", 3.0)];
+    for i in 0..5 {
+        run(&mut e, &mut f, t0 + i, &vals);
+    }
+    let mut a = active(&e);
+    a.sort();
+    assert_eq!(a.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(), ["busy", "gone", "hot"]);
+    assert_eq!(e.sent.len(), 3);
+    let rules = [("busy", "cpu > 90"), ("hot", "t.cpu > 70"), ("slow", "cpu > 50 for 10s"), ("new", "cpu > 99")];
+    let msg = e.reload(&cfg_with(&dir.0, &rules, &format!("{extra}\nmin_gap = \"1h\"\nhistory = 5")));
+    assert!(msg.starts_with("alerts: 4 rule(s) (2 unchanged, 1 changed, 1 added, 1 removed)"), "{msg}");
+    assert_eq!((e.opts.min_gap, e.opts.history), (3600, 5));
+    let h = &e.history[0];
+    assert_eq!((h.rule.as_str(), h.state, h.notified), ("gone", State::Cleared, true));
+    assert!(h.msg.ends_with("(its rule was removed)"), "{}", h.msg);
+    // the next samples: the changed rule's alert continues (same since,
+    // not notified again), the unchanged one's `for` timer kept running
+    for i in 5..10 {
+        run(&mut e, &mut f, t0 + i, &vals);
+    }
+    let since = |e: &Engine, r: &str| e.active().into_iter().find(|a| a.rule == r).map(|a| a.since);
+    assert_eq!((since(&e, "busy"), since(&e, "hot"), since(&e, "slow"), since(&e, "new")), (Some(t0), Some(t0), None, None));
+    run(&mut e, &mut f, t0 + 10, &vals);
+    assert_eq!(since(&e, "slow"), Some(t0 + 10), "fired 10 s after the condition began, before the reload");
+    assert_eq!(e.sent.len(), 4, "only the slow rule's firing was notified since");
+    assert!(e.restored.is_empty());
+    // the file has it all
+    let text = std::fs::read_to_string(dir.0.join(FILE)).unwrap();
+    assert!(read_alerts(&text).iter().any(|a| a.rule == "gone" && a.state == State::Cleared), "{text}");
+    // no rules left: the engine goes, its alerts cleared in the file
+    let mut eng = Some(e);
+    assert_eq!(crate::features::alerts_reload(&mut eng, &cfg_with(&dir.0, &[], "")), "alerts off");
+    assert!(eng.is_none());
+    let text = std::fs::read_to_string(dir.0.join(FILE)).unwrap();
+    let list = read_alerts(&text);
+    assert!(!list.is_empty() && list.iter().all(|a| a.state == State::Cleared), "{text}");
+    // and back
+    assert_eq!(crate::features::alerts_reload(&mut eng, &cfg_with(&dir.0, &[("busy", "cpu > 90")], "")), "alerts on, 1 rule(s)");
+    assert!(eng.is_some());
+}
+
+/// A changed rule whose subjects no longer match clears its alert once
+/// the grace time is over, saying why.
+#[test]
+fn reload_clears_what_a_changed_rule_no_longer_matches() {
+    let dir = crate::store::TmpDir::new("alerts-reload-glob");
+    let mut e = Engine::new(&cfg_with(&dir.0, &[("hot", "t.* > 80")], "")).unwrap();
+    let mut f = Feed::new(&[("t.cpu", 1), ("t.ssd", 1)]);
+    let t0 = 1_800_000_000;
+    run(&mut e, &mut f, t0, &[("t.cpu", 85.0), ("t.ssd", 90.0)]);
+    assert_eq!(active(&e).len(), 2);
+    e.reload(&cfg_with(&dir.0, &[("hot", "t.cpu > 80")], ""));
+    run(&mut e, &mut f, t0 + 1, &[("t.cpu", 85.0), ("t.ssd", 90.0)]);
+    assert_eq!(active(&e).len(), 2, "t.ssd waits for the grace time");
+    e.restored_until = 0;
+    run(&mut e, &mut f, t0 + 2, &[("t.cpu", 85.0), ("t.ssd", 90.0)]);
+    assert_eq!(active(&e), [("hot".to_string(), "t.cpu".to_string())]);
+    assert!(e.history[0].subject == "t.ssd" && e.history[0].msg.ends_with("(no data since the reload)"), "{:?}", e.history[0]);
+}
+
+fn waiting(session: &str, since: i64) -> AgentWaiting {
+    AgentWaiting { kind: "claude", session: session.into(), since, place: "bedside/wt1".into(), title: "fix the flaky test".into() }
+}
+
+/// `agents.waiting for 2m`: one alert per waiting session, after it has
+/// waited two minutes; cleared once it no longer waits.
+#[test]
+fn agents_waiting_for_input() {
+    let dir = crate::store::TmpDir::new("alerts-waiting");
+    let mut e = Engine::new(&cfg_with(&dir.0, &[("waiting", "agents.waiting for 2m"), ("codex", "agents.codex.waiting")], "")).unwrap();
+    let mut f = Feed::new(&[("cpu", 10)]);
+    let t0 = 1_800_000_000;
+    // the tracker is not asked here: the list is given
+    e.waiting_t = i64::MAX;
+    e.set_waiting(Some(vec![waiting("0123456789abcdef", t0)]));
+    assert_eq!((e.rules[0].targets.len(), e.rules[1].targets.len()), (1, 0), "another kind's rule takes none");
+    run(&mut e, &mut f, t0 + 60, &[]);
+    assert!(active(&e).is_empty());
+    run(&mut e, &mut f, t0 + 120, &[]);
+    assert_eq!(active(&e), [("waiting".to_string(), "agents.claude.01234567".to_string())]);
+    assert_eq!(e.active()[0].msg, "claude session in bedside/wt1 (fix the flaky test) waiting for input for 2m");
+    // it works again: cleared, and the session forgotten
+    e.set_waiting(Some(Vec::new()));
+    run(&mut e, &mut f, t0 + 200, &[]);
+    assert!(active(&e).is_empty());
+    assert_eq!(
+        e.history[0].msg,
+        "claude session in bedside/wt1 (fix the flaky test) waiting for input for 2m; agents.claude.01234567 no longer waiting after 80s"
+    );
+    assert!(e.rules[0].targets.is_empty());
+    // without agent tracking: nothing
+    e.set_waiting(None);
+    run(&mut e, &mut f, t0 + 300, &[]);
+    assert!(active(&e).is_empty() && e.rules[0].targets.is_empty());
+}
+
+/// `jobs.done` and `jobs.gpu.done`: each ended job is notified once and
+/// goes straight to the history.
+#[test]
+fn jobs_done_events() {
+    let dir = crate::store::TmpDir::new("alerts-jobs");
+    let out = dir.0.join("hook.out");
+    let extra = format!("command = \"cat >> '{}'\"", out.display());
+    let mut e = Engine::new(&cfg_with(&dir.0, &[("done", "jobs.done"), ("gpu", "jobs.gpu.done")], &extra)).unwrap();
+    let t0 = 1_800_000_000;
+    let job = |lease: &str, label: &str, gpu: bool| JobEnd { lease: lease.into(), label: label.into(), agent: "a1".into(), start: t0, end: t0 + 3600, gpu };
+    e.jobs_ended(&[job("L1", "train", true), job("L2", "", false)]);
+    assert!(active(&e).is_empty());
+    let got: Vec<(&str, &str, &str)> = e.history.iter().map(|a| (a.rule.as_str(), a.subject.as_str(), a.msg.as_str())).collect();
+    assert_eq!(
+        got,
+        [
+            ("done", "jobs.L2", "job L2 finished after 1h (a1)"),
+            ("gpu", "jobs.L1", "job train finished after 1h (L1, a1); it used the GPU"),
+            ("done", "jobs.L1", "job train finished after 1h (L1, a1); it used the GPU"),
+        ]
+    );
+    let h = &e.history[0];
+    assert_eq!((h.state, h.since, h.until, h.value, h.notified), (State::Cleared, t0, Some(t0 + 3600), Some(3600.0), true));
+    assert_eq!(e.sent.len(), 3);
+    e.notifier.shutdown();
+    if cfg!(unix) {
+        let got = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(got.lines().filter(|l| l.starts_with("{\"state\":\"fired\",")).count(), 3, "{got}");
+    }
+    // without job tracking, or before the tracker was asked: nothing
+    let mut f = Feed::new(&[("cpu", 10)]);
+    run(&mut e, &mut f, t0 + 4000, &[]);
+    assert_eq!(e.history.len(), 3);
 }

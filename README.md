@@ -384,7 +384,7 @@ bedside --version
 bedside daemon [--data DIR] [--socket P]      collector + read-only API
        [--log FILE]                          messages to FILE (kept under 1 MiB), not stderr
 bedside status                                daemon, storage use per tier, projection
-bedside reload                                daemon re-reads [retention] and [budget] (or SIGHUP)
+bedside reload                                daemon re-reads [retention], [budget], [alerts] (or SIGHUP)
 bedside show [-n 30]                          the latest samples, one line each
 bedside tail [-n 10]                          the same, then follow new samples
 bedside summary --since 7d [--json]           avg/p5/p50/p95/max, time above thresholds,
@@ -868,6 +868,8 @@ gpu_mem = "g*.mem% > 95 for 5m"            # NVIDIA VRAM; AMD: a*.vram%
 battery = "batt < 15 clear 20"
 host_down = "host.*.up < 1 for 2m"         # every [hosts] entry, as this daemon reaches it
 agent_spend = "agents.cost.today > $25"    # USD today (local day), all agents; or agents.claude.cost.today
+waiting = "agents.waiting for 2m"          # a coding-agent session has waited 2 minutes for your input
+gpu_job = "jobs.gpu.done"                  # an agent-coord job that used the GPU ended (jobs.done: any job)
 ```
 
 A rule is one line: a metric, `>`, `>=`, `<` or `<=`, a limit (a `%` after
@@ -879,8 +881,12 @@ hysteresis: `cpu > 90 for 5m clear 80` fires after five minutes above 90 %
 and clears after five minutes at or below 80 %, so a load that hovers
 around 90 % does not fire and clear over and over. A rule that does not
 parse is a config error that names the line. The daemon reads `[alerts]`
-and the rules when it starts: restart it after changing them (`bedside
-reload` covers only `[retention]` and `[budget]`).
+and the rules when it starts and again on `bedside reload` (or SIGHUP): a
+rule whose name and text are unchanged carries on as it was, timers
+included; a changed rule keeps its active alerts (those of a subject it no
+longer covers clear after ten minutes); the active alerts of a removed
+rule are cleared, without a notification, and the history stays. A file
+that does not parse leaves the rules as they were.
 
 The metric is any series name (docs/PROTOCOL.md, "Series") or a glob of
 them (`t.*`, `g*.t`), which gives one alert per matching series, or:
@@ -892,6 +898,14 @@ them (`t.*`, `g*.t`), which gives one alert per matching series, or:
 | `gN.mem%`, `aN.vram%`, `aN.gtt%` | GPU memory used over total, in % |
 | `host.NAME.up` | 1 while the `[hosts]` entry `NAME` answers this daemon (it connects with the entry's token and asks for the info every `host_check`), 0 when it does not; globs work (`host.*.up`). A host that refuses the token counts as up (it answered) and is logged once |
 | `agents.cost.today`, `agents.KIND.cost.today` | coding-agent cost since local midnight, USD (needs agent tracking; summed every 30 s) |
+
+Two metrics are conditions of their own, written without a comparison or
+`clear`:
+
+| rule | fires |
+|---|---|
+| `agents.waiting [for DURATION]`, `agents.KIND.waiting [for DURATION]` | for each coding-agent session waiting for input: its process runs and its turn has ended (the agents view shows it idle). `for` counts from the session's last log write, the moment it began waiting (default: at once, which is 30 s after the last write, when the tracker stops calling it working). It clears when the session works again or its process ends. Subject `agents.KIND.ID` (the session id's first 8 characters). Needs agent tracking; the sessions are looked up every 15 s. A permission prompt in the middle of a turn looks like a long tool run, so it is counted as working, not waiting |
+| `jobs.done`, `jobs.gpu.done` | once for each agent-coord job that ends (`jobs.gpu.done`: one that held the GPU lock or whose GPU time or memory was measured). An event: notified and put straight into the history, never active. Subject `jobs.LEASE`; the value is the job's run time in seconds (the hook gets `BEDSIDE_ALERT_STATE=fired` and an empty `_OP`). bedside sees a job's processes end, not their exit status, so it cannot tell success from failure. Needs job tracking |
 
 A metric with no data (a series that is not sampled, an unmounted disk)
 neither fires nor clears; an active alert stays active. After a gap in the

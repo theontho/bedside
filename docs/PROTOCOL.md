@@ -212,10 +212,11 @@ The info says which of `p`, `n` and `g` a daemon serves (`procs=…`;
 absent with `agents = false`); clients send them only then, and show no
 process, sensors or agents box otherwise.
 
-`l` makes the daemon re-read `[retention]` and `[budget]` from its config
-file, as SIGHUP does (`bedside reload` sends it); the tiers and budgets
-apply from the next retention pass (the hourly seal), jobs' retention from
-its next daily pass. It is the only request that changes anything, so it is
+`l` makes the daemon re-read `[retention]`, `[budget]` and `[alerts]` (with
+`[alerts.rules]`) from its config file, as SIGHUP does (`bedside reload`
+sends it); the tiers and budgets apply from the next retention pass (the
+hourly seal), jobs' retention from its next daily pass, the alert rules
+from the next sample (the info's `alerts=1` comes or goes at once). It is the only request that changes anything, so it is
 served on the local socket or pipe only: a TCP client gets `E` `LocalOnly`
 (authenticated or not). A config file the daemon cannot parse is answered
 `E` `ReloadFailed` and the settings stay as they were.
@@ -234,12 +235,12 @@ or newlines:
 |-----|---------|
 | `state` | `active` or `cleared` |
 | `rule` | the rule's name (`[alerts.rules]`) |
-| `subject` | what it fired on: a series (`cpu`, `t.cpu`), a percentage (`fs.root.free%`), `host.<name>.up`, `agents.cost.today` |
-| `since` | when it fired, Unix seconds |
-| `until` | when it cleared (cleared alerts only) |
-| `value` | the value that fired it |
+| `subject` | what it fired on: a series (`cpu`, `t.cpu`), a percentage (`fs.root.free%`), `host.<name>.up`, `agents.cost.today`, a waiting session (`agents.<kind>.<first 8 characters of its id>`), a job that ended (`jobs.<lease>`) |
+| `since` | when it fired, Unix seconds (a job's: when the job started) |
+| `until` | when it cleared (cleared alerts only; a job's: when it ended) |
+| `value` | the value that fired it (a waiting session's: seconds waited; a job's: its run time in seconds) |
 | `peak` | the furthest past the limit it went while active |
-| `limit`, `op` | the rule's limit and comparison (`>`, `>=`, `<`, `<=`) |
+| `limit`, `op` | the rule's limit and comparison (`>`, `>=`, `<`, `<=`); neither for a job |
 | `msg` | one line describing it |
 
 ```
@@ -446,7 +447,7 @@ is included. Unknown names yield a series with scale 0 and no data.
 | `J`  | jobs | JSON: `{"live":[...],"done":[...],"agent_coord":true}` |
 | `P`  | processes | text (see "Processes") |
 | `N`  | sensors | text (see "Sensors") |
-| `O`  | reloaded | text: the retention and budgets now in use |
+| `O`  | reloaded | text: the retention and budgets now in use, and what changed in the alert rules |
 | `W`  | alerts | text (see "Alerts") |
 | `T`  | listening sockets | text (see "Listening sockets") |
 | `A`  | auth challenge | u8 mode (0 off, 2 required), 32-byte nonce with mode 2 |
