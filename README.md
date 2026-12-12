@@ -41,7 +41,9 @@ reasoning) and an estimated cost as series (`tok.*`), active sessions
 agent, model and repository. The `a` view and `bedside agents --live` list the
 running sessions with their repository, model, state, CPU, memory and tokens.
 Logs are read incrementally (only appended bytes, newest first, at most
-`read_kib` per 5 s pass), so idle cost stays near zero. Credential files next
+`read_kib` per 5 s pass), and only the logs the system reports as changed
+(inotify on Linux, FSEvents and kqueue on macOS; polling on Windows and network
+filesystems) are looked at, so idle cost stays near zero. Credential files next
 to the logs are never opened. OpenCode keeps its sessions in SQLite
 (`~/.local/share/opencode/opencode.db`): bedside reads it read-only with the
 `sqlite3` shell (part of macOS, and packaged on every Linux distribution; no
@@ -737,6 +739,7 @@ total = "2G"                  # raw + 1m + 15m + jobs together
 [agents]                      # coding-agent tracking (agents = false at the top turns it off)
 scan_seconds = 5              # how often appended log bytes are read
 read_kib = 4096               # at most this much log per pass (a backlog is read over several)
+watch = true                  # learn of log changes from inotify / FSEvents (false: poll)
 
 [agent_prices]                # USD per million tokens: "in, out, cache read[, write 5m, write 1h]"
 "claude-opus-5-5" = "4, 20, 0.2"   # longest model-name prefix wins; overrides prices.toml
