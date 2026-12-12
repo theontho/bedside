@@ -346,8 +346,17 @@ fn copilot_background_subagents_are_listed_as_working() {
         (l.num_of("subagents"), l.num_of("subs_active"))
     };
     assert_eq!(row(&mut tr), (Some(1.0), Some(1.0)));
-    append(&ev, "{\"type\":\"subagent.failed\",\"data\":{\"toolCallId\":\"call_2\"},\"agentId\":\"a2\"}\n");
+    // the log replaced by a shorter one (read from its start again): its
+    // starts are not counted on top of the ones counted before
+    let start: String = std::fs::read_to_string(&ev).unwrap().lines().take(3).map(|l| format!("{l}\n")).collect();
+    let tmp = ev.with_extension("tmp");
+    std::fs::write(&tmp, &start).unwrap();
+    std::fs::rename(&tmp, &ev).unwrap();
     tr.pass(now + 5);
+    assert_eq!(row(&mut tr), (Some(2.0), Some(2.0)));
+    append(&ev, "{\"type\":\"subagent.completed\",\"data\":{\"toolCallId\":\"call_1\"},\"agentId\":\"a1\"}\n");
+    append(&ev, "{\"type\":\"subagent.failed\",\"data\":{\"toolCallId\":\"call_2\"},\"agentId\":\"a2\"}\n");
+    tr.pass(now + 10);
     assert_eq!(row(&mut tr), (Some(0.0), Some(0.0)));
 }
 
@@ -904,13 +913,73 @@ fn opencode_turns() {
             tr.pass(now + n * 5);
             tr.settle(now + n * 5);
             assert_eq!(tr.oc[0].errors, 0, "{}", tr.oc[0].last_err);
-            // a session is listed once it has a response
-            let Some(f) = tr.files.iter().find(|f| f.kind == Some(Kind::OpenCode)) else {
-                assert_eq!(i, 0);
-                continue;
-            };
+            // a session is listed from its first prompt
+            let f = tr.files.iter().find(|f| f.kind == Some(Kind::OpenCode)).expect("listed");
             assert_eq!(f.ctx.turn_open, *open, "v2 {v2}, after {ty} {data}");
         }
+    }
+}
+
+/// A fresh start finds the turns opened up to `OPEN_SECS` ago (a tool run
+/// or a prompt waiting 20 minutes), and an idle marker or a response
+/// arriving after a quiet spell closes them.
+#[test]
+fn opencode_quiet_turns() {
+    if oc::sqlite3().is_none() {
+        return;
+    }
+    let now = sys::now();
+    let ms = now * 1000;
+    let t = ms - 20 * 60_000;
+    for v2 in [true, false] {
+        let st = setup();
+        let db = oc::db_path(&st);
+        let ins = |id: &str, ses: &str, ty: &str, t: i64, data: &str| {
+            let data = data.replace('T', &t.to_string());
+            if v2 {
+                format!(
+                    "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('{id}', '{ses}', '{ty}', 0, {t}, {t}, '{data}');\n"
+                )
+            } else {
+                let data = data.replacen('{', &format!("{{\"role\":\"{ty}\","), 1);
+                format!("INSERT INTO message VALUES ('{id}', '{ses}', {t}, {t}, '{data}');\n")
+            }
+        };
+        let schema = if v2 {
+            oc::V2.to_string() + &oc::session("s-tool", None, "/nonexistent/oc/q", ms) + &oc::session("s-ask", None, "/nonexistent/oc/q", ms)
+        } else {
+            "CREATE TABLE session (id text PRIMARY KEY, project_id text, parent_id text, directory text NOT NULL, title text NOT NULL, time_created integer, time_updated integer);
+             CREATE TABLE message (id text PRIMARY KEY, session_id text NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL);
+             INSERT INTO session VALUES ('s-tool', 'p', NULL, '/nonexistent/oc/q', 'Made-up', 0, 0);
+             INSERT INTO session VALUES ('s-ask', 'p', NULL, '/nonexistent/oc/q', 'Made-up', 0, 0);\n"
+                .to_string()
+        };
+        oc::run(
+            &db,
+            &(schema
+                + &ins("m1", "s-tool", "user", t - 1000, r#"{"time":{"created":T}}"#)
+                + &ins("m2", "s-tool", "assistant", t, r#"{"finish":"tool-calls","time":{"created":T,"completed":T}}"#)
+                + &ins("m3", "s-ask", "user", t, r#"{"time":{"created":T}}"#)),
+        );
+        let mut tr = Tracker::new(opts(&st));
+        tr.pass(now);
+        tr.settle(now);
+        assert_eq!(tr.oc[0].errors, 0, "{}", tr.oc[0].last_err);
+        let open = |tr: &Tracker, ses: &str| tr.files.iter().find(|f| f.kind == Some(Kind::OpenCode) && f.ctx.session == ses).map(|f| f.ctx.turn_open);
+        assert_eq!((open(&tr, "s-tool"), open(&tr, "s-ask")), (Some(true), Some(true)), "v2 {v2}");
+        let (close, ty, data) = if v2 {
+            ("idle", "idle", r#"{"time":{"created":T},"outcome":"succeeded"}"#)
+        } else {
+            ("m5", "assistant", r#"{"finish":"stop","time":{"created":T,"completed":T}}"#)
+        };
+        oc::run(
+            &db,
+            &(ins("m4", "s-ask", "assistant", ms - 1000, r#"{"finish":"stop","time":{"created":T,"completed":T}}"#)
+                + &ins(close, "s-tool", ty, ms - 1000, data)),
+        );
+        tr.pass(now + 5);
+        tr.settle(now + 5);
+        assert_eq!((open(&tr, "s-tool"), open(&tr, "s-ask")), (Some(false), Some(false)), "v2 {v2}");
     }
 }
 

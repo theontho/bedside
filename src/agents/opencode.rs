@@ -48,8 +48,10 @@ const CREATED_LOOKBACK_MS: i64 = 24 * 3_600_000;
 /// `time.completed` (both are OpenCode's clock at the write; seen 0 to 53 ms
 /// apart): the query skips rows updated more than this before its bound.
 const UPDATED_SLACK_MS: i64 = 60_000;
-/// Sessions with a message updated in this window are reported as active.
-const ACTIVE_MS: i64 = 15 * 60_000;
+/// Sessions with a message (a prompt, a response, an idle marker) updated
+/// in this window are reported as active, with whether their turn is open:
+/// as long as an open turn counts as working (`OPEN_SECS`).
+const ACTIVE_MS: i64 = super::OPEN_SECS * 1000;
 /// Messages per query; a full batch queries again at the next pass.
 pub const BATCH: usize = 2000;
 const BUSY_MS: u32 = 250;
@@ -227,7 +229,8 @@ pub fn schema_of(rows: &[Vec<String>]) -> Option<Schema> {
 
 /// The query: completed assistant messages from `lo` (ms) in completion
 /// order (after `after`, the (completion time, id) of the last row of a full
-/// batch, when paging), then the sessions with a message updated since
+/// batch, when paging), then the sessions with a message of any kind (a
+/// prompt alone opens a turn, an idle marker closes it) updated since
 /// `active_lo`.
 pub fn query_sql(s: &Schema, lo: i64, after: Option<&(i64, String)>, active_lo: i64) -> String {
     let created_lo = lo.min(after.map_or(lo, |a| a.0)) - CREATED_LOOKBACK_MS;
@@ -238,6 +241,9 @@ pub fn query_sql(s: &Schema, lo: i64, after: Option<&(i64, String)>, active_lo: 
         None => String::new(),
     };
     let (typ, role) = if s.typed { ("AND type = 'assistant'", String::new()) } else { ("", format!("AND {} = 'assistant'", x("role"))) };
+    // the message kinds that open or close a turn (other 2.x types: system,
+    // compaction, model switch are passed over)
+    let turn_kinds = if s.typed { "AND type IN ('user','synthetic','assistant','idle')" } else { "" };
     let dir = if s.dir && s.ses.is_some() { "s.directory" } else { "NULL" };
     // invalid JSON reads as {} (json_extract would fail the whole query)
     let cte = |cols: &str, cond: &str| {
@@ -265,10 +271,10 @@ pub fn query_sql(s: &Schema, lo: i64, after: Option<&(i64, String)>, active_lo: 
     let open = {
         let y = |p: &str| format!("json_extract(l.d,'$.{p}')");
         let assistant = format!("({} IS NULL AND ({} IS NULL OR {} = 'tool-calls'))", y("error"), y("time.completed"), y("finish"));
-        let (kind, only) = if s.typed { ("l.type".to_string(), "AND type IN ('user','synthetic','assistant','idle')") } else { (y("role"), "") };
+        let kind = if s.typed { "l.type".to_string() } else { y("role") };
         format!(
             "(SELECT CASE {kind} WHEN 'assistant' THEN {assistant} WHEN 'idle' THEN 0 ELSE 1 END FROM \
-             (SELECT {}, CASE WHEN json_valid(data) THEN data ELSE '{{}}' END AS d FROM \"{}\" WHERE session_id = m.session_id {only} \
+             (SELECT {}, CASE WHEN json_valid(data) THEN data ELSE '{{}}' END AS d FROM \"{}\" WHERE session_id = m.session_id {turn_kinds} \
              ORDER BY time_created DESC, id DESC LIMIT 1) l)",
             if s.typed { "type" } else { "NULL AS type" },
             s.msg
@@ -277,7 +283,9 @@ pub fn query_sql(s: &Schema, lo: i64, after: Option<&(i64, String)>, active_lo: 
     format!(
         "{} SELECT 'M', m.id, m.session_id, {}, {}, {}, CAST({} AS INTEGER), {}, {}, {}, {}, {}, {}, {} FROM m {join} \
          WHERE {from} {role} ORDER BY 7, 2 LIMIT {BATCH};\n\
-         {} SELECT 'A', m.session_id, {}, {}, {}, max(m.u), {open} FROM m {join} WHERE 1 {role} GROUP BY m.session_id;",
+         WITH m AS (SELECT session_id, time_updated AS u, CASE WHEN json_valid(data) THEN data ELSE '{{}}' END AS d FROM \"{}\" \
+         WHERE time_created >= {created_lo} AND time_updated >= {active_lo} {turn_kinds}) \
+         SELECT 'A', m.session_id, {}, {}, {}, max(m.u), {open} FROM m {join} GROUP BY m.session_id;",
         cte("", &format!("AND time_updated >= {updated_lo}")),
         scol(s.parent, "parent_id"),
         clean(&format!("coalesce({}, {dir})", x("path.cwd"))),
@@ -292,9 +300,10 @@ pub fn query_sql(s: &Schema, lo: i64, after: Option<&(i64, String)>, active_lo: 
         x("cost"),
         // a message streaming for hours stays active (time_created keeps
         // the index range)
-        cte("time_updated AS u,", &format!("AND time_updated >= {active_lo}")),
+        s.msg,
         scol(s.parent, "parent_id"),
-        clean(&format!("coalesce({}, {dir})", x("path.cwd"))),
+        // prompts and idle markers carry no cwd (1.x: only responses do)
+        clean(&format!("coalesce(max({}), {dir})", x("path.cwd"))),
         scol(s.title, "title"),
     )
 }
