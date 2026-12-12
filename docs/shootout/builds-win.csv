@@ -1,0 +1,29 @@
+target,kind,seconds,status,command
+bedside,clean,57.61,0,cargo build --release --offline --bin bedside
+bedside,noop,0.07,0,cargo build --release --offline --bin bedside
+rust,clean,30.87,0,cargo build --release --offline
+rust,noop,0.06,0,cargo build --release --offline
+zig,clean,150.38,0,"zig build -Drelease --prefix ""{cache_dir}\zig-out"""
+zig,noop,9.18,0,"zig build -Drelease --prefix ""{cache_dir}\zig-out"""
+c,clean,30.22,0,powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File build.ps1 -Target release
+c,noop,0.82,0,powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File build.ps1 -Target release
+cpp,clean,40.43,0,mingw32-make -j4 build/vitals-cpp.exe
+cpp,noop,0.2,0,mingw32-make -j4 build/vitals-cpp.exe
+go,clean,14.56,0,"go build -o ""{cache_dir}\vitals-go.exe"" ./cmd/vitals-go"
+go,noop,0.12,0,"go build -o ""{cache_dir}\vitals-go.exe"" ./cmd/vitals-go"
+odin,clean,20.58,0,powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File build.ps1 -Target release
+odin,noop,18.74,0,powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File build.ps1 -Target release
+nim,clean,16.33,0,"nim c --hints:off --parallelBuild:4 --mm:orc --cc:gcc -d:release --nimcache:""{cache_dir}\nimcache"" -o:""{cache_dir}\vitals-nim.exe"" src/vitals.nim"
+nim,noop,2.27,0,"nim c --hints:off --parallelBuild:4 --mm:orc --cc:gcc -d:release --nimcache:""{cache_dir}\nimcache"" -o:""{cache_dir}\vitals-nim.exe"" src/vitals.nim"
+csharp,clean,4.12,0,dotnet publish src/vitals-cs.csproj -c Release -v minimal
+csharp,noop,0.8,0,dotnet publish src/vitals-cs.csproj -c Release -v minimal
+java,clean,8.8,0,powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File build.ps1
+java,noop,7.27,0,powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File build.ps1
+kotlin-jvm,clean,40.57,0,gradlew.bat ktjvmJar ktjvmAot
+kotlin-jvm,noop,0.91,0,gradlew.bat ktjvmJar ktjvmAot
+kotlin-native,clean,85.58,0,gradlew.bat linkReleaseExecutableMingwX64
+kotlin-native,noop,1.11,0,gradlew.bat linkReleaseExecutableMingwX64
+ts,clean,0.59,0,"bun build --compile --minify --target=bun-windows-x64 src/main.ts --outfile ""{cache_dir}\vitals-ts.exe"""
+ts,noop,0.32,0,"bun build --compile --minify --target=bun-windows-x64 src/main.ts --outfile ""{cache_dir}\vitals-ts.exe"""
+lisp,clean,9.53,0,powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File build.ps1 -Target release
+lisp,noop,1.45,0,powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File build.ps1 -Target release
