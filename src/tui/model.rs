@@ -358,6 +358,11 @@ impl Info {
             let line_end = if end > pos && b[end - 1] == b'\r' { end - 1 } else { end };
             if let Some(rel) = b[pos..line_end].iter().position(|&c| c == b'=') {
                 let eq = pos + rel;
+                // a view this build leaves out stays hidden (crate::features)
+                if crate::features::hidden_info_key(&b[pos..eq]) {
+                    pos = if end < b.len() { end + 1 } else { b.len() };
+                    continue;
+                }
                 if let (Ok(s), Ok(e), Ok(le)) = (u16::try_from(pos), u16::try_from(eq), u16::try_from(line_end)) {
                     self.kv.push((s, e, le));
                     if &b[pos..eq] == b"os" && &b[eq + 1..line_end] == b"linux" {

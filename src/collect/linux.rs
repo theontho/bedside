@@ -214,6 +214,9 @@ struct Ids {
 
 pub struct Linux {
     pub shared: Shared,
+    /// count agent processes (`ag.*`): off with agent tracking off, so
+    /// no process name is read for them (`set_count_agents`)
+    count_agents: bool,
     pub nv: Option<Nvml>,
     buf: Vec<u8>,
     cores_prev: Vec<CpuTicks>,
@@ -335,8 +338,15 @@ fn exists(p: &str) -> bool {
 }
 
 impl Linux {
+    /// Count agent processes by name (`ag.*`); off, the process count
+    /// reads no names and the `ag.*` series stay empty.
+    pub fn set_count_agents(&mut self, on: bool) {
+        self.count_agents = on;
+    }
+
     pub fn new(reg: &mut Registry) -> io::Result<Linux> {
         let mut l = Linux {
+            count_agents: true,
             shared: Shared::default(),
             nv: None,
             buf: vec![0; 256 * 1024],
@@ -1219,6 +1229,12 @@ impl Linux {
     }
 
     fn scan_procs(&mut self, s: &mut Sample) {
+        if !self.count_agents {
+            if let Some(dir) = sys::ProcDir::open(&self.comm.root) {
+                s.set(self.id.procs, dir.count() as i64);
+            }
+            return;
+        }
         let Some((total, ag)) = self.comm.count() else { return };
         s.set(self.id.procs, total);
         for (&id, n) in self.id.ag.iter().zip(ag) {

@@ -347,6 +347,9 @@ struct BattKeys {
 
 pub struct Mac {
     pub shared: Shared,
+    /// count agent processes (`ag.*`): off with agent tracking off, so
+    /// no process name is read for them (`set_count_agents`)
+    count_agents: bool,
     host: d::mach_port_t,
     page: u64,
     ncores: usize,
@@ -446,6 +449,12 @@ impl Drop for Mac {
 }
 
 impl Mac {
+    /// Count agent processes by name (`ag.*`); off, the process count
+    /// reads no names and the `ag.*` series stay empty.
+    pub fn set_count_agents(&mut self, on: bool) {
+        self.count_agents = on;
+    }
+
     pub fn new(reg: &mut Registry) -> io::Result<Mac> {
         let page = d::sysctl_int::<u64>(c"hw.pagesize").unwrap_or(16384);
         let mem_total = d::sysctl_int::<u64>(c"hw.memsize").unwrap_or(0);
@@ -527,6 +536,7 @@ impl Mac {
             interconnect: d::cfstr("Physical Interconnect"),
         };
         let mut m = Mac {
+            count_agents: true,
             shared: Shared::default(),
             host: d::mach_host_self(),
             page,
@@ -1499,7 +1509,9 @@ impl Mac {
             return;
         }
         let mut ag = [0i64; 3];
-        for &pid in pids {
+        // names only to count agents
+        let named: &[c_int] = if self.count_agents { pids } else { &[] };
+        for &pid in named {
             let mut nb = [0u8; 64];
             // SAFETY: nb is writable for its length.
             let k = unsafe { d::proc_name(pid, nb.as_mut_ptr() as *mut c_void, nb.len() as u32) };
@@ -1514,8 +1526,10 @@ impl Mac {
         }
         self.pids = buf;
         s.set(self.id.procs, n as i64);
-        for (&id, &c) in self.id.ag.iter().zip(&ag) {
-            s.set(id, c);
+        if self.count_agents {
+            for (&id, &c) in self.id.ag.iter().zip(&ag) {
+                s.set(id, c);
+            }
         }
     }
 

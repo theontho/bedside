@@ -1683,6 +1683,7 @@ mod tests {
         assert_eq!(&*state_label(h).0, "live");
     }
 
+    #[cfg(feature = "jobs")]
     #[test]
     fn fleet_jobs_asks_for_the_day_once_then_only_what_ended_since() {
         use std::io::{Read, Write};
