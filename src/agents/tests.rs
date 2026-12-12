@@ -376,8 +376,51 @@ fn watched_logs_are_looked_at_on_events_only() {
     let ops = tr.fs_ops;
     assert!(ops - last < 25, "only what the events name, not the 50 others: {} ops", ops - last);
     // a new session in a new project folder
-    append(&st.home.join(".claude/projects/-nonexistent-u-other/sess-b.jsonl"), &claude_line(t, "3", 5));
+    let other = st.home.join(".claude/projects/-nonexistent-u-other");
+    append(&other.join("sess-b.jsonl"), &claude_line(t, "3", 5));
     wait(&mut tr, &mut t, 72);
+    // that folder removed and made again (inotify drops its watch): its
+    // new log is found, and what is appended to it later is read too
+    std::fs::remove_dir_all(&other).unwrap();
+    append(&other.join("sess-c.jsonl"), &claude_line(t, "4", 3));
+    wait(&mut tr, &mut t, 75);
+    for _ in 0..3 {
+        t += 1;
+        tr.pass(t);
+    }
+    append(&other.join("sess-c.jsonl"), &claude_line(t, "5", 2));
+    wait(&mut tr, &mut t, 77);
+}
+
+/// macOS: a log that may be written but gets no kqueue watch of its own
+/// (out of descriptors) is polled, as FSEvents would only report its
+/// writes when the writer closes it.
+#[cfg(target_os = "macos")]
+#[test]
+fn logs_without_their_own_watch_are_polled() {
+    let st = setup();
+    let mut t = sys::now();
+    let cl = st.home.join(".claude/projects/-nonexistent-u-proj/sess-a.jsonl");
+    append(&cl, &claude_line(t - 30, "1", 10));
+    let mut tr = Tracker::new(Opts { watch: true, ..opts(&st) });
+    tr.pass(t);
+    let w = tr.watch.as_mut().expect("FSEvents");
+    w.limit_files(0);
+    for f in &mut tr.files {
+        w.forget_file(&f.path);
+        f.poke = true;
+    }
+    for _ in 0..3 {
+        t += 1;
+        tr.pass(t);
+    }
+    assert!(tr.files.iter().all(|f| f.watched && f.unreported));
+    let ops = tr.fs_ops;
+    for _ in 0..5 {
+        t += 1;
+        tr.pass(t);
+    }
+    assert!(tr.fs_ops - ops >= 5, "stat'ed every pass: {} ops", tr.fs_ops - ops);
 }
 
 /// The rates count the token kinds the request asks for; an older
@@ -909,6 +952,26 @@ fn opencode_locked_and_busy_databases() {
     tr.pass(now + 16);
     tr.settle(now + 16);
     assert_eq!(oc::total(&tr).reqs, 2, "{}", tr.oc[0].last_err);
+    // watched (see `watch`): an event names the database, the query fails,
+    // and the retry is not taken for the answer before it
+    tr.oc[0].watched = true;
+    // (discovery would set it from the directory's watch again)
+    tr.next_discover = i64::MAX;
+    oc::run(&db, &oc::message("m3", "s1", ms - 1500, Some(ms - 1200), [3, 3, 0, 0, 0], 0.0));
+    let holder = oc::hold(&db, &format!("BEGIN EXCLUSIVE;\n{}", oc::message("m4", "s1", ms - 1000, Some(ms - 500), [4, 4, 0, 0, 0], 0.0)));
+    let t0 = sys::mono_ns();
+    while !oc::locked(&db) {
+        assert!(sys::mono_ns() - t0 < 10_000_000_000, "the holder did not take the lock");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    tr.oc[0].poke = true;
+    tr.pass(now + 20);
+    tr.settle(now + 20);
+    assert_eq!(tr.oc[0].errors, 2);
+    oc::release(holder, "COMMIT;\n");
+    tr.pass(now + 40);
+    tr.settle(now + 40);
+    assert_eq!(oc::total(&tr).reqs, 4, "{}", tr.oc[0].last_err);
 
     // WAL: a transaction in progress is not seen, and does not block
     let st = setup();
