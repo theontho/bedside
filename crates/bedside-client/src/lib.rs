@@ -1534,16 +1534,21 @@ mod tests {
         assert!(matches!(r, Err(ConnError::Timeout)), "{r:?}");
         assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
         // a big answer trickling in past the timeout is not cut off. The
-        // writer goes on until well past the timeout by its own clock, not
-        // for a number of chunks, so a slow machine cannot end the answer
-        // before the timeout; the gaps it leaves (10 ms asleep) are a
-        // hundredth of the timeout, so only a writer stalled a whole
-        // second could look like a stall (#152: 20 ms gaps against 150 ms
-        // failed once on a busy runner).
+        // writer starts once the request has been sent and goes on until
+        // well past the timeout by its own clock, not for a number of
+        // chunks, so a slow machine cannot end the answer before the
+        // timeout; the gaps it leaves (10 ms asleep) are a hundredth of the
+        // timeout, so only a writer stalled a whole second could look like
+        // a stall (#152: 20 ms gaps against 150 ms failed once on a busy
+        // runner).
         let timeout = Duration::from_secs(1);
         let (mut s, d) = subscribed();
         let mut d2 = d.try_clone().unwrap();
         let t = std::thread::spawn(move || {
+            // the subscribe, then the info request (5 bytes each)
+            let mut sent = [0u8; 10];
+            std::io::Read::read_exact(&mut d2, &mut sent).unwrap();
+            assert_eq!((sent[4], sent[9]), (req::SUBSCRIBE, req::INFO));
             let mut out = Vec::new();
             text_answer(&mut out, resp::INFO, &[b'x'; 4000]);
             let t0 = std::time::Instant::now();
