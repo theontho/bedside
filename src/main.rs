@@ -25,6 +25,7 @@ mod config;
 mod daemon;
 #[cfg(feature = "storage")]
 mod db;
+mod discovery;
 mod energy;
 mod features;
 /// The fuzz targets' entry points (fuzz/, docs/FUZZING.md).
@@ -74,6 +75,8 @@ usage: bedside [--host NAME|ADDR] [--config PATH]         TUI (default)
               [--privacy 1|2]                          for screenshots: 1 hides host names and
                                                        IPs, 2 also CPU/GPU, disk and NIC names (p)
               [--fleet]                                every host at once (f toggles it)
+              [--discover]                             the fleet view also shows daemons found on
+                                                       the local network ([discovery] browse)
               [--no-mouse]                             no clicks/wheel; the terminal keeps its
                                                        own selection (config: mouse = false)
        bedside daemon [--data DIR] [--socket PATH]        collector + read-only API
@@ -95,6 +98,8 @@ usage: bedside [--host NAME|ADDR] [--config PATH]         TUI (default)
        bedside connect --stdio                            the local daemon's protocol on stdin/stdout,
                                                        for clients over SSH (ssh HOST bedside connect --stdio)
        bedside token add NAME | list | revoke NAME        API client tokens ([api] tokens)
+       bedside discover [--json]                          daemons on the local network that advertise
+                                                       themselves ([discovery] advertise)
        bedside import-btop [--from PATH] [--theme NAME]   import btop.conf + theme into config.toml
        bedside service enable | disable | status | helper-plist [--dry-run]
                                                        run the daemon as a user service (opt-in)
@@ -153,6 +158,7 @@ const NEEDS: &[(&str, &[&str])] = &[
     ("jobs", &["jobs"]),
     ("bench-jobs", &["jobs"]),
     ("token", &["net"]),
+    ("discover", &["net"]),
     ("fsck", &["storage"]),
     ("chunk-stats", &["storage"]),
     ("recode", &["storage"]),
@@ -187,6 +193,7 @@ const OPTIONS: &[(&str, Val)] = &[
     ("--style", Val::Word(&["btop", "classic"])),
     ("--privacy", Val::Num("0|1|2", 0, 2)),
     ("--fleet", Val::Flag),
+    ("--discover", Val::Flag),
     ("--no-mouse", Val::Flag),
     ("--dump", Val::Text("WxH")),
     ("--dump-ansi", Val::Text("WxH")),
@@ -243,7 +250,10 @@ const COMMANDS: &[Cmd] = &[
     cmd(
         "tui",
         true,
-        &["--interval", "--style", "--privacy", "--fleet", "--no-mouse", "--dump", "--dump-ansi", "--zoom", "--jobs", "--agents", "--keys", "--scroll"],
+        &[
+            "--interval", "--style", "--privacy", "--fleet", "--discover", "--no-mouse", "--dump", "--dump-ansi", "--zoom", "--jobs", "--agents", "--keys",
+            "--scroll",
+        ],
         0,
     ),
     cmd("daemon", false, &["--interval", "--log"], 0),
@@ -262,6 +272,7 @@ const COMMANDS: &[Cmd] = &[
     cmd("fsck", false, &[], 0),
     cmd("connect", false, &["--stdio"], 0),
     cmd("token", false, &[], 2),
+    cmd("discover", false, &["--json"], 0),
     cmd("service", false, &["--dry-run"], 1),
     Cmd { name: "import-btop", common: false, host: false, own: &["--config", "--from", "--theme", "--dry-run"], args: 0 },
     Cmd { name: "macos-helper", common: false, host: false, own: &["--socket", "--uid", "--gid"], args: 0 },
@@ -508,6 +519,7 @@ fn main() {
             let opts = tui::Opts {
                 style: args.opt("--style").map(str::to_string),
                 fleet: args.flag("--fleet"),
+                discover: args.flag("--discover"),
                 privacy: args.privacy(),
                 no_mouse: args.flag("--no-mouse"),
             };
@@ -562,6 +574,8 @@ fn main() {
         }
         #[cfg(feature = "net")]
         "token" => auth::token_cmd(&cfg.tokens, &pos[1..]),
+        #[cfg(feature = "net")]
+        "discover" => discovery::report(&cfg, args.flag("--json")),
         #[cfg(feature = "storage")]
         "fsck" => match status::fsck(&cfg) {
             Ok(0) => Ok(()),

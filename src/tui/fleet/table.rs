@@ -470,6 +470,9 @@ pub(super) struct RowV {
 }
 
 fn state_rank(h: &FHost) -> u8 {
+    if h.no_token {
+        return 4;
+    }
     match h.state {
         HostState::AuthFailed => 4,
         HostState::Down => 3,
@@ -525,6 +528,9 @@ fn up_str(s: f64) -> SBuf<16> {
 
 /// The state column: (text, warn).
 fn state_short(h: &FHost) -> (SBuf<16>, bool) {
+    if h.no_token {
+        return (sf!(16, "token"), true);
+    }
     match h.state {
         HostState::Live if h.have && h.live_seen => {
             let age = sys::mono_ns().saturating_sub(h.last_frame_ns) / 1_000_000_000;
@@ -595,20 +601,21 @@ fn host_cell(cx: &Ctx, s: &mut Screen, y: usize, cw: usize, h: &FHost) {
     s.text(1, y, num, cx.hi_st(), cw.saturating_sub(1));
     let name = h.label(cx.privacy);
     s.text(2, y, &name, cx.title_st(), cw.saturating_sub(3));
-    // figures from the collector's copy of a host that does not answer
-    if h.copy_shown() {
-        let x = 2 + ulen(&name);
-        if x + 7 < cw {
-            s.text(x, y, " (copy)", cx.gtext(), cw - x);
-        }
+    // figures from the collector's copy of a host that does not answer,
+    // then active alerts after the name, when it leaves room, then "found"
+    // for a host found on the network
+    let mut x = 2 + ulen(&name);
+    if h.copy_shown() && x + 7 < cw {
+        x += s.text(x, y, " (copy)", cx.gtext(), cw - x);
     }
-    // active alerts after the name, when it leaves room
     if h.alerts_active > 0 {
         let m = sf!(16, " !{}", h.alerts_active);
-        let x = 2 + ulen(&name) + if h.copy_shown() { 7 } else { 0 };
         if x + ulen(&m) < cw {
-            s.text(x, y, &m, cx.warn_st(), cw - x);
+            x += s.text(x, y, &m, cx.warn_st(), cw - x);
         }
+    }
+    if h.found && x + 6 < cw {
+        s.text(x, y, " found", Style::DIM, cw - x);
     }
 }
 
@@ -623,7 +630,9 @@ pub(super) fn draw_table(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str, 
     let y0 = usize::from(head);
     let room = hh - y0 - usize::from(footer);
     // room for " !N" after a name with active alerts
-    let mark_w = |h: &FHost| if h.alerts_active > 0 { 2 + h.alerts_active.to_string().len() } else { 0 } + if h.copy_shown() { 7 } else { 0 };
+    let mark_w = |h: &FHost| {
+        (if h.alerts_active > 0 { 2 + h.alerts_active.to_string().len() } else { 0 }) + if h.found { 6 } else { 0 } + if h.copy_shown() { 7 } else { 0 }
+    };
     let host_want = order.iter().map(|&i| ulen(&f.hosts[i].label(cx.privacy)) + mark_w(&f.hosts[i])).max().unwrap_or(4).clamp(4, 28) + 3;
     let (cols, spare) = fit(w, host_want, &Col::PRIORITY, &Col::ALL, Col::width, Col::Host);
     // the rest: each host's CPU history

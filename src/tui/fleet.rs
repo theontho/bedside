@@ -143,6 +143,69 @@ pub struct FHost {
     /// (`[collector]` on this machine); read again every minute
     copy: Option<Box<CopyView>>,
     copy_at_ns: u64,
+    /// found on the local network ([discovery] browse), not in `[hosts]`
+    found: bool,
+    /// found, wants a token and there is none for it: never connected
+    no_token: bool,
+    /// how to give it one (shown in its card)
+    hint: [String; 2],
+}
+
+impl FHost {
+    fn new(h: &CfgHost, idx: usize) -> FHost {
+        FHost {
+            name: h.name.clone(),
+            addr: h.addr.clone(),
+            token: h.token.clone(),
+            hs: None,
+            idx,
+            conn: None,
+            res: None,
+            addrs: Vec::new(),
+            addr_i: 0,
+            pend: None,
+            pend_until_ns: 0,
+            state: HostState::Idle,
+            dir: Dir::default(),
+            info: Info::default(),
+            have: false,
+            live_seen: false,
+            last_t: 0,
+            last_frame_ns: 0,
+            reconnect_at_ns: 0,
+            backoff_ms: 0,
+            interval_s: 1,
+            dup: false,
+            prefilled: false,
+            filled: false,
+            h_cpu: Hist::default(),
+            h_gpu: Default::default(),
+            h_ram: Hist::default(),
+            h_watts: Hist::default(),
+            top_name: String::new(),
+            top_cpu: None,
+            top_req_ns: 0,
+            alerts_active: 0,
+            alerts_req_ns: 0,
+            frame_buf: Vec::new(),
+            agents: SubAnswer::default(),
+            jobs: SubAnswer::default(),
+            jobs_feed: Default::default(),
+            groups_req_ns: 0,
+            live_jobs_req_ns: 0,
+            period_req_ns: 0,
+            period_start: 0,
+            pending: 0,
+            energy: None,
+            ag_periods: Vec::new(),
+            ag_at_ns: 0,
+            found: false,
+            no_token: false,
+            hint: Default::default(),
+            copy: None,
+            copy_at_ns: 0,
+        }
+    }
 }
 
 /// What the cards show of a host from the collector's copy.
@@ -368,8 +431,32 @@ fn connect_nonblocking(sa: &SocketAddr) -> std::io::Result<(TcpStream, bool)> {
 #[cfg(windows)]
 use crate::win::net::connect_nonblocking;
 
+/// Looking for daemons on the local network.
+struct Browse {
+    disc: crate::config::Discovery,
+    /// a browse in progress
+    rx: Option<mpsc::Receiver<Vec<crate::discovery::Found>>>,
+    /// when the next one is due (while the view is open)
+    next_ns: u64,
+    /// hosts added from browses
+    found: usize,
+}
+
+/// A host found, or one whose token turned up since: its number, its
+/// entry, and whether it is still without a token (not to be connected).
+pub type Added = (usize, CfgHost, bool);
+
+/// How often the fleet view looks for daemons again while it is open.
+const BROWSE_EVERY_NS: u64 = 120_000_000_000;
+
 pub struct Fleet {
     hosts: Vec<FHost>,
+    /// the number the next host found gets (the app's host list's length)
+    next_idx: usize,
+    /// [discovery] browse: None when off
+    browse: Option<Browse>,
+    /// hosts found and not yet taken by `take_added`
+    added: Vec<Added>,
     /// pollfd index (from the first fleet fd) -> host index, as filled by fds()
     fd_host: Vec<usize>,
     open: bool,
@@ -413,60 +500,8 @@ pub struct Fleet {
 impl Fleet {
     pub fn new(hosts: &[CfgHost]) -> Fleet {
         let extra = hosts.len().saturating_sub(MAX_HOSTS);
-        let hosts = hosts
-            .iter()
-            .take(MAX_HOSTS)
-            .enumerate()
-            .map(|(i, h)| FHost {
-                name: h.name.clone(),
-                addr: h.addr.clone(),
-                token: h.token.clone(),
-                hs: None,
-                idx: i,
-                conn: None,
-                res: None,
-                addrs: Vec::new(),
-                addr_i: 0,
-                pend: None,
-                pend_until_ns: 0,
-                state: HostState::Idle,
-                dir: Dir::default(),
-                info: Info::default(),
-                have: false,
-                live_seen: false,
-                last_t: 0,
-                last_frame_ns: 0,
-                reconnect_at_ns: 0,
-                backoff_ms: 0,
-                interval_s: 1,
-                dup: false,
-                prefilled: false,
-                filled: false,
-                h_cpu: Hist::default(),
-                h_gpu: Default::default(),
-                h_ram: Hist::default(),
-                h_watts: Hist::default(),
-                top_name: String::new(),
-                top_cpu: None,
-                top_req_ns: 0,
-                alerts_active: 0,
-                alerts_req_ns: 0,
-                frame_buf: Vec::new(),
-                agents: SubAnswer::default(),
-                jobs: SubAnswer::default(),
-                jobs_feed: Default::default(),
-                groups_req_ns: 0,
-                live_jobs_req_ns: 0,
-                period_req_ns: 0,
-                period_start: 0,
-                pending: 0,
-                energy: None,
-                ag_periods: Vec::new(),
-                ag_at_ns: 0,
-                copy: None,
-                copy_at_ns: 0,
-            })
-            .collect();
+        let next_idx = hosts.len();
+        let hosts = hosts.iter().take(MAX_HOSTS).enumerate().map(|(i, h)| FHost::new(h, i)).collect();
         Fleet {
             hosts,
             fd_host: Vec::new(),
@@ -491,7 +526,153 @@ impl Fleet {
             psort_rev: false,
             pscroll: Default::default(),
             copies: None,
+            next_idx,
+            browse: None,
+            added: Vec::new(),
         }
+    }
+
+    /// Look for daemons on the local network while the view is open
+    /// (`[discovery] browse`, `--discover`): at each open and every 2
+    /// minutes while it stays open.
+    pub fn set_browse(&mut self, d: &crate::config::Discovery) {
+        self.browse = Some(Browse { disc: d.clone(), rx: None, next_ns: 0, found: 0 });
+    }
+
+    /// A browse is due: start it on a thread of its own.
+    fn start_browse(&mut self) {
+        let Some(b) = self.browse.as_mut() else { return };
+        if b.rx.is_some() {
+            return;
+        }
+        b.next_ns = sys::mono_ns() + BROWSE_EVERY_NS;
+        let (tx, rx) = mpsc::channel();
+        let run = move || {
+            let _ = tx.send(crate::discovery::browse(crate::discovery::BROWSE_MS, crate::discovery::MAX_FOUND).unwrap_or_default());
+        };
+        if std::thread::Builder::new().name("fleet-browse".into()).spawn(run).is_ok() {
+            b.rx = Some(rx);
+        }
+    }
+
+    /// A finished browse (`wait`: block until it is, at most a second past
+    /// its time): its hosts merged in. True when any was added.
+    fn take_browse(&mut self, wait: bool) -> bool {
+        let Some(b) = self.browse.as_mut() else { return false };
+        let Some(rx) = &b.rx else { return false };
+        let found = if wait {
+            rx.recv_timeout(std::time::Duration::from_millis(crate::discovery::BROWSE_MS + 1000)).map_err(|_| ())
+        } else {
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return false,
+                r => r.map_err(|_| ()),
+            }
+        };
+        b.rx = None;
+        self.merge_found(found.unwrap_or_default())
+    }
+
+    /// Add the found daemons that are not this machine and not already
+    /// shown (by name, case ignored, address, or the name a host reported),
+    /// at most `discovery::MAX_FOUND` of them. One that wants a token gets
+    /// its key file or `[discovery] token`; without either it is shown as
+    /// found and never connected. True when any was added.
+    fn merge_found(&mut self, found: Vec<crate::discovery::Found>) -> bool {
+        let Some(b) = self.browse.as_mut() else { return false };
+        let local = crate::discovery::local_ips();
+        let mut added = false;
+        for f in found {
+            if f.addr.ip().is_loopback() || local.contains(f.addr.ip()) {
+                continue;
+            }
+            let addr = f.addr.to_string();
+            // a host found before, at a new address or port (DHCP, a
+            // restart): moved there and connected again
+            if let Some(h) = self.hosts.iter_mut().find(|h| h.found && h.name == f.name) {
+                if h.addr != addr {
+                    h.addr = addr;
+                    h.conn = None;
+                    h.hs = None;
+                    h.pend = None;
+                    h.res = None;
+                    h.addrs.clear();
+                    h.reconnect_at_ns = 0;
+                    h.backoff_ms = 0;
+                    if h.state != HostState::AuthFailed {
+                        h.state = HostState::Idle;
+                    }
+                    self.added.push((h.idx, CfgHost { name: h.name.clone(), addr: h.addr.clone(), token: h.token.clone() }, h.no_token));
+                    if self.open && !h.no_token && !h.dup {
+                        h.start_connect();
+                    }
+                }
+                continue;
+            }
+            if b.found >= crate::discovery::MAX_FOUND || self.hosts.len() >= MAX_HOSTS {
+                continue;
+            }
+            let sa = SocketAddr::V4(f.addr);
+            let alias = crate::discovery::safe_name(&f.name);
+            let shown = |h: &FHost| {
+                h.name.eq_ignore_ascii_case(&f.name)
+                    || h.name.eq_ignore_ascii_case(&alias)
+                    || h.addr == addr
+                    || h.addrs.contains(&sa)
+                    || h.info.get("host").is_some_and(|n| n.eq_ignore_ascii_case(&f.name))
+            };
+            if self.hosts.iter().any(shown) {
+                continue;
+            }
+            // a daemon with auth off is read without a token (one that does
+            // not load would stop the connection before it learns that)
+            let token = if f.auth { crate::discovery::token_for(&b.disc, &f.name) } else { String::new() };
+            let ch = CfgHost { name: f.name.clone(), addr, token };
+            let mut h = FHost::new(&ch, self.next_idx);
+            h.found = true;
+            h.no_token = f.auth && ch.token.is_empty();
+            if h.no_token {
+                h.hint = crate::discovery::token_hint(&b.disc, &f.name);
+            }
+            if self.open && !h.no_token {
+                h.start_connect();
+            }
+            self.added.push((h.idx, ch, h.no_token));
+            self.hosts.push(h);
+            self.next_idx += 1;
+            b.found += 1;
+            added = true;
+        }
+        self.refresh_tokens();
+        added
+    }
+
+    /// A found host without a token whose key file (or `[discovery]
+    /// token`) is there now: given it, and connected while the view is
+    /// open. Done at each open and after each browse, so saving the line
+    /// its card asks for is enough.
+    fn refresh_tokens(&mut self) {
+        let Some(b) = self.browse.as_ref() else { return };
+        for h in self.hosts.iter_mut().filter(|h| h.no_token) {
+            let token = crate::discovery::token_for(&b.disc, &h.name);
+            if token.is_empty() {
+                continue;
+            }
+            h.token = token;
+            h.no_token = false;
+            h.hint = Default::default();
+            self.added.push((h.idx, CfgHost { name: h.name.clone(), addr: h.addr.clone(), token: h.token.clone() }, false));
+            if self.open && h.conn.is_none() && h.pend.is_none() && h.res.is_none() {
+                h.start_connect();
+            }
+        }
+    }
+
+    /// The hosts found, or given a token, since the last call, in the order
+    /// their numbers were given (the app's host list takes them, so `1`-`9`,
+    /// a click and tab open them; one still without a token is not
+    /// connected there either).
+    pub fn take_added(&mut self) -> Vec<Added> {
+        std::mem::take(&mut self.added)
     }
 
     /// Read the collector's copies of the hosts that do not answer (at
@@ -518,10 +699,12 @@ impl Fleet {
     /// Start connecting to every host (non-blocking).
     pub fn open(&mut self) {
         self.open = true;
+        self.refresh_tokens();
+        self.start_browse();
         for h in &mut self.hosts {
             h.backoff_ms = 0;
             h.reconnect_at_ns = 0;
-            if h.conn.is_none() && h.pend.is_none() && h.res.is_none() && !h.dup {
+            if h.conn.is_none() && h.pend.is_none() && h.res.is_none() && !h.dup && !h.no_token {
                 h.hs = None;
                 h.start_connect();
             }
@@ -609,7 +792,10 @@ impl Fleet {
             return false;
         }
         let now = sys::mono_ns();
-        let mut changed = false;
+        let mut changed = self.take_browse(false);
+        if self.browse.as_ref().is_some_and(|b| b.rx.is_none() && now >= b.next_ns) {
+            self.start_browse();
+        }
         for h in &mut self.hosts {
             if h.dup {
                 continue;
@@ -673,6 +859,10 @@ impl Fleet {
         }
         let now = sys::mono_ns();
         let mut t: u64 = 1_000_000_000;
+        // a browse is checked for its answer every 100 ms
+        if self.browse.as_ref().is_some_and(|b| b.rx.is_some()) {
+            t = 100_000_000;
+        }
         for h in &self.hosts {
             if h.reconnect_at_ns != 0 {
                 t = t.min(h.reconnect_at_ns.saturating_sub(now));
@@ -691,13 +881,15 @@ impl Fleet {
     /// Headless: wait until every visible host has a live frame (or failed),
     /// at most `ms`.
     pub fn gather(&mut self, ms: u64) {
+        // the hosts a browse finds first (they start connecting as added)
+        self.take_browse(true);
         let until = sys::mono_ns() + ms * 1_000_000;
         let mut pfds = Vec::new();
         while sys::mono_ns() < until {
             let mut done = true;
             let mut resolving = false;
             for h in &mut self.hosts {
-                if !h.dup && !(h.live_seen && h.filled) && !matches!(h.state, HostState::Down | HostState::AuthFailed) {
+                if !h.dup && !h.no_token && !(h.live_seen && h.filled) && !matches!(h.state, HostState::Down | HostState::AuthFailed) {
                     done = false;
                 }
                 if h.res.is_some() {
@@ -851,7 +1043,7 @@ impl Fleet {
             if on {
                 return Some(true);
             }
-            if h.info.get("host").is_none() && !matches!(h.state, HostState::Down | HostState::AuthFailed) {
+            if h.info.get("host").is_none() && !h.no_token && !matches!(h.state, HostState::Down | HostState::AuthFailed) {
                 pending = true;
             }
         }
@@ -1326,6 +1518,9 @@ pub(crate) fn draw_sub(f: &mut Fleet, cx: &Ctx, s: &mut Screen) {
 
 fn state_label(h: &FHost) -> (super::SBuf<64>, bool) {
     let now = sys::mono_ns();
+    if h.no_token {
+        return (sf!(64, "found, no token"), true);
+    }
     match h.state {
         HostState::Live if h.have && h.live_seen => {
             let age = now.saturating_sub(h.last_frame_ns) / 1_000_000_000;
@@ -1355,6 +1550,10 @@ fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize) {
     let name = super::cut(&name, r.w.saturating_sub(6));
     let mut x = 2;
     x += tag(cx, s, r, x, 0, col, &[(num, cx.hi_st()), (name, cx.title_st())], false);
+    // found on the network, not in [hosts]
+    if h.found && r.w > x + 20 {
+        x += tag(cx, s, r, x, 0, col, &[("found", cx.gtext())], false);
+    }
     if h.alerts_active > 0 && r.w > x + 8 {
         x += tag(cx, s, r, x, 0, col, &[(&sf!(16, "!{}", h.alerts_active), cx.warn_st())], false);
     }
@@ -1405,6 +1604,19 @@ fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize) {
     }
     let in_ = cx.reg(r).sub(1, 1, r.w - 2, r.h - 2);
     if in_.r.w == 0 || in_.r.h == 0 {
+        return;
+    }
+    if h.no_token {
+        // the command to give it a token (not at privacy 1: it names hosts)
+        let mut lines: Vec<&str> = vec![&sl];
+        if cx.privacy == 0 {
+            lines.extend(h.hint.iter().map(String::as_str));
+        }
+        let top = in_.r.h.saturating_sub(lines.len()) / 2;
+        for (i, l) in lines.iter().enumerate().take(in_.r.h) {
+            let m = super::cut(l, in_.r.w);
+            in_.text(s, (in_.r.w - ulen(m)) / 2, top + i, m, if i == 0 { cx.warn_st() } else { cx.gtext() });
+        }
         return;
     }
     if let Some(c) = h.copy.as_deref().filter(|_| h.copy_shown()) {
@@ -2092,5 +2304,94 @@ mod tests {
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None);
         assert!(screen_line(&s, s.h - 1).contains("+4 not shown"));
+    }
+
+    fn found(name: &str, addr: &str, auth: bool) -> crate::discovery::Found {
+        crate::discovery::Found { name: name.into(), addr: addr.parse().unwrap(), proto: 3, auth }
+    }
+
+    #[test]
+    fn fleet_found_hosts_are_merged_once_and_one_without_a_token_is_never_connected() {
+        let dir = std::env::temp_dir().join(format!("bedside-fleet-found-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("gpu-box"), "laptop 00\n").unwrap();
+        let hs = hosts(&[("local", "/x"), ("nas", "192.0.2.30:7777")]);
+        let mut f = Fleet::new(&hs);
+        // off unless asked for
+        assert!(!f.merge_found(vec![found("gpu-box", "192.0.2.20:7777", true)]));
+        let d = crate::config::Discovery { browse: true, keys: dir.clone(), ..Default::default() };
+        f.set_browse(&d);
+        f.hosts[0].info.set(b"host=mac\n");
+        let list = vec![
+            found("NAS", "192.0.2.31:7777", true),    // a [hosts] name (case ignored)
+            found("other", "192.0.2.30:7777", false), // a [hosts] address
+            found("mac", "192.0.2.10:7777", true),    // the name a shown host reported
+            found("self", "127.0.0.1:7777", true),    // this machine
+            found("gpu-box", "192.0.2.20:7777", true),
+            found("pi", "192.0.2.40:7777", true),
+            found("open", "192.0.2.50:7777", false),
+        ];
+        assert!(f.merge_found(list.clone()));
+        let names: Vec<(&str, usize, bool, bool)> = f.hosts.iter().map(|h| (h.name.as_str(), h.idx, h.found, h.no_token)).collect();
+        assert_eq!(names, [("local", 0, false, false), ("nas", 1, false, false), ("gpu-box", 2, true, false), ("pi", 3, true, true), ("open", 4, true, false)]);
+        assert_eq!(f.hosts[2].token, format!("file:{}", dir.join("gpu-box").display()));
+        assert!(f.hosts[3].token.is_empty() && f.hosts[4].token.is_empty());
+        assert!(
+            f.hosts[3].hint[0].contains("bedside token add") && f.hosts[3].hint[1].ends_with(&format!("{}pi", std::path::MAIN_SEPARATOR)),
+            "{:?}",
+            f.hosts[3].hint
+        );
+        // the app's host list takes them in their numbers' order, once
+        let added: Vec<String> = f.take_added().into_iter().map(|(i, h, nt)| format!("{i} {} {} {nt}", h.name, h.addr)).collect();
+        assert_eq!(added, ["2 gpu-box 192.0.2.20:7777 false", "3 pi 192.0.2.40:7777 true", "4 open 192.0.2.50:7777 false"]);
+        assert!(f.take_added().is_empty());
+        // a second browse adds nothing new
+        assert!(!f.merge_found(list));
+        assert_eq!(f.hosts.len(), 5);
+        // opening connects to the others, never to the one without a token
+        f.open();
+        assert!(f.hosts[2].res.is_some() || f.hosts[2].pend.is_some() || f.hosts[2].state != HostState::Idle);
+        let pi = &f.hosts[3];
+        assert!(pi.res.is_none() && pi.pend.is_none() && pi.conn.is_none() && pi.state == HostState::Idle);
+        f.close();
+        // its card says so, with the command (not at privacy 1)
+        let mut s = Screen::default();
+        s.resize(120, 40);
+        s.clear();
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None);
+        let all: String = (0..s.h).map(|y| screen_line(&s, y) + "\n").collect();
+        assert!(all.contains("found, no token") && all.contains("bedside token add") && all.contains("found"), "{all}");
+        assert_eq!(s.clipped, 0);
+        // saving its key file is enough: the next open gives it the token
+        std::fs::write(dir.join("pi"), "laptop 00\n").unwrap();
+        f.open();
+        assert!(!f.hosts[3].no_token && f.hosts[3].token.ends_with("pi"));
+        assert!(f.hosts[3].res.is_some() || f.hosts[3].pend.is_some() || f.hosts[3].state != HostState::Idle);
+        let added = f.take_added();
+        assert_eq!(added.len(), 1);
+        assert_eq!((added[0].0, added[0].1.name.as_str(), added[0].2), (3, "pi", false));
+        f.close();
+        // a daemon with auth off gets no token, even with [discovery] token set
+        let mut g = Fleet::new(&hosts(&[("local", "/x")]));
+        g.set_browse(&crate::config::Discovery { token: "env:BEDSIDE_NO_SUCH_VAR".into(), ..Default::default() });
+        g.merge_found(vec![found("open", "192.0.2.50:7777", false), found("locked", "192.0.2.51:7777", true)]);
+        assert_eq!((g.hosts[1].token.as_str(), g.hosts[2].token.as_str()), ("", "env:BEDSIDE_NO_SUCH_VAR"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fleet_found_hosts_are_capped() {
+        let mut f = Fleet::new(&hosts(&[("local", "/x")]));
+        f.set_browse(&crate::config::Discovery { browse: true, ..Default::default() });
+        let list: Vec<_> = (0..100).map(|i| found(&format!("h{i}"), &format!("192.0.2.{i}:7777"), false)).collect();
+        f.merge_found(list);
+        assert_eq!(f.hosts.len(), 1 + crate::discovery::MAX_FOUND);
+        let list: Vec<_> = (0..10).map(|i| found(&format!("k{i}"), &format!("198.51.100.{i}:7777"), false)).collect();
+        assert!(!f.merge_found(list), "the cap holds across browses");
+        // one found before, now at another address: moved, not added
+        f.merge_found(vec![found("h3", "192.0.2.203:7788", false)]);
+        assert_eq!(f.hosts.len(), 1 + crate::discovery::MAX_FOUND);
+        assert_eq!(f.hosts[4].addr, "192.0.2.203:7788");
+        assert_eq!(f.take_added().last().map(|(i, h, _)| (*i, h.addr.clone())), Some((4, "192.0.2.203:7788".into())));
     }
 }

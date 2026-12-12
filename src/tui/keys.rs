@@ -739,10 +739,33 @@ impl<'c> State<'c> {
             return;
         }
         let copies = (cfg!(feature = "collector") && self.cfg.collector.on()).then(|| self.cfg.collector_dir());
-        let f = self.fleet.get_or_insert_with(|| Box::new(fleet::Fleet::new(&self.hosts)));
+        let f = self.fleet.get_or_insert_with(|| {
+            let mut f = Box::new(fleet::Fleet::new(&self.hosts));
+            if self.discover {
+                f.set_browse(&self.cfg.discovery);
+            }
+            f
+        });
         f.copies = copies;
         f.open();
         self.show_fleet = true;
+    }
+
+    /// The fleet view's hosts found, or given a token, since the last call:
+    /// into the host list at their numbers.
+    pub(super) fn take_found(&mut self, added: Vec<fleet::Added>) {
+        for (i, h, no_token) in added {
+            match i.cmp(&self.hosts.len()) {
+                std::cmp::Ordering::Less => self.hosts[i] = h,
+                std::cmp::Ordering::Equal => self.hosts.push(h),
+                // numbers are handed out in order: never past the end
+                std::cmp::Ordering::Greater => continue,
+            }
+            self.no_token.retain(|&x| x != i);
+            if no_token {
+                self.no_token.push(i);
+            }
+        }
     }
 
     fn next_host(&mut self) {

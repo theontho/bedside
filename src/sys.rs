@@ -525,6 +525,25 @@ pub fn hostname() -> String {
 /// every IPv4 address of this machine's interfaces, in getifaddrs order.
 #[cfg(unix)]
 pub fn for_each_ipv4(mut f: impl FnMut(&std::ffi::CStr, [u8; 4])) {
+    for_each_ipv4_net(|name, a, _| f(name, a));
+}
+
+/// Every IPv4 address of this machine's interfaces with its netmask.
+#[cfg(unix)]
+pub fn ipv4_nets() -> Vec<(std::net::Ipv4Addr, std::net::Ipv4Addr)> {
+    let mut out = Vec::new();
+    for_each_ipv4_net(|_, a, m| out.push((a.into(), m.into())));
+    out
+}
+
+#[cfg(windows)]
+pub fn ipv4_nets() -> Vec<(std::net::Ipv4Addr, std::net::Ipv4Addr)> {
+    crate::win::ipv4_nets()
+}
+
+/// for_each_ipv4 with each address's netmask (all ones when there is none).
+#[cfg(unix)]
+fn for_each_ipv4_net(mut f: impl FnMut(&std::ffi::CStr, [u8; 4], [u8; 4])) {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills `head` with a list we free below.
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
@@ -544,8 +563,10 @@ pub fn for_each_ipv4(mut f: impl FnMut(&std::ffi::CStr, [u8; 4])) {
             continue;
         }
         let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+        // SAFETY: a non-null ifa_netmask of an AF_INET address is a sockaddr_in.
+        let mask = if ifa.ifa_netmask.is_null() { [255; 4] } else { unsafe { &*(ifa.ifa_netmask as *const libc::sockaddr_in) }.sin_addr.s_addr.to_ne_bytes() };
         // SAFETY: ifa_name is a NUL-terminated C string.
-        f(unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }, sin.sin_addr.s_addr.to_ne_bytes());
+        f(unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }, sin.sin_addr.s_addr.to_ne_bytes(), mask);
     }
     // SAFETY: head came from getifaddrs and is freed once.
     unsafe { libc::freeifaddrs(head) };

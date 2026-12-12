@@ -813,3 +813,20 @@ fn fleet_table_and_period_view_keep_their_last_rows_above_the_touch_dock() {
         st.on_keys(b"e");
     }
 }
+
+#[test]
+fn a_found_host_without_a_token_is_not_connected_from_the_host_view() {
+    let cfg = Config::default();
+    let mut st = State::new(&cfg);
+    st.hosts.push(Host { name: "local".into(), addr: "/nonexistent".into(), token: String::new() });
+    // the fleet hands over a found host without a token, then the same
+    // one with its token
+    let h = Host { name: "pi".into(), addr: "192.0.2.40:7777".into(), token: String::new() };
+    st.take_found(vec![(1, h.clone(), true), (5, h.clone(), false)]);
+    assert_eq!((st.hosts.len(), st.no_token.as_slice()), (2, &[1][..]), "a number past the end is dropped");
+    st.host_i = 1;
+    st.connect_host();
+    assert!(st.conn.is_none() && st.auth_err.as_deref().is_some_and(|e| e.contains("no token")), "{:?}", st.auth_err);
+    st.take_found(vec![(1, Host { token: "file:/k/pi".into(), ..h }, false)]);
+    assert!(st.no_token.is_empty() && st.hosts[1].token == "file:/k/pi");
+}

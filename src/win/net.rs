@@ -5,7 +5,7 @@
 use super::ffi::*;
 use crate::sys::RawFd;
 use std::io;
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::os::windows::io::FromRawSocket;
 
 fn startup() {
@@ -33,6 +33,38 @@ fn set_nonblocking(s: SOCKET, nb: bool) -> io::Result<()> {
     let mut v = nb as u32;
     // SAFETY: FIONBIO takes a u32.
     if unsafe { ioctlsocket(s, FIONBIO, &mut v) } != 0 { Err(last_err()) } else { Ok(()) }
+}
+
+/// A UDP socket on `port` of every IPv4 address, shared with other sockets
+/// that set SO_REUSEADDR (the system's multicast DNS responder).
+pub fn shared_udp(port: u16) -> io::Result<UdpSocket> {
+    startup();
+    // SAFETY: WSASocketW with no protocol info.
+    let s = unsafe { WSASocketW(AF_INET, SOCK_DGRAM, 0, std::ptr::null_mut(), 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT) };
+    if s == INVALID_SOCKET {
+        return Err(last_err());
+    }
+    // SAFETY: s is a fresh socket we own.
+    let sock = unsafe { UdpSocket::from_raw_socket(s as u64) };
+    let one: i32 = 1;
+    // SAFETY: SO_REUSEADDR takes a BOOL (i32).
+    if unsafe { setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (&one as *const i32).cast(), 4) } != 0 {
+        return Err(last_err());
+    }
+    let sa = sockaddr_in { sin_family: AF_INET as u16, sin_port: port.to_be(), sin_addr: [0; 4], sin_zero: [0; 8] };
+    // SAFETY: sa is a valid sockaddr_in.
+    if unsafe { bind(s, (&sa as *const sockaddr_in).cast(), std::mem::size_of::<sockaddr_in>() as i32) } != 0 {
+        return Err(last_err());
+    }
+    Ok(sock)
+}
+
+/// Send multicast from `sock` out of the interface with address `ip`.
+pub fn set_multicast_if(sock: &UdpSocket, ip: Ipv4Addr) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    let a = ip.octets();
+    // SAFETY: IP_MULTICAST_IF takes an IN_ADDR (4 bytes, network order).
+    if unsafe { setsockopt(sock.as_raw_socket() as SOCKET, IPPROTO_IP, IP_MULTICAST_IF, a.as_ptr().cast(), 4) } != 0 { Err(last_err()) } else { Ok(()) }
 }
 
 /// listen() again with a shorter queue (Windows takes the new length while
