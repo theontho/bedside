@@ -1125,6 +1125,11 @@ mod tests {
         assert_eq!(parse_iso("2026-13-08T10:11:12Z"), None);
         assert_eq!(parse_iso("yesterday"), None);
         assert_eq!(parse_iso("2026-12-08T10:1"), None);
+        // signs are not digits (fuzz/agent_lines found "-026-12-08T10:00:00Z"
+        // parsed as the year -26)
+        assert_eq!(parse_iso("-026-12-08T10:00:00Z"), None);
+        assert_eq!(parse_iso("2026-+1-08T10:00:00Z"), None);
+        assert_eq!(parse_iso("2026-12-08T10:00:00+-1:00"), None);
     }
 
     /// One Claude response is split over several lines with the same usage:
