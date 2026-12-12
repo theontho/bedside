@@ -1,7 +1,10 @@
 # Native Windows 11 Shootout (No WSL2)
 
+> The ports, the harness and the measurement scripts named here (`testlangs/...`, `tools/shootout/...`) now live in
+> [bedside-testlangs](https://github.com/theontho/bedside-testlangs); this repository keeps the results.
+
 This report benchmarks root `bedside.exe` (Rust) and all fourteen native Windows
-11 language ports in [testlangs/](../testlangs/README.md) side-by-side on
+11 language ports in [testlangs/](https://github.com/theontho/bedside-testlangs/blob/main/testlangs/README.md) side-by-side on
 Windows 11 x86_64 with **no WSL2** and **no administrator/UAC privileges**:
 
 - **15 runnable implementations**: `bedside` (root Rust), `rust`, `zig`, `c`,
@@ -19,9 +22,9 @@ All raw and summary CSVs are checked into [docs/shootout/](shootout/):
 - [binaries-win.csv](shootout/binaries-win.csv)
 - [builds-win.csv](shootout/builds-win.csv)
 
-The benchmark runner is [tools/shootout/win_shootout.py](../tools/shootout/win_shootout.py),
-using the user-level toolchain manifest [tools/shootout/win-toolchains.json](../tools/shootout/win-toolchains.json)
-and PowerShell helper [tools/shootout/win-env.ps1](../tools/shootout/win-env.ps1).
+The benchmark runner is [tools/shootout/win_shootout.py](https://github.com/theontho/bedside-testlangs/blob/main/tools/shootout/win_shootout.py),
+using the user-level toolchain manifest [tools/shootout/win-toolchains.json](https://github.com/theontho/bedside-testlangs/blob/main/tools/shootout/win-toolchains.json)
+and PowerShell helper [tools/shootout/win-env.ps1](https://github.com/theontho/bedside-testlangs/blob/main/tools/shootout/win-env.ps1).
 
 ---
 
@@ -270,14 +273,14 @@ Windows parity is verified directly by `tools/shootout/win_shootout.py`.
 ### Blocked Languages (Documented in W-DESKTO-1248)
 
 1. **Swift (`testlangs/swift`) — Blocked (user-level toolchain unavailable)**
-   - See [testlangs/swift/docs/WINDOWS.md](../testlangs/swift/docs/WINDOWS.md).
+   - See [testlangs/swift/docs/WINDOWS.md](https://github.com/theontho/bedside-testlangs/blob/main/testlangs/swift/docs/WINDOWS.md).
    - Swift 6.4.3 for Windows is distributed only as a WiX Burn `.exe` installer
      (no portable zip) and requires Visual Studio 2022/Build Tools (MSVC
      `VC.Tools`) plus the Windows 11 SDK (`ucrt`/`um`/`shared` headers and
      import libraries), which require administrator/UAC installation and are
      absent on this host. MinGW-w64 is not a supported Swift Windows target.
 2. **Objective-C (`testlangs/objc`) — Blocked (user-level ARC + Foundation runtime unavailable)**
-   - See [testlangs/objc/docs/WINDOWS.md](../testlangs/objc/docs/WINDOWS.md).
+   - See [testlangs/objc/docs/WINDOWS.md](https://github.com/theontho/bedside-testlangs/blob/main/testlangs/objc/docs/WINDOWS.md).
    - `testlangs/objc` uses modern Objective-C ARC (`-fobjc-arc`), blocks
      (`-fblocks`), and Foundation (`gnustep-base` on `libobjc2`). Host probes
      confirmed WinLibs MinGW-w64 GCC 16.2.0 rejects `-fobjc-arc` and lacks
