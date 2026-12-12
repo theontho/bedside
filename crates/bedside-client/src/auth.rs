@@ -724,12 +724,22 @@ mod tests {
         // a daemon that offers: the Noise message instead of the HMAC
         let mut offer = Vec::new();
         encode_challenge_caps(&mut offer, Mode::Required, Some(&N1), 1);
-        let mut hs = Handshake::with_key(Some(key)).with_encrypt(Encrypt::On);
+        let mut hs = Handshake::with_key(Some(key.clone())).with_encrypt(Encrypt::On);
         hs.first_frame(&mut Vec::new());
         let mut out = Vec::new();
         assert!(matches!(hs.on_frame(resp::CHALLENGE, &offer[5..], &mut out), Ok(None)));
         let want = if cfg!(feature = "encrypt") { b'x' } else { req::RESPONSE };
         assert_eq!(out[4], want);
+        // a daemon that requires it: a build that cannot encrypt says so
+        // where the host asked for encryption
+        let r = hs.on_frame(bedside_proto::resp::ERR, b"EncryptRequired", &mut out);
+        if cfg!(feature = "encrypt") {
+            assert!(matches!(r, Err(AuthError::EncryptRequired)), "{r:?}");
+        } else {
+            assert!(matches!(r, Err(AuthError::NoEncrypt)), "{r:?}");
+        }
+        let mut hs = Handshake::with_key(Some(key));
+        hs.first_frame(&mut Vec::new());
         assert!(matches!(hs.on_frame(bedside_proto::resp::ERR, b"EncryptRequired", &mut out), Err(AuthError::EncryptRequired)));
     }
 

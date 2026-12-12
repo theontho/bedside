@@ -132,7 +132,7 @@ jobs:
             agents,jobs,tui,net      # the default set without storage
             storage,net,alerts       # bedside-lite (release.yml)
             encrypt                  # TCP encryption alone (turns on net)
-            agents,jobs,tui,net,storage,alerts,encrypt   # the default set and encryption
+            agents,jobs,tui,net,storage,alerts,collector,encrypt   # the default set and encryption
           )
           for f in "${sets[@]}"; do
             echo "::group::--no-default-features --features '$f'"
