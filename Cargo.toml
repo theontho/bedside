@@ -4,6 +4,8 @@
 # daemon). All three share one version and are published together.
 [workspace]
 members = [".", "crates/bedside-proto", "crates/bedside-client"]
+# the cargo-fuzz targets are their own workspace (docs/FUZZING.md)
+exclude = ["fuzz"]
 resolver = "3"
 
 [workspace.package]
@@ -28,6 +30,10 @@ sha2 = { version = "0.11", default-features = false }
 # Lints that clippy 1.96 reports on code that predates CI running clippy at
 # the root. manual_clamp and neg_cmp_op_on_partial_ord would change NaN
 # handling if "fixed" (clamp passes NaN through; .max().min() does not).
+# `fuzzing`: set by cargo fuzz for the targets in fuzz/ (docs/FUZZING.md)
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
 [workspace.lints.clippy]
 manual_clamp = "allow"
 neg_cmp_op_on_partial_ord = "allow"

@@ -1,0 +1,7 @@
+‚{"session":"s","cwd":"/a \"b\"\tc","branch":"main","model":"m","title":"t Ã©","sub":true,"seq":7,"first":1796724000,"last":1796724600,"ids":["x/y"],"tot":[1,2,3,4,5],"sum":[1,2,3,4,5],"cost":0.5,"costs":[["m",0.25],["n \"q\"",0.0000001]],"logged":[["m",0.75]],"adj":[["m",0.5]],"pending":true,"foreign":true,"open":true,"bg":2}
+{"type":"session","version":3,"id":"p-1","timestamp":"2026-12-08T10:00:00.000Z","cwd":"/home/u/p"}
+{"type":"model_change","modelId":"claude-sonnet-5","timestamp":"2026-12-08T10:00:01.000Z"}
+{"type":"message","id":"m1","timestamp":"2026-12-08T10:00:05.000Z","message":{"role":"assistant","model":"some-model","provider":"x","usage":{"input":100,"output":20,"cacheRead":300,"cacheWrite":0,"reasoning":5,"totalTokens":420,"cost":{"total":0.0125}}}}
+{"type":"message","id":"m3","message":{"role":"assistant","model":"claude-opus-5-5","timestamp":1796724005000,"usage":{"input":100,"output":20,"cacheRead":300,"cacheWrite":7}}}
+{"type":"message","id":"m4","parentId":"m3","timestamp":"2026-12-08T10:00:06.000Z","message":{"role":"toolResult","toolCallId":"c1"}}
+{"type":"session","version":3,"id":"p-2","cwd":"/home/u/p","parentSession":"/home/u/.pi/agent/sessions/x/2026_p-1.jsonl"}

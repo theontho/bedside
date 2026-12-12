@@ -1,0 +1,1 @@
+{"type":"cost-state","sessionId":"s-1","totalCostUSD":9,"modelUsage":{"claude-opus-5-5":{"inputTokens":10,"outputTokens":20,"cacheReadInputTokens":30,"cacheCreationInputTokens":1000000,"cacheCreationEphemeral5mInputTokens":0,"cacheCreationEphemeral1hInputTokens":1000000,"webSearchRequests":1,"costUSD":8},"x-model":{"costUSD":1}},"hasUnknownModelCost":false}

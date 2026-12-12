@@ -7,6 +7,9 @@
     not(all(feature = "agents", feature = "jobs", feature = "tui", feature = "net", feature = "storage", feature = "alerts")),
     allow(dead_code, unused_imports)
 )]
+// fuzz/ builds this source as a library for its targets (`--cfg fuzzing`),
+// which reach only the `fuzzing` module's entry points
+#![cfg_attr(fuzzing, allow(dead_code, unused_imports))]
 #[cfg(feature = "agents")]
 mod agents;
 #[cfg(feature = "alerts")]
@@ -22,6 +25,10 @@ mod daemon;
 mod db;
 mod energy;
 mod features;
+/// The fuzz targets' entry points (fuzz/, docs/FUZZING.md).
+#[cfg(any(test, fuzzing))]
+#[doc(hidden)]
+pub mod fuzzing;
 #[cfg(feature = "jobs")]
 mod jobgpu;
 // the job tracker runs on Linux only (cgroup v2); elsewhere it is compiled for tests

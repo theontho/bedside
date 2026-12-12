@@ -603,6 +603,27 @@ fn read_all(f: &File) -> Vec<u8> {
     v
 }
 
+/// Fuzzing (`fuzz/fuzz_targets/opencode.rs`): `out` as the output of the
+/// probe and of a query, through what the tracker does with them: the
+/// schema, the rows, the cursor and the next query's SQL.
+#[cfg(any(test, fuzzing))]
+pub fn fuzz_output(out: &[u8]) {
+    let rows = split_rows(out);
+    let schema = schema_of(&rows).unwrap_or(Schema { msg: "message", typed: false, ses: Some("session"), dir: true, parent: true, title: true });
+    let now = 1_796_724_000;
+    let mut db = Db::new(PathBuf::from("/nonexistent/opencode.db"), std::env::temp_dir());
+    db.cursor = (now - 30 * 86400) * 1000;
+    let lo = db.cursor - LOOKBACK_MS;
+    let f = db.take(parse_rows(&rows));
+    for m in &f.msgs {
+        assert!(m.completed_ms > 0 && m.usage.cost.is_none_or(|c| c.is_finite() && c >= 0.0), "{m:?}");
+    }
+    // a full batch pages on from its last row, which the query's WHERE
+    // keeps at or after its bound
+    let after = f.msgs.last().map(|m| (m.completed_ms, m.id.clone())).filter(|a| a.0 >= lo);
+    let _ = query_sql(&schema, db.cursor - LOOKBACK_MS, after.as_ref(), now * 1000 - ACTIVE_MS);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

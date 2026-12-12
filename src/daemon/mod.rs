@@ -590,6 +590,90 @@ pub fn main(cfg: &Config) -> io::Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------- fuzzing
+
+/// Fuzzing (`fuzz/fuzz_targets/daemon_requests.rs`): answer `data` as the
+/// requests of one client of a daemon kept for the whole run (auth =
+/// required, an hour and a half of history). `data` is a flags byte (bit
+/// 0: the client came in over TCP, so the handshake gate is in front),
+/// the client's IPv4 address, then frames as `u8` type, `u16` length and
+/// payload, sent with the protocol's `u32` length. Requests that read the
+/// machine rather than bytes (`p`, `n`) and `l` are sent as `i`.
+#[cfg(any(test, fuzzing))]
+pub fn fuzz_requests(data: &[u8]) {
+    use crate::codec::{Put, Reader};
+    use std::cell::RefCell;
+    use std::sync::atomic::AtomicU32;
+    static N: AtomicU32 = AtomicU32::new(0);
+    thread_local! {
+        static D: RefCell<Option<Daemon<'static>>> = const { RefCell::new(None) };
+    }
+    let Some((&flags, rest)) = data.split_first() else { return };
+    let mut r = Reader::new(rest);
+    let Ok(ip) = r.take(4) else { return };
+    let ip = std::net::Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3]);
+    let mut inbuf = Vec::new();
+    while let (Ok(ty), Ok(len)) = (r.byte(), r.u16le()) {
+        let payload = r.take((len as usize).min(r.rest())).unwrap_or(&[]);
+        let ty = match ty {
+            proto::req::PROCS | proto::req::SENSORS | proto::req::RELOAD => proto::req::INFO,
+            t => t,
+        };
+        inbuf.u32le(1 + payload.len() as u32);
+        inbuf.push(ty);
+        inbuf.extend_from_slice(payload);
+    }
+    D.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let d = slot.get_or_insert_with(|| {
+            let root = std::env::temp_dir().join(format!("bedside-fuzz-daemon-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+            let _ = std::fs::remove_dir_all(&root);
+            let cfg = Config {
+                data_dir: root.clone(),
+                interval: 1,
+                jobs: false,
+                agents: false,
+                tokens: root.join("tokens"),
+                auth: "required".into(),
+                ..Config::default()
+            };
+            auth::write_tokens(&cfg.tokens, &[auth::Token { name: "fuzz".into(), secret: [0x5a; 32], extra: String::new() }]).expect("tokens file");
+            let cfg: &'static Config = Box::leak(Box::new(cfg));
+            let mut d = Daemon::new(cfg).expect("daemon");
+            for (name, scale) in [("cpu", 100), ("mem.used", 1), ("c.0", 100), ("p.sys", 1000)] {
+                d.reg.add(name, scale);
+            }
+            // sealed chunks, rollups and the open hour for queries to read
+            let now = sys::now();
+            for k in 0..90i64 {
+                let vals: Vec<i64> = (0..d.reg.count() as i64).map(|i| if (i + k) % 7 == 0 { MISSING } else { i * 1000 + k * k }).collect();
+                let _ = d.db.append(&mut d.reg, now - 5400 + k * 60, &vals);
+            }
+            d.build_info();
+            d
+        });
+        // each input on its own: no failed attempts from earlier ones
+        d.limiter = auth::Limiter::default();
+        let Ok((peer, stream)) = sys::LocalStream::pair() else { return };
+        let _ = stream.set_nonblocking(true);
+        let tcp = flags & 1 != 0;
+        let mut c = Client::new(proto::Stream::Local(stream), tcp, sys::mono_ns());
+        if tcp {
+            c.peer = Some(ip.into());
+        }
+        c.admit(d.mode);
+        c.inbuf = inbuf;
+        c.eof = true;
+        d.clients.push(c);
+        let i = d.clients.len() - 1;
+        d.answer(i);
+        d.clients.pop();
+        // the peer goes last: writing to a closed socket raises SIGPIPE,
+        // which a fuzz target does not ignore
+        drop(peer);
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

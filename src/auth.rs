@@ -410,6 +410,15 @@ pub fn token_cmd(path: &Path, args: &[String]) -> io::Result<()> {
     }
 }
 
+/// A tokens file's text.
+pub fn tokens_text(list: &[Token]) -> String {
+    let mut text = String::from("# bedside API tokens: NAME SECRET [added=DATE]. Keep this file mode 0600.\n");
+    for t in list {
+        text += &format!("{} {}{}{}\n", t.name, hex(&t.secret), if t.extra.is_empty() { "" } else { " " }, t.extra);
+    }
+    text
+}
+
 /// Replace the tokens file atomically (temporary file, fsync, rename), mode 0600.
 pub fn write_tokens(path: &Path, list: &[Token]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
@@ -417,10 +426,7 @@ pub fn write_tokens(path: &Path, list: &[Token]) -> io::Result<()> {
             sys::mkdirp(dir)?;
         }
     }
-    let mut text = String::from("# bedside API tokens: NAME SECRET [added=DATE]. Keep this file mode 0600.\n");
-    for t in list {
-        text += &format!("{} {}{}{}\n", t.name, hex(&t.secret), if t.extra.is_empty() { "" } else { " " }, t.extra);
-    }
+    let text = tokens_text(list);
     let tmp = path.with_extension("tmp");
     let _ = std::fs::remove_file(&tmp);
     let mut f = sys::private(std::fs::OpenOptions::new().write(true).create_new(true)).open(&tmp)?;
