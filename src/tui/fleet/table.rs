@@ -12,8 +12,8 @@
 //! start so its answer is told apart from the cards' history).
 use super::super::SBuf;
 use super::*;
-use crate::agents::report::{count, money};
 use crate::json::{self, Value};
+use crate::textfmt::{count, money};
 
 /// How often the period view asks each host.
 pub(crate) const PERIOD_EVERY_NS: u64 = 60_000_000_000;

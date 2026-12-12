@@ -24,7 +24,7 @@ mod conn;
 use api::auth_setup;
 use conn::{Client, Listener, listen_local, listen_tcp, sweep_idle};
 
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+use crate::sys::VERSION;
 /// Requests are not answered while more than this much output is unread;
 /// one answer (at most `proto::MAX_FRAME`) may go beyond it.
 const MAX_OUT: usize = 8 << 20;

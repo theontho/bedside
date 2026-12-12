@@ -18,7 +18,6 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{self, Write as _};
-use std::ops::Deref;
 use std::sync::atomic::Ordering;
 use term::{Color, Screen, Style};
 
@@ -48,7 +47,6 @@ use app::*;
 pub use app::{ZOOM_LEVELS, dump_size, main};
 use conn::*;
 use draw::*;
-pub(crate) use fmt::human;
 use fmt::*;
 use keys::*;
 use model::*;

@@ -7,6 +7,10 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// bedside's version (Cargo.toml), shown by `--version`, the daemon's info
+/// answer and the TUI help.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub const IS_LINUX: bool = cfg!(target_os = "linux");
 pub const IS_MACOS: bool = cfg!(target_os = "macos");
 pub const IS_WINDOWS: bool = cfg!(windows);

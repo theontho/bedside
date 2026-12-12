@@ -215,7 +215,7 @@ pub fn cwd(pid: i32) -> String {
 #[cfg(target_os = "macos")]
 pub fn table() -> Vec<PInfo> {
     use crate::collect::darwin as d;
-    let mut t = crate::jobs::ProcTable::default();
+    let mut t = crate::rusage::ProcTable::default();
     if !t.load() {
         return Vec::new();
     }
@@ -269,12 +269,12 @@ pub fn cwd(pid: i32) -> String {
 }
 
 #[cfg(target_os = "macos")]
-pub struct Usage(crate::jobs::RusageReader);
+pub struct Usage(crate::rusage::RusageReader);
 
 #[cfg(target_os = "macos")]
 impl Usage {
     pub fn new() -> Self {
-        Usage(crate::jobs::RusageReader::new())
+        Usage(crate::rusage::RusageReader::new())
     }
     pub fn read(&mut self, p: &PInfo) -> Option<(u64, u64)> {
         let u = self.0.read(p.pid)?;

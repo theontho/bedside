@@ -3,45 +3,7 @@
 use super::*;
 use std::fmt;
 
-/// Fixed-capacity string formatted on the stack (output is cut at a char
-/// boundary when it does not fit).
-pub(crate) struct SBuf<const N: usize> {
-    b: [u8; N],
-    pub(super) n: usize,
-}
-
-impl<const N: usize> SBuf<N> {
-    pub fn new() -> Self {
-        SBuf { b: [0; N], n: 0 }
-    }
-}
-
-impl<const N: usize> fmt::Write for SBuf<N> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        let room = N - self.n;
-        let mut k = s.len().min(room);
-        while !s.is_char_boundary(k) {
-            k -= 1;
-        }
-        self.b[self.n..self.n + k].copy_from_slice(&s.as_bytes()[..k]);
-        self.n += k;
-        if k < s.len() { Err(fmt::Error) } else { Ok(()) }
-    }
-}
-
-impl<const N: usize> Deref for SBuf<N> {
-    type Target = str;
-    fn deref(&self) -> &str {
-        // only whole UTF-8 sequences are ever copied in
-        std::str::from_utf8(&self.b[..self.n]).unwrap_or("")
-    }
-}
-
-impl<const N: usize> fmt::Display for SBuf<N> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self)
-    }
-}
+pub(crate) use crate::textfmt::{SBuf, human_in, sf};
 
 /// Bytes kept of a status line message: a longer one keeps its first
 /// STATUS_MAX - 3 bytes (cut on a character boundary) and "…" (set_status).
@@ -69,17 +31,6 @@ pub(crate) fn fmt_cut(max: usize, args: fmt::Arguments) -> String {
     t
 }
 
-/// `sf!(N, "fmt", args..)` -> `SBuf<N>`.
-macro_rules! sf {
-    ($n:literal, $($a:tt)*) => {{
-        let mut b = $crate::tui::SBuf::<$n>::new();
-        let _ = ::std::fmt::Write::write_fmt(&mut b, format_args!($($a)*));
-        b
-    }};
-}
-
-pub(crate) use sf;
-
 pub(crate) fn pct_color(p: Option<f64>) -> Style {
     match p {
         None => Style::DIM,
@@ -87,29 +38,6 @@ pub(crate) fn pct_color(p: Option<f64>) -> Style {
         Some(v) if v >= 60.0 => Style::fg(Color::Yellow),
         Some(_) => Style::fg(Color::Green),
     }
-}
-
-/// Compact size in binary units (1024), as outside the TUI. The TUI follows
-/// `base_10_sizes` (`Ctx::human`).
-pub(crate) fn human(n: f64, suffix: &str) -> SBuf<24> {
-    human_in(false, n, suffix)
-}
-
-/// Compact size: binary (1024), or SI (1000) when `dec`.
-pub(crate) fn human_in(dec: bool, mut n: f64, suffix: &str) -> SBuf<24> {
-    let base = if dec { 1000.0 } else { 1024.0 };
-    let units = if dec { ["B", "k", "M", "G", "T"] } else { ["B", "K", "M", "G", "T"] };
-    for (i, u) in units.iter().enumerate() {
-        if n.abs() < 1000.0 || i == units.len() - 1 {
-            return match i {
-                0 => sf!(24, "{n:.0}B{suffix}"),
-                _ if n.abs() < 100.0 => sf!(24, "{n:.1}{u}{suffix}"),
-                _ => sf!(24, "{n:.0}{u}{suffix}"),
-            };
-        }
-        n /= base;
-    }
-    unreachable!()
 }
 
 /// Format a temperature in °C according to `[btop] temp_scale`.
