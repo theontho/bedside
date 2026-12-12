@@ -22,12 +22,13 @@ bench = false
 
 # the program's features (../Cargo.toml), all on as in a default build
 [features]
-default = ["agents", "jobs", "tui", "net", "storage"]
+default = ["agents", "jobs", "tui", "net", "storage", "alerts"]
 agents = []
 jobs = []
 tui = []
 net = ["bedside-client/remote"]
 storage = []
+alerts = []
 
 [dependencies]
 libfuzzer-sys = "0.4"
