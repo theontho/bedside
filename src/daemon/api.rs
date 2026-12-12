@@ -414,11 +414,19 @@ impl Daemon<'_> {
                 });
             }
             req::LISTENING => {
-                let args = disclose(&self.cfg.proc_args, self.clients[ci].tcp);
-                let l = self.listening.collect(args).map_err(|e| {
+                let tcp = self.clients[ci].tcp;
+                let args = disclose(&self.cfg.proc_args, tcp);
+                let names = proto::listening::decode_request(payload).map_err(|_| "Corrupt")?;
+                // environments as command lines, but never over TCP
+                let env_ok = args && !tcp;
+                let got = self.listening.collect_with(args, if env_ok { &names } else { &[] });
+                let mut l = got.map_err(|e| {
                     elog!("listening sockets: {e}");
                     "Sys"
                 })?;
+                if !names.is_empty() && !env_ok {
+                    l.env = proto::listening::EnvStatus::Withheld;
+                }
                 text_frame(&mut self.text_buf, out, resp::LISTENING, |s| proto::listening::write(s, &l));
             }
             req::RELOAD => {
@@ -533,7 +541,39 @@ mod tests {
             let me = ls.listeners.iter().find(|r| r.port == port && r.pid == Some(std::process::id())).expect("our listener");
             assert_eq!(me.args.is_some(), want_args, "{proc_args} tcp={tcp}");
             assert!(!me.name.is_empty());
+            assert_eq!((ls.env, me.env.as_ref()), (proto::listening::EnvStatus::NotAsked, None));
+            // environment variables: as command lines, but never over TCP
+            let mut b = Vec::new();
+            proto::listening::encode_request(&mut b, &["PATH"]);
+            c.write_all(&b).unwrap();
+            d.read_client(0);
+            let (ty, body) = read_answer(&mut d, &mut c);
+            assert_eq!(ty, resp::LISTENING, "{}", String::from_utf8_lossy(&body));
+            let ls = proto::listening::parse(&body).unwrap();
+            let me = ls.listeners.iter().find(|r| r.port == port && r.pid == Some(std::process::id())).expect("our listener");
+            let want_env = want_args && !tcp;
+            use proto::listening::EnvStatus;
+            let want = if !want_env {
+                EnvStatus::Withheld
+            } else if cfg!(windows) {
+                EnvStatus::Unsupported
+            } else {
+                EnvStatus::Sent
+            };
+            assert_eq!(ls.env, want, "{proc_args} tcp={tcp}");
+            assert_eq!(me.env.is_some(), want == EnvStatus::Sent, "{proc_args} tcp={tcp}");
         }
+        // a payload that does not decode
+        let mut d = test_daemon(&cfg);
+        let mut c = attach(&mut d);
+        let mut b = Vec::new();
+        let at = proto::begin(&mut b, req::LISTENING);
+        b.extend_from_slice(&[2, 0, 9]);
+        proto::end(&mut b, at);
+        c.write_all(&b).unwrap();
+        d.read_client(0);
+        let (ty, body) = read_answer(&mut d, &mut c);
+        assert_eq!((ty, body.as_slice()), (resp::ERR, &b"Corrupt"[..]));
     }
 
     /// Regression: a name that is not UTF-8 got `E:Corrupt` for the whole

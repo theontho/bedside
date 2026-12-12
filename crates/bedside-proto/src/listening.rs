@@ -9,10 +9,14 @@
 //! tab-separated (columns after the last known one are ignored):
 //!
 //! ```text
-//! proto  addr  port  pid  ppid  uid  name  args
+//! proto  addr  port  pid  ppid  uid  name  args  env
 //! ```
 //!
-//! `-` is a value that is not known (or, for `args`, withheld).
+//! `-` is a value that is not known (or, for `args`, withheld). `env` is
+//! there only when the request named environment variables
+//! ([`encode_request`]): the ones the process has, as `NAME=value`
+//! separated by spaces, each value with `%`, spaces and control characters
+//! percent-encoded; `-` when its environment was not read.
 //!
 //! ```
 //! use bedside_proto::listening::{self, Listener, Listening, Proto};
@@ -39,6 +43,145 @@ pub const MAX_ROWS: usize = 16_384;
 
 /// Longest command line sent, in bytes.
 pub const MAX_ARGS: usize = 512;
+
+/// Most environment variable names a request may name; a daemon ignores
+/// the rest.
+pub const MAX_ENV_NAMES: usize = 32;
+
+/// Longest environment variable name a request may name, in bytes.
+pub const MAX_ENV_NAME: usize = 128;
+
+/// Longest environment variable value sent, in bytes (a longer one is cut
+/// on a character boundary).
+pub const MAX_ENV_VALUE: usize = 1024;
+
+/// Whether `name` can be asked for: 1 to [`MAX_ENV_NAME`] bytes of
+/// printable ASCII other than `=` (no spaces).
+pub fn valid_env_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_ENV_NAME && name.bytes().all(|b| b.is_ascii_graphic() && b != b'=')
+}
+
+/// A `t` request frame. With `env` names, local clients also get those
+/// environment variables of each process ([`Listener::env`]); without,
+/// the frame has no payload, as before. Names that are not
+/// [`valid_env_name`]s are left out, and names past [`MAX_ENV_NAMES`].
+///
+/// The payload: u16 n, n × str16 name. A daemon older than it ignores the
+/// payload (its answer has no `env=` header: [`EnvStatus::NotAsked`]).
+///
+/// ```
+/// use bedside_proto::listening;
+///
+/// let mut b = Vec::new();
+/// listening::encode_request(&mut b, &["HC_TERMINAL_ID", "no=good"]);
+/// assert_eq!(listening::decode_request(&b[5..]).unwrap(), vec!["HC_TERMINAL_ID".to_string()]);
+/// ```
+pub fn encode_request(b: &mut Vec<u8>, env: &[impl AsRef<str>]) {
+    use crate::codec::Put as _;
+    let at = crate::begin(b, crate::req::LISTENING);
+    let names: Vec<&str> = env.iter().map(AsRef::as_ref).filter(|n| valid_env_name(n)).take(MAX_ENV_NAMES).collect();
+    if !names.is_empty() {
+        b.u16le(names.len() as u16);
+        for n in names {
+            crate::str16(b, n);
+        }
+    }
+    crate::end(b, at);
+}
+
+/// The environment variable names of a `t` payload (empty: none asked).
+/// Names that are not [`valid_env_name`]s, repeats, and names past
+/// [`MAX_ENV_NAMES`] are dropped; a payload that does not decode is
+/// Corrupt.
+pub fn decode_request(payload: &[u8]) -> Result<Vec<String>, Corrupt> {
+    if payload.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut r = crate::codec::Reader::new(payload);
+    let n = r.u16le()?;
+    let mut names: Vec<String> = Vec::new();
+    for _ in 0..n {
+        let s = crate::read_str16(&mut r)?;
+        if names.len() < MAX_ENV_NAMES && valid_env_name(s) && !names.iter().any(|x| x == s) {
+            names.push(s.to_string());
+        }
+    }
+    Ok(names)
+}
+
+/// What became of the environment variables a request named (the `env`
+/// header of a `T` answer).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum EnvStatus {
+    /// none were asked for, or the daemon is older than the request's
+    /// names (no `env` header)
+    #[default]
+    NotAsked,
+    /// read where the daemon could (`env=sent`): [`Listener::env`] is None
+    /// for a process whose environment it could not read
+    Sent,
+    /// withheld from this client (`env=withheld`): a TCP client, or a
+    /// daemon with `[api] proc_args = "none"`
+    Withheld,
+    /// the daemon's OS gives no other process's environment
+    /// (`env=unsupported`: Windows), or a value this crate does not know
+    Unsupported,
+}
+
+impl EnvStatus {
+    /// The header's value (`""` for [`EnvStatus::NotAsked`]).
+    pub fn name(self) -> &'static str {
+        match self {
+            EnvStatus::NotAsked => "",
+            EnvStatus::Sent => "sent",
+            EnvStatus::Withheld => "withheld",
+            EnvStatus::Unsupported => "unsupported",
+        }
+    }
+
+    fn from_name(s: &str) -> EnvStatus {
+        match s {
+            "sent" => EnvStatus::Sent,
+            "withheld" => EnvStatus::Withheld,
+            _ => EnvStatus::Unsupported,
+        }
+    }
+}
+
+/// Append one `env` value, percent-encoding `%`, spaces, tabs, line breaks
+/// and other ASCII control characters.
+fn env_value(out: &mut String, v: &str) {
+    for c in v.chars() {
+        if c == '%' || c == ' ' || c.is_ascii_control() {
+            let _ = write!(out, "%{:02X}", c as u32);
+        } else {
+            out.push(c);
+        }
+    }
+}
+
+/// Undo [`env_value`]; a `%` not followed by two hex digits stays as it is.
+fn env_unescape(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_string();
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && let Some(v) = b.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
 
 /// The transport of a listening socket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -96,12 +239,19 @@ pub struct Listener {
     /// from TCP clients unless `[api] proc_args = "all"`, or could not read
     /// it
     pub args: Option<String>,
+    /// the environment variables the request named that the process has,
+    /// as (name, value) in the order asked, each value at most
+    /// [`MAX_ENV_VALUE`] bytes. None when none were asked for, they were
+    /// withheld ([`Listening::env`]), or the process's environment could
+    /// not be read (another user's without root; on macOS any process but
+    /// the daemon's own without the root helper)
+    pub env: Option<Vec<(String, String)>>,
 }
 
 impl Listener {
     /// A socket with no process known yet.
     pub fn new(proto: Proto, addr: IpAddr, port: u16) -> Listener {
-        Listener { proto, addr, port, pid: None, ppid: None, uid: None, name: String::new(), args: None }
+        Listener { proto, addr, port, pid: None, ppid: None, uid: None, name: String::new(), args: None, env: None }
     }
 }
 
@@ -126,11 +276,13 @@ pub struct Listening {
     /// (macOS, the daemon's own user), `helper` (macOS, every user,
     /// through the root helper), `iphlpapi` (Windows)
     pub source: String,
+    /// what became of the environment variables the request named (`env`)
+    pub env: EnvStatus,
 }
 
 impl Default for Listening {
     fn default() -> Listening {
-        Listening { time: 0, listeners: Vec::new(), complete: true, unreadable: 0, more: 0, source: String::new() }
+        Listening { time: 0, listeners: Vec::new(), complete: true, unreadable: 0, more: 0, source: String::new(), env: EnvStatus::NotAsked }
     }
 }
 
@@ -159,6 +311,9 @@ pub fn write_header(out: &mut String, l: &Listening) {
         field(out, &l.source);
         out.push('\n');
     }
+    if l.env != EnvStatus::NotAsked {
+        let _ = writeln!(out, "env={}", l.env.name());
+    }
     out.push('\n');
 }
 
@@ -181,7 +336,35 @@ pub fn write_row(out: &mut String, r: &Listener) {
         Some(a) => field(out, a),
         None => out.push('-'),
     }
+    if let Some(env) = &r.env {
+        out.push('\t');
+        write_env(out, env);
+    }
     out.push('\n');
+}
+
+/// An `env` column: `NAME=value` separated by spaces, each value with `%`,
+/// spaces and ASCII control characters percent-encoded. Names that are not
+/// [`valid_env_name`]s are left out (they could not be parsed back).
+pub fn write_env(out: &mut String, env: &[(String, String)]) {
+    let mut first = true;
+    for (k, v) in env {
+        if !valid_env_name(k) {
+            continue;
+        }
+        if !first {
+            out.push(' ');
+        }
+        first = false;
+        out.push_str(k);
+        out.push('=');
+        env_value(out, v);
+    }
+}
+
+/// Parse an `env` column ([`write_env`]).
+pub fn parse_env(s: &str) -> Vec<(String, String)> {
+    s.split(' ').filter_map(|kv| kv.split_once('=')).filter(|(k, _)| !k.is_empty()).map(|(k, v)| (k.to_string(), env_unescape(v))).collect()
 }
 
 /// A whole `T` answer: the header, then the rows.
@@ -211,6 +394,7 @@ pub fn parse(payload: &[u8]) -> Result<Listening, Corrupt> {
             "unreadable" => l.unreadable = v.parse().unwrap_or(0),
             "more" => l.more = v.parse().unwrap_or(0),
             "source" => l.source = v.to_string(),
+            "env" => l.env = EnvStatus::from_name(v),
             _ => {}
         }
     }
@@ -230,6 +414,7 @@ pub fn parse(payload: &[u8]) -> Result<Listening, Corrupt> {
         r.uid = num(f.next());
         r.name = f.next().filter(|s| *s != "-").unwrap_or("").to_string();
         r.args = f.next().filter(|s| *s != "-").map(str::to_string);
+        r.env = f.next().filter(|s| *s != "-").map(parse_env);
         l.listeners.push(r);
     }
     Ok(l)
@@ -256,7 +441,8 @@ mod tests {
         a.name = "dns\tserver".into();
         a.args = Some("dnsd --x\n--y".into());
         let b = Listener::new(Proto::Tcp, ANY_V4, 22);
-        let l = Listening { time: 5, listeners: vec![b.clone(), a], complete: false, unreadable: 3, more: 2, source: "procfs".into() };
+        let l =
+            Listening { time: 5, listeners: vec![b.clone(), a], complete: false, unreadable: 3, more: 2, source: "procfs".into(), env: EnvStatus::NotAsked };
         let mut s = String::new();
         write(&mut s, &l);
         assert!(s.starts_with("t=5\ncomplete=0\nunreadable=3\nmore=2\nsource=procfs\n\n"), "{s}");
@@ -277,6 +463,62 @@ mod tests {
         assert_eq!(parse(b"t=1\n\ntcp\t::1\t70000\n"), Err(Corrupt));
         assert_eq!(parse(b"\xff"), Err(Corrupt));
         assert_eq!(parse(b"").unwrap(), Listening::default());
+    }
+
+    #[test]
+    fn environment_round_trip() {
+        let mut a = Listener::new(Proto::Tcp, ANY_V4, 80);
+        a.pid = Some(9);
+        a.env = Some(vec![("HC_TERMINAL_ID".into(), "a b\tc%d=e\n".into()), ("EMPTY".into(), String::new()), ("U".into(), "é√".into())]);
+        let mut b = Listener::new(Proto::Tcp, ANY_V4, 81);
+        b.env = Some(Vec::new());
+        let c = Listener::new(Proto::Tcp, ANY_V4, 82);
+        let mut l = Listening { time: 5, listeners: vec![a.clone(), b.clone(), c.clone()], ..Listening::default() };
+        l.env = EnvStatus::Sent;
+        let mut s = String::new();
+        write(&mut s, &l);
+        assert!(s.contains("\nenv=sent\n\n"), "{s}");
+        assert!(s.contains("\t-\tHC_TERMINAL_ID=a%20b%09c%25d=e%0A EMPTY= U=é√\n"), "{s}");
+        assert!(s.contains("\t-\t\n"), "read, none set: an empty column: {s}");
+        let back = parse(s.as_bytes()).unwrap();
+        assert_eq!(back, l);
+        // an older daemon: no header, no column
+        let old = parse(b"t=1\n\ntcp\t::1\t80\t9\t1\t501\tweb\t-\n").unwrap();
+        assert_eq!((old.env, old.listeners[0].env.as_ref()), (EnvStatus::NotAsked, None));
+        for (v, want) in [("withheld", EnvStatus::Withheld), ("unsupported", EnvStatus::Unsupported), ("later", EnvStatus::Unsupported)] {
+            assert_eq!(parse(format!("t=1\nenv={v}\n\n").as_bytes()).unwrap().env, want);
+        }
+        // a stray `%` stays
+        assert_eq!(env_unescape("50%%zz%4"), "50%%zz%4");
+    }
+
+    #[test]
+    fn environment_requests() {
+        assert!(valid_env_name("HERDR_WORKSPACE_ID") && valid_env_name("a.b-c"));
+        for bad in ["", "A=B", "A B", "A\tB", "é", &"x".repeat(MAX_ENV_NAME + 1)] {
+            assert!(!valid_env_name(bad), "{bad:?}");
+        }
+        let mut b = Vec::new();
+        encode_request(&mut b, &[] as &[&str]);
+        assert_eq!(b, [1, 0, 0, 0, b't'], "no names: no payload, as before");
+        let many: Vec<String> = (0..40).map(|i| format!("V{i}")).collect();
+        let mut b = Vec::new();
+        encode_request(&mut b, &many);
+        let got = decode_request(&b[5..]).unwrap();
+        assert_eq!(got.len(), MAX_ENV_NAMES);
+        assert_eq!(got[0], "V0");
+        // repeats and bad names dropped by the daemon too
+        let mut p = Vec::new();
+        {
+            use crate::codec::Put as _;
+            p.u16le(3);
+        }
+        for n in ["A", "A", "B=C"] {
+            crate::str16(&mut p, n);
+        }
+        assert_eq!(decode_request(&p).unwrap(), vec!["A".to_string()]);
+        assert_eq!(decode_request(&[]).unwrap(), Vec::<String>::new());
+        assert_eq!(decode_request(&[2, 0, 1]), Err(Corrupt));
     }
 
     #[test]

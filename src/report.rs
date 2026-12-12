@@ -1810,19 +1810,29 @@ fn export_rows(src: &mut Source, plan: &ExportPlan, params: Params, sink: &mut d
 // ---------------------------------------------------------------- ports
 
 /// `bedside ports`: the listening TCP and UDP sockets and their processes,
-/// from the daemon (`t`), or read here when no daemon runs.
-pub fn ports(cfg: &Config, host: Option<&str>, as_json: bool) -> io::Result<()> {
-    let l = listening(cfg, host)?;
+/// from the daemon (`t`), or read here when no daemon runs; with `env`
+/// (comma-separated names), those environment variables of each process.
+pub fn ports(cfg: &Config, host: Option<&str>, as_json: bool, env: Option<&str>) -> io::Result<()> {
+    let names: Vec<String> = env.unwrap_or("").split(',').map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).collect();
+    if let Some(bad) = names.iter().find(|n| !proto::listening::valid_env_name(n)) {
+        elog!("--env: not an environment variable name: {bad:?}");
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "BadEnvName"));
+    }
+    if names.len() > proto::listening::MAX_ENV_NAMES {
+        elog!("--env: at most {} names", proto::listening::MAX_ENV_NAMES);
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "TooManyEnvNames"));
+    }
+    let l = listening(cfg, host, &names)?;
     let text = if as_json { ports_json(&l) } else { ports_table(&l) };
     write_out(&text)
 }
 
-fn listening(cfg: &Config, host: Option<&str>) -> io::Result<proto::listening::Listening> {
+fn listening(cfg: &Config, host: Option<&str>, env: &[String]) -> io::Result<proto::listening::Listening> {
     let (addr, token, enc) = host_of(cfg, host);
     match crate::auth::open(addr, token, enc, 5000) {
         Ok(mut cn) => {
             let mut b = Vec::new();
-            proto::simple(&mut b, proto::req::LISTENING);
+            proto::listening::encode_request(&mut b, env);
             match cn.request(&b, resp::LISTENING, proto::ms(30_000)) {
                 Ok(p) => Ok(proto::listening::parse(&p)?),
                 Err(proto::ConnError::Server(e)) if e.name() == proto::err::UNKNOWN_REQUEST => {
@@ -1841,12 +1851,14 @@ fn listening(cfg: &Config, host: Option<&str>) -> io::Result<proto::listening::L
             Err(e.into())
         }
         // no daemon here: read them ourselves
-        Err(_) => crate::listening::Collector::new().collect(true).map_err(io::Error::other),
+        Err(_) => crate::listening::Collector::new().collect_with(true, env).map_err(io::Error::other),
     }
 }
 
 fn ports_table(l: &proto::listening::Listening) -> String {
-    let rows: Vec<[String; 6]> = l
+    use proto::listening::EnvStatus;
+    let with_env = l.env != EnvStatus::NotAsked;
+    let rows: Vec<[String; 7]> = l
         .listeners
         .iter()
         .map(|r| {
@@ -1854,19 +1866,30 @@ fn ports_table(l: &proto::listening::Listening) -> String {
             // from another host's daemon too: no terminal escapes
             let name = if r.name.is_empty() { "-".to_string() } else { crate::procs::no_controls(r.name.clone(), '?') };
             let args = crate::procs::no_controls(r.args.clone().unwrap_or_default(), ' ');
-            [r.proto.name().to_string(), r.addr.to_string(), r.port.to_string(), n(r.pid), name, args]
+            let env = match &r.env {
+                Some(e) => {
+                    let mut s = String::new();
+                    proto::listening::write_env(&mut s, e);
+                    crate::procs::no_controls(s, ' ')
+                }
+                None => "-".to_string(),
+            };
+            [r.proto.name().to_string(), r.addr.to_string(), r.port.to_string(), n(r.pid), name, env, args]
         })
         .collect();
-    let head = ["PROTO", "ADDRESS", "PORT", "PID", "PROCESS", "COMMAND"];
+    let head = ["PROTO", "ADDRESS", "PORT", "PID", "PROCESS", "ENV", "COMMAND"];
     let mut w = head.map(str::len);
     for r in &rows {
-        for (i, c) in r.iter().enumerate().take(5) {
+        for (i, c) in r.iter().enumerate().take(6) {
             w[i] = w[i].max(c.chars().count());
         }
     }
     let mut o = String::new();
-    let line = |o: &mut String, cells: [&str; 6]| {
-        for (i, c) in cells.iter().enumerate().take(5) {
+    let line = |o: &mut String, cells: [&str; 7]| {
+        for (i, c) in cells.iter().enumerate().take(6) {
+            if i == 5 && !with_env {
+                continue;
+            }
             // numbers right-aligned
             if i == 2 || i == 3 {
                 let _ = write!(o, "{c:>width$}  ", width = w[i]);
@@ -1874,14 +1897,19 @@ fn ports_table(l: &proto::listening::Listening) -> String {
                 let _ = write!(o, "{c:<width$}  ", width = w[i]);
             }
         }
-        o.push_str(cells[5]);
+        o.push_str(cells[6]);
         let end = o.trim_end().len();
         o.truncate(end);
         o.push('\n');
     };
     line(&mut o, head);
     for r in &rows {
-        line(&mut o, [&r[0], &r[1], &r[2], &r[3], &r[4], &r[5]]);
+        line(&mut o, [&r[0], &r[1], &r[2], &r[3], &r[4], &r[5], &r[6]]);
+    }
+    match l.env {
+        EnvStatus::Withheld => o.push_str("(environment variables are sent to local clients only)\n"),
+        EnvStatus::Unsupported => o.push_str("(the host does not give other processes' environment variables)\n"),
+        _ => {}
     }
     if l.more > 0 {
         let _ = writeln!(o, "({} more not shown)", l.more);
@@ -1925,9 +1953,32 @@ fn ports_json(l: &proto::listening::Listening) -> String {
             Some(a) => json::write_str(&mut o, a),
             None => o.push_str("null"),
         }
+        if l.env != proto::listening::EnvStatus::NotAsked {
+            o.push_str(",\"env\":");
+            match &r.env {
+                Some(e) => {
+                    o.push('{');
+                    for (j, (k, v)) in e.iter().enumerate() {
+                        if j > 0 {
+                            o.push(',');
+                        }
+                        json::write_str(&mut o, k);
+                        o.push(':');
+                        json::write_str(&mut o, v);
+                    }
+                    o.push('}');
+                }
+                None => o.push_str("null"),
+            }
+        }
         o.push('}');
     }
-    o.push_str("]}\n");
+    o.push(']');
+    if l.env != proto::listening::EnvStatus::NotAsked {
+        o.push_str(",\"env\":");
+        json::write_str(&mut o, l.env.name());
+    }
+    o.push_str("}\n");
     o
 }
 
@@ -1953,6 +2004,30 @@ mod ports_tests {
         l.source = "libproc".into();
         let t = ports_table(&l);
         assert!(t.contains("are missing") && t.contains("macOS helper"), "{t}");
+        assert!(!t.contains("ENV"), "no column unless asked: {t}");
+    }
+
+    /// `--env`: a column before the command line, and a JSON object per
+    /// process; a note when withheld.
+    #[test]
+    fn ports_with_environment_variables() {
+        use proto::listening::{EnvStatus, Listener, Listening, Proto};
+        let mut l = Listening::default();
+        let mut r = Listener::new(Proto::Tcp, "::1".parse().unwrap(), 80);
+        r.pid = Some(42);
+        r.args = Some("srv -p 80".into());
+        r.env = Some(vec![("A".into(), "x y".into()), ("B".into(), "\u{1b}[2J".into())]);
+        l.listeners.push(r);
+        l.listeners.push(Listener::new(Proto::Tcp, "::1".parse().unwrap(), 81));
+        l.env = EnvStatus::Sent;
+        let t = ports_table(&l);
+        assert!(t.lines().next().unwrap().ends_with("PROCESS  ENV               COMMAND"), "{t}");
+        assert!(t.contains("A=x%20y B=%1B[2J  srv -p 80") && !t.contains('\u{1b}'), "{t}");
+        let j = ports_json(&l);
+        assert!(j.contains(r#""env":{"A":"x y","B":"\u001b[2J"}}"#) && j.contains(r#""env":null}"#) && j.ends_with("],\"env\":\"sent\"}\n"), "{j}");
+        crate::json::parse(&j).expect("valid JSON");
+        l.env = EnvStatus::Withheld;
+        assert!(ports_table(&l).contains("local clients only"));
     }
 }
 

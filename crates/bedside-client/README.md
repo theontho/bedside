@@ -78,7 +78,18 @@ parent, and the command line over the local socket), from daemons whose
 info has `listening=1` (`Info::serves_listening()`); an older daemon
 answers `ServerError::UnknownRequest`. `listening_report()` gives the
 same list with whether the daemon could look into every process
-(`Listening::complete`).
+(`Listening::complete`); `listening_report_with_timeout()` waits as long
+as one call says. `listening_with(&ListeningRequest::new().env(["NAME"]))`
+adds those environment variables of each process (`Listener::env`), for
+local clients only (`Listening::env` says whether they were sent,
+withheld or not supported on the host).
+
+`Client::processes(SortKey::Cpu, 20)` (and `Subscription::processes()`)
+gives the host's top processes as `Process` values: rates, totals, the
+command line over the local socket, and (daemons after 0.3.0) the start
+time, process group and terminal foreground group, to tell a process
+from a later one with the same pid. `processes_report()` adds the
+answer's header (`Processes`).
 
 `examples/remote_viewer.rs` prints a host's CPU, memory, GPUs, home
 filesystem and power once a second with the typed readings, on its own

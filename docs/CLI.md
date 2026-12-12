@@ -25,7 +25,7 @@ bedside agents-backfill [--since 30d] [--apply] [--days-only]
                                                   rebuild the tok.*/ses.* series from the agents' logs
 bedside prices [--defaults]                       the agent price table in use, or the default file
 bedside alerts [--json]                           active and recent alerts (docs/ALERTS.md)
-bedside ports [--json]                            listening TCP and UDP sockets and their processes
+bedside ports [--json] [--env A,B]                listening TCP and UDP sockets and their processes
 bedside discover [--json]                         daemons on the local network that advertise themselves
 bedside export --since 2h [--until T] [--step 1m] [--metrics a,b] [--wall] --csv
 bedside fsck                                      verify every chunk (CRC and decode)
@@ -107,7 +107,12 @@ in a loop:
   bound UDP socket, with its process and command line), from the daemon
   or, with none running, read in place; no `lsof` or `ss` needed. Other
   users' processes need a root daemon (or the macOS helper); without one
-  the output says how many it could not read.
+  the output says how many it could not read. `--env NAME,NAME` adds
+  those environment variables of each process (an `ENV` column, `-`
+  where they could not be read; values percent-encode `%`, spaces and
+  control characters): from a local daemon only, never over TCP; on
+  macOS only for the daemon's own process unless the root helper runs,
+  and then for its user's processes; not on Windows.
 - `bedside agents-backfill --since 30d`: compare the stored token series
   with a fresh count of the agents' logs; `--apply` (daemon stopped)
   rewrites them from the logs, filling hours the daemon missed and dropping

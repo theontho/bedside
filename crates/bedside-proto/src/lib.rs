@@ -49,6 +49,7 @@ pub mod auth;
 pub mod codec;
 pub mod info;
 pub mod listening;
+pub mod procs;
 pub mod query;
 pub mod series;
 
@@ -96,7 +97,8 @@ pub mod req {
     pub const JOBS: u8 = b'j';
     /// str16 key: one job's series (answer `C` or `R`)
     pub const JOB_SERIES: u8 = b'k';
-    /// u8 sort key, u16 rows: top processes (answer `P`, text)
+    /// u8 sort key, u16 rows: top processes (answer `P`, text; see
+    /// [`crate::procs`])
     pub const PROCS: u8 = b'p';
     /// no payload: sensor list (answer `N`, text)
     pub const SENSORS: u8 = b'n';
@@ -110,9 +112,11 @@ pub mod req {
     /// [`crate::alerts`]). Daemons with `alerts=1` in their info; one with
     /// no alert rules answers `E` "NoAlerts", an older one "UnknownRequest".
     pub const ALERTS: u8 = b'w';
-    /// no payload: the listening TCP and UDP sockets and their processes
-    /// (answer `T`, text; see [`crate::listening`]). Daemons with
-    /// `listening=1` in their info; older ones answer `E` "UnknownRequest".
+    /// no payload, or environment variable names: the listening TCP and
+    /// UDP sockets and their processes (answer `T`, text; see
+    /// [`crate::listening`], [`crate::listening::encode_request`]).
+    /// Daemons with `listening=1` in their info; older ones answer `E`
+    /// "UnknownRequest".
     pub const LISTENING: u8 = b't';
 }
 

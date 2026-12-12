@@ -3,7 +3,7 @@
 //! `bedside daemon` (same narrow pattern as Linux's `bedside-rapl`).
 //!
 //! When running, the helper listens on `/var/run/bedside-helper.sock` (mode
-//! `0660`, verified via `getpeereid`) and serves only three read-only queries:
+//! `0660`, verified via `getpeereid`) and serves only these read-only queries:
 //! - `V\n` -> version/health check (`ok 1\n\n`)
 //! - `P\n` -> all-UID process rusage snapshot (`proc_pid_rusage` v6/v4)
 //! - `M <0|1> <pid1,pid2,...>\n` -> metadata (`proc_name`, `BsdShortInfo`,
@@ -11,10 +11,16 @@
 //! - `W\n` -> rate-limited Wi-Fi PHY snapshot from `/usr/bin/wdutil info`
 //! - `S\n` -> listening TCP and unconnected UDP sockets of every process
 //!   (libproc `PROC_PIDFDSOCKETINFO`; `crate::listening`)
+//! - `E <pid1,pid2,...> NAME...\n` -> the named environment variables
+//!   (`KERN_PROCARGS2`) of up to 200 PIDs, only of processes of the
+//!   client's own user (any for a root client): the kernel no longer shows
+//!   a user its own processes' environments unprivileged, and another
+//!   user's could hold secrets their `ps` never showed
 //!
 //! When the helper is not installed or unreachable, `bedside` falls back
 //! silently to its unprivileged macOS collectors.
 #![allow(dead_code)]
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 pub const DEFAULT_SOCK: &str = "/var/run/bedside-helper.sock";
@@ -98,6 +104,56 @@ pub fn format_meta_row(out: &mut String, r: &MetaRow) {
     out.push('\t');
     sanitize_field(out, &r.args);
     out.push('\n');
+}
+
+/// Most pids in one `E` query: with the most names the protocol allows it
+/// stays under the helper's 8 KiB request line.
+pub const MAX_ENV_PIDS: usize = 200;
+
+/// One row of the `E` answer: `pid`, a tab, the `env` column of a `T` row.
+pub fn format_env_row(out: &mut String, pid: i32, env: &[(String, String)]) {
+    let _ = write!(out, "{pid}\t");
+    bedside_proto::listening::write_env(out, env);
+    out.push('\n');
+}
+
+/// Environment variables by pid (the `E` answer).
+pub type Envs = HashMap<i32, Vec<(String, String)>>;
+
+/// The `E` answer: pid → the variables it has; None when it is not one
+/// (an older helper answers `err unknown`). A pid the helper could not
+/// read, or would not, has no row.
+pub fn parse_env_response(text: &str) -> Option<Envs> {
+    if text.starts_with("err ") {
+        return None;
+    }
+    let mut m = HashMap::new();
+    for line in text.split('\n') {
+        if line.is_empty() {
+            break;
+        }
+        let Some((pid, env)) = line.split_once('\t') else { continue };
+        let Ok(pid) = pid.parse::<i32>() else { continue };
+        m.insert(pid, bedside_proto::listening::parse_env(env));
+    }
+    Some(m)
+}
+
+/// The `E` request line: `E <pid,pid,...> <NAME> <NAME> ...`.
+pub fn env_request(pids: &[i32], names: &[String]) -> String {
+    let mut req = String::from("E ");
+    for (i, pid) in pids.iter().take(MAX_ENV_PIDS).enumerate() {
+        if i > 0 {
+            req.push(',');
+        }
+        let _ = write!(req, "{pid}");
+    }
+    for n in names.iter().filter(|n| bedside_proto::listening::valid_env_name(n)).take(bedside_proto::listening::MAX_ENV_NAMES) {
+        req.push(' ');
+        req.push_str(n);
+    }
+    req.push('\n');
+    req
 }
 
 pub fn parse_meta_response(text: &str) -> Vec<MetaRow> {
@@ -342,6 +398,21 @@ mod imp {
             Some(parse_meta_response(&text))
         }
 
+        /// The variables `names` of each of `pids` that the helper would
+        /// read: None without a helper, Some(None) from one older than the
+        /// `E` query.
+        pub fn env(&mut self, pids: &[i32], names: &[String]) -> Option<Option<Envs>> {
+            let mut all = HashMap::new();
+            for c in pids.chunks(MAX_ENV_PIDS) {
+                let text = self.call(env_request(c, names).as_bytes(), 1000)?;
+                match parse_env_response(&text) {
+                    Some(m) => all.extend(m),
+                    None => return Some(None),
+                }
+            }
+            Some(Some(all))
+        }
+
         /// Every process's listening sockets and the processes the helper
         /// could not read: None without a helper, Some(None) from a helper
         /// older than the `S` query (it answers `err unknown`).
@@ -386,7 +457,9 @@ mod imp {
             }
         }
 
-        fn handle(&mut self, line: &str, out: &mut String) {
+        /// Answer one request line from a client whose effective uid is
+        /// `peer`.
+        fn handle(&mut self, line: &str, peer: u32, out: &mut String) {
             out.clear();
             let line = line.trim_end_matches(['\r', '\n']);
             if line == "V" {
@@ -400,6 +473,11 @@ mod imp {
             }
             if let Some(rest) = line.strip_prefix("M ") {
                 self.handle_meta(rest, out);
+                out.push('\n');
+                return;
+            }
+            if let Some(rest) = line.strip_prefix("E ") {
+                self.handle_env(rest, peer, out);
                 out.push('\n');
                 return;
             }
@@ -454,6 +532,33 @@ mod imp {
             }
         }
 
+        /// `E pids NAME...`: the named variables of each process the peer
+        /// may see: its own user's (which the kernel no longer shows it
+        /// unprivileged), every process's for root. Another user's
+        /// environment can hold secrets that user's `ps` never showed.
+        fn handle_env(&mut self, rest: &str, peer: u32, out: &mut String) {
+            let mut parts = rest.split(' ');
+            let pid_list = parts.next().unwrap_or("");
+            let names: Vec<String> =
+                parts.filter(|n| bedside_proto::listening::valid_env_name(n)).take(bedside_proto::listening::MAX_ENV_NAMES).map(str::to_string).collect();
+            if names.is_empty() {
+                return;
+            }
+            for tok in pid_list.split(',').take(MAX_ENV_PIDS) {
+                let Ok(pid) = tok.trim().parse::<i32>() else { continue };
+                if pid <= 0 {
+                    continue;
+                }
+                let owner = crate::procs::mac_meta(pid, None).ids.map(|i| i.0);
+                if peer != 0 && owner != Some(peer) {
+                    continue;
+                }
+                if let Some(env) = crate::procs::mac_env(pid, &mut self.args_buf, &names) {
+                    format_env_row(out, pid, &env);
+                }
+            }
+        }
+
         fn handle_wifi(&mut self, out: &mut String) {
             let now = sys::mono_ns();
             if self.wifi_last_ns == 0 || now.saturating_sub(self.wifi_last_ns) >= 10_000_000_000 {
@@ -498,28 +603,20 @@ mod imp {
         (!out.is_empty()).then_some(out)
     }
 
-    fn peer_allowed(fd: i32, allow_uid: Option<u32>, allow_gid: Option<u32>) -> bool {
+    /// The peer's effective uid when it may use the helper.
+    fn peer_allowed(fd: i32, allow_uid: Option<u32>, allow_gid: Option<u32>) -> Option<u32> {
         let mut euid: libc::uid_t = u32::MAX;
         let mut egid: libc::gid_t = u32::MAX;
         // SAFETY: valid out pointers.
         if unsafe { libc::getpeereid(fd, &mut euid, &mut egid) } != 0 {
-            return false;
+            return None;
         }
-        if euid == 0 {
-            return true;
-        }
-        if let Some(u) = allow_uid
-            && euid == u
-        {
-            return true;
-        }
-        if let Some(g) = allow_gid
-            && egid == g
-        {
-            return true;
-        }
-        // SAFETY: geteuid cannot fail.
-        allow_uid.is_none() && allow_gid.is_none() && euid == unsafe { libc::geteuid() }
+        let ok = euid == 0
+            || allow_uid == Some(euid)
+            || allow_gid == Some(egid)
+            // SAFETY: geteuid cannot fail.
+            || (allow_uid.is_none() && allow_gid.is_none() && euid == unsafe { libc::geteuid() });
+        ok.then_some(euid)
     }
 
     fn remove_stale_socket(path: &Path) -> io::Result<()> {
@@ -540,6 +637,8 @@ mod imp {
         stream: UnixStream,
         buf: Vec<u8>,
         last_ns: u64,
+        /// the client's effective uid
+        uid: u32,
     }
 
     /// Run the read-only helper loop until SIGTERM/SIGINT (or `stop` flag in tests).
@@ -596,16 +695,16 @@ mod imp {
             let now = sys::mono_ns();
             if (pfds[0].revents & libc::POLLIN) != 0 {
                 while let Ok((s, _)) = listener.accept() {
-                    if !peer_allowed(s.as_raw_fd(), allow_uid, allow_gid) {
+                    let Some(uid) = peer_allowed(s.as_raw_fd(), allow_uid, allow_gid) else {
                         drop(s);
                         continue;
-                    }
+                    };
                     let _ = s.set_nonblocking(true);
                     let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
                     if clients.len() >= 8 {
                         clients.remove(0);
                     }
-                    clients.push(ClientSlot { stream: s, buf: Vec::with_capacity(256), last_ns: now });
+                    clients.push(ClientSlot { stream: s, buf: Vec::with_capacity(256), last_ns: now, uid });
                 }
             }
             let mut i = 0;
@@ -624,7 +723,7 @@ mod imp {
                             while !drop_it && let Some(nl) = clients[i].buf.iter().position(|&b| b == b'\n') {
                                 let line = String::from_utf8_lossy(&clients[i].buf[..=nl]).into_owned();
                                 clients[i].buf.drain(..=nl);
-                                state.handle(&line, &mut out);
+                                state.handle(&line, clients[i].uid, &mut out);
                                 let _ = clients[i].stream.set_nonblocking(false);
                                 if clients[i].stream.write_all(out.as_bytes()).is_err() {
                                     drop_it = true;
@@ -720,6 +819,19 @@ BLUETOOTH
         assert_eq!(parse_wifi_response(&wire), w);
     }
 
+    #[test]
+    fn env_wire_round_trip() {
+        assert_eq!(env_request(&[42, 7], &["A".into(), "B=C".into(), "D".into()]), "E 42,7 A D\n");
+        let mut t = String::new();
+        format_env_row(&mut t, 42, &[("A".into(), "x y\tz".into())]);
+        format_env_row(&mut t, 7, &[]);
+        t.push('\n');
+        let m = parse_env_response(&t).unwrap();
+        assert_eq!(m[&42], [("A".to_string(), "x y\tz".to_string())]);
+        assert!(m[&7].is_empty());
+        assert_eq!(parse_env_response("err unknown\n\n"), None);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_helper_server_and_client_end_to_end() {
@@ -761,6 +873,14 @@ BLUETOOTH
         let port = l.local_addr().unwrap().port();
         let (socks, _unreadable) = cl.listening().flatten().expect("S response");
         assert!(socks.iter().any(|s| s.port == port && s.pid == Some(me as u32)), "{socks:?}");
+        // environments: the peer's own processes only (launchd is root's)
+        let names = vec!["PATH".to_string(), "BEDSIDE_NOT_SET_ANYWHERE".to_string()];
+        let env = cl.env(&[me, 1], &names).flatten().expect("E response");
+        assert_eq!(env.keys().copied().collect::<Vec<_>>(), [me], "{env:?}");
+        assert_eq!(env[&me].iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["PATH"]);
+        // as it was at exec, at most MAX_ENV_VALUE bytes of it
+        let path = std::env::var("PATH").unwrap_or_default();
+        assert_eq!(env[&me][0].1, crate::sys::str_prefix(&path, bedside_proto::listening::MAX_ENV_VALUE));
 
         stop.store(true, Ordering::Relaxed);
         let _ = h.join();

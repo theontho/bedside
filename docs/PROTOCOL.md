@@ -336,7 +336,7 @@ authentication) are those above.
 | `g`  | agents      | i64 since (0 = no per-day rows), u8 flags (1 = no details, 2 = `periods`: per-kind totals for today, yesterday, the last 7 and 30 days; 0x10, 0x20, 0x40 = leave input, cached input or output tokens out of the rates: `tok_min`, `spark`), optional u16 days (with 2: a period of the last that many days too, named `<days>d`) | `G`; with `periods`, `oldest`: the first day kept |
 | `l`  | reload      | none | `O`; over TCP always `E` `LocalOnly` |
 | `w`  | alerts      | none | `W`; `E` `NoAlerts` from a daemon without alert rules |
-| `t`  | listening sockets | none | `T` (daemons with `listening=1` in their info) |
+| `t`  | listening sockets | none, or u16 n, n × str16 environment variable name (see "Listening sockets") | `T` (daemons with `listening=1` in their info) |
 
 The info says which of `p`, `n` and `g` a daemon serves (`procs=…`;
 `sensors=1`, absent where the platform has no sensor readings; `agents=…`,
@@ -419,9 +419,11 @@ e12span=3600                   macOS: seconds the e12 column covers (the daemon'
 
 pid  user  cpu%  mem_bytes  read_B/s  write_B/s  rx_B/s  tx_B/s  watts  name  args
 ppid  state  threads  time_s  read_total  write_total  rx_total  tx_total  gpu%  e12_J  sleep
+start_ms  pgid  tpgid
 ```
 
-The second line continues the same row (one line per process on the wire).
+The second and third lines continue the same row (one line per process on
+the wire).
 `time_s` is cumulative CPU time (user + system, seconds, TIME+);
 `read_total`/`write_total` are cumulative disk bytes (`-` where the rate is
 not readable either), `rx_total`/`tx_total` cumulative network bytes of the
@@ -444,6 +446,23 @@ The last three columns (`gpu%`, `e12_J`, `sleep`) are macOS only (`-` elsewhere)
   `bg` (BackgroundTask, ApplePushServiceTask), `net`
   (NetworkClientActive); `-` for none.
 
+The last three columns came later (bedside after 0.3.0; older daemons end
+the row at `sleep`):
+
+- `start_ms`: when the process started, Unix milliseconds. Linux: the
+  boot time (`btime` in `/proc/stat`) plus `starttime` (clock ticks, so
+  to 10 ms; a clock step moves `btime`, and with it every start, by the
+  same step); macOS: `p_starttime` (`sysctl kern.proc.pid`, any user's
+  process); Windows: the creation time. With the pid it names one
+  process: a pid that was reused has another start, so a client that
+  signals a pid it listed can check it first.
+- `pgid`: the process group (Linux `/proc/<pid>/stat`, macOS `e_pgid`);
+  `-` on Windows.
+- `tpgid`: the foreground process group of the process's controlling
+  terminal (Linux `tpgid`, macOS `e_tpgid`); `-` without a terminal and on
+  Windows. A process with `pgid` = `tpgid` is in its terminal's
+  foreground.
+
 A field that is not available is `-` (e.g. disk I/O of another user's process
 on Linux, net everywhere but macOS). `cpu%` is of one core (can exceed 100).
 `mem` is resident memory (Linux `statm` resident pages; macOS
@@ -462,6 +481,12 @@ nothing is spawned. A daemon older than `t` answers `E` `UnknownRequest`
 (clients check `listening=1` in the info first, or map that error to
 "not supported").
 
+The request may name environment variables (bedside after 0.3.0): a
+payload of u16 n, then n × str16 name, at most 32 names (more are
+ignored) of 1 to 128 bytes of printable ASCII without `=` (others are
+ignored); a payload that does not decode is `E` `Corrupt`. Older daemons
+ignore the payload: their answer has no `env=` header.
+
 `T` is text. Header lines `key=value` up to an empty line (unknown keys
 must be ignored), then one row per socket and process, tab-separated,
 sorted by protocol, port, address and pid, at most 16,384 rows:
@@ -474,8 +499,10 @@ unreadable=0          processes whose sockets could not be listed
 more=12               rows left out past the limit (only then)
 source=procfs         procfs (Linux), libproc (macOS, the daemon's user), helper (macOS,
                       every user, through the root helper), iphlpapi (Windows)
+env=sent              only when the request named variables: sent, withheld (a TCP
+                      client, or proc_args = "none"), unsupported (Windows)
 
-proto  addr  port  pid  ppid  uid  name  args
+proto  addr  port  pid  ppid  uid  name  args  env
 ```
 
 - `proto`: `tcp` or `udp`; `addr`: the local address as text (`0.0.0.0`
@@ -488,6 +515,20 @@ proto  addr  port  pid  ppid  uid  name  args
 - `args`: the command line, at most 512 bytes; the same rule as for `p`
   (`[api] proc_args`): sent to local clients only by default, `-` when
   withheld.
+- `env`: only in answers with `env=sent`: the named variables the process
+  has, in the order asked, as `NAME=value` separated by spaces; in each
+  value `%`, spaces and ASCII control characters are `%XX` (hex), and a
+  value is at most 1024 bytes (cut on a character boundary; bytes that
+  are not UTF-8 become U+FFFD). Empty: none of them set; `-`: the
+  environment could not be read. Environments are sent to local clients
+  under the same `[api] proc_args` rule as command lines, but never to
+  TCP clients, whatever it says. Linux reads `/proc/<pid>/environ`
+  (another user's only as root). macOS (`KERN_PROCARGS2`) gives an
+  unprivileged process only its own environment, so without the root
+  helper only the daemon's own row has one; the helper (its `E` query)
+  reads them for processes of the user that asks it, the daemon's, and
+  for every process only when the daemon runs as root. Windows: not read
+  (`env=unsupported`).
 
 More columns may be appended; clients must ignore them.
 
