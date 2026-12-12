@@ -108,7 +108,7 @@ impl Fs {
 
     fn refresh(&mut self, reg: &mut Registry, mnts: Vec<Mnt>) {
         let all = all_mounts(&mnts);
-        self.refresh_in(reg, mnts, &crate::sys::home(), &all);
+        self.refresh_in(reg, mnts, &home_path(), &all);
     }
 
     /// Refresh from `mnts`, with `home` the home directory and `all` every
@@ -332,6 +332,17 @@ fn list() -> Vec<Mnt> {
 #[cfg(windows)]
 fn list() -> Vec<Mnt> {
     win::list()
+}
+
+/// The home directory with its symlinks resolved (a home linked onto another
+/// filesystem is on that one), or "" (no home_fs) if that fails. Windows:
+/// as given (canonical paths there are `\\?\` ones, unlike its mounts).
+fn home_path() -> String {
+    let home = crate::sys::home();
+    if cfg!(windows) || home.is_empty() {
+        return home;
+    }
+    std::fs::canonicalize(&home).ok().and_then(|p| p.into_os_string().into_string().ok()).unwrap_or_default()
 }
 
 /// Every mount point, measured or not (for the home directory's).

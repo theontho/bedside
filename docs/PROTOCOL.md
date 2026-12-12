@@ -93,8 +93,12 @@ client can so tell:
 A command run by ssh gets a non-interactive shell, which does not read the
 profile that puts `~/.local/bin` (where `install.sh` and INSTALL.md put
 bedside) on the `PATH`; macOS gives it `/usr/bin:/bin:/usr/sbin:/sbin`. Run
-`ssh HOST sh -c 'PATH="$HOME/.local/bin:$PATH:/usr/local/bin:/opt/homebrew/bin"; exec bedside connect --stdio'`
-(bedside-client's `transport::ssh_command`), or give the full path.
+
+    ssh HOST "sh -c 'PATH=\"\$HOME/.local/bin:\$PATH:/usr/local/bin:/opt/homebrew/bin\"; exec bedside connect --stdio'"
+
+(the remote command bedside-client's `transport::ssh_command` sends; the
+outer quotes keep the local shell from taking the inner ones), or give the
+full path.
 
 ## Authentication
 
