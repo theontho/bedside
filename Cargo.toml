@@ -70,7 +70,7 @@ path = "src/bin/bedside-rapl.rs"
 # config.toml, and a config that turns on a feature that is not built in gets
 # a warning, not an error.
 [features]
-default = ["agents", "jobs", "tui", "net", "storage", "alerts"]
+default = ["agents", "jobs", "tui", "net", "storage", "alerts", "collector"]
 # coding-agent log tracking: src/agents, prices, backfill, `bedside agents`,
 # the TUI's agents views
 agents = []
@@ -89,6 +89,11 @@ storage = []
 # alert rules evaluated by the daemon ([alerts.rules]), desktop and command
 # notifications, `bedside alerts`, and the TUI's alert marks and list
 alerts = []
+# the central history collector ([collector], docs/COLLECTOR.md): the daemon
+# pulls other hosts' history into its store, and `summary`/`export --host`
+# and the fleet view read that copy when a host does not answer. Off at run
+# time unless configured. TCP hosts need `net` too; ssh hosts do not
+collector = ["storage"]
 
 [dependencies]
 bedside-proto.workspace = true

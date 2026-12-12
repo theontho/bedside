@@ -22,6 +22,7 @@ build").
 | `net` | The TCP API with token (HMAC) authentication, remote hosts (`--host`, TCP `[hosts]` entries), `bedside token`, and the TUI's fleet view. Turns on bedside-client's `remote` feature, which pulls in the `hmac` and `sha2` crates |
 | `alerts` | Alert rules evaluated by the daemon (`src/alerts`, `[alerts.rules]`), desktop and command notifications, the history file, the `w` request, `bedside alerts`, and the TUI's alert marks and `!` list (README, "Alerts"). Off at run time unless rules are configured |
 | `storage` | The on-disk store: chunk files, the WAL, rollups, `[budget]`, the query cache, and reading the files when no daemon runs (`summary`, `export`, `show`, `fsck`) |
+| `collector` | The history collector (`src/collector`, `[collector]`, docs/COLLECTOR.md): a daemon pulls other hosts' history into its store, and `summary`/`export --host` and the fleet view read that copy when a host does not answer. Needs `storage` (turns it on); TCP hosts need `net` too, ssh hosts do not. Off at run time unless configured |
 
 Without any feature, bedside is the collector and daemon with its local API
 (Unix socket, or a named pipe on Windows), plus `status`, `show`, `tail`,
@@ -125,7 +126,8 @@ What it shows:
 - A client built without a feature hides its views even when the daemon it
   reads offers them.
 - A config that turns on a feature that is not built in (`agents = true`,
-  `jobs = true`, `[api] listen`, TCP `[hosts]` entries, `[alerts.rules]`) is not an error: the
+  `jobs = true`, `[api] listen`, TCP `[hosts]` entries, `[alerts.rules]`,
+  `[collector]`) is not an error: the
   feature stays off and bedside prints a warning. Other settings of a missing
   feature (`[agents]`, `[agent_prices]`, `[retention]`, `[budget]`) are
   ignored.

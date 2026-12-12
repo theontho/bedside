@@ -592,6 +592,7 @@ pub fn main(cfg: &Config) -> io::Result<()> {
     if !cfg.listen.is_empty() {
         elog!("TCP API auth: {}", d.auth_mode().name());
     }
+    crate::features::collector_start(cfg);
     d.run()?;
     elog!("stopping after {} samples (avg {} us/sample)", d.ticks, d.sample_ns_total.checked_div(d.ticks).unwrap_or(0) / 1000);
     Ok(())

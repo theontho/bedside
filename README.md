@@ -688,6 +688,29 @@ every daemon already keeps: the agents'
 per-day totals, the jobs' totals by label and the power series' rollups,
 asked for once a minute.
 
+### History collector
+
+One daemon can keep a copy of the other hosts' history, so it outlives a
+host that is down, switched off or wiped: with `[collector]` in its config
+it pulls each host's 1-minute and 15-minute buckets over the protocol
+every 15 minutes (TCP with the `[hosts]` tokens, or `ssh HOST bedside
+connect --stdio`; nothing new listens on the hosts), catches up after an
+outage, and keeps them under its own size budget. On that machine,
+`summary --host H` and `export --host H` read the copy when H does not
+answer, and the fleet view shows the copy's CPU history and period energy
+for such a host, marked `(copy)`. `bedside status` lists each host's copy.
+
+```toml
+[collector]
+enabled = true          # every [hosts] entry; or hosts = ["nas", "pi"]
+budget = "2G"
+[collector.host.pi]
+ssh = "pi.lan"
+```
+
+Settings, behaviour, the files and measurements:
+[docs/COLLECTOR.md](docs/COLLECTOR.md).
+
 ### Privacy for screenshots
 
 `p` cycles the privacy level; `--privacy 1|2` sets it at start, and the
@@ -1073,6 +1096,7 @@ Measured on the machines it was developed on (details in
 - [docs/FORMAT.md](docs/FORMAT.md) and [docs/PROTOCOL.md](docs/PROTOCOL.md):
   the on-disk format and the daemon's wire protocol, which every
   implementation follows.
+- [docs/COLLECTOR.md](docs/COLLECTOR.md): the optional history collector.
 - [docs/FEATURES.md](docs/FEATURES.md): the Cargo features and what a build
   without each one does, and the workspace's crates.
 - [bedside-client](crates/bedside-client/README.md) and

@@ -122,6 +122,7 @@ jobs:
           sets=(
             ""                       # --no-default-features: the daemon core
             agents jobs tui net storage alerts
+            collector                # the history collector over ssh only
             tui,net                  # a pure remote viewer
             agents,jobs,tui,net      # the default set without storage
           )

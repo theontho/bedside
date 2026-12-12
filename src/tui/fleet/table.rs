@@ -124,11 +124,17 @@ pub(super) fn period_tag(r: &proto::RFrame) -> Option<i64> {
 /// baseline over the PSU's efficiency); a bucket counts for the time its
 /// samples cover.
 pub(super) fn on_energy(h: &mut FHost, r: &proto::RFrame, start: i64) {
+    h.energy = Some(energy_of(&h.info, h.interval_s, r, start));
+}
+
+/// The energy at the wall in a power query's answer from a host with this
+/// info and sampling interval.
+pub(super) fn energy_of(info: &super::Info, interval_s: u32, r: &proto::RFrame, start: i64) -> Energy {
     let params =
-        crate::energy::Params { baseline_watts: h.info.num("baseline_watts").unwrap_or(30.0), psu_efficiency: h.info.num("psu_efficiency").unwrap_or(0.9) };
+        crate::energy::Params { baseline_watts: info.num("baseline_watts").unwrap_or(30.0), psu_efficiency: info.num("psu_efficiency").unwrap_or(0.9) };
     let names: Vec<String> = r.series.iter().map(|s| s.name.clone()).collect();
     let plan = crate::energy::WallPlan::new(&names, |nm| names.iter().position(|x| x == nm), params);
-    let iv = h.interval_s.max(1) as f64;
+    let iv = interval_s.max(1) as f64;
     let step = r.step.max(1) as f64;
     let (mut j, mut cov) = (0.0, 0.0);
     for i in 0..r.nb as usize {
@@ -141,7 +147,7 @@ pub(super) fn on_energy(h: &mut FHost, r: &proto::RFrame, start: i64) {
         j += wl.w * c;
         cov += c;
     }
-    h.energy = Some(Energy { start, wh: j / 3600.0, covered_s: cov });
+    Energy { start, wh: j / 3600.0, covered_s: cov }
 }
 
 /// The period view's requests to one host (live, handshake done): every
@@ -588,10 +594,17 @@ fn host_cell(cx: &Ctx, s: &mut Screen, y: usize, cw: usize, h: &FHost) {
     s.text(1, y, num, cx.hi_st(), cw.saturating_sub(1));
     let name = h.label(cx.privacy);
     s.text(2, y, &name, cx.title_st(), cw.saturating_sub(3));
+    // figures from the collector's copy of a host that does not answer
+    if h.copy_shown() {
+        let x = 2 + ulen(&name);
+        if x + 7 < cw {
+            s.text(x, y, " (copy)", cx.gtext(), cw - x);
+        }
+    }
     // active alerts after the name, when it leaves room
     if h.alerts_active > 0 {
         let m = sf!(16, " !{}", h.alerts_active);
-        let x = 2 + ulen(&name);
+        let x = 2 + ulen(&name) + if h.copy_shown() { 7 } else { 0 };
         if x + ulen(&m) < cw {
             s.text(x, y, &m, cx.warn_st(), cw - x);
         }
@@ -609,7 +622,7 @@ pub(super) fn draw_table(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str, 
     let y0 = usize::from(head);
     let room = hh - y0 - usize::from(footer);
     // room for " !N" after a name with active alerts
-    let mark_w = |h: &FHost| if h.alerts_active > 0 { 2 + h.alerts_active.to_string().len() } else { 0 };
+    let mark_w = |h: &FHost| if h.alerts_active > 0 { 2 + h.alerts_active.to_string().len() } else { 0 } + if h.copy_shown() { 7 } else { 0 };
     let host_want = order.iter().map(|&i| ulen(&f.hosts[i].label(cx.privacy)) + mark_w(&f.hosts[i])).max().unwrap_or(4).clamp(4, 28) + 3;
     let (cols, spare) = fit(w, host_want, &Col::PRIORITY, &Col::ALL, Col::width, Col::Host);
     // the rest: each host's CPU history
@@ -661,8 +674,9 @@ pub(super) fn draw_table(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str, 
             let tl = ulen(&txt).min(cw);
             s.text(x + cw - tl, y, &txt, st, tl);
         }
+        // a host that does not answer: the history of the collector's copy
         if let Some((x, sw)) = spark
-            && h.have
+            && (h.have || h.copy_shown())
         {
             let g = cx.reg(Rect { x, y, w: sw, h: 1 });
             g.graph_at(
@@ -835,6 +849,7 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
     refresh_agents(f);
     let days = f.period_days(cx.o.agent_days);
     let start = period_start(days, sys::now());
+    f.refresh_copies(Some(start));
     let pname = period_name(days);
     let rows = porder(f, cx.privacy, start, &pname);
     let tx = super::super::view_title(s, "fleet", " · energy, cost, tokens · ", 0);
@@ -844,7 +859,8 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
     let total = hh >= 6 && rows.len() > 1;
     let y0 = 1 + usize::from(head);
     let room = hh.saturating_sub(y0 + usize::from(footer) + usize::from(total));
-    let host_want = rows.iter().map(|(i, _)| ulen(&f.hosts[*i].label(cx.privacy))).max().unwrap_or(4).clamp(4, 28) + 3;
+    let host_want =
+        rows.iter().map(|(i, _)| ulen(&f.hosts[*i].label(cx.privacy)) + if f.hosts[*i].copy_shown() { 7 } else { 0 }).max().unwrap_or(4).clamp(4, 28) + 3;
     let (cols, _) = fit(w, host_want, &PCol::PRIORITY, &PCol::ALL, PCol::width, PCol::Host);
     if head {
         for &(c, x, cw) in &cols {
