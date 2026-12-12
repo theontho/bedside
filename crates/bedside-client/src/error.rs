@@ -203,7 +203,7 @@ impl fmt::Display for ServerError {
 impl std::error::Error for ServerError {}
 
 /// Why authentication failed. It displays as a message for the user;
-/// [`AuthError::Key`] says the token could not be read, and the
+/// [`AuthError::Key`] says the token could not be used, and the
 /// [`KeyError`], its source, says why.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -264,7 +264,7 @@ impl fmt::Display for AuthError {
             AuthError::Corrupt => f.write_str(auth_err::CORRUPT),
             AuthError::BadChallenge => f.write_str("malformed challenge from the daemon"),
             AuthError::NoRemote => f.write_str(crate::NO_NET),
-            AuthError::Key(_) => f.write_str("cannot read the token"),
+            AuthError::Key(_) => f.write_str("cannot use the token"),
             AuthError::Other(s) => f.write_str(s),
         }
     }
@@ -329,8 +329,8 @@ mod tests {
         let io: io::Error = ConnError::Auth(AuthError::Rejected).into();
         assert_eq!(io.kind(), io::ErrorKind::PermissionDenied);
         let k = ConnError::Auth(AuthError::Key(KeyError::EnvNotSet("X".into())));
-        assert_eq!(k.source().unwrap().to_string(), "cannot read the token");
-        assert_eq!(chain(&k), "auth failed: cannot read the token: $X is not set");
+        assert_eq!(k.source().unwrap().to_string(), "cannot use the token");
+        assert_eq!(chain(&k), "auth failed: cannot use the token: $X is not set");
     }
 
     /// No error repeats its source's text: each link of every chain adds
@@ -358,6 +358,6 @@ mod tests {
                 cur = src;
             }
         }
-        assert_eq!(chain(&ConnError::Auth(AuthError::Key(key_io()))), "auth failed: cannot read the token: cannot read /k: denied");
+        assert_eq!(chain(&ConnError::Auth(AuthError::Key(key_io()))), "auth failed: cannot use the token: cannot read /k: denied");
     }
 }

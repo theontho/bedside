@@ -80,7 +80,7 @@ know) and `Auth(AuthError)` (a rejected token, a rate limit, a key file
 that is not private: `auth::KeyError`). An error that wraps another
 shows its own text and returns the other from `source()`, as `std` and
 `thiserror` errors do: print the chain (`anyhow`'s `{:#}`) for the whole
-reason, `auth failed: cannot read the token: /home/me/nas.key: no such
+reason, `auth failed: cannot use the token: /home/me/nas.key: no such
 file`.
 
 ## Features

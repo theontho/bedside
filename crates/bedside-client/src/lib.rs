@@ -79,7 +79,7 @@
 //! credentials ([`AuthError`]). An error that wraps another displays its
 //! own text only and returns the other from `source()`: print the chain
 //! (as `anyhow`'s `{:#}` does) to show the whole reason, such as
-//! `auth failed: cannot read the token: /home/me/nas.key: no such file`.
+//! `auth failed: cannot use the token: /home/me/nas.key: no such file`.
 //!
 //! # Layers
 //!
