@@ -99,6 +99,8 @@ jobs:
           - json
           - config
           - alerts
+          - handshake
+          - records
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly

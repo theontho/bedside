@@ -12,7 +12,9 @@ source (`src/main.rs`) as the fuzz package's library. cargo fuzz builds
 with `--cfg fuzzing`, which adds the `fuzzing` module
 ([src/fuzzing.rs](../src/fuzzing.rs)): one entry point per target, which
 describes the input's layout and the checks made on it. A target in
-`fuzz/fuzz_targets/` only calls its entry point. Under `fuzzing`, fsync does
+`fuzz/fuzz_targets/` only calls its entry point. The fuzz package builds bedside's
+default features and `encrypt` (which the default build leaves out), for
+the `handshake` and `records` targets. Under `fuzzing`, fsync does
 nothing.
 
 | target | what it reads |
@@ -30,6 +32,8 @@ nothing.
 | `opencode` | OpenCode's database as `sqlite3` prints it |
 | `json` | the JSON parser |
 | `config` | `config.toml`, then edited as the TUI's storage page does |
+| `handshake` | the encrypted handshake (`encrypt` feature): a client's `a` with caps, `x` and `h` to a daemon with `[api] encrypt = "on"`, a daemon's frames to a client that asks for encryption, and the Noise messages and their decoders |
+| `records` | encrypted records after a real handshake, as the daemon and bedside-client read them: requests and answers sealed whole or cut, changed, replayed, dropped or in the clear |
 | `alerts` | alert rules (`[alerts.rules]`), then the alerts history file and a `W` answer, read by an engine with those rules and written back |
 
 ## Running

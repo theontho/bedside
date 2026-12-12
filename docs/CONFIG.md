@@ -103,6 +103,7 @@ socket = "/run/user/1000/bedside.sock"   # default: $XDG_RUNTIME_DIR/bedside.soc
 listen = ["100.64.0.1:7777"]  # TCP listeners (none by default); retried every 30 s until they bind
 auth = "required"             # "required" or "off"; see below
 tokens = "~/.config/bedside/tokens"      # client tokens (bedside token add NAME), mode 0600
+encrypt = "off"               # TCP encryption (encrypt feature): "off", "on" or "required"
 proc_args = "local"           # process command lines: "local", "all" or "none"
 agent_details = "local"       # agent repos, paths and titles: "local", "all" or "none"
 ```
@@ -113,6 +114,7 @@ agent_details = "local"       # agent repos, paths and titles: "local", "all" or
 | `listen` | none | Addresses the read-only TCP API listens on (port 7777 by convention). Each is retried every 30 s until it binds |
 | `auth` | unset | `"required"`: TCP clients must hold a token. `"off"`: no tokens. Unset: required when the tokens file exists; without one, a listener reachable from the network stops the daemon with a config error and a loopback-only one runs with a warning. Anything else is an error |
 | `tokens` | `~/.config/bedside/tokens` | The daemon's tokens file (`bedside token`) |
+| `encrypt` | `"off"` | Encrypted TCP connections, keyed by the tokens (builds with the `encrypt` feature; docs/SECURITY.md, "Encryption"). `"on"`: clients that ask for it are encrypted, others are served as before. `"required"`: only encrypted clients. Needs `auth = "required"`. `"on"` in a build without the feature is a warning and stays off; `"required"` there stops the daemon |
 | `proc_args` | `"local"` | Who gets process command lines: local clients only, every client, or none (TCP clients then get program names) |
 | `agent_details` | `"local"` | Who gets coding-agent session ids, repositories, paths and titles |
 
@@ -125,10 +127,16 @@ An address without a port gets 7777; a path is a Unix socket.
 [hosts]
 gpu-box = "100.64.0.2:7777"   # no token
 nas = { addr = "nas.example.ts.net:7777", token = "file:~/.config/bedside/keys/nas" }
+lab = { addr = "lab.lan:7777", token = "file:~/.config/bedside/keys/lab", encrypt = "required" }
 ```
 
 `token` is `"file:PATH"` (a file holding `NAME SECRET`, readable only by
-you) or `"env:VAR"`. An entry that is this machine is skipped. See
+you) or `"env:VAR"`. `encrypt` (builds with the `encrypt` feature;
+docs/SECURITY.md, "Encryption") is `"off"` (the default), `"on"`
+(encrypt where the daemon offers it, else the plain token handshake) or
+`"required"` (refuse a daemon that does not offer it; the only setting
+that protects against an impostor daemon); it needs a token. The
+collector uses a host's `[hosts]` setting. An entry that is this machine is skipped. See
 docs/FLEET.md and docs/SECURITY.md.
 
 ## `[cache]`

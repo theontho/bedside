@@ -15,12 +15,20 @@
 //!
 //! [`open`] and [`handshake`] run the handshake on a blocking connection;
 //! [`Handshake`] is the same, fed frame by frame, for an event loop.
+//!
+//! With the `encrypt` feature a client can ask for an encrypted session
+//! ([`Encrypt`], [`open_with`], [`Handshake::with_encrypt`]): where the
+//! daemon offers one, the token's secret keys a Noise handshake in place of
+//! the HMAC, and everything after it is encrypted (the `secure` module).
+//! Without it, or with [`Encrypt::Off`] (the default), the bytes on the
+//! wire are those of every earlier version.
 use crate::addr::Addr;
 use crate::conn::Conn;
 use crate::error::{AuthError, ConnError};
+pub use bedside_proto::auth::Encrypt;
 #[cfg(feature = "remote")]
 use bedside_proto::auth::{MAC_LEN, Nonce};
-use bedside_proto::auth::{SECRET_LEN, Secret, parse_challenge, req, resp, unhex, valid_name};
+use bedside_proto::auth::{SECRET_LEN, Secret, parse_challenge_full, req, resp, unhex, valid_name};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -357,9 +365,21 @@ pub fn load_key(spec: &str) -> Result<Key, KeyError> {
 
 /// The client half of the handshake, fed frame by frame (an event loop
 /// drives it without blocking; [`open`] drives it on a blocking connection).
+///
+/// Send [`Handshake::first_frame`], feed each frame received to
+/// [`Handshake::on_frame`] (sending what it writes) until it is done, then
+/// call [`Handshake::finish`] before reading or sending anything else: on
+/// an encrypted session that switches the connection to records.
 pub struct Handshake {
     key: Option<Key>,
     sent: bool,
+    encrypt: Encrypt,
+    /// the caps byte our `a` carried
+    asked: Option<u8>,
+    #[cfg(feature = "encrypt")]
+    init: Option<crate::secure::Initiator>,
+    #[cfg(feature = "encrypt")]
+    session: Option<crate::secure::Channel>,
 }
 
 /// How the handshake ended.
@@ -377,28 +397,77 @@ impl Handshake {
     /// is an error at once: the client never silently goes without it.
     pub fn new(token: Option<&TokenSpec>) -> Result<Handshake, KeyError> {
         let key = token.map(TokenSpec::load).transpose()?;
-        Ok(Handshake { key, sent: false })
+        Ok(Handshake::with_key(key))
     }
 
     /// With a key already loaded (None: none).
     pub fn with_key(key: Option<Key>) -> Handshake {
-        Handshake { key, sent: false }
+        Handshake {
+            key,
+            sent: false,
+            encrypt: Encrypt::Off,
+            asked: None,
+            #[cfg(feature = "encrypt")]
+            init: None,
+            #[cfg(feature = "encrypt")]
+            session: None,
+        }
     }
 
-    /// The first frame to send (`a`).
+    /// Ask for an encrypted session ([`Encrypt::On`]: when the daemon
+    /// offers one; [`Encrypt::Required`]: fail with
+    /// [`AuthError::NotEncrypted`] when it does not). Encryption needs a
+    /// token and a build with the `encrypt` feature; without the feature
+    /// `On` is plain and `Required` fails with [`AuthError::NoEncrypt`].
+    pub fn with_encrypt(mut self, encrypt: Encrypt) -> Handshake {
+        self.encrypt = encrypt;
+        self
+    }
+
+    /// The first frame to send (`a`), as every client before encryption
+    /// sends it; [`Handshake::first_frame`] asks for encryption when it is on.
     pub fn hello(b: &mut Vec<u8>) {
         bedside_proto::simple(b, req::HELLO);
     }
 
-    /// Feed one received frame. Ok(None): keep going (an `h` may have been
-    /// written to `out`); Ok(Some(_)): done; Err: authentication failed.
+    /// The first frame to send: `a`, with the encryption capability when
+    /// this handshake asks for encryption (and the build can encrypt).
+    pub fn first_frame(&mut self, b: &mut Vec<u8>) {
+        self.asked = (cfg!(feature = "encrypt") && self.encrypt != Encrypt::Off).then_some(bedside_proto::auth::caps::ENCRYPT);
+        bedside_proto::auth::encode_hello(b, self.asked);
+    }
+
+    /// Feed one received frame. Ok(None): keep going (an `h` or `x` may
+    /// have been written to `out`); Ok(Some(_)): done (call
+    /// [`Handshake::finish`]); Err: authentication failed.
     pub fn on_frame(&mut self, ty: u8, payload: &[u8], out: &mut Vec<u8>) -> Result<Option<Done>, AuthError> {
         match ty {
-            bedside_proto::resp::ERR => Err(AuthError::from_handshake(&String::from_utf8_lossy(payload))),
+            bedside_proto::resp::ERR => match AuthError::from_handshake(&String::from_utf8_lossy(payload)) {
+                // asked for by this host's setting, but not in this build
+                AuthError::EncryptRequired if self.encrypt != Encrypt::Off && !cfg!(feature = "encrypt") => Err(AuthError::NoEncrypt),
+                e => Err(e),
+            },
             resp::CHALLENGE if !self.sent => {
-                // a nonce comes with auth = required, none with auth = off
-                let (_, nonce) = parse_challenge(payload).map_err(|_| AuthError::BadChallenge)?;
-                match (nonce, &self.key) {
+                // a nonce comes with auth = required, none with auth = off;
+                // caps only if we asked for them
+                let ch = parse_challenge_full(payload).map_err(|_| AuthError::BadChallenge)?;
+                #[cfg(feature = "encrypt")]
+                let offered = self.asked.is_some() && ch.offers_encryption();
+                match (ch.nonce, &self.key) {
+                    #[cfg(feature = "encrypt")]
+                    (Some(_), Some(k)) if offered => {
+                        let caps = self.asked.unwrap_or(0);
+                        let prologue = bedside_proto::auth::noise_prologue(caps, payload, &k.name);
+                        let (init, msg) = crate::secure::Initiator::start(&k.secret, &prologue).map_err(|e| AuthError::Other(e.to_string()))?;
+                        bedside_proto::auth::encode_key_exchange(out, &k.name, &msg);
+                        self.init = Some(init);
+                        self.sent = true;
+                        Ok(None)
+                    }
+                    (Some(_), None) => Err(AuthError::NoToken),
+                    _ if self.encrypt == Encrypt::Required && !cfg!(feature = "encrypt") => Err(AuthError::NoEncrypt),
+                    // not offered, or offered without auth (nothing to key it)
+                    _ if self.encrypt == Encrypt::Required => Err(AuthError::NotEncrypted),
                     #[cfg(feature = "remote")]
                     (Some(n), Some(k)) => {
                         bedside_proto::auth::encode_response(out, &k.name, &mac(&k.secret, &n));
@@ -410,13 +479,41 @@ impl Handshake {
                         let _ = out;
                         Err(AuthError::NoRemote)
                     }
-                    (Some(_), None) => Err(AuthError::NoToken),
                     (None, _) => Ok(Some(Done::Open)),
                 }
             }
+            #[cfg(feature = "encrypt")]
+            resp::KEY_EXCHANGE if self.init.is_some() => {
+                let Some(init) = self.init.take() else { return Ok(None) };
+                self.session = Some(init.finish(payload).map_err(|_| AuthError::ServerProof)?);
+                Ok(Some(Done::Authenticated))
+            }
+            #[cfg(feature = "encrypt")]
+            _ if self.init.is_some() => Ok(None),
             resp::OK if self.sent => Ok(Some(Done::Authenticated)),
             _ => Ok(None),
         }
+    }
+
+    /// After [`Handshake::on_frame`] returned done: switch `cn` to the
+    /// encrypted session if the handshake set one up (a no-op otherwise).
+    /// Call it before reading or sending anything else on `cn`.
+    pub fn finish(&mut self, cn: &mut Conn) -> Result<(), ConnError> {
+        #[cfg(feature = "encrypt")]
+        if let Some(ch) = self.session.take() {
+            return cn.start_encryption(ch);
+        }
+        let _ = cn;
+        Ok(())
+    }
+
+    /// Whether the handshake set up an encrypted session (until
+    /// [`Handshake::finish`] hands it to the connection).
+    pub fn is_encrypted(&self) -> bool {
+        #[cfg(feature = "encrypt")]
+        return self.session.is_some();
+        #[cfg(not(feature = "encrypt"))]
+        false
     }
 }
 
@@ -438,6 +535,16 @@ pub fn handshake(cn: Conn, token: Option<&TokenSpec>, timeout: Option<Duration>)
     run(cn, hs, timeout)
 }
 
+/// [`open`] with an encryption setting ([`Handshake::with_encrypt`]).
+pub fn open_with(addr: &Addr, token: Option<&TokenSpec>, encrypt: Encrypt, timeout: Option<Duration>) -> Result<Conn, ConnError> {
+    let cn = Conn::open_timeout(addr, timeout)?;
+    if !cn.stream().is_tcp() {
+        return Ok(cn);
+    }
+    let hs = Handshake::new(token).map_err(|e| ConnError::Auth(e.into()))?.with_encrypt(encrypt);
+    run(cn, hs, timeout)
+}
+
 /// [`handshake`] with a key already loaded (None: none).
 pub fn handshake_with_key(cn: Conn, key: Option<Key>, timeout: Option<Duration>) -> Result<Conn, ConnError> {
     if !cn.stream().is_tcp() {
@@ -452,7 +559,7 @@ pub fn handshake_with_key(cn: Conn, key: Option<Key>, timeout: Option<Duration>)
 pub fn run(mut cn: Conn, mut hs: Handshake, timeout: Option<Duration>) -> Result<Conn, ConnError> {
     use crate::conn::Fill;
     let mut b = Vec::new();
-    Handshake::hello(&mut b);
+    hs.first_frame(&mut b);
     cn.send_req(&b)?;
     // a deadline past what Instant holds is no deadline
     let until = timeout.and_then(|t| Instant::now().checked_add(t));
@@ -460,7 +567,10 @@ pub fn run(mut cn: Conn, mut hs: Handshake, timeout: Option<Duration>) -> Result
         while let Some((ty, p)) = cn.poll_frame()? {
             let mut out = Vec::new();
             match hs.on_frame(ty, &p, &mut out)? {
-                Some(_) => return Ok(cn),
+                Some(_) => {
+                    hs.finish(&mut cn)?;
+                    return Ok(cn);
+                }
                 None if !out.is_empty() => cn.send_req(&out)?,
                 None => {}
             }
@@ -565,6 +675,72 @@ mod tests {
         ch.clear();
         bedside_proto::auth::encode_challenge(&mut ch, bedside_proto::auth::Mode::Off, None);
         assert!(matches!(hs.on_frame(resp::CHALLENGE, &ch[5..], &mut out), Ok(Some(Done::Open))));
+    }
+
+    /// The encryption setting decides at the challenge: `Off` sends what
+    /// every client before it did; `On` falls back to the HMAC where the
+    /// daemon offers nothing; `Required` never does.
+    #[test]
+    fn encryption_settings_decide_at_the_challenge() {
+        use bedside_proto::auth::{Mode, encode_challenge, encode_challenge_caps};
+        let key = Key { name: "laptop".into(), secret: S1 };
+        let mut b = Vec::new();
+        let mut hs = Handshake::with_key(Some(key.clone()));
+        hs.first_frame(&mut b);
+        assert_eq!(b, [1, 0, 0, 0, b'a'], "off: the old hello");
+        let mut old = Vec::new();
+        encode_challenge(&mut old, Mode::Required, Some(&N1));
+        let mut no_auth = Vec::new();
+        encode_challenge(&mut no_auth, Mode::Off, None);
+        for enc in [Encrypt::On, Encrypt::Required] {
+            b.clear();
+            let mut hs = Handshake::with_key(Some(key.clone())).with_encrypt(enc);
+            hs.first_frame(&mut b);
+            if cfg!(feature = "encrypt") {
+                assert_eq!(b, [2, 0, 0, 0, b'a', 1]);
+            } else {
+                assert_eq!(b, [1, 0, 0, 0, b'a'], "a build that cannot encrypt does not ask");
+            }
+            let mut out = Vec::new();
+            let r = hs.on_frame(resp::CHALLENGE, &old[5..], &mut out);
+            match enc {
+                Encrypt::On => {
+                    assert!(matches!(r, Ok(None)));
+                    assert_eq!(out[4], req::RESPONSE, "the plain HMAC response");
+                }
+                _ if cfg!(feature = "encrypt") => assert!(matches!(r, Err(AuthError::NotEncrypted)), "{r:?}"),
+                _ => assert!(matches!(r, Err(AuthError::NoEncrypt)), "{r:?}"),
+            }
+            // a daemon without auth has nothing to key a session with
+            let mut hs = Handshake::with_key(Some(key.clone())).with_encrypt(enc);
+            hs.first_frame(&mut Vec::new());
+            let r = hs.on_frame(resp::CHALLENGE, &no_auth[5..], &mut out);
+            assert_eq!(matches!(r, Ok(Some(Done::Open))), enc == Encrypt::On, "{r:?}");
+            // no token: that is the error, whatever the setting
+            let mut hs = Handshake::with_key(None).with_encrypt(enc);
+            hs.first_frame(&mut Vec::new());
+            assert!(matches!(hs.on_frame(resp::CHALLENGE, &old[5..], &mut out), Err(AuthError::NoToken)));
+        }
+        // a daemon that offers: the Noise message instead of the HMAC
+        let mut offer = Vec::new();
+        encode_challenge_caps(&mut offer, Mode::Required, Some(&N1), 1);
+        let mut hs = Handshake::with_key(Some(key.clone())).with_encrypt(Encrypt::On);
+        hs.first_frame(&mut Vec::new());
+        let mut out = Vec::new();
+        assert!(matches!(hs.on_frame(resp::CHALLENGE, &offer[5..], &mut out), Ok(None)));
+        let want = if cfg!(feature = "encrypt") { b'x' } else { req::RESPONSE };
+        assert_eq!(out[4], want);
+        // a daemon that requires it: a build that cannot encrypt says so
+        // where the host asked for encryption
+        let r = hs.on_frame(bedside_proto::resp::ERR, b"EncryptRequired", &mut out);
+        if cfg!(feature = "encrypt") {
+            assert!(matches!(r, Err(AuthError::EncryptRequired)), "{r:?}");
+        } else {
+            assert!(matches!(r, Err(AuthError::NoEncrypt)), "{r:?}");
+        }
+        let mut hs = Handshake::with_key(Some(key));
+        hs.first_frame(&mut Vec::new());
+        assert!(matches!(hs.on_frame(bedside_proto::resp::ERR, b"EncryptRequired", &mut out), Err(AuthError::EncryptRequired)));
     }
 
     /// A timeout past what `Instant` can hold is no limit, not a panic.

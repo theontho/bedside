@@ -16,7 +16,7 @@
 //! together are enforced.
 pub mod copy;
 
-use crate::config::{CollectorHost, Config};
+use crate::config::{CollectorHost, Config, Encrypt};
 use crate::store::{self, Tier};
 use crate::{elog, sys};
 use bedside_client::{Client, ConnError};
@@ -37,8 +37,9 @@ const PROBE: [&str; 2] = ["cpu", "mem.total"];
 /// How to reach a host.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Via {
-    /// TCP (with its token) or a local socket path
-    Addr { addr: String, token: String },
+    /// TCP (with its token and encryption setting, the `[hosts]` entry's)
+    /// or a local socket path
+    Addr { addr: String, token: String, encrypt: Encrypt },
     /// `ssh HOST bedside connect --stdio`
     Ssh(String),
 }
@@ -109,11 +110,15 @@ pub fn targets(cfg: &Config) -> Vec<Target> {
             // a token left out is the [hosts] entry's
             Some(o) if !o.addr.is_empty() => {
                 let token = if o.token.is_empty() { entry.map(|h| h.token.clone()).unwrap_or_default() } else { o.token.clone() };
-                Via::Addr { addr: o.addr.clone(), token }
+                Via::Addr { addr: o.addr.clone(), token, encrypt: entry.map(|h| h.encrypt).unwrap_or_default() }
             }
             _ => match entry {
-                Some(h) => Via::Addr { addr: h.addr.clone(), token: over.filter(|o| !o.token.is_empty()).map_or(h.token.clone(), |o| o.token.clone()) },
-                None => Via::Addr { addr: name.clone(), token: over.map(|o| o.token.clone()).unwrap_or_default() },
+                Some(h) => Via::Addr {
+                    addr: h.addr.clone(),
+                    token: over.filter(|o| !o.token.is_empty()).map_or(h.token.clone(), |o| o.token.clone()),
+                    encrypt: h.encrypt,
+                },
+                None => Via::Addr { addr: name.clone(), token: over.map(|o| o.token.clone()).unwrap_or_default(), encrypt: Encrypt::Off },
             },
         };
         if let Via::Addr { addr, .. } = &via
@@ -318,7 +323,7 @@ fn record(opts: &Opts, t: &Target, r: &Result<Pulled, String>) {
 
 fn connect(t: &Target) -> Result<Client, ConnError> {
     match &t.via {
-        Via::Addr { addr, token } => crate::auth::open(addr, token, CONNECT_MS).map(Client::from_conn),
+        Via::Addr { addr, token, encrypt } => crate::auth::open(addr, token, *encrypt, CONNECT_MS).map(Client::from_conn),
         Via::Ssh(host) => {
             // ssh_command's arguments, with a connect timeout before the host
             let mut cmd = std::process::Command::new("ssh");

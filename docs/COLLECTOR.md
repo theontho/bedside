@@ -38,7 +38,9 @@ token = "file:~/.config/bedside/keys/far"
 
 A host is reached as its `[collector.host.NAME]` section says (`ssh`, or
 `addr` and `token`), else as its `[hosts]` entry says (TCP with its token,
-or a socket path), else by its name as an address. No new listener is
+or a socket path), else by its name as an address. A host's TCP connection
+is encrypted as its `[hosts]` entry's `encrypt` says (README,
+"Encryption"), also when `[collector.host.NAME]` gives another `addr`. No new listener is
 needed on the hosts: TCP uses the daemon's `[api] listen` and the token
 the TUI already uses, and `ssh` needs nothing but bedside installed there
 (docs/PROTOCOL.md, "Over a byte stream"). This daemon itself is left out:

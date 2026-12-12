@@ -22,6 +22,18 @@ has the steps). `tab` and `shift-tab` step through the hosts in the TUI,
 `--host NAME` opens one, and every report command (`summary`, `export`,
 `jobs`, `agents`, `alerts`, `ports`, `show`, `tail`) takes `--host` too.
 
+A host entry with a token may also say `encrypt = "on"` or `"required"`
+(builds with the `encrypt` feature): its connections, from the TUI, the
+fleet view, `--host` and the collector, are then encrypted, keyed by the
+token ([SECURITY.md](SECURITY.md#encryption)):
+
+```toml
+[hosts]
+lab = { addr = "lab.lan:7777", token = "file:~/.config/bedside/keys/lab", encrypt = "required" }
+```
+
+Hosts found on the network connect without encryption.
+
 ## The fleet view
 
 `f` (or `--fleet`) shows every host in `[hosts]` at once, one box each:

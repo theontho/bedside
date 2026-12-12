@@ -7,7 +7,7 @@
 //! its config: the daemon leaves its info key out (`agents=`, `jobs=1`) and
 //! clients hide its views.
 
-use crate::config::Config;
+use crate::config::{Config, Encrypt};
 use std::io;
 use std::path::Path;
 
@@ -56,6 +56,18 @@ pub fn fit_config(cfg: &mut Config) {
     if !cfg!(feature = "collector") && cfg.collector.on() {
         cfg.warnings.push("[collector]: built without the collector feature; no history is pulled".into());
         cfg.collector.enabled = Some(false);
+    }
+    // "required" stays: the daemon refuses to start rather than serve in
+    // the clear (daemon::api::encrypt_setup), and a host's connections fail
+    if !cfg!(feature = "encrypt") {
+        if cfg.encrypt == Encrypt::On {
+            cfg.warnings.push("[api] encrypt = \"on\": built without the encrypt feature; TCP connections are not encrypted".into());
+            cfg.encrypt = Encrypt::Off;
+        }
+        for h in cfg.hosts.iter_mut().filter(|h| h.encrypt == Encrypt::On) {
+            cfg.warnings.push(format!("[hosts] {}: encrypt = \"on\": built without the encrypt feature; its connections are not encrypted", h.name));
+            h.encrypt = Encrypt::Off;
+        }
     }
     if !cfg!(feature = "net") {
         if !cfg.listen.is_empty() {

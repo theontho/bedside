@@ -41,13 +41,19 @@ pub struct Source<'a> {
     copy: bool,
 }
 
+/// The address, token and encryption setting for `--host` (a `[hosts]`
+/// name, else an address with none), or the local socket.
+fn host_of<'a>(cfg: &'a Config, host: Option<&'a str>) -> (&'a str, &'a str, crate::auth::Encrypt) {
+    match host {
+        Some(h) => cfg.hosts.iter().find(|x| x.name == h).map_or((h, "", crate::auth::Encrypt::Off), |x| (x.addr.as_str(), x.token.as_str(), x.encrypt)),
+        None => (cfg.socket.as_str(), "", crate::auth::Encrypt::Off),
+    }
+}
+
 impl<'a> Source<'a> {
-    pub fn open(cfg: &'a Config, host: Option<&str>) -> io::Result<Source<'a>> {
-        let (addr, token) = match host {
-            Some(h) => cfg.hosts.iter().find(|x| x.name == h).map_or((h, ""), |x| (x.addr.as_str(), x.token.as_str())),
-            None => (cfg.socket.as_str(), ""),
-        };
-        match crate::auth::open(addr, token, 5000) {
+    pub fn open(cfg: &'a Config, host: Option<&'a str>) -> io::Result<Source<'a>> {
+        let (addr, token, enc) = host_of(cfg, host);
+        match crate::auth::open(addr, token, enc, 5000) {
             Ok(mut cn) => {
                 let mut b = Vec::new();
                 proto::simple(&mut b, proto::req::INFO);
@@ -57,7 +63,7 @@ impl<'a> Source<'a> {
                 let dir = cn.await_frame(resp::DIRECTORY, proto::ms(5000))?;
                 // reconnect without the live subscription
                 drop(cn);
-                let cn = crate::auth::open(addr, token, 5000)?;
+                let cn = crate::auth::open(addr, token, enc, 5000)?;
                 let mut r = crate::codec::Reader::new(&dir);
                 let corrupt = |_| io::Error::from(crate::codec::Corrupt);
                 r.u32le().map_err(corrupt)?;
@@ -1804,11 +1810,8 @@ pub fn ports(cfg: &Config, host: Option<&str>, as_json: bool) -> io::Result<()> 
 }
 
 fn listening(cfg: &Config, host: Option<&str>) -> io::Result<proto::listening::Listening> {
-    let (addr, token) = match host {
-        Some(h) => cfg.hosts.iter().find(|x| x.name == h).map_or((h, ""), |x| (x.addr.as_str(), x.token.as_str())),
-        None => (cfg.socket.as_str(), ""),
-    };
-    match crate::auth::open(addr, token, 5000) {
+    let (addr, token, enc) = host_of(cfg, host);
+    match crate::auth::open(addr, token, enc, 5000) {
         Ok(mut cn) => {
             let mut b = Vec::new();
             proto::simple(&mut b, proto::req::LISTENING);

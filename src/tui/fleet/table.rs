@@ -1139,7 +1139,8 @@ mod tests {
     use super::*;
 
     fn fleet(n: usize) -> Fleet {
-        let list: Vec<CfgHost> = (0..n).map(|i| CfgHost { name: format!("h{i:02}"), addr: "/nonexistent".into(), token: String::new() }).collect();
+        let list: Vec<CfgHost> =
+            (0..n).map(|i| CfgHost { name: format!("h{i:02}"), addr: "/nonexistent".into(), token: String::new(), ..Default::default() }).collect();
         Fleet::new(&list)
     }
 

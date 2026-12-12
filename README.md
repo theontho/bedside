@@ -108,7 +108,9 @@ network needs tokens unless you write `auth = "off"`. The history
 collector and programs built on bedside-client can also use `ssh HOST
 bedside connect --stdio`, which needs no TCP listener. Daemons can advertise themselves on the local network (`[discovery]`,
 `bedside discover`), and one daemon can keep a copy of every host's
-history (`[collector]`). See [docs/FLEET.md](docs/FLEET.md),
+history (`[collector]`). A build with the `encrypt` feature can also
+encrypt TCP connections, keyed by the same tokens (`encrypt = "required"`
+on both sides). See [docs/FLEET.md](docs/FLEET.md),
 [docs/SECURITY.md](docs/SECURITY.md) and
 [docs/COLLECTOR.md](docs/COLLECTOR.md).
 
@@ -198,8 +200,8 @@ each feature set):
 - [docs/CODING-AGENTS.md](docs/CODING-AGENTS.md) and
   [docs/JOBS.md](docs/JOBS.md): agent and job tracking.
 - [docs/ALERTS.md](docs/ALERTS.md): alert rules and notifications.
-- [docs/SECURITY.md](docs/SECURITY.md): the local socket, API tokens and
-  what the TCP API does and does not protect.
+- [docs/SECURITY.md](docs/SECURITY.md): the local socket, API tokens,
+  encryption and what the TCP API does and does not protect.
 - [docs/STORAGE.md](docs/STORAGE.md): tiers, retention, budgets and the
   query cache.
 - [docs/FEATURES.md](docs/FEATURES.md): the Cargo features, what a build

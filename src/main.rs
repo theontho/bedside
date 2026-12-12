@@ -427,10 +427,12 @@ fn main() {
         return;
     }
     if list.iter().any(|x| x == "-V" || x == "--version") {
+        // the optional extra beyond the default set
+        let with = if cfg!(feature = "encrypt") { " (with encrypt)" } else { "" };
         if missing.is_empty() {
-            println!("bedside {}", sys::VERSION);
+            println!("bedside {}{with}", sys::VERSION);
         } else {
-            println!("bedside {} (without {missing})", sys::VERSION);
+            println!("bedside {} (without {missing}){with}", sys::VERSION);
         }
         return;
     }
@@ -500,7 +502,7 @@ fn main() {
         };
         match cfg.hosts.iter_mut().find(|x| x.name == h) {
             Some(x) => x.token = t.to_string(),
-            None => cfg.hosts.push(config::Host { name: h.into(), addr: h.into(), token: t.into() }),
+            None => cfg.hosts.push(config::Host { name: h.into(), addr: h.into(), token: t.into(), ..Default::default() }),
         }
     }
     let res = match cmd {

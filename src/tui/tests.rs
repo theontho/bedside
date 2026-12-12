@@ -40,7 +40,7 @@ fn hist_ring_pads_left() {
 fn keys_zoom_direction() {
     let cfg = Config::default();
     let mut st = State::new(&cfg);
-    st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
+    st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new(), ..Default::default() });
     st.on_keys(b"-");
     assert_eq!(st.mode, Mode::H1);
     st.on_keys(b"--+");
@@ -126,7 +126,7 @@ fn storage_page_edits_the_local_config_and_stays_inside() {
     assert_eq!(st.storage.edit.unwrap().budgets.total, Some(10 << 20));
     assert!(st.on_keys(b"q") && !st.show_storage);
     // a remote host: read-only, nothing written
-    st.hosts.push(Host { name: "nas".into(), addr: "192.0.2.9:7777".into(), token: String::new() });
+    st.hosts.push(Host { name: "nas".into(), addr: "192.0.2.9:7777".into(), token: String::new(), ..Default::default() });
     st.host_i = 1;
     let before = std::fs::read_to_string(&file).unwrap();
     assert!(st.on_keys(b"?S"));
@@ -162,7 +162,7 @@ fn storage_page_of_a_live_only_daemon_is_read_only() {
     s.resize(100, 30);
     for remote in [false, true] {
         if remote {
-            st.hosts.push(Host { name: "nas".into(), addr: "192.0.2.9:7777".into(), token: String::new() });
+            st.hosts.push(Host { name: "nas".into(), addr: "192.0.2.9:7777".into(), token: String::new(), ..Default::default() });
             st.host_i = 1;
         }
         for late in [false, true] {
@@ -214,7 +214,7 @@ fn amd_gpu_temperature_falls_back_to_its_own_sensor() {
     for (agpu, want) in [(None, "61°C"), (Some(55), "55°C")] {
         let mut st = State::new(&cfg);
         st.have_data = true;
-        st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
+        st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new(), ..Default::default() });
         st.info.set(b"host=testbox\ncpu=Test CPU\ngpu.a0=Test APU\ninterval=1\n");
         let mut names = vec!["cpu", "mem.used", "mem.total", "a0.u", "a0.t"];
         let mut vals = vec![42, 4096, 16384, 30, 61];
@@ -241,7 +241,7 @@ fn disk_rates_use_the_real_device_at_privacy_2() {
     let cfg = Config::default();
     let mut st = State::new(&cfg);
     st.have_data = true;
-    st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
+    st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new(), ..Default::default() });
     st.info.set(b"host=testbox\ncpu=Test CPU\ninterval=1\n");
     // two disks under no filesystem: each gets an I/O entry
     let names = ["cpu", "mem.used", "mem.total", "d.nvme0n1.u", "d.nvme0n1.r", "d.nvme0n1.w", "d.sda.u", "d.sda.r", "d.sda.w"];
@@ -298,8 +298,8 @@ fn f1_f2_and_modified_arrows_are_not_read_as_their_bytes() {
     // shift+right (ESC [ 1 ; 2 C) switched to host 2
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
-    st.hosts.push(Host { name: "two".into(), addr: "/nonexistent-2".into(), token: String::new() });
-    st.hosts.push(Host { name: "five".into(), addr: "/nonexistent-5".into(), token: String::new() });
+    st.hosts.push(Host { name: "two".into(), addr: "/nonexistent-2".into(), token: String::new(), ..Default::default() });
+    st.hosts.push(Host { name: "five".into(), addr: "/nonexistent-5".into(), token: String::new(), ..Default::default() });
     let priv0 = st.privacy;
     for seq in [&b"\x1bOP"[..], b"\x1bOQ", b"\x1bOS", b"\x1b[1;2C", b"\x1b[1;5C", b"\x1b[15~", b"\x1b[2~", b"\x1b[1;2D"] {
         st.on_keys(seq);
@@ -456,7 +456,7 @@ fn mouse_reports_never_act_as_keys_split_or_in_bursts() {
     // cut by a read or a whole burst of them must not type any of it
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
-    st.hosts.push(Host { name: "two".into(), addr: "/nonexistent-2".into(), token: String::new() });
+    st.hosts.push(Host { name: "two".into(), addr: "/nonexistent-2".into(), token: String::new(), ..Default::default() });
     let priv0 = st.privacy;
     let mut s = Screen::default();
     s.resize(120, 40);
@@ -560,7 +560,7 @@ fn fleet_a_click_on_a_card_opens_that_host_wheel_and_keys_scroll_by_rows() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
     for i in 1..30 {
-        st.hosts.push(Host { name: format!("h{i}"), addr: "/nonexistent-h".into(), token: String::new() });
+        st.hosts.push(Host { name: format!("h{i}"), addr: "/nonexistent-h".into(), token: String::new(), ..Default::default() });
     }
     st.fleet = Some(Box::new(fleet::Fleet::new(&st.hosts)));
     st.show_fleet = true;
@@ -784,7 +784,7 @@ fn fleet_table_and_period_view_keep_their_last_rows_above_the_touch_dock() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
     for i in 1..30 {
-        st.hosts.push(Host { name: format!("h{i}"), addr: "/nonexistent-h".into(), token: String::new() });
+        st.hosts.push(Host { name: format!("h{i}"), addr: "/nonexistent-h".into(), token: String::new(), ..Default::default() });
     }
     st.fleet = Some(Box::new(fleet::Fleet::new(&st.hosts)));
     st.show_fleet = true;
@@ -818,10 +818,10 @@ fn fleet_table_and_period_view_keep_their_last_rows_above_the_touch_dock() {
 fn a_found_host_without_a_token_is_not_connected_from_the_host_view() {
     let cfg = Config::default();
     let mut st = State::new(&cfg);
-    st.hosts.push(Host { name: "local".into(), addr: "/nonexistent".into(), token: String::new() });
+    st.hosts.push(Host { name: "local".into(), addr: "/nonexistent".into(), token: String::new(), ..Default::default() });
     // the fleet hands over a found host without a token, then the same
     // one with its token
-    let h = Host { name: "pi".into(), addr: "192.0.2.40:7777".into(), token: String::new() };
+    let h = Host { name: "pi".into(), addr: "192.0.2.40:7777".into(), token: String::new(), ..Default::default() };
     st.take_found(vec![(1, h.clone(), true), (5, h.clone(), false)]);
     assert_eq!((st.hosts.len(), st.no_token.as_slice()), (2, &[1][..]), "a number past the end is dropped");
     st.host_i = 1;

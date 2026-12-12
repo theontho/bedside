@@ -48,17 +48,54 @@ impl CancelHandle {
 }
 
 /// Buffered client connection with frame parsing.
+///
+/// After an encrypted handshake ([`crate::auth`], the `encrypt` feature)
+/// it seals what it sends and opens what it reads: write and read through
+/// it ([`Conn::send`], [`Conn::fill`]), not through its stream.
 pub struct Conn {
     stream: Stream,
     inbuf: Vec<u8>,
     start: usize,
     read_buf: Box<[u8; 65536]>,
+    /// the encrypted session, once the handshake set one up
+    #[cfg(feature = "encrypt")]
+    sec: Option<Box<crate::secure::Channel>>,
 }
 
 impl Conn {
     /// Frames over `stream`.
     pub fn new(stream: Stream) -> Conn {
-        Conn { stream, inbuf: Vec::with_capacity(64 * 1024), start: 0, read_buf: Box::new([0u8; 65536]) }
+        Conn {
+            stream,
+            inbuf: Vec::with_capacity(64 * 1024),
+            start: 0,
+            read_buf: Box::new([0u8; 65536]),
+            #[cfg(feature = "encrypt")]
+            sec: None,
+        }
+    }
+
+    /// Whether the connection is encrypted (an encrypted handshake ran on it).
+    pub fn is_encrypted(&self) -> bool {
+        #[cfg(feature = "encrypt")]
+        return self.sec.is_some();
+        #[cfg(not(feature = "encrypt"))]
+        false
+    }
+
+    /// From here on, seal what is sent and open what is read with `ch`
+    /// (the session [`auth::Handshake::finish`](crate::auth::Handshake::finish)
+    /// set up; called for you there). Bytes already read past the
+    /// handshake's last frame are the first records.
+    #[cfg(feature = "encrypt")]
+    pub fn start_encryption(&mut self, mut ch: crate::secure::Channel) -> Result<(), ConnError> {
+        ch.push(&self.inbuf[self.start..]);
+        self.inbuf.clear();
+        self.start = 0;
+        ch.open(&mut self.inbuf, usize::MAX).map_err(|_| ConnError::corrupt("encrypted record"))?;
+        self.sec = Some(Box::new(ch));
+        frame_size(&self.inbuf, MAX_FRAME as usize)?;
+        Ok(())
     }
 
     /// Connect to `addr` ([`connect`]); no handshake (see [`crate::auth::open`]).
@@ -78,7 +115,8 @@ impl Conn {
     }
 
     /// The stream, for a program that takes it from here (frames already
-    /// buffered are dropped).
+    /// buffered are dropped; an encrypted connection cannot be used
+    /// without its session, which is dropped too).
     pub fn into_stream(self) -> Stream {
         self.stream
     }
@@ -114,6 +152,12 @@ impl Conn {
 
     /// Write `data` (whole frames) to the connection.
     pub fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        #[cfg(feature = "encrypt")]
+        if let Some(ch) = self.sec.as_mut() {
+            let mut wire = Vec::new();
+            ch.seal(data, &mut wire)?;
+            return self.stream.write_all(&wire);
+        }
         self.stream.write_all(data)
     }
 
@@ -192,6 +236,16 @@ impl Conn {
         match self.stream.read(&mut self.read_buf[..]) {
             Ok(0) => Ok(Fill::Eof),
             Ok(k) => {
+                #[cfg(feature = "encrypt")]
+                if let Some(ch) = self.sec.as_mut() {
+                    // every complete record is opened at once: what stays
+                    // sealed is less than one record, which waits for more
+                    // bytes (the socket turns readable again)
+                    ch.push(&self.read_buf[..k]);
+                    ch.open(&mut self.inbuf, usize::MAX).map_err(|_| ConnError::corrupt("encrypted record"))?;
+                    frame_size(&self.inbuf, MAX_FRAME as usize)?;
+                    return Ok(Fill::Ready);
+                }
                 self.inbuf.extend_from_slice(&self.read_buf[..k]);
                 frame_size(&self.inbuf, MAX_FRAME as usize)?;
                 Ok(Fill::Ready)

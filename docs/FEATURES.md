@@ -23,6 +23,7 @@ collector with its on-disk history, the TCP API and alert rules
 | `alerts` | Alert rules evaluated by the daemon (`src/alerts`, `[alerts.rules]`), desktop and command notifications, the history file, the `w` request, `bedside alerts`, and the TUI's alert marks and `!` list (docs/ALERTS.md). Off at run time unless rules are configured |
 | `storage` | The on-disk store: chunk files, the WAL, rollups, `[budget]`, the query cache, and reading the files when no daemon runs (`summary`, `export`, `show`, `fsck`) |
 | `collector` | The history collector (`src/collector`, `[collector]`, docs/COLLECTOR.md): a daemon pulls other hosts' history into its store, and `summary`/`export --host` and the fleet view read that copy when a host does not answer. Needs `storage` (turns it on); TCP hosts need `net` too, ssh hosts do not. Off at run time unless configured |
+| `encrypt` | **Not in the default set.** Encrypted TCP connections, keyed by the client tokens (`[api] encrypt`, a host's `encrypt`; docs/SECURITY.md and docs/PROTOCOL.md, "Encryption"). Turns on `net` and bedside-client's `encrypt` feature, which pulls in the `snow` crate with X25519 (`curve25519-dalek`), ChaCha20-Poly1305 and the OS random source (`getrandom`); its SHA-256 is the `sha2` already there. Adds 66 KB to the release binary on macOS (aarch64), 135 KB on Linux (x86_64) |
 
 Without any feature, bedside is the collector and daemon with its local API
 (Unix socket, or a named pipe on Windows), plus `status`, `reload`, `show`, `tail`,
@@ -32,7 +33,8 @@ Like the process list (`p`), the listening-sockets request (`t`, `bedside
 ports`) is part of that core in every build: it has no dependency and
 costs nothing until asked.
 
-`bedside --version` and `--help` name the features a build leaves out.
+`bedside --version` and `--help` name the features a build leaves out
+(of the default set; `--version` of a build with `encrypt` says so).
 
 ## What each feature set costs
 

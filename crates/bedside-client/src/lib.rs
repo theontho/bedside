@@ -181,6 +181,8 @@ pub mod auth;
 pub mod conn;
 pub mod error;
 mod requests;
+#[cfg(feature = "encrypt")]
+pub mod secure;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod transport;
@@ -365,6 +367,15 @@ impl Client {
     /// none). The local socket ignores it.
     pub fn connect_with_token(addr: &Addr, token: Option<&auth::TokenSpec>) -> Result<Client, ConnError> {
         let conn = auth::open(addr, token, Some(DEFAULT_TIMEOUT))?;
+        Ok(Client::from_conn(conn))
+    }
+
+    /// [`Client::connect_with_token`] with an encryption setting: over TCP,
+    /// ask for an encrypted session ([`auth::Encrypt::On`]: if the daemon
+    /// offers one; [`auth::Encrypt::Required`]: fail if it does not).
+    /// Encryption needs a token and the `encrypt` feature.
+    pub fn connect_encrypted(addr: &Addr, token: Option<&auth::TokenSpec>, encrypt: auth::Encrypt) -> Result<Client, ConnError> {
+        let conn = auth::open_with(addr, token, encrypt, Some(DEFAULT_TIMEOUT))?;
         Ok(Client::from_conn(conn))
     }
 

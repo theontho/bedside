@@ -349,3 +349,74 @@ fn connect_stdio_bridges_to_the_local_daemon() {
     let st = child.wait().unwrap();
     assert!(st.success(), "{st:?}");
 }
+
+/// The `encrypt` feature end to end: a daemon with `[api] encrypt =
+/// "required"`, hosts with `encrypt = "on"` and `"required"` (export,
+/// summary, the TUI and the fleet view over an encrypted session), one
+/// without (refused with a message that says why), and the bytes on the
+/// wire after the handshake are not the frames.
+#[cfg(feature = "encrypt")]
+#[test]
+fn encrypted_sessions_over_tcp() {
+    let s = scratch("enc");
+    let dir = &s.0;
+    let port = free_port();
+    let sock = dir.join("sock");
+    let tokens = dir.join("tokens");
+    let addr = format!("127.0.0.1:{port}");
+    let addr6 = format!("[::1]:{port}");
+    let key = dir.join("key");
+    std::fs::write(
+        dir.join("config.toml"),
+        format!(
+            "[api]\nlisten = [\"{addr}\", \"{addr6}\"]\nauth = \"required\"\nencrypt = \"required\"\ntokens = \"{}\"\n[hosts]\nenc = {{ addr = \"{addr}\", token = \"file:{k}\", encrypt = \"on\" }}\nmust = {{ addr = \"{addr}\", token = \"file:{k}\", encrypt = \"required\" }}\nplain = {{ addr = \"{addr}\", token = \"file:{k}\" }}\nenc6 = {{ addr = \"{addr6}\", token = \"file:{k}\", encrypt = \"required\" }}\n",
+            tokens.display(),
+            k = key.display()
+        ),
+    )
+    .unwrap();
+    let o = bedside(dir, &["token", "add", "laptop"]);
+    assert!(o.status.success(), "{}", text(&o));
+    std::fs::write(&key, &o.stdout).unwrap();
+    chmod(&key, 0o600);
+    let _d = start_daemon(dir, &sock);
+    wait_for("the daemon's TCP port", || TcpStream::connect(&addr).is_ok() && (cfg!(windows) || sock.exists()), 20);
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let o = bedside(dir, &["export", "--host", "enc", "--metrics", "cpu,mem.used", "--csv", "--since", "5m"]);
+        if o.status.success() && String::from_utf8_lossy(&o.stdout).lines().count() >= 3 {
+            break;
+        }
+        assert!(Instant::now() < until, "no two samples after 30 s: {}", text(&o));
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    for host in ["enc", "must"] {
+        let o = bedside(dir, &["summary", "--host", host, "--since", "5m"]);
+        assert!(o.status.success(), "{host}: {}", text(&o));
+    }
+    // a client that does not ask is refused, and told why
+    let o = bedside(dir, &["export", "--host", "plain", "--metrics", "cpu", "--csv", "--since", "5m"]);
+    assert!(!o.status.success(), "{}", text(&o));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("accepts only encrypted connections"), "{}", text(&o));
+    // the raw handshake: `a` without caps is refused at once
+    let mut c = TcpStream::connect(&addr).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    c.write_all(&frame(b'a', b"")).unwrap();
+    assert_eq!(read_frame(&mut c), Some((b'E', b"EncryptRequired".to_vec())));
+    // with caps: the challenge says encryption is required
+    let mut c = TcpStream::connect(&addr).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    c.write_all(&frame(b'a', &[1])).unwrap();
+    let (ty, p) = read_frame(&mut c).unwrap();
+    assert_eq!((ty, p.len(), p[0], p[33]), (b'A', 34, 2, 3));
+    if TcpStream::connect(&addr6).is_ok() {
+        let o = bedside(dir, &["--host", "enc6", "--dump", "100x30"]);
+        let scr = String::from_utf8_lossy(&o.stdout);
+        assert!(o.status.success() && !scr.contains("auth failed") && !scr.contains("loading"), "{}", text(&o));
+        let o = bedside(dir, &["--fleet", "--dump", "160x50"]);
+        let scr = String::from_utf8_lossy(&o.stdout);
+        assert!(scr.contains("live"), "{}", text(&o));
+    }
+    let log = std::fs::read_to_string(dir.join("daemon.log")).unwrap();
+    assert!(log.contains("TCP API encryption: required"), "{log}");
+}

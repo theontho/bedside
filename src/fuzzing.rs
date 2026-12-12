@@ -35,6 +35,8 @@ pub const TARGETS: &[(&str, Target)] = &[
     ("json", json_text),
     ("config", config_text),
     ("alerts", alerts),
+    ("handshake", handshake),
+    ("records", records),
 ];
 
 /// An hour (2026-12-08 10:00 UTC) for the stores' seeds and clocks.
@@ -226,6 +228,142 @@ pub fn tokens(data: &[u8]) {
     if let Ok(k) = bedside_client::auth::Key::parse(&text) {
         assert!(proto::auth::valid_name(&k.name));
     }
+}
+
+// ------------------------------------------------------------- encryption
+
+/// The encrypted handshake (the `encrypt` feature): `data` as a client's
+/// frames to a daemon with `[api] encrypt = "on"` (as
+/// [`daemon_requests`] takes them), as a daemon's frames to a client that
+/// asks for encryption, and whole as each handshake message and decoder
+/// takes it. The Noise messages fail (they are not keyed by the token);
+/// nothing panics, and nothing is accepted.
+#[cfg(feature = "encrypt")]
+pub fn handshake(data: &[u8]) {
+    use bedside_client::secure::{Initiator, respond};
+    use proto::auth;
+    crate::daemon::fuzz_handshake(data);
+    let _ = (auth::parse_hello(data), auth::parse_challenge_full(data), auth::parse_key_exchange(data), auth::record_size(data));
+    let secret = [0x5a; 32];
+    let prologue = auth::noise_prologue(1, data.get(..34).unwrap_or(data), "fuzz");
+    if let Ok((init, _)) = Initiator::start(&secret, &prologue) {
+        assert!(init.finish(data).is_err(), "a daemon's message the fuzzer made up");
+    }
+    assert!(respond(&secret, &prologue, data).is_err(), "a client's message the fuzzer made up");
+    // the client's half, fed the same bytes as a daemon's frames
+    let key = bedside_client::auth::Key { name: "fuzz".into(), secret };
+    let mut hs = bedside_client::auth::Handshake::with_key(Some(key)).with_encrypt(auth::Encrypt::On);
+    hs.first_frame(&mut Vec::new());
+    let mut buf = data.get(1..).unwrap_or(&[]);
+    let mut out = Vec::new();
+    while let Ok(Some(n)) = frame_size(buf, proto::MAX_FRAME as usize) {
+        out.clear();
+        match hs.on_frame(buf[4], &buf[5..n], &mut out) {
+            Ok(Some(_)) => assert!(!hs.is_encrypted(), "a session from a made-up `X`"),
+            Ok(None) => {}
+            Err(_) => break,
+        }
+        buf = &buf[n..];
+    }
+}
+
+#[cfg(not(feature = "encrypt"))]
+pub fn handshake(_: &[u8]) {}
+
+/// The record layer (the `encrypt` feature) after a real handshake: the
+/// daemon reading a client's records ([`crate::daemon::fuzz_records`]),
+/// and bedside-client reading a daemon's, both from the stream `data`
+/// describes ([`sealed_stream`]). Records that verify are opened, any
+/// other ends the session; nothing panics.
+#[cfg(feature = "encrypt")]
+pub fn records(data: &[u8]) {
+    use bedside_client::secure::{Initiator, respond};
+    crate::daemon::fuzz_records(data);
+    let secret = [0x5a; 32];
+    let prologue = proto::auth::noise_prologue(1, &[2; 34], "fuzz");
+    let Ok((init, m1)) = Initiator::start(&secret, &prologue) else { panic!("initiator") };
+    let Ok((m2, mut server)) = respond(&secret, &prologue, &m1) else { panic!("responder") };
+    let Ok(client) = init.finish(&m2) else { panic!("finish") };
+    let wire = sealed_stream(&mut server, data, |t| t);
+    let Ok((a, b)) = sys::LocalStream::pair() else { return };
+    let mut a = a;
+    let _ = a.set_nonblocking(true);
+    // what the socket takes at once (a few KB at least); the rest is lost
+    let mut sent = 0;
+    while sent < wire.len() {
+        match std::io::Write::write(&mut a, &wire[sent..]) {
+            Ok(n) if n > 0 => sent += n,
+            _ => break,
+        }
+    }
+    let _ = a.shutdown(std::net::Shutdown::Write);
+    let mut cn = bedside_client::Conn::new(bedside_client::transport::Stream::Local(b));
+    if cn.start_encryption(client).is_err() {
+        return;
+    }
+    let t = Some(std::time::Duration::from_millis(50));
+    for _ in 0..256 {
+        while let Ok(Some((ty, p))) = cn.poll_frame_ref() {
+            if ty == resp::INFO {
+                let _ = proto::info::Info::parse(p).host();
+            }
+        }
+        match cn.fill(t) {
+            Ok(bedside_client::Fill::Ready) => {}
+            _ => break,
+        }
+    }
+    drop(a);
+}
+
+#[cfg(not(feature = "encrypt"))]
+pub fn records(_: &[u8]) {}
+
+/// The bytes of an encrypted stream, sealed by `ch`, that `data`
+/// describes: entries of `u8` op, `u8` frame type (passed through `ty`),
+/// `u16` length and payload. Each entry's frame is, by `op & 7`: sealed
+/// (0, 6, 7), cut into two records at `op >> 3` (1), sealed with a bit
+/// flipped at `op >> 3` (2), sent in the clear (3), sealed and sent
+/// twice (4), or sealed and dropped (5).
+#[cfg(feature = "encrypt")]
+pub fn sealed_stream(ch: &mut bedside_client::secure::Channel, data: &[u8], ty: impl Fn(u8) -> u8) -> Vec<u8> {
+    let mut r = Reader::new(data);
+    let mut wire = Vec::new();
+    while let (Ok(op), Ok(t), Ok(len)) = (r.byte(), r.byte(), r.u16le()) {
+        let payload = r.take((len as usize).min(r.rest())).unwrap_or(&[]);
+        let mut plain = Vec::new();
+        let at = proto::begin(&mut plain, ty(t));
+        plain.extend_from_slice(payload);
+        proto::end(&mut plain, at);
+        let k = (op >> 3) as usize;
+        let mut rec = Vec::new();
+        match op & 7 {
+            1 => {
+                let cut = 1 + k % plain.len();
+                let _ = ch.seal(&plain[..cut], &mut wire);
+                let _ = ch.seal(&plain[cut..], &mut wire);
+            }
+            2 => {
+                let _ = ch.seal(&plain, &mut rec);
+                let i = k % rec.len();
+                rec[i] ^= 1 << (op & 7);
+                wire.extend_from_slice(&rec);
+            }
+            3 => wire.extend_from_slice(&plain),
+            4 => {
+                let _ = ch.seal(&plain, &mut rec);
+                wire.extend_from_slice(&rec);
+                wire.extend_from_slice(&rec);
+            }
+            5 => {
+                let _ = ch.seal(&plain, &mut rec);
+            }
+            _ => {
+                let _ = ch.seal(&plain, &mut wire);
+            }
+        }
+    }
+    wire
 }
 
 // ---------------------------------------------------------------- store
@@ -487,6 +625,8 @@ pub fn seeds(target: &str) -> Vec<Vec<u8>> {
         "json" => seeds::json(),
         "config" => seeds::config(),
         "alerts" => seeds::alerts(),
+        "handshake" => seeds::handshake(),
+        "records" => seeds::records(),
         t => panic!("no target {t}"),
     }
 }
@@ -624,6 +764,50 @@ mod seeds {
             req(1, &[(b'a', vec![]), (b'h', resp.clone())]),
             req(1, &[(b'i', vec![]), (b'a', vec![])]),
             req(1, &[(b'a', vec![]), (b'a', vec![]), (b'h', resp)]),
+        ]
+    }
+
+    /// As `daemon_requests` takes them: `a` with caps, then `x`, `h`.
+    pub fn handshake() -> Vec<Vec<u8>> {
+        let req = |frames: &[(u8, Vec<u8>)]| {
+            let mut v = vec![1, 100, 64, 0, 1];
+            for (ty, p) in frames {
+                v.push(*ty);
+                v.u16le(p.len() as u16);
+                v.extend_from_slice(p);
+            }
+            v
+        };
+        let mut x = Vec::new();
+        proto::str16(&mut x, "fuzz");
+        x.extend_from_slice(&[7; proto::auth::NOISE_MSG1_LEN]);
+        let mut h = Vec::new();
+        proto::str16(&mut h, "fuzz");
+        h.extend_from_slice(&[0; 32]);
+        vec![
+            req(&[(b'a', vec![1]), (b'x', x.clone())]),
+            req(&[(b'a', vec![3, 9]), (b'h', h)]),
+            req(&[(b'x', x.clone()), (b'a', vec![])]),
+            req(&[(b'a', vec![1]), (b'x', x[..20].to_vec()), (b'i', vec![])]),
+        ]
+    }
+
+    /// Records (`sealed_stream`): requests sealed, cut, changed, replayed.
+    pub fn records() -> Vec<Vec<u8>> {
+        let e = |op: u8, ty: u8, p: &[u8]| {
+            let mut v = vec![op, ty];
+            v.u16le(p.len() as u16);
+            v.extend_from_slice(p);
+            v
+        };
+        let mut q = Vec::new();
+        proto::encode_query(&mut q, BASE, BASE + 3600, 60, &["cpu", "mem.used"]);
+        vec![
+            [e(0, b'i', &[]), e(0, b's', &[]), e(0, b'c', &q[5..])].concat(),
+            [e(1 | (3 << 3), b'i', &[]), e(0, b'c', &q[5..])].concat(),
+            [e(0, b'i', &[]), e(2 | (5 << 3), b'i', &[])].concat(),
+            [e(4, b'i', &[]), e(3, b'i', &[])].concat(),
+            [e(5, b'i', &[]), e(0, b'I', b"host=nas\nproto=3\n")].concat(),
         ]
     }
 
