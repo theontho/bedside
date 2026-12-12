@@ -6,8 +6,7 @@
 #
 #   OUTDIR/homebrew/Formula/bedside.rb          -> github.com/theontho/homebrew-tap
 #   OUTDIR/scoop/bucket/bedside.json            -> github.com/theontho/scoop-bucket
-#   OUTDIR/winget/manifests/t/theontho/bedside/VERSION/*.yaml -> microsoft/winget-pkgs
-#   OUTDIR/aur/bedside-bin/{PKGBUILD,.SRCINFO}  -> aur.archlinux.org/bedside-bin.git
+#   OUTDIR/pacman/bedside-bin/PKGBUILD          -> packaging/repos.sh (our pacman repository)
 #
 # SHA256SUMS is read from the release, or from $SUMS if set (a local file).
 set -euo pipefail
@@ -121,64 +120,9 @@ cat >"$out/scoop/bucket/bedside.json" <<EOF
 }
 EOF
 
-# -------------------------------------------------------------------- winget
-id=theontho.bedside
-wdir="$out/winget/manifests/t/theontho/bedside/$version"
-mkdir -p "$wdir"
-upper() { tr '[:lower:]' '[:upper:]' <<<"$1"; }
-cat >"$wdir/$id.yaml" <<EOF
-PackageIdentifier: $id
-PackageVersion: $version
-DefaultLocale: en-US
-ManifestType: version
-ManifestVersion: 1.6.0
-EOF
-cat >"$wdir/$id.installer.yaml" <<EOF
-PackageIdentifier: $id
-PackageVersion: $version
-InstallerType: zip
-NestedInstallerType: portable
-MinimumOSVersion: 10.0.14393.0
-Installers:
-- Architecture: x64
-  InstallerUrl: $base/$win_x86.zip
-  InstallerSha256: $(upper "$(sha "$win_x86.zip")")
-  NestedInstallerFiles:
-  - RelativeFilePath: $win_x86\\bedside.exe
-    PortableCommandAlias: bedside
-- Architecture: arm64
-  InstallerUrl: $base/$win_arm.zip
-  InstallerSha256: $(upper "$(sha "$win_arm.zip")")
-  NestedInstallerFiles:
-  - RelativeFilePath: $win_arm\\bedside.exe
-    PortableCommandAlias: bedside
-ManifestType: installer
-ManifestVersion: 1.6.0
-EOF
-cat >"$wdir/$id.locale.en-US.yaml" <<EOF
-PackageIdentifier: $id
-PackageVersion: $version
-PackageLocale: en-US
-Publisher: theontho
-PublisherUrl: https://github.com/theontho
-PackageName: bedside
-PackageUrl: $homepage
-License: MIT
-LicenseUrl: https://github.com/$repo/blob/main/LICENSE
-ShortDescription: "$desc"
-Description: "A top-style system monitor with history. A background daemon samples CPU, memory, disks, network and battery into a local columnar time-series store; a terminal UI, a multi-host fleet view and CLI queries read it."
-Tags:
-- monitoring
-- system-monitor
-- tui
-- cli
-ReleaseNotesUrl: https://github.com/$repo/releases/tag/v$version
-ManifestType: defaultLocale
-ManifestVersion: 1.6.0
-EOF
-
-# ----------------------------------------------------------------------- AUR
-adir="$out/aur/bedside-bin"
+# -------------------------------------------------------------------- pacman
+# built into the signed pacman repository by packaging/repos.sh
+adir="$out/pacman/bedside-bin"
 mkdir -p "$adir"
 cat >"$adir/PKGBUILD" <<EOF
 # Maintainer: theontho <theontho@users.noreply.github.com>
@@ -210,27 +154,4 @@ package() {
     install -Dm644 /dev/stdin "\$pkgdir/usr/lib/systemd/user/bedside.service"
 }
 EOF
-# what makepkg --printsrcinfo writes for this PKGBUILD
-cat >"$adir/.SRCINFO" <<EOF
-pkgbase = bedside-bin
-	pkgdesc = $desc
-	pkgver = $version
-	pkgrel = 1
-	url = $homepage
-	arch = x86_64
-	arch = aarch64
-	license = MIT
-	depends = glibc
-	provides = bedside
-	conflicts = bedside
-	options = !strip
-	options = !debug
-	source_x86_64 = $base/$lin_x86.tar.gz
-	sha256sums_x86_64 = $(sha "$lin_x86.tar.gz")
-	source_aarch64 = $base/$lin_arm.tar.gz
-	sha256sums_aarch64 = $(sha "$lin_arm.tar.gz")
-
-pkgname = bedside-bin
-EOF
-
-echo "wrote $out/{homebrew,scoop,winget,aur}"
+echo "wrote $out/{homebrew,scoop,pacman}"
