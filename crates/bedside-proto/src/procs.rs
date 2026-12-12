@@ -271,7 +271,9 @@ pub fn parse(payload: &[u8]) -> Result<Processes, Corrupt> {
         r.gpu = float(f.next());
         r.energy_12h = float(f.next());
         r.sleep = f.next().filter(|s| *s != "-" && !s.is_empty()).map(|s| s.split(',').map(str::to_string).collect()).unwrap_or_default();
-        r.start = f.next().and_then(|s| s.parse::<i64>().ok()).filter(|&ms| ms > 0).map(|ms| SystemTime::UNIX_EPOCH + Duration::from_millis(ms as u64));
+        // a time past what SystemTime holds here: not known
+        r.start =
+            f.next().and_then(|s| s.parse::<u64>().ok()).filter(|&ms| ms > 0).and_then(|ms| SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(ms)));
         r.pgid = id(f.next());
         r.tpgid = id(f.next());
         p.processes.push(r);
@@ -324,5 +326,11 @@ mod tests {
         assert_eq!((c.pid, c.mem, c.name.as_str(), c.start), (9, Some(1), "", None));
         assert_eq!(parse(b"\xff"), Err(Corrupt));
         assert_eq!(parse(b"").unwrap(), Processes::default());
+        // a start no SystemTime holds (Windows' is the narrowest) does not panic
+        let far = "\n1\t-\t-\t-\t-\t-\t-\t-\t-\tx\t\t0\t-\t0\t-\t-\t-\t-\t-\t-\t-\t-\t18446744073709551615\t-\t-\n";
+        let p = parse(far.as_bytes()).unwrap();
+        assert_eq!(p.processes[0].start, SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(u64::MAX)));
+        let p = parse(b"\n1\t-\t-\t-\t-\t-\t-\t-\t-\tx\t\t0\t-\t0\t-\t-\t-\t-\t-\t-\t-\t-\t9223372036854775807\t-\t-\n").unwrap();
+        assert_eq!(p.processes.len(), 1);
     }
 }

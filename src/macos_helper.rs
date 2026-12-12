@@ -25,6 +25,8 @@ use std::fmt::Write as _;
 
 pub const DEFAULT_SOCK: &str = "/var/run/bedside-helper.sock";
 pub const MAX_META_PIDS: usize = 500;
+/// Longest answer the client reads.
+const MAX_RESP: usize = 2 << 20;
 
 /// Resolve the helper socket path (`BEDSIDE_HELPER_SOCK` or `DEFAULT_SOCK`).
 pub fn socket_path() -> String {
@@ -137,6 +139,15 @@ pub fn parse_env_response(text: &str) -> Option<Envs> {
         m.insert(pid, bedside_proto::listening::parse_env(env));
     }
     Some(m)
+}
+
+/// Pids per `E` query such that the answer, at its largest (every name
+/// set, every value at its longest and every byte percent-encoded), stays
+/// under the client's limit on an answer.
+pub fn env_chunk(names: &[String]) -> usize {
+    let per_pid: usize =
+        16 + names.iter().take(bedside_proto::listening::MAX_ENV_NAMES).map(|n| n.len() + 2 + 3 * bedside_proto::listening::MAX_ENV_VALUE).sum::<usize>();
+    ((MAX_RESP - 4096) / per_pid).clamp(1, MAX_ENV_PIDS)
 }
 
 /// The `E` request line: `E <pid,pid,...> <NAME> <NAME> ...`.
@@ -274,7 +285,6 @@ mod imp {
     }
 
     const RECONNECT_NS: u64 = 10_000_000_000;
-    const MAX_RESP: usize = 2 << 20;
 
     /// Persistent reconnecting client for the optional macOS helper.
     pub struct Client {
@@ -403,7 +413,7 @@ mod imp {
         /// `E` query.
         pub fn env(&mut self, pids: &[i32], names: &[String]) -> Option<Option<Envs>> {
             let mut all = HashMap::new();
-            for c in pids.chunks(MAX_ENV_PIDS) {
+            for c in pids.chunks(env_chunk(names)) {
                 let text = self.call(env_request(c, names).as_bytes(), 1000)?;
                 match parse_env_response(&text) {
                     Some(m) => all.extend(m),
@@ -549,11 +559,22 @@ mod imp {
                 if pid <= 0 {
                     continue;
                 }
-                let owner = crate::procs::mac_meta(pid, None).ids.map(|i| i.0);
-                if peer != 0 && owner != Some(peer) {
+                // who owns which incarnation of the pid, before and after
+                // the read: a pid reused (or a process that changed its
+                // user) in between gets nothing
+                let who = |pid: i32| -> Option<(u32, i64)> {
+                    let uid = crate::procs::mac_meta(pid, None).ids?.0;
+                    let k = crate::procs::kinfo(pid).filter(|k| k.pid == pid)?;
+                    Some((uid, k.start_ms))
+                };
+                let Some(before) = who(pid) else { continue };
+                if peer != 0 && before.0 != peer {
                     continue;
                 }
-                if let Some(env) = crate::procs::mac_env(pid, &mut self.args_buf, &names) {
+                let env = crate::procs::mac_env(pid, &mut self.args_buf, &names);
+                if let Some(env) = env
+                    && who(pid) == Some(before)
+                {
                     format_env_row(out, pid, &env);
                 }
             }
@@ -830,6 +851,11 @@ BLUETOOTH
         assert_eq!(m[&42], [("A".to_string(), "x y\tz".to_string())]);
         assert!(m[&7].is_empty());
         assert_eq!(parse_env_response("err unknown\n\n"), None);
+        // answers stay under the client's limit at their largest
+        let names: Vec<String> = (0..32).map(|i| format!("{i:0>128}")).collect();
+        let n = env_chunk(&names);
+        assert!(n >= 1 && n * 32 * (128 + 2 + 3 * 1024) < MAX_RESP, "{n}");
+        assert_eq!(env_chunk(&["A".into()]), MAX_ENV_PIDS);
     }
 
     #[cfg(target_os = "macos")]

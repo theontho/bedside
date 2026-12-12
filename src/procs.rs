@@ -822,6 +822,9 @@ pub struct Scanner {
     /// pid -> power assertion codes, read at each scan (macOS)
     #[cfg(target_os = "macos")]
     asserts: HashMap<i32, String, sys::FastBuildHasher>,
+    /// the process table, for start times at each scan (macOS)
+    #[cfg(target_os = "macos")]
+    table: crate::rusage::ProcTable,
     // network (macOS nettop), on demand
     net_until_ns: u64,
     net_last_ns: u64,
@@ -881,6 +884,8 @@ impl Scanner {
             gpu_now: HashMap::default(),
             #[cfg(target_os = "macos")]
             asserts: HashMap::default(),
+            #[cfg(target_os = "macos")]
+            table: Default::default(),
             net_until_ns: 0,
             net_last_ns: 0,
             net_prev: HashMap::default(),
@@ -1203,6 +1208,14 @@ impl Scanner {
     #[cfg(target_os = "macos")]
     fn scan_mac(&mut self, dt: f64) {
         self.scan_mac_rusage(dt);
+        // start times of this scan's processes (one sysctl for all): the
+        // answer checks each row's against the pid's now
+        if self.table.load() {
+            let starts: HashMap<i32, u64, sys::FastBuildHasher> = self.table.procs.iter().map(|e| (e.pid, e.start_us)).collect();
+            for p in &mut self.list {
+                p.start_ms = starts.get(&p.pid).filter(|&&us| us > 0).map(|&us| (us / 1000) as i64);
+            }
+        }
         // GPU time of every Metal client, and power assertions: one
         // IORegistry walk and one powerd call per scan
         std::mem::swap(&mut self.gpu_prev, &mut self.gpu_now);
@@ -1368,16 +1381,21 @@ impl Scanner {
         for i in top {
             let pid = self.list[i].pid;
             let (start, hit) = self.meta_hit(i, o.args);
-            // start, group and foreground group of any user's process; the
-            // groups change, so read for each answer
+            // group and foreground group of any user's process (they
+            // change, so read for each answer), when it is still the
+            // process the scan saw; a pid reused since: the row is stale
             #[cfg(target_os = "macos")]
             if let Some(k) = kinfo(pid)
                 && k.pid == pid
             {
                 let p = &mut self.list[i];
-                p.start_ms = Some(k.start_ms);
-                p.pgid = Some(k.pgid);
-                p.tpgid = Some(k.tpgid);
+                if p.start_ms.is_some_and(|s| s != k.start_ms) {
+                    continue;
+                }
+                if p.start_ms.is_some() {
+                    p.pgid = Some(k.pgid);
+                    p.tpgid = Some(k.tpgid);
+                }
             }
             if hit {
                 let m = &self.meta[&pid];
