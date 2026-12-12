@@ -56,10 +56,17 @@ const OPEN_SECS: i64 = 1800;
 const LIVE_LAG_SECS: i64 = 600;
 const SAVE_SECS: i64 = 300;
 pub const STATE_FILE: &str = "state";
+/// What changed since the state file was written (`F`, `S`, `D`, `U`, `P`,
+/// `L`, `O` lines), appended at each save in batches that end with an `E`
+/// line; compacted into the state file daily, when it grows past the
+/// state file's size, and when logs leave the state file (cold, deleted).
+pub const JOURNAL_FILE: &str = "journal";
 /// Counted Claude responses (`K` lines), appended at each save and rewritten
 /// when old ones are forgotten (at most daily): the state file stays small
 /// and is not rewritten for them every few minutes.
 pub const SEEN_FILE: &str = "seen";
+/// Every file of the agents' state (a newer build's are all left alone).
+pub const STATE_FILES: [&str; 5] = [STATE_FILE, COLD_FILE, DAYS_FILE, SEEN_FILE, JOURNAL_FILE];
 /// Per-day rows (`D` lines) older than the last three days: rewritten only
 /// when one of them changes (a day ends, a backfill, the retention), so a
 /// year of them does not ride along in every state file write.
@@ -77,11 +84,13 @@ const COLD_EVERY_SECS: i64 = 86400;
 /// ... or sooner when this many quiet logs wait in the state file (the
 /// first start reads a year of them)
 const COLD_BATCH: usize = 256;
-/// The format of the state, cold, days and seen files: their first line is
-/// `bedside-agents <FORMAT>`. A change an older build would misread (count
-/// tokens twice, drop a file's meaning) raises it; a build that finds a
-/// higher one leaves the files alone (see `Tracker::load`).
-pub const FORMAT: u32 = 1;
+/// The format of the state, cold, days, seen and journal files: their first
+/// line is `bedside-agents <FORMAT>`. A change an older build would misread
+/// (count tokens twice, drop a file's meaning) raises it; a build that finds
+/// a higher one leaves the files alone (see `Tracker::load`), and reads the
+/// older ones it knows. 2: the state file is completed by the journal (an
+/// older build would read logs again from the offsets the state file holds).
+pub const FORMAT: u32 = 2;
 const MAGIC: &str = "bedside-agents";
 
 /// The first line of the agents' files.
@@ -265,6 +274,28 @@ pub struct Tracker {
     seen_written: bool,
     /// hash of the days file's text as last written (0: not yet)
     days_hash: u64,
+    /// the state file's generation (its `G` line; the journal's must match)
+    generation: u64,
+    /// bytes of the journal (0: none yet: the next save compacts), and of
+    /// the state file as last written
+    journal_len: u64,
+    state_len: u64,
+    /// the local day of the last compaction (the state file's `G` line); a
+    /// compaction is due (logs left the state file, or the journal has a
+    /// torn tail)
+    compact_day: String,
+    compact_due: bool,
+    /// Claude response keys in the journal (`K` lines), not yet in the seen
+    /// file: it gets them at the next compaction, before the state file, so
+    /// it never holds a key whose response the state file and the accepted
+    /// journal have not counted
+    journal_keys: Vec<(u64, i64)>,
+    /// recent day rows, and the hash of the `P`, `L` and `O` lines, as the
+    /// state file and journal hold them
+    saved_days: BTreeMap<DayKey, DayRow>,
+    saved_misc: u64,
+    /// bytes written to the state file and journal (tests and bench)
+    pub state_bytes: u64,
     /// hash of the cold file's text as last written or read, and when the
     /// logs in it were last chosen (0: not since the start)
     cold_hash: u64,
@@ -437,6 +468,15 @@ impl Tracker {
             capture: None,
             seen_written: false,
             days_hash: 0,
+            generation: 0,
+            journal_len: 0,
+            state_len: 0,
+            compact_day: String::new(),
+            compact_due: false,
+            journal_keys: Vec::new(),
+            saved_days: BTreeMap::new(),
+            saved_misc: 0,
+            state_bytes: 0,
             cold_hash: 0,
             cold_t: 0,
             seen_pruned_t: 0,
@@ -719,6 +759,8 @@ impl Tracker {
     fn reindex(&mut self) {
         self.index = self.files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
         self.dirty = true;
+        // the journal cannot drop a log: the state file is written again
+        self.compact_due = true;
     }
 
     /// OpenCode databases: `opencode*.db` in its data directory (a channel
@@ -1610,9 +1652,15 @@ impl Tracker {
 
     // ------------------------------------------------------------ state
 
-    pub fn save(&mut self, now: i64) {
+    /// Write what changed (see `compact`, `append_journal`). False: it
+    /// could not be written (it is tried again), or a newer build's files
+    /// are left as they are.
+    pub fn save(&mut self, now: i64) -> bool {
         let cutoff = local_day(now - self.o.retention);
+        let before = self.days.len();
         self.days.retain(|(d, ..), _| *d >= cutoff);
+        // rows the journal cannot drop
+        self.compact_due |= self.days.len() < before;
         if self.unsaved.is_some() {
             // a newer build's files stay as they are
             if now - self.seen_pruned_t >= 86400 && !self.files.iter().any(|f| f.off < f.size) {
@@ -1622,61 +1670,181 @@ impl Tracker {
             self.seen.fresh.clear();
             self.dirty = false;
             self.last_save_t = now;
-            return;
+            return false;
         }
         // first: a log moved to the cold file leaves the state file after
         // it is written there
-        self.save_cold(now);
-        let hot = self.files.iter().filter(|f| !f.cold).count();
-        let mut s = String::with_capacity(hot * 320 + self.days.len() * 96 + 64);
-        s.push_str(&header());
-        for f in self.files.iter().filter(|f| !f.cold) {
-            write_log(&mut s, 'F', f);
+        self.compact_due |= self.save_cold(now);
+        let recent = local_day_back(now, RECENT_DAYS - 1);
+        self.save_old_days(&recent);
+        let today = local_day(now);
+        let compact = self.compact_due || self.journal_len == 0 || self.compact_day != today || self.journal_len > self.state_len.max(64 << 10);
+        let ok = if compact { self.compact(now, &today, &recent) } else { self.append_journal(&recent) };
+        if ok {
+            self.dirty = false;
         }
-        // per-minute tokens of the last hour, and each log's start hash: the
-        // graphs and tokens/min survive a restart, a rewrite after one too
-        for f in self.files.iter().filter(|f| !f.cold) {
-            if f.spark.is_empty() && f.head == 0 {
-                continue;
-            }
-            s.push_str("S\t");
-            json::write_str(&mut s, &f.path.to_string_lossy());
-            let _ = write!(s, "\t{:x}\t", f.head);
-            write_minutes(&mut s, &f.spark);
-            s.push('\n');
+        self.last_save_t = now;
+        ok
+    }
+
+    /// A log's lines in the state file and journal: its `F` line, and its
+    /// `S` line (per-minute tokens of the last hour, start hash) when it
+    /// has one, so the graphs and tokens/min survive a restart, a rewrite
+    /// after one too.
+    fn log_lines(s: &mut String, f: &Tail) {
+        write_log(s, 'F', f);
+        if f.spark.is_empty() && f.head == 0 {
+            return;
         }
+        s.push_str("S\t");
+        json::write_str(s, &f.path.to_string_lossy());
+        let _ = write!(s, "\t{:x}\t", f.head);
+        write_minutes(s, &f.spark);
+        s.push('\n');
+    }
+
+    /// The host's per-minute tokens, plan limits and OpenCode cursors
+    /// (`P`, `L`, `O`: small, written whole).
+    fn misc_lines(&self, s: &mut String) {
         if !self.spark.is_empty() {
             s.push_str("P\t");
-            write_minutes(&mut s, &self.spark);
+            write_minutes(s, &self.spark);
             s.push('\n');
         }
-        let recent = local_day_back(now, RECENT_DAYS - 1);
-        write_day_rows(&mut s, self.days.iter().filter(|((d, ..), _)| *d >= recent));
-        self.save_old_days(&recent);
         for (k, l) in &self.limits {
             let _ = write!(s, "L\t{}\t", k.name());
-            json::write_str(&mut s, &l.name);
+            json::write_str(s, &l.name);
             let _ = writeln!(s, "\t{}\t{}\t{}", l.used_pct, l.resets_at, l.ts);
         }
         for db in &self.oc {
             s.push_str("O\t");
-            json::write_str(&mut s, &db.path.to_string_lossy());
+            json::write_str(s, &db.path.to_string_lossy());
             let _ = write!(s, "\t{}\t[", db.cursor);
             for (i, (t, id)) in db.ids.iter().enumerate() {
                 if i > 0 {
                     s.push(',');
                 }
                 let _ = write!(s, "[{t},");
-                json::write_str(&mut s, id);
+                json::write_str(s, id);
                 s.push(']');
             }
             s.push_str("]\n");
         }
-        if sys::mkdirp(&self.o.dir).is_ok() && sys::write_atomic(&self.o.dir, STATE_FILE, s.as_bytes()).is_ok() {
-            self.dirty = false;
+    }
+
+    /// Note what the state file and journal now hold (each log's lines,
+    /// the recent day rows, the other lines).
+    fn mark_saved(&mut self, recent: &str) {
+        let mut buf = String::new();
+        for f in self.files.iter_mut().filter(|f| !f.cold) {
+            buf.clear();
+            Self::log_lines(&mut buf, f);
+            f.saved = parse::Seen::hash(&buf);
         }
-        self.save_seen(now);
-        self.last_save_t = now;
+        self.saved_days = self.days.iter().filter(|((d, ..), _)| d.as_str() >= recent).map(|(k, r)| (k.clone(), r.clone())).collect();
+        buf.clear();
+        self.misc_lines(&mut buf);
+        self.saved_misc = parse::Seen::hash(&buf);
+    }
+
+    /// Write the whole state file, under a new generation, then start an
+    /// empty journal of that generation (a crash between the two leaves a
+    /// journal of the old one, which is not read).
+    fn compact(&mut self, now: i64, today: &str, recent: &str) -> bool {
+        // the journal's response keys go to the seen file first: a crash
+        // after it leaves the journal they came from still valid
+        if !self.save_seen(now) {
+            return false;
+        }
+        let generation = self.generation + 1;
+        let hot = self.files.iter().filter(|f| !f.cold).count();
+        let mut s = String::with_capacity(hot * 320 + self.days.len() * 96 + 64);
+        s.push_str(&header());
+        let _ = writeln!(s, "G\t{generation}\t{today}");
+        for f in self.files.iter().filter(|f| !f.cold) {
+            Self::log_lines(&mut s, f);
+        }
+        write_day_rows(&mut s, self.days.iter().filter(|((d, ..), _)| d.as_str() >= recent));
+        self.misc_lines(&mut s);
+        if !(sys::mkdirp(&self.o.dir).is_ok() && sys::write_atomic(&self.o.dir, STATE_FILE, s.as_bytes()).is_ok()) {
+            return false;
+        }
+        self.state_bytes += s.len() as u64;
+        self.generation = generation;
+        self.state_len = s.len() as u64;
+        let j = format!("{}G\t{generation}\n", header());
+        if sys::write_atomic(&self.o.dir, JOURNAL_FILE, j.as_bytes()).is_ok() {
+            self.state_bytes += j.len() as u64;
+            self.journal_len = j.len() as u64;
+        } else {
+            // the next save tries again
+            self.journal_len = 0;
+        }
+        self.compact_day = today.to_string();
+        self.compact_due = false;
+        self.mark_saved(recent);
+        true
+    }
+
+    /// Append what changed since the last save to the journal: one batch,
+    /// ended by `E <lines> <hash>` (a batch without its `E` line, or whose
+    /// hash differs, is a torn write: it and anything after it is ignored).
+    fn append_journal(&mut self, recent: &str) -> bool {
+        let mut b = String::new();
+        let mut line = String::new();
+        let mut hashes: Vec<(usize, u64)> = Vec::new();
+        for (i, f) in self.files.iter().enumerate().filter(|(_, f)| !f.cold) {
+            line.clear();
+            Self::log_lines(&mut line, f);
+            let h = parse::Seen::hash(&line);
+            if h != f.saved {
+                b.push_str(&line);
+                hashes.push((i, h));
+            }
+        }
+        let changed: Vec<(&DayKey, &DayRow)> = self.days.iter().filter(|(k, r)| k.0.as_str() >= recent && self.saved_days.get(*k) != Some(*r)).collect();
+        write_day_rows(&mut b, changed.into_iter());
+        line.clear();
+        self.misc_lines(&mut line);
+        let misc = parse::Seen::hash(&line);
+        if misc != self.saved_misc {
+            // the misc lines that follow are all there are
+            b.push_str("M\n");
+            b.push_str(&line);
+        }
+        // the Claude responses counted by these lines: a batch left out
+        // (torn, damaged) leaves its keys out with its offsets
+        write_seen(&mut b, &self.seen.fresh);
+        if b.is_empty() {
+            return true;
+        }
+        let n = b.lines().count();
+        let h = parse::Seen::hash(&b);
+        let _ = writeln!(b, "E\t{n}\t{h:x}");
+        let ok = std::fs::OpenOptions::new()
+            .append(true)
+            .open(self.o.dir.join(JOURNAL_FILE))
+            .and_then(|mut f| {
+                std::io::Write::write_all(&mut f, b.as_bytes())?;
+                sys::fsync(&f)
+            })
+            .is_ok();
+        if !ok {
+            // a write that may have left part of a batch: start over
+            self.journal_len = 0;
+            return false;
+        }
+        self.state_bytes += b.len() as u64;
+        self.journal_len += b.len() as u64;
+        for (i, h) in hashes {
+            self.files[i].saved = h;
+        }
+        for (k, r) in self.days.iter().filter(|((d, ..), _)| d.as_str() >= recent) {
+            self.saved_days.insert(k.clone(), r.clone());
+        }
+        self.saved_misc = misc;
+        self.journal_keys.append(&mut self.seen.fresh);
+        true
     }
 
     /// Choose the logs of the cold file (quiet for COLD_SECS, read to their
@@ -1686,12 +1854,13 @@ impl Tracker {
     /// A log that changed since went back to the state file (whose line
     /// wins when both have one) and leaves the cold file at its next write;
     /// a deleted one is forgotten then.
-    fn save_cold(&mut self, now: i64) {
+    /// Returns whether logs left the state file for it.
+    fn save_cold(&mut self, now: i64) -> bool {
         let cutoff = now - COLD_SECS;
         let quiet = |f: &Tail| f.kind.is_some() && f.mtime < cutoff && f.off >= f.size && !f.skipping && !f.ctx.pending && f.spark.is_empty();
         let waiting = self.files.iter().filter(|f| !f.cold && quiet(f)).count();
         if self.cold_t != 0 && now - self.cold_t < COLD_EVERY_SECS && waiting < COLD_BATCH {
-            return;
+            return false;
         }
         let mut list: Vec<&Tail> = self.files.iter().filter(|f| quiet(f)).collect();
         list.sort_by(|a, b| a.path.cmp(&b.path));
@@ -1703,14 +1872,18 @@ impl Tracker {
         let h = parse::Seen::hash(&s);
         if h != self.cold_hash {
             if !(sys::mkdirp(&self.o.dir).is_ok() && sys::write_atomic(&self.o.dir, COLD_FILE, s.as_bytes()).is_ok()) {
-                return;
+                return false;
             }
             self.cold_hash = h;
         }
+        let mut left = false;
         for f in &mut self.files {
-            f.cold = quiet(f);
+            let q = quiet(f);
+            left |= q && !f.cold;
+            f.cold = q;
         }
         self.cold_t = now;
+        left
     }
 
     /// The days file, when its rows differ from what was last written.
@@ -1726,11 +1899,12 @@ impl Tracker {
         }
     }
 
-    /// The counted Claude responses: new ones appended to the seen file;
-    /// the whole file rewritten after forgetting old ones (at most daily,
-    /// and not while a backlog is read: its old responses may still be
-    /// copied by a later log) or when it was never written.
-    fn save_seen(&mut self, now: i64) {
+    /// The counted Claude responses (at a compaction): the journal's and
+    /// new ones appended to the seen file; the whole file rewritten after
+    /// forgetting old ones (at most daily, and not while a backlog is
+    /// read: its old responses may still be copied by a later log) or when
+    /// it was never written.
+    fn save_seen(&mut self, now: i64) -> bool {
         let backlog = self.files.iter().any(|f| f.off < f.size);
         let mut full = !self.seen_written;
         if !backlog && now - self.seen_pruned_t >= 86400 {
@@ -1742,17 +1916,27 @@ impl Tracker {
             let mut s = header();
             write_seen(&mut s, &all);
             sys::mkdirp(&self.o.dir).is_ok() && sys::write_atomic(&self.o.dir, SEEN_FILE, s.as_bytes()).is_ok()
-        } else if self.seen.fresh.is_empty() {
+        } else if self.seen.fresh.is_empty() && self.journal_keys.is_empty() {
             true
         } else {
             let mut s = String::new();
+            write_seen(&mut s, &self.journal_keys);
             write_seen(&mut s, &self.seen.fresh);
-            std::fs::OpenOptions::new().append(true).open(self.o.dir.join(SEEN_FILE)).and_then(|mut f| std::io::Write::write_all(&mut f, s.as_bytes())).is_ok()
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(self.o.dir.join(SEEN_FILE))
+                .and_then(|mut f| {
+                    std::io::Write::write_all(&mut f, s.as_bytes())?;
+                    sys::fsync(&f)
+                })
+                .is_ok()
         };
         if ok {
             self.seen_written = true;
             self.seen.fresh.clear();
+            self.journal_keys.clear();
         }
+        ok
     }
 
     fn load(&mut self) {
@@ -1764,11 +1948,11 @@ impl Tracker {
         let read = |name: &str| {
             std::fs::read(dir.join(name)).ok().map(|b| String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
         };
-        let (days, cold, state, seen) = (read(DAYS_FILE), read(COLD_FILE), read(STATE_FILE), read(SEEN_FILE));
+        let (days, cold, state, seen, journal) = (read(DAYS_FILE), read(COLD_FILE), read(STATE_FILE), read(SEEN_FILE), read(JOURNAL_FILE));
         // a newer build's files may mean something this one would misread
         // (count tokens twice): none is read or written over, and this
         // run counts from scratch in memory
-        for (name, text) in [(STATE_FILE, &state), (COLD_FILE, &cold), (DAYS_FILE, &days), (SEEN_FILE, &seen)] {
+        for (name, text) in [(STATE_FILE, &state), (COLD_FILE, &cold), (DAYS_FILE, &days), (SEEN_FILE, &seen), (JOURNAL_FILE, &journal)] {
             if let Some(v) = text.as_deref().and_then(format_of).filter(|&v| v > FORMAT) {
                 let why = format!(
                     "{} is format {v}, newer than this build's {FORMAT}: not read or written; counting from scratch without saving",
@@ -1796,7 +1980,18 @@ impl Tracker {
             }
         }
         let Some(text) = state else { return };
-        let st = parse_state(&text);
+        let mut st = parse_state(&text);
+        // then what changed since it was written
+        if let Some(j) = &journal {
+            let (valid, torn) = replay(&mut st, j);
+            self.journal_len = valid as u64;
+            // a torn tail is cut off by writing the state file again
+            self.compact_due = torn;
+        }
+        self.generation = st.generation;
+        self.compact_day = std::mem::take(&mut st.compact_day);
+        self.journal_keys = std::mem::take(&mut st.journal_keys);
+        self.state_len = text.len() as u64;
         self.days.extend(st.days);
         self.limits = st.limits;
         // an older version kept the keys in the state file; now their own
@@ -1828,11 +2023,32 @@ impl Tracker {
             }
         }
         self.spark = st.spark;
+        // the journal goes on from here (a compaction on another day than
+        // the state file's comes at the first save)
+        if self.journal_len > 0 {
+            self.mark_saved(&local_day_back(sys::now(), RECENT_DAYS - 1));
+        }
     }
 
     /// A reloaded `[retention] agents`.
     pub fn set_retention(&mut self, secs: i64) {
         self.o.retention = secs;
+    }
+
+    /// Fold the journal into the state file now (`agents-backfill`, which
+    /// edits the state file's lines, with the daemon stopped).
+    /// Fails when it could not be written, or when a newer build's files
+    /// are there (they are left as they are).
+    pub fn compact_now(&mut self) -> std::io::Result<()> {
+        if let Some(why) = &self.unsaved {
+            return Err(std::io::Error::other(why.clone()));
+        }
+        self.compact_due = true;
+        if self.save(sys::now()) && !self.compact_due {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!("could not write {}", self.o.dir.join(STATE_FILE).display())))
+        }
     }
 
     pub fn shutdown(&mut self) {
@@ -2106,6 +2322,79 @@ pub struct State {
     pub minutes: Vec<(PathBuf, u64, Minutes)>,
     /// `P` line: the host's per-minute tokens
     pub spark: Minutes,
+    /// `G` line: the state file's generation (its journal's must match),
+    /// and the local day it was written
+    pub generation: u64,
+    pub compact_day: String,
+    /// `K` lines of the journal's accepted batches
+    pub journal_keys: Vec<(u64, i64)>,
+    /// an `M` line: the `P`, `L` and `O` lines that follow are all of them
+    pub misc: bool,
+}
+
+/// Apply the journal's complete batches to `st`, the state file's lines (a
+/// journal of another generation is not read). Returns the length of the
+/// journal's valid part, and whether bytes follow it (a torn last batch,
+/// or a damaged one: it and anything after it are left out).
+pub fn replay(st: &mut State, text: &str) -> (usize, bool) {
+    let mut lines = text.split_inclusive('\n');
+    let (Some(h), Some(g)) = (lines.next(), lines.next()) else { return (0, !text.is_empty()) };
+    let generation = g.strip_prefix("G\t").and_then(|x| x.trim_end().parse::<u64>().ok());
+    if !matches!(format_of(h), Some(v) if (1..=FORMAT).contains(&v)) || !g.ends_with('\n') || generation != Some(st.generation) {
+        return (0, !text.is_empty());
+    }
+    let (mut start, mut valid, mut pos) = (h.len() + g.len(), h.len() + g.len(), h.len() + g.len());
+    let mut n = 0;
+    for l in lines {
+        let at = pos;
+        pos += l.len();
+        if !l.ends_with('\n') {
+            break;
+        }
+        let Some(e) = l.strip_prefix("E\t") else {
+            n += 1;
+            continue;
+        };
+        let batch = &text[start..at];
+        let ok = e
+            .trim_end()
+            .split_once('\t')
+            .is_some_and(|(c, hh)| c.parse::<usize>().ok() == Some(n) && u64::from_str_radix(hh, 16).ok() == Some(parse::Seen::hash(batch)));
+        if !ok {
+            break;
+        }
+        merge_state(st, parse_state(&(header() + batch)));
+        start = pos;
+        valid = pos;
+        n = 0;
+    }
+    (valid, valid < text.len())
+}
+
+/// `b`, a later journal batch, over `st`.
+fn merge_state(st: &mut State, b: State) {
+    for f in b.files {
+        match st.files.iter_mut().find(|x| x.path == f.path) {
+            Some(x) => *x = f,
+            None => st.files.push(f),
+        }
+    }
+    for m in b.minutes {
+        match st.minutes.iter_mut().find(|x| x.0 == m.0) {
+            Some(x) => *x = m,
+            None => st.minutes.push(m),
+        }
+    }
+    st.days.extend(b.days);
+    for (h, t) in b.seen.keys {
+        st.seen.keys.insert(h, t);
+        st.journal_keys.push((h, t));
+    }
+    if b.misc {
+        st.limits = b.limits;
+        st.opencode = b.opencode;
+        st.spark = b.spark;
+    }
 }
 
 /// `D` lines.
@@ -2204,8 +2493,9 @@ fn unq(s: &str) -> Option<String> {
 pub fn parse_state(text: &str) -> State {
     let mut st = State::default();
     let mut lines = text.lines();
-    // another version's lines may mean something else: none are read
-    if lines.next().is_none() || format_of(text) != Some(FORMAT) {
+    // another version's lines may mean something else: none are read (1:
+    // the same lines, without a journal)
+    if lines.next().is_none() || !matches!(format_of(text), Some(v) if (1..=FORMAT).contains(&v)) {
         return st;
     }
     for line in lines {
@@ -2293,6 +2583,11 @@ pub fn parse_state(text: &str) -> State {
                 st.minutes.push((PathBuf::from(path), head, read_minutes(f[3])));
             }
             Some("P") if f.len() == 2 => st.spark = read_minutes(f[1]),
+            Some("G") if f.len() >= 2 => {
+                st.generation = unum(1).unwrap_or(0);
+                st.compact_day = f.get(2).map_or(String::new(), |d| d.to_string());
+            }
+            Some("M") if f.len() == 1 => st.misc = true,
             Some("K") if f.len() == 3 => {
                 let Some(day) = num(1) else { continue };
                 for h in f[2].split(',').filter_map(|x| u64::from_str_radix(x, 16).ok()) {
@@ -2308,7 +2603,11 @@ pub fn parse_state(text: &str) -> State {
 /// The `g` answer without a daemon: the per-day table and limits from the
 /// state file (no live sessions).
 pub fn offline_json(data_dir: &Path, now: i64, since: i64) -> String {
-    let st = std::fs::read(data_dir.join("agents").join(STATE_FILE)).map(|b| parse_state(&String::from_utf8_lossy(&b))).unwrap_or_default();
+    let dir = data_dir.join("agents");
+    let mut st = std::fs::read(dir.join(STATE_FILE)).map(|b| parse_state(&String::from_utf8_lossy(&b))).unwrap_or_default();
+    if let Ok(j) = std::fs::read(dir.join(JOURNAL_FILE)) {
+        replay(&mut st, &String::from_utf8_lossy(&j));
+    }
     let mut o = format!("{{\"t\":{now},\"details\":true,\"offline\":true,\"kinds\":[],\"live\":[],\"today\":[],\"limits\":");
     write_limits(&mut o, &st.limits, now);
     o.push_str(",\"spark\":[],\"days\":");

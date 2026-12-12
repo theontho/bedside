@@ -386,9 +386,9 @@ first; today's `.vjs`, this month's `.jsonl`, the newest of each and
 
 ## Coding-agent state (`agents/state`)
 
-Text, written atomically every 5 minutes when changed and at shutdown. The
-first line is `bedside-agents 1`; then tab-separated lines (strings are JSON
-strings):
+Text, written atomically at a compaction (below). The first line is
+`bedside-agents 2`, the second `G generation day` (a number raised at
+each compaction, and the local day it was written); then tab-separated lines (strings are JSON strings):
 
 - `F kind dev ino offset mtime last_day last_minute path ctx`: one per
   session log: the identity and the offset of the first byte not yet
@@ -420,13 +420,45 @@ strings):
   again. `P minutes`: the host's tokens per minute. Both keep the graphs
   and tokens/min across a restart.
 
+**Journal (`agents/journal`).** Every 5 minutes when something changed,
+and at shutdown, only what changed since the last save is appended to
+`agents/journal` (and fsync'ed): the `F` and `S` lines of the logs that
+changed, the changed `D` rows of the last three days with their `U` lines,
+when any of them changed, an `M` line followed by every `P`, `L` and
+`O` line (they replace the earlier ones), and the `K` lines of the Claude
+responses counted since the last save (see `agents/seen`). The file starts
+with the same first line and `G generation` of the state file it
+completes; then batches,
+one per save, each ended by `E lines hash`: the number of lines before it
+in the batch and the hex FNV-1a 64-bit hash of their bytes. Loading reads
+the state file, then applies the journal's batches in order (a later line
+replaces an earlier one of the same log or day row). A batch without its
+`E` line or whose count or hash differs (a crash during an append) ends
+the replay: it and anything after it are ignored, and the next save
+compacts. A journal whose `G` differs from the state file's is not read.
+
+A compaction appends the journal's `K` lines to `agents/seen`, writes the
+whole state file (atomically, under the next generation), then a new
+journal with only its two header lines, so a crash between them leaves
+an old-generation journal that is ignored. It happens at the first save
+after a start without a usable journal, at the first save on another
+local day than the state file's `G` line (a restart included), when the journal grows past the state
+file (and 64 KiB), when logs leave the state file (moved to `agents/cold`,
+deleted) and when day rows are dropped by the retention.
+`bedside agents-backfill` reads the state with the journal folded in: a
+dry run compacts a copy, `--apply` compacts in place before it edits the
+state file, and either stops before writing anything when a file is a
+newer build's or the compaction fails.
+
 Claude responses already counted are in `agents/seen`, the same header and
 `K day hashes` lines, so a copy of one in another log (a forked or resumed
 subagent, a session moved to the background) is not counted again. `day`
 is the Unix time of the UTC day of the response; `hashes` is a
 comma-separated list of hex FNV-1a 64-bit hashes of
-`<message id>/<request id>`. New keys are appended at each save; the file
-is rewritten when keys older than 7 days are dropped (at most daily). An
+`<message id>/<request id>`. New keys go into the journal with the
+offsets that counted them, and are appended here at the next compaction
+(a journal batch left out takes its keys with it, so its responses are
+counted when read again); the file is rewritten when keys older than 7 days are dropped (at most daily). An
 older version kept the `K` lines in `agents/state`; they are read from
 there and moved.
 
@@ -457,15 +489,16 @@ move at the first save. A version from before `agents/cold` does not read
 it: going back to one reads those logs again from their start.
 
 **Format version.** The number on the first line of `agents/state`,
-`agents/cold`, `agents/days` and `agents/seen` is the format version,
-`1` so far (every version up to now wrote `bedside-agents 1`, so existing
-files are version 1 and load as they are). It goes up only with a change
-an older build would misread, for instance counting some tokens twice
-as a build from before `agents/cold` does; new line kinds an older build
-can skip, and new fields at the end of a line, keep it. A build that
-finds a higher version in any of the four files reads none of them and
-never writes them: it logs why once (`bedside: agents: ... is format N,
-newer than this build's 1 ...`), counts from scratch in memory, and its
+`agents/cold`, `agents/days`, `agents/seen` and `agents/journal` is the
+format version. `1`: before the journal (files of version 1 load as they
+are, and are written as version 2 at the next save). `2`: the state file
+is completed by the journal; a version-1 build would read only the state
+file and count again what the journal holds. It goes up only with a
+change an older build would misread like that; new line kinds an older
+build can skip, and new fields at the end of a line, keep it. A build
+that finds a higher version in any of the five files reads none of them
+and never writes them: it logs why once (`bedside: agents: ... is format
+N, newer than this build's 2 ...`), counts from scratch in memory, and its
 `g` answer carries `"unsaved"` with that reason. `bedside agents-backfill`
 refuses to run on them. Going back to an older build after a format
 change is safe: it saves nothing, and the newer build, once back, reads

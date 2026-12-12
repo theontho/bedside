@@ -59,6 +59,9 @@ pub struct Tail {
     /// kept in the cold file (a log quiet for a week), not the state file:
     /// cleared when it changes again
     pub cold: bool,
+    /// hash of its lines as the state file or journal last got them (not
+    /// persisted; see `Tracker::append_journal`)
+    pub saved: u64,
     /// its directory is watched (`super::watch`): stat'ed when an event
     /// names it (`poke`), not every pass (not persisted)
     pub watched: bool,

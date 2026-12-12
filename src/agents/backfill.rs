@@ -250,6 +250,51 @@ fn backup(root: &Path, bdir: &Path, tier: &str, start: i64) -> io::Result<()> {
     Ok(())
 }
 
+/// The directory whose state and days files hold the agents' state with
+/// the journal folded in: the agents directory itself, compacted, with
+/// `apply`; a compacted copy (removed when the second value goes) for a
+/// dry run, which writes nothing. Fails before anything is written when a
+/// file is a newer build's (see `super::FORMAT`) or the compaction fails.
+pub(super) fn logical_state(cfg: &Config, adir: &std::path::Path, apply: bool) -> io::Result<(std::path::PathBuf, Option<RemoveOnDrop>)> {
+    for name in super::STATE_FILES {
+        let path = adir.join(name);
+        if let Some(v) = std::fs::read_to_string(&path).ok().as_deref().and_then(super::format_of).filter(|&v| v > super::FORMAT) {
+            return Err(io::Error::other(format!("{} is format {v}, newer than this build's {}", path.display(), super::FORMAT)));
+        }
+    }
+    if !adir.join(super::JOURNAL_FILE).exists() {
+        return Ok((adir.to_path_buf(), None));
+    }
+    let mut copy = None;
+    let dir = if apply {
+        adir.to_path_buf()
+    } else {
+        let tmp = std::env::temp_dir().join(format!("bedside-backfill-state-{}-{}", std::process::id(), sys::mono_ns()));
+        sys::mkdirp(&tmp)?;
+        copy = Some(RemoveOnDrop(tmp.clone()));
+        for name in super::STATE_FILES {
+            if adir.join(name).exists() {
+                std::fs::copy(adir.join(name), tmp.join(name))?;
+            }
+        }
+        tmp
+    };
+    let mut o = super::Opts::from_config(cfg);
+    o.dir = dir.clone();
+    o.watch = false;
+    Tracker::new(o).compact_now()?;
+    Ok((dir, copy))
+}
+
+/// A scratch directory, removed when this goes.
+pub(super) struct RemoveOnDrop(std::path::PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Sum of a series over a span, in tokens (per-minute rates held over
 /// `interval`-second slots).
 fn tokens_of(v: &[i64], interval: u32) -> f64 {
@@ -274,13 +319,8 @@ pub fn run(cfg: &Config, args: &crate::Args) -> io::Result<()> {
         return Err(io::Error::other("the daemon is running: stop it first (its next seal would overwrite the rollups)"));
     }
     let root = &cfg.data_dir;
-    // a newer build's files are not ours to rewrite (see `super::FORMAT`)
-    for name in [super::STATE_FILE, super::DAYS_FILE] {
-        let path = root.join("agents").join(name);
-        if let Some(v) = std::fs::read_to_string(&path).ok().as_deref().and_then(super::format_of).filter(|&v| v > super::FORMAT) {
-            return Err(io::Error::other(format!("{} is format {v}, newer than this build's {}", path.display(), super::FORMAT)));
-        }
-    }
+    let adir = root.join("agents");
+    let (sdir, dry_copy) = logical_state(cfg, &adir, apply)?;
     // count the rewrite in the generation that a daemon's chunk cache checks
     let _bump = apply.then(|| store::BumpOnDrop(root));
     super::prices::install(cfg);
@@ -398,10 +438,9 @@ pub fn run(cfg: &Config, args: &crate::Args) -> io::Result<()> {
     // per-day rows stored without a cost that the recount can price (a
     // newer parser reads the cost from the log), in the state file (the
     // last days) and the days file (older ones)
-    let adir = root.join("agents");
     let mut stored_oldest: Option<String> = None;
     for name in [super::STATE_FILE, super::DAYS_FILE] {
-        let path = adir.join(name);
+        let path = sdir.join(name);
         let Ok(text) = std::fs::read_to_string(&path) else { continue };
         if let Some(((d, ..), _)) = super::parse_state(&text).days.first_key_value()
             && stored_oldest.as_ref().is_none_or(|o| d < o)
@@ -421,6 +460,7 @@ pub fn run(cfg: &Config, args: &crate::Args) -> io::Result<()> {
             println!("{n} per-day rows without a cost would be priced ({name}): ${usd:.2}");
         }
     }
+    drop(dry_copy);
     // days before the oldest one kept (before tracking began, or dropped
     // by an older default retention): from the logs that are still there
     let older: Vec<(&super::DayKey, &super::DayRow)> = tr.days.iter().filter(|((d, ..), _)| stored_oldest.as_ref().is_none_or(|o| d < o)).collect();
