@@ -396,7 +396,7 @@ compaction); then tab-separated lines (strings are JSON strings):
   inode, or shorter than the offset, is read from 0). `ctx` is a JSON object
   of what later lines need (session id, working directory, model, title,
   the last request id, Codex's cumulative totals, whether a turn is in
-  progress; for Claude, the
+  progress, Copilot's running subagents; for Claude, the
   estimated cost per model, the last `cost-state` figure per model and what
   it has added to the day rows).
 - `D day kind model repo in out cache_r cache_w reason cost reqs sessions active_min`:

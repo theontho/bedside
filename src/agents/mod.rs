@@ -2,10 +2,14 @@
 //! agents already write (one adapter per format, see `parse`).
 //!
 //! The daemon calls `Tracker::tick` every sample. Every `scan_secs` (5 s) a
-//! pass stats the logs that changed recently (every log at least once a
-//! minute), reads only what was appended (bounded per pass) and turns usage
-//! into per-minute token series and a per-day table. Log directories are
-//! listed again every 30 s, and only when their mtime changed. Running
+//! pass stats the logs that changed, reads only what was appended (bounded
+//! per pass) and turns usage into per-minute token series and a per-day
+//! table. Where the system says which files and directories changed
+//! (inotify, FSEvents: `watch`), only those are stat'ed and listed, and
+//! everything else every 30 minutes in case an event was missed. Elsewhere
+//! (Windows, network filesystems) logs written in the last 15 minutes are
+//! stat'ed every pass and the others once a minute, and log directories
+//! every 30 s, listed again only when their mtime changed. Running
 //! agent processes are only looked at when a client asks for the live
 //! session list (`g`). Nothing here needs a provider login: only files on
 //! disk are read, and never the credential files next to them. OpenCode's
@@ -18,6 +22,7 @@ pub mod prices;
 pub mod procs;
 pub mod report;
 pub mod tail;
+pub mod watch;
 
 use crate::json;
 use crate::series::{Registry, Sample};
@@ -36,6 +41,9 @@ const HOT_SECS: i64 = 900;
 /// Other logs are stat'ed about once a minute (a resumed session).
 const COLD_STAT_SECS: i64 = 60;
 const DISCOVER_SECS: i64 = 30;
+/// Watched logs and directories (see `watch`) are stat'ed only when an
+/// event names them, and this often in case one was missed.
+const RESCAN_SECS: i64 = 1800;
 /// A session whose log was written in the last 5 minutes is active (`ses.*`).
 pub const ACTIVE_SECS: i64 = 300;
 /// ... and working when written in the last 30 s (or its processes are busy).
@@ -113,6 +121,8 @@ pub struct Opts {
     pub retention: i64,
     pub scan_secs: i64,
     pub read_per_pass: usize,
+    /// learn of changes from the system (`watch`) instead of polling
+    pub watch: bool,
 }
 
 impl Opts {
@@ -128,6 +138,7 @@ impl Opts {
             retention: cfg.agents_retention,
             scan_secs: cfg.agents_scan.max(1),
             read_per_pass: cfg.agents_read_kib.max(64) * 1024,
+            watch: cfg.agents_watch,
         }
     }
 }
@@ -239,6 +250,10 @@ struct DirEnt {
     dirs: Vec<String>,
     files: Vec<String>,
     seen: bool,
+    /// changes are reported (`watch`): listed again only after an event
+    watched: bool,
+    /// an event said its entries changed
+    invalid: bool,
 }
 
 /// Per-kind series ids, registered when the kind first shows activity.
@@ -316,7 +331,20 @@ pub struct Tracker {
     oc: Vec<opencode::Db>,
     /// Claude responses counted from any log (see `parse::Seen`)
     seen: parse::Seen,
-    /// cost accounting of the last passes (bench and tests)
+    /// change notification (None: polling), whether it was tried, and the
+    /// events of the pass
+    watch: Option<watch::Watch>,
+    watch_tried: bool,
+    evs: Vec<watch::Ev>,
+    /// a directory's watch was added or removed: the logs' `watched`
+    /// flags are set again
+    watch_changed: bool,
+    /// the next full look at watched directories (and an event loss asks
+    /// for one now)
+    next_rescan: i64,
+    /// cost accounting of the last passes (bench and tests): stats, opens
+    /// and directory reads of logs, log directories and OpenCode databases
+    pub fs_ops: u64,
     pub pass_ns: u64,
     pub bytes_read: u64,
     pub passes: u64,
@@ -474,6 +502,12 @@ impl Tracker {
             cpu_pct: HashMap::new(),
             oc: Vec::new(),
             seen: parse::Seen::default(),
+            watch: None,
+            watch_tried: false,
+            evs: Vec::new(),
+            watch_changed: false,
+            next_rescan: 0,
+            fs_ops: 0,
             pass_ns: 0,
             bytes_read: 0,
             passes: 0,
@@ -507,14 +541,32 @@ impl Tracker {
     /// List a directory (cached while its mtime stays the same).
     /// Returns `(entry, changed)`.
     fn list(&mut self, p: &Path) -> (Option<&DirEnt>, bool) {
+        // a watched directory no event named: as it was (no stat)
+        if self.dirs.get(p).is_some_and(|d| d.watched && !d.invalid) {
+            let ent = self.dirs.get_mut(p).expect("checked");
+            ent.seen = true;
+            return (Some(ent), false);
+        }
+        self.fs_ops += 1;
         let Ok(m) = std::fs::metadata(p) else { return (None, false) };
         if !m.is_dir() {
             return (None, false);
         }
+        // watched before it is read: nothing created meanwhile is missed.
+        // Asked each time it is listed again (an event named it): a
+        // directory removed and created again lost its inotify watch.
+        let was = self.dirs.get(p).is_some_and(|d| d.watched);
+        let watched = self.watch.as_mut().is_some_and(|w| w.dir(p));
+        self.watch_changed |= watched != was;
         let mt = mtime_ns(&m);
         let stale = self.dirs.get(p).is_none_or(|d| d.mtime_ns != mt);
+        if let Some(d) = self.dirs.get_mut(p) {
+            d.watched = watched;
+            d.invalid = false;
+        }
         if stale {
-            let mut e = DirEnt { mtime_ns: mt, ..DirEnt::default() };
+            self.fs_ops += 1;
+            let mut e = DirEnt { mtime_ns: mt, watched, ..DirEnt::default() };
             if let Ok(rd) = std::fs::read_dir(p) {
                 for x in rd.flatten() {
                     let Ok(name) = x.file_name().into_string() else { continue };
@@ -594,8 +646,28 @@ impl Tracker {
         }
         self.discover_opencode();
         let vanished = self.dirs.values().any(|d| !d.seen);
+        // the trees FSEvents watches: again when a root came or went (a
+        // new stream asks for a full look, see `take_events`)
+        if self.watch.is_some() && (any_changed || vanished || !self.discover_synced) {
+            let mut bases: Vec<PathBuf> = rs.iter().map(|(_, b, _)| b.clone()).collect();
+            bases.push(self.opencode_dir());
+            if let Some(w) = &mut self.watch {
+                w.set_roots(&bases, &mut self.evs);
+            }
+        }
         if vanished {
+            if let Some(w) = &mut self.watch {
+                for (p, _) in self.dirs.iter().filter(|(_, d)| !d.seen && d.watched) {
+                    w.forget(p);
+                    self.watch_changed = true;
+                }
+            }
             self.dirs.retain(|_, d| d.seen);
+        }
+        if std::mem::take(&mut self.watch_changed) {
+            for f in &mut self.files {
+                f.watched = f.kind != Some(Kind::OpenCode) && f.path.parent().and_then(|d| self.dirs.get(d)).is_some_and(|d| d.watched);
+            }
         }
         if self.discover_synced && !any_changed && !vanished {
             // steady state: no directory mtime changed and no dir vanished;
@@ -628,6 +700,8 @@ impl Tracker {
                 continue;
             }
             let mut t = Tail::new(p.clone(), kind);
+            t.watched = p.parent().and_then(|d| self.dirs.get(d)).is_some_and(|d| d.watched);
+            self.fs_ops += 1;
             if let Ok(m) = std::fs::metadata(&p) {
                 use crate::sys::MetadataExt;
                 if m.mtime() < now - self.o.retention
@@ -645,12 +719,24 @@ impl Tracker {
                 // to be read without another one (`pass`)
                 t.size = m.len();
                 t.mtime = m.mtime();
+                if t.watched
+                    && t.mtime >= now - COLD_SECS
+                    && let Some(w) = &mut self.watch
+                {
+                    t.unreported = !w.file(&p);
+                }
             }
             self.index.insert(p, self.files.len());
             self.files.push(t);
         }
-        // forget logs that were deleted
+        // forget logs that were deleted (or moved with a directory above
+        // them: no event names each of them), with their own watches
         if self.files.iter().any(|f| f.gone) {
+            if let Some(w) = &mut self.watch {
+                for f in self.files.iter().filter(|f| f.gone) {
+                    w.forget_file(&f.path);
+                }
+            }
             self.files.retain(|f| !f.gone);
             self.reindex();
         }
@@ -667,8 +753,13 @@ impl Tracker {
 
     /// OpenCode databases: `opencode*.db` in its data directory (a channel
     /// other than the release one has its own file) and $OPENCODE_DB.
+    fn opencode_dir(&self) -> PathBuf {
+        self.o.opencode_dir.clone().unwrap_or_else(|| self.o.home.join(".local/share/opencode"))
+    }
+
     fn discover_opencode(&mut self) {
-        let dir = self.o.opencode_dir.clone().unwrap_or_else(|| self.o.home.join(".local/share/opencode"));
+        let dir = self.opencode_dir();
+        let watched = self.dirs.get(&dir).is_some_and(|d| d.watched);
         let mut paths: Vec<PathBuf> = match self.list(&dir).0 {
             Some(e) => e.files.iter().filter(|f| crate::series::glob_match(b"opencode*.db", f.as_bytes())).map(|f| dir.join(f)).collect(),
             None => Vec::new(),
@@ -685,6 +776,12 @@ impl Tracker {
             if !self.oc.iter().any(|d| d.path == p) {
                 self.oc.push(opencode::Db::new(p, self.o.dir.clone()));
             }
+        }
+        // FSEvents reports a write when the writer closes the file, and
+        // OpenCode keeps its database and -wal open: polled on macOS
+        let reported = self.watch.as_ref().is_some_and(|w| w.mode() != "fsevents");
+        for d in &mut self.oc {
+            d.watched = watched && reported && d.path.parent() == Some(dir.as_path());
         }
     }
 
@@ -722,6 +819,7 @@ impl Tracker {
                 let i = self.oc_session(&db.path, &a.session, &a.parent, &a.cwd, &a.title);
                 let f = &mut self.files[i];
                 f.mtime = f.mtime.max(a.updated_ms / 1000);
+                f.ctx.turn_open = a.open;
             }
             for m in found.msgs {
                 let i = self.oc_session(&db.path, &m.session, &m.parent, &m.cwd, &m.title);
@@ -764,6 +862,7 @@ impl Tracker {
     pub fn pass(&mut self, t: i64) {
         let t0 = sys::mono_ns();
         self.git_dirs.clear();
+        self.take_events(t);
         if t >= self.next_discover {
             self.discover(t);
             self.next_discover = t + DISCOVER_SECS;
@@ -781,14 +880,26 @@ impl Tracker {
                 todo.push(i);
                 continue;
             }
-            let hot = recent || pending;
-            if !hot && f.next_stat > t {
-                continue;
+            if f.watched && !f.unreported && !pending {
+                // stat'ed when an event names it, and now and then
+                if !std::mem::take(&mut f.poke) {
+                    if f.next_stat > t {
+                        continue;
+                    }
+                    f.next_stat = t + RESCAN_SECS + (i % 360) as i64 * 5 - 900;
+                }
+            } else {
+                f.poke = false;
+                let hot = recent || pending;
+                if !hot && f.next_stat > t {
+                    continue;
+                }
+                if !hot {
+                    // spread the cold stats over the minute
+                    f.next_stat = t + COLD_STAT_SECS + (i % 12) as i64 * 5 - 30;
+                }
             }
-            if !hot {
-                // spread the cold stats over the minute
-                f.next_stat = t + COLD_STAT_SECS + (i % 12) as i64 * 5 - 30;
-            }
+            self.fs_ops += 1;
             let before = f.mtime;
             let changed = matches!(f.changed(), Ok(true));
             if f.cold && (changed || f.mtime != before) {
@@ -798,6 +909,18 @@ impl Tracker {
             }
             if changed {
                 todo.push(i);
+            }
+            if f.watched
+                && let Some(w) = &mut self.watch
+            {
+                // its own watch while it may be written (see `watch`);
+                // polled while it cannot have one
+                if f.mtime >= t - COLD_SECS {
+                    f.unreported = !w.file(&f.path);
+                } else {
+                    w.forget_file(&f.path);
+                    f.unreported = false;
+                }
             }
         }
         self.read_order(&mut todo);
@@ -809,6 +932,7 @@ impl Tracker {
             }
             let kind = self.files[i].kind.unwrap_or(Kind::Claude);
             let mut found = Found::default();
+            self.fs_ops += 1;
             let seen = &mut self.seen;
             let res = self.files[i].read_new(&mut budget, &mut buf, |line, ctx| parse::parse_line(kind, line, ctx, seen, &mut found));
             if let Ok(nb) = res {
@@ -829,6 +953,7 @@ impl Tracker {
         self.buf = buf;
         self.reconcile(t);
         self.pass_opencode(t);
+        self.fs_ops += self.oc.iter_mut().map(|d| std::mem::take(&mut d.fs_ops)).sum::<u64>();
         // rates over the time since the last pass (each tick until the next
         // pass carries them, so the stored minutes add up to the tokens)
         let dt = if self.last_pass_t == 0 { self.o.scan_secs } else { (t - self.last_pass_t).max(1) } as f64;
@@ -873,6 +998,57 @@ impl Tracker {
         self.last_pass_t = t;
         self.passes += 1;
         self.pass_ns = sys::mono_ns() - t0;
+    }
+
+    /// Start watching (once), and apply what the system reported since the
+    /// last pass: directories to list again (at this pass's discovery),
+    /// logs and OpenCode databases to stat. Every RESCAN_SECS every
+    /// watched directory is looked at again (logs: see `pass`).
+    fn take_events(&mut self, t: i64) {
+        if !self.watch_tried {
+            self.watch_tried = true;
+            if self.o.watch {
+                self.watch = watch::Watch::new();
+            }
+            self.next_rescan = t + RESCAN_SECS;
+        }
+        let Some(w) = &mut self.watch else { return };
+        w.drain(&mut self.evs);
+        let mut lost = false;
+        for e in std::mem::take(&mut self.evs) {
+            match e {
+                watch::Ev::All => lost = true,
+                watch::Ev::Dir(d) => {
+                    if let Some(ent) = self.dirs.get_mut(&d) {
+                        ent.invalid = true;
+                        self.next_discover = t;
+                    }
+                }
+                watch::Ev::File(p) => {
+                    if let Some(&i) = self.index.get(&p) {
+                        self.files[i].poke = true;
+                    } else if let Some(db) = self.oc.iter_mut().find(|d| p.as_os_str().as_encoded_bytes().starts_with(d.path.as_os_str().as_encoded_bytes())) {
+                        // the database, its -wal (or -shm, -journal)
+                        db.poke = true;
+                    }
+                }
+            }
+        }
+        if lost || t >= self.next_rescan {
+            self.next_rescan = t + RESCAN_SECS;
+            for d in self.dirs.values_mut() {
+                d.invalid = true;
+            }
+            self.next_discover = t;
+        }
+        if lost {
+            for f in &mut self.files {
+                f.poke = true;
+            }
+            for d in &mut self.oc {
+                d.poke = true;
+            }
+        }
     }
 
     /// Newest first, so a backlog (first start, or after a pause) does not
@@ -1195,6 +1371,17 @@ impl Tracker {
         }
         out.push_str("],\"days\":");
         write_days(out, &self.days, since, details);
+        // how logs are looked at, and what that has cost
+        let _ = write!(
+            out,
+            ",\"scan\":{{\"mode\":{},\"dirs\":{},\"watched\":{},\"logs\":{},\"fs_ops\":{},\"passes\":{}}}",
+            q(self.watch.as_ref().map_or("poll", watch::Watch::mode)),
+            self.dirs.len(),
+            self.dirs.values().filter(|d| d.watched).count(),
+            self.files.iter().filter(|f| f.kind != Some(Kind::OpenCode)).count(),
+            self.fs_ops,
+            self.passes
+        );
         if let Some(why) = &self.unsaved {
             out.push_str(",\"unsaved\":");
             out.push_str(&q(why));
@@ -1366,6 +1553,11 @@ impl Tracker {
                 if f.mtime >= now - WORKING_SECS || (f.ctx.turn_open && f.mtime >= now - OPEN_SECS) {
                     e.subs_active += 1;
                 }
+            }
+            // Copilot's subagents log into the session's own log
+            if f.ctx.bg > 0 && f.mtime >= now - OPEN_SECS {
+                e.subs = e.subs.saturating_add(f.ctx.bg);
+                e.subs_active = e.subs_active.saturating_add(f.ctx.bg);
             }
         }
         let mut out: Vec<Live> = Vec::new();

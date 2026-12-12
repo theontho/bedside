@@ -57,6 +57,7 @@ fn opts(s: &Setup) -> Opts {
         retention: 30 * 86400,
         scan_secs: 5,
         read_per_pass: 1 << 20,
+        watch: false,
     }
 }
 
@@ -322,6 +323,150 @@ fn grok_sessions_count_each_turn_once_with_state_and_cwd() {
     assert_eq!((f.ctx.sum.inp, f.ctx.seq), (400, 2));
     assert!(super::procs::classify("grok-1.0.104", &[]) == Some(Kind::Grok));
     assert_eq!(super::percent_decode("%2Fa%20b%zz"), "/a b%zz");
+}
+
+/// With change notification (inotify, FSEvents), a quiet log is not
+/// stat'ed pass after pass; an append is read once its event comes, and a
+/// new log in a new directory is found at the next pass, not at the next
+/// 30 s discovery. Without it (Windows) this test has nothing to check.
+#[test]
+fn watched_logs_are_looked_at_on_events_only() {
+    if watch::Watch::new().is_none() {
+        return;
+    }
+    let st = setup();
+    let mut t = sys::now();
+    let proj = st.home.join(".claude/projects/-nonexistent-u-proj");
+    let cl = proj.join("sess-a.jsonl");
+    append(&cl, &claude_line(t - 30, "1", 10));
+    for i in 0..50 {
+        append(&st.home.join(format!(".codex/sessions/2026/12/0{}/rollout-q{i}.jsonl", i % 9 + 1)), &codex_lines(t - 3 * 86400, 10, 1));
+    }
+    let mut tr = Tracker::new(Opts { watch: true, ..opts(&st) });
+    let out = |tr: &Tracker| tr.days.values().map(|r| r.u.out).sum::<u64>();
+    // settle: the first passes stat everything (and FSEvents' start asks
+    // for a full look)
+    let mut last = u64::MAX;
+    for _ in 0..40 {
+        tr.pass(t);
+        if tr.fs_ops == last {
+            break;
+        }
+        last = tr.fs_ops;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        t += 1;
+    }
+    assert!(tr.files.iter().all(|f| f.watched), "every log's directory is watched");
+    assert_eq!(out(&tr), 10 + 50);
+    let ops = tr.fs_ops;
+    for _ in 0..5 {
+        t += 1;
+        tr.pass(t);
+    }
+    assert_eq!(tr.fs_ops, ops, "nothing changed: nothing stat'ed or listed");
+
+    let wait = |tr: &mut Tracker, t: &mut i64, want: u64| {
+        for _ in 0..200 {
+            *t += 1;
+            tr.pass(*t);
+            if out(tr) == want {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("not read: {} of {want}", out(tr));
+    };
+    append(&cl, &claude_line(t, "2", 7));
+    wait(&mut tr, &mut t, 67);
+    let ops = tr.fs_ops;
+    assert!(ops - last < 25, "only what the events name, not the 50 others: {} ops", ops - last);
+    // a new session in a new project folder
+    let other = st.home.join(".claude/projects/-nonexistent-u-other");
+    append(&other.join("sess-b.jsonl"), &claude_line(t, "3", 5));
+    wait(&mut tr, &mut t, 72);
+    // that folder removed and made again (inotify drops its watch): its
+    // new log is found, and what is appended to it later is read too
+    std::fs::remove_dir_all(&other).unwrap();
+    append(&other.join("sess-c.jsonl"), &claude_line(t, "4", 3));
+    wait(&mut tr, &mut t, 75);
+    for _ in 0..3 {
+        t += 1;
+        tr.pass(t);
+    }
+    append(&other.join("sess-c.jsonl"), &claude_line(t, "5", 2));
+    wait(&mut tr, &mut t, 77);
+}
+
+/// macOS: a log that may be written but gets no kqueue watch of its own
+/// (out of descriptors) is polled, as FSEvents would only report its
+/// writes when the writer closes it.
+#[cfg(target_os = "macos")]
+#[test]
+fn logs_without_their_own_watch_are_polled() {
+    let st = setup();
+    let mut t = sys::now();
+    let cl = st.home.join(".claude/projects/-nonexistent-u-proj/sess-a.jsonl");
+    append(&cl, &claude_line(t - 30, "1", 10));
+    let mut tr = Tracker::new(Opts { watch: true, ..opts(&st) });
+    tr.pass(t);
+    let w = tr.watch.as_mut().expect("FSEvents");
+    w.limit_files(0);
+    for f in &mut tr.files {
+        w.forget_file(&f.path);
+        f.poke = true;
+    }
+    for _ in 0..3 {
+        t += 1;
+        tr.pass(t);
+    }
+    assert!(tr.files.iter().all(|f| f.watched && f.unreported));
+    let ops = tr.fs_ops;
+    for _ in 0..5 {
+        t += 1;
+        tr.pass(t);
+    }
+    assert!(tr.fs_ops - ops >= 5, "stat'ed every pass: {} ops", tr.fs_ops - ops);
+}
+
+/// A Copilot session's background subagents (in its own log) count as
+/// working subagents of the session until they finish.
+#[test]
+fn copilot_background_subagents_are_listed_as_working() {
+    let st = setup();
+    let now = sys::now();
+    let ev = st.home.join(".copilot/session-state/c-sess/events.jsonl");
+    append(
+        &ev,
+        &format!(
+            "{{\"type\":\"session.start\",\"data\":{{\"sessionId\":\"c-sess\",\"context\":{{\"cwd\":\"/nonexistent/cp\"}}}},\"timestamp\":\"{}\"}}\n",
+            iso(now - 60)
+        ),
+    );
+    append(&ev, "{\"type\":\"subagent.started\",\"data\":{\"toolCallId\":\"call_1\"},\"agentId\":\"a1\"}\n");
+    append(&ev, "{\"type\":\"subagent.started\",\"data\":{\"toolCallId\":\"call_2\"},\"agentId\":\"a2\"}\n");
+    append(&ev, "{\"type\":\"subagent.completed\",\"data\":{\"toolCallId\":\"call_1\"},\"agentId\":\"a1\"}\n");
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(now);
+    let row = |tr: &mut Tracker| {
+        let mut o = String::new();
+        tr.write_json(&mut o, now, now - 86400, true);
+        let v = json::parse(&o).unwrap();
+        let l = v.get("live").and_then(json::Value::as_arr).unwrap().iter().find(|l| l.str_of("kind") == "copilot").cloned().unwrap();
+        (l.num_of("subagents"), l.num_of("subs_active"))
+    };
+    assert_eq!(row(&mut tr), (Some(1.0), Some(1.0)));
+    // the log replaced by a shorter one (read from its start again): its
+    // starts are not counted on top of the ones counted before
+    let start: String = std::fs::read_to_string(&ev).unwrap().lines().take(3).map(|l| format!("{l}\n")).collect();
+    let tmp = ev.with_extension("tmp");
+    std::fs::write(&tmp, &start).unwrap();
+    std::fs::rename(&tmp, &ev).unwrap();
+    tr.pass(now + 5);
+    assert_eq!(row(&mut tr), (Some(2.0), Some(2.0)));
+    append(&ev, "{\"type\":\"subagent.completed\",\"data\":{\"toolCallId\":\"call_1\"},\"agentId\":\"a1\"}\n");
+    append(&ev, "{\"type\":\"subagent.failed\",\"data\":{\"toolCallId\":\"call_2\"},\"agentId\":\"a2\"}\n");
+    tr.pass(now + 10);
+    assert_eq!(row(&mut tr), (Some(0.0), Some(0.0)));
 }
 
 /// The rates count the token kinds the request asks for; an older
@@ -669,6 +814,10 @@ fn opencode_messages_sessions_and_restart() {
     assert!((t.u.cost.unwrap() - 0.012).abs() < 1e-9, "{:?}", t.u.cost);
     assert_eq!(oc::day_rows(&tr).len(), 1);
     assert_eq!(tr.kinds_present(), [Kind::OpenCode]);
+    let open = |tr: &Tracker, s: &str| tr.files.iter().find(|f| f.path.to_string_lossy().ends_with(&format!("#{s}"))).unwrap().ctx.turn_open;
+    // ses-a's newest message is the user's (and a response streams): its
+    // turn is open; the subagent's last response ended
+    assert_eq!((open(&tr, "ses-a"), open(&tr, "ses-b")), (true, false));
 
     let mut reg = Registry::new();
     let mut s = Sample::new();
@@ -702,6 +851,7 @@ fn opencode_messages_sessions_and_restart() {
     tr.settle(now + 5);
     let t = oc::total(&tr);
     assert_eq!((t.reqs, t.u.inp, t.u.out), (4, 114, 31));
+    assert!(!open(&tr, "ses-a"), "the newest message is a completed response that called no tool");
     s.reset(reg.count(), now + 5);
     tr.tick(now + 5, &mut reg, &mut s);
     assert!(value(&reg, &s, "tok.opencode.out").unwrap() > 0.0);
@@ -814,6 +964,134 @@ fn opencode_schema_drift() {
     assert_eq!(tr.oc[0].queries, 1);
 }
 
+/// A session's turn is open while its newest message is a prompt not
+/// answered yet, a response still running or one that called tools; a
+/// response that ended (or failed) and 2.x's `idle` close it. Message
+/// shapes from OpenCode 2.x and 1.x databases, with made-up ids and text.
+#[test]
+fn opencode_turns() {
+    if oc::sqlite3().is_none() {
+        return;
+    }
+    let now = sys::now();
+    let ms = now * 1000;
+    for v2 in [true, false] {
+        let st = setup();
+        let db = oc::db_path(&st);
+        let mut tr = Tracker::new(opts(&st));
+        if v2 {
+            oc::run(&db, &(oc::V2.to_string() + &oc::session("ses-t", None, "/nonexistent/oc/turns", ms - 60_000)));
+        } else {
+            oc::run(
+                &db,
+                &format!(
+                    "CREATE TABLE session (id text PRIMARY KEY, project_id text, parent_id text, directory text NOT NULL, title text NOT NULL, time_created integer, time_updated integer);
+                     CREATE TABLE message (id text PRIMARY KEY, session_id text NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL);
+                     INSERT INTO session VALUES ('ses-t', 'p', NULL, '/nonexistent/oc/turns', 'Made-up', {ms}, {ms});\n"
+                ),
+            );
+        }
+        let steps: &[(&str, &str, bool)] = &[
+            ("user", r#"{"time":{"created":T}}"#, true),
+            ("assistant", r#"{"agent":"build","content":[{"type":"tool"}],"finish":"tool-calls","time":{"created":T,"completed":T}}"#, true),
+            // its tools run (OpenCode completes the message after them)
+            ("assistant", r#"{"agent":"build","content":[{"type":"tool"}],"time":{"created":T}}"#, true),
+            ("assistant", r#"{"agent":"build","content":[{"type":"text"}],"finish":"stop","time":{"created":T,"completed":T}}"#, false),
+            ("idle", r#"{"time":{"created":T},"outcome":"succeeded"}"#, false),
+            ("synthetic", r#"{"text":"made-up","time":{"created":T}}"#, true),
+            ("system", r#"{"time":{"created":T}}"#, true),
+            ("assistant", r#"{"agent":"build","content":[],"error":{"name":"MessageAbortedError"},"time":{"created":T,"completed":T}}"#, false),
+        ];
+        let mut n = 0;
+        for (i, (ty, data, open)) in steps.iter().enumerate() {
+            if !v2 && !matches!(*ty, "user" | "assistant") {
+                continue;
+            }
+            n += 1;
+            let t = ms - 50_000 + i as i64 * 1000;
+            let data = data.replace('T', &t.to_string());
+            let sql = if v2 {
+                format!(
+                    "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('m{i}', 'ses-t', '{ty}', {i}, {t}, {t}, '{data}');\n"
+                )
+            } else {
+                let data = data.replacen('{', &format!("{{\"role\":\"{ty}\","), 1);
+                format!("INSERT INTO message VALUES ('m{i}', 'ses-t', {t}, {t}, '{data}');\n")
+            };
+            oc::run(&db, &sql);
+            tr.pass(now + n * 5);
+            tr.settle(now + n * 5);
+            assert_eq!(tr.oc[0].errors, 0, "{}", tr.oc[0].last_err);
+            // a session is listed from its first prompt
+            let f = tr.files.iter().find(|f| f.kind == Some(Kind::OpenCode)).expect("listed");
+            assert_eq!(f.ctx.turn_open, *open, "v2 {v2}, after {ty} {data}");
+        }
+    }
+}
+
+/// A fresh start finds the turns opened up to `OPEN_SECS` ago (a tool run
+/// or a prompt waiting 20 minutes), and an idle marker or a response
+/// arriving after a quiet spell closes them.
+#[test]
+fn opencode_quiet_turns() {
+    if oc::sqlite3().is_none() {
+        return;
+    }
+    let now = sys::now();
+    let ms = now * 1000;
+    let t = ms - 20 * 60_000;
+    for v2 in [true, false] {
+        let st = setup();
+        let db = oc::db_path(&st);
+        let ins = |id: &str, ses: &str, ty: &str, t: i64, data: &str| {
+            let data = data.replace('T', &t.to_string());
+            if v2 {
+                format!(
+                    "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('{id}', '{ses}', '{ty}', 0, {t}, {t}, '{data}');\n"
+                )
+            } else {
+                let data = data.replacen('{', &format!("{{\"role\":\"{ty}\","), 1);
+                format!("INSERT INTO message VALUES ('{id}', '{ses}', {t}, {t}, '{data}');\n")
+            }
+        };
+        let schema = if v2 {
+            oc::V2.to_string() + &oc::session("s-tool", None, "/nonexistent/oc/q", ms) + &oc::session("s-ask", None, "/nonexistent/oc/q", ms)
+        } else {
+            "CREATE TABLE session (id text PRIMARY KEY, project_id text, parent_id text, directory text NOT NULL, title text NOT NULL, time_created integer, time_updated integer);
+             CREATE TABLE message (id text PRIMARY KEY, session_id text NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL);
+             INSERT INTO session VALUES ('s-tool', 'p', NULL, '/nonexistent/oc/q', 'Made-up', 0, 0);
+             INSERT INTO session VALUES ('s-ask', 'p', NULL, '/nonexistent/oc/q', 'Made-up', 0, 0);\n"
+                .to_string()
+        };
+        oc::run(
+            &db,
+            &(schema
+                + &ins("m1", "s-tool", "user", t - 1000, r#"{"time":{"created":T}}"#)
+                + &ins("m2", "s-tool", "assistant", t, r#"{"finish":"tool-calls","time":{"created":T,"completed":T}}"#)
+                + &ins("m3", "s-ask", "user", t, r#"{"time":{"created":T}}"#)),
+        );
+        let mut tr = Tracker::new(opts(&st));
+        tr.pass(now);
+        tr.settle(now);
+        assert_eq!(tr.oc[0].errors, 0, "{}", tr.oc[0].last_err);
+        let open = |tr: &Tracker, ses: &str| tr.files.iter().find(|f| f.kind == Some(Kind::OpenCode) && f.ctx.session == ses).map(|f| f.ctx.turn_open);
+        assert_eq!((open(&tr, "s-tool"), open(&tr, "s-ask")), (Some(true), Some(true)), "v2 {v2}");
+        let (close, ty, data) = if v2 {
+            ("idle", "idle", r#"{"time":{"created":T},"outcome":"succeeded"}"#)
+        } else {
+            ("m5", "assistant", r#"{"finish":"stop","time":{"created":T,"completed":T}}"#)
+        };
+        oc::run(
+            &db,
+            &(ins("m4", "s-ask", "assistant", ms - 1000, r#"{"finish":"stop","time":{"created":T,"completed":T}}"#)
+                + &ins(close, "s-tool", ty, ms - 1000, data)),
+        );
+        tr.pass(now + 5);
+        tr.settle(now + 5);
+        assert_eq!((open(&tr, "s-tool"), open(&tr, "s-ask")), (Some(false), Some(false)), "v2 {v2}");
+    }
+}
+
 /// A locked database (a writer holding an exclusive lock in rollback-journal
 /// mode) fails the query without blocking or counting anything, and is read
 /// on a later try. In WAL mode a writer's open transaction is not seen until
@@ -853,6 +1131,26 @@ fn opencode_locked_and_busy_databases() {
     tr.pass(now + 16);
     tr.settle(now + 16);
     assert_eq!(oc::total(&tr).reqs, 2, "{}", tr.oc[0].last_err);
+    // watched (see `watch`): an event names the database, the query fails,
+    // and the retry is not taken for the answer before it
+    tr.oc[0].watched = true;
+    // (discovery would set it from the directory's watch again)
+    tr.next_discover = i64::MAX;
+    oc::run(&db, &oc::message("m3", "s1", ms - 1500, Some(ms - 1200), [3, 3, 0, 0, 0], 0.0));
+    let holder = oc::hold(&db, &format!("BEGIN EXCLUSIVE;\n{}", oc::message("m4", "s1", ms - 1000, Some(ms - 500), [4, 4, 0, 0, 0], 0.0)));
+    let t0 = sys::mono_ns();
+    while !oc::locked(&db) {
+        assert!(sys::mono_ns() - t0 < 10_000_000_000, "the holder did not take the lock");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    tr.oc[0].poke = true;
+    tr.pass(now + 20);
+    tr.settle(now + 20);
+    assert_eq!(tr.oc[0].errors, 2);
+    oc::release(holder, "COMMIT;\n");
+    tr.pass(now + 40);
+    tr.settle(now + 40);
+    assert_eq!(oc::total(&tr).reqs, 4, "{}", tr.oc[0].last_err);
 
     // WAL: a transaction in progress is not seen, and does not block
     let st = setup();

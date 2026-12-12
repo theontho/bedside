@@ -48,8 +48,10 @@ const CREATED_LOOKBACK_MS: i64 = 24 * 3_600_000;
 /// `time.completed` (both are OpenCode's clock at the write; seen 0 to 53 ms
 /// apart): the query skips rows updated more than this before its bound.
 const UPDATED_SLACK_MS: i64 = 60_000;
-/// Sessions with a message updated in this window are reported as active.
-const ACTIVE_MS: i64 = 15 * 60_000;
+/// Sessions with a message (a prompt, a response, an idle marker) updated
+/// in this window are reported as active, with whether their turn is open:
+/// as long as an open turn counts as working (`OPEN_SECS`).
+const ACTIVE_MS: i64 = super::OPEN_SECS * 1000;
 /// Messages per query; a full batch queries again at the next pass.
 pub const BATCH: usize = 2000;
 const BUSY_MS: u32 = 250;
@@ -99,6 +101,8 @@ pub struct Active {
     pub cwd: String,
     pub title: String,
     pub updated_ms: i64,
+    /// its newest message leaves the turn open (see `query_sql`)
+    pub open: bool,
 }
 
 #[derive(Default, Debug)]
@@ -163,7 +167,17 @@ pub struct Db {
     pub queries: u64,
     pub errors: u64,
     pub last_err: String,
+    /// its directory is watched: stat'ed only when an event names the
+    /// database or its -wal (`poke`), and every `RESYNC_SECS`
+    pub watched: bool,
+    pub poke: bool,
+    next_sig: i64,
+    /// stats made (the tracker's `fs_ops`)
+    pub fs_ops: u64,
 }
+
+/// A watched database's files are stat'ed this often without an event.
+const RESYNC_SECS: i64 = 1800;
 
 fn wal_path(p: &Path) -> PathBuf {
     let mut s = p.as_os_str().to_owned();
@@ -225,7 +239,8 @@ pub fn schema_of(rows: &[Vec<String>]) -> Option<Schema> {
 
 /// The query: completed assistant messages from `lo` (ms) in completion
 /// order (after `after`, the (completion time, id) of the last row of a full
-/// batch, when paging), then the sessions with a message updated since
+/// batch, when paging), then the sessions with a message of any kind (a
+/// prompt alone opens a turn, an idle marker closes it) updated since
 /// `active_lo`.
 pub fn query_sql(s: &Schema, lo: i64, after: Option<&(i64, String)>, active_lo: i64) -> String {
     let created_lo = lo.min(after.map_or(lo, |a| a.0)) - CREATED_LOOKBACK_MS;
@@ -236,6 +251,9 @@ pub fn query_sql(s: &Schema, lo: i64, after: Option<&(i64, String)>, active_lo: 
         None => String::new(),
     };
     let (typ, role) = if s.typed { ("AND type = 'assistant'", String::new()) } else { ("", format!("AND {} = 'assistant'", x("role"))) };
+    // the message kinds that open or close a turn (other 2.x types: system,
+    // compaction, model switch are passed over)
+    let turn_kinds = if s.typed { "AND type IN ('user','synthetic','assistant','idle')" } else { "" };
     let dir = if s.dir && s.ses.is_some() { "s.directory" } else { "NULL" };
     // invalid JSON reads as {} (json_extract would fail the whole query)
     let cte = |cols: &str, cond: &str| {
@@ -254,10 +272,30 @@ pub fn query_sql(s: &Schema, lo: i64, after: Option<&(i64, String)>, active_lo: 
         Some((t, id)) => format!("({c} > {t} OR ({c} = {t} AND m.id > '{}'))", id.replace('\'', "''")),
         None => format!("{c} >= {lo}"),
     };
+    // whether the session's newest message leaves its turn open: a prompt
+    // (`user`, or 2.x's `synthetic` continuation) not answered yet, or a
+    // response still running (no completion time: it streams or its tools
+    // run) or that called tools (the next step follows); 2.x ends the
+    // loop with an `idle` message. Other 2.x types (system, compaction,
+    // model switch) are passed over.
+    let open = {
+        let y = |p: &str| format!("json_extract(l.d,'$.{p}')");
+        let assistant = format!("({} IS NULL AND ({} IS NULL OR {} = 'tool-calls'))", y("error"), y("time.completed"), y("finish"));
+        let kind = if s.typed { "l.type".to_string() } else { y("role") };
+        format!(
+            "(SELECT CASE {kind} WHEN 'assistant' THEN {assistant} WHEN 'idle' THEN 0 ELSE 1 END FROM \
+             (SELECT {}, CASE WHEN json_valid(data) THEN data ELSE '{{}}' END AS d FROM \"{}\" WHERE session_id = m.session_id {turn_kinds} \
+             ORDER BY time_created DESC, id DESC LIMIT 1) l)",
+            if s.typed { "type" } else { "NULL AS type" },
+            s.msg
+        )
+    };
     format!(
         "{} SELECT 'M', m.id, m.session_id, {}, {}, {}, CAST({} AS INTEGER), {}, {}, {}, {}, {}, {}, {} FROM m {join} \
          WHERE {from} {role} ORDER BY 7, 2 LIMIT {BATCH};\n\
-         {} SELECT 'A', m.session_id, {}, {}, {}, max(m.u) FROM m {join} WHERE 1 {role} GROUP BY m.session_id;",
+         WITH m AS (SELECT session_id, time_updated AS u, CASE WHEN json_valid(data) THEN data ELSE '{{}}' END AS d FROM \"{}\" \
+         WHERE time_created >= {created_lo} AND time_updated >= {active_lo} {turn_kinds}) \
+         SELECT 'A', m.session_id, {}, {}, {}, max(m.u), {open} FROM m {join} GROUP BY m.session_id;",
         cte("", &format!("AND time_updated >= {updated_lo}")),
         scol(s.parent, "parent_id"),
         clean(&format!("coalesce({}, {dir})", x("path.cwd"))),
@@ -272,9 +310,10 @@ pub fn query_sql(s: &Schema, lo: i64, after: Option<&(i64, String)>, active_lo: 
         x("cost"),
         // a message streaming for hours stays active (time_created keeps
         // the index range)
-        cte("time_updated AS u,", &format!("AND time_updated >= {active_lo}")),
+        s.msg,
         scol(s.parent, "parent_id"),
-        clean(&format!("coalesce({}, {dir})", x("path.cwd"))),
+        // prompts and idle markers carry no cwd (1.x: only responses do)
+        clean(&format!("coalesce(max({}), {dir})", x("path.cwd"))),
         scol(s.title, "title"),
     )
 }
@@ -328,12 +367,13 @@ pub fn parse_rows(rows: &[Vec<String>]) -> Found {
                     usage: u,
                 });
             }
-            Some("A") if r.len() == 6 => f.active.push(Active {
+            Some("A") if r.len() == 7 => f.active.push(Active {
                 session: short(&r[1], 200),
                 parent: short(&r[2], 200),
                 cwd: short(&r[3], 1024),
                 title: short(&r[4], 200),
                 updated_ms: int(&r[5]),
+                open: r[6] == "1",
             }),
             _ => {}
         }
@@ -358,6 +398,10 @@ impl Db {
             queries: 0,
             errors: 0,
             last_err: String::new(),
+            watched: false,
+            poke: false,
+            next_sig: 0,
+            fs_ops: 0,
         }
     }
 
@@ -365,6 +409,18 @@ impl Db {
     /// change not read yet).
     pub fn pending(&self, now: i64) -> bool {
         self.job.is_some() || (now >= self.retry_at && self.sig().is_some_and(|s| self.more || Some(s) != self.done_sig))
+    }
+
+    /// `sig`, unless the database is watched and no event named it: then
+    /// as it was.
+    fn sig_now(&mut self, now: i64) -> Option<Sig> {
+        if self.watched && !self.poke && !self.more && now < self.next_sig && self.done_sig.is_some() {
+            return self.done_sig;
+        }
+        self.poke = false;
+        self.next_sig = now + RESYNC_SECS;
+        self.fs_ops += 2;
+        self.sig()
     }
 
     fn sig(&self) -> Option<Sig> {
@@ -438,7 +494,7 @@ impl Db {
             }
         }
         if self.job.is_none() && now >= self.retry_at {
-            let sig = self.sig();
+            let sig = self.sig_now(now);
             if let Some(sig) = sig
                 && (self.more || Some(sig) != self.done_sig)
             {
@@ -482,6 +538,10 @@ impl Db {
     }
 
     fn start(&mut self, sig: Sig, now: i64) {
+        // set again when this work is done: work that fails (or never
+        // starts) is not taken for done, and the retry stats the files
+        // (`sig_now`)
+        self.done_sig = None;
         let Some(bin) = sqlite3() else {
             self.last_err = "sqlite3 not found".into();
             self.retry_at = now + 10 * RETRY_SECS;
@@ -554,14 +614,14 @@ mod tests {
     #[test]
     fn rows_schema_and_uri() {
         let out =
-            b"M\x1fm1\x1fs1\x1f\x1f/p\x1ft\x1f1000\x1fclaude-haiku-5-5\x1f10\x1f20\x1f5\x1f100\x1f0\x1f\x1eA\x1fs1\x1f\x1f/p\x1ft\x1f2000\x1eM\x1fshort\x1e\n";
+            b"M\x1fm1\x1fs1\x1f\x1f/p\x1ft\x1f1000\x1fclaude-haiku-5-5\x1f10\x1f20\x1f5\x1f100\x1f0\x1f\x1eA\x1fs1\x1f\x1f/p\x1ft\x1f2000\x1f1\x1eM\x1fshort\x1e\n";
         let f = parse_rows(&split_rows(out));
         assert_eq!(f.msgs.len(), 1, "a row of another shape is skipped");
         let u = f.msgs[0].usage;
         // output includes reasoning; no recorded cost: the price table's
         assert_eq!((u.inp, u.out, u.reason, u.cache_r), (10, 25, 5, 100));
         assert!(u.cost.is_some_and(|c| c > 0.0));
-        assert_eq!(f.active, [Active { session: "s1".into(), cwd: "/p".into(), title: "t".into(), updated_ms: 2000, ..Active::default() }]);
+        assert_eq!(f.active, [Active { session: "s1".into(), cwd: "/p".into(), title: "t".into(), updated_ms: 2000, open: true, ..Active::default() }]);
 
         let probe = [
             row(&["session_message", "id"]),

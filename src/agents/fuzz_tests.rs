@@ -125,8 +125,8 @@ fn check_ctx(c: &Ctx, what: &str) {
     // what the state file keeps reads back: strings exactly, counts as written
     let back = ctx_from_json(&ctx_json(c)).unwrap_or_else(|| panic!("{what}: saved context does not read back: {}", ctx_json(c)));
     assert_eq!(
-        (&back.session, &back.cwd, &back.branch, &back.model, &back.title, back.sub, back.pending, back.foreign, back.turn_open),
-        (&c.session, &c.cwd, &c.branch, &c.model, &c.title, c.sub, c.pending, c.foreign, c.turn_open),
+        (&back.session, &back.cwd, &back.branch, &back.model, &back.title, back.sub, back.pending, back.foreign, back.turn_open, back.bg),
+        (&c.session, &c.cwd, &c.branch, &c.model, &c.title, c.sub, c.pending, c.foreign, c.turn_open, c.bg),
         "{what}"
     );
     assert_eq!((back.first_ts, back.last_ts, back.tot), (c.first_ts, c.last_ts, c.tot), "{what}");
@@ -165,21 +165,30 @@ fn seeds(kind: Kind) -> Vec<String> {
         Kind::Codex => vec![
             r#"{"timestamp":"2026-12-08T09:59:00Z","type":"session_meta","payload":{"id":"th-1","cwd":"/home/u/repo","source":{"subagent":"review"},"git":{"branch":"main"}}}"#.into(),
             r#"{"timestamp":"2026-12-08T09:59:01Z","type":"turn_context","payload":{"model":"gpt-5.5","cwd":"/home/u/repo"}}"#.into(),
+            r#"{"timestamp":"2026-12-08T09:59:01Z","ordinal":2,"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}"#.into(),
             codex(1000, 50),
             codex(1500, 80),
             codex(100, 10),
+            r#"{"timestamp":"2026-12-08T10:01:00Z","ordinal":9,"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1"}}"#.into(),
         ],
         Kind::Pi => vec![
             r#"{"type":"session","version":3,"id":"p-1","timestamp":"2026-12-08T10:00:00.000Z","cwd":"/home/u/p"}"#.into(),
             r#"{"type":"model_change","modelId":"claude-sonnet-5","timestamp":"2026-12-08T10:00:01.000Z"}"#.into(),
             r#"{"type":"message","id":"m1","timestamp":"2026-12-08T10:00:05.000Z","message":{"role":"assistant","model":"some-model","provider":"x","usage":{"input":100,"output":20,"cacheRead":300,"cacheWrite":0,"reasoning":5,"totalTokens":420,"cost":{"total":0.0125}}}}"#.into(),
             r#"{"type":"message","id":"m3","message":{"role":"assistant","model":"claude-opus-5-5","timestamp":1796724005000,"usage":{"input":100,"output":20,"cacheRead":300,"cacheWrite":7}}}"#.into(),
+            r#"{"type":"message","id":"m4","parentId":"m3","timestamp":"2026-12-08T10:00:06.000Z","message":{"role":"toolResult","toolCallId":"c1"}}"#.into(),
+            r#"{"type":"session","version":3,"id":"p-2","cwd":"/home/u/p","parentSession":"/home/u/.pi/agent/sessions/x/2026_p-1.jsonl"}"#.into(),
         ],
         Kind::Copilot => vec![
             r#"{"type":"session.start","data":{"sessionId":"c-1","context":{"cwd":"/home/u/c","branch":"dev"}},"timestamp":"2026-12-08T09:00:00Z"}"#.into(),
             r#"{"type":"session.model_change","data":{"newModel":"gpt-5.5"},"timestamp":"2026-12-08T09:00:01Z"}"#.into(),
+            r#"{"type":"user.message","data":{"content":"x"}}"#.into(),
             copilot(1),
+            r#"{"type":"assistant.message","data":{"toolRequests":[{"toolCallId":"c"}]}}"#.into(),
+            r#"{"type":"subagent.started","data":{"toolCallId":"c"}}"#.into(),
             copilot(2),
+            r#"{"type":"assistant.message","data":{"toolRequests":[],"parentToolCallId":"c"}}"#.into(),
+            r#"{"type":"subagent.completed","data":{"toolCallId":"c"}}"#.into(),
         ],
         Kind::Agy => vec![agy(1), r#"{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","input_tokens":5}"#.into(), agy(3)],
         Kind::Grok => vec![
@@ -270,6 +279,7 @@ fn full_ctx() -> Ctx {
         pending: true,
         foreign: true,
         turn_open: true,
+        bg: 2,
     }
 }
 
@@ -396,6 +406,7 @@ fn state_files_survive_mutation() {
             retention: 30 * 86400,
             scan_secs: 5,
             read_per_pass: 1 << 20,
+            watch: false,
         };
         let mut tr = crate::agents::Tracker::new(o);
         tr.pass(now);

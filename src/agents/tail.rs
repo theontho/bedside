@@ -62,6 +62,13 @@ pub struct Tail {
     /// hash of its lines as the state file or journal last got them (not
     /// persisted; see `Tracker::append_journal`)
     pub saved: u64,
+    /// its directory is watched (`super::watch`): stat'ed when an event
+    /// names it (`poke`), not every pass (not persisted)
+    pub watched: bool,
+    pub poke: bool,
+    /// its own watch could not be added while it may be written (macOS:
+    /// out of kqueue descriptors, or the open failed): polled meanwhile
+    pub unreported: bool,
 }
 
 /// Bytes of a log's start that identify it.
@@ -133,6 +140,10 @@ impl Tail {
             if self.dev != 0 || self.ino != 0 || self.off != 0 {
                 self.ctx.tot = [0; 5];
                 self.ctx.last_ids.clear();
+                // the turn and running subagents come from the log again
+                // (counting its starts twice would leave phantom ones)
+                self.ctx.turn_open = false;
+                self.ctx.bg = 0;
             }
             self.dev = dev;
             self.ino = ino;
