@@ -69,7 +69,7 @@ for sums in "$assets"/SHA256SUMS-*; do
 	version=${sums##*/SHA256SUMS-}
 	SUMS=$sums "$here/render.sh" "$version" "$work/render-$version" >/dev/null
 	mkdir -p "$work/pkg-$version"
-	cp "$work/render-$version/aur/bedside-bin/PKGBUILD" "$work/pkg-$version/"
+	cp "$work/render-$version/pacman/bedside-bin/PKGBUILD" "$work/pkg-$version/"
 	cp "$assets"/bedside-"$version"-*-unknown-linux-gnu.tar.gz "$work/pkg-$version/"
 done
 mkdir -p "$arch/x86_64" "$arch/aarch64"
