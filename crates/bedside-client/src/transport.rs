@@ -36,7 +36,8 @@ pub use crate::addr::is_socket_path;
 
 /// The local socket a daemon started with default settings listens on:
 /// `$XDG_RUNTIME_DIR/bedside.sock`, else `bedside/sock` under
-/// `$XDG_STATE_HOME`, else `~/.local/state/bedside/sock`. A daemon started
+/// `$XDG_STATE_HOME`, else `~/.local/state/bedside/sock` (with `/tmp` for
+/// `~` when `HOME` is not set, as the daemon does). A daemon started
 /// with `--socket`, `--data` or a `data_dir` in its config listens
 /// elsewhere: `bedside status` shows where. (Windows: `default_name()`.)
 #[cfg(unix)]
@@ -45,7 +46,7 @@ pub fn default_path() -> std::path::PathBuf {
     if let Some(x) = env("XDG_RUNTIME_DIR") {
         return format!("{x}/bedside.sock").into();
     }
-    let state = env("XDG_STATE_HOME").unwrap_or_else(|| format!("{}/.local/state", crate::auth::home().unwrap_or_default()));
+    let state = env("XDG_STATE_HOME").unwrap_or_else(|| format!("{}/.local/state", crate::auth::home()));
     format!("{state}/bedside/sock").into()
 }
 

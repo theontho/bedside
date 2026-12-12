@@ -92,7 +92,8 @@ impl FromStr for Addr {
 }
 
 /// As it parses back: a local path that would not read as one gets
-/// `unix:`, an IPv6 host brackets.
+/// `unix:`; a host that would not read as one (IPv6, `unix`, one that
+/// looks like a path) gets brackets.
 impl fmt::Display for Addr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -100,7 +101,7 @@ impl fmt::Display for Addr {
                 let s = p.to_string_lossy();
                 if is_socket_path(&s) { f.write_str(&s) } else { write!(f, "unix:{s}") }
             }
-            Addr::Tcp(h, port) if h.contains(':') => write!(f, "[{h}]:{port}"),
+            Addr::Tcp(h, port) if h.contains(':') || h == "unix" || is_socket_path(h) => write!(f, "[{h}]:{port}"),
             Addr::Tcp(h, port) => write!(f, "{h}:{port}"),
         }
     }
@@ -129,9 +130,11 @@ mod tests {
         assert_eq!(p("./s"), Addr::Local("./s".into()));
         assert_eq!(p("unix:s"), Addr::Local("s".into()));
         assert_eq!("".parse::<Addr>(), Err(AddrError));
-        for s in ["nas:7777", "[::1]:9000", "/tmp/s", "./s", "unix:s", "10.0.0.1:1"] {
+        for s in ["nas:7777", "[::1]:9000", "/tmp/s", "./s", "unix:s", "10.0.0.1:1", "unix", "[.x]:1"] {
             assert_eq!(p(&p(s).to_string()), p(s), "{s}");
         }
+        assert_eq!(p("unix"), Addr::Tcp("unix".into(), 7777));
+        assert_eq!(p("unix").to_string(), "[unix]:7777");
         assert_eq!(p("unix:s").to_string(), "unix:s");
         assert_eq!(p("::1").to_string(), "[::1]:7777");
     }

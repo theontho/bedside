@@ -235,19 +235,20 @@ fn getenv(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|s| !s.is_empty())
 }
 
-/// The home directory (`USERPROFILE` on Windows), if set.
-pub(crate) fn home() -> Option<String> {
+/// The home directory as bedside's daemon takes it: `HOME` (on Windows
+/// `USERPROFILE` first), else `/tmp` (Windows: the temporary directory).
+pub(crate) fn home() -> String {
     #[cfg(windows)]
-    return getenv("USERPROFILE").or_else(|| getenv("HOME"));
+    let h = getenv("USERPROFILE").or_else(|| getenv("HOME"));
     #[cfg(unix)]
-    return getenv("HOME");
+    let h = getenv("HOME");
+    h.unwrap_or_else(|| if cfg!(windows) { std::env::temp_dir().to_string_lossy().into_owned() } else { "/tmp".into() })
 }
 
 /// `~/x` under the home directory (bedside's config paths).
 fn expand(p: &Path) -> PathBuf {
     let Some(rest) = p.to_str().and_then(|s| s.strip_prefix("~/")) else { return p.to_path_buf() };
-    let home = home().unwrap_or_else(|| if cfg!(windows) { std::env::temp_dir().to_string_lossy().into_owned() } else { "/tmp".into() });
-    PathBuf::from(format!("{home}/{rest}"))
+    PathBuf::from(format!("{}/{rest}", home()))
 }
 
 /// A client's credentials: its name in the daemon's tokens file and the secret.
@@ -452,7 +453,8 @@ pub fn run(mut cn: Conn, mut hs: Handshake, timeout: Option<Duration>) -> Result
     let mut b = Vec::new();
     Handshake::hello(&mut b);
     cn.send(&b)?;
-    let until = timeout.map(|t| Instant::now() + t);
+    // a deadline past what Instant holds is no deadline
+    let until = timeout.and_then(|t| Instant::now().checked_add(t));
     loop {
         while let Some((ty, p)) = cn.poll_frame()? {
             let mut out = Vec::new();
@@ -562,5 +564,18 @@ mod tests {
         ch.clear();
         bedside_proto::auth::encode_challenge(&mut ch, bedside_proto::auth::Mode::Off, None);
         assert!(matches!(hs.on_frame(resp::CHALLENGE, &ch[5..], &mut out), Ok(Some(Done::Open))));
+    }
+
+    /// A timeout past what `Instant` can hold is no limit, not a panic.
+    #[test]
+    fn a_huge_timeout_does_not_panic() {
+        use crate::transport::{LocalStream, Stream};
+        use std::io::Write;
+        let (a, b) = LocalStream::pair().unwrap();
+        let mut peer = Stream::Local(a);
+        let mut ch = Vec::new();
+        bedside_proto::auth::encode_challenge(&mut ch, bedside_proto::auth::Mode::Off, None);
+        peer.write_all(&ch).unwrap();
+        assert!(run(Conn::new(Stream::Local(b)), Handshake::with_key(None), Some(Duration::MAX)).is_ok());
     }
 }

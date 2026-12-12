@@ -619,8 +619,9 @@ mod tests {
         let mut out = Vec::new();
         live(&mut out, 6, &[60, 3]);
         d.write_all(&out).unwrap();
+        // a half-close, as the daemon ends a connection (closing a Unix
+        // socket with our unread request in it would reset it on Linux)
         d.shutdown_write().unwrap();
-        drop(d);
         let mut last = None;
         let err = loop {
             match s.latest() {
