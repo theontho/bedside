@@ -130,6 +130,10 @@ impl Tail {
             if self.dev != 0 || self.ino != 0 || self.off != 0 {
                 self.ctx.tot = [0; 5];
                 self.ctx.last_ids.clear();
+                // the turn and running subagents come from the log again
+                // (counting its starts twice would leave phantom ones)
+                self.ctx.turn_open = false;
+                self.ctx.bg = 0;
             }
             self.dev = dev;
             self.ino = ino;
