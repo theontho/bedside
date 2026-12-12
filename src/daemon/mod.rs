@@ -652,6 +652,8 @@ pub fn fuzz_requests(data: &[u8]) {
             d.build_info();
             d
         });
+        // each input on its own: no failed attempts from earlier ones
+        d.limiter = auth::Limiter::default();
         let Ok((peer, stream)) = sys::LocalStream::pair() else { return };
         let _ = stream.set_nonblocking(true);
         let tcp = flags & 1 != 0;
