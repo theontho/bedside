@@ -69,6 +69,7 @@ fn help_keys(st: &State) -> Vec<(&'static str, &'static str)> {
             ("Space v u", "proc pause · reverse · lazy sort · % mem"),
             ("o  C  T", "proc scope mine · CPU% 1/all cores · TIME+"),
             ("c m d n e", "proc sort: cpu · mem · io · net · watts"),
+            ("!", "alerts (hosts with [alerts.rules])"),
         ]
     };
     k.extend(common);

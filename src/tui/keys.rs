@@ -86,6 +86,10 @@ impl<'c> State<'c> {
             self.show_storage = false;
             return true;
         }
+        if self.show_alerts {
+            self.show_alerts = false;
+            return true;
+        }
         if self.show_help {
             self.show_help = false;
             return true;
@@ -195,6 +199,17 @@ impl<'c> State<'c> {
                     b'+' | b'=' | b'l' | b' ' => self.storage_step(1),
                     b'-' | b'_' | b'h' => self.storage_step(-1),
                     b'\r' | b'\n' | b'w' | b'W' => self.storage_save(),
+                    _ => continue,
+                }
+                changed = true;
+                continue;
+            }
+            // so does the alerts list
+            if self.show_alerts {
+                match k {
+                    b'q' | b'Q' | b'!' => self.show_alerts = false,
+                    3 => self.quit = true,
+                    b'j' | b'k' => self.alerts.on_key(k),
                     _ => continue,
                 }
                 changed = true;
@@ -346,6 +361,7 @@ impl<'c> State<'c> {
             }
             match k {
                 b'?' => self.show_help = true,
+                b'!' if !self.show_fleet && cfg!(feature = "alerts") => self.show_alerts = true,
                 b'q' | b'Q' | 3 => self.quit = true,
                 b'\t' => self.next_host(),
                 // + zooms in (shorter span), - zooms out (longer span)
@@ -421,6 +437,13 @@ impl<'c> State<'c> {
             _ => return false,
         };
         if params.is_empty() {
+            if self.show_alerts {
+                match a {
+                    b'A' | b'B' => self.alerts.on_key(a),
+                    _ => return false,
+                }
+                return true;
+            }
             if self.show_storage {
                 match a {
                     b'A' => self.storage.select(-1),

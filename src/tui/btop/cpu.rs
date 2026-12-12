@@ -177,6 +177,14 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
             }
             x += tw;
         }
+        // active alerts (a daemon with alert rules): `!` lists them
+        if let Some(m) = super::super::alertsview::mark(&st.alerts)
+            && end > x + ulen(&m) + 3
+        {
+            let mw = tag(cx, s, r, x, 0, col, &[(&m, cx.warn_st())], false);
+            hits.add(r.x + x, r.y, mw, 1, Act::Key(b'!'));
+            x += mw;
+        }
         let tm = sys::local_tm(if st.last_t > 0 { st.last_t } else { sys::now() });
         let clock = sf!(16, "{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec);
         let cw = ulen(&clock) + 2;

@@ -7,7 +7,7 @@ use crate::collect::Collector;
 use crate::config::Config;
 #[cfg(feature = "storage")]
 use crate::db::Db;
-use crate::features::{AgentsTracker, JobsTracker};
+use crate::features::{AgentsTracker, AlertsEngine, JobsTracker};
 #[cfg(not(feature = "storage"))]
 use crate::live::Db;
 use crate::plug::Plug;
@@ -131,6 +131,8 @@ pub struct Daemon<'a> {
     sample: Sample,
     jobs: Option<JobsTracker>,
     agents: Option<AgentsTracker>,
+    /// alert rules (None: none configured, or not built in)
+    alerts: Option<AlertsEngine>,
     plug: Option<Plug>,
     listeners: Vec<Listener>,
     clients: Vec<Client>,
@@ -195,6 +197,7 @@ impl<'a> Daemon<'a> {
         // allocated or run
         let jobs = crate::features::jobs_tracker(cfg)?;
         let agents = crate::features::agents_tracker(cfg);
+        let alerts = crate::features::alerts_engine(cfg);
         let (mode, tokens) = auth_setup(cfg).map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
         Ok(Daemon {
             cfg,
@@ -204,6 +207,7 @@ impl<'a> Daemon<'a> {
             sample: Sample::new(),
             jobs,
             agents,
+            alerts,
             plug,
             listeners: Vec::new(),
             clients: Vec::new(),
@@ -261,6 +265,10 @@ impl<'a> Daemon<'a> {
             s += &format!("agents={}\n", a.info_value());
         }
         s += &format!("auth={}\n", self.mode.name());
+        if self.alerts.is_some() {
+            // the daemon answers `w`
+            s += "alerts=1\n";
+        }
         let now_ns = sys::mono_ns();
         if self.store_info.is_empty() || self.db.sealed != self.store_sealed || now_ns.saturating_sub(self.store_info_ns) >= STORE_INFO_NS {
             self.store_info.clear();
@@ -447,6 +455,9 @@ impl<'a> Daemon<'a> {
         if let Some(a) = &mut self.agents {
             a.tick(t, &mut self.reg, &mut self.sample);
         }
+        if let Some(al) = &mut self.alerts {
+            al.tick(t, &self.reg, &self.sample, self.agents.as_ref());
+        }
         let now = sys::mono_ns();
         // the 12-hour per-app energy ledger (macOS; once a minute)
         self.procs.tick_ledger(now);
@@ -551,6 +562,9 @@ impl Drop for Daemon<'_> {
         }
         if let Some(a) = &mut self.agents {
             a.shutdown();
+        }
+        if let Some(al) = &mut self.alerts {
+            al.shutdown();
         }
         if !self.socket_path.is_empty() {
             let _ = std::fs::remove_file(&self.socket_path);

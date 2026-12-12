@@ -97,6 +97,7 @@ impl<'c> State<'c> {
         self.jobs.reset();
         self.agents.reset();
         self.pv.reset();
+        self.alerts.reset();
         let since = self.restore_host(self.host_i);
         self.cached_at = since.unwrap_or(0);
         if since.is_none() {
@@ -382,6 +383,7 @@ impl<'c> State<'c> {
                 resp::ERR if self.prefill.as_ref().is_some_and(|pf| pf.sent) => self.end_prefill(),
                 proto::resp::PROCS => self.pv.on_procs(&p),
                 proto::resp::SENSORS => self.pv.on_sensors(&p),
+                proto::resp::ALERTS => self.alerts.on_alerts(&p),
                 _ => {}
             }
         }

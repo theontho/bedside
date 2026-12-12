@@ -88,6 +88,12 @@ impl Info {
         self.get("agents").is_some()
     }
 
+    /// The daemon evaluates alert rules and answers `w` (`alerts=1`; see
+    /// [`crate::alerts`]).
+    pub fn serves_alerts(&self) -> bool {
+        self.get("alerts") == Some("1")
+    }
+
     /// The daemon answers `t` (listening sockets, [`crate::listening`];
     /// `listening=1`). An older daemon answers it `E` "UnknownRequest".
     pub fn serves_listening(&self) -> bool {
@@ -368,6 +374,7 @@ mod tests {
         assert_eq!(i.iter().count(), 7);
         assert!(!Info::parse(b"listening=0\n").serves_listening());
         assert_eq!(Info::parse(b""), Info::default());
+        assert!(Info::parse(b"alerts=1\n").serves_alerts() && !i.serves_alerts());
     }
 
     #[test]

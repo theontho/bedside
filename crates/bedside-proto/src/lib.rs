@@ -44,6 +44,7 @@
 //! than guess. docs/PROTOCOL.md, "Compatibility", has the details.
 #![warn(missing_docs)]
 
+pub mod alerts;
 pub mod auth;
 pub mod codec;
 pub mod info;
@@ -105,6 +106,10 @@ pub mod req {
     /// config file (answer `O`, text). Local socket or pipe only: a TCP
     /// client gets `E` "LocalOnly".
     pub const RELOAD: u8 = b'l';
+    /// no payload: active and recent alerts (answer `W`, text; see
+    /// [`crate::alerts`]). Daemons with `alerts=1` in their info; one with
+    /// no alert rules answers `E` "NoAlerts", an older one "UnknownRequest".
+    pub const ALERTS: u8 = b'w';
     /// no payload: the listening TCP and UDP sockets and their processes
     /// (answer `T`, text; see [`crate::listening`]). Daemons with
     /// `listening=1` in their info; older ones answer `E` "UnknownRequest".
@@ -150,6 +155,8 @@ pub mod resp {
     pub const AGENTS: u8 = b'G';
     /// text: the retention and budgets now in use
     pub const RELOADED: u8 = b'O';
+    /// text: alerts (see [`crate::alerts`])
+    pub const ALERTS: u8 = b'W';
     /// text: listening sockets (see [`crate::listening`])
     pub const LISTENING: u8 = b'T';
 }
@@ -175,6 +182,8 @@ pub mod err {
     pub const LOCAL_ONLY: &str = "LocalOnly";
     /// `l` when the daemon's config file could not be read or applied
     pub const RELOAD_FAILED: &str = "ReloadFailed";
+    /// `w` to a daemon with no alert rules (or built without alerts)
+    pub const NO_ALERTS: &str = "NoAlerts";
     /// the daemon's system failed the request: no randomness for a
     /// challenge (`a`), no socket table to read (`t`)
     pub const SYS: &str = "Sys";

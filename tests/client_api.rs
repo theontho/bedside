@@ -176,6 +176,43 @@ fn client_over_connect_stdio() {
     assert!(matches!(e, ConnError::Io(_)), "{e:?}");
 }
 
+/// Alerts: a daemon without rules refuses `w` (and does not say `alerts=1`);
+/// one with a rule that always holds answers it with the active alert, and
+/// `bedside alerts` lists it.
+#[test]
+fn client_alerts() {
+    let s = scratch("alerts");
+    let d = start_daemon(&s.0);
+    let mut c = Client::open(&sock(&s.0), None).unwrap();
+    assert!(!c.info().unwrap().serves_alerts());
+    assert!(matches!(c.alerts(), Err(ConnError::Server(ServerError::NoAlerts))));
+    drop((c, d));
+    if !cfg!(feature = "alerts") {
+        return;
+    }
+    std::fs::write(s.0.join("config.toml"), "agents = false\njobs = false\n[alerts]\ndesktop = false\n[alerts.rules]\nalways = \"cpu >= 0\"\n").unwrap();
+    let _d = start_daemon(&s.0);
+    let mut c = Client::open(&sock(&s.0), None).unwrap();
+    assert!(c.info().unwrap().serves_alerts());
+    let until = Instant::now() + Duration::from_secs(10);
+    let a = loop {
+        let a = c.alerts().unwrap();
+        if a.active().count() > 0 || Instant::now() > until {
+            break a;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert!(a.t > 0);
+    let first = a.active().next().expect("the rule fired");
+    assert_eq!((first.rule.as_str(), first.subject.as_str(), first.op.as_str()), ("always", "cpu", ">="));
+    let mut cmd = Command::new(bin());
+    cmd.arg("alerts");
+    scratch_args(&mut cmd, &s.0);
+    let out = cmd.output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.contains(": 1 active, 0 cleared\nACTIVE   always  "), "{text}");
+}
+
 /// Requests on a subscribed connection, against a real daemon: history
 /// and the newest sample interleaved, info, an error answer, the
 /// listening sockets, and no sample lost or reordered around them.
