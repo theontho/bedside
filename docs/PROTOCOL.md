@@ -360,7 +360,9 @@ included), `kinds` (agents with logs on the host), and:
 - `live` (at most 64): agent processes, each matched to the newest session
   log of its kind with the same working directory, and logs written in the
   last 15 minutes that no process claimed: `kind`, `pid` (0: no process found), `state` (`working`:
-  log written in the last 30 s or the process tree above 5 % CPU; `idle`:
+  log written in the last 30 s, the process tree above 5 % CPU, or a turn
+  of the session (or of one of its subagents) still open, for up to 30
+  minutes after its log's last write: a long generation or tool run; `idle`:
   a process otherwise; `recent`: no process), sorted working first, `model`, `start`, `last` (Unix seconds),
   `subagents`, `procs`, `cpu` (% of a core over the process tree, `null`
   until two readings), `rss` (bytes), `tok_min`, the session's tokens `in`,
