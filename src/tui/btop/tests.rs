@@ -893,7 +893,7 @@ fn help_overlay_options_presets_disk_io_net_iface_temp_scale_and_base10() {
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
     assert!(screen_has(&s, "help & options"));
-    assert!(screen_has(&s, &format!("v{}", crate::daemon::VERSION)), "the banner shows on a tall screen");
+    assert!(screen_has(&s, &format!("v{}", crate::sys::VERSION)), "the banner shows on a tall screen");
     // a phone-width column gets the compact banner, unclipped
     s.resize(40, 50);
     s.clear();
@@ -988,7 +988,7 @@ fn mobile_bare_layout_and_keyboard_free_tap_targets() {
     assert!(st.act(Act::HelpOpt(0)));
     assert_eq!(st.look.opts().graph_symbol, graph::Symbol::Block);
     let loaded = crate::config::load(Some(cfg_file.to_str().unwrap())).unwrap();
-    assert_eq!(loaded.btop_opts.graph_symbol, graph::Symbol::Block);
+    assert_eq!(crate::tui::btheme::opts_from_entries(&loaded.btop_entries).0.graph_symbol, graph::Symbol::Block);
     assert_eq!(loaded.interval, 2);
     // Tap THEME -> next built-in palette, applied live and saved by name
     assert!(st.hits.has(Act::HelpOpt(12)));

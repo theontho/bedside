@@ -1259,7 +1259,7 @@ impl Tracker {
     /// `flags`: the `g` request's (`proto::AGENTS_PERIODS`, `AGENTS_SKIP_*`).
     /// `days`: a period of the last `days` days besides the usual ones (0: none).
     #[allow(clippy::too_many_arguments)]
-    pub fn write_json_with_jobs(&mut self, out: &mut String, now: i64, since: i64, details: bool, jobs: &[crate::jobs::JobLink], flags: u8, days: u16) {
+    pub fn write_json_with_jobs(&mut self, out: &mut String, now: i64, since: i64, details: bool, jobs: &[crate::links::JobLink], flags: u8, days: u16) {
         let periods = flags & crate::proto::AGENTS_PERIODS != 0;
         let skip = flags & crate::proto::AGENTS_SKIP;
         self.refresh_procs();
@@ -1378,7 +1378,7 @@ impl Tracker {
     }
 
     /// Match live `agent-coord` jobs to live agent sessions (for `req::JOBS`).
-    pub fn match_jobs(&mut self, now: i64, jobs: &[crate::jobs::JobLink], details: bool) -> Vec<crate::jobs::AgentLink> {
+    pub fn match_jobs(&mut self, now: i64, jobs: &[crate::links::JobLink], details: bool) -> Vec<crate::links::AgentLink> {
         if jobs.is_empty() {
             return Vec::new();
         }
@@ -1388,7 +1388,7 @@ impl Tracker {
         for j in jobs {
             if let Some(si) = best_session_for_job(&live, &self.procs, j) {
                 let s = &live[si];
-                out.push(crate::jobs::AgentLink {
+                out.push(crate::links::AgentLink {
                     lease: j.lease.clone(),
                     kind: s.kind.map_or("", Kind::name).to_string(),
                     session: if details { s.session.clone() } else { String::new() },
@@ -1908,7 +1908,7 @@ impl Default for Live {
 /// 3 = lease agent name matches the session's worktree/cwd folder,
 /// 2 = lease label starts with the session's worktree name,
 /// 1 = lease repo matches the session's repo.
-fn job_match_score(s: &Live, procs: &[procs::Agent], j: &crate::jobs::JobLink) -> u8 {
+fn job_match_score(s: &Live, procs: &[procs::Agent], j: &crate::links::JobLink) -> u8 {
     if j.pid > 0 && s.pid > 0 && procs.iter().any(|p| p.pid == s.pid && p.pids.contains(&j.pid)) {
         return 4;
     }
@@ -1933,7 +1933,7 @@ fn job_match_score(s: &Live, procs: &[procs::Agent], j: &crate::jobs::JobLink) -
     0
 }
 
-fn best_session_for_job(live: &[Live], procs: &[procs::Agent], j: &crate::jobs::JobLink) -> Option<usize> {
+fn best_session_for_job(live: &[Live], procs: &[procs::Agent], j: &crate::links::JobLink) -> Option<usize> {
     let mut best: Option<(usize, u8, bool, i64)> = None;
     for (i, s) in live.iter().enumerate() {
         let sc = job_match_score(s, procs, j);
@@ -1948,7 +1948,7 @@ fn best_session_for_job(live: &[Live], procs: &[procs::Agent], j: &crate::jobs::
     best.map(|(i, ..)| i)
 }
 
-fn attach_jobs(live: &mut [Live], procs: &[procs::Agent], jobs: &[crate::jobs::JobLink]) {
+fn attach_jobs(live: &mut [Live], procs: &[procs::Agent], jobs: &[crate::links::JobLink]) {
     for j in jobs {
         if let Some(si) = best_session_for_job(live, procs, j) {
             let s = &mut live[si];

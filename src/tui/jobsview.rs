@@ -452,7 +452,7 @@ impl View {
                 return;
             }
             Some(false) => {
-                s.text(0, y + 1, if self.fleet { "no host of the fleet tracks agent-coord jobs" } else { crate::jobs::MSG_OFF }, Style::DIM, w);
+                s.text(0, y + 1, if self.fleet { "no host of the fleet tracks agent-coord jobs" } else { crate::features::jobs_off_msg() }, Style::DIM, w);
                 return;
             }
             Some(true) => {}
@@ -487,7 +487,7 @@ impl View {
         super::section_rule(s, y, &sf!(32, " running {} ", self.feed.live.len()));
         y += 1;
         if self.feed.live.is_empty() {
-            s.text(0, y, if self.feed.no_agent_coord { crate::jobs::MSG_NO_AGENT_COORD } else { "no agent-coord jobs running" }, Style::DIM, w);
+            s.text(0, y, if self.feed.no_agent_coord { crate::features::jobs_no_agent_coord_msg() } else { "no agent-coord jobs running" }, Style::DIM, w);
             y += 1;
         }
         let name_w = (w / 4).min(28);

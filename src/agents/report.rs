@@ -8,29 +8,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io;
 
-/// 1234 -> "1.2k", 5_600_000 -> "5.6M".
-pub fn count(v: f64) -> String {
-    let a = v.abs();
-    let (d, s) = if a >= 1e9 {
-        (1e9, "G")
-    } else if a >= 1e6 {
-        (1e6, "M")
-    } else if a >= 1e3 {
-        (1e3, "k")
-    } else {
-        return format!("{:.0}", v);
-    };
-    let x = v / d;
-    if x.abs() >= 100.0 { format!("{:.0}{s}", x) } else { format!("{:.1}{s}", x) }
-}
-
-pub fn money(c: Option<f64>) -> String {
-    match c {
-        Some(c) if c >= 100.0 => format!("${:.0}", c),
-        Some(c) => format!("${:.2}", c),
-        None => "-".into(),
-    }
-}
+// shared with the TUI and reports; re-exported so existing paths still work
+pub use crate::textfmt::{count, money};
 
 /// "3m", "2h05m", "4d02h".
 pub fn age(s: i64) -> sys::Dur {
@@ -135,7 +114,7 @@ pub fn run(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&st
                 sys::ucut(short_model(r.str_of("model")), 16),
                 if start > 0 { age(now - start).to_string() } else { "-".into() },
                 r.num_of("cpu").map_or("-".into(), |c| format!("{:.0}", c)),
-                r.num_of("rss").map_or("-".into(), |m| crate::tui::human(m, "").to_string()),
+                r.num_of("rss").map_or("-".into(), |m| crate::textfmt::human(m, "").to_string()),
                 count(r.num_of("tok_min").unwrap_or(0.0)),
                 count(r.num_of("tok").unwrap_or(0.0)),
                 money(r.num_of("cost")),

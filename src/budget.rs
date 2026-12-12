@@ -160,9 +160,9 @@ fn month_span(name: &str) -> Option<(i64, i64)> {
     if !(1..=12).contains(&m) {
         return None;
     }
-    let start = crate::agents::parse::days_from_civil(y, m, 1) * 86400;
+    let start = crate::timeutil::days_from_civil(y, m, 1) * 86400;
     let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
-    Some((start, crate::agents::parse::days_from_civil(ny, nm, 1) * 86400))
+    Some((start, crate::timeutil::days_from_civil(ny, nm, 1) * 86400))
 }
 
 fn jobs_cat(root: &Path, retention: i64, now: i64) -> Cat {
