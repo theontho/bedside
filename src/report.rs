@@ -33,6 +33,12 @@ pub struct Source<'a> {
     pub names: Vec<String>,
     pub interval: u32,
     pub label: String,
+    /// where the files are read without a daemon: the data directory and
+    /// its tiers, or a host's copy in the collector's store
+    root: std::path::PathBuf,
+    tiers: store::Tiers,
+    /// reading a host's collector copy (no agents or jobs there)
+    copy: bool,
 }
 
 /// The address, token and encryption setting for `--host` (a `[hosts]`
@@ -76,6 +82,9 @@ impl<'a> Source<'a> {
                     names,
                     interval: 1,
                     label: String::new(),
+                    root: cfg.data_dir.clone(),
+                    tiers: cfg.tiers,
+                    copy: false,
                 };
                 s.interval = remote_interval(s.num("interval"));
                 s.label = s.get("host").unwrap_or(addr).to_string();
@@ -86,7 +95,12 @@ impl<'a> Source<'a> {
                     elog!("{addr}: auth failed: {}", proto::why(m));
                     return Err(io::Error::new(io::ErrorKind::InvalidInput, "AuthFailed"));
                 }
-                if host.is_some() {
+                if let Some(h) = host {
+                    #[cfg(feature = "collector")]
+                    if let Some(s) = Self::open_copy(cfg, h, &e) {
+                        return Ok(s);
+                    }
+                    let _ = h;
                     elog!("cannot connect to {addr}");
                     return Err(e.into());
                 }
@@ -110,9 +124,43 @@ impl<'a> Source<'a> {
                     names,
                     interval: cfg.interval,
                     label: format!("{} (files, no daemon)", sys::hostname()),
+                    root: cfg.data_dir.clone(),
+                    tiers: cfg.tiers,
+                    copy: false,
                 })
             }
         }
+    }
+
+    /// Host `h` did not answer: its copy in the collector's store, when
+    /// this machine runs a collector that has one (said on stderr, and in
+    /// the label every report prints).
+    #[cfg(feature = "collector")]
+    fn open_copy(cfg: &'a Config, h: &str, e: &proto::ConnError) -> Option<Source<'a>> {
+        if !cfg.collector.on() {
+            return None;
+        }
+        let c = crate::collector::copy::open(&cfg.collector_dir(), h)?;
+        let now = sys::now();
+        let label = format!("{h} ({})", c.label(now));
+        elog!("{h} does not answer ({}); reading the collector's copy (history until {})", proto::conn_why(e), sys::fmt_local(c.until()));
+        let mut info = c.info.clone();
+        if !info.is_empty() && !info.ends_with('\n') {
+            info.push('\n');
+        }
+        Some(Source {
+            cfg,
+            conn: None,
+            #[cfg(feature = "storage")]
+            wal: None,
+            names: c.names(),
+            interval: c.interval(),
+            label,
+            tiers: c.tiers(now),
+            root: c.dir,
+            info,
+            copy: true,
+        })
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
@@ -141,7 +189,7 @@ impl<'a> Source<'a> {
             return Ok(f);
         }
         self.files_readable()?;
-        let tier = store::pick_tier(&self.cfg.tiers, start, step, sys::now());
+        let tier = store::pick_tier(&self.tiers, start, step, sys::now());
         self.query_local_tier(names, start, end, step, &tier)
     }
 
@@ -149,7 +197,7 @@ impl<'a> Source<'a> {
         // the daemon's limits: a huge --since must not allocate gigabytes
         proto::check_query(start, end, step, names).map_err(io::Error::other)?;
         let mut res = QueryResult::new(names, start, end, step, tier.name);
-        store::query_files(&self.cfg.data_dir, tier, &mut res);
+        store::query_files(&self.root, tier, &mut res);
         // the open hour, from the WAL cached when Source was opened
         #[cfg(feature = "storage")]
         if let Some((db, reg)) = &self.wal {
@@ -159,6 +207,7 @@ impl<'a> Source<'a> {
     }
 
     pub fn jobs_json(&mut self, since: i64) -> io::Result<String> {
+        self.not_copy("jobs")?;
         if let Some(cn) = &mut self.conn {
             let mut b = Vec::new();
             proto::encode_jobs(&mut b, since);
@@ -173,6 +222,7 @@ impl<'a> Source<'a> {
     /// The `g` answer (JSON); without a daemon, the per-day table from the
     /// state file.
     pub fn agents_json(&mut self, since: i64, flags: u8) -> io::Result<String> {
+        self.not_copy("agents")?;
         let supported = self.get("agents").is_some();
         if let Some(cn) = &mut self.conn {
             if !supported {
@@ -195,6 +245,26 @@ impl<'a> Source<'a> {
         }
         elog!("no daemon at {}, and {}", self.cfg.socket, NO_FILES);
         Err(io::Error::new(io::ErrorKind::InvalidInput, "NoDaemon"))
+    }
+
+    /// The finest step worth asking for from `start` on: the sampling
+    /// interval, or for a collector copy the interval of the tier that
+    /// holds `start` (1 or 15 minutes), so that a bucket is never finer
+    /// than the data and coverage and energy count whole buckets.
+    pub fn step_floor(&self, start: i64) -> u32 {
+        if !self.copy {
+            return self.interval;
+        }
+        store::pick_tier(&self.tiers, start, 60, sys::now()).interval.max(self.interval)
+    }
+
+    /// A collector copy holds the metrics only.
+    pub(crate) fn not_copy(&self, what: &str) -> io::Result<()> {
+        if !self.copy {
+            return Ok(());
+        }
+        elog!("{}: the collector keeps no {what}, only the metrics", self.label);
+        Err(io::Error::new(io::ErrorKind::NotFound, "NoCopy"))
     }
 
     fn is_remote(&self) -> bool {
@@ -421,14 +491,14 @@ fn query_local_sliced(
 ) -> io::Result<String> {
     // before the early return below: an empty report is not an answer
     src.files_readable()?;
-    let tier = store::pick_tier(&src.cfg.tiers, start, step, sys::now());
+    let tier = store::pick_tier(&src.tiers, start, step, sys::now());
     let tier_name = tier.name.to_string();
     if names.is_empty() || end <= start {
         return Ok(tier_name);
     }
     let step64 = step.max(1) as i64;
     let nb = (end - start + step64 - 1).div_euclid(step64) as usize;
-    let mut session = store::FileQuerySession::new(&src.cfg.data_dir, tier, names);
+    let mut session = store::FileQuerySession::new(&src.root, tier, names);
     let mut res = QueryResult::new(names, start, start, step, tier.name);
     for (i0, cnt) in slices(start, nb, step64, max_slice_nb, tier.chunk_secs as i64) {
         let s0 = start + i0 as i64 * step64;
@@ -787,7 +857,7 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
 
 /// Statistics of every series from `start_raw` to `now`.
 fn compute_summary(src: &mut Source, thresholds: &[Threshold], start_raw: i64, now: i64) -> io::Result<Summary> {
-    let step = pick_step(src.interval, now - start_raw, MAX_BUCKETS);
+    let step = pick_step(src.step_floor(start_raw), now - start_raw, MAX_BUCKETS);
     let start = start_raw - start_raw.rem_euclid(step as i64);
     let wanted_names: Vec<String> = src.names.iter().filter(|n| wanted(n)).cloned().collect();
     let energy_inputs = energy::inputs(&src.names);
@@ -1469,7 +1539,7 @@ pub fn export_csv(
     if end <= start_raw {
         return Err(bad_args("--until must be later than --since".into()));
     }
-    let plan = export_plan(&src.names, src.interval, start_raw, end, step_arg, metrics, with_wall)?;
+    let plan = export_plan(&src.names, src.step_floor(start_raw), start_raw, end, step_arg, metrics, with_wall)?;
     let params = src.params();
     let mut so = io::stdout().lock();
     let r = export_rows(&mut src, &plan, params, &mut |b| so.write_all(b)).and_then(|_| so.flush());

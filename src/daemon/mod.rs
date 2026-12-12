@@ -664,6 +664,7 @@ pub fn main(cfg: &Config) -> io::Result<()> {
             elog!("TCP API encryption: {}", d.encrypt.name());
         }
     }
+    crate::features::collector_start(cfg);
     d.run()?;
     elog!("stopping after {} samples (avg {} us/sample)", d.ticks, d.sample_ns_total.checked_div(d.ticks).unwrap_or(0) / 1000);
     Ok(())

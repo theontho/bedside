@@ -738,6 +738,7 @@ impl<'c> State<'c> {
             self.set_status(format_args!("fleet view: {}", crate::features::NO_NET));
             return;
         }
+        let copies = (cfg!(feature = "collector") && self.cfg.collector.on()).then(|| self.cfg.collector_dir());
         let f = self.fleet.get_or_insert_with(|| {
             let mut f = Box::new(fleet::Fleet::new(&self.hosts));
             if self.discover {
@@ -745,6 +746,7 @@ impl<'c> State<'c> {
             }
             f
         });
+        f.copies = copies;
         f.open();
         self.show_fleet = true;
     }

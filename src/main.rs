@@ -4,7 +4,7 @@
 //! `agents`, `jobs`, `tui`, `net`, `storage` and `alerts`. A build without some of
 //! them keeps shared code it no longer calls, which is not worth a warning.
 #![cfg_attr(
-    not(all(feature = "agents", feature = "jobs", feature = "tui", feature = "net", feature = "storage", feature = "alerts")),
+    not(all(feature = "agents", feature = "jobs", feature = "tui", feature = "net", feature = "storage", feature = "alerts", feature = "collector")),
     allow(dead_code, unused_imports)
 )]
 // fuzz/ builds this source as a library for its targets (`--cfg fuzzing`),
@@ -19,6 +19,8 @@ mod auth;
 mod budget;
 mod codec;
 mod collect;
+#[cfg(feature = "collector")]
+mod collector;
 mod config;
 mod daemon;
 #[cfg(feature = "storage")]

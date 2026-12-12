@@ -400,6 +400,81 @@ pub fn rollup_into(scratch: &mut Scratch, root: &Path, tier: &Tier, raw_start: i
     sys::write_atomic(&dir, &chunk_name(cstart), &w.finish())
 }
 
+/// One series of buckets pulled from another host's daemon (the
+/// collector, src/collector) at a rollup tier's interval: bucket `i` is
+/// slot `first + i` of the chunk.
+pub struct Pulled<'a> {
+    pub name: &'a str,
+    pub scale: u32,
+    pub first: usize,
+    pub b: &'a [bedside_proto::Bucket],
+}
+
+/// Copy the buckets with data of `p` into the columns (rescaled to
+/// `to_scale`); a bucket without data keeps what the chunk had.
+fn fill_pulled(cols: &mut Cols, p: &Pulled, to_scale: u32) {
+    let from = p.scale.max(1);
+    for (i, b) in p.b.iter().enumerate() {
+        let slot = p.first + i;
+        if b.n <= 0 || slot >= cols.slots {
+            continue;
+        }
+        cols.col(COL_N)[slot] = b.n as i64;
+        cols.col(COL_MIN)[slot] = rescale(b.min as i64, from, to_scale);
+        cols.col(COL_AVG)[slot] = rescale(b.avg as i64, from, to_scale);
+        cols.col(COL_MAX)[slot] = rescale(b.max as i64, from, to_scale);
+    }
+}
+
+/// Merge pulled buckets into the rollup chunk of `tier` at `cstart` under
+/// `root` and rewrite it atomically, as `rollup_into` does for a raw
+/// window: series already in the chunk keep their order and scale, new
+/// ones are appended, and a bucket the pull has no data for keeps the
+/// chunk's (a host that lost its history does not erase the copy).
+pub fn merge_pulled(scratch: &mut Scratch, root: &Path, tier: &Tier, cstart: i64, pulled: &[Pulled]) -> io::Result<()> {
+    let dir = tier_dir(root, tier.name);
+    sys::mkdirp(&dir)?;
+    let slots = tier.slots() as usize;
+    let has_data = |p: &Pulled| p.b.iter().any(|b| b.n > 0);
+    let old_data = old_rollup(&dir, tier, cstart);
+    if old_data.is_none() && !pulled.iter().any(has_data) {
+        return Ok(());
+    }
+    let mut w = ChunkWriter::new(Kind::Rollup, cstart, tier.interval, slots as u32);
+    let mut cols = Cols::new(slots);
+    let mut u = Vec::new();
+    let mut used = vec![false; pulled.len()];
+    if let Some(d) = &old_data {
+        let mut o = entries_of(d);
+        while let Ok(Some(e)) = o.next_entry() {
+            if decode_entry(&e, &mut cols.buf, slots, &mut u).is_err() {
+                continue;
+            }
+            match (0..pulled.len()).find(|&i| !used[i] && pulled[i].name == e.name) {
+                Some(i) if has_data(&pulled[i]) => {
+                    used[i] = true;
+                    fill_pulled(&mut cols, &pulled[i], e.scale.max(1));
+                    w.add_series(scratch, &e.name, e.scale, &cols.refs())?;
+                }
+                Some(i) => {
+                    used[i] = true;
+                    w.add_encoded(&e.name, e.scale, e.body);
+                }
+                None => w.add_encoded(&e.name, e.scale, e.body),
+            }
+        }
+    }
+    for (i, p) in pulled.iter().enumerate() {
+        if used[i] || !has_data(p) {
+            continue;
+        }
+        cols.buf.fill(MISSING);
+        fill_pulled(&mut cols, p, p.scale.max(1));
+        w.add_series(scratch, p.name, p.scale.max(1), &cols.refs())?;
+    }
+    sys::write_atomic(&dir, &chunk_name(cstart), &w.finish())
+}
+
 /// Overwrite the buckets covered by the raw window with n/min/avg/max of the
 /// raw values (avg rounded half up: floor((2*sum + n) / 2n)).
 #[allow(clippy::too_many_arguments)]

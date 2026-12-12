@@ -141,6 +141,10 @@ pub struct FHost {
     /// the agents answer of `ag_at_ns`
     ag_periods: Vec<table::AgPeriod>,
     ag_at_ns: u64,
+    /// the collector's copy of its history, while it does not answer
+    /// (`[collector]` on this machine); read again every minute
+    copy: Option<Box<CopyView>>,
+    copy_at_ns: u64,
     /// found on the local network ([discovery] browse), not in `[hosts]`
     found: bool,
     /// found, wants a token and there is none for it: never connected
@@ -201,7 +205,26 @@ impl FHost {
             found: false,
             no_token: false,
             hint: Default::default(),
+            copy: None,
+            copy_at_ns: 0,
         }
+    }
+}
+
+/// What the cards show of a host from the collector's copy.
+pub(crate) struct CopyView {
+    /// when the collector last pulled it, and how far its history goes
+    pulled: i64,
+    until: i64,
+    /// the period start its energy was read for (0: none)
+    period: i64,
+}
+
+impl FHost {
+    /// The card shows the collector's copy: the host does not answer (its
+    /// last live values, if any, are stale) and there is a copy.
+    pub(crate) fn copy_shown(&self) -> bool {
+        self.copy.is_some() && matches!(self.state, HostState::Down | HostState::AuthFailed)
     }
 
     fn label(&self, privacy: u8) -> std::borrow::Cow<'_, str> {
@@ -467,6 +490,9 @@ pub struct Fleet {
     pub sort_rev: bool,
     /// table rows scrolled past
     pub tscroll: super::ListScroll,
+    /// the collector's directory, when this machine runs one: hosts that
+    /// do not answer show its copy of their history
+    pub copies: Option<std::path::PathBuf>,
     /// the period view (`e`): shown, its period (an index into
     /// `jobsview::periods(agent_days)`), order and scroll
     pub period_on: bool,
@@ -504,6 +530,7 @@ impl Fleet {
             psort: None,
             psort_rev: false,
             pscroll: Default::default(),
+            copies: None,
             next_idx,
             browse: None,
             added: Vec::new(),
@@ -651,6 +678,27 @@ impl Fleet {
     /// connected there either).
     pub fn take_added(&mut self) -> Vec<Added> {
         std::mem::take(&mut self.added)
+    }
+
+    /// Read the collector's copies of the hosts that do not answer (at
+    /// most once a minute each, or at once for another period): their
+    /// recent history for the cards, and with `period` the energy since
+    /// that start for the period view.
+    pub(crate) fn refresh_copies(&mut self, period: Option<i64>) {
+        #[cfg(feature = "collector")]
+        if let Some(root) = &self.copies {
+            let now_ns = sys::mono_ns();
+            for h in self.hosts.iter_mut().filter(|h| !h.dup && matches!(h.state, HostState::Down | HostState::AuthFailed)) {
+                let new_period = period.is_some_and(|p| h.copy.as_ref().is_some_and(|c| c.period != p));
+                if h.copy_at_ns != 0 && now_ns.saturating_sub(h.copy_at_ns) < 60_000_000_000 && !new_period {
+                    continue;
+                }
+                h.copy_at_ns = now_ns.max(1);
+                load_copy(root, h, period);
+            }
+        }
+        #[cfg(not(feature = "collector"))]
+        let _ = period;
     }
 
     /// Start connecting to every host (non-blocking).
@@ -1211,25 +1259,72 @@ fn prefill(h: &mut FHost) {
 }
 
 fn on_result(h: &mut FHost, r: &proto::RFrame) {
-    let gpu_u: Vec<String> = gpus_of(&h.info).map(|g| format!("{}.u", g.prefix)).collect();
-    h.h_cpu.clear();
-    h.h_ram.clear();
-    h.h_watts.clear();
-    h.h_gpu.iter_mut().for_each(Hist::clear);
-    for i in 0..r.nb as usize {
-        let lk = r.at(i);
-        h.h_cpu.push(lk("cpu"));
-        for (gi, hg) in h.h_gpu.iter_mut().enumerate() {
-            hg.push(gpu_u.get(gi).and_then(|n| lk(n)));
-        }
-        h.h_ram.push(ram_pct(&lk));
-        h.h_watts.push(power_of(&h.info, &lk).total);
-    }
+    fill_hists(&mut h.h_cpu, &mut h.h_gpu, &mut h.h_ram, &mut h.h_watts, &h.info, r);
     // the newest live value, so the rings end where the meters are
     if h.have {
         push_hist(h);
     }
     h.filled = true;
+}
+
+/// Replace the history rings with a history answer's buckets.
+fn fill_hists(h_cpu: &mut Hist, h_gpu: &mut [Hist; MAX_GPU_ROWS], h_ram: &mut Hist, h_watts: &mut Hist, info: &Info, r: &proto::RFrame) {
+    let gpu_u: Vec<String> = gpus_of(info).map(|g| format!("{}.u", g.prefix)).collect();
+    h_cpu.clear();
+    h_ram.clear();
+    h_watts.clear();
+    h_gpu.iter_mut().for_each(Hist::clear);
+    for i in 0..r.nb as usize {
+        let lk = r.at(i);
+        h_cpu.push(lk("cpu"));
+        for (gi, hg) in h_gpu.iter_mut().enumerate() {
+            hg.push(gpu_u.get(gi).and_then(|n| lk(n)));
+        }
+        h_ram.push(ram_pct(&lk));
+        h_watts.push(power_of(info, &lk).total);
+    }
+}
+
+/// Minutes of history a card shows from the collector's copy.
+const COPY_MINUTES: i64 = 300;
+
+/// Read host `h`'s copy under the collector directory `root`: the last
+/// hours of history into its rings, and with `period` the energy since
+/// then. No copy: none shown.
+#[cfg(feature = "collector")]
+fn load_copy(root: &std::path::Path, h: &mut FHost, period: Option<i64>) {
+    let Some(c) = crate::collector::copy::open(root, &h.name) else {
+        h.copy = None;
+        return;
+    };
+    let now = sys::now();
+    let mut info = Info::default();
+    info.set(c.info.as_bytes());
+    let mut names: Vec<String> = PREFILL_NAMES.iter().map(|s| s.to_string()).collect();
+    for g in gpus_of(&info) {
+        names.push(format!("{}.u", g.prefix));
+        names.push(format!("{}.pw", g.prefix));
+    }
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    // the copy's last hours, whenever they were
+    let end = c.until().max(60).min(now + 60);
+    let end = end - end.rem_euclid(60);
+    let res = c.query(&refs, end - COPY_MINUTES * 60, end, 60, now);
+    fill_hists(&mut h.h_cpu, &mut h.h_gpu, &mut h.h_ram, &mut h.h_watts, &info, &proto::RFrame::from_result(&res));
+    if let Some(start) = period {
+        let inputs = crate::energy::inputs(&c.names());
+        if !inputs.is_empty() {
+            let refs: Vec<&str> = inputs.iter().map(String::as_str).collect();
+            let stop = now.max(start + 1);
+            let res = c.query(&refs, start, stop, table::energy_step(stop - start), now);
+            h.energy = Some(table::energy_of(&info, c.interval(), &proto::RFrame::from_result(&res), start));
+        }
+    }
+    // the period view's price and currency come with the info
+    if h.info.get("host").is_none() {
+        h.info = info;
+    }
+    h.copy = Some(Box::new(CopyView { pulled: c.pulled_at(), until: c.until(), period: period.unwrap_or(0) }));
 }
 
 /// Append the current values to the host's history rings.
@@ -1338,6 +1433,9 @@ pub fn grid_for(w: usize, h: usize, n: usize, scroll: usize) -> Grid {
 /// The whole fleet view: boxes in a grid, then the footer (or `status`).
 /// Clickable things (cards, the footer's keys and "more" counts) go to `hits`.
 pub(crate) fn draw(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str, mut hits: Option<&mut Hits>) {
+    if !f.period_on {
+        f.refresh_copies(None);
+    }
     if f.period_on {
         f.table_on = false;
         table::draw_period(f, cx, s, status, hits);
@@ -1470,7 +1568,9 @@ fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize) {
         x += tag(cx, s, r, x, 0, col, &[(&sf!(16, "!{}", h.alerts_active), cx.warn_st())], false);
     }
     let (sl, warn) = state_label(h);
-    let pw = if h.have { power_of(&h.info, &|n| h.dir.get(n)).total } else { None };
+    // the last live values of a host shown from its copy are stale
+    let live = h.have && !h.copy_shown();
+    let pw = if live { power_of(&h.info, &|n| h.dir.get(n)).total } else { None };
     let mut end = r.w - 1;
     if let Some(w) = pw {
         let txt = sf!(24, "↯{}", watts_str(w));
@@ -1479,9 +1579,7 @@ fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize) {
         }
     }
     // battery, as the host view shows it: BAT▼ 82% with a short meter
-    if h.have
-        && let Some(bp) = h.dir.get("batt")
-    {
+    if live && let Some(bp) = h.dir.get("batt") {
         let charging = h.dir.get("ac").unwrap_or(0.0) > 0.0;
         let sym = btop::batt_sym(bp, charging);
         let bt = sf!(24, "BAT{sym} {bp:.0}%");
@@ -1531,12 +1629,31 @@ fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize) {
         }
         return;
     }
+    if let Some(c) = h.copy.as_deref().filter(|_| h.copy_shown()) {
+        return copy_body(s, in_, h, c);
+    }
     if !h.have {
         let msg = if sl.is_empty() { "waiting…" } else { &sl };
         in_.text_mid(s, msg, if warn { cx.warn_st() } else { cx.gtext() });
         return;
     }
     body(s, in_, h);
+}
+
+/// A host that does not answer, from the collector's copy: when it was
+/// pulled, then the CPU history of the copy's last hours.
+fn copy_body(s: &mut Screen, in_: Reg, h: &FHost, c: &CopyView) {
+    let cx = in_.cx;
+    let now = sys::now();
+    let ago = |t: i64| if t > 0 { sys::ago(now - t) } else { "-".into() };
+    let line = sf!(96, "collector copy · pulled {} ago · data to {} ago", ago(c.pulled), ago(c.until));
+    in_.text(s, 0, 0, &line, cx.gtext());
+    let gh = in_.r.h.saturating_sub(1);
+    if gh >= 1 {
+        let o = graph::Opts { grad: cx.th.cpu, ..graph::Opts::default() };
+        in_.graph_at(s, 0, 1, in_.r.w, gh, &h.h_cpu, o);
+        in_.text(s, 0, 1, "cpu", cx.gtext());
+    }
 }
 
 fn body(s: &mut Screen, in_: Reg, h: &FHost) {
@@ -1797,6 +1914,62 @@ mod tests {
             draw(&mut f, &Ctx::DEFAULT, &mut s, "", None);
             assert_eq!(s.clipped, 0, "fleet clipped at {w}x{h}");
         }
+    }
+
+    /// A host that does not answer shows the collector's copy: its CPU
+    /// history and when it was pulled in the card, `(copy)` and its energy
+    /// in the period view; a host without a copy stays "unreachable".
+    #[cfg(feature = "collector")]
+    #[test]
+    fn fleet_shows_the_collectors_copy_of_a_host_that_does_not_answer() {
+        let td = crate::store::TmpDir::new("fleet-copy");
+        let now = sys::now();
+        let start = now - now.rem_euclid(60) - 6 * 3600;
+        let dir = td.0.join("nas");
+        let b: Vec<proto::Bucket> = (0..6 * 60 + 1).map(|i| proto::Bucket { n: 60, min: 400 + i, avg: 500 + i, max: 600 + i }).collect();
+        let w: Vec<proto::Bucket> = (0..6 * 60 + 1).map(|_| proto::Bucket { n: 60, min: 1200, avg: 1200, max: 1200 }).collect();
+        let mut scratch = crate::codec::Scratch::new();
+        let t = crate::collector::copy::M1;
+        let mut from = start;
+        while from < start + 6 * 3600 + 60 {
+            let cstart = t.chunk_start(from);
+            let to = (cstart + 86400).min(start + 6 * 3600 + 60);
+            let (i0, i1) = (((from - start) / 60) as usize, ((to - start) / 60) as usize);
+            let first = ((from - cstart) / 60) as usize;
+            let p = [
+                crate::store::Pulled { name: "cpu", scale: 10, first, b: &b[i0..i1] },
+                crate::store::Pulled { name: "p.wall", scale: 10, first, b: &w[i0..i1] },
+            ];
+            crate::store::merge_pulled(&mut scratch, &dir, &t, cstart, &p).unwrap();
+            from = to;
+        }
+        std::fs::write(dir.join("info"), "host=nas\ninterval=1\nprice_per_kwh=0.5\n").unwrap();
+        std::fs::write(dir.join("state"), format!("next.1m={}\nok={}\n", start + 6 * 3600, now - 120)).unwrap();
+        let mut f = Fleet::new(&hosts(&[("nas", "127.0.0.1:1"), ("away", "127.0.0.1:2")]));
+        f.copies = Some(td.0.clone());
+        // nas was live, then went down: its stale values give way to the copy
+        fake_host(&mut f, 0, b'n');
+        f.hosts[0].state = HostState::Down;
+        f.hosts[0].reconnect_at_ns = sys::mono_ns() + 4_000_000_000;
+        fake_host(&mut f, 1, b'x');
+        let mut s = Screen::default();
+        s.resize(100, 20);
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None);
+        let text: Vec<String> = (0..20).map(|y| screen_line(&s, y)).collect();
+        let all = text.join("\n");
+        assert!(all.contains("collector copy · pulled 2m ago"), "{all}");
+        assert!(f.hosts[0].copy_shown());
+        assert!(all.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c)), "the copy's CPU graph: {all}");
+        assert!(!f.hosts[1].copy_shown());
+        // the period view: today's energy from the copy, 120 W for the
+        // part of today it holds (the minute now in it, at least)
+        f.period_on = true;
+        s.clear();
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None);
+        let all: String = (0..20).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        assert!(all.contains("nas (copy)"), "{all}");
+        let e = f.hosts[0].energy.expect("energy from the copy");
+        assert!(e.covered_s > 0.0 && (e.wh * 3600.0 / e.covered_s - 120.0).abs() < 0.01, "{e:?}");
     }
 
     #[test]

@@ -12,13 +12,14 @@ use std::io;
 use std::path::Path;
 
 /// Every optional feature, and whether this build has it.
-pub const ALL: [(&str, bool); 6] = [
+pub const ALL: [(&str, bool); 7] = [
     ("agents", cfg!(feature = "agents")),
     ("jobs", cfg!(feature = "jobs")),
     ("tui", cfg!(feature = "tui")),
     ("net", cfg!(feature = "net")),
     ("storage", cfg!(feature = "storage")),
     ("alerts", cfg!(feature = "alerts")),
+    ("collector", cfg!(feature = "collector")),
 ];
 
 /// The features this build leaves out, comma-separated ("" for none).
@@ -51,6 +52,10 @@ pub fn fit_config(cfg: &mut Config) {
     if !cfg!(feature = "alerts") && cfg.alerts.on() {
         cfg.warnings.push(format!("[alerts.rules]: built without the alerts feature; {} rule(s) not evaluated", cfg.alerts.rules.len()));
         cfg.alerts.rules.clear();
+    }
+    if !cfg!(feature = "collector") && cfg.collector.on() {
+        cfg.warnings.push("[collector]: built without the collector feature; no history is pulled".into());
+        cfg.collector.enabled = Some(false);
     }
     // "required" stays: the daemon refuses to start rather than serve in
     // the clear (daemon::api::encrypt_setup), and a host's connections fail
@@ -385,6 +390,16 @@ mod off {
             match *self {}
         }
     }
+}
+
+// ---------------------------------------------------------------- collector
+
+/// Start the daemon's collector when `[collector]` turns it on.
+pub fn collector_start(cfg: &Config) {
+    #[cfg(feature = "collector")]
+    crate::collector::start(cfg);
+    #[cfg(not(feature = "collector"))]
+    let _ = cfg;
 }
 
 #[cfg(test)]

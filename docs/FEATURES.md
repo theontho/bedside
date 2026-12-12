@@ -23,6 +23,7 @@ collector with its on-disk history, the TCP API and alert rules
 | `encrypt` | **Not in the default set.** Encrypted TCP connections, keyed by the client tokens (`[api] encrypt`, a host's `encrypt`; README, "Encryption"; docs/PROTOCOL.md, "Encryption"). Turns on `net` and bedside-client's `encrypt` feature, which pulls in the `snow` crate with X25519 (`curve25519-dalek`), ChaCha20-Poly1305 and the OS random source (`getrandom`); its SHA-256 is the `sha2` already there. Adds 66 KB to the release binary on macOS (aarch64), 135 KB on Linux (x86_64) |
 | `alerts` | Alert rules evaluated by the daemon (`src/alerts`, `[alerts.rules]`), desktop and command notifications, the history file, the `w` request, `bedside alerts`, and the TUI's alert marks and `!` list (README, "Alerts"). Off at run time unless rules are configured |
 | `storage` | The on-disk store: chunk files, the WAL, rollups, `[budget]`, the query cache, and reading the files when no daemon runs (`summary`, `export`, `show`, `fsck`) |
+| `collector` | The history collector (`src/collector`, `[collector]`, docs/COLLECTOR.md): a daemon pulls other hosts' history into its store, and `summary`/`export --host` and the fleet view read that copy when a host does not answer. Needs `storage` (turns it on); TCP hosts need `net` too, ssh hosts do not. Off at run time unless configured |
 
 Without any feature, bedside is the collector and daemon with its local API
 (Unix socket, or a named pipe on Windows), plus `status`, `show`, `tail`,
@@ -128,7 +129,7 @@ What it shows:
   reads offers them.
 - A config that turns on a feature that is not built in (`agents = true`,
   `jobs = true`, `[api] listen`, TCP `[hosts]` entries, `[discovery]`
-  `advertise` or `browse`, `[alerts.rules]`) is not an error: the
+  `advertise` or `browse`, `[alerts.rules]`, `[collector]`) is not an error: the
   feature stays off and bedside prints a warning. Other settings of a missing
   feature (`[agents]`, `[agent_prices]`, `[retention]`, `[budget]`) are
   ignored.
