@@ -630,6 +630,7 @@ mod tests {
     /// A TCP client that sends `i` before authenticating gets
     /// `E AuthRequired` and the connection closes (no hang). `a` on the
     /// Unix socket or with auth off says no token is needed.
+    #[cfg(feature = "net")]
     #[test]
     fn auth_unauthenticated_requests_and_modes() {
         let (_root, cfg) = auth_daemon("dauthold", "required");
@@ -679,8 +680,27 @@ mod tests {
         assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::FAILED.as_bytes()));
     }
 
+    /// Without the `net` feature there is no TCP API: whatever [api] says,
+    /// nothing is authenticated and no tokens file is read (one that others
+    /// can read does not stop the daemon).
     #[test]
-    #[cfg(unix)]
+    #[cfg(all(unix, not(feature = "net")))]
+    fn auth_setup_without_net_is_off_and_reads_no_tokens() {
+        let (root, mut cfg) = test_cfg("dauthnonet");
+        cfg.tokens = root.0.join("tokens");
+        auth::write_tokens(&cfg.tokens, &[auth::Token { name: "a".into(), secret: [1; 32], extra: String::new() }]).unwrap();
+        std::fs::set_permissions(&cfg.tokens, std::fs::Permissions::from_mode(0o644)).unwrap();
+        for (listen, mode) in [(vec![], ""), (vec!["0.0.0.0:47123".to_string()], ""), (vec!["127.0.0.1:0".to_string()], "required")] {
+            cfg.listen = listen;
+            cfg.auth = mode.into();
+            let (m, t) = auth_setup(&cfg).unwrap();
+            assert_eq!((m, t.is_none()), (Mode::Off, true));
+        }
+        assert!(Daemon::new(&cfg).is_ok());
+    }
+
+    #[test]
+    #[cfg(all(unix, feature = "net"))]
     fn auth_setup_defaults_and_refusals() {
         let (root, mut cfg) = test_cfg("dauthset");
         cfg.tokens = root.0.join("tokens");
@@ -814,6 +834,7 @@ mod tests {
     /// frame had all its further input drained in one loop, so one that kept
     /// streaming held the daemon. The drain now takes a bounded turn, and
     /// the linger deadline ends the connection.
+    #[cfg(feature = "net")]
     #[test]
     fn a_rejected_client_that_keeps_sending_does_not_hold_the_loop() {
         use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -904,6 +925,7 @@ mod tests {
     }
 
     /// A handshake that never finishes does not hold a slot.
+    #[cfg(feature = "net")]
     #[test]
     fn auth_pending_clients_time_out_and_are_evicted_first() {
         let (_root, cfg) = auth_daemon("dauthto", "required");
