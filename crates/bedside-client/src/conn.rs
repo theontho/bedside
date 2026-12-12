@@ -201,6 +201,12 @@ impl Conn {
     /// or [`ConnError::Auth`] for the handshake's names); the end of the
     /// connection is [`Conn::eof_error`]. Timeout as for
     /// [`Conn::await_frame`].
+    ///
+    /// Frames of other types are dropped, and an `E` is taken as the
+    /// answer whichever request it answers: after a timeout, the late
+    /// answer of the abandoned request can be mistaken for the next one's.
+    /// [`Client`](crate::Client) and [`Subscription`](crate::Subscription)
+    /// keep count of abandoned requests and skip their answers.
     pub fn await_any(&mut self, want: &[u8], timeout: Option<Duration>) -> Result<(u8, Vec<u8>), ConnError> {
         loop {
             while let Some((ty, p)) = self.poll_frame()? {

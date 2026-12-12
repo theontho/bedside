@@ -9,8 +9,10 @@
 //!   the costly part, so its result is kept: a later request only checks
 //!   each kept link again, and walks every process only when a socket it
 //!   has not seen appears, a kept link is gone, or the last walk is over
-//!   10 s old. Other users' `fd` directories are not readable without root:
-//!   their sockets are listed with the uid but no process.
+//!   60 s old (only a process that came to share a socket already known,
+//!   by `fork`, waits for that). Other users' `fd` directories are not
+//!   readable without root: their sockets are listed with the uid but no
+//!   process.
 //! - macOS: libproc, in-process: `PROC_PIDLISTFDS` and
 //!   `PROC_PIDFDSOCKETINFO` for each process. Other users' processes are
 //!   not readable without root; with the root helper running
@@ -35,9 +37,12 @@ pub struct Sock {
     pub pid: Option<u32>,
 }
 
-/// How long a Linux walk of every process's descriptors stays good.
+/// How long a Linux walk of every process's descriptors stays good. A
+/// walk costs ~0.1 s on a host with 5,000 processes; checking the kept
+/// links is one readlink each. Sockets that appear, and holders that close theirs or
+/// exit, walk at once; only a new holder of a known socket waits for this.
 #[cfg(target_os = "linux")]
-const WALK_TTL_NS: u64 = 10_000_000_000;
+const WALK_TTL_NS: u64 = 60_000_000_000;
 
 /// The collector, kept by the daemon between requests.
 pub struct Collector {

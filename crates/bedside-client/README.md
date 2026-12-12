@@ -83,7 +83,10 @@ listens.
 ## Timeouts, cancelling and errors
 
 Timeouts are `Option<Duration>` (`None`: no limit); a `Client` waits 5 s
-for each answer unless told otherwise (`set_timeout`). A call blocked in
+for each answer unless told otherwise (`set_timeout`), or as long as one
+call says (`request_with_timeout`, `history_with_timeout`). A request that
+times out leaves the connection usable: its answer, when it comes, is
+skipped, so it neither answers a later request nor fails `subscribe`. A call blocked in
 another thread is cancelled with `cancel_handle().cancel()`, which shuts
 the connection down. Errors are a `ConnError`: `Io` (with its
 `io::Error` as `source()`), `Timeout`, `Closed`, `Exited(ExitStatus)`,

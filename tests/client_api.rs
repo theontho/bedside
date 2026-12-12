@@ -169,7 +169,17 @@ fn requests_while_subscribed() {
     // a listener of ours, which the daemon (same user) must find
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
-    let c = Client::open(&sock(&s.0), None).unwrap();
+    let mut c = Client::open(&sock(&s.0), None).unwrap();
+    // requests abandoned on a timeout (an answer and an E still to come)
+    // neither answer the next request nor fail the subscribe
+    let t = now();
+    let zero = Some(Duration::ZERO);
+    assert!(matches!(c.history_with_timeout(t - 86400, t, 1, &["cpu", "mem.used"], zero), Err(ConnError::Timeout)));
+    let mut b = Vec::new();
+    proto::encode_agents(&mut b, 0, 0);
+    assert!(matches!(c.request_with_timeout(&b, resp::AGENTS, zero), Err(ConnError::Timeout)));
+    assert!(c.info().unwrap().serves_listening());
+    assert!(matches!(c.request_with_timeout(&b, resp::AGENTS, zero), Err(ConnError::Timeout)));
     let mut live = c.subscribe().unwrap();
     live.set_timeout(Some(Duration::from_secs(10)));
     let mut times = vec![live.next().unwrap().time()];

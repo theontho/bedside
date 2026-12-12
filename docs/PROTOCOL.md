@@ -286,7 +286,11 @@ Sources:
   `socket:[inode]` links in `/proc/<pid>/fd`. The walk over every
   process's descriptors is kept: a later request checks only the kept
   links, and walks again when a socket it has not seen appears, a kept
-  link has changed, or the last walk is more than 10 s old. Without root
+  link has changed, or the last walk is more than 60 s old (so a process
+  that came to share a known socket by `fork` may take that long to
+  show). Reading the four tables costs the kernel a few milliseconds on
+  a big host (it walks its socket hash tables); a walk about 0.1 s with
+  5,000 processes. Without root
   the daemon cannot read other users' descriptors: their sockets come with
   the uid but no process (`complete=0`).
 - **macOS**: libproc in the daemon (`proc_pidinfo` `PROC_PIDLISTFDS`,
