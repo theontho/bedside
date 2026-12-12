@@ -710,6 +710,7 @@ fn dummy_conn() -> Conn {
     Conn::new(Stream::Local(a))
 }
 
+#[cfg(all(feature = "agents", feature = "jobs"))]
 #[test]
 fn before_data_arrives_every_view_says_loading() {
     let cfg = Config::default();
@@ -770,6 +771,7 @@ fn host_switch_keeps_each_hosts_processes_and_sensors() {
     assert_eq!((st.pv.p_req_ns, st.pv.s_req_ns), (0, 0));
 }
 
+#[cfg(feature = "jobs")]
 #[test]
 fn host_switch_a_b_a_never_shows_a_under_b() {
     let cfg = Config::default();
@@ -947,6 +949,7 @@ fn help_overlay_options_presets_disk_io_net_iface_temp_scale_and_base10() {
     assert!(disks_filter_allows("exclude=/boot", "root"));
 }
 
+#[cfg(feature = "net")]
 #[test]
 fn mobile_bare_layout_and_keyboard_free_tap_targets() {
     let cfg = Config::default();

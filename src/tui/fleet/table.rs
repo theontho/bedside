@@ -1446,6 +1446,7 @@ mod tests {
         assert!(!f.period_on);
     }
 
+    #[cfg(all(feature = "agents", feature = "jobs"))]
     #[test]
     fn period_requests_ask_once_a_minute_and_at_once_for_another_period() {
         use std::io::Read;

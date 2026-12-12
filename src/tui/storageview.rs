@@ -33,6 +33,9 @@ pub struct View {
     /// figures measured here when the daemon does not send them
     pub local_use: Option<[Usage; 5]>,
     pub msg: String,
+    /// the daemon keeps its history in memory for this many seconds
+    /// (`storage=memory`, built without storage): nothing to show or set
+    pub memory: Option<i64>,
 }
 
 /// The preset after (dir > 0) or before `cur` in `p`.
@@ -121,6 +124,21 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, loc
     }
     if w < 34 {
         in_.text(s, 0, 0, super::cut("a wider window shows storage", w), cx.gtext());
+        return;
+    }
+    if let Some(secs) = v.memory {
+        // a live-only daemon: read-only, whichever host
+        let lines = [
+            format!("memory only: this daemon keeps the last {} min of samples in memory", secs / 60),
+            "nothing is written to disk: no files, retention or budgets to set".to_string(),
+            "(a daemon built without the storage feature)".to_string(),
+        ];
+        for (y, l) in lines.iter().enumerate().take(h.saturating_sub(1)) {
+            in_.text(s, 0, y, super::cut(l, w), if y == 0 { fill } else { cx.gtext() });
+        }
+        in_.text(s, 0, h - 1, "q", cx.hi_st());
+        in_.text(s, 1, h - 1, " close", fill);
+        hits.add(in_.r.x, in_.r.y + h - 1, 7, 1, Act::Key(b'q'));
         return;
     }
     let figs = figs.or(v.local_use);

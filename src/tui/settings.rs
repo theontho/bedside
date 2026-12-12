@@ -117,7 +117,8 @@ impl<'c> State<'c> {
         self.show_help = false;
         self.show_storage = true;
         let mut v = storageview::View { sel: self.storage.sel, ..storageview::View::default() };
-        if self.is_local_host() {
+        v.memory = self.live_only_storage();
+        if self.is_local_host() && v.memory.is_none() {
             let st = match self.storage_cfg_path() {
                 Some(p) if p.exists() => match crate::config::load_storage(&p) {
                     Ok(st) => Some(st),
@@ -134,13 +135,19 @@ impl<'c> State<'c> {
             };
             v.base = st;
             v.edit = st;
-            if storageview::from_info(|k| self.info.get(k).map(str::to_string)).is_none() {
+            if cfg!(feature = "storage") && storageview::from_info(|k| self.info.get(k).map(str::to_string)).is_none() {
                 let c = self.cfg;
                 v.local_use = Some(crate::budget::usage(&c.data_dir, &c.tiers, c.jobs_retention, &c.budgets, sys::now()));
             }
         }
         self.storage = v;
         self.info_refresh_soon();
+    }
+
+    /// The history a live-only daemon keeps (seconds), from its info
+    /// (`storage=memory`): it has no storage settings to show or edit.
+    pub(super) fn live_only_storage(&self) -> Option<i64> {
+        (self.info.get("storage") == Some("memory")).then(|| self.info.get("history").and_then(|h| h.parse().ok()).unwrap_or(0))
     }
 
     /// Ask the connected daemon for its info again (the storage figures).

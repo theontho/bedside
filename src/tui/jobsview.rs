@@ -841,6 +841,7 @@ mod tests {
         assert!(row(&s, 2).contains("mac a L1"), "{}", row(&s, 2));
     }
 
+    #[cfg(feature = "jobs")]
     #[test]
     fn untracked_host_says_so_unknown_host_says_loading() {
         let mut s = Screen::default();

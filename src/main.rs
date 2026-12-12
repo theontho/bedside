@@ -1,4 +1,10 @@
 //! bedside: compact system stats daemon, columnar store and TUI.
+//!
+//! Optional parts are Cargo features (all on by default; docs/FEATURES.md):
+//! `agents`, `jobs`, `tui`, `net` and `storage`. A build without some of
+//! them keeps shared code it no longer calls, which is not worth a warning.
+#![cfg_attr(not(all(feature = "agents", feature = "jobs", feature = "tui", feature = "net", feature = "storage")), allow(dead_code, unused_imports))]
+#[cfg(feature = "agents")]
 mod agents;
 mod appenergy;
 mod auth;
@@ -7,15 +13,20 @@ mod codec;
 mod collect;
 mod config;
 mod daemon;
+#[cfg(feature = "storage")]
 mod db;
 mod energy;
 mod features;
+#[cfg(feature = "jobs")]
 mod jobgpu;
 // the job tracker runs on Linux only (cgroup v2); elsewhere it is compiled for tests
+#[cfg(feature = "jobs")]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod jobs;
 mod json;
 mod links;
+#[cfg(not(feature = "storage"))]
+mod live;
 mod macos_helper;
 mod plug;
 mod procs;
@@ -31,6 +42,7 @@ mod store;
 mod sys;
 mod textfmt;
 mod timeutil;
+#[cfg(feature = "tui")]
 mod tui;
 #[cfg(windows)]
 mod win;
@@ -105,6 +117,43 @@ enum Val {
 }
 
 const U32: u64 = u32::MAX as u64;
+#[cfg(feature = "tui")]
+const ZOOM_MAX: u64 = tui::ZOOM_LEVELS as u64 - 1;
+// the same range, so command lines parse alike in every build
+#[cfg(not(feature = "tui"))]
+const ZOOM_MAX: u64 = 4;
+
+/// The Cargo feature each command needs, besides the always-built core.
+const NEEDS: &[(&str, &[&str])] = &[
+    ("tui", &["tui"]),
+    ("import-btop", &["tui"]),
+    ("agents", &["agents"]),
+    ("bench-agents", &["agents"]),
+    ("agents-backfill", &["agents", "storage"]),
+    ("prices", &["agents"]),
+    ("jobs", &["jobs"]),
+    ("bench-jobs", &["jobs"]),
+    ("token", &["net"]),
+    ("fsck", &["storage"]),
+    ("chunk-stats", &["storage"]),
+    ("recode", &["storage"]),
+    ("fuzz-chunks", &["storage"]),
+];
+
+/// Exit with a message when `cmd` needs a feature this build leaves out.
+fn check_built(cmd: &str) {
+    let Some((_, needs)) = NEEDS.iter().find(|(c, _)| *c == cmd) else { return };
+    for f in needs.iter() {
+        if features::ALL.iter().any(|(n, on)| n == f && !on) {
+            if cmd == "tui" {
+                eprintln!("bedside: this bedside was built without the tui feature, so it has no terminal UI\n(bedside --help for its commands)");
+            } else {
+                eprintln!("{}", features::not_built(&format!("bedside {cmd}"), f));
+            }
+            exit(2);
+        }
+    }
+}
 
 /// Every option of every command, and what it takes. A name takes the same
 /// kind of value in every command, so the command can be found before its
@@ -122,7 +171,7 @@ const OPTIONS: &[(&str, Val)] = &[
     ("--no-mouse", Val::Flag),
     ("--dump", Val::Text("WxH")),
     ("--dump-ansi", Val::Text("WxH")),
-    ("--zoom", Val::Num("N", 0, tui::ZOOM_LEVELS as u64 - 1)),
+    ("--zoom", Val::Num("N", 0, ZOOM_MAX)),
     ("--jobs", Val::Flag),
     ("--agents", Val::Flag),
     ("--keys", Val::Text("STR")),
@@ -321,12 +370,20 @@ fn main() {
     win::console::enable_vt_output();
     let argv: Vec<String> = std::env::args().collect();
     let list = &argv[1..];
+    let missing = features::missing();
     if list.iter().any(|x| x == "-h" || x == "--help") {
         print!("{USAGE}");
+        if !missing.is_empty() {
+            println!("\nbuilt without the Cargo features: {missing}");
+        }
         return;
     }
     if list.iter().any(|x| x == "-V" || x == "--version") {
-        println!("bedside {}", sys::VERSION);
+        if missing.is_empty() {
+            println!("bedside {}", sys::VERSION);
+        } else {
+            println!("bedside {} (without {missing})", sys::VERSION);
+        }
         return;
     }
     // each command takes only its own options, with valid values (an
@@ -342,6 +399,8 @@ fn main() {
     };
     let pos = &args.pos;
     let cmd = pos.first().map_or("tui", |c| c.as_str());
+    check_built(cmd);
+    #[cfg(feature = "tui")]
     if cmd == "import-btop" {
         if let Err(e) = tui::btheme::import_btop(args.opt("--from"), args.opt("--theme"), args.opt("--config"), args.flag("--dry-run")) {
             fail(e);
@@ -363,6 +422,9 @@ fn main() {
             exit(2);
         }
     };
+    for w in &cfg.warnings {
+        elog!("warning: config {w}");
+    }
     if let Some(d) = args.opt("--data") {
         cfg.data_dir = d.into();
     }
@@ -394,6 +456,7 @@ fn main() {
         }
     }
     let res = match cmd {
+        #[cfg(feature = "tui")]
         "tui" => {
             let ansi = args.opt("--dump-ansi");
             let spec = args.opt("--dump").or(ansi);
@@ -446,16 +509,25 @@ fn main() {
         "tail" => show::run(&cfg, host, args.opt("-n"), true),
         "service" => service::run(&cfg, pos.get(1).map(String::as_str), args.flag("--dry-run")),
         "summary" => report::summary(&cfg, host, args.opt("--since"), args.flag("--json")),
+        #[cfg(feature = "jobs")]
         "jobs" => report::jobs(&cfg, host, args.opt("--since"), args.opt("--by"), args.flag("--json")),
+        #[cfg(feature = "agents")]
         "agents" => agents::report::run(&cfg, host, args.opt("--since"), args.opt("--by"), args.flag("--live"), args.flag("--json"), args.privacy()),
+        #[cfg(feature = "agents")]
         "bench-agents" => agents::bench(&cfg, &args),
+        #[cfg(all(feature = "agents", feature = "storage"))]
         "agents-backfill" => agents::backfill::run(&cfg, &args),
+        #[cfg(feature = "agents")]
         "prices" => agents::prices::print(&cfg, args.flag("--defaults")),
         "export" => report::export_csv(&cfg, host, args.opt("--since"), args.opt("--until"), args.opt("--step"), args.opt("--metrics"), args.flag("--wall")),
+        #[cfg(feature = "storage")]
         "chunk-stats" => status::chunk_stats(pos.get(1).map(String::as_str).unwrap_or("")),
         "bench-sample" => status::bench_sample(&args),
+        #[cfg(feature = "jobs")]
         "bench-jobs" => jobs::bench(&cfg, &args),
+        #[cfg(feature = "storage")]
         "fuzz-chunks" => status::fuzz_chunks(&args),
+        #[cfg(feature = "storage")]
         "recode" => status::recode(pos.get(1).map(String::as_str).unwrap_or(""), pos.get(2).map(String::as_str).unwrap_or("")),
         "status" => status::status(&cfg),
         "reload" => status::reload(&cfg),
@@ -464,7 +536,9 @@ fn main() {
             eprintln!("bedside: connect needs --stdio (the only transport so far)");
             exit(2);
         }
+        #[cfg(feature = "net")]
         "token" => auth::token_cmd(&cfg.tokens, &pos[1..]),
+        #[cfg(feature = "storage")]
         "fsck" => match status::fsck(&cfg) {
             Ok(0) => Ok(()),
             Ok(_) => exit(1),
@@ -665,6 +739,18 @@ mod tests {
         }
         // a value that only starts with a dash is still a value
         assert_eq!(parse("--dump 80x24 --keys -").unwrap().opt("--keys"), Some("-"));
+    }
+
+    /// Every command that needs a feature is a command, and every feature
+    /// it names is one.
+    #[test]
+    fn the_feature_table_names_commands_and_features() {
+        for (c, needs) in super::NEEDS {
+            assert!(COMMANDS.iter().any(|x| x.name == *c), "{c}");
+            for f in needs.iter() {
+                assert!(crate::features::ALL.iter().any(|(n, _)| n == f), "{c}: {f}");
+            }
+        }
     }
 
     /// Every option in a command table is a known option, and every known

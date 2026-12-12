@@ -16,6 +16,9 @@ use std::io::{self, Write};
 /// averages, so they are exact while one bucket holds one sample).
 const MAX_BUCKETS: i64 = 50_000;
 
+/// Why there is no history without a daemon in a build without storage.
+pub const NO_FILES: &str = "this bedside was built without the storage feature, so it has no files to read without one";
+
 fn bad_args(msg: String) -> io::Error {
     elog!("{msg}");
     io::Error::new(io::ErrorKind::InvalidInput, msg)
@@ -24,6 +27,7 @@ fn bad_args(msg: String) -> io::Error {
 pub struct Source<'a> {
     cfg: &'a Config,
     conn: Option<Conn>,
+    #[cfg(feature = "storage")]
     wal: Option<(crate::db::Db, crate::series::Registry)>,
     info: String,
     pub names: Vec<String>,
@@ -57,7 +61,16 @@ impl<'a> Source<'a> {
                     names.push(proto::read_str16(&mut r).map_err(corrupt)?.to_string());
                     r.u32le().map_err(corrupt)?;
                 }
-                let mut s = Source { cfg, conn: Some(cn), wal: None, info, names, interval: 1, label: String::new() };
+                let mut s = Source {
+                    cfg,
+                    conn: Some(cn),
+                    #[cfg(feature = "storage")]
+                    wal: None,
+                    info,
+                    names,
+                    interval: 1,
+                    label: String::new(),
+                };
                 s.interval = remote_interval(s.num("interval"));
                 s.label = s.get("host").unwrap_or(addr).to_string();
                 Ok(s)
@@ -75,9 +88,23 @@ impl<'a> Source<'a> {
                 if let Some(p) = cfg.price_per_kwh {
                     let _ = writeln!(info, "price_per_kwh={p}");
                 }
+                #[cfg(feature = "storage")]
                 let wal = crate::db::Db::read_wal(&cfg.data_dir, cfg.tiers);
+                #[cfg(feature = "storage")]
                 let names = local_names(&cfg.data_dir, wal.as_ref().map(|(_, r)| r));
-                Ok(Source { cfg, conn: None, wal, info, names, interval: cfg.interval, label: format!("{} (files, no daemon)", sys::hostname()) })
+                // no files to read: only the agents and jobs answers work
+                #[cfg(not(feature = "storage"))]
+                let names = Vec::new();
+                Ok(Source {
+                    cfg,
+                    conn: None,
+                    #[cfg(feature = "storage")]
+                    wal,
+                    info,
+                    names,
+                    interval: cfg.interval,
+                    label: format!("{} (files, no daemon)", sys::hostname()),
+                })
             }
         }
     }
@@ -107,6 +134,7 @@ impl<'a> Source<'a> {
             }
             return Ok(f);
         }
+        self.files_readable()?;
         let tier = store::pick_tier(&self.cfg.tiers, start, step, sys::now());
         self.query_local_tier(names, start, end, step, &tier)
     }
@@ -117,6 +145,7 @@ impl<'a> Source<'a> {
         let mut res = QueryResult::new(names, start, end, step, tier.name);
         store::query_files(&self.cfg.data_dir, tier, &mut res);
         // the open hour, from the WAL cached when Source was opened
+        #[cfg(feature = "storage")]
         if let Some((db, reg)) = &self.wal {
             db.add_open_to_result(reg, &mut res);
         }
@@ -149,6 +178,17 @@ impl<'a> Source<'a> {
             return Ok(String::from_utf8_lossy(&cn.request(&b, resp::AGENTS, 30_000)?).into_owned());
         }
         Ok(crate::features::agents_offline_json(&self.cfg.data_dir, sys::now(), since))
+    }
+
+    /// Without a daemon the history is in the files, which a build without
+    /// storage cannot read: Err (reported) for any metrics query then. The
+    /// agents and jobs answers do not need it.
+    fn files_readable(&self) -> io::Result<()> {
+        if cfg!(feature = "storage") {
+            return Ok(());
+        }
+        elog!("no daemon at {}, and {}", self.cfg.socket, NO_FILES);
+        Err(io::Error::new(io::ErrorKind::InvalidInput, "NoDaemon"))
     }
 
     fn is_remote(&self) -> bool {
@@ -373,6 +413,8 @@ fn query_local_sliced(
     max_slice_nb: usize,
     mut on_slice: impl FnMut(&QueryResult) -> io::Result<()>,
 ) -> io::Result<String> {
+    // before the early return below: an empty report is not an answer
+    src.files_readable()?;
     let tier = store::pick_tier(&src.cfg.tiers, start, step, sys::now());
     let tier_name = tier.name.to_string();
     if names.is_empty() || end <= start {
@@ -387,6 +429,7 @@ fn query_local_sliced(
         let s1 = (s0 + cnt as i64 * step64).min(end);
         res.reset(s0, s1);
         session.fill(&mut res);
+        #[cfg(feature = "storage")]
         if let Some((db, reg)) = &src.wal {
             db.add_open_to_result(reg, &mut res);
         }
@@ -1835,6 +1878,7 @@ mod tests {
     /// daemon: `cpu` 20 % for half an hour, then 60 % with its last six
     /// minutes missing; a 100 W plug; 60 input tokens a minute at $2 an
     /// hour; a per-core series. Returns the data dir and the hour.
+    #[cfg(feature = "storage")]
     fn hour_of_data() -> (crate::store::TmpDir, i64) {
         use crate::codec::MISSING;
         use crate::db::Db;
@@ -1867,6 +1911,27 @@ mod tests {
         Config { data_dir: data.to_path_buf(), socket: data.join("no-daemon").to_string_lossy().into_owned(), interval: 1, ..Config::default() }
     }
 
+    /// Without storage and without a daemon there is no history to read:
+    /// `summary` and `export` fail (they used to print empty reports, and
+    /// `--metrics` read the chunk files), while the agents and jobs answers,
+    /// which come from their own state files, still work.
+    #[cfg(not(feature = "storage"))]
+    #[test]
+    fn without_storage_offline_metrics_reports_fail_but_agents_and_jobs_work() {
+        let data = crate::store::TmpDir::new("report-nostore");
+        let cfg = local_cfg(&data.0);
+        assert!(summary(&cfg, None, Some("1h"), false).is_err());
+        assert!(summary(&cfg, None, Some("1h"), true).is_err());
+        for metrics in [None, Some("cpu"), Some("")] {
+            assert!(export_csv(&cfg, None, Some("1h"), None, None, metrics, false).is_err(), "{metrics:?}");
+        }
+        let mut src = Source::open(&cfg, None).unwrap();
+        assert!(src.query(&["cpu"], 0, 60, 1).is_err());
+        assert!(src.agents_json(0, 0).unwrap().contains("\"offline\":true"));
+        assert_eq!(src.jobs_json(0).unwrap(), "{\"live\":[],\"done\":[]}");
+    }
+
+    #[cfg(feature = "storage")]
     #[test]
     fn summary_computes_stats_energy_agents_and_hours() {
         let (data, hour) = hour_of_data();
@@ -1950,6 +2015,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage")]
     #[test]
     fn export_rows_write_minute_averages_and_wall() {
         let (data, hour) = hour_of_data();

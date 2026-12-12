@@ -12,11 +12,10 @@
 use super::btop::Ctx;
 use super::term::{Color, Screen, Style};
 use super::{BLOCKS, ListScroll, Mode, SBuf, Tracks, btheme, more_tag, sf, ulen};
-use crate::agents::report::{age, repo_label, short_model};
 use crate::json::{self, Value};
 use crate::proto::{self, Conn};
 use crate::sys;
-use crate::textfmt::{count, money};
+use crate::textfmt::{age, count, money, repo_label, short_model};
 use std::fmt::Write as _;
 
 /// Zoom window context passed from `State` so the agents view's header and
@@ -985,6 +984,7 @@ mod tests {
 
     /// Nothing is written outside the screen at any size, and the states
     /// without data say why.
+    #[cfg(feature = "agents")]
     #[test]
     fn every_size_stays_inside_and_states_say_why() {
         let mut v = View::default();

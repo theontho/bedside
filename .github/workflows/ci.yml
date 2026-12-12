@@ -74,3 +74,60 @@ jobs:
           cat "$d/log"
           v show -n 3   # no daemon: the files and the WAL
           v fsck
+  features:
+    # the supported Cargo feature sets (docs/FEATURES.md), each built,
+    # linted and tested; the default set is the rust job above. macOS
+    # checks that each set compiles there too.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.96.1
+          components: clippy
+      - name: Feature sets
+        shell: bash
+        run: |
+          set -euo pipefail
+          sets=(
+            ""                       # --no-default-features: the daemon core
+            agents jobs tui net storage
+            tui,net                  # a pure remote viewer
+            agents,jobs,tui,net      # the default set without storage
+          )
+          for f in "${sets[@]}"; do
+            echo "::group::--no-default-features --features '$f'"
+            cargo clippy --locked --all-targets --no-default-features --features "$f" -- -D warnings
+            if [ "$RUNNER_OS" = Linux ]; then
+              cargo test --locked --no-default-features --features "$f"
+            fi
+            echo "::endgroup::"
+          done
+      - name: Live-only daemon smoke test
+        # no storage: the daemon keeps its history in memory and writes no
+        # chunks, and a client asks it like any other
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --no-default-features --features agents
+          b=./target/release/bedside
+          d=$(mktemp -d)
+          : > "$d/empty.toml"
+          v() { "$b" "$@" --config "$d/empty.toml" --data "$d/data" --socket "$d/sock"; }
+          "$b" daemon --config "$d/empty.toml" --data "$d/data" --socket "$d/sock" > "$d/log" 2>&1 &
+          pid=$!
+          sleep 8
+          v status
+          v summary --since 5m
+          v show -n 3
+          v export --since 5m --metrics cpu,mem.used --csv | head -3
+          if v jobs; then echo "jobs should need the jobs feature"; exit 1; fi
+          kill -TERM "$pid"
+          wait "$pid" || true
+          cat "$d/log"
+          test ! -e "$d/data/wal" && test ! -d "$d/data/raw"
