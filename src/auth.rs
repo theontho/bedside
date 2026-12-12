@@ -156,7 +156,7 @@ impl Tokens {
 
     fn read(&mut self) -> Result<(), String> {
         self.stamp = std::fs::metadata(&self.path).ok().map(|m| stamp(&m));
-        self.list = match read_private(&self.path).map_err(|e| e.to_string())? {
+        self.list = match read_private(&self.path).map_err(|e| crate::proto::why(&e))? {
             Some(text) => parse_tokens(&text).map_err(|e| format!("{}: {e}", self.path.display()))?,
             None => Vec::new(),
         };
@@ -353,7 +353,7 @@ pub fn token_cmd(path: &Path, args: &[String]) -> io::Result<()> {
         match read_private(path) {
             Ok(Some(t)) => parse_tokens(&t).map_err(|e| fail(format!("{}: {e}", path.display()))),
             Ok(None) => Ok(Vec::new()),
-            Err(e) => Err(fail(e.to_string())),
+            Err(e) => Err(fail(crate::proto::why(&e))),
         }
     };
     match args.first().map(String::as_str) {
@@ -509,6 +509,12 @@ mod tests {
         assert!(load_key(&format!("file:{}/nope", d.0.display())).is_err());
         // a missing tokens file is empty, not an error
         assert_eq!(Tokens::load(&d.0.join("none")).unwrap().len(), 0);
+        // one that cannot be read says why (the cause is the client
+        // error's source)
+        set_mode(&p, 0o600);
+        std::fs::write(&p, vec![b'#'; 100 << 10]).unwrap();
+        let e = Tokens::load(&p).expect_err("too large");
+        assert_eq!(e, format!("cannot read {}: file too large", p.display()));
     }
 
     #[test]

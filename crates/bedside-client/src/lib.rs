@@ -379,7 +379,15 @@ impl Subscription {
                 return Ok(());
             }
             let wait = match until {
-                Some(u) => Some(u.saturating_duration_since(std::time::Instant::now())),
+                Some(u) => {
+                    // checked here: a peer that keeps sending other frames
+                    // would keep fill(0) Ready past the deadline
+                    let left = u.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        return Err(ConnError::Timeout);
+                    }
+                    Some(left)
+                }
                 None => timeout,
             };
             match self.conn.fill(wait)? {
@@ -766,6 +774,32 @@ mod tests {
         // the end: Closed
         d.shutdown_write().unwrap();
         assert!(matches!(s.latest_or_wait(Some(Duration::from_secs(5))), Err(ConnError::Closed)));
+    }
+
+    /// A peer that keeps sending frames other than samples does not keep
+    /// latest_or_wait past its deadline.
+    #[test]
+    fn latest_or_wait_keeps_its_deadline() {
+        let (mut s, d) = subscribed();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (stop2, mut d2) = (stop.clone(), d.try_clone().unwrap());
+        let t = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            proto::simple(&mut out, resp::INFO);
+            while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                if d2.write_all(&out).is_err() {
+                    break;
+                }
+            }
+        });
+        let t0 = std::time::Instant::now();
+        let r = s.latest_or_wait(Some(Duration::from_millis(50))).err();
+        let took = t0.elapsed();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(s);
+        t.join().unwrap();
+        assert!(matches!(r, Some(ConnError::Timeout)), "{r:?}");
+        assert!(took < Duration::from_secs(2), "{took:?}");
     }
 
     /// history takes names as any strings.
