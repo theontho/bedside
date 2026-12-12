@@ -31,6 +31,43 @@ It needs Windows 10 or Windows Server 2016 or newer. A browser marks a
 download as coming from the internet; `Unblock-File` on the zip before
 extracting it clears that.
 
+## The daemon-only build (bedside-lite)
+
+Each release also has a smaller build for every target,
+`bedside-lite-<version>-<target>.tar.gz` (`.zip` on Windows), listed in the
+same `SHA256SUMS`. It is bedside built with
+`--no-default-features --features storage,net` (docs/FEATURES.md): the
+collector and daemon with the on-disk store, the local API, and the TCP API
+with token authentication, plus `status`, `show`, `tail`, `summary`,
+`export`, `fsck`, `token`, `service` and `connect --stdio`. It leaves out
+the TUI, coding-agent tracking and agent-coord job tracking;
+`bedside --version` says so.
+
+Use it on a headless machine that you watch from elsewhere, through the
+fleet view, `--host` or `ssh HOST bedside connect --stdio`, and where no
+coding agents or agent-coord jobs run: a server, a NAS, a small board. Take
+the full build on a machine where you run the TUI or track agents or jobs.
+The saving is disk and download; an idle lite daemon uses about as much
+memory as a full one with `agents = false` in its config.
+
+Stripped binary, MB (bedside-rapl, the Linux helper, is the same in both):
+
+| Target | full | lite |
+|---|---|---|
+| macOS, Apple silicon | 2.33 | 1.02 |
+| Linux, aarch64 | 2.63 | 1.18 |
+| Linux, x86_64 | 3.13 | 1.32 |
+
+(measured 2026-12-12 at 0.3.0: macOS with rustc 1.96.1, Linux with rustc
+1.100.1 in Debian 12 containers; docs/FEATURES.md has more hosts and
+feature sets.)
+
+The archive's directory is `bedside-lite-<version>-<target>` and the binary
+in it is still `bedside`, so it installs the same way as above and in
+place of the full one. Package managers (Homebrew, Scoop, apt, dnf, pacman)
+and `install.sh` always install the full build. From source:
+`cargo install bedside --no-default-features --features storage,net`.
+
 ## Run the daemon as a user service
 
 The daemon records history and serves the TUI and the read-only API.

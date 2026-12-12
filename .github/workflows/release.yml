@@ -2,9 +2,11 @@ name: release
 
 # Builds bedside for macOS, Linux and Windows and publishes a GitHub release
 # when a v* tag is pushed, and publishes the workspace's crates to crates.io
-# (bedside-proto, bedside-client, then bedside). Windows archives are .zip files holding bedside.exe;
-# the others are .tar.gz. Run it by hand (workflow_dispatch) to build and package
-# without publishing.
+# (bedside-proto, bedside-client, then bedside). Windows archives are .zip
+# files holding bedside.exe; the others are .tar.gz. Each target also gets a
+# daemon-only build, bedside-lite-VERSION-TARGET (INSTALL.md), as an extra
+# asset listed in SHA256SUMS; every package manager installs the full build.
+# Run it by hand (workflow_dispatch) to build and package without publishing.
 #
 # No musl/static Linux build: the GPU collector dlopen()s libnvidia-ml.so.1
 # (src/collect/nvml.rs), which a statically linked musl binary cannot do. The
@@ -175,6 +177,49 @@ jobs:
             --define "__strip /bin/true" "$top/SPECS/bedside.spec"
           cp "$top/RPMS/$rpm_arch/bedside-$VERSION-1.$rpm_arch.rpm" dist/
           rpm -qpil "dist/bedside-$VERSION-1.$rpm_arch.rpm"
+      - name: Daemon-only build (bedside-lite)
+        # The headless collector (docs/FEATURES.md, INSTALL.md): the daemon
+        # with its on-disk store and the TCP API (`storage,net`), no TUI,
+        # agents or jobs. Its own target directory, so it cannot replace the
+        # full binaries packaged above. Named bedside-lite-VERSION-TARGET:
+        # packaging/render.sh, pages.yml and the README ask for
+        # bedside-VERSION-TARGET, which never matches it.
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ steps.version.outputs.version }}
+          CARGO_TARGET_DIR: target/lite
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target "$TARGET" --no-default-features --features storage,net
+          rel=target/lite/$TARGET/release
+          exe=
+          [[ "$TARGET" == *windows* ]] && exe=.exe
+          run=()
+          if [[ "$TARGET" == x86_64-apple-darwin ]]; then
+            if arch -x86_64 /usr/bin/true 2>/dev/null; then run=(arch -x86_64); else run=(skip); fi
+          fi
+          if [[ "${run[*]-}" != skip ]]; then
+            ver=$(${run[@]+"${run[@]}"} "$rel/bedside$exe" --version)
+            echo "$ver"
+            [[ "$ver" == *"without agents, jobs, tui"* ]] || { echo "::error::unexpected features: $ver"; exit 1; }
+            ${run[@]+"${run[@]}"} "$rel/bedside$exe" bench-sample -n 3 > /dev/null
+          fi
+          name=bedside-lite-$VERSION-$TARGET
+          mkdir -p "dist/$name"
+          cp README.md LICENSE INSTALL.md "dist/$name/"
+          cp -R contrib "dist/$name/contrib"
+          if [[ "$TARGET" == *windows* ]]; then
+            cp "$rel/bedside.exe" "dist/$name/bedside.exe"
+            pwsh -NoProfile -Command "Compress-Archive -Path dist/$name -DestinationPath dist/$name.zip"
+          else
+            install -m 0755 "$rel/bedside" "dist/$name/bedside"
+            if [[ "$TARGET" == *linux* ]]; then
+              install -m 0755 "$rel/bedside-rapl" "dist/$name/bedside-rapl"
+            fi
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+            tar -tzvf "dist/$name.tar.gz"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: bedside-${{ matrix.target }}

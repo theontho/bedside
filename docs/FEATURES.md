@@ -9,6 +9,11 @@ cargo build --release --no-default-features --features tui,net   # a remote view
 cargo build --release --no-default-features --features agents    # a daemon that tracks agents
 ```
 
+Releases ship one such build next to the full one for every target:
+`bedside-lite`, built with `--features storage,net`, a headless collector
+with its on-disk history and the TCP API (INSTALL.md, "The daemon-only
+build").
+
 | Feature | What it adds |
 |---|---|
 | `agents` | Coding-agent log tracking (`src/agents`): token and cost counting, prices, `bedside agents`, `agents-backfill`, `prices`, and the TUI's agents views |

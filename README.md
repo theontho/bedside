@@ -229,7 +229,10 @@ Linux targets are `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`;
 the Intel Mac target is `x86_64-apple-darwin`. Windows archives are `.zip`
 files, `bedside-$v-x86_64-pc-windows-msvc.zip` and
 `bedside-$v-aarch64-pc-windows-msvc.zip` (ARM), holding `bedside.exe`; INSTALL.md
-has the PowerShell steps. Each archive also holds
+has the PowerShell steps. Each target also has a daemon-only build,
+`bedside-lite-$v-<target>`, less than half the size, for headless machines
+watched from elsewhere ([INSTALL.md](INSTALL.md#the-daemon-only-build-bedside-lite)).
+Each archive also holds
 INSTALL.md and `contrib/` with the service files; install one as described in
 [Running the daemon as a user service](#running-the-daemon-as-a-user-service).
 
