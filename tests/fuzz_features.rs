@@ -37,6 +37,12 @@ fn features(path: &Path) -> BTreeMap<String, Vec<String>> {
 #[test]
 fn fuzz_crate_features_match_the_program() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // the published crate ships tests/ but not fuzz/ (and a rewritten
+    // Cargo.toml): the check is the repository's
+    if !root.join("fuzz/Cargo.toml").exists() {
+        eprintln!("no fuzz/Cargo.toml (a packaged crate): nothing to compare");
+        return;
+    }
     let mut program = features(&root.join("Cargo.toml"));
     let mut fuzz = features(&root.join("fuzz/Cargo.toml"));
     let mut fuzz_on = fuzz.remove("default").unwrap_or_default();
