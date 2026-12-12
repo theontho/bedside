@@ -90,6 +90,8 @@ pub struct Config {
     /// [agents] scan_seconds, read_kib: pass period and bytes read per pass
     pub agents_scan: i64,
     pub agents_read_kib: usize,
+    /// [agents] watch: learn of log changes from inotify/FSEvents (else poll)
+    pub agents_watch: bool,
     /// [api] agent_details: who gets session ids, paths and titles:
     /// "local" (the Unix socket), "all" or "none"
     pub agent_details: String,
@@ -135,6 +137,7 @@ impl Default for Config {
             agents_retention: 365 * 86400,
             agents_scan: 5,
             agents_read_kib: 4096,
+            agents_watch: true,
             agent_details: "local".into(),
             agent_prices: Vec::new(),
             warnings: Vec::new(),
@@ -437,6 +440,7 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
             "enabled" => cfg.agents = val != "false",
             "scan_seconds" => cfg.agents_scan = whole(key, val, 1, 3600)? as i64,
             "read_kib" => cfg.agents_read_kib = whole(key, val, 64, 1 << 20)? as usize,
+            "watch" => cfg.agents_watch = val != "false",
             _ => {}
         },
         "agent_prices" => crate::features::agent_price_entry(&mut cfg.agent_prices, key, val)?,
@@ -726,10 +730,11 @@ url = "http://192.0.2.10"
         assert_eq!(apply(&mut cfg, "psu_efficiency = 90").unwrap_err(), "line 1: psu_efficiency = 90: out of range (0.1 to 1)");
         apply(
             &mut cfg,
-            "interval = 2\nfsync_seconds = 60\npsu_efficiency = 0.85\n[agents]\nscan_seconds = 10\nread_kib = 8192\n[plug]\nchannel = 1\ninterval = 5\n",
+            "interval = 2\nfsync_seconds = 60\npsu_efficiency = 0.85\n[agents]\nscan_seconds = 10\nread_kib = 8192\nwatch = false\n[plug]\nchannel = 1\ninterval = 5\n",
         )
         .unwrap();
         assert_eq!((cfg.interval, cfg.fsync_seconds, cfg.psu_efficiency, cfg.agents_scan, cfg.agents_read_kib), (2, 60, 0.85, 10, 8192));
+        assert!(!cfg.agents_watch);
         assert_eq!((cfg.plug.channel, cfg.plug.interval), (1, 5));
         // thresholds take any finite number
         apply(&mut cfg, "[thresholds]\ncpu = -5\n").unwrap();

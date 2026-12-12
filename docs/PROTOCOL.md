@@ -382,6 +382,11 @@ included), `kinds` (agents with logs on the host), and:
   `name` (`5h`, `week`), `used_pct`, `resets_at`, `ts`.
 - `spark`: the host's tokens per minute over the last 60 minutes, oldest
   first.
+- `scan`: how the logs are looked at: `mode` (`inotify`, `fsevents` or
+  `poll`), `dirs` (log directories known) and `watched` (of them, those
+  whose changes the system reports), `logs`, and since the daemon started
+  `fs_ops` (stats, opens and directory reads of logs, their directories
+  and OpenCode databases) and `passes`.
 - `unsaved` (only then): why the daemon saves none of its agent totals
   (its agents files are a newer build's format, FORMAT.md); it counts
   from scratch in memory.
