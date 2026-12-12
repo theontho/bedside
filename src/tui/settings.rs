@@ -35,6 +35,17 @@ impl<'c> State<'c> {
             _ => [Some(true), Some(true), Some(true), Some(true), Some(true), Some(false), Some(false), Some(true)],
         };
         self.vscroll = 0;
+        self.save_panels();
+    }
+
+    /// Keep the boxes shown (`1`–`8`, presets) as `panels` in `[btop]`.
+    pub(super) fn save_panels(&mut self) {
+        let show = self.panel_show;
+        if self.look.opts().panels == show {
+            return;
+        }
+        self.look.update_opts(|o| o.panels = show);
+        self.persist_btop_opts();
     }
 
     pub(super) fn toggle_help_opt(&mut self) {
@@ -81,6 +92,7 @@ impl<'c> State<'c> {
         let o = *self.look.opts();
         self.net_sync = o.net_sync;
         self.disk_io_mode = o.io_mode;
+        self.panel_show = o.panels;
         self.net_iface = Some(self.look.text().net_iface.clone()).filter(|i| !i.is_empty());
     }
 

@@ -492,7 +492,7 @@ pub(super) fn meter_line(s: &mut Screen, g: Reg, label: &str, pct: Option<f64>, 
         g.meter_g(s, lw, 0, mw, pct, g.cx.th.used);
     }
     let pt = pct_txt(pct, "n/a");
-    g.text_r(s, lw + mw + 5, 0, &pt, g.cx.pct_style(pct));
+    g.text_r(s, (lw + mw + 5).min(w), 0, &pt, g.cx.pct_style(pct));
     if spark > 0 {
         g.graph_at(
             s,
@@ -504,5 +504,8 @@ pub(super) fn meter_line(s: &mut Screen, g: Reg, label: &str, pct: Option<f64>, 
             graph::Opts { top, color: ColorBy::Value, grad: g.cx.th.used, baseline: Some(g.cx.th.inactive_fg), ..graph::Opts::default() },
         );
     }
-    g.text_r(s, w, 0, right, PLAIN);
+    // too narrow for it (a ticker under 16 columns): label and % only
+    if lw + 6 + rw <= w {
+        g.text_r(s, w, 0, right, PLAIN);
+    }
 }

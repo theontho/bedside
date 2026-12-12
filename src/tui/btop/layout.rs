@@ -1,4 +1,5 @@
-//! Box layouts: which boxes fit, where they go, the tall paged layout.
+//! Box layouts: where the boxes the user has on go, and the page that
+//! scrolls when they need more rows than the window has.
 
 use super::*;
 
@@ -26,17 +27,45 @@ pub struct Plan {
     pub mem: Rect,
     pub disks: Rect,
     pub net: Rect,
-    /// h = 0 when absent (no GPU / no power data, or no room when narrow)
+    /// h = 0 when absent (no GPU box, no power data, or toggled off)
     pub gpu: Rect,
     pub power: Rect,
     /// process and sensors boxes (h = 0 when absent or toggled off)
     pub procs: Rect,
     pub sensors: Rect,
+    /// the footer's row: the rows above it show the page
     pub footer_y: usize,
+    /// the height of the page the boxes are laid out on; taller than
+    /// `footer_y` when the boxes need more rows than the window has, and
+    /// the page then scrolls
+    pub page_h: usize,
 }
 
+impl Plan {
+    /// The boxes with their numbers (`BOX_*`), absent ones with h = 0.
+    pub fn boxes(&self) -> [(usize, Rect); BOX_COUNT] {
+        [
+            (BOX_CPU, self.cpu),
+            (BOX_MEM, self.mem),
+            (BOX_DISKS, self.disks),
+            (BOX_NET, self.net),
+            (BOX_POWER, self.power),
+            (BOX_PROCS, self.procs),
+            (BOX_SENSORS, self.sensors),
+            (BOX_GPU, self.gpu),
+        ]
+    }
+}
+
+/// At most this many rows: no boxes, the unboxed summary lines (the ticker).
+pub const TICKER_MAX_ROWS: usize = 5;
+
+/// Narrower than this: no boxes either (a box needs its border, its title
+/// and some content beside them), the ticker's lines instead.
+pub const BOX_MIN_W: usize = 16;
+
 /// The eight btop boxes, numbered 1–8 (btop's 1–7 plus a dedicated GPU box).
-pub const BOX_COUNT: usize = 8;
+pub const BOX_COUNT: usize = btheme::PANEL_COUNT;
 
 pub const BOX_CPU: usize = 0;
 
@@ -59,10 +88,10 @@ pub const BOX_GPU: usize = 7;
 
 pub(super) const BOX_SUP: [&str; BOX_COUNT] = ["¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "⁸"];
 
-/// Which boxes exist on the host and any user visibility overrides (`1`–`8`).
-/// `show[i] == None` uses the layout's default (all available boxes on but
-/// `8 gpu`; on medium terminals `6 proc` and `7 sensors` start off until
-/// toggled on).
+/// Which boxes exist on the host and the user's visibility choices (`1`–`8`,
+/// `panels` in `[btop]`). `show[i] == None` uses the default: every
+/// available box on but `8 gpu`. The terminal's size never hides a box: a
+/// page that does not fit scrolls.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Opts {
     pub has_gpu: bool,
@@ -78,21 +107,17 @@ impl Opts {
         [true, true, true, true, self.has_power, self.procs, self.sensors, self.has_gpu]
     }
 
-    /// Resolved visibility for each of the 8 numbered boxes at `kind`.
-    /// Never turns every box off (keeps `cpu` if nothing else is visible).
-    pub fn visible(&self, kind: Kind) -> [bool; BOX_COUNT] {
+    /// Resolved visibility for each of the 8 numbered boxes: the user's
+    /// choice, never the size. Never turns every box off (keeps `cpu` if
+    /// nothing else is visible).
+    pub fn visible(&self) -> [bool; BOX_COUNT] {
         let av = self.avail();
         let mut vis = [false; BOX_COUNT];
         for i in 0..BOX_COUNT {
             if !av[i] {
                 continue;
             }
-            let def = match i {
-                BOX_PROCS | BOX_SENSORS => kind != Kind::Medium,
-                BOX_GPU => false,
-                _ => true,
-            };
-            vis[i] = self.show[i].unwrap_or(def);
+            vis[i] = self.show[i].unwrap_or(btheme::panel_default(i));
         }
         if !vis.iter().any(|&v| v) {
             vis[BOX_CPU] = true;
@@ -111,9 +136,12 @@ pub fn plan(w: usize, h: usize, has_gpu: bool, has_power: bool) -> Plan {
     plan_with(w, h, Opts { has_gpu, has_power, show, ..Opts::default() })
 }
 
-/// The kind of layout a size gets.
+/// The kind of layout a size gets. Only the ticker leaves boxes out, and
+/// only when no box can be drawn: at most `TICKER_MAX_ROWS` rows, or
+/// narrower than `BOX_MIN_W` columns. Every other kind shows every box the
+/// user has on, scrolling when they need more rows than the window has.
 pub fn kind_of(w: usize, h: usize) -> Kind {
-    if h < 6 {
+    if h <= TICKER_MAX_ROWS || w < BOX_MIN_W {
         Kind::Ticker
     } else if h < 24 && w >= BARE_BELOW {
         Kind::Strip
@@ -121,8 +149,6 @@ pub fn kind_of(w: usize, h: usize) -> Kind {
         Kind::Wide
     } else if w >= 100 {
         Kind::Medium
-    } else if h < 12 {
-        Kind::Strip
     } else {
         Kind::Narrow
     }
@@ -130,7 +156,14 @@ pub fn kind_of(w: usize, h: usize) -> Kind {
 
 fn empty_plan(kind: Kind, footer_y: usize) -> Plan {
     let r0 = Rect::default();
-    Plan { kind, cpu: r0, mem: r0, disks: r0, net: r0, gpu: r0, power: r0, procs: r0, sensors: r0, footer_y }
+    Plan { kind, cpu: r0, mem: r0, disks: r0, net: r0, gpu: r0, power: r0, procs: r0, sensors: r0, footer_y, page_h: footer_y }
+}
+
+/// A narrow phone screen (under `BARE_BELOW` columns, 16 rows or more,
+/// including when the phone keyboard is up) has a 3-row thumb dock below
+/// the boxes instead of the one-line footer.
+pub fn touch_dock(w: usize, h: usize) -> bool {
+    w < BARE_BELOW && h >= 16 && kind_of(w, h) == Kind::Narrow
 }
 
 pub fn plan_with(w: usize, h: usize, o: Opts) -> Plan {
@@ -138,61 +171,66 @@ pub fn plan_with(w: usize, h: usize, o: Opts) -> Plan {
     if kind == Kind::Ticker {
         return empty_plan(Kind::Ticker, h);
     }
-    // short panes give the footer row to the boxes; narrow phone screens
-    // (< BARE_BELOW cols, >= 16 rows — including when the phone keyboard is up)
-    // reserve 3 rows for a fat thumb dock
-    let footer_h = if h < 12 {
-        0
-    } else if kind == Kind::Narrow && w < BARE_BELOW && h >= 16 {
-        3
-    } else {
-        1
+    let vis = o.visible();
+    let lay = |avail: usize| match kind {
+        Kind::Strip => strip_plan(w, avail, vis),
+        Kind::Wide | Kind::Medium => grid_plan(w, avail, kind, vis),
+        _ => narrow_plan(w, avail, vis),
     };
-    let avail = h - footer_h;
-    let vis = o.visible(kind);
-    if kind == Kind::Strip {
-        return strip_plan(w, avail, vis);
+    // short panes give the footer row to the boxes, unless the page
+    // scrolls: then the footer shows how much is above and below
+    if touch_dock(w, h) {
+        return lay(h - 3);
     }
-    if matches!(kind, Kind::Wide | Kind::Medium) {
-        return grid_plan(w, avail, kind, vis);
+    if h < 12 {
+        let p = lay(h);
+        if p.page_h <= p.footer_y {
+            return p;
+        }
     }
-    // narrow: stacked; boxes join in priority order while their minimum
-    // heights fit, then the rest is shared by weight
-    const ORDER: [usize; 8] = [0, 1, 3, 4, 5, 2, 6, 7]; // cpu mem net gpu power disks procs sensors
+    lay(h - 1)
+}
+
+/// Stacked boxes, full width (narrow windows, phones in portrait): cpu mem
+/// disks net gpu power procs sensors from the top. When every box gets the
+/// height it needs to be readable (`TALL_H`), the window is shared by
+/// weight; otherwise the boxes get those heights on a taller page that
+/// scrolls, so no box is dropped or squeezed.
+fn narrow_plan(w: usize, avail: usize, vis: [bool; BOX_COUNT]) -> Plan {
     const MINS: [usize; 8] = [8, 4, 4, 5, 5, 5, 6, 5]; // cpu mem disks net gpu power procs sensors
     const WEIGHTS: [usize; 8] = [30, 14, 12, 14, 15, 15, 24, 14];
     let present = [vis[BOX_CPU], vis[BOX_MEM], vis[BOX_DISKS], vis[BOX_NET], vis[BOX_GPU], vis[BOX_POWER], vis[BOX_PROCS], vis[BOX_SENSORS]];
-    let mut on = [false; 8];
-    let mut used = 0;
-    for i in ORDER {
-        if !present[i] || (used > 0 && used + MINS[i] > avail) {
-            continue;
-        }
-        on[i] = true;
-        used += MINS[i].min(avail);
-    }
-    let wsum: usize = (0..8).filter(|&i| on[i]).map(|i| WEIGHTS[i]).sum();
-    let spare = avail.saturating_sub(used);
+    let tall: usize = present.iter().zip(TALL_H).map(|(&on, th)| if on { th } else { 0 }).sum();
     let mut hs = [0usize; 8];
-    let mut left = spare;
-    let mut first_on = None;
-    for i in 0..8 {
-        if on[i] {
-            if first_on.is_none() {
-                first_on = Some(i);
-            }
-            let extra = (spare * WEIGHTS[i]).checked_div(wsum).unwrap_or(0);
-            hs[i] = MINS[i].min(avail) + extra;
-            left -= extra;
+    let page_h = if tall > avail {
+        for i in 0..8 {
+            hs[i] = if present[i] { TALL_H[i] } else { 0 };
         }
-    }
-    if let Some(fi) = first_on {
-        hs[fi] += left;
-    }
+        tall
+    } else {
+        // every MINS[i] <= TALL_H[i], so the minimums fit too
+        let used: usize = (0..8).filter(|&i| present[i]).map(|i| MINS[i]).sum();
+        let wsum: usize = (0..8).filter(|&i| present[i]).map(|i| WEIGHTS[i]).sum();
+        let spare = avail - used;
+        let mut left = spare;
+        let mut first_on = None;
+        for i in 0..8 {
+            if present[i] {
+                first_on.get_or_insert(i);
+                let extra = (spare * WEIGHTS[i]).checked_div(wsum).unwrap_or(0);
+                hs[i] = MINS[i] + extra;
+                left -= extra;
+            }
+        }
+        if let Some(fi) = first_on {
+            hs[fi] += left;
+        }
+        avail
+    };
     let mut rects = [Rect::default(); 8];
     let mut y = 0;
     for i in 0..8 {
-        rects[i] = Rect { x: 0, y, w: if on[i] { w } else { 0 }, h: hs[i] };
+        rects[i] = Rect { x: 0, y, w: if present[i] { w } else { 0 }, h: hs[i] };
         y += hs[i];
     }
     Plan {
@@ -206,6 +244,7 @@ pub fn plan_with(w: usize, h: usize, o: Opts) -> Plan {
         procs: rects[6],
         sensors: rects[7],
         footer_y: avail,
+        page_h,
     }
 }
 
@@ -230,11 +269,21 @@ fn split_weights<const N: usize>(total: usize, weights: [usize; N]) -> [usize; N
     out
 }
 
+/// The grid's minimum heights: the CPU box, the mem/disks/net band (mem
+/// over disks when stacked), the gpu/power/sensors band and the process
+/// column. A window shorter than they need gets a page this tall.
+const GRID_CPU_MIN: usize = 7;
+const GRID_MID_MIN: usize = 6;
+const GRID_STACKED_MID_MIN: usize = 10;
+const GRID_BOT_MIN: usize = 6;
+const GRID_PROCS_MIN: usize = 10;
+
 /// Wide (`w >= 150`) and Medium (`100 <= w < 150`) grid layout supporting
 /// arbitrary subsets of visible panels (`1`–`8`): CPU across the top,
 /// processes on the right at full body height, mem/disks/net in the middle
 /// left band and gpu/power/sensors in the bottom left band. Hidden panels
-/// give their space to the remaining visible boxes.
+/// give their space to the remaining visible boxes. When `avail` rows are
+/// fewer than the boxes' minimums, the grid is laid out on a page that tall.
 fn grid_plan(w: usize, avail: usize, kind: Kind, vis: [bool; BOX_COUNT]) -> Plan {
     let has_gpu = vis[BOX_GPU];
     let wide = kind == Kind::Wide;
@@ -246,28 +295,26 @@ fn grid_plan(w: usize, avail: usize, kind: Kind, vis: [bool; BOX_COUNT]) -> Plan
     let has_body = has_left || has_right;
     let stacked_mid = !wide && vis[BOX_MEM] && vis[BOX_DISKS] && vis[BOX_NET];
 
-    let min_body = match (has_mid, has_bot) {
-        (true, true) => {
-            if stacked_mid {
-                9
-            } else {
-                6
-            }
-        }
-        (true, false) if stacked_mid => 6,
-        _ => 3,
+    let mid_min = match (has_mid, stacked_mid) {
+        (false, _) => 0,
+        (true, true) => GRID_STACKED_MID_MIN,
+        (true, false) => GRID_MID_MIN,
     };
+    let bot_min = if has_bot { GRID_BOT_MIN } else { 0 };
+    let min_body = (mid_min + bot_min).max(if has_right { GRID_PROCS_MIN } else { 0 });
+    let cpu_min = if has_top { GRID_CPU_MIN } else { 0 };
+    let page_h = avail.max(cpu_min + min_body);
     let ch = if !has_top {
         0
     } else if !has_body {
-        avail
+        page_h
     } else {
-        let max_ch = avail.saturating_sub(min_body).max(3);
-        let want = if has_bot { (avail * if wide { 34 } else { 32 } / 100).max(10) } else { (avail * 45 / 100).max(10) };
-        want.min(max_ch)
+        let want = if has_bot { (page_h * if wide { 34 } else { 32 } / 100).max(10) } else { (page_h * 45 / 100).max(10) };
+        want.min(page_h - min_body)
     };
-    let rest = avail - ch;
+    let rest = page_h - ch;
     let mut p = empty_plan(kind, avail);
+    p.page_h = page_h;
     if has_top {
         p.cpu = Rect { x: 0, y: 0, w, h: ch };
     }
@@ -295,7 +342,6 @@ fn grid_plan(w: usize, avail: usize, kind: Kind, vis: [bool; BOX_COUNT]) -> Plan
         (true, false) => (rest, 0),
         (false, true) => (0, rest),
         (true, true) => {
-            let min_m = if stacked_mid { 6 } else { 3 };
             let pct = if stacked_mid {
                 52
             } else if has_right || vis[BOX_SENSORS] {
@@ -303,7 +349,7 @@ fn grid_plan(w: usize, avail: usize, kind: Kind, vis: [bool; BOX_COUNT]) -> Plan
             } else {
                 52
             };
-            let m = (rest * pct / 100).clamp(min_m, rest.saturating_sub(3));
+            let m = (rest * pct / 100).clamp(mid_min, rest - bot_min);
             (m, rest - m)
         }
         (false, false) => (0, 0),
@@ -357,47 +403,91 @@ fn grid_plan(w: usize, avail: usize, kind: Kind, vis: [bool; BOX_COUNT]) -> Plan
     p
 }
 
-/// One row of boxes, full height: cpu, mem, disks, net, power, procs,
-/// sensors, gpu. Boxes join in priority order while their minimum widths
-/// fit; the spare width is shared by weight.
+/// Rows of boxes side by side (short, wide panes): cpu, mem, disks, net,
+/// power, procs, sensors, gpu. Boxes fill a row in priority order while
+/// their minimum widths fit, then start the next row; each row shares its
+/// spare width by weight. One row takes the whole height. More rows share
+/// it when each gets `STRIP_ROW_H` rows or more, else they are that tall
+/// (or the window's height, if less) on a page that scrolls.
 fn strip_plan(w: usize, avail: usize, vis: [bool; BOX_COUNT]) -> Plan {
     const MINS: [usize; 8] = [30, 22, 22, 22, 24, 44, 28, 26]; // cpu mem disks net power procs sensors gpu
     const WEIGHTS: [usize; 8] = [60, 16, 12, 14, 14, 40, 18, 18];
+    // the fewest rows each box needs (the process box: a header and 3 rows)
+    const HMIN: [usize; 8] = [5, 5, 5, 5, 5, 6, 5, 5];
     const ORDER: [usize; 8] = [0, 1, 3, 7, 4, 2, 5, 6];
-    let mut on = [false; 8];
-    let mut used = 0;
-    for i in ORDER {
-        if !vis[i] || (used > 0 && used + MINS[i] > w) {
-            continue;
-        }
-        on[i] = true;
-        used += MINS[i].min(w);
-    }
-    let wsum: usize = (0..8).filter(|&i| on[i]).map(|i| WEIGHTS[i]).sum();
-    let spare = w.saturating_sub(used);
-    let mut ws = [0usize; 8];
-    let mut left = spare;
-    let mut first_on = None;
-    for i in 0..8 {
-        if on[i] {
-            if first_on.is_none() {
-                first_on = Some(i);
-            }
-            let extra = (spare * WEIGHTS[i]).checked_div(wsum).unwrap_or(0);
-            ws[i] = MINS[i].min(w) + extra;
-            left -= extra;
-        }
-    }
-    if let Some(fi) = first_on {
-        ws[fi] += left;
-    }
     // drawn left to right in box order, with the GPU after the network
     const XORDER: [usize; 8] = [0, 1, 2, 3, 7, 4, 5, 6];
+    const STRIP_ROW_H: usize = 9;
+    const STRIP_PAGE_ROW_H: usize = 12;
+    let mut row = [usize::MAX; 8];
+    let mut nrows = 0;
+    let mut used = 0;
+    for i in ORDER {
+        if !vis[i] {
+            continue;
+        }
+        let m = MINS[i].min(w);
+        if used > 0 && used + m > w {
+            nrows += 1;
+            used = 0;
+        }
+        row[i] = nrows;
+        used += m;
+    }
+    nrows += 1;
+    // widths, row by row
+    let mut ws = [0usize; 8];
+    for r in 0..nrows {
+        let on = |i: usize| row[i] == r;
+        let used: usize = (0..8).filter(|&i| on(i)).map(|i| MINS[i].min(w)).sum();
+        let wsum: usize = (0..8).filter(|&i| on(i)).map(|i| WEIGHTS[i]).sum();
+        let spare = w.saturating_sub(used);
+        let mut left = spare;
+        let mut first_on = None;
+        for i in 0..8 {
+            if on(i) {
+                first_on.get_or_insert(i);
+                let extra = (spare * WEIGHTS[i]).checked_div(wsum).unwrap_or(0);
+                ws[i] = MINS[i].min(w) + extra;
+                left -= extra;
+            }
+        }
+        if let Some(fi) = first_on {
+            ws[fi] += left;
+        }
+    }
+    // heights, row by row
+    let mut row_min = [0usize; 8];
+    for i in 0..8 {
+        if row[i] < nrows {
+            row_min[row[i]] = row_min[row[i]].max(HMIN[i]);
+        }
+    }
+    let mut rh = [0usize; 8];
+    if nrows == 1 {
+        rh[0] = avail.max(row_min[0]);
+    } else if nrows * STRIP_ROW_H <= avail {
+        for (r, h) in rh.iter_mut().enumerate().take(nrows) {
+            *h = avail / nrows + usize::from(r < avail % nrows);
+        }
+    } else {
+        for r in 0..nrows {
+            rh[r] = row_min[r].max(avail.min(STRIP_PAGE_ROW_H));
+        }
+    }
+    let mut ry = [0usize; 8];
+    for r in 1..nrows {
+        ry[r] = ry[r - 1] + rh[r - 1];
+    }
+    let page_h = ry[nrows - 1] + rh[nrows - 1];
     let mut rects = [Rect::default(); 8];
-    let mut x = 0;
+    let mut x = [0usize; 8];
     for i in XORDER {
-        rects[i] = Rect { x, y: 0, w: ws[i], h: if on[i] { avail } else { 0 } };
-        x += ws[i];
+        if row[i] < nrows {
+            let r = row[i];
+            rects[i] = Rect { x: x[r], y: ry[r], w: ws[i], h: rh[r] };
+            x[r] += ws[i];
+        }
     }
     Plan {
         kind: Kind::Strip,
@@ -410,6 +500,7 @@ fn strip_plan(w: usize, avail: usize, vis: [bool; BOX_COUNT]) -> Plan {
         procs: rects[5],
         sensors: rects[6],
         footer_y: avail,
+        page_h,
     }
 }
 
@@ -418,34 +509,3 @@ fn strip_plan(w: usize, avail: usize, vis: [bool; BOX_COUNT]) -> Plan {
 /// much (a phone in portrait, a short split) gets a page this tall that
 /// scrolls, instead of dropping or squeezing boxes.
 const TALL_H: [usize; 8] = [14, 8, 7, 8, 9, 9, 14, 9];
-
-/// The narrow plan as a page taller than `avail` rows, or None when the
-/// boxes fit (the normal narrow plan is used). Depends on the size and the
-/// boxes present only, like every plan.
-pub fn tall_plan(w: usize, avail: usize, o: Opts) -> Option<Plan> {
-    let vis = o.visible(Kind::Narrow);
-    let present = [vis[BOX_CPU], vis[BOX_MEM], vis[BOX_DISKS], vis[BOX_NET], vis[BOX_GPU], vis[BOX_POWER], vis[BOX_PROCS], vis[BOX_SENSORS]];
-    let total: usize = present.iter().zip(TALL_H).map(|(&on, th)| if on { th } else { 0 }).sum();
-    if total <= avail {
-        return None;
-    }
-    let mut rects = [Rect::default(); 8];
-    let mut y = 0;
-    for i in 0..8 {
-        let hh = if present[i] { TALL_H[i] } else { 0 };
-        rects[i] = Rect { x: 0, y, w: if present[i] { w } else { 0 }, h: hh };
-        y += hh;
-    }
-    Some(Plan {
-        kind: Kind::Narrow,
-        cpu: rects[0],
-        mem: rects[1],
-        disks: rects[2],
-        net: rects[3],
-        gpu: rects[4],
-        power: rects[5],
-        procs: rects[6],
-        sensors: rects[7],
-        footer_y: total,
-    })
-}
