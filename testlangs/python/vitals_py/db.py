@@ -137,7 +137,11 @@ class Db:
 
     def _wal_reset(self) -> None:
         self.close_fd()
-        self.wal_fd = os.open(self._wal_path(), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND | os.O_CLOEXEC, 0o600)
+        self.wal_fd = os.open(
+            self._wal_path(),
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND | util.O_CLOEXEC | util.O_BINARY,
+            0o600,
+        )
         self.wal_buf.clear()
         self.wal_bytes = 0
         self._wal_header()

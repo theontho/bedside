@@ -1,14 +1,11 @@
 #include "proto.h"
 
 #include <errno.h>
-#include <fcntl.h>
-#include <netdb.h>
-#include <poll.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
+#ifndef _WIN32
 #include <sys/un.h>
-#include <unistd.h>
+#endif
 
 size_t frame_begin(buf_t *b, uint8_t ty) {
     size_t at = b->len;
@@ -141,49 +138,52 @@ void result_to_frame(const result_t *res, rframe_t *f, buf_t *own) {
 
 /* ------------------------------------------------------------ connections */
 
-static bool connect_timeout(int fd, const struct sockaddr *addr, socklen_t len, int ms) {
-    int fl = fcntl(fd, F_GETFL);
-    fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+static bool connect_timeout(vsock_t fd, const struct sockaddr *addr, socklen_t len, int ms) {
+    sock_set_nonblock(fd, true);
     bool ok = false;
     if (connect(fd, addr, len) == 0) {
         ok = true;
-    } else if (errno == EINPROGRESS) {
-        struct pollfd p = {fd, POLLOUT, 0};
-        if (poll(&p, 1, ms) > 0) {
-            int err = 0;
-            socklen_t el = sizeof err;
-            getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el);
-            ok = err == 0;
+    } else if (sock_inprogress()) {
+        vpollfd_t p = {fd, POLLOUT, 0};
+        if (sock_poll(&p, 1, ms) > 0) {
+            ok = sock_get_error(fd) == 0;
         }
     }
-    fcntl(fd, F_SETFL, fl);
+    sock_set_nonblock(fd, false);
     return ok;
 }
 
-static int connect_unix(const char *path) {
+#ifndef _WIN32
+static vsock_t connect_unix(const char *path) {
     struct sockaddr_un sa;
     memset(&sa, 0, sizeof sa);
     sa.sun_family = AF_UNIX;
     if (strlen(path) >= sizeof sa.sun_path) return -1;
     strcpy(sa.sun_path, path);
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    vsock_t fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return -1;
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    sock_set_cloexec(fd);
     if (connect(fd, (struct sockaddr *)&sa, sizeof sa) != 0) {
-        close(fd);
+        sock_close(fd);
         return -1;
     }
     return fd;
 }
+#endif
 
-int proto_connect(const char *addr) {
+vsock_t proto_connect(const char *addr) {
+    sock_init();
+#ifdef _WIN32
+    if (win_is_local_addr(addr)) return win_pipe_connect(addr);
+#else
     const char *path = addr;
     if (starts_with(addr, "unix:")) path = addr + 5;
     if (path[0] == '/' || path[0] == '.') return connect_unix(path);
+#endif
     char host[256], port[16] = "7777";
     const char *colon = strrchr(addr, ':');
     size_t hl = colon ? (size_t)(colon - addr) : strlen(addr);
-    if (hl >= sizeof host) return -1;
+    if (hl >= sizeof host) return VSOCK_INVALID;
     memcpy(host, addr, hl);
     host[hl] = 0;
     if (colon) snprintf(port, sizeof port, "%s", colon + 1);
@@ -195,36 +195,42 @@ int proto_connect(const char *addr) {
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof hints);
     hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(h, port, &hints, &res) != 0 || !res) return -1;
-    int out = -1;
+    if (getaddrinfo(h, port, &hints, &res) != 0 || !res) return VSOCK_INVALID;
+    vsock_t out = VSOCK_INVALID;
     for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
-        int fd = socket(ai->ai_family, SOCK_STREAM, 0);
+#ifdef _WIN32
+        SOCKET s = socket(ai->ai_family, SOCK_STREAM, 0);
+        if (s == INVALID_SOCKET) continue;
+        vsock_t fd = (vsock_t)s;
+#else
+        vsock_t fd = socket(ai->ai_family, SOCK_STREAM, 0);
         if (fd < 0) continue;
-        if (connect_timeout(fd, ai->ai_addr, ai->ai_addrlen, 3000)) {
+#endif
+        if (connect_timeout(fd, ai->ai_addr, (socklen_t)ai->ai_addrlen, 3000)) {
             out = fd;
             break;
         }
-        close(fd);
+        sock_close(fd);
     }
     freeaddrinfo(res);
-    if (out >= 0) fcntl(out, F_SETFD, FD_CLOEXEC);
+    if (out != VSOCK_INVALID) sock_set_cloexec(out);
     return out;
 }
 
-void conn_init(conn_t *c, int fd) {
+void conn_init(conn_t *c, vsock_t fd) {
     memset(c, 0, sizeof *c);
     c->fd = fd;
 }
 
 void conn_close(conn_t *c) {
-    if (c->fd >= 0) close(c->fd);
-    c->fd = -1;
+    if (c->fd != VSOCK_INVALID) sock_close(c->fd);
+    c->fd = VSOCK_INVALID;
     buf_free(&c->in);
     c->start = 0;
 }
 
 int conn_send(conn_t *c, const void *p, size_t n) {
-    int r = write_all(c->fd, p, n);
+    int r = sock_write_all(c->fd, p, n);
     if (r) c->broken = true;
     return r;
 }
@@ -250,13 +256,13 @@ int conn_fill(conn_t *c, int timeout_ms) {
         c->in.len = rest;
         c->start = 0;
     }
-    struct pollfd p = {c->fd, POLLIN, 0};
-    int pr = poll(&p, 1, timeout_ms);
+    vpollfd_t p = {c->fd, POLLIN, 0};
+    int pr = sock_poll(&p, 1, timeout_ms);
     if (pr == 0) return -2;
     if (pr < 0) return -1;
     buf_reserve(&c->in, 65536);
-    ssize_t k = read(c->fd, c->in.p + c->in.len, c->in.cap - c->in.len);
-    if (k < 0 && (errno == EINTR || errno == EAGAIN)) return 1;
+    ssize_t k = sock_read(c->fd, c->in.p + c->in.len, c->in.cap - c->in.len);
+    if (k < 0 && sock_wouldblock()) return 1;
     if (k <= 0) return 0;
     c->in.len += (size_t)k;
     return 1;

@@ -25,8 +25,10 @@
 ## 783f5bc overflowed a u16 year on a far-future 'j' `since`; fixed in Zig
 ## e778660, whose sorted summary order this file also follows).
 
-import std/[json, options, math, strutils, posix, algorithm]
+import std/[json, options, math, strutils, algorithm]
 import sys, codec, store, parse, config, collect, series, jobs_tree
+when not isWindows:
+  import std/posix
 when isLinux:
   import nvml
 when isMacos:
@@ -135,9 +137,12 @@ var profNs*: array[8, uint64]   ## per-phase thread CPU time for `bench-jobs`
 const profNames* = ["leases", "discover", "cgroups", "nvml", "files", "other", "nv.procs", "nv.util"]
 
 proc cpuNs(): uint64 =
-  var ts: Timespec
-  discard clock_gettime(CLOCK_THREAD_CPUTIME_ID, ts)
-  uint64(ts.tv_sec) * 1_000_000_000'u64 + uint64(ts.tv_nsec)
+  when isWindows:
+    monoNs()
+  else:
+    var ts: Timespec
+    discard clock_gettime(CLOCK_THREAD_CPUTIME_ID, ts)
+    uint64(ts.tv_sec) * 1_000_000_000'u64 + uint64(ts.tv_nsec)
 
 proc mark(slot: int, t: var uint64) =
   let n = cpuNs()
@@ -555,14 +560,15 @@ proc liveJson(b: var string, j: Job, now: int64) =
 
 # ---------------------------------------------------------------- tracker
 
-proc openRead(p: string): cint = posix.open(p.cstring, O_RDONLY or O_CLOEXEC)
+when not isWindows:
+  proc openRead(p: string): cint = posix.open(p.cstring, O_RDONLY or O_CLOEXEC)
 
 proc appendFile(path: string, data: string): bool =
-  let fd = posix.open(path.cstring, O_WRONLY or O_CREAT or O_APPEND or O_CLOEXEC, 0o600)
-  if fd < 0: return false
-  result = writeAllFd(fd, data)
-  discard fsyncFull(fd)
-  discard posix.close(fd)
+  var fd = openWriteAppend(path)
+  if not fileValid(fd): return false
+  result = writeAllFile(fd, data)
+  discard fsyncFile(fd)
+  closeFile(fd)
 
 proc clearBlock(j: Job, start: int64) =
   j.blockStart = start
@@ -571,9 +577,10 @@ proc clearBlock(j: Job, start: int64) =
   j.blockUsed = false
 
 proc closeJob(j: Job) =
-  for fd in j.fds.mitems:
-    if fd >= 0: discard posix.close(fd)
-    fd = -1
+  when not isWindows:
+    for fd in j.fds.mitems:
+      if fd >= 0: discard posix.close(fd)
+      fd = -1
 
 proc flushBlock(t: Tracker, j: Job) =
   ## Append the job's current block to jobs/<day>.vjs (framed, CRC-checked).
@@ -1186,8 +1193,7 @@ proc writeJson*(t: Tracker, outp: var string, since: int64) =
     outp.add "]}"
     return
   # agent-coord is optional: say whether its state file exists
-  var st: posix.Stat
-  let found = posix.stat(cstring(t.cfg.agentCoordDir & "/state.json"), st) == 0
+  let found = fileSize(t.cfg.agentCoordDir & "/state.json") >= 0
   outp.add(if found: "],\"agent_coord\":true}" else: "],\"agent_coord\":false}")
 
 proc series*(t: Tracker, key: string, res: var QResult): bool =

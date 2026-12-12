@@ -1,5 +1,6 @@
-//! Thin libc wrappers. Zig 0.17's std.posix no longer exposes most syscalls
-//! directly and std.Io needs an event loop, so vitals talks to libc itself.
+//! Thin OS wrappers. Zig 0.17's std.posix no longer exposes most syscalls
+//! directly and std.Io needs an event loop, so vitals talks to libc on Unix
+//! and Win32 / Winsock2 on Windows.
 const std = @import("std");
 const builtin = @import("builtin");
 pub const c = std.c;
@@ -7,16 +8,171 @@ const Allocator = std.mem.Allocator;
 
 pub const is_linux = builtin.os.tag == .linux;
 pub const is_macos = builtin.os.tag.isDarwin();
+pub const is_windows = builtin.os.tag == .windows;
+pub const win = if (is_windows) @import("win.zig") else struct {};
+
+pub const Fd = if (is_windows) win.HANDLE else c.fd_t;
+pub const invalid_fd: Fd = if (is_windows) win.INVALID_HANDLE_VALUE else -1;
+
+pub fn isValidFd(fd: Fd) bool {
+    return if (is_windows) fd != win.INVALID_HANDLE_VALUE else fd >= 0;
+}
+
+pub fn stdinFd() Fd {
+    return if (is_windows) win.GetStdHandle(win.STD_INPUT_HANDLE) else 0;
+}
+
+pub fn stdoutFd() Fd {
+    return if (is_windows) win.GetStdHandle(win.STD_OUTPUT_HANDLE) else 1;
+}
+
+pub fn stderrFd() Fd {
+    return if (is_windows) win.GetStdHandle(win.STD_ERROR_HANDLE) else 2;
+}
+
+pub fn isTty(fd: Fd) bool {
+    return if (is_windows) win.isConsole(fd) else c.isatty(fd) != 0;
+}
+
+pub const Sock = if (is_windows) win.SOCKET else c.fd_t;
+pub const invalid_sock: Sock = if (is_windows) win.INVALID_SOCKET else -1;
+
+pub fn isValidSock(s: Sock) bool {
+    return if (is_windows) s != win.INVALID_SOCKET else s >= 0;
+}
+
+pub const PollFd = if (is_windows) win.WSAPOLLFD else c.pollfd;
+
+pub const POLL = if (is_windows) struct {
+    pub const IN: i16 = win.POLLIN;
+    pub const OUT: i16 = win.POLLOUT;
+    pub const ERR: i16 = win.POLLERR;
+    pub const HUP: i16 = win.POLLHUP;
+    pub const NVAL: i16 = win.POLLNVAL;
+} else c.POLL;
+
+pub fn sockPollFd(s: Sock, events: i16) PollFd {
+    if (comptime is_windows) {
+        return .{ .fd = if (s == win.INVALID_SOCKET) -1 else @bitCast(s), .events = events, .revents = 0 };
+    } else {
+        return .{ .fd = s, .events = events, .revents = 0 };
+    }
+}
+
+pub fn poll(fds: []PollFd, timeout_ms: c_int) c_int {
+    if (comptime is_windows) {
+        return win.poll(fds, timeout_ms);
+    } else {
+        return c.poll(fds.ptr, @intCast(fds.len), timeout_ms);
+    }
+}
+
+pub fn sockClose(s: Sock) void {
+    if (comptime is_windows) {
+        if (s != win.INVALID_SOCKET) _ = win.closesocket(s);
+    } else {
+        if (s >= 0) _ = c.close(s);
+    }
+}
+
+pub fn sockSetNonblock(s: Sock, nb: bool) void {
+    if (comptime is_windows) {
+        win.setNonblock(s, nb);
+    } else {
+        const fl = c.fcntl(s, c.F.GETFL);
+        const bit = @as(c_int, @bitCast(c.O{ .NONBLOCK = true }));
+        _ = c.fcntl(s, c.F.SETFL, if (nb) (fl | bit) else (fl & ~bit));
+    }
+}
+
+pub fn sockSetCloexec(s: Sock) void {
+    if (comptime !is_windows) {
+        _ = c.fcntl(s, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+    }
+}
+
+/// Non-blocking-friendly socket read: >0 bytes, 0 EOF, -1 error, -2 wouldblock/intr.
+pub fn sockReadRaw(s: Sock, buf: []u8) isize {
+    if (comptime is_windows) {
+        const n = win.recv(s, buf.ptr, @intCast(@min(buf.len, std.math.maxInt(c_int))), 0);
+        if (n >= 0) return @intCast(n);
+        const e = win.WSAGetLastError();
+        if (e == win.WSAEWOULDBLOCK or e == win.WSAEINTR) return -2;
+        return -1;
+    } else {
+        const n = c.read(s, buf.ptr, buf.len);
+        if (n >= 0) return n;
+        const e = errnoValue();
+        if (e == .AGAIN or e == .INTR) return -2;
+        return -1;
+    }
+}
+
+/// Non-blocking-friendly socket write: >0 bytes, -1 error, -2 wouldblock/intr.
+pub fn sockWriteRaw(s: Sock, data: []const u8) isize {
+    if (comptime is_windows) {
+        // Cap per-call send size on Winsock2: AFD allows a single send() to
+        // exceed SO_SNDBUF when buffered == 0, which would absorb multi-MiB
+        // answers into non-paged kernel pool instead of returning WSAEWOULDBLOCK.
+        const n = win.send(s, data.ptr, @intCast(@min(data.len, 65536)), 0);
+        if (n >= 0) return @intCast(n);
+        const e = win.WSAGetLastError();
+        if (e == win.WSAEWOULDBLOCK or e == win.WSAEINTR) return -2;
+        return -1;
+    } else {
+        const n = c.write(s, data.ptr, data.len);
+        if (n >= 0) return n;
+        const e = errnoValue();
+        if (e == .AGAIN or e == .INTR) return -2;
+        return -1;
+    }
+}
+
+pub fn sockWriteAll(s: Sock, data: []const u8) Error!void {
+    if (comptime is_windows) {
+        var off: usize = 0;
+        while (off < data.len) {
+            const n = win.send(s, data[off..].ptr, @intCast(@min(data.len - off, std.math.maxInt(c_int))), 0);
+            if (n <= 0) {
+                const e = win.WSAGetLastError();
+                if (e == win.WSAEINTR) continue;
+                return error.Sys;
+            }
+            off += @intCast(n);
+        }
+    } else {
+        return writeAll(s, data);
+    }
+}
+
+pub fn sockPair() Error![2]Sock {
+    if (comptime is_windows) {
+        return win.tcpPair() catch error.Sys;
+    } else {
+        var fds: [2]c.fd_t = undefined;
+        if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &fds) != 0) return error.Sys;
+        return fds;
+    }
+}
 
 pub const Error = error{ NotFound, Exists, Access, Sys, NameTooLong, OutOfMemory };
 
 pub fn errnoErr() Error {
-    return switch (@as(c.E, @enumFromInt(c._errno().*))) {
-        .NOENT => error.NotFound,
-        .EXIST => error.Exists,
-        .ACCES, .PERM => error.Access,
-        else => error.Sys,
-    };
+    if (comptime is_windows) {
+        return switch (win.GetLastError()) {
+            win.ERROR_FILE_NOT_FOUND, win.ERROR_PATH_NOT_FOUND => error.NotFound,
+            win.ERROR_ALREADY_EXISTS => error.Exists,
+            win.ERROR_ACCESS_DENIED => error.Access,
+            else => error.Sys,
+        };
+    } else {
+        return switch (@as(c.E, @enumFromInt(c._errno().*))) {
+            .NOENT => error.NotFound,
+            .EXIST => error.Exists,
+            .ACCES, .PERM => error.Access,
+            else => error.Sys,
+        };
+    }
 }
 
 pub fn errnoValue() c.E {
@@ -38,22 +194,85 @@ pub fn fmtz(buf: []u8, comptime f: []const u8, args: anytype) Error![:0]const u8
     return buf[0..s.len :0];
 }
 
-pub fn openRead(path: [:0]const u8) Error!c.fd_t {
-    const fd = c.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
-    if (fd < 0) return errnoErr();
-    return fd;
+pub const OpenOpts = struct {
+    ACCMODE: enum { RDONLY, WRONLY, RDWR } = .RDONLY,
+    CREAT: bool = false,
+    TRUNC: bool = false,
+    APPEND: bool = false,
+};
+
+pub fn openRead(path: [:0]const u8) Error!Fd {
+    if (comptime is_windows) {
+        var wbuf: [1024]u16 = undefined;
+        const wp = try win.toWide(&wbuf, path);
+        const h = win.CreateFileW(wp.ptr, win.GENERIC_READ, win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE, null, win.OPEN_EXISTING, win.FILE_ATTRIBUTE_NORMAL, null);
+        if (h == win.INVALID_HANDLE_VALUE) return errnoErr();
+        return h;
+    } else {
+        const fd = c.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+        if (fd < 0) return errnoErr();
+        return fd;
+    }
 }
 
-pub fn openFlags(path: [:0]const u8, flags: c.O, mode: c.mode_t) Error!c.fd_t {
-    var f = flags;
-    f.CLOEXEC = true;
-    const fd = c.open(path.ptr, f, mode);
-    if (fd < 0) return errnoErr();
-    return fd;
+pub fn openFlags(path: [:0]const u8, flags: OpenOpts, mode: u32) Error!Fd {
+    if (comptime is_windows) {
+        var wbuf: [1024]u16 = undefined;
+        const wp = try win.toWide(&wbuf, path);
+        var access: u32 = switch (flags.ACCMODE) {
+            .RDONLY => win.GENERIC_READ,
+            .WRONLY => if (flags.APPEND and !flags.TRUNC) win.FILE_APPEND_DATA else win.GENERIC_WRITE,
+            .RDWR => win.GENERIC_READ | win.GENERIC_WRITE,
+        };
+        if (flags.APPEND and flags.ACCMODE == .WRONLY and flags.TRUNC) access = win.GENERIC_WRITE;
+        const disp: u32 = if (flags.CREAT and flags.TRUNC)
+            win.CREATE_ALWAYS
+        else if (flags.CREAT)
+            win.OPEN_ALWAYS
+        else
+            win.OPEN_EXISTING;
+        const h = win.CreateFileW(wp.ptr, access, win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE, null, disp, win.FILE_ATTRIBUTE_NORMAL, null);
+        if (h == win.INVALID_HANDLE_VALUE) return errnoErr();
+        if (flags.APPEND) {
+            _ = win.SetFilePointerEx(h, 0, null, win.FILE_END);
+        }
+        return h;
+    } else {
+        const f = c.O{
+            .ACCMODE = switch (flags.ACCMODE) {
+                .RDONLY => .RDONLY,
+                .WRONLY => .WRONLY,
+                .RDWR => .RDWR,
+            },
+            .CREAT = flags.CREAT,
+            .TRUNC = flags.TRUNC,
+            .APPEND = flags.APPEND,
+            .CLOEXEC = true,
+        };
+        const fd = c.open(path.ptr, f, @as(c.mode_t, @intCast(mode)));
+        if (fd < 0) return errnoErr();
+        return fd;
+    }
 }
 
-pub fn close(fd: c.fd_t) void {
-    _ = c.close(fd);
+pub fn close(fd: Fd) void {
+    if (comptime is_windows) {
+        if (fd != win.INVALID_HANDLE_VALUE) _ = win.CloseHandle(fd);
+    } else {
+        _ = c.close(fd);
+    }
+}
+
+const unix_flock = if (!is_windows) @extern(*const fn (c.fd_t, c_int) callconv(.c) c_int, .{ .name = "flock" }) else undefined;
+
+/// Non-blocking exclusive advisory lock on an open file descriptor/handle.
+pub fn tryLockExclusive(fd: Fd) bool {
+    if (comptime is_windows) {
+        var ov: win.OVERLAPPED = .{};
+        return win.LockFileEx(fd, win.LOCKFILE_EXCLUSIVE_LOCK | win.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov) != 0;
+    } else {
+        return unix_flock(fd, std.posix.LOCK.EX | std.posix.LOCK.NB) == 0;
+    }
 }
 
 /// One pread at offset 0, for files the kernel generates whole on each read:
@@ -62,53 +281,92 @@ pub fn close(fd: c.fd_t) void {
 /// the extra pread that preadAll makes to see end of file (about 0.3 to
 /// 0.8 us each on /proc) would only return 0. Not for multi-record files
 /// such as /proc/stat or /proc/diskstats, where a read can stop at a page.
-pub fn preadOnce(fd: c.fd_t, buf: []u8) Error![]u8 {
-    while (true) {
-        const r = c.pread(fd, buf.ptr, buf.len, 0);
-        if (r < 0) {
-            if (errnoValue() == .INTR) continue;
-            return errnoErr();
+pub fn preadOnce(fd: Fd, buf: []u8) Error![]u8 {
+    if (comptime is_windows) {
+        const n = try readAt(fd, buf, 0);
+        return buf[0..n];
+    } else {
+        while (true) {
+            const r = c.pread(fd, buf.ptr, buf.len, 0);
+            if (r < 0) {
+                if (errnoValue() == .INTR) continue;
+                return errnoErr();
+            }
+            return buf[0..@intCast(r)];
         }
-        return buf[0..@intCast(r)];
     }
 }
 
 /// pread at offset 0 into buf; /proc and sysfs regenerate content on each read.
-pub fn preadAll(fd: c.fd_t, buf: []u8) Error![]u8 {
-    var n: usize = 0;
-    while (n < buf.len) {
-        const r = c.pread(fd, buf[n..].ptr, buf.len - n, @intCast(n));
-        if (r < 0) {
-            if (errnoValue() == .INTR) continue;
-            return errnoErr();
+pub fn preadAll(fd: Fd, buf: []u8) Error![]u8 {
+    if (comptime is_windows) {
+        var n: usize = 0;
+        while (n < buf.len) {
+            const r = try readAt(fd, buf[n..], n);
+            if (r == 0) break;
+            n += r;
         }
-        if (r == 0) break;
-        n += @intCast(r);
+        return buf[0..n];
+    } else {
+        var n: usize = 0;
+        while (n < buf.len) {
+            const r = c.pread(fd, buf[n..].ptr, buf.len - n, @intCast(n));
+            if (r < 0) {
+                if (errnoValue() == .INTR) continue;
+                return errnoErr();
+            }
+            if (r == 0) break;
+            n += @intCast(r);
+        }
+        return buf[0..n];
     }
-    return buf[0..n];
 }
 
-pub fn readAt(fd: c.fd_t, buf: []u8, off: u64) Error!usize {
-    while (true) {
-        const r = c.pread(fd, buf.ptr, buf.len, @intCast(off));
-        if (r < 0) {
-            if (errnoValue() == .INTR) continue;
+pub fn readAt(fd: Fd, buf: []u8, off: u64) Error!usize {
+    if (comptime is_windows) {
+        var ov: win.OVERLAPPED = .{
+            .Offset = @truncate(off),
+            .OffsetHigh = @truncate(off >> 32),
+        };
+        var got: u32 = 0;
+        if (win.ReadFile(fd, buf.ptr, @intCast(@min(buf.len, std.math.maxInt(u32))), &got, &ov) == 0) {
+            const e = win.GetLastError();
+            if (e == 38) return 0; // ERROR_HANDLE_EOF
             return errnoErr();
         }
-        return @intCast(r);
+        return @intCast(got);
+    } else {
+        while (true) {
+            const r = c.pread(fd, buf.ptr, buf.len, @intCast(off));
+            if (r < 0) {
+                if (errnoValue() == .INTR) continue;
+                return errnoErr();
+            }
+            return @intCast(r);
+        }
     }
 }
 
-pub fn read(fd: c.fd_t, buf: []u8) Error!usize {
-    while (true) {
-        const r = c.read(fd, buf.ptr, buf.len);
-        if (r < 0) {
-            const e = errnoValue();
-            if (e == .INTR) continue;
-            if (e == .AGAIN) return error.Sys;
+pub fn read(fd: Fd, buf: []u8) Error!usize {
+    if (comptime is_windows) {
+        var got: u32 = 0;
+        if (win.ReadFile(fd, buf.ptr, @intCast(@min(buf.len, std.math.maxInt(u32))), &got, null) == 0) {
+            const e = win.GetLastError();
+            if (e == 109 or e == 38) return 0; // ERROR_BROKEN_PIPE / ERROR_HANDLE_EOF
             return errnoErr();
         }
-        return @intCast(r);
+        return @intCast(got);
+    } else {
+        while (true) {
+            const r = c.read(fd, buf.ptr, buf.len);
+            if (r < 0) {
+                const e = errnoValue();
+                if (e == .INTR) continue;
+                if (e == .AGAIN) return error.Sys;
+                return errnoErr();
+            }
+            return @intCast(r);
+        }
     }
 }
 
@@ -117,20 +375,37 @@ pub fn read(fd: c.fd_t, buf: []u8) Error!usize {
 /// EPIPE instead and the connection counts as lost. Process-wide, as Rust
 /// and Nim do.
 pub fn ignoreSigpipe() void {
-    var ign = std.mem.zeroes(c.Sigaction);
-    ign.handler = .{ .handler = c.SIG.IGN };
-    _ = c.sigaction(c.SIG.PIPE, &ign, null);
+    if (comptime is_windows) {
+        win.wsaInit();
+        return;
+    } else {
+        var ign = std.mem.zeroes(c.Sigaction);
+        ign.handler = .{ .handler = c.SIG.IGN };
+        _ = c.sigaction(c.SIG.PIPE, &ign, null);
+    }
 }
 
-pub fn writeAll(fd: c.fd_t, data: []const u8) Error!void {
-    var off: usize = 0;
-    while (off < data.len) {
-        const r = c.write(fd, data[off..].ptr, data.len - off);
-        if (r < 0) {
-            if (errnoValue() == .INTR) continue;
-            return errnoErr();
+pub fn writeAll(fd: Fd, data: []const u8) Error!void {
+    if (comptime is_windows) {
+        var off: usize = 0;
+        while (off < data.len) {
+            var written: u32 = 0;
+            if (win.WriteFile(fd, data[off..].ptr, @intCast(@min(data.len - off, std.math.maxInt(u32))), &written, null) == 0) {
+                return errnoErr();
+            }
+            if (written == 0) return error.Sys;
+            off += @intCast(written);
         }
-        off += @intCast(r);
+    } else {
+        var off: usize = 0;
+        while (off < data.len) {
+            const r = c.write(fd, data[off..].ptr, data.len - off);
+            if (r < 0) {
+                if (errnoValue() == .INTR) continue;
+                return errnoErr();
+            }
+            off += @intCast(r);
+        }
     }
 }
 
@@ -151,14 +426,12 @@ pub fn readFileAlloc(gpa: Allocator, path: [:0]const u8, max: usize) Error![]u8 
     while (true) {
         try list.ensureTotalCapacity(gpa, off + 65536);
         list.items.len = list.capacity;
-        const r = c.read(fd, list.items[off..].ptr, list.items.len - off);
-        if (r < 0) {
-            if (errnoValue() == .INTR) continue;
+        const r = read(fd, list.items[off..]) catch |e| {
             list.items.len = off;
-            return errnoErr();
-        }
+            return e;
+        };
         if (r == 0) break;
-        off += @intCast(r);
+        off += r;
         if (off > max) {
             list.items.len = off;
             return error.Sys;
@@ -172,42 +445,95 @@ pub fn readFileAlloc(gpa: Allocator, path: [:0]const u8, max: usize) Error![]u8 
 /// On macOS fsync() only hands the data to the drive, which may keep it in
 /// its write cache; F_FULLFSYNC also flushes that cache. It falls back to
 /// fsync() where the file system does not support it.
-pub fn fsync(fd: c.fd_t) c_int {
-    if (builtin.os.tag.isDarwin()) {
-        if (c.fcntl(fd, c.F.FULLFSYNC) == 0) return 0;
+pub fn fsync(fd: Fd) c_int {
+    if (comptime is_windows) {
+        return if (win.FlushFileBuffers(fd) != 0) 0 else -1;
+    } else {
+        if (builtin.os.tag.isDarwin()) {
+            if (c.fcntl(fd, c.F.FULLFSYNC) == 0) return 0;
+        }
+        return c.fsync(fd);
     }
-    return c.fsync(fd);
 }
 
 pub fn mkdirp(path: []const u8) Error!void {
-    var buf: [1024]u8 = undefined;
-    if (path.len >= buf.len) return error.NameTooLong;
-    var i: usize = 1;
-    while (i <= path.len) : (i += 1) {
-        if (i == path.len or path[i] == '/') {
-            const p = try z(&buf, path[0..i]);
-            if (c.mkdir(p.ptr, 0o700) != 0) {
-                const e = errnoValue();
-                if (e != .EXIST) return errnoErr();
+    if (comptime is_windows) {
+        if (path.len == 0) return;
+        var wbuf: [1024]u16 = undefined;
+        var i: usize = 1;
+        // Skip drive prefix like "C:\" or "C:/"
+        if (path.len >= 3 and std.ascii.isAlphabetic(path[0]) and path[1] == ':' and (path[2] == '\\' or path[2] == '/')) {
+            i = 3;
+        }
+        while (i <= path.len) : (i += 1) {
+            if (i == path.len or path[i] == '/' or path[i] == '\\') {
+                const sub = path[0..i];
+                if (sub.len == 0) continue;
+                const wp = try win.toWide(&wbuf, sub);
+                if (win.CreateDirectoryW(wp.ptr, null) == 0) {
+                    const e = win.GetLastError();
+                    if (e != win.ERROR_ALREADY_EXISTS) {
+                        const attr = win.GetFileAttributesW(wp.ptr);
+                        if (attr == win.INVALID_FILE_ATTRIBUTES or (attr & 0x10) == 0) return errnoErr();
+                    }
+                }
+            }
+        }
+    } else {
+        var buf: [1024]u8 = undefined;
+        if (path.len >= buf.len) return error.NameTooLong;
+        var i: usize = 1;
+        while (i <= path.len) : (i += 1) {
+            if (i == path.len or path[i] == '/') {
+                const p = try z(&buf, path[0..i]);
+                if (c.mkdir(p.ptr, 0o700) != 0) {
+                    const e = errnoValue();
+                    if (e != .EXIST) return errnoErr();
+                }
             }
         }
     }
 }
 
 pub fn fsyncDir(dir: []const u8) void {
-    var buf: [1024]u8 = undefined;
-    const p = z(&buf, dir) catch return;
-    const fd = c.open(p.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .DIRECTORY = true });
-    if (fd < 0) return;
-    _ = fsync(fd);
-    _ = c.close(fd);
+    if (comptime is_windows) {
+        return; // NTFS metadata durability is handled by MOVEFILE_WRITE_THROUGH
+    } else {
+        var buf: [1024]u8 = undefined;
+        const p = z(&buf, dir) catch return;
+        const fd = c.open(p.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .DIRECTORY = true });
+        if (fd < 0) return;
+        _ = fsync(fd);
+        _ = c.close(fd);
+    }
 }
 
 /// Full-sync a file by name (see `fsync`).
 pub fn fsyncPath(path: [:0]const u8) Error!void {
-    const fd = try openRead(path);
-    defer close(fd);
-    if (fsync(fd) != 0) return errnoErr();
+    if (comptime is_windows) {
+        var wbuf: [1024]u16 = undefined;
+        const wp = try win.toWide(&wbuf, path);
+        const h = win.CreateFileW(wp.ptr, win.GENERIC_WRITE, win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE, null, win.OPEN_EXISTING, win.FILE_ATTRIBUTE_NORMAL, null);
+        if (h == win.INVALID_HANDLE_VALUE) return errnoErr();
+        defer close(h);
+        if (fsync(h) != 0) return errnoErr();
+    } else {
+        const fd = try openRead(path);
+        defer close(fd);
+        if (fsync(fd) != 0) return errnoErr();
+    }
+}
+
+pub fn renameFile(src: [:0]const u8, dst: [:0]const u8) Error!void {
+    if (comptime is_windows) {
+        var sb: [1024]u16 = undefined;
+        var db: [1024]u16 = undefined;
+        const sw = try win.toWide(&sb, src);
+        const dw = try win.toWide(&db, dst);
+        if (win.MoveFileExW(sw.ptr, dw.ptr, win.MOVEFILE_REPLACE_EXISTING | win.MOVEFILE_WRITE_THROUGH) == 0) return errnoErr();
+    } else {
+        if (c.rename(src.ptr, dst.ptr) != 0) return errnoErr();
+    }
 }
 
 /// Write `data` to dir/name atomically: temp file, fsync, rename, fsync dir.
@@ -217,35 +543,62 @@ pub fn writeAtomic(dir: []const u8, name: []const u8, data: []const u8) Error!vo
     const tmp = try fmtz(&tbuf, "{s}/.tmp-{s}", .{ dir, name });
     const final = try fmtz(&fbuf, "{s}/{s}", .{ dir, name });
     const fd = try openFlags(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
-    errdefer _ = c.unlink(tmp.ptr);
+    errdefer unlink(tmp);
     {
         defer close(fd);
         try writeAll(fd, data);
         if (fsync(fd) != 0) return errnoErr();
     }
-    if (c.rename(tmp.ptr, final.ptr) != 0) return errnoErr();
+    try renameFile(tmp, final);
     fsyncDir(dir);
 }
 
 pub fn unlink(path: [:0]const u8) void {
-    _ = c.unlink(path.ptr);
+    if (comptime is_windows) {
+        var wbuf: [1024]u16 = undefined;
+        const wp = win.toWide(&wbuf, path) catch return;
+        _ = win.DeleteFileW(wp.ptr);
+    } else {
+        _ = c.unlink(path.ptr);
+    }
 }
 
 pub fn exists(path: [:0]const u8) bool {
-    return c.access(path.ptr, 0) == 0;
+    if (comptime is_windows) {
+        var wbuf: [1024]u16 = undefined;
+        const wp = win.toWide(&wbuf, path) catch return false;
+        return win.GetFileAttributesW(wp.ptr) != win.INVALID_FILE_ATTRIBUTES;
+    } else {
+        return c.access(path.ptr, 0) == 0;
+    }
 }
 
 pub fn fileSize(path: [:0]const u8) ?u64 {
-    const fd = openRead(path) catch return null;
-    defer close(fd);
-    const end = c.lseek(fd, 0, c.SEEK.END);
-    if (end < 0) return null;
-    return @intCast(end);
+    if (comptime is_windows) {
+        var wbuf: [1024]u16 = undefined;
+        const wp = win.toWide(&wbuf, path) catch return null;
+        var info: win.WIN32_FILE_ATTRIBUTE_DATA = .{};
+        if (win.GetFileAttributesExW(wp.ptr, win.GetFileExInfoStandard, &info) == 0) return null;
+        return (@as(u64, info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+    } else {
+        const fd = openRead(path) catch return null;
+        defer close(fd);
+        const end = c.lseek(fd, 0, c.SEEK.END);
+        if (end < 0) return null;
+        return @intCast(end);
+    }
 }
 
 /// Modification time in ns (statx on Linux, where std.c.Stat is void in 0.17).
 pub fn mtimeNs(path: [:0]const u8) ?i128 {
-    if (comptime is_linux) {
+    if (comptime is_windows) {
+        var wbuf: [1024]u16 = undefined;
+        const wp = win.toWide(&wbuf, path) catch return null;
+        var info: win.WIN32_FILE_ATTRIBUTE_DATA = .{};
+        if (win.GetFileAttributesExW(wp.ptr, win.GetFileExInfoStandard, &info) == 0) return null;
+        const ft: i128 = info.ftLastWriteTime.toU64();
+        return (ft - 116_444_736_000_000_000) * 100;
+    } else if (comptime is_linux) {
         const linux = std.os.linux;
         var sx: linux.Statx = undefined;
         if (linux.errno(linux.statx(linux.AT.FDCWD, path.ptr, 0, .{ .MTIME = true }, &sx)) != .SUCCESS) return null;
@@ -258,7 +611,38 @@ pub fn mtimeNs(path: [:0]const u8) ?i128 {
 }
 
 /// Iterate directory entry names (skips . and ..).
-pub const DirIter = struct {
+pub const DirIter = if (is_windows) struct {
+    h: win.HANDLE,
+    first: bool = true,
+    data: win.WIN32_FIND_DATAW = undefined,
+    name_buf: [520]u8 = undefined,
+
+    pub fn open(path: []const u8) ?DirIter {
+        var pat_buf: [1024]u8 = undefined;
+        const pat = std.fmt.bufPrint(&pat_buf, "{s}\\*", .{path}) catch return null;
+        var wbuf: [1024]u16 = undefined;
+        const wp = win.toWide(&wbuf, pat) catch return null;
+        var it = DirIter{ .h = win.INVALID_HANDLE_VALUE };
+        it.h = win.FindFirstFileW(wp.ptr, &it.data);
+        if (it.h == win.INVALID_HANDLE_VALUE) return null;
+        return it;
+    }
+    pub fn next(it: *DirIter) ?[]const u8 {
+        while (true) {
+            if (it.first) {
+                it.first = false;
+            } else {
+                if (win.FindNextFileW(it.h, &it.data) == 0) return null;
+            }
+            const name = win.fromWide(&it.name_buf, &it.data.cFileName);
+            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            return name;
+        }
+    }
+    pub fn close(it: *DirIter) void {
+        if (it.h != win.INVALID_HANDLE_VALUE) _ = win.FindClose(it.h);
+    }
+} else struct {
     dir: *c.DIR,
     pub fn open(path: []const u8) ?DirIter {
         var buf: [1024]u8 = undefined;
@@ -280,21 +664,84 @@ pub const DirIter = struct {
 };
 
 pub fn nowNs() i128 {
-    var ts: c.timespec = undefined;
-    _ = c.clock_gettime(c.CLOCK.REALTIME, &ts);
-    return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
+    if (comptime is_windows) {
+        var ft: win.FILETIME = .{};
+        win.GetSystemTimeAsFileTime(&ft);
+        return (@as(i128, ft.toU64()) - 116_444_736_000_000_000) * 100;
+    } else {
+        var ts: c.timespec = undefined;
+        _ = c.clock_gettime(c.CLOCK.REALTIME, &ts);
+        return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
+    }
 }
 
 pub fn now() i64 {
-    var ts: c.timespec = undefined;
-    _ = c.clock_gettime(c.CLOCK.REALTIME, &ts);
-    return @intCast(ts.sec);
+    if (comptime is_windows) {
+        return @intCast(@divFloor(nowNs(), std.time.ns_per_s));
+    } else {
+        var ts: c.timespec = undefined;
+        _ = c.clock_gettime(c.CLOCK.REALTIME, &ts);
+        return @intCast(ts.sec);
+    }
 }
 
+var qpc_freq: i64 = 0;
+
 pub fn monoNs() u64 {
-    var ts: c.timespec = undefined;
-    _ = c.clock_gettime(c.CLOCK.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    if (comptime is_windows) {
+        if (qpc_freq == 0) {
+            var f: i64 = 0;
+            _ = win.QueryPerformanceFrequency(&f);
+            qpc_freq = @max(f, 1);
+        }
+        var cnt: i64 = 0;
+        _ = win.QueryPerformanceCounter(&cnt);
+        return @intCast(@divFloor(@as(u128, @intCast(@max(cnt, 0))) * 1_000_000_000, @as(u128, @intCast(qpc_freq))));
+    } else {
+        var ts: c.timespec = undefined;
+        _ = c.clock_gettime(c.CLOCK.MONOTONIC, &ts);
+        return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    }
+}
+
+pub fn threadCpuNs() u64 {
+    if (comptime is_windows) {
+        var a: win.FILETIME = .{};
+        var b: win.FILETIME = .{};
+        var k: win.FILETIME = .{};
+        var u: win.FILETIME = .{};
+        _ = win.GetThreadTimes(win.GetCurrentThread(), &a, &b, &k, &u);
+        return (k.toU64() + u.toU64()) * 100;
+    } else {
+        var ts: c.timespec = undefined;
+        _ = c.clock_gettime(c.CLOCK.THREAD_CPUTIME_ID, &ts);
+        return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    }
+}
+
+pub fn processCpuUs() i64 {
+    if (comptime is_windows) {
+        var a: win.FILETIME = .{};
+        var b: win.FILETIME = .{};
+        var k: win.FILETIME = .{};
+        var u: win.FILETIME = .{};
+        _ = win.GetProcessTimes(win.GetCurrentProcess(), &a, &b, &k, &u);
+        return @intCast((k.toU64() + u.toU64()) / 10);
+    } else {
+        const ru = std.posix.getrusage(0);
+        return (ru.utime.sec + ru.stime.sec) * 1_000_000 + ru.utime.usec + ru.stime.usec;
+    }
+}
+
+pub fn processRssKib() i64 {
+    if (comptime is_windows) {
+        var m: win.PROCESS_MEMORY_COUNTERS_EX = .{};
+        _ = win.K32GetProcessMemoryInfo(win.GetCurrentProcess(), &m, m.cb);
+        return @intCast(m.PeakWorkingSetSize / 1024);
+    } else {
+        const ru = std.posix.getrusage(0);
+        return if (is_macos) @divFloor(ru.maxrss, 1024) else ru.maxrss;
+    }
 }
 
 pub fn getenv(name: [:0]const u8) ?[]const u8 {
@@ -302,16 +749,35 @@ pub fn getenv(name: [:0]const u8) ?[]const u8 {
     return std.mem.sliceTo(v, 0);
 }
 
+pub fn pid() i32 {
+    return if (is_windows) @intCast(win.GetCurrentProcessId()) else @intCast(c.getpid());
+}
+
 pub fn sleepMs(ms: u64) void {
-    var ts: c.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * std.time.ns_per_ms) };
-    while (c.nanosleep(&ts, &ts) != 0) {}
+    if (comptime is_windows) {
+        win.Sleep(@intCast(@min(ms, std.math.maxInt(u32))));
+    } else {
+        var ts: c.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * std.time.ns_per_ms) };
+        while (c.nanosleep(&ts, &ts) != 0) {}
+    }
 }
 
 pub fn hostname(buf: []u8) []const u8 {
-    if (c.gethostname(buf.ptr, buf.len) != 0) return "localhost";
-    const s = std.mem.sliceTo(buf, 0);
-    if (std.mem.indexOfScalar(u8, s, '.')) |dot| return s[0..dot];
-    return s;
+    if (comptime is_windows) {
+        var wbuf: [256]u16 = undefined;
+        var n: u32 = wbuf.len;
+        if (win.GetComputerNameExW(win.ComputerNameDnsHostname, &wbuf, &n) != 0 and n > 0) {
+            const s = win.fromWide(buf, wbuf[0..n]);
+            if (std.mem.indexOfScalar(u8, s, '.')) |dot| return s[0..dot];
+            return s;
+        }
+        return getenv("COMPUTERNAME") orelse "localhost";
+    } else {
+        if (c.gethostname(buf.ptr, buf.len) != 0) return "localhost";
+        const s = std.mem.sliceTo(buf, 0);
+        if (std.mem.indexOfScalar(u8, s, '.')) |dot| return s[0..dot];
+        return s;
+    }
 }
 
 const IfAddrsC = extern struct {
@@ -323,24 +789,45 @@ const IfAddrsC = extern struct {
     ifu: ?*anyopaque,
     data: ?*anyopaque,
 };
-const getifaddrs_c = @extern(*const fn (*?*IfAddrsC) callconv(.c) c_int, .{ .name = "getifaddrs" });
-const freeifaddrs_c = @extern(*const fn (?*IfAddrsC) callconv(.c) void, .{ .name = "freeifaddrs" });
+const getifaddrs_c = if (!is_windows) @extern(*const fn (*?*IfAddrsC) callconv(.c) c_int, .{ .name = "getifaddrs" }) else undefined;
+const freeifaddrs_c = if (!is_windows) @extern(*const fn (?*IfAddrsC) callconv(.c) void, .{ .name = "freeifaddrs" }) else undefined;
 
-/// First IPv4 address of interface `name` as dotted text, or null.
+/// First IPv4 address of interface `name` (or interface index on Windows) as dotted text, or null.
 pub fn ipv4Of(name: []const u8, buf: []u8) ?[]const u8 {
-    var head: ?*IfAddrsC = null;
-    if (getifaddrs_c(&head) != 0) return null;
-    defer freeifaddrs_c(head);
-    var it = head;
-    while (it) |ifa| : (it = ifa.next) {
-        if (!std.mem.eql(u8, std.mem.sliceTo(ifa.name, 0), name)) continue;
-        const a = ifa.addr orelse continue;
-        // sockaddr_in: BSD has (len u8, family u8), Linux (family u16 LE)
-        const fam = if (is_macos) a[1] else a[0];
-        if (fam != 2) continue;
-        return std.fmt.bufPrint(buf, "{d}.{d}.{d}.{d}", .{ a[4], a[5], a[6], a[7] }) catch null;
+    if (comptime is_windows) {
+        const want_idx = std.fmt.parseInt(u32, name, 10) catch return null;
+        var sz: u32 = 0;
+        _ = win.GetIpAddrTable(null, &sz, 0);
+        if (sz == 0) return null;
+        const mem = std.heap.c_allocator.alloc(u8, sz) catch return null;
+        defer std.heap.c_allocator.free(mem);
+        if (win.GetIpAddrTable(mem.ptr, &sz, 0) != 0) return null;
+        if (sz < 4) return null;
+        const count: usize = std.mem.readInt(u32, mem[0..4], .little);
+        const rows: [*]const win.MIB_IPADDRROW = @ptrCast(@alignCast(mem.ptr + 4));
+        for (0..count) |i| {
+            if (4 + (i + 1) * @sizeOf(win.MIB_IPADDRROW) > sz) break;
+            const r = rows[i];
+            if (r.dwIndex != want_idx) continue;
+            const a: [4]u8 = @bitCast(r.dwAddr);
+            return std.fmt.bufPrint(buf, "{d}.{d}.{d}.{d}", .{ a[0], a[1], a[2], a[3] }) catch null;
+        }
+        return null;
+    } else {
+        var head: ?*IfAddrsC = null;
+        if (getifaddrs_c(&head) != 0) return null;
+        defer freeifaddrs_c(head);
+        var it = head;
+        while (it) |ifa| : (it = ifa.next) {
+            if (!std.mem.eql(u8, std.mem.sliceTo(ifa.name, 0), name)) continue;
+            const a = ifa.addr orelse continue;
+            // sockaddr_in: BSD has (len u8, family u8), Linux (family u16 LE)
+            const fam = if (is_macos) a[1] else a[0];
+            if (fam != 2) continue;
+            return std.fmt.bufPrint(buf, "{d}.{d}.{d}.{d}", .{ a[4], a[5], a[6], a[7] }) catch null;
+        }
+        return null;
     }
-    return null;
 }
 
 /// True when `addr` ("host:port" or "host") names this machine: localhost,
@@ -348,19 +835,38 @@ pub fn ipv4Of(name: []const u8, buf: []u8) ?[]const u8 {
 pub fn isLocalAddr(addr: []const u8) bool {
     const host = if (std.mem.lastIndexOfScalar(u8, addr, ':')) |i| addr[0..i] else addr;
     if (std.mem.eql(u8, host, "localhost") or std.mem.startsWith(u8, host, "127.")) return true;
-    var head: ?*IfAddrsC = null;
-    if (getifaddrs_c(&head) != 0) return false;
-    defer freeifaddrs_c(head);
-    var it = head;
-    while (it) |ifa| : (it = ifa.next) {
-        const a = ifa.addr orelse continue;
-        const fam = if (is_macos) a[1] else a[0];
-        if (fam != 2) continue;
-        var buf: [16]u8 = undefined;
-        const t = std.fmt.bufPrint(&buf, "{d}.{d}.{d}.{d}", .{ a[4], a[5], a[6], a[7] }) catch continue;
-        if (std.mem.eql(u8, t, host)) return true;
+    if (comptime is_windows) {
+        var sz: u32 = 0;
+        _ = win.GetIpAddrTable(null, &sz, 0);
+        if (sz < 4) return false;
+        const mem = std.heap.c_allocator.alloc(u8, sz) catch return false;
+        defer std.heap.c_allocator.free(mem);
+        if (win.GetIpAddrTable(mem.ptr, &sz, 0) != 0) return false;
+        const count: usize = std.mem.readInt(u32, mem[0..4], .little);
+        const rows: [*]const win.MIB_IPADDRROW = @ptrCast(@alignCast(mem.ptr + 4));
+        for (0..count) |i| {
+            if (4 + (i + 1) * @sizeOf(win.MIB_IPADDRROW) > sz) break;
+            const a: [4]u8 = @bitCast(rows[i].dwAddr);
+            var buf: [16]u8 = undefined;
+            const t = std.fmt.bufPrint(&buf, "{d}.{d}.{d}.{d}", .{ a[0], a[1], a[2], a[3] }) catch continue;
+            if (std.mem.eql(u8, t, host)) return true;
+        }
+        return false;
+    } else {
+        var head: ?*IfAddrsC = null;
+        if (getifaddrs_c(&head) != 0) return false;
+        defer freeifaddrs_c(head);
+        var it = head;
+        while (it) |ifa| : (it = ifa.next) {
+            const a = ifa.addr orelse continue;
+            const fam = if (is_macos) a[1] else a[0];
+            if (fam != 2) continue;
+            var buf: [16]u8 = undefined;
+            const t = std.fmt.bufPrint(&buf, "{d}.{d}.{d}.{d}", .{ a[4], a[5], a[6], a[7] }) catch continue;
+            if (std.mem.eql(u8, t, host)) return true;
+        }
+        return false;
     }
-    return false;
 }
 
 /// Float to i64 that cannot panic: NaN is 0, out-of-range values saturate.
@@ -447,14 +953,18 @@ test "fmtCut keeps what fits and ends a cut text with an ellipsis" {
 
 /// Buffered stdout writer for CLI output (no std.Io dependency).
 pub const Out = struct {
-    fd: c.fd_t = 1,
+    fd: ?Fd = null,
     buf: [65536]u8 = undefined,
     n: usize = 0,
+
+    fn targetFd(o: *const Out) Fd {
+        return o.fd orelse stdoutFd();
+    }
 
     pub fn write(o: *Out, s: []const u8) void {
         if (s.len > o.buf.len - o.n) o.flush();
         if (s.len > o.buf.len) {
-            writeAll(o.fd, s) catch {};
+            writeAll(o.targetFd(), s) catch {};
             return;
         }
         @memcpy(o.buf[o.n..][0..s.len], s);
@@ -512,7 +1022,7 @@ pub const Out = struct {
         if (prec) |p| o.print(std.fmt.comptimePrint("{{d:.{d}}}", .{p}), .{v}) else o.print("{d}", .{v});
     }
     pub fn flush(o: *Out) void {
-        writeAll(o.fd, o.buf[0..o.n]) catch {};
+        writeAll(o.targetFd(), o.buf[0..o.n]) catch {};
         o.n = 0;
     }
 };
@@ -520,7 +1030,7 @@ pub const Out = struct {
 pub fn eprint(comptime f: []const u8, args: anytype) void {
     var tmp: [2048]u8 = undefined;
     const s = std.fmt.bufPrint(&tmp, f, args) catch f;
-    writeAll(2, s) catch {};
+    writeAll(stderrFd(), s) catch {};
 }
 
 /// Parse a duration like 30s, 15m, 12h, 7d, 2w, 3mo, 1y -> seconds.
@@ -571,15 +1081,23 @@ pub const Tm = extern struct {
     gmtoff: c_long,
     zone: ?[*:0]const u8,
 };
-extern "c" fn localtime_r(t: *const c.time_t, out: *Tm) ?*Tm;
-extern "c" fn mktime(tm: *Tm) c.time_t;
+const localtime_r_c = if (!is_windows) @extern(*const fn (*const c.time_t, *Tm) callconv(.c) ?*Tm, .{ .name = "localtime_r" }) else undefined;
+const mktime_c = if (!is_windows) @extern(*const fn (*Tm) callconv(.c) c.time_t, .{ .name = "mktime" }) else undefined;
+const localtime64_s_c = if (is_windows) @extern(*const fn (*Tm, *const i64) callconv(.c) c_int, .{ .name = "_localtime64_s" }) else undefined;
+const mktime64_c = if (is_windows) @extern(*const fn (*Tm) callconv(.c) i64, .{ .name = "_mktime64" }) else undefined;
 
 pub fn localTm(t: i64) Tm {
     var tm: Tm = std.mem.zeroes(Tm);
-    // years 0..9999 only: callers print tm.year + 1900 as unsigned, and times
-    // can come from another host or from disk
-    const tt: c.time_t = @intCast(std.math.clamp(t, -62_167_219_200 + 86400, 253_402_300_799 - 86400));
-    _ = localtime_r(&tt, &tm);
+    if (comptime is_windows) {
+        // Windows _localtime64_s accepts 0 .. 32_535_215_999 (1970..3000)
+        const tt: i64 = std.math.clamp(t, 0, 32_535_215_999);
+        _ = localtime64_s_c(&tm, &tt);
+    } else {
+        // years 0..9999 only: callers print tm.year + 1900 as unsigned, and times
+        // can come from another host or from disk
+        const tt: c.time_t = @intCast(std.math.clamp(t, -62_167_219_200 + 86400, 253_402_300_799 - 86400));
+        _ = localtime_r_c(&tt, &tm);
+    }
     return tm;
 }
 
@@ -616,7 +1134,8 @@ pub fn parseTime(s: []const u8, now_s: i64) ?i64 {
         tm.min = std.fmt.parseInt(c_int, s[14..16], 10) catch return null;
         if (s.len >= 19) tm.sec = std.fmt.parseInt(c_int, s[17..19], 10) catch 0;
     }
-    return @intCast(mktime(&tm));
+    if (comptime is_windows) return mktime64_c(&tm);
+    return @intCast(mktime_c(&tm));
 }
 
 pub fn humanBytes(buf: []u8, n: f64) []const u8 {

@@ -21,6 +21,9 @@
 
 #ifdef __linux__
 #include <sys/vfs.h>
+#elif defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #else
 #include <sys/mount.h>
 #include <sys/param.h>
@@ -226,6 +229,36 @@ static char *linux_devs(const char *key, bool is_zfs) {
     char *s = xstrdup((const char *)out.p);
     buf_free(&out);
     return s;
+}
+
+/* ------------------------------------------------------------------ Windows */
+#elif defined(_WIN32)
+
+static void list_os(mnts_t *out) {
+    wchar_t buf[512];
+    DWORD n = GetLogicalDriveStringsW((DWORD)ARRAY_LEN(buf), buf);
+    if (n == 0 || n > ARRAY_LEN(buf)) return;
+    for (const wchar_t *p = buf; *p && out->n < MAX_MOUNTS; p += wcslen(p) + 1) {
+        if (GetDriveTypeW(p) != DRIVE_FIXED) continue;
+        ULARGE_INTEGER avail, total, free_b;
+        if (!GetDiskFreeSpaceExW(p, &avail, &total, &free_b)) continue;
+        DWORD serial = 0;
+        GetVolumeInformationW(p, NULL, 0, &serial, NULL, NULL, NULL, 0);
+        char mnt[64];
+        int ml = WideCharToMultiByte(CP_UTF8, 0, p, -1, mnt, (int)sizeof mnt, NULL, NULL);
+        if (ml <= 1) continue;
+        char key[64];
+        if (serial != 0) snprintf(key, sizeof key, "%08lx", (unsigned long)serial);
+        else snprintf(key, sizeof key, "%s", mnt);
+        uint64_t sz = total.QuadPart, av = avail.QuadPart, fr = free_b.QuadPart;
+        mnt_push(out, key, mnt, false, sz, av, sz > fr ? sz - fr : 0);
+    }
+}
+
+static char *linux_devs(const char *key, bool is_zfs) {
+    (void)key;
+    (void)is_zfs;
+    return xstrdup("");
 }
 
 /* ------------------------------------------------------------------ macOS */

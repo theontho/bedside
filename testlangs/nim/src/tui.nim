@@ -4,8 +4,12 @@
 ## levels, and local sampling when no daemon runs. `--dump WxH` renders one
 ## frame as text for tests and screenshots.
 
-import std/[posix, strutils, math, os, tables]
+import std/[strutils, math, os, tables]
 import sys, term, proto, config, btheme, tuiapp, btop, tui_classic, fleet, jobsview, keys
+when isWindows:
+  import winapi
+else:
+  import std/posix
 
 export tuiapp, keys
 
@@ -22,83 +26,168 @@ type TuiOpts* = object
   hasKeys*: bool
   dumpScroll*: int       ## --scroll N: card rows (fleet) or page rows (host view)
 
-var SIGWINCH {.importc, header: "<signal.h>".}: cint
-
 var quitFlag {.volatile.}: bool = false
-var wakeFd: cint = -1
+var wakeFd: SockFd = -1
 var activeTerm: ptr Term = nil
   ## the terminal set up by run (restored by the signal and crash paths)
 var redrawAll {.volatile.}: bool = false
   ## set on SIGCONT: repaint every cell
-
-proc cRaise(sig: cint): cint {.importc: "raise", header: "<signal.h>".}
-proc cSigprocmask(how: cint, st, old: ptr Sigset): cint {.importc: "sigprocmask", header: "<signal.h>".}
 
 proc satSubU(a, b: uint64): uint64 {.inline.} = (if a > b: a - b else: 0)
 
 proc wakeUp() =
   if wakeFd >= 0:
     var c = 'x'
-    discard posix.write(wakeFd, addr c, 1)
-
-proc onSignal(sig: cint) {.noconv.} =
-  if sig != SIGWINCH: quitFlag = true   # TERM, INT, HUP, QUIT
-  wakeUp()
-
-proc retake() =
-  if activeTerm != nil and not activeTerm.active: activeTerm[].enterTty(isatty(activeTerm.fdOut) != 0)
-  redrawAll = true
-  wakeUp()
-
-proc onTstp(sig: cint) {.noconv.} =
-  ## ^Z: give the terminal back (mouse reporting off, main screen, the saved
-  ## mode), stop as the default action would, and take it again on fg. When
-  ## the stop is discarded (an orphaned process group) the terminal is taken
-  ## back at once.
-  if activeTerm != nil: activeTerm[].leave()
-  var act: Sigaction
-  act.sa_handler = SIG_DFL
-  discard sigemptyset(act.sa_mask)
-  discard sigaction(SIGTSTP, act, nil)
-  var st: Sigset
-  discard sigemptyset(st)
-  discard sigaddset(st, SIGTSTP)
-  discard cSigprocmask(SIG_UNBLOCK, addr st, nil)
-  discard cRaise(SIGTSTP)   # stops here until fg
-  act.sa_handler = onTstp
-  discard sigaction(SIGTSTP, act, nil)
-  retake()
-
-proc onCont(sig: cint) {.noconv.} =
-  ## fg (also a SIGCONT after an outside SIGSTOP): repaint, and take the
-  ## terminal again if it was given back.
-  retake()
+    when isWindows:
+      discard wsaSend(WinSocket(wakeFd), addr c, 1, 0)
+    else:
+      discard posix.write(wakeFd, addr c, 1)
 
 proc emergencyRestore*() =
   ## Leave the TUI's terminal modes (mouse reporting first) from a signal or
   ## crash path; nothing when the TUI is not running.
   if activeTerm != nil: activeTerm[].leave()
 
-proc onCrash(sig: cint) {.noconv.} =
-  ## A crash: restore the terminal, then die of the same signal.
-  emergencyRestore()
-  var dfl: Sigaction
-  dfl.sa_handler = SIG_DFL
-  discard sigemptyset(dfl.sa_mask)
-  discard sigaction(sig, dfl, nil)
-  discard cRaise(sig)
+when isWindows:
+  proc onCtrl(ctrlType: DWORD): WINBOOL {.stdcall.} =
+    discard ctrlType
+    quitFlag = true
+    wakeUp()
+    1
 
-proc installSignals() =
-  var act: Sigaction
-  discard sigemptyset(act.sa_mask)
-  act.sa_handler = onSignal
-  for sg in [SIGWINCH, SIGTERM, SIGINT, SIGHUP, SIGQUIT]: discard sigaction(sg, act, nil)
-  act.sa_handler = onTstp
-  discard sigaction(SIGTSTP, act, nil)
-  act.sa_handler = onCont
-  discard sigaction(SIGCONT, act, nil)
-  act.sa_handler = onCrash
-  for sg in [SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT]: discard sigaction(sg, act, nil)
+  proc installSignals() =
+    discard SetConsoleCtrlHandler(onCtrl, 1)
+
+  type WinKeyArgs = object
+    keyWr: WinSocket
+    wakeWr: WinSocket
+    isCon: bool
+
+  proc winKeyThread(arg: pointer): DWORD {.stdcall.} =
+    let a = cast[ptr WinKeyArgs](arg)[]
+    cFree(arg)
+    let hi = GetStdHandle(STD_INPUT_HANDLE)
+    if hi == nil or hi == INVALID_HANDLE_VALUE:
+      discard wsaClose(a.keyWr)
+      return 0
+    if a.isCon:
+      var recs: array[32, INPUT_RECORD]
+      var utf8: array[128, char]
+      var highSurr: uint16 = 0
+      while not quitFlag:
+        var n: DWORD = 0
+        if ReadConsoleInputW(hi, addr recs[0], DWORD(recs.len), addr n) == 0 or n == 0:
+          break
+        var outN = 0
+        for i in 0 ..< int(n):
+          case recs[i].EventType
+          of WINDOW_BUFFER_SIZE_EVENT:
+            var c = 'r'
+            if a.wakeWr != INVALID_SOCKET: discard wsaSend(a.wakeWr, addr c, 1, 0)
+          of KEY_EVENT:
+            if recs[i].bKeyDown == 0: continue
+            let ch = recs[i].UnicodeChar
+            if ch == 0: continue
+            var cp: uint32 = 0
+            if ch >= 0xD800'u16 and ch <= 0xDBFF'u16:
+              highSurr = ch
+              continue
+            elif ch >= 0xDC00'u16 and ch <= 0xDFFF'u16 and highSurr != 0:
+              cp = 0x10000'u32 + ((uint32(highSurr - 0xD800'u16) shl 10) or uint32(ch - 0xDC00'u16))
+              highSurr = 0
+            else:
+              highSurr = 0
+              cp = uint32(ch)
+            let rep = max(1, int(recs[i].wRepeatCount))
+            for _ in 0 ..< rep:
+              if outN + 4 > utf8.len:
+                if wsaSend(a.keyWr, addr utf8[0], int32(outN), 0) <= 0:
+                  discard wsaClose(a.keyWr)
+                  return 0
+                outN = 0
+              if cp < 0x80'u32:
+                utf8[outN] = char(cp); inc outN
+              elif cp < 0x800'u32:
+                utf8[outN] = char(0xC0'u32 or (cp shr 6)); inc outN
+                utf8[outN] = char(0x80'u32 or (cp and 0x3F'u32)); inc outN
+              elif cp < 0x10000'u32:
+                utf8[outN] = char(0xE0'u32 or (cp shr 12)); inc outN
+                utf8[outN] = char(0x80'u32 or ((cp shr 6) and 0x3F'u32)); inc outN
+                utf8[outN] = char(0x80'u32 or (cp and 0x3F'u32)); inc outN
+              else:
+                utf8[outN] = char(0xF0'u32 or (cp shr 18)); inc outN
+                utf8[outN] = char(0x80'u32 or ((cp shr 12) and 0x3F'u32)); inc outN
+                utf8[outN] = char(0x80'u32 or ((cp shr 6) and 0x3F'u32)); inc outN
+                utf8[outN] = char(0x80'u32 or (cp and 0x3F'u32)); inc outN
+          else: discard
+        if outN > 0:
+          if wsaSend(a.keyWr, addr utf8[0], int32(outN), 0) <= 0: break
+    else:
+      var buf: array[256, char]
+      while not quitFlag:
+        var n: DWORD = 0
+        if ReadFile(hi, addr buf[0], DWORD(buf.len), addr n, nil) == 0 or n == 0: break
+        if wsaSend(a.keyWr, addr buf[0], int32(n), 0) <= 0: break
+    discard wsaClose(a.keyWr)
+    0
+else:
+  var SIGWINCH {.importc, header: "<signal.h>".}: cint
+  proc cRaise(sig: cint): cint {.importc: "raise", header: "<signal.h>".}
+  proc cSigprocmask(how: cint, st, old: ptr Sigset): cint {.importc: "sigprocmask", header: "<signal.h>".}
+
+  proc onSignal(sig: cint) {.noconv.} =
+    if sig != SIGWINCH: quitFlag = true   # TERM, INT, HUP, QUIT
+    wakeUp()
+
+  proc retake() =
+    if activeTerm != nil and not activeTerm.active: activeTerm[].enterTty(isatty(activeTerm.fdOut) != 0)
+    redrawAll = true
+    wakeUp()
+
+  proc onTstp(sig: cint) {.noconv.} =
+    ## ^Z: give the terminal back (mouse reporting off, main screen, the saved
+    ## mode), stop as the default action would, and take it again on fg. When
+    ## the stop is discarded (an orphaned process group) the terminal is taken
+    ## back at once.
+    if activeTerm != nil: activeTerm[].leave()
+    var act: Sigaction
+    act.sa_handler = SIG_DFL
+    discard sigemptyset(act.sa_mask)
+    discard sigaction(SIGTSTP, act, nil)
+    var st: Sigset
+    discard sigemptyset(st)
+    discard sigaddset(st, SIGTSTP)
+    discard cSigprocmask(SIG_UNBLOCK, addr st, nil)
+    discard cRaise(SIGTSTP)   # stops here until fg
+    act.sa_handler = onTstp
+    discard sigaction(SIGTSTP, act, nil)
+    retake()
+
+  proc onCont(sig: cint) {.noconv.} =
+    ## fg (also a SIGCONT after an outside SIGSTOP): repaint, and take the
+    ## terminal again if it was given back.
+    retake()
+
+  proc onCrash(sig: cint) {.noconv.} =
+    ## A crash: restore the terminal, then die of the same signal.
+    emergencyRestore()
+    var dfl: Sigaction
+    dfl.sa_handler = SIG_DFL
+    discard sigemptyset(dfl.sa_mask)
+    discard sigaction(sig, dfl, nil)
+    discard cRaise(sig)
+
+  proc installSignals() =
+    var act: Sigaction
+    discard sigemptyset(act.sa_mask)
+    act.sa_handler = onSignal
+    for sg in [SIGWINCH, SIGTERM, SIGINT, SIGHUP, SIGQUIT]: discard sigaction(sg, act, nil)
+    act.sa_handler = onTstp
+    discard sigaction(SIGTSTP, act, nil)
+    act.sa_handler = onCont
+    discard sigaction(SIGCONT, act, nil)
+    act.sa_handler = onCrash
+    for sg in [SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT]: discard sigaction(sg, act, nil)
 
 # ---------------------------------------------------------------- drawing
 
@@ -643,17 +732,47 @@ proc run(app: App) =
   app.t.enter()
   app.tty = true
   activeTerm = addr app.t
+  when isWindows:
+    var keyRd: SockFd = -1
+    var keyTh: HANDLE = nil
   defer:
     activeTerm = nil
     app.t.leave()
     wakeFd = -1
-  var pfdw: array[2, cint]
-  if pipe(pfdw) == 0:
-    app.wake = pfdw
-    wakeFd = pfdw[1]
-    discard fcntl(pfdw[1], F_SETFL, fcntl(pfdw[1], F_GETFL) or O_NONBLOCK)
-    discard fcntl(pfdw[0], F_SETFD, FD_CLOEXEC)
-    discard fcntl(pfdw[1], F_SETFD, FD_CLOEXEC)
+    when isWindows:
+      if keyRd >= 0: closeSock(keyRd)
+      if app.wake[0] >= 0: closeSock(app.wake[0])
+      if app.wake[1] >= 0: closeSock(app.wake[1])
+      app.wake = [SockFd(-1), SockFd(-1)]
+      if keyTh != nil: discard CloseHandle(keyTh)
+  when isWindows:
+    let (wr0, ww0) = tcpPair()
+    if wr0 >= 0 and ww0 >= 0:
+      app.wake = [SockFd(wr0), SockFd(ww0)]
+      wakeFd = SockFd(ww0)
+      var nb: DWORD = 1
+      discard wsaIoctl(WinSocket(ww0), FIONBIO, addr nb)
+    let (kr, kw) = tcpPair()
+    if kr >= 0 and kw >= 0:
+      keyRd = SockFd(kr)
+      let args = cast[ptr WinKeyArgs](cCalloc(1, csize_t(sizeof(WinKeyArgs))))
+      args.keyWr = WinSocket(kw)
+      args.wakeWr = (if wakeFd >= 0: WinSocket(wakeFd) else: INVALID_SOCKET)
+      args.isCon = isTty(0)
+      keyTh = CreateThread(nil, 65536, winKeyThread, args, 0, nil)
+      if keyTh == nil:
+        cFree(args)
+        discard wsaClose(WinSocket(kw))
+        closeSock(keyRd)
+        keyRd = -1
+  else:
+    var pfdw: array[2, cint]
+    if pipe(pfdw) == 0:
+      app.wake = pfdw
+      wakeFd = pfdw[1]
+      discard fcntl(pfdw[1], F_SETFL, fcntl(pfdw[1], F_GETFL) or O_NONBLOCK)
+      discard fcntl(pfdw[0], F_SETFD, FD_CLOEXEC)
+      discard fcntl(pfdw[1], F_SETFD, FD_CLOEXEC)
   installSignals()
   app.connectHost()
   var nextLocalNs = monoNs() + 300_000_000'u64
@@ -692,30 +811,38 @@ proc run(app: App) =
     if app.showJobs and app.hasConn: app.jobs.maybeRequest(app.conn)
     if not app.showJobs and not app.showFleet and app.hasConn:
       app.pv.maybeRequest(app.conn, app.info, app.intervalS)
-    var pfds: array[3 + maxHosts, TPollfd]
+    var pfds: array[3 + maxHosts, PollFd]
     var np = 0
-    pfds[0] = TPollfd(fd: 0, events: POLLIN)
-    pfds[1] = TPollfd(fd: app.wake[0], events: POLLIN)
-    pfds[2] = TPollfd(fd: (if app.hasConn: app.conn.fd else: -1), events: POLLIN)
+    let inFd = when isWindows: keyRd else: SockFd(0)
+    pfds[0] = makePollFd(inFd, pollIn)
+    pfds[1] = makePollFd(app.wake[0], pollIn)
+    pfds[2] = makePollFd((if app.hasConn: app.conn.fd else: SockFd(-1)), pollIn)
     np = 3
     if app.fleet != nil: np += app.fleet.fds(pfds.toOpenArray(3, pfds.len - 1))
     var timeout: cint = 1000
     if app.fleet != nil: timeout = min(timeout, app.fleet.timeoutMs())
     if app.local != nil: timeout = pollMs(nextLocalNs, monoNs())
     if app.reconnectAtNs != 0: timeout = min(timeout, pollMs(app.reconnectAtNs, monoNs()))
-    discard poll(addr pfds[0], Tnfds(np), timeout)
+    discard pollFds(addr pfds[0], np, timeout)
     # the terminal went away (hangup, closed or invalid fd): leave instead of
     # spinning on a poll that returns at once
-    if (pfds[0].revents and (POLLHUP or POLLERR or POLLNVAL)) != 0 and (pfds[0].revents and POLLIN) == 0: break
-    if (pfds[0].revents and POLLIN) != 0:
+    if inFd >= 0 and (pfds[0].revents and (pollHup or pollErr or pollNval)) != 0 and (pfds[0].revents and pollIn) == 0: break
+    if inFd >= 0 and (pfds[0].revents and pollIn) != 0:
       var kb: array[readMax, char]
-      let n = posix.read(0, addr kb[0], kb.len)
-      if n < 0 and errno == EINTR: continue   # ^Z and back, a resize
-      if n <= 0: break
-      if app.onKeys(kb.toOpenArray(0, n - 1)): dirty = true
-    if (pfds[1].revents and POLLIN) != 0:
+      when isWindows:
+        let n = wsaRecv(WinSocket(inFd), addr kb[0], int32(kb.len), 0)
+        if n <= 0: break
+      else:
+        let n = posix.read(0, addr kb[0], kb.len)
+        if n < 0 and errno == EINTR: continue   # ^Z and back, a resize
+        if n <= 0: break
+      if app.onKeys(kb.toOpenArray(0, int(n) - 1)): dirty = true
+    if app.wake[0] >= 0 and (pfds[1].revents and pollIn) != 0:
       var wb: array[64, char]
-      discard posix.read(app.wake[0], addr wb[0], wb.len)
+      when isWindows:
+        discard wsaRecv(WinSocket(app.wake[0]), addr wb[0], int32(wb.len), 0)
+      else:
+        discard posix.read(app.wake[0], addr wb[0], wb.len)
       dirty = true
     if app.fleet != nil:
       if app.fleet.handle(pfds.toOpenArray(3, np - 1)) and app.showFleet: dirty = true
@@ -723,7 +850,7 @@ proc run(app: App) =
     if app.hasConn and app.conn.broken:
       app.connLost("closed")
       dirty = true
-    if app.hasConn and (pfds[2].revents and (POLLIN or POLLHUP)) != 0:
+    if app.hasConn and (pfds[2].revents and (pollIn or pollHup)) != 0:
       try:
         if not app.conn.fill(0):
           app.connLost("closed")
@@ -910,12 +1037,9 @@ proc runTui*(cfg: Config, host: string, o: TuiOpts) =
     let t0 = monoNs()
     app.run()
     if existsEnv("VITALS_STATS"):
-      var ru: Rusage
-      discard getrusage(RUSAGE_SELF, addr ru)
-      let cpuUs = (int64(ru.ru_utime.tv_sec) + int64(ru.ru_stime.tv_sec)) * 1_000_000 +
-                  int64(ru.ru_utime.tv_usec) + int64(ru.ru_stime.tv_usec)
+      let cpuUs = procCpuUs()
       let wallS = float64(monoNs() - t0) / 1e9
-      let rssKib = when isMacos: int64(ru.ru_maxrss) div 1024 else: int64(ru.ru_maxrss)
+      let rssKib = procMaxRssKib()
       eprint("tui: " & zfmt(wallS, 1) & "s wall, " & $(cpuUs div 1000) & " ms CPU (" &
              zfmt(float64(cpuUs) / 1e4 / wallS, 3) & "% of a core), max RSS " & $rssKib & " KiB, " &
              $app.frames & " frames, " & $app.bytesOut & " bytes out\n")

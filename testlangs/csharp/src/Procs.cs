@@ -644,6 +644,9 @@ public static unsafe partial class Procs
         byte[] argsBuf = Array.Empty<byte>();
         /// proc_pid_rusage v6 works on this kernel
         public bool V6Ok;
+        // Windows
+        ulong[] winProcBuf = Array.Empty<ulong>();
+        ulong[] winCmdBuf = Array.Empty<ulong>();
 
         public Scanner() : this("/proc") { }
 
@@ -736,6 +739,7 @@ public static unsafe partial class Procs
             var k = new bool[KeyNames.Length];
             for (int i = 0; i < k.Length; i++) k[i] = true;
             k[(int)Key.Net] = Sys.IsMacos && NetOk;
+            if (Sys.IsWindows) k[(int)Key.Energy] = false;
             return k;
         }
 
@@ -762,6 +766,7 @@ public static unsafe partial class Procs
             Unreadable = 0;
             if (Sys.IsLinux) ScanLinux(dt, cpuW);
             else if (Sys.IsMacos) ScanMac(dt);
+            else if (Sys.IsWindows) ScanWin(dt);
             CloseFds(Prev_); // processes that are gone
             (Prev_, Next) = (Next, Prev_);
             WindowS = dt;
@@ -944,6 +949,28 @@ public static unsafe partial class Procs
             return t;
         }
 
+        void ScanWin(double dt)
+        {
+            if (!Sys.IsWindows) return;
+            Win.ScanProcs(ref winProcBuf, wp =>
+            {
+                int pid = (int)wp.Pid;
+                var p = new Proc { Pid = pid, Mem = wp.Mem };
+                string nm = wp.Name;
+                if (nm.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) nm = nm.Substring(0, nm.Length - 4);
+                p.SetName(B.FromUtf16(nm));
+                var np = new Prev { Start = wp.Start, Cpu = wp.CpuNs, Rd = wp.Rd, Wr = wp.Wr };
+                if (Prev_.TryGetValue(pid, out var old) && old.Start == np.Start && dt > 0)
+                {
+                    p.Cpu = (float)((double)Z.SatSubU(wp.CpuNs, old.Cpu) / 1e9 / dt * 100.0);
+                    p.Rd = (double)Z.SatSubU(wp.Rd, old.Rd ?? 0) / dt;
+                    p.Wr = (double)Z.SatSubU(wp.Wr, old.Wr ?? 0) / dt;
+                }
+                Next[pid] = np;
+                List.Add(p);
+            });
+        }
+
         void ScanMac(double dt)
         {
             if (!Sys.IsMacos) return;
@@ -1071,6 +1098,15 @@ public static unsafe partial class Procs
                         int rc;
                         fixed (byte* ab = argsBuf) rc = Darwin.Sysctl(mib, 3, ab, &len, null, 0);
                         if (len > 0 && rc == 0) args = ProcArgs2(argsBuf.AsSpan(0, (int)len), 512);
+                    }
+                }
+                else if (Sys.IsWindows)
+                {
+                    user = Win.UserOf((uint)p.Pid) ?? "";
+                    if (o.Args)
+                    {
+                        string? cl = Win.CommandLine((uint)p.Pid, ref winCmdBuf);
+                        if (cl != null) args = Sys.Utf8Prefix(cl, 512);
                     }
                 }
                 WriteRow(output, p, user, args);

@@ -5,8 +5,10 @@
 ## battery power). A port of sensors.zig; the text format is in
 ## docs/PROTOCOL.md (`n` / `N`).
 
-import std/[posix, strutils, algorithm, math, parseutils]
+import std/[strutils, algorithm, math, parseutils]
 import sys
+when not isWindows:
+  import std/posix
 
 const groups* = ["cpu", "gpu", "soc", "memory", "drives", "battery", "fans", "board", "power", "other", "voltage",
                  "current"]
@@ -182,21 +184,22 @@ proc parseUevent*(text: string): Battery =
 
 proc linuxBattery*(b: var Battery): bool =
   ## Linux batteries: the first power_supply of type Battery (uevent).
-  for name in listDir("/sys/class/power_supply"):
-    var ok: bool
-    let ty = readSmallOpt("/sys/class/power_supply/" & name & "/type", ok)
-    if not ok or ty != "Battery": continue
-    let fd = posix.open(cstring("/sys/class/power_supply/" & name & "/uevent"), O_RDONLY or O_CLOEXEC)
-    if fd < 0: continue
-    var buf = newString(2048)
-    let n = preadAll(fd, buf)
-    discard posix.close(fd)
-    if n < 0: continue
-    buf.setLen(n)
-    let x = parseUevent(buf)
-    if not x.pct.isNaN or x.state.len > 0:
-      b = x
-      return true
+  when not isWindows:
+    for name in listDir("/sys/class/power_supply"):
+      var ok: bool
+      let ty = readSmallOpt("/sys/class/power_supply/" & name & "/type", ok)
+      if not ok or ty != "Battery": continue
+      let fd = posix.open(cstring("/sys/class/power_supply/" & name & "/uevent"), O_RDONLY or O_CLOEXEC)
+      if fd < 0: continue
+      var buf = newString(2048)
+      let n = preadAll(fd, buf)
+      discard posix.close(fd)
+      if n < 0: continue
+      buf.setLen(n)
+      let x = parseUevent(buf)
+      if not x.pct.isNaN or x.state.len > 0:
+        b = x
+        return true
   false
 
 # ---------------------------------------------------------------- Linux hwmon
@@ -263,6 +266,8 @@ proc plausible*(kind: Kind, v: float64): bool =
 type
   Item* = object
     fd*: cint
+    when isWindows:
+      path*: string
     kind*: Kind
     group*: string
     label*: string
@@ -282,7 +287,8 @@ type
 proc newHwmon*(): Hwmon = Hwmon(root: "/sys/class/hwmon")
 
 proc closeAll(h: Hwmon) =
-  for it in h.items: discard posix.close(it.fd)
+  when not isWindows:
+    for it in h.items: discard posix.close(it.fd)
   h.items.setLen(0)
 
 proc close*(h: Hwmon) = h.closeAll()
@@ -290,15 +296,21 @@ proc close*(h: Hwmon) = h.closeAll()
 proc readSmallZ(path: string, cap: int, ok: var bool): string =
   ## Zig sys.readSmall: at most `cap` bytes, trimmed of " \t\r\n".
   ok = false
-  let fd = posix.open(path.cstring, O_RDONLY or O_CLOEXEC)
-  if fd < 0: return ""
-  defer: discard posix.close(fd)
-  var buf = newString(cap)
-  let n = preadAll(fd, buf)
-  if n < 0: return ""
-  buf.setLen(n)
-  ok = true
-  buf.strip(chars = {' ', '\t', '\r', '\n'})
+  when isWindows:
+    var buf: string
+    if not readFileMax(path, cap, buf): return ""
+    ok = true
+    buf.strip(chars = {' ', '\t', '\r', '\n'})
+  else:
+    let fd = posix.open(path.cstring, O_RDONLY or O_CLOEXEC)
+    if fd < 0: return ""
+    defer: discard posix.close(fd)
+    var buf = newString(cap)
+    let n = preadAll(fd, buf)
+    if n < 0: return ""
+    buf.setLen(n)
+    ok = true
+    buf.strip(chars = {' ', '\t', '\r', '\n'})
 
 proc scanChip(h: Hwmon, hw: string) =
   var ok: bool
@@ -307,16 +319,17 @@ proc scanChip(h: Hwmon, hw: string) =
   var chip = chipRaw
   let group = chipGroup(chip)
   # a drive's sensors are named after the drive (nvme0, sda)
-  if chip == "nvme":
-    var lb = newString(256)
-    let n = readlink(cstring(h.root & "/" & hw & "/device"), cast[cstring](addr lb[0]), lb.len)
-    if n > 0:
-      let t = lb[0 ..< n]
-      let base = t[t.rfind('/') + 1 .. ^1]
-      if base.startsWith("nvme"): chip = base[0 ..< min(base.len, 64)]
-  elif chip == "drivetemp":
-    let disks = listDir(h.root & "/" & hw & "/device/block")
-    if disks.len > 0: chip = disks[0][0 ..< min(disks[0].len, 64)]
+  when not isWindows:
+    if chip == "nvme":
+      var lb = newString(256)
+      let n = readlink(cstring(h.root & "/" & hw & "/device"), cast[cstring](addr lb[0]), lb.len)
+      if n > 0:
+        let t = lb[0 ..< n]
+        let base = t[t.rfind('/') + 1 .. ^1]
+        if base.startsWith("nvme"): chip = base[0 ..< min(base.len, 64)]
+    elif chip == "drivetemp":
+      let disks = listDir(h.root & "/" & hw & "/device/block")
+      if disks.len > 0: chip = disks[0][0 ..< min(disks[0].len, 64)]
   let dir = h.root & "/" & hw
   var files: seq[string]
   var kd: Kind
@@ -344,9 +357,12 @@ proc scanChip(h: Hwmon, hw: string) =
       var pk: Kind
       var pn: uint32
       if hwmonFile(files[fi - 1], pk, pn) and pk == kPower and pn == n: continue
-    let fd = posix.open(cstring(dir & "/" & f), O_RDONLY or O_CLOEXEC)
-    if fd < 0: continue
-    var item = Item(fd: fd, kind: kind, max: NaN, value: NaN)
+    when isWindows:
+      var item = Item(fd: -1, path: dir & "/" & f, kind: kind, max: NaN, value: NaN)
+    else:
+      let fd = posix.open(cstring(dir & "/" & f), O_RDONLY or O_CLOEXEC)
+      if fd < 0: continue
+      var item = Item(fd: fd, kind: kind, max: NaN, value: NaN)
     item.group =
       if kind == kFan and group != "gpu": "fans"
       elif kind == kIn: (if group == "gpu": group else: "voltage")
@@ -387,22 +403,35 @@ proc scan*(h: Hwmon) =
 var itemBuf = newString(32)   ## one reading at a time; reused
 
 proc readItem(it: var Item) =
-  itemBuf.setLen(32)
-  let n = preadOnce(it.fd, itemBuf)
-  if n < 0:
-    it.value = NaN
-    return
-  # trimmed in place (a leading blank, never seen in sysfs, takes a copy)
-  var e = n
-  while e > 0 and itemBuf[e - 1] in {' ', '\n'}: dec e
-  itemBuf.setLen(e)
-  if e > 0 and itemBuf[0] in {' ', '\n'}: itemBuf = itemBuf.strip(chars = {' ', '\n'})
-  var x: float64
-  if not zparseFloat(itemBuf, x):
-    it.value = NaN
-    return
-  let v = x / kindDiv[ord(it.kind)]
-  it.value = if plausible(it.kind, v): v else: NaN
+  when isWindows:
+    var ok: bool
+    let s = readSmallZ(it.path, 32, ok)
+    if not ok:
+      it.value = NaN
+      return
+    var x: float64
+    if not zparseFloat(s, x):
+      it.value = NaN
+      return
+    let v = x / kindDiv[ord(it.kind)]
+    it.value = if plausible(it.kind, v): v else: NaN
+  else:
+    itemBuf.setLen(32)
+    let n = preadOnce(it.fd, itemBuf)
+    if n < 0:
+      it.value = NaN
+      return
+    # trimmed in place (a leading blank, never seen in sysfs, takes a copy)
+    var e = n
+    while e > 0 and itemBuf[e - 1] in {' ', '\n'}: dec e
+    itemBuf.setLen(e)
+    if e > 0 and itemBuf[0] in {' ', '\n'}: itemBuf = itemBuf.strip(chars = {' ', '\n'})
+    var x: float64
+    if not zparseFloat(itemBuf, x):
+      it.value = NaN
+      return
+    let v = x / kindDiv[ord(it.kind)]
+    it.value = if plausible(it.kind, v): v else: NaN
 
 proc refreshAll*(h: Hwmon, now: uint64) =
   ## Read every item for the panel (scan first if needed), at most every 2 s;

@@ -70,6 +70,13 @@ public static unsafe class Daemon
 
         public void ListenUnix(string path)
         {
+            if (Sys.IsWindows)
+            {
+                var l = WinPipeListener.Bind(path);
+                int wfd = WinFd.WrapPipeListener(l);
+                AddListener(wfd, false);
+                return;
+            }
             int probe = -1;
             try { probe = Proto.Connect(path); } catch (ZErr) { }
             if (probe >= 0)

@@ -209,7 +209,11 @@ void JobsView::draw(Screen& s, std::string_view host, bool connected, int tracke
         // remote end panicked @intFromFloat)
         auto tt = static_cast<time_t>(clamp_i64(f2i(std::trunc(r.end)), -62167219200 + 86400, 253402300799 - 86400));
         std::tm tm{};
+#if VITALS_WINDOWS
+        localtime_s(&tm, &tt);
+#else
         localtime_r(&tt, &tm);
+#endif
         std::string d = dur(r.wall);
         std::string line = fmtc(256, "{:02}:{:02} {:>7} cores {}/{} p95 {}  pk {}  {}Wh{}", tm.tm_hour, tm.tm_min, d,
                                 zd(r.cores_avg, 1), zd(r.res_cores, 1), zd(r.cores_p95, 1), human(r.mem_peak),

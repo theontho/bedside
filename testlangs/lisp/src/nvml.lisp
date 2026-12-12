@@ -37,6 +37,7 @@
   ;; 64 bytes of foreign memory for out-parameters (never freed while loaded)
   (scratch nil))
 
+#-win32
 (sb-alien:define-alien-routine ("madvise" %nvml-madvise) sb-alien:int
   (addr sb-alien:unsigned-long) (len sb-alien:unsigned-long) (advice sb-alien:int))
 
@@ -57,7 +58,8 @@ and unloaded again: its init leaves ~18 MiB resident."
   ;; first, which stays mapped after dlclose
   (unless (nvml-nvml-driver-loaded "/proc/driver/nvidia/version")
     (return-from nvml-nvml-load nil))
-  (let ((lib (%dlopen "libnvidia-ml.so.1" 1))) ; RTLD_LAZY
+  (let ((lib #+win32 (win-load-library-a "nvml.dll")
+             #-win32 (%dlopen "libnvidia-ml.so.1" 1))) ; RTLD_LAZY
     (when (zerop (sb-sys:sap-int lib)) (return-from nvml-nvml-load nil))
     (let ((nv (%make-nvml-nvml :lib lib))
           (inited nil))
@@ -143,6 +145,7 @@ nothing. Without swap this is a no-op."
                   (hi (zcatch (zparse-int (subseq range (1+ dash)) :u64 16) nil)))
               (unless (and lo hi) (return-from line))
               (when (and (zerop (length path)) prev-nv (>= (- hi lo) (ash 1 20)))
+                #-win32
                 (when (zerop (%nvml-madvise lo (- hi lo) 21))
                   (incf total (- hi lo))))
               (setf prev-nv (or (search "libnvidia-ml" path) (search "libcuda" path))))))))

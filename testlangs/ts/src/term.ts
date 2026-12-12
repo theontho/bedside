@@ -259,6 +259,11 @@ export class Term {
   /** Raw mode, alternate screen, hidden cursor and (on a terminal, when
    * wanted) mouse reporting. Also used on SIGCONT. */
   enterTty(outTty: boolean): void {
+    if (sys.isWindows && outTty) {
+      try {
+        (require("./win32.ts") as typeof import("./win32.ts")).consoleEnter();
+      } catch {}
+    }
     if (this.rawIn && process.stdin.isTTY) {
       try {
         (process.stdin as tty.ReadStream).setRawMode(true);
@@ -285,6 +290,11 @@ export class Term {
     try {
       if (this.rawIn && process.stdin.isTTY) (process.stdin as tty.ReadStream).setRawMode(false);
     } catch {}
+    if (sys.isWindows) {
+      try {
+        (require("./win32.ts") as typeof import("./win32.ts")).consoleLeave();
+      } catch {}
+    }
   }
 
   size(): [number, number] {
@@ -292,6 +302,12 @@ export class Term {
     const c = out.columns,
       r = out.rows;
     if (c > 0 && r > 0) return [c, r];
+    if (sys.isWindows) {
+      try {
+        const s = (require("./win32.ts") as typeof import("./win32.ts")).consoleSize();
+        if (s) return s;
+      } catch {}
+    }
     return [80, 24];
   }
 }

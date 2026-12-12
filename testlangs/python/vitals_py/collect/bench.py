@@ -1,7 +1,6 @@
 """Development: `bench-sample` (collector cost per phase) and `bench-jobs`."""
 from __future__ import annotations
 
-import resource
 import time
 from typing import Any
 
@@ -12,8 +11,7 @@ from . import Collector
 
 
 def _cpu_us() -> int:
-    r = resource.getrusage(resource.RUSAGE_SELF)
-    return int((r.ru_utime + r.ru_stime) * 1e6)
+    return util.process_cpu_us()
 
 
 def bench_sample(n: int, pause_ms: int) -> None:

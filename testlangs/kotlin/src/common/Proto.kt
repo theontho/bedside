@@ -135,11 +135,17 @@ object Proto {
 
     // ------------------------------------------------------------ connections
 
-    /** Connect to "unix:/path", "/path", "./path" or "host:port" (default port 7788). VErr Resolve/Connect/NameTooLong. */
+    fun isUnixPath(path: String): Boolean =
+        path.isNotEmpty() && (
+            path[0] == '/' || path[0] == '.' || path[0] == '\\' ||
+                (path.length >= 3 && path[1] == ':' && (path[2] == '/' || path[2] == '\\'))
+            )
+
+    /** Connect to "unix:/path", "/path", "./path", "C:\path" or "host:port" (default port 7788). VErr Resolve/Connect/NameTooLong. */
     fun connect(addr: String): Sock {
         var path = addr
         if (addr.startsWith("unix:")) path = addr.substring(5)
-        if (path.isNotEmpty() && (path[0] == '/' || path[0] == '.')) return Net.connectUnix(path)
+        if (isUnixPath(path)) return Net.connectUnix(path)
         var host = addr
         var port = "7788"
         val colon = addr.lastIndexOf(':')

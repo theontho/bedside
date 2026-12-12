@@ -24,24 +24,32 @@ fn onSignal(_: c.SIG) callconv(.c) void {
     stop_flag.store(true, .release);
 }
 
+fn onWinCtrl(_: u32) callconv(.winapi) sys.win.BOOL {
+    stop_flag.store(true, .release);
+    return 1;
+}
+
 pub fn installSignals() void {
-    var act = std.mem.zeroes(c.Sigaction);
-    act.handler = .{ .handler = onSignal };
-    _ = c.sigaction(c.SIG.TERM, &act, null);
-    _ = c.sigaction(c.SIG.INT, &act, null);
-    var ign = std.mem.zeroes(c.Sigaction);
-    ign.handler = .{ .handler = c.SIG.IGN };
-    _ = c.sigaction(c.SIG.PIPE, &ign, null);
+    if (comptime sys.is_windows) {
+        sys.win.wsaInit();
+        _ = sys.win.SetConsoleCtrlHandler(onWinCtrl, 1);
+    } else {
+        var act = std.mem.zeroes(c.Sigaction);
+        act.handler = .{ .handler = onSignal };
+        _ = c.sigaction(c.SIG.TERM, &act, null);
+        _ = c.sigaction(c.SIG.INT, &act, null);
+        var ign = std.mem.zeroes(c.Sigaction);
+        ign.handler = .{ .handler = c.SIG.IGN };
+        _ = c.sigaction(c.SIG.PIPE, &ign, null);
+    }
 }
 
 pub fn stopping() bool {
     return stop_flag.load(.acquire);
 }
 
-extern "c" fn flock(fd: c.fd_t, op: c_int) c_int;
-
 const Client = struct {
-    fd: c.fd_t,
+    fd: sys.Sock,
     in: std.ArrayList(u8) = .empty,
     out: codec.Buf,
     /// bytes of `out` already written to the socket
@@ -74,29 +82,37 @@ pub const idle_ns: u64 = 30 * std.time.ns_per_s;
 
 pub const Server = struct {
     gpa: Allocator,
-    listeners: std.ArrayList(c.fd_t) = .empty,
+    listeners: std.ArrayList(sys.Sock) = .empty,
     tcp_listeners: std.ArrayList(bool) = .empty,
     clients: std.ArrayList(*Client) = .empty,
     socket_path: []const u8 = "",
+    pipe_server: if (sys.is_windows) ?*sys.win.PipeServer else void = if (sys.is_windows) null else {},
 
     pub fn listenUnix(s: *Server, path: []const u8) !void {
-        // A stale socket from a crashed daemon: remove it if nobody answers.
-        if (proto.connect(path)) |fd| {
-            sys.close(fd);
-            return error.AlreadyRunning;
-        } else |_| {}
-        var pb: [512]u8 = undefined;
-        sys.unlink(try sys.z(&pb, path));
-        if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| try sys.mkdirp(path[0..slash]);
-        const sa = try proto.unixAddr(path);
-        const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
-        if (fd < 0) return error.Socket;
-        errdefer sys.close(fd);
-        if (c.bind(fd, @ptrCast(&sa), @sizeOf(c.sockaddr.un)) != 0) return error.Bind;
-        _ = c.chmod((try sys.z(&pb, path)).ptr, 0o600);
-        if (c.listen(fd, 16) != 0) return error.Listen;
-        try s.addListener(fd, false);
-        s.socket_path = path;
+        if (comptime sys.is_windows) {
+            const started = try sys.win.PipeServer.start(path);
+            s.pipe_server = started.server;
+            try s.addListener(started.lfd, false);
+            return;
+        } else {
+            // A stale socket from a crashed daemon: remove it if nobody answers.
+            if (proto.connect(path)) |fd| {
+                sys.sockClose(fd);
+                return error.AlreadyRunning;
+            } else |_| {}
+            var pb: [512]u8 = undefined;
+            sys.unlink(try sys.z(&pb, path));
+            if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| try sys.mkdirp(path[0..slash]);
+            const sa = try proto.unixAddr(path);
+            const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+            if (fd < 0) return error.Socket;
+            errdefer sys.sockClose(fd);
+            if (c.bind(fd, @ptrCast(&sa), @sizeOf(c.sockaddr.un)) != 0) return error.Bind;
+            _ = c.chmod((try sys.z(&pb, path)).ptr, 0o600);
+            if (c.listen(fd, 16) != 0) return error.Listen;
+            try s.addListener(fd, false);
+            s.socket_path = path;
+        }
     }
 
     pub fn listenTcp(s: *Server, addr: []const u8) !void {
@@ -109,32 +125,55 @@ pub const Server = struct {
         host = std.mem.trim(u8, host, "[]");
         var hb: [256]u8 = undefined;
         var pb: [16]u8 = undefined;
-        var hints = std.mem.zeroes(c.addrinfo);
-        hints.socktype = c.SOCK.STREAM;
-        hints.flags = .{ .PASSIVE = true, .NUMERICHOST = true };
-        var res: ?*c.addrinfo = null;
-        if (@intFromEnum(c.getaddrinfo((try sys.z(&hb, host)).ptr, (try sys.z(&pb, port)).ptr, &hints, &res)) != 0) return error.Resolve;
-        defer c.freeaddrinfo(res.?);
-        const ai = res.?;
-        const fd = c.socket(@intCast(ai.family), c.SOCK.STREAM, 0);
-        if (fd < 0) return error.Socket;
-        errdefer sys.close(fd);
-        const one: c_int = 1;
-        _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, @ptrCast(&one), @sizeOf(c_int));
-        if (c.bind(fd, ai.addr.?, ai.addrlen) != 0) return error.Bind;
-        if (c.listen(fd, 16) != 0) return error.Listen;
-        try s.addListener(fd, true);
+        if (comptime sys.is_windows) {
+            sys.win.wsaInit();
+            var hints: sys.win.ADDRINFOA = .{ .ai_socktype = sys.win.SOCK_STREAM, .ai_flags = sys.win.AI_PASSIVE | sys.win.AI_NUMERICHOST };
+            var res: ?*sys.win.ADDRINFOA = null;
+            if (sys.win.getaddrinfo((try sys.z(&hb, host)).ptr, (try sys.z(&pb, port)).ptr, &hints, &res) != 0 or res == null) return error.Resolve;
+            defer sys.win.freeaddrinfo(res.?);
+            const ai = res.?;
+            const fd = sys.win.socket(ai.ai_family, sys.win.SOCK_STREAM, 0);
+            if (fd == sys.win.INVALID_SOCKET) return error.Socket;
+            errdefer sys.sockClose(fd);
+            var one: c_int = 1;
+            _ = sys.win.setsockopt(fd, sys.win.SOL_SOCKET, sys.win.SO_REUSEADDR, &one, @sizeOf(c_int));
+            if (sys.win.bind(fd, ai.ai_addr.?, @intCast(ai.ai_addrlen)) != 0) return error.Bind;
+            if (sys.win.listen(fd, 16) != 0) return error.Listen;
+            try s.addListener(fd, true);
+        } else {
+            var hints = std.mem.zeroes(c.addrinfo);
+            hints.socktype = c.SOCK.STREAM;
+            hints.flags = .{ .PASSIVE = true, .NUMERICHOST = true };
+            var res: ?*c.addrinfo = null;
+            if (@intFromEnum(c.getaddrinfo((try sys.z(&hb, host)).ptr, (try sys.z(&pb, port)).ptr, &hints, &res)) != 0) return error.Resolve;
+            defer c.freeaddrinfo(res.?);
+            const ai = res.?;
+            const fd = c.socket(@intCast(ai.family), c.SOCK.STREAM, 0);
+            if (fd < 0) return error.Socket;
+            errdefer sys.sockClose(fd);
+            const one: c_int = 1;
+            _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, @ptrCast(&one), @sizeOf(c_int));
+            if (c.bind(fd, ai.addr.?, ai.addrlen) != 0) return error.Bind;
+            if (c.listen(fd, 16) != 0) return error.Listen;
+            try s.addListener(fd, true);
+        }
     }
 
-    fn addListener(s: *Server, fd: c.fd_t, tcp: bool) !void {
-        _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+    fn addListener(s: *Server, fd: sys.Sock, tcp: bool) !void {
+        sys.sockSetCloexec(fd);
         setNonblock(fd);
         try s.listeners.append(s.gpa, fd);
         try s.tcp_listeners.append(s.gpa, tcp);
     }
 
     pub fn deinit(s: *Server) void {
-        for (s.listeners.items) |fd| sys.close(fd);
+        if (comptime sys.is_windows) {
+            if (s.pipe_server) |ps| {
+                ps.stopAndDetach();
+                s.pipe_server = null;
+            }
+        }
+        for (s.listeners.items) |fd| sys.sockClose(fd);
         for (s.clients.items) |cl| s.freeClient(cl);
         s.listeners.deinit(s.gpa);
         s.tcp_listeners.deinit(s.gpa);
@@ -146,16 +185,16 @@ pub const Server = struct {
     }
 
     fn freeClient(s: *Server, cl: *Client) void {
-        sys.close(cl.fd);
+        sys.sockClose(cl.fd);
         cl.in.deinit(s.gpa);
         cl.out.deinit();
         s.gpa.destroy(cl);
     }
 
-    fn accept(s: *Server, lfd: c.fd_t, tcp: bool) void {
+    fn accept(s: *Server, lfd: sys.Sock, tcp: bool) void {
         while (true) {
-            const fd = c.accept(lfd, null, null);
-            if (fd < 0) return;
+            const fd: sys.Sock = if (comptime sys.is_windows) sys.win.accept(lfd, null, null) else c.accept(lfd, null, null);
+            if (!sys.isValidSock(fd)) return;
             s.addClient(fd, tcp, sys.monoNs()) catch {};
         }
     }
@@ -163,15 +202,15 @@ pub const Server = struct {
     /// Serve a new connection. When all slots are taken, the client that
     /// has been idle longest (not subscribed) makes room; if every client
     /// is subscribed, the new one is closed.
-    fn addClient(s: *Server, fd: c.fd_t, tcp: bool, now: u64) !void {
-        errdefer sys.close(fd);
+    fn addClient(s: *Server, fd: sys.Sock, tcp: bool, now: u64) !void {
+        errdefer sys.sockClose(fd);
         s.reap();
         if (s.clients.items.len >= max_clients) {
             const victim = s.oldestIdle() orelse return error.Full;
             const cl = s.clients.swapRemove(victim);
             s.freeClient(cl);
         }
-        _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+        sys.sockSetCloexec(fd);
         setNonblock(fd);
         const cl = try s.gpa.create(Client);
         cl.* = .{ .fd = fd, .out = codec.Buf.init(s.gpa), .tcp = tcp, .active_ns = now };
@@ -202,10 +241,9 @@ pub const Server = struct {
 
     fn flushClient(cl: *Client) void {
         while (cl.pending() > 0) {
-            const n = c.write(cl.fd, cl.out.items().ptr + cl.out_pos, cl.pending());
+            const n = sys.sockWriteRaw(cl.fd, cl.out.items()[cl.out_pos..]);
+            if (n == -2) break;
             if (n < 0) {
-                const e = sys.errnoValue();
-                if (e == .AGAIN or e == .INTR) break;
                 cl.dead = true;
                 return;
             }
@@ -231,14 +269,13 @@ pub const Server = struct {
         var buf: [16384]u8 = undefined;
         while (cl.pending() <= max_out and cl.in.items.len < 4 + max_req) {
             const room = @min(buf.len, 4 + max_req - cl.in.items.len);
-            const n = c.read(cl.fd, &buf, room);
+            const n = sys.sockReadRaw(cl.fd, buf[0..room]);
             if (n == 0) {
                 cl.dead = true;
                 return;
             }
+            if (n == -2) break;
             if (n < 0) {
-                const e = sys.errnoValue();
-                if (e == .AGAIN or e == .INTR) break;
                 cl.dead = true;
                 return;
             }
@@ -292,9 +329,8 @@ pub const Server = struct {
     }
 };
 
-fn setNonblock(fd: c.fd_t) void {
-    const fl = c.fcntl(fd, c.F.GETFL);
-    _ = c.fcntl(fd, c.F.SETFL, fl | @as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
+fn setNonblock(fd: sys.Sock) void {
+    sys.sockSetNonblock(fd, true);
 }
 
 pub const Daemon = struct {
@@ -311,7 +347,7 @@ pub const Daemon = struct {
     plug: ?plug_mod.Plug = null,
     host_buf: [256]u8 = undefined,
     host: []const u8 = "",
-    lock_fd: c.fd_t = -1,
+    lock_fd: sys.Fd = sys.invalid_fd,
     last_info_ns: u64 = 0,
     ticks: u64 = 0,
     sample_ns_total: u64 = 0,
@@ -342,7 +378,7 @@ pub const Daemon = struct {
         try sys.mkdirp(cfg.data_dir);
         var pb: [1024]u8 = undefined;
         d.lock_fd = try sys.openFlags(try sys.fmtz(&pb, "{s}/lock", .{cfg.data_dir}), .{ .ACCMODE = .RDWR, .CREAT = true }, 0o600);
-        if (flock(d.lock_fd, std.posix.LOCK.EX | std.posix.LOCK.NB) != 0) return error.AlreadyRunning;
+        if (!sys.tryLockExclusive(d.lock_fd)) return error.AlreadyRunning;
         d.db = try dbm.Db.init(gpa, cfg.data_dir, cfg.tiers, &d.reg);
         d.db.sync_every_ns = @as(u64, cfg.fsync_seconds) * std.time.ns_per_s;
         d.col = try collect.Collector.init(gpa, &d.reg);
@@ -362,7 +398,7 @@ pub const Daemon = struct {
         d.info.deinit();
         d.frame.deinit();
         d.procs.deinit();
-        if (d.lock_fd >= 0) sys.close(d.lock_fd);
+        if (sys.isValidFd(d.lock_fd)) sys.close(d.lock_fd);
     }
 
     fn buildInfo(d: *Daemon) !void {
@@ -397,7 +433,7 @@ pub const Daemon = struct {
         d.last_info_ns = sys.monoNs();
         const iv: i64 = d.cfg.interval;
         var next_ns: i128 = @divFloor(sys.nowNs(), iv * std.time.ns_per_s) * iv * std.time.ns_per_s + iv * std.time.ns_per_s;
-        var pfds: std.ArrayList(c.pollfd) = .empty;
+        var pfds: std.ArrayList(sys.PollFd) = .empty;
         defer pfds.deinit(d.gpa);
         while (!stopping()) {
             const wait_ns = next_ns - sys.nowNs();
@@ -410,15 +446,15 @@ pub const Daemon = struct {
                 continue;
             }
             pfds.clearRetainingCapacity();
-            for (d.server.listeners.items) |fd| try pfds.append(d.gpa, .{ .fd = fd, .events = c.POLL.IN, .revents = 0 });
+            for (d.server.listeners.items) |fd| try pfds.append(d.gpa, sys.sockPollFd(fd, sys.POLL.IN));
             for (d.server.clients.items) |cl| {
                 // over the output cap: only write until the client catches up
-                var ev: i16 = if (cl.pending() > max_out) 0 else c.POLL.IN;
-                if (cl.pending() > 0) ev |= c.POLL.OUT;
-                try pfds.append(d.gpa, .{ .fd = cl.fd, .events = ev, .revents = 0 });
+                var ev: i16 = if (cl.pending() > max_out) 0 else sys.POLL.IN;
+                if (cl.pending() > 0) ev |= sys.POLL.OUT;
+                try pfds.append(d.gpa, sys.sockPollFd(cl.fd, ev));
             }
             const ms: c_int = @intCast(@min(@divFloor(wait_ns, std.time.ns_per_ms) + 1, 1000));
-            const n = c.poll(pfds.items.ptr, @intCast(pfds.items.len), ms);
+            const n = sys.poll(pfds.items, ms);
             d.server.sweepIdle(sys.monoNs());
             if (n <= 0) {
                 d.server.reap();
@@ -429,18 +465,18 @@ pub const Daemon = struct {
             const ncl = pfds.items.len - nl;
             for (pfds.items[nl..][0..ncl], 0..) |p, i| {
                 const cl = d.server.clients.items[i];
-                if (p.revents & (c.POLL.IN | c.POLL.HUP | c.POLL.ERR) != 0) d.readClient(cl);
-                if (p.revents & c.POLL.OUT != 0) {
+                if (p.revents & (sys.POLL.IN | sys.POLL.HUP | sys.POLL.ERR) != 0) d.readClient(cl);
+                if (p.revents & sys.POLL.OUT != 0) {
                     Server.flushClient(cl);
                     // requests held back by the output cap
                     d.answer(cl);
                 }
                 // the peer is gone while output is held back: nothing to read
-                if (p.revents & (c.POLL.HUP | c.POLL.ERR) != 0 and cl.pending() > max_out) cl.dead = true;
+                if (p.revents & (sys.POLL.HUP | sys.POLL.ERR) != 0 and cl.pending() > max_out) cl.dead = true;
             }
             d.server.reap();
             for (pfds.items[0..nl], 0..) |p, i| {
-                if (p.revents & c.POLL.IN != 0) d.server.accept(p.fd, d.server.tcp_listeners.items[i]);
+                if (p.revents & sys.POLL.IN != 0) d.server.accept(d.server.listeners.items[i], d.server.tcp_listeners.items[i]);
             }
         }
         d.db.sync();
@@ -678,10 +714,8 @@ pub fn main(gpa: Allocator, cfg: *config.Config) !void {
     sys.eprint("vitals: stopping after {d} samples (avg {d} us/sample)\n", .{ d.ticks, if (d.ticks > 0) d.sample_ns_total / d.ticks / 1000 else 0 });
 }
 
-fn testPair() ![2]c.fd_t {
-    var fds: [2]c.fd_t = undefined;
-    if (std.c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &fds) != 0) return error.SocketPair;
-    return fds;
+fn testPair() ![2]sys.Sock {
+    return sys.sockPair() catch error.SocketPair;
 }
 
 test "idle clients are closed after 30 s and evicted when all slots are taken" {
@@ -690,8 +724,8 @@ test "idle clients are closed after 30 s and evicted when all slots are taken" {
     sys.ignoreSigpipe();
     var s = Server{ .gpa = t.allocator };
     defer s.deinit();
-    var peers: [max_clients + 2]c.fd_t = undefined;
-    defer for (peers) |p| sys.close(p);
+    var peers: [max_clients + 2]sys.Sock = undefined;
+    defer for (peers) |p| sys.sockClose(p);
     for (0..max_clients) |i| {
         const fds = try testPair();
         peers[i] = fds[1];
@@ -743,7 +777,7 @@ test "a request of exactly 1 MiB is served, a larger one drops the client" {
     defer s.deinit();
     for ([_]u32{ max_req, max_req + 1 }) |len| {
         const fds = try testPair();
-        defer sys.close(fds[1]);
+        defer sys.sockClose(fds[1]);
         setNonblock(fds[1]);
         try s.addClient(fds[0], false, 0);
         const cl = s.clients.items[s.clients.items.len - 1];
@@ -756,7 +790,7 @@ test "a request of exactly 1 MiB is served, a larger one drops the client" {
         var got: ?Server.Frame = null;
         while (!cl.dead and got == null) {
             if (sent < frame.len) {
-                const n = c.write(fds[1], frame.ptr + sent, frame.len - sent);
+                const n = sys.sockWriteRaw(fds[1], frame[sent..]);
                 if (n > 0) sent += @intCast(n);
             }
             s.readInput(cl);
@@ -780,7 +814,7 @@ test "an answer over the 8 MiB backlog is delivered; requests wait until it drai
     var s = Server{ .gpa = t.allocator };
     defer s.deinit();
     const fds = try testPair();
-    defer sys.close(fds[1]);
+    defer sys.sockClose(fds[1]);
     try s.addClient(fds[0], false, 0);
     const cl = s.clients.items[0];
     // an 11 MB answer (65 535 one-letter names over 10 buckets) passes checkQuery
@@ -790,7 +824,7 @@ test "an answer over the 8 MiB backlog is delivered; requests wait until it drai
     const answer_len: usize = 11 << 20;
     try cl.out.list.appendNTimes(t.allocator, 'R', answer_len);
     // a second request is already buffered
-    try t.expectEqual(@as(isize, 5), c.write(fds[1], "\x01\x00\x00\x00i", 5));
+    try t.expectEqual(@as(isize, 5), sys.sockWriteRaw(fds[1], "\x01\x00\x00\x00i"));
     s.readInput(cl);
     Server.flushClient(cl);
     try t.expect(!cl.dead);
@@ -801,7 +835,7 @@ test "an answer over the 8 MiB backlog is delivered; requests wait until it drai
     var buf: [65536]u8 = undefined;
     var got: usize = 0;
     while (got < answer_len) {
-        const n = c.read(fds[1], &buf, buf.len);
+        const n = sys.sockReadRaw(fds[1], &buf);
         if (n > 0) got += @intCast(n);
         Server.flushClient(cl);
         try t.expect(!cl.dead);

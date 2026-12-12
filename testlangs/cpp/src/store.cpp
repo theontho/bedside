@@ -3,7 +3,11 @@
 
 #include <algorithm>
 #include <fcntl.h>
+#if VITALS_WINDOWS
+#include <io.h>
+#else
 #include <unistd.h>
+#endif
 
 namespace vitals {
 
@@ -144,7 +148,7 @@ Result<std::string> read_chunk(const std::string& dir, int64_t start) { return r
 void preserve_corrupt(const std::string& dir, int64_t start) {
     std::string a = chunk_path(dir, start);
     std::string b = a + ".bad";
-    ::rename(a.c_str(), b.c_str());
+    (void)rename_replace(a, b);
 }
 
 size_t apply_retention(const std::string& root, const Tier& t, int64_t now) {
@@ -152,7 +156,11 @@ size_t apply_retention(const std::string& root, const Tier& t, int64_t now) {
     size_t removed = 0;
     for (int64_t s : list_chunks(dir)) {
         if (sat_add(s, t.chunk_secs) <= sat_sub(now, t.retention)) {
+#if VITALS_WINDOWS
+            ::_unlink(chunk_path(dir, s).c_str());
+#else
             ::unlink(chunk_path(dir, s).c_str());
+#endif
             removed++;
         }
     }
@@ -210,7 +218,13 @@ void bucketize(std::span<int64_t> const cols[4], size_t slots, int64_t cstart, u
 // ------------------------------------------------------------------ batch
 
 Batch::~Batch() {
-    for (const auto& [d, n] : pending_) ::unlink((d + "/.tmp-" + n).c_str());
+    for (const auto& [d, n] : pending_) {
+#if VITALS_WINDOWS
+        ::_unlink((d + "/.tmp-" + n).c_str());
+#else
+        ::unlink((d + "/.tmp-" + n).c_str());
+#endif
+    }
 }
 
 bool Batch::find(const std::string& dir, const std::string& name) const {
@@ -234,7 +248,11 @@ Result<> Batch::flush() {
     const std::string raw_dir = tier_dir(root_, "raw");
     for (const auto& [d, n] : pending_) {
         const std::string tmp = d + "/.tmp-" + n;
+#if VITALS_WINDOWS
+        Fd fd = open_fd(tmp, O_RDWR);
+#else
         Fd fd = open_fd(tmp, O_RDONLY);
+#endif
         if (!fd) return fail_errno(tmp);
         if (fsync_full(fd.get()) != 0) return fail_errno("fsync " + tmp);
     }
@@ -243,7 +261,7 @@ Result<> Batch::flush() {
         for (const auto& [d, n] : pending_) {
             if ((d == raw_dir) != raw) continue;
             const std::string fin = d + "/" + n;
-            if (::rename((d + "/.tmp-" + n).c_str(), fin.c_str()) != 0) return fail_errno("rename " + fin);
+            if (auto rc = rename_replace(d + "/.tmp-" + n, fin); !rc) return rc;
         }
         for (size_t i = 0; i < pending_.size(); i++) {
             const std::string& d = pending_[i].first;

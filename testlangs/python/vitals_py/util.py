@@ -16,6 +16,77 @@ from decimal import ROUND_HALF_UP, Decimal, Context
 
 IS_LINUX = sys.platform.startswith("linux")
 IS_MACOS = sys.platform == "darwin"
+IS_WINDOWS = sys.platform == "win32"
+
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+O_BINARY = getattr(os, "O_BINARY", 0)
+
+import select as _select
+
+POLLIN = getattr(_select, "POLLIN", 1)
+POLLOUT = getattr(_select, "POLLOUT", 4)
+POLLERR = getattr(_select, "POLLERR", 8)
+POLLHUP = getattr(_select, "POLLHUP", 16)
+POLLNVAL = getattr(_select, "POLLNVAL", 32)
+
+
+if hasattr(_select, "poll"):
+    def Poller():  # type: ignore[no-untyped-def]
+        return _select.poll()
+else:
+    class Poller:  # type: ignore[no-redef]
+        """select.poll()-compatible socket poller for Windows."""
+
+        def __init__(self) -> None:
+            self._fds: dict[int, int] = {}
+
+        def register(self, fd: int, eventmask: int = POLLIN | POLLOUT) -> None:
+            if not isinstance(fd, int):
+                fd = fd.fileno()
+            self._fds[fd] = eventmask
+
+        def modify(self, fd: int, eventmask: int) -> None:
+            if not isinstance(fd, int):
+                fd = fd.fileno()
+            if fd not in self._fds:
+                raise KeyError(fd)
+            self._fds[fd] = eventmask
+
+        def unregister(self, fd: int) -> None:
+            if not isinstance(fd, int):
+                fd = fd.fileno()
+            del self._fds[fd]
+
+        def poll(self, timeout: float | None = None) -> list[tuple[int, int]]:
+            t = None if timeout is None or timeout < 0 else timeout / 1000.0
+            rlist = [fd for fd, ev in self._fds.items() if ev & POLLIN]
+            wlist = [fd for fd, ev in self._fds.items() if ev & POLLOUT]
+            xlist = list(self._fds.keys())
+            if not rlist and not wlist:
+                if t:
+                    time.sleep(t)
+                return []
+            try:
+                r, w, x = _select.select(rlist, wlist, xlist, t)
+            except OSError:
+                # Identify any invalid/closed fd
+                out: list[tuple[int, int]] = []
+                for fd in list(self._fds):
+                    try:
+                        _select.select([fd], [], [], 0)
+                    except OSError:
+                        out.append((fd, POLLNVAL))
+                if out:
+                    return out
+                raise
+            evs: dict[int, int] = {}
+            for fd in r:
+                evs[fd] = evs.get(fd, 0) | POLLIN
+            for fd in w:
+                evs[fd] = evs.get(fd, 0) | POLLOUT
+            for fd in x:
+                evs[fd] = evs.get(fd, 0) | POLLERR
+            return list(evs.items())
 
 I64_MIN = -(1 << 63)
 I64_MAX = (1 << 63) - 1
@@ -224,8 +295,8 @@ def parse_duration(s: str) -> int | None:
     return r if r <= I64_MAX else None
 
 
-_TM_LO = -62_167_219_200 + 86400
-_TM_HI = 253_402_300_799 - 86400
+_TM_LO = 86400 if IS_WINDOWS else (-62_167_219_200 + 86400)
+_TM_HI = (32_535_215_999 - 86400) if IS_WINDOWS else (253_402_300_799 - 86400)
 
 
 def local_tm(t: int) -> time.struct_time:
@@ -305,7 +376,46 @@ def fsync(fd: int) -> None:
     os.fsync(fd)
 
 
+def file_lock_nb(fd: int) -> None:
+    """Acquire a non-blocking exclusive lock on `fd` or raise OSError."""
+    if IS_WINDOWS:
+        import ctypes
+        from ctypes import wintypes
+        import msvcrt
+
+        class _OVERLAPPED(ctypes.Structure):
+            _fields_ = [
+                ("Internal", ctypes.c_size_t),
+                ("InternalHigh", ctypes.c_size_t),
+                ("Offset", wintypes.DWORD),
+                ("OffsetHigh", wintypes.DWORD),
+                ("hEvent", wintypes.HANDLE),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.LockFileEx.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.POINTER(_OVERLAPPED),
+        ]
+        k32.LockFileEx.restype = wintypes.BOOL
+        h = msvcrt.get_osfhandle(fd)
+        ov = _OVERLAPPED()
+        # LOCKFILE_FAIL_IMMEDIATELY (1) | LOCKFILE_EXCLUSIVE_LOCK (2)
+        if not k32.LockFileEx(h, 3, 0, 1, 0, ctypes.byref(ov)):
+            err = ctypes.get_last_error()
+            raise OSError(err, f"LockFileEx failed ({err})")
+        return
+    import fcntl
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 def fsync_dir(d: str) -> None:
+    if IS_WINDOWS:
+        return
     try:
         fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
     except OSError:
@@ -322,7 +432,7 @@ def write_atomic(d: str, name: str, data: bytes | bytearray | memoryview) -> Non
     """Write d/name atomically: temp file, fsync, rename, fsync dir."""
     tmp = f"{d}/.tmp-{name}"
     final = f"{d}/{name}"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_CLOEXEC | O_BINARY, 0o600)
     try:
         try:
             mv = memoryview(data)
@@ -332,7 +442,7 @@ def write_atomic(d: str, name: str, data: bytes | bytearray | memoryview) -> Non
             fsync(fd)
         finally:
             os.close(fd)
-        os.rename(tmp, final)
+        os.replace(tmp, final)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -406,11 +516,105 @@ class Out:
             self.n = 0
 
 
+# ---------------------------------------------------------------- process stats
+
+def process_cpu_us() -> int:
+    if IS_WINDOWS:
+        import ctypes
+        from ctypes import wintypes
+
+        class _FILETIME(ctypes.Structure):
+            _fields_ = [("lo", wintypes.DWORD), ("hi", wintypes.DWORD)]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.GetProcessTimes.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(_FILETIME),
+            ctypes.POINTER(_FILETIME),
+            ctypes.POINTER(_FILETIME),
+            ctypes.POINTER(_FILETIME),
+        ]
+        k32.GetProcessTimes.restype = wintypes.BOOL
+        c, e, k, u = _FILETIME(), _FILETIME(), _FILETIME(), _FILETIME()
+        if k32.GetProcessTimes(k32.GetCurrentProcess(), ctypes.byref(c), ctypes.byref(e), ctypes.byref(k), ctypes.byref(u)):
+            kt = (k.hi << 32) | k.lo
+            ut = (u.hi << 32) | u.lo
+            return (kt + ut) // 10
+        return 0
+    import resource
+    r = resource.getrusage(resource.RUSAGE_SELF)
+    return int((r.ru_utime + r.ru_stime) * 1e6)
+
+
+def process_max_rss_kib() -> int:
+    if IS_WINDOWS:
+        import ctypes
+        from ctypes import wintypes
+
+        class _PMC(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+                ("PrivateUsage", ctypes.c_size_t),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        try:
+            fn = k32.K32GetProcessMemoryInfo
+        except AttributeError:
+            fn = ctypes.WinDLL("psapi", use_last_error=True).GetProcessMemoryInfo
+        fn.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PMC), wintypes.DWORD]
+        fn.restype = wintypes.BOOL
+        pmc = _PMC()
+        pmc.cb = ctypes.sizeof(_PMC)
+        if fn(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
+            return int(pmc.PeakWorkingSetSize) // 1024
+        return 0
+    import resource
+    ru = resource.getrusage(resource.RUSAGE_SELF)
+    return ru.ru_maxrss // 1024 if IS_MACOS else ru.ru_maxrss
+
+
 # ---------------------------------------------------------------- interfaces
 
 def _ifaddrs_v4() -> list[tuple[str, str]]:
-    """(interface, dotted IPv4) pairs via getifaddrs(3)."""
+    """(interface, dotted IPv4) pairs via getifaddrs(3) or GetIpAddrTable on Windows."""
     import ctypes
+    if IS_WINDOWS:
+        from ctypes import wintypes
+        iphlp = ctypes.WinDLL("iphlpapi", use_last_error=True)
+        iphlp.GetIpAddrTable.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.ULONG), wintypes.BOOL]
+        iphlp.GetIpAddrTable.restype = wintypes.DWORD
+        sz = wintypes.ULONG(0)
+        iphlp.GetIpAddrTable(None, ctypes.byref(sz), False)
+        if sz.value == 0:
+            return []
+        buf = (ctypes.c_ubyte * sz.value)()
+        if iphlp.GetIpAddrTable(buf, ctypes.byref(sz), False) != 0:
+            return []
+        raw = bytes(buf)
+        if len(raw) < 4:
+            return []
+        n = struct.unpack_from("<I", raw, 0)[0]
+        out: list[tuple[str, str]] = []
+        off = 4
+        for _ in range(n):
+            if off + 24 > len(raw):
+                break
+            addr, idx = struct.unpack_from("<II", raw, off)
+            off += 24
+            out.append((str(idx), "%d.%d.%d.%d" % (addr & 0xFF, (addr >> 8) & 0xFF, (addr >> 16) & 0xFF, (addr >> 24) & 0xFF)))
+        return out
     import ctypes.util
 
     class Ifa(ctypes.Structure):
@@ -423,7 +627,7 @@ def _ifaddrs_v4() -> list[tuple[str, str]]:
     head = ctypes.POINTER(Ifa)()
     if libc.getifaddrs(ctypes.byref(head)) != 0:
         return []
-    out: list[tuple[str, str]] = []
+    out = []
     try:
         it = head
         while it:

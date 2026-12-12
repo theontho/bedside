@@ -4,23 +4,39 @@
 ## Byte buffers are plain `string`s (Nim strings may hold any byte), which
 ## keeps file and socket I/O free of conversions.
 
-import std/[posix, strutils, math, os, formatfloat]
+import std/[strutils, math, os, formatfloat]
 
 const
   isLinux* = defined(linux)
   isMacos* = defined(macosx)
+  isWindows* = defined(windows)
   versionString* = "0.1.0"
   MISSING* = low(int64)      ## missing slot inside i64 columns
   NONE32* = low(int32)       ## missing value on the wire
 
-when not (isLinux or isMacos):
-  {.error: "vitals supports Linux and macOS".}
+when not (isLinux or isMacos or isWindows):
+  {.error: "vitals supports Linux, macOS and Windows".}
+
+when isWindows:
+  import winapi
+else:
+  import std/posix
 
 type
   CorruptError* = object of CatchableError
   SysError* = object of CatchableError
+  SockFd* = when isWindows: int else: cint
+  OsFile* = when isWindows: HANDLE else: cint
 
-proc cRename*(a, b: cstring): cint {.importc: "rename", header: "<stdio.h>".}
+const
+  invalidFile* = when isWindows: INVALID_HANDLE_VALUE else: -1.cint
+
+proc fileValid*(h: OsFile): bool {.inline.} =
+  when isWindows: h != INVALID_HANDLE_VALUE and h != nil
+  else: h >= 0
+
+when not isWindows:
+  proc cRename*(a, b: cstring): cint {.importc: "rename", header: "<stdio.h>".}
 
 proc corrupt*() {.noreturn, noinline.} =
   raise newException(CorruptError, "Corrupt")
@@ -288,194 +304,582 @@ proc crc32*(data: openArray[char]): uint32 =
 
 # ---------------------------------------------------------------- files
 
-proc errnoStr*(): string = $strerror(errno)
+when isWindows:
+  type
+    CTm* {.importc: "struct tm", header: "<time.h>".} = object
+      tm_sec*: cint
+      tm_min*: cint
+      tm_hour*: cint
+      tm_mday*: cint
+      tm_mon*: cint
+      tm_year*: cint
+      tm_wday*: cint
+      tm_yday*: cint
+      tm_isdst*: cint
+    Tm* = CTm
+  proc cMktime(tm: ptr CTm): int64 {.importc: "mktime", header: "<time.h>".}
+  proc cLocaltime(t: ptr int64): ptr CTm {.importc: "localtime", header: "<time.h>".}
 
-proc writeAllFd*(fd: cint, data: openArray[char]): bool =
-  var off = 0
-  while off < data.len:
-    let r = posix.write(fd, unsafeAddr data[off], data.len - off)
-    if r < 0:
-      if errno == EINTR: continue
+  var lastWinErr: DWORD = 0
+
+  proc errnoStr*(): string =
+    let e = if lastWinErr != 0: lastWinErr else: GetLastError()
+    "winerr " & $e
+
+  proc lastErrNotFound*(): bool =
+    let e = if lastWinErr != 0: lastWinErr else: GetLastError()
+    e == ERROR_FILE_NOT_FOUND or e == ERROR_PATH_NOT_FOUND
+
+  proc writeAllHandle*(h: HANDLE, data: openArray[char]): bool =
+    if data.len == 0: return true
+    var off = 0
+    while off < data.len:
+      var n: DWORD = 0
+      let chunk = min(data.len - off, 1 shl 20)
+      if WriteFile(h, unsafeAddr data[off], DWORD(chunk), addr n, nil) == 0:
+        lastWinErr = GetLastError()
+        return false
+      if n == 0: return false
+      off += int(n)
+    true
+
+  proc writeAllFd*(fd: cint, data: openArray[char]): bool =
+    let h = if fd == 1: GetStdHandle(STD_OUTPUT_HANDLE)
+            elif fd == 2: GetStdHandle(STD_ERROR_HANDLE)
+            else: INVALID_HANDLE_VALUE
+    if h == INVALID_HANDLE_VALUE or h == nil: return false
+    writeAllHandle(h, data)
+
+  proc writeAllSock*(fd: SockFd, data: openArray[char]): bool =
+    if data.len == 0: return true
+    var off = 0
+    while off < data.len:
+      let chunk = min(data.len - off, 1 shl 20)
+      let r = wsaSend(cast[WinSocket](fd), unsafeAddr data[off], int32(chunk), 0)
+      if r <= 0:
+        if r < 0 and WSAGetLastError() == WSAEINTR: continue
+        return false
+      off += int(r)
+    true
+
+  proc closeSock*(fd: SockFd) =
+    if fd >= 0: discard wsaClose(cast[WinSocket](fd))
+
+  proc openWriteTrunc*(path: string): OsFile =
+    let w = toWide(path)
+    result = CreateFileW(unsafeAddr w[0], GENERIC_WRITE, FILE_SHARE_READ or FILE_SHARE_WRITE,
+                         nil, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nil)
+    if result == INVALID_HANDLE_VALUE: lastWinErr = GetLastError()
+
+  proc openWriteAppend*(path: string): OsFile =
+    let w = toWide(path)
+    result = CreateFileW(unsafeAddr w[0], 0x0000_0004'u32, FILE_SHARE_READ or FILE_SHARE_WRITE,
+                         nil, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nil)
+    if result == INVALID_HANDLE_VALUE: lastWinErr = GetLastError()
+
+  proc closeFile*(h: var OsFile) =
+    if fileValid(h):
+      discard CloseHandle(h)
+      h = INVALID_HANDLE_VALUE
+
+  proc writeAllFile*(h: OsFile, data: openArray[char]): bool =
+    writeAllHandle(h, data)
+
+  proc fsyncFile*(h: OsFile): bool =
+    FlushFileBuffers(h) != 0
+
+  proc openLockFile*(path: string, alreadyRunning: var bool): OsFile =
+    alreadyRunning = false
+    let w = toWide(path)
+    let h = CreateFileW(unsafeAddr w[0], GENERIC_READ or GENERIC_WRITE,
+                        FILE_SHARE_READ or FILE_SHARE_WRITE, nil, OPEN_ALWAYS,
+                        FILE_ATTRIBUTE_NORMAL, nil)
+    if h == INVALID_HANDLE_VALUE:
+      lastWinErr = GetLastError()
+      return INVALID_HANDLE_VALUE
+    var ov: OVERLAPPED
+    if LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK or LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, addr ov) == 0:
+      lastWinErr = GetLastError()
+      alreadyRunning = true
+      discard CloseHandle(h)
+      return INVALID_HANDLE_VALUE
+    h
+
+  proc closeLockFile*(h: var OsFile) = closeFile(h)
+
+  proc readFileMax*(path: string, max: int, outp: var string): bool =
+    let w = toWide(path)
+    let h = CreateFileW(unsafeAddr w[0], GENERIC_READ,
+                        FILE_SHARE_READ or FILE_SHARE_WRITE or FILE_SHARE_DELETE,
+                        nil, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nil)
+    if h == INVALID_HANDLE_VALUE:
+      lastWinErr = GetLastError()
       return false
-    off += r
-  true
+    defer: discard CloseHandle(h)
+    outp.setLen(0)
+    var off = 0
+    while true:
+      if outp.len < off + 65536: outp.setLen(off + 65536)
+      var n: DWORD = 0
+      if ReadFile(h, addr outp[off], DWORD(outp.len - off), addr n, nil) == 0:
+        lastWinErr = GetLastError()
+        outp.setLen(off)
+        return false
+      if n == 0: break
+      off += int(n)
+      if off > max:
+        outp.setLen(off)
+        return false
+    outp.setLen(off)
+    lastWinErr = 0
+    true
 
-proc readFileMax*(path: string, max: int, outp: var string): bool =
-  ## Read a whole file (at most `max` bytes, else fail). False when unreadable.
-  let fd = posix.open(path.cstring, O_RDONLY or O_CLOEXEC)
-  if fd < 0: return false
-  defer: discard posix.close(fd)
-  outp.setLen(0)
-  var off = 0
-  while true:
-    if outp.len < off + 65536: outp.setLen(off + 65536)
-    let r = posix.read(fd, addr outp[off], outp.len - off)
-    if r < 0:
-      if errno == EINTR: continue
-      outp.setLen(off)
+  proc readFileOpt*(path: string, max = 256 shl 20): (bool, string) =
+    var s: string
+    let ok = readFileMax(path, max, s)
+    (ok, s)
+
+  proc readSmall*(path: string): string =
+    var s: string
+    if not readFileMax(path, 4096, s): return ""
+    s.strip()
+
+  proc readSmallOpt*(path: string, ok: var bool): string =
+    var s: string
+    ok = readFileMax(path, 4096, s)
+    if not ok: return ""
+    s.strip()
+
+  proc mkdirp*(path: string): bool =
+    if path.len == 0: return false
+    var norm = path.replace('\\', '/')
+    while norm.len > 1 and norm[^1] == '/': norm.setLen(norm.len - 1)
+    var i = 1
+    if norm.len >= 2 and norm[1] == ':': i = 3
+    while i <= norm.len:
+      if i == norm.len or norm[i] == '/':
+        let p = norm[0 ..< i]
+        if p.len > 0 and not (p.len == 2 and p[1] == ':'):
+          let w = toWide(p)
+          if CreateDirectoryW(unsafeAddr w[0], nil) == 0:
+            let e = GetLastError()
+            if e != ERROR_ALREADY_EXISTS:
+              lastWinErr = e
+              return false
+      inc i
+    true
+
+  proc fsyncDir*(dir: string) = discard
+
+  proc posixRename*(a, b: string): bool =
+    let wa = toWide(a)
+    let wb = toWide(b)
+    result = MoveFileExW(unsafeAddr wa[0], unsafeAddr wb[0], MOVEFILE_REPLACE_EXISTING or MOVEFILE_WRITE_THROUGH) != 0
+    if not result: lastWinErr = GetLastError()
+
+  proc posixUnlink*(p: string): bool =
+    let wp = toWide(p)
+    result = DeleteFileW(unsafeAddr wp[0]) != 0
+    if not result: lastWinErr = GetLastError()
+
+  proc writeAtomic*(dir, name: string, data: openArray[char]): bool =
+    let tmp = dir & "/.tmp-" & name
+    let final = dir & "/" & name
+    var h = openWriteTrunc(tmp)
+    if not fileValid(h): return false
+    var ok = writeAllHandle(h, data) and FlushFileBuffers(h) != 0
+    closeFile(h)
+    if ok: ok = posixRename(tmp, final)
+    if not ok:
+      discard posixUnlink(tmp)
       return false
-    if r == 0: break
-    off += r
-    if off > max:
-      outp.setLen(off)
-      return false
-  outp.setLen(off)
-  true
+    true
 
-proc readFileOpt*(path: string, max = 256 shl 20): (bool, string) =
-  var s: string
-  let ok = readFileMax(path, max, s)
-  (ok, s)
+  proc pathExists*(p: string): bool =
+    let w = toWide(p)
+    GetFileAttributesW(unsafeAddr w[0]) != INVALID_FILE_ATTRIBUTES
 
-proc preadOnce*(fd: cint, buf: var string): int =
-  ## One pread from offset 0 into buf (its length is the capacity); returns
-  ## bytes read or -1. For files the kernel generates whole on each read
-  ## (/proc/<pid>/stat, io, status; hwmon attributes): a buffer larger than
-  ## the content gets all of it, without preadAll's extra pread to see EOF.
-  while true:
-    let r = pread(fd, addr buf[0], buf.len, Off(0))
-    if r < 0:
-      if errno == EINTR: continue
-      return -1
-    return r
+  proc fileSize*(p: string): int64 =
+    let w = toWide(p)
+    var d: WIN32_FILE_ATTRIBUTE_DATA
+    if GetFileAttributesExW(unsafeAddr w[0], 0, addr d) == 0: return -1
+    int64((uint64(d.nFileSizeHigh) shl 32) or uint64(d.nFileSizeLow))
 
-proc preadAll*(fd: cint, buf: var string): int =
-  ## pread from offset 0 into buf (its length is the capacity); returns bytes
-  ## read or -1. /proc and sysfs regenerate content on each read.
-  var n = 0
-  while n < buf.len:
-    let r = pread(fd, addr buf[n], buf.len - n, Off(n))
-    if r < 0:
-      if errno == EINTR: continue
-      return -1
-    if r == 0: break
-    n += r
-  n
+  proc mtimeNs*(p: string): int64 =
+    let w = toWide(p)
+    var d: WIN32_FILE_ATTRIBUTE_DATA
+    if GetFileAttributesExW(unsafeAddr w[0], 0, addr d) == 0: return low(int64)
+    let ft = (uint64(d.ftLastWriteTime.dwHighDateTime) shl 32) or uint64(d.ftLastWriteTime.dwLowDateTime)
+    const epochDiff = 116444736000000000'u64
+    if ft < epochDiff: return 0
+    int64((ft - epochDiff) * 100'u64)
 
-proc readSmall*(path: string): string =
-  ## Read a small file (sysfs attribute), trimmed; "" when unreadable.
-  let fd = posix.open(path.cstring, O_RDONLY or O_CLOEXEC)
-  if fd < 0: return ""
-  defer: discard posix.close(fd)
-  var buf = newString(4096)
-  let n = preadAll(fd, buf)
-  if n < 0: return ""
-  buf.setLen(n)
-  buf.strip()
+  proc listDir*(path: string): seq[string] =
+    var pat = path
+    if pat.len > 0 and pat[^1] notin {'/', '\\'}: pat.add '\\'
+    pat.add '*'
+    let w = toWide(pat)
+    var fd: WIN32_FIND_DATAW
+    let h = FindFirstFileW(unsafeAddr w[0], addr fd)
+    if h == INVALID_HANDLE_VALUE: return
+    defer: discard FindClose(h)
+    while true:
+      let name = fromWide(fd.cFileName)
+      if name != "." and name != "..": result.add name
+      if FindNextFileW(h, addr fd) == 0: break
 
-proc readSmallOpt*(path: string, ok: var bool): string =
-  let fd = posix.open(path.cstring, O_RDONLY or O_CLOEXEC)
-  ok = fd >= 0
-  if fd < 0: return ""
-  defer: discard posix.close(fd)
-  var buf = newString(4096)
-  let n = preadAll(fd, buf)
-  if n < 0:
-    ok = false
-    return ""
-  buf.setLen(n)
-  buf.strip()
+  proc dirExists*(path: string): bool =
+    let w = toWide(path)
+    let attr = GetFileAttributesW(unsafeAddr w[0])
+    attr != INVALID_FILE_ATTRIBUTES and (attr and FILE_ATTRIBUTE_DIRECTORY) != 0
 
-proc mkdirp*(path: string): bool =
-  ## mkdir -p with mode 0700.
-  var i = 1
-  while i <= path.len:
-    if i == path.len or path[i] == '/':
-      let p = path[0 ..< i]
-      if mkdir(p.cstring, 0o700) != 0 and errno != EEXIST: return false
-    inc i
-  true
+  proc rmTree*(path: string) =
+    for name in listDir(path):
+      let p = path & "/" & name
+      if dirExists(p): rmTree(p)
+      else: discard posixUnlink(p)
+    let w = toWide(path)
+    discard RemoveDirectoryW(unsafeAddr w[0])
 
-when defined(macosx):
-  var F_FULLFSYNC {.importc, header: "<fcntl.h>".}: cint
+  proc isTty*(fd: cint): bool =
+    let h = if fd == 0: GetStdHandle(STD_INPUT_HANDLE)
+            elif fd == 1: GetStdHandle(STD_OUTPUT_HANDLE)
+            elif fd == 2: GetStdHandle(STD_ERROR_HANDLE)
+            else: INVALID_HANDLE_VALUE
+    if h == INVALID_HANDLE_VALUE or h == nil: return false
+    var m: DWORD = 0
+    GetConsoleMode(h, addr m) != 0
 
-proc fsyncFull*(fd: cint): cint =
-  ## Make a file's data and metadata durable, like fsync. On macOS fsync()
-  ## only hands the data to the drive, which may keep it in its write cache;
-  ## F_FULLFSYNC also flushes that cache. It falls back to fsync() where the
-  ## file system does not support it.
+  proc curPid*(): int = int(GetCurrentProcessId())
+
+  proc procCpuUs*(): int64 =
+    var c, e, k, u: FILETIME
+    if GetProcessTimes(GetCurrentProcess(), addr c, addr e, addr k, addr u) == 0: return 0
+    let kt = (uint64(k.dwHighDateTime) shl 32) or uint64(k.dwLowDateTime)
+    let ut = (uint64(u.dwHighDateTime) shl 32) or uint64(u.dwLowDateTime)
+    int64((kt + ut) div 10'u64)
+
+  proc procMaxRssKib*(): int64 =
+    var pmc: PROCESS_MEMORY_COUNTERS_EX
+    pmc.cb = DWORD(sizeof(pmc))
+    if K32GetProcessMemoryInfo(GetCurrentProcess(), addr pmc, pmc.cb) == 0: return 0
+    int64(pmc.PeakWorkingSetSize div 1024)
+
+else:
+  proc errnoStr*(): string = $strerror(errno)
+
+  proc lastErrNotFound*(): bool = errno == ENOENT
+
+  proc writeAllFd*(fd: cint, data: openArray[char]): bool =
+    var off = 0
+    while off < data.len:
+      let r = posix.write(fd, unsafeAddr data[off], data.len - off)
+      if r < 0:
+        if errno == EINTR: continue
+        return false
+      off += r
+    true
+
+  proc writeAllSock*(fd: SockFd, data: openArray[char]): bool = writeAllFd(fd, data)
+  proc closeSock*(fd: SockFd) =
+    if fd >= 0: discard posix.close(fd)
+
+  proc openWriteTrunc*(path: string): OsFile =
+    posix.open(path.cstring, O_WRONLY or O_CREAT or O_TRUNC or O_CLOEXEC, 0o600)
+
+  proc openWriteAppend*(path: string): OsFile =
+    posix.open(path.cstring, O_WRONLY or O_CREAT or O_APPEND or O_CLOEXEC, 0o600)
+
+  proc closeFile*(h: var OsFile) =
+    if h >= 0:
+      discard posix.close(h)
+      h = -1
+
+  proc writeAllFile*(h: OsFile, data: openArray[char]): bool = writeAllFd(h, data)
+
   when defined(macosx):
-    if fcntl(fd, F_FULLFSYNC) == 0: return 0
-  fsync(fd)
+    var F_FULLFSYNC {.importc, header: "<fcntl.h>".}: cint
 
-proc fsyncDir*(dir: string) =
-  let fd = posix.open(dir.cstring, O_RDONLY or O_CLOEXEC)
-  if fd < 0: return
-  discard fsyncFull(fd)
-  discard posix.close(fd)
+  proc fsyncFull*(fd: cint): cint =
+    ## Make a file's data and metadata durable, like fsync. On macOS fsync()
+    ## only hands the data to the drive, which may keep it in its write cache;
+    ## F_FULLFSYNC also flushes that cache. It falls back to fsync() where the
+    ## file system does not support it.
+    when defined(macosx):
+      if fcntl(fd, F_FULLFSYNC) == 0: return 0
+    fsync(fd)
 
-proc writeAtomic*(dir, name: string, data: openArray[char]): bool =
-  ## Write dir/name atomically: temp file, fsync, rename, fsync dir.
-  let tmp = dir & "/.tmp-" & name
-  let final = dir & "/" & name
-  let fd = posix.open(tmp.cstring, O_WRONLY or O_CREAT or O_TRUNC or O_CLOEXEC, 0o600)
-  if fd < 0: return false
-  var ok = writeAllFd(fd, data) and fsyncFull(fd) == 0
-  discard posix.close(fd)
-  if ok: ok = cRename(tmp.cstring, final.cstring) == 0
-  if not ok:
-    discard unlink(tmp.cstring)
-    return false
-  fsyncDir(dir)
-  true
+  proc fsyncFile*(h: OsFile): bool = fsyncFull(h) == 0
 
-proc pathExists*(p: string): bool = access(p.cstring, F_OK) == 0
+  proc cFlock(fd: cint, op: cint): cint {.importc: "flock", header: "<sys/file.h>".}
+  var cLOCK_EX {.importc: "LOCK_EX", header: "<sys/file.h>".}: cint
+  var cLOCK_NB {.importc: "LOCK_NB", header: "<sys/file.h>".}: cint
 
-proc fileSize*(p: string): int64 =
-  var st: Stat
-  if stat(p.cstring, st) != 0: return -1
-  int64(st.st_size)
+  proc openLockFile*(path: string, alreadyRunning: var bool): OsFile =
+    alreadyRunning = false
+    let fd = posix.open(path.cstring, O_RDWR or O_CREAT or O_CLOEXEC, 0o600)
+    if fd < 0: return -1
+    if cFlock(fd, cLOCK_EX or cLOCK_NB) != 0:
+      alreadyRunning = true
+      discard posix.close(fd)
+      return -1
+    fd
 
-proc mtimeNs*(p: string): int64 =
-  var st: Stat
-  if stat(p.cstring, st) != 0: return low(int64)
-  int64(st.st_mtim.tv_sec) * 1_000_000_000 + int64(st.st_mtim.tv_nsec)
+  proc closeLockFile*(h: var OsFile) = closeFile(h)
 
-proc listDir*(path: string): seq[string] =
-  ## Entry names (without . and ..); empty when it cannot be opened.
-  let d = opendir(path.cstring)
-  if d == nil: return
-  while true:
-    let e = readdir(d)
-    if e == nil: break
-    let name = $cast[cstring](addr e.d_name[0])
-    if name == "." or name == "..": continue
-    result.add name
-  discard closedir(d)
+  proc readFileMax*(path: string, max: int, outp: var string): bool =
+    ## Read a whole file (at most `max` bytes, else fail). False when unreadable.
+    let fd = posix.open(path.cstring, O_RDONLY or O_CLOEXEC)
+    if fd < 0: return false
+    defer: discard posix.close(fd)
+    outp.setLen(0)
+    var off = 0
+    while true:
+      if outp.len < off + 65536: outp.setLen(off + 65536)
+      let r = posix.read(fd, addr outp[off], outp.len - off)
+      if r < 0:
+        if errno == EINTR: continue
+        outp.setLen(off)
+        return false
+      if r == 0: break
+      off += r
+      if off > max:
+        outp.setLen(off)
+        return false
+    outp.setLen(off)
+    true
 
-proc dirExists*(path: string): bool =
-  let d = opendir(path.cstring)
-  if d == nil: return false
-  discard closedir(d)
-  true
+  proc readFileOpt*(path: string, max = 256 shl 20): (bool, string) =
+    var s: string
+    let ok = readFileMax(path, max, s)
+    (ok, s)
 
-proc rmTree*(path: string) =
-  ## Test helper: remove a directory tree.
-  for name in listDir(path):
-    let p = path & "/" & name
-    if unlink(p.cstring) != 0: rmTree(p)
-  discard rmdir(path.cstring)
+  proc preadOnce*(fd: cint, buf: var string): int =
+    ## One pread from offset 0 into buf (its length is the capacity); returns
+    ## bytes read or -1. For files the kernel generates whole on each read
+    ## (/proc/<pid>/stat, io, status; hwmon attributes): a buffer larger than
+    ## the content gets all of it, without preadAll's extra pread to see EOF.
+    while true:
+      let r = pread(fd, addr buf[0], buf.len, Off(0))
+      if r < 0:
+        if errno == EINTR: continue
+        return -1
+      return r
+
+  proc preadAll*(fd: cint, buf: var string): int =
+    ## pread from offset 0 into buf (its length is the capacity); returns bytes
+    ## read or -1. /proc and sysfs regenerate content on each read.
+    var n = 0
+    while n < buf.len:
+      let r = pread(fd, addr buf[n], buf.len - n, Off(n))
+      if r < 0:
+        if errno == EINTR: continue
+        return -1
+      if r == 0: break
+      n += r
+    n
+
+  proc readSmall*(path: string): string =
+    ## Read a small file (sysfs attribute), trimmed; "" when unreadable.
+    let fd = posix.open(path.cstring, O_RDONLY or O_CLOEXEC)
+    if fd < 0: return ""
+    defer: discard posix.close(fd)
+    var buf = newString(4096)
+    let n = preadAll(fd, buf)
+    if n < 0: return ""
+    buf.setLen(n)
+    buf.strip()
+
+  proc readSmallOpt*(path: string, ok: var bool): string =
+    let fd = posix.open(path.cstring, O_RDONLY or O_CLOEXEC)
+    ok = fd >= 0
+    if fd < 0: return ""
+    defer: discard posix.close(fd)
+    var buf = newString(4096)
+    let n = preadAll(fd, buf)
+    if n < 0:
+      ok = false
+      return ""
+    buf.setLen(n)
+    buf.strip()
+
+  proc mkdirp*(path: string): bool =
+    ## mkdir -p with mode 0700.
+    var i = 1
+    while i <= path.len:
+      if i == path.len or path[i] == '/':
+        let p = path[0 ..< i]
+        if mkdir(p.cstring, 0o700) != 0 and errno != EEXIST: return false
+      inc i
+    true
+
+  proc fsyncDir*(dir: string) =
+    let fd = posix.open(dir.cstring, O_RDONLY or O_CLOEXEC)
+    if fd < 0: return
+    discard fsyncFull(fd)
+    discard posix.close(fd)
+
+  proc posixRename*(a, b: string): bool = cRename(a.cstring, b.cstring) == 0
+  proc posixUnlink*(p: string): bool = unlink(p.cstring) == 0
+
+  proc writeAtomic*(dir, name: string, data: openArray[char]): bool =
+    ## Write dir/name atomically: temp file, fsync, rename, fsync dir.
+    let tmp = dir & "/.tmp-" & name
+    let final = dir & "/" & name
+    let fd = posix.open(tmp.cstring, O_WRONLY or O_CREAT or O_TRUNC or O_CLOEXEC, 0o600)
+    if fd < 0: return false
+    var ok = writeAllFd(fd, data) and fsyncFull(fd) == 0
+    discard posix.close(fd)
+    if ok: ok = cRename(tmp.cstring, final.cstring) == 0
+    if not ok:
+      discard unlink(tmp.cstring)
+      return false
+    fsyncDir(dir)
+    true
+
+  proc pathExists*(p: string): bool = access(p.cstring, F_OK) == 0
+
+  proc fileSize*(p: string): int64 =
+    var st: Stat
+    if stat(p.cstring, st) != 0: return -1
+    int64(st.st_size)
+
+  proc mtimeNs*(p: string): int64 =
+    var st: Stat
+    if stat(p.cstring, st) != 0: return low(int64)
+    int64(st.st_mtim.tv_sec) * 1_000_000_000 + int64(st.st_mtim.tv_nsec)
+
+  proc listDir*(path: string): seq[string] =
+    ## Entry names (without . and ..); empty when it cannot be opened.
+    let d = opendir(path.cstring)
+    if d == nil: return
+    while true:
+      let e = readdir(d)
+      if e == nil: break
+      let name = $cast[cstring](addr e.d_name[0])
+      if name == "." or name == "..": continue
+      result.add name
+    discard closedir(d)
+
+  proc dirExists*(path: string): bool =
+    let d = opendir(path.cstring)
+    if d == nil: return false
+    discard closedir(d)
+    true
+
+  proc rmTree*(path: string) =
+    ## Test helper: remove a directory tree.
+    for name in listDir(path):
+      let p = path & "/" & name
+      if unlink(p.cstring) != 0: rmTree(p)
+    discard rmdir(path.cstring)
+
+  proc isTty*(fd: cint): bool = isatty(fd) != 0
+  proc curPid*(): int = int(getpid())
+
+  proc procCpuUs*(): int64 =
+    var ru: Rusage
+    discard getrusage(RUSAGE_SELF, addr ru)
+    (int64(ru.ru_utime.tv_sec) + int64(ru.ru_stime.tv_sec)) * 1_000_000 +
+      int64(ru.ru_utime.tv_usec) + int64(ru.ru_stime.tv_usec)
+
+  proc procMaxRssKib*(): int64 =
+    var ru: Rusage
+    discard getrusage(RUSAGE_SELF, addr ru)
+    when isMacos: int64(ru.ru_maxrss) div 1024 else: int64(ru.ru_maxrss)
+
+when isWindows:
+  type PollFd* = WSAPOLLFD
+  const
+    pollIn* = winapi.POLLIN
+    pollOut* = winapi.POLLOUT
+    pollErr* = winapi.POLLERR
+    pollHup* = winapi.POLLHUP
+    pollNval* = winapi.POLLNVAL
+
+  proc makePollFd*(fd: SockFd, events: int16): PollFd {.inline.} =
+    WSAPOLLFD(fd: (if fd < 0: INVALID_SOCKET else: WinSocket(fd)), events: events, revents: 0)
+
+  proc pollFdVal*(p: PollFd): SockFd {.inline.} =
+    if p.fd == INVALID_SOCKET: SockFd(-1) else: SockFd(p.fd)
+
+  proc pollFds*(fds: ptr PollFd, n: int, timeoutMs: cint): cint =
+    if n <= 0 or fds == nil:
+      if timeoutMs > 0: Sleep(DWORD(timeoutMs))
+      return 0
+    var anyValid = false
+    let arr = cast[ptr UncheckedArray[WSAPOLLFD]](fds)
+    for i in 0 ..< n:
+      if arr[i].fd != INVALID_SOCKET:
+        anyValid = true
+        break
+    if not anyValid:
+      if timeoutMs > 0: Sleep(DWORD(timeoutMs))
+      return 0
+    cint(WSAPoll(fds, DWORD(n), int32(timeoutMs)))
+else:
+  type PollFd* = TPollfd
+  const
+    pollIn* = posix.POLLIN
+    pollOut* = posix.POLLOUT
+    pollErr* = posix.POLLERR
+    pollHup* = posix.POLLHUP
+    pollNval* = posix.POLLNVAL
+
+  proc makePollFd*(fd: SockFd, events: cshort): PollFd {.inline.} =
+    TPollfd(fd: fd, events: events, revents: 0)
+
+  proc pollFdVal*(p: PollFd): SockFd {.inline.} = p.fd
+
+  proc pollFds*(fds: ptr PollFd, n: int, timeoutMs: cint): cint =
+    poll(fds, Tnfds(n), timeoutMs)
 
 # ---------------------------------------------------------------- time
 
-proc nowS*(): int64 =
-  var ts: Timespec
-  discard clock_gettime(CLOCK_REALTIME, ts)
-  int64(ts.tv_sec)
+when isWindows:
+  var qpcFreq: uint64 = 0
 
-proc nowNs*(): int64 =
-  var ts: Timespec
-  discard clock_gettime(CLOCK_REALTIME, ts)
-  int64(ts.tv_sec) * 1_000_000_000 + int64(ts.tv_nsec)
+  proc nowNs*(): int64 =
+    var ft: FILETIME
+    GetSystemTimeAsFileTime(addr ft)
+    let ticks = (uint64(ft.dwHighDateTime) shl 32) or uint64(ft.dwLowDateTime)
+    const epochDiff = 116444736000000000'u64
+    if ticks < epochDiff: return 0
+    int64((ticks - epochDiff) * 100'u64)
 
-proc monoNs*(): uint64 =
-  var ts: Timespec
-  discard clock_gettime(CLOCK_MONOTONIC, ts)
-  uint64(ts.tv_sec) * 1_000_000_000'u64 + uint64(ts.tv_nsec)
+  proc nowS*(): int64 = nowNs() div 1_000_000_000'i64
 
-proc sleepMs*(ms: uint64) =
-  var ts = Timespec(tv_sec: Time(ms div 1000), tv_nsec: int((ms mod 1000) * 1_000_000))
-  while nanosleep(ts, ts) != 0 and errno == EINTR: discard
+  proc monoNs*(): uint64 =
+    if qpcFreq == 0:
+      var f: int64 = 0
+      discard QueryPerformanceFrequency(addr f)
+      qpcFreq = if f > 0: uint64(f) else: 1'u64
+    var c: int64 = 0
+    discard QueryPerformanceCounter(addr c)
+    let u = uint64(max(c, 0'i64))
+    (u div qpcFreq) * 1_000_000_000'u64 + ((u mod qpcFreq) * 1_000_000_000'u64) div qpcFreq
+
+  proc sleepMs*(ms: uint64) =
+    if ms > 0: Sleep(DWORD(min(ms, uint64(high(DWORD)))))
+else:
+  proc nowS*(): int64 =
+    var ts: Timespec
+    discard clock_gettime(CLOCK_REALTIME, ts)
+    int64(ts.tv_sec)
+
+  proc nowNs*(): int64 =
+    var ts: Timespec
+    discard clock_gettime(CLOCK_REALTIME, ts)
+    int64(ts.tv_sec) * 1_000_000_000 + int64(ts.tv_nsec)
+
+  proc monoNs*(): uint64 =
+    var ts: Timespec
+    discard clock_gettime(CLOCK_MONOTONIC, ts)
+    uint64(ts.tv_sec) * 1_000_000_000'u64 + uint64(ts.tv_nsec)
+
+  proc sleepMs*(ms: uint64) =
+    var ts = Timespec(tv_sec: Time(ms div 1000), tv_nsec: int((ms mod 1000) * 1_000_000))
+    while nanosleep(ts, ts) != 0 and errno == EINTR: discard
 
 proc parseDuration*(s: string): int64 =
   ## 30s 15m 12h 7d 2w 3mo 1y (bare number = seconds) -> seconds, or -1.
@@ -525,13 +929,21 @@ proc parseTime*(s: string, now: int64, outp: var int64): bool =
   if s.len >= 16 and (s[10] == 'T' or s[10] == ' '):
     if not numField(s, 11, 2, tm.tm_hour) or not numField(s, 14, 2, tm.tm_min): return false
     if s.len >= 19 and not numField(s, 17, 2, tm.tm_sec): tm.tm_sec = 0
-  outp = int64(mktime(tm))
+  when isWindows:
+    outp = cMktime(addr tm)
+  else:
+    outp = int64(mktime(tm))
   true
 
 proc localTm*(t: int64): Tm =
   # years 0..9999 only (Zig main): times can come from another host or disk
-  var tt = Time(clamp(t, -62_167_219_200'i64 + 86400, 253_402_300_799'i64 - 86400))
-  discard localtime_r(tt, result)
+  when isWindows:
+    var tt = clamp(t, 0'i64, 32535215999'i64)
+    let p = cLocaltime(addr tt)
+    if p != nil: result = p[]
+  else:
+    var tt = Time(clamp(t, -62_167_219_200'i64 + 86400, 253_402_300_799'i64 - 86400))
+    discard localtime_r(tt, result)
 
 proc pad2(v: int): string =
   if v < 10: "0" & $v else: $v
@@ -543,16 +955,29 @@ proc fmtLocal*(t: int64): string =
     pad2(tm.tm_hour) & ":" & pad2(tm.tm_min)
 
 proc hostnameShort*(): string =
-  var buf = newString(256)
-  if gethostname(cstring(buf), 256) != 0: return "localhost"
-  result = $cstring(buf)
-  let dot = result.find('.')
-  if dot >= 0: result.setLen(dot)
+  when isWindows:
+    var buf: array[256, uint16]
+    var n = DWORD(buf.len)
+    if GetComputerNameExW(ComputerNameDnsHostname, addr buf[0], addr n) == 0: return "localhost"
+    result = fromWide(buf)
+    let dot = result.find('.')
+    if dot >= 0: result.setLen(dot)
+  else:
+    var buf = newString(256)
+    if gethostname(cstring(buf), 256) != 0: return "localhost"
+    result = $cstring(buf)
+    let dot = result.find('.')
+    if dot >= 0: result.setLen(dot)
 
 proc getenvOr*(name, dflt: string): string =
   if existsEnv(name): getEnv(name) else: dflt
 
-proc homePath*(rel: string): string = getenvOr("HOME", "/tmp") & "/" & rel
+proc homePath*(rel: string): string =
+  when isWindows:
+    let h = getenvOr("USERPROFILE", getenvOr("HOME", getenvOr("TEMP", ".")))
+    h & "/" & rel
+  else:
+    getenvOr("HOME", "/tmp") & "/" & rel
 
 # ---------------------------------------------------------------- Zig float formatting
 
@@ -731,53 +1156,85 @@ proc outWrite*(s: openArray[char]) =
 proc eprint*(s: string) =
   discard writeAllFd(2, s)
 
-type
-  Ifaddrs* {.importc: "struct ifaddrs", header: "<ifaddrs.h>", incompleteStruct.} = object
-    ifa_next*: ptr Ifaddrs
-    ifa_name*: cstring
-    ifa_flags*: cuint
-    ifa_addr*: ptr SockAddr
-    ifa_data*: pointer
+when isWindows:
+  proc fmtIpv4(addrLe: uint32): string =
+    $(addrLe and 0xff) & "." & $((addrLe shr 8) and 0xff) & "." & $((addrLe shr 16) and 0xff) & "." & $((addrLe shr 24) and 0xff)
 
-proc getifaddrs*(p: ptr ptr Ifaddrs): cint {.importc, header: "<ifaddrs.h>".}
-proc freeifaddrs*(p: ptr Ifaddrs) {.importc, header: "<ifaddrs.h>".}
+  proc winIpv4Addrs*(): seq[(uint32, string)] =
+    ## All (InterfaceIndex, dotted IPv4) entries on this Windows host.
+    var sz: DWORD = 0
+    discard GetIpAddrTable(nil, addr sz, 0)
+    if sz < 4: return
+    var buf = newSeq[byte](int(sz) + 256)
+    var sz2 = DWORD(buf.len)
+    if GetIpAddrTable(addr buf[0], addr sz2, 0) != 0: return
+    var numEntries: uint32
+    copyMem(addr numEntries, addr buf[0], 4)
+    let rowSz = sizeof(MIB_IPADDRROW)
+    for i in 0 ..< int(numEntries):
+      let off = 4 + i * rowSz
+      if off + rowSz > buf.len: break
+      var row: MIB_IPADDRROW
+      copyMem(addr row, addr buf[off], rowSz)
+      if row.dwAddr == 0: continue
+      result.add (row.dwIndex, fmtIpv4(row.dwAddr))
 
-proc ipv4Of*(name: string): string =
-  ## First IPv4 address of interface `name` as dotted text, or "".
-  var head: ptr Ifaddrs
-  if getifaddrs(addr head) != 0: return ""
-  defer: freeifaddrs(head)
-  var it = head
-  while it != nil:
-    if it.ifa_addr != nil and $it.ifa_name == name and it.ifa_addr.sa_family == TSa_Family(AF_INET):
-      let a = cast[ptr Sockaddr_in](it.ifa_addr)
-      var buf = newString(32)
-      if inet_ntop(AF_INET, addr a.sin_addr, cstring(buf), 32) != nil:
-        return $cstring(buf)
-    it = it.ifa_next
-  ""
+  proc ipv4Of*(name: string): string =
+    for (idx, ip) in winIpv4Addrs():
+      if $idx == name: return ip
+    ""
 
-proc isLocalAddr*(address: string): bool =
-  ## True when "host:port" or "host" names this machine.
-  let i = address.rfind(':')
-  let host = if i >= 0: address[0 ..< i] else: address
-  if host == "localhost" or host.startsWith("127."): return true
-  var head: ptr Ifaddrs
-  if getifaddrs(addr head) != 0: return false
-  defer: freeifaddrs(head)
-  var it = head
-  while it != nil:
-    if it.ifa_addr != nil and it.ifa_addr.sa_family == TSa_Family(AF_INET):
-      let a = cast[ptr Sockaddr_in](it.ifa_addr)
-      var buf = newString(32)
-      if inet_ntop(AF_INET, addr a.sin_addr, cstring(buf), 32) != nil and $cstring(buf) == host:
-        return true
-    it = it.ifa_next
-  false
+  proc isLocalAddr*(address: string): bool =
+    let i = address.rfind(':')
+    let host = if i >= 0: address[0 ..< i] else: address
+    if host == "localhost" or host.startsWith("127."): return true
+    for (_, ip) in winIpv4Addrs():
+      if ip == host: return true
+    false
+else:
+  type
+    Ifaddrs* {.importc: "struct ifaddrs", header: "<ifaddrs.h>", incompleteStruct.} = object
+      ifa_next*: ptr Ifaddrs
+      ifa_name*: cstring
+      ifa_flags*: cuint
+      ifa_addr*: ptr SockAddr
+      ifa_data*: pointer
 
+  proc getifaddrs*(p: ptr ptr Ifaddrs): cint {.importc, header: "<ifaddrs.h>".}
+  proc freeifaddrs*(p: ptr Ifaddrs) {.importc, header: "<ifaddrs.h>".}
 
-proc posixRename*(a, b: string): bool = cRename(a.cstring, b.cstring) == 0
-proc posixUnlink*(p: string): bool = unlink(p.cstring) == 0
+  proc ipv4Of*(name: string): string =
+    ## First IPv4 address of interface `name` as dotted text, or "".
+    var head: ptr Ifaddrs
+    if getifaddrs(addr head) != 0: return ""
+    defer: freeifaddrs(head)
+    var it = head
+    while it != nil:
+      if it.ifa_addr != nil and $it.ifa_name == name and it.ifa_addr.sa_family == TSa_Family(AF_INET):
+        let a = cast[ptr Sockaddr_in](it.ifa_addr)
+        var buf = newString(32)
+        if inet_ntop(AF_INET, addr a.sin_addr, cstring(buf), 32) != nil:
+          return $cstring(buf)
+      it = it.ifa_next
+    ""
+
+  proc isLocalAddr*(address: string): bool =
+    ## True when "host:port" or "host" names this machine.
+    let i = address.rfind(':')
+    let host = if i >= 0: address[0 ..< i] else: address
+    if host == "localhost" or host.startsWith("127."): return true
+    var head: ptr Ifaddrs
+    if getifaddrs(addr head) != 0: return false
+    defer: freeifaddrs(head)
+    var it = head
+    while it != nil:
+      if it.ifa_addr != nil and it.ifa_addr.sa_family == TSa_Family(AF_INET):
+        let a = cast[ptr Sockaddr_in](it.ifa_addr)
+        var buf = newString(32)
+        if inet_ntop(AF_INET, addr a.sin_addr, cstring(buf), 32) != nil and $cstring(buf) == host:
+          return true
+      it = it.ifa_next
+    false
 
 proc addBytes*(s: var string, a: openArray[char]) =
   ## Append raw bytes (string.add has no openArray[char] overload).

@@ -309,7 +309,7 @@ typedef struct app {
     bool mem_split;
     jobsview_t jobs;
     uint32_t interval_s;
-    int wake[2];
+    vsock_t wake[2];
     uint64_t frames, bytes_out;
     layout_t layout;
     style_kind_t style;

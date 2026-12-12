@@ -3,6 +3,7 @@
 #ifndef VITALS_PROTO_H
 #define VITALS_PROTO_H
 
+#include "net.h"
 #include "store.h"
 
 #define PROTO_MAX_FRAME (16u << 20)
@@ -42,19 +43,19 @@ rseries_t *rframe_find(rframe_t *f, const char *name);
 /* Copy a local result into a frame (owns its strings via `own`). */
 void result_to_frame(const result_t *res, rframe_t *f, buf_t *own);
 
-/* Connect to "unix:/path", "/path" or "host:port" (default port 7777). -1 on failure. */
-int proto_connect(const char *addr);
+/* Connect to "unix:/path", "/path", "\\.\pipe\..." or "host:port" (default port 7777). VSOCK_INVALID on failure. */
+vsock_t proto_connect(const char *addr);
 
 /* Blocking frame reader for clients. */
 typedef struct {
-    int fd;
+    vsock_t fd;
     buf_t in;
     size_t start;
     /* a write failed (EPIPE: the daemon closed first): the connection is lost */
     bool broken;
 } conn_t;
 
-void conn_init(conn_t *c, int fd);
+void conn_init(conn_t *c, vsock_t fd);
 void conn_close(conn_t *c);
 int conn_send(conn_t *c, const void *p, size_t n);
 /* 1 = frame (*ty, *payload, *len valid until the next fill), 0 = need more, -1 = corrupt */

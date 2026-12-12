@@ -2,6 +2,7 @@
 //! and extreme values must never panic the client (frame handlers and every
 //! view's drawing).
 const std = @import("std");
+const sys = @import("sys.zig");
 const tui = @import("tui.zig");
 const btop = @import("btop.zig");
 const proto = @import("proto.zig");
@@ -95,7 +96,7 @@ test "TUI survives hostile daemon frames (handpicked extremes)" {
     defer cfg.deinit();
     const app = try btop.fakeApp(gpa, &cfg, false);
     defer btop.freeApp(app);
-    app.conn = .{ .fd = -1, .gpa = gpa };
+    app.conn = .{ .fd = sys.invalid_sock, .gpa = gpa };
     defer {
         app.conn.?.in.deinit(gpa);
         app.conn = null;
@@ -148,7 +149,7 @@ test "TUI survives truncated and mutated frames (fuzz)" {
     defer cfg.deinit();
     const app = try btop.fakeApp(gpa, &cfg, false);
     defer btop.freeApp(app);
-    app.conn = .{ .fd = -1, .gpa = gpa };
+    app.conn = .{ .fd = sys.invalid_sock, .gpa = gpa };
     defer {
         app.conn.?.in.deinit(gpa);
         app.conn = null;

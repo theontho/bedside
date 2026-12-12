@@ -24,6 +24,7 @@ public abstract class Collector : IDisposable
     {
         if (OperatingSystem.IsLinux()) return new CollectLinux.Linux(reg);
         if (OperatingSystem.IsMacOS()) return new CollectMacos.Mac(reg);
-        throw new PlatformNotSupportedException("vitals supports Linux and macOS");
+        if (OperatingSystem.IsWindows()) return new CollectWindows.WinCollector(reg);
+        throw new PlatformNotSupportedException("vitals supports Linux, macOS and Windows");
     }
 }

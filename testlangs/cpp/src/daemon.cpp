@@ -5,6 +5,13 @@
 
 #include <csignal>
 #include <fcntl.h>
+
+#if VITALS_WINDOWS
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include "win_ipc.hpp"
+#else
 #include <netdb.h>
 #include <poll.h>
 #include <sys/file.h>
@@ -12,6 +19,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#endif
 
 #include "collect.hpp"
 #include "db.hpp"
@@ -43,7 +51,7 @@ const char* check_query(int64_t start, int64_t stop, uint32_t step, std::span<co
 
 namespace daemon_detail {
 
-bool add_client(std::vector<std::unique_ptr<Client>>& clients, Fd fd, bool tcp, uint64_t now) {
+bool add_client(std::vector<std::unique_ptr<Client>>& clients, SockFd fd, bool tcp, uint64_t now) {
     reap(clients);
     if (clients.size() >= kMaxClients) {
         // the longest-idle client without a subscription makes room
@@ -56,8 +64,10 @@ bool add_client(std::vector<std::unique_ptr<Client>>& clients, Fd fd, bool tcp, 
         clients[best] = std::move(clients.back());
         clients.pop_back();
     }
+#if !VITALS_WINDOWS
     ::fcntl(fd.get(), F_SETFD, FD_CLOEXEC);
-    ::fcntl(fd.get(), F_SETFL, ::fcntl(fd.get(), F_GETFL) | O_NONBLOCK);
+#endif
+    sock_set_nonblock(fd.get(), true);
     auto c = std::make_unique<Client>();
     c->fd = std::move(fd);
     c->tcp = tcp;
@@ -85,9 +95,14 @@ void reap(std::vector<std::unique_ptr<Client>>& clients) {
 
 void flush_client(Client& c) {
     while (c.pending() > 0) {
-        const ssize_t n = ::write(c.fd.get(), c.out.data() + c.out_pos, c.pending());
+#if VITALS_WINDOWS
+        const size_t chunk = std::min<size_t>(c.pending(), 65536);
+#else
+        const size_t chunk = c.pending();
+#endif
+        const ssize_t n = sock_write(c.fd.get(), c.out.data() + c.out_pos, chunk);
         if (n < 0) {
-            if (errno == EAGAIN || errno == EINTR) break;
+            if (sock_would_block()) break;
             c.dead = true;
             return;
         }
@@ -108,13 +123,13 @@ void read_input(Client& c) {
     char buf[16384];
     while (c.pending() <= kMaxOut && c.in.size() < 4 + kMaxReq) {
         const size_t room = std::min(sizeof buf, 4 + kMaxReq - c.in.size());
-        const ssize_t n = ::read(c.fd.get(), buf, room);
+        const ssize_t n = sock_read(c.fd.get(), buf, room);
         if (n == 0) {
             c.dead = true;
             return;
         }
         if (n < 0) {
-            if (errno == EAGAIN || errno == EINTR) break;
+            if (sock_would_block()) break;
             c.dead = true;
             return;
         }
@@ -157,10 +172,15 @@ volatile std::sig_atomic_t g_stop = 0;
 
 void on_signal(int) { g_stop = 1; }
 
-void set_nonblock(int fd) { ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL) | O_NONBLOCK); }
+#if VITALS_WINDOWS
+BOOL WINAPI on_ctrl_event(DWORD) {
+    g_stop = 1;
+    return TRUE;
+}
+#endif
 
 struct Listener {
-    Fd fd;
+    SockFd fd;
     bool tcp = false;
 };
 
@@ -170,11 +190,21 @@ public:
     Server(const Server&) = delete;
     Server& operator=(const Server&) = delete;
     ~Server() {
+#if VITALS_WINDOWS
+        pipe_srv_.stop();
+#else
         if (!socket_path_.empty()) ::unlink(socket_path_.c_str());
+#endif
     }
 
     // Error "AlreadyRunning" when another daemon answers there.
     Result<> listen_unix(const std::string& path) {
+#if VITALS_WINDOWS
+        auto srv = pipe_srv_.start(path);
+        if (!srv) return std::unexpected(srv.error());
+        add(std::move(*srv), false);
+        return {};
+#else
         if (proto_connect(path)) return fail("AlreadyRunning");
         ::unlink(path.c_str());
         if (auto slash = path.rfind('/'); slash != std::string::npos && slash > 0) (void)mkdirp(path.substr(0, slash));
@@ -182,7 +212,7 @@ public:
         sa.sun_family = AF_UNIX;
         if (path.size() >= sizeof sa.sun_path) return fail("NameTooLong");
         std::ranges::copy(path, sa.sun_path);
-        Fd fd(::socket(AF_UNIX, SOCK_STREAM, 0));
+        SockFd fd(::socket(AF_UNIX, SOCK_STREAM, 0));
         if (!fd) return fail_errno("socket");
         if (::bind(fd.get(), reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0) return fail_errno("bind");
         ::chmod(path.c_str(), 0600);
@@ -190,9 +220,11 @@ public:
         add(std::move(fd), false);
         socket_path_ = path;
         return {};
+#endif
     }
 
     Result<> listen_tcp(std::string_view addr) {
+        sock_init();
         std::string_view host = addr, port = "7777";
         if (auto colon = addr.rfind(':'); colon != std::string_view::npos) {
             host = addr.substr(0, colon);
@@ -206,19 +238,29 @@ public:
         const std::string h(host), p(port);
         if (::getaddrinfo(h.c_str(), p.c_str(), &hints, &res) != 0 || !res) return fail("Resolve");
         ScopeExit free_res([&] { ::freeaddrinfo(res); });
-        Fd fd(::socket(res->ai_family, SOCK_STREAM, 0));
+        SockFd fd(::socket(res->ai_family, SOCK_STREAM, 0));
         if (!fd) return fail_errno("socket");
         int one = 1;
+#if VITALS_WINDOWS
+        ::setsockopt(static_cast<SOCKET>(fd.get()), SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof one);
+        if (::bind(static_cast<SOCKET>(fd.get()), res->ai_addr, static_cast<int>(res->ai_addrlen)) != 0) return fail("bind", ::WSAGetLastError());
+        if (::listen(static_cast<SOCKET>(fd.get()), 16) != 0) return fail("listen", ::WSAGetLastError());
+#else
         ::setsockopt(fd.get(), SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
         if (::bind(fd.get(), res->ai_addr, res->ai_addrlen) != 0) return fail_errno("bind");
         if (::listen(fd.get(), 16) != 0) return fail_errno("listen");
+#endif
         add(std::move(fd), true);
         return {};
     }
 
     void accept(size_t li) {
         for (;;) {
-            Fd fd(::accept(listeners[li].fd.get(), nullptr, nullptr));
+#if VITALS_WINDOWS
+            SockFd fd(::accept(static_cast<SOCKET>(listeners[li].fd.get()), nullptr, nullptr));
+#else
+            SockFd fd(::accept(listeners[li].fd.get(), nullptr, nullptr));
+#endif
             if (!fd) return;
             (void)add_client(clients, std::move(fd), listeners[li].tcp, mono_ns());
         }
@@ -230,12 +272,18 @@ public:
     std::vector<std::unique_ptr<Client>> clients;
 
 private:
-    void add(Fd fd, bool tcp) {
+    void add(SockFd fd, bool tcp) {
+#if !VITALS_WINDOWS
         ::fcntl(fd.get(), F_SETFD, FD_CLOEXEC);
-        set_nonblock(fd.get());
+#endif
+        sock_set_nonblock(fd.get(), true);
         listeners.push_back({std::move(fd), tcp});
     }
+#if VITALS_WINDOWS
+    WinPipeServer pipe_srv_;
+#else
     std::string socket_path_;
+#endif
 };
 
 class Daemon {
@@ -516,7 +564,11 @@ Result<> Daemon::run() {
     last_info_ns_ = mono_ns();
     const int64_t iv = int64_t{cfg_.interval} * 1000000000LL;
     int64_t next_ns = div_floor(now_ns(), iv) * iv + iv;
+#if VITALS_WINDOWS
+    std::vector<WSAPOLLFD> pfds;
+#else
     std::vector<pollfd> pfds;
+#endif
     while (!daemon_stopping()) {
         const int64_t wait_ns = next_ns - now_ns();
         if (wait_ns <= 0) {
@@ -527,6 +579,21 @@ Result<> Daemon::run() {
             continue;
         }
         pfds.clear();
+#if VITALS_WINDOWS
+        for (const auto& l : server_.listeners) pfds.push_back({static_cast<SOCKET>(l.fd.get()), POLLIN, 0});
+        for (const auto& c : server_.clients) {
+            short ev = c->pending() > kMaxOut ? 0 : POLLIN;
+            if (c->pending() > 0) ev |= POLLOUT;
+            pfds.push_back({static_cast<SOCKET>(c->fd.get()), ev, 0});
+        }
+        const int ms = static_cast<int>(std::min<int64_t>(wait_ns / 1000000 + 1, 1000));
+        int n = 0;
+        if (pfds.empty()) {
+            sleep_ms(static_cast<uint64_t>(std::max(ms, 1)));
+        } else {
+            n = ::WSAPoll(pfds.data(), static_cast<ULONG>(pfds.size()), ms);
+        }
+#else
         for (const auto& l : server_.listeners) pfds.push_back({l.fd.get(), POLLIN, 0});
         for (const auto& c : server_.clients) {
             // over the output cap: only write until the client catches up
@@ -536,6 +603,7 @@ Result<> Daemon::run() {
         }
         const int ms = static_cast<int>(std::min<int64_t>(wait_ns / 1000000 + 1, 1000));
         const int n = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), ms);
+#endif
         sweep_idle(server_.clients, mono_ns());
         if (n <= 0) {
             server_.reap();
@@ -567,11 +635,17 @@ Result<> Daemon::run() {
 }  // namespace
 
 void install_signals() {
+#if VITALS_WINDOWS
+    ::SetConsoleCtrlHandler(on_ctrl_event, TRUE);
+    std::signal(SIGTERM, on_signal);
+    std::signal(SIGINT, on_signal);
+#else
     struct sigaction act{};
     act.sa_handler = on_signal;
     ::sigaction(SIGTERM, &act, nullptr);
     ::sigaction(SIGINT, &act, nullptr);
     ::signal(SIGPIPE, SIG_IGN);
+#endif
 }
 
 bool daemon_stopping() { return g_stop != 0; }
@@ -583,7 +657,7 @@ int daemon_main(Config& cfg) {
         return 1;
     }
     Fd lock = open_fd(cfg.data_dir + "/lock", O_RDWR | O_CREAT, 0600);
-    if (!lock || ::flock(lock.get(), LOCK_EX | LOCK_NB) != 0) {
+    if (!lock || !lock_file_nb(lock.get())) {
         eprint("vitals: another daemon already uses {}\n", cfg.data_dir);
         return 1;
     }

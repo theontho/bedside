@@ -39,8 +39,8 @@ static tier_use_t tier_use(const char *root, const tier_t *t, int64_t now) {
 
 int cmd_status(config_t *cfg) {
     int64_t now = now_s();
-    int fd = proto_connect(cfg->socket);
-    if (fd >= 0) {
+    vsock_t fd = proto_connect(cfg->socket);
+    if (fd != VSOCK_INVALID) {
         conn_t c;
         conn_init(&c, fd);
         buf_t b = {0}, info = {0};

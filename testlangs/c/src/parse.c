@@ -477,6 +477,13 @@ void fs_label_for(const char *mount, size_t parts, char *out, size_t cap) {
         snprintf(out, cap, "root");
         return;
     }
+    if (strlen(mount) == 3 && isalpha((unsigned char)mount[0]) && mount[1] == ':' && (mount[2] == '\\' || mount[2] == '/')) {
+        if (cap >= 2) {
+            out[0] = (char)tolower((unsigned char)mount[0]);
+            out[1] = 0;
+        }
+        return;
+    }
     size_t len = strlen(mount);
     while (len > 0 && mount[len - 1] == '/') len--;
     size_t start = len;

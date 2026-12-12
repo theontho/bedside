@@ -370,6 +370,8 @@ wrote (or needs, when BUF is nil)."
 (defconstant +jobs-clock-thread-cputime+ #+darwin 16 #-darwin 3)
 
 (defun jobs-cpu-ns ()
+  #+win32 (win-thread-cpu-ns)
+  #-win32
   (multiple-value-bind (sec nsec) (sb-unix:clock-gettime +jobs-clock-thread-cputime+)
     (+ (* sec 1000000000) nsec)))
 

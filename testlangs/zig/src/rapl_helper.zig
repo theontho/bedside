@@ -69,6 +69,7 @@ fn emit(line: []const u8) bool {
 }
 
 pub fn main() void {
+    if (comptime builtin.os.tag != .linux) return;
     closeInheritedFds();
     var fds: [zones.len]c.fd_t = undefined;
     for (zones, &fds) |p, *fd| fd.* = c.open(p, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });

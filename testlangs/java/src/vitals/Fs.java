@@ -203,6 +203,10 @@ public final class Fs {
     /** The last `parts` path components joined with '-', sanitised (cut to bufLen); "/" is root. */
     static String labelFor(String mount, int parts, int bufLen) {
         if (mount.equals("/")) return "root";
+        if (mount.length() >= 2 && mount.charAt(1) == ':' && (mount.length() == 2
+                || (mount.length() == 3 && (mount.charAt(2) == '\\' || mount.charAt(2) == '/')))) {
+            return String.valueOf(Character.toLowerCase(mount.charAt(0)));
+        }
         int tl = mount.length();
         while (tl > 0 && mount.charAt(tl - 1) == '/') tl--;
         String trimmed = mount.substring(0, tl);
@@ -504,9 +508,44 @@ public final class Fs {
         return out;
     }
 
+    private static List<Mnt> listWindows() {
+        List<Mnt> out = new ArrayList<>();
+        if (Win32.GET_LOGICAL_DRIVE_STRINGS == null) return out;
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment buf = a.allocate(1024, 2);
+            int n = (int) Win32.GET_LOGICAL_DRIVE_STRINGS.invokeExact(511, buf);
+            if (n <= 0 || n > 511) return out;
+            MemorySegment avail = a.allocate(8, 8);
+            MemorySegment total = a.allocate(8, 8);
+            MemorySegment free = a.allocate(8, 8);
+            int i = 0;
+            while (i < n && out.size() < MAX_MOUNTS) {
+                int s = i;
+                while (i < n && buf.get(ValueLayout.JAVA_CHAR, (long) i * 2) != 0) i++;
+                if (i == s) break;
+                MemorySegment rootSeg = buf.asSlice((long) s * 2);
+                int ty = (int) Win32.GET_DRIVE_TYPE.invokeExact(rootSeg);
+                if (ty == Win32.DRIVE_FIXED) {
+                    if ((int) Win32.GET_DISK_FREE_SPACE_EX.invokeExact(rootSeg, avail, total, free) != 0) {
+                        long sz = total.get(ValueLayout.JAVA_LONG, 0);
+                        long av = avail.get(ValueLayout.JAVA_LONG, 0);
+                        long fr = free.get(ValueLayout.JAVA_LONG, 0);
+                        String mnt = Win32.fromWideLen(buf, (long) s * 2, i - s);
+                        out.add(new Mnt(cut(mnt, PATH_MAX), cut(mnt, PATH_MAX), false, sz, av, Parse.satSubU(sz, fr)));
+                    }
+                }
+                i++;
+            }
+        } catch (Throwable t) {
+            return out;
+        }
+        return out;
+    }
+
     private static List<Mnt> list() {
         if (Sys.IS_LINUX) return listLinux();
         if (Sys.IS_MACOS) return listMac();
+        if (Sys.IS_WINDOWS) return listWindows();
         return new ArrayList<>();
     }
 }

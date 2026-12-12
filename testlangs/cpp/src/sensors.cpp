@@ -1,7 +1,11 @@
 #include "sensors.hpp"
 
 #include <fcntl.h>
+#if VITALS_WINDOWS
+#include <io.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -246,6 +250,7 @@ void Hwmon::scan_chip(const std::string& hw) {
     std::string chip = *chip_raw;
     const std::string_view group = chip_group(chip);
     // a drive's sensors are named after the drive (nvme0, sda)
+#if !VITALS_WINDOWS
     if (chip == "nvme") {
         char lb[256];
         const ssize_t n = ::readlink((dir + "/device").c_str(), lb, sizeof lb);
@@ -255,7 +260,9 @@ void Hwmon::scan_chip(const std::string& hw) {
             const std::string_view base = t.substr(sl == std::string_view::npos ? 0 : sl + 1);
             if (base.starts_with("nvme")) chip = std::string(base.substr(0, 64));
         }
-    } else if (chip == "drivetemp") {
+    } else
+#endif
+    if (chip == "drivetemp") {
         if (auto ds = list_dir(dir + "/device/block"); ds && !ds->empty()) chip = (*ds)[0].substr(0, 64);
     }
     std::vector<std::string> files;
@@ -279,7 +286,7 @@ void Hwmon::scan_chip(const std::string& hw) {
         if (hf.kind == Kind::Power && f.ends_with("_average") && fi > 0) {
             if (auto pf2 = hwmon_file(files[fi - 1]); pf2 && pf2->kind == Kind::Power && pf2->n == hf.n) continue;
         }
-        Fd fd(::open((dir + "/" + f).c_str(), O_RDONLY | O_CLOEXEC));
+        Fd fd = open_fd(dir + "/" + f, O_RDONLY);
         if (!fd) continue;
         Item item;
         item.fd = std::move(fd);
@@ -312,7 +319,12 @@ void read_item(Item& it) {
     char b[32];
     // a sysfs attribute is one show(): a single read gets all of it
     ssize_t r;
+#if VITALS_WINDOWS
+    ::_lseek(it.fd.get(), 0, SEEK_SET);
+    r = ::_read(it.fd.get(), b, sizeof b);
+#else
     while ((r = ::pread(it.fd.get(), b, sizeof b, 0)) < 0 && errno == EINTR) {}
+#endif
     if (r < 0) {
         it.value.reset();
         return;

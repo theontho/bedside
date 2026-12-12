@@ -2,8 +2,15 @@
 // btop-style box each, over its own connections with reconnect backoff.
 #pragma once
 
+#include "tui_app.hpp"
+
+#if VITALS_WINDOWS
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <poll.h>
 #include <sys/socket.h>
+#endif
 
 #include <atomic>
 #include <memory>
@@ -11,9 +18,13 @@
 #include <span>
 #include <vector>
 
-#include "tui_app.hpp"
-
 namespace vitals {
+
+#if VITALS_WINDOWS
+using PollFd = WSAPOLLFD;
+#else
+using PollFd = pollfd;
+#endif
 
 enum class FState { Idle, Connecting, Live, Down };
 
@@ -46,7 +57,7 @@ struct FHost {
     std::array<socklen_t, Resolve::kMaxAddrs> lens{};
     std::array<int, Resolve::kMaxAddrs> fams{};
     size_t n_addrs = 0, addr_i = 0;
-    Fd pend;  // non-blocking connect in progress
+    SockFd pend;  // non-blocking connect in progress
     uint64_t pend_until_ns = 0;
     FState state = FState::Idle;
     Dir dir;
@@ -103,8 +114,8 @@ public:
     void open();
     void close();
     // Poll descriptors for the open connections (fd_host maps them back).
-    size_t fds(std::span<pollfd> out);
-    bool handle(std::span<const pollfd> pfds);
+    size_t fds(std::span<PollFd> out);
+    bool handle(std::span<const PollFd> pfds);
     bool tick();
     int timeout_ms() const;
     // One live frame and the history from every host, at most ms.
@@ -116,7 +127,7 @@ public:
 
     // (exposed for the unit tests)
     void connect_next(FHost& h);
-    void established(FHost& h, Fd fd);
+    void established(FHost& h, SockFd fd);
     void lost(FHost& h);
     static void on_live(FHost& h, std::string_view p);
     // Handle the frames buffered on h's connection.

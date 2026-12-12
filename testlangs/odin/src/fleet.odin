@@ -8,88 +8,12 @@ import "core:c"
 import "core:math"
 import "core:strings"
 import "core:sync"
-import "core:sys/posix"
 
 // Hosts the fleet view connects to and shows (more are counted in the
 // footer); the view scrolls when they do not fit.
 FLEET_MAX_HOSTS :: 256
 @(private = "file")
-MAX_ADDRS :: 8
-
-// A name lookup on its own thread, so slow DNS never freezes the UI. The
-// fleet abandons a lookup it no longer wants; whichever side finishes last
-// frees it (state: running -> done or abandoned). Allocated with calloc: the
-// thread has no Odin context.
-@(private = "file")
-Resolve :: struct {
-	state: u32,
-	host:  [256]u8,
-	port:  [16]u8,
-	n:     int,
-	addrs: [MAX_ADDRS]posix.sockaddr_storage,
-	lens:  [MAX_ADDRS]posix.socklen_t,
-	fams:  [MAX_ADDRS]posix.AF,
-}
-
-@(private = "file")
-RES_RUNNING :: 0
-@(private = "file")
-RES_DONE :: 1
-@(private = "file")
-RES_ABANDONED :: 2
-
-@(private = "file")
-resolve_start :: proc(host, port: string) -> ^Resolve {
-	if len(host) >= 256 || len(port) >= 16 do return nil
-	r := (^Resolve)(posix.calloc(1, size_of(Resolve)))
-	if r == nil do return nil
-	copy(r.host[:], host)
-	copy(r.port[:], port)
-	th: posix.pthread_t
-	if posix.pthread_create(&th, nil, resolve_run, r) != .NONE {
-		// no thread: resolve here (blocking, as before)
-		resolve_lookup(r)
-		sync.atomic_store(&r.state, RES_DONE)
-		return r
-	}
-	posix.pthread_detach(th)
-	return r
-}
-
-@(private = "file")
-resolve_lookup :: proc "contextless" (r: ^Resolve) {
-	hints: posix.addrinfo
-	hints.ai_socktype = .STREAM
-	res: ^posix.addrinfo
-	if posix.getaddrinfo(cstring(&r.host[0]), cstring(&r.port[0]), &hints, &res) != nil do return
-	defer posix.freeaddrinfo(res)
-	for ai := res; ai != nil; ai = ai.ai_next {
-		if r.n == MAX_ADDRS do break
-		if ai.ai_addr == nil || int(ai.ai_addrlen) > size_of(posix.sockaddr_storage) do continue
-		r.addrs[r.n] = {}
-		src := ([^]u8)(ai.ai_addr)[:ai.ai_addrlen]
-		dst := ([^]u8)(&r.addrs[r.n])[:ai.ai_addrlen]
-		for b, k in src do dst[k] = b
-		r.lens[r.n] = ai.ai_addrlen
-		r.fams[r.n] = ai.ai_family
-		r.n += 1
-	}
-}
-
-@(private = "file")
-resolve_run :: proc "c" (arg: rawptr) -> rawptr {
-	r := (^Resolve)(arg)
-	resolve_lookup(r)
-	// the fleet gave up on it meanwhile: free it here
-	if _, ok := sync.atomic_compare_exchange_strong(&r.state, RES_RUNNING, RES_DONE); !ok do posix.free(r)
-	return nil
-}
-
-// The fleet no longer wants the answer.
-@(private = "file")
-resolve_abandon :: proc(r: ^Resolve) {
-	if _, ok := sync.atomic_compare_exchange_strong(&r.state, RES_RUNNING, RES_ABANDONED); !ok do posix.free(r)
-}
+MAX_ADDRS :: MAX_RESOLVE_ADDRS
 @(private = "file")
 MAX_GPU_ROWS :: 2
 @(private = "file")
@@ -111,12 +35,10 @@ Fleet_Host :: struct {
 	// name lookup in progress (TCP hosts)
 	res:             ^Resolve,
 	// its addresses, tried in order until one connects
-	addrs:           [MAX_ADDRS]posix.sockaddr_storage,
-	lens:            [MAX_ADDRS]posix.socklen_t,
-	fams:            [MAX_ADDRS]posix.AF,
+	addrs:           [MAX_ADDRS]Sock_Addr,
 	n_addrs:         int,
 	addr_i:          int,
-	pend_fd:         posix.FD, // non-blocking connect in progress
+	pend_fd:         Sock, // non-blocking connect in progress
 	pend_until_ns:   u64,
 	state:           Fleet_State,
 	dir:             ^Tui_Dir,
@@ -167,7 +89,7 @@ fleet_new :: proc(hosts: []Host) -> ^Fleet {
 	n := min(len(hosts), FLEET_MAX_HOSTS)
 	f.hosts = make([]Fleet_Host, n)
 	for h, i in hosts[:n] {
-		f.hosts[i] = Fleet_Host{name = h.name, addr = h.addr, idx = i, dir = dir_new(), pend_fd = -1, interval_s = 1}
+		f.hosts[i] = Fleet_Host{name = h.name, addr = h.addr, idx = i, dir = dir_new(), pend_fd = INVALID_SOCK, interval_s = 1}
 		dir_reset(f.hosts[i].dir, 0)
 	}
 	f.extra = len(hosts) - n
@@ -180,7 +102,7 @@ fleet_open :: proc(f: ^Fleet) {
 	for &h in f.hosts {
 		h.backoff_ms = 0
 		h.reconnect_at_ns = 0
-		if h.conn == nil && h.pend_fd < 0 && !h.dup do start_connect(f, &h)
+		if h.conn == nil && !sock_valid(h.pend_fd) && !h.dup do start_connect(f, &h)
 	}
 }
 
@@ -198,8 +120,8 @@ fleet_close :: proc(f: ^Fleet) {
 	f.open_ = false
 	for &h in f.hosts {
 		drop_conn(&h)
-		if h.pend_fd >= 0 do posix.close(h.pend_fd)
-		h.pend_fd = -1
+		if sock_valid(h.pend_fd) do sock_close(h.pend_fd)
+		h.pend_fd = INVALID_SOCK
 		if h.res != nil do resolve_abandon(h.res)
 		h.res = nil
 		h.reconnect_at_ns = 0
@@ -211,9 +133,7 @@ fleet_close :: proc(f: ^Fleet) {
 start_connect :: proc(f: ^Fleet, h: ^Fleet_Host) {
 	h.state = .Connecting
 	addr := h.addr
-	path := addr
-	if has_prefix(addr, "unix:") do path = addr[5:]
-	if len(path) > 0 && (path[0] == '/' || path[0] == '.') {
+	if is_local_socket_addr(addr) {
 		fd, ok := proto_connect(addr)
 		if !ok {
 			failed(h)
@@ -242,9 +162,7 @@ take_resolve :: proc(h: ^Fleet_Host) {
 	h.res = nil
 	h.n_addrs = r.n
 	copy(h.addrs[:], r.addrs[:r.n])
-	copy(h.lens[:], r.lens[:r.n])
-	copy(h.fams[:], r.fams[:r.n])
-	posix.free(r)
+	resolve_free(r)
 	h.addr_i = 0
 	connect_next(h)
 }
@@ -254,22 +172,17 @@ take_resolve :: proc(h: ^Fleet_Host) {
 connect_next :: proc(h: ^Fleet_Host) {
 	for ; h.addr_i < h.n_addrs; h.addr_i += 1 {
 		i := h.addr_i
-		fd := posix.socket(h.fams[i], .STREAM)
-		if fd < 0 do continue
-		set_cloexec(fd)
-		set_nonblock(fd, true)
-		if posix.connect(fd, (^posix.sockaddr)(&h.addrs[i]), h.lens[i]) == .OK {
-			set_nonblock(fd, false)
+		fd, connected, in_prog, ok := sock_connect_addr_nb(&h.addrs[i])
+		if !ok do continue
+		if connected {
 			established(h, fd)
 			return
 		}
-		if posix.errno() != .EINPROGRESS {
-			posix.close(fd)
-			continue
+		if in_prog {
+			h.pend_fd = fd
+			h.pend_until_ns = mono_ns() + 3_000_000_000
+			return
 		}
-		h.pend_fd = fd
-		h.pend_until_ns = mono_ns() + 3_000_000_000
-		return
 	}
 	failed(h)
 }
@@ -277,13 +190,13 @@ connect_next :: proc(h: ^Fleet_Host) {
 // The pending connect failed or timed out: the next address, if any.
 @(private = "file")
 pend_failed :: proc(h: ^Fleet_Host) {
-	if h.pend_fd >= 0 do posix.close(h.pend_fd)
-	h.pend_fd = -1
+	if sock_valid(h.pend_fd) do sock_close(h.pend_fd)
+	h.pend_fd = INVALID_SOCK
 	h.addr_i += 1
 	connect_next(h)
 }
 
-established :: proc(h: ^Fleet_Host, fd: posix.FD) {
+established :: proc(h: ^Fleet_Host, fd: Sock) {
 	h.conn = new(Conn)
 	h.conn.fd = fd
 	b := buf_make(context.temp_allocator)
@@ -313,8 +226,8 @@ schedule :: proc(h: ^Fleet_Host) {
 
 @(private = "file")
 failed :: proc(h: ^Fleet_Host) {
-	if h.pend_fd >= 0 do posix.close(h.pend_fd)
-	h.pend_fd = -1
+	if sock_valid(h.pend_fd) do sock_close(h.pend_fd)
+	h.pend_fd = INVALID_SOCK
 	if h.res != nil do resolve_abandon(h.res)
 	h.res = nil
 	schedule(h)
@@ -327,15 +240,15 @@ lost :: proc(h: ^Fleet_Host) {
 }
 
 // The pollfds to wait on (connections and pending connects).
-fleet_fds :: proc(f: ^Fleet, out: []posix.pollfd) -> int {
+fleet_fds :: proc(f: ^Fleet, out: []Poll_Fd) -> int {
 	f.fd_n = 0
 	if !f.open_ do return 0
 	for &h, i in f.hosts {
 		if f.fd_n == len(out) do break
 		if h.conn != nil {
-			out[f.fd_n] = {fd = h.conn.fd, events = {.IN}}
-		} else if h.pend_fd >= 0 {
-			out[f.fd_n] = {fd = h.pend_fd, events = {.OUT}}
+			out[f.fd_n] = pollfd_make(h.conn.fd, true, false)
+		} else if sock_valid(h.pend_fd) {
+			out[f.fd_n] = pollfd_make(h.pend_fd, false, true)
 		} else {
 			continue
 		}
@@ -346,23 +259,21 @@ fleet_fds :: proc(f: ^Fleet, out: []posix.pollfd) -> int {
 }
 
 // Handle poll results for the fleet_fds set; true when something changed.
-fleet_handle :: proc(f: ^Fleet, pfds: []posix.pollfd) -> bool {
+fleet_handle :: proc(f: ^Fleet, pfds: []Poll_Fd) -> bool {
 	changed := false
 	for p, k in pfds[:min(len(pfds), f.fd_n)] {
-		if p.revents == {} do continue
+		if !pollfd_any(p) do continue
 		h := &f.hosts[f.fd_host[k]]
 		changed = true
-		if h.pend_fd >= 0 && p.fd == h.pend_fd {
-			err: c.int = 0
-			elen := posix.socklen_t(size_of(c.int))
-			posix.getsockopt(h.pend_fd, posix.SOL_SOCKET, .ERROR, &err, &elen)
-			if err != 0 || p.revents & {.ERR, .HUP, .NVAL} != {} {
+		if sock_valid(h.pend_fd) && p.fd == h.pend_fd {
+			err := sock_get_error(h.pend_fd)
+			if err != 0 || pollfd_has_err(p) {
 				pend_failed(h)
 				continue
 			}
 			fd := h.pend_fd
-			h.pend_fd = -1
-			set_nonblock(fd, false)
+			h.pend_fd = INVALID_SOCK
+			sock_set_nonblock(fd, false)
 			established(h, fd)
 			continue
 		}
@@ -396,7 +307,7 @@ fleet_tick :: proc(f: ^Fleet) -> bool {
 				changed = true
 			}
 		}
-		if h.pend_fd >= 0 && t >= h.pend_until_ns {
+		if sock_valid(h.pend_fd) && t >= h.pend_until_ns {
 			pend_failed(&h)
 			changed = true
 		}
@@ -412,7 +323,7 @@ fleet_tick :: proc(f: ^Fleet) -> bool {
 				changed = true
 			}
 		}
-		if h.conn == nil && h.pend_fd < 0 && h.reconnect_at_ns != 0 && t >= h.reconnect_at_ns {
+		if h.conn == nil && !sock_valid(h.pend_fd) && h.reconnect_at_ns != 0 && t >= h.reconnect_at_ns {
 			h.reconnect_at_ns = 0
 			start_connect(f, &h)
 			changed = true
@@ -428,7 +339,7 @@ fleet_timeout_ms :: proc(f: ^Fleet) -> c.int {
 	to: u64 = 1000 * 1_000_000
 	for &h in f.hosts {
 		if h.reconnect_at_ns != 0 do to = min(to, h.reconnect_at_ns - min(h.reconnect_at_ns, t))
-		if h.pend_fd >= 0 do to = min(to, h.pend_until_ns - min(h.pend_until_ns, t))
+		if sock_valid(h.pend_fd) do to = min(to, h.pend_until_ns - min(h.pend_until_ns, t))
 		// a lookup is checked for its answer every 50 ms
 		if h.res != nil do to = min(to, 50_000_000)
 	}
@@ -449,14 +360,14 @@ fleet_gather :: proc(f: ^Fleet, ms: u64) {
 			}
 		}
 		if done do break
-		pfds: [FLEET_MAX_HOSTS]posix.pollfd
+		pfds: [FLEET_MAX_HOSTS]Poll_Fd
 		n := fleet_fds(f, pfds[:])
 		if n == 0 && !resolving do break
-		posix.poll(n > 0 ? &pfds[0] : nil, posix.nfds_t(n), resolving ? 20 : 100)
+		sock_poll(pfds[:n], resolving ? 20 : 100)
 		fleet_handle(f, pfds[:n])
 		// only pending-connect timeouts here: no reconnects in a dump
 		t := mono_ns()
-		for &h in f.hosts do if h.pend_fd >= 0 && t >= h.pend_until_ns do pend_failed(&h)
+		for &h in f.hosts do if sock_valid(h.pend_fd) && t >= h.pend_until_ns do pend_failed(&h)
 	}
 }
 
@@ -569,8 +480,8 @@ mark_dups :: proc(f: ^Fleet) {
 				// progress (its info is kept from the last connection)
 				h.dup = true
 				drop_conn(&h)
-				if h.pend_fd >= 0 do posix.close(h.pend_fd)
-				h.pend_fd = -1
+				if sock_valid(h.pend_fd) do sock_close(h.pend_fd)
+				h.pend_fd = INVALID_SOCK
 				if h.res != nil do resolve_abandon(h.res)
 				h.res = nil
 				h.reconnect_at_ns = 0

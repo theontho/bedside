@@ -2,12 +2,14 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#if !VITALS_WINDOWS
 #include <poll.h>
 #include <pwd.h>
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <memory>
@@ -17,6 +19,11 @@
 #include <numeric>
 
 #include "parse.hpp"
+
+#if VITALS_WINDOWS
+#include <windows.h>
+#include <winternl.h>
+#endif
 
 #if VITALS_MACOS
 #include <libproc.h>
@@ -285,8 +292,12 @@ std::string_view Users::name(uint32_t uid) {
     auto it = map_.find(uid);
     if (it != map_.end()) return it->second;
     std::string v;
+#if !VITALS_WINDOWS
     if (const struct passwd* pw = ::getpwuid(uid); pw && pw->pw_name) v = std::string(utf8_prefix(pw->pw_name, 23));
     else v = std::format("{}", uid);
+#else
+    v = std::format("{}", uid);
+#endif
     return map_.emplace(uid, std::move(v)).first->second;
 }
 
@@ -699,6 +710,109 @@ void Scanner::scan_mac(double dt) {
         list_.push_back(std::move(p));
     }
     pids_ = std::move(pids);
+#elif VITALS_WINDOWS
+    using NtQuerySysInfoFn = NTSTATUS(NTAPI*)(ULONG, PVOID, ULONG, PULONG);
+    static NtQuerySysInfoFn fn = []() -> NtQuerySysInfoFn {
+        HMODULE h = GetModuleHandleW(L"ntdll.dll");
+        return h ? reinterpret_cast<NtQuerySysInfoFn>(reinterpret_cast<void*>(GetProcAddress(h, "NtQuerySystemInformation")))
+                 : nullptr;
+    }();
+    if (!fn) return;
+    struct WinProcInfo {
+        ULONG NextEntryOffset;
+        ULONG NumberOfThreads;
+        LARGE_INTEGER WorkingSetPrivateSize;
+        ULONG HardFaultCount;
+        ULONG NumberOfThreadsHighWatermark;
+        ULONGLONG CycleTime;
+        LARGE_INTEGER CreateTime;
+        LARGE_INTEGER UserTime;
+        LARGE_INTEGER KernelTime;
+        UNICODE_STRING ImageName;
+        LONG BasePriority;
+        ULONG Pad0;
+        PVOID UniqueProcessId;
+        PVOID InheritedFromUniqueProcessId;
+        ULONG HandleCount;
+        ULONG SessionId;
+        ULONG_PTR UniqueProcessKey;
+        SIZE_T PeakVirtualSize;
+        SIZE_T VirtualSize;
+        ULONG PageFaultCount;
+        ULONG Pad1;
+        SIZE_T PeakWorkingSetSize;
+        SIZE_T WorkingSetSize;
+        SIZE_T QuotaPeakPagedPoolUsage;
+        SIZE_T QuotaPagedPoolUsage;
+        SIZE_T QuotaPeakNonPagedPoolUsage;
+        SIZE_T QuotaNonPagedPoolUsage;
+        SIZE_T PagefileUsage;
+        SIZE_T PeakPagefileUsage;
+        SIZE_T PrivatePageCount;
+        LARGE_INTEGER ReadOperationCount;
+        LARGE_INTEGER WriteOperationCount;
+        LARGE_INTEGER OtherOperationCount;
+        LARGE_INTEGER ReadTransferCount;
+        LARGE_INTEGER WriteTransferCount;
+        LARGE_INTEGER OtherTransferCount;
+    };
+    std::vector<uint64_t> buf(64 * 1024, 0);
+    ULONG ret = 0;
+    bool ok = false;
+    for (int attempt = 0; attempt < 5; attempt++) {
+        NTSTATUS st = fn(5, buf.data(), static_cast<ULONG>(buf.size() * 8), &ret);
+        if (st == static_cast<NTSTATUS>(0xC0000004L)) {
+            size_t want = std::max<size_t>(ret, buf.size() * 8) * 5 / 4;
+            buf.resize((want + 7) / 8, 0);
+            continue;
+        }
+        ok = (st == 0);
+        break;
+    }
+    if (!ok) return;
+    const auto* base = reinterpret_cast<const uint8_t*>(buf.data());
+    const size_t total = buf.size() * 8;
+    size_t off = 0;
+    while (off + sizeof(WinProcInfo) <= total) {
+        const auto* e = reinterpret_cast<const WinProcInfo*>(base + off);
+        auto pid = static_cast<int32_t>(reinterpret_cast<uintptr_t>(e->UniqueProcessId));
+        if (pid > 0) {
+            Proc p;
+            p.pid = pid;
+            if (e->ImageName.Buffer && e->ImageName.Length > 0) {
+                int wlen = e->ImageName.Length / 2;
+                int n = WideCharToMultiByte(CP_UTF8, 0, e->ImageName.Buffer, wlen, nullptr, 0, nullptr, nullptr);
+                if (n > 0) {
+                    std::string nm(static_cast<size_t>(n), '\0');
+                    WideCharToMultiByte(CP_UTF8, 0, e->ImageName.Buffer, wlen, nm.data(), n, nullptr, nullptr);
+                    p.set_name(nm);
+                }
+            }
+            if (p.name.empty()) p.set_name("System");
+            uint64_t mem = e->WorkingSetPrivateSize.QuadPart > 0
+                               ? static_cast<uint64_t>(e->WorkingSetPrivateSize.QuadPart)
+                               : static_cast<uint64_t>(e->WorkingSetSize);
+            p.mem = mem;
+            uint64_t cpu_ns =
+                (static_cast<uint64_t>(e->UserTime.QuadPart) + static_cast<uint64_t>(e->KernelTime.QuadPart)) * 100ull;
+            Prev np;
+            np.start = static_cast<uint64_t>(e->CreateTime.QuadPart);
+            np.cpu = cpu_ns;
+            np.rd = static_cast<uint64_t>(e->ReadTransferCount.QuadPart);
+            np.wr = static_cast<uint64_t>(e->WriteTransferCount.QuadPart);
+            if (auto o = prev_.find(pid); o != prev_.end() && o->second.start == np.start && dt > 0) {
+                const Prev& old = o->second;
+                auto sub = [](uint64_t a, uint64_t b) { return a > b ? a - b : 0; };
+                p.cpu = static_cast<float>(static_cast<double>(sub(cpu_ns, old.cpu)) / 1e9 / dt * 100.0);
+                p.rd = static_cast<double>(sub(*np.rd, old.rd.value_or(0))) / dt;
+                p.wr = static_cast<double>(sub(*np.wr, old.wr.value_or(0))) / dt;
+            }
+            next_.insert_or_assign(pid, std::move(np));
+            list_.push_back(std::move(p));
+        }
+        if (e->NextEntryOffset == 0) break;
+        off += e->NextEntryOffset;
+    }
 #else
     (void)dt;
 #endif

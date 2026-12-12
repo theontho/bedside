@@ -49,40 +49,41 @@
 
 (deftest collect-linux-rapl-helper-protocol ()
   ;; a stand-in helper speaking the extended protocol, then a legacy one
-  (let* ((dir (zfmt "{s}/vitals-test-rapl-{d}" (string-right-trim "/" (or (sys-getenv "TMPDIR") "/tmp")) (sb-posix:getpid)))
-         (ext (bstr-concat dir "/ext"))
-         (leg (bstr-concat dir "/leg")))
-    (sys-mkdirp dir)
-    (sys-write-atomic dir "ext" "#!/bin/sh
+  (when +sys-is-linux+
+    (let* ((dir (zfmt "{s}/vitals-test-rapl-{d}" (string-right-trim "/" (or (sys-getenv "TMPDIR") "/tmp")) (sb-posix:getpid)))
+           (ext (bstr-concat dir "/ext"))
+           (leg (bstr-concat dir "/leg")))
+      (sys-mkdirp dir)
+      (sys-write-atomic dir "ext" "#!/bin/sh
 echo 1000
 n=1000
 while read l; do n=$((n+500000)); echo \"$n - 262143328850 -\"; done
 ")
-    (sys-write-atomic dir "leg" "#!/bin/sh
+      (sys-write-atomic dir "leg" "#!/bin/sh
 echo 5
 while read l; do echo 7; done
 ")
-    (sb-posix:chmod ext #o755)
-    (sb-posix:chmod leg #o755)
-    (unwind-protect
-         (progn
-           (let ((r (make-collect-linux-rapl)))
-             (check (collect-linux-rapl-try-helper r ext))
-             (check (eq :helper (collect-linux-rapl-mode r)))
-             (check (not (collect-linux-rapl-legacy r)))
-             (collect-linux-rapl-watts r 1000000000)
-             (multiple-value-bind (pkg core) (collect-linux-rapl-watts r 2000000000)
-               (check= 0.5d0 pkg)
-               (check (null core)))
-             (check= #(262143328850 0) (collect-linux-rapl-max r))
-             (collect-linux-rapl-deinit r)
-             (check (eq :none (collect-linux-rapl-mode r))))
-           (let ((r (make-collect-linux-rapl)))
-             (check (collect-linux-rapl-try-helper r leg))
-             (check (collect-linux-rapl-legacy r))
-             (collect-linux-rapl-deinit r))
-           (let ((r (make-collect-linux-rapl)))
-             (check (not (collect-linux-rapl-try-helper r "/bin/false")))
-             (check (eq :none (collect-linux-rapl-mode r)))))
-      (sys-unlink ext) (sys-unlink leg)
-      (ignore-errors (sb-posix:rmdir dir)))))
+      (sb-posix:chmod ext #o755)
+      (sb-posix:chmod leg #o755)
+      (unwind-protect
+           (progn
+             (let ((r (make-collect-linux-rapl)))
+               (check (collect-linux-rapl-try-helper r ext))
+               (check (eq :helper (collect-linux-rapl-mode r)))
+               (check (not (collect-linux-rapl-legacy r)))
+               (collect-linux-rapl-watts r 1000000000)
+               (multiple-value-bind (pkg core) (collect-linux-rapl-watts r 2000000000)
+                 (check= 0.5d0 pkg)
+                 (check (null core)))
+               (check= #(262143328850 0) (collect-linux-rapl-max r))
+               (collect-linux-rapl-deinit r)
+               (check (eq :none (collect-linux-rapl-mode r))))
+             (let ((r (make-collect-linux-rapl)))
+               (check (collect-linux-rapl-try-helper r leg))
+               (check (collect-linux-rapl-legacy r))
+               (collect-linux-rapl-deinit r))
+             (let ((r (make-collect-linux-rapl)))
+               (check (not (collect-linux-rapl-try-helper r "/bin/false")))
+               (check (eq :none (collect-linux-rapl-mode r)))))
+        (sys-unlink ext) (sys-unlink leg)
+        (ignore-errors (sb-posix:rmdir dir))))))

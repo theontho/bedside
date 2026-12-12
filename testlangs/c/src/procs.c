@@ -3,15 +3,20 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <unistd.h>
+#ifndef _WIN32
 #include <poll.h>
 #include <pwd.h>
 #include <signal.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/resource.h>
-#include <sys/types.h>
 #include <sys/wait.h>
-#include <unistd.h>
+#else
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 #ifdef __APPLE__
 #include <libproc.h>
 #include <mach/mach_time.h>
@@ -386,6 +391,7 @@ typedef struct {
     size_t cap, count;
 } nmap_t;
 
+#if !IS_WINDOWS
 static inline nslot_t *nm_get(nmap_t *m, int32_t pid) {
     if (!m->cap) return NULL;
     for (size_t i = pm_hash(pid, m->cap);; i = (i + 1) & (m->cap - 1)) {
@@ -418,6 +424,7 @@ static inline void nm_clear(nmap_t *m) {
     if (m->cap) memset(m->s, 0, m->cap * sizeof(nslot_t));
     m->count = 0;
 }
+#endif
 
 /* ------------------------------------------------------------ users */
 
@@ -474,6 +481,7 @@ struct pscanner {
     size_t args_len;
 };
 
+#if !IS_WINDOWS
 static const char *user_name(pscanner_t *s, uint32_t uid) {
     for (size_t i = 0; i < s->nusers; i++)
         if (s->users[i].uid == uid) return s->users[i].name;
@@ -490,6 +498,7 @@ static const char *user_name(pscanner_t *s, uint32_t uid) {
     }
     return u->name;
 }
+#endif
 
 pscanner_t *pscanner_new(void) { return pscanner_new_at("/proc"); }
 
@@ -516,7 +525,7 @@ pscanner_t *pscanner_new_at(const char *root) {
         size_t cur = rl.rlim_cur < 16384 ? (size_t)rl.rlim_cur : 16384;
         s->fd_budget = cur > 512 ? cur - 512 : 0;
     }
-#else
+#elif IS_MACOS
     mach_timebase_info_data_t tb;
     if (mach_timebase_info(&tb) == 0 && tb.denom > 0) {
         s->tb_num = tb.numer;
@@ -579,6 +588,7 @@ bool pscanner_due(const pscanner_t *s, uint64_t now_ns, uint64_t slack_ns) {
 void pscanner_keys(const pscanner_t *s, bool out[PK_COUNT]) {
     for (int i = 0; i < PK_COUNT; i++) out[i] = true;
     out[PK_NET] = IS_MACOS && s->net_ok;
+    if (IS_WINDOWS) out[PK_ENERGY] = false;
 }
 
 void pscanner_keys_text(const pscanner_t *s, char *buf, size_t cap) {
@@ -961,6 +971,107 @@ static void sample_net(pscanner_t *s, uint64_t now_ns) {
 }
 #endif
 
+#if IS_WINDOWS
+typedef LONG (WINAPI *p_nt_query_fn)(ULONG, PVOID, ULONG, PULONG);
+typedef struct {
+    uint16_t length, max_length;
+    uint16_t *buffer;
+} p_unicode_str_t;
+typedef struct {
+    uint32_t next_entry_offset, number_of_threads;
+    int64_t working_set_private_size;
+    uint32_t hard_fault_count, number_of_threads_high_watermark;
+    uint64_t cycle_time;
+    int64_t create_time, user_time, kernel_time;
+    p_unicode_str_t image_name;
+    int32_t base_priority;
+    uintptr_t unique_process_id, inherited_from_unique_process_id;
+    uint32_t handle_count, session_id;
+    uintptr_t unique_process_key;
+    size_t peak_virtual_size, virtual_size;
+    uint32_t page_fault_count;
+    size_t peak_working_set_size, working_set_size;
+    size_t quota_peak_paged_pool_usage, quota_paged_pool_usage;
+    size_t quota_peak_non_paged_pool_usage, quota_non_paged_pool_usage;
+    size_t pagefile_usage, peak_pagefile_usage, private_page_count;
+    int64_t read_operation_count, write_operation_count, other_operation_count;
+    int64_t read_transfer_count, write_transfer_count, other_transfer_count;
+} p_win_proc_t;
+
+static void scan_windows(pscanner_t *s, double dt) {
+    static p_nt_query_fn ntq;
+    static bool loaded;
+    if (!loaded) {
+        HMODULE h = GetModuleHandleA("ntdll.dll");
+        if (h) ntq = (p_nt_query_fn)(void *)GetProcAddress(h, "NtQuerySystemInformation");
+        loaded = true;
+    }
+    if (!ntq) return;
+    if (s->args_len < 512 * 1024) {
+        s->args_len = 512 * 1024;
+        s->args_buf = xrealloc(s->args_buf, s->args_len);
+    }
+    bool ok = false;
+    for (int attempt = 0; attempt < 5; attempt++) {
+        ULONG ret = 0;
+        LONG st = ntq(5u, s->args_buf, (ULONG)s->args_len, &ret);
+        if (st == (LONG)0xC0000004L) {
+            size_t want = ret > s->args_len ? (size_t)ret : s->args_len;
+            s->args_len = want * 5 / 4 + 4096;
+            s->args_buf = xrealloc(s->args_buf, s->args_len);
+            continue;
+        }
+        ok = (st == 0);
+        break;
+    }
+    if (!ok) return;
+    size_t off = 0;
+    for (;;) {
+        if (off + sizeof(p_win_proc_t) > s->args_len) break;
+        const p_win_proc_t *e = (const p_win_proc_t *)(const void *)(s->args_buf + off);
+        int32_t pid = (int32_t)e->unique_process_id;
+        if (pid > 0) {
+            proc_t *p = push(s);
+            p->pid = pid;
+            p->has_mem = true;
+            p->mem = e->working_set_private_size > 0 ? (uint64_t)e->working_set_private_size : (uint64_t)e->working_set_size;
+            if (e->image_name.buffer && e->image_name.length > 0) {
+                char nm[128];
+                int nl = WideCharToMultiByte(CP_UTF8, 0, e->image_name.buffer, e->image_name.length / 2, nm,
+                                             (int)sizeof nm - 1, NULL, NULL);
+                if (nl > 0) proc_set_name(p, nm, (size_t)nl);
+            }
+            uint64_t start = (uint64_t)e->create_time;
+            uint64_t cpu_ns = ((uint64_t)e->user_time + (uint64_t)e->kernel_time) * 100ULL;
+            uint64_t rd = (uint64_t)e->read_transfer_count;
+            uint64_t wr = (uint64_t)e->write_transfer_count;
+            prev_t *old = pm_get(&s->prev, pid);
+            if (old && old->start == start && dt > 0) {
+                if (cpu_ns >= old->cpu) {
+                    p->has_cpu = true;
+                    p->cpu = (double)(cpu_ns - old->cpu) / 1e9 / dt * 100.0;
+                }
+                if (old->has_rd && old->has_wr) {
+                    p->has_rd = p->has_wr = true;
+                    p->rd = (double)(rd >= old->rd ? rd - old->rd : 0) / dt;
+                    p->wr = (double)(wr >= old->wr ? wr - old->wr : 0) / dt;
+                }
+            }
+            prev_t nw = {0};
+            nw.start = start;
+            nw.cpu = cpu_ns;
+            nw.rd = rd;
+            nw.wr = wr;
+            nw.has_rd = nw.has_wr = true;
+            nw.stat_fd = nw.io_fd = -1;
+            pm_put(&s->next, pid, nw);
+        }
+        if (e->next_entry_offset == 0) break;
+        off += e->next_entry_offset;
+    }
+}
+#endif
+
 void pscanner_scan(pscanner_t *s, uint64_t now_ns, bool has_cpu_w, double cpu_w) {
     double dt = s->last_ns > 0 && now_ns > s->last_ns ? (double)(now_ns - s->last_ns) / 1e9 : 0;
     s->len = 0;
@@ -968,8 +1079,14 @@ void pscanner_scan(pscanner_t *s, uint64_t now_ns, bool has_cpu_w, double cpu_w)
     s->unreadable = 0;
 #if IS_LINUX
     scan_linux(s, dt, has_cpu_w, cpu_w);
-#else
+#elif IS_MACOS
+    (void)has_cpu_w;
+    (void)cpu_w;
     scan_mac(s, dt);
+#elif IS_WINDOWS
+    (void)has_cpu_w;
+    (void)cpu_w;
+    scan_windows(s, dt);
 #endif
     close_fds(s, &s->prev);
     pmap_t t = s->prev;
@@ -1032,7 +1149,7 @@ void pscanner_write(pscanner_t *s, buf_t *out, int key, size_t n, bool args) {
             long cn = read_at(s->proc_fd, pb, cb, sizeof cb, false);
             if (cn >= 0) alen = procs_cmdline(cb, (size_t)cn, ab, sizeof ab);
         }
-#else
+#elif IS_MACOS
         char nb[64];
         int kn = proc_name(p->pid, nb, sizeof nb);
         if (kn > 0) proc_set_name(p, nb, (size_t)kn);
@@ -1050,6 +1167,8 @@ void pscanner_write(pscanner_t *s, buf_t *out, int key, size_t n, bool args) {
             int mib[3] = {CTL_KERN, KERN_PROCARGS2, p->pid};
             if (sysctl(mib, 3, s->args_buf, &len, NULL, 0) == 0) alen = procs_args2(s->args_buf, len, ab, sizeof ab);
         }
+#else
+        (void)args;
 #endif
         procs_write_row(out, p, user, ab, alen);
     }

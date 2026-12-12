@@ -2,7 +2,6 @@
 package vitals
 
 import "core:slice"
-import "core:sys/posix"
 import "core:strings"
 
 CHUNK_MAGIC :: "VTLC"
@@ -248,7 +247,7 @@ batch_clear :: proc(b: ^Batch) {
 }
 
 batch_destroy :: proc(b: ^Batch) {
-	for f in b.pending do posix.unlink(cz(tprintf("%s/.tmp-%s", f.dir, f.name)))
+	for f in b.pending do unlink(tprintf("%s/.tmp-%s", f.dir, f.name))
 	batch_clear(b)
 	delete(b.pending)
 	delete(b.root)
@@ -268,10 +267,10 @@ batch_path :: proc(b: ^Batch, dir, name: string) -> string {
 
 batch_write :: proc(b: ^Batch, dir, name: string, data: []u8) -> Error {
 	if !batch_find(b, dir, name) do append(&b.pending, Batch_File{dir = strings.clone(dir), name = strings.clone(name)})
-	fd, err := open_flags(tprintf("%s/.tmp-%s", dir, name), {.WRONLY, .CREAT, .TRUNC}, {.IRUSR, .IWUSR})
+	fd, err := open_write_trunc(tprintf("%s/.tmp-%s", dir, name))
 	if err != .None do return err
 	werr := write_all(fd, data)
-	posix.close(fd)
+	fd_close(fd)
 	return werr
 }
 
@@ -279,17 +278,13 @@ batch_flush :: proc(b: ^Batch) -> Error {
 	if len(b.pending) == 0 do return .None
 	raw_dir := tier_dir(b.root, "raw")
 	for f in b.pending {
-		fd, err := open_flags(tprintf("%s/.tmp-%s", f.dir, f.name), {})
-		if err != .None do return err
-		serr: Error = fsync_full(fd) == .OK ? .None : errno_err()
-		posix.close(fd)
-		if serr != .None do return serr
+		if serr := fsync_path(tprintf("%s/.tmp-%s", f.dir, f.name)); serr != .None do return serr
 	}
 	fsync_dir(b.root) // tier directories this import created
 	for raw in ([2]bool{false, true}) {
 		for f in b.pending {
 			if (f.dir == raw_dir) != raw do continue
-			if posix.rename(cz(tprintf("%s/.tmp-%s", f.dir, f.name)), cz(tprintf("%s/%s", f.dir, f.name))) != 0 do return errno_err()
+			if rerr := rename_file(tprintf("%s/.tmp-%s", f.dir, f.name), tprintf("%s/%s", f.dir, f.name)); rerr != .None do return rerr
 		}
 		for f, i in b.pending {
 			if (f.dir == raw_dir) != raw do continue
@@ -539,9 +534,7 @@ bucketize :: proc(cols: ^[4][]i64, cstart: i64, interval: u32, vals: []i64, raw_
 
 // Move an unreadable chunk aside (name.bad) instead of overwriting it.
 preserve_corrupt :: proc(dir: string, start: i64) {
-	from := cz(tprintf("%s/%d.vch", dir, start))
-	to := cz(tprintf("%s/%d.vch.bad", dir, start))
-	posix_rename(from, to)
+	rename_file(tprintf("%s/%d.vch", dir, start), tprintf("%s/%d.vch.bad", dir, start))
 }
 
 // ---------------------------------------------------------------- retention

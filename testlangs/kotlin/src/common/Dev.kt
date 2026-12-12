@@ -41,7 +41,7 @@ object Dev {
             return 1
         }
         val f = w.finish()
-        val slash = outPath.lastIndexOf('/')
+        val slash = lastSep(outPath)
         val dir = if (slash >= 0) outPath.substring(0, slash) else "."
         val name = if (slash >= 0) outPath.substring(slash + 1) else outPath
         val bytes = f.a.copyOf(f.len)
@@ -213,7 +213,7 @@ object Dev {
     /** WAL replay with CRC-valid mutated records (wild deltas, bad ids, huge counts). */
     fun fuzzWal(iters: Long, seed: Long): Int {
         rng = seed
-        val root = "${Os.getenv("TMPDIR") ?: "/tmp"}/$IMPL_NAME-fuzzwal-${Os.getpid()}"
+        val root = "${tempDir()}/$IMPL_NAME-fuzzwal-${Os.getpid()}"
         var recovered = 0L
         var it = 0L
         while (ult(it, iters)) {

@@ -68,6 +68,7 @@ interface Child {
 expect object Os {
     val isLinux: Boolean
     val isMacos: Boolean
+    val isWindows: Boolean
 
     // --- time
     /** CLOCK_REALTIME in ns. */
@@ -151,12 +152,22 @@ const val SIGKILL = 9
 
 fun nowS(): Long = Os.now()
 
+fun lastSep(p: String): Int = maxOf(p.lastIndexOf('/'), p.lastIndexOf('\\'))
+
+fun tempDir(): String {
+    val t = Os.getenv("TMPDIR") ?: Os.getenv("TEMP") ?: Os.getenv("TMP") ?: if (Os.isWindows) "." else "/tmp"
+    return t.trimEndSet("/\\").ifEmpty { if (Os.isWindows) "." else "/tmp" }
+}
+
 fun mkdirp(path: String) {
     if (path.length >= 1024) verr("NameTooLong")
-    var i = 1
+    var i = if (path.length >= 2 && path[1] == ':') 3 else 1
     while (i <= path.length) {
-        if (i == path.length || path[i] == '/') {
-            try { Os.mkdir(path.substring(0, i)) } catch (e: VErr) { if (e.name != "Exists") throw e }
+        if (i == path.length || path[i] == '/' || path[i] == '\\') {
+            val sub = path.substring(0, i)
+            if (sub.isNotEmpty() && !(sub.length == 2 && sub[1] == ':')) {
+                try { Os.mkdir(sub) } catch (e: VErr) { if (e.name != "Exists") throw e }
+            }
         }
         i++
     }
@@ -201,7 +212,7 @@ fun writeAtomic(dir: String, name: String, data: ByteArray) {
 }
 
 fun fsyncPath(path: String) {
-    val f = Os.open(path, O.RDONLY)
+    val f = Os.open(path, if (Os.isWindows) O.RDWR else O.RDONLY)
     try { if (!f.fsync()) verr("Sys") } finally { f.close() }
 }
 

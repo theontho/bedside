@@ -389,10 +389,14 @@ pub const Users = struct {
             return std.mem.sliceTo(buf, 0);
         }
         var v: [24]u8 = @splat(0);
-        if (getpwuid(uid)) |pw| {
-            const s = std.mem.sliceTo(pw.name, 0);
-            const k = sys.utf8Prefix(s, v.len - 1);
-            @memcpy(v[0..k.len], k);
+        if (comptime !sys.is_windows) {
+            if (getpwuid(uid)) |pw| {
+                const s = std.mem.sliceTo(pw.name, 0);
+                const k = sys.utf8Prefix(s, v.len - 1);
+                @memcpy(v[0..k.len], k);
+            } else {
+                _ = std.fmt.bufPrint(&v, "{d}", .{uid}) catch {};
+            }
         } else {
             _ = std.fmt.bufPrint(&v, "{d}", .{uid}) catch {};
         }
@@ -402,7 +406,7 @@ pub const Users = struct {
     }
 };
 const Passwd = extern struct { name: [*:0]const u8 };
-extern "c" fn getpwuid(uid: u32) ?*const Passwd;
+const getpwuid = if (!sys.is_windows) @extern(*const fn (u32) callconv(.c) ?*const Passwd, .{ .name = "getpwuid" }) else undefined;
 
 // ---------------------------------------------------------------- scan period
 
@@ -461,8 +465,8 @@ const Prev = struct {
     /// Linux: /proc/<pid>/stat and /proc/<pid>/io kept open (pread is ~2.5x
     /// cheaper than openat + read + close); owned by whichever map holds
     /// the entry
-    stat_fd: c.fd_t = -1,
-    io_fd: c.fd_t = -1,
+    stat_fd: sys.Fd = sys.invalid_fd,
+    io_fd: sys.Fd = sys.invalid_fd,
 };
 
 const no_dticks = std.math.maxInt(u64);
@@ -484,11 +488,13 @@ pub const Scanner = struct {
     energy_est: bool = sys.is_linux,
     // Linux
     root: [:0]const u8 = "/proc",
-    proc_fd: c.fd_t = -1,
+    proc_fd: sys.Fd = sys.invalid_fd,
     page: u64 = 4096,
     /// stat files kept open, and how many may be (below RLIMIT_NOFILE)
     open_fds: usize = 0,
     fd_budget: usize = 0,
+    // Windows
+    win_buf: std.ArrayList(u64) = .empty,
     // macOS
     pids: std.ArrayList(c_int) = .empty,
     tb_num: u64 = 1,
@@ -546,17 +552,18 @@ pub const Scanner = struct {
         }
     }
 
-    fn dropFd(s: *Scanner, fd: *c.fd_t) void {
-        if (fd.* < 0) return;
+    fn dropFd(s: *Scanner, fd: *sys.Fd) void {
+        if (!sys.isValidFd(fd.*)) return;
         sys.close(fd.*);
-        fd.* = -1;
+        fd.* = sys.invalid_fd;
         s.open_fds -|= 1;
     }
 
     pub fn deinit(s: *Scanner) void {
         s.closeFds(&s.prev);
         s.closeFds(&s.next);
-        if (s.proc_fd >= 0) sys.close(s.proc_fd);
+        if (sys.isValidFd(s.proc_fd)) sys.close(s.proc_fd);
+        s.win_buf.deinit(s.gpa);
         s.list.deinit(s.gpa);
         s.dticks.deinit(s.gpa);
         s.prev.deinit(s.gpa);
@@ -619,7 +626,7 @@ pub const Scanner = struct {
         s.list.clearRetainingCapacity();
         s.next.clearRetainingCapacity();
         s.unreadable = 0;
-        if (sys.is_linux) s.scanLinux(dt, cpu_w) else if (sys.is_macos) s.scanMac(dt);
+        if (sys.is_linux) s.scanLinux(dt, cpu_w) else if (sys.is_macos) s.scanMac(dt) else if (sys.is_windows) s.scanWindows(dt);
         s.closeFds(&s.prev); // processes that are gone
         std.mem.swap(std.AutoHashMapUnmanaged(i32, Prev), &s.prev, &s.next);
         s.window_s = dt;
@@ -634,7 +641,39 @@ pub const Scanner = struct {
         }
     }
 
+    fn scanWindows(s: *Scanner, dt: f64) void {
+        if (comptime !sys.is_windows) return;
+        const Ctx = struct { s: *Scanner, dt: f64 };
+        var ctx = Ctx{ .s = s, .dt = dt };
+        _ = sys.win.scanProcs(s.gpa, &s.win_buf, &ctx, struct {
+            fn cb(c_: *Ctx, wp: sys.win.WinProc) void {
+                const pid: i32 = @intCast(@min(wp.pid, std.math.maxInt(i32)));
+                var p = Proc{
+                    .pid = pid,
+                    .mem = wp.mem,
+                };
+                p.setName(wp.name);
+                if (c_.s.prev.get(pid)) |old| {
+                    if (old.start == wp.start and c_.dt > 0) {
+                        if (wp.cpu_ns >= old.cpu) {
+                            p.cpu = @floatCast(100.0 * @as(f64, @floatFromInt(wp.cpu_ns - old.cpu)) / (c_.dt * 1e9));
+                        }
+                        if (old.rd) |ord| if (wp.rd >= ord) {
+                            p.rd = @as(f64, @floatFromInt(wp.rd - ord)) / c_.dt;
+                        };
+                        if (old.wr) |owr| if (wp.wr >= owr) {
+                            p.wr = @as(f64, @floatFromInt(wp.wr - owr)) / c_.dt;
+                        };
+                    }
+                }
+                c_.s.next.put(c_.s.gpa, pid, .{ .start = wp.start, .cpu = wp.cpu_ns, .rd = wp.rd, .wr = wp.wr }) catch {};
+                c_.s.list.append(c_.s.gpa, p) catch {};
+            }
+        }.cb);
+    }
+
     fn scanLinux(s: *Scanner, dt: f64, cpu_w: ?f64) void {
+        if (comptime !sys.is_linux) return;
         if (s.proc_fd < 0) return;
         var it = sys.DirIter.open(s.root) orelse return;
         defer it.close();
@@ -899,7 +938,8 @@ pub const Scanner = struct {
 /// Read a file under /proc. `.once` for files generated whole on each read
 /// (see sys.preadOnce); cmdline is read from the process's memory and
 /// keeps `.all`.
-fn readAt(dirfd: c.fd_t, path: [:0]const u8, buf: []u8, how: enum { once, all }) ?[]const u8 {
+fn readAt(dirfd: sys.Fd, path: [:0]const u8, buf: []u8, how: enum { once, all }) ?[]const u8 {
+    if (comptime sys.is_windows) return null;
     if (dirfd < 0 or path.len == 0) return null;
     const fd = c.openat(dirfd, path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(c.mode_t, 0));
     if (fd < 0) return null;
@@ -912,6 +952,7 @@ fn readAt(dirfd: c.fd_t, path: [:0]const u8, buf: []u8, how: enum { once, all })
 
 /// Run a program (no shell) and collect its stdout, waiting at most `ms`.
 fn runCapture(gpa: Allocator, argv: []const [*:0]const u8, out: *std.ArrayList(u8), ms: u64) !void {
+    if (comptime sys.is_windows) return error.Sys;
     var p: [2]c.fd_t = undefined;
     if (c.pipe(&p) != 0) return error.Pipe;
     const pid = c.fork();
@@ -1066,7 +1107,7 @@ test "a live scan of this machine" {
     s.scan(sys.monoNs(), 10);
     try testing.expect(s.list.items.len > 0);
     // our own process is readable and has memory
-    const me: i32 = @intCast(c.getpid());
+    const me: i32 = sys.pid();
     var found = false;
     for (s.list.items) |p| if (p.pid == me) {
         found = true;

@@ -17,6 +17,7 @@ object Ffm {
     val libc: SymbolLookup = linker.defaultLookup()
     val isMac: Boolean = System.getProperty("os.name").lowercase().contains("mac")
     val isLinux: Boolean = System.getProperty("os.name").lowercase().contains("linux")
+    val isWindows: Boolean = System.getProperty("os.name").lowercase().contains("win")
 
     val I: ValueLayout.OfInt = ValueLayout.JAVA_INT
     val J: ValueLayout.OfLong = ValueLayout.JAVA_LONG
@@ -24,8 +25,48 @@ object Ffm {
     val S: ValueLayout.OfShort = ValueLayout.JAVA_SHORT
     val B: ValueLayout.OfByte = ValueLayout.JAVA_BYTE
     val D: ValueLayout.OfDouble = ValueLayout.JAVA_DOUBLE
+    val IU: ValueLayout.OfInt = ValueLayout.JAVA_INT_UNALIGNED
+    val JU: ValueLayout.OfLong = ValueLayout.JAVA_LONG_UNALIGNED
+    val SU: ValueLayout.OfShort = ValueLayout.JAVA_SHORT_UNALIGNED
 
     private val cache = HashMap<String, MethodHandle?>()
+    private val libs = HashMap<String, SymbolLookup?>()
+
+    /** Load a native library (e.g. "kernel32.dll") into the global arena, cached. */
+    fun lib(name: String): SymbolLookup? = synchronized(libs) {
+        libs.getOrPut(name) {
+            try { SymbolLookup.libraryLookup(name, Arena.global()) } catch (_: Throwable) { null }
+        }
+    }
+
+    /** A downcall handle in a named native library, or null. */
+    fun fnLib(libName: String, name: String, fd: FunctionDescriptor, vararg opts: Linker.Option): MethodHandle? = synchronized(cache) {
+        val key = "$libName:$name:$fd:${opts.size}"
+        cache.getOrPut(key) {
+            lib(libName)?.find(name)?.map { linker.downcallHandle(it, fd, *opts) }?.orElse(null)
+        }
+    }
+
+    /** NUL-terminated UTF-16LE wide string for Win32 *W APIs. */
+    fun wstr(a: Arena, s: String): MemorySegment {
+        val m = a.allocate((s.length.toLong() + 1) * 2, 2)
+        for (i in s.indices) m.set(SU, i.toLong() * 2, s[i].code.toShort())
+        m.set(SU, s.length.toLong() * 2, 0)
+        return m
+    }
+
+    /** Read a NUL-terminated UTF-16LE wide string (up to maxChars) into a Java String. */
+    fun fromWstr(m: MemorySegment, off: Long = 0L, maxChars: Int = 4096): String {
+        val sb = StringBuilder()
+        var i = 0
+        while (i < maxChars && off + i.toLong() * 2 + 2 <= m.byteSize()) {
+            val c = m.get(SU, off + i.toLong() * 2).toInt() and 0xffff
+            if (c == 0) break
+            sb.append(c.toChar())
+            i++
+        }
+        return sb.toString()
+    }
 
     /** A downcall handle for `name` in the default lookup (libc and what is loaded), or null. */
     fun fn(name: String, fd: FunctionDescriptor, vararg opts: Linker.Option): MethodHandle? = synchronized(cache) {

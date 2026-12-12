@@ -177,8 +177,10 @@ public final class Db {
         } catch (IOException e) {
             throw new VErr("Sys");
         }
-        Native.chmod(p, 0600);
-        walFd = Native.open(p, Native.O_WRONLY, 0);
+        if (!Sys.IS_WINDOWS) {
+            Native.chmod(p, 0600);
+            walFd = Native.open(p, Native.O_WRONLY, 0);
+        }
         walBuf.clear();
         walBytes = 0;
         walHeader();

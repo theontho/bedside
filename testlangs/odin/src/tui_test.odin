@@ -5,7 +5,6 @@ package vitals
 import "base:runtime"
 import "core:strings"
 import "core:sync"
-import "core:sys/posix"
 import "core:testing"
 
 // The test runner runs tests on several threads; these tests read and set
@@ -22,7 +21,7 @@ fake_app :: proc(mac: bool) -> ^App {
 	app.cfg = cfg
 	app.loaded = -1
 	app.interval_s = 1
-	app.wake = {-1, -1}
+	app.wake = {INVALID_FD, INVALID_FD}
 	app.dir = dir_new()
 	app.tracks = tracks_new()
 	jobs_init(&app.jobs)
@@ -176,13 +175,12 @@ test_reconnect_status_until_data :: proc(t: ^testing.T) {
 	dir := clone_str(test_dir("stall"))
 	defer rm_tree(dir)
 	path := tprintf("%s/sock", dir)
-	lfd := posix.socket(.UNIX, .STREAM)
-	defer posix.close(lfd)
-	sa: posix.sockaddr_un
-	sa.sun_family = .UNIX
-	copy(sa.sun_path[:], path)
-	testing.expect(t, posix.bind(lfd, (^posix.sockaddr)(&sa), size_of(sa)) == .OK)
-	testing.expect(t, posix.listen(lfd, 4) == .OK)
+	ls, lfd, lerr := local_server_listen(path)
+	testing.expect_value(t, lerr, Listen_Error.None)
+	defer {
+		sock_close(lfd)
+		local_server_destroy(ls)
+	}
 	app.hosts[0].addr = strings.clone(path)
 	app.loaded = 0
 	app.have_data = true
@@ -474,35 +472,35 @@ test_narrow_host_page_scrolls :: proc(t: ^testing.T) {
 
 @(test)
 test_terminal_mouse_modes :: proc(t: ^testing.T) {
-	fds: [2]posix.FD
-	testing.expect(t, posix.pipe(&fds) == .OK)
-	defer posix.close(fds[0])
-	defer posix.close(fds[1])
+	rfd, wfd, ok := fd_pipe()
+	testing.expect(t, ok)
+	defer fd_close(rfd)
+	defer fd_close(wfd)
 	buf: [256]u8
-	rd :: proc(fd: posix.FD, buf: []u8) -> string {
-		n := posix.read(fd, raw_data(buf), len(buf))
+	rd :: proc(fd: FD, buf: []u8) -> string {
+		n := fd_read(fd, buf)
 		return string(buf[:max(n, 0)])
 	}
-	tm := Term{fd_in = -1, fd_out = fds[1], mouse = true}
+	tm := Term{fd_in = INVALID_FD, fd_out = wfd, mouse = true}
 	term_enter_tty(&tm, true)
-	testing.expect_value(t, rd(fds[0], buf[:]), SCREEN_ON + MOUSE_ON)
+	testing.expect_value(t, rd(rfd, buf[:]), SCREEN_ON + MOUSE_ON)
 	term_leave(&tm)
-	testing.expect_value(t, rd(fds[0], buf[:]), MOUSE_OFF + SCREEN_OFF)
+	testing.expect_value(t, rd(rfd, buf[:]), MOUSE_OFF + SCREEN_OFF)
 	// a second leave (signal path, then the normal exit) writes nothing
 	term_leave(&tm)
 	term_enter_tty(&tm, true) // SIGCONT: the same sequences again
-	testing.expect_value(t, rd(fds[0], buf[:]), SCREEN_ON + MOUSE_ON)
+	testing.expect_value(t, rd(rfd, buf[:]), SCREEN_ON + MOUSE_ON)
 	term_leave(&tm)
-	testing.expect_value(t, rd(fds[0], buf[:]), MOUSE_OFF + SCREEN_OFF)
+	testing.expect_value(t, rd(rfd, buf[:]), MOUSE_OFF + SCREEN_OFF)
 	// not a terminal, or --no-mouse: never enabled, so not disabled either
 	term_enter_tty(&tm, false)
 	term_leave(&tm)
-	testing.expect_value(t, rd(fds[0], buf[:]), SCREEN_ON + SCREEN_OFF)
+	testing.expect_value(t, rd(rfd, buf[:]), SCREEN_ON + SCREEN_OFF)
 	tm.mouse = false
 	term_enter_tty(&tm, true)
 	testing.expect(t, !tm.mouse_active)
 	term_leave(&tm)
-	testing.expect_value(t, rd(fds[0], buf[:]), SCREEN_ON + SCREEN_OFF)
+	testing.expect_value(t, rd(rfd, buf[:]), SCREEN_ON + SCREEN_OFF)
 }
 
 @(test)
@@ -633,11 +631,11 @@ test_args_tail :: proc(t: ^testing.T) {
 
 @(test)
 test_panel_requests_only_to_new_daemons :: proc(t: ^testing.T) {
-	fds: [2]posix.FD
-	testing.expect(t, posix.socketpair(.UNIX, .STREAM, {}, &fds) == .OK)
-	cn := Conn{fd = fds[0]}
+	s0, s1, ok := sock_pair()
+	testing.expect(t, ok)
+	cn := Conn{fd = s0}
 	defer conn_destroy(&cn)
-	peer := Conn{fd = fds[1]}
+	peer := Conn{fd = s1}
 	defer conn_destroy(&peer)
 	st: Panel_State
 	pv_init(&st)
@@ -647,8 +645,8 @@ test_panel_requests_only_to_new_daemons :: proc(t: ^testing.T) {
 	info: Tui_Info
 	tinfo_set(&info, "host=x\nproto=1\n")
 	pv_maybe_request(&st, &cn, &info, 1)
-	pfd := [1]posix.pollfd{{fd = fds[1], events = {.IN}}}
-	testing.expect_value(t, posix.poll(&pfd[0], 1, 50), 0)
+	pfd := [1]Poll_Fd{pollfd_make(s1, true, false)}
+	testing.expect_value(t, sock_poll(pfd[:], 50), 0)
 	tinfo_set(&info, "host=x\nprocs=cpu,mem,disk,energy\nsensors=1\n")
 	pv_on_key(&st, 'm', &info)
 	pv_maybe_request(&st, &cn, &info, 1)
@@ -667,7 +665,7 @@ test_panel_requests_only_to_new_daemons :: proc(t: ^testing.T) {
 	testing.expect(t, ok2 && f2.ty == 'n')
 	// within the interval nothing is asked again
 	pv_maybe_request(&st, &cn, &info, 2)
-	testing.expect_value(t, posix.poll(&pfd[0], 1, 50), 0)
+	testing.expect_value(t, sock_poll(pfd[:], 50), 0)
 }
 
 @(test)
@@ -733,38 +731,24 @@ test_fleet_tries_every_address :: proc(t: ^testing.T) {
 	context.allocator = runtime.heap_allocator()
 	sync.mutex_lock(&tui_globals)
 	defer sync.mutex_unlock(&tui_globals)
-	lfd := posix.socket(.INET, .STREAM)
-	defer posix.close(lfd)
-	sa: posix.sockaddr_in
-	sa.sin_family = .INET
-	sa.sin_addr.s_addr = u32be(0x7f000001)
-	testing.expect(t, posix.bind(lfd, (^posix.sockaddr)(&sa), size_of(sa)) == .OK)
-	testing.expect(t, posix.listen(lfd, 4) == .OK)
-	sl := posix.socklen_t(size_of(sa))
-	posix.getsockname(lfd, (^posix.sockaddr)(&sa), &sl)
-	sa6: posix.sockaddr_in6
-	sa6.sin6_family = .INET6
-	sa6.sin6_port = sa.sin_port
-	sa6.sin6_addr.s6_addr[15] = 1
+	lfd, port, ok := tcp_listen_ephemeral()
+	testing.expect(t, ok)
+	defer sock_close(lfd)
 	hosts := [1]Host{{name = "x", addr = "localhost:1"}}
 	f := fleet_new(hosts[:])
 	f.open_ = true
 	h := &f.hosts[0]
 	h.n_addrs = 2
-	copy(([^]u8)(&h.addrs[0])[:size_of(sa6)], ([^]u8)(&sa6)[:size_of(sa6)])
-	h.lens[0] = size_of(sa6)
-	h.fams[0] = .INET6
-	copy(([^]u8)(&h.addrs[1])[:size_of(sa)], ([^]u8)(&sa)[:size_of(sa)])
-	h.lens[1] = size_of(sa)
-	h.fams[1] = .INET
+	h.addrs[0] = sockaddr_loopback_v6(port)
+	h.addrs[1] = sockaddr_loopback_v4(port)
 	h.state = .Connecting
 	connect_next(h)
 	until := mono_ns() + 3_000_000_000
 	for h.conn == nil && h.state != .Down && mono_ns() < until {
-		pfds: [FLEET_MAX_HOSTS]posix.pollfd
+		pfds: [FLEET_MAX_HOSTS]Poll_Fd
 		n := fleet_fds(f, pfds[:])
 		if n == 0 do break
-		posix.poll(&pfds[0], posix.nfds_t(n), 100)
+		sock_poll(pfds[:n], 100)
 		fleet_handle(f, pfds[:n])
 	}
 	testing.expect(t, h.conn != nil)
@@ -788,9 +772,13 @@ test_fleet_lookups_off_thread :: proc(t: ^testing.T) {
 	fleet_open(f)
 	until := mono_ns() + 5_000_000_000
 	for (f.hosts[0].state != .Down || f.hosts[1].state != .Down) && mono_ns() < until {
-		pfds: [FLEET_MAX_HOSTS]posix.pollfd
+		pfds: [FLEET_MAX_HOSTS]Poll_Fd
 		n := fleet_fds(f, pfds[:])
-		posix.poll(n > 0 ? &pfds[0] : nil, posix.nfds_t(n), 20)
+		if n > 0 {
+			sock_poll(pfds[:n], 20)
+		} else {
+			sleep_ms(20)
+		}
 		fleet_handle(f, pfds[:n])
 		fleet_tick(f)
 	}

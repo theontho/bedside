@@ -239,7 +239,11 @@ class Batch:
     def write(self, d: str, name: str, data: bytes | bytearray | memoryview) -> None:
         if (d, name) not in self.pending:
             self.pending.append((d, name))
-        fd = os.open(self._tmp(d, name), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)
+        fd = os.open(
+            self._tmp(d, name),
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | util.O_CLOEXEC | util.O_BINARY,
+            0o600,
+        )
         try:
             mv = memoryview(data)
             off = 0
@@ -252,8 +256,9 @@ class Batch:
         if not self.pending:
             return
         raw_dir = tier_dir(self.root, "raw")
+        sync_flags = (os.O_RDWR if util.IS_WINDOWS else os.O_RDONLY) | util.O_CLOEXEC | util.O_BINARY
         for d, n in self.pending:
-            fd = os.open(self._tmp(d, n), os.O_RDONLY | os.O_CLOEXEC)
+            fd = os.open(self._tmp(d, n), sync_flags)
             try:
                 util.fsync(fd)
             finally:
@@ -262,7 +267,7 @@ class Batch:
         for raw in (False, True):
             for d, n in self.pending:
                 if (d == raw_dir) == raw:
-                    os.rename(self._tmp(d, n), f"{d}/{n}")
+                    os.replace(self._tmp(d, n), f"{d}/{n}")
             for i, (d, _) in enumerate(self.pending):
                 if (d == raw_dir) == raw and all(q != d for q, _ in self.pending[:i]):
                     util.fsync_dir(d)
@@ -286,7 +291,7 @@ def _write_chunk(batch: Batch | None, d: str, name: str, data: bytes | bytearray
 
 def preserve_corrupt(d: str, start: int) -> None:
     try:
-        os.rename(chunk_path(d, start), f"{d}/{start}.vch.bad")
+        os.replace(chunk_path(d, start), f"{d}/{start}.vch.bad")
     except OSError:
         pass
 

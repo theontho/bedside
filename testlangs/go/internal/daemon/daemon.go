@@ -14,14 +14,11 @@ import (
 	"math"
 	"net"
 	"os"
-	"os/signal"
 	"runtime"
 	"runtime/debug"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"vitals/internal/codec"
@@ -266,7 +263,7 @@ func New(cfg *config.Config) (*Daemon, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := sys.LockFile(lf); err != nil {
 		lf.Close()
 		return nil, ErrAlreadyRunning
 	}
@@ -345,18 +342,12 @@ func (d *Daemon) listenUnix(path string) error {
 		c.Close()
 		return ErrAlreadyRunning
 	}
-	os.Remove(path)
-	if i := strings.LastIndexByte(path, '/'); i > 0 {
-		sys.Mkdirp(path[:i])
-	}
-	l, err := net.Listen("unix", path)
+	l, sockPath, err := proto.ListenLocal(path)
 	if err != nil {
 		return err
 	}
-	l.(*net.UnixListener).SetUnlinkOnClose(false)
-	os.Chmod(path, 0o600)
 	d.listeners = append(d.listeners, l)
-	d.sockPath = path
+	d.sockPath = sockPath
 	go d.acceptLoop(l, false)
 	return nil
 }
@@ -842,9 +833,7 @@ func (d *Daemon) retryListeners() {
 
 // Run samples and serves until SIGTERM/SIGINT.
 func (d *Daemon) Run() error {
-	sigs := make(chan os.Signal, 2)
-	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT)
-	signal.Ignore(syscall.SIGPIPE)
+	sigs := notifyStopSignals()
 	go func() {
 		<-sigs
 		close(d.stop)

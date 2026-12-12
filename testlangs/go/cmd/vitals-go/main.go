@@ -4,11 +4,8 @@ package main
 import (
 	"errors"
 	"os"
-	"os/signal"
 	"strconv"
 	"strings"
-	"syscall"
-	"unsafe"
 
 	"vitals/internal/config"
 	"vitals/internal/daemon"
@@ -125,19 +122,8 @@ func errName(err error) string {
 	return err.Error()
 }
 
-func isatty(fd int) bool {
-	var t [256]byte        // large enough for struct termios on darwin and linux
-	req := uintptr(0x5401) // TCGETS
-	if sys.IsMacOS {
-		req = 0x40487413 // TIOCGETA
-	}
-	_, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), req, uintptr(unsafe.Pointer(&t[0])))
-	return e == 0
-}
-
 func main() {
-	// a closed pipe or socket is a failed write, not a killed process
-	signal.Ignore(syscall.SIGPIPE)
+	initPlatform()
 	argv := os.Args
 	a := &args{list: argv[1:]}
 	if a.flag("-h") || a.flag("--help") {
@@ -193,7 +179,7 @@ func main() {
 	case "tui":
 		_, dump := a.opt("--dump")
 		_, dumpAnsi := a.opt("--dump-ansi")
-		if !dump && !dumpAnsi && (!isatty(0) || !isatty(1)) {
+		if !dump && !dumpAnsi && (!isatty(os.Stdin) || !isatty(os.Stdout)) {
 			sys.Eprintf("vitals: the TUI needs a terminal (use --dump WxH for text output)\n")
 			os.Exit(2)
 		}

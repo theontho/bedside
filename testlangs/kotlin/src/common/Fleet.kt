@@ -166,7 +166,7 @@ object Fleet {
             val addr = h.addr
             var path = addr
             if (addr.startsWith("unix:")) path = addr.substring(5)
-            if (path.isNotEmpty() && (path[0] == '/' || path[0] == '.')) {
+            if (Proto.isUnixPath(path)) {
                 val s = try { Proto.connect(addr) } catch (e: VErr) { return failed(h) }
                 return established(h, s)
             }

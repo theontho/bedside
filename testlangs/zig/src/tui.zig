@@ -614,7 +614,8 @@ pub const App = struct {
     mem_split: bool = false,
     jobs: jobsview.View,
     interval_s: u32 = 1,
-    wake: [2]c.fd_t = .{ -1, -1 },
+    wake: [2]sys.Sock = .{ sys.invalid_sock, sys.invalid_sock },
+    key_sock: sys.Sock = sys.invalid_sock,
     frames: u64 = 0,
     bytes_out: u64 = 0,
     layout: Layout = .{},
@@ -1345,7 +1346,7 @@ pub const App = struct {
         const sz = app.t.size();
         if (sz[0] != app.scr.w or sz[1] != app.scr.h) app.scr.resize(sz[0], sz[1]) catch return;
         app.draw();
-        app.bytes_out += app.scr.flush(app.t.fd_out);
+        app.bytes_out += app.scr.flush(app.t.outFd());
     }
 
     /// What panels show while the loaded host has no data yet, or null.
@@ -1367,10 +1368,32 @@ pub const App = struct {
             active_term = null;
             app.t.leave();
         }
-        if (c.pipe(&app.wake) == 0) {
-            wake_fd = app.wake[1];
-            const fl = c.fcntl(app.wake[1], c.F.GETFL);
-            _ = c.fcntl(app.wake[1], c.F.SETFL, fl | @as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
+        if (comptime sys.is_windows) {
+            if (sys.sockPair()) |wp| {
+                app.wake = wp;
+                wake_sock = wp[1];
+                sys.sockSetNonblock(wp[1], true);
+            } else |_| {}
+            if (sys.sockPair()) |kp| {
+                app.key_sock = kp[0];
+                sys.win.spawnConsoleReader(kp[1], app.wake[1]);
+            } else |_| {}
+        } else {
+            if (c.pipe(&app.wake) == 0) {
+                wake_sock = app.wake[1];
+                const fl = c.fcntl(app.wake[1], c.F.GETFL);
+                _ = c.fcntl(app.wake[1], c.F.SETFL, fl | @as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
+            }
+        }
+        defer {
+            wake_sock = sys.invalid_sock;
+            if (comptime sys.is_windows) {
+                if (sys.isValidSock(app.key_sock)) sys.sockClose(app.key_sock);
+                if (sys.isValidSock(app.wake[0])) sys.sockClose(app.wake[0]);
+                if (sys.isValidSock(app.wake[1])) sys.sockClose(app.wake[1]);
+                app.key_sock = sys.invalid_sock;
+                app.wake = .{ sys.invalid_sock, sys.invalid_sock };
+            }
         }
         installSignals();
         app.connectHost();
@@ -1403,7 +1426,7 @@ pub const App = struct {
             }
             if (dirty) {
                 app.draw();
-                app.bytes_out += app.scr.flush(app.t.fd_out);
+                app.bytes_out += app.scr.flush(app.t.outFd());
                 app.frames += 1;
                 dirty = false;
             }
@@ -1413,18 +1436,19 @@ pub const App = struct {
             // once instead of after the next live sample, up to a second later
             if (app.show_jobs and app.conn != null) app.jobs.maybeRequest(&app.conn.?);
             if (!app.show_jobs and !app.show_fleet and app.conn != null) app.pv.maybeRequest(&app.conn.?, &app.info, app.interval_s);
-            // stdin, wake pipe, the main connection (fd -1 when there is
-            // none: poll skips it), then the fleet view's connections
-            var pfds: [3 + fleet.max_hosts]c.pollfd = undefined;
+            // stdin (or console reader socket on Windows), wake pipe/socket,
+            // the main connection (invalid when there is none: poll skips it),
+            // then the fleet view's connections
+            var pfds: [3 + fleet.max_hosts]sys.PollFd = undefined;
             var np: usize = 0;
-            pfds[np] = .{ .fd = 0, .events = c.POLL.IN, .revents = 0 };
+            pfds[np] = sys.sockPollFd(if (sys.is_windows) app.key_sock else 0, sys.POLL.IN);
             np += 1;
-            pfds[np] = .{ .fd = app.wake[0], .events = c.POLL.IN, .revents = 0 };
+            pfds[np] = sys.sockPollFd(app.wake[0], sys.POLL.IN);
             np += 1;
-            pfds[np] = .{ .fd = if (app.conn) |cn| cn.fd else -1, .events = c.POLL.IN, .revents = 0 };
+            pfds[np] = sys.sockPollFd(if (app.conn) |cn| cn.fd else sys.invalid_sock, sys.POLL.IN);
             np += 1;
             if (app.fleet) |f| np += f.fds(pfds[3..]);
-            var timeout: c_int = 1000;
+            var timeout: i32 = 1000;
             if (app.fleet) |f| timeout = @min(timeout, f.timeoutMs());
             if (app.local != null) {
                 const now = sys.monoNs();
@@ -1432,23 +1456,32 @@ pub const App = struct {
             }
             if (app.reconnect_at_ns != 0) {
                 const now = sys.monoNs();
-                const until: c_int = if (app.reconnect_at_ns > now) @intCast((app.reconnect_at_ns - now) / std.time.ns_per_ms + 1) else 0;
+                const until: i32 = if (app.reconnect_at_ns > now) @intCast((app.reconnect_at_ns - now) / std.time.ns_per_ms + 1) else 0;
                 timeout = @min(timeout, until);
             }
-            _ = c.poll(&pfds, @intCast(np), timeout);
+            _ = sys.poll(pfds[0..np], timeout);
             // the terminal went away (hangup, closed or invalid fd): leave
             // instead of spinning on a poll that returns at once
-            if (pfds[0].revents & (c.POLL.HUP | c.POLL.ERR | c.POLL.NVAL) != 0 and pfds[0].revents & c.POLL.IN == 0) break;
-            if (pfds[0].revents & c.POLL.IN != 0) {
+            if (pfds[0].revents & (sys.POLL.HUP | sys.POLL.ERR | sys.POLL.NVAL) != 0 and pfds[0].revents & sys.POLL.IN == 0) break;
+            if (pfds[0].revents & sys.POLL.IN != 0) {
                 var kb: [read_max]u8 = undefined;
-                const n = c.read(0, &kb, kb.len);
-                if (n < 0 and sys.errnoValue() == .INTR) continue; // ^Z and back, a resize
+                const n = if (comptime sys.is_windows)
+                    sys.sockReadRaw(app.key_sock, &kb)
+                else
+                    c.read(0, &kb, kb.len);
+                if (comptime !sys.is_windows) {
+                    if (n < 0 and sys.errnoValue() == .INTR) continue; // ^Z and back, a resize
+                }
                 if (n <= 0) break;
                 if (app.onKeys(kb[0..@intCast(n)])) dirty = true;
             }
-            if (pfds[1].revents & c.POLL.IN != 0) {
+            if (pfds[1].revents & sys.POLL.IN != 0) {
                 var wb: [64]u8 = undefined;
-                _ = c.read(app.wake[0], &wb, wb.len);
+                if (comptime sys.is_windows) {
+                    _ = sys.sockReadRaw(app.wake[0], &wb);
+                } else {
+                    _ = c.read(app.wake[0], &wb, wb.len);
+                }
                 dirty = true;
             }
             if (app.fleet) |f| {
@@ -1459,7 +1492,7 @@ pub const App = struct {
                 app.connLost("closed");
                 dirty = true;
             }
-            if (app.conn != null and pfds[2].revents & (c.POLL.IN | c.POLL.HUP) != 0) {
+            if (app.conn != null and pfds[2].revents & (sys.POLL.IN | sys.POLL.HUP) != 0) {
                 var cn = &app.conn.?;
                 // timeout/interrupt: nothing new yet, the liveness check decides
                 if (cn.fill(0)) |alive| {
@@ -2780,55 +2813,65 @@ pub fn parseKey(b: []const u8) struct { key: Key, len: usize } {
 }
 
 var quit_flag: bool = false;
-var wake_fd: c.fd_t = -1;
+var wake_sock: sys.Sock = sys.invalid_sock;
 /// the terminal set up by run (restored by the signal and panic paths)
 var active_term: ?*term.Term = null;
 /// set on SIGCONT: repaint every cell
 var redraw_all: bool = false;
 
-fn onWinch(sig: c.SIG) callconv(.c) void {
-    if (sig != c.SIG.WINCH) quit_flag = true; // TERM, INT, HUP, QUIT
-    if (wake_fd >= 0) _ = c.write(wake_fd, "x", 1);
+fn onWinCtrl(_: u32) callconv(.winapi) i32 {
+    quit_flag = true;
+    if (comptime sys.is_windows) {
+        if (sys.isValidSock(wake_sock)) _ = sys.sockWriteRaw(wake_sock, "x");
+    }
+    return 1;
 }
 
-/// ^Z: give the terminal back (mouse reporting off, main screen, the
-/// saved mode), stop as the default action would, and take it again on fg.
-/// When the stop is discarded (an orphaned process group: vitals run as the
-/// terminal's own command) the terminal is taken back at once.
-fn onTstp(_: c.SIG) callconv(.c) void {
-    if (active_term) |t| t.leave();
-    var act = std.mem.zeroes(c.Sigaction);
-    act.handler = .{ .handler = c.SIG.DFL };
-    _ = c.sigaction(c.SIG.TSTP, &act, null);
-    var set = std.posix.sigemptyset();
-    std.posix.sigaddset(&set, c.SIG.TSTP);
-    _ = c.sigprocmask(c.SIG.UNBLOCK, &set, null);
-    _ = c.raise(c.SIG.TSTP); // stops here until fg
-    act.handler = .{ .handler = onTstp };
-    _ = c.sigaction(c.SIG.TSTP, &act, null);
-    retake();
-}
+const unix_sig = if (!sys.is_windows) struct {
+    fn onWinch(sig: c.SIG) callconv(.c) void {
+        if (sig != c.SIG.WINCH) quit_flag = true; // TERM, INT, HUP, QUIT
+        if (wake_sock >= 0) _ = c.write(wake_sock, "x", 1);
+    }
 
-/// fg (also a SIGCONT after an outside SIGSTOP): repaint, and take the
-/// terminal again if it was given back.
-fn onCont(_: c.SIG) callconv(.c) void {
-    retake();
-}
+    /// ^Z: give the terminal back (mouse reporting off, main screen, the
+    /// saved mode), stop as the default action would, and take it again on fg.
+    /// When the stop is discarded (an orphaned process group: vitals run as the
+    /// terminal's own command) the terminal is taken back at once.
+    fn onTstp(_: c.SIG) callconv(.c) void {
+        if (active_term) |t| t.leave();
+        var act = std.mem.zeroes(c.Sigaction);
+        act.handler = .{ .handler = c.SIG.DFL };
+        _ = c.sigaction(c.SIG.TSTP, &act, null);
+        var set = std.posix.sigemptyset();
+        std.posix.sigaddset(&set, c.SIG.TSTP);
+        _ = c.sigprocmask(c.SIG.UNBLOCK, &set, null);
+        _ = c.raise(c.SIG.TSTP); // stops here until fg
+        act.handler = .{ .handler = onTstp };
+        _ = c.sigaction(c.SIG.TSTP, &act, null);
+        retake();
+    }
 
-fn retake() void {
-    if (active_term) |t| if (!t.active) t.enterTty(c.isatty(t.fd_out) != 0);
-    redraw_all = true;
-    if (wake_fd >= 0) _ = c.write(wake_fd, "x", 1);
-}
+    /// fg (also a SIGCONT after an outside SIGSTOP): repaint, and take the
+    /// terminal again if it was given back.
+    fn onCont(_: c.SIG) callconv(.c) void {
+        retake();
+    }
 
-/// A crash: restore the terminal, then die of the same signal.
-fn onCrash(sig: c.SIG) callconv(.c) void {
-    emergencyRestore();
-    var dfl = std.mem.zeroes(c.Sigaction);
-    dfl.handler = .{ .handler = c.SIG.DFL };
-    _ = c.sigaction(sig, &dfl, null);
-    _ = c.raise(sig);
-}
+    fn retake() void {
+        if (active_term) |t| if (!t.active) t.enterTty(sys.isTty(t.outFd()));
+        redraw_all = true;
+        if (wake_sock >= 0) _ = c.write(wake_sock, "x", 1);
+    }
+
+    /// A crash: restore the terminal, then die of the same signal.
+    fn onCrash(sig: c.SIG) callconv(.c) void {
+        emergencyRestore();
+        var dfl = std.mem.zeroes(c.Sigaction);
+        dfl.handler = .{ .handler = c.SIG.DFL };
+        _ = c.sigaction(sig, &dfl, null);
+        _ = c.raise(sig);
+    }
+} else struct {};
 
 /// Leave the TUI's terminal modes (mouse reporting first) from a signal
 /// or panic path; nothing when the TUI is not running.
@@ -2837,15 +2880,19 @@ pub fn emergencyRestore() void {
 }
 
 fn installSignals() void {
-    var act = std.mem.zeroes(c.Sigaction);
-    act.handler = .{ .handler = onWinch };
-    for ([_]c.SIG{ c.SIG.WINCH, c.SIG.TERM, c.SIG.INT, c.SIG.HUP, c.SIG.QUIT }) |sg| _ = c.sigaction(sg, &act, null);
-    act.handler = .{ .handler = onTstp };
-    _ = c.sigaction(c.SIG.TSTP, &act, null);
-    act.handler = .{ .handler = onCont };
-    _ = c.sigaction(c.SIG.CONT, &act, null);
-    act.handler = .{ .handler = onCrash };
-    for ([_]c.SIG{ c.SIG.SEGV, c.SIG.BUS, c.SIG.ILL, c.SIG.FPE, c.SIG.ABRT }) |sg| _ = c.sigaction(sg, &act, null);
+    if (comptime sys.is_windows) {
+        _ = sys.win.SetConsoleCtrlHandler(onWinCtrl, 1);
+    } else {
+        var act = std.mem.zeroes(c.Sigaction);
+        act.handler = .{ .handler = unix_sig.onWinch };
+        for ([_]c.SIG{ c.SIG.WINCH, c.SIG.TERM, c.SIG.INT, c.SIG.HUP, c.SIG.QUIT }) |sg| _ = c.sigaction(sg, &act, null);
+        act.handler = .{ .handler = unix_sig.onTstp };
+        _ = c.sigaction(c.SIG.TSTP, &act, null);
+        act.handler = .{ .handler = unix_sig.onCont };
+        _ = c.sigaction(c.SIG.CONT, &act, null);
+        act.handler = .{ .handler = unix_sig.onCrash };
+        for ([_]c.SIG{ c.SIG.SEGV, c.SIG.BUS, c.SIG.ILL, c.SIG.FPE, c.SIG.ABRT }) |sg| _ = c.sigaction(sg, &act, null);
+    }
 }
 
 /// `WxH` for --dump: at most 900x1000 (a row, up to 4 bytes and a 64-byte
@@ -3021,11 +3068,13 @@ pub fn main(gpa: Allocator, cfg: *config.Config, host_arg: ?[]const u8) !void {
     const t0 = sys.monoNs();
     try app.run();
     if (sys.getenv("VITALS_STATS") != null) {
-        const ru = std.posix.getrusage(0);
-        const cpu_us = (ru.utime.sec + ru.stime.sec) * 1000000 + ru.utime.usec + ru.stime.usec;
-        const wall_s = @as(f64, @floatFromInt(sys.monoNs() - t0)) / 1e9;
-        const rss_kib = if (sys.is_macos) @divFloor(ru.maxrss, 1024) else ru.maxrss;
-        sys.eprint("tui: {d:.1}s wall, {d} ms CPU ({d:.3}% of a core), max RSS {d} KiB, {d} frames, {d} bytes out\n", .{ wall_s, @divFloor(cpu_us, 1000), @as(f64, @floatFromInt(cpu_us)) / 1e4 / wall_s, rss_kib, app.frames, app.bytes_out });
+        if (comptime !sys.is_windows) {
+            const ru = std.posix.getrusage(0);
+            const cpu_us = (ru.utime.sec + ru.stime.sec) * 1000000 + ru.utime.usec + ru.stime.usec;
+            const wall_s = @as(f64, @floatFromInt(sys.monoNs() - t0)) / 1e9;
+            const rss_kib = if (sys.is_macos) @divFloor(ru.maxrss, 1024) else ru.maxrss;
+            sys.eprint("tui: {d:.1}s wall, {d} ms CPU ({d:.3}% of a core), max RSS {d} KiB, {d} frames, {d} bytes out\n", .{ wall_s, @divFloor(cpu_us, 1000), @as(f64, @floatFromInt(cpu_us)) / 1e4 / wall_s, rss_kib, app.frames, app.bytes_out });
+        }
     }
 }
 
@@ -3162,17 +3211,38 @@ test "after a reconnect the status says so until data arrives" {
     };
     // a daemon that accepts and never answers
     var pb: [104]u8 = undefined;
-    const path = try std.fmt.bufPrint(&pb, "/tmp/vitals-test-stall-{d}.sock", .{c.getpid()});
     var zb: [128]u8 = undefined;
-    const pz = try sys.z(&zb, path);
-    sys.unlink(pz);
-    defer sys.unlink(pz);
-    const sa = try proto.unixAddr(path);
-    const lfd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
-    defer sys.close(lfd);
-    try t.expectEqual(@as(c_int, 0), c.bind(lfd, @ptrCast(&sa), @sizeOf(c.sockaddr.un)));
-    try t.expectEqual(@as(c_int, 0), c.listen(lfd, 4));
-    app.hosts.items[0].addr = path;
+    var lfd: sys.Sock = sys.invalid_sock;
+    var cleanup_unix: ?[:0]const u8 = null;
+    defer {
+        if (sys.isValidSock(lfd)) sys.sockClose(lfd);
+        if (cleanup_unix) |pz| sys.unlink(pz);
+    }
+    const addr_str: []const u8 = if (comptime sys.is_windows) blk: {
+        sys.win.wsaInit();
+        lfd = sys.win.socket(sys.win.AF_INET, sys.win.SOCK_STREAM, sys.win.IPPROTO_TCP);
+        try t.expect(sys.isValidSock(lfd));
+        var sa = std.mem.zeroes(sys.win.sockaddr_in);
+        sa.sin_family = @intCast(sys.win.AF_INET);
+        sa.sin_addr = .{ 127, 0, 0, 1 };
+        try t.expectEqual(@as(i32, 0), sys.win.bind(lfd, @ptrCast(&sa), @sizeOf(sys.win.sockaddr_in)));
+        try t.expectEqual(@as(i32, 0), sys.win.listen(lfd, 4));
+        var slen: i32 = @sizeOf(sys.win.sockaddr_in);
+        try t.expectEqual(@as(i32, 0), sys.win.getsockname(lfd, @ptrCast(&sa), &slen));
+        const port = std.mem.bigToNative(u16, sa.sin_port);
+        break :blk try std.fmt.bufPrint(&pb, "127.0.0.1:{d}", .{port});
+    } else blk: {
+        const path = try std.fmt.bufPrint(&pb, "/tmp/vitals-test-stall-{d}.sock", .{c.getpid()});
+        const pz = try sys.z(&zb, path);
+        sys.unlink(pz);
+        cleanup_unix = pz;
+        const sa = try proto.unixAddr(path);
+        lfd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+        try t.expectEqual(@as(c_int, 0), c.bind(lfd, @ptrCast(&sa), @sizeOf(c.sockaddr.un)));
+        try t.expectEqual(@as(c_int, 0), c.listen(lfd, 4));
+        break :blk path;
+    };
+    app.hosts.items[0].addr = addr_str;
     app.loaded = 0;
     app.have_data = true;
     app.connLost("went silent");
@@ -3477,7 +3547,7 @@ test "host view: a narrow window too short for every box scrolls the page" {
     app.draw();
     try t.expect(hitOf(app, .{ .key = 'm' }) == null);
     // --no-mouse never turns mouse reporting on
-    var tm = term.Term{ .fd_in = -1, .fd_out = -1, .mouse = false };
+    var tm = term.Term{ .fd_in = sys.invalid_fd, .fd_out = sys.invalid_fd, .mouse = false };
     tm.enterTty(true);
     try t.expect(!tm.mouse_active);
 }

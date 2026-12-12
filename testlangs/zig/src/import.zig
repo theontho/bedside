@@ -21,8 +21,6 @@ const config = @import("config.zig");
 const Allocator = std.mem.Allocator;
 const MISSING = codec.MISSING;
 
-extern "c" fn flock(fd: sys.c.fd_t, op: c_int) c_int;
-
 const Segment = struct {
     specs: [][]const u8,
     cols: [][]i64,
@@ -183,7 +181,7 @@ pub fn run(gpa: Allocator, cfg: *config.Config, src_dir: []const u8) !void {
     var lb: [1024]u8 = undefined;
     const lock_fd = try sys.openFlags(try sys.fmtz(&lb, "{s}/lock", .{cfg.data_dir}), .{ .ACCMODE = .RDWR, .CREAT = true }, 0o600);
     defer sys.close(lock_fd);
-    if (flock(lock_fd, std.posix.LOCK.EX | std.posix.LOCK.NB) != 0) {
+    if (!sys.tryLockExclusive(lock_fd)) {
         sys.eprint("vitals: the daemon is using {s}; stop it first (or import into another --data directory)\n", .{cfg.data_dir});
         return error.BadArgs;
     }

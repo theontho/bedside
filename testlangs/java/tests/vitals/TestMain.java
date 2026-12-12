@@ -33,7 +33,7 @@ public final class TestMain {
         if (extra != null) for (String c : extra.split(",")) if (!c.isBlank()) classes.add(c);
         for (String c : new String[] {"vitals.ConfigTest", "vitals.DbTest", "vitals.ProtoTest", "vitals.DaemonTest",
                 "vitals.ReportTest", "vitals.XzTest", "vitals.ImportTest", "vitals.MacosTest", "vitals.LinuxTest",
-                "vitals.ProcsTest", "vitals.SensorsTest", "vitals.JobsTest", "vitals.FsTest", "vitals.ParseTest",
+                "vitals.WindowsTest", "vitals.ProcsTest", "vitals.SensorsTest", "vitals.JobsTest", "vitals.FsTest", "vitals.ParseTest",
                 "vitals.TuiTest", "vitals.BtopTest", "vitals.FleetTest", "vitals.TermTest", "vitals.GraphTest",
                 "vitals.HostileTest", "vitals.PanelsTest", "vitals.JobsViewTest", "vitals.MainTest"}) {
             if (!classes.contains(c)) classes.add(c);

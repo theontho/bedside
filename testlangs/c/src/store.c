@@ -195,7 +195,7 @@ int batch_write(batch_t *b, const char *dir, const char *name, const void *p, si
         }
         b->v[b->n++] = (batch_file_t){xstrdup(dir), xstrdup(name)};
     }
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_BIN, 0600);
     if (fd < 0) return -errno;
     int rc = write_all(fd, p, n);
     close(fd);
@@ -212,7 +212,11 @@ int batch_flush(batch_t *b) {
             rc = -ENAMETOOLONG;
             break;
         }
-        int fd = open(t, O_RDONLY | O_CLOEXEC);
+#ifdef _WIN32
+        int fd = open(t, O_RDWR | O_CLOEXEC | O_BIN);
+#else
+        int fd = open(t, O_RDONLY | O_CLOEXEC | O_BIN);
+#endif
         if (fd < 0) {
             rc = -errno;
             break;
@@ -228,8 +232,8 @@ int batch_flush(batch_t *b) {
             if ((size_t)snprintf(t, sizeof t, "%s/.tmp-%s", b->v[i].dir, b->v[i].name) >= sizeof t ||
                 (size_t)snprintf(f, sizeof f, "%s/%s", b->v[i].dir, b->v[i].name) >= sizeof f)
                 rc = -ENAMETOOLONG;
-            else if (rename(t, f) != 0)
-                rc = -errno;
+            else
+                rc = rename_atomic(t, f);
         }
         for (size_t i = 0; i < b->n && rc == 0; i++) {
             if ((strcmp(b->v[i].dir, raw_dir) == 0) != raw) continue;
@@ -259,7 +263,7 @@ void preserve_corrupt(const char *dir, int64_t start) {
     char a[1024], b[1024];
     snprintf(a, sizeof a, "%s/%lld.vch", dir, (long long)start);
     snprintf(b, sizeof b, "%s/%lld.vch.bad", dir, (long long)start);
-    rename(a, b);
+    rename_atomic(a, b);
 }
 
 size_t apply_retention(const char *root, const tier_t *t, int64_t now) {

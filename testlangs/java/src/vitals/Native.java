@@ -15,6 +15,7 @@ public final class Native {
     public static final SymbolLookup LIBC = LINKER.defaultLookup();
     public static final boolean MAC = System.getProperty("os.name").toLowerCase().contains("mac");
     public static final boolean LINUX = System.getProperty("os.name").toLowerCase().contains("linux");
+    public static final boolean WIN = System.getProperty("os.name").toLowerCase().contains("win");
 
     public static final ValueLayout.OfInt C_INT = ValueLayout.JAVA_INT;
     public static final ValueLayout.OfLong C_LONG = ValueLayout.JAVA_LONG;
@@ -102,34 +103,41 @@ public final class Native {
     }
 
     public static int getuid() {
+        if (WIN) return 0;
         try { return (int) GETUID.invokeExact(); } catch (Throwable t) { throw new RuntimeException(t); }
     }
 
     public static int getpid() {
+        if (WIN) return Win32.getpid();
         try { return (int) GETPID.invokeExact(); } catch (Throwable t) { throw new RuntimeException(t); }
     }
 
     public static boolean isatty(int fd) {
+        if (WIN) return Win32.isatty(fd);
         try { return (int) ISATTY.invokeExact(fd) == 1; } catch (Throwable t) { return false; }
     }
 
     /** open(2) with O_CLOEXEC added; returns fd or -1. */
     public static int open(String path, int flags, int mode) {
+        if (WIN) return -1;
         try (Arena a = Arena.ofConfined()) {
             return (int) OPEN.invokeExact(cstr(a, path), flags | O_CLOEXEC, mode);
         } catch (Throwable t) { return -1; }
     }
 
     public static int close(int fd) {
+        if (WIN) return -1;
         try { return (int) CLOSE.invokeExact(fd); } catch (Throwable t) { return -1; }
     }
 
     public static int flock(int fd, int op) {
+        if (WIN) return -1;
         try { return (int) FLOCK.invokeExact(fd, op); } catch (Throwable t) { return -1; }
     }
 
     /** fsync, or F_FULLFSYNC first on macOS (see Sys.fsync in Zig). */
     public static int fsync(int fd) {
+        if (WIN) return -1;
         try {
             if (MAC && (int) FCNTL.invokeExact(fd, 51 /* F_FULLFSYNC */) == 0) return 0;
             return (int) FSYNC.invokeExact(fd);
@@ -137,6 +145,7 @@ public final class Native {
     }
 
     public static void chmod(String path, int mode) {
+        if (WIN) return;
         try (Arena a = Arena.ofConfined()) {
             if (MAC) { int r = (int) CHMOD.invokeExact(cstr(a, path), (short) mode); }
             else { int r = (int) CHMOD_I.invokeExact(cstr(a, path), mode); }
@@ -144,6 +153,7 @@ public final class Native {
     }
 
     public static String gethostname() {
+        if (WIN) return Win32.computerName();
         try (Arena a = Arena.ofConfined()) {
             MemorySegment b = a.allocate(256);
             if ((int) GETHOSTNAME.invokeExact(b, 256L) != 0) return null;
@@ -154,13 +164,13 @@ public final class Native {
     private static final MethodHandle CLOCK_GETTIME = fn("clock_gettime", FunctionDescriptor.of(C_INT, C_INT, C_PTR));
 
     /** CPU time of the calling thread in ns (CLOCK_THREAD_CPUTIME_ID). */
-    public static long threadCpuNs() { return clockNs(MAC ? 16 : 3); }
+    public static long threadCpuNs() { return WIN ? Win32.threadCpuNs() : clockNs(MAC ? 16 : 3); }
 
     /** CPU time of the whole process in ns (CLOCK_PROCESS_CPUTIME_ID). */
-    public static long processCpuNs() { return clockNs(MAC ? 12 : 2); }
+    public static long processCpuNs() { return WIN ? Win32.processCpuNs() : clockNs(MAC ? 12 : 2); }
 
     /** CLOCK_MONOTONIC in ns, as Zig's sys.monoNs (counts from boot, not from JVM start). */
-    public static long monotonicNs() { return clockNs(MAC ? 6 : 1); }
+    public static long monotonicNs() { return WIN ? Win32.monotonicNs() : clockNs(MAC ? 6 : 1); }
 
     private static final ThreadLocal<MemorySegment> TS = ThreadLocal.withInitial(() -> Arena.global().allocate(16));
 

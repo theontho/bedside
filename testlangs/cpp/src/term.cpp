@@ -1,16 +1,21 @@
 // Terminal output: diffed cell grid, SGR encoding and raw mode (term.zig).
 #include "term.hpp"
 
+#include "util.hpp"
+
+#if VITALS_WINDOWS
+#include <io.h>
+#include <windows.h>
+#else
 #include <sys/ioctl.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <format>
-
-#include "util.hpp"
 
 namespace vitals {
 
@@ -258,7 +263,11 @@ namespace {
 // write(2) until done; async-signal-safe.
 void write_raw(int fd, const char* p, size_t n) {
     while (n > 0) {
+#if VITALS_WINDOWS
+        const ssize_t r = ::_write(fd, p, static_cast<unsigned>(std::min<size_t>(n, size_t{INT_MAX})));
+#else
         const ssize_t r = ::write(fd, p, n);
+#endif
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) return;
         p += r;
@@ -268,6 +277,25 @@ void write_raw(int fd, const char* p, size_t n) {
 }  // namespace
 
 void RawTerm::enter() {
+#if VITALS_WINDOWS
+    HANDLE hi = ::GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE ho = ::GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD m = 0;
+    if (!saved_ok_ && ::GetConsoleMode(hi, &m)) {
+        saved_in_mode_ = m;
+        saved_ok_ = true;
+    }
+    if (!saved_out_ok_ && ::GetConsoleMode(ho, &m)) {
+        saved_out_mode_ = m;
+        saved_out_ok_ = true;
+        UINT cp = ::GetConsoleOutputCP();
+        if (cp != CP_UTF8) {
+            saved_cp_ = cp;
+            ::SetConsoleOutputCP(CP_UTF8);
+        }
+    }
+    enter_tty(saved_out_ok_ || ::_isatty(out_) != 0);
+#else
     if (!saved_ok_ && isatty(in_)) {
         struct termios tio{};
         if (tcgetattr(in_, &tio) == 0) {
@@ -276,9 +304,20 @@ void RawTerm::enter() {
         }
     }
     enter_tty(isatty(out_) != 0);
+#endif
 }
 
 void RawTerm::enter_tty(bool out_tty) {
+#if VITALS_WINDOWS
+    if (saved_ok_) {
+        DWORD raw = ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_WINDOW_INPUT | ENABLE_PROCESSED_INPUT | ENABLE_EXTENDED_FLAGS;
+        ::SetConsoleMode(::GetStdHandle(STD_INPUT_HANDLE), raw);
+    }
+    if (saved_out_ok_) {
+        DWORD om = saved_out_mode_ | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN;
+        ::SetConsoleMode(::GetStdHandle(STD_OUTPUT_HANDLE), om);
+    }
+#else
     if (saved_ok_) {
         struct termios tio = saved_;
         tio.c_lflag &= ~static_cast<tcflag_t>(ICANON | ECHO);
@@ -286,6 +325,7 @@ void RawTerm::enter_tty(bool out_tty) {
         tio.c_cc[VTIME] = 0;
         tcsetattr(in_, TCSAFLUSH, &tio);
     }
+#endif
     char b[64];
     size_t n = 0;
     std::memcpy(b, kScreenOn.data(), kScreenOn.size());
@@ -312,10 +352,34 @@ void RawTerm::leave() {
     write_raw(out_, b, n);
     mouse_active_ = 0;
     active_ = 0;
+#if VITALS_WINDOWS
+    if (saved_ok_) ::SetConsoleMode(::GetStdHandle(STD_INPUT_HANDLE), saved_in_mode_);
+    if (saved_out_ok_) ::SetConsoleMode(::GetStdHandle(STD_OUTPUT_HANDLE), saved_out_mode_);
+    if (saved_cp_ != 0) {
+        ::SetConsoleOutputCP(saved_cp_);
+        saved_cp_ = 0;
+    }
+#else
     if (saved_ok_) tcsetattr(in_, TCSAFLUSH, &saved_);
+#endif
 }
 
 void term_size(int fd, size_t& w, size_t& h) {
+#if VITALS_WINDOWS
+    (void)fd;
+    CONSOLE_SCREEN_BUFFER_INFO info{};
+    if (::GetConsoleScreenBufferInfo(::GetStdHandle(STD_OUTPUT_HANDLE), &info)) {
+        const int cw = info.srWindow.Right - info.srWindow.Left + 1;
+        const int ch = info.srWindow.Bottom - info.srWindow.Top + 1;
+        if (cw > 0 && ch > 0) {
+            w = static_cast<size_t>(cw);
+            h = static_cast<size_t>(ch);
+            return;
+        }
+    }
+    w = 80;
+    h = 24;
+#else
     struct winsize ws{};
     if (ioctl(fd, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0) {
         w = ws.ws_col;
@@ -324,6 +388,7 @@ void term_size(int fd, size_t& w, size_t& h) {
     }
     w = 80;
     h = 24;
+#endif
 }
 
 }  // namespace vitals

@@ -8,7 +8,7 @@ import time
 import unittest
 from typing import Any
 
-from vitals_py import config, proto
+from vitals_py import config, proto, util
 from vitals_py.tui import app as A
 from vitals_py.tui import btop, fleet, panels
 from vitals_py.tui import term as T
@@ -542,9 +542,13 @@ class ReconnectTest(unittest.TestCase):
         import tempfile
         d = tempfile.mkdtemp(prefix="vt-")
         path = os.path.join(d, "stall.sock")
-        lst = socket.socket(socket.AF_UNIX)
-        lst.bind(path)
-        lst.listen(4)
+        if util.IS_WINDOWS:
+            from vitals_py import win_ipc
+            lst: Any = win_ipc.PipeListener(path)
+        else:
+            lst = socket.socket(socket.AF_UNIX)
+            lst.bind(path)
+            lst.listen(4)
         app = fake_app()
         try:
             app.hosts[0].addr = path
@@ -565,7 +569,10 @@ class ReconnectTest(unittest.TestCase):
             if app.conn is not None:
                 app.conn.close()
             lst.close()
-            os.unlink(path)
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
             os.rmdir(d)
 
 
@@ -694,12 +701,11 @@ class FleetTest(Saved):
             h.state = fleet.CONNECTING
             f.connect_next(h)
             until = time.monotonic() + 3
-            import select
             while h.conn is None and h.state != fleet.DOWN and time.monotonic() < until:
                 fl = f.fds()
                 if not fl:
                     break
-                p = select.poll()
+                p = util.Poller()
                 for fd, ev in fl:
                     p.register(fd, ev)
                 evs = dict(p.poll(100))
@@ -715,10 +721,9 @@ class FleetTest(Saved):
         f = fleet.Fleet([config.Host("a", "127.0.0.1:1"), config.Host("b", "127.0.0.1:2")])
         f.open()
         until = time.monotonic() + 5
-        import select
         while (f.hosts[0].state != fleet.DOWN or f.hosts[1].state != fleet.DOWN) and time.monotonic() < until:
             fl = f.fds()
-            p = select.poll()
+            p = util.Poller()
             for fd, ev in fl:
                 p.register(fd, ev)
             evs = dict(p.poll(20))

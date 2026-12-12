@@ -2,6 +2,15 @@
 // layout, privacy masking, and draw-inside-the-box checks (ports of the Zig
 // tests in btop.zig, tui.zig, graph.zig, btheme.zig, term.zig, jobsview.zig,
 // fleet.zig).
+#include "util.hpp"
+#if VITALS_WINDOWS
+#include <fcntl.h>
+#include <io.h>
+#include <process.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include "win_ipc.hpp"
+#else
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -9,6 +18,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#endif
 
 #include <cmath>
 #include <limits>
@@ -23,6 +33,32 @@
 using namespace vitals;
 
 namespace {
+
+std::pair<SockFd, SockFd> pair_socks() {
+#if VITALS_WINDOWS
+    sock_init();
+    SockFd lfd(::socket(AF_INET, SOCK_STREAM, 0));
+    CHECK(lfd.valid());
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = 0;
+    CHECK_EQ(::bind(lfd.get(), reinterpret_cast<sockaddr*>(&sa), sizeof sa), 0);
+    CHECK_EQ(::listen(lfd.get(), 1), 0);
+    int sl = sizeof sa;
+    CHECK_EQ(::getsockname(lfd.get(), reinterpret_cast<sockaddr*>(&sa), &sl), 0);
+    SockFd a(::socket(AF_INET, SOCK_STREAM, 0));
+    CHECK(a.valid());
+    CHECK_EQ(::connect(a.get(), reinterpret_cast<sockaddr*>(&sa), sizeof sa), 0);
+    SockFd b(::accept(lfd.get(), nullptr, nullptr));
+    CHECK(b.valid());
+    return {std::move(a), std::move(b)};
+#else
+    int fds[2] = {-1, -1};
+    CHECK_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+    return {SockFd(fds[0]), SockFd(fds[1])};
+#endif
+}
 
 bool has_text(const Screen& s, std::string_view needle) {
     for (size_t y = 0; y < s.h; y++) {
@@ -281,7 +317,7 @@ TEST(tui_256_and_sgr) {
 }
 
 TEST(tui_screen_diff_only_writes_changes) {
-    Fd fd = open_fd("/dev/null", O_WRONLY);
+    Fd fd = open_fd(VITALS_WINDOWS ? "NUL" : "/dev/null", O_WRONLY);
     CHECK(static_cast<bool>(fd));
     Screen s;
     s.resize(10, 2);
@@ -695,18 +731,22 @@ TEST(panels_sort_keys_only_offered) {
 }
 
 TEST(panels_requests_only_to_daemons_that_offer_them) {
-    int fds[2];
-    CHECK_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
-    Conn cn{Fd(fds[0])};
-    Conn peer{Fd(fds[1])};
+    auto [s0, s1] = pair_socks();
+    RawSock s1_raw = s1.get();
+    Conn cn{std::move(s0)};
+    Conn peer{std::move(s1)};
     PanelState st;
     st.want_procs = true;
     st.want_sensors = true;
     Info info;
     info.set("host=x\nproto=1\n");
     st.maybe_request(cn, info, 1);
-    pollfd pfd{fds[1], POLLIN, 0};
+    PollFd pfd{s1_raw, POLLIN, 0};
+#if VITALS_WINDOWS
+    CHECK_EQ(::WSAPoll(&pfd, 1, 50), 0);
+#else
     CHECK_EQ(::poll(&pfd, 1, 50), 0);
+#endif
     info.set("host=x\nprocs=cpu,mem,disk,energy\nsensors=1\n");
     st.on_key('m', info);
     st.maybe_request(cn, info, 1);
@@ -750,7 +790,11 @@ TEST(panels_requests_only_to_daemons_that_offer_them) {
     if (!st.ents.empty()) CHECK(st.ents[0].max == OptD(5000));
     // within the interval nothing is asked again
     st.maybe_request(cn, info, 2);
+#if VITALS_WINDOWS
+    CHECK_EQ(::WSAPoll(&pfd, 1, 50), 0);
+#else
     CHECK_EQ(::poll(&pfd, 1, 50), 0);
+#endif
 }
 
 TEST(panels_plan_tiles_with_boxes_both_ways) {
@@ -957,6 +1001,14 @@ TEST(keys_function_and_modified_keys_do_nothing) {
 TEST(keys_reconnect_status_until_data) {
     FakeApp f(false);
     App& app = f.app;
+#if VITALS_WINDOWS
+    sock_init();
+    const std::string path = std::format(R"(\\.\pipe\vitals-cpp-test-stall-{})", ::_getpid());
+    WinPipeServer srv;
+    auto lfd = srv.start(path);
+    CHECK(lfd.has_value());
+    app.hosts[0].addr = path;
+#else
     const std::string path = std::format("/tmp/vitals-cpp-test-stall-{}.sock", ::getpid());
     ::unlink(path.c_str());
     Fd lfd(::socket(AF_UNIX, SOCK_STREAM, 0));
@@ -966,6 +1018,7 @@ TEST(keys_reconnect_status_until_data) {
     CHECK_EQ(::bind(lfd.get(), reinterpret_cast<sockaddr*>(&sa), sizeof sa), 0);
     CHECK_EQ(::listen(lfd.get(), 4), 0);
     app.hosts[0].addr = path;
+#endif
     app.loaded = 0;
     app.have_data = true;
     tui_test::conn_lost(app, "went silent");
@@ -981,7 +1034,9 @@ TEST(keys_reconnect_status_until_data) {
     tui_test::connect_host(app);
     CHECK(app.status_msg.empty());
     app.conn.reset();
+#if !VITALS_WINDOWS
     ::unlink(path.c_str());
+#endif
 }
 
 TEST(keys_scroll_back_stops_at_retention) {
@@ -1207,11 +1262,19 @@ TEST(mouse_narrow_page_scrolls) {
 
 TEST(term_mouse_only_on_a_tty_and_always_off) {
     int fds[2];
+#if VITALS_WINDOWS
+    CHECK_EQ(::_pipe(fds, 4096, _O_BINARY), 0);
+#else
     CHECK_EQ(::pipe(fds), 0);
+#endif
     Fd r(fds[0]), w(fds[1]);
     auto rd = [&] {
         char buf[256];
+#if VITALS_WINDOWS
+        const int n = ::_read(r.get(), buf, sizeof buf);
+#else
         const ssize_t n = ::read(r.get(), buf, sizeof buf);
+#endif
         return std::string(buf, n > 0 ? static_cast<size_t>(n) : 0);
     };
     const std::string on = std::string(kScreenOn) + std::string(kMouseOn);
@@ -1279,11 +1342,10 @@ TEST(fleet_reconnected_host_not_live_before_data) {
     s.clear();
     f.draw(s, "", nullptr);
     CHECK(has_text(s, "live"));
-    int fds[2];
-    CHECK_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
-    Fd peer(fds[1]);
+    auto [s0, s1] = pair_socks();
+    SockFd peer(std::move(s1));
     f.lost(h);
-    f.established(h, Fd(fds[0]));
+    f.established(h, std::move(s0));
     s.clear();
     f.draw(s, "", nullptr);
     CHECK(has_text(s, "reconnected · waiting…"));
@@ -1297,7 +1359,10 @@ TEST(fleet_reconnected_host_not_live_before_data) {
 }
 
 TEST(fleet_tries_every_address) {
-    Fd lfd(::socket(AF_INET, SOCK_STREAM, 0));
+#if VITALS_WINDOWS
+    sock_init();
+#endif
+    SockFd lfd(::socket(AF_INET, SOCK_STREAM, 0));
     sockaddr_in sa{};
     sa.sin_family = AF_INET;
     sa.sin_addr.s_addr = htonl(0x7f000001);
@@ -1324,11 +1389,15 @@ TEST(fleet_tries_every_address) {
     h.state = FState::Connecting;
     f.connect_next(h);
     const uint64_t until = mono_ns() + 3000000000ull;
-    std::array<pollfd, Fleet::kMaxHosts> pfds{};
+    std::array<PollFd, Fleet::kMaxHosts> pfds{};
     while (!h.conn && h.state != FState::Down && mono_ns() < until) {
         const size_t n = f.fds(pfds);
         if (n == 0) break;
+#if VITALS_WINDOWS
+        ::WSAPoll(pfds.data(), static_cast<ULONG>(n), 100);
+#else
         ::poll(pfds.data(), static_cast<nfds_t>(n), 100);
+#endif
         f.handle(std::span(pfds).first(n));
     }
     CHECK(h.conn.has_value());
@@ -1341,10 +1410,15 @@ TEST(fleet_lookups_off_the_ui_thread) {
     Fleet f(hosts);
     f.open();
     const uint64_t until = mono_ns() + 5000000000ull;
-    std::array<pollfd, Fleet::kMaxHosts> pfds{};
+    std::array<PollFd, Fleet::kMaxHosts> pfds{};
     while ((f.hosts[0].state != FState::Down || f.hosts[1].state != FState::Down) && mono_ns() < until) {
         const size_t n = f.fds(pfds);
+#if VITALS_WINDOWS
+        if (n > 0) ::WSAPoll(pfds.data(), static_cast<ULONG>(n), 20);
+        else sleep_ms(20);
+#else
         ::poll(pfds.data(), static_cast<nfds_t>(n), 20);
+#endif
         f.handle(std::span(pfds).first(n));
         f.tick();
     }
@@ -1529,19 +1603,18 @@ namespace {
 
 // Connect h to a socket pair and hand it frames (Zig feedHost).
 struct Feed {
-    Fd peer;
+    SockFd peer;
     void open(Fleet& f, FHost& h) {
-        int fds[2];
-        CHECK_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
-        peer = Fd(fds[1]);
-        f.established(h, Fd(fds[0]));
+        auto [s0, s1] = pair_socks();
+        peer = std::move(s1);
+        f.established(h, std::move(s0));
     }
     void send(Fleet& f, FHost& h, char type, std::string_view p) {
         std::string b(4, '\0');
         wr_le32(b.data(), static_cast<uint32_t>(p.size() + 1));
         b += type;
         b += p;
-        CHECK_EQ(::write(peer.get(), b.data(), b.size()), static_cast<ssize_t>(b.size()));
+        CHECK_EQ(sock_write(peer.get(), b.data(), b.size()), static_cast<ssize_t>(b.size()));
         if (!h.conn) return;
         CHECK(h.conn->fill(1000) == Fill::Data);
         f.drain(h);

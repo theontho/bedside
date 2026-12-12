@@ -8,7 +8,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#ifndef _WIN32
 #include <termios.h>
+#endif
 
 /* ------------------------------------------------------------ optional doubles
  * Zig's ?f64 as a double: a NaN with a private payload is "null"; any other
@@ -116,11 +118,24 @@ size_t scr_flush(screen_t *s, int fd);
 typedef struct {
     int fd_in, fd_out;
     bool saved_ok;
+#ifdef _WIN32
+    uint32_t saved_in;
+    uint32_t saved_out;
+    uint32_t saved_cp;
+    bool saved_in_ok;
+    bool saved_out_ok;
+#else
     struct termios saved; /* the mode before enter (restored by leave) */
+#endif
     bool mouse;           /* mouse reporting wanted */
     volatile bool mouse_active; /* mouse reporting is on now */
     volatile bool active;       /* in the alternate screen with raw mode set */
 } term_t;
+
+bool term_is_tty(int fd);
+#ifdef _WIN32
+void term_spawn_reader(intptr_t keys_write_sock, intptr_t wake_write_sock);
+#endif
 
 void term_enter(term_t *t);
 /* Raw mode, alternate screen, hidden cursor and (on a terminal, when wanted)

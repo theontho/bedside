@@ -2,8 +2,6 @@
 // for crash safety, hourly sealing into chunk files, rollups and retention.
 package vitals
 
-import "core:sys/posix"
-
 NONE32 :: min(i32)
 
 Db :: struct {
@@ -16,7 +14,7 @@ Db :: struct {
 	// Per registry id: open-chunk column (lazily allocated).
 	cols:          [dynamic][]i32,
 	scratch:       Scratch,
-	wal_fd:        posix.FD,
+	wal_fd:        FD,
 	wal_buf:       Buf,
 	wal_prev:      [dynamic]i64,
 	last_sync_ns:  u64,
@@ -36,7 +34,7 @@ db_init :: proc(root: string, tiers: Tiers, reg: ^Registry) -> (Db, Error) {
 			reg = reg,
 			interval = tiers.raw.interval,
 			slots = tier_slots(tiers.raw),
-			wal_fd = -1,
+			wal_fd = INVALID_FD,
 			wal_buf = buf_make(),
 			sync_every_ns = 5_000_000_000,
 		},
@@ -49,7 +47,7 @@ db_destroy :: proc(db: ^Db) {
 	scratch_destroy(&db.scratch)
 	buf_destroy(&db.wal_buf)
 	delete(db.wal_prev)
-	if db.wal_fd >= 0 do posix.close(db.wal_fd)
+	if fd_valid(db.wal_fd) do fd_close(db.wal_fd)
 }
 
 @(private = "file")
@@ -153,7 +151,7 @@ wal_sample :: proc(db: ^Db, slot: u32, vals: []i64) {
 // Write buffered WAL records and fsync.
 db_sync :: proc(db: ^Db) {
 	if buf_len(&db.wal_buf) == 0 do return
-	if db.wal_fd < 0 do return
+	if !fd_valid(db.wal_fd) do return
 	if e := write_all(db.wal_fd, buf_items(&db.wal_buf)); e != .None {
 		eprintf("vitals: WAL write failed: %v\n", e)
 		return
@@ -165,10 +163,10 @@ db_sync :: proc(db: ^Db) {
 
 @(private = "file")
 wal_reset :: proc(db: ^Db) -> Error {
-	if db.wal_fd >= 0 do posix.close(db.wal_fd)
-	fd, err := open_flags(wal_path(db), {.WRONLY, .CREAT, .TRUNC, .APPEND}, {.IRUSR, .IWUSR})
+	if fd_valid(db.wal_fd) do fd_close(db.wal_fd)
+	fd, err := open_append(wal_path(db), true)
 	if err != .None {
-		db.wal_fd = -1
+		db.wal_fd = INVALID_FD
 		return err
 	}
 	db.wal_fd = fd
@@ -303,7 +301,7 @@ rewrite_wal :: proc(db: ^Db) {
 
 // Append a sample (values indexed by registry id) at unix time t.
 db_append :: proc(db: ^Db, t: i64, vals: []i64) -> Error {
-	if db.wal_fd < 0 {
+	if !fd_valid(db.wal_fd) {
 		if e := db_recover(db, t); e != .None do return e
 	}
 	if t < db.open_start do return .None // clock went backwards; drop

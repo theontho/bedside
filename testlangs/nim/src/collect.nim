@@ -14,6 +14,9 @@ import sys
 when isLinux:
   import collect_linux
   export collect_linux
+elif isWindows:
+  import collect_windows
+  export collect_windows
 else:
   import collect_macos
   export collect_macos

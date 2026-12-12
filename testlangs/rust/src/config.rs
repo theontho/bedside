@@ -100,6 +100,12 @@ fn expand(p: &str) -> String {
 }
 
 pub fn default_socket(data_dir: &std::path::Path) -> String {
+    #[cfg(windows)]
+    {
+        let _ = data_dir;
+        crate::win::pipe::default_name()
+    }
+    #[cfg(unix)]
     match sys::getenv("XDG_RUNTIME_DIR") {
         Some(x) => format!("{x}/{APP}.sock"),
         None => data_dir.join("sock").to_string_lossy().into_owned(),
@@ -157,8 +163,7 @@ pub fn finish(cfg: &mut Config) {
         cfg.agent_coord_dir = PathBuf::from(format!("{}/.local/state/agent-coord", sys::home()));
     }
     if cfg.cgroup_root.as_os_str().is_empty() {
-        // SAFETY: getuid cannot fail.
-        let uid = unsafe { libc::getuid() };
+        let uid = sys::uid();
         cfg.cgroup_root = PathBuf::from(format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"));
     }
     cfg.tiers.raw.interval = cfg.interval;
@@ -345,7 +350,18 @@ url = "http://192.0.2.10"
     fn config_read_errors_use_zig_names() {
         let e = load(Some("/nonexistent/vitals/config.toml")).err().unwrap();
         assert_eq!(e.to_string(), "NotFound");
-        let e = load(Some("/")).err().unwrap();
-        assert_eq!(e.to_string(), "Sys");
+        #[cfg(unix)]
+        {
+            let e = load(Some("/")).err().unwrap();
+            assert_eq!(e.to_string(), "Sys");
+        }
+        #[cfg(windows)]
+        {
+            let big = std::env::temp_dir().join(format!("vitals-rs-big-cfg-{}.toml", std::process::id()));
+            std::fs::write(&big, vec![b'#'; (1 << 20) + 1]).unwrap();
+            let e = load(Some(&big.to_string_lossy())).err().unwrap();
+            let _ = std::fs::remove_file(&big);
+            assert_eq!(e.to_string(), "Sys");
+        }
     }
 }

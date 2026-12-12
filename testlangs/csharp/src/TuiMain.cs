@@ -287,15 +287,9 @@ public static unsafe partial class Tui
             app.Run();
             if (Sys.Getenv("VITALS_STATS") != null)
             {
-                byte* ru = stackalloc byte[256];
-                new Span<byte>(ru, 256).Clear();
-                Libc.getrusage(0, ru);
-                // struct rusage: two timevals (16 bytes each on 64-bit macOS and
-                // Linux; usec read as 32 bits works on both), then ru_maxrss
-                long cpuUs = (*(long*)ru + *(long*)(ru + 16)) * 1000000 + *(int*)(ru + 8) + *(int*)(ru + 24);
+                var (userUs, sysUs, rssKib) = Sys.Rusage();
+                long cpuUs = userUs + sysUs;
                 double wallS = (double)(Sys.MonoNs() - t0) / 1e9;
-                long maxrss = *(long*)(ru + 32);
-                long rssKib = Sys.IsMacos ? ZF.DivFloor(maxrss, 1024) : maxrss;
                 Sys.Eprint("tui: " + ZF.D(wallS, 1) + "s wall, " + ZF.D(ZF.DivFloor(cpuUs, 1000)) + " ms CPU (" + ZF.D((double)cpuUs / 1e4 / wallS, 3) +
                     "% of a core), max RSS " + ZF.D(rssKib) + " KiB, " + ZF.D(app.Frames) + " frames, " + ZF.D(app.BytesOut) + " bytes out\n");
             }

@@ -4,7 +4,7 @@
 ## "Default" is btop's built-in palette. Only btop.conf options that change
 ## what this view draws are read.
 
-import std/[strutils, posix, os]
+import std/[strutils, os]
 import sys, term, graph
 
 type
@@ -207,17 +207,7 @@ proc parseConf*(o: var BOpts, text: string, theme: var string): bool =
 
 proc readUpTo(path: string, cap: int, outp: var string): bool =
   ## Up to cap bytes of a file (Zig reads into a fixed 64 KiB buffer).
-  let fd = posix.open(path.cstring, O_RDONLY or O_CLOEXEC)
-  if fd < 0: return false
-  outp = newString(cap)
-  var n = 0
-  while n < cap:
-    let r = posix.read(fd, addr outp[n], cap - n)
-    if r <= 0: break
-    n += r
-  discard posix.close(fd)
-  outp.setLen(n)
-  true
+  readFileMax(path, cap, outp)
 
 proc load*(override: string) =
   ## Options from btop.conf and the theme it names; `override` (vitals config

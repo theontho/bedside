@@ -2,12 +2,18 @@
 // encoding/decoding, and the blocking client connection.
 #include "proto.hpp"
 
+#if VITALS_WINDOWS
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include "win_ipc.hpp"
+#else
 #include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#endif
 
 namespace vitals {
 
@@ -120,7 +126,24 @@ const RSeries* RFrame::find(std::string_view name) const {
 
 namespace {
 
-bool connect_timeout(int fd, const sockaddr* addr, socklen_t len, int ms) {
+bool connect_timeout(RawSock fd, const sockaddr* addr, socklen_t len, int ms) {
+#if VITALS_WINDOWS
+    sock_set_nonblock(fd, true);
+    bool ok = false;
+    if (::connect(static_cast<SOCKET>(fd), addr, static_cast<int>(len)) == 0) {
+        ok = true;
+    } else if (::WSAGetLastError() == WSAEWOULDBLOCK) {
+        WSAPOLLFD p{static_cast<SOCKET>(fd), POLLOUT, 0};
+        if (::WSAPoll(&p, 1, ms) > 0 && (p.revents & POLLOUT)) {
+            int err = 0;
+            int el = sizeof err;
+            ::getsockopt(static_cast<SOCKET>(fd), SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &el);
+            ok = err == 0;
+        }
+    }
+    sock_set_nonblock(fd, false);
+    return ok;
+#else
     const int fl = ::fcntl(fd, F_GETFL);
     ::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
     bool ok = false;
@@ -137,26 +160,34 @@ bool connect_timeout(int fd, const sockaddr* addr, socklen_t len, int ms) {
     }
     ::fcntl(fd, F_SETFL, fl);
     return ok;
+#endif
 }
 
-Result<Fd> connect_unix(std::string_view path) {
+#if !VITALS_WINDOWS
+Result<SockFd> connect_unix(std::string_view path) {
     sockaddr_un sa{};
     sa.sun_family = AF_UNIX;
     if (path.size() >= sizeof sa.sun_path) return fail("NameTooLong");
     std::copy(path.begin(), path.end(), sa.sun_path);
-    Fd fd(::socket(AF_UNIX, SOCK_STREAM, 0));
+    SockFd fd(::socket(AF_UNIX, SOCK_STREAM, 0));
     if (!fd) return fail_errno("socket");
     ::fcntl(fd.get(), F_SETFD, FD_CLOEXEC);
     if (::connect(fd.get(), reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0) return fail_errno(std::string(path));
     return fd;
 }
+#endif
 
 }  // namespace
 
-Result<Fd> proto_connect(std::string_view addr) {
+Result<SockFd> proto_connect(std::string_view addr) {
+    sock_init();
+#if VITALS_WINDOWS
+    if (win_is_local_addr(addr)) return win_pipe_connect(addr);
+#else
     std::string_view path = addr;
     if (path.starts_with("unix:")) path.remove_prefix(5);
     if (!path.empty() && (path[0] == '/' || path[0] == '.')) return connect_unix(path);
+#endif
     std::string_view host = addr, port = "7777";
     if (auto colon = addr.rfind(':'); colon != std::string_view::npos) {
         host = addr.substr(0, colon);
@@ -171,10 +202,12 @@ Result<Fd> proto_connect(std::string_view addr) {
     if (::getaddrinfo(h.c_str(), p.c_str(), &hints, &res) != 0 || !res) return fail("Resolve");
     ScopeExit free_res([&] { ::freeaddrinfo(res); });
     for (addrinfo* ai = res; ai; ai = ai->ai_next) {
-        Fd fd(::socket(ai->ai_family, SOCK_STREAM, 0));
+        SockFd fd(::socket(ai->ai_family, SOCK_STREAM, 0));
         if (!fd) continue;
-        if (connect_timeout(fd.get(), ai->ai_addr, ai->ai_addrlen, 3000)) {
+        if (connect_timeout(fd.get(), ai->ai_addr, static_cast<socklen_t>(ai->ai_addrlen), 3000)) {
+#if !VITALS_WINDOWS
             ::fcntl(fd.get(), F_SETFD, FD_CLOEXEC);
+#endif
             return fd;
         }
     }
@@ -188,7 +221,7 @@ void Conn::close() {
 }
 
 Result<> Conn::send(std::string_view bytes) {
-    auto rc = write_all(fd_.get(), bytes);
+    auto rc = sock_write_all(fd_.get(), bytes);
     if (!rc) broken_ = true;
     return rc;
 }
@@ -212,6 +245,17 @@ Fill Conn::fill(int timeout_ms) {
         in_.erase(0, start_);
         start_ = 0;
     }
+#if VITALS_WINDOWS
+    WSAPOLLFD p{static_cast<SOCKET>(fd_.get()), POLLIN, 0};
+    const int pr = ::WSAPoll(&p, 1, timeout_ms);
+    if (pr == 0) return Fill::Timeout;
+    if (pr < 0) return ::WSAGetLastError() == WSAEINTR ? Fill::Data : Fill::Error;
+    const ssize_t k = sock_read_append(fd_.get(), in_);
+    if (k < 0 && sock_would_block()) return Fill::Data;
+    if (k < 0) return Fill::Error;
+    if (k == 0) return Fill::Eof;
+    return Fill::Data;
+#else
     pollfd p{fd_.get(), POLLIN, 0};
     const int pr = ::poll(&p, 1, timeout_ms);
     if (pr == 0) return Fill::Timeout;
@@ -221,6 +265,7 @@ Fill Conn::fill(int timeout_ms) {
     if (k < 0) return Fill::Error;
     if (k == 0) return Fill::Eof;
     return Fill::Data;
+#endif
 }
 
 Result<std::string> Conn::await(char want, int timeout_ms) {

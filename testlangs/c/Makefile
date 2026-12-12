@@ -4,21 +4,28 @@
 #   make asan       sanitizer build of the binary (build/vitals-c-asan)
 #   make check      test + a short fuzz pass under the sanitizers
 
-UNAME := $(shell uname -s)
-ifeq ($(UNAME),Darwin)
-  CC ?= clang
-  LDLIBS := -framework IOKit -framework CoreFoundation -lpthread
+ifeq ($(OS),Windows_NT)
+  CC ?= zig cc
+  EXE := .exe
+  LDLIBS := -lws2_32 -liphlpapi -lpsapi -lpowrprof -lntdll -lm -lpthread
+  LTO ?=
 else
-  CC ?= cc
-  LDLIBS := -ldl -lm -lpthread
+  UNAME := $(shell uname -s)
+  EXE :=
+  ifeq ($(UNAME),Darwin)
+    CC ?= clang
+    LDLIBS := -framework IOKit -framework CoreFoundation -lpthread
+  else
+    CC ?= cc
+    LDLIBS := -ldl -lm -lpthread
+  endif
+  LTO ?= -flto
 endif
 
 WARN := -Wall -Wextra -Werror -Wshadow -Wpointer-arith -Wstrict-prototypes -Wmissing-prototypes \
         -Wno-unused-parameter
 BASE := -std=c17 -D_GNU_SOURCE -D_DARWIN_C_SOURCE $(WARN) -Isrc
 CFLAGS ?= -O2 -g0
-# link-time optimisation for the release binary (compile and link)
-LTO ?= -flto
 SANFLAGS := -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined
 
 SRC := $(wildcard src/*.c)
@@ -27,9 +34,9 @@ ASAN_OBJ := $(patsubst src/%.c,build/asan/%.o,$(SRC))
 LIB_ASAN_OBJ := $(filter-out build/asan/main.o,$(ASAN_OBJ))
 TEST_SRC := $(wildcard tests/*.c)
 
-all: build/vitals-c
+all: build/vitals-c$(EXE)
 
-build/vitals-c: $(OBJ)
+build/vitals-c$(EXE): $(OBJ)
 	$(CC) $(CFLAGS) $(LTO) -o $@ $(OBJ) $(LDLIBS)
 	strip $@ 2>/dev/null || true
 

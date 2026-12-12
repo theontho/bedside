@@ -23,5 +23,8 @@ interface Collector {
     fun close()
 }
 
-fun newCollector(reg: Registry): Collector =
-    if (Os.isLinux) LinuxCollector(reg) else MacCollector(reg)
+fun newCollector(reg: Registry): Collector = when {
+    Os.isLinux -> LinuxCollector(reg)
+    Os.isWindows -> WindowsCollector(reg)
+    else -> MacCollector(reg)
+}

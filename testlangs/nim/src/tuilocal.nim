@@ -6,7 +6,9 @@ import std/[os, math]
 import sys, series, procs, panelstate
 
 const collectorFile = currentSourcePath.parentDir /
-  (when defined(linux): "collect_linux.nim" else: "collect_macos.nim")
+  (when defined(linux): "collect_linux.nim"
+   elif defined(windows): "collect_windows.nim"
+   else: "collect_macos.nim")
 const haveLocal* = fileExists(collectorFile) and not defined(tuiNoLocal)
 
 when haveLocal:

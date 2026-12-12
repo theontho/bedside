@@ -89,7 +89,7 @@ type
     memSplit*: bool         ## btop memory box: one graph per kind
     jobs*: View
     intervalS*: uint32
-    wake*: array[2, cint]
+    wake*: array[2, SockFd]
     frames*, bytesOut*: uint64
     layout*: Layout
     style*: AppStyle
@@ -125,7 +125,7 @@ type
 
 proc newApp*(cfg: Config): App =
   App(cfg: cfg, scr: newScreen(), vscr: newScreen(), t: initTerm(), dir: newDir(), jobs: newView(), intervalS: 1,
-      wake: [-1.cint, -1], loaded: -1, cacheTtl: 900, zDirty: true, style: asBtop, pv: initPanelState(),
+      wake: [SockFd(-1), SockFd(-1)], loaded: -1, cacheTtl: 900, zDirty: true, style: asBtop, pv: initPanelState(),
       hits: initHits())
 
 # ---------------------------------------------------------------- tracks

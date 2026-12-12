@@ -1,8 +1,12 @@
 ## Daemon wire protocol (read-only), docs/PROTOCOL.md.
 ## Frame: u32 LE length N, then N bytes: u8 type, payload.
 
-import std/[posix, strutils]
+import std/strutils
 import sys, store
+when isWindows:
+  import winapi
+else:
+  import std/posix
 
 const
   maxFrame* = 16'u32 shl 20
@@ -148,100 +152,153 @@ proc encodeQuery*(b: var string, start, stop: int64, step: uint32, names: openAr
 
 # ---------------------------------------------------------------- connections
 
-proc connectTimeout(fd: cint, address: ptr SockAddr, len: SockLen, ms: cint): bool =
-  let fl = fcntl(fd, F_GETFL)
-  discard fcntl(fd, F_SETFL, fl or O_NONBLOCK)
-  defer: discard fcntl(fd, F_SETFL, fl)
-  if connect(SocketHandle(fd), address, len) == 0: return true
-  if errno != EINPROGRESS: return false
-  var pfd = [TPollfd(fd: fd, events: POLLOUT, revents: 0)]
-  if poll(addr pfd[0], 1, ms) <= 0: return false
-  var err: cint = 0
-  var elen = SockLen(sizeof(cint))
-  discard getsockopt(SocketHandle(fd), SOL_SOCKET, SO_ERROR, addr err, addr elen)
-  err == 0
+when isWindows:
+  proc isLocalPipeAddr*(address: string): bool =
+    var path = address
+    if path.startsWith("unix:"): return true
+    if isPipePath(path): return true
+    if path.len > 0 and (path[0] == '/' or path[0] == '.' or path[0] == '\\'): return true
+    if path.len >= 3 and path[0] in {'A'..'Z', 'a'..'z'} and path[1] == ':' and path[2] in {'/', '\\'}: return true
+    false
 
-const bsdSun = defined(macosx) or defined(freebsd) or defined(openbsd) or defined(netbsd)
-type
-  UnixSockAddr* = object
-    ## struct sockaddr_un with the platform's real layout: Nim's posix module
-    ## declares sun_path as 92 bytes on macOS, where the kernel allows 104.
+  proc connectTimeoutWin(s: WinSocket, address: ptr WinSockAddr, len: int32, ms: int32): bool =
+    setSockNonblock(s, true)
+    defer: setSockNonblock(s, false)
+    if wsaConnect(s, address, len) == 0: return true
+    let e = WSAGetLastError()
+    if e != WSAEWOULDBLOCK and e != WSAEINPROGRESS: return false
+    var pfd = WSAPOLLFD(fd: s, events: POLLOUT, revents: 0)
+    if WSAPoll(addr pfd, 1, ms) <= 0: return false
+    if (pfd.revents and (POLLERR or POLLHUP or POLLNVAL)) != 0: return false
+    var err: int32 = 0
+    var elen = int32(sizeof(err))
+    discard wsaGetsockopt(s, SOL_SOCKET, SO_ERROR, addr err, addr elen)
+    err == 0
+
+  proc protoConnect*(address: string): SockFd =
+    ## Connect to a named pipe, local path, or "host:port" (default port 7777); -1 on failure.
+    if isLocalPipeAddr(address):
+      var path = address
+      if path.startsWith("unix:"): path = path[5 .. ^1]
+      return winPipeConnect(path)
+    wsaInit()
+    var host = address
+    var port = "7777"
+    let colon = address.rfind(':')
+    if colon >= 0:
+      host = address[0 ..< colon]
+      port = address[colon + 1 .. ^1]
+    host = host.strip(chars = {'[', ']'})
+    var hints: WinAddrInfo
+    hints.ai_socktype = SOCK_STREAM
+    var res: ptr WinAddrInfo = nil
+    if wsaGetAddrInfo(host.cstring, port.cstring, addr hints, addr res) != 0 or res == nil: return -1
+    defer: wsaFreeAddrInfo(res)
+    var it = res
+    while it != nil:
+      let s = wsaSocket(it.ai_family, SOCK_STREAM, IPPROTO_TCP)
+      if s != INVALID_SOCKET:
+        if connectTimeoutWin(s, it.ai_addr, int32(it.ai_addrlen), 3000):
+          setNoDelay(s)
+          return cast[SockFd](s)
+        discard wsaClose(s)
+      it = it.ai_next
+    -1
+else:
+  proc connectTimeout(fd: cint, address: ptr SockAddr, len: SockLen, ms: cint): bool =
+    let fl = fcntl(fd, F_GETFL)
+    discard fcntl(fd, F_SETFL, fl or O_NONBLOCK)
+    defer: discard fcntl(fd, F_SETFL, fl)
+    if connect(SocketHandle(fd), address, len) == 0: return true
+    if errno != EINPROGRESS: return false
+    var pfd = [TPollfd(fd: fd, events: POLLOUT, revents: 0)]
+    if poll(addr pfd[0], 1, ms) <= 0: return false
+    var err: cint = 0
+    var elen = SockLen(sizeof(cint))
+    discard getsockopt(SocketHandle(fd), SOL_SOCKET, SO_ERROR, addr err, addr elen)
+    err == 0
+
+  const bsdSun = defined(macosx) or defined(freebsd) or defined(openbsd) or defined(netbsd)
+  type
+    UnixSockAddr* = object
+      ## struct sockaddr_un with the platform's real layout: Nim's posix module
+      ## declares sun_path as 92 bytes on macOS, where the kernel allows 104.
+      when bsdSun:
+        len: uint8
+        family: uint8
+        path: array[104, char]
+      else:
+        family: uint16
+        path: array[108, char]
+
+  proc unixAddr*(path: string, sa: var UnixSockAddr): bool =
+    zeroMem(addr sa, sizeof(sa))
     when bsdSun:
-      len: uint8
-      family: uint8
-      path: array[104, char]
+      sa.len = uint8(sizeof(sa))
+      sa.family = uint8(AF_UNIX)
     else:
-      family: uint16
-      path: array[108, char]
+      sa.family = uint16(AF_UNIX)
+    if path.len >= sizeof(sa.path): return false
+    for i, c in path: sa.path[i] = c
+    true
 
-proc unixAddr*(path: string, sa: var UnixSockAddr): bool =
-  zeroMem(addr sa, sizeof(sa))
-  when bsdSun:
-    sa.len = uint8(sizeof(sa))
-    sa.family = uint8(AF_UNIX)
-  else:
-    sa.family = uint16(AF_UNIX)
-  if path.len >= sizeof(sa.path): return false
-  for i, c in path: sa.path[i] = c
-  true
-
-proc connectUnix(path: string): cint =
-  var sa: UnixSockAddr
-  if not unixAddr(path, sa): return -1
-  let fd = cint(socket(AF_UNIX, SOCK_STREAM, 0))
-  if fd < 0: return -1
-  if connect(SocketHandle(fd), cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) != 0:
-    discard close(fd)
-    return -1
-  discard fcntl(fd, F_SETFD, FD_CLOEXEC)
-  fd
-
-proc protoConnect*(address: string): cint =
-  ## Connect to "unix:/path", "/path" or "host:port" (default port 7777); -1 on failure.
-  var path = address
-  if address.startsWith("unix:"): path = address[5 .. ^1]
-  if path.len > 0 and (path[0] == '/' or path[0] == '.'): return connectUnix(path)
-  var host = address
-  var port = "7777"
-  let colon = address.rfind(':')
-  if colon >= 0:
-    host = address[0 ..< colon]
-    port = address[colon + 1 .. ^1]
-  host = host.strip(chars = {'[', ']'})
-  var hints: AddrInfo
-  hints.ai_socktype = SOCK_STREAM
-  var res: ptr AddrInfo
-  if getaddrinfo(host.cstring, port.cstring, addr hints, res) != 0: return -1
-  defer: freeaddrinfo(res)
-  var it = res
-  while it != nil:
-    let fd = cint(socket(it.ai_family, SOCK_STREAM, 0))
-    if fd >= 0:
-      if connectTimeout(fd, it.ai_addr, it.ai_addrlen, 3000):
-        discard fcntl(fd, F_SETFD, FD_CLOEXEC)
-        return fd
+  proc connectUnix(path: string): cint =
+    var sa: UnixSockAddr
+    if not unixAddr(path, sa): return -1
+    let fd = cint(socket(AF_UNIX, SOCK_STREAM, 0))
+    if fd < 0: return -1
+    if connect(SocketHandle(fd), cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) != 0:
       discard close(fd)
-    it = it.ai_next
-  -1
+      return -1
+    discard fcntl(fd, F_SETFD, FD_CLOEXEC)
+    fd
+
+  proc protoConnect*(address: string): SockFd =
+    ## Connect to "unix:/path", "/path" or "host:port" (default port 7777); -1 on failure.
+    var path = address
+    if address.startsWith("unix:"): path = address[5 .. ^1]
+    if path.len > 0 and (path[0] == '/' or path[0] == '.'): return connectUnix(path)
+    var host = address
+    var port = "7777"
+    let colon = address.rfind(':')
+    if colon >= 0:
+      host = address[0 ..< colon]
+      port = address[colon + 1 .. ^1]
+    host = host.strip(chars = {'[', ']'})
+    var hints: AddrInfo
+    hints.ai_socktype = SOCK_STREAM
+    var res: ptr AddrInfo
+    if getaddrinfo(host.cstring, port.cstring, addr hints, res) != 0: return -1
+    defer: freeaddrinfo(res)
+    var it = res
+    while it != nil:
+      let fd = cint(socket(it.ai_family, SOCK_STREAM, 0))
+      if fd >= 0:
+        if connectTimeout(fd, it.ai_addr, it.ai_addrlen, 3000):
+          discard fcntl(fd, F_SETFD, FD_CLOEXEC)
+          return fd
+        discard close(fd)
+      it = it.ai_next
+    -1
 
 type
   Conn* = object
     ## Blocking frame reader for clients.
-    fd*: cint
+    fd*: SockFd
     inp*: string
     start*: int
     broken*: bool   ## a write failed (EPIPE: the daemon closed first)
 
-proc initConn*(fd: cint): Conn = Conn(fd: fd)
+proc initConn*(fd: SockFd): Conn = Conn(fd: fd)
 
 proc close*(c: var Conn) =
   if c.fd >= 0:
-    discard posix.close(c.fd)
+    closeSock(c.fd)
     c.fd = -1
 
 proc send*(c: var Conn, data: openArray[char]): bool =
   ## False (and the connection marked broken) when the write fails.
-  result = writeAllFd(c.fd, data)
+  result = writeAllSock(c.fd, data)
   if not result: c.broken = true
 
 proc pollFrame*(c: var Conn, ty: var char, payload: var Slice[int]): bool =
@@ -265,18 +322,33 @@ proc fill*(c: var Conn, timeoutMs: cint): bool =
     if rest > 0: moveMem(addr c.inp[0], addr c.inp[c.start], rest)
     c.inp.setLen(rest)
     c.start = 0
-  var pfd = [TPollfd(fd: c.fd, events: POLLIN, revents: 0)]
-  let pr = poll(addr pfd[0], 1, timeoutMs)
-  if pr == 0: raise newException(TimeoutError, "Timeout")
-  if pr < 0: return errno == EINTR
-  let old = c.inp.len
-  c.inp.setLen(old + 65536)
-  let k = read(c.fd, addr c.inp[old], 65536)
-  if k <= 0:
-    c.inp.setLen(old)
-    return false
-  c.inp.setLen(old + k)
-  true
+  when isWindows:
+    if c.fd < 0: return false
+    var pfd = WSAPOLLFD(fd: cast[WinSocket](c.fd), events: POLLIN, revents: 0)
+    let pr = WSAPoll(addr pfd, 1, int32(timeoutMs))
+    if pr == 0: raise newException(TimeoutError, "Timeout")
+    if pr < 0: return WSAGetLastError() == WSAEINTR
+    let old = c.inp.len
+    c.inp.setLen(old + 65536)
+    let k = wsaRecv(cast[WinSocket](c.fd), addr c.inp[old], 65536, 0)
+    if k <= 0:
+      c.inp.setLen(old)
+      return false
+    c.inp.setLen(old + int(k))
+    true
+  else:
+    var pfd = [TPollfd(fd: c.fd, events: POLLIN, revents: 0)]
+    let pr = poll(addr pfd[0], 1, timeoutMs)
+    if pr == 0: raise newException(TimeoutError, "Timeout")
+    if pr < 0: return errno == EINTR
+    let old = c.inp.len
+    c.inp.setLen(old + 65536)
+    let k = read(c.fd, addr c.inp[old], 65536)
+    if k <= 0:
+      c.inp.setLen(old)
+      return false
+    c.inp.setLen(old + k)
+    true
 
 proc await*(c: var Conn, want: char, timeoutMs: cint): string =
   ## Wait for a frame of type `want` (skipping live frames); its payload.

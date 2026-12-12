@@ -1,7 +1,14 @@
 //! NVIDIA Management Library through dlopen("libnvidia-ml.so.1"). No process
 //! is ever spawned. Every symbol is optional except init/count/handle.
 const std = @import("std");
+const builtin = @import("builtin");
 const c = std.c;
+const is_windows = builtin.os.tag == .windows;
+const win = if (is_windows) std.os.windows else void;
+
+extern "kernel32" fn LoadLibraryA(lpLibFileName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+extern "kernel32" fn GetProcAddress(hModule: *anyopaque, lpProcName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+extern "kernel32" fn FreeLibrary(hLibModule: *anyopaque) callconv(.winapi) i32;
 
 const Ret = c_int;
 const Dev = ?*anyopaque;
@@ -61,8 +68,12 @@ pub const Nvml = struct {
     last_putil_ts: [max_devs]u64 = @splat(0),
 
     fn sym(lib: *anyopaque, comptime T: type, name: [:0]const u8) ?T {
-        const p = c.dlsym(lib, name.ptr) orelse return null;
-        return @ptrCast(@alignCast(p));
+        const p = if (is_windows)
+            GetProcAddress(lib, name.ptr)
+        else
+            c.dlsym(lib, name.ptr);
+        const ptr = p orelse return null;
+        return @ptrCast(@alignCast(ptr));
     }
 
     /// Load NVML and list its devices. Without a usable device (the library
@@ -72,14 +83,21 @@ pub const Nvml = struct {
         // no NVIDIA kernel driver: nvmlInit would fail, and it loads libcuda
         // first, which stays mapped after dlclose
         if (!driverLoaded("/proc/driver/nvidia/version")) return null;
-        const lib = c.dlopen("libnvidia-ml.so.1", .{ .LAZY = true }) orelse return null;
+        const lib = if (is_windows)
+            LoadLibraryA("nvml.dll") orelse return null
+        else
+            c.dlopen("libnvidia-ml.so.1", .{ .LAZY = true }) orelse return null;
         var inited = false;
         var f: F = undefined;
         return loadFrom(lib, &f, &inited) catch {
             if (inited) if (f.shutdown) |sd| {
                 _ = sd();
             };
-            _ = c.dlclose(lib);
+            if (is_windows) {
+                _ = FreeLibrary(lib);
+            } else {
+                _ = c.dlclose(lib);
+            }
             return null;
         };
     }
@@ -138,8 +156,7 @@ pub const Nvml = struct {
     /// (MADV_PAGEOUT, Linux 5.4+): contents are preserved in swap/zram, where
     /// zero pages cost nothing. Without swap this is a no-op.
     pub fn pageOutInitMemory() usize {
-        const builtin = @import("builtin");
-        if (builtin.os.tag != .linux) return 0;
+        if (comptime builtin.os.tag != .linux) return 0;
         const sys = @import("sys.zig");
         // read the whole map: a cut table could end in the middle of the
         // NVIDIA mappings (the C allocator is fine here: this runs once)
@@ -163,8 +180,7 @@ pub const Nvml = struct {
     }
 
     fn driverLoaded(path: [:0]const u8) bool {
-        const builtin = @import("builtin");
-        if (builtin.os.tag != .linux) return true;
+        if (comptime builtin.os.tag != .linux) return true;
         return c.access(path.ptr, c.F_OK) == 0;
     }
 

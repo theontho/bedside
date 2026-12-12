@@ -4,7 +4,9 @@
 // allocate. RawTerm puts the terminal in raw mode and restores it (RAII).
 #pragma once
 
+#if !defined(_WIN32)
 #include <termios.h>
+#endif
 
 #include <csignal>
 
@@ -133,10 +135,18 @@ public:
     [[nodiscard]] int fd_out() const { return out_; }
 
 private:
-    int in_, out_;
+    [[maybe_unused]] int in_;
+    int out_;
     bool mouse_;
     bool saved_ok_ = false;
+#if defined(_WIN32)
+    uint32_t saved_in_mode_ = 0;
+    uint32_t saved_out_mode_ = 0;
+    uint32_t saved_cp_ = 0;
+    bool saved_out_ok_ = false;
+#else
     struct termios saved_{};
+#endif
     volatile sig_atomic_t active_ = 0, mouse_active_ = 0;
 };
 

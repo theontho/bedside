@@ -9,7 +9,16 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+
+#if VITALS_WINDOWS
+#include <direct.h>
+#include <io.h>
+#include <windows.h>
+#else
+#include <sys/file.h>
+#include <sys/socket.h>
 #include <unistd.h>
+#endif
 
 namespace vitals {
 
@@ -19,11 +28,53 @@ std::unexpected<Error> fail_errno(std::string_view what, int err) {
 std::unexpected<Error> fail_errno(std::string_view what) { return fail_errno(what, errno); }
 
 void Fd::reset(int fd) noexcept {
+#if VITALS_WINDOWS
+    if (fd_ >= 0 && fd_ != fd) ::_close(fd_);
+#else
     if (fd_ >= 0 && fd_ != fd) ::close(fd_);
+#endif
     fd_ = fd;
 }
 
-Fd open_fd(const std::string& path, int flags, mode_t mode) { return Fd(::open(path.c_str(), flags | O_CLOEXEC, mode)); }
+Fd open_fd(const std::string& path, int flags, mode_t mode) {
+#if VITALS_WINDOWS
+    const int pmode = mode ? (_S_IREAD | _S_IWRITE) : 0;
+    return Fd(::_open(path.c_str(), flags | _O_BINARY | _O_NOINHERIT, pmode));
+#else
+    return Fd(::open(path.c_str(), flags | O_CLOEXEC, mode));
+#endif
+}
+
+bool lock_file_nb(int fd) {
+#if VITALS_WINDOWS
+    const intptr_t osf = ::_get_osfhandle(fd);
+    if (osf == -1) return false;
+    OVERLAPPED ov{};
+    return ::LockFileEx(reinterpret_cast<HANDLE>(osf), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov) != 0;
+#else
+    return ::flock(fd, LOCK_EX | LOCK_NB) == 0;
+#endif
+}
+
+#if !VITALS_WINDOWS
+void sock_init() {}
+ssize_t sock_read(RawSock s, void* buf, size_t len) { return ::read(s, buf, len); }
+ssize_t sock_write(RawSock s, const void* buf, size_t len) { return ::write(s, buf, len); }
+bool sock_would_block() { return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR; }
+Result<> sock_write_all(RawSock s, std::string_view data) { return write_all(s, data); }
+ssize_t sock_read_append(RawSock s, std::string& out, size_t min_room) { return read_append(s, out, min_room); }
+void sock_set_nonblock(RawSock s, bool nb) {
+    const int fl = ::fcntl(s, F_GETFL);
+    ::fcntl(s, F_SETFL, nb ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK));
+}
+std::optional<std::pair<SockFd, SockFd>> sock_pair() {
+    int sp[2] = {-1, -1};
+    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) return std::nullopt;
+    ::fcntl(sp[0], F_SETFD, FD_CLOEXEC);
+    ::fcntl(sp[1], F_SETFD, FD_CLOEXEC);
+    return std::make_pair(SockFd(sp[0]), SockFd(sp[1]));
+}
+#endif
 
 // ------------------------------------------------------------------ bytes
 
@@ -184,7 +235,12 @@ ssize_t read_append(int fd, std::string& s, size_t min_room) {
     ssize_t r = 0;
     int err = 0;
     s.resize_and_overwrite(old + room, [&](char* p, size_t) {
+#if VITALS_WINDOWS
+        const unsigned chunk = static_cast<unsigned>(std::min<size_t>(room, size_t{INT_MAX}));
+        r = ::_read(fd, p + old, chunk);
+#else
         r = ::read(fd, p + old, room);
+#endif
         if (r < 0) err = errno;
         return old + (r > 0 ? static_cast<size_t>(r) : 0);
     });
@@ -194,7 +250,15 @@ ssize_t read_append(int fd, std::string& s, size_t min_room) {
 
 Result<std::string> read_file(const std::string& path, size_t max) {
     Fd fd = open_fd(path, O_RDONLY);
-    if (!fd) return fail_errno(path);
+    if (!fd) {
+#if VITALS_WINDOWS
+        if (errno == EACCES) {
+            DWORD attrs = ::GetFileAttributesA(path.c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) return fail_errno(path, EISDIR);
+        }
+#endif
+        return fail_errno(path);
+    }
     std::string out;
     for (;;) {
         ssize_t r = read_append(fd.get(), out);
@@ -214,7 +278,11 @@ std::optional<std::string> read_small(const std::string& path, size_t cap) {
     std::string buf(cap, '\0');
     size_t n = 0;
     while (n < cap) {
+#if VITALS_WINDOWS
+        ssize_t r = ::_read(fd.get(), buf.data() + n, static_cast<unsigned>(std::min<size_t>(cap - n, size_t{INT_MAX})));
+#else
         ssize_t r = ::pread(fd.get(), buf.data() + n, cap - n, static_cast<off_t>(n));
+#endif
         if (r < 0) {
             if (errno == EINTR) continue;
             return std::nullopt;
@@ -228,7 +296,12 @@ std::optional<std::string> read_small(const std::string& path, size_t cap) {
 
 Result<> write_all(int fd, std::string_view data) {
     while (!data.empty()) {
+#if VITALS_WINDOWS
+        const unsigned chunk = static_cast<unsigned>(std::min<size_t>(data.size(), size_t{INT_MAX}));
+        ssize_t r = ::_write(fd, data.data(), chunk);
+#else
         ssize_t r = ::write(fd, data.data(), data.size());
+#endif
         if (r < 0) {
             if (errno == EINTR) continue;
             return fail_errno("write");
@@ -239,15 +312,45 @@ Result<> write_all(int fd, std::string_view data) {
 }
 
 int fsync_full(int fd) {
-#ifdef __APPLE__
+#if VITALS_WINDOWS
+    return ::_commit(fd);
+#elif defined(__APPLE__)
     if (::fcntl(fd, F_FULLFSYNC) == 0) return 0;
-#endif
     return ::fsync(fd);
+#else
+    return ::fsync(fd);
+#endif
 }
 
 void fsync_dir(const std::string& dir) {
+#if VITALS_WINDOWS
+    (void)dir;
+#else
     Fd fd = open_fd(dir, O_RDONLY | O_DIRECTORY);
     if (fd) fsync_full(fd.get());
+#endif
+}
+
+Result<> rename_replace(const std::string& from, const std::string& to) {
+#if VITALS_WINDOWS
+    auto to_wide = [](const std::string& s) {
+        int n = ::MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+        std::wstring w(n > 0 ? static_cast<size_t>(n) : 1, L'\0');
+        if (n > 0) ::MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
+        return w;
+    };
+    std::wstring wfrom = to_wide(from), wto = to_wide(to);
+    for (int attempt = 0; attempt < 10; attempt++) {
+        if (::MoveFileExW(wfrom.c_str(), wto.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return {};
+        DWORD err = ::GetLastError();
+        if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED) break;
+        ::Sleep(5);
+    }
+    return fail("rename " + to, static_cast<int>(::GetLastError()));
+#else
+    if (::rename(from.c_str(), to.c_str()) != 0) return fail_errno("rename " + to);
+    return {};
+#endif
 }
 
 Result<> write_atomic(const std::string& dir, const std::string& name, std::string_view data) {
@@ -260,9 +363,13 @@ Result<> write_atomic(const std::string& dir, const std::string& name, std::stri
         rc = write_all(fd.get(), data);
         if (rc && fsync_full(fd.get()) != 0) rc = fail_errno("fsync " + tmp);
     }
-    if (rc && ::rename(tmp.c_str(), fin.c_str()) != 0) rc = fail_errno("rename " + fin);
+    if (rc) rc = rename_replace(tmp, fin);
     if (!rc) {
+#if VITALS_WINDOWS
+        ::_unlink(tmp.c_str());
+#else
         ::unlink(tmp.c_str());
+#endif
         return rc;
     }
     fsync_dir(dir);
@@ -271,20 +378,41 @@ Result<> write_atomic(const std::string& dir, const std::string& name, std::stri
 
 Result<> mkdirp(const std::string& path) {
     for (size_t i = 1; i <= path.size(); i++) {
+#if VITALS_WINDOWS
+        if (i == path.size() || path[i] == '/' || path[i] == '\\') {
+            if (i == 2 && path[1] == ':') continue;
+            std::string part = path.substr(0, i);
+            if (part.empty() || part == "\\" || part == "/") continue;
+            if (::_mkdir(part.c_str()) != 0 && errno != EEXIST) return fail_errno(part);
+        }
+#else
         if (i == path.size() || path[i] == '/') {
             std::string part = path.substr(0, i);
             if (::mkdir(part.c_str(), 0700) != 0 && errno != EEXIST) return fail_errno(part);
         }
+#endif
     }
     return {};
 }
 
-bool path_exists(const std::string& path) { return ::access(path.c_str(), F_OK) == 0; }
+bool path_exists(const std::string& path) {
+#if VITALS_WINDOWS
+    return ::_access(path.c_str(), 0) == 0;
+#else
+    return ::access(path.c_str(), F_OK) == 0;
+#endif
+}
 
 int64_t file_size(const std::string& path) {
+#if VITALS_WINDOWS
+    struct __stat64 st{};
+    if (::_stat64(path.c_str(), &st) != 0) return -1;
+    return static_cast<int64_t>(st.st_size);
+#else
     struct stat st{};
     if (::stat(path.c_str(), &st) != 0) return -1;
     return static_cast<int64_t>(st.st_size);
+#endif
 }
 
 std::optional<std::vector<std::string>> list_dir(const std::string& path) {
@@ -303,27 +431,54 @@ std::optional<std::vector<std::string>> list_dir(const std::string& path) {
 // ------------------------------------------------------------------ time
 
 int64_t now_s() {
+#if VITALS_WINDOWS
+    return now_ns() / 1000000000LL;
+#else
     timespec ts{};
     clock_gettime(CLOCK_REALTIME, &ts);
     return static_cast<int64_t>(ts.tv_sec);
+#endif
 }
 
 int64_t now_ns() {
+#if VITALS_WINDOWS
+    FILETIME ft{};
+    ::GetSystemTimePreciseAsFileTime(&ft);
+    const uint64_t t100 = (uint64_t{ft.dwHighDateTime} << 32) | ft.dwLowDateTime;
+    constexpr uint64_t kEpochDiff = 116444736000000000ULL;
+    return static_cast<int64_t>(t100 - kEpochDiff) * 100LL;
+#else
     timespec ts{};
     clock_gettime(CLOCK_REALTIME, &ts);
     return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+#endif
 }
 
 uint64_t mono_ns() {
+#if VITALS_WINDOWS
+    static const int64_t freq = [] {
+        LARGE_INTEGER f{};
+        ::QueryPerformanceFrequency(&f);
+        return f.QuadPart > 0 ? f.QuadPart : 1LL;
+    }();
+    LARGE_INTEGER c{};
+    ::QueryPerformanceCounter(&c);
+    return static_cast<uint64_t>((static_cast<unsigned __int128>(c.QuadPart) * 1000000000ULL) / static_cast<uint64_t>(freq));
+#else
     timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+#endif
 }
 
 void sleep_ms(uint64_t ms) {
+#if VITALS_WINDOWS
+    ::Sleep(static_cast<DWORD>(std::min<uint64_t>(ms, 0xFFFFFFFFULL)));
+#else
     timespec ts{static_cast<time_t>(ms / 1000), static_cast<long>((ms % 1000) * 1000000)};
     while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
     }
+#endif
 }
 
 std::optional<int64_t> parse_duration(std::string_view s) {
@@ -382,19 +537,38 @@ std::optional<int64_t> parse_time(std::string_view s, int64_t now) {
 std::string fmt_local(int64_t t) {
     // Years 0..9999 only (as Zig sys.localTm): times can come from another
     // host or from disk.
-    time_t tt = static_cast<time_t>(clamp_i64(t, -62'167'219'200 + 86400, 253'402'300'799 - 86400));
     std::tm tm{};
+#if VITALS_WINDOWS
+    time_t tt = static_cast<time_t>(clamp_i64(t, 0, 32535215999LL));
+    localtime_s(&tm, &tt);
+#else
+    time_t tt = static_cast<time_t>(clamp_i64(t, -62'167'219'200 + 86400, 253'402'300'799 - 86400));
     localtime_r(&tt, &tm);
+#endif
     return std::format("{:04}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min);
 }
 
 std::string hostname_short() {
+#if VITALS_WINDOWS
+    char buf[256];
+    DWORD n = sizeof buf;
+    if (!::GetComputerNameExA(ComputerNameDnsHostname, buf, &n)) {
+        std::string s = getenv_or("COMPUTERNAME", "localhost");
+        for (char& c : s)
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        return s;
+    }
+    std::string s(buf, n);
+    if (auto dot = s.find('.'); dot != std::string::npos) s.resize(dot);
+    return s;
+#else
     char buf[256];
     if (::gethostname(buf, sizeof buf) != 0) return "localhost";
     buf[sizeof buf - 1] = 0;
     std::string s = buf;
     if (auto dot = s.find('.'); dot != std::string::npos) s.resize(dot);
     return s;
+#endif
 }
 
 std::string getenv_or(const char* name, std::string_view dflt) {
@@ -402,7 +576,16 @@ std::string getenv_or(const char* name, std::string_view dflt) {
     return v ? std::string(v) : std::string(dflt);
 }
 
-std::string home_path(std::string_view rel) { return getenv_or("HOME", "/tmp") + "/" + std::string(rel); }
+std::string home_path(std::string_view rel) {
+#if VITALS_WINDOWS
+    const char* h = std::getenv("USERPROFILE");
+    if (!h || !*h) h = std::getenv("HOME");
+    if (!h || !*h) h = std::getenv("TEMP");
+    return std::string(h ? h : ".") + "/" + std::string(rel);
+#else
+    return getenv_or("HOME", "/tmp") + "/" + std::string(rel);
+#endif
+}
 
 // ------------------------------------------------------------------ text
 

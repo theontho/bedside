@@ -278,7 +278,7 @@ pub const Batch = struct {
                 var fbuf: [1024]u8 = undefined;
                 const tmp = try sys.fmtz(&tbuf, "{s}/.tmp-{s}", .{ p.dir, p.name });
                 const final = try sys.fmtz(&fbuf, "{s}/{s}", .{ p.dir, p.name });
-                if (sys.c.rename(tmp.ptr, final.ptr) != 0) return sys.errnoErr();
+                try sys.renameFile(tmp, final);
             }
             for (b.pending.items, 0..) |p, i| {
                 if (std.mem.eql(u8, p.dir, raw_dir) != raw) continue;
@@ -558,7 +558,7 @@ pub fn preserveCorrupt(dir: []const u8, start: i64) void {
     var b: [1024]u8 = undefined;
     const from = sys.fmtz(&a, "{s}/{d}.vch", .{ dir, start }) catch return;
     const to = sys.fmtz(&b, "{s}/{d}.vch.bad", .{ dir, start }) catch return;
-    _ = sys.c.rename(from.ptr, to.ptr);
+    sys.renameFile(from, to) catch {};
 }
 
 // ---------------------------------------------------------------- retention
@@ -734,7 +734,7 @@ const testing = std.testing;
 
 pub fn tmpDir(buf: []u8, tag: []const u8) ![]const u8 {
     const base = sys.getenv("TMPDIR") orelse "/tmp";
-    const p = try std.fmt.bufPrint(buf, "{s}/vitals-test-{s}-{d}-{d}", .{ std.mem.trimEnd(u8, base, "/"), tag, sys.c.getpid(), @as(u64, @truncate(sys.monoNs())) });
+    const p = try std.fmt.bufPrint(buf, "{s}/vitals-test-{s}-{d}-{d}", .{ std.mem.trimEnd(u8, base, "/"), tag, sys.pid(), @as(u64, @truncate(sys.monoNs())) });
     try sys.mkdirp(p);
     return p;
 }

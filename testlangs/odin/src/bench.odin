@@ -1,8 +1,6 @@
 // Development: collector cost per sample (`vitals bench-sample [-n N] [--sleep-ms MS]`).
 package vitals
 
-import "core:sys/posix"
-
 bench_sample :: proc(args: ^Args) {
 	n := 20
 	if v, ok := args_opt(args, "-n").?; ok {
@@ -25,8 +23,7 @@ bench_sample :: proc(args: ^Args) {
 	sample_reset(&s, reg_count(&reg), now())
 	collector_sample(&col, &s)
 	t0 := mono_ns()
-	r0: posix.rusage
-	posix.getrusage(.SELF, &r0)
+	c0 := process_cpu_us()
 	for _ in 0 ..< n {
 		sleep_ms(pause)
 		sample_reset(&s, reg_count(&reg), now())
@@ -34,9 +31,7 @@ bench_sample :: proc(args: ^Args) {
 		free_all(context.temp_allocator)
 	}
 	el := mono_ns() - t0 - u64(n) * pause * 1_000_000
-	r1: posix.rusage
-	posix.getrusage(.SELF, &r1)
-	cpu_us := (i64(r1.ru_utime.tv_sec) - i64(r0.ru_utime.tv_sec) + i64(r1.ru_stime.tv_sec) - i64(r0.ru_stime.tv_sec)) * 1_000_000 + (i64(r1.ru_utime.tv_usec) - i64(r0.ru_utime.tv_usec)) + (i64(r1.ru_stime.tv_usec) - i64(r0.ru_stime.tv_usec))
+	cpu_us := process_cpu_us() - c0
 	out := out_make()
 	defer out_destroy(&out)
 	out_printf(&out, "%d series, %d samples, avg %d us/sample wall, %d us/sample CPU\n", reg_count(&reg), n, el / u64(n) / 1000, cpu_us / i64(n))

@@ -251,7 +251,7 @@ public static class Program
 
     static int OptInt(Args a, string name, int def) => a.Opt(name) is string s && B.ParseU64(s) is ulong v && v <= int.MaxValue ? (int)v : def;
 
-    static ulong ThreadCpuNs() => (ulong)Libc.ClockNs(Libc.CLOCK_THREAD_CPUTIME_ID);
+    static ulong ThreadCpuNs() => Sys.ThreadCpuNs();
 
     /// Development: CPU per process scan and per `p` answer.
     static void BenchProcs(Args args)
@@ -316,13 +316,10 @@ public static class Program
         o.Flush();
     }
 
-    static unsafe (long user, long sys) Rusage()
+    static (long user, long sys) Rusage()
     {
-        // struct rusage starts with ru_utime and ru_stime (timeval: 2 x 8 bytes)
-        byte* ru = stackalloc byte[256];
-        Libc.getrusage(0, ru);
-        long* p = (long*)ru;
-        return (p[0] * 1000000 + p[1], p[2] * 1000000 + p[3]);
+        var (u, s, _) = Sys.Rusage();
+        return (u, s);
     }
 
     static void BenchSample(Args args)

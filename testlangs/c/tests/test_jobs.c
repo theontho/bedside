@@ -1,7 +1,9 @@
 /* Job files (every platform) and, on Linux, the tracker against a fake
  * cgroup tree and agent-coord state.json. */
 #include <signal.h>
+#ifndef _WIN32
 #include <sys/wait.h>
+#endif
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>

@@ -892,6 +892,16 @@ public static partial class Tui
                 int fl = Libc.fcntl(Wake[1], Libc.F_GETFL, 0);
                 Libc.fcntl(Wake[1], Libc.F_SETFL, fl | Libc.O_NONBLOCK);
             }
+            int keysFd = 0;
+            if (Sys.IsWindows)
+            {
+                int* kfds = stackalloc int[2];
+                if (Libc.pipe(kfds) == 0)
+                {
+                    keysFd = kfds[0];
+                    Win.Console.SpawnReader(kfds[1], Wake[1]);
+                }
+            }
             InstallSignals();
             ConnectHost();
             ulong nextLocalNs = Sys.MonoNs() + 300UL * 1_000_000;
@@ -900,6 +910,8 @@ public static partial class Tui
             var pfds = new PollFd[3 + FleetM.MaxHosts];
             var kb = new byte[ReadMax];
             var wb = new byte[64];
+            try
+            {
             while (!QuitFlag)
             {
                 var ssz = T.Size();
@@ -944,7 +956,7 @@ public static partial class Tui
                 // stdin, wake pipe, the main connection (fd -1 when there is
                 // none: poll skips it), then the fleet view's connections
                 int np = 0;
-                pfds[np++] = new PollFd { fd = 0, events = Libc.POLLIN };
+                pfds[np++] = new PollFd { fd = keysFd, events = Libc.POLLIN };
                 pfds[np++] = new PollFd { fd = Wake[0], events = Libc.POLLIN };
                 pfds[np++] = new PollFd { fd = Conn != null ? Conn.Fd : -1, events = Libc.POLLIN };
                 if (Fleet is FleetM f0) np += f0.Fds(pfds.AsSpan(3));
@@ -968,7 +980,7 @@ public static partial class Tui
                 if ((pfds[0].revents & Libc.POLLIN) != 0)
                 {
                     nint n;
-                    fixed (byte* p = kb) n = Libc.read(0, p, kb.Length);
+                    fixed (byte* p = kb) n = Libc.read(keysFd, p, kb.Length);
                     if (n < 0 && Libc.Errno == Libc.EINTR) continue; // ^Z and back, a resize
                     if (n <= 0) break;
                     if (OnKeys(kb.AsSpan(0, (int)n))) dirty = true;
@@ -1028,6 +1040,11 @@ public static partial class Tui
                     nextLocalNs = Sys.MonoNs() + (ulong)IntervalS * 1_000_000_000;
                     dirty = true;
                 }
+            }
+            }
+            finally
+            {
+                if (keysFd > 0) Sys.Close(keysFd);
             }
         }
 

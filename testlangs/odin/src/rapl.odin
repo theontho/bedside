@@ -91,7 +91,7 @@ rapl_try_helper :: proc(r: ^Rapl, path: string) -> bool {
 		posix.close(p_in[1])
 		return false
 	}
-	for fd in ([4]posix.FD{p_in[0], p_in[1], p_out[0], p_out[1]}) do set_cloexec(fd)
+	for fd in ([4]posix.FD{p_in[0], p_in[1], p_out[0], p_out[1]}) do sock_set_cloexec(fd)
 	cpath := cz(path)
 	argv := [2]cstring{cpath, nil}
 	envp := [1]cstring{nil}

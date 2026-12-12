@@ -568,9 +568,43 @@ fn listMac(out: []Mnt, store: [][path_max]u8) []Mnt {
     return out[0..n];
 }
 
+fn listWindows(out: []Mnt, store: [][path_max]u8) []Mnt {
+    var wbuf: [512]u16 = undefined;
+    const len = sys.win.GetLogicalDriveStringsW(wbuf.len, &wbuf);
+    if (len == 0 or len > wbuf.len) return out[0..0];
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < len and wbuf[i] != 0 and n < out.len) {
+        var j = i;
+        while (j < len and wbuf[j] != 0) : (j += 1) {}
+        const root: [*:0]const u16 = @ptrCast(&wbuf[i]);
+        if (sys.win.GetDriveTypeW(root) == sys.win.DRIVE_FIXED) {
+            var avail: u64 = 0;
+            var total: u64 = 0;
+            var free: u64 = 0;
+            if (sys.win.GetDiskFreeSpaceExW(root, &avail, &total, &free) != 0 and total > 0) {
+                var mbuf: [32]u8 = undefined;
+                const mnt = sys.win.fromWide(&mbuf, wbuf[i..j]);
+                const key = if (mnt.len >= 1) mnt[0..1] else mnt;
+                out[n] = .{
+                    .key = keep(&store[2 * n], key),
+                    .mount = keep(&store[2 * n + 1], mnt),
+                    .size = total,
+                    .avail = avail,
+                    .used = total -| free,
+                };
+                n += 1;
+            }
+        }
+        i = j + 1;
+    }
+    return out[0..n];
+}
+
 fn list(out: []Mnt, store: [][path_max]u8) []Mnt {
     if (comptime sys.is_linux) return listLinux(out, store);
     if (comptime sys.is_macos) return listMac(out, store);
+    if (comptime sys.is_windows) return listWindows(out, store);
     return out[0..0];
 }
 

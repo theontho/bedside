@@ -20,6 +20,8 @@ import series
 when defined(linux):
   import std/posix
   import sys
+elif defined(windows):
+  import sys, winapi
 
 const
   maxFs* = 32
@@ -351,6 +353,27 @@ elif defined(macosx):
       let bfree = uint64(st.f_bfree)
       result.add Mnt(key: key, mount: mnt, size: mulSat(blocks, bs), avail: mulSat(uint64(st.f_bavail), bs),
                      used: mulSat(if blocks > bfree: blocks - bfree else: 0, bs))
+
+# ------------------------------------------------------------------ Windows
+
+elif defined(windows):
+  proc listOs(): seq[Mnt] =
+    var buf: array[512, uint16]
+    let n = int(GetLogicalDriveStringsW(DWORD(buf.len), addr buf[0]))
+    if n <= 0 or n > buf.len: return
+    var i = 0
+    while i < n and buf[i] != 0'u16:
+      var j = i
+      while j < n and buf[j] != 0'u16: inc j
+      let dt = GetDriveTypeW(addr buf[i])
+      if dt == DRIVE_FIXED or dt == DRIVE_REMOVABLE:
+        var avail, total, free: uint64
+        if GetDiskFreeSpaceExW(addr buf[i], addr avail, addr total, addr free) != 0 and total > 0:
+          let root = fromWide(addr buf[i], j - i)
+          let label = if root.len >= 2 and root[1] == ':': $toLowerAscii(root[0]) else: sanitize(root)
+          result.add Mnt(key: label, mount: root, size: total, avail: avail,
+                         used: if total > free: total - free else: 0'u64)
+      i = j + 1
 
 # ------------------------------------------------------------------ common
 

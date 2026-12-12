@@ -470,6 +470,9 @@ export class Scanner {
   netOk = false;
   private argsBuf: Buffer | null = null;
   private idx = new Uint32Array(1024);
+  // Windows
+  private winBufState = { buf: new Uint8Array(0) };
+  private winNames = new Map<number, string>();
 
   /** `root`: the proc file system (a fake one in tests) */
   constructor(private readonly root = "/proc") {
@@ -550,7 +553,7 @@ export class Scanner {
 
   /** Sort keys this host can answer. */
   keys(): boolean[] {
-    return [true, true, true, sys.isMacos && this.netOk, true];
+    return [true, true, true, sys.isMacos && this.netOk, !sys.isWindows];
   }
 
   keysText(): string {
@@ -593,6 +596,7 @@ export class Scanner {
     this.gen++;
     if (sys.isLinux) this.scanLinux(dt, cpuW);
     else if (sys.isMacos) this.scanMac(dt);
+    else if (sys.isWindows) this.scanWindows(dt);
     // processes that are gone
     for (const [pid, p] of this.prev) {
       if (p.gen !== this.gen) {
@@ -826,6 +830,34 @@ export class Scanner {
     }
   }
 
+  private scanWindows(dt: number): void {
+    const w = require("./win32.ts") as typeof import("./win32.ts");
+    const gen = this.gen;
+    this.winNames.clear();
+    w.scanProcs(this.winBufState, (p) => {
+      const i = this.push(p.pid);
+      this.mem.a[i] = p.mem;
+      if (p.name.length > 0) this.winNames.set(p.pid, sys.utf8Prefix(p.name, 32));
+      let old = this.prev.get(p.pid);
+      if (old && old.gen === gen - 1 && old.start === p.start && dt > 0) {
+        this.cpu.a[i] = Math.fround((Math.max(p.cpuNs - old.cpu, 0) / 1e9 / dt) * 100);
+        this.rd.a[i] = Math.max(p.rd - Math.max(old.rd, 0), 0) / dt;
+        this.wr.a[i] = Math.max(p.wr - Math.max(old.wr, 0), 0) / dt;
+      }
+      if (!old) {
+        old = { gen, start: p.start, cpu: p.cpuNs, rd: p.rd, wr: p.wr, energy: -1, io_denied: false, fd: -1, ioFd: -1, idx: i };
+        this.prev.set(p.pid, old);
+      } else {
+        old.gen = gen;
+        old.start = p.start;
+        old.cpu = p.cpuNs;
+        old.rd = p.rd;
+        old.wr = p.wr;
+        old.idx = i;
+      }
+    });
+  }
+
   /** Per-process network bytes from one run of nettop (macOS), in the
    * background: its rates show from the next answer on. Its counters are
    * per open socket, so a closed socket lowers a total: such deltas count
@@ -966,6 +998,11 @@ export class Scanner {
           const mib = new Int32Array([1, 49, pid]); // CTL_KERN, KERN_PROCARGS2
           if (d.libc.sysctl(mib, 3, this.argsBuf, len, null, 0) === 0) argv = procArgs2(this.argsBuf.subarray(0, Number(len[0]!)));
         }
+      } else if (sys.isWindows) {
+        const w = require("./win32.ts") as typeof import("./win32.ts");
+        name = this.winNames.get(pid) ?? "";
+        user = sys.utf8Prefix(w.procUserOf(pid), 23);
+        if (args) argv = sys.utf8Prefix(w.procCmdline(pid), 512);
       }
       s += rowText(pid, user, nn(this.cpu, i), nn(this.mem, i), nn(this.rd, i), nn(this.wr, i), nn(this.rx, i), nn(this.tx, i), nn(this.watts, i), name, argv);
     }

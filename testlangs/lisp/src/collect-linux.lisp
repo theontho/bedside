@@ -140,6 +140,7 @@ no bare fork)."
           (collect-linux-rapl-pid r) (sb-ext:process-pid p)
           (collect-linux-rapl-to r) (sb-sys:fd-stream-fd (sb-ext:process-input p))
           (collect-linux-rapl-from r) (sb-sys:fd-stream-fd (sb-ext:process-output p)))
+    #-win32
     (dolist (fd (list (collect-linux-rapl-to r) (collect-linux-rapl-from r)))
       (ignore-errors (sb-posix:fcntl fd sb-posix:f-setfd 1)))
     (multiple-value-bind (s e) (collect-linux-rapl-read-line r)
@@ -167,7 +168,8 @@ line trimmed of \" \\r\" in the rapl line buffer, or nil."
           do (fill pb 0)
              (setf (aref pb 0) (ldb (byte 8 0) fd) (aref pb 1) (ldb (byte 8 8) fd)
                    (aref pb 2) (ldb (byte 8 16) fd) (aref pb 3) (ldb (byte 8 24) fd)
-                   (aref pb 4) +pollin+)
+                   (aref pb 4) (ldb (byte 8 0) +pollin+))
+             #-win32
              (when (<= (with-octets-sap (p pb) (%poll p 1 500)) 0) (return-from collect-linux-rapl-read-line nil))
              (let ((k (zcatch (sys-read fd buf n) -1)))
                (when (<= k 0) (return-from collect-linux-rapl-read-line nil))
@@ -192,7 +194,7 @@ line trimmed of \" \\r\" in the rapl line buffer, or nil."
       (ignore-errors (close (sb-ext:process-output p))))
     (setf (collect-linux-rapl-to r) -1 (collect-linux-rapl-from r) -1)
     (when (> (collect-linux-rapl-pid r) 0)
-      (ignore-errors (sb-posix:kill (collect-linux-rapl-pid r) sb-posix:sigterm))
+      #-win32 (ignore-errors (sb-posix:kill (collect-linux-rapl-pid r) sb-posix:sigterm))
       (when p (ignore-errors (sb-ext:process-wait p)) (ignore-errors (sb-ext:process-close p))))
     (setf (collect-linux-rapl-proc r) nil (collect-linux-rapl-pid r) -1 (collect-linux-rapl-mode r) :none)))
 

@@ -223,12 +223,12 @@ cmd_recode :: proc(in_path: string, out_path: string) -> bool {
 		}
 	}
 	if len(out_path) > 0 {
-		fd, e2 := open_flags(out_path, {.WRONLY, .CREAT, .TRUNC}, {.IRUSR, .IWUSR})
+		fd, e2 := open_write_trunc(out_path)
 		if e2 == .None {
 			write_all(fd, res)
 			fd_close(fd)
 		}
 	}
-	write_str(1, tprintf("%s: %s (%d bytes in, %d out)\n", in_path, same ? "identical" : "DIFFERENT", len(data), len(res)))
+	write_str(FD_STDOUT, tprintf("%s: %s (%d bytes in, %d out)\n", in_path, same ? "identical" : "DIFFERENT", len(data), len(res)))
 	return same
 }

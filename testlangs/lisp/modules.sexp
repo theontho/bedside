@@ -3,6 +3,7 @@
 "package"
 "base"
 "zigfmt"
+("win32" :win32)
 "sys"
 "net"
 "codec"
@@ -21,6 +22,7 @@
 ("darwin" :darwin)
 "collect-linux"
 ("collect-macos" :darwin)
+("collect-windows" :win32)
 "collect"
 "jobs"
 "daemon"

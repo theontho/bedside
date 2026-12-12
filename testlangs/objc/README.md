@@ -137,7 +137,8 @@ The binary is `~/.local/bin/vitals-objc`. Example:
 `vitals-objc --host 100.64.0.2:7785`, or `vitals-zig --host 100.64.0.2:7785`.
 
 See `docs/COMPARISON.md` for how the Objective-C version compares with the
-Zig, Rust, Odin and C versions.
+Zig, Rust, Odin and C versions, and `docs/WINDOWS.md` for the native Windows 11
+evaluation and toolchain/runtime blocker.
 
 ## License
 

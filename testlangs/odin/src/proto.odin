@@ -7,7 +7,6 @@ package vitals
 import "core:c"
 import "core:mem"
 import "core:strings"
-import "core:sys/posix"
 
 MAX_FRAME :: u32(16 << 20)
 PROTO_VERSION :: 1
@@ -148,19 +147,6 @@ encode_query :: proc(b: ^Buf, start: i64, stop: i64, step: u32, names: []string)
 
 // ---------------------------------------------------------------- connections
 
-set_nonblock :: proc(fd: posix.FD, on: bool = true) {
-	fl := posix.fcntl(fd, .GETFL)
-	if on {
-		posix.fcntl(fd, .SETFL, c.int(fl | posix.O_NONBLOCK))
-	} else {
-		posix.fcntl(fd, .SETFL, c.int(fl & ~c.int(posix.O_NONBLOCK)))
-	}
-}
-
-set_cloexec :: proc(fd: posix.FD) {
-	posix.fcntl(fd, .SETFD, c.int(posix.FD_CLOEXEC))
-}
-
 split_host_port :: proc(addr: string) -> (host: string, port: string) {
 	host = addr
 	port = "7777"
@@ -172,67 +158,15 @@ split_host_port :: proc(addr: string) -> (host: string, port: string) {
 	return
 }
 
-// Connect to "unix:/path", "/path" or "host:port" (default port 7777).
-proto_connect :: proc(addr: string) -> (posix.FD, bool) {
-	path := addr
-	if strings.has_prefix(addr, "unix:") do path = addr[5:]
-	if len(path) > 0 && (path[0] == '/' || path[0] == '.') do return connect_unix(path)
-	host, port := split_host_port(addr)
-	hints: posix.addrinfo
-	hints.ai_socktype = .STREAM
-	res: ^posix.addrinfo
-	if posix.getaddrinfo(cz(host), cz(port), &hints, &res) != nil do return -1, false
-	defer posix.freeaddrinfo(res)
-	for ai := res; ai != nil; ai = ai.ai_next {
-		fd := posix.socket(ai.ai_family, .STREAM)
-		if fd < 0 do continue
-		if connect_timeout(fd, ai.ai_addr, ai.ai_addrlen, 3000) {
-			set_cloexec(fd)
-			return fd, true
-		}
-		posix.close(fd)
-	}
-	return -1, false
-}
-
-@(private = "file")
-connect_timeout :: proc(fd: posix.FD, addr: ^posix.sockaddr, ln: posix.socklen_t, ms: c.int) -> bool {
-	set_nonblock(fd, true)
-	defer set_nonblock(fd, false)
-	if posix.connect(fd, addr, ln) == .OK do return true
-	if posix.errno() != .EINPROGRESS do return false
-	pfd := [1]posix.pollfd{{fd = fd, events = {.OUT}}}
-	if posix.poll(&pfd[0], 1, ms) <= 0 do return false
-	err: c.int = 0
-	elen := posix.socklen_t(size_of(c.int))
-	posix.getsockopt(fd, posix.SOL_SOCKET, .ERROR, &err, &elen)
-	return err == 0
-}
-
-unix_addr :: proc(path: string) -> (sa: posix.sockaddr_un, ok: bool) {
-	sa.sun_family = .UNIX
-	if len(path) >= len(sa.sun_path) do return sa, false
-	for i in 0 ..< len(path) do sa.sun_path[i] = c.char(path[i])
-	return sa, true
-}
-
-@(private = "file")
-connect_unix :: proc(path: string) -> (posix.FD, bool) {
-	sa, ok := unix_addr(path)
-	if !ok do return -1, false
-	fd := posix.socket(.UNIX, .STREAM)
-	if fd < 0 do return -1, false
-	if posix.connect(fd, cast(^posix.sockaddr)&sa, posix.socklen_t(size_of(sa))) != .OK {
-		posix.close(fd)
-		return -1, false
-	}
-	set_cloexec(fd)
-	return fd, true
+// Connect to "unix:/path", "/path", "\\.\pipe\..." or "host:port" (default port 7777).
+proto_connect :: proc(addr: string) -> (Sock, bool) {
+	if is_local_socket_addr(addr) do return local_connect(addr)
+	return sock_connect_tcp(addr, 3000)
 }
 
 // Blocking frame reader for clients.
 Conn :: struct {
-	fd:     posix.FD,
+	fd:     Sock,
 	input:  [dynamic]u8,
 	start:  int,
 	// a write failed (EPIPE: the daemon closed first): the connection is lost
@@ -249,12 +183,12 @@ Conn_Error :: enum {
 }
 
 conn_destroy :: proc(cn: ^Conn) {
-	posix.close(cn.fd)
+	sock_close(cn.fd)
 	delete(cn.input)
 }
 
 conn_send :: proc(cn: ^Conn, data: []u8) -> bool {
-	if write_all(cn.fd, data) == .None do return true
+	if sock_write_all(cn.fd, data) == .None do return true
 	cn.broken = true
 	return false
 }
@@ -284,22 +218,24 @@ conn_fill :: proc(cn: ^Conn, timeout_ms: c.int) -> Conn_Error {
 		resize(&cn.input, rest)
 		cn.start = 0
 	}
-	pfd := [1]posix.pollfd{{fd = cn.fd, events = {.IN}}}
-	pr := posix.poll(&pfd[0], 1, timeout_ms)
+	pfd := [1]Poll_Fd{pollfd_make(cn.fd, true, false)}
+	pr := sock_poll(pfd[:], timeout_ms)
 	if pr == 0 do return .Timeout
 	if pr < 0 do return .Interrupted
 	old := len(cn.input)
-	// grow geometrically and without zeroing: a fixed 64 KiB step and a
-	// zeroing resize made reading one large answer quadratic
 	if cap(cn.input) - old < 65536 do reserve(&cn.input, old + 65536 + cap(cn.input))
 	non_zero_resize(&cn.input, cap(cn.input))
 	room := len(cn.input) - old
-	k := posix.read(cn.fd, raw_data(cn.input[old:]), c.size_t(room))
-	if k <= 0 {
+	k, wb, err := sock_read(cn.fd, cn.input[old:old + room])
+	if wb {
+		resize(&cn.input, old)
+		return .Timeout
+	}
+	if err || k <= 0 {
 		resize(&cn.input, old)
 		return .Closed
 	}
-	resize(&cn.input, old + int(k))
+	resize(&cn.input, old + k)
 	return .None
 }
 

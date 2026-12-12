@@ -2,8 +2,12 @@
 ## fleet, jobsview and tui, plus hostile daemon frames (direct and through a
 ## fake daemon on a unix socket). Any Defect fails the run.
 
-import std/[unittest, strutils, math, posix, os, tables]
+import std/[unittest, strutils, math, os, tables]
 import ../src/[sys, term, graph, btheme, config, proto, store, series, keys, hits, panelstate]
+when isWindows:
+  import ../src/winapi
+else:
+  import std/posix
 from ../src/procs import keyMem
 import ../src/btop {.all.}
 import ../src/fleet {.all.}
@@ -19,7 +23,13 @@ proc screenHas(sc: Screen, needle: string): bool =
     if needle in line: return true
   false
 
-proc devNull(): cint = posix.open("/dev/null", O_WRONLY)
+proc devNull(): cint =
+  when isWindows: -1.cint
+  else: posix.open("/dev/null", O_WRONLY)
+
+proc closeNull(fd: cint) =
+  when not isWindows:
+    if fd >= 0: discard posix.close(fd)
 
 # ---------------------------------------------------------------- term
 
@@ -30,7 +40,7 @@ suite "term":
     s.clear()
     discard s.text(0, 0, "hello", stBold, 10)
     let fd = devNull()
-    defer: discard posix.close(fd)
+    defer: closeNull(fd)
     check s.flush(fd) > 20
     s.clear()
     discard s.text(0, 0, "hello", stBold, 10)
@@ -714,67 +724,68 @@ suite "hostile frames":
       drawAll(app)
     check true
 
-  test "fake daemon serving hostile frames over a unix socket":
-    let dir = getTempDir() / "vitals-nim-tui-test-" & $getpid()
-    discard mkdirp(dir)
-    let sock = dir / "sock"
-    let lfd = socket(AF_UNIX, SOCK_STREAM, 0)
-    var sa: UnixSockAddr
-    check unixAddr(sock, sa)
-    check bindSocket(lfd, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) == 0
-    check listen(lfd, 4) == 0
-    let pid = fork()
-    if pid == 0:
-      # child: answer each connection with hostile frames, then hang up
-      for round in 0 ..< 6:
-        let c = accept(lfd, nil, nil)
-        if c.int < 0: break
-        var fr = ""
-        var at = frameBegin(fr, respInfo)
-        fr.add hostileInfo
-        frameEnd(fr, at)
-        at = frameBegin(fr, respDirectory)
-        fr.add dirFrame(hostileNames)
-        frameEnd(fr, at)
-        at = frameBegin(fr, respLive)
-        var vals: seq[int32]
-        for i in 0 ..< hostileNames.len: vals.add int32(round * 1000 - 7)
-        fr.add liveFrame(high(int64), vals)
-        frameEnd(fr, at)
-        var res = newResult(["cpu", "c.0", "n.rx", "d.u"], high(int64) - 10, high(int64) - 10, 1, "raw")
-        encodeResult(fr, res)
-        at = frameBegin(fr, respJobs)
-        fr.add "{\"live\":[{\"spark\":[-9,-9]}]}"
-        frameEnd(fr, at)
-        if round mod 2 == 1:
-          fr.addU32(0xffffffff'u32)  # absurd frame length
-        discard writeAllFd(cint(c), fr)
-        sleepMs(300)
-        discard posix.close(cint(c))
-      quit(0)
-    var cfg = defaultConfig()
-    cfg.socket = sock
-    cfg.dataDir = dir
-    for zoom in [0, 2, 4]:
-      for jobs in [false, true]:
-        let app = newTuiApp(cfg)
-        app.hosts.add Host(name: "local", address: sock)
-        app.mode = ViewMode(zoom)
-        app.showJobs = jobs
-        let saved = dup(1)
-        let nul = devNull()
-        discard dup2(nul, 1)
-        discard app.dump("80x24", false, TuiOpts())
-        discard dup2(saved, 1)
-        discard posix.close(nul)
-        discard posix.close(saved)
-        app.closeConn()
-    var st: cint
-    discard kill(pid, SIGTERM)
-    discard waitpid(pid, st, 0)
-    discard posix.close(lfd)
-    rmTree(dir)
-    check true
+  when not isWindows:
+    test "fake daemon serving hostile frames over a unix socket":
+      let dir = getTempDir() / "vitals-nim-tui-test-" & $getpid()
+      discard mkdirp(dir)
+      let sock = dir / "sock"
+      let lfd = socket(AF_UNIX, SOCK_STREAM, 0)
+      var sa: UnixSockAddr
+      check unixAddr(sock, sa)
+      check bindSocket(lfd, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) == 0
+      check listen(lfd, 4) == 0
+      let pid = fork()
+      if pid == 0:
+        # child: answer each connection with hostile frames, then hang up
+        for round in 0 ..< 6:
+          let c = accept(lfd, nil, nil)
+          if c.int < 0: break
+          var fr = ""
+          var at = frameBegin(fr, respInfo)
+          fr.add hostileInfo
+          frameEnd(fr, at)
+          at = frameBegin(fr, respDirectory)
+          fr.add dirFrame(hostileNames)
+          frameEnd(fr, at)
+          at = frameBegin(fr, respLive)
+          var vals: seq[int32]
+          for i in 0 ..< hostileNames.len: vals.add int32(round * 1000 - 7)
+          fr.add liveFrame(high(int64), vals)
+          frameEnd(fr, at)
+          var res = newResult(["cpu", "c.0", "n.rx", "d.u"], high(int64) - 10, high(int64) - 10, 1, "raw")
+          encodeResult(fr, res)
+          at = frameBegin(fr, respJobs)
+          fr.add "{\"live\":[{\"spark\":[-9,-9]}]}"
+          frameEnd(fr, at)
+          if round mod 2 == 1:
+            fr.addU32(0xffffffff'u32)  # absurd frame length
+          discard writeAllFd(cint(c), fr)
+          sleepMs(300)
+          discard posix.close(cint(c))
+        quit(0)
+      var cfg = defaultConfig()
+      cfg.socket = sock
+      cfg.dataDir = dir
+      for zoom in [0, 2, 4]:
+        for jobs in [false, true]:
+          let app = newTuiApp(cfg)
+          app.hosts.add Host(name: "local", address: sock)
+          app.mode = ViewMode(zoom)
+          app.showJobs = jobs
+          let saved = dup(1)
+          let nul = devNull()
+          discard dup2(nul, 1)
+          discard app.dump("80x24", false, TuiOpts())
+          discard dup2(saved, 1)
+          discard posix.close(nul)
+          discard posix.close(saved)
+          app.closeConn()
+      var st: cint
+      discard kill(pid, SIGTERM)
+      discard waitpid(pid, st, 0)
+      discard posix.close(lfd)
+      rmTree(dir)
+      check true
 
 # ---------------------------------------------------------------- Zig main 8b786d5 additions
 
@@ -1053,33 +1064,34 @@ suite "input (Zig main)":
     discard app.onKeys("q")
     check quitFlag
 
-  test "after a reconnect the status says so until data arrives":
-    let app = fakeApp(false)
-    let path = "/tmp/vitals-nim-test-stall-" & $getpid() & ".sock"
-    discard unlink(path.cstring)
-    defer: discard unlink(path.cstring)
-    let lfd = posix.socket(AF_UNIX, SOCK_STREAM, 0)
-    defer: discard posix.close(cint(lfd))
-    var sa: UnixSockAddr
-    check unixAddr(path, sa)
-    check bindSocket(lfd, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) == 0
-    check listen(lfd, 4) == 0
-    app.hosts[0].address = path
-    app.loaded = 0
-    app.haveData = true
-    app.connLost("went silent")
-    app.connectHost()
-    check app.hasConn
-    check "waiting for data" in app.statusMsg
-    # the first live frame clears it
-    app.onLive(liveFrame(1_800_000_000, []))
-    check app.statusMsg.len == 0
-    # a host switch (not a retry) starts with an empty status line
-    app.setStatus("x")
-    app.loaded = 1
-    app.connectHost()
-    check app.statusMsg.len == 0
-    app.closeConn()
+  when not isWindows:
+    test "after a reconnect the status says so until data arrives":
+      let app = fakeApp(false)
+      let path = "/tmp/vitals-nim-test-stall-" & $getpid() & ".sock"
+      discard unlink(path.cstring)
+      defer: discard unlink(path.cstring)
+      let lfd = posix.socket(AF_UNIX, SOCK_STREAM, 0)
+      defer: discard posix.close(cint(lfd))
+      var sa: UnixSockAddr
+      check unixAddr(path, sa)
+      check bindSocket(lfd, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) == 0
+      check listen(lfd, 4) == 0
+      app.hosts[0].address = path
+      app.loaded = 0
+      app.haveData = true
+      app.connLost("went silent")
+      app.connectHost()
+      check app.hasConn
+      check "waiting for data" in app.statusMsg
+      # the first live frame clears it
+      app.onLive(liveFrame(1_800_000_000, []))
+      check app.statusMsg.len == 0
+      # a host switch (not a retry) starts with an empty status line
+      app.setStatus("x")
+      app.loaded = 1
+      app.connectHost()
+      check app.statusMsg.len == 0
+      app.closeConn()
 
   test "scrolling back stops at the longest retention":
     let app = fakeApp(false)
@@ -1304,33 +1316,34 @@ suite "input (Zig main)":
     tm.enterTty(true)
     check not tm.mouseActive
 
-  test "terminal modes: mouse on only on a terminal, always off on leave":
-    var fds: array[2, cint]
-    check pipe(fds) == 0
-    defer:
-      discard posix.close(fds[0])
-      discard posix.close(fds[1])
-    var buf = newString(256)
-    proc rd(fd: cint, buf: var string): string =
-      let n = posix.read(fd, addr buf[0], buf.len)
-      buf[0 ..< max(0, n)]
-    var tm = Term(fdIn: -1, fdOut: fds[1], mouse: true)
-    tm.enterTty(true)
-    check rd(fds[0], buf) == screenOn & mouseOn
-    tm.leave()
-    let off = rd(fds[0], buf)
-    check off == mouseOff & screenOff
-    check "\e[?1000l" in off and "\e[?1002l" in off and "\e[?1006l" in off
-    # a second leave (signal path, then the normal exit) writes nothing
-    tm.leave()
-    discard fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) or O_NONBLOCK)
-    check posix.read(fds[0], addr buf[0], buf.len) < 0
-    # not a terminal: no mouse reporting
-    tm.enterTty(false)
-    check rd(fds[0], buf) == screenOn
-    check not tm.mouseActive
-    tm.leave()
-    check rd(fds[0], buf) == screenOff
+  when not isWindows:
+    test "terminal modes: mouse on only on a terminal, always off on leave":
+      var fds: array[2, cint]
+      check pipe(fds) == 0
+      defer:
+        discard posix.close(fds[0])
+        discard posix.close(fds[1])
+      var buf = newString(256)
+      proc rd(fd: cint, buf: var string): string =
+        let n = posix.read(fd, addr buf[0], buf.len)
+        buf[0 ..< max(0, n)]
+      var tm = Term(fdIn: -1, fdOut: fds[1], mouse: true)
+      tm.enterTty(true)
+      check rd(fds[0], buf) == screenOn & mouseOn
+      tm.leave()
+      let off = rd(fds[0], buf)
+      check off == mouseOff & screenOff
+      check "\e[?1000l" in off and "\e[?1002l" in off and "\e[?1006l" in off
+      # a second leave (signal path, then the normal exit) writes nothing
+      tm.leave()
+      discard fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) or O_NONBLOCK)
+      check posix.read(fds[0], addr buf[0], buf.len) < 0
+      # not a terminal: no mouse reporting
+      tm.enterTty(false)
+      check rd(fds[0], buf) == screenOn
+      check not tm.mouseActive
+      tm.leave()
+      check rd(fds[0], buf) == screenOff
 
 suite "panels (Zig main)":
   test "command line tail drops the program path":
@@ -1361,64 +1374,72 @@ suite "fleet scrolling (Zig main)":
     let h = f.hosts[0]
     var warn: bool
     check stateLabel(h, warn) == "live"
-    var sp: array[2, cint]
-    check socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0
-    defer: discard posix.close(sp[1])
-    lost(h)
-    established(h, sp[0])
+    when isWindows:
+      let (s0, s1) = tcpPair()
+      check s0 >= 0 and s1 >= 0
+      defer: closeSock(SockFd(s1))
+      lost(h)
+      established(h, SockFd(s0))
+    else:
+      var sp: array[2, cint]
+      check socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0
+      defer: discard posix.close(sp[1])
+      lost(h)
+      established(h, sp[0])
     check stateLabel(h, warn) != "live"
     check warn
     onLive(h, liveFrame(1, []))
     check stateLabel(h, warn) == "live"
     h.closeConn()
 
-  test "fleet tries every address of a host, not only the first":
-    let lfd = posix.socket(AF_INET, SOCK_STREAM, 0)
-    defer: discard posix.close(cint(lfd))
-    var sa: Sockaddr_in
-    sa.sin_family = TSa_Family(AF_INET)
-    sa.sin_addr.s_addr = htonl(0x7f000001'u32)
-    check bindSocket(lfd, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) == 0
-    check listen(lfd, 4) == 0
-    var sl = SockLen(sizeof(sa))
-    discard getsockname(lfd, cast[ptr SockAddr](addr sa), addr sl)
-    var sa6: Sockaddr_in6
-    sa6.sin6_family = TSa_Family(AF_INET6)
-    sa6.sin6_port = sa.sin_port
-    sa6.sin6_addr.s6_addr[15] = char(1)
-    let f = newFleet([Host(name: "x", address: "localhost:1")])
-    f.isOpen = true
-    let h = f.hosts[0]
-    h.nAddrs = 2
-    copyMem(addr h.addrs[0], addr sa6, sizeof(sa6))
-    h.lens[0] = SockLen(sizeof(sa6))
-    h.fams[0] = AF_INET6.cint
-    copyMem(addr h.addrs[1], addr sa, sizeof(sa))
-    h.lens[1] = SockLen(sizeof(sa))
-    h.fams[1] = AF_INET.cint
-    h.addrI = 0
-    h.state = sConnecting
-    connectNext(h)
-    let until = monoNs() + 3_000_000_000'u64
-    while not h.hasConn and h.state != sDown and monoNs() < until:
-      var pfds: array[maxHosts, TPollfd]
-      let n = f.fds(pfds)
-      if n == 0: break
-      discard poll(addr pfds[0], Tnfds(n), 100)
-      discard f.handle(pfds.toOpenArray(0, n - 1))
-    check h.hasConn
-    check h.state == sLive
-    check h.addrI == 1
-    f.close()
+  when not isWindows:
+    test "fleet tries every address of a host, not only the first":
+      let lfd = posix.socket(AF_INET, SOCK_STREAM, 0)
+      defer: discard posix.close(cint(lfd))
+      var sa: Sockaddr_in
+      sa.sin_family = TSa_Family(AF_INET)
+      sa.sin_addr.s_addr = htonl(0x7f000001'u32)
+      check bindSocket(lfd, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) == 0
+      check listen(lfd, 4) == 0
+      var sl = SockLen(sizeof(sa))
+      discard getsockname(lfd, cast[ptr SockAddr](addr sa), addr sl)
+      var sa6: Sockaddr_in6
+      sa6.sin6_family = TSa_Family(AF_INET6)
+      sa6.sin6_port = sa.sin_port
+      sa6.sin6_addr.s6_addr[15] = char(1)
+      let f = newFleet([Host(name: "x", address: "localhost:1")])
+      f.isOpen = true
+      let h = f.hosts[0]
+      h.nAddrs = 2
+      copyMem(addr h.addrs[0], addr sa6, sizeof(sa6))
+      h.lens[0] = SockLen(sizeof(sa6))
+      h.fams[0] = AF_INET6.cint
+      copyMem(addr h.addrs[1], addr sa, sizeof(sa))
+      h.lens[1] = SockLen(sizeof(sa))
+      h.fams[1] = AF_INET.cint
+      h.addrI = 0
+      h.state = sConnecting
+      connectNext(h)
+      let until = monoNs() + 3_000_000_000'u64
+      while not h.hasConn and h.state != sDown and monoNs() < until:
+        var pfds: array[maxHosts, PollFd]
+        let n = f.fds(pfds)
+        if n == 0: break
+        discard pollFds(addr pfds[0], n, 100)
+        discard f.handle(pfds.toOpenArray(0, n - 1))
+      check h.hasConn
+      check h.state == sLive
+      check h.addrI == 1
+      f.close()
 
   test "fleet: lookups run off the UI thread and resolve numeric hosts":
     let f = newFleet([Host(name: "a", address: "127.0.0.1:1"), Host(name: "b", address: "127.0.0.1:2")])
     f.open()
     let until = monoNs() + 5_000_000_000'u64
     while (f.hosts[0].state != sDown or f.hosts[1].state != sDown) and monoNs() < until:
-      var pfds: array[maxHosts, TPollfd]
+      var pfds: array[maxHosts, PollFd]
       let n = f.fds(pfds)
-      discard poll((if n > 0: addr pfds[0] else: nil), Tnfds(n), 20)
+      discard pollFds((if n > 0: addr pfds[0] else: nil), n, 20)
       discard f.handle(pfds.toOpenArray(0, n - 1))
       discard f.tick()
     check f.hosts[0].state == sDown

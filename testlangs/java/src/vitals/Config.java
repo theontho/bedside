@@ -40,8 +40,9 @@ public final class Config {
     public String procArgs = "local";
 
     public static String homePath(String rel) {
-        String home = Sys.getenv("HOME");
-        if (home == null) home = "/tmp";
+        String home = Sys.IS_WINDOWS ? Sys.getenv("USERPROFILE") : null;
+        if (home == null) home = Sys.getenv("HOME");
+        if (home == null) home = Sys.IS_WINDOWS ? System.getProperty("java.io.tmpdir", "C:\\Temp") : "/tmp";
         return home + "/" + rel;
     }
 
@@ -55,7 +56,10 @@ public final class Config {
         Config cfg = new Config();
         String p;
         if (path != null) p = path;
-        else {
+        else if (Sys.IS_WINDOWS) {
+            String app = Sys.getenv("APPDATA");
+            p = app != null ? app + "/" + IMPL + "/config.toml" : homePath("AppData/Roaming/" + IMPL + "/config.toml");
+        } else {
             String x = Sys.getenv("XDG_CONFIG_HOME");
             p = x != null ? x + "/" + IMPL + "/config.toml" : homePath(".config/" + IMPL + "/config.toml");
         }
@@ -69,8 +73,13 @@ public final class Config {
         }
         cfg.apply(text);
         if (cfg.dataDir.isEmpty()) {
-            String x = Sys.getenv("XDG_STATE_HOME");
-            cfg.dataDir = x != null ? x + "/" + IMPL : homePath(".local/state/" + IMPL);
+            if (Sys.IS_WINDOWS) {
+                String loc = Sys.getenv("LOCALAPPDATA");
+                cfg.dataDir = loc != null ? loc + "/" + IMPL : homePath("AppData/Local/" + IMPL);
+            } else {
+                String x = Sys.getenv("XDG_STATE_HOME");
+                cfg.dataDir = x != null ? x + "/" + IMPL : homePath(".local/state/" + IMPL);
+            }
         }
         if (cfg.socket.isEmpty()) cfg.socket = defaultSocket(cfg.dataDir);
         if (cfg.agentCoordDir.isEmpty()) cfg.agentCoordDir = homePath(".local/state/agent-coord");
@@ -83,6 +92,7 @@ public final class Config {
     }
 
     public static String defaultSocket(String dataDir) {
+        if (Sys.IS_WINDOWS) return WinPipe.defaultName();
         String x = Sys.getenv("XDG_RUNTIME_DIR");
         if (x != null) return x + "/" + IMPL + ".sock";
         return dataDir + "/sock";

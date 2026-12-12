@@ -9,7 +9,6 @@ import (
 	"math/rand/v2"
 	"os"
 	"strconv"
-	"syscall"
 	"time"
 
 	"vitals/internal/codec"
@@ -347,12 +346,6 @@ func fuzzWal(iters, seed uint64) error {
 	}
 	fmt.Printf("%d mutated WALs: %d recovered, 0 crashes\n", iters, recovered)
 	return nil
-}
-
-func cpuTime() time.Duration {
-	var ru syscall.Rusage
-	syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
-	return time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
 }
 
 func benchSample(n, pause int) error {

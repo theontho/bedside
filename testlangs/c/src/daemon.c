@@ -4,16 +4,15 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <netdb.h>
-#include <poll.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/file.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/un.h>
 #include <unistd.h>
+#ifndef _WIN32
+#include <sys/file.h>
+#include <sys/un.h>
+#endif
 
 #include "collect.h"
 #include "db.h"
@@ -29,25 +28,39 @@ static void on_signal(int sig) {
     stop_flag = 1;
 }
 
+#ifdef _WIN32
+static BOOL WINAPI on_win_ctrl(DWORD kind) {
+    (void)kind;
+    stop_flag = 1;
+    return TRUE;
+}
+#endif
+
 void install_signals(void) {
+#ifdef _WIN32
+    signal(SIGTERM, on_signal);
+    signal(SIGINT, on_signal);
+    SetConsoleCtrlHandler(on_win_ctrl, TRUE);
+#else
     struct sigaction act;
     memset(&act, 0, sizeof act);
     act.sa_handler = on_signal;
     sigaction(SIGTERM, &act, NULL);
     sigaction(SIGINT, &act, NULL);
     signal(SIGPIPE, SIG_IGN);
+#endif
 }
 
 bool daemon_stopping(void) { return stop_flag != 0; }
 
-static void set_nonblock(int fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK); }
+static void set_nonblock(vsock_t fd) { sock_set_nonblock(fd, true); }
 
-static int add_listener(server_t *s, int fd, bool tcp) {
+static int add_listener(server_t *s, vsock_t fd, bool tcp) {
     if (s->n >= ARRAY_LEN(s->fds)) {
-        close(fd);
+        sock_close(fd);
         return -1;
     }
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    sock_set_cloexec(fd);
     set_nonblock(fd);
     s->fds[s->n] = fd;
     s->tcp[s->n++] = tcp;
@@ -56,9 +69,21 @@ static int add_listener(server_t *s, int fd, bool tcp) {
 
 /* 0, -1 error, -2 another daemon answers there */
 static int listen_unix(server_t *s, const char *path) {
-    int probe = proto_connect(path);
-    if (probe >= 0) {
-        close(probe);
+#ifdef _WIN32
+    vsock_t notify = VSOCK_INVALID;
+    int rc = win_pipe_listen(path, &s->pipe_srv, &notify);
+    if (rc != 0) return rc;
+    if (add_listener(s, notify, false)) {
+        win_pipe_server_free(s->pipe_srv);
+        s->pipe_srv = NULL;
+        return -1;
+    }
+    s->socket_path = xstrdup(path);
+    return 0;
+#else
+    vsock_t probe = proto_connect(path);
+    if (probe != VSOCK_INVALID) {
+        sock_close(probe);
         return -2;
     }
     unlink(path);
@@ -74,23 +99,25 @@ static int listen_unix(server_t *s, const char *path) {
     sa.sun_family = AF_UNIX;
     if (strlen(path) >= sizeof sa.sun_path) return -1;
     strcpy(sa.sun_path, path);
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    vsock_t fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     if (bind(fd, (struct sockaddr *)&sa, sizeof sa) != 0) {
-        close(fd);
+        sock_close(fd);
         return -1;
     }
     chmod(path, 0600);
     if (listen(fd, 16) != 0) {
-        close(fd);
+        sock_close(fd);
         return -1;
     }
     if (add_listener(s, fd, false)) return -1;
     s->socket_path = xstrdup(path);
     return 0;
+#endif
 }
 
 static int listen_tcp(server_t *s, const char *addr) {
+    sock_init();
     char host[256], port[16] = "7777";
     const char *colon = strrchr(addr, ':');
     size_t hl = colon ? (size_t)(colon - addr) : strlen(addr);
@@ -107,16 +134,25 @@ static int listen_tcp(server_t *s, const char *addr) {
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags = AI_PASSIVE | AI_NUMERICHOST;
     if (getaddrinfo(h, port, &hints, &res) != 0 || !res) return -1;
-    int fd = socket(res->ai_family, SOCK_STREAM, 0);
+#ifdef _WIN32
+    SOCKET raw = socket(res->ai_family, SOCK_STREAM, 0);
+    if (raw == INVALID_SOCKET) {
+        freeaddrinfo(res);
+        return -1;
+    }
+    vsock_t fd = (vsock_t)raw;
+#else
+    vsock_t fd = socket(res->ai_family, SOCK_STREAM, 0);
     if (fd < 0) {
         freeaddrinfo(res);
         return -1;
     }
+#endif
     int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    if (bind(fd, res->ai_addr, res->ai_addrlen) != 0 || listen(fd, 16) != 0) {
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof one);
+    if (bind(fd, res->ai_addr, (socklen_t)res->ai_addrlen) != 0 || listen(fd, 16) != 0) {
         int e = errno;
-        close(fd);
+        sock_close(fd);
         freeaddrinfo(res);
         errno = e;
         return -1;
@@ -126,24 +162,44 @@ static int listen_tcp(server_t *s, const char *addr) {
 }
 
 void free_client(client_t *c) {
-    close(c->fd);
+    sock_close(c->fd);
     buf_free(&c->in);
     buf_free(&c->out);
     free(c);
 }
 
 void server_free(server_t *s) {
-    for (size_t i = 0; i < s->n; i++) close(s->fds[i]);
+#ifdef _WIN32
+    if (s->pipe_srv) win_pipe_server_free(s->pipe_srv);
+#endif
+    for (size_t i = 0; i < s->n; i++) sock_close(s->fds[i]);
     for (size_t i = 0; i < s->nclients; i++) free_client(s->clients[i]);
+#ifndef _WIN32
     if (s->socket_path) unlink(s->socket_path);
+#endif
     free(s->socket_path);
     memset(s, 0, sizeof *s);
 }
 
-static void server_accept(server_t *s, int lfd, bool tcp) {
+static void server_accept(server_t *s, vsock_t lfd, bool tcp) {
+#ifdef _WIN32
+    if (!tcp && s->pipe_srv) {
+        for (;;) {
+            vsock_t fd = win_pipe_accept(s->pipe_srv);
+            if (fd == VSOCK_INVALID) return;
+            server_add_client(s, fd, false, mono_ns());
+        }
+    }
+#endif
     for (;;) {
-        int fd = accept(lfd, NULL, NULL);
+#ifdef _WIN32
+        SOCKET raw = accept((SOCKET)lfd, NULL, NULL);
+        if (raw == INVALID_SOCKET) return;
+        vsock_t fd = (vsock_t)raw;
+#else
+        vsock_t fd = accept(lfd, NULL, NULL);
         if (fd < 0) return;
+#endif
         server_add_client(s, fd, tcp, mono_ns());
     }
 }
@@ -160,18 +216,18 @@ static int oldest_idle(server_t *s) {
 /* Serve a new connection. When all slots are taken, the client that has been
  * idle longest (not subscribed) makes room; if every client is subscribed,
  * the new one is closed (-1). */
-int server_add_client(server_t *s, int fd, bool tcp, uint64_t now) {
+int server_add_client(server_t *s, vsock_t fd, bool tcp, uint64_t now) {
     server_reap(s);
     if (s->nclients >= MAX_CLIENTS) {
         int victim = oldest_idle(s);
         if (victim < 0) {
-            close(fd);
+            sock_close(fd);
             return -1;
         }
         free_client(s->clients[victim]);
         s->clients[victim] = s->clients[--s->nclients];
     }
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    sock_set_cloexec(fd);
     set_nonblock(fd);
     client_t *c = xcalloc(1, sizeof *c);
     c->fd = fd;
@@ -194,9 +250,9 @@ void server_sweep_idle(server_t *s, uint64_t now) {
 
 void client_flush(client_t *c) {
     while (client_pending(c) > 0) {
-        ssize_t n = write(c->fd, c->out.p + c->out_pos, client_pending(c));
+        ssize_t n = sock_write(c->fd, c->out.p + c->out_pos, client_pending(c));
         if (n < 0) {
-            if (errno == EAGAIN || errno == EINTR) break;
+            if (sock_wouldblock()) break;
             c->dead = true;
             return;
         }
@@ -223,13 +279,13 @@ void client_read_input(client_t *c) {
     while (client_pending(c) <= MAX_OUT && c->in.len < 4 + MAX_REQ) {
         size_t room = 4 + MAX_REQ - c->in.len;
         if (room > sizeof buf) room = sizeof buf;
-        ssize_t n = read(c->fd, buf, room);
+        ssize_t n = sock_read(c->fd, buf, room);
         if (n == 0) {
             c->dead = true;
             return;
         }
         if (n < 0) {
-            if (errno == EAGAIN || errno == EINTR) break;
+            if (sock_wouldblock()) break;
             c->dead = true;
             return;
         }
@@ -605,7 +661,7 @@ static int run(daemon_t *d) {
     d->last_info_ns = mono_ns();
     const int64_t iv = (int64_t)d->cfg->interval * 1000000000LL;
     int64_t next_ns = div_floor(now_ns(), iv) * iv + iv;
-    struct pollfd pfds[16 + MAX_CLIENTS];
+    vpollfd_t pfds[16 + MAX_CLIENTS];
     while (!daemon_stopping()) {
         int64_t wait_ns = next_ns - now_ns();
         if (wait_ns <= 0) {
@@ -616,17 +672,17 @@ static int run(daemon_t *d) {
             continue;
         }
         size_t np = 0;
-        for (size_t i = 0; i < d->server.n; i++) pfds[np++] = (struct pollfd){d->server.fds[i], POLLIN, 0};
+        for (size_t i = 0; i < d->server.n; i++) pfds[np++] = (vpollfd_t){d->server.fds[i], POLLIN, 0};
         for (size_t i = 0; i < d->server.nclients; i++) {
             client_t *c = d->server.clients[i];
             /* over the output cap: only write until the client catches up */
             short ev = client_pending(c) > MAX_OUT ? 0 : POLLIN;
             if (client_pending(c) > 0) ev |= POLLOUT;
-            pfds[np++] = (struct pollfd){c->fd, ev, 0};
+            pfds[np++] = (vpollfd_t){c->fd, ev, 0};
         }
         int64_t ms = wait_ns / 1000000 + 1;
         if (ms > 1000) ms = 1000;
-        int n = poll(pfds, (nfds_t)np, (int)ms);
+        int n = sock_poll(pfds, np, (int)ms);
         server_sweep_idle(&d->server, mono_ns());
         if (n <= 0) {
             server_reap(&d->server);
@@ -647,13 +703,14 @@ static int run(daemon_t *d) {
         }
         server_reap(&d->server);
         for (size_t i = 0; i < nl; i++)
-            if (pfds[i].revents & POLLIN) server_accept(&d->server, pfds[i].fd, d->server.tcp[i]);
+            if (pfds[i].revents & POLLIN) server_accept(&d->server, d->server.fds[i], d->server.tcp[i]);
     }
     db_sync(&d->db);
     return 0;
 }
 
 int daemon_main(config_t *cfg) {
+    sock_init();
     install_signals();
     daemon_t *d = xcalloc(1, sizeof *d);
     d->cfg = cfg;
@@ -662,8 +719,8 @@ int daemon_main(config_t *cfg) {
     mkdirp(cfg->data_dir);
     char p[1100];
     snprintf(p, sizeof p, "%s/lock", cfg->data_dir);
-    d->lock_fd = open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (d->lock_fd < 0 || flock(d->lock_fd, LOCK_EX | LOCK_NB) != 0) {
+    d->lock_fd = open(p, O_RDWR | O_CREAT | O_CLOEXEC | O_BIN, 0600);
+    if (d->lock_fd < 0 || lock_file_nb(d->lock_fd) != 0) {
         eprint("vitals: another daemon already uses %s\n", cfg->data_dir);
         if (d->lock_fd >= 0) close(d->lock_fd);
         free(d);

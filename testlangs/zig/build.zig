@@ -7,17 +7,19 @@ pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{ .name = "vitals-zig", .root_module = mainModule(b, target, optimize) });
     b.installArtifact(exe);
 
-    const rapl = b.addExecutable(.{
-        .name = "vitals-rapl",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/rapl_helper.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .strip = optimize != .debug,
-        }),
-    });
-    b.installArtifact(rapl);
+    if (target.result.os.tag != .windows) {
+        const rapl = b.addExecutable(.{
+            .name = "vitals-rapl",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/rapl_helper.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .strip = optimize != .debug,
+            }),
+        });
+        b.installArtifact(rapl);
+    }
 
     const run = b.addRunArtifact(exe);
     run.step.dependOn(b.getInstallStep());
@@ -57,6 +59,12 @@ fn mainModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     if (target.result.os.tag == .macos) {
         m.linkFramework("IOKit", .{});
         m.linkFramework("CoreFoundation", .{});
+    } else if (target.result.os.tag == .windows) {
+        m.linkSystemLibrary("ws2_32", .{});
+        m.linkSystemLibrary("iphlpapi", .{});
+        m.linkSystemLibrary("advapi32", .{});
+        m.linkSystemLibrary("powrprof", .{});
+        m.linkSystemLibrary("ntdll", .{});
     }
     return m;
 }

@@ -295,6 +295,7 @@ static void scan_chip(hwmon_t *h, const char *hw) {
     snprintf(chip, sizeof chip, "%s", chip_raw);
     const char *group = sensors_chip_group(chip);
     if (!strcmp(chip, "nvme")) {
+#ifndef _WIN32
         char lb[257];
         ssize_t n = (size_t)snprintf(pb, sizeof pb, "%s/%s/device", h->root, hw) >= sizeof pb ? -1 : readlink(pb, lb, 256);
         if (n > 0) {
@@ -303,6 +304,7 @@ static void scan_chip(hwmon_t *h, const char *hw) {
             const char *base = slash ? slash + 1 : lb;
             if (starts_with(base, "nvme")) snprintf(chip, sizeof chip, "%.64s", base);
         }
+#endif
     } else if (!strcmp(chip, "drivetemp")) {
         DIR *d = (size_t)snprintf(pb, sizeof pb, "%s/%s/device/block", h->root, hw) >= sizeof pb ? NULL : opendir(pb);
         if (d) {
@@ -412,7 +414,12 @@ static void read_item(sitem_t *it) {
     char b[32];
     /* a sysfs attribute is one show(): a single read gets all of it */
     ssize_t r;
+#ifdef _WIN32
+    lseek(it->fd, 0, SEEK_SET);
+    while ((r = read(it->fd, b, sizeof b)) < 0 && errno == EINTR) {}
+#else
     while ((r = pread(it->fd, b, sizeof b, 0)) < 0 && errno == EINTR) {}
+#endif
     if (r < 0) {
         it->has_value = false;
         return;
@@ -472,6 +479,10 @@ bool hwmon_board_max(const hwmon_t *h, double *out) {
 }
 
 bool sensors_linux_battery(battery_t *b) {
+#ifdef _WIN32
+    (void)b;
+    return false;
+#else
     DIR *d = opendir("/sys/class/power_supply");
     if (!d) return false;
     struct dirent *de;
@@ -505,6 +516,7 @@ bool sensors_linux_battery(battery_t *b) {
     }
     closedir(d);
     return found;
+#endif
 }
 
 /* ------------------------------------------------------------ SMC keys */

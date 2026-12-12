@@ -154,35 +154,79 @@ pub fn checkQuery(start: i64, stop: i64, step: u32, names: []const []const u8) !
 
 // ---------------------------------------------------------------- connections
 
-/// Connect to "unix:/path", "/path" or "host:port" (default port 7788).
-pub fn connect(addr: []const u8) !c.fd_t {
+/// Connect to "unix:/path", "/path", "\\.\pipe\..." or "host:port" (default port 7788).
+pub fn connect(addr: []const u8) !sys.Sock {
     var path = addr;
     if (std.mem.startsWith(u8, addr, "unix:")) path = addr[5..];
-    if (path.len > 0 and (path[0] == '/' or path[0] == '.')) return connectUnix(path);
-    var host = addr;
-    var port: []const u8 = "7788";
-    if (std.mem.lastIndexOfScalar(u8, addr, ':')) |colon| {
-        host = addr[0..colon];
-        port = addr[colon + 1 ..];
+    if (comptime sys.is_windows) {
+        if (std.mem.startsWith(u8, addr, "unix:") or sys.win.isLocalAddr(path)) {
+            return sys.win.connectPipe(path);
+        }
+        sys.win.wsaInit();
+        var host = addr;
+        var port: []const u8 = "7788";
+        if (std.mem.lastIndexOfScalar(u8, addr, ':')) |colon| {
+            host = addr[0..colon];
+            port = addr[colon + 1 ..];
+        }
+        host = std.mem.trim(u8, host, "[]");
+        var hb: [256]u8 = undefined;
+        var pb: [16]u8 = undefined;
+        const hz = try sys.z(&hb, host);
+        const pz = try sys.z(&pb, port);
+        var hints: sys.win.ADDRINFOA = .{ .ai_socktype = sys.win.SOCK_STREAM };
+        var res: ?*sys.win.ADDRINFOA = null;
+        if (sys.win.getaddrinfo(hz.ptr, pz.ptr, &hints, &res) != 0 or res == null) return error.Resolve;
+        defer sys.win.freeaddrinfo(res.?);
+        var it = res;
+        while (it) |ai| : (it = ai.ai_next) {
+            const fd = sys.win.socket(ai.ai_family, sys.win.SOCK_STREAM, 0);
+            if (fd == sys.win.INVALID_SOCKET) continue;
+            if (connectTimeoutWin(fd, ai.ai_addr.?, @intCast(ai.ai_addrlen), 3000)) return fd;
+            sys.sockClose(fd);
+        }
+        return error.Connect;
+    } else {
+        if (path.len > 0 and (path[0] == '/' or path[0] == '.')) return connectUnix(path);
+        var host = addr;
+        var port: []const u8 = "7788";
+        if (std.mem.lastIndexOfScalar(u8, addr, ':')) |colon| {
+            host = addr[0..colon];
+            port = addr[colon + 1 ..];
+        }
+        host = std.mem.trim(u8, host, "[]");
+        var hb: [256]u8 = undefined;
+        var pb: [16]u8 = undefined;
+        const hz = try sys.z(&hb, host);
+        const pz = try sys.z(&pb, port);
+        var hints = std.mem.zeroes(c.addrinfo);
+        hints.socktype = c.SOCK.STREAM;
+        var res: ?*c.addrinfo = null;
+        if (@intFromEnum(c.getaddrinfo(hz.ptr, pz.ptr, &hints, &res)) != 0) return error.Resolve;
+        defer c.freeaddrinfo(res.?);
+        var it = res;
+        while (it) |ai| : (it = ai.next) {
+            const fd = c.socket(@intCast(ai.family), c.SOCK.STREAM, 0);
+            if (fd < 0) continue;
+            if (connectTimeout(fd, ai.addr.?, ai.addrlen, 3000)) return fd;
+            sys.close(fd);
+        }
+        return error.Connect;
     }
-    host = std.mem.trim(u8, host, "[]");
-    var hb: [256]u8 = undefined;
-    var pb: [16]u8 = undefined;
-    const hz = try sys.z(&hb, host);
-    const pz = try sys.z(&pb, port);
-    var hints = std.mem.zeroes(c.addrinfo);
-    hints.socktype = c.SOCK.STREAM;
-    var res: ?*c.addrinfo = null;
-    if (@intFromEnum(c.getaddrinfo(hz.ptr, pz.ptr, &hints, &res)) != 0) return error.Resolve;
-    defer c.freeaddrinfo(res.?);
-    var it = res;
-    while (it) |ai| : (it = ai.next) {
-        const fd = c.socket(@intCast(ai.family), c.SOCK.STREAM, 0);
-        if (fd < 0) continue;
-        if (connectTimeout(fd, ai.addr.?, ai.addrlen, 3000)) return fd;
-        sys.close(fd);
-    }
-    return error.Connect;
+}
+
+fn connectTimeoutWin(fd: sys.Sock, addr: *const sys.win.sockaddr, len: c_int, ms: c_int) bool {
+    sys.sockSetNonblock(fd, true);
+    defer sys.sockSetNonblock(fd, false);
+    if (sys.win.connect(fd, addr, len) == 0) return true;
+    const e = sys.win.WSAGetLastError();
+    if (e != sys.win.WSAEWOULDBLOCK and e != sys.win.WSAEINPROGRESS) return false;
+    var pfd = [1]sys.PollFd{sys.sockPollFd(fd, sys.POLL.OUT)};
+    if (sys.poll(&pfd, ms) <= 0) return false;
+    var err: c_int = 0;
+    var elen: c_int = @sizeOf(c_int);
+    _ = sys.win.getsockopt(fd, sys.win.SOL_SOCKET, sys.win.SO_ERROR, &err, &elen);
+    return err == 0;
 }
 
 fn connectTimeout(fd: c.fd_t, addr: *const c.sockaddr, len: c.socklen_t, ms: c_int) bool {
@@ -220,7 +264,7 @@ fn connectUnix(path: []const u8) !c.fd_t {
 
 /// Blocking frame reader for clients.
 pub const Conn = struct {
-    fd: c.fd_t,
+    fd: sys.Sock,
     gpa: Allocator,
     in: std.ArrayList(u8) = .empty,
     start: usize = 0,
@@ -229,12 +273,12 @@ pub const Conn = struct {
     broken: bool = false,
 
     pub fn deinit(cn: *Conn) void {
-        sys.close(cn.fd);
+        sys.sockClose(cn.fd);
         cn.in.deinit(cn.gpa);
     }
 
     pub fn send(cn: *Conn, data: []const u8) !void {
-        sys.writeAll(cn.fd, data) catch |e| {
+        sys.sockWriteAll(cn.fd, data) catch |e| {
             cn.broken = true;
             return e;
         };
@@ -260,12 +304,12 @@ pub const Conn = struct {
             cn.in.items.len = rest;
             cn.start = 0;
         }
-        var pfd = [1]c.pollfd{.{ .fd = cn.fd, .events = c.POLL.IN, .revents = 0 }};
-        const pr = c.poll(&pfd, 1, timeout_ms);
+        var pfd = [1]sys.PollFd{sys.sockPollFd(cn.fd, sys.POLL.IN)};
+        const pr = sys.poll(&pfd, timeout_ms);
         if (pr == 0) return error.Timeout;
         if (pr < 0) return error.Interrupted;
         try cn.in.ensureUnusedCapacity(cn.gpa, 65536);
-        const k = c.read(cn.fd, cn.in.items.ptr + cn.in.items.len, cn.in.capacity - cn.in.items.len);
+        const k = sys.sockReadRaw(cn.fd, cn.in.items.ptr[cn.in.items.len..cn.in.capacity]);
         if (k <= 0) return false;
         cn.in.items.len += @intCast(k);
         return true;
@@ -332,11 +376,21 @@ test "result encoding saturates extreme averages from disk" {
 test "send to a daemon that closed first fails with EPIPE and marks the connection lost" {
     // regression: the TUI died of SIGPIPE when the daemon closed first
     sys.ignoreSigpipe();
-    var fds: [2]c.fd_t = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &fds));
-    sys.close(fds[1]);
+    const fds = try sys.sockPair();
+    sys.sockClose(fds[1]);
     var cn = Conn{ .fd = fds[0], .gpa = std.testing.allocator };
     defer cn.deinit();
-    if (cn.send("\x01\x00\x00\x00i")) |_| return error.TestUnexpectedResult else |_| {}
+    // On Windows TCP loopback, the first small send after peer close can be
+    // buffered before RST arrives; loop briefly until send fails.
+    var failed = false;
+    for (0..32) |_| {
+        if (cn.send("\x01\x00\x00\x00i")) |_| {
+            sys.sleepMs(5);
+        } else |_| {
+            failed = true;
+            break;
+        }
+    }
+    try std.testing.expect(failed);
     try std.testing.expect(cn.broken);
 }

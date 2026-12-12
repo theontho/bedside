@@ -19,16 +19,16 @@ internal object Fd {
     // reads and writes of regular files and /proc: short calls, so the arrays are passed in place
     private val crit = Linker.Option.critical(true)
 
-    val openH: MethodHandle = Ffm.fn("open", FunctionDescriptor.of(I, P, I, I), ccs, Linker.Option.firstVariadicArg(2))!!
-    val openatH: MethodHandle = Ffm.fn("openat", FunctionDescriptor.of(I, I, P, I, I), ccs, Linker.Option.firstVariadicArg(3))!!
-    val closeH: MethodHandle = Ffm.fn("close", FunctionDescriptor.of(I, I))!!
-    val preadH: MethodHandle = Ffm.fn("pread", FunctionDescriptor.of(J, I, P, J, J), ccs, crit)!!
-    val readH: MethodHandle = Ffm.fn("read", FunctionDescriptor.of(J, I, P, J), ccs, crit)!!
-    val writeH: MethodHandle = Ffm.fn("write", FunctionDescriptor.of(J, I, P, J), ccs, crit)!!
-    val fcntlH: MethodHandle = Ffm.fn("fcntl", FunctionDescriptor.of(I, I, I), Linker.Option.firstVariadicArg(2))!!
-    val fsyncH: MethodHandle = Ffm.fn("fsync", FunctionDescriptor.of(I, I))!!
-    val ftruncateH: MethodHandle = Ffm.fn("ftruncate", FunctionDescriptor.of(I, I, J), ccs)!!
-    val lseekH: MethodHandle = Ffm.fn("lseek", FunctionDescriptor.of(J, I, J, I), ccs)!!
+    val openH: MethodHandle by lazy { Ffm.fn("open", FunctionDescriptor.of(I, P, I, I), ccs, Linker.Option.firstVariadicArg(2))!! }
+    val openatH: MethodHandle by lazy { Ffm.fn("openat", FunctionDescriptor.of(I, I, P, I, I), ccs, Linker.Option.firstVariadicArg(3))!! }
+    val closeH: MethodHandle by lazy { Ffm.fn("close", FunctionDescriptor.of(I, I))!! }
+    val preadH: MethodHandle by lazy { Ffm.fn("pread", FunctionDescriptor.of(J, I, P, J, J), ccs, crit)!! }
+    val readH: MethodHandle by lazy { Ffm.fn("read", FunctionDescriptor.of(J, I, P, J), ccs, crit)!! }
+    val writeH: MethodHandle by lazy { Ffm.fn("write", FunctionDescriptor.of(J, I, P, J), ccs, crit)!! }
+    val fcntlH: MethodHandle by lazy { Ffm.fn("fcntl", FunctionDescriptor.of(I, I, I), Linker.Option.firstVariadicArg(2))!! }
+    val fsyncH: MethodHandle by lazy { Ffm.fn("fsync", FunctionDescriptor.of(I, I))!! }
+    val ftruncateH: MethodHandle by lazy { Ffm.fn("ftruncate", FunctionDescriptor.of(I, I, J), ccs)!! }
+    val lseekH: MethodHandle by lazy { Ffm.fn("lseek", FunctionDescriptor.of(J, I, J, I), ccs)!! }
 
     // open(2) flags (macOS / Linux x86_64)
     val O_WRONLY = 1
@@ -156,5 +156,52 @@ class FdFile(var fd: Int) : VFile {
     override fun close() {
         Fd.close(fd)
         fd = -1
+    }
+}
+
+/** FileChannel-backed VFile used on Windows. */
+class ChannelFile(private val ch: java.nio.channels.FileChannel, private val append: Boolean) : VFile {
+    override fun pread(buf: ByteArray, off: Int, len: Int, pos: Long): Int {
+        if (len == 0) return 0
+        return try {
+            val n = ch.read(java.nio.ByteBuffer.wrap(buf, off, len), pos)
+            if (n < 0) 0 else n
+        } catch (e: Exception) { throw ioErr(e) }
+    }
+
+    override fun read(buf: ByteArray, off: Int, len: Int): Int {
+        if (len == 0) return 0
+        return try {
+            val n = ch.read(java.nio.ByteBuffer.wrap(buf, off, len))
+            if (n < 0) 0 else n
+        } catch (e: Exception) { throw ioErr(e) }
+    }
+
+    override fun writeAll(buf: ByteArray, off: Int, len: Int) {
+        if (len == 0) return
+        try {
+            if (append) ch.position(ch.size())
+            val bb = java.nio.ByteBuffer.wrap(buf, off, len)
+            while (bb.hasRemaining()) ch.write(bb)
+        } catch (e: Exception) { throw ioErr(e) }
+    }
+
+    override fun fsync(): Boolean = try {
+        ch.force(true)
+        true
+    } catch (_: Exception) { false }
+
+    override fun size(): Long = try { ch.size() } catch (e: Exception) { throw ioErr(e) }
+
+    override fun truncate(n: Long) {
+        try { ch.truncate(n) } catch (e: Exception) { throw ioErr(e) }
+    }
+
+    override fun seek(pos: Long) {
+        try { ch.position(pos) } catch (e: Exception) { throw ioErr(e) }
+    }
+
+    override fun close() {
+        try { ch.close() } catch (_: Exception) {}
     }
 }

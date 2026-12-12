@@ -178,6 +178,7 @@ export function suffixed(base: string, k: number): string {
 /** The last `parts` path components joined with '-', sanitised; "/" is root. */
 export function labelFor(mount: string, parts: number): string {
   if (mount === "/") return "root";
+  if (/^[A-Za-z]:\\?$/.test(mount)) return mount[0]!.toLowerCase();
   const b = Buffer.from(mount, "utf8");
   let end = b.length;
   while (end > 0 && b[end - 1] === 0x2f) end--;
@@ -404,8 +405,19 @@ function listMac(): Mnt[] {
   return out;
 }
 
+function listWindows(): Mnt[] {
+  const w = require("./win32.ts") as typeof import("./win32.ts");
+  const out: Mnt[] = [];
+  for (const d of w.listWinDrives()) {
+    const used = d.size > d.free ? d.size - d.free : 0n;
+    out.push({ key: d.root, mount: d.root, zfs_pool: null, size: d.size, avail: d.avail, used });
+  }
+  return out;
+}
+
 function list(): Mnt[] {
   if (sys.isLinux) return listLinux();
   if (sys.isMacos) return listMac();
+  if (sys.isWindows) return listWindows();
   return [];
 }

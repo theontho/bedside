@@ -87,8 +87,8 @@ pub const Lease = struct {
 const Job = struct {
     lease: Lease,
     unit: Str = .{},
-    dir_fd: c.fd_t = -1,
-    fds: [8]c.fd_t = @splat(-1), // cpu.stat memory.current memory.peak io.stat cpu/mem/io.pressure cgroup.procs
+    dir_fd: sys.Fd = sys.invalid_fd,
+    fds: [8]sys.Fd = @splat(sys.invalid_fd), // cpu.stat memory.current memory.peak io.stat cpu/mem/io.pressure cgroup.procs
     start: i64,
     seen_start: i64 = 0,
     last_seen: i64,
@@ -397,9 +397,7 @@ const RusageReader = struct {
 pub var prof_ns: [8]u64 = @splat(0);
 pub const prof_names = [_][]const u8{ "leases", "discover", "cgroups", "nvml", "files", "other", "nv.procs", "nv.util" };
 fn cpuNs() u64 {
-    var ts: c.timespec = undefined;
-    _ = c.clock_gettime(c.CLOCK.THREAD_CPUTIME_ID, &ts);
-    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    return sys.threadCpuNs();
 }
 fn mark(slot: usize, t: *u64) void {
     const n = cpuNs();
@@ -629,15 +627,15 @@ pub const Tracker = struct {
         for (files, 0..) |f, i| {
             var pb: [1024]u8 = undefined;
             const p = sys.fmtz(&pb, "{s}/{s}", .{ cdir, f }) catch continue;
-            j.fds[i] = sys.openRead(p) catch -1;
+            j.fds[i] = sys.openRead(p) catch sys.invalid_fd;
         }
     }
 
     fn closeJob(t: *Tracker, j: *Job) void {
         _ = t;
-        for (&j.fds) |*fd| if (fd.* >= 0) {
+        for (&j.fds) |*fd| if (sys.isValidFd(fd.*)) {
             sys.close(fd.*);
-            fd.* = -1;
+            fd.* = sys.invalid_fd;
         };
     }
 
@@ -657,6 +655,13 @@ pub const Tracker = struct {
         if (@mod(now, interval) != 0) return;
         if (!t.restored) t.restored = true;
         var pt = cpuNs();
+        if (comptime sys.is_windows) {
+            t.acc_busy_us = 0;
+            t.acc_pkg_j = 0;
+            t.acc_pkg_known = false;
+            t.acc_gpu_j = @splat(0);
+            return;
+        }
         if (sys.is_macos) {
             t.acc_busy_us = 0;
             t.acc_pkg_j = 0;
@@ -863,8 +868,8 @@ pub const Tracker = struct {
         j.prev_ns = now_ns;
     }
 
-    fn readFd(fd: c.fd_t, buf: []u8) ?[]const u8 {
-        if (fd < 0) return null;
+    fn readFd(fd: sys.Fd, buf: []u8) ?[]const u8 {
+        if (!sys.isValidFd(fd)) return null;
         return sys.preadAll(fd, buf) catch null;
     }
 

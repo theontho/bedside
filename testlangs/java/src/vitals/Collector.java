@@ -36,6 +36,7 @@ public interface Collector {
     static Collector create(Series.Registry reg) {
         if (Sys.IS_LINUX) return CollectLinux.create(reg);
         if (Sys.IS_MACOS) return CollectMacos.create(reg);
+        if (Sys.IS_WINDOWS) return CollectWindows.create(reg);
         throw new VErr("Unsupported");
     }
 }

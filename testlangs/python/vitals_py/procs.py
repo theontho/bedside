@@ -468,6 +468,7 @@ class Scanner:
         self.net_ok = False
         self.v6_ok = False
         self._d: Any = None
+        self._win_buf: list[bytearray] = []
         if util.IS_LINUX:
             try:
                 self.proc_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -546,6 +547,8 @@ class Scanner:
     def keys(self) -> list[bool]:
         k = [True] * len(KEY_NAMES)
         k[NET] = util.IS_MACOS and self.net_ok
+        if util.IS_WINDOWS:
+            k[ENERGY] = False
         return k
 
     def keys_text(self) -> str:
@@ -562,6 +565,8 @@ class Scanner:
             self._scan_linux(dt, cpu_w)
         elif util.IS_MACOS:
             self._scan_mac(dt)
+        elif util.IS_WINDOWS:
+            self._scan_windows(dt)
         self._close_fds(self.prev)  # processes that are gone
         self.prev, self.next = self.next, {}
         self.window_s = dt
@@ -765,6 +770,26 @@ class Scanner:
             nxt[pid] = np
             lst.append(p)
 
+    def _scan_windows(self, dt: float) -> None:
+        from .collect import windows as w
+        prev = self.prev
+        nxt = self.next
+        lst = self.list
+
+        def on_proc(wp: w.WinProc) -> None:
+            nm = utf8_prefix(wp.name.encode("utf-8", "surrogateescape"), 32)
+            p = Proc(wp.pid, wp.mem, nm)
+            np: list[Any] = [wp.start, wp.cpu_ns, wp.rd, wp.wr, None, False, -1, -1]
+            old = prev.get(wp.pid)
+            if old is not None and old[_START] == wp.start and dt > 0:
+                p.cpu = f32(max(wp.cpu_ns - old[_CPU], 0) / 1e9 / dt * 100.0)
+                p.rd = max(wp.rd - (old[_RD] or 0), 0) / dt
+                p.wr = max(wp.wr - (old[_WR] or 0), 0) / dt
+            nxt[wp.pid] = np
+            lst.append(p)
+
+        w.scan_processes(self._win_buf, on_proc)
+
     def _sample_net(self, now_ns: int) -> None:
         """Per-process network bytes from one run of nettop (macOS). Its
         counters are per open socket, so a closed socket lowers a total:
@@ -834,6 +859,15 @@ class Scanner:
                     raw = d.proc_args2_raw(p.pid)
                     if raw is not None:
                         a = proc_args2(raw)
+            elif util.IS_WINDOWS:
+                from .collect import windows as w
+                u = w.user_of_pid(p.pid)
+                if u:
+                    user = utf8_prefix(u.encode("utf-8", "surrogateescape"), 32)
+                if args:
+                    cl = w.cmdline_of_pid(p.pid)
+                    if cl:
+                        a = utf8_prefix(cl.encode("utf-8", "surrogateescape"), 160)
             write_row(out, p, user, a)
 
 

@@ -239,7 +239,7 @@ export class Batch {
     if (this.pending.length === 0) return;
     const rawDir = tierDir(this.root, "raw");
     for (const [d, n] of this.pending) {
-      const fd = fs.openSync(Batch.tmp(d, n), "r");
+      const fd = fs.openSync(Batch.tmp(d, n), sys.isWindows ? "r+" : "r");
       try {
         sys.fsync(fd);
       } finally {

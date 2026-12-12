@@ -5,7 +5,6 @@
 // raw files merge 1m/15m archives; hours vitals already has are skipped.
 package vitals
 
-import "core:c"
 import "core:compress/lzma"
 import "core:crypto/sha2"
 import "core:hash"
@@ -267,16 +266,16 @@ map_segment :: proc(a: mem.Allocator, sg: ^Segment) -> []Mapped {
 
 import_run :: proc(cfg: ^Config, src_dir: string) -> bool {
 	mkdirp(cfg.data_dir)
-	lock_fd, err := open_flags(tprintf("%s/lock", cfg.data_dir), {.RDWR, .CREAT}, {.IRUSR, .IWUSR})
+	lock_fd, err := open_lock(tprintf("%s/lock", cfg.data_dir))
+	if err == .Exists {
+		eprintf("vitals: the daemon is using %s; stop it first (or import into another --data directory)\n", cfg.data_dir)
+		return false
+	}
 	if err != .None {
 		eprintf("vitals: cannot open %s/lock\n", cfg.data_dir)
 		return false
 	}
 	defer fd_close(lock_fd)
-	if c_flock(c.int(lock_fd), 2 | 4) != 0 {
-		eprintf("vitals: the daemon is using %s; stop it first (or import into another --data directory)\n", cfg.data_dir)
-		return false
-	}
 	scratch: Scratch
 	defer scratch_destroy(&scratch)
 	// Files are written without syncs and made durable together (see

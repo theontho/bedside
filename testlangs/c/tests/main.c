@@ -2,6 +2,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "net.h"
 #include "test.h"
 
 int test_failures;
@@ -20,7 +21,7 @@ void test_register(const char *name, test_fn fn) {
 
 char *test_tmpdir(const char *tag) {
     static int seq;
-    char *p = xasprintf("%s/vitals-c-test-%s-%d-%d", getenv_or("TMPDIR", "/tmp"), tag, (int)getpid(), seq++);
+    char *p = xasprintf("%s/vitals-c-test-%s-%d-%d", tmp_dir(), tag, (int)getpid(), seq++);
     mkdirp(p);
     return p;
 }
@@ -39,6 +40,7 @@ void test_rmtree(const char *path) {
 }
 
 int main(int argc, char **argv) {
+    sock_init();
     int failed = 0, ran = 0;
     for (int i = 0; i < ntests; i++) {
         if (argc > 1 && !strstr(tests[i].name, argv[1])) continue;

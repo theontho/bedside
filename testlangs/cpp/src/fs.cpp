@@ -18,13 +18,16 @@
 // overflow on real filesystems).
 #include "fs.hpp"
 
-#include <sys/mount.h>
-#include <unistd.h>
-
 #include <climits>
 
+#if VITALS_WINDOWS
+#include <windows.h>
+#else
+#include <sys/mount.h>
+#include <unistd.h>
 #if VITALS_LINUX
 #include <sys/vfs.h>
+#endif
 #endif
 
 namespace vitals {
@@ -64,6 +67,11 @@ std::string fs_detail::sanitize(std::string_view s) {
 
 std::string fs_detail::label_for(std::string_view mount, size_t parts) {
     if (mount == "/") return "root";
+    if (mount.size() == 3 && mount[1] == ':' && (mount[2] == '\\' || mount[2] == '/')) {
+        char c = mount[0];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        return std::string(1, c);
+    }
     auto trimmed = mount;
     while (!trimmed.empty() && trimmed.back() == '/') trimmed.remove_suffix(1);
     size_t start = trimmed.size();
@@ -372,9 +380,39 @@ std::vector<Mnt> list_mac() {
 }
 #endif
 
+#if VITALS_WINDOWS
+std::vector<Mnt> list_win() {
+    std::vector<Mnt> out;
+    const DWORD mask = ::GetLogicalDrives();
+    for (int i = 0; i < 26; i++) {
+        if ((mask & (1u << i)) == 0) continue;
+        wchar_t root[4] = {static_cast<wchar_t>(L'A' + i), L':', L'\\', L'\0'};
+        if (::GetDriveTypeW(root) != DRIVE_FIXED) continue;
+        ULARGE_INTEGER avail{}, total{}, free_bytes{};
+        if (!::GetDiskFreeSpaceExW(root, &avail, &total, &free_bytes)) continue;
+        if (total.QuadPart == 0) continue;
+        char letter = static_cast<char>('a' + i);
+        std::string key(1, letter);
+        std::string mount;
+        mount.push_back(static_cast<char>('A' + i));
+        mount += ":\\";
+        Mnt m;
+        m.key = key;
+        m.mount = mount;
+        m.size = total.QuadPart;
+        m.avail = avail.QuadPart;
+        m.used = subs(total.QuadPart, free_bytes.QuadPart);
+        out.push_back(std::move(m));
+    }
+    return out;
+}
+#endif
+
 std::vector<Mnt> list_mounts() {
 #if VITALS_LINUX
     return list_linux();
+#elif VITALS_WINDOWS
+    return list_win();
 #else
     return list_mac();
 #endif

@@ -285,13 +285,39 @@ public final class Import {
         Sys.mkdirp(cfg.dataDir);
         String lp = cfg.dataDir + "/lock";
         if (lp.length() >= 1023) throw new VErr("NameTooLong");
-        int lockFd = Native.open(lp, Native.O_RDWR | Native.O_CREAT, 0600);
-        if (lockFd < 0) throw new VErr(Sys.exists(lp) ? "Access" : "NotFound");
+        int lockFd = -1;
+        java.nio.channels.FileChannel lockCh = null;
+        java.nio.channels.FileLock lockObj = null;
+        if (Sys.IS_WINDOWS) {
+            try {
+                lockCh = java.nio.channels.FileChannel.open(java.nio.file.Path.of(lp),
+                        java.nio.file.StandardOpenOption.READ,
+                        java.nio.file.StandardOpenOption.WRITE,
+                        java.nio.file.StandardOpenOption.CREATE);
+            } catch (java.nio.file.AccessDeniedException e) {
+                throw new VErr("Access");
+            } catch (java.io.IOException e) {
+                throw new VErr("NotFound");
+            }
+        } else {
+            lockFd = Native.open(lp, Native.O_RDWR | Native.O_CREAT, 0600);
+            if (lockFd < 0) throw new VErr(Sys.exists(lp) ? "Access" : "NotFound");
+        }
         Codec.Scratch scratch = new Codec.Scratch();
         Store.Batch batch = new Store.Batch(cfg.dataDir);
         Sys.Out out = new Sys.Out();
         try {
-            if (Native.flock(lockFd, Native.LOCK_EX | Native.LOCK_NB) != 0) {
+            if (Sys.IS_WINDOWS) {
+                try {
+                    lockObj = lockCh.tryLock();
+                } catch (java.io.IOException | java.nio.channels.OverlappingFileLockException e) {
+                    lockObj = null;
+                }
+                if (lockObj == null) {
+                    Sys.eprint("vitals: the daemon is using " + cfg.dataDir + "; stop it first (or import into another --data directory)\n");
+                    throw new VErr("BadArgs");
+                }
+            } else if (Native.flock(lockFd, Native.LOCK_EX | Native.LOCK_NB) != 0) {
                 Sys.eprint("vitals: the daemon is using " + cfg.dataDir + "; stop it first (or import into another --data directory)\n");
                 throw new VErr("BadArgs");
             }
@@ -364,7 +390,9 @@ public final class Import {
         } finally {
             out.flush();
             batch.deinit();
-            Native.close(lockFd);
+            if (lockObj != null) try { lockObj.release(); } catch (java.io.IOException e) { /* ignore */ }
+            if (lockCh != null) try { lockCh.close(); } catch (java.io.IOException e) { /* ignore */ }
+            if (lockFd >= 0) Native.close(lockFd);
         }
     }
 

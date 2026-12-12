@@ -56,8 +56,13 @@ public sealed class Config
 
     public static string HomePath(string rel)
     {
-        string home = Sys.Getenv("HOME") ?? "/tmp";
-        return home + "/" + rel;
+        if (Sys.IsWindows)
+        {
+            string home = Sys.Getenv("USERPROFILE") ?? Sys.Getenv("HOME") ?? B.FromUtf16(System.IO.Path.GetTempPath().TrimEnd('\\', '/'));
+            return home + "/" + rel;
+        }
+        string h = Sys.Getenv("HOME") ?? "/tmp";
+        return h + "/" + rel;
     }
 
     static string Expand(string p) => p.StartsWith("~/", StringComparison.Ordinal) ? HomePath(p.Substring(2)) : p;
@@ -69,6 +74,7 @@ public sealed class Config
         string p;
         if (path != null) p = path;
         else if (Sys.Getenv("XDG_CONFIG_HOME") is string x) p = x + "/" + Impl + "/config.toml";
+        else if (Sys.IsWindows && Sys.Getenv("LOCALAPPDATA") is string la) p = la + "/" + Impl + "/config.toml";
         else p = HomePath(".config/" + Impl + "/config.toml");
         if (p.Length + 1 > 1024) throw new ZErr("NameTooLong");
         string text;
@@ -77,11 +83,13 @@ public sealed class Config
         Apply(cfg, text);
         if (cfg.DataDir.Length == 0)
         {
-            cfg.DataDir = Sys.Getenv("XDG_STATE_HOME") is string s ? s + "/" + Impl : HomePath(".local/state/" + Impl);
+            if (Sys.Getenv("XDG_STATE_HOME") is string s) cfg.DataDir = s + "/" + Impl;
+            else if (Sys.IsWindows && Sys.Getenv("LOCALAPPDATA") is string la2) cfg.DataDir = la2 + "/" + Impl;
+            else cfg.DataDir = HomePath(".local/state/" + Impl);
         }
         if (cfg.Socket.Length == 0) cfg.Socket = DefaultSocket(cfg.DataDir);
         if (cfg.AgentCoordDir.Length == 0) cfg.AgentCoordDir = HomePath(".local/state/agent-coord");
-        if (cfg.CgroupRoot.Length == 0)
+        if (cfg.CgroupRoot.Length == 0 && !Sys.IsWindows)
         {
             uint uid = Libc.getuid();
             cfg.CgroupRoot = $"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service";
@@ -92,6 +100,7 @@ public sealed class Config
 
     public static string DefaultSocket(string dataDir)
     {
+        if (Sys.IsWindows) return WinPipe.DefaultPipeName();
         if (Sys.Getenv("XDG_RUNTIME_DIR") is string x) return x + "/" + Impl + ".sock";
         return dataDir + "/sock";
     }

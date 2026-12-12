@@ -1208,7 +1208,7 @@ let quitFlag = false;
 let redrawAll = false;
 /** the terminal set up by run (restored on the exit and signal paths) */
 let activeTerm: term.Term | null = null;
-const QUIT_SIGNALS = ["SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT"] as const;
+const QUIT_SIGNALS: readonly NodeJS.Signals[] = sys.isWindows ? ["SIGTERM", "SIGINT"] : ["SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT"];
 
 /** ^Z: give the terminal back (mouse reporting off, main screen, the saved
  * mode), stop as the default action would, and take it again on fg. When
@@ -1899,11 +1899,13 @@ export class App {
     const onTstp = () => suspendTui();
     const onCont = () => retake();
     const onExit = () => emergencyRestore();
-    process.on("SIGWINCH", onWinch);
+    if (!sys.isWindows) process.on("SIGWINCH", onWinch);
     // TERM, INT, HUP, QUIT quit (the terminal is restored on the way out)
     for (const sg of QUIT_SIGNALS) process.on(sg, onTerm);
-    process.on("SIGTSTP", onTstp);
-    process.on("SIGCONT", onCont);
+    if (!sys.isWindows) {
+      process.on("SIGTSTP", onTstp);
+      process.on("SIGCONT", onCont);
+    }
     process.on("exit", onExit);
     process.stdout.on?.("resize", onWinch);
     try {
@@ -1999,10 +2001,12 @@ export class App {
       }
     } finally {
       process.stdin.off("data", onData);
-      process.off("SIGWINCH", onWinch);
+      if (!sys.isWindows) process.off("SIGWINCH", onWinch);
       for (const sg of QUIT_SIGNALS) process.off(sg, onTerm);
-      process.off("SIGTSTP", onTstp);
-      process.off("SIGCONT", onCont);
+      if (!sys.isWindows) {
+        process.off("SIGTSTP", onTstp);
+        process.off("SIGCONT", onCont);
+      }
       process.off("exit", onExit);
       activeTerm = null;
       this.t.leave();

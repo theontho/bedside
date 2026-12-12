@@ -3,8 +3,12 @@
 ## is shown) with the same reconnect backoff as the main view, and a short
 ## in-memory history per host from live frames.
 
-import std/[posix, strutils, tables, math, atomics]
+import std/[strutils, tables, math, atomics]
 import sys, term, proto, graph, btheme, tuidata, config, hits
+when isWindows:
+  import winapi
+else:
+  import std/posix
 from procs import nil
 
 const
@@ -16,6 +20,15 @@ const
   prefillSamples = 300
   prefillNames = ["cpu", "mem.used", "mem.total", "p.sys", "p.cpu", "p.gpu", "p.ane", "p.dram", "p.display",
                   "p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx", "p.pkg"]
+
+when isWindows:
+  type
+    FleetSockAddr = WinSockAddrStorage
+    FleetSockLen = int32
+else:
+  type
+    FleetSockAddr = Sockaddr_storage
+    FleetSockLen = SockLen
 
 type
   State* = enum sIdle, sConnecting, sLive, sDown
@@ -29,8 +42,8 @@ type
     host: array[256, char]
     port: array[16, char]
     n: int
-    addrs: array[maxAddrs, Sockaddr_storage]
-    lens: array[maxAddrs, SockLen]
+    addrs: array[maxAddrs, FleetSockAddr]
+    lens: array[maxAddrs, FleetSockLen]
     fams: array[maxAddrs, cint]
 
   FHost* = ref object
@@ -39,11 +52,11 @@ type
     conn*: Conn
     hasConn*: bool
     res*: ptr Resolve      ## name lookup in progress (TCP hosts)
-    addrs*: array[maxAddrs, Sockaddr_storage]   ## its addresses, tried in order
-    lens*: array[maxAddrs, SockLen]
+    addrs*: array[maxAddrs, FleetSockAddr]   ## its addresses, tried in order
+    lens*: array[maxAddrs, FleetSockLen]
     fams*: array[maxAddrs, cint]
     nAddrs*, addrI*: int
-    pendFd*: cint          ## non-blocking connect in progress
+    pendFd*: SockFd        ## non-blocking connect in progress
     pendUntilNs*: uint64
     state*: State
     dir*: SDir
@@ -127,29 +140,55 @@ const
   resAbandoned = 2'i32
 
 proc lookup(r: ptr Resolve) {.raises: [].} =
-  var hints: AddrInfo
-  hints.ai_socktype = SOCK_STREAM
-  var res: ptr AddrInfo
-  if getaddrinfo(cast[cstring](addr r.host[0]), cast[cstring](addr r.port[0]), addr hints, res) != 0 or res == nil: return
-  var it = res
-  while it != nil:
-    if r.n == maxAddrs: break
-    if it.ai_addr != nil and int(it.ai_addrlen) <= sizeof(Sockaddr_storage):
-      zeroMem(addr r.addrs[r.n], sizeof(Sockaddr_storage))
-      copyMem(addr r.addrs[r.n], it.ai_addr, int(it.ai_addrlen))
-      r.lens[r.n] = it.ai_addrlen
-      r.fams[r.n] = it.ai_family
-      inc r.n
-    it = it.ai_next
-  freeaddrinfo(res)
+  when isWindows:
+    wsaInit()
+    var hints: WinAddrInfo
+    hints.ai_socktype = SOCK_STREAM
+    var res: ptr WinAddrInfo
+    if wsaGetAddrInfo(cast[cstring](addr r.host[0]), cast[cstring](addr r.port[0]), addr hints, addr res) != 0 or res == nil: return
+    var it = res
+    while it != nil:
+      if r.n == maxAddrs: break
+      if it.ai_addr != nil and int(it.ai_addrlen) <= sizeof(FleetSockAddr):
+        zeroMem(addr r.addrs[r.n], sizeof(FleetSockAddr))
+        copyMem(addr r.addrs[r.n], it.ai_addr, int(it.ai_addrlen))
+        r.lens[r.n] = int32(it.ai_addrlen)
+        r.fams[r.n] = cint(it.ai_family)
+        inc r.n
+      it = it.ai_next
+    wsaFreeAddrInfo(res)
+  else:
+    var hints: AddrInfo
+    hints.ai_socktype = SOCK_STREAM
+    var res: ptr AddrInfo
+    if getaddrinfo(cast[cstring](addr r.host[0]), cast[cstring](addr r.port[0]), addr hints, res) != 0 or res == nil: return
+    var it = res
+    while it != nil:
+      if r.n == maxAddrs: break
+      if it.ai_addr != nil and int(it.ai_addrlen) <= sizeof(Sockaddr_storage):
+        zeroMem(addr r.addrs[r.n], sizeof(Sockaddr_storage))
+        copyMem(addr r.addrs[r.n], it.ai_addr, int(it.ai_addrlen))
+        r.lens[r.n] = it.ai_addrlen
+        r.fams[r.n] = it.ai_family
+        inc r.n
+      it = it.ai_next
+    freeaddrinfo(res)
 
-proc resolveThread(arg: pointer): pointer {.noconv.} =
-  let r = cast[ptr Resolve](arg)
-  r.lookup()
-  # the fleet gave up on it meanwhile: free it here
-  var expect = resRunning
-  if not r.state.compareExchange(expect, resDone, moAcquireRelease, moAcquire): cFree(r)
-  nil
+when isWindows:
+  proc resolveThread(arg: pointer): DWORD {.stdcall.} =
+    let r = cast[ptr Resolve](arg)
+    r.lookup()
+    var expect = resRunning
+    if not r.state.compareExchange(expect, resDone, moAcquireRelease, moAcquire): cFree(r)
+    0
+else:
+  proc resolveThread(arg: pointer): pointer {.noconv.} =
+    let r = cast[ptr Resolve](arg)
+    r.lookup()
+    # the fleet gave up on it meanwhile: free it here
+    var expect = resRunning
+    if not r.state.compareExchange(expect, resDone, moAcquireRelease, moAcquire): cFree(r)
+    nil
 
 proc startResolve(host, port: string): ptr Resolve =
   let r = cast[ptr Resolve](cCalloc(1, csize_t(sizeof(Resolve))))
@@ -157,13 +196,21 @@ proc startResolve(host, port: string): ptr Resolve =
   r.state.store(resRunning)
   copyMem(addr r.host[0], unsafeAddr host[0], host.len)
   copyMem(addr r.port[0], unsafeAddr port[0], port.len)
-  var th: Pthread
-  if pthread_create(addr th, nil, resolveThread, r) != 0:
-    # no thread: resolve here (blocking, as before)
-    r.lookup()
-    r.state.store(resDone, moRelease)
-    return r
-  discard pthread_detach(th)
+  when isWindows:
+    let th = CreateThread(nil, 65536, resolveThread, r, 0, nil)
+    if th == nil:
+      r.lookup()
+      r.state.store(resDone, moRelease)
+      return r
+    discard CloseHandle(th)
+  else:
+    var th: Pthread
+    if pthread_create(addr th, nil, resolveThread, r) != 0:
+      # no thread: resolve here (blocking, as before)
+      r.lookup()
+      r.state.store(resDone, moRelease)
+      return r
+    discard pthread_detach(th)
   r
 
 proc abandon(r: ptr Resolve) =
@@ -189,7 +236,7 @@ proc close*(f: Fleet) =
   f.isOpen = false
   for h in f.hosts:
     h.closeConn()
-    if h.pendFd >= 0: discard posix.close(h.pendFd)
+    if h.pendFd >= 0: closeSock(h.pendFd)
     h.pendFd = -1
     if h.res != nil: h.res.abandon()
     h.res = nil
@@ -204,7 +251,7 @@ proc schedule(h: FHost) =
   h.state = sDown
 
 proc failed(h: FHost) =
-  if h.pendFd >= 0: discard posix.close(h.pendFd)
+  if h.pendFd >= 0: closeSock(h.pendFd)
   h.pendFd = -1
   if h.res != nil: h.res.abandon()
   h.res = nil
@@ -214,7 +261,7 @@ proc lost(h: FHost) =
   h.closeConn()
   schedule(h)
 
-proc established(h: FHost, fd: cint) =
+proc established(h: FHost, fd: SockFd) =
   h.conn = initConn(fd)
   h.hasConn = true
   var b = ""
@@ -238,29 +285,51 @@ proc connectNext(h: FHost) =
   ## failed: down (retried with backoff).
   while h.addrI < h.nAddrs:
     let i = h.addrI
-    let fd = cint(socket(h.fams[i], SOCK_STREAM, 0))
-    if fd < 0:
-      inc h.addrI
-      continue
-    discard fcntl(fd, F_SETFD, FD_CLOEXEC)
-    let fl = fcntl(fd, F_GETFL)
-    discard fcntl(fd, F_SETFL, fl or O_NONBLOCK)
-    if connect(SocketHandle(fd), cast[ptr SockAddr](addr h.addrs[i]), h.lens[i]) == 0:
-      discard fcntl(fd, F_SETFL, fl)
-      established(h, fd)
+    when isWindows:
+      wsaInit()
+      let s = wsaSocket(int32(h.fams[i]), SOCK_STREAM, 0)
+      if s == INVALID_SOCKET:
+        inc h.addrI
+        continue
+      var nb: DWORD = 1
+      discard wsaIoctl(s, FIONBIO, addr nb)
+      if wsaConnect(s, cast[ptr WinSockAddr](addr h.addrs[i]), h.lens[i]) == 0:
+        nb = 0
+        discard wsaIoctl(s, FIONBIO, addr nb)
+        established(h, SockFd(s))
+        return
+      let e = WSAGetLastError()
+      if e != WSAEWOULDBLOCK and e != WSAEINPROGRESS:
+        discard wsaClose(s)
+        inc h.addrI
+        continue
+      h.pendFd = SockFd(s)
+      h.pendUntilNs = monoNs() + 3_000_000_000'u64
       return
-    if errno != EINPROGRESS:
-      discard posix.close(fd)
-      inc h.addrI
-      continue
-    h.pendFd = fd
-    h.pendUntilNs = monoNs() + 3_000_000_000'u64
-    return
+    else:
+      let fd = cint(socket(h.fams[i], SOCK_STREAM, 0))
+      if fd < 0:
+        inc h.addrI
+        continue
+      discard fcntl(fd, F_SETFD, FD_CLOEXEC)
+      let fl = fcntl(fd, F_GETFL)
+      discard fcntl(fd, F_SETFL, fl or O_NONBLOCK)
+      if connect(SocketHandle(fd), cast[ptr SockAddr](addr h.addrs[i]), h.lens[i]) == 0:
+        discard fcntl(fd, F_SETFL, fl)
+        established(h, fd)
+        return
+      if errno != EINPROGRESS:
+        discard posix.close(fd)
+        inc h.addrI
+        continue
+      h.pendFd = fd
+      h.pendUntilNs = monoNs() + 3_000_000_000'u64
+      return
   failed(h)
 
 proc pendFailed(h: FHost) =
   ## The pending connect failed or timed out: the next address, if any.
-  if h.pendFd >= 0: discard posix.close(h.pendFd)
+  if h.pendFd >= 0: closeSock(h.pendFd)
   h.pendFd = -1
   inc h.addrI
   connectNext(h)
@@ -284,7 +353,8 @@ proc startConnect(h: FHost) =
   let address = h.address
   var path = address
   if address.startsWith("unix:"): path = address[5 .. ^1]
-  if path.len > 0 and (path[0] == '/' or path[0] == '.'):
+  elif address.startsWith("pipe:"): path = address[5 .. ^1]
+  if path.len > 0 and (path[0] == '/' or path[0] == '.' or path[0] == '\\'):
     let fd = protoConnect(address)
     if fd < 0: failed(h) else: established(h, fd)
     return
@@ -315,16 +385,16 @@ proc open*(f: Fleet) =
     h.reconnectAtNs = 0
     if not h.hasConn and h.pendFd < 0 and h.res == nil and not h.dup: startConnect(h)
 
-proc fds*(f: Fleet, outp: var openArray[TPollfd]): int =
+proc fds*(f: Fleet, outp: var openArray[PollFd]): int =
   ## The pollfds to wait on (connections and pending connects).
   f.fdN = 0
   if not f.isOpen: return 0
   for i, h in f.hosts:
     if f.fdN == outp.len: break
     if h.hasConn:
-      outp[f.fdN] = TPollfd(fd: h.conn.fd, events: POLLIN, revents: 0)
+      outp[f.fdN] = makePollFd(h.conn.fd, pollIn)
     elif h.pendFd >= 0:
-      outp[f.fdN] = TPollfd(fd: h.pendFd, events: POLLOUT, revents: 0)
+      outp[f.fdN] = makePollFd(h.pendFd, pollOut)
     else: continue
     f.fdHost[f.fdN] = i
     inc f.fdN
@@ -400,7 +470,7 @@ proc markDups*(f: Fleet) =
       # (its info is kept from the last connection)
       h.dup = true
       h.closeConn()
-      if h.pendFd >= 0: discard posix.close(h.pendFd)
+      if h.pendFd >= 0: closeSock(h.pendFd)
       h.pendFd = -1
       if h.res != nil: h.res.abandon()
       h.res = nil
@@ -482,27 +552,41 @@ proc drain(f: Fleet, h: FHost) =
       if not h.hasConn: return
     else: discard
 
-proc handle*(f: Fleet, pfds: openArray[TPollfd]): bool =
+proc handle*(f: Fleet, pfds: openArray[PollFd]): bool =
   ## Handle poll results for the fds() set; true when something changed.
   for k in 0 ..< min(pfds.len, f.fdN):
     let p = pfds[k]
     if p.revents == 0: continue
+    let pfd = pollFdVal(p)
     let h = f.hosts[f.fdHost[k]]
     result = true
-    if h.pendFd >= 0 and p.fd == h.pendFd:
-      var err: cint = 0
-      var elen = SockLen(sizeof(cint))
-      discard getsockopt(SocketHandle(h.pendFd), SOL_SOCKET, SO_ERROR, addr err, addr elen)
-      if err != 0 or (p.revents and (POLLERR or POLLHUP or POLLNVAL)) != 0:
-        pendFailed(h)
-        continue
-      let fd = h.pendFd
-      h.pendFd = -1
-      let fl = fcntl(fd, F_GETFL)
-      discard fcntl(fd, F_SETFL, fl and not O_NONBLOCK)
-      established(h, fd)
+    if h.pendFd >= 0 and pfd == h.pendFd:
+      when isWindows:
+        var err: int32 = 0
+        var elen: int32 = int32(sizeof(int32))
+        discard wsaGetsockopt(WinSocket(h.pendFd), SOL_SOCKET, SO_ERROR, addr err, addr elen)
+        if err != 0 or (p.revents and (pollErr or pollHup or pollNval)) != 0:
+          pendFailed(h)
+          continue
+        let fd = h.pendFd
+        h.pendFd = -1
+        var nb: DWORD = 0
+        discard wsaIoctl(WinSocket(fd), FIONBIO, addr nb)
+        established(h, fd)
+      else:
+        var err: cint = 0
+        var elen = SockLen(sizeof(cint))
+        discard getsockopt(SocketHandle(h.pendFd), SOL_SOCKET, SO_ERROR, addr err, addr elen)
+        if err != 0 or (p.revents and (POLLERR or POLLHUP or POLLNVAL)) != 0:
+          pendFailed(h)
+          continue
+        let fd = h.pendFd
+        h.pendFd = -1
+        let fl = fcntl(fd, F_GETFL)
+        discard fcntl(fd, F_SETFL, fl and not O_NONBLOCK)
+        established(h, fd)
       continue
-    if h.hasConn and p.fd == h.conn.fd:
+    if h.hasConn and pfd == h.conn.fd:
       var alive = true
       try: alive = h.conn.fill(0)
       except TimeoutError: continue
@@ -565,10 +649,10 @@ proc gather*(f: Fleet, ms: uint64) =
         takeResolve(h)
         resolving = resolving or h.res != nil
     if done: break
-    var pfds: array[maxHosts, TPollfd]
+    var pfds: array[maxHosts, PollFd]
     let n = f.fds(pfds)
     if n == 0 and not resolving: break
-    discard poll((if n > 0: addr pfds[0] else: nil), Tnfds(n), (if resolving: 20 else: 100))
+    discard pollFds((if n > 0: addr pfds[0] else: nil), n, (if resolving: 20 else: 100))
     discard f.handle(pfds.toOpenArray(0, n - 1))
     # only pending-connect timeouts here: no reconnects in a dump
     let now = monoNs()

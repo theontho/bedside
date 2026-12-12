@@ -1,5 +1,6 @@
 /* RAPL client: powercap files or the vitals-rapl helper (port of the Rapl
  * part of collect_linux.zig). The helper itself is not part of vitals-c. */
+#ifdef __linux__
 #include "rapl.h"
 
 #include <errno.h>
@@ -236,3 +237,4 @@ void rapl_watts(rapl_t *r, uint64_t now_ns, double w[2], bool has[2]) {
     }
     r->prev_ns = now_ns;
 }
+#endif /* __linux__ */

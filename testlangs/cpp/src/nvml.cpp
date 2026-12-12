@@ -1,5 +1,33 @@
 #include "nvml.hpp"
 
+#if VITALS_WINDOWS
+
+namespace vitals {
+
+struct Nvml::Fns {};
+Nvml::Nvml() = default;
+Nvml::~Nvml() = default;
+void Nvml::DlClose::operator()(void*) const {}
+std::unique_ptr<Nvml> Nvml::load() { return nullptr; }
+NvmlStats Nvml::read(size_t, bool) { return {}; }
+size_t Nvml::processes(size_t, std::span<NvmlProcessInfo>) { return 0; }
+size_t Nvml::process_util(size_t, std::span<NvmlProcessUtil>) { return 0; }
+size_t Nvml::page_out_init_memory() { return 0; }
+
+std::string_view Nvml::maps_path(std::string_view line) {
+    size_t i = 0;
+    for (int k = 0; k < 5; k++) {
+        while (i < line.size() && line[i] == ' ') i++;
+        while (i < line.size() && line[i] != ' ') i++;
+    }
+    while (i < line.size() && line[i] == ' ') i++;
+    return line.substr(i);
+}
+
+}  // namespace vitals
+
+#else
+
 #include <dlfcn.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -229,3 +257,5 @@ size_t Nvml::page_out_init_memory() {
 }
 
 }  // namespace vitals
+
+#endif

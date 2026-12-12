@@ -230,7 +230,7 @@ pub const Screen = struct {
     }
 
     /// Emit changed cells and swap. Returns bytes written.
-    pub fn flush(s: *Screen, fd: c.fd_t) usize {
+    pub fn flush(s: *Screen, fd: sys.Fd) usize {
         var p: usize = 0;
         const o = s.out;
         if (s.full) {
@@ -285,10 +285,10 @@ const screen_on = "\x1b[?1049h\x1b[?25l";
 const screen_off = "\x1b[0m\x1b[?25h\x1b[?1049l";
 
 pub const Term = struct {
-    fd_in: c.fd_t = 0,
-    fd_out: c.fd_t = 1,
+    fd_in: ?sys.Fd = null,
+    fd_out: ?sys.Fd = null,
     /// the terminal's mode before enter (restored by leave)
-    saved: ?c.termios = null,
+    saved: if (sys.is_windows) void else ?c.termios = if (sys.is_windows) {} else null,
     /// mouse reporting wanted (the TUI: on unless --no-mouse or
     /// `mouse = false`)
     mouse: bool = false,
@@ -297,25 +297,40 @@ pub const Term = struct {
     /// in the alternate screen with the raw mode set
     active: bool = false,
 
+    fn inFd(t: *const Term) sys.Fd {
+        return t.fd_in orelse sys.stdinFd();
+    }
+
+    pub fn outFd(t: *const Term) sys.Fd {
+        return t.fd_out orelse sys.stdoutFd();
+    }
+
     pub fn enter(t: *Term) void {
-        if (c.isatty(t.fd_in) != 0) {
-            var tio: c.termios = undefined;
-            if (c.tcgetattr(t.fd_in, &tio) == 0) t.saved = tio;
+        if (comptime sys.is_windows) {
+            sys.win.consoleEnter();
+            t.enterTty(sys.isTty(t.outFd()));
+        } else {
+            if (c.isatty(t.inFd()) != 0) {
+                var tio: c.termios = undefined;
+                if (c.tcgetattr(t.inFd(), &tio) == 0) t.saved = tio;
+            }
+            t.enterTty(c.isatty(t.outFd()) != 0);
         }
-        t.enterTty(c.isatty(t.fd_out) != 0);
     }
 
     /// Raw mode, alternate screen, hidden cursor and (on a terminal, when
     /// wanted) mouse reporting. Also used on SIGCONT: the saved mode stays
     /// the one from before the first enter.
     pub fn enterTty(t: *Term, out_tty: bool) void {
-        if (t.saved) |s0| {
-            var tio = s0;
-            tio.lflag.ICANON = false;
-            tio.lflag.ECHO = false;
-            tio.cc[@intFromEnum(c.V.MIN)] = 1;
-            tio.cc[@intFromEnum(c.V.TIME)] = 0;
-            _ = c.tcsetattr(t.fd_in, .FLUSH, &tio);
+        if (comptime !sys.is_windows) {
+            if (t.saved) |s0| {
+                var tio = s0;
+                tio.lflag.ICANON = false;
+                tio.lflag.ECHO = false;
+                tio.cc[@intFromEnum(c.V.MIN)] = 1;
+                tio.cc[@intFromEnum(c.V.TIME)] = 0;
+                _ = c.tcsetattr(t.inFd(), .FLUSH, &tio);
+            }
         }
         var b: [64]u8 = undefined;
         var n: usize = 0;
@@ -327,7 +342,7 @@ pub const Term = struct {
             n += mouse_on.len;
         }
         t.active = true;
-        sys.writeAll(t.fd_out, b[0..n]) catch {};
+        sys.writeAll(t.outFd(), b[0..n]) catch {};
     }
 
     /// Undo enter: mouse reporting off first (so a terminal never stays in
@@ -344,36 +359,52 @@ pub const Term = struct {
         }
         @memcpy(b[n..][0..screen_off.len], screen_off);
         n += screen_off.len;
-        sys.writeAll(t.fd_out, b[0..n]) catch {};
+        sys.writeAll(t.outFd(), b[0..n]) catch {};
         t.mouse_active = false;
         t.active = false;
-        if (t.saved) |tio| _ = c.tcsetattr(t.fd_in, .FLUSH, &tio);
+        if (comptime sys.is_windows) {
+            sys.win.consoleLeave();
+        } else {
+            if (t.saved) |tio| _ = c.tcsetattr(t.inFd(), .FLUSH, &tio);
+        }
     }
 
     pub fn size(t: *Term) [2]usize {
-        var ws: c.winsize = undefined;
-        if (c.ioctl(t.fd_out, c.T.IOCGWINSZ, @intFromPtr(&ws)) == 0 and ws.col > 0 and ws.row > 0) {
-            return .{ ws.col, ws.row };
+        if (comptime sys.is_windows) {
+            return sys.win.consoleSize() orelse .{ 80, 24 };
+        } else {
+            var ws: c.winsize = undefined;
+            if (c.ioctl(t.outFd(), c.T.IOCGWINSZ, @intFromPtr(&ws)) == 0 and ws.col > 0 and ws.row > 0) {
+                return .{ ws.col, ws.row };
+            }
+            return .{ 80, 24 };
         }
-        return .{ 80, 24 };
     }
 };
 
 test "terminal modes: mouse on only on a terminal, always off on leave" {
     const t = std.testing;
-    var fds: [2]c.fd_t = undefined;
-    try t.expectEqual(@as(c_int, 0), c.pipe(&fds));
-    defer _ = c.close(fds[0]);
-    defer _ = c.close(fds[1]);
+    var rd: sys.Fd = undefined;
+    var wr: sys.Fd = undefined;
+    if (comptime sys.is_windows) {
+        try t.expect(sys.win.CreatePipe(&rd, &wr, null, 0) != 0);
+    } else {
+        var fds: [2]c.fd_t = undefined;
+        try t.expectEqual(@as(c_int, 0), c.pipe(&fds));
+        rd = fds[0];
+        wr = fds[1];
+    }
+    defer sys.close(rd);
+    defer sys.close(wr);
     var buf: [256]u8 = undefined;
     // on a terminal: alternate screen, cursor hidden, mouse reporting on;
     // leave turns mouse reporting off before leaving the alternate screen
-    var tm = Term{ .fd_in = -1, .fd_out = fds[1], .mouse = true };
+    var tm = Term{ .fd_in = sys.invalid_fd, .fd_out = wr, .mouse = true };
     tm.enterTty(true);
-    var n: usize = @intCast(c.read(fds[0], &buf, buf.len));
+    var n = try sys.read(rd, &buf);
     try t.expectEqualStrings(screen_on ++ mouse_on, buf[0..n]);
     tm.leave();
-    n = @intCast(c.read(fds[0], &buf, buf.len));
+    n = try sys.read(rd, &buf);
     try t.expectEqualStrings(mouse_off ++ screen_off, buf[0..n]);
     try t.expect(std.mem.indexOf(u8, buf[0..n], "\x1b[?1000l") != null);
     try t.expect(std.mem.indexOf(u8, buf[0..n], "\x1b[?1002l") != null);
@@ -381,20 +412,20 @@ test "terminal modes: mouse on only on a terminal, always off on leave" {
     // a second leave (signal path, then the normal exit) writes nothing
     tm.leave();
     tm.enterTty(true); // SIGCONT: the same sequences again
-    n = @intCast(c.read(fds[0], &buf, buf.len));
+    n = try sys.read(rd, &buf);
     try t.expectEqualStrings(screen_on ++ mouse_on, buf[0..n]);
     tm.leave();
-    n = @intCast(c.read(fds[0], &buf, buf.len));
+    n = try sys.read(rd, &buf);
     try t.expectEqualStrings(mouse_off ++ screen_off, buf[0..n]);
     // not a terminal, or --no-mouse: never enabled, so not disabled either
     tm.enterTty(false);
     tm.leave();
-    n = @intCast(c.read(fds[0], &buf, buf.len));
+    n = try sys.read(rd, &buf);
     try t.expectEqualStrings(screen_on ++ screen_off, buf[0..n]);
     tm.mouse = false;
     tm.enterTty(true);
     tm.leave();
-    n = @intCast(c.read(fds[0], &buf, buf.len));
+    n = try sys.read(rd, &buf);
     try t.expectEqualStrings(screen_on ++ screen_off, buf[0..n]);
 }
 
@@ -404,9 +435,9 @@ test "screen diff only writes changes" {
     try s.resize(10, 2);
     s.clear();
     _ = s.text(0, 0, "hello", Style.bold_, 10);
-    // write to /dev/null
-    const fd = c.open("/dev/null", .{ .ACCMODE = .WRONLY });
-    defer _ = c.close(fd);
+    // write to null device
+    const fd = try sys.openFlags(if (sys.is_windows) "NUL" else "/dev/null", .{ .ACCMODE = .WRONLY }, 0);
+    defer sys.close(fd);
     const first = s.flush(fd);
     try std.testing.expect(first > 20);
     s.clear();

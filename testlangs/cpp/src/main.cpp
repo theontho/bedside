@@ -1,5 +1,12 @@
 // vitals-cpp: entry point and command-line parsing (same CLI as vitals).
+#include "util.hpp"
+
+#if VITALS_WINDOWS
+#include <io.h>
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <csignal>
 
@@ -73,8 +80,12 @@ uint64_t opt_u64(const Args& a, std::string_view name, uint64_t dflt) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#if VITALS_WINDOWS
+    ::SetConsoleOutputCP(CP_UTF8);
+#else
     // as Zig's runtime: a closed pipe is a write error, not a kill
     ::signal(SIGPIPE, SIG_IGN);
+#endif
     const Args args(argc, argv);
     if (args.flag("-h") || args.flag("--help")) {
         out_write(kUsage);
@@ -125,7 +136,11 @@ int main(int argc, char** argv) {
         o.dump = args.opt("--dump");
         o.dump_ansi = args.opt("--dump-ansi").has_value();
         if (!o.dump) o.dump = args.opt("--dump-ansi");
+#if VITALS_WINDOWS
+        if (!o.dump && (!::_isatty(0) || !::_isatty(1))) {
+#else
         if (!o.dump && (!::isatty(0) || !::isatty(1))) {
+#endif
             eprint("vitals: the TUI needs a terminal (use --dump WxH for text output)\n");
             return 2;
         }

@@ -12,11 +12,31 @@
 #if defined(__linux__)
 #define IS_LINUX 1
 #define IS_MACOS 0
+#define IS_WINDOWS 0
 #elif defined(__APPLE__)
 #define IS_LINUX 0
 #define IS_MACOS 1
+#define IS_WINDOWS 0
+#elif defined(_WIN32)
+#define IS_LINUX 0
+#define IS_MACOS 0
+#define IS_WINDOWS 1
 #else
-#error "vitals supports Linux and macOS"
+#error "vitals supports Linux, macOS and Windows"
+#endif
+
+#ifdef _WIN32
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0x0080 /* _O_NOINHERIT */
+#endif
+#define O_BIN 0x8000 /* _O_BINARY */
+void *vitals_memmem(const void *hay, size_t hlen, const void *needle, size_t nlen);
+#define memmem vitals_memmem
+#ifndef strtok_r
+#define strtok_r strtok_s
+#endif
+#else
+#define O_BIN 0
 #endif
 
 #define VITALS_VERSION "0.1.0"
@@ -154,10 +174,13 @@ int64_t f2i(double x);
 int read_file(const char *path, size_t max, buf_t *out); /* 0, or -errno */
 char *read_small(const char *path, char *buf, size_t cap); /* trimmed or NULL */
 int write_all(int fd, const void *p, size_t n);
+int rename_atomic(const char *src, const char *dst); /* 0, or -errno */
 int write_atomic(const char *dir, const char *name, const void *p, size_t n);
+int lock_file_nb(int fd); /* exclusive non-blocking lock: 0 ok, -1 busy/err */
 int mkdirp(const char *path);
 bool path_exists(const char *path);
 int64_t file_size(const char *path); /* -1 when missing */
+const char *tmp_dir(void);
 /* Make a file's data and metadata durable: fcntl(F_FULLFSYNC) on macOS
  * (plain fsync() leaves the data in the drive's write cache there), falling
  * back to fsync() where the file system refuses it; fsync() elsewhere. */

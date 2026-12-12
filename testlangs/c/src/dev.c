@@ -4,7 +4,14 @@
 
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <sys/resource.h>
+#endif
 #include <unistd.h>
 
 #include "collect.h"
@@ -277,7 +284,7 @@ static void wal_rec(buf_t *w, const buf_t *p) {
 int dev_fuzz_wal(uint64_t iters, uint64_t seed) {
     rng_state = seed;
     char root[512];
-    snprintf(root, sizeof root, "%s/vitals-c-fuzzwal-%d", getenv_or("TMPDIR", "/tmp"), (int)getpid());
+    snprintf(root, sizeof root, "%s/vitals-c-fuzzwal-%d", tmp_dir(), (int)getpid());
     size_t recovered = 0;
     for (uint64_t it = 0; it < iters; it++) {
         mkdirp(root);
@@ -364,17 +371,31 @@ int dev_bench_sample(size_t n, unsigned pause_ms) {
     collector_sample(col, &s);
     collector_profile(col, true, 0);
     uint64_t t0 = mono_ns();
+#ifdef _WIN32
+    FILETIME ct0, et0, kt0, ut0, ct1, et1, kt1, ut1;
+    GetProcessTimes(GetCurrentProcess(), &ct0, &et0, &kt0, &ut0);
+#else
     struct rusage r0, r1;
     getrusage(RUSAGE_SELF, &r0);
+#endif
     for (size_t i = 0; i < n; i++) {
         sleep_ms(pause_ms);
         sample_reset(&s, reg.n, now_s());
         collector_sample(col, &s);
     }
     uint64_t el = mono_ns() - t0 - (uint64_t)n * pause_ms * 1000000ULL;
+#ifdef _WIN32
+    GetProcessTimes(GetCurrentProcess(), &ct1, &et1, &kt1, &ut1);
+    uint64_t k0 = ((uint64_t)kt0.dwHighDateTime << 32) | kt0.dwLowDateTime;
+    uint64_t u0 = ((uint64_t)ut0.dwHighDateTime << 32) | ut0.dwLowDateTime;
+    uint64_t k1 = ((uint64_t)kt1.dwHighDateTime << 32) | kt1.dwLowDateTime;
+    uint64_t u1 = ((uint64_t)ut1.dwHighDateTime << 32) | ut1.dwLowDateTime;
+    long long cpu_us = (long long)(((k1 - k0) + (u1 - u0)) / 10);
+#else
     getrusage(RUSAGE_SELF, &r1);
     long long cpu_us = (long long)(r1.ru_utime.tv_sec - r0.ru_utime.tv_sec + r1.ru_stime.tv_sec - r0.ru_stime.tv_sec) * 1000000 +
                        (r1.ru_utime.tv_usec - r0.ru_utime.tv_usec) + (r1.ru_stime.tv_usec - r0.ru_stime.tv_usec);
+#endif
     out_printf("%zu series, %zu samples, avg %llu us/sample wall, %lld us/sample CPU\n", reg.n, n,
                (unsigned long long)(n ? el / n / 1000 : 0), n ? cpu_us / (long long)n : 0);
     collector_profile(col, false, n);

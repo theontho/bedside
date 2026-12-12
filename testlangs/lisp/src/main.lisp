@@ -83,6 +83,7 @@ options and their values; at most 8. Signals UnknownOption with the index."
 
 (defun main (argv)
   "Run vitals with ARGV (without the program name). Returns the exit code."
+  #+win32 (progn (win-wsa-init) (win-console-enable-vt))
   (sys-ignore-sigpipe)
   (let* ((args (make-main-args :list (coerce argv 'simple-vector))))
     (when (or (main-args-flag args "-h") (main-args-flag args "--help"))

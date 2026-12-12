@@ -66,12 +66,13 @@ func newTestDaemon(t *testing.T) (*Daemon, string) {
 		for _, l := range d.listeners {
 			l.Close()
 		}
+		d.db.Close()
 	})
 	return d, cfg.Socket
 }
 
 func dial(t *testing.T, sock string) *proto.Conn {
-	c, err := net.Dial("unix", sock)
+	c, err := proto.Dial(sock)
 	if err != nil {
 		t.Fatal(err)
 	}

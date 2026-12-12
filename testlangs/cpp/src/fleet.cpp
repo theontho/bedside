@@ -1,17 +1,21 @@
 // Fleet view (fleet.zig).
 #include "fleet.hpp"
 
+#if VITALS_WINDOWS
+#include "win_ipc.hpp"
+#include <thread>
+#else
 #include <fcntl.h>
 #include <netdb.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstring>
-
-#include <pthread.h>
 
 #include "btheme.hpp"
 #include "parse.hpp"
@@ -43,6 +47,7 @@ void failed(FHost& h) {
     schedule(h);
 }
 
+#if !VITALS_WINDOWS
 void* resolve_thread(void* arg) {
     // the thread's own reference: the lookup outlives an abandoning fleet
     std::unique_ptr<std::shared_ptr<Resolve>> r(static_cast<std::shared_ptr<Resolve>*>(arg));
@@ -50,6 +55,7 @@ void* resolve_thread(void* arg) {
     (*r)->done.store(true, std::memory_order_release);
     return nullptr;
 }
+#endif
 
 }  // namespace
 
@@ -57,6 +63,13 @@ std::shared_ptr<Resolve> Resolve::start(std::string host_, std::string port_) {
     auto r = std::make_shared<Resolve>();
     r->host = std::move(host_);
     r->port = std::move(port_);
+#if VITALS_WINDOWS
+    std::thread([r]() {
+        r->lookup();
+        r->done.store(true, std::memory_order_release);
+    }).detach();
+    return r;
+#else
     auto* ref = new std::shared_ptr<Resolve>(r);
     pthread_t th{};
     if (pthread_create(&th, nullptr, resolve_thread, ref) != 0) {
@@ -68,9 +81,11 @@ std::shared_ptr<Resolve> Resolve::start(std::string host_, std::string port_) {
     }
     pthread_detach(th);
     return r;
+#endif
 }
 
 void Resolve::lookup() {
+    sock_init();
     struct addrinfo hints{};
     hints.ai_socktype = SOCK_STREAM;
     struct addrinfo* res = nullptr;
@@ -81,7 +96,7 @@ void Resolve::lookup() {
         if (ai->ai_addr == nullptr || ai->ai_addrlen > sizeof(sockaddr_storage)) continue;
         addrs[n] = sockaddr_storage{};
         std::memcpy(&addrs[n], ai->ai_addr, ai->ai_addrlen);
-        lens[n] = ai->ai_addrlen;
+        lens[n] = static_cast<socklen_t>(ai->ai_addrlen);
         fams[n] = ai->ai_family;
         n++;
     }
@@ -92,7 +107,7 @@ void Fleet::lost(FHost& h) {
     schedule(h);
 }
 
-void Fleet::established(FHost& h, Fd fd) {
+void Fleet::established(FHost& h, SockFd fd) {
     h.conn.emplace(std::move(fd));
     std::string b;
     { FrameBuilder f(b, 'i'); }
@@ -126,10 +141,21 @@ void Fleet::take_resolve(FHost& h) {
 // Non-blocking connect to the next address of the lookup; every address
 // failed: down (retried with backoff).
 void Fleet::connect_next(FHost& h) {
+    sock_init();
     for (; h.addr_i < h.n_addrs; h.addr_i++) {
         const size_t i = h.addr_i;
-        Fd fd(::socket(h.fams[i], SOCK_STREAM, 0));
+        SockFd fd(::socket(h.fams[i], SOCK_STREAM, 0));
         if (!fd) continue;
+#if VITALS_WINDOWS
+        sock_set_nonblock(fd.get(), true);
+        const int cr = ::connect(static_cast<SOCKET>(fd.get()), reinterpret_cast<const sockaddr*>(&h.addrs[i]), static_cast<int>(h.lens[i]));
+        if (cr == 0) {
+            sock_set_nonblock(fd.get(), false);
+            established(h, std::move(fd));
+            return;
+        }
+        if (::WSAGetLastError() != WSAEWOULDBLOCK) continue;
+#else
         fcntl(fd.get(), F_SETFD, FD_CLOEXEC);
         const int fl = fcntl(fd.get(), F_GETFL);
         fcntl(fd.get(), F_SETFL, fl | O_NONBLOCK);
@@ -141,6 +167,7 @@ void Fleet::connect_next(FHost& h) {
             return;
         }
         if (err != EINPROGRESS) continue;
+#endif
         h.pend = std::move(fd);
         h.pend_until_ns = mono_ns() + 3000000000ull;
         return;
@@ -160,6 +187,14 @@ namespace {
 void start_connect(Fleet& f, FHost& h) {
     h.state = FState::Connecting;
     std::string_view addr = h.addr;
+#if VITALS_WINDOWS
+    if (win_is_local_addr(addr)) {
+        auto fd = proto_connect(addr);
+        if (!fd) failed(h);
+        else f.established(h, std::move(*fd));
+        return;
+    }
+#else
     std::string_view path = addr.starts_with("unix:") ? addr.substr(5) : addr;
     if (!path.empty() && (path[0] == '/' || path[0] == '.')) {
         auto fd = proto_connect(addr);
@@ -167,6 +202,7 @@ void start_connect(Fleet& f, FHost& h) {
         else f.established(h, std::move(*fd));
         return;
     }
+#endif
     size_t colon = addr.rfind(':');
     std::string host(colon == std::string_view::npos ? addr : addr.substr(0, colon));
     std::string port = colon == std::string_view::npos ? "7777" : std::string(addr.substr(colon + 1));
@@ -315,14 +351,19 @@ void Fleet::close() {
     }
 }
 
-size_t Fleet::fds(std::span<pollfd> out) {
+size_t Fleet::fds(std::span<PollFd> out) {
     fd_n_ = 0;
     if (!is_open) return 0;
     for (size_t i = 0; i < hosts.size(); i++) {
         if (fd_n_ == out.size() || fd_n_ == kMaxHosts) break;
         FHost& h = hosts[i];
-        if (h.conn) out[fd_n_] = pollfd{h.conn->fd(), POLLIN, 0};
-        else if (h.pend) out[fd_n_] = pollfd{h.pend.get(), POLLOUT, 0};
+#if VITALS_WINDOWS
+        if (h.conn) out[fd_n_] = PollFd{static_cast<SOCKET>(h.conn->fd()), POLLIN, 0};
+        else if (h.pend) out[fd_n_] = PollFd{static_cast<SOCKET>(h.pend.get()), POLLOUT, 0};
+#else
+        if (h.conn) out[fd_n_] = PollFd{h.conn->fd(), POLLIN, 0};
+        else if (h.pend) out[fd_n_] = PollFd{h.pend.get(), POLLOUT, 0};
+#endif
         else continue;
         fd_host_[fd_n_] = i;
         fd_n_++;
@@ -393,12 +434,27 @@ void Fleet::drain(FHost& h) {
     }
 }
 
-bool Fleet::handle(std::span<const pollfd> pfds) {
+bool Fleet::handle(std::span<const PollFd> pfds) {
     bool changed = false;
     for (size_t k = 0; k < pfds.size() && k < fd_n_; k++) {
         if (pfds[k].revents == 0) continue;
         FHost& h = hosts[fd_host_[k]];
         changed = true;
+#if VITALS_WINDOWS
+        if (h.pend && pfds[k].fd == static_cast<SOCKET>(h.pend.get())) {
+            int err = 0;
+            int elen = sizeof err;
+            getsockopt(static_cast<SOCKET>(h.pend.get()), SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &elen);
+            if (err != 0 || (pfds[k].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                pend_failed(h);
+                continue;
+            }
+            SockFd fd = std::move(h.pend);
+            sock_set_nonblock(fd.get(), false);
+            established(h, std::move(fd));
+            continue;
+        }
+#else
         if (h.pend && pfds[k].fd == h.pend.get()) {
             int err = 0;
             socklen_t elen = sizeof err;
@@ -407,11 +463,12 @@ bool Fleet::handle(std::span<const pollfd> pfds) {
                 pend_failed(h);
                 continue;
             }
-            Fd fd = std::move(h.pend);
+            SockFd fd = std::move(h.pend);
             fcntl(fd.get(), F_SETFL, fcntl(fd.get(), F_GETFL) & ~O_NONBLOCK);
             established(h, std::move(fd));
             continue;
         }
+#endif
         if (h.conn) {
             Fill r = h.conn->fill(0);
             if (r == Fill::Eof || (r == Fill::Error && (pfds[k].revents & (POLLHUP | POLLERR)))) {
@@ -483,7 +540,7 @@ int Fleet::timeout_ms() const {
 
 void Fleet::gather(uint64_t ms) {
     uint64_t until = mono_ns() + ms * 1000000ull;
-    std::array<pollfd, kMaxHosts> pfds{};
+    std::array<PollFd, kMaxHosts> pfds{};
     while (mono_ns() < until) {
         bool done = true, resolving = false;
         for (FHost& h : hosts) {
@@ -496,8 +553,17 @@ void Fleet::gather(uint64_t ms) {
         if (done) break;
         size_t n = fds(pfds);
         if (n == 0 && !resolving) break;
+#if VITALS_WINDOWS
+        if (n == 0) {
+            sleep_ms(resolving ? 20 : 100);
+        } else {
+            ::WSAPoll(pfds.data(), static_cast<ULONG>(n), resolving ? 20 : 100);
+            handle(std::span(pfds).first(n));
+        }
+#else
         ::poll(pfds.data(), static_cast<nfds_t>(n), resolving ? 20 : 100);
         handle(std::span(pfds).first(n));
+#endif
         // only pending-connect timeouts here: no reconnects in a dump
         uint64_t now = mono_ns();
         for (FHost& h : hosts)

@@ -7,7 +7,6 @@ import "base:intrinsics"
 import "core:fmt"
 import "core:mem"
 import "core:strings"
-import "core:sys/posix"
 
 Host :: struct {
 	name: string,
@@ -69,9 +68,16 @@ config_defaults :: proc(cfg: ^Config) {
 }
 
 home_path :: proc(rel: string, allocator := context.allocator) -> string {
-	home, ok := getenv("HOME")
-	if !ok do home = "/tmp"
-	return fmt.aprintf("%s/%s", home, rel, allocator = allocator)
+	when IS_WINDOWS {
+		if home, ok := getenv("USERPROFILE"); ok do return fmt.aprintf("%s/%s", home, rel, allocator = allocator)
+		if home, ok := getenv("HOME"); ok do return fmt.aprintf("%s/%s", home, rel, allocator = allocator)
+		if tmp, ok := getenv("TEMP"); ok do return fmt.aprintf("%s/%s", tmp, rel, allocator = allocator)
+		return fmt.aprintf("C:/Temp/%s", rel, allocator = allocator)
+	} else {
+		home, ok := getenv("HOME")
+		if !ok do home = "/tmp"
+		return fmt.aprintf("%s/%s", home, rel, allocator = allocator)
+	}
 }
 
 @(private = "file")
@@ -134,13 +140,21 @@ config_load :: proc(cfg: ^Config, path: Maybe(string)) -> Config_Error {
 		if x, ok := getenv("XDG_STATE_HOME"); ok {
 			cfg.data_dir = fmt.aprintf("%s/vitals-odin", x, allocator = a)
 		} else {
-			cfg.data_dir = home_path(".local/state/vitals-odin", a)
+			when IS_WINDOWS {
+				if la, ok2 := getenv("LOCALAPPDATA"); ok2 {
+					cfg.data_dir = fmt.aprintf("%s/vitals-odin", la, allocator = a)
+				} else {
+					cfg.data_dir = home_path(".local/state/vitals-odin", a)
+				}
+			} else {
+				cfg.data_dir = home_path(".local/state/vitals-odin", a)
+			}
 		}
 	}
 	if len(cfg.socket) == 0 do cfg.socket = default_socket(cfg.data_dir, a)
 	if len(cfg.agent_coord_dir) == 0 do cfg.agent_coord_dir = home_path(".local/state/agent-coord", a)
 	if len(cfg.cgroup_root) == 0 {
-		uid := posix.getuid()
+		uid := get_uid()
 		cfg.cgroup_root = fmt.aprintf("/sys/fs/cgroup/user.slice/user-%d.slice/user@%d.service", uid, uid, allocator = a)
 	}
 	cfg.tiers.raw.interval = cfg.interval
@@ -156,8 +170,14 @@ config_destroy :: proc(cfg: ^Config) {
 }
 
 default_socket :: proc(data_dir: string, a: mem.Allocator) -> string {
-	if x, ok := getenv("XDG_RUNTIME_DIR"); ok do return fmt.aprintf("%s/vitals-odin.sock", x, allocator = a)
-	return fmt.aprintf("%s/sock", data_dir, allocator = a)
+	when IS_WINDOWS {
+		who, ok := getenv("USERNAME")
+		if !ok || len(who) == 0 do who = "default"
+		return fmt.aprintf("\\\\.\\pipe\\vitals-odin-%s", who, allocator = a)
+	} else {
+		if x, ok := getenv("XDG_RUNTIME_DIR"); ok do return fmt.aprintf("%s/vitals-odin.sock", x, allocator = a)
+		return fmt.aprintf("%s/sock", data_dir, allocator = a)
+	}
 }
 
 @(private = "file")

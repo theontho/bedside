@@ -71,6 +71,7 @@ public sealed unsafe partial class Term
 
     public static ColorMode DetectColorMode()
     {
+        if (Sys.IsWindows) return ColorMode.Truecolor;
         string? ct = Sys.Getenv("COLORTERM");
         if (ct == null) return ColorMode.X256;
         if (ct == "truecolor" || ct == "24bit") return ColorMode.Truecolor;
@@ -437,6 +438,12 @@ public sealed unsafe partial class Term
 
     public void Enter()
     {
+        if (Sys.IsWindows)
+        {
+            Win.Console.Enter();
+            EnterTty(Win.Console.IsTty(FdOut));
+            return;
+        }
         if (Libc.isatty(FdIn) != 0)
         {
             var tio = new byte[TermiosSize];
@@ -450,7 +457,7 @@ public sealed unsafe partial class Term
     /// wanted) mouse reporting. Also used on SIGCONT.
     public void EnterTty(bool outTty)
     {
-        if (Saved is byte[] s0)
+        if (!Sys.IsWindows && Saved is byte[] s0)
         {
             var tio = (byte[])s0.Clone();
             fixed (byte* p = tio)
@@ -488,6 +495,11 @@ public sealed unsafe partial class Term
         try { Sys.WriteAll(FdOut, b); } catch (ZErr) { }
         MouseActive = false;
         Active = false;
+        if (Sys.IsWindows)
+        {
+            Win.Console.Leave();
+            return;
+        }
         if (Saved is byte[] tio)
             fixed (byte* p = tio) Libc.tcsetattr(FdIn, TCSAFLUSH, p);
     }
@@ -495,6 +507,7 @@ public sealed unsafe partial class Term
     /// {columns, rows}; 80x24 when unknown.
     public int[] Size()
     {
+        if (Sys.IsWindows) return Win.Console.Size() ?? new int[] { 80, 24 };
         ushort* ws = stackalloc ushort[4];
         if (Libc.ioctl(FdOut, Libc.TIOCGWINSZ, ws) == 0 && ws[1] > 0 && ws[0] > 0)
             return new int[] { ws[1], ws[0] };

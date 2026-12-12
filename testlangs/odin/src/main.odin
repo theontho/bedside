@@ -3,7 +3,6 @@ package vitals
 
 import "core:os"
 import "core:strings"
-import "core:sys/posix"
 
 VERSION :: "0.1.0"
 
@@ -82,15 +81,15 @@ main :: proc() {
 	// A peer that closes first (a daemon restarting, or at its client cap)
 	// must not kill the TUI or CLI with SIGPIPE: writes fail with EPIPE and
 	// the connection counts as lost.
-	posix.signal(.SIGPIPE, auto_cast posix.SIG_IGN)
+	ignore_sigpipe()
 	argv := os.args
 	args := Args{list = argv[1:]}
 	if args_flag(&args, "-h") || args_flag(&args, "--help") {
-		write_str(1, USAGE)
+		write_str(FD_STDOUT, USAGE)
 		return
 	}
 	if args_flag(&args, "-V") || args_flag(&args, "--version") {
-		write_str(1, "vitals " + VERSION + " (odin)\n")
+		write_str(FD_STDOUT, "vitals " + VERSION + " (odin)\n")
 		return
 	}
 	// reject unknown options rather than ignoring them; the command and its

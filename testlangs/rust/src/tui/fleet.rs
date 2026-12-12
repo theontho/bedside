@@ -10,9 +10,10 @@ use super::{zf, Dir, GpuKind, Hist, Info, btheme, gpus_of, human, power_of, sf, 
 use crate::config::Host as CfgHost;
 use crate::proto::{self, Conn, ConnError, Stream, resp};
 use super::input::{Act, Hint, Hits, Nav};
-use crate::sys;
+use crate::sys::{self, AsRawFd};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+#[cfg(unix)]
+use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::mpsc;
 
 /// Hosts the fleet view connects to and shows (more are counted in the
@@ -44,7 +45,7 @@ pub struct FHost {
     addrs: Vec<SocketAddr>,
     addr_i: usize,
     /// non-blocking connect in progress
-    pend: Option<OwnedFd>,
+    pend: Option<TcpStream>,
     pend_until_ns: u64,
     state: HostState,
     dir: Dir,
@@ -118,7 +119,7 @@ impl FHost {
     fn start_connect(&mut self) {
         self.state = HostState::Connecting;
         let path = self.addr.strip_prefix("unix:").unwrap_or(&self.addr);
-        if path.starts_with('/') || path.starts_with('.') {
+        if sys::is_socket_path(path) {
             match proto::connect(&self.addr) {
                 Ok(s) => self.established(s),
                 Err(_) => self.failed(),
@@ -172,15 +173,13 @@ impl FHost {
     fn connect_next(&mut self) {
         while self.addr_i < self.addrs.len() {
             match connect_nonblocking(&self.addrs[self.addr_i]) {
-                Ok((fd, true)) => {
-                    // SAFETY: fd is a connected TCP socket we own.
-                    let tcp = unsafe { TcpStream::from_raw_fd(fd.into_raw_fd()) };
+                Ok((tcp, true)) => {
                     let _ = tcp.set_nonblocking(false);
                     let _ = tcp.set_nodelay(true);
                     return self.established(Stream::Tcp(tcp));
                 }
-                Ok((fd, false)) => {
-                    self.pend = Some(fd);
+                Ok((tcp, false)) => {
+                    self.pend = Some(tcp);
                     self.pend_until_ns = sys::mono_ns() + 3_000_000_000;
                     return;
                 }
@@ -213,7 +212,8 @@ impl FHost {
 }
 
 /// Start a non-blocking TCP connect: (socket, connected already).
-fn connect_nonblocking(sa: &SocketAddr) -> std::io::Result<(OwnedFd, bool)> {
+#[cfg(unix)]
+fn connect_nonblocking(sa: &SocketAddr) -> std::io::Result<(TcpStream, bool)> {
     // SAFETY: plain socket(2)/fcntl(2)/connect(2) calls on a fresh fd with
     // properly sized and zero-initialized sockaddr structures.
     unsafe {
@@ -252,15 +252,18 @@ fn connect_nonblocking(sa: &SocketAddr) -> std::io::Result<(OwnedFd, bool)> {
         };
         if r == 0 {
             libc::fcntl(raw, libc::F_SETFL, fl);
-            return Ok((fd, true));
+            return Ok((TcpStream::from_raw_fd(fd.into_raw_fd()), true));
         }
         let e = std::io::Error::last_os_error();
         if e.raw_os_error() == Some(libc::EINPROGRESS) {
-            return Ok((fd, false));
+            return Ok((TcpStream::from_raw_fd(fd.into_raw_fd()), false));
         }
         Err(e)
     }
 }
+
+#[cfg(windows)]
+use crate::win::net::connect_nonblocking;
 
 pub struct Fleet {
     hosts: Vec<FHost>,
@@ -342,16 +345,16 @@ impl Fleet {
     }
 
     /// Append the pollfds to wait on (connections and pending connects).
-    pub fn fds(&mut self, out: &mut Vec<libc::pollfd>) {
+    pub fn fds(&mut self, out: &mut Vec<sys::PollFd>) {
         self.fd_host.clear();
         if !self.open {
             return;
         }
         for (i, h) in self.hosts.iter().enumerate() {
             let p = if let Some(cn) = &h.conn {
-                libc::pollfd { fd: cn.fd(), events: libc::POLLIN, revents: 0 }
+                sys::PollFd { fd: cn.fd(), events: sys::POLLIN, revents: 0 }
             } else if let Some(fd) = &h.pend {
-                libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLOUT, revents: 0 }
+                sys::PollFd { fd: fd.as_raw_fd(), events: sys::POLLOUT, revents: 0 }
             } else {
                 continue;
             };
@@ -361,7 +364,7 @@ impl Fleet {
     }
 
     /// Handle poll results for the fds() set; true when something changed.
-    pub fn handle(&mut self, pfds: &[libc::pollfd]) -> bool {
+    pub fn handle(&mut self, pfds: &[sys::PollFd]) -> bool {
         let mut changed = false;
         for (k, p) in pfds.iter().enumerate().take(self.fd_host.len()) {
             if p.revents == 0 {
@@ -371,17 +374,12 @@ impl Fleet {
             changed = true;
             let h = &mut self.hosts[hi];
             if let Some(fd) = h.pend.as_ref().filter(|fd| fd.as_raw_fd() == p.fd) {
-                let mut err: libc::c_int = 0;
-                let mut elen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-                // SAFETY: SO_ERROR writes one c_int into err.
-                unsafe { libc::getsockopt(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ERROR, (&mut err as *mut libc::c_int).cast(), &mut elen) };
-                if err != 0 || p.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                let failed = !matches!(fd.take_error(), Ok(None));
+                if failed || p.revents & (sys::POLLERR | sys::POLLHUP | sys::POLLNVAL) != 0 {
                     h.pend_failed();
                     continue;
                 }
-                let Some(fd) = h.pend.take() else { continue };
-                // SAFETY: fd is a connected TCP socket we own.
-                let tcp = unsafe { TcpStream::from_raw_fd(fd.into_raw_fd()) };
+                let Some(tcp) = h.pend.take() else { continue };
                 let _ = tcp.set_nonblocking(false);
                 let _ = tcp.set_nodelay(true);
                 h.established(Stream::Tcp(tcp));
@@ -1191,7 +1189,7 @@ mod tests {
             let mut f = Fleet::new(&hs);
             let mut peers = Vec::new();
             for h in &mut f.hosts {
-                let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+                let (a, b) = sys::LocalStream::pair().unwrap();
                 h.established(Stream::Unix(a));
                 peers.push(b);
             }
@@ -1232,7 +1230,7 @@ mod tests {
         fake_host(&mut f, 0, b'g');
         let h = &mut f.hosts[0];
         assert_eq!(&*state_label(h).0, "live");
-        let (a, mut b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (a, mut b) = sys::LocalStream::pair().unwrap();
         h.lost();
         h.established(Stream::Unix(a));
         let (t, warn) = state_label(h);

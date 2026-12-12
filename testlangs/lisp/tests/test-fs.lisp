@@ -104,11 +104,22 @@
     (check= (ash 4 30) (fs-pick-size (first p)))))
 
 (deftest fs-refresh-lists-this-machine ()
-  ;; the real mount table: / is always listed and gets fs.root.*
+  ;; the real mount table: / is always listed and gets fs.root.* (on Windows: fixed drives like C:\ -> fs.c.*)
   (let ((f (make-fs-fs)) (reg (make-series-registry)) (s (make-series-sample)))
     (series-sample-reset s 0 0)
     (fs-fs-sample f reg s 1)
-    (check (series-registry-find reg "fs.root.size"))
-    (let ((out (make-codec-buf)))
-      (fs-fs-info f out)
-      (check (search "fs.root=/" (octets->bstr (codec-buf-items out)))))))
+    #+win32
+    (progn
+      (check (plusp (fs-fs-n f)))
+      (let* ((e (svref (fs-fs-entries f) 0))
+             (lbl (fs-entry-label e))
+             (out (make-codec-buf)))
+        (check (series-registry-find reg (bstr-concat "fs." lbl ".size")))
+        (fs-fs-info f out)
+        (check (search (bstr-concat "fs." lbl "=") (octets->bstr (codec-buf-items out))))))
+    #-win32
+    (progn
+      (check (series-registry-find reg "fs.root.size"))
+      (let ((out (make-codec-buf)))
+        (fs-fs-info f out)
+        (check (search "fs.root=/" (octets->bstr (codec-buf-items out))))))))

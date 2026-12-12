@@ -1,7 +1,9 @@
 ## Chunk files, rollup tiers, retention and range queries (docs/FORMAT.md).
 
-import std/[algorithm, strutils, math, posix]
+import std/[algorithm, strutils, math]
 import sys, codec
+when not isWindows:
+  import std/posix
 
 const
   chunkMagic* = "VTLC"
@@ -208,20 +210,23 @@ proc path*(b: Batch, dir, name: string): string =
 
 proc write*(b: Batch, dir, name: string, data: openArray[char]): bool =
   if (dir, name) notin b.pending: b.pending.add (dir, name)
-  let fd = posix.open(batchTmp(dir, name).cstring, O_WRONLY or O_CREAT or O_TRUNC or O_CLOEXEC, 0o600)
-  if fd < 0: return false
-  result = writeAllFd(fd, data)
-  discard posix.close(fd)
+  var fd = openWriteTrunc(batchTmp(dir, name))
+  if not fileValid(fd): return false
+  result = writeAllFile(fd, data)
+  when isWindows:
+    if result: result = fsyncFile(fd)
+  closeFile(fd)
 
 proc flush*(b: Batch): bool =
   if b.pending.len == 0: return true
   let rawDir = tierDir(b.root, "raw")
-  for (d, n) in b.pending:
-    let fd = posix.open(batchTmp(d, n).cstring, O_RDONLY or O_CLOEXEC)
-    if fd < 0: return false
-    let ok = fsyncFull(fd) == 0
-    discard posix.close(fd)
-    if not ok: return false
+  when not isWindows:
+    for (d, n) in b.pending:
+      let fd = posix.open(batchTmp(d, n).cstring, O_RDONLY or O_CLOEXEC)
+      if fd < 0: return false
+      let ok = fsyncFull(fd) == 0
+      discard posix.close(fd)
+      if not ok: return false
   fsyncDir(b.root)   # tier directories this import created
   for raw in [false, true]:
     for (d, n) in b.pending:
@@ -236,7 +241,7 @@ proc flush*(b: Batch): bool =
   true
 
 proc discardAll*(b: Batch) =
-  for (d, n) in b.pending: discard unlink(batchTmp(d, n).cstring)
+  for (d, n) in b.pending: discard posixUnlink(batchTmp(d, n))
   b.pending.setLen 0
 
 proc writeChunk(batch: Batch, dir, name: string, data: openArray[char]): bool =

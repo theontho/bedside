@@ -379,16 +379,24 @@ pub struct Users {
 }
 
 impl Users {
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn name(&mut self, uid: u32) -> &str {
         self.map.entry(uid).or_insert_with(|| {
-            // SAFETY: getpwuid returns NULL or a pointer to a static passwd
-            // whose pw_name is NUL-terminated; it is copied at once.
-            let pw = unsafe { libc::getpwuid(uid) };
-            if pw.is_null() || unsafe { (*pw).pw_name }.is_null() {
-                return uid.to_string();
+            #[cfg(unix)]
+            {
+                // SAFETY: getpwuid returns NULL or a pointer to a static passwd
+                // whose pw_name is NUL-terminated; it is copied at once.
+                let pw = unsafe { libc::getpwuid(uid) };
+                if pw.is_null() || unsafe { (*pw).pw_name }.is_null() {
+                    return uid.to_string();
+                }
+                let s = unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) }.to_bytes();
+                String::from_utf8_lossy(sys::utf8_prefix(s, 23)).into_owned()
             }
-            let s = unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) }.to_bytes();
-            String::from_utf8_lossy(sys::utf8_prefix(s, 23)).into_owned()
+            #[cfg(windows)]
+            {
+                uid.to_string()
+            }
         })
     }
 }
@@ -512,6 +520,8 @@ pub struct Scanner {
     v6_ok: bool,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     args_buf: Vec<u8>,
+    #[cfg(windows)]
+    win_buf: Vec<u64>,
     // network (macOS nettop), on demand
     net_until_ns: u64,
     net_last_ns: u64,
@@ -533,6 +543,7 @@ impl Scanner {
 
     /// A scanner reading processes under `root` (Linux; tests use a fake one).
     pub fn new_at(root: &str) -> Scanner {
+        #[cfg_attr(windows, allow(unused_mut))]
         let mut s = Scanner {
             list: Vec::new(),
             prev: HashMap::new(),
@@ -553,6 +564,8 @@ impl Scanner {
             tb: (1, 1),
             v6_ok: false,
             args_buf: Vec::new(),
+            #[cfg(windows)]
+            win_buf: Vec::new(),
             net_until_ns: 0,
             net_last_ns: 0,
             net_prev: HashMap::new(),
@@ -654,6 +667,11 @@ impl Scanner {
         {
             let _ = cpu_w;
             self.scan_mac(dt);
+        }
+        #[cfg(windows)]
+        {
+            let _ = cpu_w;
+            self.scan_win(dt);
         }
         Self::close_fds(&mut self.prev, &mut self.open_fds); // processes that are gone
         std::mem::swap(&mut self.prev, &mut self.next);
@@ -901,6 +919,30 @@ impl Scanner {
         self.pids = pids;
     }
 
+    #[cfg(windows)]
+    fn scan_win(&mut self, dt: f64) {
+        let mut buf = std::mem::take(&mut self.win_buf);
+        let mut rows = Vec::new();
+        crate::win::procs::scan(&mut buf, |p| rows.push(p));
+        self.win_buf = buf;
+        for w in rows {
+            let pid = w.pid as i32;
+            let mut p = Proc { pid, mem: Some(w.mem), ..Default::default() };
+            p.set_name(w.name.strip_suffix(".exe").unwrap_or(&w.name).as_bytes());
+            let np = Prev { start: w.start, cpu: w.cpu_ns, rd: Some(w.rd), wr: Some(w.wr), energy: None, io_denied: false, stat_fd: -1, io_fd: -1 };
+            if let Some(old) = self.prev.get(&pid)
+                && old.start == np.start
+                && dt > 0.0
+            {
+                p.cpu = Some((w.cpu_ns.saturating_sub(old.cpu) as f64 / 1e9 / dt * 100.0) as f32);
+                p.rd = Some(w.rd.saturating_sub(old.rd.unwrap_or(0)) as f64 / dt);
+                p.wr = Some(w.wr.saturating_sub(old.wr.unwrap_or(0)) as f64 / dt);
+            }
+            self.next.insert(pid, np);
+            self.list.push(p);
+        }
+    }
+
     /// Per-process network bytes from one run of nettop (macOS). Its
     /// counters are per open socket, so a closed socket lowers a total:
     /// such deltas count as 0.
@@ -953,7 +995,21 @@ impl Scanner {
         );
         let top = top_n(&self.list, o.key, o.n.min(500));
         for i in top {
+            #[cfg(windows)]
+            let (user, args) = {
+                let pid = self.list[i].pid as u32;
+                (
+                    crate::win::procs::user_of(pid).unwrap_or_default(),
+                    if o.args {
+                        crate::win::command_line(pid, &mut Vec::new()).map(|a| sys::str_prefix(&a, 512).to_string()).unwrap_or_default()
+                    } else {
+                        String::new()
+                    },
+                )
+            };
+            #[cfg(unix)]
             let mut user = String::new();
+            #[cfg(unix)]
             let mut args = String::new();
             #[cfg(target_os = "linux")]
             {
@@ -1015,6 +1071,7 @@ impl Drop for Scanner {
     fn drop(&mut self) {
         Self::close_fds(&mut self.prev, &mut self.open_fds);
         Self::close_fds(&mut self.next, &mut self.open_fds);
+        #[cfg(unix)]
         if self.proc_fd >= 0 {
             // SAFETY: proc_fd is owned by the scanner.
             unsafe { libc::close(self.proc_fd) };
@@ -1022,6 +1079,7 @@ impl Drop for Scanner {
     }
 }
 
+#[cfg(unix)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn open_at(dirfd: i32, path: std::fmt::Arguments) -> i32 {
     // the relative path ("<pid>/stat") NUL-terminated on the stack
@@ -1038,8 +1096,11 @@ fn open_at(dirfd: i32, path: std::fmt::Arguments) -> i32 {
 /// Close a kept fd and count it out of the budget.
 fn drop_fd(fd: &mut i32, open_fds: &mut usize) {
     if *fd >= 0 {
+        #[cfg(unix)]
         // SAFETY: the fd is owned by its entry.
-        unsafe { libc::close(*fd) };
+        unsafe {
+            libc::close(*fd);
+        }
         *fd = -1;
         *open_fds = open_fds.saturating_sub(1);
     }
@@ -1048,6 +1109,7 @@ fn drop_fd(fd: &mut i32, open_fds: &mut usize) {
 /// A small /proc file with ONE pread at offset 0 into `buf` (big enough for
 /// it): a second read at the end would make the kernel generate the text
 /// again just to return 0. None on a read error.
+#[cfg(unix)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn pread_once(fd: i32, buf: &mut [u8]) -> Option<usize> {
     loop {
@@ -1064,6 +1126,7 @@ fn pread_once(fd: i32, buf: &mut [u8]) -> Option<usize> {
 }
 
 /// The whole (small) file at offset 0 into `buf`; None on a read error.
+#[cfg(unix)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn pread_all(fd: i32, buf: &mut [u8]) -> Option<usize> {
     let mut n = 0;
@@ -1087,6 +1150,7 @@ fn pread_all(fd: i32, buf: &mut [u8]) -> Option<usize> {
 /// Open `path` under `dirfd` and read it: with one pread (`once`, as for
 /// stat, io and status), or until EOF (cmdline, read from the process's
 /// memory).
+#[cfg(unix)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn read_at(dirfd: i32, path: std::fmt::Arguments, buf: &mut [u8], once: bool) -> Option<usize> {
     if dirfd < 0 {
@@ -1104,6 +1168,7 @@ fn read_at(dirfd: i32, path: std::fmt::Arguments, buf: &mut [u8], once: bool) ->
 
 /// Run a program (no shell, empty environment) and collect its stdout,
 /// waiting at most `ms`.
+#[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn run_capture(prog: &str, args: &[&str], ms: u64) -> Option<Vec<u8>> {
     use std::io::Read;
@@ -1138,6 +1203,11 @@ fn run_capture(prog: &str, args: &[&str], ms: u64) -> Option<Vec<u8>> {
         let _ = child.wait();
     }
     Some(out)
+}
+
+#[cfg(windows)]
+fn run_capture(_prog: &str, _args: &[&str], _ms: u64) -> Option<Vec<u8>> {
+    None
 }
 
 #[cfg(test)]

@@ -58,9 +58,15 @@ void config_free(config_t *c) {
 }
 
 char *default_socket(const char *data_dir) {
+#ifdef _WIN32
+    (void)data_dir;
+    const char *u = getenv("USERNAME");
+    return xasprintf("\\\\.\\pipe\\vitals-c-%s", (u && *u) ? u : "default");
+#else
     const char *x = getenv("XDG_RUNTIME_DIR");
     if (x) return xasprintf("%s/vitals-c.sock", x);
     return xasprintf("%s/sock", data_dir);
+#endif
 }
 
 /* trim in place; returns start */
@@ -300,8 +306,13 @@ done:
 void config_finish(config_t *c) {
     if (!c->data_dir || !*c->data_dir) {
         free(c->data_dir);
+#ifdef _WIN32
+        const char *la = getenv("LOCALAPPDATA");
+        c->data_dir = (la && *la) ? xasprintf("%s/vitals-c", la) : home_path(".local/state/vitals-c");
+#else
         const char *x = getenv("XDG_STATE_HOME");
         c->data_dir = x ? xasprintf("%s/vitals-c", x) : home_path(".local/state/vitals-c");
+#endif
     }
     if (!c->socket || !*c->socket) {
         free(c->socket);
@@ -313,8 +324,12 @@ void config_finish(config_t *c) {
     }
     if (!c->cgroup_root || !*c->cgroup_root) {
         free(c->cgroup_root);
+#ifdef _WIN32
+        c->cgroup_root = xstrdup("");
+#else
         unsigned uid = (unsigned)getuid();
         c->cgroup_root = xasprintf("/sys/fs/cgroup/user.slice/user-%u.slice/user@%u.service", uid, uid);
+#endif
     }
     c->tiers.raw.interval = c->interval;
 }

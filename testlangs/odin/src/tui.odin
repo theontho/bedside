@@ -10,7 +10,6 @@ import "core:c"
 import "core:math"
 import "core:mem"
 import "core:strings"
-import "core:sys/posix"
 
 TUI_MAX_GPUS :: 4
 TUI_ZMAX :: 2048
@@ -21,7 +20,6 @@ tui_blocks := [9]rune{' ', 0x2581, 0x2582, 0x2583, 0x2584, 0x2585, 0x2586, 0x258
 // addresses; 2 also hides hardware identity (CPU/GPU models, disk names).
 tui_privacy := 0
 tui_quit := false
-tui_wake_fd: posix.FD = -1
 
 // ---------------------------------------------------------------- formatting
 
@@ -631,7 +629,7 @@ App :: struct {
 	mem_split:       bool,
 	jobs:            Jobs_View,
 	interval_s:      u32,
-	wake:            [2]posix.FD,
+	wake:            [2]FD,
 	frames:          u64,
 	bytes_out:       u64,
 	layout:          Layout,
@@ -1288,67 +1286,6 @@ tui_active_term: ^Term
 // set on SIGCONT: repaint every cell
 tui_redraw_all := false
 
-SIGWINCH :: posix.Signal(28)
-
-@(private = "file")
-wake :: proc "contextless" () {
-	if tui_wake_fd >= 0 {
-		x := u8('x')
-		posix.write(tui_wake_fd, &x, 1)
-	}
-}
-
-@(private = "file")
-on_signal :: proc "c" (sig: posix.Signal) {
-	if sig != SIGWINCH do tui_quit = true // TERM, INT, HUP, QUIT
-	wake()
-}
-
-// ^Z: give the terminal back (mouse reporting off, main screen, the saved
-// mode), stop as the default action would, and take it again on fg. When
-// the stop is discarded (an orphaned process group) the terminal is taken
-// back at once.
-@(private = "file")
-on_tstp :: proc "c" (sig: posix.Signal) {
-	if tui_active_term != nil do term_leave(tui_active_term)
-	act: posix.sigaction_t
-	act.sa_handler = auto_cast posix.SIG_DFL
-	posix.sigaction(.SIGTSTP, &act, nil)
-	set: posix.sigset_t
-	posix.sigemptyset(&set)
-	posix.sigaddset(&set, .SIGTSTP)
-	posix.sigprocmask(.UNBLOCK, &set, nil)
-	posix.raise(.SIGTSTP) // stops here until fg
-	act.sa_handler = on_tstp
-	posix.sigaction(.SIGTSTP, &act, nil)
-	retake()
-}
-
-// fg (also a SIGCONT after an outside SIGSTOP): repaint, and take the
-// terminal again if it was given back.
-@(private = "file")
-on_cont :: proc "c" (sig: posix.Signal) {
-	retake()
-}
-
-@(private = "file")
-retake :: proc "contextless" () {
-	if t := tui_active_term; t != nil && !t.active do term_enter_tty(t, bool(posix.isatty(t.fd_out)))
-	tui_redraw_all = true
-	wake()
-}
-
-// A crash (a failed bounds check traps): restore the terminal, then die of
-// the same signal.
-@(private = "file")
-on_crash :: proc "c" (sig: posix.Signal) {
-	tui_emergency_restore()
-	dfl: posix.sigaction_t
-	dfl.sa_handler = auto_cast posix.SIG_DFL
-	posix.sigaction(sig, &dfl, nil)
-	posix.raise(sig)
-}
-
 // Leave the TUI's terminal modes (mouse reporting first) from a signal or
 // panic path; nothing when the TUI is not running.
 tui_emergency_restore :: proc "contextless" () {
@@ -1363,19 +1300,6 @@ tui_assertion_failure :: proc(prefix, message: string, loc: runtime.Source_Code_
 }
 
 @(private = "file")
-install_signals :: proc() {
-	act: posix.sigaction_t
-	act.sa_handler = on_signal
-	for sg in ([?]posix.Signal{SIGWINCH, .SIGTERM, .SIGINT, .SIGHUP, .SIGQUIT}) do posix.sigaction(sg, &act, nil)
-	act.sa_handler = on_tstp
-	posix.sigaction(.SIGTSTP, &act, nil)
-	act.sa_handler = on_cont
-	posix.sigaction(.SIGCONT, &act, nil)
-	act.sa_handler = on_crash
-	for sg in ([?]posix.Signal{.SIGSEGV, .SIGBUS, .SIGILL, .SIGFPE, .SIGABRT, .SIGTRAP}) do posix.sigaction(sg, &act, nil)
-}
-
-@(private = "file")
 app_run :: proc(app: ^App) {
 	term_enter(&app.t)
 	app.tty = true
@@ -1385,12 +1309,7 @@ app_run :: proc(app: ^App) {
 		tui_active_term = nil
 		term_leave(&app.t)
 	}
-	if posix.pipe(&app.wake) == .OK {
-		tui_wake_fd = app.wake[1]
-		set_nonblock(app.wake[1], true)
-		set_nonblock(app.wake[0], true)
-	}
-	install_signals()
+	tui_os_init(app)
 	app_connect_host(app)
 	next_local_ns := mono_ns() + 300 * 1_000_000
 	dirty := true
@@ -1432,15 +1351,6 @@ app_run :: proc(app: ^App) {
 		// instead of after the next live sample, up to a second later
 		if app.show_jobs && app.conn != nil do jobs_maybe_request(&app.jobs, app.conn)
 		if !app.show_jobs && !app.show_fleet && app.conn != nil do pv_maybe_request(&app.pv, app.conn, &app.info, app.interval_s)
-		pfds: [3 + FLEET_MAX_HOSTS]posix.pollfd
-		np := 0
-		pfds[np] = {fd = 0, events = {.IN}}
-		np += 1
-		pfds[np] = {fd = app.wake[0], events = {.IN}}
-		np += 1
-		pfds[np] = {fd = app.conn != nil ? app.conn.fd : -1, events = {.IN}}
-		np += 1
-		if app.fleet != nil do np += fleet_fds(app.fleet, pfds[3:])
 		timeout: c.int = 1000
 		if app.fleet != nil do timeout = min(timeout, fleet_timeout_ms(app.fleet))
 		if app.local != nil {
@@ -1452,30 +1362,17 @@ app_run :: proc(app: ^App) {
 			until: c.int = app.reconnect_at_ns > t ? c.int((app.reconnect_at_ns - t) / 1_000_000 + 1) : 0
 			timeout = min(timeout, until)
 		}
-		posix.poll(&pfds[0], posix.nfds_t(np), timeout)
-		// the terminal went away: leave instead of spinning
-		if pfds[0].revents & {.HUP, .ERR, .NVAL} != {} && .IN not_in pfds[0].revents do break
-		if .IN in pfds[0].revents {
-			kb: [READ_MAX]u8
-			n := posix.read(0, &kb[0], len(kb))
-			if n < 0 && posix.errno() == .EINTR do continue // ^Z and back, a resize
-			if n <= 0 do break
-			if on_keys(app, kb[:n]) do dirty = true
-		}
-		if .IN in pfds[1].revents {
-			wb: [64]u8
-			posix.read(app.wake[0], &wb[0], len(wb))
-			dirty = true
-		}
-		if app.fleet != nil {
-			if fleet_handle(app.fleet, pfds[3:np]) && app.show_fleet do dirty = true
-			if fleet_tick(app.fleet) && app.show_fleet do dirty = true
-		}
+		kb: [READ_MAX]u8
+		n_keys, woken, conn_ready, fleet_dirty, quit := tui_wait_events(app, timeout, kb[:])
+		if quit do break
+		if n_keys > 0 && on_keys(app, kb[:n_keys]) do dirty = true
+		if woken do dirty = true
+		if fleet_dirty && app.show_fleet do dirty = true
 		if app.conn != nil && app.conn.broken {
 			conn_lost(app, "closed")
 			dirty = true
 		}
-		if app.conn != nil && pfds[2].revents & {.IN, .HUP} != {} {
+		if app.conn != nil && conn_ready {
 			#partial switch conn_fill(app.conn, 0) {
 			case .Closed, .Corrupt:
 				conn_lost(app, "closed")
@@ -2239,15 +2136,15 @@ run_tui :: proc(cfg: ^Config, args: ^Args) {
 		dump_ansi_on = d
 	}
 	ansi := len(dump_ansi_on) > 0
-	if !have_dump && (!posix.isatty(0) || !posix.isatty(1)) {
+	if !have_dump && (!is_tty(FD_STDIN) || !is_tty(FD_STDOUT)) {
 		eprintf("vitals: the TUI needs a terminal (use --dump WxH for text output)\n")
-		posix.exit(2)
+		proc_exit(2)
 	}
 	// as Zig: a bad size is refused before anything connects
 	if have_dump {
 		if _, _, ok := parse_dump_size(dump_spec); !ok {
 			eprintf("vitals: bad --dump size '%s' (want WxH)\n", dump_spec)
-			posix.exit(2)
+			proc_exit(2)
 		}
 	}
 	dump_scroll := 0
@@ -2255,7 +2152,7 @@ run_tui :: proc(cfg: ^Config, args: ^Args) {
 		v, ok2 := parse_uint(sc)
 		if !ok2 {
 			eprintf("vitals: --scroll takes a number of rows\n")
-			posix.exit(2)
+			proc_exit(2)
 		}
 		dump_scroll = int(min(v, 1 << 30))
 	}
@@ -2265,7 +2162,7 @@ run_tui :: proc(cfg: ^Config, args: ^Args) {
 		if v, ok2 := parse_uint(z); ok2 && v <= 255 do dump_zoom = int(v)
 		if dump_zoom >= len(Tui_Mode) {
 			eprintf("vitals: --zoom takes 0 to %d\n", len(Tui_Mode) - 1)
-			posix.exit(2)
+			proc_exit(2)
 		}
 	}
 	if pv, ok := args_opt(args, "--privacy").?; ok {
@@ -2277,13 +2174,13 @@ run_tui :: proc(cfg: ^Config, args: ^Args) {
 	app.cfg = cfg
 	app.loaded = -1
 	app.interval_s = 1
-	app.wake = {-1, -1}
+	app.wake = {INVALID_FD, INVALID_FD}
 	app.dir = dir_new()
 	dir_reset(app.dir, 0)
 	app.tracks = tracks_new()
 	app.z_dirty = true
 	jobs_init(&app.jobs)
-	app.t = Term{fd_in = 0, fd_out = 1, mouse = cfg.mouse && !args_flag(args, "--no-mouse")}
+	app.t = Term{fd_in = FD_STDIN, fd_out = FD_STDOUT, mouse = cfg.mouse && !args_flag(args, "--no-mouse")}
 	pv_init(&app.pv)
 	app.style = cfg.style == "classic" ? .Classic : .Btop
 	app.mem_split = cfg.mem_graphs == "split"
@@ -2321,19 +2218,14 @@ run_tui :: proc(cfg: ^Config, args: ^Args) {
 		if args_flag(args, "--jobs") do app.show_jobs = true
 		if !dump(app, dump_spec, ansi, args_opt(args, "--keys").? or_else "", dump_scroll) {
 			eprintf("vitals: bad --dump size '%s' (want WxH)\n", dump_spec)
-			posix.exit(2)
+			proc_exit(2)
 		}
 		return
 	}
 	t0 := mono_ns()
 	app_run(app)
 	if _, ok := getenv("VITALS_STATS"); ok {
-		ru: posix.rusage
-		posix.getrusage(.SELF, &ru)
-		cpu_us := (i64(ru.ru_utime.tv_sec) + i64(ru.ru_stime.tv_sec)) * 1_000_000 + i64(ru.ru_utime.tv_usec) + i64(ru.ru_stime.tv_usec)
-		wall_s := f64(mono_ns() - t0) / 1e9
-		rss_kib := IS_MACOS ? i64(ru.ru_maxrss) / 1024 : i64(ru.ru_maxrss)
-		eprintf("tui: %ss wall, %d ms CPU (%s%% of a core), max RSS %d KiB, %d frames, %d bytes out\n", ff(wall_s, 1), cpu_us / 1000, ff(f64(cpu_us) / 1e4 / wall_s, 3), rss_kib, app.frames, app.bytes_out)
+		tui_print_stats(t0, app.frames, app.bytes_out)
 	}
 }
 

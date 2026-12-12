@@ -154,6 +154,12 @@
              (let ((cl (aref (daemon-server-clients s) 0)))
                (codec-buf-bytes (daemon-client-out cl) (make-string 100000 :initial-element #\x))
                (daemon-server-flush-client cl)
+               #+win32
+               (loop repeat 10
+                     while (not (daemon-client-dead cl))
+                     do (sys-sleep-ms 10)
+                        (codec-buf-bytes (daemon-client-out cl) (make-string 100000 :initial-element #\x))
+                        (daemon-server-flush-client cl))
                (check (daemon-client-dead cl))
                (daemon-server-reap s)
                (check= 0 (length (daemon-server-clients s)))))

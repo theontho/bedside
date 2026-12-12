@@ -248,6 +248,7 @@ func TestDbRecoverTornTailSeal(t *testing.T) {
 			db.Append(tt, []int64{(tt % 7) * 10, 1000 + tt%3})
 		}
 		db.Sync()
+		db.Close()
 		f, _ := os.OpenFile(root+"/wal", os.O_WRONLY|os.O_APPEND, 0)
 		f.Write([]byte{50, 0, 0, 0, 1, 2})
 		f.Close()
@@ -256,6 +257,7 @@ func TestDbRecoverTornTailSeal(t *testing.T) {
 		reg := series.NewRegistry()
 		reg.Add("mem.used", 1)
 		db, _ := NewDb(root, DefaultTiers(), reg)
+		defer db.Close()
 		db.Log = quiet
 		db.Recover(hour + 200)
 		cpu, _ := reg.Find("cpu")

@@ -6,7 +6,6 @@ use crate::store::{self, ChunkWriter, Kind, QueryResult, RawSeries, Tiers};
 use crate::{elog, sys};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 pub const NONE32: i32 = i32::MIN;
@@ -168,8 +167,13 @@ impl Db {
 
     fn wal_reset(&mut self) -> io::Result<()> {
         self.wal = None;
-        self.wal = Some(OpenOptions::new().append(true).create(true).truncate(false).mode(0o600).open(self.wal_path())?);
+        // Windows opens for append without write-data access, so set_len
+        // would be refused there: truncate through a second handle first
+        #[cfg(windows)]
+        drop(sys::private(OpenOptions::new().write(true).create(true).truncate(true)).open(self.wal_path())?);
+        self.wal = Some(sys::private(OpenOptions::new().append(true).create(true).truncate(false)).open(self.wal_path())?);
         // O_APPEND + O_TRUNC is not expressible through OpenOptions; truncate explicitly
+        #[cfg(unix)]
         self.wal.as_ref().unwrap().set_len(0)?;
         self.wal_buf.clear();
         self.wal_bytes = 0;

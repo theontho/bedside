@@ -11,6 +11,7 @@ public static unsafe class Sys
 {
     public static readonly bool IsLinux = OperatingSystem.IsLinux();
     public static readonly bool IsMacos = OperatingSystem.IsMacOS();
+    public static readonly bool IsWindows = OperatingSystem.IsWindows();
 
     /// errno -> Zig's sys.Error name
     public static ZErr ErrnoErr() => ErrnoErr(Libc.Errno);
@@ -212,6 +213,12 @@ public static unsafe class Sys
     public static void Mkdirp(string path)
     {
         if (path.Length >= 1024) throw new ZErr("NameTooLong");
+        if (IsWindows)
+        {
+            try { System.IO.Directory.CreateDirectory(B.Real(path)); return; }
+            catch (UnauthorizedAccessException) { throw new ZErr("Access"); }
+            catch (Exception) { throw new ZErr("Sys"); }
+        }
         for (int i = 1; i <= path.Length; i++)
         {
             if (i == path.Length || path[i] == '/')
@@ -231,6 +238,7 @@ public static unsafe class Sys
 
     public static void FsyncDir(string dir)
     {
+        if (IsWindows) return;
         if (dir.Length >= 1024) return;
         var z = Libc.Z(dir);
         fixed (byte* p = z)
@@ -244,7 +252,7 @@ public static unsafe class Sys
 
     public static void FsyncPath(string path)
     {
-        int fd = OpenRead(path);
+        int fd = IsWindows ? OpenFlags(path, Libc.O_RDWR, 0) : OpenRead(path);
         try { if (Fsync(fd) != 0) throw ErrnoErr(); }
         finally { Close(fd); }
     }
@@ -276,6 +284,11 @@ public static unsafe class Sys
 
     public static bool Rename(string from, string to)
     {
+        if (IsWindows)
+        {
+            try { System.IO.File.Move(B.Real(from), B.Real(to), overwrite: true); return true; }
+            catch (Exception) { WinFd.LastErrno = Libc.EIO; return false; }
+        }
         var a = Libc.Z(from);
         var b = Libc.Z(to);
         fixed (byte* pa = a)
@@ -285,12 +298,22 @@ public static unsafe class Sys
 
     public static void Unlink(string path)
     {
+        if (IsWindows)
+        {
+            try { System.IO.File.Delete(B.Real(path)); } catch (Exception) { }
+            return;
+        }
         var z = Libc.Z(path);
         fixed (byte* p = z) Libc.unlink(p);
     }
 
     public static bool Exists(string path)
     {
+        if (IsWindows)
+        {
+            string r = B.Real(path);
+            return System.IO.File.Exists(r) || System.IO.Directory.Exists(r);
+        }
         var z = Libc.Z(path);
         fixed (byte* p = z) return Libc.access(p, 0) == 0;
     }
@@ -330,7 +353,7 @@ public static unsafe class Sys
             var r = new List<string>();
             foreach (var e in System.IO.Directory.EnumerateFileSystemEntries(B.Real(path)))
             {
-                int slash = e.LastIndexOf('/');
+                int slash = Math.Max(e.LastIndexOf('/'), e.LastIndexOf('\\'));
                 r.Add(B.FromUtf16(slash >= 0 ? e.Substring(slash + 1) : e));
             }
             return r;
@@ -340,6 +363,7 @@ public static unsafe class Sys
 
     public static Int128 NowNs()
     {
+        if (IsWindows) return (Int128)(DateTime.UtcNow - DateTime.UnixEpoch).Ticks * 100;
         Timespec ts;
         Libc.clock_gettime(Libc.CLOCK_REALTIME, &ts);
         return (Int128)ts.sec * 1_000_000_000 + ts.nsec;
@@ -347,6 +371,7 @@ public static unsafe class Sys
 
     public static long Now()
     {
+        if (IsWindows) return DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         Timespec ts;
         Libc.clock_gettime(Libc.CLOCK_REALTIME, &ts);
         return ts.sec;
@@ -354,9 +379,30 @@ public static unsafe class Sys
 
     public static ulong MonoNs()
     {
+        if (IsWindows) return Win.MonoNs();
         Timespec ts;
         Libc.clock_gettime(Libc.CLOCK_MONOTONIC, &ts);
         return (ulong)ts.sec * 1_000_000_000UL + (ulong)ts.nsec;
+    }
+
+    public static ulong ThreadCpuNs()
+    {
+        if (IsWindows) return Win.ThreadCpuNs();
+        return (ulong)Libc.ClockNs(Libc.CLOCK_THREAD_CPUTIME_ID);
+    }
+
+    /// (userUs, sysUs, maxRssKib)
+    public static (long userUs, long sysUs, long maxRssKib) Rusage()
+    {
+        if (IsWindows) return Win.Rusage();
+        byte* ru = stackalloc byte[256];
+        new Span<byte>(ru, 256).Clear();
+        Libc.getrusage(0, ru);
+        long userUs = *(long*)ru * 1000000L + *(int*)(ru + 8);
+        long sysUs = *(long*)(ru + 16) * 1000000L + *(int*)(ru + 24);
+        long maxrss = *(long*)(ru + 32);
+        long rssKib = IsMacos ? Z.DivFloor(maxrss, 1024) : maxrss;
+        return (userUs, sysUs, rssKib);
     }
 
     public static string? Getenv(string name)
@@ -370,6 +416,7 @@ public static unsafe class Sys
     /// Host name up to the first dot ("localhost" on error).
     public static string Hostname()
     {
+        if (IsWindows) return Win.Hostname();
         var buf = new byte[256];
         fixed (byte* p = buf)
         {
@@ -412,6 +459,12 @@ public static unsafe class Sys
     /// First IPv4 address of interface `name` as dotted text, or null.
     public static string? Ipv4Of(string name)
     {
+        if (IsWindows)
+        {
+            foreach (var (idx, ip) in Win.Ipv4Addrs())
+                if (idx == name) return ip;
+            return null;
+        }
         foreach (var (n, a) in IfAddrs())
         {
             if (n != name) continue;
@@ -427,6 +480,12 @@ public static unsafe class Sys
         int i = addr.LastIndexOf(':');
         string host = i >= 0 ? addr.Substring(0, i) : addr;
         if (host == "localhost" || host.StartsWith("127.", StringComparison.Ordinal)) return true;
+        if (IsWindows)
+        {
+            foreach (var (_, ip) in Win.Ipv4Addrs())
+                if (ip == host) return true;
+            return false;
+        }
         foreach (var (_, a) in IfAddrs())
         {
             if (Family(a) != 2) continue;
@@ -529,6 +588,24 @@ public static unsafe class Sys
 
     public static Tm LocalTm(long t)
     {
+        if (IsWindows)
+        {
+            long wt = Math.Clamp(t, -62_135_596_800 + 86400, 253_402_300_799 - 86400);
+            var dto = DateTimeOffset.FromUnixTimeSeconds(wt).ToLocalTime();
+            return new Tm
+            {
+                sec = dto.Second,
+                min = dto.Minute,
+                hour = dto.Hour,
+                mday = dto.Day,
+                mon = dto.Month - 1,
+                year = dto.Year - 1900,
+                wday = (int)dto.DayOfWeek,
+                yday = dto.DayOfYear - 1,
+                isdst = TimeZoneInfo.Local.IsDaylightSavingTime(dto) ? 1 : 0,
+                gmtoff = (long)dto.Offset.TotalSeconds,
+            };
+        }
         long tt = Math.Clamp(t, -62_167_219_200 + 86400, 253_402_300_799 - 86400);
         byte* tm = stackalloc byte[64];
         new Span<byte>(tm, 64).Clear();
@@ -545,6 +622,15 @@ public static unsafe class Sys
 
     public static long Mktime(int year, int mon, int mday, int hour, int min, int sec)
     {
+        if (IsWindows)
+        {
+            try
+            {
+                var dt = new DateTime(year + 1900, mon + 1, mday, hour, min, sec, DateTimeKind.Local);
+                return new DateTimeOffset(dt).ToUnixTimeSeconds();
+            }
+            catch (ArgumentOutOfRangeException) { return -1; }
+        }
         byte* tm = stackalloc byte[64];
         new Span<byte>(tm, 64).Clear();
         int* ip = (int*)tm;

@@ -43,8 +43,8 @@ object Daemon {
             }
             if (path.length >= 512) verr("NameTooLong")
             Os.unlink(path)
-            val slash = path.lastIndexOf('/')
-            if (slash >= 0) mkdirp(path.substring(0, slash))
+            val slash = lastSep(path)
+            if (slash > 0) mkdirp(path.substring(0, slash))
             val l = Net.listenUnix(path, 16)
             listeners.add(l)
             tcpListeners.add(false)

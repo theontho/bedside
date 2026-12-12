@@ -4,13 +4,14 @@
 package sensors
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 
 	"vitals/internal/codec"
 	"vitals/internal/sys"
@@ -587,8 +588,8 @@ func (h *Hwmon) RefreshStored() {
 
 func readItem(it *Item) {
 	var b [32]byte
-	n, err := syscall.Pread(int(it.f.Fd()), b[:], 0)
-	if err != nil || n < 0 {
+	n, err := it.f.ReadAt(b[:], 0)
+	if (err != nil && !errors.Is(err, io.EOF)) || n <= 0 {
 		it.Value = Opt{}
 		return
 	}

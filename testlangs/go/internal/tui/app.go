@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"os/signal"
 	"strconv"
 	"strings"
 	"syscall"
@@ -938,32 +937,8 @@ func msUntil(at, now uint64) time.Duration {
 }
 
 func (a *App) run() error {
-	sigCh := make(chan os.Signal, 8)
-	signal.Notify(sigCh, syscall.SIGWINCH, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGCONT)
-	defer signal.Stop(sigCh)
-	// ^Z: give the terminal back (mouse reporting off, main screen, the
-	// saved mode), stop as the default action would, and take it again on
-	// fg. When the stop is discarded (an orphaned process group) the
-	// terminal is taken back at once.
-	tstp := make(chan os.Signal, 1)
-	signal.Notify(tstp, syscall.SIGTSTP)
-	defer signal.Stop(tstp)
-	// a crash signal sent from outside: restore the terminal, then die of
-	// the same signal (faults in Go code are panics: the deferred Leave
-	// restores it on the way out)
-	crash := make(chan os.Signal, 1)
-	crashSigs := []os.Signal{syscall.SIGSEGV, syscall.SIGBUS, syscall.SIGILL, syscall.SIGFPE, syscall.SIGABRT}
-	signal.Notify(crash, crashSigs...)
-	defer signal.Stop(crash)
-	go func() {
-		sg, ok := <-crash
-		if !ok {
-			return
-		}
-		a.t.Leave()
-		signal.Reset(sg)
-		_ = syscall.Kill(os.Getpid(), sg.(syscall.Signal))
-	}()
+	sigCh, tstp, cleanupSigs := a.setupSignals()
+	defer cleanupSigs()
 	// the terminal is taken only once every signal above is caught
 	a.t.Enter()
 	a.tty = true
@@ -1174,25 +1149,6 @@ func (a *App) run() error {
 		}
 	}
 	return nil
-}
-
-func (a *App) onSignal(sg os.Signal) {
-	switch sg {
-	case syscall.SIGWINCH:
-	case syscall.SIGCONT:
-		a.retake()
-	default: // TERM, INT, HUP, QUIT
-		a.quit = true
-	}
-}
-
-// suspend is ^Z: the terminal back, stop, and take it again after fg.
-func (a *App) suspend(tstp chan os.Signal) {
-	a.t.Leave()
-	signal.Reset(syscall.SIGTSTP)
-	_ = syscall.Kill(os.Getpid(), syscall.SIGTSTP) // stops here until fg
-	signal.Notify(tstp, syscall.SIGTSTP)
-	a.retake()
 }
 
 // retake: fg (also a SIGCONT after an outside SIGSTOP): repaint, and take
@@ -1544,14 +1500,8 @@ func Main(cfg *config.Config, host string, o Options) error {
 		return err
 	}
 	if _, ok := sys.Getenv("VITALS_STATS"); ok {
-		var ru syscall.Rusage
-		_ = syscall.Getrusage(0, &ru)
-		cpuUs := (int64(ru.Utime.Sec)+int64(ru.Stime.Sec))*1000000 + int64(ru.Utime.Usec) + int64(ru.Stime.Usec)
+		cpuUs, rss := processStats()
 		wallS := float64(sys.MonoNs()-t0) / 1e9
-		rss := int64(ru.Maxrss)
-		if sys.IsMacOS {
-			rss /= 1024
-		}
 		sys.Eprintf("tui: %ss wall, %d ms CPU (%s%% of a core), max RSS %d KiB, %d frames, %d bytes out\n",
 			sys.ZF(wallS, 1), cpuUs/1000, sys.ZF(float64(cpuUs)/1e4/wallS, 3), rss, a.frames, a.bytesOut)
 	}

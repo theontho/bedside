@@ -140,8 +140,7 @@ class Fleet:
     def start_connect(self, h: Host) -> None:
         h.state = CONNECTING
         addr = h.addr
-        path = addr[5:] if addr.startswith("unix:") else addr
-        if path and path[0] in "/.":
+        if proto.is_local_addr(addr):
             try:
                 sock = proto.connect(addr)
             except proto.ProtoError:
@@ -195,7 +194,7 @@ class Fleet:
                 sock.setblocking(True)
                 self.established(h, sock)
                 return
-            if err != errno.EINPROGRESS:
+            if err not in (errno.EINPROGRESS, errno.EWOULDBLOCK, getattr(errno, "WSAEWOULDBLOCK", 10035)):
                 sock.close()
                 h.addr_i += 1
                 continue
@@ -256,9 +255,9 @@ class Fleet:
             return out
         for i, h in enumerate(self.hosts):
             if h.conn is not None:
-                out.append((h.conn.fd, select.POLLIN))
+                out.append((h.conn.fd, util.POLLIN))
             elif h.pend is not None:
-                out.append((h.pend.fileno(), select.POLLOUT))
+                out.append((h.pend.fileno(), util.POLLOUT))
             else:
                 continue
             self.fd_host.append(i)
@@ -273,7 +272,7 @@ class Fleet:
             changed = True
             if h.pend is not None and fd == h.pend.fileno():
                 err = h.pend.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
-                if err != 0 or rev & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+                if err != 0 or rev & (util.POLLERR | util.POLLHUP | util.POLLNVAL):
                     self.pend_failed(h)
                     continue
                 sock = h.pend
@@ -359,7 +358,7 @@ class Fleet:
             fl = self.fds()
             if not fl and not resolving:
                 break
-            p = select.poll()
+            p = util.Poller()
             for fd, ev in fl:
                 p.register(fd, ev)
             try:

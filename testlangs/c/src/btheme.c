@@ -241,7 +241,7 @@ const char *btheme_parse_conf(bopts_t *o, const char *text, size_t len) {
 
 /* Up to cap bytes of a file; NULL when it cannot be opened. */
 static char *read_small_file(const char *path, size_t cap, size_t *len) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_BIN);
     if (fd < 0) return NULL;
     char *buf = xmalloc(cap + 1);
     size_t n = 0;
@@ -263,6 +263,9 @@ void btheme_load(const char *override) {
     char dir[512] = "";
     const char *x = getenv("XDG_CONFIG_HOME");
     const char *home = getenv("HOME");
+#ifdef _WIN32
+    if (!home || !*home) home = getenv("USERPROFILE");
+#endif
     if (x && *x) snprintf(dir, sizeof dir, "%s/btop", x);
     else if (home) snprintf(dir, sizeof dir, "%s/.config/btop", home);
     char name[512] = "Default";

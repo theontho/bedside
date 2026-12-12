@@ -4,7 +4,7 @@ package vitals
 object LTest {
     private var seq = 0
     fun tmpDir(tag: String): String {
-        val base = (Os.getenv("TMPDIR") ?: "/tmp").trimEndSet("/")
+        val base = tempDir()
         val p = "$base/vitals-ltest-$tag-${Os.getpid()}-${Os.monoNs()}-${seq++}"
         mkdirp(p)
         return p

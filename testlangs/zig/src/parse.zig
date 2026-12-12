@@ -533,7 +533,7 @@ test "readCpuTopo reads core_id and physical_package_id separately" {
     const sys = @import("sys.zig");
     var rb: [512]u8 = undefined;
     const base = sys.getenv("TMPDIR") orelse "/tmp";
-    const root = try std.fmt.bufPrint(&rb, "{s}/vitals-test-topo-{d}", .{ std.mem.trimEnd(u8, base, "/"), sys.c.getpid() });
+    const root = try std.fmt.bufPrint(&rb, "{s}/vitals-test-topo-{d}", .{ std.mem.trimEnd(u8, base, "/"), sys.pid() });
     var pb: [600]u8 = undefined;
     try sys.mkdirp(try std.fmt.bufPrint(&pb, "{s}/cpu0/topology", .{root}));
     try sys.writeAtomic(try std.fmt.bufPrint(&pb, "{s}/cpu0/topology", .{root}), "core_id", "3\n");

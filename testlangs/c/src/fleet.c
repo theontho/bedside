@@ -2,14 +2,10 @@
 #include "fleet.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <math.h>
-#include <netdb.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include "btheme.h"
 
@@ -120,8 +116,8 @@ static void schedule(fhost_t *h) {
 }
 
 static void failed(fhost_t *h) {
-    if (h->pend_fd >= 0) close(h->pend_fd);
-    h->pend_fd = -1;
+    if (h->pend_fd != VSOCK_INVALID) sock_close(h->pend_fd);
+    h->pend_fd = VSOCK_INVALID;
     if (h->res) res_abandon(h->res);
     h->res = NULL;
     schedule(h);
@@ -134,7 +130,7 @@ void fleet_lost(fhost_t *h) {
 }
 #define lost fleet_lost
 
-void fleet_established(fhost_t *h, int fd) {
+void fleet_established(fhost_t *h, vsock_t fd) {
     conn_init(&h->conn, fd);
     h->has_conn = true;
     buf_t b = {0};
@@ -162,22 +158,27 @@ void fleet_established(fhost_t *h, int fd) {
  * failed: down (retried with backoff). */
 void fleet_connect_next(fleet_t *f, fhost_t *h) {
     (void)f;
+    sock_init();
     for (; h->addr_i < h->n_addrs; h->addr_i++) {
         size_t i = h->addr_i;
-        int fd = socket(h->fams[i], SOCK_STREAM, 0);
+#ifdef _WIN32
+        SOCKET raw = socket(h->fams[i], SOCK_STREAM, 0);
+        if (raw == INVALID_SOCKET) continue;
+        vsock_t fd = (vsock_t)raw;
+#else
+        vsock_t fd = socket(h->fams[i], SOCK_STREAM, 0);
         if (fd < 0) continue;
-        fcntl(fd, F_SETFD, FD_CLOEXEC);
-        int fl = fcntl(fd, F_GETFL);
-        fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+#endif
+        sock_set_cloexec(fd);
+        sock_set_nonblock(fd, true);
         int cr = connect(fd, (const struct sockaddr *)&h->addrs[i], h->lens[i]);
-        int err = errno;
         if (cr == 0) {
-            fcntl(fd, F_SETFL, fl);
+            sock_set_nonblock(fd, false);
             established(h, fd);
             return;
         }
-        if (err != EINPROGRESS) {
-            close(fd);
+        if (!sock_inprogress()) {
+            sock_close(fd);
             continue;
         }
         h->pend_fd = fd;
@@ -189,8 +190,8 @@ void fleet_connect_next(fleet_t *f, fhost_t *h) {
 
 /* The pending connect failed or timed out: the next address, if any. */
 static void pend_failed(fleet_t *f, fhost_t *h) {
-    if (h->pend_fd >= 0) close(h->pend_fd);
-    h->pend_fd = -1;
+    if (h->pend_fd != VSOCK_INVALID) sock_close(h->pend_fd);
+    h->pend_fd = VSOCK_INVALID;
     h->addr_i++;
     fleet_connect_next(f, h);
 }
@@ -212,13 +213,22 @@ static void take_resolve(fleet_t *f, fhost_t *h) {
 static void start_connect(fleet_t *f, fhost_t *h) {
     h->state = FS_CONNECTING;
     const char *addr = h->addr;
-    const char *path = starts_with(addr, "unix:") ? addr + 5 : addr;
-    if (path[0] == '/' || path[0] == '.') {
-        int fd = proto_connect(addr);
-        if (fd < 0) failed(h);
+#ifdef _WIN32
+    if (win_is_local_addr(addr)) {
+        vsock_t fd = proto_connect(addr);
+        if (fd == VSOCK_INVALID) failed(h);
         else established(h, fd);
         return;
     }
+#else
+    const char *path = starts_with(addr, "unix:") ? addr + 5 : addr;
+    if (path[0] == '/' || path[0] == '.') {
+        vsock_t fd = proto_connect(addr);
+        if (fd == VSOCK_INVALID) failed(h);
+        else established(h, fd);
+        return;
+    }
+#endif
     const char *colon = strrchr(addr, ':');
     const char *hp = addr, *pp = colon ? colon + 1 : "7777";
     size_t hl = colon ? (size_t)(colon - addr) : strlen(addr);
@@ -260,8 +270,8 @@ void fleet_close(fleet_t *f) {
         fhost_t *h = &f->hosts[i];
         if (h->has_conn) conn_close(&h->conn);
         h->has_conn = false;
-        if (h->pend_fd >= 0) close(h->pend_fd);
-        h->pend_fd = -1;
+        if (h->pend_fd != VSOCK_INVALID) sock_close(h->pend_fd);
+        h->pend_fd = VSOCK_INVALID;
         if (h->res) res_abandon(h->res);
         h->res = NULL;
         h->reconnect_at_ns = 0;
@@ -269,14 +279,14 @@ void fleet_close(fleet_t *f) {
     }
 }
 
-size_t fleet_fds(fleet_t *f, struct pollfd *out, size_t cap) {
+size_t fleet_fds(fleet_t *f, vpollfd_t *out, size_t cap) {
     f->fd_n = 0;
     if (!f->open_) return 0;
     for (size_t i = 0; i < f->n; i++) {
         if (f->fd_n == cap) break;
         fhost_t *h = &f->hosts[i];
-        if (h->has_conn) out[f->fd_n] = (struct pollfd){h->conn.fd, POLLIN, 0};
-        else if (h->pend_fd >= 0) out[f->fd_n] = (struct pollfd){h->pend_fd, POLLOUT, 0};
+        if (h->has_conn) out[f->fd_n] = (vpollfd_t){h->conn.fd, POLLIN, 0};
+        else if (h->pend_fd != VSOCK_INVALID) out[f->fd_n] = (vpollfd_t){h->pend_fd, POLLOUT, 0};
         else continue;
         f->fd_host[f->fd_n] = i;
         f->fd_n++;
@@ -377,8 +387,8 @@ void fleet_mark_dups(fleet_t *f) {
             h->dup = true;
             if (h->has_conn) conn_close(&h->conn);
             h->has_conn = false;
-            if (h->pend_fd >= 0) close(h->pend_fd);
-            h->pend_fd = -1;
+            if (h->pend_fd != VSOCK_INVALID) sock_close(h->pend_fd);
+            h->pend_fd = VSOCK_INVALID;
             if (h->res) res_abandon(h->res);
             h->res = NULL;
             h->reconnect_at_ns = 0;
@@ -470,23 +480,21 @@ static void drain(fleet_t *f, fhost_t *h) {
     while (h->has_conn && conn_poll(&h->conn, &ty, &p, &n) == 1) fleet_on_frame(f, h, ty, p, n);
 }
 
-bool fleet_handle(fleet_t *f, const struct pollfd *pfds, size_t n) {
+bool fleet_handle(fleet_t *f, const vpollfd_t *pfds, size_t n) {
     bool changed = false;
     for (size_t k = 0; k < n && k < f->fd_n; k++) {
         if (pfds[k].revents == 0) continue;
         fhost_t *h = &f->hosts[f->fd_host[k]];
         changed = true;
-        if (h->pend_fd >= 0 && pfds[k].fd == h->pend_fd) {
-            int err = 0;
-            socklen_t elen = sizeof err;
-            getsockopt(h->pend_fd, SOL_SOCKET, SO_ERROR, &err, &elen);
+        if (h->pend_fd != VSOCK_INVALID && (vsock_t)pfds[k].fd == h->pend_fd) {
+            int err = sock_get_error(h->pend_fd);
             if (err != 0 || (pfds[k].revents & (POLLERR | POLLHUP | POLLNVAL))) {
                 pend_failed(f, h);
                 continue;
             }
-            int fd = h->pend_fd;
-            h->pend_fd = -1;
-            fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
+            vsock_t fd = h->pend_fd;
+            h->pend_fd = VSOCK_INVALID;
+            sock_set_nonblock(fd, false);
             established(h, fd);
             continue;
         }
@@ -574,10 +582,10 @@ void fleet_gather(fleet_t *f, uint64_t ms) {
             }
         }
         if (done) break;
-        struct pollfd pfds[FLEET_MAX_HOSTS];
+        vpollfd_t pfds[FLEET_MAX_HOSTS];
         size_t n = fleet_fds(f, pfds, FLEET_MAX_HOSTS);
         if (n == 0 && !resolving) break;
-        poll(pfds, (nfds_t)n, resolving ? 20 : 100);
+        sock_poll(pfds, n, resolving ? 20 : 100);
         fleet_handle(f, pfds, n);
         /* only pending-connect timeouts here: no reconnects in a dump */
         uint64_t now = mono_ns();

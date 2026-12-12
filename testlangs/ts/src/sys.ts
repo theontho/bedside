@@ -8,6 +8,7 @@ import * as os from "node:os";
 
 export const isLinux = process.platform === "linux";
 export const isMacos = process.platform === "darwin";
+export const isWindows = process.platform === "win32";
 
 export const I64_MAX = 9223372036854775807n;
 export const I64_MIN = -9223372036854775808n;
@@ -88,6 +89,7 @@ export function fsync(fd: number): void {
 }
 
 export function fsyncDir(dir: string): void {
+  if (isWindows) return;
   let fd = -1;
   try {
     fd = fs.openSync(dir, "r");

@@ -1,34 +1,36 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <stdlib.h>
-#include <sys/socket.h>
 #include <unistd.h>
 
 #include "daemon.h"
+#include "net.h"
 #include "proto.h"
 #include "test.h"
 
-static void pair(int fds[2]) {
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) abort();
+static void pair(vsock_t fds[2]) {
+    if (sock_pair(fds) != 0) abort();
 }
 
 TEST(daemon_idle_clients_closed_after_30s_and_evicted_when_full) {
     /* regression: 64 idle connections locked every other client out */
+#ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);
+#endif
     server_t s;
     memset(&s, 0, sizeof s);
-    int peers[MAX_CLIENTS + 2];
+    vsock_t peers[MAX_CLIENTS + 2];
     for (int i = 0; i < MAX_CLIENTS; i++) {
-        int fds[2];
+        vsock_t fds[2];
         pair(fds);
         peers[i] = fds[1];
         CHECK_EQ(server_add_client(&s, fds[0], true, 1000 + (uint64_t)i), 0);
     }
     /* the TUI keeps its subscription however long it is quiet */
     s.clients[0]->subscribed = true;
-    int sub_fd = s.clients[0]->fd, oldest_idle_fd = s.clients[1]->fd;
+    vsock_t sub_fd = s.clients[0]->fd, oldest_idle_fd = s.clients[1]->fd;
     {
-        int fds[2];
+        vsock_t fds[2];
         pair(fds);
         peers[MAX_CLIENTS] = fds[1];
         CHECK_EQ(server_add_client(&s, fds[0], true, 5000), 0);
@@ -43,7 +45,7 @@ TEST(daemon_idle_clients_closed_after_30s_and_evicted_when_full) {
     /* every slot subscribed: the newcomer is refused, nobody is evicted */
     for (size_t i = 0; i < s.nclients; i++) s.clients[i]->subscribed = true;
     {
-        int fds[2];
+        vsock_t fds[2];
         pair(fds);
         peers[MAX_CLIENTS + 1] = fds[1];
         CHECK_EQ(server_add_client(&s, fds[0], true, 6000), -1);
@@ -63,7 +65,7 @@ TEST(daemon_idle_clients_closed_after_30s_and_evicted_when_full) {
     server_reap(&s);
     CHECK_EQ(s.nclients, 1);
     server_free(&s);
-    for (int i = 0; i < MAX_CLIENTS + 2; i++) close(peers[i]);
+    for (int i = 0; i < MAX_CLIENTS + 2; i++) sock_close(peers[i]);
 }
 
 TEST(daemon_request_of_exactly_1MiB_served_larger_drops) {
@@ -73,9 +75,9 @@ TEST(daemon_request_of_exactly_1MiB_served_larger_drops) {
     size_t lens[2] = {MAX_REQ, MAX_REQ + 1};
     for (int k = 0; k < 2; k++) {
         size_t len = lens[k];
-        int fds[2];
+        vsock_t fds[2];
         pair(fds);
-        fcntl(fds[1], F_SETFL, O_NONBLOCK);
+        sock_set_nonblock(fds[1], true);
         server_add_client(&s, fds[0], false, 0);
         client_t *c = s.clients[s.nclients - 1];
         uint8_t *frame = calloc(1, 4 + len);
@@ -88,7 +90,7 @@ TEST(daemon_request_of_exactly_1MiB_served_larger_drops) {
         size_t plen = 0, size = 0;
         while (!c->dead && !got) {
             if (sent < 4 + len) {
-                ssize_t n = write(fds[1], frame + sent, 4 + len - sent);
+                ssize_t n = sock_write(fds[1], frame + sent, 4 + len - sent);
                 if (n > 0) sent += (size_t)n;
             }
             client_read_input(c);
@@ -104,7 +106,7 @@ TEST(daemon_request_of_exactly_1MiB_served_larger_drops) {
             CHECK(c->dead);
         }
         free(frame);
-        close(fds[1]);
+        sock_close(fds[1]);
     }
     server_free(&s);
 }
@@ -112,11 +114,19 @@ TEST(daemon_request_of_exactly_1MiB_served_larger_drops) {
 TEST(daemon_answer_over_8MiB_backlog_delivered_requests_wait) {
     /* regression: an 8-16 MiB answer the socket could not take at once
      * dropped the client without an R or E frame */
+#ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);
+#endif
     server_t s;
     memset(&s, 0, sizeof s);
-    int fds[2];
+    vsock_t fds[2];
     pair(fds);
+#ifdef _WIN32
+    /* Cap loopback TCP buffers so 11 MiB hits WSAEWOULDBLOCK like AF_UNIX. */
+    int sb = 65536;
+    setsockopt((SOCKET)fds[0], SOL_SOCKET, SO_SNDBUF, (const char *)&sb, sizeof sb);
+    setsockopt((SOCKET)fds[1], SOL_SOCKET, SO_RCVBUF, (const char *)&sb, sizeof sb);
+#endif
     server_add_client(&s, fds[0], false, 0);
     client_t *c = s.clients[0];
     /* an 11 MB answer (65 535 one-letter names over 10 buckets) passes check_query */
@@ -129,7 +139,7 @@ TEST(daemon_answer_over_8MiB_backlog_delivered_requests_wait) {
     memset(c->out.p, 'R', answer_len);
     c->out.len = answer_len;
     /* a second request is already buffered */
-    CHECK_EQ(write(fds[1], "\x01\x00\x00\x00i", 5), 5);
+    CHECK_EQ(sock_write(fds[1], "\x01\x00\x00\x00i", 5), 5);
     client_read_input(c);
     client_flush(c);
     CHECK(!c->dead);
@@ -139,11 +149,11 @@ TEST(daemon_answer_over_8MiB_backlog_delivered_requests_wait) {
     size_t plen, size;
     CHECK_EQ(client_next_frame(c, &ty, &payload, &plen, &size), 0);
     /* the client reads its answer; then the next request is answered */
-    fcntl(fds[1], F_SETFL, O_NONBLOCK);
+    sock_set_nonblock(fds[1], true);
     static uint8_t buf[65536];
     size_t got = 0;
     while (got < answer_len) {
-        ssize_t n = read(fds[1], buf, sizeof buf);
+        ssize_t n = sock_read(fds[1], buf, sizeof buf);
         if (n > 0) got += (size_t)n;
         client_flush(c);
         CHECK(!c->dead);
@@ -160,7 +170,7 @@ TEST(daemon_answer_over_8MiB_backlog_delivered_requests_wait) {
     client_flush(c);
     CHECK(c->dead);
     server_free(&s);
-    close(fds[1]);
+    sock_close(fds[1]);
 }
 
 #include "cli.h"

@@ -4,10 +4,9 @@
 //! Strings (str16): u16 LE length + bytes.
 use crate::codec::{Corrupt, Put, Reader};
 use crate::store::QueryResult;
+use crate::sys::{AsRawFd, LocalStream, RawFd};
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 pub const MAX_FRAME: u32 = 16 << 20;
@@ -213,9 +212,9 @@ pub fn encode_jobs(b: &mut Vec<u8>, since: i64) {
 
 // ---------------------------------------------------------------- streams
 
-/// A connected Unix or TCP stream.
+/// A connected local (Unix socket / Windows named pipe) or TCP stream.
 pub enum Stream {
-    Unix(UnixStream),
+    Unix(LocalStream),
     Tcp(TcpStream),
 }
 
@@ -301,11 +300,11 @@ pub fn check_query<N: AsRef<[u8]>>(start: i64, stop: i64, step: u32, names: &[N]
 }
 
 
-/// Connect to "unix:/path", "/path", "./path" or "host[:port]" (default port 7777).
+/// Connect to "unix:/path", "/path", "./path", "\\.\pipe\..." or "host[:port]" (default port 7777).
 pub fn connect(addr: &str) -> io::Result<Stream> {
     let path = addr.strip_prefix("unix:").unwrap_or(addr);
-    if path.starts_with('/') || path.starts_with('.') {
-        return UnixStream::connect(path).map(Stream::Unix);
+    if crate::sys::is_socket_path(path) {
+        return LocalStream::connect(path).map(Stream::Unix);
     }
     let (host, port) = split_host_port(addr, PORT_DEFAULT);
     let mut last = io::Error::new(io::ErrorKind::NotFound, "no address");
@@ -324,9 +323,8 @@ pub fn connect(addr: &str) -> io::Result<Stream> {
 /// Wait until `fd` is readable or `timeout_ms` passes (-1 = forever).
 /// Returns Ok(false) on timeout.
 pub fn wait_readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
-    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-    // SAFETY: one valid pollfd.
-    let r = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    let mut pfd = [crate::sys::pollfd(fd, crate::sys::POLLIN)];
+    let r = crate::sys::poll(&mut pfd, timeout_ms);
     if r < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -425,28 +423,44 @@ impl Conn {
         if !wait_readable(self.fd(), timeout_ms)? {
             return Err(ConnError::Timeout);
         }
-        // read into reserved, uninitialised capacity (no zero-filling); the
-        // Vec grows geometrically
-        let fd = self.fd();
-        self.inbuf.reserve(65536);
-        let old = self.inbuf.len();
-        let spare = self.inbuf.spare_capacity_mut();
-        // SAFETY: read(2) writes at most spare.len() bytes into the spare
-        // capacity; only the k bytes it reports are marked initialised.
-        let r = unsafe { libc::read(fd, spare.as_mut_ptr().cast(), spare.len()) };
-        match r {
-            0 => Ok(false),
-            k if k > 0 => {
-                unsafe { self.inbuf.set_len(old + k as usize) };
-                Ok(true)
-            }
-            _ => {
-                let e = io::Error::last_os_error();
-                if e.kind() == io::ErrorKind::Interrupted || e.kind() == io::ErrorKind::WouldBlock {
+        // read into reserved, uninitialised capacity (no zero-filling) on Unix;
+        // on Windows the stream is a socket (Read via std).
+        #[cfg(unix)]
+        {
+            let fd = self.fd();
+            self.inbuf.reserve(65536);
+            let old = self.inbuf.len();
+            let spare = self.inbuf.spare_capacity_mut();
+            // SAFETY: read(2) writes at most spare.len() bytes into the spare
+            // capacity; only the k bytes it reports are marked initialised.
+            let r = unsafe { libc::read(fd, spare.as_mut_ptr().cast(), spare.len()) };
+            match r {
+                0 => Ok(false),
+                k if k > 0 => {
+                    unsafe { self.inbuf.set_len(old + k as usize) };
                     Ok(true)
-                } else {
-                    Err(e.into())
                 }
+                _ => {
+                    let e = io::Error::last_os_error();
+                    if e.kind() == io::ErrorKind::Interrupted || e.kind() == io::ErrorKind::WouldBlock {
+                        Ok(true)
+                    } else {
+                        Err(e.into())
+                    }
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            let mut tmp = [0u8; 65536];
+            match self.stream.read(&mut tmp) {
+                Ok(0) => Ok(false),
+                Ok(k) => {
+                    self.inbuf.extend_from_slice(&tmp[..k]);
+                    Ok(true)
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted || e.kind() == io::ErrorKind::WouldBlock => Ok(true),
+                Err(e) => Err(e.into()),
             }
         }
     }

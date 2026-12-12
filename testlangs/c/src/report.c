@@ -58,8 +58,8 @@ int source_open(source_t *s, config_t *cfg, const char *host_arg) {
         for (size_t i = 0; i < cfg->nhosts; i++)
             if (!strcmp(cfg->hosts[i].name, host_arg)) addr = cfg->hosts[i].addr;
     }
-    int fd = proto_connect(addr);
-    if (fd >= 0) {
+    vsock_t fd = proto_connect(addr);
+    if (fd != VSOCK_INVALID) {
         conn_t c;
         conn_init(&c, fd);
         buf_t b = {0}, info = {0}, dir = {0};
@@ -70,7 +70,7 @@ int source_open(source_t *s, config_t *cfg, const char *host_arg) {
         conn_close(&c);
         buf_free(&b);
         if (ok) fd = proto_connect(addr);
-        if (!ok || fd < 0) {
+        if (!ok || fd == VSOCK_INVALID) {
             buf_free(&info);
             buf_free(&dir);
             eprint("vitals: cannot talk to %s\n", addr);

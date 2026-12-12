@@ -220,7 +220,8 @@ public final class Fleet {
         String addr = h.addr;
         String path = addr;
         if (addr.startsWith("unix:")) path = addr.substring(5);
-        if (!path.isEmpty() && (path.charAt(0) == '/' || path.charAt(0) == '.')) {
+        if ((Sys.IS_WINDOWS && WinPipe.isLocalAddr(addr))
+                || (!path.isEmpty() && (path.charAt(0) == '/' || path.charAt(0) == '.'))) {
             SocketChannel ch;
             try {
                 ch = Proto.connect(addr);
