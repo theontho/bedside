@@ -152,12 +152,18 @@ impl Notifier {
             return;
         }
         c.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::null());
+        // its own process group, so a timeout ends whatever it started too
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut c, 0);
         match c.spawn() {
             Ok(mut ch) => {
                 if let (Some(text), Some(mut w)) = (stdin, ch.stdin.take()) {
-                    // a few hundred bytes: fits in the pipe without blocking;
-                    // a hook that does not read it gets EPIPE, ignored
-                    let _ = w.write_all(text.as_bytes());
+                    // on a thread of its own: a hook that keeps its stdin open
+                    // without reading must not hold up the daemon; the write
+                    // ends when the hook exits or is killed (EPIPE, ignored)
+                    let _ = std::thread::Builder::new().name("alerts-stdin".into()).spawn(move || {
+                        let _ = w.write_all(text.as_bytes());
+                    });
                 }
                 self.children.push((ch, sys::mono_ns()));
             }
@@ -177,6 +183,12 @@ impl Notifier {
             }
             Ok(None) if now.saturating_sub(*at) > CHILD_LIMIT_NS => {
                 elog!("alerts: notification command still running after a minute; killing it");
+                // the whole group (the shell and what it started)
+                #[cfg(unix)]
+                // SAFETY: kill only sends a signal to the child's process group.
+                unsafe {
+                    libc::kill(-(ch.id() as libc::pid_t), libc::SIGKILL);
+                }
                 let _ = ch.kill();
                 let _ = ch.wait();
                 false

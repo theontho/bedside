@@ -49,6 +49,7 @@ impl View {
         let a = alerts::parse(p);
         self.t = a.t;
         self.list = a.list;
+        self.scroll = self.scroll.min(self.list.len().saturating_sub(1));
     }
 
     pub fn active(&self) -> usize {
@@ -73,11 +74,18 @@ pub fn mark(v: &View) -> Option<crate::textfmt::SBuf<24>> {
     }
 }
 
-fn line(a: &Alert, now: i64) -> String {
+/// One alert's line. With privacy on (`p`, `--privacy`) only its number,
+/// times and limit: rule names, subjects and messages can name hosts,
+/// disks and sensors.
+fn line(a: &Alert, i: usize, now: i64, privacy: u8) -> String {
     let when = match a.until {
         Some(u) => format!("{} – {}", sys::fmt_local(a.since).get(5..).unwrap_or(""), sys::fmt_local(u).get(11..).unwrap_or("")),
         None => format!("{} ago", crate::textfmt::age((now - a.since).max(0))),
     };
+    if privacy > 0 {
+        let lim = a.limit.map_or(String::new(), |l| format!("{} {l}", a.op));
+        return format!("alert {}  {when}  {lim}", i + 1);
+    }
     format!("{}  {when}  {}", a.rule, a.msg)
 }
 
@@ -116,10 +124,10 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, ser
         return;
     }
     let now = if v.t > 0 { v.t } else { sys::now() };
-    for (y, a) in v.list.iter().skip(v.scroll).take(h).enumerate() {
+    for (y, (i, a)) in v.list.iter().enumerate().skip(v.scroll).take(h).enumerate() {
         let (mk, st) = if a.state == State::Active { ("● ", cx.warn_st()) } else { ("  ", cx.gtext()) };
         in_.text(s, 0, y, mk, st);
-        let l = line(a, now);
+        let l = line(a, i, now, cx.privacy);
         in_.text(s, 2, y, super::cut(&l, w.saturating_sub(2)), if a.state == State::Active { fill } else { cx.gtext() });
     }
 }
@@ -135,10 +143,14 @@ mod tests {
         v.on_alerts(b"t=1000\nstate=active\trule=busy\tsince=700\tmsg=cpu 95 > 90\nstate=cleared\trule=hot\tsince=100\tuntil=200\tmsg=m\n");
         assert_eq!((v.active(), v.t, v.list.len()), (1, 1000, 2));
         assert_eq!(mark(&v).as_deref(), Some("!1 alert"));
-        assert!(line(&v.list[0], 1000).starts_with("busy  5m ago  cpu 95 > 90"), "{}", line(&v.list[0], 1000));
+        assert!(line(&v.list[0], 0, 1000, 0).starts_with("busy  5m ago  cpu 95 > 90"), "{}", line(&v.list[0], 0, 1000, 0));
+        assert_eq!(line(&v.list[0], 0, 1000, 1), "alert 1  5m ago  ");
+        // a shorter list keeps the offset inside it
         v.on_key(b'j');
         v.on_key(b'j');
         assert_eq!(v.scroll, 1);
+        v.on_alerts(b"t=1\nstate=active\trule=a\tsince=0\n");
+        assert_eq!(v.scroll, 0);
         v.reset();
         assert!(v.list.is_empty());
     }

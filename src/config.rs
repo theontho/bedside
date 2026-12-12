@@ -524,7 +524,7 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
                 }
                 "max_per_hour" => a.max_per_hour = whole(key, val, 1, 3600)?,
                 "quiet" => a.quiet = if val.is_empty() || val == "off" { None } else { Some(quiet_hours(val)?) },
-                "history" => a.history = whole(key, val, 0, 100_000)? as usize,
+                "history" => a.history = whole(key, val, 0, 1000)? as usize,
                 "host_check" => {
                     a.host_check =
                         sys::parse_duration(val).filter(|d| (5..=3600).contains(d)).ok_or_else(|| format!("[alerts] host_check: want 5s to 1h, not '{val}'"))?

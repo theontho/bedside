@@ -844,7 +844,7 @@ notify_clear = true           # notify when an alert clears too (if its firing w
 min_gap = "15m"               # an alert that fires again within this of its last notification is not notified
 max_per_hour = 20             # at most this many notifications in any hour, all alerts together
 quiet = "22:30-07:00"         # local time: no notifications (alerts are still recorded and shown)
-history = 200                 # cleared alerts kept in the history file
+history = 200                 # cleared alerts kept in the history file (at most 1000)
 host_check = "30s"            # how often host.NAME.up rules ask the [hosts] (5s to 1h)
 
 [alerts.rules]                # name = "METRIC OP LIMIT [for DURATION] [clear [LEVEL] [for DURATION]]"
@@ -896,8 +896,9 @@ within the limits above: a flapping alert is notified once (and its clear)
 per `min_gap`. The `command` gets the alert in its environment
 (`BEDSIDE_ALERT_STATE` = `fired` or `cleared`, `_HOST`, `_RULE`,
 `_SUBJECT`, `_VALUE`, `_OP`, `_LIMIT`, `_SINCE`, `_TIME`, `_TITLE`,
-`_MESSAGE`) and as one JSON object on its standard input, and is killed if
-it runs over a minute. That covers phones and chat without bedside sending
+`_MESSAGE`) and as one JSON object on its standard input, and is killed
+(with what it started: it runs in a process group of its own on Unix) if it
+runs over a minute. That covers phones and chat without bedside sending
 anything over the network itself:
 
 ```sh
@@ -913,7 +914,8 @@ macOS launch agent, as `bedside service enable` installs).
 `bedside alerts [--host H] [--json]` lists the active and recent alerts
 (without a daemon, from the history file). In the TUI, a host with active
 alerts shows `!2 alerts` in the cpu box's top border, and `!` opens the
-list; the fleet view marks the host's card (and its table row) with `!2`.
+list (with privacy on, `p`, only each alert's times and limit); the fleet
+view marks the host's card (and its table row) with `!2`.
 Clients learn that a daemon has rules from its info (`alerts=1`) and ask
 for the alerts with the `w` request (docs/PROTOCOL.md, "Alerts";
 `bedside_client::Client::alerts`).

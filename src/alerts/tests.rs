@@ -150,7 +150,10 @@ fn history_survives_a_restart_and_active_alerts_continue() {
     run(&mut e, &mut f, t0 + 100, &[("cpu", 99.0)]);
     let a = e.active();
     assert_eq!((a.len(), a[0].since), (1, t0 + 40), "the restored alert continues, not a new one");
-    assert!(e.rules[0].targets[0].inst.active.as_ref().unwrap().notified, "not notified again");
+    // not notified again (the gap counts from its firing); nothing sends
+    // here, so its firing was not notified and neither is its clear
+    let i = &e.rules[0].targets[0].inst;
+    assert_eq!((i.last_notified, i.active.as_ref().unwrap().notified), (Some(t0 + 40), false));
     run(&mut e, &mut f, t0 + 101, &[("cpu", 1.0)]);
     assert!(e.active().is_empty());
 }
@@ -176,10 +179,13 @@ fn notifications_are_rate_limited() {
     e.notifier.shutdown();
     if cfg!(unix) {
         let got = std::fs::read_to_string(&out).unwrap();
+        // the hooks run side by side: in any order
         let lines: Vec<&str> = got.lines().collect();
         assert_eq!(lines.len(), 3, "{got}");
-        assert!(lines[0].starts_with("{\"state\":\"fired\",") && lines[0].contains("\"rule\":\"busy\",\"subject\":\"cpu\",\"value\":95"), "{got}");
-        assert!(lines[1].starts_with("{\"state\":\"cleared\","), "{got}");
+        let fired = lines.iter().filter(|l| l.starts_with("{\"state\":\"fired\",")).count();
+        let cleared = lines.iter().filter(|l| l.starts_with("{\"state\":\"cleared\",")).count();
+        assert_eq!((fired, cleared), (2, 1), "{got}");
+        assert!(lines.iter().all(|l| l.contains("\"rule\":\"busy\",\"subject\":\"cpu\",")), "{got}");
     }
 }
 
@@ -254,4 +260,25 @@ fn messages_and_text() {
     assert!(s.starts_with("box: 1 active, 0 cleared\nACTIVE   busy  ") && s.contains("(5m ago)  cpu 95 > 90"), "{s}");
     let j = to_json(&[a], true);
     assert!(j.starts_with("{\"alerts\":[{\"state\":\"active\",\"rule\":\"busy\"") && j.ends_with("],\"offline\":true}\n"), "{j}");
+}
+
+/// Regression (review): with `interval = 300` every sample looked like a
+/// gap and restarted the `for` timer, so `for 10m` never fired.
+#[test]
+fn long_intervals_are_not_gaps() {
+    let dir = crate::store::TmpDir::new("alerts-interval");
+    let mut cfg = cfg_with(&dir.0, &[("busy", "cpu > 90 for 10m")], "");
+    cfg.interval = 300;
+    let mut e = Engine::new(&cfg).unwrap();
+    let mut f = Feed::new(&[("cpu", 10)]);
+    let t0 = 1_800_000_000;
+    for k in 0..3 {
+        run(&mut e, &mut f, t0 + 300 * k, &[("cpu", 95.0)]);
+    }
+    assert_eq!(active(&e).len(), 1);
+    // a real gap (a suspend of an hour) still restarts it
+    let mut e = Engine::new(&cfg_with(&dir.0, &[("other", "cpu > 90 for 10m")], "")).unwrap();
+    run(&mut e, &mut f, t0, &[("cpu", 95.0)]);
+    run(&mut e, &mut f, t0 + 3600, &[("cpu", 95.0)]);
+    assert!(active(&e).is_empty());
 }

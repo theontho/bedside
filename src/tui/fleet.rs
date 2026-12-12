@@ -975,10 +975,11 @@ fn drain(h: &mut FHost) {
                 if let Some(iv) = h.info.num("interval") {
                     h.interval_s = iv.clamp(1.0, 3600.0) as u32;
                 }
-                // its alerts at once (a dump draws them too)
-                if super::alertsview::served(&h.info)
-                    && let Some(cn) = h.conn.as_mut()
-                {
+                // its alerts at once (a dump draws them too); none from a
+                // daemon that no longer has rules
+                if !super::alertsview::served(&h.info) {
+                    h.alerts_active = 0;
+                } else if let Some(cn) = h.conn.as_mut() {
                     h.alerts_req_ns = sys::mono_ns();
                     let _ = cn.send(&[1, 0, 0, 0, proto::req::ALERTS]);
                 }

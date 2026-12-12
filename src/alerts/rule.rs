@@ -86,8 +86,9 @@ impl Rule {
     pub fn clear_ok(&self, v: f64) -> bool {
         match self.clear {
             None => !self.fires(v),
-            Some(c) if self.op.upward() => v <= c,
-            Some(c) => v >= c,
+            // never while it still fires (`>= 90 clear 90` at 90)
+            Some(c) if self.op.upward() => v <= c && !self.fires(v),
+            Some(c) => v >= c && !self.fires(v),
         }
     }
 
@@ -225,6 +226,8 @@ mod tests {
         // the default clear is "no longer firing"
         let r = parse("b", "batt <= 10").unwrap();
         assert!(r.clear_ok(10.5) && !r.clear_ok(10.0));
+        let r = parse("b", "cpu >= 90 clear 90").unwrap();
+        assert!(r.fires(90.0) && !r.clear_ok(90.0) && r.clear_ok(89.9));
         for (bad, want) in [
             ("", "want METRIC"),
             ("cpu 90", "want >, >="),

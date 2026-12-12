@@ -29,9 +29,13 @@ use std::sync::{Arc, Mutex};
 /// The history file under the data directory.
 pub const FILE: &str = "alerts";
 const HEADER: &str = "# bedside alerts: active, then cleared (newest first)\n";
-/// A gap between samples longer than this (a suspend) restarts every
-/// rule's `for` timer.
+/// A gap between samples longer than this, or three sampling intervals
+/// when that is longer (a suspend), restarts every rule's `for` timer.
 const GAP_S: i64 = 120;
+/// Longest rule name, subject and message kept (the history file and the
+/// `W` answer stay far below a frame's 16 MiB: at most 1000 cleared
+/// alerts of at most about 1.5 KiB each).
+const MAX_TEXT: usize = 512;
 /// Active alerts read from the file whose series has not come back within
 /// this long after the start are cleared.
 const RESTORE_GRACE_S: i64 = 600;
@@ -239,6 +243,8 @@ pub struct Engine {
     capped_logged: bool,
     dirty: bool,
     last_t: i64,
+    /// a gap over this restarts the timers
+    gap_s: i64,
 }
 
 impl Engine {
@@ -274,6 +280,7 @@ impl Engine {
             capped_logged: false,
             dirty: false,
             last_t: 0,
+            gap_s: GAP_S.max(3 * cfg.interval as i64),
         };
         e.load(sys::now());
         if e.rules.iter().any(|r| r.rule.uses_hosts()) && !cfg.hosts.is_empty() {
@@ -321,7 +328,8 @@ impl Engine {
         if let Some(k) = self.restored.iter().position(|a| a.rule == *name && a.subject == subject) {
             let a = self.restored.remove(k);
             let v = a.value.unwrap_or(f64::NAN);
-            inst.active = Some(Active { since: a.since, value: v, peak: a.peak.unwrap_or(v), msg: a.msg, notified: true });
+            // its firing is not notified again; its clear only if the firing was
+            inst.active = Some(Active { since: a.since, value: v, peak: a.peak.unwrap_or(v), msg: a.msg, notified: a.notified });
             inst.last_notified = Some(a.since);
         }
         self.rules[ri].targets.push(Target { subject, src, inst });
@@ -385,7 +393,7 @@ impl Engine {
         {
             self.host_up.clone_from(&v);
         }
-        if self.last_t != 0 && (t - self.last_t > GAP_S || t < self.last_t) {
+        if self.last_t != 0 && (t - self.last_t > self.gap_s || t < self.last_t) {
             for r in &mut self.rules {
                 for tg in &mut r.targets {
                     tg.inst.pending = None;
@@ -501,6 +509,7 @@ impl Engine {
             limit: Some(r.limit),
             op: r.op.name().to_string(),
             msg: a.msg.clone(),
+            notified: a.notified,
         }
     }
 
@@ -533,7 +542,16 @@ impl Engine {
 
     fn write_list(&self, out: &mut String) {
         for a in self.active().iter().chain(self.history.iter()) {
-            wire::write_line(out, a);
+            if a.rule.len() + a.subject.len() + a.msg.len() > 3 * MAX_TEXT {
+                let mut b = a.clone();
+                for s in [&mut b.rule, &mut b.subject, &mut b.msg] {
+                    let n = sys::str_prefix(s, MAX_TEXT).len();
+                    s.truncate(n);
+                }
+                wire::write_line(out, &b);
+            } else {
+                wire::write_line(out, a);
+            }
         }
     }
 

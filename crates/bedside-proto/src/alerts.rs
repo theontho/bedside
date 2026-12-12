@@ -18,6 +18,7 @@
 //! | `limit` | the rule's limit |
 //! | `op` | the rule's comparison: `>`, `>=`, `<`, `<=` |
 //! | `msg` | a one-line description |
+//! | `notified` | `1` when its firing was notified (absent: not) |
 //!
 //! Active alerts come first, then cleared ones, newest first.
 //!
@@ -79,6 +80,8 @@ pub struct Alert {
     pub op: String,
     /// a one-line description
     pub msg: String,
+    /// its firing was notified (desktop or command)
+    pub notified: bool,
 }
 
 /// A parsed `W` answer.
@@ -123,6 +126,9 @@ pub fn write_line(out: &mut String, a: &Alert) {
         out.push_str("\top=");
         clean(&a.op, out);
     }
+    if a.notified {
+        out.push_str("\tnotified=1");
+    }
     out.push_str("\tmsg=");
     clean(&a.msg, out);
     out.push('\n');
@@ -152,6 +158,7 @@ pub fn parse_line(line: &str) -> Option<Alert> {
             "limit" => a.limit = num(v),
             "op" => a.op = v.to_string(),
             "msg" => a.msg = v.to_string(),
+            "notified" => a.notified = v == "1",
             _ => {}
         }
     }
@@ -191,10 +198,14 @@ mod tests {
             limit: Some(10.0),
             op: "<".into(),
             msg: "line\nbreak".into(),
+            notified: true,
         };
         let mut s = String::new();
         write_line(&mut s, &a);
-        assert_eq!(s, "state=cleared\trule=disk full\tsubject=fs.root.free%\tsince=10\tuntil=20\tvalue=9.5\tpeak=4.25\tlimit=10\top=<\tmsg=line break\n");
+        assert_eq!(
+            s,
+            "state=cleared\trule=disk full\tsubject=fs.root.free%\tsince=10\tuntil=20\tvalue=9.5\tpeak=4.25\tlimit=10\top=<\tnotified=1\tmsg=line break\n"
+        );
         let b = parse_line(&s).unwrap();
         assert_eq!((b.rule.as_str(), b.msg.as_str(), b.until, b.peak), ("disk full", "line break", Some(20), Some(4.25)));
         // unknown keys and junk lines are skipped, the order is free
