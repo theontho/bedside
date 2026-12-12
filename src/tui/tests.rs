@@ -1,4 +1,5 @@
 use super::*;
+use crate::textfmt::human;
 
 #[cfg(target_os = "macos")]
 #[test]

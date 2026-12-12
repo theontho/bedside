@@ -358,7 +358,7 @@ mod imp {
     // ------------------------------------------------------------ server
 
     struct HelperState {
-        rusage: crate::jobs::RusageReader,
+        rusage: crate::rusage::RusageReader,
         pids: Vec<i32>,
         args_buf: Vec<u8>,
         wifi_last_ns: u64,
@@ -368,7 +368,7 @@ mod imp {
     impl HelperState {
         fn new() -> Self {
             HelperState {
-                rusage: crate::jobs::RusageReader::new(),
+                rusage: crate::rusage::RusageReader::new(),
                 pids: Vec::with_capacity(1024),
                 args_buf: Vec::new(),
                 wifi_last_ns: 0,
