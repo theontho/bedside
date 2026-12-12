@@ -129,6 +129,12 @@ pub struct Daemon<'a> {
     db: Db,
     col: Collector,
     sample: Sample,
+    /// milliseconds past `sample.t` of the sample (0 unless the interval
+    /// is under a second)
+    sample_ms: u16,
+    /// the last sample time appended to the store (one sample a second
+    /// goes there when the interval is under a second)
+    stored_t: i64,
     jobs: Option<JobsTracker>,
     agents: Option<AgentsTracker>,
     /// alert rules (None: none configured, or not built in)
@@ -180,6 +186,8 @@ pub struct Daemon<'a> {
     /// reusable scratch buffers (avoids per-tick / per-request allocations)
     dir_buf: Vec<u8>,
     live_buf: Vec<u8>,
+    /// the same `L` frame with milliseconds (`SUBSCRIBE_MS`)
+    live_ms_buf: Vec<u8>,
     text_buf: String,
     read_buf: Vec<u8>,
 }
@@ -211,6 +219,8 @@ impl<'a> Daemon<'a> {
             db,
             col,
             sample: Sample::new(),
+            sample_ms: 0,
+            stored_t: i64::MIN,
             jobs,
             agents,
             alerts,
@@ -243,6 +253,7 @@ impl<'a> Daemon<'a> {
             refused_local: false,
             dir_buf: Vec::new(),
             live_buf: Vec::new(),
+            live_ms_buf: Vec::new(),
             text_buf: String::new(),
             read_buf: vec![0u8; 16384],
         })
@@ -259,7 +270,7 @@ impl<'a> Daemon<'a> {
     fn build_info(&mut self) {
         self.info_gen = self.reg.generation;
         let c = self.cfg;
-        let mut s = format!("host={}\nversion={VERSION}\nproto={}\ninterval={}\nsource=daemon\nimpl=bedside\n", self.host, proto::VERSION, c.interval);
+        let mut s = format!("host={}\nversion={VERSION}\nproto={}\ninterval={}\nsource=daemon\nimpl=bedside\n", self.host, proto::VERSION, interval_text(c));
         self.col.info(&mut s);
         if let Some(p) = c.price_per_kwh {
             s += &format!("price_per_kwh={p}\ncurrency={}\n", c.currency);
@@ -326,6 +337,7 @@ impl<'a> Daemon<'a> {
         // what the command line set stays (--data, --interval)
         c.data_dir.clone_from(&self.cfg.data_dir);
         c.interval = self.cfg.interval;
+        c.subsec_ms = self.cfg.subsec_ms;
         let alerts = crate::features::alerts_reload(&mut self.alerts, &c);
         if self.alerts.is_none()
             && let Some(j) = &mut self.jobs
@@ -436,7 +448,7 @@ impl<'a> Daemon<'a> {
         self.col.sample(&mut self.reg, &mut self.sample);
         self.build_info();
         self.last_info_ns = sys::mono_ns();
-        let iv = self.cfg.interval as i128 * 1_000_000_000;
+        let iv = sample_period_ns(self.cfg);
         let mut next_ns = sys::now_ns().div_euclid(iv) * iv + iv;
         let mut pfds: Vec<crate::sys::PollFd> = Vec::new();
         while !stopping() {
@@ -456,6 +468,7 @@ impl<'a> Daemon<'a> {
             }
             if wait_ns <= 0 {
                 let t = next_ns.div_euclid(1_000_000_000) as i64;
+                self.sample_ms = (next_ns.rem_euclid(1_000_000_000) / 1_000_000) as u16;
                 if let Err(e) = self.tick(t) {
                     elog!("tick failed: {e}");
                 }
@@ -549,7 +562,12 @@ impl<'a> Daemon<'a> {
         if self.sample.vals.len() < self.reg.count() {
             self.sample.vals.resize(self.reg.count(), MISSING);
         }
-        self.db.append(&mut self.reg, t, &self.sample.vals)?;
+        // under a second the store keeps the first sample of each second:
+        // its raw tier has one slot a second (docs/FORMAT.md)
+        if self.cfg.subsec_ms == 0 || t != self.stored_t {
+            self.db.append(&mut self.reg, t, &self.sample.vals)?;
+            self.stored_t = t;
+        }
         self.sample_ns_total += sys::mono_ns() - t0;
         self.ticks += 1;
         if !self.pending_listen.is_empty() && sys::mono_ns() - self.last_listen_try_ns >= LISTEN_RETRY_NS {
@@ -570,8 +588,10 @@ impl<'a> Daemon<'a> {
         let generation = self.reg.generation;
         let mut dir = std::mem::take(&mut self.dir_buf);
         let mut live = std::mem::take(&mut self.live_buf);
+        let mut live_ms = std::mem::take(&mut self.live_ms_buf);
         dir.clear();
         live.clear();
+        live_ms.clear();
         for i in 0..self.clients.len() {
             if !self.clients[i].subscribed || self.clients[i].dead {
                 continue;
@@ -588,15 +608,17 @@ impl<'a> Daemon<'a> {
                 self.clients[i].out.extend_from_slice(&dir);
                 self.clients[i].dir_gen = generation;
             }
-            if live.is_empty() {
-                self.write_live(&mut live);
+            let buf = if self.clients[i].live_ms { &mut live_ms } else { &mut live };
+            if buf.is_empty() {
+                self.write_live(buf, self.clients[i].live_ms);
             }
             let c = &mut self.clients[i];
-            c.out.extend_from_slice(&live);
+            c.out.extend_from_slice(buf);
             c.flush();
         }
         self.dir_buf = dir;
         self.live_buf = live;
+        self.live_ms_buf = live_ms;
         self.clients.retain(|c| !c.dead);
         Ok(())
     }
@@ -612,14 +634,11 @@ impl<'a> Daemon<'a> {
         proto::end(b, at);
     }
 
-    fn write_live(&self, b: &mut Vec<u8>) {
-        let at = proto::begin(b, resp::LIVE);
-        b.i64le(self.sample.t);
-        b.u16le(self.sample.vals.len() as u16);
-        for &v in &self.sample.vals {
-            b.i32le(if v == MISSING { proto::NONE } else { proto::clamp32(v) });
-        }
-        proto::end(b, at);
+    /// The `L` frame of the last sample; with `ms` (a client that asked
+    /// with `SUBSCRIBE_MS`) its milliseconds after the values.
+    fn write_live(&self, b: &mut Vec<u8>, ms: bool) {
+        let vals = self.sample.vals.iter().map(|&v| if v == MISSING { proto::NONE } else { proto::clamp32(v) });
+        proto::encode_live(b, self.sample.t, ms.then_some(self.sample_ms), vals);
     }
 }
 
@@ -639,6 +658,17 @@ impl Drop for Daemon<'_> {
             let _ = std::fs::remove_file(&self.socket_path);
         }
     }
+}
+
+/// Nanoseconds between two samples: `interval` seconds, or `subsec_ms`.
+fn sample_period_ns(cfg: &Config) -> i128 {
+    if cfg.subsec_ms > 0 { cfg.subsec_ms as i128 * 1_000_000 } else { cfg.interval.max(1) as i128 * 1_000_000_000 }
+}
+
+/// The info's `interval`: whole seconds as before ("1"), a fraction as
+/// seconds ("0.25").
+fn interval_text(cfg: &Config) -> String {
+    if cfg.subsec_ms > 0 { format!("{}", cfg.subsec_ms as f64 / 1000.0) } else { cfg.interval.to_string() }
 }
 
 pub fn main(cfg: &Config) -> io::Result<()> {
@@ -1013,6 +1043,91 @@ mod tests {
         d.tick(now + 2).unwrap();
         assert_eq!(d.info_gen, d.reg.generation);
         assert!(String::from_utf8_lossy(&d.info).contains("\nproto=3\n"));
+    }
+
+    /// Every frame client `i` has been sent so far.
+    fn drain(d: &mut Daemon, i: usize, c: &mut LocalStream) -> Vec<(u8, Vec<u8>)> {
+        d.clients[i].flush();
+        c.set_read_timeout(Some(std::time::Duration::from_millis(20))).unwrap();
+        let mut got = Vec::new();
+        let mut buf = vec![0u8; 1 << 16];
+        while let Ok(n) = c.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        let mut out = Vec::new();
+        let mut p = &got[..];
+        while p.len() >= 5 {
+            let len = u32::from_le_bytes(p[..4].try_into().unwrap()) as usize;
+            out.push((p[4], p[5..4 + len].to_vec()));
+            p = &p[4 + len..];
+        }
+        out
+    }
+
+    /// A quarter-second interval: the info says `interval=0.25`; a client
+    /// that subscribed with SUBSCRIBE_MS gets each `L` with its
+    /// milliseconds, one that did not (bedside-client 0.3.0, bedside's own
+    /// TUI) exactly the frames it got before: whole seconds, the same
+    /// bytes. The store keeps the first sample of each second.
+    #[test]
+    fn subsecond_samples_carry_milliseconds_for_clients_that_ask() {
+        let (_root, mut cfg) = test_cfg("dsubsec");
+        (cfg.interval, cfg.subsec_ms) = crate::config::parse_interval("0.25").unwrap();
+        assert_eq!(sample_period_ns(&cfg), 250_000_000);
+        let mut d = test_daemon(&cfg);
+        d.build_info();
+        assert!(String::from_utf8_lossy(&d.info).contains(
+            "
+interval=0.25
+"
+        ));
+        let mut old = attach(&mut d);
+        let mut new = attach(&mut d);
+        old.write_all(&[1, 0, 0, 0, req::SUBSCRIBE]).unwrap();
+        d.read_client(0);
+        let mut s = Vec::new();
+        proto::encode_subscribe(&mut s, proto::SUBSCRIBE_MS);
+        new.write_all(&s).unwrap();
+        d.read_client(1);
+        assert!(d.clients[1].live_ms && !d.clients[0].live_ms);
+        let t = sys::now();
+        let mut appended = Vec::new();
+        for (dt, ms) in [(0, 0), (0, 250), (0, 500), (0, 750), (1, 0), (1, 250)] {
+            d.sample_ms = ms;
+            d.tick(t + dt).unwrap();
+            appended.push(d.stored_t);
+        }
+        assert_eq!(appended, [t, t, t, t, t + 1, t + 1], "one sample a second to the store");
+        let lives = |f: Vec<(u8, Vec<u8>)>| f.into_iter().filter(|(ty, _)| *ty == resp::LIVE).map(|(_, p)| p).collect::<Vec<_>>();
+        let (o, n) = (lives(drain(&mut d, 0, &mut old)), lives(drain(&mut d, 1, &mut new)));
+        assert_eq!((o.len(), n.len()), (6, 6));
+        let mut v = Vec::new();
+        let times: Vec<_> = n.iter().map(|p| proto::decode_live_time(p, &mut v).unwrap()).collect();
+        let ms: Vec<i64> = times.iter().map(|t| t.unix_ms() - t.secs * 1000).collect();
+        assert_eq!(ms, [0, 250, 500, 750, 0, 250]);
+        assert!(times.windows(2).all(|w| w[0].unix_ms() < w[1].unix_ms()), "distinct, increasing");
+        for (o, n) in o.iter().zip(&n) {
+            // the old client's frame: the new one's without the last two bytes
+            assert_eq!(&o[..], &n[..n.len() - 2]);
+            assert_eq!(proto::decode_live_time(o, &mut v).unwrap().millis, None);
+        }
+    }
+
+    /// With whole-second intervals nothing changes: `interval=1` and
+    /// milliseconds of 0 for clients that ask.
+    #[test]
+    fn whole_second_intervals_keep_their_info() {
+        let (_root, cfg) = test_cfg("dwhole");
+        assert_eq!((interval_text(&cfg), sample_period_ns(&cfg)), ("1".to_string(), 1_000_000_000));
+        let c2 = Config { interval: 2, ..cfg.clone() };
+        assert_eq!((interval_text(&c2), sample_period_ns(&c2)), ("2".to_string(), 2_000_000_000));
+        for (ms, txt) in [(100, "0.1"), (125, "0.125"), (200, "0.2"), (500, "0.5")] {
+            let c = Config { subsec_ms: ms, ..cfg.clone() };
+            assert_eq!(interval_text(&c), txt);
+        }
     }
 
     pub(super) fn pair_stream() -> (LocalStream, proto::Stream) {

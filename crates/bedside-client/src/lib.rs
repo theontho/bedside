@@ -63,7 +63,10 @@
 //! description the same way: [`Info::cores`], [`Info::boot`],
 //! [`Info::os`], [`Info::filesystems`], [`Info::interval_duration`].
 //!
-//! Times are Unix seconds in the protocol; [`Sample::system_time`],
+//! Times are Unix seconds in the protocol; a live sample's also has its
+//! milliseconds ([`Sample::time_ms`]) from a daemon after bedside 0.3.0,
+//! which matters when it samples more than once a second.
+//! [`Sample::system_time`],
 //! [`RFrame::bucket_time`], [`RFrame::buckets`] and
 //! [`Client::history_range`] take and give [`std::time::SystemTime`].
 //! A history answer's buckets start at the range's start: widen the range
@@ -196,7 +199,7 @@ pub use bedside_proto::info::{Filesystem, Gpu, GpuVendor, Info};
 pub use bedside_proto::listening::{EnvStatus, Listener, Listening, Proto};
 pub use bedside_proto::procs::{Process, Processes, SortKey};
 pub use bedside_proto::series;
-pub use bedside_proto::{BucketStats, Directory, RFrame, RSeries};
+pub use bedside_proto::{BucketStats, Directory, LiveTime, RFrame, RSeries};
 pub use conn::{CancelHandle, Conn, Fill};
 pub use error::{AuthError, ConnError, Failure, ServerError};
 pub use requests::{AgentsRequest, ListeningRequest};
@@ -561,6 +564,14 @@ impl Client {
     /// answers still to come of requests that timed out are skipped; the
     /// subscription skips any that come later.
     ///
+    /// It asks for sample times to the millisecond
+    /// ([`proto::SUBSCRIBE_MS`]): a daemon that samples more than once a
+    /// second (an `interval` under 1) then tells its samples apart
+    /// ([`Sample::time_ms`], [`Sample::system_time`]). A daemon of bedside
+    /// 0.3.0 or older ignores the request and sends whole seconds
+    /// ([`Sample::subsec_millis`] is None); [`Sample::time`] is whole
+    /// seconds either way.
+    ///
     /// The subscription's timeout starts as the client's; after
     /// [`Client::info`] it is at least two sampling intervals and a second
     /// ([`Subscription::sample_wait`]), so that [`Subscription::next`]
@@ -568,8 +579,8 @@ impl Client {
     /// timeout. (With the usual interval of a second, that changes
     /// nothing.)
     pub fn subscribe(mut self) -> Result<Subscription, ConnError> {
-        let mut b = Vec::with_capacity(5);
-        proto::simple(&mut b, req::SUBSCRIBE);
+        let mut b = Vec::with_capacity(6);
+        proto::encode_subscribe(&mut b, proto::SUBSCRIBE_MS);
         self.conn.send_req(&b)?;
         // late answers of requests that timed out are skipped on the way
         let (_, p) = self.pend.await_answer(&mut self.conn, &[], self.timeout, true)?;
@@ -577,8 +588,16 @@ impl Client {
             (Some(t), Some(i)) => Some(t.max(two_intervals(i))),
             (t, _) => t,
         };
-        let mut s =
-            Subscription { conn: self.conn, timeout, series: Arc::default(), values: Vec::new(), time: 0, buf: p, pend: self.pend, interval: self.interval };
+        let mut s = Subscription {
+            conn: self.conn,
+            timeout,
+            series: Arc::default(),
+            values: Vec::new(),
+            time: LiveTime { secs: 0, millis: None },
+            buf: p,
+            pend: self.pend,
+            interval: self.interval,
+        };
         s.set_directory()?;
         Ok(s)
     }
@@ -630,7 +649,7 @@ pub struct Subscription {
     timeout: Option<Duration>,
     series: Arc<Series>,
     values: Vec<i32>,
-    time: i64,
+    time: LiveTime,
     /// the frame being read
     buf: Vec<u8>,
     /// samples held while a request waited, late answers to skip
@@ -658,7 +677,7 @@ impl Subscription {
             match ty {
                 resp::DIRECTORY => self.set_directory()?,
                 resp::LIVE => {
-                    self.time = proto::decode_live(&self.buf, &mut self.values).map_err(|_| ConnError::corrupt("live sample"))?;
+                    self.time = proto::decode_live_time(&self.buf, &mut self.values).map_err(|_| ConnError::corrupt("live sample"))?;
                     got = true;
                     if !all {
                         break;
@@ -946,13 +965,34 @@ impl Subscription {
 /// One live sample: a value per series of the directory. It borrows the
 /// [`Subscription`]; [`Sample::to_owned`] keeps it.
 pub struct Sample<'a> {
-    time: i64,
+    time: LiveTime,
     sub: &'a Subscription,
 }
 
 impl Sample<'_> {
-    /// When it was taken, Unix seconds.
+    /// When it was taken, Unix seconds (rounded down when the daemon
+    /// sent milliseconds too).
     pub fn time(&self) -> i64 {
+        self.time.secs
+    }
+
+    /// When it was taken, Unix milliseconds: to the millisecond from a
+    /// daemon that sends them (bedside after 0.3.0; [`Sample::subsec_millis`]),
+    /// else [`Sample::time`] × 1000.
+    pub fn time_ms(&self) -> i64 {
+        self.time.unix_ms()
+    }
+
+    /// Milliseconds past [`Sample::time`] (0 to 999), or None from a daemon
+    /// that sends whole seconds only (bedside 0.3.0 and older). Samples of a
+    /// daemon whose `interval` is under a second share a second, and
+    /// differ here.
+    pub fn subsec_millis(&self) -> Option<u16> {
+        self.time.millis
+    }
+
+    /// The sample's time as the daemon sent it.
+    pub fn live_time(&self) -> LiveTime {
         self.time
     }
 
@@ -982,14 +1022,29 @@ impl Sample<'_> {
 /// A live sample of its own ([`Sample::to_owned`]): `Send + 'static`.
 #[derive(Debug, Clone)]
 pub struct OwnedSample {
-    time: i64,
+    time: LiveTime,
     series: Arc<Series>,
     values: Vec<i32>,
 }
 
 impl OwnedSample {
-    /// When it was taken, Unix seconds.
+    /// When it was taken, Unix seconds, as [`Sample::time`].
     pub fn time(&self) -> i64 {
+        self.time.secs
+    }
+
+    /// When it was taken, Unix milliseconds, as [`Sample::time_ms`].
+    pub fn time_ms(&self) -> i64 {
+        self.time.unix_ms()
+    }
+
+    /// Milliseconds past [`OwnedSample::time`], as [`Sample::subsec_millis`].
+    pub fn subsec_millis(&self) -> Option<u16> {
+        self.time.millis
+    }
+
+    /// The sample's time as the daemon sent it.
+    pub fn live_time(&self) -> LiveTime {
         self.time
     }
 
@@ -1103,6 +1158,42 @@ mod tests {
         directory(&mut out, &[("cpu", 10)]);
         d.write_all(&out).unwrap();
         (c.subscribe().unwrap(), d)
+    }
+
+    /// The subscription asks for milliseconds; a daemon that sends them
+    /// gives samples of one second distinct times, one that does not
+    /// (0.3.0) whole seconds as before.
+    #[test]
+    fn sample_times_to_the_millisecond() {
+        let (mut s, mut d) = subscribed();
+        let mut sent = [0u8; 6];
+        std::io::Read::read_exact(&mut d, &mut sent).unwrap();
+        assert_eq!(sent, [2, 0, 0, 0, req::SUBSCRIBE, proto::SUBSCRIBE_MS]);
+        let mut out = Vec::new();
+        for ms in [0, 250, 500, 750] {
+            proto::encode_live(&mut out, 1_800_000_000, Some(ms), [ms as i32].into_iter());
+        }
+        // a daemon of 0.3.0: no milliseconds
+        live(&mut out, 1_800_000_001, &[1]);
+        d.write_all(&out).unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let x = s.next().unwrap();
+            assert_eq!(x.time(), 1_800_000_000);
+            seen.push((x.time_ms(), x.subsec_millis(), x.system_time()));
+        }
+        let o = s.next().unwrap().to_owned();
+        assert_eq!((o.time(), o.time_ms(), o.subsec_millis()), (1_800_000_001, 1_800_000_001_000, None));
+        assert_eq!(o.system_time(), std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_001));
+        assert_eq!(seen[1], (1_800_000_000_250, Some(250), std::time::UNIX_EPOCH + Duration::from_millis(1_800_000_000_250)));
+        let ms: Vec<i64> = seen.iter().map(|x| x.0).collect();
+        assert_eq!(ms, [1_800_000_000_000, 1_800_000_000_250, 1_800_000_000_500, 1_800_000_000_750]);
+        // to_owned keeps them
+        out.clear();
+        proto::encode_live(&mut out, 1_800_000_002, Some(125), [9].into_iter());
+        d.write_all(&out).unwrap();
+        let o = s.next().unwrap().to_owned();
+        assert_eq!((o.time(), o.time_ms(), o.subsec_millis(), o.live_time().millis), (1_800_000_002, 1_800_000_002_125, Some(125), Some(125)));
     }
 
     #[test]
@@ -1570,10 +1661,11 @@ mod tests {
         let (mut s, d) = subscribed();
         let mut d2 = d.try_clone().unwrap();
         let t = std::thread::spawn(move || {
-            // the subscribe, then the info request (5 bytes each)
-            let mut sent = [0u8; 10];
+            // the subscribe with its flags byte (6 bytes), then the info
+            // request (5)
+            let mut sent = [0u8; 11];
             std::io::Read::read_exact(&mut d2, &mut sent).unwrap();
-            assert_eq!((sent[4], sent[9]), (req::SUBSCRIBE, req::INFO));
+            assert_eq!((sent[4], sent[5], sent[10]), (req::SUBSCRIBE, proto::SUBSCRIBE_MS, req::INFO));
             let mut out = Vec::new();
             text_answer(&mut out, resp::INFO, &[b'x'; 4000]);
             let t0 = std::time::Instant::now();

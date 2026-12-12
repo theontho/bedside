@@ -80,7 +80,14 @@ pub fn frames(data: &[u8]) {
         match ty {
             resp::DIRECTORY => dir = proto::decode_directory(p).ok(),
             resp::LIVE => {
-                if proto::decode_live(p, &mut vals).is_ok()
+                let t = proto::decode_live_time(p, &mut vals);
+                // the seconds alone read the same, milliseconds or not
+                assert_eq!(proto::decode_live(p, &mut Vec::new()).ok(), t.ok().map(|t| t.secs));
+                if let Ok(t) = t {
+                    assert!(t.millis.is_none_or(|ms| ms < 1000));
+                    let _ = (t.unix_ms(), t.system_time());
+                }
+                if t.is_ok()
                     && let Some(d) = &dir
                 {
                     let _ = d.series.iter().zip(&vals).map(|((_, scale), v)| *v as f64 / (*scale).max(1) as f64).sum::<f64>();
@@ -135,7 +142,11 @@ pub fn frames(data: &[u8]) {
                 for _ in 0..64 {
                     match s.next() {
                         Ok(x) => {
-                            let _ = (x.time(), x.get("cpu"), x.iter().count());
+                            // (saturating at the ends of i64)
+                            if x.time().unsigned_abs() < 1 << 50 {
+                                assert_eq!(x.time_ms().div_euclid(1000), x.time());
+                            }
+                            let _ = (x.system_time(), x.subsec_millis(), x.get("cpu"), x.iter().count());
                         }
                         Err(_) => break,
                     }
@@ -680,6 +691,11 @@ mod seeds {
             }
             frame(resp::LIVE, &p)
         };
+        let live_ms = |t: i64, ms: u16, v: &[i32]| {
+            let mut b = Vec::new();
+            proto::encode_live(&mut b, t, Some(ms), v.iter().copied());
+            b
+        };
         let (mut r, mut c) = (Vec::new(), Vec::new());
         proto::encode_result(&mut r, &result(60));
         proto::encode_result_compact(&mut c, &result(60), None);
@@ -704,6 +720,9 @@ mod seeds {
             cat(3, &[&challenge, &ok]),
             cat(3, &[&frame(proto::auth::resp::CHALLENGE, &[0])]),
             cat(3, &[&challenge, &frame(resp::ERR, b"AuthFailed")]),
+            // a daemon that samples every 250 ms, to a client that asked
+            // for milliseconds (SUBSCRIBE_MS)
+            cat(2, &[&dir, &live_ms(BASE, 0, &[1500, 42, 7]), &live_ms(BASE, 250, &[1600, 43]), &live_ms(BASE, 999, &[1, 2, 3]), &live(BASE + 1, &[1])]),
         ]
     }
 
@@ -764,6 +783,8 @@ mod seeds {
             req(1, &[(b'a', vec![]), (b'h', resp.clone())]),
             req(1, &[(b'i', vec![]), (b'a', vec![])]),
             req(1, &[(b'a', vec![]), (b'a', vec![]), (b'h', resp)]),
+            // subscribe with milliseconds (SUBSCRIBE_MS), then other flags
+            req(0, &[(b's', vec![proto::SUBSCRIBE_MS]), (b'i', vec![]), (b's', vec![0xfe, 9])]),
         ]
     }
 

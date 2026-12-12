@@ -89,7 +89,8 @@ pub fn sane_time(t: i64) -> bool {
 pub mod req {
     /// no payload: the daemon's info (answer `I`)
     pub const INFO: u8 = b'i';
-    /// no payload: live samples (answer `D`, then `L` every sample)
+    /// no payload, or u8 flags ([`crate::SUBSCRIBE_MS`]): live samples
+    /// (answer `D`, then `L` every sample; see [`crate::encode_subscribe`])
     pub const SUBSCRIBE: u8 = b's';
     /// history: the answer is `C`, or `R` when that is no larger
     pub const QUERY: u8 = b'c';
@@ -120,6 +121,13 @@ pub mod req {
     pub const LISTENING: u8 = b't';
 }
 
+/// `s` flag: the client wants sample times to the millisecond. A daemon
+/// that knows it ends each `L` frame it sends this client with a `u16` of
+/// milliseconds past the whole second ([`decode_live_time`]); others
+/// ignore the flag and send whole seconds, as they do to every client
+/// that does not ask. bedside after 0.3.0.
+pub const SUBSCRIBE_MS: u8 = 1;
+
 /// `g` flags: leave out session ids, paths, branches and titles.
 pub const AGENTS_NO_DETAILS: u8 = 1;
 /// `g` flag: add `periods` (per-kind totals for today, yesterday, the last
@@ -141,7 +149,9 @@ pub mod resp {
     pub const INFO: u8 = b'I';
     /// u32 generation, u16 n, n × (str16 name, u32 scale): the live series
     pub const DIRECTORY: u8 = b'D';
-    /// i64 t, u16 n, n × i32 value: one live sample (see [`crate::decode_live`])
+    /// i64 t, u16 n, n × i32 value, and for a client that asked
+    /// ([`crate::SUBSCRIBE_MS`]) u16 milliseconds: one live sample (see
+    /// [`crate::decode_live_time`])
     pub const LIVE: u8 = b'L';
     /// a history answer, one 16-byte bucket after another
     pub const RESULT: u8 = b'R';
@@ -675,13 +685,77 @@ pub fn decode_directory(payload: &[u8]) -> Result<Directory, Corrupt> {
     Ok(Directory { generation, series })
 }
 
+/// A subscribe frame (`s`) with [`SUBSCRIBE_MS`] or no flags (0 sends the
+/// `s` of every version, with no payload).
+///
+/// ```
+/// let mut b = Vec::new();
+/// bedside_proto::encode_subscribe(&mut b, bedside_proto::SUBSCRIBE_MS);
+/// assert_eq!(b, [2, 0, 0, 0, b's', 1]);
+/// ```
+pub fn encode_subscribe(b: &mut Vec<u8>, flags: u8) {
+    let at = begin(b, req::SUBSCRIBE);
+    if flags != 0 {
+        b.push(flags);
+    }
+    end(b, at);
+}
+
+/// When a live sample was taken ([`decode_live_time`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LiveTime {
+    /// Unix seconds (rounded down), as every `L` frame carries them
+    pub secs: i64,
+    /// milliseconds past `secs` (0 to 999); None from a daemon that sent
+    /// whole seconds only (older, or the client did not ask with
+    /// [`SUBSCRIBE_MS`])
+    pub millis: Option<u16>,
+}
+
+impl LiveTime {
+    /// Unix milliseconds: `secs` × 1000 plus `millis` (0 when not sent),
+    /// saturating.
+    pub fn unix_ms(&self) -> i64 {
+        self.secs.saturating_mul(1000).saturating_add(self.millis.unwrap_or(0) as i64)
+    }
+
+    /// As a [`SystemTime`], to the millisecond when the daemon sent them
+    /// ([`system_time`] of `secs` at the far end of what it holds).
+    pub fn system_time(&self) -> SystemTime {
+        let t = system_time(self.secs);
+        t.checked_add(Duration::from_millis(self.millis.unwrap_or(0) as u64)).unwrap_or(t)
+    }
+}
+
 /// Decode an `L` payload (after the type byte) into `values` (cleared
 /// first; [`NONE`] where missing); returns the sample time, Unix seconds.
 /// An `L` frame may hold fewer values than the directory has series: the
-/// ones after it are missing.
+/// ones after it are missing. Bytes after the values (the milliseconds of
+/// [`SUBSCRIBE_MS`]) are not read: [`decode_live_time`] reads them.
 pub fn decode_live(payload: &[u8], values: &mut Vec<i32>) -> Result<i64, Corrupt> {
+    decode_live_time(payload, values).map(|t| t.secs)
+}
+
+/// [`decode_live`], with the milliseconds that a daemon sends a client
+/// that subscribed with [`SUBSCRIBE_MS`]: a `u16` (0 to 999) after the
+/// values. Corrupt when it is over 999; bytes after it are reserved (and
+/// one byte alone is not read).
+///
+/// ```
+/// use bedside_proto::{LiveTime, codec::Put};
+/// let mut p = Vec::new();
+/// p.i64le(1_800_000_000);
+/// p.u16le(1);
+/// p.i32le(42);
+/// let mut v = Vec::new();
+/// assert_eq!(bedside_proto::decode_live_time(&p, &mut v).unwrap(), LiveTime { secs: 1_800_000_000, millis: None });
+/// p.u16le(250);
+/// let t = bedside_proto::decode_live_time(&p, &mut v).unwrap();
+/// assert_eq!((t.millis, t.unix_ms(), v), (Some(250), 1_800_000_000_250, vec![42]));
+/// ```
+pub fn decode_live_time(payload: &[u8], values: &mut Vec<i32>) -> Result<LiveTime, Corrupt> {
     let mut r = Reader::new(payload);
-    let t = r.i64le()?;
+    let secs = r.i64le()?;
     let n = r.u16le()? as usize;
     if n * 4 > r.rest() {
         return Err(Corrupt);
@@ -690,7 +764,32 @@ pub fn decode_live(payload: &[u8], values: &mut Vec<i32>) -> Result<i64, Corrupt
     for _ in 0..n {
         values.push(r.i32le()?);
     }
-    Ok(t)
+    let millis = if r.rest() >= 2 {
+        let ms = r.u16le()?;
+        if ms > 999 {
+            return Err(Corrupt);
+        }
+        Some(ms)
+    } else {
+        None
+    };
+    Ok(LiveTime { secs, millis })
+}
+
+/// An `L` frame: time `secs`, `values` (stored integers, [`NONE`] where
+/// missing), and with `millis` (for a client that asked with
+/// [`SUBSCRIBE_MS`]) the `u16` of milliseconds after them.
+pub fn encode_live(b: &mut Vec<u8>, secs: i64, millis: Option<u16>, values: impl ExactSizeIterator<Item = i32>) {
+    let at = begin(b, resp::LIVE);
+    b.i64le(secs);
+    b.u16le(values.len().min(u16::MAX as usize) as u16);
+    for v in values.take(u16::MAX as usize) {
+        b.i32le(v);
+    }
+    if let Some(ms) = millis {
+        b.u16le(ms.min(999));
+    }
+    end(b, at);
 }
 
 // ---------------------------------------------------------------- addresses and limits
@@ -780,6 +879,45 @@ mod tests {
         let mut v = vec![9];
         assert_eq!(decode_live(&l, &mut v).unwrap(), 1_800_000_000);
         assert_eq!(v, [123, NONE]);
+        // the milliseconds of SUBSCRIBE_MS after the values; one stray
+        // byte is not read, a value over 999 is corrupt
+        assert_eq!(decode_live_time(&l, &mut v).unwrap(), LiveTime { secs: 1_800_000_000, millis: None });
+        let mut m = l.clone();
+        m.push(7);
+        assert_eq!(decode_live_time(&m, &mut v).unwrap().millis, None);
+        let mut m = l.clone();
+        m.u16le(999);
+        let t = decode_live_time(&m, &mut v).unwrap();
+        assert_eq!((t.millis, t.unix_ms(), decode_live(&m, &mut v).unwrap()), (Some(999), 1_800_000_000_999, 1_800_000_000));
+        assert_eq!(t.system_time(), UNIX_EPOCH + Duration::from_millis(1_800_000_000_999));
+        m.push(0xff);
+        assert_eq!(decode_live_time(&m, &mut v).unwrap().millis, Some(999));
+        let mut m = l.clone();
+        m.u16le(1000);
+        assert!(decode_live_time(&m, &mut v).is_err());
+        // before 1970: the milliseconds count forward from the second
+        let neg = LiveTime { secs: -2, millis: Some(500) };
+        assert_eq!((neg.unix_ms(), neg.system_time()), (-1500, UNIX_EPOCH - Duration::from_millis(1500)));
+        // encode_live writes the same bytes, with or without milliseconds
+        let mut e = Vec::new();
+        encode_live(&mut e, 1_800_000_000, None, [123, NONE].into_iter());
+        assert_eq!((e[4], &e[5..]), (resp::LIVE, &l[..]));
+        e.clear();
+        encode_live(&mut e, 1_800_000_000, Some(250), [123, NONE].into_iter());
+        assert_eq!(u32::from_le_bytes(e[..4].try_into().unwrap()) as usize + 4, e.len());
+        assert_eq!(&e[5..e.len() - 2], &l[..]);
+        assert_eq!(decode_live_time(&e[5..], &mut v).unwrap(), LiveTime { secs: 1_800_000_000, millis: Some(250) });
+        // docs/PROTOCOL.md's example frames
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        e.clear();
+        encode_live(&mut e, 1_800_000_000, Some(250), [123, 2048].into_iter());
+        assert_eq!(hex(&e), "150000004c00d2496b0000000002007b00000000080000fa00");
+        e.clear();
+        encode_live(&mut e, 1_800_000_000, None, [123, 2048].into_iter());
+        assert_eq!(hex(&e), "130000004c00d2496b0000000002007b00000000080000");
+        let mut s = Vec::new();
+        encode_subscribe(&mut s, 0);
+        assert_eq!(s, [1, 0, 0, 0, b's']);
         l[8] = 200;
         assert!(decode_live(&l, &mut v).is_err());
     }

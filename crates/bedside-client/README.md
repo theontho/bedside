@@ -40,6 +40,13 @@ available, swap), `load()`, `gpus(&info)` / `gpu(&gpu)` (`GpuReading`:
 usage, memory used and total, power, temperature), `fs(label)` (used,
 size, available), and `system_time()`.
 
+Sample times: `time()` is Unix seconds, as in 0.3.0. `subscribe()` asks
+the daemon for milliseconds too (bedside after 0.3.0), so the samples of a
+daemon that samples more than once a second (`interval = 0.25`) have
+distinct times: `time_ms()` (Unix milliseconds), `subsec_millis()`
+(`None` from a daemon of 0.3.0 or older, which sends whole seconds), and
+`system_time()` to the millisecond. Older daemons ignore the request.
+
 History takes and gives times as `SystemTime` too:
 `Client::history_range(start..end, step, names)`, and on the answer
 `RFrame::buckets(name)` (each bucket's start time with its n, min, avg and

@@ -402,6 +402,9 @@ impl<'c> State<'c> {
 
     pub(super) fn on_live(&mut self, p: &[u8]) {
         if let Ok(t) = self.dir.on_live(p) {
+            // a daemon that samples more than once a second: the graphs
+            // take one sample a second (the first), the numbers every one
+            let again = t == self.last_t && self.info.num("interval").is_some_and(|i| i < 1.0);
             self.last_t = t;
             self.have_data = true;
             self.live_n += 1;
@@ -410,7 +413,9 @@ impl<'c> State<'c> {
                 self.await_live = false;
                 self.status.clear();
             }
-            self.push_hist();
+            if !again {
+                self.push_hist();
+            }
         }
     }
 

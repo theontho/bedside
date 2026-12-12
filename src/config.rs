@@ -208,7 +208,13 @@ pub struct Config {
     pub config_path: PathBuf,
     pub data_dir: PathBuf,
     pub socket: String,
+    /// Seconds between samples (1 when `subsec_ms` is set): the raw tier's
+    /// slot.
     pub interval: u32,
+    /// 0, or the daemon's sampling period in milliseconds when `interval`
+    /// is under a second (100, 125, 200, 250 or 500; [`parse_interval`]).
+    /// The store still keeps one sample a second.
+    pub subsec_ms: u32,
     pub fsync_seconds: u32,
     pub price_per_kwh: Option<f64>,
     pub currency: String,
@@ -286,6 +292,7 @@ impl Default for Config {
             data_dir: PathBuf::new(),
             socket: String::new(),
             interval: if sys::IS_MACOS { 2 } else { 1 },
+            subsec_ms: 0,
             fsync_seconds: 5,
             price_per_kwh: None,
             currency: "$".into(),
@@ -535,6 +542,29 @@ fn num(key: &str, v: &str, lo: f64, hi: f64) -> Result<f64, String> {
 }
 
 /// A whole number in lo..=hi; errors name the key.
+/// The fractions of a second `interval` may be, in milliseconds: those that
+/// divide a second, so that every second starts with a sample.
+pub const SUBSEC_MS: [u32; 5] = [100, 125, 200, 250, 500];
+
+/// `interval` (config file or `--interval`): a whole number of seconds from
+/// 1 to 3600, or a fraction of a second that divides it (0.1, 0.125, 0.2,
+/// 0.25, 0.5). Returns (seconds, sub-second milliseconds): (1, ms) for a
+/// fraction, (s, 0) otherwise.
+pub fn parse_interval(v: &str) -> Option<(u32, u32)> {
+    let x: f64 = v.trim().parse().ok()?;
+    if !x.is_finite() {
+        return None;
+    }
+    if x.fract() == 0.0 && (1.0..=3600.0).contains(&x) {
+        return Some((x as u32, 0));
+    }
+    let ms = x * 1000.0;
+    SUBSEC_MS.iter().find(|&&m| (m as f64 - ms).abs() < 1e-6).map(|&m| (1, m))
+}
+
+/// What `interval` takes, for messages.
+pub const INTERVAL_TAKES: &str = "a whole number from 1 to 3600, or 0.1, 0.125, 0.2, 0.25 or 0.5";
+
 fn whole(key: &str, v: &str, lo: u32, hi: u32) -> Result<u32, String> {
     let x = num(key, v, lo as f64, hi as f64).map_err(|_| format!("{key} = {v}: want a whole number from {lo} to {hi}"))?;
     if x.fract() != 0.0 {
@@ -571,7 +601,9 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
     match section {
         "" | "power" => match key {
             "data_dir" | "dir" => cfg.data_dir = PathBuf::from(expand(val)),
-            "interval" => cfg.interval = whole(key, val, 1, 3600)?,
+            "interval" => {
+                (cfg.interval, cfg.subsec_ms) = parse_interval(val).ok_or_else(|| format!("{key} = {val}: want {INTERVAL_TAKES}"))?;
+            }
             "fsync_seconds" => cfg.fsync_seconds = whole(key, val, 1, 86400)?,
             "price_per_kwh" => cfg.price_per_kwh = Some(num(key, val, 0.0, 1e9)?),
             "currency" => cfg.currency = val.to_string(),
@@ -1023,7 +1055,21 @@ url = "http://192.0.2.10"
         }
         // counts are whole numbers
         let mut cfg = Config::default();
-        assert_eq!(apply(&mut cfg, "interval = 2.5").unwrap_err(), "line 1: interval = 2.5: want a whole number from 1 to 3600");
+        assert_eq!(
+            apply(&mut cfg, "interval = 2.5").unwrap_err(),
+            "line 1: interval = 2.5: want a whole number from 1 to 3600, or 0.1, 0.125, 0.2, 0.25 or 0.5"
+        );
+        // fractions of a second that divide it
+        for (v, ms) in [("0.25", 250), ("0.1", 100), (".125", 125), ("0.2", 200), ("0.5", 500), ("0.500", 500)] {
+            let mut c = Config::default();
+            apply(&mut c, &format!("interval = {v}")).unwrap();
+            assert_eq!((c.interval, c.subsec_ms), (1, ms), "{v}");
+            apply(&mut c, "interval = 3").unwrap();
+            assert_eq!((c.interval, c.subsec_ms), (3, 0));
+        }
+        for v in ["0.3", "0.05", "0", "0.75", "1.5", "nan"] {
+            assert!(parse_interval(v).is_none(), "{v}");
+        }
         assert_eq!(apply(&mut cfg, "[agents]\nscan_seconds = nan").unwrap_err(), "line 2: scan_seconds = nan: want a whole number from 1 to 3600");
         assert_eq!(apply(&mut cfg, "psu_efficiency = 90").unwrap_err(), "line 1: psu_efficiency = 90: out of range (0.1 to 1)");
         apply(

@@ -327,7 +327,7 @@ authentication) are those above.
 | `h`  | auth response | str16 name, 32-byte HMAC | `K`, or `E` and close |
 | `x`  | key exchange | str16 name, 48-byte Noise message (see Encryption) | `X`, or `E` and close |
 | `i`  | info        | none | `I` |
-| `s`  | subscribe   | none | `D`, then `L` every sample (and a new `D` before the first `L` whose directory changed) |
+| `s`  | subscribe   | none, or u8 flags (1 = `ms`: sample times to the millisecond; see [Live sample times](#live-sample-times)) | `D`, then `L` every sample (and a new `D` before the first `L` whose directory changed) |
 | `c`  | query       | i64 start, i64 end, u32 step, u16 n, n × str16 name | `C`, or `R` when that is not larger |
 | `j`  | jobs        | i64 since (0 = live jobs only), optional u8 flags (1 = `groups`: the finished jobs since `since` summed by label instead of listed; daemons with `job_groups=1` in their info) | `J`; with `groups`: `live`, `from`, `groups` (label, jobs, wall_s, used_core_h, res_core_h, cores_p95_max, mem_peak, vram_peak, gpu_h, e_gpu_wh, wh, last; the most energy first, at most 200), `groups_more`, and `oldest` when the files keep less than asked |
 | `k`  | job series  | str16 key (lease id such as `L123`, or the job's unit name) | `C` or `R` (tier `job`), as for `c` |
@@ -614,7 +614,7 @@ is included. Unknown names yield a series with scale 0 and no data.
 |------|------|---------|
 | `I`  | info | text, `key=value` lines (see below) |
 | `D`  | directory | u32 generation, u16 n, n × (str16 name, u32 scale) |
-| `L`  | live sample | i64 t (Unix seconds), u16 n, n × i32 value (index = directory position; `NONE` = -2147483648 missing) |
+| `L`  | live sample | i64 t (Unix seconds), u16 n, n × i32 value (index = directory position; `NONE` = -2147483648 missing); to a client that subscribed with the `ms` flag, then u16 milliseconds past `t` |
 | `R`  | result | i64 start, u32 step, u32 nb, str16 tier, u16 ns, then per series: str16 name, u32 scale, nb × (i32 n, i32 min, i32 avg, i32 max) |
 | `C`  | compact result | as `R`, but per series: str16 name, u32 scale, u32 len, then `len` bytes of packed buckets (below) |
 | `J`  | jobs | JSON: `{"live":[...],"done":[...],"agent_coord":true}` |
@@ -634,9 +634,63 @@ samples. `avg` is the n-weighted mean, rounded. The directory only grows
 while the daemon runs (new disks, interfaces or GPUs append entries); the
 generation number changes whenever it does. An `L` frame may have fewer
 values than the directory has entries; missing trailing values are `NONE`.
-An `L` frame's time is whole seconds: with an `interval` under a second,
-consecutive samples can carry the same time (finer times need a new
-protocol version).
+An `L` frame's time is whole seconds, unless the client asked for
+milliseconds (below).
+
+### Live sample times
+
+A daemon may sample more than once a second (bedside after 0.3.0:
+`interval` 0.1, 0.125, 0.2, 0.25 or 0.5; the info then says
+`interval=0.25`). Whole seconds would give several samples of one second
+the same time, so a client can ask for the milliseconds too, without a new
+protocol version:
+
+- **Asking.** The client sends `s` with a flags byte, bit `1` (`ms`) set.
+  Other bits are reserved (a daemon ignores those it does not know), as
+  are bytes after the flags. A daemon of bedside 0.3.0 or older ignores
+  the payload of `s` altogether and goes on as for an `s` without one.
+- **Answer.** A daemon that knows the flag ends every `L` frame it sends
+  that connection with a u16: milliseconds past `t`, 0 to 999; `t` stays
+  Unix seconds, rounded down, as in every `L` frame. It does so at every
+  interval, whole seconds too (the milliseconds are then 0). A later `s`
+  on the same connection sets or clears the flag for the frames after its
+  answer.
+- **Clients that do not ask** get the `L` frames of every earlier
+  version, byte for byte: no milliseconds, whatever the interval. Samples
+  of one second then share a time; such a client takes them in order.
+- **Telling them apart.** The client reads the milliseconds when the
+  frame has at least 2 bytes after its `n` values; a frame without them
+  comes from a daemon that did not take the flag (an older one), and its
+  times are whole seconds. A value over 999 is malformed. Bytes after the
+  milliseconds are reserved: a reader skips them.
+
+Example: four samples of one second from a daemon with `interval=0.25`,
+directory `cpu` (scale 10) and `mem.used` (scale 1). The first sample, as
+a client that asked gets it (`t` = 1800000000, values 123 and 2048, 250
+ms):
+
+```
+15000000 4c 00d2496b00000000 0200 7b000000 00080000 fa00
+len 21   L  t                n    cpu      mem.used ms
+```
+
+and the same sample as a client that did not ask gets it (as it gets the
+samples at 0, 500 and 750 ms: all with the time 1800000000):
+
+```
+13000000 4c 00d2496b00000000 0200 7b000000 00080000
+```
+
+`bedside_proto::decode_live_time` reads both forms (`decode_live` the
+seconds alone); bedside-client's `Client::subscribe` asks, and its samples
+give `Sample::time_ms`, `Sample::subsec_millis` and a `system_time` to the
+millisecond.
+
+**History is per second.** The store's raw tier has one slot a second
+(or one per `interval` above a second), so a daemon that samples faster
+stores the first sample of each second; history queries (`c`, `k`) keep
+their whole-second times and steps, and the sub-second samples are live
+only ([FORMAT.md](FORMAT.md)).
 
 `C` carries the same buckets as `R` in less space (a 7-day query of every
 series is about a seventh of the `R` size, as most buckets are empty or
@@ -760,7 +814,7 @@ A daemon with tracking off answers `E` `NoAgents`.
 | `version` | `0.1.0` | bedside version |
 | `proto` | `3` | protocol version (2: TCP authentication; 3: the query is `c`, answered in packed form) |
 | `auth` | `required` | the TCP auth mode: `required` or `off` |
-| `interval` | `1` | raw sampling interval, seconds |
+| `interval` | `1` | sampling interval, seconds; a fraction (`0.25`) when the daemon samples more than once a second (bedside after 0.3.0), whose store still keeps one sample a second |
 | `source` | `daemon` | `daemon`, or `local` in a standalone TUI |
 | `impl` | `bedside` | the daemon's implementation |
 | `os` | `linux` | `linux`, `macos` or `windows` |

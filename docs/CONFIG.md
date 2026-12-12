@@ -30,7 +30,7 @@ price_per_kwh = 0.55          # enables cost figures (none by default)
 currency = "$"
 baseline_watts = 30           # unmeasured parts, added for the wall estimate
 psu_efficiency = 0.9          # 0.1 to 1.0; the wall estimate divides by it
-interval = 1                  # seconds between samples, 1 to 3600 (default 1, 2 on macOS)
+interval = 1                  # seconds between samples, 1 to 3600, or 0.1 0.125 0.2 0.25 0.5 (default 1, 2 on macOS)
 fsync_seconds = 5             # how often the write-ahead log is synced, 1 to 86400
 data_dir = "~/.local/state/bedside"
 agents = true                 # coding-agent tracking (false: off)
@@ -48,7 +48,7 @@ mem_graphs = "merged"         # btop memory box: "merged" or "split" (one graph 
 | `currency` | `"$"` | Prefix of every cost figure |
 | `baseline_watts` | 30 | Watts of parts nothing measures (board, disks, fans), added for the wall estimate when no plug or whole-system sensor is there |
 | `psu_efficiency` | 0.9 | The power supply's efficiency; the wall estimate divides by it |
-| `interval` | 1 (2 on macOS) | Seconds between samples of the daemon, and of the TUI when it samples by itself; `--interval` overrides it |
+| `interval` | 1 (2 on macOS) | Seconds between samples of the daemon, and of the TUI when it samples by itself; `--interval` overrides it. The daemon also takes a fraction of a second that divides it (0.1, 0.125, 0.2, 0.25 or 0.5): live clients then get that many samples a second, to the millisecond when they ask (docs/PROTOCOL.md, "Live sample times"), while the store keeps one a second (docs/FORMAT.md). Everything else (the TUI sampling by itself, `show`, `tail`) takes such a value as 1 |
 | `fsync_seconds` | 5 | How often the daemon syncs the write-ahead log (the open hour) to disk |
 | `data_dir` | `$XDG_STATE_HOME/bedside`, else `~/.local/state/bedside` (`%LOCALAPPDATA%\bedside` on Windows) | Where the store lives; `--data` overrides it. `dir` is an older spelling |
 | `agents` | `true` | Coding-agent tracking (docs/CODING-AGENTS.md); `[agents] enabled` is the same switch |

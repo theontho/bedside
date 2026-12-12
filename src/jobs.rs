@@ -357,6 +357,9 @@ pub struct Tracker {
     slice_cache: Vec<SliceCache>,
     // accumulated machine energy since the last job tick
     acc_busy_us: f64,
+    /// the last tick that sampled the jobs: a daemon that samples more
+    /// than once a second calls `tick` several times with the same second
+    sampled_t: i64,
     acc_pkg_j: f64,
     acc_pkg_known: bool,
     acc_gpu_j: [f64; crate::collect::MAX_GPUS],
@@ -419,6 +422,7 @@ impl Tracker {
             root_stamp: None,
             slice_cache: Vec::new(),
             acc_busy_us: 0.0,
+            sampled_t: i64::MIN,
             acc_pkg_j: 0.0,
             acc_pkg_known: false,
             acc_gpu_j: [0.0; crate::collect::MAX_GPUS],
@@ -603,9 +607,10 @@ impl Tracker {
                 *acc += w * sh.dt_s;
             }
         }
-        if now.rem_euclid(IV) != 0 {
+        if now.rem_euclid(IV) != 0 || now == self.sampled_t {
             return;
         }
+        self.sampled_t = now;
         let mut pt = sys::thread_cpu_ns();
         if sys::IS_MACOS {
             let gpu_j: f64 = self.acc_gpu_j.iter().sum();

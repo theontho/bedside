@@ -103,6 +103,9 @@ pub(super) struct Client {
     /// bytes of `out` already written to the socket
     pub(super) out_pos: usize,
     pub(super) subscribed: bool,
+    /// it subscribed with `SUBSCRIBE_MS`: its `L` frames end with the
+    /// milliseconds
+    pub(super) live_ms: bool,
     pub(super) dir_gen: u32,
     pub(super) tcp: bool,
     pub(super) dead: bool,
@@ -146,6 +149,7 @@ impl Client {
             out: Vec::new(),
             out_pos: 0,
             subscribed: false,
+            live_ms: false,
             dir_gen: u32::MAX,
             tcp,
             dead: false,
