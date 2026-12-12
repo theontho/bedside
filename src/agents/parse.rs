@@ -1130,6 +1130,11 @@ mod tests {
         assert_eq!(parse_iso("-026-12-08T10:00:00Z"), None);
         assert_eq!(parse_iso("2026-+1-08T10:00:00Z"), None);
         assert_eq!(parse_iso("2026-12-08T10:00:00+-1:00"), None);
+        assert_eq!(parse_iso("2026-12-08T10:00:00+02-1"), None);
+        assert_eq!(parse_iso("2026-12-08T10:00:00+02+1"), None);
+        // compact and hour-only offsets still read
+        assert_eq!(parse_iso("2026-12-08T12:11:12+0200"), Some(1796724672));
+        assert_eq!(parse_iso("2026-12-08T12:11:12+02"), Some(1796724672));
     }
 
     /// One Claude response is split over several lines with the same usage:

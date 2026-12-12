@@ -50,7 +50,12 @@ pub fn parse_iso(s: &str) -> Option<i64> {
     match b.get(i) {
         Some(&c) if c == b'+' || c == b'-' => {
             let zh = n(i + 1..i + 3)?;
-            let zm = if b.get(i + 3) == Some(&b':') { n(i + 4..i + 6)? } else { n(i + 3..i + 5).unwrap_or(0) };
+            // "+02:00", "+0200" or "+02": minutes that are there must be digits
+            let zm = match b.get(i + 3) {
+                Some(b':') => n(i + 4..i + 6)?,
+                Some(_) => n(i + 3..i + 5)?,
+                None => 0,
+            };
             let off = zh * 3600 + zm * 60;
             t += if c == b'+' { -off } else { off };
         }
