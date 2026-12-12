@@ -1027,6 +1027,16 @@ pub fn apply_opt_text(o: &mut Opts, t: &mut TextOpts, key: &str, val: &str) -> b
     true
 }
 
+/// The config's `[btop]` entries (`Config::btop_entries`) applied in order
+/// over the defaults.
+pub fn opts_from_entries(entries: &[(String, String)]) -> (Opts, TextOpts) {
+    let (mut o, mut t) = (Opts::default(), TextOpts::default());
+    for (k, v) in entries {
+        apply_opt_text(&mut o, &mut t, k, v);
+    }
+    (o, t)
+}
+
 /// Apply `(key, value)` theme colour entries (from `[theme]` in `config.toml`
 /// or a btop `.theme` file) over `t`. Gradients follow btop: an unset mid
 /// makes a two-stop gradient, an unset end a flat colour.
@@ -1482,8 +1492,7 @@ mod tests {
         assert!(!merged.contains("main_bg = \"#000000\""));
         let mut cfg = crate::config::Config::default();
         crate::config::apply(&mut cfg, &merged).unwrap();
-        assert_eq!(cfg.btop_opts, o);
-        assert_eq!(cfg.btop_text, to);
+        assert_eq!(opts_from_entries(&cfg.btop_entries), (o, to));
         let mut t2 = DEFAULT_THEME;
         apply_entries(&mut t2, &cfg.theme_entries);
         assert_eq!(t2, t);

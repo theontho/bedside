@@ -231,6 +231,9 @@ pub enum Act {
     MenuDo(u8),
     /// a setting on the storage page: select it, or step it when selected
     StorageRow(usize),
+    /// a column heading of the fleet's table or period view: sort by it
+    /// (again: the other way round)
+    FleetSort(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

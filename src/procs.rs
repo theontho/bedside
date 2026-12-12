@@ -739,7 +739,7 @@ pub struct Scanner {
     pids: Vec<i32>,
     /// proc_pid_rusage with its timebase (macOS)
     #[cfg(target_os = "macos")]
-    rusage: crate::jobs::RusageReader,
+    rusage: crate::rusage::RusageReader,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     args_buf: Vec<u8>,
     /// Windows: the system process list buffer, kept between scans
@@ -801,7 +801,7 @@ impl Scanner {
             fd_budget: 0,
             pids: Vec::new(),
             #[cfg(target_os = "macos")]
-            rusage: crate::jobs::RusageReader::new(),
+            rusage: crate::rusage::RusageReader::new(),
             args_buf: Vec::new(),
             #[cfg(windows)]
             win_buf: Vec::new(),

@@ -369,8 +369,13 @@ included), `kinds` (agents with logs on the host), and:
   `out`, `cache_r`, `cache_w`, `reason`, `tok` (sum of the first four),
   `cost` (USD or `null`), and with details `session`, `cwd`, `repo` (git
   root), `worktree`, `branch`, `title`.
+- `unpriced`: the models of the `live` sessions whose cost is `null`
+  because the price table has no entry for them (empty when every one is
+  priced; absent from older daemons).
 - `today`: today's totals per kind (`in` … `tok`, `cost`, `reqs`,
-  `sessions`, `active_min`).
+  `sessions`, `active_min`, and `unpriced` when some of the kind's
+  tokens that day are of models without a price: their names). The
+  `periods` kinds carry the same fields.
 - `days`: per-day rows since `since`: `day` (local `YYYY-MM-DD`), `kind`,
   `model`, `repo` (empty without details) and the fields of `today`.
 - `limits`: plan-limit use where the log records it (Codex): `kind`,

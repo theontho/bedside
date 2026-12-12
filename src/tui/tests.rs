@@ -1,4 +1,5 @@
 use super::*;
+use crate::textfmt::human;
 
 #[cfg(target_os = "macos")]
 #[test]
@@ -527,9 +528,16 @@ fn fleet_a_click_on_a_card_opens_that_host_wheel_and_keys_scroll_by_rows() {
     }
     st.fleet = Some(Box::new(fleet::Fleet::new(&st.hosts)));
     st.show_fleet = true;
+    // the cards (thirty hosts would get the table by themselves)
+    st.on_keys(b"v");
     let mut s = Screen::default();
     s.resize(80, 24);
     st.draw(&mut s);
+    st.on_keys(b"v");
+    assert_eq!(st.fleet.as_ref().unwrap().layout, fleet::table::Layout::Auto);
+    st.on_keys(b"v");
+    st.draw(&mut s);
+    assert_eq!(st.fleet.as_ref().unwrap().layout, fleet::table::Layout::Cards);
     let f = |st: &State| -> (usize, fleet::Grid) {
         let f = st.fleet.as_ref().unwrap();
         (f.scroll, f.grid)
@@ -730,4 +738,42 @@ fn signals_are_refused_on_remote_hosts_and_per_core_toggles() {
     assert_eq!(st.look.opts().proc_per_core, !o0.proc_per_core);
     st.on_keys(b"C");
     assert_eq!(st.look.opts().proc_per_core, o0.proc_per_core);
+}
+
+/// Regression: on a phone-sized screen (16-63 columns, 16 rows or more)
+/// the touch dock covered the fleet table's last two rows and the period
+/// view's last host and totals, even scrolled to the end.
+#[test]
+fn fleet_table_and_period_view_keep_their_last_rows_above_the_touch_dock() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    for i in 1..30 {
+        st.hosts.push(Host { name: format!("h{i}"), addr: "/nonexistent-h".into(), token: String::new() });
+    }
+    st.fleet = Some(Box::new(fleet::Fleet::new(&st.hosts)));
+    st.show_fleet = true;
+    let mut s = Screen::default();
+    for (w, h) in [(40, 20), (63, 16), (20, 30)] {
+        s.resize(w, h);
+        st.fleet.as_mut().unwrap().period_on = false;
+        st.draw(&mut s);
+        assert!(st.fleet.as_ref().unwrap().table_on);
+        st.on_keys(b"\x1b[F"); // End
+        st.draw(&mut s);
+        let rows: Vec<String> = (0..h).map(|y| screen_row(&s, y)).collect();
+        let all = rows.join("\n");
+        let last = rows.iter().position(|r| r.contains("h29")).unwrap_or_else(|| panic!("{w}x{h}: last host hidden\n{all}"));
+        assert!(last < h - 4, "{w}x{h}\n{all}");
+        // the period view: the last host and the totals above the dock
+        st.on_keys(b"e");
+        st.draw(&mut s);
+        st.on_keys(b"\x1b[F");
+        st.draw(&mut s);
+        let rows: Vec<String> = (0..h).map(|y| screen_row(&s, y)).collect();
+        let all = rows.join("\n");
+        let last = rows.iter().position(|r| r.contains("h29")).unwrap_or_else(|| panic!("{w}x{h}: last host hidden\n{all}"));
+        let tot = rows.iter().position(|r| r.contains("Σ 30")).unwrap_or_else(|| panic!("{w}x{h}: totals hidden\n{all}"));
+        assert!(last < tot && tot < h - 4, "{w}x{h}\n{all}");
+        st.on_keys(b"e");
+    }
 }

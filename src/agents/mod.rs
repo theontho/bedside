@@ -202,11 +202,21 @@ pub struct DayRow {
     pub reqs: u64,
     pub sessions: u64,
     pub active_min: u64,
+    /// tokens of responses without a cost (the model has no price): a row
+    /// partly priced by logged costs still names its model in `unpriced`
+    pub unpriced: u64,
 }
 
 impl DayRow {
+    /// Some of its tokens have no cost: counted as such, or (a row saved
+    /// before that was counted) no cost at all.
+    fn has_unpriced(&self) -> bool {
+        self.unpriced > 0 || (self.u.cost.is_none() && self.u.tokens() > 0)
+    }
+
     fn add(&mut self, o: &DayRow) {
         self.u.add(&o.u);
+        self.unpriced = self.unpriced.saturating_add(o.unpriced);
         // saturating, like `Usage::add`: sums of log data must not abort
         self.reqs = self.reqs.saturating_add(o.reqs);
         self.sessions = self.sessions.saturating_add(o.sessions);
@@ -934,6 +944,9 @@ impl Tracker {
             let new_min = ts / 60 != f.last_min;
             f.last_min = ts / 60;
             let row = self.days.entry((day, kind, ev.model, repo.clone())).or_default();
+            if ev.usage.cost.is_none() {
+                row.unpriced = row.unpriced.saturating_add(ev.usage.tokens());
+            }
             row.u.add(&ev.usage);
             row.reqs = row.reqs.saturating_add(1);
             row.sessions = row.sessions.saturating_add(new_session as u64);
@@ -1083,7 +1096,7 @@ impl Tracker {
     /// `flags`: the `g` request's (`proto::AGENTS_PERIODS`, `AGENTS_SKIP_*`).
     /// `days`: a period of the last `days` days besides the usual ones (0: none).
     #[allow(clippy::too_many_arguments)]
-    pub fn write_json_with_jobs(&mut self, out: &mut String, now: i64, since: i64, details: bool, jobs: &[crate::jobs::JobLink], flags: u8, days: u16) {
+    pub fn write_json_with_jobs(&mut self, out: &mut String, now: i64, since: i64, details: bool, jobs: &[crate::links::JobLink], flags: u8, days: u16) {
         let periods = flags & crate::proto::AGENTS_PERIODS != 0;
         let skip = flags & crate::proto::AGENTS_SKIP;
         self.refresh_procs();
@@ -1104,7 +1117,10 @@ impl Tracker {
             }
             s.json(out, details);
         }
-        out.push_str("],\"today\":");
+        // the live sessions' models without a price (cost unknown)
+        out.push_str("],\"unpriced\":");
+        write_unpriced(out, live.iter().filter(|s| s.u.cost.is_none() && s.u.tokens() > 0).map(|s| s.model.as_str()));
+        out.push_str(",\"today\":");
         let today = local_day(now);
         self.write_kinds(out, &today, &today);
         if periods {
@@ -1169,13 +1185,26 @@ impl Tracker {
             }
             let _ = write!(out, "{{\"kind\":{},", q(k.name()));
             usage_json(out, &r.u);
-            let _ = write!(out, ",\"reqs\":{},\"sessions\":{},\"active_min\":{}}}", r.reqs, r.sessions, r.active_min);
+            let _ = write!(out, ",\"reqs\":{},\"sessions\":{},\"active_min\":{}", r.reqs, r.sessions, r.active_min);
+            // models of this kind and period whose tokens have no cost
+            let mut models = self
+                .days
+                .iter()
+                .filter(|((d, kk, _, _), r)| kk == k && d.as_str() >= from && d.as_str() <= to && r.has_unpriced())
+                .map(|((_, _, m, _), _)| m.as_str())
+                .filter(|m| !m.is_empty() && !prices::has_price(m))
+                .peekable();
+            if models.peek().is_some() {
+                out.push_str(",\"unpriced\":");
+                write_unpriced(out, models);
+            }
+            out.push('}');
         }
         out.push(']');
     }
 
     /// Match live `agent-coord` jobs to live agent sessions (for `req::JOBS`).
-    pub fn match_jobs(&mut self, now: i64, jobs: &[crate::jobs::JobLink], details: bool) -> Vec<crate::jobs::AgentLink> {
+    pub fn match_jobs(&mut self, now: i64, jobs: &[crate::links::JobLink], details: bool) -> Vec<crate::links::AgentLink> {
         if jobs.is_empty() {
             return Vec::new();
         }
@@ -1185,7 +1214,7 @@ impl Tracker {
         for j in jobs {
             if let Some(si) = best_session_for_job(&live, &self.procs, j) {
                 let s = &live[si];
-                out.push(crate::jobs::AgentLink {
+                out.push(crate::links::AgentLink {
                     lease: j.lease.clone(),
                     kind: s.kind.map_or("", Kind::name).to_string(),
                     session: if details { s.session.clone() } else { String::new() },
@@ -1710,7 +1739,7 @@ impl Default for Live {
 /// 3 = lease agent name matches the session's worktree/cwd folder,
 /// 2 = lease label starts with the session's worktree name,
 /// 1 = lease repo matches the session's repo.
-fn job_match_score(s: &Live, procs: &[procs::Agent], j: &crate::jobs::JobLink) -> u8 {
+fn job_match_score(s: &Live, procs: &[procs::Agent], j: &crate::links::JobLink) -> u8 {
     if j.pid > 0 && s.pid > 0 && procs.iter().any(|p| p.pid == s.pid && p.pids.contains(&j.pid)) {
         return 4;
     }
@@ -1735,7 +1764,7 @@ fn job_match_score(s: &Live, procs: &[procs::Agent], j: &crate::jobs::JobLink) -
     0
 }
 
-fn best_session_for_job(live: &[Live], procs: &[procs::Agent], j: &crate::jobs::JobLink) -> Option<usize> {
+fn best_session_for_job(live: &[Live], procs: &[procs::Agent], j: &crate::links::JobLink) -> Option<usize> {
     let mut best: Option<(usize, u8, bool, i64)> = None;
     for (i, s) in live.iter().enumerate() {
         let sc = job_match_score(s, procs, j);
@@ -1750,7 +1779,7 @@ fn best_session_for_job(live: &[Live], procs: &[procs::Agent], j: &crate::jobs::
     best.map(|(i, ..)| i)
 }
 
-fn attach_jobs(live: &mut [Live], procs: &[procs::Agent], jobs: &[crate::jobs::JobLink]) {
+fn attach_jobs(live: &mut [Live], procs: &[procs::Agent], jobs: &[crate::links::JobLink]) {
     for j in jobs {
         if let Some(si) = best_session_for_job(live, procs, j) {
             let s = &mut live[si];
@@ -1822,6 +1851,22 @@ impl Live {
     }
 }
 
+/// The models of `models` the price table does not know, each once, as a
+/// JSON array (`"unpriced"`: the TUI says to add them to `prices.toml`).
+fn write_unpriced<'a>(out: &mut String, models: impl Iterator<Item = &'a str>) {
+    let mut seen: Vec<&str> = models.filter(|m| !m.is_empty() && !prices::has_price(m)).collect();
+    seen.sort_unstable();
+    seen.dedup();
+    out.push('[');
+    for (i, m) in seen.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&q(m));
+    }
+    out.push(']');
+}
+
 /// The plan limits that are current at `now` as a JSON array.
 fn write_limits(out: &mut String, limits: &[(Kind, Limit)], now: i64) {
     out.push('[');
@@ -1890,6 +1935,14 @@ pub(super) fn write_day_rows<'a>(s: &mut String, rows: impl Iterator<Item = (&'a
             None => s.push('-'),
         }
         let _ = writeln!(s, "\t{}\t{}\t{}", row.reqs, row.sessions, row.active_min);
+        // a line kind of its own: older builds skip it and keep the D line
+        if row.unpriced > 0 {
+            let _ = write!(s, "U\t{d}\t{}\t", k.name());
+            json::write_str(s, m);
+            s.push('\t');
+            json::write_str(s, r);
+            let _ = writeln!(s, "\t{}", row.unpriced);
+        }
     }
 }
 
@@ -2017,8 +2070,15 @@ pub fn parse_state(text: &str) -> State {
                     reason: unum(9).unwrap_or(0),
                     cost: f[10].parse::<f64>().ok().filter(|c| c.is_finite() && *c >= 0.0),
                 };
-                let row = DayRow { u, reqs: unum(11).unwrap_or(0), sessions: unum(12).unwrap_or(0), active_min: unum(13).unwrap_or(0) };
+                let row = DayRow { u, reqs: unum(11).unwrap_or(0), sessions: unum(12).unwrap_or(0), active_min: unum(13).unwrap_or(0), unpriced: 0 };
                 st.days.insert((f[1].to_string(), k, m, r), row);
+            }
+            // the unpriced tokens of the D row before it
+            Some("U") if f.len() == 6 => {
+                let (Some(k), Some(m), Some(r), Some(n)) = (Kind::from_name(f[2]), unq(f[3]), unq(f[4]), unum(5)) else { continue };
+                if let Some(row) = st.days.get_mut(&(f[1].to_string(), k, m, r)) {
+                    row.unpriced = n;
+                }
             }
             Some("L") if f.len() == 6 => {
                 let (Some(k), Some(name)) = (Kind::from_name(f[1]), unq(f[2])) else { continue };
