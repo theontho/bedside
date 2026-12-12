@@ -361,10 +361,26 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    /// Write an executable fake helper. Another test thread that forks while
+    /// the file is open for writing leaves the child holding that descriptor
+    /// until it execs, and exec of the script then fails with ETXTBSY: the
+    /// spawn under test would silently find no helper. Wait until a probe
+    /// run (which the script answers before doing anything else) succeeds.
     fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let p = dir.join(name);
+        let body = body.replacen('\n', "\n[ \"$1\" = probe ] && exit 0\n", 1);
         std::fs::write(&p, body).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match std::process::Command::new(&p).arg("probe").status() {
+                Ok(st) if st.success() => break,
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && std::time::Instant::now() < until => {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                other => panic!("fake helper {} does not run: {other:?}", p.display()),
+            }
+        }
         p
     }
 
@@ -389,8 +405,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn spawns(dir: &Path) -> usize {
-        std::fs::read_to_string(dir.join("count")).map_or(0, |s| s.lines().count())
+    /// How many times the fake helper has started. The helper counts itself
+    /// from its own process, which may not have run yet when the spawn
+    /// returns, so wait (up to 5 s) for at least `want` before reading: a
+    /// count above `want` still shows at once.
+    fn spawns_at_least(dir: &Path, want: usize) -> usize {
+        let read = || std::fs::read_to_string(dir.join("count")).map_or(0, |s| s.lines().count());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut n = read();
+        while n < want && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            n = read();
+        }
+        n
     }
 
     fn scratch(name: &str) -> PathBuf {
@@ -422,29 +449,29 @@ mod tests {
         r.use_helpers(vec![missing.clone(), script.clone()], 0);
         assert_eq!(r.mode, Mode::None);
         assert_eq!(r.problem, NO_HELPER);
-        assert_eq!(spawns(&dir), 1);
+        assert_eq!(spawns_at_least(&dir, 1), 1);
 
         // nothing changed: no spawn, whenever asked
         for t in [1, 30, 59, 60, 61, 120, 180] {
             assert!(!r.retry(t * S));
         }
-        assert_eq!(spawns(&dir), 1);
+        assert_eq!(spawns_at_least(&dir, 1), 1);
 
         // "setcap": the file's ctime changes, content does not
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(dir.join("cap"), "").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(!r.retry(200 * S), "checked at 180 s, next look at 240 s");
-        assert_eq!(spawns(&dir), 1);
+        assert_eq!(spawns_at_least(&dir, 1), 1);
         assert!(r.retry(240 * S));
-        assert_eq!(spawns(&dir), 2);
+        assert_eq!(spawns_at_least(&dir, 2), 2);
         assert_eq!(r.mode, Mode::Helper);
         assert_eq!(r.problem, "");
         let _ = r.watts(241 * S);
         assert_eq!(r.watts(242 * S)[0], Some(0.0));
         // working: retry does nothing at all
         assert!(!r.retry(400 * S));
-        assert_eq!(spawns(&dir), 2);
+        assert_eq!(spawns_at_least(&dir, 2), 2);
 
         // a helper appearing at another candidate path is noticed too
         let mut r2 = Rapl::new_inactive();
@@ -486,25 +513,25 @@ mod tests {
         assert_eq!(r.mode, Mode::None);
         assert_eq!(r.problem, "bedside-rapl helper stopped answering");
         assert!(!r.retry(59 * S), "next check at 60 s");
-        assert_eq!(spawns(&dir), 1);
+        assert_eq!(spawns_at_least(&dir, 1), 1);
         assert!(r.retry(60 * S));
-        assert_eq!(spawns(&dir), 2);
+        assert_eq!(spawns_at_least(&dir, 2), 2);
         let _ = r.watts(61 * S);
         let _ = r.watts(62 * S); // dies again soon after starting: restart due at 122 s
         assert_eq!(r.mode, Mode::None);
         assert!(!r.retry(120 * S));
-        assert_eq!(spawns(&dir), 2);
+        assert_eq!(spawns_at_least(&dir, 2), 2);
         assert!(!r.retry(180 * S - 1), "next check at 180 s");
         assert!(r.retry(180 * S));
-        assert_eq!(spawns(&dir), 3);
+        assert_eq!(spawns_at_least(&dir, 3), 3);
         let _ = r.watts(181 * S);
         let _ = r.watts(182 * S); // and again: due at 182 + 240 - 60 = 362 s
         assert!(!r.retry(240 * S));
         assert!(!r.retry(300 * S));
         assert!(!r.retry(360 * S));
-        assert_eq!(spawns(&dir), 3);
+        assert_eq!(spawns_at_least(&dir, 3), 3);
         assert!(r.retry(420 * S));
-        assert_eq!(spawns(&dir), 4);
+        assert_eq!(spawns_at_least(&dir, 4), 4);
 
         drop(r);
         let _ = std::fs::remove_dir_all(&dir);
@@ -521,7 +548,7 @@ mod tests {
         let mut r = Rapl::new_inactive();
         let t0 = 5 * S + 37_000_000;
         r.use_helpers(vec![script.clone()], t0);
-        assert_eq!(spawns(&dir), 1);
+        assert_eq!(spawns_at_least(&dir, 1), 1);
         // as Linux::sample does: rescan when now - last >= 60 s, with that now
         let mut last = t0;
         for (k, late_ns) in [100_000_000u64, 10_000_000, 0, 1, 250_000_000, 0].into_iter().enumerate() {
@@ -530,7 +557,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(15));
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert!(!r.retry(now));
-            assert_eq!(spawns(&dir), k + 2, "rescan {k} at +{late_ns} ns did not check");
+            assert_eq!(spawns_at_least(&dir, k + 2), k + 2, "rescan {k} at +{late_ns} ns did not check");
             last = now;
         }
         drop(r);
