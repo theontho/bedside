@@ -490,7 +490,8 @@ pub const ZOOM_LEVELS: usize = Mode::ALL.len();
 pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) -> io::Result<()> {
     term::set_truecolor(dump.as_ref().is_some_and(|d| d.ansi) || term::detect_truecolor());
     let mut st = State::new(cfg);
-    st.look.apply_config(cfg.btop_opts, cfg.btop_text.clone(), &cfg.theme_entries);
+    let (btop_opts, btop_text) = btheme::opts_from_entries(&cfg.btop_entries);
+    st.look.apply_config(btop_opts, btop_text, &cfg.theme_entries);
     if dump.is_none() && !cfg.config_path.as_os_str().is_empty() {
         st.persist_cfg = Some(cfg.config_path.clone());
     }
