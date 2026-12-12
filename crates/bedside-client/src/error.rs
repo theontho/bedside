@@ -78,6 +78,8 @@ impl ConnError {
             ConnError::Auth(_) => Failure::Auth,
             ConnError::Timeout => Failure::Timeout,
             ConnError::Closed => Failure::Transport,
+            // the command (ssh) could not be started here: the way there
+            ConnError::Io(e) if e.get_ref().is_some_and(|i| i.is::<SpawnFailed>()) => Failure::Transport,
             ConnError::Io(e) => match e.kind() {
                 // the local socket's file is not there, or nothing listens
                 // on it or on the TCP port
@@ -193,6 +195,27 @@ impl From<ConnError> for io::Error {
             other => io::Error::new(kind, other),
         }
     }
+}
+
+/// A command of [`Client::over_command`](crate::Client::over_command)
+/// that could not be started (ssh not installed here, say): the system's
+/// error, of the same kind and text, marked so that
+/// [`ConnError::failure`] does not take a missing program for a missing
+/// daemon socket.
+#[derive(Debug)]
+struct SpawnFailed(io::Error);
+
+impl fmt::Display for SpawnFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for SpawnFailed {}
+
+/// The error for a command that could not be started.
+pub(crate) fn spawn_failed(e: io::Error) -> ConnError {
+    ConnError::Io(io::Error::new(e.kind(), SpawnFailed(e)))
 }
 
 /// What kind of failure a [`ConnError`] is, for telling a user what to do
@@ -411,6 +434,9 @@ mod tests {
         assert_eq!(exit(1).failure(), Failure::Other);
         let io = |k| ConnError::Io(io::Error::from(k));
         assert_eq!(io(io::ErrorKind::NotFound).failure(), Failure::NoDaemon);
+        let spawn = spawn_failed(io::Error::from(io::ErrorKind::NotFound));
+        assert!(matches!(&spawn, ConnError::Io(e) if e.kind() == io::ErrorKind::NotFound));
+        assert_eq!(spawn.failure(), Failure::Transport);
         assert_eq!(io(io::ErrorKind::ConnectionReset).failure(), Failure::Transport);
         assert_eq!(io(io::ErrorKind::TimedOut).failure(), Failure::Timeout);
         assert_eq!(ConnError::from_err_frame(b"AuthFailed").failure(), Failure::Auth);

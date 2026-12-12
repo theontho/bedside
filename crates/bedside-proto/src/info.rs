@@ -304,7 +304,11 @@ impl Gpu {
         let n = |s: &str| Some(format!("{prefix}.{s}"));
         let (vendor, usage, mem_used, mem_total, power, temp) = match prefix.as_bytes().first() {
             Some(b'g') => (GpuVendor::Nvidia, n("u"), n("mem"), n("memt"), n("pw"), n("t")),
-            Some(b'a') => (GpuVendor::Amd, n("u"), n("vram"), n("vramt"), n("pw"), n("t")),
+            // an APU's graphics power is p.apu.gfx (named "Radeon (integrated)")
+            Some(b'a') => {
+                let pw = if name.contains("integrated") { Some("p.apu.gfx".to_string()) } else { n("pw") };
+                (GpuVendor::Amd, n("u"), n("vram"), n("vramt"), pw, n("t"))
+            }
             Some(b'm') => (GpuVendor::Apple, n("u"), n("mem"), n("memt"), Some(crate::series::P_GPU.to_string()), n("t")),
             Some(b'v') => (GpuVendor::Broadcom, n("u"), None, None, None, None),
             _ => (GpuVendor::Other, None, None, None, None, None),
@@ -371,7 +375,7 @@ mod tests {
         use super::*;
         let i = Info::parse(
             b"os=macos\ncores=14\ncores.e=4\ncpu=Apple M4 Pro\nboot=1800000000\ninterval=0.5\n\
-gpu.m0=Apple M4 Pro GPU\ngpu.g1=RTX\ngpu_series.g1=nvidia,g1.u,g1.mem,g1.memt,,g1.t,extra\ngpu.v0=V3D\ngpu.a0=Radeon\n\
+gpu.m0=Apple M4 Pro GPU\ngpu.a1=Radeon (integrated)\ngpu.g1=RTX\ngpu_series.g1=nvidia,g1.u,g1.mem,g1.memt,,g1.t,extra\ngpu.v0=V3D\ngpu.a0=Radeon\n\
 fs.root=/\nfs.tank=/tank\nfs.tank.dev=sdb,sdc\nhome_fs=tank\n",
         );
         assert_eq!(i.os(), Some(Os::MacOs));
@@ -380,7 +384,9 @@ fs.root=/\nfs.tank=/tank\nfs.tank.dev=sdb,sdc\nhome_fs=tank\n",
         assert_eq!(i.cpu_model(), Some("Apple M4 Pro"));
         assert_eq!(i.boot(), Some(UNIX_EPOCH + Duration::from_secs(1_800_000_000)));
         assert_eq!(i.interval_duration(), Some(Duration::from_millis(500)));
-        let g = i.gpus();
+        let mut g = i.gpus();
+        let apu = g.remove(1);
+        assert_eq!((apu.vendor, apu.power.as_deref()), (GpuVendor::Amd, Some("p.apu.gfx")));
         assert_eq!(g.iter().map(|g| g.prefix.as_str()).collect::<Vec<_>>(), ["m0", "g1", "v0", "a0"]);
         assert_eq!((g[0].vendor, g[0].power.as_deref(), g[0].mem_used.as_deref()), (GpuVendor::Apple, Some("p.gpu"), Some("m0.mem")));
         assert_eq!((g[1].vendor, g[1].power.as_deref(), g[1].temp.as_deref()), (GpuVendor::Nvidia, None, Some("g1.t")));

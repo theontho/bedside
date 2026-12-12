@@ -370,7 +370,7 @@ impl Client {
 
     /// Connect to `addr` and, over TCP, authenticate with `key`.
     pub fn connect_with_key(addr: &Addr, key: auth::Key) -> Result<Client, ConnError> {
-        let conn = auth::handshake_with_key(Conn::open(addr)?, Some(key), Some(DEFAULT_TIMEOUT))?;
+        let conn = auth::handshake_with_key(Conn::open_timeout(addr, Some(DEFAULT_TIMEOUT))?, Some(key), Some(DEFAULT_TIMEOUT))?;
         Ok(Client::from_conn(conn))
     }
 
@@ -417,7 +417,7 @@ impl Client {
     /// # }
     /// ```
     pub fn over_command(cmd: std::process::Command) -> Result<Client, ConnError> {
-        let s = transport::ChildStream::spawn(cmd)?;
+        let s = transport::ChildStream::spawn(cmd).map_err(error::spawn_failed)?;
         Ok(Client::from_conn(Conn::new(transport::Stream::Child(s))))
     }
 

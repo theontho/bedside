@@ -97,12 +97,16 @@ fn agents_text(p: Vec<u8>) -> Result<String, ConnError> {
 /// seconds, the start rounded down, the end up, the step up (at least 1 s);
 /// a step over `u32::MAX` seconds is [`ServerError::BadRange`].
 fn secs_of(range: &Range<SystemTime>, step: Duration) -> Result<(i64, i64, u32), ConnError> {
+    // an empty or reversed range stays one when rounded outwards
+    if range.end <= range.start {
+        return Err(ServerError::BadRange.into());
+    }
     let start = proto::unix_secs(range.start);
     let mut end = proto::unix_secs(range.end);
     if proto::system_time(end) < range.end {
         end = end.saturating_add(1);
     }
-    let step = step.as_secs() + u64::from(step.subsec_nanos() > 0);
+    let step = step.as_secs().saturating_add(u64::from(step.subsec_nanos() > 0));
     let step = u32::try_from(step.max(1)).map_err(|_| ServerError::BadRange)?;
     Ok((start, end, step))
 }
@@ -166,6 +170,10 @@ mod tests {
         let t = |ms: u64| UNIX_EPOCH + Duration::from_millis(ms);
         assert_eq!(secs_of(&(t(1_000_500)..t(1_060_000)), Duration::from_millis(1500)).unwrap(), (1000, 1060, 2));
         assert_eq!(secs_of(&(t(1_000_000)..t(1_060_001)), Duration::ZERO).unwrap(), (1000, 1061, 1));
-        assert!(matches!(secs_of(&(t(0)..t(1)), Duration::from_secs(1 << 33)), Err(ConnError::Server(ServerError::BadRange))));
+        let bad = |r: Range<SystemTime>, st| matches!(secs_of(&r, st), Err(ConnError::Server(ServerError::BadRange)));
+        assert!(bad(t(0)..t(1), Duration::from_secs(1 << 33)));
+        assert!(bad(t(0)..t(1000), Duration::MAX));
+        assert!(bad(t(1_000_900)..t(1_000_100), Duration::from_secs(1)), "reversed within a second");
+        assert!(bad(t(1_000_500)..t(1_000_500), Duration::from_secs(1)), "empty");
     }
 }

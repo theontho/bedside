@@ -107,16 +107,21 @@ impl Fs {
     }
 
     fn refresh(&mut self, reg: &mut Registry, mnts: Vec<Mnt>) {
-        self.refresh_in(reg, mnts, &crate::sys::home());
+        let all = all_mounts(&mnts);
+        self.refresh_in(reg, mnts, &crate::sys::home(), &all);
     }
 
-    /// Refresh from `mnts`, with `home` the home directory.
-    fn refresh_in(&mut self, reg: &mut Registry, mnts: Vec<Mnt>, home: &str) {
+    /// Refresh from `mnts`, with `home` the home directory and `all` every
+    /// mount point (measured or not: NFS, tmpfs, ...).
+    fn refresh_in(&mut self, reg: &mut Registry, mnts: Vec<Mnt>, home: &str, all: &[String]) {
         for e in self.entries.iter_mut() {
             e.seen = false;
         }
-        // the mount the home directory is under (the longest that holds it)
-        let home_key = mnts.iter().filter(|m| holds(&m.mount, home)).max_by_key(|m| m.mount.len()).map(|m| m.key.clone());
+        // the mount the home directory is under (the longest that holds it,
+        // of all mounts), if it is one measured here: a home on NFS is not
+        // on the root filesystem below it
+        let home_mnt = all.iter().filter(|m| holds(m, home)).max_by_key(|m| m.len());
+        let home_key = home_mnt.and_then(|hm| mnts.iter().find(|m| m.mount == *hm)).map(|m| m.key.clone());
         // the filesystems this refresh will list (one per key) and their
         // labels, made unique among themselves before any is registered
         for pk in pick_all(&mnts) {
@@ -329,6 +334,21 @@ fn list() -> Vec<Mnt> {
     win::list()
 }
 
+/// Every mount point, measured or not (for the home directory's).
+#[cfg(target_os = "linux")]
+fn all_mounts(_measured: &[Mnt]) -> Vec<String> {
+    std::fs::read("/proc/self/mounts").map(|raw| linux::mount_points(&String::from_utf8_lossy(&raw))).unwrap_or_default()
+}
+#[cfg(target_os = "macos")]
+fn all_mounts(_measured: &[Mnt]) -> Vec<String> {
+    mac::mount_points()
+}
+/// Windows: the fixed drives; a home on a network drive is on none of them.
+#[cfg(windows)]
+fn all_mounts(measured: &[Mnt]) -> Vec<String> {
+    measured.iter().map(|m| m.mount.clone()).collect()
+}
+
 /// Fixed drives with a letter; the volume serial number is the key.
 #[cfg(windows)]
 mod win {
@@ -422,6 +442,11 @@ mod linux {
         // the mount table can be large (containers, snaps): read it whole
         let Ok(raw) = std::fs::read("/proc/self/mounts") else { return Vec::new() };
         parse_mounts(&String::from_utf8_lossy(&raw), statfs)
+    }
+
+    /// Every mount point of a /proc/self/mounts text, of any type.
+    pub(super) fn mount_points(text: &str) -> Vec<String> {
+        text.split('\n').filter_map(|l| l.split(' ').nth(1)).filter_map(unescape).collect()
     }
 
     pub(super) struct Statfs {
@@ -550,23 +575,31 @@ mod mac {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
-    pub(super) fn list() -> Vec<Mnt> {
-        let mut out = Vec::new();
+    /// Every mounted filesystem's statfs record.
+    fn fsstat() -> Vec<libc::statfs> {
         // as many entries as are mounted (getfsstat with no buffer counts them)
         // SAFETY: a null buffer only asks for the count.
         let want = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, MNT_NOWAIT) };
         if want <= 0 {
-            return out;
+            return Vec::new();
         }
         // SAFETY: statfs is plain old data.
         let mut buf: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; want as usize + 16];
         let bytes = (buf.len() * std::mem::size_of::<libc::statfs>()) as libc::c_int;
         // SAFETY: buf holds `bytes` bytes of statfs records.
         let cnt = unsafe { libc::getfsstat(buf.as_mut_ptr(), bytes, MNT_NOWAIT) };
-        if cnt <= 0 {
-            return out;
-        }
-        for st in &buf[..cnt as usize] {
+        buf.truncate(cnt.max(0) as usize);
+        buf
+    }
+
+    /// Every mount point, of any type.
+    pub(super) fn mount_points() -> Vec<String> {
+        fsstat().iter().map(|st| cstr(&st.f_mntonname)).collect()
+    }
+
+    pub(super) fn list() -> Vec<Mnt> {
+        let mut out = Vec::new();
+        for st in &fsstat() {
             if out.len() == MAX_MOUNTS {
                 break;
             }
@@ -662,26 +695,34 @@ mod tests {
                 mnt("tank", "/srv/users", true, 20, 10, 5),
             ]
         };
-        f.refresh_in(&mut reg, mnts(), "/home/me");
+        let all = |extra: &[&str]| -> Vec<String> { mnts().into_iter().map(|m| m.mount).chain(extra.iter().map(|s| s.to_string())).collect() };
+        f.refresh_in(&mut reg, mnts(), "/home/me", &all(&["/proc", "/home/me/.cache"]));
         let mut info = String::new();
         f.info(&mut info);
         assert!(info.ends_with("home_fs=home\n"), "{info}");
         assert_eq!((f.entries[1].avail_mib, f.entries[1].used_mib, f.entries[1].size_mib), (Some(150 << 10), Some(50 << 10), Some(200 << 10)));
         assert!(reg.find("fs.home.avail").is_some());
         // a ZFS dataset of a pool mounted elsewhere: the pool's label
-        f.refresh_in(&mut reg, mnts(), "/srv/users/me");
+        f.refresh_in(&mut reg, mnts(), "/srv/users/me", &all(&[]));
         let mut info = String::new();
         f.info(&mut info);
         assert!(info.ends_with("home_fs=tank\n"), "{info}");
-        f.refresh_in(&mut reg, mnts(), "/root");
+        f.refresh_in(&mut reg, mnts(), "/root", &all(&[]));
         let mut info = String::new();
         f.info(&mut info);
         assert!(info.ends_with("home_fs=root\n"), "{info}");
         // a home on no measured filesystem: no key
-        f.refresh_in(&mut reg, vec![mnt("/dev/sdb1", "/data", false, 10, 5, 5)], "/home/me");
+        f.refresh_in(&mut reg, vec![mnt("/dev/sdb1", "/data", false, 10, 5, 5)], "/home/me", &["/data".into()]);
         let mut info = String::new();
         f.info(&mut info);
         assert!(!info.contains("home_fs"), "{info}");
+        // on NFS under a measured root: not the root's
+        f.refresh_in(&mut reg, mnts(), "/home/me", &all(&["/home/me"]));
+        let mut info = String::new();
+        f.info(&mut info);
+        assert!(!info.contains("home_fs"), "{info}");
+        #[cfg(target_os = "linux")]
+        assert_eq!(linux::mount_points("/dev/sda1 / ext4 rw 0 0\nsrv:/h /home/a\\040b nfs4 rw 0 0\n"), ["/", "/home/a b"]);
         assert!(holds("/", "/x") && holds("/home", "/home") && holds("/home/", "/home/a") && !holds("/home", "/homework/a") && !holds("/a/b", "/a"));
         #[cfg(windows)]
         assert!(holds("C:\\", "c:\\Users\\me") && !holds("D:\\", "C:\\Users"));
@@ -711,6 +752,7 @@ mod tests {
                 mnt("/dev/sda1", "/mnt/tiny", false, 0, 0, 0),
             ],
             "",
+            &[],
         );
         let mut info = String::new();
         f.info(&mut info);
