@@ -45,6 +45,10 @@ fn loopback_only(addr: &str) -> bool {
 /// follow from a missing file. Loopback-only listeners run without auth,
 /// with a warning. Err: the daemon must not start.
 pub fn auth_setup(cfg: &Config) -> Result<(Mode, Option<auth::Tokens>), String> {
+    // no TCP API: nothing to authenticate, and no tokens file is read
+    if !cfg!(feature = "net") {
+        return Ok((Mode::Off, None));
+    }
     let path = &cfg.tokens;
     let exists = !path.as_os_str().is_empty() && std::fs::symlink_metadata(path).is_ok();
     let mode = match cfg.auth.as_str() {
@@ -538,6 +542,7 @@ mod tests {
         assert_eq!(c.read(&mut buf).unwrap(), 0, "EOF after the error frame");
     }
 
+    #[cfg(feature = "net")]
     #[test]
     fn auth_handshake_serves_a_good_token_and_refuses_a_wrong_one() {
         let (_root, cfg) = auth_daemon("dauth", "required");
@@ -593,6 +598,7 @@ mod tests {
         assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::CORRUPT.as_bytes()));
     }
 
+    #[cfg(feature = "net")]
     #[test]
     fn auth_failures_are_rate_limited_per_address() {
         let (_root, cfg) = auth_daemon("dauthrl", "required");
@@ -655,6 +661,7 @@ mod tests {
         assert_eq!(hello(&mut d, i, &mut c), (Mode::Off, None));
     }
 
+    #[cfg(feature = "net")]
     #[test]
     fn auth_revoked_tokens_lose_their_connections() {
         let (_root, cfg) = auth_daemon("dauthrev", "required");
@@ -716,6 +723,7 @@ mod tests {
     /// connection makes room), so over a link slower than its loop nobody
     /// could authenticate (measured: 0 of 10 with a 200 ms handshake against
     /// ~1000 connects/s). Now it only replaces its own connections.
+    #[cfg(feature = "net")]
     #[test]
     fn one_source_cannot_push_other_handshakes_out() {
         let (_root, cfg) = auth_daemon("dauthflood", "required");
@@ -761,6 +769,7 @@ mod tests {
     /// per-source quota, so the oldest pending connection, the legitimate
     /// one, made room. Now the attacker's own oldest does, and a newcomer
     /// from a third source takes room from the source holding the most.
+    #[cfg(feature = "net")]
     #[test]
     fn a_full_table_takes_room_from_the_flooding_source_not_a_handshake() {
         let (_root, cfg) = auth_daemon("dauthfull", "required");

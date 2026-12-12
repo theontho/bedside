@@ -15,7 +15,9 @@ use crate::codec::{Corrupt, Reader};
 use crate::proto::{self, Conn, ConnError, Stream};
 use crate::sys::MetadataExt;
 use crate::{elog, sys};
+#[cfg(feature = "net")]
 use hmac::{Hmac, KeyInit, Mac};
+#[cfg(feature = "net")]
 use sha2::Sha256;
 use std::io::{self, Write};
 use std::net::IpAddr;
@@ -99,7 +101,11 @@ impl Mode {
 
 // ----------------------------------------------------------------- crypto
 
+// Without the `net` feature there is no TCP API and no remote host, so
+// nothing is ever authenticated: no MAC is computed and none verifies.
+
 /// The HMAC-SHA256 state after (nonce || CONTEXT) under `secret`.
+#[cfg(feature = "net")]
 fn hmac_of(secret: &Secret, nonce: &Nonce) -> Hmac<Sha256> {
     let mut m = <Hmac<Sha256> as KeyInit>::new_from_slice(secret).expect("HMAC takes any key length");
     m.update(nonce);
@@ -108,14 +114,26 @@ fn hmac_of(secret: &Secret, nonce: &Nonce) -> Hmac<Sha256> {
 }
 
 /// HMAC-SHA256(secret, nonce || CONTEXT).
+#[cfg(feature = "net")]
 pub fn mac(secret: &Secret, nonce: &Nonce) -> [u8; MAC_LEN] {
     hmac_of(secret, nonce).finalize().into_bytes().into()
 }
 
+#[cfg(not(feature = "net"))]
+pub fn mac(_secret: &Secret, _nonce: &Nonce) -> [u8; MAC_LEN] {
+    [0; MAC_LEN]
+}
+
 /// Whether `tag` is the MAC of `nonce` under `secret`; constant time in
 /// the tag's contents (hmac's `verify_slice`).
+#[cfg(feature = "net")]
 pub fn verify(secret: &Secret, nonce: &Nonce, tag: &[u8]) -> bool {
     hmac_of(secret, nonce).verify_slice(tag).is_ok()
+}
+
+#[cfg(not(feature = "net"))]
+pub fn verify(_secret: &Secret, _nonce: &Nonce, _tag: &[u8]) -> bool {
+    false
 }
 
 /// Fill `buf` from the OS random source (getentropy: Linux 3.17+/glibc
@@ -157,6 +175,12 @@ fn unhex(s: &str) -> Option<Secret> {
 }
 
 /// Short public fingerprint of a secret (for `token list`; not the secret).
+#[cfg(not(feature = "net"))]
+pub fn fingerprint(_secret: &Secret) -> String {
+    "-".into()
+}
+
+#[cfg(feature = "net")]
 pub fn fingerprint(secret: &Secret) -> String {
     use sha2::Digest;
     let h = Sha256::digest(secret);
@@ -729,7 +753,8 @@ pub fn write_tokens(path: &Path, list: &[Token]) -> io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-#[cfg(test)]
+// the handshake and token checks need the HMAC (the `net` feature)
+#[cfg(all(test, feature = "net"))]
 mod tests {
     use super::*;
 

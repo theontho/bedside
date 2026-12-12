@@ -2,6 +2,9 @@
 //! with auth required, then the TUI dump, export and summary over TCP with
 //! and without a token, the fleet view, the Unix socket without one, and a
 //! tokens file that others can read.
+//!
+//! Needs the TCP API and the TUI (the `net` and `tui` features).
+#![cfg(all(feature = "net", feature = "tui"))]
 use std::io::{Read, Write};
 use std::net::TcpStream;
 #[cfg(unix)]

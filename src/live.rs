@@ -1,0 +1,153 @@
+//! Live-only history for a daemon built without the `storage` feature: the
+//! last hour of samples (at most `MAX_SLOTS`) in memory, in place of
+//! `crate::db::Db`, with the calls the daemon makes on it.
+//!
+//! Limits (docs/FEATURES.md): nothing is written to disk, so the history
+//! starts empty at every start and queries only reach back `WINDOW_SECS`;
+//! there are no rollups, budgets or query cache, and no files for a client
+//! to read without the daemon. The info says `storage=memory` and
+//! `history=SECONDS`.
+use crate::codec::MISSING;
+use crate::series::Registry;
+use crate::store::{QueryResult, Tiers};
+use std::fmt::Write as _;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// How far back queries reach.
+pub const WINDOW_SECS: u32 = 3600;
+/// At most this many samples per series (a 1 s interval: the whole hour).
+const MAX_SLOTS: u32 = 3600;
+/// A slot with no value.
+const NONE32: i32 = i32::MIN;
+
+pub struct Db {
+    /// the settings the daemon's reload and info read and set
+    pub root: PathBuf,
+    pub tiers: Tiers,
+    pub budgets: crate::budget::Budgets,
+    pub jobs_retention: i64,
+    pub sync_every_ns: u64,
+    /// never changes: nothing is sealed
+    pub sealed: u64,
+    interval: u32,
+    /// slots in the ring: one sample each
+    slots: usize,
+    /// the time each slot holds (0 = none yet)
+    times: Box<[i64]>,
+    /// per registry id: the ring of values, allocated on its first value
+    cols: Vec<Option<Box<[i32]>>>,
+}
+
+impl Db {
+    pub fn new(root: &Path, tiers: Tiers) -> io::Result<Db> {
+        let interval = tiers.raw.interval.max(1);
+        let slots = (WINDOW_SECS / interval).clamp(1, MAX_SLOTS) as usize;
+        Ok(Db {
+            root: root.to_path_buf(),
+            tiers,
+            budgets: crate::budget::Budgets::default(),
+            jobs_retention: 0,
+            sync_every_ns: 0,
+            sealed: 0,
+            interval,
+            slots,
+            times: vec![0; slots].into_boxed_slice(),
+            cols: Vec::new(),
+        })
+    }
+
+    /// Nothing to recover: the history starts empty.
+    pub fn recover(&mut self, _reg: &mut Registry, _now: i64) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Nothing on disk to trim.
+    pub fn retention(&mut self, _now: i64) {}
+
+    pub fn sync(&mut self) {}
+
+    pub fn close(&mut self) {}
+
+    /// The info lines that say what history this daemon keeps.
+    pub fn info_lines(&self, out: &mut String) {
+        let _ = write!(out, "storage=memory\nhistory={}\n", self.slots as u64 * self.interval as u64);
+    }
+
+    /// Keep the sample at `t`, overwriting the oldest.
+    pub fn append(&mut self, reg: &mut Registry, t: i64, vals: &[i64]) -> io::Result<()> {
+        let _ = reg;
+        let slot = (t.div_euclid(self.interval as i64) as u64 % self.slots as u64) as usize;
+        self.times[slot] = t;
+        if self.cols.len() < vals.len() {
+            self.cols.resize_with(vals.len(), || None);
+        }
+        let slots = self.slots;
+        for (id, c) in self.cols.iter_mut().enumerate() {
+            let v = vals.get(id).copied().unwrap_or(MISSING);
+            if v == MISSING {
+                if let Some(c) = c {
+                    c[slot] = NONE32;
+                }
+                continue;
+            }
+            let c = c.get_or_insert_with(|| vec![NONE32; slots].into_boxed_slice());
+            c[slot] = v.clamp(i32::MIN as i64 + 1, i32::MAX as i64) as i32;
+        }
+        Ok(())
+    }
+
+    /// The samples in [start, end) bucketed by `step`, from memory.
+    pub fn query(&mut self, reg: &Registry, names: &[&str], start: i64, end: i64, step: u32) -> QueryResult {
+        let mut res = QueryResult::new(names, start, end, step, "raw");
+        if res.nb == 0 {
+            return res;
+        }
+        let end = res.end();
+        for si in 0..res.series.len() {
+            let Some(id) = reg.find(&res.series[si].name) else { continue };
+            let Some(Some(c)) = self.cols.get(id as usize) else { continue };
+            let scale = reg.get(id).scale;
+            // oldest first, so a series' first value sets its scale as from files
+            let mut order: Vec<usize> = (0..self.slots).filter(|&i| self.times[i] != 0 && c[i] != NONE32).collect();
+            order.sort_unstable_by_key(|&i| self.times[i]);
+            for i in order {
+                let t = self.times[i];
+                if t >= start && t < end {
+                    res.add_raw_slots(si, t, self.interval, std::iter::once(c[i] as i64), scale);
+                }
+            }
+        }
+        res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_the_last_window_and_answers_queries_from_it() {
+        let mut tiers = Tiers::default();
+        tiers.raw.interval = 60;
+        let mut db = Db::new(Path::new("/nonexistent"), tiers).unwrap();
+        assert_eq!(db.slots, 60);
+        let mut reg = Registry::new();
+        let id = reg.add("cpu", 1);
+        let t0: i64 = 1_800_000_020 / 60 * 60;
+        // two hours: only the last one stays
+        for i in 0..120i64 {
+            let mut vals = vec![MISSING; reg.count()];
+            vals[id as usize] = i;
+            db.append(&mut reg, t0 + i * 60, &vals).unwrap();
+        }
+        let res = db.query(&reg, &["cpu", "nope"], t0, t0 + 120 * 60, 3600);
+        let a = &res.series[0].aggs;
+        assert_eq!((a[0].n, a[1].n), (0, 60));
+        assert_eq!((a[1].min, a[1].max), (60, 119));
+        assert_eq!(res.series[1].aggs[1].n, 0);
+        let mut s = String::new();
+        db.info_lines(&mut s);
+        assert_eq!(s, "storage=memory\nhistory=3600\n");
+    }
+}

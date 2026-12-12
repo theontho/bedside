@@ -250,9 +250,18 @@ it to a folder on your `PATH`. From Linux it cross-compiles with
 (`cargo build --release --target x86_64-pc-windows-gnu`). Run the TUI in
 Windows Terminal or any console with VT support (Windows 10 or newer).
 
+Every part is built by default. Cargo features leave out agent tracking
+(`agents`), job tracking (`jobs`), the TUI (`tui`), the TCP API and remote
+hosts (`net`) or the on-disk store (`storage`), for example
+`cargo build --release --no-default-features --features tui,net` for a
+remote viewer. [docs/FEATURES.md](docs/FEATURES.md) lists what each one
+covers and what a daemon without storage keeps.
+
 Dependencies:
 
 - `libc`, for system calls.
+- `hmac` and `sha2`, for the TCP API's token authentication (the `net`
+  feature).
 
 Everything else is written by hand, including CRC32, JSON, the terminal UI, the plug's HTTP client
 and the macOS framework bindings. [docs/DEV-NOTES.md](docs/DEV-NOTES.md)
@@ -939,6 +948,8 @@ Measured on the machines it was developed on (details in
 - [docs/FORMAT.md](docs/FORMAT.md) and [docs/PROTOCOL.md](docs/PROTOCOL.md):
   the on-disk format and the daemon's wire protocol, which every
   implementation follows.
+- [docs/FEATURES.md](docs/FEATURES.md): the Cargo features and what a build
+  without each one does.
 - [docs/DEV-NOTES.md](docs/DEV-NOTES.md): build times, code size, tests,
   footprint, storage size, dependencies and bugs.
 - [docs/COMPARISON.md](docs/COMPARISON.md): Rust and Zig compared, from when
