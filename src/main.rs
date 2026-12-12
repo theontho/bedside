@@ -9,7 +9,6 @@ mod agents;
 mod appenergy;
 mod auth;
 mod budget;
-mod codec;
 mod collect;
 mod config;
 mod daemon;
@@ -23,29 +22,28 @@ mod jobgpu;
 #[cfg(feature = "jobs")]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod jobs;
-mod json;
 mod links;
 #[cfg(not(feature = "storage"))]
 mod live;
 mod macos_helper;
 mod plug;
 mod procs;
-mod proto;
 mod report;
 mod rusage;
 mod sensors;
-mod series;
 mod service;
 mod show;
 mod status;
 mod store;
-mod sys;
-mod textfmt;
-mod timeutil;
 #[cfg(feature = "tui")]
 mod tui;
+
+// the library crates, under the paths the modules here have always used
+// (crate::sys, crate::proto, ...)
 #[cfg(windows)]
-mod win;
+use bedside_core::win;
+use bedside_core::{codec, elog, json, series, sys, textfmt, timeutil};
+use bedside_proto as proto;
 
 use std::process::exit;
 

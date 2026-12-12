@@ -1,0 +1,23 @@
+[package]
+name = "bedside-proto"
+description = "The bedside daemon's wire protocol: frames, request and answer codecs, history query results"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+# published with bedside-client in step 4 of #119; not yet
+publish = false
+
+[features]
+# TCP connections (`connect` to host[:port]); without it only the local
+# socket or pipe
+net = []
+# test-only helpers for the other crates' tests
+test-util = ["bedside-core/test-util"]
+
+[dependencies]
+bedside-core.workspace = true
+
+[lints]
+workspace = true

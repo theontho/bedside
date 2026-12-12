@@ -53,7 +53,7 @@ pub fn file_id_of(f: &fs::File) -> io::Result<(u64, u64)> {
 
 /// The identity by path (Windows opens it for attributes only, sharing
 /// everything, so a writer or a rename is never blocked).
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, feature = "test-util"))]
 pub fn file_id(p: &Path) -> io::Result<(u64, u64)> {
     #[cfg(unix)]
     {
@@ -188,13 +188,13 @@ pub fn now_ns() -> i128 {
 
 /// Tests only: BEDSIDE_TEST_SKEW_DAYS=N moves the wall clock N days ahead,
 /// to catch tests that only pass near the date they were written.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 fn test_skew() -> i64 {
     static SKEW: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     *SKEW.get_or_init(|| std::env::var("BEDSIDE_TEST_SKEW_DAYS").ok().and_then(|d| d.parse::<i64>().ok()).unwrap_or(0) * 86400)
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-util")))]
 fn test_skew() -> i64 {
     0
 }
@@ -371,8 +371,8 @@ fn proc_entry(name: &[u8]) -> Option<ProcEntry> {
 
 /// Tests: whether `fd` is open on the file with this (dev, ino); false
 /// once it is closed (or reused for another file by a parallel test).
-#[cfg(all(test, unix))]
-pub(crate) fn fd_is(fd: RawFd, id: (u64, u64)) -> bool {
+#[cfg(all(any(test, feature = "test-util"), unix))]
+pub fn fd_is(fd: RawFd, id: (u64, u64)) -> bool {
     // SAFETY: st is a valid out-pointer; a closed fd fails with EBADF.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     (unsafe { libc::fstat(fd, &mut st) }) == 0 && (st.st_dev as u64, st.st_ino as u64) == id
@@ -386,7 +386,7 @@ pub fn mkdirp(path: impl AsRef<Path>) -> io::Result<()> {
     b.create(path)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 thread_local! {
     static NO_FLUSH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -394,29 +394,29 @@ thread_local! {
 /// Tests only: fsync() on this thread does nothing while the guard lives,
 /// for tests that write many files and do not test durability (a full
 /// flush takes ~10 ms on macOS).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 #[must_use]
 pub fn test_no_flush() -> NoFlush {
     NO_FLUSH.with(|f| f.set(true));
     NoFlush
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 pub struct NoFlush;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 impl Drop for NoFlush {
     fn drop(&mut self) {
         NO_FLUSH.with(|f| f.set(false));
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 fn no_flush() -> bool {
     NO_FLUSH.with(|f| f.get())
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-util")))]
 fn no_flush() -> bool {
     false
 }
@@ -864,6 +864,22 @@ impl std::hash::BuildHasher for FastBuildHasher {
     }
 }
 
+/// Signal numbers for the signal menu (Windows has no kill(2): see
+/// `crate::win::procs::signal` for what each one does there).
+#[cfg(unix)]
+pub mod sig {
+    pub use libc::{SIGCONT, SIGHUP, SIGINT, SIGKILL, SIGSTOP, SIGTERM};
+}
+#[cfg(windows)]
+pub mod sig {
+    pub const SIGHUP: i32 = 1;
+    pub const SIGINT: i32 = 2;
+    pub const SIGKILL: i32 = 9;
+    pub const SIGTERM: i32 = 15;
+    pub const SIGCONT: i32 = 18;
+    pub const SIGSTOP: i32 = 19;
+}
+
 /// Prefix for messages on stderr.
 pub const PROG: &str = "bedside";
 
@@ -922,6 +938,26 @@ pub fn rusage() -> (i64, i64) {
 #[cfg(windows)]
 pub fn rusage() -> (i64, i64) {
     crate::win::rusage()
+}
+
+/// A fresh temp directory for tests (removed by the guard's Drop).
+#[cfg(any(test, feature = "test-util"))]
+pub struct TmpDir(pub std::path::PathBuf);
+#[cfg(any(test, feature = "test-util"))]
+impl TmpDir {
+    pub fn new(tag: &str) -> TmpDir {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let base = std::env::temp_dir();
+        let p = base.join(format!("bedside-test-{tag}-{}-{}-{}", std::process::id(), mono_ns(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        mkdirp(&p).unwrap();
+        TmpDir(p)
+    }
+}
+#[cfg(any(test, feature = "test-util"))]
+impl Drop for TmpDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 #[cfg(test)]

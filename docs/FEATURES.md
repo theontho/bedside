@@ -68,3 +68,20 @@ disk (`src/live.rs`):
   read their own state files, still work), `status` says it cannot show disk
   use, and `fsck`, `chunk-stats`, `recode` and
   `fuzz-chunks` are left out.
+
+## Crates
+
+bedside is a Cargo workspace (#119). The `bedside` program is the package
+at the root (`src/`); the features above are its features, and it turns on
+the matching features of the library crates under `crates/`:
+
+| Crate | Contents | Features |
+|---|---|---|
+| `bedside-core` | OS glue (`sys`, and `win` on Windows), the column codecs, series names, JSON, civil time and text formatting, the version | |
+| `bedside-proto` | The wire protocol (docs/PROTOCOL.md): frames, request and answer codecs, history query results, connecting to a daemon | `net`: TCP addresses |
+
+Every crate has a `test-util` feature with the helpers the other crates'
+tests use (`TmpDir`, the test clock); only `[dev-dependencies]` turn it on.
+Build and test the whole workspace from the root: `cargo build`, `cargo
+test` and `cargo clippy` cover every crate, and `target/release/bedside` is
+where it always was.

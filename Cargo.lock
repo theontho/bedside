@@ -6,9 +6,25 @@ version = 4
 name = "bedside"
 version = "0.2.0"
 dependencies = [
+ "bedside-core",
+ "bedside-proto",
  "hmac",
  "libc",
  "sha2",
+]
+
+[[package]]
+name = "bedside-core"
+version = "0.2.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "bedside-proto"
+version = "0.2.0"
+dependencies = [
+ "bedside-core",
 ]
 
 [[package]]

@@ -2,16 +2,18 @@
 //!
 //! Frame: u32 LE length N, then N bytes: u8 type, payload. All integers LE.
 //! Strings (str16): u16 LE length + bytes.
-use crate::codec::{Corrupt, Put, Reader};
-use crate::store::{Agg, QueryResult, SeriesResult};
-use crate::sys::{AsRawFd, LocalStream, RawFd};
+pub mod query;
+
+use bedside_core::codec::{Corrupt, Put, Reader};
+use bedside_core::sys::{AsRawFd, LocalStream, RawFd};
+pub use query::{Agg, QueryResult, SeriesResult};
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 pub const MAX_FRAME: u32 = 16 << 20;
 pub const MAX_REQUEST: u32 = 1 << 20;
-/// 2: TCP authentication (`a`/`A`, `h`/`K`; see crate::auth)
+/// 2: TCP authentication (`a`/`A`, `h`/`K`; see bedside::auth)
 /// 3: the history query is `c`, answered by `C` (packed buckets), or by
 /// `R` when that is no larger; `q` is gone
 pub const VERSION: u32 = 3;
@@ -20,6 +22,9 @@ pub const MAX_BUCKETS: u64 = 200_000;
 /// Default TCP port of bedside.
 pub const PORT_DEFAULT: u16 = 7777;
 pub const NONE: i32 = i32::MIN;
+
+/// A connection to a TCP address without the `net` feature.
+pub const NO_NET: &str = "this bedside was built without the net feature (no TCP connections or remote hosts)";
 
 pub mod req {
     pub const INFO: u8 = b'i';
@@ -106,7 +111,7 @@ pub fn clamp32(v: i64) -> i32 {
 }
 
 /// Encode a query result ('R').
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 pub fn encode_result(b: &mut Vec<u8>, res: &QueryResult) {
     encode_result_raw(b, res, None)
 }
@@ -528,7 +533,7 @@ pub fn split_host_port(addr: &str, default_port: u16) -> (String, u16) {
 /// the answer must fit in one frame rather than allocate without bound.
 /// The CLI applies the same rule when it reads the data files itself.
 pub fn check_query<N: AsRef<[u8]>>(start: i64, stop: i64, step: u32, names: &[N]) -> Result<(), &'static str> {
-    if !crate::sys::sane_time(start) || !crate::sys::sane_time(stop) || stop <= start {
+    if !bedside_core::sys::sane_time(start) || !bedside_core::sys::sane_time(stop) || stop <= start {
         return Err("BadRange");
     }
     let span = (stop - start) as u64;
@@ -554,11 +559,11 @@ pub fn check_query<N: AsRef<[u8]>>(start: i64, stop: i64, step: u32, names: &[N]
 /// Connect to "unix:/path", "/path", "./path" or "host[:port]" (default port 7777).
 pub fn connect(addr: &str) -> io::Result<Stream> {
     let path = addr.strip_prefix("unix:").unwrap_or(addr);
-    if crate::sys::is_socket_path(path) {
+    if bedside_core::sys::is_socket_path(path) {
         return LocalStream::connect(path).map(Stream::Local);
     }
     if !cfg!(feature = "net") {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, crate::features::NO_NET));
+        return Err(io::Error::new(io::ErrorKind::Unsupported, NO_NET));
     }
     let (host, port) = split_host_port(addr, PORT_DEFAULT);
     let mut last = io::Error::new(io::ErrorKind::NotFound, "no address");
@@ -577,8 +582,8 @@ pub fn connect(addr: &str) -> io::Result<Stream> {
 /// Wait until `fd` is readable or `timeout_ms` passes (-1 = forever).
 /// Returns Ok(false) on timeout.
 pub fn wait_readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
-    let mut pfd = [crate::sys::pollfd(fd, crate::sys::POLLIN)];
-    let r = crate::sys::poll(&mut pfd, timeout_ms);
+    let mut pfd = [bedside_core::sys::pollfd(fd, bedside_core::sys::POLLIN)];
+    let r = bedside_core::sys::poll(&mut pfd, timeout_ms);
     if r < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -919,7 +924,7 @@ mod tests {
         encode_result_compact(&mut c, &res, None);
         assert_eq!((r[4], c[4]), (resp::RESULT, resp::COMPACT));
         let seeds = [r[5..].to_vec(), c[5..].to_vec()];
-        let mut rng = crate::codec::Rng(0xF1EE7);
+        let mut rng = bedside_core::codec::Rng(0xF1EE7);
         let mut decoded = 0;
         for i in 0..100_000u32 {
             let base = &seeds[(i % 2) as usize];

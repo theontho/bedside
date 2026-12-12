@@ -23,7 +23,7 @@ jobs:
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
       - name: Check on rust-version ${{ steps.msrv.outputs.version }}
-        run: cargo check --locked --all-targets
+        run: cargo check --locked --workspace --all-targets
   rust:
     strategy:
       fail-fast: false
@@ -39,16 +39,16 @@ jobs:
       - name: Format
         # rustfmt reads every module whatever its cfg, so one OS is enough
         if: matrix.os == 'ubuntu-latest'
-        run: cargo fmt --check
+        run: cargo fmt --all --check
       - name: Unit tests
         # includes the seeded mutation tests of the parsers of untrusted
         # input (agents/fuzz_tests.rs) and a short run of the chunk fuzzer
         # over freshly sealed chunks (status::tests::fuzz_chunks_over_sealed_chunks)
-        run: cargo test --locked
+        run: cargo test --locked --workspace
       - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Release build
-        run: cargo build --locked --release
+        run: cargo build --locked --release --workspace
       - name: Collector smoke test
         run: ./target/release/bedside bench-sample -n 3
       - name: Daemon smoke test
@@ -77,7 +77,9 @@ jobs:
   features:
     # the supported Cargo feature sets (docs/FEATURES.md), each built,
     # linted and tested; the default set is the rust job above. macOS
-    # checks that each set compiles there too.
+    # checks that each set compiles there too. The features are the
+    # bedside program's (-p bedside), which turns on the library crates'
+    # own; clippy lints every workspace crate the set builds.
     strategy:
       fail-fast: false
       matrix:
@@ -101,9 +103,9 @@ jobs:
           )
           for f in "${sets[@]}"; do
             echo "::group::--no-default-features --features '$f'"
-            cargo clippy --locked --all-targets --no-default-features --features "$f" -- -D warnings
+            cargo clippy --locked -p bedside --all-targets --no-default-features --features "$f" -- -D warnings
             if [ "$RUNNER_OS" = Linux ]; then
-              cargo test --locked --no-default-features --features "$f"
+              cargo test --locked -p bedside --no-default-features --features "$f"
             fi
             echo "::endgroup::"
           done
@@ -114,7 +116,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked --release --no-default-features --features agents
+          cargo build --locked --release -p bedside --no-default-features --features agents
           b=./target/release/bedside
           d=$(mktemp -d)
           : > "$d/empty.toml"

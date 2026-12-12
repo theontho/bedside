@@ -188,6 +188,7 @@ pub fn my_sid() -> Option<String> {
 }
 
 /// A SID as text ("S-1-5-21-...").
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // a SID from the OS, as before the crate split
 pub fn sid_string(sid: *mut std::ffi::c_void) -> Option<String> {
     let mut s: *mut u16 = std::ptr::null_mut();
     // SAFETY: sid is valid; s receives a LocalAlloc'd NUL-terminated string.
@@ -278,7 +279,7 @@ pub fn past_tense(action: &str) -> String {
 /// process (TerminateProcess: Windows has no polite request to send to an
 /// arbitrary process), STOP and CONT suspend and resume it.
 pub fn signal(pid: u32, sig: i32) -> std::io::Result<()> {
-    use crate::procs::sig as s;
+    use crate::sys::sig as s;
     let err = || std::io::Error::last_os_error();
     if sig == s::SIGSTOP || sig == s::SIGCONT {
         let p = Handle::process(pid, PROCESS_SUSPEND_RESUME).ok_or_else(err)?;

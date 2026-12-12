@@ -7,12 +7,13 @@ use std::ops::Deref;
 
 /// Fixed-capacity string formatted on the stack (output is cut at a char
 /// boundary when it does not fit).
-pub(crate) struct SBuf<const N: usize> {
+pub struct SBuf<const N: usize> {
     b: [u8; N],
-    pub(crate) n: usize,
+    pub n: usize,
 }
 
 impl<const N: usize> SBuf<N> {
+    #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         SBuf { b: [0; N], n: 0 }
     }
@@ -46,6 +47,7 @@ impl<const N: usize> fmt::Display for SBuf<N> {
 }
 
 /// `sf!(N, "fmt", args..)` -> `SBuf<N>`.
+#[macro_export]
 macro_rules! sf {
     ($n:literal, $($a:tt)*) => {{
         let mut b = $crate::textfmt::SBuf::<$n>::new();
@@ -54,16 +56,16 @@ macro_rules! sf {
     }};
 }
 
-pub(crate) use sf;
+pub use crate::sf;
 
 /// Compact size in binary units (1024), as outside the TUI. The TUI follows
 /// `base_10_sizes` (`Ctx::human`).
-pub(crate) fn human(n: f64, suffix: &str) -> SBuf<24> {
+pub fn human(n: f64, suffix: &str) -> SBuf<24> {
     human_in(false, n, suffix)
 }
 
 /// Compact size: binary (1024), or SI (1000) when `dec`.
-pub(crate) fn human_in(dec: bool, mut n: f64, suffix: &str) -> SBuf<24> {
+pub fn human_in(dec: bool, mut n: f64, suffix: &str) -> SBuf<24> {
     let base = if dec { 1000.0 } else { 1024.0 };
     let units = if dec { ["B", "k", "M", "G", "T"] } else { ["B", "K", "M", "G", "T"] };
     for (i, u) in units.iter().enumerate() {

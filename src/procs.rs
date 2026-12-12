@@ -28,21 +28,7 @@ use std::fmt::Write as _;
 #[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 
-/// Signal numbers for the signal menu (Windows has no kill(2): see
-/// `crate::win::procs::signal` for what each one does there).
-#[cfg(unix)]
-pub mod sig {
-    pub use libc::{SIGCONT, SIGHUP, SIGINT, SIGKILL, SIGSTOP, SIGTERM};
-}
-#[cfg(windows)]
-pub mod sig {
-    pub const SIGHUP: i32 = 1;
-    pub const SIGINT: i32 = 2;
-    pub const SIGKILL: i32 = 9;
-    pub const SIGTERM: i32 = 15;
-    pub const SIGCONT: i32 = 18;
-    pub const SIGSTOP: i32 = 19;
-}
+pub use crate::sys::sig;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Key {

@@ -1,11 +1,36 @@
-[package]
-name = "bedside"
+# The workspace: the `bedside` program at the root, its library crates
+# under crates/ (docs/FEATURES.md, "Crates").
+[workspace]
+members = ["crates/*"]
+# plain `cargo test`, `cargo clippy` and `cargo build` at the root cover
+# every crate, as they did when bedside was one crate
+default-members = [".", "crates/*"]
+resolver = "3"
+
+[workspace.package]
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-description = "A top-style system monitor with history for Linux, macOS and Windows: a daemon with a columnar time-series store, a TUI, a fleet view and a read-only API"
 repository = "https://github.com/theontho/bedside"
+
+[workspace.dependencies]
+bedside-core = { path = "crates/bedside-core" }
+bedside-proto = { path = "crates/bedside-proto", default-features = false }
+hmac = { version = "0.13", default-features = false }
+# syscalls the std library does not wrap: poll, flock, pread on /proc, termios,
+# ioctl(TIOCGWINSZ), dlopen/dlsym (NVML, IOReport), madvise, sysctl, getifaddrs, Mach
+libc = "0.2"
+sha2 = { version = "0.11", default-features = false }
+
+[package]
+name = "bedside"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "A top-style system monitor with history for Linux, macOS and Windows: a daemon with a columnar time-series store, a TUI, a fleet view and a read-only API"
+repository.workspace = true
 readme = "README.md"
 keywords = ["system-monitor", "tui", "metrics", "daemon", "time-series"]
 categories = ["command-line-utilities", "os"]
@@ -38,18 +63,23 @@ jobs = []
 tui = []
 # the TCP API with token (HMAC) authentication, remote hosts (`--host`,
 # `[hosts]`) and the TUI's fleet view; the local socket or pipe is always on
-net = ["dep:hmac", "dep:sha2"]
+net = ["dep:hmac", "dep:sha2", "bedside-proto/net"]
 # the on-disk store: chunks, WAL, rollups, budgets, the query cache, and
 # reading the files without a daemon. Without it the daemon keeps a short
 # history in memory (src/live.rs)
 storage = []
 
 [dependencies]
-hmac = { version = "0.13", default-features = false, optional = true }
-# syscalls the std library does not wrap: poll, flock, pread on /proc, termios,
-# ioctl(TIOCGWINSZ), dlopen/dlsym (NVML, IOReport), madvise, sysctl, getifaddrs, Mach
-libc = "0.2"
-sha2 = { version = "0.11", default-features = false, optional = true }
+bedside-core.workspace = true
+bedside-proto.workspace = true
+hmac = { workspace = true, optional = true }
+libc.workspace = true
+sha2 = { workspace = true, optional = true }
+
+[dev-dependencies]
+# the test-only helpers of the library crates (TmpDir, the test clock)
+bedside-core = { workspace = true, features = ["test-util"] }
+bedside-proto = { workspace = true, features = ["test-util"] }
 
 [profile.release]
 opt-level = 3
@@ -64,10 +94,13 @@ overflow-checks = true
 [profile.dev]
 opt-level = 1
 
+[lints]
+workspace = true
+
 # Lints that clippy 1.96 reports on code that predates CI running clippy at
 # the root. manual_clamp and neg_cmp_op_on_partial_ord would change NaN
 # handling if "fixed" (clamp passes NaN through; .max().min() does not).
-[lints.clippy]
+[workspace.lints.clippy]
 manual_clamp = "allow"
 neg_cmp_op_on_partial_ord = "allow"
 nonminimal_bool = "allow"
