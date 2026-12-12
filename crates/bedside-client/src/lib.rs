@@ -1415,18 +1415,31 @@ mod tests {
         t.join().unwrap();
         assert!(matches!(r, Err(ConnError::Timeout)), "{r:?}");
         assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
-        // a big answer trickling in past the timeout is not cut off
+        // a big answer trickling in past the timeout is not cut off. The
+        // writer goes on until well past the timeout by its own clock, not
+        // for a number of chunks, so a slow machine cannot end the answer
+        // before the timeout; the gaps it leaves (10 ms asleep) are a
+        // hundredth of the timeout, so only a writer stalled a whole
+        // second could look like a stall (#152: 20 ms gaps against 150 ms
+        // failed once on a busy runner).
+        let timeout = Duration::from_secs(1);
         let (mut s, d) = subscribed();
         let mut d2 = d.try_clone().unwrap();
         let t = std::thread::spawn(move || {
             let mut out = Vec::new();
-            text_answer(&mut out, resp::INFO, &[b'x'; 400]);
-            for c in out.chunks(10) {
-                d2.write_all(c).unwrap();
-                std::thread::sleep(Duration::from_millis(20));
+            text_answer(&mut out, resp::INFO, &[b'x'; 4000]);
+            let t0 = std::time::Instant::now();
+            let mut rest = &out[..];
+            while rest.len() > 1 && t0.elapsed() < timeout * 3 / 2 {
+                d2.write_all(&rest[..1]).unwrap();
+                rest = &rest[1..];
+                std::thread::sleep(Duration::from_millis(10));
             }
+            d2.write_all(rest).unwrap();
         });
-        assert_eq!(s.info_timeout_for_test(Duration::from_millis(150)).unwrap().len(), 400);
+        let t0 = std::time::Instant::now();
+        assert_eq!(s.info_timeout_for_test(timeout).unwrap().len(), 4000);
+        assert!(t0.elapsed() > timeout, "the answer came in {:?}, within the timeout: nothing tested", t0.elapsed());
         t.join().unwrap();
         // a subscribe frame with a second request in it is refused
         let (a, b) = LocalStream::pair().unwrap();
