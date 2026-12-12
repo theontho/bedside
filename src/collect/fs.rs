@@ -168,7 +168,7 @@ fn pick_all(mnts: &[Mnt]) -> Vec<Pick<'_>> {
             let mut used = 0u64;
             avail = u64::MAX;
             for o in mnts[i..].iter().filter(|o| o.key == m.key) {
-                used += o.used;
+                used = used.saturating_add(o.used);
                 avail = avail.min(o.avail);
                 if o.mount.len() < mount.len() {
                     mount = &o.mount;
@@ -435,9 +435,11 @@ mod linux {
                 key: clip(key, PATH_MAX),
                 mount: clip(&mnt, PATH_MAX),
                 zfs,
-                size: st.blocks * bs,
-                avail: st.bavail * bs,
-                used: st.blocks.saturating_sub(st.bfree) * bs,
+                // saturating: FUSE (fuseblk) reports what userspace says,
+                // and an overflow would abort the daemon
+                size: st.blocks.saturating_mul(bs),
+                avail: st.bavail.saturating_mul(bs),
+                used: st.blocks.saturating_sub(st.bfree).saturating_mul(bs),
             });
         }
         out
@@ -560,9 +562,10 @@ mod mac {
                 key: clip(key, PATH_MAX),
                 mount: clip(&mnt, PATH_MAX),
                 zfs: false,
-                size: st.f_blocks * bs,
-                avail: st.f_bavail * bs,
-                used: st.f_blocks.saturating_sub(st.f_bfree) * bs,
+                // saturating: a bogus statfs must not abort the daemon
+                size: st.f_blocks.saturating_mul(bs),
+                avail: st.f_bavail.saturating_mul(bs),
+                used: st.f_blocks.saturating_sub(st.f_bfree).saturating_mul(bs),
             });
         }
         out
@@ -696,6 +699,25 @@ mod tests {
         assert_eq!(m[2].key, "tank");
         assert!(m[2].zfs);
         assert!(seen.borrow().iter().all(|&l| l < 1100));
+    }
+
+    /// Regression (#47): a FUSE mount reporting absurd block counts
+    /// overflowed `blocks * bsize`, aborting the daemon.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn absurd_statfs_sizes_saturate() {
+        let text = "/dev/fuse /mnt/f fuseblk rw 0 0\n";
+        let m = linux::parse_mounts(text, |_| Some(linux::Statfs { bsize: 1 << 20, blocks: u64::MAX, bfree: 0, bavail: u64::MAX / 2 }));
+        assert_eq!((m[0].size, m[0].avail, m[0].used), (u64::MAX, u64::MAX, u64::MAX));
+    }
+
+    /// Regression (#47): summing the used space of a pool's datasets overflowed.
+    #[test]
+    fn zfs_used_sums_saturate() {
+        let mut huge = mnt("tank", "/tank", true, 1, 1, 0);
+        huge.used = u64::MAX;
+        let mnts = [huge, mnt("tank", "/tank/x", true, 1, 1, 1)];
+        assert_eq!(pick_all(&mnts)[0].size, u64::MAX);
     }
 
     /// Regression: "{label}-2" did not fit in 80 bytes and the suffix was

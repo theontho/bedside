@@ -26,6 +26,9 @@ const MAX_DISKS: usize = 16;
 const MAX_TEMPS: usize = 16;
 const SEC: u64 = 1_000_000_000;
 const IOR_EVERY_NS: u64 = 3_900_000_000;
+/// GPU memory (a copy of the AGX PerformanceStatistics dictionary, ~20 us)
+/// is read about every 5 s and held in between: it changes slowly.
+const GMEM_EVERY_NS: u64 = 4_900_000_000;
 const PROF_NAMES: [&str; 10] = ["scan", "cpu", "mem", "net", "disk", "ioreport", "battery", "temps", "thermal", "procs"];
 
 struct Net {
@@ -123,6 +126,144 @@ struct Ior {
     chans: Cf,
     prev: Option<Cf>,
     prev_ns: u64,
+    /// What each channel of a delta sample is, by position, so the strings
+    /// are read once per subscription rather than every sample.
+    slots: Vec<ChanSlot>,
+}
+
+/// What `sample_power` does with an IOReport channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChanKind {
+    Skip,
+    Cpu,
+    Gpu,
+    /// per-GPU energy (GPU0 ...), used when there is no "GPU Energy"
+    GpuN,
+    Ane,
+    Dram,
+    /// GPU performance-state residency
+    GpuPh,
+}
+
+fn classify_channel(group: &str, name: &str) -> ChanKind {
+    if group == "Energy Model" {
+        // skip the per-state "DTL" breakdowns
+        if name.contains("DTL") {
+            ChanKind::Skip
+        } else if name == "CPU Energy" {
+            ChanKind::Cpu
+        } else if name == "GPU Energy" {
+            ChanKind::Gpu
+        } else if name.starts_with("GPU") && !name.starts_with("GPU SRAM") {
+            ChanKind::GpuN
+        } else if name.starts_with("ANE") {
+            ChanKind::Ane
+        } else if name.starts_with("DRAM") {
+            ChanKind::Dram
+        } else {
+            ChanKind::Skip
+        }
+    } else if group == "GPU Stats" && name == "GPUPH" {
+        ChanKind::GpuPh
+    } else {
+        ChanKind::Skip
+    }
+}
+
+/// GPU performance states that count as busy.
+fn gpu_state_busy(st: &str) -> bool {
+    st != "OFF" && st != "IDLE" && st != "DOWN"
+}
+
+/// A channel's classification, keyed by the (retained, so the addresses stay
+/// theirs) group, name and unit strings it was made from. IOReport hands
+/// out the same string objects every sample, so a pointer compare confirms
+/// the slot; anything else is classified again from the strings.
+struct ChanSlot {
+    keys: [Option<Cf>; 3],
+    kind: ChanKind,
+    /// energy unit divisor (to joules)
+    div: f64,
+    /// GPUPH: each state's name and whether it counts as busy
+    states: Vec<(Option<Cf>, bool)>,
+}
+
+fn same(k: &Option<Cf>, p: CFTypeRef) -> bool {
+    k.as_ref().map_or(std::ptr::null(), Cf::ptr) == p
+}
+
+/// Joules per channel kind and GPU busy/all residency from one delta sample.
+#[derive(Debug, Default, PartialEq)]
+struct PowerDelta {
+    cpu_j: f64,
+    gpu_j: f64,
+    ane_j: f64,
+    dram_j: f64,
+    gpu0_j: f64,
+    have_gpu_energy: bool,
+    gpu_busy: f64,
+    gpu_all: f64,
+}
+
+/// Sum a delta sample's channels (`items`), classifying each channel once
+/// and reusing that through `slots`.
+fn power_delta(r: &d::IOReport, items: &[CFTypeRef], slots: &mut Vec<ChanSlot>) -> PowerDelta {
+    let mut out = PowerDelta::default();
+    slots.truncate(items.len());
+    let (mut buf, mut buf2) = ([0u8; 256], [0u8; 256]);
+    for (i, &it) in items.iter().enumerate() {
+        // SAFETY: it is a channel dictionary from the delta sample; Get rule.
+        let keys = unsafe { [(r.channel_get_group)(it), (r.channel_get_channel_name)(it), (r.channel_get_unit_label)(it)] };
+        if slots.get(i).is_none_or(|sl| !sl.keys.iter().zip(keys).all(|(k, p)| same(k, p))) {
+            let kind = classify_channel(d::to_str(keys[0], &mut buf), d::to_str(keys[1], &mut buf2));
+            let div = energy_div(d::to_str(keys[2], &mut buf));
+            let sl = ChanSlot { keys: keys.map(Cf::retain), kind, div, states: Vec::new() };
+            if i < slots.len() {
+                slots[i] = sl;
+            } else {
+                slots.push(sl);
+            }
+        }
+        let sl = &mut slots[i];
+        let div = sl.div;
+        let j = || {
+            // SAFETY: an Energy Model channel is a simple (integer) channel.
+            unsafe { (r.simple_get_integer_value)(it, 0) as f64 / div }
+        };
+        match sl.kind {
+            ChanKind::Skip => {}
+            ChanKind::Cpu => out.cpu_j += j(),
+            ChanKind::Gpu => {
+                out.gpu_j += j();
+                out.have_gpu_energy = true;
+            }
+            ChanKind::GpuN => out.gpu0_j += j(),
+            ChanKind::Ane => out.ane_j += j(),
+            ChanKind::Dram => out.dram_j += j(),
+            ChanKind::GpuPh => {
+                // SAFETY: GPUPH is a state channel; indices stay below its count.
+                let n = unsafe { (r.state_get_count)(it) }.max(0) as usize;
+                sl.states.truncate(n);
+                for k in 0..n {
+                    // SAFETY: as above.
+                    let (res, st) = unsafe { ((r.state_get_residency)(it, k as i32) as f64, (r.state_get_name_for_index)(it, k as i32)) };
+                    if sl.states.get(k).is_none_or(|(c, _)| !same(c, st)) {
+                        let e = (Cf::retain(st), gpu_state_busy(d::to_str(st, &mut buf)));
+                        if k < sl.states.len() {
+                            sl.states[k] = e;
+                        } else {
+                            sl.states.push(e);
+                        }
+                    }
+                    out.gpu_all += res;
+                    if sl.states[k].1 {
+                        out.gpu_busy += res;
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 struct Temps {
@@ -240,6 +381,9 @@ pub struct Mac {
     smc_gpu_temp: Vec<(u32, [u32; 2])>,
     hid_has_mtr: [bool; 2],
     agx: io_object_t,
+    /// last GPU memory read (mono ns) and its [in use, allocated] bytes
+    gmem_ns: u64,
+    gmem_last: Option<[i64; 2]>,
     k_perf: Cf,
     k_gin: Cf,
     k_galloc: Cf,
@@ -414,6 +558,8 @@ impl Mac {
             smc_gpu_temp: Vec::new(),
             hid_has_mtr: [false; 2],
             agx: 0,
+            gmem_ns: 0,
+            gmem_last: None,
             k_perf: d::cfstr("PerformanceStatistics"),
             k_gin: d::cfstr("In use system memory"),
             k_galloc: d::cfstr("Alloc system memory"),
@@ -513,8 +659,7 @@ impl Mac {
             let keep = Cf::new(unsafe { d::CFArrayCreateMutable(std::ptr::null(), 0, &d::kCFTypeArrayCallBacks) })?;
             for it in d::array_items(arr) {
                 // SAFETY: it is an IOReport channel dictionary; Get rule (borrowed).
-                let name = d::to_string(unsafe { (r.channel_get_channel_name)(it) });
-                if want_channel(&name) {
+                if want_channel(d::to_str(unsafe { (r.channel_get_channel_name)(it) }, &mut [0; 256])) {
                     // SAFETY: keep is a mutable CFArray retaining its values.
                     unsafe { d::CFArrayAppendValue(keep.ptr(), it) };
                 }
@@ -529,7 +674,7 @@ impl Mac {
         if sub.is_null() {
             return None;
         }
-        Some(Ior { r, sub, chans: ch, prev: None, prev_ns: 0 })
+        Some(Ior { r, sub, chans: ch, prev: None, prev_ns: 0, slots: Vec::new() })
     }
 
     fn init_temps(&mut self) -> Option<Temps> {
@@ -693,7 +838,7 @@ impl Mac {
         // Options 3 = kIORegistryIterateRecursively | kIORegistryIterateParents.
         let pc = unsafe { d::IORegistryEntrySearchCFProperty(obj, c"IOService".as_ptr(), self.k.protocol.ptr(), std::ptr::null(), 3) };
         let Some(pc) = Cf::new(pc) else { return false };
-        d::to_string(d::dict_get(pc.ptr(), &self.k.interconnect)) == "Virtual Interface"
+        d::to_str(d::dict_get(pc.ptr(), &self.k.interconnect), &mut [0; 256]) == "Virtual Interface"
     }
 
     fn disk_has_io(&self, obj: io_object_t) -> bool {
@@ -758,7 +903,7 @@ impl Mac {
         // missing or fails to read this sample
         let sys_from_smc = self.sample_smc(s);
         self.sample_battery(s, sys_from_smc);
-        self.sample_gpu_mem(s);
+        self.sample_gpu_mem(s, now_ns);
         self.prof.mark(6, &mut pt);
         if self.last_slow == 0 || now_ns - self.last_slow >= 10 * SEC {
             self.last_slow = now_ns;
@@ -978,51 +1123,11 @@ impl Mac {
         let cur = ior.prev.as_ref().map_or(std::ptr::null(), Cf::ptr);
         // SAFETY: two sample dictionaries from the same subscription; result is +1.
         let Some(delta) = Cf::new(unsafe { (r.create_samples_delta)(prev.ptr(), cur, std::ptr::null()) }) else { return };
-        let arr = d::dict_get(delta.ptr(), &self.k.channels);
-        let (mut cpu_j, mut gpu_j, mut ane_j, mut dram_j, mut gpu0_j) = (0.0, 0.0, 0.0, 0.0, 0.0);
-        let (mut gpu_busy, mut gpu_all) = (0.0, 0.0);
-        let mut have_gpu_energy = false;
-        for it in d::array_items(arr) {
-            // SAFETY: it is a channel dictionary from the delta sample; Get rule.
-            let (grp, name) = unsafe { (d::to_string((r.channel_get_group)(it)), d::to_string((r.channel_get_channel_name)(it))) };
-            if grp == "Energy Model" {
-                // skip the per-state "DTL" breakdowns quickly
-                if name.contains("DTL") {
-                    continue;
-                }
-                // SAFETY: it is a simple (integer) Energy Model channel.
-                let (unit, v) = unsafe { (d::to_string((r.channel_get_unit_label)(it)), (r.simple_get_integer_value)(it, 0)) };
-                let j = energy_j(v as f64, &unit);
-                if name == "CPU Energy" {
-                    cpu_j += j;
-                } else if name == "GPU Energy" {
-                    gpu_j += j;
-                    have_gpu_energy = true;
-                } else if name.starts_with("GPU") && !name.starts_with("GPU SRAM") {
-                    gpu0_j += j;
-                } else if name.starts_with("ANE") {
-                    ane_j += j;
-                } else if name.starts_with("DRAM") {
-                    dram_j += j;
-                }
-            } else if grp == "GPU Stats" && name == "GPUPH" {
-                // SAFETY: GPUPH is a state channel; indices stay below its count.
-                unsafe {
-                    for k in 0..(r.state_get_count)(it) {
-                        let res = (r.state_get_residency)(it, k) as f64;
-                        let st = d::to_string((r.state_get_name_for_index)(it, k));
-                        gpu_all += res;
-                        if st != "OFF" && st != "IDLE" && st != "DOWN" {
-                            gpu_busy += res;
-                        }
-                    }
-                }
-            }
-        }
-        if !have_gpu_energy {
-            gpu_j = gpu0_j;
-        }
-        let util = (gpu_all > 0.0).then(|| 100.0 * gpu_busy / gpu_all);
+        let items = d::array_items(d::dict_get(delta.ptr(), &self.k.channels));
+        let p = power_delta(&r, &items, &mut ior.slots);
+        let gpu_j = if p.have_gpu_energy { p.gpu_j } else { p.gpu0_j };
+        let util = (p.gpu_all > 0.0).then(|| 100.0 * p.gpu_busy / p.gpu_all);
+        let (cpu_j, ane_j, dram_j) = (p.cpu_j, p.ane_j, p.dram_j);
         self.power_last = [Some(cpu_j / dt), Some(gpu_j / dt), Some(ane_j / dt), Some(dram_j / dt), util];
     }
 
@@ -1280,19 +1385,25 @@ impl Mac {
     }
 
     /// Unified memory the GPU has in use / has allocated (bytes -> MiB).
-    fn sample_gpu_mem(&self, s: &mut Sample) {
+    fn sample_gpu_mem(&mut self, s: &mut Sample, now_ns: u64) {
         if self.agx == 0 {
             return;
         }
-        let Some(ps) = d::io_property(self.agx, &self.k_perf) else { return };
-        let (Some(used), Some(alloc)) = (d::dict_i64(ps.ptr(), &self.k_gin), d::dict_i64(ps.ptr(), &self.k_galloc)) else {
-            return;
-        };
-        if used < 0 || alloc <= 0 {
-            return;
+        if self.gmem_ns == 0 || now_ns.saturating_sub(self.gmem_ns) >= GMEM_EVERY_NS {
+            self.gmem_ns = now_ns;
+            self.gmem_last = self.read_gpu_mem();
         }
-        s.set(self.id.gmem, used >> 20);
-        s.set(self.id.gmemt, alloc >> 20);
+        if let Some([used, alloc]) = self.gmem_last {
+            s.set(self.id.gmem, used >> 20);
+            s.set(self.id.gmemt, alloc >> 20);
+        }
+    }
+
+    /// GPU memory in use and allocated (bytes), from one registry copy.
+    fn read_gpu_mem(&self) -> Option<[i64; 2]> {
+        let ps = d::io_property(self.agx, &self.k_perf)?;
+        let (used, alloc) = (d::dict_i64(ps.ptr(), &self.k_gin)?, d::dict_i64(ps.ptr(), &self.k_galloc)?);
+        (used >= 0 && alloc > 0).then_some([used, alloc])
     }
 
     fn sample_battery(&self, s: &mut Sample, sys_from_smc: bool) {
@@ -1481,12 +1592,18 @@ fn want_channel(name: &str) -> bool {
         && (name == "CPU Energy" || name == "GPU Energy" || name == "GPUPH" || name.starts_with("ANE") || name.starts_with("DRAM") || name == "GPU0")
 }
 
-fn energy_j(v: f64, unit: &str) -> f64 {
+/// What an IOReport energy counter in `unit` is divided by for joules.
+fn energy_div(unit: &str) -> f64 {
     match unit {
-        "uJ" => v / 1e6,
-        "nJ" => v / 1e9,
-        _ => v / 1e3, // mJ and unlabelled
+        "uJ" => 1e6,
+        "nJ" => 1e9,
+        _ => 1e3, // mJ and unlabelled
     }
+}
+
+#[cfg(test)]
+fn energy_j(v: f64, unit: &str) -> f64 {
+    v / energy_div(unit)
 }
 
 /// Sensor product name -> kind, for Apple Silicon generations seen so far:
@@ -1700,5 +1817,196 @@ mod tests {
         for (name, ns) in m.profile() {
             println!("  {name:<9} {:.1} us", ns as f64 / n as f64 / 1e3);
         }
+    }
+
+    #[test]
+    fn channel_classification() {
+        use ChanKind::*;
+        let em = |n| classify_channel("Energy Model", n);
+        assert_eq!(em("CPU Energy"), Cpu);
+        assert_eq!(em("GPU Energy"), Gpu);
+        assert_eq!(em("GPU0"), GpuN);
+        assert_eq!(em("GPU SRAM0"), Skip);
+        assert_eq!(em("ANE0"), Ane);
+        assert_eq!(em("DRAM0"), Dram);
+        assert_eq!(em("CPU Energy DTL"), Skip);
+        assert_eq!(em("GPU0 DTL"), Skip);
+        assert_eq!(em("ECPU0"), Skip);
+        assert_eq!(classify_channel("GPU Stats", "GPUPH"), GpuPh);
+        assert_eq!(classify_channel("GPU Stats", "GPU0"), Skip);
+        assert_eq!(classify_channel("Energy Model", "GPUPH"), GpuN, "an energy channel by that name is energy");
+        assert!(!gpu_state_busy("OFF") && !gpu_state_busy("IDLE") && !gpu_state_busy("DOWN"));
+        assert!(gpu_state_busy("P1") && gpu_state_busy(""));
+        assert_eq!(energy_div("nJ"), 1e9);
+    }
+
+    fn live_delta(m: &Mac) -> Option<(Cf, d::IOReport)> {
+        let ior = m.ior.as_ref()?;
+        let r = ior.r;
+        // SAFETY: as in sample_power.
+        let a = Cf::new(unsafe { (r.create_samples)(ior.sub, ior.chans.ptr(), std::ptr::null()) })?;
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // SAFETY: as in sample_power.
+        let b = Cf::new(unsafe { (r.create_samples)(ior.sub, ior.chans.ptr(), std::ptr::null()) })?;
+        // SAFETY: as in sample_power.
+        Some((Cf::new(unsafe { (r.create_samples_delta)(a.ptr(), b.ptr(), std::ptr::null()) })?, r))
+    }
+
+    /// The pre-cache classification, reading every string every sample.
+    fn power_delta_strings(r: &d::IOReport, items: &[CFTypeRef]) -> PowerDelta {
+        let mut o = PowerDelta::default();
+        for &it in items {
+            // SAFETY: channel dictionaries of a delta sample.
+            let (grp, name) = unsafe { (d::to_string((r.channel_get_group)(it)), d::to_string((r.channel_get_channel_name)(it))) };
+            if grp == "Energy Model" {
+                if name.contains("DTL") {
+                    continue;
+                }
+                // SAFETY: as above.
+                let (unit, v) = unsafe { (d::to_string((r.channel_get_unit_label)(it)), (r.simple_get_integer_value)(it, 0)) };
+                let j = energy_j(v as f64, &unit);
+                if name == "CPU Energy" {
+                    o.cpu_j += j;
+                } else if name == "GPU Energy" {
+                    o.gpu_j += j;
+                    o.have_gpu_energy = true;
+                } else if name.starts_with("GPU") && !name.starts_with("GPU SRAM") {
+                    o.gpu0_j += j;
+                } else if name.starts_with("ANE") {
+                    o.ane_j += j;
+                } else if name.starts_with("DRAM") {
+                    o.dram_j += j;
+                }
+            } else if grp == "GPU Stats" && name == "GPUPH" {
+                // SAFETY: as above.
+                unsafe {
+                    for k in 0..(r.state_get_count)(it) {
+                        let res = (r.state_get_residency)(it, k) as f64;
+                        let st = d::to_string((r.state_get_name_for_index)(it, k));
+                        o.gpu_all += res;
+                        if st != "OFF" && st != "IDLE" && st != "DOWN" {
+                            o.gpu_busy += res;
+                        }
+                    }
+                }
+            }
+        }
+        o
+    }
+
+    /// The cached classification sums the same joules and residencies as
+    /// reading every string, on first use, on reuse and after a stale slot.
+    #[test]
+    fn power_delta_matches_strings() {
+        let mut reg = Registry::new();
+        let m = Mac::new(&mut reg).expect("collector");
+        let Some((delta, r)) = live_delta(&m) else { return };
+        let items = d::array_items(d::dict_get(delta.ptr(), &m.k.channels));
+        let want = power_delta_strings(&r, &items);
+        let mut slots = Vec::new();
+        assert_eq!(power_delta(&r, &items, &mut slots), want);
+        assert_eq!(slots.len(), items.len());
+        assert!(slots.iter().any(|s| s.kind == ChanKind::Cpu), "CPU Energy subscribed");
+        assert_eq!(power_delta(&r, &items, &mut slots), want, "reused slots");
+        // slots from another channel order are noticed and redone
+        slots.rotate_left(1);
+        for sl in &mut slots {
+            sl.states.reverse();
+        }
+        assert_eq!(power_delta(&r, &items, &mut slots), want, "stale slots");
+        assert_eq!(power_delta(&r, &items[1..], &mut slots), power_delta_strings(&r, &items[1..]), "fewer channels");
+    }
+
+    /// GPU memory is read every ~5 s and the last read is reported in between.
+    #[test]
+    fn gpu_mem_held_between_reads() {
+        let mut reg = Registry::new();
+        let mut m = Mac::new(&mut reg).expect("collector");
+        if m.agx == 0 {
+            return;
+        }
+        let mut s = Sample::new();
+        let mut at = |m: &mut Mac, t: u64| {
+            s.reset(reg.count(), 0);
+            m.sample_gpu_mem(&mut s, t);
+            (s.get(m.id.gmem), s.get(m.id.gmemt))
+        };
+        let first = at(&mut m, 100 * SEC);
+        let real = m.read_gpu_mem().expect("AGX PerformanceStatistics");
+        assert_eq!(first.1, real[1] >> 20);
+        // a marker value shows whether the registry is read again
+        m.gmem_last = Some([7 << 20, 9 << 20]);
+        for t in [101, 102, 103, 104] {
+            assert_eq!(at(&mut m, t * SEC), (7, 9), "held at {t} s");
+        }
+        let again = at(&mut m, 105 * SEC);
+        assert_eq!(again.1, real[1] >> 20, "read again after 5 s");
+        assert_eq!(m.gmem_ns, 105 * SEC);
+        // a failed read reports nothing rather than an old value
+        m.gmem_last = None;
+        assert_eq!(at(&mut m, 106 * SEC), (crate::series::MISSING, crate::series::MISSING));
+    }
+
+    /// CPU per call of the parts sampled on the collector's tick:
+    /// `cargo test --release call_costs -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn call_costs() {
+        fn per(n: u32, mut f: impl FnMut()) -> f64 {
+            let t0 = thread_cpu_ns();
+            for _ in 0..n {
+                f();
+            }
+            (thread_cpu_ns() - t0) as f64 / n as f64 / 1e3
+        }
+        let mut reg = Registry::new();
+        let m = Mac::new(&mut reg).expect("collector");
+        let n = 2000;
+        println!(
+            "AGX PerformanceStatistics read: {:.2} us",
+            per(n, || {
+                std::hint::black_box(m.read_gpu_mem());
+            })
+        );
+        for dk in &m.disks {
+            println!(
+                "disk_stats {}: {:.2} us",
+                dk.name,
+                per(n, || {
+                    std::hint::black_box(m.disk_stats(dk.obj));
+                })
+            );
+        }
+        let Some((delta, r)) = live_delta(&m) else { return };
+        let items = d::array_items(d::dict_get(delta.ptr(), &m.k.channels));
+        println!("IOReport channels: {}", items.len());
+        println!(
+            "power loop, strings: {:.2} us",
+            per(n, || {
+                std::hint::black_box(power_delta_strings(&r, &items));
+            })
+        );
+        let mut slots = Vec::new();
+        println!(
+            "power loop, cached: {:.2} us",
+            per(n, || {
+                std::hint::black_box(power_delta(&r, &items, &mut slots));
+            })
+        );
+        let mut buf = [0u8; 256];
+        // SAFETY: a channel dictionary of the delta.
+        let name = unsafe { (r.channel_get_channel_name)(items[0]) };
+        println!(
+            "to_string: {:.3} us",
+            per(n * 10, || {
+                std::hint::black_box(d::to_string(name));
+            })
+        );
+        println!(
+            "to_str: {:.3} us",
+            per(n * 10, || {
+                std::hint::black_box(d::to_str(name, &mut buf).len());
+            })
+        );
     }
 }

@@ -1,0 +1,284 @@
+//! Drawing shared by every view: the frame, its overlays and footer, and
+//! the sub-views' list scrolling and titles.
+
+use super::*;
+
+/// A sub-view's list scrolled by arrows, PgUp/PgDn, Home/End, the wheel:
+/// the first item shown, and the limit and page size the last frame found
+/// (drawing takes `&self`, hence the cells).
+#[derive(Default)]
+pub(crate) struct ListScroll {
+    pub first: usize,
+    max: Cell<usize>,
+    page: Cell<usize>,
+}
+
+impl ListScroll {
+    /// The first item to draw for `items` items, `room` of them fitting;
+    /// remembered for nav().
+    pub fn layout(&self, items: usize, room: usize) -> usize {
+        let max = items.saturating_sub(room);
+        self.max.set(max);
+        self.page.set(room.max(1));
+        self.first.min(max)
+    }
+
+    pub fn nav(&mut self, n: Nav) -> bool {
+        let (max, page) = (self.max.get(), self.page.get());
+        let old = self.first.min(max);
+        self.first = match n {
+            Nav::Up => old.saturating_sub(1),
+            Nav::Down => (old + 1).min(max),
+            Nav::PageUp => old.saturating_sub(page),
+            Nav::PageDown => (old + page).min(max),
+            Nav::Home => 0,
+            Nav::End => max,
+        };
+        self.first != old
+    }
+}
+
+/// " ▲ 3 ▼ 12 more ": items above and below the shown ones ("" when all fit).
+pub(crate) fn more_tag(first: usize, shown: usize, items: usize) -> SBuf<40> {
+    let below = items.saturating_sub(first + shown);
+    match (first, below) {
+        (0, 0) => sf!(40, ""),
+        (a, 0) => sf!(40, " ▲ {a} more "),
+        (0, b) => sf!(40, " ▼ {b} more "),
+        (a, b) => sf!(40, " ▲ {a} ▼ {b} more "),
+    }
+}
+
+/// The way back from a sub-view: the touch dock on a phone, else the
+/// footer's "j back".
+fn subview_back(cx: &btop::Ctx, s: &mut Screen, back: u8, hits: &mut Hits) {
+    if s.w < btop::BARE_BELOW && s.h >= 16 {
+        let lbl = [back];
+        btop::draw_subview_dock(cx, s, std::str::from_utf8(&lbl).unwrap_or("?"), "BACK", back, hits);
+    } else if s.w >= 6 && s.back[(s.h - 1) * s.w..][..6].iter().map(|c| c.ch).eq(std::iter::once(back as char).chain(" back".chars())) {
+        hits.add(0, s.h - 1, 6, 1, Act::Key(back));
+    }
+}
+
+/// A sub-view's title line: "host · jobs", and " · cached 12s ago" while
+/// it shows a cached answer (`cached_at` != 0). Returns the columns used.
+pub(crate) fn view_title(s: &mut Screen, host: &str, view: &str, cached_at: i64) -> usize {
+    let w = s.w;
+    let hl = s.text(0, 0, host, Style::BOLD, w);
+    let mut x = hl + s.text(hl, 0, view, Style::DIM, w.saturating_sub(hl));
+    if cached_at != 0 {
+        let a = (sys::now() - cached_at).max(0);
+        x += s.text(x, 0, &sf!(48, " · cached {a}s ago"), Style::DIM, w.saturating_sub(x));
+    }
+    x
+}
+
+/// A rule across the screen on row y with a bold title: "── running 2 ───".
+pub(crate) fn section_rule(s: &mut Screen, y: usize, title: &str) {
+    let w = s.w;
+    s.repeat(0, y, '─', w, Style::DIM);
+    s.text(2.min(w), y, title, Style::BOLD, w.saturating_sub(2));
+}
+
+impl State<'_> {
+    pub(super) fn draw(&mut self, s: &mut Screen) {
+        // the palette and options this frame is drawn with: copied once, so
+        // drawing borrows them while it changes the rest of the state
+        let (th, o) = (*self.look.theme(), *self.look.opts());
+        let cx = &btop::Ctx::new(&th, &o, self.privacy);
+        // `?` over whichever view is shown (not over the touch menu, nor a
+        // window too small for any view)
+        let full = self.draw_view(cx, s);
+        // the storage page captures keys, so it shows even over "too small"
+        if (full && self.show_help) || (self.show_storage && (full || !self.show_menu)) {
+            self.draw_overlays(cx, s);
+        }
+        if let Some((agents, buf)) = &self.days_prompt
+            && s.h > 1
+        {
+            let y = s.h - 1;
+            for x in 0..s.w {
+                s.put(x, y, ' ', Style::PLAIN);
+            }
+            let fleet_period = self.show_fleet && !self.show_agents && !self.show_jobs && self.fleet.as_ref().is_some_and(|f| f.period_on);
+            let what = if fleet_period {
+                "the fleet's totals"
+            } else if *agents {
+                "agent totals"
+            } else {
+                "jobs"
+            };
+            let line = format!("{what} over the last {buf}\u{2588} days · Enter sets · Esc cancels (1-{})", btheme::MAX_DAYS);
+            s.text(0, y, &line, Style::BOLD, s.w);
+        }
+        // after every overlay, dock and menu: no cell keeps the terminal's
+        // own colours while the theme paints the rest
+        btop::paint_theme(cx, s);
+    }
+
+    /// Draw the view; false when the window is too small for it or the
+    /// touch menu is shown (nothing to put the help over).
+    fn draw_view(&mut self, cx: &btop::Ctx, s: &mut Screen) -> bool {
+        s.clear();
+        self.scr_w = s.w;
+        self.scr_h = s.h;
+        self.hits.clear();
+        // only the btop host view has a page taller than the window
+        self.vmax = 0;
+        self.vpage = 0;
+        self.procs_on_screen = false;
+        // the boxes drawn below ask again: none shown (jobs, fleet,
+        // `o`, too small) means no process or sensor requests
+        self.pv.want_procs = false;
+        self.pv.want_sensors = false;
+        let tiny = if !self.show_jobs && !self.show_agents { s.w < 16 || s.h < 2 } else { s.w < 20 || s.h < 5 };
+        if tiny {
+            s.text(0, 0, "bedside: too small", Style::DIM, s.w);
+            return false;
+        }
+        if self.show_menu {
+            btop::draw_touch_menu(self, cx, s);
+            return false;
+        }
+        if self.show_fleet
+            && (self.show_agents || self.show_jobs)
+            && let Some(f) = self.fleet.as_mut()
+        {
+            // every host's agents or jobs
+            fleet::draw_sub(f, cx, s);
+            subview_back(cx, s, if self.show_agents { b'a' } else { b'j' }, &mut self.hits);
+            return true;
+        }
+        if self.show_fleet
+            && let Some(f) = self.fleet.as_mut()
+        {
+            fleet::draw(f, cx, s, &self.status, Some(&mut self.hits));
+            if s.w < btop::BARE_BELOW && s.h >= 16 {
+                btop::draw_subview_dock(cx, s, "f", "HOST", b'f', &mut self.hits);
+            }
+            return true;
+        }
+        if self.show_agents || self.show_jobs {
+            if let Some(lm) = self.loading_msg().filter(|_| self.connecting) {
+                s.text(0, 0, &self.host_name(), Style::BOLD, s.w);
+                s.text(0, 2, &lm, Style::DIM, s.w);
+                return true;
+            }
+            let back = if self.show_agents {
+                // the daemon answers `g` when its info has `agents=`
+                let supported = self.info.get("host").map(|_| self.info.get("agents").is_some());
+                let zm = agentsview::Zoom {
+                    mode: self.mode,
+                    offset: self.offset,
+                    tracks: if self.zoomed() && self.z.n > 0 { Some((&self.tracks, self.z.n)) } else { None },
+                };
+                self.agents.draw(cx, s, &self.host_name(), self.conn.is_some(), supported, &zm);
+                b'a'
+            } else {
+                // the daemon advertises job tracking with jobs=1, jobs=0 when
+                // it is off in its config; only judge once the host's info
+                // has arrived
+                let tracked = self.info.get("host").map(|_| self.info.get("jobs") == Some("1"));
+                let macos = self.info.get("os") == Some("macos");
+                let cur = self.info.get("currency").unwrap_or("$");
+                self.jobs.groups_supported = self.info.get("job_groups") == Some("1");
+                self.jobs.draw(cx, s, &self.host_name(), self.conn.is_some(), tracked, self.info.num("price_per_kwh"), cur, macos);
+                b'j'
+            };
+            subview_back(cx, s, back, &mut self.hits);
+            return true;
+        }
+        btop::draw(self, cx, s);
+        true
+    }
+
+    /// The `?` overlay or the storage page, over whichever view is shown.
+    fn draw_overlays(&mut self, cx: &btop::Ctx, s: &mut Screen) {
+        let mut hits = std::mem::take(&mut self.hits);
+        if self.show_storage {
+            let figs = storageview::from_info(|k| self.info.get(k).map(str::to_string));
+            let local = self.is_local_host() && self.storage.edit.is_some();
+            storageview::draw(&self.storage, cx, s, &mut hits, &self.host_name(), local, figs);
+        } else if self.show_help {
+            btop::draw_help_overlay(self, cx, s, &mut hits);
+        }
+        self.hits = hits;
+    }
+
+    pub(super) fn footer(&mut self, cx: &btop::Ctx, s: &mut Screen, y: usize, w: usize) {
+        if y >= s.h {
+            return;
+        }
+        // Narrow mobile screens with a 3-row dock reserved get giant thumb buttons
+        if w < btop::BARE_BELOW && s.h.saturating_sub(y) >= 3 {
+            let mut hits = std::mem::take(&mut self.hits);
+            btop::draw_touch_dock(self, cx, s, y, w, &mut hits);
+            self.hits = hits;
+            return;
+        }
+        // a page taller than the window: rows above and below, kept in view
+        let up = if self.vscroll > 0 { sf!(24, "▲ {} rows", self.vscroll) } else { SBuf::new() };
+        let down = if self.vscroll < self.vmax { sf!(24, "▼ {} rows", self.vmax - self.vscroll) } else { SBuf::new() };
+        if !self.status.is_empty() {
+            let segs =
+                [Hint::new(&self.status).styled(Style::fg(Color::Yellow)), Hint::act(&up, Act::Nav(Nav::PageUp)), Hint::act(&down, Act::Nav(Nav::PageDown))];
+            input::hint_line(s, y, w, &segs, 1, Some(&mut self.hits));
+            return;
+        }
+        if w < 72 {
+            // Compact touch/phone footer: every key view and control fits in
+            // ~45 columns with generous tap targets so no keyboard is needed.
+            let up_m = if self.vscroll > 0 { sf!(16, "▲{}", self.vscroll) } else { SBuf::new() };
+            let dn_m = if self.vscroll < self.vmax { sf!(16, "▼{}", self.vmax - self.vscroll) } else { SBuf::new() };
+            let segs = [
+                Hint::act(if self.hosts.len() > 1 { "flt" } else { "" }, Act::Key(b'f')),
+                Hint::act(if self.hosts.len() > 1 { " host" } else { "" }, Act::Key(b'\t')).joined(),
+                Hint::act(if self.hosts.len() > 1 { " job" } else { "job" }, Act::Key(b'j')).joined(),
+                Hint::act(" ag", Act::Key(b'a')).joined(),
+                Hint::act(" +", Act::Key(b'+')).joined(),
+                Hint::act(" -", Act::Key(b'-')).joined(),
+                Hint::act(" ←", Act::Key(b'h')).joined(),
+                Hint::act(" →", Act::Key(b'l')).joined(),
+                Hint::act(if self.mode != Mode::Live { " live" } else { "" }, Act::Key(b'L')).joined(),
+                Hint::act(" ?", Act::Key(b'?')).joined(),
+                Hint::act(&up_m, Act::Nav(Nav::PageUp)),
+                Hint::act(&dn_m, Act::Nav(Nav::PageDown)),
+            ];
+            input::hint_line(s, y, w, &segs, segs.len() - 2, Some(&mut self.hits));
+            return;
+        }
+        let m = self.mode.name();
+        let mode = if self.offset > 0 { sf!(32, "{m} -{}h", self.offset.div_euclid(3600)) } else { sf!(32, "{m}") };
+        let ivl = if cx.o.update_ms > 0 { btheme::rate_label(cx.o.update_ms, self.interval_s) } else { sf!(32, "{}s", self.interval_s) };
+        let sync = if self.net_sync { "s unsync" } else { "s sync" };
+        let panels_hint = if btop::kind_of(self.scr_w, self.scr_h) != btop::Kind::Ticker { "1-8 panels" } else { "" };
+        let pv = match cx.privacy {
+            0 => "p privacy",
+            1 => "p privacy:names",
+            _ => "p privacy:all",
+        };
+        let segs = [
+            Hint::new("q quits"),
+            Hint::new(&mode),
+            Hint::act("+", Act::Key(b'+')),
+            Hint::new("/").joined(),
+            Hint::act("-", Act::Key(b'-')).joined(),
+            Hint::new(" zoom").joined(),
+            Hint::act("←", Act::Key(b'h')),
+            Hint::act("→", Act::Key(b'l')).joined(),
+            Hint::new(" scroll").joined(),
+            Hint::act(sync, Act::Key(b's')),
+            Hint::new(panels_hint),
+            Hint::act(if self.hosts.len() > 1 { "tab host" } else { "" }, Act::Key(b'\t')),
+            Hint::act(if self.hosts.len() > 1 { "f fleet" } else { "" }, Act::Key(b'f')),
+            Hint::act("j jobs", Act::Key(b'j')),
+            Hint::act("a agents", Act::Key(b'a')),
+            Hint::act(pv, Act::Key(b'p')),
+            Hint::act("? help", Act::Key(b'?')),
+            Hint::new(&ivl),
+            Hint::act(&up, Act::Nav(Nav::PageUp)),
+            Hint::act(&down, Act::Nav(Nav::PageDown)),
+        ];
+        input::hint_line(s, y, w, &segs, segs.len() - 2, Some(&mut self.hits));
+    }
+}

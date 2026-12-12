@@ -23,7 +23,7 @@
 //! Temperatures and fans need a kernel driver or WMI with administrator
 //! rights on Windows; they are not read.
 use super::parse::core_summary;
-use super::{Prof, Shared, agent_kind, clean_cpu_name, kib_per_s};
+use super::{Prof, Shared, agent_kind_utf16, clean_cpu_name, kib_per_s};
 use crate::collect::fs::Fs;
 use crate::series::{Registry, Sample};
 use crate::sys;
@@ -322,12 +322,10 @@ impl Win {
         let (mut n, mut run) = (0i64, 0u32);
         let mut ag = [0i64; 3];
         let mut buf = std::mem::take(&mut self.proc_buf);
-        let ok = crate::win::procs::scan(&mut buf, |p| {
+        let ok = crate::win::procs::scan_brief(&mut buf, |name, runnable| {
             n += 1;
-            run += p.runnable;
-            let mut lower = p.name;
-            lower.make_ascii_lowercase();
-            if let Some(k) = agent_kind(lower.strip_suffix(".exe").unwrap_or(&lower)) {
+            run += runnable;
+            if let Some(k) = agent_kind_utf16(name) {
                 ag[k] += 1;
             }
         });

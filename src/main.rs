@@ -2,21 +2,26 @@
 mod agents;
 mod appenergy;
 mod auth;
+mod budget;
 mod codec;
 mod collect;
 mod config;
 mod daemon;
 mod db;
 mod energy;
+mod features;
+mod jobgpu;
 // the job tracker runs on Linux only (cgroup v2); elsewhere it is compiled for tests
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod jobs;
 mod json;
+mod links;
 mod macos_helper;
 mod plug;
 mod procs;
 mod proto;
 mod report;
+mod rusage;
 mod sensors;
 mod series;
 mod service;
@@ -24,6 +29,8 @@ mod show;
 mod status;
 mod store;
 mod sys;
+mod textfmt;
+mod timeutil;
 mod tui;
 #[cfg(windows)]
 mod win;
@@ -35,7 +42,8 @@ const USAGE: &str = "bedside: compact system stats daemon and TUI
 usage: bedside [--host NAME|ADDR] [--config PATH]         TUI (default)
               [--token file:PATH|env:VAR]              token for --host (else its [hosts] entry's)
        bedside --version | --help
-              [--style btop|classic]                   TUI look (b toggles it; config: style)
+              [--style btop]                           TUI look (config: style; classic was
+                                                       removed and shows btop)
               [--privacy 1|2]                          for screenshots: 1 hides host names and
                                                        IPs, 2 also CPU/GPU, disk and NIC names (p)
               [--fleet]                                every host at once (f toggles it)
@@ -44,6 +52,7 @@ usage: bedside [--host NAME|ADDR] [--config PATH]         TUI (default)
        bedside daemon [--data DIR] [--socket PATH]        collector + read-only API
               [--log FILE]                             messages to FILE, not stderr (the service's)
        bedside status                                     daemon and storage status
+       bedside reload                                     the daemon re-reads [retention] and [budget]
        bedside show [-n 30]                               the latest samples, one line each
        bedside tail [-n 10]                               the same, then follow new samples
        bedside summary --since 7d [--json]                metric statistics, power and cost
@@ -62,63 +71,241 @@ usage: bedside [--host NAME|ADDR] [--config PATH]         TUI (default)
        bedside macos-helper [--socket PATH] [--gid GID] optional read-only root helper (macOS)
 ";
 
-/// Command-line options: `--name value` or `--name=value` anywhere.
+/// The parsed command line: the options (`--name value`, `--name=value` or
+/// a flag, anywhere) and the positional words (the command, then its
+/// arguments).
+#[derive(Debug)]
 pub struct Args {
-    pub list: Vec<String>,
+    pub opts: Vec<(String, Option<String>)>,
+    pub pos: Vec<String>,
 }
 
 impl Args {
+    /// The value of the first `name` given.
     pub fn opt(&self, name: &str) -> Option<&str> {
-        for (i, x) in self.list.iter().enumerate() {
-            if x == name && i + 1 < self.list.len() {
-                return Some(&self.list[i + 1]);
-            }
-            if let Some(v) = x.strip_prefix(name).and_then(|r| r.strip_prefix('=')) {
-                return Some(v);
-            }
-        }
-        None
+        self.opts.iter().find(|(n, _)| n == name).and_then(|(_, v)| v.as_deref())
     }
     pub fn flag(&self, name: &str) -> bool {
-        self.list.iter().any(|x| x == name)
+        self.opts.iter().any(|(n, _)| n == name)
     }
-    /// `--privacy 1|2` (0 without it; anything else is 1).
+    /// `--privacy 0|1|2` (0 without it; the parser checked the range).
     pub fn privacy(&self) -> u8 {
-        self.opt("--privacy").map_or(0, |v| v.parse::<u8>().unwrap_or(1).min(2))
+        self.opt("--privacy").and_then(|v| v.parse().ok()).unwrap_or(0)
     }
 }
 
-const WITH_VALUE: [&str; 25] = [
-    "--by", "--config", "--data", "--dump", "--dump-ansi", "--from", "--gid", "--host", "--interval", "--keys", "--log", "--metrics", "--since", "--sleep-ms",
-    "--socket", "--step", "--style", "--theme", "--privacy", "--scroll", "--uid", "--until", "--zoom", "-n", "--token",
-];
-const FLAGS: [&str; 10] = ["--jobs", "--agents", "--json", "--wall", "--csv", "--fleet", "--no-mouse", "--dry-run", "--live", "--stdio"];
+/// What an option takes.
+#[derive(Clone, Copy)]
+enum Val {
+    Flag,
+    Text(&'static str),
+    /// a whole number in lo..=hi
+    Num(&'static str, u64, u64),
+    Word(&'static [&'static str]),
+}
 
-/// The positional words of `list` (command, then its arguments), skipping
-/// options and their values; Err(index) for an option that is not known.
-fn split_args(list: &[String]) -> Result<Vec<String>, usize> {
-    let mut out = Vec::new();
+const U32: u64 = u32::MAX as u64;
+
+/// Every option of every command, and what it takes. A name takes the same
+/// kind of value in every command, so the command can be found before its
+/// table is known (`bedside --data D daemon`).
+const OPTIONS: &[(&str, Val)] = &[
+    ("--config", Val::Text("PATH")),
+    ("--data", Val::Text("DIR")),
+    ("--socket", Val::Text("PATH")),
+    ("--host", Val::Text("NAME|ADDR")),
+    ("--token", Val::Text("file:PATH|env:VAR")),
+    ("--interval", Val::Num("SECONDS", 1, 3600)),
+    ("--style", Val::Word(&["btop", "classic"])),
+    ("--privacy", Val::Num("0|1|2", 0, 2)),
+    ("--fleet", Val::Flag),
+    ("--no-mouse", Val::Flag),
+    ("--dump", Val::Text("WxH")),
+    ("--dump-ansi", Val::Text("WxH")),
+    ("--zoom", Val::Num("N", 0, tui::ZOOM_LEVELS as u64 - 1)),
+    ("--jobs", Val::Flag),
+    ("--agents", Val::Flag),
+    ("--keys", Val::Text("STR")),
+    ("--scroll", Val::Num("ROWS", 0, U32)),
+    ("--log", Val::Text("FILE")),
+    ("-n", Val::Num("N", 1, U32)),
+    ("--since", Val::Text("T")),
+    ("--until", Val::Text("T")),
+    ("--step", Val::Text("S")),
+    ("--metrics", Val::Text("a,b")),
+    ("--by", Val::Text("KEY")),
+    ("--json", Val::Flag),
+    ("--csv", Val::Flag),
+    ("--wall", Val::Flag),
+    ("--live", Val::Flag),
+    ("--apply", Val::Flag),
+    ("--days-only", Val::Flag),
+    ("--defaults", Val::Flag),
+    ("--stdio", Val::Flag),
+    ("--dry-run", Val::Flag),
+    ("--from", Val::Text("PATH")),
+    ("--theme", Val::Text("NAME")),
+    ("--out", Val::Text("DIR")),
+    ("--seed", Val::Num("S", 0, u64::MAX)),
+    ("--sleep-ms", Val::Num("MS", 0, 3_600_000)),
+    ("--uid", Val::Num("UID", 0, U32)),
+    ("--gid", Val::Num("GID", 0, U32)),
+];
+
+/// A command's table: its own options, whether it also takes the common
+/// `--config`, `--data`, `--socket` (every command that loads the config)
+/// and `--host`, `--token` (those that can ask another machine), and how
+/// many positional arguments follow it.
+struct Cmd {
+    name: &'static str,
+    common: bool,
+    host: bool,
+    own: &'static [&'static str],
+    args: usize,
+}
+
+const fn cmd(name: &'static str, host: bool, own: &'static [&'static str], args: usize) -> Cmd {
+    Cmd { name, common: true, host, own, args }
+}
+
+const COMMON: [&str; 3] = ["--config", "--data", "--socket"];
+const HOST: [&str; 2] = ["--host", "--token"];
+
+const COMMANDS: &[Cmd] = &[
+    cmd(
+        "tui",
+        true,
+        &["--interval", "--style", "--privacy", "--fleet", "--no-mouse", "--dump", "--dump-ansi", "--zoom", "--jobs", "--agents", "--keys", "--scroll"],
+        0,
+    ),
+    cmd("daemon", false, &["--interval", "--log"], 0),
+    cmd("status", false, &[], 0),
+    cmd("reload", false, &[], 0),
+    cmd("show", true, &["--interval", "-n"], 0),
+    cmd("tail", true, &["--interval", "-n"], 0),
+    cmd("summary", true, &["--interval", "--since", "--json"], 0),
+    cmd("jobs", true, &["--since", "--by", "--json"], 0),
+    cmd("agents", true, &["--since", "--by", "--json", "--live", "--privacy"], 0),
+    cmd("export", true, &["--interval", "--since", "--until", "--step", "--metrics", "--wall", "--csv"], 0),
+    cmd("agents-backfill", false, &["--since", "--apply", "--days-only"], 0),
+    cmd("prices", false, &["--defaults"], 0),
+    cmd("fsck", false, &[], 0),
+    cmd("connect", false, &["--stdio"], 0),
+    cmd("token", false, &[], 2),
+    cmd("service", false, &["--dry-run"], 1),
+    Cmd { name: "import-btop", common: false, host: false, own: &["--config", "--from", "--theme", "--dry-run"], args: 0 },
+    Cmd { name: "macos-helper", common: false, host: false, own: &["--socket", "--uid", "--gid"], args: 0 },
+    // development
+    cmd("bench-agents", false, &["-n"], 0),
+    cmd("bench-sample", false, &["-n", "--sleep-ms"], 0),
+    cmd("bench-jobs", false, &["-n"], 0),
+    cmd("fuzz-chunks", false, &["--from", "--out", "-n", "--seed"], 0),
+    cmd("chunk-stats", false, &[], 1),
+    cmd("recode", false, &[], 2),
+];
+
+impl Cmd {
+    fn takes(&self, name: &str) -> bool {
+        self.own.contains(&name) || self.common && COMMON.contains(&name) || self.host && HOST.contains(&name)
+    }
+    /// "-n N, --host NAME|ADDR, ..." for error messages.
+    fn options(&self) -> String {
+        let mut out = Vec::new();
+        for (name, val) in OPTIONS {
+            if !self.takes(name) {
+                continue;
+            }
+            out.push(match val {
+                Val::Flag => name.to_string(),
+                Val::Text(m) | Val::Num(m, ..) => format!("{name} {m}"),
+                Val::Word(w) => format!("{name} {}", w.join("|")),
+            });
+        }
+        if out.is_empty() { "none".into() } else { out.join(", ") }
+    }
+    /// How the command is named in messages.
+    fn label(&self) -> String {
+        if self.name == "tui" { "bedside (the TUI)".into() } else { format!("bedside {}", self.name) }
+    }
+}
+
+fn val_of(name: &str) -> Option<Val> {
+    OPTIONS.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)
+}
+
+/// Is `x` an option word (so not a value for the option before it)?
+fn is_option(x: &str) -> bool {
+    let name = x.split_once('=').map_or(x, |(n, _)| n);
+    val_of(name).is_some() || matches!(x, "-h" | "--help" | "-V" | "--version")
+}
+
+/// Check one value against what its option takes.
+fn check_value(name: &str, val: Val, v: &str) -> Result<(), String> {
+    match val {
+        Val::Flag => Err(format!("{name} takes no value")),
+        Val::Text(_) => Ok(()),
+        Val::Num(_, lo, hi) => match v.parse::<u64>() {
+            Ok(n) if (lo..=hi).contains(&n) => Ok(()),
+            _ if hi == u64::MAX => Err(format!("{name} takes a whole number from {lo}, not '{v}'")),
+            _ => Err(format!("{name} takes a whole number from {lo} to {hi}, not '{v}'")),
+        },
+        Val::Word(w) if w.contains(&v) => Ok(()),
+        Val::Word(w) => Err(format!("{name} takes {}, not '{v}'", w.join(" or "))),
+    }
+}
+
+/// Parse the command line (without the program name) against the command
+/// tables: every option must be one its command takes, with a valid value,
+/// and the command at most as many arguments as it takes. Err is the
+/// message for the usage error (exit code 2), starting with "bedside".
+pub(crate) fn parse_args(list: &[String]) -> Result<Args, String> {
+    let mut a = Args { opts: Vec::new(), pos: Vec::new() };
     let mut i = 0;
     while i < list.len() {
         let x = &list[i];
+        i += 1;
         if x.len() < 2 || !x.starts_with('-') {
-            if out.len() < 8 {
-                out.push(x.clone());
-            }
-            i += 1;
+            a.pos.push(x.clone());
             continue;
         }
-        let name = x.split_once('=').map_or(x.as_str(), |(n, _)| n);
-        if WITH_VALUE.contains(&name) {
-            if name.len() == x.len() {
-                i += 1; // skip its value
-            }
-        } else if !FLAGS.contains(&x.as_str()) {
-            return Err(i);
-        }
-        i += 1;
+        let (name, inline) = match x.split_once('=') {
+            Some((n, v)) => (n, Some(v.to_string())),
+            None => (x.as_str(), None),
+        };
+        let Some(val) = val_of(name) else {
+            return Err(format!("bedside: unknown option {x}"));
+        };
+        let v = match (val, inline) {
+            (Val::Flag, None) => None,
+            (Val::Flag, Some(_)) => return Err(format!("bedside: {name} takes no value")),
+            (_, Some(v)) => Some(v),
+            (_, None) => match list.get(i) {
+                Some(v) if !is_option(v) => {
+                    i += 1;
+                    Some(v.clone())
+                }
+                _ => return Err(format!("bedside: {name} needs a value")),
+            },
+        };
+        a.opts.push((name.to_string(), v));
     }
-    Ok(out)
+    let name = a.pos.first().map_or("tui", String::as_str);
+    let Some(cmd) = COMMANDS.iter().find(|c| c.name == name) else {
+        return Err(format!("bedside: unknown command '{name}'"));
+    };
+    for (n, v) in &a.opts {
+        if !cmd.takes(n) {
+            return Err(format!("{}: {n} does not apply here\n  it takes: {}", cmd.label(), cmd.options()));
+        }
+        if let (Some(v), Some(val)) = (v, val_of(n)) {
+            check_value(n, val, v).map_err(|e| format!("{}: {e}", cmd.label()))?;
+        }
+    }
+    let given = a.pos.len().saturating_sub(1);
+    if given > cmd.args {
+        return Err(format!("{}: unexpected argument '{}'", cmd.label(), a.pos[1 + cmd.args]));
+    }
+    Ok(a)
 }
 
 fn fail(e: std::io::Error) -> ! {
@@ -133,26 +320,27 @@ fn main() {
     #[cfg(windows)]
     win::console::enable_vt_output();
     let argv: Vec<String> = std::env::args().collect();
-    let args = Args { list: argv[1..].to_vec() };
-    if args.flag("-h") || args.flag("--help") {
+    let list = &argv[1..];
+    if list.iter().any(|x| x == "-h" || x == "--help") {
         print!("{USAGE}");
         return;
     }
-    if args.flag("-V") || args.flag("--version") {
-        println!("bedside {}", daemon::VERSION);
+    if list.iter().any(|x| x == "-V" || x == "--version") {
+        println!("bedside {}", sys::VERSION);
         return;
     }
-    // reject unknown options rather than ignoring them (an unknown flag used
-    // to fall through to the TUI, which then ran without a terminal); the
-    // command and its arguments are the words that are not options or
-    // option values, wherever they are (`bedside --data D daemon`)
-    let pos = match split_args(&args.list) {
-        Ok(p) => p,
-        Err(bad) => {
-            eprint!("bedside: unknown option {}\n\n{USAGE}", args.list[bad]);
+    // each command takes only its own options, with valid values (an
+    // unknown flag used to fall through to the TUI, and a bad value to a
+    // default); the command and its arguments are the words that are not
+    // options or option values, wherever they are (`bedside --data D daemon`)
+    let args = match parse_args(list) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}\n(bedside --help for usage)");
             exit(2);
         }
     };
+    let pos = &args.pos;
     let cmd = pos.first().map_or("tui", |c| c.as_str());
     if cmd == "import-btop" {
         if let Err(e) = tui::btheme::import_btop(args.opt("--from"), args.opt("--theme"), args.opt("--config"), args.flag("--dry-run")) {
@@ -188,8 +376,9 @@ fn main() {
         cfg.socket = win::pipe::pipe_name(&cfg.socket);
     }
     if let Some(s) = args.opt("--interval") {
-        // 0 would divide by zero (slots per chunk); as in config.toml, 1..3600
-        cfg.interval = s.parse().unwrap_or(cfg.interval).clamp(1, 3600);
+        // the parser checked it is 1..3600, as in config.toml (0 would
+        // divide by zero: slots per chunk)
+        cfg.interval = s.parse().unwrap_or(cfg.interval);
         cfg.tiers.raw.interval = cfg.interval;
     }
     let host = args.opt("--host");
@@ -220,18 +409,9 @@ fn main() {
                 elog!("bad --dump size '{sp}' (want WxH)");
                 exit(2);
             }
+            // the parser checked both ranges
             let zoom: u8 = args.opt("--zoom").and_then(|z| z.parse().ok()).unwrap_or(0);
-            if args.opt("--zoom").is_some() && zoom as usize >= tui::ZOOM_LEVELS {
-                elog!("--zoom takes 0 to {}", tui::ZOOM_LEVELS - 1);
-                exit(2);
-            }
-            let scroll = match args.opt("--scroll") {
-                None => 0,
-                Some(sc) => sc.parse::<usize>().unwrap_or_else(|_| {
-                    elog!("--scroll takes a number of rows");
-                    exit(2);
-                }),
-            };
+            let scroll: usize = args.opt("--scroll").and_then(|sc| sc.parse().ok()).unwrap_or(0);
             let dump = spec.map(|spec| tui::Dump {
                 spec: spec.to_string(),
                 zoom,
@@ -269,13 +449,16 @@ fn main() {
         "jobs" => report::jobs(&cfg, host, args.opt("--since"), args.opt("--by"), args.flag("--json")),
         "agents" => agents::report::run(&cfg, host, args.opt("--since"), args.opt("--by"), args.flag("--live"), args.flag("--json"), args.privacy()),
         "bench-agents" => agents::bench(&cfg, &args),
+        "agents-backfill" => agents::backfill::run(&cfg, &args),
+        "prices" => agents::prices::print(&cfg, args.flag("--defaults")),
         "export" => report::export_csv(&cfg, host, args.opt("--since"), args.opt("--until"), args.opt("--step"), args.opt("--metrics"), args.flag("--wall")),
         "chunk-stats" => status::chunk_stats(pos.get(1).map(String::as_str).unwrap_or("")),
         "bench-sample" => status::bench_sample(&args),
-        "bench-jobs" => status::bench_jobs(&cfg, &args),
+        "bench-jobs" => jobs::bench(&cfg, &args),
         "fuzz-chunks" => status::fuzz_chunks(&args),
         "recode" => status::recode(pos.get(1).map(String::as_str).unwrap_or(""), pos.get(2).map(String::as_str).unwrap_or("")),
         "status" => status::status(&cfg),
+        "reload" => status::reload(&cfg),
         "connect" if args.flag("--stdio") => proto::stdio_bridge(&cfg.socket),
         "connect" => {
             eprintln!("bedside: connect needs --stdio (the only transport so far)");
@@ -299,20 +482,202 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::split_args;
+    use super::{COMMANDS, OPTIONS, parse_args};
 
     fn v(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
     }
 
+    fn parse(line: &str) -> Result<super::Args, String> {
+        parse_args(&v(&line.split_whitespace().collect::<Vec<_>>()))
+    }
+
     /// Regression: `bedside --data D daemon` started the TUI.
     #[test]
     fn the_command_is_found_after_options() {
-        assert_eq!(split_args(&v(&["--data", "D", "daemon"])).unwrap(), v(&["daemon"]));
-        assert_eq!(split_args(&v(&["--config=X", "status"])).unwrap(), v(&["status"]));
-        assert_eq!(split_args(&v(&["recode", "--data", "D", "IN", "OUT"])).unwrap(), v(&["recode", "IN", "OUT"]));
-        assert_eq!(split_args(&v(&["--data", "D", "chunk-stats", "F"])).unwrap(), v(&["chunk-stats", "F"]));
-        assert!(split_args(&v(&["--dump", "80x24", "--host", "h"])).unwrap().is_empty());
-        assert_eq!(split_args(&v(&["status", "--nope"])), Err(1));
+        let pos = |line: &str| parse(line).unwrap().pos;
+        assert_eq!(pos("--data D daemon"), v(&["daemon"]));
+        assert_eq!(pos("--config=X status"), v(&["status"]));
+        assert_eq!(pos("recode --data D IN OUT"), v(&["recode", "IN", "OUT"]));
+        assert_eq!(pos("--data D chunk-stats F"), v(&["chunk-stats", "F"]));
+        assert!(pos("--dump 80x24 --host h").is_empty());
+        let a = parse("--host=h --dump 80x24 --fleet").unwrap();
+        assert_eq!((a.opt("--host"), a.opt("--dump"), a.flag("--fleet"), a.flag("--jobs")), (Some("h"), Some("80x24"), true, false));
+    }
+
+    /// Every command line the docs, CI, tools, tests and the service files
+    /// use still parses.
+    #[test]
+    fn documented_command_lines_parse() {
+        let ok = [
+            "",
+            "--host gpu-box",
+            "--host box --token file:/k --config C",
+            "--style classic --privacy 2 --fleet --no-mouse",
+            "--privacy 0",
+            // the removed classic style still parses (it falls back to btop)
+            "--privacy 2 --style classic",
+            "--config C --data D --socket S --dump 100x30",
+            "--dump 120x40 --zoom 4 --jobs --keys oo --scroll 3",
+            "--dump-ansi 80x24 --agents --interval 2",
+            "--dump 80x24 --style btop",
+            "tui --fleet",
+            "daemon",
+            "daemon --config C --data D --socket S",
+            "daemon --interval 1 --config C --data D --socket S",
+            "daemon --log /tmp/bedside.log",
+            "status",
+            "reload",
+            "show",
+            "show -n 30",
+            "show -n 3 --config C --data D --socket S",
+            "tail -n 10 --host nas",
+            "summary --since 7d",
+            "summary --since 24h --json",
+            "summary --host box --token env:K --since 5m",
+            "jobs --since 7d --by label --json",
+            "jobs --by as --json",
+            "agents --since 7d --by repo",
+            "agents --live --json --privacy 1",
+            "agents-backfill --since 30d --apply",
+            "agents-backfill --since 400d --days-only",
+            "export --since 2h --metrics cpu,cpu.max,stall.* --csv",
+            "export --since 2h --until 2026-12-08T13:40 --step 1m --metrics a,b --wall --csv",
+            "export --host box --token file:/k --metrics cpu --csv --since 5m",
+            "export --socket S --metrics cpu --csv --since 5m",
+            "fsck",
+            "connect --stdio",
+            "token add laptop",
+            "token list",
+            "token revoke laptop --config C --data D",
+            "import-btop",
+            "import-btop --from /b.conf --theme light --dry-run",
+            "import-btop --config C",
+            "service enable",
+            "service enable --dry-run",
+            "service helper-plist",
+            "service",
+            "macos-helper --socket /var/run/bedside-helper.sock --gid 20",
+            "macos-helper --uid 501 --gid 20",
+            "prices",
+            "prices --defaults",
+            "bench-sample -n 3",
+            "bench-sample -n 20 --sleep-ms 100",
+            "bench-agents -n 5",
+            "bench-jobs -n 5",
+            "fuzz-chunks --from D --out O -n 1000 --seed 7",
+            "chunk-stats F",
+            "recode IN OUT",
+        ];
+        for line in ok {
+            if let Err(e) = parse(line) {
+                panic!("'{line}': {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn options_a_command_does_not_take_are_rejected() {
+        // (command line, part of the message)
+        let bad = [
+            ("--bogus", "unknown option --bogus"),
+            ("status --nope", "unknown option --nope"),
+            ("status --json", "bedside status: --json does not apply here"),
+            ("status --host h", "--host does not apply"),
+            ("daemon --host h", "--host does not apply"),
+            ("daemon --dump 80x24", "--dump does not apply"),
+            ("show --json", "--json does not apply"),
+            ("summary -n 3", "-n does not apply"),
+            ("--json", "bedside (the TUI): --json does not apply"),
+            ("--since 7d", "--since does not apply"),
+            ("jobs --live", "--live does not apply"),
+            ("export --by repo", "--by does not apply"),
+            ("service enable --apply", "--apply does not apply"),
+            ("token list --host h", "--host does not apply"),
+            ("import-btop --data D", "--data does not apply"),
+            ("macos-helper --config C", "--config does not apply"),
+            ("connect --stdio --json", "--json does not apply"),
+            ("bogus-cmd", "unknown command 'bogus-cmd'"),
+            ("status extra", "bedside status: unexpected argument 'extra'"),
+            ("service enable now", "unexpected argument 'now'"),
+            ("recode A B C", "unexpected argument 'C'"),
+            ("--fleet=1", "--fleet takes no value"),
+        ];
+        for (line, want) in bad {
+            match parse(line) {
+                Ok(_) => panic!("'{line}' was accepted"),
+                Err(e) => assert!(e.contains(want), "'{line}': {e}"),
+            }
+        }
+        // the message lists what the command does take
+        let e = parse("show --json").unwrap_err();
+        assert!(e.contains("it takes: --config PATH, --data DIR, --socket PATH, --host NAME|ADDR, --token file:PATH|env:VAR, --interval SECONDS, -n N"), "{e}");
+        assert!(parse("status --json").unwrap_err().contains("it takes: --config PATH, --data DIR, --socket PATH"));
+    }
+
+    #[test]
+    fn bad_values_are_rejected() {
+        let bad = [
+            ("daemon --interval abc", "--interval takes a whole number from 1 to 3600, not 'abc'"),
+            ("daemon --interval 0", "from 1 to 3600, not '0'"),
+            ("daemon --interval 3601", "not '3601'"),
+            ("daemon --interval=-5", "not '-5'"),
+            ("show -n x", "-n takes a whole number from 1"),
+            ("show -n 0", "not '0'"),
+            ("--privacy z", "--privacy takes a whole number from 0 to 2, not 'z'"),
+            ("--privacy 3", "not '3'"),
+            ("--privacy -1", "not '-1'"),
+            ("agents --live --privacy 9", "--privacy takes"),
+            ("--dump 80x24 --style bogus", "--style takes btop or classic, not 'bogus'"),
+            ("--dump 80x24 --zoom 10", "--zoom takes a whole number from 0 to"),
+            ("--dump 80x24 --zoom x", "--zoom takes"),
+            ("--dump 80x24 --scroll -1", "--scroll takes"),
+            ("macos-helper --gid staff", "--gid takes"),
+            ("macos-helper --uid 99999999999", "--uid takes"),
+            ("bench-sample --sleep-ms soon", "--sleep-ms takes"),
+            ("fuzz-chunks --seed x", "--seed takes a whole number from 0, not 'x'"),
+        ];
+        for (line, want) in bad {
+            match parse(line) {
+                Ok(_) => panic!("'{line}' was accepted"),
+                Err(e) => assert!(e.contains(want), "'{line}': {e}"),
+            }
+        }
+    }
+
+    /// A trailing option without its value used to be dropped; one followed
+    /// by another option used to take that option as its value.
+    #[test]
+    fn an_option_without_its_value_is_an_error() {
+        for (line, want) in [
+            ("show -n", "-n needs a value"),
+            ("daemon --interval", "--interval needs a value"),
+            ("--host", "--host needs a value"),
+            ("summary --since", "--since needs a value"),
+            ("--host --dump 80x24", "--host needs a value"),
+            ("export --metrics --csv --since 5m", "--metrics needs a value"),
+            ("daemon --log --data D", "--log needs a value"),
+        ] {
+            match parse(line) {
+                Ok(_) => panic!("'{line}' was accepted"),
+                Err(e) => assert!(e.contains(want), "'{line}': {e}"),
+            }
+        }
+        // a value that only starts with a dash is still a value
+        assert_eq!(parse("--dump 80x24 --keys -").unwrap().opt("--keys"), Some("-"));
+    }
+
+    /// Every option in a command table is a known option, and every known
+    /// option belongs to some command.
+    #[test]
+    fn the_tables_agree() {
+        for c in COMMANDS {
+            for o in c.own {
+                assert!(OPTIONS.iter().any(|(n, _)| n == o), "{}: {o}", c.name);
+            }
+        }
+        for (n, _) in OPTIONS {
+            assert!(COMMANDS.iter().any(|c| c.takes(n)), "{n} belongs to no command");
+        }
     }
 }

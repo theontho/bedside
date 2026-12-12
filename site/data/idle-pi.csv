@@ -1,0 +1,17 @@
+host,window,impl,role,cpu_pct,cpu_pct_min,cpu_pct_max,rss_mb_mean,rss_mb_max,pids,seconds
+pi,idle,c,daemon,0.064,0.060,0.070,3.4,3.4,1,900
+pi,idle,cpp,daemon,0.063,0.060,0.070,5.2,5.4,1,900
+pi,idle,cs,daemon,0.119,0.117,0.123,10.0,10.0,1,900
+pi,idle,go,daemon,0.114,0.103,0.130,10.2,11.7,1,900
+pi,idle,java,daemon,0.216,0.190,0.267,58.9,60.7,1,900
+pi,idle,kt,daemon,0.149,0.140,0.163,12.8,15.3,1,900
+pi,idle,ktjvm,daemon,0.213,0.183,0.270,66.5,67.9,1,900
+pi,idle,lisp,daemon,0.102,0.093,0.120,46.6,49.4,1,900
+pi,idle,nim,daemon,0.069,0.063,0.077,6.4,6.5,1,900
+pi,idle,objc,daemon,0.090,0.083,0.100,20.4,20.4,1,900
+pi,idle,odin,daemon,0.066,0.060,0.073,4.8,4.9,1,900
+pi,idle,py,daemon,0.319,0.190,0.567,20.9,22.1,1,900
+pi,idle,rs,daemon,0.067,0.063,0.073,4.4,5.0,1,900
+pi,idle,swift,daemon,0.077,0.073,0.080,8.7,8.9,1,900
+pi,idle,ts,daemon,0.748,0.583,0.933,90.8,116.0,1,900
+pi,idle,zig,daemon,0.068,0.063,0.077,6.0,6.2,1,900

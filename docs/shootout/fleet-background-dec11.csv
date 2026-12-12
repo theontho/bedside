@@ -1,0 +1,3 @@
+host,window,seconds,load1_mean,load1_min,load1_max,procs_mean,procs_min,procs_max,busiest_other (mean % of a core over the window)
+mac,fleet,300,18.95,4.77,34.74,1137,1130,1143,python3.13 98%; fseventsd 18%; WindowServer 16%; ArqAgent 13%; eslogger 10%; 1Password 7%; python 5%; syspolicyd 4%
+gpu-box,fleet,300,27.05,7.61,60.63,1635,1026,3757,qemu-system-x86_64 235%; python 123%; python3 30%; agent-coord 2%; ffmpeg 1%; claude 0%
