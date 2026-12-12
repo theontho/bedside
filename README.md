@@ -733,10 +733,13 @@ browse = true       # TUI: the fleet view looks for daemons (or bedside --discov
   where to save the line it prints.
 
 What it costs: with `advertise = true` the daemon keeps one more thread,
-blocked on the UDP socket, waking every 5 s and for multicast DNS
-traffic on the network (each packet is a few microseconds to read and
-drop); it answers at most 20 queries a second. Off, nothing runs and
-nothing is bound.
+blocked on the UDP socket, waking every 5 s and for each multicast DNS
+packet on the network (read and dropped unless it asks for bedside); it
+answers at most 20 queries a second. On a LAN carrying about 45
+multicast DNS packets a second, the thread used 0.28 s of CPU in 10
+minutes on an M1 Pro Mac (0.05 % of a core) and 0.03 s on a Ryzen 3 PRO
+Linux box, and the daemon about 0.05 MB more memory. Off, nothing runs and
+nothing is bound. The code adds 65 KB to the binary.
 
 What it exposes: anyone on the same network segment can learn that a
 host runs bedside, on which port, and whether it wants a token, as
