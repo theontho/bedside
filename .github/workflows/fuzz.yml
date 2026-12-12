@@ -40,6 +40,9 @@ env:
   CARGO_TERM_COLOR: always
   # -rss_limit_mb: an input that needs more is a bug; -timeout: a hang
   LIBFUZZER_ARGS: -rss_limit_mb=2048 -timeout=10
+  # the installed cargo-fuzz is a musl build, whose own triple would be
+  # the default
+  TRIPLE: x86_64-unknown-linux-gnu
 
 jobs:
   smoke:
@@ -56,14 +59,14 @@ jobs:
         with:
           workspaces: fuzz
       - name: Build
-        run: cargo fuzz build -O
+        run: cargo fuzz build -O --target "$TRIPLE"
       - name: 30 s per target
         run: |
           set -euo pipefail
           for t in $(cargo fuzz list); do
             echo "::group::$t"
             mkdir -p "fuzz/corpus/$t"
-            cargo fuzz run -O "$t" "fuzz/corpus/$t" "fuzz/seeds/$t" -- -max_total_time=30 $LIBFUZZER_ARGS
+            cargo fuzz run -O --target "$TRIPLE" "$t" "fuzz/corpus/$t" "fuzz/seeds/$t" -- -max_total_time=30 $LIBFUZZER_ARGS
             echo "::endgroup::"
           done
       - uses: actions/upload-artifact@v4
@@ -112,17 +115,17 @@ jobs:
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
           restore-keys: fuzz-corpus-${{ matrix.target }}-
       - name: Build
-        run: cargo fuzz build -O ${{ matrix.target }}
+        run: cargo fuzz build -O --target "$TRIPLE" ${{ matrix.target }}
       - name: Fuzz
         env:
           SECONDS_PER_TARGET: ${{ inputs.seconds || '600' }}
           TARGET: ${{ matrix.target }}
         run: |
           mkdir -p "fuzz/corpus/$TARGET"
-          cargo fuzz run -O "$TARGET" "fuzz/corpus/$TARGET" "fuzz/seeds/$TARGET" -- -max_total_time="$SECONDS_PER_TARGET" $LIBFUZZER_ARGS
+          cargo fuzz run -O --target "$TRIPLE" "$TARGET" "fuzz/corpus/$TARGET" "fuzz/seeds/$TARGET" -- -max_total_time="$SECONDS_PER_TARGET" $LIBFUZZER_ARGS
       - name: Minimize the corpus
         if: success()
-        run: cargo fuzz cmin -O ${{ matrix.target }} "fuzz/corpus/${{ matrix.target }}"
+        run: cargo fuzz cmin -O --target "$TRIPLE" ${{ matrix.target }} "fuzz/corpus/${{ matrix.target }}"
       - uses: actions/cache/save@v4
         if: always()
         with:

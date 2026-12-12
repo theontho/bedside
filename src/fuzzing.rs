@@ -455,8 +455,10 @@ pub fn config_text(data: &[u8]) {
 
 // ---------------------------------------------------------------- seeds
 
+// (the seeds, and the tests over them, use every part: the default build)
+
 /// The seed inputs of each target, from the shapes the tests use.
-#[cfg(test)]
+#[cfg(all(test, feature = "agents", feature = "storage"))]
 pub fn seeds(target: &str) -> Vec<Vec<u8>> {
     match target {
         "frames" => seeds::frames(),
@@ -476,7 +478,7 @@ pub fn seeds(target: &str) -> Vec<Vec<u8>> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "agents", feature = "storage"))]
 mod seeds {
     use super::*;
     use crate::agents::parse::fuzz_tests as af;
@@ -818,7 +820,7 @@ cpu = 80
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "agents", feature = "storage"))]
 mod tests {
     use super::*;
 
