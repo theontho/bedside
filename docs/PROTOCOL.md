@@ -18,7 +18,10 @@ payload[len - 1]
 
 `str16` = `u16 n` followed by `n` bytes of UTF-8. A client may pipeline
 requests; responses come in request order, interleaved with live frames if
-the client subscribed. Errors produce an `E` frame instead of the expected
+the client subscribed. A subscribed connection takes every other request
+too (one connection can carry live samples and history): each request
+other than `s` gets exactly one answer frame (or `E`), and every frame
+that is not `L` or `D` answers the oldest such request not yet answered. Errors produce an `E` frame instead of the expected
 response. Clients that send malformed frames (len 0 or over 1 MiB) are
 disconnected.
 
@@ -155,6 +158,7 @@ would only run into the rate limit.
 | `g`  | agents      | i64 since (0 = no per-day rows), u8 flags (1 = no details, 2 = `periods`: per-kind totals for today, yesterday, the last 7 and 30 days), optional u16 days (with 2: a period of the last that many days too, named `<days>d`) | `G`; with `periods`, `oldest`: the first day kept |
 | `l`  | reload      | none | `O`; over TCP always `E` `LocalOnly` |
 | `w`  | alerts      | none | `W`; `E` `NoAlerts` from a daemon without alert rules |
+| `t`  | listening sockets | none | `T` (daemons with `listening=1` in their info) |
 
 The info says which of `p`, `n` and `g` a daemon serves (`procs=…`;
 `sensors=1`, absent where the platform has no sensor readings; `agents=…`,
@@ -269,6 +273,68 @@ and is sent only to Unix-socket clients unless `[api] proc_args = "all"`
 may be unauthenticated (auth off). More columns may be appended; clients must ignore
 them.
 
+### Listening sockets (`t` → `T`)
+
+What listens on the host: every TCP socket in the listen state and every
+UDP socket bound to a port and not connected, with the process holding
+it, so a client needs no `lsof` or `ss` there. Read only when asked;
+nothing is spawned. A daemon older than `t` answers `E` `UnknownRequest`
+(clients check `listening=1` in the info first, or map that error to
+"not supported").
+
+`T` is text. Header lines `key=value` up to an empty line (unknown keys
+must be ignored), then one row per socket and process, tab-separated,
+sorted by protocol, port, address and pid, at most 16,384 rows:
+
+```
+t=1795946074          when the list was made
+complete=1            0: some processes could not be looked into (other users' without
+                      root), so their sockets are missing (macOS) or have no process (Linux)
+unreadable=0          processes whose sockets could not be listed
+more=12               rows left out past the limit (only then)
+source=procfs         procfs (Linux), libproc (macOS, the daemon's user), helper (macOS,
+                      every user, through the root helper), iphlpapi (Windows)
+
+proto  addr  port  pid  ppid  uid  name  args
+```
+
+- `proto`: `tcp` or `udp`; `addr`: the local address as text (`0.0.0.0`
+  and `::` for every address; an IPv6 socket that also takes IPv4 shows
+  as `::`); `port`: the local port.
+- `pid`, `ppid`, `uid`, `name`: the process holding the socket, its
+  parent, the socket's (Linux) or process's (macOS) user, the process name;
+  `-` when not known. A socket several processes share (inherited across
+  `fork`) is one row per process.
+- `args`: the command line, at most 512 bytes; the same rule as for `p`
+  (`[api] proc_args`): sent to local clients only by default, `-` when
+  withheld.
+
+More columns may be appended; clients must ignore them.
+
+Sources:
+
+- **Linux**: `/proc/net/{tcp,tcp6,udp,udp6}` (state `0A`, or `07` with
+  no remote port for UDP), each socket's inode matched to the
+  `socket:[inode]` links in `/proc/<pid>/fd`. The walk over every
+  process's descriptors is kept: a later request checks only the kept
+  links, and walks again when a socket it has not seen appears, a kept
+  link has changed, or the last walk is more than 60 s old (so a process
+  that came to share a known socket by `fork` may take that long to
+  show). Reading the four tables costs the kernel a few milliseconds on
+  a big host (it walks its socket hash tables); a walk about 0.1 s with
+  5,000 processes. Without root
+  the daemon cannot read other users' descriptors: their sockets come with
+  the uid but no process (`complete=0`).
+- **macOS**: libproc in the daemon (`proc_pidinfo` `PROC_PIDLISTFDS`,
+  then `proc_pidfdinfo` `PROC_PIDFDSOCKETINFO` per socket). Other users'
+  processes are readable only through the root helper (`bedside
+  macos-helper`, its `S` query); without it their sockets are missing
+  (`complete=0`, `source=libproc`).
+- **Windows**: `GetExtendedTcpTable` (listeners) and
+  `GetExtendedUdpTable`, which carry every socket's owning pid; names and
+  parents from the process list. UDP sockets are all listed (the table
+  does not say which are connected); `uid` is `-`.
+
 ### Sensors (`n` → `N`)
 
 `N` is text: header lines (`t=<unix seconds>`, unknown keys ignored), an
@@ -331,6 +397,7 @@ is included. Unknown names yield a series with scale 0 and no data.
 | `N`  | sensors | text (see "Sensors") |
 | `O`  | reloaded | text: the retention and budgets now in use |
 | `W`  | alerts | text (see "Alerts") |
+| `T`  | listening sockets | text (see "Listening sockets") |
 | `A`  | auth challenge | u8 mode (0 off, 2 required), 32-byte nonce with mode 2 |
 | `K`  | authenticated | text, the client's token name |
 | `E`  | error | text (error name) |
@@ -371,7 +438,7 @@ as a generic error:
 | `LocalOnly` | `l` over TCP |
 | `ReloadFailed` | `l` when the config file could not be applied |
 | `NoAlerts` | `w` to a daemon without alert rules |
-| `Sys` | `a` when the daemon could not draw a nonce |
+| `Sys` | `a` when the daemon could not draw a nonce; `t` when it could read no socket table |
 
 ### `J` objects
 
@@ -478,6 +545,7 @@ A daemon with tracking off answers `E` `NoAgents`.
 | `procs` | `cpu,mem,disk,energy` | the daemon answers `p`; the sort keys it supports |
 | `alerts` | `1` | the daemon has alert rules and answers `w` (absent: no rules, or built without the alerts feature) |
 | `sensors` | `1` | the daemon answers `n` |
+| `listening` | `1` | the daemon answers `t` (absent from older daemons) |
 | `agents` | `claude,codex` or `none` | the daemon answers `g`; the agents with logs on the host (absent: `agents = false`) |
 | `fan.N`, `fan.N.max` | `fan.0=Fan 1`, `fan.0.max=5779` | label and maximum rpm of fan series `fan.N` |
 | `store.<c>` | `store.raw=9646899,2306867,2592000,52428800,102` | disk use of `raw`, `1m`, `15m` or `jobs`: bytes, bytes per day (recent growth; empty until known), retention seconds, budget bytes (empty: none), files. Measured every 5 minutes and after each seal or reload |

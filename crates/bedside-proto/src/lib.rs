@@ -37,6 +37,7 @@ pub mod alerts;
 pub mod auth;
 pub mod codec;
 pub mod info;
+pub mod listening;
 pub mod query;
 
 use codec::{Corrupt, Put, Reader};
@@ -95,6 +96,10 @@ pub mod req {
     /// [`crate::alerts`]). Daemons with `alerts=1` in their info; one with
     /// no alert rules answers `E` "NoAlerts", an older one "UnknownRequest".
     pub const ALERTS: u8 = b'w';
+    /// no payload: the listening TCP and UDP sockets and their processes
+    /// (answer `T`, text; see [`crate::listening`]). Daemons with
+    /// `listening=1` in their info; older ones answer `E` "UnknownRequest".
+    pub const LISTENING: u8 = b't';
 }
 
 /// `g` flags: leave out session ids, paths, branches and titles.
@@ -138,6 +143,8 @@ pub mod resp {
     pub const RELOADED: u8 = b'O';
     /// text: alerts (see [`crate::alerts`])
     pub const ALERTS: u8 = b'W';
+    /// text: listening sockets (see [`crate::listening`])
+    pub const LISTENING: u8 = b'T';
 }
 
 /// The error names a daemon sends in an `E` frame (text) instead of the
@@ -163,7 +170,8 @@ pub mod err {
     pub const RELOAD_FAILED: &str = "ReloadFailed";
     /// `w` to a daemon with no alert rules (or built without alerts)
     pub const NO_ALERTS: &str = "NoAlerts";
-    /// the daemon could not get randomness for a challenge (`a`)
+    /// the daemon's system failed the request: no randomness for a
+    /// challenge (`a`), no socket table to read (`t`)
     pub const SYS: &str = "Sys";
 }
 

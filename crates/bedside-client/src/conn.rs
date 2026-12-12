@@ -131,6 +131,17 @@ impl Conn {
         e.into()
     }
 
+    /// Bytes read but not yet taken as frames (a frame still arriving).
+    pub(crate) fn buffered(&self) -> usize {
+        self.inbuf.len() - self.start
+    }
+
+    /// The type of the frame still arriving at the head of the buffer, once
+    /// its type byte is in.
+    pub(crate) fn partial_type(&self) -> Option<u8> {
+        self.inbuf.get(self.start + 4).copied()
+    }
+
     /// The next complete buffered frame (type, payload slice), if any, without allocating.
     pub fn poll_frame_ref(&mut self) -> Result<Option<(u8, &[u8])>, ConnError> {
         let Some(total) = frame_size(&self.inbuf[self.start..], MAX_FRAME as usize)? else { return Ok(None) };
@@ -196,6 +207,12 @@ impl Conn {
     /// or [`ConnError::Auth`] for the handshake's names); the end of the
     /// connection is [`Conn::eof_error`]. Timeout as for
     /// [`Conn::await_frame`].
+    ///
+    /// Frames of other types are dropped, and an `E` is taken as the
+    /// answer whichever request it answers: after a timeout, the late
+    /// answer of the abandoned request can be mistaken for the next one's.
+    /// [`Client`](crate::Client) and [`Subscription`](crate::Subscription)
+    /// keep count of abandoned requests and skip their answers.
     pub fn await_any(&mut self, want: &[u8], timeout: Option<Duration>) -> Result<(u8, Vec<u8>), ConnError> {
         loop {
             while let Some((ty, p)) = self.poll_frame()? {

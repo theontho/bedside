@@ -27,6 +27,19 @@ the last call without blocking and returns the newest, or `None`
 sample when none has arrived. `Sample::to_owned()` gives an `OwnedSample`
 that is `Send + 'static`, to keep or hand to another thread.
 
+A subscription takes other requests too, so one connection per host
+serves everything: `Subscription::history()`, `info()`, `listening()` and
+`request()` wait for their answer and hold the samples that arrive
+meanwhile, which `next()`, `latest()` and `latest_or_wait()` then give in
+order. A request that times out leaves the subscription usable (its late
+answer is skipped).
+
+`Client::listening()` (and `Subscription::listening()`) lists the host's
+listening TCP and UDP sockets with the process holding each (pid, name,
+parent, and the command line over the local socket), from daemons whose
+info has `listening=1` (`Info::serves_listening()`); an older daemon
+answers `ServerError::UnknownRequest`.
+
 `examples/remote_viewer.rs` prints a host's CPU, memory and power once a
 second, on its own clock with `latest_or_wait()`:
 
@@ -70,7 +83,10 @@ listens.
 ## Timeouts, cancelling and errors
 
 Timeouts are `Option<Duration>` (`None`: no limit); a `Client` waits 5 s
-for each answer unless told otherwise (`set_timeout`). A call blocked in
+for each answer unless told otherwise (`set_timeout`), or as long as one
+call says (`request_with_timeout`, `history_with_timeout`). A request that
+times out leaves the connection usable: its answer, when it comes, is
+skipped, so it neither answers a later request nor fails `subscribe`. A call blocked in
 another thread is cancelled with `cancel_handle().cancel()`, which shuts
 the connection down. Errors are a `ConnError`: `Io` (with its
 `io::Error` as `source()`), `Timeout`, `Closed`, `Exited(ExitStatus)`,

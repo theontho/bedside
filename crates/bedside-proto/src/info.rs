@@ -78,6 +78,12 @@ impl Info {
         self.get("alerts") == Some("1")
     }
 
+    /// The daemon answers `t` (listening sockets, [`crate::listening`];
+    /// `listening=1`). An older daemon answers it `E` "UnknownRequest".
+    pub fn serves_listening(&self) -> bool {
+        self.get("listening") == Some("1")
+    }
+
     /// The daemon tracks agent-coord jobs (`jobs=1`).
     pub fn tracks_jobs(&self) -> bool {
         self.get("jobs") == Some("1")
@@ -95,13 +101,14 @@ mod tests {
 
     #[test]
     fn parse_and_capabilities() {
-        let i = Info::parse(b"host=a=b\r\nnoise\nproto=3\nagents=none\njobs=1\njob_groups=1\ninterval=inf\n");
+        let i = Info::parse(b"host=a=b\r\nnoise\nproto=3\nagents=none\njobs=1\njob_groups=1\ninterval=inf\nlistening=1\n");
         assert_eq!(i.host(), Some("a=b"));
         assert_eq!(i.proto(), Some(3));
-        assert!(i.serves_agents() && i.tracks_jobs() && i.job_groups());
+        assert!(i.serves_agents() && i.tracks_jobs() && i.job_groups() && i.serves_listening());
         assert!(!i.serves_procs() && !i.serves_sensors());
         assert_eq!(i.interval(), None);
-        assert_eq!(i.iter().count(), 6);
+        assert_eq!(i.iter().count(), 7);
+        assert!(!Info::parse(b"listening=0\n").serves_listening());
         assert_eq!(Info::parse(b""), Info::default());
         assert!(Info::parse(b"alerts=1\n").serves_alerts() && !i.serves_alerts());
     }

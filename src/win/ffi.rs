@@ -523,7 +523,14 @@ unsafe extern "system" {
     pub fn GetIfTable2(t: *mut *mut MIB_IF_TABLE2) -> u32;
     pub fn FreeMibTable(p: *mut c_void);
     pub fn GetIpAddrTable(t: *mut u8, n: *mut u32, order: BOOL) -> u32;
+    pub fn GetExtendedTcpTable(t: *mut c_void, n: *mut u32, order: BOOL, af: u32, class: u32, reserved: u32) -> u32;
+    pub fn GetExtendedUdpTable(t: *mut c_void, n: *mut u32, order: BOOL, af: u32, class: u32, reserved: u32) -> u32;
 }
+/// TCP_TABLE_CLASS: listening sockets with their owning pid
+pub const TCP_TABLE_OWNER_PID_LISTENER: u32 = 3;
+/// UDP_TABLE_CLASS: every UDP socket with its owning pid
+pub const UDP_TABLE_OWNER_PID: u32 = 1;
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
 #[link(name = "bcrypt")]
 unsafe extern "system" {

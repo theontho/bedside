@@ -276,7 +276,7 @@ pub fn cmdline(raw: &[u8], max: usize) -> String {
 /// `s` with C0, DEL and C1 control characters replaced by `with` (C1 ones
 /// arrive UTF-8 encoded, so a byte filter alone misses them; some terminals
 /// act on them like ESC sequences).
-fn no_controls(s: String, with: char) -> String {
+pub(crate) fn no_controls(s: String, with: char) -> String {
     let ctrl = |c: char| c < ' ' || ('\u{7f}'..='\u{9f}').contains(&c);
     if !s.contains(ctrl) {
         return s;

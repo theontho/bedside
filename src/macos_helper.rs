@@ -9,6 +9,8 @@
 //! - `M <0|1> <pid1,pid2,...>\n` -> metadata (`proc_name`, `BsdShortInfo`,
 //!   optional `KERN_PROCARGS2`) for up to 500 PIDs
 //! - `W\n` -> rate-limited Wi-Fi PHY snapshot from `/usr/bin/wdutil info`
+//! - `S\n` -> listening TCP and unconnected UDP sockets of every process
+//!   (libproc `PROC_PIDFDSOCKETINFO`; `crate::listening`)
 //!
 //! When the helper is not installed or unreachable, `bedside` falls back
 //! silently to its unprivileged macOS collectors.
@@ -340,6 +342,14 @@ mod imp {
             Some(parse_meta_response(&text))
         }
 
+        /// Every process's listening sockets and the processes the helper
+        /// could not read: None without a helper, Some(None) from a helper
+        /// older than the `S` query (it answers `err unknown`).
+        pub fn listening(&mut self) -> Option<Option<(Vec<crate::listening::Sock>, u32)>> {
+            let text = self.call(b"S\n", 1000)?;
+            Some(crate::listening::parse_helper(&text))
+        }
+
         pub fn wifi(&mut self) -> Option<WifiInfo> {
             let text = self.call(b"W\n", 1800)?;
             Some(parse_wifi_response(&text))
@@ -395,6 +405,13 @@ mod imp {
             }
             if line == "W" {
                 self.handle_wifi(out);
+                out.push('\n');
+                return;
+            }
+            if line == "S" {
+                let mut socks = Vec::new();
+                let unreadable = crate::listening::mac_scan(&mut socks);
+                crate::listening::format_helper(out, &socks, unreadable);
                 out.push('\n');
                 return;
             }
@@ -740,6 +757,10 @@ BLUETOOTH
         assert_eq!(meta[0].pid, me);
         assert_eq!(meta[0].uid, my_uid);
         assert!(!meta[0].name.is_empty());
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (socks, _unreadable) = cl.listening().flatten().expect("S response");
+        assert!(socks.iter().any(|s| s.port == port && s.pid == Some(me as u32)), "{socks:?}");
 
         stop.store(true, Ordering::Relaxed);
         let _ = h.join();
