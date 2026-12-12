@@ -366,6 +366,9 @@ mod tests {
     /// until it execs, and exec of the script then fails with ETXTBSY: the
     /// spawn under test would silently find no helper. Wait until a probe
     /// run (which the script answers before doing anything else) succeeds.
+    /// Writing elsewhere and renaming into place would not help: the child
+    /// holds the inode, not the name. Put the script at a second path with
+    /// `hard_link`, never `copy`, which writes a new inode.
     fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let p = dir.join(name);
         let body = body.replacen('\n', "\n[ \"$1\" = probe ] && exit 0\n", 1);
@@ -478,7 +481,12 @@ mod tests {
         std::fs::remove_file(dir.join("cap")).unwrap();
         r2.use_helpers(vec![missing.clone()], 0);
         assert!(!r2.retry(60 * S));
-        std::fs::copy(&script, &missing).unwrap();
+        // A hard link, not a copy: a copy is a new file open for writing,
+        // and a test thread forking meanwhile would leave a child holding
+        // that descriptor, so exec of `missing` could fail with ETXTBSY
+        // (#157). The link is the inode write_script already ran, which no
+        // one holds open for writing any more.
+        std::fs::hard_link(&script, &missing).unwrap();
         std::fs::write(dir.join("cap"), "").unwrap();
         assert!(r2.retry(120 * S));
         assert_eq!(r2.mode, Mode::Helper);
