@@ -1,0 +1,158 @@
+//! End to end: bedside-client against a scratch daemon (its own config,
+//! data directory and socket): info, history, the daemon's errors as typed
+//! errors, live samples taken with next(), latest() and try_next(), and
+//! the child-process transport through the real `bedside connect --stdio`.
+use bedside_client::proto::{self, req, resp};
+use bedside_client::{Client, ConnError, ServerError};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// The binary under test; BEDSIDE_BIN overrides it.
+fn bin() -> String {
+    std::env::var("BEDSIDE_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_bedside").to_string())
+}
+
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch(tag: &str) -> Scratch {
+    let d = std::env::temp_dir().join(format!("bedside-client-it-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    // no agent or job tracking: nothing of this user's is read, and `g`
+    // and `k` get their errors
+    std::fs::write(d.join("config.toml"), "agents = false\njobs = false\n").unwrap();
+    Scratch(d)
+}
+
+struct Daemon(Child);
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// `--config`, `--data` and `--socket` of the scratch directory.
+fn scratch_args(cmd: &mut Command, dir: &Path) {
+    cmd.args(["--config", dir.join("config.toml").to_str().unwrap(), "--data", dir.join("data").to_str().unwrap()])
+        .args(["--socket", dir.join("sock").to_str().unwrap()])
+        .env("XDG_CONFIG_HOME", dir.join("xdg"));
+}
+
+fn start_daemon(dir: &Path) -> Daemon {
+    let log = std::fs::File::create(dir.join("daemon.log")).unwrap();
+    let mut cmd = Command::new(bin());
+    cmd.args(["daemon", "--interval", "1"]).stdin(Stdio::null()).stdout(log.try_clone().unwrap()).stderr(log);
+    scratch_args(&mut cmd, dir);
+    let d = Daemon(cmd.spawn().unwrap());
+    let sock = sock(dir);
+    let until = Instant::now() + Duration::from_secs(20);
+    while Client::open(&sock, None).is_err() {
+        assert!(Instant::now() < until, "no daemon after 20 s: {}", std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    d
+}
+
+fn sock(dir: &Path) -> String {
+    dir.join("sock").to_str().unwrap().to_string()
+}
+
+/// `bedside connect --stdio` on the scratch daemon, as a Command.
+fn stdio_command(dir: &Path) -> Command {
+    let mut cmd = Command::new(bin());
+    cmd.args(["connect", "--stdio"]).stderr(Stdio::null());
+    scratch_args(&mut cmd, dir);
+    cmd
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+}
+
+/// Requests, errors and live samples over one client.
+fn exercise(mut c: Client) {
+    let info = c.info().unwrap();
+    assert!(info.host().is_some(), "{info:?}");
+    assert_eq!(info.proto(), Some(proto::VERSION));
+
+    // the daemon's errors, typed
+    let mut b = Vec::new();
+    proto::encode_agents(&mut b, 0, 0);
+    assert!(matches!(c.request(&b, resp::AGENTS), Err(ConnError::Server(ServerError::NoAgents))));
+    let mut b = Vec::new();
+    let at = proto::begin(&mut b, req::JOB_SERIES);
+    proto::str16(&mut b, "nope");
+    proto::end(&mut b, at);
+    assert!(matches!(c.request(&b, resp::COMPACT), Err(ConnError::Server(ServerError::NoJobs))));
+    let mut b = Vec::new();
+    proto::simple(&mut b, b'~');
+    assert!(matches!(c.request(&b, resp::INFO), Err(ConnError::Server(ServerError::UnknownRequest))));
+    // refused before it is sent
+    assert!(matches!(c.history(10, 5, 1, &["cpu"]), Err(ConnError::Server(ServerError::BadRange))));
+    // the connection is still good
+    let t = now();
+    let h = c.history(t - 60, t + 1, 1, &["cpu"]).unwrap();
+    assert_eq!(h.series.len(), 1);
+
+    let mut live = c.subscribe().unwrap();
+    live.set_timeout(Some(Duration::from_secs(10)));
+    let first = live.next().unwrap().to_owned();
+    assert!(first.get("cpu").is_some() || first.iter().count() > 0, "{first:?}");
+
+    // latest() and try_next() never wait
+    let t0 = Instant::now();
+    let _ = live.latest().unwrap();
+    assert!(live.latest().unwrap().is_none(), "nothing new right after draining");
+    assert!(live.try_next().unwrap().is_none());
+    assert!(t0.elapsed() < Duration::from_millis(500), "{:?}", t0.elapsed());
+
+    // on a 2.5 s tick: the newest of the samples that came meanwhile
+    std::thread::sleep(Duration::from_millis(2500));
+    let newest = live.latest().unwrap().expect("samples arrived").to_owned();
+    assert!(newest.time() > first.time(), "{} after {}", newest.time(), first.time());
+    assert!(live.latest().unwrap().is_none(), "all taken");
+
+    // a short timeout runs out between samples (one a second)
+    live.set_timeout(Some(Duration::from_millis(50)));
+    let timed_out = (0..10).any(|_| matches!(live.next(), Err(ConnError::Timeout)));
+    assert!(timed_out);
+
+    // an owned sample goes to another thread
+    let t = std::thread::spawn(move || newest.time()).join().unwrap();
+    assert!(t > 0);
+}
+
+#[test]
+fn client_on_the_local_socket() {
+    let s = scratch("local");
+    let _d = start_daemon(&s.0);
+    exercise(Client::open(&sock(&s.0), None).unwrap());
+}
+
+/// The child-process transport: what `ssh HOST bedside connect --stdio`
+/// does, without ssh. The daemon sees a client of its local socket.
+#[test]
+fn client_over_connect_stdio() {
+    let s = scratch("stdio");
+    let _d = start_daemon(&s.0);
+    exercise(Client::over_command(stdio_command(&s.0)).unwrap());
+
+    // a command that ends at once (no daemon on that socket): Closed
+    let mut cmd = Command::new(bin());
+    cmd.args(["connect", "--stdio", "--socket", s.0.join("nothing-here").to_str().unwrap()]).stderr(Stdio::null());
+    let mut c = Client::over_command(cmd).unwrap();
+    assert!(matches!(c.info(), Err(ConnError::Closed) | Err(ConnError::Io(_))));
+
+    // a command that does not exist: the spawn fails
+    let e = Client::over_command(Command::new(s.0.join("no-such-program"))).err().unwrap();
+    assert!(matches!(e, ConnError::Io(_)), "{e:?}");
+}

@@ -47,8 +47,8 @@ impl<'a> Source<'a> {
                 proto::simple(&mut b, proto::req::INFO);
                 proto::simple(&mut b, proto::req::SUBSCRIBE);
                 cn.send(&b)?;
-                let info = String::from_utf8_lossy(&cn.await_frame(resp::INFO, 5000)?).into_owned();
-                let dir = cn.await_frame(resp::DIRECTORY, 5000)?;
+                let info = String::from_utf8_lossy(&cn.await_frame(resp::INFO, proto::ms(5000))?).into_owned();
+                let dir = cn.await_frame(resp::DIRECTORY, proto::ms(5000))?;
                 // reconnect without the live subscription
                 drop(cn);
                 let cn = crate::auth::open(addr, token, 5000)?;
@@ -126,7 +126,7 @@ impl<'a> Source<'a> {
             let mut b = Vec::new();
             proto::encode_query(&mut b, start, end, step, names);
             cn.send(&b)?;
-            let (ty, payload) = cn.await_any(&[resp::RESULT, resp::COMPACT], 60_000)?;
+            let (ty, payload) = cn.await_any(&[resp::RESULT, resp::COMPACT], proto::ms(60_000))?;
             let f = proto::decode_any(ty, &payload)?;
             // callers index series by position: a daemon must answer every name
             if f.series.len() != names.len() {
@@ -156,7 +156,7 @@ impl<'a> Source<'a> {
         if let Some(cn) = &mut self.conn {
             let mut b = Vec::new();
             proto::encode_jobs(&mut b, since);
-            return Ok(String::from_utf8_lossy(&cn.request(&b, resp::JOBS, 30_000)?).into_owned());
+            return Ok(String::from_utf8_lossy(&cn.request(&b, resp::JOBS, proto::ms(30_000))?).into_owned());
         }
         let mut out = String::from("{\"live\":[],\"done\":[");
         crate::features::jobs_offline_summaries(&self.cfg.data_dir.join("jobs"), since, &mut out);
@@ -175,7 +175,7 @@ impl<'a> Source<'a> {
             }
             let mut b = Vec::new();
             proto::encode_agents(&mut b, since, flags);
-            return Ok(String::from_utf8_lossy(&cn.request(&b, resp::AGENTS, 30_000)?).into_owned());
+            return Ok(String::from_utf8_lossy(&cn.request(&b, resp::AGENTS, proto::ms(30_000))?).into_owned());
         }
         Ok(crate::features::agents_offline_json(&self.cfg.data_dir, sys::now(), since))
     }

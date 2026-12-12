@@ -17,7 +17,7 @@ use super::input::{Act, Hint, Hits, Nav};
 use super::term::{Ink, Screen, Style};
 use super::{Dir, GpuKind, Hist, Info, gpus_of, power_of, sf, ulen, watts_str};
 use crate::config::Host as CfgHost;
-use crate::proto::{self, Conn, ConnError, Stream, resp};
+use crate::proto::{self, Conn, Fill, Stream, resp};
 use crate::sys;
 use crate::sys::AsRawFd;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -171,9 +171,9 @@ impl FHost {
         let mut cn = Conn::new(stream);
         let mut b = Vec::with_capacity(16);
         self.hs = None;
-        if matches!(cn.stream, Stream::Tcp(_)) {
+        if cn.stream().is_tcp() {
             // protocol 2: authenticate (or learn that we need not) first
-            match crate::auth::ClientHs::new(&self.token) {
+            match crate::auth::client_hs(&self.token) {
                 Ok(hs) => self.hs = Some(hs),
                 Err(_) => return self.auth_failed(),
             }
@@ -533,8 +533,8 @@ impl Fleet {
                 continue;
             }
             if let Some(cn) = h.conn.as_mut() {
-                match cn.fill(0) {
-                    Ok(true) => {
+                match cn.fill(proto::ms(0)) {
+                    Ok(Fill::Ready) => {
                         h.last_frame_ns = sys::mono_ns();
                         let before = (h.agents.at_ns, h.jobs.at_ns);
                         drain(h);
@@ -543,8 +543,8 @@ impl Fleet {
                         }
                         self.mark_dups();
                     }
-                    Ok(false) | Err(ConnError::Io(_)) | Err(ConnError::Corrupt) => h.lost(),
-                    Err(_) => {}
+                    Ok(Fill::Eof) | Err(_) => h.lost(),
+                    Ok(Fill::WouldBlock) => {}
                 }
             }
         }
@@ -1678,7 +1678,7 @@ mod tests {
         fr.extend_from_slice(&1i64.to_le_bytes());
         fr.extend_from_slice(&0u16.to_le_bytes());
         std::io::Write::write_all(&mut b, &fr).unwrap();
-        assert!(matches!(h.conn.as_mut().unwrap().fill(1000), Ok(true)));
+        assert!(matches!(h.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
         drain(h);
         assert_eq!(&*state_label(h).0, "live");
     }
@@ -1715,7 +1715,7 @@ mod tests {
         fr.extend_from_slice(body.as_bytes());
         srv.write_all(&fr).unwrap();
         let h = &mut f.hosts[0];
-        assert!(matches!(h.conn.as_mut().unwrap().fill(1000), Ok(true)));
+        assert!(matches!(h.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
         drain(h);
         assert!(h.jobs_feed.have());
         assert_eq!(ask(&mut f, &mut srv), end - 120, "then only what ended since the newest end held");

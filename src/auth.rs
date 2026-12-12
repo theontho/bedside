@@ -25,8 +25,9 @@ use std::path::{Path, PathBuf};
 // the messages, constants and token format: bedside-proto; the client half
 // and the HMAC: bedside-client (one implementation for bedside's own
 // clients and other programs)
+use crate::proto::{Conn, ConnError};
 use bedside_client::auth::read_private;
-pub use bedside_client::auth::{Handshake as ClientHs, open};
+pub use bedside_client::auth::{Handshake as ClientHs, KeyError};
 #[cfg(feature = "net")]
 pub use bedside_client::auth::{fingerprint, verify};
 // what only the tests (here and the daemon's) use
@@ -35,6 +36,26 @@ pub use bedside_client::auth::{Done, Key, mac};
 #[cfg(test)]
 pub use bedside_proto::auth::{MAC_LEN, encode_response, parse_challenge};
 pub use bedside_proto::auth::{MAX_NAME, Mode, NONCE_LEN, Nonce, SECRET_LEN, Secret, encode_challenge, err, hex, parse_response, req, resp, unhex, valid_name};
+
+/// The client handshake for a host's `token` setting ("" = none).
+pub fn client_hs(token: &str) -> Result<ClientHs, KeyError> {
+    if token.is_empty() {
+        return Ok(ClientHs::with_key(None));
+    }
+    ClientHs::new(Some(&token.parse()?))
+}
+
+/// Connect to `addr` and, over TCP, authenticate with `token` ("" = none;
+/// see bedside_client::auth::TokenSpec), within `timeout_ms`. The local
+/// socket needs no token (and its setting is not read).
+pub fn open(addr: &str, token: &str, timeout_ms: u64) -> Result<Conn, ConnError> {
+    let cn = crate::proto::open(addr)?;
+    if !cn.stream().is_tcp() {
+        return Ok(cn);
+    }
+    let hs = client_hs(token).map_err(|e| ConnError::Auth(e.into()))?;
+    bedside_client::auth::run(cn, hs, crate::proto::ms(timeout_ms))
+}
 
 // ----------------------------------------------------------------- crypto
 
@@ -135,7 +156,7 @@ impl Tokens {
 
     fn read(&mut self) -> Result<(), String> {
         self.stamp = std::fs::metadata(&self.path).ok().map(|m| stamp(&m));
-        self.list = match read_private(&self.path)? {
+        self.list = match read_private(&self.path).map_err(|e| e.to_string())? {
             Some(text) => parse_tokens(&text).map_err(|e| format!("{}: {e}", self.path.display()))?,
             None => Vec::new(),
         };
@@ -332,7 +353,7 @@ pub fn token_cmd(path: &Path, args: &[String]) -> io::Result<()> {
         match read_private(path) {
             Ok(Some(t)) => parse_tokens(&t).map_err(|e| fail(format!("{}: {e}", path.display()))),
             Ok(None) => Ok(Vec::new()),
-            Err(e) => Err(fail(e)),
+            Err(e) => Err(fail(e.to_string())),
         }
     };
     match args.first().map(String::as_str) {
@@ -479,7 +500,7 @@ mod tests {
         let k = d.0.join("key");
         std::fs::write(&k, format!("laptop {}\n", hex(&S1))).unwrap();
         set_mode(&k, 0o644);
-        assert!(load_key(&format!("file:{}", k.display())).unwrap_err().contains("readable by others"));
+        assert!(load_key(&format!("file:{}", k.display())).unwrap_err().to_string().contains("readable by others"));
         set_mode(&k, 0o600);
         let key = load_key(&format!("file:{}", k.display())).unwrap();
         assert_eq!(key.name, "laptop");
@@ -602,25 +623,25 @@ mod tests {
         // required, with a key: h, then K
         let mut hs = ClientHs::with_key(Some(key()));
         let mut out = Vec::new();
-        assert_eq!(hs.on_frame(resp::CHALLENGE, &challenge(Mode::Required, Some(&N1)), &mut out), Ok(None));
+        assert!(matches!(hs.on_frame(resp::CHALLENGE, &challenge(Mode::Required, Some(&N1)), &mut out), Ok(None)));
         assert_eq!(out[4], req::RESPONSE);
         let (name, tag) = parse_response(&out[5..]).unwrap();
         assert_eq!(name, "laptop");
         assert!(verify(&S1, &N1, tag));
         // live frames in between are ignored
-        assert_eq!(hs.on_frame(b'L', b"", &mut Vec::new()), Ok(None));
-        assert_eq!(hs.on_frame(resp::OK, b"laptop", &mut Vec::new()), Ok(Some(Done::Authenticated)));
+        assert!(matches!(hs.on_frame(b'L', b"", &mut Vec::new()), Ok(None)));
+        assert!(matches!(hs.on_frame(resp::OK, b"laptop", &mut Vec::new()), Ok(Some(Done::Authenticated))));
         // rejected
         let mut hs = ClientHs::with_key(Some(key()));
         hs.on_frame(resp::CHALLENGE, &challenge(Mode::Required, Some(&N1)), &mut Vec::new()).unwrap();
-        assert!(hs.on_frame(proto::resp::ERR, b"AuthFailed", &mut Vec::new()).unwrap_err().contains("rejected"));
+        assert!(hs.on_frame(proto::resp::ERR, b"AuthFailed", &mut Vec::new()).unwrap_err().to_string().contains("rejected"));
         // no key: required fails
         let mut hs = ClientHs::with_key(None);
         assert!(hs.on_frame(resp::CHALLENGE, &challenge(Mode::Required, Some(&N1)), &mut Vec::new()).is_err());
         // auth off: no h even with a key
         let mut hs = ClientHs::with_key(Some(key()));
         let mut out = Vec::new();
-        assert_eq!(hs.on_frame(resp::CHALLENGE, &challenge(Mode::Off, None), &mut out), Ok(Some(Done::Open)));
+        assert!(matches!(hs.on_frame(resp::CHALLENGE, &challenge(Mode::Off, None), &mut out), Ok(Some(Done::Open))));
         assert!(out.is_empty());
         // any error, before or after h, is a failure
         let mut hs = ClientHs::with_key(Some(key()));

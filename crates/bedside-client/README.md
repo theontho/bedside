@@ -9,7 +9,7 @@ use bedside_client::Client;
 
 fn main() -> Result<(), bedside_client::ConnError> {
     // TCP with a token; or the local daemon's socket path, with no token
-    let mut c = Client::connect_with_token("nas:7777", "file:~/.config/bedside/nas.key")?;
+    let mut c = Client::open("nas:7777", Some("file:~/.config/bedside/nas.key"))?;
     println!("{:?}", c.info()?.host());
 
     let mut live = c.subscribe()?;
@@ -20,11 +20,18 @@ fn main() -> Result<(), bedside_client::ConnError> {
 }
 ```
 
+A program that looks on its own schedule (a UI on a timer) calls
+`Subscription::latest()` instead: it takes every sample that arrived since
+the last call without blocking and returns the newest, or `None`
+(`try_next()` takes one). `Sample::to_owned()` gives an `OwnedSample`
+that is `Send + 'static`, to keep or hand to another thread.
+
 `examples/remote_viewer.rs` prints a host's CPU, memory and power once a
-second:
+second, on its own clock with `latest()`:
 
 ```sh
 cargo run --example remote_viewer -p bedside-client -- nas --token file:~/.config/bedside/nas.key
+cargo run --example remote_viewer -p bedside-client -- --ssh nas
 ```
 
 ## Connecting
@@ -42,7 +49,31 @@ cargo run --example remote_viewer -p bedside-client -- nas --token file:~/.confi
   file of mode 0600 (`file:PATH`) or a variable (`env:VAR`). The token
   proves itself with HMAC-SHA256 over a fresh nonce; no secret crosses the
   wire. The data itself is not encrypted: use a tailnet or another
-  encrypted link, or `ssh HOST bedside connect --stdio` as the transport.
+  encrypted link, or SSH (below).
+- **A command:** `Client::over_command(Command)` runs a command that
+  carries the protocol on its stdin and stdout, such as
+  `ssh HOST bedside connect --stdio`: no TCP listener and no token, as SSH
+  authenticates and encrypts (the daemon sees a client of its local
+  socket). Unix and Windows.
+
+Addresses are typed: `Addr::Local(path)` or `Addr::Tcp(host, port)`,
+parsed from text with the rules above (`"nas".parse::<Addr>()`); a token
+is an `Option<auth::TokenSpec>` (`file:PATH` or `env:VAR`).
+`Client::open(&str, Option<&str>)` takes both as text. On Unix,
+`transport::default_path()` is where a daemon with default settings
+listens.
+
+## Timeouts, cancelling and errors
+
+Timeouts are `Option<Duration>` (`None`: no limit); a `Client` waits 5 s
+for each answer unless told otherwise (`set_timeout`). A call blocked in
+another thread is cancelled with `cancel_handle().cancel()`, which shuts
+the connection down. Errors are a `ConnError`: `Io` (with its
+`io::Error` as `source()`), `Timeout`, `Closed`, `Corrupt { what }`,
+`Server(ServerError)` for the daemon's `E` answers (`BadRange`,
+`TooLarge`, `NoAgents`, ...; `Other` for names it does not know) and
+`Auth(AuthError)` (a rejected token, a rate limit, a key file that is
+not private: `auth::KeyError`).
 
 ## Features
 
@@ -54,7 +85,8 @@ cargo run --example remote_viewer -p bedside-client -- nas --token file:~/.confi
 
 `Client` covers the common requests on a blocking connection. Under it,
 `Conn` reads and writes frames and suits a program with its own event loop
-(poll `Conn::fd()`, then `fill` and `poll_frame`); `auth::Handshake` is the
+(poll `Conn::fd()`, then `fill`, which says `Ready`, `Eof` or
+`WouldBlock`, and `poll_frame`); `auth::Handshake` is the
 token handshake as a state machine; `transport` has the streams; and
 `proto` (the [bedside-proto](https://crates.io/crates/bedside-proto)
 crate) encodes and decodes every request and answer. bedside's own TUI,

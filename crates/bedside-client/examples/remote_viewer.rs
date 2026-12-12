@@ -3,22 +3,29 @@
 //! ```text
 //! cargo run --example remote_viewer -p bedside-client -- HOST[:PORT] [--token file:PATH|env:VAR] [-n COUNT]
 //! cargo run --example remote_viewer -p bedside-client -- /run/user/1000/bedside.sock
+//! cargo run --example remote_viewer -p bedside-client -- --ssh HOST
 //! ```
 //!
 //! HOST is a daemon's TCP listener (`[api] listen`), or the path of the
 //! local daemon's socket. A daemon with `[api] auth = "required"` needs a
 //! token: the `NAME SECRET` line `bedside token add NAME` printed on that
 //! host, in a file of mode 0600 (`--token file:PATH`) or a variable
-//! (`--token env:VAR`).
-use bedside_client::{Client, Sample};
-use std::process::exit;
+//! (`--token env:VAR`). `--ssh HOST` runs `ssh HOST bedside connect
+//! --stdio` instead and needs neither a listener nor a token.
+//!
+//! It looks once a second on its own clock, as a UI would, and shows the
+//! newest sample that arrived meanwhile (`Subscription::latest`).
+use bedside_client::{Client, ConnError, Sample};
+use std::process::{Command, exit};
+use std::time::{Duration, Instant};
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let (mut addr, mut token, mut count) = (None, String::new(), u64::MAX);
+    let (mut addr, mut token, mut count, mut ssh) = (None, None, u64::MAX, false);
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--token" => token = args.next().unwrap_or_default(),
+            "--token" => token = args.next(),
+            "--ssh" => ssh = true,
             "-n" => count = args.next().and_then(|n| n.parse().ok()).unwrap_or(u64::MAX),
             "-h" | "--help" => usage(0),
             _ if addr.is_none() => addr = Some(a),
@@ -27,7 +34,14 @@ fn main() {
     }
     let Some(addr) = addr else { usage(2) };
 
-    let mut client = Client::connect_with_token(&addr, &token).unwrap_or_else(|e| fail(&addr, e));
+    let client = if ssh {
+        let mut cmd = Command::new("ssh");
+        cmd.args([addr.as_str(), "bedside", "connect", "--stdio"]);
+        Client::over_command(cmd)
+    } else {
+        Client::open(&addr, token.as_deref())
+    };
+    let mut client = client.unwrap_or_else(|e| fail(&addr, e));
     let info = client.info().unwrap_or_else(|e| fail(&addr, e));
     println!(
         "{} ({} {} cores, bedside {}, sampling every {} s)",
@@ -38,13 +52,28 @@ fn main() {
         info.interval().unwrap_or(1.0),
     );
 
-    // a sample comes every interval: wait for one a little longer than that
+    // a sample comes every interval: a host silent for much longer than
+    // that is gone
     let every = info.interval().unwrap_or(1.0).clamp(1.0, 3600.0);
-    client.set_timeout_ms((every * 2000.0) as u32 + 5000);
+    let silent = Duration::from_secs_f64(every * 2.0 + 5.0);
     let mut live = client.subscribe().unwrap_or_else(|e| fail(&addr, e));
-    for _ in 0..count {
-        let s = live.next().unwrap_or_else(|e| fail(&addr, e));
-        println!("{}  cpu {}  mem {}  power {}", clock(s.time()), pct(s.get("cpu")), mem(&s), watts(power(&s)));
+    let (mut shown, mut heard) = (0, Instant::now());
+    let tick = Duration::from_secs(1);
+    let mut next_tick = Instant::now();
+    while shown < count {
+        match live.latest() {
+            Ok(Some(s)) => {
+                println!("{}  cpu {}  mem {}  power {}", clock(s.time()), pct(s.get("cpu")), mem(&s), watts(power(&s)));
+                shown += 1;
+                heard = Instant::now();
+            }
+            Ok(None) if heard.elapsed() > silent => fail(&addr, ConnError::Timeout),
+            Ok(None) => {}
+            Err(e) => fail(&addr, e),
+        }
+        // the program's own schedule: whatever else it does, once a second
+        next_tick += tick;
+        std::thread::sleep(next_tick.saturating_duration_since(Instant::now()));
     }
 }
 
@@ -89,12 +118,13 @@ fn clock(t: i64) -> String {
     format!("{:02}:{:02}:{:02}Z", d / 3600, d / 60 % 60, d % 60)
 }
 
-fn fail(addr: &str, e: bedside_client::ConnError) -> ! {
+fn fail(addr: &str, e: ConnError) -> ! {
     eprintln!("{addr}: {e}");
     exit(1)
 }
 
 fn usage(code: i32) -> ! {
     eprintln!("usage: remote_viewer HOST[:PORT]|SOCKET [--token file:PATH|env:VAR] [-n COUNT]");
+    eprintln!("       remote_viewer --ssh HOST [-n COUNT]");
     exit(code)
 }

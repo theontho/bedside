@@ -2,12 +2,40 @@
 //! codecs and constants of the bedside-proto crate, and the client side's
 //! streams and buffered connection from bedside-client, which the daemon
 //! shares (its clients are `Stream`s, its input is cut by `frame_size`).
-pub use bedside_client::conn::{Conn, ConnError, frame_size};
-pub use bedside_client::transport::{Stream, connect};
+pub use bedside_client::conn::{Conn, Fill, frame_size};
+pub use bedside_client::transport::Stream;
+pub use bedside_client::{Addr, ConnError};
 pub use bedside_proto::*;
 
 use crate::sys::LocalStream;
 use std::io::{self, Read, Write};
+use std::time::Duration;
+
+/// A timeout of `n` milliseconds, as the client calls take it.
+pub fn ms(n: u64) -> Option<Duration> {
+    Some(Duration::from_millis(n))
+}
+
+/// Parse an address as `--host`, `[hosts]` and `--socket` give it
+/// (bedside_client::Addr's rules).
+pub fn addr(s: &str) -> io::Result<Addr> {
+    s.parse().map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+}
+
+/// Connect to `addr` (the local socket, `unix:PATH`, or `host[:port]`).
+pub fn connect(addr: &str) -> io::Result<Stream> {
+    let a = self::addr(addr)?;
+    // this build's own words for a missing `net` feature
+    if !cfg!(feature = "net") && !a.is_local() {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, crate::features::NO_NET));
+    }
+    bedside_client::transport::connect(&a)
+}
+
+/// A connection to `addr` ([`connect`]), no handshake.
+pub fn open(addr: &str) -> io::Result<Conn> {
+    connect(addr).map(Conn::new)
+}
 
 /// `bedside connect --stdio`: carry the protocol between stdin/stdout and the
 /// daemon's local socket, so a client can reach a host's daemon over a

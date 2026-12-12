@@ -20,9 +20,14 @@ pub const IS_WINDOWS: bool = cfg!(windows);
 // (shared by the daemon and every client). The local connection to the
 // daemon is a Unix socket on Unix and a named pipe on Windows; the loops
 // wait with poll(2), or WSAPoll on Windows.
-pub use bedside_client::transport::{
-    AsRawFd, LocalListener, LocalStream, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, RawFd, is_socket_path, poll, pollfd,
-};
+pub use bedside_client::transport::{AsRawFd, LocalListener, LocalStream, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, RawFd, is_socket_path, pollfd};
+
+/// poll(2) / WSAPoll over `fds` for up to `timeout_ms` (-1 = forever); the
+/// number ready, or < 0 on error.
+pub fn poll(fds: &mut [PollFd], timeout_ms: i32) -> i32 {
+    let t = u64::try_from(timeout_ms).ok().map(std::time::Duration::from_millis);
+    bedside_client::transport::poll(fds, t)
+}
 
 // ---------------------------------------------------------------- file metadata
 // The Unix extension traits, and on Windows the same methods from what

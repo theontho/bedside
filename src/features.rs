@@ -31,7 +31,7 @@ pub fn not_built(what: &str, name: &str) -> String {
 }
 
 /// A connection to a TCP address without the `net` feature.
-pub use bedside_client::NO_NET;
+pub const NO_NET: &str = "this bedside was built without the net feature (no TCP connections or remote hosts)";
 
 /// Switch off what `cfg` turns on that this build leaves out, each with a
 /// warning in `cfg.warnings` (a config shared between builds is not an

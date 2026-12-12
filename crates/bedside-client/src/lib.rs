@@ -7,28 +7,33 @@
 //! (`bedside token add NAME` on that host prints the `NAME SECRET` line
 //! the client needs). TCP needs the `remote` feature, on by default;
 //! without it the crate connects to the local daemon only and has no
-//! dependency but `libc` (Unix).
+//! dependency but `libc` (Unix). A third way in needs neither TCP nor a
+//! token: a command that carries the protocol on its standard input and
+//! output, such as `ssh HOST bedside connect --stdio`
+//! ([`Client::over_command`]).
 //!
 //! # Example
 //!
 //! ```no_run
-//! use bedside_client::Client;
+//! use bedside_client::{Addr, Client, auth::TokenSpec};
 //!
-//! # fn main() -> Result<(), bedside_client::ConnError> {
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! // "nas" or "100.64.0.2:7777" over TCP; "/run/user/1000/bedside.sock"
 //! // or "unix:PATH" for the local daemon
-//! let mut c = Client::connect_with_token("nas", "file:~/.config/bedside/nas.key")?;
+//! let addr: Addr = "nas".parse()?;
+//! let token: TokenSpec = "file:~/.config/bedside/nas.key".parse()?;
+//! let mut c = Client::connect_with_token(&addr, Some(&token))?;
 //! let info = c.info()?;
 //! println!("{} runs bedside {}", info.host().unwrap_or("?"), info.get("version").unwrap_or("?"));
 //!
 //! // the last hour of CPU use, in 5-minute buckets
-//! let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+//! let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
 //! let h = c.history(now - 3600, now, 300, &["cpu"])?;
 //! for i in 0..h.nb as usize {
 //!     println!("{}: {:?} %", h.start + i as i64 * h.step as i64, h.find("cpu").and_then(|s| s.avg(i)));
 //! }
 //!
-//! // live samples
+//! // live samples, one each sampling interval
 //! let mut live = c.subscribe()?;
 //! for _ in 0..3 {
 //!     let s = live.next()?;
@@ -42,6 +47,33 @@
 //! [docs/PROTOCOL.md](https://github.com/theontho/bedside/blob/main/docs/PROTOCOL.md#series);
 //! [`Sample::get`] and [`RSeries::avg`] return real values (the stored
 //! integer divided by the series' scale).
+//!
+//! # Live samples on your own schedule
+//!
+//! [`Subscription::next`] waits for the next sample. A program that looks
+//! on its own tick (a UI refreshing once a second, say) calls
+//! [`Subscription::latest`] instead: it takes everything that arrived
+//! since the last call without blocking and returns the newest sample, or
+//! None. [`Subscription::try_next`] takes one sample if one is there.
+//! [`Sample::to_owned`] keeps a sample beyond the next call, or sends it to
+//! another thread ([`OwnedSample`] is `Send + 'static`).
+//!
+//! # Timeouts and cancelling
+//!
+//! Timeouts are `Option<Duration>`; None waits for as long as it takes.
+//! A [`Client`] waits [`DEFAULT_TIMEOUT`] for each answer unless told
+//! otherwise ([`Client::set_timeout`], [`Subscription::set_timeout`]).
+//! A call blocked in another thread is cancelled with a [`CancelHandle`]
+//! ([`Client::cancel_handle`], [`Subscription::cancel_handle`],
+//! [`Conn::cancel_handle`]): it shuts the connection down, and the blocked
+//! call returns [`ConnError::Closed`].
+//!
+//! # Errors
+//!
+//! Every call fails with a [`ConnError`]: I/O, a timeout, the daemon
+//! closing the connection, a malformed answer, the daemon refusing the
+//! request ([`ServerError`], from its `E` frame) or our credentials
+//! ([`AuthError`]).
 //!
 //! # Layers
 //!
@@ -60,100 +92,156 @@
 //! info key ([`Info::proto`]) is the same.
 #![warn(missing_docs)]
 
+pub mod addr;
 pub mod auth;
 pub mod conn;
+pub mod error;
 pub mod transport;
 #[cfg(windows)]
 mod win;
 
+pub use addr::Addr;
 pub use bedside_proto as proto;
 pub use bedside_proto::info::Info;
 pub use bedside_proto::{Directory, RFrame, RSeries};
-pub use conn::{Conn, ConnError};
+pub use conn::{CancelHandle, Conn, Fill};
+pub use error::{AuthError, ConnError, ServerError};
 
 use bedside_proto::{req, resp};
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
 
 /// The error for a TCP address in a build without the `remote` feature.
-pub const NO_NET: &str = "this bedside was built without the net feature (no TCP connections or remote hosts)";
+pub const NO_NET: &str = "bedside-client was built without its `remote` feature (no TCP connections or tokens)";
 
 /// How long a [`Client`] waits for an answer unless told otherwise.
-pub const DEFAULT_TIMEOUT_MS: i32 = 5000;
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A blocking connection to a daemon, authenticated if it asked for a token.
 pub struct Client {
     conn: Conn,
-    timeout_ms: i32,
+    timeout: Option<Duration>,
 }
 
 impl Client {
-    /// Connect to `addr` without a token: the local socket or pipe (`/path`,
-    /// `./path`, `unix:PATH`; on Windows also `\\.\pipe\NAME`) or a TCP
-    /// daemon with `[api] auth = "off"` (`host[:port]`, default port 7777).
-    pub fn connect(addr: &str) -> Result<Client, ConnError> {
-        Client::connect_with_token(addr, "")
+    /// Connect to `addr` without a token: the local socket or pipe, or a
+    /// TCP daemon with `[api] auth = "off"`.
+    pub fn connect(addr: &Addr) -> Result<Client, ConnError> {
+        Client::connect_with_token(addr, None)
     }
 
-    /// Connect to `addr` and, over TCP, authenticate with the token `spec`:
-    /// `file:PATH` (a private file holding `NAME SECRET`) or `env:VAR` (a
-    /// variable holding it); empty: none. The local socket ignores it.
-    pub fn connect_with_token(addr: &str, spec: &str) -> Result<Client, ConnError> {
-        let conn = auth::open(addr, spec, DEFAULT_TIMEOUT_MS)?;
-        Ok(Client { conn, timeout_ms: DEFAULT_TIMEOUT_MS })
+    /// Connect to `addr` and, over TCP, authenticate with `token` (None:
+    /// none). The local socket ignores it.
+    pub fn connect_with_token(addr: &Addr, token: Option<&auth::TokenSpec>) -> Result<Client, ConnError> {
+        let conn = auth::open(addr, token, Some(DEFAULT_TIMEOUT))?;
+        Ok(Client::from_conn(conn))
     }
 
     /// Connect to `addr` and, over TCP, authenticate with `key`.
-    pub fn connect_with_key(addr: &str, key: auth::Key) -> Result<Client, ConnError> {
-        let conn = auth::handshake_with_key(Conn::open(addr)?, Some(key), DEFAULT_TIMEOUT_MS)?;
-        Ok(Client { conn, timeout_ms: DEFAULT_TIMEOUT_MS })
+    pub fn connect_with_key(addr: &Addr, key: auth::Key) -> Result<Client, ConnError> {
+        let conn = auth::handshake_with_key(Conn::open(addr)?, Some(key), Some(DEFAULT_TIMEOUT))?;
+        Ok(Client::from_conn(conn))
+    }
+
+    /// [`Client::connect_with_token`] from text: an address as [`Addr`]
+    /// parses it and a token spec as [`auth::TokenSpec`] does. An address
+    /// that does not parse is an [`ConnError::Io`] of kind `InvalidInput`;
+    /// a token spec, an [`AuthError::Key`].
+    pub fn open(addr: &str, token: Option<&str>) -> Result<Client, ConnError> {
+        let a: Addr = addr.parse().map_err(|e| ConnError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)))?;
+        let t = token.map(str::parse::<auth::TokenSpec>).transpose().map_err(|e| ConnError::Auth(e.into()))?;
+        Client::connect_with_token(&a, t.as_ref())
+    }
+
+    /// Run `cmd` and speak the protocol over its standard input and output:
+    /// `ssh HOST bedside connect --stdio` reaches a host's daemon over SSH,
+    /// with no TCP listener or token (SSH authenticates and encrypts; the
+    /// daemon sees a client of its local socket). No handshake is run.
+    /// The command's stderr is left as `cmd` has it (by default this
+    /// process's, where ssh asks for passwords). The child is killed when
+    /// the connection is dropped. A command that fails or exits shows as
+    /// [`ConnError::Closed`] on the first request.
+    ///
+    /// Works on Unix and Windows (where the child's pipes are bridged to a
+    /// loopback socket by two threads).
+    ///
+    /// ```no_run
+    /// use bedside_client::Client;
+    /// use std::process::Command;
+    ///
+    /// # fn main() -> Result<(), bedside_client::ConnError> {
+    /// let mut cmd = Command::new("ssh");
+    /// // BatchMode: fail rather than ask for a password on a terminal
+    /// cmd.args(["-o", "BatchMode=yes", "nas", "bedside", "connect", "--stdio"]);
+    /// let mut c = Client::over_command(cmd)?;
+    /// println!("{:?}", c.info()?.host());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn over_command(cmd: std::process::Command) -> Result<Client, ConnError> {
+        let s = transport::ChildStream::spawn(cmd)?;
+        Ok(Client::from_conn(Conn::new(transport::Stream::Child(s))))
     }
 
     /// A client on a connection that is ready (authenticated if needed).
     pub fn from_conn(conn: Conn) -> Client {
-        Client { conn, timeout_ms: DEFAULT_TIMEOUT_MS }
+        Client { conn, timeout: Some(DEFAULT_TIMEOUT) }
     }
 
-    /// How long to wait for each answer (default [`DEFAULT_TIMEOUT_MS`]).
-    pub fn set_timeout_ms(&mut self, ms: u32) {
-        self.timeout_ms = ms.min(i32::MAX as u32) as i32;
+    /// How long to wait for each answer (default [`DEFAULT_TIMEOUT`]; None:
+    /// no limit). It is how long the connection may stay silent: an answer
+    /// that keeps arriving is not cut off. A [`Subscription`] starts with it.
+    pub fn set_timeout(&mut self, timeout: Option<Duration>) {
+        self.timeout = timeout;
+    }
+
+    /// The timeout for each answer.
+    pub fn timeout(&self) -> Option<Duration> {
+        self.timeout
+    }
+
+    /// A handle that cancels this client's blocking calls from another
+    /// thread ([`CancelHandle::cancel`]).
+    pub fn cancel_handle(&self) -> std::io::Result<CancelHandle> {
+        self.conn.cancel_handle()
     }
 
     /// The daemon's info: host, version, protocol, and what it serves.
     pub fn info(&mut self) -> Result<Info, ConnError> {
         let mut b = Vec::with_capacity(5);
         proto::simple(&mut b, req::INFO);
-        let p = self.conn.request(&b, resp::INFO, self.timeout_ms)?;
+        let p = self.conn.request(&b, resp::INFO, self.timeout)?;
         Ok(Info::parse(&p))
     }
 
     /// History of `names` over `[start, end)` (Unix seconds) in buckets of
     /// `step` seconds; the daemon answers from its finest tier that covers
     /// the range. A range the daemon would refuse fails here, without a
-    /// round trip, with the error it would send (`BadRange`, `TooLarge`);
-    /// so does a request the protocol cannot carry (more than 65535 names,
-    /// a name over 65535 bytes, a frame over [`proto::MAX_REQUEST`]), as
-    /// `TooLarge`.
+    /// round trip, with the error it would send ([`ServerError::BadRange`],
+    /// [`ServerError::TooLarge`]); so does a request the protocol cannot
+    /// carry (more than 65535 names, a name over 65535 bytes, a frame over
+    /// [`proto::MAX_REQUEST`]), as [`ServerError::TooLarge`].
     pub fn history(&mut self, start: i64, end: i64, step: u32, names: &[&str]) -> Result<RFrame, ConnError> {
-        proto::check_query(start, end, step, names).map_err(|e| ConnError::Server(e.to_string()))?;
-        let too_large = || ConnError::Server("TooLarge".into());
+        proto::check_query(start, end, step, names).map_err(ServerError::from_name)?;
         if names.len() > u16::MAX as usize || names.iter().any(|n| n.len() > u16::MAX as usize) {
-            return Err(too_large());
+            return Err(ServerError::TooLarge.into());
         }
         let mut b = Vec::new();
         proto::encode_query(&mut b, start, end, step, names);
         if b.len() - 4 > proto::MAX_REQUEST as usize {
-            return Err(too_large());
+            return Err(ServerError::TooLarge.into());
         }
         self.conn.send(&b)?;
-        let (ty, p) = self.conn.await_any(&[resp::RESULT, resp::COMPACT], self.timeout_ms)?;
-        Ok(proto::decode_any(ty, &p)?)
+        let (ty, p) = self.conn.await_any(&[resp::RESULT, resp::COMPACT], self.timeout)?;
+        proto::decode_any(ty, &p).map_err(|_| ConnError::corrupt("history answer"))
     }
 
     /// Send a request frame (built with [`proto`]) and wait for the answer
     /// of type `want`: its payload. For the requests this type has no
     /// method for (processes, sensors, jobs, agents).
     pub fn request(&mut self, frame: &[u8], want: u8) -> Result<Vec<u8>, ConnError> {
-        self.conn.request(frame, want, self.timeout_ms)
+        self.conn.request(frame, want, self.timeout)
     }
 
     /// Subscribe to live samples: the daemon sends one each sampling
@@ -162,10 +250,9 @@ impl Client {
         let mut b = Vec::with_capacity(5);
         proto::simple(&mut b, req::SUBSCRIBE);
         self.conn.send(&b)?;
-        let p = self.conn.await_frame(resp::DIRECTORY, self.timeout_ms)?;
-        let mut s =
-            Subscription { conn: self.conn, timeout_ms: self.timeout_ms, dir: Directory::default(), index: HashMap::new(), values: Vec::new(), time: 0 };
-        s.set_directory(&p)?;
+        let p = self.conn.await_frame(resp::DIRECTORY, self.timeout)?;
+        let mut s = Subscription { conn: self.conn, timeout: self.timeout, series: Arc::default(), values: Vec::new(), time: 0, buf: p };
+        s.set_directory()?;
         Ok(s)
     }
 
@@ -180,44 +267,149 @@ impl Client {
     }
 }
 
+/// A directory and its names' positions, shared by a subscription and the
+/// samples it hands out.
+#[derive(Debug, Default)]
+struct Series {
+    dir: Directory,
+    index: HashMap<String, usize>,
+}
+
+impl Series {
+    fn value(&self, values: &[i32], i: usize) -> Option<f64> {
+        let v = *values.get(i)?;
+        let scale = self.dir.series.get(i)?.1.max(1);
+        (v != proto::NONE).then(|| v as f64 / scale as f64)
+    }
+
+    fn get(&self, values: &[i32], name: &str) -> Option<f64> {
+        self.value(values, *self.index.get(name)?)
+    }
+
+    fn iter<'a>(&'a self, values: &'a [i32]) -> impl Iterator<Item = (&'a str, Option<f64>)> + 'a {
+        self.dir.series.iter().enumerate().map(move |(i, (n, _))| (n.as_str(), self.value(values, i)))
+    }
+}
+
 /// Live samples from a daemon ([`Client::subscribe`]).
 pub struct Subscription {
     conn: Conn,
-    timeout_ms: i32,
-    dir: Directory,
-    index: HashMap<String, usize>,
+    timeout: Option<Duration>,
+    series: Arc<Series>,
     values: Vec<i32>,
     time: i64,
+    /// the frame being read
+    buf: Vec<u8>,
 }
 
 impl Subscription {
-    fn set_directory(&mut self, payload: &[u8]) -> Result<(), ConnError> {
-        self.dir = proto::decode_directory(payload)?;
-        self.index = self.dir.series.iter().enumerate().map(|(i, (n, _))| (n.clone(), i)).collect();
+    /// Take in the directory in `buf`.
+    fn set_directory(&mut self) -> Result<(), ConnError> {
+        let dir = proto::decode_directory(&self.buf).map_err(|_| ConnError::corrupt("directory"))?;
+        let index = dir.series.iter().enumerate().map(|(i, (n, _))| (n.clone(), i)).collect();
+        self.series = Arc::new(Series { dir, index });
         Ok(())
     }
 
-    /// Wait for the next sample (up to the client's timeout; a sample comes
-    /// every sampling interval, the info's `interval`, so set the timeout
-    /// above it with [`Client::set_timeout_ms`] before subscribing to a
-    /// daemon that samples less often than every few seconds). A new
-    /// directory on the way is taken in.
+    /// Read the frames already buffered: directories are taken in, an `E`
+    /// is an error, other frames are skipped. True when a sample was
+    /// decoded: with `all` the last of them, else the first (and the
+    /// frames after it stay buffered).
+    fn take_buffered(&mut self, all: bool) -> Result<bool, ConnError> {
+        let mut got = false;
+        while let Some(ty) = self.conn.poll_frame_into(&mut self.buf)? {
+            match ty {
+                resp::DIRECTORY => self.set_directory()?,
+                resp::LIVE => {
+                    self.time = proto::decode_live(&self.buf, &mut self.values).map_err(|_| ConnError::corrupt("live sample"))?;
+                    got = true;
+                    if !all {
+                        break;
+                    }
+                }
+                resp::ERR => return Err(ConnError::from_err_frame(&self.buf)),
+                _ => {}
+            }
+        }
+        Ok(got)
+    }
+
+    fn sample(&self) -> Sample<'_> {
+        Sample { time: self.time, sub: self }
+    }
+
+    /// Wait for the next sample, up to the timeout ([`Subscription::set_timeout`];
+    /// it starts as the client's). A sample comes every sampling interval,
+    /// the info's `interval`: set the timeout above it for a daemon that
+    /// samples less often than every few seconds. A new directory on the
+    /// way is taken in.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Sample<'_>, ConnError> {
         loop {
-            let (ty, p) = self.conn.await_any(&[resp::DIRECTORY, resp::LIVE], self.timeout_ms)?;
-            if ty == resp::DIRECTORY {
-                self.set_directory(&p)?;
-                continue;
+            if self.take_buffered(false)? {
+                return Ok(self.sample());
             }
-            self.time = proto::decode_live(&p, &mut self.values)?;
-            return Ok(Sample { time: self.time, sub: self });
+            match self.conn.fill(self.timeout)? {
+                Fill::Ready => {}
+                Fill::Eof => return Err(ConnError::Closed),
+                Fill::WouldBlock => return Err(ConnError::Timeout),
+            }
         }
+    }
+
+    /// The next sample if one has arrived, without waiting: Ok(None) when
+    /// none has. Samples after it stay for the next call.
+    pub fn try_next(&mut self) -> Result<Option<Sample<'_>>, ConnError> {
+        loop {
+            if self.take_buffered(false)? {
+                return Ok(Some(self.sample()));
+            }
+            match self.conn.fill(Some(Duration::ZERO))? {
+                Fill::Ready => {}
+                Fill::Eof => return Err(ConnError::Closed),
+                Fill::WouldBlock => return Ok(None),
+            }
+        }
+    }
+
+    /// Take every sample that has arrived since the last call, without
+    /// waiting, and return the newest: Ok(None) when none has. For a
+    /// program that looks on its own schedule: it never falls behind, as
+    /// older samples are dropped. A connection that ended after a sample
+    /// gives that sample, and [`ConnError::Closed`] on the next call.
+    pub fn latest(&mut self) -> Result<Option<Sample<'_>>, ConnError> {
+        let mut got = false;
+        loop {
+            got |= self.take_buffered(true)?;
+            match self.conn.fill(Some(Duration::ZERO))? {
+                Fill::Ready => {}
+                Fill::WouldBlock => break,
+                Fill::Eof if got => break,
+                Fill::Eof => return Err(ConnError::Closed),
+            }
+        }
+        Ok(got.then(|| self.sample()))
+    }
+
+    /// How long [`Subscription::next`] waits (None: no limit).
+    pub fn set_timeout(&mut self, timeout: Option<Duration>) {
+        self.timeout = timeout;
+    }
+
+    /// The timeout of [`Subscription::next`].
+    pub fn timeout(&self) -> Option<Duration> {
+        self.timeout
+    }
+
+    /// A handle that cancels a [`Subscription::next`] blocked in another
+    /// thread ([`CancelHandle::cancel`]).
+    pub fn cancel_handle(&self) -> std::io::Result<CancelHandle> {
+        self.conn.cancel_handle()
     }
 
     /// The series the samples carry.
     pub fn directory(&self) -> &Directory {
-        &self.dir
+        &self.series.dir
     }
 
     /// The connection (its descriptor can be polled for the next sample).
@@ -226,7 +418,8 @@ impl Subscription {
     }
 }
 
-/// One live sample: a value per series of the directory.
+/// One live sample: a value per series of the directory. It borrows the
+/// [`Subscription`]; [`Sample::to_owned`] keeps it.
 pub struct Sample<'a> {
     time: i64,
     sub: &'a Subscription,
@@ -241,18 +434,59 @@ impl Sample<'_> {
     /// The real value of series `name` (e.g. `cpu` in %, `mem.used` in
     /// MiB), if the host has it and it was measured this time.
     pub fn get(&self, name: &str) -> Option<f64> {
-        self.at(*self.sub.index.get(name)?)
-    }
-
-    fn at(&self, i: usize) -> Option<f64> {
-        let v = *self.sub.values.get(i)?;
-        let scale = self.sub.dir.series.get(i)?.1.max(1);
-        (v != proto::NONE).then(|| v as f64 / scale as f64)
+        self.sub.series.get(&self.sub.values, name)
     }
 
     /// Every series and its real value, in directory order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, Option<f64>)> + '_ {
-        self.sub.dir.series.iter().enumerate().map(|(i, (n, _))| (n.as_str(), self.at(i)))
+        self.sub.series.iter(&self.sub.values)
+    }
+
+    /// The series of the sample.
+    pub fn directory(&self) -> &Directory {
+        &self.sub.series.dir
+    }
+
+    /// A copy that does not borrow the subscription (it shares the
+    /// directory), to keep or send to another thread.
+    pub fn to_owned(&self) -> OwnedSample {
+        OwnedSample { time: self.time, series: self.sub.series.clone(), values: self.sub.values.clone() }
+    }
+}
+
+/// A live sample of its own ([`Sample::to_owned`]): `Send + 'static`.
+#[derive(Debug, Clone)]
+pub struct OwnedSample {
+    time: i64,
+    series: Arc<Series>,
+    values: Vec<i32>,
+}
+
+impl OwnedSample {
+    /// When it was taken, Unix seconds.
+    pub fn time(&self) -> i64 {
+        self.time
+    }
+
+    /// The real value of series `name`, as [`Sample::get`].
+    pub fn get(&self, name: &str) -> Option<f64> {
+        self.series.get(&self.values, name)
+    }
+
+    /// Every series and its real value, in directory order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, Option<f64>)> + '_ {
+        self.series.iter(&self.values)
+    }
+
+    /// The series of the sample.
+    pub fn directory(&self) -> &Directory {
+        &self.series.dir
+    }
+}
+
+impl From<Sample<'_>> for OwnedSample {
+    fn from(s: Sample<'_>) -> OwnedSample {
+        s.to_owned()
     }
 }
 
@@ -262,6 +496,7 @@ mod tests {
     use crate::transport::{LocalStream, Stream};
     use proto::codec::Put;
     use std::io::Write;
+    use std::time::Duration;
 
     /// A fake daemon on a socket pair: the client sees its info, a history
     /// answer and two live samples.
@@ -298,18 +533,152 @@ mod tests {
         assert_eq!(c.info().unwrap().host(), Some("box"));
         let h = c.history(1000, 1060, 30, &["cpu"]).unwrap();
         assert_eq!((h.nb, h.find("cpu").unwrap().avg(0), h.find("cpu").unwrap().avg(1)), (2, None, Some(25.5)));
-        assert!(matches!(c.history(10, 5, 30, &["cpu"]), Err(ConnError::Server(e)) if e == "BadRange"));
+        assert!(matches!(c.history(10, 5, 30, &["cpu"]), Err(ConnError::Server(ServerError::BadRange))));
         let many = vec!["cpu"; 65536];
-        assert!(matches!(c.history(1000, 1001, 1, &many), Err(ConnError::Server(e)) if e == "TooLarge"));
+        assert!(matches!(c.history(1000, 1001, 1, &many), Err(ConnError::Server(ServerError::TooLarge))));
         let long = "x".repeat(65536);
-        assert!(matches!(c.history(1000, 1001, 1, &[&long]), Err(ConnError::Server(e)) if e == "TooLarge"));
+        assert!(matches!(c.history(1000, 1001, 1, &[&long]), Err(ConnError::Server(ServerError::TooLarge))));
         let big = vec!["x".repeat(60000).leak() as &str; 20];
-        assert!(matches!(c.history(1000, 1001, 1, &big), Err(ConnError::Server(e)) if e == "TooLarge"));
+        assert!(matches!(c.history(1000, 1001, 1, &big), Err(ConnError::Server(ServerError::TooLarge))));
         let mut s = c.subscribe().unwrap();
         let x = s.next().unwrap();
         assert_eq!((x.time(), x.get("cpu"), x.get("mem.used"), x.get("gpu")), (1100, Some(12.5), Some(4096.0), None));
         assert_eq!(x.iter().count(), 2);
         let x = s.next().unwrap();
         assert_eq!((x.time(), x.get("cpu")), (1101, None));
+    }
+
+    fn directory(out: &mut Vec<u8>, names: &[(&str, u32)]) {
+        let at = proto::begin(out, resp::DIRECTORY);
+        out.u32le(1);
+        out.u16le(names.len() as u16);
+        for (n, s) in names {
+            proto::str16(out, n);
+            out.u32le(*s);
+        }
+        proto::end(out, at);
+    }
+
+    fn live(out: &mut Vec<u8>, t: i64, vals: &[i32]) {
+        let at = proto::begin(out, resp::LIVE);
+        out.i64le(t);
+        out.u16le(vals.len() as u16);
+        for v in vals {
+            out.i32le(*v);
+        }
+        proto::end(out, at);
+    }
+
+    /// A subscription on a socket pair, its directory already sent.
+    fn subscribed() -> (Subscription, Stream) {
+        let (a, b) = LocalStream::pair().unwrap();
+        let c = Client::from_conn(Conn::new(Stream::Local(b)));
+        let mut d = Stream::Local(a);
+        let mut out = Vec::new();
+        directory(&mut out, &[("cpu", 10)]);
+        d.write_all(&out).unwrap();
+        (c.subscribe().unwrap(), d)
+    }
+
+    #[test]
+    fn latest_takes_the_newest_without_blocking() {
+        let (mut s, mut d) = subscribed();
+        let t0 = std::time::Instant::now();
+        assert!(s.latest().unwrap().is_none(), "nothing yet");
+        assert!(s.try_next().unwrap().is_none());
+        assert!(t0.elapsed() < Duration::from_secs(1), "no wait");
+        // three samples and a grown directory: latest() gives the last
+        let mut out = Vec::new();
+        live(&mut out, 1, &[10]);
+        live(&mut out, 2, &[20]);
+        directory(&mut out, &[("cpu", 10), ("gpu", 1)]);
+        live(&mut out, 3, &[30, 7]);
+        d.write_all(&out).unwrap();
+        let x = loop {
+            if let Some(x) = s.latest().unwrap() {
+                break x.to_owned();
+            }
+        };
+        assert_eq!((x.time(), x.get("cpu"), x.get("gpu")), (3, Some(3.0), Some(7.0)));
+        assert!(s.latest().unwrap().is_none(), "all taken");
+        // try_next takes them one at a time
+        let mut out = Vec::new();
+        live(&mut out, 4, &[40, 1]);
+        live(&mut out, 5, &[50, 2]);
+        d.write_all(&out).unwrap();
+        let mut seen = Vec::new();
+        while seen.len() < 2 {
+            if let Some(x) = s.try_next().unwrap() {
+                seen.push(x.time());
+            }
+        }
+        assert_eq!(seen, [4, 5]);
+        // an owned sample outlives the next call and crosses threads
+        assert_eq!(std::thread::spawn(move || x.iter().count()).join().unwrap(), 2);
+        // the end: a last sample, then Closed
+        let mut out = Vec::new();
+        live(&mut out, 6, &[60, 3]);
+        d.write_all(&out).unwrap();
+        // a half-close, as the daemon ends a connection (closing a Unix
+        // socket with our unread request in it would reset it on Linux)
+        d.shutdown_write().unwrap();
+        let mut last = None;
+        let err = loop {
+            match s.latest() {
+                Ok(Some(x)) => last = Some(x.time()),
+                Ok(None) => {}
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(last, Some(6));
+        assert!(matches!(err, ConnError::Closed), "{err:?}");
+    }
+
+    #[test]
+    fn timeouts_and_errors() {
+        let (mut s, mut d) = subscribed();
+        s.set_timeout(Some(Duration::from_millis(50)));
+        assert_eq!(s.timeout(), Some(Duration::from_millis(50)));
+        let t0 = std::time::Instant::now();
+        assert!(matches!(s.next(), Err(ConnError::Timeout)));
+        assert!(t0.elapsed() >= Duration::from_millis(40));
+        // an E frame is the error it names
+        let mut out = Vec::new();
+        let at = proto::begin(&mut out, resp::ERR);
+        out.extend_from_slice(b"NoAgents");
+        proto::end(&mut out, at);
+        let at = proto::begin(&mut out, resp::ERR);
+        out.extend_from_slice(b"SomethingNew");
+        proto::end(&mut out, at);
+        // a live frame that does not decode
+        let at = proto::begin(&mut out, resp::LIVE);
+        out.push(1);
+        proto::end(&mut out, at);
+        d.write_all(&out).unwrap();
+        assert!(matches!(s.next(), Err(ConnError::Server(ServerError::NoAgents))));
+        assert!(matches!(s.next(), Err(ConnError::Server(ServerError::Other(n))) if n == "SomethingNew"));
+        assert!(matches!(s.next(), Err(ConnError::Corrupt { what: "live sample" })));
+    }
+
+    /// A call blocked in another thread returns when its connection is
+    /// cancelled.
+    #[test]
+    fn cancel_from_another_thread() {
+        let (mut s, _d) = subscribed();
+        s.set_timeout(None);
+        let h = s.cancel_handle().unwrap();
+        let t = std::thread::spawn(move || s.next().err());
+        std::thread::sleep(Duration::from_millis(100));
+        h.cancel().unwrap();
+        let e = t.join().unwrap();
+        assert!(matches!(e, Some(ConnError::Closed) | Some(ConnError::Io(_))), "{e:?}");
+    }
+
+    #[test]
+    fn owned_samples_are_send_and_static() {
+        fn check<T: Send + Sync + 'static>() {}
+        check::<OwnedSample>();
+        check::<Client>();
+        check::<Subscription>();
     }
 }

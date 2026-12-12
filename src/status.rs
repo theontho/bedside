@@ -5,7 +5,7 @@ use crate::budget;
 use crate::codec::{self, MISSING};
 use crate::collect::Collector;
 use crate::config::Config;
-use crate::proto::{self, Conn, resp};
+use crate::proto::{self, resp};
 use crate::series::{Registry, Sample};
 use crate::store::{self, ChunkReader, QueryResult, Tier};
 use crate::sys;
@@ -25,11 +25,11 @@ pub fn status(cfg: &Config) -> io::Result<()> {
     let mut o = String::new();
     let now = sys::now();
     let mut daemon_info = None;
-    match Conn::open(&cfg.socket) {
+    match crate::proto::open(&cfg.socket) {
         Ok(mut cn) => {
             let mut b = Vec::new();
             proto::simple(&mut b, proto::req::INFO);
-            let info = cn.request(&b, resp::INFO, 3000).unwrap_or_default();
+            let info = cn.request(&b, resp::INFO, crate::proto::ms(3000)).unwrap_or_default();
             let _ = writeln!(o, "daemon     running ({})", cfg.socket);
             let info = String::from_utf8_lossy(&info).into_owned();
             for line in info.split('\n').filter(|l| !l.is_empty() && !l.starts_with("store.")) {
@@ -73,10 +73,10 @@ fn storage_note(daemon_info: Option<&str>) -> Option<String> {
 /// `bedside reload`: the local daemon re-reads `[retention]` and `[budget]`
 /// (as SIGHUP does; the request is refused over TCP).
 pub fn reload(cfg: &Config) -> io::Result<()> {
-    let mut cn = Conn::open(&cfg.socket).map_err(|e| io::Error::new(e.kind(), format!("no daemon on {}: {e}", cfg.socket)))?;
+    let mut cn = crate::proto::open(&cfg.socket).map_err(|e| io::Error::new(e.kind(), format!("no daemon on {}: {e}", cfg.socket)))?;
     let mut b = Vec::new();
     proto::simple(&mut b, proto::req::RELOAD);
-    let m = cn.request(&b, resp::RELOADED, 5000).map_err(|e| io::Error::other(format!("reload: {e}")))?;
+    let m = cn.request(&b, resp::RELOADED, crate::proto::ms(5000)).map_err(|e| io::Error::other(format!("reload: {e}")))?;
     print(&format!("{}\n", String::from_utf8_lossy(&m)))
 }
 

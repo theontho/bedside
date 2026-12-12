@@ -11,7 +11,7 @@ pub struct Host {
     pub name: String,
     pub addr: String,
     /// the client token to authenticate with: "file:PATH" or "env:VAR"
-    /// ("" = none); see bedside_client::auth::load_key
+    /// ("" = none); see bedside_client::auth::TokenSpec
     pub token: String,
 }
 
