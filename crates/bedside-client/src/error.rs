@@ -1,6 +1,14 @@
 //! The errors of a connection: [`ConnError`], and what it carries when the
 //! daemon refused a request ([`ServerError`]) or our credentials
 //! ([`AuthError`]).
+//!
+//! The errors follow the convention of `std` and `thiserror`: an error
+//! that wraps another displays only its own text and returns the inner
+//! one from [`source`](std::error::Error::source), so a reporter that
+//! walks the chain (`anyhow`'s `{:#}`, say) prints each part once. Print
+//! the whole chain to show a user why: [`ConnError`]'s own text alone
+//! says what failed, not why. [`ServerError`] is a leaf: a
+//! [`ConnError::Server`] shows its name inline and has no source.
 use crate::auth::KeyError;
 use bedside_proto::auth::err as auth_err;
 use bedside_proto::err;
@@ -11,22 +19,34 @@ use std::io;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ConnError {
-    /// the connection or the system failed (connecting, reading, writing)
+    /// the connection or the system failed (connecting, reading, writing);
+    /// displays as "connection to the daemon failed", the error is its
+    /// source
     Io(io::Error),
-    /// no answer in time
+    /// no answer in time: "timed out waiting for the daemon"
     Timeout,
-    /// the daemon closed the connection (or the child process of
-    /// [`Client::over_command`](crate::Client::over_command) ended)
+    /// the daemon closed the connection, or the connection was cancelled
+    /// ([`CancelHandle`](crate::CancelHandle)): "the daemon closed the
+    /// connection"
     Closed,
+    /// the child process of
+    /// [`Client::over_command`](crate::Client::over_command) ended: the
+    /// connection reached its end and the child had exited (within 200 ms
+    /// of it). Its status tells why: 127 from a shell or ssh is a command
+    /// not found (bedside not installed on that host), 255 from ssh is
+    /// ssh's own failure. A child still running then is [`ConnError::Closed`].
+    Exited(std::process::ExitStatus),
     /// a malformed frame or payload from the daemon
     Corrupt {
         /// what was being decoded: `"frame length"`, `"directory"`,
         /// `"live sample"`, `"history answer"`, `"payload"`
         what: &'static str,
     },
-    /// the daemon answered `E`: it refused the request
+    /// the daemon answered `E`: it refused the request; displays as
+    /// "server error: NAME", with no source
     Server(ServerError),
-    /// the daemon refused our credentials, or we have none it accepts
+    /// the daemon refused our credentials, or we have none it accepts;
+    /// displays as "auth failed", the [`AuthError`] is its source
     Auth(AuthError),
 }
 
@@ -50,12 +70,13 @@ impl ConnError {
 impl fmt::Display for ConnError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ConnError::Io(e) => write!(f, "{e}"),
-            ConnError::Timeout => f.write_str("Timeout"),
-            ConnError::Closed => f.write_str("Closed"),
+            ConnError::Io(_) => f.write_str("connection to the daemon failed"),
+            ConnError::Timeout => f.write_str("timed out waiting for the daemon"),
+            ConnError::Closed => f.write_str("the daemon closed the connection"),
+            ConnError::Exited(st) => write!(f, "the connection command ended ({st})"),
             ConnError::Corrupt { what } => write!(f, "Corrupt ({what})"),
             ConnError::Server(s) => write!(f, "server error: {s}"),
-            ConnError::Auth(s) => write!(f, "auth failed: {s}"),
+            ConnError::Auth(_) => f.write_str("auth failed"),
         }
     }
 }
@@ -64,7 +85,7 @@ impl std::error::Error for ConnError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             ConnError::Io(e) => Some(e),
-            ConnError::Auth(a) => std::error::Error::source(a),
+            ConnError::Auth(a) => Some(a),
             _ => None,
         }
     }
@@ -99,7 +120,7 @@ impl From<ConnError> for io::Error {
     fn from(e: ConnError) -> Self {
         let kind = match &e {
             ConnError::Timeout => io::ErrorKind::TimedOut,
-            ConnError::Closed => io::ErrorKind::UnexpectedEof,
+            ConnError::Closed | ConnError::Exited(_) => io::ErrorKind::UnexpectedEof,
             ConnError::Corrupt { .. } => io::ErrorKind::InvalidData,
             ConnError::Auth(_) => io::ErrorKind::PermissionDenied,
             ConnError::Io(_) | ConnError::Server(_) => io::ErrorKind::Other,
@@ -181,7 +202,9 @@ impl fmt::Display for ServerError {
 
 impl std::error::Error for ServerError {}
 
-/// Why authentication failed. It displays as a message for the user.
+/// Why authentication failed. It displays as a message for the user;
+/// [`AuthError::Key`] says the token could not be read, and the
+/// [`KeyError`], its source, says why.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum AuthError {
@@ -241,7 +264,7 @@ impl fmt::Display for AuthError {
             AuthError::Corrupt => f.write_str(auth_err::CORRUPT),
             AuthError::BadChallenge => f.write_str("malformed challenge from the daemon"),
             AuthError::NoRemote => f.write_str(crate::NO_NET),
-            AuthError::Key(k) => write!(f, "{k}"),
+            AuthError::Key(_) => f.write_str("cannot read the token"),
             AuthError::Other(s) => f.write_str(s),
         }
     }
@@ -278,20 +301,63 @@ mod tests {
         assert!(matches!(ConnError::from_err_frame(b"AuthFailed"), ConnError::Auth(AuthError::Rejected)));
         assert!(matches!(ConnError::from_err_frame(b"RateLimited"), ConnError::Auth(AuthError::RateLimited)));
         assert!(matches!(ConnError::from_err_frame(b"BadRange"), ConnError::Server(ServerError::BadRange)));
-        assert_eq!(ConnError::Auth(AuthError::Rejected).to_string(), "auth failed: token rejected (unknown name, wrong or revoked secret)");
+        assert_eq!(ConnError::Auth(AuthError::Rejected).to_string(), "auth failed");
+        assert_eq!(chain(&ConnError::Auth(AuthError::Rejected)), "auth failed: token rejected (unknown name, wrong or revoked secret)");
         assert_eq!(ConnError::corrupt("live sample").to_string(), "Corrupt (live sample)");
+    }
+
+    /// Each link of the chain, joined as `anyhow`'s `{:#}` would.
+    fn chain(e: &(dyn Error + 'static)) -> String {
+        let mut s = e.to_string();
+        let mut cur = e.source();
+        while let Some(c) = cur {
+            s = format!("{s}: {c}");
+            cur = c.source();
+        }
+        s
     }
 
     #[test]
     fn sources_and_io_conversion() {
         let e = ConnError::from(io::Error::new(io::ErrorKind::ConnectionRefused, "refused"));
         assert_eq!(e.source().unwrap().to_string(), "refused");
+        assert_eq!(chain(&e), "connection to the daemon failed: refused");
         assert!(ConnError::Timeout.source().is_none());
         let io: io::Error = ConnError::Timeout.into();
-        assert_eq!((io.kind(), io.to_string()), (io::ErrorKind::TimedOut, "Timeout".to_string()));
+        assert_eq!((io.kind(), io.to_string()), (io::ErrorKind::TimedOut, "timed out waiting for the daemon".to_string()));
+        assert_eq!(ConnError::Closed.to_string(), "the daemon closed the connection");
         let io: io::Error = ConnError::Auth(AuthError::Rejected).into();
         assert_eq!(io.kind(), io::ErrorKind::PermissionDenied);
         let k = ConnError::Auth(AuthError::Key(KeyError::EnvNotSet("X".into())));
-        assert_eq!(k.source().unwrap().to_string(), "$X is not set");
+        assert_eq!(k.source().unwrap().to_string(), "cannot read the token");
+        assert_eq!(chain(&k), "auth failed: cannot read the token: $X is not set");
+    }
+
+    /// No error repeats its source's text: each link of every chain adds
+    /// something of its own.
+    #[test]
+    fn no_link_repeats_its_source() {
+        let io = || io::Error::new(io::ErrorKind::PermissionDenied, "denied");
+        let key_io = || KeyError::Io { path: "/k".into(), source: io() };
+        let all: Vec<Box<dyn Error>> = vec![
+            Box::new(ConnError::Io(io())),
+            Box::new(ConnError::Timeout),
+            Box::new(ConnError::Closed),
+            Box::new(ConnError::corrupt("payload")),
+            Box::new(ConnError::Server(ServerError::BadRange)),
+            Box::new(ConnError::Auth(AuthError::Rejected)),
+            Box::new(ConnError::Auth(AuthError::Key(key_io()))),
+            Box::new(AuthError::Key(key_io())),
+            Box::new(key_io()),
+        ];
+        for e in &all {
+            let mut cur: &dyn Error = e.as_ref();
+            while let Some(src) = cur.source() {
+                let (outer, inner) = (cur.to_string(), src.to_string());
+                assert!(!outer.contains(&inner), "{outer:?} repeats its source {inner:?}");
+                cur = src;
+            }
+        }
+        assert_eq!(chain(&ConnError::Auth(AuthError::Key(key_io()))), "auth failed: cannot read the token: cannot read /k: denied");
     }
 }

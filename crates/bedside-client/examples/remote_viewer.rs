@@ -14,7 +14,8 @@
 //! --stdio` instead and needs neither a listener nor a token.
 //!
 //! It looks once a second on its own clock, as a UI would, and shows the
-//! newest sample that arrived meanwhile (`Subscription::latest`).
+//! newest sample that arrived meanwhile, or waits for the next one
+//! (`Subscription::latest_or_wait`).
 use bedside_client::{Client, ConnError, Sample};
 use std::process::{Command, exit};
 use std::time::{Duration, Instant};
@@ -57,18 +58,15 @@ fn main() {
     let every = info.interval().unwrap_or(1.0).clamp(1.0, 3600.0);
     let silent = Duration::from_secs_f64(every * 2.0 + 5.0);
     let mut live = client.subscribe().unwrap_or_else(|e| fail(&addr, e));
-    let (mut shown, mut heard) = (0, Instant::now());
+    let mut shown = 0;
     let tick = Duration::from_secs(1);
     let mut next_tick = Instant::now();
     while shown < count {
-        match live.latest() {
-            Ok(Some(s)) => {
+        match live.latest_or_wait(Some(silent)) {
+            Ok(s) => {
                 println!("{}  cpu {}  mem {}  power {}", clock(s.time()), pct(s.get("cpu")), mem(&s), watts(power(&s)));
                 shown += 1;
-                heard = Instant::now();
             }
-            Ok(None) if heard.elapsed() > silent => fail(&addr, ConnError::Timeout),
-            Ok(None) => {}
             Err(e) => fail(&addr, e),
         }
         // the program's own schedule: whatever else it does, once a second
@@ -118,8 +116,15 @@ fn clock(t: i64) -> String {
     format!("{:02}:{:02}:{:02}Z", d / 3600, d / 60 % 60, d % 60)
 }
 
+/// Print the error and its causes ("auth failed: token rejected (...)").
 fn fail(addr: &str, e: ConnError) -> ! {
-    eprintln!("{addr}: {e}");
+    let mut msg = e.to_string();
+    let mut cause = std::error::Error::source(&e);
+    while let Some(c) = cause {
+        msg = format!("{msg}: {c}");
+        cause = c.source();
+    }
+    eprintln!("{addr}: {msg}");
     exit(1)
 }
 

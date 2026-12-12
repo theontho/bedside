@@ -23,11 +23,12 @@ fn main() -> Result<(), bedside_client::ConnError> {
 A program that looks on its own schedule (a UI on a timer) calls
 `Subscription::latest()` instead: it takes every sample that arrived since
 the last call without blocking and returns the newest, or `None`
-(`try_next()` takes one). `Sample::to_owned()` gives an `OwnedSample`
+(`try_next()` takes one); `latest_or_wait(timeout)` waits for the next
+sample when none has arrived. `Sample::to_owned()` gives an `OwnedSample`
 that is `Send + 'static`, to keep or hand to another thread.
 
 `examples/remote_viewer.rs` prints a host's CPU, memory and power once a
-second, on its own clock with `latest()`:
+second, on its own clock with `latest_or_wait()`:
 
 ```sh
 cargo run --example remote_viewer -p bedside-client -- nas --token file:~/.config/bedside/nas.key
@@ -54,12 +55,15 @@ cargo run --example remote_viewer -p bedside-client -- --ssh nas
   carries the protocol on its stdin and stdout, such as
   `ssh HOST bedside connect --stdio`: no TCP listener and no token, as SSH
   authenticates and encrypts (the daemon sees a client of its local
-  socket). Unix and Windows.
+  socket). Unix and Windows. A command that exits is
+  `ConnError::Exited(status)`: 127 from ssh means bedside is not
+  installed on that host (or not on its `PATH`).
 
 Addresses are typed: `Addr::Local(path)` or `Addr::Tcp(host, port)`,
 parsed from text with the rules above (`"nas".parse::<Addr>()`); a token
 is an `Option<auth::TokenSpec>` (`file:PATH` or `env:VAR`).
-`Client::open(&str, Option<&str>)` takes both as text. On Unix,
+`Client::open(&str, Option<&str>)` takes both as text (a local address
+ignores the token, as the daemon does). On Unix,
 `transport::default_path()` is where a daemon with default settings
 listens.
 
@@ -69,11 +73,15 @@ Timeouts are `Option<Duration>` (`None`: no limit); a `Client` waits 5 s
 for each answer unless told otherwise (`set_timeout`). A call blocked in
 another thread is cancelled with `cancel_handle().cancel()`, which shuts
 the connection down. Errors are a `ConnError`: `Io` (with its
-`io::Error` as `source()`), `Timeout`, `Closed`, `Corrupt { what }`,
-`Server(ServerError)` for the daemon's `E` answers (`BadRange`,
-`TooLarge`, `NoAgents`, ...; `Other` for names it does not know) and
-`Auth(AuthError)` (a rejected token, a rate limit, a key file that is
-not private: `auth::KeyError`).
+`io::Error` as `source()`), `Timeout`, `Closed`, `Exited(ExitStatus)`,
+`Corrupt { what }`, `Server(ServerError)` for the daemon's `E` answers
+(`BadRange`, `TooLarge`, `NoAgents`, ...; `Other` for names it does not
+know) and `Auth(AuthError)` (a rejected token, a rate limit, a key file
+that is not private: `auth::KeyError`). An error that wraps another
+shows its own text and returns the other from `source()`, as `std` and
+`thiserror` errors do: print the chain (`anyhow`'s `{:#}`) for the whole
+reason, `auth failed: cannot read the token: /home/me/nas.key: no such
+file`.
 
 ## Features
 

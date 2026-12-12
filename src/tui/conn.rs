@@ -225,7 +225,7 @@ impl<'c> State<'c> {
                 }
                 self.end_prefill();
             }
-            Err(ConnError::Auth(why)) => self.auth_failed(why.to_string()),
+            Err(ConnError::Auth(why)) => self.auth_failed(proto::why(&why)),
             Err(_) => self.connect_failed(),
         }
     }
@@ -474,7 +474,7 @@ impl App<'_> {
                 self.st.connected(cn, op.retry);
                 self.st.start_prefill(op.since);
             }
-            Err(ConnError::Auth(why)) => self.st.auth_failed(why.to_string()),
+            Err(ConnError::Auth(why)) => self.st.auth_failed(proto::why(&why)),
             Err(_) => self.st.connect_failed(),
         }
         true

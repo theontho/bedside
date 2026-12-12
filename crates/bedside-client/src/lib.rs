@@ -54,7 +54,9 @@
 //! on its own tick (a UI refreshing once a second, say) calls
 //! [`Subscription::latest`] instead: it takes everything that arrived
 //! since the last call without blocking and returns the newest sample, or
-//! None. [`Subscription::try_next`] takes one sample if one is there.
+//! None. [`Subscription::latest_or_wait`] does the same but waits for the
+//! next sample when none has arrived. [`Subscription::try_next`] takes one
+//! sample if one is there.
 //! [`Sample::to_owned`] keeps a sample beyond the next call, or sends it to
 //! another thread ([`OwnedSample`] is `Send + 'static`).
 //!
@@ -71,9 +73,13 @@
 //! # Errors
 //!
 //! Every call fails with a [`ConnError`]: I/O, a timeout, the daemon
-//! closing the connection, a malformed answer, the daemon refusing the
-//! request ([`ServerError`], from its `E` frame) or our credentials
-//! ([`AuthError`]).
+//! closing the connection (or the command of [`Client::over_command`]
+//! exiting: [`ConnError::Exited`]), a malformed answer, the daemon
+//! refusing the request ([`ServerError`], from its `E` frame) or our
+//! credentials ([`AuthError`]). An error that wraps another displays its
+//! own text only and returns the other from `source()`: print the chain
+//! (as `anyhow`'s `{:#}` does) to show the whole reason, such as
+//! `auth failed: cannot read the token: /home/me/nas.key: no such file`.
 //!
 //! # Layers
 //!
@@ -147,9 +153,13 @@ impl Client {
     /// [`Client::connect_with_token`] from text: an address as [`Addr`]
     /// parses it and a token spec as [`auth::TokenSpec`] does. An address
     /// that does not parse is an [`ConnError::Io`] of kind `InvalidInput`;
-    /// a token spec, an [`AuthError::Key`].
+    /// over TCP, a token spec that does not, an [`AuthError::Key`]. The
+    /// local socket or pipe takes no token, as the daemon asks none of
+    /// its local clients: there `token` is ignored, not even parsed (as
+    /// bedside does with a host's `token` setting).
     pub fn open(addr: &str, token: Option<&str>) -> Result<Client, ConnError> {
         let a: Addr = addr.parse().map_err(|e| ConnError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)))?;
+        let token = if matches!(a, Addr::Local(_)) { None } else { token };
         let t = token.map(str::parse::<auth::TokenSpec>).transpose().map_err(|e| ConnError::Auth(e.into()))?;
         Client::connect_with_token(&a, t.as_ref())
     }
@@ -160,8 +170,11 @@ impl Client {
     /// daemon sees a client of its local socket). No handshake is run.
     /// The command's stderr is left as `cmd` has it (by default this
     /// process's, where ssh asks for passwords). The child is killed when
-    /// the connection is dropped. A command that fails or exits shows as
-    /// [`ConnError::Closed`] on the first request.
+    /// the connection is dropped. A command that fails or exits shows on
+    /// the first request as [`ConnError::Exited`] with its exit status (127
+    /// from ssh or a shell: the command was not found, so bedside is not
+    /// installed there or not on the `PATH`; 255: ssh itself failed), or
+    /// as [`ConnError::Closed`] if it closed its output and still runs.
     ///
     /// Works on Unix and Windows (where the child's pipes are bridged to a
     /// loopback socket by two threads).
@@ -222,7 +235,12 @@ impl Client {
     /// [`ServerError::TooLarge`]); so does a request the protocol cannot
     /// carry (more than 65535 names, a name over 65535 bytes, a frame over
     /// [`proto::MAX_REQUEST`]), as [`ServerError::TooLarge`].
-    pub fn history(&mut self, start: i64, end: i64, step: u32, names: &[&str]) -> Result<RFrame, ConnError> {
+    ///
+    /// `names` is any slice of strings: `&["cpu", "mem.used"]`, a
+    /// `&[String]`, a `&Vec<&str>`.
+    pub fn history(&mut self, start: i64, end: i64, step: u32, names: &[impl AsRef<str>]) -> Result<RFrame, ConnError> {
+        let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
+        let names = names.as_slice();
         proto::check_query(start, end, step, names).map_err(ServerError::from_name)?;
         if names.len() > u16::MAX as usize || names.iter().any(|n| n.len() > u16::MAX as usize) {
             return Err(ServerError::TooLarge.into());
@@ -232,7 +250,7 @@ impl Client {
         if b.len() - 4 > proto::MAX_REQUEST as usize {
             return Err(ServerError::TooLarge.into());
         }
-        self.conn.send(&b)?;
+        self.conn.send_req(&b)?;
         let (ty, p) = self.conn.await_any(&[resp::RESULT, resp::COMPACT], self.timeout)?;
         proto::decode_any(ty, &p).map_err(|_| ConnError::corrupt("history answer"))
     }
@@ -249,7 +267,7 @@ impl Client {
     pub fn subscribe(mut self) -> Result<Subscription, ConnError> {
         let mut b = Vec::with_capacity(5);
         proto::simple(&mut b, req::SUBSCRIBE);
-        self.conn.send(&b)?;
+        self.conn.send_req(&b)?;
         let p = self.conn.await_frame(resp::DIRECTORY, self.timeout)?;
         let mut s = Subscription { conn: self.conn, timeout: self.timeout, series: Arc::default(), values: Vec::new(), time: 0, buf: p };
         s.set_directory()?;
@@ -338,6 +356,40 @@ impl Subscription {
         Sample { time: self.time, sub: self }
     }
 
+    /// Take the buffered samples and what has arrived, without waiting;
+    /// true when a sample was decoded (the newest of them is current).
+    fn take_latest(&mut self) -> Result<bool, ConnError> {
+        let mut got = false;
+        loop {
+            got |= self.take_buffered(true)?;
+            match self.conn.fill(Some(Duration::ZERO))? {
+                Fill::Ready => {}
+                Fill::WouldBlock => return Ok(got),
+                Fill::Eof if got => return Ok(true),
+                Fill::Eof => return Err(self.conn.eof_error()),
+            }
+        }
+    }
+
+    /// Wait for one more sample, `timeout` being how long the connection
+    /// may stay silent, or with a deadline when `until` is given.
+    fn wait_one(&mut self, timeout: Option<Duration>, until: Option<std::time::Instant>) -> Result<(), ConnError> {
+        loop {
+            if self.take_buffered(false)? {
+                return Ok(());
+            }
+            let wait = match until {
+                Some(u) => Some(u.saturating_duration_since(std::time::Instant::now())),
+                None => timeout,
+            };
+            match self.conn.fill(wait)? {
+                Fill::Ready => {}
+                Fill::Eof => return Err(self.conn.eof_error()),
+                Fill::WouldBlock => return Err(ConnError::Timeout),
+            }
+        }
+    }
+
     /// Wait for the next sample, up to the timeout ([`Subscription::set_timeout`];
     /// it starts as the client's). A sample comes every sampling interval,
     /// the info's `interval`: set the timeout above it for a daemon that
@@ -345,16 +397,8 @@ impl Subscription {
     /// way is taken in.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Sample<'_>, ConnError> {
-        loop {
-            if self.take_buffered(false)? {
-                return Ok(self.sample());
-            }
-            match self.conn.fill(self.timeout)? {
-                Fill::Ready => {}
-                Fill::Eof => return Err(ConnError::Closed),
-                Fill::WouldBlock => return Err(ConnError::Timeout),
-            }
-        }
+        self.wait_one(self.timeout, None)?;
+        Ok(self.sample())
     }
 
     /// The next sample if one has arrived, without waiting: Ok(None) when
@@ -366,7 +410,7 @@ impl Subscription {
             }
             match self.conn.fill(Some(Duration::ZERO))? {
                 Fill::Ready => {}
-                Fill::Eof => return Err(ConnError::Closed),
+                Fill::Eof => return Err(self.conn.eof_error()),
                 Fill::WouldBlock => return Ok(None),
             }
         }
@@ -378,17 +422,35 @@ impl Subscription {
     /// older samples are dropped. A connection that ended after a sample
     /// gives that sample, and [`ConnError::Closed`] on the next call.
     pub fn latest(&mut self) -> Result<Option<Sample<'_>>, ConnError> {
-        let mut got = false;
-        loop {
-            got |= self.take_buffered(true)?;
-            match self.conn.fill(Some(Duration::ZERO))? {
-                Fill::Ready => {}
-                Fill::WouldBlock => break,
-                Fill::Eof if got => break,
-                Fill::Eof => return Err(ConnError::Closed),
-            }
-        }
+        let got = self.take_latest()?;
         Ok(got.then(|| self.sample()))
+    }
+
+    /// The newest sample that has arrived since the last call, as
+    /// [`Subscription::latest`]; when none has, wait up to `timeout` for
+    /// the next one (None: no limit), and [`ConnError::Timeout`] if it does
+    /// not come. For a program on its own schedule that must show
+    /// something each tick. (`timeout` is a deadline for the whole wait,
+    /// not the subscription's timeout.)
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), bedside_client::ConnError> {
+    /// # let mut live = bedside_client::Client::open("/run/user/1000/bedside.sock", None)?.subscribe()?;
+    /// use std::time::Duration;
+    /// loop {
+    ///     let s = live.latest_or_wait(Some(Duration::from_secs(5)))?;
+    ///     println!("{}: cpu {:?} %", s.time(), s.get("cpu"));
+    ///     std::thread::sleep(Duration::from_secs(1));
+    /// }
+    /// # }
+    /// ```
+    pub fn latest_or_wait(&mut self, timeout: Option<Duration>) -> Result<Sample<'_>, ConnError> {
+        if !self.take_latest()? {
+            // a deadline past what Instant holds is no deadline
+            let until = timeout.and_then(|t| std::time::Instant::now().checked_add(t));
+            self.wait_one(None, until)?;
+        }
+        Ok(self.sample())
     }
 
     /// How long [`Subscription::next`] waits (None: no limit).
@@ -672,6 +734,99 @@ mod tests {
         h.cancel().unwrap();
         let e = t.join().unwrap();
         assert!(matches!(e, Some(ConnError::Closed) | Some(ConnError::Io(_))), "{e:?}");
+    }
+
+    #[test]
+    fn latest_or_wait_takes_the_newest_or_waits() {
+        let (mut s, mut d) = subscribed();
+        // nothing there: it times out after its own timeout, not the
+        // subscription's
+        s.set_timeout(Some(Duration::from_secs(60)));
+        let t0 = std::time::Instant::now();
+        assert!(matches!(s.latest_or_wait(Some(Duration::from_millis(50))), Err(ConnError::Timeout)));
+        assert!((Duration::from_millis(40)..Duration::from_secs(5)).contains(&t0.elapsed()));
+        // two buffered: the newest, at once
+        let mut out = Vec::new();
+        live(&mut out, 1, &[10]);
+        live(&mut out, 2, &[20]);
+        d.write_all(&out).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(s.latest_or_wait(Some(Duration::from_secs(5))).unwrap().time(), 2);
+        // none buffered: it waits for the next
+        let mut d2 = d.try_clone().unwrap();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let mut out = Vec::new();
+            live(&mut out, 3, &[30]);
+            d2.write_all(&out).unwrap();
+        });
+        let x = s.latest_or_wait(None).unwrap();
+        assert_eq!((x.time(), x.get("cpu")), (3, Some(3.0)));
+        t.join().unwrap();
+        // the end: Closed
+        d.shutdown_write().unwrap();
+        assert!(matches!(s.latest_or_wait(Some(Duration::from_secs(5))), Err(ConnError::Closed)));
+    }
+
+    /// history takes names as any strings.
+    #[test]
+    fn history_takes_any_string_slice() {
+        let (a, b) = LocalStream::pair().unwrap();
+        let mut c = Client::from_conn(Conn::new(Stream::Local(b)));
+        let owned = vec![String::from("cpu")];
+        assert!(matches!(c.history(10, 5, 30, &owned), Err(ConnError::Server(ServerError::BadRange))));
+        let mut out = Vec::new();
+        let res = proto::QueryResult::new(&["cpu"], 1000, 1060, 30, "raw");
+        proto::encode_result_compact(&mut out, &res, None);
+        let mut d = Stream::Local(a);
+        d.write_all(&out).unwrap();
+        assert_eq!(c.history(1000, 1060, 30, &owned).unwrap().nb, 2);
+    }
+
+    /// A local socket takes no token: one that does not parse is not an
+    /// error there, as the daemon asks none of its local clients.
+    #[test]
+    fn open_ignores_a_token_for_the_local_socket() {
+        let dir = std::env::temp_dir().join(format!("bedside-client-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sock");
+        let _ = std::fs::remove_file(&path);
+        let l = transport::LocalListener::bind(&path).unwrap();
+        let addr = format!("unix:{}", path.display());
+        assert!(Client::open(&addr, Some("not a token spec")).is_ok());
+        assert!(Client::open(&addr, None).is_ok());
+        drop(l);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+        // over TCP it is parsed (and refused) before connecting
+        #[cfg(feature = "remote")]
+        assert!(matches!(Client::open("127.0.0.1:1", Some("not a token spec")), Err(ConnError::Auth(AuthError::Key(_)))));
+    }
+
+    /// A child that exits shows as Exited with its status: 127 is the
+    /// shell's "command not found".
+    #[test]
+    fn a_child_that_exits_shows_its_status() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "exit 127"]);
+        let mut c = Client::over_command(cmd).unwrap();
+        let e = c.info().err().unwrap();
+        assert!(matches!(&e, ConnError::Exited(st) if st.code() == Some(127)), "{e:?}");
+        assert_eq!(e.to_string(), "the connection command ended (exit status: 127)");
+        // also when the request is written after the child is gone
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "exit 127"]);
+        let mut c = Client::over_command(cmd).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let e = c.info().err().unwrap();
+        assert!(matches!(&e, ConnError::Exited(st) if st.code() == Some(127)), "{e:?}");
+        // a child still running is Closed: it closed its output but lives on
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "exec >&- <&-; sleep 5"]);
+        let mut c = Client::over_command(cmd).unwrap();
+        let t0 = std::time::Instant::now();
+        assert!(matches!(c.info(), Err(ConnError::Closed)));
+        assert!(t0.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

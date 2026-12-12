@@ -76,7 +76,7 @@ pub fn reload(cfg: &Config) -> io::Result<()> {
     let mut cn = crate::proto::open(&cfg.socket).map_err(|e| io::Error::new(e.kind(), format!("no daemon on {}: {e}", cfg.socket)))?;
     let mut b = Vec::new();
     proto::simple(&mut b, proto::req::RELOAD);
-    let m = cn.request(&b, resp::RELOADED, crate::proto::ms(5000)).map_err(|e| io::Error::other(format!("reload: {e}")))?;
+    let m = cn.request(&b, resp::RELOADED, crate::proto::ms(5000)).map_err(|e| io::Error::other(format!("reload: {}", crate::proto::conn_why(&e))))?;
     print(&format!("{}\n", String::from_utf8_lossy(&m)))
 }
 
