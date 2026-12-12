@@ -85,6 +85,12 @@ impl Watch {
     pub fn drain(&mut self, out: &mut Vec<Ev>) {
         self.imp.drain(out);
     }
+
+    /// At most `n` logs watched on their own (tests: running out).
+    #[cfg(all(test, target_os = "macos"))]
+    pub fn limit_files(&mut self, n: usize) {
+        self.imp.max_files = n;
+    }
 }
 
 /// Whether events about `p`'s filesystem are complete: false on network
@@ -440,7 +446,7 @@ mod imp {
         files: HashMap<PathBuf, (i32, usize)>,
         ids: HashMap<usize, PathBuf>,
         next_id: usize,
-        max_files: usize,
+        pub(super) max_files: usize,
     }
 
     impl Drop for Imp {
@@ -539,10 +545,19 @@ mod imp {
         }
 
         pub fn dir(&mut self, dir: &Path) -> bool {
-            self.stream.as_ref().is_some_and(|s| s.roots.iter().any(|(given, _)| dir.starts_with(given)))
+            // a network or FUSE mount inside a root raises no event for
+            // changes made elsewhere
+            self.stream.as_ref().is_some_and(|s| s.roots.iter().any(|(given, _)| dir.starts_with(given))) && local_fs(dir)
         }
 
-        pub fn forget(&mut self, _dir: &Path) {}
+        pub fn forget(&mut self, dir: &Path) {
+            // the logs under it (moving a directory above them raises no
+            // event for each)
+            let under: Vec<PathBuf> = self.files.keys().filter(|p| p.starts_with(dir)).cloned().collect();
+            for p in under {
+                self.forget_file(&p);
+            }
+        }
 
         pub fn drain(&mut self, out: &mut Vec<Ev>) {
             // kqueue: writes to the logs watched one by one

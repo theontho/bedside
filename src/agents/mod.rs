@@ -521,12 +521,12 @@ impl Tracker {
         if !m.is_dir() {
             return (None, false);
         }
-        // watched before it is read: nothing created meanwhile is missed
-        let mut watched = self.dirs.get(p).is_some_and(|d| d.watched);
-        if !watched && let Some(w) = &mut self.watch {
-            watched = w.dir(p);
-            self.watch_changed |= watched;
-        }
+        // watched before it is read: nothing created meanwhile is missed.
+        // Asked each time it is listed again (an event named it): a
+        // directory removed and created again lost its inotify watch.
+        let was = self.dirs.get(p).is_some_and(|d| d.watched);
+        let watched = self.watch.as_mut().is_some_and(|w| w.dir(p));
+        self.watch_changed |= watched != was;
         let mt = mtime_ns(&m);
         let stale = self.dirs.get(p).is_none_or(|d| d.mtime_ns != mt);
         if let Some(d) = self.dirs.get_mut(p) {
@@ -692,14 +692,20 @@ impl Tracker {
                     && t.mtime >= now - COLD_SECS
                     && let Some(w) = &mut self.watch
                 {
-                    w.file(&p);
+                    t.unreported = !w.file(&p);
                 }
             }
             self.index.insert(p, self.files.len());
             self.files.push(t);
         }
-        // forget logs that were deleted
+        // forget logs that were deleted (or moved with a directory above
+        // them: no event names each of them), with their own watches
         if self.files.iter().any(|f| f.gone) {
+            if let Some(w) = &mut self.watch {
+                for f in self.files.iter().filter(|f| f.gone) {
+                    w.forget_file(&f.path);
+                }
+            }
             self.files.retain(|f| !f.gone);
             self.reindex();
         }
@@ -738,8 +744,11 @@ impl Tracker {
                 self.oc.push(opencode::Db::new(p, self.o.dir.clone()));
             }
         }
+        // FSEvents reports a write when the writer closes the file, and
+        // OpenCode keeps its database and -wal open: polled on macOS
+        let reported = self.watch.as_ref().is_some_and(|w| w.mode() != "fsevents");
         for d in &mut self.oc {
-            d.watched = watched && d.path.parent() == Some(dir.as_path());
+            d.watched = watched && reported && d.path.parent() == Some(dir.as_path());
         }
     }
 
@@ -837,7 +846,7 @@ impl Tracker {
                 todo.push(i);
                 continue;
             }
-            if f.watched && !pending {
+            if f.watched && !f.unreported && !pending {
                 // stat'ed when an event names it, and now and then
                 if !std::mem::take(&mut f.poke) {
                     if f.next_stat > t {
@@ -870,11 +879,13 @@ impl Tracker {
             if f.watched
                 && let Some(w) = &mut self.watch
             {
-                // its own watch while it may be written (see `watch`)
+                // its own watch while it may be written (see `watch`);
+                // polled while it cannot have one
                 if f.mtime >= t - COLD_SECS {
-                    w.file(&f.path);
+                    f.unreported = !w.file(&f.path);
                 } else {
                     w.forget_file(&f.path);
+                    f.unreported = false;
                 }
             }
         }

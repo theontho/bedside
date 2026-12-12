@@ -508,6 +508,10 @@ impl Db {
     }
 
     fn start(&mut self, sig: Sig, now: i64) {
+        // set again when this work is done: work that fails (or never
+        // starts) is not taken for done, and the retry stats the files
+        // (`sig_now`)
+        self.done_sig = None;
         let Some(bin) = sqlite3() else {
             self.last_err = "sqlite3 not found".into();
             self.retry_at = now + 10 * RETRY_SECS;
