@@ -115,16 +115,20 @@ impl Conn {
     /// end is gone is [`ConnError::Exited`] when a child process
     /// transport has exited, as the read would have found.
     pub(crate) fn send_req(&mut self, data: &[u8]) -> Result<(), ConnError> {
-        match self.send(data) {
-            Ok(()) => Ok(()),
-            Err(e) if matches!(e.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted) => {
-                match self.eof_error() {
-                    exited @ ConnError::Exited(_) => Err(exited),
-                    _ => Err(e.into()),
-                }
-            }
-            Err(e) => Err(e.into()),
+        self.send(data).map_err(|e| self.io_error(e))
+    }
+
+    /// The error for a failed read or write: one that says the other end
+    /// is gone (a broken pipe, or a reset: a Unix socket closed with unread
+    /// data in it resets on Linux) is [`ConnError::Exited`] over a child
+    /// that has exited; any other is [`ConnError::Io`].
+    fn io_error(&self, e: io::Error) -> ConnError {
+        if matches!(e.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted)
+            && let exited @ ConnError::Exited(_) = self.eof_error()
+        {
+            return exited;
         }
+        e.into()
     }
 
     /// The next complete buffered frame (type, payload slice), if any, without allocating.
@@ -176,7 +180,7 @@ impl Conn {
                 Ok(Fill::Ready)
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted || e.kind() == io::ErrorKind::WouldBlock => Ok(Fill::Ready),
-            Err(e) => Err(e.into()),
+            Err(e) => Err(self.io_error(e)),
         }
     }
 
