@@ -562,15 +562,17 @@ impl Tracker {
             return (Some(ent), false);
         }
         self.fs_ops += 1;
+        // watched before it is looked at: nothing created meanwhile is
+        // missed, and a directory made again after this has its old
+        // watch's removal events to say so. Asked each time it is listed
+        // again (an event named it): a directory removed and created
+        // again lost its inotify watch.
+        let watched = self.watch.as_mut().is_some_and(|w| w.dir(p));
         let Ok(m) = std::fs::metadata(p) else { return (None, false) };
         if !m.is_dir() {
             return (None, false);
         }
-        // watched before it is read: nothing created meanwhile is missed.
-        // Asked each time it is listed again (an event named it): a
-        // directory removed and created again lost its inotify watch.
         let was = self.dirs.get(p).is_some_and(|d| d.watched);
-        let watched = self.watch.as_mut().is_some_and(|w| w.dir(p));
         self.watch_changed |= watched != was;
         let mt = mtime_ns(&m);
         let ino = {
