@@ -31,7 +31,7 @@ const HOSTS = [
   { id: "gpu-box", name: "gpu-box" },
   { id: "nas", name: "nas" },
   { id: "pi", name: "Raspberry Pi 4 (arm64)" },
-  // Native Windows 11, measured separately by tools/shootout/win_shootout.py
+  // Native Windows 11, measured separately by bedside-testlangs tools/shootout/win_shootout.py
   // (docs/shootout/*-win.csv): a 60 s idle window sampled every 2 s.
   { id: "win", name: "Windows 11 (i7-13700K)", ctx: "60 s window, sampled every 2 s; CPU time counts in 15.6 ms ticks (0.026 points)", na: "no Windows toolchain" },
 ];
@@ -97,7 +97,7 @@ const fxh = (x, d) => (Math.round(x * 10 ** d + 1e-7) / 10 ** d).toFixed(d);
 const int = (n) => Math.round(n).toLocaleString("en-US");
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
-// CPU cell as tools/shootout/table.py prints it.
+// CPU cell as bedside-testlangs tools/shootout/table.py prints it.
 const cpuCell = (r) => {
   const c = +r.cpu_pct, lo = +r.cpu_pct_min, hi = +r.cpu_pct_max;
   return hi - lo >= 0.0005 ? `${fx(c, 3)} (${fx(lo, 3)}-${fx(hi, 3)})` : fx(c, 3);
@@ -508,7 +508,7 @@ function tuiSections(D) {
   }
 }
 
-// ------------------------------------------------ latency (tools/shootout/lat-table.py)
+// ------------------------------------------------ latency (bedside-testlangs tools/shootout/lat-table.py)
 const ROWS = 77159;
 function latencySections(D) {
   const L = D.latency;
@@ -570,7 +570,7 @@ function latencySections(D) {
   put("t-lat", details(`Show the full latency tables (all ${latHosts.length} hosts)`, html));
 }
 
-// ------------------------------------------------ builds (tools/shootout/build-table.py)
+// ------------------------------------------------ builds (bedside-testlangs tools/shootout/build-table.py)
 function buildSections(D) {
   const d = {};
   for (const r of D.builds) (d[`${r.port}|${r.host}|${r.kind}`] ||= []).push(+r.seconds);

@@ -514,4 +514,4 @@ everything else and is not served except through `g` (README, privacy).
 Measured sizes are in [DEV-NOTES.md](DEV-NOTES.md#storage-size). The
 reasoning behind the encoding was written with the original Zig
 implementation, in
-[testlangs/zig/docs/DEV-NOTES.md](../testlangs/zig/docs/DEV-NOTES.md#storage-size).
+[testlangs/zig/docs/DEV-NOTES.md](https://github.com/theontho/bedside-testlangs/blob/main/testlangs/zig/docs/DEV-NOTES.md#storage-size).
