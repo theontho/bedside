@@ -106,9 +106,11 @@ encrypts the traffic. It ends when the client closes its end.
   over a connection after its handshake. Tokens keep strangers on a
   trusted network out; they do not make an untrusted network safe.
 - **Safe setups.** Listen on a private, encrypted network: a Tailscale or
-  WireGuard address, or `127.0.0.1` behind an SSH tunnel. Simpler still,
-  skip TCP and use `ssh HOST bedside connect --stdio` (see
-  [Over SSH](#over-ssh)), which SSH authenticates and encrypts. On a
+  WireGuard address, or `127.0.0.1` behind an SSH tunnel. For the history
+  collector and bedside-client programs, simpler still: skip TCP and use
+  `ssh HOST bedside connect --stdio` (see [Over SSH](#over-ssh)), which
+  SSH authenticates and encrypts (the TUI reads remote hosts over TCP
+  only). On a
   trusted LAN, `listen` on the LAN address with tokens is reasonable.
   Never expose the port to the internet, and do not run `auth = off` on
   anything but loopback or a network where every host may read

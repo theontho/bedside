@@ -1,9 +1,11 @@
 # The fleet
 
 bedside shows many machines from one terminal. Each machine runs its own
-daemon; the TUI on your machine reads them over TCP (with a token per
-client) or over SSH, lists them under `[hosts]`, and can find more on the
-local network. One daemon can also keep a copy of every host's history.
+daemon; the TUI on your machine lists them under `[hosts]` and reads
+them over TCP (with a token per client; through an SSH tunnel if you like),
+and can find more on the local network. The history collector and programs
+built on bedside-client can also reach a host with `ssh HOST bedside
+connect --stdio`, without a TCP listener. One daemon can also keep a copy of every host's history.
 
 ## Hosts
 

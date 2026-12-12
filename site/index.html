@@ -67,7 +67,7 @@
     </article>
     <article class="card">
       <h3><code>bedside</code></h3>
-      <p>Draws a btop-style terminal UI from local daemons, remote daemons over TCP or SSH, or standalone sampling. Adapts from a 16-column sidebar to a multi-host fleet grid or table, with panels you pick that scroll instead of hiding, mouse/touch scroll, live-to-1-month zoom, and screenshot privacy masks.</p>
+      <p>Draws a btop-style terminal UI from local daemons, remote daemons over TCP, or standalone sampling. Adapts from a 16-column sidebar to a multi-host fleet grid or table, with panels you pick that scroll instead of hiding, mouse/touch scroll, live-to-1-month zoom, and screenshot privacy masks.</p>
     </article>
     <article class="card">
       <h3><code>summary · agents · jobs · export</code></h3>
@@ -105,7 +105,7 @@
     </article>
     <article class="card">
       <h3>Jobs and GPUs</h3>
-      <p>For <code>agent-coord</code> jobs, what each reserved against what it used: cores, memory, IO pressure, GPU time and VRAM (NVIDIA, AMD, Intel, Apple) and energy, from cgroups on Linux and process trees on macOS. <a href="https://github.com/theontho/bedside/blob/main/docs/JOBS.md">Jobs docs</a></p>
+      <p>For <code>agent-coord</code> jobs, what each reserved against what it used: cores, memory, GPU time and energy, plus pressure and VRAM (NVIDIA, AMD, Intel) from cgroups on Linux; on macOS, from process trees, with Apple GPU time but no pressure or VRAM. <a href="https://github.com/theontho/bedside/blob/main/docs/JOBS.md">Jobs docs</a></p>
     </article>
   </div>
   <div class="cols-3">
@@ -115,7 +115,7 @@
     </article>
     <article class="card">
       <h3>Secure by default</h3>
-      <p>The local socket admits only your user. A TCP listener reachable from the network needs per-client tokens, checked by HMAC challenge-response, unless you turn them off in writing; or skip TCP and read a host over <code>ssh HOST bedside connect --stdio</code>. <a href="https://github.com/theontho/bedside/blob/main/docs/SECURITY.md">Security docs</a></p>
+      <p>The local socket admits only your user. A TCP listener reachable from the network needs per-client tokens, checked by HMAC challenge-response, unless you turn them off in writing; or keep TCP on loopback and reach it through an SSH tunnel. <a href="https://github.com/theontho/bedside/blob/main/docs/SECURITY.md">Security docs</a></p>
     </article>
     <article class="card">
       <h3>Build what you need</h3>

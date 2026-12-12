@@ -37,7 +37,9 @@ def strip_code(text):
 
 def slug(heading):
     """A heading's anchor as GitHub makes it."""
-    s = heading.strip().lower()
+    s = re.sub(r"<[^>]*>", "", heading)  # HTML tags (an <img>) are not part of it
+    s = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", s)  # a link counts by its text
+    s = s.strip().lower()
     s = re.sub(r"[^\w\- ]", "", s)
     return s.replace(" ", "-")
 

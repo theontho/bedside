@@ -104,9 +104,9 @@ nas = { addr = "nas.example.ts.net:7777", token = "file:~/.config/bedside/keys/n
 
 On each host, `[api] listen` opens the TCP API and `bedside token add
 laptop` makes a token for your machine; a listener reachable from the
-network needs tokens unless you write `auth = "off"`. Without a TCP
-listener, `ssh HOST bedside connect --stdio` carries the protocol over
-SSH. Daemons can advertise themselves on the local network (`[discovery]`,
+network needs tokens unless you write `auth = "off"`. The history
+collector and programs built on bedside-client can also use `ssh HOST
+bedside connect --stdio`, which needs no TCP listener. Daemons can advertise themselves on the local network (`[discovery]`,
 `bedside discover`), and one daemon can keep a copy of every host's
 history (`[collector]`). See [docs/FLEET.md](docs/FLEET.md),
 [docs/SECURITY.md](docs/SECURITY.md) and
