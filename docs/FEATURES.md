@@ -10,9 +10,9 @@ cargo build --release --no-default-features --features agents    # a daemon that
 ```
 
 Releases ship one such build next to the full one for every target:
-`bedside-lite`, built with `--features storage,net`, a headless collector
-with its on-disk history and the TCP API (INSTALL.md, "The daemon-only
-build").
+`bedside-lite`, built with `--features storage,net,alerts`, a headless
+collector with its on-disk history, the TCP API and alert rules
+(INSTALL.md, "The daemon-only build").
 
 | Feature | What it adds |
 |---|---|

@@ -46,10 +46,11 @@ extracting it clears that.
 Each release also has a smaller build for every target,
 `bedside-lite-<version>-<target>.tar.gz` (`.zip` on Windows), listed in the
 same `SHA256SUMS`. It is bedside built with
-`--no-default-features --features storage,net` (docs/FEATURES.md): the
-collector and daemon with the on-disk store, the local API, and the TCP API
-with token authentication, plus `status`, `show`, `tail`, `summary`,
-`export`, `fsck`, `token`, `service` and `connect --stdio`. It leaves out
+`--no-default-features --features storage,net,alerts` (docs/FEATURES.md):
+the collector and daemon with the on-disk store, the local API, the TCP
+API with token authentication, and alert rules with their notifications
+(README, "Alerts"), plus `status`, `show`, `tail`, `summary`, `export`,
+`fsck`, `token`, `service`, `alerts` and `connect --stdio`. It leaves out
 the TUI, coding-agent tracking and agent-coord job tracking;
 `bedside --version` says so.
 
@@ -72,14 +73,16 @@ same in both):
 | Windows, x86_64 | 2.73 | 1.02 |
 | Windows, ARM | 2.25 | 0.90 |
 
-(release.yml's build of 0.3.0, rustc 1.96.1; docs/FEATURES.md has more
-feature sets.)
+(release.yml's build of 0.3.0, rustc 1.96.1, before the lite build took
+in `alerts`; docs/FEATURES.md has more feature sets.) Alerts add about
+0.08 MB to it: on macOS, Apple silicon, 1.11 MB with `storage,net` and
+1.19 MB with `storage,net,alerts` (main after 0.3.0, rustc 1.96.1).
 
 The archive's directory is `bedside-lite-<version>-<target>` and the binary
 in it is still `bedside`, so it installs the same way as above and in
 place of the full one. Package managers (Homebrew, Scoop, apt, dnf, pacman)
 and `install.sh` always install the full build. From source:
-`cargo install bedside --no-default-features --features storage,net`.
+`cargo install bedside --no-default-features --features storage,net,alerts`.
 
 ## Run the daemon as a user service
 

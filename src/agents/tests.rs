@@ -666,6 +666,15 @@ fn a_session_works_while_its_subagents_do() {
     tr.procs = vec![procs::Agent { kind: Some(Kind::Claude), pid: 10, cwd: "/nonexistent/u/proj".into(), rss: 1, nprocs: 1, ..procs::Agent::default() }];
     let l = tr.live(now + 600, 0).into_iter().find(|l| l.session == "sess-a").unwrap();
     assert_eq!((l.state, l.subs_active), ("idle", 0));
+    // so it waits for input (alert rules), since its log's last write
+    let w = tr.waiting_of_procs(now + 600);
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert_eq!((w[0].kind, w[0].session.as_str(), w[0].place.as_str()), ("claude", "sess-a", "proj"));
+    assert!((now - 5..=now + 5).contains(&w[0].since), "{} vs {now}", w[0].since);
+    // not while it works, nor once its process is gone
+    assert!(tr.waiting_of_procs(now).is_empty());
+    tr.procs.clear();
+    assert!(tr.waiting_of_procs(now + 600).is_empty());
 }
 
 // ---------------------------------------------------------------- OpenCode

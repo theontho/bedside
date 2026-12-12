@@ -157,6 +157,46 @@ pub use crate::alerts::Engine as AlertsEngine;
 #[cfg(not(feature = "alerts"))]
 pub use alerts_off::AlertsEngine;
 
+/// What alert rules read besides the sample: the trackers that are on.
+#[derive(Default)]
+pub struct AlertFeeds<'a> {
+    pub agents: Option<&'a mut AgentsTracker>,
+    pub jobs: Option<&'a mut JobsTracker>,
+}
+
+/// Take the alert rules and settings of `cfg` (`bedside reload`): the
+/// engine is made, changed or dropped. What changed, for the log (empty:
+/// nothing to say).
+pub fn alerts_reload(engine: &mut Option<AlertsEngine>, cfg: &Config) -> String {
+    #[cfg(feature = "alerts")]
+    {
+        match engine {
+            Some(e) if cfg.alerts.on() => e.reload(cfg),
+            Some(e) => {
+                // its active alerts clear, as for removed rules
+                let mut off = cfg.clone();
+                off.alerts.rules.clear();
+                e.reload(&off);
+                e.stop();
+                *engine = None;
+                "alerts off".to_string()
+            }
+            None => {
+                *engine = alerts_engine(cfg);
+                match engine {
+                    Some(_) => format!("alerts on, {} rule(s)", cfg.alerts.rules.len()),
+                    None => String::new(),
+                }
+            }
+        }
+    }
+    #[cfg(not(feature = "alerts"))]
+    {
+        let _ = (engine, cfg);
+        String::new()
+    }
+}
+
 /// The daemon's alert engine: None without rules, with `enabled = false`,
 /// or not built in.
 pub fn alerts_engine(cfg: &Config) -> Option<AlertsEngine> {
@@ -173,7 +213,7 @@ mod alerts_off {
     pub enum AlertsEngine {}
 
     impl AlertsEngine {
-        pub fn tick(&mut self, _t: i64, _reg: &crate::series::Registry, _s: &crate::series::Sample, _agents: Option<&super::AgentsTracker>) {
+        pub fn tick(&mut self, _t: i64, _reg: &crate::series::Registry, _s: &crate::series::Sample, _feeds: super::AlertFeeds<'_>) {
             match *self {}
         }
         pub fn write_answer(&self, _out: &mut String, _now: i64) {
@@ -273,6 +313,9 @@ mod off {
         pub fn cost_today(&self, _now: i64) -> Vec<(&'static str, f64)> {
             match *self {}
         }
+        pub fn waiting(&mut self, _now: i64) -> Vec<crate::links::AgentWaiting> {
+            match *self {}
+        }
         pub fn match_jobs(&mut self, _now: i64, _jobs: &[crate::links::JobLink], _details: bool) -> Vec<crate::links::AgentLink> {
             match *self {}
         }
@@ -300,6 +343,12 @@ mod off {
             match *self {}
         }
         pub fn live_links(&self) -> Vec<crate::links::JobLink> {
+            match *self {}
+        }
+        pub fn take_ended(&mut self) -> Vec<crate::links::JobEnd> {
+            match *self {}
+        }
+        pub fn stop_ended(&mut self) {
             match *self {}
         }
         pub fn write_json_with_agents(&self, _out: &mut String, _since: i64, _agents: &[crate::links::AgentLink]) {

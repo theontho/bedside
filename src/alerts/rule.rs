@@ -14,6 +14,21 @@
 //! The alert fires when the condition has held for `for` (default: at once)
 //! and clears when the value is back past the clear level (default: the
 //! limit) and has stayed there for the clear's `for` (default: the rule's).
+//!
+//! Two metrics are conditions of their own, with no comparison:
+//!
+//! ```text
+//! jobs.done | jobs.gpu.done
+//! agents.waiting [for DURATION] | agents.KIND.waiting [for DURATION]
+//! ```
+//!
+//! `jobs.done` is an event: an agent-coord job ended (`jobs.gpu.done`: one
+//! that held the GPU lock or used the GPU). Each is notified and goes
+//! straight to the history; nothing stays active. `agents.waiting` holds
+//! while a coding-agent session waits for input (its process runs and its
+//! turn has ended), one alert per session; `for` is how long it has
+//! waited, counted from its log's last write, and it clears when the
+//! session works again or ends. Neither takes `clear`.
 
 /// The comparison of a rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +74,18 @@ pub enum Source {
     Host(String),
     /// `agents.cost.today` (None) or `agents.<glob>.cost.today`
     AgentCost(Option<String>),
+    /// `jobs.done`, or `jobs.gpu.done` (gpu: only jobs that used the GPU)
+    JobDone { gpu: bool },
+    /// `agents.waiting` (None) or `agents.<glob>.waiting`
+    AgentWaiting(Option<String>),
+}
+
+impl Source {
+    /// A condition of its own (`jobs.done`, `agents.waiting`): no
+    /// comparison or `clear`.
+    pub fn is_condition(&self) -> bool {
+        matches!(self, Source::JobDone { .. } | Source::AgentWaiting(_))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -104,6 +131,14 @@ impl Rule {
     pub fn uses_agents(&self) -> bool {
         matches!(self.source, Source::AgentCost(_))
     }
+
+    pub fn uses_waiting(&self) -> bool {
+        matches!(self.source, Source::AgentWaiting(_))
+    }
+
+    pub fn uses_jobs(&self) -> bool {
+        matches!(self.source, Source::JobDone { .. })
+    }
 }
 
 /// Derived percentages: the name part after the last `.` (before the `%`),
@@ -131,6 +166,15 @@ fn source_of(metric: &str) -> Result<Source, String> {
     if let Some(k) = metric.strip_prefix("agents.").and_then(|m| m.strip_suffix(".cost.today")) {
         return Ok(Source::AgentCost(Some(k.to_string())));
     }
+    match metric {
+        "jobs.done" => return Ok(Source::JobDone { gpu: false }),
+        "jobs.gpu.done" => return Ok(Source::JobDone { gpu: true }),
+        "agents.waiting" => return Ok(Source::AgentWaiting(None)),
+        _ => {}
+    }
+    if let Some(k) = metric.strip_prefix("agents.").and_then(|m| m.strip_suffix(".waiting")) {
+        return Ok(Source::AgentWaiting(Some(k.to_string())));
+    }
     if let Some(base) = metric.strip_suffix('%') {
         let (pre, part) = base.rsplit_once('.').ok_or_else(|| format!("'{metric}': a percentage needs a series prefix, such as fs.root.free%"))?;
         let Some(&(_, num, den, invert)) = DERIVED.iter().find(|d| d.0 == part) else {
@@ -152,6 +196,29 @@ fn duration(w: Option<&str>) -> Result<i64, String> {
     crate::sys::parse_duration(w).filter(|d| (0..=30 * 86400).contains(d)).ok_or_else(|| format!("bad duration '{w}' (want 30s, 5m, 2h; at most 30d)"))
 }
 
+/// `jobs.done` and `agents.waiting [for DURATION]`, after the metric. As
+/// a rule: `agents.waiting for 2m` is "seconds waited >= 120" (the value
+/// is -1 while the session does not wait), fired and cleared at once;
+/// `jobs.done` fires once per job (its value: the job's run time).
+fn condition(name: &str, metric: &str, source: Source, rest: &str) -> Result<Rule, String> {
+    let mut words = rest.split_whitespace();
+    let mut wait = 0;
+    match words.next() {
+        None => {}
+        Some("for") if matches!(source, Source::AgentWaiting(_)) => wait = duration(words.next())?,
+        Some(w) if w.starts_with(['<', '>', '=']) => {
+            let form = if matches!(source, Source::AgentWaiting(_)) { " [for DURATION]" } else { "" };
+            return Err(format!("{metric} takes no comparison: want '{metric}{form}'"));
+        }
+        Some(w) => return Err(format!("unexpected '{w}' after {metric}")),
+    }
+    if let Some(w) = words.next() {
+        return Err(format!("unexpected '{w}' after {metric}"));
+    }
+    let limit = if matches!(source, Source::JobDone { .. }) { 0.0 } else { wait as f64 };
+    Ok(Rule { name: name.to_string(), metric: metric.to_string(), source, op: Op::Ge, limit, for_s: 0, clear: None, clear_for: 0 })
+}
+
 /// Parse one rule; errors say what is wrong with it.
 pub fn parse(name: &str, text: &str) -> Result<Rule, String> {
     let err = |m: String| format!("alert rule {name}: {m}");
@@ -162,6 +229,10 @@ pub fn parse(name: &str, text: &str) -> Result<Rule, String> {
         return Err(err(format!("'{text}': want METRIC OP LIMIT [for DURATION] [clear [LEVEL] [for DURATION]]")));
     }
     let rest = t[end..].trim_start();
+    let source = source_of(metric).map_err(err)?;
+    if source.is_condition() {
+        return condition(name, metric, source, rest).map_err(err);
+    }
     let (op, rest) = if let Some(r) = rest.strip_prefix(">=") {
         (Op::Ge, r)
     } else if let Some(r) = rest.strip_prefix("<=") {
@@ -175,7 +246,6 @@ pub fn parse(name: &str, text: &str) -> Result<Rule, String> {
     };
     let mut words = rest.split_whitespace().peekable();
     let limit = words.next().and_then(number).ok_or_else(|| err(format!("'{text}': want a number after {}", op.name())))?;
-    let source = source_of(metric).map_err(err)?;
     let mut rule = Rule { name: name.to_string(), metric: metric.to_string(), source, op, limit, for_s: 0, clear: None, clear_for: -1 };
     while let Some(w) = words.next() {
         match w {
@@ -228,6 +298,27 @@ mod tests {
         assert!(r.clear_ok(10.5) && !r.clear_ok(10.0));
         let r = parse("b", "cpu >= 90 clear 90").unwrap();
         assert!(r.fires(90.0) && !r.clear_ok(90.0) && r.clear_ok(89.9));
+        // conditions of their own
+        let r = parse("w", "agents.waiting for 2m").unwrap();
+        assert_eq!((r.source.clone(), r.op, r.limit, r.for_s, r.clear), (Source::AgentWaiting(None), Op::Ge, 120.0, 0, None));
+        assert!(r.uses_waiting() && !r.fires(-1.0) && !r.fires(119.0) && r.fires(120.0) && r.clear_ok(-1.0));
+        let r = parse("w", " agents.claude.waiting ").unwrap();
+        assert_eq!((r.source, r.limit), (Source::AgentWaiting(Some("claude".into())), 0.0));
+        let r = parse("j", "jobs.done").unwrap();
+        assert_eq!(r.source, Source::JobDone { gpu: false });
+        assert!(r.uses_jobs());
+        assert_eq!(parse("j", "jobs.gpu.done").unwrap().source, Source::JobDone { gpu: true });
+        for (bad, want) in [
+            ("jobs.done for 5m", "unexpected 'for'"),
+            ("jobs.done > 1", "takes no comparison: want 'jobs.done'"),
+            ("agents.waiting > 60", "want 'agents.waiting [for DURATION]'"),
+            ("agents.waiting for", "needs a duration"),
+            ("agents.waiting for 2m clear", "unexpected 'clear'"),
+            ("agents.waiting soon", "unexpected 'soon'"),
+        ] {
+            let e = parse("r", bad).unwrap_err();
+            assert!(e.starts_with("alert rule r: ") && e.contains(want), "{bad}: {e}");
+        }
         for (bad, want) in [
             ("", "want METRIC"),
             ("cpu 90", "want >, >="),

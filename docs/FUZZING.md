@@ -30,6 +30,7 @@ nothing.
 | `opencode` | OpenCode's database as `sqlite3` prints it |
 | `json` | the JSON parser |
 | `config` | `config.toml`, then edited as the TUI's storage page does |
+| `alerts` | alert rules (`[alerts.rules]`), then the alerts history file and a `W` answer, read by an engine with those rules and written back |
 
 ## Running
 

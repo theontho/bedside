@@ -108,6 +108,14 @@ impl Notifier {
         Notifier { command: command.to_string(), desktop, children: Vec::new() }
     }
 
+    /// New settings (`bedside reload`); the children still running stay
+    /// to be reaped.
+    pub fn reconfigure(&mut self, command: &str, desktop: bool) {
+        let children = std::mem::take(&mut self.children);
+        *self = Notifier::new(command, desktop);
+        self.children = children;
+    }
+
     pub fn sends(&self) -> bool {
         self.desktop != Desktop::None || !self.command.is_empty()
     }
@@ -204,6 +212,22 @@ impl Notifier {
         while !self.children.is_empty() && sys::mono_ns() < until {
             self.reap();
             std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// End the children still running (and what they started) and reap
+    /// them: the notifier is going away while the daemon runs on (alerts
+    /// turned off by a reload), so none is left without its timeout or
+    /// as a zombie.
+    pub fn kill_all(&mut self) {
+        for (mut ch, _) in self.children.drain(..) {
+            #[cfg(unix)]
+            // SAFETY: kill only sends a signal to the child's process group.
+            unsafe {
+                libc::kill(-(ch.id() as libc::pid_t), libc::SIGKILL);
+            }
+            let _ = ch.kill();
+            let _ = ch.wait();
         }
     }
 
