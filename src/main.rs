@@ -409,10 +409,12 @@ fn main() {
         return;
     }
     if list.iter().any(|x| x == "-V" || x == "--version") {
+        // the optional extra beyond the default set
+        let with = if cfg!(feature = "encrypt") { " (with encrypt)" } else { "" };
         if missing.is_empty() {
-            println!("bedside {}", sys::VERSION);
+            println!("bedside {}{with}", sys::VERSION);
         } else {
-            println!("bedside {} (without {missing})", sys::VERSION);
+            println!("bedside {} (without {missing}){with}", sys::VERSION);
         }
         return;
     }

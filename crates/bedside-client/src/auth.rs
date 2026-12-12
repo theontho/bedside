@@ -25,9 +25,9 @@
 use crate::addr::Addr;
 use crate::conn::Conn;
 use crate::error::{AuthError, ConnError};
+pub use bedside_proto::auth::Encrypt;
 #[cfg(feature = "remote")]
 use bedside_proto::auth::{MAC_LEN, Nonce};
-pub use bedside_proto::auth::Encrypt;
 use bedside_proto::auth::{SECRET_LEN, Secret, parse_challenge_full, req, resp, unhex, valid_name};
 use std::fmt;
 use std::io;

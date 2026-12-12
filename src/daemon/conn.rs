@@ -200,12 +200,9 @@ impl Client {
     }
 
     /// Whether the connection is encrypted.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "encrypt"))]
     pub(super) fn encrypted(&self) -> bool {
-        #[cfg(feature = "encrypt")]
-        return self.sec.is_some();
-        #[cfg(not(feature = "encrypt"))]
-        false
+        self.sec.is_some()
     }
 
     /// Encrypt from here on: what is queued (the `X` that set the session

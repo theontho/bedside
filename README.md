@@ -861,6 +861,8 @@ auth = "required"             # TCP clients: "required" or "off"; unset: require
                               # tokens file exists; without one, a listener reachable from the
                               # network stops the daemon, a loopback-only one runs with a warning
 tokens = "~/.config/bedside/tokens"   # client tokens (bedside token add NAME), mode 0600
+encrypt = "off"               # TCP encryption (encrypt feature): "off", "on" (clients that ask)
+                              # or "required" (only those); needs auth = "required"
 
 [thresholds]                  # summary's "% time above"; names or globs, first match wins
 cpu = 90                      # (an exact name before any glob); unset series keep the
@@ -871,6 +873,7 @@ cpu = 90                      # (an exact name before any glob); unset series ke
 [hosts]                       # for the TUI (tab / fleet) and --host; port 7777 if none
 gpu-box = "100.64.0.2:7777"   # no token
 nas = { addr = "nas.example.ts.net:7777", token = "file:~/.config/bedside/keys/nas" }
+lab = { addr = "lab.lan:7777", token = "file:~/.config/bedside/keys/lab", encrypt = "required" }  # "off" | "on" | "required"
 
 [discovery]                   # finding hosts on the local network (multicast DNS); all off
 advertise = false             # daemon: answer for _bedside._tcp (needs a [api] listen beyond loopback)
@@ -1031,9 +1034,9 @@ Each client that reads a host over TCP gets its own token on that host.
 The daemon sends a fresh random challenge on every connection and the
 client answers with an HMAC-SHA256 of it, so no secret crosses the network
 and a captured answer cannot be replayed (the traffic itself is not
-encrypted). The local socket (the named pipe on Windows) never needs a
-token. The wire format is in
-[docs/PROTOCOL.md](docs/PROTOCOL.md#authentication).
+encrypted, unless both sides turn on [encryption](#encryption)). The local
+socket (the named pipe on Windows) never needs a token. The wire format is
+in [docs/PROTOCOL.md](docs/PROTOCOL.md#authentication).
 
 On the host running the daemon (here `nas`), for a client called `laptop`:
 
@@ -1081,6 +1084,54 @@ value, including the former `"optional"`, stops the daemon with a config
 error. A TCP request sent before authenticating gets `AuthRequired` and the
 connection closes.
 
+### Encryption
+
+A build with the `encrypt` Cargo feature (off by default: `cargo install
+bedside --features encrypt`, or `cargo build --release --features
+encrypt`) can encrypt TCP connections, keyed by the token: the token's
+secret keys a Noise handshake (`Noise_NNpsk0_25519_ChaChaPoly_SHA256`,
+through the [snow](https://crates.io/crates/snow) crate) in place of the
+HMAC response, and everything after it is ChaCha20-Poly1305 records. Both
+sides prove they hold the secret, every session has its own keys (a token
+that leaks later does not decrypt a recorded session), and a record that
+was changed, replayed or reordered ends the connection. No certificates,
+no new keys: the tokens you already have.
+
+It is off unless set, on each side:
+
+```toml
+# the daemon's config.toml
+[api]
+encrypt = "on"           # "off" (default) | "on": encrypt clients that ask | "required": only those
+
+# a client's config.toml
+[hosts]
+nas = { addr = "nas.lan:7777", token = "file:~/.config/bedside/keys/nas", encrypt = "required" }
+```
+
+`"on"` encrypts when the other side can and falls back to the plain token
+handshake when it cannot (an older bedside, a build without the feature),
+so a fleet can switch over one host at a time. `"required"` never falls
+back: a daemon refuses clients that do not ask (they see "the daemon
+accepts only encrypted connections"; older versions "auth failed:
+EncryptRequired"), and a client refuses a daemon that does not offer it.
+Encryption needs tokens (`auth = "required"`); a daemon with `encrypt`
+set and auth off does not start, and neither does one with `"required"`
+built without the feature (`"on"` there gives a warning and stays off).
+Use `"required"` on at least one side where an attacker could be on the
+path: with `"on"` on both, one who strips the request for encryption from
+the first message gets a plaintext connection.
+
+Cost, measured on 2026-12-12: the feature adds 66 KB to the release
+binary on macOS (aarch64) and 135 KB on Linux (x86_64). A handshake
+(both halves) takes 0.15 ms on an M1 Pro, 0.21 ms on a Ryzen 5 5600X and
+1.4 ms on a Raspberry Pi 4; sealing and opening run at 350, 520 and
+73 MB/s of plaintext on one core. `export --csv` of 6 hours of every
+series (7.8 MB of CSV) from the Ryzen to the M1 over the LAN took
+0.36 s plain and 0.37 s encrypted, with 10-15 ms more daemon CPU per
+export (68-75 ms plain, 85-87 ms encrypted). The wire format and the
+threat model are in [docs/PROTOCOL.md](docs/PROTOCOL.md#encryption).
+
 ### Security / exposure
 
 What the TCP API protects, and what it does not:
@@ -1092,17 +1143,28 @@ What the TCP API protects, and what it does not:
   captured answer cannot be replayed. Revoke a token with `bedside token
   revoke NAME`; to rotate one, revoke it and add a new one. Tokens do not
   expire.
-- **What it does not protect.** The traffic is neither encrypted nor
-  integrity-protected, and the client does not authenticate the daemon.
-  Anyone on the path can read the metrics, process names, jobs and agent
-  totals that go by, and an active attacker can pose as a daemon or take
-  over a connection after its handshake. Tokens keep strangers on a
-  trusted network out; they do not make an untrusted network safe.
+- **What it does not protect.** Without [encryption](#encryption) the
+  traffic is neither encrypted nor integrity-protected, and the client
+  does not authenticate the daemon. Anyone on the path can read the
+  metrics, process names, jobs and agent totals that go by, and an active
+  attacker can pose as a daemon or take over a connection after its
+  handshake. Tokens keep strangers on a trusted network out; they do not
+  make an untrusted network safe.
+- **With encryption** (`encrypt` feature, `encrypt = "required"`), an
+  attacker on the path sees only the token name, the timing and the sizes
+  of what goes by; cannot read, change, replay or reorder it; and cannot
+  pose as the daemon without the token's secret. They can still cut or
+  slow connections. Anyone who holds a token (or the daemon's tokens
+  file) can pose as that daemon to that token's clients, and read what a
+  recorded session of it carried only if they also held an ephemeral key,
+  which never leaves memory. With `"on"` on both sides an active attacker
+  can force the plain handshake; `"required"` on either side stops that.
 - **Safe setups.** Listen on a private, encrypted network: a Tailscale or
   WireGuard address, or `127.0.0.1` behind an SSH tunnel. Simpler still,
   skip TCP and use `ssh HOST bedside connect --stdio` (see
   [Over SSH](#over-ssh)), which SSH authenticates and encrypts. On a
-  trusted LAN, `listen` on the LAN address with tokens is reasonable.
+  trusted LAN, `listen` on the LAN address with tokens is reasonable, and
+  with `encrypt = "required"` a LAN you do not fully trust is too.
   Never expose the port to the internet, and do not run `auth = off` on
   anything but loopback or a network where every host may read
   everything.

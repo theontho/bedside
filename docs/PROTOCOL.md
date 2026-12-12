@@ -105,9 +105,10 @@ full path.
 TCP clients can be required to prove they hold a per-client secret before
 anything else is served. The Unix socket never asks: its file mode already
 limits it to the user. No secret crosses the wire, so this works over plain
-TCP without TLS; it does not encrypt the data, which stays readable to
-anyone who can watch the network path (use a tailnet or another encrypted
-link for that).
+TCP without TLS. By itself it does not encrypt the data, which stays
+readable to anyone who can watch the network path: a tailnet or another
+encrypted link protects it, or the optional encrypted session
+([Encryption](#encryption)), which the same token keys.
 
 **Daemon side.** `[api] auth` picks the mode:
 
@@ -149,6 +150,8 @@ i, s, q, ... (see Requests)
   required; `1` is not used) and, with mode 2, a nonce from the OS
   random source, new for every connection. On the Unix socket and with auth
   off the answer is `A` with mode 0 and no nonce: nothing more is needed.
+  (An `a` may carry a capability byte, and `A` then one more byte; see
+  [Encryption](#encryption).)
 - `h` answers with the client's name and
   `MAC = HMAC-SHA256(secret, nonce || "bedside-auth-v1")` (32 bytes). The
   daemon compares it in constant time (an unknown name costs the same HMAC)
@@ -168,6 +171,7 @@ reset):
 | `AuthCorrupt` | a malformed `h` |
 | `AuthState` | `h` without a challenge, a second `a`, or `a` after authenticating |
 | `RateLimited` | too many failed attempts from this address |
+| `EncryptRequired` | `[api] encrypt = "required"` and the client did not ask for encryption in `a`, or answered with `h` ([Encryption](#encryption)) |
 
 **Limits before authentication.** A TCP client that has not authenticated
 (auth = required) may send frames of at most 1 KiB and must finish the
@@ -189,12 +193,134 @@ Clients show an authentication failure as its own state ("auth failed"),
 not as an unreachable host, and do not retry it on their own: retries
 would only run into the rate limit.
 
+## Encryption
+
+A daemon and a client built with the `encrypt` Cargo feature can run the
+TCP connection as an encrypted session, keyed by the same token. It is
+off unless configured: `[api] encrypt` on the daemon, a host's `encrypt`
+on the client, each `"off"` (the default), `"on"` (encrypt when the other
+side can) or `"required"` (never in the clear). Encryption needs `auth =
+"required"`: a daemon with `encrypt` set and auth off does not start. The
+Unix socket is never encrypted.
+
+**Negotiation.** It is part of the authentication handshake and only adds
+to it, so clients and daemons that know nothing of it work as before:
+
+```
+client                                  daemon
+a   u8 caps                       ->
+                                  <-    A   u8 mode, 32-byte nonce, u8 caps
+x   str16 name, 48-byte Noise msg ->
+                                  <-    X   48-byte Noise msg     (or E, then close)
+records, both ways (below)
+```
+
+- **caps** bits: `1` encryption (in `a`: the client wants it; in `A`: the
+  daemon offers it), `2` required (in `A`: the daemon serves TCP clients
+  only encrypted). A client that asks sends `a` with the caps byte `1`.
+  A daemon that encrypts (`on` or `required`) answers such an `a` with the
+  caps byte appended to `A`; to an `a` without one it answers the `A` of
+  every earlier version, and a daemon with `encrypt = "off"` or without the
+  feature never appends one, so a client sees no caps byte where
+  encryption is not offered. Bytes after a caps byte are reserved.
+- Where both want it (the client asked, `A` offers), the client answers
+  with `x` instead of `h`: its token name, then the first message of a
+  Noise handshake. The daemon answers `X` with the second message, or `E`
+  and closes as for `h` (`AuthFailed` for an unknown name or wrong secret,
+  `AuthCorrupt` for a malformed `x`, `AuthState` for an `x` after an `a`
+  that did not ask, the same rate limits). After `X` the client is
+  authenticated (there is no `K`) and every byte that follows, in both
+  directions, is a record.
+- A daemon with `encrypt = "required"` answers an `a` without the caps bit
+  `E EncryptRequired` and closes, before drawing a nonce, and so too `h`.
+  A client with `encrypt = "required"` stops after an `A` that does not
+  offer encryption (or does not ask for a token, which keys it) and
+  reports it; with `"on"` it goes on with `h` as before.
+
+**The handshake** is
+[Noise](https://noiseprotocol.org/noise.html) `Noise_NNpsk0_25519_ChaChaPoly_SHA256`:
+pattern NN with the pre-shared key mixed in first (`psk0`), the token's
+256-bit secret as that key, X25519, ChaCha20-Poly1305 and SHA-256. Both
+messages carry an ephemeral public key and an empty payload (32 + 16
+bytes). The prologue is
+
+```
+"bedside-noise-v1" || c || A || name
+```
+
+where `c` is the caps byte the client sent in `a`, `A` the whole payload
+of the daemon's `A` (mode, nonce, caps) and `name` the token name's
+bytes. Both sides build it from what they sent and received, so:
+
+- the first message proves the client holds the secret (its tag is keyed
+  by it), the second that the daemon does: each side authenticates the
+  other, which the HMAC response does not do for the daemon;
+- the nonce in the prologue makes an `x` good for one connection: one
+  recorded on the network fails on any other;
+- an attacker who changes a caps byte, the mode or the nonce on the way
+  breaks the handshake (`AuthFailed`), so cannot make either side believe
+  the other does not require encryption;
+- the ephemeral keys (`ee`) give every session fresh keys: a token that
+  leaks later does not decrypt a recorded session (forward secrecy).
+
+An unknown name runs the same handshake with a key nobody holds, so the
+time it takes does not tell names apart; the tag checks are constant time.
+
+**Records.** After `X`, each direction is a sequence of records:
+
+```
+u16 n        length of what follows (little-endian), 17 .. 65535
+ciphertext   n bytes: ChaCha20-Poly1305 of 1 .. 65519 bytes, then its 16-byte tag
+```
+
+Each record is a Noise transport message: the key is that direction's
+half of the handshake's `Split()`, the nonce the count of records before
+it in that direction (from 0), the associated data empty. The plaintext
+of the records, concatenated, is the frame stream of an unencrypted
+connection; records do not follow frame boundaries. A record whose tag
+does not verify (changed, replayed, dropped, reordered or from the other
+direction), or a length under 17, ends the connection without an answer.
+The counter never repeats: a direction that reached 2^64 - 1 records
+would end the connection (at one record a nanosecond, in 584 years). The
+frame limits (1 MiB requests, 16 MiB answers) apply to the plaintext.
+
+**Test vectors.** With the secret `00 01 02 … 1f`, the `A` payload `02`,
+`a0 a1 … bf`, `01` (mode 2, that nonce, caps 1), client caps `01`, name
+`laptop`, and the ephemeral private keys `10 11 … 2f` (client) and
+`50 51 … 6f` (daemon):
+
+```
+x message  d89e3bad79437dbed9f843418304f460ff05c7fe81fe4a9577a804cb9367ff666395d57fa64bf22b1165e7a14a0fe68c
+X message  392d174a38b3b1beafaf1fe824870841c5fa531bc6eafdb6402c124664488c1ca1d5a6c78144411055505b148ad2356f
+first client record, of the frame 01000000 69 (i)
+           1500bb7c5ff2fee86bc8d9f087f3bc72720498ae926448
+first daemon record, of the frame 05000000 49 686f7374 (I host)
+           19003b60d3786cbfe0dd592c851fc0f7b203b61aed763b24fed76e
+```
+
+bedside-client's `secure::tests::test_vector` checks these; they were
+computed independently with the Python
+[noiseprotocol](https://pypi.org/project/noiseprotocol/) package (0.3.1).
+
+**What it protects, and what not.** On an encrypted connection a passive
+observer sees the timing and sizes of records and the token name in `x`
+(as in `h`), not their content; an active one can delay, drop or cut the
+connection, but not read, change, replay or reorder what is in it, or pose
+as the daemon without the token's secret. With `"on"` on both sides an
+active attacker who strips the caps byte from `a` gets a plaintext
+session (as without encryption): set `"required"` on either side to rule
+that out. Anyone holding a token can still pose as the daemon to that
+token's client; a token's secret is in the daemon's tokens file, so that
+file must stay private. The daemon's resource limits (before and after
+authentication) are those above.
+
 ## Requests
 
 | type | name        | payload | response |
 |------|-------------|---------|----------|
-| `a`  | auth hello  | none | `A` (see Authentication) |
+| `a`  | auth hello  | none, or u8 caps (see Encryption) | `A` (see Authentication) |
 | `h`  | auth response | str16 name, 32-byte HMAC | `K`, or `E` and close |
+| `x`  | key exchange | str16 name, 48-byte Noise message (see Encryption) | `X`, or `E` and close |
 | `i`  | info        | none | `I` |
 | `s`  | subscribe   | none | `D`, then `L` every sample (and a new `D` before the first `L` whose directory changed) |
 | `c`  | query       | i64 start, i64 end, u32 step, u16 n, n × str16 name | `C`, or `R` when that is not larger |
@@ -450,8 +576,9 @@ is included. Unknown names yield a series with scale 0 and no data.
 | `O`  | reloaded | text: the retention and budgets now in use, and what changed in the alert rules |
 | `W`  | alerts | text (see "Alerts") |
 | `T`  | listening sockets | text (see "Listening sockets") |
-| `A`  | auth challenge | u8 mode (0 off, 2 required), 32-byte nonce with mode 2 |
+| `A`  | auth challenge | u8 mode (0 off, 2 required), 32-byte nonce with mode 2, u8 caps if the `a` had them and the daemon encrypts |
 | `K`  | authenticated | text, the client's token name |
+| `X`  | key exchange | 48-byte Noise message; then records (see Encryption) |
 | `E`  | error | text (error name) |
 
 In `R`, a bucket with `n = 0` has `min = avg = max = NONE`. Values are

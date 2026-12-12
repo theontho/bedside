@@ -454,7 +454,8 @@ impl App<'_> {
         let retry = self.st.is_retry();
         let since = self.st.switch_state();
         self.st.connecting = true;
-        let (addr, token, enc) = (self.st.hosts[self.st.host_i].addr.clone(), self.st.hosts[self.st.host_i].token.clone(), self.st.hosts[self.st.host_i].encrypt);
+        let (addr, token, enc) =
+            (self.st.hosts[self.st.host_i].addr.clone(), self.st.hosts[self.st.host_i].token.clone(), self.st.hosts[self.st.host_i].encrypt);
         self.st.auth_err = None;
         let (tx, rx) = std::sync::mpsc::channel();
         let wake = self.wake.as_ref().and_then(|w| w.try_clone().ok());

@@ -33,13 +33,16 @@ pub use bedside_client::auth::{fingerprint, verify};
 // what only the tests (here and the daemon's) use
 #[cfg(all(test, feature = "net"))]
 pub use bedside_client::auth::{Done, Key, mac};
+pub use bedside_proto::auth::{
+    Encrypt, MAX_NAME, Mode, NONCE_LEN, Nonce, SECRET_LEN, Secret, caps, encode_challenge, encode_challenge_caps, err, hex, parse_hello, parse_response, req,
+    resp, unhex, valid_name,
+};
 #[cfg(test)]
 pub use bedside_proto::auth::{MAC_LEN, encode_response, parse_challenge};
-#[cfg(feature = "encrypt")]
-pub use bedside_proto::auth::{noise_prologue, parse_key_exchange};
 #[cfg(all(any(test, fuzzing), feature = "encrypt"))]
 pub use bedside_proto::auth::{encode_hello, encode_key_exchange, parse_challenge_full};
-pub use bedside_proto::auth::{Encrypt, MAX_NAME, Mode, caps, encode_challenge_caps, parse_hello, NONCE_LEN, Nonce, SECRET_LEN, Secret, encode_challenge, err, hex, parse_response, req, resp, unhex, valid_name};
+#[cfg(feature = "encrypt")]
+pub use bedside_proto::auth::{noise_prologue, parse_key_exchange};
 
 /// The client handshake for a host's `token` setting ("" = none) and its
 /// `encrypt` setting.

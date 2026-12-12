@@ -20,6 +20,7 @@ collector with its on-disk history, the TCP API and alert rules
 | `jobs` | agent-coord job tracking (`src/jobs.rs`, job GPU use): `bedside jobs` and the TUI's jobs views. Agent sessions are linked to jobs only when both `agents` and `jobs` are built in |
 | `tui` | The terminal UI (`bedside` with no command, `import-btop`) |
 | `net` | The TCP API with token (HMAC) authentication, remote hosts (`--host`, TCP `[hosts]` entries), `bedside token`, the TUI's fleet view, and finding daemons on the local network (`[discovery]`, `bedside discover`; multicast DNS in `src/discovery.rs`, no extra crate). Turns on bedside-client's `remote` feature, which pulls in the `hmac` and `sha2` crates |
+| `encrypt` | **Not in the default set.** Encrypted TCP connections, keyed by the client tokens (`[api] encrypt`, a host's `encrypt`; README, "Encryption"; docs/PROTOCOL.md, "Encryption"). Turns on `net` and bedside-client's `encrypt` feature, which pulls in the `snow` crate with X25519 (`curve25519-dalek`), ChaCha20-Poly1305 and the OS random source (`getrandom`); its SHA-256 is the `sha2` already there. Adds 66 KB to the release binary on macOS (aarch64), 135 KB on Linux (x86_64) |
 | `alerts` | Alert rules evaluated by the daemon (`src/alerts`, `[alerts.rules]`), desktop and command notifications, the history file, the `w` request, `bedside alerts`, and the TUI's alert marks and `!` list (README, "Alerts"). Off at run time unless rules are configured |
 | `storage` | The on-disk store: chunk files, the WAL, rollups, `[budget]`, the query cache, and reading the files when no daemon runs (`summary`, `export`, `show`, `fsck`) |
 
@@ -31,7 +32,8 @@ Like the process list (`p`), the listening-sockets request (`t`, `bedside
 ports`) is part of that core in every build: it has no dependency and
 costs nothing until asked.
 
-`bedside --version` and `--help` name the features a build leaves out.
+`bedside --version` and `--help` name the features a build leaves out
+(of the default set; `--version` of a build with `encrypt` says so).
 
 ## What each feature set costs
 

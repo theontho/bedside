@@ -804,8 +804,8 @@ mod seeds {
         proto::encode_query(&mut q, BASE, BASE + 3600, 60, &["cpu", "mem.used"]);
         vec![
             [e(0, b'i', &[]), e(0, b's', &[]), e(0, b'c', &q[5..])].concat(),
-            [e(1 | 8 * 3, b'i', &[]), e(0, b'c', &q[5..])].concat(),
-            [e(0, b'i', &[]), e(2 | 8 * 5, b'i', &[])].concat(),
+            [e(1 | (3 << 3), b'i', &[]), e(0, b'c', &q[5..])].concat(),
+            [e(0, b'i', &[]), e(2 | (5 << 3), b'i', &[])].concat(),
             [e(4, b'i', &[]), e(3, b'i', &[])].concat(),
             [e(5, b'i', &[]), e(0, b'I', b"host=nas\nproto=3\n")].concat(),
         ]

@@ -145,6 +145,15 @@ stays `Io`). Resolving a TCP host's name is bounded by the timeout too.
 - `remote` (default): TCP and the token handshake; adds `hmac` and `sha2`.
   Without it, only the local daemon, and the only dependency is `libc`
   (Unix).
+- `encrypt` (off by default): encrypted TCP sessions, keyed by the token
+  (a Noise `NNpsk0` handshake, then ChaCha20-Poly1305 records; adds
+  `snow` with X25519 and ChaCha20-Poly1305). Ask for one with
+  `Client::connect_encrypted(&addr, Some(&token), Encrypt::On)` (encrypt
+  where the daemon offers it) or `Encrypt::Required` (fail with
+  `AuthError::NotEncrypted` where it does not), or
+  `auth::Handshake::with_encrypt` in an event loop (call `finish` after it
+  is done). Without a setting, nothing changes: the same bytes as 0.3.0.
+  docs/PROTOCOL.md, "Encryption", has the wire format.
 - `testing`: `testing::FakeDaemon`, a client connected to a fake daemon
   in the same process (a socket pair) that a test drives frame by frame:
   `info`, `directory`, `sample`, `history`, `error`, `request` (what the

@@ -1189,7 +1189,11 @@ mod tests {
                 cn.send(&b)?;
                 for _ in 0..2000 {
                     let info = cn.await_frame(resp::INFO, t)?;
-                    assert!(info.starts_with(b"host=") || info.windows(6).any(|w| w == b"proto="), "{:?}", String::from_utf8_lossy(&info[..info.len().min(40)]));
+                    assert!(
+                        info.starts_with(b"host=") || info.windows(6).any(|w| w == b"proto="),
+                        "{:?}",
+                        String::from_utf8_lossy(&info[..info.len().min(40)])
+                    );
                 }
                 let now = sys::now();
                 b.clear();
@@ -1223,7 +1227,7 @@ mod tests {
                 let r = session(&mut d, &format!("100.64.2.{k}"), old_client());
                 match denc {
                     Required => assert!(matches!(r, Err(ConnError::Auth(AuthError::EncryptRequired))), "{r:?}"),
-                    _ => assert_eq!(r.unwrap(), false),
+                    _ => assert!(!r.unwrap()),
                 }
                 for (j, cenc) in [Off, On, Required].into_iter().enumerate() {
                     let ip = format!("100.64.{}.{}", 3 + k, j);
@@ -1231,8 +1235,8 @@ mod tests {
                     match (cenc, denc) {
                         (Off, Required) => assert!(matches!(r, Err(ConnError::Auth(AuthError::EncryptRequired))), "{r:?}"),
                         (Required, Off) => assert!(matches!(r, Err(ConnError::Auth(AuthError::NotEncrypted))), "{r:?}"),
-                        (Off, _) | (_, Off) => assert_eq!(r.unwrap(), false, "{cenc:?} {denc:?}"),
-                        _ => assert_eq!(r.unwrap(), true, "{cenc:?} {denc:?}"),
+                        (Off, _) | (_, Off) => assert!(!r.unwrap(), "{cenc:?} {denc:?}"),
+                        _ => assert!(r.unwrap(), "{cenc:?} {denc:?}"),
                     }
                 }
             }
@@ -1325,9 +1329,9 @@ mod tests {
                         b[4] ^= 0x80; // the ciphertext
                         b
                     }
-                    2 => rec.clone(),                       // replayed
+                    2 => rec.clone(), // replayed
                     3 => {
-                        let mut later = Vec::new();         // one dropped
+                        let mut later = Vec::new(); // one dropped
                         ch.seal(&info, &mut later).unwrap();
                         later
                     }

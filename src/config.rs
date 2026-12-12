@@ -1,9 +1,9 @@
 //! ~/.config/bedside/config.toml: a small TOML subset (see README "Configuration").
 //! `[section]`, `key = value` with numbers, "strings", true/false and
 //! ["string", ...] arrays, and # comments.
-pub use bedside_proto::auth::Encrypt;
 use crate::store::Tiers;
 use crate::sys;
+pub use bedside_proto::auth::Encrypt;
 use std::io;
 use std::path::PathBuf;
 
