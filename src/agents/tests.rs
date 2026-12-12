@@ -57,6 +57,7 @@ fn opts(s: &Setup) -> Opts {
         retention: 30 * 86400,
         scan_secs: 5,
         read_per_pass: 1 << 20,
+        watch: false,
     }
 }
 
@@ -317,6 +318,109 @@ fn grok_sessions_count_each_turn_once_with_state_and_cwd() {
     assert_eq!((f.ctx.sum.inp, f.ctx.seq), (400, 2));
     assert!(super::procs::classify("grok-1.0.104", &[]) == Some(Kind::Grok));
     assert_eq!(super::percent_decode("%2Fa%20b%zz"), "/a b%zz");
+}
+
+/// With change notification (inotify, FSEvents), a quiet log is not
+/// stat'ed pass after pass; an append is read once its event comes, and a
+/// new log in a new directory is found at the next pass, not at the next
+/// 30 s discovery. Without it (Windows) this test has nothing to check.
+#[test]
+fn watched_logs_are_looked_at_on_events_only() {
+    if watch::Watch::new().is_none() {
+        return;
+    }
+    let st = setup();
+    let mut t = sys::now();
+    let proj = st.home.join(".claude/projects/-nonexistent-u-proj");
+    let cl = proj.join("sess-a.jsonl");
+    append(&cl, &claude_line(t - 30, "1", 10));
+    for i in 0..50 {
+        append(&st.home.join(format!(".codex/sessions/2026/12/0{}/rollout-q{i}.jsonl", i % 9 + 1)), &codex_lines(t - 3 * 86400, 10, 1));
+    }
+    let mut tr = Tracker::new(Opts { watch: true, ..opts(&st) });
+    let out = |tr: &Tracker| tr.days.values().map(|r| r.u.out).sum::<u64>();
+    // settle: the first passes stat everything (and FSEvents' start asks
+    // for a full look)
+    let mut last = u64::MAX;
+    for _ in 0..40 {
+        tr.pass(t);
+        if tr.fs_ops == last {
+            break;
+        }
+        last = tr.fs_ops;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        t += 1;
+    }
+    assert!(tr.files.iter().all(|f| f.watched), "every log's directory is watched");
+    assert_eq!(out(&tr), 10 + 50);
+    let ops = tr.fs_ops;
+    for _ in 0..5 {
+        t += 1;
+        tr.pass(t);
+    }
+    assert_eq!(tr.fs_ops, ops, "nothing changed: nothing stat'ed or listed");
+
+    let wait = |tr: &mut Tracker, t: &mut i64, want: u64| {
+        for _ in 0..200 {
+            *t += 1;
+            tr.pass(*t);
+            if out(tr) == want {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("not read: {} of {want}", out(tr));
+    };
+    append(&cl, &claude_line(t, "2", 7));
+    wait(&mut tr, &mut t, 67);
+    let ops = tr.fs_ops;
+    assert!(ops - last < 25, "only what the events name, not the 50 others: {} ops", ops - last);
+    // a new session in a new project folder
+    let other = st.home.join(".claude/projects/-nonexistent-u-other");
+    append(&other.join("sess-b.jsonl"), &claude_line(t, "3", 5));
+    wait(&mut tr, &mut t, 72);
+    // that folder removed and made again (inotify drops its watch): its
+    // new log is found, and what is appended to it later is read too
+    std::fs::remove_dir_all(&other).unwrap();
+    append(&other.join("sess-c.jsonl"), &claude_line(t, "4", 3));
+    wait(&mut tr, &mut t, 75);
+    for _ in 0..3 {
+        t += 1;
+        tr.pass(t);
+    }
+    append(&other.join("sess-c.jsonl"), &claude_line(t, "5", 2));
+    wait(&mut tr, &mut t, 77);
+}
+
+/// macOS: a log that may be written but gets no kqueue watch of its own
+/// (out of descriptors) is polled, as FSEvents would only report its
+/// writes when the writer closes it.
+#[cfg(target_os = "macos")]
+#[test]
+fn logs_without_their_own_watch_are_polled() {
+    let st = setup();
+    let mut t = sys::now();
+    let cl = st.home.join(".claude/projects/-nonexistent-u-proj/sess-a.jsonl");
+    append(&cl, &claude_line(t - 30, "1", 10));
+    let mut tr = Tracker::new(Opts { watch: true, ..opts(&st) });
+    tr.pass(t);
+    let w = tr.watch.as_mut().expect("FSEvents");
+    w.limit_files(0);
+    for f in &mut tr.files {
+        w.forget_file(&f.path);
+        f.poke = true;
+    }
+    for _ in 0..3 {
+        t += 1;
+        tr.pass(t);
+    }
+    assert!(tr.files.iter().all(|f| f.watched && f.unreported));
+    let ops = tr.fs_ops;
+    for _ in 0..5 {
+        t += 1;
+        tr.pass(t);
+    }
+    assert!(tr.fs_ops - ops >= 5, "stat'ed every pass: {} ops", tr.fs_ops - ops);
 }
 
 /// A Copilot session's background subagents (in its own log) count as
@@ -1022,6 +1126,26 @@ fn opencode_locked_and_busy_databases() {
     tr.pass(now + 16);
     tr.settle(now + 16);
     assert_eq!(oc::total(&tr).reqs, 2, "{}", tr.oc[0].last_err);
+    // watched (see `watch`): an event names the database, the query fails,
+    // and the retry is not taken for the answer before it
+    tr.oc[0].watched = true;
+    // (discovery would set it from the directory's watch again)
+    tr.next_discover = i64::MAX;
+    oc::run(&db, &oc::message("m3", "s1", ms - 1500, Some(ms - 1200), [3, 3, 0, 0, 0], 0.0));
+    let holder = oc::hold(&db, &format!("BEGIN EXCLUSIVE;\n{}", oc::message("m4", "s1", ms - 1000, Some(ms - 500), [4, 4, 0, 0, 0], 0.0)));
+    let t0 = sys::mono_ns();
+    while !oc::locked(&db) {
+        assert!(sys::mono_ns() - t0 < 10_000_000_000, "the holder did not take the lock");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    tr.oc[0].poke = true;
+    tr.pass(now + 20);
+    tr.settle(now + 20);
+    assert_eq!(tr.oc[0].errors, 2);
+    oc::release(holder, "COMMIT;\n");
+    tr.pass(now + 40);
+    tr.settle(now + 40);
+    assert_eq!(oc::total(&tr).reqs, 4, "{}", tr.oc[0].last_err);
 
     // WAL: a transaction in progress is not seen, and does not block
     let st = setup();

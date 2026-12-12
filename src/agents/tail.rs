@@ -59,6 +59,13 @@ pub struct Tail {
     /// kept in the cold file (a log quiet for a week), not the state file:
     /// cleared when it changes again
     pub cold: bool,
+    /// its directory is watched (`super::watch`): stat'ed when an event
+    /// names it (`poke`), not every pass (not persisted)
+    pub watched: bool,
+    pub poke: bool,
+    /// its own watch could not be added while it may be written (macOS:
+    /// out of kqueue descriptors, or the open failed): polled meanwhile
+    pub unreported: bool,
 }
 
 /// Bytes of a log's start that identify it.
