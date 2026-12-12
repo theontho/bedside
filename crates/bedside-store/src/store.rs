@@ -940,7 +940,7 @@ impl ChunkCache {
     }
 
     /// Memory held (bytes).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn bytes(&self) -> usize {
         self.bytes
     }
@@ -1037,7 +1037,7 @@ pub fn query_files(root: &Path, tier: &Tier, res: &mut QueryResult) {
 // ---------------------------------------------------------------- tests
 
 /// A fresh temp directory for tests (removed by the guard's Drop).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 pub use crate::sys::TmpDir;
 
 #[cfg(test)]

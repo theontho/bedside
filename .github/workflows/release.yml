@@ -6,9 +6,9 @@ name: release
 # without publishing.
 #
 # No musl/static Linux build: the GPU collector dlopen()s libnvidia-ml.so.1
-# (src/collect/nvml.rs), which a statically linked musl binary cannot do. The
-# Linux builds run on Ubuntu 22.04 so they need glibc 2.35 or newer, not the
-# newest runner's glibc.
+# (crates/bedside-collect/src/collect/nvml.rs), which a statically linked
+# musl binary cannot do. The Linux builds run on Ubuntu 22.04 so they need
+# glibc 2.35 or newer, not the newest runner's glibc.
 
 on:
   push:

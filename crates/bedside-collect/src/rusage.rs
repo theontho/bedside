@@ -27,26 +27,26 @@ pub struct Usage {
 
 /// The process table (macOS): one KERN_PROC_ALL snapshot, sorted by ppid.
 #[derive(Default)]
-pub(crate) struct ProcTable {
+pub struct ProcTable {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only the macOS load() fills it
     raw: Vec<u8>,
-    pub(crate) procs: Vec<ProcEntry>,
+    pub procs: Vec<ProcEntry>,
 }
 
 impl ProcTable {
-    pub(crate) fn has(&self, pid: i32) -> bool {
+    pub fn has(&self, pid: i32) -> bool {
         self.procs.iter().any(|p| p.pid == pid)
     }
 
     #[cfg(not(target_os = "macos"))]
-    pub(crate) fn load(&mut self) -> bool {
+    pub fn load(&mut self) -> bool {
         false
     }
 
     /// struct kinfo_proc (LP64, arm64 and x86_64): 648 bytes;
     /// kp_proc.p_starttime (timeval) at 0, p_pid at 40, kp_eproc.e_ppid at 560.
     #[cfg(target_os = "macos")]
-    pub(crate) fn load(&mut self) -> bool {
+    pub fn load(&mut self) -> bool {
         const KP: usize = 648;
         self.procs.clear();
         let mut mib = [1 as libc::c_int, 14, 0]; // CTL_KERN, KERN_PROC, KERN_PROC_ALL
@@ -86,7 +86,7 @@ impl ProcTable {
 }
 
 /// proc_pid_rusage reader (macOS): v6 for energy, v4 before macOS 14.
-pub(crate) struct RusageReader {
+pub struct RusageReader {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     tb_num: u64,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -96,7 +96,7 @@ pub(crate) struct RusageReader {
 }
 
 impl RusageReader {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         #[allow(unused_mut)]
         let mut r = RusageReader { tb_num: 1, tb_den: 1, v6_ok: false };
         #[cfg(target_os = "macos")]
@@ -112,7 +112,7 @@ impl RusageReader {
     }
 
     #[cfg(not(target_os = "macos"))]
-    pub(crate) fn read(&mut self, _pid: i32) -> Option<Usage> {
+    pub fn read(&mut self, _pid: i32) -> Option<Usage> {
         None
     }
 
@@ -120,7 +120,7 @@ impl RusageReader {
     /// energy from ri_energy_nj (v6), else ri_billed_energy (None when
     /// neither is set). None: not readable.
     #[cfg(target_os = "macos")]
-    pub(crate) fn proc_row(&mut self, pid: i32, ri: &mut crate::collect::darwin::RusageV6) -> Option<crate::macos_helper::ProcRow> {
+    pub fn proc_row(&mut self, pid: i32, ri: &mut crate::collect::darwin::RusageV6) -> Option<crate::macos_helper::ProcRow> {
         let v6 = self.raw(pid, ri)?;
         let f = &ri.f;
         let cpu_ns = (f[0].saturating_add(f[1]) as u128 * self.tb_num as u128 / self.tb_den as u128).min(u64::MAX as u128) as u64;
@@ -153,7 +153,7 @@ impl RusageReader {
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) fn read(&mut self, pid: i32) -> Option<Usage> {
+    pub fn read(&mut self, pid: i32) -> Option<Usage> {
         let mut ri = crate::collect::darwin::RusageV6 { uuid: [0; 16], f: [0; 80] };
         let v6 = self.raw(pid, &mut ri)?;
         let f = &ri.f;

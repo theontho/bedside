@@ -149,7 +149,7 @@ impl Db {
     /// or right after a crash, before the next start seals it). Nothing is
     /// added when that hour was already sealed into a chunk file, which the
     /// file query has read.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn add_wal_readonly(root: &Path, tiers: Tiers, res: &mut QueryResult) {
         let Some((db, reg)) = Db::read_wal(root, tiers) else { return };
         db.add_open_to_result(&reg, res);
@@ -172,7 +172,7 @@ impl Db {
     }
 
     /// Value of series `id` at the slot for time t, or MISSING.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn value_at(&self, id: u32, t: i64) -> i64 {
         let Some(Some(c)) = self.cols.get(id as usize) else { return MISSING };
         if t < self.open_start {

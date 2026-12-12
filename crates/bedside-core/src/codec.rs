@@ -724,7 +724,6 @@ fn decode_values(r: &mut Reader, mode: u8, vals: &mut [u64]) -> Result<(), Corru
 /// Small deterministic PRNG for tests and the fuzz harness (xorshift64*).
 pub struct Rng(pub u64);
 impl Rng {
-    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x >> 12;

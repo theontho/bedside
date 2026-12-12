@@ -1340,7 +1340,7 @@ mod tests {
     /// at the rescan and picked up again under its new hwmonN.
     #[test]
     fn temps_no_stale_value_and_device_moves() {
-        let tmp = crate::store::TmpDir::new("temps");
+        let tmp = crate::sys::TmpDir::new("temps");
         let root = tmp.0.to_string_lossy().into_owned();
         put(&tmp.0, "hwmon0/name", "k10temp\n");
         put(&tmp.0, "hwmon0/temp1_input", "61400\n");
@@ -1404,7 +1404,7 @@ mod tests {
     /// walks and close when their process is gone.
     #[test]
     fn comm_walk_counts_and_keeps_files_open() {
-        let tmp = crate::store::TmpDir::new("comm");
+        let tmp = crate::sys::TmpDir::new("comm");
         put(&tmp.0, "1/comm", "systemd\n");
         put(&tmp.0, "20/comm", "claude\n");
         put(&tmp.0, "31/comm", "bash\n");

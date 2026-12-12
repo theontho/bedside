@@ -49,7 +49,7 @@ impl Default for Params {
 
 /// `look(name)` gives the real value of a series; `names` lists the series
 /// present (to find GPU power series).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 pub fn wall(look: &dyn Fn(&str) -> Option<f64>, names: &[String], p: Params) -> Option<Wall> {
     if let Some(w) = look("p.wall") {
         return Some(Wall { w, method: Method::Plug });

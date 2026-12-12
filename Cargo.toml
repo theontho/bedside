@@ -15,8 +15,12 @@ license = "MIT"
 repository = "https://github.com/theontho/bedside"
 
 [workspace.dependencies]
+bedside-client = { path = "crates/bedside-client", default-features = false }
+bedside-collect = { path = "crates/bedside-collect" }
 bedside-core = { path = "crates/bedside-core" }
+bedside-net = { path = "crates/bedside-net", default-features = false }
 bedside-proto = { path = "crates/bedside-proto", default-features = false }
+bedside-store = { path = "crates/bedside-store", default-features = false }
 hmac = { version = "0.13", default-features = false }
 # syscalls the std library does not wrap: poll, flock, pread on /proc, termios,
 # ioctl(TIOCGWINSZ), dlopen/dlsym (NVML, IOReport), madvise, sysctl, getifaddrs, Mach
@@ -63,23 +67,29 @@ jobs = []
 tui = []
 # the TCP API with token (HMAC) authentication, remote hosts (`--host`,
 # `[hosts]`) and the TUI's fleet view; the local socket or pipe is always on
-net = ["dep:hmac", "dep:sha2", "bedside-proto/net"]
+net = ["bedside-proto/net", "bedside-net/net", "bedside-client/net"]
 # the on-disk store: chunks, WAL, rollups, budgets, the query cache, and
 # reading the files without a daemon. Without it the daemon keeps a short
-# history in memory (src/live.rs)
-storage = []
+# history in memory (bedside-store's live.rs)
+storage = ["bedside-store/storage"]
 
 [dependencies]
+bedside-client.workspace = true
+bedside-collect.workspace = true
 bedside-core.workspace = true
+bedside-net.workspace = true
 bedside-proto.workspace = true
-hmac = { workspace = true, optional = true }
+bedside-store.workspace = true
 libc.workspace = true
-sha2 = { workspace = true, optional = true }
 
 [dev-dependencies]
 # the test-only helpers of the library crates (TmpDir, the test clock)
+bedside-client = { workspace = true, features = ["test-util"] }
+bedside-collect = { workspace = true, features = ["test-util"] }
 bedside-core = { workspace = true, features = ["test-util"] }
+bedside-net = { workspace = true, features = ["test-util"] }
 bedside-proto = { workspace = true, features = ["test-util"] }
+bedside-store = { workspace = true, features = ["test-util"] }
 
 [profile.release]
 opt-level = 3
@@ -105,3 +115,10 @@ manual_clamp = "allow"
 neg_cmp_op_on_partial_ord = "allow"
 nonminimal_bool = "allow"
 collapsible_if = "allow"
+# Lints on a library's public API, which this code predates: it was one
+# binary crate, where clippy does not run them. Step 4 of #119 tidies the
+# published crates' API.
+len_without_is_empty = "allow"
+new_without_default = "allow"
+not_unsafe_ptr_arg_deref = "allow"
+should_implement_trait = "allow"

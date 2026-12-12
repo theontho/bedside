@@ -207,7 +207,7 @@ impl<'c> State<'c> {
         let since = self.switch_state();
         let (addr, token) = (self.hosts[self.host_i].addr.clone(), self.hosts[self.host_i].token.clone());
         self.auth_err = None;
-        match crate::auth::open(&addr, &token, 3000) {
+        match crate::client::open(&addr, &token, 3000) {
             Ok(cn) => {
                 self.connected(cn, retry);
                 self.start_prefill(since);
@@ -447,7 +447,7 @@ impl App<'_> {
         let wake = self.wake.as_ref().and_then(|w| w.try_clone().ok());
         std::thread::spawn(move || {
             // after a newer switch nobody listens: the connection is dropped
-            if tx.send(crate::auth::open(&addr, &token, 3000)).is_ok()
+            if tx.send(crate::client::open(&addr, &token, 3000)).is_ok()
                 && let Some(mut w) = wake
             {
                 let _ = io::Write::write(&mut w, b"c");

@@ -1,0 +1,27 @@
+[package]
+name = "bedside-store"
+description = "bedside's time-series store: chunk files, rollup tiers, retention, budgets, the query cache, and the daemon's history (on disk with a WAL, or the last hour in memory)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# the on-disk store (db.rs: the WAL, sealing, rollups); without it the
+# daemon keeps the last hour in memory (live.rs)
+storage = []
+# test-only helpers for the other crates' tests
+test-util = ["bedside-core/test-util", "bedside-proto/test-util"]
+
+[dependencies]
+bedside-core.workspace = true
+bedside-proto.workspace = true
+
+[dev-dependencies]
+bedside-core = { workspace = true, features = ["test-util"] }
+bedside-proto = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

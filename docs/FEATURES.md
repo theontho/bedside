@@ -47,7 +47,7 @@ reads no agent-coord state.
 ## Without `storage`: live only
 
 A daemon built without `storage` keeps its history in memory instead of on
-disk (`src/live.rs`):
+disk (`crates/bedside-store/src/live.rs`):
 
 - It keeps the last hour of samples, one per interval (at most 3600 per
   series: about 14 KB per series, as much as the open hour of the store).
@@ -79,6 +79,10 @@ the matching features of the library crates under `crates/`:
 |---|---|---|
 | `bedside-core` | OS glue (`sys`, and `win` on Windows), the column codecs, series names, JSON, civil time and text formatting, the version | |
 | `bedside-proto` | The wire protocol (docs/PROTOCOL.md): frames, request and answer codecs, history query results, connecting to a daemon | `net`: TCP addresses |
+| `bedside-store` | Chunk files, rollup tiers, retention, the query cache, `[budget]`, and the daemon's history: on disk with a WAL (`db`), or the last hour in memory (`live`) | `storage`: on disk |
+| `bedside-collect` | The samplers: CPU, memory, disks, network, GPUs, power, sensors, processes, per-app energy, smart plugs, the macOS root helper | |
+| `bedside-net` | Client tokens, the HMAC challenge-response and the rate limit on failures, for the TCP API | `net`: the HMAC (`hmac`, `sha2`) |
+| `bedside-client` | Connecting to a daemon: the client half of the handshake and the key it uses | `net`: TCP and tokens |
 
 Every crate has a `test-util` feature with the helpers the other crates'
 tests use (`TmpDir`, the test clock); only `[dev-dependencies]` turn it on.

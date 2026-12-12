@@ -1,0 +1,29 @@
+[package]
+name = "bedside-net"
+description = "bedside's TCP API security: client tokens and the HMAC-SHA256 challenge-response"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# the HMAC (hmac, sha2): without it nothing authenticates, as there is no
+# TCP API
+net = ["dep:hmac", "dep:sha2"]
+# test-only helpers for the other crates' tests
+test-util = ["bedside-core/test-util", "bedside-proto/test-util"]
+
+[dependencies]
+bedside-core.workspace = true
+bedside-proto.workspace = true
+hmac = { workspace = true, optional = true }
+libc.workspace = true
+sha2 = { workspace = true, optional = true }
+
+[dev-dependencies]
+bedside-core = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

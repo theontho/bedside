@@ -729,7 +729,7 @@ mod tests {
 
     #[test]
     fn hwmon_tree_every_reading_labels_groups_board_max() {
-        let root = crate::store::TmpDir::new("hwmon");
+        let root = crate::sys::TmpDir::new("hwmon");
         let files = [
             ("hwmon0/name", "k10temp\n"),
             ("hwmon0/temp1_input", "70875\n"),
@@ -784,7 +784,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn temp_sources_follow_the_tree() {
-        let root = crate::store::TmpDir::new("tsrc");
+        let root = crate::sys::TmpDir::new("tsrc");
         let put = |p: &str, body: &str| {
             let path = root.0.join(p);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -839,7 +839,7 @@ mod tests {
     /// text gives, follows changes, and is found past a non-battery supply.
     #[test]
     fn battery_file_reads_the_same_as_parsing() {
-        let root = crate::store::TmpDir::new("psupply");
+        let root = crate::sys::TmpDir::new("psupply");
         let put = |p: &str, body: &str| {
             let path = root.0.join(p);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -872,7 +872,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn hwmon_sig_changes_when_a_chip_comes_or_goes() {
-        let root = crate::store::TmpDir::new("hwsig");
+        let root = crate::sys::TmpDir::new("hwsig");
         let r = root.0.to_string_lossy().into_owned();
         std::fs::create_dir_all(root.0.join("hwmon0")).unwrap();
         std::fs::create_dir_all(root.0.join("hwmon1")).unwrap();

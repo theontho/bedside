@@ -6,15 +6,8 @@
 #![cfg_attr(not(all(feature = "agents", feature = "jobs", feature = "tui", feature = "net", feature = "storage")), allow(dead_code, unused_imports))]
 #[cfg(feature = "agents")]
 mod agents;
-mod appenergy;
-mod auth;
-mod budget;
-mod collect;
 mod config;
 mod daemon;
-#[cfg(feature = "storage")]
-mod db;
-mod energy;
 mod features;
 #[cfg(feature = "jobs")]
 mod jobgpu;
@@ -23,27 +16,27 @@ mod jobgpu;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod jobs;
 mod links;
-#[cfg(not(feature = "storage"))]
-mod live;
-mod macos_helper;
-mod plug;
-mod procs;
 mod report;
-mod rusage;
-mod sensors;
 mod service;
 mod show;
 mod status;
-mod store;
 #[cfg(feature = "tui")]
 mod tui;
 
 // the library crates, under the paths the modules here have always used
 // (crate::sys, crate::proto, ...)
+use bedside_client as client;
+use bedside_collect::{appenergy, collect, energy, macos_helper, plug, procs, rusage, sensors};
 #[cfg(windows)]
 use bedside_core::win;
 use bedside_core::{codec, elog, json, series, sys, textfmt, timeutil};
+use bedside_net::auth;
 use bedside_proto as proto;
+#[cfg(feature = "storage")]
+use bedside_store::db;
+#[cfg(not(feature = "storage"))]
+use bedside_store::live;
+use bedside_store::{budget, store};
 
 use std::process::exit;
 

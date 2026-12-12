@@ -1,0 +1,24 @@
+[package]
+name = "bedside-collect"
+description = "bedside's samplers: CPU, memory, disks, network, GPUs, sensors, power, processes, per-app energy, smart plugs and the macOS root helper"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# test-only helpers for the other crates' tests
+test-util = ["bedside-core/test-util", "bedside-proto/test-util"]
+
+[dependencies]
+bedside-core.workspace = true
+bedside-proto.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+bedside-core = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

@@ -73,7 +73,7 @@ pub struct FHost {
     /// `[hosts]` token spec ("" = none)
     token: String,
     /// handshake in progress on `conn` (TCP): info and subscription wait for it
-    hs: Option<crate::auth::ClientHs>,
+    hs: Option<crate::client::ClientHs>,
     /// App host index (the key that opens this host in the main view).
     idx: usize,
     conn: Option<Conn>,
@@ -173,11 +173,11 @@ impl FHost {
         self.hs = None;
         if matches!(cn.stream, Stream::Tcp(_)) {
             // protocol 2: authenticate (or learn that we need not) first
-            match crate::auth::ClientHs::new(&self.token) {
+            match crate::client::ClientHs::new(&self.token) {
                 Ok(hs) => self.hs = Some(hs),
                 Err(_) => return self.auth_failed(),
             }
-            crate::auth::ClientHs::hello(&mut b);
+            crate::client::ClientHs::hello(&mut b);
         } else {
             proto::simple(&mut b, proto::req::INFO);
             proto::simple(&mut b, proto::req::SUBSCRIBE);
@@ -1580,7 +1580,7 @@ mod tests {
             got.extend_from_slice(&b[..n]);
         }
         let mut hello = Vec::new();
-        crate::auth::ClientHs::hello(&mut hello);
+        crate::client::ClientHs::hello(&mut hello);
         assert_eq!(got, hello, "only the hello frame before authenticating");
     }
 

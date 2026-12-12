@@ -13,7 +13,6 @@ pub struct SBuf<const N: usize> {
 }
 
 impl<const N: usize> SBuf<N> {
-    #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         SBuf { b: [0; N], n: 0 }
     }

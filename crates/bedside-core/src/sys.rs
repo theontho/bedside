@@ -864,6 +864,14 @@ impl std::hash::BuildHasher for FastBuildHasher {
     }
 }
 
+/// `~/x` under the home directory.
+pub fn expand(p: &str) -> String {
+    match p.strip_prefix("~/") {
+        Some(rest) => format!("{}/{rest}", home()),
+        None => p.to_string(),
+    }
+}
+
 /// Signal numbers for the signal menu (Windows has no kill(2): see
 /// `crate::win::procs::signal` for what each one does there).
 #[cfg(unix)]

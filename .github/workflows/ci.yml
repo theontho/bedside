@@ -78,8 +78,9 @@ jobs:
     # the supported Cargo feature sets (docs/FEATURES.md), each built,
     # linted and tested; the default set is the rust job above. macOS
     # checks that each set compiles there too. The features are the
-    # bedside program's (-p bedside), which turns on the library crates'
-    # own; clippy lints every workspace crate the set builds.
+    # bedside program's (bedside/F), which turn on the library crates' own;
+    # --workspace lints and tests every crate as the set configures it
+    # (bedside-store without `storage` keeps its history in memory).
     strategy:
       fail-fast: false
       matrix:
@@ -103,9 +104,11 @@ jobs:
           )
           for f in "${sets[@]}"; do
             echo "::group::--no-default-features --features '$f'"
-            cargo clippy --locked -p bedside --all-targets --no-default-features --features "$f" -- -D warnings
+            feats=
+            for x in ${f//,/ }; do feats+="bedside/$x,"; done
+            cargo clippy --locked --workspace --all-targets --no-default-features --features "$feats" -- -D warnings
             if [ "$RUNNER_OS" = Linux ]; then
-              cargo test --locked -p bedside --no-default-features --features "$f"
+              cargo test --locked --workspace --no-default-features --features "$feats"
             fi
             echo "::endgroup::"
           done

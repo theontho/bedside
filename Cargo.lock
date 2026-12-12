@@ -6,11 +6,31 @@ version = 4
 name = "bedside"
 version = "0.2.0"
 dependencies = [
+ "bedside-client",
+ "bedside-collect",
+ "bedside-core",
+ "bedside-net",
+ "bedside-proto",
+ "bedside-store",
+ "libc",
+]
+
+[[package]]
+name = "bedside-client"
+version = "0.2.0"
+dependencies = [
+ "bedside-core",
+ "bedside-net",
+ "bedside-proto",
+]
+
+[[package]]
+name = "bedside-collect"
+version = "0.2.0"
+dependencies = [
  "bedside-core",
  "bedside-proto",
- "hmac",
  "libc",
- "sha2",
 ]
 
 [[package]]
@@ -21,10 +41,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "bedside-net"
+version = "0.2.0"
+dependencies = [
+ "bedside-core",
+ "bedside-proto",
+ "hmac",
+ "libc",
+ "sha2",
+]
+
+[[package]]
 name = "bedside-proto"
 version = "0.2.0"
 dependencies = [
  "bedside-core",
+]
+
+[[package]]
+name = "bedside-store"
+version = "0.2.0"
+dependencies = [
+ "bedside-core",
+ "bedside-proto",
 ]
 
 [[package]]

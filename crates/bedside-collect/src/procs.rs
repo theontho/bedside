@@ -168,7 +168,7 @@ fn parse_u64_bytes(s: &[u8]) -> Option<u64> {
 }
 
 #[inline]
-pub(crate) fn parse_i32_bytes(s: &[u8]) -> Option<i32> {
+pub fn parse_i32_bytes(s: &[u8]) -> Option<i32> {
     let (neg, d) = match s.first() {
         Some(b'-') => (true, &s[1..]),
         _ => (false, s),
@@ -272,7 +272,7 @@ fn no_controls(s: String, with: char) -> String {
 
 /// macOS KERN_PROCARGS2 buffer: i32 argc, exec path, NULs, argc strings.
 /// Returns argc and the bytes from the first argument on.
-pub(crate) fn procargs2_split(raw: &[u8]) -> Option<(i32, &[u8])> {
+pub fn procargs2_split(raw: &[u8]) -> Option<(i32, &[u8])> {
     if raw.len() < 4 {
         return None;
     }
@@ -314,7 +314,7 @@ pub fn proc_args2(raw: &[u8], max: usize) -> String {
 /// A process's metadata from libproc (macOS), as the helper's `M` query
 /// and the unprivileged scan both read it.
 #[cfg(target_os = "macos")]
-pub(crate) struct MacMeta {
+pub struct MacMeta {
     /// proc_name, else the 16-byte comm (empty: neither readable)
     pub name: String,
     /// (uid, ppid, state) when proc_bsdshortinfo is readable
@@ -325,7 +325,7 @@ pub(crate) struct MacMeta {
 
 /// `pid`'s name, ids and, given a buffer for KERN_PROCARGS2, arguments.
 #[cfg(target_os = "macos")]
-pub(crate) fn mac_meta(pid: i32, args_buf: Option<&mut Vec<u8>>) -> MacMeta {
+pub fn mac_meta(pid: i32, args_buf: Option<&mut Vec<u8>>) -> MacMeta {
     use crate::collect::darwin as d;
     let mut name = crate::appenergy::proc_name(pid);
     let mut si = d::BsdShortInfo::default();
@@ -1103,7 +1103,7 @@ impl Scanner {
     }
 
     #[cfg(target_os = "macos")]
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn new_with_helper(sock: String) -> Scanner {
         let mut s = Self::new();
         s.helper = crate::macos_helper::Client::new(sock);
@@ -1704,7 +1704,7 @@ fn inspect_mac(pid: i32, out: &mut Inspect) {
 
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn open_at_parts(dirfd: i32, pid: &[u8], suffix: &[u8]) -> Option<OwnedFd> {
+pub fn open_at_parts(dirfd: i32, pid: &[u8], suffix: &[u8]) -> Option<OwnedFd> {
     let total = pid.len() + suffix.len();
     if total >= 48 || pid.contains(&0) || suffix.contains(&0) {
         return None;
@@ -1723,7 +1723,7 @@ pub(crate) fn open_at_parts(dirfd: i32, pid: &[u8], suffix: &[u8]) -> Option<Own
 
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn read_at_parts(dirfd: i32, pid: &[u8], suffix: &[u8], buf: &mut [u8]) -> Option<usize> {
+pub fn read_at_parts(dirfd: i32, pid: &[u8], suffix: &[u8], buf: &mut [u8]) -> Option<usize> {
     if dirfd < 0 {
         return None;
     }
@@ -1731,7 +1731,7 @@ pub(crate) fn read_at_parts(dirfd: i32, pid: &[u8], suffix: &[u8], buf: &mut [u8
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn fmt_pid_bytes(buf: &mut [u8; 12], pid: i32) -> &[u8] {
+pub fn fmt_pid_bytes(buf: &mut [u8; 12], pid: i32) -> &[u8] {
     let mut v = pid.max(0) as u32;
     let mut i = buf.len();
     loop {
@@ -1748,7 +1748,7 @@ pub(crate) fn fmt_pid_bytes(buf: &mut [u8; 12], pid: i32) -> &[u8] {
 /// "/proc/<pid><suffix>", NUL-terminated in `buf` (for readers that keep
 /// no /proc directory fd).
 #[cfg(target_os = "linux")]
-pub(crate) fn proc_path(buf: &mut [u8; 48], pid: i32, suffix: &[u8]) -> *const libc::c_char {
+pub fn proc_path(buf: &mut [u8; 48], pid: i32, suffix: &[u8]) -> *const libc::c_char {
     let mut pb = [0u8; 12];
     let p = fmt_pid_bytes(&mut pb, pid);
     let n = 6 + p.len();
@@ -1762,7 +1762,7 @@ pub(crate) fn proc_path(buf: &mut [u8; 48], pid: i32, suffix: &[u8]) -> *const l
 /// Read "/proc/<pid><suffix>" into `buf` with one pread; None when it
 /// cannot be opened or read, or is empty.
 #[cfg(target_os = "linux")]
-pub(crate) fn read_proc(pid: i32, suffix: &[u8], buf: &mut [u8]) -> Option<usize> {
+pub fn read_proc(pid: i32, suffix: &[u8], buf: &mut [u8]) -> Option<usize> {
     let mut path = [0u8; 48];
     let p = proc_path(&mut path, pid, suffix);
     // SAFETY: p is NUL-terminated; a returned fd is new and owned by nothing else.
@@ -1781,7 +1781,7 @@ pub(crate) fn read_proc(pid: i32, suffix: &[u8], buf: &mut [u8]) -> Option<usize
 /// Procfs seq_files (stat, io, status, cmdline) return their full contents
 /// in one syscall when smaller than `buf.len()`, halving syscalls per scan.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn pread_all(fd: std::os::fd::BorrowedFd<'_>, buf: &mut [u8]) -> Option<usize> {
+pub fn pread_all(fd: std::os::fd::BorrowedFd<'_>, buf: &mut [u8]) -> Option<usize> {
     loop {
         // SAFETY: buf is valid for writes of its length; fd is open.
         let r = unsafe { libc::pread(fd.as_raw_fd(), buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
@@ -2188,7 +2188,7 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        let dir = crate::store::TmpDir::new("phlp");
+        let dir = crate::sys::TmpDir::new("phlp");
         let sock = dir.0.join("h.sock").to_string_lossy().into_owned();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
@@ -2269,7 +2269,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn linux_inspector_counts_descriptors_from_a_fake_proc() {
-        let root = crate::store::TmpDir::new("insp");
+        let root = crate::sys::TmpDir::new("insp");
         let base = root.0.join("42");
         sys::mkdirp(base.join("fd")).unwrap();
         std::fs::write(base.join("status"), "RssAnon:\t 4 kB\nvoluntary_ctxt_switches:\t1\nnonvoluntary_ctxt_switches:\t2\n").unwrap();

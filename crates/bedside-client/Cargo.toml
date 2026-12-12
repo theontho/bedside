@@ -1,0 +1,27 @@
+[package]
+name = "bedside-client"
+description = "Connect to a bedside daemon: its local socket, or TCP with a token"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+# published with bedside-proto in step 4 of #119; not yet
+publish = false
+
+[features]
+# TCP addresses and the token handshake
+net = ["bedside-net/net", "bedside-proto/net"]
+# test-only helpers for the other crates' tests
+test-util = ["bedside-core/test-util", "bedside-proto/test-util", "bedside-net/test-util"]
+
+[dependencies]
+bedside-core.workspace = true
+bedside-net.workspace = true
+bedside-proto.workspace = true
+
+[dev-dependencies]
+bedside-core = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

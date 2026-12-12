@@ -142,7 +142,7 @@ impl Ledger {
         (now_ns.saturating_sub(self.start_ns) / 1_000_000_000).min(12 * 3600)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn len(&self) -> usize {
         self.apps.len()
     }

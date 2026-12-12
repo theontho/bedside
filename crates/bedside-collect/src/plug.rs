@@ -5,7 +5,6 @@
 //! intervals are dropped. Endpoints: Shelly Gen2+ `GET /rpc/Switch.GetStatus?id=N`
 //! ("apower"), Shelly Gen1 `GET /meter/N` ("power"), Tasmota
 //! `GET /cm?cmnd=Status%208` ("Power").
-use crate::config;
 use crate::series::{Registry, Sample};
 use crate::sys;
 use std::io::{self, Read, Write};
@@ -14,6 +13,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
+
+/// The `[plug]` settings of config.toml (parsed by bedside's config.rs).
+pub mod config {
+    #[derive(Clone, Debug)]
+    pub struct Plug {
+        pub kind: String,
+        pub url: String,
+        pub channel: u32,
+        pub interval: u32,
+    }
+
+    impl Default for Plug {
+        fn default() -> Self {
+            Plug { kind: String::new(), url: String::new(), channel: 0, interval: 10 }
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {

@@ -11,7 +11,7 @@ pub struct Host {
     pub name: String,
     pub addr: String,
     /// the client token to authenticate with: "file:PATH" or "env:VAR"
-    /// ("" = none); see crate::auth::load_key
+    /// ("" = none); see crate::client::load_key
     pub token: String,
 }
 
@@ -21,19 +21,8 @@ impl Host {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct Plug {
-    pub kind: String,
-    pub url: String,
-    pub channel: u32,
-    pub interval: u32,
-}
-
-impl Default for Plug {
-    fn default() -> Self {
-        Plug { kind: String::new(), url: String::new(), channel: 0, interval: 10 }
-    }
-}
+/// The `[plug]` settings (bedside-collect owns the type).
+pub use crate::plug::config::Plug;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -149,12 +138,7 @@ impl Default for Config {
 pub const APP: &str = "bedside";
 
 /// `~/x` under the home directory.
-pub fn expand(p: &str) -> String {
-    match p.strip_prefix("~/") {
-        Some(rest) => format!("{}/{rest}", sys::home()),
-        None => p.to_string(),
-    }
-}
+pub use crate::sys::expand;
 
 fn config_dir() -> String {
     match sys::getenv("XDG_CONFIG_HOME") {

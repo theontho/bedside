@@ -709,7 +709,7 @@ BLUETOOTH
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        let dir = crate::store::TmpDir::new("hlp");
+        let dir = crate::sys::TmpDir::new("hlp");
         let sock = dir.0.join("h.sock").to_string_lossy().into_owned();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);

@@ -188,7 +188,6 @@ pub fn my_sid() -> Option<String> {
 }
 
 /// A SID as text ("S-1-5-21-...").
-#[allow(clippy::not_unsafe_ptr_arg_deref)] // a SID from the OS, as before the crate split
 pub fn sid_string(sid: *mut std::ffi::c_void) -> Option<String> {
     let mut s: *mut u16 = std::ptr::null_mut();
     // SAFETY: sid is valid; s receives a LocalAlloc'd NUL-terminated string.

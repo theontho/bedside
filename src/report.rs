@@ -41,7 +41,7 @@ impl<'a> Source<'a> {
             Some(h) => cfg.hosts.iter().find(|x| x.name == h).map_or((h, ""), |x| (x.addr.as_str(), x.token.as_str())),
             None => (cfg.socket.as_str(), ""),
         };
-        match crate::auth::open(addr, token, 5000) {
+        match crate::client::open(addr, token, 5000) {
             Ok(mut cn) => {
                 let mut b = Vec::new();
                 proto::simple(&mut b, proto::req::INFO);
@@ -51,7 +51,7 @@ impl<'a> Source<'a> {
                 let dir = cn.await_frame(resp::DIRECTORY, 5000)?;
                 // reconnect without the live subscription
                 drop(cn);
-                let cn = crate::auth::open(addr, token, 5000)?;
+                let cn = crate::client::open(addr, token, 5000)?;
                 let mut r = crate::codec::Reader::new(&dir);
                 let corrupt = |_| io::Error::from(crate::codec::Corrupt);
                 r.u32le().map_err(corrupt)?;

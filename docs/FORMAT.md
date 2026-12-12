@@ -54,7 +54,7 @@ first, from a tier or jobs/ over its budget, and while all four together
 are over `total`, the oldest deletable file of the category whose oldest
 file is furthest through its retention (`(now - start) / retention`, ties in
 raw, 1m, 15m, jobs order). The newest file of each kind and any file whose
-span reaches `now` are never deleted (`src/budget.rs`).
+span reaches `now` are never deleted (`crates/bedside-store/src/budget.rs`).
 
 ## Directory layout
 
