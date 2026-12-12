@@ -36,6 +36,7 @@
 pub mod auth;
 pub mod codec;
 pub mod info;
+pub mod listening;
 pub mod query;
 
 use codec::{Corrupt, Put, Reader};
@@ -90,6 +91,10 @@ pub mod req {
     /// config file (answer `O`, text). Local socket or pipe only: a TCP
     /// client gets `E` "LocalOnly".
     pub const RELOAD: u8 = b'l';
+    /// no payload: the listening TCP and UDP sockets and their processes
+    /// (answer `T`, text; see [`crate::listening`]). Daemons with
+    /// `listening=1` in their info; older ones answer `E` "UnknownRequest".
+    pub const LISTENING: u8 = b't';
 }
 
 /// `g` flags: leave out session ids, paths, branches and titles.
@@ -131,6 +136,8 @@ pub mod resp {
     pub const AGENTS: u8 = b'G';
     /// text: the retention and budgets now in use
     pub const RELOADED: u8 = b'O';
+    /// text: listening sockets (see [`crate::listening`])
+    pub const LISTENING: u8 = b'T';
 }
 
 /// The error names a daemon sends in an `E` frame (text) instead of the
@@ -154,7 +161,8 @@ pub mod err {
     pub const LOCAL_ONLY: &str = "LocalOnly";
     /// `l` when the daemon's config file could not be read or applied
     pub const RELOAD_FAILED: &str = "ReloadFailed";
-    /// the daemon could not get randomness for a challenge (`a`)
+    /// the daemon's system failed the request: no randomness for a
+    /// challenge (`a`), no socket table to read (`t`)
     pub const SYS: &str = "Sys";
 }
 

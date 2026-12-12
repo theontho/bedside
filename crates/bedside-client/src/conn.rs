@@ -131,6 +131,11 @@ impl Conn {
         e.into()
     }
 
+    /// Bytes read but not yet taken as frames (a frame still arriving).
+    pub(crate) fn buffered(&self) -> usize {
+        self.inbuf.len() - self.start
+    }
+
     /// The next complete buffered frame (type, payload slice), if any, without allocating.
     pub fn poll_frame_ref(&mut self) -> Result<Option<(u8, &[u8])>, ConnError> {
         let Some(total) = frame_size(&self.inbuf[self.start..], MAX_FRAME as usize)? else { return Ok(None) };

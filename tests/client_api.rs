@@ -158,3 +158,58 @@ fn client_over_connect_stdio() {
     let e = Client::over_command(Command::new(s.0.join("no-such-program"))).err().unwrap();
     assert!(matches!(e, ConnError::Io(_)), "{e:?}");
 }
+
+/// Requests on a subscribed connection, against a real daemon: history
+/// and the newest sample interleaved, info, an error answer, the
+/// listening sockets, and no sample lost or reordered around them.
+#[test]
+fn requests_while_subscribed() {
+    let s = scratch("subreq");
+    let _d = start_daemon(&s.0);
+    // a listener of ours, which the daemon (same user) must find
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let c = Client::open(&sock(&s.0), None).unwrap();
+    let mut live = c.subscribe().unwrap();
+    live.set_timeout(Some(Duration::from_secs(10)));
+    let mut times = vec![live.next().unwrap().time()];
+    // let samples pile up unread, then ask: they come after the answer
+    std::thread::sleep(Duration::from_millis(2500));
+    for round in 0..3 {
+        let t = now();
+        let h = live.history(t - 60, t + 1, 1, &["cpu", "mem.used"]).unwrap();
+        assert_eq!(h.series.len(), 2, "round {round}");
+        let info = live.info().unwrap();
+        assert!(info.serves_listening(), "{info:?}");
+        let mut b = Vec::new();
+        proto::encode_agents(&mut b, 0, 0);
+        assert!(matches!(live.request(&b, resp::AGENTS), Err(ConnError::Server(ServerError::NoAgents))));
+        let ls = live.listening_report().unwrap();
+        let me = ls.listeners.iter().find(|r| r.port == port && r.pid == Some(std::process::id()));
+        let me = me.unwrap_or_else(|| panic!("port {port} not in {:?}", ls.listeners));
+        assert!(me.args.is_some(), "the local socket gets command lines");
+        while let Some(x) = live.try_next().unwrap() {
+            times.push(x.time());
+        }
+        times.push(live.latest_or_wait(Some(Duration::from_secs(10))).unwrap().time());
+    }
+    assert!(times.len() >= 5, "{times:?}");
+    assert!(times.windows(2).all(|w| w[0] < w[1]), "samples in order, none repeated: {times:?}");
+
+    // a request blocked in another thread is cancelled with the connection
+    live.set_timeout(None);
+    let h = live.cancel_handle().unwrap();
+    let t = std::thread::spawn(move || {
+        // a big history answer keeps the request busy for a moment
+        let t = now();
+        (0..1000).find_map(|_| live.history(t - 86400, t, 1, &["cpu"]).err())
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    h.cancel().unwrap();
+    let e = t.join().unwrap();
+    assert!(matches!(e, Some(ConnError::Closed) | Some(ConnError::Io(_))), "{e:?}");
+
+    // a plain client asks too
+    let mut c = Client::open(&sock(&s.0), None).unwrap();
+    assert!(c.listening().unwrap().iter().any(|r| r.port == port && r.proto == bedside_client::Proto::Tcp));
+}

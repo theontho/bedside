@@ -25,6 +25,7 @@ mod jobgpu;
 mod jobs;
 mod json;
 mod links;
+mod listening;
 #[cfg(not(feature = "storage"))]
 mod live;
 mod macos_helper;
@@ -72,6 +73,8 @@ usage: bedside [--host NAME|ADDR] [--config PATH]         TUI (default)
        bedside agents [--since 7d] [--by kind|repo|model|day] [--json]
                                                        coding-agent tokens, cost and sessions
        bedside agents --live [--privacy 1]              running agent sessions
+       bedside ports [--json]                             listening TCP and UDP sockets and their
+                                                       processes (no daemon: read here)
        bedside export --since 2h [--until T] [--step S] [--metrics a,b] --csv
        bedside fsck                                       verify stored chunks
        bedside connect --stdio                            the local daemon's protocol on stdin/stdout,
@@ -235,6 +238,7 @@ const COMMANDS: &[Cmd] = &[
     cmd("summary", true, &["--interval", "--since", "--json"], 0),
     cmd("jobs", true, &["--since", "--by", "--json"], 0),
     cmd("agents", true, &["--since", "--by", "--json", "--live", "--privacy"], 0),
+    cmd("ports", true, &["--json"], 0),
     cmd("export", true, &["--interval", "--since", "--until", "--step", "--metrics", "--wall", "--csv"], 0),
     cmd("agents-backfill", false, &["--since", "--apply", "--days-only"], 0),
     cmd("prices", false, &["--defaults"], 0),
@@ -519,6 +523,7 @@ fn main() {
         "agents-backfill" => agents::backfill::run(&cfg, &args),
         #[cfg(feature = "agents")]
         "prices" => agents::prices::print(&cfg, args.flag("--defaults")),
+        "ports" => report::ports(&cfg, host, args.flag("--json")),
         "export" => report::export_csv(&cfg, host, args.opt("--since"), args.opt("--until"), args.opt("--step"), args.opt("--metrics"), args.flag("--wall")),
         #[cfg(feature = "storage")]
         "chunk-stats" => status::chunk_stats(pos.get(1).map(String::as_str).unwrap_or("")),

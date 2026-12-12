@@ -19,8 +19,11 @@ cargo build --release --no-default-features --features agents    # a daemon that
 
 Without any feature, bedside is the collector and daemon with its local API
 (Unix socket, or a named pipe on Windows), plus `status`, `show`, `tail`,
-`summary`, `export`, `service` and `connect --stdio`. The local API is always
-built: `ssh HOST bedside connect --stdio` works in every build.
+`summary`, `export`, `ports`, `service` and `connect --stdio`. The local API
+is always built: `ssh HOST bedside connect --stdio` works in every build.
+Like the process list (`p`), the listening-sockets request (`t`, `bedside
+ports`) is part of that core in every build: it has no dependency and
+costs nothing until asked.
 
 `bedside --version` and `--help` name the features a build leaves out.
 

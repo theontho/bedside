@@ -153,6 +153,8 @@ pub struct Daemon<'a> {
     /// per-process statistics, scanned only while a client asks (`p`)
     procs: procs::Scanner,
     procs_until_ns: u64,
+    /// the listening sockets (`t`), read only when asked
+    listening: crate::listening::Collector,
     /// CPU package power over the current scan window (energy split)
     procs_w: procs::PowerMean,
     /// TCP authentication ([api] auth) and the tokens it checks
@@ -214,6 +216,7 @@ impl<'a> Daemon<'a> {
             last_listen_try_ns: 0,
             procs: procs::Scanner::new(),
             procs_until_ns: 0,
+            listening: crate::listening::Collector::new(),
             procs_w: procs::PowerMean::default(),
             mode,
             tokens,
@@ -245,6 +248,7 @@ impl<'a> Daemon<'a> {
         s += &format!("baseline_watts={}\npsu_efficiency={}\n", c.baseline_watts, c.psu_efficiency);
         s += if self.jobs.is_some() { "jobs=1\njob_groups=1\n" } else { "jobs=0\n" };
         s += &format!("procs={}\n", self.procs.keys_text());
+        s += "listening=1\n";
         if let Some(a) = &self.agents {
             // the daemon answers `g`; the kinds whose logs exist here
             s += &format!("agents={}\n", a.info_value());

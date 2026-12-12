@@ -296,6 +296,14 @@ impl Daemon<'_> {
                     self.col.sensor_list(&self.reg, &self.sample, s);
                 });
             }
+            req::LISTENING => {
+                let args = disclose(&self.cfg.proc_args, self.clients[ci].tcp);
+                let l = self.listening.collect(args).map_err(|e| {
+                    elog!("listening sockets: {e}");
+                    "Sys"
+                })?;
+                text_frame(&mut self.text_buf, out, resp::LISTENING, |s| proto::listening::write(s, &l));
+            }
             req::RELOAD => {
                 // changes what the daemon deletes: never from the network
                 if self.clients[ci].tcp {
@@ -378,6 +386,33 @@ mod tests {
         assert_eq!(ty, resp::SENSORS);
         assert!(body.starts_with(b"t=0\n\n"), "{:?}", String::from_utf8_lossy(&body));
         crate::sensors::parse(&body, 1000); // well-formed or empty
+    }
+
+    /// `t` lists a socket this process listens on, with this process; the
+    /// command line only where proc_args allows; the info announces it.
+    #[test]
+    fn listening_request() {
+        let (_root, mut cfg) = test_cfg("dlt");
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        for (proc_args, tcp, want_args) in [("local", false, true), ("local", true, false), ("all", true, true), ("none", false, false)] {
+            cfg.proc_args = proc_args.into();
+            let mut d = test_daemon(&cfg);
+            d.build_info();
+            assert!(String::from_utf8_lossy(&d.info).contains("\nlistening=1\n"));
+            let mut c = attach(&mut d);
+            d.clients[0].tcp = tcp;
+            let mut b = Vec::new();
+            proto::simple(&mut b, req::LISTENING);
+            c.write_all(&b).unwrap();
+            d.read_client(0);
+            let (ty, body) = read_answer(&mut d, &mut c);
+            assert_eq!(ty, resp::LISTENING, "{}", String::from_utf8_lossy(&body));
+            let ls = proto::listening::parse(&body).unwrap();
+            let me = ls.listeners.iter().find(|r| r.port == port && r.pid == Some(std::process::id())).expect("our listener");
+            assert_eq!(me.args.is_some(), want_args, "{proc_args} tcp={tcp}");
+            assert!(!me.name.is_empty());
+        }
     }
 
     /// Regression: a name that is not UTF-8 got `E:Corrupt` for the whole

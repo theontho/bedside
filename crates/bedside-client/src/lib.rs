@@ -60,6 +60,32 @@
 //! [`Sample::to_owned`] keeps a sample beyond the next call, or sends it to
 //! another thread ([`OwnedSample`] is `Send + 'static`).
 //!
+//! # Requests while subscribed
+//!
+//! A subscription keeps its connection open for other requests too: one
+//! connection per host is enough for live samples, history and the rest.
+//! [`Subscription::info`], [`Subscription::history`],
+//! [`Subscription::listening`] and [`Subscription::request`] send a request
+//! and wait for its answer. Samples that arrive meanwhile are held in the
+//! subscription, in order, and [`Subscription::next`],
+//! [`Subscription::latest`] and the others take them as if they had
+//! arrived after the answer.
+//!
+//! ```no_run
+//! # fn main() -> Result<(), bedside_client::ConnError> {
+//! let mut live = bedside_client::Client::open("/run/user/1000/bedside.sock", None)?.subscribe()?;
+//! let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+//! // the last ten minutes, then live from there, on one connection
+//! let h = live.history(now - 600, now, 10, &["cpu"])?;
+//! let s = live.latest_or_wait(None)?;
+//! println!("{} buckets, then cpu {:?} % at {}", h.nb, s.get("cpu"), s.time());
+//! for l in live.listening()? {
+//!     println!("{} {}:{} {:?} {}", l.proto.name(), l.addr, l.port, l.pid, l.name);
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! # Timeouts and cancelling
 //!
 //! Timeouts are `Option<Duration>`; None waits for as long as it takes.
@@ -109,20 +135,45 @@ mod win;
 pub use addr::Addr;
 pub use bedside_proto as proto;
 pub use bedside_proto::info::Info;
+pub use bedside_proto::listening::{Listener, Listening, Proto};
 pub use bedside_proto::{Directory, RFrame, RSeries};
 pub use conn::{CancelHandle, Conn, Fill};
 pub use error::{AuthError, ConnError, ServerError};
 
 use bedside_proto::{req, resp};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The error for a TCP address in a build without the `remote` feature.
 pub const NO_NET: &str = "bedside-client was built without its `remote` feature (no TCP connections or tokens)";
 
 /// How long a [`Client`] waits for an answer unless told otherwise.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Most live frames a [`Subscription`] holds while it waits for the answer
+/// to a request; past it the oldest samples are dropped (directories are
+/// kept). At one sample a second that is 17 minutes of samples.
+pub const MAX_HELD: usize = 1024;
+
+/// The frame of a history request, checked as [`Client::history`] says.
+fn history_frame(start: i64, end: i64, step: u32, names: &[&str]) -> Result<Vec<u8>, ConnError> {
+    proto::check_query(start, end, step, names).map_err(ServerError::from_name)?;
+    if names.len() > u16::MAX as usize || names.iter().any(|n| n.len() > u16::MAX as usize) {
+        return Err(ServerError::TooLarge.into());
+    }
+    let mut b = Vec::new();
+    proto::encode_query(&mut b, start, end, step, names);
+    if b.len() - 4 > proto::MAX_REQUEST as usize {
+        return Err(ServerError::TooLarge.into());
+    }
+    Ok(b)
+}
+
+/// A `T` payload as a [`Listening`].
+fn decode_listening(p: &[u8]) -> Result<Listening, ConnError> {
+    proto::listening::parse(p).map_err(|_| ConnError::corrupt("listening sockets"))
+}
 
 /// A blocking connection to a daemon, authenticated if it asked for a token.
 pub struct Client {
@@ -240,19 +291,33 @@ impl Client {
     /// `&[String]`, a `&Vec<&str>`.
     pub fn history(&mut self, start: i64, end: i64, step: u32, names: &[impl AsRef<str>]) -> Result<RFrame, ConnError> {
         let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
-        let names = names.as_slice();
-        proto::check_query(start, end, step, names).map_err(ServerError::from_name)?;
-        if names.len() > u16::MAX as usize || names.iter().any(|n| n.len() > u16::MAX as usize) {
-            return Err(ServerError::TooLarge.into());
-        }
-        let mut b = Vec::new();
-        proto::encode_query(&mut b, start, end, step, names);
-        if b.len() - 4 > proto::MAX_REQUEST as usize {
-            return Err(ServerError::TooLarge.into());
-        }
+        let b = history_frame(start, end, step, &names)?;
         self.conn.send_req(&b)?;
         let (ty, p) = self.conn.await_any(&[resp::RESULT, resp::COMPACT], self.timeout)?;
         proto::decode_any(ty, &p).map_err(|_| ConnError::corrupt("history answer"))
+    }
+
+    /// The host's listening sockets: each TCP socket in the listen state
+    /// and each unconnected UDP socket, with the process holding it
+    /// (docs/PROTOCOL.md, "Listening sockets"). Command lines
+    /// ([`Listener::args`]) come over the local socket only, unless the
+    /// daemon's `[api] proc_args` says otherwise.
+    ///
+    /// A daemon older than this request answers
+    /// [`ServerError::UnknownRequest`]; [`Info::serves_listening`] tells
+    /// beforehand. [`Client::listening_report`] also says whether the list
+    /// is complete.
+    pub fn listening(&mut self) -> Result<Vec<Listener>, ConnError> {
+        Ok(self.listening_report()?.listeners)
+    }
+
+    /// [`Client::listening`] with what the daemon says of the list: whether
+    /// it could look into every process ([`Listening::complete`]), and how
+    /// many it could not.
+    pub fn listening_report(&mut self) -> Result<Listening, ConnError> {
+        let mut b = Vec::with_capacity(5);
+        proto::simple(&mut b, req::LISTENING);
+        decode_listening(&self.conn.request(&b, resp::LISTENING, self.timeout)?)
     }
 
     /// Send a request frame (built with [`proto`]) and wait for the answer
@@ -269,7 +334,17 @@ impl Client {
         proto::simple(&mut b, req::SUBSCRIBE);
         self.conn.send_req(&b)?;
         let p = self.conn.await_frame(resp::DIRECTORY, self.timeout)?;
-        let mut s = Subscription { conn: self.conn, timeout: self.timeout, series: Arc::default(), values: Vec::new(), time: 0, buf: p };
+        let mut s = Subscription {
+            conn: self.conn,
+            timeout: self.timeout,
+            series: Arc::default(),
+            values: Vec::new(),
+            time: 0,
+            buf: p,
+            held: VecDeque::new(),
+            held_live: 0,
+            stale: 0,
+        };
         s.set_directory()?;
         Ok(s)
     }
@@ -318,6 +393,13 @@ pub struct Subscription {
     time: i64,
     /// the frame being read
     buf: Vec<u8>,
+    /// live frames (`L`, `D`) that arrived while a request waited for its
+    /// answer, oldest first; read before the connection's
+    held: VecDeque<(u8, Vec<u8>)>,
+    /// the `L` frames in `held`
+    held_live: usize,
+    /// answers still to come for requests that timed out: skipped
+    stale: usize,
 }
 
 impl Subscription {
@@ -335,7 +417,7 @@ impl Subscription {
     /// frames after it stay buffered).
     fn take_buffered(&mut self, all: bool) -> Result<bool, ConnError> {
         let mut got = false;
-        while let Some(ty) = self.conn.poll_frame_into(&mut self.buf)? {
+        while let Some(ty) = self.next_frame()? {
             match ty {
                 resp::DIRECTORY => self.set_directory()?,
                 resp::LIVE => {
@@ -345,11 +427,158 @@ impl Subscription {
                         break;
                     }
                 }
+                // the late answer of a request that timed out
+                _ if self.stale > 0 => self.stale -= 1,
                 resp::ERR => return Err(ConnError::from_err_frame(&self.buf)),
                 _ => {}
             }
         }
         Ok(got)
+    }
+
+    /// The next frame into `buf`: a held one first, else one the
+    /// connection has buffered.
+    fn next_frame(&mut self) -> Result<Option<u8>, ConnError> {
+        if let Some((ty, p)) = self.held.pop_front() {
+            if ty == resp::LIVE {
+                self.held_live -= 1;
+            }
+            self.buf = p;
+            return Ok(Some(ty));
+        }
+        self.conn.poll_frame_into(&mut self.buf)
+    }
+
+    /// Keep a live frame for later, dropping the oldest sample past
+    /// [`MAX_HELD`].
+    fn hold(&mut self, ty: u8, p: Vec<u8>) {
+        if ty == resp::LIVE {
+            if self.held_live >= MAX_HELD
+                && let Some(i) = self.held.iter().position(|(t, _)| *t == resp::LIVE)
+            {
+                self.held.remove(i);
+                self.held_live -= 1;
+            }
+            self.held_live += 1;
+        }
+        self.held.push_back((ty, p));
+    }
+
+    /// Wait for the answer to the request just sent: the first frame that
+    /// is not a live one (`L`, `D`; those are held). Its type must be in
+    /// `want`; an `E` is the error it names. The timeout is how long the
+    /// answer may take to start arriving, or stall once it has: live
+    /// samples do not count as progress.
+    fn await_answer(&mut self, want: &[u8]) -> Result<(u8, Vec<u8>), ConnError> {
+        let deadline = |t: Option<Duration>| t.and_then(|t| Instant::now().checked_add(t));
+        let mut until = deadline(self.timeout);
+        loop {
+            while let Some((ty, p)) = self.conn.poll_frame()? {
+                match ty {
+                    resp::LIVE | resp::DIRECTORY => self.hold(ty, p),
+                    _ if self.stale > 0 => self.stale -= 1,
+                    resp::ERR => return Err(ConnError::from_err_frame(&p)),
+                    _ if want.contains(&ty) => return Ok((ty, p)),
+                    _ => return Err(ConnError::corrupt("answer of another type")),
+                }
+            }
+            // part of a frame is in: the answer (or a sample) is arriving
+            if self.conn.buffered() > 0 {
+                until = deadline(self.timeout);
+            }
+            let wait = match until {
+                Some(u) => {
+                    let left = u.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        self.stale += 1;
+                        return Err(ConnError::Timeout);
+                    }
+                    Some(left)
+                }
+                None => None,
+            };
+            match self.conn.fill(wait)? {
+                Fill::Ready => {}
+                Fill::Eof => return Err(self.conn.eof_error()),
+                Fill::WouldBlock => {
+                    self.stale += 1;
+                    return Err(ConnError::Timeout);
+                }
+            }
+        }
+    }
+
+    /// Send one request and wait for its answer, one of the types in `want`.
+    fn request_any(&mut self, frame: &[u8], want: &[u8]) -> Result<(u8, Vec<u8>), ConnError> {
+        // one whole frame, and not a second subscription: the answer
+        // must be the one frame after it that is not a live one
+        let one = frame.first_chunk::<4>().is_some_and(|h| u32::from_le_bytes(*h) as usize + 4 == frame.len() && frame.len() > 4);
+        if !one || frame[4] == req::SUBSCRIBE {
+            let e = "Subscription::request takes one request frame, other than subscribe";
+            return Err(ConnError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)));
+        }
+        self.conn.send_req(frame)?;
+        self.await_answer(want)
+    }
+
+    /// Send a request frame (built with [`proto`]: exactly one request,
+    /// not a subscribe) on the subscribed connection and wait for its
+    /// answer, of type `want`: its payload. Live samples that arrive
+    /// meanwhile are held (at most [`MAX_HELD`]; past that the oldest are
+    /// dropped) and taken by the next [`Subscription::next`],
+    /// [`Subscription::latest`] or [`Subscription::latest_or_wait`], in
+    /// the order they came.
+    ///
+    /// The daemon answers requests in the order sent, between its samples.
+    /// An answer of another type than `want` is [`ConnError::Corrupt`]; an
+    /// `E` answer is the error it names ([`ConnError::Server`]), and the
+    /// subscription goes on.
+    ///
+    /// The timeout ([`Subscription::set_timeout`]) is how long the answer
+    /// may take to start arriving or stall once it has (samples arriving
+    /// meanwhile do not extend it). A request that times out gets
+    /// [`ConnError::Timeout`] and the subscription stays usable: its
+    /// answer, when it comes, is skipped. A call cancelled from another
+    /// thread ([`Subscription::cancel_handle`]) returns
+    /// [`ConnError::Closed`], and the connection is gone, as for
+    /// [`CancelHandle::cancel`].
+    ///
+    /// The samples held do not show on the connection's descriptor: a
+    /// program that polls it ([`Subscription::conn`]) calls
+    /// [`Subscription::latest`] or [`Subscription::try_next`] after a
+    /// request.
+    pub fn request(&mut self, frame: &[u8], want: u8) -> Result<Vec<u8>, ConnError> {
+        self.request_any(frame, &[want]).map(|(_, p)| p)
+    }
+
+    /// The daemon's info, as [`Client::info`], on the subscribed
+    /// connection ([`Subscription::request`]).
+    pub fn info(&mut self) -> Result<Info, ConnError> {
+        let mut b = Vec::with_capacity(5);
+        proto::simple(&mut b, req::INFO);
+        Ok(Info::parse(&self.request(&b, resp::INFO)?))
+    }
+
+    /// History, as [`Client::history`], on the subscribed connection
+    /// ([`Subscription::request`]).
+    pub fn history(&mut self, start: i64, end: i64, step: u32, names: &[impl AsRef<str>]) -> Result<RFrame, ConnError> {
+        let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
+        let b = history_frame(start, end, step, &names)?;
+        let (ty, p) = self.request_any(&b, &[resp::RESULT, resp::COMPACT])?;
+        proto::decode_any(ty, &p).map_err(|_| ConnError::corrupt("history answer"))
+    }
+
+    /// The listening sockets, as [`Client::listening`], on the subscribed
+    /// connection ([`Subscription::request`]).
+    pub fn listening(&mut self) -> Result<Vec<Listener>, ConnError> {
+        Ok(self.listening_report()?.listeners)
+    }
+
+    /// [`Client::listening_report`] on the subscribed connection.
+    pub fn listening_report(&mut self) -> Result<Listening, ConnError> {
+        let mut b = Vec::with_capacity(5);
+        proto::simple(&mut b, req::LISTENING);
+        decode_listening(&self.request(&b, resp::LISTENING)?)
     }
 
     fn sample(&self) -> Sample<'_> {
@@ -461,7 +690,8 @@ impl Subscription {
         Ok(self.sample())
     }
 
-    /// How long [`Subscription::next`] waits (None: no limit).
+    /// How long [`Subscription::next`] waits, and a request its answer
+    /// (None: no limit).
     pub fn set_timeout(&mut self, timeout: Option<Duration>) {
         self.timeout = timeout;
     }
@@ -865,6 +1095,168 @@ mod tests {
         let reset = |e: &std::io::Error| matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe);
         assert!(matches!(&e, ConnError::Closed) || matches!(&e, ConnError::Io(io) if reset(io)), "{e:?}");
         assert!(t0.elapsed() < Duration::from_secs(2));
+    }
+
+    fn text_answer(out: &mut Vec<u8>, ty: u8, text: &[u8]) {
+        let at = proto::begin(out, ty);
+        out.extend_from_slice(text);
+        proto::end(out, at);
+    }
+
+    /// A request on a busy subscription: the samples around the answer
+    /// all come out of next() in order; an E answer is its error and the
+    /// subscription goes on.
+    #[test]
+    fn requests_while_subscribed_keep_the_samples() {
+        let (mut s, mut d) = subscribed();
+        let mut out = Vec::new();
+        for t in 1..=50 {
+            live(&mut out, t, &[t as i32]);
+        }
+        directory(&mut out, &[("cpu", 10), ("gpu", 1)]);
+        live(&mut out, 51, &[510, 5]);
+        text_answer(&mut out, resp::INFO, b"host=box\nlistening=1\n");
+        for t in 52..=60 {
+            live(&mut out, t, &[t as i32 * 10, 6]);
+        }
+        text_answer(&mut out, resp::ERR, b"NoAgents");
+        live(&mut out, 61, &[610, 7]);
+        let mut ls = String::new();
+        let mut row = Listener::new(Proto::Tcp, "127.0.0.1".parse().unwrap(), 7777);
+        row.pid = Some(9);
+        let mut l = Listening::default();
+        l.listeners.push(row);
+        proto::listening::write(&mut ls, &l);
+        text_answer(&mut out, resp::LISTENING, ls.as_bytes());
+        d.write_all(&out).unwrap();
+        let info = s.info().unwrap();
+        assert!(info.serves_listening());
+        let mut b = Vec::new();
+        proto::encode_agents(&mut b, 0, 0);
+        assert!(matches!(s.request(&b, resp::AGENTS), Err(ConnError::Server(ServerError::NoAgents))));
+        let l = s.listening().unwrap();
+        assert_eq!((l[0].port, l[0].pid), (7777, Some(9)));
+        let mut seen = Vec::new();
+        while let Some(x) = s.try_next().unwrap() {
+            seen.push((x.time(), x.get("gpu")));
+        }
+        assert_eq!(seen.len(), 61, "every sample, once");
+        assert!(seen.windows(2).all(|w| w[0].0 + 1 == w[1].0), "in order");
+        // the directory held between them applies from its place on
+        assert_eq!((seen[49], seen[50], seen[60]), ((50, None), (51, Some(5.0)), (61, Some(7.0))));
+    }
+
+    /// The held samples are bounded: the oldest go first.
+    #[test]
+    fn held_samples_are_bounded() {
+        let (mut s, mut d) = subscribed();
+        let n = MAX_HELD as i64 + 100;
+        let mut out = Vec::new();
+        for t in 1..=n {
+            live(&mut out, t, &[1]);
+        }
+        text_answer(&mut out, resp::INFO, b"host=box\n");
+        let t = std::thread::spawn(move || d.write_all(&out).map(|_| d));
+        s.info().unwrap();
+        let _d = t.join().unwrap().unwrap();
+        let first = s.try_next().unwrap().unwrap().time();
+        assert_eq!(first, n - MAX_HELD as i64 + 1);
+        assert_eq!(s.latest().unwrap().unwrap().time(), n);
+    }
+
+    /// A request that times out leaves the subscription usable: its late
+    /// answer is skipped, and the next request gets its own.
+    #[test]
+    fn a_timed_out_request_skips_its_late_answer() {
+        let (mut s, mut d) = subscribed();
+        s.set_timeout(Some(Duration::from_millis(100)));
+        // samples keep coming, the answer does not: still a timeout
+        let mut d2 = d.try_clone().unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let t = std::thread::spawn(move || {
+            let mut t = 0;
+            while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                t += 1;
+                let mut out = Vec::new();
+                live(&mut out, t, &[1]);
+                d2.write_all(&out).unwrap();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let t0 = std::time::Instant::now();
+        assert!(matches!(s.info(), Err(ConnError::Timeout)));
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        t.join().unwrap();
+        // the late answer, then the next request's
+        let mut out = Vec::new();
+        text_answer(&mut out, resp::INFO, b"host=late\n");
+        text_answer(&mut out, resp::INFO, b"host=second\n");
+        d.write_all(&out).unwrap();
+        s.set_timeout(Some(Duration::from_secs(5)));
+        assert_eq!(s.info().unwrap().host(), Some("second"));
+        assert!(s.latest().unwrap().is_some(), "the samples are kept");
+        // a late answer that comes while no request waits is skipped too
+        s.set_timeout(Some(Duration::from_millis(50)));
+        assert!(matches!(s.info(), Err(ConnError::Timeout)));
+        let mut out = Vec::new();
+        text_answer(&mut out, resp::ERR, b"NoAgents");
+        live(&mut out, 1000, &[1]);
+        d.write_all(&out).unwrap();
+        s.set_timeout(Some(Duration::from_secs(5)));
+        assert_eq!(s.next().unwrap().time(), 1000);
+    }
+
+    /// An answer of another type is Corrupt; a subscribe or two frames
+    /// are refused before anything is sent.
+    #[test]
+    fn requests_that_cannot_be_matched() {
+        let (mut s, mut d) = subscribed();
+        let mut out = Vec::new();
+        text_answer(&mut out, resp::SENSORS, b"t=1\n\n");
+        d.write_all(&out).unwrap();
+        assert!(matches!(s.info(), Err(ConnError::Corrupt { .. })));
+        let mut b = Vec::new();
+        proto::simple(&mut b, req::SUBSCRIBE);
+        assert!(matches!(s.request(&b, resp::DIRECTORY), Err(ConnError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput));
+        let mut b = Vec::new();
+        proto::simple(&mut b, req::INFO);
+        proto::simple(&mut b, req::INFO);
+        assert!(matches!(s.request(&b, resp::INFO), Err(ConnError::Io(_))));
+        assert!(matches!(s.request(&[], resp::INFO), Err(ConnError::Io(_))));
+        assert!(matches!(s.history(10, 5, 1, &["cpu"]), Err(ConnError::Server(ServerError::BadRange))));
+    }
+
+    /// A request blocked in another thread returns when cancelled.
+    #[test]
+    fn cancel_a_request_while_subscribed() {
+        let (mut s, _d) = subscribed();
+        s.set_timeout(None);
+        let h = s.cancel_handle().unwrap();
+        let t = std::thread::spawn(move || s.info().err());
+        std::thread::sleep(Duration::from_millis(100));
+        h.cancel().unwrap();
+        let e = t.join().unwrap();
+        assert!(matches!(e, Some(ConnError::Closed) | Some(ConnError::Io(_))), "{e:?}");
+    }
+
+    /// The client's own listening request.
+    #[test]
+    fn client_listening() {
+        let (a, b) = LocalStream::pair().unwrap();
+        let mut c = Client::from_conn(Conn::new(Stream::Local(b)));
+        let mut d = Stream::Local(a);
+        let mut out = Vec::new();
+        text_answer(&mut out, resp::LISTENING, b"t=5\ncomplete=0\nunreadable=2\n\nudp\t::\t53\t-\t-\t0\t-\t-\n");
+        text_answer(&mut out, resp::ERR, b"UnknownRequest");
+        text_answer(&mut out, resp::LISTENING, b"t=5\n\ntcp\tnot an address\t1\n");
+        d.write_all(&out).unwrap();
+        let r = c.listening_report().unwrap();
+        assert_eq!((r.complete, r.unreadable, r.listeners.len(), r.listeners[0].pid), (false, 2, 1, None));
+        // an older daemon
+        assert!(matches!(c.listening(), Err(ConnError::Server(ServerError::UnknownRequest))));
+        assert!(matches!(c.listening(), Err(ConnError::Corrupt { what: "listening sockets" })));
     }
 
     #[test]

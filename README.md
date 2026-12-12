@@ -315,7 +315,10 @@ changes on the Pi itself:
 Without root, macOS restricts `proc_pid_rusage` and `KERN_PROCARGS2` to the
 daemon user's own processes (hiding system daemons like `WindowServer` and
 `kernel_task`), and `/usr/bin/wdutil info` requires root for Wi-Fi PHY
-metrics (`wifi.rssi`, `wifi.noise`, `wifi.rate`).
+metrics (`wifi.rssi`, `wifi.noise`, `wifi.rate`). The same limit hides other
+users' sockets from `bedside ports`; through the helper it lists them all
+(a helper older than that request is skipped, so update and restart it
+with the daemon).
 
 `bedside macos-helper` is an optional, narrow, read-only LaunchDaemon
 listening on `/var/run/bedside-helper.sock` (mode `0660`, verified via
@@ -388,6 +391,7 @@ bedside jobs [--since 7d] [--by label|as|repo] [--json]
 bedside agents [--since 7d] [--by kind|repo|model|day] [--json] [--privacy 1]
 bedside agents --live [--json] [--privacy 1]  running coding-agent sessions
 bedside agents-backfill [--since 30d] [--apply]  rebuild the tok.*/ses.* series from the agents' logs
+bedside ports [--json]                        listening TCP and UDP sockets and their processes
 bedside export --since 2h [--until T] [--step 1m] [--metrics a,b] [--wall] --csv
 bedside fsck                                  verify every chunk (CRC and decode)
 bedside import-btop [--from PATH] [--theme T] import btop.conf + theme into config.toml
@@ -449,6 +453,11 @@ in a loop:
 - `bedside agents --since 7d --by repo`: coding-agent tokens and estimated
   cost per repository (or `--by kind|model|day`); `bedside agents --live`:
   the sessions running now.
+- `bedside ports`: what listens on the host (each listening TCP socket and
+  bound UDP socket, with its process and command line), from the daemon
+  or, with none running, read in place; no `lsof` or `ss` needed. Other
+  users' processes need a root daemon (or the macOS helper); without one
+  the output says how many it could not read.
 - `bedside agents-backfill --since 30d`: compare the stored token series
   with a fresh count of the agents' logs; `--apply` (daemon stopped)
   rewrites them from the logs, filling hours the daemon missed and dropping
