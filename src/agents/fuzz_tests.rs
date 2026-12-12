@@ -406,6 +406,7 @@ fn state_files_survive_mutation() {
             retention: 30 * 86400,
             scan_secs: 5,
             read_per_pass: 1 << 20,
+            watch: false,
         };
         let mut tr = crate::agents::Tracker::new(o);
         tr.pass(now);
