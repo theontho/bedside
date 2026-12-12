@@ -17,8 +17,8 @@ const LANGS = [
   { id: "ts", name: "TypeScript", alias: ["ts", "TypeScript"] },
   { id: "java", name: "Java", alias: ["java", "Java"] },
   { id: "cs", name: "C#", alias: ["cs", "csharp", "C#"] },
-  { id: "kt", name: "Kotlin/Native", alias: ["kt", "Kotlin/Native", "Kotlin"] },
-  { id: "ktjvm", name: "Kotlin/JVM", alias: ["ktjvm", "Kotlin/JVM"] },
+  { id: "kt", name: "Kotlin/Native", alias: ["kt", "Kotlin/Native", "Kotlin", "kotlin-native"] },
+  { id: "ktjvm", name: "Kotlin/JVM", alias: ["ktjvm", "Kotlin/JVM", "kotlin-jvm"] },
   { id: "lisp", name: "Common Lisp", alias: ["lisp", "Common Lisp", "SBCL"] },
 ];
 const LANG = Object.fromEntries(LANGS.map((l) => [l.id, l]));
@@ -31,11 +31,21 @@ const HOSTS = [
   { id: "gpu-box", name: "gpu-box" },
   { id: "nas", name: "nas" },
   { id: "pi", name: "Raspberry Pi 4 (arm64)" },
+  // Native Windows 11, measured separately by tools/shootout/win_shootout.py
+  // (docs/shootout/*-win.csv): a 60 s idle window sampled every 2 s.
+  { id: "win", name: "Windows 11 (i7-13700K)", ctx: "60 s window, sampled every 2 s; CPU time counts in 15.6 ms ticks (0.026 points)", na: "no Windows toolchain" },
 ];
 // The Raspberry Pi was measured separately (docs/shootout/*-pi-ROUND.csv,
 // copied to data/NAME-pi.csv by the deploy). Its rows (host "pi") are
 // appended to the main files' rows when those files are loaded.
 const PI_APPEND = ["idle", "idle-background", "procs", "procs-background", "tui", "tui-background", "latency"];
+// idle-win.csv in the shared idle format; its working set stands in for RSS.
+// The root bedside row (no counterpart on the other hosts) is left to the
+// Windows latency table.
+const winIdleRows = (rows) => rows.filter((r) => r.status === "ok" && r.target !== "bedside").map((r) => ({
+  host: "win", window: "idle", impl: r.target, role: "daemon", cpu_pct: r.cpu_pct, cpu_pct_min: r.cpu_pct_min, cpu_pct_max: r.cpu_pct_max,
+  rss_mb_mean: r.ws_mb_mean, rss_mb_max: r.ws_mb_max, private_mb_mean: r.private_mb_mean, pids: r.pids, seconds: r.seconds,
+}));
 
 // ---------------------------------------------------------------- CSV
 function parseCSV(text) {
@@ -242,7 +252,7 @@ function renderPanels(el, panels, opts = {}) {
   el._sortMode = el._sortMode || "original";
   el._panels = panels;
   el._svgFor = svgFor;
-  el.innerHTML = `<div class="panels${panels.length === 1 && !panels[0].title ? " single" : ""}" style="--cols:${Math.min(panels.length, 4)};--cols2:${Math.min(panels.length, 2)}">${panels.map((p, k) =>
+  el.innerHTML = `<div class="panels${panels.length === 1 && !panels[0].title ? " single" : ""}" style="--cols:${panels.length > 4 ? Math.min(Math.ceil(panels.length / 2), 4) : panels.length};--cols2:${Math.min(panels.length, 2)}">${panels.map((p, k) =>
     `<div class="panel" data-k="${k}">` +
     `<h4>${p.title ? esc(p.title) : ""}</h4>` +
     `<p class="ctx">${p.ctx || ""}</p><div class="panel-svg"></div></div>`).join("")}</div>`;
@@ -350,10 +360,10 @@ function runtimeWindow(D, { file, role, chartId, tableId, title, unit = "% of on
   const order = LANGS.map((l) => l.id).sort((a, b) => key[a] - key[b]);
   const panels = hs.map((h) => ({
     title: h.name,
-    ctx: bg[h.id] ? bgLine(bg[h.id]) : "",
+    ctx: bg[h.id] ? bgLine(bg[h.id]) : h.ctx || "",
     rows: order.map((id) => {
       const r = by(h.id, id);
-      if (!r) return { id, label: LANG[id].name, na: "not measured" };
+      if (!r) return { id, label: LANG[id].name, na: h.na || "not measured" };
       if (what === "cpu") {
         return {
           id, label: LANG[id].name, v: +r.cpu_pct, lo: +r.cpu_pct_min, hi: +r.cpu_pct_max, text: fx(+r.cpu_pct, 3),
@@ -370,14 +380,14 @@ function runtimeWindow(D, { file, role, chartId, tableId, title, unit = "% of on
   }));
   const el = $(chartId);
   if (el) {
-    renderPanels(el, panels, { title });
+    renderPanels(el, panels.map((p) => what === "rss" && p.title === HOSTS.find((h) => h.id === "win").name ? { ...p, title: p.title + ", working set" } : p), { title });
     el.insertAdjacentHTML("afterbegin", legendHTML(what === "cpu"
       ? [`bar: ${unit} over the window`, LEG_WHISK]
       : ["bar: mean resident memory (MB)", LEG_MAX]));
   }
   if (tableId) {
     const head = ["port"];
-    for (const h of hs) head.push(`${h.name}: CPU %`, `${h.name}: RSS MB mean / max`);
+    for (const h of hs) head.push(`${h.name}: CPU %`, `${h.name}: ${h.id === "win" ? "working set" : "RSS"} MB mean / max`);
     const trs = LANGS.map((l) => [langCell(l.id), ...hs.flatMap((h) => { const r = by(h.id, l.id); return r ? [cpuCell(r), rssCell(r)] : ["-", "-"]; })]);
     put(tableId, details("Show the table", table(head, trs, { numCols: head.map((_, i) => i).slice(1) })));
   }
@@ -703,24 +713,73 @@ function sizeSections(D) {
       tip: `<b>${LANG[id].name}</b> · Raspberry Pi 4 (arm64)<br>${mb(+r.pi_installed_bytes)} MB installed${r.pi_stripped_bytes ? `, ${mb(+r.pi_stripped_bytes)} MB stripped` : ""}<br>third-party deps: ${esc(r.third_party_deps)}`,
       tipText: `${LANG[id].name} on the Raspberry Pi: ${mb(v)} megabytes` };
   });
+  // Windows 11, when data/binaries-win.csv is present. C# there is a
+  // framework-dependent apphost (no MSVC linker for NativeAOT), so it joins
+  // the ports that need a runtime; TypeScript's Bun executable is 110 MB.
+  const W = D["binaries-win"] || [];
+  const winRows = W.filter((r) => ![...NEEDS_RUNTIME, "cs"].includes(lid(r.target)) && r.target !== "bedside" && /^\d+$/.test(r.bytes)).map((r) => {
+    const id = lid(r.target), v = +r.bytes;
+    return { id, label: LANG[id].name, v: v / 1e6, text: mb(v) + " MB", sortKey: macBytes[id],
+      tip: `<b>${LANG[id].name}</b> · Windows 11<br>${mb(v)} MB (${esc(r.binary_path.split("/").pop())})`,
+      tipText: `${LANG[id].name} on Windows: ${mb(v)} megabytes` };
+  });
   const el = $("c-size");
   renderPanels(el, [
     { title: "Mac (installed, stripped)", rows: sortRows(mk("mac_installed_bytes")) },
     { title: "gpu-box (stripped)", rows: sortRows(mk(null, { objc: " + 5.5 MB GNUstep" })) },
     ...(piRows.length ? [{ title: "Raspberry Pi 4 (arm64, stripped)", rows: sortRows(piRows) }] : []),
+    ...(winRows.length ? [{ title: "Windows 11 (x86-64 .exe)", rows: sortRows(winRows) }] : []),
   ], { title: "Binary size", valW: 130 });
   el.insertAdjacentHTML("afterbegin", legendHTML(["bar: binary size in MB (1 MB = 1,000,000 bytes); smaller is better"]));
   const sz = (s) => /^\d+$/.test(s) ? mb(+s) + " MB" : esc(s.replace(/(\d{4,})/g, (n) => mb(+n) + " MB"));
   const both = (inst, strip) => strip && strip !== inst ? `${sz(inst)} / ${sz(strip)}` : sz(inst);
   const piOf = (id) => P.find((x) => lid(x.port) === id);
+  const winOf = (id) => {
+    const w = W.find((x) => lid(x.target) === id);
+    if (!w) return "-";
+    if (!/^\d+$/.test(w.bytes)) return "interpreted";
+    return sz(w.bytes) + ({ cs: " + .NET 10 runtime", java: " + JDK 27", ktjvm: " + JDK 27" }[id] || "");
+  };
   const trs = D.binaries.map((r) => {
     const pr = piOf(lid(r.port));
     return [langCell(lid(r.port)), sz(r.mac_installed_bytes), both(r.linux_installed_bytes, r.linux_stripped_bytes),
       ...(P.length ? [pr ? both(pr.pi_installed_bytes, pr.pi_stripped_bytes) : "-"] : []),
+      ...(W.length ? [winOf(lid(r.port))] : []),
       esc(r.linux_runtime_needed), esc(r.third_party_deps)];
   });
-  put("t-size", details("Show the table", table(["port", "Mac", "gpu-box (installed / stripped)", ...(P.length ? ["Raspberry Pi 4, arm64 (installed / stripped)"] : []), "needs on Linux beyond libc", "third-party packages"], trs,
-    { caption: "Installed artifacts. macOS binaries are stripped as installed; on macOS every port uses only system libraries except where the runtime is named." + (P.length ? " The Raspberry Pi needs the same runtimes as gpu-box, built for arm64 (its Python is Debian's 3.13)." : ""), numCols: P.length ? [1, 2, 3] : [1, 2] })));
+  put("t-size", details("Show the table", table(["port", "Mac", "gpu-box (installed / stripped)", ...(P.length ? ["Raspberry Pi 4, arm64 (installed / stripped)"] : []), ...(W.length ? ["Windows 11"] : []), "needs on Linux beyond libc", "third-party packages"], trs,
+    { caption: "Installed artifacts. macOS binaries are stripped as installed; on macOS every port uses only system libraries except where the runtime is named." + (P.length ? " The Raspberry Pi needs the same runtimes as gpu-box, built for arm64 (its Python is Debian's 3.13)." : ""), numCols: [1, 2, ...(P.length ? [3] : []), ...(W.length ? [P.length ? 4 : 3] : [])] })));
+}
+
+// Windows 11 CLI latency (latency-win.csv): one-shot commands against each
+// port's own scratch daemon, median of 5 runs. Root bedside is included.
+function winLatencySections(D) {
+  const L = D["latency-win"] || [];
+  const el = $("c-lat-win");
+  if (!el || !L.length) { const sec = $("win-lat"); if (sec) sec.hidden = true; return; }
+  const name = (t) => t === "bedside" ? "bedside" : LANG[lid(t)].name;
+  const idOf = (t) => t === "bedside" ? "rs" : lid(t);
+  const targets = [...new Set(L.map((r) => r.target))];
+  const get = (t, test) => L.find((r) => r.target === t && r.test === test);
+  const ms = (v) => v >= 100 ? fx(v, 0) : fx(v, 1);
+  const TESTS = [["status", "status"], ["export", "export --since 1h --csv"], ["summary", "summary --since 1h"], ["fsck", "fsck"]];
+  const order = targets.slice().sort((a, b) => +get(a, "status").ms_median - +get(b, "status").ms_median);
+  renderPanels(el, TESTS.map(([test, cmd]) => ({
+    title: cmd,
+    rows: order.map((t) => {
+      const r = get(t, test);
+      if (!r || +r.ok === 0) return { id: idOf(t), label: name(t), na: "failed" };
+      return { id: idOf(t), label: name(t), v: +r.ms_median, lo: +r.ms_min, hi: +r.ms_max, text: ms(+r.ms_median) + " ms", light: t === "bedside",
+        tip: `<b>${esc(name(t))}</b> · Windows 11, <code>${esc(cmd)}</code><br>median ${ms(+r.ms_median)} ms (${ms(+r.ms_min)}-${ms(+r.ms_max)} over ${r.ok} runs)<br>peak working set ${fx(+r.peak_ws_mb, 1)} MB`,
+        tipText: `${name(t)}, ${cmd}: median ${ms(+r.ms_median)} milliseconds` };
+    }),
+  })), { title: "Windows 11 CLI latency", valW: 70 });
+  el.insertAdjacentHTML("afterbegin", legendHTML(["bar: median of 5 runs, ms", `<span class="whisk" aria-hidden="true"></span> fastest to slowest run`, "pale bar: root <code>bedside</code>, today's Rust program"]));
+  const cols = [...TESTS, ["dump_160x48", "--dump 160x48"]];
+  const trs = targets.map((t) => [t === "bedside" ? `<span class="sw" style="background:${color("rs")};opacity:.45" aria-hidden="true"></span> bedside (root, today)` : langCell(lid(t)),
+    ...cols.map(([test]) => { const r = get(t, test); return r ? ms(+r.ms_median) : "-"; })]);
+  put("t-lat-win", details("Show the table", table(["port", ...cols.map(([, c]) => `<code>${esc(c)}</code> ms`)], trs,
+    { caption: "Median wall time of 5 runs on Windows 11; 375 of 375 runs exited 0.", numCols: [1, 2, 3, 4, 5] })));
 }
 
 function locSections(D) {
@@ -748,10 +807,12 @@ function paritySections(D) {
     return { txt: `${rs.length - bad.length}/${rs.length}`, bad: bad.map((r) => `${esc(r.check)} (${r.status}${r.bad ? ` ${r.bad}/${r.n}` : ""})`) };
   };
   const hasPi = (D["parity-pi"] || []).length > 0;
+  const PW = D["parity-win"] || [];
+  const winTxt = (id) => { const w = PW.find((x) => lid(x.target) === id); return w ? `${w.passed}/${w.total}` : "–"; };
   const sTrs = LANGS.filter((l) => l.id !== "zig" && ["parity-mac", "parity-gpu", "parity-pi"].some((f) => (D[f] || []).some((r) => lid(r.impl) === l.id))).map((l) => {
     const m = sumRow("parity-mac", l.id), g = sumRow("parity-gpu", l.id), pi = sumRow("parity-pi", l.id);
     const notes = [...m.bad.map((b) => "Mac: " + b), ...g.bad.map((b) => "gpu-box: " + b), ...pi.bad.map((b) => "Raspberry Pi: " + b)];
-    return [langCell(l.id), m.txt, g.txt, ...(hasPi ? [pi.txt] : []), notes.length ? notes.join("; ") : "none"];
+    return [langCell(l.id), m.txt, g.txt, ...(hasPi ? [pi.txt] : []), ...(PW.length ? [winTxt(l.id)] : []), notes.length ? notes.join("; ") : "none"];
   });
   // gpu-box may still be an earlier run that covered fewer implementations
   // (the site falls back to it until the current round's file exists).
@@ -759,8 +820,10 @@ function paritySections(D) {
   const gpuOlder = nImpl("parity-gpu") < nImpl("parity-mac");
   const gpuNote = gpuOlder ? ` The gpu-box column is the 7 December run, which covered ${nImpl("parity-gpu")} implementations (– = not in that run); this round's gpu-box run is not in yet.` : "";
   const piNote = hasPi ? " The Raspberry Pi column is the harness's quick mode (fewer cases per group), run after the arm64 fixes; its <code>cli</code> differences are the clock-anchored summary start and end times." : "";
-  put("t-parity-sum", table(["implementation", "Mac", "gpu-box", ...(hasPi ? ["Raspberry Pi 4 (quick)"] : []), "differences"], sTrs,
-    { caption: "Check groups matching the Zig reference (live-daemon rows and the auth group left out)." + gpuNote + piNote, numCols: hasPi ? [1, 2, 3] : [1, 2] }));
+  const winNote = PW.length ? ` The Windows 11 column is a different, native check set (no pty on Windows, so not the harness): ${PW[0].total} end-to-end checks per port, including root <code>bedside fsck</code> reading the port's data directory; Swift and Objective-C have no Windows toolchain.` : "";
+  const nNum = 2 + (hasPi ? 1 : 0) + (PW.length ? 1 : 0);
+  put("t-parity-sum", table(["implementation", "Mac", "gpu-box", ...(hasPi ? ["Raspberry Pi 4 (quick)"] : []), ...(PW.length ? ["Windows 11 (native checks)"] : []), "differences"], sTrs,
+    { caption: "Check groups matching the Zig reference (live-daemon rows and the auth group left out)." + gpuNote + piNote + winNote, numCols: Array.from({ length: nNum }, (_, i) => i + 1) }));
 
   const label = { ok: "✓", identical: "✓", differs: "≠", crash: "✕", hang: "⧗" };
   const cls = { ok: "st-ok", identical: "st-ok", differs: "st-diff", crash: "st-crash", hang: "st-crash" };
@@ -845,6 +908,7 @@ const PAGE_SECTIONS = [
   { id: "c-idle-cpu", fn: idleSections, files: ["idle", "idle-background", "procs", "procs-background"] },
   { id: "c-tui-cpu", fn: tuiSections, files: ["tui", "tui-background", "fleet", "fleet-background", "fleet-remote", "fleet-remote-background"] },
   { id: "c-lat-first", fn: latencySections, files: ["latency"] },
+  { id: "c-lat-win", fn: winLatencySections, files: [] },
   { id: "c-build-clean", fn: buildSections, files: ["builds", "toolchains"] },
   { id: "c-build-disk", fn: buildDiskSections, files: ["build-disk"] },
   { id: "c-size", fn: sizeSections, files: ["binaries"] },
@@ -857,6 +921,7 @@ const PAGE_SECTIONS = [
 async function main() {
   langKey();
   const active = PAGE_SECTIONS.filter((s) => $(s.id));
+  const onPage = (id) => active.some((s) => s.id === id);
   if (!active.length) {
     document.documentElement.dataset.ready = "1";
     return;
@@ -878,6 +943,16 @@ async function main() {
       const rows = parseCSV(piTexts[i]);
       if (PI_APPEND.includes(f)) D[f] = D[f].concat(rows);
       else D[f === "parity-mac" ? "parity-pi" : `${f}-pi`] = rows;
+    });
+    // Optional native Windows 11 files (docs/shootout/*-win.csv).
+    const win = [["idle-win", onPage("c-idle-cpu")], ["binaries-win", onPage("c-size")], ["latency-win", onPage("c-lat-win")],
+      ["parity-win", onPage("t-parity-sum")]].filter(([, on]) => on).map(([f]) => f);
+    const winTexts = await Promise.all(win.map((f) => fetch(`data/${f}.csv`).then((r) => (r.ok ? r.text() : null), () => null)));
+    win.forEach((f, i) => {
+      if (winTexts[i] == null) return;
+      const rows = parseCSV(winTexts[i]);
+      if (f === "idle-win") D.idle = D.idle.concat(winIdleRows(rows));
+      else D[f] = rows;
     });
   } catch (e) {
     for (const el of document.querySelectorAll(".chart")) el.innerHTML = `<p class="loaderr">Could not load the data (${esc(e.message)}). Serve the site over HTTP, e.g. <code>python3 -m http.server --directory site</code>.</p>`;
