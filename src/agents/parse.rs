@@ -391,18 +391,23 @@ fn parse(line: &[u8]) -> Option<Value> {
     json::parse(s).ok().filter(|v| matches!(v, Value::Obj(_)))
 }
 
-pub(super) fn push(ctx: &mut Ctx, out: &mut Found, ts: i64, model: &str, u: Usage) {
-    if u.tokens() == 0 && u.cost.unwrap_or(0.0) == 0.0 {
-        return;
-    }
-    set_if(&mut ctx.model, model);
-    ctx.sum.add(&u);
+/// Widen the log's first and last response times to `ts`.
+fn span(ctx: &mut Ctx, ts: i64) {
     if ts > 0 {
         if ctx.first_ts == 0 || ts < ctx.first_ts {
             ctx.first_ts = ts;
         }
         ctx.last_ts = ctx.last_ts.max(ts);
     }
+}
+
+pub(super) fn push(ctx: &mut Ctx, out: &mut Found, ts: i64, model: &str, u: Usage) {
+    if u.tokens() == 0 && u.cost.unwrap_or(0.0) == 0.0 {
+        return;
+    }
+    set_if(&mut ctx.model, model);
+    ctx.sum.add(&u);
+    span(ctx, ts);
     out.events.push(Event { ts, model: ctx.model.clone(), usage: u });
 }
 
@@ -482,6 +487,13 @@ fn claude(line: &[u8], ctx: &mut Ctx, seen: &mut Seen, out: &mut Found) {
             ctx.last_ids.remove(0);
         }
         if !first {
+            // a session's own log (not a subagent's, not a continuation's)
+            // holds only its own responses, counted here or not: its last
+            // one dates the logged cost (`Tracker::reconcile`), whichever
+            // log was read first
+            if !ctx.sub && !ctx.foreign {
+                span(ctx, ts);
+            }
             // counted from a session moved to the background, read first:
             // still this session's own response, in the estimate its logged
             // cost is reconciled with (else that would count it again)
