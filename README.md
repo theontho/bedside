@@ -217,7 +217,7 @@ glibc 2.35 or newer), as `bedside-<version>-<target>.tar.gz`, with a
 `SHA256SUMS` file. For example, on an Apple silicon Mac:
 
 ```sh
-v=0.2.0 t=aarch64-apple-darwin
+v=0.3.0 t=aarch64-apple-darwin
 curl -LO https://github.com/theontho/bedside/releases/download/v$v/bedside-$v-$t.tar.gz
 curl -LO https://github.com/theontho/bedside/releases/download/v$v/SHA256SUMS
 shasum -a 256 --ignore-missing -c SHA256SUMS     # Linux: sha256sum --ignore-missing -c SHA256SUMS

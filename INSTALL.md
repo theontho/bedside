@@ -17,7 +17,7 @@ On Windows the archive is a `.zip` holding `bedside.exe`. In PowerShell
 (`$v` is the version, `x86_64` or `aarch64` the machine):
 
 ```powershell
-$v = "0.1.0"; $t = "x86_64-pc-windows-msvc"
+$v = "0.3.0"; $t = "x86_64-pc-windows-msvc"
 Expand-Archive "bedside-$v-$t.zip" .
 $dir = "$env:LOCALAPPDATA\Programs\bedside"
 New-Item -ItemType Directory -Force $dir | Out-Null

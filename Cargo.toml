@@ -7,7 +7,7 @@ members = [".", "crates/bedside-proto", "crates/bedside-client"]
 resolver = "3"
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -17,8 +17,8 @@ homepage = "https://theontho.github.io/bedside/"
 # the crates of this workspace pin each other exactly (`=`), as they are
 # released in lockstep; keep these versions equal to the one above
 [workspace.dependencies]
-bedside-proto = { path = "crates/bedside-proto", version = "=0.2.0" }
-bedside-client = { path = "crates/bedside-client", version = "=0.2.0", default-features = false }
+bedside-proto = { path = "crates/bedside-proto", version = "=0.3.0" }
+bedside-client = { path = "crates/bedside-client", version = "=0.3.0", default-features = false }
 hmac = { version = "0.13", default-features = false }
 # syscalls the std library does not wrap: poll, flock, pread on /proc, termios,
 # ioctl(TIOCGWINSZ), dlopen/dlsym (NVML, IOReport), madvise, sysctl, getifaddrs, Mach
