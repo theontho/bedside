@@ -24,7 +24,7 @@
 <meta name="theme-color" content="#111419">
 <meta name="color-scheme" content="light dark">
 <link rel="icon" href="img/bedside.svg" type="image/svg+xml">
-<link rel="stylesheet" href="style.css?v=13">
+<link rel="stylesheet" href="style.css?v=14">
 </head>
 <body class="wide">
 <a class="skip" href="#main">Skip to content</a>
@@ -44,8 +44,8 @@
 <header id="top">
   <nav class="section-tabs" aria-label="Shootout pages"><a class="is-active" aria-current="page" href="shootout.html">Performance</a><a href="shootout-dev.html">Dev experience</a></nav>
   <h1>Performance</h1>
-  <p class="lede">How sixteen implementations of the same system monitor behave once installed on four machines (a Mac M1 Pro, a Linux GPU workstation, a Linux NAS and a Raspberry Pi 4): idle daemon cost, scaling with thousands of processes, TUI and fleet overhead, CLI latency, and deployed footprint. Rust was the language chosen for <code>bedside</code>; the Rust row here is a frozen copy of that implementation in <a href="https://github.com/theontho/bedside/tree/main/testlangs">testlangs/</a>, measured on equal terms with the rest.</p>
-  <p class="dateline">Measured 10 to 11 December 2026, every daemon sampling once a second. <a href="#notes">How it was measured</a>; <a href="#ties">where the order is noise</a>.</p>
+  <p class="lede">How sixteen implementations of the same system monitor behave once installed on four machines (a Mac M1 Pro, a Linux GPU workstation, a Linux NAS and a Raspberry Pi 4), plus fourteen of them run natively on a Windows 11 desktop: idle daemon cost, scaling with thousands of processes, TUI and fleet overhead, CLI latency, and deployed footprint. Rust was the language chosen for <code>bedside</code>; the Rust row here is a frozen copy of that implementation in <a href="https://github.com/theontho/bedside/tree/main/testlangs">testlangs/</a>, measured on equal terms with the rest.</p>
+  <p class="dateline">Measured 10 to 11 December 2026, every daemon sampling once a second; the Windows 11 run is shorter (<a href="#machines">setup</a>). <a href="#notes">How it was measured</a>; <a href="#ties">where the order is noise</a>.</p>
   <noscript><p class="noscript">Charts and expandable tables require JavaScript. The static report is in <a href="https://github.com/theontho/bedside/blob/main/docs/SHOOTOUT.md">docs/SHOOTOUT.md</a>.</p></noscript>
 
   <nav class="subnav" aria-label="On this page">
@@ -79,6 +79,7 @@
   <div class="notes-body">
     <p>All sixteen daemons running with zero clients, sampled by PID every 10 s for 15 minutes (21:20 to 21:35 PST on 10 December). Every daemon samples its host once a second. Whiskers mark the lowest and highest of three 5-minute sub-windows.</p>
     <p>Kernel calls dominate an idle daemon (IOReport and SMC on macOS; <code>/proc</code>, NVML and RAPL on Linux), so Zig, Rust, C, C++, Odin, Nim and Swift land within about 0.03 points of each other: 0.23 to 0.26% of a core on the Mac, 0.14 to 0.16% on gpu-box and 0.09% on nas, a tie (<a href="#ties">tie groups</a>). Objective-C matches them on the Mac and sits 0.01 to 0.03 points above on Linux, where it runs on GNUstep. Common Lisp, C#, Go and Kotlin/Native follow 0.02 to 0.05 points above the leaders (Go 0.08 on the Mac), the JVM ports 0.06 to 0.10, Python 0.08 to 0.18, and TypeScript on Bun 0.30 to 0.37 points (see <a href="#gc">its garbage collection</a>). Memory separates them further: Zig, Rust, C, C++, Odin, Nim and Swift use 6 to 19 MB, Objective-C 11 to 27 MB, C# and Kotlin/Native 12 to 25 MB, Go 15 to 22 MB, Python 21 to 33 MB, Common Lisp 24 to 69 MB (its core image), the JVM ports 39 to 85 MB and TypeScript 64 to 124 MB. On the Raspberry Pi the compiled ports tie at 0.063 to 0.069% (Swift 0.077, Objective-C 0.090) with 3.4 to 8.7 MB, while Python (0.319%) and TypeScript (0.748%) cost more than on any Linux host; <a href="#pi">why the Pi is cheapest</a>. What separates the hosts is how much hardware the collector reads every second, not how many processes they run: an idle daemon lists the processes only every 30 s.</p>
+    <p><strong>Windows 11</strong> (native, no WSL; 11 December) ran fourteen of the daemons, plus today's root <code>bedside</code>, for 60 s sampled every 2 s; the whiskers are three 20-second sub-windows. Windows counts CPU time in 15.6 ms ticks, so over 60 s one tick is 0.026 points and a sub-window resolves only 0.078: Go (0.052%, two ticks), Nim, Zig, Rust, C, C++, Odin, Kotlin/Native and Common Lisp (0.13 to 0.21%) and Python (0.23%) are a tie within a few ticks. The JVM ports (0.31 to 0.34%), C# (0.47%) and TypeScript (0.70%) sit above it. C# runs on the .NET JIT there, because NativeAOT needs Microsoft's linker, which the user-level toolchain lacked. Root <code>bedside</code> measured 0.156%, the same as the Rust port. Memory on Windows is the working set, its nearest measure to RSS: Zig, Rust, C, C++, Odin and Nim use 8.5 to 9.2 MB, Go 13.7 MB, Kotlin/Native 16.1, Python 25.4, C# 31.6, TypeScript 38.1, Common Lisp 57.5, and the JVM ports 64 to 65 MB, counting the <code>cmd.exe</code> of their <code>.cmd</code> launcher (about 9 MB). Committed private memory ranks some ports differently: Go reserves 50 MB, TypeScript 93 MB and Common Lisp's SBCL heap 256 MB.</p>
   </div></details>
 
 </section>
@@ -180,6 +181,18 @@
     <p>Zig, Rust, C and C++ import 106k to 229k rows/s on every host, Odin, Nim, Swift and Objective-C 73k to 209k, Go 88k to 148k. C# and Kotlin/Native reach 68k to 148k, Java 54k to 113k, Kotlin/JVM and Common Lisp 42k to 78k, TypeScript 38k to 65k and Python 5k to 9k rows/s (9 to 15 s per day of 1-second data). Every port pays the same durable syncs: <code>F_FULLFSYNC</code> on macOS, <code>fsync</code> on Linux. The Raspberry Pi, writing to an SD card, imports 31k to 41k rows/s in the compiled ports and 2k in Python. <code>--dump</code> (in the tables) takes 2.6 s in every compiled port on every host, the Pi included: a floor common to all ports.</p>
   </div></details>
 
+  <div id="win-lat">
+  <h3>Windows 11</h3>
+  <p class="takeaway">Every native executable answers a one-shot command in 15 to 19 ms on Windows, mostly process creation. TypeScript takes 42 ms, Common Lisp and C# about 70 ms, Python 92 ms and the JVM ports 122 to 181 ms.</p>
+  <div class="chart"><p class="chart-title">Windows 11: one-shot commands, ms (lower is better)</p><div id="c-lat-win"></div></div>
+  <div id="t-lat-win"></div>
+  <details class="notes"><summary>How it was measured, and the detailed reading</summary>
+  <div class="notes-body">
+    <p>Each command ran 5 times against the port's own scratch daemon, which had been running for only a few minutes. <code>export</code> and <code>summary --since 1h</code> therefore cover a few minutes of each port's own data (15 to 59 kB of export output, different per port), so they time start-up plus a little work and are not comparable with the one-day export above. All 375 runs exited 0.</p>
+    <p>Zig, Rust, C, C++, Odin, Go, Nim, Kotlin/Native and root <code>bedside</code> answer <code>status</code> in 16.6 to 19.0 ms and <code>fsck</code> in 15 to 18 ms; on Windows most of that is <code>CreateProcess</code> and the DLL loader. Root <code>bedside</code> is quickest at <code>export</code> and <code>summary</code> (21 ms), the other compiled ports take 24 to 28 ms, Kotlin/Native 34 ms and Go 41 ms. TypeScript answers <code>status</code> in 42 ms, Common Lisp in 70 ms, C# (on the JIT) in 73 ms, Python in 92 ms, and Kotlin/JVM and Java in 122 and 181 ms with an ahead-of-time class cache. <code>--dump</code> takes 2.6 s in the native ports and TypeScript and 2.8 s in C#, Java, Kotlin/JVM, Common Lisp and Python: the same wait for live samples as on the other hosts.</p>
+  </div></details>
+  </div>
+
 </section>
 
 <section id="size" aria-labelledby="size-h">
@@ -189,14 +202,14 @@
   <div id="t-size"></div>
   <details class="notes"><summary>How it was measured, and the detailed reading</summary>
   <div class="notes-body">
-    <p>C stays near 0.5 MB; Objective-C, C++ and Nim sit near 1 MB; Rust, Zig, Odin and Swift on macOS at 1.2 to 1.8 MB; C# (NativeAOT) and Kotlin/Native at 2.6 to 3.3 MB; Go at about 5 MB. Common Lisp ships its whole SBCL image, 46 MB. Swift on Linux bundles an 8.7 MB runtime, Objective-C on Linux needs a hand-built GNUstep, the JVM ports need a JDK (about 300 MB), and Python and TypeScript need 60 to 100 MB runtimes. Every implementation uses only its standard library except Rust's single <code>libc</code> crate. Most arm64 binaries on the Raspberry Pi are slightly smaller than gpu-box's x86-64 ones (C 0.46 MB, Zig 1.57 MB, Go 4.6 MB, Swift 8.0 MB); Common Lisp's image is 47.1 MB.</p>
+    <p>C stays near 0.5 MB; Objective-C, C++ and Nim sit near 1 MB; Rust, Zig, Odin and Swift on macOS at 1.2 to 1.8 MB; C# (NativeAOT) and Kotlin/Native at 2.6 to 3.3 MB; Go at about 5 MB. Common Lisp ships its whole SBCL image, 46 MB. Swift on Linux bundles an 8.7 MB runtime, Objective-C on Linux needs a hand-built GNUstep, the JVM ports need a JDK (about 300 MB), and Python and TypeScript need 60 to 100 MB runtimes. Every implementation uses only its standard library except Rust's single <code>libc</code> crate. Most arm64 binaries on the Raspberry Pi are slightly smaller than gpu-box's x86-64 ones (C 0.46 MB, Zig 1.57 MB, Go 4.6 MB, Swift 8.0 MB); Common Lisp's image is 47.1 MB. On Windows 11 the self-contained executables run from 0.74 MB (C) through Nim 1.35, Rust 1.51, Odin and C++ 1.74, Zig 2.04 and Kotlin/Native 3.19 to Go 7.2 MB, built with user-level toolchains (Zig's <code>cc</code> for C and C++, MinGW-w64 for the rest); Common Lisp's image is 46.5 MB and TypeScript's Bun executable 116 MB. C# is a 0.16 MB apphost that needs the .NET 10 runtime, since NativeAOT needs Microsoft's linker. Root <code>bedside.exe</code> is 2.43 MB.</p>
   </div></details>
 
 </section>
 
 <div class="notes-part" id="notes">
 <h2 class="part-h">How it was measured</h2>
-<p class="takeaway">Sixteen implementations of one monitor, each producing output byte-identical to the Zig reference, ran side by side on four machines and were measured in the same windows. On CPU the compiled ports (Zig, Rust, C, C++, Odin, Nim, Swift and Objective-C) tie on every host: their differences are smaller than the noise. C#, Go, Kotlin/Native and Common Lisp sit just above the tie, and the JVM ports, Python and TypeScript well above it. Memory and start-up separate them further, and every gap widens on a slow machine like the Raspberry Pi.</p>
+<p class="takeaway">Sixteen implementations of one monitor, each producing output byte-identical to the Zig reference, ran side by side on four machines and were measured in the same windows; fourteen of them were also run natively on Windows 11. On CPU the compiled ports (Zig, Rust, C, C++, Odin, Nim, Swift and Objective-C) tie on every host: their differences are smaller than the noise. C#, Go, Kotlin/Native and Common Lisp sit just above the tie, and the JVM ports, Python and TypeScript well above it. Memory and start-up separate them further, and every gap widens on a slow machine like the Raspberry Pi.</p>
 </div>
 
 <section id="even" aria-labelledby="even-h">
@@ -224,6 +237,7 @@
         <tr><th scope="row">gpu-box</th><td>AMD Ryzen 5 5600X (6C/12T), 64 GB, RTX 3090 + RAPL helper</td><td>Arch Linux, kernel 7.2</td><td>shared: load 27 to 44, other users' Python and Chromium jobs and a VM</td></tr>
         <tr><th scope="row">nas</th><td>AMD Ryzen 3 PRO 5350GE APU (4C/8T), 32 GB, ZFS</td><td>Arch Linux, kernel 7.2</td><td>shared: load 7 to 16</td></tr>
         <tr><th scope="row">Raspberry Pi 4 (arm64)</th><td>Broadcom BCM2711, 4x Cortex-A72 at 1.5 GHz, 4 GB, SD-card root, one thermal sensor, no GPU or RAPL</td><td>Debian 13</td><td>quiet: load 0.05 to 1.9, never throttled (38 to 45 °C)</td></tr>
+        <tr><th scope="row">Windows 11 (i7-13700K)</th><td>Intel Core i7-13700K (16 cores, 24 threads), 32 GB</td><td>Windows 11 Pro, build 26300, no WSL</td><td>not recorded</td></tr>
       </tbody>
     </table>
   </div>
@@ -232,6 +246,7 @@
       <li><strong>Installed, side by side.</strong> Each implementation ran as its own LaunchAgent (macOS) or systemd user unit (Linux), all with <code>Nice=5</code> and no other scheduling weights, separate data directories, sockets and TCP ports, and every daemon sampling once a second. The daemons ran for over 80 minutes before the first window, and all sixteen were measured in the same windows, split into sub-windows whose spread the whiskers show.</li>
       <li><strong>Busy hosts.</strong> Three of the hosts carried other work, with their load shown above each chart. Because all sixteen shared every window, compare implementations within a window. CPU time is largely insensitive to load; wall-clock latencies absorb load noise below about 25%.</li>
       <li><strong>The Raspberry Pi</strong> runs binaries built in arm64 Debian containers on the Mac, with the CPU governor at <code>performance</code>. Its toolchains differ where they had to: GCC 14.2, clang 23 for Objective-C (Debian's clang 19 crashed in the LTO link), Kotlin/Native built under Rosetta, and Debian's Python 3.13. Running there found four arm64 bugs in C#, Java, Kotlin/JVM and Common Lisp, all fixed before these numbers (<a href="shootout-dev.html#correctness">parity</a>). The Pi is not part of the fleet, so the fleet charts have no Pi panel.</li>
+      <li><strong>Windows 11</strong> was measured separately, at 16:00 PST on 11 December, by <a href="https://github.com/theontho/bedside/blob/main/tools/shootout/win_shootout.py">win_shootout.py</a>: every daemon launched side by side as a plain process (not a service) with its own data directory and named pipe (a Unix socket for the two Kotlin builds), a 60 s idle window sampled every 2 s, then the latency commands. Toolchains were installed without administrator rights or Visual Studio, so C# ran as a framework-dependent apphost on the JIT rather than NativeAOT, and Swift and Objective-C could not be built. Windows has no RAPL, SMC or job tracker in any port, as in <code>bedside</code> itself. Full report: <a href="https://github.com/theontho/bedside/blob/main/docs/SHOOTOUT-WINDOWS.md">docs/SHOOTOUT-WINDOWS.md</a>.</li>
       <li>On gpu-box the Python daemon runs on a copied interpreter so its power-reading helper can read the CPU's energy counters, as every other daemon's does.</li>
       <li>The charts read the <code>*-dec11.csv</code> files in <a href="https://github.com/theontho/bedside/tree/main/docs/shootout">docs/shootout/</a>. Full tables, earlier runs and reproduction scripts are in <a href="https://github.com/theontho/bedside/blob/main/docs/SHOOTOUT.md">docs/SHOOTOUT.md</a>.</li>
     </ul>
@@ -311,6 +326,6 @@
     <p>Measured 10 to 11 December 2026.</p>
   </div>
 </footer>
-<script src="app.js?v=13" defer></script>
+<script src="app.js?v=14" defer></script>
 </body>
 </html>

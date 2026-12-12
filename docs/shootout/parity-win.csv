@@ -1,0 +1,16 @@
+target,passed,total,version,daemon_ready,status,dump_160x48,dump_80x24,export_csv,summary,fsck,cross_fsck,version_str
+bedside,9,9,ok,ok,ok,ok,ok,ok,ok,ok,ok,bedside 0.2.0
+rust,9,9,ok,ok,ok,ok,ok,ok,ok,ok,ok,vitals 0.1.0
+zig,9,9,ok,ok,ok,ok,ok,ok,ok,ok,ok,vitals 0.1.0
+c,9,9,ok,ok,ok,ok,ok,ok,ok,ok,ok,vitals 0.1.0 (vitals-c)
+cpp,9,9,ok,ok,ok,ok,ok,ok,ok,ok,ok,vitals 0.1.0 (vitals-cpp)
+go,9,9,ok,ok,ok,ok,ok,ok,ok,ok,ok,vitals 0.1.0 (go)
+odin,9,9,ok,ok,ok,ok,ok,ok,ok,ok,ok,vitals 0.1.0 (odin)
+nim,9,9,ok,ok,ok,ok,ok,ok,ok,ok,ok,vitals 0.1.0 (vitals-nim)
+csharp,9,9,ok,ok,ok,ok,ok,ok,ok,ok,ok,vitals 0.1.0
+java,9,9,ok,ok,ok,ok,ok,ok,ok,ok,ok,vitals 0.1.0
+kotlin-jvm,9,9,ok,ok,ok,ok,ok,ok,ok,ok,ok,vitals 0.1.0 (vitals-ktjvm)
+kotlin-native,9,9,ok,ok,ok,ok,ok,ok,ok,ok,ok,vitals 0.1.0 (vitals-kt)
+ts,9,9,ok,ok,ok,ok,ok,ok,ok,ok,ok,vitals 0.1.0
+lisp,9,9,ok,ok,ok,ok,ok,ok,ok,ok,ok,vitals 0.1.0
+python,9,9,ok,ok,ok,ok,ok,ok,ok,ok,ok,vitals 0.1.0

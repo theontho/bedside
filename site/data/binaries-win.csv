@@ -1,0 +1,16 @@
+target,binary_path,bytes,kb,mb
+bedside,target/release/bedside.exe,2433536,2376.5,2.321
+rust,testlangs/rust/target/release/vitals-rs.exe,1508352,1473.0,1.438
+zig,testlangs/zig/zig-out/bin/vitals-zig.exe,2043392,1995.5,1.949
+c,testlangs/c/build/vitals-c.exe,743936,726.5,0.709
+cpp,testlangs/cpp/build/vitals-cpp.exe,1740288,1699.5,1.66
+go,testlangs/go/build/vitals-go.exe,7221248,7052.0,6.887
+odin,testlangs/odin/build/vitals-odin.exe,1737216,1696.5,1.657
+nim,testlangs/nim/build/vitals-nim.exe,1348608,1317.0,1.286
+csharp,testlangs/csharp/src/bin/Release/net10.0/publish/vitals-cs.exe,162304,158.5,0.155
+java,testlangs/java/build/vitals-java.jar,597702,583.7,0.57
+kotlin-jvm,testlangs/kotlin/build/ktjvm/vitals-ktjvm.jar,2935223,2866.4,2.799
+kotlin-native,testlangs/kotlin/build/bin/mingwX64/releaseExecutable/vitals-kt.exe,3188736,3114.0,3.041
+ts,testlangs/ts/dist/vitals-ts.exe,115714560,113002.5,110.354
+lisp,testlangs/lisp/build/vitals-lisp.exe,46535576,45444.9,44.38
+python,,,,
