@@ -38,6 +38,9 @@ fn main() {
         info.interval().unwrap_or(1.0),
     );
 
+    // a sample comes every interval: wait for one a little longer than that
+    let every = info.interval().unwrap_or(1.0).clamp(1.0, 3600.0);
+    client.set_timeout_ms((every * 2000.0) as u32 + 5000);
     let mut live = client.subscribe().unwrap_or_else(|e| fail(&addr, e));
     for _ in 0..count {
         let s = live.next().unwrap_or_else(|e| fail(&addr, e));

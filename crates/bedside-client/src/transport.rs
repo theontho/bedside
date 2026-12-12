@@ -128,13 +128,17 @@ impl Stream {
     }
 }
 
-/// Connect to "unix:/path", "/path", "./path" (the local socket; on
+/// Connect to `unix:PATH` (any path), `/path`, `./path` (the local socket; on
 /// Windows also a pipe name or a drive path) or `host[:port]` (TCP, default
 /// port 7777; needs the `remote` feature). TCP connects time out after 3 s
 /// per address.
 pub fn connect(addr: &str) -> io::Result<Stream> {
-    let path = addr.strip_prefix("unix:").unwrap_or(addr);
-    if is_socket_path(path) {
+    // `unix:` names the local transport whatever the path looks like
+    let (path, local) = match addr.strip_prefix("unix:") {
+        Some(p) => (p, true),
+        None => (addr, false),
+    };
+    if local || is_socket_path(path) {
         return LocalStream::connect(path).map(Stream::Local);
     }
     if !cfg!(feature = "remote") {
@@ -152,4 +156,14 @@ pub fn connect(addr: &str) -> io::Result<Stream> {
         }
     }
     Err(last)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    /// `unix:` selects the local socket even for a bare relative path.
+    #[test]
+    fn unix_prefix_is_local() {
+        let e = super::connect("unix:no-such-bedside-socket").err().unwrap();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+    }
 }

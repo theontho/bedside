@@ -129,11 +129,21 @@ impl Client {
     /// History of `names` over `[start, end)` (Unix seconds) in buckets of
     /// `step` seconds; the daemon answers from its finest tier that covers
     /// the range. A range the daemon would refuse fails here, without a
-    /// round trip, with the error it would send (`BadRange`, `TooLarge`).
+    /// round trip, with the error it would send (`BadRange`, `TooLarge`);
+    /// so does a request the protocol cannot carry (more than 65535 names,
+    /// a name over 65535 bytes, a frame over [`proto::MAX_REQUEST`]), as
+    /// `TooLarge`.
     pub fn history(&mut self, start: i64, end: i64, step: u32, names: &[&str]) -> Result<RFrame, ConnError> {
         proto::check_query(start, end, step, names).map_err(|e| ConnError::Server(e.to_string()))?;
+        let too_large = || ConnError::Server("TooLarge".into());
+        if names.len() > u16::MAX as usize || names.iter().any(|n| n.len() > u16::MAX as usize) {
+            return Err(too_large());
+        }
         let mut b = Vec::new();
         proto::encode_query(&mut b, start, end, step, names);
+        if b.len() - 4 > proto::MAX_REQUEST as usize {
+            return Err(too_large());
+        }
         self.conn.send(&b)?;
         let (ty, p) = self.conn.await_any(&[resp::RESULT, resp::COMPACT], self.timeout_ms)?;
         Ok(proto::decode_any(ty, &p)?)
@@ -188,7 +198,10 @@ impl Subscription {
     }
 
     /// Wait for the next sample (up to the client's timeout; a sample comes
-    /// every sampling interval). A new directory on the way is taken in.
+    /// every sampling interval, the info's `interval`, so set the timeout
+    /// above it with [`Client::set_timeout_ms`] before subscribing to a
+    /// daemon that samples less often than every few seconds). A new
+    /// directory on the way is taken in.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Sample<'_>, ConnError> {
         loop {
@@ -286,6 +299,12 @@ mod tests {
         let h = c.history(1000, 1060, 30, &["cpu"]).unwrap();
         assert_eq!((h.nb, h.find("cpu").unwrap().avg(0), h.find("cpu").unwrap().avg(1)), (2, None, Some(25.5)));
         assert!(matches!(c.history(10, 5, 30, &["cpu"]), Err(ConnError::Server(e)) if e == "BadRange"));
+        let many = vec!["cpu"; 65536];
+        assert!(matches!(c.history(1000, 1001, 1, &many), Err(ConnError::Server(e)) if e == "TooLarge"));
+        let long = "x".repeat(65536);
+        assert!(matches!(c.history(1000, 1001, 1, &[&long]), Err(ConnError::Server(e)) if e == "TooLarge"));
+        let big = vec!["x".repeat(60000).leak() as &str; 20];
+        assert!(matches!(c.history(1000, 1001, 1, &big), Err(ConnError::Server(e)) if e == "TooLarge"));
         let mut s = c.subscribe().unwrap();
         let x = s.next().unwrap();
         assert_eq!((x.time(), x.get("cpu"), x.get("mem.used"), x.get("gpu")), (1100, Some(12.5), Some(4096.0), None));
