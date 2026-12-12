@@ -16,22 +16,13 @@ pub const IS_MACOS: bool = cfg!(target_os = "macos");
 pub const IS_WINDOWS: bool = cfg!(windows);
 
 // ---------------------------------------------------------------- sockets and poll
-// One set of names for both families. The local connection to the daemon
-// is a Unix socket on Unix and a named pipe on Windows (crate::win::pipe);
-// the loops wait with poll(2), or WSAPoll on Windows (crate::win::net).
-
-#[cfg(unix)]
-pub use libc::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT};
-#[cfg(unix)]
-pub use std::os::fd::{AsRawFd, RawFd};
-#[cfg(unix)]
-pub use std::os::unix::net::{UnixListener as LocalListener, UnixStream as LocalStream};
-#[cfg(unix)]
-pub type PollFd = libc::pollfd;
-#[cfg(windows)]
-pub use crate::win::net::{AsRawFd, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, RawFd};
-#[cfg(windows)]
-pub use crate::win::pipe::{LocalListener, LocalStream};
+// One set of names for both families, from bedside-client's transport
+// (shared by the daemon and every client). The local connection to the
+// daemon is a Unix socket on Unix and a named pipe on Windows; the loops
+// wait with poll(2), or WSAPoll on Windows.
+pub use bedside_client::transport::{
+    AsRawFd, LocalListener, LocalStream, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, RawFd, is_socket_path, poll, pollfd,
+};
 
 // ---------------------------------------------------------------- file metadata
 // The Unix extension traits, and on Windows the same methods from what
@@ -143,29 +134,6 @@ pub fn uid() -> u32 {
     return unsafe { libc::getuid() };
     #[cfg(windows)]
     return 0;
-}
-
-/// A pollfd waiting for `events` on `fd` (a negative fd is skipped).
-pub fn pollfd(fd: RawFd, events: i16) -> PollFd {
-    PollFd { fd, events, revents: 0 }
-}
-
-/// poll(2) / WSAPoll over `fds`; the number ready, or < 0 on error.
-pub fn poll(fds: &mut [PollFd], timeout_ms: i32) -> i32 {
-    #[cfg(unix)]
-    // SAFETY: fds is a valid, initialized pollfd slice.
-    return unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
-    #[cfg(windows)]
-    return crate::win::net::poll(fds, timeout_ms);
-}
-
-/// True when `addr` names a Unix socket path rather than "host[:port]":
-/// absolute or ./relative, and on Windows a drive or UNC path too.
-pub fn is_socket_path(addr: &str) -> bool {
-    let b = addr.as_bytes();
-    addr.starts_with('/')
-        || addr.starts_with('.')
-        || (IS_WINDOWS && (addr.starts_with('\\') || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))))
 }
 
 /// Owner-only permissions for a new file (Unix 0600; on Windows files under
@@ -631,12 +599,7 @@ pub struct Tm {
     pub sec: u32,
 }
 
-/// Times from disk or the network outside ±2^62 s cannot be real and would
-/// overflow slot arithmetic (start + i * interval); callers skip them.
-pub const SANE_TIME: i64 = 1 << 62;
-pub fn sane_time(t: i64) -> bool {
-    t > -SANE_TIME && t < SANE_TIME
-}
+pub use bedside_proto::{SANE_TIME, sane_time};
 
 /// The longest prefix of `s` of at most `max` bytes that does not end in the
 /// middle of a UTF-8 sequence.

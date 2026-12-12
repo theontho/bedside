@@ -3,7 +3,6 @@
 pub mod console;
 pub mod ffi;
 pub mod net;
-pub mod pipe;
 pub mod procs;
 
 use ffi::*;

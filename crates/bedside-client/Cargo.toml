@@ -1,0 +1,36 @@
+[package]
+name = "bedside-client"
+description = "A client for the bedside system monitor's daemon: connect over its local socket or pipe, or over TCP with a token, and read live samples, history and host info"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/bedside-client"
+readme = "README.md"
+keywords = ["bedside", "system-monitor", "metrics", "client", "monitoring"]
+categories = ["network-programming", "os"]
+include = ["/src/**/*.rs", "/examples/*.rs", "/README.md", "/LICENSE", "/Cargo.toml"]
+
+[features]
+default = ["remote"]
+# TCP connections to other hosts ("host[:port]") and the token handshake
+# (HMAC-SHA256). Without it, only the local socket or pipe.
+remote = ["dep:hmac", "dep:sha2"]
+
+[dependencies]
+bedside-proto.workspace = true
+hmac = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+
+# poll(2) and geteuid(2)
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[[example]]
+name = "remote_viewer"
+required-features = ["remote"]
+
+[lints]
+workspace = true

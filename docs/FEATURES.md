@@ -14,7 +14,7 @@ cargo build --release --no-default-features --features agents    # a daemon that
 | `agents` | Coding-agent log tracking (`src/agents`): token and cost counting, prices, `bedside agents`, `agents-backfill`, `prices`, and the TUI's agents views |
 | `jobs` | agent-coord job tracking (`src/jobs.rs`, job GPU use): `bedside jobs` and the TUI's jobs views. Agent sessions are linked to jobs only when both `agents` and `jobs` are built in |
 | `tui` | The terminal UI (`bedside` with no command, `import-btop`) |
-| `net` | The TCP API with token (HMAC) authentication, remote hosts (`--host`, TCP `[hosts]` entries), `bedside token`, and the TUI's fleet view. Pulls in the `hmac` and `sha2` crates |
+| `net` | The TCP API with token (HMAC) authentication, remote hosts (`--host`, TCP `[hosts]` entries), `bedside token`, and the TUI's fleet view. Turns on bedside-client's `remote` feature, which pulls in the `hmac` and `sha2` crates |
 | `storage` | The on-disk store: chunk files, the WAL, rollups, `[budget]`, the query cache, and reading the files when no daemon runs (`summary`, `export`, `show`, `fsck`) |
 
 Without any feature, bedside is the collector and daemon with its local API
@@ -68,3 +68,28 @@ disk (`src/live.rs`):
   read their own state files, still work), `status` says it cannot show disk
   use, and `fsck`, `chunk-stats`, `recode` and
   `fuzz-chunks` are left out.
+
+## Crates
+
+bedside is a Cargo workspace of three crates, published together with one
+version (#119):
+
+| Crate | Contents | Features |
+|---|---|---|
+| `bedside` | The program (the package at the root, `src/`): the daemon, collectors, store, TUI, CLI, agents and jobs, as modules | the ones above |
+| `bedside-proto` (`crates/bedside-proto`) | The wire protocol (docs/PROTOCOL.md): frames, request and answer codecs, history query results, query limits (`check_query`), info keys, the token handshake's messages; the byte codecs (`Put`, `Reader`) the store shares. No I/O, no dependencies | |
+| `bedside-client` (`crates/bedside-client`) | A client of the daemon: the local socket or pipe and TCP, the buffered frame connection, the token handshake (client half) and the HMAC, and a blocking `Client` for info, history and live samples. Depends on `bedside-proto`, `libc` (Unix), and with `remote` on `hmac` and `sha2` | `remote` (default): TCP and the token handshake |
+
+The program uses the two library crates for everything it shares with
+other clients: its TUI, fleet view and CLI connect, authenticate and read
+frames with bedside-client, and the daemon's streams, polling and named
+pipe are bedside-client's too, so there is one implementation of each. Its
+`crate::proto`, `crate::auth` and `crate::sys` re-export what they need, so
+the rest of the program names them as before.
+
+Build and test from the root: `cargo build` builds the program
+(`target/release/bedside` is where it always was); `cargo test
+--workspace` and `cargo clippy --workspace` cover all three crates.
+`cargo package --workspace` (CI's `package` job) packages and builds each
+crate from its package alone, in publishing order; release.yml publishes
+them in that order on a `v*` tag.

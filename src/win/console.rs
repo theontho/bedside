@@ -4,7 +4,7 @@
 //! on a socket, so the TUI polls the keyboard, its wake-up socket and its
 //! connections with one WSAPoll as it does with poll(2) on Unix.
 use super::ffi::*;
-use super::pipe::LocalStream;
+use crate::sys::LocalStream;
 use std::io::Write;
 use std::sync::atomic::{AtomicU32, Ordering};
 

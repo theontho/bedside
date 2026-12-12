@@ -1,0 +1,869 @@
+//! The wire protocol of the [bedside](https://github.com/theontho/bedside)
+//! system monitor's daemon: frames, the request and answer codecs, history
+//! query results, the limits a query must keep, and the token handshake's
+//! messages. The full description is
+//! [docs/PROTOCOL.md](https://github.com/theontho/bedside/blob/main/docs/PROTOCOL.md).
+//!
+//! This crate does no I/O and has no dependencies. To talk to a daemon, use
+//! [`bedside-client`](https://docs.rs/bedside-client), which is built on it.
+//!
+//! # Frames
+//!
+//! Both directions carry frames: a `u32` little-endian length `N`, then `N`
+//! bytes: a `u8` type and the payload. All integers are little-endian;
+//! strings (`str16`) are a `u16` length and UTF-8 bytes.
+//!
+//! ```
+//! use bedside_proto::{self as proto, req};
+//!
+//! // ask for the daemon's info and subscribe to live samples
+//! let mut out = Vec::new();
+//! proto::simple(&mut out, req::INFO);
+//! proto::simple(&mut out, req::SUBSCRIBE);
+//! // a history query: CPU and memory over an hour, 60 s buckets
+//! proto::encode_query(&mut out, 1_800_000_000, 1_800_003_600, 60, &["cpu", "mem.used"]);
+//! assert_eq!(&out[..5], &[1, 0, 0, 0, b'i']);
+//! assert!(proto::check_query(1_800_000_000, 1_800_003_600, 60, &["cpu", "mem.used"]).is_ok());
+//! ```
+//!
+//! # Versions
+//!
+//! The protocol's version is [`VERSION`], announced in the info (`proto=`).
+//! This crate's own version follows bedside's: it is released with each
+//! bedside version, and its API may change between minor versions until 1.0.
+#![warn(missing_docs)]
+
+pub mod auth;
+pub mod codec;
+pub mod info;
+pub mod query;
+
+use codec::{Corrupt, Put, Reader};
+pub use query::{Agg, QueryResult, SeriesResult};
+
+/// Largest frame a daemon sends (length field; type and payload).
+pub const MAX_FRAME: u32 = 16 << 20;
+/// Largest frame a daemon accepts from a client.
+pub const MAX_REQUEST: u32 = 1 << 20;
+/// The protocol version (`proto=` in the info).
+///
+/// 2: TCP authentication (`a`/`A`, `h`/`K`; see [`auth`])
+/// 3: the history query is `c`, answered by `C` (packed buckets), or by
+/// `R` when that is no larger; `q` is gone
+pub const VERSION: u32 = 3;
+/// Most buckets one query may ask for.
+pub const MAX_BUCKETS: u64 = 200_000;
+/// Default TCP port of bedside.
+pub const PORT_DEFAULT: u16 = 7777;
+/// A missing value in `L` frames and empty buckets of `R` and `C`.
+pub const NONE: i32 = i32::MIN;
+
+/// Times outside ±2^62 s cannot be real and would overflow slot arithmetic
+/// (start + i * interval); see [`sane_time`].
+pub const SANE_TIME: i64 = 1 << 62;
+
+/// Whether `t` (Unix seconds, from disk or the network) is within
+/// ±[`SANE_TIME`].
+pub fn sane_time(t: i64) -> bool {
+    t > -SANE_TIME && t < SANE_TIME
+}
+
+/// Request types (client to daemon).
+pub mod req {
+    /// no payload: the daemon's info (answer `I`)
+    pub const INFO: u8 = b'i';
+    /// no payload: live samples (answer `D`, then `L` every sample)
+    pub const SUBSCRIBE: u8 = b's';
+    /// history: the answer is `C`, or `R` when that is no larger
+    pub const QUERY: u8 = b'c';
+    /// i64 since, optional u8 flags: agent-coord jobs (answer `J`, JSON)
+    pub const JOBS: u8 = b'j';
+    /// str16 key: one job's series (answer `C` or `R`)
+    pub const JOB_SERIES: u8 = b'k';
+    /// u8 sort key, u16 rows: top processes (answer `P`, text)
+    pub const PROCS: u8 = b'p';
+    /// no payload: sensor list (answer `N`, text)
+    pub const SENSORS: u8 = b'n';
+    /// i64 since, u8 flags: coding agents (answer `G`, JSON)
+    pub const AGENTS: u8 = b'g';
+    /// no payload: re-read `[retention]` and `[budget]` from the daemon's
+    /// config file (answer `O`, text). Local socket or pipe only: a TCP
+    /// client gets `E` "LocalOnly".
+    pub const RELOAD: u8 = b'l';
+}
+
+/// `g` flags: leave out session ids, paths, branches and titles.
+pub const AGENTS_NO_DETAILS: u8 = 1;
+/// `g` flag: add `periods` (per-kind totals for today, yesterday, the last
+/// 7 and 30 days); daemons without it answer as before
+pub const AGENTS_PERIODS: u8 = 2;
+/// `g` flags: leave a kind of token out of the rates (tokens per minute
+/// and the graphs). An older daemon ignores them and counts every kind.
+pub const AGENTS_SKIP_INPUT: u8 = 0x10;
+/// `g` flag: leave cached input tokens out of the rates.
+pub const AGENTS_SKIP_CACHED: u8 = 0x20;
+/// `g` flag: leave output tokens out of the rates.
+pub const AGENTS_SKIP_OUTPUT: u8 = 0x40;
+/// `g` flags: every `AGENTS_SKIP_*` flag.
+pub const AGENTS_SKIP: u8 = AGENTS_SKIP_INPUT | AGENTS_SKIP_CACHED | AGENTS_SKIP_OUTPUT;
+
+/// Answer types (daemon to client).
+pub mod resp {
+    /// text, `key=value` lines (see [`crate::info`])
+    pub const INFO: u8 = b'I';
+    /// u32 generation, u16 n, n × (str16 name, u32 scale): the live series
+    pub const DIRECTORY: u8 = b'D';
+    /// i64 t, u16 n, n × i32 value: one live sample (see [`crate::decode_live`])
+    pub const LIVE: u8 = b'L';
+    /// a history answer, one 16-byte bucket after another
+    pub const RESULT: u8 = b'R';
+    /// a history answer, packed buckets
+    pub const COMPACT: u8 = b'C';
+    /// JSON: agent-coord jobs
+    pub const JOBS: u8 = b'J';
+    /// text: an error name, instead of the expected answer
+    pub const ERR: u8 = b'E';
+    /// text: top processes
+    pub const PROCS: u8 = b'P';
+    /// text: sensors
+    pub const SENSORS: u8 = b'N';
+    /// JSON: coding agents
+    pub const AGENTS: u8 = b'G';
+    /// text: the retention and budgets now in use
+    pub const RELOADED: u8 = b'O';
+}
+
+/// Start a frame of `ty` in `b`; returns the offset to pass to `end`.
+pub fn begin(b: &mut Vec<u8>, ty: u8) -> usize {
+    let at = b.len();
+    b.u32le(0);
+    b.push(ty);
+    at
+}
+
+/// Finish the frame started at `at` by [`begin`]: write its length.
+pub fn end(b: &mut [u8], at: usize) {
+    let n = (b.len() - at - 4) as u32;
+    b[at..at + 4].copy_from_slice(&n.to_le_bytes());
+}
+
+/// A complete frame with an empty payload.
+pub fn simple(b: &mut Vec<u8>, ty: u8) {
+    let at = begin(b, ty);
+    end(b, at);
+}
+
+/// Append `s` as a str16 (cut at 65535 bytes).
+pub fn str16(b: &mut Vec<u8>, s: &str) {
+    bytes16(b, s.as_bytes())
+}
+
+/// str16 of raw bytes (cut at 65535).
+fn bytes16(b: &mut Vec<u8>, s: &[u8]) {
+    let n = s.len().min(65535);
+    b.u16le(n as u16);
+    b.extend_from_slice(&s[..n]);
+}
+
+/// Read a str16; Corrupt when it is not UTF-8.
+pub fn read_str16<'a>(r: &mut Reader<'a>) -> Result<&'a str, Corrupt> {
+    let n = r.u16le()? as usize;
+    std::str::from_utf8(r.take(n)?).map_err(|_| Corrupt)
+}
+
+/// `v` as an i32, clamped so that it never reads as [`NONE`].
+pub fn clamp32(v: i64) -> i32 {
+    v.clamp(i32::MIN as i64 + 1, i32::MAX as i64) as i32
+}
+
+/// Encode a query result ('R').
+pub fn encode_result(b: &mut Vec<u8>, res: &QueryResult) {
+    encode_result_raw(b, res, None)
+}
+
+/// The header `R` and `C` share: start, step, bucket count, tier, number
+/// of series.
+fn write_result_head(b: &mut Vec<u8>, res: &QueryResult) {
+    b.i64le(res.start);
+    b.u32le(res.step);
+    b.u32le(res.nb as u32);
+    str16(b, &res.tier);
+    b.u16le(res.series.len() as u16);
+}
+
+/// What starts each series in `R` and `C`: its name (the request's raw
+/// bytes when given, so a name that is not UTF-8 is echoed back) and its
+/// scale (0 goes out as 1).
+fn write_series_head(b: &mut Vec<u8>, s: &SeriesResult, raw: Option<&[u8]>) {
+    bytes16(b, raw.unwrap_or(s.name.as_bytes()));
+    b.u32le(if s.scale == 0 { 1 } else { s.scale });
+}
+
+/// As `encode_result`, with each series named by the request's raw bytes.
+pub fn encode_result_raw(b: &mut Vec<u8>, res: &QueryResult, raw: Option<&[&[u8]]>) {
+    let at = begin(b, resp::RESULT);
+    write_result_head(b, res);
+    for (i, s) in res.series.iter().enumerate() {
+        write_series_head(b, s, raw.and_then(|r| r.get(i)).copied());
+        for a in &s.aggs {
+            let bk = Bucket::of(a);
+            b.i32le(bk.n);
+            b.i32le(bk.min);
+            b.i32le(bk.avg);
+            b.i32le(bk.max);
+        }
+    }
+    end(b, at);
+}
+
+/// The size of the `R` frame for `res` (type and payload, no length).
+fn result_len(res: &QueryResult, raw: Option<&[&[u8]]>) -> usize {
+    let names: usize = res.series.iter().enumerate().map(|(i, s)| raw.and_then(|r| r.get(i)).map_or(s.name.len(), |r| r.len())).sum();
+    1 + 8 + 4 + 4 + 2 + res.tier.len() + 2 + names + res.series.len() * (2 + 4 + res.nb * 16)
+}
+
+/// Answer a query (`c`, `k`): a `C` frame, or the `R` frame when that is
+/// not larger (so no answer exceeds the size `check_query` allows for `R`).
+///
+/// `C` has the header of `R`; each series is str16 name, u32 scale, u32 len,
+/// then `len` bytes: for each bucket with data, varint count of empty
+/// buckets before it, varint n, svarint avg minus the previous such
+/// bucket's avg (0 before the first), svarint avg - min, svarint max - avg;
+/// then the varint count of trailing empty buckets, if any.
+pub fn encode_result_compact(b: &mut Vec<u8>, res: &QueryResult, raw: Option<&[&[u8]]>) {
+    let at = begin(b, resp::COMPACT);
+    write_result_head(b, res);
+    for (i, s) in res.series.iter().enumerate() {
+        write_series_head(b, s, raw.and_then(|r| r.get(i)).copied());
+        let len_at = b.len();
+        b.u32le(0);
+        let mut empty = 0u64;
+        let mut prev = 0i64;
+        for a in &s.aggs {
+            let bk = Bucket::of(a);
+            if bk.n <= 0 {
+                empty += 1;
+                continue;
+            }
+            b.varint(empty);
+            empty = 0;
+            b.varint(bk.n as u64);
+            let avg = bk.avg as i64;
+            b.svarint(avg - prev);
+            b.svarint(avg - bk.min as i64);
+            b.svarint(bk.max as i64 - avg);
+            prev = avg;
+        }
+        if empty > 0 {
+            b.varint(empty);
+        }
+        let len = (b.len() - len_at - 4) as u32;
+        b[len_at..len_at + 4].copy_from_slice(&len.to_le_bytes());
+    }
+    if b.len() - at - 4 > result_len(res, raw) {
+        b.truncate(at);
+        encode_result_raw(b, res, raw);
+        return;
+    }
+    end(b, at);
+}
+
+/// One bucket of a history answer. Values are stored integers (real value
+/// = value / the series' scale); all three are [`NONE`] where `n` is 0.
+#[derive(Clone, Copy, Debug)]
+pub struct Bucket {
+    /// raw samples in the bucket
+    pub n: i32,
+    /// the smallest value
+    pub min: i32,
+    /// the n-weighted mean, rounded
+    pub avg: i32,
+    /// the largest value
+    pub max: i32,
+}
+
+impl Bucket {
+    /// A query bucket as the wire carries it.
+    pub fn of(a: &Agg) -> Bucket {
+        match a.avg() {
+            None => Bucket { n: 0, min: NONE, avg: NONE, max: NONE },
+            Some(avg) => Bucket { n: a.n.min(i32::MAX as i64) as i32, min: clamp32(a.min), avg: clamp32(avg.round() as i64), max: clamp32(a.max) },
+        }
+    }
+}
+
+/// One series of a history answer.
+#[derive(Debug)]
+pub struct RSeries {
+    /// the series name (docs/PROTOCOL.md, "Series")
+    pub name: String,
+    /// stored = real × scale
+    pub scale: u32,
+    /// `nb` buckets
+    pub b: Vec<Bucket>,
+}
+
+impl RSeries {
+    /// Real value of bucket i's average, if it has data.
+    pub fn avg(&self, i: usize) -> Option<f64> {
+        let bk = self.b.get(i)?;
+        if bk.n <= 0 { None } else { Some(bk.avg as f64 / self.scale.max(1) as f64) }
+    }
+}
+
+/// A decoded history answer (`R` or `C`).
+#[derive(Debug)]
+pub struct RFrame {
+    /// start of the first bucket, Unix seconds
+    pub start: i64,
+    /// bucket width, seconds
+    pub step: u32,
+    /// number of buckets in each series
+    pub nb: u32,
+    /// the storage tier the buckets came from (`raw`, `1m`, `15m`, `job`)
+    pub tier: String,
+    /// the series, in the order asked
+    pub series: Vec<RSeries>,
+}
+
+impl RFrame {
+    /// The series named `name`.
+    pub fn find(&self, name: &str) -> Option<&RSeries> {
+        self.series.iter().find(|s| s.name == name)
+    }
+    /// Lookup closure over bucket i (real values).
+    pub fn at(&self, i: usize) -> impl Fn(&str) -> Option<f64> + '_ {
+        move |name| self.find(name).and_then(|s| s.avg(i))
+    }
+
+    /// Convert an in-process query result (the file fallback of the CLI).
+    pub fn from_result(res: &QueryResult) -> RFrame {
+        let series = res
+            .series
+            .iter()
+            .map(|s| RSeries { name: s.name.clone(), scale: if s.scale == 0 { 1 } else { s.scale }, b: s.aggs.iter().map(Bucket::of).collect() })
+            .collect();
+        RFrame { start: res.start, step: res.step, nb: res.nb as u32, tier: res.tier.clone(), series }
+    }
+}
+
+/// Decode an 'R' payload (after the type byte).
+pub fn decode_result(payload: &[u8]) -> Result<RFrame, Corrupt> {
+    let mut r = Reader::new(payload);
+    let start = r.i64le()?;
+    let step = r.u32le()?;
+    let nb = r.u32le()?;
+    // no series means no bytes to check `nb` against, and clients loop over
+    // 0..nb: a daemon never sends more than a query may ask for
+    if nb as u64 > MAX_BUCKETS {
+        return Err(Corrupt);
+    }
+    let tier = read_str16(&mut r)?.to_string();
+    let ns = r.u16le()?;
+    let mut series = Vec::with_capacity(ns as usize);
+    for _ in 0..ns {
+        let name = read_str16(&mut r)?.to_string();
+        let scale = r.u32le()?;
+        if nb as u64 * 16 > r.rest() as u64 {
+            return Err(Corrupt);
+        }
+        let mut b = Vec::with_capacity(nb as usize);
+        for _ in 0..nb {
+            b.push(Bucket { n: r.i32le()?, min: r.i32le()?, avg: r.i32le()?, max: r.i32le()? });
+        }
+        series.push(RSeries { name, scale, b });
+    }
+    Ok(RFrame { start, step, nb, tier, series })
+}
+
+/// Decode a `C` frame (see `encode_result_compact`).
+pub fn decode_compact(payload: &[u8]) -> Result<RFrame, Corrupt> {
+    let mut r = Reader::new(payload);
+    let start = r.i64le()?;
+    let step = r.u32le()?;
+    let nb = r.u32le()?;
+    if nb as u64 > MAX_BUCKETS {
+        return Err(Corrupt);
+    }
+    let nb_us = nb as usize;
+    let tier = read_str16(&mut r)?.to_string();
+    let ns = r.u16le()?;
+    // gaps expand to empty buckets without costing wire bytes, so bound the
+    // total the way check_query bounds the answer on the server: the 'R'
+    // form of the same result (16 bytes a bucket) must fit in one frame
+    if ns as u64 * nb as u64 > MAX_FRAME as u64 / 16 {
+        return Err(Corrupt);
+    }
+    let mut series = Vec::with_capacity(ns as usize);
+    let empty = Bucket { n: 0, min: NONE, avg: NONE, max: NONE };
+    let i32_of = |v: Option<i64>| v.and_then(|v| i32::try_from(v).ok()).ok_or(Corrupt);
+    for _ in 0..ns {
+        let name = read_str16(&mut r)?.to_string();
+        let scale = r.u32le()?;
+        let len = r.u32le()? as usize;
+        let mut br = Reader::new(r.take(len)?);
+        let mut b = Vec::with_capacity(nb_us);
+        let mut prev = 0i64;
+        while b.len() < nb_us {
+            let gap = br.varint()?;
+            if gap > (nb_us - b.len()) as u64 {
+                return Err(Corrupt);
+            }
+            b.resize(b.len() + gap as usize, empty);
+            if b.len() == nb_us {
+                break;
+            }
+            let n = br.varint()?;
+            if n == 0 || n > i32::MAX as u64 {
+                return Err(Corrupt);
+            }
+            let avg = i32_of(prev.checked_add(br.svarint()?))?;
+            let min = i32_of((avg as i64).checked_sub(br.svarint()?))?;
+            let max = i32_of((avg as i64).checked_add(br.svarint()?))?;
+            prev = avg as i64;
+            b.push(Bucket { n: n as i32, min, avg, max });
+        }
+        if br.rest() != 0 {
+            return Err(Corrupt);
+        }
+        series.push(RSeries { name, scale, b });
+    }
+    Ok(RFrame { start, step, nb, tier, series })
+}
+
+/// Decode the answer to a query: `R` or `C`.
+pub fn decode_any(ty: u8, payload: &[u8]) -> Result<RFrame, Corrupt> {
+    match ty {
+        resp::RESULT => decode_result(payload),
+        resp::COMPACT => decode_compact(payload),
+        _ => Err(Corrupt),
+    }
+}
+
+/// A history query frame (`c`).
+pub fn encode_query(b: &mut Vec<u8>, start: i64, stop: i64, step: u32, names: &[&str]) {
+    let at = begin(b, req::QUERY);
+    b.i64le(start);
+    b.i64le(stop);
+    b.u32le(step);
+    b.u16le(names.len() as u16);
+    for n in names {
+        str16(b, n);
+    }
+    end(b, at);
+}
+
+/// A coding-agents request (`g`): per-day rows since `since` (0: none) and
+/// `AGENTS_*` flags.
+pub fn encode_agents(b: &mut Vec<u8>, since: i64, flags: u8) {
+    encode_agents_days(b, since, flags, 0);
+}
+
+/// With `AGENTS_PERIODS`, `days` > 0 adds the period of the last `days`
+/// days (named `<days>d`); an older daemon ignores it.
+pub fn encode_agents_days(b: &mut Vec<u8>, since: i64, flags: u8, days: u16) {
+    let at = begin(b, req::AGENTS);
+    b.i64le(since);
+    b.push(flags);
+    if days > 0 {
+        b.u16le(days);
+    }
+    end(b, at);
+}
+
+/// A jobs request (`j`): the finished jobs since `since` (0: live jobs only).
+pub fn encode_jobs(b: &mut Vec<u8>, since: i64) {
+    encode_jobs_flags(b, since, 0);
+}
+
+/// `j` flags: with `JOBS_GROUPS`, the finished jobs since `since` come
+/// summed by label (`groups`) instead of one by one; a daemon that
+/// advertises `job_groups=1` in its info understands it.
+pub const JOBS_GROUPS: u8 = 1;
+
+/// A jobs request (`j`) with flags ([`JOBS_GROUPS`]).
+pub fn encode_jobs_flags(b: &mut Vec<u8>, since: i64, flags: u8) {
+    let at = begin(b, req::JOBS);
+    b.i64le(since);
+    if flags != 0 {
+        b.push(flags);
+    }
+    end(b, at);
+}
+
+// ---------------------------------------------------------------- live samples
+
+/// A decoded `D` frame: the series of the `L` frames that follow it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Directory {
+    /// changes whenever the directory does (it only grows while a daemon runs)
+    pub generation: u32,
+    /// (name, scale) per series; an `L` frame's values are in this order
+    pub series: Vec<(String, u32)>,
+}
+
+/// Decode a `D` payload (after the type byte).
+pub fn decode_directory(payload: &[u8]) -> Result<Directory, Corrupt> {
+    let mut r = Reader::new(payload);
+    let generation = r.u32le()?;
+    let n = r.u16le()?;
+    let mut series = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        let name = read_str16(&mut r)?.to_string();
+        series.push((name, r.u32le()?));
+    }
+    Ok(Directory { generation, series })
+}
+
+/// Decode an `L` payload (after the type byte) into `values` (cleared
+/// first; [`NONE`] where missing); returns the sample time, Unix seconds.
+/// An `L` frame may hold fewer values than the directory has series: the
+/// ones after it are missing.
+pub fn decode_live(payload: &[u8], values: &mut Vec<i32>) -> Result<i64, Corrupt> {
+    let mut r = Reader::new(payload);
+    let t = r.i64le()?;
+    let n = r.u16le()? as usize;
+    if n * 4 > r.rest() {
+        return Err(Corrupt);
+    }
+    values.clear();
+    for _ in 0..n {
+        values.push(r.i32le()?);
+    }
+    Ok(t)
+}
+
+// ---------------------------------------------------------------- addresses and limits
+
+/// Split `host:port` (IPv6 in brackets); the port defaults to `default_port`.
+pub fn split_host_port(addr: &str, default_port: u16) -> (String, u16) {
+    if let Some(rest) = addr.strip_prefix('[')
+        && let Some(close) = rest.find(']')
+    {
+        let host = &rest[..close];
+        let port = rest[close + 1..].strip_prefix(':').and_then(|p| p.parse().ok()).unwrap_or(default_port);
+        return (host.to_string(), port);
+    }
+    match addr.rfind(':') {
+        // a bare IPv6 address has several colons and no port
+        Some(i) if addr[..i].contains(':') => (addr.to_string(), default_port),
+        Some(i) => (addr[..i].to_string(), addr[i + 1..].parse().unwrap_or(default_port)),
+        None => (addr.to_string(), default_port),
+    }
+}
+
+/// Validate a client's query before any arithmetic on it. Every field comes
+/// from the socket or the TCP port, so extreme times must not overflow, and
+/// the answer must fit in one frame rather than allocate without bound.
+/// The CLI applies the same rule when it reads the data files itself.
+pub fn check_query<N: AsRef<[u8]>>(start: i64, stop: i64, step: u32, names: &[N]) -> Result<(), &'static str> {
+    if !sane_time(start) || !sane_time(stop) || stop <= start {
+        return Err("BadRange");
+    }
+    let span = (stop - start) as u64;
+    let step = step.max(1) as u64;
+    // the answer holds the rounded-up count (QueryResult::new), and clients
+    // refuse an answer of more than MAX_BUCKETS
+    let nb = span.div_ceil(step);
+    if nb > MAX_BUCKETS {
+        return Err("BadRange");
+    }
+    // 'R' frame: type, start, step, nb, tier, count, then per series its
+    // name, scale and 16 bytes per bucket
+    let mut size: u64 = 1 + 8 + 4 + 4 + 2 + 3 + 2;
+    for nm in names {
+        size += 2 + nm.as_ref().len() as u64 + 4 + nb * 16;
+    }
+    if size > MAX_FRAME as u64 {
+        return Err("TooLarge");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The xorshift64* of bedside's fuzz tests.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            if n == 0 { 0 } else { self.next() % n }
+        }
+    }
+
+    #[test]
+    fn directory_and_live_frames() {
+        let mut b = Vec::new();
+        b.u32le(7);
+        b.u16le(2);
+        str16(&mut b, "cpu");
+        b.u32le(10);
+        str16(&mut b, "mem.used");
+        b.u32le(1);
+        let d = decode_directory(&b).unwrap();
+        assert_eq!(d, Directory { generation: 7, series: vec![("cpu".into(), 10), ("mem.used".into(), 1)] });
+        assert!(decode_directory(&b[..b.len() - 1]).is_err());
+        let mut l = Vec::new();
+        l.i64le(1_800_000_000);
+        l.u16le(2);
+        l.i32le(123);
+        l.i32le(NONE);
+        let mut v = vec![9];
+        assert_eq!(decode_live(&l, &mut v).unwrap(), 1_800_000_000);
+        assert_eq!(v, [123, NONE]);
+        l[8] = 200;
+        assert!(decode_live(&l, &mut v).is_err());
+    }
+
+    #[test]
+    fn result_frame_round_trip() {
+        let mut res = QueryResult::new(&["cpu", "mem.used"], 1000, 1060, 10, "raw");
+        res.series[0].scale = 10;
+        res.series[0].aggs[0].add_raw(55);
+        res.series[0].aggs[0].add_raw(65);
+        let mut b = Vec::new();
+        encode_result(&mut b, &res);
+        let n = u32::from_le_bytes(b[..4].try_into().unwrap()) as usize;
+        assert_eq!(n + 4, b.len());
+        assert_eq!(b[4], b'R');
+        let f = decode_result(&b[5..]).unwrap();
+        assert_eq!(f.nb, 6);
+        assert_eq!(f.tier, "raw");
+        let cpu = f.find("cpu").unwrap();
+        assert_eq!(cpu.scale, 10);
+        assert_eq!(cpu.b[0].n, 2);
+        assert_eq!(cpu.b[0].avg, 60);
+        assert_eq!(cpu.b[1].avg, NONE);
+    }
+
+    type Plain = Vec<(String, u32, Vec<(i32, i32, i32, i32)>)>;
+
+    fn buckets(f: &RFrame) -> Plain {
+        f.series.iter().map(|s| (s.name.clone(), s.scale, s.b.iter().map(|b| (b.n, b.min, b.avg, b.max)).collect())).collect()
+    }
+
+    /// `C` decodes to the same buckets as `R`: leading, inner and trailing
+    /// empty buckets, negative and extreme values, an unknown series.
+    #[test]
+    fn compact_frame_matches_result_frame() {
+        let mut res = QueryResult::new(&["cpu", "t", "gone"], 1000, 1200, 10, "raw");
+        res.series[0].scale = 10;
+        for (i, v) in [(2, 5), (2, 9), (3, 7), (7, -40), (12, 1000), (13, 1000), (19, 3)] {
+            res.series[0].aggs[i].add_raw(v);
+        }
+        res.series[1].scale = 1;
+        for (i, a) in res.series[1].aggs.iter_mut().enumerate() {
+            a.add_raw(if i % 2 == 0 { i32::MAX as i64 } else { NONE as i64 + 1 });
+        }
+        let (mut r, mut c) = (Vec::new(), Vec::new());
+        encode_result(&mut r, &res);
+        encode_result_compact(&mut c, &res, None);
+        assert_eq!(c[4], b'C');
+        let n = u32::from_le_bytes(c[..4].try_into().unwrap()) as usize;
+        assert_eq!(n + 4, c.len());
+        let (fr, fc) = (decode_result(&r[5..]).unwrap(), decode_any(c[4], &c[5..]).unwrap());
+        assert_eq!((fc.start, fc.step, fc.nb, fc.tier.as_str()), (fr.start, fr.step, fr.nb, fr.tier.as_str()));
+        assert_eq!(buckets(&fc), buckets(&fr));
+    }
+
+    /// A dense series of far-apart values packs worse than `R`: the answer
+    /// is then `R`, so it is never larger than `check_query` allows.
+    #[test]
+    fn compact_falls_back_to_result_when_larger() {
+        let mut res = QueryResult::new(&["x"], 0, 40, 1, "raw");
+        res.series[0].scale = 1;
+        // 17 bytes a bucket: gap, n, avg step, avg - min, max - avg
+        let hi = i32::MAX as i64;
+        for (i, a) in res.series[0].aggs.iter_mut().enumerate() {
+            *a = Agg { n: hi, min: -hi, max: hi, sum: if i % 2 == 0 { hi } else { -hi } as f64 * hi as f64 };
+        }
+        let mut c = Vec::new();
+        encode_result_compact(&mut c, &res, None);
+        assert_eq!(c[4], b'R');
+        let mut r = Vec::new();
+        encode_result(&mut r, &res);
+        assert_eq!(c, r);
+    }
+
+    #[test]
+    fn compact_frame_rejects_corrupt_input() {
+        let mut res = QueryResult::new(&["cpu"], 1000, 1100, 10, "raw");
+        res.series[0].aggs[3].add_raw(5);
+        let mut c = Vec::new();
+        encode_result_compact(&mut c, &res, None);
+        let p = &c[5..];
+        for cut in 0..p.len() {
+            assert!(decode_compact(&p[..cut]).is_err(), "cut at {cut}");
+        }
+        // too many buckets claimed
+        let mut big = p.to_vec();
+        big[12..16].copy_from_slice(&(MAX_BUCKETS as u32 + 1).to_le_bytes());
+        assert!(decode_compact(&big).is_err());
+        // a gap past the end, then trailing bytes
+        // header 23 bytes, then "cpu" str16, scale, len: the body is
+        // gap 3, n, avg, avg - min, max - avg, trailing gap 6
+        let body = 23 + 5 + 4 + 4;
+        assert_eq!(&p[body..], [3, 1, 10, 0, 0, 6]);
+        let mut gap = p.to_vec();
+        gap[body] = 11;
+        assert!(decode_compact(&gap).is_err());
+        // a series body with a byte after its last bucket
+        let mut extra = p.to_vec();
+        extra[body - 4..body].copy_from_slice(&7u32.to_le_bytes());
+        extra.push(0);
+        assert!(decode_compact(&extra).is_err());
+    }
+
+    /// A hostile daemon: 65535 series of one gap of 200k buckets each is about
+    /// 13 bytes a series on the wire but 210 GB decoded. It must be refused
+    /// before any bucket is allocated, while the largest answer check_query
+    /// lets the server send still decodes.
+    #[test]
+    fn compact_frame_rejects_bucket_bomb() {
+        fn frame(ns: u16, nb: u32) -> Vec<u8> {
+            let mut b = Vec::new();
+            b.i64le(0);
+            b.u32le(1);
+            b.u32le(nb);
+            str16(&mut b, "raw");
+            b.u16le(ns);
+            for _ in 0..ns {
+                str16(&mut b, "x");
+                b.u32le(1);
+                let mut body = Vec::new();
+                body.varint(nb as u64);
+                b.u32le(body.len() as u32);
+                b.extend_from_slice(&body);
+            }
+            b
+        }
+        let bomb = frame(u16::MAX, MAX_BUCKETS as u32);
+        assert!(bomb.len() < 1 << 20);
+        assert!(decode_compact(&bomb).is_err());
+        // the most check_query allows for 5 one-letter series still decodes
+        let names = ["a"; 5];
+        let nb = ((MAX_FRAME as u64 - 24) / 5 / (2 + 1 + 4 + 16)).min(MAX_BUCKETS) as u32;
+        assert!(check_query(0, nb as i64, 1, &names).is_ok());
+        let ok = decode_compact(&frame(5, nb)).unwrap();
+        assert_eq!(ok.series.len(), 5);
+        assert!(ok.series.iter().all(|s| s.b.len() == nb as usize && s.b.iter().all(|b| b.n == 0)));
+    }
+
+    /// Regression: an `R` frame with no series and a bucket count of 4e9 (23
+    /// bytes from a hostile daemon) decoded, and the TUI's history fill and
+    /// the fleet's `on_result` then looped 4e9 times.
+    #[test]
+    fn result_frame_refuses_more_buckets_than_a_query_may_ask_for() {
+        let mut b = Vec::new();
+        b.i64le(0);
+        b.u32le(1);
+        b.u32le(u32::MAX);
+        str16(&mut b, "raw");
+        b.u16le(0);
+        assert!(decode_result(&b).is_err());
+        b[12..16].copy_from_slice(&(MAX_BUCKETS as u32 + 1).to_le_bytes());
+        assert!(decode_result(&b).is_err());
+        b[12..16].copy_from_slice(&(MAX_BUCKETS as u32).to_le_bytes());
+        assert_eq!(decode_result(&b).unwrap().nb as u64, MAX_BUCKETS);
+    }
+
+    /// Fuzz the answer decoders as the chunk fuzzers do: random and mutated
+    /// `R` and `C` payloads never panic, and whatever decodes is consistent
+    /// (every series holds `nb` buckets, `nb` within the query limit), so
+    /// clients may index and loop over it.
+    #[test]
+    fn fuzz_result_decoders() {
+        let mut res = QueryResult::new(&["cpu", "mem.used", "g"], 1000, 1300, 10, "raw");
+        for (i, v) in [(0, 5), (3, -9), (4, 1 << 20), (29, 7)] {
+            res.series[0].aggs[i].add_raw(v);
+            res.series[1].aggs[29 - i].add_raw(v);
+        }
+        let (mut r, mut c) = (Vec::new(), Vec::new());
+        encode_result(&mut r, &res);
+        encode_result_compact(&mut c, &res, None);
+        assert_eq!((r[4], c[4]), (resp::RESULT, resp::COMPACT));
+        let seeds = [r[5..].to_vec(), c[5..].to_vec()];
+        let mut rng = Rng(0xF1EE7);
+        let mut decoded = 0;
+        for i in 0..100_000u32 {
+            let base = &seeds[(i % 2) as usize];
+            let mut p = base.clone();
+            if rng.below(8) == 0 {
+                p = (0..rng.below(64)).map(|_| rng.next() as u8).collect();
+            } else {
+                for _ in 0..1 + rng.below(4) {
+                    let k = rng.below(p.len().max(1) as u64) as usize;
+                    match rng.below(5) {
+                        0 if k < p.len() => p[k] = rng.next() as u8,
+                        // bucket count and series count, the fields that size allocations
+                        1 if p.len() >= 16 => p[12 + rng.below(4) as usize] = rng.next() as u8,
+                        2 if p.len() >= 23 => p[21 + rng.below(2) as usize] = rng.next() as u8,
+                        3 => p.truncate(k),
+                        _ => p.insert(k.min(p.len()), rng.next() as u8),
+                    }
+                }
+            }
+            for ty in [resp::RESULT, resp::COMPACT] {
+                if let Ok(f) = decode_any(ty, &p) {
+                    decoded += 1;
+                    assert!(f.nb as u64 <= MAX_BUCKETS);
+                    assert!(f.series.iter().all(|s| s.b.len() == f.nb as usize));
+                    assert!(f.series.len() as u64 * f.nb as u64 <= MAX_FRAME as u64 / 16);
+                }
+            }
+        }
+        assert!(decoded > 1000, "the mutations should still decode sometimes ({decoded})");
+    }
+
+    #[test]
+    fn host_port() {
+        assert_eq!(split_host_port("100.1.2.3:7788", 7777), ("100.1.2.3".into(), 7788));
+        assert_eq!(split_host_port("nas.example", 7777), ("nas.example".into(), 7777));
+        assert_eq!(split_host_port("[::1]:9", 7777), ("::1".into(), 9));
+        assert_eq!(split_host_port("::1", 7777), ("::1".into(), 7777));
+    }
+
+    /// The exact bytes of an `R` and a `C` frame (raw names, a scale of 0,
+    /// empty and trailing empty buckets), so a refactor of the encoders
+    /// cannot change what goes on the wire.
+    #[test]
+    fn result_frames_are_byte_for_byte_stable() {
+        let mut res = QueryResult::new(&["cpu", "mem.used", "x"], 1000, 1080, 10, "1m");
+        res.series[0].scale = 10;
+        for v in [55, 65, -3] {
+            res.series[0].aggs[1].add_raw(v);
+        }
+        res.series[0].aggs[5].add_raw(1 << 40);
+        res.series[1].scale = 1;
+        res.series[1].aggs[0].add_raw(7);
+        let raw: [&[u8]; 3] = [b"cpu", b"\xff\xfe", b"x"];
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let mut r = Vec::new();
+        encode_result_raw(&mut r, &res, Some(&raw));
+        let mut c = Vec::new();
+        encode_result_compact(&mut c, &res, Some(&raw));
+        let mut c2 = Vec::new();
+        encode_result_compact(&mut c2, &res, None);
+        assert_eq!(
+            hex(&r),
+            "af01000052e8030000000000000a000000080000000200316d030003006370750a0000000000000000000080000000800000008003000000fdffffff270000004100000000000000000000800000008000000080000000000000008000000080000000800000000000000080000000800000008001000000ffffff7fffffff7fffffff7f00000000000000800000008000000080000000000000008000000080000000800200fffe010000000100000007000000070000000700000000000000000000800000008000000080000000000000008000000080000000800000000000000080000000800000008000000000000000800000008000000080000000000000008000000080000000800000000000000080000000800000008000000000000000800000008000000080010078010000000000000000000080000000800000008000000000000000800000008000000080000000000000008000000080000000800000000000000080000000800000008000000000000000800000008000000080000000000000008000000080000000800000000000000080000000800000008000000000000000800000008000000080"
+        );
+        assert_eq!(
+            hex(&c),
+            "5100000043e8030000000000000a000000080000000200316d030003006370750a0000000f00000001034e54340301b0ffffff0f0000020200fffe010000000600000000010e000007010078010000000100000008"
+        );
+        assert_eq!(
+            hex(&c2),
+            "5700000043e8030000000000000a000000080000000200316d030003006370750a0000000f00000001034e54340301b0ffffff0f00000208006d656d2e75736564010000000600000000010e000007010078010000000100000008"
+        );
+    }
+}

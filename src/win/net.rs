@@ -1,51 +1,12 @@
-//! Sockets and WSAPoll for the daemon's and the TUI's event loops, and
-//! loopback socket pairs (Windows has no socketpair). The local connection
-//! to the daemon is a named pipe (crate::win::pipe), bridged to a socket so
-//! these loops wait on sockets only.
+//! Sockets for the daemon's and the TUI's event loops: listen backlogs and
+//! non-blocking connects. WSAPoll, loopback socket pairs and the named pipe
+//! to the daemon (bridged to a socket, so the loops wait on sockets only)
+//! are bedside-client's (`bedside_client::transport`).
 use super::ffi::*;
+use crate::sys::RawFd;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::os::windows::io::{AsRawSocket, FromRawSocket};
-
-/// A socket as the poll loops see it; -1 is "none" (WSAPoll skips it).
-pub type RawFd = isize;
-
-pub trait AsRawFd {
-    fn as_raw_fd(&self) -> RawFd;
-}
-
-impl AsRawFd for TcpStream {
-    fn as_raw_fd(&self) -> RawFd {
-        self.as_raw_socket() as RawFd
-    }
-}
-
-impl AsRawFd for std::net::TcpListener {
-    fn as_raw_fd(&self) -> RawFd {
-        self.as_raw_socket() as RawFd
-    }
-}
-
-pub type PollFd = WSAPOLLFD;
-pub const POLLIN: i16 = 0x0100 | 0x0200; // POLLRDNORM | POLLRDBAND
-pub const POLLOUT: i16 = 0x0010;
-pub const POLLERR: i16 = 0x0001;
-pub const POLLHUP: i16 = 0x0002;
-pub const POLLNVAL: i16 = 0x0004;
-
-/// WSAPoll; entries with a negative fd are skipped. Sleeps for the timeout
-/// when there is nothing to wait on (WSAPoll would fail at once).
-pub fn poll(fds: &mut [PollFd], timeout_ms: i32) -> i32 {
-    startup();
-    if fds.iter().all(|p| p.fd < 0) {
-        if timeout_ms > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(timeout_ms as u64));
-        }
-        return 0;
-    }
-    // SAFETY: fds is a valid, initialized slice.
-    unsafe { WSAPoll(fds.as_mut_ptr(), fds.len() as u32, timeout_ms) }
-}
+use std::net::{SocketAddr, TcpStream};
+use std::os::windows::io::FromRawSocket;
 
 fn startup() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -66,23 +27,6 @@ fn new_socket(af: i32) -> io::Result<SOCKET> {
     // SAFETY: WSASocketW with no protocol info.
     let s = unsafe { WSASocketW(af, SOCK_STREAM, 0, std::ptr::null_mut(), 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT) };
     if s == INVALID_SOCKET { Err(last_err()) } else { Ok(s) }
-}
-
-/// A connected pair of loopback TCP sockets, as socketpair() would give:
-/// the listener lives only until its own connection is accepted, and a
-/// connection from anyone else meanwhile is dropped.
-pub fn tcp_pair() -> io::Result<(TcpStream, TcpStream)> {
-    let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-    let a = TcpStream::connect(l.local_addr()?)?;
-    let me = a.local_addr()?;
-    loop {
-        let (b, peer) = l.accept()?;
-        if peer == me {
-            a.set_nodelay(true)?;
-            b.set_nodelay(true)?;
-            return Ok((a, b));
-        }
-    }
 }
 
 fn set_nonblocking(s: SOCKET, nb: bool) -> io::Result<()> {
@@ -131,23 +75,4 @@ pub fn connect_nonblocking(sa: &SocketAddr) -> io::Result<(TcpStream, bool)> {
         return Ok((st, false));
     }
     Err(e)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::{Read, Write};
-
-    #[test]
-    fn pair_and_poll() {
-        let (mut a, mut b) = tcp_pair().unwrap();
-        a.write_all(b"hi").unwrap();
-        let mut p = [PollFd { fd: b.as_raw_fd(), events: POLLIN, revents: 0 }, PollFd { fd: -1, events: POLLIN, revents: 0 }];
-        assert_eq!(poll(&mut p, 1000), 1);
-        assert!(p[0].revents & POLLIN != 0);
-        let mut buf = [0u8; 4];
-        assert_eq!(b.read(&mut buf).unwrap(), 2);
-        drop(a);
-        assert_eq!(b.read(&mut buf).unwrap(), 0);
-    }
 }

@@ -11,129 +11,45 @@
 //! - No secret crosses the wire, and a response is good for one nonce, so
 //!   one seen on the network cannot be replayed on another connection.
 //! - The Unix socket never needs a token: its file mode limits it to the user.
-use crate::codec::{Corrupt, Reader};
-use crate::proto::{self, Conn, ConnError, Stream};
+//!
+//! This module is the daemon's half: the tokens file, the rate limiter and
+//! `bedside token`. The messages and token format are bedside-proto's
+//! (`bedside_proto::auth`), the client half and the HMAC bedside-client's
+//! (`bedside_client::auth`); both are re-exported here.
 use crate::sys::MetadataExt;
 use crate::{elog, sys};
-#[cfg(feature = "net")]
-use hmac::{Hmac, KeyInit, Mac};
-#[cfg(feature = "net")]
-use sha2::Sha256;
 use std::io::{self, Write};
 use std::net::IpAddr;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-pub const SECRET_LEN: usize = 32;
-pub const NONCE_LEN: usize = 32;
-pub const MAC_LEN: usize = 32;
-/// Appended to the nonce before the MAC, so a tag is bound to this use.
-pub const CONTEXT: &[u8] = b"bedside-auth-v1";
-/// Longest client name in a tokens file.
-pub const MAX_NAME: usize = 64;
-
-pub type Secret = [u8; SECRET_LEN];
-pub type Nonce = [u8; NONCE_LEN];
-
-pub mod req {
-    /// no payload: ask for a challenge (answer `A`)
-    pub const HELLO: u8 = b'a';
-    /// str16 name, 32-byte MAC (answer `K`, or `E` and the connection closes)
-    pub const RESPONSE: u8 = b'h';
-}
-
-pub mod resp {
-    /// u8 mode (0 off, 2 required), then 32-byte nonce unless off
-    pub const CHALLENGE: u8 = b'A';
-    /// authenticated: text, the client name
-    pub const OK: u8 = b'K';
-}
-
-/// `E` frame texts of the handshake.
-pub mod err {
-    /// a request other than `a`/`h` before authenticating, with auth = required
-    pub const REQUIRED: &str = "AuthRequired";
-    /// unknown name, wrong or revoked secret
-    pub const FAILED: &str = "AuthFailed";
-    /// too many failed attempts from this address; try later
-    pub const RATE: &str = "RateLimited";
-    /// `h` without a challenge, a second challenge, `a` after authenticating
-    pub const STATE: &str = "AuthState";
-    /// a malformed `h` payload
-    pub const CORRUPT: &str = "AuthCorrupt";
-}
-
-// ------------------------------------------------------------------- mode
-
-/// `[api] auth`: who may use the TCP listeners.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Mode {
-    /// no authentication
-    Off = 0,
-    // 1 was "optional" (clients without a token served); no longer valid
-    /// every TCP client must authenticate first
-    Required = 2,
-}
-
-impl Mode {
-    pub fn parse(s: &str) -> Option<Mode> {
-        match s {
-            "off" => Some(Mode::Off),
-            "required" => Some(Mode::Required),
-            _ => None,
-        }
-    }
-    pub fn from_u8(b: u8) -> Option<Mode> {
-        match b {
-            0 => Some(Mode::Off),
-            2 => Some(Mode::Required),
-            _ => None,
-        }
-    }
-    pub fn name(self) -> &'static str {
-        match self {
-            Mode::Off => "off",
-            Mode::Required => "required",
-        }
-    }
-}
+// the messages, constants and token format: bedside-proto; the client half
+// and the HMAC: bedside-client (one implementation for bedside's own
+// clients and other programs)
+use bedside_client::auth::read_private;
+pub use bedside_client::auth::{Handshake as ClientHs, open};
+#[cfg(feature = "net")]
+pub use bedside_client::auth::{fingerprint, verify};
+// what only the tests (here and the daemon's) use
+#[cfg(all(test, feature = "net"))]
+pub use bedside_client::auth::{Done, Key, mac};
+#[cfg(test)]
+pub use bedside_proto::auth::{MAC_LEN, encode_response, parse_challenge};
+pub use bedside_proto::auth::{MAX_NAME, Mode, NONCE_LEN, Nonce, SECRET_LEN, Secret, encode_challenge, err, hex, parse_response, req, resp, unhex, valid_name};
 
 // ----------------------------------------------------------------- crypto
 
 // Without the `net` feature there is no TCP API and no remote host, so
 // nothing is ever authenticated: no MAC is computed and none verifies.
 
-/// The HMAC-SHA256 state after (nonce || CONTEXT) under `secret`.
-#[cfg(feature = "net")]
-fn hmac_of(secret: &Secret, nonce: &Nonce) -> Hmac<Sha256> {
-    let mut m = <Hmac<Sha256> as KeyInit>::new_from_slice(secret).expect("HMAC takes any key length");
-    m.update(nonce);
-    m.update(CONTEXT);
-    m
-}
-
-/// HMAC-SHA256(secret, nonce || CONTEXT).
-#[cfg(feature = "net")]
-pub fn mac(secret: &Secret, nonce: &Nonce) -> [u8; MAC_LEN] {
-    hmac_of(secret, nonce).finalize().into_bytes().into()
-}
-
-#[cfg(not(feature = "net"))]
-pub fn mac(_secret: &Secret, _nonce: &Nonce) -> [u8; MAC_LEN] {
-    [0; MAC_LEN]
-}
-
-/// Whether `tag` is the MAC of `nonce` under `secret`; constant time in
-/// the tag's contents (hmac's `verify_slice`).
-#[cfg(feature = "net")]
-pub fn verify(secret: &Secret, nonce: &Nonce, tag: &[u8]) -> bool {
-    hmac_of(secret, nonce).verify_slice(tag).is_ok()
-}
-
 #[cfg(not(feature = "net"))]
 pub fn verify(_secret: &Secret, _nonce: &Nonce, _tag: &[u8]) -> bool {
     false
+}
+
+/// Short public fingerprint of a secret (for `token list`; not the secret).
+#[cfg(not(feature = "net"))]
+pub fn fingerprint(_secret: &Secret) -> String {
+    "-".into()
 }
 
 /// Fill `buf` from the OS random source (getentropy: Linux 3.17+/glibc
@@ -150,45 +66,6 @@ pub fn random(buf: &mut [u8]) -> io::Result<()> {
     }
     #[cfg(unix)]
     Ok(())
-}
-
-pub fn hex(b: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut s = String::with_capacity(b.len() * 2);
-    for x in b {
-        let _ = write!(s, "{x:02x}");
-    }
-    s
-}
-
-fn unhex(s: &str) -> Option<Secret> {
-    let b = s.as_bytes();
-    if b.len() != 2 * SECRET_LEN {
-        return None;
-    }
-    let mut out = [0u8; SECRET_LEN];
-    for (i, o) in out.iter_mut().enumerate() {
-        let d = |c: u8| (c as char).to_digit(16);
-        *o = (d(b[2 * i])? * 16 + d(b[2 * i + 1])?) as u8;
-    }
-    Some(out)
-}
-
-/// Short public fingerprint of a secret (for `token list`; not the secret).
-#[cfg(not(feature = "net"))]
-pub fn fingerprint(_secret: &Secret) -> String {
-    "-".into()
-}
-
-#[cfg(feature = "net")]
-pub fn fingerprint(secret: &Secret) -> String {
-    use sha2::Digest;
-    let h = Sha256::digest(secret);
-    hex(&h[..4])
-}
-
-pub fn valid_name(s: &str) -> bool {
-    !s.is_empty() && s.len() <= MAX_NAME && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
 // ------------------------------------------------------------ tokens file
@@ -225,41 +102,6 @@ pub fn parse_tokens(text: &str) -> Result<Vec<Token>, String> {
         out.push(Token { name: name.to_string(), secret, extra: it.collect::<Vec<_>>().join(" ") });
     }
     Ok(out)
-}
-
-/// A secret file must belong to us and be unreadable by anyone else.
-/// (Windows: not checked; files under the user's profile get an ACL that
-/// admits only the user, SYSTEM and administrators.)
-#[cfg(windows)]
-pub fn check_private(_path: &Path, _md: &std::fs::Metadata) -> Result<(), String> {
-    Ok(())
-}
-
-/// A secret file must belong to us and be unreadable by anyone else.
-#[cfg(unix)]
-pub fn check_private(path: &Path, md: &std::fs::Metadata) -> Result<(), String> {
-    // SAFETY: geteuid cannot fail.
-    let me = unsafe { libc::geteuid() };
-    if md.uid() != me {
-        return Err(format!("{} belongs to uid {}, not to this user (uid {me})", path.display(), md.uid()));
-    }
-    let mode = md.permissions().mode() & 0o777;
-    if mode & 0o077 != 0 {
-        return Err(format!("{} is readable by others (mode {mode:03o}); run: chmod 600 {}", path.display(), path.display()));
-    }
-    Ok(())
-}
-
-/// Read a secret file: at most 64 KiB, ours and private.
-fn read_private(path: &Path) -> Result<Option<String>, String> {
-    let md = match std::fs::metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    check_private(path, &md)?;
-    let b = sys::read_file(path, 64 << 10).map_err(|e| format!("{}: {e}", path.display()))?;
-    String::from_utf8(b).map(Some).map_err(|_| format!("{}: not UTF-8", path.display()))
 }
 
 /// What identifies a version of the tokens file (a revoke or a chmod changes it).
@@ -335,44 +177,6 @@ impl Tokens {
             }
         }
     }
-}
-
-/// Parse an `h` payload: str16 name, 32-byte MAC, nothing after.
-pub fn parse_response(payload: &[u8]) -> Result<(&str, &[u8]), Corrupt> {
-    let mut r = Reader::new(payload);
-    let name = proto::read_str16(&mut r)?;
-    let tag = r.take(MAC_LEN)?;
-    if r.rest() != 0 {
-        return Err(Corrupt);
-    }
-    Ok((name, tag))
-}
-
-pub fn encode_response(b: &mut Vec<u8>, name: &str, tag: &[u8; MAC_LEN]) {
-    let at = proto::begin(b, req::RESPONSE);
-    proto::str16(b, name);
-    b.extend_from_slice(tag);
-    proto::end(b, at);
-}
-
-/// Parse an `A` payload: the daemon's mode and, unless off, the nonce.
-pub fn parse_challenge(payload: &[u8]) -> Result<(Mode, Option<Nonce>), Corrupt> {
-    let mut r = Reader::new(payload);
-    let mode = Mode::from_u8(r.byte()?).ok_or(Corrupt)?;
-    if mode == Mode::Off {
-        return Ok((mode, None));
-    }
-    let n: Nonce = r.take(NONCE_LEN)?.try_into().map_err(|_| Corrupt)?;
-    Ok((mode, Some(n)))
-}
-
-pub fn encode_challenge(b: &mut Vec<u8>, mode: Mode, nonce: Option<&Nonce>) {
-    let at = proto::begin(b, resp::CHALLENGE);
-    b.push(mode as u8);
-    if let Some(n) = nonce {
-        b.extend_from_slice(n);
-    }
-    proto::end(b, at);
 }
 
 // ----------------------------------------------------------- rate limiting
@@ -512,154 +316,6 @@ pub fn log_name(s: &str) -> String {
     s.chars().take(MAX_NAME).map(|c| if c.is_ascii_graphic() { c } else { '?' }).collect()
 }
 
-// ------------------------------------------------------------- client side
-
-/// A client's credentials: its name in the daemon's tokens file and the secret.
-#[derive(Clone)]
-pub struct Key {
-    pub name: String,
-    pub secret: Secret,
-}
-
-impl std::fmt::Debug for Key {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Key({}, sha256:{})", self.name, fingerprint(&self.secret))
-    }
-}
-
-/// Parse `NAME SECRET` (or `NAME:SECRET`): a key file's first line.
-fn parse_key(text: &str) -> Result<Key, String> {
-    let line = text.lines().map(|l| l.split('#').next().unwrap_or("").trim()).find(|l| !l.is_empty()).ok_or("empty")?;
-    let (name, sec) = line.split_once(|c: char| c == ':' || c.is_whitespace()).ok_or("expected NAME SECRET")?;
-    let sec = sec.split_whitespace().next().unwrap_or("");
-    if !valid_name(name) {
-        return Err("bad name".into());
-    }
-    let secret = unhex(sec).ok_or_else(|| format!("the secret must be {} hex digits", 2 * SECRET_LEN))?;
-    Ok(Key { name: name.to_string(), secret })
-}
-
-/// Resolve a `[hosts]` `token` (or `--token`): `file:PATH` (a private file
-/// holding `NAME SECRET`, as `bedside token add` prints) or `env:VAR`.
-pub fn load_key(spec: &str) -> Result<Key, String> {
-    if let Some(p) = spec.strip_prefix("file:") {
-        let path = PathBuf::from(crate::config::expand(p));
-        let text = read_private(&path)?.ok_or_else(|| format!("{}: no such file", path.display()))?;
-        return parse_key(&text).map_err(|e| format!("{}: {e}", path.display()));
-    }
-    if let Some(v) = spec.strip_prefix("env:") {
-        let text = sys::getenv(v).ok_or_else(|| format!("${v} is not set"))?;
-        return parse_key(&text).map_err(|e| format!("${v}: {e}"));
-    }
-    Err(format!("token = \"{}\": use \"file:PATH\" or \"env:VAR\"", spec.chars().take(40).collect::<String>()))
-}
-
-/// The client half of the handshake, fed frame by frame (the fleet view
-/// drives it without blocking; `open` drives it with a blocking connection).
-pub struct ClientHs {
-    key: Option<Key>,
-    sent: bool,
-}
-
-/// How the handshake ended.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Done {
-    /// authenticated as this token name
-    Authenticated,
-    /// the daemon does not need a token here (the Unix socket, or auth off)
-    Open,
-}
-
-impl ClientHs {
-    /// `spec`: the host's token (empty: none). A token that cannot be read
-    /// is an error at once: the client never silently goes without it.
-    pub fn new(spec: &str) -> Result<ClientHs, String> {
-        let key = if spec.is_empty() { None } else { Some(load_key(spec)?) };
-        Ok(ClientHs { key, sent: false })
-    }
-
-    #[cfg(test)]
-    pub fn with_key(key: Option<Key>) -> ClientHs {
-        ClientHs { key, sent: false }
-    }
-
-    /// The first frame to send (`a`).
-    pub fn hello(b: &mut Vec<u8>) {
-        proto::simple(b, req::HELLO);
-    }
-
-    /// Feed one received frame. Ok(None): keep going (an `h` may have been
-    /// written to `out`); Ok(Some(_)): done; Err: authentication failed,
-    /// with a message for the user.
-    pub fn on_frame(&mut self, ty: u8, payload: &[u8], out: &mut Vec<u8>) -> Result<Option<Done>, String> {
-        match ty {
-            proto::resp::ERR => Err(describe(&String::from_utf8_lossy(payload))),
-            resp::CHALLENGE if !self.sent => {
-                // a nonce comes with auth = required, none with auth = off
-                let (_, nonce) = parse_challenge(payload).map_err(|_| "malformed challenge from the daemon".to_string())?;
-                match (nonce, &self.key) {
-                    (Some(n), Some(k)) => {
-                        encode_response(out, &k.name, &mac(&k.secret, &n));
-                        self.sent = true;
-                        Ok(None)
-                    }
-                    (Some(_), None) => Err(describe("NoToken")),
-                    (None, _) => Ok(Some(Done::Open)),
-                }
-            }
-            resp::OK if self.sent => Ok(Some(Done::Authenticated)),
-            _ => Ok(None),
-        }
-    }
-}
-
-/// A user-facing explanation of an auth error name.
-pub fn describe(e: &str) -> String {
-    match e {
-        err::FAILED => "token rejected (unknown name, wrong or revoked secret)".into(),
-        err::RATE => "too many failed attempts from this address; retry in a few minutes".into(),
-        err::REQUIRED => "the daemon requires a token".into(),
-        "NoToken" => "the daemon requires a token: set token = \"file:…\" for this host".into(),
-        other => other.to_string(),
-    }
-}
-
-/// Connect to `addr` and, over TCP, run the handshake with the token
-/// `spec` (empty: none). The Unix socket needs no token.
-pub fn open(addr: &str, spec: &str, timeout_ms: i32) -> Result<Conn, ConnError> {
-    let cn = Conn::open(addr)?;
-    handshake(cn, spec, timeout_ms)
-}
-
-/// Run the client handshake on a fresh connection (a no-op on a Unix socket).
-pub fn handshake(mut cn: Conn, spec: &str, timeout_ms: i32) -> Result<Conn, ConnError> {
-    if matches!(cn.stream, Stream::Local(_)) {
-        return Ok(cn);
-    }
-    let mut hs = ClientHs::new(spec).map_err(ConnError::Auth)?;
-    let mut b = Vec::new();
-    ClientHs::hello(&mut b);
-    cn.send(&b)?;
-    let until = sys::mono_ns() + timeout_ms.max(0) as u64 * 1_000_000;
-    loop {
-        while let Some((ty, p)) = cn.poll_frame()? {
-            let mut out = Vec::new();
-            match hs.on_frame(ty, &p, &mut out).map_err(ConnError::Auth)? {
-                Some(_) => return Ok(cn),
-                None if !out.is_empty() => cn.send(&out)?,
-                None => {}
-            }
-        }
-        let left = until.saturating_sub(sys::mono_ns());
-        if left == 0 {
-            return Err(ConnError::Timeout);
-        }
-        if !cn.fill((left / 1_000_000).max(1) as i32)? {
-            return Err(ConnError::Closed);
-        }
-    }
-}
-
 // --------------------------------------------------------------- the CLI
 
 /// `bedside token add NAME | list | revoke NAME`, on the tokens file at `path`.
@@ -757,35 +413,14 @@ pub fn write_tokens(path: &Path, list: &[Token]) -> io::Result<()> {
 #[cfg(all(test, feature = "net"))]
 mod tests {
     use super::*;
+    use crate::proto;
+    #[cfg(unix)]
+    use bedside_client::auth::load_key;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     const S1: Secret = [7u8; 32];
     const N1: Nonce = [1u8; 32];
-
-    /// RFC 4231 test case 2 (HMAC-SHA256 with key "Jefe"), to pin the crate.
-    #[test]
-    fn hmac_sha256_matches_rfc4231() {
-        let mut m = <Hmac<Sha256> as KeyInit>::new_from_slice(b"Jefe").unwrap();
-        m.update(b"what do ya want for nothing?");
-        assert_eq!(hex(&m.finalize().into_bytes()), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
-    }
-
-    #[test]
-    fn mac_binds_secret_nonce_and_context() {
-        let t = mac(&S1, &N1);
-        assert!(verify(&S1, &N1, &t));
-        let mut s2 = S1;
-        s2[31] ^= 1;
-        assert!(!verify(&s2, &N1, &t), "wrong secret");
-        let mut n2 = N1;
-        n2[0] ^= 0x80;
-        assert!(!verify(&S1, &n2, &t), "replayed on another nonce");
-        assert!(!verify(&S1, &N1, &t[..31]), "short tag");
-        assert!(!verify(&S1, &N1, &[]), "empty tag");
-        // the context string is part of it
-        let mut m = <Hmac<Sha256> as KeyInit>::new_from_slice(&S1).unwrap();
-        m.update(&N1);
-        assert_ne!(&m.finalize().into_bytes()[..], &t[..]);
-    }
 
     #[test]
     fn random_nonces_differ() {
