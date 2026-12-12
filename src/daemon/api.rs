@@ -366,11 +366,14 @@ impl Daemon<'_> {
                 proto::end(out, at);
             }
             req::SUBSCRIBE => {
+                // a flags byte (bedside after 0.3.0); older daemons ignore it
+                let ms = payload.first().is_some_and(|f| f & proto::SUBSCRIBE_MS != 0);
                 self.clients[ci].subscribed = true;
+                self.clients[ci].live_ms = ms;
                 self.write_directory(out);
                 self.clients[ci].dir_gen = self.reg.generation;
                 if self.sample.t != 0 {
-                    self.write_live(out);
+                    self.write_live(out, ms);
                 }
             }
             req::QUERY => {

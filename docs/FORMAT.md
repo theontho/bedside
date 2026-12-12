@@ -43,9 +43,23 @@ fixed, epoch-aligned **chunks** (`chunk_start = t - t mod chunk_secs`):
 
 | tier  | slot interval        | chunk length | default retention | columns per series   |
 |-------|----------------------|--------------|-------------------|----------------------|
-| `raw` | sampling interval (2 s macOS, else 1 s) | 3600 s (1 h) | 30 days  | 1: value      |
+| `raw` | sampling interval (2 s macOS, else 1 s; 1 s when it is under a second) | 3600 s (1 h) | 30 days  | 1: value      |
 | `1m`  | 60 s                 | 86400 s (1 day) | 2 years       | 4: n, min, avg, max  |
 | `15m` | 900 s                | 604800 s (7 days) | 10 years    | 4: n, min, avg, max  |
+
+A daemon whose `interval` is under a second (0.1 to 0.5 s) still stores
+one sample a second: the first of each second, at its slot's time, with
+the readings a later sample of that second has and the first lacks (a
+collector takes some only now and then, such as the process count every
+30 s). Times stay
+whole seconds everywhere in the store, so the files, the WAL and history
+queries are the same at any interval. The faster samples go to live
+clients only, with their milliseconds (docs/PROTOCOL.md, "Live sample
+times"): storing them would multiply the raw tier's size by up to ten for
+readings few look back on at that grain, and every reader of the store
+(rollups, queries, `fsck`, the collector) would need finer slots. The
+stored sample's rates cover the sample period before it (a quarter of a
+second at 0.25), not the whole second, so they are noisier than at 1 s.
 
 Retention is configurable (`[retention]` in the config). A chunk is deleted
 when its whole span is older than `now - retention`.

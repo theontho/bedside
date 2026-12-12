@@ -27,6 +27,9 @@ typed (`cores()`, `boot()`, `os()`, `gpus()`, `filesystems()`,
 `home_filesystem()`, `interval_duration()`); `RSeries::bucket(i)` gives a
 history bucket's n, min, avg and max in real units, `RFrame::buckets(name)`
 each with its start time, and `align` widens a range to whole steps.
+`encode_subscribe(b, SUBSCRIBE_MS)` asks for live sample times to the
+millisecond, and `decode_live_time` reads them (`LiveTime`) from an `L`
+frame, or whole seconds from a daemon that does not send them.
 The text answers have parsers and writers too: `alerts` (`w` → `W`:
 `alerts::parse`, `alerts::write_line`) and `listening` (`t` → `T`, the
 listening sockets: `listening::parse`, `listening::write`).

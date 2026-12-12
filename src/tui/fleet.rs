@@ -1186,10 +1186,14 @@ fn drain(h: &mut FHost) {
             }
             resp::LIVE => {
                 if let Ok(t) = h.dir.on_live(&p) {
+                    // under a second: one sample a second to the graphs
+                    let again = t == h.last_t && h.info.num("interval").is_some_and(|i| i < 1.0);
                     h.last_t = t;
                     h.have = true;
                     h.live_seen = true;
-                    push_hist(h);
+                    if !again {
+                        push_hist(h);
+                    }
                 }
             }
             resp::RESULT | resp::COMPACT => {

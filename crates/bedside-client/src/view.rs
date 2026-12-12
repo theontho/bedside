@@ -117,9 +117,11 @@ fn read_fs(get: impl Fn(&str) -> Option<f64>, label: &str) -> Option<FsReading> 
 macro_rules! typed_view {
     ($t:ty) => {
         impl $t {
-            /// When it was taken, as a [`SystemTime`] (whole seconds).
+            /// When it was taken, as a [`SystemTime`]: to the millisecond
+            /// when the daemon sent milliseconds (`subsec_millis`), else
+            /// whole seconds.
             pub fn system_time(&self) -> SystemTime {
-                bedside_proto::system_time(self.time())
+                self.live_time().system_time()
             }
 
             /// CPU busy, all CPUs, % (`cpu`).

@@ -155,6 +155,8 @@ enum Val {
     Text(&'static str),
     /// a whole number in lo..=hi
     Num(&'static str, u64, u64),
+    /// a sampling interval (config::parse_interval)
+    Interval(&'static str),
     Word(&'static [&'static str]),
 }
 
@@ -208,7 +210,7 @@ const OPTIONS: &[(&str, Val)] = &[
     ("--socket", Val::Text("PATH")),
     ("--host", Val::Text("NAME|ADDR")),
     ("--token", Val::Text("file:PATH|env:VAR")),
-    ("--interval", Val::Num("SECONDS", 1, 3600)),
+    ("--interval", Val::Interval("SECONDS")),
     ("--style", Val::Word(&["btop", "classic"])),
     ("--privacy", Val::Num("0|1|2", 0, 2)),
     ("--fleet", Val::Flag),
@@ -318,7 +320,7 @@ impl Cmd {
             }
             out.push(match val {
                 Val::Flag => name.to_string(),
-                Val::Text(m) | Val::Num(m, ..) => format!("{name} {m}"),
+                Val::Text(m) | Val::Num(m, ..) | Val::Interval(m) => format!("{name} {m}"),
                 Val::Word(w) => format!("{name} {}", w.join("|")),
             });
         }
@@ -350,6 +352,8 @@ fn check_value(name: &str, val: Val, v: &str) -> Result<(), String> {
             _ if hi == u64::MAX => Err(format!("{name} takes a whole number from {lo}, not '{v}'")),
             _ => Err(format!("{name} takes a whole number from {lo} to {hi}, not '{v}'")),
         },
+        Val::Interval(_) if config::parse_interval(v).is_some() => Ok(()),
+        Val::Interval(_) => Err(format!("{name} takes {}, not '{v}'", config::INTERVAL_TAKES)),
         Val::Word(w) if w.contains(&v) => Ok(()),
         Val::Word(w) => Err(format!("{name} takes {}, not '{v}'", w.join(" or "))),
     }
@@ -490,9 +494,9 @@ fn main() {
         cfg.socket = bedside_client::transport::pipe_name(&cfg.socket);
     }
     if let Some(s) = args.opt("--interval") {
-        // the parser checked it is 1..3600, as in config.toml (0 would
-        // divide by zero: slots per chunk)
-        cfg.interval = s.parse().unwrap_or(cfg.interval);
+        // the parser checked it, as in config.toml (0 would divide by
+        // zero: slots per chunk)
+        (cfg.interval, cfg.subsec_ms) = config::parse_interval(s).unwrap_or((cfg.interval, cfg.subsec_ms));
         cfg.tiers.raw.interval = cfg.interval;
     }
     let host = args.opt("--host");
@@ -769,8 +773,9 @@ mod tests {
     #[test]
     fn bad_values_are_rejected() {
         let bad = [
-            ("daemon --interval abc", "--interval takes a whole number from 1 to 3600, not 'abc'"),
-            ("daemon --interval 0", "from 1 to 3600, not '0'"),
+            ("daemon --interval abc", "--interval takes a whole number from 1 to 3600, or 0.1, 0.125, 0.2, 0.25 or 0.5, not 'abc'"),
+            ("daemon --interval 0.3", "--interval takes a whole number from 1 to 3600, or 0.1, 0.125, 0.2, 0.25 or 0.5, not '0.3'"),
+            ("daemon --interval 0", "0.25 or 0.5, not '0'"),
             ("daemon --interval 3601", "not '3601'"),
             ("daemon --interval=-5", "not '-5'"),
             ("show -n x", "-n takes a whole number from 1"),
