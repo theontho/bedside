@@ -145,6 +145,42 @@ fn storage_page_edits_the_local_config_and_stays_inside() {
     assert!(screen_has(&s, "does not report storage"));
 }
 
+/// A live-only daemon (built without storage) has no storage settings: the
+/// page says it keeps its history in memory, on the local host and on a
+/// remote one, and nothing can be changed or saved, even when its info
+/// arrives after the page opened.
+#[test]
+fn storage_page_of_a_live_only_daemon_is_read_only() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    let dir = crate::store::TmpDir::new("tui-storage-live");
+    let file = dir.0.join("config.toml");
+    std::fs::write(&file, "[retention]\nraw = 30\n").unwrap();
+    st.persist_cfg = Some(file.clone());
+    let live = format!("{}storage=memory\nhistory=3600\n", st.info.as_str());
+    let mut s = Screen::default();
+    s.resize(100, 30);
+    for remote in [false, true] {
+        if remote {
+            st.hosts.push(Host { name: "nas".into(), addr: "192.0.2.9:7777".into(), token: String::new() });
+            st.host_i = 1;
+        }
+        for late in [false, true] {
+            st.info.set(if late { b"host=x\n" } else { live.as_bytes() });
+            assert!(st.on_keys(b"?S") && st.show_storage);
+            st.info.set(live.as_bytes());
+            s.clear();
+            st.draw(&mut s);
+            assert!(screen_has(&s, "memory only: this daemon keeps the last 60 min"), "remote={remote} late={late}");
+            assert!(st.storage.edit.is_none() && !screen_has(&s, "‹"));
+            assert!(st.on_keys(b"+j+\r"));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "[retention]\nraw = 30\n");
+            assert!(st.hits.has(Act::Key(b'q')));
+            assert!(st.on_keys(b"q") && !st.show_storage);
+        }
+    }
+}
+
 /// Regressions (hostile-daemon `extremes`): `boot=-1e300` overflowed the
 /// uptime subtraction; `d.u`, `n.rx`, `n.tx` and `fs.size` sliced past
 /// their ends; a result frame near i64::MAX overflowed the zoom end.

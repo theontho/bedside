@@ -35,6 +35,10 @@ pub struct Db {
     slots: usize,
     /// the time each slot holds (0 = none yet)
     times: Box<[i64]>,
+    /// the time of the last sample appended: a slot is history only within
+    /// the window before it (ticks skipped by a suspend leave old slots
+    /// behind, and a clock set back leaves "future" ones)
+    last_t: i64,
     /// per registry id: the ring of values, allocated on its first value
     cols: Vec<Option<Box<[i32]>>>,
 }
@@ -53,6 +57,7 @@ impl Db {
             interval,
             slots,
             times: vec![0; slots].into_boxed_slice(),
+            last_t: 0,
             cols: Vec::new(),
         })
     }
@@ -79,6 +84,7 @@ impl Db {
         let _ = reg;
         let slot = (t.div_euclid(self.interval as i64) as u64 % self.slots as u64) as usize;
         self.times[slot] = t;
+        self.last_t = t;
         if self.cols.len() < vals.len() {
             self.cols.resize_with(vals.len(), || None);
         }
@@ -103,7 +109,9 @@ impl Db {
         if res.nb == 0 {
             return res;
         }
-        let end = res.end();
+        // only the window before the last sample, whatever older slots hold
+        let span = self.slots as i64 * self.interval as i64;
+        let (start, end) = (start.max(self.last_t - span + 1), res.end().min(self.last_t + 1));
         for si in 0..res.series.len() {
             let Some(id) = reg.find(&res.series[si].name) else { continue };
             let Some(Some(c)) = self.cols.get(id as usize) else { continue };
@@ -149,5 +157,36 @@ mod tests {
         let mut s = String::new();
         db.info_lines(&mut s);
         assert_eq!(s, "storage=memory\nhistory=3600\n");
+    }
+
+    /// Ticks skipped (a suspend) do not overwrite slots: what is older than
+    /// the window before the last sample is gone all the same.
+    #[test]
+    fn a_sampling_gap_expires_the_samples_before_it() {
+        let mut tiers = Tiers::default();
+        tiers.raw.interval = 60;
+        let mut db = Db::new(Path::new("/nonexistent"), tiers).unwrap();
+        let mut reg = Registry::new();
+        let id = reg.add("cpu", 1) as usize;
+        let t0: i64 = 1_800_000_000 / 3600 * 3600;
+        let put = |db: &mut Db, reg: &mut Registry, t: i64, v: i64| {
+            let mut vals = vec![MISSING; reg.count()];
+            vals[id] = v;
+            db.append(reg, t, &vals).unwrap();
+        };
+        for i in 0..60 {
+            put(&mut db, &mut reg, t0 + i * 60, 1);
+        }
+        // a two-hour suspend, then one sample
+        let back = t0 + 3 * 3600 + 120;
+        put(&mut db, &mut reg, back, 7);
+        let res = db.query(&reg, &["cpu"], t0 - 3600, back + 60, 60);
+        let n: i64 = res.series[0].aggs.iter().map(|a| a.n).sum();
+        assert_eq!(n, 1, "only the sample after the gap");
+        // the clock set back: the later slots are not history either
+        put(&mut db, &mut reg, back - 1800, 3);
+        let res = db.query(&reg, &["cpu"], t0 - 3600, back + 60, 60);
+        let vals: Vec<i64> = res.series[0].aggs.iter().filter(|a| a.n > 0).map(|a| a.max).collect();
+        assert_eq!(vals, [3]);
     }
 }

@@ -134,10 +134,7 @@ impl<'a> Source<'a> {
             }
             return Ok(f);
         }
-        if !cfg!(feature = "storage") {
-            elog!("no daemon at {}, and {}", self.cfg.socket, NO_FILES);
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "NoDaemon"));
-        }
+        self.files_readable()?;
         let tier = store::pick_tier(&self.cfg.tiers, start, step, sys::now());
         self.query_local_tier(names, start, end, step, &tier)
     }
@@ -181,6 +178,17 @@ impl<'a> Source<'a> {
             return Ok(String::from_utf8_lossy(&cn.request(&b, resp::AGENTS, 30_000)?).into_owned());
         }
         Ok(crate::features::agents_offline_json(&self.cfg.data_dir, sys::now(), since))
+    }
+
+    /// Without a daemon the history is in the files, which a build without
+    /// storage cannot read: Err (reported) for any metrics query then. The
+    /// agents and jobs answers do not need it.
+    fn files_readable(&self) -> io::Result<()> {
+        if cfg!(feature = "storage") {
+            return Ok(());
+        }
+        elog!("no daemon at {}, and {}", self.cfg.socket, NO_FILES);
+        Err(io::Error::new(io::ErrorKind::InvalidInput, "NoDaemon"))
     }
 
     fn is_remote(&self) -> bool {
@@ -405,6 +413,8 @@ fn query_local_sliced(
     max_slice_nb: usize,
     mut on_slice: impl FnMut(&QueryResult) -> io::Result<()>,
 ) -> io::Result<String> {
+    // before the early return below: an empty report is not an answer
+    src.files_readable()?;
     let tier = store::pick_tier(&src.cfg.tiers, start, step, sys::now());
     let tier_name = tier.name.to_string();
     if names.is_empty() || end <= start {
@@ -1899,6 +1909,26 @@ mod tests {
 
     fn local_cfg(data: &std::path::Path) -> Config {
         Config { data_dir: data.to_path_buf(), socket: data.join("no-daemon").to_string_lossy().into_owned(), interval: 1, ..Config::default() }
+    }
+
+    /// Without storage and without a daemon there is no history to read:
+    /// `summary` and `export` fail (they used to print empty reports, and
+    /// `--metrics` read the chunk files), while the agents and jobs answers,
+    /// which come from their own state files, still work.
+    #[cfg(not(feature = "storage"))]
+    #[test]
+    fn without_storage_offline_metrics_reports_fail_but_agents_and_jobs_work() {
+        let data = crate::store::TmpDir::new("report-nostore");
+        let cfg = local_cfg(&data.0);
+        assert!(summary(&cfg, None, Some("1h"), false).is_err());
+        assert!(summary(&cfg, None, Some("1h"), true).is_err());
+        for metrics in [None, Some("cpu"), Some("")] {
+            assert!(export_csv(&cfg, None, Some("1h"), None, None, metrics, false).is_err(), "{metrics:?}");
+        }
+        let mut src = Source::open(&cfg, None).unwrap();
+        assert!(src.query(&["cpu"], 0, 60, 1).is_err());
+        assert!(src.agents_json(0, 0).unwrap().contains("\"offline\":true"));
+        assert_eq!(src.jobs_json(0).unwrap(), "{\"live\":[],\"done\":[]}");
     }
 
     #[cfg(feature = "storage")]

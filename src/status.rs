@@ -24,15 +24,18 @@ fn print(s: &str) -> io::Result<()> {
 pub fn status(cfg: &Config) -> io::Result<()> {
     let mut o = String::new();
     let now = sys::now();
+    let mut daemon_info = None;
     match Conn::open(&cfg.socket) {
         Ok(mut cn) => {
             let mut b = Vec::new();
             proto::simple(&mut b, proto::req::INFO);
             let info = cn.request(&b, resp::INFO, 3000).unwrap_or_default();
             let _ = writeln!(o, "daemon     running ({})", cfg.socket);
-            for line in String::from_utf8_lossy(&info).split('\n').filter(|l| !l.is_empty() && !l.starts_with("store.")) {
+            let info = String::from_utf8_lossy(&info).into_owned();
+            for line in info.split('\n').filter(|l| !l.is_empty() && !l.starts_with("store.")) {
                 let _ = writeln!(o, "  {line}");
             }
+            daemon_info = Some(info);
         }
         Err(_) => {
             let _ = writeln!(o, "daemon     not running (no answer on {})", cfg.socket);
@@ -42,12 +45,29 @@ pub fn status(cfg: &Config) -> io::Result<()> {
     if let Some(w) = sys::file_size(cfg.data_dir.join("wal")) {
         let _ = writeln!(o, "wal        {}", sys::human_bytes(w as f64));
     }
-    if cfg!(feature = "storage") {
-        storage(&mut o, cfg, now);
-    } else {
-        let _ = writeln!(o, "storage    none: the daemon keeps the last hour in memory (built without the storage feature)");
+    match storage_note(daemon_info.as_deref()) {
+        Some(note) => {
+            let _ = writeln!(o, "storage    {note}");
+        }
+        None => storage(&mut o, cfg, now),
     }
     print(&o)
+}
+
+/// What `status` says instead of the disk-use table, if anything: the
+/// daemon's own answer decides whether it keeps history on disk
+/// (`storage=memory`: a daemon built without storage); a client built
+/// without storage cannot measure the files itself.
+fn storage_note(daemon_info: Option<&str>) -> Option<String> {
+    let get = |k: &str| daemon_info?.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('='));
+    if get("storage") == Some("memory") {
+        let h = get("history").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+        return Some(format!("memory only: the daemon keeps the last {} min, nothing on disk (built without the storage feature)", h / 60));
+    }
+    if !cfg!(feature = "storage") {
+        return Some("disk use not shown: this bedside was built without the storage feature, so it cannot read the store".into());
+    }
+    None
 }
 
 /// `bedside reload`: the local daemon re-reads `[retention]` and `[budget]`
@@ -356,6 +376,22 @@ pub fn recode(input: &str, output: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The storage line follows the daemon's answer, not this build: a
+    /// live-only daemon says so whatever the client, and a client without
+    /// storage says it cannot measure, not that the daemon has no disk.
+    #[test]
+    fn the_storage_line_follows_the_daemon() {
+        let live = "host=h\nstorage=memory\nhistory=3600\n";
+        assert!(storage_note(Some(live)).unwrap().starts_with("memory only: the daemon keeps the last 60 min"));
+        let disk = "host=h\nstore.raw=0,,2592000,,0\n";
+        // with storage: the disk table; without: why it is not shown
+        let want = (!cfg!(feature = "storage"))
+            .then(|| "disk use not shown: this bedside was built without the storage feature, so it cannot read the store".to_string());
+        for info in [Some(disk), None] {
+            assert_eq!(storage_note(info), want);
+        }
+    }
 
     /// `fuzz-chunks` over chunks a store sealed (raw, 1m and 15m), with
     /// series of the shapes the codec encodes differently: constant,

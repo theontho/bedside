@@ -57,9 +57,14 @@ disk (`src/live.rs`):
   crash.
 - It writes nothing under the data directory except its lock file (and the
   job and agent state files when those features are on).
+- History older than the hour before the newest sample is gone, also after a
+  gap in sampling (a suspend) or a clock set back.
 - Its info says `storage=memory` and `history=3600` instead of the `store.*`
-  disk figures; the TUI's storage page says so instead of offering
-  retention and budget settings.
-- Without a daemon there are no files to read: `summary`, `export` and
-  `show` need a running daemon, and `fsck`, `chunk-stats`, `recode` and
+  disk figures. `bedside status` and the TUI's storage page (on the local
+  host or a remote one) say so, read-only: there are no retention or budget
+  settings to change.
+- A client built without `storage` cannot read the files: without a daemon
+  `summary`, `export` and `show` fail (the agents and jobs reports, which
+  read their own state files, still work), `status` says it cannot show disk
+  use, and `fsck`, `chunk-stats`, `recode` and
   `fuzz-chunks` are left out.
