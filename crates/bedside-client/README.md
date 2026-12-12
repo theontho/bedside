@@ -47,15 +47,22 @@ max in real units: `RSeries::bucket(i)`), `bucket_time(i)`. Buckets start
 at the range's start; `proto::align(start, end, step)` widens a range to
 whole multiples of the step, for bars that stay put between requests.
 
-`Client::agents(&AgentsRequest)` asks for the coding agents with typed
-flags (per-day rows since a time, no details, periods, rates without some
-kinds of tokens) and returns the JSON text.
+`Client::agents(&AgentsRequest)` (and `Subscription::agents`) asks for
+the coding agents with typed flags (per-day rows since a time, no details,
+periods, rates without some kinds of tokens) and returns the JSON text.
+`Client::alerts()` returns the daemon's active and recently cleared alerts
+parsed (`proto::alerts::Alerts`), from daemons whose info has `alerts=1`
+(`Info::serves_alerts()`); one without alert rules answers
+`ServerError::NoAlerts`. Processes, sensors and jobs have no method: build
+the frame with `proto` and send it with `request(frame, want)`.
 
 A program that looks on its own schedule (a UI on a timer) calls
 `Subscription::latest()` instead: it takes every sample that arrived since
 the last call without blocking and returns the newest, or `None`
 (`try_next()` takes one); `latest_or_wait(timeout)` waits for the next
-sample when none has arrived. `Sample::to_owned()` gives an `OwnedSample`
+sample when none has arrived. `sample_wait()` is a timeout for it: two
+sampling intervals and a second, once the interval is known (from
+`info()`, or `set_interval`). `Sample::to_owned()` gives an `OwnedSample`
 that is `Send + 'static`, to keep or hand to another thread.
 
 A subscription takes other requests too, so one connection per host
@@ -69,7 +76,9 @@ answer is skipped).
 listening TCP and UDP sockets with the process holding each (pid, name,
 parent, and the command line over the local socket), from daemons whose
 info has `listening=1` (`Info::serves_listening()`); an older daemon
-answers `ServerError::UnknownRequest`.
+answers `ServerError::UnknownRequest`. `listening_report()` gives the
+same list with whether the daemon could look into every process
+(`Listening::complete`).
 
 `examples/remote_viewer.rs` prints a host's CPU, memory, GPUs, home
 filesystem and power once a second with the typed readings, on its own
@@ -112,7 +121,9 @@ Addresses are typed: `Addr::Local(path)` or `Addr::Tcp(host, port)`,
 parsed from text with the rules above (`"nas".parse::<Addr>()`); a token
 is an `Option<auth::TokenSpec>` (`file:PATH` or `env:VAR`).
 `Client::open(&str, Option<&str>)` takes both as text (a local address
-ignores the token, as the daemon does). `Addr::default_local()` is where
+ignores the token, as the daemon does); `Client::connect(&Addr)`,
+`connect_with_token(&Addr, Option<&TokenSpec>)` and
+`connect_with_key(&Addr, auth::Key)` take them typed. `Addr::default_local()` is where
 this user's daemon listens, found as bedside's own commands find it (the
 `[api] socket` or `data_dir` of its config file, `XDG_RUNTIME_DIR`, the
 named pipe on Windows).

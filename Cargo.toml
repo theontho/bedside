@@ -63,7 +63,7 @@ name = "bedside"
 path = "src/main.rs"
 
 # Linux: reads the root-only RAPL counters for the daemon, given
-# cap_dac_read_search (README, "CPU power on Linux")
+# cap_dac_read_search (INSTALL.md, "CPU power on Linux")
 [[bin]]
 name = "bedside-rapl"
 path = "src/bin/bedside-rapl.rs"

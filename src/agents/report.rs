@@ -155,7 +155,7 @@ pub fn run(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&st
         if groups.len() > 1 {
             row_line(&mut o, "total", &total);
         }
-        o.push_str("\n* cost: as the agent logged it (Pi), else estimated from list API prices (src/agents/prices.rs); Copilot and unknown models: -\n");
+        o.push_str("\n* cost: as the agent logged it (Pi, Grok Build; Copilot AI credits at copilot_usd_per_credit), else estimated from list prices (bedside prices); models without a price: -\n");
     }
     let lims = arr("limits");
     if !lims.is_empty() {

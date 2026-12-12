@@ -104,6 +104,13 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --locked --no-deps -p bedside-proto -p bedside-client
+  links:
+    # the relative links and #anchors of the README, INSTALL.md, docs/,
+    # the crates' READMEs and site/ (no web requests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tools/check-links.py
   features:
     # the supported Cargo feature sets (docs/FEATURES.md), each built,
     # linted and tested; the default set is the rust job above. macOS
