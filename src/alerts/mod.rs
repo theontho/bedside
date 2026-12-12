@@ -973,6 +973,8 @@ pub fn read_alerts(text: &str) -> Vec<Alert> {
 /// alerts; without a daemon, the history file.
 pub fn report(cfg: &Config, host: Option<&str>, json: bool) -> io::Result<()> {
     let mut src = crate::report::Source::open(cfg, host)?;
+    // a host's collector copy has no alerts: not this machine's file
+    src.not_copy("alerts")?;
     let label = src.get("host").unwrap_or("?").to_string();
     let serves = src.get("alerts") == Some("1");
     let (alerts, label, offline) = match src.conn.as_mut() {

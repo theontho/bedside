@@ -74,6 +74,9 @@ span reaches `now` are never deleted (`src/budget.rs`).
   agents/state               coding-agent log offsets and per-day totals (text)
   agents/days                per-day totals older than three days (text)
   agents/cold                logs not written for a week (text)
+  collector/<host>/          another host's history, pulled by the collector
+                             (docs/COLLECTOR.md): 1m/ and 15m/ rollup chunks
+                             as above, `info` and `state` (text)
 ```
 
 Every complete file is written atomically: write `.tmp-<name>`, fsync,

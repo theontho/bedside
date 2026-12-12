@@ -100,6 +100,86 @@ fn quiet_hours(v: &str) -> Result<(u32, u32), String> {
     }
 }
 
+/// `[collector]` and `[collector.host.NAME]`: the daemon pulls other hosts'
+/// history into its own store (src/collector, docs/COLLECTOR.md).
+#[derive(Clone, Debug)]
+pub struct Collector {
+    /// `enabled`: None = on when hosts are named (`hosts` or a
+    /// `[collector.host.NAME]` section)
+    pub enabled: Option<bool>,
+    /// `hosts`: the `[hosts]` names to pull (empty: every `[hosts]` entry)
+    pub hosts: Vec<String>,
+    /// `every`: seconds between rounds
+    pub every: i64,
+    /// `concurrency`: hosts pulled at once (one connection each)
+    pub concurrency: u32,
+    /// `budget`: bytes for every host's copy together (None: no limit)
+    pub budget: Option<u64>,
+    /// `retention_1m`, `retention_15m`: seconds kept of each tier (0: the
+    /// tier is not pulled)
+    pub m1_retention: i64,
+    pub m15_retention: i64,
+    /// `catchup`: the most 1-minute history pulled from one host in one
+    /// round (the 15-minute tier: 15 times as much)
+    pub catchup: i64,
+    /// `pause_ms`: the pause between two requests to a host
+    pub pause_ms: u32,
+    /// `dir`: where the copies live (empty: `<data>/collector`, see
+    /// `Config::collector_dir`)
+    pub dir: PathBuf,
+    /// `[collector.host.NAME]` sections, in file order
+    pub per_host: Vec<CollectorHost>,
+}
+
+impl Default for Collector {
+    fn default() -> Self {
+        Collector {
+            enabled: None,
+            hosts: Vec::new(),
+            every: 900,
+            concurrency: 4,
+            budget: Some(2 << 30),
+            m1_retention: 90 * 86400,
+            m15_retention: 5 * 365 * 86400,
+            catchup: 7 * 86400,
+            pause_ms: 50,
+            dir: PathBuf::new(),
+            per_host: Vec::new(),
+        }
+    }
+}
+
+impl Collector {
+    /// The collector runs: enabled, or hosts named and not disabled.
+    pub fn on(&self) -> bool {
+        self.enabled.unwrap_or(!self.hosts.is_empty() || !self.per_host.is_empty())
+    }
+
+    fn host_mut(&mut self, name: &str) -> &mut CollectorHost {
+        match self.per_host.iter().position(|h| h.name == name) {
+            Some(i) => &mut self.per_host[i],
+            None => {
+                self.per_host.push(CollectorHost { name: name.to_string(), ..CollectorHost::default() });
+                self.per_host.last_mut().expect("just pushed")
+            }
+        }
+    }
+}
+
+/// `[collector.host.NAME]`: how to reach one host and what to keep of it.
+#[derive(Clone, Debug, Default)]
+pub struct CollectorHost {
+    pub name: String,
+    /// `addr`, `token`: as in `[hosts]` (default: the `[hosts]` entry's)
+    pub addr: String,
+    pub token: String,
+    /// `ssh`: pull over `ssh HOST bedside connect --stdio` instead
+    pub ssh: String,
+    /// `retention_1m`, `retention_15m` for this host
+    pub m1_retention: Option<i64>,
+    pub m15_retention: Option<i64>,
+}
+
 /// `[discovery]`: finding daemons on the local network (src/discovery.rs,
 /// README "Finding hosts on the network"). Everything is off by default.
 #[derive(Clone, Debug, Default)]
@@ -182,6 +262,8 @@ pub struct Config {
     pub agent_prices: Vec<(String, [f64; 5])>,
     /// [alerts], [alerts.rules]
     pub alerts: Alerts,
+    /// [collector], [collector.host.NAME]
+    pub collector: Collector,
     /// [discovery]
     pub discovery: Discovery,
     /// Settings that turn on a feature this build leaves out, switched off
@@ -228,9 +310,18 @@ impl Default for Config {
             agent_details: "local".into(),
             agent_prices: Vec::new(),
             alerts: Alerts::default(),
+            collector: Collector::default(),
             discovery: Discovery::default(),
             warnings: Vec::new(),
         }
+    }
+}
+
+impl Config {
+    /// Where the collector keeps its copies: `[collector] dir`, else
+    /// `collector` in the data directory (as `--data` sets it).
+    pub fn collector_dir(&self) -> PathBuf {
+        if self.collector.dir.as_os_str().is_empty() { self.data_dir.join("collector") } else { self.collector.dir.clone() }
     }
 }
 
@@ -577,6 +668,49 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
             cfg.theme_entries.push((key.to_string(), val.to_string()));
         }
         "hosts" => cfg.hosts.push(parse_host(key, val_raw)?),
+        "collector" => {
+            let c = &mut cfg.collector;
+            match key {
+                "enabled" => c.enabled = Some(val != "false"),
+                "hosts" => c.hosts = parse_array(val_raw),
+                "every" => {
+                    c.every =
+                        sys::parse_duration(val).filter(|d| (60..=86400).contains(d)).ok_or_else(|| format!("[collector] every: want 1m to 1d, not '{val}'"))?
+                }
+                "concurrency" => c.concurrency = whole(key, val, 1, 64)?,
+                "budget" => c.budget = crate::budget::parse_size(val)?,
+                "retention_1m" => c.m1_retention = duration(val).map_err(|e| format!("[collector] {key}: {e}"))?,
+                "retention_15m" => c.m15_retention = duration(val).map_err(|e| format!("[collector] {key}: {e}"))?,
+                "catchup" => {
+                    c.catchup = sys::parse_duration(val)
+                        .filter(|d| (3600..=366 * 86400).contains(d))
+                        .ok_or_else(|| format!("[collector] catchup: want 1h to 1y, not '{val}'"))?
+                }
+                "pause_ms" => c.pause_ms = whole(key, val, 0, 60_000)?,
+                "dir" => c.dir = PathBuf::from(expand(val)),
+                _ => {}
+            }
+        }
+        s if s.starts_with("collector.host.") => {
+            let name = &s["collector.host.".len()..];
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) || name.starts_with('.') {
+                return Err(format!("[{s}]: a host name takes letters, digits, '.', '_' and '-'"));
+            }
+            let h = cfg.collector.host_mut(name);
+            match key {
+                "addr" => h.addr = val.to_string(),
+                "token" => {
+                    h.token = match val.strip_prefix("file:") {
+                        Some(p) => format!("file:{}", expand(p)),
+                        None => val.to_string(),
+                    }
+                }
+                "ssh" => h.ssh = val.to_string(),
+                "retention_1m" => h.m1_retention = Some(duration(val).map_err(|e| format!("[{s}] {key}: {e}"))?),
+                "retention_15m" => h.m15_retention = Some(duration(val).map_err(|e| format!("[{s}] {key}: {e}"))?),
+                _ => {}
+            }
+        }
         "discovery" => {
             let d = &mut cfg.discovery;
             let flag = |v: &str| match v {

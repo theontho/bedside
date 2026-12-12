@@ -923,6 +923,17 @@ pub fn rusage() -> (i64, i64) {
     crate::win::rusage()
 }
 
+/// Seconds as "45s", "12m", "3h", "2d".
+pub fn ago(secs: i64) -> String {
+    let s = secs.max(0);
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m", s / 60),
+        3600..172800 => format!("{}h", s / 3600),
+        _ => format!("{}d", s / 86400),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

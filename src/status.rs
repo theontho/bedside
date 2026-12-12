@@ -51,7 +51,60 @@ pub fn status(cfg: &Config) -> io::Result<()> {
         }
         None => storage(&mut o, cfg, now),
     }
+    #[cfg(feature = "collector")]
+    if cfg.collector.on() {
+        collector(&mut o, cfg, now);
+    }
     print(&o)
+}
+
+/// The collector's copies: per host, when it was last pulled, its files
+/// and size, how far its history goes, and the last error.
+#[cfg(feature = "collector")]
+fn collector(o: &mut String, cfg: &Config, now: i64) {
+    use crate::collector::{self, copy};
+    let c = &cfg.collector;
+    let opts = collector::Opts::from_config(cfg);
+    let use_ = collector::usage(&opts.dir);
+    let total: u64 = use_.iter().map(|u| u.2).sum();
+    let budget = c.budget.map_or("no budget".to_string(), |b| format!("budget {}", budget::fmt_size(b)));
+    let _ = writeln!(
+        o,
+        "collector  {} host(s) every {}, {} at once, {} in {} ({budget})",
+        opts.targets.len(),
+        copy::ago(c.every),
+        c.concurrency,
+        sys::human_bytes(total as f64),
+        opts.dir.display()
+    );
+    let _ = writeln!(o, "  {:<16} {:>10} {:>6} {:>10} {:>17}  note", "host", "pulled", "files", "size", "until");
+    let mut names: Vec<String> = opts.targets.iter().map(|t| copy::dir_name(&t.name)).collect();
+    for u in &use_ {
+        if !names.contains(&u.0) {
+            names.push(u.0.clone());
+        }
+    }
+    for n in names {
+        let (files, bytes, st) = use_.iter().find(|u| u.0 == n).map_or((0, 0, collector::State::default()), |u| (u.1, u.2, u.3.clone()));
+        let configured = opts.targets.iter().any(|t| copy::dir_name(&t.name) == n);
+        let until = st.next.iter().copied().max().unwrap_or(0);
+        let note = if !configured {
+            "not configured (kept until retention or the budget removes it)".to_string()
+        } else if st.tried == 0 {
+            "not pulled yet".to_string()
+        } else {
+            st.err.clone()
+        };
+        let _ = writeln!(
+            o,
+            "  {:<16} {:>10} {:>6} {:>10} {:>17}  {note}",
+            n,
+            if st.ok > 0 { format!("{} ago", copy::ago(now - st.ok)) } else { "never".into() },
+            files,
+            sys::human_bytes(bytes as f64),
+            if until > 0 { sys::fmt_local(until) } else { "-".into() }
+        );
+    }
 }
 
 /// What `status` says instead of the disk-use table, if anything: the
