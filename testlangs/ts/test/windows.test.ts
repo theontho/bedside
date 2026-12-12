@@ -3,7 +3,6 @@ import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as collect from "../src/collect.ts";
-import { damp, netName } from "../src/collect_windows.ts";
 import * as config from "../src/config.ts";
 import { Daemon } from "../src/daemon.ts";
 import { acquireLock } from "../src/libc_any.ts";
@@ -12,7 +11,9 @@ import { MISSING, Registry, Sample } from "../src/series.ts";
 import * as sys from "../src/sys.ts";
 
 describe.if(sys.isWindows)("native Windows support", () => {
-  test("netName and damp match Windows collector rules", () => {
+  test("netName and damp match Windows collector rules", async () => {
+    // Imported here: collect_windows.ts loads kernel32.dll as it loads.
+    const { damp, netName } = await import("../src/collect_windows.ts");
     expect(netName("Ethernet 2")).toBe("ethernet-2");
     expect(netName("Wi-Fi")).toBe("wi-fi");
     expect(netName("vEthernet (WSL (Hyper-V firewall))")).toBe("vethernet-wsl-hyper-v-firewall");

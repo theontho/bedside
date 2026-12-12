@@ -1328,8 +1328,17 @@ mod tests {
         let cpu = res.find("cpu").unwrap();
         assert_eq!(cpu.aggs[0].n, 3600);
         assert_eq!(res.find("psi.cpu").unwrap().aggs[1].max, 10);
-        // a second run skips the hours vitals already has
-        run(&cfg, src.to_str().unwrap()).unwrap();
+        // a second run skips the hours vitals already has. Retry a moment on
+        // AlreadyRunning: another test's fork (the xz tests) can hold a copy
+        // of the first run's lock fd until its exec, and flock follows it.
+        let mut tries = 0;
+        loop {
+            match run(&cfg, src.to_str().unwrap()) {
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && tries < 50 => tries += 1,
+                r => break r.unwrap(),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         assert_eq!(store::list_chunks(&root.0.join("data/raw")).len(), 2);
     }
 

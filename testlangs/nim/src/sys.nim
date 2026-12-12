@@ -819,7 +819,8 @@ when isWindows:
     cint(WSAPoll(fds, DWORD(n), int32(timeoutMs)))
 else:
   type PollFd* = TPollfd
-  const
+  # `let`, not `const`: on macOS std/posix imports these as C variables.
+  let
     pollIn* = posix.POLLIN
     pollOut* = posix.POLLOUT
     pollErr* = posix.POLLERR
