@@ -786,6 +786,7 @@ impl Tracker {
                 let i = self.oc_session(&db.path, &a.session, &a.parent, &a.cwd, &a.title);
                 let f = &mut self.files[i];
                 f.mtime = f.mtime.max(a.updated_ms / 1000);
+                f.ctx.turn_open = a.open;
             }
             for m in found.msgs {
                 let i = self.oc_session(&db.path, &m.session, &m.parent, &m.cwd, &m.title);
@@ -1519,6 +1520,11 @@ impl Tracker {
                 if f.mtime >= now - WORKING_SECS || (f.ctx.turn_open && f.mtime >= now - OPEN_SECS) {
                     e.subs_active += 1;
                 }
+            }
+            // Copilot's subagents log into the session's own log
+            if f.ctx.bg > 0 && f.mtime >= now - OPEN_SECS {
+                e.subs = e.subs.saturating_add(f.ctx.bg);
+                e.subs_active = e.subs_active.saturating_add(f.ctx.bg);
             }
         }
         let mut out: Vec<Live> = Vec::new();
