@@ -7,6 +7,10 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// bedside's version (Cargo.toml), shown by `--version`, the daemon's info
+/// answer and the TUI help.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub const IS_LINUX: bool = cfg!(target_os = "linux");
 pub const IS_MACOS: bool = cfg!(target_os = "macos");
 pub const IS_WINDOWS: bool = cfg!(windows);
@@ -40,21 +44,16 @@ pub use std::os::unix::fs::{FileExt, MetadataExt};
 
 /// (device, inode) of an open file: its identity, which replacing it under
 /// the same name (a rename over it) changes. Windows: (volume serial
-/// number, file index).
+/// number, file index). On Unix the file's `Metadata` has them
+/// (`dev()`, `ino()`): no call of its own there.
+#[cfg(windows)]
 pub fn file_id_of(f: &fs::File) -> io::Result<(u64, u64)> {
-    #[cfg(unix)]
-    {
-        let m = f.metadata()?;
-        Ok((m.dev(), m.ino()))
-    }
-    #[cfg(windows)]
-    {
-        crate::win::file_id(f)
-    }
+    crate::win::file_id(f)
 }
 
-/// `file_id_of` by path (Windows opens it for attributes only, sharing
+/// The identity by path (Windows opens it for attributes only, sharing
 /// everything, so a writer or a rename is never blocked).
+#[cfg(any(windows, test))]
 pub fn file_id(p: &Path) -> io::Result<(u64, u64)> {
     #[cfg(unix)]
     {
@@ -179,12 +178,25 @@ pub fn private(o: &mut OpenOptions) -> &mut OpenOptions {
 
 /// Unix seconds (wall clock).
 pub fn now() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) + test_skew()
 }
 
 /// Unix nanoseconds (wall clock).
 pub fn now_ns() -> i128 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i128).unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i128).unwrap_or(0) + test_skew() as i128 * 1_000_000_000
+}
+
+/// Tests only: BEDSIDE_TEST_SKEW_DAYS=N moves the wall clock N days ahead,
+/// to catch tests that only pass near the date they were written.
+#[cfg(test)]
+fn test_skew() -> i64 {
+    static SKEW: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *SKEW.get_or_init(|| std::env::var("BEDSIDE_TEST_SKEW_DAYS").ok().and_then(|d| d.parse::<i64>().ok()).unwrap_or(0) * 86400)
+}
+
+#[cfg(not(test))]
+fn test_skew() -> i64 {
+    0
 }
 
 /// CLOCK_MONOTONIC in nanoseconds (time since boot, as in bedside): large from
@@ -267,6 +279,105 @@ pub fn pread_one<'a>(f: &File, buf: &'a mut [u8]) -> Option<&'a [u8]> {
     }
 }
 
+// ---------------------------------------------------------------- process directory
+
+/// The numeric entries of a process directory (/proc, or a fake root in
+/// tests): one opendir, closed when dropped, yielding each pid with its
+/// name bytes (for openat relative to `fd()`). Entries that are not all
+/// digits or do not fit an i32 are skipped.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // Linux walkers; tests everywhere
+pub struct ProcDir {
+    dir: std::ptr::NonNull<libc::DIR>,
+}
+
+/// One process entry of a `ProcDir`.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Copy)]
+pub struct ProcEntry {
+    pub pid: i32,
+    name: [u8; 10],
+    len: u8,
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl ProcEntry {
+    /// The entry's name: the pid in decimal, as the directory lists it.
+    pub fn name(&self) -> &[u8] {
+        &self.name[..self.len as usize]
+    }
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl ProcDir {
+    pub fn open(path: &std::ffi::CStr) -> Option<ProcDir> {
+        // SAFETY: path is NUL-terminated.
+        let dir = unsafe { libc::opendir(path.as_ptr()) };
+        std::ptr::NonNull::new(dir).map(|dir| ProcDir { dir })
+    }
+
+    /// The directory's fd, for openat (valid while self lives; -1 if the
+    /// platform has none).
+    pub fn fd(&self) -> RawFd {
+        // SAFETY: dir is a live DIR* until drop.
+        unsafe { libc::dirfd(self.dir.as_ptr()) }
+    }
+}
+
+#[cfg(unix)]
+impl Iterator for ProcDir {
+    type Item = ProcEntry;
+
+    fn next(&mut self) -> Option<ProcEntry> {
+        loop {
+            // SAFETY: dir is a live DIR* until drop; readdir returns NULL
+            // at the end, and the entry stays valid until the next call.
+            let ent = unsafe { libc::readdir(self.dir.as_ptr()) };
+            if ent.is_null() {
+                return None;
+            }
+            // SAFETY: d_name is NUL-terminated inside the dirent.
+            let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
+            if let Some(e) = proc_entry(name) {
+                return Some(e);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcDir {
+    fn drop(&mut self) {
+        // SAFETY: dir came from opendir and is closed only here.
+        unsafe { libc::closedir(self.dir.as_ptr()) };
+    }
+}
+
+/// A directory entry name as a pid: all digits, fitting an i32.
+#[cfg(unix)]
+fn proc_entry(name: &[u8]) -> Option<ProcEntry> {
+    if name.is_empty() || name.len() > 10 || !name.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let v = name.iter().fold(0u64, |v, &c| v * 10 + u64::from(c - b'0'));
+    let pid = i32::try_from(v).ok()?;
+    let mut e = ProcEntry { pid, name: [0; 10], len: name.len() as u8 };
+    e.name[..name.len()].copy_from_slice(name);
+    Some(e)
+}
+
+/// Tests: whether `fd` is open on the file with this (dev, ino); false
+/// once it is closed (or reused for another file by a parallel test).
+#[cfg(all(test, unix))]
+pub(crate) fn fd_is(fd: RawFd, id: (u64, u64)) -> bool {
+    // SAFETY: st is a valid out-pointer; a closed fd fails with EBADF.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    (unsafe { libc::fstat(fd, &mut st) }) == 0 && (st.st_dev as u64, st.st_ino as u64) == id
+}
+
 pub fn mkdirp(path: impl AsRef<Path>) -> io::Result<()> {
     let mut b = fs::DirBuilder::new();
     b.recursive(true);
@@ -275,24 +386,85 @@ pub fn mkdirp(path: impl AsRef<Path>) -> io::Result<()> {
     b.create(path)
 }
 
+#[cfg(test)]
+thread_local! {
+    static NO_FLUSH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests only: fsync() on this thread does nothing while the guard lives,
+/// for tests that write many files and do not test durability (a full
+/// flush takes ~10 ms on macOS).
+#[cfg(test)]
+#[must_use]
+pub fn test_no_flush() -> NoFlush {
+    NO_FLUSH.with(|f| f.set(true));
+    NoFlush
+}
+
+#[cfg(test)]
+pub struct NoFlush;
+
+#[cfg(test)]
+impl Drop for NoFlush {
+    fn drop(&mut self) {
+        NO_FLUSH.with(|f| f.set(false));
+    }
+}
+
+#[cfg(test)]
+fn no_flush() -> bool {
+    NO_FLUSH.with(|f| f.get())
+}
+
+#[cfg(not(test))]
+fn no_flush() -> bool {
+    false
+}
+
 /// Make a file's data and metadata durable, like fsync. On macOS fsync()
 /// only hands the data to the drive, which may keep it in its write cache;
 /// F_FULLFSYNC also flushes that cache. It falls back to fsync() where the
 /// file system does not support it.
 #[cfg(windows)]
 pub fn fsync(f: &File) -> io::Result<()> {
+    if no_flush() {
+        return Ok(());
+    }
     f.sync_all()
 }
 
 #[cfg(unix)]
 pub fn fsync(f: &File) -> io::Result<()> {
     use std::os::fd::AsRawFd;
+    if no_flush() {
+        return Ok(());
+    }
     let fd = f.as_raw_fd();
     #[cfg(target_os = "macos")]
     if unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) } == 0 {
         return Ok(());
     }
     if unsafe { libc::fsync(fd) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+/// Order a file's writes before later ones, for a log that tolerates losing
+/// its tail: on macOS F_BARRIERFSYNC, a write barrier that does not flush
+/// the drive's whole cache as F_FULLFSYNC does (each one costs every app on
+/// the machine a cache flush). Elsewhere, and where the file system does
+/// not support it, the same as `fsync`.
+#[cfg(target_os = "macos")]
+pub fn fsync_barrier(f: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = f.as_raw_fd();
+    if unsafe { libc::fcntl(fd, libc::F_BARRIERFSYNC) } == 0 {
+        return Ok(());
+    }
+    if unsafe { libc::fsync(fd) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn fsync_barrier(f: &File) -> io::Result<()> {
+    fsync(f)
 }
 
 pub fn fsync_dir(dir: impl AsRef<Path>) {
@@ -783,6 +955,34 @@ mod tests {
         write_atomic(&d, "b", b"y").unwrap();
         write_atomic(&d, "b", b"z").unwrap();
         assert_eq!(fs::read(d.join("b")).unwrap(), b"z");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proc_dir_yields_numeric_entries_and_closes_on_drop() {
+        let d = std::env::temp_dir().join(format!("bedside-procdir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        for n in ["1", "42", "2147483647", "self", "12a", "a12", "2147483648", "99999999999", "0x1f"] {
+            mkdirp(d.join(n)).unwrap();
+        }
+        File::create(d.join("777")).unwrap();
+        File::create(d.join("uptime")).unwrap();
+        let c = std::ffi::CString::new(d.to_str().unwrap()).unwrap();
+        let mut dir = ProcDir::open(&c).unwrap();
+        let fd = dir.fd();
+        assert!(fd >= 0);
+        let m = fs::metadata(&d).unwrap();
+        let id = (m.dev(), m.ino());
+        assert!(fd_is(fd, id));
+        let mut got: Vec<(i32, Vec<u8>)> = dir.by_ref().map(|e| (e.pid, e.name().to_vec())).collect();
+        got.sort();
+        let want: Vec<(i32, Vec<u8>)> = [1, 42, 777, i32::MAX].iter().map(|&p| (p, p.to_string().into_bytes())).collect();
+        assert_eq!(got, want);
+        assert!(dir.next().is_none());
+        drop(dir);
+        assert!(!fd_is(fd, id), "closedir on drop");
+        assert!(ProcDir::open(c"/nonexistent-bedside-procdir").is_none());
         let _ = fs::remove_dir_all(&d);
     }
 

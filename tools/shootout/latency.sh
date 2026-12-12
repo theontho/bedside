@@ -38,6 +38,11 @@ res="$out/$tag-latency.jsonl"
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/shootout-import.XXXXXX")
 cfg="$scratch/empty.toml"
 : > "$cfg"
+# FF_MIN_SENSORS=N: sensor readings first-frame needs for a full frame (default 4;
+# 1 on a Raspberry Pi, whose sensors box has one SoC temperature)
+# FIRST_FRAME_ONLY=1: only the first-frame runs (the scratch daemon is still set up)
+# SCRATCH_INTERVAL=N: the scratch daemons (and every client) get `interval = N`
+[ -n "${SCRATCH_INTERVAL:-}" ] && echo "interval = $SCRATCH_INTERVAL" > "$cfg"
 for i in $impls; do
   case $i in  # rs is vitals-rs (testlangs/rust); VITALS_RS_BIN overrides
     rs) b="$HOME/.local/bin/${VITALS_RS_BIN:-vitals-rs}" ;;
@@ -65,7 +70,7 @@ for i in $impls; do
     E1="--since 1d"; E7="--since 7d"; S1="--since 1d"; S7="--since 7d"
   fi
   for r in $(seq 1 "$n"); do
-    timeout 30 "$PY" "$here/first-frame.py" --size 160x48 --timeout 10 -- "$b" "$@" |
+    timeout 30 "$PY" "$here/first-frame.py" --size 160x48 --timeout 10 --min-sensors "${FF_MIN_SENSORS:-4}" -- "$b" "$@" |
       python3 -c "import json,sys; d=json.loads(sys.stdin.read()); d.update(impl='$i', test='first-frame', run=$r); print(json.dumps(d))" >> "$res"
   done
   t() { # t TEST N CMD...
@@ -75,6 +80,7 @@ for i in $impls; do
 for l in sys.stdin:
     d=json.loads(l); d.update(impl='$i', test='$test'); print(json.dumps(d))" >> "$res"
   }
+  if [ "${FIRST_FRAME_ONLY:-0}" != 1 ]; then
   # shellcheck disable=SC2086
   {
     t dump "$n" "$b" "$@" --dump 160x48
@@ -89,6 +95,7 @@ for l in sys.stdin:
     python3 -c "import json,sys
 for l in sys.stdin:
     d=json.loads(l); d.update(impl='$i', test='import'); print(json.dumps(d))" >> "$res"
+  fi
   if [ -n "$dpid" ]; then
     kill "$dpid" 2>/dev/null; wait "$dpid" 2>/dev/null
   fi

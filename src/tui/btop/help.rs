@@ -1,0 +1,354 @@
+//! The `?` help and options overlay.
+
+use super::*;
+
+pub(crate) const HELP_OPT_COUNT: usize = 16;
+
+/// The keys the `?` overlay lists: those of the view under it.
+fn help_keys(st: &State) -> Vec<(&'static str, &'static str)> {
+    let common = [("p  r  q", "privacy · reconnect · quit"), ("?  Esc", "close this help")];
+    let mut k: Vec<(&str, &str)> = if st.show_agents {
+        vec![
+            ("t c m n", "sort: tokens/min · CPU · memory · most recent"),
+            ("d", "totals: today · yesterday · last 7 · last 30 days"),
+            ("i", "tokens/min counts: all · input+output · output · ..."),
+            ("↑↓ PgUp/Dn", "scroll the sessions · Home/End"),
+            ("+/-  h/l", "zoom the history · scroll back/fwd · L live"),
+            ("a  j", "back · jobs view"),
+            ("f  1-9", if st.show_fleet { "this host's view · open a host" } else { "every host's agents (fleet)" }),
+        ]
+    } else if st.show_jobs {
+        vec![
+            ("↑↓ PgUp/Dn", "scroll the jobs · Home/End"),
+            ("j  a", "back · agents view"),
+            ("f  1-9", if st.show_fleet { "this host's view · open a host" } else { "every host's jobs (fleet)" }),
+        ]
+    } else if st.show_fleet && st.fleet.as_ref().is_some_and(|f| f.period_on) {
+        vec![
+            ("d  D", "period: today · 7 · 30 days · the last D days"),
+            ("n w c t", "sort: host · kWh · cost · tokens (again: reverse)"),
+            ("<  >  click", "sort by the previous · next column · a heading"),
+            ("/  Esc", "filter hosts by name · clear the filter"),
+            ("e  1-9", "back to the hosts · open a host"),
+            ("a  j  f", "every host's agents · jobs · host view"),
+            ("↑↓ PgUp/Dn", "scroll the hosts"),
+        ]
+    } else if st.show_fleet {
+        let lay = st.fleet.as_ref().map_or("auto", |f| f.layout_name());
+        vec![
+            ("1-9", "open a host"),
+            (
+                "v",
+                if lay == "auto" {
+                    "cards · table (now: by size)"
+                } else if lay == "cards" {
+                    "cards · table (now: cards)"
+                } else {
+                    "cards · table (now: table)"
+                },
+            ),
+            ("n s c m w", "sort: host · state · CPU · memory · power"),
+            ("g t l u", "sort: GPU · tokens/min · load · uptime"),
+            ("<  >  click", "sort by the previous · next column · a heading"),
+            ("/  Esc", "filter hosts by name · clear the filter"),
+            ("e", "energy, cost and tokens per host over a period"),
+            ("a  j", "every host's agents · jobs"),
+            ("f  Tab", "host view · next host"),
+            ("↑↓ PgUp/Dn", "scroll the hosts"),
+        ]
+    } else {
+        vec![
+            ("1-8", "toggle boxes (cpu mem disk net pwr proc sens gpu)"),
+            ("+/-  h/l", "zoom history · scroll back/fwd · L live"),
+            ("Tab  f", "next host · fleet overview"),
+            ("j  a", "jobs · agents view"),
+            ("s  i  I", "net sync · cycle net NIC · disk I/O graph"),
+            ("/  t  x", "proc filter · tree · collapse children"),
+            ("Enter  K", if crate::sys::IS_WINDOWS { "proc detail+graph · end it (local only)" } else { "proc detail+graph · SIGTERM (local only)" }),
+            ("X", if crate::sys::IS_WINDOWS { "proc menu: end · suspend · resume · priority" } else { "proc signal menu: KILL HUP STOP CONT… · renice" }),
+            ("Space v u", "proc pause · reverse · lazy sort · % mem"),
+            ("o  C  T", "proc scope mine · CPU% 1/all cores · TIME+"),
+            ("c m d n e", "proc sort: cpu · mem · io · net · watts"),
+        ]
+    };
+    k.extend(common);
+    k
+}
+
+/// The bed of the bedside icon (docs/bedside.svg) as 16x8 pixels, drawn two
+/// to a cell with half blocks: `W` wood, `w` dark wood, `P` pillow, `C`
+/// mattress, `B`/`b` blanket top and side, `H` the heartbeat.
+#[rustfmt::skip]
+const LOGO_BED: [&str; 8] = [
+    "WW..............",
+    "WW..............",
+    "WWPPP...........",
+    "WWPPPBBBBBHBBBBB",
+    "WWCCCbHHHHHbHHHb",
+    "WWCCCbbbbbbHbbbb",
+    "WWWWWWWWWWWWWWWW",
+    "ww............ww",
+];
+
+/// "bedside" in an 8-pixel-tall face, one string of rows per letter.
+const LOGO_GLYPHS: [(char, [&str; 8]); 5] = [
+    ('b', ["##...", "##...", "##...", "####.", "##.##", "##.##", "##.##", "####."]),
+    ('e', [".....", ".....", ".....", ".###.", "##.##", "#####", "##...", ".####"]),
+    ('d', ["...##", "...##", "...##", ".####", "##.##", "##.##", "##.##", ".####"]),
+    ('s', [".....", ".....", ".....", ".####", "##...", ".###.", "...##", "####."]),
+    ('i', ["..", "##", "..", "##", "##", "##", "##", "##"]),
+];
+
+/// Rows of the help banner: a margin, the half-block art, the version and a
+/// margin above the lists.
+const BANNER_H: usize = 7;
+/// Columns of the help banner: bed, gap, wordmark.
+const BANNER_W: usize = 16 + 3 + 38;
+/// Rows and columns of the compact banner for phone widths: the bed with the
+/// name and version as text beside it.
+const BANNER_SMALL_H: usize = 6;
+const BANNER_SMALL_W: usize = 16 + 2 + 8;
+
+/// The bedside banner at the top of the `?` overlay, like btop's logo: the
+/// bed icon and the name in pixel letters shaded orange to blue, the version
+/// under the name's right end. `small` keeps the bed and puts the name and
+/// version beside it as text, for phone widths.
+fn draw_banner(s: &mut Screen, rg: Reg, bg: Ink, small: bool) {
+    const WOOD: (u8, u8, u8) = (0xef, 0x8f, 0x2a);
+    const BLUE: (u8, u8, u8) = (0x4d, 0x86, 0xf0);
+    let ink = |(r, g, b): (u8, u8, u8)| Ink::rgb(r, g, b);
+    let mut px = [[None::<Ink>; BANNER_W]; 8];
+    for (y, row) in LOGO_BED.iter().enumerate() {
+        for (x, c) in row.chars().enumerate() {
+            px[y][x] = match c {
+                'W' => Some(ink(WOOD)),
+                'w' => Some(Ink::rgb(0xc4, 0x6f, 0x18)),
+                'P' => Some(Ink::rgb(0xff, 0xff, 0xff)),
+                'C' => Some(Ink::rgb(0xf6, 0xea, 0xd6)),
+                'B' => Some(Ink::rgb(0x7a, 0xa6, 0xf4)),
+                'b' => Some(ink(BLUE)),
+                'H' => Some(Ink::rgb(0xff, 0xff, 0xff)),
+                _ => None,
+            };
+        }
+    }
+    let mut x0 = 19;
+    for ch in (if small { "" } else { "bedside" }).chars() {
+        let Some((_, g)) = LOGO_GLYPHS.iter().find(|(c, _)| *c == ch) else { continue };
+        for (y, row) in g.iter().enumerate() {
+            for (dx, c) in row.chars().enumerate() {
+                if c == '#' {
+                    let t = (x0 + dx - 19) as f32 / 37.0;
+                    let m = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
+                    px[y][x0 + dx] = Some(Ink::rgb(m(WOOD.0, BLUE.0), m(WOOD.1, BLUE.1), m(WOOD.2, BLUE.2)));
+                }
+            }
+        }
+        x0 += g[0].len() + 1;
+    }
+    let left = (rg.r.w - if small { BANNER_SMALL_W } else { BANNER_W }) / 2;
+    for (cy, pair) in px.chunks(2).enumerate() {
+        for (x, (&top, &bot)) in pair[0].iter().zip(&pair[1]).enumerate() {
+            let (ch, fg, cbg) = match (top, bot) {
+                (Some(t), Some(b)) => ('▀', t, b),
+                (Some(t), None) => ('▀', t, bg),
+                (None, Some(b)) => ('▄', b, bg),
+                (None, None) => continue,
+            };
+            rg.put(s, left + x, 1 + cy, ch, Style { fg, bg: cbg, bold: false, dim: false });
+        }
+    }
+    let ver = sf!(24, "v{}", crate::sys::VERSION);
+    if small {
+        rg.text(s, left + 18, 2, "bedside", Style { bold: true, ..rg.cx.title_st() });
+        rg.text(s, left + 18, 3, &ver, rg.cx.gtext());
+    } else {
+        rg.text_r(s, left + BANNER_W, 5, &ver, rg.cx.gtext());
+    }
+}
+
+/// Draw the centered `?` Help, Live Options, Panels & Layout Presets modal
+/// over `s`, registering tap/click hits for every option, panel and action so
+/// phone/Rex users never need a keyboard.
+pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut Hits) {
+    hits.clear();
+    if s.w < 24 || s.h < 10 {
+        return;
+    }
+    let th = cx.th;
+    let mw = s.w.saturating_sub(if s.w < 56 { 2 } else { 4 }).min(110);
+    // title, every option, divider, panels row (host view), actions row
+    let host_view = !st.show_agents && !st.show_jobs && !st.show_fleet;
+    let want_h = HELP_OPT_COUNT + 1 + 3 + 2 - usize::from(!host_view);
+    // the banner only when it fits beside a full list of options; a compact
+    // one (bed and plain name) on phone widths
+    let room = |w: usize, h: usize| mw >= w + 2 && s.h.saturating_sub(2) >= want_h + h;
+    let banner = if room(BANNER_W, BANNER_H) {
+        Some((BANNER_H, false))
+    } else if room(BANNER_SMALL_W, BANNER_SMALL_H) {
+        Some((BANNER_SMALL_H, true))
+    } else {
+        None
+    };
+    let want_h = want_h + banner.map_or(0, |(h, _)| h);
+    let mh = s.h.saturating_sub(2).min(want_h);
+    let r = Rect { x: (s.w - mw) / 2, y: (s.h - mh) / 2, w: mw, h: mh };
+    let bg = cx.bg_ink();
+    let fill = Style { fg: th.main_fg, bg, bold: false, dim: false };
+    panel(cx, s, r, th.cpu_box, fill);
+    tag(cx, s, r, 2, 0, th.cpu_box, &[("?", cx.hi_st()), (" help & options", cx.title_st())], false);
+    let cw = tag_r(cx, s, r, r.w - 1, 0, th.cpu_box, &[("×", cx.hi_st()), (" close", cx.gtext())], false);
+    if cw > 0 {
+        hits.add(r.x + r.w - 1 - cw, r.y, cw, 1, Act::Key(b'?'));
+    }
+    let mut in_ = cx.reg(r).sub(1, 1, r.w.saturating_sub(2), r.h.saturating_sub(2));
+    if let Some((bh, small)) = banner {
+        draw_banner(s, in_.sub(0, 0, in_.r.w, bh), bg, small);
+        in_ = in_.sub(0, bh, in_.r.w, in_.r.h - bh);
+    }
+    if in_.r.w < 10 || in_.r.h < 4 {
+        return;
+    }
+    let bo = cx.o;
+    let onoff = |b: bool| if b { "on" } else { "off" };
+    let rate_lbl = btheme::rate_label(bo.update_ms, st.interval_s);
+    let tok_lbl = btheme::rate_label_tok(bo.rate_skip);
+    let opts: [(&str, &str); HELP_OPT_COUNT] = [
+        ("Graph symbol", bo.graph_symbol.as_str()),
+        ("16-color TTY", onoff(bo.low_color)),
+        ("Temp scale", bo.temp_scale.as_str()),
+        ("Base-10 sizes", onoff(bo.base_10_sizes)),
+        ("Rounded boxes", onoff(bo.rounded)),
+        ("Theme bg", onoff(bo.background)),
+        ("CPU upper", bo.cpu_upper.as_str()),
+        ("CPU lower", bo.cpu_lower.as_str()),
+        ("CPU single", onoff(bo.single_graph)),
+        ("Disk I/O mode", onoff(st.disk_io_mode)),
+        ("Vim keys j/k", onoff(bo.vim_keys)),
+        ("Sample rate", &rate_lbl),
+        ("Theme", st.look.theme_name()),
+        ("Proc CPU%", if bo.proc_per_core { "1 core" } else { "all cores" }),
+        ("Follow btop", onoff(st.look.following())),
+        ("Agent tok/min", &tok_lbl),
+    ];
+    // Reserve bottom 4 rows when room: divider, tappable Panels row, Presets/Actions row
+    let show_panels_row = host_view && in_.r.h >= 15;
+    let footer_rows = if show_panels_row { 3 } else { 2 };
+    let body_h = in_.r.h.saturating_sub(footer_rows);
+    let split = in_.r.w >= 64;
+    if split {
+        // the options need about 40 columns; the keys get the rest
+        let rw = (in_.r.w / 2).min(44);
+        let lw = in_.r.w - rw - 1;
+        for y in 0..body_h {
+            in_.put(s, lw, y, '│', cx.div_st());
+        }
+        let keys = help_keys(st);
+        let dx = (keys.iter().map(|(k, _)| ulen(k)).max().unwrap_or(9) + 1).min(lw / 3).max(1);
+        in_.text(s, 0, 0, "Keys", cx.title_st());
+        for (idx, &(k, desc)) in keys.iter().enumerate() {
+            let y = 1 + idx;
+            if y >= body_h {
+                break;
+            }
+            in_.text(s, 0, y, k, cx.hi_st());
+            if lw > dx {
+                in_.text(s, dx, y, cut(desc, lw - dx), fill);
+            }
+        }
+        let rg = in_.sub(lw + 2, 0, rw.saturating_sub(1), body_h);
+        rg.text(s, 0, 0, "Options (auto-saved on change)", cx.title_st());
+        // a short window scrolls the list to keep the selected one shown
+        let first = st.help_sel.saturating_sub(rg.r.h.saturating_sub(2));
+        for (idx, &(name, val)) in opts.iter().enumerate().skip(first) {
+            let y = 1 + idx - first;
+            if y >= rg.r.h {
+                break;
+            }
+            let sel = idx == st.help_sel;
+            let nst = if sel { Style { fg: th.hi_fg, bg, bold: true, dim: false } } else { fill };
+            let vst = if sel { Style { fg: th.title, bg, bold: true, dim: false } } else { Style { fg: th.graph_text, bg, bold: false, dim: false } };
+            rg.text(s, 0, y, if sel { "▸ " } else { "  " }, nst);
+            rg.text(s, 2, y, name, nst);
+            rg.text_r(s, rg.r.w, y, val, vst);
+            hits.add(rg.r.x, rg.r.y + y, rg.r.w, 1, Act::HelpOpt(idx));
+        }
+    } else {
+        in_.text(s, 0, 0, "Options (tap; auto-saved)", cx.title_st());
+        let first = st.help_sel.saturating_sub(body_h.saturating_sub(2));
+        for (idx, &(name, val)) in opts.iter().enumerate().skip(first) {
+            let y = 1 + idx - first;
+            if y >= body_h {
+                break;
+            }
+            let sel = idx == st.help_sel;
+            let nst = if sel { cx.hi_st() } else { fill };
+            in_.text(s, 0, y, if sel { "▸ " } else { "  " }, nst);
+            in_.text(s, 2, y, name, nst);
+            in_.text_r(s, in_.r.w, y, val, if sel { cx.title_st() } else { cx.gtext() });
+            hits.add(in_.r.x, in_.r.y + y, in_.r.w, 1, Act::HelpOpt(idx));
+        }
+    }
+    // Divider
+    let py = body_h;
+    if py < in_.r.h {
+        for x in 0..in_.r.w {
+            in_.put(s, x, py, '─', cx.div_st());
+        }
+    }
+    // Tappable panels row: "1cpu 2mem 3dsk 4net 5pwr 6prc 7sns 8gpu"
+    if show_panels_row && py + 1 < in_.r.h {
+        let pnames = ["cpu", "mem", "dsk", "net", "pwr", "prc", "sns", "gpu"];
+        let bo = st.box_opts(st.has_power());
+        let vis = bo.visible(kind_of(s.w, s.h));
+        let av = bo.avail();
+        let mut x = 0;
+        for (i, nm) in pnames.iter().enumerate() {
+            if i == BOX_GPU && !av[i] {
+                continue;
+            }
+            let tag_s = sf!(8, "{}{nm}", i + 1);
+            let tw = ulen(&tag_s);
+            if x + tw > in_.r.w {
+                break;
+            }
+            let st_on = if vis[i] { cx.title_st() } else { cx.inactive() };
+            in_.text(s, x, py + 1, &sf!(4, "{}", i + 1), if vis[i] { cx.hi_st() } else { cx.inactive() });
+            in_.text(s, x + 1, py + 1, nm, st_on);
+            hits.add(in_.r.x + x, in_.r.y + py + 1, tw, 1, Act::HelpPanel(i));
+            x += tw + 1;
+        }
+    }
+    // Bottom presets & actions row (every item clickable)
+    let fy = in_.r.h - 1;
+    let mut x = 0;
+    let items: [(&str, &str, Act); 6] = if in_.r.w >= 66 {
+        [
+            ("0", " def  ", Act::Key(b'0')),
+            ("1", " cpu+proc  ", Act::Key(b'1')),
+            ("2", " sys  ", Act::Key(b'2')),
+            ("p", " priv  ", Act::Key(b'p')),
+            ("S", " storage  ", Act::Key(b'S')),
+            ("q", " quit", Act::Quit),
+        ]
+    } else {
+        [
+            ("0", "def ", Act::Key(b'0')),
+            ("1", "c+p ", Act::Key(b'1')),
+            ("2", "sys ", Act::Key(b'2')),
+            ("", "priv ", Act::Key(b'p')),
+            ("S", "disk ", Act::Key(b'S')),
+            ("", "quit", Act::Quit),
+        ]
+    };
+    for &(k, lbl, act) in &items {
+        let tw = ulen(k) + ulen(lbl);
+        if x + tw > in_.r.w {
+            break;
+        }
+        let x0 = x;
+        x += in_.text(s, x, fy, k, cx.hi_st());
+        x += in_.text(s, x, fy, lbl, fill);
+        hits.add(in_.r.x + x0, in_.r.y + fy, (x - x0).saturating_sub(1).max(2), 1, act);
+    }
+}

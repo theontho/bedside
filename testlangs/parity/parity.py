@@ -534,6 +534,48 @@ def daemon_info(sock):
     return info, entries, n_live
 
 
+def daemon_answers(sock):
+    """The daemon's process list (by memory, top 50, two requests 2 s apart so
+    rates exist) and its sensor rows as (group, label, unit)."""
+    c = vp.Client(sock, timeout=10)
+    for _ in range(2):
+        c.send(vp.frame("p", struct.pack("<BH", 1, 50)))
+        procs = c.await_type("P").decode("utf-8", "replace")
+        time.sleep(2)
+    c.send(vp.frame("n"))
+    sens = c.await_type("N").decode("utf-8", "replace")
+    c.close()
+    head, _, body = procs.partition("\n\n")
+    hdr = dict(l.split("=", 1) for l in head.splitlines() if "=" in l)
+    rows = [l.split("\t") for l in body.splitlines() if l]
+    srows = set(tuple(l.split("\t")[:3]) for l in sens.splitlines() if l.count("\t") >= 3)
+    return (hdr, rows), srows
+
+
+def compare_procs(r, i):
+    """ok when the port lists processes like the reference: same sort keys and
+    energy kind, a process count within a factor of 2, and at least half of the
+    reference's top-20 PIDs by memory among its own top 50."""
+    (rh, rr), (ih, ir) = r, i
+    notes = []
+    if not ir:
+        return "differs", "no process rows (reference: %d)" % len(rr)
+    for k in ("keys", "energy"):
+        if rh.get(k) != ih.get(k):
+            notes.append("%s: ref %s, impl %s" % (k, rh.get(k), ih.get(k)))
+    try:
+        rc, ic = int(rh.get("procs", 0)), int(ih.get("procs", 0))
+        if not (rc / 2 <= ic <= rc * 2):
+            notes.append("procs: ref %d, impl %d" % (rc, ic))
+    except ValueError:
+        notes.append("procs not a number")
+    top = set(row[0] for row in rr[:20])
+    mine = set(row[0] for row in ir)
+    if top and len(top & mine) < len(top) / 2:
+        notes.append("top-20 PIDs by memory: %d of %d in impl's list" % (len(top & mine), len(top)))
+    return ("differs", "\n".join(notes)) if notes else ("ok",)
+
+
 def group_daemon(ctx, res):
     """Scratch daemons: compare info keys and series names, then dump every
     TUI against the reference daemon and against each port's own daemon."""
@@ -583,6 +625,32 @@ def group_daemon(ctx, res):
                 res.add("daemon-series", i, "differs", "only ref: %s\nonly impl: %s\nscale differs: %s" % (
                     sorted(rs - iset), sorted(iset - rs), scale_diff))
             res.add("daemon-live", i, "ok" if infos[i][2] >= 1 else "differs", "live frames in 5s: %d" % infos[i][2])
+    # Each daemon's own answers against the reference daemon's: the TUI dumps
+    # below compare clients talking to one daemon, so a daemon that serves an
+    # empty process list or drops sensors on some platform (an arm64 open flag,
+    # a struct offset) would pass them. Same host, same moment: compare shape.
+    answers = {}
+    for i, (p, sock) in ctx.daemons.items():
+        if i in infos:
+            try:
+                answers[i] = daemon_answers(sock)
+            except Exception as e:  # noqa: BLE001
+                res.add("daemon-procs", i, "hang" if isinstance(e, socket.timeout) else "error", repr(e))
+    if ref in answers:
+        rp, rn = answers[ref]
+        for i, (ip, inn) in answers.items():
+            res.add("daemon-procs", i, *compare_procs(rp, ip))
+            # macOS lists an SMC current, power or voltage only while it reads
+            # non-zero, so those rows come and go between two daemons' reads:
+            # for them only the group must be present; every other row exactly.
+            def stable(rows):
+                return set(r for r in rows if r[0] not in ("current", "power", "voltage")) | \
+                    set((r[0],) for r in rows if r[0] in ("current", "power", "voltage"))
+            sr, si = stable(rn), stable(inn)
+            if sr == si:
+                res.add("daemon-sensors", i, "identical")
+            else:
+                res.add("daemon-sensors", i, "differs", "only ref: %s\nonly impl: %s" % (sorted(sr - si), sorted(si - sr)))
     # TUI dumps against real daemons, values masked
     sizes = ["160x50", "80x24", "40x12"] if not ctx.quick else ["80x24"]
     for di, (p, sock) in ctx.daemons.items():

@@ -1,0 +1,296 @@
+//! btop-style view of the TUI (its only look since the classic view was
+//! removed; `style = "classic"` falls back to it): rounded boxes with
+//! titles in the border, a large braille CPU graph beside per-core rows,
+//! memory parts with their own graphs, disks with I/O sparklines and used
+//! bars, and a mirrored network graph. The look follows btop's; the code is written for bedside' data.
+//!
+//! Layout depends on the terminal size only (never on content), so boxes do
+//! not move between frames: wide (CPU on top, mem | disks | net below),
+//! medium (CPU on top, mem over disks beside net), narrow (stacked, also the
+//! thin sidebar), strip (short and wide: boxes side by side) and ticker
+//! (under 6 rows: unboxed lines).
+use super::graph::{self, ColorBy, Grad};
+use super::input::{Act, Hits};
+use super::term::{Ink, Screen, Style};
+use super::{CoreWrap, GpuKind, Hist, Power, Src, State, btheme, cut, sf, sys, ulen, watts_str};
+use std::borrow::Cow;
+use std::fmt::Write as _;
+
+mod cpu;
+mod help;
+mod io;
+mod layout;
+mod mem;
+#[cfg(test)]
+pub(crate) mod tests;
+mod touch;
+mod widgets;
+
+use cpu::*;
+pub(crate) use help::*;
+use io::*;
+pub(crate) use layout::*;
+pub(crate) use mem::*;
+pub(crate) use touch::*;
+pub(crate) use widgets::*;
+
+/// Under 6 rows: no boxes, one line each for CPU, GPUs, RAM and net/power,
+/// as many as fit.
+fn draw_ticker(st: &State, cx: &Ctx, s: &mut Screen) {
+    let g = cx.reg(Rect { x: 0, y: 0, w: s.w, h: s.h });
+    let dv = st.derive(&|n| st.dir.get(n));
+    // line 0: host (cache age) and the totals the other lines may not reach
+    {
+        let cl = st.cached_label();
+        let mut x = g.text(s, 0, 0, &st.host_name(), cx.title_st());
+        if !cl.is_empty() {
+            x += g.text(s, x, 0, &cl, cx.gtext());
+        }
+        let pw = st.power(&|n| st.dir.get(n));
+        let pws = match pw.total {
+            Some(t) => sf!(24, "↯{} ", watts_str(t)),
+            None => sf!(24, ""),
+        };
+        let right = sf!(64, "{pws}▼{} ▲{}", dv.rx.map_or(sf!(24, "-"), mbps), dv.tx.map_or(sf!(24, "-"), mbps));
+        if x + 2 + ulen(&right) <= s.w {
+            g.text_r(s, s.w, 0, &right, PLAIN);
+        }
+    }
+    let mut y = 1;
+    if y < s.h {
+        cpu_line(st, s, g.sub(0, y, s.w, 1));
+        y += 1;
+    }
+    let rows = gpu_rows(st);
+    if y < s.h
+        && let Some(ram) = dv.ram
+    {
+        let tot = st.dir.get("mem.total").unwrap_or(0.0);
+        let right = sf!(40, "{}/{}", cx.mib(tot * ram / 100.0), cx.mib(tot));
+        meter_line(s, g.sub(0, y, s.w, 1), "RAM", dv.ram, &BSrc::None, 100.0, &right);
+        y += 1;
+    }
+    for r in &rows {
+        if y >= s.h {
+            break;
+        }
+        gpu_line(st, s, g.sub(0, y, s.w, 1), r);
+        y += 1;
+    }
+    if y < s.h && !st.status.is_empty() {
+        g.text(s, 0, y, &st.status, cx.warn_st());
+    }
+}
+
+pub(crate) fn draw(st: &mut State, cx: &Ctx, s: &mut Screen) {
+    // a page taller than the window only where draw_paged says so
+    st.vmax = 0;
+    st.vpage = 0;
+    if let Some(lm) = st.loading_msg() {
+        return draw_loading(st, cx, s, &lm);
+    }
+    // presence from the series directory, not from this sample's values
+    let has_power = st.has_power();
+    // the GPU lives in the CPU box (mirrored graph, GPU row and detail line)
+    // unless its own box (`8`) is on
+    let o = st.box_opts(has_power);
+    let p = plan_with(s.w, s.h, o);
+    st.pv.want_procs = false;
+    st.pv.want_sensors = false;
+    let cx = &Ctx { bare: s.w < BARE_BELOW && p.kind == Kind::Narrow, ..*cx };
+    if p.kind == Kind::Ticker {
+        return draw_ticker(st, cx, s);
+    }
+    if p.kind == Kind::Narrow
+        && let Some(tp) = tall_plan(s.w, p.footer_y, o)
+    {
+        return draw_paged(st, cx, s, tp, p.footer_y);
+    }
+    st.vscroll = 0;
+    draw_boxes(st, cx, s, p);
+    st.footer(cx, s, p.footer_y, s.w);
+}
+
+fn draw_boxes(st: &mut State, cx: &Ctx, s: &mut Screen, p: Plan) {
+    let mut hits = std::mem::take(&mut st.hits);
+    {
+        let st: &State = st;
+        let pw = st.power(&|n| st.dir.get(n));
+        if p.cpu.h > 0 {
+            cpu_box(st, cx, s, p.cpu, p.kind == Kind::Narrow || (p.kind == Kind::Strip && p.cpu.w < 90), p.gpu.h == 0, &mut hits);
+        }
+        if p.mem.h > 0 {
+            mem_box(st, cx, s, p.mem);
+        }
+        if p.disks.h > 0 {
+            disk_box(st, cx, s, p.disks, &mut hits);
+        }
+        if p.net.h > 0 {
+            net_box(st, cx, s, p.net, &mut hits);
+        }
+        if p.gpu.h > 0 {
+            gpu_box(st, cx, s, p.gpu);
+        }
+        if p.power.h > 0 {
+            power_box(st, cx, s, p.power, &pw);
+        }
+    }
+    st.hits = hits;
+    if p.procs.h > 0 {
+        super::panels::proc_box(st, cx, s, p.procs);
+    }
+    if p.sensors.h > 0 {
+        super::panels::sensors_box(st, cx, s, p.sensors);
+    }
+}
+
+/// Draw the tall page off screen, then show its rows from st.vscroll.
+fn draw_paged(st: &mut State, cx: &Ctx, s: &mut Screen, tp: Plan, avail: usize) {
+    let w = s.w;
+    let total = tp.footer_y;
+    let mut v = std::mem::take(&mut st.vscr);
+    v.resize_grid(w, total);
+    st.vmax = total - avail;
+    st.vpage = avail;
+    st.vscroll = st.vscroll.min(st.vmax);
+    v.clear();
+    v.clipped = 0;
+    st.hits.dy = st.vscroll;
+    st.hits.clip_h = avail;
+    draw_boxes(st, cx, &mut v, tp);
+    st.hits.dy = 0;
+    st.hits.clip_h = usize::MAX;
+    s.clipped += v.clipped;
+    let from = st.vscroll * w;
+    s.back[..avail * w].copy_from_slice(&v.back[from..from + avail * w]);
+    st.vscr = v;
+    st.footer(cx, s, avail, w);
+}
+
+/// Box frames with the message in each body until the host's data arrives.
+fn draw_loading(st: &mut State, cx: &Ctx, s: &mut Screen, msg: &str) {
+    // the boxes the host will have (or the screen had), so nothing moves
+    // when the data arrives
+    let p = plan_with(s.w, s.h, st.loading_layout());
+    let cx = &Ctx { bare: s.w < BARE_BELOW && p.kind == Kind::Narrow, ..*cx };
+    if p.kind == Kind::Ticker {
+        s.text(0, 0, &st.host_name(), cx.title_st(), s.w);
+        if s.h > 1 {
+            s.text(0, 1, msg, PLAIN, s.w);
+        }
+        return;
+    }
+    let th = cx.th;
+    let boxes = [
+        (p.cpu, th.cpu_box, BOX_CPU, "cpu"),
+        (p.mem, th.mem_box, BOX_MEM, "mem"),
+        (p.disks, th.mem_box, BOX_DISKS, "disks"),
+        (p.net, th.net_box, BOX_NET, "net"),
+        (p.gpu, th.cpu_box, BOX_GPU, "gpu"),
+        (p.power, cx.pwr_box_ink(), BOX_POWER, "power"),
+        (p.procs, th.proc_box, BOX_PROCS, "proc"),
+        (p.sensors, th.cpu_box, BOX_SENSORS, "sensors"),
+    ];
+    for (r, col, num, title) in boxes {
+        if r.h == 0 {
+            continue;
+        }
+        let in_ = box_(cx, s, r, col, num, title);
+        if in_.r.w == 0 || in_.r.h == 0 {
+            continue;
+        }
+        in_.text_mid(s, msg, PLAIN);
+    }
+    tag(cx, s, p.cpu, 9, 0, th.cpu_box, &[(&st.host_name(), cx.title_st())], false);
+    st.footer(cx, s, p.footer_y, s.w);
+}
+
+/// Battery time remaining from `batt.min` as "H:MM", and whether it is the
+/// time to full (on AC) rather than to empty.
+fn batt_eta(d: &super::Dir) -> Option<(super::SBuf<16>, bool)> {
+    let m = d.get("batt.min").filter(|&m| m > 0.0 && m < 100_000.0)?.round() as u64;
+    Some((sf!(16, "{}:{:02}", m / 60, m % 60), d.get("ac").unwrap_or(0.0) > 0.0))
+}
+
+/// Total watts and its source, battery, a braille history, the per-part
+/// bars, the cost line (or the zoom window's kWh and cost) and any note.
+fn power_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, pw: &Power) {
+    let in_ = box_(cx, s, r, cx.pwr_box_ink(), BOX_POWER, "power");
+    if in_.r.w < 12 || in_.r.h < 1 {
+        return;
+    }
+    let d = &st.dir;
+    let mut x = in_.text(s, 0, 0, "↯ ", cx.warn_st());
+    if let Some(tot) = pw.total {
+        x += in_.text(s, x, 0, &watts_str(tot), BOLD);
+        x += in_.text(s, x, 0, &sf!(96, " total · {}", pw.label), PLAIN);
+    } else {
+        x += in_.text(s, x, 0, "total n/a", PLAIN);
+    }
+    if let Some(e) = d.batt_label() {
+        // "batt 80% 3:08 left" / "batt 60% AC 1:10 to full", else without the time
+        let long = batt_eta(d).map(|(eta, full)| sf!(48, "{e} {eta} {}", if full { "to full" } else { "left" }));
+        match long {
+            Some(l) if x + 2 + ulen(&l) <= in_.r.w => {
+                in_.text_r(s, in_.r.w, 0, &l, PLAIN);
+            }
+            _ if x + 2 + ulen(&e) <= in_.r.w => {
+                in_.text_r(s, in_.r.w, 0, &e, PLAIN);
+            }
+            _ => {}
+        }
+    }
+    // bottom-up: note, cost, parts; the graph takes what is left
+    let cost = st.cost_line(pw);
+    let has_cost = cost.is_some();
+    let has_note = !pw.note.is_empty();
+    let tail = usize::from(has_cost) + usize::from(has_note);
+    let parts_rows = pw.parts.len().min(in_.r.h.saturating_sub(1 + tail));
+    let gh = in_.r.h.saturating_sub(1 + parts_rows + tail);
+    let mut y = 1;
+    if gh > 0 {
+        let z = &st.z;
+        let src = pick(st, &st.h_watts, &z.watts[..z.n]);
+        let limits: f64 = pw.parts.iter().filter_map(|p| p.limit).sum();
+        let top = graph::nice_top((src.max(2 * in_.r.w) as f64).max(limits).max(1.0));
+        in_.graph_at(s, 0, y, in_.r.w, gh, &src, graph::Opts { top, grad: cx.th.cpu, ..graph::Opts::default() });
+        if in_.r.w > 10 {
+            in_.text(s, 0, y, &watts_str(top), PLAIN);
+        }
+        y += gh;
+    }
+    let mut reference = pw.total.unwrap_or(1.0);
+    let mut lw = 4;
+    for pt in &pw.parts {
+        reference = reference.max(pt.w.unwrap_or(0.0));
+        lw = lw.max(pt.label.len());
+    }
+    for pt in &pw.parts[..parts_rows] {
+        let g = in_.sub(0, y, in_.r.w, 1);
+        y += 1;
+        g.text(s, 0, 0, pt.label, BOLD);
+        let Some(w) = pt.w else {
+            g.text_r(s, g.r.w, 0, "n/a", PLAIN);
+            continue;
+        };
+        let share = match (pt.limit, pw.total) {
+            (Some(l), _) => sf!(40, "{} of {l:.0}W", watts_str(w)),
+            (None, Some(_)) => sf!(40, "{} {:3.0}%", watts_str(w), 100.0 * w / reference),
+            _ => sf!(40, "{}", watts_str(w)),
+        };
+        let rw = ulen(&share);
+        if g.r.w > lw + 1 + rw + 2 {
+            g.meter_at(s, lw + 1, 0, g.r.w - lw - 1 - rw - 1, Some(100.0 * w / pt.limit.unwrap_or(reference)));
+        }
+        g.text_r(s, g.r.w, 0, &share, PLAIN);
+    }
+    if let Some(line) = cost
+        && y < in_.r.h
+    {
+        in_.text(s, 0, y, &line, PLAIN);
+        y += 1;
+    }
+    if has_note && y < in_.r.h {
+        in_.text(s, 0, y, pw.note, PLAIN);
+    }
+}

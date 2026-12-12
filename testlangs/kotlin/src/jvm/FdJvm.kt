@@ -37,7 +37,8 @@ internal object Fd {
     val O_TRUNC = if (Ffm.isMac) 0x400 else 0x200
     val O_APPEND = if (Ffm.isMac) 0x8 else 0x400
     val O_EXCL = if (Ffm.isMac) 0x800 else 0x80
-    val O_DIRECTORY = if (Ffm.isMac) 0x100000 else 0x10000
+    // Linux x86-64 has 0x10000; arm64 (asm-generic) 0x4000, where 0x10000 is O_DIRECT
+    val O_DIRECTORY = if (Ffm.isMac) 0x100000 else if (System.getProperty("os.arch") == "aarch64") 0x4000 else 0x10000
     val ENAMETOOLONG = if (Ffm.isMac) 63 else 36
 
     /** errno capture state, one per thread. */

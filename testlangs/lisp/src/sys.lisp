@@ -301,7 +301,8 @@ F_FULLFSYNC (flushes the drive's cache) and falls back to fsync."
 
 (defun sys-mtime-ns (path)
   "Modification time in ns, or nil (struct stat read at the platform's
-st_mtim offset: 48 on macOS arm64/x86_64, 88 on Linux x86_64 glibc)."
+st_mtim offset: 48 on macOS arm64/x86_64, 88 on Linux glibc x86_64 and arm64;
+arm64's struct stat is laid out differently, but st_mtim lands at 88 on both)."
   #+win32
   (let ((info (make-octets 36)))
     ;; WIN32_FILE_ATTRIBUTE_DATA: attr(0), creation(4..12), access(12..20), write(20..28)
@@ -312,7 +313,7 @@ st_mtim offset: 48 on macOS arm64/x86_64, 88 on Linux x86_64 glibc)."
       (* (- ft +win-filetime-epoch-diff+) 100)))
   #-win32
   (let ((buf (make-octets 256))
-        (off #+darwin 48 #+(and linux x86-64) 88 #+(and linux arm64) 72))
+        (off #+darwin 48 #+linux 88))
     (sb-sys:with-pinned-objects (buf)
       (unless (zerop (%stat path (sb-sys:vector-sap buf))) (return-from sys-mtime-ns nil)))
     (flet ((rd (o) (let ((v 0)) (loop for i from 7 downto 0 do (setf v (logior (ash v 8) (aref buf (+ o i))))) (i64 v))))

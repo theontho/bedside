@@ -54,6 +54,9 @@ pub fn classify(comm: &str, args: &[&str]) -> Option<Kind> {
             "copilot" => Some(Kind::Copilot),
             "agy" => Some(Kind::Agy),
             "opencode" => Some(Kind::OpenCode),
+            // grok, or its versioned binary (grok-1.0.104)
+            "grok" => Some(Kind::Grok),
+            n if n.starts_with("grok-1.") => Some(Kind::Grok),
             _ => None,
         }
     };
@@ -167,27 +170,15 @@ pub fn table() -> Vec<PInfo> {
     let mut out = Vec::with_capacity(512);
     // SAFETY: sysconf has no preconditions.
     let (hz, page) = unsafe { (libc::sysconf(libc::_SC_CLK_TCK).max(1) as u64, libc::sysconf(libc::_SC_PAGESIZE).max(1) as u64) };
-    // SAFETY: c"/proc" is a valid NUL-terminated path.
-    let dir = unsafe { libc::opendir(c"/proc".as_ptr()) };
-    if dir.is_null() {
-        return out;
-    }
-    // SAFETY: dir is non-null and open until closedir below.
-    let dfd = unsafe { libc::dirfd(dir) };
+    let Some(dir) = crate::sys::ProcDir::open(c"/proc") else { return out };
+    let dfd = dir.fd();
     let mut buf = [0u8; 1024];
-    loop {
-        // SAFETY: dir is valid and single-threaded here.
-        let ent = unsafe { libc::readdir(dir) };
-        if ent.is_null() {
-            break;
-        }
-        // SAFETY: d_name is a NUL-terminated C string inside dirent.
-        let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()).to_bytes() };
-        if !name.first().is_some_and(u8::is_ascii_digit) {
+    for e in dir {
+        let pid = e.pid;
+        if pid <= 0 {
             continue;
         }
-        let Some(pid) = crate::procs::parse_i32_bytes(name).filter(|&p| p > 0) else { continue };
-        let Some(k) = crate::procs::read_at_parts(dfd, name, b"/stat", &mut buf).filter(|&k| k > 0) else { continue };
+        let Some(k) = crate::procs::read_at_parts(dfd, e.name(), b"/stat", &mut buf).filter(|&k| k > 0) else { continue };
         let Some(st) = crate::procs::parse_stat(&buf[..k]) else { continue };
         out.push(PInfo {
             pid,
@@ -198,8 +189,6 @@ pub fn table() -> Vec<PInfo> {
             rss: Some(st.rss_pages.saturating_mul(page)),
         });
     }
-    // SAFETY: dir was returned non-null by opendir.
-    unsafe { libc::closedir(dir) };
     out
 }
 
@@ -226,7 +215,7 @@ pub fn cwd(pid: i32) -> String {
 #[cfg(target_os = "macos")]
 pub fn table() -> Vec<PInfo> {
     use crate::collect::darwin as d;
-    let mut t = crate::jobs::ProcTable::default();
+    let mut t = crate::rusage::ProcTable::default();
     if !t.load() {
         return Vec::new();
     }
@@ -280,12 +269,12 @@ pub fn cwd(pid: i32) -> String {
 }
 
 #[cfg(target_os = "macos")]
-pub struct Usage(crate::jobs::RusageReader);
+pub struct Usage(crate::rusage::RusageReader);
 
 #[cfg(target_os = "macos")]
 impl Usage {
     pub fn new() -> Self {
-        Usage(crate::jobs::RusageReader::new())
+        Usage(crate::rusage::RusageReader::new())
     }
     pub fn read(&mut self, p: &PInfo) -> Option<(u64, u64)> {
         let u = self.0.read(p.pid)?;

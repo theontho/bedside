@@ -229,6 +229,11 @@ pub enum Act {
     TouchMenu,
     /// close the touch menu and perform key action `u8`
     MenuDo(u8),
+    /// a setting on the storage page: select it, or step it when selected
+    StorageRow(usize),
+    /// a column heading of the fleet's table or period view: sort by it
+    /// (again: the other way round)
+    FleetSort(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -291,7 +296,7 @@ impl Hits {
     }
 }
 
-/// A footer hint ("b classic"); with an action it is clickable. `join`: no
+/// A footer hint ("j jobs"); with an action it is clickable. `join`: no
 /// " · " before it ("+/- zoom" is "+", "/", "-", " zoom").
 #[derive(Clone, Copy)]
 pub struct Hint<'a> {
@@ -466,7 +471,7 @@ mod tests {
         let mut hits = Hits::default();
         let segs = [
             Hint::new("q quits"),
-            Hint::act("b classic", Act::Key(b'b')),
+            Hint::act("a agents", Act::Key(b'a')),
             Hint::act("p privacy", Act::Key(b'p')),
             Hint::act("▼ 5 more", Act::Nav(Nav::PageDown)),
         ];
@@ -474,10 +479,10 @@ mod tests {
         let line: String = s.back[..30].iter().map(|c| c.ch).collect();
         // too long: "p privacy" is cut, "▼ 5 more" stays at the right edge
         assert!(line.ends_with("▼ 5 more"), "{line}");
-        assert!(line.starts_with("q quits · b classic   ▼"), "{line}");
+        assert!(line.starts_with("q quits · a agents    ▼"), "{line}");
         // the cut hint is not clickable; whole ones are, where they are drawn
         assert!(!hits.has(Act::Key(b'p')));
-        assert_eq!(hits.at(10, 0), Some(Act::Key(b'b')));
+        assert_eq!(hits.at(10, 0), Some(Act::Key(b'a')));
         assert_eq!(hits.at(29, 0), Some(Act::Nav(Nav::PageDown)));
         assert_eq!(hits.at(0, 0), None); // q quits: not a click target
         // areas moved and cut to the window of a scrolled page

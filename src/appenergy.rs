@@ -274,7 +274,7 @@ pub fn gpu_times(out: &mut HashMap<i32, u64, sys::FastBuildHasher>) -> bool {
                 // SAFETY: c is a live registry entry; props is a valid out-pointer and the result is +1 (owned by Cf).
                 if unsafe { d::IORegistryEntryCreateCFProperties(c, &mut props, std::ptr::null(), 0) } == 0
                     && let Some(props) = d::Cf::new(props)
-                    && let Some(pid) = parse_creator(&d::to_string(d::dict_get(props.ptr(), &k_creator)))
+                    && let Some(pid) = parse_creator(d::to_str(d::dict_get(props.ptr(), &k_creator), &mut [0; 256]))
                 {
                     let usage = d::dict_get(props.ptr(), &k_usage);
                     if !usage.is_null() {
@@ -318,7 +318,7 @@ pub fn assertions(out: &mut HashMap<i32, String, sys::FastBuildHasher>) {
         let Some(pid) = d::to_i64(k) else { continue };
         let mut set = String::new();
         for a in d::array_items(v) {
-            if let Some(code) = assertion_code(&d::to_string(d::dict_get(a, &k_type))) {
+            if let Some(code) = assertion_code(d::to_str(d::dict_get(a, &k_type), &mut [0; 256])) {
                 add_code(&mut set, code);
             }
         }

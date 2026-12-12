@@ -1,0 +1,694 @@
+//! The data model: history rings, zoom sources, tracked series, the
+//! directory and info of a host, and what is derived from them (power, GPUs).
+
+use super::*;
+
+/// Source of graph values: the i-th of the last n (0 = oldest), None = gap.
+pub(crate) trait Src {
+    fn at(&self, n: usize, i: usize) -> Option<f32>;
+    fn max(&self, n: usize) -> f32 {
+        (0..n).filter_map(|i| self.at(n, i)).fold(0.0, f32::max)
+    }
+}
+
+/// Ring of the last HIST live values (NaN = missing).
+#[derive(Clone)]
+pub(crate) struct Hist {
+    v: [f32; HIST],
+    head: usize,
+    len: usize,
+}
+
+impl Default for Hist {
+    fn default() -> Self {
+        Hist { v: [f32::NAN; HIST], head: 0, len: 0 }
+    }
+}
+
+impl Hist {
+    pub(super) fn push(&mut self, x: Option<f64>) {
+        self.v[self.head] = x.map_or(f32::NAN, |y| y as f32);
+        self.head = (self.head + 1) % HIST;
+        self.len = (self.len + 1).min(HIST);
+    }
+    pub(super) fn clear(&mut self) {
+        self.len = 0;
+        self.head = 0;
+    }
+}
+
+impl Src for Hist {
+    #[inline]
+    fn at(&self, n: usize, i: usize) -> Option<f32> {
+        if n > self.len {
+            let pad = n - self.len;
+            return if i < pad { None } else { self.at(self.len, i - pad) };
+        }
+        let raw = self.head + HIST - n + i;
+        let idx = if raw < HIST {
+            raw
+        } else if raw < 2 * HIST {
+            raw - HIST
+        } else {
+            raw % HIST
+        };
+        let x = self.v[idx];
+        (!x.is_nan()).then_some(x)
+    }
+    fn max(&self, n: usize) -> f32 {
+        let k = n.min(self.len);
+        (0..k).filter_map(|i| self.at(k, i)).fold(0.0, f32::max)
+    }
+}
+
+/// A slice of zoom buckets, right-aligned in the graph (tests feed graphs
+/// with it).
+#[cfg(test)]
+pub(crate) struct ZSrc<'a>(pub &'a [f32]);
+
+#[cfg(test)]
+impl Src for ZSrc<'_> {
+    fn at(&self, n: usize, i: usize) -> Option<f32> {
+        let len = self.0.len();
+        if n > len {
+            return if i < n - len { None } else { self.at(len, i - (n - len)) };
+        }
+        let x = self.0[len - n + i];
+        (!x.is_nan()).then_some(x)
+    }
+    fn max(&self, n: usize) -> f32 {
+        let k = n.min(self.0.len());
+        self.0[self.0.len() - k..].iter().filter(|x| !x.is_nan()).fold(0.0, |m, &x| m.max(x))
+    }
+}
+
+pub(super) fn last_z(v: &[f32]) -> Option<f64> {
+    v.iter().rev().find(|x| !x.is_nan()).map(|&x| x as f64)
+}
+
+/// Per-series history for the btop view (cores, memory parts, disk busy,
+/// temperatures, GPU memory): a live ring and zoom buckets for each wanted
+/// directory name. The directory only grows, so tracks are only appended
+/// (cleared on host switch).
+#[derive(Default)]
+pub(crate) struct Tracks {
+    pub(super) names: Vec<String>,
+    pub(super) hist: Vec<Hist>,
+    pub(super) z: Vec<Vec<f32>>,
+    /// Cached index in `Dir.vals` for each track (updated by `sync`).
+    dir_idx: Vec<Option<usize>>,
+    pub(super) map: HashMap<String, usize, sys::FastBuildHasher>,
+}
+
+impl Tracks {
+    pub(super) fn clear(&mut self) {
+        self.names.clear();
+        self.hist.clear();
+        self.z.clear();
+        self.dir_idx.clear();
+        self.map.clear();
+    }
+    fn wanted(name: &str) -> bool {
+        let b = name.as_bytes();
+        if name.starts_with("c.") && b.len() > 2 && b[2].is_ascii_digit() {
+            return true;
+        }
+        if name.starts_with("d.") && (name.ends_with(".u") || name.ends_with(".r") || name.ends_with(".w")) {
+            return true;
+        }
+        if name.starts_with("n.") && (name.ends_with(".rx") || name.ends_with(".tx")) {
+            return true;
+        }
+        // temperatures (btop sparklines): CPU, per core, GPU
+        if name.starts_with("t.c.") || name == "t.cpu" {
+            return true;
+        }
+        if b.len() > 2 && matches!(b[0], b'g' | b'a' | b'm' | b'v') && b[1].is_ascii_digit() && name.ends_with(".t") {
+            return true;
+        }
+        if name == "t.agpu" {
+            return true;
+        }
+        // GPU memory in use (VRAM/GMEM/SHRD history) and board power (GPU box)
+        if b.len() > 2
+            && matches!(b[0], b'g' | b'a' | b'm' | b'v')
+            && b[1].is_ascii_digit()
+            && (name.ends_with(".mem") || name.ends_with(".vram") || name.ends_with(".gtt") || name.ends_with(".pw"))
+        {
+            return true;
+        }
+        if name.starts_with("tok.") && (name.ends_with(".in") || name.ends_with(".out") || name.ends_with(".cache_r") || name.ends_with(".cache_w")) {
+            return true;
+        }
+        matches!(
+            name,
+            "cpu.usr"
+                | "cpu.sys"
+                | "cpu.iow"
+                | "mem.used"
+                | "mem.avail"
+                | "mem.cache"
+                | "mem.free"
+                | "mem.app"
+                | "mem.wired"
+                | "mem.comp"
+                | "zram.mem"
+                | "swap.used"
+                | "arc.size"
+                | "mem.press.pct"
+                | "psi.mem"
+                | "p.gpu"
+                | "p.apu.gfx"
+        )
+    }
+
+    /// Sum zoomed token-rate buckets across `in`/`out`/`cache_r`/`cache_w`
+    /// for all kinds (`kind == None`) or one kind (`Some("claude")`).
+    /// Into `out` (a buffer reused across rows); false when no series has data.
+    pub(crate) fn tok_zoom(&self, kind: Option<&str>, skip: u8, n: usize, out: &mut Vec<f64>) -> bool {
+        out.clear();
+        if n == 0 {
+            return false;
+        }
+        out.resize(n, 0.0);
+        let mut any = false;
+        // the token kinds the rates count (`i` in the agents view)
+        for (suf, bit) in [
+            ("in", proto::AGENTS_SKIP_INPUT),
+            ("cache_w", proto::AGENTS_SKIP_INPUT),
+            ("out", proto::AGENTS_SKIP_OUTPUT),
+            ("cache_r", proto::AGENTS_SKIP_CACHED),
+        ] {
+            if skip & bit != 0 {
+                continue;
+            }
+            let key = match kind {
+                Some(k) => sf!(40, "tok.{k}.{suf}"),
+                None => sf!(40, "tok.{suf}"),
+            };
+            let Some(ti) = self.find(&key) else { continue };
+            let src = &self.z[ti];
+            for (o, &v) in out.iter_mut().zip(src.iter()) {
+                if !v.is_nan() {
+                    *o += f64::from(v);
+                    any = true;
+                }
+            }
+        }
+        any
+    }
+    /// Add tracks for wanted names new in the directory and refresh cached indices.
+    pub(super) fn sync(&mut self, names: &[String]) {
+        self.dir_idx.fill(None);
+        for (di, name) in names.iter().enumerate() {
+            if let Some(&ti) = self.map.get(name) {
+                self.dir_idx[ti] = Some(di);
+                continue;
+            }
+            if !Self::wanted(name) {
+                continue;
+            }
+            let ti = self.names.len();
+            self.map.insert(name.clone(), ti);
+            self.names.push(name.clone());
+            self.hist.push(Hist::default());
+            self.z.push(Vec::new());
+            self.dir_idx.push(Some(di));
+        }
+    }
+    pub(super) fn push(&mut self, look: Look) {
+        for (n, h) in self.names.iter().zip(self.hist.iter_mut()) {
+            h.push(look(n));
+        }
+    }
+    pub(super) fn push_dir(&mut self, dir: &Dir) {
+        for (idx, h) in self.dir_idx.iter().zip(self.hist.iter_mut()) {
+            h.push(idx.and_then(|di| dir.val_at(di)));
+        }
+    }
+    #[inline]
+    pub(super) fn find(&self, name: &str) -> Option<usize> {
+        self.map.get(name).copied()
+    }
+}
+
+/// The current series directory with the latest value of each.
+#[derive(Default)]
+pub(crate) struct Dir {
+    pub(super) names: Vec<String>,
+    pub(super) scales: Vec<u32>,
+    pub(super) vals: Vec<i64>,
+    pub(super) map: HashMap<String, usize, sys::FastBuildHasher>,
+}
+
+impl Dir {
+    /// "batt 80%", "batt 60% AC": the battery's charge, if it has one.
+    pub(super) fn batt_label(&self) -> Option<SBuf<32>> {
+        let b = self.get("batt")?;
+        let ac = if self.get("ac").unwrap_or(0.0) > 0.0 { " AC" } else { "" };
+        Some(sf!(32, "batt {b:.0}%{ac}"))
+    }
+
+    /// A GPU's temperature: its own `{pre}.t`, except that an AMD APU's
+    /// is the SoC sensor `t.agpu` when the host has one.
+    pub(super) fn gpu_temp(&self, kind: GpuKind, pre: &str) -> Option<f64> {
+        let own = || self.get(&sf!(32, "{pre}.t"));
+        if kind == GpuKind::Amd { self.get("t.agpu").or_else(own) } else { own() }
+    }
+
+    /// Physical disks: each `d.DEV.u` (busy %) series and its DEV (a bare
+    /// `d.u` names no disk).
+    pub(super) fn disks(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.names.iter().filter(|n| n.starts_with("d.") && n.ends_with(".u") && n.len() >= 4).map(|n| (n.as_str(), &n[2..n.len() - 2]))
+    }
+
+    pub(super) fn set_all<'a>(&mut self, list: impl Iterator<Item = (&'a str, u32)>) {
+        self.names.clear();
+        self.scales.clear();
+        self.map.clear();
+        for (i, (name, scale)) in list.enumerate() {
+            self.names.push(name.to_string());
+            self.scales.push(scale.max(1));
+            self.map.insert(name.to_string(), i);
+        }
+        self.vals.clear();
+        self.vals.resize(self.names.len(), MISSING);
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.set_all(std::iter::empty());
+    }
+
+    /// Apply a 'D' frame: u32 generation, u16 count, (str16 name, u32 scale)*.
+    /// The same directory again (resubscribe, restored host) keeps the values.
+    pub(super) fn on_directory(&mut self, p: &[u8]) -> Result<(), crate::codec::Corrupt> {
+        let mut r = crate::codec::Reader::new(p);
+        r.u32le()?;
+        let n = r.u16le()?;
+        let mut list = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let name = proto::read_str16(&mut r)?;
+            list.push((name, r.u32le()?));
+        }
+        let same = n > 0
+            && list.len() == self.names.len()
+            && list.iter().zip(self.names.iter().zip(&self.scales)).all(|((a, sa), (b, sb))| a == b && (*sa).max(1) == *sb);
+        if !same {
+            self.set_all(list.into_iter());
+        }
+        Ok(())
+    }
+
+    /// Apply an 'L' frame: i64 time, u16 count, i32 values. Returns the time.
+    pub(super) fn on_live(&mut self, p: &[u8]) -> Result<i64, crate::codec::Corrupt> {
+        let mut r = crate::codec::Reader::new(p);
+        let t = r.i64le()?;
+        let n = r.u16le()?;
+        for i in 0..n as usize {
+            let v = r.i32le()?;
+            if let Some(slot) = self.vals.get_mut(i) {
+                *slot = if v == proto::NONE { MISSING } else { v as i64 };
+            }
+        }
+        Ok(t)
+    }
+
+    #[inline]
+    fn val_at(&self, i: usize) -> Option<f64> {
+        let v = *self.vals.get(i)?;
+        (v != MISSING).then(|| v as f64 / self.scales[i] as f64)
+    }
+
+    #[inline]
+    pub(super) fn get(&self, name: &str) -> Option<f64> {
+        let &i = self.map.get(name)?;
+        let v = self.vals[i];
+        (v != MISSING).then(|| v as f64 / self.scales[i] as f64)
+    }
+
+    #[inline]
+    pub(super) fn has(&self, name: &str) -> bool {
+        self.map.contains_key(name)
+    }
+}
+
+/// Info text (key=value lines) from the daemon or the local collector.
+/// Pre-indexes `(line_start, eq_pos, line_end)` offsets on `set()` so per-frame
+/// lookups compare lengths before touching bytes and avoid rescanning lines.
+#[derive(Default, Clone)]
+pub(crate) struct Info {
+    text: String,
+    kv: Vec<(u16, u16, u16)>,
+    linux: bool,
+}
+
+impl Info {
+    pub(crate) fn as_str(&self) -> &str {
+        &self.text
+    }
+    pub(super) fn set(&mut self, text: &[u8]) {
+        self.text.clear();
+        self.text.push_str(&String::from_utf8_lossy(&text[..text.len().min(16384)]));
+        self.kv.clear();
+        self.linux = false;
+        let b = self.text.as_bytes();
+        let mut pos = 0usize;
+        while pos < b.len() {
+            let end = b[pos..].iter().position(|&c| c == b'\n').map_or(b.len(), |i| pos + i);
+            let line_end = if end > pos && b[end - 1] == b'\r' { end - 1 } else { end };
+            if let Some(rel) = b[pos..line_end].iter().position(|&c| c == b'=') {
+                let eq = pos + rel;
+                if let (Ok(s), Ok(e), Ok(le)) = (u16::try_from(pos), u16::try_from(eq), u16::try_from(line_end)) {
+                    self.kv.push((s, e, le));
+                    if &b[pos..eq] == b"os" && &b[eq + 1..line_end] == b"linux" {
+                        self.linux = true;
+                    }
+                }
+            }
+            pos = if end < b.len() { end + 1 } else { b.len() };
+        }
+    }
+    /// Value of `{prefix}{key}`.
+    #[inline]
+    pub(super) fn get2(&self, prefix: &str, key: &str) -> Option<&str> {
+        let want = prefix.len() + key.len();
+        for &(s, eq, le) in &self.kv {
+            let (s, eq, le) = (s as usize, eq as usize, le as usize);
+            if eq - s == want {
+                let k = &self.text[s..eq];
+                if k.starts_with(prefix) && k.ends_with(key) {
+                    return Some(&self.text[eq + 1..le]);
+                }
+            }
+        }
+        None
+    }
+    #[inline]
+    pub(super) fn get(&self, key: &str) -> Option<&str> {
+        let want = key.len();
+        for &(s, eq, le) in &self.kv {
+            let (s, eq, le) = (s as usize, eq as usize, le as usize);
+            if eq - s == want && &self.text[s..eq] == key {
+                return Some(&self.text[eq + 1..le]);
+            }
+        }
+        None
+    }
+    pub(super) fn num(&self, key: &str) -> Option<f64> {
+        // remote text: non-finite values are treated as absent
+        self.get(key)?.trim().parse().ok().filter(|v: &f64| v.is_finite())
+    }
+    #[inline]
+    pub(super) fn is_linux(&self) -> bool {
+        self.linux
+    }
+}
+
+/// Values used by panels and graphs, from any name lookup.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Derived {
+    pub(super) cpu: Option<f64>,
+    pub(super) gpu: [Option<f64>; MAX_GPUS],
+    pub(super) watts: Option<f64>,
+    pub(super) ram: Option<f64>, // % of memory used
+    pub(super) rx: Option<f64>,  // bytes/s, physical interfaces
+    pub(super) tx: Option<f64>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PowerPart {
+    pub(super) label: &'static str,
+    pub(super) w: Option<f64>,
+    pub(super) limit: Option<f64>,
+}
+
+#[derive(Default)]
+pub(crate) struct Power<'a> {
+    pub(super) total: Option<f64>,
+    pub(super) label: &'static str,
+    pub(super) parts: Vec<PowerPart>,
+    pub(super) note: &'a str,
+}
+
+impl Power<'_> {
+    fn add(&mut self, label: &'static str, w: Option<f64>, limit: Option<f64>) {
+        self.parts.push(PowerPart { label, w, limit });
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GpuKind {
+    Nvidia,
+    Amd,
+    Apple,
+    /// Any other GPU (e.g. Raspberry Pi V3D, `gpu.v0`): utilization only,
+    /// plus whatever generic `.mem`/`.memt`/`.t`/`.pw` series it has.
+    Other,
+}
+
+impl GpuKind {
+    /// The memory a GPU of this kind reports: (label, used series, total
+    /// series), suffixes of its prefix (AMD's shared GTT comes on top).
+    pub(super) fn mem_keys(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            GpuKind::Amd => ("VRAM", "vram", "vramt"),
+            GpuKind::Apple => ("GMEM", "mem", "memt"),
+            GpuKind::Nvidia => ("VRAM", "mem", "memt"),
+            GpuKind::Other => ("MEM", "mem", "memt"),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Gpu<'a> {
+    pub(super) prefix: &'a str,
+    pub(super) kind: GpuKind,
+    pub(super) name: &'a str,
+}
+
+pub(crate) type Look<'a> = &'a dyn Fn(&str) -> Option<f64>;
+
+/// Download and upload in B/s summed over the physical interfaces (ether,
+/// wifi) among `names`, or None when none of them has a value.
+pub(crate) fn phys_net(info: &Info, names: &[String], look: Look) -> Option<(f64, f64)> {
+    let (mut rx, mut tx, mut any) = (0.0, 0.0, false);
+    for name in names {
+        let Some(rest) = name.strip_prefix("n.") else { continue };
+        let (ifname, is_rx) = match (rest.strip_suffix(".rx"), rest.strip_suffix(".tx")) {
+            (Some(i), _) => (i, true),
+            (_, Some(i)) => (i, false),
+            _ => continue,
+        };
+        if !matches!(info.get2("if.", ifname).unwrap_or(""), "ether" | "wifi") {
+            continue;
+        }
+        let Some(v) = look(name) else { continue };
+        any = true;
+        if is_rx {
+            rx += v * 1024.0;
+        } else {
+            tx += v * 1024.0;
+        }
+    }
+    any.then_some((rx, tx))
+}
+
+/// GPUs from the info `gpu.PREFIX=name` lines (at most MAX_GPUS).
+pub(crate) fn gpus_of(info: &Info) -> impl Iterator<Item = Gpu<'_>> {
+    info.as_str()
+        .lines()
+        .filter_map(|line| {
+            let (k, name) = line.strip_prefix("gpu.")?.split_once('=')?;
+            let kind = match k.as_bytes().first()? {
+                b'g' => GpuKind::Nvidia,
+                b'a' => GpuKind::Amd,
+                b'm' => GpuKind::Apple,
+                _ => GpuKind::Other,
+            };
+            Some(Gpu { prefix: k, kind, name })
+        })
+        .take(MAX_GPUS)
+}
+
+/// Power breakdown from a host's info and a value lookup (the fleet view
+/// keeps one Info and Dir per host).
+pub(crate) fn power_of<'a>(info: &'a Info, look: Look) -> Power<'a> {
+    let mut p = Power::default();
+    if let Some(sysw) = look("p.sys") {
+        // macOS: whole machine from the battery controller
+        p.add("CPU", look("p.cpu"), None);
+        p.add("GPU", look("p.gpu"), None);
+        if let Some(a) = look("p.ane").filter(|&a| a > 0.05) {
+            p.add("ANE", Some(a), None);
+        }
+        if let Some(a) = look("p.dram") {
+            p.add("DRAM", Some(a), None);
+        }
+        if let Some(a) = look("p.display").filter(|&a| a > 0.05) {
+            p.add("Display", Some(a), None);
+        }
+        let known: f64 = p.parts.iter().filter_map(|x| x.w).sum();
+        if sysw - known > 0.05 {
+            p.add("Other", Some(sysw - known), None);
+        }
+        p.total = Some(sysw);
+        p.label = "whole Mac";
+        return p;
+    }
+    if let Some(apu) = look("p.apu") {
+        p.add("CPU", look("p.apu.cpu"), None);
+        if let Some(g) = look("p.apu.gfx") {
+            p.add("GPU", Some(g), None);
+            p.add("SoC", look("p.apu.soc"), None);
+        } else {
+            p.add("GPU+SoC", look("p.apu.soc"), None);
+        }
+        p.total = Some(apu);
+        p.label = "chip";
+        return p;
+    }
+    if let Some(cpuw) = look("p.cpu") {
+        p.add("CPU", Some(cpuw), None);
+        p.add("GPU", look("p.gpu"), None);
+        p.total = Some(cpuw + look("p.gpu").unwrap_or(0.0) + look("p.ane").unwrap_or(0.0));
+        p.label = "chip";
+        return p;
+    }
+    let pkg = look("p.pkg");
+    p.add("CPU", pkg, None);
+    let (mut gsum, mut ng) = (0.0, 0);
+    for g in gpus_of(info) {
+        let w = look(&sf!(32, "{}.pw", g.prefix));
+        p.add("GPU", w, look(&sf!(32, "{}.pl", g.prefix)));
+        if let Some(x) = w {
+            gsum += x;
+            ng += 1;
+        }
+    }
+    match (pkg, ng > 0) {
+        (Some(x), true) => {
+            p.total = Some(x + gsum);
+            p.label = "CPU+GPU";
+        }
+        (None, true) => {
+            p.total = Some(gsum);
+            p.label = "GPU only";
+            p.note = info.get("note.rapl").unwrap_or("CPU power: RAPL is root-only (install bedside-rapl)");
+        }
+        (Some(x), false) => {
+            p.total = Some(x);
+            p.label = "CPU";
+        }
+        (None, false) => {}
+    }
+    p
+}
+
+impl<'c> State<'c> {
+    pub(super) fn gpus(&self) -> impl Iterator<Item = Gpu<'_>> {
+        gpus_of(&self.info)
+    }
+
+    pub(super) fn iface_kind(&self, ifname: &str) -> &str {
+        self.info.get2("if.", ifname).unwrap_or("")
+    }
+
+    /// Series needed for graphs (history queries).
+    pub(super) fn graph_names(&self) -> Vec<&str> {
+        const FIXED: [&str; 16] = [
+            "cpu", "mem.used", "mem.total", "p.pkg", "p.core", "p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx", "p.sys", "p.cpu", "p.gpu", "p.ane", "p.dram",
+            "p.display", "p.wall",
+        ];
+        const MAX: usize = 512;
+        let mut v: Vec<&str> = FIXED.to_vec();
+        for name in &self.dir.names {
+            if v.len() >= MAX {
+                break;
+            }
+            let b = name.as_bytes();
+            let is_gpu = b.len() > 2 && matches!(b[0], b'g' | b'a' | b'm' | b'v') && b[1].is_ascii_digit() && (name.ends_with(".u") || name.ends_with(".pw"));
+            let is_net = name.starts_with("n.") && (name.ends_with(".rx") || name.ends_with(".tx"));
+            if is_gpu || is_net {
+                v.push(name);
+            }
+        }
+        for name in &self.tracks.names {
+            if v.len() >= MAX {
+                break;
+            }
+            v.push(name);
+        }
+        v
+    }
+
+    /// Derived values from a lookup (current values or one history bucket).
+    pub(super) fn derive(&self, look: Look) -> Derived {
+        let mut d = Derived { cpu: look("cpu"), ..Derived::default() };
+        if let (Some(u), Some(t)) = (look("mem.used"), look("mem.total"))
+            && t > 0.0
+        {
+            d.ram = Some(100.0 * u / t);
+        }
+        for (i, g) in self.gpus().enumerate() {
+            d.gpu[i] = look(&sf!(32, "{}.u", g.prefix));
+        }
+        d.watts = self.power(look).total;
+        if let Some((rx, tx)) = phys_net(&self.info, &self.dir.names, look) {
+            d.rx = Some(rx);
+            d.tx = Some(tx);
+        }
+        d
+    }
+
+    /// Traffic of the tailnet interfaces in B/s (down, up), None without one.
+    pub(super) fn vpn_rates(&self) -> Option<(f64, f64)> {
+        let (mut rx, mut tx) = (None::<f64>, None::<f64>);
+        for name in &self.dir.names {
+            if !name.starts_with("n.") || name.len() < 6 {
+                continue;
+            }
+            let is_rx = name.ends_with(".rx");
+            if !is_rx && !name.ends_with(".tx") {
+                continue;
+            }
+            if self.iface_kind(&name[2..name.len() - 3]) != "tailscale" {
+                continue;
+            }
+            let v = self.dir.get(name).unwrap_or(0.0) * 1024.0;
+            let sum = if is_rx { &mut rx } else { &mut tx };
+            *sum = Some(sum.unwrap_or(0.0) + v);
+        }
+        (rx.is_some() || tx.is_some()).then(|| (rx.unwrap_or(0.0), tx.unwrap_or(0.0)))
+    }
+
+    /// The cost line under the power parts: the zoom window's energy and
+    /// cost, or the cost per hour and day at the wall (a smart plug, the
+    /// whole Mac, or estimated from the total). None without a price.
+    pub(super) fn cost_line(&self, pw: &Power) -> Option<SBuf<128>> {
+        let price = self.info.num("price_per_kwh")?;
+        let cur = self.info.get("currency").unwrap_or("$");
+        if self.zoomed() {
+            let kwh = self.z.kwh;
+            return Some(sf!(128, "{} window: {kwh:.2} kWh = {cur}{:.2} ({cur}{price:.2}/kWh)", self.mode.name(), kwh * price));
+        }
+        let t = pw.total?;
+        let plug = self.dir.get("p.wall");
+        let whole = pw.label == "whole Mac";
+        let base = self.info.num("baseline_watts").unwrap_or(30.0);
+        let eff = self.info.num("psu_efficiency").unwrap_or(0.9);
+        let wall = plug.unwrap_or(if whole { t } else { (t + base) / eff });
+        let approx = if plug.is_some() || whole { "" } else { "≈" };
+        let tag = if plug.is_some() {
+            " wall"
+        } else if whole {
+            ""
+        } else {
+            " wall est."
+        };
+        Some(sf!(128, "{cur}{:.3}/h · {cur}{:.2}/day at {approx}{wall:.0}W{tag}", wall / 1000.0 * price, wall * 24.0 / 1000.0 * price))
+    }
+
+    pub(super) fn power(&self, look: Look) -> Power<'_> {
+        power_of(&self.info, look)
+    }
+}

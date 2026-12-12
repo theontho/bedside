@@ -232,6 +232,24 @@ Per-sample collection cost (`bench-sample -n 20`, 100 ms apart):
 Job-tracker tick, gpu-box (`bench-jobs -n 15`, 5 live jobs): Rust 1.29 ms
 per 2 s tick, Zig 1.47 ms. NVML per-process queries dominate both.
 
+Per-process GPU reads for jobs on other GPUs (2026-12-11, release builds,
+thread CPU time per read; a read runs every 10 s and only while a job is
+alive, so with no job it costs nothing):
+
+| | per read | per second |
+|---|---|---|
+| nas, DRM fdinfo, 2 small jobs (5 processes, one DRM fd) | 22–50 µs | ≤ 5 µs |
+| nas, the same plus a 102-process GPU job, steady | 0.48–0.54 ms | ~50 µs |
+| nas, first read of those 102 processes (fd tables listed once) | 3.3 ms | once |
+| mac, Apple GPU user clients (94 clients, one GPU job) | 0.64–0.69 ms | ~65 µs |
+
+The DRM read costs one `stat` of `/proc/PID/fd` per job process (its
+st_size is the fd count on Linux 6.2+; the fd table is listed again only
+when that changes) plus one fdinfo read per DRM fd. Hosts whose only DRM
+devices are NVIDIA's (gpu-box) skip it entirely. The Apple GPU read is one
+registry lookup per user client (`IOUserClientCreator`) and the `AppUsage`
+of job processes only.
+
 The daemon's own "avg µs/sample" at shutdown is wall time per tick on a
 loaded host. It includes preemption, so it is not a CPU figure: Rust 4.7 ms
 vs Zig 4.3 ms on gpu-box, 1.56 vs 1.60 ms on nas, 7.7 vs 5.0 ms on mac.
