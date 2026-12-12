@@ -256,10 +256,7 @@ impl Daemon<'_> {
                 let details = disclose(&self.cfg.agent_details, self.clients[ci].tcp);
                 text_frame(&mut self.text_buf, out, resp::JOBS, |s| match &mut self.jobs {
                     Some(j) => {
-                        let links = match self.agents.as_mut() {
-                            Some(a) => a.match_jobs(sys::now(), &j.live_links(), details),
-                            None => Vec::new(),
-                        };
+                        let links = crate::links::agents_for_jobs(self.agents.as_mut(), j, sys::now(), details);
                         if groups {
                             j.write_groups_json(s, since, &links);
                         } else {
@@ -284,7 +281,7 @@ impl Daemon<'_> {
                 let flags = r.byte().unwrap_or(0);
                 let days = r.u16le().unwrap_or(0);
                 let details = flags & proto::AGENTS_NO_DETAILS == 0 && disclose(&self.cfg.agent_details, self.clients[ci].tcp);
-                let jlinks = self.jobs.as_ref().map(|j| j.live_links()).unwrap_or_default();
+                let jlinks = crate::links::jobs_for_agents(self.jobs.as_ref());
                 let a = self.agents.as_mut().ok_or("NoAgents")?;
                 text_frame(&mut self.text_buf, out, resp::AGENTS, |s| a.write_json_with_jobs(s, sys::now(), since, details, &jlinks, flags, days));
             }

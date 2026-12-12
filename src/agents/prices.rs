@@ -69,6 +69,15 @@ pub fn parse_entry(v: &str) -> Option<Rates> {
     rates_of(&n)
 }
 
+/// One `[agent_prices]` line of the config: `model = "in, out, cache_read[,
+/// write_5m, write_1h]"`, replacing an earlier entry for the same model.
+pub fn config_entry(list: &mut Vec<(String, Rates)>, key: &str, val: &str) -> Result<(), String> {
+    let p = parse_entry(val).ok_or_else(|| format!("{key}: want \"input, output, cache_read[, write_5m, write_1h]\" in USD per million tokens"))?;
+    list.retain(|(m, _)| m != key);
+    list.push((key.to_string(), p));
+    Ok(())
+}
+
 impl Table {
     /// Apply a price file over the table: its entries replace those of the
     /// same name. `from` names it in `bedside prices`. Errors name the line.
