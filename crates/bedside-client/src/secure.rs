@@ -25,6 +25,7 @@
 use bedside_proto::auth::{MAX_RECORD_PLAIN, NOISE_PARAMS, RECORD_HEADER, RECORD_TAG, Secret, record_size};
 use std::fmt;
 use std::io;
+use std::panic::AssertUnwindSafe;
 
 /// Why an encrypted session failed. Each ends the connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,7 +80,7 @@ fn builder<'a>(secret: &'a Secret, prologue: &'a [u8]) -> Result<snow::Builder<'
 /// The client half of the handshake, between its message (`x`) and the
 /// daemon's (`X`).
 pub struct Initiator {
-    hs: snow::HandshakeState,
+    hs: AssertUnwindSafe<snow::HandshakeState>,
 }
 
 impl fmt::Debug for Initiator {
@@ -105,7 +106,7 @@ impl Initiator {
         let mut msg = vec![0u8; 64];
         let n = hs.write_message(&[], &mut msg).map_err(map)?;
         msg.truncate(n);
-        Ok((Initiator { hs }, msg))
+        Ok((Initiator { hs: AssertUnwindSafe(hs) }, msg))
     }
 
     /// Take the daemon's message (from the `X` frame): the session, or
@@ -117,7 +118,7 @@ impl Initiator {
         if self.hs.read_message(msg, &mut payload).map_err(map)? != 0 {
             return Err(SecureError::Corrupt);
         }
-        Channel::new(self.hs)
+        Channel::new(self.hs.0)
     }
 }
 
@@ -151,7 +152,13 @@ fn respond_state(mut hs: snow::HandshakeState, msg: &[u8]) -> Result<(Vec<u8>, C
 /// An encrypted session's record layer: seals outgoing bytes into records
 /// and opens incoming ones, each direction with its own key and counter.
 pub struct Channel {
-    ts: snow::TransportState,
+    // snow's states hold boxed ciphers that are not marked unwind safe,
+    // which would take `UnwindSafe` from `Conn`, `Client` and the rest
+    // (they had it in 0.3.0). A panic cannot leave one half-changed in a
+    // way that matters: a record's counter moves on only once the record
+    // is sealed or opened, and a record not finished is never sent or
+    // handed on.
+    ts: AssertUnwindSafe<snow::TransportState>,
     /// received ciphertext not opened yet (at most a record and a read)
     raw: Vec<u8>,
     raw_pos: usize,
@@ -165,7 +172,7 @@ impl fmt::Debug for Channel {
 
 impl Channel {
     fn new(hs: snow::HandshakeState) -> Result<Channel, SecureError> {
-        Ok(Channel { ts: hs.into_transport_mode().map_err(map)?, raw: Vec::new(), raw_pos: 0 })
+        Ok(Channel { ts: AssertUnwindSafe(hs.into_transport_mode().map_err(map)?), raw: Vec::new(), raw_pos: 0 })
     }
 
     /// Append `plain` to `wire` as records of at most
@@ -247,6 +254,18 @@ impl Channel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The types that hold a session keep the auto traits they had in
+    /// 0.3.0 (cargo semver-checks turns every feature on).
+    #[test]
+    fn sessions_keep_the_auto_traits() {
+        fn all<T: Send + Sync + Unpin + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        all::<Channel>();
+        all::<Initiator>();
+        all::<crate::Conn>();
+        all::<crate::Client>();
+        all::<crate::auth::Handshake>();
+    }
     use bedside_proto::auth::{NOISE_MSG1_LEN, noise_prologue};
 
     const S: Secret = [0x42; 32];
