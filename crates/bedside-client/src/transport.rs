@@ -275,17 +275,28 @@ impl ChildStream {
 }
 
 /// Connect to `addr`: the local socket or pipe, or TCP (needs the `remote`
-/// feature; each resolved address gets 3 s to connect).
+/// feature; each resolved address gets 3 s to connect). Resolving the
+/// host's name has no time limit here: [`connect_timeout`] has one.
 pub fn connect(addr: &Addr) -> io::Result<Stream> {
+    connect_timeout(addr, None)
+}
+
+/// [`connect`], with `timeout` (None: none) bounding the lookup of a TCP
+/// host's name and each address's connect (at most 3 s each, as
+/// [`connect`]). A resolver that does not answer in time is a `TimedOut`
+/// error; its lookup goes on in a thread of its own until the system gives
+/// up. The local socket or pipe is not affected.
+pub fn connect_timeout(addr: &Addr, timeout: Option<Duration>) -> io::Result<Stream> {
     match addr {
         Addr::Local(p) => LocalStream::connect(p).map(Stream::Local),
         Addr::Tcp(host, port) => {
             if !cfg!(feature = "remote") {
                 return Err(io::Error::new(io::ErrorKind::Unsupported, crate::NO_NET));
             }
+            let per = timeout.map_or(TCP_CONNECT, |t| t.min(TCP_CONNECT)).max(Duration::from_millis(1));
             let mut last = io::Error::new(io::ErrorKind::NotFound, "no address");
-            for sa in (host.as_str(), *port).to_socket_addrs()? {
-                match TcpStream::connect_timeout(&sa, Duration::from_secs(3)) {
+            for sa in resolve(host, *port, timeout)? {
+                match TcpStream::connect_timeout(&sa, per) {
                     Ok(s) => {
                         let _ = s.set_nodelay(true);
                         return Ok(Stream::Tcp(s));
@@ -297,6 +308,53 @@ pub fn connect(addr: &Addr) -> io::Result<Stream> {
         }
     }
 }
+
+/// How long one resolved address gets to accept a TCP connection.
+const TCP_CONNECT: Duration = Duration::from_secs(3);
+
+/// The addresses of `host`, waiting at most `timeout` for the resolver (an
+/// IP address needs none).
+fn resolve(host: &str, port: u16, timeout: Option<Duration>) -> io::Result<Vec<std::net::SocketAddr>> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(vec![(ip, port).into()]);
+    }
+    let Some(t) = timeout else { return Ok((host, port).to_socket_addrs()?.collect()) };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let h = host.to_string();
+    std::thread::Builder::new().name("bedside resolve".into()).stack_size(256 << 10).spawn(move || {
+        let _ = tx.send((h.as_str(), port).to_socket_addrs().map(|a| a.collect::<Vec<_>>()));
+    })?;
+    match rx.recv_timeout(t) {
+        Ok(r) => r,
+        Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, format!("lookup of {host} took over {t:?}"))),
+    }
+}
+
+/// The command that reaches `host`'s daemon over SSH, for
+/// [`Client::over_command`](crate::Client::over_command): `ssh -o
+/// BatchMode=yes -- HOST sh -c '...'` running `bedside connect --stdio` with
+/// `~/.local/bin`, `/usr/local/bin` and `/opt/homebrew/bin` on its `PATH`.
+///
+/// A command over SSH runs in a non-interactive shell, which does not read
+/// the profile that puts `~/.local/bin` (where bedside's `install.sh`, and
+/// INSTALL.md, put it) on the `PATH`, so a plain
+/// `ssh HOST bedside connect --stdio` exits with 127 there. BatchMode makes
+/// ssh fail (255) rather than ask for a password on the terminal. The host
+/// must run a Unix shell (not Windows' OpenSSH with cmd or PowerShell).
+///
+/// ```no_run
+/// let c = bedside_client::Client::over_command(bedside_client::transport::ssh_command("nas"));
+/// ```
+pub fn ssh_command(host: &str) -> Command {
+    let mut cmd = Command::new("ssh");
+    // `--`: a host that starts with `-` is not taken for an option
+    cmd.args(["-o", "BatchMode=yes", "--", host, SSH_REMOTE]);
+    cmd
+}
+
+/// What [`ssh_command`] runs on the host (one argument: ssh hands it to the
+/// remote user's shell, which runs `sh` with the quoted script).
+pub const SSH_REMOTE: &str = "sh -c 'PATH=\"$HOME/.local/bin:$PATH:/usr/local/bin:/opt/homebrew/bin\"; exec bedside connect --stdio'";
 
 #[cfg(test)]
 mod tests {
@@ -326,6 +384,31 @@ mod tests {
         // read only: the variables of this process decide
         let p = default_path();
         assert!(p.ends_with("bedside.sock") || p.ends_with("bedside/sock"), "{}", p.display());
+    }
+
+    #[test]
+    fn resolve_with_and_without_a_deadline() {
+        let a = resolve("127.0.0.1", 9, Some(Duration::ZERO)).unwrap();
+        assert_eq!(a, [std::net::SocketAddr::from(([127, 0, 0, 1], 9))]);
+        assert_eq!(resolve("::1", 9, None).unwrap().len(), 1);
+        // a lookup that cannot finish in no time at all
+        match resolve("localhost", 9, Some(Duration::ZERO)) {
+            Err(e) => assert_eq!(e.kind(), io::ErrorKind::TimedOut),
+            Ok(a) => assert!(!a.is_empty()),
+        }
+        assert!(!resolve("localhost", 9, Some(Duration::from_secs(10))).unwrap().is_empty());
+    }
+
+    /// The remote script runs in sh: the PATH it sets and the command.
+    #[cfg(unix)]
+    #[test]
+    fn ssh_remote_script_runs_in_sh() {
+        let script = SSH_REMOTE.strip_prefix("sh -c '").and_then(|s| s.strip_suffix('\'')).unwrap();
+        let out = Command::new("sh").args(["-c", &script.replace("exec bedside", "echo \"$PATH\" bedside")]).output().unwrap();
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert!(s.contains("/.local/bin:") && s.ends_with("/opt/homebrew/bin bedside connect --stdio\n"), "{s}");
+        let c = ssh_command("nas");
+        assert_eq!(c.get_args().collect::<Vec<_>>(), ["-o", "BatchMode=yes", "--", "nas", SSH_REMOTE]);
     }
 
     /// A child process as the transport: `cat` echoes what we send, and

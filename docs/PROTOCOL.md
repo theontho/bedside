@@ -6,6 +6,29 @@ TCP listeners (`[api] listen = ["100.x.y.z:7777"]`). TCP clients can be
 required to authenticate with a per-client token (see
 [Authentication](#authentication)). All integers are little-endian.
 
+## Compatibility
+
+The protocol version is the info's `proto` (this document: 3). Within a
+version a daemon only adds: info keys, series, requests, request flags,
+fields of JSON and text answers, and error names. So a client written for
+version `N`:
+
+- talks to any daemon whose `proto` is `N`, older or newer than itself;
+- ignores info keys, series, fields and lines it does not know, and treats
+  an `E` name it does not know as a generic error;
+- checks the info before a request that came later (`listening=1`,
+  `job_groups=1`, `procs=`, `sensors=1`, `agents=`), or treats `E`
+  `UnknownRequest` as "not served here";
+- treats a series missing from the directory (or a `NONE` value) as not
+  measured on that host, and a missing info key as unknown.
+
+A change that would break such a client (a frame read differently, a
+request removed) comes with a new `proto`. A client should refuse a daemon
+whose `proto` it was not written for, and say which versions it speaks,
+rather than guess; the token handshake (`a`, version 2) is the only step
+that happens before the info can be read. bedside itself speaks only the
+current version.
+
 ## Framing
 
 Both directions use frames:
@@ -52,6 +75,30 @@ daemon's local socket, so the same frames run over any transport that gives
 a pair of pipes, such as `ssh HOST bedside connect --stdio`. The daemon sees
 a local client: no authentication step. The connection ends when the daemon
 closes it; the end of stdin half-closes it.
+
+It finds the socket as the daemon does (`[api] socket` in the config file,
+else the default; `--config` and `--socket` override). When no daemon runs
+there (no socket or pipe, or nothing listening on it), it writes nothing,
+says so on stderr and exits with status **69** (EX_UNAVAILABLE); any other
+failure exits with 1 (as every failure did up to bedside 0.3.0). Over ssh, a
+client can so tell:
+
+| exit status | meaning |
+|-------------|---------|
+| 127 | `bedside` not found: not installed on the host, or not on the `PATH` of a non-interactive shell (below) |
+| 69 | no daemon runs on the host |
+| 255 | ssh itself failed (host unreachable, authentication) |
+| 1 | another failure (stderr says which) |
+
+A command run by ssh gets a non-interactive shell, which does not read the
+profile that puts `~/.local/bin` (where `install.sh` and INSTALL.md put
+bedside) on the `PATH`; macOS gives it `/usr/bin:/bin:/usr/sbin:/sbin`. Run
+
+    ssh HOST "sh -c 'PATH=\"\$HOME/.local/bin:\$PATH:/usr/local/bin:/opt/homebrew/bin\"; exec bedside connect --stdio'"
+
+(the remote command bedside-client's `transport::ssh_command` sends; the
+outer quotes keep the local shell from taking the inner ones), or give the
+full path.
 
 ## Authentication
 
@@ -376,7 +423,11 @@ Sources:
 ### Query semantics
 
 The daemon returns `nb = ceil((end - start) / step)` buckets starting at
-`start`; bucket `b` covers `[start + b*step, start + (b+1)*step)`. It requires
+`start`; bucket `b` covers `[start + b*step, start + (b+1)*step)`. Buckets
+are aligned to `start`, not to multiples of `step`: a client that asks
+again a few seconds later gets buckets on other boundaries. For bars that
+stay put, round `start` down and `end` up to multiples of `step` before
+asking (bedside-proto's `align`). It requires
 `end > start` and `nb <= 200000`. It picks the coarsest tier whose interval is
 `<= step` and whose retention still covers `start` (else the finest tier that
 covers it) and aggregates every stored slot (raw values or rollup buckets,
@@ -389,7 +440,7 @@ is included. Unknown names yield a series with scale 0 and no data.
 |------|------|---------|
 | `I`  | info | text, `key=value` lines (see below) |
 | `D`  | directory | u32 generation, u16 n, n × (str16 name, u32 scale) |
-| `L`  | live sample | i64 t, u16 n, n × i32 value (index = directory position; `NONE` = -2147483648 missing) |
+| `L`  | live sample | i64 t (Unix seconds), u16 n, n × i32 value (index = directory position; `NONE` = -2147483648 missing) |
 | `R`  | result | i64 start, u32 step, u32 nb, str16 tier, u16 ns, then per series: str16 name, u32 scale, nb × (i32 n, i32 min, i32 avg, i32 max) |
 | `C`  | compact result | as `R`, but per series: str16 name, u32 scale, u32 len, then `len` bytes of packed buckets (below) |
 | `J`  | jobs | JSON: `{"live":[...],"done":[...],"agent_coord":true}` |
@@ -408,6 +459,9 @@ samples. `avg` is the n-weighted mean, rounded. The directory only grows
 while the daemon runs (new disks, interfaces or GPUs append entries); the
 generation number changes whenever it does. An `L` frame may have fewer
 values than the directory has entries; missing trailing values are `NONE`.
+An `L` frame's time is whole seconds: with an `interval` under a second,
+consecutive samples can carry the same time (finer times need a new
+protocol version).
 
 `C` carries the same buckets as `R` in less space (a 7-day query of every
 series is about a seventh of the `R` size, as most buckets are empty or
@@ -525,15 +579,17 @@ A daemon with tracking off answers `E` `NoAgents`.
 | `auth` | `required` | the TCP auth mode: `required` or `off` |
 | `interval` | `1` | raw sampling interval, seconds |
 | `source` | `daemon` | `daemon`, or `local` in a standalone TUI |
-| `os` | `linux` | `linux` or `macos` |
+| `os` | `linux` | `linux`, `macos` or `windows` |
 | `cpu` | `Ryzen 5 5600X 6-Core` | CPU model (ARM without a model name: the core, `Cortex-A72`) |
 | `cores` | `12` | logical CPUs |
 | `cores.e` | `2` | efficiency cores (Apple Silicon; they are `c.0 .. c.(e-1)`) |
 | `gpu.<p>` | `gpu.g0=RTX 3090` | one per GPU; `<p>` is the series prefix: `gN` NVIDIA, `aN` AMD, `m0` Apple, `v0` Broadcom V3D (Raspberry Pi) |
+| `gpu_series.<p>` | `gpu_series.a0=amd,a0.u,a0.vram,a0.vramt,a0.pw,a0.t` | one per GPU (bedside after 0.3.0): its vendor (`nvidia`, `amd`, `apple`, `broadcom`), then the names of its usage (%), memory used and memory total (MiB), power (W) and temperature (°C) series, comma-separated, empty where it has none. Later versions may append fields. Read it instead of guessing names from the prefix letter; for older daemons the names follow the prefix as in [Series](#series) |
 | `board` | `board=Raspberry Pi 4 Model B Rev 1.2` | Linux: the device tree's model (ARM boards); absent elsewhere |
 | `if.<name>` | `if.eth0=ether` | interface kind: `ether`, `wifi`, `tailscale` or `vpn` (WireGuard) |
-| `fs.<label>` | `fs.root=/` | mount point of filesystem series `fs.<label>.used` / `fs.<label>.size` (MiB) |
+| `fs.<label>` | `fs.root=/` | mount point of filesystem series `fs.<label>.used`, `.size` and `.avail` (see [Series](#series)); labels hold only letters, digits, `_` and `-` |
 | `fs.<label>.dev` | `fs.nas.dev=sdb,sdc,sdd` | block devices (`d.<d>` series) under the filesystem: the disk of a partition, the slaves of a dm/md device, the member disks of a ZFS pool (Linux) |
+| `home_fs` | `home_fs=root` | label of the filesystem that holds the daemon user's home directory (bedside after 0.3.0; absent when it is none of the `fs.<label>`) |
 | `boot` | `1795946074` | boot time, Unix seconds (uptime = sample time − boot) |
 | `addr.<if>` | `addr.eth0=192.168.1.5` | first IPv4 address of the interface when the host description was made |
 | `rapl` | `helper` | how CPU package power is read: `direct`, `helper` |
@@ -552,6 +608,14 @@ A daemon with tracking off answers `E` `NoAgents`.
 | `store.total` | `store.total=12416613,2563787,,1073741824,144` | the four together: bytes, bytes per day, (empty), `[budget] total`, files |
 
 Unknown keys must be ignored.
+
+The info describes the host as the daemon sees it at the time: it is
+rebuilt every minute, and (bedside after 0.3.0) as soon as a series is added,
+before the new directory goes out. A subscriber that sees the directory's
+generation change and wants the names of the newcomers (a GPU, filesystem,
+disk or interface that appeared) asks for `i` again on the same connection.
+The daemon does not push info frames: on a subscribed connection every
+frame but `L` and `D` answers a request.
 
 ## Series
 
@@ -583,6 +647,9 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `swap.in`, `swap.out`, `majflt` | pages/s | 1 | 2 significant digits; macOS `majflt` = page-ins |
 | `zram.orig`, `zram.mem` | MiB | 1 | |
 | `arc.size` | MiB | 1 | ZFS ARC; `arc.hit` % |
+| `fs.<label>.size` | MiB | 1 | filesystem size (labels and mount points in the info, `fs.<label>`) |
+| `fs.<label>.avail` | MiB | 1 | space available to unprivileged users (`statfs` `f_bavail`, Windows `GetDiskFreeSpaceEx`; bedside after 0.3.0) |
+| `fs.<label>.used` | MiB | 1 | size − avail: what users cannot write any more, so used + avail = size as `df` shows it. It counts blocks reserved for root, and space shared by other datasets or volumes of a ZFS pool or APFS container (a pool's size is its datasets' used plus its free space) |
 | `d.<d>.r`, `d.<d>.w` | KiB/s | 1 | 2 significant digits |
 | `d.<d>.u` | % | 1 | busy time |
 | `n.<if>.rx`, `n.<if>.tx` | KiB/s | 1 | 2 significant digits; physical interfaces plus Tailscale and WireGuard (Linux), Wi-Fi/Ethernet/Tailscale (macOS); loopback, veth, docker and bridges are skipped |
@@ -600,10 +667,12 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `gN.enc`, `gN.dec` | % | 1 | NVENC / NVDEC utilization |
 | `aN.u` | % | 1 | AMD busy |
 | `aN.vram`, `aN.vramt`, `aN.gtt`, `aN.gttt` | MiB | 1 | |
-| `aN.pw` | W | 10 | discrete AMD power |
+| `aN.pw` | W | 10 | discrete AMD power (an APU's graphics power is `p.apu.gfx`) |
+| `aN.t` | °C | 1 | AMD GPU temperature |
 | `v0.u` | % | 1 | Raspberry Pi V3D busy: the busiest queue's share of the time in the driver's `gpu_stats` (kernel 6.8+) |
 | `pi.uv` | 0/1 | 1 | Raspberry Pi firmware under-voltage alarm (`rpi_volt` `in0_lcrit_alarm`) |
 | `m0.u` | % | 1 | Apple GPU active residency |
+| `m0.mem`, `m0.memt` | MiB | 1 | Apple GPU: unified memory it has in use / allocated (every few seconds) |
 | `m0.t` | °C | 1 | Apple GPU temperature |
 | `p.pkg`, `p.core` | W | 10 | RAPL package / cores |
 | `p.apu`, `p.apu.cpu`, `p.apu.soc`, `p.apu.gfx` | W | 10 | AMD APU (gpu_metrics) |

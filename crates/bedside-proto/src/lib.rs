@@ -31,6 +31,17 @@
 //! The protocol's version is [`VERSION`], announced in the info (`proto=`).
 //! This crate's own version follows bedside's: it is released with each
 //! bedside version, and its API may change between minor versions until 1.0.
+//!
+//! **Compatibility.** Within one protocol version, daemons only add: new
+//! info keys, series, requests, flags, fields of JSON answers and error
+//! names. A client of protocol `N` talks to any daemon whose `proto` is
+//! `N`, ignores what it does not know, checks a capability key (or
+//! [`err::UNKNOWN_REQUEST`]) before using a newer request, and treats a
+//! missing series as "not measured here". A change that would break such
+//! a client (a frame read differently, a request removed) comes with a
+//! new [`VERSION`]: a client should refuse a daemon whose `proto` differs
+//! from the one it was written for (or that it does not know), rather
+//! than guess. docs/PROTOCOL.md, "Compatibility", has the details.
 #![warn(missing_docs)]
 
 pub mod alerts;
@@ -39,6 +50,9 @@ pub mod codec;
 pub mod info;
 pub mod listening;
 pub mod query;
+pub mod series;
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use codec::{Corrupt, Put, Reader};
 pub use query::{Agg, QueryResult, SeriesResult};
@@ -174,6 +188,12 @@ pub mod err {
     /// challenge (`a`), no socket table to read (`t`)
     pub const SYS: &str = "Sys";
 }
+
+/// The exit status of `bedside connect --stdio` when no daemon runs on its
+/// host (EX_UNAVAILABLE: no socket or pipe, or nothing listening on it).
+/// bedside after 0.3.0; up to 0.3.0 it exited with 1, as it still does for any
+/// other failure.
+pub const NO_DAEMON_EXIT: i32 = 69;
 
 /// Start a frame of `ty` in `b`; returns the offset to pass to `end`.
 pub fn begin(b: &mut Vec<u8>, ty: u8) -> usize {
@@ -351,6 +371,67 @@ impl RSeries {
         let bk = self.b.get(i)?;
         if bk.n <= 0 { None } else { Some(bk.avg as f64 / self.scale.max(1) as f64) }
     }
+
+    /// Bucket i in real units (each value divided by the scale), if it has
+    /// data: how many samples, their smallest, mean and largest value.
+    pub fn bucket(&self, i: usize) -> Option<BucketStats> {
+        let bk = self.b.get(i)?;
+        if bk.n <= 0 {
+            return None;
+        }
+        let s = self.scale.max(1) as f64;
+        Some(BucketStats { n: bk.n as u32, min: bk.min as f64 / s, avg: bk.avg as f64 / s, max: bk.max as f64 / s })
+    }
+}
+
+/// One bucket of a history answer in real units ([`RSeries::bucket`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct BucketStats {
+    /// raw samples in the bucket (more than 0)
+    pub n: u32,
+    /// the smallest value
+    pub min: f64,
+    /// the n-weighted mean
+    pub avg: f64,
+    /// the largest value
+    pub max: f64,
+}
+
+/// `[start, end)` widened to whole multiples of `step` seconds (`start`
+/// rounded down, `end` up; Unix time), so that the buckets of a history
+/// query fall on the same boundaries whenever it is asked: a bar chart
+/// that asks every few seconds keeps its bars still. A query's buckets
+/// start at its `start` exactly (docs/PROTOCOL.md, "Query semantics");
+/// the daemon does not align them. A step of 0 counts as 1.
+///
+/// ```
+/// assert_eq!(bedside_proto::align(1_000_007, 1_000_100, 60), (999_960, 1_000_140));
+/// assert_eq!(bedside_proto::align(-7, 5, 10), (-10, 10));
+/// ```
+pub fn align(start: i64, end: i64, step: u32) -> (i64, i64) {
+    let step = step.max(1) as i64;
+    let s = start.div_euclid(step).saturating_mul(step);
+    let e = end.div_euclid(step).saturating_mul(step);
+    let e = if e < end { e.saturating_add(step) } else { e };
+    (s, e)
+}
+
+/// Unix seconds as a [`SystemTime`] (times before 1970 too).
+pub fn system_time(t: i64) -> SystemTime {
+    if t >= 0 { UNIX_EPOCH + Duration::from_secs(t as u64) } else { UNIX_EPOCH - Duration::from_secs(t.unsigned_abs()) }
+}
+
+/// A [`SystemTime`] as Unix seconds, rounded down (towards the past).
+pub fn unix_secs(t: SystemTime) -> i64 {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+        Err(e) => {
+            let d = e.duration();
+            let s = i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
+            if d.subsec_nanos() > 0 { -s - 1 } else { -s }
+        }
+    }
 }
 
 /// A decoded history answer (`R` or `C`).
@@ -376,6 +457,39 @@ impl RFrame {
     /// Lookup closure over bucket i (real values).
     pub fn at(&self, i: usize) -> impl Fn(&str) -> Option<f64> + '_ {
         move |name| self.find(name).and_then(|s| s.avg(i))
+    }
+
+    /// The start of bucket i, Unix seconds (`start + i * step`; buckets
+    /// past `nb` are not checked).
+    pub fn bucket_start(&self, i: usize) -> i64 {
+        self.start.saturating_add((i as i64).saturating_mul(self.step as i64))
+    }
+
+    /// The start of bucket i as a [`SystemTime`].
+    pub fn bucket_time(&self, i: usize) -> SystemTime {
+        system_time(self.bucket_start(i))
+    }
+
+    /// The bucket width as a [`Duration`].
+    pub fn step_duration(&self) -> Duration {
+        Duration::from_secs(self.step as u64)
+    }
+
+    /// Each bucket of the series `name` with the time it starts: `nb`
+    /// items, None for a bucket without data; nothing when no series has
+    /// that name.
+    ///
+    /// ```
+    /// # let res = bedside_proto::QueryResult::new(&["cpu"], 60, 180, 60, "raw");
+    /// # let h = bedside_proto::RFrame::from_result(&res);
+    /// for (t, b) in h.buckets("cpu") {
+    ///     println!("{t:?}: {:?}", b.map(|b| (b.min, b.avg, b.max)));
+    /// }
+    /// ```
+    pub fn buckets<'a>(&'a self, name: &str) -> impl Iterator<Item = (SystemTime, Option<BucketStats>)> + 'a {
+        let s = self.find(name);
+        let n = if s.is_some() { self.nb as usize } else { 0 };
+        (0..n).map(move |i| (self.bucket_time(i), s.and_then(|s| s.bucket(i))))
     }
 
     /// Convert an in-process query result (the file fallback of the CLI).
@@ -864,6 +978,34 @@ mod tests {
             }
         }
         assert!(decoded > 1000, "the mutations should still decode sometimes ({decoded})");
+    }
+
+    #[test]
+    fn bucket_stats_and_times() {
+        let mut res = QueryResult::new(&["cpu"], 1000, 1060, 30, "raw");
+        res.series[0].scale = 10;
+        for v in [50, 70, 60] {
+            res.series[0].aggs[1].add_raw(v);
+        }
+        let f = RFrame::from_result(&res);
+        let s = f.find("cpu").unwrap();
+        assert_eq!(s.bucket(0), None);
+        assert_eq!(s.bucket(1), Some(BucketStats { n: 3, min: 5.0, avg: 6.0, max: 7.0 }));
+        assert_eq!(s.bucket(2), None);
+        assert_eq!((f.bucket_start(1), f.bucket_time(1), f.step_duration()), (1030, UNIX_EPOCH + Duration::from_secs(1030), Duration::from_secs(30)));
+        let all: Vec<_> = f.buckets("cpu").collect();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[1].0, UNIX_EPOCH + Duration::from_secs(1030));
+        assert_eq!(all[1].1.map(|b| b.n), Some(3));
+        assert_eq!(f.buckets("nope").count(), 0);
+        assert_eq!(align(1000, 1060, 30), (990, 1080));
+        assert_eq!(align(990, 1080, 30), (990, 1080));
+        assert_eq!(align(5, 6, 0), (5, 6));
+        for t in [-3_i64, -1, 0, 1, 1_800_000_000] {
+            assert_eq!(unix_secs(system_time(t)), t);
+        }
+        assert_eq!(unix_secs(UNIX_EPOCH - Duration::from_millis(1500)), -2);
+        assert_eq!(unix_secs(UNIX_EPOCH + Duration::from_millis(1500)), 1);
     }
 
     #[test]

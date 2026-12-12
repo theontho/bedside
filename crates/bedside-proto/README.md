@@ -21,6 +21,13 @@ proto::encode_query(&mut out, 1_800_000_000, 1_800_003_600, 60, &["cpu", "mem.us
 // let history = proto::decode_any(ty, &payload)?;
 ```
 
+`series` names the series (`series::CPU`, `series::fs_avail("root")`)
+and gives their units (`series::unit`); `info::Info` reads the info keys
+typed (`cores()`, `boot()`, `os()`, `gpus()`, `filesystems()`,
+`home_filesystem()`, `interval_duration()`); `RSeries::bucket(i)` gives a
+history bucket's n, min, avg and max in real units, `RFrame::buckets(name)`
+each with its start time, and `align` widens a range to whole steps.
+
 The protocol is described in
 [docs/PROTOCOL.md](https://github.com/theontho/bedside/blob/main/docs/PROTOCOL.md):
 framing, every request and answer, the info keys, and the series with
@@ -31,7 +38,10 @@ their units and scales. The protocol version is `bedside_proto::VERSION`
 
 bedside-proto is released with bedside, with the same version number. Its
 API may change between minor versions until 1.0; the protocol itself
-changes only with a new `VERSION`.
+changes only with a new `VERSION`. Within a protocol version daemons only add (info
+keys, series, requests, fields): a client ignores what it does not know,
+and refuses a daemon whose `proto` differs from the `VERSION` it was built
+for (docs/PROTOCOL.md, "Compatibility").
 
 ## License
 

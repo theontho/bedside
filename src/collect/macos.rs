@@ -1548,7 +1548,7 @@ impl Mac {
             let _ = writeln!(out, "boot={}", bt.tv_sec);
         }
         if self.ior.is_some() {
-            let _ = writeln!(out, "gpu.m0={} GPU", self.cpu_name);
+            let _ = writeln!(out, "gpu.m0={} GPU\ngpu_series.m0=apple,m0.u,m0.mem,m0.memt,p.gpu,m0.t", self.cpu_name);
         }
         let addrs = crate::sys::ipv4_addrs();
         for n in &self.nets {
