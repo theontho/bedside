@@ -72,6 +72,102 @@ impl Addr {
     pub fn is_local(&self) -> bool {
         matches!(self, Addr::Local(_))
     }
+
+    /// Where this user's daemon listens, found as `bedside connect
+    /// --stdio` and the other bedside commands find it without
+    /// `--config`, `--socket` or `--data`: `socket` under `[api]` in
+    /// bedside's config file (`$XDG_CONFIG_HOME/bedside/config.toml`, on
+    /// Windows `%APPDATA%\bedside\config.toml`, else
+    /// `~/.config/bedside/config.toml`); else on Windows the user's named
+    /// pipe (`transport::default_name()`); else
+    /// `$XDG_RUNTIME_DIR/bedside.sock`; else `sock` in the data directory
+    /// (`data_dir` in the config file, else `$XDG_STATE_HOME/bedside`,
+    /// else `~/.local/state/bedside`). A config file that cannot be read
+    /// counts as empty.
+    pub fn default_local() -> Addr {
+        let text = config_path().and_then(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        default_local_from(&text)
+    }
+}
+
+/// bedside's config file, where its commands look without `--config`.
+fn config_path() -> Option<PathBuf> {
+    use crate::auth::{getenv, home};
+    let dir = match getenv("XDG_CONFIG_HOME") {
+        Some(x) => format!("{x}/bedside"),
+        None if cfg!(windows) && getenv("APPDATA").is_some() => format!("{}\\bedside", getenv("APPDATA")?),
+        None => format!("{}/.config/bedside", home()),
+    };
+    Some(PathBuf::from(format!("{dir}/config.toml")))
+}
+
+/// [`Addr::default_local`] for a config file's text.
+fn default_local_from(config: &str) -> Addr {
+    use crate::auth::home;
+    let expand = |p: &str| match p.strip_prefix("~/") {
+        Some(rest) => format!("{}/{rest}", home()),
+        None => p.to_string(),
+    };
+    let (mut socket, mut data_dir) = (None, None);
+    let mut section = String::new();
+    for raw in config.split('\n') {
+        let line = strip_comment(raw).trim_matches(|c| c == ' ' || c == '\t' || c == '\r');
+        if line.starts_with('[') {
+            section = line.trim_matches(|c| c == ' ' || c == '[' || c == ']').to_string();
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let (k, v) = (unquote(k.trim_matches(|c| c == ' ' || c == '\t')), unquote(v.trim_matches(|c| c == ' ' || c == '\t')));
+        match (section.as_str(), k) {
+            ("api", "socket") => socket = Some(expand(v)),
+            ("" | "power", "data_dir" | "dir") => data_dir = Some(expand(v)),
+            _ => {}
+        }
+    }
+    if let Some(s) = socket.filter(|s| !s.is_empty()) {
+        // as `connect --stdio` takes it: `unix:` is only a marker
+        return Addr::Local(PathBuf::from(s.strip_prefix("unix:").unwrap_or(&s)));
+    }
+    #[cfg(windows)]
+    {
+        let _ = data_dir;
+        Addr::Local(PathBuf::from(crate::transport::default_name()))
+    }
+    #[cfg(unix)]
+    {
+        use crate::auth::getenv;
+        if let Some(x) = getenv("XDG_RUNTIME_DIR") {
+            return Addr::Local(PathBuf::from(format!("{x}/bedside.sock")));
+        }
+        let data = data_dir.filter(|d| !d.is_empty()).unwrap_or_else(|| match getenv("XDG_STATE_HOME") {
+            Some(x) => format!("{x}/bedside"),
+            None => format!("{}/.local/state/bedside", home()),
+        });
+        Addr::Local(PathBuf::from(data).join("sock"))
+    }
+}
+
+/// `v` without the quotes around it, if it has them.
+fn unquote(v: &str) -> &str {
+    let b = v.as_bytes();
+    if b.len() >= 2 && (b[0] == b'"' || b[0] == b'\'') && b[b.len() - 1] == b[0] { &v[1..v.len() - 1] } else { v }
+}
+
+/// `line` up to a `#` outside quotes.
+fn strip_comment(line: &str) -> &str {
+    let mut in_str = 0u8;
+    for (i, ch) in line.bytes().enumerate() {
+        if in_str != 0 {
+            if ch == in_str {
+                in_str = 0;
+            }
+        } else if ch == b'"' || ch == b'\'' {
+            in_str = ch;
+        } else if ch == b'#' {
+            return &line[..i];
+        }
+    }
+    line
 }
 
 impl FromStr for Addr {
@@ -137,5 +233,21 @@ mod tests {
         assert_eq!(p("unix").to_string(), "[unix]:7777");
         assert_eq!(p("unix:s").to_string(), "unix:s");
         assert_eq!(p("::1").to_string(), "[::1]:7777");
+    }
+
+    #[test]
+    fn default_local_reads_the_config() {
+        let home = crate::auth::home();
+        let a = default_local_from("# c\n[api]\nsocket = \"~/b.sock\" # here\n");
+        assert_eq!(a, Addr::Local(format!("{home}/b.sock").into()));
+        assert_eq!(default_local_from("[api]\nsocket = 'unix:/x/s'\n"), Addr::Local("/x/s".into()));
+        // data_dir only matters without XDG_RUNTIME_DIR (and not on Windows)
+        let d = default_local_from("data_dir = \"/srv/bs\"\n[api]\nlisten = [\"x\"]\n");
+        #[cfg(unix)]
+        if crate::auth::getenv("XDG_RUNTIME_DIR").is_none() {
+            assert_eq!(d, Addr::Local("/srv/bs/sock".into()));
+        }
+        assert!(d.is_local());
+        assert!(Addr::default_local().is_local());
     }
 }

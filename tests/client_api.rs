@@ -107,6 +107,14 @@ fn exercise(mut c: Client) {
     live.set_timeout(Some(Duration::from_secs(10)));
     let first = live.next().unwrap().to_owned();
     assert!(first.get("cpu").is_some() || first.iter().count() > 0, "{first:?}");
+    // each filesystem of the info has its series, avail too; the home
+    // directory's is one of them
+    for f in info.filesystems() {
+        assert!(live.directory().series.iter().any(|(n, _)| *n == f.avail()), "{} in {:?}", f.avail(), live.directory());
+    }
+    if let Some(h) = info.home_fs() {
+        assert!(info.filesystems().iter().any(|f| f.label == h), "{h} in {info:?}");
+    }
 
     // latest() and try_next() never wait
     let t0 = Instant::now();
@@ -147,12 +155,21 @@ fn client_over_connect_stdio() {
     exercise(Client::over_command(stdio_command(&s.0)).unwrap());
 
     // a command that ends at once (no daemon on that socket): Exited,
-    // with its failure status
+    // with the status that says so
     let mut cmd = Command::new(bin());
     cmd.args(["connect", "--stdio", "--socket", s.0.join("nothing-here").to_str().unwrap()]).stderr(Stdio::null());
     let mut c = Client::over_command(cmd).unwrap();
     let e = c.info().err().unwrap();
-    assert!(matches!(&e, ConnError::Exited(st) if !st.success()), "{e:?}");
+    assert!(matches!(&e, ConnError::Exited(st) if st.code() == Some(proto::NO_DAEMON_EXIT)), "{e:?}");
+    assert_eq!(e.failure(), bedside_client::Failure::NoDaemon);
+    // bedside not on the PATH (a shell's 127)
+    #[cfg(unix)]
+    {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exec no-such-bedside-here connect --stdio"]).stderr(Stdio::null());
+        let e = Client::over_command(cmd).unwrap().info().err().unwrap();
+        assert_eq!(e.failure(), bedside_client::Failure::NotInstalled, "{e:?}");
+    }
 
     // a command that does not exist: the spawn fails
     let e = Client::over_command(Command::new(s.0.join("no-such-program"))).err().unwrap();

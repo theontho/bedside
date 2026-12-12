@@ -619,6 +619,15 @@ pub fn load_storage(path: &std::path::Path) -> io::Result<Storage> {
 
 #[cfg(test)]
 mod tests {
+    /// bedside-client finds the local daemon where `connect --stdio` and
+    /// the other commands look (the same environment and config file).
+    #[test]
+    fn client_default_local_matches() {
+        let Ok(cfg) = load(None) else { return };
+        let path = cfg.socket.strip_prefix("unix:").unwrap_or(&cfg.socket);
+        assert_eq!(bedside_client::Addr::default_local(), bedside_client::Addr::Local(path.into()));
+    }
+
     use super::*;
     #[cfg(feature = "net")]
     #[test]

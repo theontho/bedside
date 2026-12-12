@@ -51,6 +51,69 @@ pub enum ConnError {
 }
 
 impl ConnError {
+    /// Why a connection could not be made or used, in the terms a user
+    /// acts on ([`Failure`]): bedside not installed on the host, its
+    /// daemon not running, the transport failing (ssh, the network), the
+    /// credentials, or the protocol. For an error from connecting or from
+    /// the first request.
+    ///
+    /// ```
+    /// use bedside_client::{ConnError, error::Failure};
+    /// use std::io::{Error, ErrorKind};
+    ///
+    /// let e = ConnError::Io(Error::from(ErrorKind::ConnectionRefused));
+    /// assert_eq!(e.failure(), Failure::NoDaemon);
+    /// ```
+    pub fn failure(&self) -> Failure {
+        use io::ErrorKind as K;
+        match self {
+            ConnError::Exited(st) => match st.code() {
+                Some(127) => Failure::NotInstalled,
+                Some(255) => Failure::Transport,
+                Some(bedside_proto::NO_DAEMON_EXIT) => Failure::NoDaemon,
+                _ => Failure::Other,
+            },
+            ConnError::Server(ServerError::UnknownRequest | ServerError::Corrupt) | ConnError::Corrupt { .. } => Failure::Protocol,
+            ConnError::Server(_) => Failure::Other,
+            ConnError::Auth(_) => Failure::Auth,
+            ConnError::Timeout => Failure::Timeout,
+            ConnError::Closed => Failure::Transport,
+            ConnError::Io(e) => match e.kind() {
+                // the local socket's file is not there, or nothing listens
+                // on it or on the TCP port
+                K::NotFound | K::ConnectionRefused => Failure::NoDaemon,
+                K::TimedOut | K::WouldBlock => Failure::Timeout,
+                K::ConnectionReset
+                | K::ConnectionAborted
+                | K::BrokenPipe
+                | K::UnexpectedEof
+                | K::NotConnected
+                | K::AddrNotAvailable
+                | K::HostUnreachable
+                | K::NetworkUnreachable
+                | K::NetworkDown => Failure::Transport,
+                K::PermissionDenied => Failure::Auth,
+                K::InvalidData => Failure::Protocol,
+                // the name did not resolve: not a kind of its own in std
+                _ if e.raw_os_error().is_none() && e.to_string().contains("lookup") => Failure::Transport,
+                _ => Failure::Other,
+            },
+        }
+    }
+
+    /// Whether the other end hung up: [`ConnError::Closed`], or an I/O
+    /// error that says the connection was reset or aborted or its pipe
+    /// broke (a peer that closed with our request unread in its socket
+    /// resets it, on TCP and on Linux Unix sockets, instead of closing it
+    /// cleanly). Such an error stays [`ConnError::Io`], as it was in 0.3.
+    pub fn is_closed(&self) -> bool {
+        match self {
+            ConnError::Closed => true,
+            ConnError::Io(e) => matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted | io::ErrorKind::BrokenPipe),
+            _ => false,
+        }
+    }
+
     /// A [`ConnError::Corrupt`] for `what`.
     pub fn corrupt(what: &'static str) -> ConnError {
         ConnError::Corrupt { what }
@@ -130,6 +193,37 @@ impl From<ConnError> for io::Error {
             other => io::Error::new(kind, other),
         }
     }
+}
+
+/// What kind of failure a [`ConnError`] is, for telling a user what to do
+/// ([`ConnError::failure`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Failure {
+    /// bedside is not installed on the host, or not on the `PATH` the
+    /// command runs with: a command of [`Client::over_command`] exited
+    /// with 127 (ssh or a shell: command not found)
+    ///
+    /// [`Client::over_command`]: crate::Client::over_command
+    NotInstalled,
+    /// no daemon runs there: the local socket is missing or refuses, the
+    /// TCP port refuses, or `bedside connect --stdio` exited with
+    /// [`bedside_proto::NO_DAEMON_EXIT`] (bedside after 0.3.0; an older one
+    /// exits with 1, [`Failure::Other`])
+    NoDaemon,
+    /// the way there failed: ssh itself (exit 255), the network, a name
+    /// that did not resolve, a connection reset or closed
+    Transport,
+    /// no answer in time
+    Timeout,
+    /// the daemon refused our credentials, or we have none it accepts; or
+    /// the system refused access (a socket of another user)
+    Auth,
+    /// the other end does not speak this protocol: a malformed answer, or
+    /// a request it does not know
+    Protocol,
+    /// anything else (the error itself says what)
+    Other,
 }
 
 /// What a daemon's `E` frame said (docs/PROTOCOL.md, "Error names"; the
@@ -304,6 +398,26 @@ mod tests {
         assert_eq!(ConnError::Auth(AuthError::Rejected).to_string(), "auth failed");
         assert_eq!(chain(&ConnError::Auth(AuthError::Rejected)), "auth failed: token rejected (unknown name, wrong or revoked secret)");
         assert_eq!(ConnError::corrupt("live sample").to_string(), "Corrupt (live sample)");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failures_classify() {
+        use std::os::unix::process::ExitStatusExt;
+        let exit = |c: i32| ConnError::Exited(std::process::ExitStatus::from_raw(c << 8));
+        assert_eq!(exit(127).failure(), Failure::NotInstalled);
+        assert_eq!(exit(255).failure(), Failure::Transport);
+        assert_eq!(exit(69).failure(), Failure::NoDaemon);
+        assert_eq!(exit(1).failure(), Failure::Other);
+        let io = |k| ConnError::Io(io::Error::from(k));
+        assert_eq!(io(io::ErrorKind::NotFound).failure(), Failure::NoDaemon);
+        assert_eq!(io(io::ErrorKind::ConnectionReset).failure(), Failure::Transport);
+        assert_eq!(io(io::ErrorKind::TimedOut).failure(), Failure::Timeout);
+        assert_eq!(ConnError::from_err_frame(b"AuthFailed").failure(), Failure::Auth);
+        assert_eq!(ConnError::from_err_frame(b"UnknownRequest").failure(), Failure::Protocol);
+        assert_eq!(ConnError::corrupt("x").failure(), Failure::Protocol);
+        assert_eq!(ConnError::Timeout.failure(), Failure::Timeout);
+        assert!(ConnError::Closed.is_closed() && io(io::ErrorKind::ConnectionReset).is_closed() && !ConnError::Timeout.is_closed());
     }
 
     /// Each link of the chain, joined as `anyhow`'s `{:#}` would.

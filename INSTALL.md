@@ -9,6 +9,16 @@ bedside --version
 bedside                                          # TUI; samples by itself until a daemon runs
 ```
 
+A command run over ssh (`ssh HOST bedside connect --stdio`, as programs
+built on bedside-client use it) gets a non-interactive shell, which
+does not read the profile that puts `~/.local/bin` on the `PATH` (macOS
+gives it `/usr/bin:/bin:/usr/sbin:/sbin`), so it exits with 127. Either
+run it with the full path (`ssh HOST '~/.local/bin/bedside' connect
+--stdio`) or with that directory added, as bedside-client's
+`transport::ssh_command` does; or link it into a directory on the system
+`PATH` yourself (`sudo ln -s ~/.local/bin/bedside /usr/local/bin/`).
+`install.sh` leaves the system directories alone.
+
 On macOS, a binary downloaded with a browser is quarantined; clear that with
 `xattr -d com.apple.quarantine bedside` before running it (archives fetched
 with curl or `gh release download` are not quarantined).

@@ -1272,19 +1272,24 @@ impl Linux {
         if let Some(b) = &self.board {
             let _ = writeln!(out, "board={b}");
         }
+        // gpu_series.<p>: vendor and the names of the usage, memory used,
+        // memory total, power and temperature series (docs/PROTOCOL.md)
         if self.v3d.is_some() {
-            out.push_str("gpu.v0=V3D\n");
+            out.push_str("gpu.v0=V3D\ngpu_series.v0=broadcom,v0.u,,,,\n");
         }
         if let Some(b) = self.boot_time {
             let _ = writeln!(out, "boot={b}");
         }
         if let Some(nv) = &self.nv {
             for i in 0..nv.n() {
-                let _ = writeln!(out, "gpu.g{i}={}", nv.dev_name(i));
+                let _ = writeln!(out, "gpu.g{i}={}\ngpu_series.g{i}=nvidia,g{i}.u,g{i}.mem,g{i}.memt,g{i}.pw,g{i}.t", nv.dev_name(i));
             }
         }
         for (i, a) in self.amd.iter().enumerate() {
             let _ = writeln!(out, "gpu.a{i}={}", if a.apu { "Radeon (integrated)" } else { "Radeon" });
+            // an APU's graphics power is p.apu.gfx; a discrete GPU's aN.pw
+            let pw = if a.apu { "p.apu.gfx".to_string() } else { format!("a{i}.pw") };
+            let _ = writeln!(out, "gpu_series.a{i}=amd,a{i}.u,a{i}.vram,a{i}.vramt,{pw},a{i}.t");
         }
         let addrs = sys::ipv4_addrs();
         for n in &self.nets {

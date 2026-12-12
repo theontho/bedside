@@ -1,6 +1,8 @@
-//! Filesystem space: `fs.<label>.used` and `fs.<label>.size` in MiB, where
-//! used = size - available-to-users (so used + free = size, as `df` users
-//! expect on btrfs, ZFS and APFS where "free" is shared).
+//! Filesystem space: `fs.<label>.used`, `fs.<label>.size` and
+//! `fs.<label>.avail` in MiB, where avail is the space available to users
+//! and used = size - avail (so used + free = size, as `df` users expect on
+//! btrfs, ZFS and APFS where "free" is shared). The info names the one
+//! that holds the home directory (`home_fs=<label>`).
 //!
 //! Only local, persistent filesystems at least 1 GiB in size are listed, and
 //! each device (Linux), ZFS pool or APFS container (macOS) appears once, under
@@ -39,8 +41,10 @@ struct Entry {
     devs: String,
     used_id: u32,
     size_id: u32,
+    avail_id: u32,
     used_mib: Option<i64>,
     size_mib: Option<i64>,
+    avail_mib: Option<i64>,
     seen: bool,
 }
 
@@ -59,6 +63,8 @@ struct Mnt {
 pub struct Fs {
     entries: Vec<Entry>,
     last_ns: u64,
+    /// the entry that holds the home directory
+    home: Option<usize>,
 }
 
 #[cfg_attr(windows, allow(dead_code))]
@@ -80,6 +86,9 @@ impl Fs {
             if let Some(v) = e.size_mib {
                 s.set(e.size_id, v);
             }
+            if let Some(v) = e.avail_mib {
+                s.set(e.avail_id, v);
+            }
         }
     }
 
@@ -92,12 +101,22 @@ impl Fs {
                 let _ = writeln!(out, "fs.{}.dev={}", e.label, e.devs);
             }
         }
+        if let Some(e) = self.home.and_then(|i| self.entries.get(i)).filter(|e| e.seen) {
+            let _ = writeln!(out, "home_fs={}", e.label);
+        }
     }
 
     fn refresh(&mut self, reg: &mut Registry, mnts: Vec<Mnt>) {
+        self.refresh_in(reg, mnts, &crate::sys::home());
+    }
+
+    /// Refresh from `mnts`, with `home` the home directory.
+    fn refresh_in(&mut self, reg: &mut Registry, mnts: Vec<Mnt>, home: &str) {
         for e in self.entries.iter_mut() {
             e.seen = false;
         }
+        // the mount the home directory is under (the longest that holds it)
+        let home_key = mnts.iter().filter(|m| holds(&m.mount, home)).max_by_key(|m| m.mount.len()).map(|m| m.key.clone());
         // the filesystems this refresh will list (one per key) and their
         // labels, made unique among themselves before any is registered
         for pk in pick_all(&mnts) {
@@ -119,6 +138,7 @@ impl Fs {
                         key: pk.key.to_string(),
                         used_id: reg.add(&format!("fs.{label}.used"), 1),
                         size_id: reg.add(&format!("fs.{label}.size"), 1),
+                        avail_id: reg.add(&format!("fs.{label}.avail"), 1),
                         label,
                         ..Default::default()
                     };
@@ -137,8 +157,25 @@ impl Fs {
             e.seen = true;
             e.size_mib = Some((pk.size >> 20) as i64);
             e.used_mib = Some((pk.size.saturating_sub(pk.avail) >> 20) as i64);
+            e.avail_mib = Some((pk.size.min(pk.avail) >> 20) as i64);
         }
+        self.home = home_key.and_then(|k| self.entries.iter().position(|e| e.seen && e.key == k));
     }
+}
+
+/// Whether the directory `path` is on the filesystem mounted at `mount`:
+/// `mount` is `path` or one of its parents (whole components; a Windows
+/// drive's letter in either case).
+fn holds(mount: &str, path: &str) -> bool {
+    let sep = |c: char| c == '/' || (cfg!(windows) && c == '\\');
+    let m = mount.trim_end_matches(sep);
+    if m.is_empty() {
+        // "/"
+        return path.starts_with('/');
+    }
+    let Some(head) = path.get(..m.len()) else { return false };
+    let same = if cfg!(windows) { head.eq_ignore_ascii_case(m) } else { head == m };
+    same && path[m.len()..].chars().next().is_none_or(sep)
 }
 
 /// One filesystem to list: its key, shortest mount, space and label.
@@ -613,6 +650,44 @@ mod tests {
     }
 
     #[test]
+    fn home_and_avail() {
+        let mut f = Fs::default();
+        let mut reg = Registry::new();
+        let mnts = || {
+            vec![
+                mnt("/dev/nvme0n1p2", "/", false, 100, 40, 60),
+                mnt("/dev/nvme0n1p3", "/home", false, 200, 150, 50),
+                mnt("/dev/sdb1", "/homework", false, 10, 5, 5),
+                mnt("tank", "/tank", true, 20, 10, 5),
+                mnt("tank", "/srv/users", true, 20, 10, 5),
+            ]
+        };
+        f.refresh_in(&mut reg, mnts(), "/home/me");
+        let mut info = String::new();
+        f.info(&mut info);
+        assert!(info.ends_with("home_fs=home\n"), "{info}");
+        assert_eq!((f.entries[1].avail_mib, f.entries[1].used_mib, f.entries[1].size_mib), (Some(150 << 10), Some(50 << 10), Some(200 << 10)));
+        assert!(reg.find("fs.home.avail").is_some());
+        // a ZFS dataset of a pool mounted elsewhere: the pool's label
+        f.refresh_in(&mut reg, mnts(), "/srv/users/me");
+        let mut info = String::new();
+        f.info(&mut info);
+        assert!(info.ends_with("home_fs=tank\n"), "{info}");
+        f.refresh_in(&mut reg, mnts(), "/root");
+        let mut info = String::new();
+        f.info(&mut info);
+        assert!(info.ends_with("home_fs=root\n"), "{info}");
+        // a home on no measured filesystem: no key
+        f.refresh_in(&mut reg, vec![mnt("/dev/sdb1", "/data", false, 10, 5, 5)], "/home/me");
+        let mut info = String::new();
+        f.info(&mut info);
+        assert!(!info.contains("home_fs"), "{info}");
+        assert!(holds("/", "/x") && holds("/home", "/home") && holds("/home/", "/home/a") && !holds("/home", "/homework/a") && !holds("/a/b", "/a"));
+        #[cfg(windows)]
+        assert!(holds("C:\\", "c:\\Users\\me") && !holds("D:\\", "C:\\Users"));
+    }
+
+    #[test]
     fn mount_paths_longer_than_the_old_96_byte_cap_are_kept() {
         let long = format!("/Volumes/{}", "a".repeat(200));
         let mut f = Fs::default();
@@ -625,7 +700,8 @@ mod tests {
     fn grouping() {
         let mut f = Fs::default();
         let mut reg = Registry::new();
-        f.refresh(
+        // no home directory to place: no home_fs line
+        f.refresh_in(
             &mut reg,
             vec![
                 mnt("/dev/nvme0n1p2", "/home", false, 100, 40, 60),
@@ -634,6 +710,7 @@ mod tests {
                 mnt("tank", "/tank", true, 20, 10, 5),
                 mnt("/dev/sda1", "/mnt/tiny", false, 0, 0, 0),
             ],
+            "",
         );
         let mut info = String::new();
         f.info(&mut info);
