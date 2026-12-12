@@ -961,6 +961,12 @@ impl Tracker {
         self.ended.replace(Vec::new()).unwrap_or_default()
     }
 
+    /// No `jobs.done` rule any more: stop keeping ended jobs (a rule added
+    /// later starts from then, not from a stale queue).
+    pub fn stop_ended(&mut self) {
+        self.ended = None;
+    }
+
     /// Persist live accumulators so a daemon restart keeps job energy and peaks.
     fn persist(&mut self) {
         let mut b = String::new();
@@ -2350,6 +2356,11 @@ mod tests {
         assert_eq!(got.iter().map(|e| (e.lease.as_str(), e.gpu)).collect::<Vec<_>>(), [("L2", true), ("L3", true), ("L4", false)]);
         assert_eq!((got[0].label.as_str(), got[0].agent.as_str(), got[0].start, got[0].end), ("train", "a1", now - 60, now));
         assert!(t.take_ended().is_empty());
+        // the rule went: nothing kept until asked again
+        t.stop_ended();
+        let mut e = job("L5", false);
+        t.finish(&mut e, now);
+        assert!(t.take_ended().is_empty(), "not kept while no rule asks");
     }
 
     /// Answer bytes per 'j' request with a synthetic busy day of 200 finished

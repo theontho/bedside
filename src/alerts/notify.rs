@@ -215,6 +215,22 @@ impl Notifier {
         }
     }
 
+    /// End the children still running (and what they started) and reap
+    /// them: the notifier is going away while the daemon runs on (alerts
+    /// turned off by a reload), so none is left without its timeout or
+    /// as a zombie.
+    pub fn kill_all(&mut self) {
+        for (mut ch, _) in self.children.drain(..) {
+            #[cfg(unix)]
+            // SAFETY: kill only sends a signal to the child's process group.
+            unsafe {
+                libc::kill(-(ch.id() as libc::pid_t), libc::SIGKILL);
+            }
+            let _ = ch.kill();
+            let _ = ch.wait();
+        }
+    }
+
     #[cfg(all(test, unix))]
     pub fn running(&self) -> usize {
         self.children.len()

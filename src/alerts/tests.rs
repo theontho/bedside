@@ -426,3 +426,101 @@ fn jobs_done_events() {
     run(&mut e, &mut f, t0 + 4000, &[]);
     assert_eq!(e.history.len(), 3);
 }
+
+/// A reload clears a removed rule's alert into the history under the new
+/// settings: raising `history` from 0 keeps it.
+#[test]
+fn reload_clears_by_the_new_history_cap() {
+    let dir = crate::store::TmpDir::new("alerts-reload-cap");
+    let mut e = Engine::new(&cfg_with(&dir.0, &[("busy", "cpu > 90"), ("gone", "cpu > 80")], "history = 0")).unwrap();
+    let mut f = Feed::new(&[("cpu", 10)]);
+    run(&mut e, &mut f, 1_800_000_000, &[("cpu", 95.0)]);
+    assert_eq!(active(&e).len(), 2);
+    e.reload(&cfg_with(&dir.0, &[("busy", "cpu > 90")], "history = 200"));
+    assert_eq!(e.history.iter().map(|a| a.rule.as_str()).collect::<Vec<_>>(), ["gone"]);
+}
+
+/// Hosts added or moved in `[hosts]` keep the state of the hosts still
+/// listed; a host that went waits to be matched, as for a changed rule.
+#[cfg(feature = "net")]
+#[test]
+fn reload_follows_hosts_to_their_new_place() {
+    let dir = crate::store::TmpDir::new("alerts-reload-hosts");
+    let hosts = |names: &[&str]| {
+        let mut s = String::from("\n[hosts]\n");
+        for n in names {
+            s += &format!("{n} = \"127.0.0.1:1\"\n");
+        }
+        s
+    };
+    let rules = [("down", "host.*.up < 1 for 1h")];
+    let cfg = |names: &[&str]| {
+        let mut c = cfg_with(&dir.0, &rules, "");
+        config::apply(&mut c, &hosts(names)).unwrap();
+        c
+    };
+    let mut e = Engine::new(&cfg(&["a", "b", "gone"])).unwrap();
+    let t0 = 1_800_000_000;
+    for (k, tg) in e.rules[0].targets.iter_mut().enumerate() {
+        tg.inst.pending = Some(t0 + k as i64);
+    }
+    e.rules[0].targets[2].inst.active = Some(Active { since: t0, value: 0.0, peak: 0.0, msg: "gone is not answering".into(), notified: false });
+    e.reload(&cfg(&["new", "b", "a"]));
+    let names = e.host_names.clone();
+    let got: Vec<(String, String, Option<i64>)> = e.rules[0]
+        .targets
+        .iter()
+        .map(|tg| {
+            let Src::Host(hi) = tg.src else { panic!("not a host target") };
+            (tg.subject.clone(), names[hi].clone(), tg.inst.pending)
+        })
+        .collect();
+    let s = |x: &str| x.to_string();
+    assert_eq!(got, [(s("host.a.up"), s("a"), Some(t0)), (s("host.b.up"), s("b"), Some(t0 + 1)), (s("host.new.up"), s("new"), None)]);
+    assert_eq!(e.restored.iter().map(|(a, _)| a.subject.as_str()).collect::<Vec<_>>(), ["host.gone.up"]);
+}
+
+/// A session that waits again soon after its alert cleared is not
+/// notified again within `min_gap`.
+#[test]
+fn waiting_again_soon_is_not_notified_again() {
+    let dir = crate::store::TmpDir::new("alerts-waiting-gap");
+    let out = dir.0.join("hook.out");
+    let extra = format!("command = \"cat >> '{}'\"\nmin_gap = \"1h\"", out.display());
+    let mut e = Engine::new(&cfg_with(&dir.0, &[("waiting", "agents.waiting")], &extra)).unwrap();
+    let mut f = Feed::new(&[("cpu", 10)]);
+    let t0 = 1_800_000_000;
+    e.waiting_t = i64::MAX;
+    e.set_waiting(Some(vec![waiting("0123456789abcdef", t0)]));
+    run(&mut e, &mut f, t0, &[]);
+    assert_eq!((active(&e).len(), e.sent.len()), (1, 1));
+    e.set_waiting(Some(Vec::new()));
+    run(&mut e, &mut f, t0 + 60, &[]);
+    assert!(active(&e).is_empty());
+    assert_eq!(e.sent.len(), 2, "the clear of a notified firing is notified");
+    assert_eq!(e.rules[0].targets.len(), 1, "kept while its notification gap runs");
+    e.set_waiting(Some(vec![waiting("0123456789abcdef", t0 + 120)]));
+    run(&mut e, &mut f, t0 + 120, &[]);
+    assert_eq!((active(&e).len(), e.sent.len()), (1, 2), "fired again, not notified");
+    e.set_waiting(Some(Vec::new()));
+    run(&mut e, &mut f, t0 + 180, &[]);
+    run(&mut e, &mut f, t0 + 3700, &[]);
+    assert!(e.rules[0].targets.is_empty(), "forgotten after the gap");
+    e.notifier.shutdown();
+}
+
+/// Turning alerts off by a reload ends hooks still running.
+#[cfg(unix)]
+#[test]
+fn alerts_off_ends_running_hooks() {
+    let dir = crate::store::TmpDir::new("alerts-off-hooks");
+    let extra = "command = \"sleep 30\"";
+    let mut e = Engine::new(&cfg_with(&dir.0, &[("busy", "cpu > 90")], extra)).unwrap();
+    let mut f = Feed::new(&[("cpu", 10)]);
+    run(&mut e, &mut f, 1_800_000_000, &[("cpu", 95.0)]);
+    assert_eq!(e.notifier.running(), 1);
+    let t = std::time::Instant::now();
+    e.stop();
+    assert_eq!(e.notifier.running(), 0);
+    assert!(t.elapsed() < std::time::Duration::from_secs(10), "{:?}", t.elapsed());
+}

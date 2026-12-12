@@ -376,6 +376,12 @@ impl Engine {
     /// a restart. The history stays. What changed, for the log.
     pub fn reload(&mut self, cfg: &Config) -> String {
         let now = sys::now();
+        // the new settings first: the clears below go by the new history cap
+        if (&self.opts.command, self.opts.desktop) != (&cfg.alerts.command, cfg.alerts.desktop) {
+            self.notifier.reconfigure(&cfg.alerts.command, cfg.alerts.desktop);
+        }
+        self.opts = cfg.alerts.clone();
+        self.history.truncate(self.opts.history);
         let new = parse_rules(cfg);
         let mut old = std::mem::take(&mut self.rules);
         let (mut kept, mut changed, mut added) = (0, 0, 0);
@@ -420,23 +426,46 @@ impl Engine {
                 self.push_history(a);
             }
         }
-        // host targets go by index into [hosts]: made again for a new list
+        // host targets go by index into [hosts]: those of hosts still listed
+        // follow their host to its new index, with their state; those of
+        // hosts that went wait to be matched, as for a changed rule
+        let names_now: Vec<String> = cfg.hosts.iter().map(|h| h.name.clone()).collect();
+        let mut old_up = Vec::new();
         if hosts_changed {
+            let new_index = |hi: usize| self.host_names.get(hi).and_then(|n| names_now.iter().position(|m| m == n));
+            let moved: Vec<Option<usize>> = (0..self.host_names.len()).map(new_index).collect();
             for ri in 0..self.rules.len() {
                 let targets = std::mem::take(&mut self.rules[ri].targets);
-                let (host, other): (Vec<Target>, Vec<Target>) = targets.into_iter().partition(|t| matches!(t.src, Src::Host(_)));
-                self.rules[ri].targets = other;
-                let rs = RuleState { rule: self.rules[ri].rule.clone(), targets: host };
+                let (mut keep, mut gone) = (Vec::new(), Vec::new());
+                for mut tg in targets {
+                    match tg.src {
+                        Src::Host(hi) => match moved.get(hi).copied().flatten() {
+                            Some(nhi) => {
+                                tg.src = Src::Host(nhi);
+                                keep.push(tg);
+                            }
+                            None => gone.push(tg),
+                        },
+                        _ => keep.push(tg),
+                    }
+                }
+                self.rules[ri].targets = keep;
+                let rs = RuleState { rule: self.rules[ri].rule.clone(), targets: gone };
                 self.carry(rs);
             }
-            self.host_names = cfg.hosts.iter().map(|h| h.name.clone()).collect();
+            old_up = std::mem::take(&mut self.host_up).into_iter().zip(std::mem::take(&mut self.host_names)).collect();
+            self.host_names = names_now;
         }
-        if (&self.opts.command, self.opts.desktop) != (&cfg.alerts.command, cfg.alerts.desktop) {
-            self.notifier.reconfigure(&cfg.alerts.command, cfg.alerts.desktop);
-        }
-        self.opts = cfg.alerts.clone();
-        self.history.truncate(self.opts.history);
         self.setup_hosts(cfg);
+        // the last readings of hosts still listed, until checked again
+        for (up, name) in old_up {
+            if let Some(hi) = self.host_names.iter().position(|n| *n == name)
+                && let Some(slot) = self.host_up.get_mut(hi)
+                && slot.is_none()
+            {
+                *slot = up;
+            }
+        }
         self.add_fixed_targets();
         // series targets again at the next sample; spend and waiting now
         self.generation = None;
@@ -554,12 +583,12 @@ impl Engine {
     /// `jobs.done` rules: an alert for each job that ended, notified and
     /// put straight into the history.
     fn job_events(&mut self, jobs: Option<&mut crate::features::JobsTracker>) {
+        let Some(j) = jobs else { return };
         if !self.rules.iter().any(|r| r.rule.uses_jobs()) {
+            j.stop_ended();
             return;
         }
-        if let Some(j) = jobs {
-            self.jobs_ended(&j.take_ended());
-        }
+        self.jobs_ended(&j.take_ended());
     }
 
     fn jobs_ended(&mut self, ended: &[JobEnd]) {
@@ -662,10 +691,18 @@ impl Engine {
                 }
             }
         }
-        // sessions that no longer wait and have no alert: forgotten
+        // sessions that no longer wait and have no alert: forgotten, once
+        // their notification gap is over (one that waits again soon after
+        // is not notified again before it)
         if let Some(w) = &self.waiting {
+            let gap = self.opts.min_gap;
             for r in &mut self.rules {
-                r.targets.retain(|tg| !matches!(tg.src, Src::Waiting) || tg.inst.active.is_some() || w.iter().any(|(s, _)| *s == tg.subject));
+                r.targets.retain(|tg| {
+                    !matches!(tg.src, Src::Waiting)
+                        || tg.inst.active.is_some()
+                        || tg.inst.last_notified.is_some_and(|l| t - l < gap)
+                        || w.iter().any(|(s, _)| *s == tg.subject)
+                });
             }
         }
         if !self.restored.is_empty() && sys::now() >= self.restored_until {
@@ -843,6 +880,13 @@ impl Engine {
         // peaks moved since the last write
         self.save();
         self.notifier.shutdown();
+    }
+
+    /// Shut down while the daemon runs on (a reload turned alerts off):
+    /// hooks still running after the wait are ended, not left behind.
+    pub fn stop(&mut self) {
+        self.shutdown();
+        self.notifier.kill_all();
     }
 }
 

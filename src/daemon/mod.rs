@@ -319,6 +319,11 @@ impl<'a> Daemon<'a> {
         c.data_dir.clone_from(&self.cfg.data_dir);
         c.interval = self.cfg.interval;
         let alerts = crate::features::alerts_reload(&mut self.alerts, &c);
+        if self.alerts.is_none()
+            && let Some(j) = &mut self.jobs
+        {
+            j.stop_ended();
+        }
         self.store_info.clear();
         self.build_info();
         let d = |s: i64| s.div_euclid(86400);

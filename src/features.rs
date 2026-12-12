@@ -177,7 +177,7 @@ pub fn alerts_reload(engine: &mut Option<AlertsEngine>, cfg: &Config) -> String 
                 let mut off = cfg.clone();
                 off.alerts.rules.clear();
                 e.reload(&off);
-                e.shutdown();
+                e.stop();
                 *engine = None;
                 "alerts off".to_string()
             }
@@ -346,6 +346,9 @@ mod off {
             match *self {}
         }
         pub fn take_ended(&mut self) -> Vec<crate::links::JobEnd> {
+            match *self {}
+        }
+        pub fn stop_ended(&mut self) {
             match *self {}
         }
         pub fn write_json_with_agents(&self, _out: &mut String, _since: i64, _agents: &[crate::links::AgentLink]) {
