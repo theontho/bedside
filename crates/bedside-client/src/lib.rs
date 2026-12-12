@@ -820,12 +820,16 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         let e = c.info().err().unwrap();
         assert!(matches!(&e, ConnError::Exited(st) if st.code() == Some(127)), "{e:?}");
-        // a child still running is Closed: it closed its output but lives on
+        // a child still running is not Exited: it closed its output but
+        // lives on (Closed; on Linux the socket closed with our request
+        // unread in it may reset instead)
         let mut cmd = std::process::Command::new("sh");
         cmd.args(["-c", "exec >&- <&-; sleep 5"]);
         let mut c = Client::over_command(cmd).unwrap();
         let t0 = std::time::Instant::now();
-        assert!(matches!(c.info(), Err(ConnError::Closed)));
+        let e = c.info().err().unwrap();
+        let reset = |e: &std::io::Error| matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe);
+        assert!(matches!(&e, ConnError::Closed) || matches!(&e, ConnError::Io(io) if reset(io)), "{e:?}");
         assert!(t0.elapsed() < Duration::from_secs(2));
     }
 
