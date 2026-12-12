@@ -4,11 +4,13 @@
 //! memory parts with their own graphs, disks with I/O sparklines and used
 //! bars, and a mirrored network graph. The look follows btop's; the code is written for bedside' data.
 //!
-//! Layout depends on the terminal size only (never on content), so boxes do
-//! not move between frames: wide (CPU on top, mem | disks | net below),
-//! medium (CPU on top, mem over disks beside net), narrow (stacked, also the
-//! thin sidebar), strip (short and wide: boxes side by side) and ticker
-//! (under 6 rows: unboxed lines).
+//! Layout depends on the terminal size and the boxes the user has on only
+//! (never on content), so boxes do not move between frames: wide (CPU on
+//! top, mem | disks | net below), medium (CPU on top, mem over disks beside
+//! net), narrow (stacked, also the thin sidebar), strip (short and wide:
+//! rows of boxes side by side) and ticker (5 rows or fewer, or under 16
+//! columns: unboxed lines). The size never hides a box: when the boxes need
+//! more rows than the window has, the page scrolls.
 use super::graph::{self, ColorBy, Grad};
 use super::input::{Act, Hits};
 use super::term::{Ink, Screen, Style};
@@ -34,7 +36,7 @@ pub(crate) use mem::*;
 pub(crate) use touch::*;
 pub(crate) use widgets::*;
 
-/// Under 6 rows: no boxes, one line each for CPU, GPUs, RAM and net/power,
+/// 5 rows or fewer, or under 16 columns: no boxes, one line each for CPU, GPUs, RAM and net/power,
 /// as many as fit.
 fn draw_ticker(st: &State, cx: &Ctx, s: &mut Screen) {
     let g = cx.reg(Rect { x: 0, y: 0, w: s.w, h: s.h });
@@ -83,9 +85,10 @@ fn draw_ticker(st: &State, cx: &Ctx, s: &mut Screen) {
 }
 
 pub(crate) fn draw(st: &mut State, cx: &Ctx, s: &mut Screen) {
-    // a page taller than the window only where draw_paged says so
+    // a page taller than the window only where paged() says so
     st.vmax = 0;
     st.vpage = 0;
+    st.vbelow = 0;
     if let Some(lm) = st.loading_msg() {
         return draw_loading(st, cx, s, &lm);
     }
@@ -99,15 +102,10 @@ pub(crate) fn draw(st: &mut State, cx: &Ctx, s: &mut Screen) {
     st.pv.want_sensors = false;
     let cx = &Ctx { bare: s.w < BARE_BELOW && p.kind == Kind::Narrow, ..*cx };
     if p.kind == Kind::Ticker {
+        st.vscroll = 0;
         return draw_ticker(st, cx, s);
     }
-    if p.kind == Kind::Narrow
-        && let Some(tp) = tall_plan(s.w, p.footer_y, o)
-    {
-        return draw_paged(st, cx, s, tp, p.footer_y);
-    }
-    st.vscroll = 0;
-    draw_boxes(st, cx, s, p);
+    paged(st, cx, s, p, |st, cx, v| draw_boxes(st, cx, v, p));
     st.footer(cx, s, p.footer_y, s.w);
 }
 
@@ -144,27 +142,44 @@ fn draw_boxes(st: &mut State, cx: &Ctx, s: &mut Screen, p: Plan) {
     }
 }
 
-/// Draw the tall page off screen, then show its rows from st.vscroll.
-fn draw_paged(st: &mut State, cx: &Ctx, s: &mut Screen, tp: Plan, avail: usize) {
+/// Draw the boxes with `body`: straight onto the screen when the page fits
+/// the window, else onto a page `p.page_h` rows tall off screen, showing
+/// its rows from st.vscroll, with a scroll bar on the right border.
+fn paged(st: &mut State, cx: &Ctx, s: &mut Screen, p: Plan, body: impl FnOnce(&mut State, &Ctx, &mut Screen)) {
+    let avail = p.footer_y.min(s.h);
+    if p.page_h <= avail {
+        st.vscroll = 0;
+        return body(st, cx, s);
+    }
     let w = s.w;
-    let total = tp.footer_y;
+    let total = p.page_h;
     let mut v = std::mem::take(&mut st.vscr);
     v.resize_grid(w, total);
     st.vmax = total - avail;
     st.vpage = avail;
     st.vscroll = st.vscroll.min(st.vmax);
+    // boxes wholly below the window, for the footer's "▼ N rows, M panels"
+    st.vbelow = p.boxes().iter().filter(|(_, r)| r.h > 0 && r.y >= st.vscroll + avail).count();
     v.clear();
     v.clipped = 0;
     st.hits.dy = st.vscroll;
     st.hits.clip_h = avail;
-    draw_boxes(st, cx, &mut v, tp);
+    body(st, cx, &mut v);
     st.hits.dy = 0;
     st.hits.clip_h = usize::MAX;
     s.clipped += v.clipped;
     let from = st.vscroll * w;
     s.back[..avail * w].copy_from_slice(&v.back[from..from + avail * w]);
     st.vscr = v;
-    st.footer(cx, s, avail, w);
+    // the thumb on the right border: where the window is on the page (bare
+    // boxes have no right border, and the touch dock shows the counts)
+    if !cx.bare && avail >= 3 {
+        let thumb = (avail * avail).div_ceil(total).clamp(1, avail);
+        let top = (st.vscroll * (avail - thumb)).div_ceil(st.vmax.max(1));
+        for y in top..top + thumb {
+            s.put(w - 1, y, '┃', cx.hi_st());
+        }
+    }
 }
 
 /// Box frames with the message in each body until the host's data arrives.
@@ -180,28 +195,30 @@ fn draw_loading(st: &mut State, cx: &Ctx, s: &mut Screen, msg: &str) {
         }
         return;
     }
-    let th = cx.th;
-    let boxes = [
-        (p.cpu, th.cpu_box, BOX_CPU, "cpu"),
-        (p.mem, th.mem_box, BOX_MEM, "mem"),
-        (p.disks, th.mem_box, BOX_DISKS, "disks"),
-        (p.net, th.net_box, BOX_NET, "net"),
-        (p.gpu, th.cpu_box, BOX_GPU, "gpu"),
-        (p.power, cx.pwr_box_ink(), BOX_POWER, "power"),
-        (p.procs, th.proc_box, BOX_PROCS, "proc"),
-        (p.sensors, th.cpu_box, BOX_SENSORS, "sensors"),
-    ];
-    for (r, col, num, title) in boxes {
-        if r.h == 0 {
-            continue;
+    paged(st, cx, s, p, |st, cx, v| {
+        let th = cx.th;
+        let boxes = [
+            (p.cpu, th.cpu_box, BOX_CPU, "cpu"),
+            (p.mem, th.mem_box, BOX_MEM, "mem"),
+            (p.disks, th.mem_box, BOX_DISKS, "disks"),
+            (p.net, th.net_box, BOX_NET, "net"),
+            (p.gpu, th.cpu_box, BOX_GPU, "gpu"),
+            (p.power, cx.pwr_box_ink(), BOX_POWER, "power"),
+            (p.procs, th.proc_box, BOX_PROCS, "proc"),
+            (p.sensors, th.cpu_box, BOX_SENSORS, "sensors"),
+        ];
+        for (r, col, num, title) in boxes {
+            if r.h == 0 {
+                continue;
+            }
+            let in_ = box_(cx, v, r, col, num, title);
+            if in_.r.w == 0 || in_.r.h == 0 {
+                continue;
+            }
+            in_.text_mid(v, msg, PLAIN);
         }
-        let in_ = box_(cx, s, r, col, num, title);
-        if in_.r.w == 0 || in_.r.h == 0 {
-            continue;
-        }
-        in_.text_mid(s, msg, PLAIN);
-    }
-    tag(cx, s, p.cpu, 9, 0, th.cpu_box, &[(&st.host_name(), cx.title_st())], false);
+        tag(cx, v, p.cpu, 9, 0, th.cpu_box, &[(&st.host_name(), cx.title_st())], false);
+    });
     st.footer(cx, s, p.footer_y, s.w);
 }
 

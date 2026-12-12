@@ -480,6 +480,46 @@ pub struct Opts {
     pub agent_days: u16,        // agent_days: the agents view's custom period in days (0: none; D sets it)
     pub job_days: u16,          // job_days: the jobs view's custom period in days (0: none; D sets it)
     pub follow_btop: Follow,    // follow_btop: btop's btop.conf and theme decide, live
+    /// panels: the host view's boxes `1`–`8` the user turned on (Some(true))
+    /// or off; None: the default (on, but the GPU box). Never the size.
+    pub panels: [Option<bool>; PANEL_COUNT],
+}
+
+/// The host view's boxes in key order (`1`–`8`), as `panels` names them.
+pub const PANEL_NAMES: [&str; PANEL_COUNT] = ["cpu", "mem", "disks", "net", "power", "proc", "sensors", "gpu"];
+pub const PANEL_COUNT: usize = 8;
+
+/// Whether panel `i` is on when the user has not chosen: all but the GPU
+/// box, whose rows live in the CPU box until `8` turns it on.
+pub const fn panel_default(i: usize) -> bool {
+    i != PANEL_COUNT - 1
+}
+
+/// `panels = "cpu mem net proc"`: the boxes listed are on, the others off
+/// (names separated by spaces or commas; unknown names are skipped).
+pub fn panels_of(v: &str) -> [Option<bool>; PANEL_COUNT] {
+    let mut out = [Some(false); PANEL_COUNT];
+    for n in v.split([' ', ',', '\t']).map(str::trim).filter(|n| !n.is_empty()) {
+        let n = match n {
+            "procs" | "processes" => "proc",
+            "disk" => "disks",
+            "sensor" => "sensors",
+            n => n,
+        };
+        if let Some(i) = PANEL_NAMES.iter().position(|&p| p == n) {
+            out[i] = Some(true);
+        }
+    }
+    out
+}
+
+/// The `panels` value for `show`, None when it is the default.
+pub fn panels_str(show: &[Option<bool>; PANEL_COUNT]) -> Option<String> {
+    let on: Vec<bool> = (0..PANEL_COUNT).map(|i| show[i].unwrap_or(panel_default(i))).collect();
+    if (0..PANEL_COUNT).all(|i| on[i] == panel_default(i)) {
+        return None;
+    }
+    Some((0..PANEL_COUNT).filter(|&i| on[i]).map(|i| PANEL_NAMES[i]).collect::<Vec<_>>().join(" "))
 }
 
 /// The longest custom period, in days (ten years: the 15m tier's keep).
@@ -609,6 +649,7 @@ impl Opts {
         agent_days: 0,
         job_days: 0,
         follow_btop: Follow::Auto,
+        panels: [None; PANEL_COUNT],
     };
 }
 
@@ -969,6 +1010,7 @@ pub fn apply_opt(o: &mut Opts, key: &str, val: &str) -> bool {
         "proc_per_core" => o.proc_per_core = yes,
         "agent_days" => o.agent_days = val.trim().parse::<u16>().map_or(0, |d| d.min(MAX_DAYS)),
         "job_days" => o.job_days = val.trim().parse::<u16>().map_or(0, |d| d.min(MAX_DAYS)),
+        "panels" => o.panels = panels_of(val.trim().trim_matches('"')),
         "agent_rate" => {
             if let Some(sk) = rate_skip_of(val) {
                 o.rate_skip = sk;
@@ -1166,6 +1208,9 @@ pub fn format_toml_auto(o: &Opts, to: &TextOpts, t: &Theme, auto: Option<&Auto>)
     }
     if o.job_days > 0 {
         let _ = writeln!(s, "job_days = {}", o.job_days);
+    }
+    if let Some(p) = panels_str(&o.panels) {
+        let _ = writeln!(s, "panels = \"{p}\"");
     }
     let _ = writeln!(s, "cpu_single_graph = {}", o.single_graph);
     let _ = writeln!(s, "cpu_invert_lower = {}", o.invert_lower);

@@ -488,12 +488,16 @@ TUI keys:
 | `o` / `C` | process scope: only your own processes / CPU% of one core or of all cores (`proc_per_core`, saved) |
 | `↑` `↓` `PgUp` `PgDn` | scroll the jobs or agents list, else the process list while it is on screen, else a page taller than the window |
 | `Home` `End`, `shift-↑` `shift-↓`, `shift-PgUp` `shift-PgDn` | scroll the page |
-| `1`–`8` | show or hide individual panels in the btop view (`¹cpu`, `²mem`, `³disks`, `⁴net`, `⁵power`, `⁶proc`, `⁷sensors`, `⁸gpu`) |
+| `1`–`8` | show or hide individual panels in the btop view (`¹cpu`, `²mem`, `³disks`, `⁴net`, `⁵power`, `⁶proc`, `⁷sensors`, `⁸gpu`); saved as `panels` in `[btop]` |
 
-A narrow window too short for every box (a phone in portrait, a short
-split) gets a page taller than the window instead of dropping or squeezing
-boxes; the footer shows `▲ N rows` / `▼ N rows`. At either end of the
-process list, `↑`/`↓` go on to scroll the page.
+Which panels show is up to you (`1`–`8`, `0` in `?` for the defaults, or
+`panels` in `[btop]`), never the window size. When the panels you have on
+need more rows than the window has, each keeps a readable height and the
+host page scrolls: `PgUp`/`PgDn`, `Home`/`End`, `shift-↑`/`shift-↓`, the
+wheel or a swipe anywhere but the process list, and `↑`/`↓` while the
+process list is not on screen (or at either end of it). The footer shows
+`▲ N rows` / `▼ N rows, M panels` and a thumb on the right border shows
+where you are.
 
 ### Mouse and touch
 
@@ -571,20 +575,31 @@ the only view: the classic view was removed, and `--style classic` or
   grouped and flowing down columns; when not all fit, each group shows its
   hottest readings and a "+N" count.
 
-Wide terminals (150+ columns) put the processes on the right at full height
-and the sensors beside power; medium ones (100–149) start with them hidden
-until toggled on with `6` / `7`; stacks and strips add them after the other
-boxes. Every box is numbered (`¹`–`⁸`) and can be shown or hidden
-independently with keys `1`–`8`. Processes and sensors appear only for
-daemons that advertise them (`procs=` and `sensors=1` in the info reply),
-and are requested only while on screen.
+Terminals 100 columns or wider put the processes on the right at full
+height and the sensors beside power; stacks and strips add them after the
+other boxes. Every box is numbered (`¹`–`⁸`) and can be shown or hidden
+independently with keys `1`–`8`; the choice is saved as
+`panels = "cpu mem disks net power proc sensors"` under `[btop]` (the boxes
+listed are on; without the key every box is on but `gpu`). Processes and
+sensors appear only for daemons that advertise them (`procs=` and
+`sensors=1` in the info reply), and are requested only while on screen.
 
-The layout depends only on the terminal size, so values never move a box:
+The layout depends only on the terminal size and the panels you have on,
+so values never move a box. The size decides where boxes go, never whether
+they show:
 
-- under 24 rows the boxes sit side by side (a bottom pane);
-- under 6 rows it becomes unboxed lines;
-- narrow panes stack the boxes, down to 16 columns;
-- under 40 columns each box keeps only its top rule.
+- 100 columns and 24 rows or more: a grid (CPU on top, the rest below);
+  shorter than the boxes' minimum heights, the grid is laid out taller and
+  scrolls;
+- under 24 rows and 64 columns or wider: boxes side by side (a bottom
+  pane), wrapping to more rows when they do not fit beside each other;
+  those rows share the height when each gets 9 rows, else the page scrolls;
+- narrower: the boxes stack in one column, on a page that scrolls when
+  they need more rows than the window has; under 64 columns each box keeps
+  only its top rule, and from 16 rows a 3-row touch dock replaces the
+  footer;
+- 5 rows or fewer, or under 16 columns: no boxes, unboxed lines for CPU,
+  RAM, GPUs and network/power (under 8 columns or 2 rows: "too small").
 
 Colours and btop-view options live in bedside' own `~/.config/bedside/config.toml`
 (`[btop]` and `[theme]` sections); the TUI never opens btop's files on startup.
@@ -726,6 +741,8 @@ psu_efficiency = 0.9
 style = "btop"                # TUI look: "btop" ("classic" was removed: warns, shows btop)
 mouse = true                  # TUI clicks, wheel and swipes (false: the terminal keeps its selection)
 mem_graphs = "merged"         # btop memory box: "merged" or "split"
+# [btop] panels = "cpu mem disks net power proc sensors" lists the host view's
+# boxes that are on (keys 1-8 change and save it; unset: all but gpu).
 # [btop] and [theme] sections hold btop-view options and palette colours
 # directly (run `bedside import-btop` to populate them from btop.conf).
 # [theme] preset = "light" picks a built-in palette (auto default dark light dusk mono);

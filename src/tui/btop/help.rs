@@ -300,7 +300,7 @@ pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut
     if show_panels_row && py + 1 < in_.r.h {
         let pnames = ["cpu", "mem", "dsk", "net", "pwr", "prc", "sns", "gpu"];
         let bo = st.box_opts(st.has_power());
-        let vis = bo.visible(kind_of(s.w, s.h));
+        let vis = bo.visible();
         let av = bo.avail();
         let mut x = 0;
         for (i, nm) in pnames.iter().enumerate() {

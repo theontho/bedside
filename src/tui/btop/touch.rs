@@ -539,7 +539,7 @@ pub(crate) fn draw_touch_menu(st: &mut State, cx: &Ctx, s: &mut Screen) {
     // 4. Panels 1-8 (GPU on GPU hosts, else All)
     let bo = st.box_opts(st.has_power());
     sec(&mut v, &mut y, if bo.has_gpu { "PANELS (keys 1-8)" } else { "PANELS (keys 1-7)" });
-    let vis = bo.visible(kind_of(w, h));
+    let vis = bo.visible();
     let q = w / 4;
     let q4 = w - 3 * q;
     let row1 = [(0, "1", "CPU"), (1, "2", "MEM"), (2, "3", "DISK"), (3, "4", "NET")];

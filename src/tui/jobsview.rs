@@ -473,10 +473,15 @@ impl View {
             0
         };
         // running jobs take two lines, ended ones one: room for about this
-        // many jobs below the two rules and above the footer
+        // many jobs below the title, the two rules (and the "none running"
+        // line) and above the footer
         let items = self.feed.live.len() + second;
+        // "none running" under its rule ("running 0" says it already): only
+        // when the ended rule and a finished job still fit below it (6
+        // rows), or to say why (no agent-coord)
+        let none_line = self.feed.live.is_empty() && (self.feed.no_agent_coord || s.h >= 6);
         let room = {
-            let lines = s.h.saturating_sub(4);
+            let lines = s.h.saturating_sub(4 + usize::from(none_line));
             let live_lines = 2 * self.feed.live.len();
             if live_lines >= lines { lines / 2 } else { self.feed.live.len() + (lines - live_lines) }
         };
@@ -486,7 +491,7 @@ impl View {
         // live jobs: two lines each
         super::section_rule(s, y, &sf!(32, " running {} ", self.feed.live.len()));
         y += 1;
-        if self.feed.live.is_empty() {
+        if none_line {
             s.text(0, y, if self.feed.no_agent_coord { crate::features::jobs_no_agent_coord_msg() } else { "no agent-coord jobs running" }, Style::DIM, w);
             y += 1;
         }
@@ -556,12 +561,14 @@ impl View {
         if long {
             self.draw_groups(cx, s, &mut y, skip_done, &mut shown, name_w, groups_ok, price, cur);
         }
-        // finished jobs: one line each
-        if !long && y + 2 < s.h {
+        // finished jobs: one line each, below their rule (scrolling shows
+        // them when the running jobs leave no room for both)
+        let ended_rule = !long && y + 2 < s.h;
+        if ended_rule {
             super::section_rule(s, y, &sf!(32, " ended in 24h: {} ", self.feed.done.len()));
             y += 1;
         }
-        for r in self.feed.done.iter().skip(skip_done).take(if long { 0 } else { usize::MAX }) {
+        for r in self.feed.done.iter().skip(skip_done).take(if ended_rule { usize::MAX } else { 0 }) {
             if y + 1 >= s.h {
                 break;
             }
@@ -720,6 +727,26 @@ mod tests {
         assert!(row(5).contains("CPU  3.50/4.0"), "{}", row(5));
         assert!(row(6).contains(" ended in 24h: 2 "));
         assert!(row(11).starts_with("j back"));
+        // the smallest jobs view (20x5) with nothing running still shows a
+        // finished job, and End reaches the last one
+        let mut v = View::default();
+        v.on_jobs(
+            format!(
+                r#"{{"live":[],"done":[{{"lease":"D1","label":"old","end":{},"wall":40}},{{"lease":"D2","label":"new","end":{},"wall":90}}]}}"#,
+                now - 200,
+                now - 100
+            )
+            .as_bytes(),
+        );
+        s.resize(20, 5);
+        s.clear();
+        v.draw(&Ctx::DEFAULT, &mut s, "box", true, Some(true), None, "$", false);
+        let row = |s: &Screen, y: usize| s.back[y * 20..(y + 1) * 20].iter().map(|c| c.ch).collect::<String>();
+        assert!(row(&s, 2).contains("ended") && row(&s, 3).starts_with("new"), "{}|{}", row(&s, 2), row(&s, 3));
+        assert!(v.scroll.nav(super::super::Nav::End));
+        s.clear();
+        v.draw(&Ctx::DEFAULT, &mut s, "box", true, Some(true), None, "$", false);
+        assert!(row(&s, 3).starts_with("old"), "{}", row(&s, 3));
     }
 
     /// GPU busy shows without VRAM (Apple GPU), and a finished job's GPU

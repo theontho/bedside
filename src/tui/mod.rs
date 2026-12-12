@@ -220,17 +220,18 @@ pub(crate) struct State<'c> {
     await_live: bool,
     /// process and sensors boxes (btop view): answers and key state
     pv: panels::PanelState,
-    /// `o`: the process/sensors boxes off where they are on by default
-    /// (wide, narrow, strip) and on where they are off (medium)
+    /// `1`–`8`: the boxes the user turned on or off (None: the default),
+    /// kept as `panels` in `[btop]`; the size never changes them
     panel_show: [Option<bool>; btop::BOX_COUNT],
     /// clickable areas of the last frame
     hits: Hits,
-    /// host view page taller than the window (narrow btop layouts that
-    /// would drop or squeeze boxes): first row shown, the largest first row
-    /// (0: the page fits), rows shown
+    /// host view page taller than the window (the boxes the user has on
+    /// need more rows than it has): first row shown, the largest first row
+    /// (0: the page fits), rows shown, boxes wholly below the window
     vscroll: usize,
     vmax: usize,
     vpage: usize,
+    vbelow: usize,
     /// the tall page is drawn here, then its visible rows are copied
     vscr: Screen,
     /// the process box has rows on screen this frame
@@ -348,6 +349,7 @@ impl<'c> State<'c> {
             vscroll: 0,
             vmax: 0,
             vpage: 0,
+            vbelow: 0,
             vscr: Screen::default(),
             procs_on_screen: false,
             press: None,
@@ -426,7 +428,7 @@ impl<'c> State<'c> {
         if !o.avail()[idx] {
             return false;
         }
-        let vis = o.visible(kind);
+        let vis = o.visible();
         if vis[idx] {
             if vis.iter().filter(|&&v| v).count() <= 1 {
                 return false;
@@ -438,6 +440,7 @@ impl<'c> State<'c> {
         if idx == btop::BOX_PROCS {
             self.pv.scroll = 0;
         }
+        self.save_panels();
         true
     }
 

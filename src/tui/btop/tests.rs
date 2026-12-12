@@ -9,20 +9,20 @@ fn plan_boxes_tile_the_screen_at_every_size() {
     for (w, h) in [(200, 55), (160, 50), (120, 40), (80, 30), (40, 60), (60, 40), (40, 24)] {
         for (hg, hp) in [(true, true), (false, true), (false, false)] {
             let p = plan(w, h, hg, hp);
-            let mut cover = vec![0u8; 200 * 60];
+            let mut cover = vec![0u8; 200 * 200];
             for r in [p.cpu, p.mem, p.disks, p.net, p.gpu, p.power] {
                 if r.h == 0 {
                     continue;
                 }
                 assert!(r.w >= 4 && r.h >= 3);
-                assert!(r.x + r.w <= w && r.y + r.h <= p.footer_y);
+                assert!(r.x + r.w <= w && r.y + r.h <= p.page_h);
                 for y in r.y..r.y + r.h {
                     for x in r.x..r.x + r.w {
                         cover[y * 200 + x] += 1;
                     }
                 }
             }
-            for y in 0..p.footer_y {
+            for y in 0..p.page_h {
                 for x in 0..w {
                     assert_eq!(cover[y * 200 + x], 1, "{w}x{h} at {x},{y}");
                 }
@@ -65,33 +65,30 @@ fn plan_boxes_tile_the_screen_at_every_size() {
         ];
         for o in opts {
             let p = plan_with(w, h, o);
-            let mut cover = vec![0u8; 200 * 60];
+            let mut cover = vec![0u8; 200 * 200];
             for r in [p.cpu, p.mem, p.disks, p.net, p.gpu, p.power, p.procs, p.sensors] {
                 if r.h == 0 || r.w == 0 {
                     continue;
                 }
                 assert!(r.w >= 4 && r.h >= 3, "{w}x{h} {o:?}");
-                assert!(r.x + r.w <= w && r.y + r.h <= p.footer_y);
+                assert!(r.x + r.w <= w && r.y + r.h <= p.page_h);
                 for y in r.y..r.y + r.h {
                     for x in r.x..r.x + r.w {
                         cover[y * 200 + x] += 1;
                     }
                 }
             }
-            for y in 0..p.footer_y {
+            for y in 0..p.page_h {
                 for x in 0..w {
                     assert_eq!(cover[y * 200 + x], 1, "{w}x{h} {o:?} at {x},{y}");
                 }
             }
         }
-        // default visibility: wide shows procs/sensors, medium hides them until toggled
+        // default visibility does not depend on the size: procs and sensors
+        // are on in every layout
         let def_o = Opts { has_power: true, procs: true, sensors: true, ..Opts::default() };
         let dp = plan_with(w, h, def_o);
-        match dp.kind {
-            Kind::Wide => assert!(dp.procs.h > 0 && dp.sensors.h > 0),
-            Kind::Medium => assert!(dp.procs.h == 0 && dp.sensors.h == 0),
-            _ => {}
-        }
+        assert!(dp.procs.h > 0 && dp.sensors.h > 0, "{w}x{h}");
     }
     // narrow 60x40 has room for the process box after the others
     assert!(plan_with(60, 40, Opts { has_power: true, procs: true, sensors: true, ..Opts::default() }).procs.h >= 6);
@@ -1027,4 +1024,253 @@ fn mobile_bare_layout_and_keyboard_free_tap_targets() {
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
     assert!(screen_has(&s, "PANELS") && st.hits.has(Act::HelpPanel(BOX_PROCS)));
+}
+
+/// Sizes the layout tests walk: tiny, phone, short splits, the usual
+/// terminals and big ones.
+const POLICY_SIZES: [(usize, usize); 21] = [
+    (40, 10),
+    (60, 15),
+    (80, 24),
+    (100, 30),
+    (120, 40),
+    (200, 60),
+    (30, 5),
+    (80, 4),
+    (60, 20),
+    (80, 20),
+    (100, 12),
+    (64, 8),
+    (150, 24),
+    (100, 24),
+    (200, 6),
+    (16, 6),
+    (15, 30),
+    (45, 49),
+    (300, 80),
+    (8, 2),
+    (8, 5),
+];
+
+#[test]
+fn every_enabled_panel_is_laid_out_and_only_tiny_sizes_get_the_ticker() {
+    let all_on = Opts { has_gpu: true, has_power: true, procs: true, sensors: true, show: [None, None, None, None, None, None, None, Some(true)] };
+    let few = Opts {
+        has_power: true,
+        procs: true,
+        sensors: true,
+        show: [Some(true), Some(false), Some(true), Some(false), None, Some(true), None, None],
+        ..Opts::default()
+    };
+    for (w, h) in POLICY_SIZES {
+        let tiny = h <= TICKER_MAX_ROWS || w < BOX_MIN_W;
+        assert_eq!(kind_of(w, h) == Kind::Ticker, tiny, "{w}x{h}");
+        for o in [all_on, few, Opts::default()] {
+            let p = plan_with(w, h, o);
+            assert_eq!(p.kind == Kind::Ticker, tiny, "{w}x{h}");
+            if tiny {
+                continue;
+            }
+            let vis = o.visible();
+            for (i, r) in p.boxes() {
+                // on: laid out, at least a border and a row; off: absent
+                assert_eq!(r.h > 0 && r.w > 0, vis[i], "{w}x{h} box {} {o:?}", i + 1);
+                if vis[i] {
+                    assert!(r.h >= 3 && r.w >= 4 && r.y + r.h <= p.page_h, "{w}x{h} box {} {r:?}", i + 1);
+                }
+            }
+            // the process list keeps a header and 3 rows or more
+            if vis[BOX_PROCS] {
+                assert!(p.procs.h >= 6, "{w}x{h} procs {:?}", p.procs);
+            }
+            assert!(p.page_h >= p.footer_y && p.footer_y <= h, "{w}x{h}");
+            // a page that scrolls always has a footer row for its counts
+            if p.page_h > p.footer_y {
+                assert!(p.footer_y < h, "{w}x{h}");
+            }
+        }
+    }
+    // short and wide: the boxes that do not fit beside each other wrap to
+    // more rows (they used to be dropped)
+    let p = plan_with(80, 20, all_on);
+    assert_eq!(p.kind, Kind::Strip);
+    assert!(p.page_h > p.footer_y && p.procs.h > 0 && p.sensors.h > 0 && p.gpu.h > 0);
+    // 100x23: two rows share the height without scrolling
+    let p = plan_with(100, 23, Opts { has_power: true, procs: true, sensors: true, ..Opts::default() });
+    assert_eq!((p.kind, p.page_h), (Kind::Strip, p.footer_y));
+    // narrow and short (40x10): a stacked page, not one lone box
+    let p = plan_with(40, 10, all_on);
+    assert_eq!(p.kind, Kind::Narrow);
+    assert!(p.page_h > p.footer_y);
+    // medium terminals show the process and sensors boxes by default
+    let p = plan_with(120, 40, Opts { has_power: true, procs: true, sensors: true, ..Opts::default() });
+    assert!(p.procs.h > 0 && p.sensors.h > 0);
+}
+
+/// Every box title met while scrolling the host page from top to bottom.
+fn titles_seen(st: &mut State, s: &mut Screen) -> Vec<&'static str> {
+    const TITLES: [&str; 8] = ["¹cpu", "²mem", "³disks", "⁴net", "⁵power", "⁶proc", "⁷sensors", "⁸gpu"];
+    let mut seen = Vec::new();
+    st.vscroll = 0;
+    loop {
+        s.clear();
+        s.clipped = 0;
+        st.draw(s);
+        assert_eq!(s.clipped, 0, "{}x{} scroll {}", s.w, s.h, st.vscroll);
+        for t in TITLES {
+            if screen_has(s, t) && !seen.contains(&t) {
+                seen.push(t);
+            }
+        }
+        if st.vscroll >= st.vmax {
+            break;
+        }
+        st.vscroll += 1;
+    }
+    seen
+}
+
+#[test]
+fn every_enabled_panel_is_drawn_scrolled_or_not() {
+    let cfg = Config::default();
+    for mac in [false, true] {
+        let mut st = fake_state(&cfg, mac);
+        fake_panels(&mut st);
+        st.panel_show[BOX_GPU] = Some(true);
+        let mut s = Screen::default();
+        for (w, h) in POLICY_SIZES {
+            s.resize(w, h);
+            let seen = titles_seen(&mut st, &mut s);
+            let tiny = h <= TICKER_MAX_ROWS || w < BOX_MIN_W;
+            if tiny {
+                // the ticker: unboxed lines with their %, no box titles
+                if h >= 3 {
+                    let ram = (0..w).map(|x| s.back[2 * w + x].ch).collect::<String>();
+                    assert!(ram.starts_with("RAM") && ram.contains('%'), "{w}x{h} {ram:?}");
+                }
+                assert!(seen.is_empty(), "{w}x{h} {seen:?}");
+                assert_eq!(st.vmax, 0);
+                continue;
+            }
+            // power: the fake host has package power; all 8 boxes are on
+            assert_eq!(seen.len(), 8, "{w}x{h} mac={mac} saw {seen:?}");
+        }
+        // a box turned off stays off at every size
+        st.panel_show[BOX_SENSORS] = Some(false);
+        for (w, h) in [(80, 24), (200, 60), (60, 20)] {
+            s.resize(w, h);
+            let seen = titles_seen(&mut st, &mut s);
+            assert!(!seen.contains(&"⁷sensors") && seen.len() == 7, "{w}x{h} {seen:?}");
+        }
+    }
+}
+
+#[test]
+fn a_page_taller_than_the_window_scrolls_by_keys_and_wheel() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    fake_panels(&mut st);
+    let mut s = Screen::default();
+    // 80x24: a stacked page; the process box is below the window at first
+    s.resize(80, 24);
+    st.draw(&mut s);
+    assert!(st.vmax > 0 && st.vscroll == 0);
+    assert!(!st.procs_on_screen);
+    // the footer says how much is below, and draws a thumb on the right border
+    let foot = (0..80).map(|x| s.back[23 * 80 + x].ch).collect::<String>();
+    assert!(foot.contains(&format!("▼ {} rows", st.vmax)) && foot.contains("panels"), "{foot}");
+    assert_eq!(s.back[79].ch, '┃');
+    // PgDn: the page moves a window less a row
+    assert!(st.on_keys(b"\x1b[6~"));
+    assert_eq!(st.vscroll, 22);
+    // End / Home: the bottom and the top of the page
+    assert!(st.on_keys(b"\x1b[F"));
+    assert_eq!(st.vscroll, st.vmax);
+    st.draw(&mut s);
+    let foot = (0..80).map(|x| s.back[23 * 80 + x].ch).collect::<String>();
+    assert!(foot.contains(&format!("▲ {} rows", st.vmax)) && !foot.contains('▼'), "{foot}");
+    assert!(st.on_keys(b"\x1b[H"));
+    assert_eq!(st.vscroll, 0);
+    st.draw(&mut s);
+    // ↓ with the process list off screen moves the page; shift-↓ always does
+    assert!(st.on_keys(b"\x1b[B"));
+    assert_eq!(st.vscroll, 1);
+    assert!(st.on_keys(b"\x1b[1;2B"));
+    assert_eq!(st.vscroll, 2);
+    st.draw(&mut s);
+    // the wheel over the CPU box (column 10, row 5) scrolls the page
+    let before = st.vscroll;
+    assert!(st.on_keys(b"\x1b[<65;10;5M"));
+    assert_eq!(st.vscroll, before + crate::tui::input::WHEEL_LINES);
+    assert!(st.on_keys(b"\x1b[<64;10;5M"));
+    assert_eq!(st.vscroll, before);
+    // with the process list on screen, ↓ and the wheel over it move the
+    // list, not the page (the existing bindings are kept)
+    st.vscroll = st.vmax;
+    st.draw(&mut s);
+    assert!(st.procs_on_screen);
+    let hit = st.hits.items.iter().find(|t| t.act == Act::Procs).copied().expect("process box on screen");
+    let (top, pscroll) = (st.vscroll, st.pv.scroll);
+    let wheel = format!("\x1b[<65;{};{}M", hit.x + 3, hit.y + 3);
+    assert!(st.on_keys(wheel.as_bytes()));
+    assert_eq!(st.vscroll, top);
+    assert!(st.pv.scroll > pscroll);
+    // a strip (80x20) and a short grid (100x12 strip, 150x24 grid) scroll too
+    for (w, h) in [(80, 20), (100, 12)] {
+        s.resize(w, h);
+        st.vscroll = 0;
+        st.draw(&mut s);
+        assert!(st.vmax > 0, "{w}x{h}");
+        assert!(st.on_keys(b"\x1b[6~"), "{w}x{h}");
+        assert!(st.vscroll > 0, "{w}x{h}");
+    }
+    // a window the page fits: nothing to scroll, no thumb
+    s.resize(200, 60);
+    st.vscroll = 0;
+    st.draw(&mut s);
+    assert_eq!(st.vmax, 0);
+    assert!(!st.on_keys(b"\x1b[1;2B"));
+}
+
+#[test]
+fn panel_choices_are_saved_as_panels_in_btop_and_read_back() {
+    use crate::tui::btheme;
+    assert_eq!(btheme::panels_str(&[None; BOX_COUNT]), None);
+    let mut show = [None; BOX_COUNT];
+    show[BOX_PROCS] = Some(false);
+    show[BOX_GPU] = Some(true);
+    let v = btheme::panels_str(&show).expect("not the default");
+    assert_eq!(v, "cpu mem disks net power sensors gpu");
+    let back = btheme::panels_of(&v);
+    assert_eq!(back[BOX_PROCS], Some(false));
+    assert_eq!(back[BOX_GPU], Some(true));
+    assert_eq!(back[BOX_CPU], Some(true));
+    assert_eq!(btheme::panels_of("cpu, procs")[BOX_PROCS], Some(true));
+    // a key press writes it to the config file the TUI loaded
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    fake_panels(&mut st);
+    let mut s = Screen::default();
+    s.resize(120, 40);
+    st.draw(&mut s);
+    let dir = crate::store::TmpDir::new("tui-panels");
+    let cfg_file = dir.0.join("config.toml");
+    std::fs::write(&cfg_file, "interval = 2\n").unwrap();
+    st.persist_cfg = Some(cfg_file.clone());
+    assert!(st.on_keys(b"7"));
+    assert_eq!(st.look.opts().panels[BOX_SENSORS], Some(false));
+    let loaded = crate::config::load(Some(cfg_file.to_str().unwrap())).unwrap();
+    let o = btheme::opts_from_entries(&loaded.btop_entries).0;
+    assert_eq!(o.panels[BOX_SENSORS], Some(false));
+    assert_eq!(o.panels[BOX_PROCS], Some(true));
+    // a new TUI with that config starts with sensors off
+    let mut st2 = fake_state(&cfg, false);
+    st2.look.update_opts(|x| x.panels = o.panels);
+    st2.sync_btop_opts();
+    assert_eq!(st2.panel_show[BOX_SENSORS], Some(false));
+    // `0` in `?` (show defaults) removes the key again
+    st.show_help = true;
+    assert!(st.on_keys(b"0"));
+    let loaded = crate::config::load(Some(cfg_file.to_str().unwrap())).unwrap();
+    assert!(!loaded.btop_entries.iter().any(|(k, _)| k == "panels"), "{:?}", loaded.btop_entries);
 }
