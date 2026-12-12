@@ -24,6 +24,90 @@ built: `ssh HOST bedside connect --stdio` works in every build.
 
 `bedside --version` and `--help` name the features a build leaves out.
 
+## What each feature set costs
+
+Measured on 2026-12-11 at 34c0194 (#119, step 5) on four hosts, each
+building a fresh clone with its own rustc: the Mac (M1 Pro, 10 cores, rustc
+1.96.1), gpu-box (x86_64, 12 cores, 1.99.1), nas (AMD APU, 8 cores, 1.96.1)
+and rpi4-hermes (Raspberry Pi 4, aarch64, 4 cores, 1.100.1, built natively).
+These are shared, busy machines; the load averages are given with each
+table. Builds ran with `-j 4` (on the Mac and the Linux PCs inside a
+4-core `agent-coord` lease, which runs them at nice 19; the Pi has no
+agent-coord and was otherwise idle).
+
+Release binary (`target/release/bedside`, stripped), MB:
+
+| Feature set | Mac | gpu-box | nas | Pi 4 |
+|---|---|---|---|---|
+| default (all) | 2.30 | 3.12 | 3.03 | 2.63 |
+| `--no-default-features` (collector + local API) | 0.91 | 1.13 | 1.13 | 0.99 |
+| `agents` | 1.32 | 1.67 | 1.67 | 1.45 |
+| `jobs` | 1.01 | 1.32 | 1.32 | 1.18 |
+| `tui,net` (remote viewer) | 1.65 | 2.24 | 2.14 | 1.91 |
+| default minus `storage` | 2.15 | 2.93 | 2.84 | 2.43 |
+
+Release build time in seconds: clean (dependencies included) / after
+touching a TUI file (`src/tui/draw.rs`) / after touching a daemon file
+(`src/daemon/mod.rs`). "–" means the TUI is not built in, so the touch
+rebuilds nothing.
+
+| Feature set | Mac | gpu-box | nas | Pi 4 |
+|---|---|---|---|---|
+| default (all) | 40 / 39 / 38 | 43 / 36 / 51 | 79 / 62 / 51 | 251 / 225 / 227 |
+| `--no-default-features` | 14 / – / 13 | 17 / – / 14 | 20 / – / 18 | 87 / – / 78 |
+| `agents` | 22 / – / 21 | 24 / – / 22 | 33 / – / 41 | 130 / – / 122 |
+| `jobs` | 17 / – / 15 | 19 / – / 18 | 31 / – / 22 | 105 / – / 96 |
+| `tui,net` | 28 / 27 / 26 | 30 / 28 / 28 | 38 / 36 / 37 | 171 / 155 / 155 |
+| default minus `storage` | 38 / 36 / 35 | 41 / 36 / 40 | 48 / 48 / 44 | 230 / 212 / 214 |
+| 1-min load during the builds | 3.2–4.7 | 2.9–12.1 | 3.1–20.2 | 0.4–2.5 |
+
+An incremental build costs almost as much as a clean one: the program is
+one crate built with fat LTO and one codegen unit, and its dependencies
+(`libc`, `hmac`, `sha2` and the two workspace crates) build in seconds. The
+nas builds of default, `agents` and `jobs` ran while its load rose to
+12–22 and are the least reliable.
+
+`bedside-client` (library), clean release build in seconds and the size of
+its `.rlib` in MB; the `remote_viewer` example (which needs `remote`) is a
+0.39–0.43 MB binary on every host:
+
+| | Mac | gpu-box | nas | Pi 4 |
+|---|---|---|---|---|
+| with `remote` (default) | 1.8 s, 0.27 | 2.3 s, 0.30 | 2.2 s, 0.25 | 13.5 s, 0.31 |
+| without `remote` | 1.0 s, 0.24 | 1.2 s, 0.27 | 1.3 s, 0.23 | 6.6 s, 0.27 |
+
+Idle daemon after 10 minutes: five scratch daemons side by side, one per
+feature set, each with an empty config file (so every built-in feature is
+on with its defaults) and its own data directory and socket. RSS / heap in
+MB (heap: `RssAnon` on Linux, the physical footprint from `vmmap` on
+macOS), and the CPU time used in the 10 minutes from start:
+
+| Feature set | Mac | gpu-box | nas | Pi 4 |
+|---|---|---|---|---|
+| default (all) | 23.0 / 12.3, 3.1 s | 22.8 / 12.3, 1.6 s | 14.6 / 9.7, 1.4 s | 5.5 / 1.6, 0.7 s |
+| `--no-default-features` | 11.8 / 5.8, 1.3 s | 12.6 / 3.7, 0.5 s | 5.3 / 1.6, 0.4 s | 3.7 / 1.0, 0.6 s |
+| `agents` | 22.0 / 12.4, 3.1 s | 21.5 / 12.1, 1.6 s | 13.7 / 9.5, 1.4 s | 4.5 / 1.5, 0.6 s |
+| `jobs` | 11.5 / 5.5, 1.3 s | 13.1 / 3.9, 0.5 s | 5.5 / 1.7, 0.4 s | 3.9 / 1.1, 0.6 s |
+| default minus `storage` | 22.2 / 12.1, 3.0 s | 22.6 / 12.2, 1.6 s | 14.2 / 9.6, 1.4 s | 5.3 / 1.6, 0.6 s |
+| mean 1-min load during the run | 5.5 | 2.8 | 3.4 | 0.2 |
+
+What it shows:
+
+- Agent tracking is nearly all of the daemon's variable cost: on the hosts
+  where agents run it adds 7–9 MB of heap and 1–2 s of CPU per 10 minutes,
+  and it costs almost nothing on the Pi, where none run. Job tracking, the
+  TUI and `net` add nothing measurable to an idle daemon.
+- Leaving out `storage` saves no memory in the first 10 minutes: the
+  in-memory history (`src/live.rs`) grows to its one-hour cap of about
+  14 KB per series, roughly as much as the store's open hour. It saves
+  0.15–0.2 MB of binary and a few seconds of build.
+- The binary shrinks from 2.3–3.1 MB to 0.9–1.1 MB without any feature;
+  the TUI (with `net`) is the largest part, then `agents`. The resident
+  code differs by only 1–2 MB between builds, so the size saving is disk
+  and download, not RAM, as the memory note in #119 expected.
+- A collector-only build (`--no-default-features`) compiles in a quarter to
+  two-fifths of the time of the full program.
+
 ## A feature left out behaves like one switched off
 
 - The daemon leaves its info key out, as it does for `agents = false` or
