@@ -156,6 +156,8 @@ pub enum ServerError {
     ReloadFailed,
     /// `Sys`: the daemon's system failed it
     Sys,
+    /// `NoAlerts`: the host has no alert rules
+    NoAlerts,
     /// a name not listed above
     Other(String),
 }
@@ -173,6 +175,7 @@ impl ServerError {
             err::LOCAL_ONLY => ServerError::LocalOnly,
             err::RELOAD_FAILED => ServerError::ReloadFailed,
             err::SYS => ServerError::Sys,
+            err::NO_ALERTS => ServerError::NoAlerts,
             other => ServerError::Other(other.to_string()),
         }
     }
@@ -189,6 +192,7 @@ impl ServerError {
             ServerError::LocalOnly => err::LOCAL_ONLY,
             ServerError::ReloadFailed => err::RELOAD_FAILED,
             ServerError::Sys => err::SYS,
+            ServerError::NoAlerts => err::NO_ALERTS,
             ServerError::Other(s) => s,
         }
     }
@@ -292,7 +296,7 @@ mod tests {
 
     #[test]
     fn names_round_trip_and_display() {
-        for n in ["BadRange", "TooLarge", "Corrupt", "UnknownRequest", "NoJobs", "NoAgents", "LocalOnly", "ReloadFailed", "Sys", "Whatever"] {
+        for n in ["BadRange", "TooLarge", "Corrupt", "UnknownRequest", "NoJobs", "NoAgents", "LocalOnly", "ReloadFailed", "Sys", "NoAlerts", "Whatever"] {
             assert_eq!(ServerError::from_name(n).name(), n);
             assert_eq!(ConnError::Server(ServerError::from_name(n)).to_string(), format!("server error: {n}"));
         }

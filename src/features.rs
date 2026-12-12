@@ -12,12 +12,13 @@ use std::io;
 use std::path::Path;
 
 /// Every optional feature, and whether this build has it.
-pub const ALL: [(&str, bool); 5] = [
+pub const ALL: [(&str, bool); 6] = [
     ("agents", cfg!(feature = "agents")),
     ("jobs", cfg!(feature = "jobs")),
     ("tui", cfg!(feature = "tui")),
     ("net", cfg!(feature = "net")),
     ("storage", cfg!(feature = "storage")),
+    ("alerts", cfg!(feature = "alerts")),
 ];
 
 /// The features this build leaves out, comma-separated ("" for none).
@@ -46,6 +47,10 @@ pub fn fit_config(cfg: &mut Config) {
     if !cfg!(feature = "jobs") && cfg.jobs {
         cfg.jobs = false;
         cfg.warnings.push("jobs = true: built without the jobs feature; job tracking stays off".into());
+    }
+    if !cfg!(feature = "alerts") && cfg.alerts.on() {
+        cfg.warnings.push(format!("[alerts.rules]: built without the alerts feature; {} rule(s) not evaluated", cfg.alerts.rules.len()));
+        cfg.alerts.rules.clear();
     }
     if !cfg!(feature = "net") {
         if !cfg.listen.is_empty() {
@@ -128,6 +133,55 @@ pub fn agent_price_entry(list: &mut Vec<(String, [f64; 5])>, key: &str, val: &st
     {
         let _ = (list, key, val);
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------- alerts
+
+/// An `[alerts.rules]` entry: Err when it does not parse (not checked
+/// without the alerts feature, which ignores the rules).
+pub fn alert_rule_check(name: &str, text: &str) -> Result<(), String> {
+    #[cfg(feature = "alerts")]
+    {
+        crate::alerts::rule::parse(name, text).map(|_| ())
+    }
+    #[cfg(not(feature = "alerts"))]
+    {
+        let _ = (name, text);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "alerts")]
+pub use crate::alerts::Engine as AlertsEngine;
+#[cfg(not(feature = "alerts"))]
+pub use alerts_off::AlertsEngine;
+
+/// The daemon's alert engine: None without rules, with `enabled = false`,
+/// or not built in.
+pub fn alerts_engine(cfg: &Config) -> Option<AlertsEngine> {
+    #[cfg(feature = "alerts")]
+    if cfg.alerts.on() {
+        return crate::alerts::Engine::new(cfg);
+    }
+    let _ = cfg;
+    None
+}
+
+#[cfg(not(feature = "alerts"))]
+mod alerts_off {
+    pub enum AlertsEngine {}
+
+    impl AlertsEngine {
+        pub fn tick(&mut self, _t: i64, _reg: &crate::series::Registry, _s: &crate::series::Sample, _agents: Option<&super::AgentsTracker>) {
+            match *self {}
+        }
+        pub fn write_answer(&self, _out: &mut String, _now: i64) {
+            match *self {}
+        }
+        pub fn shutdown(&mut self) {
+            match *self {}
+        }
     }
 }
 
@@ -214,6 +268,9 @@ mod off {
             match *self {}
         }
         pub fn shutdown(&mut self) {
+            match *self {}
+        }
+        pub fn cost_today(&self, _now: i64) -> Vec<(&'static str, f64)> {
             match *self {}
         }
         pub fn match_jobs(&mut self, _now: i64, _jobs: &[crate::links::JobLink], _details: bool) -> Vec<crate::links::AgentLink> {

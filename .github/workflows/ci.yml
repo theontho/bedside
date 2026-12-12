@@ -121,7 +121,7 @@ jobs:
           set -euo pipefail
           sets=(
             ""                       # --no-default-features: the daemon core
-            agents jobs tui net storage
+            agents jobs tui net storage alerts
             tui,net                  # a pure remote viewer
             agents,jobs,tui,net      # the default set without storage
           )

@@ -1,11 +1,16 @@
 //! bedside: compact system stats daemon, columnar store and TUI.
 //!
 //! Optional parts are Cargo features (all on by default; docs/FEATURES.md):
-//! `agents`, `jobs`, `tui`, `net` and `storage`. A build without some of
+//! `agents`, `jobs`, `tui`, `net`, `storage` and `alerts`. A build without some of
 //! them keeps shared code it no longer calls, which is not worth a warning.
-#![cfg_attr(not(all(feature = "agents", feature = "jobs", feature = "tui", feature = "net", feature = "storage")), allow(dead_code, unused_imports))]
+#![cfg_attr(
+    not(all(feature = "agents", feature = "jobs", feature = "tui", feature = "net", feature = "storage", feature = "alerts")),
+    allow(dead_code, unused_imports)
+)]
 #[cfg(feature = "agents")]
 mod agents;
+#[cfg(feature = "alerts")]
+mod alerts;
 mod appenergy;
 mod auth;
 mod budget;
@@ -73,6 +78,7 @@ usage: bedside [--host NAME|ADDR] [--config PATH]         TUI (default)
        bedside agents [--since 7d] [--by kind|repo|model|day] [--json]
                                                        coding-agent tokens, cost and sessions
        bedside agents --live [--privacy 1]              running agent sessions
+       bedside alerts [--json]                            active and recent alerts ([alerts.rules])
        bedside ports [--json]                             listening TCP and UDP sockets and their
                                                        processes (no daemon: read here)
        bedside export --since 2h [--until T] [--step S] [--metrics a,b] --csv
@@ -134,6 +140,7 @@ const NEEDS: &[(&str, &[&str])] = &[
     ("bench-agents", &["agents"]),
     ("agents-backfill", &["agents", "storage"]),
     ("prices", &["agents"]),
+    ("alerts", &["alerts"]),
     ("jobs", &["jobs"]),
     ("bench-jobs", &["jobs"]),
     ("token", &["net"]),
@@ -238,6 +245,7 @@ const COMMANDS: &[Cmd] = &[
     cmd("summary", true, &["--interval", "--since", "--json"], 0),
     cmd("jobs", true, &["--since", "--by", "--json"], 0),
     cmd("agents", true, &["--since", "--by", "--json", "--live", "--privacy"], 0),
+    cmd("alerts", true, &["--json"], 0),
     cmd("ports", true, &["--json"], 0),
     cmd("export", true, &["--interval", "--since", "--until", "--step", "--metrics", "--wall", "--csv"], 0),
     cmd("agents-backfill", false, &["--since", "--apply", "--days-only"], 0),
@@ -523,6 +531,8 @@ fn main() {
         "agents-backfill" => agents::backfill::run(&cfg, &args),
         #[cfg(feature = "agents")]
         "prices" => agents::prices::print(&cfg, args.flag("--defaults")),
+        #[cfg(feature = "alerts")]
+        "alerts" => alerts::report(&cfg, host, args.flag("--json")),
         "ports" => report::ports(&cfg, host, args.flag("--json")),
         "export" => report::export_csv(&cfg, host, args.opt("--since"), args.opt("--until"), args.opt("--step"), args.opt("--metrics"), args.flag("--wall")),
         #[cfg(feature = "storage")]
@@ -618,6 +628,8 @@ mod tests {
             "jobs --by as --json",
             "agents --since 7d --by repo",
             "agents --live --json --privacy 1",
+            "alerts",
+            "alerts --json --host nas",
             "agents-backfill --since 30d --apply",
             "agents-backfill --since 400d --days-only",
             "export --since 2h --metrics cpu,cpu.max,stall.* --csv",

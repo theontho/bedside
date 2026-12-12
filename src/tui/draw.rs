@@ -108,7 +108,7 @@ impl State<'_> {
         // window too small for any view)
         let full = self.draw_view(cx, s);
         // the storage page captures keys, so it shows even over "too small"
-        if (full && self.show_help) || (self.show_storage && (full || !self.show_menu)) {
+        if (full && (self.show_help || self.show_alerts)) || (self.show_storage && (full || !self.show_menu)) {
             self.draw_overlays(cx, s);
         }
         if let Some((agents, buf)) = &self.days_prompt
@@ -234,6 +234,8 @@ impl State<'_> {
             let figs = storageview::from_info(|k| self.info.get(k).map(str::to_string));
             let local = self.is_local_host() && self.storage.edit.is_some();
             storageview::draw(&self.storage, cx, s, &mut hits, &self.host_name(), local, figs);
+        } else if self.show_alerts {
+            alertsview::draw(&self.alerts, cx, s, &mut hits, &self.host_name(), alertsview::served(&self.info));
         } else if self.show_help {
             btop::draw_help_overlay(self, cx, s, &mut hits);
         }
