@@ -23,8 +23,39 @@ fn help_keys(st: &State) -> Vec<(&'static str, &'static str)> {
             ("j  a", "back · agents view"),
             ("f  1-9", if st.show_fleet { "this host's view · open a host" } else { "every host's jobs (fleet)" }),
         ]
+    } else if st.show_fleet && st.fleet.as_ref().is_some_and(|f| f.period_on) {
+        vec![
+            ("d  D", "period: today · 7 · 30 days · the last D days"),
+            ("n w c t", "sort: host · kWh · cost · tokens (again: reverse)"),
+            ("<  >  click", "sort by the previous · next column · a heading"),
+            ("/  Esc", "filter hosts by name · clear the filter"),
+            ("e  1-9", "back to the hosts · open a host"),
+            ("a  j  f", "every host's agents · jobs · host view"),
+            ("↑↓ PgUp/Dn", "scroll the hosts"),
+        ]
     } else if st.show_fleet {
-        vec![("1-9", "open a host"), ("a  j", "every host's agents · jobs"), ("f  Tab", "host view · next host"), ("↑↓ PgUp/Dn", "scroll the hosts")]
+        let lay = st.fleet.as_ref().map_or("auto", |f| f.layout_name());
+        vec![
+            ("1-9", "open a host"),
+            (
+                "v",
+                if lay == "auto" {
+                    "cards · table (now: by size)"
+                } else if lay == "cards" {
+                    "cards · table (now: cards)"
+                } else {
+                    "cards · table (now: table)"
+                },
+            ),
+            ("n s c m w", "sort: host · state · CPU · memory · power"),
+            ("g t l u", "sort: GPU · tokens/min · load · uptime"),
+            ("<  >  click", "sort by the previous · next column · a heading"),
+            ("/  Esc", "filter hosts by name · clear the filter"),
+            ("e", "energy, cost and tokens per host over a period"),
+            ("a  j", "every host's agents · jobs"),
+            ("f  Tab", "host view · next host"),
+            ("↑↓ PgUp/Dn", "scroll the hosts"),
+        ]
     } else {
         vec![
             ("1-8", "toggle boxes (cpu mem disk net pwr proc sens gpu)"),
@@ -127,7 +158,7 @@ fn draw_banner(s: &mut Screen, rg: Reg, bg: Ink, small: bool) {
             rg.put(s, left + x, 1 + cy, ch, Style { fg, bg: cbg, bold: false, dim: false });
         }
     }
-    let ver = sf!(24, "v{}", crate::daemon::VERSION);
+    let ver = sf!(24, "v{}", crate::sys::VERSION);
     if small {
         rg.text(s, left + 18, 2, "bedside", Style { bold: true, ..rg.cx.title_st() });
         rg.text(s, left + 18, 3, &ver, rg.cx.gtext());

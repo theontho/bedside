@@ -8,6 +8,9 @@
 //! shown, every host that tracks them is asked every 2 s over the same
 //! connections, and the answers are merged into one list with a host
 //! column (`agentsview::View::set_fleet`, `jobsview::View::set_fleet`).
+//!
+//! With more hosts than the cards fit, a table takes their place, and `e`
+//! shows the energy, cost and tokens per host over a period (`table`).
 use super::btop::{self, Ctx, Rect, Reg, st_, tag, tag_r};
 use super::graph::{self, ColorBy, Grad};
 use super::input::{Act, Hint, Hits, Nav};
@@ -34,13 +37,15 @@ const SUB_STALE_NS: u64 = 10_000_000_000;
 const PREFILL_NAMES: [&str; 14] =
     ["cpu", "mem.used", "mem.total", "p.sys", "p.cpu", "p.gpu", "p.ane", "p.dram", "p.display", "p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx", "p.pkg"];
 
-/// The fleet's sub-view: the cards, or every host's agents or jobs.
+/// The fleet's sub-view: the cards (or the table), every host's agents or
+/// jobs, or the energy, cost and tokens per host over a period (`e`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Sub {
     #[default]
     Cards,
     Agents,
     Jobs,
+    Period,
 }
 
 /// One host's last answer for a sub-view.
@@ -117,6 +122,20 @@ pub struct FHost {
     jobs_feed: super::jobsview::Feed,
     /// when the jobs' totals by label were last asked for (a long period)
     groups_req_ns: u64,
+    /// the table's running jobs: when last asked (every 15 s)
+    live_jobs_req_ns: u64,
+    /// the period view: when its answers were last asked for (every 60 s),
+    /// for the period starting at `period_start`
+    period_req_ns: u64,
+    period_start: i64,
+    /// answers asked for and not come yet (headless dumps wait for them)
+    pending: u8,
+    /// the energy at the wall over the period asked for last
+    energy: Option<table::Energy>,
+    /// the agents' totals per period (name, tokens, cost, sessions), from
+    /// the agents answer of `ag_at_ns`
+    ag_periods: Vec<table::AgPeriod>,
+    ag_at_ns: u64,
 }
 
 impl FHost {
@@ -167,6 +186,8 @@ impl FHost {
             return self.lost();
         }
         self.conn = Some(cn);
+        // answers asked for on the last connection never come
+        self.pending = 0;
         self.state = if self.hs.is_some() { HostState::Connecting } else { HostState::Live };
         self.live_seen = false;
         self.prefilled = false;
@@ -341,6 +362,27 @@ pub struct Fleet {
     sub_dirty: bool,
     pub agents: super::agentsview::View,
     pub jobs: super::jobsview::View,
+    /// cards, table or either by size (`v`)
+    pub layout: table::Layout,
+    /// the last frame showed the table (not the cards)
+    pub table_on: bool,
+    /// hosts whose name holds this (case ignored) are shown (`/`)
+    pub filter: String,
+    /// typing the filter
+    pub filter_edit: bool,
+    /// the table's (and the cards') order: a column, or the hosts table's
+    /// order (None); `sort_rev` turns it around
+    pub sort: Option<table::Col>,
+    pub sort_rev: bool,
+    /// table rows scrolled past
+    pub tscroll: super::ListScroll,
+    /// the period view (`e`): shown, its period (an index into
+    /// `jobsview::periods(agent_days)`), order and scroll
+    pub period_on: bool,
+    pub pperiod: usize,
+    pub psort: Option<table::PCol>,
+    pub psort_rev: bool,
+    pub pscroll: super::ListScroll,
 }
 
 impl Fleet {
@@ -387,6 +429,13 @@ impl Fleet {
                 jobs: SubAnswer::default(),
                 jobs_feed: Default::default(),
                 groups_req_ns: 0,
+                live_jobs_req_ns: 0,
+                period_req_ns: 0,
+                period_start: 0,
+                pending: 0,
+                energy: None,
+                ag_periods: Vec::new(),
+                ag_at_ns: 0,
             })
             .collect();
         Fleet {
@@ -400,6 +449,18 @@ impl Fleet {
             sub_dirty: false,
             agents: Default::default(),
             jobs: Default::default(),
+            layout: table::Layout::Auto,
+            table_on: false,
+            filter: String::new(),
+            filter_edit: false,
+            sort: None,
+            sort_rev: false,
+            tscroll: Default::default(),
+            period_on: false,
+            pperiod: 0,
+            psort: None,
+            psort_rev: false,
+            pscroll: Default::default(),
         }
     }
 
@@ -604,10 +665,6 @@ impl Fleet {
         }
     }
 
-    /// Show the cards, or every host's agents or jobs. Called before each
-    /// wait of the main loop: while a sub-view is shown it asks each host
-    /// that tracks it every 2 s (at once when the sub-view opens) and drops
-    /// answers that stopped coming.
     /// Ask every host for the agents and jobs again at the next `set_sub` (a
     /// setting of the request changed).
     pub fn ask_sub_now(&mut self) {
@@ -615,32 +672,51 @@ impl Fleet {
             h.agents.req_ns = 0;
             h.jobs.req_ns = 0;
             h.groups_req_ns = 0;
+            h.period_req_ns = 0;
+            h.live_jobs_req_ns = 0;
         }
         self.sub_dirty = true;
     }
 
-    /// `o`: the options the requests follow (periods, token kinds).
+    /// Show the cards (or table), every host's agents or jobs, or the
+    /// period view. Called before each wait of the main loop: while the
+    /// agents or jobs are shown it asks each host that tracks them every
+    /// 2 s (at once when the sub-view opens), the table every 15 s for the
+    /// running jobs, the period view every minute; it drops answers that
+    /// stopped coming. `o`: the options the requests follow (periods,
+    /// token kinds).
     pub fn set_sub(&mut self, sub: Sub, o: &super::btheme::Opts, privacy: u8) {
         if sub != self.sub {
             for h in &mut self.hosts {
                 h.agents.req_ns = 0;
                 h.jobs.req_ns = 0;
+                h.period_req_ns = 0;
+                h.live_jobs_req_ns = 0;
             }
             self.sub = sub;
             self.sub_dirty = true;
         }
-        if sub == Sub::Cards || !self.open {
+        if !self.open {
             return;
         }
         let now = sys::mono_ns();
         let no_details = privacy >= 1;
         let days = self.jobs.days(o.job_days);
+        let table_on = self.table_on;
+        let pdays = self.period_days(o.agent_days);
+        // answers come every 2 s in the agents and jobs views, more slowly
+        // in the table (15 s) and the period view (60 s)
+        let stale = match sub {
+            Sub::Period => 3 * table::PERIOD_EVERY_NS,
+            Sub::Cards => 4 * table::LIVE_JOBS_EVERY_NS,
+            _ => SUB_STALE_NS,
+        };
         for h in &mut self.hosts {
             if h.dup {
                 continue;
             }
             for a in [&mut h.agents, &mut h.jobs] {
-                if a.at_ns != 0 && now.saturating_sub(a.at_ns) > SUB_STALE_NS {
+                if a.at_ns != 0 && now.saturating_sub(a.at_ns) > stale {
                     a.raw.clear();
                     a.at_ns = 0;
                     self.sub_dirty = true;
@@ -649,12 +725,26 @@ impl Fleet {
             if h.jobs.at_ns == 0 && h.jobs_feed.have() {
                 h.jobs_feed = Default::default();
             }
-            // tracked: the daemon's info has `agents=` / `jobs=1`; only once
-            // the handshake is done (see tick)
+            // only once the handshake is done (see tick)
+            if h.hs.is_some() || h.state != HostState::Live || h.conn.is_none() {
+                continue;
+            }
+            match sub {
+                Sub::Cards => {
+                    if table_on {
+                        table::ask_live_jobs(h, now);
+                    }
+                    continue;
+                }
+                Sub::Period => {
+                    table::ask_period(h, pdays, o.agent_days, now);
+                    continue;
+                }
+                Sub::Agents | Sub::Jobs => {}
+            }
+            // tracked: the daemon's info has `agents=` / `jobs=1`
             // a long period of jobs: the totals by label, every minute
             if sub == Sub::Jobs
-                && h.hs.is_none()
-                && h.state == HostState::Live
                 && h.info.get("job_groups") == Some("1")
                 && super::jobsview::groups_due(&h.jobs_feed, days, h.groups_req_ns, now)
                 && let Some(cn) = h.conn.as_mut()
@@ -668,7 +758,7 @@ impl Fleet {
                 Sub::Agents => (h.info.get("agents").is_some(), &mut h.agents),
                 _ => (h.info.get("jobs") == Some("1"), &mut h.jobs),
             };
-            if !tracked || h.hs.is_some() || h.state != HostState::Live || (a.req_ns != 0 && now.saturating_sub(a.req_ns) < SUB_EVERY_NS) {
+            if !tracked || (a.req_ns != 0 && now.saturating_sub(a.req_ns) < SUB_EVERY_NS) {
                 continue;
             }
             let Some(cn) = h.conn.as_mut() else { continue };
@@ -681,6 +771,12 @@ impl Fleet {
             }
             let _ = cn.send(&b);
         }
+    }
+
+    /// The period view's period in days (`d`: 1, 7, 30, the custom one).
+    pub fn period_days(&self, agent_days: u16) -> u16 {
+        let p = super::jobsview::periods(agent_days);
+        p[self.pperiod.min(p.len() - 1)]
     }
 
     /// Whether the hosts track the sub-view: Some(true) when one does,
@@ -729,11 +825,16 @@ impl Fleet {
         self.set_sub(sub, o, privacy);
         while sys::mono_ns() < until {
             let waiting = self.hosts.iter().any(|h| {
+                if h.dup || h.conn.is_none() {
+                    return false;
+                }
                 let (on, a) = match sub {
                     Sub::Agents => (h.info.get("agents").is_some(), &h.agents),
-                    _ => (h.info.get("jobs") == Some("1"), &h.jobs),
+                    Sub::Jobs => (h.info.get("jobs") == Some("1"), &h.jobs),
+                    // the table's jobs and the period view's answers
+                    Sub::Cards | Sub::Period => return h.pending != 0,
                 };
-                !h.dup && on && h.conn.is_some() && a.at_ns == 0
+                on && a.at_ns == 0
             });
             if !waiting {
                 break;
@@ -773,6 +874,8 @@ impl Fleet {
         }
     }
 }
+
+pub(crate) mod table;
 
 // ---------------------------------------------------------------- frames
 
@@ -827,12 +930,31 @@ fn drain(h: &mut FHost) {
                     push_hist(h);
                 }
             }
-            resp::RESULT | resp::COMPACT => on_result(h, ty, &p),
+            resp::RESULT | resp::COMPACT => {
+                if let Ok(r) = proto::decode_any(ty, &p) {
+                    // the period view's energy query is tagged with its start
+                    match table::period_tag(&r) {
+                        Some(start) => {
+                            h.pending &= !table::PEND_ENERGY;
+                            table::on_energy(h, &r, start);
+                        }
+                        None => on_result(h, &r),
+                    }
+                }
+            }
             resp::PROCS => h.on_top(&p),
-            resp::AGENTS => keep_answer(&mut h.agents, &p),
+            resp::AGENTS => {
+                h.pending &= !table::PEND_AGENTS;
+                keep_answer(&mut h.agents, &p);
+            }
             resp::JOBS => {
+                h.pending &= !table::PEND_JOBS;
                 h.jobs_feed.merge(&p, sys::now());
                 h.jobs.at_ns = sys::mono_ns().max(1);
+            }
+            resp::ERR => {
+                // a request refused: nothing more to wait for in a dump
+                h.pending = 0;
             }
             resp::INFO => {
                 h.info.set(&p);
@@ -865,8 +987,7 @@ fn prefill(h: &mut FHost) {
     }
 }
 
-fn on_result(h: &mut FHost, ty: u8, payload: &[u8]) {
-    let Ok(r) = proto::decode_any(ty, payload) else { return };
+fn on_result(h: &mut FHost, r: &proto::RFrame) {
     let gpu_u: Vec<String> = gpus_of(&h.info).map(|g| format!("{}.u", g.prefix)).collect();
     h.h_cpu.clear();
     h.h_ram.clear();
@@ -994,11 +1115,23 @@ pub fn grid_for(w: usize, h: usize, n: usize, scroll: usize) -> Grid {
 /// The whole fleet view: boxes in a grid, then the footer (or `status`).
 /// Clickable things (cards, the footer's keys and "more" counts) go to `hits`.
 pub(crate) fn draw(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str, mut hits: Option<&mut Hits>) {
-    let nv = f.hosts.iter().filter(|h| !h.dup).count();
+    if f.period_on {
+        f.table_on = false;
+        table::draw_period(f, cx, s, status, hits);
+        return;
+    }
+    // the hosts shown (filtered), in the order picked
+    let order = table::order(f, cx.privacy);
+    f.table_on = table::use_table(f.layout, s.w, s.h, order.len());
+    if f.table_on {
+        table::draw_table(f, cx, s, status, hits, &order);
+        return;
+    }
+    let nv = order.len();
     let g = grid_for(s.w, s.h, nv, f.scroll);
     f.grid = g;
     f.scroll = g.first;
-    let vis: Vec<(usize, &FHost)> = f.hosts.iter().filter(|h| !h.dup).enumerate().collect();
+    let vis: Vec<(usize, &FHost)> = order.iter().enumerate().map(|(i, &hi)| (i, &f.hosts[hi])).collect();
     let mut y = 0;
     for vi in 0..g.vis {
         let ri = g.first + vi;
@@ -1026,22 +1159,31 @@ pub(crate) fn draw(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str, mut hi
         let ab = if up > 0 { sf!(24, "▲ {up} more") } else { sf!(24, "") };
         let bb = if down > 0 { sf!(24, "▼ {down} more") } else { sf!(24, "") };
         let more = [Hint::act(&ab, Act::Nav(Nav::PageUp)), Hint::act(&bb, Act::Nav(Nav::PageDown))];
-        if !status.is_empty() {
+        if let Some(fl) = table::filter_hint(f) {
+            let segs = [Hint::new(&fl).styled(cx.hi_st()), more[0], more[1]];
+            super::input::hint_line(s, fy, s.w, &segs, 1, hits);
+        } else if !status.is_empty() {
             let segs = [Hint::new(status).styled(cx.warn_st()), more[0], more[1]];
             super::input::hint_line(s, fy, s.w, &segs, 1, hits);
         } else {
             let nb = sf!(24, "1-{} open a host", f.hosts.len().clamp(1, 9));
-            let hb = sf!(24, "{nv} hosts");
+            let hb = table::count_hint(f, nv);
             // past the fleet's MAX_HOSTS: counted, never shown
             let mb = if f.extra > 0 { sf!(32, "+{} not shown", f.extra) } else { sf!(32, "") };
+            let sb = table::sort_hint(f);
             let segs = [
                 Hint::new("q quits"),
+                Hint::new(if f.filter.is_empty() { "" } else { &hb }).styled(cx.hi_st()),
                 Hint::act("f host view", Act::Key(b'f')),
                 Hint::act("a agents", Act::Key(b'a')),
                 Hint::act("j jobs", Act::Key(b'j')),
+                Hint::act("e periods", Act::Key(b'e')),
+                Hint::act(if f.layout == table::Layout::Auto { "v table" } else { "v auto" }, Act::Key(b'v')),
+                Hint::act("/ filter", Act::Key(b'/')),
                 Hint::new(&nb),
-                Hint::new(&hb),
+                Hint::new(if f.filter.is_empty() { &hb } else { "" }),
                 Hint::new(&mb),
+                Hint::new(&sb),
                 more[0],
                 more[1],
             ];
@@ -1331,7 +1473,7 @@ fn info_row(s: &mut Screen, g: Reg, h: &FHost) {
     let ses = d.get("ses").unwrap_or(0.0);
     let tok: f64 = ["tok.in", "tok.out", "tok.cache_r", "tok.cache_w"].iter().filter_map(|n| d.get(n)).sum();
     if ses > 0.0 || tok > 0.0 {
-        parts.push(sf!(48, "agents {:.0} {}tok/m", ses, crate::agents::report::count(tok)));
+        parts.push(sf!(48, "agents {:.0} {}tok/m", ses, crate::textfmt::count(tok)));
     }
     // the busiest process (its name hidden at privacy 2)
     if !h.top_name.is_empty()
@@ -1697,6 +1839,7 @@ mod tests {
         let list: Vec<CfgHost> = (0..100).map(|i| CfgHost { name: format!("h{i}"), addr: "/nonexistent".into(), token: String::new() }).collect();
         for n in [1usize, 16, 40, 100] {
             let mut f = Fleet::new(&list[..n]);
+            f.layout = table::Layout::Cards;
             assert_eq!(f.extra, 0);
             for i in 0..n {
                 fake_host(&mut f, i, b"gnx"[i % 3]);

@@ -8,7 +8,7 @@ use crate::energy::{self, Params};
 use crate::proto::{self, Conn, RFrame, RSeries, resp};
 use crate::series::{Threshold, threshold_for, unit_of, unit_suffix};
 use crate::store::{self, ChunkReader, QueryResult};
-use crate::{elog, jobs, json, sys};
+use crate::{elog, json, sys};
 use std::fmt::Write as _;
 use std::io::{self, Write};
 
@@ -130,7 +130,7 @@ impl<'a> Source<'a> {
             return Ok(String::from_utf8_lossy(&cn.request(&b, resp::JOBS, 30_000)?).into_owned());
         }
         let mut out = String::from("{\"live\":[],\"done\":[");
-        jobs::append_summaries(&self.cfg.data_dir.join("jobs"), since, &mut out);
+        crate::features::jobs_offline_summaries(&self.cfg.data_dir.join("jobs"), since, &mut out);
         out.push_str("]}");
         Ok(out)
     }
@@ -141,14 +141,14 @@ impl<'a> Source<'a> {
         let supported = self.get("agents").is_some();
         if let Some(cn) = &mut self.conn {
             if !supported {
-                elog!("{}", crate::agents::MSG_OFF);
+                elog!("{}", crate::features::agents_off_msg());
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "NoAgents"));
             }
             let mut b = Vec::new();
             proto::encode_agents(&mut b, since, flags);
             return Ok(String::from_utf8_lossy(&cn.request(&b, resp::AGENTS, 30_000)?).into_owned());
         }
-        Ok(crate::agents::offline_json(&self.cfg.data_dir, sys::now(), since))
+        Ok(crate::features::agents_offline_json(&self.cfg.data_dir, sys::now(), since))
     }
 
     fn is_remote(&self) -> bool {
@@ -1003,7 +1003,7 @@ fn summary_text(s: &Summary) -> String {
         None => o.push_str("energy   no power series recorded\n"),
     }
     if let Some(a) = ag {
-        use crate::agents::report::count;
+        use crate::textfmt::count;
         let _ = writeln!(
             o,
             "agents   {} tokens (in {} · out {} · cache read {} · cache write {})  ·  est. ${:.2}",
@@ -1209,7 +1209,7 @@ pub fn jobs(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&s
         job_row(&mut o, r, price, &cur);
     }
     if rows.is_empty() {
-        o.push_str(jobs::no_jobs_note(&v, src.get("jobs")));
+        o.push_str(crate::features::jobs_empty_note(&v, src.get("jobs")));
         o.push('\n');
     }
     write_out(&o)
