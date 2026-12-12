@@ -1,3 +1,0 @@
-headers = vsys.h libproc.h sys/sysctl.h ifaddrs.h net/if.h netinet/in.h sys/mount.h spawn.h mach/mach.h mach/mach_time.h dlfcn.h
-headerFilter = vsys.h libproc.h sys/sysctl.h ifaddrs.h net/if.h netinet/in.h sys/mount.h spawn.h mach/** dlfcn.h
-package = vsys

@@ -3,7 +3,7 @@
 Rust is now the chosen implementation: it lives at the repository root
 and is installed as `bedside`. Here, written before the rename, "vitals-rs" is
 today's `bedside`, and "bedside" for the Zig build is today's `vitals-zig`
-(frozen in [testlangs/zig](../testlangs/zig/), with the other ports).
+(frozen in [testlangs/zig](https://github.com/theontho/bedside-testlangs/tree/main/testlangs/zig), with the other ports).
 
 These are measurements and lessons from porting bedside to Rust 1.96.1. They
 are meant to compare directly with the [bedside DEV-NOTES](https://github.com/theontho/bedside/blob/24df663/docs/DEV-NOTES.md).
