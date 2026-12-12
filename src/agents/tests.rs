@@ -553,10 +553,14 @@ fn seen_keys_live_in_their_own_appended_file() {
     assert!(!state.contains("\nK\t"), "moved out: {state}");
     assert!(seen.contains("abc") && seen.matches("\nK\t").count() == 1, "{seen}");
     assert!(state.matches("msg-").count() <= 1, "one id per log: {state}");
-    // a new response is appended, not the whole file rewritten
+    // a new response goes into the journal with its offsets, then is
+    // appended at the next compaction, not the whole file rewritten
     append(&cl, &claude_line(now + 1, "2", 30));
     tr.pass(now + 5);
     tr.save(now + 5);
+    assert_eq!(std::fs::read_to_string(dir.join(SEEN_FILE)).unwrap(), seen);
+    assert!(std::fs::read_to_string(dir.join(JOURNAL_FILE)).unwrap().contains("\nK\t"));
+    tr.compact_now().unwrap();
     let seen2 = std::fs::read_to_string(dir.join(SEEN_FILE)).unwrap();
     assert!(seen2.starts_with(&seen) && seen2.matches("\nK\t").count() == 2, "{seen2}");
     // a restart knows all three keys: the same response in another log is not counted again
@@ -2398,11 +2402,13 @@ fn the_journal_replays_and_survives_crashes() {
     tr.save(now);
     let state0 = std::fs::read(dir.join(STATE_FILE)).unwrap();
     let journal0 = std::fs::read(dir.join(JOURNAL_FILE)).unwrap();
-    assert!(String::from_utf8_lossy(&state0).contains("\nG\t1\n"));
-    // each round: one append to two logs, a pass, a save; the seen file
-    // (Claude responses counted) is appended after the journal
+    assert!(String::from_utf8_lossy(&state0).contains(&format!("\nG\t1\t{}\n", local_day(now))));
+    // each round: one append to two logs, a pass, a save; the Claude
+    // responses counted go into the journal with the offsets (`K` lines),
+    // the seen file gets them at the next compaction
     let seen = || std::fs::read(dir.join(SEEN_FILE)).unwrap();
-    let mut snaps = vec![(journal0.len(), loaded(&st), seen())];
+    let seen0 = seen();
+    let mut snaps = vec![(journal0.len(), loaded(&st))];
     let mut t = now;
     for k in 1..=4u64 {
         t += 10;
@@ -2414,23 +2420,24 @@ fn the_journal_replays_and_survives_crashes() {
         assert_eq!(std::fs::read(dir.join(STATE_FILE)).unwrap(), state0, "the state file is not written again");
         let wrote = tr.state_bytes - before;
         assert!(wrote > 0 && wrote < 3000, "a batch of the changed lines: {wrote} bytes");
-        snaps.push((std::fs::metadata(dir.join(JOURNAL_FILE)).unwrap().len() as usize, loaded(&st), seen()));
+        assert_eq!(seen(), seen0, "the seen file is not written between compactions");
+        snaps.push((std::fs::metadata(dir.join(JOURNAL_FILE)).unwrap().len() as usize, loaded(&st)));
     }
     let journal = std::fs::read(dir.join(JOURNAL_FILE)).unwrap();
     let text = String::from_utf8(journal.clone()).unwrap();
     assert!(!text.contains("sess-quiet"), "an unchanged log is not journaled");
-    assert!(text.contains("\nU\t") && text.contains("\nM\n") && text.matches("\nE\t").count() == 4, "{text}");
+    assert!(text.contains("\nU\t") && text.contains("\nM\n") && text.matches("\nK\t").count() == 4 && text.matches("\nE\t").count() == 4, "{text}");
     let total = out_total(&tr);
     let last = snaps.last().unwrap().1.clone();
     assert_eq!(last.0, tr.days, "a start replays the journal");
     drop(tr);
 
     // the state as each prefix of the journal leaves it, then reading on
-    // (a crash in a batch's append comes before that save's seen keys)
+    // (the seen file as it is: the keys of a batch left out go with it)
     let check = |what: &str, journal: &[u8], k: usize| {
         let want = &snaps[k];
         std::fs::write(dir.join(JOURNAL_FILE), journal).unwrap();
-        std::fs::write(dir.join(SEEN_FILE), &want.2).unwrap();
+        assert_eq!(seen(), seen0);
         assert_eq!(loaded(&st), want.1, "{what}");
         let mut tr = Tracker::new(opts(&st));
         tr.pass(t + 5);
@@ -2453,13 +2460,14 @@ fn the_journal_replays_and_survives_crashes() {
 
     // a torn tail is cut off by the next save (a compaction)
     std::fs::write(dir.join(JOURNAL_FILE), &journal[..journal.len() - 3]).unwrap();
-    std::fs::write(dir.join(SEEN_FILE), &snaps[3].2).unwrap();
     let mut tr = Tracker::new(opts(&st));
     tr.pass(t + 5);
     tr.dirty = true;
     tr.save(t + 5);
-    assert!(String::from_utf8_lossy(&std::fs::read(dir.join(STATE_FILE)).unwrap()).contains("\nG\t2\n"));
+    assert!(String::from_utf8_lossy(&std::fs::read(dir.join(STATE_FILE)).unwrap()).contains("\nG\t2\t"));
     assert_eq!(std::fs::read_to_string(dir.join(JOURNAL_FILE)).unwrap(), format!("{}G\t2\n", header()));
+    // the accepted batches' keys are in the seen file now
+    assert!(seen().len() > seen0.len());
     let compacted = loaded(&st);
     assert_eq!(out_total(&tr), total);
     // a crash after a compaction's state file, before its new journal:
@@ -2493,4 +2501,91 @@ fn the_journal_replays_and_survives_crashes() {
     let recent = local_day_back(t + 86410, RECENT_DAYS - 1);
     let want: u64 = tr.days.iter().filter(|((d, ..), _)| *d >= recent).map(|(_, r)| r.u.out).sum();
     assert!(want > 0 && out as u64 == want, "{want}: {js}");
+}
+
+/// A start on a later day than the state file's compaction compacts at the
+/// first save (rows that left the recent days are only in the days file
+/// from then on), and the day comes from the state file, not the start.
+#[test]
+fn a_restart_on_a_later_day_compacts() {
+    let st = setup();
+    let now = sys::now();
+    let dir = st.data.join("agents");
+    let cl = st.home.join(".claude/projects/-nonexistent-u-proj/sess-a.jsonl");
+    append(&cl, &claude_line(now - 60, "0", 10));
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(now);
+    tr.save(now);
+    append(&cl, &claude_line(now - 30, "1", 10));
+    tr.pass(now + 1);
+    tr.save(now + 1);
+    let generation = tr.generation;
+    drop(tr);
+    // the same, started again later today: the journal goes on
+    let mut tr = Tracker::new(opts(&st));
+    append(&cl, &claude_line(now, "2", 10));
+    tr.pass(now + 2);
+    tr.save(now + 2);
+    assert_eq!(tr.generation, generation, "journaled");
+    drop(tr);
+    // the state file as written yesterday
+    let text = std::fs::read_to_string(dir.join(STATE_FILE)).unwrap();
+    let yesterday = local_day(now - 86400);
+    std::fs::write(dir.join(STATE_FILE), text.replace(&format!("\t{}\n", local_day(now)), &format!("\t{yesterday}\n"))).unwrap();
+    let mut tr = Tracker::new(opts(&st));
+    append(&cl, &claude_line(now, "3", 10));
+    tr.pass(now + 3);
+    tr.save(now + 3);
+    assert_eq!(tr.generation, generation + 1, "compacted");
+}
+
+/// `compact_now` (before `agents-backfill` edits the state file) fails
+/// when a newer build's files are there (left as they are) or nothing can
+/// be written; `logical_state` gives a dry run a compacted copy and leaves
+/// the agents directory as it was.
+#[test]
+fn backfill_reads_the_journal_and_refuses_newer_files() {
+    let st = setup();
+    let now = sys::now();
+    let dir = st.data.join("agents");
+    let cl = st.home.join(".claude/projects/-nonexistent-u-proj/sess-a.jsonl");
+    append(&cl, &claude_line(now - 60, "0", 10));
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(now);
+    tr.save(now);
+    append(&cl, &claude_line(now - 30, "1", 7));
+    tr.pass(now + 1);
+    tr.save(now + 1);
+    let days = tr.days.clone();
+    drop(tr);
+    let snapshot = || STATE_FILES.map(|n| std::fs::read(dir.join(n)).ok());
+    let before = snapshot();
+    assert!(parse_state(&std::fs::read_to_string(dir.join(STATE_FILE)).unwrap()).days != days, "the state file alone is behind");
+    let cfg = crate::config::Config { data_dir: st.data.clone(), ..Default::default() };
+    // a dry run: a compacted copy, nothing written here
+    let (sdir, copy) = backfill::logical_state(&cfg, &dir, false).unwrap();
+    assert_ne!(sdir, dir);
+    assert_eq!(parse_state(&std::fs::read_to_string(sdir.join(STATE_FILE)).unwrap()).days, days);
+    drop(copy);
+    assert!(!sdir.exists());
+    assert_eq!(snapshot(), before);
+    // --apply: compacted in place
+    let (sdir, copy) = backfill::logical_state(&cfg, &dir, true).unwrap();
+    assert!(sdir == dir && copy.is_none());
+    assert_eq!(parse_state(&std::fs::read_to_string(dir.join(STATE_FILE)).unwrap()).days, days);
+    // a newer build's journal: refused, nothing written
+    std::fs::write(dir.join(JOURNAL_FILE), "bedside-agents 3\nG\t9\n").unwrap();
+    let before = snapshot();
+    for apply in [false, true] {
+        let e = backfill::logical_state(&cfg, &dir, apply).err().expect("refused");
+        assert!(e.to_string().contains("newer than this build's"), "{e}");
+    }
+    let mut tr = Tracker::new(Opts { dir: dir.clone(), ..opts(&st) });
+    assert!(tr.compact_now().is_err());
+    assert_eq!(snapshot(), before);
+    // nowhere to write
+    let file = st.data.join("a-file");
+    std::fs::write(&file, "x").unwrap();
+    let mut tr = Tracker::new(Opts { dir: file.join("agents"), ..opts(&st) });
+    assert!(tr.compact_now().is_err());
 }

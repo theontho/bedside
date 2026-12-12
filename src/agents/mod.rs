@@ -65,6 +65,8 @@ pub const JOURNAL_FILE: &str = "journal";
 /// when old ones are forgotten (at most daily): the state file stays small
 /// and is not rewritten for them every few minutes.
 pub const SEEN_FILE: &str = "seen";
+/// Every file of the agents' state (a newer build's are all left alone).
+pub const STATE_FILES: [&str; 5] = [STATE_FILE, COLD_FILE, DAYS_FILE, SEEN_FILE, JOURNAL_FILE];
 /// Per-day rows (`D` lines) older than the last three days: rewritten only
 /// when one of them changes (a day ends, a backfill, the retention), so a
 /// year of them does not ride along in every state file write.
@@ -278,10 +280,16 @@ pub struct Tracker {
     /// the state file as last written
     journal_len: u64,
     state_len: u64,
-    /// the local day of the last compaction; a compaction is due (logs
-    /// left the state file, or the journal has a torn tail)
+    /// the local day of the last compaction (the state file's `G` line); a
+    /// compaction is due (logs left the state file, or the journal has a
+    /// torn tail)
     compact_day: String,
     compact_due: bool,
+    /// Claude response keys in the journal (`K` lines), not yet in the seen
+    /// file: it gets them at the next compaction, before the state file, so
+    /// it never holds a key whose response the state file and the accepted
+    /// journal have not counted
+    journal_keys: Vec<(u64, i64)>,
     /// recent day rows, and the hash of the `P`, `L` and `O` lines, as the
     /// state file and journal hold them
     saved_days: BTreeMap<DayKey, DayRow>,
@@ -469,6 +477,7 @@ impl Tracker {
             state_len: 0,
             compact_day: String::new(),
             compact_due: false,
+            journal_keys: Vec::new(),
             saved_days: BTreeMap::new(),
             saved_misc: 0,
             state_bytes: 0,
@@ -1640,7 +1649,10 @@ impl Tracker {
 
     // ------------------------------------------------------------ state
 
-    pub fn save(&mut self, now: i64) {
+    /// Write what changed (see `compact`, `append_journal`). False: it
+    /// could not be written (it is tried again), or a newer build's files
+    /// are left as they are.
+    pub fn save(&mut self, now: i64) -> bool {
         let cutoff = local_day(now - self.o.retention);
         let before = self.days.len();
         self.days.retain(|(d, ..), _| *d >= cutoff);
@@ -1655,7 +1667,7 @@ impl Tracker {
             self.seen.fresh.clear();
             self.dirty = false;
             self.last_save_t = now;
-            return;
+            return false;
         }
         // first: a log moved to the cold file leaves the state file after
         // it is written there
@@ -1664,12 +1676,12 @@ impl Tracker {
         self.save_old_days(&recent);
         let today = local_day(now);
         let compact = self.compact_due || self.journal_len == 0 || self.compact_day != today || self.journal_len > self.state_len.max(64 << 10);
-        let ok = if compact { self.compact(&today, &recent) } else { self.append_journal(&recent) };
+        let ok = if compact { self.compact(now, &today, &recent) } else { self.append_journal(&recent) };
         if ok {
             self.dirty = false;
         }
-        self.save_seen(now);
         self.last_save_t = now;
+        ok
     }
 
     /// A log's lines in the state file and journal: its `F` line, and its
@@ -1735,12 +1747,17 @@ impl Tracker {
     /// Write the whole state file, under a new generation, then start an
     /// empty journal of that generation (a crash between the two leaves a
     /// journal of the old one, which is not read).
-    fn compact(&mut self, today: &str, recent: &str) -> bool {
+    fn compact(&mut self, now: i64, today: &str, recent: &str) -> bool {
+        // the journal's response keys go to the seen file first: a crash
+        // after it leaves the journal they came from still valid
+        if !self.save_seen(now) {
+            return false;
+        }
         let generation = self.generation + 1;
         let hot = self.files.iter().filter(|f| !f.cold).count();
         let mut s = String::with_capacity(hot * 320 + self.days.len() * 96 + 64);
         s.push_str(&header());
-        let _ = writeln!(s, "G\t{generation}");
+        let _ = writeln!(s, "G\t{generation}\t{today}");
         for f in self.files.iter().filter(|f| !f.cold) {
             Self::log_lines(&mut s, f);
         }
@@ -1792,6 +1809,9 @@ impl Tracker {
             b.push_str("M\n");
             b.push_str(&line);
         }
+        // the Claude responses counted by these lines: a batch left out
+        // (torn, damaged) leaves its keys out with its offsets
+        write_seen(&mut b, &self.seen.fresh);
         if b.is_empty() {
             return true;
         }
@@ -1820,6 +1840,7 @@ impl Tracker {
             self.saved_days.insert(k.clone(), r.clone());
         }
         self.saved_misc = misc;
+        self.journal_keys.append(&mut self.seen.fresh);
         true
     }
 
@@ -1875,11 +1896,12 @@ impl Tracker {
         }
     }
 
-    /// The counted Claude responses: new ones appended to the seen file;
-    /// the whole file rewritten after forgetting old ones (at most daily,
-    /// and not while a backlog is read: its old responses may still be
-    /// copied by a later log) or when it was never written.
-    fn save_seen(&mut self, now: i64) {
+    /// The counted Claude responses (at a compaction): the journal's and
+    /// new ones appended to the seen file; the whole file rewritten after
+    /// forgetting old ones (at most daily, and not while a backlog is
+    /// read: its old responses may still be copied by a later log) or when
+    /// it was never written.
+    fn save_seen(&mut self, now: i64) -> bool {
         let backlog = self.files.iter().any(|f| f.off < f.size);
         let mut full = !self.seen_written;
         if !backlog && now - self.seen_pruned_t >= 86400 {
@@ -1891,17 +1913,27 @@ impl Tracker {
             let mut s = header();
             write_seen(&mut s, &all);
             sys::mkdirp(&self.o.dir).is_ok() && sys::write_atomic(&self.o.dir, SEEN_FILE, s.as_bytes()).is_ok()
-        } else if self.seen.fresh.is_empty() {
+        } else if self.seen.fresh.is_empty() && self.journal_keys.is_empty() {
             true
         } else {
             let mut s = String::new();
+            write_seen(&mut s, &self.journal_keys);
             write_seen(&mut s, &self.seen.fresh);
-            std::fs::OpenOptions::new().append(true).open(self.o.dir.join(SEEN_FILE)).and_then(|mut f| std::io::Write::write_all(&mut f, s.as_bytes())).is_ok()
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(self.o.dir.join(SEEN_FILE))
+                .and_then(|mut f| {
+                    std::io::Write::write_all(&mut f, s.as_bytes())?;
+                    sys::fsync(&f)
+                })
+                .is_ok()
         };
         if ok {
             self.seen_written = true;
             self.seen.fresh.clear();
+            self.journal_keys.clear();
         }
+        ok
     }
 
     fn load(&mut self) {
@@ -1954,6 +1986,8 @@ impl Tracker {
             self.compact_due = torn;
         }
         self.generation = st.generation;
+        self.compact_day = std::mem::take(&mut st.compact_day);
+        self.journal_keys = std::mem::take(&mut st.journal_keys);
         self.state_len = text.len() as u64;
         self.days.extend(st.days);
         self.limits = st.limits;
@@ -1986,11 +2020,10 @@ impl Tracker {
             }
         }
         self.spark = st.spark;
-        // the journal goes on from here (the day's compaction is done)
+        // the journal goes on from here (a compaction on another day than
+        // the state file's comes at the first save)
         if self.journal_len > 0 {
-            let now = sys::now();
-            self.compact_day = local_day(now);
-            self.mark_saved(&local_day_back(now, RECENT_DAYS - 1));
+            self.mark_saved(&local_day_back(sys::now(), RECENT_DAYS - 1));
         }
     }
 
@@ -2001,9 +2034,18 @@ impl Tracker {
 
     /// Fold the journal into the state file now (`agents-backfill`, which
     /// edits the state file's lines, with the daemon stopped).
-    pub fn compact_now(&mut self) {
+    /// Fails when it could not be written, or when a newer build's files
+    /// are there (they are left as they are).
+    pub fn compact_now(&mut self) -> std::io::Result<()> {
+        if let Some(why) = &self.unsaved {
+            return Err(std::io::Error::other(why.clone()));
+        }
         self.compact_due = true;
-        self.save(sys::now());
+        if self.save(sys::now()) && !self.compact_due {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!("could not write {}", self.o.dir.join(STATE_FILE).display())))
+        }
     }
 
     pub fn shutdown(&mut self) {
@@ -2277,8 +2319,12 @@ pub struct State {
     pub minutes: Vec<(PathBuf, u64, Minutes)>,
     /// `P` line: the host's per-minute tokens
     pub spark: Minutes,
-    /// `G` line: the state file's generation (its journal's must match)
+    /// `G` line: the state file's generation (its journal's must match),
+    /// and the local day it was written
     pub generation: u64,
+    pub compact_day: String,
+    /// `K` lines of the journal's accepted batches
+    pub journal_keys: Vec<(u64, i64)>,
     /// an `M` line: the `P`, `L` and `O` lines that follow are all of them
     pub misc: bool,
 }
@@ -2337,6 +2383,10 @@ fn merge_state(st: &mut State, b: State) {
         }
     }
     st.days.extend(b.days);
+    for (h, t) in b.seen.keys {
+        st.seen.keys.insert(h, t);
+        st.journal_keys.push((h, t));
+    }
     if b.misc {
         st.limits = b.limits;
         st.opencode = b.opencode;
@@ -2530,7 +2580,10 @@ pub fn parse_state(text: &str) -> State {
                 st.minutes.push((PathBuf::from(path), head, read_minutes(f[3])));
             }
             Some("P") if f.len() == 2 => st.spark = read_minutes(f[1]),
-            Some("G") if f.len() == 2 => st.generation = unum(1).unwrap_or(0),
+            Some("G") if f.len() >= 2 => {
+                st.generation = unum(1).unwrap_or(0);
+                st.compact_day = f.get(2).map_or(String::new(), |d| d.to_string());
+            }
             Some("M") if f.len() == 1 => st.misc = true,
             Some("K") if f.len() == 3 => {
                 let Some(day) = num(1) else { continue };

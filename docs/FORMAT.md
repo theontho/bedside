@@ -387,8 +387,8 @@ first; today's `.vjs`, this month's `.jsonl`, the newest of each and
 ## Coding-agent state (`agents/state`)
 
 Text, written atomically at a compaction (below). The first line is
-`bedside-agents 2`, the second `G generation` (a number raised at each
-compaction); then tab-separated lines (strings are JSON strings):
+`bedside-agents 2`, the second `G generation day` (a number raised at
+each compaction, and the local day it was written); then tab-separated lines (strings are JSON strings):
 
 - `F kind dev ino offset mtime last_day last_minute path ctx`: one per
   session log: the identity and the offset of the first byte not yet
@@ -424,9 +424,11 @@ compaction); then tab-separated lines (strings are JSON strings):
 and at shutdown, only what changed since the last save is appended to
 `agents/journal` (and fsync'ed): the `F` and `S` lines of the logs that
 changed, the changed `D` rows of the last three days with their `U` lines,
-and, when any of them changed, an `M` line followed by every `P`, `L` and
-`O` line (they replace the earlier ones). The file starts with the same
-first line and the `G` line of the state file it completes; then batches,
+when any of them changed, an `M` line followed by every `P`, `L` and
+`O` line (they replace the earlier ones), and the `K` lines of the Claude
+responses counted since the last save (see `agents/seen`). The file starts
+with the same first line and `G generation` of the state file it
+completes; then batches,
 one per save, each ended by `E lines hash`: the number of lines before it
 in the batch and the hex FNV-1a 64-bit hash of their bytes. Loading reads
 the state file, then applies the journal's batches in order (a later line
@@ -435,23 +437,28 @@ replaces an earlier one of the same log or day row). A batch without its
 the replay: it and anything after it are ignored, and the next save
 compacts. A journal whose `G` differs from the state file's is not read.
 
-A compaction writes the whole state file (atomically, under the next
-generation), then a new journal with only its two header lines, so a
-crash between the two leaves an old-generation journal that is ignored.
-It happens at the first save after a start without a usable journal, at
-the first save of a new local day, when the journal grows past the state
+A compaction appends the journal's `K` lines to `agents/seen`, writes the
+whole state file (atomically, under the next generation), then a new
+journal with only its two header lines, so a crash between them leaves
+an old-generation journal that is ignored. It happens at the first save
+after a start without a usable journal, at the first save on another
+local day than the state file's `G` line (a restart included), when the journal grows past the state
 file (and 64 KiB), when logs leave the state file (moved to `agents/cold`,
 deleted) and when day rows are dropped by the retention.
-`bedside agents-backfill --apply` compacts before it edits the state
-file.
+`bedside agents-backfill` reads the state with the journal folded in: a
+dry run compacts a copy, `--apply` compacts in place before it edits the
+state file, and either stops before writing anything when a file is a
+newer build's or the compaction fails.
 
 Claude responses already counted are in `agents/seen`, the same header and
 `K day hashes` lines, so a copy of one in another log (a forked or resumed
 subagent, a session moved to the background) is not counted again. `day`
 is the Unix time of the UTC day of the response; `hashes` is a
 comma-separated list of hex FNV-1a 64-bit hashes of
-`<message id>/<request id>`. New keys are appended at each save; the file
-is rewritten when keys older than 7 days are dropped (at most daily). An
+`<message id>/<request id>`. New keys go into the journal with the
+offsets that counted them, and are appended here at the next compaction
+(a journal batch left out takes its keys with it, so its responses are
+counted when read again); the file is rewritten when keys older than 7 days are dropped (at most daily). An
 older version kept the `K` lines in `agents/state`; they are read from
 there and moved.
 
