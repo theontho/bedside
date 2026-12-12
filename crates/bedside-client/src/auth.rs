@@ -99,7 +99,8 @@ pub enum KeyError {
         /// its permission bits
         mode: u32,
     },
-    /// the file could not be read, or is over 64 KiB
+    /// the file could not be read, or is over 64 KiB; displays as
+    /// "cannot read PATH", the error is its source
     Io {
         /// the file
         path: PathBuf,
@@ -163,7 +164,7 @@ impl fmt::Display for KeyError {
             KeyError::NotPrivate { path, mode } => {
                 write!(f, "{} is readable by others (mode {mode:03o}); run: chmod 600 {}", path.display(), path.display())
             }
-            KeyError::Io { path, source } => write!(f, "{}: {source}", path.display()),
+            KeyError::Io { path, .. } => write!(f, "cannot read {}", path.display()),
             KeyError::NotUtf8(p) => write!(f, "{}: not UTF-8", p.display()),
             KeyError::Invalid { origin: None, reason } => write!(f, "{reason}"),
             KeyError::Invalid { origin: Some(KeyOrigin::File(p)), reason } => write!(f, "{}: {reason}", p.display()),
@@ -452,7 +453,7 @@ pub fn run(mut cn: Conn, mut hs: Handshake, timeout: Option<Duration>) -> Result
     use crate::conn::Fill;
     let mut b = Vec::new();
     Handshake::hello(&mut b);
-    cn.send(&b)?;
+    cn.send_req(&b)?;
     // a deadline past what Instant holds is no deadline
     let until = timeout.and_then(|t| Instant::now().checked_add(t));
     loop {
@@ -460,7 +461,7 @@ pub fn run(mut cn: Conn, mut hs: Handshake, timeout: Option<Duration>) -> Result
             let mut out = Vec::new();
             match hs.on_frame(ty, &p, &mut out)? {
                 Some(_) => return Ok(cn),
-                None if !out.is_empty() => cn.send(&out)?,
+                None if !out.is_empty() => cn.send_req(&out)?,
                 None => {}
             }
         }
@@ -475,7 +476,7 @@ pub fn run(mut cn: Conn, mut hs: Handshake, timeout: Option<Duration>) -> Result
             None => None,
         };
         if cn.fill(left)? == Fill::Eof {
-            return Err(ConnError::Closed);
+            return Err(cn.eof_error());
         }
     }
 }

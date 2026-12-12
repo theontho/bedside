@@ -16,6 +16,30 @@ pub fn ms(n: u64) -> Option<Duration> {
     Some(Duration::from_millis(n))
 }
 
+/// An error and its causes, as one line: "auth failed: token rejected
+/// (...)". bedside-client's errors display their own text only and carry
+/// the cause as their `source()`.
+pub fn why(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut s = e.to_string();
+    let mut cause = e.source();
+    while let Some(c) = cause {
+        s.push_str(": ");
+        s.push_str(&c.to_string());
+        cause = c.source();
+    }
+    s
+}
+
+/// [`why`] for a connection error, with an I/O error as itself (no
+/// "connection to the daemon failed" in front: the messages that show it
+/// say which daemon was not reached).
+pub fn conn_why(e: &ConnError) -> String {
+    match e {
+        ConnError::Io(e) => why(e),
+        e => why(e),
+    }
+}
+
 /// Parse an address as `--host`, `[hosts]` and `--socket` give it
 /// (bedside_client::Addr's rules).
 pub fn addr(s: &str) -> io::Result<Addr> {
@@ -75,5 +99,26 @@ pub fn stdio_bridge(socket: &str) -> io::Result<()> {
         };
         stdout.write_all(&buf[..n])?;
         stdout.flush()?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bedside_client::{AuthError, ServerError};
+
+    /// bedside prints a client error with its causes, as it did before
+    /// the client crate moved them to `source()`.
+    #[test]
+    fn errors_print_with_their_causes() {
+        let refused = || io::Error::new(io::ErrorKind::ConnectionRefused, "refused");
+        assert_eq!(conn_why(&ConnError::Io(refused())), "refused");
+        assert_eq!(why(&ConnError::Io(refused())), "connection to the daemon failed: refused");
+        assert_eq!(conn_why(&ConnError::Server(ServerError::ReloadFailed)), "server error: ReloadFailed");
+        assert_eq!(why(&AuthError::Rejected), "token rejected (unknown name, wrong or revoked secret)");
+        assert_eq!(conn_why(&ConnError::Timeout), "timed out waiting for the daemon");
+        // through an io::Error, as `bedside summary --host` returns it
+        let e: io::Error = ConnError::Auth(AuthError::Rejected).into();
+        assert_eq!(why(&e), "auth failed: token rejected (unknown name, wrong or revoked secret)");
     }
 }

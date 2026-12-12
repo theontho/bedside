@@ -77,7 +77,7 @@ impl<'a> Source<'a> {
             }
             Err(e) => {
                 if let proto::ConnError::Auth(m) = &e {
-                    elog!("{addr}: auth failed: {m}");
+                    elog!("{addr}: auth failed: {}", proto::why(m));
                     return Err(io::Error::new(io::ErrorKind::InvalidInput, "AuthFailed"));
                 }
                 if host.is_some() {

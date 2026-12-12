@@ -190,7 +190,7 @@ impl<'c> State<'c> {
         let r = proto::open(&addr).map_err(ConnError::Io).and_then(|mut c| c.request(&b, resp::RELOADED, proto::ms(3000)));
         self.storage.msg = match r {
             Ok(_) => format!("saved to {}; the daemon reloaded it", path.display()),
-            Err(e) => format!("saved to {}; daemon not reached ({e}): applies when it starts", path.display()),
+            Err(e) => format!("saved to {}; daemon not reached ({}): applies when it starts", path.display(), proto::conn_why(&e)),
         };
         // the daemon's info has the new figures within a minute; ask now
         self.info_refresh_soon();

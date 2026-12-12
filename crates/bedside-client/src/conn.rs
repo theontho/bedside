@@ -39,8 +39,9 @@ impl CancelHandle {
     /// Shut the connection down in both directions: a call blocked on it
     /// (in [`Conn::fill`], a [`Client`](crate::Client) request,
     /// [`Subscription::next`](crate::Subscription::next)) returns at once
-    /// with [`ConnError::Closed`] (or an I/O error), and so does every
-    /// later one. The connection cannot be used again; open a new one.
+    /// with [`ConnError::Closed`] (or an I/O error; over a child process,
+    /// [`ConnError::Exited`] if the child ends within 200 ms), and so does
+    /// every later one. The connection cannot be used again; open a new one.
     pub fn cancel(&self) -> io::Result<()> {
         self.0.shutdown_both()
     }
@@ -87,9 +88,47 @@ impl Conn {
         self.stream.as_raw_fd()
     }
 
+    /// The error for the end of the connection ([`Fill::Eof`]): over a
+    /// child process ([`Client::over_command`](crate::Client::over_command))
+    /// that has exited, or exits within 200 ms, [`ConnError::Exited`] with
+    /// its status; otherwise [`ConnError::Closed`].
+    pub fn eof_error(&self) -> ConnError {
+        if let Stream::Child(c) = &self.stream {
+            let until = std::time::Instant::now() + Duration::from_millis(200);
+            loop {
+                match c.try_wait() {
+                    Ok(Some(st)) => return ConnError::Exited(st),
+                    Ok(None) if std::time::Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
+                    _ => break,
+                }
+            }
+        }
+        ConnError::Closed
+    }
+
     /// Write `data` (whole frames) to the connection.
     pub fn send(&mut self, data: &[u8]) -> io::Result<()> {
         self.stream.write_all(data)
+    }
+
+    /// [`Conn::send`] for a request: a write that fails because the other
+    /// end is gone is [`ConnError::Exited`] when a child process
+    /// transport has exited, as the read would have found.
+    pub(crate) fn send_req(&mut self, data: &[u8]) -> Result<(), ConnError> {
+        self.send(data).map_err(|e| self.io_error(e))
+    }
+
+    /// The error for a failed read or write: one that says the other end
+    /// is gone (a broken pipe, or a reset: a Unix socket closed with unread
+    /// data in it resets on Linux) is [`ConnError::Exited`] over a child
+    /// that has exited; any other is [`ConnError::Io`].
+    fn io_error(&self, e: io::Error) -> ConnError {
+        if matches!(e.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted)
+            && let exited @ ConnError::Exited(_) = self.eof_error()
+        {
+            return exited;
+        }
+        e.into()
     }
 
     /// The next complete buffered frame (type, payload slice), if any, without allocating.
@@ -141,7 +180,7 @@ impl Conn {
                 Ok(Fill::Ready)
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted || e.kind() == io::ErrorKind::WouldBlock => Ok(Fill::Ready),
-            Err(e) => Err(e.into()),
+            Err(e) => Err(self.io_error(e)),
         }
     }
 
@@ -154,7 +193,8 @@ impl Conn {
 
     /// Wait for a frame of any type in `want`; returns its type and
     /// payload. An `E` frame is the error it names ([`ConnError::Server`],
-    /// or [`ConnError::Auth`] for the handshake's names). Timeout as for
+    /// or [`ConnError::Auth`] for the handshake's names); the end of the
+    /// connection is [`Conn::eof_error`]. Timeout as for
     /// [`Conn::await_frame`].
     pub fn await_any(&mut self, want: &[u8], timeout: Option<Duration>) -> Result<(u8, Vec<u8>), ConnError> {
         loop {
@@ -168,7 +208,7 @@ impl Conn {
             }
             match self.fill(timeout)? {
                 Fill::Ready => {}
-                Fill::Eof => return Err(ConnError::Closed),
+                Fill::Eof => return Err(self.eof_error()),
                 Fill::WouldBlock => return Err(ConnError::Timeout),
             }
         }
@@ -176,7 +216,7 @@ impl Conn {
 
     /// Send a request and wait for its response payload.
     pub fn request(&mut self, frame: &[u8], want: u8, timeout: Option<Duration>) -> Result<Vec<u8>, ConnError> {
-        self.send(frame)?;
+        self.send_req(frame)?;
         self.await_frame(want, timeout)
     }
 }

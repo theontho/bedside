@@ -146,11 +146,13 @@ fn client_over_connect_stdio() {
     let _d = start_daemon(&s.0);
     exercise(Client::over_command(stdio_command(&s.0)).unwrap());
 
-    // a command that ends at once (no daemon on that socket): Closed
+    // a command that ends at once (no daemon on that socket): Exited,
+    // with its failure status
     let mut cmd = Command::new(bin());
     cmd.args(["connect", "--stdio", "--socket", s.0.join("nothing-here").to_str().unwrap()]).stderr(Stdio::null());
     let mut c = Client::over_command(cmd).unwrap();
-    assert!(matches!(c.info(), Err(ConnError::Closed) | Err(ConnError::Io(_))));
+    let e = c.info().err().unwrap();
+    assert!(matches!(&e, ConnError::Exited(st) if !st.success()), "{e:?}");
 
     // a command that does not exist: the spawn fails
     let e = Client::over_command(Command::new(s.0.join("no-such-program"))).err().unwrap();

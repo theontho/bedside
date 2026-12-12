@@ -359,7 +359,7 @@ pub(crate) fn parse_args(list: &[String]) -> Result<Args, String> {
 
 fn fail(e: std::io::Error) -> ! {
     if e.kind() != std::io::ErrorKind::InvalidInput {
-        elog!("{e}");
+        elog!("{}", proto::why(&e));
     }
     exit(1);
 }
