@@ -738,7 +738,13 @@ impl<'c> State<'c> {
             self.set_status(format_args!("fleet view: {}", crate::features::NO_NET));
             return;
         }
-        let f = self.fleet.get_or_insert_with(|| Box::new(fleet::Fleet::new(&self.hosts)));
+        let f = self.fleet.get_or_insert_with(|| {
+            let mut f = Box::new(fleet::Fleet::new(&self.hosts));
+            if self.discover {
+                f.set_browse(&self.cfg.discovery);
+            }
+            f
+        });
         f.open();
         self.show_fleet = true;
     }

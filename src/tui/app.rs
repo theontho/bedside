@@ -237,6 +237,7 @@ impl App<'_> {
                 if f.tick() && show_fleet {
                     dirty = true;
                 }
+                self.st.hosts.extend(f.take_added());
             }
             if net & (crate::sys::POLLIN | crate::sys::POLLHUP) != 0
                 && let Some(cn) = self.st.conn.as_mut()
@@ -315,6 +316,7 @@ impl App<'_> {
             let sub = st.fleet_sub();
             if let Some(f) = st.fleet.as_mut() {
                 f.gather(3000);
+                st.hosts.extend(f.take_added());
                 if sub != fleet::Sub::Cards {
                     f.gather_sub(sub, 3000, st.look.opts(), st.privacy);
                 }
@@ -530,6 +532,7 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
             }
         }
     }
+    st.discover = opts.discover || cfg.discovery.browse;
     if opts.fleet {
         st.toggle_fleet();
     }

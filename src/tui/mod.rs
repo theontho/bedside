@@ -90,6 +90,9 @@ pub struct Opts {
     pub style: Option<String>,
     /// --fleet: start in the fleet view.
     pub fleet: bool,
+    /// --discover: the fleet view looks for daemons on the local network
+    /// (as `[discovery] browse = true`).
+    pub discover: bool,
     /// --privacy 1|2 (p cycles it).
     pub privacy: u8,
     /// --no-mouse: no mouse reporting (config `mouse = false` too).
@@ -115,6 +118,9 @@ pub(crate) struct State<'c> {
     conn: Option<Conn>,
     hosts: Vec<Host>,
     host_i: usize,
+    /// the fleet view looks for daemons on the local network
+    /// (`[discovery] browse`, `--discover`)
+    discover: bool,
     h_cpu: Hist,
     h_gpu: [Hist; MAX_GPUS],
     h_watts: Hist,
@@ -285,6 +291,7 @@ impl<'c> State<'c> {
             conn: None,
             hosts: Vec::new(),
             host_i: 0,
+            discover: false,
             h_cpu: Hist::default(),
             h_gpu: Default::default(),
             h_watts: Hist::default(),

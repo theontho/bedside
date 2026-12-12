@@ -638,6 +638,36 @@ Whole-machine power for cost figures is `p.wall` if present, else `p.sys`,
 else `(measured parts + baseline_watts) / psu_efficiency`, where parts are
 `p.apu`, or `p.cpu + p.gpu + p.ane + p.dram`, or `p.pkg + Σ gN.pw + Σ aN.pw`.
 
+## Discovery (DNS-SD)
+
+With `[discovery] advertise = true` (README, "Finding hosts on the
+network") a daemon with a TCP listener beyond loopback answers multicast
+DNS queries (RFC 6762) for the DNS-SD service type `_bedside._tcp.local`
+(RFC 6763) on UDP port 5353, IPv4 group 224.0.0.251. It answers only:
+no announcements, probes or goodbyes. An answer holds four records and
+nothing else:
+
+| Record | Name | Data |
+|---|---|---|
+| PTR | `_bedside._tcp.local` | `NAME._bedside._tcp.local` |
+| SRV | `NAME._bedside._tcp.local` | priority 0, weight 0, the TCP port, target `TARGET-bedside.local` |
+| TXT | `NAME._bedside._tcp.local` | `proto=3` (the protocol version), `auth=1` (a token is required) or `auth=0` |
+| A | `TARGET-bedside.local` | the listener's IPv4 address if it is bound to one, else the address of the interface that reaches the asker |
+
+`NAME` is the host name or `[discovery] name` (one label, at most 63
+bytes); `TARGET` is it in letters, digits and `-`. A query from a port
+other than 5353 (a "legacy unicast" query, which is what bedside's own
+browser sends) is answered to its address and port, with its id and
+questions repeated and TTLs of 10 s; a question with the QU bit by
+unicast; any other to the group, at most once a second. The PTR's TTL
+is 4500 s and the others' 120 s, with the cache-flush bit. A query that
+lists the PTR among its known answers with over half its TTL left is not
+answered, and at most 20 answers go out a second.
+
+A browser takes a daemon's address from the A record of the SRV's
+target in the same answer, else the answer's source address; a missing
+`auth` counts as `auth=1`.
+
 ## bedside-rapl helper protocol
 
 `bedside-rapl` (installed with `cap_dac_read_search`) talks over its stdin and

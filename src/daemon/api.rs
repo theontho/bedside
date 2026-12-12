@@ -32,7 +32,7 @@ fn text_frame(buf: &mut String, out: &mut Vec<u8>, ty: u8, f: impl FnOnce(&mut S
 /// Whether a `[api] listen` address only accepts connections from this
 /// machine: a loopback IP or `localhost`. A bare port, a wildcard or a name
 /// that is not `localhost` counts as the network.
-fn loopback_only(addr: &str) -> bool {
+pub(crate) fn loopback_only(addr: &str) -> bool {
     // the same split `listen_tcp` binds with, so both agree on the host
     let (host, _) = proto::split_host_port(addr, proto::PORT_DEFAULT);
     host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())

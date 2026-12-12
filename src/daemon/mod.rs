@@ -24,6 +24,7 @@ mod api;
 mod conn;
 
 use api::auth_setup;
+pub(crate) use api::loopback_only;
 use conn::{Client, Listener, listen_local, listen_tcp, sweep_idle};
 
 use crate::sys::VERSION;
@@ -585,9 +586,43 @@ pub fn main(cfg: &Config) -> io::Result<()> {
     if !cfg.listen.is_empty() {
         elog!("TCP API auth: {}", d.auth_mode().name());
     }
+    // [discovery] advertise: answered on a thread of its own while the
+    // daemon runs (src/discovery.rs)
+    let _ad = advertise(cfg, d.auth_mode() == crate::auth::Mode::Required);
     d.run()?;
     elog!("stopping after {} samples (avg {} us/sample)", d.ticks, d.sample_ns_total.checked_div(d.ticks).unwrap_or(0) / 1000);
     Ok(())
+}
+
+/// Start answering discovery queries when `[discovery] advertise` is on
+/// (fit_config switched it off without the net feature).
+fn advertise(cfg: &Config, auth: bool) -> Option<crate::discovery::Responder> {
+    if !cfg.discovery.advertise {
+        return None;
+    }
+    let ad = match crate::discovery::ad_for(cfg, auth) {
+        Ok(ad) => ad,
+        Err(e) => {
+            elog!("warning: {e}");
+            return None;
+        }
+    };
+    match crate::discovery::advertise(ad.clone()) {
+        Ok(r) => {
+            elog!(
+                "discovery: answering queries for {} on the local network as \"{}\" (port {}, auth {})",
+                crate::discovery::SERVICE,
+                ad.name,
+                ad.port,
+                if ad.auth { "required" } else { "off" }
+            );
+            Some(r)
+        }
+        Err(e) => {
+            elog!("warning: discovery: cannot share UDP port 5353 for multicast DNS: {e}; not advertised");
+            None
+        }
+    }
 }
 
 // ---------------------------------------------------------------- fuzzing
