@@ -557,6 +557,9 @@ pub fn connect(addr: &str) -> io::Result<Stream> {
     if crate::sys::is_socket_path(path) {
         return LocalStream::connect(path).map(Stream::Local);
     }
+    if !cfg!(feature = "net") {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, crate::features::NO_NET));
+    }
     let (host, port) = split_host_port(addr, PORT_DEFAULT);
     let mut last = io::Error::new(io::ErrorKind::NotFound, "no address");
     for sa in (host.as_str(), port).to_socket_addrs()? {

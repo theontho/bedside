@@ -1,13 +1,15 @@
 //! `bedside daemon`: sample every interval, append to the store, serve the
 //! read-only API on a Unix socket and optional TCP listeners.
-use crate::agents;
 use crate::auth::{self, Mode};
 use crate::budget;
 use crate::codec::{MISSING, Put};
 use crate::collect::Collector;
 use crate::config::Config;
+#[cfg(feature = "storage")]
 use crate::db::Db;
-use crate::jobs::Tracker;
+use crate::features::{AgentsTracker, JobsTracker};
+#[cfg(not(feature = "storage"))]
+use crate::live::Db;
 use crate::plug::Plug;
 use crate::procs;
 use crate::proto::{self, resp};
@@ -127,8 +129,8 @@ pub struct Daemon<'a> {
     db: Db,
     col: Collector,
     sample: Sample,
-    jobs: Option<Tracker>,
-    agents: Option<agents::Tracker>,
+    jobs: Option<JobsTracker>,
+    agents: Option<AgentsTracker>,
     plug: Option<Plug>,
     listeners: Vec<Listener>,
     clients: Vec<Client>,
@@ -178,11 +180,14 @@ impl<'a> Daemon<'a> {
         db.budgets = cfg.budgets;
         db.jobs_retention = cfg.jobs_retention;
         let mut reg = Registry::new();
-        let col = Collector::new(&mut reg)?;
+        let mut col = Collector::new(&mut reg)?;
+        // agent process counts only with agent tracking
+        col.set_count_agents(cfg.agents && cfg!(feature = "agents"));
         let plug = if cfg.plug.url.is_empty() { None } else { Plug::new(&cfg.plug, &mut reg).map_err(|e| elog!("plug: {e}")).ok() };
-        let jobs = if cfg.jobs { Some(Tracker::new(cfg)?) } else { None };
-        agents::prices::install(cfg);
-        let agents = cfg.agents.then(|| agents::Tracker::new(agents::Opts::from_config(cfg)));
+        // nothing of a tracker switched off (or not built in) is loaded,
+        // allocated or run
+        let jobs = crate::features::jobs_tracker(cfg)?;
+        let agents = crate::features::agents_tracker(cfg);
         let (mode, tokens) = auth_setup(cfg).map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
         Ok(Daemon {
             cfg,
@@ -242,15 +247,20 @@ impl<'a> Daemon<'a> {
         s += &format!("procs={}\n", self.procs.keys_text());
         if let Some(a) = &self.agents {
             // the daemon answers `g`; the kinds whose logs exist here
-            let k: Vec<&str> = a.kinds_present().iter().map(|k| k.name()).collect();
-            s += &format!("agents={}\n", if k.is_empty() { "none".to_string() } else { k.join(",") });
+            s += &format!("agents={}\n", a.info_value());
         }
         s += &format!("auth={}\n", self.mode.name());
         let now_ns = sys::mono_ns();
         if self.store_info.is_empty() || self.db.sealed != self.store_sealed || now_ns.saturating_sub(self.store_info_ns) >= STORE_INFO_NS {
             self.store_info.clear();
-            let u = budget::usage(&self.db.root, &self.db.tiers, self.db.jobs_retention, &self.db.budgets, sys::now());
-            budget::info_lines(&u, &mut self.store_info);
+            #[cfg(feature = "storage")]
+            {
+                let u = budget::usage(&self.db.root, &self.db.tiers, self.db.jobs_retention, &self.db.budgets, sys::now());
+                budget::info_lines(&u, &mut self.store_info);
+            }
+            // live only: no store.* figures, so clients hide the storage page
+            #[cfg(not(feature = "storage"))]
+            self.db.info_lines(&mut self.store_info);
             self.store_info_ns = now_ns;
             self.store_sealed = self.db.sealed;
         }
@@ -322,6 +332,7 @@ impl<'a> Daemon<'a> {
                 }
             }
         }
+        // without the net feature config::apply has emptied the list
         for addr in &self.cfg.listen {
             match listen_tcp(addr) {
                 Ok(l) => self.listeners.push(Listener::Tcp(l)),
@@ -619,6 +630,7 @@ mod tests {
     /// `l` re-reads [retention] and [budget] from the config file for a
     /// local client, and is refused over TCP; the info advertises the new
     /// figures at once.
+    #[cfg(feature = "storage")]
     #[test]
     fn reload_is_local_only_and_takes_new_retention_and_budgets() {
         let (root, mut cfg) = test_cfg("dreload");

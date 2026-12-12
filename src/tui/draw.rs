@@ -196,6 +196,13 @@ impl State<'_> {
     fn draw_overlays(&mut self, cx: &btop::Ctx, s: &mut Screen) {
         let mut hits = std::mem::take(&mut self.hits);
         if self.show_storage {
+            // the info may say so only after the page opened: then nothing
+            // stays editable
+            if let Some(h) = self.live_only_storage() {
+                self.storage.memory = Some(h);
+                self.storage.base = None;
+                self.storage.edit = None;
+            }
             let figs = storageview::from_info(|k| self.info.get(k).map(str::to_string));
             let local = self.is_local_host() && self.storage.edit.is_some();
             storageview::draw(&self.storage, cx, s, &mut hits, &self.host_name(), local, figs);

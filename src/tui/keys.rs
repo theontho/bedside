@@ -711,6 +711,10 @@ impl<'c> State<'c> {
             }
             return;
         }
+        if !cfg!(feature = "net") {
+            self.set_status(format_args!("fleet view: {}", crate::features::NO_NET));
+            return;
+        }
         let f = self.fleet.get_or_insert_with(|| Box::new(fleet::Fleet::new(&self.hosts)));
         f.open();
         self.show_fleet = true;
