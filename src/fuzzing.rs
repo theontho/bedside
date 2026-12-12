@@ -34,6 +34,7 @@ pub const TARGETS: &[(&str, Target)] = &[
     ("opencode", opencode),
     ("json", json_text),
     ("config", config_text),
+    ("alerts", alerts),
 ];
 
 /// An hour (2026-12-08 10:00 UTC) for the stores' seeds and clocks.
@@ -453,6 +454,17 @@ pub fn config_text(data: &[u8]) {
     assert_eq!(back.budgets.total, Some(20 << 30), "{text}");
 }
 
+/// Alert rules and the alerts history file
+/// ([`crate::alerts::fuzz_input`]): rule lines, a NUL, the file.
+#[cfg(feature = "alerts")]
+pub fn alerts(data: &[u8]) {
+    let dir = Scratch::new("alerts");
+    crate::alerts::fuzz_input(data, &dir.0);
+}
+
+#[cfg(not(feature = "alerts"))]
+pub fn alerts(_: &[u8]) {}
+
 // ---------------------------------------------------------------- seeds
 
 // (the seeds, and the tests over them, use every part: the default build)
@@ -474,6 +486,7 @@ pub fn seeds(target: &str) -> Vec<Vec<u8>> {
         "opencode" => seeds::opencode(),
         "json" => seeds::json(),
         "config" => seeds::config(),
+        "alerts" => seeds::alerts(),
         t => panic!("no target {t}"),
     }
 }
@@ -785,6 +798,20 @@ mod seeds {
         v.push(r#"{"a": [1, 2.5, -3e2, true, null], "b": "x\"é\né😀😀", "c": {}}"#.as_bytes().to_vec());
         v.push(br#"[{"id":"l1","agent":"a","label":"bedside fuzz","pid":42,"cores":4,"mem":4294967296,"granted":1796724000.5}]"#.to_vec());
         v
+    }
+
+    /// The rules of the alert tests and the README, and history files
+    /// as the daemon writes them.
+    pub fn alerts() -> Vec<Vec<u8>> {
+        let rules = "cpu > 90 for 5m clear 80\nfs.*.free%<10% clear 15 for 1m\nhost.*.up < 1 for 2m\nagents.cost.today >= $20\n\
+                     agents.claude.cost.today > 5\ng0.mem% >= 95\nbatt <= 10\ncpu >= 90 clear 90\nmem.avail% < 10 for 2m clear 15\n\
+                     t.* >= 80\nagents.waiting for 2m\nagents.codex.waiting\njobs.done\njobs.gpu.done\ncpu >> 90\ncpu > 90 clear 95\n";
+        let history = "# bedside alerts: active, then cleared (newest first)\n\
+                       state=active\trule=r0\tsubject=cpu\tsince=1796724000\tvalue=95\tpeak=99\tlimit=90\top=>\tnotified=1\tmsg=cpu 95 > 90 for 5m\n\
+                       state=active\trule=gone\tsubject=load1\tsince=1796724010\tvalue=3\tlimit=1\top=>\tmsg=load1 3 > 1\n\
+                       state=cleared\trule=r0\tsubject=cpu\tsince=1796720000\tuntil=1796720900\tvalue=93.5\tpeak=99\tlimit=90\top=>\tmsg=cpu 93.5 > 90; cpu back to 71 after 15m (worst 99)\n\
+                       state=cleared\trule=r12\tsubject=jobs.L7\tsince=1796710000\tuntil=1796713600\tvalue=3600\tnotified=1\tmsg=job train finished after 1h (L7, a1)\n";
+        vec![format!("{rules}\0{history}").into_bytes(), format!("{rules}\0").into_bytes(), format!("busy = cpu\0{history}").into_bytes(), b"cpu > 90".to_vec()]
     }
 
     pub fn config() -> Vec<Vec<u8>> {

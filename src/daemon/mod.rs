@@ -287,13 +287,14 @@ impl<'a> Daemon<'a> {
         self.info = s.into_bytes();
     }
 
-    /// Re-read `[retention]` and `[budget]` from the config file (SIGHUP or
-    /// a local `l` request). The tiers and budgets apply from the next
-    /// retention pass (the hourly seal), jobs' from its next daily pass.
-    /// Every other setting needs a restart.
+    /// Re-read `[retention]`, `[budget]` and `[alerts]` from the config
+    /// file (SIGHUP or a local `l` request). The tiers and budgets apply
+    /// from the next retention pass (the hourly seal), jobs' from its next
+    /// daily pass, the alert rules from the next sample. Every other
+    /// setting needs a restart.
     pub fn reload(&mut self) -> Result<String, String> {
         let path = &self.cfg.config_path;
-        let c = if path.as_os_str().is_empty() {
+        let mut c = if path.as_os_str().is_empty() {
             Config::default()
         } else {
             match crate::config::load(Some(&path.to_string_lossy())) {
@@ -314,11 +315,20 @@ impl<'a> Daemon<'a> {
         if let Some(a) = &mut self.agents {
             a.set_retention(c.agents_retention);
         }
+        // what the command line set stays (--data, --interval)
+        c.data_dir.clone_from(&self.cfg.data_dir);
+        c.interval = self.cfg.interval;
+        let alerts = crate::features::alerts_reload(&mut self.alerts, &c);
+        if self.alerts.is_none()
+            && let Some(j) = &mut self.jobs
+        {
+            j.stop_ended();
+        }
         self.store_info.clear();
         self.build_info();
         let d = |s: i64| s.div_euclid(86400);
         let b = |x: Option<u64>| x.map_or("off".to_string(), budget::fmt_size);
-        let msg = format!(
+        let mut msg = format!(
             "reloaded {}: retention raw {} d, 1m {} d, 15m {} d, jobs {} d; budget raw {}, 1m {}, 15m {}, jobs {}, total {}",
             path.display(),
             d(c.tiers.raw.retention),
@@ -331,6 +341,10 @@ impl<'a> Daemon<'a> {
             b(c.budgets.cat[3]),
             b(c.budgets.total)
         );
+        if !alerts.is_empty() {
+            msg += "; ";
+            msg += &alerts;
+        }
         Ok(msg)
     }
 
@@ -456,7 +470,7 @@ impl<'a> Daemon<'a> {
             a.tick(t, &mut self.reg, &mut self.sample);
         }
         if let Some(al) = &mut self.alerts {
-            al.tick(t, &self.reg, &self.sample, self.agents.as_ref());
+            al.tick(t, &self.reg, &self.sample, crate::features::AlertFeeds { agents: self.agents.as_mut(), jobs: self.jobs.as_mut() });
         }
         let now = sys::mono_ns();
         // the 12-hour per-app energy ledger (macOS; once a minute)
@@ -779,6 +793,33 @@ mod tests {
         std::fs::write(&file, "[budget]\nraw = lots\n").unwrap();
         assert!(d.reload().is_err());
         assert_eq!(d.db.budgets.cat[0], Some(1 << 20));
+    }
+
+    /// A reload takes the alert rules: the engine comes and goes, and the
+    /// info says so at once. The data directory stays the one the daemon
+    /// started with, whatever the file says.
+    #[cfg(feature = "alerts")]
+    #[test]
+    fn reload_takes_the_alert_rules() {
+        let (root, mut cfg) = test_cfg("dreload-alerts");
+        let file = root.0.join("config.toml");
+        std::fs::write(&file, "data_dir = \"/nonexistent/elsewhere\"\n").unwrap();
+        cfg.config_path = file.clone();
+        let mut d = test_daemon(&cfg);
+        d.build_info();
+        assert!(d.alerts.is_none() && !String::from_utf8_lossy(&d.info).contains("\nalerts=1\n"));
+        std::fs::write(&file, "data_dir = \"/nonexistent/elsewhere\"\n[alerts]\ndesktop = false\n[alerts.rules]\nbusy = \"cpu > 90\"\n").unwrap();
+        let msg = d.reload().unwrap();
+        assert!(msg.ends_with("; alerts on, 1 rule(s)"), "{msg}");
+        assert!(d.alerts.is_some() && String::from_utf8_lossy(&d.info).contains("\nalerts=1\n"));
+        std::fs::write(&file, "[alerts.rules]\nbusy = \"cpu > 90\"\nhot = \"t.* > 80\"\n").unwrap();
+        let msg = d.reload().unwrap();
+        assert!(msg.contains("; alerts: 2 rule(s) (1 unchanged, 0 changed, 1 added, 0 removed)"), "{msg}");
+        // the history file went to the daemon's data directory
+        assert!(root.0.join(crate::alerts::FILE).exists());
+        std::fs::write(&file, "").unwrap();
+        assert!(d.reload().unwrap().ends_with("; alerts off"));
+        assert!(d.alerts.is_none() && !String::from_utf8_lossy(&d.info).contains("\nalerts=1\n"));
     }
 
     /// A new series (a filesystem, a GPU) rebuilds the info in the tick
