@@ -10,7 +10,7 @@ PackageName: bedside
 PackageUrl: @HOMEPAGE@
 License: MIT
 LicenseUrl: https://github.com/@REPO@/blob/main/LICENSE
-ShortDescription: @DESC@
+ShortDescription: "@DESC@"
 Description: >-
   A top-style system monitor with history for Linux, macOS and Windows:
   a daemon with a columnar time-series store, a TUI, a fleet view and a

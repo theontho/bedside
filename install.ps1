@@ -144,10 +144,14 @@ function Assert-Sha256Match {
     }
 }
 
-function Add-ToUserPath {
-    param([string]$Dir)
+function Add-ToPath {
+    param(
+        [string]$Dir,
+        [ValidateSet("User", "Machine")]
+        [string]$Scope = "User"
+    )
     $norm = $Dir.Trim().TrimEnd('\')
-    $current = [Environment]::GetEnvironmentVariable("Path", "User")
+    $current = [Environment]::GetEnvironmentVariable("Path", $Scope)
     $entries = @()
     if ($current) {
         $entries = @($current -split ';' | Where-Object { $_ -and $_.Trim() -ne "" })
@@ -161,8 +165,8 @@ function Add-ToUserPath {
     }
     if (-not $exists) {
         $updated = if ($entries.Count -gt 0) { ($entries + $Dir) -join ';' } else { $Dir }
-        [Environment]::SetEnvironmentVariable("Path", $updated, "User")
-        Write-Host "added $Dir to User PATH (new terminals pick it up)"
+        [Environment]::SetEnvironmentVariable("Path", $updated, $Scope)
+        Write-Host "added $Dir to $Scope PATH (new terminals pick it up)"
     }
     # Also add to the current session PATH so `bedside` works immediately.
     $sessionEntries = @($env:Path -split ';' | Where-Object { $_ -and $_.Trim() -ne "" })
@@ -175,6 +179,28 @@ function Add-ToUserPath {
     }
     if (-not $inSession) {
         $env:Path = if ($env:Path) { "$Dir;$env:Path" } else { $Dir }
+    }
+}
+
+function Assert-SafeSystemPrefix {
+    param([string]$PathToCheck)
+    $full = [System.IO.Path]::GetFullPath($PathToCheck).TrimEnd('\')
+    $unsafeRoots = @(
+        $env:USERPROFILE,
+        $env:LOCALAPPDATA,
+        $env:APPDATA,
+        $env:TEMP,
+        $env:TMP
+    ) | Where-Object { $_ -and $_.Trim() -ne "" }
+    foreach ($root in $unsafeRoots) {
+        $nr = [System.IO.Path]::GetFullPath($root).TrimEnd('\')
+        if ($full.Equals($nr, [System.StringComparison]::OrdinalIgnoreCase) -or
+            $full.StartsWith("$nr\", [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing to install a LocalSystem service under user-writable path '$full'. Use a machine-wide path such as 'C:\Program Files\bedside'."
+        }
+    }
+    if ($full -match '(?i)^[A-Z]:\\Users(\\|$)') {
+        throw "Refusing to install a LocalSystem service under user profile directory '$full'. Use a machine-wide path such as 'C:\Program Files\bedside'."
     }
 }
 
@@ -196,11 +222,21 @@ function Stop-RunningServiceIfNeeded {
 }
 
 if (-not $Prefix) {
-    $localAppData = $env:LOCALAPPDATA
-    if (-not $localAppData) {
-        $localAppData = Join-Path $env:USERPROFILE "AppData\Local"
+    if ($System) {
+        $progFiles = $env:ProgramFiles
+        if (-not $progFiles) {
+            $progFiles = "C:\Program Files"
+        }
+        $Prefix = Join-Path $progFiles "bedside"
+    } else {
+        $localAppData = $env:LOCALAPPDATA
+        if (-not $localAppData) {
+            $localAppData = Join-Path $env:USERPROFILE "AppData\Local"
+        }
+        $Prefix = Join-Path $localAppData "bedside"
     }
-    $Prefix = Join-Path $localAppData "bedside"
+} elseif ($System) {
+    Assert-SafeSystemPrefix -PathToCheck $Prefix
 }
 
 $BinDir = Join-Path $Prefix "bin"
@@ -290,7 +326,8 @@ try {
     Write-Host "installed $DestExe"
 
     if (-not $NoPath) {
-        Add-ToUserPath -Dir $BinDir
+        $pathScope = if ($System) { "Machine" } else { "User" }
+        Add-ToPath -Dir $BinDir -Scope $pathScope
     }
 
     & $DestExe --version

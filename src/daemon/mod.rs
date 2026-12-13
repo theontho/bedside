@@ -588,7 +588,7 @@ impl<'a> Daemon<'a> {
         }
     }
 
-    pub fn run(&mut self) -> io::Result<()> {
+    pub fn run(&mut self, on_ready: impl FnOnce()) -> io::Result<()> {
         let now = sys::now();
         self.db.recover(&mut self.reg, now)?;
         // retention and budgets as configured now, not only from the next seal
@@ -622,6 +622,7 @@ impl<'a> Daemon<'a> {
         self.col.sample(&mut self.reg, &mut self.sample);
         self.build_info();
         self.last_info_ns = sys::mono_ns();
+        on_ready();
         let iv = sample_period_ns(self.cfg);
         let mut next_ns = sys::now_ns().div_euclid(iv) * iv + iv;
         let mut pfds: Vec<crate::sys::PollFd> = Vec::new();
@@ -902,8 +903,7 @@ pub fn run_with_ready(cfg: &Config, on_ready: impl FnOnce()) -> io::Result<()> {
         elog!("TCP API auth: {}", d.auth_mode().name());
     }
     crate::features::collector_start(cfg);
-    on_ready();
-    d.run()?;
+    d.run(on_ready)?;
     elog!("stopping after {} samples (avg {} us/sample)", d.ticks, d.sample_ns_total.checked_div(d.ticks).unwrap_or(0) / 1000);
     Ok(())
 }

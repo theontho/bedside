@@ -52,6 +52,8 @@ pub struct Opts {
 enum Step {
     /// create the parent directory and write the file (if it differs)
     Write(PathBuf, String),
+    /// create the parent directory and write the file only if it does not exist
+    WriteIfAbsent(PathBuf, String),
     /// the same as UTF-16LE with a byte-order mark (schtasks reads task XML so)
     WriteUtf16(PathBuf, String),
     Mkdir(PathBuf),
@@ -154,6 +156,42 @@ fn join_win(dir: &Path, leaf: &str) -> String {
     format!("{trimmed}\\{leaf}")
 }
 
+const DEFAULT_SYSTEM_CONFIG: &str = "# bedside Windows Service configuration\n";
+
+/// True when `path` sits under a user-writable profile or temp location that
+/// must not hold a LocalSystem service executable or its config/data.
+fn is_unsafe_system_path(path: &str, user_roots: &[&str]) -> bool {
+    let norm = path.trim().replace('/', "\\");
+    let low = norm.trim_end_matches('\\').to_ascii_lowercase();
+    for r in user_roots {
+        let rl = r.trim().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+        if !rl.is_empty() && (low == rl || low.starts_with(&format!("{rl}\\"))) {
+            return true;
+        }
+    }
+    // Reject `<drive>:\Users\...` and `...\AppData\...` / `...\Temp\...`
+    let b = low.as_bytes();
+    if b.len() >= 9 && b[0].is_ascii_alphabetic() && b[1] == b':' && low[2..].starts_with("\\users\\") {
+        return true;
+    }
+    low.contains("\\appdata\\") || low.contains("\\temp\\") || low.ends_with("\\temp")
+}
+
+/// Resolve a relative filesystem override against `cwd`, leaving named-pipe
+/// addresses (`\\.\pipe\...`) and already-absolute paths untouched.
+fn resolve_win_override(raw: &str, cwd: &Path) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with(r"\\.\pipe\")
+        || trimmed.starts_with(r"\\")
+        || trimmed.starts_with('/')
+        || (trimmed.len() >= 3 && trimmed.as_bytes()[0].is_ascii_alphabetic() && trimmed.as_bytes()[1] == b':' && matches!(trimmed.as_bytes()[2], b'\\' | b'/'))
+    {
+        return trimmed.to_string();
+    }
+    cwd.join(trimmed).to_string_lossy().into_owned()
+}
+
 /// Resolve `(config, data, socket, log)` for the Windows `--system` service.
 fn win_service_paths(env: &Env, opts: &Opts) -> (String, String, String, String) {
     let data = opts.data.clone().unwrap_or_else(|| env.program_data.to_string_lossy().into_owned());
@@ -219,16 +257,27 @@ fn plan(env: &Env, verb: &str, opts: &Opts) -> Option<Vec<Step>> {
         (Os::Windows, "enable", true) => {
             let (config, data, socket, log) = win_service_paths(env, opts);
             let bin_path = render_win_service_bin_path(&env.bin, &config, &data, &socket, &log);
-            vec![
+            let mut steps = vec![
                 Step::Mkdir(PathBuf::from(&data)),
+                // Lock down the service data/config directory to SYSTEM and local Administrators
+                // using locale-independent well-known SIDs so pre-created user ACEs cannot tamper
+                // with config.toml loaded by LocalSystem.
+                Step::Run(cmd(&["icacls", &data, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F"])),
+            ];
+            if opts.config.is_none() {
+                steps.push(Step::WriteIfAbsent(PathBuf::from(&config), DEFAULT_SYSTEM_CONFIG.into()));
+            }
+            steps.extend([
                 Step::Try(cmd(&["sc.exe", "stop", WIN_SERVICE])),
                 Step::WaitServiceStopped(WIN_SERVICE.into()),
                 Step::Try(cmd(&["sc.exe", "create", WIN_SERVICE, "binPath=", &bin_path, "start=", "auto", "DisplayName=", WIN_SERVICE_DISPLAY])),
                 Step::Run(cmd(&["sc.exe", "config", WIN_SERVICE, "binPath=", &bin_path, "start=", "auto", "DisplayName=", WIN_SERVICE_DISPLAY])),
                 Step::Run(cmd(&["sc.exe", "description", WIN_SERVICE, WIN_SERVICE_DESC])),
                 Step::Run(cmd(&["sc.exe", "failure", WIN_SERVICE, "reset=", "86400", "actions=", "restart/60000/restart/60000/restart/60000"])),
+                Step::Run(cmd(&["sc.exe", "failureflag", WIN_SERVICE, "1"])),
                 Step::Run(cmd(&["sc.exe", "start", WIN_SERVICE])),
-            ]
+            ]);
+            steps
         }
         (Os::Windows, "disable", true) => vec![
             Step::Try(cmd(&["sc.exe", "stop", WIN_SERVICE])),
@@ -242,6 +291,7 @@ fn plan(env: &Env, verb: &str, opts: &Opts) -> Option<Vec<Step>> {
 fn describe(s: &Step) -> String {
     match s {
         Step::Write(p, _) | Step::WriteUtf16(p, _) => format!("write {}", p.display()),
+        Step::WriteIfAbsent(p, _) => format!("write {} (if absent)", p.display()),
         Step::Mkdir(p) => format!("mkdir -p {}", p.display()),
         Step::Run(a) => a.join(" "),
         Step::Try(a) => format!("{} (may fail)", a.join(" ")),
@@ -263,6 +313,15 @@ fn execute(steps: &[Step]) -> io::Result<()> {
                     sys::mkdirp(dir)?;
                 }
                 if std::fs::read_to_string(p).ok().as_deref() != Some(text.as_str()) {
+                    std::fs::write(p, text)?;
+                    println!("wrote {}", p.display());
+                }
+            }
+            Step::WriteIfAbsent(p, text) => {
+                if !p.exists() {
+                    if let Some(dir) = p.parent() {
+                        sys::mkdirp(dir)?;
+                    }
                     std::fs::write(p, text)?;
                     println!("wrote {}", p.display());
                 }
@@ -488,12 +547,43 @@ fn this_env() -> io::Result<Env> {
     })
 }
 
-pub fn run(cfg: &Config, verb: Option<&str>, opts: Opts) -> io::Result<()> {
+pub fn run(cfg: &Config, verb: Option<&str>, mut opts: Opts) -> io::Result<()> {
     let env = this_env()?;
     let verb = verb.unwrap_or("status");
     if opts.system && env.os != Os::Windows {
         crate::elog!("--system is only supported on Windows (on Linux/macOS, bedside service manages the user service)");
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "BadArgs"));
+    }
+    if opts.system && verb == "enable" {
+        let cwd = std::env::current_dir()?;
+        if let Some(c) = opts.config.as_deref() {
+            opts.config = Some(resolve_win_override(c, &cwd));
+        }
+        if let Some(d) = opts.data.as_deref() {
+            opts.data = Some(resolve_win_override(d, &cwd));
+        }
+        if let Some(s) = opts.socket.as_deref() {
+            opts.socket = Some(resolve_win_override(s, &cwd));
+        }
+        let local_app = sys::getenv("LOCALAPPDATA").unwrap_or_default();
+        let app_data = sys::getenv("APPDATA").unwrap_or_default();
+        let temp = sys::getenv("TEMP").unwrap_or_default();
+        let tmp = sys::getenv("TMP").unwrap_or_default();
+        let roots = [env.home.as_str(), local_app.as_str(), app_data.as_str(), temp.as_str(), tmp.as_str()];
+        if is_unsafe_system_path(&env.bin, &roots) {
+            crate::elog!(
+                "refusing to register LocalSystem service from user-writable path '{}'; install bedside.exe under a machine-wide path such as 'C:\\Program Files\\bedside\\bin'",
+                env.bin
+            );
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "UnsafeSystemBinPath"));
+        }
+        let (config_p, data_p, _, _) = win_service_paths(&env, &opts);
+        if is_unsafe_system_path(&config_p, &roots) || is_unsafe_system_path(&data_p, &roots) {
+            crate::elog!(
+                "refusing to use user-writable config/data path for a LocalSystem service; use '%ProgramData%\\bedside' or another admin-only directory"
+            );
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "UnsafeSystemDataPath"));
+        }
     }
     if verb == "status" {
         return status(&env, cfg, &opts);
@@ -665,24 +755,30 @@ mod tests {
             r#"--log "C:\ProgramData\bedside\bedside.log""#,
         );
         assert_eq!(steps[0], Step::Mkdir(PathBuf::from(r"C:\ProgramData\bedside")));
-        assert_eq!(steps[1], Step::Try(cmd(&["sc.exe", "stop", "bedside"])));
-        assert_eq!(steps[2], Step::WaitServiceStopped("bedside".into()));
         assert_eq!(
-            steps[3],
+            steps[1],
+            Step::Run(cmd(&["icacls", r"C:\ProgramData\bedside", "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F"]))
+        );
+        assert_eq!(steps[2], Step::WriteIfAbsent(PathBuf::from(r"C:\ProgramData\bedside\config.toml"), DEFAULT_SYSTEM_CONFIG.into()));
+        assert_eq!(steps[3], Step::Try(cmd(&["sc.exe", "stop", "bedside"])));
+        assert_eq!(steps[4], Step::WaitServiceStopped("bedside".into()));
+        assert_eq!(
+            steps[5],
             Step::Try(cmd(&["sc.exe", "create", "bedside", "binPath=", expected_bin_path, "start=", "auto", "DisplayName=", "bedside daemon"]))
         );
         assert_eq!(
-            steps[4],
+            steps[6],
             Step::Run(cmd(&["sc.exe", "config", "bedside", "binPath=", expected_bin_path, "start=", "auto", "DisplayName=", "bedside daemon"]))
         );
-        assert_eq!(steps[5], Step::Run(cmd(&["sc.exe", "description", "bedside", WIN_SERVICE_DESC])));
-        assert_eq!(steps[6], Step::Run(cmd(&["sc.exe", "failure", "bedside", "reset=", "86400", "actions=", "restart/60000/restart/60000/restart/60000"])));
-        assert_eq!(steps[7], Step::Run(cmd(&["sc.exe", "start", "bedside"])));
+        assert_eq!(steps[7], Step::Run(cmd(&["sc.exe", "description", "bedside", WIN_SERVICE_DESC])));
+        assert_eq!(steps[8], Step::Run(cmd(&["sc.exe", "failure", "bedside", "reset=", "86400", "actions=", "restart/60000/restart/60000/restart/60000"])));
+        assert_eq!(steps[9], Step::Run(cmd(&["sc.exe", "failureflag", "bedside", "1"])));
+        assert_eq!(steps[10], Step::Run(cmd(&["sc.exe", "start", "bedside"])));
 
         let off: Vec<String> = plan(&e, "disable", &sys_opts).unwrap().iter().map(describe).collect();
         assert_eq!(off, ["sc.exe stop bedside (may fail)", "wait until Windows Service bedside is stopped", "sc.exe config bedside start= disabled"]);
 
-        // Custom --config / --data / --socket overrides propagate into binPath=
+        // Custom --config / --data / --socket overrides propagate into binPath= (and do not write a default config)
         let custom = Opts {
             system: true,
             config: Some(r"D:\cfg\my bedside.toml".into()),
@@ -692,12 +788,28 @@ mod tests {
         };
         let steps = plan(&e, "enable", &custom).unwrap();
         assert_eq!(steps[0], Step::Mkdir(PathBuf::from(r"D:\bedside data")));
-        let Step::Run(cfg_cmd) = &steps[4] else { panic!("{steps:?}") };
+        assert!(!steps.iter().any(|s| matches!(s, Step::WriteIfAbsent(..))));
+        let Step::Run(cfg_cmd) = &steps[5] else { panic!("{steps:?}") };
         assert_eq!(cfg_cmd[3], "binPath=");
         assert!(cfg_cmd[4].contains(r#"--config "D:\cfg\my bedside.toml""#), "{}", cfg_cmd[4]);
         assert!(cfg_cmd[4].contains(r#"--data "D:\bedside data""#), "{}", cfg_cmd[4]);
         assert!(cfg_cmd[4].contains(r#"--socket "\\.\pipe\bedside-custom""#), "{}", cfg_cmd[4]);
         assert!(cfg_cmd[4].contains(r#"--log "D:\bedside data\bedside.log""#), "{}", cfg_cmd[4]);
+
+        // Unsafe user-writable paths rejected for LocalSystem; machine-wide paths allowed
+        let roots = [r"C:\Users\dev", r"C:\Users\dev\AppData\Local"];
+        assert!(is_unsafe_system_path(r"C:\Users\dev\AppData\Local\bedside\bin\bedside.exe", &roots));
+        assert!(is_unsafe_system_path(r"C:\Users\other\bedside.exe", &roots));
+        assert!(is_unsafe_system_path(r"C:\Windows\Temp\bedside.exe", &roots));
+        assert!(!is_unsafe_system_path(r"C:\Program Files\bedside\bin\bedside.exe", &roots));
+        assert!(!is_unsafe_system_path(r"C:\ProgramData\bedside\config.toml", &roots));
+
+        // Relative overrides resolve against cwd; named pipes and absolute paths stay unchanged
+        let cwd = Path::new(r"C:\Admin");
+        assert_eq!(resolve_win_override(r"\\.\pipe\bedside-custom", cwd), r"\\.\pipe\bedside-custom");
+        assert_eq!(resolve_win_override(r"D:\cfg\bedside.toml", cwd), r"D:\cfg\bedside.toml");
+        assert!(resolve_win_override("bedside.toml", cwd).ends_with("bedside.toml"));
+        assert!(resolve_win_override("bedside.toml", cwd).starts_with(r"C:\Admin"));
     }
 
     #[test]
