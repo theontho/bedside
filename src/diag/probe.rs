@@ -867,8 +867,7 @@ fn probe_windows_live() -> WinProbe {
         .filter(|s| !s.is_empty());
     let cpu_model = std::env::var("PROCESSOR_IDENTIFIER").ok().filter(|s| !s.is_empty());
     let logical_cores = std::thread::available_parallelism().ok().map(|n| n.get() as u32);
-    let mut notes = Vec::new();
-    notes.push("Windows sensor/temperature/fan telemetry depends on driver/WMI/NVML exposure".to_string());
+    let notes = vec!["Windows sensor/temperature/fan telemetry depends on driver/WMI/NVML exposure".to_string()];
     WinProbe { os_version, cpu_model, logical_cores, battery_present: None, ac_line_status: None, nvidia_smi: include_smi.then_some(smi), notes }
 }
 
