@@ -147,6 +147,8 @@ struct Today {
 #[derive(Default)]
 pub struct View {
     pub last_req_ns: u64,
+    /// True when the caller drew the touch dock directly below this view.
+    pub(crate) has_dock: bool,
     rows: Vec<Row>,
     today: Vec<Today>,
     /// totals per period (today, yesterday, 7d, 30d), from daemons that
@@ -432,17 +434,17 @@ impl View {
         let foot_y = hint_y.unwrap_or(s.h - 1);
         let mut y = 1;
         let working = self.rows.iter().filter(|r| r.state == "working").count();
+        let rule_y = y;
         if y < foot_y {
-            let hosts = if self.fleet { sf!(24, "· {} hosts ", self.hosts) } else { sf!(24, "") };
-            super::section_rule(s, y, &sf!(72, " sessions {} · working {working} {hosts}", self.rows.len()));
             y += 1;
         }
         let hide = cx.privacy >= 1;
+        let narrow = w < super::btop::BARE_BELOW;
         let has_jobs = self.rows.iter().any(|r| !r.jobs.is_empty());
         // columns: (title, width); dropped from the end of this priority list
         // as the window narrows; repo takes the rest
         let cols: [(&str, usize); 13] = [
-            ("state", 8),
+            ("state", if narrow { 7 } else { 8 }),
             ("tok/min", 8),
             ("graph", 12),
             ("total", 7),
@@ -456,10 +458,11 @@ impl View {
             ("rss", 6),
             ("model", 14),
         ];
-        // fleet: the host first, as wide as the longest name (4 to 16)
-        let host_w = if self.fleet { self.rows.iter().map(|r| ulen(&r.host)).max().unwrap_or(0).clamp(4, 16) + 1 } else { 0 };
-        let kind_w = 8;
-        let min_repo = 10;
+        // fleet: the host first, as wide as the longest name (4 to 16; capped at 10 on phones)
+        let host_cap = if narrow { 10 } else { 16 };
+        let host_w = if self.fleet { self.rows.iter().map(|r| ulen(&r.host)).max().unwrap_or(0).clamp(4, host_cap) + 1 } else { 0 };
+        let kind_w = if narrow { 7 } else { 8 };
+        let min_repo = if narrow { 8 } else { 10 };
         let mut used = host_w + kind_w + min_repo;
         let mut on = [false; 13];
         for (i, (_, cw)) in cols.iter().enumerate() {
@@ -508,8 +511,20 @@ impl View {
         let skip = first - rfirst;
         let row_end = y + rows_room.min(self.rows.len() - rfirst);
         let more = more_tag(first, rows_room.min(items - first), items);
-        if !more.is_empty() && w > ulen(&more) + 2 && foot_y > 1 {
-            s.text(w - ulen(&more) - 2, 1, &more, Style::BOLD, ulen(&more));
+        if rule_y < foot_y {
+            let hosts = if self.fleet { sf!(24, "· {} hosts ", self.hosts) } else { sf!(24, "") };
+            let full = sf!(72, " sessions {} · working {working} {hosts}", self.rows.len());
+            let more_w = ulen(&more);
+            let title = if more_w == 0 || 2 + ulen(&full) + 1 + more_w + 2 <= w {
+                full
+            } else {
+                let med = sf!(72, " sessions {} · {working}w ", self.rows.len());
+                if 2 + ulen(&med) + 1 + more_w + 2 <= w { med } else { sf!(72, " sessions {} ", self.rows.len()) }
+            };
+            super::section_rule(s, rule_y, &title);
+            if more_w > 0 && w > more_w + 2 && 2 + ulen(&title) < w - more_w - 2 {
+                s.text(w - more_w - 2, rule_y, &more, Style::BOLD, more_w);
+            }
         }
         for r in &self.rows[rfirst..] {
             if y >= row_end {
@@ -626,57 +641,149 @@ impl View {
                 }
                 // no price for some of its models: a dim "?" after the cost
                 let mark = if t.unpriced.is_empty() { "" } else { "?" };
-                let head = sf!(
-                    160,
-                    "{:<8}{:>8} total  {:>7} input  {:>7} cached  {:>7} output  {:>w$}",
-                    t.kind,
-                    count(t.tok),
-                    count(t.inp),
-                    count(t.cached),
-                    count(t.out),
-                    money(t.cost),
-                    w = 8 - mark.len()
-                );
-                let mut x = s.text(0, y, &head, Style::PLAIN, w);
-                x += s.text(x, y, mark, Style::DIM, w.saturating_sub(x));
-                x += s.text(x, y, &sf!(40, "  {:.0} sessions", t.sessions), Style::PLAIN, w.saturating_sub(x));
-                // requests and active hours where they fit whole (the
-                // first to go in a narrow window)
-                for (i, part) in totals_extras(t).iter().enumerate() {
-                    let sep = if i == 0 { "  " } else { " · " };
-                    if x + ulen(sep) + ulen(part) > w {
-                        break;
+                if w >= 86 {
+                    let head = sf!(
+                        160,
+                        "{:<8}{:>8} total  {:>7} input  {:>7} cached  {:>7} output  {:>w$}",
+                        t.kind,
+                        count(t.tok),
+                        count(t.inp),
+                        count(t.cached),
+                        count(t.out),
+                        money(t.cost),
+                        w = 8 - mark.len()
+                    );
+                    let mut x = s.text(0, y, &head, Style::PLAIN, w);
+                    x += s.text(x, y, mark, Style::DIM, w.saturating_sub(x));
+                    x += s.text(x, y, &sf!(40, "  {:.0} sessions", t.sessions), Style::PLAIN, w.saturating_sub(x));
+                    // requests and active hours where they fit whole (the
+                    // first to go in a narrow window)
+                    for (i, part) in totals_extras(t).iter().enumerate() {
+                        let sep = if i == 0 { "  " } else { " · " };
+                        if x + ulen(sep) + ulen(part) > w {
+                            break;
+                        }
+                        x += s.text(x, y, sep, Style::DIM, w - x);
+                        x += s.text(x, y, part, Style::PLAIN, w - x);
                     }
-                    x += s.text(x, y, sep, Style::DIM, w - x);
-                    x += s.text(x, y, part, Style::PLAIN, w - x);
+                } else {
+                    // Narrow/mobile: prioritize kind, total tokens, cost (with unpriced `?`),
+                    // sessions, then input/output/extras only when they fit whole.
+                    let kw = if w >= 36 { 8 } else { 7 };
+                    let kind = super::cut(&t.kind, kw);
+                    let mut x = s.text(0, y, kind, Style::PLAIN, w);
+                    if kw > x && x < w {
+                        x += s.text(x, y, "        ", Style::PLAIN, (kw - x).min(w - x));
+                    }
+                    let tot = sf!(16, " {:>6}", count(t.tok));
+                    if x + ulen(&tot) <= w {
+                        x += s.text(x, y, &tot, Style::PLAIN, w - x);
+                    }
+                    let cost_s = money(t.cost);
+                    let cost_pad = if w >= 40 { 8 } else { 7 };
+                    let cost = sf!(24, " {:>cw$}", cost_s, cw = cost_pad - mark.len());
+                    if x + ulen(&cost) + mark.len() <= w {
+                        x += s.text(x, y, &cost, Style::fg(Color::Yellow), w - x);
+                        if !mark.is_empty() && x < w {
+                            x += s.text(x, y, mark, Style::DIM, w - x);
+                        }
+                    }
+                    let sess_long = sf!(24, "  {:.0} sess", t.sessions);
+                    let sess_short = sf!(16, " {:.0}s", t.sessions);
+                    if x + ulen(&sess_long) <= w {
+                        x += s.text(x, y, &sess_long, Style::DIM, w - x);
+                    } else if x + ulen(&sess_short) <= w {
+                        x += s.text(x, y, &sess_short, Style::DIM, w - x);
+                    }
+                    let inp = sf!(24, "  {} in", count(t.inp));
+                    if x + ulen(&inp) <= w {
+                        x += s.text(x, y, &inp, Style::DIM, w - x);
+                    }
+                    let out = sf!(24, "  {} out", count(t.out));
+                    if x + ulen(&out) <= w {
+                        x += s.text(x, y, &out, Style::DIM, w - x);
+                    }
+                    for part in totals_extras(t) {
+                        if x + 2 + ulen(&part) > w {
+                            break;
+                        }
+                        x += s.text(x, y, "  ", Style::DIM, w - x);
+                        x += s.text(x, y, &part, Style::DIM, w - x);
+                    }
                 }
                 y += 1;
             }
         }
         if !self.limits.is_empty() && y < foot_y && !(tail_n > 0 && cut) {
             let mut x = s.text(0, y, "limits ", Style::DIM, w);
-            for (name, pct) in &self.limits {
-                let t = sf!(48, "{name} {:.0}%  ", *pct);
+            for (i, (name, pct)) in self.limits.iter().enumerate() {
+                let t = sf!(48, "{name} {:.0}%", *pct);
+                let sep = if i == 0 { "" } else { "  " };
+                if i > 0 && x + sep.len() + ulen(&t) > w {
+                    break;
+                }
+                x += s.text(x, y, sep, Style::DIM, w.saturating_sub(x));
                 x += s.text(x, y, &t, super::pct_color(Some(*pct)), w.saturating_sub(x));
             }
         }
         if let (Some(hy), Some(m)) = (hint_y, missing.first()) {
             let more = if missing.len() > 1 { sf!(24, " +{} more", missing.len() - 1) } else { sf!(24, "") };
             let them = if missing.len() > 1 { "them" } else { "it" };
-            let hint = sf!(200, "no price for {m}{more}: add {them} to prices.toml (bedside prices)");
-            s.text(0, hy, &hint, Style::fg(Color::Yellow), w);
+            let full = sf!(200, "no price for {m}{more}: add {them} to prices.toml (bedside prices)");
+            if ulen(&full) <= w || w >= 72 {
+                s.text(0, hy, &full, Style::fg(Color::Yellow), w);
+            } else {
+                let med = sf!(120, "no price: {m}{more} (bedside prices)");
+                let short = sf!(120, "no price: {m}{more}");
+                let shown = if ulen(&med) <= w { &*med } else { &*short };
+                if ulen(shown) > w && w >= 2 {
+                    let cut_s = sf!(120, "{}…", super::cut(shown, w - 1));
+                    s.text(0, hy, &cut_s, Style::fg(Color::Yellow), w);
+                } else {
+                    s.text(0, hy, shown, Style::fg(Color::Yellow), w);
+                }
+            }
         }
         let foot_y = s.h - 1;
-        let foot = if self.fleet {
-            sf!(
-                160,
-                "a back · q quits · f host view · 1-9 open a host · sort {} (t tok/min c cpu m mem n recent) · d period · i tokens · ↑↓ scroll",
-                self.sort.name()
-            )
+        if w >= super::btop::BARE_BELOW {
+            let foot = if self.fleet {
+                sf!(
+                    160,
+                    "a back · q quits · f host view · 1-9 open a host · sort {} (t tok/min c cpu m mem n recent) · d period · i tokens · ↑↓ scroll",
+                    self.sort.name()
+                )
+            } else {
+                sf!(160, "a back · q quits · {} · +/- zoom · d period · i tokens · sort {} (t tok/min c cpu m mem n recent)", zm.mode.name(), self.sort.name())
+            };
+            s.text(0, foot_y, &foot, Style::DIM, w);
         } else {
-            sf!(160, "a back · q quits · {} · +/- zoom · d period · i tokens · sort {} (t tok/min c cpu m mem n recent)", zm.mode.name(), self.sort.name())
-        };
-        s.text(0, foot_y, &foot, Style::DIM, w);
+            // Compact phone footer: omit `a back` only when the caller actually draws
+            // the touch dock directly below (`sub_dock(s)`), and drop whole segments.
+            let sort_s = sf!(24, "sort: {}", self.sort.name());
+            let parts: Vec<&str> = if self.has_dock {
+                if self.fleet {
+                    vec!["d period", "i tokens", &sort_s, "↑↓ scroll", "f host"]
+                } else {
+                    vec!["d period", "i tokens", &sort_s, "+/- zoom", "↑↓ scroll"]
+                }
+            } else {
+                vec!["a back", "d period", "i tokens", &sort_s]
+            };
+            let mut out = String::new();
+            let mut used = 0usize;
+            for p in parts {
+                let pw = ulen(p);
+                if out.is_empty() {
+                    out.push_str(super::cut(p, w));
+                    used = pw.min(w);
+                } else if used + 3 + pw <= w {
+                    out.push_str(" · ");
+                    out.push_str(p);
+                    used += 3 + pw;
+                }
+            }
+            s.text(0, foot_y, &out, Style::DIM, w);
+        }
     }
 }
 
@@ -1197,5 +1304,64 @@ mod tests {
         v.on_agents(ans, 0);
         assert_eq!(v.rows.len(), 1);
         assert_eq!(v.rows[0].inp, u64::MAX as f64 + 1.0);
+    }
+
+    #[test]
+    fn mobile_44x42_agents_single_and_fleet_audit() {
+        let mut live = Vec::new();
+        for i in 0..18usize {
+            live.push(format!(
+                r#"{{"kind":"{}","pid":{},"state":"{}","model":"{}","session":"s{i}","repo":"/w/repo-{i}","start":1796720000,"last":{},"tok_min":{},"in":50000,"out":12000,"cache_r":900000,"cache_w":10000,"tok":{},"cost":{}}}"#,
+                if i % 3 == 0 { "claude" } else if i % 3 == 1 { "codex" } else { "opencode" },
+                100 + i,
+                if i < 5 { "working" } else { "recent" },
+                if i == 0 { "unpriced-model-v9" } else { "claude-opus-5-5" },
+                1796723990 - i * 10,
+                if i < 5 { (6 - i) * 4200 } else { 0 },
+                (i + 1) * 1_200_000,
+                if i == 0 { "null".to_string() } else { format!("{:.2}", 1.5 + i as f64) }
+            ));
+        }
+        let ans = format!(
+            r#"{{"t":1796724000,"details":true,"kinds":["claude","codex","opencode"],
+              "live":[{}],
+              "unpriced":["unpriced-model-v9"],
+              "today":[
+                {{"kind":"claude","in":10900000,"out":2100000,"cache_r":258000000,"cache_w":0,"tok":271000000,"cost":145.0,"sessions":4,"reqs":820,"active_min":190}},
+                {{"kind":"codex","in":7100000,"out":1500000,"cache_r":152000000,"cache_w":0,"tok":161000000,"cost":46.13,"sessions":9,"unpriced":["unpriced-model-v9"]}}
+              ],
+              "limits":[{{"kind":"codex","name":"5h","used_pct":84.0}},{{"kind":"claude","name":"7d","used_pct":42.0}}],
+              "spark":[100,400,1200,3200,8400,19600]}}"#,
+            live.join(",")
+        );
+        let mut single = View::default();
+        single.on_agents(ans.as_bytes(), 0);
+        let mut fleet = View::default();
+        fleet.set_fleet_raw(&[("MacBookPro".into(), ans.as_bytes()), ("lin-big-omarchy".into(), ans.as_bytes())], 0);
+
+        for (name, v) in [("single", &single), ("fleet", &fleet)] {
+            for (w, h) in [(44, 39), (40, 33), (50, 27), (160, 20)] {
+                let mut s = Screen::default();
+                s.resize(w, h);
+                s.clipped = 0;
+                v.draw(&Ctx::DEFAULT, &mut s, if name == "fleet" { "fleet" } else { "MacBookPro" }, true, Some(true), &Zoom::default());
+                assert_eq!(s.clipped, 0, "{name} {w}x{h}");
+                let all: String = (0..s.h).map(|y| row(&s, y) + "\n").collect();
+                // Header rule must never overlap `more` indicator.
+                let r1 = row(&s, 1);
+                assert!(r1.contains("sessions "), "{name} {w}x{h}:\n{all}");
+                if w == 44 && h == 39 {
+                    // Totals rows on 44-col phone keep cost (and `?`), sessions, and total tokens intact.
+                    assert!((all.contains("$145") || all.contains("$290")) && all.contains("sess"), "{name} totals missing cost/sess at 44x39:\n{all}");
+                    assert!(all.contains("$46.13?") || all.contains("$92.26?"), "{name} unpriced marker missing:\n{all}");
+                    assert!(all.contains("tok/min"), "{name} tok/min column must fit at 44 cols:\n{all}");
+                    assert!(all.contains("no price: unpriced-model-v9"), "{name} compact unpriced hint:\n{all}");
+                    // Compact phone footer above touch dock omits mid-word clipping.
+                    let foot = row(&s, s.h - 1);
+                    assert!(!foot.trim_end().ends_with('·'), "{name} dangling separator in footer: {foot:?}");
+                    assert!(foot.contains("d period"), "{name} footer missing d period: {foot:?}");
+                }
+            }
+        }
     }
 }

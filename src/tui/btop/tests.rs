@@ -1824,3 +1824,237 @@ fn mobile_graphs_are_tall_and_layout_is_clean() {
     }
     assert!(core_summary_fit(&st, 10, 20).contains("max c"));
 }
+
+#[test]
+fn mobile_44x42_procs_detail_and_sensors_audit() {
+    let cfg = Config::default();
+    let mut s = Screen::default();
+    for mac in [false, true] {
+        let mut st = fake_state_extras(&cfg, mac);
+        fake_panels(&mut st);
+        st.pv.rows[0].time = Some(125.5);
+        st.pv.rows[0].rdtot = Some(12_345_678.0);
+        st.pv.rows[0].wrtot = Some(9_876_543.0);
+        for (w, h) in [(44, 42), (40, 36), (50, 30), (160, 50)] {
+            // Scroll to the bottom of the host page where procs + sensors live.
+            s.resize(w, h);
+            st.vscroll = usize::MAX;
+            st.pv.detail = false;
+            st.pv.tree = false;
+            st.pv.scope_mine = false;
+            st.pv.filter.clear();
+            st.pv.filter_edit = false;
+            st.pv.sig_menu = None;
+            st.pv.kill_confirm = None;
+            s.clear();
+            s.clipped = 0;
+            st.draw(&mut s);
+            assert_eq!(s.clipped, 0, "procs+sensors {w}x{h} mac={mac}");
+            assert!(screen_has(&s, "⁶proc"), "proc box visible at {w}x{h}");
+            assert!(screen_has(&s, "⁷sensors"), "sensors box visible at {w}x{h}");
+            assert!(screen_has(&s, "sshd-session"), "proc rows visible at {w}x{h}");
+            if w == 44 && h == 42 {
+                // fake_panels has 9 sensor groups; MOBILE_TALL_H[7] = 9 (8 inner rows) -> +1 more indicator
+                assert!(screen_has(&s, "+1 more"), "sensors overflow indicator at 44x42:\n{}", screen_lines(&s).join("\n"));
+            }
+
+            // Long filter badge must stay visible (truncated on narrow screens) instead of vanishing.
+            st.pv.filter = "very-long-process-filter-string-for-mobile".into();
+            st.pv.filter_edit = true;
+            s.clear();
+            s.clipped = 0;
+            st.draw(&mut s);
+            assert_eq!(s.clipped, 0, "long filter {w}x{h}");
+            if w < BARE_BELOW {
+                assert!(screen_has(&s, "/…"), "long filter truncated cleanly at {w}x{h}:\n{}", screen_lines(&s).join("\n"));
+            } else {
+                assert!(screen_has(&s, "/very-long-process-filter"), "full filter at {w}x{h}");
+            }
+            st.pv.filter.clear();
+            st.pv.filter_edit = false;
+
+            // Tree + scope_mine on narrow screens must not duplicate `tree` / `mine` tags.
+            st.pv.tree = true;
+            st.pv.scope_mine = true;
+            s.clear();
+            s.clipped = 0;
+            st.draw(&mut s);
+            assert_eq!(s.clipped, 0, "tree+mine {w}x{h}");
+            if w < BARE_BELOW {
+                let proc_hdr = screen_lines(&s).into_iter().find(|l| l.contains("⁶proc")).unwrap();
+                assert!(!proc_hdr.contains("┐mine┌"), "no duplicate mine tag at {w}x{h}: {proc_hdr}");
+            }
+            st.pv.tree = false;
+            st.pv.scope_mine = false;
+
+            // Process detail card (compact in stacked 44x42, tall in preset 1 / desktop).
+            st.pv.selected_pid = Some(st.pv.rows[0].pid);
+            st.pv.detail = true;
+            s.clear();
+            s.clipped = 0;
+            st.draw(&mut s);
+            assert_eq!(s.clipped, 0, "proc detail {w}x{h}");
+            let lines = screen_lines(&s);
+            let joined = lines.join("\n");
+            assert!(joined.contains("sshd-session pid 1000"), "{w}x{h}:\n{joined}");
+            assert!(joined.contains("CPU ") && joined.contains("MEM "), "{w}x{h}:\n{joined}");
+            if w < BARE_BELOW {
+                // Line 0 keeps × cleanly separated; hint line never ends with a dangling separator.
+                let l0 = lines.iter().find(|l| l.contains("sshd-session pid 1000")).unwrap();
+                assert!(l0.ends_with("×"), "close mark intact at {w}x{h}: {l0:?}");
+                let hint = lines.iter().find(|l| l.contains("Enter close")).unwrap();
+                assert!(!hint.trim_end().ends_with('·'), "no dangling separator at {w}x{h}: {hint:?}");
+            }
+
+            // Signal menu (`X`) and kill confirm (`K`) on bare mobile screens render inline with tap hits.
+            st.pv.sig_menu = Some(st.pv.rows[0].pid);
+            s.clear();
+            s.clipped = 0;
+            st.draw(&mut s);
+            assert_eq!(s.clipped, 0, "sig menu {w}x{h}");
+            assert!(
+                screen_has(&s, if sys::IS_WINDOWS { "1end" } else { "1term" }) || (!sys::IS_WINDOWS && screen_has(&s, "1trm")),
+                "sig menu visible at {w}x{h}:\n{}",
+                screen_lines(&s).join("\n")
+            );
+            assert!(st.hits.has(Act::Key(b'1')) && st.hits.has(Act::Key(b'+')) && st.hits.has(Act::Key(b'-')), "tappable sig menu entries and +/- at {w}x{h}");
+            if !sys::IS_WINDOWS {
+                assert!(st.hits.has(Act::Key(b'6')), "tappable 6cont at {w}x{h}");
+            }
+            st.pv.sig_menu = None;
+            st.pv.kill_confirm = Some((st.pv.rows[0].pid, crate::procs::PAction::Signal(15, "SIGTERM")));
+            s.clear();
+            s.clipped = 0;
+            st.draw(&mut s);
+            assert_eq!(s.clipped, 0, "kill confirm {w}x{h}");
+            assert!(screen_has(&s, "y/n"), "kill confirm visible at {w}x{h}");
+            assert!(st.hits.has(Act::Key(b'y')) && st.hits.has(Act::Key(b'n')), "tappable y/n at {w}x{h}");
+            st.pv.kill_confirm = None;
+        }
+        // Preset 1 (cpu+proc) gives a tall detail card (dh = 6) at 44x42 with totals + inspector line.
+        st.apply_preset(1);
+        st.pv.detail = true;
+        st.vscroll = usize::MAX;
+        s.resize(44, 42);
+        s.clear();
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0, "tall detail 44x42 mac={mac}");
+        assert!(screen_has(&s, "TIME+ 2:05.50"), "tall detail totals at 44x42:\n{}", screen_lines(&s).join("\n"));
+    }
+
+    // Sensors expanded mode (few groups so readings fit) at 44x42 and 50x30.
+    let mut st = fake_state_extras(&cfg, false);
+    fake_panels(&mut st);
+    st.pv.on_sensors(b"t=1\n\ncpu\tk10temp Tctl\tC\t71.50\t95\ncpu\tk10temp Tccd1\tC\t68.00\ncpu\tk10temp Tccd2\tC\t65.00\ngpu\tRTX 3090 temperature\tC\t55\n");
+    for (w, h) in [(44, 42), (40, 36), (50, 30)] {
+        s.resize(w, h);
+        st.vscroll = usize::MAX;
+        s.clear();
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0, "sensors expanded {w}x{h}");
+        assert!(screen_has(&s, "k10temp Tctl") && screen_has(&s, "72°C"), "expanded readings at {w}x{h}:\n{}", screen_lines(&s).join("\n"));
+    }
+}
+
+#[test]
+fn mobile_44x42_help_and_alerts_audit() {
+    let cfg = Config::default();
+    let mut st = fake_state_extras(&cfg, false);
+    fake_panels(&mut st);
+    st.info.set(format!("{}alerts=1\n", st.info.as_str()).as_bytes());
+    let mut s = Screen::default();
+
+    // 1. Help modal across mobile and tiny viewports (with GPU box available -> 8 panels).
+    st.show_help = true;
+    for (w, h) in [(44, 42), (40, 36), (50, 30), (44, 18), (30, 18), (24, 12)] {
+        s.resize(w, h);
+        s.clear();
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0, "help {w}x{h}");
+        let lines = screen_lines(&s);
+        let top = lines.iter().find(|l| l.contains("? help")).unwrap_or_else(|| panic!("no help title at {w}x{h}:\n{}", lines.join("\n")));
+        assert!(top.contains('×'), "close tag intact without overlap at {w}x{h}: {top:?}");
+        if w == 44 && h == 42 {
+            assert!(screen_has(&s, "1cpu") && screen_has(&s, "8gpu"), "all 8 panels at 44x42:\n{}", lines.join("\n"));
+            assert!(st.hits.has(Act::HelpPanel(BOX_GPU)));
+        }
+        if w == 40 && h == 36 {
+            // Compact 2-char panel labels keep 8gpu visible and tappable at 40 cols.
+            assert!(screen_has(&s, "1cp") && screen_has(&s, "8gp"), "all 8 compact panels at 40x36:\n{}", lines.join("\n"));
+            assert!(st.hits.has(Act::HelpPanel(BOX_GPU)));
+        }
+        if w == 44 && h == 18 {
+            // Short viewport scrolls options and shows range indicator.
+            assert!(screen_has(&s, "/16"), "options scroll range at 44x18:\n{}", lines.join("\n"));
+        }
+    }
+    st.show_help = false;
+
+    // 2. Alerts modal: unserved message wraps cleanly on 44x42.
+    st.show_alerts = true;
+    let saved_info = st.info.as_str().to_string();
+    st.info.set(saved_info.replace("alerts=1\n", "").as_bytes());
+    s.resize(44, 42);
+    s.clear();
+    s.clipped = 0;
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0, "alerts unserved 44x42");
+    assert!(screen_has(&s, "no alert rules on this host") && screen_has(&s, "[alerts.rules] in config.toml"), "{}", screen_lines(&s).join("\n"));
+
+    // 3. Alerts modal with many active + cleared long alerts: 2-line wrap, no header collision, scroll tag.
+    // (`alertsview::served()` is always false without the `alerts` feature.)
+    #[cfg(feature = "alerts")]
+    {
+        st.info.set(saved_info.as_bytes());
+        let mut payload = String::from("t=1797131800\n");
+        for i in 0..16usize {
+            if i < 2 {
+                payload.push_str(&format!(
+                    "state=active\trule=high_cpu_core_{i}\tsince={}\tmsg=cpu usage 98.4% > 90.0% on worker-{i}\n",
+                    1797131800 - (i as i64 + 1) * 300
+                ));
+            } else {
+                payload.push_str(&format!(
+                    "state=cleared\trule=nvme_temp_{i}\tsince={}\tuntil={}\tmsg=nvme0 composite 79°C > 75°C\n",
+                    1797131800 - (i as i64 + 2) * 600,
+                    1797131800 - (i as i64 + 1) * 600
+                ));
+            }
+        }
+        st.alerts.on_alerts(payload.as_bytes());
+        for (w, h) in [(44, 42), (40, 36), (50, 30), (28, 12), (120, 30)] {
+            s.resize(w, h);
+            s.clear();
+            s.clipped = 0;
+            st.draw(&mut s);
+            assert_eq!(s.clipped, 0, "alerts list {w}x{h}");
+            let lines = screen_lines(&s);
+            let top = lines.iter().find(|l| l.contains("! alerts")).unwrap_or_else(|| panic!("no alerts title at {w}x{h}:\n{}", lines.join("\n")));
+            assert!(top.contains('×'), "close tag preserved without overlap at {w}x{h}: {top:?}");
+            if w == 44 && h == 42 {
+                let joined = lines.join("\n");
+                assert!(joined.contains("● high_cpu_core_0") && joined.contains("5m ago"), "2-line alert header:\n{joined}");
+                assert!(joined.contains("cpu usage 98.4% > 90.0%"), "full alert message visible on 2nd line:\n{joined}");
+            }
+            if h == 12 && (w == 40 || w == 28) {
+                assert!(screen_has(&s, "↑↓ 1-"), "scroll indicator on overflow at {w}x{h}:\n{}", lines.join("\n"));
+            }
+        }
+        // Overflow at 44x20 also shows scroll tag and scrolling advances cleanly.
+        s.resize(44, 20);
+        s.clear();
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0);
+        assert!(screen_has(&s, "↑↓ 1-"), "{}", screen_lines(&s).join("\n"));
+        st.alerts.on_key(b'j');
+        s.clear();
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0);
+        assert!(screen_has(&s, "↑↓ 2-"), "{}", screen_lines(&s).join("\n"));
+    }
+}

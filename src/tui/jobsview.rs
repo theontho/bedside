@@ -372,6 +372,8 @@ impl Feed {
 #[derive(Default)]
 pub struct View {
     pub last_req_ns: u64,
+    /// True when the caller drew the touch dock directly below this view.
+    pub(crate) has_dock: bool,
     /// The jobs shown: the host's merged answers (the per-host cache keeps
     /// them), or the fleet's hosts together.
     pub feed: Feed,
@@ -879,8 +881,10 @@ impl View {
         let first = self.scroll.layout(items, room);
         let (skip_live, skip_done) = (first.min(self.feed.live.len()), first.saturating_sub(self.feed.live.len()));
         let mut shown = 0;
+        let narrow = w < super::btop::BARE_BELOW;
         // live jobs: two lines each
-        super::section_rule(s, y, &sf!(32, " running {} ", self.feed.live.len()));
+        let run_title = sf!(32, " running {} ", self.feed.live.len());
+        super::section_rule(s, y, &run_title);
         y += 1;
         if none_line {
             s.text(0, y, if self.feed.no_agent_coord { crate::features::jobs_no_agent_coord_msg() } else { "no agent-coord jobs running" }, Style::DIM, w);
@@ -891,9 +895,13 @@ impl View {
         let n_live = self.feed.live.len().saturating_sub(skip_live).min(s.h.saturating_sub(y + 1) / 2);
         let y2 = y + 2 * n_live;
         let n_second = if y2 + 2 < s.h { s.h - y2 - 2 } else { 0 };
+        let compact_done = w < 58;
         // the finished jobs' columns in view, as wide as their widest
-        let mut cols =
-            if long { DoneCols::default() } else { DoneCols::of(self.feed.done.iter().skip(skip_done).take(n_second).map(|r| done_cells(cx, r, price, cur))) };
+        let mut cols = if long {
+            DoneCols::default()
+        } else {
+            DoneCols::of(self.feed.done.iter().skip(skip_done).take(n_second).map(|r| done_cells(cx, r, price, cur, compact_done)), compact_done)
+        };
         let name_w = self.name_w(cx, w, (skip_live, n_live), (skip_done, n_second), long && groups_ok, cols.total(), price, cur);
         cols.fit(w.saturating_sub(name_w + 1));
         // the selected job (Enter opens it): its name highlighted
@@ -913,54 +921,117 @@ impl View {
             }
             shown += 1;
             name(s, y, r, i, Style::BOLD);
-            let mut x = name_w + 1;
-            if !r.host.is_empty() {
-                x += s.text(x, y, &super::fmt_cut(64, format_args!("{} ", r.host)), Style::fg(Color::Cyan), w.saturating_sub(x));
-            }
-            x += s.text(x, y, &super::fmt_cut(256, format_args!("{} {}", cx.work(Kind::Agent, &r.who), r.lease)), Style::DIM, w.saturating_sub(x));
-            if !r.agent_kind.is_empty() && x + 4 < w {
-                s.text(x, y, &agent_tag(cx, r), Style::fg(Color::Cyan), w.saturating_sub(x));
-            }
             let wall = dur(r.wall);
-            if w > wall.len() {
-                s.text(w - wall.len(), y, &wall, Style::DIM, wall.len());
+            let wall_w = wall.len();
+            // Reserve room for `wall` on the right so host/who/lease/agent_tag never collide with it.
+            let right_lim = if w > name_w + 2 + wall_w { w - wall_w - 1 } else { w };
+            let mut x = name_w + 1;
+            if !r.host.is_empty() && x < right_lim {
+                let hcap = if narrow { 10 } else { 64 };
+                x += s.text(
+                    x,
+                    y,
+                    &super::fmt_cut(hcap + 2, format_args!("{} ", super::cut(&r.host, hcap))),
+                    Style::fg(Color::Cyan),
+                    right_lim.saturating_sub(x),
+                );
+            }
+            if x < right_lim {
+                x += s.text(x, y, &super::fmt_cut(256, format_args!("{} {}", cx.work(Kind::Agent, &r.who), r.lease)), Style::DIM, right_lim.saturating_sub(x));
+            }
+            if !r.agent_kind.is_empty() && x + 4 < right_lim {
+                s.text(x, y, &agent_tag(cx, r), Style::fg(Color::Cyan), right_lim.saturating_sub(x));
+            }
+            if w > name_w + 2 + wall_w {
+                s.text(w - wall_w, y, &wall, Style::DIM, wall_w);
             }
             y += 1;
-            // cores: used/reserved + sparkline
+            // cores: used/reserved + sparkline (compact on narrow mobile screens so mem/GPU/watts fit)
             let cn = r.cores_now.unwrap_or(0.0);
             let pct = (r.res_cores > 0.0).then(|| cn / r.res_cores * 100.0);
-            let mut x = s.text(0, y, &sf!(32, "CPU {:>5.2}/{:<4.1}", cn, r.res_cores), pct_color(pct), w) + 1;
-            let sw = (w / 4).min(30).min(r.spark.len());
-            let top = r.spark.iter().flatten().fold(r.res_cores.max(1.0) as f32, |m, &q| m.max(q));
-            for i in 0..sw {
-                let Some(val) = r.spark[r.spark.len() - sw + i] else { continue };
-                let lvl = (val / top * 8.0).round().clamp(0.0, 8.0) as usize;
-                let red = r.res_cores > 0.0 && val as f64 > r.res_cores * 1.05;
-                s.put(x + i, y, BLOCKS[lvl], Style::fg(if red { Color::Red } else { Color::Cyan }));
-            }
-            x += sw + 2;
-            let res = if r.res_mem > 0.0 { cx.human(r.res_mem, "") } else { sf!(24, "-") };
-            let mem = sf!(64, "mem {} pk {}/{}", cx.human(r.mem_now.unwrap_or(0.0) * 1048576.0, ""), cx.human(r.mem_peak, ""), res);
-            x += s.text(x, y, &mem, Style::PLAIN, w.saturating_sub(x)) + 2;
-            // GPU busy, and VRAM where the driver has it per process (not
-            // on Apple's unified memory)
-            if r.vram.is_some() || r.vram_peak > 0.0 || r.sm.is_some_and(|v| v > 0.0) {
-                let g = match r.vram {
-                    Some(v) => sf!(48, "GPU {:.0}% {}", r.sm.unwrap_or(0.0), cx.human(v * 1048576.0, "")),
-                    None if r.vram_peak > 0.0 => sf!(48, "GPU {:.0}% pk {}", r.sm.unwrap_or(0.0), cx.human(r.vram_peak, "")),
-                    None => sf!(48, "GPU {:.0}%", r.sm.unwrap_or(0.0)),
+            if w < 68 {
+                let cpu_s =
+                    if r.res_cores.fract().abs() < 0.05 { sf!(24, "CPU {:.1}/{:.0}", cn, r.res_cores) } else { sf!(24, "CPU {:.1}/{:.1}", cn, r.res_cores) };
+                let mut x = s.text(0, y, &cpu_s, pct_color(pct), w);
+                if w >= 54 && !r.spark.is_empty() && x + 8 < w {
+                    x += 1;
+                    let sw = (w / 6).min(10).min(r.spark.len()).min(w.saturating_sub(x));
+                    let top = r.spark.iter().flatten().fold(r.res_cores.max(1.0) as f32, |m, &q| m.max(q));
+                    for i in 0..sw {
+                        let Some(val) = r.spark[r.spark.len() - sw + i] else { continue };
+                        let lvl = (val / top * 8.0).round().clamp(0.0, 8.0) as usize;
+                        let red = r.res_cores > 0.0 && val as f64 > r.res_cores * 1.05;
+                        if x + i < w {
+                            s.put(x + i, y, BLOCKS[lvl], Style::fg(if red { Color::Red } else { Color::Cyan }));
+                        }
+                    }
+                    x += sw;
+                }
+                let pw = match r.watts {
+                    Some(wt) => sf!(32, "{} {:.1}Wh", watts_str(wt), r.e_wh),
+                    None => sf!(32, "{:.1}Wh", r.e_wh),
                 };
-                x += s.text(x, y, &g, pct_color(r.sm), w.saturating_sub(x)) + 2;
-            }
-            let pw = match r.watts {
-                Some(x) => sf!(64, "{} {:.1}Wh{}", watts_str(x), r.e_wh, cost(r)),
-                None => sf!(64, "n/a {:.1}Wh{}", r.e_wh, cost(r)),
-            };
-            let pl = pw.chars().count();
-            if w > x + pl {
-                s.text(w - pl, y, &pw, Style::fg(Color::Yellow), pl);
+                let pl = ulen(&pw);
+                let mid_lim = if x + 2 + pl <= w { w - pl - 1 } else { w };
+                let mem = if r.res_mem > 0.0 {
+                    sf!(48, "mem {}/{}", cx.human(r.mem_now.unwrap_or(0.0) * 1048576.0, ""), cx.human(r.res_mem, ""))
+                } else {
+                    sf!(48, "mem {}", cx.human(r.mem_now.unwrap_or(0.0) * 1048576.0, ""))
+                };
+                if x + 1 + ulen(&mem) <= mid_lim {
+                    x += 1;
+                    x += s.text(x, y, &mem, Style::PLAIN, mid_lim.saturating_sub(x));
+                } else {
+                    let mem_short = sf!(32, "mem {}", cx.human(r.mem_now.unwrap_or(0.0) * 1048576.0, ""));
+                    if x + 1 + ulen(&mem_short) <= mid_lim {
+                        x += 1;
+                        x += s.text(x, y, &mem_short, Style::PLAIN, mid_lim.saturating_sub(x));
+                    }
+                }
+                if r.vram.is_some() || r.vram_peak > 0.0 || r.sm.is_some_and(|v| v > 0.0) {
+                    let g = sf!(24, "GPU {:.0}%", r.sm.unwrap_or(0.0));
+                    if x + 1 + ulen(&g) <= mid_lim {
+                        x += 1;
+                        x += s.text(x, y, &g, pct_color(r.sm), mid_lim.saturating_sub(x));
+                    }
+                }
+                if x + 1 + pl <= w {
+                    s.text(w - pl, y, &pw, Style::fg(Color::Yellow), pl);
+                }
             } else {
-                s.text(x, y, &pw, Style::fg(Color::Yellow), w.saturating_sub(x));
+                let mut x = s.text(0, y, &sf!(32, "CPU {:>5.2}/{:<4.1}", cn, r.res_cores), pct_color(pct), w) + 1;
+                let sw = (w / 4).min(30).min(r.spark.len()).min(w.saturating_sub(x));
+                let top = r.spark.iter().flatten().fold(r.res_cores.max(1.0) as f32, |m, &q| m.max(q));
+                for i in 0..sw {
+                    let Some(val) = r.spark[r.spark.len() - sw + i] else { continue };
+                    let lvl = (val / top * 8.0).round().clamp(0.0, 8.0) as usize;
+                    let red = r.res_cores > 0.0 && val as f64 > r.res_cores * 1.05;
+                    s.put(x + i, y, BLOCKS[lvl], Style::fg(if red { Color::Red } else { Color::Cyan }));
+                }
+                x += sw + 2;
+                let res = if r.res_mem > 0.0 { cx.human(r.res_mem, "") } else { sf!(24, "-") };
+                let mem = sf!(64, "mem {} pk {}/{}", cx.human(r.mem_now.unwrap_or(0.0) * 1048576.0, ""), cx.human(r.mem_peak, ""), res);
+                x += s.text(x, y, &mem, Style::PLAIN, w.saturating_sub(x)) + 2;
+                // GPU busy, and VRAM where the driver has it per process (not
+                // on Apple's unified memory)
+                if r.vram.is_some() || r.vram_peak > 0.0 || r.sm.is_some_and(|v| v > 0.0) {
+                    let g = match r.vram {
+                        Some(v) => sf!(48, "GPU {:.0}% {}", r.sm.unwrap_or(0.0), cx.human(v * 1048576.0, "")),
+                        None if r.vram_peak > 0.0 => sf!(48, "GPU {:.0}% pk {}", r.sm.unwrap_or(0.0), cx.human(r.vram_peak, "")),
+                        None => sf!(48, "GPU {:.0}%", r.sm.unwrap_or(0.0)),
+                    };
+                    x += s.text(x, y, &g, pct_color(r.sm), w.saturating_sub(x)) + 2;
+                }
+                let pw = match r.watts {
+                    Some(x) => sf!(64, "{} {:.1}Wh{}", watts_str(x), r.e_wh, cost(r)),
+                    None => sf!(64, "n/a {:.1}Wh{}", r.e_wh, cost(r)),
+                };
+                let pl = pw.chars().count();
+                if w > x + pl {
+                    s.text(w - pl, y, &pw, Style::fg(Color::Yellow), pl);
+                } else {
+                    s.text(x, y, &pw, Style::fg(Color::Yellow), w.saturating_sub(x));
+                }
             }
             y += 1;
         }
@@ -981,23 +1052,33 @@ impl View {
             }
             shown += 1;
             name(s, y, r, n_live + i, Style::PLAIN);
-            let line = cols.line(&done_cells(cx, r, price, cur));
+            let line = cols.line(&done_cells(cx, r, price, cur, compact_done));
             let over = r.res_cores > 0.0 && r.cores_p95 > r.res_cores * 1.1;
             s.text(name_w + 1, y, &line, if over { Style::fg(Color::Yellow) } else { Style::DIM }, w.saturating_sub(name_w + 1));
             y += 1;
         }
         let more = more_tag(first, shown, items);
-        if !more.is_empty() && w > ulen(&more) + 2 && s.h > 2 {
-            s.text(w - ulen(&more) - 2, 1, &more, Style::BOLD, ulen(&more));
+        let more_w = ulen(&more);
+        if more_w > 0 && w > more_w + 2 && s.h > 2 && 2 + ulen(&run_title) < w - more_w - 2 {
+            s.text(w - more_w - 2, 1, &more, Style::BOLD, more_w);
         }
-        let foot = if self.fleet {
-            "j back · q quits · Enter details · f host view · 1-9 open a host · d period · D days"
-        } else if macos {
-            "j back · q quits · Enter details · d period · D days · cores used/reserved · energy measured per process · GPU busy, no VRAM"
+        if w >= super::btop::BARE_BELOW {
+            let foot = if self.fleet {
+                "j back · q quits · Enter details · f host view · 1-9 open a host · d period · D days"
+            } else if macos {
+                "j back · q quits · Enter details · d period · D days · cores used/reserved · energy measured per process · GPU busy, no VRAM"
+            } else {
+                "j back · q quits · Enter details · d period · D days · cores used/reserved · energy by CPU share and GPU SM"
+            };
+            s.text(0, s.h - 1, foot, Style::DIM, w);
         } else {
-            "j back · q quits · Enter details · d period · D days · cores used/reserved · energy by CPU share and GPU SM"
-        };
-        s.text(0, s.h - 1, foot, Style::DIM, w);
+            let parts: &[&str] = if self.has_dock {
+                if self.fleet { &["Enter detail", "d period", "D days", "f host"] } else { &["Enter detail", "d period", "D days", "↑↓ scroll"] }
+            } else {
+                &["j back", "Enter detail", "d period", "D days"]
+            };
+            s.text(0, s.h - 1, &join_fit(parts, " · ", w), Style::DIM, w);
+        }
     }
 }
 
@@ -1029,7 +1110,7 @@ impl View {
         if groups {
             for g in self.feed.groups.iter().skip(skip_done).take(n_done) {
                 name = name.max(ulen(&group_name(cx, g)));
-                rest = rest.max(ulen(&group_line(cx, g, price, cur)));
+                rest = rest.max(ulen(&group_line(cx, g, price, cur, w)));
             }
         } else if self.days(cx.o.job_days) <= 1 {
             for r in self.feed.done.iter().skip(skip_done).take(n_done) {
@@ -1050,13 +1131,17 @@ impl View {
         }
         let days = self.days(cx.o.job_days);
         let gs = &self.feed.groups;
-        let jobs: f64 = gs.iter().map(|g| g.jobs).sum();
-        let wh: f64 = gs.iter().map(|g| g.wh).sum();
-        let mut title = format!(" last {days} days: {jobs:.0} jobs · {wh:.1}Wh ");
-        if self.feed.oldest > 0 {
+        let jobs: f64 = gs.iter().map(|g| g.jobs).fold(0.0, |a, b| a + b);
+        let wh: f64 = gs.iter().map(|g| g.wh).fold(0.0, |a, b| a + b);
+        let title = if !ok {
+            format!(" last {days} days ")
+        } else if self.feed.oldest > 0 {
             let tm = sys::local_tm(self.feed.oldest);
-            title = format!(" last {days} days: {jobs:.0} jobs · {wh:.1}Wh · kept from {:04}-{:02}-{:02} ", tm.year, tm.mon, tm.mday);
-        }
+            let full = format!(" last {days} days: {jobs:.0} jobs · {wh:.1}Wh · kept from {:04}-{:02}-{:02} ", tm.year, tm.mon, tm.mday);
+            if ulen(&full) + 4 <= w { full } else { format!(" last {days} days: {jobs:.0} jobs · {wh:.1}Wh ") }
+        } else {
+            format!(" last {days} days: {jobs:.0} jobs · {wh:.1}Wh ")
+        };
         super::section_rule(s, *y, &title);
         *y += 1;
         if !ok {
@@ -1069,13 +1154,14 @@ impl View {
             s.text(0, *y, "no jobs ended in this period", Style::DIM, w);
             *y += 1;
         }
+        let line_w = w.saturating_sub(name_w + 1);
         for g in gs.iter().skip(skip) {
             if *y + 1 >= s.h {
                 break;
             }
             *shown += 1;
             s.text(0, *y, &group_name(cx, g), Style::PLAIN, name_w);
-            s.text(name_w + 1, *y, &group_line(cx, g, price, cur), Style::DIM, w.saturating_sub(name_w + 1));
+            s.text(name_w + 1, *y, &group_line(cx, g, price, cur, line_w), Style::DIM, line_w);
             *y += 1;
         }
         if self.feed.groups_more > 0.0 && *y + 1 < s.h {
@@ -1083,6 +1169,40 @@ impl View {
             *y += 1;
         }
     }
+}
+
+/// Join `parts` with `sep`, keeping only complete non-empty parts that fit in
+/// `w` cells (falling back to truncating the first part with `…` if needed).
+fn join_fit(parts: &[&str], sep: &str, w: usize) -> String {
+    let mut out = String::new();
+    let sep_w = ulen(sep);
+    let mut cur_w = 0usize;
+    for &p in parts {
+        if p.is_empty() {
+            continue;
+        }
+        let pw = ulen(p);
+        if out.is_empty() {
+            if pw <= w {
+                out.push_str(p);
+                cur_w = pw;
+            } else if w >= 2 {
+                out.push_str(super::cut(p, w - 1));
+                out.push('…');
+                break;
+            } else {
+                out.push_str(super::cut(p, w));
+                break;
+            }
+        } else if cur_w + sep_w + pw <= w {
+            out.push_str(sep);
+            out.push_str(p);
+            cur_w += sep_w + pw;
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 /// A running job's coding-agent tag after its lease: " · claude 1a2b3c4d"
@@ -1114,13 +1234,24 @@ fn group_name<'a>(cx: &Ctx, g: &'a Group) -> std::borrow::Cow<'a, str> {
 
 /// A label's totals after its name: what matters most first, for narrow
 /// windows (count, time, energy, cost, GPU; then cores and memory).
-fn group_line(cx: &Ctx, g: &Group, price: Option<f64>, cur: &str) -> SBuf<256> {
-    let host = if g.host.is_empty() { sf!(24, "") } else { sf!(24, "{} ", super::cut(&g.host, 16)) };
-    let gpu = if g.gpu_h > 0.0 || g.vram_peak > 0.0 { sf!(48, "  GPU {:.1}h {}", g.gpu_h, cx.human(g.vram_peak, "")) } else { sf!(48, "") };
+fn group_line(cx: &Ctx, g: &Group, price: Option<f64>, cur: &str, max_w: usize) -> SBuf<256> {
     let cost = match g.price.or(price) {
         Some(p) => sf!(32, " {}{:.4}", if g.cur.is_empty() { cur } else { &g.cur }, g.wh / 1000.0 * p),
         None => SBuf::new(),
     };
+    if max_w < 54 {
+        let host = if g.host.is_empty() { sf!(16, "") } else { sf!(16, "{}", super::cut(&g.host, 10)) };
+        let jobs = sf!(16, "{:.0}j", g.jobs);
+        let wall = dur(g.wall);
+        let wh = sf!(24, "{:.1}Wh", g.wh);
+        let cost_t = cost.trim_start();
+        let gpu = if g.gpu_h > 0.0 { sf!(24, "GPU {:.1}h", g.gpu_h) } else { sf!(24, "") };
+        let pk = sf!(24, "pk {}", cx.human(g.mem_peak, ""));
+        let joined = join_fit(&[&host, &jobs, &wall, &wh, cost_t, &gpu, &pk], " ", max_w);
+        return sf!(256, "{joined}");
+    }
+    let host = if g.host.is_empty() { sf!(24, "") } else { sf!(24, "{} ", super::cut(&g.host, 16)) };
+    let gpu = if g.gpu_h > 0.0 || g.vram_peak > 0.0 { sf!(48, "  GPU {:.1}h {}", g.gpu_h, cx.human(g.vram_peak, "")) } else { sf!(48, "") };
     sf!(
         256,
         "{}{:>4} jobs {:>7} {:>7.1}Wh{}{}  core-h {:.1}/{:.1} p95 {:.1}  pk {}",
@@ -1143,19 +1274,21 @@ fn group_line(cx: &Ctx, g: &Group, price: Option<f64>, cur: &str) -> SBuf<256> {
 /// lower `DONE_KEEP`; 9: kept).
 const NDONE: usize = 9;
 const DONE_LEAD: [&str; NDONE] = ["", "", " ", " cores ", " p95 ", "  pk ", "  ", "  ", " "];
+const DONE_LEAD_NARROW: [&str; NDONE] = ["", "", " ", " c ", " p95 ", " pk ", " ", " ", " "];
 const DONE_KEEP: [u8; NDONE] = [9, 9, 6, 7, 3, 5, 4, 8, 2];
 /// left-aligned (text); the others are numbers, right-aligned
 const DONE_LEFT: [bool; NDONE] = [true, false, false, false, false, false, true, false, false];
 
 /// A finished job's cells (empty: none, as a job without a GPU).
-fn done_cells(cx: &Ctx, r: &Row, price: Option<f64>, cur: &str) -> [SBuf<48>; NDONE] {
+fn done_cells(cx: &Ctx, r: &Row, price: Option<f64>, cur: &str, compact: bool) -> [SBuf<48>; NDONE] {
     let tm = sys::local_tm(r.end as i64);
     let cost = match r.price.or(price) {
         Some(p) => sf!(48, "{}{:.4}", if r.cur.is_empty() { cur } else { &r.cur }, r.e_wh / 1000.0 * p),
         None => SBuf::new(),
     };
+    let hcap = if compact { 10 } else { 16 };
     [
-        if r.host.is_empty() { SBuf::new() } else { sf!(48, "{} ", super::cut(&r.host, 16)) },
+        if r.host.is_empty() { SBuf::new() } else { sf!(48, "{} ", super::cut(&r.host, hcap)) },
         sf!(48, "{:02}:{:02}", tm.hour, tm.min),
         sf!(48, "{}", &*dur(r.wall)),
         sf!(48, "{:.1}/{:.1}", r.cores_avg, r.res_cores),
@@ -1172,21 +1305,26 @@ fn done_cells(cx: &Ctx, r: &Row, price: Option<f64>, cur: &str) -> [SBuf<48>; ND
 #[derive(Default)]
 struct DoneCols {
     w: [usize; NDONE],
+    compact: bool,
 }
 
 impl DoneCols {
-    fn of(rows: impl Iterator<Item = [SBuf<48>; NDONE]>) -> DoneCols {
+    fn leads(&self) -> &[&'static str; NDONE] {
+        if self.compact { &DONE_LEAD_NARROW } else { &DONE_LEAD }
+    }
+
+    fn of(rows: impl Iterator<Item = [SBuf<48>; NDONE]>, compact: bool) -> DoneCols {
         let mut w = [0; NDONE];
         for cells in rows {
             for (w, c) in w.iter_mut().zip(&cells) {
                 *w = (*w).max(ulen(c));
             }
         }
-        DoneCols { w }
+        DoneCols { w, compact }
     }
 
     fn width(&self, k: usize) -> usize {
-        if self.w[k] == 0 { 0 } else { DONE_LEAD[k].len() + self.w[k] }
+        if self.w[k] == 0 { 0 } else { self.leads()[k].len() + self.w[k] }
     }
 
     /// The columns' width together.
@@ -1204,6 +1342,7 @@ impl DoneCols {
 
     /// One job's line: its cells under the columns kept.
     fn line(&self, cells: &[SBuf<48>; NDONE]) -> String {
+        let leads = self.leads();
         let mut out = String::with_capacity(self.total());
         for (k, c) in cells.iter().enumerate() {
             let cw = self.w[k];
@@ -1211,10 +1350,10 @@ impl DoneCols {
                 continue;
             }
             if c.is_empty() {
-                out.extend(std::iter::repeat_n(' ', DONE_LEAD[k].len() + cw));
+                out.extend(std::iter::repeat_n(' ', leads[k].len() + cw));
                 continue;
             }
-            out.push_str(DONE_LEAD[k]);
+            out.push_str(leads[k]);
             let pad = cw.saturating_sub(ulen(c));
             if !DONE_LEFT[k] {
                 out.extend(std::iter::repeat_n(' ', pad));
@@ -1277,7 +1416,13 @@ fn draw_detail(d: &Detail, cx: &Ctx, s: &mut Screen, host: &str, pos: Option<(us
         (SBuf::new(), SBuf::new())
     };
     let right = ulen(&place) + ulen(&state);
-    s.text(x, 0, &name, Style::BOLD, room.saturating_sub(right + usize::from(right > 0)));
+    let name_room = room.saturating_sub(right + usize::from(right > 0));
+    if ulen(&name) > name_room && name_room >= 2 {
+        let cut_name = format!("{}…", super::cut(&name, name_room - 1));
+        s.text(x, 0, &cut_name, Style::BOLD, name_room);
+    } else {
+        s.text(x, 0, &name, Style::BOLD, name_room);
+    }
     if right > 0 {
         let rx = w - right;
         s.text(rx, 0, &place, Style::DIM, ulen(&place));
@@ -1288,91 +1433,145 @@ fn draw_detail(d: &Detail, cx: &Ctx, s: &mut Screen, host: &str, pos: Option<(us
     }
     // who: lease, unit, agent, repository, session, locks (agent details
     // the daemon left out are empty; privacy shows them as labels)
-    let mut who = r.lease.clone();
+    let mut who_parts: Vec<String> = Vec::new();
+    if !r.lease.is_empty() {
+        who_parts.push(r.lease.clone());
+    }
     if cx.privacy == 0 && !r.unit.is_empty() && r.unit != r.lease {
-        who.push_str(" · ");
-        who.push_str(&r.unit);
+        who_parts.push(r.unit.clone());
     }
     // "agent NAME" and "repo NAME"; at privacy 1 and above the label
     // names its kind already ("agent 2", not "agent agent 2")
     for (k, field, v) in [(Kind::Agent, "agent ", &r.who), (Kind::Repo, "repo ", &r.repo)] {
         if !v.is_empty() {
-            who.push_str(" · ");
+            let mut p = String::new();
             if cx.privacy == 0 {
-                who.push_str(field);
+                p.push_str(field);
             }
-            who.push_str(&cx.work(k, v));
+            p.push_str(&cx.work(k, v));
+            who_parts.push(p);
         }
     }
     if !r.agent_kind.is_empty() {
-        who.push_str(" · ");
-        who.push_str(&r.agent_kind);
+        let mut p = r.agent_kind.clone();
         if !r.agent_session.is_empty() {
-            who.push(' ');
-            who.push_str(&if cx.privacy == 0 { std::borrow::Cow::Borrowed(super::cut(&r.agent_session, 8)) } else { cx.work(Kind::Session, &r.agent_session) });
+            p.push(' ');
+            p.push_str(&if cx.privacy == 0 { std::borrow::Cow::Borrowed(super::cut(&r.agent_session, 8)) } else { cx.work(Kind::Session, &r.agent_session) });
         }
+        who_parts.push(p);
     }
     if !r.locks.is_empty() {
         if cx.privacy == 0 {
-            who.push_str(" · locks ");
-            who.push_str(&r.locks);
+            who_parts.push(format!("locks {}", r.locks));
         } else {
             let n = r.locks.split([',', ' ']).filter(|l| !l.is_empty()).count();
-            who.push_str(&format!(" · {n} lock{}", if n == 1 { "" } else { "s" }));
+            who_parts.push(format!("{n} lock{}", if n == 1 { "" } else { "s" }));
         }
     }
+    let narrow = w < super::btop::BARE_BELOW;
+    let who_refs: Vec<&str> = who_parts.iter().map(String::as_str).collect();
+    let who = if narrow { join_fit(&who_refs, " · ", w) } else { who_parts.join(" · ") };
     s.text(0, 1, &who, Style::DIM, w);
     let res_mem = if r.res_mem > 0.0 { cx.human(r.res_mem, "") } else { sf!(24, "-") };
-    let when = if d.running {
-        sf!(160, "started {} · wall {} · reserved {:.1} cores {}", &*clock(start), &*dur(r.wall), r.res_cores, res_mem)
+    if narrow {
+        let hm = |t: f64| {
+            let tm = sys::local_tm(t as i64);
+            sf!(8, "{:02}:{:02}", tm.hour, tm.min)
+        };
+        let time_part =
+            if d.running { sf!(32, "start {} · {}", &*hm(start), &*dur(r.wall)) } else { sf!(32, "{}–{} ({})", &*hm(start), &*hm(r.end), &*dur(r.wall)) };
+        let res_part = sf!(32, "res {:.1}c {}", r.res_cores, res_mem);
+        let when = join_fit(&[&time_part, &res_part], " · ", w);
+        s.text(0, 2, &when, Style::DIM, w);
     } else {
-        sf!(160, "started {} · ended {} · wall {} · reserved {:.1} cores {}", &*clock(start), &*clock(r.end), &*dur(r.wall), r.res_cores, res_mem)
-    };
-    s.text(0, 2, &when, Style::DIM, w);
+        let when = if d.running {
+            sf!(160, "started {} · wall {} · reserved {:.1} cores {}", &*clock(start), &*dur(r.wall), r.res_cores, res_mem)
+        } else {
+            sf!(160, "started {} · ended {} · wall {} · reserved {:.1} cores {}", &*clock(start), &*clock(r.end), &*dur(r.wall), r.res_cores, res_mem)
+        };
+        s.text(0, 2, &when, Style::DIM, w);
+    }
     // the totals, most telling first
     let mut sum: Vec<(String, Style)> = Vec::with_capacity(5);
-    sum.push((
-        format!("cores avg {:.2} · p95 {:.2} · max {:.2} · cpu user {:.1}s · sys {:.1}s", r.cores_avg, r.cores_p95, r.cores_max, r.user_s, r.sys_s),
-        Style::PLAIN,
-    ));
-    sum.push((
-        format!(
-            "mem avg {} · peak {} · io read {} · written {}",
-            cx.human(r.mem_avg, ""),
-            cx.human(r.mem_peak, ""),
-            cx.human(r.io_r, ""),
-            cx.human(r.io_w, "")
-        ),
-        Style::PLAIN,
-    ));
-    let cost = match price {
-        Some(p) => format!(" · cost {cur}{:.4}", r.e_wh / 1000.0 * p),
-        None => String::new(),
-    };
-    sum.push((format!("energy cpu {:.2}Wh · gpu {:.2}Wh · total {:.2}Wh{cost}", r.e_cpu_wh, r.e_gpu_wh, r.e_wh), Style::fg(Color::Yellow)));
-    match r.psi_s {
-        [Some(c), Some(m), Some(i)] => {
-            let mut l = format!("pressure stalls cpu {c:.1}s · mem {m:.1}s · io {i:.1}s");
-            if d.running && r.now[S_PSI..S_PSI + 3].iter().any(Option::is_some) {
-                let p = |v: Option<f64>| v.map_or(sf!(8, "-"), |v| sf!(8, "{v:.0}%"));
-                l.push_str(&format!(" · now cpu {} mem {} io {}", p(r.now[S_PSI]), p(r.now[S_PSI + 1]), p(r.now[S_PSI + 2])));
+    if narrow {
+        let c1 = format!("cores avg {:.2} · p95 {:.2} · max {:.2}", r.cores_avg, r.cores_p95, r.cores_max);
+        let c2 = format!("u/s {:.0}/{:.0}s", r.user_s, r.sys_s);
+        sum.push((join_fit(&[&c1, &c2], " · ", w), Style::PLAIN));
+        let m1 = format!("mem {} pk {}", cx.human(r.mem_avg, ""), cx.human(r.mem_peak, ""));
+        let m2 = format!("io {}/{}", cx.human(r.io_r, ""), cx.human(r.io_w, ""));
+        sum.push((join_fit(&[&m1, &m2], " · ", w), Style::PLAIN));
+        let e1 = match price {
+            Some(p) => format!("energy {:.2}Wh {cur}{:.4}", r.e_wh, r.e_wh / 1000.0 * p),
+            None => format!("energy {:.2}Wh", r.e_wh),
+        };
+        let e2 = format!("cpu {:.2} gpu {:.2}", r.e_cpu_wh, r.e_gpu_wh);
+        sum.push((join_fit(&[&e1, &e2], " · ", w), Style::fg(Color::Yellow)));
+        match r.psi_s {
+            [Some(c), Some(m), Some(i)] => {
+                let p1 = format!("psi cpu {c:.1}s · mem {m:.1}s · io {i:.1}s");
+                let p2 = if d.running && r.now[S_PSI..S_PSI + 3].iter().any(Option::is_some) {
+                    let p = |v: Option<f64>| v.map_or(sf!(8, "-"), |v| sf!(8, "{v:.0}%"));
+                    format!("now {}/{}/{}", p(r.now[S_PSI]), p(r.now[S_PSI + 1]), p(r.now[S_PSI + 2]))
+                } else {
+                    String::new()
+                };
+                let hot = r.wall > 0.0 && (c / r.wall > 0.05 || m / r.wall > 0.01 || i / r.wall > 0.05);
+                sum.push((join_fit(&[&p1, &p2], " · ", w), if hot { Style::fg(Color::Yellow) } else { Style::PLAIN }));
             }
-            let hot = r.wall > 0.0 && (c / r.wall > 0.05 || m / r.wall > 0.01 || i / r.wall > 0.05);
-            sum.push((l, if hot { Style::fg(Color::Yellow) } else { Style::PLAIN }));
+            _ => sum.push((if macos { "pressure: not measured on macOS" } else { "pressure: not measured" }.into(), Style::DIM)),
         }
-        _ => sum.push((if macos { "pressure stalls: not measured on macOS" } else { "pressure stalls: not measured" }.into(), Style::DIM)),
+        let gpu_used = r.gpu_s > 0.0 || r.vram_peak > 0.0 || r.sm_avg.is_some_and(|v| v > 0.0);
+        if gpu_used {
+            let g1 = format!("gpu {}", &*dur(r.gpu_s));
+            let g2 = r.sm_avg.map_or(String::new(), |sm| format!("avg {sm:.0}%"));
+            let g3 = if r.vram_peak > 0.0 { format!("vram {}", cx.human(r.vram_peak, "")) } else { String::new() };
+            sum.push((join_fit(&[&g1, &g2, &g3], " · ", w), Style::PLAIN));
+        }
+    } else {
+        sum.push((
+            format!("cores avg {:.2} · p95 {:.2} · max {:.2} · cpu user {:.1}s · sys {:.1}s", r.cores_avg, r.cores_p95, r.cores_max, r.user_s, r.sys_s),
+            Style::PLAIN,
+        ));
+        sum.push((
+            format!(
+                "mem avg {} · peak {} · io read {} · written {}",
+                cx.human(r.mem_avg, ""),
+                cx.human(r.mem_peak, ""),
+                cx.human(r.io_r, ""),
+                cx.human(r.io_w, "")
+            ),
+            Style::PLAIN,
+        ));
+        let cost = match price {
+            Some(p) => format!(" · cost {cur}{:.4}", r.e_wh / 1000.0 * p),
+            None => String::new(),
+        };
+        sum.push((format!("energy cpu {:.2}Wh · gpu {:.2}Wh · total {:.2}Wh{cost}", r.e_cpu_wh, r.e_gpu_wh, r.e_wh), Style::fg(Color::Yellow)));
+        match r.psi_s {
+            [Some(c), Some(m), Some(i)] => {
+                let mut l = format!("pressure stalls cpu {c:.1}s · mem {m:.1}s · io {i:.1}s");
+                if d.running && r.now[S_PSI..S_PSI + 3].iter().any(Option::is_some) {
+                    let p = |v: Option<f64>| v.map_or(sf!(8, "-"), |v| sf!(8, "{v:.0}%"));
+                    l.push_str(&format!(" · now cpu {} mem {} io {}", p(r.now[S_PSI]), p(r.now[S_PSI + 1]), p(r.now[S_PSI + 2])));
+                }
+                let hot = r.wall > 0.0 && (c / r.wall > 0.05 || m / r.wall > 0.01 || i / r.wall > 0.05);
+                sum.push((l, if hot { Style::fg(Color::Yellow) } else { Style::PLAIN }));
+            }
+            _ => sum.push((if macos { "pressure stalls: not measured on macOS" } else { "pressure stalls: not measured" }.into(), Style::DIM)),
+        }
+        let gpu_used = r.gpu_s > 0.0 || r.vram_peak > 0.0 || r.sm_avg.is_some_and(|v| v > 0.0);
+        if gpu_used {
+            let mut l = format!("gpu busy {}", &*dur(r.gpu_s));
+            if let Some(sm) = r.sm_avg {
+                l.push_str(&format!(" · avg {sm:.0}%"));
+            }
+            if r.vram_peak > 0.0 {
+                l.push_str(&format!(" · vram peak {}", cx.human(r.vram_peak, "")));
+            }
+            sum.push((l, Style::PLAIN));
+        }
     }
     let gpu_used = r.gpu_s > 0.0 || r.vram_peak > 0.0 || r.sm_avg.is_some_and(|v| v > 0.0);
-    if gpu_used {
-        let mut l = format!("gpu busy {}", &*dur(r.gpu_s));
-        if let Some(sm) = r.sm_avg {
-            l.push_str(&format!(" · avg {sm:.0}%"));
-        }
-        if r.vram_peak > 0.0 {
-            l.push_str(&format!(" · vram peak {}", cx.human(r.vram_peak, "")));
-        }
-        sum.push((l, Style::PLAIN));
-    }
     // graphs fill what the header, totals and footer leave
     let foot_y = s.h - 1;
     let top_y = 3;
@@ -1435,9 +1634,15 @@ fn draw_detail(d: &Detail, cx: &Ctx, s: &mut Screen, host: &str, pos: Option<(us
             let h = gh + usize::from(gi < extra);
             super::section_rule(s, y, &format!(" {} ", g.title));
             let top = if g.mul == 1.0 { sf!(24, "{}", g.top) } else { cx.human(g.top, "") };
-            let note = format!(" {} · top {} ", g.note, top);
-            if w > ulen(&note) + ulen(g.title) + 6 {
-                s.text(w - ulen(&note) - 1, y, &note, Style::DIM, ulen(&note));
+            let note = if g.note.is_empty() { format!(" top {} ", top) } else { format!(" {} · top {} ", g.note, top) };
+            let note_shown = if w > ulen(&note) + ulen(g.title) + 6 {
+                Some(note)
+            } else {
+                let short = if !g.note.is_empty() && w > ulen(&g.note) + ulen(g.title) + 8 { format!(" {} ", g.note) } else { format!(" top {} ", top) };
+                if w > ulen(&short) + ulen(g.title) + 6 { Some(short) } else { None }
+            };
+            if let Some(ns) = note_shown {
+                s.text(w - ulen(&ns) - 1, y, &ns, Style::DIM, ulen(&ns));
             }
             // from the job's start, though its first series block may start later
             let pad = sr.map_or(0, |sr| ((sr.start - start as i64) / sr.step).max(0) as usize);
@@ -1452,13 +1657,18 @@ fn draw_detail(d: &Detail, cx: &Ctx, s: &mut Screen, host: &str, pos: Option<(us
     for (i, (l, st)) in sum.iter().take(n_sum).enumerate() {
         s.text(0, y + i, l, *st, w);
     }
-    s.text(
-        0,
-        foot_y,
-        if d.running { "Esc back · ↑↓ previous/next job · q quits · updates live" } else { "Esc back · ↑↓ previous/next job · q quits" },
-        Style::DIM,
-        w,
-    );
+    if narrow {
+        let parts: &[&str] = if d.running { &["Esc back", "↑↓ prev/next", "live"] } else { &["Esc back", "↑↓ prev/next", "q quits"] };
+        s.text(0, foot_y, &join_fit(parts, " · ", w), Style::DIM, w);
+    } else {
+        s.text(
+            0,
+            foot_y,
+            if d.running { "Esc back · ↑↓ previous/next job · q quits · updates live" } else { "Esc back · ↑↓ previous/next job · q quits" },
+            Style::DIM,
+            w,
+        );
+    }
 }
 
 /// A finished job's GPU use: time with GPU work and the VRAM peak (when
@@ -2354,5 +2564,97 @@ mod tests {
         let all = frame(&v, w, 12, false);
         let row = all.lines().find(|l| l.contains(" L1")).unwrap();
         assert!(!row.contains(label) && row.contains("claude 1a2b3c4d") && row.ends_with("1m15s"), "{all}");
+    }
+
+    #[test]
+    fn mobile_44x42_jobs_list_groups_and_detail_audit() {
+        use super::super::fixtures;
+        // 1. Live + finished jobs list (single-host and fleet) at 44x39 (above 3-row dock), 40x33, 50x27, desktop.
+        let mut v = View::default();
+        v.on_jobs_at(fixtures::GPU_JOBS.as_bytes(), fixtures::NOW);
+        let mut f = View::default();
+        let mut mac_feed = Feed::default();
+        mac_feed.merge(fixtures::MAC_JOBS.as_bytes(), fixtures::NOW);
+        f.set_fleet(&[ff(0, "lin-big-omarchy", &v.feed, Some(0.5), "$"), ff(1, "MacBookPro", &mac_feed, Some(0.5), "$")], 0);
+
+        for (kind, view, host) in [("single", &v, "gpu-box"), ("fleet", &f, "fleet")] {
+            for (w, h) in [(44, 39), (40, 33), (50, 27), (140, 24)] {
+                let mut s = Screen::default();
+                s.resize(w, h);
+                s.clipped = 0;
+                view.draw(&Ctx::DEFAULT, &mut s, host, true, Some(true), Some(0.5), "$", false);
+                assert_eq!(s.clipped, 0, "jobs {kind} {w}x{h}");
+                let all: String = (0..s.h).map(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>() + "\n").collect();
+                if w == 44 && h == 39 {
+                    // Running job line 2 keeps CPU, mem, and watts/Wh visible on 44 cols without clipping.
+                    assert!(all.contains("CPU 4.0/4"), "running job CPU at 44x39:\n{all}");
+                    assert!(all.contains("mem 5.0G/8.0G"), "running job mem at 44x39:\n{all}");
+                    assert!(all.contains("29W 2.4Wh"), "running job watts/Wh at 44x39:\n{all}");
+                    // Finished jobs use compact leads so duration, cores, and Wh fit.
+                    assert!(all.contains("22.3Wh"), "finished job energy at 44x39:\n{all}");
+                    let foot = all.lines().last().unwrap();
+                    assert!(!foot.trim_end().ends_with('·'), "dangling separator in footer: {foot:?}");
+                }
+            }
+        }
+
+        // 2. 7-day groups view (loading has no `-0 jobs`, loaded formats compactly without mid-number cut).
+        let mut vg = View::default();
+        vg.on_jobs_at(fixtures::GPU_JOBS.as_bytes(), fixtures::NOW);
+        vg.groups_supported = true;
+        assert!(vg.on_key(b'd', 0));
+        let mut s = Screen::default();
+        s.resize(44, 39);
+        s.clipped = 0;
+        vg.draw(&Ctx::DEFAULT, &mut s, "gpu-box", true, Some(true), Some(0.5), "$", false);
+        assert_eq!(s.clipped, 0, "groups loading 44x39");
+        let loading_all: String = (0..s.h).map(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>() + "\n").collect();
+        assert!(!loading_all.contains("-0"), "no negative zero in loading rule:\n{loading_all}");
+
+        let now = sys::now();
+        let gjson = format!(
+            r#"{{"live":[],"from":{},"groups":[{{"label":"train-eval","jobs":12,"wall_s":7200,"used_core_h":4.5,"res_core_h":8,"cores_p95_max":4,"mem_peak":2147483648,"vram_peak":1073741824,"gpu_h":1.25,"wh":500.0}}],"groups_more":0,"agent_coord":true}}"#,
+            now - 7 * DAY
+        );
+        vg.on_jobs(gjson.as_bytes());
+        for (w, h) in [(44, 39), (40, 33), (50, 27)] {
+            s.resize(w, h);
+            s.clear();
+            s.clipped = 0;
+            vg.draw(&Ctx::DEFAULT, &mut s, "gpu-box", true, Some(true), Some(0.5), "$", false);
+            assert_eq!(s.clipped, 0, "groups loaded {w}x{h}");
+            let all: String = (0..s.h).map(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>() + "\n").collect();
+            assert!(all.contains("12j ") && all.contains("500.0Wh") && all.contains("$0.2500"), "compact group totals at {w}x{h}:\n{all}");
+        }
+
+        // 3. Job detail view (running job + finished GPU job) at 44x39, 40x33, 50x27.
+        assert!(v.open(0));
+        v.on_series(&series(fixtures::GPU_K_L51563));
+        for (w, h) in [(44, 39), (40, 33), (50, 27)] {
+            s.resize(w, h);
+            s.clear();
+            s.clipped = 0;
+            v.draw(&Ctx::DEFAULT, &mut s, "gpu-box", true, Some(true), Some(0.5), "$", false);
+            assert_eq!(s.clipped, 0, "job detail live {w}x{h}");
+            let all: String = (0..s.h).map(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>() + "\n").collect();
+            if w == 44 && h == 39 {
+                assert!(all.contains("res 4.0c 8.0G"), "compact reserved line at 44x39:\n{all}");
+                assert!(all.contains("cores avg 3.79 · p95 4.00 · max 4.02"), "clean cores summary:\n{all}");
+                assert!(all.contains("energy 2.39Wh $0.0012"), "clean energy+cost summary:\n{all}");
+                // CPU cores graph keeps its peak/reserved note on 44 cols.
+                let cpu_rule = all.lines().find(|l| l.contains("cpu cores")).unwrap();
+                assert!(cpu_rule.contains("max 4.02") || cpu_rule.contains("top "), "graph note preserved at 44x39: {cpu_rule:?}");
+            }
+        }
+        // Step to the finished GPU job (most recent done job, right after the running job) and verify GPU graph + summary at 44x39.
+        assert!(v.nav(super::super::Nav::Down, 0));
+        v.on_series(&series(fixtures::GPU_K_L51544));
+        s.resize(44, 39);
+        s.clear();
+        s.clipped = 0;
+        v.draw(&Ctx::DEFAULT, &mut s, "gpu-box", true, Some(true), Some(0.5), "$", false);
+        assert_eq!(s.clipped, 0, "job detail gpu 44x39");
+        let all: String = (0..s.h).map(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>() + "\n").collect();
+        assert!(all.contains("gpu busy %") && all.contains("energy 22.26Wh"), "gpu job detail at 44x39:\n{all}");
     }
 }
