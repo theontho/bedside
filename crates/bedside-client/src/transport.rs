@@ -82,12 +82,22 @@ pub fn poll(fds: &mut [PollFd], timeout: Option<Duration>) -> i32 {
 /// Wait until `fd` is readable or `timeout` passes (None: no limit).
 /// Returns Ok(false) on timeout.
 pub fn wait_readable(fd: RawFd, timeout: Option<Duration>) -> io::Result<bool> {
-    let mut pfd = [pollfd(fd, POLLIN)];
-    let r = poll(&mut pfd, timeout);
-    if r < 0 {
-        return Err(io::Error::last_os_error());
+    let deadline = timeout.map(|t| std::time::Instant::now() + t);
+    loop {
+        let left = deadline.map(|d| d.saturating_duration_since(std::time::Instant::now()));
+        let mut pfd = [pollfd(fd, POLLIN)];
+        let r = poll(&mut pfd, left);
+        if r >= 0 {
+            return Ok(r > 0);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Ok(false);
+        }
     }
-    Ok(r > 0)
 }
 
 /// A connected stream to a daemon (or, in the daemon, from a client).
