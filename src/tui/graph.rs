@@ -324,13 +324,14 @@ pub fn nice_top(max: f64) -> f64 {
     if !positive(max) {
         return 1.0;
     }
-    let p = 10f64.powf(max.log10().floor());
-    for m in [1.0, 2.0, 5.0, 10.0] {
+    let exp = max.log10().floor() as i32;
+    let p = if exp >= -308 { 10f64.powi(exp) } else { 10f64.powf(exp as f64) };
+    for m in [1.0, 2.0, 5.0] {
         if m * p >= max * (1.0 - 1e-12) {
             return m * p;
         }
     }
-    10.0 * p
+    if exp >= -309 { 10f64.powi(exp + 1) } else { 10.0 * p }
 }
 
 #[cfg(test)]
@@ -363,6 +364,8 @@ mod tests {
         assert_eq!(nice_top(1001.0), 2000.0);
         assert_eq!(nice_top(3.3e6), 5e6);
         assert_eq!(nice_top(0.31), 0.5);
+        assert_eq!(nice_top(0.65), 1.0);
+        assert_eq!(nice_top(650.0 / 1024.0), 1.0);
     }
 
     #[test]

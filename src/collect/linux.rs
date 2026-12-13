@@ -408,6 +408,26 @@ fn exists(p: &str) -> bool {
     Path::new(p).exists()
 }
 
+fn net_kind_at(net_root: &Path, name: &str) -> Option<&'static str> {
+    if name.starts_with("tailscale") {
+        Some("tailscale")
+    } else if name.starts_with("wg") {
+        Some("vpn")
+    } else if net_root.join(name).join("device").exists() {
+        // Skip VF/slave NICs whose master is itself a device-backed NIC
+        // (e.g. Azure Accelerated Networking MANA/Mellanox VF enslaved
+        // under hv_netvsc eth0) so total rx/tx rates are not doubled;
+        // virtual masters (br0, bond0) lack `master/device`.
+        if net_root.join(name).join("master").join("device").exists() {
+            return None;
+        }
+        let wireless = net_root.join(name).join("wireless").exists() || net_root.join(name).join("phy80211").exists();
+        Some(if wireless { "wifi" } else { "ether" })
+    } else {
+        None
+    }
+}
+
 impl Linux {
     /// Count agent processes by name (`ag.*`); off, the process count
     /// reads no names and the `ag.*` series stay empty.
@@ -792,15 +812,9 @@ impl Linux {
         for n in &mut self.nets {
             n.seen = false;
         }
+        let net_root = Path::new("/sys/class/net");
         for name in rd.filter_map(|e| e.ok()?.file_name().into_string().ok()) {
-            let kind = if name.starts_with("tailscale") {
-                "tailscale"
-            } else if name.starts_with("wg") {
-                "vpn"
-            } else if exists(&format!("/sys/class/net/{name}/device")) {
-                let wireless = exists(&format!("/sys/class/net/{name}/wireless")) || exists(&format!("/sys/class/net/{name}/phy80211"));
-                if wireless { "wifi" } else { "ether" }
-            } else {
+            let Some(kind) = net_kind_at(net_root, &name) else {
                 continue;
             };
             if let Some(n) = self.nets.iter_mut().find(|n| n.name == name) {
@@ -812,6 +826,11 @@ impl Linux {
             }
             let ids = super::net_ids(reg, &name);
             self.nets.push(NetState { name, kind, ids, prev: None, seen: true });
+        }
+        for n in &mut self.nets {
+            if !n.seen {
+                n.prev = None;
+            }
         }
     }
 
@@ -1640,6 +1659,31 @@ mod tests {
         assert_eq!(w.fds.len(), 3);
         assert!(!w.fds.contains_key(&20));
         assert_eq!(CommWalk::new("/nonexistent-bedside").count(), None);
+    }
+
+    #[test]
+    fn net_kind_skips_device_backed_slaves_but_keeps_bridge_slaves() {
+        let tmp = crate::store::TmpDir::new("netkind");
+        put(&tmp.0, "eth0/device/vendor", "0x1414\n");
+        put(&tmp.0, "ens1/device/vendor", "0x1414\n");
+        std::os::unix::fs::symlink("../eth0", tmp.0.join("ens1/master")).unwrap();
+        put(&tmp.0, "wlan0/device/vendor", "0x8086\n");
+        put(&tmp.0, "wlan0/wireless/empty", "");
+        put(&tmp.0, "br0/bridge/bridge_id", "8000.0\n");
+        put(&tmp.0, "eth1/device/vendor", "0x10ec\n");
+        std::os::unix::fs::symlink("../br0", tmp.0.join("eth1/master")).unwrap();
+        put(&tmp.0, "tailscale0/mtu", "1280\n");
+        put(&tmp.0, "wg0/mtu", "1420\n");
+        put(&tmp.0, "lo/mtu", "65536\n");
+
+        assert_eq!(net_kind_at(&tmp.0, "eth0"), Some("ether"));
+        assert_eq!(net_kind_at(&tmp.0, "ens1"), None);
+        assert_eq!(net_kind_at(&tmp.0, "wlan0"), Some("wifi"));
+        assert_eq!(net_kind_at(&tmp.0, "br0"), None);
+        assert_eq!(net_kind_at(&tmp.0, "eth1"), Some("ether"));
+        assert_eq!(net_kind_at(&tmp.0, "tailscale0"), Some("tailscale"));
+        assert_eq!(net_kind_at(&tmp.0, "wg0"), Some("vpn"));
+        assert_eq!(net_kind_at(&tmp.0, "lo"), None);
     }
 
     /// Live check on a real host: `cargo test sample_live -- --ignored --nocapture`.

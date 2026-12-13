@@ -23,6 +23,10 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Statically link the MSVC CRT on Windows releases so bedside.exe runs on
+  # fresh Windows / Windows Server hosts without the VC++ Redistributable.
+  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+  CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
 
 jobs:
   build:
@@ -73,6 +77,10 @@ jobs:
           set -euo pipefail
           bin=target/$TARGET/release/bedside
           [[ "$TARGET" == *windows* ]] && bin=$bin.exe
+          if [[ "$TARGET" == *windows* ]] && grep -a -iq 'vcruntime140\.dll' "$bin"; then
+            echo "::error::$bin dynamically links vcruntime140.dll (expected +crt-static)"
+            exit 1
+          fi
           if command -v file > /dev/null; then file "$bin"; fi
           run=()
           if [[ "$TARGET" == x86_64-apple-darwin ]]; then
