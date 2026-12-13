@@ -420,6 +420,48 @@ fn parse_mtr_core_sensor(name: &str) -> Option<(bool, u32, u32)> {
     Some((is_p, cluster, sensor))
 }
 
+/// Partition IOHID temperature services into `(mtr_e, mtr_p, list, hid_has_mtr)`.
+/// Parses numbered and unnumbered `eACC*`/`pACC*` MTR core sensors before the
+/// generic `classify_temp` / `"ACC MTR Temp"` gates so numbered clusters like
+/// `eACC0 MTR Temp Sensor3` and `pACC1 MTR Temp Sensor2` are discovered too.
+fn classify_hid_services<T: Copy>(items: impl IntoIterator<Item = (String, T)>) -> (Vec<((u32, u32), T)>, Vec<((u32, u32), T)>, Vec<(T, TempKind)>, [bool; 2]) {
+    let mut per = [0usize; 4];
+    let mut list = Vec::new();
+    let mut mtr_e: Vec<((u32, u32), T)> = Vec::new();
+    let mut mtr_p: Vec<((u32, u32), T)> = Vec::new();
+    let mut hid_has_mtr = [false; 2];
+    for (pname, svc) in items {
+        if let Some((is_p, cluster, sensor)) = parse_mtr_core_sensor(&pname) {
+            hid_has_mtr[0] = true;
+            let key = (cluster, sensor);
+            let dst = if is_p { &mut mtr_p } else { &mut mtr_e };
+            if !dst.iter().any(|(k, _)| *k == key) {
+                dst.push((key, svc));
+            }
+            continue;
+        }
+        let Some(kind) = classify_temp(&pname) else { continue };
+        if pname.contains("ACC MTR Temp") {
+            hid_has_mtr[0] = true;
+        } else if pname.starts_with("GPU MTR Temp") {
+            hid_has_mtr[1] = true;
+        }
+        let cap = match kind {
+            TempKind::Cpu => 6,
+            TempKind::Gpu => 4,
+            _ => 1,
+        };
+        if per[kind as usize] >= cap || list.len() == MAX_TEMPS {
+            continue;
+        }
+        per[kind as usize] += 1;
+        list.push((svc, kind));
+    }
+    mtr_e.sort_by_key(|(k, _)| *k);
+    mtr_p.sort_by_key(|(k, _)| *k);
+    (mtr_e, mtr_p, list, hid_has_mtr)
+}
+
 /// Map discovered E-core and P-core temperature sensors onto logical CPU indices
 /// (`0..n_e` for efficiency cores, `n_e..ncores` for performance cores), matching
 /// `c.N` ordering on Apple Silicon without ever assigning a P-core sensor to an
@@ -899,41 +941,14 @@ impl Mac {
         // Keep a handful of sensors per kind: reading each one is an IPC.
         // M2+ eACC/pACC MTR sensors are deduplicated and sorted by (cluster, sensor)
         // so they map deterministically to per-core `t.c.N` while also feeding `t.cpu`.
-        let mut per = [0usize; 4];
-        let mut list = Vec::new();
-        let mut mtr_e: Vec<((u32, u32), CFTypeRef)> = Vec::new();
-        let mut mtr_p: Vec<((u32, u32), CFTypeRef)> = Vec::new();
-        for s in d::array_items(services.ptr()) {
+        let named = d::array_items(services.ptr()).into_iter().filter_map(|s| {
             // SAFETY: s is an IOHIDServiceClient; result is +1.
-            let Some(p) = Cf::new(unsafe { (h.service_copy_property)(s, self.k.product.ptr()) }) else { continue };
-            let pname = d::to_string(p.ptr());
-            let Some(kind) = classify_temp(&pname) else { continue };
-            if pname.contains("ACC MTR Temp") {
-                self.hid_has_mtr[0] = true;
-                if let Some((is_p, cluster, sensor)) = parse_mtr_core_sensor(&pname) {
-                    let key = (cluster, sensor);
-                    let dst = if is_p { &mut mtr_p } else { &mut mtr_e };
-                    if !dst.iter().any(|(k, _)| *k == key) {
-                        dst.push((key, s));
-                    }
-                    continue;
-                }
-            } else if pname.starts_with("GPU MTR Temp") {
-                self.hid_has_mtr[1] = true;
-            }
-            let cap = match kind {
-                TempKind::Cpu => 6,
-                TempKind::Gpu => 4,
-                _ => 1,
-            };
-            if per[kind as usize] >= cap || list.len() == MAX_TEMPS {
-                continue;
-            }
-            per[kind as usize] += 1;
-            list.push((s, kind));
-        }
-        mtr_e.sort_by_key(|(k, _)| *k);
-        mtr_p.sort_by_key(|(k, _)| *k);
+            let p = Cf::new(unsafe { (h.service_copy_property)(s, self.k.product.ptr()) })?;
+            Some((d::to_string(p.ptr()), s))
+        });
+        let (mtr_e, mtr_p, mut list, hid_has_mtr) = classify_hid_services(named);
+        self.hid_has_mtr = hid_has_mtr;
+        let mut cpu_count = list.iter().filter(|(_, k)| *k == TempKind::Cpu).count();
         let (e_cpus, p_cpus) = map_core_sensors(mtr_e.len(), mtr_p.len(), self.n_e, self.ncores);
         let mut mtr_cores = Vec::new();
         for (cpu, &(_, svc)) in e_cpus.iter().zip(&mtr_e).chain(p_cpus.iter().zip(&mtr_p)) {
@@ -944,10 +959,10 @@ impl Mac {
         }
         // Any excess MTR sensors beyond core count still feed `t.cpu` max.
         for &(_, svc) in mtr_e.iter().skip(e_cpus.len()).chain(mtr_p.iter().skip(p_cpus.len())) {
-            if per[TempKind::Cpu as usize] >= 6 || list.len() == MAX_TEMPS {
+            if cpu_count >= 6 || list.len() == MAX_TEMPS {
                 break;
             }
-            per[TempKind::Cpu as usize] += 1;
+            cpu_count += 1;
             list.push((svc, TempKind::Cpu));
         }
         Some(Temps { h, _client: client, _services: services, list, mtr_cores })
@@ -1372,7 +1387,7 @@ impl Mac {
         let (cpu_j, ane_j, dram_j) = (p.cpu_j, p.ane_j, p.dram_j);
         self.power_last = [Some(cpu_j / dt), Some(gpu_j / dt), Some(ane_j / dt), Some(dram_j / dt), util];
         self.cpu_mhz_last = weighted_mhz(p.cpu_freq_weighted, p.cpu_freq_res, p.cpu_freq_res, false);
-        self.gpu_clk_last = weighted_mhz(p.gpu_freq_weighted, p.gpu_freq_res, p.gpu_all, !ior.dvfs.gpu.is_empty());
+        self.gpu_clk_last = weighted_mhz(p.gpu_freq_weighted, p.gpu_freq_res, p.gpu_all, !ior.dvfs.gpu.is_empty() && p.gpu_busy == 0.0);
     }
 
     /// SMC power keys (as macmon reads them): PSTR = whole-system power,
@@ -1918,7 +1933,7 @@ fn energy_j(v: f64, unit: &str) -> f64 {
 /// M1/M1 Pro "PMU tdie*" (CPU die) and "PMU TP*g" (GPU); M2+ "pACC/eACC MTR
 /// Temp Sensor*" and "GPU MTR Temp Sensor*"; "NAND CH0 temp"; "gas gauge battery".
 pub fn classify_temp(name: &str) -> Option<TempKind> {
-    if name.starts_with("PMU tdie") || name.contains("ACC MTR Temp") {
+    if name.starts_with("PMU tdie") || name.contains("ACC MTR Temp") || parse_mtr_core_sensor(name).is_some() {
         Some(TempKind::Cpu)
     } else if name.starts_with("GPU MTR Temp") || (name.starts_with("PMU TP") && name.len() > 6 && name.ends_with('g')) {
         Some(TempKind::Gpu)
@@ -2097,10 +2112,11 @@ mod tests {
 
         // GPU active 10% at 1296 MHz, 90% OFF -> reports active effective clock 1296 MHz
         assert_eq!(weighted_mhz(10.0 * 1296.0, 10.0, 100.0, true), Some(1296.0));
-        // GPU 100% OFF with known table -> 0 MHz
+        // GPU 100% OFF with known table -> 0 MHz (zero_when_idle = has_table && gpu_busy == 0.0)
         assert_eq!(weighted_mhz(0.0, 0.0, 100.0, true), Some(0.0));
-        // GPU 100% OFF without table (or no residency observed) -> None
+        // GPU 100% active in an unmapped P-state (gpu_busy > 0, gpu_freq_res == 0) -> None (not 0 MHz)
         assert_eq!(weighted_mhz(0.0, 0.0, 100.0, false), None);
+        // GPU 100% OFF without table (or no residency observed) -> None
         assert_eq!(weighted_mhz(0.0, 0.0, 0.0, true), None);
         // CPU with zero active residency -> None
         assert_eq!(weighted_mhz(0.0, 0.0, 0.0, false), None);
@@ -2115,6 +2131,23 @@ mod tests {
         assert_eq!(parse_mtr_core_sensor("GPU MTR Temp Sensor0"), None);
         assert_eq!(parse_mtr_core_sensor("PMU tdie3"), None);
         assert_eq!(parse_mtr_core_sensor("pACC MTR Temp Sensor"), None);
+        assert_eq!(classify_temp("eACC0 MTR Temp Sensor3"), Some(TempKind::Cpu));
+        assert_eq!(classify_temp("pACC1 MTR Temp Sensor2"), Some(TempKind::Cpu));
+
+        // Discovery path handles numbered clusters (eACC0/pACC1) alongside GPU/SSD sensors
+        let (mtr_e, mtr_p, list, hid_has_mtr) = classify_hid_services([
+            ("pACC1 MTR Temp Sensor2".to_string(), 10usize),
+            ("eACC0 MTR Temp Sensor3".to_string(), 11),
+            ("eACC0 MTR Temp Sensor0".to_string(), 12),
+            ("eACC0 MTR Temp Sensor3".to_string(), 13), // duplicate key skipped
+            ("pACC0 MTR Temp Sensor1".to_string(), 14),
+            ("GPU MTR Temp Sensor0".to_string(), 15),
+            ("NAND CH0 temp".to_string(), 16),
+        ]);
+        assert_eq!(hid_has_mtr, [true, true]);
+        assert_eq!(mtr_e, vec![((0, 0), 12), ((0, 3), 11)]);
+        assert_eq!(mtr_p, vec![((0, 1), 14), ((1, 2), 10)]);
+        assert_eq!(list, vec![(15, TempKind::Gpu), (16, TempKind::Ssd)]);
 
         // M1 Pro / Max: 2 E-cores (c.0..1) + 8 P-cores (c.2..9)
         assert_eq!(map_core_sensors(2, 8, 2, 10), (vec![0, 1], vec![2, 3, 4, 5, 6, 7, 8, 9]));
