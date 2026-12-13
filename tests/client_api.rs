@@ -195,7 +195,11 @@ fn client_over_connect_stdio() {
     // with the status that says so, from the first request; over_command
     // succeeds even when the command ended before the hello (#197)
     let mut cmd = Command::new(bin());
-    cmd.args(["connect", "--stdio", "--socket", s.0.join("nothing-here").to_str().unwrap()]).stderr(Stdio::null());
+    cmd.args(["connect", "--stdio", "--config", s.0.join("config.toml").to_str().unwrap(), "--socket", s.0.join("nothing-here").to_str().unwrap()])
+        .env("HOME", &s.0)
+        .env("USERPROFILE", &s.0)
+        .env("XDG_CONFIG_HOME", s.0.join("xdg"))
+        .stderr(Stdio::null());
     let mut c = Client::over_command(cmd).unwrap();
     let e = c.info().err().unwrap();
     assert!(matches!(&e, ConnError::Exited(st) if st.code() == Some(proto::NO_DAEMON_EXIT)), "{e:?}");

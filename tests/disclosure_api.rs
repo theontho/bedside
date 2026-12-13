@@ -148,7 +148,12 @@ impl Setup {
         let token = || TokenSpec::File(self.dir.join("key"));
         match via {
             Via::Socket => Client::open(self.dir.join("sock").to_str().unwrap(), None).unwrap(),
-            Via::Stdio => Client::over_command(command(&self.dir, &["connect", "--stdio"])).unwrap(),
+            Via::Stdio => {
+                let mut cmd = command(&self.dir, &["connect", "--stdio"]);
+                let log = std::fs::File::create(self.dir.join("stdio.log")).unwrap();
+                cmd.stderr(log);
+                Client::over_command(cmd).unwrap()
+            }
             Via::Open => Client::connect(&tcp).unwrap(),
             Via::Token => Client::connect_with_token(&tcp, Some(&token())).unwrap(),
         }
@@ -160,8 +165,16 @@ impl Setup {
     fn sees(&self, via: Via) -> (bool, bool, Option<bool>) {
         let mut c = self.client(via);
         assert_eq!(c.conn().is_encrypted(), matches!(via, Via::Token), "{via:?}: encrypted");
-        // a failed request shows the daemon's log too
-        let log = || std::fs::read_to_string(self.dir.join("daemon.log")).unwrap_or_default();
+        // a failed request shows the daemon's log (and connect --stdio's stderr)
+        let log = || {
+            let mut out = std::fs::read_to_string(self.dir.join("daemon.log")).unwrap_or_default();
+            let stdio = std::fs::read_to_string(self.dir.join("stdio.log")).unwrap_or_default();
+            if !stdio.is_empty() {
+                out.push_str("\n--- stdio.log ---\n");
+                out.push_str(&stdio);
+            }
+            out
+        };
         let l = c.listening_with(&ListeningRequest::new().env([VAR])).unwrap_or_else(|e| panic!("{via:?}: listening: {e:?}\n{}", log()));
         let me = l.listeners.iter().find(|r| r.pid == Some(self.pid)).unwrap_or_else(|| panic!("{via:?}: the daemon's listener in {l:?}"));
         let args = me.args.as_ref().is_some_and(|a| a.contains("daemon"));
@@ -529,7 +542,9 @@ fn the_safe_view_names_jobs_generically() {
                     std::thread::sleep(Duration::from_millis(200));
                 };
                 assert!(msg.starts_with(&format!("{n3} finished after ")) && msg.ends_with(" (L3)") && !msg.contains("secret"), "{tag}: {msg}");
-                let open = full.alerts().unwrap();
+                let open = full
+                    .alerts()
+                    .unwrap_or_else(|e| panic!("{tag}: full alerts: {e:?}\n{}", std::fs::read_to_string(s.dir.join("daemon.log")).unwrap_or_default()));
                 assert!(open.list.iter().any(|a| a.subject == "jobs.L3" && a.msg.contains("secret-live")), "{tag}: {:?}", open.list);
             }
         }
