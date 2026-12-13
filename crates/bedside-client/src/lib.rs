@@ -332,6 +332,54 @@ pub const NO_NET: &str = "bedside-client was built without its `remote` feature 
 /// How long a [`Client`] waits for an answer unless told otherwise.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Default timeout for completing the initial SSH hello handshake in
+/// [`Client::over_ssh`] / [`Client::over_ssh_with`] when `connect_timeout`
+/// is not set.
+const SSH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Try connecting over each shell in `shells` in order, falling back only
+/// when the error indicates an incompatible remote shell rather than an SSH
+/// transport, timeout, auth, protocol-version, or no-daemon failure.
+fn ssh_try_shells<T, F>(shells: &[transport::SshShell], mut connect: F) -> Result<T, ConnError>
+where
+    F: FnMut(transport::SshShell) -> Result<T, ConnError>,
+{
+    debug_assert!(!shells.is_empty());
+    let mut best_not_installed: Option<ConnError> = None;
+    let last = shells.len() - 1;
+    for (idx, &shell) in shells.iter().enumerate() {
+        match connect(shell) {
+            Ok(c) => return Ok(c),
+            Err(e) => {
+                if idx == last {
+                    let shell_mismatch = matches!(e, ConnError::Corrupt { .. }) || (matches!(e, ConnError::Exited(_)) && e.failure() == Failure::Other);
+                    if shell_mismatch && let Some(prev) = best_not_installed {
+                        return Err(prev);
+                    }
+                    return Err(e);
+                }
+                match &e {
+                    ConnError::Exited(st) => match st.code() {
+                        Some(255) | Some(proto::NO_DAEMON_EXIT) => return Err(e),
+                        // `cmd.exe` explicitly runs `exit /b 127` only when cmd
+                        // syntax succeeded and `bedside.exe` was missing.
+                        Some(127) if shell == transport::SshShell::Cmd => return Err(e),
+                        Some(127) if best_not_installed.is_none() => {
+                            best_not_installed = Some(e);
+                        }
+                        _ => {}
+                    },
+                    // Non-protocol shell output on stdout (e.g. error text from
+                    // an incompatible shell before exit): try the next shell.
+                    ConnError::Corrupt { .. } => {}
+                    _ => return Err(e),
+                }
+            }
+        }
+    }
+    unreachable!("shells is non-empty")
+}
+
 /// Most live frames a [`Subscription`] holds while it waits for the answer
 /// to a request; past it the oldest samples are dropped (directories are
 /// kept). At one sample a second that is 17 minutes of samples.
@@ -624,6 +672,47 @@ impl Client {
     pub fn over_command(cmd: std::process::Command) -> Result<Client, ConnError> {
         let s = transport::ChildStream::spawn(cmd).map_err(error::spawn_failed)?;
         Client::over_child(s)
+    }
+
+    /// Connect to `host`'s daemon over SSH (`bedside connect --stdio`),
+    /// trying a Unix POSIX shell first and automatically falling back to
+    /// Windows OpenSSH (`cmd.exe`, then PowerShell) if the remote rejects
+    /// POSIX shell syntax.
+    ///
+    /// Unlike [`Client::over_command`], this completes the protocol hello
+    /// handshake before returning so it can detect an incompatible remote
+    /// shell and fall back cleanly.
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), bedside_client::ConnError> {
+    /// let mut c = bedside_client::Client::over_ssh("winbox")?;
+    /// println!("{:?}", c.info()?.host());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn over_ssh(host: &str) -> Result<Client, ConnError> {
+        Client::over_ssh_with(host, &transport::SshOptions::default())
+    }
+
+    /// [`Client::over_ssh`] with [`transport::SshOptions`] (explicit remote
+    /// shell, custom binary path, connect timeout, extra ssh arguments, or
+    /// suppressed stderr).
+    pub fn over_ssh_with(host: &str, opts: &transport::SshOptions) -> Result<Client, ConnError> {
+        let timeout = opts.connect_timeout.map(|s| Duration::from_secs(u64::from(s).max(1) + 5)).unwrap_or(SSH_HANDSHAKE_TIMEOUT);
+        let one;
+        let shells: &[transport::SshShell] = match opts.shell {
+            Some(sh) => {
+                one = [sh];
+                &one
+            }
+            None => &transport::SshShell::ALL,
+        };
+        ssh_try_shells(shells, |shell| {
+            let cmd = transport::ssh_command_with(host, shell, opts)?;
+            let s = transport::ChildStream::spawn(cmd).map_err(error::spawn_failed)?;
+            let conn = auth::handshake(Conn::new(transport::Stream::Child(s)), None, Some(timeout))?;
+            Ok(Client::from_conn(conn))
+        })
     }
 
     /// [`Client::over_command`] on a child started: send the hello.
@@ -2024,6 +2113,145 @@ mod tests {
         let mut c = Client::over_child(child).unwrap();
         let e = c.info().err().unwrap();
         assert!(matches!(&e, ConnError::Closed) || matches!(&e, ConnError::Io(io) if reset(io)), "{e:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_shell_fallback_matrix() {
+        use std::os::unix::process::ExitStatusExt;
+        use transport::SshShell;
+        let exit = |c: i32| ConnError::Exited(std::process::ExitStatus::from_raw((c & 0xff) << 8));
+
+        // 1. Unix POSIX succeeds on first attempt
+        let mut tried = Vec::new();
+        let r = ssh_try_shells(&SshShell::ALL, |sh| {
+            tried.push(sh);
+            Ok(sh)
+        });
+        assert_eq!(r.unwrap(), SshShell::Posix);
+        assert_eq!(tried, [SshShell::Posix]);
+
+        // 2. SSH transport failure (255) stops immediately without retrying
+        let mut tried = Vec::new();
+        let e = ssh_try_shells::<(), _>(&SshShell::ALL, |sh| {
+            tried.push(sh);
+            Err(exit(255))
+        })
+        .unwrap_err();
+        assert_eq!(e.failure(), Failure::Transport);
+        assert_eq!(tried, [SshShell::Posix]);
+
+        // 3. Unix NoDaemon (69) stops immediately
+        let mut tried = Vec::new();
+        let e = ssh_try_shells::<(), _>(&SshShell::ALL, |sh| {
+            tried.push(sh);
+            Err(exit(proto::NO_DAEMON_EXIT))
+        })
+        .unwrap_err();
+        assert_eq!(e.failure(), Failure::NoDaemon);
+        assert_eq!(tried, [SshShell::Posix]);
+
+        // 4. Timeout stops immediately
+        let mut tried = Vec::new();
+        let e = ssh_try_shells::<(), _>(&SshShell::ALL, |sh| {
+            tried.push(sh);
+            Err(ConnError::Timeout)
+        })
+        .unwrap_err();
+        assert_eq!(e.failure(), Failure::Timeout);
+        assert_eq!(tried, [SshShell::Posix]);
+
+        // 5. Windows cmd.exe: Posix fails with 9009 (truncated to 49 on Unix), Cmd succeeds
+        let mut tried = Vec::new();
+        let r = ssh_try_shells(&SshShell::ALL, |sh| {
+            tried.push(sh);
+            match sh {
+                SshShell::Posix => Err(exit(9009)),
+                SshShell::Cmd => Ok("cmd-ok"),
+                SshShell::PowerShell => unreachable!(),
+            }
+        });
+        assert_eq!(r.unwrap(), "cmd-ok");
+        assert_eq!(tried, [SshShell::Posix, SshShell::Cmd]);
+
+        // 6. Windows cmd.exe with Git Bash `sh` on PATH (Posix exits 127) -> Cmd finds bedside.exe
+        let mut tried = Vec::new();
+        let r = ssh_try_shells(&SshShell::ALL, |sh| {
+            tried.push(sh);
+            match sh {
+                SshShell::Posix => Err(exit(127)),
+                SshShell::Cmd => Ok("cmd-found"),
+                SshShell::PowerShell => unreachable!(),
+            }
+        });
+        assert_eq!(r.unwrap(), "cmd-found");
+        assert_eq!(tried, [SshShell::Posix, SshShell::Cmd]);
+
+        // 7. Windows cmd.exe with bedside.exe not installed: Cmd exits 127 -> stops before PowerShell
+        let mut tried = Vec::new();
+        let e = ssh_try_shells::<(), _>(&SshShell::ALL, |sh| {
+            tried.push(sh);
+            match sh {
+                SshShell::Posix => Err(exit(9009)),
+                SshShell::Cmd => Err(exit(127)),
+                SshShell::PowerShell => unreachable!(),
+            }
+        })
+        .unwrap_err();
+        assert_eq!(e.failure(), Failure::NotInstalled);
+        assert_eq!(tried, [SshShell::Posix, SshShell::Cmd]);
+
+        // 8. Windows PowerShell: Posix fails (1 or Corrupt), Cmd fails (1), PowerShell succeeds
+        let mut tried = Vec::new();
+        let r = ssh_try_shells(&SshShell::ALL, |sh| {
+            tried.push(sh);
+            match sh {
+                SshShell::Posix => Err(ConnError::corrupt("frame length")),
+                SshShell::Cmd => Err(exit(1)),
+                SshShell::PowerShell => Ok("ps-ok"),
+            }
+        });
+        assert_eq!(r.unwrap(), "ps-ok");
+        assert_eq!(tried, [SshShell::Posix, SshShell::Cmd, SshShell::PowerShell]);
+
+        // 9. Windows PowerShell NoDaemon (69) and NotInstalled (127)
+        let e = ssh_try_shells::<(), _>(&SshShell::ALL, |sh| match sh {
+            SshShell::PowerShell => Err(exit(proto::NO_DAEMON_EXIT)),
+            _ => Err(exit(1)),
+        })
+        .unwrap_err();
+        assert_eq!(e.failure(), Failure::NoDaemon);
+
+        let e = ssh_try_shells::<(), _>(&SshShell::ALL, |sh| match sh {
+            SshShell::PowerShell => Err(exit(127)),
+            _ => Err(exit(1)),
+        })
+        .unwrap_err();
+        assert_eq!(e.failure(), Failure::NotInstalled);
+
+        // 10. Unix host without bedside: Posix exits 127, Cmd & PowerShell fail with sh syntax
+        // error (exit 2) -> preserves the original NotInstalled (127) error!
+        let mut tried = Vec::new();
+        let e = ssh_try_shells::<(), _>(&SshShell::ALL, |sh| {
+            tried.push(sh);
+            match sh {
+                SshShell::Posix => Err(exit(127)),
+                SshShell::Cmd | SshShell::PowerShell => Err(exit(2)),
+            }
+        })
+        .unwrap_err();
+        assert_eq!(e.failure(), Failure::NotInstalled);
+        assert_eq!(tried, [SshShell::Posix, SshShell::Cmd, SshShell::PowerShell]);
+
+        // 11. Explicit single shell never falls back
+        let mut tried = Vec::new();
+        let e = ssh_try_shells::<(), _>(&[SshShell::PowerShell], |sh| {
+            tried.push(sh);
+            Err(exit(1))
+        })
+        .unwrap_err();
+        assert_eq!(e.failure(), Failure::Other);
+        assert_eq!(tried, [SshShell::PowerShell]);
     }
 
     fn text_answer(out: &mut Vec<u8>, ty: u8, text: &[u8]) {

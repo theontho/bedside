@@ -349,22 +349,284 @@ fn resolve(host: &str, port: u16, timeout: Option<Duration>) -> io::Result<Vec<s
 /// the profile that puts `~/.local/bin` (where bedside's `install.sh`, and
 /// INSTALL.md, put it) on the `PATH`, so a plain
 /// `ssh HOST bedside connect --stdio` exits with 127 there. BatchMode makes
-/// ssh fail (255) rather than ask for a password on the terminal. The host
-/// must run a Unix shell (not Windows' OpenSSH with cmd or PowerShell).
+/// ssh fail (255) rather than ask for a password on the terminal.
+///
+/// This builds a POSIX-shell command (Linux, macOS, BSD). For Windows
+/// OpenSSH remotes (`cmd.exe` or PowerShell), use [`ssh_command_for`],
+/// [`ssh_command_with`], or [`Client::over_ssh`](crate::Client::over_ssh)
+/// (which falls back from POSIX to Windows `cmd.exe` and PowerShell
+/// automatically).
 ///
 /// ```no_run
 /// let c = bedside_client::Client::over_command(bedside_client::transport::ssh_command("nas"));
 /// ```
 pub fn ssh_command(host: &str) -> Command {
+    ssh_command_for(host, SshShell::Posix)
+}
+
+/// The command that reaches `host`'s daemon over SSH using a specific remote
+/// login shell ([`SshShell`]).
+///
+/// ```no_run
+/// use bedside_client::transport::{SshShell, ssh_command_for};
+///
+/// let c = bedside_client::Client::over_command(ssh_command_for("winbox", SshShell::Cmd));
+/// ```
+pub fn ssh_command_for(host: &str, shell: SshShell) -> Command {
     let mut cmd = Command::new("ssh");
     // `--`: a host that starts with `-` is not taken for an option
-    cmd.args(["-o", "BatchMode=yes", "--", host, SSH_REMOTE]);
+    cmd.args(["-o", "BatchMode=yes", "--", host, shell.remote_command()]);
     cmd
 }
 
-/// What [`ssh_command`] runs on the host (one argument: ssh hands it to the
-/// remote user's shell, which runs `sh` with the quoted script).
+/// The remote login shell an SSH target uses to run `bedside connect --stdio`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SshShell {
+    /// A Unix POSIX shell (`sh`, `bash`, `zsh`, `fish`, `csh`): runs
+    /// `sh -c '...'` with `~/.local/bin`, `/usr/local/bin` and
+    /// `/opt/homebrew/bin` on `PATH`.
+    #[default]
+    Posix,
+    /// Windows OpenSSH with `cmd.exe` as its default shell: prepends common
+    /// Windows install directories (`%USERPROFILE%\.local\bin`,
+    /// `%LOCALAPPDATA%\bedside\bin`, `%LOCALAPPDATA%\Programs\bedside`,
+    /// `%USERPROFILE%\scoop\shims`, `%USERPROFILE%\.cargo\bin`) to `PATH`
+    /// and runs `bedside.exe connect --stdio`, exiting 127 when not found.
+    Cmd,
+    /// Windows OpenSSH with PowerShell (`powershell.exe` or `pwsh.exe`) as
+    /// its default shell: locates `bedside.exe` in common Windows install
+    /// directories or `PATH` and spawns it via `System.Diagnostics.Process`
+    /// with inherited raw standard handles (avoiding PowerShell's text
+    /// pipeline), exiting 127 when not found.
+    PowerShell,
+}
+
+impl SshShell {
+    /// Shells tried in order when auto-detecting a remote host's shell.
+    pub const ALL: [SshShell; 3] = [SshShell::Posix, SshShell::Cmd, SshShell::PowerShell];
+
+    /// Canonical name (`"posix"`, `"cmd"`, `"powershell"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SshShell::Posix => "posix",
+            SshShell::Cmd => "cmd",
+            SshShell::PowerShell => "powershell",
+        }
+    }
+
+    /// The default remote command string for this shell.
+    pub fn remote_command(self) -> &'static str {
+        match self {
+            SshShell::Posix => SSH_REMOTE,
+            SshShell::Cmd => SSH_REMOTE_CMD,
+            SshShell::PowerShell => SSH_REMOTE_POWERSHELL,
+        }
+    }
+}
+
+impl std::fmt::Display for SshShell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Error returned when parsing an [`SshShell`] from a string fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParseSshShellError(String);
+
+impl std::fmt::Display for ParseSshShellError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "unknown SSH shell {:?}: expected \"posix\", \"cmd\", or \"powershell\"", self.0)
+    }
+}
+
+impl std::error::Error for ParseSshShellError {}
+
+impl std::str::FromStr for SshShell {
+    type Err = ParseSshShellError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "posix" | "sh" | "unix" => Ok(SshShell::Posix),
+            "cmd" | "cmd.exe" | "windows-cmd" => Ok(SshShell::Cmd),
+            "powershell" | "powershell.exe" | "pwsh" | "ps" => Ok(SshShell::PowerShell),
+            _ => Err(ParseSshShellError(s.to_string())),
+        }
+    }
+}
+
+/// Options for connecting to a host's daemon over SSH
+/// ([`ssh_command_with`], [`Client::over_ssh_with`](crate::Client::over_ssh_with)).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SshOptions {
+    /// The remote login shell (`None`: try [`SshShell::Posix`], then
+    /// [`SshShell::Cmd`], then [`SshShell::PowerShell`]).
+    pub shell: Option<SshShell>,
+    /// Explicit path or binary name for `bedside` / `bedside.exe` on the
+    /// remote host (`None`: search standard install locations and `PATH`).
+    pub binary: Option<String>,
+    /// `ssh -o ConnectTimeout=SECS` (`None`: ssh's default).
+    pub connect_timeout: Option<u32>,
+    /// Extra arguments passed to `ssh` before `-- HOST REMOTE` (for example
+    /// `["-i", "/path/to/key"]` or `["-p", "2222"]`).
+    pub extra_args: Vec<String>,
+    /// Redirect ssh's stderr to null (`Stdio::null()`), as a background
+    /// daemon does so ssh messages do not flood its log.
+    pub quiet_stderr: bool,
+}
+
+/// What [`ssh_command`] runs on a Unix host (one argument: ssh hands it to
+/// the remote user's shell, which runs `sh` with the quoted script).
 pub const SSH_REMOTE: &str = "sh -c 'PATH=\"$HOME/.local/bin:$PATH:/usr/local/bin:/opt/homebrew/bin\"; exec bedside connect --stdio'";
+
+/// Common Windows install directories prepended to `PATH` by
+/// [`SSH_REMOTE_CMD`].
+const WIN_CMD_SEARCH_PATH: &str =
+    "%USERPROFILE%\\.local\\bin;%LOCALAPPDATA%\\bedside\\bin;%LOCALAPPDATA%\\Programs\\bedside;%USERPROFILE%\\scoop\\shims;%USERPROFILE%\\.cargo\\bin";
+
+/// What [`ssh_command_for`] runs on a Windows OpenSSH host whose default
+/// shell is `cmd.exe`: adds standard Windows install directories to `PATH`,
+/// exits 127 if `bedside.exe` is not found, and otherwise runs
+/// `bedside.exe connect --stdio` with inherited raw handles.
+pub const SSH_REMOTE_CMD: &str = "set \"PATH=%USERPROFILE%\\.local\\bin;%LOCALAPPDATA%\\bedside\\bin;%LOCALAPPDATA%\\Programs\\bedside;%USERPROFILE%\\scoop\\shims;%USERPROFILE%\\.cargo\\bin;%PATH%\" & where /q bedside.exe & if errorlevel 1 (exit /b 127) else (bedside.exe connect --stdio)";
+
+/// What [`ssh_command_for`] runs on a Windows OpenSSH host whose default
+/// shell is PowerShell (`powershell.exe` or `pwsh.exe`): contains no double
+/// quotes (avoiding Win32-OpenSSH quote mangling), searches standard Windows
+/// install directories and `PATH` for `bedside.exe`, exits 127 if not found,
+/// and spawns it via `System.Diagnostics.Process` with `UseShellExecute =
+/// $false` so raw binary stdin/stdout handles are inherited directly without
+/// PowerShell's text pipeline.
+pub const SSH_REMOTE_POWERSHELL: &str = "$ErrorActionPreference='Stop';$p=@();if($env:USERPROFILE){$p+=(Join-Path $env:USERPROFILE '.local\\bin')};if($env:LOCALAPPDATA){$p+=(Join-Path $env:LOCALAPPDATA 'bedside\\bin'),(Join-Path $env:LOCALAPPDATA 'Programs\\bedside')};if($env:USERPROFILE){$p+=(Join-Path $env:USERPROFILE 'scoop\\shims'),(Join-Path $env:USERPROFILE '.cargo\\bin')};if($env:PATH){$p+=$env:PATH -split ';'};$e=$null;foreach($d in $p){if($d){$d=$d.Trim().Trim([char]34);if($d){$c=Join-Path $d 'bedside.exe' -ErrorAction SilentlyContinue;if($c -and (Test-Path -LiteralPath $c -PathType Leaf -ErrorAction SilentlyContinue)){$e=$c;break}}}};if(-not $e){[Console]::Error.WriteLine('bedside.exe not found');exit 127};$si=New-Object System.Diagnostics.ProcessStartInfo $e,'connect --stdio';$si.UseShellExecute=$false;$pr=[System.Diagnostics.Process]::Start($si);$pr.WaitForExit();exit $pr.ExitCode";
+
+/// Validate `host` for use as an SSH target argument.
+fn validate_ssh_host(host: &str) -> io::Result<()> {
+    if host.trim().is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "SSH host must not be empty"));
+    }
+    if host.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "SSH host contains control characters"));
+    }
+    Ok(())
+}
+
+/// Validate a remote `bedside` binary path or name against shell-injection
+/// characters for `shell` (`None`: must be safe for every [`SshShell`]).
+pub fn validate_remote_binary(binary: &str, shell: Option<SshShell>) -> io::Result<()> {
+    if binary.trim().is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "remote binary path must not be empty"));
+    }
+    if binary.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "remote binary path contains control characters"));
+    }
+    let check_cmd = matches!(shell, None | Some(SshShell::Cmd));
+    let check_ps = matches!(shell, None | Some(SshShell::PowerShell));
+    if check_cmd && binary.contains(['"', '%', '!']) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "remote binary path for Windows cmd.exe must not contain '\"', '%' or '!'"));
+    }
+    if check_ps && binary.contains('"') {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "remote binary path for PowerShell must not contain '\"'"));
+    }
+    Ok(())
+}
+
+/// Single-quote `s` for POSIX `sh` (also safe in `bash`, `zsh`, `fish`, `csh`).
+fn quote_posix_single(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Single-quote `s` for PowerShell (`'` doubled; no double quotes).
+fn quote_powershell_single(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Build the remote command string for `shell`, optionally running a custom
+/// `binary` path or command name instead of the default `bedside` /
+/// `bedside.exe`.
+pub fn remote_command(shell: SshShell, binary: Option<&str>) -> io::Result<String> {
+    let Some(bin) = binary else {
+        return Ok(shell.remote_command().to_string());
+    };
+    validate_remote_binary(bin, Some(shell))?;
+    let is_path = bin.contains(['/', '\\', ':']);
+    Ok(match shell {
+        SshShell::Posix => {
+            let q = quote_posix_single(bin);
+            if bin.contains('/') {
+                // Prefix `./` for leading-dash relative paths instead of passing
+                // `exec --`, because Debian/Ubuntu `dash` treats `--` as the
+                // program name.
+                format!(
+                    "sh -c 'p=$1; case \"$p\" in -*) p=\"./$p\" ;; esac; command -v -- \"$p\" >/dev/null 2>&1 || exit 127; exec \"$p\" connect --stdio' _ {q}"
+                )
+            } else {
+                format!(
+                    "sh -c 'PATH=\"$HOME/.local/bin:$PATH:/usr/local/bin:/opt/homebrew/bin\"; p=$(command -v -- \"$1\" 2>/dev/null) || exit 127; case \"$p\" in -*) p=\"./$p\" ;; esac; exec \"$p\" connect --stdio' _ {q}"
+                )
+            }
+        }
+        SshShell::Cmd => {
+            if is_path {
+                format!("if not exist \"{bin}\" (exit /b 127) else (\"{bin}\" connect --stdio)")
+            } else {
+                format!("set \"PATH={WIN_CMD_SEARCH_PATH};%PATH%\" & where /q \"{bin}\" & if errorlevel 1 (exit /b 127) else (\"{bin}\" connect --stdio)")
+            }
+        }
+        SshShell::PowerShell => {
+            let q = quote_powershell_single(bin);
+            if is_path {
+                format!(
+                    "$ErrorActionPreference='Stop';$e={q};if(-not (Test-Path -LiteralPath $e -PathType Leaf -ErrorAction SilentlyContinue)){{[Console]::Error.WriteLine('bedside.exe not found');exit 127}};$si=New-Object System.Diagnostics.ProcessStartInfo $e,'connect --stdio';$si.UseShellExecute=$false;$pr=[System.Diagnostics.Process]::Start($si);$pr.WaitForExit();exit $pr.ExitCode"
+                )
+            } else {
+                format!(
+                    "$ErrorActionPreference='Stop';$p=@();if($env:USERPROFILE){{$p+=(Join-Path $env:USERPROFILE '.local\\bin')}};if($env:LOCALAPPDATA){{$p+=(Join-Path $env:LOCALAPPDATA 'bedside\\bin'),(Join-Path $env:LOCALAPPDATA 'Programs\\bedside')}};if($env:USERPROFILE){{$p+=(Join-Path $env:USERPROFILE 'scoop\\shims'),(Join-Path $env:USERPROFILE '.cargo\\bin')}};if($env:PATH){{$p+=$env:PATH -split ';'}};$e=$null;foreach($d in $p){{if($d){{$d=$d.Trim().Trim([char]34);if($d){{$c=Join-Path $d {q} -ErrorAction SilentlyContinue;if($c -and (Test-Path -LiteralPath $c -PathType Leaf -ErrorAction SilentlyContinue)){{$e=$c;break}}}}}}}};if(-not $e){{[Console]::Error.WriteLine('bedside.exe not found');exit 127}};$si=New-Object System.Diagnostics.ProcessStartInfo $e,'connect --stdio';$si.UseShellExecute=$false;$pr=[System.Diagnostics.Process]::Start($si);$pr.WaitForExit();exit $pr.ExitCode"
+                )
+            }
+        }
+    })
+}
+
+/// Build an `ssh` [`Command`] targeting `host` with `shell` and `opts`.
+pub fn ssh_command_with(host: &str, shell: SshShell, opts: &SshOptions) -> io::Result<Command> {
+    validate_ssh_host(host)?;
+    let remote = remote_command(shell, opts.binary.as_deref())?;
+    let mut cmd = Command::new("ssh");
+    cmd.args(["-o", "BatchMode=yes"]);
+    if let Some(secs) = opts.connect_timeout {
+        cmd.args(["-o", &format!("ConnectTimeout={secs}")]);
+    }
+    if !opts.extra_args.is_empty() {
+        cmd.args(&opts.extra_args);
+    }
+    // `--`: a host that starts with `-` is not taken for an option
+    cmd.args(["--", host, &remote]);
+    if opts.quiet_stderr {
+        cmd.stderr(Stdio::null());
+    }
+    Ok(cmd)
+}
 
 #[cfg(test)]
 mod tests {
@@ -427,6 +689,209 @@ mod tests {
         assert!(s.contains("/.local/bin:") && s.ends_with("/opt/homebrew/bin bedside connect --stdio\n"), "{s}");
         let c = ssh_command("nas");
         assert_eq!(c.get_args().collect::<Vec<_>>(), ["-o", "BatchMode=yes", "--", "nas", SSH_REMOTE]);
+    }
+
+    #[test]
+    fn ssh_shell_parses_and_displays() {
+        for (raw, want) in [
+            ("posix", SshShell::Posix),
+            ("POSIX", SshShell::Posix),
+            ("sh", SshShell::Posix),
+            ("unix", SshShell::Posix),
+            ("cmd", SshShell::Cmd),
+            ("cmd.exe", SshShell::Cmd),
+            ("windows-cmd", SshShell::Cmd),
+            ("powershell", SshShell::PowerShell),
+            ("PowerShell.exe", SshShell::PowerShell),
+            ("pwsh", SshShell::PowerShell),
+            ("ps", SshShell::PowerShell),
+        ] {
+            assert_eq!(raw.parse::<SshShell>().unwrap(), want, "{raw}");
+        }
+        assert!("fish".parse::<SshShell>().is_err());
+        assert!("".parse::<SshShell>().is_err());
+        assert_eq!(SshShell::Posix.to_string(), "posix");
+        assert_eq!(SshShell::Cmd.to_string(), "cmd");
+        assert_eq!(SshShell::PowerShell.to_string(), "powershell");
+        assert_eq!(SshShell::ALL, [SshShell::Posix, SshShell::Cmd, SshShell::PowerShell]);
+    }
+
+    #[test]
+    fn windows_ssh_remote_commands_cover_standard_paths_and_avoid_shell_pitfalls() {
+        // cmd.exe remote command checks common Windows install dirs, exits 127 when missing,
+        // and runs bedside.exe connect --stdio
+        for dir in [
+            "%USERPROFILE%\\.local\\bin",
+            "%LOCALAPPDATA%\\bedside\\bin",
+            "%LOCALAPPDATA%\\Programs\\bedside",
+            "%USERPROFILE%\\scoop\\shims",
+            "%USERPROFILE%\\.cargo\\bin",
+        ] {
+            assert!(SSH_REMOTE_CMD.contains(dir), "missing {dir} in {SSH_REMOTE_CMD}");
+        }
+        assert!(SSH_REMOTE_CMD.contains("where /q bedside.exe"));
+        assert!(SSH_REMOTE_CMD.contains("exit /b 127"));
+        assert!(SSH_REMOTE_CMD.contains("bedside.exe connect --stdio"));
+        assert!(!SSH_REMOTE_CMD.contains('\''), "cmd.exe treats single quotes literally");
+
+        // PowerShell remote command has ZERO double quotes (Win32-OpenSSH quote mangling),
+        // checks common Windows install dirs, exits 127 when missing, and spawns via
+        // ProcessStartInfo with UseShellExecute=$false to keep binary stdio intact
+        assert!(!SSH_REMOTE_POWERSHELL.contains('"'), "PowerShell SSH command must avoid double quotes");
+        for dir in [".local\\bin", "bedside\\bin", "Programs\\bedside", "scoop\\shims", ".cargo\\bin"] {
+            assert!(SSH_REMOTE_POWERSHELL.contains(dir), "missing {dir} in {SSH_REMOTE_POWERSHELL}");
+        }
+        assert!(SSH_REMOTE_POWERSHELL.contains("UseShellExecute=$false"));
+        assert!(SSH_REMOTE_POWERSHELL.contains("'connect --stdio'"));
+        assert!(SSH_REMOTE_POWERSHELL.contains("exit 127"));
+        assert!(SSH_REMOTE_POWERSHELL.contains("exit $pr.ExitCode"));
+
+        // ssh_command_for picks the shell's remote command
+        assert_eq!(ssh_command_for("winbox", SshShell::Cmd).get_args().collect::<Vec<_>>(), ["-o", "BatchMode=yes", "--", "winbox", SSH_REMOTE_CMD]);
+        assert_eq!(
+            ssh_command_for("winbox", SshShell::PowerShell).get_args().collect::<Vec<_>>(),
+            ["-o", "BatchMode=yes", "--", "winbox", SSH_REMOTE_POWERSHELL]
+        );
+    }
+
+    #[test]
+    fn remote_command_quoting_and_injection_rejection() {
+        // Default (None) returns the static constants
+        assert_eq!(remote_command(SshShell::Posix, None).unwrap(), SSH_REMOTE);
+        assert_eq!(remote_command(SshShell::Cmd, None).unwrap(), SSH_REMOTE_CMD);
+        assert_eq!(remote_command(SshShell::PowerShell, None).unwrap(), SSH_REMOTE_POWERSHELL);
+
+        // Windows cmd.exe: spaces & parentheses are safe inside double quotes
+        let cmd_path = remote_command(SshShell::Cmd, Some(r"C:\Program Files (x86)\Bedside\bedside.exe")).unwrap();
+        assert_eq!(
+            cmd_path,
+            r#"if not exist "C:\Program Files (x86)\Bedside\bedside.exe" (exit /b 127) else ("C:\Program Files (x86)\Bedside\bedside.exe" connect --stdio)"#
+        );
+        // Bare binary name for cmd.exe still searches Windows dirs + PATH
+        let cmd_bare = remote_command(SshShell::Cmd, Some("my-bedside.exe")).unwrap();
+        assert!(cmd_bare.contains("where /q \"my-bedside.exe\""));
+        assert!(cmd_bare.contains("\"my-bedside.exe\" connect --stdio"));
+
+        // PowerShell: single quotes doubled, zero double quotes anywhere
+        let ps_path = remote_command(SshShell::PowerShell, Some(r"C:\Users\O'Brien\Bedside\bedside.exe")).unwrap();
+        assert!(!ps_path.contains('"'), "{ps_path}");
+        assert!(ps_path.contains(r"$e='C:\Users\O''Brien\Bedside\bedside.exe'"), "{ps_path}");
+        assert!(ps_path.contains("UseShellExecute=$false"), "{ps_path}");
+
+        // PowerShell bare binary name searches standard dirs + PATH without double quotes
+        let ps_bare = remote_command(SshShell::PowerShell, Some("my'bedside.exe")).unwrap();
+        assert!(!ps_bare.contains('"'), "{ps_bare}");
+        assert!(ps_bare.contains("Join-Path $d 'my''bedside.exe'"), "{ps_bare}");
+
+        // POSIX custom binary with single quote and metacharacters; never emits `exec --` (breaks dash)
+        let sh_path = remote_command(SshShell::Posix, Some("/opt/it's $HOME; $(id)/bedside")).unwrap();
+        assert!(sh_path.contains("'/opt/it'\\''s $HOME; $(id)/bedside'"), "{sh_path}");
+        assert!(!sh_path.contains("exec --"), "{sh_path}");
+        let sh_name = remote_command(SshShell::Posix, Some("bedside-custom")).unwrap();
+        assert!(!sh_name.contains("exec --"), "{sh_name}");
+
+        // Reject unsafe / injection inputs
+        for bad in ["", "   ", "bedside\nrm -rf /", "bedside\rid", "bedside\0x"] {
+            for shell in SshShell::ALL {
+                assert_eq!(remote_command(shell, Some(bad)).unwrap_err().kind(), io::ErrorKind::InvalidInput, "{shell:?} {bad:?}");
+            }
+        }
+        // cmd.exe rejects double quotes, % and !
+        for bad in [r#"C:\a" & calc.exe"#, r"%COMSPEC%\bedside.exe", r"C:\!evil!\bedside.exe"] {
+            assert_eq!(remote_command(SshShell::Cmd, Some(bad)).unwrap_err().kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+            assert_eq!(validate_remote_binary(bad, None).unwrap_err().kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+        // PowerShell rejects double quotes (Win32-OpenSSH quote mangling)
+        assert_eq!(remote_command(SshShell::PowerShell, Some(r#"C:\a"\bedside.exe"#)).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        // POSIX allows % and ! and " when explicitly targeting POSIX
+        assert!(remote_command(SshShell::Posix, Some("/opt/100%!/bedside")).is_ok());
+    }
+
+    #[test]
+    fn ssh_command_with_builds_safe_argv() {
+        let opts = SshOptions {
+            shell: Some(SshShell::PowerShell),
+            binary: Some(r"C:\Tools\bedside.exe".into()),
+            connect_timeout: Some(10),
+            extra_args: vec!["-i".into(), "/keys/win".into(), "-p".into(), "2222".into()],
+            quiet_stderr: true,
+        };
+        let cmd = ssh_command_with("-oProxyCommand=evil", SshShell::PowerShell, &opts).unwrap();
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert_eq!(args[..9], ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-i", "/keys/win", "-p", "2222", "--"]);
+        // host starting with '-' comes strictly after '--'
+        assert_eq!(args[9], "-oProxyCommand=evil");
+        assert!(args[10].to_str().unwrap().contains(r"C:\Tools\bedside.exe"));
+
+        // Invalid hosts rejected
+        for bad in ["", "  ", "host\nProxyCommand=id", "host\0"] {
+            assert_eq!(ssh_command_with(bad, SshShell::Posix, &SshOptions::default()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    /// Custom POSIX binary paths do not evaluate shell metacharacters and
+    /// exit 127 when missing.
+    #[cfg(unix)]
+    #[test]
+    fn posix_custom_binary_prevents_injection_and_exits_127() {
+        let marker = std::env::temp_dir().join(format!("bedside-ssh-inject-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let evil = format!("/no/such/it's $(touch {}) ; `touch {}`/bedside", marker.display(), marker.display());
+        let remote = remote_command(SshShell::Posix, Some(&evil)).unwrap();
+        let out = Command::new("sh").args(["-c", &remote]).output().unwrap();
+        assert_eq!(out.status.code(), Some(127), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        assert!(!marker.exists(), "command injection must not execute");
+
+        // Windows remote commands fail at parse time in POSIX sh (no side effects)
+        for win_cmd in [SSH_REMOTE_CMD, SSH_REMOTE_POWERSHELL] {
+            let out = Command::new("sh").args(["-c", win_cmd]).output().unwrap();
+            assert!(!out.status.success());
+            assert_ne!(out.status.code(), Some(127));
+            assert_ne!(out.status.code(), Some(bedside_proto::NO_DAEMON_EXIT));
+        }
+    }
+
+    /// Custom POSIX binary path, custom bare name on PATH, and leading-dash
+    /// relative path all execute cleanly in POSIX `sh` (including `dash`).
+    #[cfg(unix)]
+    #[test]
+    fn posix_custom_binary_executes_path_name_and_leading_dash() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("bedside-ssh-exec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dash_dir = base.join("-dashdir");
+        std::fs::create_dir_all(&dash_dir).unwrap();
+
+        let script = "#!/bin/sh\nprintf 'ARGS:%s\\n' \"$*\"\n";
+        let abs_bin = base.join("custom-bedside");
+        std::fs::write(&abs_bin, script).unwrap();
+        std::fs::set_permissions(&abs_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dash_bin = dash_dir.join("bedside");
+        std::fs::write(&dash_bin, script).unwrap();
+        std::fs::set_permissions(&dash_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. Custom absolute path
+        let cmd_path = remote_command(SshShell::Posix, Some(abs_bin.to_str().unwrap())).unwrap();
+        let out = Command::new("sh").args(["-c", &cmd_path]).output().unwrap();
+        assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ARGS:connect --stdio");
+
+        // 2. Custom bare binary name found via PATH
+        let cmd_name = remote_command(SshShell::Posix, Some("custom-bedside")).unwrap();
+        let path_env = format!("{}:{}", base.display(), std::env::var("PATH").unwrap_or_default());
+        let out = Command::new("sh").args(["-c", &cmd_name]).env("PATH", path_env).output().unwrap();
+        assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ARGS:connect --stdio");
+
+        // 3. Leading-dash relative path (`-dashdir/bedside`)
+        let cmd_dash = remote_command(SshShell::Posix, Some("-dashdir/bedside")).unwrap();
+        let out = Command::new("sh").current_dir(&base).args(["-c", &cmd_dash]).output().unwrap();
+        assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ARGS:connect --stdio");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A child process as the transport: `cat` echoes what we send, and

@@ -4,7 +4,7 @@
 //! ```text
 //! cargo run --example remote_viewer -p bedside-client -- HOST[:PORT] [--token file:PATH|env:VAR] [-n COUNT]
 //! cargo run --example remote_viewer -p bedside-client -- /run/user/1000/bedside.sock
-//! cargo run --example remote_viewer -p bedside-client -- --ssh HOST
+//! cargo run --example remote_viewer -p bedside-client -- --ssh HOST [--ssh-shell auto|posix|cmd|powershell] [--ssh-bin PATH]
 //! ```
 //!
 //! HOST is a daemon's TCP listener (`[api] listen`), or the path of the
@@ -27,10 +27,23 @@ use std::time::{Duration, Instant};
 fn main() {
     let mut args = std::env::args().skip(1);
     let (mut addr, mut token, mut count, mut ssh) = (None, None, u64::MAX, false);
+    let mut ssh_opts = transport::SshOptions::default();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--token" => token = args.next(),
             "--ssh" => ssh = true,
+            "--ssh-shell" => {
+                let v = args.next().unwrap_or_else(|| usage(2));
+                ssh_opts.shell = if v.eq_ignore_ascii_case("auto") {
+                    None
+                } else {
+                    Some(v.parse().unwrap_or_else(|e| {
+                        eprintln!("{e}");
+                        exit(2)
+                    }))
+                };
+            }
+            "--ssh-bin" => ssh_opts.binary = Some(args.next().unwrap_or_else(|| usage(2))),
             "-n" => count = args.next().and_then(|n| n.parse().ok()).unwrap_or(u64::MAX),
             "-h" | "--help" => usage(0),
             _ if addr.is_none() => addr = Some(a),
@@ -39,7 +52,7 @@ fn main() {
     }
     let Some(addr) = addr else { usage(2) };
 
-    let client = if ssh { Client::over_command(transport::ssh_command(&addr)) } else { Client::open(&addr, token.as_deref()) };
+    let client = if ssh { Client::over_ssh_with(&addr, &ssh_opts) } else { Client::open(&addr, token.as_deref()) };
     let mut client = client.unwrap_or_else(|e| fail(&addr, e));
     let info = client.info().unwrap_or_else(|e| fail(&addr, e));
     let every = info.interval_duration().unwrap_or(Duration::from_secs(1));
@@ -152,6 +165,6 @@ fn fail(addr: &str, e: ConnError) -> ! {
 
 fn usage(code: i32) -> ! {
     eprintln!("usage: remote_viewer HOST[:PORT]|SOCKET [--token file:PATH|env:VAR] [-n COUNT]");
-    eprintln!("       remote_viewer --ssh HOST [-n COUNT]");
+    eprintln!("       remote_viewer --ssh HOST [--ssh-shell auto|posix|cmd|powershell] [--ssh-bin PATH] [-n COUNT]");
     exit(code)
 }

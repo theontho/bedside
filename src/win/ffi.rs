@@ -596,3 +596,13 @@ pub struct PROCESS_BASIC_INFORMATION {
 unsafe extern "system" {
     pub fn ReadProcessMemory(h: HANDLE, addr: *const c_void, buf: *mut c_void, n: usize, read: *mut usize) -> BOOL;
 }
+
+/// CRT binary translation mode (`_O_BINARY`), for `_setmode` on stdin/stdout.
+pub const _O_BINARY: i32 = 0x8000;
+/// Win32 pipe EOF errors returned by `ReadFile` when the peer closes a pipe.
+pub const ERROR_BROKEN_PIPE: i32 = 109;
+pub const ERROR_PIPE_NOT_CONNECTED: i32 = 233;
+
+unsafe extern "C" {
+    pub fn _setmode(fd: i32, mode: i32) -> i32;
+}

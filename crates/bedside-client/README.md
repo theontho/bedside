@@ -239,17 +239,21 @@ cargo run --example remote_viewer -p bedside-client -- --ssh nas
   daemon that asks for none rather than talk in the clear
   (`AuthError::NotEncrypted`). Without auth (`auth = "off"`), TCP is
   plain: use it on a tailnet or another encrypted link, or SSH (below).
-- **A command:** `Client::over_command(Command)` runs a command that
+- **A command / SSH:** `Client::over_command(Command)` runs a command that
   carries the protocol on its stdin and stdout, such as
   `ssh HOST bedside connect --stdio`: no TCP listener and no token, as SSH
   authenticates and encrypts (the daemon sees a client of its local
-  socket). Unix and Windows. `transport::ssh_command(host)` builds the
-  ssh command with `~/.local/bin`, `/usr/local/bin` and
-  `/opt/homebrew/bin` on the remote `PATH`: a command run by ssh gets a
-  non-interactive shell, which does not read the profile that adds
-  `~/.local/bin`. A command that exits is `ConnError::Exited(status)`: 127
-  means bedside is not installed on that host (or not on its `PATH`), 69
-  that no daemon runs there, 255 that ssh itself failed.
+  socket). Unix and Windows. `Client::over_ssh(host)` (and
+  `Client::over_ssh_with(host, &SshOptions)`) tries a POSIX shell first
+  (`transport::ssh_command(host)`, with `~/.local/bin`, `/usr/local/bin`
+  and `/opt/homebrew/bin` on `PATH`) and automatically falls back to
+  Windows OpenSSH (`cmd.exe`, then PowerShell via
+  `transport::SshShell`) when the remote rejects POSIX shell syntax. For
+  explicit remote shell selection, use `transport::ssh_command_for` or
+  `SshOptions { shell: Some(SshShell::Cmd | SshShell::PowerShell | SshShell::Posix), .. }`.
+  A command that exits is `ConnError::Exited(status)`: 127 (or 9009 from
+  Windows `cmd.exe`) means bedside is not installed on that host (or not
+  on its `PATH`), 69 that no daemon runs there, 255 that ssh itself failed.
 
 Every connection starts with a hello that carries the protocol version
 (`proto::VERSION`, 4 since bedside 0.4.0). A daemon of another protocol

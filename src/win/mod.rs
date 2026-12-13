@@ -280,6 +280,75 @@ pub fn filetime_unix(ft: u64) -> i64 {
     (ft / 10_000_000) as i64 - 11_644_473_600
 }
 
+/// Non-owning wrapper around a Win32 standard handle (`STD_INPUT_HANDLE` or
+/// `STD_OUTPUT_HANDLE`) using raw `ReadFile` / `WriteFile` so binary wire
+/// frames pass through without CRT CRLF/Ctrl-Z translation or console UTF-8
+/// decoding.
+pub struct RawStdHandle(HANDLE);
+
+// SAFETY: Win32 kernel handles are process-wide and may be used from another
+// thread; `RawStdHandle` is used exclusively by one reader or writer thread.
+unsafe impl Send for RawStdHandle {}
+
+impl std::io::Read for RawStdHandle {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut n = 0u32;
+        let len = buf.len().min(u32::MAX as usize) as u32;
+        // SAFETY: `self.0` is a valid standard handle and `buf` holds `len` bytes.
+        if unsafe { ReadFile(self.0, buf.as_mut_ptr(), len, &mut n, std::ptr::null_mut()) } == 0 {
+            let e = std::io::Error::last_os_error();
+            if matches!(e.raw_os_error(), Some(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED)) {
+                return Ok(0);
+            }
+            return Err(e);
+        }
+        Ok(n as usize)
+    }
+}
+
+impl std::io::Write for RawStdHandle {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut n = 0u32;
+        let len = buf.len().min(u32::MAX as usize) as u32;
+        // SAFETY: `self.0` is a valid standard handle and `buf` holds `len` bytes.
+        if unsafe { WriteFile(self.0, buf.as_ptr(), len, &mut n, std::ptr::null_mut()) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(n as usize)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Switch CRT stdin/stdout (fds 0 and 1) to `_O_BINARY` and return raw Win32
+/// handles for `bedside connect --stdio`.
+pub fn raw_stdio() -> std::io::Result<(RawStdHandle, RawStdHandle)> {
+    // SAFETY: `_setmode` on fds 0 and 1 with `_O_BINARY` is always memory-safe
+    // (returns -1 if a descriptor is invalid, which is harmless because reads
+    // and writes below use raw Win32 handles directly).
+    unsafe {
+        let _ = _setmode(0, _O_BINARY);
+        let _ = _setmode(1, _O_BINARY);
+    }
+    let get = |which: u32, name: &str| -> std::io::Result<RawStdHandle> {
+        // SAFETY: `GetStdHandle` has no memory arguments.
+        let h = unsafe { GetStdHandle(which) };
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, format!("no {name} handle")));
+        }
+        Ok(RawStdHandle(h))
+    };
+    Ok((get(STD_INPUT_HANDLE, "stdin")?, get(STD_OUTPUT_HANDLE, "stdout")?))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
