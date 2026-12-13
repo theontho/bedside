@@ -635,3 +635,94 @@ impl Sc {
         }
     }
 }
+
+/// Public CoreWLAN.framework Wi-Fi PHY statistics loaded dynamically via the
+/// Objective-C runtime (no sudo, no Location Services, no subprocesses).
+#[derive(Clone, Copy)]
+pub struct CoreWlan {
+    cls: *mut c_void,
+    sel_shared: *mut c_void,
+    sel_interface: *mut c_void,
+    sel_power_on: *mut c_void,
+    sel_wlan_channel: *mut c_void,
+    sel_rssi: *mut c_void,
+    sel_noise: *mut c_void,
+    sel_tx_rate: *mut c_void,
+    msg_id: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void,
+    msg_bool: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u8,
+    msg_isize: unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize,
+    msg_f64: unsafe extern "C" fn(*mut c_void, *mut c_void) -> f64,
+    pool_push: unsafe extern "C" fn() -> *mut c_void,
+    pool_pop: unsafe extern "C" fn(*mut c_void),
+}
+
+impl CoreWlan {
+    pub fn load() -> Option<CoreWlan> {
+        let _cw = dl_open(c"/System/Library/Frameworks/CoreWLAN.framework/CoreWLAN")?;
+        let objc = dl_open(c"/usr/lib/libobjc.A.dylib")?;
+        // SAFETY: standard libobjc runtime entry points on 64-bit macOS
+        // (arm64 and x86_64 both dispatch id/BOOL/NSInteger/double through
+        // objc_msgSend).
+        unsafe {
+            let get_class: unsafe extern "C" fn(*const c_char) -> *mut c_void = dl_sym(objc, c"objc_getClass")?;
+            let reg_sel: unsafe extern "C" fn(*const c_char) -> *mut c_void = dl_sym(objc, c"sel_registerName")?;
+            let cls = get_class(c"CWWiFiClient".as_ptr());
+            if cls.is_null() {
+                return None;
+            }
+            Some(CoreWlan {
+                cls,
+                sel_shared: reg_sel(c"sharedWiFiClient".as_ptr()),
+                sel_interface: reg_sel(c"interface".as_ptr()),
+                sel_power_on: reg_sel(c"powerOn".as_ptr()),
+                sel_wlan_channel: reg_sel(c"wlanChannel".as_ptr()),
+                sel_rssi: reg_sel(c"rssiValue".as_ptr()),
+                sel_noise: reg_sel(c"noiseMeasurement".as_ptr()),
+                sel_tx_rate: reg_sel(c"transmitRate".as_ptr()),
+                msg_id: dl_sym(objc, c"objc_msgSend")?,
+                msg_bool: dl_sym(objc, c"objc_msgSend")?,
+                msg_isize: dl_sym(objc, c"objc_msgSend")?,
+                msg_f64: dl_sym(objc, c"objc_msgSend")?,
+                pool_push: dl_sym(objc, c"objc_autoreleasePoolPush")?,
+                pool_pop: dl_sym(objc, c"objc_autoreleasePoolPop")?,
+            })
+        }
+    }
+
+    /// Read `(power_on, associated, rssi_dbm, noise_dbm, tx_rate_mbps)` from
+    /// the default `CWInterface` (None when no Wi-Fi interface exists).
+    pub fn read_phy(&self) -> Option<(bool, bool, isize, isize, f64)> {
+        struct PoolGuard {
+            pool: *mut c_void,
+            pop: unsafe extern "C" fn(*mut c_void),
+        }
+        impl Drop for PoolGuard {
+            fn drop(&mut self) {
+                // SAFETY: pool came from objc_autoreleasePoolPush on this thread.
+                unsafe { (self.pop)(self.pool) };
+            }
+        }
+        // SAFETY: autorelease pool covers all autoreleased ObjC objects; all
+        // selectors match documented CWWiFiClient / CWInterface methods.
+        unsafe {
+            let _guard = PoolGuard { pool: (self.pool_push)(), pop: self.pool_pop };
+            let client = (self.msg_id)(self.cls, self.sel_shared);
+            if client.is_null() {
+                return None;
+            }
+            let iface = (self.msg_id)(client, self.sel_interface);
+            if iface.is_null() {
+                return None;
+            }
+            let power_on = (self.msg_bool)(iface, self.sel_power_on) != 0;
+            let associated = !(self.msg_id)(iface, self.sel_wlan_channel).is_null();
+            if !power_on || !associated {
+                return Some((power_on, associated, 0, 0, 0.0));
+            }
+            let rssi = (self.msg_isize)(iface, self.sel_rssi);
+            let noise = (self.msg_isize)(iface, self.sel_noise);
+            let tx_rate = (self.msg_f64)(iface, self.sel_tx_rate);
+            Some((power_on, associated, rssi, noise, tx_rate))
+        }
+    }
+}

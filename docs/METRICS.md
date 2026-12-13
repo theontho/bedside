@@ -48,12 +48,21 @@ every 30 s):
   (`mem.press`: 1 normal, 2 warn, 4 critical), decompressions per second and
   what the compressor holds uncompressed.
 - Wi-Fi, Ethernet and Tailscale traffic, separately, with totals since boot.
+- Wi-Fi PHY stats (`wifi.rssi`, `wifi.noise`, `wifi.rate`) every 10 s: read
+  from `macos-helper` (`wdutil info`) when active, with an unprivileged
+  CoreWLAN (`CWInterface` `rssiValue`, `noiseMeasurement`, `transmitRate`)
+  fallback loaded via `dlopen` / Objective-C runtime when the helper is not
+  installed (no sudo or Location Services required).
 - Every physical disk, including external drives attached later (looked
   for every 60 s); disk images are skipped.
 - From IOReport: CPU, GPU, ANE and DRAM power, GPU utilization, and Apple
   Silicon CPU/GPU clock frequencies (`cpu.mhz`, `m0.clk`) mapped from
   DVFS state residency via `pmgr` `voltage-states*` tables.
-- GPU unified memory in use and allocated (`AGXAccelerator` PerformanceStatistics).
+- GPU unified memory in use and allocated (`AGXAccelerator` PerformanceStatistics)
+  on Apple Silicon; on Intel Macs and eGPUs (when Apple Silicon `IOReport` and
+  `AGXAccelerator` are absent), generic `IOAccelerator` `PerformanceStatistics`
+  (`Device Utilization %`, `vramUsedBytes`/`inUseSystemMemory`, `VRAM,totalMB`)
+  populates `g0.u`, `g0.mem`, and `g0.memt` without sudo.
 - From the SMC (no sudo): whole-system power (`PSTR`, every sample) and
   built-in display power (`PDBR`/`PBwo`).
 - Whole-machine power from the battery controller when the SMC is unavailable.
@@ -92,6 +101,17 @@ request) and stores nothing. What each system can measure without root:
 | disk read/write | own user's (`/proc/<pid>/io` needs ptrace access) | own user's (`ri_diskio_*`) | every process (I/O transfer counts) |
 | network | n/a: Linux has no per-process byte counters without eBPF/root | every process, from one `nettop -L 1` run every 5 s, only while sorted by net | n/a |
 | energy | estimate: CPU-time share × CPU package power (RAPL or APU), shown as `W est` | measured by the kernel (`ri_energy_nj`) for own user's processes | n/a |
+
+On macOS, per-process GPU % is also reported from `IOAccelerator` / `AGXDeviceUserClient`
+`AppUsage` (`accumulatedGPUTime` deltas over wall time, shared with job GPU tracking);
+`AGXDeviceUserClient` exposes no per-process GPU memory key (unified allocations are
+accounted in `phys_footprint`). For per-process network (`sort=net`), `/usr/bin/nettop -L 1`
+remains the safest maintained unprivileged path: neither `proc_pid_rusage` nor `libproc`
+(`PROC_PIDFDSOCKETINFO`) exposes cumulative per-process byte counters, and `nettop` itself
+relies on the private `NetworkStatistics.framework` (`NStatManager*`), whose undocumented
+kernel-control ABI changes across macOS releases. Spawning `nettop -L 1` only on demand
+(every 5 s while sorted by network) covers every user's processes without root or private
+ABI fragility.
 
 On Windows the process menu (`X`) offers what Windows can do to another
 process: end it, suspend it or resume it; `K` ends it. `+` and `-` move it

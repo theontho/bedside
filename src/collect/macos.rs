@@ -27,6 +27,7 @@ const MAX_CORES: usize = 64;
 const MAX_NETS: usize = 32;
 const MAX_DISKS: usize = 16;
 const MAX_TEMPS: usize = 16;
+const MAX_IOACC_GPUS: usize = 4;
 const SEC: u64 = 1_000_000_000;
 const IOR_EVERY_NS: u64 = 3_900_000_000;
 /// GPU memory (a copy of the AGX PerformanceStatistics dictionary, ~20 us)
@@ -50,6 +51,156 @@ struct Disk {
     /// r w u
     ids: [u32; 3],
     prev: Option<[u64; 3]>,
+}
+
+/// Non-Apple-Silicon GPU discovered via IOKit `IOAccelerator` (Intel iGPU,
+/// discrete AMD Radeon, or Thunderbolt eGPU on Intel Macs).
+struct IoAccGpu {
+    obj: io_object_t,
+    name: String,
+    vendor: &'static str,
+    /// `gN.u`, `gN.mem`, `gN.memt`
+    ids: [u32; 3],
+    vram_total_mb: Option<i64>,
+    vram_total_bytes: Option<i64>,
+}
+
+/// Parsed utilization (%) and memory (MiB) from an `IOAccelerator`'s
+/// `PerformanceStatistics` dictionary plus optional static VRAM properties.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct IoAccStats {
+    util_pct: Option<i64>,
+    mem_used_mib: Option<i64>,
+    mem_total_mib: Option<i64>,
+}
+
+/// Decode a 4-byte or 8-byte little-endian integer from an IOKit `CFData`
+/// property (such as `VRAM,totalMB` or `VRAM,totalsize` on PCI GPUs).
+fn decode_le_int(bytes: &[u8]) -> Option<i64> {
+    match bytes.len() {
+        4 => Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as i64),
+        8 => i64::try_from(u64::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]])).ok(),
+        _ => None,
+    }
+}
+
+/// Decode an IOKit `model` property (often NUL-terminated `CFData` on Intel/AMD
+/// PCI GPUs, or `CFString`), falling back to `IOClass` then `"GPU"`.
+fn decode_ioacc_name(model_str: Option<&str>, model_data: Option<&[u8]>, io_class: &str) -> String {
+    let clean = |s: &str| {
+        let t = s.trim();
+        (!t.is_empty()).then(|| t.replace(['\r', '\n'], " "))
+    };
+    if let Some(s) = model_str.and_then(clean) {
+        return s;
+    }
+    if let Some(raw) = model_data {
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        if let Some(s) = clean(&String::from_utf8_lossy(&raw[..end])) {
+            return s;
+        }
+    }
+    clean(io_class).unwrap_or_else(|| "GPU".to_string())
+}
+
+/// Map an `IOAccelerator` model name / `IOClass` to the `gpu_series` vendor
+/// name (`amd`, `nvidia`, or `other` for Intel/generic accelerators).
+fn classify_ioacc_vendor(name: &str, io_class: &str) -> &'static str {
+    let lo_name = name.to_ascii_lowercase();
+    let lo_cls = io_class.to_ascii_lowercase();
+    if lo_name.contains("amd") || lo_name.contains("radeon") || lo_cls.contains("amd") || lo_cls.contains("ati") {
+        "amd"
+    } else if lo_name.contains("nvidia") || lo_name.contains("geforce") || lo_name.contains("quadro") || lo_cls.starts_with("nv") || lo_cls.contains("nvidia") {
+        "nvidia"
+    } else {
+        "other"
+    }
+}
+
+/// Parse an `IOAccelerator` `PerformanceStatistics` dictionary (as key/value
+/// pairs) together with optional static `VRAM,totalMB` / `VRAM,totalsize`
+/// properties read from the accelerator or its parent `IOPCIDevice`.
+fn parse_ioacc_stats<'a>(perf: impl IntoIterator<Item = (&'a str, i64)>, static_vram_mb: Option<i64>, static_vram_bytes: Option<i64>) -> IoAccStats {
+    let mut util_dev = None;
+    let mut util_act = None;
+    let mut util_core = None;
+    let mut util_rend = None;
+    let mut vram_used = None;
+    let mut vram_free = None;
+    let mut in_use = None;
+    let mut alloc = None;
+    let mut perf_vram_mb = None;
+    let mut perf_vram_bytes = None;
+
+    for (k, v) in perf {
+        match k {
+            "Device Utilization %" => util_dev = Some(v),
+            "GPU Activity(%)" => util_act = Some(v),
+            "Core Utilization %" => util_core = Some(v),
+            "Renderer Utilization %" => util_rend = Some(v),
+            "vramUsedBytes" => vram_used = Some(v),
+            "vramFreeBytes" => vram_free = Some(v),
+            "In use system memory" | "inUseSystemMemory" => {
+                if in_use.is_none() {
+                    in_use = Some(v);
+                }
+            }
+            "Alloc system memory" | "allocSystemMemory" => {
+                if alloc.is_none() {
+                    alloc = Some(v);
+                }
+            }
+            "VRAM,totalMB" => perf_vram_mb = Some(v),
+            "VRAM,totalsize" => perf_vram_bytes = Some(v),
+            _ => {}
+        }
+    }
+
+    let util_pct = util_dev.or(util_act).or(util_core).or(util_rend).filter(|&v| v >= 0).map(|v| v.min(100));
+    let mem_total_mib = perf_vram_mb
+        .or(static_vram_mb)
+        .filter(|&v| v > 0)
+        .or_else(|| perf_vram_bytes.or(static_vram_bytes).filter(|&v| v > 0).map(|b| b >> 20).filter(|&m| m > 0))
+        .or_else(|| alloc.filter(|&v| v > 0).map(|b| b >> 20).filter(|&m| m > 0));
+    let mem_used_mib = vram_used.filter(|&v| v >= 0).map(|b| b >> 20).or_else(|| in_use.filter(|&v| v >= 0).map(|b| b >> 20)).or_else(|| {
+        let free_mib = vram_free.filter(|&v| v >= 0)? >> 20;
+        let total_mib = mem_total_mib?;
+        Some((total_mib - free_mib).max(0))
+    });
+
+    IoAccStats { util_pct, mem_used_mib, mem_total_mib }
+}
+
+/// Extract integer entries from a `PerformanceStatistics` `CFDictionary` and
+/// parse them with [`parse_ioacc_stats`].
+fn parse_ioacc_dict(dict: CFTypeRef, static_vram_mb: Option<i64>, static_vram_bytes: Option<i64>) -> Option<IoAccStats> {
+    if d::type_of(dict) != d::CFDictionaryGetTypeID() {
+        return None;
+    }
+    // SAFETY: dict is a verified CFDictionary.
+    let n = unsafe { d::CFDictionaryGetCount(dict) }.max(0) as usize;
+    let mut keys = vec![std::ptr::null(); n];
+    let mut vals = vec![std::ptr::null(); n];
+    if n > 0 {
+        // SAFETY: keys and vals have length n matching CFDictionaryGetCount.
+        unsafe { d::CFDictionaryGetKeysAndValues(dict, keys.as_mut_ptr(), vals.as_mut_ptr()) };
+    }
+    let mut pairs: Vec<(String, i64)> = Vec::with_capacity(n);
+    let mut buf = [0u8; 256];
+    for (k, v) in keys.into_iter().zip(vals) {
+        let ks = d::to_str(k, &mut buf);
+        if !ks.is_empty()
+            && let Some(num) = d::to_i64(v)
+        {
+            pairs.push((ks.to_string(), num));
+        }
+    }
+    Some(parse_ioacc_stats(pairs.iter().map(|(k, v)| (k.as_str(), *v)), static_vram_mb, static_vram_bytes))
+}
+
+fn format_ioacc_gpu_info(idx: usize, name: &str, vendor: &str, out: &mut String) {
+    use std::fmt::Write as _;
+    let _ = writeln!(out, "gpu.g{idx}={name}\ngpu_series.g{idx}={vendor},g{idx}.u,g{idx}.mem,g{idx}.memt,,");
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -599,6 +750,9 @@ pub struct Mac {
     smc_gpu_temp: Vec<(u32, [u32; 2])>,
     hid_has_mtr: [bool; 2],
     agx: io_object_t,
+    /// Generic `IOAccelerator` GPUs (Intel Mac / eGPU fallback when Apple
+    /// Silicon `IOReport` and `AGXAccelerator` are absent).
+    ioacc_gpus: Vec<IoAccGpu>,
     /// last GPU memory read (mono ns) and its [in use, allocated] bytes
     gmem_ns: u64,
     gmem_last: Option<[i64; 2]>,
@@ -639,6 +793,9 @@ pub struct Mac {
     bk: BattKeys,
     /// Wi-Fi readings from the helper, asked for on a thread (`wdutil` is slow)
     wifi: crate::macos_helper::WifiPoller,
+    /// Unprivileged CoreWLAN fallback (loaded lazily when the helper is absent)
+    cw_tried: bool,
+    cw: Option<d::CoreWlan>,
     wifi_ids: Option<[u32; 3]>,
     wifi_last: [Option<f64>; 3],
 }
@@ -658,6 +815,9 @@ impl Drop for Mac {
         }
         if self.agx != 0 {
             d::IOObjectRelease(self.agx);
+        }
+        for g in &self.ioacc_gpus {
+            d::IOObjectRelease(g.obj);
         }
         // SAFETY: host came from mach_host_self (one send right per call).
         unsafe { d::mach_port_deallocate(d::mach_task_self(), self.host) };
@@ -790,6 +950,7 @@ impl Mac {
             smc_gpu_temp: Vec::new(),
             hid_has_mtr: [false; 2],
             agx: 0,
+            ioacc_gpus: Vec::new(),
             gmem_ns: 0,
             gmem_last: None,
             k_perf: d::cfstr("PerformanceStatistics"),
@@ -838,6 +999,8 @@ impl Mac {
                 temp: d::cfstr("Temperature"),
             },
             wifi: crate::macos_helper::WifiPoller::default_path(),
+            cw_tried: false,
+            cw: None,
             wifi_ids: None,
             wifi_last: [None; 3],
         };
@@ -864,6 +1027,9 @@ impl Mac {
         m.init_fans(reg);
         // SAFETY: literal class name; the matching dictionary is consumed by the call.
         m.agx = unsafe { d::IOServiceGetMatchingService(0, d::IOServiceMatching(c"AGXAccelerator".as_ptr())) };
+        if m.ior.is_none() && m.agx == 0 {
+            m.init_ioacc_gpus(reg);
+        }
         let mut tok: c_int = 0;
         // SAFETY: literal notification name; tok is a valid out-pointer.
         if unsafe { d::notify_register_check(c"com.apple.system.thermalpressurelevel".as_ptr(), &mut tok) } == 0 {
@@ -1163,6 +1329,7 @@ impl Mac {
         let sys_from_smc = self.sample_smc(s);
         self.sample_battery(s, sys_from_smc);
         self.sample_gpu_mem(s, now_ns);
+        self.sample_ioacc_gpus(s);
         self.prof.mark(6, &mut pt);
         if self.last_slow == 0 || now_ns - self.last_slow >= 10 * SEC {
             self.last_slow = now_ns;
@@ -1708,6 +1875,73 @@ impl Mac {
         (used >= 0 && alloc > 0).then_some([used, alloc])
     }
 
+    /// Discover generic `IOAccelerator` GPUs on Intel Macs and eGPUs (called
+    /// only when Apple Silicon `IOReport` and `AGXAccelerator` are absent).
+    fn init_ioacc_gpus(&mut self, reg: &mut Registry) {
+        let mut iter: io_object_t = 0;
+        // SAFETY: literal class name; matching dictionary consumed; iter is a valid out-pointer.
+        if unsafe { d::IOServiceGetMatchingServices(0, d::IOServiceMatching(c"IOAccelerator".as_ptr()), &mut iter) } != 0 {
+            return;
+        }
+        let k_model = d::cfstr("model");
+        let k_class = d::cfstr("IOClass");
+        let k_vram_mb = d::cfstr("VRAM,totalMB");
+        let k_vram_sz = d::cfstr("VRAM,totalsize");
+        let search_prop = |obj: io_object_t, key: &Cf| -> Option<Cf> {
+            // SAFETY: obj is live; plane literal; key is a CFString; options 3 = recursive + parents.
+            Cf::new(unsafe { d::IORegistryEntrySearchCFProperty(obj, c"IOService".as_ptr(), key.ptr(), std::ptr::null(), 3) })
+        };
+        let search_int = |obj: io_object_t, key: &Cf| -> Option<i64> {
+            let p = search_prop(obj, key)?;
+            d::to_i64(p.ptr()).or_else(|| d::data_bytes(p.ptr()).and_then(|b| decode_le_int(&b)))
+        };
+        loop {
+            let obj = d::IOIteratorNext(iter);
+            if obj == 0 {
+                break;
+            }
+            if self.ioacc_gpus.len() >= MAX_IOACC_GPUS {
+                d::IOObjectRelease(obj);
+                continue;
+            }
+            // Only keep accelerators that actually expose PerformanceStatistics.
+            let has_perf = d::io_property(obj, &self.k_perf).is_some_and(|p| d::type_of(p.ptr()) == d::CFDictionaryGetTypeID());
+            if !has_perf {
+                d::IOObjectRelease(obj);
+                continue;
+            }
+            let io_class = d::io_property(obj, &k_class).map(|p| d::to_string(p.ptr())).unwrap_or_default();
+            let model_prop = search_prop(obj, &k_model);
+            let model_str = model_prop.as_ref().map(|p| d::to_string(p.ptr()));
+            let model_data = model_prop.as_ref().and_then(|p| d::data_bytes(p.ptr()));
+            let name = decode_ioacc_name(model_str.as_deref(), model_data.as_deref(), &io_class);
+            let vendor = classify_ioacc_vendor(&name, &io_class);
+            let vram_total_mb = search_int(obj, &k_vram_mb);
+            let vram_total_bytes = search_int(obj, &k_vram_sz);
+            let idx = self.ioacc_gpus.len();
+            let ids = [reg.add(&format!("g{idx}.u"), 1), reg.add(&format!("g{idx}.mem"), 1), reg.add(&format!("g{idx}.memt"), 1)];
+            self.ioacc_gpus.push(IoAccGpu { obj, name, vendor, ids, vram_total_mb, vram_total_bytes });
+        }
+        d::IOObjectRelease(iter);
+    }
+
+    /// Sample generic `IOAccelerator` `PerformanceStatistics` (Intel Mac / eGPU).
+    fn sample_ioacc_gpus(&self, s: &mut Sample) {
+        for g in &self.ioacc_gpus {
+            let Some(ps) = d::io_property(g.obj, &self.k_perf) else { continue };
+            let Some(st) = parse_ioacc_dict(ps.ptr(), g.vram_total_mb, g.vram_total_bytes) else { continue };
+            if let Some(u) = st.util_pct {
+                s.set(g.ids[0], u);
+            }
+            if let Some(m) = st.mem_used_mib {
+                s.set(g.ids[1], m);
+            }
+            if let Some(t) = st.mem_total_mib {
+                s.set(g.ids[2], t);
+            }
+        }
+    }
+
     fn sample_battery(&self, s: &mut Sample, sys_from_smc: bool) {
         if self.batt == 0 || sys_from_smc {
             return;
@@ -1720,19 +1954,27 @@ impl Mac {
         }
     }
 
+    fn read_corewlan_wifi(&mut self) -> Option<crate::macos_helper::WifiInfo> {
+        if !self.cw_tried {
+            self.cw_tried = true;
+            self.cw = d::CoreWlan::load();
+        }
+        let (power_on, associated, rssi, noise, tx_rate) = self.cw?.read_phy()?;
+        parse_corewlan_phy(power_on, associated, rssi, noise, tx_rate)
+    }
+
     fn read_wifi_slow(&mut self, reg: &mut Registry) {
-        let Some(w) = self.wifi.latest() else {
+        let helper_w = self.wifi.latest();
+        let need_fallback = helper_w.as_ref().is_none_or(|w| w.rssi.is_none() || w.noise.is_none() || w.tx_rate.is_none());
+        let cw_w = if need_fallback { self.read_corewlan_wifi() } else { None };
+        let Some(w) = resolve_wifi(helper_w.as_ref(), cw_w.as_ref()) else {
             self.wifi_last = [None; 3];
             return;
         };
-        if w.rssi.is_some() || w.noise.is_some() || w.tx_rate.is_some() {
-            if self.wifi_ids.is_none() {
-                self.wifi_ids = Some([reg.add("wifi.rssi", 1), reg.add("wifi.noise", 1), reg.add("wifi.rate", 10)]);
-            }
-            self.wifi_last = [w.rssi.map(f64::from), w.noise.map(f64::from), w.tx_rate];
-        } else {
-            self.wifi_last = [None; 3];
+        if self.wifi_ids.is_none() {
+            self.wifi_ids = Some([reg.add("wifi.rssi", 1), reg.add("wifi.noise", 1), reg.add("wifi.rate", 10)]);
         }
+        self.wifi_last = [w.rssi.map(f64::from), w.noise.map(f64::from), w.tx_rate];
     }
 
     fn read_temps(&mut self) {
@@ -1859,6 +2101,10 @@ impl Mac {
         }
         if self.ior.is_some() {
             let _ = writeln!(out, "gpu.m0={} GPU\ngpu_series.m0=apple,m0.u,m0.mem,m0.memt,p.gpu,m0.t", self.cpu_name);
+        } else {
+            for (i, g) in self.ioacc_gpus.iter().enumerate() {
+                format_ioacc_gpu_info(i, &g.name, g.vendor, out);
+            }
         }
         let addrs = crate::sys::ipv4_addrs();
         for n in &self.nets {
@@ -1909,6 +2155,39 @@ fn pressure_pct(free_level: c_int) -> Option<i64> {
 /// A PowerTelemetryData milliwatt field as watts (negative = not a reading).
 fn telemetry_watts(mw: Option<i64>) -> Option<f64> {
     mw.filter(|&v| v >= 0).map(|v| v as f64 / 1000.0)
+}
+
+/// Convert raw CoreWLAN `CWInterface` readings into a `WifiInfo`. Returns
+/// `None` when Wi-Fi is off, unassociated, or has no valid PHY readings.
+fn parse_corewlan_phy(power_on: bool, associated: bool, rssi: isize, noise: isize, tx_rate: f64) -> Option<crate::macos_helper::WifiInfo> {
+    if !power_on || !associated {
+        return None;
+    }
+    let rssi = (-128..0).contains(&rssi).then_some(rssi as i32);
+    let noise = (-128..0).contains(&noise).then_some(noise as i32);
+    let tx_rate = (tx_rate.is_finite() && tx_rate > 0.0).then_some(tx_rate);
+    if rssi.is_none() && noise.is_none() && tx_rate.is_none() {
+        return None;
+    }
+    Some(crate::macos_helper::WifiInfo { rssi, noise, tx_rate, ..Default::default() })
+}
+
+/// Merge Wi-Fi PHY readings with `macos-helper` taking precedence over the
+/// unprivileged CoreWLAN fallback on every field the helper provides.
+fn resolve_wifi(helper: Option<&crate::macos_helper::WifiInfo>, fallback: Option<&crate::macos_helper::WifiInfo>) -> Option<crate::macos_helper::WifiInfo> {
+    let rssi = helper.and_then(|h| h.rssi).or_else(|| fallback.and_then(|f| f.rssi));
+    let noise = helper.and_then(|h| h.noise).or_else(|| fallback.and_then(|f| f.noise));
+    let tx_rate = helper.and_then(|h| h.tx_rate).or_else(|| fallback.and_then(|f| f.tx_rate));
+    if rssi.is_none() && noise.is_none() && tx_rate.is_none() {
+        return None;
+    }
+    Some(crate::macos_helper::WifiInfo {
+        rssi,
+        noise,
+        tx_rate,
+        cca: helper.and_then(|h| h.cca),
+        channel: helper.map(|h| h.channel.clone()).unwrap_or_default(),
+    })
 }
 
 fn want_channel(group: &str, name: &str) -> bool {
@@ -2440,6 +2719,130 @@ mod tests {
         // a failed read reports nothing rather than an old value
         m.gmem_last = None;
         assert_eq!(at(&mut m, 106 * SEC), (crate::series::MISSING, crate::series::MISSING));
+    }
+
+    #[test]
+    fn ioacc_perf_stats_parsing_and_info() {
+        // Intel Mac integrated GPU: Device Utilization %, inUseSystemMemory, static VRAM,totalMB
+        let intel = parse_ioacc_stats([("Device Utilization %", 37), ("inUseSystemMemory", 512 << 20), ("allocSystemMemory", 1024 << 20)], Some(1536), None);
+        assert_eq!(intel, IoAccStats { util_pct: Some(37), mem_used_mib: Some(512), mem_total_mib: Some(1536) });
+
+        // AMD Radeon Pro / Thunderbolt eGPU: vramUsedBytes + VRAM,totalMB in PerformanceStatistics
+        let amd = parse_ioacc_stats([("Device Utilization %", 84), ("vramUsedBytes", 3072 << 20), ("VRAM,totalMB", 8192)], Some(4096), None);
+        assert_eq!(amd, IoAccStats { util_pct: Some(84), mem_used_mib: Some(3072), mem_total_mib: Some(8192) });
+
+        // Older AMD driver: GPU Activity(%) + vramFreeBytes + static VRAM,totalsize (bytes)
+        let amd_old = parse_ioacc_stats([("GPU Activity(%)", 120), ("vramFreeBytes", 1024 << 20)], None, Some(4096 << 20));
+        assert_eq!(amd_old, IoAccStats { util_pct: Some(100), mem_used_mib: Some(3072), mem_total_mib: Some(4096) });
+
+        // Shared-memory fallback when VRAM,totalMB / VRAM,totalsize are absent
+        let shared = parse_ioacc_stats([("Core Utilization %", 15), ("In use system memory", 256 << 20), ("Alloc system memory", 1024 << 20)], None, None);
+        assert_eq!(shared, IoAccStats { util_pct: Some(15), mem_used_mib: Some(256), mem_total_mib: Some(1024) });
+
+        // Negative utilization / empty dictionary -> None
+        let bad = parse_ioacc_stats([("Device Utilization %", -5)], None, None);
+        assert_eq!(bad, IoAccStats::default());
+
+        // Little-endian CFData integer decoding (4-byte and 8-byte)
+        assert_eq!(decode_le_int(&1536u32.to_le_bytes()), Some(1536));
+        assert_eq!(decode_le_int(&(8192u64 << 20).to_le_bytes()), Some(8192 << 20));
+        assert_eq!(decode_le_int(&[1, 2]), None);
+
+        // Model name decoding (CFString, NUL-terminated CFData, IOClass fallback) and vendor classification
+        assert_eq!(decode_ioacc_name(Some("Intel Iris Plus Graphics"), None, "IntelAccelerator"), "Intel Iris Plus Graphics");
+        assert_eq!(decode_ioacc_name(None, Some(b"AMD Radeon Pro 5500M\0\0"), "AMDRadeonX6000"), "AMD Radeon Pro 5500M");
+        assert_eq!(decode_ioacc_name(None, None, "IntelAccelerator"), "IntelAccelerator");
+        assert_eq!(decode_ioacc_name(None, None, ""), "GPU");
+        assert_eq!(classify_ioacc_vendor("AMD Radeon Pro 5500M", "AMDRadeonX6000"), "amd");
+        assert_eq!(classify_ioacc_vendor("NVIDIA GeForce GT 750M", "NVAccelerator"), "nvidia");
+        assert_eq!(classify_ioacc_vendor("Intel UHD Graphics 630", "IntelAccelerator"), "other");
+
+        // gpu.g0 / gpu_series.g0 round-trip through bedside-proto Info
+        let mut info_text = String::new();
+        format_ioacc_gpu_info(0, "Intel UHD Graphics 630", "other", &mut info_text);
+        format_ioacc_gpu_info(1, "AMD Radeon Pro 5500M", "amd", &mut info_text);
+        let parsed = bedside_proto::info::Info::parse(info_text.as_bytes());
+        let gpus = parsed.gpus();
+        assert_eq!(gpus.len(), 2);
+        assert_eq!(gpus[0].prefix, "g0");
+        assert_eq!(gpus[0].name, "Intel UHD Graphics 630");
+        assert_eq!(gpus[0].vendor, bedside_proto::info::GpuVendor::Other);
+        assert_eq!((gpus[0].usage.as_deref(), gpus[0].mem_used.as_deref(), gpus[0].mem_total.as_deref()), (Some("g0.u"), Some("g0.mem"), Some("g0.memt")));
+        assert_eq!(gpus[1].prefix, "g1");
+        assert_eq!(gpus[1].vendor, bedside_proto::info::GpuVendor::Amd);
+
+        // Real CFDictionary round-trip through parse_ioacc_dict
+        // SAFETY: CF containers with standard callbacks; values outlive CFDictionarySetValue.
+        unsafe {
+            let dict = Cf::new(d::CFDictionaryCreateMutable(std::ptr::null(), 0, &d::kCFTypeDictionaryKeyCallBacks, &d::kCFTypeDictionaryValueCallBacks))
+                .expect("CFDictionary");
+            let put = |k: &str, v: i64| {
+                let ck = d::cfstr(k);
+                let cn = Cf::new(d::CFNumberCreate(std::ptr::null(), d::kCFNumberSInt64Type, &v as *const i64 as *const c_void)).expect("CFNumber");
+                d::CFDictionarySetValue(dict.ptr(), ck.ptr(), cn.ptr());
+            };
+            put("Device Utilization %", 42);
+            put("vramUsedBytes", 1024 << 20);
+            assert_eq!(
+                parse_ioacc_dict(dict.ptr(), Some(4096), None),
+                Some(IoAccStats { util_pct: Some(42), mem_used_mib: Some(1024), mem_total_mib: Some(4096) })
+            );
+        }
+    }
+
+    #[test]
+    fn corewlan_phy_and_helper_precedence() {
+        use crate::macos_helper::WifiInfo;
+
+        // Off or unassociated -> None
+        assert_eq!(parse_corewlan_phy(false, true, -55, -90, 866.0), None);
+        assert_eq!(parse_corewlan_phy(true, false, -55, -90, 866.0), None);
+        // Associated with all zeros / invalid readings -> None
+        assert_eq!(parse_corewlan_phy(true, true, 0, 0, 0.0), None);
+        assert_eq!(parse_corewlan_phy(true, true, 5, 0, f64::NAN), None);
+
+        // Valid associated reading
+        let cw = parse_corewlan_phy(true, true, -59, -87, 576.0).expect("corewlan");
+        assert_eq!(cw.rssi, Some(-59));
+        assert_eq!(cw.noise, Some(-87));
+        assert_eq!(cw.tx_rate, Some(576.0));
+
+        // Helper takes strict precedence over CoreWLAN when active
+        let helper = WifiInfo { rssi: Some(-52), noise: Some(-91), tx_rate: Some(1200.0), cca: Some(12), channel: "36 (5GHz, 80MHz)".into() };
+        let resolved = resolve_wifi(Some(&helper), Some(&cw)).expect("helper wins");
+        assert_eq!(resolved, helper);
+
+        // Partial helper fills missing fields from CoreWLAN
+        let partial = WifiInfo { rssi: Some(-53), noise: None, tx_rate: None, cca: Some(8), channel: "149".into() };
+        let merged = resolve_wifi(Some(&partial), Some(&cw)).expect("merged");
+        assert_eq!(merged.rssi, Some(-53));
+        assert_eq!(merged.noise, Some(-87));
+        assert_eq!(merged.tx_rate, Some(576.0));
+        assert_eq!(merged.cca, Some(8));
+
+        // Without helper (None or empty), CoreWLAN supplies PHY metrics
+        assert_eq!(resolve_wifi(None, Some(&cw)), Some(cw.clone()));
+        assert_eq!(resolve_wifi(Some(&WifiInfo::default()), Some(&cw)), Some(cw));
+
+        // Neither available -> None
+        assert_eq!(resolve_wifi(None, None), None);
+        assert_eq!(resolve_wifi(Some(&WifiInfo::default()), None), None);
+
+        // Live CoreWLAN dynamic lookup on macOS should load cleanly without sudo
+        let loaded = d::CoreWlan::load().expect("CoreWLAN framework loads on macOS");
+        if let Some((power_on, associated, rssi, noise, tx_rate)) = loaded.read_phy()
+            && let Some(w) = parse_corewlan_phy(power_on, associated, rssi, noise, tx_rate)
+        {
+            if let Some(r) = w.rssi {
+                assert!((-128..0).contains(&r), "plausible rssi: {r}");
+            }
+            if let Some(n) = w.noise {
+                assert!((-128..0).contains(&n), "plausible noise: {n}");
+            }
+            if let Some(rate) = w.tx_rate {
+                assert!(rate > 0.0 && rate < 100_000.0, "plausible tx_rate: {rate}");
+            }
+        }
     }
 
     /// CPU per call of the parts sampled on the collector's tick:
