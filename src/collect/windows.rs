@@ -15,10 +15,15 @@
 //!   list and the cache's working set), `mem.free` available less that
 //!   cache (a lower bound); the page files are `swap.*`.
 //! - Disks: IOCTL_DISK_PERFORMANCE on each \\.\PhysicalDriveN (bytes read
-//!   and written, busy % from the idle time).
-//! - Network: GetIfTable2 (physical adapters and Tailscale).
-//! - Filesystems: fixed drives (collect::fs). Battery: GetSystemPowerStatus.
-//!   CPU clock: CallNtPowerInformation.
+//!   and written, busy % from the idle time), plus drive temperatures via
+//!   IOCTL_STORAGE_QUERY_PROPERTY (StorageDeviceTemperatureProperty) every 5 s.
+//! - Network: GetIfTable2 (physical adapters and Tailscale), plus Wi-Fi RSSI
+//!   and link rate via dynamically loaded `wlanapi.dll` every 10 s.
+//! - Filesystems: fixed drives (collect::fs). Battery: GetSystemPowerStatus
+//!   plus unprivileged IOCTL_BATTERY_* details for `batt.w` and the sensors
+//!   panel. CPU clock: CallNtPowerInformation. Paging: `majflt` and `swap.out`
+//!   from NtQuerySystemInformation(SystemPerformanceInformation), and
+//!   `procs.blk` from paging-blocked thread wait reasons.
 //! - GPUs: NVIDIA GPUs via dynamically loaded `nvml.dll` (utilization, VRAM,
 //!   power, clocks, throttle reasons, fan, P-state, NVENC/NVDEC, and GPU
 //!   sensors); AMD, Intel and virtual GPUs (or NVIDIA when `nvml.dll` is
@@ -30,8 +35,10 @@
 use super::nvml::{self, Nvml};
 use super::parse::core_summary;
 use super::wingpu::{self, WinGpu};
+use super::winsensors::{self, DriveTemps, SysPerfCounters, SystemPowerFallback, WifiSample, WinBatteryReader, WinWifi};
 use super::{Prof, Shared, agent_kind_utf16, clean_cpu_name, kib_per_s};
 use crate::collect::fs::Fs;
+use crate::sensors::Battery;
 use crate::series::{Registry, Sample};
 use crate::sys;
 use crate::win::Handle;
@@ -60,6 +67,7 @@ struct Ids {
     load5: u32,
     load15: u32,
     run: u32,
+    blk: u32,
     mtotal: u32,
     mavail: u32,
     mused: u32,
@@ -69,6 +77,8 @@ struct Ids {
     mapp: u32,
     swused: u32,
     swtotal: u32,
+    swout: u32,
+    majflt: u32,
     procs: u32,
     ag: [u32; 3],
     cmax: u32,
@@ -82,6 +92,12 @@ struct Disk {
     ids: [u32; 3],
     /// bytes read, bytes written, idle time, query time (100 ns)
     prev: Option<[u64; 4]>,
+    /// lazily registered `t.<name>` series id
+    temp_id: Option<u32>,
+    /// None = probe on next medium tick, Some(false) = retry on 60 s rescan
+    temp_supported: Option<bool>,
+    /// latest parsed `StorageDeviceTemperatureProperty` snapshot
+    temps: Option<DriveTemps>,
 }
 
 struct Net {
@@ -130,7 +146,17 @@ pub struct Win {
     last_load: Option<u64>,
     proc_buf: Vec<u64>,
     pf_buf: Vec<u64>,
+    perf_buf: Vec<u64>,
+    perf_prev: Option<SysPerfCounters>,
+    wifi: WinWifi,
+    wifi_ids: Option<[u32; 2]>,
+    wifi_last: Option<WifiSample>,
     batt_ids: Option<[u32; 3]>,
+    batt_w_id: Option<u32>,
+    batt_w_last: Option<f64>,
+    batt_reader: WinBatteryReader,
+    batt_sensor: Option<Battery>,
+    batt_sensor_ns: u64,
     /// per-core busy %, kept between samples for its allocation
     busy: Vec<f64>,
     prof: Prof<6>,
@@ -196,7 +222,17 @@ impl Win {
             last_load: None,
             proc_buf: Vec::new(),
             pf_buf: Vec::new(),
+            perf_buf: Vec::new(),
+            perf_prev: None,
+            wifi: WinWifi::default(),
+            wifi_ids: None,
+            wifi_last: None,
             batt_ids: None,
+            batt_w_id: None,
+            batt_w_last: None,
+            batt_reader: WinBatteryReader::default(),
+            batt_sensor: None,
+            batt_sensor_ns: 0,
             busy: Vec::new(),
             prof: Prof::new(PHASES, sys::mono_ns),
         };
@@ -209,6 +245,7 @@ impl Win {
         id.load5 = r.add("load5", 100);
         id.load15 = r.add("load15", 100);
         id.run = r.add("procs.run", 1);
+        id.blk = r.add("procs.blk", 1);
         id.mtotal = r.add("mem.total", 1);
         id.mavail = r.add("mem.avail", 1);
         id.mused = r.add("mem.used", 1);
@@ -218,6 +255,8 @@ impl Win {
         id.mapp = r.add("mem.app", 1);
         id.swused = r.add("swap.used", 1);
         id.swtotal = r.add("swap.total", 1);
+        id.swout = r.add("swap.out", 1);
+        id.majflt = r.add("majflt", 1);
         id.procs = r.add("procs", 1);
         id.ag = [r.add("ag.claude", 1), r.add("ag.codex", 1), r.add("ag.node", 1)];
         id.cmax = r.add("cpu.max", 10);
@@ -253,7 +292,13 @@ impl Win {
     }
 
     fn rescan(&mut self, reg: &mut Registry) {
+        for d in &mut self.disks {
+            if d.temp_supported == Some(false) {
+                d.temp_supported = None;
+            }
+        }
         self.scan_disks(reg);
+        self.wifi.try_open();
     }
 
     /// \\.\PhysicalDrive0..15 that answer IOCTL_DISK_PERFORMANCE (opened
@@ -275,7 +320,10 @@ impl Win {
                 continue; // dropped: closes the handle
             }
             let ids = super::disk_ids(reg, &name);
-            self.disks.push(Disk { name, h, ids, prev: None });
+            let temps = winsensors::query_drive_temps(h.0);
+            let temp_supported = Some(temps.is_some());
+            let temp_id = temps.as_ref().map(|_| reg.add(&format!("t.{name}"), 1));
+            self.disks.push(Disk { name, h, ids, prev: None, temp_id, temp_supported, temps });
         }
     }
 
@@ -302,7 +350,7 @@ impl Win {
             s.set_f(self.id.load15, 100, l[2]);
         }
         self.prof.mark(1, &mut pt);
-        self.sample_mem(s);
+        self.sample_mem(s, dt);
         self.prof.mark(2, &mut pt);
         self.sample_disks(s, dt);
         self.sample_nets(reg, s, dt, rescan || self.prev_ns == 0);
@@ -321,7 +369,9 @@ impl Win {
         if let Some(v) = self.mhz_last {
             s.set_f(self.id.mhz, 1, v);
         }
-        self.sample_battery(s);
+        self.sample_drive_temps(reg, s, medium_tick);
+        self.sample_wifi(reg, s, slow_tick);
+        self.sample_battery(reg, s, slow_tick, now_ns);
         self.fs.sample(reg, s, now_ns);
         self.prof.mark(5, &mut pt);
         self.prev_ns = now_ns;
@@ -378,16 +428,17 @@ impl Win {
         self.prev.extend_from_slice(&self.cur[..n]);
     }
 
-    /// Process and runnable-thread counts (one system call), agents, load;
-    /// `dt` is the time since the last call.
+    /// Process, runnable-thread and paging-blocked thread counts (one system
+    /// call), agents, load; `dt` is the time since the last call.
     fn sample_procs(&mut self, s: &mut Sample, dt: f64) {
-        let (mut n, mut run) = (0i64, 0u32);
+        let (mut n, mut run, mut blk) = (0i64, 0u32, 0u32);
         let mut ag = [0i64; 3];
         let count_agents = self.count_agents;
         let mut buf = std::mem::take(&mut self.proc_buf);
-        let ok = crate::win::procs::scan_brief(&mut buf, |name, runnable| {
+        let ok = crate::win::procs::scan_brief(&mut buf, |name, runnable, blocked| {
             n += 1;
             run += runnable;
+            blk += blocked;
             if count_agents && let Some(k) = agent_kind_utf16(name) {
                 ag[k] += 1;
             }
@@ -402,6 +453,7 @@ impl Win {
         }
         s.set(self.id.procs, n);
         s.set(self.id.run, run as i64);
+        s.set(self.id.blk, blk as i64);
         if count_agents {
             for (&id, &c) in self.id.ag.iter().zip(&ag) {
                 s.set(id, c);
@@ -414,7 +466,7 @@ impl Win {
         }
     }
 
-    fn sample_mem(&mut self, s: &mut Sample) {
+    fn sample_mem(&mut self, s: &mut Sample, dt: f64) {
         let id = &self.id;
         let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
         let mut pi = PERFORMANCE_INFORMATION { cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32, ..Default::default() };
@@ -439,10 +491,21 @@ impl Win {
                 s.set(id.mapp, mib(used.saturating_sub(wired)));
             }
         }
-        let (swtotal, swused) = (id.swtotal, id.swused);
+        let (swtotal, swused, swout, majflt) = (id.swtotal, id.swused, id.swout, id.majflt);
         if let Some((total, used)) = self.pagefiles() {
             s.set(swtotal, mib(total));
             s.set(swused, mib(used));
+        }
+        if let Some(cur) = winsensors::query_sys_perf_info(&mut self.perf_buf) {
+            if let Some(prev) = self.perf_prev
+                && let Some((mf, so)) = winsensors::paging_rates(prev, cur, dt)
+            {
+                s.set_f(majflt, 1, mf);
+                s.set_f(swout, 1, so);
+            }
+            self.perf_prev = Some(cur);
+        } else {
+            self.perf_prev = None;
         }
     }
 
@@ -633,34 +696,110 @@ impl Win {
         }
     }
 
-    fn sample_battery(&mut self, s: &mut Sample) {
-        let Some(ids) = self.batt_ids else { return };
-        let mut ps = SYSTEM_POWER_STATUS::default();
-        // SAFETY: valid out-pointer.
-        if unsafe { GetSystemPowerStatus(&mut ps) } == 0 {
-            return;
-        }
-        if ps.BatteryLifePercent <= 100 {
-            s.set(ids[0], ps.BatteryLifePercent as i64);
-        }
-        if ps.ACLineStatus <= 1 {
-            s.set(ids[1], ps.ACLineStatus as i64);
-        }
-        if ps.BatteryLifeTime != u32::MAX && ps.ACLineStatus == 0 {
-            s.set(ids[2], (ps.BatteryLifeTime / 60) as i64);
+    fn sample_drive_temps(&mut self, reg: &mut Registry, s: &mut Sample, medium_tick: bool) {
+        for d in &mut self.disks {
+            if medium_tick && d.temp_supported != Some(false) {
+                match winsensors::query_drive_temps(d.h.0) {
+                    Some(t) => {
+                        d.temp_supported = Some(true);
+                        if d.temp_id.is_none() {
+                            d.temp_id = Some(reg.add(&format!("t.{}", d.name), 1));
+                        }
+                        d.temps = Some(t);
+                    }
+                    None => {
+                        if d.temp_supported.is_none() {
+                            d.temp_supported = Some(false);
+                        }
+                        d.temps = None;
+                    }
+                }
+            }
+            if let (Some(tid), Some(temp)) = (d.temp_id, d.temps.as_ref().and_then(DriveTemps::primary_temp)) {
+                s.set_f(tid, 1, temp);
+            }
         }
     }
 
-    /// NVIDIA GPU sensors (temperature, fan, power) when NVML is active.
+    fn sample_wifi(&mut self, reg: &mut Registry, s: &mut Sample, slow_tick: bool) {
+        if slow_tick {
+            self.wifi_last = self.wifi.sample();
+        }
+        if let Some(w) = self.wifi_last {
+            let ids = *self.wifi_ids.get_or_insert_with(|| [reg.add("wifi.rssi", 1), reg.add("wifi.rate", 10)]);
+            if let Some(rssi) = w.rssi_dbm {
+                s.set(ids[0], i64::from(rssi));
+            }
+            if let Some(rate) = w.rate_mbps {
+                s.set_f(ids[1], 10, rate);
+            }
+        }
+    }
+
+    fn sample_battery(&mut self, reg: &mut Registry, s: &mut Sample, slow_tick: bool, now_ns: u64) {
+        let Some(ids) = self.batt_ids else { return };
+        let mut ps = SYSTEM_POWER_STATUS::default();
+        // SAFETY: valid out-pointer.
+        let ok = unsafe { GetSystemPowerStatus(&mut ps) } != 0;
+        if ok {
+            if ps.BatteryLifePercent <= 100 {
+                s.set(ids[0], ps.BatteryLifePercent as i64);
+            }
+            if ps.ACLineStatus <= 1 {
+                s.set(ids[1], ps.ACLineStatus as i64);
+            }
+            if ps.BatteryLifeTime != u32::MAX && ps.ACLineStatus == 0 {
+                s.set(ids[2], (ps.BatteryLifeTime / 60) as i64);
+            }
+        }
+        if slow_tick {
+            let fb = (ok && ps.BatteryFlag != 128 && ps.BatteryFlag != 255).then_some(SystemPowerFallback {
+                ac_line: ps.ACLineStatus,
+                battery_flag: ps.BatteryFlag,
+                life_pct: ps.BatteryLifePercent,
+                life_secs: ps.BatteryLifeTime,
+            });
+            self.batt_sensor = self.batt_reader.read(fb);
+            self.batt_sensor_ns = now_ns;
+            self.batt_w_last = self.batt_sensor.as_ref().and_then(|b| b.watts);
+        }
+        if let Some(w) = self.batt_w_last {
+            let id = *self.batt_w_id.get_or_insert_with(|| reg.add("batt.w", 10));
+            s.set_f(id, 10, w);
+        }
+    }
+
+    pub(crate) fn has_sensors(&self) -> bool {
+        self.nv.is_some() || self.batt_ids.is_some() || self.disks.iter().any(|d| d.temps.is_some())
+    }
+
+    /// Drive temperatures, NVIDIA GPU sensors (NVML), and battery details
+    /// (`IOCTL_BATTERY_*` with `GetSystemPowerStatus` fallback).
     pub fn sensor_list(&mut self, reg: &Registry, s: &Sample, out: &mut String) {
-        let Some(nv) = &self.nv else { return };
         let sval = |id: u32| super::sval(reg, s, id);
-        for i in 0..nv.n() {
-            let ids = self.nv_ids[i];
-            let name = nv.dev_name(i);
-            crate::sensors::write_row(out, "gpu", &format!("{name} temperature"), "C", sval(ids[6]), None);
-            crate::sensors::write_row(out, "gpu", &format!("{name} fan"), "%", sval(ids[10]), Some(100.0));
-            crate::sensors::write_row(out, "gpu", &format!("{name} power"), "W", sval(ids[4]), sval(ids[5]));
+        for d in &self.disks {
+            if let Some(t) = &d.temps {
+                t.write_sensors(&d.name, out);
+            }
+        }
+        if let Some(nv) = &self.nv {
+            for i in 0..nv.n() {
+                let ids = self.nv_ids[i];
+                let name = nv.dev_name(i);
+                crate::sensors::write_row(out, "gpu", &format!("{name} temperature"), "C", sval(ids[6]), None);
+                crate::sensors::write_row(out, "gpu", &format!("{name} fan"), "%", sval(ids[10]), Some(100.0));
+                crate::sensors::write_row(out, "gpu", &format!("{name} power"), "W", sval(ids[4]), sval(ids[5]));
+            }
+        }
+        if self.batt_ids.is_some() {
+            let now_ns = sys::mono_ns();
+            if self.batt_sensor_ns == 0 || now_ns.saturating_sub(self.batt_sensor_ns) >= 2_000_000_000 {
+                self.batt_sensor = self.batt_reader.read(read_system_power_fallback());
+                self.batt_sensor_ns = now_ns;
+            }
+            if let Some(b) = &self.batt_sensor {
+                b.write(out);
+            }
         }
     }
 
@@ -687,7 +826,7 @@ impl Win {
                 let _ = writeln!(out, "addr.{}={a}", n.name);
             }
         }
-        if self.nv.is_some() {
+        if self.has_sensors() {
             out.push_str("sensors=1\n");
         }
     }
@@ -703,6 +842,15 @@ impl Win {
 }
 
 const _: () = assert!(nvml::MAX_DEVS == super::MAX_GPUS);
+
+fn read_system_power_fallback() -> Option<SystemPowerFallback> {
+    let mut ps = SYSTEM_POWER_STATUS::default();
+    // SAFETY: valid out-pointer.
+    if unsafe { GetSystemPowerStatus(&mut ps) } == 0 || ps.BatteryFlag == 128 || ps.BatteryFlag == 255 {
+        return None;
+    }
+    Some(SystemPowerFallback { ac_line: ps.ACLineStatus, battery_flag: ps.BatteryFlag, life_pct: ps.BatteryLifePercent, life_secs: ps.BatteryLifeTime })
+}
 
 fn disk_perf(h: HANDLE) -> Option<DISK_PERFORMANCE> {
     let mut p = DISK_PERFORMANCE::default();
@@ -840,11 +988,11 @@ mod tests {
         let mut w = Win::new(&mut reg).unwrap();
         let mut s = Sample::new();
         s.reset(reg.count(), sys::now());
-        t("mem", &mut || w.sample_mem(&mut s));
+        t("mem", &mut || w.sample_mem(&mut s, 1.0));
         t("net table", &mut || w.sample_nets(&mut reg, &mut s, 1.0, true));
         t("net entries", &mut || w.sample_nets(&mut reg, &mut s, 1.0, false));
         t("disks", &mut || w.sample_disks(&mut s, 1.0));
-        t("batt", &mut || w.sample_battery(&mut s));
+        t("batt", &mut || w.sample_battery(&mut reg, &mut s, false, sys::mono_ns()));
     }
 
     /// Two samples on the real machine; prints every series.
@@ -882,6 +1030,6 @@ mod tests {
         }
         let mut sensors_out = String::new();
         w.sensor_list(&reg, &s, &mut sensors_out);
-        assert_eq!(parsed.serves_sensors(), w.nv.is_some());
+        assert_eq!(parsed.serves_sensors(), w.has_sensors());
     }
 }

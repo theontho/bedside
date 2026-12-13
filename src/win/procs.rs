@@ -27,7 +27,7 @@ pub struct WinProc {
 /// Call `f` for every process; `buf` is kept between calls. False when the
 /// list could not be read.
 pub fn scan(buf: &mut Vec<u64>, mut f: impl FnMut(WinProc)) -> bool {
-    walk(buf, |e, name, state, _| {
+    walk(buf, |e, name, state, _, _| {
         f(WinProc {
             pid: e.UniqueProcessId as u32,
             ppid: e.InheritedFromUniqueProcessId as u32,
@@ -45,15 +45,16 @@ pub fn scan(buf: &mut Vec<u64>, mut f: impl FnMut(WinProc)) -> bool {
     })
 }
 
-/// Like `scan` with only the image name (UTF-16, borrowed from `buf`) and
-/// the threads running or ready to run (for the load average): nothing is
-/// allocated per process.
-pub fn scan_brief(buf: &mut Vec<u64>, mut f: impl FnMut(&[u16], u32)) -> bool {
-    walk(buf, |_, name, _, runnable| f(name, runnable))
+/// Like `scan` with only the image name (UTF-16, borrowed from `buf`), the
+/// threads running or ready to run (for the load average), and the threads
+/// blocked on paging/memory I/O (`procs.blk`): nothing is allocated per process.
+pub fn scan_brief(buf: &mut Vec<u64>, mut f: impl FnMut(&[u16], u32, u32)) -> bool {
+    walk(buf, |_, name, _, runnable, blocked| f(name, runnable, blocked))
 }
 
-/// Every process entry with its image name, state and runnable threads.
-fn walk(buf: &mut Vec<u64>, mut f: impl FnMut(&SYSTEM_PROCESS_INFORMATION, &[u16], char, u32)) -> bool {
+/// Every process entry with its image name, state, runnable threads, and
+/// paging-blocked threads.
+fn walk(buf: &mut Vec<u64>, mut f: impl FnMut(&SYSTEM_PROCESS_INFORMATION, &[u16], char, u32, u32)) -> bool {
     if buf.is_empty() {
         buf.resize(64 * 1024, 0);
     }
@@ -92,6 +93,7 @@ fn walk(buf: &mut Vec<u64>, mut f: impl FnMut(&SYSTEM_PROCESS_INFORMATION, &[u16
             };
             let mut state = 'S';
             let mut runnable = 0;
+            let mut blocked = 0;
             let n = e.NumberOfThreads as usize;
             let tsz = std::mem::size_of::<SYSTEM_THREAD_INFORMATION>();
             let t0 = off + std::mem::size_of::<SYSTEM_PROCESS_INFORMATION>();
@@ -107,7 +109,8 @@ fn walk(buf: &mut Vec<u64>, mut f: impl FnMut(&SYSTEM_PROCESS_INFORMATION, &[u16
                             state = 'R';
                             runnable += 1;
                         }
-                        5 if t.WaitReason == 5 => suspended += 1,
+                        5 if t.WaitReason == WAIT_SUSPENDED => suspended += 1,
+                        5 if matches!(t.WaitReason, WAIT_FREE_PAGE | WAIT_PAGE_IN | WAIT_WR_FREE_PAGE | WAIT_WR_PAGE_IN | WAIT_WR_PAGE_OUT) => blocked += 1,
                         _ => {}
                     }
                 }
@@ -115,7 +118,7 @@ fn walk(buf: &mut Vec<u64>, mut f: impl FnMut(&SYSTEM_PROCESS_INFORMATION, &[u16
                     state = 'T';
                 }
             }
-            f(e, name, state, runnable);
+            f(e, name, state, runnable, blocked);
         }
         if e.NextEntryOffset == 0 {
             break;

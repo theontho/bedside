@@ -592,16 +592,209 @@ fn name_of_path(p: &str) -> Option<String> {
     valid_name(n).then(|| n.to_string())
 }
 
-/// This machine's IANA zone name: $TZ when it names one (a leading ':' is
-/// stripped; a path containing "zoneinfo/" gives the part after it), else
-/// the target of the /etc/localtime symlink after ".../zoneinfo/", else
-/// /etc/timezone's first line (Debian). None on Windows, when unknown, and
-/// when $TZ is set to something that is not a zone name (a POSIX rule string
-/// like "PST8PDT,M3.2.0,M11.1.0" without a TZif file of that name, or a path
-/// outside a zoneinfo directory): libc then uses that, not the machine's zone.
+/// CLDR `windowsZones.xml` default (`territory="001"`) mapping from Windows
+/// `TimeZoneKeyName` to canonical IANA time zone names, sorted by key for
+/// binary search.
+const WINDOWS_ZONES: &[(&str, &str)] = &[
+    ("AUS Central Standard Time", "Australia/Darwin"),
+    ("AUS Eastern Standard Time", "Australia/Sydney"),
+    ("Afghanistan Standard Time", "Asia/Kabul"),
+    ("Alaskan Standard Time", "America/Anchorage"),
+    ("Alberta Standard Time", "America/Edmonton"),
+    ("Aleutian Standard Time", "America/Adak"),
+    ("Altai Standard Time", "Asia/Barnaul"),
+    ("Arab Standard Time", "Asia/Riyadh"),
+    ("Arabian Standard Time", "Asia/Dubai"),
+    ("Arabic Standard Time", "Asia/Baghdad"),
+    ("Argentina Standard Time", "America/Argentina/Buenos_Aires"),
+    ("Astrakhan Standard Time", "Europe/Astrakhan"),
+    ("Atlantic Standard Time", "America/Halifax"),
+    ("Aus Central W. Standard Time", "Australia/Eucla"),
+    ("Azerbaijan Standard Time", "Asia/Baku"),
+    ("Azores Standard Time", "Atlantic/Azores"),
+    ("Bahia Standard Time", "America/Bahia"),
+    ("Bangladesh Standard Time", "Asia/Dhaka"),
+    ("Belarus Standard Time", "Europe/Minsk"),
+    ("Bougainville Standard Time", "Pacific/Bougainville"),
+    ("British Columbia Standard Time", "America/Vancouver"),
+    ("Canada Central Standard Time", "America/Regina"),
+    ("Cape Verde Standard Time", "Atlantic/Cape_Verde"),
+    ("Caucasus Standard Time", "Asia/Yerevan"),
+    ("Cen. Australia Standard Time", "Australia/Adelaide"),
+    ("Central America Standard Time", "America/Guatemala"),
+    ("Central Asia Standard Time", "Asia/Bishkek"),
+    ("Central Brazilian Standard Time", "America/Cuiaba"),
+    ("Central Europe Standard Time", "Europe/Budapest"),
+    ("Central European Standard Time", "Europe/Warsaw"),
+    ("Central Pacific Standard Time", "Pacific/Guadalcanal"),
+    ("Central Standard Time", "America/Chicago"),
+    ("Central Standard Time (Mexico)", "America/Mexico_City"),
+    ("Chatham Islands Standard Time", "Pacific/Chatham"),
+    ("China Standard Time", "Asia/Shanghai"),
+    ("Coordinated Universal Time", "UTC"),
+    ("Cuba Standard Time", "America/Havana"),
+    ("Dateline Standard Time", "Etc/GMT+12"),
+    ("E. Africa Standard Time", "Africa/Nairobi"),
+    ("E. Australia Standard Time", "Australia/Brisbane"),
+    ("E. Europe Standard Time", "Europe/Chisinau"),
+    ("E. South America Standard Time", "America/Sao_Paulo"),
+    ("Easter Island Standard Time", "Pacific/Easter"),
+    ("Eastern Standard Time", "America/New_York"),
+    ("Eastern Standard Time (Mexico)", "America/Cancun"),
+    ("Egypt Standard Time", "Africa/Cairo"),
+    ("Ekaterinburg Standard Time", "Asia/Yekaterinburg"),
+    ("FLE Standard Time", "Europe/Kyiv"),
+    ("Fiji Standard Time", "Pacific/Fiji"),
+    ("GMT Standard Time", "Europe/London"),
+    ("GTB Standard Time", "Europe/Bucharest"),
+    ("Georgian Standard Time", "Asia/Tbilisi"),
+    ("Greenland Standard Time", "America/Nuuk"),
+    ("Greenwich Standard Time", "Atlantic/Reykjavik"),
+    ("Haiti Standard Time", "America/Port-au-Prince"),
+    ("Hawaiian Standard Time", "Pacific/Honolulu"),
+    ("India Standard Time", "Asia/Kolkata"),
+    ("Iran Standard Time", "Asia/Tehran"),
+    ("Israel Standard Time", "Asia/Jerusalem"),
+    ("Jordan Standard Time", "Asia/Amman"),
+    ("Kaliningrad Standard Time", "Europe/Kaliningrad"),
+    ("Kamchatka Standard Time", "Asia/Kamchatka"),
+    ("Korea Standard Time", "Asia/Seoul"),
+    ("Libya Standard Time", "Africa/Tripoli"),
+    ("Line Islands Standard Time", "Pacific/Kiritimati"),
+    ("Lord Howe Standard Time", "Australia/Lord_Howe"),
+    ("Magadan Standard Time", "Asia/Magadan"),
+    ("Magallanes Standard Time", "America/Punta_Arenas"),
+    ("Manitoba Standard Time", "America/Winnipeg"),
+    ("Marquesas Standard Time", "Pacific/Marquesas"),
+    ("Mauritius Standard Time", "Indian/Mauritius"),
+    ("Mid-Atlantic Standard Time", "Etc/GMT+2"),
+    ("Middle East Standard Time", "Asia/Beirut"),
+    ("Montevideo Standard Time", "America/Montevideo"),
+    ("Morocco Standard Time", "Africa/Casablanca"),
+    ("Mountain Standard Time", "America/Denver"),
+    ("Mountain Standard Time (Mexico)", "America/Mazatlan"),
+    ("Myanmar Standard Time", "Asia/Yangon"),
+    ("N. Central Asia Standard Time", "Asia/Novosibirsk"),
+    ("Namibia Standard Time", "Africa/Windhoek"),
+    ("Nepal Standard Time", "Asia/Kathmandu"),
+    ("New Zealand Standard Time", "Pacific/Auckland"),
+    ("Newfoundland Standard Time", "America/St_Johns"),
+    ("Norfolk Standard Time", "Pacific/Norfolk"),
+    ("North Asia East Standard Time", "Asia/Irkutsk"),
+    ("North Asia Standard Time", "Asia/Krasnoyarsk"),
+    ("North Korea Standard Time", "Asia/Pyongyang"),
+    ("Omsk Standard Time", "Asia/Omsk"),
+    ("Pacific SA Standard Time", "America/Santiago"),
+    ("Pacific Standard Time", "America/Los_Angeles"),
+    ("Pacific Standard Time (Mexico)", "America/Tijuana"),
+    ("Pakistan Standard Time", "Asia/Karachi"),
+    ("Paraguay Standard Time", "America/Asuncion"),
+    ("Qyzylorda Standard Time", "Asia/Qyzylorda"),
+    ("Romance Standard Time", "Europe/Paris"),
+    ("Russia Time Zone 10", "Asia/Srednekolymsk"),
+    ("Russia Time Zone 11", "Asia/Kamchatka"),
+    ("Russia Time Zone 3", "Europe/Samara"),
+    ("Russian Standard Time", "Europe/Moscow"),
+    ("SA Eastern Standard Time", "America/Cayenne"),
+    ("SA Pacific Standard Time", "America/Bogota"),
+    ("SA Western Standard Time", "America/La_Paz"),
+    ("SE Asia Standard Time", "Asia/Bangkok"),
+    ("Saint Pierre Standard Time", "America/Miquelon"),
+    ("Sakhalin Standard Time", "Asia/Sakhalin"),
+    ("Samoa Standard Time", "Pacific/Apia"),
+    ("Sao Tome Standard Time", "Africa/Sao_Tome"),
+    ("Saratov Standard Time", "Europe/Saratov"),
+    ("Singapore Standard Time", "Asia/Singapore"),
+    ("South Africa Standard Time", "Africa/Johannesburg"),
+    ("South Sudan Standard Time", "Africa/Juba"),
+    ("Sri Lanka Standard Time", "Asia/Colombo"),
+    ("Sudan Standard Time", "Africa/Khartoum"),
+    ("Syria Standard Time", "Asia/Damascus"),
+    ("Taipei Standard Time", "Asia/Taipei"),
+    ("Tasmania Standard Time", "Australia/Hobart"),
+    ("Tocantins Standard Time", "America/Araguaina"),
+    ("Tokyo Standard Time", "Asia/Tokyo"),
+    ("Tomsk Standard Time", "Asia/Tomsk"),
+    ("Tonga Standard Time", "Pacific/Tongatapu"),
+    ("Transbaikal Standard Time", "Asia/Chita"),
+    ("Turkey Standard Time", "Europe/Istanbul"),
+    ("Turks And Caicos Standard Time", "America/Grand_Turk"),
+    ("US Eastern Standard Time", "America/Indiana/Indianapolis"),
+    ("US Mountain Standard Time", "America/Phoenix"),
+    ("UTC", "UTC"),
+    ("UTC+12", "Etc/GMT-12"),
+    ("UTC+13", "Etc/GMT-13"),
+    ("UTC-02", "Etc/GMT+2"),
+    ("UTC-08", "Etc/GMT+8"),
+    ("UTC-09", "Etc/GMT+9"),
+    ("UTC-11", "Etc/GMT+11"),
+    ("Ulaanbaatar Standard Time", "Asia/Ulaanbaatar"),
+    ("Venezuela Standard Time", "America/Caracas"),
+    ("Vladivostok Standard Time", "Asia/Vladivostok"),
+    ("Volgograd Standard Time", "Europe/Volgograd"),
+    ("W. Australia Standard Time", "Australia/Perth"),
+    ("W. Central Africa Standard Time", "Africa/Lagos"),
+    ("W. Europe Standard Time", "Europe/Berlin"),
+    ("W. Mongolia Standard Time", "Asia/Hovd"),
+    ("West Asia Standard Time", "Asia/Tashkent"),
+    ("West Bank Standard Time", "Asia/Hebron"),
+    ("West Pacific Standard Time", "Pacific/Port_Moresby"),
+    ("Yakutsk Standard Time", "Asia/Yakutsk"),
+    ("Yukon Standard Time", "America/Whitehorse"),
+];
+
+/// Map a Windows `TimeZoneKeyName` (e.g. `"Pacific Standard Time"`) to its
+/// canonical CLDR IANA time zone name (e.g. `"America/Los_Angeles"`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn windows_tz_to_iana(win_key: &str) -> Option<&'static str> {
+    let key = win_key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    WINDOWS_ZONES.binary_search_by_key(&key, |&(k, _)| k).ok().map(|i| WINDOWS_ZONES[i].1)
+}
+
+/// Resolve the Windows machine zone from an optional `TZ` environment value,
+/// `DynamicDaylightTimeDisabled`, and the `TimeZoneKeyName` / `StandardName`
+/// returned by `GetDynamicTimeZoneInformation`.
+///
+/// Windows UCRT `localtime_s` does not interpret IANA zone names or Windows
+/// zone keys in `$TZ`, so any non-empty `$TZ` override leaves `tz=` unset and
+/// lets clients fall back to `tz_offset` (matching `localtime_s`). Likewise,
+/// when automatic DST is disabled (`dst_disabled == true`), omitting `tz=`
+/// keeps clients on the fixed standard offset instead of applying DST rules.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_zone_name_from(tz_env: Option<&str>, key: Option<&str>, std_name: Option<&str>, dst_disabled: bool) -> Option<String> {
+    if tz_env.is_some_and(|raw| !raw.trim().is_empty()) || dst_disabled {
+        return None;
+    }
+    key.and_then(windows_tz_to_iana).or_else(|| std_name.and_then(windows_tz_to_iana)).map(str::to_string)
+}
+
+/// This machine's IANA zone name: on Unix, `$TZ` when it names one (a leading
+/// `:` is stripped; a path containing `zoneinfo/` gives the part after it),
+/// else the target of the `/etc/localtime` symlink after `.../zoneinfo/`, else
+/// `/etc/timezone`'s first line (Debian); on Windows, the `TimeZoneKeyName`
+/// from `GetDynamicTimeZoneInformation` mapped via CLDR `windowsZones.xml`
+/// (omitted when `$TZ` is set or automatic DST is disabled so clients use the
+/// exact `tz_offset` reported by UCRT `localtime_s`). None when unknown.
 pub fn machine_zone_name() -> Option<String> {
     #[cfg(windows)]
-    return None;
+    {
+        let tz_env = crate::sys::getenv("TZ");
+        if tz_env.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            return None;
+        }
+        // SAFETY: plain old data; zeroed DYNAMIC_TIME_ZONE_INFORMATION is valid.
+        let mut info: crate::win::ffi::DYNAMIC_TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: valid out-pointer to DYNAMIC_TIME_ZONE_INFORMATION.
+        if unsafe { crate::win::ffi::GetDynamicTimeZoneInformation(&mut info) } == crate::win::ffi::TIME_ZONE_ID_INVALID {
+            return None;
+        }
+        let key = crate::win::from_wide(&info.TimeZoneKeyName);
+        let std_name = crate::win::from_wide(&info.StandardName);
+        windows_zone_name_from(None, Some(&key), Some(&std_name), info.DynamicDaylightTimeDisabled != 0)
+    }
     #[cfg(unix)]
     {
         if let Some(tz) = crate::sys::getenv("TZ") {
@@ -956,5 +1149,39 @@ mod tests {
             assert!(valid_name(&n), "{n}");
         }
         reload_local();
+    }
+
+    #[test]
+    fn windows_tz_table_is_sorted_and_valid() {
+        for w in WINDOWS_ZONES.windows(2) {
+            assert!(w[0].0 < w[1].0, "out of order: {:?} >= {:?}", w[0].0, w[1].0);
+        }
+        for &(win, iana) in WINDOWS_ZONES {
+            assert_eq!(windows_tz_to_iana(win), Some(iana), "{win}");
+            assert!(valid_name(iana), "{win} -> {iana}");
+        }
+        assert_eq!(windows_tz_to_iana("Pacific Standard Time"), Some("America/Los_Angeles"));
+        assert_eq!(windows_tz_to_iana("Eastern Standard Time"), Some("America/New_York"));
+        assert_eq!(windows_tz_to_iana("GMT Standard Time"), Some("Europe/London"));
+        assert_eq!(windows_tz_to_iana("W. Europe Standard Time"), Some("Europe/Berlin"));
+        assert_eq!(windows_tz_to_iana("India Standard Time"), Some("Asia/Kolkata"));
+        assert_eq!(windows_tz_to_iana("Tokyo Standard Time"), Some("Asia/Tokyo"));
+        assert_eq!(windows_tz_to_iana("AUS Eastern Standard Time"), Some("Australia/Sydney"));
+        assert_eq!(windows_tz_to_iana("UTC"), Some("UTC"));
+        assert_eq!(windows_tz_to_iana("Coordinated Universal Time"), Some("UTC"));
+        assert_eq!(windows_tz_to_iana(""), None);
+        assert_eq!(windows_tz_to_iana("Unknown Zone"), None);
+
+        // Any non-empty $TZ override on Windows is omitted so clients stay aligned
+        // with UCRT `localtime_s` (`tz_offset`), and disabled dynamic DST is omitted
+        // so fixed-offset overrides do not gain summer DST transitions.
+        assert_eq!(windows_zone_name_from(Some("America/Chicago"), Some("UTC"), None, false), None);
+        assert_eq!(windows_zone_name_from(Some(":Europe/Paris"), Some("UTC"), None, false), None);
+        assert_eq!(windows_zone_name_from(Some("Pacific Standard Time"), Some("UTC"), None, false), None);
+        assert_eq!(windows_zone_name_from(Some("PST8PDT,M3.2.0,M11.1.0"), Some("Pacific Standard Time"), None, false), None);
+        assert_eq!(windows_zone_name_from(Some("   "), Some("Pacific Standard Time"), None, false).as_deref(), Some("America/Los_Angeles"));
+        assert_eq!(windows_zone_name_from(None, Some("Pacific Standard Time"), None, true), None);
+        assert_eq!(windows_zone_name_from(None, Some(""), Some("GMT Standard Time"), false).as_deref(), Some("Europe/London"));
+        assert_eq!(windows_zone_name_from(None, Some("Unknown"), Some("Unknown"), false), None);
     }
 }

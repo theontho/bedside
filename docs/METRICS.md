@@ -90,12 +90,19 @@ Server 2016 and newer, which is what Rust supports):
 - CPU per logical processor, with the busiest core and the cores at or
   above 80 %, the user/system split and the mean clock.
 - A 1/5/15-minute load average. Windows keeps none, so bedside computes the
-  Unix one: runnable threads counted every 5 s, damped the same way.
+  Unix one: runnable threads counted every 5 s, damped the same way, along
+  with `procs.blk` (threads waiting on paging/memory I/O).
 - Memory: app, kernel (non-paged pool), cache (the standby list and the
   system cache), free and available, as Task Manager counts them; page
-  files as swap.
-- Disk I/O per physical disk (read/write rate, busy %), space per fixed
-  drive, and network rates and totals for Ethernet, Wi-Fi and Tailscale.
+  files as swap, plus `majflt` (hard page faults) and `swap.out` (pagefile
+  writes) from `NtQuerySystemInformation(SystemPerformanceInformation)`.
+- Disk I/O per physical disk (read/write rate, busy %), drive temperatures
+  (`t.diskN` via `IOCTL_STORAGE_QUERY_PROPERTY` `StorageDeviceTemperatureProperty`,
+  every 5 s, when reported by the drive), space per fixed drive, and network
+  rates and totals for Ethernet, Wi-Fi and Tailscale.
+- Wi-Fi signal strength (`wifi.rssi`) and link rate (`wifi.rate`) every 10 s
+  via dynamically loaded `wlanapi.dll` when connected (gracefully skipped on
+  headless servers or when WLAN AutoConfig is stopped).
 - NVIDIA GPUs through `nvml.dll`, loaded dynamically without administrator
   rights: utilization, memory, power, clocks, throttle reasons, fan,
   P-state, NVENC/NVDEC utilization, and GPU temperature, fan and power in
@@ -105,7 +112,14 @@ Server 2016 and newer, which is what Rust supports):
   rights: engine utilization and dedicated or shared VRAM, skipping
   software renderers (Microsoft Basic Render Driver) and deduplicating
   adapters already reported by NVML.
-- Battery and AC state, and process and coding-agent process counts.
+- Battery and AC state (`GetSystemPowerStatus`), plus unprivileged
+  `IOCTL_BATTERY_*` details (`batt.w` power rate, health, design/full Wh,
+  cycles, voltage, current, temperature and time remaining) in the sensors
+  panel; and process and coding-agent process counts.
+- Sensors panel (`sensors=1`) exposing drive temperatures, NVIDIA GPU
+  sensors and battery details whenever any of those sources is present.
+- Canonical IANA timezone name (`tz=`) mapped from
+  `GetDynamicTimeZoneInformation` via CLDR `windowsZones.xml`.
 - No CPU or chassis temperatures, fans or CPU power: Windows exposes them
   only to a kernel driver or to WMI with administrator rights.
 

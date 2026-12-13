@@ -900,8 +900,14 @@ Sources:
   no limit for them (Apple Silicon has no Tjmax key; an Intel Mac's
   Tjmax is in a CPU register that needs root), and macOS manages the
   limits itself (the `thermal` series is its pressure level).
-- **Windows**: NVIDIA GPU temperature, fan and power from NVML when
-  `nvml.dll` is present (`sensors=1` is omitted otherwise).
+- **Windows**: NVMe/storage drive temperatures from
+  `IOCTL_STORAGE_QUERY_PROPERTY` (`StorageDeviceTemperatureProperty`, with
+  critical/over-temperature thresholds when reported), NVIDIA GPU
+  temperature, fan and power from NVML when `nvml.dll` is present, and
+  battery details via unprivileged `IOCTL_BATTERY_QUERY_INFORMATION` /
+  `IOCTL_BATTERY_QUERY_STATUS` (falling back to `GetSystemPowerStatus`).
+  `sensors=1` is advertised whenever at least one of those sources is
+  present and omitted otherwise.
 
 ### Query semantics
 
@@ -1245,7 +1251,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `cpu.nbusy` | | 1 | logical CPUs at or above 80 % busy |
 | `load1`, `load5`, `load15` | | 100 | 1, 5 and 15-minute load averages |
 | `cpu.mhz` | MHz | 1 | mean current frequency over all CPUs (Linux `scaling_cur_freq`, else `/proc/cpuinfo`, every 5 s; Windows `CallNtPowerInformation`, every 5 s; macOS Apple Silicon IOReport DVFS + `pmgr` tables, active-cluster weighted mean every 4 s) |
-| `procs.run`, `procs.blk` | | 1 | runnable / blocked (Linux; `procs.run` on Windows too) |
+| `procs.run`, `procs.blk` | | 1 | runnable / blocked (Linux; Windows: runnable threads and threads waiting on paging/memory I/O) |
 | `forks` | /s | 1 | 2 significant digits |
 | `psi.cpu`, `psi.mem`, `psi.io` (+ `.f` for "full") | % | 1 | share of the interval stalled, from PSI totals |
 | `stall.cpu`, `stall.mem`, `stall.io` (+ `.f`) | ms/s | 1 | the same stall time as milliseconds per second (10× the resolution of `psi.*`; Linux) |
@@ -1257,7 +1263,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `mem.press.pct` | % | 1 | macOS memory-pressure percentage: `100 − kern.memorystatus_level` (0–100, matching Activity Monitor) |
 | `mem.dcmp` | /s | 1 | macOS decompressions per second; 2 significant digits |
 | `swap.total`, `swap.used` | MiB | 1 | |
-| `swap.in`, `swap.out`, `majflt` | pages/s | 1 | 2 significant digits; macOS `majflt` = page-ins |
+| `swap.in`, `swap.out`, `majflt` | pages/s | 1 | 2 significant digits; macOS `majflt` = page-ins; Windows emits `majflt` (`PageReadCount`) and `swap.out` (`DirtyPagesWriteCount`) from `SystemPerformanceInformation` |
 | `zram.orig`, `zram.mem` | MiB | 1 | |
 | `arc.size` | MiB | 1 | ZFS ARC |
 | `arc.hit` | % | 1 | ZFS ARC hit rate |
@@ -1306,11 +1312,11 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `batt` | % | 1 | battery charge (macOS, Linux `power_supply` batteries, Windows) |
 | `ac` | 0/1 | 1 | 1 on external power (where `batt` is) |
 | `batt.min` | min | 1 | battery time left, or time to full while on AC (macOS `AvgTimeToEmpty`/`AvgTimeToFull`, every 10 s; Linux from energy and power; Windows `BatteryLifeTime`, on battery only) |
-| `batt.w` | W | 10 | battery power, + charging / − discharging (macOS Voltage × Amperage, Linux `power_now` or current × voltage; every 10 s on macOS) |
+| `batt.w` | W | 10 | battery power, + charging / − discharging (macOS Voltage × Amperage, Linux `power_now` or current × voltage, Windows `IOCTL_BATTERY_QUERY_STATUS` rate; every 10 s on macOS/Windows) |
 | `fan.N` | rpm | 1 | chassis fans: macOS SMC `F<N>Ac` (every 10 s), Linux hwmon fans of board/EC chips (`fanN_input`, up to 16); labels in info |
 | `t.board` | °C | 1 | hottest motherboard sensor (Super I/O, WMI or EC hwmon chips; Linux) |
-| `wifi.rssi`, `wifi.noise` | dBm | 1 | Wi-Fi signal and noise (macOS: `macos-helper` when active, else unprivileged CoreWLAN fallback, every 10 s; Linux `/proc/net/wireless`, first associated interface) |
-| `wifi.rate` | Mb/s | 10 | Wi-Fi transmit rate (macOS: `macos-helper` when active, else unprivileged CoreWLAN fallback) |
+| `wifi.rssi`, `wifi.noise` | dBm | 1 | Wi-Fi signal and noise (macOS: `macos-helper` when active, else unprivileged CoreWLAN fallback, every 10 s; Linux `/proc/net/wireless`, first associated interface; Windows `wlanapi.dll` `wifi.rssi` every 10 s via `wlan_intf_opcode_rssi` or signal-quality mapping) |
+| `wifi.rate` | Mb/s | 10 | Wi-Fi link rate (macOS: `macos-helper` when active, else unprivileged CoreWLAN fallback; Windows `wlanapi.dll` `ulTxRate`/`ulRxRate`, every 10 s) |
 | `thermal` | | 1 | macOS thermal pressure (0 nominal .. 4) |
 | `procs`, `ag.claude`, `ag.codex`, `ag.node` | | 1 | every 30 s |
 | `tok.<a>.in`, `.out`, `.cache_r`, `.cache_w`, `.reason` | tokens/min | 1 | coding agent `<a>` (`claude`, `codex`, `pi`, `copilot`, `agy`, `opencode`): tokens of requests logged since the last pass (every 5 s; OpenCode: completed messages, read a pass after the database changed), as a rate; `in` excludes cached input |
