@@ -147,6 +147,8 @@ struct Today {
 #[derive(Default)]
 pub struct View {
     pub last_req_ns: u64,
+    /// True when the caller drew the touch dock directly below this view.
+    pub(crate) has_dock: bool,
     rows: Vec<Row>,
     today: Vec<Today>,
     /// totals per period (today, yesterday, 7d, 30d), from daemons that
@@ -755,11 +757,10 @@ impl View {
             };
             s.text(0, foot_y, &foot, Style::DIM, w);
         } else {
-            // Compact phone footer: omit `a back` when the touch dock is right below
-            // (`above_dock` trimmed s.h from >= 16 to >= 13), and drop whole segments.
-            let has_dock = w >= 16 && s.h >= 13;
+            // Compact phone footer: omit `a back` only when the caller actually draws
+            // the touch dock directly below (`sub_dock(s)`), and drop whole segments.
             let sort_s = sf!(24, "sort: {}", self.sort.name());
-            let parts: Vec<&str> = if has_dock {
+            let parts: Vec<&str> = if self.has_dock {
                 if self.fleet {
                     vec!["d period", "i tokens", &sort_s, "↑↓ scroll", "f host"]
                 } else {

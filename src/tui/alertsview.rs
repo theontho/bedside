@@ -203,6 +203,10 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, ser
             let when_w = super::ulen(&when);
             let rule_s = if cx.privacy > 0 { format!("alert {}", i + 1) } else { a.rule.clone() };
             let detail = if cx.privacy > 0 { a.limit.map_or(String::new(), |lim| format!("{} {lim}", a.op)) } else { a.msg.clone() };
+            let need = if detail.is_empty() { 1 } else { 2 };
+            if y + need > h && shown > 0 {
+                break;
+            }
             in_.text(s, 0, y, mk, st);
             if when_w + 3 <= text_w {
                 let rule_room = text_w.saturating_sub(when_w + 1);

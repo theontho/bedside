@@ -225,6 +225,9 @@ impl State<'_> {
             && let Some(f) = self.fleet.as_mut()
         {
             // every host's agents or jobs
+            let dock = sub_dock(s);
+            f.agents.has_dock = dock;
+            f.jobs.has_dock = dock;
             above_dock(s, |s| fleet::draw_sub(f, cx, s));
             subview_back(cx, s, if self.show_agents { b'a' } else { b'j' }, &mut self.hits);
             return true;
@@ -264,6 +267,7 @@ impl State<'_> {
                     offset: self.offset,
                     tracks: if self.zoomed() && self.z.n > 0 { Some((&self.tracks, self.z.n)) } else { None },
                 };
+                self.agents.has_dock = sub_dock(s);
                 let (host, conn) = (self.host_name(), self.conn.is_some());
                 above_dock(s, |s| self.agents.draw(cx, s, &host, conn, supported, &zm));
                 b'a'
@@ -275,6 +279,7 @@ impl State<'_> {
                 let macos = self.info.get("os") == Some("macos");
                 let cur = self.info.get("currency").unwrap_or("$");
                 self.jobs.groups_supported = self.info.get("jobs") == Some("1");
+                self.jobs.has_dock = sub_dock(s);
                 let (host, conn, price) = (self.host_name(), self.conn.is_some(), self.info.num("price_per_kwh"));
                 above_dock(s, |s| self.jobs.draw(cx, s, &host, conn, tracked, price, cur, macos));
                 b'j'

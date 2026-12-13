@@ -1912,8 +1912,15 @@ fn mobile_44x42_procs_detail_and_sensors_audit() {
             s.clipped = 0;
             st.draw(&mut s);
             assert_eq!(s.clipped, 0, "sig menu {w}x{h}");
-            assert!(screen_has(&s, if sys::IS_WINDOWS { "1end" } else { "1term" }), "sig menu visible at {w}x{h}:\n{}", screen_lines(&s).join("\n"));
-            assert!(st.hits.has(Act::Key(b'1')), "tappable sig menu entry at {w}x{h}");
+            assert!(
+                screen_has(&s, if sys::IS_WINDOWS { "1end" } else { "1term" }) || (!sys::IS_WINDOWS && screen_has(&s, "1trm")),
+                "sig menu visible at {w}x{h}:\n{}",
+                screen_lines(&s).join("\n")
+            );
+            assert!(st.hits.has(Act::Key(b'1')) && st.hits.has(Act::Key(b'+')) && st.hits.has(Act::Key(b'-')), "tappable sig menu entries and +/- at {w}x{h}");
+            if !sys::IS_WINDOWS {
+                assert!(st.hits.has(Act::Key(b'6')), "tappable 6cont at {w}x{h}");
+            }
             st.pv.sig_menu = None;
             st.pv.kill_confirm = Some((st.pv.rows[0].pid, crate::procs::PAction::Signal(15, "SIGTERM")));
             s.clear();
@@ -1998,52 +2005,56 @@ fn mobile_44x42_help_and_alerts_audit() {
     assert!(screen_has(&s, "no alert rules on this host") && screen_has(&s, "[alerts.rules] in config.toml"), "{}", screen_lines(&s).join("\n"));
 
     // 3. Alerts modal with many active + cleared long alerts: 2-line wrap, no header collision, scroll tag.
-    st.info.set(saved_info.as_bytes());
-    let mut payload = String::from("t=1797131800\n");
-    for i in 0..16usize {
-        if i < 2 {
-            payload.push_str(&format!(
-                "state=active\trule=high_cpu_core_{i}\tsince={}\tmsg=cpu usage 98.4% > 90.0% on worker-{i}\n",
-                1797131800 - (i as i64 + 1) * 300
-            ));
-        } else {
-            payload.push_str(&format!(
-                "state=cleared\trule=nvme_temp_{i}\tsince={}\tuntil={}\tmsg=nvme0 composite 79°C > 75°C\n",
-                1797131800 - (i as i64 + 2) * 600,
-                1797131800 - (i as i64 + 1) * 600
-            ));
+    // (`alertsview::served()` is always false without the `alerts` feature.)
+    #[cfg(feature = "alerts")]
+    {
+        st.info.set(saved_info.as_bytes());
+        let mut payload = String::from("t=1797131800\n");
+        for i in 0..16usize {
+            if i < 2 {
+                payload.push_str(&format!(
+                    "state=active\trule=high_cpu_core_{i}\tsince={}\tmsg=cpu usage 98.4% > 90.0% on worker-{i}\n",
+                    1797131800 - (i as i64 + 1) * 300
+                ));
+            } else {
+                payload.push_str(&format!(
+                    "state=cleared\trule=nvme_temp_{i}\tsince={}\tuntil={}\tmsg=nvme0 composite 79°C > 75°C\n",
+                    1797131800 - (i as i64 + 2) * 600,
+                    1797131800 - (i as i64 + 1) * 600
+                ));
+            }
         }
-    }
-    st.alerts.on_alerts(payload.as_bytes());
-    for (w, h) in [(44, 42), (40, 36), (50, 30), (28, 12), (120, 30)] {
-        s.resize(w, h);
+        st.alerts.on_alerts(payload.as_bytes());
+        for (w, h) in [(44, 42), (40, 36), (50, 30), (28, 12), (120, 30)] {
+            s.resize(w, h);
+            s.clear();
+            s.clipped = 0;
+            st.draw(&mut s);
+            assert_eq!(s.clipped, 0, "alerts list {w}x{h}");
+            let lines = screen_lines(&s);
+            let top = lines.iter().find(|l| l.contains("! alerts")).unwrap_or_else(|| panic!("no alerts title at {w}x{h}:\n{}", lines.join("\n")));
+            assert!(top.contains('×'), "close tag preserved without overlap at {w}x{h}: {top:?}");
+            if w == 44 && h == 42 {
+                let joined = lines.join("\n");
+                assert!(joined.contains("● high_cpu_core_0") && joined.contains("5m ago"), "2-line alert header:\n{joined}");
+                assert!(joined.contains("cpu usage 98.4% > 90.0%"), "full alert message visible on 2nd line:\n{joined}");
+            }
+            if h == 12 && (w == 40 || w == 28) {
+                assert!(screen_has(&s, "↑↓ 1-"), "scroll indicator on overflow at {w}x{h}:\n{}", lines.join("\n"));
+            }
+        }
+        // Overflow at 44x20 also shows scroll tag and scrolling advances cleanly.
+        s.resize(44, 20);
         s.clear();
         s.clipped = 0;
         st.draw(&mut s);
-        assert_eq!(s.clipped, 0, "alerts list {w}x{h}");
-        let lines = screen_lines(&s);
-        let top = lines.iter().find(|l| l.contains("! alerts")).unwrap_or_else(|| panic!("no alerts title at {w}x{h}:\n{}", lines.join("\n")));
-        assert!(top.contains('×'), "close tag preserved without overlap at {w}x{h}: {top:?}");
-        if w == 44 && h == 42 {
-            let joined = lines.join("\n");
-            assert!(joined.contains("● high_cpu_core_0") && joined.contains("5m ago"), "2-line alert header:\n{joined}");
-            assert!(joined.contains("cpu usage 98.4% > 90.0%"), "full alert message visible on 2nd line:\n{joined}");
-        }
-        if w == 40 && h == 12 || (w == 28 && h == 12) {
-            assert!(screen_has(&s, "↑↓ 1-"), "scroll indicator on overflow at {w}x{h}:\n{}", lines.join("\n"));
-        }
+        assert_eq!(s.clipped, 0);
+        assert!(screen_has(&s, "↑↓ 1-"), "{}", screen_lines(&s).join("\n"));
+        st.alerts.on_key(b'j');
+        s.clear();
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0);
+        assert!(screen_has(&s, "↑↓ 2-"), "{}", screen_lines(&s).join("\n"));
     }
-    // Overflow at 44x20 also shows scroll tag and scrolling advances cleanly.
-    s.resize(44, 20);
-    s.clear();
-    s.clipped = 0;
-    st.draw(&mut s);
-    assert_eq!(s.clipped, 0);
-    assert!(screen_has(&s, "↑↓ 1-"), "{}", screen_lines(&s).join("\n"));
-    st.alerts.on_key(b'j');
-    s.clear();
-    s.clipped = 0;
-    st.draw(&mut s);
-    assert_eq!(s.clipped, 0);
-    assert!(screen_has(&s, "↑↓ 2-"), "{}", screen_lines(&s).join("\n"));
 }

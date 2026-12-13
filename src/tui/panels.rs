@@ -1104,7 +1104,18 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
         let pos = if let Some((kpid, act)) = pv.kill_confirm {
             sf!(64, "{} {kpid}? y/n", act.label())
         } else if let Some(mpid) = pv.sig_menu {
-            sf!(64, "{mpid}: {}", procs::MENU.0)
+            let full = sf!(64, "{mpid}: {}", procs::MENU.0);
+            if ulen(&full) <= prompt_in.r.w {
+                full
+            } else if ulen(procs::MENU.0) <= prompt_in.r.w {
+                sf!(64, "{}", procs::MENU.0)
+            } else {
+                #[cfg(not(windows))]
+                let compact = "1trm 2kil 3hup 4int 5stp 6cnt +/-n";
+                #[cfg(windows)]
+                let compact = "1end 2susp 3res +/-pri";
+                sf!(64, "{compact}")
+            }
         } else {
             super::SBuf::new()
         };
@@ -1123,7 +1134,7 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
             } else if word == "y/n" {
                 st.hits.add(x0 + bx, yb, 1, 1, Act::Key(b'y'));
                 st.hits.add(x0 + bx + 2, yb, 1, 1, Act::Key(b'n'));
-            } else if word == "+/-nice" || word == "+/-priority" {
+            } else if matches!(word, "+/-nice" | "+/-priority" | "+/-pri" | "+/-n") {
                 st.hits.add(x0 + bx, yb, 1, 1, Act::Key(b'+'));
                 st.hits.add(x0 + bx + 2, yb, 1, 1, Act::Key(b'-'));
             }
@@ -1324,13 +1335,13 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail) {
     let name: &str = &shown;
     // Reserve the right-hand prompt / close badge first so line 0 never overlaps it.
     let (right_txt, right_sty) = if let Some((kpid, act)) = d.confirm {
-        let kp = sf!(40, " {} {kpid}? y/n ", act.label());
+        let kp = sf!(64, " {} {kpid}? y/n ", act.label());
         if ulen(&kp) + 4 <= w { (Some(kp), cx.warn_st()) } else { (None, PLAIN) }
     } else if d.menu.is_some() {
         let kp = procs::MENU.1;
-        if ulen(kp) + 8 <= w { (Some(sf!(40, "{kp}")), cx.warn_st()) } else { (None, PLAIN) }
+        if ulen(kp) + 8 <= w { (Some(sf!(64, "{kp}")), cx.warn_st()) } else { (None, PLAIN) }
     } else if w >= 16 {
-        (Some(sf!(40, " ×")), cx.hi_st())
+        (Some(sf!(64, " ×")), cx.hi_st())
     } else {
         (None, PLAIN)
     };

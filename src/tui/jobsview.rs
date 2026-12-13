@@ -372,6 +372,8 @@ impl Feed {
 #[derive(Default)]
 pub struct View {
     pub last_req_ns: u64,
+    /// True when the caller drew the touch dock directly below this view.
+    pub(crate) has_dock: bool,
     /// The jobs shown: the host's merged answers (the per-host cache keeps
     /// them), or the fleet's hosts together.
     pub feed: Feed,
@@ -1070,8 +1072,7 @@ impl View {
             };
             s.text(0, s.h - 1, foot, Style::DIM, w);
         } else {
-            let has_dock = w >= 16 && s.h >= 13;
-            let parts: &[&str] = if has_dock {
+            let parts: &[&str] = if self.has_dock {
                 if self.fleet { &["Enter detail", "d period", "D days", "f host"] } else { &["Enter detail", "d period", "D days", "↑↓ scroll"] }
             } else {
                 &["j back", "Enter detail", "d period", "D days"]
