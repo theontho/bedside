@@ -82,7 +82,7 @@ pub fn poll(fds: &mut [PollFd], timeout: Option<Duration>) -> i32 {
 /// Wait until `fd` is readable or `timeout` passes (None: no limit).
 /// Returns Ok(false) on timeout.
 pub fn wait_readable(fd: RawFd, timeout: Option<Duration>) -> io::Result<bool> {
-    let deadline = timeout.map(|t| std::time::Instant::now() + t);
+    let deadline = timeout.and_then(|t| std::time::Instant::now().checked_add(t));
     loop {
         let left = deadline.map(|d| d.saturating_duration_since(std::time::Instant::now()));
         let mut pfd = [pollfd(fd, POLLIN)];
@@ -386,6 +386,14 @@ mod tests {
         assert_eq!(poll_ms(Some(Duration::from_millis(200))), 200);
         assert_eq!(poll_ms(Some(Duration::from_micros(200_500))), 201);
         assert_eq!(poll_ms(Some(Duration::from_secs(u64::MAX))), i32::MAX);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_readable_does_not_panic_on_max_duration() {
+        let (a, mut b) = LocalStream::pair().unwrap();
+        b.write_all(b"x").unwrap();
+        assert!(wait_readable(a.as_raw_fd(), Some(Duration::MAX)).unwrap());
     }
 
     #[cfg(unix)]
