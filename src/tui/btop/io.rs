@@ -220,8 +220,9 @@ fn disk_entry(s: &mut Screen, g: Reg, e: &DiskEnt, mode: usize) {
     // header: "name ───── ▼1.2M ▲300K ── 1.81T"
     g.text(s, 0, 0, label, cx.title_st());
     let size_s = if e.kind == DiskKind::Bare { sf!(24, "") } else { cx.mib(e.size) };
-    let mut x = e.label.len().min(lw);
-    let end = w.saturating_sub(ulen(&size_s) + 1);
+    let mut x = ulen(label) + 1;
+    let dash_end = if size_s.is_empty() { w } else { w.saturating_sub(ulen(&size_s) + 1) };
+    let end = dash_end;
     let rates = if let Some((pi, po)) = e.paging {
         sf!(48, " in {}/s out {}/s ", rate_n(pi), rate_n(po))
     } else if e.has_io && cx.o.io_stat {
@@ -230,7 +231,7 @@ fn disk_entry(s: &mut Screen, g: Reg, e: &DiskEnt, mode: usize) {
         sf!(48, "")
     };
     let rx = end.saturating_sub(ulen(&rates));
-    while x < w.saturating_sub(ulen(&size_s)) {
+    while x < dash_end {
         g.put(s, x, 0, '─', cx.div_st());
         x += 1;
     }
@@ -445,8 +446,9 @@ pub(super) fn net_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut 
         None => &tx_all,
     };
     // rates box on the right when there is room, else two lines below
+    // (skipped in bare mobile mode where inner frames lack side borders)
     let ib_w = 27;
-    let side = in_.r.w >= ib_w + 20 && in_.r.h >= 6;
+    let side = !cx.bare && in_.r.w >= ib_w + 20 && in_.r.h >= 6;
     let info_rows = if side { 0 } else { in_.r.h.saturating_sub(2).min(2) };
     let gw = if side { in_.r.w - ib_w } else { in_.r.w };
     let gh_total = in_.r.h - info_rows;
