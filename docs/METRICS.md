@@ -93,9 +93,18 @@ Server 2016 and newer, which is what Rust supports):
   files as swap.
 - Disk I/O per physical disk (read/write rate, busy %), space per fixed
   drive, and network rates and totals for Ethernet, Wi-Fi and Tailscale.
+- NVIDIA GPUs through `nvml.dll`, loaded dynamically without administrator
+  rights: utilization, memory, power, clocks, throttle reasons, fan,
+  P-state, NVENC/NVDEC utilization, and GPU temperature, fan and power in
+  the sensors panel.
+- AMD, Intel and virtual GPUs (and NVIDIA when `nvml.dll` is absent)
+  through DXGI (`dxgi.dll`) and D3DKMT (`gdi32.dll`), without administrator
+  rights: engine utilization and dedicated or shared VRAM, skipping
+  software renderers (Microsoft Basic Render Driver) and deduplicating
+  adapters already reported by NVML.
 - Battery and AC state, and process and coding-agent process counts.
-- No temperatures, fans or power: Windows exposes them only to a kernel
-  driver or to WMI with administrator rights.
+- No CPU or chassis temperatures, fans or CPU power: Windows exposes them
+  only to a kernel driver or to WMI with administrator rights.
 
 **Processes** (all three, on request only): the process box asks the daemon for
 the top processes by CPU, memory, disk I/O, network (macOS) or energy; the

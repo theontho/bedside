@@ -19,10 +19,17 @@
 //! - Network: GetIfTable2 (physical adapters and Tailscale).
 //! - Filesystems: fixed drives (collect::fs). Battery: GetSystemPowerStatus.
 //!   CPU clock: CallNtPowerInformation.
+//! - GPUs: NVIDIA GPUs via dynamically loaded `nvml.dll` (utilization, VRAM,
+//!   power, clocks, throttle reasons, fan, P-state, NVENC/NVDEC, and GPU
+//!   sensors); AMD, Intel and virtual GPUs (or NVIDIA when `nvml.dll` is
+//!   absent) via dynamically loaded `dxgi.dll` and `gdi32.dll` D3DKMT
+//!   (utilization and dedicated/shared VRAM, skipping software renderers).
 //!
-//! Temperatures and fans need a kernel driver or WMI with administrator
-//! rights on Windows; they are not read.
+//! CPU/chassis temperatures, fans and CPU power need a kernel driver or WMI
+//! with administrator rights on Windows; they are not read.
+use super::nvml::{self, Nvml};
 use super::parse::core_summary;
+use super::wingpu::{self, WinGpu};
 use super::{Prof, Shared, agent_kind_utf16, clean_cpu_name, kib_per_s};
 use crate::collect::fs::Fs;
 use crate::series::{Registry, Sample};
@@ -36,10 +43,11 @@ const MAX_DISKS: usize = 16;
 const MAX_NETS: usize = 16;
 const RESCAN_NS: u64 = 60_000_000_000;
 const MEDIUM_NS: u64 = 5_000_000_000;
+const SLOW_DEV_NS: u64 = 10_000_000_000;
 /// The system process list (processes, threads, agents, load) is read this
 /// often: it is the costliest call here, a few ms with ~1000 threads.
 const LOAD_NS: u64 = 5_000_000_000;
-const PHASES: [&str; 5] = ["cpu", "procs", "mem", "disk+net", "other"];
+const PHASES: [&str; 6] = ["cpu", "procs", "mem", "disk+net", "gpu", "other"];
 /// SystemPageFileInformation
 const PAGE_FILE_INFORMATION: u32 = 18;
 
@@ -94,6 +102,16 @@ pub struct Win {
     /// count agent processes (`ag.*`): off with agent tracking off, so
     /// no process name is read for them (`set_count_agents`)
     count_agents: bool,
+    pub nv: Option<Nvml>,
+    nv_ids: Vec<[u32; 14]>,
+    /// held between slow ticks: limit, fan, pstate, enc, dec
+    nv_slow: Vec<[Option<f64>; 5]>,
+    /// held between medium ticks: memory used, total (bytes)
+    nv_mem: Vec<(Option<u64>, Option<u64>)>,
+    last_slow_dev: Option<u64>,
+    generic_gpu: Option<WinGpu>,
+    /// (gN index, [u, mem, memt] series ids)
+    generic_gpu_ids: Vec<(usize, [u32; 3])>,
     id: Ids,
     core_ids: Vec<u32>,
     prev: Vec<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION>,
@@ -115,7 +133,7 @@ pub struct Win {
     batt_ids: Option<[u32; 3]>,
     /// per-core busy %, kept between samples for its allocation
     busy: Vec<f64>,
-    prof: Prof<5>,
+    prof: Prof<6>,
 }
 
 /// "Ethernet 2" -> "ethernet-2": series names keep [a-z0-9_.-].
@@ -152,6 +170,13 @@ impl Win {
         let mut w = Win {
             count_agents: true,
             shared: Shared::default(),
+            nv: None,
+            nv_ids: Vec::new(),
+            nv_slow: Vec::new(),
+            nv_mem: Vec::new(),
+            last_slow_dev: None,
+            generic_gpu: None,
+            generic_gpu_ids: Vec::new(),
             id: Ids::default(),
             core_ids: Vec::new(),
             prev: Vec::new(),
@@ -204,6 +229,23 @@ impl Win {
         // SAFETY: valid out-pointer.
         if unsafe { GetSystemPowerStatus(&mut ps) } != 0 && ps.BatteryFlag != 128 && ps.BatteryFlag != 255 {
             w.batt_ids = Some([r.add("batt", 1), r.add("ac", 1), r.add("batt.min", 1)]);
+        }
+        w.nv = Nvml::load();
+        if let Some(nv) = &w.nv {
+            for i in 0..nv.n() {
+                w.nv_ids.push(wingpu::register_nvml_series(r, i));
+                w.nv_slow.push([None; 5]);
+                w.nv_mem.push((None, None));
+            }
+        }
+        let nv_count = w.nv.as_ref().map_or(0, Nvml::n);
+        let nv_pci = w.nv.as_ref().map_or_else(Vec::new, Nvml::pci_addrs);
+        w.generic_gpu = WinGpu::load(nv_count > 0, &nv_pci, super::MAX_GPUS.saturating_sub(nv_count));
+        if let Some(gg) = &w.generic_gpu {
+            for k in 0..gg.n() {
+                let gi = nv_count + k;
+                w.generic_gpu_ids.push((gi, wingpu::register_generic_series(r, gi)));
+            }
         }
         w.rescan(r);
         w.last_scan = sys::mono_ns();
@@ -265,7 +307,14 @@ impl Win {
         self.sample_disks(s, dt);
         self.sample_nets(reg, s, dt, rescan || self.prev_ns == 0);
         self.prof.mark(3, &mut pt);
-        if self.last_medium.is_none_or(|t| now_ns - t >= MEDIUM_NS) {
+        let medium_tick = self.last_medium.is_none_or(|t| now_ns - t >= MEDIUM_NS);
+        let slow_tick = self.last_slow_dev.is_none_or(|t| now_ns - t >= SLOW_DEV_NS);
+        self.sample_gpus(s, dt, slow_tick, medium_tick);
+        if slow_tick {
+            self.last_slow_dev = Some(now_ns);
+        }
+        self.prof.mark(4, &mut pt);
+        if medium_tick {
             self.last_medium = Some(now_ns);
             self.mhz_last = cpu_mhz(self.ncores.max(1));
         }
@@ -274,7 +323,7 @@ impl Win {
         }
         self.sample_battery(s);
         self.fs.sample(reg, s, now_ns);
-        self.prof.mark(4, &mut pt);
+        self.prof.mark(5, &mut pt);
         self.prev_ns = now_ns;
     }
 
@@ -528,6 +577,62 @@ impl Win {
         unsafe { FreeMibTable(t.cast()) };
     }
 
+    fn sample_gpus(&mut self, s: &mut Sample, dt: f64, slow_tick: bool, medium_tick: bool) {
+        if let Some(nv) = &self.nv {
+            for i in 0..nv.n() {
+                let mut g = nv.read(i, slow_tick, medium_tick || slow_tick);
+                if medium_tick || slow_tick {
+                    self.nv_mem[i] = (g.mem_used, g.mem_total);
+                } else {
+                    (g.mem_used, g.mem_total) = self.nv_mem[i];
+                }
+                if slow_tick {
+                    self.nv_slow[i] = [g.limit_w, g.fan.map(f64::from), g.pstate.map(f64::from), g.enc.map(f64::from), g.dec.map(f64::from)];
+                } else {
+                    let held = self.nv_slow[i];
+                    g.limit_w = held[0];
+                    g.fan = held[1].map(|f| f as u32);
+                    g.pstate = held[2].map(|p| p as i32);
+                    g.enc = held[3].map(|v| v as u32);
+                    g.dec = held[4].map(|v| v as u32);
+                }
+                let ids = self.nv_ids[i];
+                let set = |s: &mut Sample, k: usize, v: Option<i64>| {
+                    if let Some(v) = v {
+                        s.set(ids[k], v);
+                    }
+                };
+                set(s, 0, g.util.filter(|&v| v <= 100).map(i64::from));
+                set(s, 1, g.mem_util.map(i64::from));
+                set(s, 2, g.mem_used.map(|v| (v >> 20) as i64));
+                set(s, 3, g.mem_total.map(|v| (v >> 20) as i64));
+                if let Some(v) = g.power_w {
+                    s.set_f(ids[4], 10, v);
+                }
+                if i < self.shared.gpu_w.len() {
+                    self.shared.gpu_w[i] = g.power_w;
+                }
+                if let Some(v) = g.limit_w {
+                    s.set_f(ids[5], 1, v);
+                }
+                set(s, 6, g.temp.map(i64::from));
+                set(s, 7, g.sm_mhz.map(i64::from));
+                set(s, 8, g.mem_mhz.map(i64::from));
+                set(s, 9, g.reasons.map(|v| (v & 0x7fff_ffff) as i64));
+                set(s, 10, g.fan.map(i64::from));
+                set(s, 11, g.pstate.map(i64::from));
+                set(s, 12, g.enc.map(i64::from));
+                set(s, 13, g.dec.map(i64::from));
+            }
+        }
+        if let Some(gg) = &mut self.generic_gpu {
+            for (k, &(_, ids)) in self.generic_gpu_ids.iter().enumerate() {
+                let st = gg.sample(k, dt);
+                wingpu::apply_generic_sample(s, ids, st);
+            }
+        }
+    }
+
     fn sample_battery(&mut self, s: &mut Sample) {
         let Some(ids) = self.batt_ids else { return };
         let mut ps = SYSTEM_POWER_STATUS::default();
@@ -546,14 +651,34 @@ impl Win {
         }
     }
 
-    /// Nothing for the sensors panel (no `sensors=1` in the host info).
-    pub fn sensor_list(&mut self, _reg: &Registry, _s: &Sample, _out: &mut String) {}
+    /// NVIDIA GPU sensors (temperature, fan, power) when NVML is active.
+    pub fn sensor_list(&mut self, reg: &Registry, s: &Sample, out: &mut String) {
+        let Some(nv) = &self.nv else { return };
+        let sval = |id: u32| super::sval(reg, s, id);
+        for i in 0..nv.n() {
+            let ids = self.nv_ids[i];
+            let name = nv.dev_name(i);
+            crate::sensors::write_row(out, "gpu", &format!("{name} temperature"), "C", sval(ids[6]), None);
+            crate::sensors::write_row(out, "gpu", &format!("{name} fan"), "%", sval(ids[10]), Some(100.0));
+            crate::sensors::write_row(out, "gpu", &format!("{name} power"), "W", sval(ids[4]), sval(ids[5]));
+        }
+    }
 
     pub fn info(&self, out: &mut String) {
         use std::fmt::Write as _;
         out.push_str("os=windows\n");
         self.fs.info(out);
         let _ = write!(out, "cpu={}\ncores={}\nboot={}\n", self.cpu_name, self.ncores, self.boot);
+        if let Some(nv) = &self.nv {
+            for i in 0..nv.n() {
+                wingpu::write_nvml_info(out, i, nv.dev_name(i));
+            }
+        }
+        if let Some(gg) = &self.generic_gpu {
+            for (k, &(gi, _)) in self.generic_gpu_ids.iter().enumerate() {
+                wingpu::write_generic_info(out, gi, gg.dev_name(k), gg.dev_vendor(k));
+            }
+        }
         let addrs = sys::ipv4_addrs();
         for n in self.nets.iter().filter(|n| n.seen) {
             let _ = writeln!(out, "if.{}={}", n.name, n.kind);
@@ -561,6 +686,9 @@ impl Win {
             if let Some(a) = sys::ipv4_in(&addrs, &n.index.to_string()) {
                 let _ = writeln!(out, "addr.{}={a}", n.name);
             }
+        }
+        if self.nv.is_some() {
+            out.push_str("sensors=1\n");
         }
     }
 
@@ -573,6 +701,8 @@ impl Win {
         self.prof.list()
     }
 }
+
+const _: () = assert!(nvml::MAX_DEVS == super::MAX_GPUS);
 
 fn disk_perf(h: HANDLE) -> Option<DISK_PERFORMANCE> {
     let mut p = DISK_PERFORMANCE::default();
@@ -743,5 +873,15 @@ mod tests {
         w.info(&mut info);
         eprintln!("{info}");
         assert!(info.contains("os=windows\n"));
+        let parsed = crate::proto::info::Info::parse(info.as_bytes());
+        let gpus = parsed.gpus();
+        for (i, g) in gpus.iter().enumerate() {
+            assert_eq!(g.prefix, format!("g{i}"));
+            assert!(!g.name.is_empty());
+            assert!(!g.name.to_ascii_lowercase().starts_with("microsoft basic render driver"), "{g:?}");
+        }
+        let mut sensors_out = String::new();
+        w.sensor_list(&reg, &s, &mut sensors_out);
+        assert_eq!(parsed.serves_sensors(), w.nv.is_some());
     }
 }

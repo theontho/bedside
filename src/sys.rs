@@ -737,6 +737,20 @@ pub unsafe fn dlsym<F: Copy>(lib: *mut libc::c_void, name: &std::ffi::CStr) -> O
     (!p.is_null()).then(|| unsafe { std::mem::transmute_copy::<*mut libc::c_void, F>(&p) })
 }
 
+/// Resolve `name` in the loaded DLL `lib` as a function pointer of type `F`.
+///
+/// # Safety
+/// `lib` is a live module handle from `LoadLibrary*` and `F` is the function
+/// pointer type matching the exported symbol's ABI and signature.
+#[cfg(windows)]
+pub unsafe fn dlsym<F: Copy>(lib: *mut std::ffi::c_void, name: &std::ffi::CStr) -> Option<F> {
+    assert_eq!(std::mem::size_of::<F>(), std::mem::size_of::<*mut std::ffi::c_void>());
+    // SAFETY: lib is a live HMODULE and name is NUL-terminated.
+    let p = unsafe { crate::win::ffi::GetProcAddress(lib, name.as_ptr()) };
+    // SAFETY: the caller guarantees F is the symbol's fn pointer type; sizes match.
+    (!p.is_null()).then(|| unsafe { std::mem::transmute_copy::<*mut std::ffi::c_void, F>(&p) })
+}
+
 /// True when `addr` ("host:port" or "host") names this machine: localhost,
 /// 127.x, or an IPv4 address of one of its interfaces (e.g. its tailnet IP).
 pub fn is_local_addr(addr: &str) -> bool {

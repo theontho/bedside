@@ -18,7 +18,7 @@ pub mod parse;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, test))]
 pub mod nvml;
 #[cfg(target_os = "linux")]
 pub mod rapl;
@@ -34,6 +34,8 @@ pub use macos::Mac as Collector;
 
 #[cfg(windows)]
 pub mod windows;
+#[cfg(any(windows, test))]
+pub mod wingpu;
 #[cfg(windows)]
 pub use windows::Win as Collector;
 
