@@ -241,11 +241,19 @@ pub fn proc_name(pid: i32) -> String {
     String::from_utf8_lossy(sys::utf8_prefix(crate::collect::darwin::name_of(pid, &mut nb), 32)).into_owned()
 }
 
-/// Sum of `accumulatedGPUTime` over an `AppUsage` array.
+/// Sum of `accumulatedGPUTime` over an `AppUsage` array without allocating.
 #[cfg(target_os = "macos")]
 pub fn app_usage_ns(arr: crate::collect::darwin::CFTypeRef, k_time: &crate::collect::darwin::Cf) -> u64 {
     use crate::collect::darwin as d;
-    d::array_items(arr).into_iter().filter_map(|e| d::dict_i64(e, k_time)).filter(|&v| v > 0).fold(0u64, |a, v| a.saturating_add(v as u64))
+    let mut sum = 0u64;
+    d::for_each_array_item(arr, |e| {
+        if let Some(v) = d::dict_i64(e, k_time)
+            && v > 0
+        {
+            sum = sum.saturating_add(v as u64);
+        }
+    });
+    sum
 }
 
 /// Iterate the `IOService` children (user clients) of an `IOAccelerator`
@@ -273,6 +281,16 @@ pub fn walk_accelerator_clients(acc: crate::collect::darwin::io_object_t, mut on
     count
 }
 
+/// Pre-interned CFString keys for `gpu_times` and `assertions`.
+#[cfg(target_os = "macos")]
+fn cf_keys() -> &'static [crate::collect::darwin::StaticCf; 4] {
+    use crate::collect::darwin::StaticCf;
+    static KEYS: std::sync::OnceLock<[StaticCf; 4]> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| {
+        [StaticCf::cfstr("IOUserClientCreator"), StaticCf::cfstr("AppUsage"), StaticCf::cfstr("accumulatedGPUTime"), StaticCf::cfstr("AssertType")]
+    })
+}
+
 /// Cumulative GPU nanoseconds per pid, summed over every `IOAccelerator`
 /// user client's `AppUsage` (`accumulatedGPUTime`). Returns `false` when no
 /// `IOAccelerator` exists (e.g. a VM). Note: `AGXDeviceUserClient` exposes
@@ -288,8 +306,10 @@ pub fn gpu_times(out: &mut HashMap<i32, u64, sys::FastBuildHasher>) -> bool {
     if unsafe { d::IOServiceGetMatchingServices(0, d::IOServiceMatching(c"IOAccelerator".as_ptr()), &mut iter) } != 0 {
         return false;
     }
-    let (k_creator, k_usage, k_time) = (d::cfstr("IOUserClientCreator"), d::cfstr("AppUsage"), d::cfstr("accumulatedGPUTime"));
+    let keys = cf_keys();
+    let (k_creator, k_usage, k_time) = (keys[0].as_cf(), keys[1].as_cf(), keys[2].as_cf());
     let mut any = false;
+    let mut buf = [0u8; 256];
     loop {
         let acc = d::IOIteratorNext(iter);
         if acc == 0 {
@@ -303,11 +323,11 @@ pub fn gpu_times(out: &mut HashMap<i32, u64, sys::FastBuildHasher>) -> bool {
             // SAFETY: ch is a live registry entry; props is a valid out-pointer (+1 on success).
             if unsafe { d::IORegistryEntryCreateCFProperties(ch, &mut props, std::ptr::null(), 0) } == 0
                 && let Some(props) = d::Cf::new(props)
-                && let Some(pid) = parse_creator(d::to_str(d::dict_get(props.ptr(), &k_creator), &mut [0; 256]))
+                && let Some(pid) = parse_creator(d::to_str(d::dict_get(props.ptr(), k_creator), &mut buf))
             {
-                let usage = d::dict_get(props.ptr(), &k_usage);
+                let usage = d::dict_get(props.ptr(), k_usage);
                 if !usage.is_null() {
-                    let ns = app_usage_ns(usage, &k_time);
+                    let ns = app_usage_ns(usage, k_time);
                     let slot = out.entry(pid).or_insert(0);
                     *slot = slot.saturating_add(ns);
                 }
@@ -338,17 +358,20 @@ pub fn assertions(out: &mut HashMap<i32, String, sys::FastBuildHasher>) {
     let n = unsafe { d::CFDictionaryGetCount(dict.ptr()) }.max(0) as usize;
     let mut keys = vec![std::ptr::null(); n];
     let mut vals = vec![std::ptr::null(); n];
-    // SAFETY: both buffers hold the dictionary's count.
-    unsafe { d::CFDictionaryGetKeysAndValues(dict.ptr(), keys.as_mut_ptr(), vals.as_mut_ptr()) };
-    let k_type = d::cfstr("AssertType");
+    if n > 0 {
+        // SAFETY: both buffers hold the dictionary's count.
+        unsafe { d::CFDictionaryGetKeysAndValues(dict.ptr(), keys.as_mut_ptr(), vals.as_mut_ptr()) };
+    }
+    let k_type = cf_keys()[3].as_cf();
+    let mut buf = [0u8; 256];
     for (k, v) in keys.into_iter().zip(vals) {
         let Some(pid) = d::to_i64(k) else { continue };
         let mut set = String::new();
-        for a in d::array_items(v) {
-            if let Some(code) = assertion_code(d::to_str(d::dict_get(a, &k_type), &mut [0; 256])) {
+        d::for_each_array_item(v, |a| {
+            if let Some(code) = assertion_code(d::to_str(d::dict_get(a, k_type), &mut buf)) {
                 add_code(&mut set, code);
             }
-        }
+        });
         if !set.is_empty() {
             out.insert(pid as i32, set);
         }

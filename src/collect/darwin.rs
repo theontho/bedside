@@ -143,7 +143,10 @@ unsafe extern "C" {
     pub fn mach_timebase_info(info: *mut TimebaseInfo) -> kern_return_t;
     pub fn mach_port_deallocate(task: mach_port_t, name: mach_port_t) -> kern_return_t;
     pub fn notify_register_check(name: *const c_char, token: *mut c_int) -> u32;
+    pub fn notify_check(token: c_int, check: *mut c_int) -> u32;
     pub fn notify_get_state(token: c_int, state: *mut u64) -> u32;
+    pub fn notify_cancel(token: c_int) -> u32;
+    pub fn sysctlnametomib(name: *const c_char, mibp: *mut c_int, sizep: *mut usize) -> c_int;
 }
 
 /// A process's name (empty when it is gone); `proc_name` works for every
@@ -412,6 +415,24 @@ pub fn cfstr(s: &str) -> Cf {
     Cf::new(unsafe { CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), UTF8) }).expect("CFString")
 }
 
+/// An immutable `CFString` safe to cache in a `OnceLock` across threads.
+pub struct StaticCf(Cf);
+
+// SAFETY: only constructed from immutable CFStrings; CF reference counting is atomic.
+unsafe impl Send for StaticCf {}
+// SAFETY: immutable CFString reads are thread-safe in CoreFoundation.
+unsafe impl Sync for StaticCf {}
+
+impl StaticCf {
+    pub fn cfstr(s: &str) -> Self {
+        Self(cfstr(s))
+    }
+
+    pub fn as_cf(&self) -> &Cf {
+        &self.0
+    }
+}
+
 pub fn type_of(p: CFTypeRef) -> usize {
     if p.is_null() {
         return 0;
@@ -446,17 +467,35 @@ pub fn to_i64(p: CFTypeRef) -> Option<i64> {
     if t == 0 {
         return None;
     }
+    if t == CFNumberGetTypeID() {
+        let mut out = 0i64;
+        // SAFETY: p is a CFNumber; out is a valid i64 out-pointer.
+        let ok = unsafe { CFNumberGetValue(p, kCFNumberSInt64Type, &mut out as *mut i64 as *mut c_void) };
+        return (ok != 0).then_some(out);
+    }
     if t == CFBooleanGetTypeID() {
         // SAFETY: p is a CFBoolean.
         return Some(unsafe { CFBooleanGetValue(p) } as i64);
     }
-    if t != CFNumberGetTypeID() {
-        return None;
-    }
-    let mut out = 0i64;
-    // SAFETY: p is a CFNumber; out is a valid i64 out-pointer.
-    let ok = unsafe { CFNumberGetValue(p, kCFNumberSInt64Type, &mut out as *mut i64 as *mut c_void) };
-    (ok != 0).then_some(out)
+    None
+}
+
+/// Borrowed value for `key` in a `CFDictionary` already verified by the caller.
+///
+/// # Safety
+/// `d` must be a non-null `CFDictionary`.
+pub unsafe fn dict_get_raw(d: CFTypeRef, key: &Cf) -> CFTypeRef {
+    // SAFETY: caller guarantees `d` is a CFDictionary and `key` is a CFString.
+    unsafe { CFDictionaryGetValue(d, key.ptr()) }
+}
+
+/// Integer/boolean value for `key` in a `CFDictionary` already verified by the caller.
+///
+/// # Safety
+/// `d` must be a non-null `CFDictionary`.
+pub unsafe fn dict_i64_raw(d: CFTypeRef, key: &Cf) -> Option<i64> {
+    // SAFETY: forwarded to `dict_get_raw`.
+    to_i64(unsafe { dict_get_raw(d, key) })
 }
 
 /// Borrowed value for `key` in a CFDictionary (NULL if absent or `d` is not a dictionary).
@@ -472,16 +511,49 @@ pub fn dict_i64(d: CFTypeRef, key: &Cf) -> Option<i64> {
     to_i64(dict_get(d, key))
 }
 
-/// Borrowed items of a CFArray.
-pub fn array_items(a: CFTypeRef) -> Vec<CFTypeRef> {
+/// Visit each non-null item of a `CFArray` without allocating.
+pub fn for_each_array_item(a: CFTypeRef, mut f: impl FnMut(CFTypeRef)) {
     if a.is_null() {
-        return Vec::new();
+        return;
     }
     // SAFETY: a is a CFArray; indices are within its count.
     unsafe {
         let n = CFArrayGetCount(a);
-        (0..n).map(|i| CFArrayGetValueAtIndex(a, i)).filter(|p| !p.is_null()).collect()
+        for i in 0..n {
+            let p = CFArrayGetValueAtIndex(a, i);
+            if !p.is_null() {
+                f(p);
+            }
+        }
     }
+}
+
+/// Populate `out` with the non-null borrowed items of a `CFArray`, reusing its
+/// allocation across calls.
+pub fn array_items_into(a: CFTypeRef, out: &mut Vec<CFTypeRef>) {
+    out.clear();
+    if a.is_null() {
+        return;
+    }
+    // SAFETY: a is a CFArray; indices are within its count.
+    unsafe {
+        let n = CFArrayGetCount(a).max(0) as usize;
+        out.reserve(n);
+        for i in 0..n as CFIndex {
+            let p = CFArrayGetValueAtIndex(a, i);
+            if !p.is_null() {
+                out.push(p);
+            }
+        }
+    }
+}
+
+/// Borrowed items of a CFArray.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn array_items(a: CFTypeRef) -> Vec<CFTypeRef> {
+    let mut out = Vec::new();
+    array_items_into(a, &mut out);
+    out
 }
 
 /// Owned bytes copied from a CFData (None if NULL or not a CFData).
@@ -507,6 +579,126 @@ pub fn data_bytes(p: CFTypeRef) -> Option<Vec<u8>> {
 pub fn io_property(obj: io_object_t, key: &Cf) -> Option<Cf> {
     // SAFETY: key is a CFString; the result follows the Create rule.
     Cf::new(unsafe { IORegistryEntryCreateCFProperty(obj, key.ptr(), std::ptr::null(), 0) })
+}
+
+/// Pre-resolved sysctl numeric OID (`sysctlnametomib` once at startup, then
+/// direct `sysctl` per sample without the extra name-lookup syscall).
+#[derive(Clone, Copy, Debug)]
+pub struct SysctlOid {
+    mib: [c_int; 8],
+    len: c_uint,
+}
+
+impl SysctlOid {
+    pub fn resolve(name: &CStr) -> Option<Self> {
+        let mut mib = [0 as c_int; 8];
+        let mut len = mib.len();
+        // SAFETY: name is NUL-terminated; mib holds len ints.
+        let r = unsafe { sysctlnametomib(name.as_ptr(), mib.as_mut_ptr(), &mut len) };
+        (r == 0 && len > 0 && len <= mib.len()).then_some(Self { mib, len: len as c_uint })
+    }
+
+    pub fn read<T: Copy + Default>(&self) -> Option<T> {
+        let mut v = T::default();
+        let mut sz = std::mem::size_of::<T>();
+        // SAFETY: mib holds self.len valid OID elements; v is writable for sz bytes.
+        let r = unsafe { libc::sysctl(self.mib.as_ptr() as *mut c_int, self.len, &mut v as *mut T as *mut c_void, &mut sz, std::ptr::null_mut(), 0) };
+        (r == 0).then_some(v)
+    }
+}
+
+/// `net.link.generic` `struct ifmibdata` layout (identical on arm64 and x86_64
+/// macOS, packed to 4 bytes under `#pragma pack(4)` in `<net/if_var.h>`).
+pub const IFMIB_SIZE: usize = 180;
+const PF_LINK: c_int = 18;
+const NETLINK_GENERIC: c_int = 0;
+const IFMIB_IFDATA: c_int = 2;
+const IFMIB_IFALLDATA: c_int = 3;
+const IFDATA_GENERAL: c_int = 1;
+const IFMD_NAME_LEN: usize = 16;
+const IFMD_FLAGS_OFF: usize = 20;
+const IFMD_IBYTES_OFF: usize = 116;
+const IFMD_OBYTES_OFF: usize = 124;
+
+/// Parsed fields of a macOS `struct ifmibdata` (`IFDATA_GENERAL`), carrying
+/// true 64-bit `ifi_ibytes`/`ifi_obytes` counters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IfMibEntry<'a> {
+    pub name: &'a [u8],
+    pub flags: u32,
+    pub ibytes: u64,
+    pub obytes: u64,
+}
+
+/// Parse one 180-byte `struct ifmibdata` record.
+pub fn parse_ifmib_record(rec: &[u8]) -> Option<IfMibEntry<'_>> {
+    if rec.len() < IFMIB_SIZE {
+        return None;
+    }
+    let raw_name = &rec[..IFMD_NAME_LEN];
+    let end = raw_name.iter().position(|&b| b == 0).unwrap_or(IFMD_NAME_LEN);
+    let flags = u32::from_le_bytes(rec[IFMD_FLAGS_OFF..IFMD_FLAGS_OFF + 4].try_into().ok()?);
+    let ibytes = u64::from_le_bytes(rec[IFMD_IBYTES_OFF..IFMD_IBYTES_OFF + 8].try_into().ok()?);
+    let obytes = u64::from_le_bytes(rec[IFMD_OBYTES_OFF..IFMD_OBYTES_OFF + 8].try_into().ok()?);
+    Some(IfMibEntry { name: &raw_name[..end], flags, ibytes, obytes })
+}
+
+/// Fetch one interface's `ifmibdata` directly by BSD interface index via
+/// `IFMIB_IFDATA` (~23× faster than `NET_RT_IFLIST2`, with true 64-bit byte
+/// counters and no address-list traversal).
+pub fn if_mib_for(index: u32, buf: &mut [u8; IFMIB_SIZE]) -> Option<IfMibEntry<'_>> {
+    let mut mib: [c_int; 6] = [libc::CTL_NET, PF_LINK, NETLINK_GENERIC, IFMIB_IFDATA, index as c_int, IFDATA_GENERAL];
+    let mut len = buf.len();
+    // SAFETY: buf is writable for IFMIB_SIZE bytes matching struct ifmibdata.
+    let r = unsafe { libc::sysctl(mib.as_mut_ptr(), mib.len() as c_uint, buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) };
+    if r != 0 || len < IFMIB_SIZE {
+        return None;
+    }
+    parse_ifmib_record(&buf[..len])
+}
+
+/// Walk every interface's `ifmibdata` in one `IFMIB_IFALLDATA` sysctl call,
+/// reusing `buf` across 60 s rescans.
+pub fn for_each_if_mib(buf: &mut Vec<u8>, mut f: impl FnMut(IfMibEntry<'_>)) {
+    let mut mib: [c_int; 6] = [libc::CTL_NET, PF_LINK, NETLINK_GENERIC, IFMIB_IFALLDATA, 0, IFDATA_GENERAL];
+    if buf.len() < 32 * IFMIB_SIZE {
+        buf.resize(32 * IFMIB_SIZE, 0);
+    }
+    for _ in 0..4 {
+        let mut len = buf.len();
+        // SAFETY: buf is writable for len bytes.
+        let r = unsafe { libc::sysctl(mib.as_mut_ptr(), mib.len() as c_uint, buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) };
+        if r == 0 {
+            for rec in buf[..len.min(buf.len())].chunks_exact(IFMIB_SIZE) {
+                if let Some(e) = parse_ifmib_record(rec) {
+                    f(e);
+                }
+            }
+            return;
+        }
+        let mut need = 0usize;
+        // SAFETY: null oldp queries the required buffer size.
+        if unsafe { libc::sysctl(mib.as_mut_ptr(), mib.len() as c_uint, std::ptr::null_mut(), &mut need, std::ptr::null_mut(), 0) } != 0 || need == 0 {
+            return;
+        }
+        let next = (need + 8 * IFMIB_SIZE).max(buf.len() * 2);
+        buf.resize(next, 0);
+    }
+}
+
+/// Resolve an interface name (<= 15 bytes) to its BSD interface index without
+/// heap allocation.
+pub fn name_to_index(name: &[u8]) -> Option<u32> {
+    if name.is_empty() || name.len() >= IFMD_NAME_LEN || name.contains(&0) {
+        return None;
+    }
+    let mut cbuf = [0 as c_char; IFMD_NAME_LEN];
+    for (dst, &b) in cbuf.iter_mut().zip(name) {
+        *dst = b as c_char;
+    }
+    // SAFETY: cbuf is NUL-terminated.
+    let idx = unsafe { libc::if_nametoindex(cbuf.as_ptr()) };
+    (idx != 0).then_some(idx)
 }
 
 /// sysctlbyname into `buf`; the length written.
@@ -715,9 +907,12 @@ impl CoreWlan {
                 return None;
             }
             let power_on = (self.msg_bool)(iface, self.sel_power_on) != 0;
+            if !power_on {
+                return Some((false, false, 0, 0, 0.0));
+            }
             let associated = !(self.msg_id)(iface, self.sel_wlan_channel).is_null();
-            if !power_on || !associated {
-                return Some((power_on, associated, 0, 0, 0.0));
+            if !associated {
+                return Some((true, false, 0, 0, 0.0));
             }
             let rssi = (self.msg_isize)(iface, self.sel_rssi);
             let noise = (self.msg_isize)(iface, self.sel_noise);

@@ -20,8 +20,9 @@ use super::parse::sig;
 use super::{Prof, Shared, agent_kind, kib_per_s};
 use crate::series::{Registry, Sample};
 use crate::sys::{mono_ns, thread_cpu_ns};
-use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::ffi::{c_int, c_uint, c_void};
 use std::io;
+use std::sync::OnceLock;
 
 const MAX_CORES: usize = 64;
 const MAX_NETS: usize = 32;
@@ -33,6 +34,10 @@ const IOR_EVERY_NS: u64 = 3_900_000_000;
 /// GPU memory (a copy of the AGX PerformanceStatistics dictionary, ~20 us)
 /// is read about every 5 s and held in between: it changes slowly.
 const GMEM_EVERY_NS: u64 = 4_900_000_000;
+/// Built-in display backlight power (SMC `PDBR`/`PBwo`, ~22 us CPU / ~168 us
+/// wall) changes only on brightness adjustments or display sleep/wake, so read
+/// it about every 5 s and hold the last value in between.
+const DISP_EVERY_NS: u64 = 4_900_000_000;
 const PROF_NAMES: [&str; 10] = ["scan", "cpu", "mem", "net", "disk", "ioreport", "battery", "temps", "thermal", "procs"];
 
 struct Net {
@@ -51,6 +56,7 @@ struct Disk {
     /// r w u
     ids: [u32; 3],
     prev: Option<[u64; 3]>,
+    seen: bool,
 }
 
 /// Non-Apple-Silicon GPU discovered via IOKit `IOAccelerator` (Intel iGPU,
@@ -171,31 +177,49 @@ fn parse_ioacc_stats<'a>(perf: impl IntoIterator<Item = (&'a str, i64)>, static_
     IoAccStats { util_pct, mem_used_mib, mem_total_mib }
 }
 
+/// Pre-interned `CFString` keys for `IOAccelerator` `PerformanceStatistics`
+/// lookups (avoids per-tick `CFDictionaryGetKeysAndValues` + `String` allocs).
+struct IoAccPerfKeys {
+    entries: [(&'static str, d::StaticCf); 12],
+}
+
+fn ioacc_perf_keys() -> &'static IoAccPerfKeys {
+    static KEYS: OnceLock<IoAccPerfKeys> = OnceLock::new();
+    KEYS.get_or_init(|| IoAccPerfKeys {
+        entries: [
+            ("Device Utilization %", d::StaticCf::cfstr("Device Utilization %")),
+            ("GPU Activity(%)", d::StaticCf::cfstr("GPU Activity(%)")),
+            ("Core Utilization %", d::StaticCf::cfstr("Core Utilization %")),
+            ("Renderer Utilization %", d::StaticCf::cfstr("Renderer Utilization %")),
+            ("vramUsedBytes", d::StaticCf::cfstr("vramUsedBytes")),
+            ("vramFreeBytes", d::StaticCf::cfstr("vramFreeBytes")),
+            ("In use system memory", d::StaticCf::cfstr("In use system memory")),
+            ("inUseSystemMemory", d::StaticCf::cfstr("inUseSystemMemory")),
+            ("Alloc system memory", d::StaticCf::cfstr("Alloc system memory")),
+            ("allocSystemMemory", d::StaticCf::cfstr("allocSystemMemory")),
+            ("VRAM,totalMB", d::StaticCf::cfstr("VRAM,totalMB")),
+            ("VRAM,totalsize", d::StaticCf::cfstr("VRAM,totalsize")),
+        ],
+    })
+}
+
 /// Extract integer entries from a `PerformanceStatistics` `CFDictionary` and
-/// parse them with [`parse_ioacc_stats`].
+/// parse them with [`parse_ioacc_stats`] without heap allocations.
 fn parse_ioacc_dict(dict: CFTypeRef, static_vram_mb: Option<i64>, static_vram_bytes: Option<i64>) -> Option<IoAccStats> {
     if d::type_of(dict) != d::CFDictionaryGetTypeID() {
         return None;
     }
-    // SAFETY: dict is a verified CFDictionary.
-    let n = unsafe { d::CFDictionaryGetCount(dict) }.max(0) as usize;
-    let mut keys = vec![std::ptr::null(); n];
-    let mut vals = vec![std::ptr::null(); n];
-    if n > 0 {
-        // SAFETY: keys and vals have length n matching CFDictionaryGetCount.
-        unsafe { d::CFDictionaryGetKeysAndValues(dict, keys.as_mut_ptr(), vals.as_mut_ptr()) };
-    }
-    let mut pairs: Vec<(String, i64)> = Vec::with_capacity(n);
-    let mut buf = [0u8; 256];
-    for (k, v) in keys.into_iter().zip(vals) {
-        let ks = d::to_str(k, &mut buf);
-        if !ks.is_empty()
-            && let Some(num) = d::to_i64(v)
-        {
-            pairs.push((ks.to_string(), num));
+    let keys = ioacc_perf_keys();
+    let mut pairs = [("", 0i64); 12];
+    let mut n = 0usize;
+    for (name, key) in &keys.entries {
+        // SAFETY: dict is a verified CFDictionary.
+        if let Some(num) = unsafe { d::dict_i64_raw(dict, key.as_cf()) } {
+            pairs[n] = (name, num);
+            n += 1;
         }
     }
-    Some(parse_ioacc_stats(pairs.iter().map(|(k, v)| (k.as_str(), *v)), static_vram_mb, static_vram_bytes))
+    Some(parse_ioacc_stats(pairs[..n].iter().copied(), static_vram_mb, static_vram_bytes))
 }
 
 fn format_ioacc_gpu_info(idx: usize, name: &str, vendor: &str, out: &mut String) {
@@ -327,8 +351,13 @@ struct Ior {
     /// IOReportSubscriptionRef; kept for the process lifetime (never released, as in bedside).
     sub: *const c_void,
     chans: Cf,
+    /// Subscribed-channel dictionary returned by `IOReportCreateSubscription`,
+    /// retained alongside `sub` and released on Drop.
+    _subbed: Option<Cf>,
     prev: Option<Cf>,
     prev_ns: u64,
+    /// Reusable buffer of delta channel pointers (avoids a Vec allocation per sample).
+    items: Vec<CFTypeRef>,
     /// What each channel of a delta sample is, by position, so the strings
     /// are read once per subscription rather than every sample.
     slots: Vec<ChanSlot>,
@@ -720,10 +749,13 @@ pub struct Mac {
     mem_total: u64,
     nets: Vec<Net>,
     disks: Vec<Disk>,
-    rtbuf: Vec<u8>,
+    ifbuf: Vec<u8>,
     last_scan: u64,
     last_slow: u64,
     last_procs: u64,
+    oid_mpress: Option<d::SysctlOid>,
+    oid_mpress_pct: Option<d::SysctlOid>,
+    oid_swap: Option<d::SysctlOid>,
     ior: Option<Ior>,
     power_last: [Option<f64>; 5],
     cpu_mhz_id: Option<u32>,
@@ -743,6 +775,9 @@ pub struct Mac {
     smc_disp_key: u32,
     /// PDBR / PBwo key info
     smc_disp: Option<[u32; 2]>,
+    /// last display backlight read (mono ns) and watts
+    p_disp_ns: u64,
+    p_disp_last: Option<f32>,
     /// Direct AppleSMC CPU/GPU die temperature keys (used on M1/M1 Pro where
     /// IOHID only exposes PMIC `PMU tdie*`/`PMU TP*g` sensors). The optional
     /// slot indexes `core_temp_last` for per-core `t.c.N`.
@@ -760,11 +795,12 @@ pub struct Mac {
     k_gin: Cf,
     k_galloc: Cf,
     thermal_token: Option<c_int>,
+    thermal_last: Option<i64>,
     k: Keys,
     id: Ids,
     core_ids: Vec<u32>,
     prof: Prof<10>,
-    pids: Vec<c_int>,
+    proc_table: crate::rusage::ProcTable,
     sc_tried: bool,
     sc: Option<d::Sc>,
     // fans (SMC F<n>Ac) and battery power, every 10 s
@@ -808,7 +844,9 @@ unsafe impl Send for Mac {}
 impl Drop for Mac {
     fn drop(&mut self) {
         for dk in &self.disks {
-            d::IOObjectRelease(dk.obj);
+            if dk.obj != 0 {
+                d::IOObjectRelease(dk.obj);
+            }
         }
         if self.batt != 0 {
             d::IOObjectRelease(self.batt);
@@ -818,6 +856,10 @@ impl Drop for Mac {
         }
         for g in &self.ioacc_gpus {
             d::IOObjectRelease(g.obj);
+        }
+        if let Some(tok) = self.thermal_token {
+            // SAFETY: tok came from notify_register_check.
+            unsafe { d::notify_cancel(tok) };
         }
         // SAFETY: host came from mach_host_self (one send right per call).
         unsafe { d::mach_port_deallocate(d::mach_task_self(), self.host) };
@@ -926,10 +968,13 @@ impl Mac {
             mem_total,
             nets: Vec::new(),
             disks: Vec::new(),
-            rtbuf: vec![0; 64 * 1024],
+            ifbuf: Vec::new(),
             last_scan: mono_ns(),
             last_slow: 0,
             last_procs: 0,
+            oid_mpress: d::SysctlOid::resolve(c"kern.memorystatus_vm_pressure_level"),
+            oid_mpress_pct: d::SysctlOid::resolve(c"kern.memorystatus_level"),
+            oid_swap: d::SysctlOid::resolve(c"vm.swapusage"),
             ior: None,
             power_last: [None; 5],
             cpu_mhz_id: None,
@@ -946,6 +991,8 @@ impl Mac {
             smc_sys: None,
             smc_disp_key: 0,
             smc_disp: None,
+            p_disp_ns: 0,
+            p_disp_last: None,
             smc_cpu_temp: Vec::new(),
             smc_gpu_temp: Vec::new(),
             hid_has_mtr: [false; 2],
@@ -957,11 +1004,12 @@ impl Mac {
             k_gin: d::cfstr("In use system memory"),
             k_galloc: d::cfstr("Alloc system memory"),
             thermal_token: None,
+            thermal_last: None,
             k,
             id,
             core_ids,
             prof: Prof::new(PROF_NAMES, thread_cpu_ns),
-            pids: Vec::new(),
+            proc_table: crate::rusage::ProcTable::default(),
             sc_tried: false,
             sc: None,
             fan_info: Vec::new(),
@@ -1070,7 +1118,7 @@ impl Mac {
             // SAFETY: kCFTypeArrayCallBacks is the CF-provided callbacks struct; result is +1.
             let keep = Cf::new(unsafe { d::CFArrayCreateMutable(std::ptr::null(), 0, &d::kCFTypeArrayCallBacks) })?;
             let (mut gbuf, mut nbuf) = ([0u8; 256], [0u8; 256]);
-            for it in d::array_items(arr) {
+            d::for_each_array_item(arr, |it| {
                 // SAFETY: it is an IOReport channel dictionary; Get rule (borrowed).
                 let grp = d::to_str(unsafe { (r.channel_get_group)(it) }, &mut gbuf);
                 // SAFETY: as above.
@@ -1079,18 +1127,18 @@ impl Mac {
                     // SAFETY: keep is a mutable CFArray retaining its values.
                     unsafe { d::CFArrayAppendValue(keep.ptr(), it) };
                 }
-            }
+            });
             // SAFETY: ch is a mutable CFDictionary with CFType callbacks.
             unsafe { d::CFDictionarySetValue(ch.ptr(), self.k.channels.ptr(), keep.ptr()) };
         }
         let mut subbed: CFTypeRef = std::ptr::null();
-        // SAFETY: ch is a channel dictionary; subbed is a valid out-pointer.
+        // SAFETY: ch is a channel dictionary; subbed is a valid out-pointer (+1 on success).
         let sub = unsafe { (r.create_subscription)(std::ptr::null(), ch.ptr(), &mut subbed, 0, std::ptr::null()) };
-        // `subbed` is leaked as in bedside (a one-off at startup).
+        let _subbed = Cf::new(subbed);
         if sub.is_null() {
             return None;
         }
-        Some(Ior { r, sub, chans: ch, prev: None, prev_ns: 0, slots: Vec::new(), dvfs })
+        Some(Ior { r, sub, chans: ch, _subbed, prev: None, prev_ns: 0, items: Vec::new(), slots: Vec::new(), dvfs })
     }
 
     fn init_temps(&mut self, reg: &mut Registry) -> Option<Temps> {
@@ -1114,10 +1162,12 @@ impl Mac {
         // Keep a handful of sensors per kind: reading each one is an IPC.
         // M2+ eACC/pACC MTR sensors are deduplicated and sorted by (cluster, sensor)
         // so they map deterministically to per-core `t.c.N` while also feeding `t.cpu`.
-        let named = d::array_items(services.ptr()).into_iter().filter_map(|s| {
+        let mut named = Vec::new();
+        d::for_each_array_item(services.ptr(), |s| {
             // SAFETY: s is an IOHIDServiceClient; result is +1.
-            let p = Cf::new(unsafe { (h.service_copy_property)(s, self.k.product.ptr()) })?;
-            Some((d::to_string(p.ptr()), s))
+            if let Some(p) = Cf::new(unsafe { (h.service_copy_property)(s, self.k.product.ptr()) }) {
+                named.push((d::to_string(p.ptr()), s));
+            }
         });
         let HidTempSet { mtr_e, mtr_p, mut list, hid_has_mtr } = classify_hid_services(named);
         self.hid_has_mtr = hid_has_mtr;
@@ -1159,48 +1209,50 @@ impl Mac {
             // SAFETY: no arguments; result is +1.
             && let Some(all) = Cf::new(unsafe { (sc.copy_all)() })
         {
-            for ifc in d::array_items(all.ptr()) {
+            let (mut bbuf, mut tbuf) = ([0u8; 256], [0u8; 256]);
+            d::for_each_array_item(all.ptr(), |ifc| {
                 // SAFETY: ifc is an SCNetworkInterface; both getters follow the Get rule.
-                let (bsd, ty) = unsafe { (d::to_string((sc.get_bsd_name)(ifc)), d::to_string((sc.get_type)(ifc))) };
+                let (bsd, ty) = unsafe { (d::to_str((sc.get_bsd_name)(ifc), &mut bbuf), d::to_str((sc.get_type)(ifc), &mut tbuf)) };
                 if bsd.is_empty() {
-                    continue;
+                    return;
                 }
                 if ty == "IEEE80211" && wifi.len() < MAX_NETS {
-                    wifi.push(bsd);
+                    wifi.push(bsd.to_owned());
                 } else if ty == "Ethernet" && ether.len() < MAX_NETS {
-                    ether.push(bsd);
+                    ether.push(bsd.to_owned());
                 }
-            }
+            });
         }
         let ts_name = tailscale_if();
         for n in &mut self.nets {
             n.seen = false;
         }
-        for_each_rt_entry(0, &mut self.rtbuf, |e| {
-            let Some(name) = index_name(e.index) else { return };
-            let kind = if ts_name.as_deref() == Some(name.as_str()) {
-                "tailscale"
-            } else if wifi.contains(&name) {
-                "wifi"
-            } else if ether.contains(&name) {
-                "ether"
-            } else {
-                return;
-            };
+        d::for_each_if_mib(&mut self.ifbuf, |e| {
             // only interfaces that are up and have carried traffic
             if e.flags & 1 == 0 || (e.ibytes == 0 && e.obytes == 0) {
                 return;
             }
+            let Ok(name) = std::str::from_utf8(e.name) else { return };
+            let kind = if ts_name.as_deref() == Some(name) {
+                "tailscale"
+            } else if wifi.iter().any(|w| w == name) {
+                "wifi"
+            } else if ether.iter().any(|w| w == name) {
+                "ether"
+            } else {
+                return;
+            };
+            let Some(index) = d::name_to_index(e.name) else { return };
             if let Some(n) = self.nets.iter_mut().find(|n| n.name == name) {
                 n.seen = true;
-                n.index = e.index;
+                n.index = index;
                 return;
             }
             if self.nets.len() == MAX_NETS {
                 return;
             }
-            let ids = super::net_ids(reg, &name);
-            self.nets.push(Net { name, kind, index: e.index, ids, prev: None, seen: true });
+            let ids = super::net_ids(reg, name);
+            self.nets.push(Net { name: name.to_owned(), kind, index, ids, prev: None, seen: true });
         });
     }
 
@@ -1209,6 +1261,9 @@ impl Mac {
         // SAFETY: literal class name; matching dict consumed; iter is a valid out-pointer.
         if unsafe { d::IOServiceGetMatchingServices(0, d::IOServiceMatching(c"IOBlockStorageDriver".as_ptr()), &mut iter) } != 0 {
             return;
+        }
+        for dk in &mut self.disks {
+            dk.seen = false;
         }
         loop {
             let obj = d::IOIteratorNext(iter);
@@ -1230,14 +1285,20 @@ impl Mac {
             }
             // rescans (every 60 s) add disks attached since: external drives
             if let Some(i) = self.disks.iter().position(|dk| dk.name == nm) {
-                if d::IOObjectIsEqualTo(self.disks[i].obj, obj) != 0 || self.is_virtual(obj) {
+                if self.disks[i].obj != 0 && d::IOObjectIsEqualTo(self.disks[i].obj, obj) != 0 {
+                    self.disks[i].seen = true;
+                    d::IOObjectRelease(obj);
+                } else if self.is_virtual(obj) {
                     d::IOObjectRelease(obj);
                 } else {
                     // that disk went away and another took its name: keep the series
                     let dk = &mut self.disks[i];
-                    d::IOObjectRelease(dk.obj);
+                    if dk.obj != 0 {
+                        d::IOObjectRelease(dk.obj);
+                    }
                     dk.obj = obj;
                     dk.prev = None;
+                    dk.seen = true;
                 }
                 continue;
             }
@@ -1247,9 +1308,17 @@ impl Mac {
                 continue;
             }
             let ids = super::disk_ids(reg, &nm);
-            self.disks.push(Disk { name: nm, obj, ids, prev: None });
+            self.disks.push(Disk { name: nm, obj, ids, prev: None, seen: true });
         }
         d::IOObjectRelease(iter);
+        // Release handles for disconnected external disks so sample_disk skips them.
+        for dk in &mut self.disks {
+            if !dk.seen && dk.obj != 0 {
+                d::IOObjectRelease(dk.obj);
+                dk.obj = 0;
+                dk.prev = None;
+            }
+        }
     }
 
     fn is_virtual(&self, obj: io_object_t) -> bool {
@@ -1269,7 +1338,8 @@ impl Mac {
         if d::type_of(p.ptr()) != d::CFDictionaryGetTypeID() {
             return None;
         }
-        let get = |k: &Cf| d::dict_i64(p.ptr(), k).unwrap_or(0).max(0) as u64;
+        // SAFETY: p.ptr() is a verified CFDictionary.
+        let get = |k: &Cf| unsafe { d::dict_i64_raw(p.ptr(), k) }.unwrap_or(0).max(0) as u64;
         Some([get(&self.k.bytes_r), get(&self.k.bytes_w), get(&self.k.time_r) + get(&self.k.time_w)])
     }
 
@@ -1326,7 +1396,7 @@ impl Mac {
         self.prof.mark(5, &mut pt);
         // SMC first: the battery's SystemLoad is the fallback when PSTR is
         // missing or fails to read this sample
-        let sys_from_smc = self.sample_smc(s);
+        let sys_from_smc = self.sample_smc(s, now_ns);
         self.sample_battery(s, sys_from_smc);
         self.sample_gpu_mem(s, now_ns);
         self.sample_ioacc_gpus(s);
@@ -1384,13 +1454,7 @@ impl Mac {
             }
         }
         self.prof.mark(7, &mut pt);
-        if let Some(tok) = self.thermal_token {
-            let mut st = 0u64;
-            // SAFETY: tok came from notify_register_check; st is a valid out-pointer.
-            if unsafe { d::notify_get_state(tok, &mut st) } == 0 {
-                s.set(self.id.thermal, st.min(100) as i64);
-            }
-        }
+        self.sample_thermal(s);
         self.prof.mark(8, &mut pt);
         if self.last_procs == 0 || now_ns - self.last_procs >= 30 * SEC {
             self.last_procs = now_ns;
@@ -1411,36 +1475,39 @@ impl Mac {
         // SAFETY: the kernel returned `cnt` ints (4 per CPU, n <= ncpu) at `info`.
         let ticks = unsafe { std::slice::from_raw_parts(info as *const u32, cnt as usize) };
         let count = n.min(ticks.len() / 4);
-        let mut cur = [[0u32; 4]; MAX_CORES];
+        let have_prev = self.prev_len == count;
+        let mut tot = [0u64; 4]; // user, system, idle, nice
+        let mut grp = [[0f64; 2]; 2]; // [e/p][busy, total]
+        let mut busy_pct = [0f64; MAX_CORES];
+        let mut nb = 0;
         for i in 0..count {
-            cur[i] = [ticks[i * 4], ticks[i * 4 + 1], ticks[i * 4 + 2], ticks[i * 4 + 3]];
-        }
-        // SAFETY: the array was vm_allocate'd for us; `ticks` is not used after this.
-        unsafe { d::vm_deallocate(d::mach_task_self(), info as usize, cnt as usize * size_of::<c_int>()) };
-        if self.prev_len == count {
-            let mut tot = [0u64; 4]; // user, system, idle, nice
-            let mut grp = [[0f64; 2]; 2]; // [e/p][busy, total]
-            let mut busy_pct = [0f64; MAX_CORES];
-            let mut nb = 0;
-            for (i, (c, p)) in cur[..count].iter().zip(&self.prev[..count]).enumerate() {
+            let base = i * 4;
+            let c = [ticks[base], ticks[base + 1], ticks[base + 2], ticks[base + 3]];
+            if have_prev {
+                let p = self.prev[i];
                 // u32 counters wrap
                 let dl: [u64; 4] = std::array::from_fn(|k| c[k].wrapping_sub(p[k]) as u64);
-                let all: u64 = dl.iter().sum();
+                let all: u64 = dl[0] + dl[1] + dl[2] + dl[3];
                 for k in 0..4 {
                     tot[k] += dl[k];
                 }
-                if all == 0 {
-                    continue;
+                if all > 0 {
+                    let busy = all - dl[2];
+                    busy_pct[nb] = 100.0 * busy as f64 / all as f64;
+                    s.set_f(self.core_ids[i], 1, busy_pct[nb]);
+                    nb += 1;
+                    let g = usize::from(i >= self.n_e);
+                    grp[g][0] += busy as f64;
+                    grp[g][1] += all as f64;
                 }
-                let busy = all - dl[2];
-                busy_pct[nb] = 100.0 * busy as f64 / all as f64;
-                s.set_f(self.core_ids[i], 1, busy_pct[nb]);
-                nb += 1;
-                let g = if i < self.n_e { 0 } else { 1 };
-                grp[g][0] += busy as f64;
-                grp[g][1] += all as f64;
             }
-            let all: u64 = tot.iter().sum();
+            self.prev[i] = c;
+        }
+        // SAFETY: the array was vm_allocate'd for us; `ticks` is not used after this.
+        unsafe { d::vm_deallocate(d::mach_task_self(), info as usize, cnt as usize * size_of::<c_int>()) };
+        self.prev_len = count;
+        if have_prev {
+            let all: u64 = tot[0] + tot[1] + tot[2] + tot[3];
             if all > 0 {
                 let f = 100.0 / all as f64;
                 s.set_f(self.id.cpu, 10, (all - tot[2]) as f64 * f);
@@ -1461,8 +1528,6 @@ impl Mac {
                 s.set_f(self.id.cpu_p, 1, 100.0 * grp[1][0] / grp[1][1]);
             }
         }
-        self.prev[..count].copy_from_slice(&cur[..count]);
-        self.prev_len = count;
     }
 
     fn sample_mem(&mut self, s: &mut Sample, dt: f64) {
@@ -1497,13 +1562,13 @@ impl Mac {
             }
             self.prev_vm = Some(vm);
         }
-        if let Some(l) = d::sysctl_int::<c_int>(c"kern.memorystatus_vm_pressure_level").and_then(pressure_level) {
+        if let Some(l) = self.oid_mpress.and_then(|o| o.read::<c_int>()).and_then(pressure_level) {
             s.set(self.id.mpress, l);
         }
-        if let Some(p) = d::sysctl_int::<c_int>(c"kern.memorystatus_level").and_then(pressure_pct) {
+        if let Some(p) = self.oid_mpress_pct.and_then(|o| o.read::<c_int>()).and_then(pressure_pct) {
             s.set(self.id.mpress_pct, p);
         }
-        if let Some(xs) = d::sysctl_int::<d::XswUsage>(c"vm.swapusage") {
+        if let Some(xs) = self.oid_swap.and_then(|o| o.read::<d::XswUsage>()) {
             s.set(self.id.swtotal, (xs.total >> 20) as i64);
             s.set(self.id.swused, (xs.used >> 20) as i64);
         }
@@ -1513,12 +1578,24 @@ impl Mac {
         if self.nets.is_empty() {
             return;
         }
-        // Query each tracked interface directly by index (mib[5] = index) so the
-        // kernel returns ~160 bytes per interface instead of dumping every
-        // virtual/utun/awdl/bridge interface on the system (~15-30 KB).
-        let mut buf = [0u8; 2048];
+        // Query each tracked interface directly via IFMIB_IFDATA (180-byte
+        // struct ifmibdata with true 64-bit byte counters; ~23x faster than
+        // NET_RT_IFLIST2 and verifies interface name against index recycling).
+        let mut buf = [0u8; d::IFMIB_SIZE];
         for n in self.nets.iter_mut().filter(|n| n.seen) {
-            if let Some(e) = rt_entry_for(n.index, &mut buf) {
+            let entry = match d::if_mib_for(n.index, &mut buf) {
+                Some(e) if e.name == n.name.as_bytes() => Some(e),
+                _ => {
+                    // Interface index may have changed between 60 s scans (e.g. VPN reconnect).
+                    if let Some(idx) = d::name_to_index(n.name.as_bytes()) {
+                        n.index = idx;
+                        d::if_mib_for(idx, &mut buf).filter(|e| e.name == n.name.as_bytes())
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(e) = entry {
                 super::set_net(s, &n.ids, &mut n.prev, e.ibytes, e.obytes, dt);
             }
         }
@@ -1526,7 +1603,11 @@ impl Mac {
 
     fn sample_disk(&mut self, s: &mut Sample, dt: f64) {
         for i in 0..self.disks.len() {
-            let Some(cur) = self.disk_stats(self.disks[i].obj) else { continue };
+            let obj = self.disks[i].obj;
+            if obj == 0 {
+                continue;
+            }
+            let Some(cur) = self.disk_stats(obj) else { continue };
             let dk = &mut self.disks[i];
             if let Some(p) = dk.prev
                 && dt > 0.0
@@ -1554,8 +1635,8 @@ impl Mac {
         let cur = ior.prev.as_ref().map_or(std::ptr::null(), Cf::ptr);
         // SAFETY: two sample dictionaries from the same subscription; result is +1.
         let Some(delta) = Cf::new(unsafe { (r.create_samples_delta)(prev.ptr(), cur, std::ptr::null()) }) else { return };
-        let items = d::array_items(d::dict_get(delta.ptr(), &self.k.channels));
-        let p = power_delta(&r, &items, &mut ior.slots, &ior.dvfs);
+        d::array_items_into(d::dict_get(delta.ptr(), &self.k.channels), &mut ior.items);
+        let p = power_delta(&r, &ior.items, &mut ior.slots, &ior.dvfs);
         let gpu_j = if p.have_gpu_energy { p.gpu_j } else { p.gpu0_j };
         let util = (p.gpu_all > 0.0).then(|| 100.0 * p.gpu_busy / p.gpu_all);
         let (cpu_j, ane_j, dram_j) = (p.cpu_j, p.ane_j, p.dram_j);
@@ -1699,25 +1780,38 @@ impl Mac {
         mins.filter(|&t| t > 0 && t < 65535).map(|t| t as f64)
     }
 
-    /// Read battery %, AC status, battery watts, and adapter input watts in a
-    /// single IOKit IPC on the 10 s slow tick instead of 6+ IPCs per sample.
+    /// Read battery %, AC status, battery watts, and adapter input watts on
+    /// the 10 s slow tick via targeted `IORegistryEntryCreateCFProperty` calls
+    /// (~37 us vs ~264 us for copying the full `AppleSmartBattery` property tree).
     fn read_battery_slow(&mut self, reg: &mut Registry) {
-        let Some(dict) = self.batt_props() else { return };
-        let bprop = |k: &Cf| d::dict_i64(dict.ptr(), k);
-        self.batt_pct_last = self.batt_pct(&dict);
-        self.ac_last = bprop(&self.k.ext);
-        let charging = bprop(&self.bk.charging).unwrap_or(0) != 0;
-        self.batt_min_last = self.batt_minutes(&dict, charging, self.ac_last.unwrap_or(0) != 0);
+        if self.batt == 0 {
+            return;
+        }
+        let prop_i64 = |k: &Cf| d::io_property(self.batt, k).and_then(|p| d::to_i64(p.ptr()));
+        self.batt_pct_last = match (prop_i64(&self.k.cur_cap), prop_i64(&self.k.max_cap)) {
+            (Some(cur), Some(max)) if max > 0 => Some(100.0 * cur as f64 / max as f64),
+            _ => None,
+        };
+        self.ac_last = prop_i64(&self.k.ext);
+        let ext = self.ac_last.unwrap_or(0) != 0;
+        let charging = prop_i64(&self.bk.charging).unwrap_or(0) != 0;
+        let mins = if charging {
+            prop_i64(&self.bk.to_full)
+        } else if !ext {
+            prop_i64(&self.bk.to_empty)
+        } else {
+            None
+        };
+        self.batt_min_last = mins.filter(|&t| t > 0 && t < 65535).map(|t| t as f64);
         if self.batt_min_last.is_some() && self.batt_min_id.is_none() {
             self.batt_min_id = Some(reg.add("batt.min", 1));
         }
-        self.batt_w_last = match (bprop(&self.bk.voltage), bprop(&self.bk.amperage)) {
+        self.batt_w_last = match (prop_i64(&self.bk.voltage), prop_i64(&self.bk.amperage)) {
             (Some(v), Some(a)) => Some(v as f64 * a as f64 / 1e6),
             _ => None,
         };
         if self.p_in_id.is_some() {
-            // dict_i64 is None unless the telemetry is a dictionary
-            self.p_in_last = telemetry_watts(d::dict_i64(d::dict_get(dict.ptr(), &self.k.telemetry), &self.k.power_in));
+            self.p_in_last = d::io_property(self.batt, &self.k.telemetry).and_then(|t| telemetry_watts(d::dict_i64(t.ptr(), &self.k.power_in)));
         }
     }
 
@@ -1834,7 +1928,9 @@ impl Mac {
     }
 
     /// SMC system and display power; true when p.sys came from PSTR.
-    fn sample_smc(&self, s: &mut Sample) -> bool {
+    /// `PSTR` is read every sample; `PDBR`/`PBwo` (display backlight) is
+    /// refreshed every ~5 s and held in between.
+    fn sample_smc(&mut self, s: &mut Sample, now_ns: u64) -> bool {
         let Some(sm) = &self.smc else { return false };
         let mut sys = false;
         if let Some(inf) = self.smc_sys
@@ -1844,13 +1940,36 @@ impl Mac {
             s.set_f(self.id.p_sys, 10, w as f64);
             sys = true;
         }
-        if let Some(inf) = self.smc_disp
-            && let Some(w) = sm.read_float(self.smc_disp_key, inf)
-            && w >= 0.0
-        {
-            s.set_f(self.id.p_disp, 10, w as f64);
+        if let Some(inf) = self.smc_disp {
+            if self.p_disp_ns == 0 || now_ns.saturating_sub(self.p_disp_ns) >= DISP_EVERY_NS {
+                self.p_disp_ns = now_ns;
+                self.p_disp_last = sm.read_float(self.smc_disp_key, inf).filter(|&w| w >= 0.0);
+            }
+            if let Some(w) = self.p_disp_last {
+                s.set_f(self.id.p_disp, 10, w as f64);
+            }
         }
         sys
+    }
+
+    /// Thermal pressure via `notify_check` (~20 ns shared-memory poll); only
+    /// makes the `notify_get_state` Mach IPC on first sample or when the
+    /// kernel posts a change.
+    fn sample_thermal(&mut self, s: &mut Sample) {
+        let Some(tok) = self.thermal_token else { return };
+        let mut changed: c_int = 0;
+        // SAFETY: tok came from notify_register_check; changed is a valid out-pointer.
+        let check_rc = unsafe { d::notify_check(tok, &mut changed) };
+        if self.thermal_last.is_none() || check_rc != 0 || changed != 0 {
+            let mut st = 0u64;
+            // SAFETY: tok came from notify_register_check; st is a valid out-pointer.
+            if unsafe { d::notify_get_state(tok, &mut st) } == 0 {
+                self.thermal_last = Some(st.min(100) as i64);
+            }
+        }
+        if let Some(v) = self.thermal_last {
+            s.set(self.id.thermal, v);
+        }
     }
 
     /// Unified memory the GPU has in use / has allocated (bytes -> MiB).
@@ -1979,44 +2098,12 @@ impl Mac {
 
     fn read_temps(&mut self) {
         self.core_temp_last.fill(None);
-        if let Some(t) = &self.temps {
-            let mut sum = [0f64; 4];
-            let mut max = [-1000f64; 4];
-            let mut cnt = [0u32; 4];
-            let read_hid = |svc: CFTypeRef| -> Option<f64> {
-                // SAFETY: svc is a service client kept alive by t._services; result is +1.
-                let ev = Cf::new(unsafe { (t.h.service_copy_event)(svc, 15, 0, 0) })?;
-                // SAFETY: ev is a temperature event (type 15); field 15 << 16 is its level.
-                let v = unsafe { (t.h.event_get_float_value)(ev.ptr(), 15 << 16) };
-                plausible_temp(v).then_some(v)
-            };
-            for &(svc, kind) in &t.list {
-                let Some(v) = read_hid(svc) else { continue };
-                let k = kind as usize;
-                sum[k] += v;
-                cnt[k] += 1;
-                max[k] = max[k].max(v);
-            }
-            for &(svc, slot) in &t.mtr_cores {
-                let Some(v) = read_hid(svc) else { continue };
-                if let Some(dst) = self.core_temp_last.get_mut(slot) {
-                    *dst = Some(v);
-                }
-                sum[0] += v;
-                cnt[0] += 1;
-                max[0] = max[0].max(v);
-            }
-            for k in 0..4 {
-                // CPU: hottest die sensor on MTR hosts; others: average
-                self.temp_last[k] = match cnt[k] {
-                    0 => None,
-                    _ if k == 0 => Some(max[k]),
-                    c => Some(sum[k] / c as f64),
-                };
-            }
-        }
         // On M1/M1 Pro, IOHID only exposes PMIC `PMU tdie*`/`PMU TP*g` (~53 C);
-        // prefer real AppleSMC CPU/GPU die keys whenever IOHID lacks MTR sensors.
+        // read real AppleSMC CPU/GPU die keys first whenever IOHID lacks MTR
+        // sensors, so we skip the 10 redundant HID IPCs whose values would be
+        // immediately overwritten (falling back to HID if SMC yields nothing).
+        let mut smc_cpu_ok = false;
+        let mut smc_gpu_ok = false;
         if let Some(sm) = &self.smc {
             if !self.hid_has_mtr[0] && !self.smc_cpu_temp.is_empty() {
                 let (mut sum, mut n) = (0.0, 0u32);
@@ -2033,6 +2120,7 @@ impl Mac {
                 }
                 if n > 0 {
                     self.temp_last[0] = Some(sum / n as f64);
+                    smc_cpu_ok = true;
                 }
             }
             if !self.hid_has_mtr[1] && !self.smc_gpu_temp.is_empty() {
@@ -2045,40 +2133,81 @@ impl Mac {
                 }
                 if n > 0 {
                     self.temp_last[1] = Some(sum / n as f64);
+                    smc_gpu_ok = true;
                 }
+            }
+        }
+        if let Some(t) = &self.temps {
+            let mut sum = [0f64; 4];
+            let mut max = [-1000f64; 4];
+            let mut cnt = [0u32; 4];
+            let read_hid = |svc: CFTypeRef| -> Option<f64> {
+                // SAFETY: svc is a service client kept alive by t._services; result is +1.
+                let ev = Cf::new(unsafe { (t.h.service_copy_event)(svc, 15, 0, 0) })?;
+                // SAFETY: ev is a temperature event (type 15); field 15 << 16 is its level.
+                let v = unsafe { (t.h.event_get_float_value)(ev.ptr(), 15 << 16) };
+                plausible_temp(v).then_some(v)
+            };
+            for &(svc, kind) in &t.list {
+                if (kind == TempKind::Cpu && smc_cpu_ok) || (kind == TempKind::Gpu && smc_gpu_ok) {
+                    continue;
+                }
+                let Some(v) = read_hid(svc) else { continue };
+                let k = kind as usize;
+                sum[k] += v;
+                cnt[k] += 1;
+                max[k] = max[k].max(v);
+            }
+            if !smc_cpu_ok {
+                for &(svc, slot) in &t.mtr_cores {
+                    let Some(v) = read_hid(svc) else { continue };
+                    if let Some(dst) = self.core_temp_last.get_mut(slot) {
+                        *dst = Some(v);
+                    }
+                    sum[0] += v;
+                    cnt[0] += 1;
+                    max[0] = max[0].max(v);
+                }
+            }
+            for k in 0..4 {
+                if (k == 0 && smc_cpu_ok) || (k == 1 && smc_gpu_ok) {
+                    continue;
+                }
+                // CPU: hottest die sensor on MTR hosts; others: average
+                self.temp_last[k] = match cnt[k] {
+                    0 => None,
+                    _ if k == 0 => Some(max[k]),
+                    c => Some(sum[k] / c as f64),
+                };
             }
         }
     }
 
     fn scan_procs(&mut self, s: &mut Sample) {
-        // sized from the kernel's count: a fixed 8192-entry buffer cut the
-        // list (and the counts) on hosts with more processes
-        let mut buf = std::mem::take(&mut self.pids);
-        let pids = d::list_all_pids(&mut buf);
-        let n = pids.len();
-        if n == 0 {
-            self.pids = buf;
-            return;
-        }
+        let mut n = 0i64;
         let mut ag = [0i64; 3];
-        // names only to count agents
-        let named: &[c_int] = if self.count_agents { pids } else { &[] };
-        for &pid in named {
-            let mut nb = [0u8; 64];
-            // SAFETY: nb is writable for its length.
-            let k = unsafe { d::proc_name(pid, nb.as_mut_ptr() as *mut c_void, nb.len() as u32) };
-            if k <= 0 {
-                continue;
+        let count_agents = self.count_agents;
+        let mut nb = [0u8; 64];
+        // One KERN_PROC_ALL sysctl (~67 us) instead of proc_listallpids + ~800
+        // proc_name syscalls (~450 us); fall back to proc_name only when the
+        // 16-byte p_comm field is full and might be truncated.
+        let ok = self.proc_table.visit_comm(|pid, _ppid, _start_us, comm| {
+            n += 1;
+            if !count_agents {
+                return;
             }
-            if let Ok(name) = std::str::from_utf8(&nb[..k as usize])
+            let bytes = if comm.len() >= 16 { d::name_of(pid, &mut nb) } else { comm };
+            if let Ok(name) = std::str::from_utf8(bytes)
                 && let Some(a) = agent_kind(name)
             {
                 ag[a] += 1;
             }
+        });
+        if !ok || n == 0 {
+            return;
         }
-        self.pids = buf;
-        s.set(self.id.procs, n as i64);
-        if self.count_agents {
+        s.set(self.id.procs, n);
+        if count_agents {
             for (&id, &c) in self.id.ag.iter().zip(&ag) {
                 s.set(id, c);
             }
@@ -2242,69 +2371,6 @@ fn tailscale_if() -> Option<String> {
         }
     });
     found
-}
-
-fn index_name(index: u32) -> Option<String> {
-    let mut nb = [0 as c_char; libc::IF_NAMESIZE];
-    // SAFETY: nb holds IF_NAMESIZE bytes as if_indextoname requires.
-    let p = unsafe { libc::if_indextoname(index, nb.as_mut_ptr()) };
-    if p.is_null() {
-        return None;
-    }
-    // SAFETY: on success nb holds a NUL-terminated name.
-    Some(unsafe { CStr::from_ptr(nb.as_ptr()) }.to_string_lossy().into_owned())
-}
-
-#[derive(Clone, Copy)]
-struct RtEntry {
-    index: u32,
-    flags: u32,
-    ibytes: u64,
-    obytes: u64,
-}
-
-/// Walk the RTM_IFINFO2 messages of sysctl NET_RT_IFLIST2 for interface
-/// `index` (0: every interface) without allocating.
-fn for_each_rt_entry(index: u32, buf: &mut [u8], mut f: impl FnMut(RtEntry)) {
-    let mut mib: [c_int; 6] = [libc::CTL_NET, libc::PF_ROUTE, 0, 0, libc::NET_RT_IFLIST2, index as c_int];
-    let mut len = buf.len();
-    // SAFETY: buf is writable for len bytes.
-    let r = unsafe { libc::sysctl(mib.as_mut_ptr(), mib.len() as c_uint, buf.as_mut_ptr() as *mut c_void, &mut len, std::ptr::null_mut(), 0) };
-    if r != 0 {
-        return;
-    }
-    parse_rt_into(&buf[..len.min(buf.len())], &mut f);
-}
-
-/// Fetch one interface's RTM_IFINFO2 entry by interface index.
-fn rt_entry_for(index: u32, buf: &mut [u8]) -> Option<RtEntry> {
-    let mut found = None;
-    for_each_rt_entry(index, buf, |e| {
-        if e.index == index {
-            found = Some(e);
-        }
-    });
-    found
-}
-
-fn parse_rt_into(buf: &[u8], f: &mut impl FnMut(RtEntry)) {
-    let mut pos = 0;
-    while pos + 4 <= buf.len() {
-        let msg = &buf[pos..];
-        let mlen = u16::from_le_bytes([msg[0], msg[1]]) as usize;
-        if mlen < 4 || mlen > msg.len() {
-            break;
-        }
-        pos += mlen;
-        if msg[3] != libc::RTM_IFINFO2 as u8 || mlen < 32 + 80 {
-            continue;
-        }
-        let flags = u32::from_le_bytes([msg[8], msg[9], msg[10], msg[11]]);
-        let index = u16::from_le_bytes([msg[12], msg[13]]) as u32;
-        let ibytes = u64::from_le_bytes(msg[96..104].try_into().unwrap());
-        let obytes = u64::from_le_bytes(msg[104..112].try_into().unwrap());
-        f(RtEntry { flags, index, ibytes, obytes });
-    }
 }
 
 #[cfg(test)]
@@ -2787,7 +2853,117 @@ mod tests {
                 parse_ioacc_dict(dict.ptr(), Some(4096), None),
                 Some(IoAccStats { util_pct: Some(42), mem_used_mib: Some(1024), mem_total_mib: Some(4096) })
             );
+
+            // Second dict exercising alternate Intel/shared-memory keys via zero-alloc StaticCf lookup
+            let dict2 = Cf::new(d::CFDictionaryCreateMutable(std::ptr::null(), 0, &d::kCFTypeDictionaryKeyCallBacks, &d::kCFTypeDictionaryValueCallBacks))
+                .expect("CFDictionary");
+            let put2 = |k: &str, v: i64| {
+                let ck = d::cfstr(k);
+                let cn = Cf::new(d::CFNumberCreate(std::ptr::null(), d::kCFNumberSInt64Type, &v as *const i64 as *const c_void)).expect("CFNumber");
+                d::CFDictionarySetValue(dict2.ptr(), ck.ptr(), cn.ptr());
+            };
+            put2("Renderer Utilization %", 19);
+            put2("inUseSystemMemory", 512 << 20);
+            put2("VRAM,totalsize", 2048 << 20);
+            assert_eq!(parse_ioacc_dict(dict2.ptr(), None, None), Some(IoAccStats { util_pct: Some(19), mem_used_mib: Some(512), mem_total_mib: Some(2048) }));
         }
+    }
+
+    #[test]
+    fn ifmib_record_parsing_and_live_lookup() {
+        assert_eq!(d::parse_ifmib_record(&[0u8; d::IFMIB_SIZE - 1]), None);
+        let mut rec = [0u8; d::IFMIB_SIZE];
+        rec[..3].copy_from_slice(b"en0");
+        rec[20..24].copy_from_slice(&0x8863u32.to_le_bytes());
+        let rx_64 = (190u64 << 30) + 12345;
+        let tx_64 = (545u64 << 30) + 67890;
+        rec[116..124].copy_from_slice(&rx_64.to_le_bytes());
+        rec[124..132].copy_from_slice(&tx_64.to_le_bytes());
+        let e = d::parse_ifmib_record(&rec).expect("valid ifmib record");
+        assert_eq!(e.name, b"en0");
+        assert_eq!(e.flags, 0x8863);
+        assert_eq!(e.ibytes, rx_64);
+        assert_eq!(e.obytes, tx_64);
+
+        // Full 16-byte non-NUL name does not panic
+        rec[..16].copy_from_slice(b"0123456789abcdef");
+        assert_eq!(d::parse_ifmib_record(&rec).unwrap().name, b"0123456789abcdef");
+
+        // Live IFMIB_IFALLDATA + IFMIB_IFDATA round-trip on lo0
+        let mut buf = Vec::new();
+        let mut saw_lo0 = false;
+        d::for_each_if_mib(&mut buf, |entry| {
+            if entry.name == b"lo0" {
+                saw_lo0 = true;
+            }
+        });
+        assert!(saw_lo0, "lo0 should appear in IFMIB_IFALLDATA");
+        let lo_idx = d::name_to_index(b"lo0").expect("lo0 index");
+        let mut one = [0u8; d::IFMIB_SIZE];
+        let lo = d::if_mib_for(lo_idx, &mut one).expect("IFMIB_IFDATA for lo0");
+        assert_eq!(lo.name, b"lo0");
+        assert_eq!(d::name_to_index(b""), None);
+        assert_eq!(d::name_to_index(b"a\0b"), None);
+    }
+
+    #[test]
+    fn sysctl_oid_matches_sysctlbyname() {
+        let oid_pg = d::SysctlOid::resolve(c"hw.pagesize").expect("hw.pagesize OID");
+        assert_eq!(oid_pg.read::<u64>(), d::sysctl_int::<u64>(c"hw.pagesize"));
+        let oid_sw = d::SysctlOid::resolve(c"vm.swapusage").expect("vm.swapusage OID");
+        let xs = oid_sw.read::<d::XswUsage>().expect("swapusage via OID");
+        let xs_by_name = d::sysctl_int::<d::XswUsage>(c"vm.swapusage").expect("swapusage by name");
+        assert_eq!(xs.total, xs_by_name.total);
+        assert!(d::SysctlOid::resolve(c"kern.nonexistent_bedside_sysctl_key").is_none());
+    }
+
+    /// Display backlight power (`p.display`) is read every ~5 s and held in between.
+    #[test]
+    fn p_disp_held_between_reads() {
+        let mut reg = Registry::new();
+        let mut m = Mac::new(&mut reg).expect("collector");
+        if m.smc.is_none() || m.smc_disp.is_none() {
+            return;
+        }
+        let mut s = Sample::new();
+        let mut at = |m: &mut Mac, t: u64| {
+            s.reset(reg.count(), 0);
+            m.sample_smc(&mut s, t);
+            s.get(m.id.p_disp)
+        };
+        let first = at(&mut m, 100 * SEC);
+        assert_ne!(first, crate::series::MISSING);
+        assert_eq!(m.p_disp_ns, 100 * SEC);
+        // Marker value proves SMC is not re-read during the 5 s hold window
+        m.p_disp_last = Some(3.7);
+        for t in [101, 102, 103, 104] {
+            assert_eq!(at(&mut m, t * SEC), 37, "held at {t} s");
+        }
+        let _again = at(&mut m, 105 * SEC);
+        assert_eq!(m.p_disp_ns, 105 * SEC);
+        // Failed read reports MISSING rather than stale watts
+        m.p_disp_last = None;
+        assert_eq!(at(&mut m, 106 * SEC), crate::series::MISSING);
+    }
+
+    /// Thermal pressure caches the last state and serves it via `notify_check`.
+    #[test]
+    fn thermal_pressure_notify_check_caches_value() {
+        let mut reg = Registry::new();
+        let mut m = Mac::new(&mut reg).expect("collector");
+        if m.thermal_token.is_none() {
+            return;
+        }
+        let mut s = Sample::new();
+        s.reset(reg.count(), 0);
+        m.sample_thermal(&mut s);
+        let first = s.get(m.id.thermal);
+        assert_ne!(first, crate::series::MISSING);
+        assert_eq!(m.thermal_last, Some(first));
+        // Second immediate tick hits the zero-IPC notify_check unchanged path
+        s.reset(reg.count(), 0);
+        m.sample_thermal(&mut s);
+        assert_eq!(s.get(m.id.thermal), first);
     }
 
     #[test]
