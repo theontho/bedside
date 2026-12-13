@@ -7,6 +7,7 @@ brew install theontho/tap/bedside           # macOS and Linux (Homebrew)
 cargo install bedside                       # any platform, builds from source
 scoop bucket add theontho https://github.com/theontho/scoop-bucket
 scoop install bedside                       # Windows (Scoop)
+winget install theontho.bedside             # Windows (winget; manifests in packaging/winget/)
 ```
 
 On Linux, signed apt, dnf and pacman repositories (x86_64 and arm64,
@@ -98,13 +99,32 @@ On macOS, a binary downloaded with a browser is quarantined; clear that with
 `xattr -d com.apple.quarantine bedside` before running it (archives fetched
 with curl or `gh release download` are not quarantined).
 
-On Windows the archive is a `.zip` holding `bedside.exe`. In PowerShell
+On Windows, [install.ps1](install.ps1) downloads the matching release
+`.zip` (`x86_64-pc-windows-msvc` or `aarch64-pc-windows-msvc`), verifies
+it against `SHA256SUMS`, installs `bedside.exe` into
+`%LOCALAPPDATA%\bedside\bin`, and adds that directory to your User
+`PATH`:
+
+```powershell
+# latest release (adds %LOCALAPPDATA%\bedside\bin to User PATH)
+.\install.ps1
+
+# also enable and start the per-user daemon (or add -System from an Administrator shell for a headless Windows Service)
+.\install.ps1 -Service
+.\install.ps1 -Service -System
+
+# daemon-only lite build, specific version, or build from a local git checkout
+.\install.ps1 -Lite -Version 0.4.0
+.\install.ps1 -FromSource -Service
+```
+
+To extract a downloaded `.zip` archive by hand in PowerShell
 (`$v` is the version, `x86_64` or `aarch64` the machine):
 
 ```powershell
-$v = "0.3.0"; $t = "x86_64-pc-windows-msvc"
+$v = "0.4.0"; $t = "x86_64-pc-windows-msvc"
 Expand-Archive "bedside-$v-$t.zip" .
-$dir = "$env:LOCALAPPDATA\Programs\bedside"
+$dir = "$env:LOCALAPPDATA\bedside\bin"
 New-Item -ItemType Directory -Force $dir | Out-Null
 Copy-Item "bedside-$v-$t\bedside.exe" $dir
 # add $dir to your PATH once (new terminals pick it up)
@@ -161,8 +181,9 @@ alike (docs/FEATURES.md, "Encryption in `net`").
 
 The archive's directory is `bedside-lite-<version>-<target>` and the binary
 in it is still `bedside`, so it installs the same way as above and in
-place of the full one. Package managers (Homebrew, Scoop, apt, dnf, pacman)
-and `install.sh` always install the full build. From source:
+place of the full one. Package managers (Homebrew, Scoop, winget, apt, dnf, pacman)
+and `install.sh` always install the full build (`install.ps1 -Lite` installs
+the lite build on Windows). From source:
 `cargo install bedside --no-default-features --features storage,net,alerts`.
 
 ## Build from source
@@ -178,8 +199,8 @@ cargo test --workspace           # the tests of all three crates
 `install.sh [PREFIX]` installs into another prefix. By hand:
 `cargo build --release` and `install -m 0755 target/release/bedside ~/.local/bin/`.
 
-On Windows, `cargo build --release` gives `target\release\bedside.exe`; copy
-it to a folder on your `PATH`. From Linux it cross-compiles with
+On Windows, `.\install.ps1 -FromSource` (or `cargo build --release`) builds
+`target\release\bedside.exe`; copy it to a folder on your `PATH`. From Linux it cross-compiles with
 `rustup target add x86_64-pc-windows-gnu` and MinGW-w64
 (`cargo build --release --target x86_64-pc-windows-gnu`). Run the TUI in
 Windows Terminal or any console with VT support (Windows 10 or newer).
@@ -247,16 +268,40 @@ restarts the daemon on it. The files it installs (or copy them by hand):
   replaced by your home directory, then
   `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.theontho.bedside.plist`.
   The log goes to `~/Library/Logs/bedside.log`.
-- Windows: a Task Scheduler task named `bedside`, from
-  [contrib/bedside-task.xml](contrib/bedside-task.xml) with `@BIN@` replaced
-  by the path of `bedside.exe`, `@USER@` by your account (name or SID) and
-  `@LOG@` by the log file's path, registered with
-  `schtasks /Create /TN bedside /XML bedside-task.xml`. It runs at boot and
-  at logon as you, without a stored password (S4U), and is restarted if it
-  stops. `enable` keeps the file and the log, `bedside.log` (`daemon --log`;
-  kept under 1 MiB, the previous one as `bedside.log.1`), in
-  `%LOCALAPPDATA%\bedside`. Windows cannot replace a running `bedside.exe`:
-  run `bedside service disable` before updating it, then `enable` again.
+- Windows (per-user Scheduled Task, default): a Task Scheduler task named
+  `bedside`, from [contrib/bedside-task.xml](contrib/bedside-task.xml) with
+  `@BIN@` replaced by the path of `bedside.exe`, `@USER@` by your account
+  (name or SID) and `@LOG@` by the log file's path, registered with
+  `schtasks /Create /TN bedside /XML bedside-task.xml`. It runs as you
+  without a stored password (S4U) and is restarted if it stops. `enable`
+  keeps the file and the log, `bedside.log` (`daemon --log`; kept under
+  1 MiB, the previous one as `bedside.log.1`), in `%LOCALAPPDATA%\bedside`.
+  Windows cannot replace a running `bedside.exe`: run
+  `bedside service disable` before updating it, then `enable` again.
+- Windows (headless Windows Service, `--system`): for headless Windows
+  servers that should collect metrics immediately after reboot with no
+  interactive login, run from an elevated Administrator shell:
+
+  ```powershell
+  bedside service enable --system             # register and start native Windows Service `bedside`
+  bedside service status --system             # service state, start type, pipe and data paths
+  bedside service disable --system            # stop the service and set start type to disabled
+  bedside service enable --system --dry-run   # print the sc.exe steps only
+  ```
+
+  This registers a native Windows Service (`bedside`, running
+  `bedside.exe daemon --windows-service`) under `LocalSystem` with automatic
+  boot startup, SCM failure recovery (restart after 60 s), and clean
+  shutdown on stop or machine reboot. By default it keeps its config, store
+  and `bedside.log` in `%ProgramData%\bedside` and serves local
+  Administrators on `\\.\pipe\bedside-system` (pass `--config`, `--data` or
+  `--socket` to `service enable --system` to override them; query it locally
+  with `bedside status --socket \\.\pipe\bedside-system`). To remove the
+  service completely after disabling it, run `sc.exe delete bedside`.
+
+Manifest templates for Homebrew, Scoop (`packaging/scoop/bedside.json`),
+winget (`packaging/winget/`) and pacman are rendered for a release with
+`packaging/render.sh VERSION OUTDIR`.
 
 Only one daemon can use a data directory at a time; `<data>/lock` enforces
 this. For tests, use `--data DIR --socket PATH`.

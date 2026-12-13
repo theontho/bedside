@@ -4,13 +4,15 @@
 #
 #   packaging/render.sh 0.2.0 OUTDIR
 #
-#   OUTDIR/homebrew/Formula/bedside.rb          -> github.com/theontho/homebrew-tap
-#   OUTDIR/scoop/bucket/bedside.json            -> github.com/theontho/scoop-bucket
-#   OUTDIR/pacman/bedside-bin/PKGBUILD          -> packaging/repos.sh (our pacman repository)
+#   OUTDIR/homebrew/Formula/bedside.rb                     -> github.com/theontho/homebrew-tap
+#   OUTDIR/scoop/bucket/bedside.json                       -> github.com/theontho/scoop-bucket
+#   OUTDIR/winget/manifests/t/theontho/bedside/VERSION/    -> github.com/microsoft/winget-pkgs
+#   OUTDIR/pacman/bedside-bin/PKGBUILD                     -> packaging/repos.sh (our pacman repository)
 #
 # SHA256SUMS is read from the release, or from $SUMS if set (a local file).
 set -euo pipefail
 
+here=$(cd "$(dirname "$0")" && pwd)
 version=${1:?usage: render.sh VERSION OUTDIR}
 out=${2:?usage: render.sh VERSION OUTDIR}
 repo=theontho/bedside
@@ -81,44 +83,33 @@ end
 EOF
 
 # --------------------------------------------------------------------- Scoop
-mkdir -p "$out/scoop/bucket"
-cat >"$out/scoop/bucket/bedside.json" <<EOF
-{
-    "version": "$version",
-    "description": "$desc",
-    "homepage": "$homepage",
-    "license": "MIT",
-    "architecture": {
-        "64bit": {
-            "url": "$base/$win_x86.zip",
-            "hash": "$(sha "$win_x86.zip")",
-            "extract_dir": "$win_x86"
-        },
-        "arm64": {
-            "url": "$base/$win_arm.zip",
-            "hash": "$(sha "$win_arm.zip")",
-            "extract_dir": "$win_arm"
-        }
-    },
-    "bin": "bedside.exe",
-    "checkver": "github",
-    "autoupdate": {
-        "architecture": {
-            "64bit": {
-                "url": "https://github.com/$repo/releases/download/v\$version/bedside-\$version-x86_64-pc-windows-msvc.zip",
-                "extract_dir": "bedside-\$version-x86_64-pc-windows-msvc"
-            },
-            "arm64": {
-                "url": "https://github.com/$repo/releases/download/v\$version/bedside-\$version-aarch64-pc-windows-msvc.zip",
-                "extract_dir": "bedside-\$version-aarch64-pc-windows-msvc"
-            }
-        },
-        "hash": {
-            "url": "\$baseurl/SHA256SUMS"
-        }
-    }
+sha_win_x86=$(sha "$win_x86.zip")
+sha_win_arm=$(sha "$win_arm.zip")
+sha_win_x86_upper=$(printf '%s' "$sha_win_x86" | tr '[:lower:]' '[:upper:]')
+sha_win_arm_upper=$(printf '%s' "$sha_win_arm" | tr '[:lower:]' '[:upper:]')
+
+render_template() {
+	sed \
+		-e "s|@VERSION@|$version|g" \
+		-e "s|@DESC@|$desc|g" \
+		-e "s|@HOMEPAGE@|$homepage|g" \
+		-e "s|@REPO@|$repo|g" \
+		-e "s|@SHA256_X64@|$sha_win_x86|g" \
+		-e "s|@SHA256_ARM64@|$sha_win_arm|g" \
+		-e "s|@SHA256_X64_UPPER@|$sha_win_x86_upper|g" \
+		-e "s|@SHA256_ARM64_UPPER@|$sha_win_arm_upper|g" \
+		"$1" >"$2"
 }
-EOF
+
+mkdir -p "$out/scoop/bucket"
+render_template "$here/scoop/bedside.json" "$out/scoop/bucket/bedside.json"
+
+# -------------------------------------------------------------------- Winget
+wdir="$out/winget/manifests/t/theontho/bedside/$version"
+mkdir -p "$wdir"
+for f in theontho.bedside.yaml theontho.bedside.installer.yaml theontho.bedside.locale.en-US.yaml; do
+	render_template "$here/winget/$f" "$wdir/$f"
+done
 
 # -------------------------------------------------------------------- pacman
 # built into the signed pacman repository by packaging/repos.sh
@@ -154,4 +145,4 @@ package() {
     install -Dm644 /dev/stdin "\$pkgdir/usr/lib/systemd/user/bedside.service"
 }
 EOF
-echo "wrote $out/{homebrew,scoop,pacman}"
+echo "wrote $out/{homebrew,scoop,winget,pacman}"

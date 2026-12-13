@@ -316,7 +316,13 @@ impl Drop for Sd {
 impl Sd {
     fn owner_only() -> io::Result<Sd> {
         let sid = super::my_sid().ok_or_else(|| io::Error::other("cannot read this user's SID"))?;
-        let sddl = super::wide(format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})"));
+        let sddl = super::wide(if sid == "S-1-5-18" {
+            // When the daemon runs as LocalSystem (Windows Service), allow
+            // local Administrators to reach its named pipe as well.
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)".to_string()
+        } else {
+            format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})")
+        });
         let mut sd = null_mut();
         // SAFETY: sddl is NUL-terminated; sd receives a LocalAlloc'd block.
         if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut()) } == 0 {

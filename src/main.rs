@@ -95,7 +95,7 @@ usage: bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (default); -
               [--tz local|host|UTC|ZONE]               the zone of days and times (config: tz)
        bedside --version | --help
        bedside daemon [--interval SECONDS]                collector + read-only API
-              [--log FILE]                             messages to FILE, not stderr (the service's)
+              [--log FILE] [--windows-service]         messages to FILE; SCM mode on Windows
        bedside status                                     daemon and storage status
        bedside reload                                     the daemon re-reads [retention], [budget]
                                                        and [alerts] (or SIGHUP)
@@ -128,8 +128,9 @@ usage: bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (default); -
                                                        themselves ([discovery] advertise)
        bedside import-btop [--from PATH] [--theme NAME] [--dry-run]
                                                        import btop.conf + theme into config.toml
-       bedside service enable | disable | status | helper-plist [--dry-run]
-                                                       run the daemon as a user service (opt-in)
+       bedside service enable | disable | status | helper-plist [--system] [--dry-run]
+                                                       run the daemon as a user service (or --system
+                                                       headless Windows Service)
        bedside macos-helper [--socket PATH] [--uid UID] [--gid GID]
                                                        optional read-only root helper (macOS)
        bedside report-issue [--output PATH] [--json] [--logs N] [--no-redact]
@@ -258,6 +259,8 @@ const OPTIONS: &[(&str, Val)] = &[
     ("--defaults", Val::Flag),
     ("--stdio", Val::Flag),
     ("--dry-run", Val::Flag),
+    ("--system", Val::Flag),
+    ("--windows-service", Val::Flag),
     ("--target", Val::Text("SIZE|auto|off")),
     ("--from", Val::Text("PATH")),
     ("--theme", Val::Text("NAME")),
@@ -298,7 +301,7 @@ const COMMANDS: &[Cmd] = &[
         ],
         0,
     ),
-    cmd("daemon", false, &["--interval", "--log"], 0),
+    cmd("daemon", false, &["--interval", "--log", "--windows-service"], 0),
     cmd("status", false, &[], 0),
     cmd("reload", false, &[], 0),
     cmd("storage", false, &["--target", "--dry-run"], 0),
@@ -316,7 +319,7 @@ const COMMANDS: &[Cmd] = &[
     cmd("connect", false, &["--stdio"], 0),
     cmd("token", false, &[], 2),
     cmd("discover", false, &["--json"], 0),
-    cmd("service", false, &["--dry-run"], 1),
+    cmd("service", false, &["--dry-run", "--system"], 1),
     cmd("report-issue", true, &["--output", "--json", "--logs", "--no-redact"], 0),
     Cmd { name: "import-btop", common: false, host: false, own: &["--config", "--from", "--theme", "--dry-run"], args: 0 },
     Cmd { name: "macos-helper", common: false, host: false, own: &["--socket", "--uid", "--gid"], args: 0 },
@@ -576,16 +579,41 @@ fn main() {
             {
                 elog!("cannot log to {p}: {e}");
             }
-            #[cfg(windows)]
-            win::console::detach_if_alone();
-            if daemon::main(&cfg).is_err() {
-                exit(1);
+            if args.flag("--windows-service") {
+                #[cfg(windows)]
+                {
+                    if let Err(e) = win::service::run_service(&cfg) {
+                        elog!("{e}");
+                        exit(1);
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    eprintln!("bedside daemon: --windows-service is only supported on Windows");
+                    exit(2);
+                }
+            } else {
+                #[cfg(windows)]
+                win::console::detach_if_alone();
+                if daemon::main(&cfg).is_err() {
+                    exit(1);
+                }
             }
             Ok(())
         }
         "show" => show::run(&cfg, host, args.opt("-n"), false),
         "tail" => show::run(&cfg, host, args.opt("-n"), true),
-        "service" => service::run(&cfg, pos.get(1).map(String::as_str), args.flag("--dry-run")),
+        "service" => service::run(
+            &cfg,
+            pos.get(1).map(String::as_str),
+            service::Opts {
+                dry_run: args.flag("--dry-run"),
+                system: args.flag("--system"),
+                config: args.opt("--config").map(str::to_string),
+                data: args.opt("--data").map(str::to_string),
+                socket: args.opt("--socket").map(str::to_string),
+            },
+        ),
         "summary" => report::summary(&cfg, host, args.opt("--since"), args.flag("--json")),
         #[cfg(feature = "jobs")]
         "jobs" => report::jobs(&cfg, host, args.opt("--since"), args.opt("--by"), args.flag("--json")),
@@ -745,8 +773,13 @@ mod tests {
             "import-btop --config C",
             "service enable",
             "service enable --dry-run",
+            "service enable --system",
+            "service enable --system --dry-run",
+            "service disable --system",
+            "service status --system",
             "service helper-plist",
             "service",
+            "daemon --windows-service",
             "macos-helper --socket /var/run/bedside-helper.sock --gid 20",
             "macos-helper --uid 501 --gid 20",
             "report-issue",
@@ -785,6 +818,8 @@ mod tests {
             ("jobs --live", "--live does not apply"),
             ("export --by repo", "--by does not apply"),
             ("service enable --apply", "--apply does not apply"),
+            ("service enable --windows-service", "--windows-service does not apply"),
+            ("status --system", "--system does not apply"),
             ("token list --host h", "--host does not apply"),
             ("import-btop --data D", "--data does not apply"),
             ("macos-helper --config C", "--config does not apply"),

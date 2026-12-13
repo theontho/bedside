@@ -85,6 +85,11 @@ pub fn stopping() -> bool {
     STOP.load(Ordering::Acquire)
 }
 
+#[cfg(windows)]
+pub fn request_stop() {
+    STOP.store(true, Ordering::Release);
+}
+
 /// Exclusive lock on <data>/lock (held for the life of the returned file).
 pub fn lock_data_dir(cfg: &Config) -> io::Result<File> {
     sys::mkdirp(&cfg.data_dir)?;
@@ -583,7 +588,7 @@ impl<'a> Daemon<'a> {
         }
     }
 
-    pub fn run(&mut self) -> io::Result<()> {
+    pub fn run(&mut self, on_ready: impl FnOnce()) -> io::Result<()> {
         let now = sys::now();
         self.db.recover(&mut self.reg, now)?;
         // retention and budgets as configured now, not only from the next seal
@@ -617,6 +622,7 @@ impl<'a> Daemon<'a> {
         self.col.sample(&mut self.reg, &mut self.sample);
         self.build_info();
         self.last_info_ns = sys::mono_ns();
+        on_ready();
         let iv = sample_period_ns(self.cfg);
         let mut next_ns = sys::now_ns().div_euclid(iv) * iv + iv;
         let mut pfds: Vec<crate::sys::PollFd> = Vec::new();
@@ -873,6 +879,10 @@ fn interval_text(cfg: &Config) -> String {
 }
 
 pub fn main(cfg: &Config) -> io::Result<()> {
+    run_with_ready(cfg, || {})
+}
+
+pub fn run_with_ready(cfg: &Config, on_ready: impl FnOnce()) -> io::Result<()> {
     install_signals();
     let mut d = Daemon::new(cfg).inspect_err(|e| {
         if e.kind() == ErrorKind::AddrInUse {
@@ -893,7 +903,7 @@ pub fn main(cfg: &Config) -> io::Result<()> {
         elog!("TCP API auth: {}", d.auth_mode().name());
     }
     crate::features::collector_start(cfg);
-    d.run()?;
+    d.run(on_ready)?;
     elog!("stopping after {} samples (avg {} us/sample)", d.ticks, d.sample_ns_total.checked_div(d.ticks).unwrap_or(0) / 1000);
     Ok(())
 }

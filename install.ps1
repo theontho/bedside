@@ -1,0 +1,352 @@
+<#
+.SYNOPSIS
+    Install bedside on Windows from a GitHub Release archive or a local source checkout.
+
+.DESCRIPTION
+    Downloads the latest (or specified) release zip for this Windows architecture
+    (x86_64-pc-windows-msvc or aarch64-pc-windows-msvc), verifies its SHA-256
+    checksum against SHA256SUMS, and installs bedside.exe into PREFIX\bin
+    (default: %LOCALAPPDATA%\bedside\bin). Adds PREFIX\bin to the User PATH
+    unless -NoPath is set.
+
+    With -FromSource, builds from a local git checkout with
+    `cargo build --release --locked` (matching ./install.sh).
+
+    With -Service, installs and starts the daemon via `bedside.exe service enable`
+    (per-user Task Scheduler task by default, or add -System from an elevated
+    Administrator shell for a headless native Windows Service).
+
+.PARAMETER Version
+    Release version to install (e.g. "0.4.0", "v0.4.0", or "latest"). Default: "latest".
+
+.PARAMETER Prefix
+    Installation prefix directory. bedside.exe is installed to PREFIX\bin\bedside.exe.
+    Default: "$env:LOCALAPPDATA\bedside".
+
+.PARAMETER Lite
+    Install the daemon-only bedside-lite build instead of the full build.
+
+.PARAMETER FromSource
+    Build from the local source checkout via cargo instead of downloading a release zip.
+
+.PARAMETER Service
+    After installing, run `bedside.exe service enable` (or `--system` with -System).
+
+.PARAMETER System
+    With -Service, register and start the headless Windows Service (LocalSystem,
+    runs at boot before login; requires an elevated Administrator shell).
+
+.PARAMETER NoPath
+    Do not add PREFIX\bin to the User PATH environment variable.
+
+.PARAMETER Help
+    Show this usage summary and exit.
+
+.EXAMPLE
+    .\install.ps1
+    .\install.ps1 -Service
+    .\install.ps1 -Version 0.4.0 -Lite -Service -System
+    .\install.ps1 -FromSource -Service
+#>
+[CmdletBinding()]
+param(
+    [string]$Version = "latest",
+    [string]$Prefix = "",
+    [switch]$Lite,
+    [switch]$FromSource,
+    [switch]$Service,
+    [switch]$System,
+    [switch]$NoPath,
+    [switch]$Help
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+if ($Help) {
+    if ($MyInvocation.MyCommand.Path) {
+        Get-Help $MyInvocation.MyCommand.Path -Detailed
+    } else {
+        Write-Host "usage: install.ps1 [-Version VERSION] [-Prefix DIR] [-Lite] [-FromSource] [-Service [-System]] [-NoPath] [-Help]"
+    }
+    exit 0
+}
+
+if ($System -and -not $Service) {
+    throw "-System requires -Service (use: .\install.ps1 -Service -System)"
+}
+
+$Repo = "theontho/bedside"
+$Headers = @{ "User-Agent" = "bedside-installer" }
+$WebParams = @{ Headers = $Headers }
+if ($PSVersionTable.PSVersion.Major -lt 6) {
+    $WebParams["UseBasicParsing"] = $true
+}
+
+# Ensure TLS 1.2 is enabled on Windows PowerShell 5.1.
+try {
+    $tls12 = [System.Net.SecurityProtocolType]::Tls12
+    if (([System.Net.ServicePointManager]::SecurityProtocol -band $tls12) -eq 0) {
+        [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor $tls12
+    }
+} catch {
+    # PowerShell 7+ / .NET Core manages TLS automatically.
+}
+
+function Get-BedsideTarget {
+    $arch = $null
+    try {
+        $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+    } catch {
+        $arch = $env:PROCESSOR_ARCHITEW6432
+        if (-not $arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
+    }
+    switch -Regex ($arch) {
+        '^(X64|AMD64)$' { return "x86_64-pc-windows-msvc" }
+        '^Arm64$'       { return "aarch64-pc-windows-msvc" }
+        default         { throw "Unsupported Windows architecture: $arch (supported: x86_64, aarch64)" }
+    }
+}
+
+function Resolve-BedsideVersion {
+    param([string]$Requested)
+    if (-not $Requested -or $Requested -eq "latest") {
+        $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" @WebParams
+        if (-not $release.tag_name) {
+            throw "Could not determine latest release tag from GitHub"
+        }
+        return ($release.tag_name -replace '^v', '')
+    }
+    return ($Requested -replace '^v', '')
+}
+
+function Assert-Sha256Match {
+    param(
+        [string]$FilePath,
+        [string]$SumsPath,
+        [string]$FileName
+    )
+    $expected = $null
+    foreach ($line in (Get-Content -Path $SumsPath)) {
+        if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') {
+            if ($Matches[2] -eq $FileName) {
+                $expected = $Matches[1].ToLowerInvariant()
+                break
+            }
+        }
+    }
+    if (-not $expected) {
+        throw "No SHA-256 entry for $FileName in SHA256SUMS"
+    }
+    $actual = (Get-FileHash -Path $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $expected) {
+        throw "SHA-256 mismatch for ${FileName}: expected $expected, got $actual"
+    }
+}
+
+function Add-ToPath {
+    param(
+        [string]$Dir,
+        [ValidateSet("User", "Machine")]
+        [string]$Scope = "User"
+    )
+    $norm = $Dir.Trim().TrimEnd('\')
+    $current = [Environment]::GetEnvironmentVariable("Path", $Scope)
+    $entries = @()
+    if ($current) {
+        $entries = @($current -split ';' | Where-Object { $_ -and $_.Trim() -ne "" })
+    }
+    $exists = $false
+    foreach ($entry in $entries) {
+        if ($entry.Trim().TrimEnd('\').Equals($norm, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $exists = $true
+            break
+        }
+    }
+    if (-not $exists) {
+        $updated = if ($entries.Count -gt 0) { ($entries + $Dir) -join ';' } else { $Dir }
+        [Environment]::SetEnvironmentVariable("Path", $updated, $Scope)
+        Write-Host "added $Dir to $Scope PATH (new terminals pick it up)"
+    }
+    # Also add to the current session PATH so `bedside` works immediately.
+    $sessionEntries = @($env:Path -split ';' | Where-Object { $_ -and $_.Trim() -ne "" })
+    $inSession = $false
+    foreach ($entry in $sessionEntries) {
+        if ($entry.Trim().TrimEnd('\').Equals($norm, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $inSession = $true
+            break
+        }
+    }
+    if (-not $inSession) {
+        $env:Path = if ($env:Path) { "$Dir;$env:Path" } else { $Dir }
+    }
+}
+
+function Assert-SafeSystemPrefix {
+    param([string]$PathToCheck)
+    $full = [System.IO.Path]::GetFullPath($PathToCheck).TrimEnd('\')
+    $unsafeRoots = @(
+        $env:USERPROFILE,
+        $env:LOCALAPPDATA,
+        $env:APPDATA,
+        $env:TEMP,
+        $env:TMP
+    ) | Where-Object { $_ -and $_.Trim() -ne "" }
+    foreach ($root in $unsafeRoots) {
+        $nr = [System.IO.Path]::GetFullPath($root).TrimEnd('\')
+        if ($full.Equals($nr, [System.StringComparison]::OrdinalIgnoreCase) -or
+            $full.StartsWith("$nr\", [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing to install a LocalSystem service under user-writable path '$full'. Use a machine-wide path such as 'C:\Program Files\bedside'."
+        }
+    }
+    if ($full -match '(?i)^[A-Z]:\\Users(\\|$)') {
+        throw "Refusing to install a LocalSystem service under user profile directory '$full'. Use a machine-wide path such as 'C:\Program Files\bedside'."
+    }
+}
+
+function Stop-RunningServiceIfNeeded {
+    param([switch]$UseSystem)
+    if ($UseSystem) {
+        & sc.exe stop bedside *> $null
+        for ($i = 0; $i -lt 25; $i++) {
+            $q = & sc.exe query bedside 2>&1
+            if ($LASTEXITCODE -ne 0 -or ($q -join "`n") -match 'STOPPED') {
+                break
+            }
+            Start-Sleep -Milliseconds 200
+        }
+    } else {
+        & schtasks.exe /End /TN bedside *> $null
+        Start-Sleep -Milliseconds 300
+    }
+}
+
+if (-not $Prefix) {
+    if ($System) {
+        $progFiles = $env:ProgramFiles
+        if (-not $progFiles) {
+            $progFiles = "C:\Program Files"
+        }
+        $Prefix = Join-Path $progFiles "bedside"
+    } else {
+        $localAppData = $env:LOCALAPPDATA
+        if (-not $localAppData) {
+            $localAppData = Join-Path $env:USERPROFILE "AppData\Local"
+        }
+        $Prefix = Join-Path $localAppData "bedside"
+    }
+} elseif ($System) {
+    Assert-SafeSystemPrefix -PathToCheck $Prefix
+}
+
+$BinDir = Join-Path $Prefix "bin"
+$DestExe = Join-Path $BinDir "bedside.exe"
+
+$TempDir = $null
+try {
+    if ($FromSource) {
+        $repoRoot = $PSScriptRoot
+        if (-not $repoRoot -or -not (Test-Path (Join-Path $repoRoot "Cargo.toml"))) {
+            $repoRoot = (Get-Location).Path
+        }
+        if (-not (Test-Path (Join-Path $repoRoot "Cargo.toml"))) {
+            throw "-FromSource requires running from a bedside checkout containing Cargo.toml"
+        }
+        $cargoArgs = @("build", "--release", "--locked")
+        if ($Lite) {
+            $cargoArgs += @("--no-default-features", "--features", "storage,net,alerts")
+        }
+        Push-Location $repoRoot
+        try {
+            & cargo @cargoArgs
+            if ($LASTEXITCODE -ne 0) {
+                throw "cargo build failed with exit code $LASTEXITCODE"
+            }
+        } finally {
+            Pop-Location
+        }
+        $targetDir = $env:CARGO_TARGET_DIR
+        if (-not $targetDir) {
+            $outDir = Join-Path $repoRoot "target\release"
+        } elseif ([System.IO.Path]::IsPathRooted($targetDir)) {
+            $outDir = Join-Path $targetDir "release"
+        } else {
+            $outDir = Join-Path (Join-Path $repoRoot $targetDir) "release"
+        }
+        $SourceExe = Join-Path $outDir "bedside.exe"
+        if (-not (Test-Path $SourceExe)) {
+            throw "Expected built binary at $SourceExe"
+        }
+    } else {
+        $target = Get-BedsideTarget
+        $ver = Resolve-BedsideVersion -Requested $Version
+        $pkg = if ($Lite) { "bedside-lite" } else { "bedside" }
+        $stem = "$pkg-$ver-$target"
+        $zipName = "$stem.zip"
+        $baseUrl = "https://github.com/$Repo/releases/download/v$ver"
+
+        $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("bedside-install-" + [System.Guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
+
+        $zipPath = Join-Path $TempDir $zipName
+        $sumsPath = Join-Path $TempDir "SHA256SUMS"
+        $extractDir = Join-Path $TempDir "extract"
+
+        Write-Host "downloading $zipName..."
+        Invoke-WebRequest -Uri "$baseUrl/$zipName" -OutFile $zipPath @WebParams
+        Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS" -OutFile $sumsPath @WebParams
+
+        Assert-Sha256Match -FilePath $zipPath -SumsPath $sumsPath -FileName $zipName
+        Write-Host "verified SHA-256 for $zipName"
+
+        Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+        $SourceExe = Join-Path (Join-Path $extractDir $stem) "bedside.exe"
+        if (-not (Test-Path $SourceExe)) {
+            $SourceExe = Join-Path $extractDir "bedside.exe"
+        }
+        if (-not (Test-Path $SourceExe)) {
+            throw "bedside.exe was not found inside $zipName"
+        }
+    }
+
+    New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
+
+    if ($Service -and (Test-Path $DestExe)) {
+        Stop-RunningServiceIfNeeded -UseSystem:$System
+    }
+
+    $stagedExe = "$DestExe.new"
+    Copy-Item -Path $SourceExe -Destination $stagedExe -Force
+    try {
+        Move-Item -Path $stagedExe -Destination $DestExe -Force
+    } catch {
+        Remove-Item -Path $stagedExe -Force -ErrorAction SilentlyContinue
+        throw "Could not replace $DestExe (it may be running). Stop the daemon first ('bedside service disable' or 'bedside service disable --system') and re-run install.ps1. Details: $($_.Exception.Message)"
+    }
+    Write-Host "installed $DestExe"
+
+    if (-not $NoPath) {
+        $pathScope = if ($System) { "Machine" } else { "User" }
+        Add-ToPath -Dir $BinDir -Scope $pathScope
+    }
+
+    & $DestExe --version
+    if ($LASTEXITCODE -ne 0) {
+        throw "$DestExe --version failed with exit code $LASTEXITCODE"
+    }
+
+    if ($Service) {
+        $svcArgs = @("service", "enable")
+        if ($System) {
+            $svcArgs += "--system"
+        }
+        & $DestExe @svcArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "$DestExe $($svcArgs -join ' ') failed with exit code $LASTEXITCODE"
+        }
+    }
+} finally {
+    if ($TempDir -and (Test-Path $TempDir)) {
+        Remove-Item -Path $TempDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
