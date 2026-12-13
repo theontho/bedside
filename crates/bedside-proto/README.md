@@ -23,8 +23,11 @@ proto::query_frame(&mut out, 1_800_000_000, 1_800_003_600, 60, &["cpu", "mem.use
 // let history = proto::decode_history(&payload)?;
 ```
 
-`series` names the series (`series::CPU`, `series::fs_avail("root")`)
-and gives their units (`series::unit`); `info::Info` reads the info keys
+`series` names the series (`series::CPU`, `series::fs_avail("root")`),
+gives their units (`series::unit`), and classifies them by group
+(`series::group`, `series::SeriesGroup`) and power-rail role
+(`series::power_role`, `series::PowerRole`, `series::is_power`,
+`series::is_whole_system_power`); `info::Info` reads the info keys
 typed (`cores()`, `boot()`, `os()`, `gpus()`, `filesystems()`,
 `home_filesystem()`, `interval_duration()`); `RSeries::bucket(i)` gives a
 history bucket's n, min, avg and max in real units, `RFrame::buckets(name)`
