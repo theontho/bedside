@@ -44,11 +44,11 @@ impl ProcTable {
     }
 
     /// struct kinfo_proc (LP64, arm64 and x86_64): 648 bytes;
-    /// kp_proc.p_starttime (timeval) at 0, p_pid at 40, kp_eproc.e_ppid at 560.
+    /// kp_proc.p_starttime (timeval) at 0, p_pid at 40, p_comm[17] at 243,
+    /// kp_eproc.e_ppid at 560.
     #[cfg(target_os = "macos")]
-    pub(crate) fn load(&mut self) -> bool {
+    fn load_raw(&mut self) -> Option<usize> {
         const KP: usize = 648;
-        self.procs.clear();
         let mut mib = [1 as libc::c_int, 14, 0]; // CTL_KERN, KERN_PROC, KERN_PROC_ALL
         let sysctl = |mib: &mut [libc::c_int; 3], buf: *mut libc::c_void, len: &mut usize| unsafe {
             libc::sysctl(mib.as_mut_ptr(), 3, buf, len, std::ptr::null_mut(), 0)
@@ -57,7 +57,7 @@ impl ProcTable {
             let mut need = 0usize;
             if self.raw.len() < 64 * KP {
                 if sysctl(&mut mib, std::ptr::null_mut(), &mut need) != 0 {
-                    return false;
+                    return None;
                 }
                 self.raw.resize(need + need / 4 + 16 * KP, 0);
             }
@@ -66,22 +66,50 @@ impl ProcTable {
                 // ENOMEM: the table grew past the buffer
                 need = 0;
                 if sysctl(&mut mib, std::ptr::null_mut(), &mut need) != 0 {
-                    return false;
+                    return None;
                 }
                 let n = (need + need / 4).max(self.raw.len() * 2);
                 self.raw.resize(n, 0);
                 continue;
             }
-            let rd32 = |r: &[u8], o: usize| i32::from_le_bytes(r[o..o + 4].try_into().unwrap());
-            for r in self.raw[..len].as_chunks::<KP>().0 {
-                let sec = i64::from_le_bytes(r[0..8].try_into().unwrap());
-                let usec = rd32(r, 8);
-                self.procs.push(ProcEntry { pid: rd32(r, 40), ppid: rd32(r, 560), start_us: (sec.max(0) as u64) * 1_000_000 + usec.max(0) as u64 });
-            }
-            self.procs.sort_unstable_by_key(|p| (p.ppid, p.pid));
-            return true;
+            return Some(len);
         }
-        false
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn load(&mut self) -> bool {
+        const KP: usize = 648;
+        self.procs.clear();
+        let Some(len) = self.load_raw() else { return false };
+        let rd32 = |r: &[u8], o: usize| i32::from_le_bytes(r[o..o + 4].try_into().unwrap());
+        for r in self.raw[..len].as_chunks::<KP>().0 {
+            let sec = i64::from_le_bytes(r[0..8].try_into().unwrap());
+            let usec = rd32(r, 8);
+            self.procs.push(ProcEntry { pid: rd32(r, 40), ppid: rd32(r, 560), start_us: (sec.max(0) as u64) * 1_000_000 + usec.max(0) as u64 });
+        }
+        self.procs.sort_unstable_by_key(|p| (p.ppid, p.pid));
+        true
+    }
+
+    /// Snapshot the macOS process table, passing `(pid, ppid, start_us, p_comm)`
+    /// for each entry directly from `kinfo_proc` without per-pid `proc_name`
+    /// syscalls.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn visit_comm(&mut self, mut f: impl FnMut(i32, i32, u64, &[u8])) -> bool {
+        const KP: usize = 648;
+        const P_COMM: usize = 243;
+        const MAXCOMLEN: usize = 16;
+        let Some(len) = self.load_raw() else { return false };
+        let rd32 = |r: &[u8], o: usize| i32::from_le_bytes(r[o..o + 4].try_into().unwrap());
+        for r in self.raw[..len].as_chunks::<KP>().0 {
+            let sec = i64::from_le_bytes(r[0..8].try_into().unwrap());
+            let usec = rd32(r, 8);
+            let comm_raw = &r[P_COMM..P_COMM + MAXCOMLEN];
+            let end = comm_raw.iter().position(|&b| b == 0).unwrap_or(MAXCOMLEN);
+            f(rd32(r, 40), rd32(r, 560), (sec.max(0) as u64) * 1_000_000 + usec.max(0) as u64, &comm_raw[..end]);
+        }
+        true
     }
 }
 

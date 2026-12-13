@@ -212,43 +212,64 @@ pub fn cwd(pid: i32) -> String {
     String::from_utf8_lossy(&buf[..k as usize]).into_owned()
 }
 
+/// Quick byte check: could `comm` be classified as an agent or runtime?
 #[cfg(target_os = "macos")]
-pub fn table() -> Vec<PInfo> {
-    use crate::collect::darwin as d;
-    let mut t = crate::rusage::ProcTable::default();
-    if !t.load() {
-        return Vec::new();
-    }
-    t.procs
-        .iter()
-        .map(|p| {
-            let mut nb = [0u8; 64];
-            let comm = String::from_utf8_lossy(d::name_of(p.pid, &mut nb)).into_owned();
-            PInfo { pid: p.pid, ppid: p.ppid, start: p.start_us, comm, cpu_ns: None, rss: None }
-        })
-        .collect()
+fn maybe_agent_comm(b: &[u8]) -> bool {
+    matches!(b, b"claude" | b"codex" | b"pi" | b"omp" | b"copilot" | b"agy" | b"opencode" | b"grok" | b"node" | b"bun" | b"deno")
+        || b.starts_with(b"node-")
+        || b.starts_with(b"grok-1.")
+        || (!b.is_empty() && b.iter().all(|&c| c == b'.' || c.is_ascii_digit()))
 }
 
 #[cfg(target_os = "macos")]
-pub fn args(pid: i32) -> Vec<String> {
+fn table_with(t: &mut crate::rusage::ProcTable, all_comm: bool) -> Vec<PInfo> {
+    use crate::collect::darwin as d;
+    let mut out = Vec::with_capacity(t.procs.len().max(512));
+    if !t.visit_comm(|pid, ppid, start, comm_bytes| {
+        let comm = if !all_comm && !maybe_agent_comm(comm_bytes) {
+            String::new()
+        } else if comm_bytes.len() == 16 && comm_bytes.iter().all(|&b| b == b'.' || b.is_ascii_digit()) {
+            // p_comm holds up to MAXCOMLEN (16) bytes; only a 16-byte all-digit/dot
+            // name could be truncated from a longer non-version name.
+            let mut nb = [0u8; 64];
+            String::from_utf8_lossy(d::name_of(pid, &mut nb)).into_owned()
+        } else {
+            String::from_utf8_lossy(comm_bytes).into_owned()
+        };
+        out.push(PInfo { pid, ppid, start, comm, cpu_ns: None, rss: None });
+    }) {
+        return Vec::new();
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn table() -> Vec<PInfo> {
+    let mut t = crate::rusage::ProcTable::default();
+    table_with(&mut t, true)
+}
+
+#[cfg(target_os = "macos")]
+fn args_with(pid: i32, buf: &mut Vec<u8>) -> Vec<String> {
     let mut mib = [libc::CTL_KERN, 49, pid]; // KERN_PROCARGS2
-    let mut stack = [0u8; 4096];
-    let mut len = stack.len();
-    // SAFETY: stack holds len bytes; mib has 3 entries.
-    let mut heap = Vec::new();
-    let raw: &[u8] = if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, stack.as_mut_ptr() as *mut libc::c_void, &mut len, std::ptr::null_mut(), 0) } == 0 {
-        &stack[..len]
-    } else {
-        heap.resize(64 * 1024, 0);
-        len = heap.len();
-        // SAFETY: heap holds len bytes; mib has 3 entries.
-        if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, heap.as_mut_ptr() as *mut libc::c_void, &mut len, std::ptr::null_mut(), 0) } != 0 {
-            return Vec::new();
-        }
-        &heap[..len]
-    };
-    let Some((argc, rest)) = crate::procs::procargs2_split(raw) else { return Vec::new() };
+    if buf.len() < 64 * 1024 {
+        buf.resize(64 * 1024, 0);
+    }
+    let mut len = buf.len();
+    // SAFETY: buf holds len bytes; mib has 3 entries.
+    if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr() as *mut libc::c_void, &mut len, std::ptr::null_mut(), 0) } != 0 {
+        return Vec::new();
+    }
+    let Some((argc, rest)) = crate::procs::procargs2_split(&buf[..len]) else { return Vec::new() };
     rest.split(|&c| c == 0).take((argc.max(0) as usize).min(4)).map(|s| String::from_utf8_lossy(s).into_owned()).collect()
+}
+
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+pub fn args(pid: i32) -> Vec<String> {
+    let mut buf = Vec::new();
+    args_with(pid, &mut buf)
 }
 
 /// The working directory (proc_pidinfo PROC_PIDVNODEPATHINFO: struct
@@ -332,9 +353,27 @@ impl Usage {
     }
 }
 
-/// The running agents with their tree totals.
-pub fn scan() -> Vec<Agent> {
-    let table = table();
+/// Reusable scratch buffers across `scan_with` calls.
+#[derive(Default)]
+pub struct ScanBufs {
+    #[cfg(target_os = "macos")]
+    table: crate::rusage::ProcTable,
+    #[cfg(target_os = "macos")]
+    args: Vec<u8>,
+}
+
+/// The running agents with their tree totals, reusing `bufs` across calls.
+pub fn scan_with(bufs: &mut ScanBufs) -> Vec<Agent> {
+    #[cfg(target_os = "macos")]
+    let table = table_with(&mut bufs.table, false);
+    #[cfg(not(target_os = "macos"))]
+    let table = {
+        let _ = bufs;
+        self::table()
+    };
+    #[cfg(target_os = "macos")]
+    let found = find_agents(&table, |pid| args_with(pid, &mut bufs.args));
+    #[cfg(not(target_os = "macos"))]
     let found = find_agents(&table, args);
     if found.is_empty() {
         return Vec::new();
@@ -360,6 +399,12 @@ pub fn scan() -> Vec<Agent> {
             a
         })
         .collect()
+}
+
+/// The running agents with their tree totals.
+#[allow(dead_code)]
+pub fn scan() -> Vec<Agent> {
+    scan_with(&mut ScanBufs::default())
 }
 
 #[cfg(test)]

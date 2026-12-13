@@ -199,12 +199,17 @@ impl Seen {
         key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
     }
     /// True when `key` was not counted yet (and is now).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn first(&mut self, key: &str, ts: i64) -> bool {
-        match self.keys.entry(Self::hash(key)) {
+        self.first_hash(Self::hash(key), ts)
+    }
+    /// True when response hash `h` was not counted yet (and is now).
+    pub fn first_hash(&mut self, h: u64, ts: i64) -> bool {
+        match self.keys.entry(h) {
             std::collections::hash_map::Entry::Occupied(_) => false,
             std::collections::hash_map::Entry::Vacant(e) => {
                 e.insert(ts);
-                self.fresh.push((Self::hash(key), ts));
+                self.fresh.push((h, ts));
                 true
             }
         }
@@ -390,6 +395,56 @@ fn parse(line: &[u8]) -> Option<Value> {
     json::parse(s).ok().filter(|v| matches!(v, Value::Obj(_)))
 }
 
+fn parse_filtered(line: &[u8], keep: impl FnMut(usize, &str) -> bool) -> Option<Value> {
+    let s = std::str::from_utf8(line).ok()?;
+    json::parse_filtered(s, keep).ok().filter(|v| matches!(v, Value::Obj(_)))
+}
+
+/// Top-level `"type"` string when the line starts with `{"type":"<plain>"`.
+/// Because `Value::get` returns the first member with a key, this is always
+/// the exact top-level type (None when escaped or another key comes first).
+fn prefix_type(line: &[u8]) -> Option<&[u8]> {
+    let rest = line.strip_prefix(b"{\"type\":\"")?;
+    let lim = rest.len().min(64);
+    for (i, &b) in rest[..lim].iter().enumerate() {
+        if b == b'"' {
+            return Some(&rest[..i]);
+        }
+        if b == b'\\' {
+            return None;
+        }
+    }
+    None
+}
+
+/// Top-level `"type"` string when the line starts with
+/// `{"timestamp":"<plain>","type":"<plain>"` (Codex JSONL layout).
+fn codex_prefix_type(line: &[u8]) -> Option<&[u8]> {
+    let rest = line.strip_prefix(b"{\"timestamp\":\"")?;
+    let lim = rest.len().min(48);
+    let mut end = None;
+    for (i, &b) in rest[..lim].iter().enumerate() {
+        if b == b'"' {
+            end = Some(i);
+            break;
+        }
+        if b == b'\\' {
+            return None;
+        }
+    }
+    let after = rest[end? + 1..].strip_prefix(b",\"type\":\"")?;
+    let alim = after.len().min(64);
+    for (i, &b) in after[..alim].iter().enumerate() {
+        if b == b'"' {
+            return Some(&after[..i]);
+        }
+        if b == b'\\' {
+            return None;
+        }
+    }
+    None
+}
+
 /// Widen the log's first and last response times to `ts`.
 fn span(ctx: &mut Ctx, ts: i64) {
     if ts > 0 {
@@ -424,31 +479,79 @@ pub(super) fn push(ctx: &mut Ctx, out: &mut Found, ts: i64, model: &str, u: Usag
 /// than after /clear or as a subprocess) logs the other session's cost too;
 /// its figure is not used.
 fn claude(line: &[u8], ctx: &mut Ctx, seen: &mut Seen, out: &mut Found) {
-    if has(line, b"\"ai-title\"") || has(line, b"\"custom-title\"") {
-        if let Some(v) = parse(line) {
-            let custom = text(&v, &["customTitle"]);
-            let t = if custom.is_empty() { text(&v, &["aiTitle"]) } else { custom };
-            set_if(&mut ctx.title, crate::sys::str_prefix(t, 200));
+    let head = &line[..line.len().min(512)];
+    if let Some(ty) = prefix_type(line) {
+        match ty {
+            b"ai-title" | b"custom-title" => {
+                if let Some(v) = parse(line) {
+                    let custom = text(&v, &["customTitle"]);
+                    let t = if custom.is_empty() { text(&v, &["aiTitle"]) } else { custom };
+                    set_if(&mut ctx.title, crate::sys::str_prefix(t, 200));
+                }
+                return;
+            }
+            b"cost-state" | b"derived-from" => {
+                if let Some(v) = parse(line) {
+                    claude_meta(&v, ctx);
+                }
+                return;
+            }
+            b"user" => {
+                if has(head, b"\"type\":\"user\",\"message\"") {
+                    ctx.turn_open = !has(line, b"[Request interrupted by user");
+                }
+                return;
+            }
+            b"assistant" => {
+                if !has(line, b"\"usage\"") {
+                    return;
+                }
+            }
+            _ => return,
         }
-        return;
-    }
-    if has(line, b"\"cost-state\"") || has(line, b"\"derived-from\"") {
-        if let Some(v) = parse(line) {
-            claude_meta(&v, ctx);
+    } else {
+        // a user entry (prompt or tool result) opens a turn; an interrupted
+        // one ends it. The top-level type comes before the message, so the
+        // line's start tells (without parsing a large tool result).
+        if has(head, b"\"type\":\"user\",\"message\"") {
+            ctx.turn_open = !has(line, b"[Request interrupted by user");
+            return;
         }
-        return;
+        // parentUuid-first attachment/system/progress lines never carry
+        // assistant usage, titles or cost-state; skip without scanning huge bodies.
+        if line.starts_with(b"{\"parentUuid\":")
+            && (has(head, b",\"type\":\"attachment\",") || has(head, b",\"type\":\"system\",") || has(head, b",\"type\":\"progress\","))
+        {
+            return;
+        }
+        let known_assistant = has(head, b"\"type\":\"assistant\"");
+        if !known_assistant {
+            if has(line, b"\"ai-title\"") || has(line, b"\"custom-title\"") {
+                if let Some(v) = parse(line) {
+                    let custom = text(&v, &["customTitle"]);
+                    let t = if custom.is_empty() { text(&v, &["aiTitle"]) } else { custom };
+                    set_if(&mut ctx.title, crate::sys::str_prefix(t, 200));
+                }
+                return;
+            }
+            if has(line, b"\"cost-state\"") || has(line, b"\"derived-from\"") {
+                if let Some(v) = parse(line) {
+                    claude_meta(&v, ctx);
+                }
+                return;
+            }
+        }
+        if !has(line, b"\"usage\"") || (!known_assistant && !has(line, b"\"assistant\"")) {
+            return;
+        }
     }
-    // a user entry (prompt or tool result) opens a turn; an interrupted
-    // one ends it. The top-level type comes before the message, so the
-    // line's start tells (without parsing a large tool result).
-    if has(&line[..line.len().min(512)], b"\"type\":\"user\",\"message\"") {
-        ctx.turn_open = !has(line, b"[Request interrupted by user");
+    let Some(v) = parse_filtered(line, |d, k| match d {
+        0 => matches!(k, "type" | "sessionId" | "cwd" | "gitBranch" | "isSidechain" | "timestamp" | "requestId" | "message"),
+        1 => matches!(k, "id" | "model" | "stop_reason" | "usage"),
+        _ => true,
+    }) else {
         return;
-    }
-    if !has(line, b"\"usage\"") || !has(line, b"\"assistant\"") {
-        return;
-    }
-    let Some(v) = parse(line) else { return };
+    };
     if text(&v, &["type"]) != "assistant" {
         return;
     }
@@ -479,8 +582,8 @@ fn claude(line: &[u8], ctx: &mut Ctx, seen: &mut Seen, out: &mut Found) {
         if ctx.last_ids.contains(&key) {
             return;
         }
-        let first = seen.first(&key, ts);
         let h = Seen::hash(&key);
+        let first = seen.first_hash(h, ts);
         ctx.last_ids.push(key);
         if ctx.last_ids.len() > 8 {
             ctx.last_ids.remove(0);
@@ -580,20 +683,46 @@ fn codex(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
     // a turn: `task_started` until `task_complete` or `turn_aborted`
     // (interrupted); these lines are short, the prefix tells
     let head = &line[..line.len().min(160)];
-    if has(head, b"\"type\":\"event_msg\"") {
-        if has(head, b"{\"type\":\"task_started\"") {
-            ctx.turn_open = true;
-            return;
+    if let Some(ty) = codex_prefix_type(line).or_else(|| prefix_type(line)) {
+        match ty {
+            b"event_msg" => {
+                if has(head, b"{\"type\":\"task_started\"") {
+                    ctx.turn_open = true;
+                    return;
+                }
+                if has(head, b"{\"type\":\"task_complete\"") || has(head, b"{\"type\":\"turn_aborted\"") {
+                    ctx.turn_open = false;
+                    return;
+                }
+                if !has(line, b"\"token_count\"") {
+                    return;
+                }
+            }
+            b"turn_context" | b"session_meta" => {}
+            _ => return,
         }
-        if has(head, b"{\"type\":\"task_complete\"") || has(head, b"{\"type\":\"turn_aborted\"") {
-            ctx.turn_open = false;
+    } else {
+        if has(head, b"\"type\":\"event_msg\"") {
+            if has(head, b"{\"type\":\"task_started\"") {
+                ctx.turn_open = true;
+                return;
+            }
+            if has(head, b"{\"type\":\"task_complete\"") || has(head, b"{\"type\":\"turn_aborted\"") {
+                ctx.turn_open = false;
+                return;
+            }
+        }
+        if !has(line, b"\"token_count\"") && !has(line, b"\"turn_context\"") && !has(line, b"\"session_meta\"") {
             return;
         }
     }
-    if !has(line, b"\"token_count\"") && !has(line, b"\"turn_context\"") && !has(line, b"\"session_meta\"") {
+    let Some(v) = parse_filtered(line, |d, k| match d {
+        0 => matches!(k, "type" | "timestamp" | "payload"),
+        1 => matches!(k, "id" | "cwd" | "git" | "source" | "model" | "type" | "rate_limits" | "info"),
+        _ => true,
+    }) else {
         return;
-    }
-    let Some(v) = parse(line) else { return };
+    };
     let ty = text(&v, &["type"]);
     let Some(p) = v.get("payload") else { return };
     let ts = time_of(v.get("timestamp")).unwrap_or(0);
@@ -673,7 +802,13 @@ fn pi(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
     if !has(line, b"\"usage\"") && !has(line, b"\"session\"") && !has(line, b"\"model_change\"") {
         return;
     }
-    let Some(v) = parse(line) else { return };
+    let Some(v) = parse_filtered(line, |d, k| match d {
+        0 => matches!(k, "type" | "id" | "parentSession" | "cwd" | "modelId" | "model" | "timestamp" | "message"),
+        1 => matches!(k, "role" | "stopReason" | "usage" | "model" | "timestamp"),
+        _ => true,
+    }) else {
+        return;
+    };
     match text(&v, &["type"]) {
         "session" => {
             let parent = text(&v, &["parentSession"]);
@@ -725,40 +860,71 @@ fn pi(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
 /// and `.completed`/`.failed` count the running ones (`Ctx::bg`): those
 /// often run in the background after the main turn ended.
 fn copilot(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
-    let head = &line[..line.len().min(48)];
-    let pre = |t: &[u8]| head.starts_with(b"{\"type\":\"") && head[9..].starts_with(t) && head.get(9 + t.len()) == Some(&b'"');
-    if pre(b"user.message") || pre(b"assistant.turn_start") || pre(b"assistant.message") {
-        // the subagent's own: `"parentToolCallId"` in its data (after the
-        // content in an `assistant.message`, so that is parsed)
-        let Some(v) = parse(line) else { return };
-        let Some(d) = v.get("data") else { return };
-        if !text(d, &["parentToolCallId"]).is_empty() {
-            return;
+    if let Some(ty) = prefix_type(line) {
+        match ty {
+            b"user.message" | b"assistant.turn_start" => {
+                // the subagent's own: `"parentToolCallId"` in its data
+                let Some(v) = parse_filtered(line, |d, k| match d {
+                    0 => k == "data",
+                    1 => k == "parentToolCallId",
+                    _ => false,
+                }) else {
+                    return;
+                };
+                let Some(d) = v.get("data") else { return };
+                if !text(d, &["parentToolCallId"]).is_empty() {
+                    return;
+                }
+                ctx.turn_open = true;
+                return;
+            }
+            b"assistant.message" => {
+                // keep only data.parentToolCallId and the toolRequests array
+                // shape (skipping huge content, reasoningText and tool arguments)
+                let Some(v) = parse_filtered(line, |d, k| match d {
+                    0 => k == "data",
+                    1 => k == "parentToolCallId" || k == "toolRequests",
+                    _ => false,
+                }) else {
+                    return;
+                };
+                let Some(d) = v.get("data") else { return };
+                if !text(d, &["parentToolCallId"]).is_empty() {
+                    return;
+                }
+                ctx.turn_open = d.get("toolRequests").and_then(Value::as_arr).is_some_and(|a| !a.is_empty());
+                return;
+            }
+            b"abort" | b"session.error" | b"session.task_complete" => {
+                ctx.turn_open = false;
+                return;
+            }
+            b"session.shutdown" => {
+                ctx.turn_open = false;
+                ctx.bg = 0;
+                return;
+            }
+            b"subagent.started" => {
+                ctx.bg = ctx.bg.saturating_add(1).min(1000);
+                return;
+            }
+            b"subagent.completed" | b"subagent.failed" => {
+                ctx.bg = ctx.bg.saturating_sub(1);
+                return;
+            }
+            b"session.usage_record" | b"session.start" | b"session.model_change" => {}
+            _ => return,
         }
-        ctx.turn_open = !pre(b"assistant.message") || d.get("toolRequests").and_then(Value::as_arr).is_some_and(|a| !a.is_empty());
+    } else if !has(line, b"\"session.usage_record\"") && !has(line, b"\"session.start\"") && !has(line, b"\"session.model_change\"") {
         return;
     }
-    if pre(b"abort") || pre(b"session.error") || pre(b"session.task_complete") {
-        ctx.turn_open = false;
+    let Some(v) = parse_filtered(line, |d, k| match d {
+        0 => matches!(k, "type" | "timestamp" | "data"),
+        1 => matches!(k, "sessionId" | "context" | "newModel" | "usage"),
+        _ => true,
+    }) else {
         return;
-    }
-    if pre(b"session.shutdown") {
-        ctx.turn_open = false;
-        ctx.bg = 0;
-        return;
-    }
-    if pre(b"subagent.started") {
-        ctx.bg = ctx.bg.saturating_add(1).min(1000);
-        return;
-    }
-    if pre(b"subagent.completed") || pre(b"subagent.failed") {
-        ctx.bg = ctx.bg.saturating_sub(1);
-        return;
-    }
-    if !has(line, b"\"session.usage_record\"") && !has(line, b"\"session.start\"") && !has(line, b"\"session.model_change\"") {
-        return;
-    }
-    let Some(v) = parse(line) else { return };
+    };
     let Some(d) = v.get("data") else { return };
     match text(&v, &["type"]) {
         "session.start" => {
@@ -800,7 +966,15 @@ fn agy(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
     if !has(line, b"\"input_tokens\"") && !has(line, b"\"output_tokens\"") {
         return;
     }
-    let Some(v) = parse(line) else { return };
+    let Some(v) = parse_filtered(line, |d, k| {
+        if d == 0 {
+            matches!(k, "source" | "step_index" | "model" | "created_at" | "input_tokens" | "cache_read_tokens" | "output_tokens" | "thinking_tokens")
+        } else {
+            true
+        }
+    }) else {
+        return;
+    };
     if text(&v, &["source"]) != "MODEL" {
         return;
     }
@@ -826,7 +1000,9 @@ fn grok(line: &[u8], ctx: &mut Ctx) {
     if !has(line, b"\"turn_started\"") && !has(line, b"\"turn_ended\"") {
         return;
     }
-    let Some(v) = parse(line) else { return };
+    let Some(v) = parse_filtered(line, |d, k| d == 0 && matches!(k, "type" | "session_id" | "model_id")) else {
+        return;
+    };
     match text(&v, &["type"]) {
         "turn_started" => {
             ctx.turn_open = true;
@@ -1450,5 +1626,37 @@ mod tests {
         // an input below its cache counts (a broken log) does not wrap
         assert_eq!(CODEX_KEYS.usage_of([5, 100, 0, 0, 3]).inp, 0);
         assert_eq!(GROK_KEYS.usage_of([5, 100, 0, 0, 3]).inp, 0);
+    }
+
+    #[test]
+    fn prefix_type_and_filtered_parsers_handle_fast_and_fallback_paths() {
+        assert_eq!(prefix_type(br#"{"type":"assistant.message","data":{}}"#), Some(b"assistant.message".as_slice()));
+        assert_eq!(prefix_type(br#"{"type":"esc\"aped"}"#), None);
+        assert_eq!(prefix_type(br#"{"other":1,"type":"x"}"#), None);
+        assert_eq!(codex_prefix_type(br#"{"timestamp":"2026-01-01T00:00:00Z","type":"response_item","payload":{}}"#), Some(b"response_item".as_slice()));
+        assert_eq!(codex_prefix_type(br#"{"timestamp":"bad\"ts","type":"event_msg"}"#), None);
+
+        // Copilot assistant.message: skipped content + toolRequests args keep exact turn_open.
+        let mut ctx = Ctx::default();
+        let mut seen = Seen::default();
+        let mut out = Found::default();
+        parse_line(
+            Kind::Copilot,
+            br#"{"type":"assistant.message","data":{"content":"huge text","toolRequests":[{"name":"edit","arguments":"{\"big\":true}"}]}}"#,
+            &mut ctx,
+            &mut seen,
+            &mut out,
+        );
+        assert!(ctx.turn_open);
+        parse_line(
+            Kind::Copilot,
+            br#"{"type":"assistant.message","data":{"content":"subagent","parentToolCallId":"tc-1","toolRequests":[]}}"#,
+            &mut ctx,
+            &mut seen,
+            &mut out,
+        );
+        assert!(ctx.turn_open, "subagent message must not close main turn");
+        parse_line(Kind::Copilot, br#"{"type":"assistant.message","data":{"content":"done","toolRequests":[]}}"#, &mut ctx, &mut seen, &mut out);
+        assert!(!ctx.turn_open);
     }
 }

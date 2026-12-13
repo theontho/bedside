@@ -119,13 +119,18 @@ impl App<'_> {
                 dirty = true;
             }
             if dirty {
-                self.st.draw(&mut self.scr);
-                // drawn either way: the drawing decides what is asked for below
-                if !self.st.settling() {
-                    self.bytes_out += self.scr.flush(&mut stdout) as u64;
-                    self.frames += 1;
-                    last_draw_ns = sys::mono_ns();
-                    held_ns = 0;
+                // While settling on a brand-new connection before INFO or live
+                // data has arrived, a draw would only paint a throwaway
+                // placeholder and cannot trigger panel/alert requests (empty info).
+                if !self.st.waiting_initial() {
+                    self.st.draw(&mut self.scr);
+                    // drawn either way: the drawing decides what is asked for below
+                    if !self.st.settling() {
+                        self.bytes_out += self.scr.flush(&mut stdout) as u64;
+                        self.frames += 1;
+                        last_draw_ns = sys::mono_ns();
+                        held_ns = 0;
+                    }
                 }
                 dirty = false;
                 if std::mem::take(&mut panels_due) {
@@ -133,6 +138,11 @@ impl App<'_> {
                     dirty = true;
                     continue; // and draw them at once
                 }
+            }
+            // If an async local connect already finished while sizing the
+            // screen, send INFO+SUBSCRIBE right away before entering poll().
+            if self.opening.is_some() && self.finish_connect() {
+                dirty = true;
             }
             // ask for what the frame just drawn shows (the drawing decides
             // which boxes are on screen) before waiting: right after connecting
@@ -590,8 +600,11 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
     // a hosts entry for this machine (its tailnet address) would be a second
     // tab of the same host: the local socket already is it
     let mut self_name = None;
+    let local_v4 = if cfg.hosts.is_empty() { Vec::new() } else { sys::ipv4_addrs() };
     for h in &cfg.hosts {
-        if sys::is_local_addr(&h.addr) {
+        let host_part = h.addr.rfind(':').map_or(h.addr.as_str(), |i| &h.addr[..i]);
+        let is_local = host_part == "localhost" || host_part.starts_with("127.") || local_v4.iter().any(|(_, a)| a == host_part);
+        if is_local {
             self_name = Some(h.name.as_str());
             continue;
         }

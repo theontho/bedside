@@ -197,22 +197,25 @@ impl PanelState {
         // gains nothing)
         let scan_s: u64 = if self.hdr.interval >= 1.0 && self.hdr.interval <= 60.0 { self.hdr.interval as u64 } else { 0 };
         let every = if self.have_procs && self.hdr.window == 0.0 { 1_000_000_000 } else { (interval_s as u64).max(2).max(scan_s) * 1_000_000_000 };
+        let mut b = [0u8; 15];
+        let mut n = 0usize;
         if self.want_procs && !self.paused && supports_procs(info) && (self.p_req_ns == 0 || now.saturating_sub(self.p_req_ns) >= every) {
             self.p_req_ns = now;
             // key, n, no pid list
-            let mut b = [0u8; 10];
-            b[..4].copy_from_slice(&6u32.to_le_bytes());
-            b[4] = b'p';
-            b[5] = self.key as u8;
-            b[6..8].copy_from_slice(&(self.want_rows() as u16).to_le_bytes());
-            let _ = cn.send(&b);
+            b[n..n + 4].copy_from_slice(&6u32.to_le_bytes());
+            b[n + 4] = b'p';
+            b[n + 5] = self.key as u8;
+            b[n + 6..n + 8].copy_from_slice(&(self.want_rows() as u16).to_le_bytes());
+            n += 10;
         }
         if self.want_sensors && supports_sensors(info) && (self.s_req_ns == 0 || now.saturating_sub(self.s_req_ns) >= 5_000_000_000) {
             self.s_req_ns = now;
-            let mut b = [0u8; 5];
-            b[..4].copy_from_slice(&1u32.to_le_bytes());
-            b[4] = b'n';
-            let _ = cn.send(&b);
+            b[n..n + 4].copy_from_slice(&1u32.to_le_bytes());
+            b[n + 4] = b'n';
+            n += 5;
+        }
+        if n > 0 {
+            let _ = cn.send(&b[..n]);
         }
     }
 

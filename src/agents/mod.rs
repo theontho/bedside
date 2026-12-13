@@ -395,6 +395,7 @@ pub struct Tracker {
     /// live list: the last process scan, and CPU times for rates
     procs_at_ns: u64,
     procs: Vec<procs::Agent>,
+    procs_bufs: procs::ScanBufs,
     cpu_prev: HashMap<(i32, u64), (u64, u64)>,
     cpu_pct: HashMap<(i32, u64), f64>,
     /// OpenCode databases (their sessions are entries of `files` with the
@@ -446,11 +447,90 @@ fn local_day_back(now: i64, n: i64) -> String {
 /// worktree the main repository and the worktree's name.
 #[cfg(test)]
 pub fn git_root(cwd: &str) -> (String, String) {
-    git_root_cached(cwd, &mut HashMap::new())
+    git_root_cached(cwd, &mut GitDirs::default())
 }
 
-/// What a directory's `.git` says, by directory (None: it has none).
-type GitDirs = HashMap<PathBuf, Option<(String, String)>>;
+/// What a directory's `.git` says, by directory (None: it has none), plus a
+/// macOS cache of empty `autofs` mount roots (like `/home`) so foreign paths
+/// in synced logs don't wake `automountd` for 25 ms per component.
+#[derive(Default)]
+struct GitDirs {
+    dirs: HashMap<PathBuf, Option<(String, String)>>,
+    #[cfg(target_os = "macos")]
+    autofs_empty: HashMap<PathBuf, bool>,
+}
+
+impl GitDirs {
+    fn clear(&mut self) {
+        self.dirs.clear();
+        #[cfg(target_os = "macos")]
+        self.autofs_empty.clear();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn is_empty_autofs(&mut self, cwd: &str) -> bool {
+        let Some(rest) = cwd.strip_prefix('/') else { return false };
+        let seg = rest.split('/').next().unwrap_or("");
+        if seg.is_empty() {
+            return false;
+        }
+        let mut root = PathBuf::with_capacity(1 + seg.len());
+        root.push("/");
+        root.push(seg);
+        if let Some(&v) = self.autofs_empty.get(&root) {
+            return v;
+        }
+        let empty = macos_autofs_empty(&root);
+        self.autofs_empty.insert(root, empty);
+        empty
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn c_bytes(buf: &[libc::c_char]) -> &[u8] {
+    // SAFETY: c_char and u8 have the same size and alignment.
+    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast(), buf.len()) };
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    &bytes[..end]
+}
+
+/// True when `root` (e.g. `/home`) is a macOS `autofs` mount with no child
+/// filesystems currently mounted beneath it. Uses `statfs` + `getfsstat(MNT_NOWAIT)`
+/// so `automountd` is never triggered.
+#[cfg(target_os = "macos")]
+fn macos_autofs_empty(root: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(root.as_os_str().as_bytes()) else { return false };
+    // SAFETY: zeroed statfs is a valid out buffer; c is NUL-terminated.
+    let mut s: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c.as_ptr(), &mut s) } != 0 {
+        return false;
+    }
+    if c_bytes(&s.f_fstypename) != b"autofs" {
+        return false;
+    }
+    let mnton = c_bytes(&s.f_mntonname);
+    // SAFETY: null buffer queries the number of mounted filesystems.
+    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    if count <= 0 {
+        return true;
+    }
+    let cap = count as usize + 4;
+    let mut list: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; cap];
+    let bytes = (cap * std::mem::size_of::<libc::statfs>()) as libc::c_int;
+    // SAFETY: list has capacity for `bytes` bytes of statfs entries.
+    let n = unsafe { libc::getfsstat(list.as_mut_ptr(), bytes, libc::MNT_NOWAIT) };
+    if n <= 0 {
+        return false;
+    }
+    for fs in &list[..(n as usize).min(cap)] {
+        let on = c_bytes(&fs.f_mntonname);
+        if on.len() > mnton.len() && on.starts_with(mnton) && on[mnton.len()] == b'/' {
+            return false;
+        }
+    }
+    true
+}
 
 /// `git_root`, looking at each directory's `.git` once per `dirs`: the
 /// working directories of a host's logs share their parents, and a stat
@@ -459,13 +539,26 @@ fn git_root_cached(cwd: &str, dirs: &mut GitDirs) -> (String, String) {
     if cwd.is_empty() {
         return (String::new(), String::new());
     }
+    #[cfg(target_os = "macos")]
+    if dirs.is_empty_autofs(cwd) {
+        let root = Path::new("/");
+        let found = match dirs.dirs.get(root) {
+            Some(r) => r.clone(),
+            None => {
+                let r = dot_git(root);
+                dirs.dirs.insert(root.to_path_buf(), r.clone());
+                r
+            }
+        };
+        return found.unwrap_or_else(|| (cwd.to_string(), String::new()));
+    }
     let mut p = Path::new(cwd);
     for _ in 0..40 {
-        let found = match dirs.get(p) {
+        let found = match dirs.dirs.get(p) {
             Some(r) => r.clone(),
             None => {
                 let r = dot_git(p);
-                dirs.insert(p.to_path_buf(), r.clone());
+                dirs.dirs.insert(p.to_path_buf(), r.clone());
                 r
             }
         };
@@ -570,10 +663,11 @@ impl Tracker {
             limits: Vec::new(),
             spark: Vec::new(),
             repos: HashMap::new(),
-            git_dirs: HashMap::new(),
+            git_dirs: GitDirs::default(),
             buf: Vec::new(),
             procs_at_ns: 0,
             procs: Vec::new(),
+            procs_bufs: procs::ScanBufs::default(),
             cpu_prev: HashMap::new(),
             cpu_pct: HashMap::new(),
             oc: Vec::new(),
@@ -619,16 +713,21 @@ impl Tracker {
     /// the logs found, and until they were first looked through (and the
     /// OpenCode databases first answered), those whose log roots exist.
     pub fn kinds_present(&self) -> Vec<Kind> {
-        let mut k: Vec<Kind> = self.files.iter().filter_map(|f| f.kind).collect();
+        let mut seen = [false; NKINDS];
+        for f in &self.files {
+            if let Some(k) = f.kind {
+                seen[k as usize] = true;
+            }
+        }
         if !self.discover_synced {
-            k.extend_from_slice(&self.early_kinds);
+            for &k in &self.early_kinds {
+                seen[k as usize] = true;
+            }
         } else if !self.oc_answered && self.early_kinds.contains(&Kind::OpenCode) {
             // a session enters `files` when its database's query answers
-            k.push(Kind::OpenCode);
+            seen[Kind::OpenCode as usize] = true;
         }
-        k.sort();
-        k.dedup();
-        k
+        KINDS.iter().copied().filter(|&k| seen[k as usize]).collect()
     }
 
     fn repo_of(&mut self, cwd: &str) -> (String, String) {
@@ -1494,6 +1593,7 @@ impl Tracker {
         self.refresh_procs();
         let mut live = self.live(now, skip);
         attach_jobs(&mut live, &self.procs, jobs);
+        out.reserve(4096);
         out.push_str("{\"t\":");
         let _ = write!(out, "{now},\"details\":{details},\"kinds\":[");
         for (i, k) in self.kinds_present().iter().enumerate() {
@@ -1556,8 +1656,11 @@ impl Tracker {
             let _ = write!(out, "{v}");
         }
         out.push_str("],\"days\":");
-        let table = if req.since > 0 { self.day_table(req.since) } else { BTreeMap::new() };
-        write_days(out, &table, details);
+        if req.since > 0 {
+            write_day_table(out, &self.usage, &self.zones, req.since, details);
+        } else {
+            out.push_str("[]");
+        }
         if !req.ranges.is_empty() {
             out.push_str(",\"ranges\":");
             self.write_ranges(out, req.by, &req.ranges, details);
@@ -1596,6 +1699,7 @@ impl Tracker {
 
     /// The usage summed per local day of the machine (`zones`), kind,
     /// model and repository, from the day of `since` on (0 or less: all).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn day_table(&self, since: i64) -> BTreeMap<DayKey, DayRow> {
         day_table(&self.usage, &self.zones, since)
     }
@@ -1695,7 +1799,7 @@ impl Tracker {
         if self.procs_at_ns != 0 && now - self.procs_at_ns < 1_000_000_000 {
             return;
         }
-        self.procs = procs::scan();
+        self.procs = procs::scan_with(&mut self.procs_bufs);
         let mut next = HashMap::new();
         self.cpu_pct.clear();
         for a in &self.procs {
@@ -1720,17 +1824,19 @@ impl Tracker {
         // the sessions that can be listed: one written in the last 15
         // minutes, or one a running process could take (below), and not
         // the year of others
+        let mut pc_kinds = [false; NKINDS];
         let pc: Vec<(Kind, &str, String)> = self
             .procs
             .iter()
             .filter_map(|a| {
                 let cwd = a.cwd.trim_end_matches('/');
                 let k = a.kind.filter(|_| !cwd.is_empty())?;
+                pc_kinds[k as usize] = true;
                 Some((k, cwd, cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()))
             })
             .collect();
         let claimable = |f: &Tail, k: Kind| {
-            if f.ctx.sub || !pc.iter().any(|(pk, ..)| *pk == k) {
+            if f.ctx.sub || !pc_kinds[k as usize] {
                 return false;
             }
             let lc = f.ctx.cwd.trim_end_matches('/');
@@ -1759,52 +1865,54 @@ impl Tracker {
         }
         // group logs by session (a Claude subagent log joins its parent)
         let m0 = now / 60 - 59;
-        let mut by: HashMap<(Kind, String), Live> = HashMap::new();
-        for f in &self.files {
-            let Some(k) = f.kind else { continue };
-            let key = session_of(f);
-            if !want.contains(&(k, std::borrow::Cow::Borrowed(key.as_ref()))) {
-                continue;
-            }
-            let key = key.into_owned();
-            let e = by.entry((k, key.clone())).or_insert_with(|| Live { kind: Some(k), session: key, ..Live::default() });
-            e.u.add(&f.ctx.sum);
-            e.last = e.last.max(f.mtime);
-            if f.ctx.first_ts > 0 && (e.start == 0 || f.ctx.first_ts < e.start) {
-                e.start = f.ctx.first_ts;
-            }
-            e.tok_min = f.recent.iter().filter(|(ts, _)| *ts > now - 60).fold(e.tok_min, |a, (_, v)| a.saturating_add(parse::counted(v, skip)));
-            for (m, v) in &f.spark {
-                if *m >= m0 && *m < m0 + 60 {
-                    let x = &mut e.spark[(m - m0) as usize];
-                    *x = x.saturating_add(parse::counted(v, skip));
+        let mut by: HashMap<(Kind, String), Live> = HashMap::with_capacity(want.len());
+        if !want.is_empty() {
+            for f in &self.files {
+                let Some(k) = f.kind else { continue };
+                let key = session_of(f);
+                if !want.contains(&(k, std::borrow::Cow::Borrowed(key.as_ref()))) {
+                    continue;
                 }
-            }
-            if !f.ctx.sub && f.mtime >= e.main_mtime {
-                e.main_mtime = f.mtime;
-                e.cwd = f.ctx.cwd.clone();
-                e.branch = f.ctx.branch.clone();
-                e.model = f.ctx.model.clone();
-                e.title = f.ctx.title.clone();
-                e.open = f.ctx.turn_open;
-                e.main = true;
-                if k == Kind::Claude {
-                    e.launch = f.path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let key = key.into_owned();
+                let e = by.entry((k, key.clone())).or_insert_with(|| Live { kind: Some(k), session: key, ..Live::default() });
+                e.u.add(&f.ctx.sum);
+                e.last = e.last.max(f.mtime);
+                if f.ctx.first_ts > 0 && (e.start == 0 || f.ctx.first_ts < e.start) {
+                    e.start = f.ctx.first_ts;
                 }
-            } else if e.cwd.is_empty() {
-                e.cwd = f.ctx.cwd.clone();
-                e.model = f.ctx.model.clone();
-            }
-            if f.ctx.sub {
-                e.subs += 1;
-                if f.mtime >= now - WORKING_SECS || (f.ctx.turn_open && f.mtime >= now - OPEN_SECS) {
-                    e.subs_active += 1;
+                e.tok_min = f.recent.iter().filter(|(ts, _)| *ts > now - 60).fold(e.tok_min, |a, (_, v)| a.saturating_add(parse::counted(v, skip)));
+                for (m, v) in &f.spark {
+                    if *m >= m0 && *m < m0 + 60 {
+                        let x = &mut e.spark[(m - m0) as usize];
+                        *x = x.saturating_add(parse::counted(v, skip));
+                    }
                 }
-            }
-            // Copilot's subagents log into the session's own log
-            if f.ctx.bg > 0 && f.mtime >= now - OPEN_SECS {
-                e.subs = e.subs.saturating_add(f.ctx.bg);
-                e.subs_active = e.subs_active.saturating_add(f.ctx.bg);
+                if !f.ctx.sub && f.mtime >= e.main_mtime {
+                    e.main_mtime = f.mtime;
+                    e.cwd = f.ctx.cwd.clone();
+                    e.branch = f.ctx.branch.clone();
+                    e.model = f.ctx.model.clone();
+                    e.title = f.ctx.title.clone();
+                    e.open = f.ctx.turn_open;
+                    e.main = true;
+                    if k == Kind::Claude {
+                        e.launch = f.path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    }
+                } else if e.cwd.is_empty() {
+                    e.cwd = f.ctx.cwd.clone();
+                    e.model = f.ctx.model.clone();
+                }
+                if f.ctx.sub {
+                    e.subs += 1;
+                    if f.mtime >= now - WORKING_SECS || (f.ctx.turn_open && f.mtime >= now - OPEN_SECS) {
+                        e.subs_active += 1;
+                    }
+                }
+                // Copilot's subagents log into the session's own log
+                if f.ctx.bg > 0 && f.mtime >= now - OPEN_SECS {
+                    e.subs = e.subs.saturating_add(f.ctx.bg);
+                    e.subs_active = e.subs_active.saturating_add(f.ctx.bg);
+                }
             }
         }
         let mut out: Vec<Live> = Vec::new();
@@ -2781,12 +2889,63 @@ pub fn write_days(out: &mut String, days: &BTreeMap<DayKey, DayRow>, details: bo
         if i > 0 {
             out.push(',');
         }
-        let _ = write!(out, "{{\"day\":{},\"kind\":{},\"model\":{},", q(d), q(k.name()), q(m));
+        out.push_str("{\"day\":");
+        json::write_str(out, d);
+        out.push_str(",\"kind\":");
+        json::write_str(out, k.name());
+        out.push_str(",\"model\":");
+        json::write_str(out, m);
+        out.push(',');
         if details {
-            let _ = write!(out, "\"repo\":{},", q(r));
+            out.push_str("\"repo\":");
+            json::write_str(out, r);
+            out.push(',');
         }
         row_fields(out, row);
         out.push('}');
+    }
+    out.push(']');
+}
+
+/// Write `day_table(usage, zones, since)` directly as JSON without cloning
+/// per-row model/repo strings.
+fn write_day_table(out: &mut String, usage: &BTreeMap<BucketKey, DayRow>, zones: &crate::zonelog::ZoneLog, since: i64, details: bool) {
+    let mut by_day: BTreeMap<String, BTreeMap<(Kind, &str, &str), DayRow>> = BTreeMap::new();
+    let from = if since > 0 { zones.day_start(since) } else { i64::MIN };
+    let (mut lo, mut hi, mut date) = (i64::MAX, i64::MIN, String::new());
+    for ((b, k, m, r), row) in rows_in(usage, from, i64::MAX) {
+        if *b < lo || *b >= hi {
+            (lo, hi, date) = (zones.day_start(*b), zones.day_start_add(*b, 1), zones.date(*b));
+        }
+        let inner = match by_day.get_mut(&date) {
+            Some(m) => m,
+            None => by_day.entry(date.clone()).or_default(),
+        };
+        inner.entry((*k, m.as_str(), r.as_str())).or_default().add(row);
+    }
+    out.push('[');
+    let mut first = true;
+    for (d, inner) in &by_day {
+        for ((k, m, r), row) in inner {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            out.push_str("{\"day\":");
+            json::write_str(out, d);
+            out.push_str(",\"kind\":");
+            json::write_str(out, k.name());
+            out.push_str(",\"model\":");
+            json::write_str(out, m);
+            out.push(',');
+            if details {
+                out.push_str("\"repo\":");
+                json::write_str(out, r);
+                out.push(',');
+            }
+            row_fields(out, row);
+            out.push('}');
+        }
     }
     out.push(']');
 }
@@ -2828,28 +2987,34 @@ pub fn write_ranges(out: &mut String, usage: &BTreeMap<BucketKey, DayRow>, by: u
 
 /// Per-kind totals of the buckets in `[from, to)` as a JSON array.
 fn write_kinds(out: &mut String, usage: &BTreeMap<BucketKey, DayRow>, from: i64, to: i64) {
-    let mut per: BTreeMap<Kind, DayRow> = BTreeMap::new();
-    for ((_, k, _, _), r) in rows_in(usage, from, to) {
-        per.entry(*k).or_default().add(r);
+    let mut per: [Option<DayRow>; NKINDS] = Default::default();
+    let mut unpriced: [Vec<&str>; NKINDS] = Default::default();
+    for ((_, k, m, _), r) in rows_in(usage, from, to) {
+        let ki = *k as usize;
+        per[ki].get_or_insert_with(DayRow::default).add(r);
+        if r.has_unpriced() && !m.is_empty() && !prices::has_price(m) {
+            unpriced[ki].push(m.as_str());
+        }
     }
     out.push('[');
-    for (i, (k, r)) in per.iter().enumerate() {
-        if i > 0 {
+    let mut first = true;
+    for k in KINDS {
+        let ki = k as usize;
+        let Some(r) = &per[ki] else { continue };
+        if !first {
             out.push(',');
         }
-        let _ = write!(out, "{{\"kind\":{},", q(k.name()));
+        first = false;
+        out.push_str("{\"kind\":");
+        json::write_str(out, k.name());
+        out.push(',');
         row_fields(out, r);
-        // models of this kind and period whose tokens have no cost
-        let mut models: Vec<&str> = rows_in(usage, from, to)
-            .filter(|((_, kk, _, _), r)| kk == k && r.has_unpriced())
-            .map(|((_, _, m, _), _)| m.as_str())
-            .filter(|m| !m.is_empty() && !prices::has_price(m))
-            .collect();
-        models.sort_unstable();
-        models.dedup();
+        let models = &mut unpriced[ki];
         if !models.is_empty() {
+            models.sort_unstable();
+            models.dedup();
             out.push_str(",\"unpriced\":");
-            write_unpriced(out, models.into_iter());
+            write_unpriced(out, models.iter().copied());
         }
         out.push('}');
     }
