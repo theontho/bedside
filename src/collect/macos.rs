@@ -420,11 +420,18 @@ fn parse_mtr_core_sensor(name: &str) -> Option<(bool, u32, u32)> {
     Some((is_p, cluster, sensor))
 }
 
-/// Partition IOHID temperature services into `(mtr_e, mtr_p, list, hid_has_mtr)`.
+struct HidTempSet<T> {
+    mtr_e: Vec<((u32, u32), T)>,
+    mtr_p: Vec<((u32, u32), T)>,
+    list: Vec<(T, TempKind)>,
+    hid_has_mtr: [bool; 2],
+}
+
+/// Partition IOHID temperature services into E/P MTR core sensors and general sensors.
 /// Parses numbered and unnumbered `eACC*`/`pACC*` MTR core sensors before the
 /// generic `classify_temp` / `"ACC MTR Temp"` gates so numbered clusters like
 /// `eACC0 MTR Temp Sensor3` and `pACC1 MTR Temp Sensor2` are discovered too.
-fn classify_hid_services<T: Copy>(items: impl IntoIterator<Item = (String, T)>) -> (Vec<((u32, u32), T)>, Vec<((u32, u32), T)>, Vec<(T, TempKind)>, [bool; 2]) {
+fn classify_hid_services<T: Copy>(items: impl IntoIterator<Item = (String, T)>) -> HidTempSet<T> {
     let mut per = [0usize; 4];
     let mut list = Vec::new();
     let mut mtr_e: Vec<((u32, u32), T)> = Vec::new();
@@ -459,7 +466,7 @@ fn classify_hid_services<T: Copy>(items: impl IntoIterator<Item = (String, T)>) 
     }
     mtr_e.sort_by_key(|(k, _)| *k);
     mtr_p.sort_by_key(|(k, _)| *k);
-    (mtr_e, mtr_p, list, hid_has_mtr)
+    HidTempSet { mtr_e, mtr_p, list, hid_has_mtr }
 }
 
 /// Map discovered E-core and P-core temperature sensors onto logical CPU indices
@@ -946,7 +953,7 @@ impl Mac {
             let p = Cf::new(unsafe { (h.service_copy_property)(s, self.k.product.ptr()) })?;
             Some((d::to_string(p.ptr()), s))
         });
-        let (mtr_e, mtr_p, mut list, hid_has_mtr) = classify_hid_services(named);
+        let HidTempSet { mtr_e, mtr_p, mut list, hid_has_mtr } = classify_hid_services(named);
         self.hid_has_mtr = hid_has_mtr;
         let mut cpu_count = list.iter().filter(|(_, k)| *k == TempKind::Cpu).count();
         let (e_cpus, p_cpus) = map_core_sensors(mtr_e.len(), mtr_p.len(), self.n_e, self.ncores);
@@ -2135,7 +2142,7 @@ mod tests {
         assert_eq!(classify_temp("pACC1 MTR Temp Sensor2"), Some(TempKind::Cpu));
 
         // Discovery path handles numbered clusters (eACC0/pACC1) alongside GPU/SSD sensors
-        let (mtr_e, mtr_p, list, hid_has_mtr) = classify_hid_services([
+        let HidTempSet { mtr_e, mtr_p, list, hid_has_mtr } = classify_hid_services([
             ("pACC1 MTR Temp Sensor2".to_string(), 10usize),
             ("eACC0 MTR Temp Sensor3".to_string(), 11),
             ("eACC0 MTR Temp Sensor0".to_string(), 12),
