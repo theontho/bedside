@@ -459,14 +459,16 @@ pub fn arm_cpu_name(text: &str) -> Option<String> {
             (k.trim() == key).then(|| v.trim().to_string())
         })
     };
-    let hex = |s: String| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok();
+    let hex = |s: String| u64::from_str_radix(s.trim_start_matches("0x").trim_start_matches("0X"), 16).ok();
     let imp = hex(val("CPU implementer")?)?;
     let part = val("CPU part").and_then(hex);
     let arm = |p: u64| -> Option<&'static str> {
         Some(match p {
+            0xd02 => "Cortex-A34",
             0xd03 => "Cortex-A53",
             0xd04 => "Cortex-A35",
             0xd05 => "Cortex-A55",
+            0xd06 => "Cortex-A65",
             0xd07 => "Cortex-A57",
             0xd08 => "Cortex-A72",
             0xd09 => "Cortex-A73",
@@ -474,31 +476,85 @@ pub fn arm_cpu_name(text: &str) -> Option<String> {
             0xd0b => "Cortex-A76",
             0xd0c => "Neoverse-N1",
             0xd0d => "Cortex-A77",
+            0xd0e => "Cortex-A76AE",
             0xd40 => "Neoverse-V1",
             0xd41 => "Cortex-A78",
+            0xd42 => "Cortex-A78AE",
+            0xd43 => "Cortex-A65AE",
             0xd44 => "Cortex-X1",
             0xd46 => "Cortex-A510",
             0xd47 => "Cortex-A710",
             0xd48 => "Cortex-X2",
             0xd49 => "Neoverse-N2",
+            0xd4a => "Neoverse-E1",
             0xd4b => "Cortex-A78C",
+            0xd4c => "Cortex-X1C",
             0xd4d => "Cortex-A715",
             0xd4e => "Cortex-X3",
             0xd4f => "Neoverse-V2",
             0xd80 => "Cortex-A520",
             0xd81 => "Cortex-A720",
             0xd82 => "Cortex-X4",
+            0xd83 => "Neoverse-V3AE",
+            0xd84 => "Neoverse-V3",
+            0xd85 => "Cortex-X925",
             0xd87 => "Cortex-A725",
+            0xd88 => "Cortex-A520AE",
+            0xd89 => "Cortex-A720AE",
+            0xd8e => "Neoverse-N3",
             _ => return None,
         })
     };
+    let apple = |p: u64| -> &'static str {
+        match p {
+            0x022 | 0x023 => "Apple M1",
+            0x024 | 0x025 => "Apple M1 Pro",
+            0x028 | 0x029 => "Apple M1 Max",
+            0x032 | 0x033 => "Apple M2",
+            0x034 | 0x035 => "Apple M2 Pro",
+            0x038 | 0x039 => "Apple M2 Max",
+            _ => "Apple",
+        }
+    };
+    let qcom = |p: u64| -> &'static str {
+        match p {
+            0x001 => "Qualcomm Oryon",
+            0x002 => "Qualcomm Oryon-2",
+            0x201 | 0x205 | 0x211 => "Qualcomm Kryo",
+            0x800 => "Qualcomm Falkor",
+            0x801 => "Qualcomm Kryo V2",
+            _ => "Qualcomm",
+        }
+    };
+    let ampere = |p: u64| -> &'static str {
+        match p {
+            0xac3 => "AmpereOne",
+            0xac4 => "AmpereOne M",
+            _ => "Ampere",
+        }
+    };
+    let msft = |p: u64| -> &'static str {
+        match p {
+            0xd49 => "Azure Cobalt 100",
+            _ => "Microsoft",
+        }
+    };
+    let nvidia = |p: u64| -> &'static str {
+        match p {
+            0x000 | 0x003 => "NVIDIA Denver",
+            0x004 => "NVIDIA Carmel",
+            _ => "NVIDIA",
+        }
+    };
     let name = match imp {
         0x41 => part.and_then(arm).map(str::to_string),
-        0x61 => Some("Apple".to_string()),
-        0x51 => Some("Qualcomm".to_string()),
-        0x46 => Some("Fujitsu".to_string()),
-        0x48 => Some("HiSilicon".to_string()),
-        0xc0 => Some("Ampere".to_string()),
+        0x46 => Some(if part == Some(0x001) { "A64FX" } else { "Fujitsu" }.to_string()),
+        0x48 => Some(if part == Some(0xd01) { "Kunpeng-920" } else { "HiSilicon" }.to_string()),
+        0x4e => Some(part.map_or("NVIDIA", nvidia).to_string()),
+        0x51 => Some(part.map_or("Qualcomm", qcom).to_string()),
+        0x61 => Some(part.map_or("Apple", apple).to_string()),
+        0x6d => Some(part.map_or("Microsoft", msft).to_string()),
+        0xc0 => Some(part.map_or("Ampere", ampere).to_string()),
         _ => None,
     };
     name.or_else(|| Some(format!("ARM 0x{imp:02x}/0x{:03x}", part.unwrap_or(0))))
@@ -531,6 +587,393 @@ pub fn v3d_busy(prev: &(u64, Vec<u64>), cur: &(u64, Vec<u64>)) -> Option<f64> {
     let dt = cur.0.checked_sub(prev.0).filter(|&d| d > 0)? as f64;
     let max = cur.1.iter().zip(&prev.1).map(|(c, p)| c.saturating_sub(*p)).max()? as f64;
     Some((max / dt * 100.0).clamp(0.0, 100.0))
+}
+
+// ---------------------------------------------------------------- Linux RAPL / amd_energy
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RaplDomain {
+    Pkg,
+    Core,
+    Dram,
+    Psys,
+}
+
+impl RaplDomain {
+    pub fn from_tag(s: &str) -> Option<RaplDomain> {
+        match s {
+            "pkg" => Some(RaplDomain::Pkg),
+            "core" => Some(RaplDomain::Core),
+            "dram" => Some(RaplDomain::Dram),
+            "psys" => Some(RaplDomain::Psys),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RaplDomains {
+    pub pkg: bool,
+    pub core: bool,
+    pub dram: bool,
+    pub psys: bool,
+}
+
+impl RaplDomains {
+    pub fn from_slice(domains: &[RaplDomain]) -> RaplDomains {
+        let mut out = RaplDomains::default();
+        for &d in domains {
+            match d {
+                RaplDomain::Pkg => out.pkg = true,
+                RaplDomain::Core => out.core = true,
+                RaplDomain::Dram => out.dram = true,
+                RaplDomain::Psys => out.psys = true,
+            }
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RaplWatts {
+    pub pkg: Option<f64>,
+    pub core: Option<f64>,
+    pub dram: Option<f64>,
+    pub psys: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RaplZonePath {
+    pub domain: RaplDomain,
+    pub energy_path: std::path::PathBuf,
+    pub max_uj: u64,
+}
+
+/// Parse a powercap directory name: `intel-rapl:<N>` -> `(N, None)` and
+/// `intel-rapl:<N>:<M>` -> `(N, Some(M))`. Rejects `intel-rapl` and
+/// `intel-rapl-mmio:*` so MMIO mirrors are never double-counted.
+pub fn parse_powercap_zone_name(dir_name: &str) -> Option<(u32, Option<u32>)> {
+    let rest = dir_name.strip_prefix("intel-rapl:")?;
+    if let Some((pkg, sub)) = rest.split_once(':') {
+        if sub.contains(':') {
+            return None;
+        }
+        Some((pkg.parse().ok()?, Some(sub.parse().ok()?)))
+    } else {
+        Some((rest.parse().ok()?, None))
+    }
+}
+
+/// Classify a powercap zone's `name` file into a bedside RAPL domain.
+pub fn classify_powercap_domain(is_child: bool, zone_name: &str) -> Option<RaplDomain> {
+    let name = zone_name.trim();
+    if is_child {
+        match name {
+            "core" => Some(RaplDomain::Core),
+            "dram" => Some(RaplDomain::Dram),
+            _ => None,
+        }
+    } else if name == "package" || name.starts_with("package-") {
+        Some(RaplDomain::Pkg)
+    } else if name == "psys" {
+        Some(RaplDomain::Psys)
+    } else {
+        None
+    }
+}
+
+/// Classify an `amd_energy` / `zenergy` hwmon label (`Esocket0`, `Ecore000`).
+pub fn classify_amd_energy_label(label: &str) -> Option<RaplDomain> {
+    let label = label.trim();
+    if label.starts_with("Esocket") {
+        Some(RaplDomain::Pkg)
+    } else if label.starts_with("Ecore") {
+        Some(RaplDomain::Core)
+    } else {
+        None
+    }
+}
+
+fn read_trimmed(path: &std::path::Path) -> Option<String> {
+    let s = std::fs::read_to_string(path).ok()?;
+    Some(s.trim().to_string())
+}
+
+/// Enumerate all `intel-rapl:<N>` and `intel-rapl:<N>:<M>` zones under
+/// `powercap_root`, sorted deterministically by socket and subzone index.
+pub fn discover_powercap_zones(powercap_root: &std::path::Path) -> Vec<RaplZonePath> {
+    let Ok(rd) = std::fs::read_dir(powercap_root) else { return Vec::new() };
+    let mut raw: Vec<((u32, Option<u32>), std::path::PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        let Some(key) = parse_powercap_zone_name(&name) else { continue };
+        raw.push((key, entry.path()));
+    }
+    // Also inspect child directories under top-level zones in case a fixture
+    // nests intel-rapl:N:M inside intel-rapl:N without flat class symlinks.
+    let parents: Vec<(u32, std::path::PathBuf)> = raw.iter().filter(|((_, sub), _)| sub.is_none()).map(|((pkg, _), p)| (*pkg, p.clone())).collect();
+    for (pkg, parent) in parents {
+        let Ok(sub_rd) = std::fs::read_dir(&parent) else { continue };
+        for entry in sub_rd.flatten() {
+            let Ok(name) = entry.file_name().into_string() else { continue };
+            let Some((p, Some(m))) = parse_powercap_zone_name(&name) else { continue };
+            if p == pkg && !raw.iter().any(|(k, _)| *k == (p, Some(m))) {
+                raw.push(((p, Some(m)), entry.path()));
+            }
+        }
+    }
+    raw.sort_by_key(|((pkg, sub), _)| (*pkg, sub.is_some(), sub.unwrap_or(0)));
+    let mut out = Vec::new();
+    for ((_, sub), dir) in raw {
+        if out.len() >= 64 {
+            break;
+        }
+        let Some(zone_name) = read_trimmed(&dir.join("name")) else { continue };
+        let Some(domain) = classify_powercap_domain(sub.is_some(), &zone_name) else { continue };
+        let energy_path = dir.join("energy_uj");
+        if !energy_path.exists() {
+            continue;
+        }
+        let max_uj = read_trimmed(&dir.join("max_energy_range_uj")).and_then(|s| parse_u64(&s)).unwrap_or(0);
+        out.push(RaplZonePath { domain, energy_path, max_uj });
+    }
+    out
+}
+
+/// Enumerate `amd_energy` / `zenergy` hwmon energy counters (`Esocket*`,
+/// `Ecore*`) under `hwmon_root` (typically `/sys/class/hwmon`).
+pub fn discover_amd_energy_zones(hwmon_root: &std::path::Path) -> Vec<RaplZonePath> {
+    let Ok(rd) = std::fs::read_dir(hwmon_root) else { return Vec::new() };
+    let mut dirs: Vec<String> = rd.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
+    dirs.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+    let mut out = Vec::new();
+    for hw in dirs {
+        let base = hwmon_root.join(&hw);
+        let Some(name) = read_trimmed(&base.join("name")) else { continue };
+        if name != "amd_energy" && name != "zenergy" {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(&base) else { continue };
+        let mut indices: Vec<u32> = files
+            .flatten()
+            .filter_map(|e| {
+                let s = e.file_name().into_string().ok()?;
+                let mid = s.strip_prefix("energy")?.strip_suffix("_input")?;
+                mid.parse::<u32>().ok()
+            })
+            .collect();
+        indices.sort_unstable();
+        for idx in indices {
+            let Some(label) = read_trimmed(&base.join(format!("energy{idx}_label"))) else { continue };
+            let Some(domain) = classify_amd_energy_label(&label) else { continue };
+            let energy_path = base.join(format!("energy{idx}_input"));
+            if energy_path.exists() {
+                out.push(RaplZonePath { domain, energy_path, max_uj: 0 });
+            }
+        }
+    }
+    out
+}
+
+/// Parse a `bedside-rapl` v2 response line: `v2 pkg:123:456 dram:78:90 ...`.
+pub fn parse_rapl_helper_v2(line: &str) -> Option<Vec<(RaplDomain, Option<u64>, u64)>> {
+    let rest = line.trim().strip_prefix("v2")?;
+    if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    let mut out = Vec::new();
+    for tok in fields(rest) {
+        if tok == "-" {
+            continue;
+        }
+        let mut parts = tok.split(':');
+        let domain = RaplDomain::from_tag(parts.next()?)?;
+        let val_s = parts.next()?;
+        let max_s = parts.next()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let val = if val_s == "-" { None } else { Some(parse_u64(val_s)?) };
+        let max = if max_s == "-" { 0 } else { parse_u64(max_s)? };
+        out.push((domain, val, max));
+    }
+    Some(out)
+}
+
+/// Compute per-domain watts from per-counter energy readings (microjoules),
+/// wrapping each counter independently before summing sockets/cores in a domain.
+/// A domain with any missing counter reading produces `None` rather than a partial total.
+pub fn rapl_watts_from_deltas(domains: &[RaplDomain], prev: &[Option<u64>], cur: &[Option<u64>], max: &[u64], dt: f64) -> RaplWatts {
+    if dt <= 0.05 {
+        return RaplWatts::default();
+    }
+    let domain_w = |target: RaplDomain| -> Option<f64> {
+        let mut count = 0usize;
+        let mut sum_uj = 0.0f64;
+        for (i, &dom) in domains.iter().enumerate() {
+            if dom != target {
+                continue;
+            }
+            count += 1;
+            let (p, c) = (prev.get(i).copied().flatten()?, cur.get(i).copied().flatten()?);
+            let m = max.get(i).copied().unwrap_or(0);
+            sum_uj += wrap_delta(c, p, m) as f64;
+        }
+        (count > 0).then(|| sum_uj / 1e6 / dt)
+    };
+    RaplWatts { pkg: domain_w(RaplDomain::Pkg), core: domain_w(RaplDomain::Core), dram: domain_w(RaplDomain::Dram), psys: domain_w(RaplDomain::Psys) }
+}
+
+// ---------------------------------------------------------------- Intel GPU (i915 / xe)
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntelDriver {
+    I915,
+    Xe,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntelGpuPaths {
+    pub card: String,
+    pub driver: IntelDriver,
+    pub discrete: bool,
+    pub busy: Option<std::path::PathBuf>,
+    pub idle_ms: Option<std::path::PathBuf>,
+    pub freq_mhz: Option<std::path::PathBuf>,
+    pub vram_total: u64,
+    pub vram_used: Option<std::path::PathBuf>,
+    pub vram_avail: Option<std::path::PathBuf>,
+    pub power_uw: Option<std::path::PathBuf>,
+    pub energy_uj: Option<std::path::PathBuf>,
+    pub power_limit_uw: Option<std::path::PathBuf>,
+    pub temp: Option<std::path::PathBuf>,
+}
+
+fn first_existing(paths: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
+    paths.iter().find(|p| p.exists()).cloned()
+}
+
+fn first_hwmon_dir(dev: &std::path::Path) -> Option<std::path::PathBuf> {
+    let hdir = dev.join("hwmon");
+    let mut dirs: Vec<String> = std::fs::read_dir(&hdir).ok()?.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
+    dirs.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+    dirs.into_iter().next().map(|h| hdir.join(h))
+}
+
+/// Inspect one Intel DRM card directory (`/sys/class/drm/cardN`) with a known driver.
+pub fn discover_intel_gpu_at(card_dir: &std::path::Path, card: &str, driver: IntelDriver) -> Option<IntelGpuPaths> {
+    let dev = card_dir.join("device");
+    if read_trimmed(&dev.join("vendor")).as_deref() != Some("0x8086") {
+        return None;
+    }
+    let busy = first_existing(&[dev.join("gpu_busy_percent")]);
+    let idle_ms = match driver {
+        IntelDriver::Xe => first_existing(&[dev.join("tile0/gt0/gtidle/idle_residency_ms")]),
+        IntelDriver::I915 => first_existing(&[card_dir.join("gt/gt0/rc6_residency_ms"), card_dir.join("power/rc6_residency_ms")]),
+    };
+    let freq_mhz = match driver {
+        IntelDriver::Xe => first_existing(&[dev.join("tile0/gt0/freq0/act_freq"), dev.join("tile0/gt0/freq0/cur_freq")]),
+        IntelDriver::I915 => first_existing(&[
+            card_dir.join("gt/gt0/rps_act_freq_mhz"),
+            card_dir.join("gt_act_freq_mhz"),
+            card_dir.join("gt/gt0/rps_cur_freq_mhz"),
+            card_dir.join("gt_cur_freq_mhz"),
+        ]),
+    };
+    let vram_total = first_existing(&[
+        dev.join("mem_info_vram_total"),
+        dev.join("lmem_total_bytes"),
+        card_dir.join("lmem_total_bytes"),
+        dev.join("tile0/memory/physical_vram_size_bytes"),
+    ])
+    .and_then(|p| read_trimmed(&p))
+    .and_then(|s| parse_u64(&s))
+    .unwrap_or(0);
+    let vram_used = first_existing(&[dev.join("mem_info_vram_used"), dev.join("lmem_used_bytes"), card_dir.join("lmem_used_bytes")]);
+    let vram_avail =
+        if vram_used.is_none() && vram_total > 0 { first_existing(&[dev.join("lmem_avail_bytes"), card_dir.join("lmem_avail_bytes")]) } else { None };
+    let (mut power_uw, mut energy_uj, mut power_limit_uw, mut temp) = (None, None, None, None);
+    if let Some(hw) = first_hwmon_dir(&dev) {
+        power_uw = first_existing(&[hw.join("power1_average"), hw.join("power1_input")]);
+        if power_uw.is_none() {
+            energy_uj = first_existing(&[hw.join("energy1_input")]);
+        }
+        power_limit_uw = first_existing(&[hw.join("power1_cap"), hw.join("power1_max")]);
+        temp = first_existing(&[hw.join("temp1_input")]);
+    }
+    let any = busy.is_some() || idle_ms.is_some() || freq_mhz.is_some() || vram_total > 0 || power_uw.is_some() || energy_uj.is_some() || temp.is_some();
+    if !any {
+        return None;
+    }
+    // i915_hwmon and xe_hwmon only register on discrete Intel GPUs (IS_DGFX).
+    let discrete = vram_total > 0 || power_uw.is_some() || energy_uj.is_some() || temp.is_some();
+    Some(IntelGpuPaths {
+        card: card.to_string(),
+        driver,
+        discrete,
+        busy,
+        idle_ms,
+        freq_mhz,
+        vram_total,
+        vram_used,
+        vram_avail,
+        power_uw,
+        energy_uj,
+        power_limit_uw,
+        temp,
+    })
+}
+
+/// Enumerate Intel GPUs (`0x8086`, driver `i915` or `xe`) under `drm_root`
+/// (typically `/sys/class/drm`), sorted numerically by card index.
+pub fn discover_intel_gpus(drm_root: &std::path::Path) -> Vec<IntelGpuPaths> {
+    let Ok(rd) = std::fs::read_dir(drm_root) else { return Vec::new() };
+    let mut cards: Vec<(u32, String)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let idx = name.strip_prefix("card")?.parse::<u32>().ok()?;
+            Some((idx, name))
+        })
+        .collect();
+    cards.sort_by_key(|(idx, _)| *idx);
+    let mut out = Vec::new();
+    for (_, card) in cards {
+        if out.len() >= 4 {
+            break;
+        }
+        let card_dir = drm_root.join(&card);
+        let drv = std::fs::read_link(card_dir.join("device/driver")).ok();
+        let driver = match drv.as_ref().and_then(|p| p.file_name()).and_then(|s| s.to_str()) {
+            Some("i915") => IntelDriver::I915,
+            Some("xe") => IntelDriver::Xe,
+            _ => continue,
+        };
+        if let Some(gpu) = discover_intel_gpu_at(&card_dir, &card, driver) {
+            out.push(gpu);
+        }
+    }
+    out
+}
+
+/// Active % from two cumulative GT idle residency readings (`rc6_residency_ms`
+/// or `idle_residency_ms`). Returns `None` when both readings are 0 (RC6/C6
+/// disabled) or on wrap/reset.
+pub fn intel_active_pct(prev_idle_ms: u64, cur_idle_ms: u64, dt_s: f64) -> Option<f64> {
+    if dt_s <= 0.05 || cur_idle_ms < prev_idle_ms || (prev_idle_ms == 0 && cur_idle_ms == 0) {
+        return None;
+    }
+    let delta_ms = (cur_idle_ms - prev_idle_ms) as f64;
+    let dt_ms = dt_s * 1000.0;
+    Some(((1.0 - delta_ms / dt_ms) * 100.0).clamp(0.0, 100.0))
+}
+
+/// Watts from two cumulative Intel GPU hwmon `energy1_input` readings (microjoules).
+pub fn intel_energy_watts(prev_uj: u64, cur_uj: u64, dt_s: f64) -> Option<f64> {
+    if dt_s <= 0.05 || cur_uj < prev_uj {
+        return None;
+    }
+    Some((cur_uj - prev_uj) as f64 / 1e6 / dt_s)
 }
 
 #[cfg(test)]
@@ -756,5 +1199,258 @@ size                            4    2147483648
         assert_eq!(v3d_busy(&a, &b), Some(25.0));
         assert_eq!(v3d_busy(&b, &b), None);
         assert_eq!(parse_v3d_stats("queue\ttimestamp\tjobs\truntime\n"), None);
+    }
+
+    #[test]
+    fn arm64_midr_table_entries() {
+        let cases = [
+            ("0x41", "0xd0c", "Neoverse-N1"),
+            ("0x41", "0xd40", "Neoverse-V1"),
+            ("0x41", "0xd42", "Cortex-A78AE"),
+            ("0x41", "0xd49", "Neoverse-N2"),
+            ("0x41", "0xd4f", "Neoverse-V2"),
+            ("0x41", "0xd80", "Cortex-A520"),
+            ("0x41", "0xd81", "Cortex-A720"),
+            ("0x41", "0xd82", "Cortex-X4"),
+            ("0x41", "0xd83", "Neoverse-V3AE"),
+            ("0x41", "0xd84", "Neoverse-V3"),
+            ("0x41", "0xd85", "Cortex-X925"),
+            ("0x41", "0xd87", "Cortex-A725"),
+            ("0x41", "0xd88", "Cortex-A520AE"),
+            ("0x41", "0xd89", "Cortex-A720AE"),
+            ("0x41", "0xd8e", "Neoverse-N3"),
+            ("0x46", "0x001", "A64FX"),
+            ("0x48", "0xd01", "Kunpeng-920"),
+            ("0x4e", "0x004", "NVIDIA Carmel"),
+            ("0x51", "0x001", "Qualcomm Oryon"),
+            ("0x51", "0x002", "Qualcomm Oryon-2"),
+            ("0x51", "0x205", "Qualcomm Kryo"),
+            ("0x51", "0x800", "Qualcomm Falkor"),
+            ("0x51", "0x801", "Qualcomm Kryo V2"),
+            ("0x51", "0x999", "Qualcomm"),
+            ("0x61", "0x022", "Apple M1"),
+            ("0x61", "0x025", "Apple M1 Pro"),
+            ("0x61", "0x029", "Apple M1 Max"),
+            ("0x61", "0x032", "Apple M2"),
+            ("0x61", "0x035", "Apple M2 Pro"),
+            ("0x61", "0x039", "Apple M2 Max"),
+            ("0x61", "0x999", "Apple"),
+            ("0x6d", "0xd49", "Azure Cobalt 100"),
+            ("0xc0", "0xac3", "AmpereOne"),
+            ("0xc0", "0xac4", "AmpereOne M"),
+            ("0xc0", "0x999", "Ampere"),
+            ("0X41", "0XD8E", "Neoverse-N3"),
+            ("0x99", "0x123", "ARM 0x99/0x123"),
+        ];
+        for (imp, part, want) in cases {
+            let txt = format!("CPU implementer\t: {imp}\nCPU part\t: {part}\n");
+            assert_eq!(arm_cpu_name(&txt).as_deref(), Some(want), "{imp}/{part}");
+        }
+    }
+
+    #[test]
+    fn rapl_zone_parsing_v2_helper_and_multi_socket_deltas() {
+        assert_eq!(parse_powercap_zone_name("intel-rapl:0"), Some((0, None)));
+        assert_eq!(parse_powercap_zone_name("intel-rapl:1"), Some((1, None)));
+        assert_eq!(parse_powercap_zone_name("intel-rapl:0:0"), Some((0, Some(0))));
+        assert_eq!(parse_powercap_zone_name("intel-rapl:0:1"), Some((0, Some(1))));
+        assert_eq!(parse_powercap_zone_name("intel-rapl"), None);
+        assert_eq!(parse_powercap_zone_name("intel-rapl-mmio:0"), None);
+        assert_eq!(parse_powercap_zone_name("intel-rapl:0:0:0"), None);
+
+        assert_eq!(classify_powercap_domain(false, "package-0\n"), Some(RaplDomain::Pkg));
+        assert_eq!(classify_powercap_domain(false, "package-1"), Some(RaplDomain::Pkg));
+        assert_eq!(classify_powercap_domain(false, "psys"), Some(RaplDomain::Psys));
+        assert_eq!(classify_powercap_domain(false, "core"), None);
+        assert_eq!(classify_powercap_domain(true, "core"), Some(RaplDomain::Core));
+        assert_eq!(classify_powercap_domain(true, "dram"), Some(RaplDomain::Dram));
+        assert_eq!(classify_powercap_domain(true, "uncore"), None);
+        assert_eq!(classify_amd_energy_label("Esocket0\n"), Some(RaplDomain::Pkg));
+        assert_eq!(classify_amd_energy_label("Ecore015\n"), Some(RaplDomain::Core));
+        assert_eq!(classify_amd_energy_label("other"), None);
+
+        assert_eq!(
+            parse_rapl_helper_v2("v2 pkg:1000:5000 core:400:5000 dram:-:2000 psys:9000:0"),
+            Some(vec![
+                (RaplDomain::Pkg, Some(1000), 5000),
+                (RaplDomain::Core, Some(400), 5000),
+                (RaplDomain::Dram, None, 2000),
+                (RaplDomain::Psys, Some(9000), 0),
+            ])
+        );
+        assert_eq!(parse_rapl_helper_v2("v2 -"), Some(Vec::new()));
+        assert_eq!(parse_rapl_helper_v2("2000000 500000 10000000 10000000"), None);
+        assert_eq!(parse_rapl_helper_v2("v2 bad:1:2"), None);
+
+        // Dual-socket summation with independent counter wrap on socket 0,
+        // both core and dram children on each socket, plus psys.
+        let domains = [RaplDomain::Pkg, RaplDomain::Core, RaplDomain::Dram, RaplDomain::Pkg, RaplDomain::Core, RaplDomain::Dram, RaplDomain::Psys];
+        let prev = [Some(9_000_000), Some(1_000_000), Some(500_000), Some(4_000_000), Some(2_000_000), Some(800_000), Some(10_000_000)];
+        let cur = [Some(1_000_000), Some(2_500_000), Some(1_000_000), Some(7_000_000), Some(3_500_000), Some(1_300_000), Some(18_000_000)];
+        let max = [10_000_000, 10_000_000, 10_000_000, 10_000_000, 10_000_000, 10_000_000, 100_000_000];
+        let w = rapl_watts_from_deltas(&domains, &prev, &cur, &max, 1.0);
+        assert_eq!(w, RaplWatts { pkg: Some(5.0), core: Some(3.0), dram: Some(1.0), psys: Some(8.0) });
+
+        // Missing reading on one socket suppresses that domain rather than emitting a half-sum.
+        let mut partial = cur;
+        partial[3] = None;
+        let w_partial = rapl_watts_from_deltas(&domains, &prev, &partial, &max, 1.0);
+        assert_eq!(w_partial.pkg, None);
+        assert_eq!(w_partial.core, Some(3.0));
+        assert_eq!(w_partial.dram, Some(1.0));
+        assert_eq!(w_partial.psys, Some(8.0));
+
+        assert_eq!(rapl_watts_from_deltas(&domains, &prev, &cur, &max, 0.01), RaplWatts::default());
+    }
+
+    fn put_fixture(root: &std::path::Path, rel: &str, body: &str) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rapl_powercap_filesystem_fixture() {
+        let tmp = crate::store::TmpDir::new("rapl-pc");
+        put_fixture(&tmp.0, "intel-rapl:0/name", "package-0\n");
+        put_fixture(&tmp.0, "intel-rapl:0/energy_uj", "1000\n");
+        put_fixture(&tmp.0, "intel-rapl:0/max_energy_range_uj", "262143328850\n");
+        put_fixture(&tmp.0, "intel-rapl:0:0/name", "core\n");
+        put_fixture(&tmp.0, "intel-rapl:0:0/energy_uj", "500\n");
+        put_fixture(&tmp.0, "intel-rapl:0:1/name", "dram\n");
+        put_fixture(&tmp.0, "intel-rapl:0:1/energy_uj", "200\n");
+        put_fixture(&tmp.0, "intel-rapl:0:2/name", "uncore\n");
+        put_fixture(&tmp.0, "intel-rapl:0:2/energy_uj", "100\n");
+        put_fixture(&tmp.0, "intel-rapl:1/name", "package-1\n");
+        put_fixture(&tmp.0, "intel-rapl:1/energy_uj", "1100\n");
+        // Nested child without flat symlink
+        put_fixture(&tmp.0, "intel-rapl:1/intel-rapl:1:0/name", "core\n");
+        put_fixture(&tmp.0, "intel-rapl:1/intel-rapl:1:0/energy_uj", "600\n");
+        put_fixture(&tmp.0, "intel-rapl:2/name", "psys\n");
+        put_fixture(&tmp.0, "intel-rapl:2/energy_uj", "3000\n");
+        // MMIO mirror must be skipped
+        put_fixture(&tmp.0, "intel-rapl-mmio:0/name", "package-0\n");
+        put_fixture(&tmp.0, "intel-rapl-mmio:0/energy_uj", "1000\n");
+
+        let zones = discover_powercap_zones(&tmp.0);
+        assert_eq!(
+            zones.iter().map(|z| z.domain).collect::<Vec<_>>(),
+            [RaplDomain::Pkg, RaplDomain::Core, RaplDomain::Dram, RaplDomain::Pkg, RaplDomain::Core, RaplDomain::Psys]
+        );
+        assert_eq!(zones[0].max_uj, 262_143_328_850);
+    }
+
+    #[test]
+    fn amd_energy_and_zenergy_filesystem_fixture() {
+        let tmp = crate::store::TmpDir::new("amd-energy");
+        put_fixture(&tmp.0, "hwmon0/name", "k10temp\n");
+        put_fixture(&tmp.0, "hwmon2/name", "amd_energy\n");
+        put_fixture(&tmp.0, "hwmon2/energy1_label", "Ecore000\n");
+        put_fixture(&tmp.0, "hwmon2/energy1_input", "100\n");
+        put_fixture(&tmp.0, "hwmon2/energy2_label", "Ecore001\n");
+        put_fixture(&tmp.0, "hwmon2/energy2_input", "200\n");
+        put_fixture(&tmp.0, "hwmon2/energy10_label", "Esocket0\n");
+        put_fixture(&tmp.0, "hwmon2/energy10_input", "1000\n");
+        put_fixture(&tmp.0, "hwmon2/energy11_label", "Esocket1\n");
+        put_fixture(&tmp.0, "hwmon2/energy11_input", "2000\n");
+        put_fixture(&tmp.0, "hwmon10/name", "zenergy\n");
+        put_fixture(&tmp.0, "hwmon10/energy1_label", "Esocket0\n");
+        put_fixture(&tmp.0, "hwmon10/energy1_input", "500\n");
+
+        let zones = discover_amd_energy_zones(&tmp.0);
+        assert_eq!(zones.iter().map(|z| z.domain).collect::<Vec<_>>(), [RaplDomain::Core, RaplDomain::Core, RaplDomain::Pkg, RaplDomain::Pkg, RaplDomain::Pkg]);
+    }
+
+    #[test]
+    fn intel_gpu_sysfs_fixtures_and_metrics() {
+        let tmp = crate::store::TmpDir::new("intel-gpu");
+        // 1) i915 integrated GPU (legacy single-gt layout)
+        let igpu = tmp.0.join("card0");
+        put_fixture(&igpu, "device/vendor", "0x8086\n");
+        put_fixture(&igpu, "power/rc6_residency_ms", "12000\n");
+        put_fixture(&igpu, "gt_act_freq_mhz", "650\n");
+        let p0 = discover_intel_gpu_at(&igpu, "card0", IntelDriver::I915).unwrap();
+        assert!(!p0.discrete);
+        assert_eq!(p0.driver, IntelDriver::I915);
+        assert!(p0.idle_ms.unwrap().ends_with("rc6_residency_ms"));
+        assert!(p0.freq_mhz.unwrap().ends_with("gt_act_freq_mhz"));
+        assert!(p0.power_uw.is_none() && p0.energy_uj.is_none() && p0.temp.is_none());
+
+        // 2) i915 discrete GPU (multi-gt layout + energy1_input + lmem_avail_bytes)
+        let dgpu = tmp.0.join("card1");
+        put_fixture(&dgpu, "device/vendor", "0x8086\n");
+        put_fixture(&dgpu, "gt/gt0/rc6_residency_ms", "5000\n");
+        put_fixture(&dgpu, "gt/gt0/rps_act_freq_mhz", "1800\n");
+        put_fixture(&dgpu, "device/lmem_total_bytes", &(16u64 << 30).to_string());
+        put_fixture(&dgpu, "device/lmem_avail_bytes", &(12u64 << 30).to_string());
+        put_fixture(&dgpu, "device/hwmon/hwmon3/energy1_input", "50000000\n");
+        put_fixture(&dgpu, "device/hwmon/hwmon3/power1_max", "225000000\n");
+        put_fixture(&dgpu, "device/hwmon/hwmon3/temp1_input", "58000\n");
+        let p1 = discover_intel_gpu_at(&dgpu, "card1", IntelDriver::I915).unwrap();
+        assert!(p1.discrete);
+        assert_eq!(p1.vram_total, 16u64 << 30);
+        assert!(p1.vram_used.is_none() && p1.vram_avail.is_some());
+        assert!(p1.power_uw.is_none() && p1.energy_uj.is_some());
+        assert!(p1.power_limit_uw.is_some() && p1.temp.is_some());
+
+        // 3) xe discrete GPU (tile0/gt0 + power1_average preferred over energy1_input)
+        let xegpu = tmp.0.join("card2");
+        put_fixture(&xegpu, "device/vendor", "0x8086\n");
+        put_fixture(&xegpu, "device/tile0/gt0/gtidle/idle_residency_ms", "2000\n");
+        put_fixture(&xegpu, "device/tile0/gt0/freq0/act_freq", "2400\n");
+        put_fixture(&xegpu, "device/mem_info_vram_total", &(12u64 << 30).to_string());
+        put_fixture(&xegpu, "device/mem_info_vram_used", &(3u64 << 30).to_string());
+        put_fixture(&xegpu, "device/hwmon/hwmon5/power1_average", "75000000\n");
+        put_fixture(&xegpu, "device/hwmon/hwmon5/energy1_input", "99999999\n");
+        put_fixture(&xegpu, "device/hwmon/hwmon5/power1_cap", "190000000\n");
+        put_fixture(&xegpu, "device/hwmon/hwmon5/temp1_input", "62000\n");
+        let p2 = discover_intel_gpu_at(&xegpu, "card2", IntelDriver::Xe).unwrap();
+        assert!(p2.discrete);
+        assert_eq!(p2.driver, IntelDriver::Xe);
+        assert!(p2.power_uw.is_some() && p2.energy_uj.is_none());
+        assert!(p2.vram_used.is_some() && p2.vram_avail.is_none());
+
+        // Non-Intel vendor rejected
+        let amd = tmp.0.join("card3");
+        put_fixture(&amd, "device/vendor", "0x1002\n");
+        put_fixture(&amd, "gt_act_freq_mhz", "1000\n");
+        assert!(discover_intel_gpu_at(&amd, "card3", IntelDriver::I915).is_none());
+
+        // Utilization & energy calculations
+        assert_eq!(intel_active_pct(1000, 1000, 1.0), Some(100.0));
+        assert_eq!(intel_active_pct(1000, 1250, 1.0), Some(75.0));
+        assert_eq!(intel_active_pct(1000, 2000, 1.0), Some(0.0));
+        assert_eq!(intel_active_pct(1000, 2200, 1.0), Some(0.0));
+        assert_eq!(intel_active_pct(0, 0, 1.0), None);
+        assert_eq!(intel_active_pct(2000, 1000, 1.0), None);
+        assert_eq!(intel_active_pct(1000, 1100, 0.01), None);
+
+        assert_eq!(intel_energy_watts(10_000_000, 55_000_000, 1.0), Some(45.0));
+        assert_eq!(intel_energy_watts(55_000_000, 10_000_000, 1.0), None);
+        assert_eq!(intel_energy_watts(10_000_000, 55_000_000, 0.01), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn intel_gpu_drm_dir_discovery() {
+        let tmp = crate::store::TmpDir::new("intel-drm-dir");
+        std::fs::create_dir_all(tmp.0.join("drv/i915")).unwrap();
+        std::fs::create_dir_all(tmp.0.join("drv/xe")).unwrap();
+        std::fs::create_dir_all(tmp.0.join("drv/amdgpu")).unwrap();
+        put_fixture(&tmp.0, "card0/device/vendor", "0x8086\n");
+        put_fixture(&tmp.0, "card0/gt_act_freq_mhz", "500\n");
+        std::os::unix::fs::symlink(tmp.0.join("drv/i915"), tmp.0.join("card0/device/driver")).unwrap();
+        put_fixture(&tmp.0, "card0-DP-1/status", "connected\n");
+        put_fixture(&tmp.0, "card1/device/vendor", "0x1002\n");
+        std::os::unix::fs::symlink(tmp.0.join("drv/amdgpu"), tmp.0.join("card1/device/driver")).unwrap();
+        put_fixture(&tmp.0, "card2/device/vendor", "0x8086\n");
+        put_fixture(&tmp.0, "card2/device/tile0/gt0/freq0/act_freq", "2000\n");
+        std::os::unix::fs::symlink(tmp.0.join("drv/xe"), tmp.0.join("card2/device/driver")).unwrap();
+
+        let gpus = discover_intel_gpus(&tmp.0);
+        assert_eq!(gpus.len(), 2);
+        assert_eq!((gpus[0].card.as_str(), gpus[0].driver), ("card0", IntelDriver::I915));
+        assert_eq!((gpus[1].card.as_str(), gpus[1].driver), ("card2", IntelDriver::Xe));
     }
 }

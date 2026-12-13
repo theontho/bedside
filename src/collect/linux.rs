@@ -171,6 +171,126 @@ struct AmdState {
     ids: [u32; 10],
 }
 
+struct IntelGpuState {
+    discrete: bool,
+    busy: Option<File>,
+    idle_ms: Option<File>,
+    idle_prev: Option<u64>,
+    freq_mhz: Option<File>,
+    vram_total: u64,
+    vram_used: Option<File>,
+    vram_avail: Option<File>,
+    power_uw: Option<File>,
+    energy_uj: Option<File>,
+    energy_prev: Option<u64>,
+    power_limit_uw: Option<File>,
+    temp: Option<File>,
+    id_u: Option<u32>,
+    id_mem: Option<u32>,
+    id_memt: Option<u32>,
+    id_pw: Option<u32>,
+    id_pl: Option<u32>,
+    id_t: Option<u32>,
+    id_sm: Option<u32>,
+}
+
+fn open_intel_gpu(p: &parse::IntelGpuPaths, idx: usize, reg: &mut Registry) -> Option<IntelGpuState> {
+    let busy = p.busy.as_deref().and_then(open);
+    let idle_ms = p.idle_ms.as_deref().and_then(open);
+    let freq_mhz = p.freq_mhz.as_deref().and_then(open);
+    let vram_used = p.vram_used.as_deref().and_then(open);
+    let vram_avail = p.vram_avail.as_deref().and_then(open);
+    let power_uw = p.power_uw.as_deref().and_then(open);
+    let energy_uj = p.energy_uj.as_deref().and_then(open);
+    let power_limit_uw = p.power_limit_uw.as_deref().and_then(open);
+    let temp = p.temp.as_deref().and_then(open);
+    let any = busy.is_some() || idle_ms.is_some() || freq_mhz.is_some() || p.vram_total > 0 || power_uw.is_some() || energy_uj.is_some() || temp.is_some();
+    if !any {
+        return None;
+    }
+    let id_u = (busy.is_some() || idle_ms.is_some()).then(|| reg.add(&format!("i{idx}.u"), 1));
+    let id_mem = (vram_used.is_some() || (vram_avail.is_some() && p.vram_total > 0)).then(|| reg.add(&format!("i{idx}.mem"), 1));
+    let id_memt = (p.vram_total > 0).then(|| reg.add(&format!("i{idx}.memt"), 1));
+    let id_pw = (power_uw.is_some() || energy_uj.is_some()).then(|| reg.add(&format!("i{idx}.pw"), 10));
+    let id_pl = power_limit_uw.is_some().then(|| reg.add(&format!("i{idx}.pl"), 1));
+    let id_t = temp.is_some().then(|| reg.add(&format!("i{idx}.t"), 1));
+    let id_sm = freq_mhz.is_some().then(|| reg.add(&format!("i{idx}.sm"), 1));
+    Some(IntelGpuState {
+        discrete: p.discrete,
+        busy,
+        idle_ms,
+        idle_prev: None,
+        freq_mhz,
+        vram_total: p.vram_total,
+        vram_used,
+        vram_avail,
+        power_uw,
+        energy_uj,
+        energy_prev: None,
+        power_limit_uw,
+        temp,
+        id_u,
+        id_mem,
+        id_memt,
+        id_pw,
+        id_pl,
+        id_t,
+        id_sm,
+    })
+}
+
+fn sample_intel_gpu(g: &mut IntelGpuState, s: &mut Sample, dt: f64) {
+    if let Some(id) = g.id_u {
+        if let Some(v) = g.busy.as_ref().and_then(read_u64) {
+            s.set(id, v.min(100) as i64);
+            g.idle_prev = None;
+        } else if let Some(cur) = g.idle_ms.as_ref().and_then(read_u64) {
+            if let Some(prev) = g.idle_prev
+                && let Some(pct) = parse::intel_active_pct(prev, cur, dt)
+            {
+                s.set(id, pct.round() as i64);
+            }
+            g.idle_prev = Some(cur);
+        } else {
+            g.idle_prev = None;
+        }
+    }
+    if let Some(id) = g.id_memt {
+        s.set(id, (g.vram_total >> 20) as i64);
+    }
+    if let Some(id) = g.id_mem {
+        if let Some(v) = g.vram_used.as_ref().and_then(read_u64) {
+            s.set(id, (v >> 20) as i64);
+        } else if let Some(avail) = g.vram_avail.as_ref().and_then(read_u64) {
+            s.set(id, (g.vram_total.saturating_sub(avail) >> 20) as i64);
+        }
+    }
+    if let Some(id) = g.id_pw {
+        if let Some(v) = g.power_uw.as_ref().and_then(read_u64) {
+            s.set_f(id, 10, v as f64 / 1e6);
+            g.energy_prev = None;
+        } else if let Some(cur) = g.energy_uj.as_ref().and_then(read_u64) {
+            if let Some(prev) = g.energy_prev
+                && let Some(w) = parse::intel_energy_watts(prev, cur, dt)
+            {
+                s.set_f(id, 10, w);
+            }
+            g.energy_prev = Some(cur);
+        } else {
+            g.energy_prev = None;
+        }
+    }
+    if let (Some(id), Some(v)) = (g.id_pl, g.power_limit_uw.as_ref().and_then(read_u64)) {
+        s.set_f(id, 1, v as f64 / 1e6);
+    }
+    if let (Some(id), Some(v)) = (g.id_t, g.temp.as_ref().and_then(read_temp)) {
+        s.set(id, v);
+    }
+    if let (Some(id), Some(v)) = (g.id_sm, g.freq_mhz.as_ref().and_then(read_u64)) {
+        s.set(id, v.min(i64::MAX as u64) as i64);
+    }
+}
+
 #[derive(Default)]
 struct Ids {
     cpu: u32,
@@ -206,29 +326,41 @@ struct Ids {
     zmem: u32,
     arc: u32,
     archit: u32,
-    pkg: u32,
-    rapl_child: Option<(u32, &'static str)>,
+    pkg: Option<u32>,
+    rapl_core: Option<u32>,
+    rapl_dram: Option<u32>,
+    rapl_psys: Option<u32>,
     procs: u32,
     ag: [u32; 3],
 }
 
 impl Ids {
-    // Both direct reads and the four-field helper use the first child of
-    // intel-rapl:0. On Xeon D-1541 that is DRAM, not the CPU cores.
-    fn add_rapl(&mut self, reg: &mut Registry, child: Option<&str>) {
-        self.pkg = reg.add("p.pkg", 10);
-        self.rapl_child = match child {
-            Some("core") => Some((reg.add("p.core", 10), "CPU cores")),
-            Some("dram") => Some((reg.add("p.dram", 10), "DRAM")),
-            _ => None,
-        };
+    fn add_rapl(&mut self, reg: &mut Registry, domains: parse::RaplDomains) {
+        if domains.pkg {
+            self.pkg = Some(reg.add("p.pkg", 10));
+        }
+        if domains.core {
+            self.rapl_core = Some(reg.add("p.core", 10));
+        }
+        if domains.dram {
+            self.rapl_dram = Some(reg.add("p.dram", 10));
+        }
+        if domains.psys {
+            self.rapl_psys = Some(reg.add("p.psys", 10));
+        }
     }
 
-    fn sample_rapl(&self, s: &mut Sample, watts: [Option<f64>; 2]) {
-        if let Some(v) = watts[0] {
-            s.set_f(self.pkg, 10, v);
+    fn sample_rapl(&self, s: &mut Sample, watts: parse::RaplWatts) {
+        if let (Some(id), Some(v)) = (self.pkg, watts.pkg) {
+            s.set_f(id, 10, v);
         }
-        if let (Some((id, _)), Some(v)) = (self.rapl_child, watts[1]) {
+        if let (Some(id), Some(v)) = (self.rapl_core, watts.core) {
+            s.set_f(id, 10, v);
+        }
+        if let (Some(id), Some(v)) = (self.rapl_dram, watts.dram) {
+            s.set_f(id, 10, v);
+        }
+        if let (Some(id), Some(v)) = (self.rapl_psys, watts.psys) {
             s.set_f(id, 10, v);
         }
     }
@@ -263,6 +395,7 @@ pub struct Linux {
     nets: Vec<NetState>,
     temps: Vec<TempState>,
     amd: Vec<AmdState>,
+    intel: Vec<IntelGpuState>,
     nv_ids: Vec<[u32; 14]>,
     /// held between slow ticks: limit, fan, pstate, enc, dec
     nv_slow: Vec<[Option<f64>; 5]>,
@@ -463,6 +596,7 @@ impl Linux {
             nets: Vec::new(),
             temps: Vec::new(),
             amd: Vec::new(),
+            intel: Vec::new(),
             nv_ids: Vec::new(),
             nv_slow: Vec::new(),
             nv_mem: Vec::new(),
@@ -533,8 +667,7 @@ impl Linux {
     }
 
     fn add_rapl(&mut self, reg: &mut Registry) {
-        let child = super::rapl::child_name();
-        self.id.add_rapl(reg, child.as_deref());
+        self.id.add_rapl(reg, self.rapl.domains());
     }
 
     fn register_fixed(&mut self, r: &mut Registry) {
@@ -688,6 +821,7 @@ impl Linux {
         }
         self.scan_zram(reg);
         self.scan_amd(reg);
+        self.scan_intel(reg);
         self.scan_v3d(reg);
         self.jetson_load = jetson_load(Path::new("/sys/bus/platform/drivers")).and_then(|load| {
             let id = match &self.nv {
@@ -751,9 +885,17 @@ impl Linux {
             sensors::write_row(out, "cpu", "cpu-thermal", "C", sval(cpu.id), None);
         }
         if self.rapl.mode != Mode::None {
-            sensors::write_row(out, "cpu", "CPU package", "W", sval(self.id.pkg), None);
-            if let Some((id, label)) = self.id.rapl_child {
-                sensors::write_row(out, "cpu", label, "W", sval(id), None);
+            if let Some(id) = self.id.pkg {
+                sensors::write_row(out, "cpu", "CPU package", "W", sval(id), None);
+            }
+            if let Some(id) = self.id.rapl_core {
+                sensors::write_row(out, "cpu", "CPU cores", "W", sval(id), None);
+            }
+            if let Some(id) = self.id.rapl_dram {
+                sensors::write_row(out, "cpu", "DRAM", "W", sval(id), None);
+            }
+            if let Some(id) = self.id.rapl_psys {
+                sensors::write_row(out, "power", "Platform (psys)", "W", sval(id), None);
             }
         }
         if let Some(nv) = &self.nv {
@@ -770,6 +912,16 @@ impl Linux {
             sensors::write_row(out, "power", "APU CPU", "W", sval(a.ids[6]), None);
             sensors::write_row(out, "power", "APU SoC", "W", sval(a.ids[7]), None);
             sensors::write_row(out, "power", "APU GFX", "W", sval(a.ids[8]), None);
+        }
+        // Hwmon already lists i915/xe temp1_input and power1_*; energy1_input
+        // power is computed from microjoule deltas here, so surface it too.
+        for g in &self.intel {
+            if g.energy_uj.is_some()
+                && let Some(pw_id) = g.id_pw
+            {
+                let name = if g.discrete { "Intel Graphics" } else { "Intel Graphics (integrated)" };
+                sensors::write_row(out, "gpu", &format!("{name} power"), "W", sval(pw_id), g.id_pl.and_then(sval));
+            }
         }
         if let Some(b) = self.battery() {
             b.write(out);
@@ -951,6 +1103,18 @@ impl Linux {
         }
     }
 
+    fn scan_intel(&mut self, reg: &mut Registry) {
+        if !self.intel.is_empty() {
+            return;
+        }
+        for p in parse::discover_intel_gpus(Path::new("/sys/class/drm")) {
+            let idx = self.intel.len();
+            if let Some(g) = open_intel_gpu(&p, idx, reg) {
+                self.intel.push(g);
+            }
+        }
+    }
+
     // ------------------------------------------------------------ sampling
 
     pub fn sample(&mut self, reg: &mut Registry, s: &mut Sample) {
@@ -1049,7 +1213,7 @@ impl Linux {
         if self.rapl.mode != Mode::None {
             let w = self.rapl.watts(now_ns);
             self.id.sample_rapl(s, w);
-            self.shared.pkg_w = w[0];
+            self.shared.pkg_w = w.pkg;
         } else {
             self.shared.pkg_w = None;
         }
@@ -1058,6 +1222,7 @@ impl Linux {
         self.sample_nvml(s, slow_tick, medium_tick);
         self.prof.mark(2, &mut pt);
         self.sample_amd(s);
+        self.sample_intel(s, dt);
         self.prof.mark(3, &mut pt);
 
         if slow_tick {
@@ -1364,6 +1529,12 @@ impl Linux {
         }
     }
 
+    fn sample_intel(&mut self, s: &mut Sample, dt: f64) {
+        for g in &mut self.intel {
+            sample_intel_gpu(g, s, dt);
+        }
+    }
+
     fn scan_procs(&mut self, s: &mut Sample) {
         if !self.count_agents {
             if let Some(dir) = sys::ProcDir::open(&self.comm.root) {
@@ -1432,6 +1603,16 @@ impl Linux {
             let pw = if a.apu { "p.apu.gfx".to_string() } else { format!("a{i}.pw") };
             let _ = writeln!(out, "gpu_series.a{i}=amd,a{i}.u,a{i}.vram,a{i}.vramt,{pw},a{i}.t");
         }
+        for (i, g) in self.intel.iter().enumerate() {
+            let name = if g.discrete { "Intel Graphics" } else { "Intel Graphics (integrated)" };
+            let _ = writeln!(out, "gpu.i{i}={name}");
+            let u = if g.id_u.is_some() { format!("i{i}.u") } else { String::new() };
+            let mem = if g.id_mem.is_some() { format!("i{i}.mem") } else { String::new() };
+            let memt = if g.id_memt.is_some() { format!("i{i}.memt") } else { String::new() };
+            let pw = if g.id_pw.is_some() { format!("i{i}.pw") } else { String::new() };
+            let t = if g.id_t.is_some() { format!("i{i}.t") } else { String::new() };
+            let _ = writeln!(out, "gpu_series.i{i}=intel,{u},{mem},{memt},{pw},{t}");
+        }
         let addrs = sys::ipv4_addrs();
         for n in &self.nets {
             let _ = writeln!(out, "if.{}={}", n.name, n.kind);
@@ -1477,22 +1658,82 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rapl_child_follows_powercap_name() {
-        for (name, expected) in [(Some("dram"), Some(("p.dram", "DRAM"))), (Some("core"), Some(("p.core", "CPU cores"))), (Some("uncore"), None), (None, None)]
-        {
-            let mut reg = Registry::new();
-            let mut ids = Ids::default();
-            ids.add_rapl(&mut reg, name);
-            let mut s = Sample::new();
-            s.reset(reg.count(), sys::now());
-            ids.sample_rapl(&mut s, [Some(21.5), Some(3.2)]);
-            assert_eq!(s.get(reg.find("p.pkg").unwrap()), 215);
-            assert_eq!(ids.rapl_child.map(|(_, label)| label), expected.map(|(_, label)| label));
-            for series in ["p.core", "p.dram"] {
-                let want = expected.is_some_and(|(key, _)| key == series);
-                assert_eq!(reg.find(series).map(|id| s.get(id)), want.then_some(32));
-            }
+    fn rapl_domains_register_and_sample_all_zones() {
+        let mut reg = Registry::new();
+        let mut ids = Ids::default();
+        ids.add_rapl(&mut reg, parse::RaplDomains { pkg: true, core: true, dram: true, psys: true });
+        let mut s = Sample::new();
+        s.reset(reg.count(), sys::now());
+        ids.sample_rapl(&mut s, parse::RaplWatts { pkg: Some(42.5), core: Some(28.0), dram: Some(6.4), psys: Some(65.1) });
+        assert_eq!(s.get(reg.find("p.pkg").unwrap()), 425);
+        assert_eq!(s.get(reg.find("p.core").unwrap()), 280);
+        assert_eq!(s.get(reg.find("p.dram").unwrap()), 64);
+        assert_eq!(s.get(reg.find("p.psys").unwrap()), 651);
+
+        let mut reg2 = Registry::new();
+        let mut ids2 = Ids::default();
+        ids2.add_rapl(&mut reg2, parse::RaplDomains { pkg: true, core: false, dram: true, psys: false });
+        assert!(reg2.find("p.pkg").is_some());
+        assert!(reg2.find("p.core").is_none());
+        assert!(reg2.find("p.dram").is_some());
+        assert!(reg2.find("p.psys").is_none());
+    }
+
+    #[test]
+    fn intel_gpu_i915_and_xe_sampling() {
+        let tmp = crate::store::TmpDir::new("intel-drm");
+        let root = &tmp.0;
+        // card0: i915 integrated GPU (rc6 + frequency)
+        put(root, "card0/device/vendor", "0x8086\n");
+        std::fs::create_dir_all(root.join("drivers/i915")).unwrap();
+        std::os::unix::fs::symlink(root.join("drivers/i915"), root.join("card0/device/driver")).unwrap();
+        put(root, "card0/gt/gt0/rc6_residency_ms", "1000\n");
+        put(root, "card0/gt/gt0/rps_act_freq_mhz", "750\n");
+        // card1: xe discrete GPU (idle residency + freq + energy1_input + power1_max + temp + vram)
+        put(root, "card1/device/vendor", "0x8086\n");
+        std::fs::create_dir_all(root.join("drivers/xe")).unwrap();
+        std::os::unix::fs::symlink(root.join("drivers/xe"), root.join("card1/device/driver")).unwrap();
+        put(root, "card1/device/tile0/gt0/gtidle/idle_residency_ms", "5000\n");
+        put(root, "card1/device/tile0/gt0/freq0/act_freq", "2100\n");
+        put(root, "card1/device/mem_info_vram_total", &(8u64 << 30).to_string());
+        put(root, "card1/device/mem_info_vram_used", &(2u64 << 30).to_string());
+        put(root, "card1/device/hwmon/hwmon4/name", "xe\n");
+        put(root, "card1/device/hwmon/hwmon4/energy1_input", "10000000\n");
+        put(root, "card1/device/hwmon/hwmon4/power1_max", "190000000\n");
+        put(root, "card1/device/hwmon/hwmon4/temp1_input", "54400\n");
+
+        let found = parse::discover_intel_gpus(root);
+        assert_eq!(found.len(), 2);
+        let mut reg = Registry::new();
+        let mut gpus: Vec<IntelGpuState> = found.iter().enumerate().filter_map(|(i, p)| open_intel_gpu(p, i, &mut reg)).collect();
+        assert_eq!(gpus.len(), 2);
+        assert!(!gpus[0].discrete);
+        assert!(gpus[1].discrete);
+
+        let mut s = Sample::new();
+        s.reset(reg.count(), sys::now());
+        for g in &mut gpus {
+            sample_intel_gpu(g, &mut s, 0.0);
         }
+        assert_eq!(s.get(reg.find("i0.sm").unwrap()), 750);
+        assert_eq!(s.get(reg.find("i1.sm").unwrap()), 2100);
+        assert_eq!(s.get(reg.find("i1.mem").unwrap()), 2048);
+        assert_eq!(s.get(reg.find("i1.memt").unwrap()), 8192);
+        assert_eq!(s.get(reg.find("i1.pl").unwrap()), 190);
+        assert_eq!(s.get(reg.find("i1.t").unwrap()), 54);
+        assert_eq!(s.get(reg.find("i0.u").unwrap()), crate::codec::MISSING);
+        assert_eq!(s.get(reg.find("i1.pw").unwrap()), crate::codec::MISSING);
+
+        put(root, "card0/gt/gt0/rc6_residency_ms", "1250\n");
+        put(root, "card1/device/tile0/gt0/gtidle/idle_residency_ms", "5400\n");
+        put(root, "card1/device/hwmon/hwmon4/energy1_input", "55000000\n");
+        s.reset(reg.count(), sys::now());
+        for g in &mut gpus {
+            sample_intel_gpu(g, &mut s, 1.0);
+        }
+        assert_eq!(s.get(reg.find("i0.u").unwrap()), 75);
+        assert_eq!(s.get(reg.find("i1.u").unwrap()), 60);
+        assert_eq!(s.get(reg.find("i1.pw").unwrap()), 450);
     }
 
     fn put(root: &Path, p: &str, body: &str) {

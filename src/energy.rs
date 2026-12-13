@@ -134,10 +134,10 @@ impl WallPlan {
     }
 }
 
-/// gN.pw (NVIDIA) and aN.pw (discrete AMD).
+/// gN.pw (NVIDIA), aN.pw (discrete AMD), and iN.pw (discrete Intel).
 pub fn is_gpu_power(n: &str) -> bool {
     let b = n.as_bytes();
-    b.len() >= 5 && (b[0] == b'g' || b[0] == b'a') && b[1].is_ascii_digit() && n.ends_with(".pw")
+    b.len() >= 5 && matches!(b[0], b'g' | b'a' | b'i') && b[1].is_ascii_digit() && n.ends_with(".pw")
 }
 
 /// The series `wall` may read, for a query.
@@ -172,7 +172,7 @@ mod tests {
         let b = wall(&look(&[("p.sys", 20.0), ("p.cpu", 5.0)]), &names, Params::default()).unwrap();
         assert_eq!(b.method, Method::System);
         assert!(wall(&look(&[]), &names, Params::default()).is_none());
-        assert!(!is_gpu_power("g0.pl") && is_gpu_power("a1.pw"));
+        assert!(!is_gpu_power("g0.pl") && is_gpu_power("a1.pw") && is_gpu_power("i0.pw"));
         // WallPlan matches wall() identically
         let plan = WallPlan::new(&names, |nm| names.iter().position(|x| x == nm), Params { baseline_watts: 30.0, psu_efficiency: 0.75 });
         let vals = [Some(70.0), Some(200.0), None, Some(10.0)];

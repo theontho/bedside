@@ -94,6 +94,11 @@ pub enum Unit {
     UsdPerH,
 }
 
+fn is_gpu_series(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.len() >= 3 && matches!(b[0], b'g' | b'a' | b'm' | b'v' | b'i') && b[1].is_ascii_digit()
+}
+
 /// Display unit from a series name (see docs/PROTOCOL.md, "Series").
 pub fn unit_of(name: &str) -> Unit {
     let sw = |p: &str| name.starts_with(p);
@@ -138,17 +143,19 @@ pub fn unit_of(name: &str) -> Unit {
     if sw("mem.") || sw("swap.used") || sw("swap.total") || sw("zram.") || name == "arc.size" {
         return Unit::Mib;
     }
-    if sw("g") && (ew(".mem") || ew(".memt")) {
-        return Unit::Mib;
-    }
-    if sw("g") && (ew(".pw") || ew(".pl")) {
-        return Unit::Watts;
-    }
-    if sw("g") && ew(".t") {
-        return Unit::Celsius;
-    }
-    if (sw("g") && (ew(".sm") || ew(".mclk"))) || (sw("m") && ew(".clk")) {
-        return Unit::Mhz;
+    if is_gpu_series(name) {
+        if ew(".mem") || ew(".memt") || ew(".vram") || ew(".vramt") || ew(".gtt") || ew(".gttt") {
+            return Unit::Mib;
+        }
+        if ew(".pw") || ew(".pl") {
+            return Unit::Watts;
+        }
+        if ew(".t") {
+            return Unit::Celsius;
+        }
+        if ew(".sm") || ew(".mclk") || ew(".clk") {
+            return Unit::Mhz;
+        }
     }
     if name == "load1" || name == "load5" || name == "load15" {
         return Unit::Load;
@@ -177,7 +184,7 @@ pub fn unit_suffix(u: Unit) -> &'static str {
 
 /// Default "% time above" thresholds for `summary`.
 pub fn default_threshold(name: &str) -> Option<f64> {
-    let gpu = name.starts_with('g');
+    let gpu = is_gpu_series(name);
     match name {
         "cpu" => Some(90.0),
         // one core saturated (single-thread bound) while the average looks fine
@@ -339,6 +346,16 @@ mod tests {
         assert_eq!(unit_of("mem.dcmp"), Unit::Count);
         assert_eq!(unit_of("mem.comp.orig"), Unit::Mib);
         assert_eq!(unit_of("p.in"), Unit::Watts);
+        assert_eq!(unit_of("p.psys"), Unit::Watts);
+        assert_eq!(unit_of("i0.u"), Unit::Pct);
+        assert_eq!(unit_of("i0.sm"), Unit::Mhz);
+        assert_eq!(unit_of("i0.pw"), Unit::Watts);
+        assert_eq!(unit_of("i0.pl"), Unit::Watts);
+        assert_eq!(unit_of("i0.t"), Unit::Celsius);
+        assert_eq!(unit_of("i0.mem"), Unit::Mib);
+        assert_eq!(unit_of("i0.memt"), Unit::Mib);
+        assert_eq!(default_threshold("i0.u"), Some(90.0));
+        assert_eq!(default_threshold("i0.t"), Some(80.0));
     }
 
     #[test]

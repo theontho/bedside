@@ -159,7 +159,7 @@ pub fn parse_uevent(text: &str) -> Battery {
 pub fn chip_group(name: &str) -> &'static str {
     let sw = |p: &str| name.starts_with(p);
     match name {
-        "k10temp" | "zenpower" | "coretemp" | "cpu_thermal" => return "cpu",
+        "k10temp" | "zenpower" | "coretemp" | "cpu_thermal" | "amd_energy" | "zenergy" => return "cpu",
         "amdgpu" | "radeon" | "nouveau" | "i915" | "xe" => return "gpu",
         "nvme" | "drivetemp" => return "drives",
         "spd5118" | "jc42" => return "memory",

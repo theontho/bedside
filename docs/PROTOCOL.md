@@ -1163,8 +1163,8 @@ and decoder; `bedside_proto::agents` reads the `G` answer into types
 | `cpu` | `Ryzen 5 5600X 6-Core` | CPU model (ARM without a model name: the core, `Cortex-A72`) |
 | `cores` | `12` | logical CPUs |
 | `cores.e` | `2` | efficiency cores (Apple Silicon; they are `c.0 .. c.(e-1)`) |
-| `gpu.<p>` | `gpu.g0=RTX 3090` | one per GPU; `<p>` is the series prefix: `gN` NVIDIA, `aN` AMD, `m0` Apple, `v0` Broadcom V3D (Raspberry Pi) |
-| `gpu_series.<p>` | `gpu_series.a0=amd,a0.u,a0.vram,a0.vramt,a0.pw,a0.t` | one per GPU: its vendor (`nvidia`, `amd`, `apple`, `broadcom`), then the names of its usage (%), memory used and memory total (MiB), power (W) and temperature (°C) series, comma-separated, empty where it has none. Later versions may append fields. Read it instead of guessing names from the prefix letter |
+| `gpu.<p>` | `gpu.g0=RTX 3090` | one per GPU; `<p>` is the series prefix: `gN` NVIDIA, `aN` AMD, `iN` Intel (`i915`/`xe`), `m0` Apple, `v0` Broadcom V3D (Raspberry Pi) |
+| `gpu_series.<p>` | `gpu_series.a0=amd,a0.u,a0.vram,a0.vramt,a0.pw,a0.t` | one per GPU: its vendor (`nvidia`, `amd`, `intel`, `apple`, `broadcom`), then the names of its usage (%), memory used and memory total (MiB), power (W) and temperature (°C) series, comma-separated, empty where it has none. Later versions may append fields. Read it instead of guessing names from the prefix letter |
 | `board` | `board=Raspberry Pi 4 Model B Rev 1.2` | Linux: the device tree's model (ARM boards); absent elsewhere |
 | `if.<name>` | `if.eth0=ether` | interface kind: `ether`, `wifi`, `tailscale` or `vpn` (WireGuard) |
 | `fs.<label>` | `fs.root=/` | mount point of filesystem series `fs.<label>.used`, `.size` and `.avail` (see [Series](#series)); labels hold only letters, digits, `_` and `-` |
@@ -1278,6 +1278,11 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `aN.vram`, `aN.vramt`, `aN.gtt`, `aN.gttt` | MiB | 1 | |
 | `aN.pw` | W | 10 | discrete AMD power (an APU's graphics power is `p.apu.gfx`) |
 | `aN.t` | °C | 1 | AMD GPU temperature |
+| `iN.u` | % | 1 | Intel GPU (`i915`/`xe`) busy, from GT idle residency (`rc6_residency_ms` / `idle_residency_ms`) or `gpu_busy_percent` |
+| `iN.sm` | MHz | 1 | Intel GPU clock (`act_freq` / `rps_act_freq_mhz` / `gt_act_freq_mhz`) |
+| `iN.mem`, `iN.memt` | MiB | 1 | Intel discrete GPU VRAM used / total, when exposed in sysfs |
+| `iN.pw`, `iN.pl` | W | 10, 1 | Intel discrete GPU board power (`power1_*` or `energy1_input`) and power limit (`power1_cap` / `power1_max`) |
+| `iN.t` | °C | 1 | Intel discrete GPU temperature (`temp1_input`) |
 | `v0.u` | % | 1 | Raspberry Pi V3D busy: the busiest queue's share of the time in the driver's `gpu_stats` (kernel 6.8+) |
 | `pi.uv` | 0/1 | 1 | Raspberry Pi firmware under-voltage alarm (`rpi_volt` `in0_lcrit_alarm`) |
 | `m0.u` | % | 1 | Apple GPU active residency |
@@ -1286,7 +1291,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `m0.clk` | MHz | 1 | Apple GPU effective clock while active (`0` when `OFF`; IOReport `GPUPH` + `pmgr` DVFS, every 4 s) |
 | `p.module` | W | 10 | Jetson AGX Orin module input, sum of all three rails below when available |
 | `p.module.gpu_soc`, `p.module.cpu_cv`, `p.module.5v` | W | 10 | INA3221 VDD_GPU_SOC, VDD_CPU_CV and VIN_SYS_5V0 respectively (mV × mA / 10⁶) |
-| `p.pkg`, `p.core` | W | 10 | RAPL package / cores |
+| `p.pkg`, `p.core`, `p.psys` | W | 10 | Linux RAPL / `amd_energy` package (summed across sockets), CPU cores, and platform (`psys`) power |
 | `p.apu`, `p.apu.cpu`, `p.apu.soc`, `p.apu.gfx` | W | 10 | AMD APU (gpu_metrics) |
 | `p.cpu`, `p.gpu`, `p.ane`, `p.dram` | W | 10 | Apple IOReport energy model (4 s averages). On Linux, `p.dram` is RAPL DRAM power. |
 | `p.sys` | W | 10 | whole Mac, battery controller |
@@ -1319,7 +1324,7 @@ once it has done I/O. Disk images are skipped.
 
 Whole-machine power for cost figures is `p.wall` if present, else `p.sys`,
 else `(measured parts + baseline_watts) / psu_efficiency`, where parts are
-`p.module`, or `p.apu`, or `p.cpu + p.gpu + p.ane + p.dram`, or `p.pkg + Σ gN.pw + Σ aN.pw`.
+`p.module`, or `p.apu`, or `p.cpu + p.gpu + p.ane + p.dram`, or `p.pkg + Σ gN.pw + Σ aN.pw + Σ iN.pw`.
 
 ## Discovery (DNS-SD)
 
@@ -1359,12 +1364,19 @@ target in the same answer, else the answer's source address; a missing
 `bedside-rapl` (installed with `cap_dac_read_search`) talks over its stdin and
 stdout, one line each way:
 
-- each request line (bedside sends `z\n`) → `<pkg_uj> <child_uj> <pkg_max_uj>
+- `m\n` (v2 multi-zone request) → `v2 <kind>:<energy_uj>:<max_uj> ...\n`,
+  with one token per opened counter (`kind` is `pkg`, `core`, `dram` or `psys`;
+  `-` for an unavailable value; `0` when `max_energy_range_uj` is absent;
+  `v2 -\n` when no counter opened);
+- `z\n` (legacy 4-field request) → `<pkg_uj> <child_uj> <pkg_max_uj>
   <child_max_uj>\n`, `-` for an unavailable field;
 - it exits at EOF.
 
-Counters are the raw `energy_uj` values of `intel-rapl:0` and `intel-rapl:0:0`
-(AMD exposes the same powercap names); they wrap at `max_energy_range_uj`.
-The Linux collector reads the second zone’s `name` for both direct and helper
-reads. It publishes `core` as `p.core` and `dram` as `p.dram`. An unknown or
-unreadable name leaves only `p.pkg` from RAPL.
+The helper discovers all `intel-rapl:<N>` and `intel-rapl:<N>:<M>` powercap
+zones (`package-*`, `core`, `dram`, `psys`), falling back to `amd_energy` /
+`zenergy` hwmon `energy*_input` (`Esocket*`, `Ecore*`) when no powercap zone
+opens, before dropping all capabilities. The Linux collector probes with `m\n`
+and falls back transparently to legacy 4-field parsing when talking to an older
+helper. Each counter wraps independently at its `max_energy_range_uj` before
+summing sockets or cores in the same domain (`p.pkg`, `p.core`, `p.dram`,
+`p.psys`).
