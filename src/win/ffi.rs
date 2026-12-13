@@ -7,10 +7,13 @@ use std::ffi::c_void;
 
 pub type BOOL = i32;
 pub type HANDLE = *mut c_void;
+pub type HMODULE = *mut c_void;
+pub type FARPROC = *mut c_void;
 pub type SOCKET = usize;
 pub type HKEY = *mut c_void;
 pub const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
 pub const INVALID_SOCKET: SOCKET = !0;
+pub const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
@@ -596,6 +599,10 @@ pub struct PROCESS_BASIC_INFORMATION {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     pub fn ReadProcessMemory(h: HANDLE, addr: *const c_void, buf: *mut c_void, n: usize, read: *mut usize) -> BOOL;
+    pub fn LoadLibraryW(name: *const u16) -> HMODULE;
+    pub fn LoadLibraryExW(name: *const u16, file: HANDLE, flags: u32) -> HMODULE;
+    pub fn FreeLibrary(module: HMODULE) -> BOOL;
+    pub fn GetProcAddress(module: HMODULE, name: *const std::ffi::c_char) -> FARPROC;
 }
 
 /// CRT binary translation mode (`_O_BINARY`), for `_setmode` on stdin/stdout.

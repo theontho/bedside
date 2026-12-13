@@ -1,5 +1,7 @@
-//! NVIDIA Management Library through dlopen("libnvidia-ml.so.1"). No process
+//! NVIDIA Management Library through `dlopen("libnvidia-ml.so.1")` on Linux
+//! and `LoadLibraryExW` / `LoadLibraryW` of `nvml.dll` on Windows. No process
 //! is ever spawned. Every symbol is optional except init/count/handle.
+#![cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 use std::ffi::{CStr, c_char, c_int, c_uint, c_ulonglong, c_void};
 
 type Ret = c_int;
@@ -19,6 +21,7 @@ pub struct Memory {
     pub used: c_ulonglong,
 }
 /// nvmlProcessInfo_t (v2/v3 layout).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 pub struct ProcessInfo {
@@ -27,6 +30,7 @@ pub struct ProcessInfo {
     pub gpu_instance_id: c_uint,
     pub compute_instance_id: c_uint,
 }
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 pub struct ProcessUtil {
@@ -94,6 +98,7 @@ pub struct Stats {
     /// the GPU is runtime-suspended (powered down by the kernel, as an
     /// Optimus laptop's dGPU when unused): nothing was asked of NVML, which
     /// would wake it; busy and power are reported as 0
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub suspended: bool,
 }
 
@@ -103,15 +108,20 @@ pub struct Nvml {
     f: F,
     devs: Vec<Dev>,
     names: Vec<String>,
+    /// PCI (bus, device) from nvmlDeviceGetPciInfo_v3, when available.
+    pci: Vec<Option<(u32, u32)>>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     last_putil_ts: Vec<u64>,
     /// each GPU's `power/runtime_status` in sysfs, kept open (None: no
     /// runtime PM there, or not found)
+    #[cfg(target_os = "linux")]
     rpm: Vec<Option<std::fs::File>>,
 }
 
 use crate::sys::dlsym as sym;
 
 impl Nvml {
+    #[cfg(target_os = "linux")]
     pub fn load() -> Option<Nvml> {
         // SAFETY: every symbol is cast to the signature documented in nvml.h;
         // a library that found a GPU is never closed, so the pointers stay
@@ -140,8 +150,31 @@ impl Nvml {
         }
     }
 
+    #[cfg(windows)]
+    pub fn load() -> Option<Nvml> {
+        // SAFETY: every symbol is cast to the signature documented in nvml.h;
+        // a library that found a GPU is kept loaded so the function pointers
+        // stay valid. If init fails or no GPU is found, shut down and free it.
+        unsafe {
+            let lib = load_nvml_dll()?;
+            let nv = Self::load_from(lib);
+            if nv.is_none() {
+                if let Some(shutdown) = sym::<unsafe extern "C" fn() -> Ret>(lib, c"nvmlShutdown") {
+                    shutdown();
+                }
+                crate::win::ffi::FreeLibrary(lib);
+            }
+            nv
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
+    pub fn load() -> Option<Nvml> {
+        None
+    }
+
     /// # Safety
-    /// `lib` is a live dlopen handle of libnvidia-ml.
+    /// `lib` is a live module handle of libnvidia-ml / nvml.dll.
     unsafe fn load_from(lib: *mut c_void) -> Option<Nvml> {
         unsafe {
             let init: unsafe extern "C" fn() -> Ret = sym(lib, c"nvmlInit_v2")?;
@@ -172,7 +205,15 @@ impl Nvml {
             if (f.count)(&mut count) != 0 {
                 return None;
             }
-            let mut nv = Nvml { f, devs: Vec::new(), names: Vec::new(), last_putil_ts: Vec::new(), rpm: Vec::new() };
+            let mut nv = Nvml {
+                f,
+                devs: Vec::new(),
+                names: Vec::new(),
+                pci: Vec::new(),
+                last_putil_ts: Vec::new(),
+                #[cfg(target_os = "linux")]
+                rpm: Vec::new(),
+            };
             for i in 0..count {
                 if nv.devs.len() == MAX_DEVS {
                     break;
@@ -188,22 +229,25 @@ impl Nvml {
                 {
                     name = CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned();
                 }
-                let mut s = name.as_str();
-                s = s.strip_prefix("NVIDIA ").unwrap_or(s);
-                s = s.strip_prefix("GeForce ").unwrap_or(s);
-                let mut s = s.to_string();
-                let n = crate::sys::str_prefix(&s, 63).len();
-                s.truncate(n);
+                let s = clean_nvml_name(&name);
+                let mut pci_addr = None;
+                #[cfg(target_os = "linux")]
                 let mut rpm = None;
                 if let Some(pci) = nv.f.pci {
                     let mut p: PciInfo = std::mem::zeroed();
                     if pci(h, &mut p) == 0 {
-                        rpm = std::fs::File::open(rpm_path(p.domain, p.bus, p.device)).ok();
+                        pci_addr = Some((p.bus, p.device));
+                        #[cfg(target_os = "linux")]
+                        {
+                            rpm = std::fs::File::open(rpm_path(p.domain, p.bus, p.device)).ok();
+                        }
                     }
                 }
                 nv.devs.push(h);
                 nv.names.push(s);
+                nv.pci.push(pci_addr);
                 nv.last_putil_ts.push(0);
+                #[cfg(target_os = "linux")]
                 nv.rpm.push(rpm);
             }
             if nv.devs.is_empty() { None } else { Some(nv) }
@@ -218,10 +262,18 @@ impl Nvml {
         &self.names[i]
     }
 
+    /// PCI `(bus, device)` addresses of discovered NVML GPUs, for deduplicating
+    /// against OS-level adapter enumeration (e.g. DXGI on Windows).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn pci_addrs(&self) -> Vec<(u32, u32)> {
+        self.pci.iter().copied().flatten().collect()
+    }
+
     /// nvmlInit touches ~18 MiB of libnvidia-ml's .bss and never reads it
     /// again. Ask the kernel to page those anonymous mappings out
     /// (MADV_PAGEOUT, Linux 5.4+): contents are preserved in swap/zram, where
     /// zero pages cost nothing. Without swap this is a no-op. Returns bytes.
+    #[cfg(target_os = "linux")]
     pub fn page_out_init_memory() -> usize {
         let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else { return 0 };
         let mut prev_nv = false;
@@ -253,13 +305,21 @@ impl Nvml {
     /// Whether GPU i is runtime-suspended now. Asking NVML anything about
     /// it would power it up (and keep it up, asked every second).
     pub fn suspended(&self, i: usize) -> bool {
-        let Some(f) = self.rpm.get(i).and_then(Option::as_ref) else { return false };
-        let mut buf = [0u8; 32];
-        use std::os::unix::fs::FileExt;
-        // sysfs attributes are read again from the start with pread
-        match f.read_at(&mut buf, 0) {
-            Ok(n) => is_suspended(&buf[..n]),
-            Err(_) => false,
+        #[cfg(target_os = "linux")]
+        {
+            let Some(f) = self.rpm.get(i).and_then(Option::as_ref) else { return false };
+            let mut buf = [0u8; 32];
+            use std::os::unix::fs::FileExt;
+            // sysfs attributes are read again from the start with pread
+            match f.read_at(&mut buf, 0) {
+                Ok(n) => is_suspended(&buf[..n]),
+                Err(_) => false,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = i;
+            false
         }
     }
 
@@ -350,6 +410,7 @@ impl Nvml {
 
     /// Processes using device i (compute and graphics), VRAM in bytes; none
     /// while it is suspended (asking would wake it).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn processes(&self, i: usize, out: &mut [ProcessInfo]) -> usize {
         if self.suspended(i) {
             return 0;
@@ -366,6 +427,7 @@ impl Nvml {
     }
 
     /// Per-process SM utilization samples since the previous call.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn process_util(&mut self, i: usize, out: &mut [ProcessUtil]) -> usize {
         let Some(g) = self.f.putil else { return 0 };
         if self.suspended(i) {
@@ -383,19 +445,67 @@ impl Nvml {
     }
 }
 
+/// Strip leading NVIDIA/GeForce prefixes and truncate to at most 63 UTF-8 bytes.
+fn clean_nvml_name(name: &str) -> String {
+    let s = name.strip_prefix("NVIDIA ").unwrap_or(name);
+    let s = s.strip_prefix("GeForce ").unwrap_or(s);
+    crate::sys::str_prefix(s, 63).to_string()
+}
+
+/// Fallback absolute paths for `nvml.dll` on Windows when System32 does not
+/// carry it (older non-DCH / Tesla / datacenter drivers install under NVSMI).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn nvml_dll_paths(program_files: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(pf) = program_files.map(str::trim).filter(|s| !s.is_empty()) {
+        let base = pf.trim_end_matches(['\\', '/']);
+        out.push(format!(r"{base}\NVIDIA Corporation\NVSMI\nvml.dll"));
+    }
+    let fallback = r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll";
+    if !out.iter().any(|p| p.eq_ignore_ascii_case(fallback)) {
+        out.push(fallback.to_string());
+    }
+    out
+}
+
+/// Load `nvml.dll` from System32 first (modern DCH drivers, safe against CWD
+/// DLL planting), then from `%ProgramFiles%\NVIDIA Corporation\NVSMI\nvml.dll`.
+#[cfg(windows)]
+unsafe fn load_nvml_dll() -> Option<*mut c_void> {
+    let sys_name = crate::win::wide("nvml.dll");
+    // SAFETY: sys_name is NUL-terminated; LOAD_LIBRARY_SEARCH_SYSTEM32 searches
+    // only %SystemRoot%\System32.
+    let lib = unsafe { crate::win::ffi::LoadLibraryExW(sys_name.as_ptr(), std::ptr::null_mut(), crate::win::ffi::LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    if !lib.is_null() {
+        return Some(lib);
+    }
+    for path in nvml_dll_paths(std::env::var("ProgramFiles").ok().as_deref()) {
+        let w = crate::win::wide(&path);
+        // SAFETY: w is an absolute, NUL-terminated path.
+        let lib = unsafe { crate::win::ffi::LoadLibraryW(w.as_ptr()) };
+        if !lib.is_null() {
+            return Some(lib);
+        }
+    }
+    None
+}
+
 /// sysfs runtime power state of the PCI function at domain:bus:device.0
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn rpm_path(domain: c_uint, bus: c_uint, device: c_uint) -> String {
     format!("/sys/bus/pci/devices/{domain:04x}:{bus:02x}:{device:02x}.0/power/runtime_status")
 }
 
 /// `runtime_status` says the device is powered down ("suspended"; not
 /// "active", "suspending" or "resuming").
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn is_suspended(s: &[u8]) -> bool {
     s.trim_ascii() == b"suspended"
 }
 
 /// The path of a /proc/self/maps line: everything after the five fields
 /// (address, perms, offset, dev, inode), spaces included.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn maps_path(line: &str) -> &str {
     let b = line.as_bytes();
     let mut i = 0;
@@ -425,6 +535,10 @@ mod tests {
         for s in [&b"active\n"[..], b"suspending\n", b"resuming", b"unsupported\n", b""] {
             assert!(!is_suspended(s), "{s:?}");
         }
+        assert_eq!(std::mem::size_of::<Utilization>(), 8, "nvmlUtilization_t");
+        assert_eq!(std::mem::size_of::<Memory>(), 24, "nvmlMemory_t");
+        assert_eq!(std::mem::size_of::<ProcessInfo>(), 24, "nvmlProcessInfo_t v2/v3");
+        assert_eq!(std::mem::size_of::<ProcessUtil>(), 32, "nvmlProcessUtilizationSample_t");
         assert_eq!(std::mem::size_of::<PciInfo>(), 68, "nvmlPciInfo_t v3");
     }
 
@@ -433,5 +547,22 @@ mod tests {
         assert_eq!(maps_path("7f00-7f10 r-xp 00000000 103:02 1234   /opt/my libs/libnvidia-ml.so.1"), "/opt/my libs/libnvidia-ml.so.1");
         assert_eq!(maps_path("7f00-7f10 rw-p 00000000 00:00 0 "), "");
         assert_eq!(maps_path("7f00-7f10 rw-p 00000000 00:00 0"), "");
+    }
+
+    #[test]
+    fn windows_nvml_dll_paths_and_name_cleaning() {
+        assert_eq!(
+            nvml_dll_paths(Some(r"D:\Program Files\")),
+            vec![r"D:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll", r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll"]
+        );
+        assert_eq!(nvml_dll_paths(Some(r"c:\program files")), vec![r"c:\program files\NVIDIA Corporation\NVSMI\nvml.dll"]);
+        assert_eq!(nvml_dll_paths(None), vec![r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll"]);
+        assert_eq!(nvml_dll_paths(Some("  ")), vec![r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll"]);
+        assert_eq!(clean_nvml_name("NVIDIA GeForce RTX 4090"), "RTX 4090");
+        assert_eq!(clean_nvml_name("NVIDIA A100-SXM4-80GB"), "A100-SXM4-80GB");
+        assert_eq!(clean_nvml_name("GeForce GTX 1080 Ti"), "GTX 1080 Ti");
+        let long = format!("NVIDIA {}", "é".repeat(40));
+        let cleaned = clean_nvml_name(&long);
+        assert!(cleaned.len() <= 63 && cleaned.is_char_boundary(cleaned.len()));
     }
 }
