@@ -820,7 +820,7 @@ fn totals_extras(t: &Today) -> Vec<SBuf<32>> {
 /// Input tokens not read from the cache: fresh input and cache writes
 /// (`tok` = this + `cache_r` + `out`).
 fn fresh_in(t: &Tokens) -> f64 {
-    (t.input + t.cache_write) as f64
+    t.input as f64 + t.cache_write as f64
 }
 
 /// " last 90 days " (with " · kept from <day>" when the hosts keep less
@@ -1183,5 +1183,19 @@ mod tests {
         f.set_fleet_raw(&[("a".into(), ans), ("old".into(), old)], 0);
         let all = draw(&f, &mut s);
         assert!(all.contains("5 sessions") && !all.contains("reqs") && !all.contains("active"), "{all}");
+    }
+
+    #[test]
+    fn fresh_in_does_not_overflow_u64() {
+        let mut t = Tokens::default();
+        t.input = u64::MAX;
+        t.cache_write = 1;
+        assert_eq!(fresh_in(&t), u64::MAX as f64 + 1.0);
+
+        let ans = br#"{"t":1796724000,"live":[{"kind":"claude","state":"working","in":18446744073709551615,"cache_w":1,"tok":18446744073709551615}]}"#;
+        let mut v = View::default();
+        v.on_agents(ans, 0);
+        assert_eq!(v.rows.len(), 1);
+        assert_eq!(v.rows[0].inp, u64::MAX as f64 + 1.0);
     }
 }

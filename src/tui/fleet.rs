@@ -1286,7 +1286,10 @@ fn drain(h: &mut FHost) {
                 // that does not parse is none
                 match super::agentsview::parse_answer(&p) {
                     Some(a) => keep_answer(&mut h.agents, a),
-                    None => h.agents.ans = None,
+                    None => {
+                        h.agents.ans = None;
+                        h.agents.at_ns = 0;
+                    }
                 }
             }
             resp::JOBS => {
@@ -2718,5 +2721,43 @@ mod tests {
                 assert!(frames[0].1.contains("host 1") && !frames[0].1.contains("gpu-box"), "{}", frames[0].1);
             }
         }
+    }
+
+    #[cfg(feature = "agents")]
+    #[test]
+    fn corrupt_agents_answer_resets_at_ns_and_clears_table_cache() {
+        use std::io::Write;
+        let mut f = Fleet::new(&hosts(&[("gpu-box", "127.0.0.1:1")]));
+        fake_host(&mut f, 0, b'g');
+        let (a, mut srv) = crate::sys::LocalStream::pair().unwrap();
+        f.hosts[0].conn = Some(Conn::new(Stream::Local(a)));
+
+        let send_agents = |srv: &mut crate::sys::LocalStream, body: &[u8]| {
+            let mut fr = ((body.len() + 1) as u32).to_le_bytes().to_vec();
+            fr.push(resp::AGENTS);
+            fr.extend_from_slice(body);
+            srv.write_all(&fr).unwrap();
+        };
+
+        let mut s = Screen::default();
+        s.resize(120, 20);
+        let valid = br#"{"t":1796724000,"live":[],"today":[{"kind":"claude","tok":500,"cost":1.25,"sessions":1}],"periods":[{"name":"today","kinds":[{"kind":"claude","tok":500,"cost":1.25,"sessions":1}]}]}"#;
+        send_agents(&mut srv, valid);
+        f.read_host(0, 1000);
+        assert!(f.hosts[0].agents.ans.is_some());
+        assert_ne!(f.hosts[0].agents.at_ns, 0);
+        table::draw_period(&mut f, &Ctx::DEFAULT, &mut s, "", None);
+        assert_ne!(f.hosts[0].ag_at_ns, 0);
+        assert!(!f.hosts[0].ag_periods.is_empty());
+
+        f.sub_dirty = false;
+        send_agents(&mut srv, b"not json");
+        f.read_host(0, 1000);
+        assert!(f.hosts[0].agents.ans.is_none());
+        assert_eq!(f.hosts[0].agents.at_ns, 0);
+        assert!(f.sub_dirty);
+        table::draw_period(&mut f, &Ctx::DEFAULT, &mut s, "", None);
+        assert_eq!(f.hosts[0].ag_at_ns, 0);
+        assert!(f.hosts[0].ag_periods.is_empty());
     }
 }
