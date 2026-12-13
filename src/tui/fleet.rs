@@ -1448,9 +1448,27 @@ const SUPERSCRIPT: [&str; 9] = ["¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "�
 /// below it the view scrolls instead of squeezing the cards.
 pub const CARD_MIN: usize = 5;
 
+/// Minimum card height on narrow mobile viewports (border included):
+/// 2 border rows + 4 meter/info rows (CPU, GPU, RAM, info) + 6 graph rows
+/// (3 CPU + 1 divider + 2 GPU), so cards never smush vertically on phones
+/// and instead start scrolling when hosts overflow.
+pub const MOBILE_CARD_MIN: usize = 12;
+
+/// True for narrow mobile fleet viewports (below `BARE_BELOW` columns and
+/// tall enough to show mobile cards above the touch dock, excluding very
+/// short panes like 40×12 where compact rows or the table fit better).
+pub(crate) fn mobile_cards(w: usize, h: usize) -> bool {
+    w < btop::BARE_BELOW && h >= 16
+}
+
+/// Minimum card height for a fleet viewport of size `w` × `h`.
+pub fn card_min(w: usize, h: usize) -> usize {
+    if mobile_cards(w, h) { MOBILE_CARD_MIN } else { CARD_MIN }
+}
+
 /// Cards in a grid: `cols` per row, `rows` rows in all, `vis` of them on
 /// screen from row `first`; `avail` rows for the cards (the rest is the
-/// footer). Scrolls when every row does not fit at CARD_MIN.
+/// footer). Scrolls when every row does not fit at the minimum card height.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Grid {
     pub cols: usize,
@@ -1486,6 +1504,10 @@ impl Grid {
 }
 
 pub fn grid_for(w: usize, h: usize, n: usize, scroll: usize) -> Grid {
+    grid_for_min(w, h, n, scroll, card_min(w, h))
+}
+
+pub(crate) fn grid_for_min(w: usize, h: usize, n: usize, scroll: usize, min_h: usize) -> Grid {
     // columns: in a short pane (under 24 rows) the hosts sit side by side,
     // as many as get 32 columns each, like the host view's strip; otherwise
     // two on wide screens, or when one column would leave boxes shorter
@@ -1503,13 +1525,13 @@ pub fn grid_for(w: usize, h: usize, n: usize, scroll: usize) -> Grid {
     };
     g.rows = n.div_ceil(g.cols);
     g.vis = g.rows;
-    if g.rows > 0 && g.avail / g.rows < CARD_MIN {
+    if g.rows > 0 && g.avail / g.rows < min_h {
         // a short pane that scrolls gets a footer row for the "more" counts
         if !g.footer && h >= 4 {
             g.footer = true;
             g.avail = h - 1;
         }
-        g.vis = (g.avail / CARD_MIN).clamp(1, g.rows);
+        g.vis = (g.avail / min_h).clamp(1, g.rows);
     }
     g.first = scroll.min(g.rows - g.vis);
     g
@@ -2467,6 +2489,7 @@ mod tests {
         let sizes = [(40, 80), (80, 24), (120, 40), (200, 60), (50, 100), (60, 40), (100, 10), (30, 5)];
         for n in [1usize, 16, 40, 100] {
             for (w, h) in sizes {
+                let min_h = card_min(w, h);
                 let g0 = grid_for(w, h, n, 0);
                 assert!(g0.vis >= 1 && g0.vis <= g0.rows);
                 assert!(g0.rows * g0.cols >= n && (g0.rows - 1) * g0.cols < n);
@@ -2474,9 +2497,9 @@ mod tests {
                 let sum: usize = (0..g0.vis).map(|r| g0.row_h(r)).sum();
                 assert_eq!(g0.avail, sum);
                 if g0.scrolls() {
-                    // scrolling instead of squeezing: every card gets CARD_MIN
-                    if g0.avail >= CARD_MIN {
-                        assert!(g0.row_h(g0.vis - 1) >= CARD_MIN);
+                    // scrolling instead of squeezing: every card gets card_min(w, h)
+                    if g0.avail >= min_h {
+                        assert!(g0.row_h(g0.vis - 1) >= min_h);
                     }
                     assert!(g0.footer); // the "more" counts have a row
                     assert_eq!(g0.above(), 0);
@@ -2494,8 +2517,8 @@ mod tests {
                     }
                 } else {
                     assert_eq!(g0.below(n), 0);
-                    if g0.avail >= CARD_MIN * g0.rows {
-                        assert!(g0.row_h(g0.vis - 1) >= CARD_MIN);
+                    if g0.avail >= min_h * g0.rows {
+                        assert!(g0.row_h(g0.vis - 1) >= min_h);
                     }
                 }
             }
@@ -2508,6 +2531,49 @@ mod tests {
         assert_eq!(g.vis, 4); // 23 rows / 5
         assert_eq!(grid_for(80, 24, 100, 99).first, 96);
         assert_eq!(grid_for(200, 60, 100, 0).cols, 2);
+    }
+
+    #[test]
+    fn mobile_fleet_cards_keep_minimum_height_and_scroll_on_overflow() {
+        let g = grid_for(44, 39, 4, 0);
+        assert_eq!(g.cols, 1);
+        assert!(g.scrolls());
+        assert_eq!(g.vis, 3);
+        assert!(g.row_h(0) >= MOBILE_CARD_MIN);
+        assert!(g.row_h(2) >= MOBILE_CARD_MIN);
+        assert_eq!(g.above(), 0);
+        assert_eq!(g.below(4), 1);
+
+        let g_short = grid_for(44, 33, 4, 0);
+        assert!(g_short.scrolls());
+        assert_eq!(g_short.vis, 2);
+        assert!(g_short.row_h(1) >= MOBILE_CARD_MIN);
+        assert_eq!(g_short.below(4), 2);
+
+        let mut f = Fleet::new(&hosts(&[("alpha", "127.0.0.1:1"), ("bravo", "127.0.0.1:2"), ("charlie", "127.0.0.1:3"), ("delta", "127.0.0.1:4")]));
+        for i in 0..4 {
+            fake_host(&mut f, i, b'g');
+            f.hosts[i].info.set(format!("host=node-{i}\ncpu=Test CPU\ngpu.g0=RTX 3090\n").as_bytes());
+        }
+        let mut s = Screen::default();
+        s.resize(44, 39);
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None);
+        assert!(!f.table_on, "mobile Auto should stay in scrolling Cards mode");
+        assert!(f.grid.scrolls());
+        let all: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        let foot = screen_line(&s, s.h - 1);
+        assert!(foot.contains("▼ 1 more"), "{foot}");
+        assert!(all.matches("▲ cpu").count() == 3 && all.matches("gpu ▼").count() == 3, "{all}");
+        assert!(all.contains("node-0") && all.contains("node-2") && !all.contains("node-3"), "{all}");
+
+        assert!(f.nav(Nav::Down));
+        s.clear();
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None);
+        assert_eq!(f.scroll, 1);
+        let foot = screen_line(&s, s.h - 1);
+        let all: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        assert!(foot.contains("▲ 1 more"), "{foot}");
+        assert!(all.contains("node-3") && !all.contains("node-0"), "{all}");
     }
 
     #[test]

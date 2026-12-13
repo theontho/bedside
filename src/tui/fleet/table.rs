@@ -52,12 +52,14 @@ impl Layout {
 }
 
 /// Whether to show the table: always or never when picked, else when the
-/// cards of `n` hosts would scroll (or none matches the filter).
+/// cards of `n` hosts would not even fit at `CARD_MIN` (or none matches
+/// the filter). On mobile viewports, cards keep a taller `MOBILE_CARD_MIN`
+/// and scroll on overflow instead of immediately flipping to the table.
 pub fn use_table(l: Layout, w: usize, h: usize, n: usize) -> bool {
     match l {
         Layout::Cards => false,
         Layout::Table => true,
-        Layout::Auto => n == 0 || grid_for(w, h, n, 0).scrolls(),
+        Layout::Auto => n == 0 || super::grid_for_min(w, h, n, 0, super::CARD_MIN).scrolls(),
     }
 }
 
@@ -1252,6 +1254,10 @@ mod tests {
         assert!(!use_table(Layout::Cards, 40, 12, 40));
         assert!(use_table(Layout::Table, 300, 80, 1));
         assert!(use_table(Layout::Auto, 120, 40, 0), "nothing matches: the table says so");
+        // mobile phone viewports keep scrolling Cards for modest fleets and still switch to Table when huge
+        assert!(!use_table(Layout::Auto, 44, 39, 4));
+        assert!(!use_table(Layout::Auto, 44, 39, 6));
+        assert!(use_table(Layout::Auto, 44, 39, 30));
         let mut f = fleet(40);
         for i in 0..40 {
             live(&mut f, i, &format!("host-{i:02}"), i as f64, 30.0, Some(50.0));
