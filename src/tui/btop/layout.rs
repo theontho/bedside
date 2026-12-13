@@ -197,7 +197,6 @@ pub fn plan_with(w: usize, h: usize, o: Opts) -> Plan {
 /// weight; otherwise the boxes get those heights on a taller page that
 /// scrolls, so no box is dropped or squeezed.
 fn narrow_plan(w: usize, avail: usize, vis: [bool; BOX_COUNT]) -> Plan {
-    const MINS: [usize; 8] = [8, 4, 4, 5, 5, 5, 6, 5]; // cpu mem disks net gpu power procs sensors
     const WEIGHTS: [usize; 8] = [42, 14, 10, 14, 20, 16, 24, 14];
     let present = [vis[BOX_CPU], vis[BOX_MEM], vis[BOX_DISKS], vis[BOX_NET], vis[BOX_GPU], vis[BOX_POWER], vis[BOX_PROCS], vis[BOX_SENSORS]];
     let tall_h = if w < BARE_BELOW { MOBILE_TALL_H } else { TALL_H };
@@ -209,17 +208,15 @@ fn narrow_plan(w: usize, avail: usize, vis: [bool; BOX_COUNT]) -> Plan {
         }
         tall
     } else {
-        // every MINS[i] <= tall_h[i], so the minimums fit too
-        let used: usize = (0..8).filter(|&i| present[i]).map(|i| MINS[i]).sum();
         let wsum: usize = (0..8).filter(|&i| present[i]).map(|i| WEIGHTS[i]).sum();
-        let spare = avail - used;
+        let spare = avail - tall;
         let mut left = spare;
         let mut first_on = None;
         for i in 0..8 {
             if present[i] {
                 first_on.get_or_insert(i);
                 let extra = (spare * WEIGHTS[i]).checked_div(wsum).unwrap_or(0);
-                hs[i] = MINS[i] + extra;
+                hs[i] = tall_h[i] + extra;
                 left -= extra;
             }
         }

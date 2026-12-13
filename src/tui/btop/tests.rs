@@ -1765,41 +1765,62 @@ fn mobile_graphs_are_tall_and_layout_is_clean() {
         let mut st = fake_state_extras(&cfg, mac);
         fake_panels(&mut st);
         st.info.set(st.info.as_str().replace("host=mac\n", "host=MacBookPro\n").as_bytes());
-        for (w, h) in [(40, 36), (44, 42), (56, 46)] {
-            let mut o = st.box_opts(st.has_power());
-            o.show[BOX_GPU] = Some(true);
-            let p = plan_with(w, h, o);
-            assert!(p.cpu.h >= 20, "{w}x{h} cpu.h={}", p.cpu.h);
-            assert!(p.gpu.h >= 12, "{w}x{h} gpu.h={}", p.gpu.h);
-            s.resize(w, h);
-            s.clear();
-            s.clipped = 0;
-            st.vscroll = 0;
-            st.draw(&mut s);
-            assert_eq!(s.clipped, 0, "{w}x{h} mac={mac}");
-            if w == 44 && mac {
-                assert!(screen_has(&s, "MacBookPro"), "full host name at {w}x{h}");
-            }
-            // Scroll down so net_box is visible at 56x46 and verify no floating side box
-            if w == 56 && h == 46 {
-                let mut found_net = false;
-                loop {
-                    s.clear();
-                    s.clipped = 0;
-                    st.draw(&mut s);
-                    assert_eq!(s.clipped, 0);
-                    assert!(!screen_has(&s, "┘upload└"), "floating net box in bare mode");
-                    assert!(!screen_has(&s, "┐download┌"), "floating net box in bare mode");
-                    if screen_has(&s, "⁴net") {
-                        found_net = true;
-                    }
-                    if st.vscroll >= st.vmax {
-                        break;
-                    }
-                    st.vscroll += 1;
+        for gpu_box in [None, Some(true)] {
+            st.panel_show[BOX_GPU] = gpu_box;
+            for (w, h) in [(40, 36), (44, 42), (56, 46)] {
+                let p = plan_with(w, h, st.box_opts(st.has_power()));
+                assert!(p.cpu.h >= 20, "{w}x{h} cpu.h={}", p.cpu.h);
+                if gpu_box == Some(true) {
+                    assert!(p.gpu.h >= 12, "{w}x{h} gpu.h={}", p.gpu.h);
                 }
-                assert!(found_net);
+                s.resize(w, h);
+                s.clear();
+                s.clipped = 0;
+                st.vscroll = 0;
+                st.draw(&mut s);
+                assert_eq!(s.clipped, 0, "{w}x{h} mac={mac} gpu_box={gpu_box:?}");
+                if w == 44 && mac {
+                    assert!(screen_has(&s, "MacBookPro"), "full host name at {w}x{h}");
+                }
+                // Scroll down so net_box (and gpu_box when on) is visible at 56x46
+                if w == 56 && h == 46 {
+                    let mut found_net = false;
+                    let mut found_gpu = false;
+                    loop {
+                        s.clear();
+                        s.clipped = 0;
+                        st.draw(&mut s);
+                        assert_eq!(s.clipped, 0);
+                        assert!(!screen_has(&s, "┘upload└"), "floating net box in bare mode");
+                        assert!(!screen_has(&s, "┐download┌"), "floating net box in bare mode");
+                        if screen_has(&s, "⁴net") {
+                            found_net = true;
+                        }
+                        if screen_has(&s, "⁸gpu") {
+                            found_gpu = true;
+                        }
+                        if st.vscroll >= st.vmax {
+                            break;
+                        }
+                        st.vscroll += 1;
+                    }
+                    assert!(found_net);
+                    assert_eq!(found_gpu, gpu_box == Some(true));
+                }
             }
         }
+        // Monotonic allocation: growing from 40x91 to 40x92 never shrinks any panel
+        st.panel_show[BOX_GPU] = Some(true);
+        let o = st.box_opts(st.has_power());
+        let p91 = plan_with(40, 91, o);
+        let p92 = plan_with(40, 92, o);
+        assert!(p92.gpu.h >= p91.gpu.h && p92.gpu.h >= 12, "p91.gpu={} p92.gpu={}", p91.gpu.h, p92.gpu.h);
     }
+
+    // core_summary_fit preserves max cN when no core >= 90%
+    let mut st = fake_state(&cfg, true);
+    for v in &mut st.dir.vals {
+        *v = (*v).min(60);
+    }
+    assert!(core_summary_fit(&st, 10, 20).contains("max c"));
 }

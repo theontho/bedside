@@ -4,6 +4,16 @@ use super::*;
 
 /// "E 36% P 27% · max c2 57% · 3 of 12 ≥90%".
 fn core_summary(st: &State, nc: usize) -> crate::tui::SBuf<128> {
+    core_summary_inner(st, nc, None)
+}
+
+/// [`core_summary`], dropping the trailing hot-core count if the whole
+/// line does not fit in `w` columns.
+pub(super) fn core_summary_fit(st: &State, nc: usize, w: usize) -> crate::tui::SBuf<128> {
+    core_summary_inner(st, nc, Some(w))
+}
+
+fn core_summary_inner(st: &State, nc: usize, max_w: Option<usize>) -> crate::tui::SBuf<128> {
     if nc == 0 {
         return sf!(128, "");
     }
@@ -26,21 +36,9 @@ fn core_summary(st: &State, nc: usize) -> crate::tui::SBuf<128> {
     if let Some(mx) = d.get("cpu.max") {
         topv = mx;
     }
+    let base = sf!(128, "{ep}max c{top} {topv:.0}%");
     let hots = if hot > 0 { sf!(32, " · {hot} of {nc} ≥90%") } else { sf!(32, "") };
-    sf!(128, "{ep}max c{top} {topv:.0}%{hots}")
-}
-
-/// [`core_summary`], dropping the trailing hot-core count if the whole
-/// line does not fit in `w` columns.
-fn core_summary_fit(st: &State, nc: usize, w: usize) -> crate::tui::SBuf<128> {
-    let full = core_summary(st, nc);
-    if ulen(&full) <= w {
-        return full;
-    }
-    if let Some(pos) = full.rfind(" · ").filter(|&p| p > 0) {
-        return sf!(128, "{}", &full[..pos]);
-    }
-    full
+    if !hots.is_empty() && max_w.is_none_or(|w| ulen(&base) + ulen(&hots) <= w) { sf!(128, "{base}{hots}") } else { base }
 }
 
 fn count_cores(st: &State) -> usize {
@@ -284,7 +282,7 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
         let w = in_.r.w;
         fit_gpu_labels(cx, &mut gr, w);
         let num_rows = core_number_rows(st, nc, w);
-        let split_graph = !cx.o.single_graph && (ng > 0 || cx.o.cpu_lower != btheme::CpuLower::Auto);
+        let split_graph = !cx.o.single_graph && (ng > 0 || cx.o.cpu_lower != btheme::CpuLower::Auto || cx.o.cpu_upper != btheme::CpuStat::Total);
         let min_gh = if split_graph { 7 } else { 4 };
         let nd = gr.iter().filter(|g| has_detail(st, g)).count();
         let ndet = usize::from(nd > 0 && in_.r.h >= 1 + num_rows + ng + nd + usize::from(has_load) + min_gh);
