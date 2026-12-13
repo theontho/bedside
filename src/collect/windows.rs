@@ -472,6 +472,12 @@ impl Win {
         }
         // SAFETY: the table holds NumEntries rows.
         let rows = unsafe { std::slice::from_raw_parts((*t).Table.as_ptr(), (*t).NumEntries as usize) };
+        let hyperv_macs: Vec<&[u8]> = rows
+            .iter()
+            .filter(|r| (r.InterfaceAndOperStatusFlags & 1 != 0) && (r.InterfaceAndOperStatusFlags & 2 == 0) && r.Type == 6)
+            .filter(|r| is_hyperv_master(&crate::win::from_wide(&r.Description)))
+            .filter_map(|r| mac_bytes(r.PhysicalAddressLength, &r.PhysicalAddress))
+            .collect();
         for r in rows {
             if self.nets.len() == MAX_NETS {
                 break;
@@ -489,6 +495,10 @@ impl Win {
             } else if r.Type == 71 {
                 "wifi"
             } else if r.Type == 6 {
+                let desc = crate::win::from_wide(&r.Description);
+                if is_paired_vf(&desc, r.PhysicalAddressLength, &r.PhysicalAddress, &hyperv_macs) {
+                    continue;
+                }
                 "ether"
             } else {
                 continue;
@@ -569,6 +579,22 @@ fn disk_perf(h: HANDLE) -> Option<DISK_PERFORMANCE> {
     (ok != 0).then_some(p)
 }
 
+/// Non-zero hardware address bytes of an interface row.
+fn mac_bytes(len: u32, addr: &[u8]) -> Option<&[u8]> {
+    let n = (len as usize).min(addr.len());
+    (n > 0 && addr[..n].iter().any(|&b| b != 0)).then_some(&addr[..n])
+}
+
+/// True for a Hyper-V synthetic NIC that teams with an SR-IOV / MANA VF.
+fn is_hyperv_master(desc: &str) -> bool {
+    desc.to_ascii_lowercase().starts_with("microsoft hyper-v network adapter")
+}
+
+/// True for an Azure / Hyper-V SR-IOV VF adapter sharing a Hyper-V master's MAC.
+fn is_paired_vf(desc: &str, len: u32, addr: &[u8], hyperv_macs: &[&[u8]]) -> bool {
+    !is_hyperv_master(desc) && mac_bytes(len, addr).is_some_and(|m| hyperv_macs.contains(&m))
+}
+
 /// Mean current clock of the logical processors, MHz.
 fn cpu_mhz(n: usize) -> Option<f64> {
     let mut v = vec![PROCESSOR_POWER_INFORMATION::default(); n];
@@ -596,6 +622,20 @@ mod tests {
         }
         assert!((l[0] - 4.0 * (1.0 - (-1.0f64).exp())).abs() < 1e-9, "{l:?}");
         assert!(l[0] > l[1] && l[1] > l[2]);
+    }
+
+    #[test]
+    fn skips_azure_vf_adapter_sharing_hyperv_mac() {
+        let mac = [0x70, 0xA8, 0xA5, 0x24, 0x9B, 0x4C, 0, 0];
+        let other = [0x70, 0xA8, 0xA5, 0x24, 0x9B, 0x4D, 0, 0];
+        let zero = [0u8; 6];
+        let masters: [&[u8]; 1] = [&mac[..6]];
+        assert!(!is_paired_vf("Microsoft Hyper-V Network Adapter", 6, &mac, &masters));
+        assert!(is_paired_vf("Microsoft Azure Network Adapter", 6, &mac, &masters));
+        assert!(is_paired_vf("Mellanox ConnectX-5 Virtual Function", 6, &mac, &masters));
+        assert!(!is_paired_vf("Microsoft Azure Network Adapter", 6, &other, &masters));
+        assert!(!is_paired_vf("Microsoft Azure Network Adapter", 6, &zero, &[&zero]));
+        assert!(!is_paired_vf("Intel(R) Ethernet Controller", 6, &mac, &[]));
     }
 
     /// Cost of each call on the real machine (cargo test -- --ignored).
