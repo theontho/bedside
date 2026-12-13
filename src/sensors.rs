@@ -86,12 +86,12 @@ pub fn parse_uevent(text: &str) -> Battery {
     for line in text.split('\n') {
         let Some((k, v)) = line.split_once('=') else { continue };
         let Some(k) = k.strip_prefix("POWER_SUPPLY_") else { continue };
-        let x: Option<f64> = v.parse().ok();
-        let div = |d: f64| x.map(|y| y / d);
+        let num = || v.parse::<f64>().ok();
+        let div = |d: f64| num().map(|y| y / d);
         match k {
             "STATUS" => st = v,
-            "CAPACITY" => b.pct = x,
-            "CYCLE_COUNT" => b.cycles = x,
+            "CAPACITY" => b.pct = num(),
+            "CYCLE_COUNT" => b.cycles = num(),
             "ENERGY_FULL" => b.full_wh = div(1e6),
             "ENERGY_FULL_DESIGN" => b.design_wh = div(1e6),
             "ENERGY_NOW" => en_now = div(1e6),
@@ -377,26 +377,23 @@ impl Hwmon {
         let dir = format!("{root}/{hw}");
         // Jetson's tachometer calls its sole fan input "rpm".
         let input = |f: &str| if chip == "pwm_tach" && f == "rpm" { Some((Kind::Fan, 1)) } else { hwmon_file(f) };
-        let mut files: Vec<String> = crate::sys::list_dir(&dir).into_iter().filter(|f| f.len() < 24 && input(f).is_some()).take(128).collect();
-        files.sort_by(|a, b| {
-            let (fa, fb) = (input(a).unwrap(), input(b).unwrap());
-            (fa.0 as u8).cmp(&(fb.0 as u8)).then(fa.1.cmp(&fb.1)).then_with(|| {
-                // *_input before *_average
-                let (ia, ib) = (a.ends_with("_input"), b.ends_with("_input"));
-                ib.cmp(&ia)
+        let mut files: Vec<(String, Kind, u32, bool)> = crate::sys::list_dir(&dir)
+            .into_iter()
+            .filter_map(|f| {
+                if f.len() >= 24 {
+                    return None;
+                }
+                let (kind, n) = input(&f)?;
+                let is_input = f.ends_with("_input");
+                Some((f, kind, n, is_input))
             })
-        });
+            .take(128)
+            .collect();
+        files.sort_by(|a, b| (a.1 as u8).cmp(&(b.1 as u8)).then(a.2.cmp(&b.2)).then_with(|| b.3.cmp(&a.3)));
         let mut rails = [(None, None); 3];
-        for (fi, f) in files.iter().enumerate() {
-            let (kind, n) = input(f).unwrap();
+        for (fi, &(ref f, kind, n, is_input)) in files.iter().enumerate() {
             // power: skip *_average when *_input of the same sensor exists
-            if kind == Kind::Power
-                && f.ends_with("_average")
-                && fi > 0
-                && let Some((pk, pn)) = hwmon_file(&files[fi - 1])
-                && pk == Kind::Power
-                && pn == n
-            {
+            if kind == Kind::Power && !is_input && fi > 0 && files[fi - 1].1 == Kind::Power && files[fi - 1].2 == n {
                 continue;
             }
             let Ok(fd) = std::fs::File::open(format!("{dir}/{f}")) else { continue };
@@ -532,16 +529,16 @@ impl Hwmon {
 }
 
 fn read_item(it: &mut Item) {
-    use crate::sys::FileExt;
     let mut b = [0u8; 32];
-    it.value = match it.fd.read_at(&mut b, 0) {
-        Ok(n) => std::str::from_utf8(&b[..n])
-            .ok()
-            .and_then(|s| s.trim_matches([' ', '\n']).parse::<f64>().ok())
-            .map(|x| x / KIND_DIV[it.kind as usize])
-            .filter(|&v| plausible(it.kind, v)),
-        Err(_) => None,
-    };
+    it.value = crate::sys::pread_one(&it.fd, &mut b)
+        .and_then(|bytes| {
+            // Fast path: hwmon sysfs values are almost always signed integers.
+            crate::collect::parse::parse_i64_bytes(bytes)
+                .map(|x| x as f64)
+                .or_else(|| std::str::from_utf8(bytes).ok().and_then(|s| s.trim_matches([' ', '\n']).parse::<f64>().ok()))
+        })
+        .map(|x| x / KIND_DIV[it.kind as usize])
+        .filter(|&v| plausible(it.kind, v));
 }
 
 const POWER_SUPPLY: &str = "/sys/class/power_supply";

@@ -118,7 +118,13 @@ impl Fs {
             let (mnts, all) = mac::list_with_mounts();
             self.refresh_in(reg, mnts, &home_path(), &all);
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            // Read /proc/self/mounts once for both measured mounts and all mount points.
+            let (mnts, all) = linux::list_and_all();
+            self.refresh_in(reg, mnts, &home_path(), &all);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let mnts = list();
             let all = all_mounts(&mnts);
@@ -173,7 +179,10 @@ impl Fs {
                 }
             };
             let e = &mut self.entries[idx];
-            e.mount = pk.mount.to_string();
+            if e.mount != pk.mount {
+                e.mount.clear();
+                e.mount.push_str(pk.mount);
+            }
             e.seen = true;
             e.size_mib = Some((pk.size >> 20) as i64);
             e.used_mib = Some((pk.size.saturating_sub(pk.avail) >> 20) as i64);
@@ -337,6 +346,7 @@ fn unescape(s: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
 fn list() -> Vec<Mnt> {
     linux::list()
 }
@@ -358,6 +368,7 @@ fn home_path() -> String {
 
 /// Every mount point, measured or not (for the home directory's).
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
 fn all_mounts(_measured: &[Mnt]) -> Vec<String> {
     std::fs::read("/proc/self/mounts").map(|raw| linux::mount_points(&String::from_utf8_lossy(&raw))).unwrap_or_default()
 }
@@ -461,10 +472,21 @@ mod linux {
     const TYPES: [&str; 15] =
         ["ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "bcachefs", "zfs", "ntfs3", "ntfs", "exfat", "fuseblk", "vfat", "jfs", "reiserfs"];
 
+    #[allow(dead_code)]
     pub(super) fn list() -> Vec<Mnt> {
         // the mount table can be large (containers, snaps): read it whole
         let Ok(raw) = std::fs::read("/proc/self/mounts") else { return Vec::new() };
         parse_mounts(&String::from_utf8_lossy(&raw), statfs)
+    }
+
+    /// Read `/proc/self/mounts` once and return both measured local filesystems
+    /// and every mount point (for resolving `home_fs`).
+    pub(super) fn list_and_all() -> (Vec<Mnt>, Vec<String>) {
+        let Ok(raw) = std::fs::read("/proc/self/mounts") else { return (Vec::new(), Vec::new()) };
+        let text = String::from_utf8_lossy(&raw);
+        let mnts = parse_mounts(&text, statfs);
+        let all = mount_points(&text);
+        (mnts, all)
     }
 
     /// Every mount point of a /proc/self/mounts text, of any type.
