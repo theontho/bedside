@@ -41,7 +41,7 @@ use std::time::Duration;
 
 /// The daemon end of a test connection ([`FakeDaemon::pair`]).
 pub struct FakeDaemon {
-    conn: Conn,
+    conn: Option<Conn>,
     /// the scales of the last directory sent, for [`FakeDaemon::sample`]
     scales: Vec<u32>,
     generation: u32,
@@ -61,7 +61,7 @@ impl FakeDaemon {
             let (a, b) = crate::transport::tcp_pair()?;
             (Stream::Tcp(a), Stream::Tcp(b))
         };
-        Ok((Client::from_conn(Conn::new(b)), FakeDaemon { conn: Conn::new(a), scales: Vec::new(), generation: 0 }))
+        Ok((Client::from_conn(Conn::new(b)), FakeDaemon { conn: Some(Conn::new(a)), scales: Vec::new(), generation: 0 }))
     }
 
     /// Send one frame of type `ty` with `payload`.
@@ -75,7 +75,10 @@ impl FakeDaemon {
 
     /// Send bytes as they are (whole frames, or a part of one).
     pub fn raw(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.conn.send(bytes)
+        let Some(conn) = &mut self.conn else {
+            return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+        };
+        conn.send(bytes)
     }
 
     /// Send an info answer (`I`): `key=value` lines.
@@ -349,16 +352,20 @@ impl FakeDaemon {
 
     /// The next request; one whose length is over `limit` is not read: as
     /// a daemon does, the connection is closed as soon as the length is in
-    /// (both ways, so a client still sending it fails rather than blocks).
+    /// (dropping the socket, so a client still sending it fails rather than
+    /// blocks).
     fn read_request(&mut self, timeout: Option<Duration>, limit: Option<usize>) -> io::Result<(u8, Vec<u8>)> {
         loop {
             self.refuse_oversized(limit)?;
-            if let Some(f) = self.conn.poll_frame().map_err(io::Error::from)? {
+            let Some(conn) = &mut self.conn else {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            };
+            if let Some(f) = conn.poll_frame().map_err(io::Error::from)? {
                 return Ok(f);
             }
             // (a length over the frame limit fails `fill` itself: it is
             // refused as one over `limit`, not passed on as that error)
-            let filled = self.conn.fill(timeout);
+            let filled = conn.fill(timeout);
             self.refuse_oversized(limit)?;
             match filled.map_err(io::Error::from)? {
                 Fill::Ready => {}
@@ -368,14 +375,22 @@ impl FakeDaemon {
         }
     }
 
-    /// Close the connection both ways when the request arriving claims a
-    /// length over `limit`, and say why.
+    /// Close the connection when the request arriving claims a length over
+    /// `limit`, and say why.
     fn refuse_oversized(&mut self, limit: Option<usize>) -> io::Result<()> {
-        if let (Some(n), Some(max)) = (self.conn.head_len(), limit)
+        let Some(conn) = &self.conn else { return Ok(()) };
+        if let (Some(n), Some(max)) = (conn.head_len(), limit)
             && n > max
         {
-            let ty = self.conn.partial_type().unwrap_or(0);
-            self.conn.stream().shutdown_both()?;
+            let ty = conn.partial_type().unwrap_or(0);
+            // Close the underlying socket instead of only calling
+            // shutdown(SHUT_RDWR): on macOS an AF_UNIX socketpair peer already
+            // blocked in write(2) on a full buffer is not woken by
+            // shutdown(SHUT_RDWR) alone, only by closing the descriptor
+            // (unp_disconnect), and on Windows TCP closing with unread data
+            // sends RST to abort a blocked send() — matching what a real
+            // daemon does when it drops the client.
+            self.conn = None;
             let error = proto::err::TOO_LARGE;
             return Err(io::Error::new(io::ErrorKind::InvalidData, RejectedRequest { ty, payload: Vec::new(), error }));
         }
@@ -407,7 +422,10 @@ impl FakeDaemon {
     /// Close the connection's sending half: the client reads the end of
     /// the stream ([`crate::ConnError::Closed`]) after what was sent.
     pub fn close(&mut self) -> io::Result<()> {
-        self.conn.stream().shutdown_write()
+        match &self.conn {
+            Some(conn) => conn.stream().shutdown_write(),
+            None => Ok(()),
+        }
     }
 }
 
@@ -532,19 +550,28 @@ mod tests {
         // over MAX_REQUEST: the connection is closed as soon as the length
         // is in, unread, as a daemon does: the client's send ends (fails or
         // is discarded, by platform) rather than blocks on a daemon that no
-        // longer reads
-        let (mut c, mut d) = FakeDaemon::pair().unwrap();
-        let mut big = Vec::new();
-        proto::frame(&mut big, req::INFO, &vec![0; 4 * proto::MAX_REQUEST as usize]);
-        let h = std::thread::spawn(move || {
-            let sent = c.conn().send(&big);
-            (sent, c)
-        });
-        let e = d.request().unwrap_err();
-        let r = e.get_ref().and_then(|e| e.downcast_ref::<RejectedRequest>()).unwrap();
-        assert_eq!((r.error, r.payload.len()), (proto::err::TOO_LARGE, 0));
-        let (_, mut c) = h.join().unwrap();
-        assert!(c.info().is_err());
+        // longer reads — including when the sender is already blocked on a
+        // full socket buffer before the daemon reads the length
+        for pause in [Duration::ZERO, Duration::from_millis(20)] {
+            let (mut c, mut d) = FakeDaemon::pair().unwrap();
+            let mut big = Vec::new();
+            proto::frame(&mut big, req::INFO, &vec![0; 4 * proto::MAX_REQUEST as usize]);
+            let h = std::thread::spawn(move || {
+                let sent = c.conn().send(&big);
+                (sent, c)
+            });
+            if !pause.is_zero() {
+                std::thread::sleep(pause);
+            }
+            let e = d.request().unwrap_err();
+            let r = e.get_ref().and_then(|e| e.downcast_ref::<RejectedRequest>()).unwrap();
+            assert_eq!((r.error, r.payload.len()), (proto::err::TOO_LARGE, 0));
+            let (_, mut c) = h.join().unwrap();
+            assert!(c.info().is_err());
+            assert_eq!(d.request().unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+            assert_eq!(d.info("host=x\n").unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+            assert!(d.close().is_ok());
+        }
         // the length alone is enough
         let (mut c, mut d) = FakeDaemon::pair().unwrap();
         c.conn().send(&(proto::MAX_REQUEST + 1).to_le_bytes()).unwrap();

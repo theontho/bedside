@@ -128,13 +128,17 @@ pub fn stdio_bridge(socket: &str) -> io::Result<()> {
 }
 
 /// Carry raw protocol bytes both ways between `input`/`output` and `daemon`:
-/// EOF on `input` half-closes `daemon`; returns when `daemon` closes its side.
+/// EOF on `input` half-closes `daemon`; returns when `daemon` closes its side
+/// (propagating any non-`Interrupted` read error on `input` instead of
+/// reporting success).
 fn bridge_streams<R, W>(mut daemon: Stream, mut input: R, mut output: W) -> io::Result<()>
 where
     R: Read + Send + 'static,
     W: Write,
 {
     let mut up = daemon.try_clone()?;
+    let stdin_err = std::sync::Arc::new(std::sync::Mutex::new(None::<io::Error>));
+    let stdin_err_tx = stdin_err.clone();
     std::thread::spawn(move || {
         let mut buf = vec![0u8; 64 << 10];
         loop {
@@ -145,6 +149,7 @@ where
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => {
                     crate::elog!("connect --stdio: reading stdin: {e}");
+                    *stdin_err_tx.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
                     break;
                 }
                 Ok(n) => {
@@ -161,7 +166,12 @@ where
     let mut buf = vec![0u8; 64 << 10];
     loop {
         let n = match daemon.read(&mut buf) {
-            Ok(0) => return Ok(()),
+            Ok(0) => {
+                if let Some(e) = stdin_err.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                    return Err(e);
+                }
+                return Ok(());
+            }
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
@@ -236,5 +246,45 @@ mod tests {
         bridge_streams(Stream::Tcp(a), io::Cursor::new(req_frame), &mut out).unwrap();
         server.join().unwrap();
         assert_eq!(out, resp_frame, "daemon -> stdout bytes corrupted");
+    }
+
+    /// `bridge_streams` retries `Interrupted` on stdin and propagates any
+    /// other stdin read error instead of returning `Ok(())` when the daemon
+    /// closes after the half-close.
+    #[test]
+    fn bridge_streams_retries_interrupted_and_propagates_stdin_error() {
+        struct FlakyReader {
+            step: usize,
+        }
+        impl Read for FlakyReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.step += 1;
+                match self.step {
+                    1 => Err(io::Error::from(io::ErrorKind::Interrupted)),
+                    2 => {
+                        buf[..2].copy_from_slice(b"hi");
+                        Ok(2)
+                    }
+                    _ => Err(io::Error::new(io::ErrorKind::BrokenPipe, "stdin broke")),
+                }
+            }
+        }
+        let (a, mut b) = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| {
+                let addr = l.local_addr()?;
+                let c = std::net::TcpStream::connect(addr)?;
+                let (s, _) = l.accept()?;
+                Ok((c, s))
+            })
+            .unwrap();
+        let server = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            b.read_to_end(&mut got).unwrap();
+            assert_eq!(got, b"hi");
+        });
+        let mut out = Vec::new();
+        let e = bridge_streams(Stream::Tcp(a), FlakyReader { step: 0 }, &mut out).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::BrokenPipe);
+        server.join().unwrap();
     }
 }

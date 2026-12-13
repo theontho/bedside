@@ -672,7 +672,7 @@ impl<'a> Daemon<'a> {
                 if re & (crate::sys::POLLIN | crate::sys::POLLHUP | crate::sys::POLLERR) != 0 {
                     self.read_client(i);
                 }
-                if re & crate::sys::POLLOUT != 0 {
+                if !self.clients[i].dead && re & crate::sys::POLLOUT != 0 {
                     self.clients[i].flush();
                     // requests held back by the output cap
                     self.answer(i);
