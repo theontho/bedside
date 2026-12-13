@@ -574,10 +574,15 @@ pub fn remote_command(shell: SshShell, binary: Option<&str>) -> io::Result<Strin
         SshShell::Posix => {
             let q = quote_posix_single(bin);
             if bin.contains('/') {
-                format!("sh -c 'command -v -- \"$1\" >/dev/null 2>&1 || exit 127; exec -- \"$1\" connect --stdio' _ {q}")
+                // Prefix `./` for leading-dash relative paths instead of passing
+                // `exec --`, because Debian/Ubuntu `dash` treats `--` as the
+                // program name.
+                format!(
+                    "sh -c 'p=$1; case \"$p\" in -*) p=\"./$p\" ;; esac; command -v -- \"$p\" >/dev/null 2>&1 || exit 127; exec \"$p\" connect --stdio' _ {q}"
+                )
             } else {
                 format!(
-                    "sh -c 'PATH=\"$HOME/.local/bin:$PATH:/usr/local/bin:/opt/homebrew/bin\"; command -v -- \"$1\" >/dev/null 2>&1 || exit 127; exec -- \"$1\" connect --stdio' _ {q}"
+                    "sh -c 'PATH=\"$HOME/.local/bin:$PATH:/usr/local/bin:/opt/homebrew/bin\"; p=$(command -v -- \"$1\" 2>/dev/null) || exit 127; case \"$p\" in -*) p=\"./$p\" ;; esac; exec \"$p\" connect --stdio' _ {q}"
                 )
             }
         }
@@ -778,9 +783,12 @@ mod tests {
         assert!(!ps_bare.contains('"'), "{ps_bare}");
         assert!(ps_bare.contains("Join-Path $d 'my''bedside.exe'"), "{ps_bare}");
 
-        // POSIX custom binary with single quote and metacharacters
+        // POSIX custom binary with single quote and metacharacters; never emits `exec --` (breaks dash)
         let sh_path = remote_command(SshShell::Posix, Some("/opt/it's $HOME; $(id)/bedside")).unwrap();
         assert!(sh_path.contains("'/opt/it'\\''s $HOME; $(id)/bedside'"), "{sh_path}");
+        assert!(!sh_path.contains("exec --"), "{sh_path}");
+        let sh_name = remote_command(SshShell::Posix, Some("bedside-custom")).unwrap();
+        assert!(!sh_name.contains("exec --"), "{sh_name}");
 
         // Reject unsafe / injection inputs
         for bad in ["", "   ", "bedside\nrm -rf /", "bedside\rid", "bedside\0x"] {
@@ -841,6 +849,49 @@ mod tests {
             assert_ne!(out.status.code(), Some(127));
             assert_ne!(out.status.code(), Some(bedside_proto::NO_DAEMON_EXIT));
         }
+    }
+
+    /// Custom POSIX binary path, custom bare name on PATH, and leading-dash
+    /// relative path all execute cleanly in POSIX `sh` (including `dash`).
+    #[cfg(unix)]
+    #[test]
+    fn posix_custom_binary_executes_path_name_and_leading_dash() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("bedside-ssh-exec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dash_dir = base.join("-dashdir");
+        std::fs::create_dir_all(&dash_dir).unwrap();
+
+        let script = "#!/bin/sh\nprintf 'ARGS:%s\\n' \"$*\"\n";
+        let abs_bin = base.join("custom-bedside");
+        std::fs::write(&abs_bin, script).unwrap();
+        std::fs::set_permissions(&abs_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dash_bin = dash_dir.join("bedside");
+        std::fs::write(&dash_bin, script).unwrap();
+        std::fs::set_permissions(&dash_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. Custom absolute path
+        let cmd_path = remote_command(SshShell::Posix, Some(abs_bin.to_str().unwrap())).unwrap();
+        let out = Command::new("sh").args(["-c", &cmd_path]).output().unwrap();
+        assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ARGS:connect --stdio");
+
+        // 2. Custom bare binary name found via PATH
+        let cmd_name = remote_command(SshShell::Posix, Some("custom-bedside")).unwrap();
+        let path_env = format!("{}:{}", base.display(), std::env::var("PATH").unwrap_or_default());
+        let out = Command::new("sh").args(["-c", &cmd_name]).env("PATH", path_env).output().unwrap();
+        assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ARGS:connect --stdio");
+
+        // 3. Leading-dash relative path (`-dashdir/bedside`)
+        let cmd_dash = remote_command(SshShell::Posix, Some("-dashdir/bedside")).unwrap();
+        let out = Command::new("sh").current_dir(&base).args(["-c", &cmd_dash]).output().unwrap();
+        assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ARGS:connect --stdio");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A child process as the transport: `cat` echoes what we send, and
