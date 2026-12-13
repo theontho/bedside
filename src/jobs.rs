@@ -31,6 +31,7 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+#[cfg(not(unix))]
 use std::time::SystemTime;
 
 pub const INTERVAL: u32 = 2;
@@ -446,6 +447,17 @@ impl StateWatch {
         std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
     }
 
+    fn has_symlink_component(p: &Path) -> bool {
+        let mut cur = Some(p);
+        while let Some(c) = cur {
+            if Self::is_symlink(c) {
+                return true;
+            }
+            cur = c.parent().filter(|parent| *parent != c);
+        }
+        false
+    }
+
     /// True if a stat check is needed (unarmed, or any watched vnode changed).
     fn needs_check(&mut self) -> bool {
         if !self.armed || self.kq < 0 {
@@ -465,7 +477,7 @@ impl StateWatch {
     /// Arm vnode watches before stat'ing so any concurrent write is queued.
     fn arm(&mut self, dir: &Path, file: &Path) {
         self.disarm();
-        if self.kq < 0 || Self::is_symlink(dir) || Self::is_symlink(file) {
+        if self.kq < 0 || Self::has_symlink_component(dir) || Self::is_symlink(file) {
             return;
         }
         if dir.is_dir() {
@@ -490,6 +502,7 @@ impl StateWatch {
         }
         // Directory does not exist yet: watch nearest existing ancestor so its
         // creation triggers a re-check without polling stat every tick.
+        let mut child = dir;
         let mut anc = dir.parent();
         while let Some(p) = anc {
             if p.is_dir() {
@@ -499,10 +512,17 @@ impl StateWatch {
                 let dfd = Self::watch_vnode(self.kq, p);
                 if dfd >= 0 {
                     self.dir_fd = dfd;
-                    self.armed = true;
+                    // Recheck after registering the watch: if a closer directory
+                    // appeared in the gap, leave unarmed so the next tick re-stats.
+                    if child.exists() {
+                        self.disarm();
+                    } else {
+                        self.armed = true;
+                    }
                 }
                 return;
             }
+            child = p;
             anc = p.parent();
         }
     }
@@ -528,22 +548,23 @@ struct SliceCache {
 struct SliceUnit {
     name: String,
     is_scope: bool,
-    /// a service no lease named, as of this state.json mtime: skipped until
+    /// a service no lease named, as of this `leases_gen`: skipped until
     /// the leases are re-read (they change only then)
-    no_lease_at: Option<Option<SystemTime>>,
+    no_lease_gen: Option<u64>,
 }
 
 const NPROF: usize = 10;
 const PROF_NAMES: [&str; NPROF] = ["leases", "discover", "cgroups", "gpu", "files", "other", "nv.procs", "nv.util", "drm", "agx"];
 
 pub struct Tracker {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     agent_coord_dir: PathBuf,
     state_path: PathBuf,
     cgroup_root: PathBuf,
     retention_s: i64,
     jobs: Vec<Job>,
     leases: Vec<Lease>,
-    state_mtime: Option<SystemTime>,
+    leases_gen: u64,
     state_stamp: Option<FileStamp>,
     state_checked_ns: Option<u64>,
     state_buf: Vec<u8>,
@@ -617,7 +638,7 @@ impl Tracker {
             retention_s: cfg.jobs_retention,
             jobs: Vec::new(),
             leases: Vec::new(),
-            state_mtime: None,
+            leases_gen: 0,
             state_stamp: None,
             state_checked_ns: None,
             state_buf: Vec::new(),
@@ -681,7 +702,7 @@ impl Tracker {
             if self.state_stamp.is_some() || !self.leases.is_empty() {
                 self.leases.clear();
                 self.state_stamp = None;
-                self.state_mtime = None;
+                self.leases_gen = self.leases_gen.wrapping_add(1);
             }
             return;
         };
@@ -701,7 +722,7 @@ impl Tracker {
             self.leases = items.iter().filter_map(parse_lease).collect();
         }
         self.state_stamp = stamp;
-        self.state_mtime = md.modified().ok();
+        self.leases_gen = self.leases_gen.wrapping_add(1);
     }
 
     fn find_lease(&self, id: &str) -> Option<Lease> {
@@ -745,7 +766,7 @@ impl Tracker {
                         let is_scope = unit.starts_with("agent-coord-L") && unit.ends_with(".scope");
                         let is_service = unit.ends_with(".service") && unit != "agent-coord.service";
                         if is_scope || is_service {
-                            sc.units.push(SliceUnit { name: unit, is_scope, no_lease_at: None });
+                            sc.units.push(SliceUnit { name: unit, is_scope, no_lease_gen: None });
                         }
                     }
                 }
@@ -761,14 +782,14 @@ impl Tracker {
                     j.last_seen = now;
                     continue;
                 }
-                if !is_scope && su.no_lease_at == Some(self.state_mtime) {
+                if !is_scope && su.no_lease_gen == Some(self.leases_gen) {
                     continue;
                 }
                 // a service is a job only if a lease names it: look it up
                 // before copying anything
                 let by_unit = if is_scope { None } else { self.find_lease_by_unit(&su.name) };
                 if !is_scope && by_unit.is_none() {
-                    self.slice_cache[si].units[ui].no_lease_at = Some(self.state_mtime);
+                    self.slice_cache[si].units[ui].no_lease_gen = Some(self.leases_gen);
                     continue;
                 }
                 let unit = self.slice_cache[si].units[ui].name.clone();
@@ -2714,12 +2735,17 @@ mod tests {
         let now = sys::now();
         t.discover(now);
         assert_eq!(t.jobs.iter().map(|j| j.lease.id.as_str()).collect::<Vec<_>>(), ["L1"]);
-        let foo = |t: &Tracker| t.slice_cache[0].units.iter().find(|u| u.name == "foo.service").unwrap().no_lease_at;
-        assert_eq!(foo(&t), Some(t.state_mtime));
+        let foo = |t: &Tracker| t.slice_cache[0].units.iter().find(|u| u.name == "foo.service").unwrap().no_lease_gen;
+        assert_eq!(foo(&t), Some(t.leases_gen));
         t.discover(now + 2);
         assert_eq!(t.jobs.len(), 1);
-        // a lease now names foo.service: found once the leases are re-read
-        write_state(r#"[{"id": "L1", "run_unit": "bar.service"}, {"id": "L2", "unit": "foo.service"}]"#, 1_000_100);
+        // a lease now names foo.service, even with the exact same mtime (atomic replacement / size change)
+        let tmp_state = ac.join("state.json.tmp");
+        std::fs::write(&tmp_state, r#"{"leases": [{"id": "L1", "run_unit": "bar.service"}, {"id": "L2", "unit": "foo.service"}]}"#).unwrap();
+        let f = std::fs::File::options().write(true).open(&tmp_state).unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000)).unwrap();
+        drop(f);
+        std::fs::rename(&tmp_state, &state).unwrap();
         t.refresh_leases(true);
         t.discover(now + 4);
         let mut ids: Vec<&str> = t.jobs.iter().map(|j| j.lease.id.as_str()).collect();
@@ -3847,7 +3873,8 @@ mod tests {
         t.refresh_leases(true);
         assert_eq!(ids(&t), ["L1"]);
 
-        // 3. Atomic rename with the exact same mtime (new inode + new content).
+        // 3. Atomic rename with the exact same mtime (different size on all OSes;
+        //    on Unix, also same-size rename detected via inode).
         let fixed_mt = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
         let set_mt = |p: &Path| {
             let f = std::fs::File::options().write(true).open(p).unwrap();
@@ -3858,11 +3885,20 @@ mod tests {
         assert_eq!(ids(&t), ["L1"]);
 
         let tmp_state = ac.join("state.json.tmp");
-        std::fs::write(&tmp_state, r#"{"leases": [{"id": "L2", "pid": 456, "label": "train"}]}"#).unwrap();
+        std::fs::write(&tmp_state, r#"{"leases": [{"id": "L2", "pid": 456, "label": "train-v2"}]}"#).unwrap();
         set_mt(&tmp_state);
         std::fs::rename(&tmp_state, &state).unwrap();
         t.refresh_leases(true);
         assert_eq!(ids(&t), ["L2"]);
+
+        #[cfg(unix)]
+        {
+            std::fs::write(&tmp_state, r#"{"leases": [{"id": "L2b", "pid": 45, "label": "train-v2"}]}"#).unwrap();
+            set_mt(&tmp_state);
+            std::fs::rename(&tmp_state, &state).unwrap();
+            t.refresh_leases(true);
+            assert_eq!(ids(&t), ["L2b"]);
+        }
 
         // 4. In-place update to empty leases array (fast-path).
         std::fs::write(&state, r#"{"leases": [], "read": {"a": 1}}"#).unwrap();
