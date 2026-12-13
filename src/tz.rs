@@ -754,47 +754,36 @@ pub fn windows_tz_to_iana(win_key: &str) -> Option<&'static str> {
     WINDOWS_ZONES.binary_search_by_key(&key, |&(k, _)| k).ok().map(|i| WINDOWS_ZONES[i].1)
 }
 
-/// Resolve the Windows machine zone from an optional `TZ` environment value
-/// and the `TimeZoneKeyName` / `StandardName` returned by
-/// `GetDynamicTimeZoneInformation`.
+/// Resolve the Windows machine zone from an optional `TZ` environment value,
+/// `DynamicDaylightTimeDisabled`, and the `TimeZoneKeyName` / `StandardName`
+/// returned by `GetDynamicTimeZoneInformation`.
+///
+/// Windows UCRT `localtime_s` does not interpret IANA zone names or Windows
+/// zone keys in `$TZ`, so any non-empty `$TZ` override leaves `tz=` unset and
+/// lets clients fall back to `tz_offset` (matching `localtime_s`). Likewise,
+/// when automatic DST is disabled (`dst_disabled == true`), omitting `tz=`
+/// keeps clients on the fixed standard offset instead of applying DST rules.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn windows_zone_name_from(tz_env: Option<&str>, key: Option<&str>, std_name: Option<&str>) -> Option<String> {
-    if let Some(raw) = tz_env {
-        let tz = raw.trim();
-        let tz = tz.strip_prefix(':').unwrap_or(tz);
-        if !tz.is_empty() {
-            if tz.eq_ignore_ascii_case("UTC") || tz.eq_ignore_ascii_case("Etc/UTC") {
-                return Some("UTC".into());
-            }
-            if tz.contains('/') && valid_name(tz) {
-                return Some(tz.to_string());
-            }
-            if let Some(iana) = windows_tz_to_iana(tz) {
-                return Some(iana.to_string());
-            }
-            // Non-IANA TZ value (e.g. POSIX rule string like "PST8PDT"):
-            // leave the IANA name unset, matching Unix.
-            return None;
-        }
+fn windows_zone_name_from(tz_env: Option<&str>, key: Option<&str>, std_name: Option<&str>, dst_disabled: bool) -> Option<String> {
+    if tz_env.is_some_and(|raw| !raw.trim().is_empty()) || dst_disabled {
+        return None;
     }
     key.and_then(windows_tz_to_iana).or_else(|| std_name.and_then(windows_tz_to_iana)).map(str::to_string)
 }
 
-/// This machine's IANA zone name: $TZ when it names one (a leading ':' is
-/// stripped; a path containing "zoneinfo/" gives the part after it), else on
-/// Unix the target of the /etc/localtime symlink after ".../zoneinfo/", else
-/// /etc/timezone's first line (Debian); on Windows the `TimeZoneKeyName` from
-/// `GetDynamicTimeZoneInformation` mapped via CLDR `windowsZones.xml`. None
-/// when unknown, or when $TZ is set to something that is not a zone name (a
-/// POSIX rule string like "PST8PDT,M3.2.0,M11.1.0" without a TZif file of
-/// that name, or a path outside a zoneinfo directory): libc then uses that,
-/// not the machine's zone.
+/// This machine's IANA zone name: on Unix, `$TZ` when it names one (a leading
+/// `:` is stripped; a path containing `zoneinfo/` gives the part after it),
+/// else the target of the `/etc/localtime` symlink after `.../zoneinfo/`, else
+/// `/etc/timezone`'s first line (Debian); on Windows, the `TimeZoneKeyName`
+/// from `GetDynamicTimeZoneInformation` mapped via CLDR `windowsZones.xml`
+/// (omitted when `$TZ` is set or automatic DST is disabled so clients use the
+/// exact `tz_offset` reported by UCRT `localtime_s`). None when unknown.
 pub fn machine_zone_name() -> Option<String> {
     #[cfg(windows)]
     {
         let tz_env = crate::sys::getenv("TZ");
-        if tz_env.is_some() {
-            return windows_zone_name_from(tz_env.as_deref(), None, None);
+        if tz_env.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            return None;
         }
         // SAFETY: plain old data; zeroed DYNAMIC_TIME_ZONE_INFORMATION is valid.
         let mut info: crate::win::ffi::DYNAMIC_TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
@@ -804,7 +793,7 @@ pub fn machine_zone_name() -> Option<String> {
         }
         let key = crate::win::from_wide(&info.TimeZoneKeyName);
         let std_name = crate::win::from_wide(&info.StandardName);
-        windows_zone_name_from(None, Some(&key), Some(&std_name))
+        windows_zone_name_from(None, Some(&key), Some(&std_name), info.DynamicDaylightTimeDisabled != 0)
     }
     #[cfg(unix)]
     {
@@ -1183,13 +1172,16 @@ mod tests {
         assert_eq!(windows_tz_to_iana(""), None);
         assert_eq!(windows_tz_to_iana("Unknown Zone"), None);
 
-        assert_eq!(windows_zone_name_from(Some("America/Chicago"), Some("UTC"), None).as_deref(), Some("America/Chicago"));
-        assert_eq!(windows_zone_name_from(Some(":Europe/Paris"), None, None).as_deref(), Some("Europe/Paris"));
-        assert_eq!(windows_zone_name_from(Some("UTC"), Some("Pacific Standard Time"), None).as_deref(), Some("UTC"));
-        assert_eq!(windows_zone_name_from(Some("Pacific Standard Time"), None, None).as_deref(), Some("America/Los_Angeles"));
-        assert_eq!(windows_zone_name_from(Some("PST8PDT,M3.2.0,M11.1.0"), Some("Pacific Standard Time"), None), None);
-        assert_eq!(windows_zone_name_from(Some("../etc/passwd"), Some("UTC"), None), None);
-        assert_eq!(windows_zone_name_from(None, Some(""), Some("GMT Standard Time")).as_deref(), Some("Europe/London"));
-        assert_eq!(windows_zone_name_from(None, Some("Unknown"), Some("Unknown")), None);
+        // Any non-empty $TZ override on Windows is omitted so clients stay aligned
+        // with UCRT `localtime_s` (`tz_offset`), and disabled dynamic DST is omitted
+        // so fixed-offset overrides do not gain summer DST transitions.
+        assert_eq!(windows_zone_name_from(Some("America/Chicago"), Some("UTC"), None, false), None);
+        assert_eq!(windows_zone_name_from(Some(":Europe/Paris"), Some("UTC"), None, false), None);
+        assert_eq!(windows_zone_name_from(Some("Pacific Standard Time"), Some("UTC"), None, false), None);
+        assert_eq!(windows_zone_name_from(Some("PST8PDT,M3.2.0,M11.1.0"), Some("Pacific Standard Time"), None, false), None);
+        assert_eq!(windows_zone_name_from(Some("   "), Some("Pacific Standard Time"), None, false).as_deref(), Some("America/Los_Angeles"));
+        assert_eq!(windows_zone_name_from(None, Some("Pacific Standard Time"), None, true), None);
+        assert_eq!(windows_zone_name_from(None, Some(""), Some("GMT Standard Time"), false).as_deref(), Some("Europe/London"));
+        assert_eq!(windows_zone_name_from(None, Some("Unknown"), Some("Unknown"), false), None);
     }
 }

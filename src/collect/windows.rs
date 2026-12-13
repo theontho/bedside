@@ -504,6 +504,8 @@ impl Win {
                 s.set_f(swout, 1, so);
             }
             self.perf_prev = Some(cur);
+        } else {
+            self.perf_prev = None;
         }
     }
 

@@ -172,6 +172,9 @@ pub(crate) fn parse_storage_temperature_descriptor(bytes: &[u8]) -> Option<Drive
 pub(crate) const WLAN_MAX_NAME_LENGTH: usize = 256;
 pub(crate) const WLAN_INTERFACE_STATE_CONNECTED: u32 = 1;
 pub(crate) const WLAN_INTF_OPCODE_CURRENT_CONNECTION: u32 = 7;
+/// `wlan_intf_opcode_realtime_connection_quality` (19 in `wlanapi.h`): does
+/// not include BSSID, so it works on Windows 11 24H2+ without Location consent.
+pub(crate) const WLAN_INTF_OPCODE_REALTIME_CONNECTION_QUALITY: u32 = 19;
 pub(crate) const WLAN_INTF_OPCODE_RSSI: u32 = 0x1000_0102;
 pub(crate) const ERROR_INVALID_HANDLE: u32 = 6;
 pub(crate) const ERROR_SERVICE_NOT_ACTIVE: u32 = 1062;
@@ -239,6 +242,41 @@ pub(crate) struct WlanConnectionAttributes {
     pub security: WlanSecurityAttributes,
 }
 
+/// Fixed header of `WLAN_REALTIME_CONNECTION_QUALITY` before `linksInfo[]`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WlanRealtimeConnectionQualityHeader {
+    pub dot11_phy_type: u32,
+    pub ul_link_quality: u32,
+    pub ul_rx_rate: u32,
+    pub ul_tx_rate: u32,
+    pub b_is_mlo_connection: i32,
+    pub ul_num_links: u32,
+}
+
+/// Parse a `WLAN_REALTIME_CONNECTION_QUALITY` buffer into
+/// `(first_link_rssi, ul_link_quality, ul_tx_rate, ul_rx_rate)`.
+pub(crate) fn parse_realtime_connection_quality(bytes: &[u8]) -> Option<(Option<i32>, u32, u32, u32)> {
+    const HDR: usize = std::mem::size_of::<WlanRealtimeConnectionQualityHeader>();
+    if bytes.len() < HDR {
+        return None;
+    }
+    let quality = le_u32(bytes, 4);
+    let rx_rate = le_u32(bytes, 8);
+    let tx_rate = le_u32(bytes, 12);
+    let num_links = le_u32(bytes, 20);
+    // `linksInfo[0]` starts at offset 24: `UCHAR ucLinkID` (0), 3 bytes pad,
+    // `ULONG ulChannelCenterFrequencyMhz` (4), `ULONG ulBandwidth` (8),
+    // `LONG lRssi` (12..16).
+    let link_rssi = if num_links >= 1 && bytes.len() >= HDR + 16 {
+        let raw = i32::from_le_bytes([bytes[HDR + 12], bytes[HDR + 13], bytes[HDR + 14], bytes[HDR + 15]]);
+        valid_rssi_dbm(raw)
+    } else {
+        None
+    };
+    Some((link_rssi, quality, tx_rate, rx_rate))
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct WifiSample {
     pub rssi_dbm: Option<i32>,
@@ -267,14 +305,14 @@ pub(crate) fn wlan_rate_mbps(tx_kbps: u32, rx_kbps: u32) -> Option<f64> {
     Some(f64::from(kbps) / 1000.0)
 }
 
-/// Combine `WLAN_CONNECTION_ATTRIBUTES` and optional `wlan_intf_opcode_rssi`
-/// into a `WifiSample`. Returns `None` unless the interface is connected and
-/// reports at least one valid field.
-pub(crate) fn resolve_wifi_sample(state: u32, rssi_opcode: Option<i32>, signal_quality: u32, tx_kbps: u32, rx_kbps: u32) -> Option<WifiSample> {
+/// Combine connection attributes (or realtime connection quality) and optional
+/// `wlan_intf_opcode_rssi` into a `WifiSample`. Returns `None` unless the
+/// interface is connected and reports at least one valid field.
+pub(crate) fn resolve_wifi_sample(state: u32, rssi_opcode: Option<i32>, signal_quality: Option<u32>, tx_kbps: u32, rx_kbps: u32) -> Option<WifiSample> {
     if state != WLAN_INTERFACE_STATE_CONNECTED {
         return None;
     }
-    let rssi_dbm = rssi_opcode.and_then(valid_rssi_dbm).or_else(|| wlan_quality_to_dbm(signal_quality));
+    let rssi_dbm = rssi_opcode.and_then(valid_rssi_dbm).or_else(|| signal_quality.and_then(wlan_quality_to_dbm));
     let rate_mbps = wlan_rate_mbps(tx_kbps, rx_kbps);
     (rssi_dbm.is_some() || rate_mbps.is_some()).then_some(WifiSample { rssi_dbm, rate_mbps })
 }
@@ -827,30 +865,77 @@ mod imp {
                 if iface.state != WLAN_INTERFACE_STATE_CONNECTED {
                     continue;
                 }
-                let mut conn_sz = 0u32;
-                let mut conn_ptr: *mut c_void = std::ptr::null_mut();
-                // SAFETY: self.handle and interface_guid are valid; conn_ptr freed by WlanMem.
-                let rc = unsafe {
+                let mut state = iface.state;
+                let mut quality: Option<u32> = None;
+                let mut tx_rate = 0u32;
+                let mut rx_rate = 0u32;
+                let mut rt_rssi: Option<i32> = None;
+
+                // 1) Prefer `wlan_intf_opcode_realtime_connection_quality`
+                //    (Windows 11 24H2+), which omits BSSID and therefore works
+                //    even when Windows Location consent is disabled.
+                let mut rt_sz = 0u32;
+                let mut rt_ptr: *mut c_void = std::ptr::null_mut();
+                // SAFETY: self.handle and interface_guid are valid; rt_ptr freed by WlanMem.
+                let rt_rc = unsafe {
                     (fns.query_interface)(
                         self.handle,
                         &iface.interface_guid,
-                        WLAN_INTF_OPCODE_CURRENT_CONNECTION,
+                        WLAN_INTF_OPCODE_REALTIME_CONNECTION_QUALITY,
                         std::ptr::null_mut(),
-                        &mut conn_sz,
-                        &mut conn_ptr,
+                        &mut rt_sz,
+                        &mut rt_ptr,
                         std::ptr::null_mut(),
                     )
                 };
-                if rc != 0 || conn_ptr.is_null() {
-                    continue;
+                if rt_rc == 0 && !rt_ptr.is_null() {
+                    let _rt_guard = WlanMem { free: fns.free_memory, ptr: rt_ptr };
+                    // SAFETY: rt_ptr points to rt_sz bytes allocated by WlanQueryInterface.
+                    let bytes = unsafe { std::slice::from_raw_parts(rt_ptr.cast::<u8>(), rt_sz as usize) };
+                    if let Some((rssi, q, tx, rx)) = parse_realtime_connection_quality(bytes) {
+                        rt_rssi = rssi;
+                        quality = Some(q);
+                        tx_rate = tx;
+                        rx_rate = rx;
+                    }
                 }
-                let _conn_guard = WlanMem { free: fns.free_memory, ptr: conn_ptr };
-                if (conn_sz as usize) < std::mem::size_of::<WlanConnectionAttributes>() {
-                    continue;
-                }
-                // SAFETY: conn_ptr holds at least size_of::<WlanConnectionAttributes>() bytes.
-                let conn = unsafe { std::ptr::read_unaligned(conn_ptr.cast::<WlanConnectionAttributes>()) };
 
+                // 2) Fall back to `wlan_intf_opcode_current_connection` on older
+                //    Windows versions where realtime quality is unsupported. If
+                //    Location consent denies this call, do not abort: direct RSSI
+                //    below still works without Location permission.
+                if quality.is_none() && tx_rate == 0 && rx_rate == 0 {
+                    let mut conn_sz = 0u32;
+                    let mut conn_ptr: *mut c_void = std::ptr::null_mut();
+                    // SAFETY: self.handle and interface_guid are valid; conn_ptr freed by WlanMem.
+                    let rc = unsafe {
+                        (fns.query_interface)(
+                            self.handle,
+                            &iface.interface_guid,
+                            WLAN_INTF_OPCODE_CURRENT_CONNECTION,
+                            std::ptr::null_mut(),
+                            &mut conn_sz,
+                            &mut conn_ptr,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if rc == 0 && !conn_ptr.is_null() {
+                        let _conn_guard = WlanMem { free: fns.free_memory, ptr: conn_ptr };
+                        if (conn_sz as usize) >= std::mem::size_of::<WlanConnectionAttributes>() {
+                            // SAFETY: conn_ptr holds at least size_of::<WlanConnectionAttributes>() bytes.
+                            let conn = unsafe { std::ptr::read_unaligned(conn_ptr.cast::<WlanConnectionAttributes>()) };
+                            state = conn.is_state;
+                            if state != WLAN_INTERFACE_STATE_CONNECTED {
+                                continue;
+                            }
+                            quality = Some(conn.association.wlan_signal_quality);
+                            tx_rate = conn.association.tx_rate;
+                            rx_rate = conn.association.rx_rate;
+                        }
+                    }
+                }
+
+                // 3) Query direct RSSI independently of current-connection consent.
                 let mut rssi_opcode = None;
                 let mut rssi_sz = 0u32;
                 let mut rssi_ptr: *mut c_void = std::ptr::null_mut();
@@ -874,9 +959,7 @@ mod imp {
                     }
                 }
 
-                if let Some(sample) =
-                    resolve_wifi_sample(conn.is_state, rssi_opcode, conn.association.wlan_signal_quality, conn.association.tx_rate, conn.association.rx_rate)
-                {
+                if let Some(sample) = resolve_wifi_sample(state, rssi_opcode.or(rt_rssi), quality, tx_rate, rx_rate) {
                     return Some(sample);
                 }
             }
@@ -1159,6 +1242,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<Dot11Ssid>(), 36);
         assert_eq!(std::mem::size_of::<WlanAssociationAttributes>(), 68);
         assert_eq!(std::mem::size_of::<WlanConnectionAttributes>(), 604);
+        assert_eq!(std::mem::size_of::<WlanRealtimeConnectionQualityHeader>(), 24);
         assert_eq!(std::mem::size_of::<BatteryQueryInformation>(), 12);
         assert_eq!(std::mem::size_of::<BatteryInformation>(), 36);
         assert_eq!(std::mem::size_of::<BatteryWaitStatus>(), 20);
@@ -1230,15 +1314,33 @@ mod tests {
         assert_eq!(wlan_rate_mbps(u32::MAX, 0), None);
 
         // Disconnected interface emits nothing
-        assert_eq!(resolve_wifi_sample(4, Some(-55), 90, 866_700, 866_700), None);
+        assert_eq!(resolve_wifi_sample(4, Some(-55), Some(90), 866_700, 866_700), None);
         // Connected prefers direct RSSI opcode over signal quality
         assert_eq!(
-            resolve_wifi_sample(WLAN_INTERFACE_STATE_CONNECTED, Some(-54), 80, 1_201_000, 866_700),
+            resolve_wifi_sample(WLAN_INTERFACE_STATE_CONNECTED, Some(-54), Some(80), 1_201_000, 866_700),
             Some(WifiSample { rssi_dbm: Some(-54), rate_mbps: Some(1201.0) })
         );
         // Falls back to signal quality when RSSI opcode unavailable or invalid
-        assert_eq!(resolve_wifi_sample(WLAN_INTERFACE_STATE_CONNECTED, None, 80, 866_700, 0), Some(WifiSample { rssi_dbm: Some(-60), rate_mbps: Some(866.7) }));
-        assert_eq!(resolve_wifi_sample(WLAN_INTERFACE_STATE_CONNECTED, Some(0), 100, 0, 0), Some(WifiSample { rssi_dbm: Some(-50), rate_mbps: None }));
+        assert_eq!(
+            resolve_wifi_sample(WLAN_INTERFACE_STATE_CONNECTED, None, Some(80), 866_700, 0),
+            Some(WifiSample { rssi_dbm: Some(-60), rate_mbps: Some(866.7) })
+        );
+        assert_eq!(resolve_wifi_sample(WLAN_INTERFACE_STATE_CONNECTED, Some(0), Some(100), 0, 0), Some(WifiSample { rssi_dbm: Some(-50), rate_mbps: None }));
+        // Direct RSSI still emits when current-connection query is denied (Location off)
+        assert_eq!(resolve_wifi_sample(WLAN_INTERFACE_STATE_CONNECTED, Some(-62), None, 0, 0), Some(WifiSample { rssi_dbm: Some(-62), rate_mbps: None }));
+
+        // Realtime connection quality (location-independent Windows 11 24H2+ path)
+        assert_eq!(parse_realtime_connection_quality(&[0u8; 23]), None);
+        let mut rt = [0u8; 40];
+        rt[4..8].copy_from_slice(&84u32.to_le_bytes()); // ulLinkQuality
+        rt[8..12].copy_from_slice(&866_700u32.to_le_bytes()); // ulRxRate
+        rt[12..16].copy_from_slice(&1_201_000u32.to_le_bytes()); // ulTxRate
+        rt[20..24].copy_from_slice(&1u32.to_le_bytes()); // ulNumLinks
+        rt[36..40].copy_from_slice(&(-57i32).to_le_bytes()); // linksInfo[0].lRssi
+        assert_eq!(parse_realtime_connection_quality(&rt), Some((Some(-57), 84, 1_201_000, 866_700)));
+        // Header-only (ulNumLinks == 0) still yields quality and rates
+        rt[20..24].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(parse_realtime_connection_quality(&rt[..24]), Some((None, 84, 1_201_000, 866_700)));
     }
 
     #[test]
