@@ -3,12 +3,103 @@
 //! every OS's collector shares.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+#[inline]
+pub fn parse_u64_bytes(s: &[u8]) -> Option<u64> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut v = 0u64;
+    for &b in s {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    Some(v)
+}
+
+#[inline]
+pub fn parse_u64_trimmed(mut s: &[u8]) -> Option<u64> {
+    while let Some(&b) = s.first() {
+        if b == b' ' || b == b'\n' || b == b'\t' || b == b'\r' {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = s.last() {
+        if b == b' ' || b == b'\n' || b == b'\t' || b == b'\r' {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    parse_u64_bytes(s)
+}
+
+#[inline]
+pub fn parse_i64_bytes(mut s: &[u8]) -> Option<i64> {
+    while let Some(&b) = s.first() {
+        if b == b' ' || b == b'\n' || b == b'\t' || b == b'\r' {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = s.last() {
+        if b == b' ' || b == b'\n' || b == b'\t' || b == b'\r' {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    let (neg, digits) = match s.first() {
+        Some(b'-') => (true, &s[1..]),
+        _ => (false, s),
+    };
+    let u = parse_u64_bytes(digits)?;
+    if neg {
+        if u > (i64::MAX as u64) + 1 {
+            return None;
+        }
+        Some(u.wrapping_neg() as i64)
+    } else {
+        i64::try_from(u).ok()
+    }
+}
+
 pub fn parse_u64(s: &str) -> Option<u64> {
-    s.parse().ok()
+    parse_u64_bytes(s.as_bytes())
 }
 
 pub fn parse_i64(s: &str) -> Option<i64> {
-    s.trim_matches(|c| c == ' ' || c == '\n' || c == '\t').parse().ok()
+    parse_i64_bytes(s.as_bytes())
+}
+
+#[inline]
+fn skip_ws(b: &mut &[u8]) {
+    while let Some(&c) = b.first() {
+        if c == b' ' || c == b'\t' {
+            *b = &b[1..];
+        } else {
+            break;
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn next_field<'a>(b: &mut &'a [u8]) -> Option<&'a [u8]> {
+    skip_ws(b);
+    if b.is_empty() {
+        return None;
+    }
+    let mut i = 0;
+    while i < b.len() && b[i] != b' ' && b[i] != b'\t' {
+        i += 1;
+    }
+    let tok = &b[..i];
+    *b = &b[i..];
+    Some(tok)
 }
 
 /// Round to `digits` significant figures (rates rarely need more; it compresses).
@@ -45,26 +136,32 @@ pub struct Stat {
 /// Parse /proc/stat; per-core ticks go into `cores` (up to its length).
 pub fn parse_stat(text: &str, cores: &mut [CpuTicks]) -> Stat {
     let mut st = Stat::default();
-    for line in text.split('\n') {
-        if line.starts_with("cpu") {
-            let mut f = fields(line);
-            let Some(name) = f.next() else { continue };
-            let mut ticks = [0u64; 8];
-            for t in ticks.iter_mut() {
-                *t = parse_u64(f.next().unwrap_or("0")).unwrap_or(0);
+    for line in text.as_bytes().split(|&b| b == b'\n') {
+        match line.first() {
+            Some(b'c') if line.starts_with(b"cpu") => {
+                let mut rest = line;
+                let Some(name) = next_field(&mut rest) else { continue };
+                let mut ticks = [0u64; 8];
+                for t in ticks.iter_mut() {
+                    *t = next_field(&mut rest).and_then(parse_u64_bytes).unwrap_or(0);
+                }
+                if name.len() == 3 {
+                    st.total = ticks;
+                } else if st.ncores < cores.len() {
+                    cores[st.ncores] = ticks;
+                    st.ncores += 1;
+                }
             }
-            if name.len() == 3 {
-                st.total = ticks;
-            } else if st.ncores < cores.len() {
-                cores[st.ncores] = ticks;
-                st.ncores += 1;
+            Some(b'p') => {
+                if let Some(v) = line.strip_prefix(b"procs_running ") {
+                    st.procs_running = parse_u64_bytes(v).unwrap_or(0);
+                } else if let Some(v) = line.strip_prefix(b"procs_blocked ") {
+                    st.procs_blocked = parse_u64_bytes(v).unwrap_or(0);
+                } else if let Some(v) = line.strip_prefix(b"processes ") {
+                    st.forks = parse_u64_bytes(v).unwrap_or(0);
+                }
             }
-        } else if let Some(v) = line.strip_prefix("procs_running ") {
-            st.procs_running = parse_u64(v).unwrap_or(0);
-        } else if let Some(v) = line.strip_prefix("procs_blocked ") {
-            st.procs_blocked = parse_u64(v).unwrap_or(0);
-        } else if let Some(v) = line.strip_prefix("processes ") {
-            st.forks = parse_u64(v).unwrap_or(0);
+            _ => {}
         }
     }
     st
@@ -77,6 +174,24 @@ pub struct CpuSplit {
     pub sys: f64,
     pub iow: f64,
     pub nice: f64,
+}
+
+/// Per-core busy percentage only (avoids computing unused usr/sys/iow/nice splits
+/// for every logical CPU on each 1 Hz tick).
+pub fn cpu_busy(prev: &CpuTicks, cur: &CpuTicks) -> Option<f64> {
+    let mut total = 0u128;
+    let mut busy = 0u128;
+    for i in 0..8 {
+        let d = u128::from(cur[i].saturating_sub(prev[i]));
+        total += d;
+        if i != 3 && i != 4 {
+            busy += d;
+        }
+    }
+    if total == 0 {
+        return None;
+    }
+    Some(busy as f64 * (100.0 / total as f64))
 }
 
 pub fn cpu_split(prev: &CpuTicks, cur: &CpuTicks) -> Option<CpuSplit> {
@@ -121,23 +236,26 @@ impl MemInfo {
 
 pub fn parse_meminfo(text: &str) -> MemInfo {
     let mut m = MemInfo::default();
-    for line in text.split('\n') {
-        let Some(colon) = line.find(':') else { continue };
-        let Some(v) = fields(&line[colon + 1..]).next().and_then(parse_u64) else { continue };
-        match &line[..colon] {
-            "MemTotal" => m.total = v,
-            "MemFree" => m.free = v,
-            "MemAvailable" => m.available = v,
-            "Buffers" => m.buffers = v,
-            "Cached" => m.cached = v,
-            "SReclaimable" => m.sreclaimable = v,
-            "SwapTotal" => m.swap_total = v,
-            "SwapFree" => m.swap_free = v,
-            "SUnreclaim" => m.sunreclaim = v,
-            "KernelStack" => m.kernel_stack = v,
-            "PageTables" => m.page_tables = v,
-            "Percpu" => m.percpu = v,
-            _ => {}
+    for line in text.as_bytes().split(|&b| b == b'\n') {
+        let Some(colon) = line.iter().position(|&b| b == b':') else { continue };
+        let slot = match &line[..colon] {
+            b"MemTotal" => &mut m.total,
+            b"MemFree" => &mut m.free,
+            b"MemAvailable" => &mut m.available,
+            b"Buffers" => &mut m.buffers,
+            b"Cached" => &mut m.cached,
+            b"SReclaimable" => &mut m.sreclaimable,
+            b"SwapTotal" => &mut m.swap_total,
+            b"SwapFree" => &mut m.swap_free,
+            b"SUnreclaim" => &mut m.sunreclaim,
+            b"KernelStack" => &mut m.kernel_stack,
+            b"PageTables" => &mut m.page_tables,
+            b"Percpu" => &mut m.percpu,
+            _ => continue,
+        };
+        let mut rest = &line[colon + 1..];
+        if let Some(v) = next_field(&mut rest).and_then(parse_u64_bytes) {
+            *slot = v;
         }
     }
     m
@@ -154,14 +272,20 @@ pub struct VmStat {
 
 pub fn parse_vmstat(text: &str) -> VmStat {
     let mut v = VmStat::default();
-    for line in text.split('\n') {
-        let mut f = fields(line);
-        let (Some(k), Some(n)) = (f.next(), f.next().and_then(parse_u64)) else { continue };
-        match k {
-            "pswpin" => v.pswpin = n,
-            "pswpout" => v.pswpout = n,
-            "pgmajfault" => v.pgmajfault = n,
-            _ => {}
+    for mut line in text.as_bytes().split(|&b| b == b'\n') {
+        skip_ws(&mut line);
+        if line.first() != Some(&b'p') {
+            continue;
+        }
+        let Some(k) = next_field(&mut line) else { continue };
+        let slot = match k {
+            b"pswpin" => &mut v.pswpin,
+            b"pswpout" => &mut v.pswpout,
+            b"pgmajfault" => &mut v.pgmajfault,
+            _ => continue,
+        };
+        if let Some(n) = next_field(&mut line).and_then(parse_u64_bytes) {
+            *slot = n;
         }
     }
     v
@@ -176,6 +300,28 @@ pub struct Pressure {
     pub some_avg10: Option<f64>,
 }
 
+/// Extract `(some_us, full_us)` `total=` counters from /proc/pressure/* without
+/// paying `f64::from_str` for unused `avg10=` fields on the 1 Hz hot path.
+pub fn parse_pressure_totals(text: &str) -> (Option<u64>, Option<u64>) {
+    let (mut some_us, mut full_us) = (None, None);
+    for mut line in text.as_bytes().split(|&b| b == b'\n') {
+        let Some(kind) = next_field(&mut line) else { continue };
+        let target = match kind {
+            b"some" => &mut some_us,
+            b"full" => &mut full_us,
+            _ => continue,
+        };
+        let mut total = None;
+        while let Some(kv) = next_field(&mut line) {
+            if let Some(v) = kv.strip_prefix(b"total=") {
+                total = parse_u64_bytes(v);
+            }
+        }
+        *target = total;
+    }
+    (some_us, full_us)
+}
+
 /// /proc/pressure/* or a cgroup's *.pressure.
 pub fn parse_pressure(text: &str) -> Pressure {
     let mut p = Pressure::default();
@@ -187,8 +333,9 @@ pub fn parse_pressure(text: &str) -> Pressure {
         for kv in f {
             if let Some(v) = kv.strip_prefix("total=") {
                 total = parse_u64(v);
-            }
-            if let Some(v) = kv.strip_prefix("avg10=") {
+            } else if kind == "some"
+                && let Some(v) = kv.strip_prefix("avg10=")
+            {
                 avg10 = v.parse().ok();
             }
         }
@@ -219,6 +366,7 @@ pub const BUSY_CORE_PCT: f64 = 80.0;
 
 /// Busiest core % and the number of cores at or above BUSY_CORE_PCT, from
 /// per-core busy percentages; None without any core.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub fn core_summary(busy: impl IntoIterator<Item = f64>) -> Option<(f64, i64)> {
     let mut out: Option<(f64, i64)> = None;
     for b in busy {
@@ -233,6 +381,7 @@ pub fn core_summary(busy: impl IntoIterator<Item = f64>) -> Option<(f64, i64)> {
 
 // ---------------------------------------------------------------- diskstats / net
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub struct Disk<'a> {
     pub name: &'a str,
@@ -241,22 +390,43 @@ pub struct Disk<'a> {
     pub io_ms: u64,
 }
 
+/// Extract the device name (column 2) and remaining bytes of a `/proc/diskstats` line.
+pub fn diskstat_name(line: &str) -> Option<(&str, &[u8])> {
+    let mut b = line.as_bytes();
+    let _ = next_field(&mut b)?; // major
+    let _ = next_field(&mut b)?; // minor
+    let name = next_field(&mut b)?;
+    let name_str = std::str::from_utf8(name).ok()?;
+    Some((name_str, b))
+}
+
+/// Parse `(rd_sectors, wr_sectors, io_ms)` from the bytes after column 2 of a
+/// `/proc/diskstats` line, requiring all 14 standard columns to be present.
+pub fn parse_diskstat_rest(mut rest: &[u8]) -> Option<[u64; 3]> {
+    let _ = next_field(&mut rest)?; // 3
+    let _ = next_field(&mut rest)?; // 4
+    let rd = parse_u64_bytes(next_field(&mut rest)?).unwrap_or(0); // 5
+    let _ = next_field(&mut rest)?; // 6
+    let _ = next_field(&mut rest)?; // 7
+    let _ = next_field(&mut rest)?; // 8
+    let wr = parse_u64_bytes(next_field(&mut rest)?).unwrap_or(0); // 9
+    let _ = next_field(&mut rest)?; // 10
+    let _ = next_field(&mut rest)?; // 11
+    let io = parse_u64_bytes(next_field(&mut rest)?).unwrap_or(0); // 12
+    let _ = next_field(&mut rest)?; // 13
+    Some([rd, wr, io])
+}
+
+#[cfg(test)]
 pub fn diskstats(text: &str) -> impl Iterator<Item = Disk<'_>> {
     text.split('\n').filter_map(|line| {
-        let mut cols = [""; 14];
-        let mut f = fields(line);
-        for c in cols.iter_mut() {
-            *c = f.next()?;
-        }
-        Some(Disk {
-            name: cols[2],
-            rd_sectors: parse_u64(cols[5]).unwrap_or(0),
-            wr_sectors: parse_u64(cols[9]).unwrap_or(0),
-            io_ms: parse_u64(cols[12]).unwrap_or(0),
-        })
+        let (name, rest) = diskstat_name(line)?;
+        let [rd_sectors, wr_sectors, io_ms] = parse_diskstat_rest(rest)?;
+        Some(Disk { name, rd_sectors, wr_sectors, io_ms })
     })
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub struct Net<'a> {
     pub name: &'a str,
@@ -264,16 +434,29 @@ pub struct Net<'a> {
     pub tx: u64,
 }
 
+/// Extract the interface name and bytes after `:` of a `/proc/net/dev` line.
+pub fn netdev_name(line: &str) -> Option<(&str, &[u8])> {
+    let colon = line.find(':')?;
+    Some((line[..colon].trim_matches(' '), &line.as_bytes()[colon + 1..]))
+}
+
+/// Parse `(rx_bytes, tx_bytes)` from the bytes after `:` of a `/proc/net/dev` line,
+/// requiring at least 9 columns (skipping parsing of columns 1..8).
+pub fn parse_netdev_rest(mut rest: &[u8]) -> Option<(u64, u64)> {
+    let rx = parse_u64_bytes(next_field(&mut rest)?).unwrap_or(0); // 0
+    for _ in 1..8 {
+        let _ = next_field(&mut rest)?;
+    }
+    let tx = parse_u64_bytes(next_field(&mut rest)?).unwrap_or(0); // 8
+    Some((rx, tx))
+}
+
+#[cfg(test)]
 pub fn netdev(text: &str) -> impl Iterator<Item = Net<'_>> {
     text.split('\n').filter_map(|line| {
-        let colon = line.find(':')?;
-        let name = line[..colon].trim_matches(' ');
-        let mut cols = [0u64; 9];
-        let mut f = fields(&line[colon + 1..]);
-        for c in cols.iter_mut() {
-            *c = parse_u64(f.next()?).unwrap_or(0);
-        }
-        Some(Net { name, rx: cols[0], tx: cols[8] })
+        let (name, rest) = netdev_name(line)?;
+        let (rx, tx) = parse_netdev_rest(rest)?;
+        Some(Net { name, rx, tx })
     })
 }
 
@@ -288,15 +471,17 @@ pub struct Arc {
 
 pub fn parse_arcstats(text: &str) -> Arc {
     let mut a = Arc::default();
-    for line in text.split('\n') {
-        let mut f = fields(line);
-        let (Some(k), Some(_), Some(v)) = (f.next(), f.next(), f.next()) else { continue };
-        let Some(v) = parse_u64(v) else { continue };
-        match k {
-            "size" => a.size = v,
-            "hits" => a.hits = v,
-            "misses" => a.misses = v,
-            _ => {}
+    for mut line in text.as_bytes().split(|&b| b == b'\n') {
+        let Some(k) = next_field(&mut line) else { continue };
+        let slot = match k {
+            b"size" => &mut a.size,
+            b"hits" => &mut a.hits,
+            b"misses" => &mut a.misses,
+            _ => continue,
+        };
+        let _ = next_field(&mut line); // type column
+        if let Some(v) = next_field(&mut line).and_then(parse_u64_bytes) {
+            *slot = v;
         }
     }
     a
@@ -401,14 +586,16 @@ pub struct CpuStat {
 
 pub fn parse_cpu_stat(text: &str) -> CpuStat {
     let mut c = CpuStat::default();
-    for line in text.split('\n') {
-        let mut f = fields(line);
-        let (Some(k), Some(v)) = (f.next(), f.next().and_then(parse_u64)) else { continue };
-        match k {
-            "usage_usec" => c.usage_us = v,
-            "user_usec" => c.user_us = v,
-            "system_usec" => c.system_us = v,
-            _ => {}
+    for mut line in text.as_bytes().split(|&b| b == b'\n') {
+        let Some(k) = next_field(&mut line) else { continue };
+        let slot = match k {
+            b"usage_usec" => &mut c.usage_us,
+            b"user_usec" => &mut c.user_us,
+            b"system_usec" => &mut c.system_us,
+            _ => continue,
+        };
+        if let Some(v) = next_field(&mut line).and_then(parse_u64_bytes) {
+            *slot = v;
         }
     }
     c
@@ -567,26 +754,42 @@ pub fn dt_model(raw: &[u8]) -> Option<String> {
     (!s.is_empty() && s.len() <= 80).then_some(s)
 }
 
-/// Broadcom V3D `gpu_stats` (Raspberry Pi 4/5): "queue timestamp jobs
-/// runtime" rows, nanoseconds. Returns (timestamp, runtime per queue).
-pub fn parse_v3d_stats(text: &str) -> Option<(u64, Vec<u64>)> {
+/// Broadcom V3D `gpu_stats` (Raspberry Pi 4/5): parse per-queue runtimes into
+/// a reusable `run` buffer and return the timestamp (nanoseconds).
+pub fn parse_v3d_stats_into(text: &str, run: &mut Vec<u64>) -> Option<u64> {
+    run.clear();
     let mut ts = None;
-    let mut run = Vec::new();
     for l in text.lines().skip(1) {
         let mut f = l.split_whitespace();
         let (_q, t, _jobs, r) = (f.next()?, f.next()?, f.next()?, f.next()?);
         ts = Some(parse_u64(t)?);
         run.push(parse_u64(r)?);
     }
-    Some((ts?, run))
+    ts
+}
+
+/// Broadcom V3D `gpu_stats` (Raspberry Pi 4/5): "queue timestamp jobs
+/// runtime" rows, nanoseconds. Returns (timestamp, runtime per queue).
+#[cfg(test)]
+pub fn parse_v3d_stats(text: &str) -> Option<(u64, Vec<u64>)> {
+    let mut run = Vec::new();
+    let ts = parse_v3d_stats_into(text, &mut run)?;
+    Some((ts, run))
 }
 
 /// GPU busy % between two `gpu_stats` readings: the busiest queue's share
 /// of the elapsed time (queues run concurrently, so they are not summed).
-pub fn v3d_busy(prev: &(u64, Vec<u64>), cur: &(u64, Vec<u64>)) -> Option<f64> {
-    let dt = cur.0.checked_sub(prev.0).filter(|&d| d > 0)? as f64;
-    let max = cur.1.iter().zip(&prev.1).map(|(c, p)| c.saturating_sub(*p)).max()? as f64;
+pub fn v3d_busy_slices(prev_ts: u64, prev_run: &[u64], cur_ts: u64, cur_run: &[u64]) -> Option<f64> {
+    let dt = cur_ts.checked_sub(prev_ts).filter(|&d| d > 0)? as f64;
+    let max = cur_run.iter().zip(prev_run).map(|(c, p)| c.saturating_sub(*p)).max()? as f64;
     Some((max / dt * 100.0).clamp(0.0, 100.0))
+}
+
+/// GPU busy % between two `gpu_stats` readings: the busiest queue's share
+/// of the elapsed time (queues run concurrently, so they are not summed).
+#[cfg(test)]
+pub fn v3d_busy(prev: &(u64, Vec<u64>), cur: &(u64, Vec<u64>)) -> Option<f64> {
+    v3d_busy_slices(prev.0, &prev.1, cur.0, &cur.1)
 }
 
 // ---------------------------------------------------------------- Linux RAPL / amd_energy
@@ -775,29 +978,46 @@ pub fn discover_amd_energy_zones(hwmon_root: &std::path::Path) -> Vec<RaplZonePa
     out
 }
 
-/// Parse a `bedside-rapl` v2 response line: `v2 pkg:123:456 dram:78:90 ...`.
-pub fn parse_rapl_helper_v2(line: &str) -> Option<Vec<(RaplDomain, Option<u64>, u64)>> {
-    let rest = line.trim().strip_prefix("v2")?;
+/// Parse a `bedside-rapl` v2 response line (`v2 pkg:123:456 dram:78:90 ...`)
+/// into a reusable `out` buffer. Returns false if the line is not a valid v2 response.
+pub fn parse_rapl_helper_v2_into(line: &str, out: &mut Vec<(RaplDomain, Option<u64>, u64)>) -> bool {
+    out.clear();
+    let Some(rest) = line.trim().strip_prefix("v2") else { return false };
     if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
-        return None;
+        return false;
     }
-    let mut out = Vec::new();
     for tok in fields(rest) {
         if tok == "-" {
             continue;
         }
         let mut parts = tok.split(':');
-        let domain = RaplDomain::from_tag(parts.next()?)?;
-        let val_s = parts.next()?;
-        let max_s = parts.next()?;
+        let Some(domain) = parts.next().and_then(RaplDomain::from_tag) else { return false };
+        let (Some(val_s), Some(max_s)) = (parts.next(), parts.next()) else { return false };
         if parts.next().is_some() {
-            return None;
+            return false;
         }
-        let val = if val_s == "-" { None } else { Some(parse_u64(val_s)?) };
-        let max = if max_s == "-" { 0 } else { parse_u64(max_s)? };
+        let val = if val_s == "-" {
+            None
+        } else {
+            let Some(v) = parse_u64(val_s) else { return false };
+            Some(v)
+        };
+        let max = if max_s == "-" {
+            0
+        } else {
+            let Some(m) = parse_u64(max_s) else { return false };
+            m
+        };
         out.push((domain, val, max));
     }
-    Some(out)
+    true
+}
+
+/// Parse a `bedside-rapl` v2 response line: `v2 pkg:123:456 dram:78:90 ...`.
+#[cfg(test)]
+pub fn parse_rapl_helper_v2(line: &str) -> Option<Vec<(RaplDomain, Option<u64>, u64)>> {
+    let mut out = Vec::new();
+    parse_rapl_helper_v2_into(line, &mut out).then_some(out)
 }
 
 /// Compute per-domain watts from per-counter energy readings (microjoules),
@@ -807,21 +1027,25 @@ pub fn rapl_watts_from_deltas(domains: &[RaplDomain], prev: &[Option<u64>], cur:
     if dt <= 0.05 {
         return RaplWatts::default();
     }
-    let domain_w = |target: RaplDomain| -> Option<f64> {
-        let mut count = 0usize;
-        let mut sum_uj = 0.0f64;
-        for (i, &dom) in domains.iter().enumerate() {
-            if dom != target {
-                continue;
-            }
-            count += 1;
-            let (p, c) = (prev.get(i).copied().flatten()?, cur.get(i).copied().flatten()?);
-            let m = max.get(i).copied().unwrap_or(0);
-            sum_uj += wrap_delta(c, p, m) as f64;
+    let mut count = [0usize; 4];
+    let mut failed = [false; 4];
+    let mut sum_uj = [0.0f64; 4];
+    for (i, &dom) in domains.iter().enumerate() {
+        let slot = dom as usize;
+        count[slot] += 1;
+        if failed[slot] {
+            continue;
         }
-        (count > 0).then(|| sum_uj / 1e6 / dt)
-    };
-    RaplWatts { pkg: domain_w(RaplDomain::Pkg), core: domain_w(RaplDomain::Core), dram: domain_w(RaplDomain::Dram), psys: domain_w(RaplDomain::Psys) }
+        match (prev.get(i).copied().flatten(), cur.get(i).copied().flatten()) {
+            (Some(p), Some(c)) => {
+                let m = max.get(i).copied().unwrap_or(0);
+                sum_uj[slot] += wrap_delta(c, p, m) as f64;
+            }
+            _ => failed[slot] = true,
+        }
+    }
+    let fin = |slot: usize| (count[slot] > 0 && !failed[slot]).then(|| sum_uj[slot] / 1e6 / dt);
+    RaplWatts { pkg: fin(0), core: fin(1), dram: fin(2), psys: fin(3) }
 }
 
 // ---------------------------------------------------------------- Intel GPU (i915 / xe)
@@ -925,15 +1149,14 @@ pub fn discover_intel_gpu_at(card_dir: &std::path::Path, card: &str, driver: Int
 }
 
 /// Enumerate Intel GPUs (`0x8086`, driver `i915` or `xe`) under `drm_root`
-/// (typically `/sys/class/drm`), sorted numerically by card index.
-pub fn discover_intel_gpus(drm_root: &std::path::Path) -> Vec<IntelGpuPaths> {
-    let Ok(rd) = std::fs::read_dir(drm_root) else { return Vec::new() };
-    let mut cards: Vec<(u32, String)> = rd
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().into_string().ok()?;
+/// (typically `/sys/class/drm`) from a pre-listed set of DRM entry names,
+/// sorted numerically by card index.
+pub fn discover_intel_gpus_in(drm_root: &std::path::Path, card_names: &[String]) -> Vec<IntelGpuPaths> {
+    let mut cards: Vec<(u32, &str)> = card_names
+        .iter()
+        .filter_map(|name| {
             let idx = name.strip_prefix("card")?.parse::<u32>().ok()?;
-            Some((idx, name))
+            Some((idx, name.as_str()))
         })
         .collect();
     cards.sort_by_key(|(idx, _)| *idx);
@@ -942,18 +1165,27 @@ pub fn discover_intel_gpus(drm_root: &std::path::Path) -> Vec<IntelGpuPaths> {
         if out.len() >= 4 {
             break;
         }
-        let card_dir = drm_root.join(&card);
+        let card_dir = drm_root.join(card);
         let drv = std::fs::read_link(card_dir.join("device/driver")).ok();
         let driver = match drv.as_ref().and_then(|p| p.file_name()).and_then(|s| s.to_str()) {
             Some("i915") => IntelDriver::I915,
             Some("xe") => IntelDriver::Xe,
             _ => continue,
         };
-        if let Some(gpu) = discover_intel_gpu_at(&card_dir, &card, driver) {
+        if let Some(gpu) = discover_intel_gpu_at(&card_dir, card, driver) {
             out.push(gpu);
         }
     }
     out
+}
+
+/// Enumerate Intel GPUs (`0x8086`, driver `i915` or `xe`) under `drm_root`
+/// (typically `/sys/class/drm`), sorted numerically by card index.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn discover_intel_gpus(drm_root: &std::path::Path) -> Vec<IntelGpuPaths> {
+    let Ok(rd) = std::fs::read_dir(drm_root) else { return Vec::new() };
+    let names: Vec<String> = rd.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
+    discover_intel_gpus_in(drm_root, &names)
 }
 
 /// Active % from two cumulative GT idle residency readings (`rc6_residency_ms`
@@ -1143,6 +1375,7 @@ size                            4    2147483648
         assert_eq!(n.next().unwrap().name, "lo");
         let e = n.next().unwrap();
         assert_eq!(e.name, "eth0");
+        assert_eq!(e.rx, 5000);
         assert_eq!(e.tx, 7000);
     }
 
@@ -1452,5 +1685,85 @@ size                            4    2147483648
         assert_eq!(gpus.len(), 2);
         assert_eq!((gpus[0].card.as_str(), gpus[0].driver), ("card0", IntelDriver::I915));
         assert_eq!((gpus[1].card.as_str(), gpus[1].driver), ("card2", IntelDriver::Xe));
+    }
+
+    #[test]
+    fn byte_integer_parsers_handle_boundaries_whitespace_and_overflow() {
+        assert_eq!(parse_u64_bytes(b"0"), Some(0));
+        assert_eq!(parse_u64_bytes(b"18446744073709551615"), Some(u64::MAX));
+        assert_eq!(parse_u64_bytes(b"18446744073709551616"), None);
+        assert_eq!(parse_u64_bytes(b""), None);
+        assert_eq!(parse_u64_bytes(b"-1"), None);
+        assert_eq!(parse_u64_bytes(b"12a"), None);
+
+        assert_eq!(parse_u64_trimmed(b"  42\r\n"), Some(42));
+        assert_eq!(parse_u64_trimmed(b"\t0\n"), Some(0));
+        assert_eq!(parse_u64_trimmed(b"   \n"), None);
+
+        assert_eq!(parse_i64_bytes(b" 0\n"), Some(0));
+        assert_eq!(parse_i64_bytes(b"-0"), Some(0));
+        assert_eq!(parse_i64_bytes(b"9223372036854775807\n"), Some(i64::MAX));
+        assert_eq!(parse_i64_bytes(b"9223372036854775808"), None);
+        assert_eq!(parse_i64_bytes(b"-9223372036854775808\r\n"), Some(i64::MIN));
+        assert_eq!(parse_i64_bytes(b"-9223372036854775809"), None);
+        assert_eq!(parse_i64_bytes(b"-"), None);
+        assert_eq!(parse_i64_bytes(b""), None);
+    }
+
+    #[test]
+    fn cpu_busy_matches_cpu_split_and_handles_u64_max() {
+        let cases = [
+            ([100, 10, 50, 800, 40, 5, 5, 0], [160, 15, 70, 900, 60, 10, 10, 5]),
+            ([100, 0, 0, 900, 0, 0, 0, 0], [100, 0, 0, 900, 0, 0, 0, 0]),
+            ([0, 0, 0, 100, 0, 0, 0, 0], [0, 0, 0, 200, 0, 0, 0, 0]),
+            ([0, 0, 0, 0, 0, 0, 0, 0], [u64::MAX, 0, 0, u64::MAX, 0, 0, 0, 0]),
+        ];
+        for (prev, cur) in cases {
+            let b = cpu_busy(&prev, &cur);
+            let s = cpu_split(&prev, &cur).map(|x| x.busy);
+            match (b, s) {
+                (None, None) => {}
+                (Some(x), Some(y)) => assert!((x - y).abs() < 1e-9, "{x} != {y}"),
+                other => panic!("mismatch: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn pressure_totals_diskstat_and_netdev_fast_paths_match_full_parsers() {
+        for text in [PSI_CPU_T0, PSI_IO_T1, "some avg10=0.00 avg60=0.00 avg300=0.00 total=5\n", "some avg10=bad total=99\nfull total=12\n", "garbage\n", ""] {
+            let full = parse_pressure(text);
+            assert_eq!(parse_pressure_totals(text), (full.some_us, full.full_us), "{text:?}");
+        }
+
+        // Large /proc/stat with a multi-kilobyte intr line skipped cleanly
+        let big_intr = format!("intr {}\n", "0 ".repeat(2000));
+        let stat_txt = format!("cpu  10 20 30 40 50 60 70 80\ncpu0 1 2 3 4 5 6 7 8\n{big_intr}processes 777\nprocs_running 4\nprocs_blocked 2\n");
+        let mut cores = [[0u64; 8]; 4];
+        let st = parse_stat(&stat_txt, &mut cores);
+        assert_eq!(st.ncores, 1);
+        assert_eq!(st.total, [10, 20, 30, 40, 50, 60, 70, 80]);
+        assert_eq!(cores[0], [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!((st.forks, st.procs_running, st.procs_blocked), (777, 4, 2));
+
+        // Leading whitespace / tabs in vmstat and arcstats
+        let vm = parse_vmstat("  nr_free_pages 123\n\tpswpin\t11\npswpout  22\npgmajfault 33\np_other 99\n");
+        assert_eq!((vm.pswpin, vm.pswpout, vm.pgmajfault), (11, 22, 33));
+        let arc = parse_arcstats("size 4 999\n  hits\t4\t50\nmisses 4 5\nother 4 1\n");
+        assert_eq!((arc.size, arc.hits, arc.misses), (999, 50, 5));
+
+        // Buffer reuse for V3D stats and RAPL helper v2 replies
+        let mut run = Vec::new();
+        assert_eq!(parse_v3d_stats_into("q\tts\tj\tr\nbin\t100\t0\t10\nrender\t100\t1\t20\ncsd\t100\t0\t30\n", &mut run), Some(100));
+        assert_eq!(run, [10, 20, 30]);
+        assert_eq!(parse_v3d_stats_into("q\tts\tj\tr\nbin\t200\t0\t60\n", &mut run), Some(200));
+        assert_eq!(run, [60]); // no stale tail from previous 3-queue parse
+
+        let mut rapl = Vec::new();
+        assert!(parse_rapl_helper_v2_into("v2 pkg:10:100 dram:20:200", &mut rapl));
+        assert_eq!(rapl.len(), 2);
+        assert!(!parse_rapl_helper_v2_into("legacy 1 2 3 4", &mut rapl));
+        assert!(parse_rapl_helper_v2_into("v2 -", &mut rapl));
+        assert!(rapl.is_empty());
     }
 }

@@ -43,34 +43,28 @@ pub fn parse_cpu_max(text: &str) -> Option<f64> {
     (cores.is_finite() && cores > 0.0).then_some(cores)
 }
 
-/// Parse a Linux CPU list (such as `cpuset.cpus.effective`, e.g. `"0-3,8,10-11"`).
-/// Returns the count of distinct CPUs, or `None` if empty or malformed.
-pub fn parse_cpuset_count(text: &str) -> Option<usize> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
+fn parse_cpuset_part(part: &str) -> Option<(u32, u32)> {
+    let part = part.trim();
+    if part.is_empty() {
         return None;
     }
-    let mut ranges: Vec<(u32, u32)> = Vec::new();
-    for part in trimmed.split(',') {
-        let part = part.trim();
-        if part.is_empty() {
+    if let Some((a, b)) = part.split_once('-') {
+        let start: u32 = a.parse().ok()?;
+        let end: u32 = b.parse().ok()?;
+        if start > end || end >= 65_536 {
             return None;
         }
-        if let Some((a, b)) = part.split_once('-') {
-            let start: u32 = a.parse().ok()?;
-            let end: u32 = b.parse().ok()?;
-            if start > end || end >= 65_536 {
-                return None;
-            }
-            ranges.push((start, end));
-        } else {
-            let cpu: u32 = part.parse().ok()?;
-            if cpu >= 65_536 {
-                return None;
-            }
-            ranges.push((cpu, cpu));
+        Some((start, end))
+    } else {
+        let cpu: u32 = part.parse().ok()?;
+        if cpu >= 65_536 {
+            return None;
         }
+        Some((cpu, cpu))
     }
+}
+
+fn count_merged_ranges(ranges: &mut [(u32, u32)]) -> Option<usize> {
     if ranges.is_empty() {
         return None;
     }
@@ -87,6 +81,39 @@ pub fn parse_cpuset_count(text: &str) -> Option<usize> {
     }
     count = count.saturating_add((cur.1 - cur.0) as usize + 1);
     (count > 0).then_some(count)
+}
+
+/// Parse a Linux CPU list (such as `cpuset.cpus.effective`, e.g. `"0-3,8,10-11"`).
+/// Returns the count of distinct CPUs, or `None` if empty or malformed.
+/// Uses a small stack buffer for up to 16 comma-separated segments (zero heap
+/// allocations on common container configs) and spills to a `Vec` for sparse lists.
+pub fn parse_cpuset_count(text: &str) -> Option<usize> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.contains(',') {
+        let (s, e) = parse_cpuset_part(trimmed)?;
+        return Some((e - s) as usize + 1);
+    }
+    let mut stack = [(0u32, 0u32); 16];
+    let mut len = 0usize;
+    let mut spill: Option<Vec<(u32, u32)>> = None;
+    for part in trimmed.split(',') {
+        let range = parse_cpuset_part(part)?;
+        if let Some(vec) = &mut spill {
+            vec.push(range);
+        } else if len < stack.len() {
+            stack[len] = range;
+            len += 1;
+        } else {
+            let mut v = Vec::with_capacity(32);
+            v.extend_from_slice(&stack);
+            v.push(range);
+            spill = Some(v);
+        }
+    }
+    if let Some(mut vec) = spill { count_merged_ranges(&mut vec) } else { count_merged_ranges(&mut stack[..len]) }
 }
 
 /// Selected fields from cgroup v2 `memory.stat` (bytes).
@@ -115,23 +142,25 @@ impl MemoryStat {
 }
 
 /// Parse cgroup v2 `memory.stat` (`key value` lines, bytes).
+/// Matches keys before parsing numbers so unused lines skip `u64` parsing.
 pub fn parse_memory_stat(text: &str) -> MemoryStat {
     let mut st = MemoryStat::default();
-    for line in text.split('\n') {
-        let mut f = parse::fields(line.trim_end_matches('\r'));
-        let (Some(k), Some(v)) = (f.next(), f.next().and_then(parse::parse_u64)) else {
-            continue;
+    for line in text.as_bytes().split(|&b| b == b'\n') {
+        let mut line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(k) = parse::next_field(&mut line) else { continue };
+        let slot = match k {
+            b"anon" => &mut st.anon,
+            b"file" => &mut st.file,
+            b"inactive_file" => &mut st.inactive_file,
+            b"slab_reclaimable" => &mut st.slab_reclaimable,
+            b"slab_unreclaimable" => &mut st.slab_unreclaimable,
+            b"kernel_stack" => &mut st.kernel_stack,
+            b"pagetables" => &mut st.pagetables,
+            b"percpu" => &mut st.percpu,
+            _ => continue,
         };
-        match k {
-            "anon" => st.anon = v,
-            "file" => st.file = v,
-            "inactive_file" => st.inactive_file = v,
-            "slab_reclaimable" => st.slab_reclaimable = v,
-            "slab_unreclaimable" => st.slab_unreclaimable = v,
-            "kernel_stack" => st.kernel_stack = v,
-            "pagetables" => st.pagetables = v,
-            "percpu" => st.percpu = v,
-            _ => {}
+        if let Some(v) = parse::next_field(&mut line).and_then(parse::parse_u64_bytes) {
+            *slot = v;
         }
     }
     st
@@ -548,29 +577,35 @@ fn pread_str<'a>(f: &Option<File>, buf: &'a mut [u8]) -> Option<&'a str> {
     std::str::from_utf8(bytes).ok()
 }
 
-/// Read an entire kernfs file via `pread` up to `max_bytes`, returning `None`
-/// if the file exceeds `max_bytes` so callers never parse truncated CPU lists.
-fn pread_untruncated_utf8(f: &File, max_bytes: usize) -> Option<String> {
+/// Read an entire kernfs file via `pread` up to `max_bytes` and pass its UTF-8
+/// text to `f_parse` without allocating on the common <= 511-byte fast path.
+/// Returns `None` if the file exceeds `max_bytes` so callers never parse
+/// truncated CPU lists.
+fn with_pread_untruncated_utf8<T>(f: &File, max_bytes: usize, f_parse: impl FnOnce(&str) -> Option<T>) -> Option<T> {
     const SMALL: usize = 512;
+    let mut small = [0u8; SMALL];
     if max_bytes < SMALL {
-        let mut buf = vec![0u8; max_bytes + 1];
-        let bytes = pread_all(f, &mut buf)?;
+        let bytes = pread_one(f, &mut small[..max_bytes + 1])?;
         if bytes.len() > max_bytes {
             return None;
         }
-        return std::str::from_utf8(bytes).ok().map(str::to_string);
+        return f_parse(std::str::from_utf8(bytes).ok()?);
     }
-    let mut small = [0u8; SMALL];
-    let bytes = pread_all(f, &mut small)?;
+    let bytes = pread_one(f, &mut small)?;
     if bytes.len() < SMALL {
-        return std::str::from_utf8(bytes).ok().map(str::to_string);
+        return f_parse(std::str::from_utf8(bytes).ok()?);
     }
     let mut big = vec![0u8; max_bytes + 1];
     let bytes = pread_all(f, &mut big)?;
     if bytes.len() > max_bytes {
         return None;
     }
-    std::str::from_utf8(bytes).ok().map(str::to_string)
+    f_parse(std::str::from_utf8(bytes).ok()?)
+}
+
+#[cfg(test)]
+fn pread_untruncated_utf8(f: &File, max_bytes: usize) -> Option<String> {
+    with_pread_untruncated_utf8(f, max_bytes, |s| Some(s.to_string()))
 }
 
 struct AncestorFiles {
@@ -667,10 +702,8 @@ impl ContainerCgroup {
                 lim.cpu_max = Some(lim.cpu_max.map_or(v, |cur| cur.min(v)));
             }
         }
-        if let Some(f) = &self.f_cpuset_eff
-            && let Some(s) = pread_untruncated_utf8(f, 65_536)
-        {
-            lim.cpuset_cpus = parse_cpuset_count(&s);
+        if let Some(f) = &self.f_cpuset_eff {
+            lim.cpuset_cpus = with_pread_untruncated_utf8(f, 65_536, parse_cpuset_count);
         }
         self.limits = lim;
     }
@@ -725,7 +758,7 @@ impl ContainerCgroup {
         let limit_bytes = self.limits.constrained_mem_bytes(host_mem_total_bytes)?;
         let mut cur_buf = [0u8; 64];
         let current_bytes = parse::parse_u64(pread_str(&self.f_mem_current, &mut cur_buf)?.trim())?;
-        let stat = self.f_mem_stat.as_ref().and_then(|f| pread_all(f, buf)).and_then(|b| std::str::from_utf8(b).ok()).map(parse_memory_stat);
+        let stat = self.f_mem_stat.as_ref().and_then(|f| pread_one(f, buf)).and_then(|b| std::str::from_utf8(b).ok()).map(parse_memory_stat);
         compute_container_mem(limit_bytes, current_bytes, stat)
     }
 
@@ -1171,5 +1204,44 @@ mod tests {
         put(&cg2, "cpu.max", "100000 100000\n");
         cg_late.reopen_missing();
         assert_eq!(cg_late.limits().cpu_max, Some(1.0));
+    }
+
+    #[test]
+    fn cpuset_stack_and_spill_paths_and_memory_stat_key_first_parsing() {
+        // Stack fast path: 16 disjoint/overlapping segments (exact stack capacity)
+        let sixteen = "0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30-31\n";
+        assert_eq!(parse_cpuset_count(sixteen), Some(17));
+        // Spill path: > 16 segments, unsorted with overlaps
+        // Distinct CPUs: {0,1,2} (3) + {4,6} (2) + {8,9,10} (3) + {12..=38 even} (14) + {40,41} (2) = 24
+        let twenty = "40-41,38,36,34,32,30,28,26,24,22,20,18,16,14,12,10,8-10,6,4,0-2\n";
+        assert_eq!(parse_cpuset_count(twenty), Some(24));
+        // Malformed entry after spill threshold returns None
+        let bad_spill = "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,bad\n";
+        assert_eq!(parse_cpuset_count(bad_spill), None);
+
+        // memory.stat with CRLF, tabs, and unrelated keys interleaved
+        let stat = parse_memory_stat(
+            "unrelated_a 12345\r\nanon\t1000\r\nactive_anon 500\r\nfile 2000\r\ninactive_file 300\r\nslab_reclaimable 400\r\nslab_unreclaimable 500\r\nkernel_stack 600\r\npagetables 700\r\npercpu 800\r\n",
+        );
+        assert_eq!(stat.anon, 1000);
+        assert_eq!(stat.file, 2000);
+        assert_eq!(stat.inactive_file, 300);
+        assert_eq!(stat.slab_reclaimable, 400);
+        assert_eq!(stat.slab_unreclaimable, 500);
+        assert_eq!(stat.kernel_stack, 600);
+        assert_eq!(stat.pagetables, 700);
+        assert_eq!(stat.percpu, 800);
+
+        // Exact 511 / 512 / 513-byte boundary check for with_pread_untruncated_utf8
+        let tmp = crate::store::TmpDir::new("cg-boundary");
+        for len in [511usize, 512, 513] {
+            let name = format!("f{len}");
+            let body = "0".repeat(len);
+            put(&tmp.0, &name, &body);
+            let f = File::open(tmp.0.join(&name)).unwrap();
+            assert_eq!(with_pread_untruncated_utf8(&f, 1024, |s| Some(s.len())), Some(len));
+            assert_eq!(with_pread_untruncated_utf8(&f, len - 1, |s| Some(s.len())), None);
+            assert_eq!(with_pread_untruncated_utf8(&f, len, |s| Some(s.len())), Some(len));
+        }
     }
 }

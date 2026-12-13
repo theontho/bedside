@@ -9,12 +9,11 @@
 //! A helper that dies is restarted with a doubling backoff.
 use super::parse::{
     RaplDomain, RaplDomains, RaplWatts, RaplZonePath, classify_powercap_domain, discover_amd_energy_zones, discover_powercap_zones, fields,
-    parse_rapl_helper_v2, parse_u64, rapl_watts_from_deltas,
+    parse_rapl_helper_v2_into, parse_u64, parse_u64_trimmed, rapl_watts_from_deltas,
 };
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
@@ -30,6 +29,8 @@ struct Helper {
     to: ChildStdin,
     from: ChildStdout,
     pending: Vec<u8>,
+    /// reusable buffer holding the most recent trimmed response line
+    line: Vec<u8>,
 }
 
 pub struct Rapl {
@@ -42,6 +43,10 @@ pub struct Rapl {
     helper_v2: bool,
     helper_path: Option<PathBuf>,
     prev: Vec<Option<u64>>,
+    /// reusable scratch buffer swapped with `prev` each tick (zero per-tick allocs)
+    cur: Vec<Option<u64>>,
+    /// reusable parse buffer for v2 helper replies
+    v2_scratch: Vec<(RaplDomain, Option<u64>, u64)>,
     prev_ns: u64,
     /// keep looking for the helper (powercap/amd_energy is there but root-only)
     want_helper: bool,
@@ -98,8 +103,7 @@ fn legacy_child_domain() -> Option<RaplDomain> {
 
 fn read_counter(f: &File) -> Option<u64> {
     let mut b = [0u8; 32];
-    let n = f.read_at(&mut b, 0).ok()?;
-    parse_u64(std::str::from_utf8(&b[..n]).ok()?.trim_matches([' ', '\n']))
+    parse_u64_trimmed(crate::sys::pread_one(f, &mut b)?)
 }
 
 impl Helper {
@@ -107,17 +111,22 @@ impl Helper {
         let mut child = Command::new(path).env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
         let to = child.stdin.take()?;
         let from = child.stdout.take()?;
-        Some(Helper { child, to, from, pending: Vec::new() })
+        Some(Helper { child, to, from, pending: Vec::with_capacity(256), line: Vec::with_capacity(256) })
     }
 
-    /// One line (trimmed), waiting at most 500 ms for each read.
-    fn read_line(&mut self) -> Option<String> {
+    /// One line (trimmed), stored in `self.line` with zero per-call heap
+    /// allocations, waiting at most 500 ms for each read.
+    fn read_line(&mut self) -> Option<&str> {
         let deadline = crate::sys::mono_ns() + 500_000_000;
         loop {
             if let Some(nl) = self.pending.iter().position(|&b| b == b'\n') {
-                let line: Vec<u8> = self.pending.drain(..=nl).collect();
-                let s = String::from_utf8_lossy(&line[..nl]);
-                return Some(s.trim_matches([' ', '\r']).to_string());
+                self.line.clear();
+                self.line.extend_from_slice(&self.pending[..nl]);
+                let rem = self.pending.len() - (nl + 1);
+                self.pending.copy_within(nl + 1.., 0);
+                self.pending.truncate(rem);
+                let s = std::str::from_utf8(&self.line).ok()?;
+                return Some(s.trim_matches([' ', '\r']));
             }
             if self.pending.len() >= 65536 {
                 return None;
@@ -149,7 +158,7 @@ impl Helper {
         }
     }
 
-    fn request(&mut self, cmd: &[u8]) -> Option<String> {
+    fn request(&mut self, cmd: &[u8]) -> Option<&str> {
         self.to.write_all(cmd).ok()?;
         self.read_line()
     }
@@ -176,6 +185,8 @@ impl Rapl {
             helper_v2: false,
             helper_path: None,
             prev: Vec::new(),
+            cur: Vec::new(),
+            v2_scratch: Vec::new(),
             prev_ns: 0,
             want_helper: false,
             paths: Vec::new(),
@@ -215,6 +226,7 @@ impl Rapl {
             return false;
         }
         self.prev = vec![None; domains.len()];
+        self.cur = vec![None; domains.len()];
         self.domains = domains;
         self.files = files;
         self.max = max;
@@ -337,34 +349,39 @@ impl Rapl {
             h.stop();
             return false;
         };
-        if let Some(entries) = parse_rapl_helper_v2(&resp) {
-            if !entries.iter().any(|(_, v, _)| v.is_some()) {
+        if parse_rapl_helper_v2_into(resp, &mut self.v2_scratch) {
+            if !self.v2_scratch.iter().any(|(_, v, _)| v.is_some()) {
                 h.stop();
                 return false;
             }
-            self.domains = entries.iter().map(|(d, _, _)| *d).collect();
-            self.max = entries.iter().map(|(_, _, m)| *m).collect();
-            self.prev = vec![None; entries.len()];
+            self.domains = self.v2_scratch.iter().map(|(d, _, _)| *d).collect();
+            self.max = self.v2_scratch.iter().map(|(_, _, m)| *m).collect();
+            self.prev = vec![None; self.v2_scratch.len()];
+            self.cur = vec![None; self.v2_scratch.len()];
             self.helper_v2 = true;
         } else {
             // Backward compatibility with legacy 4-field bedside-rapl helpers.
-            let mut f = fields(&resp);
-            let cols = [f.next(), f.next(), f.next(), f.next()];
-            if f.next().is_some() || cols[3].is_none() || cols[0].and_then(parse_u64).is_none() {
+            let legacy = {
+                let mut f = fields(resp);
+                let cols = [f.next(), f.next(), f.next(), f.next()];
+                if f.next().is_some() || cols[3].is_none() || cols[0].and_then(parse_u64).is_none() {
+                    None
+                } else {
+                    Some((cols[1].and_then(parse_u64).is_some(), cols[2].and_then(parse_u64).unwrap_or(0), cols[3].and_then(parse_u64).unwrap_or(0)))
+                }
+            };
+            let Some((has_child, m0, m1)) = legacy else {
                 h.stop();
                 return false;
-            }
-            let m0 = cols[2].and_then(parse_u64).unwrap_or(0);
-            let m1 = cols[3].and_then(parse_u64).unwrap_or(0);
+            };
             self.domains = vec![RaplDomain::Pkg];
             self.max = vec![m0];
-            if let Some(child) = legacy_child_domain()
-                && cols[1].and_then(parse_u64).is_some()
-            {
+            if has_child && let Some(child) = legacy_child_domain() {
                 self.domains.push(child);
                 self.max.push(m1);
             }
             self.prev = vec![None; self.domains.len()];
+            self.cur = vec![None; self.domains.len()];
             self.helper_v2 = false;
         }
         self.helper = Some(h);
@@ -373,31 +390,40 @@ impl Rapl {
         true
     }
 
-    /// Current energy counters in microjoules, one per slot in `self.domains`.
-    fn read(&mut self, now_ns: u64) -> Vec<Option<u64>> {
+    /// Populate `self.cur` with current energy counters in microjoules, one per
+    /// slot in `self.domains`, reusing pre-allocated buffers.
+    fn read_into(&mut self, now_ns: u64) {
         let n = self.domains.len();
+        self.cur.resize(n, None);
+        self.cur.fill(None);
         match self.mode {
-            Mode::None => vec![None; n],
-            Mode::Direct => self.files.iter().map(read_counter).collect(),
+            Mode::None => {}
+            Mode::Direct => {
+                for (dst, f) in self.cur.iter_mut().zip(&self.files) {
+                    *dst = read_counter(f);
+                }
+            }
             Mode::Helper => {
                 let cmd = if self.helper_v2 { &b"m\n"[..] } else { &b"z\n"[..] };
                 let Some(resp) = self.helper.as_mut().and_then(|h| h.request(cmd)) else {
                     self.helper_died(now_ns);
-                    return vec![None; n];
+                    return;
                 };
                 if self.helper_v2 {
-                    let Some(entries) = parse_rapl_helper_v2(&resp) else { return vec![None; n] };
-                    if entries.len() != n || entries.iter().zip(&self.domains).any(|((d, _, _), want)| d != want) {
-                        return vec![None; n];
+                    if !parse_rapl_helper_v2_into(resp, &mut self.v2_scratch) {
+                        return;
                     }
-                    for (m, (_, _, rm)) in self.max.iter_mut().zip(&entries) {
+                    if self.v2_scratch.len() != n || self.v2_scratch.iter().zip(&self.domains).any(|((d, _, _), want)| d != want) {
+                        return;
+                    }
+                    for ((dst, m), &(_, v, rm)) in self.cur.iter_mut().zip(&mut self.max).zip(&self.v2_scratch) {
                         if *m == 0 {
-                            *m = *rm;
+                            *m = rm;
                         }
+                        *dst = v;
                     }
-                    entries.into_iter().map(|(_, v, _)| v).collect()
                 } else {
-                    let mut f = fields(&resp);
+                    let mut f = fields(resp);
                     let mut next = || f.next().and_then(parse_u64);
                     let (v0, v1, m0, m1) = (next(), next(), next(), next());
                     if let Some(m) = self.max.first_mut()
@@ -410,7 +436,12 @@ impl Rapl {
                     {
                         *m = m1.unwrap_or(0);
                     }
-                    if n >= 2 { vec![v0, v1] } else { vec![v0] }
+                    if let Some(dst) = self.cur.first_mut() {
+                        *dst = v0;
+                    }
+                    if let Some(dst) = self.cur.get_mut(1) {
+                        *dst = v1;
+                    }
                 }
             }
         }
@@ -418,10 +449,10 @@ impl Rapl {
 
     /// Watts per domain since the previous call.
     pub fn watts(&mut self, now_ns: u64) -> RaplWatts {
-        let cur = self.read(now_ns);
+        self.read_into(now_ns);
         let dt = now_ns.wrapping_sub(self.prev_ns) as f64 / 1e9;
-        let out = rapl_watts_from_deltas(&self.domains, &self.prev, &cur, &self.max, dt);
-        self.prev = cur;
+        let out = rapl_watts_from_deltas(&self.domains, &self.prev, &self.cur, &self.max, dt);
+        std::mem::swap(&mut self.prev, &mut self.cur);
         self.prev_ns = now_ns;
         out
     }

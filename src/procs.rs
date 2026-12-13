@@ -114,10 +114,32 @@ pub struct Proc {
 }
 
 impl Proc {
+    /// Reset all numeric/optional fields while preserving heap allocations
+    /// (`name`, `sleep`) for reuse across scans.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn reset_keep_bufs(&mut self) {
+        let mut name = std::mem::take(&mut self.name);
+        let mut sleep = std::mem::take(&mut self.sleep);
+        name.clear();
+        sleep.clear();
+        *self = Proc { name, sleep, ..Default::default() };
+    }
+
     /// Linux `comm` may hold any byte but NUL: control characters become
-    /// '?' so a name never carries a terminal escape sequence.
+    /// '?' so a name never carries a terminal escape sequence. Reuses
+    /// `self.name`'s existing capacity on the common printable-ASCII path.
     fn set_name(&mut self, s: &[u8]) {
-        self.name = no_controls(String::from_utf8_lossy(sys::utf8_prefix(s, 32)).into_owned(), '?');
+        let s = sys::utf8_prefix(s, 32);
+        self.name.clear();
+        if s.iter().all(|&b| (0x20..0x7f).contains(&b))
+            && let Ok(ascii) = std::str::from_utf8(s)
+        {
+            self.name.push_str(ascii);
+            return;
+        }
+        for c in String::from_utf8_lossy(s).chars() {
+            self.name.push(if is_control(c) { '?' } else { c });
+        }
     }
 
     /// The value a sort key ranks by (higher first; None, unknown, last).
@@ -264,14 +286,33 @@ pub fn parse_stat(text: &[u8]) -> Option<StatFields<'_>> {
     })
 }
 
+#[inline]
+fn trim_space_tab(mut s: &[u8]) -> &[u8] {
+    while let Some(&b) = s.first() {
+        if b == b' ' || b == b'\t' {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = s.last() {
+        if b == b' ' || b == b'\t' {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
 /// read_bytes and write_bytes from /proc/<pid>/io (storage I/O, not cache).
 pub fn parse_io(text: &[u8]) -> Option<[u64; 2]> {
     let mut out = [None, None];
     for line in text.split(|&b| b == b'\n') {
-        for (i, k) in [&b"read_bytes:"[..], &b"write_bytes:"[..]].iter().enumerate() {
-            if let Some(rest) = line.strip_prefix(*k) {
-                out[i] = std::str::from_utf8(rest).ok().and_then(|t| t.trim_matches([' ', '\t']).parse::<u64>().ok());
-            }
+        if let Some(rest) = line.strip_prefix(b"read_bytes:") {
+            out[0] = parse_u64_bytes(trim_space_tab(rest));
+        } else if let Some(rest) = line.strip_prefix(b"write_bytes:") {
+            out[1] = parse_u64_bytes(trim_space_tab(rest));
         }
     }
     Some([out[0]?, out[1]?])
@@ -282,7 +323,7 @@ pub fn parse_status_uid(text: &[u8]) -> Option<u32> {
     for line in text.split(|&b| b == b'\n') {
         let Some(rest) = line.strip_prefix(b"Uid:") else { continue };
         let first = rest.split(|&b| b == b' ' || b == b'\t').find(|x| !x.is_empty())?;
-        return std::str::from_utf8(first).ok()?.parse().ok();
+        return parse_u64_bytes(first).and_then(|v| u32::try_from(v).ok());
     }
     None
 }
@@ -299,15 +340,19 @@ pub fn cmdline(raw: &[u8], max: usize) -> String {
     no_controls(String::from_utf8_lossy(sys::utf8_prefix(&b, n)).into_owned(), ' ')
 }
 
+#[inline]
+fn is_control(c: char) -> bool {
+    c < ' ' || ('\u{7f}'..='\u{9f}').contains(&c)
+}
+
 /// `s` with C0, DEL and C1 control characters replaced by `with` (C1 ones
 /// arrive UTF-8 encoded, so a byte filter alone misses them; some terminals
 /// act on them like ESC sequences).
 pub(crate) fn no_controls(s: String, with: char) -> String {
-    let ctrl = |c: char| c < ' ' || ('\u{7f}'..='\u{9f}').contains(&c);
-    if !s.contains(ctrl) {
+    if !s.contains(is_control) {
         return s;
     }
-    s.chars().map(|c| if ctrl(c) { with } else { c }).collect()
+    s.chars().map(|c| if is_control(c) { with } else { c }).collect()
 }
 
 /// macOS KERN_PROCARGS2 buffer: i32 argc, exec path, NULs, argc strings.
@@ -814,8 +859,9 @@ pub struct Scanner {
     users: Users,
     energy_est: bool,
     // Linux
+    #[cfg(unix)]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    root: String,
+    croot: std::ffi::CString,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     dtks: Vec<u64>,
     /// Linux: boot time, Unix ms (`btime`), and clock ticks per second,
@@ -881,6 +927,8 @@ impl Scanner {
 
     /// A scanner reading processes under `root` (Linux; tests use a fake one).
     pub fn new_at(root: &str) -> Scanner {
+        #[cfg(not(unix))]
+        let _ = root;
         #[cfg_attr(windows, allow(unused_mut))]
         let mut s = Scanner {
             list: Vec::new(),
@@ -894,7 +942,8 @@ impl Scanner {
             period_ns: PERIOD_SMALL_NS,
             users: Users::default(),
             energy_est: sys::IS_LINUX,
-            root: root.to_string(),
+            #[cfg(unix)]
+            croot: std::ffi::CString::new(root).unwrap_or_default(),
             dtks: Vec::new(),
             boot_ms: None,
             hz: 100,
@@ -931,11 +980,10 @@ impl Scanner {
         };
         #[cfg(target_os = "linux")]
         {
-            let croot = std::ffi::CString::new(root).unwrap_or_default();
-            // SAFETY: croot is NUL-terminated; flags are valid for open(2); a
+            // SAFETY: s.croot is NUL-terminated; flags are valid for open(2); a
             // returned fd is new and owned by nothing else.
             s.proc_fd = unsafe {
-                let fd = libc::open(croot.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC);
+                let fd = libc::open(s.croot.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC);
                 (fd >= 0).then(|| OwnedFd::from_raw_fd(fd))
             };
             // SAFETY: sysconf has no memory arguments.
@@ -1045,6 +1093,7 @@ impl Scanner {
     /// the CPU package power for the Linux energy estimate (None: none).
     pub fn scan(&mut self, now_ns: u64, cpu_w: Option<f64>) {
         let dt = if self.last_ns > 0 && now_ns > self.last_ns { (now_ns - self.last_ns) as f64 / 1e9 } else { 0.0 };
+        #[cfg(not(target_os = "linux"))]
         self.list.clear();
         self.next.clear();
         self.unreadable = 0;
@@ -1095,18 +1144,25 @@ impl Scanner {
 
     #[cfg(target_os = "linux")]
     fn scan_linux(&mut self, dt: f64, cpu_w: Option<f64>) {
-        let Some(pfd) = self.proc_raw() else { return };
-        let Ok(croot) = std::ffi::CString::new(self.root.as_str()) else { return };
-        let Some(dir) = sys::ProcDir::open(&croot) else { return };
+        let Some(pfd) = self.proc_raw() else {
+            self.list.clear();
+            return;
+        };
+        let Some(dir) = sys::ProcDir::open(&self.croot) else {
+            self.list.clear();
+            return;
+        };
         let mut total_dticks: u64 = 0;
         let mut buf = [0u8; 1024];
+        let mut n_procs = 0usize;
         self.dtks.clear();
         for e in dir {
             let pid = e.pid;
             let name = e.name();
-            // the stat fd kept from the last scan (a read fails once its
-            // process is gone, even if the pid was reused), else open it
+            // Single HashMap lookup into `self.prev` takes both kept fds
+            // (a read fails once its process is gone, even if the pid was reused).
             let mut fd: Option<OwnedFd> = None;
+            let mut old_io_fd: Option<OwnedFd> = None;
             let mut n: Option<usize> = None;
             let old = if let Some(o) = self.prev.get_mut(&pid) {
                 if let Some(f) = o.stat_fd.take() {
@@ -1118,27 +1174,43 @@ impl Scanner {
                         self.open_fds = self.open_fds.saturating_sub(1);
                     }
                 }
+                old_io_fd = o.io_fd.take();
                 Some(o.values())
             } else {
                 None
             };
-            if n.is_none() {
-                let Some(f) = open_at_parts(pfd, name, b"/stat") else { continue };
+            if n.is_none()
+                && let Some(f) = open_at_parts(pfd, name, b"/stat")
+            {
                 n = pread_all(f.as_fd(), &mut buf);
                 if n.is_some() && self.open_fds < self.fd_budget {
                     fd = Some(f);
                     self.open_fds += 1;
                 }
             }
-            let Some(n) = n else { continue };
-            let Some(st) = parse_stat(&buf[..n]) else {
+            let Some(st) = n.and_then(|k| parse_stat(&buf[..k])) else {
                 if fd.take().is_some() {
+                    self.open_fds = self.open_fds.saturating_sub(1);
+                }
+                if old_io_fd.take().is_some() {
                     self.open_fds = self.open_fds.saturating_sub(1);
                 }
                 continue;
             };
             let state = if st.state.is_ascii_graphic() { st.state as char } else { '\0' };
-            let mut p = Proc { pid, ppid: st.ppid, state, threads: st.threads, mem: Some(st.rss_pages * self.page), ..Default::default() };
+            // Reuse existing `Proc` slots (and their `name` String buffers) across scans
+            // so steady-state scans perform zero per-process String heap allocations.
+            if n_procs == self.list.len() {
+                self.list.push(Proc::default());
+            } else {
+                self.list[n_procs].reset_keep_bufs();
+            }
+            let p = &mut self.list[n_procs];
+            p.pid = pid;
+            p.ppid = st.ppid;
+            p.state = state;
+            p.threads = st.threads;
+            p.mem = Some(st.rss_pages * self.page);
             p.set_name(st.comm);
             p.pgid = Some(st.pgrp);
             p.tpgid = st.tpgid;
@@ -1158,9 +1230,14 @@ impl Scanner {
             // process is not retried. /proc/<pid>/io sums every thread and
             // costs as much as stat, so a process that used no CPU since the
             // last scan (it cannot have issued I/O) keeps its counters.
-            // The io fd kept from the last scan, if the same process (one
-            // left in prev is closed after the scan)
-            let mut io_fd = if same { self.prev.get_mut(&pid).and_then(|e| e.io_fd.take()) } else { None };
+            let mut io_fd = if same {
+                old_io_fd
+            } else {
+                if old_io_fd.take().is_some() {
+                    self.open_fds = self.open_fds.saturating_sub(1);
+                }
+                None
+            };
             let idle = same && st.ticks == o.cpu && !o.io_denied;
             if idle {
                 np.rd = o.rd;
@@ -1218,9 +1295,10 @@ impl Scanner {
             p.rdtot = np.rd;
             p.wrtot = np.wr;
             self.next.insert(pid, np);
-            self.list.push(p);
+            n_procs += 1;
             self.dtks.push(dtk_for_energy);
         }
+        self.list.truncate(n_procs);
         // energy estimate: package power split by each process's CPU time
         if let Some(w) = cpu_w
             && total_dticks > 0
@@ -1768,18 +1846,54 @@ pub fn fd_kind(target: &[u8]) -> u8 {
 pub const INSPECT_MAX_FDS: usize = 8192;
 
 #[cfg(unix)]
+struct DirGuard(std::ptr::NonNull<libc::DIR>);
+
+#[cfg(unix)]
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` came from opendir and is closed once here.
+        unsafe { libc::closedir(self.0.as_ptr()) };
+    }
+}
+
+#[cfg(unix)]
 /// Linux inspector reading `<root>/<pid>/…` (tests use a fake root).
+/// Walks `fd/` with `opendir` + `readlinkat` into a 16-byte stack buffer so
+/// inspecting a process with thousands of FDs does zero `PathBuf` allocations
+/// and avoids repeated full-path VFS lookups.
 pub fn inspect_linux_at(root: &str, pid: i32, out: &mut Inspect) {
     if let Ok(t) = std::fs::read_to_string(format!("{root}/{pid}/status")) {
         parse_status_detail(&t, out);
     }
-    let Ok(rd) = std::fs::read_dir(format!("{root}/{pid}/fd")) else { return };
+    let Ok(fd_dir) = std::ffi::CString::new(format!("{root}/{pid}/fd")) else { return };
+    // SAFETY: `fd_dir` is NUL-terminated.
+    let Some(dir) = std::ptr::NonNull::new(unsafe { libc::opendir(fd_dir.as_ptr()) }).map(DirGuard) else { return };
+    // SAFETY: `dir.0` is a live DIR*.
+    let dfd = unsafe { libc::dirfd(dir.0.as_ptr()) };
+    if dfd < 0 {
+        return;
+    }
     let mut n = 0;
-    for e in rd.flatten().take(INSPECT_MAX_FDS) {
+    let mut link_buf = [0u8; 16];
+    while n < INSPECT_MAX_FDS {
+        // SAFETY: `dir.0` is a live DIR*; returned pointer is valid until next readdir/closedir.
+        let ent = unsafe { libc::readdir(dir.0.as_ptr()) };
+        if ent.is_null() {
+            break;
+        }
+        // SAFETY: `d_name` is NUL-terminated inside dirent.
+        let dname = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let bytes = dname.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
         n += 1;
-        let Ok(t) = std::fs::read_link(e.path()) else { continue };
-        use std::os::unix::ffi::OsStrExt;
-        match fd_kind(t.as_os_str().as_bytes()) {
+        // SAFETY: `dfd` is an open directory fd, `dname` is NUL-terminated, `link_buf` is valid for its len.
+        let r = unsafe { libc::readlinkat(dfd, dname.as_ptr(), link_buf.as_mut_ptr().cast(), link_buf.len()) };
+        if r <= 0 {
+            continue;
+        }
+        match fd_kind(&link_buf[..r as usize]) {
             0 => out.sockets += 1,
             1 => out.files += 1,
             2 => out.pipes += 1,
@@ -2117,6 +2231,72 @@ mod tests {
         assert_eq!(p.name, "?]0;pwned?x??");
         p.set_name("ok 名前".as_bytes());
         assert_eq!(p.name, "ok 名前");
+    }
+
+    #[test]
+    fn proc_reset_keeps_string_capacity_and_clears_all_fields() {
+        let mut p = Proc {
+            pid: 42,
+            ppid: 1,
+            state: 'R',
+            threads: 4,
+            cpu: Some(12.5),
+            mem: Some(4096),
+            rd: Some(1.0),
+            wr: Some(2.0),
+            watts: Some(0.5),
+            time_s: Some(10.0),
+            rdtot: Some(100),
+            wrtot: Some(200),
+            start_ms: Some(1234),
+            pgid: Some(42),
+            tpgid: Some(42),
+            ..Default::default()
+        };
+        p.set_name(b"rust-analyzer");
+        let ptr_before = p.name.as_ptr();
+        let cap_before = p.name.capacity();
+        assert!(cap_before >= 13);
+
+        p.reset_keep_bufs();
+        assert_eq!((p.pid, p.ppid, p.state, p.threads), (0, 0, '\0', 0));
+        assert!(p.cpu.is_none() && p.mem.is_none() && p.rd.is_none() && p.wr.is_none() && p.watts.is_none());
+        assert!(p.time_s.is_none() && p.rdtot.is_none() && p.wrtot.is_none() && p.start_ms.is_none() && p.pgid.is_none() && p.tpgid.is_none());
+        assert!(p.name.is_empty());
+
+        // Writing a shorter or equal ASCII name reuses the existing heap allocation
+        p.set_name(b"systemd");
+        assert_eq!(p.name, "systemd");
+        assert_eq!(p.name.as_ptr(), ptr_before);
+        assert_eq!(p.name.capacity(), cap_before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_linux_at_classifies_fd_symlinks_via_readlinkat() {
+        let tmp = crate::store::TmpDir::new("inspect-fd");
+        let pdir = tmp.0.join("4242");
+        let fddir = pdir.join("fd");
+        std::fs::create_dir_all(&fddir).unwrap();
+        std::fs::write(
+            pdir.join("status"),
+            "RssAnon:\t100 kB\nRssFile:\t200 kB\nRssShmem:\t50 kB\nVmSwap:\t10 kB\nvoluntary_ctxt_switches:\t7\nnonvoluntary_ctxt_switches:\t3\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("socket:[12345]", fddir.join("3")).unwrap();
+        std::os::unix::fs::symlink("pipe:[67890]", fddir.join("4")).unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", fddir.join("5")).unwrap();
+        std::os::unix::fs::symlink("anon_inode:[eventfd]", fddir.join("6")).unwrap();
+
+        let mut out = Inspect::default();
+        inspect_linux_at(tmp.0.to_str().unwrap(), 4242, &mut out);
+        assert_eq!(out.fds, Some(4));
+        assert_eq!((out.sockets, out.files, out.pipes), (1, 1, 1));
+        assert_eq!(out.anon, Some(100 * 1024));
+        assert_eq!(out.file, Some(200 * 1024));
+        assert_eq!(out.shmem, Some(50 * 1024));
+        assert_eq!(out.swap, Some(10 * 1024));
+        assert_eq!(out.ctx, Some((7, 3)));
     }
 
     #[test]

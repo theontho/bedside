@@ -121,7 +121,6 @@ impl CommWalk {
 
     /// (processes, agents by kind), None when the root cannot be listed.
     fn count(&mut self) -> Option<(i64, [i64; 3])> {
-        use sys::FileExt;
         let dir = sys::ProcDir::open(&self.root)?;
         let dfd = dir.fd()?;
         let cap = Self::cap();
@@ -132,7 +131,7 @@ impl CommWalk {
         for e in dir {
             total += 1;
             let pid = e.pid;
-            let mut read = |f: &File| f.read_at(&mut comm_buf, 0).ok().filter(|&n| n > 0);
+            let mut read = |f: &File| pread_one(f, &mut comm_buf).filter(|b| !b.is_empty()).map(|b| b.len());
             let mut got = self.fds.remove(&pid).and_then(|f| read(&f).map(|n| (f, n)));
             if got.is_none()
                 && dfd >= 0
@@ -142,8 +141,8 @@ impl CommWalk {
                 got = read(&f).map(|n| (f, n));
             }
             let Some((f, n)) = got else { continue };
-            if let Ok(text) = std::str::from_utf8(&comm_buf[..n])
-                && let Some(k) = agent_kind(text.trim())
+            if let Ok(text) = std::str::from_utf8(comm_buf[..n].trim_ascii())
+                && let Some(k) = agent_kind(text)
             {
                 ag[k] += 1;
             }
@@ -449,8 +448,8 @@ pub struct Linux {
     wifi_ids: Option<[u32; 2]>,
     /// device-tree board name (ARM boards: "Raspberry Pi 4 Model B Rev 1.2")
     board: Option<String>,
-    /// Broadcom V3D (Raspberry Pi 4/5): gpu_stats, last reading, v0.u id
-    v3d: Option<(File, Option<V3dReading>, u32)>,
+    /// Broadcom V3D (Raspberry Pi 4/5): gpu_stats, reusable queue buffers, v0.u id
+    v3d: Option<V3dState>,
     /// Raspberry Pi firmware under-voltage alarm (rpi_volt in0_lcrit_alarm), pi.uv id
     uv: Option<(File, u32)>,
     /// when the under-voltage alarm was last seen set (monotonic ns: a
@@ -463,8 +462,15 @@ pub struct Linux {
     host_mem_bytes: u64,
 }
 
-/// gpu_stats timestamp and per-queue runtimes (ns)
-type V3dReading = (u64, Vec<u64>);
+/// Broadcom V3D `gpu_stats` state with reusable per-queue runtime buffers
+/// (zero per-tick heap allocations).
+struct V3dState {
+    file: File,
+    prev_ts: Option<u64>,
+    prev_run: Vec<u64>,
+    cur_run: Vec<u64>,
+    id: u32,
+}
 
 fn open(path: impl AsRef<Path>) -> Option<File> {
     File::open(path).ok()
@@ -486,13 +492,13 @@ fn read_text_one<'a>(f: &Option<File>, buf: &'a mut [u8]) -> Option<&'a str> {
 /// A sysfs file holding one unsigned number.
 fn read_u64(f: &File) -> Option<u64> {
     let mut b = [0u8; 64];
-    parse::parse_u64(text(pread_one(f, &mut b)?).trim_matches([' ', '\n']))
+    parse::parse_u64_trimmed(pread_one(f, &mut b)?)
 }
 
 /// A sysfs file holding one signed number.
 fn read_i64(f: &File) -> Option<i64> {
     let mut b = [0u8; 64];
-    parse::parse_i64(text(pread_one(f, &mut b)?))
+    parse::parse_i64_bytes(pread_one(f, &mut b)?)
 }
 
 /// A sysfs temperature (millidegrees) in whole degrees, rounded.
@@ -818,7 +824,9 @@ impl Linux {
 
     /// `now_ns` is the timestamp the minute gate in `sample` records.
     fn rescan(&mut self, reg: &mut Registry, now_ns: u64) {
-        self.scan_disks(reg);
+        // Read /sys/block once for both disk and zram discovery.
+        let blocks = sys::list_dir("/sys/block");
+        self.scan_disks(reg, &blocks);
         self.scan_nets(reg);
         // hwmon: reopen every file only when a chip came, went or was
         // re-created since the last scan
@@ -827,10 +835,18 @@ impl Linux {
             self.scan_temps(reg);
             self.ct_scanned = true; // coretemp inputs are fixed; map them once
         }
-        self.scan_zram(reg);
-        self.scan_amd(reg);
-        self.scan_intel(reg);
-        self.scan_v3d(reg);
+        if self.zram.is_empty() {
+            self.scan_zram(reg, &blocks);
+        }
+        // Read /sys/class/drm at most once when any DRM GPU family is still undiscovered.
+        if self.amd.is_empty() || self.intel.is_empty() || self.v3d.is_none() {
+            let drm_cards: Vec<String> = sys::list_dir("/sys/class/drm").into_iter().filter(|c| c.starts_with("card") && !c.contains('-')).collect();
+            if !drm_cards.is_empty() {
+                self.scan_amd(reg, &drm_cards);
+                self.scan_intel(reg, &drm_cards);
+                self.scan_v3d(reg, &drm_cards);
+            }
+        }
         self.jetson_load = jetson_load(Path::new("/sys/bus/platform/drivers")).and_then(|load| {
             let id = match &self.nv {
                 Some(nv) => self.nv_ids[jetson_index((0..nv.n()).map(|i| nv.dev_name(i)))?][0],
@@ -943,30 +959,29 @@ impl Linux {
             let age_s = self.uv_last.map(|t| sys::mono_ns().saturating_sub(t) / 1_000_000_000);
             sensors::write_under_voltage(out, v != 0.0, age_s);
         }
-        if let Some((_, _, id)) = self.v3d {
-            sensors::write_row(out, "gpu", "V3D busy", "%", sval(id), Some(100.0));
+        if let Some(v3d) = &self.v3d {
+            sensors::write_row(out, "gpu", "V3D busy", "%", sval(v3d.id), Some(100.0));
         }
     }
 
-    fn scan_disks(&mut self, reg: &mut Registry) {
-        let Ok(rd) = std::fs::read_dir("/sys/block") else { return };
+    fn scan_disks(&mut self, reg: &mut Registry, blocks: &[String]) {
         for d in &mut self.disks {
             d.seen = false;
         }
-        for name in rd.filter_map(|e| e.ok()?.file_name().into_string().ok()) {
+        for name in blocks {
             const SKIP: [&str; 8] = ["loop", "ram", "zram", "dm-", "md", "sr", "fd", "nbd"];
             if SKIP.iter().any(|p| name.starts_with(p)) || !exists(&format!("/sys/block/{name}/device")) {
                 continue;
             }
-            if let Some(d) = self.disks.iter_mut().find(|d| d.name == name) {
+            if let Some(d) = self.disks.iter_mut().find(|d| d.name == *name) {
                 d.seen = true;
                 continue;
             }
             if self.disks.len() == MAX_ITEMS {
                 continue;
             }
-            let ids = super::disk_ids(reg, &name);
-            self.disks.push(DiskState { name, ids, prev: None, seen: true });
+            let ids = super::disk_ids(reg, name);
+            self.disks.push(DiskState { name: name.clone(), ids, prev: None, seen: true });
         }
     }
 
@@ -1021,11 +1036,11 @@ impl Linux {
         sync_temps(&mut self.temps, reg, &found.temps);
     }
 
-    fn scan_zram(&mut self, reg: &mut Registry) {
+    fn scan_zram(&mut self, reg: &mut Registry, blocks: &[String]) {
         if !self.zram.is_empty() {
             return;
         }
-        for name in sys::list_dir("/sys/block") {
+        for name in blocks {
             if !name.starts_with("zram") || self.zram.len() == 8 {
                 continue;
             }
@@ -1041,34 +1056,28 @@ impl Linux {
 
     /// Broadcom V3D (Raspberry Pi 4/5): utilization from the driver's
     /// per-queue runtimes (kernel 6.8+).
-    fn scan_v3d(&mut self, reg: &mut Registry) {
+    fn scan_v3d(&mut self, reg: &mut Registry, drm_cards: &[String]) {
         if self.v3d.is_some() {
             return;
         }
-        for card in sys::list_dir("/sys/class/drm") {
-            if !card.starts_with("card") || card.contains('-') {
-                continue;
-            }
+        for card in drm_cards {
             let dev = format!("/sys/class/drm/{card}/device");
             let drv = std::fs::read_link(format!("{dev}/driver")).ok();
             if drv.as_ref().and_then(|p| p.file_name()).and_then(|s| s.to_str()) != Some("v3d") {
                 continue;
             }
-            if let Some(f) = open(format!("{dev}/gpu_stats")) {
-                self.v3d = Some((f, None, reg.add("v0.u", 1)));
+            if let Some(file) = open(format!("{dev}/gpu_stats")) {
+                self.v3d = Some(V3dState { file, prev_ts: None, prev_run: Vec::with_capacity(8), cur_run: Vec::with_capacity(8), id: reg.add("v0.u", 1) });
                 return;
             }
         }
     }
 
-    fn scan_amd(&mut self, reg: &mut Registry) {
+    fn scan_amd(&mut self, reg: &mut Registry, drm_cards: &[String]) {
         if !self.amd.is_empty() {
             return;
         }
-        for card in sys::list_dir("/sys/class/drm") {
-            if !card.starts_with("card") || card.contains('-') {
-                continue;
-            }
+        for card in drm_cards {
             if self.amd.len() == 4 {
                 break;
             }
@@ -1114,11 +1123,11 @@ impl Linux {
         }
     }
 
-    fn scan_intel(&mut self, reg: &mut Registry) {
+    fn scan_intel(&mut self, reg: &mut Registry, drm_cards: &[String]) {
         if !self.intel.is_empty() {
             return;
         }
-        for p in parse::discover_intel_gpus(Path::new("/sys/class/drm")) {
+        for p in parse::discover_intel_gpus_in(Path::new("/sys/class/drm"), drm_cards) {
             let idx = self.intel.len();
             if let Some(g) = open_intel_gpu(&p, idx, reg) {
                 self.intel.push(g);
@@ -1257,7 +1266,7 @@ impl Linux {
     /// (wifi.rssi / wifi.noise, as macOS reports them through its helper).
     fn sample_wifi(&mut self, reg: &mut Registry, s: &mut Sample) {
         let mut b = [0u8; 1024];
-        let Some(text) = read_text(&self.f_wifi, &mut b) else { return };
+        let Some(text) = read_text_one(&self.f_wifi, &mut b) else { return };
         let Some((_, level, noise)) = parse::parse_wireless(text) else { return };
         let ids = *self.wifi_ids.get_or_insert_with(|| [reg.add("wifi.rssi", 1), reg.add("wifi.noise", 1)]);
         s.set(ids[0], level.round() as i64);
@@ -1284,20 +1293,27 @@ impl Linux {
                 && let Some(sp) = parse::cpu_split(&p, &st.total)
             {
                 host_split = Some(sp);
-                let busy_ticks: f64 = (0..8).filter(|&k| k != 3 && k != 4).map(|k| st.total[k].saturating_sub(p[k]) as f64).sum();
-                host_busy_us = busy_ticks * (1e6 / USER_HZ);
-            }
-            if st.ncores == self.ncores {
-                let mut busy = [0f64; MAX_CORES];
-                let mut nb = 0;
-                for i in 0..st.ncores {
-                    if let Some(sp) = parse::cpu_split(&self.cores_prev[i], &self.cores_cur[i]) {
-                        s.set_f(self.core_ids[i], 1, sp.busy);
-                        busy[nb] = sp.busy;
-                        nb += 1;
+                let mut busy_ticks = 0u64;
+                for (k, (&cur, &prev)) in st.total.iter().zip(&p).enumerate() {
+                    if k != 3 && k != 4 {
+                        busy_ticks = busy_ticks.saturating_add(cur.saturating_sub(prev));
                     }
                 }
-                if let Some((mx, n)) = parse::core_summary(busy[..nb].iter().copied()) {
+                host_busy_us = busy_ticks as f64 * (1e6 / USER_HZ);
+            }
+            if st.ncores == self.ncores {
+                let mut summary: Option<(f64, i64)> = None;
+                for i in 0..st.ncores {
+                    if let Some(b) = parse::cpu_busy(&self.cores_prev[i], &self.cores_cur[i]) {
+                        s.set_f(self.core_ids[i], 1, b);
+                        let (mx, n) = summary.get_or_insert((f64::NEG_INFINITY, 0));
+                        *mx = mx.max(b);
+                        if b >= parse::BUSY_CORE_PCT {
+                            *n += 1;
+                        }
+                    }
+                }
+                if let Some((mx, n)) = summary {
                     s.set_f(id.cmax, 10, mx);
                     s.set(id.cbusy, n);
                 }
@@ -1357,8 +1373,8 @@ impl Linux {
     fn sample_psi(&mut self, s: &mut Sample, buf: &mut [u8], dt: f64) {
         for k in 0..3 {
             let Some(text) = read_text_one(&self.f_psi[k], buf) else { continue };
-            let p = parse::parse_pressure(text);
-            for (j, cur) in [p.some_us, p.full_us].into_iter().enumerate() {
+            let (some_us, full_us) = parse::parse_pressure_totals(text);
+            for (j, cur) in [some_us, full_us].into_iter().enumerate() {
                 if let (Some(v), Some(pv)) = (cur, self.psi_prev[k][j])
                     && dt > 0.0
                 {
@@ -1458,13 +1474,13 @@ impl Linux {
     }
 
     fn sample_disk_net(&mut self, s: &mut Sample, buf: &mut [u8], dt: f64) {
-        if let Some(text) = read_text(&self.f_disk, buf) {
-            for d in parse::diskstats(text) {
-                let Some(ds) = self.disks.iter_mut().find(|x| x.name == d.name) else { continue };
-                if !ds.seen {
-                    continue;
-                }
-                let cur = [d.rd_sectors, d.wr_sectors, d.io_ms];
+        if self.disks.iter().any(|d| d.seen)
+            && let Some(text) = read_text(&self.f_disk, buf)
+        {
+            for line in text.split('\n') {
+                let Some((name, rest)) = parse::diskstat_name(line) else { continue };
+                let Some(ds) = self.disks.iter_mut().find(|x| x.seen && x.name == name) else { continue };
+                let Some(cur) = parse::parse_diskstat_rest(rest) else { continue };
                 if let Some(p) = ds.prev
                     && dt > 0.0
                 {
@@ -1475,13 +1491,14 @@ impl Linux {
                 ds.prev = Some(cur);
             }
         }
-        if let Some(text) = read_text(&self.f_net, buf) {
-            for n in parse::netdev(text) {
-                let Some(ns) = self.nets.iter_mut().find(|x| x.name == n.name) else { continue };
-                if !ns.seen {
-                    continue;
-                }
-                super::set_net(s, &ns.ids, &mut ns.prev, n.rx, n.tx, dt);
+        if self.nets.iter().any(|n| n.seen)
+            && let Some(text) = read_text(&self.f_net, buf)
+        {
+            for line in text.split('\n') {
+                let Some((name, rest)) = parse::netdev_name(line) else { continue };
+                let Some(ns) = self.nets.iter_mut().find(|x| x.seen && x.name == name) else { continue };
+                let Some((rx, tx)) = parse::parse_netdev_rest(rest) else { continue };
+                super::set_net(s, &ns.ids, &mut ns.prev, rx, tx, dt);
             }
         }
     }
@@ -1578,7 +1595,7 @@ impl Linux {
                 && let Some(f) = &a.metrics
             {
                 let mut mb = [0u8; 512];
-                let bytes = pread_all(f, &mut mb).unwrap_or(&[]);
+                let bytes = pread_one(f, &mut mb).unwrap_or(&[]);
                 if let Some(sp) = parse::parse_gpu_metrics_v2(bytes) {
                     if let Some(sock) = sp.socket {
                         pw = Some(sock);
@@ -1621,16 +1638,17 @@ impl Linux {
 
     /// Raspberry Pi: V3D GPU busy % and the firmware's under-voltage alarm.
     fn sample_pi(&mut self, s: &mut Sample) {
-        if let Some((f, prev, id)) = &mut self.v3d {
+        if let Some(v3d) = &mut self.v3d {
             let mut b = [0u8; 512];
-            let cur = pread_all(f, &mut b).and_then(|t| parse::parse_v3d_stats(std::str::from_utf8(t).ok()?));
-            if let (Some(p), Some(c)) = (prev.as_ref(), cur.as_ref())
-                && let Some(u) = parse::v3d_busy(p, c)
+            let cur_ts = pread_one(&v3d.file, &mut b).and_then(|t| parse::parse_v3d_stats_into(std::str::from_utf8(t).ok()?, &mut v3d.cur_run));
+            if let (Some(pts), Some(cts)) = (v3d.prev_ts, cur_ts)
+                && let Some(u) = parse::v3d_busy_slices(pts, &v3d.prev_run, cts, &v3d.cur_run)
             {
-                s.set(*id, u.round() as i64);
+                s.set(v3d.id, u.round() as i64);
             }
-            if cur.is_some() {
-                *prev = cur;
+            if cur_ts.is_some() {
+                v3d.prev_ts = cur_ts;
+                std::mem::swap(&mut v3d.prev_run, &mut v3d.cur_run);
             }
         }
         if let Some((f, id)) = &self.uv
