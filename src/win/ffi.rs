@@ -174,12 +174,52 @@ const _: () = {
     assert!(std::mem::size_of::<MIB_IF_ROW2>() == 1352);
     assert!(std::mem::size_of::<DISK_PERFORMANCE>() == 88);
     assert!(std::mem::size_of::<SERVICE_STATUS>() == 28);
+    assert!(std::mem::size_of::<SYSTEMTIME>() == 16);
+    assert!(std::mem::size_of::<DYNAMIC_TIME_ZONE_INFORMATION>() == 432);
 };
 
+pub const SystemPerformanceInformation: u32 = 2;
 pub const SystemProcessInformation: u32 = 5;
 pub const SystemProcessorPerformanceInformation: u32 = 8;
 pub const ProcessCommandLineInformation: u32 = 60;
 pub const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+
+/// KWAIT_REASON values indicating a thread is waiting on memory/paging I/O.
+pub const WAIT_FREE_PAGE: u32 = 1;
+pub const WAIT_PAGE_IN: u32 = 2;
+pub const WAIT_SUSPENDED: u32 = 5;
+pub const WAIT_WR_FREE_PAGE: u32 = 8;
+pub const WAIT_WR_PAGE_IN: u32 = 9;
+pub const WAIT_WR_PAGE_OUT: u32 = 19;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SYSTEMTIME {
+    pub wYear: u16,
+    pub wMonth: u16,
+    pub wDayOfWeek: u16,
+    pub wDay: u16,
+    pub wHour: u16,
+    pub wMinute: u16,
+    pub wSecond: u16,
+    pub wMilliseconds: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DYNAMIC_TIME_ZONE_INFORMATION {
+    pub Bias: i32,
+    pub StandardName: [u16; 32],
+    pub StandardDate: SYSTEMTIME,
+    pub StandardBias: i32,
+    pub DaylightName: [u16; 32],
+    pub DaylightDate: SYSTEMTIME,
+    pub DaylightBias: i32,
+    pub TimeZoneKeyName: [u16; 128],
+    pub DynamicDaylightTimeDisabled: u8,
+}
+
+pub const TIME_ZONE_ID_INVALID: u32 = u32::MAX;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -508,6 +548,7 @@ unsafe extern "system" {
     pub fn ReadFile(h: HANDLE, buf: *mut u8, n: u32, read: *mut u32, ov: *mut c_void) -> BOOL;
     pub fn WriteFile(h: HANDLE, buf: *const u8, n: u32, written: *mut u32, ov: *mut c_void) -> BOOL;
     pub fn FileTimeToLocalFileTime(ft: *const FILETIME, local: *mut FILETIME) -> BOOL;
+    pub fn GetDynamicTimeZoneInformation(info: *mut DYNAMIC_TIME_ZONE_INFORMATION) -> u32;
 }
 
 #[link(name = "advapi32")]

@@ -1,0 +1,1321 @@
+//! No-admin Windows hardware sensors, drive temperatures, Wi-Fi PHY stats,
+//! battery details, and paging counter helpers.
+//!
+//! Pure parsing/mapping logic and FFI struct layout assertions are compiled on
+//! every platform (under `test` on Unix) so unit tests run in Linux/macOS CI as
+//! well as on Windows. All Win32 optional DLLs (`wlanapi.dll`, `setupapi.dll`)
+//! are loaded dynamically from `System32` so headless Windows Server SKUs
+//! without Wireless LAN or battery drivers start cleanly.
+#![cfg_attr(not(windows), allow(dead_code))]
+
+use crate::collect::parse;
+use crate::sensors::{self, Battery};
+
+// ---------------------------------------------------------------- drive temperatures
+
+/// `CTL_CODE(FILE_DEVICE_MASS_STORAGE = 0x2d, 0x0500, METHOD_BUFFERED = 0, FILE_ANY_ACCESS = 0)`.
+pub(crate) const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+/// `STORAGE_QUERY_TYPE::PropertyStandardQuery`.
+pub(crate) const STORAGE_PROPERTY_STANDARD_QUERY: u32 = 0;
+/// `STORAGE_PROPERTY_ID::StorageDeviceTemperatureProperty` (52 in `winioctl.h`).
+pub(crate) const STORAGE_DEVICE_TEMPERATURE_PROPERTY: u32 = 52;
+/// `STORAGE_TEMPERATURE_VALUE_NOT_REPORTED` (`0x8000` as signed `i16`).
+pub(crate) const STORAGE_TEMPERATURE_VALUE_NOT_REPORTED: i16 = i16::MIN;
+
+pub(crate) const MAX_DRIVE_TEMP_SENSORS: usize = 16;
+
+/// `STORAGE_PROPERTY_QUERY` from `winioctl.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct StoragePropertyQuery {
+    pub property_id: u32,
+    pub query_type: u32,
+    pub additional_parameters: [u8; 1],
+}
+
+/// `STORAGE_TEMPERATURE_INFO` from `winioctl.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct StorageTemperatureInfo {
+    pub index: u16,
+    pub temperature: i16,
+    pub over_threshold: i16,
+    pub under_threshold: i16,
+    pub over_threshold_changeable: u8,
+    pub under_threshold_changeable: u8,
+    pub event_generated: u8,
+    pub reserved0: u8,
+    pub reserved1: u32,
+}
+
+/// Fixed header of `STORAGE_TEMPERATURE_DATA_DESCRIPTOR` before `TemperatureInfo[]`.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct StorageTemperatureDataDescriptorHeader {
+    pub version: u32,
+    pub size: u32,
+    pub critical_temperature: i16,
+    pub warning_temperature: i16,
+    pub info_count: u16,
+    pub reserved0: [u8; 2],
+    pub reserved1: [u32; 2],
+}
+
+/// `STORAGE_TEMPERATURE_DATA_DESCRIPTOR` with `TemperatureInfo[ANYSIZE_ARRAY]` from `winioctl.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct StorageTemperatureDataDescriptor {
+    pub version: u32,
+    pub size: u32,
+    pub critical_temperature: i16,
+    pub warning_temperature: i16,
+    pub info_count: u16,
+    pub reserved0: [u8; 2],
+    pub reserved1: [u32; 2],
+    pub temperature_info: [StorageTemperatureInfo; 1],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DriveTempSensor {
+    pub index: u16,
+    pub temp_c: f64,
+    pub over_threshold_c: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct DriveTemps {
+    pub critical_c: Option<f64>,
+    pub warning_c: Option<f64>,
+    pub sensors: Vec<DriveTempSensor>,
+}
+
+impl DriveTemps {
+    /// Primary temperature for `t.<disk>`: sensor 0 (composite) when present,
+    /// else the first valid sensor.
+    pub(crate) fn primary_temp(&self) -> Option<f64> {
+        self.sensors.iter().find(|s| s.index == 0).or_else(|| self.sensors.first()).map(|s| s.temp_c)
+    }
+
+    /// Append `"drives"` sensor rows for this disk to `out`.
+    pub(crate) fn write_sensors(&self, disk_name: &str, out: &mut String) {
+        for s in &self.sensors {
+            let label = if s.index == 0 { format!("{disk_name} Composite") } else { format!("{disk_name} Sensor {}", s.index) };
+            let max = self.critical_c.or(s.over_threshold_c);
+            sensors::write_row(out, "drives", &label, "C", Some(s.temp_c), max);
+        }
+    }
+}
+
+/// Validate a signed drive temperature reading (°C). Rejects the SDK sentinel
+/// `0x8000` (`i16::MIN`), zero (often left zeroed by drivers for unpopulated
+/// slots), and physically implausible readings (`<= -40` or `> 150`).
+pub(crate) fn valid_drive_temp(raw: i16) -> Option<f64> {
+    if raw == STORAGE_TEMPERATURE_VALUE_NOT_REPORTED || raw == 0 || raw <= -40 || raw > 150 {
+        return None;
+    }
+    Some(f64::from(raw))
+}
+
+/// Validate a drive warning/critical temperature threshold (°C).
+pub(crate) fn valid_drive_threshold(raw: i16) -> Option<f64> {
+    if raw == STORAGE_TEMPERATURE_VALUE_NOT_REPORTED || raw <= 0 || raw > 150 {
+        return None;
+    }
+    Some(f64::from(raw))
+}
+
+fn le_u16(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
+fn le_i16(b: &[u8], off: usize) -> i16 {
+    i16::from_le_bytes([b[off], b[off + 1]])
+}
+
+fn le_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+/// Parse a raw `STORAGE_TEMPERATURE_DATA_DESCRIPTOR` buffer returned by
+/// `IOCTL_STORAGE_QUERY_PROPERTY` (`StorageDeviceTemperatureProperty`).
+/// Bounds `InfoCount` against `bytes.len()` and filters out invalid sensors.
+pub(crate) fn parse_storage_temperature_descriptor(bytes: &[u8]) -> Option<DriveTemps> {
+    const HDR: usize = std::mem::size_of::<StorageTemperatureDataDescriptorHeader>();
+    const ENTRY: usize = std::mem::size_of::<StorageTemperatureInfo>();
+    if bytes.len() < HDR {
+        return None;
+    }
+    let critical_c = valid_drive_threshold(le_i16(bytes, 8));
+    let warning_c = valid_drive_threshold(le_i16(bytes, 10));
+    let info_count = le_u16(bytes, 12) as usize;
+    let avail = (bytes.len() - HDR) / ENTRY;
+    let count = info_count.min(avail).min(MAX_DRIVE_TEMP_SENSORS);
+
+    let mut sensors = Vec::with_capacity(count);
+    for i in 0..count {
+        let base = HDR + i * ENTRY;
+        let index = le_u16(bytes, base);
+        let temp_raw = le_i16(bytes, base + 2);
+        let over_raw = le_i16(bytes, base + 4);
+        if let Some(temp_c) = valid_drive_temp(temp_raw) {
+            sensors.push(DriveTempSensor { index, temp_c, over_threshold_c: valid_drive_threshold(over_raw) });
+        }
+    }
+    if sensors.is_empty() {
+        return None;
+    }
+    Some(DriveTemps { critical_c, warning_c, sensors })
+}
+
+// ---------------------------------------------------------------- Wi-Fi (wlanapi.dll)
+
+pub(crate) const WLAN_MAX_NAME_LENGTH: usize = 256;
+pub(crate) const WLAN_INTERFACE_STATE_CONNECTED: u32 = 1;
+pub(crate) const WLAN_INTF_OPCODE_CURRENT_CONNECTION: u32 = 7;
+pub(crate) const WLAN_INTF_OPCODE_RSSI: u32 = 0x1000_0102;
+pub(crate) const ERROR_INVALID_HANDLE: u32 = 6;
+pub(crate) const ERROR_SERVICE_NOT_ACTIVE: u32 = 1062;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct Guid {
+    pub d1: u32,
+    pub d2: u16,
+    pub d3: u16,
+    pub d4: [u8; 8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct WlanInterfaceInfo {
+    pub interface_guid: Guid,
+    pub description: [u16; WLAN_MAX_NAME_LENGTH],
+    pub state: u32,
+}
+
+#[repr(C)]
+pub(crate) struct WlanInterfaceInfoList {
+    pub num_items: u32,
+    pub index: u32,
+    pub items: [WlanInterfaceInfo; 1],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Dot11Ssid {
+    pub ssid_length: u32,
+    pub ssid: [u8; 32],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WlanAssociationAttributes {
+    pub dot11_ssid: Dot11Ssid,
+    pub dot11_bss_type: u32,
+    pub dot11_bssid: [u8; 6],
+    pub dot11_phy_type: u32,
+    pub dot11_phy_index: u32,
+    pub wlan_signal_quality: u32,
+    pub rx_rate: u32,
+    pub tx_rate: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WlanSecurityAttributes {
+    pub security_enabled: i32,
+    pub one_x_enabled: i32,
+    pub dot11_auth_algorithm: u32,
+    pub dot11_cipher_algorithm: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct WlanConnectionAttributes {
+    pub is_state: u32,
+    pub wlan_connection_mode: u32,
+    pub profile_name: [u16; WLAN_MAX_NAME_LENGTH],
+    pub association: WlanAssociationAttributes,
+    pub security: WlanSecurityAttributes,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct WifiSample {
+    pub rssi_dbm: Option<i32>,
+    pub rate_mbps: Option<f64>,
+}
+
+/// Convert Windows `WLAN_SIGNAL_QUALITY` (`0..=100`) to dBm using Microsoft's
+/// documented linear mapping: `0` -> `-100` dBm, `100` -> `-50` dBm
+/// (`quality / 2 - 100`).
+pub(crate) fn wlan_quality_to_dbm(quality: u32) -> Option<i32> {
+    (quality <= 100).then(|| (quality as i32) / 2 - 100)
+}
+
+/// Accept a direct RSSI reading from `wlan_intf_opcode_rssi` when plausible.
+pub(crate) fn valid_rssi_dbm(rssi: i32) -> Option<i32> {
+    (-120..=-1).contains(&rssi).then_some(rssi)
+}
+
+/// Convert `ulTxRate` / `ulRxRate` (kbps) to Mb/s (`wifi.rate`). Prefers
+/// `tx_kbps` when positive, falling back to `rx_kbps`.
+pub(crate) fn wlan_rate_mbps(tx_kbps: u32, rx_kbps: u32) -> Option<f64> {
+    let kbps = if tx_kbps > 0 { tx_kbps } else { rx_kbps };
+    if kbps == 0 || kbps > 100_000_000 {
+        return None;
+    }
+    Some(f64::from(kbps) / 1000.0)
+}
+
+/// Combine `WLAN_CONNECTION_ATTRIBUTES` and optional `wlan_intf_opcode_rssi`
+/// into a `WifiSample`. Returns `None` unless the interface is connected and
+/// reports at least one valid field.
+pub(crate) fn resolve_wifi_sample(state: u32, rssi_opcode: Option<i32>, signal_quality: u32, tx_kbps: u32, rx_kbps: u32) -> Option<WifiSample> {
+    if state != WLAN_INTERFACE_STATE_CONNECTED {
+        return None;
+    }
+    let rssi_dbm = rssi_opcode.and_then(valid_rssi_dbm).or_else(|| wlan_quality_to_dbm(signal_quality));
+    let rate_mbps = wlan_rate_mbps(tx_kbps, rx_kbps);
+    (rssi_dbm.is_some() || rate_mbps.is_some()).then_some(WifiSample { rssi_dbm, rate_mbps })
+}
+
+// ---------------------------------------------------------------- Battery (SetupAPI + IOCTL_BATTERY_*)
+
+/// `GUID_DEVICE_BATTERY` (`{72631e54-78a4-11d0-bcf7-00aa00b7b32a}`) from `poclass.h`.
+pub(crate) const GUID_DEVICE_BATTERY: Guid = Guid { d1: 0x7263_1e54, d2: 0x78a4, d3: 0x11d0, d4: [0xbc, 0xf7, 0x00, 0xaa, 0x00, 0xb7, 0xb3, 0x2a] };
+
+pub(crate) const DIGCF_PRESENT: u32 = 0x0000_0002;
+pub(crate) const DIGCF_DEVICEINTERFACE: u32 = 0x0000_0010;
+
+/// `CTL_CODE(FILE_DEVICE_BATTERY = 0x29, 0x10..=0x13, METHOD_BUFFERED = 0, FILE_READ_ACCESS = 1)`.
+pub(crate) const IOCTL_BATTERY_QUERY_TAG: u32 = 0x0029_4040;
+pub(crate) const IOCTL_BATTERY_QUERY_INFORMATION: u32 = 0x0029_4044;
+pub(crate) const IOCTL_BATTERY_QUERY_STATUS: u32 = 0x0029_404C;
+
+pub(crate) const BATTERY_INFORMATION_LEVEL: u32 = 0;
+pub(crate) const BATTERY_TEMPERATURE_LEVEL: u32 = 2;
+pub(crate) const BATTERY_ESTIMATED_TIME_LEVEL: u32 = 3;
+
+pub(crate) const BATTERY_SYSTEM_BATTERY: u32 = 0x8000_0000;
+pub(crate) const BATTERY_CAPACITY_RELATIVE: u32 = 0x4000_0000;
+pub(crate) const BATTERY_UNKNOWN_CAPACITY: u32 = 0xFFFF_FFFF;
+pub(crate) const BATTERY_UNKNOWN_TIME: u32 = 0xFFFF_FFFF;
+pub(crate) const BATTERY_UNKNOWN_VOLTAGE: u32 = 0xFFFF_FFFF;
+pub(crate) const BATTERY_UNKNOWN_RATE: i32 = i32::MIN;
+
+pub(crate) const BATTERY_POWER_ON_LINE: u32 = 0x0000_0001;
+pub(crate) const BATTERY_DISCHARGING: u32 = 0x0000_0002;
+pub(crate) const BATTERY_CHARGING: u32 = 0x0000_0004;
+
+/// `SP_DEVICE_INTERFACE_DATA` from `SetupAPI.h` (8-byte packed on 64-bit).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SpDeviceInterfaceData {
+    pub cb_size: u32,
+    pub interface_class_guid: Guid,
+    pub flags: u32,
+    pub reserved: usize,
+}
+
+/// `SP_DEVICE_INTERFACE_DETAIL_DATA_W` header from `SetupAPI.h` (8-byte packed on 64-bit).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SpDeviceInterfaceDetailDataW {
+    pub cb_size: u32,
+    pub device_path: [u16; 1],
+}
+
+/// `BATTERY_QUERY_INFORMATION` from `poclass.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BatteryQueryInformation {
+    pub battery_tag: u32,
+    pub information_level: u32,
+    pub at_rate: u32,
+}
+
+/// `BATTERY_INFORMATION` from `poclass.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct BatteryInformation {
+    pub capabilities: u32,
+    pub technology: u8,
+    pub reserved: [u8; 3],
+    pub chemistry: [u8; 4],
+    pub designed_capacity: u32,
+    pub full_charged_capacity: u32,
+    pub default_alert1: u32,
+    pub default_alert2: u32,
+    pub critical_bias: u32,
+    pub cycle_count: u32,
+}
+
+/// `BATTERY_WAIT_STATUS` from `poclass.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BatteryWaitStatus {
+    pub battery_tag: u32,
+    pub timeout: u32,
+    pub power_state: u32,
+    pub low_capacity: u32,
+    pub high_capacity: u32,
+}
+
+/// `BATTERY_STATUS` from `poclass.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct BatteryStatus {
+    pub power_state: u32,
+    pub capacity: u32,
+    pub voltage: u32,
+    pub rate: i32,
+}
+
+/// Snapshot from `GetSystemPowerStatus` used as fallback when battery IOCTLs
+/// are unavailable or omit fields.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SystemPowerFallback {
+    pub ac_line: u8,
+    pub battery_flag: u8,
+    pub life_pct: u8,
+    pub life_secs: u32,
+}
+
+/// Build a `sensors::Battery` from optional `IOCTL_BATTERY_*` responses and an
+/// optional `GetSystemPowerStatus` fallback.
+pub(crate) fn build_battery(
+    info: Option<&BatteryInformation>,
+    status: Option<&BatteryStatus>,
+    temp_dk: Option<u32>,
+    est_secs: Option<u32>,
+    ps: Option<SystemPowerFallback>,
+) -> Option<Battery> {
+    let mut b = Battery::default();
+    let relative = info.is_some_and(|i| (i.capabilities & BATTERY_CAPACITY_RELATIVE) != 0);
+
+    let full_raw = info.map(|i| i.full_charged_capacity).filter(|&v| v > 0 && v != BATTERY_UNKNOWN_CAPACITY);
+    let design_raw = info.map(|i| i.designed_capacity).filter(|&v| v > 0 && v != BATTERY_UNKNOWN_CAPACITY);
+    let cap_raw = status.map(|s| s.capacity).filter(|&v| v != BATTERY_UNKNOWN_CAPACITY);
+
+    if let (Some(full), Some(design)) = (full_raw, design_raw) {
+        let health = 100.0 * f64::from(full) / f64::from(design);
+        if health > 0.0 && health <= 200.0 {
+            b.health = Some(health);
+        }
+    }
+    if !relative {
+        b.full_wh = full_raw.map(|v| f64::from(v) / 1000.0);
+        b.design_wh = design_raw.map(|v| f64::from(v) / 1000.0);
+    }
+    if let Some(i) = info
+        && i.cycle_count > 0
+    {
+        b.cycles = Some(f64::from(i.cycle_count));
+    }
+
+    if let (Some(cap), Some(full)) = (cap_raw, full_raw) {
+        b.pct = Some((100.0 * f64::from(cap) / f64::from(full)).clamp(0.0, 100.0));
+    } else if let Some(p) = ps
+        && p.life_pct <= 100
+    {
+        b.pct = Some(f64::from(p.life_pct));
+    }
+
+    if let Some(st) = status {
+        b.state = if (st.power_state & BATTERY_CHARGING) != 0 {
+            "charging"
+        } else if (st.power_state & BATTERY_DISCHARGING) != 0 {
+            "discharging"
+        } else if (st.power_state & BATTERY_POWER_ON_LINE) != 0 {
+            if b.pct.is_some_and(|p| p >= 99.5) { "full" } else { "not charging" }
+        } else {
+            ""
+        };
+        if st.voltage > 0 && st.voltage != BATTERY_UNKNOWN_VOLTAGE {
+            let v = f64::from(st.voltage) / 1000.0;
+            if v > 0.0 && v < 100.0 {
+                b.volts = Some(v);
+            }
+        }
+        if !relative && st.rate != BATTERY_UNKNOWN_RATE {
+            let mut w = f64::from(st.rate) / 1000.0;
+            if (b.state == "discharging" && w > 0.0) || (b.state == "charging" && w < 0.0) {
+                w = -w;
+            }
+            if w.abs() < 1000.0 {
+                b.watts = Some(w);
+                if let Some(v) = b.volts
+                    && v > 0.5
+                {
+                    b.amps = Some(w / v);
+                }
+            }
+        }
+    }
+
+    if b.state.is_empty()
+        && let Some(p) = ps
+    {
+        b.state = if (p.battery_flag & 8) != 0 {
+            "charging"
+        } else if p.ac_line == 0 {
+            "discharging"
+        } else if p.ac_line == 1 {
+            if b.pct.is_some_and(|pct| pct >= 99.5) { "full" } else { "on AC" }
+        } else {
+            ""
+        };
+    }
+
+    // BatteryTemperature returns tenths of a Kelvin (e.g. 3000 = 26.85 C).
+    if let Some(dk) = temp_dk.filter(|&v| v > 0) {
+        let c = f64::from(dk) / 10.0 - 273.15;
+        if c > -40.0 && c < 150.0 {
+            b.temp = Some(c);
+        }
+    }
+
+    if let Some(secs) = est_secs.filter(|&s| s > 0 && s != BATTERY_UNKNOWN_TIME) {
+        b.minutes = Some(f64::from(secs) / 60.0);
+    } else if let Some(p) = ps
+        && p.ac_line == 0
+        && p.life_secs > 0
+        && p.life_secs != u32::MAX
+    {
+        b.minutes = Some(f64::from(p.life_secs) / 60.0);
+    } else if !relative
+        && let (Some(cap), Some(w)) = (cap_raw, b.watts)
+        && w.abs() > 0.05
+    {
+        let rem_wh = f64::from(cap) / 1000.0;
+        let full_wh = b.full_wh.unwrap_or(rem_wh);
+        b.minutes = Some(60.0 * (if w < 0.0 { rem_wh } else { (full_wh - rem_wh).max(0.0) }) / w.abs());
+    }
+
+    (b.pct.is_some() || !b.state.is_empty()).then_some(b)
+}
+
+// ---------------------------------------------------------------- SystemPerformanceInformation
+
+/// Offset of `PageReadCount` (`ULONG`) in `SYSTEM_PERFORMANCE_INFORMATION`.
+pub(crate) const SYS_PERF_PAGE_READ_COUNT_OFF: usize = 0x50;
+/// Offset of `DirtyPagesWriteCount` (`ULONG`) in `SYSTEM_PERFORMANCE_INFORMATION`.
+pub(crate) const SYS_PERF_DIRTY_PAGES_WRITE_COUNT_OFF: usize = 0x60;
+/// Minimum byte length needed to read both paging counters safely.
+pub(crate) const SYS_PERF_MIN_BYTES: usize = 0x64;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SysPerfCounters {
+    /// Hard page faults resolved from disk (`\Memory\Pages Input/sec`, pages).
+    pub page_read_count: u32,
+    /// Dirty pages written to the pagefile (`\Memory\Pages Output/sec`, pages).
+    pub dirty_pages_write_count: u32,
+}
+
+/// Extract `PageReadCount` and `DirtyPagesWriteCount` from a raw
+/// `SYSTEM_PERFORMANCE_INFORMATION` buffer. Resilient to trailing struct growth
+/// across Windows 10/11/Server builds.
+pub(crate) fn parse_sys_perf_info(bytes: &[u8]) -> Option<SysPerfCounters> {
+    if bytes.len() < SYS_PERF_MIN_BYTES {
+        return None;
+    }
+    Some(SysPerfCounters {
+        page_read_count: le_u32(bytes, SYS_PERF_PAGE_READ_COUNT_OFF),
+        dirty_pages_write_count: le_u32(bytes, SYS_PERF_DIRTY_PAGES_WRITE_COUNT_OFF),
+    })
+}
+
+/// Compute `(majflt_per_s, swap_out_per_s)` in pages/s (2 significant digits)
+/// from two consecutive `SYSTEM_PERFORMANCE_INFORMATION` snapshots.
+/// Uses 32-bit `wrapping_sub` because NT's counters are `ULONG`.
+pub(crate) fn paging_rates(prev: SysPerfCounters, cur: SysPerfCounters, dt_s: f64) -> Option<(f64, f64)> {
+    if dt_s <= 0.0 || !dt_s.is_finite() {
+        return None;
+    }
+    let majflt = parse::sig(f64::from(cur.page_read_count.wrapping_sub(prev.page_read_count)) / dt_s, 2);
+    let swap_out = parse::sig(f64::from(cur.dirty_pages_write_count.wrapping_sub(prev.dirty_pages_write_count)) / dt_s, 2);
+    Some((majflt, swap_out))
+}
+
+// ---------------------------------------------------------------- compile-time layout assertions
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<StoragePropertyQuery>() == 12);
+    assert!(std::mem::offset_of!(StoragePropertyQuery, property_id) == 0);
+    assert!(std::mem::offset_of!(StoragePropertyQuery, query_type) == 4);
+    assert!(std::mem::offset_of!(StoragePropertyQuery, additional_parameters) == 8);
+
+    assert!(std::mem::size_of::<StorageTemperatureInfo>() == 16);
+    assert!(std::mem::offset_of!(StorageTemperatureInfo, index) == 0);
+    assert!(std::mem::offset_of!(StorageTemperatureInfo, temperature) == 2);
+    assert!(std::mem::offset_of!(StorageTemperatureInfo, over_threshold) == 4);
+    assert!(std::mem::offset_of!(StorageTemperatureInfo, under_threshold) == 6);
+    assert!(std::mem::offset_of!(StorageTemperatureInfo, over_threshold_changeable) == 8);
+    assert!(std::mem::offset_of!(StorageTemperatureInfo, under_threshold_changeable) == 9);
+    assert!(std::mem::offset_of!(StorageTemperatureInfo, event_generated) == 10);
+
+    assert!(std::mem::size_of::<StorageTemperatureDataDescriptorHeader>() == 24);
+    assert!(std::mem::size_of::<StorageTemperatureDataDescriptor>() == 40);
+    assert!(std::mem::offset_of!(StorageTemperatureDataDescriptor, critical_temperature) == 8);
+    assert!(std::mem::offset_of!(StorageTemperatureDataDescriptor, warning_temperature) == 10);
+    assert!(std::mem::offset_of!(StorageTemperatureDataDescriptor, info_count) == 12);
+    assert!(std::mem::offset_of!(StorageTemperatureDataDescriptor, temperature_info) == 24);
+
+    assert!(std::mem::size_of::<WlanInterfaceInfo>() == 532);
+    assert!(std::mem::offset_of!(WlanInterfaceInfo, interface_guid) == 0);
+    assert!(std::mem::offset_of!(WlanInterfaceInfo, description) == 16);
+    assert!(std::mem::offset_of!(WlanInterfaceInfo, state) == 528);
+    assert!(std::mem::size_of::<WlanInterfaceInfoList>() == 540);
+    assert!(std::mem::offset_of!(WlanInterfaceInfoList, items) == 8);
+
+    assert!(std::mem::size_of::<Dot11Ssid>() == 36);
+    assert!(std::mem::size_of::<WlanAssociationAttributes>() == 68);
+    assert!(std::mem::offset_of!(WlanAssociationAttributes, dot11_bss_type) == 36);
+    assert!(std::mem::offset_of!(WlanAssociationAttributes, dot11_bssid) == 40);
+    assert!(std::mem::offset_of!(WlanAssociationAttributes, dot11_phy_type) == 48);
+    assert!(std::mem::offset_of!(WlanAssociationAttributes, wlan_signal_quality) == 56);
+    assert!(std::mem::offset_of!(WlanAssociationAttributes, rx_rate) == 60);
+    assert!(std::mem::offset_of!(WlanAssociationAttributes, tx_rate) == 64);
+
+    assert!(std::mem::size_of::<WlanConnectionAttributes>() == 604);
+    assert!(std::mem::offset_of!(WlanConnectionAttributes, is_state) == 0);
+    assert!(std::mem::offset_of!(WlanConnectionAttributes, wlan_connection_mode) == 4);
+    assert!(std::mem::offset_of!(WlanConnectionAttributes, profile_name) == 8);
+    assert!(std::mem::offset_of!(WlanConnectionAttributes, association) == 520);
+    assert!(std::mem::offset_of!(WlanConnectionAttributes, security) == 588);
+
+    assert!(std::mem::size_of::<SpDeviceInterfaceData>() == 32);
+    assert!(std::mem::offset_of!(SpDeviceInterfaceData, cb_size) == 0);
+    assert!(std::mem::offset_of!(SpDeviceInterfaceData, interface_class_guid) == 4);
+    assert!(std::mem::offset_of!(SpDeviceInterfaceData, flags) == 20);
+    assert!(std::mem::offset_of!(SpDeviceInterfaceData, reserved) == 24);
+    assert!(std::mem::size_of::<SpDeviceInterfaceDetailDataW>() == 8);
+    assert!(std::mem::offset_of!(SpDeviceInterfaceDetailDataW, cb_size) == 0);
+    assert!(std::mem::offset_of!(SpDeviceInterfaceDetailDataW, device_path) == 4);
+
+    assert!(std::mem::size_of::<BatteryQueryInformation>() == 12);
+    assert!(std::mem::size_of::<BatteryInformation>() == 36);
+    assert!(std::mem::offset_of!(BatteryInformation, designed_capacity) == 12);
+    assert!(std::mem::offset_of!(BatteryInformation, full_charged_capacity) == 16);
+    assert!(std::mem::offset_of!(BatteryInformation, cycle_count) == 32);
+    assert!(std::mem::size_of::<BatteryWaitStatus>() == 20);
+    assert!(std::mem::size_of::<BatteryStatus>() == 16);
+    assert!(std::mem::offset_of!(BatteryStatus, power_state) == 0);
+    assert!(std::mem::offset_of!(BatteryStatus, capacity) == 4);
+    assert!(std::mem::offset_of!(BatteryStatus, voltage) == 8);
+    assert!(std::mem::offset_of!(BatteryStatus, rate) == 12);
+};
+
+// ---------------------------------------------------------------- Windows runtime
+
+#[cfg(windows)]
+mod imp {
+    use super::*;
+    use crate::sys::dlsym as sym;
+    use crate::win::Handle;
+    use crate::win::ffi::{
+        BOOL, CreateFileW, DeviceIoControl, FILE_SHARE_READ, FILE_SHARE_WRITE, FreeLibrary, GENERIC_READ, HANDLE, HMODULE, INVALID_HANDLE_VALUE,
+        LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, NtQuerySystemInformation, OPEN_EXISTING, STATUS_INFO_LENGTH_MISMATCH, SystemPerformanceInformation,
+    };
+    use std::ffi::c_void;
+
+    /// Query `StorageDeviceTemperatureProperty` on an already-open
+    /// `\\.\PhysicalDriveN` handle (opened with `dwDesiredAccess = 0`: no
+    /// administrator rights needed).
+    pub(crate) fn query_drive_temps(h: HANDLE) -> Option<DriveTemps> {
+        let mut query =
+            StoragePropertyQuery { property_id: STORAGE_DEVICE_TEMPERATURE_PROPERTY, query_type: STORAGE_PROPERTY_STANDARD_QUERY, additional_parameters: [0] };
+        // 288 bytes: 24-byte header + up to 16 StorageTemperatureInfo entries.
+        let mut buf = [0u32; 72];
+        let mut ret = 0u32;
+        // SAFETY: query and buf are valid, properly aligned buffers of the passed sizes.
+        let ok = unsafe {
+            DeviceIoControl(
+                h,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                (&mut query as *mut StoragePropertyQuery).cast(),
+                std::mem::size_of::<StoragePropertyQuery>() as u32,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * 4) as u32,
+                &mut ret,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let n = (ret as usize).min(buf.len() * 4);
+        // SAFETY: buf holds buf.len()*4 initialized bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
+        parse_storage_temperature_descriptor(bytes)
+    }
+
+    /// Query `NtQuerySystemInformation(SystemPerformanceInformation)` for
+    /// hard page fault and pagefile write counters (no administrator rights).
+    pub(crate) fn query_sys_perf_info(buf: &mut Vec<u64>) -> Option<SysPerfCounters> {
+        if buf.len() < 64 {
+            buf.resize(64, 0);
+        }
+        let mut ret = 0u32;
+        for _ in 0..2 {
+            let bytes_len = (buf.len() * 8) as u32;
+            // SAFETY: buf holds bytes_len bytes, 8-aligned.
+            let st = unsafe { NtQuerySystemInformation(SystemPerformanceInformation, buf.as_mut_ptr().cast(), bytes_len, &mut ret) };
+            if st == STATUS_INFO_LENGTH_MISMATCH && ret > bytes_len && ret <= 8192 {
+                buf.resize((ret as usize).div_ceil(8), 0);
+                continue;
+            }
+            if st != 0 {
+                return None;
+            }
+            let n = if ret > 0 { (ret as usize).min(buf.len() * 8) } else { buf.len() * 8 };
+            // SAFETY: buf holds n initialized bytes.
+            let slice = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
+            return parse_sys_perf_info(slice);
+        }
+        None
+    }
+
+    // ---- wlanapi.dll
+
+    type FnWlanOpenHandle = unsafe extern "system" fn(u32, *mut c_void, *mut u32, *mut HANDLE) -> u32;
+    type FnWlanCloseHandle = unsafe extern "system" fn(HANDLE, *mut c_void) -> u32;
+    type FnWlanFreeMemory = unsafe extern "system" fn(*mut c_void);
+    type FnWlanEnumInterfaces = unsafe extern "system" fn(HANDLE, *mut c_void, *mut *mut WlanInterfaceInfoList) -> u32;
+    type FnWlanQueryInterface = unsafe extern "system" fn(HANDLE, *const Guid, u32, *mut c_void, *mut u32, *mut *mut c_void, *mut u32) -> u32;
+
+    #[derive(Clone, Copy)]
+    struct WlanFns {
+        open_handle: FnWlanOpenHandle,
+        close_handle: FnWlanCloseHandle,
+        free_memory: FnWlanFreeMemory,
+        enum_interfaces: FnWlanEnumInterfaces,
+        query_interface: FnWlanQueryInterface,
+    }
+
+    /// RAII guard ensuring every `wlanapi.dll` allocation is freed via `WlanFreeMemory`.
+    struct WlanMem {
+        free: FnWlanFreeMemory,
+        ptr: *mut c_void,
+    }
+
+    impl Drop for WlanMem {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                // SAFETY: ptr was allocated by WlanEnumInterfaces/WlanQueryInterface.
+                unsafe { (self.free)(self.ptr) };
+            }
+        }
+    }
+
+    /// Dynamically loaded `wlanapi.dll` reader for Wi-Fi RSSI and link rate.
+    /// Gracefully stays inactive on headless Server SKUs or when WLAN AutoConfig
+    /// (`WlanSvc`) is stopped; retries opening the service handle only on rescan.
+    pub(crate) struct WinWifi {
+        dll: HMODULE,
+        fns: Option<WlanFns>,
+        handle: HANDLE,
+        dll_missing: bool,
+    }
+
+    impl Default for WinWifi {
+        fn default() -> Self {
+            Self { dll: std::ptr::null_mut(), fns: None, handle: std::ptr::null_mut(), dll_missing: false }
+        }
+    }
+
+    impl Drop for WinWifi {
+        fn drop(&mut self) {
+            self.close_handle();
+            if !self.dll.is_null() {
+                // SAFETY: dll came from LoadLibraryExW in load_dll.
+                unsafe { FreeLibrary(self.dll) };
+                self.dll = std::ptr::null_mut();
+            }
+        }
+    }
+
+    impl WinWifi {
+        fn close_handle(&mut self) {
+            if !self.handle.is_null()
+                && let Some(fns) = self.fns
+            {
+                // SAFETY: handle came from WlanOpenHandle and is closed once.
+                unsafe { (fns.close_handle)(self.handle, std::ptr::null_mut()) };
+            }
+            self.handle = std::ptr::null_mut();
+        }
+
+        fn ensure_dll(&mut self) -> Option<WlanFns> {
+            if let Some(fns) = self.fns {
+                return Some(fns);
+            }
+            if self.dll_missing {
+                return None;
+            }
+            let name = crate::win::wide("wlanapi.dll");
+            // SAFETY: NUL-terminated DLL name searched in System32 only.
+            let dll = unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+            if dll.is_null() {
+                self.dll_missing = true;
+                return None;
+            }
+            // SAFETY: dll is a live wlanapi.dll module; signatures match wlanapi.h.
+            let fns = unsafe {
+                Some(WlanFns {
+                    open_handle: sym(dll, c"WlanOpenHandle")?,
+                    close_handle: sym(dll, c"WlanCloseHandle")?,
+                    free_memory: sym(dll, c"WlanFreeMemory")?,
+                    enum_interfaces: sym(dll, c"WlanEnumInterfaces")?,
+                    query_interface: sym(dll, c"WlanQueryInterface")?,
+                })
+            };
+            match fns {
+                Some(f) => {
+                    self.dll = dll;
+                    self.fns = Some(f);
+                    Some(f)
+                }
+                None => {
+                    // SAFETY: dll was loaded above and is not stored.
+                    unsafe { FreeLibrary(dll) };
+                    self.dll_missing = true;
+                    None
+                }
+            }
+        }
+
+        /// Attempt to load `wlanapi.dll` and open a client handle. Called at
+        /// startup and again on the 60 s rescan if `WlanSvc` was previously down.
+        pub(crate) fn try_open(&mut self) {
+            if !self.handle.is_null() {
+                return;
+            }
+            let Some(fns) = self.ensure_dll() else { return };
+            let mut negotiated = 0u32;
+            let mut h: HANDLE = std::ptr::null_mut();
+            // SAFETY: client version 2 (Vista+); valid out-pointers.
+            let rc = unsafe { (fns.open_handle)(2, std::ptr::null_mut(), &mut negotiated, &mut h) };
+            if rc == 0 && !h.is_null() {
+                self.handle = h;
+            }
+        }
+
+        /// Read RSSI (dBm) and link rate (Mb/s) from the first connected Wi-Fi
+        /// interface. Returns `None` when WLAN is unavailable or disconnected.
+        pub(crate) fn sample(&mut self) -> Option<WifiSample> {
+            let fns = self.fns?;
+            if self.handle.is_null() {
+                return None;
+            }
+            let mut list_ptr: *mut WlanInterfaceInfoList = std::ptr::null_mut();
+            // SAFETY: self.handle is a live WLAN handle.
+            let rc = unsafe { (fns.enum_interfaces)(self.handle, std::ptr::null_mut(), &mut list_ptr) };
+            if rc != 0 || list_ptr.is_null() {
+                if rc == ERROR_SERVICE_NOT_ACTIVE || rc == ERROR_INVALID_HANDLE {
+                    self.close_handle();
+                }
+                return None;
+            }
+            let _list_guard = WlanMem { free: fns.free_memory, ptr: list_ptr.cast() };
+            // SAFETY: list_ptr is non-null and holds dwNumberOfItems entries.
+            let num = (unsafe { (*list_ptr).num_items } as usize).min(64);
+            let items = unsafe { std::slice::from_raw_parts((*list_ptr).items.as_ptr(), num) };
+
+            for iface in items {
+                if iface.state != WLAN_INTERFACE_STATE_CONNECTED {
+                    continue;
+                }
+                let mut conn_sz = 0u32;
+                let mut conn_ptr: *mut c_void = std::ptr::null_mut();
+                // SAFETY: self.handle and interface_guid are valid; conn_ptr freed by WlanMem.
+                let rc = unsafe {
+                    (fns.query_interface)(
+                        self.handle,
+                        &iface.interface_guid,
+                        WLAN_INTF_OPCODE_CURRENT_CONNECTION,
+                        std::ptr::null_mut(),
+                        &mut conn_sz,
+                        &mut conn_ptr,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if rc != 0 || conn_ptr.is_null() {
+                    continue;
+                }
+                let _conn_guard = WlanMem { free: fns.free_memory, ptr: conn_ptr };
+                if (conn_sz as usize) < std::mem::size_of::<WlanConnectionAttributes>() {
+                    continue;
+                }
+                // SAFETY: conn_ptr holds at least size_of::<WlanConnectionAttributes>() bytes.
+                let conn = unsafe { std::ptr::read_unaligned(conn_ptr.cast::<WlanConnectionAttributes>()) };
+
+                let mut rssi_opcode = None;
+                let mut rssi_sz = 0u32;
+                let mut rssi_ptr: *mut c_void = std::ptr::null_mut();
+                // SAFETY: self.handle and interface_guid are valid; rssi_ptr freed by WlanMem.
+                let rrc = unsafe {
+                    (fns.query_interface)(
+                        self.handle,
+                        &iface.interface_guid,
+                        WLAN_INTF_OPCODE_RSSI,
+                        std::ptr::null_mut(),
+                        &mut rssi_sz,
+                        &mut rssi_ptr,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if rrc == 0 && !rssi_ptr.is_null() {
+                    let _rssi_guard = WlanMem { free: fns.free_memory, ptr: rssi_ptr };
+                    if (rssi_sz as usize) >= std::mem::size_of::<i32>() {
+                        // SAFETY: rssi_ptr holds at least 4 bytes.
+                        rssi_opcode = Some(unsafe { std::ptr::read_unaligned(rssi_ptr.cast::<i32>()) });
+                    }
+                }
+
+                if let Some(sample) =
+                    resolve_wifi_sample(conn.is_state, rssi_opcode, conn.association.wlan_signal_quality, conn.association.tx_rate, conn.association.rx_rate)
+                {
+                    return Some(sample);
+                }
+            }
+            None
+        }
+    }
+
+    // ---- setupapi.dll + IOCTL_BATTERY_*
+
+    type FnSetupDiGetClassDevsW = unsafe extern "system" fn(*const Guid, *const u16, *mut c_void, u32) -> HANDLE;
+    type FnSetupDiEnumDeviceInterfaces = unsafe extern "system" fn(HANDLE, *mut c_void, *const Guid, u32, *mut SpDeviceInterfaceData) -> BOOL;
+    type FnSetupDiGetDeviceInterfaceDetailW =
+        unsafe extern "system" fn(HANDLE, *mut SpDeviceInterfaceData, *mut SpDeviceInterfaceDetailDataW, u32, *mut u32, *mut c_void) -> BOOL;
+    type FnSetupDiDestroyDeviceInfoList = unsafe extern "system" fn(HANDLE) -> BOOL;
+
+    #[derive(Clone, Copy)]
+    struct SetupApiFns {
+        get_class_devs: FnSetupDiGetClassDevsW,
+        enum_interfaces: FnSetupDiEnumDeviceInterfaces,
+        get_detail: FnSetupDiGetDeviceInterfaceDetailW,
+        destroy_list: FnSetupDiDestroyDeviceInfoList,
+    }
+
+    struct DevInfoSet {
+        destroy: FnSetupDiDestroyDeviceInfoList,
+        handle: HANDLE,
+    }
+
+    impl Drop for DevInfoSet {
+        fn drop(&mut self) {
+            if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
+                // SAFETY: handle came from SetupDiGetClassDevsW.
+                unsafe { (self.destroy)(self.handle) };
+            }
+        }
+    }
+
+    /// Dynamically loaded `setupapi.dll` reader for unprivileged
+    /// `IOCTL_BATTERY_QUERY_INFORMATION` / `IOCTL_BATTERY_QUERY_STATUS` details.
+    pub(crate) struct WinBatteryReader {
+        dll: HMODULE,
+        fns: Option<SetupApiFns>,
+        dll_missing: bool,
+    }
+
+    impl Default for WinBatteryReader {
+        fn default() -> Self {
+            Self { dll: std::ptr::null_mut(), fns: None, dll_missing: false }
+        }
+    }
+
+    impl Drop for WinBatteryReader {
+        fn drop(&mut self) {
+            if !self.dll.is_null() {
+                // SAFETY: dll came from LoadLibraryExW.
+                unsafe { FreeLibrary(self.dll) };
+                self.dll = std::ptr::null_mut();
+            }
+        }
+    }
+
+    impl WinBatteryReader {
+        fn ensure_dll(&mut self) -> Option<SetupApiFns> {
+            if let Some(fns) = self.fns {
+                return Some(fns);
+            }
+            if self.dll_missing {
+                return None;
+            }
+            let name = crate::win::wide("setupapi.dll");
+            // SAFETY: NUL-terminated DLL name searched in System32 only.
+            let dll = unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+            if dll.is_null() {
+                self.dll_missing = true;
+                return None;
+            }
+            // SAFETY: dll is setupapi.dll; signatures match SetupAPI.h.
+            let fns = unsafe {
+                Some(SetupApiFns {
+                    get_class_devs: sym(dll, c"SetupDiGetClassDevsW")?,
+                    enum_interfaces: sym(dll, c"SetupDiEnumDeviceInterfaces")?,
+                    get_detail: sym(dll, c"SetupDiGetDeviceInterfaceDetailW")?,
+                    destroy_list: sym(dll, c"SetupDiDestroyDeviceInfoList")?,
+                })
+            };
+            match fns {
+                Some(f) => {
+                    self.dll = dll;
+                    self.fns = Some(f);
+                    Some(f)
+                }
+                None => {
+                    // SAFETY: dll was loaded above and is not stored.
+                    unsafe { FreeLibrary(dll) };
+                    self.dll_missing = true;
+                    None
+                }
+            }
+        }
+
+        /// Read rich battery details via `IOCTL_BATTERY_*`, falling back to `ps`
+        /// (`GetSystemPowerStatus`) whenever SetupAPI or battery IOCTLs are unavailable.
+        pub(crate) fn read(&mut self, ps: Option<SystemPowerFallback>) -> Option<Battery> {
+            if let Some(b) = self.read_ioctl(ps) {
+                return Some(b);
+            }
+            build_battery(None, None, None, None, ps)
+        }
+
+        fn read_ioctl(&mut self, ps: Option<SystemPowerFallback>) -> Option<Battery> {
+            let fns = self.ensure_dll()?;
+            // SAFETY: GUID_DEVICE_BATTERY is valid; returned set freed by DevInfoSet.
+            let hdev = unsafe { (fns.get_class_devs)(&GUID_DEVICE_BATTERY, std::ptr::null(), std::ptr::null_mut(), DIGCF_PRESENT | DIGCF_DEVICEINTERFACE) };
+            if hdev.is_null() || hdev == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let _set = DevInfoSet { destroy: fns.destroy_list, handle: hdev };
+
+            for idx in 0..8u32 {
+                let mut did = SpDeviceInterfaceData { cb_size: std::mem::size_of::<SpDeviceInterfaceData>() as u32, ..Default::default() };
+                // SAFETY: hdev is valid; did carries its cbSize.
+                if unsafe { (fns.enum_interfaces)(hdev, std::ptr::null_mut(), &GUID_DEVICE_BATTERY, idx, &mut did) } == 0 {
+                    break;
+                }
+                let mut req = 0u32;
+                // SAFETY: size query with null detail buffer.
+                unsafe { (fns.get_detail)(hdev, &mut did, std::ptr::null_mut(), 0, &mut req, std::ptr::null_mut()) };
+                let min_sz = std::mem::size_of::<SpDeviceInterfaceDetailDataW>() as u32;
+                if req < min_sz || req > 4096 {
+                    continue;
+                }
+                let mut buf = vec![0u64; (req as usize + 2).div_ceil(8)];
+                let detail = buf.as_mut_ptr().cast::<SpDeviceInterfaceDetailDataW>();
+                // SAFETY: buf is 8-aligned and at least req >= min_sz bytes long.
+                unsafe { (*detail).cb_size = min_sz };
+                // SAFETY: detail holds req bytes and carries cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W).
+                if unsafe { (fns.get_detail)(hdev, &mut did, detail, req, &mut req, std::ptr::null_mut()) } == 0 {
+                    continue;
+                }
+                // SAFETY: DevicePath starts at offset 4 inside detail and is NUL-terminated within req bytes.
+                let path_ptr = unsafe { std::ptr::addr_of!((*detail).device_path).cast::<u16>() };
+                // SAFETY: path_ptr is NUL-terminated; GENERIC_READ works unprivileged for battery query IOCTLs.
+                let raw_h = unsafe {
+                    CreateFileW(path_ptr, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null_mut(), OPEN_EXISTING, 0, std::ptr::null_mut())
+                };
+                if raw_h == INVALID_HANDLE_VALUE {
+                    continue;
+                }
+                let h = Handle(raw_h);
+                if let Some(b) = query_battery_handle(h.0, ps) {
+                    return Some(b);
+                }
+            }
+            None
+        }
+    }
+
+    fn query_battery_handle(h: HANDLE, ps: Option<SystemPowerFallback>) -> Option<Battery> {
+        let mut wait = 0u32;
+        let mut tag = 0u32;
+        let mut ret = 0u32;
+        // SAFETY: wait and tag are valid u32 buffers.
+        let ok = unsafe {
+            DeviceIoControl(h, IOCTL_BATTERY_QUERY_TAG, (&mut wait as *mut u32).cast(), 4, (&mut tag as *mut u32).cast(), 4, &mut ret, std::ptr::null_mut())
+        };
+        if ok == 0 || tag == 0 {
+            return None;
+        }
+
+        let mut bqi = BatteryQueryInformation { battery_tag: tag, information_level: BATTERY_INFORMATION_LEVEL, at_rate: 0 };
+        let mut info = BatteryInformation::default();
+        // SAFETY: bqi and info are valid structs of the passed sizes.
+        let ok_info = unsafe {
+            DeviceIoControl(
+                h,
+                IOCTL_BATTERY_QUERY_INFORMATION,
+                (&mut bqi as *mut BatteryQueryInformation).cast(),
+                std::mem::size_of::<BatteryQueryInformation>() as u32,
+                (&mut info as *mut BatteryInformation).cast(),
+                std::mem::size_of::<BatteryInformation>() as u32,
+                &mut ret,
+                std::ptr::null_mut(),
+            )
+        } != 0;
+        if !ok_info || (info.capabilities & BATTERY_SYSTEM_BATTERY) == 0 {
+            return None;
+        }
+
+        let mut bws = BatteryWaitStatus { battery_tag: tag, ..Default::default() };
+        let mut status = BatteryStatus::default();
+        // SAFETY: bws and status are valid structs of the passed sizes.
+        let ok_status = unsafe {
+            DeviceIoControl(
+                h,
+                IOCTL_BATTERY_QUERY_STATUS,
+                (&mut bws as *mut BatteryWaitStatus).cast(),
+                std::mem::size_of::<BatteryWaitStatus>() as u32,
+                (&mut status as *mut BatteryStatus).cast(),
+                std::mem::size_of::<BatteryStatus>() as u32,
+                &mut ret,
+                std::ptr::null_mut(),
+            )
+        } != 0;
+
+        bqi.information_level = BATTERY_TEMPERATURE_LEVEL;
+        let mut temp_dk = 0u32;
+        // SAFETY: bqi and temp_dk are valid buffers.
+        let temp_dk = (unsafe {
+            DeviceIoControl(
+                h,
+                IOCTL_BATTERY_QUERY_INFORMATION,
+                (&mut bqi as *mut BatteryQueryInformation).cast(),
+                std::mem::size_of::<BatteryQueryInformation>() as u32,
+                (&mut temp_dk as *mut u32).cast(),
+                4,
+                &mut ret,
+                std::ptr::null_mut(),
+            )
+        } != 0)
+            .then_some(temp_dk);
+
+        bqi.information_level = BATTERY_ESTIMATED_TIME_LEVEL;
+        let mut est_secs = 0u32;
+        // SAFETY: bqi and est_secs are valid buffers.
+        let est_secs = (unsafe {
+            DeviceIoControl(
+                h,
+                IOCTL_BATTERY_QUERY_INFORMATION,
+                (&mut bqi as *mut BatteryQueryInformation).cast(),
+                std::mem::size_of::<BatteryQueryInformation>() as u32,
+                (&mut est_secs as *mut u32).cast(),
+                4,
+                &mut ret,
+                std::ptr::null_mut(),
+            )
+        } != 0)
+            .then_some(est_secs);
+
+        build_battery(Some(&info), ok_status.then_some(&status), temp_dk, est_secs, ps)
+    }
+}
+
+#[cfg(windows)]
+pub(crate) use imp::{WinBatteryReader, WinWifi, query_drive_temps, query_sys_perf_info};
+
+// ---------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_temp_descriptor(crit: i16, warn: i16, info_count: u16, entries: &[(u16, i16, i16)]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&40u32.to_le_bytes()); // Version
+        let size = (24 + entries.len() * 16) as u32;
+        buf.extend_from_slice(&size.to_le_bytes()); // Size
+        buf.extend_from_slice(&crit.to_le_bytes());
+        buf.extend_from_slice(&warn.to_le_bytes());
+        buf.extend_from_slice(&info_count.to_le_bytes());
+        buf.extend_from_slice(&[0u8; 2]); // Reserved0
+        buf.extend_from_slice(&[0u8; 8]); // Reserved1
+        for &(idx, temp, over) in entries {
+            buf.extend_from_slice(&idx.to_le_bytes());
+            buf.extend_from_slice(&temp.to_le_bytes());
+            buf.extend_from_slice(&over.to_le_bytes());
+            buf.extend_from_slice(&STORAGE_TEMPERATURE_VALUE_NOT_REPORTED.to_le_bytes());
+            buf.extend_from_slice(&[0u8; 8]);
+        }
+        buf
+    }
+
+    #[test]
+    fn ffi_layouts_match_windows_sdk() {
+        assert_eq!(std::mem::size_of::<StoragePropertyQuery>(), 12);
+        assert_eq!(std::mem::size_of::<StorageTemperatureInfo>(), 16);
+        assert_eq!(std::mem::size_of::<StorageTemperatureDataDescriptorHeader>(), 24);
+        assert_eq!(std::mem::size_of::<StorageTemperatureDataDescriptor>(), 40);
+        assert_eq!(std::mem::size_of::<WlanInterfaceInfo>(), 532);
+        assert_eq!(std::mem::size_of::<WlanInterfaceInfoList>(), 540);
+        assert_eq!(std::mem::size_of::<Dot11Ssid>(), 36);
+        assert_eq!(std::mem::size_of::<WlanAssociationAttributes>(), 68);
+        assert_eq!(std::mem::size_of::<WlanConnectionAttributes>(), 604);
+        assert_eq!(std::mem::size_of::<BatteryQueryInformation>(), 12);
+        assert_eq!(std::mem::size_of::<BatteryInformation>(), 36);
+        assert_eq!(std::mem::size_of::<BatteryWaitStatus>(), 20);
+        assert_eq!(std::mem::size_of::<BatteryStatus>(), 16);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::size_of::<SpDeviceInterfaceData>(), 32);
+            assert_eq!(std::mem::size_of::<SpDeviceInterfaceDetailDataW>(), 8);
+        }
+    }
+
+    #[test]
+    fn storage_temperature_descriptor_parsing_and_bounds() {
+        assert_eq!(parse_storage_temperature_descriptor(&[]), None);
+        assert_eq!(parse_storage_temperature_descriptor(&[0u8; 23]), None);
+
+        // Multi-sensor NVMe drive with composite + sensor 1 + an unreported slot
+        let buf = make_temp_descriptor(85, 80, 3, &[(0, 42, 80), (1, 51, 82), (2, STORAGE_TEMPERATURE_VALUE_NOT_REPORTED, 0)]);
+        let parsed = parse_storage_temperature_descriptor(&buf).unwrap();
+        assert_eq!(parsed.critical_c, Some(85.0));
+        assert_eq!(parsed.warning_c, Some(80.0));
+        assert_eq!(parsed.primary_temp(), Some(42.0));
+        assert_eq!(parsed.sensors.len(), 2);
+
+        let mut rows = String::from("t=1\n\n");
+        parsed.write_sensors("disk0", &mut rows);
+        assert!(rows.contains("drives\tdisk0 Composite\tC\t42.00\t85.00\n"), "{rows}");
+        assert!(rows.contains("drives\tdisk0 Sensor 1\tC\t51.00\t85.00\n"), "{rows}");
+
+        // Out-of-range and zero temperatures rejected
+        let bad = make_temp_descriptor(
+            STORAGE_TEMPERATURE_VALUE_NOT_REPORTED,
+            0,
+            4,
+            &[(0, 0, 0), (1, -40, 0), (2, 151, 0), (3, STORAGE_TEMPERATURE_VALUE_NOT_REPORTED, 0)],
+        );
+        assert_eq!(parse_storage_temperature_descriptor(&bad), None);
+
+        // Truncated buffer where InfoCount claims more entries than returned bytes
+        let trunc = make_temp_descriptor(90, 85, 10, &[(0, 38, 85)]);
+        let parsed = parse_storage_temperature_descriptor(&trunc).unwrap();
+        assert_eq!(parsed.sensors.len(), 1);
+        assert_eq!(parsed.primary_temp(), Some(38.0));
+
+        // Sub-zero cold drive (-10 C) still valid; per-sensor threshold fallback when crit absent
+        let cold = make_temp_descriptor(STORAGE_TEMPERATURE_VALUE_NOT_REPORTED, STORAGE_TEMPERATURE_VALUE_NOT_REPORTED, 1, &[(1, -10, 75)]);
+        let parsed = parse_storage_temperature_descriptor(&cold).unwrap();
+        assert_eq!(parsed.primary_temp(), Some(-10.0));
+        let mut rows = String::new();
+        parsed.write_sensors("disk1", &mut rows);
+        assert_eq!(rows, "drives\tdisk1 Sensor 1\tC\t-10.00\t75.00\n");
+    }
+
+    #[test]
+    fn wifi_quality_rssi_and_rate_mapping() {
+        assert_eq!(wlan_quality_to_dbm(0), Some(-100));
+        assert_eq!(wlan_quality_to_dbm(50), Some(-75));
+        assert_eq!(wlan_quality_to_dbm(80), Some(-60));
+        assert_eq!(wlan_quality_to_dbm(100), Some(-50));
+        assert_eq!(wlan_quality_to_dbm(101), None);
+
+        assert_eq!(valid_rssi_dbm(-58), Some(-58));
+        assert_eq!(valid_rssi_dbm(0), None);
+        assert_eq!(valid_rssi_dbm(-121), None);
+
+        assert_eq!(wlan_rate_mbps(866_700, 433_300), Some(866.7));
+        assert_eq!(wlan_rate_mbps(0, 300_000), Some(300.0));
+        assert_eq!(wlan_rate_mbps(0, 0), None);
+        assert_eq!(wlan_rate_mbps(u32::MAX, 0), None);
+
+        // Disconnected interface emits nothing
+        assert_eq!(resolve_wifi_sample(4, Some(-55), 90, 866_700, 866_700), None);
+        // Connected prefers direct RSSI opcode over signal quality
+        assert_eq!(
+            resolve_wifi_sample(WLAN_INTERFACE_STATE_CONNECTED, Some(-54), 80, 1_201_000, 866_700),
+            Some(WifiSample { rssi_dbm: Some(-54), rate_mbps: Some(1201.0) })
+        );
+        // Falls back to signal quality when RSSI opcode unavailable or invalid
+        assert_eq!(resolve_wifi_sample(WLAN_INTERFACE_STATE_CONNECTED, None, 80, 866_700, 0), Some(WifiSample { rssi_dbm: Some(-60), rate_mbps: Some(866.7) }));
+        assert_eq!(resolve_wifi_sample(WLAN_INTERFACE_STATE_CONNECTED, Some(0), 100, 0, 0), Some(WifiSample { rssi_dbm: Some(-50), rate_mbps: None }));
+    }
+
+    #[test]
+    fn battery_ioctl_and_fallback_conversion() {
+        let info = BatteryInformation {
+            capabilities: BATTERY_SYSTEM_BATTERY,
+            designed_capacity: 60_000,
+            full_charged_capacity: 54_000,
+            cycle_count: 142,
+            ..Default::default()
+        };
+        let status = BatteryStatus { power_state: BATTERY_DISCHARGING, capacity: 27_000, voltage: 11_400, rate: -12_000 };
+        let b = build_battery(Some(&info), Some(&status), Some(3032), Some(8100), None).unwrap();
+        assert_eq!(b.pct, Some(50.0));
+        assert_eq!(b.state, "discharging");
+        assert_eq!(b.health, Some(90.0));
+        assert_eq!(b.full_wh, Some(54.0));
+        assert_eq!(b.design_wh, Some(60.0));
+        assert_eq!(b.cycles, Some(142.0));
+        assert_eq!(b.watts, Some(-12.0));
+        assert!((b.volts.unwrap() - 11.4).abs() < 1e-9);
+        assert!((b.amps.unwrap() + 12.0 / 11.4).abs() < 1e-6);
+        assert!((b.temp.unwrap() - 30.05).abs() < 1e-6);
+        assert_eq!(b.minutes, Some(135.0));
+
+        // Relative-capacity battery omits Wh/W but still reports % and health
+        let rel_info = BatteryInformation {
+            capabilities: BATTERY_SYSTEM_BATTERY | BATTERY_CAPACITY_RELATIVE,
+            designed_capacity: 100,
+            full_charged_capacity: 95,
+            ..Default::default()
+        };
+        let rel_status = BatteryStatus { power_state: BATTERY_POWER_ON_LINE | BATTERY_CHARGING, capacity: 76, voltage: BATTERY_UNKNOWN_VOLTAGE, rate: 500 };
+        let b = build_battery(Some(&rel_info), Some(&rel_status), None, None, None).unwrap();
+        assert_eq!(b.pct, Some(80.0));
+        assert_eq!(b.health, Some(95.0));
+        assert_eq!(b.full_wh, None);
+        assert_eq!(b.watts, None);
+        assert_eq!(b.state, "charging");
+
+        // Fallback to GetSystemPowerStatus when IOCTLs are unavailable
+        let ps = SystemPowerFallback { ac_line: 0, battery_flag: 1, life_pct: 72, life_secs: 7200 };
+        let b = build_battery(None, None, None, None, Some(ps)).unwrap();
+        assert_eq!(b.pct, Some(72.0));
+        assert_eq!(b.state, "discharging");
+        assert_eq!(b.minutes, Some(120.0));
+
+        let ps_full = SystemPowerFallback { ac_line: 1, battery_flag: 1, life_pct: 100, life_secs: u32::MAX };
+        let b = build_battery(None, None, None, None, Some(ps_full)).unwrap();
+        assert_eq!(b.state, "full");
+        assert_eq!(b.minutes, None);
+
+        let ps_chg = SystemPowerFallback { ac_line: 1, battery_flag: 9, life_pct: 55, life_secs: u32::MAX };
+        let b = build_battery(None, None, None, None, Some(ps_chg)).unwrap();
+        assert_eq!(b.state, "charging");
+
+        // Absent battery returns None
+        assert!(build_battery(None, None, None, None, None).is_none());
+    }
+
+    #[test]
+    fn sys_perf_info_parsing_and_wraparound() {
+        assert_eq!(parse_sys_perf_info(&[0u8; 0x63]), None);
+        let mut raw = [0u8; 352];
+        raw[0x50..0x54].copy_from_slice(&1000u32.to_le_bytes());
+        raw[0x60..0x64].copy_from_slice(&250u32.to_le_bytes());
+        let c1 = parse_sys_perf_info(&raw).unwrap();
+        assert_eq!(c1, SysPerfCounters { page_read_count: 1000, dirty_pages_write_count: 250 });
+
+        let c2 = SysPerfCounters { page_read_count: 1045, dirty_pages_write_count: 270 };
+        assert_eq!(paging_rates(c1, c2, 1.0), Some((45.0, 20.0)));
+        assert_eq!(paging_rates(c1, c2, 0.0), None);
+        assert_eq!(paging_rates(c1, c2, f64::NAN), None);
+
+        // 32-bit ULONG wraparound
+        let before = SysPerfCounters { page_read_count: u32::MAX - 9, dirty_pages_write_count: u32::MAX - 4 };
+        let after = SysPerfCounters { page_read_count: 10, dirty_pages_write_count: 5 };
+        assert_eq!(paging_rates(before, after, 1.0), Some((20.0, 10.0)));
+    }
+}

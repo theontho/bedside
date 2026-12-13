@@ -422,6 +422,7 @@ pub(super) fn paging_parts(st: &State, cx: &Ctx) -> Vec<Part> {
     match (d.get("swap.in"), d.get("swap.out")) {
         (Some(i), Some(o)) => parts.push((sf!(40, "swap in {}/s out {}/s", rate_n(i), rate_n(o)), if i + o > 0.0 { cx.warn_st() } else { PLAIN })),
         (Some(i), None) => parts.push((sf!(40, "swap in {}/s", rate_n(i)), PLAIN)),
+        (None, Some(o)) => parts.push((sf!(40, "swap out {}/s", rate_n(o)), if o > 0.0 { cx.warn_st() } else { PLAIN })),
         _ => {}
     }
     if let Some(f) = d.get("majflt") {
