@@ -388,9 +388,9 @@ pub use mac::AgxScan;
 #[cfg(target_os = "macos")]
 mod mac {
     use super::{Deltas, DrmClient, JobGpu};
-    use crate::appenergy::parse_creator;
+    use crate::appenergy::{app_usage_ns, parse_creator, walk_accelerator_clients};
     use crate::collect::darwin as d;
-    use d::{CFTypeRef, Cf};
+    use d::Cf;
 
     pub struct AgxScan {
         agx: d::io_object_t,
@@ -404,11 +404,6 @@ mod mac {
         pub clients: u64,
     }
 
-    /// Sum of `accumulatedGPUTime` over an `AppUsage` array.
-    pub fn app_usage_ns(arr: CFTypeRef, k_time: &Cf) -> u64 {
-        d::array_items(arr).into_iter().filter_map(|e| d::dict_i64(e, k_time)).filter(|&v| v > 0).fold(0u64, |a, v| a.saturating_add(v as u64))
-    }
-
     impl Drop for AgxScan {
         fn drop(&mut self) {
             if self.agx != 0 {
@@ -418,10 +413,15 @@ mod mac {
     }
 
     impl AgxScan {
-        /// None without an Apple GPU.
+        /// None without a GPU accelerator (Apple Silicon `AGXAccelerator` or
+        /// generic `IOAccelerator`).
         pub fn new() -> Option<AgxScan> {
-            // SAFETY: the matching dictionary is consumed by the call.
-            let agx = unsafe { d::IOServiceGetMatchingService(0, d::IOServiceMatching(c"AGXAccelerator".as_ptr())) };
+            // SAFETY: the matching dictionaries are consumed by the calls.
+            let mut agx = unsafe { d::IOServiceGetMatchingService(0, d::IOServiceMatching(c"AGXAccelerator".as_ptr())) };
+            if agx == 0 {
+                // SAFETY: literal class name; matching dictionary consumed.
+                agx = unsafe { d::IOServiceGetMatchingService(0, d::IOServiceMatching(c"IOAccelerator".as_ptr())) };
+            }
             if agx == 0 {
                 return None;
             }
@@ -443,31 +443,23 @@ mod mac {
             self.now_ns = now_ns;
             self.deltas.begin();
             self.found.clear();
-            let mut it: d::io_object_t = 0;
-            // SAFETY: agx is a live service; it is a valid out-pointer.
-            if unsafe { d::IORegistryEntryGetChildIterator(self.agx, c"IOService".as_ptr(), &mut it) } != 0 {
-                return;
-            }
-            loop {
-                let ch = d::IOIteratorNext(it);
-                if ch == 0 {
-                    break;
-                }
-                self.clients += 1;
-                if let Some(cr) = d::io_property(ch, &self.k_creator)
+            let k_creator = &self.k_creator;
+            let k_usage = &self.k_usage;
+            let k_time = &self.k_time;
+            let found = &mut self.found;
+            self.clients += walk_accelerator_clients(self.agx, |ch| {
+                if let Some(cr) = d::io_property(ch, k_creator)
                     && let Some(pid) = parse_creator(d::to_str(cr.ptr(), &mut [0; 256]))
                     && let Some(ji) = job_of(pid)
-                    && let Some(u) = d::io_property(ch, &self.k_usage)
+                    && let Some(u) = d::io_property(ch, k_usage)
                 {
-                    let ns = app_usage_ns(u.ptr(), &self.k_time);
-                    match self.found.iter_mut().find(|f| f.1 == pid) {
+                    let ns = app_usage_ns(u.ptr(), k_time);
+                    match found.iter_mut().find(|f| f.1 == pid) {
                         Some(f) => f.2 = f.2.saturating_add(ns),
-                        None => self.found.push((ji, pid, ns)),
+                        None => found.push((ji, pid, ns)),
                     }
                 }
-                d::IOObjectRelease(ch);
-            }
-            d::IOObjectRelease(it);
+            });
         }
 
         /// Busy % of job `ji` from the last scan; None when it has no client.

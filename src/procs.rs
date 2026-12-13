@@ -453,6 +453,21 @@ pub fn parse_nettop_line(line: &str) -> Option<(i32, u64, u64)> {
     Some((pid, rx, tx))
 }
 
+/// Per-process GPU busy % over a scan window `dt_s` from cumulative GPU
+/// nanoseconds (`IOAccelerator` / `AGXDeviceUserClient` `AppUsage`
+/// `accumulatedGPUTime`). A reused PID resets its baseline to 0; a decreased
+/// counter (closed user client) yields 0%.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn gpu_busy_pct(prev_ns: Option<u64>, now_ns: Option<u64>, pid_reused: bool, dt_s: f64) -> Option<f32> {
+    if !dt_s.is_finite() || dt_s <= 0.0 {
+        return None;
+    }
+    let now = now_ns.unwrap_or(0);
+    let was = if pid_reused { 0 } else { prev_ns.unwrap_or(0) };
+    let delta = now.saturating_sub(was);
+    Some((delta as f64 / 1e9 / dt_s * 100.0).clamp(0.0, 100.0) as f32)
+}
+
 // ---------------------------------------------------------------- wire format
 
 /// Options for an answer.
@@ -837,6 +852,8 @@ pub struct Scanner {
     gpu_prev: HashMap<i32, u64, sys::FastBuildHasher>,
     #[cfg(target_os = "macos")]
     gpu_now: HashMap<i32, u64, sys::FastBuildHasher>,
+    #[cfg(target_os = "macos")]
+    gpu_have_prev: bool,
     /// pid -> power assertion codes, read at each scan (macOS)
     #[cfg(target_os = "macos")]
     asserts: HashMap<i32, String, sys::FastBuildHasher>,
@@ -900,6 +917,8 @@ impl Scanner {
             gpu_prev: HashMap::default(),
             #[cfg(target_os = "macos")]
             gpu_now: HashMap::default(),
+            #[cfg(target_os = "macos")]
+            gpu_have_prev: false,
             #[cfg(target_os = "macos")]
             asserts: HashMap::default(),
             #[cfg(target_os = "macos")]
@@ -980,7 +999,11 @@ impl Scanner {
         self.last_ns = 0;
         self.window_s = 0.0;
         #[cfg(target_os = "macos")]
-        self.gpu_prev.clear();
+        {
+            self.gpu_prev.clear();
+            self.gpu_now.clear();
+            self.gpu_have_prev = false;
+        }
     }
 
     /// Keep the 12-hour per-app energy ledger (macOS; sweeps once a minute
@@ -1232,16 +1255,16 @@ impl Scanner {
             }
         }
         // GPU time of every Metal client, and power assertions: one
-        // IORegistry walk and one powerd call per scan
+        // IORegistry walk (shared with jobgpu) and one powerd call per scan
         std::mem::swap(&mut self.gpu_prev, &mut self.gpu_now);
         let gpu_ok = crate::appenergy::gpu_times(&mut self.gpu_now);
+        let have_gpu = gpu_ok && self.gpu_have_prev && dt > 0.0;
+        self.gpu_have_prev = gpu_ok;
         crate::appenergy::assertions(&mut self.asserts);
         for p in &mut self.list {
-            if gpu_ok && dt > 0.0 && !self.gpu_prev.is_empty() {
-                let now = self.gpu_now.get(&p.pid).copied().unwrap_or(0);
-                let was = self.gpu_prev.get(&p.pid).copied().unwrap_or(0);
-                // a lower total: the pid was reused, or a client closed
-                p.gpu = Some(if now >= was { (now - was) as f64 / 1e9 / dt * 100.0 } else { 0.0 }.min(100.0) as f32);
+            if have_gpu {
+                let pid_reused = self.prev.get(&p.pid).is_some_and(|old| self.next.get(&p.pid).is_some_and(|cur| old.start != cur.start));
+                p.gpu = gpu_busy_pct(self.gpu_prev.get(&p.pid).copied(), self.gpu_now.get(&p.pid).copied(), pid_reused, dt);
             }
             if let Some(a) = self.asserts.get(&p.pid) {
                 p.sleep = a.clone();
@@ -2051,6 +2074,26 @@ mod tests {
     }
 
     #[test]
+    fn macos_per_process_agx_gpu_pct_math() {
+        // 0.5 s of GPU time over a 2.0 s window -> 25.0%
+        assert_eq!(gpu_busy_pct(Some(1_000_000_000), Some(1_500_000_000), false, 2.0), Some(25.0));
+        // Multiple queues summing above wall time cap cleanly at 100.0%
+        assert_eq!(gpu_busy_pct(Some(1_000_000_000), Some(4_000_000_000), false, 2.0), Some(100.0));
+        // Closed user client lowered cumulative counter -> 0.0% (no underflow)
+        assert_eq!(gpu_busy_pct(Some(2_000_000_000), Some(500_000_000), false, 2.0), Some(0.0));
+        // Reused PID ignores the old process's accumulated GPU time
+        assert_eq!(gpu_busy_pct(Some(9_000_000_000), Some(400_000_000), true, 2.0), Some(20.0));
+        // Brand-new client opened since previous scan counts from 0
+        assert_eq!(gpu_busy_pct(None, Some(200_000_000), false, 2.0), Some(10.0));
+        // Process without any GPU client reports 0.0%
+        assert_eq!(gpu_busy_pct(None, None, false, 2.0), Some(0.0));
+        // Invalid or zero dt returns None
+        assert_eq!(gpu_busy_pct(Some(0), Some(100), false, 0.0), None);
+        assert_eq!(gpu_busy_pct(Some(0), Some(100), false, -1.0), None);
+        assert_eq!(gpu_busy_pct(Some(0), Some(100), false, f64::NAN), None);
+    }
+
+    #[test]
     fn top_n_by_each_key_unknown_values_last() {
         let list = vec![
             Proc { pid: 10, cpu: Some(5.0), mem: Some(300), rd: Some(10.0), wr: Some(0.0), watts: Some(0.5), ..Default::default() },
@@ -2145,11 +2188,19 @@ mod tests {
         let p = s.list.iter().find(|p| p.pid == me).expect("own process listed");
         assert!(p.mem.unwrap() > 0);
         assert!(p.cpu.is_some());
+        #[cfg(target_os = "macos")]
+        if s.gpu_have_prev {
+            assert!(p.gpu.is_some_and(|g| (0.0..=100.0).contains(&g)), "gpu={:?}", p.gpu);
+        }
         let mut b = String::new();
         s.write(&mut b, Opts { key: Key::Mem, n: 5, args: true });
         let (_, rows) = parse(b.as_bytes(), 8);
         assert!(!rows.is_empty() && rows.len() <= 5);
         assert!(!rows[0].name.is_empty());
+        #[cfg(target_os = "macos")]
+        if s.gpu_have_prev {
+            assert!(rows[0].gpu.is_some_and(|g| (0.0..=100.0).contains(&g)), "row gpu={:?}", rows[0].gpu);
+        }
         if rows.len() > 1 {
             assert!(rows[0].mem.unwrap() >= rows[1].mem.unwrap());
         }

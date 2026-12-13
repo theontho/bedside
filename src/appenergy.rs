@@ -241,13 +241,49 @@ pub fn proc_name(pid: i32) -> String {
     String::from_utf8_lossy(sys::utf8_prefix(crate::collect::darwin::name_of(pid, &mut nb), 32)).into_owned()
 }
 
-/// Cumulative GPU nanoseconds per pid, summed over each process's GPU
-/// clients (None: no IOAccelerator, e.g. a VM).
+/// Sum of `accumulatedGPUTime` over an `AppUsage` array.
+#[cfg(target_os = "macos")]
+pub fn app_usage_ns(arr: crate::collect::darwin::CFTypeRef, k_time: &crate::collect::darwin::Cf) -> u64 {
+    use crate::collect::darwin as d;
+    d::array_items(arr).into_iter().filter_map(|e| d::dict_i64(e, k_time)).filter(|&v| v > 0).fold(0u64, |a, v| a.saturating_add(v as u64))
+}
+
+/// Iterate the `IOService` children (user clients) of an `IOAccelerator`
+/// entry, releasing each handle after `on_child` returns. Returns how many
+/// child entries were visited.
+#[cfg(target_os = "macos")]
+pub fn walk_accelerator_clients(acc: crate::collect::darwin::io_object_t, mut on_child: impl FnMut(crate::collect::darwin::io_object_t)) -> u64 {
+    use crate::collect::darwin as d;
+    let mut it: d::io_object_t = 0;
+    // SAFETY: acc is a live service; it is a valid out-pointer.
+    if unsafe { d::IORegistryEntryGetChildIterator(acc, c"IOService".as_ptr(), &mut it) } != 0 {
+        return 0;
+    }
+    let mut count = 0u64;
+    loop {
+        let ch = d::IOIteratorNext(it);
+        if ch == 0 {
+            break;
+        }
+        count += 1;
+        on_child(ch);
+        d::IOObjectRelease(ch);
+    }
+    d::IOObjectRelease(it);
+    count
+}
+
+/// Cumulative GPU nanoseconds per pid, summed over every `IOAccelerator`
+/// user client's `AppUsage` (`accumulatedGPUTime`). Returns `false` when no
+/// `IOAccelerator` exists (e.g. a VM). Note: `AGXDeviceUserClient` exposes
+/// only `AppUsage`, `IOUserClientCreator`, and `CommandQueueCount*` — no
+/// per-process GPU memory key (unified allocations are accounted in
+/// `phys_footprint`). Shared with `crate::jobgpu`.
 #[cfg(target_os = "macos")]
 pub fn gpu_times(out: &mut HashMap<i32, u64, sys::FastBuildHasher>) -> bool {
     use crate::collect::darwin as d;
     out.clear();
-    let mut iter = 0;
+    let mut iter: d::io_object_t = 0;
     // SAFETY: the matching dictionary is consumed by the call; iter is a valid out-pointer.
     if unsafe { d::IOServiceGetMatchingServices(0, d::IOServiceMatching(c"IOAccelerator".as_ptr()), &mut iter) } != 0 {
         return false;
@@ -260,32 +296,23 @@ pub fn gpu_times(out: &mut HashMap<i32, u64, sys::FastBuildHasher>) -> bool {
             break;
         }
         any = true;
-        let mut kids = 0;
-        // SAFETY: acc is a live registry entry; kids is a valid out-pointer.
-        if unsafe { d::IORegistryEntryGetChildIterator(acc, c"IOService".as_ptr(), &mut kids) } == 0 {
-            loop {
-                let c = d::IOIteratorNext(kids);
-                if c == 0 {
-                    break;
+        walk_accelerator_clients(acc, |ch| {
+            // all of the client's properties in one registry call: two
+            // single-property lookups per client took ~30% more CPU
+            let mut props: d::CFTypeRef = std::ptr::null();
+            // SAFETY: ch is a live registry entry; props is a valid out-pointer (+1 on success).
+            if unsafe { d::IORegistryEntryCreateCFProperties(ch, &mut props, std::ptr::null(), 0) } == 0
+                && let Some(props) = d::Cf::new(props)
+                && let Some(pid) = parse_creator(d::to_str(d::dict_get(props.ptr(), &k_creator), &mut [0; 256]))
+            {
+                let usage = d::dict_get(props.ptr(), &k_usage);
+                if !usage.is_null() {
+                    let ns = app_usage_ns(usage, &k_time);
+                    let slot = out.entry(pid).or_insert(0);
+                    *slot = slot.saturating_add(ns);
                 }
-                // all of the client's properties in one registry call: two
-                // single-property lookups per client took ~30% more CPU
-                let mut props: d::CFTypeRef = std::ptr::null();
-                // SAFETY: c is a live registry entry; props is a valid out-pointer and the result is +1 (owned by Cf).
-                if unsafe { d::IORegistryEntryCreateCFProperties(c, &mut props, std::ptr::null(), 0) } == 0
-                    && let Some(props) = d::Cf::new(props)
-                    && let Some(pid) = parse_creator(d::to_str(d::dict_get(props.ptr(), &k_creator), &mut [0; 256]))
-                {
-                    let usage = d::dict_get(props.ptr(), &k_usage);
-                    if !usage.is_null() {
-                        let ns: i64 = d::array_items(usage).into_iter().filter_map(|u| d::dict_i64(u, &k_time)).filter(|&v| v > 0).sum();
-                        *out.entry(pid).or_insert(0) += ns as u64;
-                    }
-                }
-                d::IOObjectRelease(c);
             }
-            d::IOObjectRelease(kids);
-        }
+        });
         d::IOObjectRelease(acc);
     }
     d::IOObjectRelease(iter);
