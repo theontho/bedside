@@ -412,9 +412,31 @@ fn config_targets_and_this_daemon_left_out() {
     } else {
         assert_eq!(names, ["pi", "extra"]);
     }
-    assert_eq!(by("pi").via, Via::Ssh("pi.lan".into()));
+    assert_eq!(by("pi").via, Via::Ssh { host: "pi.lan".into(), shell: None, bin: String::new() });
     assert_eq!((by("pi").m1_retention, by("pi").m15_retention), (14 * 86400, 0));
     assert_eq!(by("extra").via, Via::Addr { addr: "10.0.0.9:7777".into(), token: String::new() });
+    // ssh_shell and ssh_bin for Unix and Windows OpenSSH remotes
+    {
+        use bedside_client::transport::SshShell;
+        let mut cfg_ssh = crate::config::Config::default();
+        crate::config::apply(
+            &mut cfg_ssh,
+            "[collector.host.win1]\nssh = \"mac@minipc\"\nssh_shell = \"cmd\"\nssh_bin = \"C:\\\\Tools\\\\bedside.exe\"\n\
+             [collector.host.win2]\nssh = \"mac@winbox\"\nssh_bin = \"C:\\\\Program Files\\\\Bedside\\\\bedside.exe\"\nssh_shell = \"powershell\"\n\
+             [collector.host.lin]\nssh = \"lin.lan\"\nssh_shell = \"auto\"\n\
+             [collector.host.mac]\nssh = \"mac.lan\"\nssh_shell = \"posix\"\nssh_bin = \"/opt/100%/bedside\"\n",
+        )
+        .unwrap();
+        let ts = targets(&cfg_ssh);
+        let find = |n: &str| ts.iter().find(|t| t.name == n).unwrap();
+        assert_eq!(find("win1").via, Via::Ssh { host: "mac@minipc".into(), shell: Some(SshShell::Cmd), bin: r"C:\Tools\bedside.exe".into() });
+        assert_eq!(
+            find("win2").via,
+            Via::Ssh { host: "mac@winbox".into(), shell: Some(SshShell::PowerShell), bin: r"C:\Program Files\Bedside\bedside.exe".into() }
+        );
+        assert_eq!(find("lin").via, Via::Ssh { host: "lin.lan".into(), shell: None, bin: String::new() });
+        assert_eq!(find("mac").via, Via::Ssh { host: "mac.lan".into(), shell: Some(SshShell::Posix), bin: "/opt/100%/bedside".into() });
+    }
     // a list picks hosts; another port of this machine is another daemon;
     // an address override keeps the [hosts] entry's token
     if cfg!(feature = "net") {
@@ -434,7 +456,16 @@ fn config_targets_and_this_daemon_left_out() {
     let mut off = crate::config::Config::default();
     crate::config::apply(&mut off, "[collector]\nenabled = false\nhosts = [\"a\"]\n").unwrap();
     assert!(!off.collector.on());
-    for bad in ["[collector]\nevery = \"5s\"\n", "[collector]\nconcurrency = 0\n", "[collector.host.a b]\nssh = \"x\"\n", "[collector]\ncatchup = \"1m\"\n"] {
+    for bad in [
+        "[collector]\nevery = \"5s\"\n",
+        "[collector]\nconcurrency = 0\n",
+        "[collector.host.a b]\nssh = \"x\"\n",
+        "[collector]\ncatchup = \"1m\"\n",
+        "[collector.host.w]\nssh = \"w\"\nssh_shell = \"fish\"\n",
+        "[collector.host.w]\nssh = \"w\"\nssh_shell = \"cmd\"\nssh_bin = \"C:\\\\a\\\" & calc\"\n",
+        "[collector.host.w]\nssh = \"w\"\nssh_shell = \"cmd\"\nssh_bin = \"%COMSPEC%\\\\bedside.exe\"\n",
+        "[collector.host.w]\nssh = \"w\"\nssh_shell = \"powershell\"\nssh_bin = \"C:\\\\a\\\"\\\\bedside.exe\"\n",
+    ] {
         assert!(crate::config::apply(&mut crate::config::Config::default(), bad).is_err(), "{bad}");
     }
     assert_eq!(copy::dir_name("a b/../c"), "a%20b%2F..%2Fc");

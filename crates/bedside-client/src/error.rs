@@ -32,9 +32,10 @@ pub enum ConnError {
     /// the child process of
     /// [`Client::over_command`](crate::Client::over_command) ended: the
     /// connection reached its end and the child had exited (within 200 ms
-    /// of it). Its status tells why: 127 from a shell or ssh is a command
-    /// not found (bedside not installed on that host), 255 from ssh is
-    /// ssh's own failure. A child still running then is [`ConnError::Closed`].
+    /// of it). Its status tells why: 127 (Unix shell / ssh) or 9009
+    /// (Windows `cmd.exe`) is command not found (bedside not installed on
+    /// that host), 255 from ssh is ssh's own failure. A child still running
+    /// then is [`ConnError::Closed`].
     Exited(std::process::ExitStatus),
     /// a malformed frame or payload from the daemon
     Corrupt {
@@ -76,7 +77,7 @@ impl ConnError {
         use io::ErrorKind as K;
         match self {
             ConnError::Exited(st) => match st.code() {
-                Some(127) => Failure::NotInstalled,
+                Some(127 | 9009) => Failure::NotInstalled,
                 Some(255) => Failure::Transport,
                 Some(bedside_proto::NO_DAEMON_EXIT) => Failure::NoDaemon,
                 _ => Failure::Other,
@@ -241,7 +242,8 @@ pub(crate) fn spawn_failed(e: io::Error) -> ConnError {
 pub enum Failure {
     /// bedside is not installed on the host, or not on the `PATH` the
     /// command runs with: a command of [`Client::over_command`] exited
-    /// with 127 (ssh or a shell: command not found)
+    /// with 127 (Unix shell / ssh) or 9009 (Windows `cmd.exe`: command
+    /// not found)
     ///
     /// [`Client::over_command`]: crate::Client::over_command
     NotInstalled,
@@ -488,6 +490,17 @@ mod tests {
         assert_eq!(ConnError::corrupt("x").failure(), Failure::Protocol);
         assert_eq!(ConnError::Timeout.failure(), Failure::Timeout);
         assert!(ConnError::Closed.is_closed() && io(io::ErrorKind::ConnectionReset).is_closed() && !ConnError::Timeout.is_closed());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cmd_not_found_exit_classifies() {
+        use std::os::windows::process::ExitStatusExt;
+        let exit = |c: u32| ConnError::Exited(std::process::ExitStatus::from_raw(c));
+        assert_eq!(exit(127).failure(), Failure::NotInstalled);
+        assert_eq!(exit(9009).failure(), Failure::NotInstalled);
+        assert_eq!(exit(69).failure(), Failure::NoDaemon);
+        assert_eq!(exit(255).failure(), Failure::Transport);
     }
 
     /// Each link of the chain, joined as `anyhow`'s `{:#}` would.

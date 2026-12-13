@@ -238,6 +238,8 @@ dir = "~/collected"     # default: collector/ in the data directory
 
 [collector.host.pi]
 ssh = "pi.lan"          # pull over `ssh pi.lan bedside connect --stdio`
+ssh_shell = "auto"      # remote shell: "auto" (POSIX, then Windows cmd / PowerShell), "posix", "cmd", "powershell"
+ssh_bin = "/usr/local/bin/bedside"  # optional path to bedside / bedside.exe on the remote host
 addr = "203.0.113.5:7777"   # or TCP, with
 token = "file:~/.config/bedside/keys/pi"
 retention_1m = "30d"    # this host's own retention

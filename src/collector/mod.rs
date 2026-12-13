@@ -41,7 +41,13 @@ pub enum Via {
     /// or a local socket path
     Addr { addr: String, token: String },
     /// `ssh HOST bedside connect --stdio`
-    Ssh(String),
+    Ssh {
+        host: String,
+        /// Remote login shell (`None`: auto-detect POSIX / Windows cmd / PowerShell).
+        shell: Option<bedside_client::transport::SshShell>,
+        /// Explicit remote `bedside` binary path (empty: search default locations).
+        bin: String,
+    },
 }
 
 /// One host the collector pulls.
@@ -106,7 +112,7 @@ pub fn targets(cfg: &Config) -> Vec<Target> {
         let over: Option<&CollectorHost> = c.per_host.iter().find(|h| h.name == name);
         let entry = cfg.hosts.iter().find(|h| h.name == name);
         let via = match over {
-            Some(o) if !o.ssh.is_empty() => Via::Ssh(o.ssh.clone()),
+            Some(o) if !o.ssh.is_empty() => Via::Ssh { host: o.ssh.clone(), shell: o.ssh_shell, bin: o.ssh_bin.clone() },
             // a token left out is the [hosts] entry's
             Some(o) if !o.addr.is_empty() => {
                 let token = if o.token.is_empty() { entry.map(|h| h.token.clone()).unwrap_or_default() } else { o.token.clone() };
@@ -320,13 +326,16 @@ fn record(opts: &Opts, t: &Target, r: &Result<Pulled, String>) {
 fn connect(t: &Target) -> Result<Client, ConnError> {
     match &t.via {
         Via::Addr { addr, token } => crate::auth::open(addr, token, CONNECT_MS).map(Client::from_conn),
-        Via::Ssh(host) => {
-            // ssh_command's arguments, with a connect timeout before the host
-            let mut cmd = std::process::Command::new("ssh");
-            cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, bedside_client::transport::SSH_REMOTE]);
-            // ssh's own messages would land in the daemon's log every round
-            cmd.stderr(std::process::Stdio::null());
-            Client::over_command(cmd)
+        Via::Ssh { host, shell, bin } => {
+            let opts = bedside_client::transport::SshOptions {
+                shell: *shell,
+                binary: (!bin.is_empty()).then(|| bin.clone()),
+                connect_timeout: Some(10),
+                // ssh's own messages would land in the daemon's log every round
+                quiet_stderr: true,
+                ..Default::default()
+            };
+            Client::over_ssh_with(host, &opts)
         }
     }
 }

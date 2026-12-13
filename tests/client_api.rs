@@ -190,6 +190,12 @@ fn client_over_connect_stdio() {
     let a = c.alerts();
     assert!(a.is_ok() || matches!(a, Err(ConnError::Server(bedside_client::ServerError::NoAlerts))), "{a:?}");
     assert!(c.info().unwrap().host().is_some());
+    // binary-mode framing: `start` encodes `[0x00, 0x1a, 0x0d, 0x0a]` (NUL,
+    // Ctrl-Z, CR, LF) and `nb = 10` (`0x0a`, bare LF) in both request and
+    // response wire frames; any text-mode CRLF/Ctrl-Z translation corrupts it
+    let tricky_start: i64 = 0x0a0d_1a00;
+    let h = c.history(tricky_start, tricky_start + 10, 1, &["cpu"]).unwrap();
+    assert_eq!((h.start, h.nb, h.step), (tricky_start, 10, 1));
 
     // a command that ends at once (no daemon on that socket): Exited,
     // with the status that says so, from the first request; over_command

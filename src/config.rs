@@ -189,6 +189,12 @@ pub struct CollectorHost {
     pub token: String,
     /// `ssh`: pull over `ssh HOST bedside connect --stdio` instead
     pub ssh: String,
+    /// `ssh_shell`: remote login shell for `ssh`: `"auto"` (None: try POSIX,
+    /// then Windows cmd, then PowerShell), `"posix"`, `"cmd"`, or `"powershell"`
+    pub ssh_shell: Option<bedside_client::transport::SshShell>,
+    /// `ssh_bin`: path or name of `bedside` / `bedside.exe` on the remote host
+    /// (empty: search standard install locations and `PATH`)
+    pub ssh_bin: String,
     /// `retention_1m`, `retention_15m` for this host
     pub m1_retention: Option<i64>,
     pub m15_retention: Option<i64>,
@@ -605,6 +611,11 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
     for (section, marks) in [("budget", &mut cfg.storage_auto.budget), ("retention", &mut cfg.storage_auto.retention)] {
         each_line(text, section, |c, _, comment| marks[c] = has_auto_mark(comment));
     }
+    for h in &cfg.collector.per_host {
+        if !h.ssh_bin.is_empty() {
+            bedside_client::transport::validate_remote_binary(&h.ssh_bin, h.ssh_shell).map_err(|e| format!("[collector.host.{}] ssh_bin: {e}", h.name))?;
+        }
+    }
     crate::features::fit_config(cfg);
     Ok(())
 }
@@ -800,6 +811,17 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
                 "addr" => h.addr = val.to_string(),
                 "token" => h.token = token(val),
                 "ssh" => h.ssh = val.to_string(),
+                "ssh_shell" => {
+                    h.ssh_shell = if val.trim().is_empty() || val.trim().eq_ignore_ascii_case("auto") {
+                        None
+                    } else {
+                        Some(
+                            val.parse::<bedside_client::transport::SshShell>()
+                                .map_err(|_| format!("[{s}] ssh_shell = \"{val}\": want \"auto\", \"posix\", \"cmd\" or \"powershell\""))?,
+                        )
+                    };
+                }
+                "ssh_bin" => h.ssh_bin = val.to_string(),
                 "retention_1m" => h.m1_retention = Some(duration(val).map_err(|e| format!("[{s}] {key}: {e}"))?),
                 "retention_15m" => h.m15_retention = Some(duration(val).map_err(|e| format!("[{s}] {key}: {e}"))?),
                 _ => return Ok(Known::No(key.into())),

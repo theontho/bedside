@@ -31,6 +31,11 @@ pause_ms = 50           # pause between two requests to a host
 ssh = "pi.lan"          # pull over `ssh pi.lan bedside connect --stdio`
 retention_15m = "0"
 
+[collector.host.winbox]
+ssh = "user@winbox"
+ssh_shell = "auto"      # "auto" (default: POSIX, then cmd, then PowerShell), "posix", "cmd" or "powershell"
+# ssh_bin = "C:\\Tools\\bedside.exe"
+
 [collector.host.far]    # a host that is not in [hosts]
 addr = "203.0.113.5:7777"
 token = "file:~/.config/bedside/keys/far"

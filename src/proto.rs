@@ -97,6 +97,10 @@ fn version_errors_are_told_from_absence() {
 /// port or token; the transport authenticates and encrypts. Returns when the
 /// daemon closes the connection; the end of stdin half-closes it.
 ///
+/// On Windows, switches CRT stdin/stdout to `_O_BINARY` and reads/writes raw
+/// Win32 handles directly (`ReadFile`/`WriteFile`) so binary frames containing
+/// `\n`, `\r`, or Ctrl-Z (`0x1a`) are never corrupted by text-mode translation.
+///
 /// With no daemon there (no socket or pipe, or nothing listening on it), it
 /// says so on stderr and exits with [`NO_DAEMON_EXIT`] (69), which clients
 /// tell from other failures (1); it sends nothing, so a client sees the
@@ -112,12 +116,29 @@ pub fn stdio_bridge(socket: &str) -> io::Result<()> {
         Err(e) => return Err(io::Error::new(e.kind(), format!("cannot connect to the daemon at {path}: {e}"))),
     };
     let daemon = Stream::Local(daemon);
+    #[cfg(windows)]
+    {
+        let (stdin, stdout) = crate::win::raw_stdio()?;
+        bridge_streams(daemon, stdin, stdout)
+    }
+    #[cfg(not(windows))]
+    {
+        bridge_streams(daemon, io::stdin(), io::stdout().lock())
+    }
+}
+
+/// Carry raw protocol bytes both ways between `input`/`output` and `daemon`:
+/// EOF on `input` half-closes `daemon`; returns when `daemon` closes its side.
+fn bridge_streams<R, W>(mut daemon: Stream, mut input: R, mut output: W) -> io::Result<()>
+where
+    R: Read + Send + 'static,
+    W: Write,
+{
     let mut up = daemon.try_clone()?;
     std::thread::spawn(move || {
-        let mut stdin = io::stdin().lock();
         let mut buf = vec![0u8; 64 << 10];
         loop {
-            match stdin.read(&mut buf) {
+            match input.read(&mut buf) {
                 Ok(0) => break,
                 // a signal is no end of input: ending here closed the
                 // client's connection before its answers came (#225)
@@ -136,19 +157,17 @@ pub fn stdio_bridge(socket: &str) -> io::Result<()> {
         }
         let _ = up.shutdown_write();
     });
-    // stdout is line-buffered: flush each read, or frames would wait for a newline
-    let mut down = daemon;
-    let mut stdout = io::stdout().lock();
+    // stdout may be line-buffered (Unix): flush each read, or frames would wait for a newline
     let mut buf = vec![0u8; 64 << 10];
     loop {
-        let n = match down.read(&mut buf) {
+        let n = match daemon.read(&mut buf) {
             Ok(0) => return Ok(()),
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
-        stdout.write_all(&buf[..n])?;
-        stdout.flush()?;
+        output.write_all(&buf[..n])?;
+        output.flush()?;
     }
 }
 
@@ -176,5 +195,46 @@ mod tests {
         // through an io::Error, as `bedside summary --host` returns it
         let e: io::Error = ConnError::Auth(AuthError::Rejected).into();
         assert_eq!(why(&e), "auth failed: token rejected (unknown name, wrong or revoked secret)");
+    }
+
+    /// `bridge_streams` preserves binary frames containing LF, CR, CRLF,
+    /// Ctrl-Z (`0x1a`), NUL, and all byte values `0x00..=0xff` untouched in
+    /// both directions.
+    #[test]
+    fn bridge_streams_preserves_binary_frames_both_ways() {
+        let (a, mut b) = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| {
+                let addr = l.local_addr()?;
+                let c = std::net::TcpStream::connect(addr)?;
+                let (s, _) = l.accept()?;
+                Ok((c, s))
+            })
+            .unwrap();
+        let mut payload = Vec::with_capacity(300);
+        payload.extend_from_slice(b"\n\r\r\n\x1a\0\xff");
+        payload.extend(0u8..=255u8);
+        let mut req_frame = Vec::new();
+        let at = begin(&mut req_frame, req::INFO);
+        req_frame.extend_from_slice(&payload);
+        end(&mut req_frame, at);
+
+        let mut resp_frame = Vec::new();
+        let at = begin(&mut resp_frame, resp::INFO);
+        resp_frame.extend_from_slice(&payload);
+        end(&mut resp_frame, at);
+
+        let expected_req = req_frame.clone();
+        let expected_resp = resp_frame.clone();
+        let server = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            b.read_to_end(&mut got).unwrap();
+            assert_eq!(got, expected_req, "stdin -> daemon bytes corrupted");
+            b.write_all(&expected_resp).unwrap();
+        });
+
+        let mut out = Vec::new();
+        bridge_streams(Stream::Tcp(a), io::Cursor::new(req_frame), &mut out).unwrap();
+        server.join().unwrap();
+        assert_eq!(out, resp_frame, "daemon -> stdout bytes corrupted");
     }
 }
