@@ -1965,6 +1965,8 @@ impl Mac {
             // SAFETY: tok came from notify_register_check; st is a valid out-pointer.
             if unsafe { d::notify_get_state(tok, &mut st) } == 0 {
                 self.thermal_last = Some(st.min(100) as i64);
+            } else {
+                self.thermal_last = None;
             }
         }
         if let Some(v) = self.thermal_last {
@@ -2913,7 +2915,9 @@ mod tests {
         let oid_sw = d::SysctlOid::resolve(c"vm.swapusage").expect("vm.swapusage OID");
         let xs = oid_sw.read::<d::XswUsage>().expect("swapusage via OID");
         let xs_by_name = d::sysctl_int::<d::XswUsage>(c"vm.swapusage").expect("swapusage by name");
-        assert_eq!(xs.total, xs_by_name.total);
+        // macOS can grow swap dynamically between calls; validate each snapshot independently.
+        assert!(xs.used <= xs.total && xs.avail <= xs.total);
+        assert!(xs_by_name.used <= xs_by_name.total && xs_by_name.avail <= xs_by_name.total);
         assert!(d::SysctlOid::resolve(c"kern.nonexistent_bedside_sysctl_key").is_none());
     }
 
@@ -2960,10 +2964,14 @@ mod tests {
         let first = s.get(m.id.thermal);
         assert_ne!(first, crate::series::MISSING);
         assert_eq!(m.thermal_last, Some(first));
-        // Second immediate tick hits the zero-IPC notify_check unchanged path
+        // Second immediate tick serves the cached state (or a freshly refreshed
+        // state if macOS actually posted a thermal transition between calls).
         s.reset(reg.count(), 0);
         m.sample_thermal(&mut s);
-        assert_eq!(s.get(m.id.thermal), first);
+        let second = s.get(m.id.thermal);
+        assert_ne!(second, crate::series::MISSING);
+        assert_eq!(m.thermal_last, Some(second));
+        assert!((0..=100).contains(&second));
     }
 
     #[test]
