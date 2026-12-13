@@ -170,6 +170,7 @@ const _: () = {
     assert!(std::mem::size_of::<SYSTEM_THREAD_INFORMATION>() == 80);
     assert!(std::mem::size_of::<MIB_IF_ROW2>() == 1352);
     assert!(std::mem::size_of::<DISK_PERFORMANCE>() == 88);
+    assert!(std::mem::size_of::<SERVICE_STATUS>() == 28);
 };
 
 pub const SystemProcessInformation: u32 = 5;
@@ -605,4 +606,48 @@ pub const ERROR_PIPE_NOT_CONNECTED: i32 = 233;
 
 unsafe extern "C" {
     pub fn _setmode(fd: i32, mode: i32) -> i32;
+}
+
+// Windows Service Control Manager (advapi32)
+pub type SERVICE_STATUS_HANDLE = *mut c_void;
+pub type LPSERVICE_MAIN_FUNCTIONW = unsafe extern "system" fn(u32, *mut *mut u16);
+pub type LPHANDLER_FUNCTION_EX = unsafe extern "system" fn(u32, u32, *mut c_void, *mut c_void) -> u32;
+
+#[repr(C)]
+pub struct SERVICE_TABLE_ENTRYW {
+    pub lpServiceName: *mut u16,
+    pub lpServiceProc: Option<LPSERVICE_MAIN_FUNCTIONW>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SERVICE_STATUS {
+    pub dwServiceType: u32,
+    pub dwCurrentState: u32,
+    pub dwControlsAccepted: u32,
+    pub dwWin32ExitCode: u32,
+    pub dwServiceSpecificExitCode: u32,
+    pub dwCheckPoint: u32,
+    pub dwWaitHint: u32,
+}
+
+pub const SERVICE_WIN32_OWN_PROCESS: u32 = 0x0000_0010;
+pub const SERVICE_STOPPED: u32 = 1;
+pub const SERVICE_START_PENDING: u32 = 2;
+pub const SERVICE_STOP_PENDING: u32 = 3;
+pub const SERVICE_RUNNING: u32 = 4;
+pub const SERVICE_ACCEPT_STOP: u32 = 0x0000_0001;
+pub const SERVICE_ACCEPT_SHUTDOWN: u32 = 0x0000_0004;
+pub const SERVICE_CONTROL_STOP: u32 = 1;
+pub const SERVICE_CONTROL_INTERROGATE: u32 = 4;
+pub const SERVICE_CONTROL_SHUTDOWN: u32 = 5;
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
+pub const ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: u32 = 1063;
+pub const ERROR_SERVICE_SPECIFIC_ERROR: u32 = 1066;
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    pub fn StartServiceCtrlDispatcherW(lpServiceStartTable: *const SERVICE_TABLE_ENTRYW) -> BOOL;
+    pub fn RegisterServiceCtrlHandlerExW(lpServiceName: *const u16, lpHandlerProc: LPHANDLER_FUNCTION_EX, lpContext: *mut c_void) -> SERVICE_STATUS_HANDLE;
+    pub fn SetServiceStatus(hServiceStatus: SERVICE_STATUS_HANDLE, lpServiceStatus: *const SERVICE_STATUS) -> BOOL;
 }

@@ -1,0 +1,21 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+
+PackageIdentifier: theontho.bedside
+PackageVersion: @VERSION@
+InstallerType: zip
+NestedInstallerType: portable
+Installers:
+- Architecture: x64
+  InstallerUrl: https://github.com/@REPO@/releases/download/v@VERSION@/bedside-@VERSION@-x86_64-pc-windows-msvc.zip
+  InstallerSha256: @SHA256_X64_UPPER@
+  NestedInstallerFiles:
+  - RelativeFilePath: bedside-@VERSION@-x86_64-pc-windows-msvc\bedside.exe
+    PortableCommandAlias: bedside
+- Architecture: arm64
+  InstallerUrl: https://github.com/@REPO@/releases/download/v@VERSION@/bedside-@VERSION@-aarch64-pc-windows-msvc.zip
+  InstallerSha256: @SHA256_ARM64_UPPER@
+  NestedInstallerFiles:
+  - RelativeFilePath: bedside-@VERSION@-aarch64-pc-windows-msvc\bedside.exe
+    PortableCommandAlias: bedside
+ManifestType: installer
+ManifestVersion: 1.6.0

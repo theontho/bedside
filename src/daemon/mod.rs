@@ -85,6 +85,11 @@ pub fn stopping() -> bool {
     STOP.load(Ordering::Acquire)
 }
 
+#[cfg(windows)]
+pub fn request_stop() {
+    STOP.store(true, Ordering::Release);
+}
+
 /// Exclusive lock on <data>/lock (held for the life of the returned file).
 pub fn lock_data_dir(cfg: &Config) -> io::Result<File> {
     sys::mkdirp(&cfg.data_dir)?;
@@ -873,6 +878,10 @@ fn interval_text(cfg: &Config) -> String {
 }
 
 pub fn main(cfg: &Config) -> io::Result<()> {
+    run_with_ready(cfg, || {})
+}
+
+pub fn run_with_ready(cfg: &Config, on_ready: impl FnOnce()) -> io::Result<()> {
     install_signals();
     let mut d = Daemon::new(cfg).inspect_err(|e| {
         if e.kind() == ErrorKind::AddrInUse {
@@ -893,6 +902,7 @@ pub fn main(cfg: &Config) -> io::Result<()> {
         elog!("TCP API auth: {}", d.auth_mode().name());
     }
     crate::features::collector_start(cfg);
+    on_ready();
     d.run()?;
     elog!("stopping after {} samples (avg {} us/sample)", d.ticks, d.sample_ns_total.checked_div(d.ticks).unwrap_or(0) / 1000);
     Ok(())

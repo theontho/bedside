@@ -1,0 +1,39 @@
+{
+    "version": "@VERSION@",
+    "description": "@DESC@",
+    "homepage": "@HOMEPAGE@",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/@REPO@/releases/download/v@VERSION@/bedside-@VERSION@-x86_64-pc-windows-msvc.zip",
+            "hash": "@SHA256_X64@",
+            "extract_dir": "bedside-@VERSION@-x86_64-pc-windows-msvc"
+        },
+        "arm64": {
+            "url": "https://github.com/@REPO@/releases/download/v@VERSION@/bedside-@VERSION@-aarch64-pc-windows-msvc.zip",
+            "hash": "@SHA256_ARM64@",
+            "extract_dir": "bedside-@VERSION@-aarch64-pc-windows-msvc"
+        }
+    },
+    "bin": "bedside.exe",
+    "notes": [
+        "Start the daemon as a per-user Scheduled Task: bedside service enable",
+        "Or as a headless Windows Service (Administrator shell): bedside service enable --system"
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/@REPO@/releases/download/v$version/bedside-$version-x86_64-pc-windows-msvc.zip",
+                "extract_dir": "bedside-$version-x86_64-pc-windows-msvc"
+            },
+            "arm64": {
+                "url": "https://github.com/@REPO@/releases/download/v$version/bedside-$version-aarch64-pc-windows-msvc.zip",
+                "extract_dir": "bedside-$version-aarch64-pc-windows-msvc"
+            }
+        },
+        "hash": {
+            "url": "$baseurl/SHA256SUMS"
+        }
+    }
+}

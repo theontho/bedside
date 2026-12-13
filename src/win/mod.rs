@@ -4,6 +4,7 @@ pub mod console;
 pub mod ffi;
 pub mod net;
 pub mod procs;
+pub mod service;
 
 use ffi::*;
 use std::ffi::OsString;
