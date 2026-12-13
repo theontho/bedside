@@ -140,6 +140,7 @@ pub fn sval(reg: &crate::series::Registry, s: &crate::series::Sample, id: u32) -
 }
 
 /// Agent process classification from comm: 0 claude, 1 codex, 2 node.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn agent_kind(comm: &str) -> Option<usize> {
     if comm == "claude" {
         return Some(0);
@@ -158,22 +159,63 @@ pub fn agent_kind(comm: &str) -> Option<usize> {
 }
 
 /// `agent_kind` of a Windows image name in UTF-16 ("Claude.EXE"):
-/// ASCII-lowercased with ".exe" stripped, as a lossy `String` would be, but
-/// without allocating for the usual short ASCII names.
+/// ASCII-lowercased with ".exe" stripped, matching `agent_kind` for every
+/// UTF-16 slice (including long or non-ASCII `node-*` names) with zero heap
+/// allocations and O(1) first-code-unit rejection.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn agent_kind_utf16(name: &[u16]) -> Option<usize> {
-    let mut b = [0u8; 64];
-    if name.len() <= b.len() && name.iter().all(|&c| c < 0x80) {
-        for (o, &c) in b.iter_mut().zip(name) {
-            *o = (c as u8).to_ascii_lowercase();
-        }
-        // ASCII, so always UTF-8
-        let s = std::str::from_utf8(&b[..name.len()]).unwrap_or_default();
-        return agent_kind(s.strip_suffix(".exe").unwrap_or(s));
+    // O(1) reject: every matching agent name begins with c/n/digit/'.' (ASCII).
+    let first = *name.first()?;
+    if first >= 0x80 {
+        return None;
     }
-    let mut lower = String::from_utf16_lossy(name);
-    lower.make_ascii_lowercase();
-    agent_kind(lower.strip_suffix(".exe").unwrap_or(&lower))
+    let f0 = (first as u8).to_ascii_lowercase();
+    if !matches!(f0, b'c' | b'n' | b'.' | b'0'..=b'9') {
+        return None;
+    }
+    // Strip one trailing ".exe" (ASCII case-insensitive).
+    let core = if name.len() >= 4 {
+        let t = &name[name.len() - 4..];
+        if t[0] == b'.' as u16
+            && (t[1] == b'e' as u16 || t[1] == b'E' as u16)
+            && (t[2] == b'x' as u16 || t[2] == b'X' as u16)
+            && (t[3] == b'e' as u16 || t[3] == b'E' as u16)
+        {
+            &name[..name.len() - 4]
+        } else {
+            name
+        }
+    } else {
+        name
+    };
+    if core.is_empty() {
+        return None;
+    }
+    let eq_ascii_ci = |w: &[u16], lower: &[u8]| w.len() == lower.len() && w.iter().zip(lower).all(|(&c, &b)| c < 0x80 && (c as u8).to_ascii_lowercase() == b);
+    match f0 {
+        b'c' => {
+            if eq_ascii_ci(core, b"claude") {
+                Some(0)
+            } else if eq_ascii_ci(core, b"codex") {
+                Some(1)
+            } else {
+                None
+            }
+        }
+        b'n' => ((core.len() == 4 && eq_ascii_ci(core, b"node")) || (core.len() >= 5 && eq_ascii_ci(&core[..5], b"node-"))).then_some(2),
+        _ => {
+            // Claude Code's native binary is named after its version (e.g. 2.1.3)
+            let mut dots = 0usize;
+            for &c in core {
+                if c == b'.' as u16 {
+                    dots += 1;
+                } else if !((b'0' as u16)..=(b'9' as u16)).contains(&c) {
+                    return None;
+                }
+            }
+            (dots == 2).then_some(0)
+        }
+    }
 }
 
 /// "AMD Ryzen 5 5600X 6-Core Processor" -> "Ryzen 5 5600X 6-Core" (first four words).
@@ -221,9 +263,12 @@ mod tests {
             agent_kind(lower.strip_suffix(".exe").unwrap_or(&lower))
         };
         let long = format!("node-{}.exe", "x".repeat(80));
+        let long_ver = format!("{}.2.3.exe", "1".repeat(70));
+        let long_other = format!("{}.exe", "s".repeat(100));
         let names = [
-            "claude.exe", "Claude.EXE", "claude", "2.1.30.exe", "2.1.exe", "codex.exe", "CODEX.exe", "node.exe", "Node-Helper.exe", "node-\u{e9}.exe",
-            "n\u{f6}de.exe", "svchost.exe", "", ".exe", "claude.exe.exe", "\u{c9}CLAUDE.exe", &long,
+            "claude.exe", "Claude.EXE", "claude", "2.1.30.exe", "2.1.exe", ".1.2.exe", "..", "codex.exe", "CODEX.exe", "node.exe", "node-", "node-.exe",
+            "Node-Helper.exe", "node-\u{e9}.exe", "n\u{f6}de.exe", "svchost.exe", "", ".exe", "claude.exe.exe", "\u{c9}CLAUDE.exe", &long, &long_ver,
+            &long_other,
         ];
         for n in names {
             let w: Vec<u16> = n.encode_utf16().collect();
@@ -232,9 +277,11 @@ mod tests {
         assert_eq!(agent_kind_utf16(&"Claude.EXE".encode_utf16().collect::<Vec<_>>()), Some(0));
         assert_eq!(agent_kind_utf16(&"node-\u{e9}.exe".encode_utf16().collect::<Vec<_>>()), Some(2));
         assert_eq!(agent_kind_utf16(&long.encode_utf16().collect::<Vec<_>>()), Some(2));
+        assert_eq!(agent_kind_utf16(&long_ver.encode_utf16().collect::<Vec<_>>()), Some(0));
         // an unpaired surrogate (lossy: U+FFFD)
         let bad = [b'n' as u16, b'o' as u16, b'd' as u16, b'e' as u16, b'-' as u16, 0xd800];
         assert_eq!(agent_kind_utf16(&bad), old(&bad));
+        assert_eq!(agent_kind_utf16(&[0xd800]), old(&[0xd800]));
     }
 
     #[test]

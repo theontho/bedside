@@ -137,34 +137,46 @@ fn le_u32(b: &[u8], off: usize) -> u32 {
 }
 
 /// Parse a raw `STORAGE_TEMPERATURE_DATA_DESCRIPTOR` buffer returned by
-/// `IOCTL_STORAGE_QUERY_PROPERTY` (`StorageDeviceTemperatureProperty`).
-/// Bounds `InfoCount` against `bytes.len()` and filters out invalid sensors.
-pub(crate) fn parse_storage_temperature_descriptor(bytes: &[u8]) -> Option<DriveTemps> {
+/// `IOCTL_STORAGE_QUERY_PROPERTY` (`StorageDeviceTemperatureProperty`) into
+/// `out`, reusing its `sensors` allocation in-place. Returns `true` if at
+/// least one valid temperature sensor was decoded.
+pub(crate) fn parse_storage_temperature_descriptor_into(bytes: &[u8], out: &mut DriveTemps) -> bool {
     const HDR: usize = std::mem::size_of::<StorageTemperatureDataDescriptorHeader>();
     const ENTRY: usize = std::mem::size_of::<StorageTemperatureInfo>();
+    out.sensors.clear();
+    out.critical_c = None;
+    out.warning_c = None;
     if bytes.len() < HDR {
-        return None;
+        return false;
     }
-    let critical_c = valid_drive_threshold(le_i16(bytes, 8));
-    let warning_c = valid_drive_threshold(le_i16(bytes, 10));
+    out.critical_c = valid_drive_threshold(le_i16(bytes, 8));
+    out.warning_c = valid_drive_threshold(le_i16(bytes, 10));
     let info_count = le_u16(bytes, 12) as usize;
     let avail = (bytes.len() - HDR) / ENTRY;
     let count = info_count.min(avail).min(MAX_DRIVE_TEMP_SENSORS);
 
-    let mut sensors = Vec::with_capacity(count);
+    if out.sensors.capacity() < count {
+        out.sensors.reserve(count - out.sensors.len());
+    }
     for i in 0..count {
         let base = HDR + i * ENTRY;
         let index = le_u16(bytes, base);
         let temp_raw = le_i16(bytes, base + 2);
         let over_raw = le_i16(bytes, base + 4);
         if let Some(temp_c) = valid_drive_temp(temp_raw) {
-            sensors.push(DriveTempSensor { index, temp_c, over_threshold_c: valid_drive_threshold(over_raw) });
+            out.sensors.push(DriveTempSensor { index, temp_c, over_threshold_c: valid_drive_threshold(over_raw) });
         }
     }
-    if sensors.is_empty() {
-        return None;
-    }
-    Some(DriveTemps { critical_c, warning_c, sensors })
+    !out.sensors.is_empty()
+}
+
+/// Parse a raw `STORAGE_TEMPERATURE_DATA_DESCRIPTOR` buffer returned by
+/// `IOCTL_STORAGE_QUERY_PROPERTY` (`StorageDeviceTemperatureProperty`).
+/// Bounds `InfoCount` against `bytes.len()` and filters out invalid sensors.
+#[cfg(test)]
+pub(crate) fn parse_storage_temperature_descriptor(bytes: &[u8]) -> Option<DriveTemps> {
+    let mut out = DriveTemps::default();
+    parse_storage_temperature_descriptor_into(bytes, &mut out).then_some(out)
 }
 
 // ---------------------------------------------------------------- Wi-Fi (wlanapi.dll)
@@ -177,7 +189,15 @@ pub(crate) const WLAN_INTF_OPCODE_CURRENT_CONNECTION: u32 = 7;
 pub(crate) const WLAN_INTF_OPCODE_REALTIME_CONNECTION_QUALITY: u32 = 19;
 pub(crate) const WLAN_INTF_OPCODE_RSSI: u32 = 0x1000_0102;
 pub(crate) const ERROR_INVALID_HANDLE: u32 = 6;
+pub(crate) const ERROR_NOT_SUPPORTED: u32 = 50;
+pub(crate) const ERROR_INVALID_PARAMETER: u32 = 87;
 pub(crate) const ERROR_SERVICE_NOT_ACTIVE: u32 = 1062;
+
+/// True when a `WlanQueryInterface` return code indicates the opcode itself is
+/// unsupported on this OS version (so subsequent ticks should skip it).
+pub(crate) fn is_wlan_opcode_unsupported(rc: u32) -> bool {
+    matches!(rc, ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER)
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -575,6 +595,113 @@ pub(crate) fn paging_rates(prev: SysPerfCounters, cur: SysPerfCounters, dt_s: f6
     Some((majflt, swap_out))
 }
 
+// ---------------------------------------------------------------- pure hot-path helpers
+
+/// Initial `SystemProcessInformation` buffer size in 8-byte words (512 KiB).
+pub(crate) const PROC_BUF_INIT_WORDS: usize = 64 * 1024;
+/// Retention cap for `Win::proc_buf` / `Procs::win_buf` in 8-byte words (4 MiB).
+pub(crate) const PROC_BUF_MAX_RETAIN_WORDS: usize = 512 * 1024;
+/// Hard ceiling for a single `SystemProcessInformation` growth attempt (64 MiB).
+pub(crate) const PROC_BUF_HARD_LIMIT_WORDS: usize = 8 * 1024 * 1024;
+
+/// Compute the next `u64`-word capacity for `NtQuerySystemInformation(SystemProcessInformation)`
+/// after `STATUS_INFO_LENGTH_MISMATCH`. Uses saturating arithmetic (safe under
+/// `overflow-checks = true`) and bounds growth to `PROC_BUF_HARD_LIMIT_WORDS`.
+pub(crate) fn next_proc_buf_words(cur_cap_words: usize, ret_bytes: u32) -> Option<usize> {
+    let cur_bytes = cur_cap_words.saturating_mul(8);
+    let base_bytes = (ret_bytes as usize).max(cur_bytes).max(PROC_BUF_INIT_WORDS * 8);
+    let grown_bytes = base_bytes.saturating_mul(5) / 4;
+    let mut words = grown_bytes.div_ceil(8).max(cur_cap_words.saturating_add(1024));
+    if cur_cap_words >= PROC_BUF_HARD_LIMIT_WORDS {
+        return None;
+    }
+    if words > PROC_BUF_HARD_LIMIT_WORDS {
+        words = PROC_BUF_HARD_LIMIT_WORDS;
+    }
+    Some(words)
+}
+
+/// Case-insensitive ASCII prefix match directly on a NUL-terminated (or
+/// bounded) UTF-16 slice, with zero heap allocation. `prefix_lower` must be
+/// lowercase ASCII bytes.
+pub(crate) fn wide_starts_with_ascii_ci(wide: &[u16], prefix_lower: &[u8]) -> bool {
+    if wide.len() < prefix_lower.len() {
+        return false;
+    }
+    for (&w, &p) in wide.iter().zip(prefix_lower) {
+        if w == 0 || w >= 0x80 || (w as u8).to_ascii_lowercase() != p {
+            return false;
+        }
+    }
+    true
+}
+
+/// Strip a trailing `.exe` (ASCII case-insensitive) from a UTF-16 image name
+/// without allocating.
+pub(crate) fn strip_exe_utf16(name: &[u16]) -> &[u16] {
+    if name.len() >= 4 {
+        let tail = &name[name.len() - 4..];
+        if tail[0] == b'.' as u16
+            && (tail[1] == b'e' as u16 || tail[1] == b'E' as u16)
+            && (tail[2] == b'x' as u16 || tail[2] == b'X' as u16)
+            && (tail[3] == b'e' as u16 || tail[3] == b'E' as u16)
+        {
+            return &name[..name.len() - 4];
+        }
+    }
+    name
+}
+
+/// Format `\\.\PhysicalDrive{n}\0` into a fixed stack UTF-16 buffer (zero
+/// heap allocation). Supports `0..=999`.
+pub(crate) fn physical_drive_wide(n: usize) -> ([u16; 24], usize) {
+    const PREFIX: &[u8] = br"\\.\PhysicalDrive";
+    let mut buf = [0u16; 24];
+    for (dst, &b) in buf.iter_mut().zip(PREFIX) {
+        *dst = u16::from(b);
+    }
+    let mut len = PREFIX.len();
+    let mut tmp = [0u8; 20];
+    let mut d = 0usize;
+    let mut v = n;
+    loop {
+        tmp[d] = b'0' + (v % 10) as u8;
+        d += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    while d > 0 && len + 1 < buf.len() {
+        d -= 1;
+        buf[len] = u16::from(tmp[d]);
+        len += 1;
+    }
+    buf[len] = 0;
+    (buf, len)
+}
+
+/// Sum `(total_bytes, used_bytes)` across a `SYSTEM_PAGEFILE_INFORMATION`
+/// linked list written by `NtQuerySystemInformation(18)`.
+pub(crate) fn parse_pagefiles(bytes: &[u8], page_size: u64) -> (u64, u64) {
+    let page = if page_size > 0 { page_size } else { 4096 };
+    let (mut total, mut used, mut off) = (0u64, 0u64, 0usize);
+    // SYSTEM_PAGEFILE_INFORMATION: NextEntryOffset, TotalSize, TotalInUse, PeakUsage (all u32)
+    while off.checked_add(16).is_some_and(|end| end <= bytes.len()) {
+        let next = le_u32(bytes, off) as usize;
+        let sz = u64::from(le_u32(bytes, off + 4));
+        let in_use = u64::from(le_u32(bytes, off + 8));
+        total = total.saturating_add(sz.saturating_mul(page));
+        used = used.saturating_add(in_use.saturating_mul(page));
+        if next == 0 {
+            break;
+        }
+        let Some(next_off) = off.checked_add(next) else { break };
+        off = next_off;
+    }
+    (total, used)
+}
+
 // ---------------------------------------------------------------- compile-time layout assertions
 
 #[cfg(target_pointer_width = "64")]
@@ -660,8 +787,8 @@ mod imp {
 
     /// Query `StorageDeviceTemperatureProperty` on an already-open
     /// `\\.\PhysicalDriveN` handle (opened with `dwDesiredAccess = 0`: no
-    /// administrator rights needed).
-    pub(crate) fn query_drive_temps(h: HANDLE) -> Option<DriveTemps> {
+    /// administrator rights needed), reusing `out.sensors` capacity in-place.
+    pub(crate) fn query_drive_temps_into(h: HANDLE, out: &mut DriveTemps) -> bool {
         let mut query =
             StoragePropertyQuery { property_id: STORAGE_DEVICE_TEMPERATURE_PROPERTY, query_type: STORAGE_PROPERTY_STANDARD_QUERY, additional_parameters: [0] };
         // 288 bytes: 24-byte header + up to 16 StorageTemperatureInfo entries.
@@ -681,12 +808,20 @@ mod imp {
             )
         };
         if ok == 0 {
-            return None;
+            out.sensors.clear();
+            return false;
         }
         let n = (ret as usize).min(buf.len() * 4);
         // SAFETY: buf holds buf.len()*4 initialized bytes.
         let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
-        parse_storage_temperature_descriptor(bytes)
+        parse_storage_temperature_descriptor_into(bytes, out)
+    }
+
+    /// Query `StorageDeviceTemperatureProperty` into a freshly allocated
+    /// `DriveTemps` (used during initial disk discovery).
+    pub(crate) fn query_drive_temps(h: HANDLE) -> Option<DriveTemps> {
+        let mut out = DriveTemps::default();
+        query_drive_temps_into(h, &mut out).then_some(out)
     }
 
     /// Query `NtQuerySystemInformation(SystemPerformanceInformation)` for
@@ -755,11 +890,15 @@ mod imp {
         fns: Option<WlanFns>,
         handle: HANDLE,
         dll_missing: bool,
+        /// Set when `wlan_intf_opcode_realtime_connection_quality` returns
+        /// `ERROR_NOT_SUPPORTED` / `ERROR_INVALID_PARAMETER` (pre-24H2 Windows),
+        /// so subsequent ticks skip the guaranteed-failing RPC call.
+        realtime_unsupported: bool,
     }
 
     impl Default for WinWifi {
         fn default() -> Self {
-            Self { dll: std::ptr::null_mut(), fns: None, handle: std::ptr::null_mut(), dll_missing: false }
+            Self { dll: std::ptr::null_mut(), fns: None, handle: std::ptr::null_mut(), dll_missing: false, realtime_unsupported: false }
         }
     }
 
@@ -783,6 +922,7 @@ mod imp {
                 unsafe { (fns.close_handle)(self.handle, std::ptr::null_mut()) };
             }
             self.handle = std::ptr::null_mut();
+            self.realtime_unsupported = false;
         }
 
         fn ensure_dll(&mut self) -> Option<WlanFns> {
@@ -873,30 +1013,35 @@ mod imp {
 
                 // 1) Prefer `wlan_intf_opcode_realtime_connection_quality`
                 //    (Windows 11 24H2+), which omits BSSID and therefore works
-                //    even when Windows Location consent is disabled.
-                let mut rt_sz = 0u32;
-                let mut rt_ptr: *mut c_void = std::ptr::null_mut();
-                // SAFETY: self.handle and interface_guid are valid; rt_ptr freed by WlanMem.
-                let rt_rc = unsafe {
-                    (fns.query_interface)(
-                        self.handle,
-                        &iface.interface_guid,
-                        WLAN_INTF_OPCODE_REALTIME_CONNECTION_QUALITY,
-                        std::ptr::null_mut(),
-                        &mut rt_sz,
-                        &mut rt_ptr,
-                        std::ptr::null_mut(),
-                    )
-                };
-                if rt_rc == 0 && !rt_ptr.is_null() {
-                    let _rt_guard = WlanMem { free: fns.free_memory, ptr: rt_ptr };
-                    // SAFETY: rt_ptr points to rt_sz bytes allocated by WlanQueryInterface.
-                    let bytes = unsafe { std::slice::from_raw_parts(rt_ptr.cast::<u8>(), rt_sz as usize) };
-                    if let Some((rssi, q, tx, rx)) = parse_realtime_connection_quality(bytes) {
-                        rt_rssi = rssi;
-                        quality = Some(q);
-                        tx_rate = tx;
-                        rx_rate = rx;
+                //    even when Windows Location consent is disabled. Skip once
+                //    this OS version reports the opcode unsupported.
+                if !self.realtime_unsupported {
+                    let mut rt_sz = 0u32;
+                    let mut rt_ptr: *mut c_void = std::ptr::null_mut();
+                    // SAFETY: self.handle and interface_guid are valid; rt_ptr freed by WlanMem.
+                    let rt_rc = unsafe {
+                        (fns.query_interface)(
+                            self.handle,
+                            &iface.interface_guid,
+                            WLAN_INTF_OPCODE_REALTIME_CONNECTION_QUALITY,
+                            std::ptr::null_mut(),
+                            &mut rt_sz,
+                            &mut rt_ptr,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if rt_rc == 0 && !rt_ptr.is_null() {
+                        let _rt_guard = WlanMem { free: fns.free_memory, ptr: rt_ptr };
+                        // SAFETY: rt_ptr points to rt_sz bytes allocated by WlanQueryInterface.
+                        let bytes = unsafe { std::slice::from_raw_parts(rt_ptr.cast::<u8>(), rt_sz as usize) };
+                        if let Some((rssi, q, tx, rx)) = parse_realtime_connection_quality(bytes) {
+                            rt_rssi = rssi;
+                            quality = Some(q);
+                            tx_rate = tx;
+                            rx_rate = rx;
+                        }
+                    } else if is_wlan_opcode_unsupported(rt_rc) {
+                        self.realtime_unsupported = true;
                     }
                 }
 
@@ -935,31 +1080,34 @@ mod imp {
                     }
                 }
 
-                // 3) Query direct RSSI independently of current-connection consent.
-                let mut rssi_opcode = None;
-                let mut rssi_sz = 0u32;
-                let mut rssi_ptr: *mut c_void = std::ptr::null_mut();
-                // SAFETY: self.handle and interface_guid are valid; rssi_ptr freed by WlanMem.
-                let rrc = unsafe {
-                    (fns.query_interface)(
-                        self.handle,
-                        &iface.interface_guid,
-                        WLAN_INTF_OPCODE_RSSI,
-                        std::ptr::null_mut(),
-                        &mut rssi_sz,
-                        &mut rssi_ptr,
-                        std::ptr::null_mut(),
-                    )
-                };
-                if rrc == 0 && !rssi_ptr.is_null() {
-                    let _rssi_guard = WlanMem { free: fns.free_memory, ptr: rssi_ptr };
-                    if (rssi_sz as usize) >= std::mem::size_of::<i32>() {
-                        // SAFETY: rssi_ptr holds at least 4 bytes.
-                        rssi_opcode = Some(unsafe { std::ptr::read_unaligned(rssi_ptr.cast::<i32>()) });
+                // 3) Query direct RSSI only when realtime connection quality did
+                //    not already deliver a valid direct `lRssi` in dBm.
+                let mut rssi_opcode = rt_rssi;
+                if rssi_opcode.is_none() {
+                    let mut rssi_sz = 0u32;
+                    let mut rssi_ptr: *mut c_void = std::ptr::null_mut();
+                    // SAFETY: self.handle and interface_guid are valid; rssi_ptr freed by WlanMem.
+                    let rrc = unsafe {
+                        (fns.query_interface)(
+                            self.handle,
+                            &iface.interface_guid,
+                            WLAN_INTF_OPCODE_RSSI,
+                            std::ptr::null_mut(),
+                            &mut rssi_sz,
+                            &mut rssi_ptr,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if rrc == 0 && !rssi_ptr.is_null() {
+                        let _rssi_guard = WlanMem { free: fns.free_memory, ptr: rssi_ptr };
+                        if (rssi_sz as usize) >= std::mem::size_of::<i32>() {
+                            // SAFETY: rssi_ptr holds at least 4 bytes.
+                            rssi_opcode = Some(unsafe { std::ptr::read_unaligned(rssi_ptr.cast::<i32>()) });
+                        }
                     }
                 }
 
-                if let Some(sample) = resolve_wifi_sample(state, rssi_opcode.or(rt_rssi), quality, tx_rate, rx_rate) {
+                if let Some(sample) = resolve_wifi_sample(state, rssi_opcode, quality, tx_rate, rx_rate) {
                     return Some(sample);
                 }
             }
@@ -999,20 +1147,31 @@ mod imp {
 
     /// Dynamically loaded `setupapi.dll` reader for unprivileged
     /// `IOCTL_BATTERY_QUERY_INFORMATION` / `IOCTL_BATTERY_QUERY_STATUS` details.
+    ///
+    /// Keeps the discovered system battery device handle and static
+    /// `BatteryInformation` cached across samples so 10 s ticks and 2 s
+    /// sensors-panel refreshes avoid repeating SetupAPI PnP enumeration and
+    /// `CreateFileW` / `CloseHandle`.
     pub(crate) struct WinBatteryReader {
         dll: HMODULE,
         fns: Option<SetupApiFns>,
         dll_missing: bool,
+        handle: Option<Handle>,
+        tag: u32,
+        info: Option<BatteryInformation>,
+        info_dirty: bool,
+        temp_supported: Option<bool>,
     }
 
     impl Default for WinBatteryReader {
         fn default() -> Self {
-            Self { dll: std::ptr::null_mut(), fns: None, dll_missing: false }
+            Self { dll: std::ptr::null_mut(), fns: None, dll_missing: false, handle: None, tag: 0, info: None, info_dirty: false, temp_supported: None }
         }
     }
 
     impl Drop for WinBatteryReader {
         fn drop(&mut self) {
+            self.handle = None;
             if !self.dll.is_null() {
                 // SAFETY: dll came from LoadLibraryExW.
                 unsafe { FreeLibrary(self.dll) };
@@ -1022,6 +1181,24 @@ mod imp {
     }
 
     impl WinBatteryReader {
+        /// Mark cached static battery metadata (`full_charged_capacity`,
+        /// `cycle_count`) and temperature-support probe for refresh on the
+        /// next read (called on 60 s rescan).
+        pub(crate) fn refresh_info(&mut self) {
+            self.info_dirty = true;
+            if self.temp_supported == Some(false) {
+                self.temp_supported = None;
+            }
+        }
+
+        fn clear_cached(&mut self) {
+            self.handle = None;
+            self.tag = 0;
+            self.info = None;
+            self.info_dirty = false;
+            self.temp_supported = None;
+        }
+
         fn ensure_dll(&mut self) -> Option<SetupApiFns> {
             if let Some(fns) = self.fns {
                 return Some(fns);
@@ -1070,6 +1247,14 @@ mod imp {
         }
 
         fn read_ioctl(&mut self, ps: Option<SystemPowerFallback>) -> Option<Battery> {
+            // Fast path: reuse the open battery device handle without SetupAPI enumeration.
+            if self.handle.is_some() {
+                if let Some(b) = self.read_cached_handle(ps) {
+                    return Some(b);
+                }
+                self.clear_cached();
+            }
+
             let fns = self.ensure_dll()?;
             // SAFETY: GUID_DEVICE_BATTERY is valid; returned set freed by DevInfoSet.
             let hdev = unsafe { (fns.get_class_devs)(&GUID_DEVICE_BATTERY, std::ptr::null(), std::ptr::null_mut(), DIGCF_PRESENT | DIGCF_DEVICEINTERFACE) };
@@ -1078,6 +1263,8 @@ mod imp {
             }
             let _set = DevInfoSet { destroy: fns.destroy_list, handle: hdev };
 
+            let mut stack_buf = [0u64; 128];
+            let mut heap_buf = Vec::new();
             for idx in 0..8u32 {
                 let mut did = SpDeviceInterfaceData { cb_size: std::mem::size_of::<SpDeviceInterfaceData>() as u32, ..Default::default() };
                 // SAFETY: hdev is valid; did carries its cbSize.
@@ -1091,16 +1278,21 @@ mod imp {
                 if req < min_sz || req > 4096 {
                     continue;
                 }
-                let mut buf = vec![0u64; (req as usize + 2).div_ceil(8)];
-                let detail = buf.as_mut_ptr().cast::<SpDeviceInterfaceDetailDataW>();
-                // SAFETY: buf is 8-aligned and at least req >= min_sz bytes long.
-                unsafe { (*detail).cb_size = min_sz };
-                // SAFETY: detail holds req bytes and carries cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W).
-                if unsafe { (fns.get_detail)(hdev, &mut did, detail, req, &mut req, std::ptr::null_mut()) } == 0 {
+                let detail_ptr = if (req as usize) + 2 <= stack_buf.len() * 8 {
+                    stack_buf.as_mut_ptr().cast::<SpDeviceInterfaceDetailDataW>()
+                } else {
+                    let words = (req as usize + 2).div_ceil(8);
+                    heap_buf.resize(words, 0);
+                    heap_buf.as_mut_ptr().cast::<SpDeviceInterfaceDetailDataW>()
+                };
+                // SAFETY: detail_ptr is 8-aligned and at least req >= min_sz bytes long.
+                unsafe { (*detail_ptr).cb_size = min_sz };
+                // SAFETY: detail_ptr holds req bytes and carries cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W).
+                if unsafe { (fns.get_detail)(hdev, &mut did, detail_ptr, req, &mut req, std::ptr::null_mut()) } == 0 {
                     continue;
                 }
                 // SAFETY: DevicePath starts at offset 4 inside detail and is NUL-terminated within req bytes.
-                let path_ptr = unsafe { std::ptr::addr_of!((*detail).device_path).cast::<u16>() };
+                let path_ptr = unsafe { std::ptr::addr_of!((*detail_ptr).device_path).cast::<u16>() };
                 // SAFETY: path_ptr is NUL-terminated; GENERIC_READ works unprivileged for battery query IOCTLs.
                 let raw_h = unsafe {
                     CreateFileW(path_ptr, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null_mut(), OPEN_EXISTING, 0, std::ptr::null_mut())
@@ -1108,16 +1300,46 @@ mod imp {
                 if raw_h == INVALID_HANDLE_VALUE {
                     continue;
                 }
-                let h = Handle(raw_h);
-                if let Some(b) = query_battery_handle(h.0, ps) {
+                self.handle = Some(Handle(raw_h));
+                self.tag = 0;
+                self.info = None;
+                self.info_dirty = true;
+                self.temp_supported = None;
+                if let Some(b) = self.read_cached_handle(ps) {
                     return Some(b);
                 }
+                self.clear_cached();
             }
             None
         }
+
+        fn read_cached_handle(&mut self, ps: Option<SystemPowerFallback>) -> Option<Battery> {
+            let h = self.handle.as_ref()?.0;
+            let tag = query_battery_tag(h)?;
+            if tag != self.tag || self.info.is_none() || self.info_dirty {
+                let info = query_battery_info(h, tag)?;
+                if tag != self.tag {
+                    self.temp_supported = None;
+                }
+                self.tag = tag;
+                self.info = Some(info);
+                self.info_dirty = false;
+            }
+            let info = self.info.as_ref()?;
+            let status = query_battery_status(h, tag);
+            let temp_dk = if self.temp_supported != Some(false) {
+                let t = query_battery_u32(h, tag, BATTERY_TEMPERATURE_LEVEL);
+                self.temp_supported = Some(t.is_some());
+                t
+            } else {
+                None
+            };
+            let est_secs = query_battery_u32(h, tag, BATTERY_ESTIMATED_TIME_LEVEL);
+            build_battery(Some(info), status.as_ref(), temp_dk, est_secs, ps)
+        }
     }
 
-    fn query_battery_handle(h: HANDLE, ps: Option<SystemPowerFallback>) -> Option<Battery> {
+    fn query_battery_tag(h: HANDLE) -> Option<u32> {
         let mut wait = 0u32;
         let mut tag = 0u32;
         let mut ret = 0u32;
@@ -1125,14 +1347,15 @@ mod imp {
         let ok = unsafe {
             DeviceIoControl(h, IOCTL_BATTERY_QUERY_TAG, (&mut wait as *mut u32).cast(), 4, (&mut tag as *mut u32).cast(), 4, &mut ret, std::ptr::null_mut())
         };
-        if ok == 0 || tag == 0 {
-            return None;
-        }
+        (ok != 0 && tag != 0).then_some(tag)
+    }
 
+    fn query_battery_info(h: HANDLE, tag: u32) -> Option<BatteryInformation> {
         let mut bqi = BatteryQueryInformation { battery_tag: tag, information_level: BATTERY_INFORMATION_LEVEL, at_rate: 0 };
         let mut info = BatteryInformation::default();
+        let mut ret = 0u32;
         // SAFETY: bqi and info are valid structs of the passed sizes.
-        let ok_info = unsafe {
+        let ok = unsafe {
             DeviceIoControl(
                 h,
                 IOCTL_BATTERY_QUERY_INFORMATION,
@@ -1144,14 +1367,15 @@ mod imp {
                 std::ptr::null_mut(),
             )
         } != 0;
-        if !ok_info || (info.capabilities & BATTERY_SYSTEM_BATTERY) == 0 {
-            return None;
-        }
+        (ok && (info.capabilities & BATTERY_SYSTEM_BATTERY) != 0).then_some(info)
+    }
 
+    fn query_battery_status(h: HANDLE, tag: u32) -> Option<BatteryStatus> {
         let mut bws = BatteryWaitStatus { battery_tag: tag, ..Default::default() };
         let mut status = BatteryStatus::default();
+        let mut ret = 0u32;
         // SAFETY: bws and status are valid structs of the passed sizes.
-        let ok_status = unsafe {
+        let ok = unsafe {
             DeviceIoControl(
                 h,
                 IOCTL_BATTERY_QUERY_STATUS,
@@ -1163,47 +1387,32 @@ mod imp {
                 std::ptr::null_mut(),
             )
         } != 0;
+        ok.then_some(status)
+    }
 
-        bqi.information_level = BATTERY_TEMPERATURE_LEVEL;
-        let mut temp_dk = 0u32;
-        // SAFETY: bqi and temp_dk are valid buffers.
-        let temp_dk = (unsafe {
+    fn query_battery_u32(h: HANDLE, tag: u32, level: u32) -> Option<u32> {
+        let mut bqi = BatteryQueryInformation { battery_tag: tag, information_level: level, at_rate: 0 };
+        let mut val = 0u32;
+        let mut ret = 0u32;
+        // SAFETY: bqi and val are valid buffers.
+        let ok = unsafe {
             DeviceIoControl(
                 h,
                 IOCTL_BATTERY_QUERY_INFORMATION,
                 (&mut bqi as *mut BatteryQueryInformation).cast(),
                 std::mem::size_of::<BatteryQueryInformation>() as u32,
-                (&mut temp_dk as *mut u32).cast(),
+                (&mut val as *mut u32).cast(),
                 4,
                 &mut ret,
                 std::ptr::null_mut(),
             )
-        } != 0)
-            .then_some(temp_dk);
-
-        bqi.information_level = BATTERY_ESTIMATED_TIME_LEVEL;
-        let mut est_secs = 0u32;
-        // SAFETY: bqi and est_secs are valid buffers.
-        let est_secs = (unsafe {
-            DeviceIoControl(
-                h,
-                IOCTL_BATTERY_QUERY_INFORMATION,
-                (&mut bqi as *mut BatteryQueryInformation).cast(),
-                std::mem::size_of::<BatteryQueryInformation>() as u32,
-                (&mut est_secs as *mut u32).cast(),
-                4,
-                &mut ret,
-                std::ptr::null_mut(),
-            )
-        } != 0)
-            .then_some(est_secs);
-
-        build_battery(Some(&info), ok_status.then_some(&status), temp_dk, est_secs, ps)
+        } != 0;
+        ok.then_some(val)
     }
 }
 
 #[cfg(windows)]
-pub(crate) use imp::{WinBatteryReader, WinWifi, query_drive_temps, query_sys_perf_info};
+pub(crate) use imp::{WinBatteryReader, WinWifi, query_drive_temps, query_drive_temps_into, query_sys_perf_info};
 
 // ---------------------------------------------------------------- tests
 
@@ -1419,5 +1628,104 @@ mod tests {
         let before = SysPerfCounters { page_read_count: u32::MAX - 9, dirty_pages_write_count: u32::MAX - 4 };
         let after = SysPerfCounters { page_read_count: 10, dirty_pages_write_count: 5 };
         assert_eq!(paging_rates(before, after, 1.0), Some((20.0, 10.0)));
+    }
+
+    #[test]
+    fn storage_temp_parser_reuses_sensor_vec_in_place() {
+        let mut temps = DriveTemps::default();
+        let buf1 = make_temp_descriptor(85, 80, 2, &[(0, 40, 80), (1, 48, 82)]);
+        assert!(parse_storage_temperature_descriptor_into(&buf1, &mut temps));
+        assert_eq!(temps.sensors.len(), 2);
+        let ptr1 = temps.sensors.as_ptr();
+        let cap1 = temps.sensors.capacity();
+
+        // Second parse with <= capacity reuses the exact same heap allocation
+        let buf2 = make_temp_descriptor(85, 80, 2, &[(0, 43, 80), (1, 52, 82)]);
+        assert!(parse_storage_temperature_descriptor_into(&buf2, &mut temps));
+        assert_eq!(temps.sensors.as_ptr(), ptr1);
+        assert_eq!(temps.sensors.capacity(), cap1);
+        assert_eq!(temps.primary_temp(), Some(43.0));
+
+        // Invalid/truncated buffer clears sensors cleanly without dropping capacity
+        assert!(!parse_storage_temperature_descriptor_into(&[0u8; 8], &mut temps));
+        assert!(temps.sensors.is_empty());
+        assert_eq!(temps.primary_temp(), None);
+        assert_eq!(temps.sensors.as_ptr(), ptr1);
+    }
+
+    #[test]
+    fn wlan_unsupported_opcode_detection() {
+        assert!(is_wlan_opcode_unsupported(ERROR_NOT_SUPPORTED));
+        assert!(is_wlan_opcode_unsupported(ERROR_INVALID_PARAMETER));
+        assert!(!is_wlan_opcode_unsupported(0));
+        assert!(!is_wlan_opcode_unsupported(5)); // ERROR_ACCESS_DENIED (Location consent off)
+        assert!(!is_wlan_opcode_unsupported(ERROR_INVALID_HANDLE));
+        assert!(!is_wlan_opcode_unsupported(ERROR_SERVICE_NOT_ACTIVE));
+    }
+
+    #[test]
+    fn proc_buf_growth_bounds_and_overflow_safety() {
+        // Initial growth from empty uses at least 1.25x initial size
+        let w1 = next_proc_buf_words(0, 0).unwrap();
+        assert!(w1 >= PROC_BUF_INIT_WORDS);
+
+        // Growth respects kernel-reported ReturnLength with 25% headroom
+        let ret = 1_000_000u32;
+        let w2 = next_proc_buf_words(PROC_BUF_INIT_WORDS, ret).unwrap();
+        assert!(w2 * 8 >= (ret as usize) * 5 / 4);
+
+        // Monotonic progress even when kernel returns 0
+        let w3 = next_proc_buf_words(w2, 0).unwrap();
+        assert!(w3 > w2);
+
+        // Saturates cleanly at hard limit without overflowing under overflow-checks
+        assert_eq!(next_proc_buf_words(PROC_BUF_INIT_WORDS, u32::MAX), Some(PROC_BUF_HARD_LIMIT_WORDS));
+        assert_eq!(next_proc_buf_words(PROC_BUF_HARD_LIMIT_WORDS, u32::MAX), None);
+    }
+
+    #[test]
+    fn utf16_prefix_strip_and_physical_drive_helpers() {
+        let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        assert!(wide_starts_with_ascii_ci(&w("Tailscale\0"), b"tailscale"));
+        assert!(wide_starts_with_ascii_ci(&w("TAILSCALE 2\0"), b"tailscale"));
+        assert!(wide_starts_with_ascii_ci(&w("Microsoft Hyper-V Network Adapter #2\0"), b"microsoft hyper-v network adapter"));
+        assert!(!wide_starts_with_ascii_ci(&w("Tail\0scale"), b"tailscale"));
+        assert!(!wide_starts_with_ascii_ci(&w("Täilscale"), b"tailscale"));
+        assert!(!wide_starts_with_ascii_ci(&w("Eth"), b"ethernet"));
+
+        assert_eq!(String::from_utf16_lossy(strip_exe_utf16(&w("Claude.EXE"))), "Claude");
+        assert_eq!(String::from_utf16_lossy(strip_exe_utf16(&w("svchost.exe"))), "svchost");
+        assert_eq!(String::from_utf16_lossy(strip_exe_utf16(&w("claude.exe.exe"))), "claude.exe");
+        assert_eq!(String::from_utf16_lossy(strip_exe_utf16(&w(".exe"))), "");
+        assert_eq!(String::from_utf16_lossy(strip_exe_utf16(&w("a"))), "a");
+        assert_eq!(String::from_utf16_lossy(strip_exe_utf16(&w("app\u{e9}.Exe"))), "app\u{e9}");
+
+        for n in [0usize, 1, 9, 15, 123] {
+            let (buf, len) = physical_drive_wide(n);
+            assert_eq!(buf[len], 0);
+            assert_eq!(String::from_utf16_lossy(&buf[..len]), format!(r"\\.\PhysicalDrive{n}"));
+        }
+    }
+
+    #[test]
+    fn parses_pagefile_linked_list() {
+        assert_eq!(parse_pagefiles(&[], 4096), (0, 0));
+        assert_eq!(parse_pagefiles(&[0u8; 15], 4096), (0, 0));
+
+        // Two SYSTEM_PAGEFILE_INFORMATION entries linked by NextEntryOffset = 32
+        let mut raw = vec![0u8; 64];
+        raw[0..4].copy_from_slice(&32u32.to_le_bytes()); // NextEntryOffset
+        raw[4..8].copy_from_slice(&1024u32.to_le_bytes()); // TotalSize (pages)
+        raw[8..12].copy_from_slice(&256u32.to_le_bytes()); // TotalInUse (pages)
+        raw[32..36].copy_from_slice(&0u32.to_le_bytes()); // end of chain
+        raw[36..40].copy_from_slice(&2048u32.to_le_bytes());
+        raw[40..44].copy_from_slice(&512u32.to_le_bytes());
+        assert_eq!(parse_pagefiles(&raw, 4096), (3072 * 4096, 768 * 4096));
+        assert_eq!(parse_pagefiles(&raw, 0), (3072 * 4096, 768 * 4096));
+        assert_eq!(parse_pagefiles(&raw, 8192), (3072 * 8192, 768 * 8192));
+
+        // Bogus NextEntryOffset past buffer end stops cleanly without panic
+        raw[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(parse_pagefiles(&raw, 4096), (1024 * 4096, 256 * 4096));
     }
 }

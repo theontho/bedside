@@ -87,6 +87,7 @@ struct Ids {
 }
 
 struct Disk {
+    num: usize,
     name: String,
     h: Handle,
     ids: [u32; 3],
@@ -96,7 +97,7 @@ struct Disk {
     temp_id: Option<u32>,
     /// None = probe on next medium tick, Some(false) = retry on 60 s rescan
     temp_supported: Option<bool>,
-    /// latest parsed `StorageDeviceTemperatureProperty` snapshot
+    /// latest parsed `StorageDeviceTemperatureProperty` snapshot (reused in place)
     temps: Option<DriveTemps>,
 }
 
@@ -108,6 +109,10 @@ struct Net {
     ids: [u32; 4],
     prev: Option<[u64; 2]>,
     seen: bool,
+    /// True when the interface disappeared (`ERROR_FILE_NOT_FOUND` or absent
+    /// from `GetIfTable2`), so 1 Hz ticks skip `GetIfEntry2` until the next
+    /// 60 s rescan sees it again.
+    absent: bool,
     /// True when this adapter is currently paired as an Azure/Hyper-V SR-IOV
     /// VF under a Hyper-V synthetic master and excluded from sampling/info.
     suppressed: bool,
@@ -132,12 +137,14 @@ pub struct Win {
     core_ids: Vec<u32>,
     prev: Vec<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION>,
     cur: Vec<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION>,
+    active_cores: usize,
     ncores: usize,
     prev_ns: u64,
     disks: Vec<Disk>,
     nets: Vec<Net>,
     last_scan: u64,
     last_medium: Option<u64>,
+    power_buf: Vec<PROCESSOR_POWER_INFORMATION>,
     mhz_last: Option<f64>,
     fs: Fs,
     cpu_name: String,
@@ -207,12 +214,14 @@ impl Win {
             core_ids: Vec::new(),
             prev: Vec::new(),
             cur: Vec::new(),
+            active_cores: active_processor_count(),
             ncores: 0,
             prev_ns: 0,
             disks: Vec::new(),
             nets: Vec::new(),
             last_scan: 0,
             last_medium: None,
+            power_buf: Vec::new(),
             mhz_last: None,
             fs: Fs::default(),
             cpu_name: String::new(),
@@ -292,6 +301,7 @@ impl Win {
     }
 
     fn rescan(&mut self, reg: &mut Registry) {
+        self.active_cores = active_processor_count();
         for d in &mut self.disks {
             if d.temp_supported == Some(false) {
                 d.temp_supported = None;
@@ -299,17 +309,17 @@ impl Win {
         }
         self.scan_disks(reg);
         self.wifi.try_open();
+        self.batt_reader.refresh_info();
     }
 
     /// \\.\PhysicalDrive0..15 that answer IOCTL_DISK_PERFORMANCE (opened
     /// without read or write access: no administrator rights needed).
     fn scan_disks(&mut self, reg: &mut Registry) {
         for n in 0..MAX_DISKS {
-            let name = format!("disk{n}");
-            if self.disks.iter().any(|d| d.name == name) {
+            if self.disks.iter().any(|d| d.num == n) {
                 continue;
             }
-            let path = crate::win::wide(format!(r"\\.\PhysicalDrive{n}"));
+            let (path, _) = winsensors::physical_drive_wide(n);
             // SAFETY: path is NUL-terminated; no security attributes or template.
             let h = unsafe { CreateFileW(path.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null_mut(), OPEN_EXISTING, 0, std::ptr::null_mut()) };
             if h == INVALID_HANDLE_VALUE {
@@ -319,11 +329,12 @@ impl Win {
             if disk_perf(h.0).is_none() {
                 continue; // dropped: closes the handle
             }
+            let name = format!("disk{n}");
             let ids = super::disk_ids(reg, &name);
             let temps = winsensors::query_drive_temps(h.0);
             let temp_supported = Some(temps.is_some());
             let temp_id = temps.as_ref().map(|_| reg.add(&format!("t.{name}"), 1));
-            self.disks.push(Disk { name, h, ids, prev: None, temp_id, temp_supported, temps });
+            self.disks.push(Disk { num: n, name, h, ids, prev: None, temp_id, temp_supported, temps });
         }
     }
 
@@ -364,7 +375,7 @@ impl Win {
         self.prof.mark(4, &mut pt);
         if medium_tick {
             self.last_medium = Some(now_ns);
-            self.mhz_last = cpu_mhz(self.ncores.max(1));
+            self.mhz_last = cpu_mhz(self.ncores.max(1), &mut self.power_buf);
         }
         if let Some(v) = self.mhz_last {
             s.set_f(self.id.mhz, 1, v);
@@ -379,17 +390,27 @@ impl Win {
 
     fn sample_cpu(&mut self, reg: &mut Registry, s: &mut Sample) {
         self.shared.busy_us = 0.0;
-        // SAFETY: no memory arguments.
-        let n = (unsafe { GetActiveProcessorCount(0xFFFF) } as usize).clamp(1, MAX_CORES);
-        self.cur.resize(n, Default::default());
         let sz = std::mem::size_of::<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION>();
+        let mut cap = self.active_cores.clamp(1, MAX_CORES);
         let mut ret = 0u32;
-        // SAFETY: cur holds n entries of sz bytes.
-        let st = unsafe { NtQuerySystemInformation(SystemProcessorPerformanceInformation, self.cur.as_mut_ptr().cast(), (n * sz) as u32, &mut ret) };
-        if st != 0 {
-            return;
+        for attempt in 0..2 {
+            if self.cur.len() < cap {
+                self.cur.resize(cap, Default::default());
+            }
+            // SAFETY: cur holds at least cap entries of sz bytes.
+            let st = unsafe { NtQuerySystemInformation(SystemProcessorPerformanceInformation, self.cur.as_mut_ptr().cast(), (cap * sz) as u32, &mut ret) };
+            if st == STATUS_INFO_LENGTH_MISMATCH && attempt == 0 {
+                // CPU hot-plug between rescans: refresh active core count and retry.
+                cap = active_processor_count().max((ret as usize).div_ceil(sz)).clamp(1, MAX_CORES);
+                self.active_cores = cap;
+                continue;
+            }
+            if st != 0 {
+                return;
+            }
+            break;
         }
-        let n = (ret as usize / sz).min(n);
+        let n = (ret as usize / sz).min(cap);
         for i in self.core_ids.len()..n {
             self.core_ids.push(reg.add(&format!("c.{i}"), 1));
         }
@@ -424,8 +445,9 @@ impl Win {
             }
         }
         self.ncores = n;
-        self.prev.clear();
-        self.prev.extend_from_slice(&self.cur[..n]);
+        // O(1) swap instead of copying n*48 bytes every second.
+        std::mem::swap(&mut self.prev, &mut self.cur);
+        self.prev.truncate(n);
     }
 
     /// Process, runnable-thread and paging-blocked thread counts (one system
@@ -443,8 +465,8 @@ impl Win {
                 ag[k] += 1;
             }
         });
-        // the scan reserves room for growth; keep it from creeping up
-        if buf.len() > 4 << 20 {
+        // the scan reserves room for growth; keep it from creeping past 4 MiB
+        if buf.capacity() > winsensors::PROC_BUF_MAX_RETAIN_WORDS {
             buf = Vec::new();
         }
         self.proc_buf = buf;
@@ -491,8 +513,9 @@ impl Win {
                 s.set(id.mapp, mib(used.saturating_sub(wired)));
             }
         }
+        let page_size = if ok_pi && pi.PageSize > 0 { pi.PageSize as u64 } else { 4096 };
         let (swtotal, swused, swout, majflt) = (id.swtotal, id.swused, id.swout, id.majflt);
-        if let Some((total, used)) = self.pagefiles() {
+        if let Some((total, used)) = self.pagefiles(page_size) {
             s.set(swtotal, mib(total));
             s.set(swused, mib(used));
         }
@@ -510,36 +533,36 @@ impl Win {
     }
 
     /// (size, in use) of all page files, bytes.
-    fn pagefiles(&mut self) -> Option<(u64, u64)> {
+    fn pagefiles(&mut self, page_size: u64) -> Option<(u64, u64)> {
         if self.pf_buf.is_empty() {
             self.pf_buf.resize(512, 0);
         }
         let mut ret = 0u32;
-        // SAFETY: pf_buf holds len*8 bytes, 8-aligned.
-        let st = unsafe { NtQuerySystemInformation(PAGE_FILE_INFORMATION, self.pf_buf.as_mut_ptr().cast(), (self.pf_buf.len() * 8) as u32, &mut ret) };
-        if st != 0 {
-            return None;
-        }
-        let page = 4096u64;
-        let base = self.pf_buf.as_ptr() as *const u8;
-        let (mut total, mut used, mut off) = (0u64, 0u64, 0usize);
-        // SYSTEM_PAGEFILE_INFORMATION: next offset, total, in use, peak (pages)
-        while off + 16 <= ret as usize {
-            // SAFETY: in bounds of what the kernel wrote; u32 fields.
-            let f = unsafe { std::slice::from_raw_parts(base.add(off) as *const u32, 4) };
-            total += f[1] as u64 * page;
-            used += f[2] as u64 * page;
-            if f[0] == 0 {
-                break;
+        for _ in 0..2 {
+            let cap = (self.pf_buf.len() * 8) as u32;
+            // SAFETY: pf_buf holds len*8 bytes, 8-aligned.
+            let st = unsafe { NtQuerySystemInformation(PAGE_FILE_INFORMATION, self.pf_buf.as_mut_ptr().cast(), cap, &mut ret) };
+            if st == STATUS_INFO_LENGTH_MISMATCH && ret > cap && ret <= 65_536 {
+                self.pf_buf.resize((ret as usize).div_ceil(8), 0);
+                continue;
             }
-            off += f[0] as usize;
+            if st != 0 {
+                return None;
+            }
+            let n = (ret as usize).min(self.pf_buf.len() * 8);
+            // SAFETY: pf_buf holds len*8 initialized bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(self.pf_buf.as_ptr().cast::<u8>(), n) };
+            return Some(winsensors::parse_pagefiles(bytes, page_size));
         }
-        Some((total, used))
+        None
     }
 
     fn sample_disks(&mut self, s: &mut Sample, dt: f64) {
         for d in &mut self.disks {
-            let Some(p) = disk_perf(d.h.0) else { continue };
+            let Some(p) = disk_perf(d.h.0) else {
+                d.prev = None;
+                continue;
+            };
             let cur = [p.BytesRead as u64, p.BytesWritten as u64, p.IdleTime as u64, p.QueryTime as u64];
             if let Some(o) = d.prev
                 && dt > 0.0
@@ -556,15 +579,16 @@ impl Win {
         }
     }
 
-    /// Every known interface by its LUID (GetIfEntry2, cheap), and the
-    /// whole table (GetIfTable2: ~0.4 ms with the filter and virtual
-    /// interfaces Windows lists) only when `rescan` is set, to find new ones.
+    /// Every known interface by its LUID (`GetIfEntry2`, stack-allocated, zero
+    /// kernel table copy) on 1 Hz ticks; full `GetIfTable2` only on startup
+    /// and 60 s rescan, reusing the returned table rows directly to avoid
+    /// redundant `GetIfEntry2` calls on rescan ticks.
     fn sample_nets(&mut self, reg: &mut Registry, s: &mut Sample, dt: f64, rescan: bool) {
-        if rescan {
-            self.scan_nets(reg);
+        if rescan && self.scan_and_sample_nets(reg, s, dt) {
+            return;
         }
         for n in &mut self.nets {
-            if n.suppressed {
+            if n.suppressed || n.absent {
                 n.seen = false;
                 n.prev = None;
                 continue;
@@ -573,46 +597,57 @@ impl Win {
             let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
             row.InterfaceLuid = n.luid;
             // SAFETY: row is a MIB_IF_ROW2 with its LUID set.
-            n.seen = unsafe { GetIfEntry2(&mut row) } == 0;
-            if !n.seen {
+            let rc = unsafe { GetIfEntry2(&mut row) };
+            if rc != 0 {
+                n.seen = false;
                 n.prev = None;
+                if rc == ERROR_FILE_NOT_FOUND {
+                    n.absent = true;
+                }
                 continue;
             }
+            n.seen = true;
             super::set_net(s, &n.ids, &mut n.prev, row.InOctets, row.OutOctets, dt);
         }
     }
 
     /// Physical adapters (Ethernet, Wi-Fi) and Tailscale; filter drivers
-    /// and virtual switches are skipped.
-    fn scan_nets(&mut self, reg: &mut Registry) {
+    /// and virtual switches are skipped. Also records counters directly from
+    /// the returned table rows so rescan ticks make zero extra `GetIfEntry2`
+    /// calls.
+    fn scan_and_sample_nets(&mut self, reg: &mut Registry, s: &mut Sample, dt: f64) -> bool {
         let mut t: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
         // SAFETY: GetIfTable2 allocates the table; freed below.
         if unsafe { GetIfTable2(&mut t) } != 0 || t.is_null() {
-            return;
+            return false;
         }
         // SAFETY: the table holds NumEntries rows.
         let rows = unsafe { std::slice::from_raw_parts((*t).Table.as_ptr(), (*t).NumEntries as usize) };
         let hyperv_macs: Vec<&[u8]> = rows
             .iter()
             .filter(|r| (r.InterfaceAndOperStatusFlags & 1 != 0) && (r.InterfaceAndOperStatusFlags & 2 == 0) && r.Type == 6)
-            .filter(|r| is_hyperv_master(&crate::win::from_wide(&r.Description)))
+            .filter(|r| is_hyperv_master_wide(&r.Description))
             .filter_map(|r| mac_bytes(r.PhysicalAddressLength, &r.PhysicalAddress))
             .collect();
         for n in &mut self.nets {
             n.suppressed = false;
+            n.seen = false;
+            n.absent = true;
         }
         for r in rows {
-            let alias = crate::win::from_wide(&r.Alias);
             let hw = r.InterfaceAndOperStatusFlags & 1 != 0;
             let filter = r.InterfaceAndOperStatusFlags & 2 != 0;
-            let is_tailscale = alias.to_ascii_lowercase().starts_with("tailscale");
-            let paired_vf = !is_tailscale
-                && hw
-                && !filter
-                && r.Type == 6
-                && is_paired_vf(&crate::win::from_wide(&r.Description), r.PhysicalAddressLength, &r.PhysicalAddress, &hyperv_macs);
+            let is_tailscale = winsensors::wide_starts_with_ascii_ci(&r.Alias, b"tailscale");
+            let paired_vf =
+                !is_tailscale && hw && !filter && r.Type == 6 && is_paired_vf_wide(&r.Description, r.PhysicalAddressLength, &r.PhysicalAddress, &hyperv_macs);
             if let Some(n) = self.nets.iter_mut().find(|n| n.luid == r.InterfaceLuid) {
+                n.absent = false;
+                n.index = r.InterfaceIndex;
                 set_net_suppressed(n, paired_vf);
+                if !n.suppressed {
+                    n.seen = true;
+                    super::set_net(s, &n.ids, &mut n.prev, r.InOctets, r.OutOctets, dt);
+                }
                 continue;
             }
             if self.nets.len() == MAX_NETS || paired_vf {
@@ -629,15 +664,24 @@ impl Win {
             } else {
                 continue;
             };
+            let alias = crate::win::from_wide(&r.Alias);
             let mut name = net_name(&alias);
             if self.nets.iter().any(|n| n.name == name) {
                 name = format!("{name}-{}", r.InterfaceIndex);
             }
             let ids = super::net_ids(reg, &name);
-            self.nets.push(Net { luid: r.InterfaceLuid, index: r.InterfaceIndex, name, kind, ids, prev: None, seen: false, suppressed: false });
+            let mut prev = None;
+            super::set_net(s, &ids, &mut prev, r.InOctets, r.OutOctets, dt);
+            self.nets.push(Net { luid: r.InterfaceLuid, index: r.InterfaceIndex, name, kind, ids, prev, seen: true, absent: false, suppressed: false });
+        }
+        for n in &mut self.nets {
+            if n.absent {
+                n.prev = None;
+            }
         }
         // SAFETY: allocated by GetIfTable2.
         unsafe { FreeMibTable(t.cast()) };
+        true
     }
 
     fn sample_gpus(&mut self, s: &mut Sample, dt: f64, slow_tick: bool, medium_tick: bool) {
@@ -689,8 +733,9 @@ impl Win {
             }
         }
         if let Some(gg) = &mut self.generic_gpu {
+            let read_mem = medium_tick || slow_tick;
             for (k, &(_, ids)) in self.generic_gpu_ids.iter().enumerate() {
-                let st = gg.sample(k, dt);
+                let st = gg.sample(k, dt, read_mem);
                 wingpu::apply_generic_sample(s, ids, st);
             }
         }
@@ -699,18 +744,17 @@ impl Win {
     fn sample_drive_temps(&mut self, reg: &mut Registry, s: &mut Sample, medium_tick: bool) {
         for d in &mut self.disks {
             if medium_tick && d.temp_supported != Some(false) {
-                match winsensors::query_drive_temps(d.h.0) {
-                    Some(t) => {
-                        d.temp_supported = Some(true);
-                        if d.temp_id.is_none() {
-                            d.temp_id = Some(reg.add(&format!("t.{}", d.name), 1));
-                        }
-                        d.temps = Some(t);
+                let slot = d.temps.get_or_insert_with(DriveTemps::default);
+                if winsensors::query_drive_temps_into(d.h.0, slot) {
+                    d.temp_supported = Some(true);
+                    if d.temp_id.is_none() {
+                        d.temp_id = Some(reg.add(&format!("t.{}", d.name), 1));
                     }
-                    None => {
-                        if d.temp_supported.is_none() {
-                            d.temp_supported = Some(false);
-                        }
+                } else {
+                    if d.temp_supported.is_none() {
+                        d.temp_supported = Some(false);
+                    }
+                    if d.temp_id.is_none() {
                         d.temps = None;
                     }
                 }
@@ -770,7 +814,7 @@ impl Win {
     }
 
     pub(crate) fn has_sensors(&self) -> bool {
-        self.nv.is_some() || self.batt_ids.is_some() || self.disks.iter().any(|d| d.temps.is_some())
+        self.nv.is_some() || self.batt_ids.is_some() || self.disks.iter().any(|d| d.temps.as_ref().is_some_and(|t| !t.sensors.is_empty()))
     }
 
     /// Drive temperatures, NVIDIA GPU sensors (NVML), and battery details
@@ -871,18 +915,35 @@ fn disk_perf(h: HANDLE) -> Option<DISK_PERFORMANCE> {
     (ok != 0).then_some(p)
 }
 
+fn active_processor_count() -> usize {
+    // SAFETY: no memory arguments.
+    (unsafe { GetActiveProcessorCount(0xFFFF) } as usize).clamp(1, MAX_CORES)
+}
+
 /// Non-zero hardware address bytes of an interface row.
 fn mac_bytes(len: u32, addr: &[u8]) -> Option<&[u8]> {
     let n = (len as usize).min(addr.len());
     (n > 0 && addr[..n].iter().any(|&b| b != 0)).then_some(&addr[..n])
 }
 
+/// Zero-alloc UTF-16 check for a Hyper-V synthetic NIC that teams with an SR-IOV / MANA VF.
+fn is_hyperv_master_wide(desc: &[u16]) -> bool {
+    winsensors::wide_starts_with_ascii_ci(desc, b"microsoft hyper-v network adapter")
+}
+
+/// Zero-alloc UTF-16 check for an Azure / Hyper-V SR-IOV VF adapter sharing a Hyper-V master's MAC.
+fn is_paired_vf_wide(desc: &[u16], len: u32, addr: &[u8], hyperv_macs: &[&[u8]]) -> bool {
+    !is_hyperv_master_wide(desc) && mac_bytes(len, addr).is_some_and(|m| hyperv_macs.contains(&m))
+}
+
 /// True for a Hyper-V synthetic NIC that teams with an SR-IOV / MANA VF.
+#[cfg(test)]
 fn is_hyperv_master(desc: &str) -> bool {
     desc.to_ascii_lowercase().starts_with("microsoft hyper-v network adapter")
 }
 
 /// True for an Azure / Hyper-V SR-IOV VF adapter sharing a Hyper-V master's MAC.
+#[cfg(test)]
 fn is_paired_vf(desc: &str, len: u32, addr: &[u8], hyperv_macs: &[&[u8]]) -> bool {
     !is_hyperv_master(desc) && mac_bytes(len, addr).is_some_and(|m| hyperv_macs.contains(&m))
 }
@@ -898,15 +959,18 @@ fn set_net_suppressed(n: &mut Net, suppressed: bool) {
     }
 }
 
-/// Mean current clock of the logical processors, MHz.
-fn cpu_mhz(n: usize) -> Option<f64> {
-    let mut v = vec![PROCESSOR_POWER_INFORMATION::default(); n];
+/// Mean current clock of the logical processors, MHz. Reuses `buf` across calls.
+fn cpu_mhz(n: usize, buf: &mut Vec<PROCESSOR_POWER_INFORMATION>) -> Option<f64> {
+    if buf.len() < n {
+        buf.resize(n, PROCESSOR_POWER_INFORMATION::default());
+    }
+    let slice = &mut buf[..n];
     let sz = (n * std::mem::size_of::<PROCESSOR_POWER_INFORMATION>()) as u32;
-    // SAFETY: v holds n entries.
-    if unsafe { CallNtPowerInformation(ProcessorInformation, std::ptr::null_mut(), 0, v.as_mut_ptr().cast(), sz) } != 0 {
+    // SAFETY: slice holds n entries.
+    if unsafe { CallNtPowerInformation(ProcessorInformation, std::ptr::null_mut(), 0, slice.as_mut_ptr().cast(), sz) } != 0 {
         return None;
     }
-    let (sum, k) = v.iter().filter(|p| p.CurrentMhz > 0).fold((0f64, 0usize), |(s, k), p| (s + p.CurrentMhz as f64, k + 1));
+    let (sum, k) = slice.iter().filter(|p| p.CurrentMhz > 0).fold((0f64, 0usize), |(s, k), p| (s + p.CurrentMhz as f64, k + 1));
     (k > 0).then(|| sum / k as f64)
 }
 
@@ -940,14 +1004,31 @@ mod tests {
         assert!(!is_paired_vf("Microsoft Azure Network Adapter", 6, &zero, &[&zero]));
         assert!(!is_paired_vf("Intel(R) Ethernet Controller", 6, &mac, &[]));
 
-        let mut cached =
-            Net { luid: 42, index: 7, name: "ethernet-2".into(), kind: "ether", ids: [1, 2, 3, 4], prev: Some([100, 200]), seen: true, suppressed: false };
+        let mut cached = Net {
+            luid: 42,
+            index: 7,
+            name: "ethernet-2".into(),
+            kind: "ether",
+            ids: [1, 2, 3, 4],
+            prev: Some([100, 200]),
+            seen: true,
+            absent: false,
+            suppressed: false,
+        };
         set_net_suppressed(&mut cached, true);
         assert!(cached.suppressed);
         assert!(!cached.seen);
         assert_eq!(cached.prev, None);
         set_net_suppressed(&mut cached, false);
         assert!(!cached.suppressed);
+
+        // Zero-alloc UTF-16 VF detection matches the UTF-8 helper
+        let hv_w: Vec<u16> = "Microsoft Hyper-V Network Adapter #2\0".encode_utf16().collect();
+        let vf_w: Vec<u16> = "Microsoft Azure Network Adapter\0".encode_utf16().collect();
+        assert!(is_hyperv_master_wide(&hv_w));
+        assert!(!is_paired_vf_wide(&hv_w, 6, &mac, &masters));
+        assert!(is_paired_vf_wide(&vf_w, 6, &mac, &masters));
+        assert!(!is_paired_vf_wide(&vf_w, 6, &other, &masters));
     }
 
     /// Cost of each call on the real machine (cargo test -- --ignored).
@@ -981,8 +1062,9 @@ mod tests {
         t("proc list", &mut || {
             crate::win::procs::scan(&mut buf, |_| {});
         });
+        let mut power_buf = Vec::new();
         t("mhz", &mut || {
-            cpu_mhz(6);
+            cpu_mhz(6, &mut power_buf);
         });
         let mut reg = Registry::new();
         let mut w = Win::new(&mut reg).unwrap();
