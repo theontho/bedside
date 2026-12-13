@@ -733,20 +733,42 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
     // active mode / filter badges right of the title ("⁶proc")
     let mut left_end = 10usize;
     if pv.filter_edit || !pv.filter.is_empty() {
-        let ftxt = if pv.filter_edit { sf!(56, "/{}_", pv.filter) } else { sf!(56, "/{}", pv.filter) };
+        let max_f = r.w.saturating_sub(left_end + 4);
+        let ftxt = if pv.filter_edit {
+            let full = sf!(56, "/{}_", pv.filter);
+            if ulen(&full) <= max_f {
+                full
+            } else if max_f >= 4 {
+                // Keep the tail while typing so the user sees what they just entered.
+                let keep = max_f - 3; // "/…<tail>_"
+                let tail: String = pv.filter.chars().rev().take(keep).collect::<Vec<_>>().into_iter().rev().collect();
+                sf!(56, "/…{tail}_")
+            } else {
+                sf!(56, "/_")
+            }
+        } else {
+            let full = sf!(56, "/{}", pv.filter);
+            if ulen(&full) <= max_f {
+                full
+            } else if max_f >= 3 {
+                sf!(56, "/{}…", cut(&pv.filter, max_f - 2))
+            } else {
+                sf!(56, "/")
+            }
+        };
         let w = btop::tag(cx, s, r, left_end, 0, col, &[(&ftxt, cx.hi_st())], false);
         left_end += w;
     }
     if pv.paused {
         left_end += btop::tag(cx, s, r, left_end, 0, col, &[("paused", cx.warn_st())], false);
     }
-    if pv.tree {
+    if pv.tree && r.w >= btop::BARE_BELOW {
         left_end += btop::tag(cx, s, r, left_end, 0, col, &[("tree", cx.title_st())], false);
     }
     if pv.sticky {
         left_end += btop::tag(cx, s, r, left_end, 0, col, &[("lazy", cx.title_st())], false);
     }
-    if pv.scope_mine {
+    if pv.scope_mine && r.w >= btop::BARE_BELOW {
         left_end += btop::tag(cx, s, r, left_end, 0, col, &[("mine", cx.title_st())], false);
     }
     // sort keys, right-aligned in the top border: "cpu" with its hotkey
@@ -884,6 +906,12 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
             in_.put(s, x, dh, '─', btop::st_(col));
         }
         table_in = in_.sub(0, dh + 1, in_.r.w, in_.r.h - dh - 1);
+    }
+    let prompt_in = table_in;
+    let bare_prompt = cx.bare && (pv.kill_confirm.is_some() || pv.sig_menu.is_some()) && table_in.r.h >= 3;
+    let prompt_y = prompt_in.r.h.saturating_sub(1);
+    if bare_prompt {
+        table_in = table_in.sub(0, 0, table_in.r.w, table_in.r.h - 1);
     }
     let w_ = table_in.r.w;
     let h_ = table_in.r.h;
@@ -1070,8 +1098,38 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
     if view.is_empty() {
         table_in.text(s, 0, 1, if pv.filter.is_empty() { "no readable processes" } else { "no matching processes" }, cx.inactive());
     }
-    // bottom border: position, interactive hint / kill prompt, and unreadable count
-    if !cx.bare && r.h >= 3 {
+    // bottom border (or inline bar on bare phone screens when a prompt is open):
+    // position, interactive hint / kill prompt, and unreadable count
+    if bare_prompt {
+        let pos = if let Some((kpid, act)) = pv.kill_confirm {
+            sf!(64, "{} {kpid}? y/n", act.label())
+        } else if let Some(mpid) = pv.sig_menu {
+            sf!(64, "{mpid}: {}", procs::MENU.0)
+        } else {
+            super::SBuf::new()
+        };
+        prompt_in.text(s, 0, prompt_y, cut(&pos, prompt_in.r.w), cx.warn_st());
+        let x0 = prompt_in.r.x;
+        let yb = prompt_in.r.y + prompt_y;
+        let mut bx = 0usize;
+        for word in pos.split(' ') {
+            let ww = ulen(word);
+            if bx + ww > prompt_in.r.w {
+                break;
+            }
+            let first = word.as_bytes().first().copied().unwrap_or(0);
+            if pv.sig_menu.is_some() && first >= b'1' && first < b'1' + procs::SIGNALS.len() as u8 {
+                st.hits.add(x0 + bx, yb, ww, 1, Act::Key(first));
+            } else if word == "y/n" {
+                st.hits.add(x0 + bx, yb, 1, 1, Act::Key(b'y'));
+                st.hits.add(x0 + bx + 2, yb, 1, 1, Act::Key(b'n'));
+            } else if word == "+/-nice" || word == "+/-priority" {
+                st.hits.add(x0 + bx, yb, 1, 1, Act::Key(b'+'));
+                st.hits.add(x0 + bx + 2, yb, 1, 1, Act::Key(b'-'));
+            }
+            bx += ww + 1;
+        }
+    } else if !cx.bare && r.h >= 3 {
         let total = pv.total();
         let n = view.len();
         let first = (pv.scroll + 1).min(n);
@@ -1204,6 +1262,52 @@ fn inspect_line(cx: &btop::Ctx, d: &procs::Inspect, wake_rate: Option<f64>) -> S
     l
 }
 
+/// Join `parts` with `sep`, keeping only complete non-empty parts that fit in
+/// `w` cells (falling back to truncating the first part with `…` if it alone
+/// exceeds `w`).
+fn join_fit(parts: &[&str], sep: &str, w: usize) -> String {
+    let mut out = String::new();
+    let sep_w = ulen(sep);
+    let mut cur_w = 0usize;
+    for &p in parts {
+        if p.is_empty() {
+            continue;
+        }
+        let pw = ulen(p);
+        if out.is_empty() {
+            if pw <= w {
+                out.push_str(p);
+                cur_w = pw;
+            } else if w >= 2 {
+                out.push_str(cut(p, w - 1));
+                out.push('…');
+                break;
+            } else {
+                out.push_str(cut(p, w));
+                break;
+            }
+        } else if cur_w + sep_w + pw <= w {
+            out.push_str(sep);
+            out.push_str(p);
+            cur_w += sep_w + pw;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Cut `text` to `w` cells, appending `…` when truncated and `w >= 2`.
+fn cut_ellip(text: &str, w: usize) -> Cow<'_, str> {
+    if ulen(text) <= w {
+        Cow::Borrowed(text)
+    } else if w >= 2 {
+        Cow::Owned(format!("{}…", cut(text, w - 1)))
+    } else {
+        Cow::Borrowed(cut(text, w))
+    }
+}
+
 /// Compact selected-process detail box: identity, state, threads, CPU graph,
 /// memory bytes + %, I/O, energy and full command line; on taller boxes
 /// cumulative totals (TIME+, disk and network bytes) and the inspector line
@@ -1216,42 +1320,59 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail) {
         return;
     }
     let st_ch = if row.state != '\0' { row.state } else { '-' };
-    let thr = if row.threads > 0 { sf!(16, " thr {}", row.threads) } else { sf!(16, "") };
-    let ppid = if row.ppid > 0 { sf!(16, " ppid {}", row.ppid) } else { sf!(16, "") };
-    let user = if cx.privacy == 0 && !row.user.is_empty() { sf!(24, " {}", row.user) } else { sf!(24, "") };
     let shown = cx.program(&row.name, &row.args);
     let name: &str = &shown;
-    let l0 = sf!(128, "{} pid {}{ppid} state {st_ch}{thr}{user}", name, row.pid);
-    g.text(s, 0, 0, cut(&l0, w), cx.title_st());
-    if let Some((kpid, act)) = d.confirm {
+    // Reserve the right-hand prompt / close badge first so line 0 never overlaps it.
+    let (right_txt, right_sty) = if let Some((kpid, act)) = d.confirm {
         let kp = sf!(40, " {} {kpid}? y/n ", act.label());
-        if ulen(&kp) + 2 < w {
-            g.text_r(s, w, 0, &kp, cx.warn_st());
-        }
+        if ulen(&kp) + 4 <= w { (Some(kp), cx.warn_st()) } else { (None, PLAIN) }
     } else if d.menu.is_some() {
         let kp = procs::MENU.1;
-        if ulen(kp) + 2 < w {
-            g.text_r(s, w, 0, kp, cx.warn_st());
-        }
+        if ulen(kp) + 8 <= w { (Some(sf!(40, "{kp}")), cx.warn_st()) } else { (None, PLAIN) }
     } else if w >= 16 {
-        g.text_r(s, w, 0, " ×", cx.hi_st());
+        (Some(sf!(40, " ×")), cx.hi_st())
+    } else {
+        (None, PLAIN)
+    };
+    let right_w = right_txt.as_ref().map_or(0, |t| ulen(t));
+    let left_w = w.saturating_sub(right_w);
+    let id_part = sf!(64, "{} pid {}", name, row.pid);
+    let st_part = sf!(16, "state {st_ch}");
+    let ppid_part = if row.ppid > 0 { sf!(16, "ppid {}", row.ppid) } else { sf!(16, "") };
+    let thr_part = if row.threads > 0 { sf!(16, "thr {}", row.threads) } else { sf!(16, "") };
+    let user_part = if cx.privacy == 0 && !row.user.is_empty() { sf!(24, "{}", row.user) } else { sf!(24, "") };
+    let l0 = if w >= 56 {
+        join_fit(&[&id_part, &ppid_part, &st_part, &thr_part, &user_part], " ", left_w)
+    } else {
+        join_fit(&[&id_part, &st_part, &ppid_part, &thr_part, &user_part], " ", left_w)
+    };
+    g.text(s, 0, 0, &l0, cx.title_st());
+    if let Some(rt) = right_txt {
+        g.text_r(s, w, 0, &rt, right_sty);
     }
-    // Line 1: metrics + per-process CPU% sparkline
+    // Line 1: metrics + per-process CPU% sparkline (parts dropped cleanly when narrow)
     let mem_s = match (row.mem, d.mem_total) {
         (Some(m), Some(tot)) => sf!(32, "{} ({:.1}%)", cx.human(m, ""), m / tot * 100.0),
         (Some(m), None) => sf!(32, "{}", cx.human(m, "")),
         _ => sf!(32, "-"),
     };
     let cpu_s = cpu_shown(cx.o, row.cpu, d.cores).map_or_else(|| sf!(16, "-"), |c| sf!(16, "{:.1}%", c));
-    let io_s = if row.rd.is_some() || row.wr.is_some() { sf!(32, " io {}/{}", rate(cx, row.rd), rate(cx, row.wr)) } else { sf!(32, "") };
-    let w_s = row.watts.map_or_else(|| sf!(16, ""), |wt| sf!(16, " {:.2}W", wt));
-    // short cards have no totals line: TIME+ goes here
-    let t_s = match row.time {
-        Some(t) if g.r.h < 6 => sf!(24, " time {}", fmt_time(t)),
+    let p_cpu = sf!(24, "CPU {cpu_s}");
+    let p_mem = sf!(40, "MEM {mem_s}");
+    let p_io = if row.rd.is_some() || row.wr.is_some() { sf!(32, "io {}/{}", rate(cx, row.rd), rate(cx, row.wr)) } else { sf!(32, "") };
+    let p_w = row.watts.map_or_else(|| sf!(16, ""), |wt| sf!(16, "{:.2}W", wt));
+    // short cards have no totals line: TIME+ goes here when it fits
+    let p_t = match row.time {
+        Some(t) if g.r.h < 6 => sf!(24, "time {}", fmt_time(t)),
         _ => sf!(24, ""),
     };
-    let l1 = sf!(160, "CPU {cpu_s}  MEM {mem_s}{io_s}{w_s}{t_s}");
-    let x1 = g.text(s, 0, 1, cut(&l1, w), PLAIN);
+    let l1 = if w >= 56 {
+        let head = sf!(64, "{p_cpu}  {p_mem}");
+        join_fit(&[&head, &p_io, &p_w, &p_t], " ", w)
+    } else {
+        join_fit(&[&p_cpu, &p_mem, &p_io, &p_w, &p_t], " ", w)
+    };
+    let x1 = g.text(s, 0, 1, &l1, PLAIN);
     if let Some(h) = d.hist
         && !h.is_empty()
         && w > x1 + 6
@@ -1277,23 +1398,19 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail) {
         } else {
             name
         };
-        g.text(s, 0, 2, cut(cmd, w), cx.inactive());
+        g.text(s, 0, 2, &cut_ellip(cmd, w), cx.inactive());
     }
     let mut y = 3;
     if g.r.h >= 6 {
         // totals since the process started
-        let mut l = String::with_capacity(96);
-        {
-            use std::fmt::Write as _;
-            let _ = write!(l, "TIME+ {}", row.time.map_or_else(|| sf!(16, "-"), fmt_time));
-            if row.rdtot.is_some() || row.wrtot.is_some() {
-                let _ = write!(l, "  read {}  written {}", bytes(cx, row.rdtot), bytes(cx, row.wrtot));
-            }
-            if row.rxtot.is_some() || row.txtot.is_some() {
-                let _ = write!(l, "  net rx {} tx {}", bytes(cx, row.rxtot), bytes(cx, row.txtot));
-            }
-        }
-        g.text(s, 0, y, cut(&l, w), PLAIN);
+        let p_time = sf!(24, "TIME+ {}", row.time.map_or_else(|| sf!(16, "-"), fmt_time));
+        let p_rd = if row.rdtot.is_some() || row.wrtot.is_some() { sf!(32, "read {}", bytes(cx, row.rdtot)) } else { sf!(32, "") };
+        let p_wr = if row.rdtot.is_some() || row.wrtot.is_some() { sf!(32, "written {}", bytes(cx, row.wrtot)) } else { sf!(32, "") };
+        let p_net =
+            if row.rxtot.is_some() || row.txtot.is_some() { sf!(40, "net rx {} tx {}", bytes(cx, row.rxtot), bytes(cx, row.txtot)) } else { sf!(40, "") };
+        let sep = if w >= 56 { "  " } else { " " };
+        let l = join_fit(&[&p_time, &p_rd, &p_wr, &p_net], sep, w);
+        g.text(s, 0, y, &l, PLAIN);
         y += 1;
         let il = match d.insp {
             Some(ins) => inspect_line(cx, ins, d.wake_rate),
@@ -1301,27 +1418,31 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail) {
             None if sys::IS_WINDOWS => "handles and priority: local host only".to_string(),
             None => "open files, sockets and nice: local host only".to_string(),
         };
-        g.text(s, 0, y, cut(&il, w), cx.gtext());
+        let il_parts: Vec<&str> = il.split(" · ").collect();
+        let il_fit = if il_parts.len() > 1 { join_fit(&il_parts, " · ", w) } else { cut_ellip(&il, w).into_owned() };
+        g.text(s, 0, y, &il_fit, cx.gtext());
         y += 1;
     }
     if g.r.h > y + 1 && !d.ports.is_empty() {
-        g.text(s, 0, y, cut(&format!("listens {}", d.ports), w), cx.title_st());
+        g.text(s, 0, y, &cut_ellip(&format!("listens {}", d.ports), w), cx.title_st());
         y += 1;
     }
     if g.r.h > y + 1 && !d.extras.is_empty() {
         // macOS Activity Monitor fields: GPU %, 12-hour energy, sleep assertions
-        g.text(s, 0, y, cut(d.extras, w), PLAIN);
+        let parts: Vec<&str> = d.extras.split(" · ").collect();
+        let fit = if parts.len() > 1 { join_fit(&parts, " · ", w) } else { cut_ellip(d.extras, w).into_owned() };
+        g.text(s, 0, y, &fit, PLAIN);
         y += 1;
     }
     if g.r.h > y {
-        let hint = if d.local && sys::IS_WINDOWS {
-            "X menu · K end · Enter close · / filter · t tree · x fold · o mine · C cpu% · T time · u lazy · Space pause · % mem"
+        let hints: &[&str] = if d.local && sys::IS_WINDOWS {
+            &["X menu", "K end", "Enter close", "/ filter", "t tree", "x fold", "o mine", "C cpu%", "T time", "u lazy", "Space pause", "% mem"]
         } else if d.local {
-            "X signal · K term · Enter close · / filter · t tree · x fold · o mine · C cpu% · T time · u lazy · Space pause · % mem"
+            &["X signal", "K term", "Enter close", "/ filter", "t tree", "x fold", "o mine", "C cpu%", "T time", "u lazy", "Space pause", "% mem"]
         } else {
-            "Enter close · / filter · t tree · x fold · o mine · C cpu% · T time · u lazy · Space pause · % mem"
+            &["Enter close", "/ filter", "t tree", "x fold", "o mine", "C cpu%", "T time", "u lazy", "Space pause", "% mem"]
         };
-        g.text(s, 0, y, cut(hint, w), cx.gtext());
+        g.text(s, 0, y, &join_fit(hints, " · ", w), cx.gtext());
     }
 }
 
@@ -1517,15 +1638,18 @@ pub(crate) fn sensors_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rec
     let ncols = ncols.min(6);
     let cw = in_.r.w / ncols;
     let budget = ncols * in_.r.h;
+    let col_reg = |col_i: usize| {
+        let x0 = col_i * cw;
+        let w = if col_i + 1 == ncols { in_.r.w.saturating_sub(x0) } else { cw.saturating_sub(1) };
+        in_.sub(x0, 0, w, in_.r.h)
+    };
     // too little room for a header and a reading per group: one summary line
     // per group (its hottest or largest reading)
     if budget < 2 * ns {
-        for (gi, sp) in spans.iter().enumerate() {
+        let shown_groups = ns.min(budget);
+        for (gi, sp) in spans.iter().take(shown_groups).enumerate() {
             let col_i = gi / in_.r.h;
-            if col_i >= ncols {
-                break;
-            }
-            let g = in_.sub(col_i * cw, 0, cw - 1, in_.r.h);
+            let g = col_reg(col_i);
             let y = gi % in_.r.h;
             let mut best: Option<usize> = None;
             for e in sp.first..sp.first + sp.n {
@@ -1537,13 +1661,23 @@ pub(crate) fn sensors_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rec
                     best = Some(e);
                 }
             }
-            g.text(s, 0, y, sp.name, cx.title_st());
+            let val = best.map(|e| (unit_text(cx, &ents[e]), value_style(cx, &ents[e])));
+            let vw = val.as_ref().map_or(0, |(v, _)| ulen(v).min(g.r.w));
+            let name_room = g.r.w.saturating_sub(vw + usize::from(vw > 0));
+            let nw = g.text(s, 0, y, cut(sp.name, name_room), cx.title_st());
             let cnt = sf!(16, " {}", sp.n);
-            if ulen(sp.name) + ulen(&cnt) + 10 <= g.r.w {
-                g.text(s, ulen(sp.name), y, &cnt, cx.inactive());
+            if nw + ulen(&cnt) + usize::from(vw > 0) + vw <= g.r.w {
+                g.text(s, nw, y, &cnt, cx.inactive());
             }
-            if let Some(e) = best {
-                g.text_r(s, g.r.w, y, &unit_text(cx, &ents[e]), value_style(cx, &ents[e]));
+            if let Some((v, vst)) = val {
+                g.text_r(s, g.r.w, y, cut(&v, g.r.w), vst);
+            }
+        }
+        if ns > shown_groups {
+            let tag_s = sf!(24, "+{} more", ns - shown_groups);
+            let segs = [(&*tag_s, cx.inactive())];
+            if r.w > 13 + btop::tag_width(&segs) {
+                btop::tag_r(cx, s, r, r.w.saturating_sub(1), 0, col, &segs, false);
             }
         }
         return;
@@ -1567,6 +1701,7 @@ pub(crate) fn sensors_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rec
     // a group whose header alone would end a column moves to the next one
     let mut col_i = 0;
     let mut cy = 0;
+    let mut drawn_groups = 0usize;
     for sp in &spans {
         if col_i >= ncols {
             break;
@@ -1578,16 +1713,20 @@ pub(crate) fn sensors_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rec
                 break;
             }
         }
-        let g = in_.sub(col_i * cw, 0, cw - 1, in_.r.h);
+        drawn_groups += 1;
+        let g = col_reg(col_i);
         // header: name, and "+N" / max temperature when entries are hidden
-        g.text(s, 0, cy, sp.name, cx.title_st());
+        g.text(s, 0, cy, cut(sp.name, g.r.w), cx.title_st());
         if sp.shown < sp.n {
             let more = match sp.max {
                 Some(m) if sp.temps => sf!(32, "+{} max {}", sp.n - sp.shown, cx.temp(m)),
                 _ => sf!(32, "+{}", sp.n - sp.shown),
             };
+            let short = sf!(16, "+{}", sp.n - sp.shown);
             if ulen(sp.name) + 1 + ulen(&more) <= g.r.w {
                 g.text_r(s, g.r.w, cy, &more, cx.inactive());
+            } else if ulen(sp.name) + 1 + ulen(&short) <= g.r.w {
+                g.text_r(s, g.r.w, cy, &short, cx.inactive());
             }
         }
         cy += 1;
@@ -1613,7 +1752,7 @@ pub(crate) fn sensors_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rec
                     break;
                 }
             }
-            let gg = in_.sub(col_i * cw, 0, cw - 1, in_.r.h);
+            let gg = col_reg(col_i);
             let ent = &ents[e];
             let val = unit_text(cx, ent);
             let masked;
@@ -1623,10 +1762,20 @@ pub(crate) fn sensors_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rec
             } else {
                 &ent.label
             };
-            let room = gg.r.w.saturating_sub(ulen(&val) + 1);
-            gg.text(s, 0, cy, cut(label, room), PLAIN);
-            gg.text_r(s, gg.r.w, cy, &val, value_style(cx, ent));
+            let vw = ulen(&val).min(gg.r.w);
+            let room = gg.r.w.saturating_sub(vw + 1);
+            if room > 0 {
+                gg.text(s, 0, cy, cut(label, room), PLAIN);
+            }
+            gg.text_r(s, gg.r.w, cy, cut(&val, gg.r.w), value_style(cx, ent));
             cy += 1;
+        }
+    }
+    if ns > drawn_groups {
+        let tag_s = sf!(24, "+{} more", ns - drawn_groups);
+        let segs = [(&*tag_s, cx.inactive())];
+        if r.w > 13 + btop::tag_width(&segs) {
+            btop::tag_r(cx, s, r, r.w.saturating_sub(1), 0, col, &segs, false);
         }
     }
 }

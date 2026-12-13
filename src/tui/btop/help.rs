@@ -233,11 +233,15 @@ pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut
     let bg = cx.bg_ink();
     let fill = Style { fg: th.main_fg, bg, bold: false, dim: false };
     panel(cx, s, r, th.cpu_box, fill);
-    tag(cx, s, r, 2, 0, th.cpu_box, &[("?", cx.hi_st()), (" help & options", cx.title_st())], false);
-    let cw = tag_r(cx, s, r, r.w - 1, 0, th.cpu_box, &[("×", cx.hi_st()), (" close", cx.gtext())], false);
+    let close_segs: &[Seg] = if r.w >= 28 { &[("×", cx.hi_st()), (" close", cx.gtext())] } else { &[("×", cx.hi_st())] };
+    let cw = tag_r(cx, s, r, r.w - 1, 0, th.cpu_box, close_segs, false);
     if cw > 0 {
         hits.add(r.x + r.w - 1 - cw, r.y, cw, 1, Act::Key(b'?'));
     }
+    let full_title: [Seg; 2] = [("?", cx.hi_st()), (" help & options", cx.title_st())];
+    let short_title: [Seg; 2] = [("?", cx.hi_st()), (" help", cx.title_st())];
+    let title_segs: &[Seg] = if 2 + tag_width(&full_title) < r.w.saturating_sub(1 + cw) { &full_title } else { &short_title };
+    tag(cx, s, r, 2, 0, th.cpu_box, title_segs, false);
     let mut in_ = cx.reg(r).sub(1, 1, r.w.saturating_sub(2), r.h.saturating_sub(2));
     if let Some((bh, small)) = banner {
         draw_banner(s, in_.sub(0, 0, in_.r.w, bh), bg, small, build);
@@ -294,9 +298,15 @@ pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut
             }
         }
         let rg = in_.sub(lw + 2, 0, rw.saturating_sub(1), body_h);
-        rg.text(s, 0, 0, "Options (auto-saved on change)", cx.title_st());
-        // a short window scrolls the list to keep the selected one shown
-        let first = st.help_sel.saturating_sub(rg.r.h.saturating_sub(2));
+        let vis_rows = rg.r.h.saturating_sub(1);
+        let first = st.help_sel.saturating_sub(vis_rows.saturating_sub(1));
+        let scroll_ind =
+            if opts.len() > vis_rows { sf!(16, "{}-{}/{}", first + 1, (first + vis_rows).min(opts.len()), opts.len()) } else { crate::tui::SBuf::new() };
+        let hdr_room = rg.r.w.saturating_sub(if scroll_ind.is_empty() { 0 } else { ulen(&scroll_ind) + 1 });
+        rg.text(s, 0, 0, cut("Options (auto-saved on change)", hdr_room), cx.title_st());
+        if !scroll_ind.is_empty() && ulen(&scroll_ind) < rg.r.w {
+            rg.text_r(s, rg.r.w, 0, &scroll_ind, cx.gtext());
+        }
         for (idx, &(name, val)) in opts.iter().enumerate().skip(first) {
             let y = 1 + idx - first;
             if y >= rg.r.h {
@@ -305,14 +315,25 @@ pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut
             let sel = idx == st.help_sel;
             let nst = if sel { Style { fg: th.hi_fg, bg, bold: true, dim: false } } else { fill };
             let vst = if sel { Style { fg: th.title, bg, bold: true, dim: false } } else { Style { fg: th.graph_text, bg, bold: false, dim: false } };
+            let max_vw = rg.r.w.saturating_sub(8);
+            let val_s = cut(val, max_vw);
+            let name_room = rg.r.w.saturating_sub(2 + ulen(val_s) + 1);
             rg.text(s, 0, y, if sel { "▸ " } else { "  " }, nst);
-            rg.text(s, 2, y, name, nst);
-            rg.text_r(s, rg.r.w, y, val, vst);
+            rg.text(s, 2, y, cut(name, name_room), nst);
+            rg.text_r(s, rg.r.w, y, val_s, vst);
             hits.add(rg.r.x, rg.r.y + y, rg.r.w, 1, Act::HelpOpt(idx));
         }
     } else {
-        in_.text(s, 0, 0, "Options (tap; auto-saved)", cx.title_st());
-        let first = st.help_sel.saturating_sub(body_h.saturating_sub(2));
+        let vis_rows = body_h.saturating_sub(1);
+        let first = st.help_sel.saturating_sub(vis_rows.saturating_sub(1));
+        let scroll_ind =
+            if opts.len() > vis_rows { sf!(16, "{}-{}/{}", first + 1, (first + vis_rows).min(opts.len()), opts.len()) } else { crate::tui::SBuf::new() };
+        let hdr = if in_.r.w >= 26 + ulen(&scroll_ind) { "Options (tap; auto-saved)" } else { "Options" };
+        let hdr_room = in_.r.w.saturating_sub(if scroll_ind.is_empty() { 0 } else { ulen(&scroll_ind) + 1 });
+        in_.text(s, 0, 0, cut(hdr, hdr_room), cx.title_st());
+        if !scroll_ind.is_empty() && ulen(&scroll_ind) < in_.r.w {
+            in_.text_r(s, in_.r.w, 0, &scroll_ind, cx.gtext());
+        }
         for (idx, &(name, val)) in opts.iter().enumerate().skip(first) {
             let y = 1 + idx - first;
             if y >= body_h {
@@ -320,9 +341,12 @@ pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut
             }
             let sel = idx == st.help_sel;
             let nst = if sel { cx.hi_st() } else { fill };
+            let max_vw = in_.r.w.saturating_sub(8);
+            let val_s = cut(val, max_vw);
+            let name_room = in_.r.w.saturating_sub(2 + ulen(val_s) + 1);
             in_.text(s, 0, y, if sel { "▸ " } else { "  " }, nst);
-            in_.text(s, 2, y, name, nst);
-            in_.text_r(s, in_.r.w, y, val, if sel { cx.title_st() } else { cx.gtext() });
+            in_.text(s, 2, y, cut(name, name_room), nst);
+            in_.text_r(s, in_.r.w, y, val_s, if sel { cx.title_st() } else { cx.gtext() });
             hits.add(in_.r.x, in_.r.y + y, in_.r.w, 1, Act::HelpOpt(idx));
         }
     }
@@ -333,25 +357,37 @@ pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut
             in_.put(s, x, py, '─', cx.div_st());
         }
     }
-    // Tappable panels row: "1cpu 2mem 3dsk 4net 5pwr 6prc 7sns 8gpu"
+    // Tappable panels row: "1cpu 2mem 3dsk 4net 5pwr 6prc 7sns 8gpu" (tightens on < 39 cols so all panels fit)
     if show_panels_row && py + 1 < in_.r.h {
-        let pnames = ["cpu", "mem", "dsk", "net", "pwr", "prc", "sns", "gpu"];
+        let pnames_long = ["cpu", "mem", "dsk", "net", "pwr", "prc", "sns", "gpu"];
+        let pnames_short = ["cp", "me", "dk", "nt", "pw", "pr", "sn", "gp"];
+        let pnames_tiny = ["", "", "", "", "", "", "", ""];
         let bo = st.box_opts(st.has_power());
         let vis = bo.visible();
         let av = bo.avail();
+        let shown_cnt = (0..BOX_COUNT).filter(|&i| i != BOX_GPU || av[i]).count();
+        let need = |lbl_w: usize| shown_cnt * (1 + lbl_w) + shown_cnt.saturating_sub(1);
+        let pnames: &[&str; BOX_COUNT] = if need(3) <= in_.r.w {
+            &pnames_long
+        } else if need(2) <= in_.r.w {
+            &pnames_short
+        } else {
+            &pnames_tiny
+        };
         let mut x = 0;
         for (i, nm) in pnames.iter().enumerate() {
             if i == BOX_GPU && !av[i] {
                 continue;
             }
-            let tag_s = sf!(8, "{}{nm}", i + 1);
-            let tw = ulen(&tag_s);
+            let tw = 1 + ulen(nm);
             if x + tw > in_.r.w {
                 break;
             }
             let st_on = if vis[i] { cx.title_st() } else { cx.inactive() };
             in_.text(s, x, py + 1, &sf!(4, "{}", i + 1), if vis[i] { cx.hi_st() } else { cx.inactive() });
-            in_.text(s, x + 1, py + 1, nm, st_on);
+            if !nm.is_empty() {
+                in_.text(s, x + 1, py + 1, nm, st_on);
+            }
             hits.add(in_.r.x + x, in_.r.y + py + 1, tw, 1, Act::HelpPanel(i));
             x += tw + 1;
         }
@@ -390,6 +426,7 @@ pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut
         let x0 = x;
         x += in_.text(s, x, fy, k, cx.hi_st());
         x += in_.text(s, x, fy, lbl, fill);
-        hits.add(in_.r.x + x0, in_.r.y + fy, (x - x0).saturating_sub(1).max(2), 1, act);
+        let hit_w = (ulen(k) + ulen(lbl.trim_end())).max(2);
+        hits.add(in_.r.x + x0, in_.r.y + fy, hit_w, 1, act);
     }
 }
