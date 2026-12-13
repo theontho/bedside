@@ -26,12 +26,20 @@ every 30 s):
   can also come from the Linux platform driver.
 - AMD GPUs and APUs from `gpu_metrics`, including the APU CPU/SoC/GFX power
   split.
-- RAPL package power and, when the first child zone is named `core` or
-  `dram`, CPU core or DRAM power. Reads counters directly when permitted
-  or via the [bedside-rapl helper](../INSTALL.md#cpu-power-on-linux-optional).
+- Intel integrated and discrete GPUs (`i915` and `xe` DRM/hwmon, `iN.*`):
+  utilization from GT idle residency (`rc6_residency_ms` / `idle_residency_ms`)
+  or `gpu_busy_percent`, clock frequency (`iN.sm`), and on discrete GPUs
+  power (`iN.pw` from `power1_*` or `energy1_input`), power limit (`iN.pl`),
+  temperature (`iN.t`), and VRAM (`iN.mem`, `iN.memt`) where exposed in sysfs.
+- RAPL CPU power across all sockets (`package-*` summed into `p.pkg`), all
+  `core` and `dram` child zones (`p.core`, `p.dram`), platform power (`psys`
+  as `p.psys`), and AMD `amd_energy`/`zenergy` hwmon energy counters (`Esocket*`,
+  `Ecore*`) when powercap is absent or unreadable. Reads counters directly
+  when permitted or via the [bedside-rapl helper](../INSTALL.md#cpu-power-on-linux-optional).
   On an Intel Xeon D-1541, the helper was verified with live package
-  (`p.pkg`) and DRAM (`p.dram`) readings. The first child on that system
-  is `dram`. Tests also cover `core`, missing and unknown child names.
+  (`p.pkg`) and DRAM (`p.dram`) readings. Fixture tests cover multi-socket
+  summation, multiple child zones (`core` + `dram`), `psys`, `amd_energy`/`zenergy`,
+  and legacy 4-field helpers.
 - Process count and coding-agent process counts.
 - Every hwmon sensor (temperatures, fans, voltages, currents, power) for the
   sensors box; chassis fans (`fan.N`), the hottest motherboard sensor

@@ -453,7 +453,7 @@ fn has_detail(st: &State, row: &GpuRow) -> bool {
         GpuKind::Nvidia => has("sm") || has("pl"),
         GpuKind::Amd => has("gttt") || has("pl"),
         GpuKind::Apple => has("clk") || has("pl"),
-        GpuKind::Other => has("pl"),
+        GpuKind::Other => has("sm") || has("pl"),
     }
 }
 
@@ -464,10 +464,10 @@ fn gpu_detail(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) -> bool {
     let k = |suf: &str| d.get(&sf!(32, "{pre}.{suf}"));
     let mut parts: Vec<crate::tui::SBuf<48>> = Vec::new();
     let mut warn = false;
-    if row.kind == GpuKind::Nvidia
+    if matches!(row.kind, GpuKind::Nvidia | GpuKind::Other)
         && let Some(clk) = k("sm")
     {
-        let why = gpu_throttle(k("thr"));
+        let why = if row.kind == GpuKind::Nvidia { gpu_throttle(k("thr")) } else { None };
         warn = why.is_some();
         let sep = if warn { " · " } else { "" };
         parts.push(sf!(48, "{clk:.0} MHz{sep}{}", why.unwrap_or("")));

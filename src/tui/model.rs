@@ -123,7 +123,7 @@ impl Tracks {
         if name.starts_with("t.c.") || name == "t.cpu" {
             return true;
         }
-        if b.len() > 2 && matches!(b[0], b'g' | b'a' | b'm' | b'v') && b[1].is_ascii_digit() && name.ends_with(".t") {
+        if b.len() > 2 && matches!(b[0], b'g' | b'a' | b'm' | b'v' | b'i') && b[1].is_ascii_digit() && name.ends_with(".t") {
             return true;
         }
         if name == "t.agpu" {
@@ -131,7 +131,7 @@ impl Tracks {
         }
         // GPU memory in use (VRAM/GMEM/SHRD history) and board power (GPU box)
         if b.len() > 2
-            && matches!(b[0], b'g' | b'a' | b'm' | b'v')
+            && matches!(b[0], b'g' | b'a' | b'm' | b'v' | b'i')
             && b[1].is_ascii_digit()
             && (name.ends_with(".mem") || name.ends_with(".vram") || name.ends_with(".gtt") || name.ends_with(".pw"))
         {
@@ -629,9 +629,9 @@ impl<'c> State<'c> {
 
     /// Series needed for graphs (history queries).
     pub(super) fn graph_names(&self) -> Vec<&str> {
-        const FIXED: [&str; 20] = [
-            "cpu", "mem.used", "mem.total", "p.pkg", "p.core", "p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx", "p.sys", "p.cpu", "p.gpu", "p.ane", "p.dram",
-            "p.display", "p.wall", "p.module", "p.module.gpu_soc", "p.module.cpu_cv", "p.module.5v",
+        const FIXED: [&str; 21] = [
+            "cpu", "mem.used", "mem.total", "p.pkg", "p.core", "p.psys", "p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx", "p.sys", "p.cpu", "p.gpu", "p.ane",
+            "p.dram", "p.display", "p.wall", "p.module", "p.module.gpu_soc", "p.module.cpu_cv", "p.module.5v",
         ];
         const MAX: usize = 512;
         let mut v: Vec<&str> = FIXED.to_vec();
@@ -640,7 +640,8 @@ impl<'c> State<'c> {
                 break;
             }
             let b = name.as_bytes();
-            let is_gpu = b.len() > 2 && matches!(b[0], b'g' | b'a' | b'm' | b'v') && b[1].is_ascii_digit() && (name.ends_with(".u") || name.ends_with(".pw"));
+            let is_gpu =
+                b.len() > 2 && matches!(b[0], b'g' | b'a' | b'm' | b'v' | b'i') && b[1].is_ascii_digit() && (name.ends_with(".u") || name.ends_with(".pw"));
             let is_net = name.starts_with("n.") && (name.ends_with(".rx") || name.ends_with(".tx"));
             if is_gpu || is_net {
                 v.push(name);
