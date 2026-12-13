@@ -107,21 +107,22 @@ pub fn hostname() -> String {
 /// `ERROR_INSUFFICIENT_BUFFER`.
 fn with_ip_addr_table<T>(f: impl FnOnce(&[MIB_IPADDRROW]) -> T) -> Option<T> {
     let mut stack = [0u64; 128];
-    let mut n = (stack.len() * 8) as u32;
+    let mut n = (stack.len() * std::mem::size_of::<u64>()) as u32;
     // SAFETY: stack holds `n` bytes, 8-aligned.
     let rc = unsafe { GetIpAddrTable(stack.as_mut_ptr().cast(), &mut n, 0) };
-    let mut heap = Vec::new();
+    let mut heap: Vec<u64> = Vec::new();
     let (ptr, cap) = if rc == 0 {
-        (stack.as_ptr() as *const u8, stack.len() * 8)
+        (stack.as_ptr() as *const u8, stack.len() * std::mem::size_of::<u64>())
     } else if rc == ERROR_INSUFFICIENT_BUFFER && n > 4 {
-        let words = (n as usize).div_ceil(8) + 8;
-        heap.resize(words, 0);
-        let mut cap_u32 = (heap.len() * 8) as u32;
+        let words = (n as usize).div_ceil(std::mem::size_of::<u64>()) + 8;
+        heap.resize(words, 0u64);
+        let heap_bytes = heap.len() * std::mem::size_of::<u64>();
+        let mut cap_u32 = heap_bytes as u32;
         // SAFETY: heap holds `cap_u32` bytes, 8-aligned.
         if unsafe { GetIpAddrTable(heap.as_mut_ptr().cast(), &mut cap_u32, 0) } != 0 {
             return None;
         }
-        (heap.as_ptr() as *const u8, heap.len() * 8)
+        (heap.as_ptr() as *const u8, heap_bytes)
     } else {
         return None;
     };

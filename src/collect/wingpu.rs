@@ -325,8 +325,9 @@ pub(crate) fn select_segment_mask(dedicated_total_desc: u64, nb_segments: u32, v
     } else {
         (1u64 << n) - 1
     };
+    let all_probed = (valid_mask & all_mask) == all_mask;
     let dedicated_mask = valid_mask & !aperture_mask & all_mask;
-    if dedicated_total_desc > 0 && dedicated_mask != 0 { dedicated_mask } else { all_mask }
+    if dedicated_total_desc > 0 && all_probed && dedicated_mask != 0 { dedicated_mask } else { all_mask }
 }
 
 /// Resolve `(mem_used_bytes, mem_total_bytes)` from DXGI adapter descriptor
@@ -1046,6 +1047,10 @@ mod tests {
         let valid = 0b11_1111u64;
         let aperture = 0b11_1010u64;
         assert_eq!(select_segment_mask(8 * gib, 6, valid, aperture), 0b00_0101u64);
+
+        // Discrete GPU where a startup segment query failed -> keep polling all segments
+        assert_eq!(select_segment_mask(8 * gib, 2, 0b01, 0b00), 0b11);
+        assert_eq!(select_segment_mask(8 * gib, 6, 0b01_1111, 0b01_1010), 0b11_1111);
 
         // Discrete GPU where all probed segments are aperture -> fall back to all segments
         assert_eq!(select_segment_mask(8 * gib, 4, 0b1111, 0b1111), 0b1111);

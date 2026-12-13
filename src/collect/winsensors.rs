@@ -1264,7 +1264,7 @@ mod imp {
             let _set = DevInfoSet { destroy: fns.destroy_list, handle: hdev };
 
             let mut stack_buf = [0u64; 128];
-            let mut heap_buf = Vec::new();
+            let mut heap_buf: Vec<u64> = Vec::new();
             for idx in 0..8u32 {
                 let mut did = SpDeviceInterfaceData { cb_size: std::mem::size_of::<SpDeviceInterfaceData>() as u32, ..Default::default() };
                 // SAFETY: hdev is valid; did carries its cbSize.
@@ -1278,11 +1278,11 @@ mod imp {
                 if req < min_sz || req > 4096 {
                     continue;
                 }
-                let detail_ptr = if (req as usize) + 2 <= stack_buf.len() * 8 {
+                let detail_ptr = if (req as usize) + 2 <= stack_buf.len() * std::mem::size_of::<u64>() {
                     stack_buf.as_mut_ptr().cast::<SpDeviceInterfaceDetailDataW>()
                 } else {
-                    let words = (req as usize + 2).div_ceil(8);
-                    heap_buf.resize(words, 0);
+                    let words = (req as usize + 2).div_ceil(std::mem::size_of::<u64>());
+                    heap_buf.resize(words, 0u64);
                     heap_buf.as_mut_ptr().cast::<SpDeviceInterfaceDetailDataW>()
                 };
                 // SAFETY: detail_ptr is 8-aligned and at least req >= min_sz bytes long.
