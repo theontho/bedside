@@ -197,28 +197,26 @@ pub fn plan_with(w: usize, h: usize, o: Opts) -> Plan {
 /// weight; otherwise the boxes get those heights on a taller page that
 /// scrolls, so no box is dropped or squeezed.
 fn narrow_plan(w: usize, avail: usize, vis: [bool; BOX_COUNT]) -> Plan {
-    const MINS: [usize; 8] = [8, 4, 4, 5, 5, 5, 6, 5]; // cpu mem disks net gpu power procs sensors
-    const WEIGHTS: [usize; 8] = [30, 14, 12, 14, 15, 15, 24, 14];
+    const WEIGHTS: [usize; 8] = [42, 14, 10, 14, 20, 16, 24, 14];
     let present = [vis[BOX_CPU], vis[BOX_MEM], vis[BOX_DISKS], vis[BOX_NET], vis[BOX_GPU], vis[BOX_POWER], vis[BOX_PROCS], vis[BOX_SENSORS]];
-    let tall: usize = present.iter().zip(TALL_H).map(|(&on, th)| if on { th } else { 0 }).sum();
+    let tall_h = if w < BARE_BELOW { MOBILE_TALL_H } else { TALL_H };
+    let tall: usize = present.iter().zip(tall_h).map(|(&on, th)| if on { th } else { 0 }).sum();
     let mut hs = [0usize; 8];
     let page_h = if tall > avail {
         for i in 0..8 {
-            hs[i] = if present[i] { TALL_H[i] } else { 0 };
+            hs[i] = if present[i] { tall_h[i] } else { 0 };
         }
         tall
     } else {
-        // every MINS[i] <= TALL_H[i], so the minimums fit too
-        let used: usize = (0..8).filter(|&i| present[i]).map(|i| MINS[i]).sum();
         let wsum: usize = (0..8).filter(|&i| present[i]).map(|i| WEIGHTS[i]).sum();
-        let spare = avail - used;
+        let spare = avail - tall;
         let mut left = spare;
         let mut first_on = None;
         for i in 0..8 {
             if present[i] {
                 first_on.get_or_insert(i);
                 let extra = (spare * WEIGHTS[i]).checked_div(wsum).unwrap_or(0);
-                hs[i] = MINS[i] + extra;
+                hs[i] = tall_h[i] + extra;
                 left -= extra;
             }
         }
@@ -509,3 +507,8 @@ fn strip_plan(w: usize, avail: usize, vis: [bool; BOX_COUNT]) -> Plan {
 /// much (a phone in portrait, a short split) gets a page this tall that
 /// scrolls, instead of dropping or squeezing boxes.
 const TALL_H: [usize; 8] = [14, 8, 7, 8, 9, 9, 14, 9];
+
+/// Taller defaults for phone screens (`w < BARE_BELOW`), where the CPU
+/// and GPU graphs need extra rows to stay legible (sum without `8 gpu`
+/// is 77, fitting a 40x80 portrait screen above the 3-row touch dock).
+const MOBILE_TALL_H: [usize; 8] = [20, 9, 7, 8, 12, 10, 14, 9];

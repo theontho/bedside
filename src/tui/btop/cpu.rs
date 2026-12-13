@@ -4,6 +4,16 @@ use super::*;
 
 /// "E 36% P 27% · max c2 57% · 3 of 12 ≥90%".
 fn core_summary(st: &State, nc: usize) -> crate::tui::SBuf<128> {
+    core_summary_inner(st, nc, None)
+}
+
+/// [`core_summary`], dropping the trailing hot-core count if the whole
+/// line does not fit in `w` columns.
+pub(super) fn core_summary_fit(st: &State, nc: usize, w: usize) -> crate::tui::SBuf<128> {
+    core_summary_inner(st, nc, Some(w))
+}
+
+fn core_summary_inner(st: &State, nc: usize, max_w: Option<usize>) -> crate::tui::SBuf<128> {
     if nc == 0 {
         return sf!(128, "");
     }
@@ -26,8 +36,9 @@ fn core_summary(st: &State, nc: usize) -> crate::tui::SBuf<128> {
     if let Some(mx) = d.get("cpu.max") {
         topv = mx;
     }
+    let base = sf!(128, "{ep}max c{top} {topv:.0}%");
     let hots = if hot > 0 { sf!(32, " · {hot} of {nc} ≥90%") } else { sf!(32, "") };
-    sf!(128, "{ep}max c{top} {topv:.0}%{hots}")
+    if !hots.is_empty() && max_w.is_none_or(|w| ulen(&base) + ulen(&hots) <= w) { sf!(128, "{base}{hots}") } else { base }
 }
 
 fn count_cores(st: &State) -> usize {
@@ -158,8 +169,8 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
         let cl = st.cached_label();
         let host = st.host_name();
         let host_w = tag_width(&[(&host, PLAIN), (&cl, PLAIN)]);
-        // the right-hand tags may squeeze the host name down to 6 columns
-        let mut x = hx + host_w.min(6);
+        // the right-hand tags may squeeze the host name down to 6 columns (12 on mobile)
+        let mut x = hx + host_w.min(if cx.bare { 12 } else { 6 });
         // right to left by priority: interval, battery (its meter goes
         // first when short of room), power; the centred clock only takes
         // what is left, so narrow windows keep the battery. The interval
@@ -194,7 +205,7 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
             let full = tag_width(&[(&bt, PLAIN)]) + mw;
             let short = tag_width(&[(bt_short, PLAIN)]);
             let pct_only = tag_width(&[(&bt_pct, PLAIN)]);
-            if end > x + full + 1 {
+            if !cx.bare && end > x + full + 1 {
                 let bx = end - full;
                 tag(cx, s, r, bx, 0, col, &[(&bt, cx.title_st())], false);
                 // the meter sits inside the tag, before its closing corner
@@ -271,17 +282,19 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
         let w = in_.r.w;
         fit_gpu_labels(cx, &mut gr, w);
         let num_rows = core_number_rows(st, nc, w);
+        let split_graph = !cx.o.single_graph && (ng > 0 || cx.o.cpu_lower != btheme::CpuLower::Auto || cx.o.cpu_upper != btheme::CpuStat::Total);
+        let min_gh = if split_graph { 7 } else { 4 };
         let nd = gr.iter().filter(|g| has_detail(st, g)).count();
-        let ndet = usize::from(nd > 0 && in_.r.h >= 1 + num_rows + ng + nd + usize::from(has_load) + 4);
+        let ndet = usize::from(nd > 0 && in_.r.h >= 1 + num_rows + ng + nd + usize::from(has_load) + min_gh);
         let mut lines = 1 + num_rows + ng + ndet * nd + usize::from(has_load);
-        let summary_on = nc > 0 && in_.r.h >= lines + 4;
+        let summary_on = nc > 0 && in_.r.h > lines + min_gh;
         if summary_on {
             lines += 1;
         }
-        // the pressure line, then the CPU split, while the graph keeps 3 rows
-        let press_on = has_psi(st) && in_.r.h >= lines + 4;
+        // the pressure line, then the CPU split, while the graph keeps `min_gh` rows
+        let press_on = has_psi(st) && in_.r.h > lines + min_gh;
         lines += usize::from(press_on);
-        let split_on = split_parts(st, cx).len() > 1 && in_.r.h >= lines + 4;
+        let split_on = split_parts(st, cx).len() > 1 && in_.r.h > lines + min_gh;
         lines += usize::from(split_on);
         let gh = if in_.r.h > lines + 1 { in_.r.h - lines } else { 1 };
         cpu_graph(st, s, in_.sub(0, 0, w, gh), ng, true);
@@ -297,7 +310,7 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
             y += core_numbers(st, s, in_.sub(0, y, w, in_.r.h - y), nc);
         }
         if summary_on && y < in_.r.h {
-            in_.text(s, 0, y, &core_summary(st, nc), cx.gtext());
+            in_.text(s, 0, y, &core_summary_fit(st, nc, w), cx.gtext());
             y += 1;
         }
         for g in &gr {
