@@ -87,6 +87,7 @@ pub struct LinuxProbe {
     pub platform_gpus: Vec<PlatformGpu>,
     pub nvidia_smi: Option<NvidiaSmiProbe>,
     pub power_supplies: Vec<PowerSupply>,
+    pub truncated: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -291,12 +292,25 @@ fn symlink_basename(path: &Path) -> Option<String> {
     target.file_name().and_then(|n| n.to_str()).map(str::to_string)
 }
 
-fn list_sorted_numeric(dir: &Path) -> Vec<String> {
-    let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
-    let mut names: Vec<String> = rd.filter_map(|e| e.ok()?.file_name().into_string().ok()).take(MAX_ENTRIES * 2).collect();
+/// List directory entries matching `keep`, sorted numerically and truncated to
+/// `MAX_ENTRIES` *after* filtering. Returns `(entries, omitted_count)`.
+fn list_filtered_sorted_numeric(dir: &Path, keep: impl Fn(&str) -> bool) -> (Vec<String>, usize) {
+    let Ok(rd) = fs::read_dir(dir) else { return (Vec::new(), 0) };
+    let mut names: Vec<String> = rd.filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|n| keep(n)).collect();
     names.sort_by(|a, b| numeric_key(a).cmp(&numeric_key(b)).then_with(|| a.cmp(b)));
+    let omitted = names.len().saturating_sub(MAX_ENTRIES);
     names.truncate(MAX_ENTRIES);
-    names
+    (names, omitted)
+}
+
+fn record_truncation(truncated: &mut Vec<String>, scope: &str, omitted: usize) {
+    if omitted > 0 {
+        truncated.push(format!("{scope}: truncated {omitted} additional matching entries (cap {MAX_ENTRIES})"));
+    }
+}
+
+fn is_hwmon_sensor_file(f: &str) -> bool {
+    f.ends_with("_input") || f.ends_with("_average") || f == "rpm"
 }
 
 fn numeric_key(s: &str) -> (&str, u64) {
@@ -308,16 +322,18 @@ fn numeric_key(s: &str) -> (&str, u64) {
 
 /// Probe Linux sysfs/procfs under `root`. Compiles on every OS for fixture tests.
 pub fn probe_linux_at(root: &SysRoot, nvidia_smi: Option<NvidiaSmiProbe>) -> LinuxProbe {
+    let mut truncated = Vec::new();
     LinuxProbe {
         dmi: probe_dmi(&root.sys),
         device_tree: probe_device_tree(&root.proc),
-        powercap: probe_powercap(&root.sys),
-        hwmon: probe_hwmon(&root.sys),
-        thermal_zones: probe_thermal(&root.sys),
-        drm_cards: probe_drm(&root.sys),
-        platform_gpus: probe_platform_gpus(&root.sys),
+        powercap: probe_powercap(&root.sys, &mut truncated),
+        hwmon: probe_hwmon(&root.sys, &mut truncated),
+        thermal_zones: probe_thermal(&root.sys, &mut truncated),
+        drm_cards: probe_drm(&root.sys, &mut truncated),
+        platform_gpus: probe_platform_gpus(&root.sys, &mut truncated),
         nvidia_smi,
-        power_supplies: probe_power_supplies(&root.sys),
+        power_supplies: probe_power_supplies(&root.sys, &mut truncated),
+        truncated,
     }
 }
 
@@ -415,9 +431,10 @@ fn probe_device_tree(proc: &Path) -> DeviceTreeInfo {
     DeviceTreeInfo { model, compatible }
 }
 
-fn probe_powercap(sys: &Path) -> Vec<PowercapZone> {
+fn probe_powercap(sys: &Path, truncated: &mut Vec<String>) -> Vec<PowercapZone> {
     let root = sys.join("class/powercap");
-    let mut dirs = list_sorted_numeric(&root);
+    let (mut dirs, omitted) = list_filtered_sorted_numeric(&root, |_| true);
+    record_truncation(truncated, "powercap", omitted);
     // Keep intel-rapl* first, then any other powercap domains.
     dirs.sort_by(|a, b| (!a.starts_with("intel-rapl")).cmp(&(!b.starts_with("intel-rapl"))).then_with(|| a.cmp(b)));
     let mut zones = Vec::new();
@@ -427,12 +444,19 @@ fn probe_powercap(sys: &Path) -> Vec<PowercapZone> {
         if !p.is_dir() {
             continue;
         }
-        collect_powercap_dir(&p, &entry, &mut seen, &mut zones, 0);
+        collect_powercap_dir(&p, &entry, &mut seen, &mut zones, truncated, 0);
     }
     zones
 }
 
-fn collect_powercap_dir(dir: &Path, rel: &str, seen: &mut std::collections::BTreeSet<String>, out: &mut Vec<PowercapZone>, depth: usize) {
+fn collect_powercap_dir(
+    dir: &Path,
+    rel: &str,
+    seen: &mut std::collections::BTreeSet<String>,
+    out: &mut Vec<PowercapZone>,
+    truncated: &mut Vec<String>,
+    depth: usize,
+) {
     if depth > 3 || out.len() >= MAX_ENTRIES || !seen.insert(rel.to_string()) {
         return;
     }
@@ -455,31 +479,32 @@ fn collect_powercap_dir(dir: &Path, rel: &str, seen: &mut std::collections::BTre
         });
     }
     // Also inspect nested subzones if a fixture or sysfs exposes them inside the parent dir.
-    let mut subs = list_sorted_numeric(dir);
-    subs.retain(|s| s.contains(':'));
+    let (subs, omitted) = list_filtered_sorted_numeric(dir, |s| s.contains(':'));
+    record_truncation(truncated, &format!("powercap/{rel}"), omitted);
     for sub in subs {
         let sub_path = dir.join(&sub);
         if sub_path.is_dir() {
             // In Linux sysfs, `/sys/class/powercap/intel-rapl:0/intel-rapl:0:0` is the same zone as `/sys/class/powercap/intel-rapl:0:0`.
-            collect_powercap_dir(&sub_path, &sub, seen, out, depth + 1);
+            collect_powercap_dir(&sub_path, &sub, seen, out, truncated, depth + 1);
         }
     }
 }
 
-fn probe_hwmon(sys: &Path) -> Vec<HwmonChip> {
+fn probe_hwmon(sys: &Path, truncated: &mut Vec<String>) -> Vec<HwmonChip> {
     let root = sys.join("class/hwmon");
     let mut chips = Vec::new();
-    for dir in list_sorted_numeric(&root) {
-        if !dir.starts_with("hwmon") {
-            continue;
-        }
+    let (dirs, dirs_omitted) = list_filtered_sorted_numeric(&root, |d| d.starts_with("hwmon"));
+    record_truncation(truncated, "hwmon", dirs_omitted);
+    for dir in dirs {
         let chip_path = root.join(&dir);
         let name = read_attr(&chip_path.join("name"));
         let driver = symlink_basename(&chip_path.join("device/driver"));
-        let files = list_sorted_numeric(&chip_path);
+        let (label_files, _) = list_filtered_sorted_numeric(&chip_path, |f| f.ends_with("_label"));
+        let (sensor_files, sensors_omitted) = list_filtered_sorted_numeric(&chip_path, is_hwmon_sensor_file);
+        record_truncation(truncated, &format!("hwmon/{dir}"), sensors_omitted);
         // Map `<prefix><n>` -> label string from `<prefix><n>_label`.
         let mut labels = std::collections::BTreeMap::new();
-        for f in &files {
+        for f in &label_files {
             if let Some(stem) = f.strip_suffix("_label")
                 && let ReadVal::Ok(lbl) = read_attr(&chip_path.join(f))
             {
@@ -487,15 +512,7 @@ fn probe_hwmon(sys: &Path) -> Vec<HwmonChip> {
             }
         }
         let mut entries = Vec::new();
-        let chip_name = name.as_ok().unwrap_or("");
-        for f in &files {
-            if entries.len() >= MAX_ENTRIES {
-                break;
-            }
-            let is_sensor_file = f.ends_with("_input") || f.ends_with("_average") || (chip_name == "pwm_tach" && f == "rpm") || f == "rpm";
-            if !is_sensor_file {
-                continue;
-            }
+        for f in &sensor_files {
             let stem = f.strip_suffix("_input").or_else(|| f.strip_suffix("_average")).unwrap_or(f);
             let label = labels.get(stem).cloned();
             let value = read_attr(&chip_path.join(f));
@@ -512,28 +529,27 @@ fn probe_hwmon(sys: &Path) -> Vec<HwmonChip> {
     chips
 }
 
-fn probe_thermal(sys: &Path) -> Vec<ThermalZone> {
+fn probe_thermal(sys: &Path, truncated: &mut Vec<String>) -> Vec<ThermalZone> {
     let root = sys.join("class/thermal");
     let mut zones = Vec::new();
-    for dir in list_sorted_numeric(&root) {
-        if !dir.starts_with("thermal_zone") {
-            continue;
-        }
+    let (dirs, omitted) = list_filtered_sorted_numeric(&root, |d| d.starts_with("thermal_zone"));
+    record_truncation(truncated, "thermal", omitted);
+    for dir in dirs {
         let p = root.join(&dir);
         zones.push(ThermalZone { dir, zone_type: read_attr(&p.join("type")), temp: read_attr(&p.join("temp")) });
     }
     zones
 }
 
-fn probe_drm(sys: &Path) -> Vec<DrmCard> {
+fn probe_drm(sys: &Path, truncated: &mut Vec<String>) -> Vec<DrmCard> {
     let root = sys.join("class/drm");
     let mut cards = Vec::new();
-    for entry in list_sorted_numeric(&root) {
+    let (entries, omitted) = list_filtered_sorted_numeric(&root, |entry| {
         // Match base cards (`card0`, `card1`), skip connectors (`card0-DP-1`).
-        let Some(rest) = entry.strip_prefix("card") else { continue };
-        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
+        entry.strip_prefix("card").is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    });
+    record_truncation(truncated, "drm", omitted);
+    for entry in entries {
         let dev = root.join(&entry).join("device");
         if !dev.exists() {
             continue;
@@ -551,26 +567,25 @@ fn probe_drm(sys: &Path) -> Vec<DrmCard> {
     cards
 }
 
-fn probe_platform_gpus(sys: &Path) -> Vec<PlatformGpu> {
+fn probe_platform_gpus(sys: &Path, truncated: &mut Vec<String>) -> Vec<PlatformGpu> {
     let mut out = Vec::new();
     for drv in ["gk20a", "nvgpu"] {
         let base = sys.join("bus/platform/drivers").join(drv);
         if !base.is_dir() {
             continue;
         }
-        scan_platform_gpu_dir(&base, drv, "", &mut out, 0);
+        scan_platform_gpu_dir(&base, drv, "", &mut out, truncated, 0);
     }
     out
 }
 
-fn scan_platform_gpu_dir(dir: &Path, driver: &str, rel: &str, out: &mut Vec<PlatformGpu>, depth: usize) {
+fn scan_platform_gpu_dir(dir: &Path, driver: &str, rel: &str, out: &mut Vec<PlatformGpu>, truncated: &mut Vec<String>, depth: usize) {
     if depth > 2 || out.len() >= MAX_ENTRIES {
         return;
     }
-    for entry in list_sorted_numeric(dir) {
-        if matches!(entry.as_str(), "bind" | "unbind" | "uevent" | "module") {
-            continue;
-        }
+    let (entries, omitted) = list_filtered_sorted_numeric(dir, |entry| !matches!(entry, "bind" | "unbind" | "uevent" | "module"));
+    record_truncation(truncated, &format!("platform/{driver}"), omitted);
+    for entry in entries {
         let p = dir.join(&entry);
         let next_rel = if rel.is_empty() { entry.clone() } else { format!("{rel}/{entry}") };
         let load_path = p.join("load");
@@ -584,15 +599,17 @@ fn scan_platform_gpu_dir(dir: &Path, driver: &str, rel: &str, out: &mut Vec<Plat
             continue;
         }
         if p.is_dir() {
-            scan_platform_gpu_dir(&p, driver, &next_rel, out, depth + 1);
+            scan_platform_gpu_dir(&p, driver, &next_rel, out, truncated, depth + 1);
         }
     }
 }
 
-fn probe_power_supplies(sys: &Path) -> Vec<PowerSupply> {
+fn probe_power_supplies(sys: &Path, truncated: &mut Vec<String>) -> Vec<PowerSupply> {
     let root = sys.join("class/power_supply");
     let mut out = Vec::new();
-    for name in list_sorted_numeric(&root) {
+    let (names, omitted) = list_filtered_sorted_numeric(&root, |_| true);
+    record_truncation(truncated, "power_supply", omitted);
+    for name in names {
         let p = root.join(&name);
         if !p.is_dir() {
             continue;
@@ -866,6 +883,8 @@ mod tests {
         fs::write(&p, text).unwrap();
     }
 
+    // Uses `intel-rapl:0` directory names, which Windows forbids (`:` in paths).
+    #[cfg(unix)]
     #[test]
     fn probes_xeon_d_rapl_dram_and_eacces_fixture() {
         let tmp = TmpDir::new("diag-xeon");
@@ -1027,5 +1046,33 @@ mod tests {
         let bat = probe.power_supplies.iter().find(|p| p.name == "BAT0").unwrap();
         assert_eq!(bat.ps_type.as_deref(), Some("Battery"));
         assert_eq!(bat.capacity.as_deref(), Some("82"));
+    }
+
+    #[test]
+    fn filters_entries_before_truncating_and_records_truncation() {
+        let tmp = TmpDir::new("diag-trunc");
+        let root = SysRoot::under(&tmp.0);
+        // 70 cooling_device* entries must NOT displace thermal_zone0
+        for i in 0..70 {
+            put(&tmp.0, &format!("sys/class/thermal/cooling_device{i}/type"), "Processor\n");
+        }
+        put(&tmp.0, "sys/class/thermal/thermal_zone0/type", "x86_pkg_temp\n");
+        put(&tmp.0, "sys/class/thermal/thermal_zone0/temp", "45000\n");
+
+        // 70 unrelated hwmon attributes + 66 temp*_input files -> sensor files preserved and truncation reported
+        put(&tmp.0, "sys/class/hwmon/hwmon0/name", "nct6775\n");
+        for i in 0..70 {
+            put(&tmp.0, &format!("sys/class/hwmon/hwmon0/alarm_dummy_{i}"), "0\n");
+        }
+        for i in 1..=66 {
+            put(&tmp.0, &format!("sys/class/hwmon/hwmon0/temp{i}_input"), "40000\n");
+        }
+
+        let probe = probe_linux_at(&root, None);
+        assert_eq!(probe.thermal_zones.len(), 1);
+        assert_eq!(probe.thermal_zones[0].dir, "thermal_zone0");
+        assert_eq!(probe.hwmon.len(), 1);
+        assert_eq!(probe.hwmon[0].entries.len(), MAX_ENTRIES);
+        assert!(probe.truncated.iter().any(|t| t.contains("hwmon/hwmon0") && t.contains("truncated 2")), "{:?}", probe.truncated);
     }
 }

@@ -189,7 +189,7 @@ pub fn collect(cfg: &Config, host: Option<&str>, logs_n: usize, redact_pii: bool
     let (daemon_raw, metrics_raw) = collect_daemon_and_metrics(cfg, host, &mut redactor);
 
     // Hardware probes: local host only (for remote --host, explain clearly and collect local client build/platform).
-    let hardware = if target_remote {
+    let hardware_raw = if target_remote {
         HardwareProbe {
             skipped_reason: Some(
                 "Skipped raw hardware probes because `--host` targets a remote daemon; run `bedside report-issue` directly on that host for sysfs/SMC/driver probes and daemon logs."
@@ -200,9 +200,10 @@ pub fn collect(cfg: &Config, host: Option<&str>, logs_n: usize, redact_pii: bool
     } else {
         probe::probe_live()
     };
+    let hardware = redact_hardware(hardware_raw, &redactor);
 
     let build = collect_build_info();
-    let platform = collect_platform_info(&hardware, &metrics_raw, target_remote);
+    let platform = redact_platform(collect_platform_info(&hardware, &metrics_raw, target_remote), &redactor);
     let service = if target_remote {
         ServiceReport { summary: "skipped (remote --host target)".to_string(), details: Vec::new() }
     } else {
@@ -372,12 +373,23 @@ fn collect_daemon_and_metrics(cfg: &Config, host: Option<&str>, redactor: &mut R
         storage_summary: if host.is_none() { local_storage_summary(cfg) } else { None },
     };
 
-    match crate::auth::open(addr, token, 4000) {
+    match crate::auth::open_timeout(addr, token, 4000) {
         Ok(mut cn) => {
-            daemon.state = DaemonState::Running;
             let mut b = Vec::new();
             proto::empty_frame(&mut b, proto::req::INFO);
-            let info_bytes = cn.request(&b, resp::INFO, proto::ms(3000)).unwrap_or_default();
+            let info_bytes = match cn.request(&b, resp::INFO, proto::ms(3000)) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    daemon.state = DaemonState::Unreachable;
+                    daemon.error = Some(format!("INFO request failed: {}", proto::why(&e)));
+                    return if host.is_none() {
+                        (daemon, collect_local_in_process_metrics())
+                    } else {
+                        (daemon, MetricsReport { source: "unavailable".into(), ..Default::default() })
+                    };
+                }
+            };
+            daemon.state = DaemonState::Running;
             let parsed_info = proto::info::Info::parse(&info_bytes);
             if let Some(h) = parsed_info.host() {
                 redactor.add_host(h);
@@ -747,8 +759,168 @@ fn redact_daemon(mut d: DaemonReport, r: &Redactor) -> DaemonReport {
     d
 }
 
-fn redact_metrics(mut m: MetricsReport, r: &Redactor) -> MetricsReport {
-    m.info = m.info.into_iter().map(|(k, v)| r.info_pair(&k, &v)).collect();
+fn redact_platform(mut p: PlatformInfo, r: &Redactor) -> PlatformInfo {
+    p.distro = p.distro.map(|s| r.text(&s));
+    p.kernel = p.kernel.map(|s| r.text(&s));
+    p.cpu_model = p.cpu_model.map(|s| r.text(&s));
+    p.board_identity = p.board_identity.map(|s| r.text(&s));
+    p.device_tree_model = p.device_tree_model.map(|s| r.text(&s));
+    p.device_tree_compatible = p.device_tree_compatible.into_iter().map(|s| r.text(&s)).collect();
+    p
+}
+
+fn redact_read_val(v: probe::ReadVal, r: &Redactor) -> probe::ReadVal {
+    match v {
+        probe::ReadVal::Ok(s) => probe::ReadVal::Ok(r.text(&s)),
+        probe::ReadVal::Error(s) => probe::ReadVal::Error(r.text(&s)),
+        other => other,
+    }
+}
+
+fn redact_nvidia_smi(mut smi: probe::NvidiaSmiProbe, r: &Redactor) -> probe::NvidiaSmiProbe {
+    smi.error = smi.error.map(|e| r.text(&e));
+    for g in &mut smi.gpus {
+        g.name = r.text(&g.name);
+        g.util_gpu = r.text(&g.util_gpu);
+        g.temp_gpu = r.text(&g.temp_gpu);
+        g.power_draw = r.text(&g.power_draw);
+        g.mem_used = r.text(&g.mem_used);
+        g.mem_total = r.text(&g.mem_total);
+    }
+    smi
+}
+
+pub(crate) fn redact_hardware(mut hw: HardwareProbe, r: &Redactor) -> HardwareProbe {
+    hw.skipped_reason = hw.skipped_reason.map(|s| r.text(&s));
+    if let Some(lp) = &mut hw.linux {
+        lp.dmi.sys_vendor = lp.dmi.sys_vendor.take().map(|s| r.text(&s));
+        lp.dmi.product_name = lp.dmi.product_name.take().map(|s| r.text(&s));
+        lp.dmi.product_family = lp.dmi.product_family.take().map(|s| r.text(&s));
+        lp.dmi.board_vendor = lp.dmi.board_vendor.take().map(|s| r.text(&s));
+        lp.dmi.board_name = lp.dmi.board_name.take().map(|s| r.text(&s));
+        lp.dmi.chassis_type = lp.dmi.chassis_type.take().map(|s| r.text(&s));
+        lp.device_tree.model = lp.device_tree.model.take().map(|s| r.text(&s));
+        lp.device_tree.compatible = lp.device_tree.compatible.iter().map(|s| r.text(s)).collect();
+        for z in &mut lp.powercap {
+            z.path = r.text(&z.path);
+            z.name = redact_read_val(std::mem::replace(&mut z.name, probe::ReadVal::Missing), r);
+            z.energy_uj = redact_read_val(std::mem::replace(&mut z.energy_uj, probe::ReadVal::Missing), r);
+            z.max_energy_range_uj = redact_read_val(std::mem::replace(&mut z.max_energy_range_uj, probe::ReadVal::Missing), r);
+        }
+        for c in &mut lp.hwmon {
+            c.dir = r.text(&c.dir);
+            c.name = redact_read_val(std::mem::replace(&mut c.name, probe::ReadVal::Missing), r);
+            c.driver = c.driver.take().map(|s| r.text(&s));
+            for e in &mut c.entries {
+                e.file = r.text(&e.file);
+                e.label = e.label.take().map(|s| r.text(&s));
+                e.value = redact_read_val(std::mem::replace(&mut e.value, probe::ReadVal::Missing), r);
+            }
+        }
+        for tz in &mut lp.thermal_zones {
+            tz.dir = r.text(&tz.dir);
+            tz.zone_type = redact_read_val(std::mem::replace(&mut tz.zone_type, probe::ReadVal::Missing), r);
+            tz.temp = redact_read_val(std::mem::replace(&mut tz.temp, probe::ReadVal::Missing), r);
+        }
+        for card in &mut lp.drm_cards {
+            card.driver = card.driver.take().map(|s| r.text(&s));
+            card.gpu_busy_percent = redact_read_val(std::mem::replace(&mut card.gpu_busy_percent, probe::ReadVal::Missing), r);
+        }
+        for pg in &mut lp.platform_gpus {
+            pg.path = r.text(&pg.path);
+            pg.load = redact_read_val(std::mem::replace(&mut pg.load, probe::ReadVal::Missing), r);
+        }
+        lp.nvidia_smi = lp.nvidia_smi.take().map(|s| redact_nvidia_smi(s, r));
+        for ps in &mut lp.power_supplies {
+            ps.name = r.text(&ps.name);
+            ps.ps_type = ps.ps_type.take().map(|s| r.text(&s));
+            ps.status = ps.status.take().map(|s| r.text(&s));
+        }
+        lp.truncated = lp.truncated.iter().map(|s| r.text(s)).collect();
+    }
+    if let Some(mp) = &mut hw.macos {
+        mp.model = mp.model.take().map(|s| r.text(&s));
+        mp.chip = mp.chip.take().map(|s| r.text(&s));
+        mp.os_product = mp.os_product.take().map(|s| r.text(&s));
+        mp.os_version = mp.os_version.take().map(|s| r.text(&s));
+        mp.os_build = mp.os_build.take().map(|s| r.text(&s));
+        mp.kernel_release = mp.kernel_release.take().map(|s| r.text(&s));
+        mp.helper_socket = r.text(&mp.helper_socket);
+        mp.smc_error = mp.smc_error.take().map(|s| r.text(&s));
+        mp.ioreport_error = mp.ioreport_error.take().map(|s| r.text(&s));
+    }
+    if let Some(wp) = &mut hw.windows {
+        wp.os_version = wp.os_version.take().map(|s| r.text(&s));
+        wp.cpu_model = wp.cpu_model.take().map(|s| r.text(&s));
+        wp.ac_line_status = wp.ac_line_status.take().map(|s| r.text(&s));
+        wp.nvidia_smi = wp.nvidia_smi.take().map(|s| redact_nvidia_smi(s, r));
+        wp.notes = wp.notes.iter().map(|s| r.text(s)).collect();
+    }
+    hw
+}
+
+fn is_generic_fs_label(label: &str) -> bool {
+    matches!(label, "root" | "boot" | "efi" | "tmp" | "var" | "home") || (label.len() == 1 && label.as_bytes()[0].is_ascii_alphabetic())
+}
+
+fn is_generic_mount_path(path: &str) -> bool {
+    matches!(path, "/" | "/boot" | "/boot/efi" | "/tmp" | "/var" | "/home")
+        || (path.len() == 3 && path.as_bytes()[0].is_ascii_alphabetic() && path.as_bytes()[1] == b':' && matches!(path.as_bytes()[2], b'\\' | b'/'))
+}
+
+fn map_fs_label(label: &str, map: &mut std::collections::BTreeMap<String, String>) -> String {
+    if is_generic_fs_label(label) {
+        return label.to_string();
+    }
+    if let Some(existing) = map.get(label) {
+        return existing.clone();
+    }
+    let next = format!("fs-{}", map.len() + 1);
+    map.insert(label.to_string(), next.clone());
+    next
+}
+
+fn remap_fs_series_name(name: &str, map: &mut std::collections::BTreeMap<String, String>) -> String {
+    let Some(rest) = name.strip_prefix("fs.") else { return name.to_string() };
+    let Some((label, suffix)) = rest.rsplit_once('.') else { return name.to_string() };
+    if matches!(suffix, "used" | "size" | "avail") {
+        let mapped = map_fs_label(label, map);
+        format!("fs.{mapped}.{suffix}")
+    } else {
+        name.to_string()
+    }
+}
+
+pub(crate) fn redact_metrics(mut m: MetricsReport, r: &Redactor) -> MetricsReport {
+    let mut fs_map = std::collections::BTreeMap::new();
+    m.info = m
+        .info
+        .into_iter()
+        .map(|(k, v)| {
+            if r.redact_pii {
+                if k == "home_fs" {
+                    let mapped = map_fs_label(&v, &mut fs_map);
+                    return (k, mapped);
+                }
+                if let Some(rest) = k.strip_prefix("fs.") {
+                    if let Some(label) = rest.strip_suffix(".dev") {
+                        let mapped = map_fs_label(label, &mut fs_map);
+                        return (format!("fs.{mapped}.dev"), r.text(&v));
+                    }
+                    let mapped = map_fs_label(rest, &mut fs_map);
+                    let val = if is_generic_mount_path(&v) { v } else { "<redacted-path>".to_string() };
+                    return (format!("fs.{mapped}"), val);
+                }
+            }
+            r.info_pair(&k, &v)
+        })
+        .collect();
+    if r.redact_pii {
+        m.series = m.series.into_iter().map(|s| remap_fs_series_name(&s, &mut fs_map)).collect();
+        for s in &mut m.sample {
+            s.name = remap_fs_series_name(&s.name, &mut fs_map);
+        }
+    }
     m.sensors = m
         .sensors
         .into_iter()
@@ -763,6 +935,7 @@ fn redact_metrics(mut m: MetricsReport, r: &Redactor) -> MetricsReport {
 
 // ---------------------------------------------------------------- bounded command runner
 
+#[derive(Debug)]
 pub struct CmdOutput {
     pub success: bool,
     #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
@@ -772,25 +945,53 @@ pub struct CmdOutput {
     pub stderr: String,
 }
 
+fn kill_child_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as libc::pid_t;
+        if pid > 0 {
+            // SAFETY: child was spawned in its own process group (`process_group(0)`),
+            // so signaling `-pid` kills the child and any descendants holding pipes.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Run a read-only external command with a hard wall-clock timeout and bounded
-/// stdout/stderr capture so diagnostics can never hang.
+/// stdout/stderr capture so diagnostics can never hang, even if a descendant
+/// inherits stdout/stderr.
 pub fn run_cmd_bounded(program: &str, args: &[&str], timeout: Duration) -> io::Result<CmdOutput> {
-    let mut child = Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let mut cmd = Command::new(program);
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn()?;
+    #[cfg(unix)]
+    let child_pid = child.id() as libc::pid_t;
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
-    let out_handle = std::thread::spawn(move || {
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(p) = out_pipe.as_mut() {
             let _ = p.take(MAX_CMD_BYTES as u64).read_to_end(&mut buf);
         }
-        buf
+        let _ = out_tx.send(buf);
     });
-    let err_handle = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(p) = err_pipe.as_mut() {
             let _ = p.take(MAX_CMD_BYTES as u64).read_to_end(&mut buf);
         }
-        buf
+        let _ = err_tx.send(buf);
     });
 
     let deadline = Instant::now() + timeout;
@@ -798,17 +999,25 @@ pub fn run_cmd_bounded(program: &str, args: &[&str], timeout: Duration) -> io::R
         match child.try_wait()? {
             Some(st) => break st,
             None if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = out_handle.join();
-                let _ = err_handle.join();
+                kill_child_tree(&mut child);
                 return Err(io::Error::new(io::ErrorKind::TimedOut, format!("{program} timed out after {} ms", timeout.as_millis())));
             }
             None => std::thread::sleep(Duration::from_millis(15)),
         }
     };
-    let stdout = String::from_utf8_lossy(&out_handle.join().unwrap_or_default()).into_owned();
-    let stderr = String::from_utf8_lossy(&err_handle.join().unwrap_or_default()).into_owned();
+    let out_rem = deadline.saturating_duration_since(Instant::now());
+    let out_res = out_rx.recv_timeout(out_rem);
+    let err_rem = deadline.saturating_duration_since(Instant::now());
+    let err_res = err_rx.recv_timeout(err_rem);
+    #[cfg(unix)]
+    if (out_res.is_err() || err_res.is_err()) && child_pid > 0 {
+        // Clean up any grandchild still holding inherited stdout/stderr pipes.
+        unsafe {
+            libc::kill(-child_pid, libc::SIGKILL);
+        }
+    }
+    let stdout = String::from_utf8_lossy(&out_res.unwrap_or_default()).into_owned();
+    let stderr = String::from_utf8_lossy(&err_res.unwrap_or_default()).into_owned();
     Ok(CmdOutput { success: status.success(), status_code: status.code(), stdout, stderr })
 }
 
@@ -857,5 +1066,67 @@ mod tests {
         for l in &log.lines {
             assert!(!l.contains("mybox") && !l.contains("192.168.1.") && !l.contains("secret_"), "{l}");
         }
+    }
+
+    #[test]
+    fn redacts_hardware_and_custom_fs_labels_consistently() {
+        let mut r = Redactor::new(true);
+        r.add_home("/Users/alice");
+        r.add_custom_path("/Users/alice/private/helper.sock");
+
+        let hw = HardwareProbe {
+            skipped_reason: None,
+            linux: Some(probe::LinuxProbe {
+                power_supplies: vec![probe::PowerSupply {
+                    name: "hid-aa:bb:cc:dd:ee:ff-battery".into(),
+                    ps_type: Some("Battery".into()),
+                    status: None,
+                    capacity: Some("90".into()),
+                    power_now: None,
+                    voltage_now: None,
+                    current_now: None,
+                    online: None,
+                }],
+                ..Default::default()
+            }),
+            macos: Some(probe::MacProbe { helper_socket: "/Users/alice/private/helper.sock".into(), ..Default::default() }),
+            windows: None,
+        };
+        let hw = redact_hardware(hw, &r);
+        assert!(!hw.macos.unwrap().helper_socket.contains("alice"));
+        assert!(!hw.linux.unwrap().power_supplies[0].name.contains("aa:bb:cc"));
+
+        let m = MetricsReport {
+            source: "daemon".into(),
+            sample_timestamp: Some(1),
+            info: vec![
+                ("fs.root".into(), "/".into()),
+                ("fs.customer-project".into(), "/mnt/customer-project".into()),
+                ("fs.customer-project.dev".into(), "nvme0n1".into()),
+                ("home_fs".into(), "customer-project".into()),
+            ],
+            series: vec!["fs.root.used".into(), "fs.customer-project.used".into(), "fs.customer-project.size".into()],
+            sample: vec![
+                SampleEntry { name: "fs.root.used".into(), value: Some(10.0) },
+                SampleEntry { name: "fs.customer-project.used".into(), value: Some(20.0) },
+            ],
+            sensors: Vec::new(),
+        };
+        let m = redact_metrics(m, &r);
+        assert!(m.info.contains(&("fs.root".into(), "/".into())));
+        assert!(m.info.contains(&("fs.fs-1".into(), "<redacted-path>".into())));
+        assert!(m.info.contains(&("fs.fs-1.dev".into(), "nvme0n1".into())));
+        assert!(m.info.contains(&("home_fs".into(), "fs-1".into())));
+        assert_eq!(m.series, vec!["fs.root.used", "fs.fs-1.used", "fs.fs-1.size"]);
+        assert_eq!(m.sample[1].name, "fs.fs-1.used");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_cmd_bounded_does_not_hang_on_descendant_holding_pipe() {
+        let t0 = Instant::now();
+        let res = run_cmd_bounded("sh", &["-c", "sleep 30 & echo hi"], Duration::from_millis(200));
+        assert!(res.is_ok(), "{res:?}");
+        assert!(t0.elapsed() < Duration::from_secs(2), "blocked for {:?}", t0.elapsed());
     }
 }

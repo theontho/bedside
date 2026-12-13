@@ -22,6 +22,8 @@ pub struct Redactor {
     users: Vec<String>,
     /// Known home directory prefixes (without trailing slash).
     homes: Vec<String>,
+    /// Configured non-home custom paths (data_dir, socket, config_path, etc.).
+    custom_paths: Vec<String>,
     /// Literal secret strings (ALWAYS scrubbed, even with `--no-redact`).
     secrets: Vec<String>,
 }
@@ -69,7 +71,7 @@ const PRIVATE_TLDS: &[&str] = &[".local", ".lan", ".ts.net", ".internal", ".corp
 
 impl Redactor {
     pub fn new(redact_pii: bool) -> Self {
-        Self { redact_pii, hosts: Vec::new(), users: Vec::new(), homes: Vec::new(), secrets: Vec::new() }
+        Self { redact_pii, hosts: Vec::new(), users: Vec::new(), homes: Vec::new(), custom_paths: Vec::new(), secrets: Vec::new() }
     }
 
     /// Populate from the current environment and loaded configuration.
@@ -113,6 +115,20 @@ impl Redactor {
             if let Some(home) = crate::sys::getenv(key) {
                 r.add_home(&home);
             }
+        }
+        // Register configured paths (and any custom macOS helper socket) so
+        // non-home custom paths like `--data /srv/customer/metrics` or
+        // `--socket /run/customer.sock` are scrubbed under default redaction.
+        r.add_custom_path(&cfg.data_dir.to_string_lossy());
+        r.add_custom_path(&cfg.config_path.to_string_lossy());
+        r.add_custom_path(&cfg.socket);
+        r.add_custom_path(&cfg.collector.dir.to_string_lossy());
+        r.add_custom_path(&cfg.agent_coord_dir.to_string_lossy());
+        if !cfg.tokens.as_os_str().is_empty() {
+            r.add_custom_path(&cfg.tokens.to_string_lossy());
+        }
+        if let Some(hs) = crate::sys::getenv("BEDSIDE_HELPER_SOCK") {
+            r.add_custom_path(&hs);
         }
         r
     }
@@ -163,6 +179,17 @@ impl Redactor {
         }
     }
 
+    pub fn add_custom_path(&mut self, path: &str) {
+        let p = path.trim().trim_end_matches(['/', '\\']);
+        if p.len() < 4 || p.starts_with("\\\\.\\pipe\\") || !looks_like_fs_path(p) || is_safe_system_path(p, &self.homes) {
+            return;
+        }
+        if !self.custom_paths.iter().any(|x| x == p) {
+            self.custom_paths.push(p.to_string());
+            self.custom_paths.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        }
+    }
+
     pub fn add_secret(&mut self, secret: &str) {
         let s = secret.trim();
         if s.len() >= 4 && !self.secrets.iter().any(|x| x == s) {
@@ -183,6 +210,7 @@ impl Redactor {
         }
         // Layer 2: PII & environment identifiers
         out = scrub_home_paths(&out, &self.homes);
+        out = scrub_custom_paths(&out, &self.custom_paths);
         out = scrub_uuids(&out);
         out = scrub_macs(&out);
         out = scrub_ips(&out);
@@ -236,12 +264,15 @@ impl Redactor {
                 out.push_str(&self.text(line));
                 continue;
             }
-            if trimmed.starts_with('[') && trimmed.ends_with(']') {
-                let sec = trimmed.trim_matches(['[', ']']).trim();
-                section = sec.to_string();
+            let (header_part, header_comment) = split_toml_comment(trimmed);
+            let header_trimmed = header_part.trim();
+            if header_trimmed.starts_with('[') && header_trimmed.ends_with(']') {
+                let sec = normalize_toml_section(header_trimmed);
+                section = sec.clone();
                 if self.redact_pii && sec.starts_with("collector.host.") {
                     host_idx += 1;
                     out.push_str(&format!("[collector.host.host-{host_idx}]"));
+                    append_comment(&mut out, header_comment, self);
                 } else {
                     out.push_str(&self.text(line));
                 }
@@ -251,7 +282,7 @@ impl Redactor {
                 out.push_str(&self.text(line));
                 continue;
             };
-            let key = lhs.trim();
+            let key = unquote_toml_key(lhs.trim());
             let key_low = key.to_ascii_lowercase();
             let (val_part, comment_part) = split_toml_comment(rhs);
             let val_trimmed = val_part.trim();
@@ -308,15 +339,11 @@ impl Redactor {
                 continue;
             }
 
-            // [alerts] command: always scrub secrets/webhooks; under default redaction, scrub entire command.
+            // [alerts] command: shell commands can embed arbitrary credentials (e.g.
+            // `curl --user user:pass`), so omit this field in BOTH default and --no-redact modes.
             if section == "alerts" && key_low == "command" {
                 out.push_str(lhs);
-                if self.redact_pii {
-                    out.push_str("= \"<redacted-command>\"");
-                } else {
-                    out.push_str("= ");
-                    out.push_str(&self.scrub_secrets(val_trimmed));
-                }
+                out.push_str("= \"<redacted-command>\"");
                 append_comment(&mut out, comment_part, self);
                 continue;
             }
@@ -406,7 +433,7 @@ impl Redactor {
                 continue;
             };
             let kt = k.trim();
-            let kl = kt.to_ascii_lowercase();
+            let kl = unquote_toml_key(kt).to_ascii_lowercase();
             let vt = v.trim();
             if is_secret_key(&kl) {
                 parts.push(format!("{kt} = \"<redacted-secret>\""));
@@ -695,21 +722,30 @@ fn scrub_key_values(input: &str, match_key: impl Fn(&str) -> bool, placeholder: 
         let rest = &input[i..];
         let ch = rest.chars().next().unwrap();
         let prev_ok = i == 0 || !is_word_char(input[..i].chars().next_back().unwrap_or(' '));
-        if prev_ok && ch.is_ascii_alphabetic() {
-            let key_len = rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-').unwrap_or(rest.len());
-            let key = &rest[..key_len];
-            let after_key = &rest[key_len..];
+        let parsed_key = if (ch == '"' || ch == '\'') && prev_ok {
+            // Quoted key (e.g. JSON `"password":"..."` or `'api_key': '...'`)
+            let inner = &rest[1..];
+            let klen = inner.find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-').unwrap_or(inner.len());
+            if klen > 0 && inner[klen..].starts_with(ch) { Some((&inner[..klen], 1 + klen + 1)) } else { None }
+        } else if prev_ok && ch.is_ascii_alphabetic() {
+            let klen = rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-').unwrap_or(rest.len());
+            Some((&rest[..klen], klen))
+        } else {
+            None
+        };
+        if let Some((key, key_span)) = parsed_key {
+            let after_key = &rest[key_span..];
             let sep_trim = after_key.trim_start_matches([' ', '\t']);
             if let Some(sep_char) = sep_trim.chars().next().filter(|&c| c == '=' || c == ':') {
                 let low_key = key.to_ascii_lowercase();
                 if match_key(&low_key) {
-                    let sep_offset = key_len + (after_key.len() - sep_trim.len()) + 1;
+                    let sep_offset = key_span + (after_key.len() - sep_trim.len()) + 1;
                     let after_sep = &rest[sep_offset..];
                     let ws_len = after_sep.len() - after_sep.trim_start_matches([' ', '\t']).len();
                     let val_start = &after_sep[ws_len..];
                     if !val_start.is_empty() && !val_start.starts_with('\n') && !val_start.starts_with('\r') {
                         // Do not re-redact an existing `<redacted-...>` placeholder.
-                        if val_start.starts_with("<redacted-") || val_start.starts_with("\"<redacted-") {
+                        if val_start.starts_with("<redacted-") || val_start.starts_with("\"<redacted-") || val_start.starts_with("'<redacted-") {
                             out.push_str(&rest[..sep_offset + ws_len]);
                             i += sep_offset + ws_len;
                             continue;
@@ -718,9 +754,9 @@ fn scrub_key_values(input: &str, match_key: impl Fn(&str) -> bool, placeholder: 
                         let consumed = if let Some(q) = val_start.chars().next().filter(|&c| c == '"' || c == '\'') {
                             out.push(q);
                             out.push_str(placeholder);
-                            if let Some(endq) = val_start[1..].find(q) {
+                            if let Some(end_idx) = find_unescaped_quote(&val_start[1..], q) {
                                 out.push(q);
-                                1 + endq + 1
+                                1 + end_idx + 1
                             } else {
                                 val_start.find(['\n', '\r']).unwrap_or(val_start.len())
                             }
@@ -746,6 +782,62 @@ fn scrub_key_values(input: &str, match_key: impl Fn(&str) -> bool, placeholder: 
         i += ch.len_utf8();
     }
     out
+}
+
+fn find_unescaped_quote(s: &str, quote: char) -> Option<usize> {
+    let mut esc = false;
+    for (idx, c) in s.char_indices() {
+        if esc {
+            esc = false;
+            continue;
+        }
+        if c == '\\' {
+            esc = true;
+        } else if c == quote {
+            return Some(idx);
+        } else if c == '\n' || c == '\r' {
+            return None;
+        }
+    }
+    None
+}
+
+fn looks_like_fs_path(p: &str) -> bool {
+    p.starts_with('/') || (p.len() >= 3 && p.as_bytes()[0].is_ascii_alphabetic() && p.as_bytes()[1] == b':' && matches!(p.as_bytes()[2], b'\\' | b'/'))
+}
+
+fn is_safe_system_path(p: &str, homes: &[String]) -> bool {
+    if p == "/var/run/bedside-helper.sock" {
+        return true;
+    }
+    for h in homes {
+        if let Some(rest) = p.strip_prefix(h.as_str())
+            && SAFE_HOME_SUBPATHS.iter().any(|sp| rest.starts_with(sp))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn scrub_custom_paths(input: &str, paths: &[String]) -> String {
+    let mut out = input.to_string();
+    for p in paths {
+        if out.contains(p.as_str()) {
+            out = out.replace(p.as_str(), "<redacted-path>");
+        }
+    }
+    out
+}
+
+fn unquote_toml_key(k: &str) -> &str {
+    let t = k.trim();
+    if t.len() >= 2 && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\''))) { &t[1..t.len() - 1] } else { t }
+}
+
+fn normalize_toml_section(header: &str) -> String {
+    let inner = header.trim().trim_matches(['[', ']']).trim();
+    inner.split('.').map(unquote_toml_key).collect::<Vec<_>>().join(".")
 }
 
 fn is_home_path(p: &str, homes: &[String]) -> bool {
@@ -1211,9 +1303,10 @@ pub fn extract_config_hosts(raw: &str) -> Vec<String> {
     let mut hosts = BTreeSet::new();
     let mut section = String::new();
     for line in raw.lines() {
-        let t = line.trim();
+        let (part, _) = split_toml_comment(line.trim());
+        let t = part.trim();
         if t.starts_with('[') && t.ends_with(']') {
-            section = t.trim_matches(['[', ']']).trim().to_string();
+            section = normalize_toml_section(t);
             if let Some(h) = section.strip_prefix("collector.host.") {
                 hosts.insert(h.to_string());
             }
@@ -1222,7 +1315,7 @@ pub fn extract_config_hosts(raw: &str) -> Vec<String> {
         if section == "hosts"
             && let Some((lhs, _)) = t.split_once('=')
         {
-            let k = lhs.trim();
+            let k = unquote_toml_key(lhs.trim());
             if !k.is_empty() && !k.starts_with('#') {
                 hosts.insert(k.to_string());
             }
@@ -1388,5 +1481,52 @@ keys = "/Users/alice/.config/bedside/keys"
         assert_eq!(r.log_line(line1), "2026-12-13T10:00:00+00:00 <redacted-host> bedside[4321]: started daemon");
         let line2 = "Dec 13 10:00:00 secret-hostname bedside[4321]: listening on 10.0.0.2:7777";
         assert_eq!(r.log_line(line2), "Dec 13 10:00:00 <redacted-host> bedside[4321]: listening on <redacted-ip>");
+    }
+
+    #[test]
+    fn redacts_json_secrets_quoted_keys_commented_headers_alerts_cmd_and_custom_paths() {
+        // Quoted JSON keys + escaped values in BOTH default and --no-redact modes
+        let json_line = r#"{"password":"Private\"Pass987","api_key":"opaque-credential-123","ok":"visible"}"#;
+        for redact_pii in [true, false] {
+            let r = Redactor::new(redact_pii);
+            let out = r.text(json_line);
+            assert!(!out.contains("Private"), "redact_pii={redact_pii}: {out}");
+            assert!(!out.contains("Pass987"), "redact_pii={redact_pii}: {out}");
+            assert!(!out.contains("opaque-credential-123"), "redact_pii={redact_pii}: {out}");
+            assert!(out.contains("\"ok\":\"visible\""), "redact_pii={redact_pii}: {out}");
+        }
+
+        // Commented TOML section headers, quoted TOML keys, and [alerts] command in both modes
+        let cfg = r#"
+"data_dir" = "/srv/customer-project/metrics"
+[hosts] # machines
+"secret-node" = "10.9.8.7:7777"
+[discovery] # lan
+keys = "/srv/customer-project/keys"
+[alerts] # hooks
+command = "curl --user admin:PrivatePass987 https://example.com/notify"
+"#;
+        let hosts = extract_config_hosts(cfg);
+        assert!(hosts.contains(&"secret-node".to_string()), "{hosts:?}");
+
+        let r_def = Redactor::new(true);
+        let out_def = r_def.config_toml(cfg);
+        for forbidden in ["customer-project", "secret-node", "10.9.8.7", "PrivatePass987", "example.com"] {
+            assert!(!out_def.contains(forbidden), "leaked {forbidden:?}:\n{out_def}");
+        }
+
+        let r_nr = Redactor::new(false);
+        let out_nr = r_nr.config_toml(cfg);
+        assert!(!out_nr.contains("PrivatePass987"), "alerts command leaked in --no-redact:\n{out_nr}");
+        assert!(!out_nr.contains("/srv/customer-project/keys"), "discovery keys leaked in --no-redact:\n{out_nr}");
+        assert!(out_nr.contains("<redacted-command>"), "{out_nr}");
+
+        // Non-home custom paths registered on Redactor
+        let mut r_paths = Redactor::new(true);
+        r_paths.add_custom_path("/srv/customer-a/metrics");
+        r_paths.add_custom_path("/run/customer-a.sock");
+        let s = r_paths.text("data=/srv/customer-a/metrics sock=/run/customer-a.sock");
+        assert!(!s.contains("customer-a"), "{s}");
+        assert_eq!(s, "data=<redacted-path> sock=<redacted-path>");
     }
 }

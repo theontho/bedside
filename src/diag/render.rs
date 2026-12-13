@@ -363,6 +363,13 @@ fn render_linux_probe_md(o: &mut String, lp: &LinuxProbe) {
         let _ = writeln!(o, "```");
     }
     let _ = writeln!(o, "</details>\n");
+    if !lp.truncated.is_empty() {
+        let _ = writeln!(o, "- Probe truncation notes:");
+        for t in &lp.truncated {
+            let _ = writeln!(o, "  - `{}`", esc_md(t));
+        }
+        let _ = writeln!(o);
+    }
 }
 
 fn render_nvidia_smi_text(o: &mut String, smi: &NvidiaSmiProbe) {
@@ -737,6 +744,7 @@ fn hardware_json(hw: &HardwareProbe) -> Value {
                             .collect(),
                     ),
                 ),
+                ("truncated".into(), jstrs(&lp.truncated)),
             ]),
         ));
     }

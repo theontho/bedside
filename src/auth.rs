@@ -62,6 +62,14 @@ pub fn open(addr: &str, token: &str, timeout_ms: u64) -> Result<Conn, ConnError>
     bedside_client::auth::run(cn, hs, crate::proto::ms(timeout_ms))
 }
 
+/// Like [`open`], but also bounds DNS resolution and TCP connect by `timeout_ms`.
+pub fn open_timeout(addr: &str, token: &str, timeout_ms: u64) -> Result<Conn, ConnError> {
+    let dur = crate::proto::ms(timeout_ms);
+    let cn = crate::proto::open_raw_timeout(addr, dur)?;
+    let hs = if cn.stream().is_tcp() { client_hs(token).map_err(|e| ConnError::Auth(e.into()))? } else { ClientHs::with_key(None) };
+    bedside_client::auth::run(cn, hs, dur)
+}
+
 // ----------------------------------------------------------------- crypto
 
 /// Short public fingerprint of a secret (for `token list`; not the secret).

@@ -386,7 +386,7 @@ fn check_fans(b: &Bundle, out: &mut Vec<Finding>) {
         for chip in &lp.hwmon {
             let cname = chip.name.as_ok().unwrap_or("");
             for e in &chip.entries {
-                if e.file.starts_with("fan") || e.file == "rpm" || (cname == "pwm_tach" && e.file == "rpm") {
+                if e.file.starts_with("fan") || e.file == "rpm" {
                     available_fans.push(format!("{}/{}/{}={}", chip.dir, cname, e.file, e.value.display()));
                 }
             }
