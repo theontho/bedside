@@ -7,8 +7,7 @@ pub mod procs;
 pub mod service;
 
 use ffi::*;
-use std::ffi::OsString;
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::ffi::OsStrExt;
 
 /// NUL-terminated UTF-16 for a Win32 `W` function.
 pub fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
@@ -18,7 +17,7 @@ pub fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
 /// UTF-16 (up to the first NUL) as a String.
 pub fn from_wide(w: &[u16]) -> String {
     let n = w.iter().position(|&c| c == 0).unwrap_or(w.len());
-    OsString::from_wide(&w[..n]).to_string_lossy().into_owned()
+    String::from_utf16_lossy(&w[..n])
 }
 
 /// QueryPerformanceCounter in nanoseconds (time since boot).
@@ -103,49 +102,53 @@ pub fn hostname() -> String {
     from_wide(&buf[..n as usize])
 }
 
+/// Query `GetIpAddrTable` using a 1 KiB stack buffer first (1 syscall, 0 heap
+/// allocations on typical hosts), falling back to a heap buffer only on
+/// `ERROR_INSUFFICIENT_BUFFER`.
+fn with_ip_addr_table<T>(f: impl FnOnce(&[MIB_IPADDRROW]) -> T) -> Option<T> {
+    let mut stack = [0u64; 128];
+    let mut n = (stack.len() * std::mem::size_of::<u64>()) as u32;
+    // SAFETY: stack holds `n` bytes, 8-aligned.
+    let rc = unsafe { GetIpAddrTable(stack.as_mut_ptr().cast(), &mut n, 0) };
+    let mut heap: Vec<u64> = Vec::new();
+    let (ptr, cap) = if rc == 0 {
+        (stack.as_ptr() as *const u8, stack.len() * std::mem::size_of::<u64>())
+    } else if rc == ERROR_INSUFFICIENT_BUFFER && n > 4 {
+        let words = (n as usize).div_ceil(std::mem::size_of::<u64>()) + 8;
+        heap.resize(words, 0u64);
+        let heap_bytes = heap.len() * std::mem::size_of::<u64>();
+        let mut cap_u32 = heap_bytes as u32;
+        // SAFETY: heap holds `cap_u32` bytes, 8-aligned.
+        if unsafe { GetIpAddrTable(heap.as_mut_ptr().cast(), &mut cap_u32, 0) } != 0 {
+            return None;
+        }
+        (heap.as_ptr() as *const u8, heap_bytes)
+    } else {
+        return None;
+    };
+    // SAFETY: MIB_IPADDRTABLE starts with a u32 count, followed by rows.
+    let count = unsafe { *(ptr as *const u32) } as usize;
+    let max_rows = cap.saturating_sub(4) / std::mem::size_of::<MIB_IPADDRROW>();
+    let rows = unsafe { std::slice::from_raw_parts(ptr.add(4) as *const MIB_IPADDRROW, count.min(max_rows)) };
+    Some(f(rows))
+}
+
 /// Every IPv4 address of this machine as (interface index, dotted text).
 pub fn ipv4_addrs() -> Vec<(String, String)> {
-    let mut n: u32 = 0;
-    // SAFETY: a size query with a null buffer.
-    unsafe { GetIpAddrTable(std::ptr::null_mut(), &mut n, 0) };
-    if n == 0 {
-        return Vec::new();
-    }
-    let mut buf = vec![0u64; (n as usize).div_ceil(8)];
-    // SAFETY: buf holds n bytes, 8-aligned.
-    if unsafe { GetIpAddrTable(buf.as_mut_ptr().cast(), &mut n, 0) } != 0 {
-        return Vec::new();
-    }
-    let p = buf.as_ptr() as *const u8;
-    // SAFETY: MIB_IPADDRTABLE: a u32 count, then the rows.
-    let count = unsafe { *(p as *const u32) } as usize;
-    let rows = unsafe { std::slice::from_raw_parts(p.add(4) as *const MIB_IPADDRROW, count) };
-    rows.iter()
-        .map(|r| {
-            let a = r.dwAddr.to_ne_bytes();
-            (r.dwIndex.to_string(), format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]))
-        })
-        .collect()
+    with_ip_addr_table(|rows| {
+        rows.iter()
+            .map(|r| {
+                let a = r.dwAddr.to_ne_bytes();
+                (r.dwIndex.to_string(), format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]))
+            })
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// Every IPv4 address of this machine with its netmask.
 pub fn ipv4_nets() -> Vec<(std::net::Ipv4Addr, std::net::Ipv4Addr)> {
-    let mut n: u32 = 0;
-    // SAFETY: a size query with a null buffer.
-    unsafe { GetIpAddrTable(std::ptr::null_mut(), &mut n, 0) };
-    if n == 0 {
-        return Vec::new();
-    }
-    let mut buf = vec![0u64; (n as usize).div_ceil(8)];
-    // SAFETY: buf holds n bytes, 8-aligned.
-    if unsafe { GetIpAddrTable(buf.as_mut_ptr().cast(), &mut n, 0) } != 0 {
-        return Vec::new();
-    }
-    let p = buf.as_ptr() as *const u8;
-    // SAFETY: MIB_IPADDRTABLE: a u32 count, then the rows.
-    let count = unsafe { *(p as *const u32) } as usize;
-    let rows = unsafe { std::slice::from_raw_parts(p.add(4) as *const MIB_IPADDRROW, count) };
-    rows.iter().map(|r| (r.dwAddr.to_ne_bytes().into(), r.dwMask.to_ne_bytes().into())).collect()
+    with_ip_addr_table(|rows| rows.iter().map(|r| (r.dwAddr.to_ne_bytes().into(), r.dwMask.to_ne_bytes().into())).collect()).unwrap_or_default()
 }
 
 /// A string value under HKEY_LOCAL_MACHINE.
@@ -189,28 +192,40 @@ impl Drop for Handle {
 /// query access, so it works for most processes of other users too).
 pub fn command_line(pid: u32, scratch: &mut Vec<u64>) -> Option<String> {
     let p = Handle::process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
-    if scratch.len() < 512 {
-        scratch.resize(512, 0);
+    scratch.clear();
+    if scratch.capacity() < 512 {
+        scratch.reserve_exact(512);
     }
     for _ in 0..3 {
         let mut ret = 0u32;
-        let bytes = (scratch.len() * 8) as u32;
-        // SAFETY: scratch holds `bytes` bytes, 8-aligned.
+        let bytes = (scratch.capacity().saturating_mul(8)).min(u32::MAX as usize) as u32;
+        // SAFETY: scratch holds `bytes` writable bytes, 8-aligned.
         let st = unsafe { NtQueryInformationProcess(p.0, ProcessCommandLineInformation, scratch.as_mut_ptr().cast(), bytes, &mut ret) };
         if st == STATUS_INFO_LENGTH_MISMATCH || (st as u32 == 0x8000_0005) || (st as u32 == 0xC000_0023) {
-            scratch.resize((ret as usize).div_ceil(8) + 8, 0);
+            let need = (ret as usize).div_ceil(8).saturating_add(8).max(scratch.capacity().saturating_mul(2));
+            if need > 64 * 1024 {
+                return None;
+            }
+            scratch.reserve_exact(need);
             continue;
         }
-        if st != 0 {
+        if st != 0 || (ret as usize) < std::mem::size_of::<UNICODE_STRING>() {
             return None;
         }
-        // SAFETY: the buffer starts with a UNICODE_STRING pointing into it.
+        let valid = (ret as usize).min(scratch.capacity().saturating_mul(8));
+        // SAFETY: the kernel wrote `valid` bytes starting with a UNICODE_STRING.
         let us = unsafe { &*(scratch.as_ptr() as *const UNICODE_STRING) };
-        if us.Buffer.is_null() {
+        if us.Buffer.is_null() || us.Length < 2 {
             return Some(String::new());
         }
-        let s = unsafe { std::slice::from_raw_parts(us.Buffer, us.Length as usize / 2) };
-        return Some(OsString::from_wide(s).to_string_lossy().into_owned());
+        let base = scratch.as_ptr() as usize;
+        let ptr = us.Buffer as usize;
+        let len = us.Length as usize;
+        if (ptr & 1) != 0 || ptr < base || ptr.saturating_add(len) > base.saturating_add(valid) {
+            return None;
+        }
+        let s = unsafe { std::slice::from_raw_parts(us.Buffer, len / 2) };
+        return Some(String::from_utf16_lossy(s));
     }
     None
 }

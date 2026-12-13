@@ -391,32 +391,32 @@ mod win {
 
     pub(super) fn list() -> Vec<Mnt> {
         let mut out = Vec::new();
-        let mut buf = [0u16; 512];
-        // SAFETY: buf holds 512 UTF-16 units.
-        let n = unsafe { GetLogicalDriveStringsW(buf.len() as u32, buf.as_mut_ptr()) } as usize;
-        if n == 0 || n > buf.len() {
+        // Extra trailing NUL slot guarantees every split slice in `buf[..n]`
+        // is already NUL-terminated in place, avoiding a Vec<u16> per drive.
+        let mut buf = [0u16; 513];
+        // SAFETY: buf holds 512 UTF-16 units plus a guaranteed trailing NUL.
+        let n = unsafe { GetLogicalDriveStringsW((buf.len() - 1) as u32, buf.as_mut_ptr()) } as usize;
+        if n == 0 || n >= buf.len() {
             return out;
         }
+        buf[n] = 0;
         for root in buf[..n].split(|&c| c == 0).filter(|r| !r.is_empty()) {
             if out.len() == MAX_MOUNTS {
                 break;
             }
-            let mut w = root.to_vec();
-            w.push(0);
-            // SAFETY: w is NUL-terminated.
-            if unsafe { GetDriveTypeW(w.as_ptr()) } != DRIVE_FIXED {
+            let ptr = root.as_ptr();
+            // SAFETY: `root` is a slice inside `buf[..n]` terminated by a 0 in `buf[..=n]`.
+            if unsafe { GetDriveTypeW(ptr) } != DRIVE_FIXED {
                 continue;
             }
             let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
             // SAFETY: as above, with three out-pointers.
-            if unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut free) } == 0 {
+            if unsafe { GetDiskFreeSpaceExW(ptr, &mut avail, &mut total, &mut free) } == 0 {
                 continue;
             }
             let mut serial = 0u32;
             // SAFETY: as above; the name buffers are not wanted.
-            unsafe {
-                GetVolumeInformationW(w.as_ptr(), std::ptr::null_mut(), 0, &mut serial, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0)
-            };
+            unsafe { GetVolumeInformationW(ptr, std::ptr::null_mut(), 0, &mut serial, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0) };
             let mount = String::from_utf16_lossy(root);
             out.push(Mnt {
                 key: if serial != 0 { format!("{serial:08x}") } else { mount.clone() },

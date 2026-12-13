@@ -142,6 +142,24 @@ impl Proc {
         }
     }
 
+    /// Windows UTF-16 image name (already stripped of `.exe`), bounded to
+    /// 32 UTF-8 bytes and sanitized against control characters in one pass.
+    #[cfg(windows)]
+    fn set_name_utf16(&mut self, w: &[u16]) {
+        let mut buf = [0u8; 32];
+        if w.len() <= buf.len() && w.iter().all(|&c| c < 0x80) {
+            for (dst, &c) in buf.iter_mut().zip(w) {
+                let b = c as u8;
+                *dst = if b < 0x20 || b == 0x7f { b'?' } else { b };
+            }
+            // SAFETY: all bytes are 7-bit ASCII.
+            self.name = std::str::from_utf8(&buf[..w.len()]).unwrap_or_default().to_string();
+            return;
+        }
+        let raw = String::from_utf16_lossy(w);
+        self.set_name(raw.as_bytes());
+    }
+
     /// The value a sort key ranks by (higher first; None, unknown, last).
     pub fn rank(&self, k: Key) -> Option<f64> {
         match k {
@@ -1379,10 +1397,7 @@ impl Scanner {
     #[cfg(windows)]
     fn scan_win(&mut self, dt: f64) {
         let mut buf = std::mem::take(&mut self.win_buf);
-        let mut rows = Vec::new();
-        crate::win::procs::scan(&mut buf, |p| rows.push(p));
-        self.win_buf = buf;
-        for w in rows {
+        crate::win::procs::scan_raw(&mut buf, |w, name| {
             self.push_mac_proc(dt, w.pid as i32, w.start, w.cpu_ns, w.mem, w.rd, w.wr, None);
             if let Some(p) = self.list.last_mut() {
                 p.ppid = w.ppid as i32;
@@ -1390,9 +1405,14 @@ impl Scanner {
                 p.start_ms = (w.start > 0).then(|| (w.start / 10_000) as i64 - 11_644_473_600_000);
                 p.state = w.state;
                 p.threads = w.threads;
-                p.set_name(w.name.strip_suffix(".exe").unwrap_or(&w.name).as_bytes());
+                p.set_name_utf16(crate::collect::winsensors::strip_exe_utf16(name));
             }
+            true
+        });
+        if buf.capacity() > crate::collect::winsensors::PROC_BUF_MAX_RETAIN_WORDS {
+            buf = Vec::new();
         }
+        self.win_buf = buf;
     }
 
     #[cfg(any(target_os = "macos", windows))]
@@ -1506,6 +1526,8 @@ impl Scanner {
         } else {
             HashMap::default()
         };
+        #[cfg(windows)]
+        let mut cmd_buf = Vec::new();
         for i in top {
             let pid = self.list[i].pid;
             let (start, hit) = self.meta_hit(i, o.args);
@@ -1551,7 +1573,7 @@ impl Scanner {
             let (user, args) = (
                 crate::win::procs::user_of(pid as u32).unwrap_or_default(),
                 if o.args {
-                    crate::win::command_line(pid as u32, &mut Vec::new()).map(|a| sys::str_prefix(&a, 512).to_string()).unwrap_or_default()
+                    crate::win::command_line(pid as u32, &mut cmd_buf).map(|a| sys::str_prefix(&a, 512).to_string()).unwrap_or_default()
                 } else {
                     String::new()
                 },
@@ -1911,12 +1933,10 @@ pub fn inspect(pid: i32) -> Inspect {
     #[cfg(target_os = "macos")]
     inspect_mac(pid, &mut out);
     #[cfg(windows)]
-    crate::win::procs::scan(&mut Vec::new(), |p| {
-        if p.pid == pid as u32 {
-            out.fds = Some(p.handles as usize);
-            out.resident = Some(p.mem);
-        }
-    });
+    if let Some((handles, mem)) = crate::win::procs::find_pid(pid as u32) {
+        out.fds = Some(handles as usize);
+        out.resident = Some(mem);
+    }
     out
 }
 

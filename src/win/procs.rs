@@ -4,8 +4,10 @@
 //! users and command lines are looked up only for the rows sent.
 use super::ffi::*;
 use super::{Handle, from_wide};
+use crate::collect::winsensors::{PROC_BUF_INIT_WORDS, next_proc_buf_words};
 
-/// One process from the system process list.
+/// One process from the system process list (owned image name).
+#[allow(dead_code)]
 pub struct WinProc {
     pub pid: u32,
     pub ppid: u32,
@@ -24,47 +26,112 @@ pub struct WinProc {
     pub state: char,
 }
 
-/// Call `f` for every process; `buf` is kept between calls. False when the
-/// list could not be read.
+/// One process from the system process list without allocating an owned `name`
+/// `String`; the UTF-16 image name is passed as a borrowed `&[u16]` slice.
+#[derive(Clone, Copy)]
+pub struct WinProcRaw {
+    pub pid: u32,
+    pub ppid: u32,
+    pub start: u64,
+    pub cpu_ns: u64,
+    pub mem: u64,
+    pub rd: u64,
+    pub wr: u64,
+    pub threads: u32,
+    pub handles: u32,
+    pub state: char,
+}
+
+/// Call `f` for every process; `buf` is kept between calls (its capacity is
+/// reused without zero-filling). False when the list could not be read.
 pub fn scan(buf: &mut Vec<u64>, mut f: impl FnMut(WinProc)) -> bool {
-    walk(buf, |e, name, state, _, _| {
+    scan_raw(buf, |w, name| {
         f(WinProc {
-            pid: e.UniqueProcessId as u32,
-            ppid: e.InheritedFromUniqueProcessId as u32,
+            pid: w.pid,
+            ppid: w.ppid,
             name: String::from_utf16_lossy(name),
-            start: e.CreateTime as u64,
-            // 100 ns ticks; saturating, as an overflow would abort the daemon
-            cpu_ns: (e.UserTime as u64).saturating_add(e.KernelTime as u64).saturating_mul(100),
-            mem: e.WorkingSetPrivateSize as u64,
-            rd: e.ReadTransferCount as u64,
-            wr: e.WriteTransferCount as u64,
-            threads: e.NumberOfThreads,
-            handles: e.HandleCount,
-            state,
-        })
+            start: w.start,
+            cpu_ns: w.cpu_ns,
+            mem: w.mem,
+            rd: w.rd,
+            wr: w.wr,
+            threads: w.threads,
+            handles: w.handles,
+            state: w.state,
+        });
+        true
     })
+}
+
+/// Zero-alloc variant of `scan`: passes numeric fields by value and the UTF-16
+/// image name borrowed directly from `buf`. Returning `false` from `f` stops
+/// walking early.
+pub fn scan_raw(buf: &mut Vec<u64>, mut f: impl FnMut(WinProcRaw, &[u16]) -> bool) -> bool {
+    walk::<true>(buf, |e, name, state, _, _| {
+        f(
+            WinProcRaw {
+                pid: e.UniqueProcessId as u32,
+                ppid: e.InheritedFromUniqueProcessId as u32,
+                start: e.CreateTime as u64,
+                // 100 ns ticks; saturating, as an overflow would abort the daemon
+                cpu_ns: (e.UserTime as u64).saturating_add(e.KernelTime as u64).saturating_mul(100),
+                mem: e.WorkingSetPrivateSize as u64,
+                rd: e.ReadTransferCount as u64,
+                wr: e.WriteTransferCount as u64,
+                threads: e.NumberOfThreads,
+                handles: e.HandleCount,
+                state,
+            },
+            name,
+        )
+    })
+}
+
+/// Find `(handles, mem)` for a single `pid` without allocating any process
+/// names and stopping as soon as the entry is visited.
+pub fn find_pid(pid: u32) -> Option<(u32, u64)> {
+    let mut buf = Vec::new();
+    let mut found = None;
+    walk::<false>(&mut buf, |e, _, _, _, _| {
+        if e.UniqueProcessId as u32 == pid {
+            found = Some((e.HandleCount, e.WorkingSetPrivateSize as u64));
+            return false;
+        }
+        true
+    });
+    found
 }
 
 /// Like `scan` with only the image name (UTF-16, borrowed from `buf`), the
 /// threads running or ready to run (for the load average), and the threads
-/// blocked on paging/memory I/O (`procs.blk`): nothing is allocated per process.
+/// blocked on paging/memory I/O (`procs.blk`): nothing is allocated per process
+/// and per-thread suspended-state tracking is skipped.
 pub fn scan_brief(buf: &mut Vec<u64>, mut f: impl FnMut(&[u16], u32, u32)) -> bool {
-    walk(buf, |_, name, _, runnable, blocked| f(name, runnable, blocked))
+    walk::<false>(buf, |_, name, _, runnable, blocked| {
+        f(name, runnable, blocked);
+        true
+    })
 }
 
-/// Every process entry with its image name, state, runnable threads, and
-/// paging-blocked threads.
-fn walk(buf: &mut Vec<u64>, mut f: impl FnMut(&SYSTEM_PROCESS_INFORMATION, &[u16], char, u32, u32)) -> bool {
-    if buf.is_empty() {
-        buf.resize(64 * 1024, 0);
+/// Every process entry with its image name, state (when `NEED_STATE`),
+/// runnable threads, and paging-blocked threads. Reuses `buf`'s capacity
+/// without zero-filling and bounds the walk strictly by the kernel's `ret`.
+fn walk<const NEED_STATE: bool>(buf: &mut Vec<u64>, mut f: impl FnMut(&SYSTEM_PROCESS_INFORMATION, &[u16], char, u32, u32) -> bool) -> bool {
+    buf.clear();
+    if buf.capacity() < PROC_BUF_INIT_WORDS {
+        buf.reserve_exact(PROC_BUF_INIT_WORDS);
     }
     let mut ok = false;
+    let mut ret = 0u32;
     for _ in 0..5 {
-        let mut ret = 0u32;
-        // SAFETY: buf holds len*8 bytes, 8-aligned.
-        let st = unsafe { NtQuerySystemInformation(SystemProcessInformation, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut ret) };
+        let cap_bytes = (buf.capacity().saturating_mul(8)).min(u32::MAX as usize) as u32;
+        ret = 0;
+        // SAFETY: buf.as_mut_ptr() has capacity for cap_bytes bytes, 8-aligned;
+        // NtQuerySystemInformation writes `ret` bytes into it before we read.
+        let st = unsafe { NtQuerySystemInformation(SystemProcessInformation, buf.as_mut_ptr().cast(), cap_bytes, &mut ret) };
         if st == STATUS_INFO_LENGTH_MISMATCH {
-            buf.resize(((ret as usize).max(buf.len() * 8) * 5 / 4).div_ceil(8), 0);
+            let Some(next_words) = next_proc_buf_words(buf.capacity(), ret) else { return false };
+            buf.reserve_exact(next_words);
             continue;
         }
         ok = st == 0;
@@ -73,23 +140,32 @@ fn walk(buf: &mut Vec<u64>, mut f: impl FnMut(&SYSTEM_PROCESS_INFORMATION, &[u16
     if !ok {
         return false;
     }
+    let cap_bytes = buf.capacity().saturating_mul(8);
+    let total = (ret as usize).min(cap_bytes);
     let base = buf.as_ptr() as *const u8;
-    let total = buf.len() * 8;
+    let base_addr = base as usize;
     let mut off = 0usize;
     loop {
-        if off + std::mem::size_of::<SYSTEM_PROCESS_INFORMATION>() > total {
+        if off.saturating_add(std::mem::size_of::<SYSTEM_PROCESS_INFORMATION>()) > total {
             break;
         }
-        // SAFETY: the kernel wrote a chain of entries inside buf; each is
-        // 8-aligned and in bounds (checked above).
+        // SAFETY: the kernel wrote a chain of entries inside `base..base+total`;
+        // each is 8-aligned and in bounds (checked above).
         let e = unsafe { &*(base.add(off) as *const SYSTEM_PROCESS_INFORMATION) };
         let pid = e.UniqueProcessId as u32;
         if pid != 0 {
-            let name: &[u16] = if e.ImageName.Buffer.is_null() {
+            let name_bytes = e.ImageName.Length as usize;
+            let name: &[u16] = if e.ImageName.Buffer.is_null() || name_bytes < 2 {
                 &[]
             } else {
-                // SAFETY: ImageName points into buf, Length bytes long.
-                unsafe { std::slice::from_raw_parts(e.ImageName.Buffer, e.ImageName.Length as usize / 2) }
+                let p = e.ImageName.Buffer as usize;
+                let end = p.saturating_add(name_bytes);
+                if (p & 1) == 0 && p >= base_addr && end <= base_addr.saturating_add(total) {
+                    // SAFETY: ImageName is 2-aligned and points inside the initialized kernel buffer.
+                    unsafe { std::slice::from_raw_parts(e.ImageName.Buffer, name_bytes / 2) }
+                } else {
+                    &[]
+                }
             };
             let mut state = 'S';
             let mut runnable = 0;
@@ -97,7 +173,10 @@ fn walk(buf: &mut Vec<u64>, mut f: impl FnMut(&SYSTEM_PROCESS_INFORMATION, &[u16
             let n = e.NumberOfThreads as usize;
             let tsz = std::mem::size_of::<SYSTEM_THREAD_INFORMATION>();
             let t0 = off + std::mem::size_of::<SYSTEM_PROCESS_INFORMATION>();
-            if t0 + n * tsz <= total && n > 0 {
+            if let Some(tend) = n.checked_mul(tsz).and_then(|s| t0.checked_add(s))
+                && tend <= total
+                && n > 0
+            {
                 let mut suspended = 0;
                 for k in 0..n {
                     // SAFETY: the thread array follows the entry, in bounds.
@@ -106,24 +185,32 @@ fn walk(buf: &mut Vec<u64>, mut f: impl FnMut(&SYSTEM_PROCESS_INFORMATION, &[u16
                         // ready, running, deferred ready (standby threads sit
                         // there steadily on an idle machine: not counted)
                         1 | 2 | 7 => {
-                            state = 'R';
+                            if NEED_STATE {
+                                state = 'R';
+                            }
                             runnable += 1;
                         }
-                        5 if t.WaitReason == WAIT_SUSPENDED => suspended += 1,
+                        5 if NEED_STATE && t.WaitReason == WAIT_SUSPENDED => suspended += 1,
                         5 if matches!(t.WaitReason, WAIT_FREE_PAGE | WAIT_PAGE_IN | WAIT_WR_FREE_PAGE | WAIT_WR_PAGE_IN | WAIT_WR_PAGE_OUT) => blocked += 1,
                         _ => {}
                     }
                 }
-                if state != 'R' && suspended == n {
+                if NEED_STATE && state != 'R' && suspended == n {
                     state = 'T';
                 }
             }
-            f(e, name, state, runnable, blocked);
+            if !f(e, name, state, runnable, blocked) {
+                break;
+            }
         }
         if e.NextEntryOffset == 0 {
             break;
         }
-        off += e.NextEntryOffset as usize;
+        let next = off.saturating_add(e.NextEntryOffset as usize);
+        if next <= off {
+            break;
+        }
+        off = next;
     }
     true
 }
@@ -139,9 +226,9 @@ pub fn user_of(pid: u32) -> Option<String> {
     // SAFETY: sid is a valid SID inside buf.
     let len = (unsafe { GetLengthSid(sid) } as usize).min(512);
     // SAFETY: the SID is len bytes long, inside buf.
-    let key = unsafe { std::slice::from_raw_parts(sid as *const u8, len) }.to_vec();
+    let key = unsafe { std::slice::from_raw_parts(sid as *const u8, len) };
     let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, n)) = names.iter().find(|(k, _)| *k == key) {
+    if let Some((_, n)) = names.iter().find(|(k, _)| k.as_slice() == key) {
         return Some(n.clone());
     }
     let mut name = [0u16; 128];
@@ -151,11 +238,11 @@ pub fn user_of(pid: u32) -> Option<String> {
     if unsafe { LookupAccountSidW(std::ptr::null(), sid, name.as_mut_ptr(), &mut nn, dom.as_mut_ptr(), &mut dn, &mut use_) } == 0 {
         return None;
     }
-    let n = from_wide(&name);
+    let n = String::from_utf16_lossy(&name[..(nn as usize).min(name.len())]);
     if names.len() >= 64 {
         names.clear();
     }
-    names.push((key, n.clone()));
+    names.push((key.to_vec(), n.clone()));
     Some(n)
 }
 
@@ -335,17 +422,24 @@ pub fn cwd(pid: u32) -> Option<String> {
     }
     let len = u16::from_ne_bytes([us[0], us[1]]) as usize;
     let buf = usize::from_ne_bytes(us[8..16].try_into().ok()?);
-    if len == 0 || len > 4096 || buf == 0 {
+    let units = len / 2;
+    if units == 0 || len > 4096 || buf == 0 {
         return None;
     }
-    let mut raw = vec![0u8; len];
-    if !read_mem(p.0, buf, &mut raw) {
+    let mut wide = [0u16; 2048];
+    // SAFETY: wide[..units] holds `units * 2` writable bytes.
+    let raw = unsafe { std::slice::from_raw_parts_mut(wide.as_mut_ptr().cast::<u8>(), units * 2) };
+    if !read_mem(p.0, buf, raw) {
         return None;
     }
-    let u: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_ne_bytes([c[0], c[1]])).collect();
-    let s = String::from_utf16_lossy(&u);
+    let mut slice = &wide[..units];
     // "C:\dev\repo\" -> "C:\dev\repo" (a drive root keeps its slash)
-    Some(if s.len() > 3 { s.trim_end_matches('\\').to_string() } else { s })
+    if slice.len() > 3 {
+        while slice.len() > 3 && slice.last() == Some(&(b'\\' as u16)) {
+            slice = &slice[..slice.len() - 1];
+        }
+    }
+    Some(String::from_utf16_lossy(slice))
 }
 
 #[cfg(not(target_pointer_width = "64"))]

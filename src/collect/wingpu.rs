@@ -216,10 +216,10 @@ const _: () = {
     assert!(std::mem::offset_of!(D3dkmtSegmentInfoHead, bytes_resident) == 16);
     assert!(std::mem::offset_of!(D3dkmtSegmentInfoHead, total_bytes_evicted) == 24);
     assert!(std::mem::offset_of!(D3dkmtSegmentInfoHead, aperture) == 40);
-    assert!(std::mem::size_of::<D3dkmtSegmentInfoHead>() <= std::mem::size_of::<[u64; 97]>());
+    assert!(std::mem::size_of::<D3dkmtSegmentInfoHead>() <= 6 * 8);
 
     assert!(std::mem::offset_of!(D3dkmtNodeInfoHead, running_time) == 0);
-    assert!(std::mem::size_of::<D3dkmtNodeInfoHead>() <= std::mem::size_of::<[u64; 97]>());
+    assert!(std::mem::size_of::<D3dkmtNodeInfoHead>() <= 2 * 8);
 
     assert!(std::mem::size_of::<D3dkmtOpenAdapterFromLuid>() == 12);
     assert!(std::mem::size_of::<D3dkmtCloseAdapter>() == 4);
@@ -308,6 +308,26 @@ impl SegmentTotals {
             self.dedicated_count = self.dedicated_count.saturating_add(1);
         }
     }
+}
+
+/// Choose which D3DKMT segment indices to poll on subsequent samples.
+///
+/// WDDM segment aperture flags are static driver properties. When a discrete
+/// GPU (`dedicated_total_desc > 0`) exposes dedicated segments
+/// (`aperture == 0`), `resolve_vram` ignores aperture/shared segments, so we
+/// only need to query the dedicated bitmask. Otherwise poll all `0..nb_segments`.
+pub(crate) fn select_segment_mask(dedicated_total_desc: u64, nb_segments: u32, valid_mask: u64, aperture_mask: u64) -> u64 {
+    let n = nb_segments.min(MAX_SEGMENTS);
+    let all_mask = if n == 0 {
+        0
+    } else if n >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << n) - 1
+    };
+    let all_probed = (valid_mask & all_mask) == all_mask;
+    let dedicated_mask = valid_mask & !aperture_mask & all_mask;
+    if dedicated_total_desc > 0 && all_probed && dedicated_mask != 0 { dedicated_mask } else { all_mask }
 }
 
 /// Resolve `(mem_used_bytes, mem_total_bytes)` from DXGI adapter descriptor
@@ -555,18 +575,51 @@ mod imp {
             Some((head.nb_segments.min(MAX_SEGMENTS), head.node_count.min(MAX_NODES)))
         }
 
-        /// Sum dedicated and shared memory across all segments of an adapter.
-        fn query_segments(&self, luid: Luid, nb_segments: u32) -> Option<SegmentTotals> {
+        /// Probe all segments of an adapter once at startup, returning
+        /// `(totals, valid_mask, aperture_mask)` so steady-state sampling can
+        /// skip aperture segments on discrete GPUs.
+        fn probe_segments(&self, luid: Luid, nb_segments: u32) -> (Option<SegmentTotals>, u64, u64) {
             if nb_segments == 0 {
+                return (None, 0, 0);
+            }
+            let mut totals = SegmentTotals::default();
+            let mut valid_mask = 0u64;
+            let mut aperture_mask = 0u64;
+            let mut qs = D3dkmtQueryStatistics::new(D3DKMT_QUERYSTATISTICS_SEGMENT, luid, 0);
+            for seg in 0..nb_segments.min(MAX_SEGMENTS) {
+                qs.query_id = seg;
+                qs.query_result[..6].fill(0);
+                // SAFETY: qs has exact Windows SDK size 0x328.
+                if unsafe { (self.query_statistics)(&mut qs) } == 0 {
+                    // SAFETY: D3dkmtSegmentInfoHead fits inside query_result[..6].
+                    let head = unsafe { std::ptr::read_unaligned(qs.query_result.as_ptr().cast::<D3dkmtSegmentInfoHead>()) };
+                    let bit = 1u64 << seg;
+                    valid_mask |= bit;
+                    if head.aperture != 0 {
+                        aperture_mask |= bit;
+                    }
+                    totals.add_segment(head.commit_limit, head.bytes_committed, head.aperture != 0);
+                }
+            }
+            ((valid_mask != 0).then_some(totals), valid_mask, aperture_mask)
+        }
+
+        /// Sum dedicated and shared memory across the segments selected by `seg_mask`.
+        fn query_segments(&self, luid: Luid, mut seg_mask: u64) -> Option<SegmentTotals> {
+            if seg_mask == 0 {
                 return None;
             }
             let mut totals = SegmentTotals::default();
             let mut any = false;
-            for seg in 0..nb_segments {
-                let mut qs = D3dkmtQueryStatistics::new(D3DKMT_QUERYSTATISTICS_SEGMENT, luid, seg);
+            let mut qs = D3dkmtQueryStatistics::new(D3DKMT_QUERYSTATISTICS_SEGMENT, luid, 0);
+            while seg_mask != 0 {
+                let seg = seg_mask.trailing_zeros();
+                seg_mask &= seg_mask - 1;
+                qs.query_id = seg;
+                qs.query_result[..6].fill(0);
                 // SAFETY: qs has exact Windows SDK size 0x328.
                 if unsafe { (self.query_statistics)(&mut qs) } == 0 {
-                    // SAFETY: D3dkmtSegmentInfoHead fits inside query_result.
+                    // SAFETY: D3dkmtSegmentInfoHead fits inside query_result[..6].
                     let head = unsafe { std::ptr::read_unaligned(qs.query_result.as_ptr().cast::<D3dkmtSegmentInfoHead>()) };
                     totals.add_segment(head.commit_limit, head.bytes_committed, head.aperture != 0);
                     any = true;
@@ -584,11 +637,13 @@ mod imp {
                 return false;
             }
             let mut any = false;
+            let mut qs = D3dkmtQueryStatistics::new(D3DKMT_QUERYSTATISTICS_NODE, luid, 0);
             for node in 0..node_count {
-                let mut qs = D3dkmtQueryStatistics::new(D3DKMT_QUERYSTATISTICS_NODE, luid, node);
+                qs.query_id = node;
+                qs.query_result[..2].fill(0);
                 // SAFETY: qs has exact Windows SDK size 0x328.
                 if unsafe { (self.query_statistics)(&mut qs) } == 0 {
-                    // SAFETY: D3dkmtNodeInfoHead fits inside query_result.
+                    // SAFETY: D3dkmtNodeInfoHead fits inside query_result[..2].
                     let head = unsafe { std::ptr::read_unaligned(qs.query_result.as_ptr().cast::<D3dkmtNodeInfoHead>()) };
                     out.push(Some(head.running_time));
                     any = true;
@@ -600,14 +655,28 @@ mod imp {
         }
     }
 
+    struct DllGuard(HMODULE);
+
+    impl Drop for DllGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: module handle came from LoadLibraryExW.
+                unsafe { FreeLibrary(self.0) };
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
     struct GenericAdapter {
         name: String,
         vendor: &'static str,
         luid: Luid,
         dedicated_total: u64,
         shared_total: u64,
-        nb_segments: u32,
+        segment_mask: u64,
         node_count: u32,
+        mem_used: Option<u64>,
+        mem_total: Option<u64>,
         prev_nodes: Vec<Option<i64>>,
         cur_nodes: Vec<Option<i64>>,
     }
@@ -615,22 +684,16 @@ mod imp {
     pub(crate) struct WinGpu {
         adapters: Vec<GenericAdapter>,
         d3dkmt: Option<D3dkmtFns>,
-        dxgi_lib: HMODULE,
         gdi32_lib: Option<HMODULE>,
     }
 
     impl Drop for WinGpu {
         fn drop(&mut self) {
-            // Release all DXGI COM interfaces before unloading dxgi.dll.
             self.adapters.clear();
-            // SAFETY: module handles came from LoadLibraryExW in WinGpu::load.
+            // SAFETY: module handle came from LoadLibraryExW in WinGpu::load.
             unsafe {
                 if let Some(g) = self.gdi32_lib.take() {
                     FreeLibrary(g);
-                }
-                if !self.dxgi_lib.is_null() {
-                    FreeLibrary(self.dxgi_lib);
-                    self.dxgi_lib = std::ptr::null_mut();
                 }
             }
         }
@@ -650,14 +713,18 @@ mod imp {
             if dxgi_lib.is_null() {
                 return None;
             }
+            // Free dxgi.dll as soon as enumeration finishes (after `factory`
+            // and all `DxgiAdapter1` COM objects are dropped): steady-state
+            // sampling only calls gdi32.dll's D3DKMTQueryStatistics.
+            let _dxgi_guard = DllGuard(dxgi_lib);
 
             let gdi_name = crate::win::wide("gdi32.dll");
             // SAFETY: NUL-terminated DLL name searched in System32 only.
             let gdi_raw = unsafe { LoadLibraryExW(gdi_name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
             let gdi32_lib = (!gdi_raw.is_null()).then_some(gdi_raw);
 
-            // Construct the RAII shell early so any early return frees DLLs cleanly.
-            let mut wg = WinGpu { adapters: Vec::new(), d3dkmt: None, dxgi_lib, gdi32_lib };
+            // Construct the RAII shell early so any early return frees gdi32 cleanly.
+            let mut wg = WinGpu { adapters: Vec::new(), d3dkmt: None, gdi32_lib };
 
             // SAFETY: dxgi_lib is live; CreateDXGIFactory1 matches dxgi.h.
             let create_factory: FnCreateDxgiFactory1 = unsafe { sym(dxgi_lib, c"CreateDXGIFactory1") }?;
@@ -700,15 +767,22 @@ mod imp {
                 }
                 seen_luids.push(luid_u64);
 
+                let dedicated_total = desc.dedicated_video_memory as u64;
+                let shared_total = desc.shared_system_memory as u64;
                 let (nb_segments, node_count) = wg.d3dkmt.and_then(|d| d.query_adapter_counts(desc.adapter_luid)).unwrap_or((0, 0));
+                let (initial_segs, valid_mask, aperture_mask) = wg.d3dkmt.map_or((None, 0, 0), |d| d.probe_segments(desc.adapter_luid, nb_segments));
+                let segment_mask = select_segment_mask(dedicated_total, nb_segments, valid_mask, aperture_mask);
+                let (mem_used, mem_total) = resolve_vram(dedicated_total, shared_total, initial_segs);
                 wg.adapters.push(GenericAdapter {
                     name,
                     vendor: vendor_name(desc.vendor_id),
                     luid: desc.adapter_luid,
-                    dedicated_total: desc.dedicated_video_memory as u64,
-                    shared_total: desc.shared_system_memory as u64,
-                    nb_segments,
+                    dedicated_total,
+                    shared_total,
+                    segment_mask,
                     node_count,
+                    mem_used,
+                    mem_total,
                     prev_nodes: Vec::with_capacity(node_count as usize),
                     cur_nodes: Vec::with_capacity(node_count as usize),
                 });
@@ -729,11 +803,19 @@ mod imp {
             self.adapters[i].vendor
         }
 
-        pub(crate) fn sample(&mut self, i: usize, dt_s: f64) -> GenericGpuStats {
+        /// Sample GPU `i`. Engine utilization (`gN.u`) runs every call; VRAM
+        /// segment queries run only when `read_mem` is true (cadenced to 5 s,
+        /// matching NVML) and are held in `ad.mem_used`/`ad.mem_total` between
+        /// medium ticks.
+        pub(crate) fn sample(&mut self, i: usize, dt_s: f64, read_mem: bool) -> GenericGpuStats {
             let d3dkmt = self.d3dkmt;
             let ad = &mut self.adapters[i];
-            let segs = d3dkmt.and_then(|d| d.query_segments(ad.luid, ad.nb_segments));
-            let (mem_used, mem_total) = resolve_vram(ad.dedicated_total, ad.shared_total, segs);
+            if read_mem {
+                let segs = d3dkmt.and_then(|d| d.query_segments(ad.luid, ad.segment_mask));
+                let (mem_used, mem_total) = resolve_vram(ad.dedicated_total, ad.shared_total, segs);
+                ad.mem_used = mem_used;
+                ad.mem_total = mem_total;
+            }
 
             let mut util = None;
             if let Some(d) = d3dkmt
@@ -746,7 +828,7 @@ mod imp {
                 // dividing multi-interval work by a single-tick dt_s.
                 ad.prev_nodes.clear();
             }
-            GenericGpuStats { util, mem_used, mem_total }
+            GenericGpuStats { util, mem_used: ad.mem_used, mem_total: ad.mem_total }
         }
     }
 }
@@ -956,5 +1038,29 @@ mod tests {
         assert_eq!(gpus[1].mem_total.as_deref(), Some("g1.memt"));
         assert_eq!(gpus[1].power, None);
         assert_eq!(gpus[1].temp, None);
+    }
+
+    #[test]
+    fn selects_dedicated_segment_mask_for_discrete_gpus() {
+        let gib = 1024 * 1024 * 1024u64;
+        // Discrete GPU with 6 segments: 0 and 2 dedicated, 1,3,4,5 aperture -> poll only {0, 2}
+        let valid = 0b11_1111u64;
+        let aperture = 0b11_1010u64;
+        assert_eq!(select_segment_mask(8 * gib, 6, valid, aperture), 0b00_0101u64);
+
+        // Discrete GPU where a startup segment query failed -> keep polling all segments
+        assert_eq!(select_segment_mask(8 * gib, 2, 0b01, 0b00), 0b11);
+        assert_eq!(select_segment_mask(8 * gib, 6, 0b01_1111, 0b01_1010), 0b11_1111);
+
+        // Discrete GPU where all probed segments are aperture -> fall back to all segments
+        assert_eq!(select_segment_mask(8 * gib, 4, 0b1111, 0b1111), 0b1111);
+
+        // Integrated GPU (dedicated_total == 0) always polls all segments
+        assert_eq!(select_segment_mask(0, 4, 0b1111, 0b1100), 0b1111);
+
+        // Boundary segment counts: 0, 64, >64 (no shift overflow)
+        assert_eq!(select_segment_mask(8 * gib, 0, 0, 0), 0);
+        assert_eq!(select_segment_mask(0, 64, u64::MAX, u64::MAX), u64::MAX);
+        assert_eq!(select_segment_mask(0, 128, u64::MAX, u64::MAX), u64::MAX);
     }
 }

@@ -616,11 +616,21 @@ pub fn parse_helper(text: &str) -> Option<(Vec<Sock>, u32)> {
 impl Collector {
     fn collect_os(&mut self, args: bool, env: &[String]) -> Result<Listening, String> {
         let socks = crate::win::net::listening().map_err(|e| format!("GetExtendedTcpTable: {e}"))?;
-        let mut procs: std::collections::HashMap<u32, (u32, String)> = std::collections::HashMap::new();
-        let mut buf = Vec::new();
-        crate::win::procs::scan(&mut buf, |p| {
-            procs.insert(p.pid, (p.ppid, p.name));
-        });
+        let mut procs: std::collections::HashMap<u32, Option<(u32, String)>> = std::collections::HashMap::with_capacity(socks.len());
+        for s in &socks {
+            if let Some(pid) = s.pid {
+                procs.entry(pid).or_insert(None);
+            }
+        }
+        if !procs.is_empty() {
+            let mut buf = Vec::new();
+            crate::win::procs::scan_raw(&mut buf, |w, name| {
+                if let Some(slot) = procs.get_mut(&w.pid) {
+                    *slot = Some((w.ppid, String::from_utf16_lossy(name)));
+                }
+                true
+            });
+        }
         let mut l = listing(0, "iphlpapi");
         // another process's environment block is in its memory: not read
         if !env.is_empty() {
@@ -632,7 +642,7 @@ impl Collector {
             let mut r = Listener::new(s.proto, s.addr, s.port);
             r.pid = s.pid;
             if let Some(pid) = s.pid {
-                if let Some((ppid, name)) = procs.get(&pid) {
+                if let Some(Some((ppid, name))) = procs.get(&pid) {
                     r.ppid = Some(*ppid);
                     r.name = name.clone();
                 }

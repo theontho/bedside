@@ -172,6 +172,16 @@ const _: () = {
     assert!(std::mem::size_of::<SYSTEM_PROCESS_INFORMATION>() == 256);
     assert!(std::mem::size_of::<SYSTEM_THREAD_INFORMATION>() == 80);
     assert!(std::mem::size_of::<MIB_IF_ROW2>() == 1352);
+    assert!(std::mem::offset_of!(MIB_IF_ROW2, InterfaceLuid) == 0);
+    assert!(std::mem::offset_of!(MIB_IF_ROW2, InterfaceIndex) == 8);
+    assert!(std::mem::offset_of!(MIB_IF_ROW2, Alias) == 28);
+    assert!(std::mem::offset_of!(MIB_IF_ROW2, Description) == 542);
+    assert!(std::mem::offset_of!(MIB_IF_ROW2, PhysicalAddressLength) == 1056);
+    assert!(std::mem::offset_of!(MIB_IF_ROW2, PhysicalAddress) == 1060);
+    assert!(std::mem::offset_of!(MIB_IF_ROW2, Type) == 1128);
+    assert!(std::mem::offset_of!(MIB_IF_ROW2, InterfaceAndOperStatusFlags) == 1152);
+    assert!(std::mem::offset_of!(MIB_IF_ROW2, InOctets) == 1208);
+    assert!(std::mem::offset_of!(MIB_IF_ROW2, OutOctets) == 1280);
     assert!(std::mem::size_of::<DISK_PERFORMANCE>() == 88);
     assert!(std::mem::size_of::<SERVICE_STATUS>() == 28);
     assert!(std::mem::size_of::<SYSTEMTIME>() == 16);
@@ -580,6 +590,7 @@ unsafe extern "system" {
 pub const TCP_TABLE_OWNER_PID_LISTENER: u32 = 3;
 /// UDP_TABLE_CLASS: every UDP socket with its owning pid
 pub const UDP_TABLE_OWNER_PID: u32 = 1;
+pub const ERROR_FILE_NOT_FOUND: u32 = 2;
 pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
 #[link(name = "ws2_32")]
