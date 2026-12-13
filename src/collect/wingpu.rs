@@ -18,7 +18,6 @@ pub(crate) const DEVICE_MS_BASIC_RENDER: u32 = 0x008C;
 
 pub(crate) const DXGI_ADAPTER_FLAG_REMOTE: u32 = 1;
 pub(crate) const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
-pub(crate) const DXGI_MEMORY_SEGMENT_GROUP_LOCAL: u32 = 0;
 
 pub(crate) const D3DKMT_QUERYSTATISTICS_ADAPTER: u32 = 0;
 pub(crate) const D3DKMT_QUERYSTATISTICS_SEGMENT: u32 = 3;
@@ -43,9 +42,6 @@ pub(crate) struct Guid {
 
 /// `IDXGIFactory1` (`{770aae78-f26f-4dba-a829-253c83d1b387}`).
 pub(crate) const IID_IDXGIFACTORY1: Guid = Guid { d1: 0x770a_ae78, d2: 0xf26f, d3: 0x4dba, d4: [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87] };
-
-/// `IDXGIAdapter3` (`{645967a4-1392-4310-a798-8053ce3e93fd}`).
-pub(crate) const IID_IDXGIADAPTER3: Guid = Guid { d1: 0x6459_67a4, d2: 0x1392, d3: 0x4310, d4: [0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd] };
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -74,16 +70,6 @@ pub(crate) struct DxgiAdapterDesc1 {
     pub shared_system_memory: usize,
     pub adapter_luid: Luid,
     pub flags: u32,
-}
-
-/// `DXGI_QUERY_VIDEO_MEMORY_INFO` from `dxgi1_4.h`.
-#[repr(C)]
-#[derive(Clone, Copy, Default, Debug)]
-pub(crate) struct DxgiQueryVideoMemoryInfo {
-    pub budget: u64,
-    pub current_usage: u64,
-    pub available_for_reservation: u64,
-    pub current_reservation: u64,
 }
 
 /// `IDXGIFactory1Vtbl` from `dxgi.h` (slots 0..=13).
@@ -119,26 +105,6 @@ pub(crate) struct IDXGIAdapter1Vtbl {
     pub get_desc: *const c_void,
     pub check_interface_support: *const c_void,
     pub get_desc1: unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> i32,
-}
-
-/// `IDXGIAdapter3Vtbl` from `dxgi1_4.h` (slots 0..=14).
-#[repr(C)]
-pub(crate) struct IDXGIAdapter3Vtbl {
-    pub query_interface: *const c_void,
-    pub add_ref: *const c_void,
-    pub release: unsafe extern "system" fn(*mut c_void) -> u32,
-    pub set_private_data: *const c_void,
-    pub set_private_data_interface: *const c_void,
-    pub get_private_data: *const c_void,
-    pub get_parent: *const c_void,
-    pub enum_outputs: *const c_void,
-    pub get_desc: *const c_void,
-    pub check_interface_support: *const c_void,
-    pub get_desc1: *const c_void,
-    pub get_desc2: *const c_void,
-    pub register_hw_cp_teardown: *const c_void,
-    pub unregister_hw_cp_teardown: *const c_void,
-    pub query_video_memory_info: unsafe extern "system" fn(*mut c_void, u32, u32, *mut DxgiQueryVideoMemoryInfo) -> i32,
 }
 
 /// `D3DKMT_QUERYSTATISTICS` from `d3dkmthk.h` (exact 64-bit size `0x328` = 808 bytes).
@@ -237,7 +203,6 @@ const _: () = {
     assert!(std::mem::offset_of!(DxgiAdapterDesc1, shared_system_memory) == 288);
     assert!(std::mem::offset_of!(DxgiAdapterDesc1, adapter_luid) == 296);
     assert!(std::mem::offset_of!(DxgiAdapterDesc1, flags) == 304);
-    assert!(std::mem::size_of::<DxgiQueryVideoMemoryInfo>() == 32);
 
     assert!(std::mem::size_of::<D3dkmtQueryStatistics>() == 0x328);
     assert!(std::mem::offset_of!(D3dkmtQueryStatistics, query_type) == 0);
@@ -293,7 +258,8 @@ pub(crate) fn is_software_adapter(vendor_id: u32, device_id: u32, flags: u32, ad
 
 /// True when a DXGI adapter is already covered: either its LUID was already
 /// seen in this DXGI enumeration, or NVML is active and already reports it
-/// (by exact PCI `(bus, device)` or NVIDIA vendor ID `0x10DE`).
+/// (by exact PCI `(bus, device)` when both sides provide PCI addresses, falling
+/// back to NVIDIA vendor ID `0x10DE` only when PCI addresses are unavailable).
 pub(crate) fn is_duplicate_adapter(vendor_id: u32, luid: u64, pci: Option<(u32, u32)>, seen_luids: &[u64], nvml_active: bool, nvml_pci: &[(u32, u32)]) -> bool {
     if seen_luids.contains(&luid) {
         return true;
@@ -303,9 +269,9 @@ pub(crate) fn is_duplicate_adapter(vendor_id: u32, luid: u64, pci: Option<(u32, 
     }
     if let Some((bus, dev)) = pci
         && (bus != 0 || dev != 0)
-        && nvml_pci.contains(&(bus, dev))
+        && !nvml_pci.is_empty()
     {
-        return true;
+        return nvml_pci.contains(&(bus, dev));
     }
     vendor_id == VENDOR_NVIDIA
 }
@@ -345,14 +311,10 @@ impl SegmentTotals {
 }
 
 /// Resolve `(mem_used_bytes, mem_total_bytes)` from DXGI adapter descriptor
-/// sizes, system-wide D3DKMT segment totals, and optional `IDXGIAdapter3`
-/// local video memory info `(current_usage, budget)` as fallback.
-pub(crate) fn resolve_vram(
-    dedicated_total_desc: u64,
-    shared_total_desc: u64,
-    segs: Option<SegmentTotals>,
-    dxgi_local: Option<(u64, u64)>,
-) -> (Option<u64>, Option<u64>) {
+/// sizes and system-wide D3DKMT segment totals. (`IDXGIAdapter3::QueryVideoMemoryInfo`
+/// is per-process, not adapter-wide, so when D3DKMT segment queries are unavailable
+/// `mem_used` stays `None` while `mem_total` still comes from the adapter descriptor.)
+pub(crate) fn resolve_vram(dedicated_total_desc: u64, shared_total_desc: u64, segs: Option<SegmentTotals>) -> (Option<u64>, Option<u64>) {
     if dedicated_total_desc > 0 {
         if let Some(s) = segs {
             if s.dedicated_count > 0 {
@@ -361,9 +323,6 @@ pub(crate) fn resolve_vram(
             if s.shared_count > 0 {
                 return (Some(s.shared_used), Some(shared_total_desc.max(dedicated_total_desc)));
             }
-        }
-        if let Some((cur_usage, _budget)) = dxgi_local {
-            return (Some(cur_usage), Some(dedicated_total_desc));
         }
         return (None, Some(dedicated_total_desc));
     }
@@ -377,17 +336,14 @@ pub(crate) fn resolve_vram(
             return (Some(s.shared_used), (total > 0).then_some(total));
         }
     }
-    if let Some((cur_usage, budget)) = dxgi_local {
-        let total = if shared_total_desc > 0 { shared_total_desc } else { budget };
-        return (Some(cur_usage), (total > 0).then_some(total));
-    }
     (None, (shared_total_desc > 0).then_some(shared_total_desc))
 }
 
 /// Compute overall GPU utilization % from per-node cumulative `RunningTime`
 /// counters (100-nanosecond units) over `dt_s` seconds, taking the busiest
-/// engine (as Windows Task Manager does).
-pub(crate) fn node_utilization_pct(prev_100ns: &[i64], cur_100ns: &[i64], dt_s: f64) -> Option<u32> {
+/// engine (as Windows Task Manager does). Each node entry is `Option<i64>` so
+/// failed queries are skipped rather than recorded as a bogus zero baseline.
+pub(crate) fn node_utilization_pct(prev_100ns: &[Option<i64>], cur_100ns: &[Option<i64>], dt_s: f64) -> Option<u32> {
     if dt_s <= 0.0 || !dt_s.is_finite() || cur_100ns.is_empty() || prev_100ns.len() != cur_100ns.len() {
         return None;
     }
@@ -395,7 +351,9 @@ pub(crate) fn node_utilization_pct(prev_100ns: &[i64], cur_100ns: &[i64], dt_s: 
     let mut max_pct = 0.0_f64;
     let mut any_valid = false;
     for (&p, &c) in prev_100ns.iter().zip(cur_100ns) {
-        if c >= p {
+        if let (Some(p), Some(c)) = (p, c)
+            && c >= p
+        {
             any_valid = true;
             let pct = ((c - p) as f64 / dt_100ns * 100.0).clamp(0.0, 100.0);
             if pct > max_pct {
@@ -524,16 +482,6 @@ mod imp {
             };
             (hr >= 0).then_some(desc)
         }
-
-        fn query_adapter3(&self) -> Option<DxgiAdapter3> {
-            let mut out: *mut c_void = std::ptr::null_mut();
-            // SAFETY: self.0 is a live IDXGIAdapter1 COM pointer.
-            let hr = unsafe {
-                let vtbl = *(self.0 as *const *const IDXGIAdapter1Vtbl);
-                ((*vtbl).query_interface)(self.0, &IID_IDXGIADAPTER3, &mut out)
-            };
-            (hr >= 0 && !out.is_null()).then_some(DxgiAdapter3(out))
-        }
     }
 
     impl Drop for DxgiAdapter1 {
@@ -542,32 +490,6 @@ mod imp {
                 // SAFETY: self.0 is an owned COM interface pointer.
                 unsafe {
                     let vtbl = *(self.0 as *const *const IDXGIAdapter1Vtbl);
-                    ((*vtbl).release)(self.0);
-                }
-            }
-        }
-    }
-
-    struct DxgiAdapter3(*mut c_void);
-
-    impl DxgiAdapter3 {
-        fn query_local_video_memory(&self) -> Option<(u64, u64)> {
-            let mut info = DxgiQueryVideoMemoryInfo::default();
-            // SAFETY: self.0 is a live IDXGIAdapter3 COM pointer.
-            let hr = unsafe {
-                let vtbl = *(self.0 as *const *const IDXGIAdapter3Vtbl);
-                ((*vtbl).query_video_memory_info)(self.0, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
-            };
-            (hr >= 0).then_some((info.current_usage, info.budget))
-        }
-    }
-
-    impl Drop for DxgiAdapter3 {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: self.0 is an owned COM interface pointer.
-                unsafe {
-                    let vtbl = *(self.0 as *const *const IDXGIAdapter3Vtbl);
                     ((*vtbl).release)(self.0);
                 }
             }
@@ -654,7 +576,9 @@ mod imp {
         }
 
         /// Read cumulative `RunningTime` (100ns) for each engine node of an adapter.
-        fn query_nodes(&self, luid: Luid, node_count: u32, out: &mut Vec<i64>) -> bool {
+        /// Failed per-node queries record `None` instead of `0` so recovery never
+        /// produces a bogus spike against a zero baseline.
+        fn query_nodes(&self, luid: Luid, node_count: u32, out: &mut Vec<Option<i64>>) -> bool {
             out.clear();
             if node_count == 0 {
                 return false;
@@ -666,10 +590,10 @@ mod imp {
                 if unsafe { (self.query_statistics)(&mut qs) } == 0 {
                     // SAFETY: D3dkmtNodeInfoHead fits inside query_result.
                     let head = unsafe { std::ptr::read_unaligned(qs.query_result.as_ptr().cast::<D3dkmtNodeInfoHead>()) };
-                    out.push(head.running_time);
+                    out.push(Some(head.running_time));
                     any = true;
                 } else {
-                    out.push(0);
+                    out.push(None);
                 }
             }
             any
@@ -684,9 +608,8 @@ mod imp {
         shared_total: u64,
         nb_segments: u32,
         node_count: u32,
-        adapter3: Option<DxgiAdapter3>,
-        prev_nodes: Vec<i64>,
-        cur_nodes: Vec<i64>,
+        prev_nodes: Vec<Option<i64>>,
+        cur_nodes: Vec<Option<i64>>,
     }
 
     pub(crate) struct WinGpu {
@@ -778,7 +701,6 @@ mod imp {
                 seen_luids.push(luid_u64);
 
                 let (nb_segments, node_count) = wg.d3dkmt.and_then(|d| d.query_adapter_counts(desc.adapter_luid)).unwrap_or((0, 0));
-                let adapter3 = ad.query_adapter3();
                 wg.adapters.push(GenericAdapter {
                     name,
                     vendor: vendor_name(desc.vendor_id),
@@ -787,7 +709,6 @@ mod imp {
                     shared_total: desc.shared_system_memory as u64,
                     nb_segments,
                     node_count,
-                    adapter3,
                     prev_nodes: Vec::with_capacity(node_count as usize),
                     cur_nodes: Vec::with_capacity(node_count as usize),
                 });
@@ -812,8 +733,7 @@ mod imp {
             let d3dkmt = self.d3dkmt;
             let ad = &mut self.adapters[i];
             let segs = d3dkmt.and_then(|d| d.query_segments(ad.luid, ad.nb_segments));
-            let dxgi_local = if segs.is_none() { ad.adapter3.as_ref().and_then(DxgiAdapter3::query_local_video_memory) } else { None };
-            let (mem_used, mem_total) = resolve_vram(ad.dedicated_total, ad.shared_total, segs, dxgi_local);
+            let (mem_used, mem_total) = resolve_vram(ad.dedicated_total, ad.shared_total, segs);
 
             let mut util = None;
             if let Some(d) = d3dkmt
@@ -821,6 +741,10 @@ mod imp {
             {
                 util = node_utilization_pct(&ad.prev_nodes, &ad.cur_nodes, dt_s);
                 std::mem::swap(&mut ad.prev_nodes, &mut ad.cur_nodes);
+            } else {
+                // Clear baseline on failure so recovery primes cleanly instead of
+                // dividing multi-interval work by a single-tick dt_s.
+                ad.prev_nodes.clear();
             }
             GenericGpuStats { util, mem_used, mem_total }
         }
@@ -838,7 +762,6 @@ mod tests {
     fn ffi_struct_layouts_match_windows_sdk() {
         assert_eq!(std::mem::size_of::<Guid>(), 16);
         assert_eq!(std::mem::size_of::<Luid>(), 8);
-        assert_eq!(std::mem::size_of::<DxgiQueryVideoMemoryInfo>(), 32);
         assert_eq!(std::mem::size_of::<D3dkmtOpenAdapterFromLuid>(), 12);
         assert_eq!(std::mem::size_of::<D3dkmtCloseAdapter>(), 4);
         assert_eq!(std::mem::size_of::<D3dkmtAdapterAddress>(), 12);
@@ -871,7 +794,6 @@ mod tests {
             let ptr = std::mem::size_of::<*const c_void>();
             assert_eq!(std::mem::offset_of!(IDXGIFactory1Vtbl, enum_adapters1), 12 * ptr);
             assert_eq!(std::mem::offset_of!(IDXGIAdapter1Vtbl, get_desc1), 10 * ptr);
-            assert_eq!(std::mem::offset_of!(IDXGIAdapter3Vtbl, query_video_memory_info), 14 * ptr);
         }
     }
 
@@ -905,8 +827,11 @@ mod tests {
         // Distinct LUID is kept
         assert!(!is_duplicate_adapter(VENDOR_AMD, 0x1111_0002, Some((3, 0)), &seen, false, &[]));
 
-        // When NVML is active: NVIDIA adapter is skipped both by PCI and by vendor ID
+        // When NVML is active: NVIDIA adapter matching nvml_pci is skipped, while
+        // a second NVIDIA adapter with a distinct valid PCI address not in nvml_pci is kept.
         assert!(is_duplicate_adapter(VENDOR_NVIDIA, 0x2222, Some((1, 0)), &[], true, &nvml_pci));
+        assert!(!is_duplicate_adapter(VENDOR_NVIDIA, 0x2224, Some((9, 0)), &[], true, &nvml_pci));
+        // When PCI address is unavailable, fall back to NVIDIA vendor dedup
         assert!(is_duplicate_adapter(VENDOR_NVIDIA, 0x2223, None, &[], true, &nvml_pci));
         // Non-NVIDIA iGPU on the same hybrid laptop is kept alongside NVML dGPU
         assert!(!is_duplicate_adapter(VENDOR_INTEL, 0x3333, Some((0, 2)), &[], true, &nvml_pci));
@@ -924,48 +849,49 @@ mod tests {
         let mut segs = SegmentTotals::default();
         segs.add_segment(8 * gib, 3 * gib, false);
         segs.add_segment(16 * gib, 512 * 1024 * 1024, true);
-        assert_eq!(resolve_vram(8 * gib, 16 * gib, Some(segs), None), (Some(3 * gib), Some(8 * gib)));
+        assert_eq!(resolve_vram(8 * gib, 16 * gib, Some(segs)), (Some(3 * gib), Some(8 * gib)));
 
         // Integrated GPU (dedicated_total == 0) with aperture segments: uses shared memory
         let mut igpu = SegmentTotals::default();
         igpu.add_segment(16 * gib, 2 * gib, true);
-        assert_eq!(resolve_vram(0, 16 * gib, Some(igpu), None), (Some(2 * gib), Some(16 * gib)));
+        assert_eq!(resolve_vram(0, 16 * gib, Some(igpu)), (Some(2 * gib), Some(16 * gib)));
 
         // Integrated GPU where DXGI shared_total == 0 falls back to D3DKMT commit_limit
-        assert_eq!(resolve_vram(0, 0, Some(igpu), None), (Some(2 * gib), Some(16 * gib)));
+        assert_eq!(resolve_vram(0, 0, Some(igpu)), (Some(2 * gib), Some(16 * gib)));
 
-        // Fallback to IDXGIAdapter3::QueryVideoMemoryInfo when D3DKMT segments are absent
-        assert_eq!(resolve_vram(8 * gib, 16 * gib, None, Some((gib, 7 * gib))), (Some(gib), Some(8 * gib)));
-        assert_eq!(resolve_vram(0, 0, None, Some((512 << 20, 4 * gib))), (Some(512 << 20), Some(4 * gib)));
-
-        // Neither D3DKMT nor Adapter3: still reports total from descriptor if non-zero
-        assert_eq!(resolve_vram(8 * gib, 16 * gib, None, None), (None, Some(8 * gib)));
-        assert_eq!(resolve_vram(0, 0, None, None), (None, None));
+        // Without D3DKMT segments: keep mem_used None (no per-process Adapter3 fallback), report total from descriptor
+        assert_eq!(resolve_vram(8 * gib, 16 * gib, None), (None, Some(8 * gib)));
+        assert_eq!(resolve_vram(0, 16 * gib, None), (None, Some(16 * gib)));
+        assert_eq!(resolve_vram(0, 0, None), (None, None));
     }
 
     #[test]
     fn computes_node_utilization_deltas() {
         // First sample / empty / non-positive dt -> None
-        assert_eq!(node_utilization_pct(&[], &[100], 1.0), None);
-        assert_eq!(node_utilization_pct(&[0], &[100], 0.0), None);
-        assert_eq!(node_utilization_pct(&[0], &[100], -1.0), None);
-        assert_eq!(node_utilization_pct(&[0], &[100], f64::NAN), None);
-        assert_eq!(node_utilization_pct(&[0, 0], &[100], 1.0), None);
+        assert_eq!(node_utilization_pct(&[], &[Some(100)], 1.0), None);
+        assert_eq!(node_utilization_pct(&[Some(0)], &[Some(100)], 0.0), None);
+        assert_eq!(node_utilization_pct(&[Some(0)], &[Some(100)], -1.0), None);
+        assert_eq!(node_utilization_pct(&[Some(0)], &[Some(100)], f64::NAN), None);
+        assert_eq!(node_utilization_pct(&[Some(0), Some(0)], &[Some(100)], 1.0), None);
 
         // 1 second = 10_000_000 ticks (100ns units). Two nodes: 25% and 75% -> max = 75%
-        assert_eq!(node_utilization_pct(&[1_000_000, 5_000_000], &[3_500_000, 12_500_000], 1.0), Some(75));
+        assert_eq!(node_utilization_pct(&[Some(1_000_000), Some(5_000_000)], &[Some(3_500_000), Some(12_500_000)], 1.0), Some(75));
 
         // Idle nodes -> 0%
-        assert_eq!(node_utilization_pct(&[500, 600], &[500, 600], 1.0), Some(0));
+        assert_eq!(node_utilization_pct(&[Some(500), Some(600)], &[Some(500), Some(600)], 1.0), Some(0));
 
         // Slight clock jitter over 100% clamps to 100%
-        assert_eq!(node_utilization_pct(&[0], &[12_000_000], 1.0), Some(100));
+        assert_eq!(node_utilization_pct(&[Some(0)], &[Some(12_000_000)], 1.0), Some(100));
+
+        // Failed node query (None) does not invent a 0 baseline on recovery
+        assert_eq!(node_utilization_pct(&[None, Some(1_000_000)], &[Some(999_000_000), Some(3_000_000)], 1.0), Some(20));
+        assert_eq!(node_utilization_pct(&[None], &[Some(999_000_000)], 1.0), None);
 
         // One node reset (counter went backwards), another valid -> uses valid node
-        assert_eq!(node_utilization_pct(&[5_000_000, 1_000_000], &[1_000, 3_000_000], 1.0), Some(20));
+        assert_eq!(node_utilization_pct(&[Some(5_000_000), Some(1_000_000)], &[Some(1_000), Some(3_000_000)], 1.0), Some(20));
 
         // All nodes went backwards (e.g. driver TDR reset) -> None
-        assert_eq!(node_utilization_pct(&[5_000_000, 2_000_000], &[100, 200], 1.0), None);
+        assert_eq!(node_utilization_pct(&[Some(5_000_000), Some(2_000_000)], &[Some(100), Some(200)], 1.0), None);
     }
 
     #[test]
