@@ -561,6 +561,14 @@ pub(crate) fn power_of<'a>(info: &'a Info, look: Look) -> Power<'a> {
         p.label = "whole Mac";
         return p;
     }
+    if let Some(module) = look("p.module") {
+        p.add("GPU+SoC", look("p.module.gpu_soc"), None);
+        p.add("CPU+CV", look("p.module.cpu_cv"), None);
+        p.add("5V", look("p.module.5v"), None);
+        p.total = Some(module);
+        p.label = "module";
+        return p;
+    }
     if let Some(apu) = look("p.apu") {
         p.add("CPU", look("p.apu.cpu"), None);
         if let Some(g) = look("p.apu.gfx") {
@@ -621,9 +629,9 @@ impl<'c> State<'c> {
 
     /// Series needed for graphs (history queries).
     pub(super) fn graph_names(&self) -> Vec<&str> {
-        const FIXED: [&str; 16] = [
+        const FIXED: [&str; 20] = [
             "cpu", "mem.used", "mem.total", "p.pkg", "p.core", "p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx", "p.sys", "p.cpu", "p.gpu", "p.ane", "p.dram",
-            "p.display", "p.wall",
+            "p.display", "p.wall", "p.module", "p.module.gpu_soc", "p.module.cpu_cv", "p.module.5v",
         ];
         const MAX: usize = 512;
         let mut v: Vec<&str> = FIXED.to_vec();
@@ -717,4 +725,18 @@ impl<'c> State<'c> {
     pub(super) fn power(&self, look: Look) -> Power<'_> {
         power_of(&self.info, look)
     }
+}
+
+#[test]
+fn orin_power_keeps_shared_rails_distinct() {
+    let info = Info::default();
+    let p = power_of(&info, &|name| match name {
+        "p.module" => Some(10.0),
+        "p.module.cpu_cv" => Some(2.0),
+        "p.module.gpu_soc" => Some(5.0),
+        "p.module.5v" => Some(3.0),
+        _ => None,
+    });
+    assert_eq!((p.label, p.total), ("module", Some(10.0)));
+    assert_eq!(p.parts.iter().map(|part| (part.label, part.w)).collect::<Vec<_>>(), [("GPU+SoC", Some(5.0)), ("CPU+CV", Some(2.0)), ("5V", Some(3.0))]);
 }

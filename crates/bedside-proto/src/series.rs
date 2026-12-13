@@ -72,6 +72,8 @@ pub const P_PKG: &str = "p.pkg";
 pub const P_CORE: &str = "p.core";
 /// AMD APU power: W (scale 10)
 pub const P_APU: &str = "p.apu";
+/// Jetson AGX Orin module input power: W (scale 10)
+pub const P_MODULE: &str = "p.module";
 /// Apple CPU power: W (scale 10)
 pub const P_CPU: &str = "p.cpu";
 /// Apple GPU power: W (scale 10)

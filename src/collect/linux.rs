@@ -293,6 +293,9 @@ pub struct Linux {
     /// every hwmon reading, for the sensors panel; board temperatures and
     /// chassis fans also become series (t.board, fan.N)
     hw: Hwmon,
+    module_ids: Option<[u32; 4]>,
+    orin_gpu_temp: Option<File>,
+    jetson_load: Option<(u32, File)>,
     board_id: Option<u32>,
     fan_ids: Vec<(u32, usize)>,
     batt_id: Option<u32>,
@@ -358,6 +361,49 @@ fn read_temp(f: &File) -> Option<i64> {
     read_i64(f).map(|v| v.saturating_add(500).div_euclid(1000))
 }
 
+const ORIN_GPU: &str = "Orin (nvgpu)";
+
+/// The platform bus links to each bound device regardless of its address
+/// or nesting under host1x. Never guess between multiple integrated GPUs.
+fn jetson_load(drivers: &Path) -> Option<File> {
+    let mut device = None;
+    for driver in ["gk20a", "nvgpu"] {
+        let Ok(entries) = std::fs::read_dir(drivers.join(driver)) else { continue };
+        for entry in entries.flatten() {
+            if entry.file_name() == "module" || !entry.path().is_dir() {
+                continue;
+            }
+            if device.replace(entry.path()).is_some() {
+                return None;
+            }
+        }
+    }
+    open(device?.join("load"))
+}
+
+/// Only a single nvgpu entry may use the platform counter. A discrete
+/// GPU can precede it in NVML's enumeration.
+fn jetson_index<'a>(names: impl Iterator<Item = &'a str>) -> Option<usize> {
+    let mut integrated = names.enumerate().filter(|(_, name)| name.ends_with("(nvgpu)"));
+    let (index, _) = integrated.next()?;
+    integrated.next().is_none().then_some(index)
+}
+
+fn jetson_percent(file: &File) -> Option<i64> {
+    let load = read_u64(file)?;
+    (load <= 1000).then(|| ((load + 5) / 10) as i64)
+}
+
+fn gpu_util(g: &nvml::Stats, load: Option<&File>) -> Option<i64> {
+    if let Some(percent) = g.util.filter(|&v| v <= 100) {
+        return Some(i64::from(percent));
+    }
+    if g.suspended {
+        return None;
+    }
+    jetson_percent(load?)
+}
+
 fn exists(p: &str) -> bool {
     Path::new(p).exists()
 }
@@ -420,6 +466,9 @@ impl Linux {
             core_ids: vec![0; MAX_CORES],
             prof: Prof::new(PHASES, sys::mono_ns),
             hw: Hwmon::default(),
+            module_ids: None,
+            orin_gpu_temp: None,
+            jetson_load: None,
             board_id: None,
             fan_ids: Vec::new(),
             batt_id: None,
@@ -620,6 +669,13 @@ impl Linux {
         self.scan_zram(reg);
         self.scan_amd(reg);
         self.scan_v3d(reg);
+        self.jetson_load = jetson_load(Path::new("/sys/bus/platform/drivers")).and_then(|load| {
+            let id = match &self.nv {
+                Some(nv) => self.nv_ids[jetson_index((0..nv.n()).map(|i| nv.dev_name(i)))?][0],
+                None => reg.add("g0.u", 1),
+            };
+            Some((id, load))
+        });
         self.scan_sensors(reg, hw_changed);
         // a missing CPU power helper: one stat per candidate, spawn on change
         if self.rapl.retry(now_ns) {
@@ -628,10 +684,12 @@ impl Linux {
     }
 
     /// Board temperatures and chassis fans become series (t.board, fan.N);
-    /// a battery gives batt.w. The rest of hwmon is read only for the panel.
+    /// the Orin inputs give p.module and a battery gives batt.w. The rest of hwmon is read only for the panel.
     fn scan_sensors(&mut self, reg: &mut Registry, hw_changed: bool) {
         if hw_changed {
             self.hw.scan();
+            self.module_ids =
+                self.hw.has_orin_power().then(|| ["p.module", "p.module.gpu_soc", "p.module.cpu_cv", "p.module.5v"].map(|name| reg.add(name, 10)));
             self.hw.scan_ns = sys::mono_ns();
             self.fan_ids.clear();
             for (i, it) in self.hw.items.iter().enumerate() {
@@ -669,6 +727,9 @@ impl Linux {
         let sval = |id: u32| super::sval(reg, s, id);
         self.hw.refresh_all(sys::mono_ns());
         self.hw.write(out);
+        if let Some(cpu) = self.temps.iter().find(|t| t.name == "cpu" && t.path.starts_with("/sys/class/thermal/")) {
+            sensors::write_row(out, "cpu", "cpu-thermal", "C", sval(cpu.id), None);
+        }
         if self.rapl.mode != Mode::None {
             sensors::write_row(out, "cpu", "CPU package", "W", sval(self.id.pkg), None);
             if let Some((id, label)) = self.id.rapl_child {
@@ -755,7 +816,15 @@ impl Linux {
     }
 
     fn scan_temps(&mut self, reg: &mut Registry) {
-        let found = sensors::temp_sources(&self.hw.root);
+        let mut found = sensors::temp_sources(&self.hw.root);
+        if !found.temps.iter().any(|(name, _)| name == "cpu")
+            && let Some(path) = sensors::thermal_zone("/sys/class/thermal", "cpu-thermal")
+        {
+            found.temps.push(("cpu".into(), path));
+        }
+        if self.orin_gpu_temp.is_none() && self.nv.as_ref().is_some_and(|nv| (0..nv.n()).any(|i| nv.dev_name(i) == ORIN_GPU)) {
+            self.orin_gpu_temp = sensors::thermal_zone("/sys/class/thermal", "gpu-thermal").and_then(open);
+        }
         if self.uv.is_none()
             && let Some(base) = &found.rpi_volt
             && let Some(f) = open(format!("{base}/in0_lcrit_alarm"))
@@ -890,6 +959,13 @@ impl Linux {
         let slow_tick = self.last_slow_dev.is_none_or(|t| now_ns - t >= SLOW_DEV_NS);
         sample_temps(&mut self.temps, slow_tick, s);
         self.sample_pi(s);
+        if let Some(ids) = self.module_ids
+            && let Some([gpu, cpu, sys]) = self.hw.sample_orin()
+        {
+            for (id, watts) in ids.into_iter().zip([gpu + cpu + sys, gpu, cpu, sys]) {
+                s.set_f(id, 10, watts);
+            }
+        }
         // CPU frequency and per-core temperatures change slowly and some of
         // their reads cost an IPI per CPU, so they are read every 5 s and held.
         let medium_tick = self.last_medium.is_none_or(|t| now_ns - t >= MEDIUM_NS);
@@ -1159,7 +1235,14 @@ impl Linux {
     /// NVIDIA GPUs: the fast fields every sample, memory use every 5 s and
     /// the slow fields every 10 s, held in between.
     fn sample_nvml(&mut self, s: &mut Sample, slow_tick: bool, medium_tick: bool) {
-        let Some(nv) = &self.nv else { return };
+        let Some(nv) = &self.nv else {
+            if let Some((id, file)) = &self.jetson_load
+                && let Some(percent) = jetson_percent(file)
+            {
+                s.set(*id, percent);
+            }
+            return;
+        };
         for i in 0..nv.n() {
             let mut g = nv.read(i, slow_tick, medium_tick || slow_tick);
             if g.suspended {
@@ -1188,7 +1271,8 @@ impl Linux {
                     s.set(ids[k], v);
                 }
             };
-            set(s, 0, g.util.map(i64::from));
+            let load = self.jetson_load.as_ref().and_then(|(id, file)| (*id == ids[0]).then_some(file));
+            set(s, 0, gpu_util(&g, load));
             set(s, 1, g.mem_util.map(i64::from));
             set(s, 2, g.mem_used.map(|v| (v >> 20) as i64));
             set(s, 3, g.mem_total.map(|v| (v >> 20) as i64));
@@ -1201,7 +1285,14 @@ impl Linux {
             if let Some(v) = g.limit_w {
                 s.set_f(ids[5], 1, v);
             }
-            set(s, 6, g.temp.map(i64::from));
+            let temp = g.temp.map(i64::from).or_else(|| {
+                let zone = self.orin_gpu_temp.as_ref()?;
+                if g.suspended || nv.dev_name(i) != ORIN_GPU {
+                    return None;
+                }
+                read_temp(zone)
+            });
+            set(s, 6, temp);
             set(s, 7, g.sm_mhz.map(i64::from));
             set(s, 8, g.mem_mhz.map(i64::from));
             set(s, 9, g.reasons.map(|v| (v & 0x7fff_ffff) as i64));
@@ -1313,6 +1404,8 @@ impl Linux {
             for i in 0..nv.n() {
                 let _ = writeln!(out, "gpu.g{i}={}\ngpu_series.g{i}=nvidia,g{i}.u,g{i}.mem,g{i}.memt,g{i}.pw,g{i}.t", nv.dev_name(i));
             }
+        } else if self.jetson_load.is_some() {
+            out.push_str("gpu.g0=NVIDIA Tegra (nvgpu)\ngpu_series.g0=nvidia,g0.u,,,,\n");
         }
         for (i, a) in self.amd.iter().enumerate() {
             let _ = writeln!(out, "gpu.a{i}={}", if a.apu { "Radeon (integrated)" } else { "Radeon" });
@@ -1387,6 +1480,77 @@ mod tests {
         let path = root.join(p);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, body).unwrap();
+    }
+
+    #[test]
+    fn jetson_load_follows_platform_links_and_rejects_ambiguity() {
+        let tmp = crate::store::TmpDir::new("jetson-drivers");
+        let root = &tmp.0;
+        put(root, "other/gpu.0/load", "800");
+        put(root, "gk20a/module/load", "500");
+        assert!(jetson_load(root).is_none());
+        for (driver, device) in [("gk20a", "host1x/57000000.gpu"), ("nvgpu", "gpu.0")] {
+            put(root, &format!("devices/{device}/load"), "730");
+            let link = root.join(driver).join("gpu");
+            std::fs::create_dir_all(root.join(driver)).unwrap();
+            std::os::unix::fs::symlink(root.join("devices").join(device), &link).unwrap();
+            assert_eq!(jetson_percent(&jetson_load(root).unwrap()), Some(73));
+            std::fs::remove_file(link).unwrap();
+            assert!(jetson_load(root).is_none());
+        }
+        put(root, "gk20a/first/load", "250");
+        std::fs::create_dir(root.join("gk20a/second")).unwrap();
+        assert!(jetson_load(root).is_none());
+        put(root, "gk20a/second/load", "350");
+        assert!(jetson_load(root).is_none());
+    }
+
+    #[test]
+    fn jetson_load_matches_only_one_integrated_nvml_device() {
+        assert_eq!(jetson_index(["GeForce"].into_iter()), None);
+        assert_eq!(jetson_index(["GeForce", "Tegra (nvgpu)"].into_iter()), Some(1));
+        assert_eq!(jetson_index([ORIN_GPU, "Tegra (nvgpu)"].into_iter()), None);
+    }
+
+    #[test]
+    fn jetson_util_preserves_nvml_and_skips_suspended_gpu() {
+        let tmp = crate::store::TmpDir::new("orin-util");
+        put(&tmp.0, "load", "987\n");
+        let file = open(tmp.0.join("load"));
+        let mut g = nvml::Stats::default();
+        assert_eq!(gpu_util(&g, None), None);
+        for v in [0, 42, 100] {
+            g.util = Some(v);
+            assert_eq!(gpu_util(&g, file.as_ref()), Some(i64::from(v)));
+        }
+        g.util = Some(101);
+        assert_eq!(gpu_util(&g, file.as_ref()), Some(99));
+        g.suspended = true;
+        g.util = None;
+        assert_eq!(gpu_util(&g, file.as_ref()), None);
+    }
+
+    #[test]
+    fn jetson_util_rounds_per_mille_and_drops_bad_samples() {
+        let tmp = crate::store::TmpDir::new("orin-load");
+        put(&tmp.0, "load", "0");
+        let file = open(tmp.0.join("load")).unwrap();
+        let g = nvml::Stats::default();
+        for (raw, expected) in [
+            ("0\n", Some(0)),
+            ("494", Some(49)),
+            ("495", Some(50)),
+            ("1000", Some(100)),
+            ("1001", None),
+            ("-1", None),
+            ("", None),
+            ("bad", None),
+            ("18446744073709551615", None),
+            ("230", Some(23)),
+        ] {
+            put(&tmp.0, "load", raw);
+            assert_eq!(gpu_util(&g, Some(&file)), expected, "{raw:?}");
+        }
     }
 
     /// A failed read publishes nothing; a device that goes away is dropped

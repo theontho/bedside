@@ -91,7 +91,8 @@ In the TUI, `?` shows the keys of the view you are in and the options;
 - **The alerts list** (`!`) and the **storage page** (`S` in `?`).
 
 [docs/TUI.md](docs/TUI.md) has every key and the layout rules;
-[docs/METRICS.md](docs/METRICS.md) lists what is measured on each system.
+[docs/METRICS.md](docs/METRICS.md) lists what is measured on each system,
+including [Jetson GPU load and tested hardware](docs/METRICS.md#jetson-gpu-load).
 
 ## The fleet
 

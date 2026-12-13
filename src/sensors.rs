@@ -246,6 +246,8 @@ pub struct Item {
 pub struct Hwmon {
     pub root: String,
     pub items: Vec<Item>,
+    // Voltage/current item indices on a single Jetson AGX Orin INA3221.
+    orin: Option<[(usize, usize); 3]>,
     pub scan_ns: u64,
     read_ns: u64,
     slow_ns: u64,
@@ -253,7 +255,7 @@ pub struct Hwmon {
 
 impl Default for Hwmon {
     fn default() -> Self {
-        Hwmon { root: "/sys/class/hwmon".into(), items: Vec::new(), scan_ns: 0, read_ns: 0, slow_ns: 0 }
+        Hwmon { root: "/sys/class/hwmon".into(), items: Vec::new(), orin: None, scan_ns: 0, read_ns: 0, slow_ns: 0 }
     }
 }
 
@@ -334,9 +336,19 @@ fn read_trim(path: &str) -> Option<String> {
     Some(s)
 }
 
+const ORIN_RAILS: [&str; 3] = ["ina3221 VDD_GPU_SOC", "ina3221 VDD_CPU_CV", "ina3221 VIN_SYS_5V0"];
+
+pub fn thermal_zone(root: &str, kind: &str) -> Option<String> {
+    crate::sys::list_dir(root).into_iter().filter(|d| d.starts_with("thermal_zone")).find_map(|d| {
+        let base = format!("{root}/{d}");
+        (read_trim(&format!("{base}/type")).as_deref() == Some(kind)).then(|| format!("{base}/temp"))
+    })
+}
+
 impl Hwmon {
     pub fn scan(&mut self) {
         self.items.clear();
+        self.orin = None;
         // hwmonN in numeric order, so the list order is stable
         for hw in hwmon_dirs(&self.root) {
             self.scan_chip(&hw);
@@ -363,17 +375,20 @@ impl Hwmon {
             chip = crate::sys::str_prefix(&disk, 64).to_string();
         }
         let dir = format!("{root}/{hw}");
-        let mut files: Vec<String> = crate::sys::list_dir(&dir).into_iter().filter(|f| f.len() < 24 && hwmon_file(f).is_some()).take(128).collect();
+        // Jetson's tachometer calls its sole fan input "rpm".
+        let input = |f: &str| if chip == "pwm_tach" && f == "rpm" { Some((Kind::Fan, 1)) } else { hwmon_file(f) };
+        let mut files: Vec<String> = crate::sys::list_dir(&dir).into_iter().filter(|f| f.len() < 24 && input(f).is_some()).take(128).collect();
         files.sort_by(|a, b| {
-            let (fa, fb) = (hwmon_file(a).unwrap(), hwmon_file(b).unwrap());
+            let (fa, fb) = (input(a).unwrap(), input(b).unwrap());
             (fa.0 as u8).cmp(&(fb.0 as u8)).then(fa.1.cmp(&fb.1)).then_with(|| {
                 // *_input before *_average
                 let (ia, ib) = (a.ends_with("_input"), b.ends_with("_input"));
                 ib.cmp(&ia)
             })
         });
+        let mut rails = [(None, None); 3];
         for (fi, f) in files.iter().enumerate() {
-            let (kind, n) = hwmon_file(f).unwrap();
+            let (kind, n) = input(f).unwrap();
             // power: skip *_average when *_input of the same sensor exists
             if kind == Kind::Power
                 && f.ends_with("_average")
@@ -407,6 +422,14 @@ impl Hwmon {
             };
             let max =
                 read_trim(&format!("{dir}/{pre}{n}_{max_name}")).and_then(|m| m.parse::<f64>().ok()).filter(|&m| m > 0.0).map(|m| m / KIND_DIV[kind as usize]);
+            if chip == "ina3221" && (1..=3).contains(&n) {
+                let pair = &mut rails[n as usize - 1];
+                match kind {
+                    Kind::In => pair.0 = Some(self.items.len()),
+                    Kind::Curr => pair.1 = Some(self.items.len()),
+                    _ => {}
+                }
+            }
             self.items.push(Item {
                 fd,
                 kind,
@@ -419,6 +442,42 @@ impl Hwmon {
                 value: None,
             });
         }
+        // Match the three module inputs by label, independent of hwmon numbering.
+        // The second monitor's VDDQ_VDD2_1V8AO is already fed by VIN_SYS_5V0.
+        if chip == "ina3221" {
+            let pair = |name: &str| {
+                rails.iter().find_map(|&(v, a)| {
+                    let (v, a) = (v?, a?);
+                    (self.items[v].label == name).then_some((v, a))
+                })
+            };
+            if let [Some(gpu), Some(cpu), Some(sys)] = ORIN_RAILS.map(pair) {
+                self.orin = Some([gpu, cpu, sys]);
+            }
+        }
+    }
+
+    pub fn has_orin_power(&self) -> bool {
+        self.orin.is_some()
+    }
+
+    /// Read all six inputs each sample. Never report a partial module total.
+    pub fn sample_orin(&mut self) -> Option<[f64; 3]> {
+        let rails = self.orin?;
+        for (v, a) in rails {
+            read_item(&mut self.items[v]);
+            read_item(&mut self.items[a]);
+        }
+        let [Some(gpu), Some(cpu), Some(sys)] = self.orin_watts(rails) else { return None };
+        Some([gpu, cpu, sys])
+    }
+
+    fn orin_watts(&self, rails: [(usize, usize); 3]) -> [Option<f64>; 3] {
+        rails.map(|(v, a)| {
+            let volts = self.items[v].value?;
+            let watts = volts * self.items[a].value?;
+            (volts > 0.0 && plausible(Kind::Power, watts)).then_some(watts)
+        })
     }
 
     /// Read every item for the panel (scan first if needed), at most every
@@ -456,6 +515,11 @@ impl Hwmon {
     }
 
     pub fn write(&self, out: &mut String) {
+        if let Some(rails) = self.orin {
+            for (label, w) in ORIN_RAILS.into_iter().zip(self.orin_watts(rails)) {
+                write_row(out, "power", label, "W", w, None);
+            }
+        }
         for it in &self.items {
             write_row(out, it.group, &it.label, KIND_UNIT[it.kind as usize], it.value, it.max);
         }
@@ -641,6 +705,71 @@ mod tests {
         assert_eq!(chip_group("iwlwifi_1"), "other");
         assert_eq!(chip_group("acpitz"), "other");
         assert!(!plausible(Kind::Temp, 0.0) && plausible(Kind::Temp, 45.0) && !plausible(Kind::Temp, -273.0));
+    }
+
+    #[test]
+    fn orin_power_requires_all_three_pairs_on_one_monitor() {
+        let root = crate::store::TmpDir::new("orin");
+        let put = |name: &str, value: &str| {
+            let path = root.0.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, value).unwrap();
+        };
+        put("hwmon2/name", "ina3221");
+        put("hwmon2/in1_label", "VIN_SYS_5V0");
+        put("hwmon2/in1_input", "5000");
+        put("hwmon2/curr1_input", "600");
+        put("hwmon2/in2_label", "VDD_GPU_SOC");
+        put("hwmon2/in2_input", "20000");
+        put("hwmon2/curr2_input", "220");
+        put("hwmon2/in3_label", "VDD_CPU_CV");
+        put("hwmon2/in3_input", "20000");
+        put("hwmon7/name", "ina3221");
+        put("hwmon7/in3_label", "VDDQ_VDD2_1V8AO");
+        put("hwmon7/in3_input", "5000");
+        put("hwmon7/curr3_input", "200");
+        let mut h = Hwmon { root: root.0.to_string_lossy().into_owned(), ..Hwmon::default() };
+        h.scan();
+        assert!(!h.has_orin_power());
+        put("hwmon2/curr3_input", "100");
+        h.scan();
+        assert_eq!(h.sample_orin(), Some([4.4, 2.0, 3.0]));
+        let mut rows = String::new();
+        h.write(&mut rows);
+        assert!(rows.contains("power\tina3221 VDD_GPU_SOC\tW\t4.40\n"));
+        assert_eq!(rows.matches("power\t").count(), 3);
+        for invalid in ["", "-1", "NaN"] {
+            put("hwmon2/curr3_input", invalid);
+            assert_eq!(h.sample_orin(), None);
+        }
+        put("hwmon2/curr3_input", "0");
+        assert_eq!(h.sample_orin(), Some([4.4, 0.0, 3.0]));
+        put("hwmon2/in3_label", "unrelated");
+        h.scan();
+        assert_eq!(h.sample_orin(), None);
+    }
+
+    #[test]
+    fn jetson_thermal_zones_and_tachometer() {
+        let root = crate::store::TmpDir::new("thermal");
+        for (dir, name) in [("thermal_zone4", "gpu-thermal"), ("thermal_zone6", "cpu-thermal"), ("hwmon1", "pwm_tach"), ("hwmon2", "other")] {
+            let path = root.0.join(dir);
+            std::fs::create_dir_all(&path).unwrap();
+            if dir.starts_with("hwmon") {
+                std::fs::write(path.join("name"), name).unwrap();
+                std::fs::write(path.join("rpm"), "918").unwrap();
+            } else {
+                std::fs::write(path.join("type"), name).unwrap();
+            }
+        }
+        let mut h = Hwmon { root: root.0.to_string_lossy().into_owned(), ..Hwmon::default() };
+        assert!(thermal_zone(&h.root, "cpu-thermal").unwrap().ends_with("thermal_zone6/temp"));
+        assert!(thermal_zone(&h.root, "gpu-thermal").unwrap().ends_with("thermal_zone4/temp"));
+        h.scan();
+        h.refresh_stored();
+        assert_eq!(h.items.len(), 1);
+        assert_eq!(h.items[0].group, "fans");
+        assert_eq!(h.value_at(0), Some(918.0));
     }
 
     #[test]

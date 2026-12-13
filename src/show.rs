@@ -28,7 +28,7 @@ pub struct Cols {
     net_tx: Vec<String>,
     /// W, °C, % of the first GPU
     gpu: Option<[String; 3]>,
-    /// whole-machine (or CPU package) power
+    /// whole-machine, module or CPU package power
     power: Option<String>,
     press: Press,
     // Precomputed indices into `query` for O(1) lookup in `Printer::print`.
@@ -81,7 +81,7 @@ impl Cols {
             .into_iter()
             .find(|(_, _, u)| has(u))
             .map(|(w, t, u)| [w.to_string(), t.to_string(), u.to_string()]);
-        let power = ["p.wall", "p.sys", "p.pkg", "p.apu"].into_iter().find(|p| has(p)).map(str::to_string);
+        let power = ["p.wall", "p.sys", "p.module", "p.pkg", "p.apu"].into_iter().find(|p| has(p)).map(str::to_string);
         let press = if has("stall.mem") {
             Press::Stall
         } else if has("mem.press.pct") || has("mem.press") {
@@ -453,6 +453,13 @@ mod tests {
     fn hms(t: i64) -> String {
         let tm = sys::local_tm(t);
         format!("{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec)
+    }
+
+    #[test]
+    fn module_watts_in_show() {
+        let cols = Cols::new(&names(&["cpu", "p.module", "p.module.5v"]), &|_| None);
+        let row = cols.row(0, &|n| (n == "p.module").then_some(12.0));
+        assert_eq!(row.split_whitespace().rev().nth(1), Some("12"));
     }
 
     #[test]

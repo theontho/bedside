@@ -78,7 +78,7 @@
   <div class="cols-3">
     <div class="card">
       <h3>Linux metrics</h3>
-      <p>Per-core CPU, frequencies, core temps, load, and PSI pressure; macOS-style memory breakdown (used/kernel/zram/cache/ZFS ARC); disks and network with Tailscale separated; every <code>hwmon</code> sensor; NVIDIA GPUs via <code>dlopen</code> NVML and AMD GPUs/APUs via <code>gpu_metrics</code>; RAPL package watts through a tiny capability-dropped helper.</p>
+      <p>Per-core CPU, frequencies, core temps, load, and PSI pressure; macOS-style memory breakdown (used/kernel/zram/cache/ZFS ARC); disks and network with Tailscale separated; every <code>hwmon</code> sensor; NVIDIA GPUs via NVML, Jetson GPU load via sysfs (verified on AGX Orin), AMD GPUs/APUs via <code>gpu_metrics</code>; RAPL package watts through a tiny capability-dropped helper.</p>
     </div>
     <div class="card">
       <h3>macOS metrics (no sudo)</h3>

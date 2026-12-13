@@ -3,7 +3,7 @@
 //!   1. p.wall (smart plug)                       -> measured at the wall
 //!   2. p.sys  (macOS battery controller)         -> whole machine, DC side
 //!   3. measured parts, estimated wall = (parts + baseline_watts) / psu_efficiency
-//!      parts = p.apu, or p.cpu + p.gpu + p.ane + p.dram, or p.pkg + every gN.pw / aN.pw.
+//!      parts = p.module, or p.apu, or p.cpu + p.gpu + p.ane + p.dram, or p.pkg + every gN.pw / aN.pw.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
@@ -58,7 +58,7 @@ pub fn wall(look: &dyn Fn(&str) -> Option<f64>, names: &[String], p: Params) -> 
         return Some(Wall { w, method: Method::System });
     }
     let mut parts: Option<f64> = None;
-    if let Some(w) = look("p.apu") {
+    if let Some(w) = look("p.module").or_else(|| look("p.apu")) {
         parts = Some(w);
     } else if let Some(w) = look("p.cpu") {
         parts = Some(w + look("p.gpu").unwrap_or(0.0) + look("p.ane").unwrap_or(0.0) + look("p.dram").unwrap_or(0.0));
@@ -79,6 +79,7 @@ pub fn wall(look: &dyn Fn(&str) -> Option<f64>, names: &[String], p: Params) -> 
 pub struct WallPlan {
     p_wall: Option<usize>,
     p_sys: Option<usize>,
+    p_module: Option<usize>,
     p_apu: Option<usize>,
     p_cpu: Option<usize>,
     p_gpu: Option<usize>,
@@ -95,6 +96,7 @@ impl WallPlan {
         WallPlan {
             p_wall: find_idx("p.wall"),
             p_sys: find_idx("p.sys"),
+            p_module: find_idx("p.module"),
             p_apu: find_idx("p.apu"),
             p_cpu: find_idx("p.cpu"),
             p_gpu: find_idx("p.gpu"),
@@ -115,7 +117,7 @@ impl WallPlan {
             return Some(Wall { w, method: Method::System });
         }
         let mut parts: Option<f64> = None;
-        if let Some(w) = self.p_apu.and_then(&get) {
+        if let Some(w) = self.p_module.and_then(&get).or_else(|| self.p_apu.and_then(&get)) {
             parts = Some(w);
         } else if let Some(w) = self.p_cpu.and_then(&get) {
             parts = Some(w + self.p_gpu.and_then(&get).unwrap_or(0.0) + self.p_ane.and_then(&get).unwrap_or(0.0) + self.p_dram.and_then(&get).unwrap_or(0.0));
@@ -140,7 +142,7 @@ pub fn is_gpu_power(n: &str) -> bool {
 
 /// The series `wall` may read, for a query.
 pub fn inputs(names: &[String]) -> Vec<String> {
-    const FIXED: [&str; 8] = ["p.wall", "p.sys", "p.apu", "p.cpu", "p.gpu", "p.ane", "p.dram", "p.pkg"];
+    const FIXED: [&str; 9] = ["p.module", "p.wall", "p.sys", "p.apu", "p.cpu", "p.gpu", "p.ane", "p.dram", "p.pkg"];
     names.iter().filter(|n| is_gpu_power(n) || FIXED.contains(&n.as_str())).cloned().collect()
 }
 
@@ -150,6 +152,17 @@ mod tests {
     fn look<'a>(vals: &'a [(&'a str, f64)]) -> impl Fn(&str) -> Option<f64> + 'a {
         move |n| vals.iter().find(|v| v.0 == n).map(|v| v.1)
     }
+    #[test]
+    fn module_is_a_measured_part_and_plug_takes_precedence() {
+        let names = inputs(&["p.module".into(), "p.module.5v".into(), "g0.pw".into(), "p.wall".into()]);
+        assert_eq!(names, ["p.module", "g0.pw", "p.wall"]);
+        let plan = WallPlan::new(&names, |n| names.iter().position(|x| x == n), Params { baseline_watts: 2.0, psu_efficiency: 0.8 });
+        let est = plan.eval(|i| [Some(10.0), Some(4.0), None][i]).unwrap();
+        assert_eq!((est.method, est.w), (Method::Estimate, 15.0));
+        let plug = plan.eval(|i| [Some(10.0), Some(4.0), Some(18.0)][i]).unwrap();
+        assert_eq!((plug.method, plug.w), (Method::Plug, 18.0));
+    }
+
     #[test]
     fn wall_rules() {
         let names: Vec<String> = ["p.pkg", "g0.pw", "g0.pl", "cpu"].iter().map(|s| s.to_string()).collect();

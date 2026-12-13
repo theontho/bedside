@@ -34,8 +34,10 @@ const SUB_EVERY_NS: u64 = 2_000_000_000;
 /// A host's answer older than this is dropped from a fleet sub-view (the
 /// host stopped answering: down, or lost its tracking).
 const SUB_STALE_NS: u64 = 10_000_000_000;
-const PREFILL_NAMES: [&str; 14] =
-    ["cpu", "mem.used", "mem.total", "p.sys", "p.cpu", "p.gpu", "p.ane", "p.dram", "p.display", "p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx", "p.pkg"];
+const PREFILL_NAMES: [&str; 18] = [
+    "cpu", "mem.used", "mem.total", "p.sys", "p.cpu", "p.gpu", "p.ane", "p.dram", "p.display", "p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx", "p.pkg",
+    "p.module", "p.module.gpu_soc", "p.module.cpu_cv", "p.module.5v",
+];
 
 /// The fleet's sub-view: the cards (or the table), every host's agents or
 /// jobs, or the energy, cost and tokens per host over a period (`e`).

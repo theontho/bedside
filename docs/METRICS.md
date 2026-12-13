@@ -22,7 +22,8 @@ every 30 s):
 - Temperatures.
 - NVIDIA GPUs through NVML, loaded with dlopen: utilization, memory, power,
   clocks, throttle reasons, fan, P-state, NVENC/NVDEC utilization,
-  per-process VRAM and SM use.
+  per-process VRAM and SM use. On Jetson, [GPU load](#jetson-gpu-load)
+  can also come from the Linux platform driver.
 - AMD GPUs and APUs from `gpu_metrics`, including the APU CPU/SoC/GFX power
   split.
 - RAPL package power and, when the first child zone is named `core` or
@@ -94,3 +95,21 @@ detail card shows the class and the handle count.
 
 Nothing spawns a process per sample. Optionally, a Shelly or Tasmota smart
 plug gives power measured at the wall.
+
+## Jetson GPU load
+
+bedside uses a valid NVML utilization reading first, including 0% at idle.
+For a single integrated GPU it can also read the `load` file under the
+`gk20a` or `nvgpu` platform driver. The device address can vary. Values
+from 0 to 1000 are rounded to whole percent. If NVML is absent, this
+supplies `g0.u` on its own. If NVML lists devices, exactly one name must
+end in `(nvgpu)` to associate the file with that GPU.
+
+| Hardware | Verification |
+| --- | --- |
+| Jetson AGX Orin Developer Kit | Verified GPU utilization against `tegrastats` at idle and under CUDA load. Also verified module watts, CPU and GPU temperatures and fan RPM. The shared GPU and SoC rail cannot give GPU-only watts. |
+| Other Jetsons, including Orin NX, Orin Nano, Xavier and the original Nano | Hardware unverified. Tests simulate different device names and nested paths. GPU load depends on the driver interface above. The AGX Orin power rails and temperature sensors are separate features. |
+
+To check your board, run `bedside export --since 1m --metrics g0.u --csv`
+during a GPU workload and compare the trend with `GR3D_FREQ` in
+`tegrastats`. Sampling intervals can differ.

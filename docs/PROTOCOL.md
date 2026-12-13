@@ -875,6 +875,10 @@ Sources:
   −273 °C) are dropped. RAPL package and core or DRAM power, NVIDIA temperature/fan/power
   (NVML), AMD APU power, and the first `power_supply` of type Battery (charge,
   state, health, cycles, power, voltage, current, temperature, time left).
+  On Jetson AGX Orin, the three INA3221 module inputs also appear in
+  `power` (watts), and `pwm_tach/rpm` in `fans`. Linux falls back to the
+  `cpu-thermal` zone without CPU hwmon, and to `gpu-thermal` when the Orin
+  GPU has no NVML temperature.
   On a Raspberry Pi, `power` `Under-voltage`: the firmware alarm
   (`rpi_volt` `in0_lcrit_alarm`) as `ago` 0 while it is on, the seconds
   since the daemon last saw it, or the text `no` when it has not seen it
@@ -1261,7 +1265,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `n.<if>.rxtot`, `n.<if>.txtot` | MiB | 1 | bytes received / sent since the interface came up (normally boot) |
 | `t.cpu`, `t.nvmeN`, `t.<d>`, `t.ssd`, `t.batt` | °C | 1 | |
 | `t.c.N` | °C | 1 | per logical CPU, from Intel coretemp "Core K" (every 5 s); absent on AMD k10temp and macOS |
-| `gN.u`, `gN.mu` | % | 1 | NVIDIA GPU / memory controller utilization |
+| `gN.u`, `gN.mu` | % | 1 | NVIDIA GPU / memory controller utilization. On [Jetson](METRICS.md#jetson-gpu-load), `gN.u` falls back to sysfs `load` (0–1000, rounded to whole percent). Without NVML, only `g0.u` is supplied by this fallback |
 | `gN.mem`, `gN.memt` | MiB | 1 | VRAM used / total |
 | `gN.pw` | W | 10 | board power |
 | `gN.pl` | W | 1 | power limit (every 10 s) |
@@ -1279,6 +1283,8 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `m0.u` | % | 1 | Apple GPU active residency |
 | `m0.mem`, `m0.memt` | MiB | 1 | Apple GPU: unified memory it has in use / allocated (every few seconds) |
 | `m0.t` | °C | 1 | Apple GPU temperature |
+| `p.module` | W | 10 | Jetson AGX Orin module input, sum of all three rails below when available |
+| `p.module.gpu_soc`, `p.module.cpu_cv`, `p.module.5v` | W | 10 | INA3221 VDD_GPU_SOC, VDD_CPU_CV and VIN_SYS_5V0 respectively (mV × mA / 10⁶) |
 | `p.pkg`, `p.core` | W | 10 | RAPL package / cores |
 | `p.apu`, `p.apu.cpu`, `p.apu.soc`, `p.apu.gfx` | W | 10 | AMD APU (gpu_metrics) |
 | `p.cpu`, `p.gpu`, `p.ane`, `p.dram` | W | 10 | Apple IOReport energy model (4 s averages). On Linux, `p.dram` is RAPL DRAM power. |
@@ -1312,7 +1318,7 @@ once it has done I/O. Disk images are skipped.
 
 Whole-machine power for cost figures is `p.wall` if present, else `p.sys`,
 else `(measured parts + baseline_watts) / psu_efficiency`, where parts are
-`p.apu`, or `p.cpu + p.gpu + p.ane + p.dram`, or `p.pkg + Σ gN.pw + Σ aN.pw`.
+`p.module`, or `p.apu`, or `p.cpu + p.gpu + p.ane + p.dram`, or `p.pkg + Σ gN.pw + Σ aN.pw`.
 
 ## Discovery (DNS-SD)
 
