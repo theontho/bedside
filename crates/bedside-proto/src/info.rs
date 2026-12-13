@@ -255,6 +255,23 @@ impl Info {
         self.get("cpu")
     }
 
+    /// Whether the Linux daemon detected a container environment (`container=1`).
+    pub fn is_container(&self) -> bool {
+        self.get("container") == Some("1")
+    }
+
+    /// Effective cgroup v2 CPU quota in cores (`cgroup.cpu_quota`) when
+    /// running inside a CPU-constrained Linux container.
+    pub fn cgroup_cpu_quota(&self) -> Option<f64> {
+        self.num("cgroup.cpu_quota").filter(|&v| v > 0.0)
+    }
+
+    /// Effective cgroup v2 memory limit in bytes (`cgroup.mem_limit`) when
+    /// running inside a memory-constrained Linux container.
+    pub fn cgroup_mem_limit(&self) -> Option<u64> {
+        self.get("cgroup.mem_limit")?.trim().parse().ok().filter(|&v| v > 0)
+    }
+
     /// When the host booted (`boot`, Unix seconds).
     pub fn boot(&self) -> Option<SystemTime> {
         let t: i64 = self.get("boot")?.trim().parse().ok()?;
@@ -525,5 +542,15 @@ fs.root=/\nfs.tank=/tank\nfs.tank.dev=sdb,sdc\nhome_fs=tank\n",
         assert_eq!(none.os(), Some(Os::Other));
         assert_eq!((none.interval_duration(), none.boot(), none.cores(), none.home_filesystem()), (None, None, None, None));
         assert!(none.gpus().is_empty() && none.filesystems().is_empty());
+        assert!(!none.is_container() && none.cgroup_cpu_quota().is_none() && none.cgroup_mem_limit().is_none());
+
+        let ct = Info::parse(b"os=linux\ncontainer=1\ncgroup.cpu_quota=1.5\ncgroup.mem_limit=2147483648\n");
+        assert!(ct.is_container());
+        assert_eq!(ct.cgroup_cpu_quota(), Some(1.5));
+        assert_eq!(ct.cgroup_mem_limit(), Some(2_147_483_648));
+        let bad_ct = Info::parse(b"container=0\ncgroup.cpu_quota=0\ncgroup.mem_limit=0\n");
+        assert!(!bad_ct.is_container());
+        assert_eq!(bad_ct.cgroup_cpu_quota(), None);
+        assert_eq!(bad_ct.cgroup_mem_limit(), None);
     }
 }

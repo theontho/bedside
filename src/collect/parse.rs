@@ -446,7 +446,7 @@ pub fn parse_io_stat(text: &str) -> [u64; 2] {
 
 /// The unified (v2) cgroup path from /proc/PID/cgroup ("0::/path").
 pub fn cgroup_v2_path(text: &str) -> Option<&str> {
-    text.split('\n').find_map(|l| l.strip_prefix("0::"))
+    text.split('\n').find_map(|l| l.strip_suffix('\r').unwrap_or(l).strip_prefix("0::"))
 }
 
 /// ARM cores have no "model name" in /proc/cpuinfo: name them from the
