@@ -462,6 +462,19 @@ impl<'c> State<'c> {
         self.settle_until_ns != 0
     }
 
+    /// True during the initial settle window before either INFO or data has
+    /// arrived for a remote/daemon connection (so drawing would only paint a
+    /// discarded placeholder and could not trigger panel requests).
+    fn waiting_initial(&self) -> bool {
+        self.settle_until_ns != 0
+            && sys::mono_ns() < self.settle_until_ns
+            && self.local.is_none()
+            && !self.show_fleet
+            && (self.connecting || self.conn.is_some())
+            && !self.have_data
+            && self.info.get("host").is_none()
+    }
+
     /// Toggle one of the 8 numbered btop boxes (`1`–`8`), keeping at least
     /// one box visible. Returns true when visibility changed.
     fn toggle_panel(&mut self, idx: usize) -> bool {

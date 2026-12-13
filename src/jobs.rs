@@ -31,6 +31,7 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+#[cfg(not(unix))]
 use std::time::SystemTime;
 
 pub const INTERVAL: u32 = 2;
@@ -343,6 +344,201 @@ fn dir_stamp(p: &Path) -> Option<DirStamp> {
     Some((m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec(), m.nlink()))
 }
 
+#[cfg(unix)]
+type FileStamp = (i64, i64, u64, u64);
+#[cfg(not(unix))]
+type FileStamp = (SystemTime, u64);
+
+fn file_stamp(m: &std::fs::Metadata) -> Option<FileStamp> {
+    #[cfg(unix)]
+    {
+        use crate::sys::MetadataExt;
+        Some((m.mtime(), m.mtime_nsec(), m.ino(), m.len()))
+    }
+    #[cfg(not(unix))]
+    {
+        Some((m.modified().ok()?, m.len()))
+    }
+}
+
+/// Read a whole file into a reusable buffer, failing if it exceeds `max` bytes.
+fn read_file_into(path: &Path, buf: &mut Vec<u8>, max: usize) -> io::Result<()> {
+    use std::io::Read as _;
+    let mut f = File::open(path)?;
+    buf.clear();
+    let n = (&mut f).take(max as u64 + 1).read_to_end(buf)?;
+    if n > max {
+        buf.clear();
+        return Err(io::Error::other("file too large"));
+    }
+    Ok(())
+}
+
+/// macOS kqueue vnode watcher for agent-coord's state.json (and its directory,
+/// or nearest existing ancestor when missing). A non-blocking kevent poll
+/// short-circuits idle ticks without APFS path traversal; any event (or
+/// non-local/symlinked path) falls back to stat + re-arm.
+#[cfg(target_os = "macos")]
+struct StateWatch {
+    kq: i32,
+    dir_fd: i32,
+    file_fd: i32,
+    armed: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl StateWatch {
+    fn new() -> Self {
+        // SAFETY: plain syscalls.
+        let kq = unsafe { libc::kqueue() };
+        if kq >= 0 {
+            unsafe { libc::fcntl(kq, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+        StateWatch { kq, dir_fd: -1, file_fd: -1, armed: false }
+    }
+
+    fn disarm(&mut self) {
+        if self.file_fd >= 0 {
+            // SAFETY: descriptor owned by this watcher; closing removes its kevent.
+            unsafe { libc::close(self.file_fd) };
+            self.file_fd = -1;
+        }
+        if self.dir_fd >= 0 {
+            // SAFETY: descriptor owned by this watcher; closing removes its kevent.
+            unsafe { libc::close(self.dir_fd) };
+            self.dir_fd = -1;
+        }
+        self.armed = false;
+    }
+
+    fn watch_vnode(kq: i32, p: &Path) -> i32 {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else { return -1 };
+        // SAFETY: c is NUL-terminated; O_EVTONLY opens for events only.
+        let fd = unsafe { libc::open(c.as_ptr(), libc::O_EVTONLY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return -1;
+        }
+        let ev = libc::kevent {
+            ident: fd as usize,
+            filter: libc::EVFILT_VNODE,
+            flags: libc::EV_ADD | libc::EV_CLEAR,
+            fflags: libc::NOTE_WRITE | libc::NOTE_EXTEND | libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_ATTRIB | libc::NOTE_REVOKE,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: one change, no events requested back.
+        if unsafe { libc::kevent(kq, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) } < 0 {
+            unsafe { libc::close(fd) };
+            return -1;
+        }
+        fd
+    }
+
+    fn is_local_fs(p: &Path) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else { return false };
+        // SAFETY: zeroed statfs is a valid out buffer; c is NUL-terminated.
+        let mut s: libc::statfs = unsafe { std::mem::zeroed() };
+        unsafe { libc::statfs(c.as_ptr(), &mut s) == 0 && (s.f_flags & libc::MNT_LOCAL as u32) != 0 }
+    }
+
+    fn is_symlink(p: &Path) -> bool {
+        std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
+    }
+
+    fn has_symlink_component(p: &Path) -> bool {
+        let mut cur = Some(p);
+        while let Some(c) = cur {
+            if Self::is_symlink(c) {
+                return true;
+            }
+            cur = c.parent().filter(|parent| *parent != c);
+        }
+        false
+    }
+
+    /// True if a stat check is needed (unarmed, or any watched vnode changed).
+    fn needs_check(&mut self) -> bool {
+        if !self.armed || self.kq < 0 {
+            return true;
+        }
+        let mut evs = [libc::kevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: std::ptr::null_mut() }; 4];
+        let zero = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: valid out buffer and zero timeout (non-blocking).
+        let n = unsafe { libc::kevent(self.kq, std::ptr::null(), 0, evs.as_mut_ptr(), evs.len() as libc::c_int, &zero) };
+        if n == 0 {
+            return false;
+        }
+        self.disarm();
+        true
+    }
+
+    /// Arm vnode watches before stat'ing so any concurrent write is queued.
+    fn arm(&mut self, dir: &Path, file: &Path) {
+        self.disarm();
+        if self.kq < 0 || Self::has_symlink_component(dir) || Self::is_symlink(file) {
+            return;
+        }
+        if dir.is_dir() {
+            if !Self::is_local_fs(dir) {
+                return;
+            }
+            let dfd = Self::watch_vnode(self.kq, dir);
+            if dfd < 0 {
+                return;
+            }
+            self.dir_fd = dfd;
+            if file.is_file() {
+                let ffd = Self::watch_vnode(self.kq, file);
+                if ffd < 0 {
+                    self.disarm();
+                    return;
+                }
+                self.file_fd = ffd;
+            }
+            self.armed = true;
+            return;
+        }
+        // Directory does not exist yet: watch nearest existing ancestor so its
+        // creation triggers a re-check without polling stat every tick.
+        let mut child = dir;
+        let mut anc = dir.parent();
+        while let Some(p) = anc {
+            if p.is_dir() {
+                if !Self::is_local_fs(p) {
+                    return;
+                }
+                let dfd = Self::watch_vnode(self.kq, p);
+                if dfd >= 0 {
+                    self.dir_fd = dfd;
+                    // Recheck after registering the watch: if a closer directory
+                    // appeared in the gap, leave unarmed so the next tick re-stats.
+                    if child.exists() {
+                        self.disarm();
+                    } else {
+                        self.armed = true;
+                    }
+                }
+                return;
+            }
+            child = p;
+            anc = p.parent();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for StateWatch {
+    fn drop(&mut self) {
+        self.disarm();
+        if self.kq >= 0 {
+            // SAFETY: kqueue descriptor owned by this watcher.
+            unsafe { libc::close(self.kq) };
+        }
+    }
+}
+
 struct SliceCache {
     path: PathBuf,
     stamp: Option<DirStamp>,
@@ -352,22 +548,28 @@ struct SliceCache {
 struct SliceUnit {
     name: String,
     is_scope: bool,
-    /// a service no lease named, as of this state.json mtime: skipped until
+    /// a service no lease named, as of this `leases_gen`: skipped until
     /// the leases are re-read (they change only then)
-    no_lease_at: Option<Option<SystemTime>>,
+    no_lease_gen: Option<u64>,
 }
 
 const NPROF: usize = 10;
 const PROF_NAMES: [&str; NPROF] = ["leases", "discover", "cgroups", "gpu", "files", "other", "nv.procs", "nv.util", "drm", "agx"];
 
 pub struct Tracker {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     agent_coord_dir: PathBuf,
+    state_path: PathBuf,
     cgroup_root: PathBuf,
     retention_s: i64,
     jobs: Vec<Job>,
     leases: Vec<Lease>,
-    state_mtime: Option<SystemTime>,
+    leases_gen: u64,
+    state_stamp: Option<FileStamp>,
     state_checked_ns: Option<u64>,
+    state_buf: Vec<u8>,
+    #[cfg(target_os = "macos")]
+    state_watch: StateWatch,
     root_stamp: Option<DirStamp>,
     slice_cache: Vec<SliceCache>,
     // accumulated machine energy since the last job tick
@@ -430,13 +632,18 @@ impl Tracker {
         sys::mkdirp(&dir)?;
         let recent = Recent::load(&dir, sys::now());
         Ok(Tracker {
+            state_path: cfg.agent_coord_dir.join("state.json"),
             agent_coord_dir: cfg.agent_coord_dir.clone(),
             cgroup_root: cfg.cgroup_root.clone(),
             retention_s: cfg.jobs_retention,
             jobs: Vec::new(),
             leases: Vec::new(),
-            state_mtime: None,
+            leases_gen: 0,
+            state_stamp: None,
             state_checked_ns: None,
+            state_buf: Vec::new(),
+            #[cfg(target_os = "macos")]
+            state_watch: StateWatch::new(),
             root_stamp: None,
             slice_cache: Vec::new(),
             acc_busy_us: 0.0,
@@ -477,22 +684,45 @@ impl Tracker {
 
     /// Re-read the leases from state.json if it changed (rate-limited).
     fn refresh_leases(&mut self, force: bool) {
-        let now_ns = sys::mono_ns();
-        if !force && self.state_checked_ns.is_some_and(|t| now_ns - t < 60_000_000_000) {
+        if !force {
+            let now_ns = sys::mono_ns();
+            if self.state_checked_ns.is_some_and(|t| now_ns - t < 60_000_000_000) {
+                return;
+            }
+            self.state_checked_ns = Some(now_ns);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if !self.state_watch.needs_check() {
+                return;
+            }
+            self.state_watch.arm(&self.agent_coord_dir, &self.state_path);
+        }
+        let Ok(md) = std::fs::metadata(&self.state_path) else {
+            if self.state_stamp.is_some() || !self.leases.is_empty() {
+                self.leases.clear();
+                self.state_stamp = None;
+                self.leases_gen = self.leases_gen.wrapping_add(1);
+            }
+            return;
+        };
+        let stamp = file_stamp(&md);
+        if stamp.is_some() && stamp == self.state_stamp {
             return;
         }
-        self.state_checked_ns = Some(now_ns);
-        let path = self.agent_coord_dir.join("state.json");
-        let Some(mt) = std::fs::metadata(&path).and_then(|m| m.modified()).ok() else { return };
-        if Some(mt) == self.state_mtime {
+        if read_file_into(&self.state_path, &mut self.state_buf, 64 << 20).is_err() {
             return;
         }
-        let Ok(data) = sys::read_file(&path, 64 << 20) else { return };
-        let Ok(text) = std::str::from_utf8(&data) else { return };
+        let Ok(text) = std::str::from_utf8(&self.state_buf) else { return };
         let Some(slice) = leases_slice(text) else { return };
-        let Ok(Value::Arr(items)) = json::parse(slice) else { return };
-        self.leases = items.iter().filter_map(parse_lease).collect();
-        self.state_mtime = Some(mt);
+        if slice.len() >= 2 && slice[1..slice.len() - 1].bytes().all(|b| b.is_ascii_whitespace()) {
+            self.leases.clear();
+        } else {
+            let Ok(Value::Arr(items)) = json::parse(slice) else { return };
+            self.leases = items.iter().filter_map(parse_lease).collect();
+        }
+        self.state_stamp = stamp;
+        self.leases_gen = self.leases_gen.wrapping_add(1);
     }
 
     fn find_lease(&self, id: &str) -> Option<Lease> {
@@ -536,7 +766,7 @@ impl Tracker {
                         let is_scope = unit.starts_with("agent-coord-L") && unit.ends_with(".scope");
                         let is_service = unit.ends_with(".service") && unit != "agent-coord.service";
                         if is_scope || is_service {
-                            sc.units.push(SliceUnit { name: unit, is_scope, no_lease_at: None });
+                            sc.units.push(SliceUnit { name: unit, is_scope, no_lease_gen: None });
                         }
                     }
                 }
@@ -552,14 +782,14 @@ impl Tracker {
                     j.last_seen = now;
                     continue;
                 }
-                if !is_scope && su.no_lease_at == Some(self.state_mtime) {
+                if !is_scope && su.no_lease_gen == Some(self.leases_gen) {
                     continue;
                 }
                 // a service is a job only if a lease names it: look it up
                 // before copying anything
                 let by_unit = if is_scope { None } else { self.find_lease_by_unit(&su.name) };
                 if !is_scope && by_unit.is_none() {
-                    self.slice_cache[si].units[ui].no_lease_at = Some(self.state_mtime);
+                    self.slice_cache[si].units[ui].no_lease_gen = Some(self.leases_gen);
                     continue;
                 }
                 let unit = self.slice_cache[si].units[ui].name.clone();
@@ -1163,7 +1393,7 @@ impl Tracker {
         out.push_str("],\"done\":[");
         out.push_str(&done);
         // agent-coord is optional: say whether its state file exists
-        let found = std::fs::metadata(self.agent_coord_dir.join("state.json")).is_ok();
+        let found = std::fs::metadata(&self.state_path).is_ok();
         out.push_str(if found { "],\"agent_coord\":true}" } else { "],\"agent_coord\":false}" });
     }
 
@@ -1191,7 +1421,7 @@ impl Tracker {
         if let Some((_, _, _, g)) = &self.groups_cache {
             out.push_str(g);
         }
-        let found = std::fs::metadata(self.agent_coord_dir.join("state.json")).is_ok();
+        let found = std::fs::metadata(&self.state_path).is_ok();
         out.push_str(if found { ",\"agent_coord\":true}" } else { ",\"agent_coord\":false}" });
     }
 
@@ -2505,12 +2735,17 @@ mod tests {
         let now = sys::now();
         t.discover(now);
         assert_eq!(t.jobs.iter().map(|j| j.lease.id.as_str()).collect::<Vec<_>>(), ["L1"]);
-        let foo = |t: &Tracker| t.slice_cache[0].units.iter().find(|u| u.name == "foo.service").unwrap().no_lease_at;
-        assert_eq!(foo(&t), Some(t.state_mtime));
+        let foo = |t: &Tracker| t.slice_cache[0].units.iter().find(|u| u.name == "foo.service").unwrap().no_lease_gen;
+        assert_eq!(foo(&t), Some(t.leases_gen));
         t.discover(now + 2);
         assert_eq!(t.jobs.len(), 1);
-        // a lease now names foo.service: found once the leases are re-read
-        write_state(r#"[{"id": "L1", "run_unit": "bar.service"}, {"id": "L2", "unit": "foo.service"}]"#, 1_000_100);
+        // a lease now names foo.service, even with the exact same mtime (atomic replacement / size change)
+        let tmp_state = ac.join("state.json.tmp");
+        std::fs::write(&tmp_state, r#"{"leases": [{"id": "L1", "run_unit": "bar.service"}, {"id": "L2", "unit": "foo.service"}]}"#).unwrap();
+        let f = std::fs::File::options().write(true).open(&tmp_state).unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000)).unwrap();
+        drop(f);
+        std::fs::rename(&tmp_state, &state).unwrap();
         t.refresh_leases(true);
         t.discover(now + 4);
         let mut ids: Vec<&str> = t.jobs.iter().map(|j| j.lease.id.as_str()).collect();
@@ -3613,5 +3848,86 @@ mod tests {
                 assert_eq!(tr.u + tr.s - before, 3_000, "seed {seed} orphans {orphans} unreadable {unreadable}");
             }
         }
+    }
+
+    #[test]
+    fn refresh_leases_tracks_create_update_remove_and_dir_lifecycle() {
+        let tmp = TmpDir::new("leases-watch");
+        let ac = tmp.0.join("nested/agent-coord");
+        let state = ac.join("state.json");
+        let cfg = Config { data_dir: tmp.0.join("data"), cgroup_root: tmp.0.join("cg"), agent_coord_dir: ac.clone(), ..Default::default() };
+        let mut t = Tracker::new(&cfg).unwrap();
+        let ids = |t: &Tracker| -> Vec<String> { t.leases.iter().map(|l| l.id.clone()).collect() };
+
+        // 1. Directory missing at start: idle refreshes stay empty.
+        t.refresh_leases(true);
+        t.refresh_leases(true);
+        assert!(t.leases.is_empty());
+
+        // 2. Directory and state.json appear.
+        std::fs::create_dir_all(&ac).unwrap();
+        std::fs::write(&state, r#"{"leases": [{"id": "L1", "pid": 123, "label": "build"}]}"#).unwrap();
+        t.refresh_leases(true);
+        assert_eq!(ids(&t), ["L1"]);
+        // Unchanged tick stays identical.
+        t.refresh_leases(true);
+        assert_eq!(ids(&t), ["L1"]);
+
+        // 3. Atomic rename with the exact same mtime (different size on all OSes;
+        //    on Unix, also same-size rename detected via inode).
+        let fixed_mt = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let set_mt = |p: &Path| {
+            let f = std::fs::File::options().write(true).open(p).unwrap();
+            f.set_modified(fixed_mt).unwrap();
+        };
+        set_mt(&state);
+        t.refresh_leases(true);
+        assert_eq!(ids(&t), ["L1"]);
+
+        let tmp_state = ac.join("state.json.tmp");
+        std::fs::write(&tmp_state, r#"{"leases": [{"id": "L2", "pid": 456, "label": "train-v2"}]}"#).unwrap();
+        set_mt(&tmp_state);
+        std::fs::rename(&tmp_state, &state).unwrap();
+        t.refresh_leases(true);
+        assert_eq!(ids(&t), ["L2"]);
+
+        #[cfg(unix)]
+        {
+            std::fs::write(&tmp_state, r#"{"leases": [{"id": "L2b", "pid": 45, "label": "train-v2"}]}"#).unwrap();
+            set_mt(&tmp_state);
+            std::fs::rename(&tmp_state, &state).unwrap();
+            t.refresh_leases(true);
+            assert_eq!(ids(&t), ["L2b"]);
+        }
+
+        // 4. In-place update to empty leases array (fast-path).
+        std::fs::write(&state, r#"{"leases": [], "read": {"a": 1}}"#).unwrap();
+        t.refresh_leases(true);
+        assert!(t.leases.is_empty());
+
+        // 5. Add lease again, then remove state.json -> leases clear.
+        std::fs::write(&state, r#"{"leases": [{"id": "L3", "pid": 789}]}"#).unwrap();
+        t.refresh_leases(true);
+        assert_eq!(ids(&t), ["L3"]);
+
+        std::fs::remove_file(&state).unwrap();
+        t.refresh_leases(true);
+        assert!(t.leases.is_empty());
+        assert!(t.state_stamp.is_none());
+
+        // 6. Recreate state.json, then remove the whole agent_coord_dir -> leases clear.
+        std::fs::write(&state, r#"{"leases": [{"id": "L4", "pid": 111}]}"#).unwrap();
+        t.refresh_leases(true);
+        assert_eq!(ids(&t), ["L4"]);
+
+        std::fs::remove_dir_all(&ac).unwrap();
+        t.refresh_leases(true);
+        assert!(t.leases.is_empty());
+
+        // 7. Recreate agent_coord_dir and state.json -> detected again.
+        std::fs::create_dir_all(&ac).unwrap();
+        std::fs::write(&state, r#"{"leases": [{"id": "L5", "pid": 222}]}"#).unwrap();
+        t.refresh_leases(true);
+        assert_eq!(ids(&t), ["L5"]);
     }
 }

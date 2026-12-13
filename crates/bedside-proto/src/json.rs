@@ -129,6 +129,32 @@ impl std::error::Error for ParseError {}
 /// Most nesting of arrays and objects [`parse`] reads.
 pub const MAX_DEPTH: usize = 128;
 
+/// Index of the first `"` or `\` in `b`, or `b.len()` if none (8-byte SWAR).
+fn find_quote_or_bs(b: &[u8]) -> usize {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const Q: u64 = LO * b'"' as u64;
+    const BS: u64 = LO * b'\\' as u64;
+    let mut i = 0;
+    while i + 8 <= b.len() {
+        let w = u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+        let xq = w ^ Q;
+        let xbs = w ^ BS;
+        let m = ((xq.wrapping_sub(LO) & !xq) | (xbs.wrapping_sub(LO) & !xbs)) & HI;
+        if m != 0 {
+            return i + (m.trailing_zeros() / 8) as usize;
+        }
+        i += 8;
+    }
+    while i < b.len() {
+        if b[i] == b'"' || b[i] == b'\\' {
+            return i;
+        }
+        i += 1;
+    }
+    b.len()
+}
+
 struct P<'a> {
     s: &'a [u8],
     i: usize,
@@ -147,7 +173,22 @@ pub fn parse(text: &str) -> Result<Value, ParseError> {
     Ok(v)
 }
 
-impl P<'_> {
+/// Parse `text` as one JSON value, skipping object members for which
+/// `keep(obj_depth, key)` returns `false` (`obj_depth` is 0 for a top-level
+/// object's keys, 1 for its direct child objects, etc.). Skipped members are
+/// still syntax-checked and depth-checked identically to [`parse`], without
+/// allocating strings, vectors, or subtrees.
+pub fn parse_filtered(text: &str, mut keep: impl FnMut(usize, &str) -> bool) -> Result<Value, ParseError> {
+    let mut p = P { s: text.as_bytes(), i: 0, depth: 0 };
+    let v = p.value_filtered(&mut keep)?;
+    p.ws();
+    if p.i != p.s.len() {
+        return Err(ParseError(p.i));
+    }
+    Ok(v)
+}
+
+impl<'a> P<'a> {
     fn ws(&mut self) {
         while self.i < self.s.len() && matches!(self.s[self.i], b' ' | b'\t' | b'\n' | b'\r') {
             self.i += 1;
@@ -160,6 +201,14 @@ impl P<'_> {
         if self.s[self.i..].starts_with(word) {
             self.i += word.len();
             Ok(v)
+        } else {
+            self.err()
+        }
+    }
+    fn skip_lit(&mut self, word: &[u8]) -> Result<(), ParseError> {
+        if self.s[self.i..].starts_with(word) {
+            self.i += word.len();
+            Ok(())
         } else {
             self.err()
         }
@@ -178,7 +227,44 @@ impl P<'_> {
             _ => self.err(),
         }
     }
+    fn value_filtered(&mut self, keep: &mut impl FnMut(usize, &str) -> bool) -> Result<Value, ParseError> {
+        self.ws();
+        let Some(&c) = self.s.get(self.i) else { return self.err() };
+        match c {
+            b'{' => self.nested(|p| p.object_filtered(keep)),
+            b'[' => self.nested(|p| p.array_filtered(keep)),
+            b'"' => Ok(Value::Str(self.string()?)),
+            b't' => self.lit(b"true", Value::Bool(true)),
+            b'f' => self.lit(b"false", Value::Bool(false)),
+            b'n' => self.lit(b"null", Value::Null),
+            b'-' | b'0'..=b'9' => self.number(),
+            _ => self.err(),
+        }
+    }
+    fn skip_value(&mut self) -> Result<(), ParseError> {
+        self.ws();
+        let Some(&c) = self.s.get(self.i) else { return self.err() };
+        match c {
+            b'{' => self.nested_unit(|p| p.skip_object()),
+            b'[' => self.nested_unit(|p| p.skip_array()),
+            b'"' => self.skip_string(),
+            b't' => self.skip_lit(b"true"),
+            b'f' => self.skip_lit(b"false"),
+            b'n' => self.skip_lit(b"null"),
+            b'-' | b'0'..=b'9' => self.number().map(|_| ()),
+            _ => self.err(),
+        }
+    }
     fn nested(&mut self, f: impl FnOnce(&mut Self) -> Result<Value, ParseError>) -> Result<Value, ParseError> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return self.err();
+        }
+        let v = f(self);
+        self.depth -= 1;
+        v
+    }
+    fn nested_unit(&mut self, f: impl FnOnce(&mut Self) -> Result<(), ParseError>) -> Result<(), ParseError> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
             return self.err();
@@ -219,6 +305,73 @@ impl P<'_> {
             }
         }
     }
+    fn object_filtered(&mut self, keep: &mut impl FnMut(usize, &str) -> bool) -> Result<Value, ParseError> {
+        self.i += 1;
+        let obj_depth = self.depth - 1;
+        let mut kv = Vec::new();
+        self.ws();
+        if self.s.get(self.i) == Some(&b'}') {
+            self.i += 1;
+            return Ok(Value::Obj(kv));
+        }
+        loop {
+            self.ws();
+            if self.s.get(self.i) != Some(&b'"') {
+                return self.err();
+            }
+            let k = self.string_cow()?;
+            self.ws();
+            if self.s.get(self.i) != Some(&b':') {
+                return self.err();
+            }
+            self.i += 1;
+            if keep(obj_depth, &k) {
+                let v = self.value_filtered(keep)?;
+                kv.push((k.into_owned(), v));
+            } else {
+                self.skip_value()?;
+            }
+            self.ws();
+            match self.s.get(self.i) {
+                Some(b',') => self.i += 1,
+                Some(b'}') => {
+                    self.i += 1;
+                    return Ok(Value::Obj(kv));
+                }
+                _ => return self.err(),
+            }
+        }
+    }
+    fn skip_object(&mut self) -> Result<(), ParseError> {
+        self.i += 1;
+        self.ws();
+        if self.s.get(self.i) == Some(&b'}') {
+            self.i += 1;
+            return Ok(());
+        }
+        loop {
+            self.ws();
+            if self.s.get(self.i) != Some(&b'"') {
+                return self.err();
+            }
+            self.skip_string()?;
+            self.ws();
+            if self.s.get(self.i) != Some(&b':') {
+                return self.err();
+            }
+            self.i += 1;
+            self.skip_value()?;
+            self.ws();
+            match self.s.get(self.i) {
+                Some(b',') => self.i += 1,
+                Some(b'}') => {
+                    self.i += 1;
+                    return Ok(());
+                }
+                _ => return self.err(),
+            }
+        }
+    }
     fn array(&mut self) -> Result<Value, ParseError> {
         self.i += 1;
         let mut a = Vec::new();
@@ -240,18 +393,99 @@ impl P<'_> {
             }
         }
     }
+    fn array_filtered(&mut self, keep: &mut impl FnMut(usize, &str) -> bool) -> Result<Value, ParseError> {
+        self.i += 1;
+        let mut a = Vec::new();
+        self.ws();
+        if self.s.get(self.i) == Some(&b']') {
+            self.i += 1;
+            return Ok(Value::Arr(a));
+        }
+        loop {
+            a.push(self.value_filtered(keep)?);
+            self.ws();
+            match self.s.get(self.i) {
+                Some(b',') => self.i += 1,
+                Some(b']') => {
+                    self.i += 1;
+                    return Ok(Value::Arr(a));
+                }
+                _ => return self.err(),
+            }
+        }
+    }
+    fn skip_array(&mut self) -> Result<(), ParseError> {
+        self.i += 1;
+        self.ws();
+        if self.s.get(self.i) == Some(&b']') {
+            self.i += 1;
+            return Ok(());
+        }
+        loop {
+            self.skip_value()?;
+            self.ws();
+            match self.s.get(self.i) {
+                Some(b',') => self.i += 1,
+                Some(b']') => {
+                    self.i += 1;
+                    return Ok(());
+                }
+                _ => return self.err(),
+            }
+        }
+    }
     fn hex4(&mut self) -> Result<u32, ParseError> {
         let h = self.s.get(self.i..self.i + 4).ok_or(ParseError(self.i))?;
         let v = u32::from_str_radix(std::str::from_utf8(h).map_err(|_| ParseError(self.i))?, 16).map_err(|_| ParseError(self.i))?;
         self.i += 4;
         Ok(v)
     }
-    fn string(&mut self) -> Result<String, ParseError> {
+    fn skip_string(&mut self) -> Result<(), ParseError> {
         self.i += 1;
-        let mut out = Vec::new();
+        loop {
+            let run = find_quote_or_bs(&self.s[self.i..]);
+            self.i += run;
+            let Some(&c) = self.s.get(self.i) else { return self.err() };
+            self.i += 1;
+            if c == b'"' {
+                return Ok(());
+            }
+            let Some(&e) = self.s.get(self.i) else { return self.err() };
+            self.i += 1;
+            match e {
+                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                b'u' => {
+                    let _ = self.hex4()?;
+                }
+                _ => return self.err(),
+            }
+        }
+    }
+    fn string_cow(&mut self) -> Result<std::borrow::Cow<'a, str>, ParseError> {
+        self.i += 1;
+        let start = self.i;
+        let run = find_quote_or_bs(&self.s[self.i..]);
+        self.i += run;
+        match self.s.get(self.i) {
+            Some(&b'"') => {
+                let slice = &self.s[start..self.i];
+                self.i += 1;
+                return std::str::from_utf8(slice).map(std::borrow::Cow::Borrowed).map_err(|_| ParseError(self.i));
+            }
+            None => return self.err(),
+            _ => {}
+        }
+        let mut out = Vec::with_capacity(run + 16);
+        out.extend_from_slice(&self.s[start..self.i]);
+        self.string_rest(out).map(std::borrow::Cow::Owned)
+    }
+    fn string(&mut self) -> Result<String, ParseError> {
+        self.string_cow().map(std::borrow::Cow::into_owned)
+    }
+    fn string_rest(&mut self, mut out: Vec<u8>) -> Result<String, ParseError> {
         loop {
             // copy the run up to the next quote or backslash in one go
-            let run = self.s[self.i..].iter().position(|&c| c == b'"' || c == b'\\').unwrap_or(self.s.len() - self.i);
+            let run = find_quote_or_bs(&self.s[self.i..]);
             out.extend_from_slice(&self.s[self.i..self.i + run]);
             self.i += run;
             let Some(&c) = self.s.get(self.i) else { return self.err() };
@@ -557,5 +791,47 @@ mod tests {
         assert_eq!(s(r#""\ud83d\n""#), "\u{fffd}\n");
         assert_eq!(s(r#""\ude00x\ud83d""#), "\u{fffd}x\u{fffd}");
         assert!(parse(r#""\ud83d\uZZZZ""#).is_err());
+    }
+
+    #[test]
+    fn find_quote_or_bs_matches_scalar_at_all_offsets() {
+        for len in 0..32 {
+            let base = vec![b'a'; len];
+            assert_eq!(find_quote_or_bs(&base), len);
+            for pos in 0..len {
+                for ch in *b"\"\\" {
+                    let mut buf = base.clone();
+                    buf[pos] = ch;
+                    assert_eq!(find_quote_or_bs(&buf), pos, "len={len} pos={pos} ch={ch}");
+                }
+            }
+        }
+        // bytes near '"' (0x22) and '\\' (0x5c) and high bytes (>= 0x80)
+        let tricky = [0x00u8, 0x01, 0x21, 0x23, 0x5b, 0x5d, 0x7f, 0x80, 0xff, 0x22, 0x5c];
+        assert_eq!(find_quote_or_bs(&tricky), 9);
+    }
+
+    #[test]
+    fn parse_filtered_skips_unwanted_and_validates_syntax() {
+        let s = r#"{"type":"assistant","drop":{"nested":[1,"a\"b\\c\n\u0041",true,false,null]},"message":{"content":[{"text":"very long text with \"quotes\" and \\ slashes"}],"model":"m1","usage":{"input_tokens":42}}}"#;
+        let v = parse_filtered(s, |d, k| match d {
+            0 => k == "type" || k == "message",
+            1 => k == "model" || k == "usage",
+            _ => true,
+        })
+        .unwrap();
+        assert_eq!(v.str_of("type"), "assistant");
+        assert!(v.get("drop").is_none());
+        let m = v.get("message").unwrap();
+        assert!(m.get("content").is_none());
+        assert_eq!(m.str_of("model"), "m1");
+        assert_eq!(m.get("usage").unwrap().num_of("input_tokens"), Some(42.0));
+        // Invalid syntax inside skipped subtrees is still rejected.
+        assert!(parse_filtered(r#"{"skip":{"bad":[1,]},"keep":1}"#, |_, k| k == "keep").is_err());
+        assert!(parse_filtered(r#"{"skip":"\z","keep":1}"#, |_, k| k == "keep").is_err());
+        assert!(parse_filtered(r#"{"skip":"\u123","keep":1}"#, |_, k| k == "keep").is_err());
+        // Depth limit applies inside skipped subtrees too.
+        let deep = format!(r#"{{"skip":{}{},"keep":1}}"#, "[".repeat(MAX_DEPTH + 1), "]".repeat(MAX_DEPTH + 1));
+        assert!(parse_filtered(&deep, |_, k| k == "keep").is_err());
     }
 }

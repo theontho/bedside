@@ -74,15 +74,21 @@ pub struct Tail {
 /// Bytes of a log's start that identify it.
 pub const HEAD: usize = 512;
 
-/// FNV-1a of the file's first line (at most HEAD bytes); 0 when empty.
-fn head_of(f: &File) -> u64 {
-    let mut b = [0u8; HEAD];
-    let n = f.read_at(&mut b, 0).unwrap_or(0);
-    let end = b[..n].iter().position(|&c| c == b'\n').unwrap_or(n);
+/// FNV-1a of the first line in `b` (at most HEAD bytes); 0 when empty.
+fn head_bytes(b: &[u8]) -> u64 {
+    let b = &b[..b.len().min(HEAD)];
+    let end = b.iter().position(|&c| c == b'\n').unwrap_or(b.len());
     if end == 0 {
         return 0;
     }
     b[..end].iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &c| (h ^ c as u64).wrapping_mul(0x100_0000_01b3))
+}
+
+/// FNV-1a of the file's first line (at most HEAD bytes); 0 when empty.
+fn head_of(f: &File) -> u64 {
+    let mut b = [0u8; HEAD];
+    let n = f.read_at(&mut b, 0).unwrap_or(0);
+    head_bytes(&b[..n])
 }
 
 /// (device, inode) of the file at `p`, whose `metadata` is `m`: from `m`
@@ -151,39 +157,46 @@ impl Tail {
             self.skipping = false;
             self.head = 0;
         }
-        if self.head == 0 && size > 0 {
+        if self.head == 0 && size > 0 && self.off > 0 {
             self.head = head_of(&f);
         }
         let mut pos = self.off;
         let mut read = 0u64;
-        buf.clear();
-        while pos + (buf.len() as u64) < size && *budget > 0 {
-            let at = pos + buf.len() as u64;
+        // Keep `buf` initialized across chunks so we don't re-zero CHUNK bytes
+        // on every read; `len` tracks valid bytes currently held at the front.
+        let mut len = 0usize;
+        while pos + (len as u64) < size && *budget > 0 {
+            let at = pos + len as u64;
             let n = (CHUNK as u64).min(size - at).min(*budget as u64) as usize;
-            let old = buf.len();
-            buf.resize(old + n, 0);
-            let got = f.read_at(&mut buf[old..], at)?;
-            buf.truncate(old + got);
+            let need = len + n;
+            if buf.len() < need {
+                buf.resize(need, 0);
+            }
+            let got = f.read_at(&mut buf[len..need], at)?;
+            len += got;
             *budget = budget.saturating_sub(got);
             read += got as u64;
             if got == 0 {
                 break;
             }
+            if self.head == 0 && pos == 0 && (len >= HEAD || len as u64 >= size) {
+                self.head = head_bytes(&buf[..len]);
+            }
             let mut start = 0;
             if self.skipping {
-                match newline(buf) {
+                match newline(&buf[..len]) {
                     Some(nl) => {
                         start = nl + 1;
                         self.skipping = false;
                     }
                     None => {
-                        pos += buf.len() as u64;
-                        buf.clear();
+                        pos += len as u64;
+                        len = 0;
                         continue;
                     }
                 }
             }
-            while let Some(k) = newline(&buf[start..]) {
+            while let Some(k) = newline(&buf[start..len]) {
                 let mut line = &buf[start..start + k];
                 if line.last() == Some(&b'\r') {
                     line = &line[..line.len() - 1];
@@ -194,12 +207,18 @@ impl Tail {
                 start += k + 1;
             }
             pos += start as u64;
-            buf.drain(..start);
-            if buf.len() >= MAX_LINE {
-                pos += buf.len() as u64;
-                buf.clear();
+            if start > 0 {
+                buf.copy_within(start..len, 0);
+                len -= start;
+            }
+            if len >= MAX_LINE {
+                pos += len as u64;
+                len = 0;
                 self.skipping = true;
             }
+        }
+        if self.head == 0 && size > 0 {
+            self.head = head_of(&f);
         }
         self.off = pos;
         Ok(read)
