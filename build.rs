@@ -43,6 +43,7 @@ fn main() {
     println!("cargo:rustc-env=BEDSIDE_DEV={}", if label.is_some() { "1" } else { "0" });
     println!("cargo:rustc-env=BEDSIDE_BUILD_LABEL={}", label.unwrap_or_default());
     println!("cargo:rustc-env=BEDSIDE_BUILD_BAR={bar}");
+    println!("cargo:rustc-env=BEDSIDE_BUILD_SHA={}", sha.as_deref().unwrap_or(""));
 }
 
 /// HEAD's tags, branch and commit, or None if git is missing or fails. Asks

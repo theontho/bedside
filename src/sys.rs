@@ -26,6 +26,13 @@ pub struct Build {
     pub bar: &'static str,
 }
 
+/// This binary's git commit (short SHA from build.rs), or empty when not
+/// built from a git checkout.
+pub const BUILD_SHA: &str = match option_env!("BEDSIDE_BUILD_SHA") {
+    Some(s) => s,
+    None => "",
+};
+
 /// This binary's build. option_env: fuzz/ compiles this source without
 /// build.rs, as a release.
 pub const BUILD: Build = Build {

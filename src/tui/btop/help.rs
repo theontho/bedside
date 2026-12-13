@@ -7,7 +7,7 @@ pub(crate) const HELP_OPT_COUNT: usize = 16;
 
 /// The keys the `?` overlay lists: those of the view under it.
 fn help_keys(st: &State) -> Vec<(&'static str, &'static str)> {
-    let common = [("p  r  q", "privacy · reconnect · quit"), ("?  Esc", "close this help")];
+    let common = [("p  r  q", "privacy · reconnect · quit"), ("?  Esc", "close this help"), ("diag", "run `bedside report-issue` for diagnostics")];
     let mut k: Vec<(&str, &str)> = if st.show_agents {
         vec![
             ("t c m n", "sort: tokens/min · CPU · memory · most recent"),

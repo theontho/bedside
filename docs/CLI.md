@@ -38,12 +38,15 @@ bedside import-btop [--from PATH] [--theme T] [--dry-run]
 bedside service enable | disable | status | helper-plist [--dry-run]
                                                   the daemon as a user service (opt-in)
 bedside macos-helper [--socket P] [--uid U] [--gid G]   optional read-only root helper (macOS)
+bedside report-issue [--output PATH] [--json] [--logs N] [--no-redact]
+                                                  collect a redacted diagnostic bundle (metrics,
+                                                  hardware probes, status, logs) for GitHub issues
 ```
 
 Every command except `import-btop` and `macos-helper` also accepts
 `--config PATH`, `--data DIR` and `--socket PATH`. The TUI, `show`, `tail`,
-`summary`, `jobs`, `agents`, `alerts`, `ports` and `export` also take
-`--host NAME|ADDR` (a `[hosts]` name or an address) and `--token
+`summary`, `jobs`, `agents`, `alerts`, `ports`, `export` and `report-issue`
+also take `--host NAME|ADDR` (a `[hosts]` name or an address) and `--token
 file:PATH|env:VAR` (the token for that `--host`, else its `[hosts]`
 entry's).
 
@@ -189,6 +192,18 @@ in a loop:
   `<data>/backfill-backup-<time>/` first. It also adds the per-day totals
   of days before the oldest one kept, from the logs still on disk;
   `--since 400d --days-only` does only that (no token series).
+
+- `bedside report-issue [--output PATH] [--json] [--logs N] [--no-redact]`:
+  collect a read-only, privacy-redacted Markdown (or `--json`) diagnostic
+  bundle for filing hardware-support or bug issues: build/platform identity,
+  daemon/service/helper status, redacted `config.toml`, live `INFO`/series/
+  sample/sensors with automatic missing-metric and permission-blocker
+  detection, raw OS/sysfs/driver probes (Linux powercap/hwmon/thermal/DRM/
+  nvgpu/NVML/power_supply, macOS sysctl/helper/SMC/IOReport, Windows OS/GPU),
+  and the last `N` (default 100) lines of daemon logs. Works whether the
+  daemon is running, stopped, or uninstalled, and accepts `--host` to inspect
+  a remote daemon. Tokens and secrets are always redacted even with
+  `--no-redact`.
 
 Add `--host NAME` to ask another machine's daemon. Running the daemon is
 opt-in (`bedside service enable`); do not enable or disable it, change its
