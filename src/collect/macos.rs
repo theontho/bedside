@@ -6,10 +6,13 @@
 //! - Network: sysctl NET_RT_IFLIST2 64-bit counters; Wi-Fi vs Ethernet from
 //!   SystemConfiguration, Tailscale = utun with a 100.64/10 address.
 //! - Disk: IOBlockStorageDriver "Statistics" (bytes and busy time).
-//! - Power and GPU: IOReport "Energy Model" (CPU/GPU/ANE/DRAM energy) and
-//!   "GPU Stats" residency, as macmon does; whole-machine power from
-//!   AppleSmartBattery PowerTelemetryData (SystemLoad).
-//! - Temperatures: IOHIDEventSystem sensors (no SMC, no sudo), every 10 s.
+//! - Power, GPU and clocks: IOReport "Energy Model" (CPU/GPU/ANE/DRAM energy),
+//!   "GPU Stats" residency (`GPUPH`) and "CPU Stats" ("CPU Complex Performance
+//!   States") mapped through `pmgr` `voltage-states*` DVFS tables, as macmon
+//!   does; whole-machine power from AppleSmartBattery PowerTelemetryData
+//!   (SystemLoad).
+//! - Temperatures: IOHIDEventSystem sensors (no SMC, no sudo) and AppleSMC
+//!   core die sensors, every 10 s.
 //! - Thermal pressure via notify(3); battery percent and AC state.
 use super::darwin::{self as d, CFTypeRef, Cf, io_object_t};
 use super::fs::Fs;
@@ -21,7 +24,7 @@ use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::io;
 
 const MAX_CORES: usize = 64;
-const MAX_NETS: usize = 8;
+const MAX_NETS: usize = 32;
 const MAX_DISKS: usize = 16;
 const MAX_TEMPS: usize = 16;
 const SEC: u64 = 1_000_000_000;
@@ -119,6 +122,55 @@ struct Ids {
     mcorig: u32,
 }
 
+/// Active P-state frequencies (MHz, lowest to highest) decoded from the Apple
+/// Silicon `pmgr` device's `voltage-states*` IORegistry tables. Empty on Intel
+/// Macs or when `pmgr` is absent.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct DvfsTables {
+    ecpu: Vec<f64>,
+    pcpu: Vec<f64>,
+    gpu: Vec<f64>,
+}
+
+/// Decode a `pmgr` `voltage-states*` byte blob (8-byte little-endian pairs of
+/// `(freq, voltage_mv)`) into active frequencies in MHz (skipping 0 Hz OFF
+/// entries). M1–M3 store Hz (>= 20_000_000); M4+ store kHz (>= 20_000) so
+/// clocks above 4.29 GHz fit in u32.
+fn decode_voltage_states(raw: &[u8]) -> Vec<f64> {
+    let freqs: Vec<u32> = raw.as_chunks::<8>().0.iter().map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).filter(|&f| f > 0).collect();
+    let Some(&max_raw) = freqs.iter().max() else { return Vec::new() };
+    let div = if max_raw >= 20_000_000 {
+        1e6
+    } else if max_raw >= 20_000 {
+        1e3
+    } else {
+        return Vec::new();
+    };
+    freqs.into_iter().map(|f| f as f64 / div).collect()
+}
+
+/// Read Apple Silicon ECPU, PCPU and GPU DVFS frequency tables once from the
+/// `pmgr` IORegistry node (no privileges required; empty on Intel Macs).
+fn read_dvfs_tables() -> DvfsTables {
+    // SAFETY: literal service name; matching dictionary is consumed by the call.
+    let pmgr = unsafe { d::IOServiceGetMatchingService(0, d::IOServiceNameMatching(c"pmgr".as_ptr())) };
+    if pmgr == 0 {
+        return DvfsTables::default();
+    }
+    let read = |prop: &str| {
+        let key = d::cfstr(prop);
+        d::io_property(pmgr, &key).and_then(|p| d::data_bytes(p.ptr())).map(|b| decode_voltage_states(&b)).unwrap_or_default()
+    };
+    let ecpu = read("voltage-states1-sram");
+    let pcpu = read("voltage-states5-sram");
+    let mut gpu = read("voltage-states9");
+    if gpu.is_empty() {
+        gpu = read("voltage-states9-sram");
+    }
+    d::IOObjectRelease(pmgr);
+    DvfsTables { ecpu, pcpu, gpu }
+}
+
 struct Ior {
     r: d::IOReport,
     /// IOReportSubscriptionRef; kept for the process lifetime (never released, as in bedside).
@@ -129,6 +181,7 @@ struct Ior {
     /// What each channel of a delta sample is, by position, so the strings
     /// are read once per subscription rather than every sample.
     slots: Vec<ChanSlot>,
+    dvfs: DvfsTables,
 }
 
 /// What `sample_power` does with an IOReport channel.
@@ -143,6 +196,27 @@ enum ChanKind {
     Dram,
     /// GPU performance-state residency
     GpuPh,
+    /// Efficiency cluster CPU performance-state residency
+    CpuDvfsE,
+    /// Performance cluster CPU performance-state residency
+    CpuDvfsP,
+}
+
+/// Match Apple Silicon CPU complex DVFS channel names (`ECPU`, `ECPU0`, `PCPU`,
+/// `PCPU1`, `DIE_0_PCPU1`, ...) while skipping fabric (`ECPM`/`PCPM`) and
+/// per-core (`ECPU000`) channels.
+fn classify_cpu_dvfs(name: &str) -> Option<ChanKind> {
+    let rest = if let Some(after) = name.strip_prefix("DIE_") {
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 || after.as_bytes().get(digits) != Some(&b'_') {
+            return None;
+        }
+        &after[digits + 1..]
+    } else {
+        name
+    };
+    let (kind, tail) = if let Some(t) = rest.strip_prefix("ECPU") { (ChanKind::CpuDvfsE, t) } else { (ChanKind::CpuDvfsP, rest.strip_prefix("PCPU")?) };
+    (tail.len() <= 2 && tail.bytes().all(|b| b.is_ascii_digit())).then_some(kind)
 }
 
 fn classify_channel(group: &str, name: &str) -> ChanKind {
@@ -165,13 +239,15 @@ fn classify_channel(group: &str, name: &str) -> ChanKind {
         }
     } else if group == "GPU Stats" && name == "GPUPH" {
         ChanKind::GpuPh
+    } else if group == "CPU Stats" {
+        classify_cpu_dvfs(name).unwrap_or(ChanKind::Skip)
     } else {
         ChanKind::Skip
     }
 }
 
-/// GPU performance states that count as busy.
-fn gpu_state_busy(st: &str) -> bool {
+/// DVFS performance states that count as active/busy.
+fn dvfs_state_active(st: &str) -> bool {
     st != "OFF" && st != "IDLE" && st != "DOWN"
 }
 
@@ -184,15 +260,17 @@ struct ChanSlot {
     kind: ChanKind,
     /// energy unit divisor (to joules)
     div: f64,
-    /// GPUPH: each state's name and whether it counts as busy
-    states: Vec<(Option<Cf>, bool)>,
+    /// State channels (GPUPH / CPU DVFS): each state's name, whether it is
+    /// active/busy, and its 0-based index among active states (matching `pmgr`).
+    states: Vec<(Option<Cf>, bool, Option<usize>)>,
 }
 
 fn same(k: &Option<Cf>, p: CFTypeRef) -> bool {
     k.as_ref().map_or(std::ptr::null(), Cf::ptr) == p
 }
 
-/// Joules per channel kind and GPU busy/all residency from one delta sample.
+/// Joules per channel kind, GPU busy/all residency, and DVFS weighted
+/// frequency sums from one delta sample.
 #[derive(Debug, Default, PartialEq)]
 struct PowerDelta {
     cpu_j: f64,
@@ -203,11 +281,28 @@ struct PowerDelta {
     have_gpu_energy: bool,
     gpu_busy: f64,
     gpu_all: f64,
+    gpu_freq_res: f64,
+    gpu_freq_weighted: f64,
+    cpu_freq_res: f64,
+    cpu_freq_weighted: f64,
+}
+
+/// Residency-weighted mean frequency in MHz from active DVFS states. When
+/// `zero_when_idle` is set and total residency was observed with zero active
+/// residency (e.g. GPU 100% `OFF`), returns `Some(0.0)`.
+fn weighted_mhz(weighted_sum: f64, active_res: f64, total_res: f64, zero_when_idle: bool) -> Option<f64> {
+    if active_res > 0.0 {
+        Some(weighted_sum / active_res)
+    } else if zero_when_idle && total_res > 0.0 {
+        Some(0.0)
+    } else {
+        None
+    }
 }
 
 /// Sum a delta sample's channels (`items`), classifying each channel once
 /// and reusing that through `slots`.
-fn power_delta(r: &d::IOReport, items: &[CFTypeRef], slots: &mut Vec<ChanSlot>) -> PowerDelta {
+fn power_delta(r: &d::IOReport, items: &[CFTypeRef], slots: &mut Vec<ChanSlot>, dvfs: &DvfsTables) -> PowerDelta {
     let mut out = PowerDelta::default();
     slots.truncate(items.len());
     let (mut buf, mut buf2) = ([0u8; 256], [0u8; 256]);
@@ -240,24 +335,58 @@ fn power_delta(r: &d::IOReport, items: &[CFTypeRef], slots: &mut Vec<ChanSlot>) 
             ChanKind::GpuN => out.gpu0_j += j(),
             ChanKind::Ane => out.ane_j += j(),
             ChanKind::Dram => out.dram_j += j(),
-            ChanKind::GpuPh => {
-                // SAFETY: GPUPH is a state channel; indices stay below its count.
+            ChanKind::GpuPh | ChanKind::CpuDvfsE | ChanKind::CpuDvfsP => {
+                // SAFETY: GPUPH and CPU DVFS channels are state channels; indices stay below their count.
                 let n = unsafe { (r.state_get_count)(it) }.max(0) as usize;
-                sl.states.truncate(n);
-                for k in 0..n {
-                    // SAFETY: as above.
-                    let (res, st) = unsafe { ((r.state_get_residency)(it, k as i32) as f64, (r.state_get_name_for_index)(it, k as i32)) };
-                    if sl.states.get(k).is_none_or(|(c, _)| !same(c, st)) {
-                        let e = (Cf::retain(st), gpu_state_busy(d::to_str(st, &mut buf)));
-                        if k < sl.states.len() {
-                            sl.states[k] = e;
-                        } else {
-                            sl.states.push(e);
+                let mut stale = sl.states.len() != n;
+                if !stale {
+                    for k in 0..n {
+                        // SAFETY: as above.
+                        let st = unsafe { (r.state_get_name_for_index)(it, k as i32) };
+                        if !same(&sl.states[k].0, st) {
+                            stale = true;
+                            break;
                         }
                     }
-                    out.gpu_all += res;
-                    if sl.states[k].1 {
-                        out.gpu_busy += res;
+                }
+                if stale {
+                    sl.states.clear();
+                    let mut active_idx = 0usize;
+                    for k in 0..n {
+                        // SAFETY: as above.
+                        let st = unsafe { (r.state_get_name_for_index)(it, k as i32) };
+                        let active = dvfs_state_active(d::to_str(st, &mut buf));
+                        let idx = if active {
+                            let cur = active_idx;
+                            active_idx += 1;
+                            Some(cur)
+                        } else {
+                            None
+                        };
+                        sl.states.push((Cf::retain(st), active, idx));
+                    }
+                }
+                let table: &[f64] = match sl.kind {
+                    ChanKind::GpuPh => &dvfs.gpu,
+                    ChanKind::CpuDvfsE => &dvfs.ecpu,
+                    ChanKind::CpuDvfsP => &dvfs.pcpu,
+                    _ => &[],
+                };
+                for (k, &(_, active, active_idx)) in sl.states.iter().enumerate() {
+                    // SAFETY: as above.
+                    let res = unsafe { (r.state_get_residency)(it, k as i32) }.max(0) as f64;
+                    if sl.kind == ChanKind::GpuPh {
+                        out.gpu_all += res;
+                        if active {
+                            out.gpu_busy += res;
+                            if let Some(mhz) = active_idx.and_then(|idx| table.get(idx)) {
+                                out.gpu_freq_res += res;
+                                out.gpu_freq_weighted += res * mhz;
+                            }
+                        }
+                    } else if active && let Some(mhz) = active_idx.and_then(|idx| table.get(idx)) {
+                        out.cpu_freq_res += res;
+                        out.cpu_freq_weighted += res * mhz;
                     }
                 }
             }
@@ -269,9 +398,38 @@ fn power_delta(r: &d::IOReport, items: &[CFTypeRef], slots: &mut Vec<ChanSlot>) 
 struct Temps {
     h: d::Hid,
     _client: Cf,
-    /// Owns the service clients that `list` borrows.
+    /// Owns the service clients that `list` and `mtr_cores` borrow.
     _services: Cf,
     list: Vec<(CFTypeRef, TempKind)>,
+    /// Per-core MTR sensors (M2+): `(IOHIDServiceClient, slot in Mac::core_temp_last)`.
+    mtr_cores: Vec<(CFTypeRef, usize)>,
+}
+
+/// Parse an Apple Silicon IOHID MTR CPU sensor product name such as
+/// `"eACC MTR Temp Sensor0"`, `"pACC MTR Temp Sensor4"`, or `"pACC1 MTR Temp Sensor2"`
+/// into `(is_p_core, cluster_idx, sensor_idx)`.
+fn parse_mtr_core_sensor(name: &str) -> Option<(bool, u32, u32)> {
+    let (is_p, rest) = if let Some(r) = name.strip_prefix("eACC") { (false, r) } else { (true, name.strip_prefix("pACC")?) };
+    let cdigits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let cluster = if cdigits == 0 { 0 } else { rest[..cdigits].parse::<u32>().ok()? };
+    let after = rest[cdigits..].strip_prefix(" MTR Temp Sensor")?;
+    if after.is_empty() || !after.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let sensor = after.parse::<u32>().ok()?;
+    Some((is_p, cluster, sensor))
+}
+
+/// Map discovered E-core and P-core temperature sensors onto logical CPU indices
+/// (`0..n_e` for efficiency cores, `n_e..ncores` for performance cores), matching
+/// `c.N` ordering on Apple Silicon without ever assigning a P-core sensor to an
+/// E-core slot or exceeding `ncores`.
+fn map_core_sensors(e_count: usize, p_count: usize, n_e: usize, ncores: usize) -> (Vec<usize>, Vec<usize>) {
+    let e_lim = n_e.min(ncores);
+    let p_lim = ncores.saturating_sub(e_lim);
+    let e_cpus = (0..e_count.min(e_lim)).collect();
+    let p_cpus = (0..p_count.min(p_lim)).map(|i| e_lim + i).collect();
+    (e_cpus, p_cpus)
 }
 
 const MAX_FANS: usize = 4;
@@ -368,8 +526,15 @@ pub struct Mac {
     last_procs: u64,
     ior: Option<Ior>,
     power_last: [Option<f64>; 5],
+    cpu_mhz_id: Option<u32>,
+    cpu_mhz_last: Option<f64>,
+    gpu_clk_id: Option<u32>,
+    gpu_clk_last: Option<f64>,
     temps: Option<Temps>,
     temp_last: [Option<f64>; 4],
+    /// Per-core temperature series `t.c.N` (scale 1, °C), parallel to `core_temp_last`.
+    core_temp_ids: Vec<u32>,
+    core_temp_last: Vec<Option<f64>>,
     batt: io_object_t,
     fs: Fs,
     smc: Option<d::Smc>,
@@ -379,8 +544,9 @@ pub struct Mac {
     /// PDBR / PBwo key info
     smc_disp: Option<[u32; 2]>,
     /// Direct AppleSMC CPU/GPU die temperature keys (used on M1/M1 Pro where
-    /// IOHID only exposes PMIC `PMU tdie*`/`PMU TP*g` sensors).
-    smc_cpu_temp: Vec<(u32, [u32; 2])>,
+    /// IOHID only exposes PMIC `PMU tdie*`/`PMU TP*g` sensors). The optional
+    /// slot indexes `core_temp_last` for per-core `t.c.N`.
+    smc_cpu_temp: Vec<(u32, [u32; 2], Option<usize>)>,
     smc_gpu_temp: Vec<(u32, [u32; 2])>,
     hid_has_mtr: [bool; 2],
     agx: io_object_t,
@@ -557,8 +723,14 @@ impl Mac {
             last_procs: 0,
             ior: None,
             power_last: [None; 5],
+            cpu_mhz_id: None,
+            cpu_mhz_last: None,
+            gpu_clk_id: None,
+            gpu_clk_last: None,
             temps: None,
             temp_last: [None; 4],
+            core_temp_ids: Vec::new(),
+            core_temp_last: Vec::new(),
             batt: 0,
             fs: Fs::default(),
             smc: None,
@@ -620,11 +792,22 @@ impl Mac {
             wifi_ids: None,
             wifi_last: [None; 3],
         };
-        m.ior = m.init_ioreport();
-        m.temps = m.init_temps();
+        let dvfs = read_dvfs_tables();
+        let has_cpu_dvfs = !dvfs.ecpu.is_empty() || !dvfs.pcpu.is_empty();
+        let has_gpu_dvfs = !dvfs.gpu.is_empty();
+        m.ior = m.init_ioreport(dvfs);
+        if m.ior.is_some() {
+            if has_cpu_dvfs {
+                m.cpu_mhz_id = Some(reg.add("cpu.mhz", 1));
+            }
+            if has_gpu_dvfs {
+                m.gpu_clk_id = Some(reg.add("m0.clk", 1));
+            }
+        }
+        m.temps = m.init_temps(reg);
         // SAFETY: literal class name; the matching dictionary is consumed by the call.
         m.batt = unsafe { d::IOServiceGetMatchingService(0, d::IOServiceMatching(c"AppleSmartBattery".as_ptr())) };
-        m.init_smc();
+        m.init_smc(reg);
         if m.batt != 0 {
             m.batt_w_id = Some(reg.add("batt.w", 10));
             m.p_in_id = Some(reg.add("p.in", 10));
@@ -643,9 +826,12 @@ impl Mac {
 
     // ------------------------------------------------------------ setup
 
-    fn init_ioreport(&self) -> Option<Ior> {
+    fn init_ioreport(&self, dvfs: DvfsTables) -> Option<Ior> {
         let r = d::IOReport::load()?;
-        let groups: [(&str, Option<&str>); 2] = [("Energy Model", None), ("GPU Stats", Some("GPU Performance States"))];
+        let mut groups: Vec<(&str, Option<&str>)> = vec![("Energy Model", None), ("GPU Stats", Some("GPU Performance States"))];
+        if !dvfs.ecpu.is_empty() || !dvfs.pcpu.is_empty() {
+            groups.push(("CPU Stats", Some("CPU Complex Performance States")));
+        }
         let mut all: Option<Cf> = None;
         for (g, sub) in groups {
             let (g, sub) = (d::cfstr(g), sub.map(d::cfstr));
@@ -668,9 +854,13 @@ impl Mac {
         if !arr.is_null() {
             // SAFETY: kCFTypeArrayCallBacks is the CF-provided callbacks struct; result is +1.
             let keep = Cf::new(unsafe { d::CFArrayCreateMutable(std::ptr::null(), 0, &d::kCFTypeArrayCallBacks) })?;
+            let (mut gbuf, mut nbuf) = ([0u8; 256], [0u8; 256]);
             for it in d::array_items(arr) {
                 // SAFETY: it is an IOReport channel dictionary; Get rule (borrowed).
-                if want_channel(d::to_str(unsafe { (r.channel_get_channel_name)(it) }, &mut [0; 256])) {
+                let grp = d::to_str(unsafe { (r.channel_get_group)(it) }, &mut gbuf);
+                // SAFETY: as above.
+                let name = d::to_str(unsafe { (r.channel_get_channel_name)(it) }, &mut nbuf);
+                if want_channel(grp, name) {
                     // SAFETY: keep is a mutable CFArray retaining its values.
                     unsafe { d::CFArrayAppendValue(keep.ptr(), it) };
                 }
@@ -685,10 +875,10 @@ impl Mac {
         if sub.is_null() {
             return None;
         }
-        Some(Ior { r, sub, chans: ch, prev: None, prev_ns: 0, slots: Vec::new() })
+        Some(Ior { r, sub, chans: ch, prev: None, prev_ns: 0, slots: Vec::new(), dvfs })
     }
 
-    fn init_temps(&mut self) -> Option<Temps> {
+    fn init_temps(&mut self, reg: &mut Registry) -> Option<Temps> {
         let h = d::Hid::load()?;
         // SAFETY: default allocator; result is +1.
         let client = Cf::new(unsafe { (h.client_create)(std::ptr::null()) })?;
@@ -707,8 +897,12 @@ impl Mac {
         // SAFETY: client is live; result is +1.
         let services = Cf::new(unsafe { (h.copy_services)(client.ptr()) })?;
         // Keep a handful of sensors per kind: reading each one is an IPC.
+        // M2+ eACC/pACC MTR sensors are deduplicated and sorted by (cluster, sensor)
+        // so they map deterministically to per-core `t.c.N` while also feeding `t.cpu`.
         let mut per = [0usize; 4];
         let mut list = Vec::new();
+        let mut mtr_e: Vec<((u32, u32), CFTypeRef)> = Vec::new();
+        let mut mtr_p: Vec<((u32, u32), CFTypeRef)> = Vec::new();
         for s in d::array_items(services.ptr()) {
             // SAFETY: s is an IOHIDServiceClient; result is +1.
             let Some(p) = Cf::new(unsafe { (h.service_copy_property)(s, self.k.product.ptr()) }) else { continue };
@@ -716,6 +910,14 @@ impl Mac {
             let Some(kind) = classify_temp(&pname) else { continue };
             if pname.contains("ACC MTR Temp") {
                 self.hid_has_mtr[0] = true;
+                if let Some((is_p, cluster, sensor)) = parse_mtr_core_sensor(&pname) {
+                    let key = (cluster, sensor);
+                    let dst = if is_p { &mut mtr_p } else { &mut mtr_e };
+                    if !dst.iter().any(|(k, _)| *k == key) {
+                        dst.push((key, s));
+                    }
+                    continue;
+                }
             } else if pname.starts_with("GPU MTR Temp") {
                 self.hid_has_mtr[1] = true;
             }
@@ -730,7 +932,25 @@ impl Mac {
             per[kind as usize] += 1;
             list.push((s, kind));
         }
-        Some(Temps { h, _client: client, _services: services, list })
+        mtr_e.sort_by_key(|(k, _)| *k);
+        mtr_p.sort_by_key(|(k, _)| *k);
+        let (e_cpus, p_cpus) = map_core_sensors(mtr_e.len(), mtr_p.len(), self.n_e, self.ncores);
+        let mut mtr_cores = Vec::new();
+        for (cpu, &(_, svc)) in e_cpus.iter().zip(&mtr_e).chain(p_cpus.iter().zip(&mtr_p)) {
+            let slot = self.core_temp_ids.len();
+            self.core_temp_ids.push(reg.add(&format!("t.c.{cpu}"), 1));
+            self.core_temp_last.push(None);
+            mtr_cores.push((svc, slot));
+        }
+        // Any excess MTR sensors beyond core count still feed `t.cpu` max.
+        for &(_, svc) in mtr_e.iter().skip(e_cpus.len()).chain(mtr_p.iter().skip(p_cpus.len())) {
+            if per[TempKind::Cpu as usize] >= 6 || list.len() == MAX_TEMPS {
+                break;
+            }
+            per[TempKind::Cpu as usize] += 1;
+            list.push((svc, TempKind::Cpu));
+        }
+        Some(Temps { h, _client: client, _services: services, list, mtr_cores })
     }
 
     /// Discover interfaces and disks (startup and every 60 s).
@@ -757,9 +977,9 @@ impl Mac {
                 if bsd.is_empty() {
                     continue;
                 }
-                if ty == "IEEE80211" && wifi.len() < 8 {
+                if ty == "IEEE80211" && wifi.len() < MAX_NETS {
                     wifi.push(bsd);
-                } else if ty == "Ethernet" && ether.len() < 8 {
+                } else if ty == "Ethernet" && ether.len() < MAX_NETS {
                     ether.push(bsd);
                 }
             }
@@ -907,6 +1127,12 @@ impl Mac {
                 s.set_f(self.id.power[i], if i == 4 { 1 } else { 10 }, *w);
             }
         }
+        if let (Some(id), Some(mhz)) = (self.cpu_mhz_id, self.cpu_mhz_last) {
+            s.set_f(id, 1, mhz);
+        }
+        if let (Some(id), Some(clk)) = (self.gpu_clk_id, self.gpu_clk_last) {
+            s.set_f(id, 1, clk);
+        }
         self.shared.pkg_w = self.power_last[0];
         self.shared.gpu_w[0] = self.power_last[1];
         self.prof.mark(5, &mut pt);
@@ -961,6 +1187,11 @@ impl Mac {
         for (i, t) in self.temp_last.iter().enumerate() {
             if let Some(v) = t {
                 s.set(self.id.t[i], v.round() as i64);
+            }
+        }
+        for (&id, &t) in self.core_temp_ids.iter().zip(&self.core_temp_last) {
+            if let Some(v) = t {
+                s.set(id, v.round() as i64);
             }
         }
         self.prof.mark(7, &mut pt);
@@ -1135,17 +1366,19 @@ impl Mac {
         // SAFETY: two sample dictionaries from the same subscription; result is +1.
         let Some(delta) = Cf::new(unsafe { (r.create_samples_delta)(prev.ptr(), cur, std::ptr::null()) }) else { return };
         let items = d::array_items(d::dict_get(delta.ptr(), &self.k.channels));
-        let p = power_delta(&r, &items, &mut ior.slots);
+        let p = power_delta(&r, &items, &mut ior.slots, &ior.dvfs);
         let gpu_j = if p.have_gpu_energy { p.gpu_j } else { p.gpu0_j };
         let util = (p.gpu_all > 0.0).then(|| 100.0 * p.gpu_busy / p.gpu_all);
         let (cpu_j, ane_j, dram_j) = (p.cpu_j, p.ane_j, p.dram_j);
         self.power_last = [Some(cpu_j / dt), Some(gpu_j / dt), Some(ane_j / dt), Some(dram_j / dt), util];
+        self.cpu_mhz_last = weighted_mhz(p.cpu_freq_weighted, p.cpu_freq_res, p.cpu_freq_res, false);
+        self.gpu_clk_last = weighted_mhz(p.gpu_freq_weighted, p.gpu_freq_res, p.gpu_all, !ior.dvfs.gpu.is_empty());
     }
 
     /// SMC power keys (as macmon reads them): PSTR = whole-system power,
     /// PDBR (M1-M4) or PBwo (M5) = built-in display backlight. Both are
     /// instantaneous watts, read every sample.
-    fn init_smc(&mut self) {
+    fn init_smc(&mut self, reg: &mut Registry) {
         let Some(sm) = d::Smc::open() else { return };
         self.smc_sys = sm.key_info(d::fourcc(b"PSTR"));
         for k in [b"PDBR", b"PBwo"] {
@@ -1162,15 +1395,49 @@ impl Mac {
         // the first `max` of `keys` the SMC has
         let some = |keys: &[&[u8; 4]], max: usize| -> Vec<(u32, [u32; 2])> { keys.iter().filter_map(|k| numeric(k)).take(max).collect() };
         if crate::sensors::is_m1_family(&self.cpu_name) {
-            self.smc_cpu_temp = crate::sensors::M1_CORE_KEYS.iter().filter_map(|(k, _)| numeric(k)).collect();
+            // Separate E-core and P-core keys so E-cores map to `t.c.0..n_e`
+            // and P-cores map to `t.c.n_e..ncores` (matching `c.N` ordering).
+            let mut e_keys = Vec::new();
+            let mut p_keys = Vec::new();
+            for &(k, label) in &crate::sensors::M1_CORE_KEYS {
+                let Some(entry) = numeric(k) else { continue };
+                if label == "E-core" {
+                    e_keys.push(entry);
+                } else {
+                    p_keys.push(entry);
+                }
+            }
+            let map_cores = !self.hid_has_mtr[0] && self.core_temp_ids.is_empty();
+            let (e_cpus, p_cpus) = if map_cores { map_core_sensors(e_keys.len(), p_keys.len(), self.n_e, self.ncores) } else { (Vec::new(), Vec::new()) };
+            for (idx, (k, inf)) in e_keys.into_iter().enumerate() {
+                let slot = e_cpus.get(idx).map(|&cpu| {
+                    let s = self.core_temp_ids.len();
+                    self.core_temp_ids.push(reg.add(&format!("t.c.{cpu}"), 1));
+                    self.core_temp_last.push(None);
+                    s
+                });
+                self.smc_cpu_temp.push((k, inf, slot));
+            }
+            for (idx, (k, inf)) in p_keys.into_iter().enumerate() {
+                let slot = p_cpus.get(idx).map(|&cpu| {
+                    let s = self.core_temp_ids.len();
+                    self.core_temp_ids.push(reg.add(&format!("t.c.{cpu}"), 1));
+                    self.core_temp_last.push(None);
+                    s
+                });
+                self.smc_cpu_temp.push((k, inf, slot));
+            }
         }
         let tcmb = numeric(b"TCMb");
         if !self.smc_cpu_temp.is_empty() {
             // the M1 core sensors above
-        } else if let Some(t) = tcmb {
-            self.smc_cpu_temp.push(t);
+        } else if let Some((k, inf)) = tcmb {
+            self.smc_cpu_temp.push((k, inf, None));
         } else {
-            self.smc_cpu_temp = some(&[b"Tp01", b"Tp02", b"Tp05", b"Tp06", b"Tp09", b"Tp0A", b"Te00", b"Te01", b"Te02"], 6);
+            self.smc_cpu_temp = some(&[b"Tp01", b"Tp02", b"Tp05", b"Tp06", b"Tp09", b"Tp0A", b"Te00", b"Te01", b"Te02"], 6)
+                .into_iter()
+                .map(|(k, inf)| (k, inf, None))
+                .collect();
         }
         self.smc_gpu_temp = some(&[b"Tg04", b"Tg05", b"Tg0C", b"Tg0D", b"Tg0f", b"Tg0j"], 4);
         // kept open even without power keys: fans and the sensors panel use it
@@ -1447,22 +1714,33 @@ impl Mac {
     }
 
     fn read_temps(&mut self) {
+        self.core_temp_last.fill(None);
         if let Some(t) = &self.temps {
             let mut sum = [0f64; 4];
             let mut max = [-1000f64; 4];
             let mut cnt = [0u32; 4];
-            for &(svc, kind) in &t.list {
+            let read_hid = |svc: CFTypeRef| -> Option<f64> {
                 // SAFETY: svc is a service client kept alive by t._services; result is +1.
-                let Some(ev) = Cf::new(unsafe { (t.h.service_copy_event)(svc, 15, 0, 0) }) else { continue };
+                let ev = Cf::new(unsafe { (t.h.service_copy_event)(svc, 15, 0, 0) })?;
                 // SAFETY: ev is a temperature event (type 15); field 15 << 16 is its level.
                 let v = unsafe { (t.h.event_get_float_value)(ev.ptr(), 15 << 16) };
-                if !plausible_temp(v) {
-                    continue;
-                }
+                plausible_temp(v).then_some(v)
+            };
+            for &(svc, kind) in &t.list {
+                let Some(v) = read_hid(svc) else { continue };
                 let k = kind as usize;
                 sum[k] += v;
                 cnt[k] += 1;
                 max[k] = max[k].max(v);
+            }
+            for &(svc, slot) in &t.mtr_cores {
+                let Some(v) = read_hid(svc) else { continue };
+                if let Some(dst) = self.core_temp_last.get_mut(slot) {
+                    *dst = Some(v);
+                }
+                sum[0] += v;
+                cnt[0] += 1;
+                max[0] = max[0].max(v);
             }
             for k in 0..4 {
                 // CPU: hottest die sensor on MTR hosts; others: average
@@ -1476,27 +1754,34 @@ impl Mac {
         // On M1/M1 Pro, IOHID only exposes PMIC `PMU tdie*`/`PMU TP*g` (~53 C);
         // prefer real AppleSMC CPU/GPU die keys whenever IOHID lacks MTR sensors.
         if let Some(sm) = &self.smc {
-            let smc_avg = |keys: &[(u32, [u32; 2])]| -> Option<f64> {
+            if !self.hid_has_mtr[0] && !self.smc_cpu_temp.is_empty() {
                 let (mut sum, mut n) = (0.0, 0u32);
-                for &(k, inf) in keys {
+                for &(k, inf, slot) in &self.smc_cpu_temp {
+                    if let Some(v) = sm.read_value(k, inf).filter(|&x| plausible_temp(x)) {
+                        sum += v;
+                        n += 1;
+                        if let Some(slot) = slot
+                            && let Some(dst) = self.core_temp_last.get_mut(slot)
+                        {
+                            *dst = Some(v);
+                        }
+                    }
+                }
+                if n > 0 {
+                    self.temp_last[0] = Some(sum / n as f64);
+                }
+            }
+            if !self.hid_has_mtr[1] && !self.smc_gpu_temp.is_empty() {
+                let (mut sum, mut n) = (0.0, 0u32);
+                for &(k, inf) in &self.smc_gpu_temp {
                     if let Some(v) = sm.read_value(k, inf).filter(|&x| plausible_temp(x)) {
                         sum += v;
                         n += 1;
                     }
                 }
-                (n > 0).then(|| sum / n as f64)
-            };
-            if !self.hid_has_mtr[0]
-                && !self.smc_cpu_temp.is_empty()
-                && let Some(v) = smc_avg(&self.smc_cpu_temp)
-            {
-                self.temp_last[0] = Some(v);
-            }
-            if !self.hid_has_mtr[1]
-                && !self.smc_gpu_temp.is_empty()
-                && let Some(v) = smc_avg(&self.smc_gpu_temp)
-            {
-                self.temp_last[1] = Some(v);
+                if n > 0 {
+                    self.temp_last[1] = Some(sum / n as f64);
+                }
             }
         }
     }
@@ -1604,9 +1889,15 @@ fn telemetry_watts(mw: Option<i64>) -> Option<f64> {
     mw.filter(|&v| v >= 0).map(|v| v as f64 / 1000.0)
 }
 
-fn want_channel(name: &str) -> bool {
-    !name.contains("DTL")
-        && (name == "CPU Energy" || name == "GPU Energy" || name == "GPUPH" || name.starts_with("ANE") || name.starts_with("DRAM") || name == "GPU0")
+fn want_channel(group: &str, name: &str) -> bool {
+    match group {
+        "Energy Model" => {
+            !name.contains("DTL") && (name == "CPU Energy" || name == "GPU Energy" || name.starts_with("ANE") || name.starts_with("DRAM") || name == "GPU0")
+        }
+        "GPU Stats" => name == "GPUPH",
+        "CPU Stats" => classify_cpu_dvfs(name).is_some(),
+        _ => false,
+    }
 }
 
 /// What an IOReport energy counter in `unit` is divided by for joules.
@@ -1738,7 +2029,107 @@ mod tests {
         assert_eq!(sig(1234.0, 2), 1200.0);
         assert_eq!(energy_j(5000.0, "mJ"), 5.0);
         assert_eq!(energy_j(5e6, "uJ"), 5.0);
-        assert!(want_channel("ANE0") && !want_channel("GPU SRAM") && !want_channel("CPU Energy DTL"));
+        assert!(want_channel("Energy Model", "ANE0"));
+        assert!(!want_channel("Energy Model", "GPU SRAM"));
+        assert!(!want_channel("Energy Model", "CPU Energy DTL"));
+        assert!(!want_channel("Energy Model", "ECPU"));
+        assert!(!want_channel("Energy Model", "PCPU1"));
+        assert!(want_channel("GPU Stats", "GPUPH"));
+        assert!(!want_channel("GPU Stats", "GPU0"));
+        assert!(want_channel("CPU Stats", "ECPU"));
+        assert!(want_channel("CPU Stats", "PCPU"));
+        assert!(want_channel("CPU Stats", "PCPU1"));
+        assert!(want_channel("CPU Stats", "DIE_0_PCPU1"));
+        assert!(!want_channel("CPU Stats", "ECPM"));
+        assert!(!want_channel("CPU Stats", "PCPM1"));
+        assert!(!want_channel("CPU Stats", "ECPU000"));
+    }
+
+    #[test]
+    fn max_nets_matches_linux() {
+        assert_eq!(MAX_NETS, 32);
+    }
+
+    fn encode_voltage_states(pairs: &[(u32, u32)]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(pairs.len() * 8);
+        for &(freq, mv) in pairs {
+            out.extend_from_slice(&freq.to_le_bytes());
+            out.extend_from_slice(&mv.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn decode_pmgr_voltage_states() {
+        // M1-M3 Hz encoding (E-core table)
+        let ecpu = encode_voltage_states(&[(600_000_000, 565), (972_000_000, 565), (2_064_000_000, 721)]);
+        assert_eq!(decode_voltage_states(&ecpu), vec![600.0, 972.0, 2064.0]);
+
+        // M1-M3 GPU table with leading 0 Hz OFF entry
+        let gpu = encode_voltage_states(&[(0, 400), (388_800_000, 625), (1_296_000_000, 890)]);
+        assert_eq!(decode_voltage_states(&gpu), vec![388.8, 1296.0]);
+
+        // M4+ kHz encoding (clocks above 4.29 GHz fit in u32)
+        let m4_pcpu = encode_voltage_states(&[(1_260_000, 600), (4_404_000, 1050)]);
+        assert_eq!(decode_voltage_states(&m4_pcpu), vec![1260.0, 4404.0]);
+
+        // Trailing partial bytes are ignored without panicking
+        let mut partial = ecpu.clone();
+        partial.extend_from_slice(&[0xaa, 0xbb, 0xcc]);
+        assert_eq!(decode_voltage_states(&partial), vec![600.0, 972.0, 2064.0]);
+
+        // Non-frequency tables (small indices like voltage-states0) and empty inputs return empty
+        let indices = encode_voltage_states(&[(0, 0), (1, 0), (2, 0)]);
+        assert!(decode_voltage_states(&indices).is_empty());
+        assert!(decode_voltage_states(&[]).is_empty());
+        assert!(decode_voltage_states(&[1, 2, 3]).is_empty());
+    }
+
+    #[test]
+    fn dvfs_weighted_mhz_math() {
+        // Active-residency weighted mean across E and P clusters:
+        // ECPU: 25% at 600 MHz, 75% at 2064 MHz (res 100 + 300)
+        // PCPU: 50% IDLE, 50% at 3228 MHz (active res 200)
+        let weighted = 100.0 * 600.0 + 300.0 * 2064.0 + 200.0 * 3228.0;
+        let active = 100.0 + 300.0 + 200.0;
+        let mhz = weighted_mhz(weighted, active, active, false).unwrap();
+        assert!((mhz - (60_000.0 + 619_200.0 + 645_600.0) / 600.0).abs() < 1e-6);
+
+        // GPU active 10% at 1296 MHz, 90% OFF -> reports active effective clock 1296 MHz
+        assert_eq!(weighted_mhz(10.0 * 1296.0, 10.0, 100.0, true), Some(1296.0));
+        // GPU 100% OFF with known table -> 0 MHz
+        assert_eq!(weighted_mhz(0.0, 0.0, 100.0, true), Some(0.0));
+        // GPU 100% OFF without table (or no residency observed) -> None
+        assert_eq!(weighted_mhz(0.0, 0.0, 100.0, false), None);
+        assert_eq!(weighted_mhz(0.0, 0.0, 0.0, true), None);
+        // CPU with zero active residency -> None
+        assert_eq!(weighted_mhz(0.0, 0.0, 0.0, false), None);
+    }
+
+    #[test]
+    fn per_core_temp_sensor_mapping() {
+        assert_eq!(parse_mtr_core_sensor("eACC MTR Temp Sensor0"), Some((false, 0, 0)));
+        assert_eq!(parse_mtr_core_sensor("eACC0 MTR Temp Sensor3"), Some((false, 0, 3)));
+        assert_eq!(parse_mtr_core_sensor("pACC MTR Temp Sensor4"), Some((true, 0, 4)));
+        assert_eq!(parse_mtr_core_sensor("pACC1 MTR Temp Sensor2"), Some((true, 1, 2)));
+        assert_eq!(parse_mtr_core_sensor("GPU MTR Temp Sensor0"), None);
+        assert_eq!(parse_mtr_core_sensor("PMU tdie3"), None);
+        assert_eq!(parse_mtr_core_sensor("pACC MTR Temp Sensor"), None);
+
+        // M1 Pro / Max: 2 E-cores (c.0..1) + 8 P-cores (c.2..9)
+        assert_eq!(map_core_sensors(2, 8, 2, 10), (vec![0, 1], vec![2, 3, 4, 5, 6, 7, 8, 9]));
+        // Base M1: 4 E-cores (only 2 E sensors), 4 P-cores -> P-cores still start at c.4
+        assert_eq!(map_core_sensors(2, 4, 4, 8), (vec![0, 1], vec![4, 5, 6, 7]));
+        // M4 Pro: 4 E + 10 P with excess MTR sensors capped cleanly
+        assert_eq!(map_core_sensors(6, 12, 4, 14), (vec![0, 1, 2, 3], vec![4, 5, 6, 7, 8, 9, 10, 11, 12, 13]));
+        // Homogeneous CPU (n_e = 0): P-sensors start at c.0
+        assert_eq!(map_core_sensors(2, 4, 0, 4), (vec![], vec![0, 1, 2, 3]));
+
+        // Verify M1_CORE_KEYS E/P partition maps all 10 M1 Pro cores with E first
+        let e_cnt = crate::sensors::M1_CORE_KEYS.iter().filter(|(_, l)| *l == "E-core").count();
+        let p_cnt = crate::sensors::M1_CORE_KEYS.iter().filter(|(_, l)| *l == "P-core").count();
+        assert_eq!((e_cnt, p_cnt), (2, 8));
+        assert_eq!(map_core_sensors(e_cnt, p_cnt, 2, 10), (vec![0, 1], vec![2, 3, 4, 5, 6, 7, 8, 9]));
     }
 
     fn collect_two() -> (Registry, Sample, Mac) {
@@ -1777,6 +2168,9 @@ mod tests {
         assert!(matches!(get("mem.press"), Some(1 | 2 | 4)));
         assert!(get("mem.press.pct").is_some_and(|v| (0..=100).contains(&v)));
         assert!(get("mem.dcmp").is_some() && get("mem.comp.orig").is_some());
+        if !m.core_temp_ids.is_empty() {
+            assert!(get("t.c.0").is_some_and(|v| (10..=150).contains(&v)));
+        }
     }
 
     #[test]
@@ -1826,7 +2220,7 @@ mod tests {
         }
         let per = (thread_cpu_ns() - t0) as f64 / n as f64 / 1e3;
         println!("per-sample cpu: {per:.1} us (n={n})");
-        for name in ["p.cpu", "p.gpu", "p.ane", "p.dram", "m0.u", "procs", "ag.claude"] {
+        for name in ["p.cpu", "p.gpu", "p.ane", "p.dram", "m0.u", "cpu.mhz", "m0.clk", "t.c.0", "procs", "ag.claude"] {
             if let Some(id) = reg2.find(name) {
                 println!("  last {name} = {}", s2.get(id) as f64 / reg2.get(id).scale as f64);
             }
@@ -1852,8 +2246,18 @@ mod tests {
         assert_eq!(classify_channel("GPU Stats", "GPUPH"), GpuPh);
         assert_eq!(classify_channel("GPU Stats", "GPU0"), Skip);
         assert_eq!(classify_channel("Energy Model", "GPUPH"), GpuN, "an energy channel by that name is energy");
-        assert!(!gpu_state_busy("OFF") && !gpu_state_busy("IDLE") && !gpu_state_busy("DOWN"));
-        assert!(gpu_state_busy("P1") && gpu_state_busy(""));
+        assert_eq!(classify_channel("CPU Stats", "ECPU"), CpuDvfsE);
+        assert_eq!(classify_channel("CPU Stats", "ECPU0"), CpuDvfsE);
+        assert_eq!(classify_channel("CPU Stats", "DIE_0_ECPU"), CpuDvfsE);
+        assert_eq!(classify_channel("CPU Stats", "PCPU"), CpuDvfsP);
+        assert_eq!(classify_channel("CPU Stats", "PCPU1"), CpuDvfsP);
+        assert_eq!(classify_channel("CPU Stats", "DIE_1_PCPU1"), CpuDvfsP);
+        assert_eq!(classify_channel("CPU Stats", "ECPM"), Skip);
+        assert_eq!(classify_channel("CPU Stats", "PCPM1"), Skip);
+        assert_eq!(classify_channel("CPU Stats", "ECPU000"), Skip);
+        assert_eq!(classify_channel("CPU Stats", "DIE__ECPU"), Skip);
+        assert!(!dvfs_state_active("OFF") && !dvfs_state_active("IDLE") && !dvfs_state_active("DOWN"));
+        assert!(dvfs_state_active("P1") && dvfs_state_active("V4P0") && dvfs_state_active(""));
         assert_eq!(energy_div("nJ"), 1e9);
     }
 
@@ -1870,7 +2274,7 @@ mod tests {
     }
 
     /// The pre-cache classification, reading every string every sample.
-    fn power_delta_strings(r: &d::IOReport, items: &[CFTypeRef]) -> PowerDelta {
+    fn power_delta_strings(r: &d::IOReport, items: &[CFTypeRef], dvfs: &DvfsTables) -> PowerDelta {
         let mut o = PowerDelta::default();
         for &it in items {
             // SAFETY: channel dictionaries of a delta sample.
@@ -1895,14 +2299,39 @@ mod tests {
                     o.dram_j += j;
                 }
             } else if grp == "GPU Stats" && name == "GPUPH" {
+                let mut active_idx = 0usize;
                 // SAFETY: as above.
                 unsafe {
                     for k in 0..(r.state_get_count)(it) {
-                        let res = (r.state_get_residency)(it, k) as f64;
+                        let res = (r.state_get_residency)(it, k).max(0) as f64;
                         let st = d::to_string((r.state_get_name_for_index)(it, k));
                         o.gpu_all += res;
-                        if st != "OFF" && st != "IDLE" && st != "DOWN" {
+                        if dvfs_state_active(&st) {
                             o.gpu_busy += res;
+                            if let Some(&mhz) = dvfs.gpu.get(active_idx) {
+                                o.gpu_freq_res += res;
+                                o.gpu_freq_weighted += res * mhz;
+                            }
+                            active_idx += 1;
+                        }
+                    }
+                }
+            } else if grp == "CPU Stats"
+                && let Some(kind) = classify_cpu_dvfs(&name)
+            {
+                let table = if kind == ChanKind::CpuDvfsE { &dvfs.ecpu } else { &dvfs.pcpu };
+                let mut active_idx = 0usize;
+                // SAFETY: as above.
+                unsafe {
+                    for k in 0..(r.state_get_count)(it) {
+                        let res = (r.state_get_residency)(it, k).max(0) as f64;
+                        let st = d::to_string((r.state_get_name_for_index)(it, k));
+                        if dvfs_state_active(&st) {
+                            if let Some(&mhz) = table.get(active_idx) {
+                                o.cpu_freq_res += res;
+                                o.cpu_freq_weighted += res * mhz;
+                            }
+                            active_idx += 1;
                         }
                     }
                 }
@@ -1918,20 +2347,29 @@ mod tests {
         let mut reg = Registry::new();
         let m = Mac::new(&mut reg).expect("collector");
         let Some((delta, r)) = live_delta(&m) else { return };
+        let dvfs = &m.ior.as_ref().unwrap().dvfs;
         let items = d::array_items(d::dict_get(delta.ptr(), &m.k.channels));
-        let want = power_delta_strings(&r, &items);
+        let want = power_delta_strings(&r, &items, dvfs);
         let mut slots = Vec::new();
-        assert_eq!(power_delta(&r, &items, &mut slots), want);
+        assert_eq!(power_delta(&r, &items, &mut slots, dvfs), want);
         assert_eq!(slots.len(), items.len());
         assert!(slots.iter().any(|s| s.kind == ChanKind::Cpu), "CPU Energy subscribed");
-        assert_eq!(power_delta(&r, &items, &mut slots), want, "reused slots");
+        assert_eq!(power_delta(&r, &items, &mut slots, dvfs), want, "reused slots");
         // slots from another channel order are noticed and redone
         slots.rotate_left(1);
         for sl in &mut slots {
             sl.states.reverse();
         }
-        assert_eq!(power_delta(&r, &items, &mut slots), want, "stale slots");
-        assert_eq!(power_delta(&r, &items[1..], &mut slots), power_delta_strings(&r, &items[1..]), "fewer channels");
+        assert_eq!(power_delta(&r, &items, &mut slots, dvfs), want, "stale slots");
+        assert_eq!(power_delta(&r, &items[1..], &mut slots, dvfs), power_delta_strings(&r, &items[1..], dvfs), "fewer channels");
+        if !dvfs.ecpu.is_empty() || !dvfs.pcpu.is_empty() {
+            let mhz = weighted_mhz(want.cpu_freq_weighted, want.cpu_freq_res, want.cpu_freq_res, false).expect("cpu.mhz");
+            assert!((300.0..=6000.0).contains(&mhz), "realistic cpu.mhz: {mhz}");
+        }
+        if !dvfs.gpu.is_empty() {
+            let clk = weighted_mhz(want.gpu_freq_weighted, want.gpu_freq_res, want.gpu_all, true).expect("m0.clk");
+            assert!((0.0..=3000.0).contains(&clk), "realistic m0.clk: {clk}");
+        }
     }
 
     /// GPU memory is read every ~5 s and the last read is reported in between.
@@ -1997,17 +2435,18 @@ mod tests {
         let Some((delta, r)) = live_delta(&m) else { return };
         let items = d::array_items(d::dict_get(delta.ptr(), &m.k.channels));
         println!("IOReport channels: {}", items.len());
+        let dvfs = &m.ior.as_ref().unwrap().dvfs;
         println!(
             "power loop, strings: {:.2} us",
             per(n, || {
-                std::hint::black_box(power_delta_strings(&r, &items));
+                std::hint::black_box(power_delta_strings(&r, &items, dvfs));
             })
         );
         let mut slots = Vec::new();
         println!(
             "power loop, cached: {:.2} us",
             per(n, || {
-                std::hint::black_box(power_delta(&r, &items, &mut slots));
+                std::hint::black_box(power_delta(&r, &items, &mut slots, dvfs));
             })
         );
         let mut buf = [0u8; 256];

@@ -147,7 +147,7 @@ pub fn unit_of(name: &str) -> Unit {
     if sw("g") && ew(".t") {
         return Unit::Celsius;
     }
-    if sw("g") && (ew(".sm") || ew(".mclk")) {
+    if (sw("g") && (ew(".sm") || ew(".mclk"))) || (sw("m") && ew(".clk")) {
         return Unit::Mhz;
     }
     if name == "load1" || name == "load5" || name == "load15" {
@@ -317,6 +317,7 @@ mod tests {
         assert_eq!(unit_of("n.eth0.rx"), Unit::Kibps);
         assert_eq!(unit_of("n.eth0.rxtot"), Unit::Mib);
         assert_eq!(unit_of("cpu.mhz"), Unit::Mhz);
+        assert_eq!(unit_of("m0.clk"), Unit::Mhz);
         assert_eq!(unit_of("t.c.3"), Unit::Celsius);
         assert_eq!(unit_of("load15"), Unit::Load);
         assert_eq!(unit_of("g0.mem"), Unit::Mib);

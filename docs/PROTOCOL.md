@@ -1239,7 +1239,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `cpu.max` | % | 10 | busiest logical CPU (single-thread saturation the average hides) |
 | `cpu.nbusy` | | 1 | logical CPUs at or above 80 % busy |
 | `load1`, `load5`, `load15` | | 100 | 1, 5 and 15-minute load averages |
-| `cpu.mhz` | MHz | 1 | mean current frequency over all CPUs (Linux `scaling_cur_freq`, else `/proc/cpuinfo`; Windows `CallNtPowerInformation`; every 5 s) |
+| `cpu.mhz` | MHz | 1 | mean current frequency over all CPUs (Linux `scaling_cur_freq`, else `/proc/cpuinfo`, every 5 s; Windows `CallNtPowerInformation`, every 5 s; macOS Apple Silicon IOReport DVFS + `pmgr` tables, active-cluster weighted mean every 4 s) |
 | `procs.run`, `procs.blk` | | 1 | runnable / blocked (Linux; `procs.run` on Windows too) |
 | `forks` | /s | 1 | 2 significant digits |
 | `psi.cpu`, `psi.mem`, `psi.io` (+ `.f` for "full") | % | 1 | share of the interval stalled, from PSI totals |
@@ -1264,7 +1264,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `n.<if>.rx`, `n.<if>.tx` | KiB/s | 1 | 2 significant digits; physical interfaces plus Tailscale and WireGuard (Linux), Wi-Fi/Ethernet/Tailscale (macOS); loopback, veth, docker and bridges are skipped |
 | `n.<if>.rxtot`, `n.<if>.txtot` | MiB | 1 | bytes received / sent since the interface came up (normally boot) |
 | `t.cpu`, `t.nvmeN`, `t.<d>`, `t.ssd`, `t.batt` | °C | 1 | |
-| `t.c.N` | °C | 1 | per logical CPU, from Intel coretemp "Core K" (every 5 s); absent on AMD k10temp and macOS |
+| `t.c.N` | °C | 1 | per logical CPU: Linux Intel coretemp "Core K" (every 5 s; absent on AMD k10temp), macOS Apple Silicon M1 SMC core keys / M2+ IOHID MTR sensors (every 10 s) |
 | `gN.u`, `gN.mu` | % | 1 | NVIDIA GPU / memory controller utilization. On [Jetson](METRICS.md#jetson-gpu-load), `gN.u` falls back to sysfs `load` (0–1000, rounded to whole percent). Without NVML, only `g0.u` is supplied by this fallback |
 | `gN.mem`, `gN.memt` | MiB | 1 | VRAM used / total |
 | `gN.pw` | W | 10 | board power |
@@ -1283,6 +1283,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `m0.u` | % | 1 | Apple GPU active residency |
 | `m0.mem`, `m0.memt` | MiB | 1 | Apple GPU: unified memory it has in use / allocated (every few seconds) |
 | `m0.t` | °C | 1 | Apple GPU temperature |
+| `m0.clk` | MHz | 1 | Apple GPU effective clock while active (`0` when `OFF`; IOReport `GPUPH` + `pmgr` DVFS, every 4 s) |
 | `p.module` | W | 10 | Jetson AGX Orin module input, sum of all three rails below when available |
 | `p.module.gpu_soc`, `p.module.cpu_cv`, `p.module.5v` | W | 10 | INA3221 VDD_GPU_SOC, VDD_CPU_CV and VIN_SYS_5V0 respectively (mV × mA / 10⁶) |
 | `p.pkg`, `p.core` | W | 10 | RAPL package / cores |

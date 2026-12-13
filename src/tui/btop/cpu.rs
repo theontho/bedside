@@ -452,7 +452,8 @@ fn has_detail(st: &State, row: &GpuRow) -> bool {
     match row.kind {
         GpuKind::Nvidia => has("sm") || has("pl"),
         GpuKind::Amd => has("gttt") || has("pl"),
-        GpuKind::Apple | GpuKind::Other => has("pl"),
+        GpuKind::Apple => has("clk") || has("pl"),
+        GpuKind::Other => has("pl"),
     }
 }
 
@@ -470,6 +471,11 @@ fn gpu_detail(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) -> bool {
         warn = why.is_some();
         let sep = if warn { " · " } else { "" };
         parts.push(sf!(48, "{clk:.0} MHz{sep}{}", why.unwrap_or("")));
+    }
+    if row.kind == GpuKind::Apple
+        && let Some(clk) = k("clk")
+    {
+        parts.push(sf!(48, "{clk:.0} MHz"));
     }
     if let (Some(w), Some(l)) = (row.watts, k("pl"))
         && l > 0.0
@@ -545,7 +551,7 @@ pub(super) fn gpu_info_parts(st: &State, cx: &Ctx, row: &GpuRow) -> Vec<(crate::
     let pre = row.prefix;
     let k = |suf: &str| d.get(&sf!(32, "{pre}.{suf}"));
     let mut parts = Vec::new();
-    if let Some(clk) = k("sm") {
+    if let Some(clk) = k("sm").or_else(|| k("clk")) {
         parts.push((sf!(40, "core {:.0}MHz", clk), false));
     }
     if row.kind == GpuKind::Nvidia

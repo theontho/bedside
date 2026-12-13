@@ -163,6 +163,9 @@ unsafe extern "C" {
     pub safe fn CFNumberGetTypeID() -> usize;
     pub safe fn CFDictionaryGetTypeID() -> usize;
     pub safe fn CFBooleanGetTypeID() -> usize;
+    pub safe fn CFDataGetTypeID() -> usize;
+    pub fn CFDataGetLength(d: CFTypeRef) -> CFIndex;
+    pub fn CFDataGetBytePtr(d: CFTypeRef) -> *const u8;
     pub fn CFBooleanGetValue(b: CFTypeRef) -> u8;
     pub fn CFStringCreateWithCString(alloc: *const c_void, s: *const c_char, enc: u32) -> CFTypeRef;
     pub fn CFStringGetCString(s: CFTypeRef, buf: *mut c_char, size: CFIndex, enc: u32) -> u8;
@@ -190,6 +193,7 @@ unsafe extern "C" {
 #[link(name = "IOKit", kind = "framework")]
 unsafe extern "C" {
     pub fn IOServiceMatching(name: *const c_char) -> CFTypeRef;
+    pub fn IOServiceNameMatching(name: *const c_char) -> CFTypeRef;
     /// Consumes `matching`.
     pub fn IOServiceGetMatchingService(main: mach_port_t, matching: CFTypeRef) -> io_object_t;
     /// Consumes `matching`.
@@ -478,6 +482,25 @@ pub fn array_items(a: CFTypeRef) -> Vec<CFTypeRef> {
         let n = CFArrayGetCount(a);
         (0..n).map(|i| CFArrayGetValueAtIndex(a, i)).filter(|p| !p.is_null()).collect()
     }
+}
+
+/// Owned bytes copied from a CFData (None if NULL or not a CFData).
+pub fn data_bytes(p: CFTypeRef) -> Option<Vec<u8>> {
+    if type_of(p) != CFDataGetTypeID() {
+        return None;
+    }
+    // SAFETY: p is a CFData.
+    let len = unsafe { CFDataGetLength(p) };
+    if len <= 0 {
+        return Some(Vec::new());
+    }
+    // SAFETY: p is a non-empty CFData.
+    let ptr = unsafe { CFDataGetBytePtr(p) };
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: ptr is valid for len bytes for the lifetime of p.
+    Some(unsafe { std::slice::from_raw_parts(ptr, len as usize) }.to_vec())
 }
 
 /// Owned IOKit registry property.

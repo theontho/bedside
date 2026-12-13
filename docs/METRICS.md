@@ -39,7 +39,9 @@ every 30 s):
 
 **macOS** (every 2 s, no sudo):
 - CPU per core with efficiency/performance cluster averages, the busiest
-  core and the cores at or above 80 %; 1/5/15-minute load.
+  core and the cores at or above 80 %; 1/5/15-minute load; active-residency
+  weighted CPU frequency (`cpu.mhz`, Apple Silicon via IOReport DVFS +
+  `pmgr` tables).
 - Memory as Activity Monitor computes it, split into app, wired, compressed,
   cached files and free, and swap; the memory-pressure percentage
   (`mem.press.pct`, 0–100 as Activity Monitor shows) and jetsam band
@@ -48,12 +50,15 @@ every 30 s):
 - Wi-Fi, Ethernet and Tailscale traffic, separately, with totals since boot.
 - Every physical disk, including external drives attached later (looked
   for every 60 s); disk images are skipped.
-- From IOReport: CPU, GPU, ANE and DRAM power, and GPU utilization.
+- From IOReport: CPU, GPU, ANE and DRAM power, GPU utilization, and Apple
+  Silicon CPU/GPU clock frequencies (`cpu.mhz`, `m0.clk`) mapped from
+  DVFS state residency via `pmgr` `voltage-states*` tables.
 - GPU unified memory in use and allocated (`AGXAccelerator` PerformanceStatistics).
 - From the SMC (no sudo): whole-system power (`PSTR`, every sample) and
   built-in display power (`PDBR`/`PBwo`).
 - Whole-machine power from the battery controller when the SMC is unavailable.
-- Temperatures (IOHID sensors), thermal pressure, battery and AC state.
+- Temperatures (IOHID and AppleSMC die sensors, including per-core `t.c.N`
+  on Apple Silicon), thermal pressure, battery and AC state.
 - Fans (`fan.N`), battery power (`batt.w`, + charging / − discharging) and
   on laptops the power drawn from the adapter (`p.in`);
   for the sensors box every SMC temperature, power, voltage and current key
