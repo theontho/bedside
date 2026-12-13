@@ -3,7 +3,9 @@
 //!   1. p.wall (smart plug)                       -> measured at the wall
 //!   2. p.sys  (macOS battery controller)         -> whole machine, DC side
 //!   3. measured parts, estimated wall = (parts + baseline_watts) / psu_efficiency
-//!      parts = p.module, or p.apu, or p.cpu + p.gpu + p.ane + p.dram, or p.pkg + every gN.pw / aN.pw.
+//!      parts = p.module, or p.apu, or p.cpu + p.gpu + p.ane + p.dram, or p.pkg + every gN.pw / aN.pw / iN.pw.
+
+use bedside_proto::series::{self, PowerRole};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
@@ -51,19 +53,19 @@ impl Default for Params {
 /// present (to find GPU power series).
 #[cfg(test)]
 pub fn wall(look: &dyn Fn(&str) -> Option<f64>, names: &[String], p: Params) -> Option<Wall> {
-    if let Some(w) = look("p.wall") {
+    if let Some(w) = look(series::P_WALL) {
         return Some(Wall { w, method: Method::Plug });
     }
-    if let Some(w) = look("p.sys") {
+    if let Some(w) = look(series::P_SYS) {
         return Some(Wall { w, method: Method::System });
     }
     let mut parts: Option<f64> = None;
-    if let Some(w) = look("p.module").or_else(|| look("p.apu")) {
+    if let Some(w) = look(series::P_MODULE).or_else(|| look(series::P_APU)) {
         parts = Some(w);
-    } else if let Some(w) = look("p.cpu") {
-        parts = Some(w + look("p.gpu").unwrap_or(0.0) + look("p.ane").unwrap_or(0.0) + look("p.dram").unwrap_or(0.0));
+    } else if let Some(w) = look(series::P_CPU) {
+        parts = Some(w + look(series::P_GPU).unwrap_or(0.0) + look(series::P_ANE).unwrap_or(0.0) + look(series::P_DRAM).unwrap_or(0.0));
     } else {
-        parts = look("p.pkg").or(parts);
+        parts = look(series::P_PKG).or(parts);
         for n in names.iter().filter(|n| is_gpu_power(n)) {
             if let Some(w) = look(n) {
                 parts = Some(parts.unwrap_or(0.0) + w);
@@ -94,15 +96,15 @@ impl WallPlan {
     pub fn new(all_names: &[String], find_idx: impl Fn(&str) -> Option<usize>, params: Params) -> Self {
         let gpus = all_names.iter().filter(|n| is_gpu_power(n)).filter_map(|n| find_idx(n)).collect();
         WallPlan {
-            p_wall: find_idx("p.wall"),
-            p_sys: find_idx("p.sys"),
-            p_module: find_idx("p.module"),
-            p_apu: find_idx("p.apu"),
-            p_cpu: find_idx("p.cpu"),
-            p_gpu: find_idx("p.gpu"),
-            p_ane: find_idx("p.ane"),
-            p_dram: find_idx("p.dram"),
-            p_pkg: find_idx("p.pkg"),
+            p_wall: find_idx(series::P_WALL),
+            p_sys: find_idx(series::P_SYS),
+            p_module: find_idx(series::P_MODULE),
+            p_apu: find_idx(series::P_APU),
+            p_cpu: find_idx(series::P_CPU),
+            p_gpu: find_idx(series::P_GPU),
+            p_ane: find_idx(series::P_ANE),
+            p_dram: find_idx(series::P_DRAM),
+            p_pkg: find_idx(series::P_PKG),
             gpus,
             params,
         }
@@ -136,13 +138,13 @@ impl WallPlan {
 
 /// gN.pw (NVIDIA), aN.pw (discrete AMD), and iN.pw (discrete Intel).
 pub fn is_gpu_power(n: &str) -> bool {
-    let b = n.as_bytes();
-    b.len() >= 5 && matches!(b[0], b'g' | b'a' | b'i') && b[1].is_ascii_digit() && n.ends_with(".pw")
+    matches!(n.as_bytes().first(), Some(b'g' | b'a' | b'i')) && series::power_role(n) == Some(PowerRole::Gpu)
 }
 
 /// The series `wall` may read, for a query.
 pub fn inputs(names: &[String]) -> Vec<String> {
-    const FIXED: [&str; 9] = ["p.module", "p.wall", "p.sys", "p.apu", "p.cpu", "p.gpu", "p.ane", "p.dram", "p.pkg"];
+    const FIXED: [&str; 9] =
+        [series::P_MODULE, series::P_WALL, series::P_SYS, series::P_APU, series::P_CPU, series::P_GPU, series::P_ANE, series::P_DRAM, series::P_PKG];
     names.iter().filter(|n| is_gpu_power(n) || FIXED.contains(&n.as_str())).cloned().collect()
 }
 
@@ -172,7 +174,7 @@ mod tests {
         let b = wall(&look(&[("p.sys", 20.0), ("p.cpu", 5.0)]), &names, Params::default()).unwrap();
         assert_eq!(b.method, Method::System);
         assert!(wall(&look(&[]), &names, Params::default()).is_none());
-        assert!(!is_gpu_power("g0.pl") && is_gpu_power("a1.pw") && is_gpu_power("i0.pw"));
+        assert!(!is_gpu_power("g0.pl") && is_gpu_power("a1.pw") && is_gpu_power("i0.pw") && !is_gpu_power("g0foo.pw") && !is_gpu_power("p.gpu"));
         // WallPlan matches wall() identically
         let plan = WallPlan::new(&names, |nm| names.iter().position(|x| x == nm), Params { baseline_watts: 30.0, psu_efficiency: 0.75 });
         let vals = [Some(70.0), Some(200.0), None, Some(10.0)];
