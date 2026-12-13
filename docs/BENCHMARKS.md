@@ -132,3 +132,60 @@ dependencies, `overflow-checks = true`, and MSRV `1.88`:
 | workload | `c116683` | `8f5d149` | improvement |
 |---|---:|---:|---:|
 | `bench-agents` live `g` request | 2,116 µs CPU | **1,875 µs CPU** | **−11%** |
+
+## 3. Round 4 (`#240`): daemon hot paths, TUI startup, and macOS collector
+
+Measured on **Mac (M1 Pro)** (`--release`, interleaved medians, zero new
+dependencies, `overflow-checks = true`, MSRV `1.88`):
+
+- **Round 4 Part 1 (jobs, agents, TUI — PR #257):** macOS `kqueue`
+  `EVFILT_VNODE` watcher and `FileStamp` for idle `leases`, `KERN_PROC_ALL`
+  `p_comm` reads in `ProcTable::visit_comm`, O(1) prefix-type dispatch +
+  zero-alloc SWAR `json::parse_filtered` + unzeroed `Tail` buffer reuse +
+  `autofs`-safe `git_root_cached` in `agents`, and single-pass `ipv4_addrs` /
+  no throwaway settle draws / batched `PROCS`+`SENSORS` in TUI startup.
+- **Round 4 Part 2 (macOS collector):** `IFMIB_IFDATA` / `IFMIB_IFALLDATA`
+  replacing `NET_RT_IFLIST2` (23.5× faster per-interface query and true 64-bit
+  byte counters without 4 GiB wraparound), `notify_check` shared-memory guard
+  before `notify_get_state` (+ `notify_cancel` on Drop), pre-resolved
+  `sysctlnametomib` OIDs for memory pressure and swap, 5 s cadence for SMC
+  display backlight (`PDBR`/`PBwo`), targeted `IORegistryEntryCreateCFProperty`
+  in `read_battery_slow` (7.1× faster than copying the full
+  `AppleSmartBattery` dictionary), skipping redundant CPU/GPU IOHID reads when
+  AppleSMC supplies die sensors, `KERN_PROC_ALL` `visit_comm` in `scan_procs`
+  (6.8× faster), single-`getfsstat` macOS `Fs` refresh, and zero-alloc
+  `OnceLock` `CFString` keys + `CFArray` iteration across `parse_ioacc_dict`
+  and `appenergy`.
+
+### Part 1: `jobs`, `agents`, and TUI startup (Mac M1 Pro)
+
+| workload | baseline (`main`) | Round 4 Part 1 | improvement |
+|---|---:|---:|---:|
+| `bench-jobs` idle `leases` (0 jobs) | 28–48 µs/tick | **6–9 µs/tick** | **3.1–5.3× faster** |
+| `bench-jobs` idle total (0 jobs) | 29–51 µs/tick | **8–12 µs/tick** | **2.4–4.2× faster** |
+| `bench-agents` cold backfill wall (5.93 GB / 1,717 logs) | 13.73 s | **5.19–5.37 s** | **2.6× faster** |
+| `bench-agents` cold backfill CPU (5.93 GB / 1,717 logs) | 7.09 s | **3.63–3.66 s** | **1.95× faster** |
+| `bench-agents` idle pass avg / max (20 passes) | 79 µs / 618 µs | **43–47 µs / 177–210 µs** | **1.8× avg / 3.0× tail** |
+| `bench-agents` live `g` request CPU (11 sessions) | 1,955 µs | **840–1,001 µs** | **~2.0× faster** |
+| TUI startup `first_byte` / `first_frame` (160×48, 7-run median) | 9.2 ms / 23.9 ms | **8.5 ms / 20.2 ms** | **−3.7 ms (−15.5%)** |
+
+### Part 2: macOS collector `bench-sample` (Mac M1 Pro, interleaved medians)
+
+| workload / phase | before (`56dab2b`) | after (Round 4 Part 2) | improvement |
+|---|---:|---:|---:|
+| `bench-sample -n 50 --sleep-ms 0` wall (7 pairs) | 538 µs/sample | **248 µs/sample** | **2.17× faster (−53.9%)** |
+| `bench-sample -n 50 --sleep-ms 0` CPU (7 pairs) | 95 µs/sample | **51 µs/sample** | **1.86× faster (−46.3%)** |
+| &nbsp;&nbsp;↳ `net` / `thermal` / `mem` / `battery` (hot) | 19 / 5 / 6 / 39 µs | **1 / 0 / 3 / 20 µs** | **19× / zero-IPC / 2.0× / 1.95×** |
+| `bench-sample -n 20` (100 ms sleep) CPU (5 pairs) | 435 µs/sample | **344 µs/sample** | **1.26× faster (−20.9%)** |
+| &nbsp;&nbsp;↳ `net` / `thermal` / `battery` (100 ms) | 64 / 27 / 117 µs | **12 / 2 / 89 µs** | **5.3× / 13.5× / 1.31×** |
+| `bench-sample -n 10 --sleep-ms 1000` (1 Hz) wall (5 pairs) | 13,022 µs/sample | **12,060 µs/sample** | **−7.4%** |
+| `bench-sample -n 10 --sleep-ms 1000` (1 Hz) CPU total (5 pairs) | 2,608 µs/sample | **2,299 µs/sample** | **1.13× faster (−11.8%)** |
+| `bench-sample -n 10 --sleep-ms 1000` (1 Hz) CPU non-IOReport\* | 1,517 µs/sample | **1,142 µs/sample** | **1.33× faster (−24.7%)** |
+| &nbsp;&nbsp;↳ `net` / `thermal` / `temps` (10 s slow tick) | 144 / 58 / 458 µs | **30 / 7 / 248 µs** | **4.8× / 8.3× / 1.85×** |
+| `read_battery_slow` (every 10 s, P-core microbench) | 263.7 µs | **37.0 µs** | **7.1× faster** |
+| `scan_procs` (every 30 s, 792 PIDs, P-core microbench) | 451.5 µs | **66.8 µs** | **6.8× faster** |
+
+\* At 1 Hz, `IOReport` accounts for ~1,032–1,133 µs/sample avg (firing every
+3.9 s); even a single-channel `Energy Model` subscription has a ~903 µs P-core
+floor inside Apple's `AppleARMIODevice` driver, so the 9-channel filter is
+already at the kernel floor.

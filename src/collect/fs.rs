@@ -77,7 +77,7 @@ impl Fs {
     pub fn sample(&mut self, reg: &mut Registry, s: &mut Sample, now_ns: u64) {
         if self.last_ns == 0 || now_ns - self.last_ns >= REFRESH_NS {
             self.last_ns = now_ns;
-            self.refresh(reg, list());
+            self.refresh_live(reg);
         }
         for e in self.entries.iter().filter(|e| e.seen) {
             if let Some(v) = e.used_mib {
@@ -106,9 +106,24 @@ impl Fs {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn refresh(&mut self, reg: &mut Registry, mnts: Vec<Mnt>) {
         let all = all_mounts(&mnts);
         self.refresh_in(reg, mnts, &home_path(), &all);
+    }
+
+    fn refresh_live(&mut self, reg: &mut Registry) {
+        #[cfg(target_os = "macos")]
+        {
+            let (mnts, all) = mac::list_with_mounts();
+            self.refresh_in(reg, mnts, &home_path(), &all);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mnts = list();
+            let all = all_mounts(&mnts);
+            self.refresh_in(reg, mnts, &home_path(), &all);
+        }
     }
 
     /// Refresh from `mnts`, with `home` the home directory and `all` every
@@ -325,10 +340,6 @@ fn unescape(s: &str) -> Option<String> {
 fn list() -> Vec<Mnt> {
     linux::list()
 }
-#[cfg(target_os = "macos")]
-fn list() -> Vec<Mnt> {
-    mac::list()
-}
 #[cfg(windows)]
 fn list() -> Vec<Mnt> {
     win::list()
@@ -351,6 +362,7 @@ fn all_mounts(_measured: &[Mnt]) -> Vec<String> {
     std::fs::read("/proc/self/mounts").map(|raw| linux::mount_points(&String::from_utf8_lossy(&raw))).unwrap_or_default()
 }
 #[cfg(target_os = "macos")]
+#[cfg_attr(not(test), allow(dead_code))]
 fn all_mounts(_measured: &[Mnt]) -> Vec<String> {
     mac::mount_points()
 }
@@ -581,9 +593,11 @@ mod mac {
     const MNT_DONTBROWSE: u32 = 0x100000;
     const MNT_NOWAIT: libc::c_int = 2;
 
-    fn cstr(b: &[libc::c_char]) -> String {
-        let bytes: Vec<u8> = b.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
-        String::from_utf8_lossy(&bytes).into_owned()
+    fn cstr_cow(b: &[libc::c_char]) -> std::borrow::Cow<'_, str> {
+        let len = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+        // SAFETY: c_char and u8 have the same size and alignment.
+        let bytes = unsafe { std::slice::from_raw_parts(b.as_ptr().cast::<u8>(), len) };
+        String::from_utf8_lossy(bytes)
     }
 
     /// Every mounted filesystem's statfs record.
@@ -604,22 +618,23 @@ mod mac {
     }
 
     /// Every mount point, of any type.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn mount_points() -> Vec<String> {
-        fsstat().iter().map(|st| cstr(&st.f_mntonname)).collect()
+        fsstat().iter().map(|st| cstr_cow(&st.f_mntonname).into_owned()).collect()
     }
 
-    pub(super) fn list() -> Vec<Mnt> {
+    /// Measured filesystems and every mount point in a single `getfsstat` call.
+    pub(super) fn list_with_mounts() -> (Vec<Mnt>, Vec<String>) {
+        let stats = fsstat();
         let mut out = Vec::new();
-        for st in &fsstat() {
-            if out.len() == MAX_MOUNTS {
-                break;
-            }
-            if st.f_flags & MNT_LOCAL == 0 {
+        let mut all = Vec::with_capacity(stats.len());
+        for st in &stats {
+            let mnt = cstr_cow(&st.f_mntonname);
+            all.push(mnt.clone().into_owned());
+            if out.len() == MAX_MOUNTS || st.f_flags & MNT_LOCAL == 0 {
                 continue;
             }
-            let mnt = cstr(&st.f_mntonname);
-            let from = cstr(&st.f_mntfromname);
-            let ty = cstr(&st.f_fstypename);
+            let ty = cstr_cow(&st.f_fstypename);
             if ty == "devfs" || ty == "autofs" {
                 continue;
             }
@@ -631,6 +646,7 @@ mod mac {
             if st.f_flags & MNT_DONTBROWSE != 0 && mnt != "/" {
                 continue;
             }
+            let from = cstr_cow(&st.f_mntfromname);
             let Some(dn) = from.strip_prefix("/dev/") else { continue };
             if !dn.starts_with("disk") {
                 continue;
@@ -649,7 +665,7 @@ mod mac {
                 used: st.f_blocks.saturating_sub(st.f_bfree).saturating_mul(bs),
             });
         }
-        out
+        (out, all)
     }
 }
 
