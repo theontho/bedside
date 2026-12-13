@@ -55,17 +55,27 @@ pub fn addr(s: &str) -> io::Result<Addr> {
 
 /// Connect to `addr` (the local socket, `unix:PATH`, or `host[:port]`).
 pub fn connect(addr: &str) -> io::Result<Stream> {
+    connect_timeout(addr, None)
+}
+
+/// Connect to `addr` with an optional timeout covering DNS lookup and TCP connect.
+pub fn connect_timeout(addr: &str, timeout: Option<Duration>) -> io::Result<Stream> {
     let a = self::addr(addr)?;
     // this build's own words for a missing `net` feature
     if !cfg!(feature = "net") && !a.is_local() {
         return Err(io::Error::new(io::ErrorKind::Unsupported, crate::features::NO_NET));
     }
-    bedside_client::transport::connect(&a)
+    bedside_client::transport::connect_timeout(&a, timeout)
 }
 
 /// A connection to `addr` ([`connect`]), before the handshake.
 pub fn open_raw(addr: &str) -> io::Result<Conn> {
     connect(addr).map(Conn::new)
+}
+
+/// A connection to `addr` ([`connect_timeout`]), before the handshake.
+pub fn open_raw_timeout(addr: &str, timeout: Option<Duration>) -> io::Result<Conn> {
+    connect_timeout(addr, timeout).map(Conn::new)
 }
 
 /// A connection to `addr` ([`connect`]) after the hello every connection

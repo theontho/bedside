@@ -30,6 +30,7 @@ mod config;
 mod daemon;
 #[cfg(feature = "storage")]
 mod db;
+mod diag;
 mod discovery;
 mod energy;
 mod features;
@@ -131,11 +132,14 @@ usage: bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (default); -
                                                        run the daemon as a user service (opt-in)
        bedside macos-helper [--socket PATH] [--uid UID] [--gid GID]
                                                        optional read-only root helper (macOS)
+       bedside report-issue [--output PATH] [--json] [--logs N] [--no-redact]
+                                                       collect a redacted diagnostic bundle (metrics,
+                                                       hardware probes, status, logs) for GitHub issues
 
 Every command but import-btop and macos-helper takes --config PATH, --data DIR
-and --socket PATH; the TUI, show, tail, summary, jobs, agents, alerts, ports and
-export also take --host NAME|ADDR and --token. --since and --until take 30m,
-12h, 7d, 2w, 3mo, 1y or a local time (2026-12-01, \"2026-12-01 08:00\"). --tz
+and --socket PATH; the TUI, show, tail, summary, jobs, agents, alerts, ports,
+export and report-issue also take --host NAME|ADDR and --token. --since and
+--until take 30m, 12h, 7d, 2w, 3mo, 1y or a local time (2026-12-01, \"2026-12-01 08:00\"). --tz
 takes local (this machine's zone, the default), host (the host's), UTC, an IANA
 name (Asia/Kolkata) or an offset (+05:30).
 ";
@@ -260,6 +264,9 @@ const OPTIONS: &[(&str, Val)] = &[
     ("--sleep-ms", Val::Num("MS", 0, 3_600_000)),
     ("--uid", Val::Num("UID", 0, U32)),
     ("--gid", Val::Num("GID", 0, U32)),
+    ("--output", Val::Text("PATH")),
+    ("--logs", Val::Num("N", 0, 10_000)),
+    ("--no-redact", Val::Flag),
 ];
 
 /// A command's table: its own options, whether it also takes the common
@@ -310,6 +317,7 @@ const COMMANDS: &[Cmd] = &[
     cmd("token", false, &[], 2),
     cmd("discover", false, &["--json"], 0),
     cmd("service", false, &["--dry-run"], 1),
+    cmd("report-issue", true, &["--output", "--json", "--logs", "--no-redact"], 0),
     Cmd { name: "import-btop", common: false, host: false, own: &["--config", "--from", "--theme", "--dry-run"], args: 0 },
     Cmd { name: "macos-helper", common: false, host: false, own: &["--socket", "--uid", "--gid"], args: 0 },
     // development
@@ -600,6 +608,10 @@ fn main() {
         "bench-jobs" => jobs::bench(&cfg, &args),
         "status" => status::status(&cfg),
         "reload" => status::reload(&cfg),
+        "report-issue" => {
+            let logs_n = args.opt("--logs").and_then(|v| v.parse::<usize>().ok()).unwrap_or(diag::DEFAULT_LOG_LINES);
+            diag::run(&cfg, host, args.opt("--output"), args.flag("--json"), logs_n, args.flag("--no-redact"))
+        }
         #[cfg(feature = "storage")]
         "storage" => status::storage_cmd(&cfg, args.opt("--target"), args.flag("--dry-run")),
         "connect" if args.flag("--stdio") => proto::stdio_bridge(&cfg.socket),
@@ -737,6 +749,10 @@ mod tests {
             "service",
             "macos-helper --socket /var/run/bedside-helper.sock --gid 20",
             "macos-helper --uid 501 --gid 20",
+            "report-issue",
+            "report-issue --output /tmp/diag.md --logs 50 --no-redact",
+            "report-issue --json --host nas --token file:/k",
+            "report-issue --logs 0",
             "prices",
             "prices --defaults",
             "bench-sample -n 3",
@@ -773,6 +789,9 @@ mod tests {
             ("import-btop --data D", "--data does not apply"),
             ("macos-helper --config C", "--config does not apply"),
             ("connect --stdio --json", "--json does not apply"),
+            ("report-issue --since 7d", "--since does not apply"),
+            ("report-issue extra", "unexpected argument 'extra'"),
+            ("report-issue --no-redact=1", "--no-redact takes no value"),
             ("bogus-cmd", "unknown command 'bogus-cmd'"),
             ("status extra", "bedside status: unexpected argument 'extra'"),
             ("service enable now", "unexpected argument 'now'"),
@@ -812,6 +831,8 @@ mod tests {
             ("macos-helper --gid staff", "--gid takes"),
             ("macos-helper --uid 99999999999", "--uid takes"),
             ("bench-sample --sleep-ms soon", "--sleep-ms takes"),
+            ("report-issue --logs abc", "--logs takes a whole number from 0 to 10000"),
+            ("report-issue --logs 99999", "--logs takes a whole number from 0 to 10000"),
             ("fuzz-chunks", "unknown command 'fuzz-chunks'"),
             ("recode A B", "unknown command 'recode'"),
         ];
