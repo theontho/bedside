@@ -1168,6 +1168,9 @@ and decoder; `bedside_proto::agents` reads the `G` answer into types
 | `gpu.<p>` | `gpu.g0=RTX 3090` | one per GPU; `<p>` is the series prefix: `gN` NVIDIA (and Windows DXGI/D3DKMT / macOS `IOAccelerator` GPUs), `aN` AMD, `iN` Intel (`i915`/`xe`), `m0` Apple, `v0` Broadcom V3D (Raspberry Pi) |
 | `gpu_series.<p>` | `gpu_series.a0=amd,a0.u,a0.vram,a0.vramt,a0.pw,a0.t` | one per GPU: its vendor (`nvidia`, `amd`, `intel`, `apple`, `broadcom`, `other`), then the names of its usage (%), memory used and memory total (MiB), power (W) and temperature (°C) series, comma-separated, empty where it has none. Later versions may append fields. Read it instead of guessing names from the prefix letter |
 | `board` | `board=Raspberry Pi 4 Model B Rev 1.2` | Linux: the device tree's model (ARM boards); absent elsewhere |
+| `container` | `1` | Linux: `1` when the daemon detected a container environment (Docker, Kubernetes, Podman, LXC); absent on bare-metal and VM hosts |
+| `cgroup.cpu_quota` | `1.5` | Linux containers: tightest effective cgroup v2 CPU limit in cores (`cpu.max` / `cpuset.cpus.effective`) when strictly below `cores`; absent when unlimited or outside a container |
+| `cgroup.mem_limit` | `2147483648` | Linux containers: tightest effective cgroup v2 `memory.max` in bytes when strictly below host physical RAM; absent when unlimited or outside a container |
 | `if.<name>` | `if.eth0=ether` | interface kind: `ether`, `wifi`, `tailscale` or `vpn` (WireGuard) |
 | `fs.<label>` | `fs.root=/` | mount point of filesystem series `fs.<label>.used`, `.size` and `.avail` (see [Series](#series)); labels hold only letters, digits, `_` and `-` |
 | `fs.<label>.dev` | `fs.nas.dev=sdb,sdc,sdd` | block devices (`d.<d>` series) under the filesystem: the disk of a partition, the slaves of a dm/md device, the member disks of a ZFS pool (Linux) |
@@ -1234,7 +1237,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 
 | series | unit | scale | notes |
 |--------|------|-------|-------|
-| `cpu` | % | 10 | busy, all CPUs |
+| `cpu` | % | 10 | busy, all CPUs (in a CPU-constrained Linux container, normalized to the effective cgroup v2 CPU quota from `cpu.stat`) |
 | `cpu.usr`, `cpu.sys`, `cpu.iow`, `cpu.nice` | % | 1 | split (`iow` Linux only) |
 | `cpu.e`, `cpu.p` | % | 1 | Apple efficiency / performance clusters |
 | `c.N` | % | 1 | per logical CPU |
@@ -1246,7 +1249,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `forks` | /s | 1 | 2 significant digits |
 | `psi.cpu`, `psi.mem`, `psi.io` (+ `.f` for "full") | % | 1 | share of the interval stalled, from PSI totals |
 | `stall.cpu`, `stall.mem`, `stall.io` (+ `.f`) | ms/s | 1 | the same stall time as milliseconds per second (10× the resolution of `psi.*`; Linux) |
-| `mem.total`, `mem.avail`, `mem.used`, `mem.cache` | MiB | 1 | macOS `used` = app + wired + compressed |
+| `mem.total`, `mem.avail`, `mem.used`, `mem.cache` | MiB | 1 | macOS `used` = app + wired + compressed; in a memory-constrained Linux container, derived from cgroup v2 `memory.max`, `memory.current` and `memory.stat` (`used` = `current − inactive_file`, `avail` = `total − used`) |
 | `mem.app`, `mem.wired`, `mem.free` | MiB | 1 | Linux and Windows; on Linux `wired` = SUnreclaim + KernelStack + PageTables + Percpu, `free` = MemFree, `app` = total − available − wired − `zram.mem` (≥ 0) |
 | `mem.comp` | MiB | 1 | macOS compressor; on Linux the compressed size is `zram.mem` |
 | `mem.comp.orig` | MiB | 1 | macOS: what the compressor holds, uncompressed (`total_uncompressed_pages_in_compressor`); the Linux analogue is `zram.orig` |

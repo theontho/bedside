@@ -13,6 +13,7 @@
 //!     pub fn profile(&self) -> Vec<(&'static str, u64)>; // ns per phase
 //! }
 //! ```
+pub mod cgroup;
 pub mod fs;
 pub mod parse;
 

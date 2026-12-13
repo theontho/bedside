@@ -61,7 +61,10 @@ most `concurrency` at once, each over one connection that is closed at the
 end of its pull:
 
 1. The info (`i`): its `proto` must be this build's, and it is kept as the
-   copy's `info` (sampling interval, power parameters, GPU names).
+   copy's `info` (sampling interval, power parameters, GPU names, and any
+   Linux container quota keys such as `container`, `cgroup.cpu_quota` and
+   `cgroup.mem_limit`; when a Linux container has cgroup v2 quotas, the
+   pulled `cpu` and `mem.*` series already reflect those container limits).
 2. A subscription (`s`) for the directory (the series to pull) and one live
    sample, whose time is the host's clock: a bucket is complete when its end
    has passed there (minus two sampling intervals), so a clock that differs

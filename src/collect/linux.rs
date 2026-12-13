@@ -1,6 +1,7 @@
 //! Linux sampler: /proc and /sys through files kept open and re-read with
 //! pread, NVML through dlopen, RAPL directly or through the bedside-rapl
 //! helper. No process is spawned per sample.
+use super::cgroup::{self, ContainerCgroup};
 use super::fs::Fs;
 use super::nvml::{self, Nvml};
 use super::parse::{self, CpuTicks};
@@ -455,6 +456,11 @@ pub struct Linux {
     /// when the under-voltage alarm was last seen set (monotonic ns: a
     /// Pi without a clock battery steps its wall clock at NTP sync)
     uv_last: Option<u64>,
+    /// Linux container cgroup v2 handle (None on bare-metal/VM hosts)
+    cgroup: Option<ContainerCgroup>,
+    /// Host total physical memory in bytes from `/proc/meminfo` (for comparing
+    /// against cgroup v2 `memory.max` in `info()` and `sample_mem()`)
+    host_mem_bytes: u64,
 }
 
 /// gpu_stats timestamp and per-queue runtimes (ns)
@@ -637,6 +643,8 @@ impl Linux {
             v3d: None,
             uv: None,
             uv_last: None,
+            cgroup: ContainerCgroup::detect(),
+            host_mem_bytes: 0,
         };
         l.register_fixed(reg);
         l.read_cpu_name();
@@ -834,6 +842,9 @@ impl Linux {
         // a missing CPU power helper: one stat per candidate, spawn on change
         if self.rapl.retry(now_ns) {
             self.add_rapl(reg);
+        }
+        if let Some(cg) = &mut self.cgroup {
+            cg.reopen_missing();
         }
     }
 
@@ -1126,6 +1137,12 @@ impl Linux {
         }
         let dt = if self.prev_ns != 0 { (now_ns - self.prev_ns) as f64 / 1e9 } else { 0.0 };
         self.shared.dt_s = dt;
+        // CPU frequency, per-core temperatures, and container cgroup v2 limits
+        // refresh every 5 s (limits pick up live `docker update` changes via pread).
+        let medium_tick = self.last_medium.is_none_or(|t| now_ns - t >= MEDIUM_NS);
+        if medium_tick && let Some(cg) = &mut self.cgroup {
+            cg.refresh_limits();
+        }
         let mut buf = std::mem::take(&mut self.buf);
         self.sample_cpu(reg, s, &mut buf, dt);
         self.prof.mark(5, &mut pt);
@@ -1149,9 +1166,6 @@ impl Linux {
                 s.set_f(id, 10, watts);
             }
         }
-        // CPU frequency and per-core temperatures change slowly and some of
-        // their reads cost an IPI per CPU, so they are read every 5 s and held.
-        let medium_tick = self.last_medium.is_none_or(|t| now_ns - t >= MEDIUM_NS);
         if medium_tick {
             self.last_medium = Some(now_ns);
             for (last, f) in self.ct_last.iter_mut().zip(&self.ct_files) {
@@ -1257,21 +1271,21 @@ impl Linux {
         // a failed /proc/stat read must not leave the last busy figure to be
         // counted again in job energy
         self.shared.busy_us = 0.0;
+        let mut host_cores = self.ncores;
+        let mut host_split = None;
+        let mut host_busy_us = 0.0;
         if let Some(text) = read_text(&self.f_stat, buf) {
             let st = parse::parse_stat(text, &mut self.cores_cur);
+            host_cores = st.ncores;
             for i in self.ncores..st.ncores {
                 self.core_ids[i] = reg.add(&format!("c.{i}"), 1);
             }
             if let Some(p) = self.total_prev
                 && let Some(sp) = parse::cpu_split(&p, &st.total)
             {
-                s.set_f(id.cpu, 10, sp.busy);
-                s.set_f(id.usr, 1, sp.usr);
-                s.set_f(id.sys, 1, sp.sys);
-                s.set_f(id.iow, 1, sp.iow);
-                s.set_f(id.nice, 1, sp.nice);
+                host_split = Some(sp);
                 let busy_ticks: f64 = (0..8).filter(|&k| k != 3 && k != 4).map(|k| st.total[k].saturating_sub(p[k]) as f64).sum();
-                self.shared.busy_us = busy_ticks * (1e6 / USER_HZ);
+                host_busy_us = busy_ticks * (1e6 / USER_HZ);
             }
             if st.ncores == self.ncores {
                 let mut busy = [0f64; MAX_CORES];
@@ -1299,6 +1313,37 @@ impl Linux {
                 s.set_f(id.forks, 1, parse::sig(st.forks.saturating_sub(fp) as f64 / dt, 2));
             }
             self.forks_prev = Some(st.forks);
+        }
+        // Always keep `shared.busy_us` host-wide because `src/jobs.rs` uses it
+        // to apportion host-wide RAPL package energy.
+        if host_split.is_some() {
+            self.shared.busy_us = host_busy_us;
+        }
+        // In a container constrained by cgroup v2 `cpu.max` / `cpuset.cpus.effective`,
+        // report overall `cpu` (and `cpu.usr`/`cpu.sys`) against the container's quota
+        // from `cpu.stat`. Always keep `cpu.stat` warm in container mode so dynamic
+        // quota updates take effect without a missed sample.
+        let mut used_cgroup_cpu = false;
+        if let Some(cg) = &mut self.cgroup {
+            let constrained = cg.tracks_cpu_quota(host_cores);
+            let cg_sample = cg.sample_cpu(dt, host_cores);
+            if constrained {
+                used_cgroup_cpu = true;
+                if let Some(c) = cg_sample {
+                    s.set_f(id.cpu, 10, c.busy);
+                    s.set_f(id.usr, 1, c.usr);
+                    s.set_f(id.sys, 1, c.sys);
+                    s.set_f(id.iow, 1, 0.0);
+                    s.set_f(id.nice, 1, 0.0);
+                }
+            }
+        }
+        if !used_cgroup_cpu && let Some(sp) = host_split {
+            s.set_f(id.cpu, 10, sp.busy);
+            s.set_f(id.usr, 1, sp.usr);
+            s.set_f(id.sys, 1, sp.sys);
+            s.set_f(id.iow, 1, sp.iow);
+            s.set_f(id.nice, 1, sp.nice);
         }
         if let Some(v) = read_text_one(&self.f_load, buf).and_then(parse::parse_load) {
             s.set_f(id.load1, 100, v[0]);
@@ -1330,18 +1375,41 @@ impl Linux {
     fn sample_mem(&mut self, s: &mut Sample, buf: &mut [u8], dt: f64) {
         let id = &self.id;
         let mut meminfo = None;
+        let mut host_mem_bytes = 0u64;
+        let mut host_swap_bytes = 0u64;
         if let Some(text) = read_text(&self.f_mem, buf) {
             let m = parse::parse_meminfo(text);
             meminfo = Some(m);
+            host_mem_bytes = m.total.saturating_mul(1024);
+            host_swap_bytes = m.swap_total.saturating_mul(1024);
+            self.host_mem_bytes = host_mem_bytes;
+        }
+        let cg_mem = self.cgroup.as_ref().and_then(|cg| cg.sample_mem(host_mem_bytes, buf));
+        let cg_swap = self.cgroup.as_ref().and_then(|cg| cg.sample_swap(host_swap_bytes));
+        if let Some(cm) = cg_mem {
+            s.set(id.mtotal, cm.total);
+            s.set(id.mavail, cm.avail);
+            s.set(id.mused, cm.used);
+            s.set(id.mcache, cm.cache);
+            s.set(id.mfree, cm.free);
+            s.set(id.mwired, cm.wired);
+            s.set(id.mapp, cm.app);
+        } else if let Some(m) = meminfo {
             let mib = |kb: u64| (kb.saturating_add(512) / 1024) as i64;
             s.set(id.mtotal, mib(m.total));
             s.set(id.mavail, mib(m.available));
             s.set(id.mused, mib(m.total.saturating_sub(m.available)));
             s.set(id.mcache, mib(m.buffers.saturating_add(m.cached).saturating_add(m.sreclaimable)));
-            s.set(id.swtotal, mib(m.swap_total));
-            s.set(id.swused, mib(m.swap_total.saturating_sub(m.swap_free)));
             s.set(id.mfree, mib(m.free));
             s.set(id.mwired, mib(m.wired()));
+        }
+        if let Some((swtotal, swused)) = cg_swap {
+            s.set(id.swtotal, swtotal);
+            s.set(id.swused, swused);
+        } else if let Some(m) = meminfo {
+            let mib = |kb: u64| (kb.saturating_add(512) / 1024) as i64;
+            s.set(id.swtotal, mib(m.swap_total));
+            s.set(id.swused, mib(m.swap_total.saturating_sub(m.swap_free)));
         }
         if let Some(text) = read_text(&self.f_vm, buf) {
             let v = parse::parse_vmstat(text);
@@ -1369,7 +1437,9 @@ impl Linux {
             zram_kb = used >> 10;
         }
         // app = used - wired - compressed (zram), as macOS splits it
-        if let Some(m) = meminfo {
+        if cg_mem.is_none()
+            && let Some(m) = meminfo
+        {
             let app = m.total.saturating_sub(m.available).saturating_sub(m.wired()).saturating_sub(zram_kb);
             s.set(id.mapp, (app.saturating_add(512) / 1024) as i64);
         }
@@ -1577,6 +1647,16 @@ impl Linux {
     pub fn info(&self, out: &mut String) {
         use std::fmt::Write as _;
         out.push_str("os=linux\n");
+        if let Some(cg) = &self.cgroup {
+            out.push_str("container=1\n");
+            let lim = cg.limits();
+            if let Some(cpus) = lim.constrained_cpus(self.ncores) {
+                let _ = writeln!(out, "cgroup.cpu_quota={}", cgroup::format_cpu_quota(cpus));
+            }
+            if let Some(mem) = lim.constrained_mem_bytes(self.host_mem_bytes) {
+                let _ = writeln!(out, "cgroup.mem_limit={mem}");
+            }
+        }
         self.fs.info(out);
         let _ = write!(out, "cpu={}\ncores={}\n", self.cpu_name, self.ncores);
         if let Some(b) = &self.board {

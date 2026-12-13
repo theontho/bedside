@@ -14,7 +14,10 @@ every 30 s):
   stalled ms per second (`stall.*`).
 - Memory split like macOS: app, wired (unreclaimable kernel memory:
   SUnreclaim, kernel stacks, page tables, per-CPU), compressed (zram), cache
-  and free; swap and zram; ZFS ARC.
+  and free; swap and zram; ZFS ARC. Inside a constrained Linux container
+  (Docker, Kubernetes, Podman, LXC), [cgroup v2 quota awareness](#linux-container-and-cgroup-v2-quotas)
+  reflects the container's effective `memory.max` / `cpu.max` limits instead
+  of raw host totals.
 - Devices: disk I/O (read/write rate, busy %), space per filesystem
   (`fs.<label>.used/size`, one entry per device, ZFS pool or APFS container,
   with the disks underneath it), and network rates and totals since boot. Tailscale is reported separately; virtual
@@ -155,3 +158,44 @@ end in `(nvgpu)` to associate the file with that GPU.
 To check your board, run `bedside export --since 1m --metrics g0.u --csv`
 during a GPU workload and compare the trend with `GR3D_FREQ` in
 `tegrastats`. Sampling intervals can differ.
+
+## Linux container and cgroup v2 quotas
+
+When `bedside` runs inside a Linux container (Docker, Kubernetes, Podman, LXC)
+under cgroup v2, raw `/proc/meminfo` and `/proc/stat` still show the host's
+totals. `bedside` detects container environments and walks the container's
+cgroup v2 ancestor chain up to `/sys/fs/cgroup` to find the tightest finite
+limits:
+
+- **Container detection & bare-metal safety**: Container mode activates only
+  when running inside a private cgroup v2 namespace (where `/sys/fs/cgroup`
+  exposes `memory.max` or `cpu.max`, which Linux omits on the host root
+  cgroup), when container markers exist (`/.dockerenv`, `/run/.containerenv`,
+  `/run/systemd/container`, or `container=` in `/proc/1/environ`), or when
+  PID 1's (or `self`'s under `hostPID`) cgroup path carries a container
+  runtime segment (`docker`, `kubepods`, `cri-containerd-`, `crio-`,
+  `libpod-`, `lxc.payload.`, etc.). Bare-metal and VM hosts — even when
+  `bedside` runs inside a resource-limited `bedside.service` or `agents.slice`
+  — never activate container overrides and report raw host metrics unchanged.
+  Inside systemd-managed containers (such as LXC), `/init.scope` and inner
+  service slices are stripped so limits and usage always reflect the container
+  root rather than `bedside.service`.
+- **Memory** (`memory.max`, `memory.current`, `memory.stat`,
+  `memory.swap.max`): When the tightest finite `memory.max` is strictly below
+  host `MemTotal`, `mem.total`, `mem.used` (working set: `memory.current`
+  minus `inactive_file`, matching Docker/Kubernetes accounting), `mem.avail`
+  (`total − used`), `mem.cache`, `mem.free`, `mem.wired`, and `mem.app`
+  reflect the container's cgroup v2 quota and usage. Likewise, a finite
+  `memory.swap.max` (`0` when container swap is disabled) caps `swap.total`
+  and `swap.used`. Unlimited (`max`) falls back to `/proc/meminfo`.
+- **CPU** (`cpu.max`, `cpuset.cpus.effective`, `cpu.stat`): When the tightest
+  effective CPU limit (`min(quota / period, cpuset_cpus)`) is strictly below
+  the host's logical CPU count, `cpu`, `cpu.usr`, and `cpu.sys` are computed
+  from `cpu.stat` `usage_usec` / `user_usec` / `system_usec` deltas normalized
+  to that effective CPU quota (clamped to `0–100 %`). Unlimited (`max`) falls
+  back to `/proc/stat`.
+- **Dynamic updates & metadata**: Pre-opened cgroup files are re-read with
+  `pread` every 5 s so live quota changes (`docker update --memory` / `--cpus`)
+  take effect without restarting the daemon. In container mode, `info`
+  includes `container=1` and, when constrained, `cgroup.cpu_quota` (cores)
+  and `cgroup.mem_limit` (bytes).
