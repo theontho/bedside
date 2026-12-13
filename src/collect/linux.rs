@@ -1314,6 +1314,11 @@ impl Linux {
             }
             self.forks_prev = Some(st.forks);
         }
+        // Always keep `shared.busy_us` host-wide because `src/jobs.rs` uses it
+        // to apportion host-wide RAPL package energy.
+        if host_split.is_some() {
+            self.shared.busy_us = host_busy_us;
+        }
         // In a container constrained by cgroup v2 `cpu.max` / `cpuset.cpus.effective`,
         // report overall `cpu` (and `cpu.usr`/`cpu.sys`) against the container's quota
         // from `cpu.stat`. Always keep `cpu.stat` warm in container mode so dynamic
@@ -1330,7 +1335,6 @@ impl Linux {
                     s.set_f(id.sys, 1, c.sys);
                     s.set_f(id.iow, 1, 0.0);
                     s.set_f(id.nice, 1, 0.0);
-                    self.shared.busy_us = c.usage_us as f64;
                 }
             }
         }
@@ -1340,7 +1344,6 @@ impl Linux {
             s.set_f(id.sys, 1, sp.sys);
             s.set_f(id.iow, 1, sp.iow);
             s.set_f(id.nice, 1, sp.nice);
-            self.shared.busy_us = host_busy_us;
         }
         if let Some(v) = read_text_one(&self.f_load, buf).and_then(parse::parse_load) {
             s.set_f(id.load1, 100, v[0]);

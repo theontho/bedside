@@ -166,19 +166,28 @@ pub fn parse_cgroup_v2_relpath(text: &str) -> Option<String> {
     validate_cgroup_relpath(raw)
 }
 
+fn is_runtime_scope(seg: &str, prefix: &str) -> bool {
+    seg.strip_prefix(prefix).and_then(|s| s.strip_suffix(".scope")).is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// Whether a single cgroup path segment identifies a container runtime scope
-/// or slice (and never a bare-metal systemd service/user slice).
+/// or slice (and never a bare-metal systemd service/user slice such as
+/// `docker-bedside.service`).
 pub fn is_container_cgroup_segment(seg: &str) -> bool {
-    matches!(seg, "docker" | "kubepods" | "lxc" | "containerd" | "podman")
-        || seg.starts_with("docker-")
-        || seg.starts_with("kubepods.")
-        || seg.starts_with("kubepods-")
-        || seg.starts_with("cri-containerd-")
-        || seg.starts_with("crio-")
-        || seg.starts_with("libpod-")
-        || seg.starts_with("lxc.payload.")
-        || seg.starts_with("machine-lxc")
-        || seg.starts_with("machine-rkt")
+    matches!(seg, "docker" | "kubepods" | "lxc" | "containerd" | "podman" | "kubepods.slice")
+        || (seg.starts_with("kubepods-") && seg.ends_with(".slice"))
+        || is_runtime_scope(seg, "docker-")
+        || is_runtime_scope(seg, "cri-containerd-")
+        || is_runtime_scope(seg, "crio-")
+        || is_runtime_scope(seg, "libpod-")
+        || seg.strip_prefix("lxc.payload.").is_some_and(|name| !name.is_empty())
+        || (seg.ends_with(".scope") && (seg.starts_with("machine-lxc") || seg.starts_with("machine-rkt")))
+}
+
+/// Whether normalized cgroup path `ancestor` equals or is a parent directory
+/// of normalized cgroup path `descendant`.
+fn is_cgroup_ancestor(ancestor: &str, descendant: &str) -> bool {
+    ancestor == "/" || descendant == ancestor || (descendant.starts_with(ancestor) && descendant.as_bytes().get(ancestor.len()) == Some(&b'/'))
 }
 
 /// Whether any segment of a normalized cgroup path matches a container runtime.
@@ -270,12 +279,25 @@ pub fn detect_container_cgroup(fs_root: &Path, proc_root: &Path, cgroup_root: &P
     let pid1_rel = std::fs::read_to_string(proc_root.join("1/cgroup")).ok().and_then(|s| parse_cgroup_v2_relpath(&s));
     let self_rel = std::fs::read_to_string(proc_root.join("self/cgroup")).ok().and_then(|s| parse_cgroup_v2_relpath(&s));
 
+    let pid1_trimmed = pid1_rel.as_deref().map(|rel| strip_inner_systemd_slice(strip_init_scope(rel)));
+    let self_trimmed = self_rel.as_deref().map(|rel| strip_inner_systemd_slice(strip_init_scope(rel)));
+    let pid1_contains_self = match (pid1_trimmed.as_deref(), self_rel.as_deref()) {
+        (Some(p1), Some(s)) => is_cgroup_ancestor(p1, s),
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+
     if in_cgroup_ns {
-        if let Some(ref rel) = pid1_rel {
-            let trimmed = strip_inner_systemd_slice(strip_init_scope(rel));
-            if let Some(chain) = resolve_cgroup_ancestors(cgroup_root, &trimmed) {
-                return Some(chain);
-            }
+        if pid1_contains_self
+            && let Some(ref trimmed) = pid1_trimmed
+            && let Some(chain) = resolve_cgroup_ancestors(cgroup_root, trimmed)
+        {
+            return Some(chain);
+        }
+        if let Some(ref trimmed) = self_trimmed
+            && let Some(chain) = resolve_cgroup_ancestors(cgroup_root, trimmed)
+        {
+            return Some(chain);
         }
         return Some(vec![cgroup_root.to_path_buf()]);
     }
@@ -284,13 +306,16 @@ pub fn detect_container_cgroup(fs_root: &Path, proc_root: &Path, cgroup_root: &P
     // evidence so bare-metal hosts never activate container overrides.
 
     // Signal 2: PID 1's cgroup path contains a container runtime segment.
-    if let Some(ref rel) = pid1_rel
+    // Only use PID 1's root when it is an ancestor of `self_rel`; under
+    // Kubernetes `shareProcessNamespace: true` + host cgroupns, PID 1 is the
+    // pause container while bedside lives in a sibling container cgroup.
+    if pid1_contains_self
+        && let Some(ref rel) = pid1_rel
         && has_container_cgroup_segment(rel)
+        && let Some(ref trimmed) = pid1_trimmed
+        && let Some(chain) = resolve_cgroup_ancestors(cgroup_root, trimmed)
     {
-        let trimmed = strip_inner_systemd_slice(strip_init_scope(rel));
-        if let Some(chain) = resolve_cgroup_ancestors(cgroup_root, &trimmed) {
-            return Some(chain);
-        }
+        return Some(chain);
     }
 
     // Signal 3: Standard container markers (`/.dockerenv`, `/run/.containerenv`,
@@ -301,33 +326,30 @@ pub fn detect_container_cgroup(fs_root: &Path, proc_root: &Path, cgroup_root: &P
         || std::fs::read(proc_root.join("1/environ")).ok().is_some_and(|b| has_container_env_var(&b));
 
     if has_marker {
-        if let Some(ref rel) = pid1_rel {
-            let trimmed = strip_inner_systemd_slice(strip_init_scope(rel));
-            if trimmed != "/"
-                && let Some(chain) = resolve_cgroup_ancestors(cgroup_root, &trimmed)
-            {
-                return Some(chain);
-            }
+        if pid1_contains_self
+            && let Some(ref trimmed) = pid1_trimmed
+            && trimmed != "/"
+            && let Some(chain) = resolve_cgroup_ancestors(cgroup_root, trimmed)
+        {
+            return Some(chain);
         }
-        if let Some(ref rel) = self_rel {
-            let trimmed = strip_inner_systemd_slice(strip_init_scope(rel));
-            let allow_self = has_container_cgroup_segment(&trimmed) || (pid1_rel.is_none() && trimmed != "/" && !is_plain_host_slice(&trimmed));
-            if allow_self && let Some(chain) = resolve_cgroup_ancestors(cgroup_root, &trimmed) {
+        if let Some(ref trimmed) = self_trimmed {
+            let allow_self = has_container_cgroup_segment(trimmed) || (!pid1_contains_self && trimmed != "/" && !is_plain_host_slice(trimmed));
+            if allow_self && let Some(chain) = resolve_cgroup_ancestors(cgroup_root, trimmed) {
                 return Some(chain);
             }
         }
         return Some(vec![cgroup_root.to_path_buf()]);
     }
 
-    // Signal 4: `hostPID: true` + `cgroupns=host` (e.g. Kubernetes pod where
-    // PID 1 is host init, while `/proc/self/cgroup` carries a container path).
+    // Signal 4: `hostPID: true` or sibling container (`shareProcessNamespace: true`)
+    // under `cgroupns=host` where `/proc/self/cgroup` carries a container path.
     if let Some(ref rel) = self_rel
         && has_container_cgroup_segment(rel)
+        && let Some(ref trimmed) = self_trimmed
+        && let Some(chain) = resolve_cgroup_ancestors(cgroup_root, trimmed)
     {
-        let trimmed = strip_inner_systemd_slice(strip_init_scope(rel));
-        if let Some(chain) = resolve_cgroup_ancestors(cgroup_root, &trimmed) {
-            return Some(chain);
-        }
+        return Some(chain);
     }
 
     None
@@ -441,9 +463,9 @@ pub fn compute_container_mem(limit_bytes: u64, current_bytes: u64, stat: Option<
         return None;
     }
     let total = bytes_to_mib(limit_bytes);
-    let cur = current_bytes.min(limit_bytes);
     let st = stat.unwrap_or_default();
-    let used_bytes = cur.saturating_sub(st.inactive_file).min(limit_bytes);
+    let used_bytes = current_bytes.saturating_sub(st.inactive_file).min(limit_bytes);
+    let cur = current_bytes.min(limit_bytes);
     let used = bytes_to_mib(used_bytes).min(total);
     let avail = total.saturating_sub(used);
     let free = bytes_to_mib(limit_bytes.saturating_sub(cur)).min(total);
@@ -476,7 +498,6 @@ pub struct ContainerCpu {
     pub busy: f64,
     pub usr: f64,
     pub sys: f64,
-    pub usage_us: u64,
 }
 
 /// Compute container CPU percentages from `prev` -> `cur` `cpu.stat` over `dt_s`
@@ -505,7 +526,7 @@ pub fn compute_container_cpu(prev: parse::CpuStat, cur: parse::CpuStat, dt_s: f6
     } else {
         (0.0, 0.0)
     };
-    Some(ContainerCpu { busy, usr, sys, usage_us: d_usage })
+    Some(ContainerCpu { busy, usr, sys })
 }
 
 /// Format a finite positive CPU core quota cleanly for the `cgroup.cpu_quota`
@@ -525,6 +546,31 @@ fn open_file(path: &Path) -> Option<File> {
 fn pread_str<'a>(f: &Option<File>, buf: &'a mut [u8]) -> Option<&'a str> {
     let bytes = pread_one(f.as_ref()?, buf)?;
     std::str::from_utf8(bytes).ok()
+}
+
+/// Read an entire kernfs file via `pread` up to `max_bytes`, returning `None`
+/// if the file exceeds `max_bytes` so callers never parse truncated CPU lists.
+fn pread_untruncated_utf8(f: &File, max_bytes: usize) -> Option<String> {
+    const SMALL: usize = 512;
+    if max_bytes < SMALL {
+        let mut buf = vec![0u8; max_bytes + 1];
+        let bytes = pread_all(f, &mut buf)?;
+        if bytes.len() > max_bytes {
+            return None;
+        }
+        return std::str::from_utf8(bytes).ok().map(str::to_string);
+    }
+    let mut small = [0u8; SMALL];
+    let bytes = pread_all(f, &mut small)?;
+    if bytes.len() < SMALL {
+        return std::str::from_utf8(bytes).ok().map(str::to_string);
+    }
+    let mut big = vec![0u8; max_bytes + 1];
+    let bytes = pread_all(f, &mut big)?;
+    if bytes.len() > max_bytes {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok().map(str::to_string)
 }
 
 struct AncestorFiles {
@@ -621,9 +667,10 @@ impl ContainerCgroup {
                 lim.cpu_max = Some(lim.cpu_max.map_or(v, |cur| cur.min(v)));
             }
         }
-        let mut cpuset_buf = [0u8; 256];
-        if let Some(s) = pread_str(&self.f_cpuset_eff, &mut cpuset_buf) {
-            lim.cpuset_cpus = parse_cpuset_count(s);
+        if let Some(f) = &self.f_cpuset_eff
+            && let Some(s) = pread_untruncated_utf8(f, 65_536)
+        {
+            lim.cpuset_cpus = parse_cpuset_count(&s);
         }
         self.limits = lim;
     }
@@ -829,12 +876,17 @@ mod tests {
         assert_eq!(m.used + m.avail, m.total);
         assert_eq!(m.app + m.wired, m.used);
 
-        // Transient overcharge (current > limit) is clamped safely without underflow
+        // Transient overcharge (current > limit) subtracts inactive_file BEFORE clamping
         let over = compute_container_mem(512 << 20, 600 << 20, None).unwrap();
         assert_eq!(over.total, 512);
         assert_eq!(over.used, 512);
         assert_eq!(over.avail, 0);
         assert_eq!(over.free, 0);
+        let over_cached = compute_container_mem(512 << 20, 600 << 20, Some(MemoryStat { inactive_file: 100 << 20, ..Default::default() })).unwrap();
+        assert_eq!(over_cached.total, 512);
+        assert_eq!(over_cached.used, 500);
+        assert_eq!(over_cached.avail, 12);
+        assert_eq!(over_cached.free, 0);
 
         // Skew where inactive_file > current does not underflow
         let skew = compute_container_mem(512 << 20, 100 << 20, Some(MemoryStat { inactive_file: 200 << 20, ..Default::default() })).unwrap();
@@ -862,7 +914,6 @@ mod tests {
         assert!((res.busy - 50.0).abs() < 1e-9);
         assert!((res.usr - 37.5).abs() < 1e-9);
         assert!((res.sys - 12.5).abs() < 1e-9);
-        assert_eq!(res.usage_us, 1_000_000);
 
         // Fractional quota (0.5 cores): 500_000 us over 1 s = 100%
         let frac = compute_container_cpu(p, parse::CpuStat { usage_us: 10_500_000, user_us: 7_500_000, system_us: 3_000_000 }, 1.0, 0.5).unwrap();
@@ -906,11 +957,73 @@ mod tests {
         assert!(detect_container_cgroup(&fs_root, &proc_root, &cg_root).is_none());
         assert!(ContainerCgroup::detect_at(&fs_root, &proc_root, &cg_root).is_none());
 
-        // Also test user agents.slice on bare metal
+        // Also test user agents.slice and host service names prefixed like runtimes
         put(&proc_root, "self/cgroup", "0::/user.slice/user-1000.slice/agents.slice/agent-1.scope\n");
         put(&cg_root, "user.slice/user-1000.slice/agents.slice/memory.max", &(4u64 << 30).to_string());
         put(&cg_root, "user.slice/user-1000.slice/agents.slice/agent-1.scope/cpu.max", "100000 100000\n");
         assert!(detect_container_cgroup(&fs_root, &proc_root, &cg_root).is_none());
+
+        for svc in [
+            "/system.slice/docker-bedside.service",
+            "/system.slice/docker-1234.service",
+            "/system.slice/crio-monitor.service",
+            "/system.slice/libpod-helper.service",
+            "/system.slice/kubepods-exporter.service",
+        ] {
+            assert!(!has_container_cgroup_segment(svc), "host service {svc} must not match");
+        }
+        put(&proc_root, "self/cgroup", "0::/system.slice/docker-bedside.service\n");
+        put(&cg_root, "system.slice/docker-bedside.service/memory.max", &(256u64 << 20).to_string());
+        assert!(detect_container_cgroup(&fs_root, &proc_root, &cg_root).is_none());
+    }
+
+    #[test]
+    fn k8s_share_process_namespace_samples_self_container_not_pause() {
+        for with_marker in [false, true] {
+            let tmp = crate::store::TmpDir::new("cg-sharepid");
+            let fs_root = tmp.0.join("root");
+            let proc_root = tmp.0.join("proc");
+            let cg_root = tmp.0.join("cgroup");
+            std::fs::create_dir_all(&fs_root).unwrap();
+            if with_marker {
+                put(&fs_root, ".dockerenv", "");
+            }
+            let pod = "kubepods.slice/kubepods-burstable.slice/pod-123";
+            put(&proc_root, "1/cgroup", &format!("0::/{pod}/cri-containerd-aaaa1111.scope\n"));
+            put(&proc_root, "self/cgroup", &format!("0::/{pod}/cri-containerd-bbbb2222.scope\n"));
+            put(&cg_root, &format!("{pod}/memory.max"), &(4u64 << 30).to_string());
+            put(&cg_root, &format!("{pod}/cri-containerd-aaaa1111.scope/memory.max"), &(64u64 << 20).to_string());
+            put(&cg_root, &format!("{pod}/cri-containerd-bbbb2222.scope/memory.max"), &(2u64 << 30).to_string());
+            put(&cg_root, &format!("{pod}/cri-containerd-bbbb2222.scope/cpu.max"), "150000 100000\n");
+
+            let cg = ContainerCgroup::detect_at(&fs_root, &proc_root, &cg_root).unwrap();
+            assert_eq!(cg.limits().mem_max, Some(2u64 << 30), "with_marker={with_marker}");
+            assert_eq!(cg.limits().cpu_max, Some(1.5), "with_marker={with_marker}");
+        }
+    }
+
+    #[test]
+    fn sparse_cpuset_list_is_read_completely_and_truncation_is_rejected() {
+        let tmp = crate::store::TmpDir::new("cg-cpuset");
+        let fs_root = tmp.0.join("root");
+        let proc_root = tmp.0.join("proc");
+        let cg_root = tmp.0.join("cgroup");
+        std::fs::create_dir_all(&fs_root).unwrap();
+        put(&proc_root, "1/cgroup", "0::/\n");
+        put(&proc_root, "self/cgroup", "0::/\n");
+        put(&cg_root, "memory.max", "max\n");
+        // 256 even CPUs (0,2,4,...,510) = 969 bytes (> 256 and > 512 fast-path buffer)
+        let sparse: String = (0..256).map(|i| (i * 2).to_string()).collect::<Vec<_>>().join(",");
+        assert!(sparse.len() > 512);
+        put(&cg_root, "cpuset.cpus.effective", &format!("{sparse}\n"));
+
+        let cg = ContainerCgroup::detect_at(&fs_root, &proc_root, &cg_root).unwrap();
+        assert_eq!(cg.limits().cpuset_cpus, Some(256));
+
+        // Explicit truncation check when file exceeds cap
+        let f = File::open(cg_root.join("cpuset.cpus.effective")).unwrap();
+        assert!(pread_untruncated_utf8(&f, 256).is_none());
+        assert!(pread_untruncated_utf8(&f, sparse.len() + 1).is_some());
     }
 
     #[test]
