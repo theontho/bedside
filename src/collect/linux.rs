@@ -827,6 +827,11 @@ impl Linux {
             let ids = super::net_ids(reg, &name);
             self.nets.push(NetState { name, kind, ids, prev: None, seen: true });
         }
+        for n in &mut self.nets {
+            if !n.seen {
+                n.prev = None;
+            }
+        }
     }
 
     fn scan_temps(&mut self, reg: &mut Registry) {
