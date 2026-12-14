@@ -95,7 +95,9 @@ struct AmdState {
     apu: bool,
     busy: Option<File>,
     vram: Option<File>,
+    vram_last: Option<i64>,
     gtt: Option<File>,
+    gtt_last: Option<i64>,
     power: Option<File>,
     metrics: Option<File>,
     temp: Option<File>,
@@ -222,6 +224,99 @@ fn sample_intel_gpu(g: &mut IntelGpuState, s: &mut Sample, dt: f64) {
     }
     if let (Some(id), Some(v)) = (g.id_sm, g.freq_mhz.as_ref().and_then(read_u64)) {
         s.set(id, v.min(i64::MAX as u64) as i64);
+    }
+}
+
+/// Wi-Fi signal and noise of the first associated wireless interface
+/// (wifi.rssi / wifi.noise, as macOS reports them through its helper),
+/// refreshed on `slow_tick` (10 s) and held in between; cleared if Wi-Fi
+/// disappears on a refresh.
+fn sample_wifi(w: &mut WifiState, reg: &mut Registry, s: &mut Sample, slow_tick: bool) {
+    if slow_tick {
+        let mut b = [0u8; 1024];
+        w.last = read_text_one(&w.file, &mut b).and_then(parse::parse_wireless).map(|(_, level, noise)| {
+            if w.ids.is_none() {
+                w.ids = Some([reg.add("wifi.rssi", 1), reg.add("wifi.noise", 1)]);
+            }
+            (level.round() as i64, noise.map(|n| n.round() as i64))
+        });
+    }
+    if let (Some(ids), Some((level, noise))) = (w.ids, w.last) {
+        s.set(ids[0], level);
+        if let Some(n) = noise {
+            s.set(ids[1], n);
+        }
+    }
+}
+
+/// Extract rounded GPU temperature (°C) and busy percentage (0..=100) from an
+/// amdgpu `gpu_metrics` v2.1+ table (`format_revision == 2`,
+/// `content_revision >= 1`), where `temperature_gfx` is in centi-Celsius at
+/// offset 4 and `average_gfx_activity` is in centi-percent at offset 28.
+fn amd_metrics_v2_temp_busy(b: &[u8]) -> (Option<i64>, Option<i64>) {
+    if b.len() < 64 || b[2] != 2 || b[3] == 0 {
+        return (None, None);
+    }
+    let rd = |off: usize| u16::from_le_bytes([b[off], b[off + 1]]);
+    let raw_t = rd(4);
+    let raw_u = rd(28);
+    let temp = (raw_t > 0 && raw_t != 0xFFFF).then(|| (i64::from(raw_t) + 50) / 100);
+    let busy = (raw_u <= 10_000).then(|| (i64::from(raw_u) + 50) / 100);
+    (temp, busy)
+}
+
+fn sample_amd_gpu(a: &mut AmdState, s: &mut Sample, medium_tick: bool) {
+    if medium_tick {
+        a.vram_last = a.vram.as_ref().and_then(read_u64).map(|v| (v >> 20) as i64);
+        a.gtt_last = a.gtt.as_ref().and_then(read_u64).map(|v| (v >> 20) as i64);
+    }
+    if let Some(v) = a.vram_last {
+        s.set(a.ids[1], v);
+    }
+    s.set(a.ids[2], (a.vram_total >> 20) as i64);
+    if let Some(v) = a.gtt_last {
+        s.set(a.ids[3], v);
+    }
+    s.set(a.ids[4], (a.gtt_total >> 20) as i64);
+
+    let mut busy = None;
+    let mut temp = None;
+    let mut pw = None;
+    if a.apu
+        && let Some(f) = &a.metrics
+    {
+        let mut mb = [0u8; 512];
+        let bytes = pread_one(f, &mut mb).unwrap_or(&[]);
+        if let Some(sp) = parse::parse_gpu_metrics_v2(bytes) {
+            pw = sp.socket;
+            s.set_f(a.ids[6], 10, sp.cpu);
+            match sp.gfx {
+                Some(gfx) => {
+                    s.set_f(a.ids[8], 10, gfx);
+                    s.set_f(a.ids[7], 10, (sp.soc - gfx).max(0.0));
+                }
+                None => s.set_f(a.ids[7], 10, sp.soc),
+            }
+            (temp, busy) = amd_metrics_v2_temp_busy(bytes);
+        }
+    }
+    if busy.is_none() {
+        busy = a.busy.as_ref().and_then(read_u64).map(|v| v.min(i64::MAX as u64) as i64);
+    }
+    if temp.is_none() {
+        temp = a.temp.as_ref().and_then(read_temp);
+    }
+    if pw.is_none() {
+        pw = a.power.as_ref().and_then(read_u64).map(|v| v as f64 / 1e6);
+    }
+    if let Some(v) = busy {
+        s.set(a.ids[0], v);
+    }
+    if let Some(v) = temp {
+        s.set(a.ids[9], v);
+    }
+    if let Some(v) = pw {
+        s.set_f(a.ids[5], 10, v);
     }
 }
 
@@ -370,9 +465,8 @@ pub struct Linux {
     /// `sensors::hwmon_sig` at the last rescan (None: not scanned yet)
     hw_sig: Option<Vec<(String, u64)>>,
     /// /proc/net/wireless: wifi.rssi and wifi.noise (dBm), registered once a
-    /// wireless interface reports a level
-    f_wifi: Option<File>,
-    wifi_ids: Option<[u32; 2]>,
+    /// wireless interface reports a level, refreshed every 10 s on `slow_tick`.
+    wifi: WifiState,
     /// device-tree board name (ARM boards: "Raspberry Pi 4 Model B Rev 1.2")
     board: Option<String>,
     /// Broadcom V3D (Raspberry Pi 4/5): gpu_stats, reusable queue buffers, v0.u id
@@ -387,6 +481,12 @@ pub struct Linux {
     /// Host total physical memory in bytes from `/proc/meminfo` (for comparing
     /// against cgroup v2 `memory.max` in `info()` and `sample_mem()`)
     host_mem_bytes: u64,
+}
+
+struct WifiState {
+    file: Option<File>,
+    ids: Option<[u32; 2]>,
+    last: Option<(i64, Option<i64>)>,
 }
 
 /// Broadcom V3D `gpu_stats` state with reusable per-queue runtime buffers
@@ -437,6 +537,7 @@ const ORIN_GPU: &str = "Orin (nvgpu)";
 
 /// The platform bus links to each bound device regardless of its address
 /// or nesting under host1x. Never guess between multiple integrated GPUs.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 fn jetson_load(drivers: &Path) -> Option<File> {
     let mut device = None;
     for driver in ["gk20a", "nvgpu"] {
@@ -455,6 +556,7 @@ fn jetson_load(drivers: &Path) -> Option<File> {
 
 /// Only a single nvgpu entry may use the platform counter. A discrete
 /// GPU can precede it in NVML's enumeration.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 fn jetson_index<'a>(names: impl Iterator<Item = &'a str>) -> Option<usize> {
     let mut integrated = names.enumerate().filter(|(_, name)| name.ends_with("(nvgpu)"));
     let (index, _) = integrated.next()?;
@@ -566,8 +668,7 @@ impl Linux {
             batt_file: None,
             batt_last: None,
             hw_sig: None,
-            f_wifi: open("/proc/net/wireless"),
-            wifi_ids: None,
+            wifi: WifiState { file: open("/proc/net/wireless"), ids: None, last: None },
             board: None,
             v3d: None,
             uv: None,
@@ -769,13 +870,16 @@ impl Linux {
                 self.scan_v3d(reg, &drm_cards);
             }
         }
-        self.jetson_load = jetson_load(Path::new("/sys/bus/platform/drivers")).and_then(|load| {
-            let id = match &self.nv {
-                Some(nv) => self.nv_ids[jetson_index((0..nv.n()).map(|i| nv.dev_name(i)))?][0],
-                None => reg.add("g0.u", 1),
-            };
-            Some((id, load))
-        });
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.jetson_load = jetson_load(Path::new("/sys/bus/platform/drivers")).and_then(|load| {
+                let id = match &self.nv {
+                    Some(nv) => self.nv_ids[jetson_index((0..nv.n()).map(|i| nv.dev_name(i)))?][0],
+                    None => reg.add("g0.u", 1),
+                };
+                Some((id, load))
+            });
+        }
         self.scan_sensors(reg, hw_changed);
         // a missing CPU power helper: one stat per candidate, spawn on change
         if self.rapl.retry(now_ns) {
@@ -1014,7 +1118,9 @@ impl Linux {
                 apu: vram_total <= 2 << 30,
                 busy: open(format!("{dev}/gpu_busy_percent")),
                 vram: open(format!("{dev}/mem_info_vram_used")),
+                vram_last: None,
                 gtt: open(format!("{dev}/mem_info_gtt_used")),
+                gtt_last: None,
                 metrics: open(format!("{dev}/gpu_metrics")),
                 power: None,
                 temp: None,
@@ -1151,7 +1257,7 @@ impl Linux {
                 }
             }
         }
-        self.sample_wifi(reg, s);
+        sample_wifi(&mut self.wifi, reg, s, slow_tick);
         self.prof.mark(0, &mut pt);
 
         if self.rapl.mode != Mode::None {
@@ -1162,7 +1268,7 @@ impl Linux {
 
         self.sample_nvml(s, slow_tick, medium_tick);
         self.prof.mark(2, &mut pt);
-        self.sample_amd(s);
+        self.sample_amd(s, medium_tick);
         self.sample_intel(s, dt);
         self.prof.mark(3, &mut pt);
 
@@ -1180,18 +1286,7 @@ impl Linux {
         self.prev_ns = now_ns;
     }
 
-    /// Wi-Fi signal and noise of the first associated wireless interface
-    /// (wifi.rssi / wifi.noise, as macOS reports them through its helper).
-    fn sample_wifi(&mut self, reg: &mut Registry, s: &mut Sample) {
-        let mut b = [0u8; 1024];
-        let Some(text) = read_text_one(&self.f_wifi, &mut b) else { return };
-        let Some((_, level, noise)) = parse::parse_wireless(text) else { return };
-        let ids = *self.wifi_ids.get_or_insert_with(|| [reg.add("wifi.rssi", 1), reg.add("wifi.noise", 1)]);
-        s.set(ids[0], level.round() as i64);
-        if let Some(n) = noise {
-            s.set(ids[1], n.round() as i64);
-        }
-    }
+    // Wi-Fi is sampled via `sample_wifi(&mut self.wifi, reg, s, slow_tick)` below.
 
     fn sample_cpu(&mut self, reg: &mut Registry, s: &mut Sample, buf: &mut [u8], dt: f64) {
         let id = &self.id;
@@ -1473,45 +1568,9 @@ impl Linux {
         }
     }
 
-    fn sample_amd(&mut self, s: &mut Sample) {
-        for a in &self.amd {
-            if let Some(v) = a.busy.as_ref().and_then(read_u64) {
-                s.set(a.ids[0], v.min(i64::MAX as u64) as i64);
-            }
-            if let Some(v) = a.vram.as_ref().and_then(read_u64) {
-                s.set(a.ids[1], (v >> 20) as i64);
-            }
-            s.set(a.ids[2], (a.vram_total >> 20) as i64);
-            if let Some(v) = a.gtt.as_ref().and_then(read_u64) {
-                s.set(a.ids[3], (v >> 20) as i64);
-            }
-            s.set(a.ids[4], (a.gtt_total >> 20) as i64);
-            if let Some(v) = a.temp.as_ref().and_then(read_temp) {
-                s.set(a.ids[9], v);
-            }
-            let mut pw = a.power.as_ref().and_then(read_u64).map(|v| v as f64 / 1e6);
-            if a.apu
-                && let Some(f) = &a.metrics
-            {
-                let mut mb = [0u8; 512];
-                let bytes = pread_one(f, &mut mb).unwrap_or(&[]);
-                if let Some(sp) = parse::parse_gpu_metrics_v2(bytes) {
-                    if let Some(sock) = sp.socket {
-                        pw = Some(sock);
-                    }
-                    s.set_f(a.ids[6], 10, sp.cpu);
-                    match sp.gfx {
-                        Some(gfx) => {
-                            s.set_f(a.ids[8], 10, gfx);
-                            s.set_f(a.ids[7], 10, (sp.soc - gfx).max(0.0));
-                        }
-                        None => s.set_f(a.ids[7], 10, sp.soc),
-                    }
-                }
-            }
-            if let Some(v) = pw {
-                s.set_f(a.ids[5], 10, v);
-            }
+    fn sample_amd(&mut self, s: &mut Sample, medium_tick: bool) {
+        for a in &mut self.amd {
+            sample_amd_gpu(a, s, medium_tick);
         }
     }
 
@@ -1887,6 +1946,164 @@ mod tests {
         assert_eq!(net_kind_at(&tmp.0, "tailscale0"), Some("tailscale"));
         assert_eq!(net_kind_at(&tmp.0, "wg0"), Some("vpn"));
         assert_eq!(net_kind_at(&tmp.0, "lo"), None);
+    }
+
+    #[test]
+    fn wifi_throttles_to_slow_tick_and_clears_when_gone() {
+        let tmp = crate::store::TmpDir::new("wifi");
+        let path = tmp.0.join("wireless");
+        let hdr = "Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE\n face | tus | link level noise |  nwid  crypt   frag  retry   misc | beacon | 22\n";
+        std::fs::write(&path, format!("{hdr} wlan0: 0000   70.  -42.  -95.       0      0      0      0      0        0\n")).unwrap();
+        let mut reg = Registry::new();
+        let mut w = WifiState { file: open(&path), ids: None, last: None };
+        let mut s = Sample::new();
+
+        let step = |w: &mut WifiState, reg: &mut Registry, s: &mut Sample, slow: bool| {
+            s.reset(reg.count(), sys::now());
+            sample_wifi(w, reg, s, slow);
+            let get = |n: &str| reg.find(n).map(|id| s.get(id)).filter(|&v| v != crate::codec::MISSING);
+            (get("wifi.rssi"), get("wifi.noise"))
+        };
+
+        // First slow_tick reads and caches
+        assert_eq!(step(&mut w, &mut reg, &mut s, true), (Some(-42), Some(-95)));
+
+        // Non-slow ticks reuse cached value without re-reading the file
+        std::fs::write(&path, format!("{hdr} wlan0: 0000   50.  -61.  -92.       0      0      0      0      0        0\n")).unwrap();
+        assert_eq!(step(&mut w, &mut reg, &mut s, false), (Some(-42), Some(-95)));
+
+        // Next slow_tick picks up the new reading
+        assert_eq!(step(&mut w, &mut reg, &mut s, true), (Some(-61), Some(-92)));
+
+        // Disconnecting clears the cached reading on slow_tick (after holding until then)
+        std::fs::write(&path, hdr).unwrap();
+        assert_eq!(step(&mut w, &mut reg, &mut s, false), (Some(-61), Some(-92)));
+        assert_eq!(step(&mut w, &mut reg, &mut s, true), (None, None));
+        assert_eq!(step(&mut w, &mut reg, &mut s, false), (None, None));
+    }
+
+    #[test]
+    fn amd_throttles_vram_gtt_and_prefers_apu_gpu_metrics() {
+        let tmp = crate::store::TmpDir::new("amd");
+        let root = &tmp.0;
+        put(root, "busy", "12\n");
+        put(root, "vram", &(512u64 << 20).to_string());
+        put(root, "gtt", &(256u64 << 20).to_string());
+        put(root, "temp", "41000\n");
+        put(root, "power", "15000000\n");
+
+        let mut reg = Registry::new();
+        let make_ids = |reg: &mut Registry, apu: bool| -> [u32; 10] {
+            let p = if apu { "a1" } else { "a0" };
+            let mut ids = [0u32; 10];
+            for (k, n) in ["u", "vram", "vramt", "gtt", "gttt", "pw", "", "", "", "t"].iter().enumerate() {
+                if !n.is_empty() {
+                    ids[k] = reg.add(&format!("{p}.{n}"), if k == 5 { 10 } else { 1 });
+                }
+            }
+            if apu {
+                ids[5] = reg.add("p.apu", 10);
+                ids[6] = reg.add("p.apu.cpu", 10);
+                ids[7] = reg.add("p.apu.soc", 10);
+                ids[8] = reg.add("p.apu.gfx", 10);
+            }
+            ids
+        };
+
+        // 1. Discrete GPU: vram/gtt held between medium_ticks; busy/temp/power live every tick
+        let mut dgpu = AmdState {
+            apu: false,
+            busy: open(root.join("busy")),
+            vram: open(root.join("vram")),
+            vram_last: None,
+            gtt: open(root.join("gtt")),
+            gtt_last: None,
+            power: open(root.join("power")),
+            metrics: None,
+            temp: open(root.join("temp")),
+            vram_total: 8 << 30,
+            gtt_total: 16 << 30,
+            ids: make_ids(&mut reg, false),
+        };
+        let mut s = Sample::new();
+        s.reset(reg.count(), sys::now());
+        sample_amd_gpu(&mut dgpu, &mut s, true);
+        assert_eq!(s.get(dgpu.ids[0]), 12);
+        assert_eq!(s.get(dgpu.ids[1]), 512);
+        assert_eq!(s.get(dgpu.ids[2]), 8192);
+        assert_eq!(s.get(dgpu.ids[3]), 256);
+        assert_eq!(s.get(dgpu.ids[4]), 16384);
+        assert_eq!(s.get(dgpu.ids[5]), 150);
+        assert_eq!(s.get(dgpu.ids[9]), 41);
+
+        put(root, "busy", "34\n");
+        put(root, "vram", &(1024u64 << 20).to_string());
+        put(root, "gtt", &(512u64 << 20).to_string());
+        put(root, "temp", "49000\n");
+        put(root, "power", "22000000\n");
+        s.reset(reg.count(), sys::now());
+        sample_amd_gpu(&mut dgpu, &mut s, false);
+        assert_eq!(s.get(dgpu.ids[0]), 34);
+        assert_eq!(s.get(dgpu.ids[1]), 512);
+        assert_eq!(s.get(dgpu.ids[3]), 256);
+        assert_eq!(s.get(dgpu.ids[5]), 220);
+        assert_eq!(s.get(dgpu.ids[9]), 49);
+
+        s.reset(reg.count(), sys::now());
+        sample_amd_gpu(&mut dgpu, &mut s, true);
+        assert_eq!(s.get(dgpu.ids[1]), 1024);
+        assert_eq!(s.get(dgpu.ids[3]), 512);
+
+        // 2. APU with gpu_metrics v2.2: temp/busy/socket power come from gpu_metrics,
+        // skipping redundant sysfs reads; falls back to sysfs when fields are 0xFFFF.
+        let mut gm = [0u8; 80];
+        gm[2] = 2;
+        gm[3] = 2;
+        gm[4..6].copy_from_slice(&5460u16.to_le_bytes()); // 54.6 C -> 55
+        gm[28..30].copy_from_slice(&6740u16.to_le_bytes()); // 67.4 % -> 67
+        gm[40..42].copy_from_slice(&18u16.to_le_bytes()); // 18 W
+        gm[42..44].copy_from_slice(&6000u16.to_le_bytes());
+        gm[44..46].copy_from_slice(&5000u16.to_le_bytes());
+        gm[46..48].copy_from_slice(&3000u16.to_le_bytes());
+        std::fs::write(root.join("gpu_metrics"), gm).unwrap();
+
+        let mut apu = AmdState {
+            apu: true,
+            busy: open(root.join("busy")),
+            vram: open(root.join("vram")),
+            vram_last: None,
+            gtt: open(root.join("gtt")),
+            gtt_last: None,
+            power: open(root.join("power")),
+            metrics: open(root.join("gpu_metrics")),
+            temp: open(root.join("temp")),
+            vram_total: 512 << 20,
+            gtt_total: 8 << 30,
+            ids: make_ids(&mut reg, true),
+        };
+        s.reset(reg.count(), sys::now());
+        sample_amd_gpu(&mut apu, &mut s, true);
+        assert_eq!(s.get(apu.ids[0]), 67);
+        assert_eq!(s.get(apu.ids[9]), 55);
+        assert_eq!(s.get(apu.ids[5]), 180);
+        assert_eq!(s.get(apu.ids[6]), 60);
+        assert_eq!(s.get(apu.ids[7]), 20);
+        assert_eq!(s.get(apu.ids[8]), 30);
+
+        // Unsupported temp/busy/socket in gpu_metrics (0xFFFF) fall back to sysfs
+        gm[4..6].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        gm[28..30].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        gm[40..42].copy_from_slice(&0u16.to_le_bytes());
+        std::fs::write(root.join("gpu_metrics"), gm).unwrap();
+        s.reset(reg.count(), sys::now());
+        sample_amd_gpu(&mut apu, &mut s, false);
+        assert_eq!(s.get(apu.ids[0]), 34);
+        assert_eq!(s.get(apu.ids[9]), 49);
+        assert_eq!(s.get(apu.ids[5]), 220);
+
+        // v2.0 (content_revision == 0) has a different header layout -> (None, None)
+        gm[3] = 0;
+        assert_eq!(amd_metrics_v2_temp_busy(&gm), (None, None));
     }
 
     /// Live check on a real host: `cargo test sample_live -- --ignored --nocapture`.

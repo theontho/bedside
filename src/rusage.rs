@@ -72,26 +72,6 @@ impl ProcTable {
         self.procs.sort_unstable_by_key(|p| (p.ppid, p.pid));
         true
     }
-
-    /// Snapshot the macOS process table, passing `(pid, ppid, start_us, p_comm)`
-    /// for each entry directly from `kinfo_proc` without per-pid `proc_name`
-    /// syscalls.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn visit_comm(&mut self, mut f: impl FnMut(i32, i32, u64, &[u8])) -> bool {
-        const KP: usize = 648;
-        const P_COMM: usize = 243;
-        const MAXCOMLEN: usize = 16;
-        let Some(len) = self.load_raw() else { return false };
-        let rd32 = |r: &[u8], o: usize| i32::from_le_bytes(r[o..o + 4].try_into().unwrap());
-        for r in self.raw[..len].as_chunks::<KP>().0 {
-            let sec = i64::from_le_bytes(r[0..8].try_into().unwrap());
-            let usec = rd32(r, 8);
-            let comm_raw = &r[P_COMM..P_COMM + MAXCOMLEN];
-            let end = comm_raw.iter().position(|&b| b == 0).unwrap_or(MAXCOMLEN);
-            f(rd32(r, 40), rd32(r, 560), (sec.max(0) as u64) * 1_000_000 + usec.max(0) as u64, &comm_raw[..end]);
-        }
-        true
-    }
 }
 
 /// proc_pid_rusage reader (macOS): v6 for energy, v4 before macOS 14.
