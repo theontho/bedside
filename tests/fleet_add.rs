@@ -318,7 +318,7 @@ fn encrypted_tcp_token_flows_and_unauthenticated_rejection() {
     // 5. Inline `--token "NAME SECRET"` writes a private mode-0600 key file under keys/inline-box.
     let ok_inline = bedside_cmd(dir, &["fleet", "add", "--name", "inline-box", "--addr", &addr, "--token", &key_line, "--yes"]).output().unwrap();
     assert!(ok_inline.status.success(), "{}", text(&ok_inline));
-    let saved_key = dir.join("keys/inline-box");
+    let saved_key = dir.join("keys").join("inline-box");
     assert!(saved_key.exists());
     #[cfg(unix)]
     assert_eq!(std::fs::metadata(&saved_key).unwrap().permissions().mode() & 0o777, 0o600);

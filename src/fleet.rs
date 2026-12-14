@@ -356,11 +356,40 @@ fn parse_ssh_shell_opt(raw: Option<&str>) -> Result<Option<SshShell>, String> {
 }
 
 /// Default path for storing an inline token for `host_name`: `<config_dir>/keys/<host_name>`.
-fn default_key_path(config_path: &Path, host_name: &str) -> (PathBuf, String) {
-    let base = config_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+/// Relative `config_path` values are resolved against the current directory so
+/// the persisted `file:` spec works regardless of working directory.
+fn default_key_path(config_path: &Path, host_name: &str) -> io::Result<(PathBuf, String)> {
+    let abs_cfg = resolve_abs_path(config_path)?;
+    let base = abs_cfg.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let path = base.join("keys").join(host_name);
     let spec = format_file_token_spec(&path);
-    (path, spec)
+    Ok((path, spec))
+}
+
+/// Resolve `path` against the current working directory if relative, and
+/// collapse `.` / `..` segments without requiring the target to exist yet.
+fn resolve_abs_path(path: &Path) -> io::Result<PathBuf> {
+    let joined = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir()?.join(path) };
+    let mut out = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(std::path::Component::Normal(_))) {
+                    out.pop();
+                } else if !out.is_absolute() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    Ok(out)
+}
+
+/// Expand `~/` and normalize any relative path to an absolute filesystem path.
+fn expand_and_resolve_path(raw: &str) -> io::Result<PathBuf> {
+    resolve_abs_path(Path::new(&config::expand(raw)))
 }
 
 /// Format a `file:...` token spec, collapsing `$HOME/` to `~/` when it round-trips
@@ -391,15 +420,92 @@ fn existing_sections(cfg: &Config, name: &str) -> Vec<&'static str> {
     out
 }
 
+/// RAII guard that suppresses stdin terminal echo while reading a secret and
+/// always restores the previous terminal mode on drop.
+#[cfg(unix)]
+struct EchoGuard {
+    fd: libc::c_int,
+    saved: libc::termios,
+}
+
+#[cfg(unix)]
+impl EchoGuard {
+    fn disable() -> Option<Self> {
+        let fd = libc::STDIN_FILENO;
+        // SAFETY: isatty/tcgetattr/tcsetattr on stdin with a valid termios buffer.
+        unsafe {
+            if libc::isatty(fd) == 0 {
+                return None;
+            }
+            let mut saved: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(fd, &mut saved) != 0 {
+                return None;
+            }
+            let mut next = saved;
+            next.c_lflag &= !libc::ECHO;
+            if libc::tcsetattr(fd, libc::TCSANOW, &next) != 0 {
+                return None;
+            }
+            Some(Self { fd, saved })
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for EchoGuard {
+    fn drop(&mut self) {
+        // SAFETY: restoring previously saved termios attributes on stdin.
+        unsafe {
+            let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved);
+        }
+    }
+}
+
+#[cfg(windows)]
+struct EchoGuard {
+    handle: crate::win::ffi::HANDLE,
+    saved: u32,
+}
+
+#[cfg(windows)]
+impl EchoGuard {
+    fn disable() -> Option<Self> {
+        use crate::win::ffi::*;
+        // SAFETY: querying and updating stdin console mode with valid pointers.
+        unsafe {
+            let handle = GetStdHandle(STD_INPUT_HANDLE);
+            let mut saved = 0u32;
+            if GetConsoleMode(handle, &mut saved) == 0 {
+                return None;
+            }
+            if SetConsoleMode(handle, saved & !ENABLE_ECHO_INPUT) == 0 {
+                return None;
+            }
+            Some(Self { handle, saved })
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for EchoGuard {
+    fn drop(&mut self) {
+        // SAFETY: restoring previously saved console mode on stdin.
+        unsafe {
+            let _ = crate::win::ffi::SetConsoleMode(self.handle, self.saved);
+        }
+    }
+}
+
 /// Helper for interactive prompts over any `BufRead` / `Write`.
 struct Prompter<R, W> {
     r: R,
     w: W,
+    suppress_secret_echo: bool,
 }
 
 impl<R: BufRead, W: Write> Prompter<R, W> {
-    fn new(r: R, w: W) -> Self {
-        Self { r, w }
+    fn new(r: R, w: W, suppress_secret_echo: bool) -> Self {
+        Self { r, w, suppress_secret_echo }
     }
 
     fn prompt(&mut self, label: &str) -> io::Result<String> {
@@ -407,6 +513,28 @@ impl<R: BufRead, W: Write> Prompter<R, W> {
         self.w.flush()?;
         let mut line = String::new();
         let n = self.r.read_line(&mut line)?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "aborted (end of input)"));
+        }
+        Ok(line.trim().to_string())
+    }
+
+    /// Prompt for potentially secret input (inline `NAME SECRET` or token spec),
+    /// suppressing terminal echo on real TTYs so secrets never appear in
+    /// terminal output or scrollback.
+    fn prompt_secret(&mut self, label: &str) -> io::Result<String> {
+        write!(self.w, "{label}")?;
+        self.w.flush()?;
+        let guard = if self.suppress_secret_echo { EchoGuard::disable() } else { None };
+        let mut line = String::new();
+        let res = self.r.read_line(&mut line);
+        let had_guard = guard.is_some();
+        drop(guard);
+        if had_guard {
+            let _ = writeln!(self.w);
+            let _ = self.w.flush();
+        }
+        let n = res?;
         if n == 0 {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "aborted (end of input)"));
         }
@@ -434,8 +562,8 @@ impl<R: BufRead, W: Write> Prompter<R, W> {
 fn load_token_file<R: BufRead, W: Write>(raw_path: &str, interactive: bool, dry_run: bool, io: &mut Prompter<R, W>) -> io::Result<(String, Key)> {
     #[cfg(not(unix))]
     let _ = (interactive, dry_run, io);
-    let expanded = PathBuf::from(config::expand(raw_path));
-    let spec = format!("file:{raw_path}");
+    let expanded = expand_and_resolve_path(raw_path)?;
+    let spec = format_file_token_spec(&expanded);
     match load_private_key_file(&expanded) {
         Ok(key) => Ok((spec, key)),
         #[cfg(unix)]
@@ -511,7 +639,7 @@ fn resolve_tcp_auth<R: BufRead, W: Write>(
         }
     }
     loop {
-        let raw = io.prompt("Token (file:PATH, env:VAR, path to key file, or paste 'NAME SECRET'): ")?;
+        let raw = io.prompt_secret("Token (input hidden; file:PATH, env:VAR, path to key file, or paste 'NAME SECRET'): ")?;
         if raw.is_empty() {
             writeln!(io.w, "A token is required for encrypted TCP.")?;
             continue;
@@ -567,11 +695,13 @@ fn parse_token_arg<R: BufRead, W: Write>(
     let (path, spec) = match opts.token_file.as_deref() {
         Some(tf) => {
             let tf = tf.strip_prefix("file:").unwrap_or(tf);
-            (PathBuf::from(config::expand(tf)), format!("file:{tf}"))
+            let abs = expand_and_resolve_path(tf)?;
+            let spec = format_file_token_spec(&abs);
+            (abs, spec)
         }
         None => {
             let hint = opts.name.as_deref().unwrap_or(&key.name);
-            default_key_path(config_path, hint)
+            default_key_path(config_path, hint)?
         }
     };
     Ok(TcpAuth::Inline { spec, path, key })
@@ -651,7 +781,7 @@ where
     V: Fn(&Transport) -> Result<VerifiedHost, String>,
 {
     let interactive = is_tty && !opts.yes;
-    let mut io = Prompter::new(reader, writer);
+    let mut io = Prompter::new(reader, writer, interactive);
 
     // 1. Validate upfront options and mutually exclusive combinations.
     if opts.addr.is_some() && opts.ssh.is_some() {
@@ -735,7 +865,7 @@ where
     if let Transport::Tcp { auth: TcpAuth::Inline { spec, path, .. }, .. } = &mut transport
         && opts.token_file.is_none()
     {
-        let (p, s) = default_key_path(&config_path, &host_name);
+        let (p, s) = default_key_path(&config_path, &host_name)?;
         *path = p;
         *spec = s;
     }
@@ -948,6 +1078,7 @@ fn build_plan(cfg: &Config, config_path: &Path, host_name: &str, transport: &Tra
             };
             text = config::set_keys(&text, "hosts", &[(host_name, Some(val.clone()))]);
             summary_lines.push(format!("[hosts] {host_name} = {val}"));
+            clear_superseded_collector_conn(cfg, &mut text, host_name, &mut summary_lines);
             if let TcpAuth::Inline { path, key, .. } = auth {
                 key_write = Some((path.clone(), key.clone()));
             }
@@ -959,11 +1090,17 @@ fn build_plan(cfg: &Config, config_path: &Path, host_name: &str, transport: &Tra
             let val = format!("\"{}\"", toml::escape(raw));
             text = config::set_keys(&text, "hosts", &[(host_name, Some(val.clone()))]);
             summary_lines.push(format!("[hosts] {host_name} = {val}"));
+            clear_superseded_collector_conn(cfg, &mut text, host_name, &mut summary_lines);
             if add_collector {
                 apply_collector_update(cfg, &mut text, host_name, true, &mut summary_lines, &mut collector_note);
             }
         }
         Transport::Ssh { target, shell, bin } => {
+            if cfg.hosts.iter().any(|h| h.name == host_name) {
+                text = config::set_keys(&text, "hosts", &[(host_name, None)]);
+                text = prune_empty_section(&text, "hosts");
+                summary_lines.push(format!("removed superseded [hosts] {host_name}"));
+            }
             let sec = format!("collector.host.{host_name}");
             let mut kvs: Vec<(&str, Option<String>)> = vec![
                 ("ssh", Some(format!("\"{}\"", toml::escape(target)))),
@@ -996,6 +1133,54 @@ fn build_plan(cfg: &Config, config_path: &Path, host_name: &str, transport: &Tra
     config::apply(&mut check, &text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("generated config is invalid: {e}")))?;
 
     Ok(Plan { config_path: config_path.to_path_buf(), new_config: text, key_write, host_name: host_name.to_string(), summary_lines, collector_note, is_ssh })
+}
+
+/// When replacing an alias with a `[hosts]` entry (TCP or local socket), remove
+/// superseded connection overrides from `[collector.host.NAME]` while keeping
+/// per-host retention settings (`retention_1m`, `retention_15m`) intact.
+fn clear_superseded_collector_conn(cfg: &Config, text: &mut String, host_name: &str, summary_lines: &mut Vec<String>) {
+    let Some(ch) = cfg.collector.per_host.iter().find(|h| h.name == host_name) else {
+        return;
+    };
+    let has_conn = !ch.ssh.is_empty() || ch.ssh_shell.is_some() || !ch.ssh_bin.is_empty() || !ch.addr.is_empty() || !ch.token.is_empty();
+    if !has_conn {
+        return;
+    }
+    let sec = format!("collector.host.{host_name}");
+    *text = config::set_keys(text, &sec, &[("ssh", None), ("ssh_shell", None), ("ssh_bin", None), ("addr", None), ("token", None)]);
+    *text = prune_empty_section(text, &sec);
+    summary_lines.push(format!("cleared superseded connection keys in [{sec}]"));
+}
+
+/// Remove `[section]` header line(s) if no key/value pairs remain in that section.
+fn prune_empty_section(text: &str, section: &str) -> String {
+    let has_pairs = toml::lines(text).any(|l| l.section == section && matches!(l.kind, toml::Kind::Pair(_, _)));
+    if has_pairs {
+        return text.to_string();
+    }
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    let mut out: Vec<&str> = Vec::new();
+    for l in toml::lines(body).filter(|_| !text.is_empty()) {
+        if matches!(l.kind, toml::Kind::Header) && l.section == section {
+            continue;
+        }
+        if l.text.trim().is_empty() && out.last().is_some_and(|prev| prev.trim().is_empty()) {
+            continue;
+        }
+        out.push(l.text);
+    }
+    while out.first().is_some_and(|l| l.trim().is_empty()) {
+        out.remove(0);
+    }
+    while out.last().is_some_and(|l| l.trim().is_empty()) {
+        out.pop();
+    }
+    if out.is_empty() {
+        return String::new();
+    }
+    let mut res = out.join("\n");
+    res.push('\n');
+    res
 }
 
 fn apply_collector_update(
@@ -1169,7 +1354,7 @@ mod tests {
         assert!(text_out.contains("dry run: nothing written"), "{text_out}");
         assert!(!text_out.contains(&bedside_proto::auth::hex(&SAMPLE_SECRET)), "secret leaked: {text_out}");
         assert!(!cfg_path.exists());
-        assert!(!dir.0.join("keys/nas").exists());
+        assert!(!dir.0.join("keys").join("nas").exists());
 
         // 2. Real run writes mode-0600 key file and valid config.toml.
         let mut out = Vec::new();
@@ -1182,7 +1367,7 @@ mod tests {
             ..AddOpts::default()
         };
         run_add_with_io(&cfg, opts, false, Cursor::new(Vec::new()), &mut out, |_| Ok(fake_verified("nas", "linux"))).unwrap();
-        let key_path = dir.0.join("keys/nas");
+        let key_path = dir.0.join("keys").join("nas");
         assert!(key_path.exists());
         #[cfg(unix)]
         {
@@ -1198,7 +1383,11 @@ mod tests {
         assert_eq!(reloaded.hosts[0].name, "nas");
         assert_eq!(reloaded.hosts[0].addr, "nas.ts.net:7777");
         assert_eq!(reloaded.hosts[0].token, format!("file:{}", key_path.display()));
-        assert!(reloaded.collector.on());
+        if cfg!(feature = "collector") {
+            assert!(reloaded.collector.on());
+        } else {
+            assert!(std::fs::read_to_string(&cfg_path).unwrap().contains("[collector]\nenabled = true"));
+        }
     }
 
     #[cfg(feature = "net")]
@@ -1244,8 +1433,12 @@ mod tests {
         assert_eq!(reloaded.hosts.len(), 1);
         assert_eq!(reloaded.hosts[0].name, "gpu-box");
         assert_eq!(reloaded.hosts[0].addr, "gpu-box.ts.net:7777");
-        assert!(reloaded.collector.on());
-        assert!(dir.0.join("keys/gpu-box").exists());
+        if cfg!(feature = "collector") {
+            assert!(reloaded.collector.on());
+        } else {
+            assert!(std::fs::read_to_string(&cfg_path).unwrap().contains("[collector]\nenabled = true"));
+        }
+        assert!(dir.0.join("keys").join("gpu-box").exists());
     }
 
     #[cfg(feature = "net")]
@@ -1323,5 +1516,88 @@ mod tests {
         let reloaded = config::load(Some(cfg_path.to_str().unwrap())).unwrap();
         let ch = reloaded.collector.per_host.iter().find(|h| h.name == "winbox").unwrap();
         assert_eq!(ch.ssh_bin, r"C:\Tools\bedside.exe");
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn force_transport_switch_clears_superseded_connection_settings_and_keeps_retention() {
+        let dir = TmpDir::new("fleet-add-switch");
+        let cfg_path = dir.0.join("config.toml");
+
+        // Start with an SSH host that also has custom collector retention.
+        let initial = "\
+[collector]
+enabled = true
+
+[collector.host.box]
+ssh = \"alice@box.lan\"
+ssh_shell = \"posix\"
+ssh_bin = \"/usr/local/bin/bedside\"
+retention_1m = \"30d\"
+retention_15m = \"1y\"
+";
+        std::fs::write(&cfg_path, initial).unwrap();
+        let cfg = config::load(Some(cfg_path.to_str().unwrap())).unwrap();
+
+        // 1. Replace SSH with TCP (`--force`): [hosts] gets TCP, [collector.host.box]
+        // loses ssh/ssh_shell/ssh_bin while keeping retention_1m/retention_15m.
+        let mut out = Vec::new();
+        let opts = AddOpts { name: Some("box".into()), addr: Some("10.0.0.5:7777".into()), no_auth: true, force: true, yes: true, ..AddOpts::default() };
+        run_add_with_io(&cfg, opts, false, Cursor::new(Vec::new()), &mut out, |_| Ok(fake_verified("box", "linux"))).unwrap();
+        let after_tcp = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(after_tcp.contains("box = \"10.0.0.5:7777\""), "{after_tcp}");
+        assert!(!after_tcp.contains("ssh ="), "{after_tcp}");
+        assert!(!after_tcp.contains("ssh_shell ="), "{after_tcp}");
+        assert!(!after_tcp.contains("ssh_bin ="), "{after_tcp}");
+        assert!(after_tcp.contains("retention_1m = \"30d\""), "{after_tcp}");
+        assert!(after_tcp.contains("retention_15m = \"1y\""), "{after_tcp}");
+
+        let reloaded = config::load(Some(cfg_path.to_str().unwrap())).unwrap();
+        assert_eq!(reloaded.hosts.len(), 1);
+        let ch = reloaded.collector.per_host.iter().find(|h| h.name == "box").unwrap();
+        assert!(ch.ssh.is_empty() && ch.ssh_shell.is_none() && ch.ssh_bin.is_empty());
+        assert_eq!(ch.m1_retention, Some(30 * 86400));
+        assert_eq!(ch.m15_retention, Some(365 * 86400));
+
+        // 2. Replace TCP back with SSH (`--force`): old [hosts] entry is removed
+        // (and empty [hosts] section pruned) while [collector.host.box] keeps retention.
+        let mut out = Vec::new();
+        let opts = AddOpts { name: Some("box".into()), ssh: Some("bob@box2.lan".into()), force: true, yes: true, ..AddOpts::default() };
+        run_add_with_io(&reloaded, opts, false, Cursor::new(Vec::new()), &mut out, |_| Ok(fake_verified("box", "linux"))).unwrap();
+        let after_ssh = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(!after_ssh.contains("[hosts]"), "{after_ssh}");
+        assert!(!after_ssh.contains("10.0.0.5:7777"), "{after_ssh}");
+        assert!(after_ssh.contains("ssh = \"bob@box2.lan\""), "{after_ssh}");
+        assert!(after_ssh.contains("retention_1m = \"30d\""), "{after_ssh}");
+
+        let reloaded2 = config::load(Some(cfg_path.to_str().unwrap())).unwrap();
+        assert!(reloaded2.hosts.is_empty());
+        let ch2 = reloaded2.collector.per_host.iter().find(|h| h.name == "box").unwrap();
+        assert_eq!(ch2.ssh, "bob@box2.lan");
+        assert_eq!(ch2.m1_retention, Some(30 * 86400));
+
+        // 3. Replacing an SSH host without retention removes the empty [collector.host.NAME] header.
+        std::fs::write(&cfg_path, "[collector.host.solo]\nssh = \"solo.lan\"\n").unwrap();
+        let cfg3 = config::load(Some(cfg_path.to_str().unwrap())).unwrap();
+        let mut out = Vec::new();
+        let opts = AddOpts { name: Some("solo".into()), addr: Some("10.0.0.9:7777".into()), no_auth: true, force: true, yes: true, ..AddOpts::default() };
+        run_add_with_io(&cfg3, opts, false, Cursor::new(Vec::new()), &mut out, |_| Ok(fake_verified("solo", "linux"))).unwrap();
+        let after_solo = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(!after_solo.contains("[collector.host.solo]"), "{after_solo}");
+        assert!(after_solo.contains("solo = \"10.0.0.9:7777\""), "{after_solo}");
+    }
+
+    #[test]
+    fn relative_token_and_config_paths_normalize_to_absolute_or_home() {
+        let cwd = std::env::current_dir().unwrap();
+        let abs = resolve_abs_path(Path::new("./sub/../keys/nas")).unwrap();
+        assert_eq!(abs, cwd.join("keys").join("nas"));
+        assert!(abs.is_absolute());
+
+        let (key_path, spec) = default_key_path(Path::new("./bedside-rel.toml"), "nas").unwrap();
+        assert!(key_path.is_absolute(), "{key_path:?}");
+        let raw_spec_path = spec.strip_prefix("file:").unwrap();
+        assert!(raw_spec_path.starts_with("~/") || Path::new(raw_spec_path).is_absolute(), "persisted token spec must not be cwd-relative: {spec}");
+        assert_eq!(PathBuf::from(config::expand(raw_spec_path)), key_path);
     }
 }
