@@ -63,7 +63,7 @@ const MEM_NAMES_MAC: [&str; 4] = ["app", "wired", "comp", "cache"];
 
 const MEM_NAMES_LINUX: [&str; 4] = ["used", "kernel", "zram", "cache"];
 
-pub(super) fn mem_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, graphs: &mut GraphZones) {
+pub(super) fn mem_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut Hits, graphs: &mut GraphZones) {
     let d = &st.dir;
     let in_ = box_(cx, s, r, cx.th.mem_box, BOX_MEM, "mem");
     if in_.r.w < 8 || in_.r.h == 0 {
@@ -88,7 +88,7 @@ pub(super) fn mem_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, graphs: &mu
         return;
     };
     if st.mem_split {
-        return mem_split(st, s, r, in_, total, graphs);
+        return mem_split(st, s, r, in_, total, hits, graphs);
     }
     let inks = mem_inks(cx);
     let MemParts { mut v, free, comp: comp_name } = mem_parts(d, total, false);
@@ -192,7 +192,7 @@ pub(super) fn mem_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, graphs: &mu
     graphs.add(mg.r.x, mg.r.y, mg.r.w, mg.r.h, GraphKind::Mem);
     if let Some(col) = st.hover_col(GraphKind::Mem, mg.r.w) {
         graph::draw_crosshair(s, mg.r.x, mg.r.y, mg.r.h, col, cx.th.hi_fg, cx.o.graph_symbol);
-        draw_mem_stacked_hover(st, cx, s, r, mg.r.w, col, [&app_s, &wired, &comp, &cache_s], total);
+        draw_mem_stacked_hover(st, cx, s, r, mg.r.w, col, [&app_s, &wired, &comp, &cache_s], total, hits, graphs);
     }
     if let Some((src, top, label)) = press
         && ph > 0
@@ -214,7 +214,7 @@ pub(super) fn mem_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, graphs: &mu
         graphs.add(in_.r.x, in_.r.y + y, in_.r.w, ph, GraphKind::MemPress);
         if let Some(col) = st.hover_col(GraphKind::MemPress, in_.r.w) {
             graph::draw_crosshair(s, in_.r.x, in_.r.y + y, ph, col, cx.th.hi_fg, cx.o.graph_symbol);
-            draw_mem_press_hover(st, cx, s, r, in_.r.w, col, label, &src);
+            draw_mem_press_hover(st, cx, s, r, in_.r.w, col, label, &src, hits, graphs);
         }
     }
 }
@@ -247,6 +247,14 @@ impl Src for ArcShift<'_> {
     fn at(&self, n: usize, i: usize) -> Option<f32> {
         let b = self.base.at(n, i)?;
         let moved = match (self.arc.at(n, i), self.app.at(n, i)) {
+            (Some(a), Some(p)) => a.min(p).max(0.0),
+            _ => 0.0,
+        };
+        Some(if self.add { b + moved } else { (b - moved).max(0.0) })
+    }
+    fn zoom_at(&self, bucket: usize) -> Option<f32> {
+        let b = self.base.zoom_at(bucket)?;
+        let moved = match (self.arc.zoom_at(bucket), self.app.zoom_at(bucket)) {
             (Some(a), Some(p)) => a.min(p).max(0.0),
             _ => 0.0,
         };
@@ -355,7 +363,7 @@ fn mem_grad(cx: &Ctx, series: &str) -> Grad {
 }
 
 /// mem_graphs = "split": one labelled history per kind.
-fn mem_split(st: &State, s: &mut Screen, box_r: Rect, in_: Reg, total: f64, graphs: &mut GraphZones) {
+fn mem_split(st: &State, s: &mut Screen, box_r: Rect, in_: Reg, total: f64, hits: &mut Hits, graphs: &mut GraphZones) {
     let cx = in_.cx;
     let d = &st.dir;
     let mac = st.info.get("os") == Some("macos");
@@ -385,7 +393,7 @@ fn mem_split(st: &State, s: &mut Screen, box_r: Rect, in_: Reg, total: f64, grap
             graphs.add(in_.r.x, in_.r.y + y + 1, in_.r.w, per - 1, kind);
             if let Some(col) = st.hover_col(kind, in_.r.w) {
                 graph::draw_crosshair(s, in_.r.x, in_.r.y + y + 1, per - 1, col, cx.th.hi_fg, cx.o.graph_symbol);
-                draw_mem_split_hover(st, cx, s, box_r, in_.r.w, col, label, &src, total);
+                draw_mem_split_hover(st, cx, s, box_r, in_.r.w, col, label, &src, total, hits, graphs);
             }
         } else {
             let y = 1 + i;
@@ -404,7 +412,7 @@ fn mem_split(st: &State, s: &mut Screen, box_r: Rect, in_: Reg, total: f64, grap
                 graphs.add(in_.r.x + gx, in_.r.y + y, gw, 1, kind);
                 if let Some(col) = st.hover_col(kind, gw) {
                     graph::draw_crosshair(s, in_.r.x + gx, in_.r.y + y, 1, col, cx.th.hi_fg, cx.o.graph_symbol);
-                    draw_mem_split_hover(st, cx, s, box_r, gw, col, label, &src, total);
+                    draw_mem_split_hover(st, cx, s, box_r, gw, col, label, &src, total, hits, graphs);
                 }
             }
             in_.text_r(s, in_.r.w, y, &val, PLAIN);

@@ -114,7 +114,7 @@ pub(super) fn disk_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut
     // all disks present in series directory
     let disks: Vec<&str> = d.disks().map(|(_, dev)| dev).collect();
     if st.disk_io_mode && !disks.is_empty() {
-        disk_io_graphs(st, s, r, in_, &disks, graphs);
+        disk_io_graphs(st, s, r, in_, &disks, hits, graphs);
         return;
     }
     const MAX_ENTS: usize = 24;
@@ -209,12 +209,12 @@ pub(super) fn disk_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut
         }
         let g = in_.sub(0, y, in_.r.w, e.rows(mode));
         y += e.rows(mode);
-        disk_entry(st, s, r, g, e, ei, mode, graphs);
+        disk_entry(st, s, r, g, e, ei, mode, hits, graphs);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn disk_entry(st: &State, s: &mut Screen, box_r: Rect, g: Reg, e: &DiskEnt, ei: usize, mode: usize, graphs: &mut GraphZones) {
+fn disk_entry(st: &State, s: &mut Screen, box_r: Rect, g: Reg, e: &DiskEnt, ei: usize, mode: usize, hits: &mut Hits, graphs: &mut GraphZones) {
     let cx = g.cx;
     let w = g.r.w;
     let lw = ulen(&e.label).clamp(4, 12);
@@ -225,7 +225,7 @@ fn disk_entry(st: &State, s: &mut Screen, box_r: Rect, g: Reg, e: &DiskEnt, ei: 
         // name ■■■■ 45% 420G/1.9T   (or: name IO ⣀⣤ ▼1M ▲2M 12%)
         g.text(s, 0, 0, label, cx.title_st());
         if e.kind == DiskKind::Bare {
-            return io_line(st, s, box_r, g, lw + 1, e, ei, true, graphs);
+            return io_line(st, s, box_r, g, lw + 1, e, ei, true, hits, graphs);
         }
         let tail = sf!(40, "{}/{}", cx.mib(e.used), cx.mib(e.size));
         let mx = lw + 1;
@@ -264,7 +264,7 @@ fn disk_entry(st: &State, s: &mut Screen, box_r: Rect, g: Reg, e: &DiskEnt, ei: 
     let mut y = 1;
     // IO row (modes 3 and 4)
     if (mode >= 3 || e.kind == DiskKind::Bare) && e.has_io && y < g.r.h {
-        io_line(st, s, box_r, g.sub(0, y, w, 1), 0, e, ei, false, graphs);
+        io_line(st, s, box_r, g.sub(0, y, w, 1), 0, e, ei, false, hits, graphs);
         y += 1;
     }
     if e.kind == DiskKind::Bare {
@@ -290,7 +290,7 @@ fn disk_entry(st: &State, s: &mut Screen, box_r: Rect, g: Reg, e: &DiskEnt, ei: 
 
 /// " IO% ⣀⣀⣤⣶" (and with `rates`: "▼1M ▲2M 12%" at the end).
 #[allow(clippy::too_many_arguments)]
-fn io_line(st: &State, s: &mut Screen, box_r: Rect, g: Reg, x0: usize, e: &DiskEnt, ei: usize, rates: bool, graphs: &mut GraphZones) {
+fn io_line(st: &State, s: &mut Screen, box_r: Rect, g: Reg, x0: usize, e: &DiskEnt, ei: usize, rates: bool, hits: &mut Hits, graphs: &mut GraphZones) {
     let cx = g.cx;
     let w = g.r.w;
     let tail = if rates {
@@ -326,13 +326,15 @@ fn io_line(st: &State, s: &mut Screen, box_r: Rect, g: Reg, x0: usize, e: &DiskE
                 &e.ms,
                 rd_scaled.as_ref().map(|x| x as &dyn Src),
                 wr_scaled.as_ref().map(|x| x as &dyn Src),
+                hits,
+                graphs,
             );
         }
     }
 }
 
 /// Mirrored Read ▲ / Write ▼ throughput graphs per disk (`I` toggle / `io_mode`).
-fn disk_io_graphs(st: &State, s: &mut Screen, box_r: Rect, in_: Reg, disks: &[&str], graphs: &mut GraphZones) {
+fn disk_io_graphs(st: &State, s: &mut Screen, box_r: Rect, in_: Reg, disks: &[&str], hits: &mut Hits, graphs: &mut GraphZones) {
     let cx = in_.cx;
     let d = &st.dir;
     let th = cx.th;
@@ -381,7 +383,7 @@ fn disk_io_graphs(st: &State, s: &mut Screen, box_r: Rect, in_: Reg, disks: &[&s
         if let Some(col) = st.hover_col(kind, g.r.w) {
             graph::draw_crosshair(s, g.r.x, g.r.y + 1, gh, col, cx.th.hi_fg, cx.o.graph_symbol);
             let util_src = track(st, &sf!(96, "d.{dev}.u"));
-            draw_disk_io_hover(st, cx, s, box_r, g.r.w, col, &lbl, &rd_src, &wr_src, &util_src);
+            draw_disk_io_hover(st, cx, s, box_r, g.r.w, col, &lbl, &rd_src, &wr_src, &util_src, hits, graphs);
         }
     }
 }
@@ -524,7 +526,7 @@ pub(super) fn net_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut 
     graphs.add(in_.r.x, in_.r.y, gw, gh_total, GraphKind::Net);
     if let Some(col) = st.hover_col(GraphKind::Net, gw) {
         graph::draw_crosshair(s, in_.r.x, in_.r.y, gh_total, col, cx.th.hi_fg, cx.o.graph_symbol);
-        draw_net_hover(st, cx, s, r, gw, col, rx_src, tx_src);
+        draw_net_hover(st, cx, s, r, gw, col, rx_src, tx_src, hits, graphs);
     }
     let rx = pinned.map_or_else(|| der.rx.unwrap_or(0.0), |ifn| d.get(&sf!(96, "n.{ifn}.rx")).unwrap_or(0.0) * 1024.0);
     let tx = pinned.map_or_else(|| der.tx.unwrap_or(0.0), |ifn| d.get(&sf!(96, "n.{ifn}.tx")).unwrap_or(0.0) * 1024.0);

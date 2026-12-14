@@ -2167,7 +2167,7 @@ fn hover_exact_sample_lookup_braille_block_tty_and_gaps() {
 fn graph_hover_crosshair_and_exact_readouts_live_and_zoomed() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
-    st.last_t = 1_700_003_600;
+    st.last_t = sys::now();
     st.interval_s = 1;
     // Populate distinct, verifiable values at the rightmost column (newest sample)
     // and an older column across CPU, GPU, Memory, Network, Power (+ parts), and Disks.
@@ -2384,4 +2384,102 @@ fn graph_hover_narrow_mobile_and_dev_bar_never_clip() {
             assert_eq!(s.clipped, 0, "hover clipped on {z:?} at {w}x{h}");
         }
     }
+}
+
+#[test]
+fn graph_hover_review_edge_cases_zoom_bucket_staleness_scroll_hits_and_sumsrc() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    st.hosts.push(Host { name: "h2".into(), addr: "127.0.0.1:9999".into(), token: String::new() });
+
+    // 1. Zoomed peak source bucket: 40 buckets mapped to 20 subcolumns.
+    // Slot 19 covers buckets [38, 39]; bucket 38 has peak CPU 90% and CPU=100W/GPU=0W,
+    // while bucket 39 has CPU 20% and CPU=0W/GPU=100W (same total 100W, or lower 90W).
+    st.mode = Mode::H1;
+    st.z.n = 40;
+    st.z.start = 1_700_000_000;
+    st.z.end = 1_700_003_600; // 90s per bucket
+    st.z.cpu[..40].fill(10.0);
+    st.z.cpu[38] = 90.0;
+    st.z.cpu[39] = 20.0;
+    st.z.watts[..40].fill(50.0);
+    st.z.watts[38] = 100.0;
+    st.z.watts[39] = 100.0;
+    for (name, zv) in st.tracks.names.iter().zip(st.tracks.z.iter_mut()) {
+        zv.clear();
+        zv.resize(40, 0.0);
+        if name == "p.pkg" {
+            zv[38] = 100.0;
+            zv[39] = 0.0;
+        } else if name == "g0.pw" {
+            zv[38] = 0.0;
+            zv[39] = 100.0;
+        }
+    }
+    let cpu_src = BSrc::Zoom(&st.z.cpu[..40]);
+    let b_cpu = hover::zoom_bucket_at(&st, &[&cpu_src], 20, 19);
+    assert_eq!(b_cpu, Some(38), "peak bucket 38 must be selected over lower bucket 39");
+    let ts_38 = hover::sample_time_label(&st, &Ctx::DEFAULT, 20, 19, b_cpu, false);
+    let tm_38 = sys::local_tm(st.z.start + (3600 * (2 * 38 + 1)) / (2 * 40));
+    assert_eq!(&*ts_38, &format!("{:02}:{:02}:{:02}", tm_38.hour, tm_38.min, tm_38.sec));
+
+    // Power breakdown in zoomed mode must come from the SAME bucket (never 100W CPU + 100W GPU for 100W total).
+    let mut s = Screen::default();
+    s.resize(160, 50);
+    st.draw(&mut s);
+    let pz = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::Power).expect("power zone");
+    // Hover rightmost column: slot covers bucket 38 & 39; bucket 38 (CPU 100W, GPU 0W) is chosen consistently.
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", pz.x + pz.w, pz.y + 1).as_bytes()));
+    st.draw(&mut s);
+    let txt = screen_lines(&s).join("\n");
+    assert!(txt.contains("↯100W") && !(txt.contains("CPU 100W") && txt.contains("GPU 100W")), "consistent zoomed power breakdown:\n{txt}");
+
+    // 2. Stale / cached live host: newest sample from 3 minutes ago must NOT say "now".
+    st.mode = Mode::Live;
+    st.hover = None;
+    let stale_t = sys::now() - 180;
+    st.last_t = stale_t;
+    let lbl_full = hover::sample_time_label(&st, &Ctx::DEFAULT, 20, 19, None, false);
+    let lbl_comp = hover::sample_time_label(&st, &Ctx::DEFAULT, 20, 19, None, true);
+    let tm_stale = sys::local_tm(stale_t);
+    let clock_stale = format!("{:02}:{:02}:{:02}", tm_stale.hour, tm_stale.min, tm_stale.sec);
+    assert!(lbl_full.contains(&clock_stale) && lbl_full.contains("-3m") && !lbl_full.contains("now"), "stale full label: {lbl_full}");
+    assert!(lbl_comp.contains("-3m") && !lbl_comp.contains("now"), "stale compact label: {lbl_comp}");
+
+    // 3. Bare mobile scrolled viewport: scrolling CPU box top border off-screen still keeps readout visible,
+    // and non-scrolled bare mode clears interactive header hit targets covered by the readout.
+    st.last_t = sys::now();
+    s.resize(40, 24);
+    st.vscroll = 0;
+    st.hover = None;
+    st.draw(&mut s);
+    assert!(st.hits.has(Act::HelpOpt(11)), "live span tag clickable before hover");
+    let cz0 = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::Cpu).expect("mobile cpu zone");
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", cz0.x + cz0.w / 2 + 1, cz0.y + 1).as_bytes()));
+    st.draw(&mut s);
+    assert!(!st.hits.has(Act::HelpOpt(11)), "bare hover readout removes overwritten live-span hit");
+    assert!(st.hits.items.iter().all(|h| h.y != 0), "bare hover readout removes all overwritten row-0 header hits");
+
+    // Scroll down 3 rows so CPU box's top border (y=0) is cropped above viewport, then hover CPU graph.
+    st.vscroll = 3;
+    st.hover = None;
+    st.draw(&mut s);
+    let cz_sc = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::Cpu).expect("scrolled cpu zone");
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", cz_sc.x + cz_sc.w / 2 + 1, cz_sc.y + 1).as_bytes()));
+    s.clipped = 0;
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let scrolled_txt = screen_lines(&s).join("\n");
+    assert!(scrolled_txt.contains("┆ "), "scrolled bare viewport must still show hover readout:\n{scrolled_txt}");
+
+    // 4. SumSrc overflow beyond 8 backing devices retains all sources.
+    let mut h12: Vec<Hist> = (0..12).map(|_| Hist::default()).collect();
+    for h in &mut h12 {
+        h.push(Some(100.0));
+    }
+    let mut sum = SumSrc::default();
+    for h in &h12 {
+        sum.push(BSrc::Hist(h));
+    }
+    assert_eq!(sum.at(1, 0), Some(1200.0));
 }

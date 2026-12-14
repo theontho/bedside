@@ -121,7 +121,7 @@ fn draw_boxes(st: &mut State, cx: &Ctx, s: &mut Screen, p: Plan) {
             cpu_box(st, cx, s, p.cpu, p.kind == Kind::Narrow || (p.kind == Kind::Strip && p.cpu.w < 90), p.gpu.h == 0, &mut hits, &mut graphs);
         }
         if p.mem.h > 0 {
-            mem_box(st, cx, s, p.mem, &mut graphs);
+            mem_box(st, cx, s, p.mem, &mut hits, &mut graphs);
         }
         if p.disks.h > 0 {
             disk_box(st, cx, s, p.disks, &mut hits, &mut graphs);
@@ -130,10 +130,10 @@ fn draw_boxes(st: &mut State, cx: &Ctx, s: &mut Screen, p: Plan) {
             net_box(st, cx, s, p.net, &mut hits, &mut graphs);
         }
         if p.gpu.h > 0 {
-            gpu_box(st, cx, s, p.gpu, &mut graphs);
+            gpu_box(st, cx, s, p.gpu, &mut hits, &mut graphs);
         }
         if p.power.h > 0 {
-            power_box(st, cx, s, p.power, &pw, &mut graphs);
+            power_box(st, cx, s, p.power, &pw, &mut hits, &mut graphs);
         }
     }
     st.hits = hits;
@@ -239,7 +239,7 @@ fn batt_eta(d: &super::Dir) -> Option<(super::SBuf<16>, bool)> {
 
 /// Total watts and its source, battery, a braille history, the per-part
 /// bars, the cost line (or the zoom window's kWh and cost) and any note.
-fn power_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, pw: &Power, graphs: &mut GraphZones) {
+fn power_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, pw: &Power, hits: &mut Hits, graphs: &mut GraphZones) {
     let in_ = box_(cx, s, r, cx.pwr_box_ink(), BOX_POWER, "power");
     if in_.r.w < 12 || in_.r.h < 1 {
         return;
@@ -285,7 +285,7 @@ fn power_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, pw: &Power, graphs: 
         graphs.add(in_.r.x, in_.r.y + y, in_.r.w, gh, GraphKind::Power);
         if let Some(col) = st.hover_col(GraphKind::Power, in_.r.w) {
             graph::draw_crosshair(s, in_.r.x, in_.r.y + y, gh, col, cx.th.hi_fg, cx.o.graph_symbol);
-            draw_power_hover(st, cx, s, r, in_.r.w, col, &src);
+            draw_power_hover(st, cx, s, r, in_.r.w, col, &src, hits, graphs);
         }
         y += gh;
     }

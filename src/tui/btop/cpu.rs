@@ -393,7 +393,7 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
         let split_on = split_parts(st, cx).len() > 1 && in_.r.h > lines + min_gh;
         lines += usize::from(split_on);
         let gh = if in_.r.h > lines + 1 { in_.r.h - lines } else { 1 };
-        cpu_graph(st, s, r, in_.sub(0, 0, w, gh), ng, true, hover_left_keep, graphs);
+        cpu_graph(st, s, r, in_.sub(0, 0, w, gh), ng, true, hover_left_keep, hits, graphs);
         let mut y = gh;
         if y < in_.r.h {
             cpu_line(st, s, in_.sub(0, y, w, 1));
@@ -431,7 +431,7 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
 
     // inner info box on the right, sized to its content and centred
     let CpuPanelLayout { graph_w, panel_w, panel_h, cols, core_rows, lw, ew, gw, temp_on, det, press_on, split_on } = panel.expect("non-narrow layout");
-    cpu_graph(st, s, r, in_.sub(0, 0, graph_w, in_.r.h), ng, false, hover_left_keep, graphs);
+    cpu_graph(st, s, r, in_.sub(0, 0, graph_w, in_.r.h), ng, false, hover_left_keep, hits, graphs);
     let pr = Rect { x: in_.r.x + graph_w, y: in_.r.y + (in_.r.h - panel_h) / 2, w: panel_w, h: panel_h };
     frame(cx, s, pr, th.div_line);
     let pin = cx.reg(pr).sub(1, 1, pr.w.saturating_sub(2), pr.h.saturating_sub(2));
@@ -572,7 +572,7 @@ fn dot_parts<'p>(s: &mut Screen, g: Reg, mut x: usize, y: usize, parts: impl Ite
 /// has no data for are left out (a Raspberry Pi V3D has utilization only).
 /// When the box is too short to give every GPU a graph, each GPU gets its
 /// one-line row instead.
-pub(super) fn gpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, graphs: &mut GraphZones) {
+pub(super) fn gpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut Hits, graphs: &mut GraphZones) {
     let in_ = box_(cx, s, r, cx.th.cpu_box, BOX_GPU, "gpu");
     if in_.r.w < 8 || in_.r.h < 1 {
         return;
@@ -593,7 +593,7 @@ pub(super) fn gpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, graphs: &mu
     let mut y = 0;
     for (i, g) in rows.iter().enumerate() {
         let hh = if i + 1 == ng { in_.r.h - y } else { per };
-        gpu_section(st, s, r, in_.sub(0, y, in_.r.w, hh), g, graphs);
+        gpu_section(st, s, r, in_.sub(0, y, in_.r.w, hh), g, hits, graphs);
         y += hh;
     }
 }
@@ -643,7 +643,7 @@ pub(super) fn gpu_info_parts(st: &State, cx: &Ctx, row: &GpuRow) -> Vec<(crate::
 }
 
 /// One GPU's section of the GPU box (see gpu_box).
-fn gpu_section(st: &State, s: &mut Screen, box_r: Rect, g: Reg, row: &GpuRow, graphs: &mut GraphZones) {
+fn gpu_section(st: &State, s: &mut Screen, box_r: Rect, g: Reg, row: &GpuRow, hits: &mut Hits, graphs: &mut GraphZones) {
     let cx = g.cx;
     let (w, h) = (g.r.w, g.r.h);
     if w == 0 || h == 0 {
@@ -708,7 +708,7 @@ fn gpu_section(st: &State, s: &mut Screen, box_r: Rect, g: Reg, row: &GpuRow, gr
     graphs.add(g.r.x, g.r.y + 1, w, gh, kind);
     if let Some(col) = st.hover_col(kind, w) {
         graph::draw_crosshair(s, g.r.x, g.r.y + 1, gh, col, cx.th.hi_fg, cx.o.graph_symbol);
-        draw_gpu_hover(st, cx, s, box_r, w, col, &row.generic, &src);
+        draw_gpu_hover(st, cx, s, box_r, w, col, &row.generic, &src, hits, graphs);
     }
     let mut y = 1 + gh;
     if mem_on && let Some((u, tt)) = mem {
@@ -727,13 +727,13 @@ fn gpu_section(st: &State, s: &mut Screen, box_r: Rect, g: Reg, row: &GpuRow, gr
 /// `chip`: also name the CPU model at the right of the uptime line (the
 /// narrow layout, which has no core panel titled with it).
 #[allow(clippy::too_many_arguments)]
-fn cpu_graph(st: &State, s: &mut Screen, box_r: Rect, g: Reg, ng: usize, chip: bool, left_keep: usize, graphs: &mut GraphZones) {
+fn cpu_graph(st: &State, s: &mut Screen, box_r: Rect, g: Reg, ng: usize, chip: bool, left_keep: usize, hits: &mut Hits, graphs: &mut GraphZones) {
     let cx = g.cx;
     let (w, h) = (g.r.w, g.r.h);
     if w == 0 || h == 0 {
         return;
     }
-    cpu_graph_body(st, s, box_r, g, ng, left_keep, graphs);
+    cpu_graph_body(st, s, box_r, g, ng, left_keep, hits, graphs);
     let mut used = 0;
     if cx.o.uptime
         && let Some(boot) = st.info.num("boot")
@@ -751,9 +751,6 @@ fn cpu_graph(st: &State, s: &mut Screen, box_r: Rect, g: Reg, ng: usize, chip: b
         if w >= used + mw + 3 {
             g.text(s, w - mw - 1, h - 1, &model, cx.gtext());
         }
-    }
-    if let Some(col) = st.hover_col(GraphKind::Cpu, w) {
-        graph::draw_crosshair(s, g.r.x, g.r.y, h, col, cx.th.hi_fg, cx.o.graph_symbol);
     }
 }
 
@@ -778,7 +775,8 @@ fn cpu_stat_short(which: btheme::CpuStat) -> &'static str {
     }
 }
 
-fn cpu_graph_body(st: &State, s: &mut Screen, box_r: Rect, g: Reg, ng: usize, left_keep: usize, graphs: &mut GraphZones) {
+#[allow(clippy::too_many_arguments)]
+fn cpu_graph_body(st: &State, s: &mut Screen, box_r: Rect, g: Reg, ng: usize, left_keep: usize, hits: &mut Hits, graphs: &mut GraphZones) {
     let cx = g.cx;
     let (w, h) = (g.r.w, g.r.h);
     let bo = cx.o;
@@ -792,7 +790,8 @@ fn cpu_graph_body(st: &State, s: &mut Screen, box_r: Rect, g: Reg, ng: usize, le
     if bo.single_graph || h < 4 {
         g.graph_at(s, 0, 0, w, h, &up_src, o);
         if let Some(col) = hover {
-            draw_cpu_hover(st, cx, s, box_r, w, col, up_lbl, &up_src, None, left_keep);
+            graph::draw_crosshair(s, g.r.x, g.r.y, h, col, cx.th.hi_fg, cx.o.graph_symbol);
+            draw_cpu_hover(st, cx, s, box_r, w, col, up_lbl, &up_src, None, left_keep, hits, graphs);
         }
         return;
     }
@@ -801,7 +800,7 @@ fn cpu_graph_body(st: &State, s: &mut Screen, box_r: Rect, g: Reg, ng: usize, le
     for gi in 0..ng.min(crate::tui::MAX_GPUS) {
         gpu_ms.push(pick(st, &st.h_gpu[gi], &z.gpu[gi][..z.n]));
     }
-    let draw_split = |s: &mut Screen, lbl: &str, dn_lbl: &str, dn_src: &dyn Src| {
+    let draw_split = |s: &mut Screen, hits: &mut Hits, lbl: &str, dn_lbl: &str, dn_src: &dyn Src| {
         let up = (h - 1) / 2;
         let dn = h - 1 - up;
         g.graph_at(s, 0, 0, w, up, &up_src, o);
@@ -814,23 +813,24 @@ fn cpu_graph_body(st: &State, s: &mut Screen, box_r: Rect, g: Reg, ng: usize, le
         }
         g.graph_at(s, 0, up + 1, w, dn, dn_src, graph::Opts { dir: lower_dir, ..o });
         if let Some(col) = hover {
-            draw_cpu_hover(st, cx, s, box_r, w, col, up_lbl, &up_src, Some((dn_lbl, dn_src)), left_keep);
+            graph::draw_crosshair(s, g.r.x, g.r.y, h, col, cx.th.hi_fg, cx.o.graph_symbol);
+            draw_cpu_hover(st, cx, s, box_r, w, col, up_lbl, &up_src, Some((dn_lbl, dn_src)), left_keep, hits, graphs);
         }
     };
     match bo.cpu_lower {
         btheme::CpuLower::Auto => {
             if !gpu_ms.is_empty() {
-                draw_split(s, &gpu_split_label(st, ng, w, bo.cpu_upper.as_str()), "GPU", &gpu_ms);
+                draw_split(s, hits, &gpu_split_label(st, ng, w, bo.cpu_upper.as_str()), "GPU", &gpu_ms);
                 return;
             }
             if bo.cpu_upper != btheme::CpuStat::Total {
                 let lbl = sf!(40, "{} ▲▼ {}", bo.cpu_upper.as_str(), bo.cpu_upper.as_str());
-                draw_split(s, &lbl, up_lbl, &up_src);
+                draw_split(s, hits, &lbl, up_lbl, &up_src);
                 return;
             }
         }
         btheme::CpuLower::Gpu => {
-            draw_split(s, &gpu_split_label(st, ng, w, bo.cpu_upper.as_str()), "GPU", &gpu_ms);
+            draw_split(s, hits, &gpu_split_label(st, ng, w, bo.cpu_upper.as_str()), "GPU", &gpu_ms);
             return;
         }
         other => {
@@ -844,7 +844,7 @@ fn cpu_graph_body(st: &State, s: &mut Screen, box_r: Rect, g: Reg, ng: usize, le
             };
             let dn_src = cpu_stat_src(st, dn_stat);
             let lbl = sf!(40, "{} ▲▼ {}", bo.cpu_upper.as_str(), dn_stat.as_str());
-            draw_split(s, &lbl, cpu_stat_short(dn_stat), &dn_src);
+            draw_split(s, hits, &lbl, cpu_stat_short(dn_stat), &dn_src);
             return;
         }
     }
@@ -852,7 +852,8 @@ fn cpu_graph_body(st: &State, s: &mut Screen, box_r: Rect, g: Reg, ng: usize, le
     g.graph_at(s, 0, 0, w, up, &up_src, o);
     g.graph_at(s, 0, up, w, h - up, &up_src, graph::Opts { dir: lower_dir, ..o });
     if let Some(col) = hover {
-        draw_cpu_hover(st, cx, s, box_r, w, col, up_lbl, &up_src, None, left_keep);
+        graph::draw_crosshair(s, g.r.x, g.r.y, h, col, cx.th.hi_fg, cx.o.graph_symbol);
+        draw_cpu_hover(st, cx, s, box_r, w, col, up_lbl, &up_src, None, left_keep, hits, graphs);
     }
 }
 

@@ -288,6 +288,19 @@ impl Hits {
         true
     }
 
+    /// Remove any hit target overlapping row `y` (in page coordinates) within `[x0, x1)`.
+    pub fn clear_row_span(&mut self, y: usize, x0: usize, x1: usize) {
+        if y < self.dy || y >= self.dy.saturating_add(self.clip_h) {
+            return;
+        }
+        let sy = y - self.dy;
+        self.items.retain(|t| {
+            let row_hit = sy >= t.y && sy < t.y + t.h;
+            let col_hit = t.x < x1 && t.x + t.w > x0;
+            !(row_hit && col_hit)
+        });
+    }
+
     /// The topmost area at (x, y): later areas (tags in a border) are on top
     /// of earlier ones (the box).
     pub fn at(&self, x: usize, y: usize) -> Option<Act> {

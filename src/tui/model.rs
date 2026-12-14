@@ -6,6 +6,10 @@ use super::*;
 /// Source of graph values: the i-th of the last n (0 = oldest), None = gap.
 pub(crate) trait Src {
     fn at(&self, n: usize, i: usize) -> Option<f32>;
+    /// Exact value at underlying zoom bucket `bucket` (None for live sources or gaps).
+    fn zoom_at(&self, _bucket: usize) -> Option<f32> {
+        None
+    }
     fn max(&self, n: usize) -> f32 {
         (0..n).filter_map(|i| self.at(n, i)).fold(0.0, f32::max)
     }
@@ -14,6 +18,9 @@ pub(crate) trait Src {
 impl<S: Src + ?Sized> Src for &S {
     fn at(&self, n: usize, i: usize) -> Option<f32> {
         (**self).at(n, i)
+    }
+    fn zoom_at(&self, bucket: usize) -> Option<f32> {
+        (**self).zoom_at(bucket)
     }
     fn max(&self, n: usize) -> f32 {
         (**self).max(n)
