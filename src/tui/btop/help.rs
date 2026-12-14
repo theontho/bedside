@@ -18,9 +18,10 @@ fn help_keys(st: &State) -> Vec<(&'static str, &'static str)> {
     } else if st.show_fleet && st.fleet.as_ref().is_some_and(|f| f.period_on) {
         vec![
             ("d", "period: today · 7 · 30 days"),
-            ("n w c", "sort: host · kWh · cost (again: reverse)"),
+            ("n w c $", "sort: host · kWh · cost (R or again: reverse)"),
             ("<  >  click", "sort by the previous · next column · a heading"),
-            ("/  Esc", "filter hosts by name · clear the filter"),
+            ("/  Esc", "search name/OS/tag (os: tag: state:) · clear"),
+            ("O  t  S", "cycle filter: OS · tag · state (online/down)"),
             ("e  1-9", "back to the hosts · open a host"),
             ("f", "host view"),
             ("↑↓ PgUp/Dn", "scroll the hosts"),
@@ -39,10 +40,11 @@ fn help_keys(st: &State) -> Vec<(&'static str, &'static str)> {
                     "cards · table (now: table)"
                 },
             ),
-            ("n s c m w", "sort: host · state · CPU · memory · power"),
-            ("g l u", "sort: GPU · load · uptime"),
-            ("<  >  click", "sort by the previous · next column · a heading"),
-            ("/  Esc", "filter hosts by name · clear the filter"),
+            ("n o s c m", "sort: host · OS · state · CPU · memory"),
+            ("w $ g l u", "sort: power · cost/d · GPU · load · uptime"),
+            ("< > R click", "step sort · reverse · click a heading"),
+            ("/  Esc", "search name/OS/tag (os: tag: state:) · clear"),
+            ("O  t  S", "cycle filter: OS · tag · state (online/down)"),
             ("e", "energy and cost per host over a period"),
             ("f  Tab", "host view · next host"),
             ("↑↓ PgUp/Dn", "scroll the hosts"),

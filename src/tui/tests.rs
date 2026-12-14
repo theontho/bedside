@@ -41,7 +41,7 @@ fn hist_ring_pads_left() {
 fn keys_zoom_direction() {
     let cfg = Config::default();
     let mut st = State::new(&cfg);
-    st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
+    st.hosts.push(Host { name: "local".into(), addr: String::new(), ..Host::default() });
     st.on_keys(b"-");
     assert_eq!(st.mode, Mode::H1);
     st.on_keys(b"--+");
@@ -213,7 +213,7 @@ fn storage_page_edits_the_local_config_and_stays_inside() {
     assert_eq!(st.storage.choice.unwrap().set, [true, true, false]);
     assert!(st.on_keys(b"q") && !st.show_storage);
     // a remote host: read-only, nothing written
-    st.hosts.push(Host { name: "nas".into(), addr: "192.0.2.9:7777".into(), token: String::new() });
+    st.hosts.push(Host { name: "nas".into(), addr: "192.0.2.9:7777".into(), ..Host::default() });
     st.host_i = 1;
     let mut info = st.info.as_str().to_string();
     info.push_str("store.raw=9646899,2306867,2592000,,102\nstore.1m=2306867,207564,63072000,,31\nstore.15m=239718,6553,315360000,,6\nstore.total=12193484,2520984,,,139\n");
@@ -308,7 +308,7 @@ fn storage_page_of_a_live_only_daemon_is_read_only() {
     s.resize(100, 30);
     for remote in [false, true] {
         if remote {
-            st.hosts.push(Host { name: "nas".into(), addr: "192.0.2.9:7777".into(), token: String::new() });
+            st.hosts.push(Host { name: "nas".into(), addr: "192.0.2.9:7777".into(), ..Host::default() });
             st.host_i = 1;
         }
         for late in [false, true] {
@@ -360,7 +360,7 @@ fn amd_gpu_temperature_falls_back_to_its_own_sensor() {
     for (agpu, want) in [(None, "61°C"), (Some(55), "55°C")] {
         let mut st = State::new(&cfg);
         st.have_data = true;
-        st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
+        st.hosts.push(Host { name: "local".into(), addr: String::new(), ..Host::default() });
         st.info.set(b"host=testbox\ncpu=Test CPU\ngpu.a0=Test APU\ninterval=1\n");
         let mut names = vec!["cpu", "mem.used", "mem.total", "a0.u", "a0.t"];
         let mut vals = vec![42, 4096, 16384, 30, 61];
@@ -387,7 +387,7 @@ fn disk_rates_use_the_real_device_at_privacy_2() {
     let cfg = Config::default();
     let mut st = State::new(&cfg);
     st.have_data = true;
-    st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
+    st.hosts.push(Host { name: "local".into(), addr: String::new(), ..Host::default() });
     st.info.set(b"host=testbox\ncpu=Test CPU\ninterval=1\n");
     // two disks under no filesystem: each gets an I/O entry
     let names = ["cpu", "mem.used", "mem.total", "d.nvme0n1.u", "d.nvme0n1.r", "d.nvme0n1.w", "d.sda.u", "d.sda.r", "d.sda.w"];
@@ -444,8 +444,8 @@ fn f1_f2_and_modified_arrows_are_not_read_as_their_bytes() {
     // shift+right (ESC [ 1 ; 2 C) switched to host 2
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
-    st.hosts.push(Host { name: "two".into(), addr: "/nonexistent-2".into(), token: String::new() });
-    st.hosts.push(Host { name: "five".into(), addr: "/nonexistent-5".into(), token: String::new() });
+    st.hosts.push(Host { name: "two".into(), addr: "/nonexistent-2".into(), ..Host::default() });
+    st.hosts.push(Host { name: "five".into(), addr: "/nonexistent-5".into(), ..Host::default() });
     let priv0 = st.privacy;
     for seq in [&b"\x1bOP"[..], b"\x1bOQ", b"\x1bOS", b"\x1b[1;2C", b"\x1b[1;5C", b"\x1b[15~", b"\x1b[2~", b"\x1b[1;2D"] {
         st.on_keys(seq);
@@ -619,7 +619,7 @@ fn mouse_reports_never_act_as_keys_split_or_in_bursts() {
     // cut by a read or a whole burst of them must not type any of it
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
-    st.hosts.push(Host { name: "two".into(), addr: "/nonexistent-2".into(), token: String::new() });
+    st.hosts.push(Host { name: "two".into(), addr: "/nonexistent-2".into(), ..Host::default() });
     let priv0 = st.privacy;
     let mut s = Screen::default();
     s.resize(120, 40);
@@ -723,7 +723,7 @@ fn fleet_a_click_on_a_card_opens_that_host_wheel_and_keys_scroll_by_rows() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
     for i in 1..30 {
-        st.hosts.push(Host { name: format!("h{i}"), addr: "/nonexistent-h".into(), token: String::new() });
+        st.hosts.push(Host { name: format!("h{i}"), addr: "/nonexistent-h".into(), ..Host::default() });
     }
     st.fleet = Some(Box::new(fleet::Fleet::new(&st.hosts)));
     st.show_fleet = true;
@@ -947,7 +947,7 @@ fn fleet_table_and_period_view_keep_their_last_rows_above_the_touch_dock() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
     for i in 1..30 {
-        st.hosts.push(Host { name: format!("h{i}"), addr: "/nonexistent-h".into(), token: String::new() });
+        st.hosts.push(Host { name: format!("h{i}"), addr: "/nonexistent-h".into(), ..Host::default() });
     }
     st.fleet = Some(Box::new(fleet::Fleet::new(&st.hosts)));
     st.show_fleet = true;
@@ -987,7 +987,7 @@ fn live_numbers_show_before_the_history_fill_in_answers() {
     use std::io::Write as _;
     let cfg = Config::default();
     let mut st = State::new(&cfg);
-    st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
+    st.hosts.push(Host { name: "local".into(), addr: String::new(), ..Host::default() });
     let (a, mut b) = LocalStream::pair().unwrap();
     st.conn = Some(Conn::new(Stream::Local(a)));
     st.start_prefill(None);
@@ -1258,7 +1258,7 @@ fn zoom_goes_out_to_a_year_and_not_past_the_oldest_data() {
     assert_eq!(ZOOM_LEVELS, 7);
     let cfg = Config::default();
     let mut st = State::new(&cfg);
-    st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
+    st.hosts.push(Host { name: "local".into(), addr: String::new(), ..Host::default() });
     // an older daemon (no changes answer): as far as the retention goes
     st.on_keys(b"------");
     assert_eq!(st.mode, Mode::Y1);
@@ -1322,7 +1322,7 @@ fn zooming_asks_once_per_connection_how_far_the_history_goes() {
     use std::io::Read as _;
     let cfg = Config::default();
     let mut st = State::new(&cfg);
-    st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
+    st.hosts.push(Host { name: "local".into(), addr: String::new(), ..Host::default() });
     let (a, mut b) = LocalStream::pair().unwrap();
     st.conn = Some(Conn::new(Stream::Local(a)));
     st.mode = Mode::Mo3;
@@ -1348,4 +1348,91 @@ fn zooming_asks_once_per_connection_how_far_the_history_goes() {
     assert!(matches!(cn.fill(proto::ms(1000)), Ok(Fill::Ready)));
     st.drain_frames();
     assert_eq!(st.hist_oldest, Some(1_790_000_000));
+}
+
+#[test]
+fn fleet_search_filter_sort_and_help_work_across_cards_and_table_views() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    st.hosts = vec![
+        Host { name: "gpu-lin".into(), addr: "/x".into(), tags: vec!["gpu".into(), "prod".into()], ..Host::default() },
+        Host { name: "mac-dev".into(), addr: "/x".into(), tags: vec!["dev".into()], ..Host::default() },
+        Host { name: "win-lab".into(), addr: "/x".into(), tags: vec!["gpu".into(), "lab".into()], ..Host::default() },
+    ];
+    let fl = fleet::Fleet::new(&st.hosts);
+    st.fleet = Some(Box::new(fl));
+    st.show_fleet = true;
+
+    let mut s = Screen::default();
+    s.resize(120, 40);
+    st.draw(&mut s);
+    assert!(!st.fleet.as_ref().unwrap().table_on, "3 hosts at 120x40 start in Cards view");
+    assert!(screen_has(&s, "gpu-lin") && screen_has(&s, "mac-dev") && screen_has(&s, "win-lab"));
+
+    // interactive `/` tag search in Cards view
+    assert!(st.on_keys(b"/#gpu\r"));
+    st.draw(&mut s);
+    assert!(screen_has(&s, "gpu-lin") && screen_has(&s, "win-lab") && !screen_has(&s, "mac-dev"));
+    assert!(screen_has(&s, "2 of 3 hosts · /#gpu"));
+
+    // sort by name (`n`) and reverse (`R`) in Cards view: footer shows sort indicator
+    assert!(st.on_keys(b"nR"));
+    st.draw(&mut s);
+    assert!(screen_has(&s, "sort host▲"));
+
+    // switch to Table view (`v`): filter and sort persist cleanly
+    assert!(st.on_keys(b"v"));
+    st.draw(&mut s);
+    assert!(st.fleet.as_ref().unwrap().table_on);
+    assert!(screen_has(&s, "host▲"));
+    assert!(screen_has(&s, "win-lab") && screen_has(&s, "gpu-lin") && !screen_has(&s, "mac-dev"));
+
+    // quick tag cycle (`t`) and Esc clears all filters
+    assert!(st.on_esc()); // Esc clears `/#gpu`
+    st.draw(&mut s);
+    assert!(screen_has(&s, "mac-dev") && screen_has(&s, "3 hosts"));
+    assert!(st.on_keys(b"t")); // tag: dev
+    st.draw(&mut s);
+    assert!(screen_has(&s, "mac-dev") && !screen_has(&s, "gpu-lin"));
+    assert!(screen_has(&s, "1 of 3 hosts · #dev"));
+
+    // empty filter in Cards view shows clear message and Esc restores all hosts
+    assert!(st.on_keys(b"v")); // back to Auto (3 hosts fit as Cards at 120x40)
+    assert!(st.on_keys(b"/nomatch\r"));
+    st.draw(&mut s);
+    assert!(screen_has(&s, "no host matches") && screen_has(&s, "Esc clears"));
+    assert!(st.on_esc());
+    st.draw(&mut s);
+    assert!(screen_has(&s, "gpu-lin") && screen_has(&s, "mac-dev") && screen_has(&s, "win-lab"));
+
+    // `?` help overlay lists the new fleet filter and sort keys
+    assert!(st.on_keys(b"?"));
+    st.draw(&mut s);
+    assert!(screen_has(&s, "O  t  S") && screen_has(&s, "os: tag: state:"));
+    assert!(st.on_keys(b"?"));
+}
+
+#[test]
+fn mobile_fleet_cards_stay_scrollable_and_min_height_with_active_sort_and_filter() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    st.hosts = (0..5)
+        .map(|i| Host { name: format!("node-{i}"), addr: "/x".into(), tags: if i < 4 { vec!["prod".into()] } else { vec!["dev".into()] }, ..Host::default() })
+        .collect();
+    st.fleet = Some(Box::new(fleet::Fleet::new(&st.hosts)));
+    st.show_fleet = true;
+
+    let mut s = Screen::default();
+    s.resize(44, 42); // phone viewport (3-row touch dock leaves 39 rows for fleet)
+    assert!(st.on_keys(b"/#prod\rnR"));
+    st.draw(&mut s);
+    let fl = st.fleet.as_ref().unwrap();
+    assert!(!fl.table_on, "mobile Auto should keep scrolling cards");
+    assert!(fl.grid.scrolls());
+    assert!(fl.grid.row_h(0) >= fleet::MOBILE_CARD_MIN);
+    assert_eq!(s.clipped, 0);
+    assert!(st.on_keys(b"\x1b[B")); // scroll down 1 card row
+    st.draw(&mut s);
+    assert_eq!(st.fleet.as_ref().unwrap().scroll, 1);
+    assert_eq!(s.clipped, 0);
 }
