@@ -228,6 +228,7 @@ impl<'c> State<'c> {
                 }
                 if (k == b'K' || k == b'X')
                     && !self.pv.filter_edit
+                    && !self.pv.grouped
                     && let Some(pid) = self.pv.selected_pid
                 {
                     if !self.is_local_host() {
@@ -455,7 +456,7 @@ impl<'c> State<'c> {
                 if self.show_fleet {
                     return self.nav(dir, false);
                 }
-                let on_procs = matches!(self.hits.at(m.x, m.y), Some(Act::Procs | Act::ProcRow(_)));
+                let on_procs = matches!(self.hits.at(m.x, m.y), Some(Act::Procs | Act::ProcRow(_) | Act::ProcGroup(_)));
                 let mut moved = false;
                 for _ in 0..input::WHEEL_LINES {
                     moved |= self.nav(dir, !on_procs);
@@ -524,7 +525,7 @@ impl<'c> State<'c> {
             }
             return moved;
         }
-        let on_procs = matches!(p.target, Some(Act::Procs | Act::ProcRow(_)));
+        let on_procs = matches!(p.target, Some(Act::Procs | Act::ProcRow(_) | Act::ProcGroup(_)));
         let mut moved = false;
         for _ in 0..d.unsigned_abs() {
             moved = self.nav(if d > 0 { Nav::Down } else { Nav::Up }, !on_procs) || moved;
@@ -556,6 +557,10 @@ impl<'c> State<'c> {
             Act::Procs => false,
             Act::ProcRow(pid) => {
                 self.pv.select_pid(pid);
+                true
+            }
+            Act::ProcGroup(idx) => {
+                self.pv.select_group_idx(idx);
                 true
             }
             Act::HelpOpt(idx) => {

@@ -584,7 +584,7 @@ pids=2                         the request listed pids: how many (absent otherwi
 
 pid  user  cpu%  mem_bytes  read_B/s  write_B/s  rx_B/s  tx_B/s  watts  name  args
 ppid  state  threads  time_s  read_total  write_total  rx_total  tx_total  gpu%  e12_J  sleep
-start_ms  pgid  tpgid  gpu_mem
+start_ms  pgid  tpgid  gpu_mem  cgroup
 ```
 
 The second and third lines continue the same row (one line per process on
@@ -622,7 +622,7 @@ Per-process GPU and macOS Activity Monitor columns:
   `disp` (display sleep), `bg` (BackgroundTask, ApplePushServiceTask), `net`
   (NetworkClientActive); `-` for none.
 
-The last four columns:
+The last five columns:
 
 - `start_ms`: when the process started, Unix milliseconds. Linux: the
   boot time (`btime` in `/proc/stat`) plus `starttime` (clock ticks, so
@@ -643,6 +643,16 @@ The last four columns:
   when NVML reports it unavailable (e.g. WDDM), or on unified memory (macOS).
   Older daemons send 25 columns without `gpu_mem`; clients treat the absent
   column as unknown.
+- `cgroup`: normalized cgroup v2 container or systemd unit label read
+  without root from `/proc/<pid>/cgroup` on Linux (cached per `(pid, start)`
+  so steady-state scans do not reopen `/proc/<pid>/cgroup`, tab/control
+  sanitized and capped at 64 bytes): Docker (`docker:<short12>`), Podman
+  (`podman:<short12>`), containerd / Kubernetes (`ctr:<short12>`), CRI-O
+  (`crio:<short12>`), LXC (`lxc:<name>`), systemd-nspawn (`nspawn:<name>`),
+  and systemd units (`postgres.service`, `session-2.scope`, cleaned desktop
+  app scopes such as `org.mozilla.firefox`). `-` for the root cgroup (`/`),
+  unreadable paths, macOS, and Windows. Older daemons send 25 or 26 columns
+  without `cgroup`; clients treat the absent column as unknown.
 
 A field that is not available is `-` (e.g. disk I/O of another user's process
 on Linux, net everywhere but macOS). `cpu%` is of one core (can exceed 100).

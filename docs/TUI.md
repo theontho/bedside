@@ -49,10 +49,10 @@ row back to the view.
 | `p` | privacy level for screenshots |
 | `r` | reconnect now |
 | `c` `m` `d` `n` `e` | sort the process box by CPU, memory, disk, network or energy; `T` by cumulative CPU time, TIME+ (only the keys the host offers); the active key again (or a tap on its tag) reverses the order |
-| `Enter` | detail card of the selected process: totals (TIME+, disk and network bytes), per-process GPU % and VRAM (`gpu_mem`), the ports it listens on (`listens tcp :80 · udp 127.0.0.1:53`, in boxes 16 rows or taller) and, on the local host, nice, open files and sockets, memory split (Linux private/file/shared/swap; macOS resident/footprint), architecture (Apple or Intel under Rosetta 2) and idle wakeups (macOS) |
+| `Enter` | detail card of the selected process (or selected group in Group mode): totals (TIME+, disk and network bytes), per-process GPU % and VRAM (`gpu_mem`), Linux cgroup/systemd unit (`cgroup`), the ports it listens on (`listens tcp :80 · udp 127.0.0.1:53`, in boxes 16 rows or taller) and, on the local host, nice, open files and sockets, memory split (Linux private/file/shared/swap; macOS resident/footprint), architecture (Apple or Intel under Rosetta 2) and idle wakeups (macOS); in Group mode shows summed metrics and top member PIDs |
 | `K` / `X` | local host only, after a `y`: SIGTERM the selected process / signal menu (`1`–`6` TERM KILL HUP INT STOP CONT, `+`/`-` renice by 5) |
 | `o` / `C` | process scope: only your own processes / CPU% of one core or of all cores (`proc_per_core`, saved) |
-| `/` `t` `x` | process box: filter by name / tree view / collapse the selected process's children in the tree |
+| `/` `t` `G` `x` | process box: filter by name/cgroup / tree view / group view (`Grp`, rolls up by Linux cgroup/container/systemd unit or program name fallback) / collapse children in tree or expand/fold members in group view |
 | `Space` `u` `%` | process box: pause the list / keep the order (lazy sort) / memory as % |
 | `i` / `I` | net box: cycle the interface shown / disk box: mirrored read and write graphs |
 | `↑` `↓` `PgUp` `PgDn` | scroll the process list while it is on screen, else a page taller than the window |
@@ -127,13 +127,21 @@ same adaptive layout.
   cost line.
 - **proc:** the top processes with pid, program and command line, user,
   CPU %, memory, disk and network rates and watts (measured on macOS, an
-  estimate from CPU share of package power on Linux). Pressing `Enter`
-  opens the detail card with cumulative totals, listening ports, and
-  cross-platform per-process GPU % and VRAM (NVIDIA NVML on Linux and
-  Windows, Linux DRM `fdinfo` for AMD/Intel, Apple GPU on macOS). Narrow
-  boxes drop user, network, disk, energy and pid, never the sort column.
-  The bottom border shows the position and how many processes could not be
-  read.
+  estimate from CPU share of package power on Linux). Pressing `G` (or
+  tapping `Grp` in the box header) switches to **Group mode**, rolling up
+  processes by Linux cgroup v2 container/systemd unit (`docker:<id>`,
+  `podman:<id>`, `ctr:<id>`, `crio:<id>`, `lxc:<name>`, `nspawn:<name>`,
+  `foo.service`, `session-2.scope`) and falling back cleanly to program
+  name on macOS, Windows, and ungrouped Linux processes — summing CPU %,
+  memory, disk, net, watts, GPU %, VRAM, threads, and TIME+ with member
+  counts (`x` expands members inline; `Enter` opens the group summary card
+  with member PIDs). Pressing `Enter` in flat/tree mode opens the process
+  detail card with cumulative totals, Linux cgroup/unit label, listening
+  ports, and cross-platform per-process GPU % and VRAM (NVIDIA NVML on
+  Linux and Windows, Linux DRM `fdinfo` for AMD/Intel, Apple GPU on
+  macOS). Narrow boxes drop user, network, disk, energy and pid, never
+  the sort column. The bottom border shows the position and how many
+  processes could not be read.
 - **sensors:** every temperature, fan, voltage, current and power reading,
   grouped and flowing down columns; when not all fit, each group shows its
   hottest readings and a "+N" count.

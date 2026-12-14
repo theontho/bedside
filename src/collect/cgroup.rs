@@ -195,8 +195,244 @@ pub fn parse_cgroup_v2_relpath(text: &str) -> Option<String> {
     validate_cgroup_relpath(raw)
 }
 
+/// Maximum UTF-8 byte length of a normalized process cgroup/unit label.
+pub const MAX_CGROUP_LABEL_LEN: usize = 64;
+
+fn runtime_scope_id<'a>(seg: &'a str, prefix: &str) -> Option<&'a str> {
+    seg.strip_prefix(prefix).and_then(|s| s.strip_suffix(".scope")).filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn is_runtime_scope(seg: &str, prefix: &str) -> bool {
-    seg.strip_prefix(prefix).and_then(|s| s.strip_suffix(".scope")).is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()))
+    runtime_scope_id(seg, prefix).is_some()
+}
+
+fn short_id(id: &str) -> &str {
+    &id[..id.len().min(12)]
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Unescape systemd `\xHH` sequences (most commonly `\x2d` for `-`) into
+/// printable non-separator ASCII characters.
+fn unescape_systemd_unit(s: &str) -> String {
+    if !s.contains("\\x") {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1] == b'x'
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 2]), hex_val(bytes[i + 3]))
+        {
+            let v = (hi << 4) | lo;
+            if (0x21..=0x7e).contains(&v) && v != b'/' && v != b'\\' {
+                out.push(v as char);
+                i += 4;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap_or('?');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_random_instance_suffix(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if s.bytes().all(|b| b.is_ascii_hexdigit()) && (s.len() >= 6 || s.bytes().any(|b| b.is_ascii_digit())) {
+        return true;
+    }
+    false
+}
+
+fn is_uuid_suffix(parts: &[&str]) -> bool {
+    parts.len() >= 5
+        && [8, 4, 4, 4, 12].iter().zip(parts[parts.len() - 5..].iter()).all(|(&len, seg)| seg.len() == len && seg.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn clean_app_scope(seg: &str) -> Option<String> {
+    let raw = seg.strip_prefix("app-")?.strip_suffix(".scope")?;
+    let unescaped = unescape_systemd_unit(raw);
+    let mut base = unescaped.as_str();
+    let parts: Vec<&str> = base.split('-').collect();
+    if parts.len() > 5 && is_uuid_suffix(&parts) {
+        let trim_len = 36 + 1; // "-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+        if base.len() > trim_len {
+            base = &base[..base.len() - trim_len];
+        }
+    } else if let Some((head, tail)) = base.rsplit_once('-')
+        && !head.is_empty()
+        && is_random_instance_suffix(tail)
+    {
+        base = head;
+    }
+    if let Some(rest) = base.strip_prefix("flatpak-")
+        && !rest.is_empty()
+    {
+        base = rest;
+    } else if let Some(rest) = base.strip_prefix("gnome-").or_else(|| base.strip_prefix("kde-"))
+        && rest.contains('.')
+    {
+        base = rest;
+    }
+    (!base.is_empty()).then(|| base.to_string())
+}
+
+fn sanitize_cgroup_label(raw: &str) -> Option<String> {
+    let mut clean = String::with_capacity(raw.len().min(MAX_CGROUP_LABEL_LEN));
+    for c in raw.chars() {
+        let ch = if c < ' ' || ('\u{7f}'..='\u{9f}').contains(&c) { ' ' } else { c };
+        clean.push(ch);
+    }
+    let trimmed = clean.trim();
+    if trimmed.is_empty() || trimmed == "-" {
+        return None;
+    }
+    let capped = crate::sys::str_prefix(trimmed, MAX_CGROUP_LABEL_LEN).trim_end();
+    if capped.is_empty() || capped == "-" { None } else { Some(capped.to_string()) }
+}
+
+fn is_plain_container_id(seg: &str) -> bool {
+    !seg.is_empty() && !seg.ends_with(".slice") && !seg.ends_with(".service") && !seg.ends_with(".scope")
+}
+
+/// Normalize a raw cgroup v2 path (from `0::<path>` in `/proc/<pid>/cgroup`)
+/// into a concise, sanitized, length-capped human-readable label:
+/// - Docker: `docker-<id>.scope` / `/docker/<id>` -> `docker:<short12>`
+/// - Podman: `libpod-<id>.scope` / `/podman/<id>` -> `podman:<short12>`
+/// - Containerd / K8s: `cri-containerd-<id>.scope` / `/containerd/<id>` -> `ctr:<short12>`
+/// - CRI-O: `crio-<id>.scope` -> `crio:<short12>`
+/// - LXC / systemd-nspawn: `lxc.payload.<name>` / `machine-<name>.scope` -> `lxc:<name>` / `nspawn:<name>`
+/// - Systemd units: `foo.service` -> `foo.service`, `session-2.scope` -> `session-2.scope`,
+///   `app-org.mozilla.firefox-<id>.scope` -> `org.mozilla.firefox`
+/// - Root `/` or invalid path -> `None`
+pub fn normalize_cgroup_label(relpath: &str) -> Option<String> {
+    let relpath = relpath.trim_end_matches(['\r', '\n']);
+    if !relpath.starts_with('/') || relpath.contains('\0') {
+        return None;
+    }
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in relpath.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "." || seg == ".." {
+            return None;
+        }
+        segs.push(seg);
+    }
+    if segs.is_empty() {
+        return None;
+    }
+
+    let mut in_kubepods = false;
+    for (i, &seg) in segs.iter().enumerate() {
+        if let Some(id) = runtime_scope_id(seg, "docker-") {
+            return sanitize_cgroup_label(&format!("docker:{}", short_id(id)));
+        }
+        if seg == "docker"
+            && let Some(&next) = segs.get(i + 1)
+            && is_plain_container_id(next)
+        {
+            return sanitize_cgroup_label(&format!("docker:{}", short_id(next)));
+        }
+        if let Some(id) = runtime_scope_id(seg, "libpod-").or_else(|| runtime_scope_id(seg, "libpod-conmon-")) {
+            return sanitize_cgroup_label(&format!("podman:{}", short_id(id)));
+        }
+        if seg == "podman"
+            && let Some(&next) = segs.get(i + 1)
+            && is_plain_container_id(next)
+        {
+            return sanitize_cgroup_label(&format!("podman:{}", short_id(next)));
+        }
+        if let Some(id) = runtime_scope_id(seg, "cri-containerd-") {
+            return sanitize_cgroup_label(&format!("ctr:{}", short_id(id)));
+        }
+        if seg == "containerd"
+            && let Some(&next) = segs.get(i + 1)
+            && is_plain_container_id(next)
+        {
+            return sanitize_cgroup_label(&format!("ctr:{}", short_id(next)));
+        }
+        if let Some(id) = runtime_scope_id(seg, "crio-").or_else(|| runtime_scope_id(seg, "crio-conmon-")) {
+            return sanitize_cgroup_label(&format!("crio:{}", short_id(id)));
+        }
+        if let Some(name) = seg.strip_prefix("lxc.payload.")
+            && !name.is_empty()
+        {
+            return sanitize_cgroup_label(&format!("lxc:{}", unescape_systemd_unit(name)));
+        }
+        if seg == "lxc"
+            && let Some(&next) = segs.get(i + 1)
+            && is_plain_container_id(next)
+        {
+            return sanitize_cgroup_label(&format!("lxc:{}", unescape_systemd_unit(next)));
+        }
+        if let Some(raw_name) = seg.strip_prefix("machine-").and_then(|s| s.strip_suffix(".scope")) {
+            let name = unescape_systemd_unit(raw_name);
+            if let Some(lxc_name) = name.strip_prefix("lxc-")
+                && !lxc_name.is_empty()
+            {
+                return sanitize_cgroup_label(&format!("lxc:{lxc_name}"));
+            }
+            if !name.is_empty() {
+                return sanitize_cgroup_label(&format!("nspawn:{name}"));
+            }
+        }
+        if seg == "kubepods" || seg == "kubepods.slice" || (seg.starts_with("kubepods-") && seg.ends_with(".slice")) {
+            in_kubepods = true;
+        }
+    }
+
+    if in_kubepods && let Some(&id) = segs.iter().rev().find(|s| (12..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return sanitize_cgroup_label(&format!("ctr:{}", short_id(id)));
+    }
+
+    // No container matched: prefer the deepest systemd `.service` or `.scope`
+    // (skipping a trailing `init.scope` when nested under a parent `.service`,
+    // such as `user@1000.service/init.scope`).
+    let has_service = segs.iter().any(|s| s.ends_with(".service"));
+    for &seg in segs.iter().rev() {
+        if seg == "init.scope" && has_service {
+            continue;
+        }
+        if seg.starts_with("app-")
+            && seg.ends_with(".scope")
+            && let Some(clean) = clean_app_scope(seg)
+        {
+            return sanitize_cgroup_label(&clean);
+        }
+        if seg.ends_with(".service") || seg.ends_with(".scope") {
+            return sanitize_cgroup_label(&unescape_systemd_unit(seg));
+        }
+    }
+
+    // Fall back to the leaf segment (e.g. `agents.slice`, custom cgroup).
+    let leaf = unescape_systemd_unit(segs[segs.len() - 1]);
+    sanitize_cgroup_label(&leaf)
+}
+
+/// Parse `/proc/<pid>/cgroup` contents and normalize the unified v2 cgroup
+/// path (`0::<path>`) into a concise display label.
+pub fn parse_proc_cgroup_label(text: &str) -> Option<String> {
+    let raw = parse::cgroup_v2_path(text)?;
+    normalize_cgroup_label(raw)
 }
 
 /// Whether a single cgroup path segment identifies a container runtime scope
