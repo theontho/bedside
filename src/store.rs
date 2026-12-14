@@ -230,6 +230,26 @@ pub fn list_chunks(dir: &Path) -> Vec<i64> {
     v
 }
 
+/// Fallible chunk listing: returns `Ok(Vec::new())` when `dir` does not exist
+/// yet, and `Err` if opening or reading `dir` fails so callers avoid caching an
+/// incomplete listing.
+fn try_list_chunks(dir: &Path) -> io::Result<Vec<i64>> {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut v = Vec::new();
+    for entry in rd {
+        let entry = entry?;
+        if let Some(s) = entry.file_name().to_str().and_then(parse_chunk_name) {
+            v.push(s);
+        }
+    }
+    v.sort_unstable();
+    Ok(v)
+}
+
 pub fn read_chunk(dir: &Path, start: i64) -> io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     read_chunk_into(dir, start, &mut buf)?;
@@ -1246,8 +1266,9 @@ impl ChunkCache {
     }
 
     /// Sorted chunk start times for tier directory `dir`. Cached across
-    /// queries while `generation` is present and unchanged; falls back to
-    /// `list_chunks` when `generation` is absent or unknown.
+    /// queries while `generation` is present and unchanged (only when directory
+    /// enumeration succeeds); falls back to `list_chunks` when `generation` is
+    /// absent or unknown.
     fn tier_chunks(&mut self, dir: &Path) -> std::sync::Arc<[i64]> {
         if !matches!(self.seen, Some(Some(_))) {
             #[cfg(test)]
@@ -1267,9 +1288,14 @@ impl ChunkCache {
         {
             self.tier_list_misses += 1;
         }
-        let chunks: std::sync::Arc<[i64]> = list_chunks(dir).into();
-        self.tier_chunks.push((dir.to_path_buf(), std::sync::Arc::clone(&chunks)));
-        chunks
+        match try_list_chunks(dir) {
+            Ok(v) => {
+                let chunks: std::sync::Arc<[i64]> = v.into();
+                self.tier_chunks.push((dir.to_path_buf(), std::sync::Arc::clone(&chunks)));
+                chunks
+            }
+            Err(_) => std::sync::Arc::from([]),
+        }
     }
 
     /// Whether `path` is cached and unchanged; marks it read by this query.
@@ -2196,6 +2222,20 @@ mod tests {
         assert_eq!(r5.series[0].aggs[4].max, 50);
         assert_eq!((cache.tier_list_hits, cache.tier_list_misses), (4, 7));
         assert!(cache.tier_chunks.is_empty());
+
+        // Failed directory enumeration (e.g. non-directory blocking `15m`) is NOT cached,
+        // so subsequent queries retry and see real chunks once the error clears.
+        bump_generation(root).unwrap();
+        let m15_path = tier_dir(root, "15m");
+        std::fs::write(&m15_path, b"not a dir").unwrap();
+        let r6 = cached_query(root, &tiers.m15, &["x"], day, day + 86400, 3600, &mut cache);
+        assert_eq!(r6.series[0].aggs[0].n, 0);
+        assert!(cache.tier_chunks.iter().all(|(d, _)| d != &m15_path), "failed dir read must not be cached");
+        std::fs::remove_file(&m15_path).unwrap();
+        rollup_into(&mut s, root, &tiers.m15, day, 1, &[RawSeries { name: "x", scale: 1, vals: &vec![99; 3600] }]).unwrap();
+        let r7 = cached_query(root, &tiers.m15, &["x"], day, day + 86400, 3600, &mut cache);
+        assert_eq!(r7.series[0].aggs[0].max, 99);
+        assert!(cache.tier_chunks.iter().any(|(d, _)| d == &m15_path));
     }
 
     #[test]
