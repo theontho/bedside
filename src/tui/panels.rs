@@ -880,11 +880,17 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
     {
         // the ports it listens on (the daemon's `t` answers)
         let ports = st.ports.data.as_ref().map(|l| super::portsview::ports_of(cx, l, spid as u32)).unwrap_or_default();
-        // two more lines (totals, inspector) when the box is tall enough,
-        // and one for its ports
-        let dh = if in_.r.h >= 14 { 6usize + usize::from(!ports.is_empty() && in_.r.h >= 16) } else { 4 };
-        let dg = in_.sub(0, 0, in_.r.w, dh);
         let extras = mac_extras(sel, pv.hdr.e12span);
+        // two more lines (totals, inspector) when the box is tall enough,
+        // plus one each for ports and GPU/energy extras on taller boxes
+        let mut dh = if in_.r.h >= 14 { 6usize } else { 4 };
+        if !ports.is_empty() && in_.r.h >= dh + 10 {
+            dh += 1;
+        }
+        if !extras.is_empty() && in_.r.h >= dh + 10 {
+            dh += 1;
+        }
+        let dg = in_.sub(0, 0, in_.r.w, dh);
         let insp = pv.insp.as_ref().filter(|(p, _, _)| *p == spid).map(|(_, _, d)| d);
         let dd = Detail {
             mem_total: mem_total_bytes,
@@ -1442,7 +1448,7 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail) {
         y += 1;
     }
     if g.r.h > y + 1 && !d.extras.is_empty() {
-        // macOS Activity Monitor fields: GPU %, 12-hour energy, sleep assertions
+        // GPU %, VRAM, and macOS Activity Monitor fields: 12-hour energy, sleep assertions
         let parts: Vec<&str> = d.extras.split(" · ").collect();
         let fit = if parts.len() > 1 { join_fit(&parts, " · ", w) } else { cut_ellip(d.extras, w).into_owned() };
         g.text(s, 0, y, &fit, PLAIN);
@@ -1829,6 +1835,45 @@ mod tests {
         assert_eq!(mac_extras(&r, 0.0), "GPU 3.2% · VRAM 2.0 GiB");
         r.gpu = None;
         assert_eq!(mac_extras(&r, 0.0), "VRAM 2.0 GiB");
+    }
+
+    #[test]
+    fn detail_card_renders_gpu_and_vram_extras_on_tall_panel() {
+        let cfg = crate::config::Config::default();
+        let mut st = State::new(&cfg);
+        st.have_data = true;
+        st.info.set(b"host=gpu0\nos=linux\ncores=8\nprocs=cpu,mem,disk,time\n");
+        let payload = b"sort=cpu\nkeys=cpu,mem,time\nprocs=2\nwindow=2.00\n\n\
+            100\tmac\t50.0\t209715200\t-\t-\t-\t-\t-\tpython3\tpython3 train.py\t1\tR\t4\t125.00\t-\t-\t-\t-\t42.5\t-\t-\t-\t-\t-\t2147483648\n\
+            101\tmac\t1.0\t10485760\t-\t-\t-\t-\t-\tbash\tbash\t1\tS\t1\t1.00\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\n";
+        st.pv.on_procs(payload);
+        st.pv.selected_pid = Some(100);
+        st.pv.detail = true;
+
+        let render = |st: &mut State, w: usize, h: usize| -> String {
+            let mut s = Screen::default();
+            s.resize(w, h);
+            s.clear();
+            s.clipped = 0;
+            proc_box(st, &btop::Ctx::DEFAULT, &mut s, Rect { x: 0, y: 0, w, h });
+            assert_eq!(s.clipped, 0, "clipped at {w}x{h}");
+            (0..h).map(|y| s.back[y * w..(y + 1) * w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n")
+        };
+
+        // Tall panel without ports (r.h = 18 => in_.r.h = 16, dh = 7): GPU % and VRAM render.
+        let out = render(&mut st, 80, 18);
+        assert!(out.contains("GPU 42.5% · VRAM 2.0 GiB"), "expected GPU+VRAM line in:\n{out}");
+
+        // Tall panel with both listening ports and GPU+VRAM (r.h = 19 => in_.r.h = 17, dh = 8): both render.
+        st.ports.data = Some(crate::proto::listening::parse(b"t=1\n\ntcp\t0.0.0.0\t8080\t100\tpython3\tmac\t-\n").unwrap());
+        let out_ports = render(&mut st, 80, 19);
+        assert!(out_ports.contains("listens tcp :8080"), "expected ports line in:\n{out_ports}");
+        assert!(out_ports.contains("GPU 42.5% · VRAM 2.0 GiB"), "expected GPU+VRAM line alongside ports in:\n{out_ports}");
+
+        // VRAM-only (no GPU %): VRAM text still renders.
+        st.pv.rows[0].gpu = None;
+        let out_vram = render(&mut st, 80, 19);
+        assert!(out_vram.contains("VRAM 2.0 GiB"), "expected VRAM-only line in:\n{out_vram}");
     }
 
     #[test]

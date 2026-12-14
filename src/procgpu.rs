@@ -12,9 +12,10 @@
 //!   `drm-engine-capacity-<name>`), or `drm-cycles-<name>` against
 //!   `drm-total-cycles-<name>` (`xe`); VRAM is the resident memory of
 //!   `vram*`/`local*` regions. `drm-client-id` (with `drm-pdev`) deduplicates
-//!   a client opened via multiple fds. Each PID's fd table is re-listed only
-//!   when `st_size` of `/proc/<pid>/fd` changes (Linux 6.2+), or once a minute
-//!   on kernels that report 0.
+//!   a client opened via multiple fds. Each PID's fd table is re-listed when
+//!   `st_size` of `/proc/<pid>/fd` changes (Linux 6.2+) or after a periodic
+//!   timeout (`RELIST_S`), catching fd replacement at an unchanged count and
+//!   kernels that report 0.
 // The DRM parser and NVML aggregation compile everywhere so their unit tests
 // run on every host.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -98,11 +99,18 @@ pub fn accumulate_nvml_device(
     }
     // Average SM % per PID on this device (ignoring driver sentinel values > 100).
     let mut dev_util: Vec<(i32, u64, u32)> = Vec::new();
+    let mut rejected: Vec<i32> = Vec::new();
     for u in utils {
-        if u.pid == 0 || u.sm_util > 100 {
+        if u.pid == 0 {
             continue;
         }
         let Ok(pid) = i32::try_from(u.pid) else { continue };
+        if u.sm_util > 100 {
+            if !rejected.contains(&pid) {
+                rejected.push(pid);
+            }
+            continue;
+        }
         match dev_util.iter_mut().find(|e| e.0 == pid) {
             Some(e) => {
                 e.1 = e.1.saturating_add(u64::from(u.sm_util));
@@ -118,9 +126,11 @@ pub fn accumulate_nvml_device(
     }
     // Processes actively holding a context on this device with no SM samples
     // in this window report 0.0% when NVML process utilization is supported.
+    // Preserve unknown utilization when every sample returned for a PID was a
+    // rejected sentinel (> 100).
     if util_supported {
         for &(pid, _) in &dev_procs {
-            if !dev_util.iter().any(|e| e.0 == pid) {
+            if !dev_util.iter().any(|e| e.0 == pid) && !rejected.contains(&pid) {
                 out.entry(pid).or_default().gpu.get_or_insert(0.0);
             }
         }
@@ -187,6 +197,9 @@ pub struct DrmClient {
     pub nvidia: bool,
     /// Busy ns of the counted engines, each divided by its capacity.
     pub busy_ns: u64,
+    /// True when fdinfo carried at least one usable counted busy counter
+    /// (`drm-engine-*` or paired `drm-cycles-*` + `drm-total-cycles-*`).
+    pub has_busy: bool,
     /// (class hash, cycles, total cycles) of cycle-counted engines (xe).
     pub cyc: [(u64, u64, u64); MAX_CYC],
     pub n_cyc: usize,
@@ -225,8 +238,8 @@ pub fn parse_fdinfo(text: &str) -> Option<DrmClient> {
     let mut driver = "";
     let mut pdev = "";
     let mut id = None;
-    // engine name -> (ns, capacity); capacity lines may follow the engine
-    let mut eng: [(&str, u64, u64); 12] = [("", 0, 1); 12];
+    // engine name -> (ns, capacity, seen_engine); capacity lines may follow the engine
+    let mut eng: [(&str, u64, u64, bool); 12] = [("", 0, 1, false); 12];
     let mut n_eng = 0;
     let mut tot_cyc: [(&str, u64); MAX_CYC] = [("", 0); MAX_CYC];
     let mut n_tot = 0;
@@ -250,25 +263,33 @@ pub fn parse_fdinfo(text: &str) -> Option<DrmClient> {
             if let Some(e) = eng[..n_eng].iter_mut().find(|e| e.0 == name) {
                 e.2 = cap;
             } else if n_eng < eng.len() {
-                eng[n_eng] = (name, 0, cap);
+                eng[n_eng] = (name, 0, cap, false);
                 n_eng += 1;
             }
         } else if let Some(name) = k.strip_prefix("engine-") {
-            let ns = v.strip_suffix("ns").unwrap_or(v).trim().parse::<u64>().unwrap_or(0);
-            if let Some(e) = eng[..n_eng].iter_mut().find(|e| e.0 == name) {
-                e.1 = e.1.saturating_add(ns);
-            } else if n_eng < eng.len() {
-                eng[n_eng] = (name, ns, 1);
-                n_eng += 1;
+            if let Ok(ns) = v.strip_suffix("ns").unwrap_or(v).trim().parse::<u64>() {
+                if let Some(e) = eng[..n_eng].iter_mut().find(|e| e.0 == name) {
+                    e.1 = e.1.saturating_add(ns);
+                    e.3 = true;
+                } else if n_eng < eng.len() {
+                    eng[n_eng] = (name, ns, 1, true);
+                    n_eng += 1;
+                }
             }
         } else if let Some(name) = k.strip_prefix("total-cycles-") {
-            if counted_engine(name) && n_tot < MAX_CYC {
-                tot_cyc[n_tot] = (name, v.parse().unwrap_or(0));
+            if counted_engine(name)
+                && n_tot < MAX_CYC
+                && let Ok(val) = v.parse::<u64>()
+            {
+                tot_cyc[n_tot] = (name, val);
                 n_tot += 1;
             }
         } else if let Some(name) = k.strip_prefix("cycles-") {
-            if counted_engine(name) && n_c < MAX_CYC {
-                cyc[n_c] = (name, v.parse().unwrap_or(0));
+            if counted_engine(name)
+                && n_c < MAX_CYC
+                && let Ok(val) = v.parse::<u64>()
+            {
+                cyc[n_c] = (name, val);
                 n_c += 1;
             }
         } else {
@@ -297,9 +318,10 @@ pub fn parse_fdinfo(text: &str) -> Option<DrmClient> {
     if let Some(id) = id {
         c.key = fnv(c.pdev_hash, &id.to_le_bytes()) | 1;
     }
-    for &(name, ns, cap) in &eng[..n_eng] {
-        if counted_engine(name) {
+    for &(name, ns, cap, seen) in &eng[..n_eng] {
+        if seen && counted_engine(name) {
             c.busy_ns = c.busy_ns.saturating_add(ns / cap);
+            c.has_busy = true;
         }
     }
     for &(name, cy) in &cyc[..n_c] {
@@ -307,6 +329,7 @@ pub fn parse_fdinfo(text: &str) -> Option<DrmClient> {
         let cap = eng[..n_eng].iter().find(|e| e.0 == name).map_or(1, |e| e.2);
         c.cyc[c.n_cyc] = (fnv(FNV0, name.as_bytes()), cy / cap, tot);
         c.n_cyc += 1;
+        c.has_busy = true;
     }
     if let Some(i) = (0..3).find(|&i| has[i]) {
         c.vram = vram[i];
@@ -320,9 +343,22 @@ pub fn parse_fdinfo(text: &str) -> Option<DrmClient> {
 pub struct DrmPrev {
     pub key: u64,
     pub busy_ns: u64,
+    pub has_busy: bool,
     pub cyc: [(u64, u64, u64); MAX_CYC],
     pub n_cyc: usize,
     pub t_ns: u64,
+}
+
+/// Rescan an fd table at least this often (catches fd replacement at an
+/// unchanged count and kernels where `st_size` of `/proc/<pid>/fd` is 0).
+pub const RELIST_S: u64 = 60;
+
+/// True when a process's `/proc/<pid>/fd` directory should be re-listed:
+/// either its `st_size` changed (or was invalidated) or `RELIST_S` has elapsed
+/// since the last listing (including when `n > 0`, since an unchanged
+/// descriptor count can still hide a replaced fd).
+pub fn should_relist(n: i64, cached: Option<i64>, listed_ns: u64, now_ns: u64) -> bool {
+    Some(n) != cached || now_ns.saturating_sub(listed_ns) >= RELIST_S * 1_000_000_000
 }
 
 /// Busy fraction (1.0 = one engine busy all the time) of a client since its
@@ -349,6 +385,15 @@ pub fn busy_frac(c: &DrmClient, prev: Option<&DrmPrev>, now_ns: u64, fresh_since
     }
 }
 
+/// Busy fraction delta between two DRM readings of the same client, or `None`
+/// when either reading lacked usable busy counters or time did not advance.
+pub fn drm_busy_delta(c: &DrmClient, prev: &DrmPrev, now_ns: u64) -> Option<f64> {
+    if !c.has_busy || !prev.has_busy || now_ns <= prev.t_ns {
+        return None;
+    }
+    Some(busy_frac(c, Some(prev), now_ns, None))
+}
+
 // ---------------------------------------------------------------- Linux DRM
 
 #[cfg(target_os = "linux")]
@@ -356,15 +401,12 @@ pub use linux::{ProcDrmScan, fd_count, has_drm, list_drm_fds};
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{DrmPrev, PidGpu, busy_frac, parse_fdinfo};
+    use super::{DrmPrev, PidGpu, drm_busy_delta, parse_fdinfo, should_relist};
     use crate::procs::{proc_path, read_proc};
     use crate::sys;
     use std::collections::HashMap;
     use std::ffi::{CStr, CString};
     use std::ptr::NonNull;
-
-    /// Rescan an fd table at least this often when st_size gives no count.
-    const RELIST_S: u64 = 60;
 
     struct DirGuard(NonNull<libc::DIR>);
 
@@ -393,7 +435,17 @@ mod linux {
         (unsafe { libc::stat(p, &mut st) } == 0).then_some(st.st_size)
     }
 
+    #[cfg(test)]
+    pub(super) fn fd_count_at(root: &str, pid: i32) -> Option<i64> {
+        fd_count_at_impl(root, pid)
+    }
+
+    #[cfg(not(test))]
     fn fd_count_at(root: &str, pid: i32) -> Option<i64> {
+        fd_count_at_impl(root, pid)
+    }
+
+    fn fd_count_at_impl(root: &str, pid: i32) -> Option<i64> {
         if root == "/proc" {
             return fd_count(pid);
         }
@@ -533,8 +585,7 @@ mod linux {
                 entry.prev.clear();
                 return None;
             };
-            let stale = Some(n) != entry.nfds || (n == 0 && now_ns.saturating_sub(entry.listed_ns) >= RELIST_S * 1_000_000_000);
-            if stale {
+            if should_relist(n, entry.nfds, entry.listed_ns, now_ns) {
                 list_drm_fds_at(&self.root, pid, &mut entry.fds);
                 entry.nfds = Some(n);
                 entry.listed_ns = now_ns;
@@ -576,16 +627,15 @@ mod linux {
                 // colliding with odd drm-client-id keys.
                 let k = if c.key != 0 { c.key } else { (fd.max(0) as u64 + 1) << 1 };
                 if let Some(prev) = entry.prev.iter().find(|p| p.key == k)
-                    && now_ns > prev.t_ns
+                    && let Some(f) = drm_busy_delta(&c, prev, now_ns)
                 {
-                    let f = busy_frac(&c, Some(prev), now_ns, None);
                     match dev_busy.iter_mut().find(|d| d.0 == c.pdev_hash) {
                         Some(d) => d.1 += f,
                         None => dev_busy.push((c.pdev_hash, f)),
                     }
                     any_delta = true;
                 }
-                next_prev.push(DrmPrev { key: k, busy_ns: c.busy_ns, cyc: c.cyc, n_cyc: c.n_cyc, t_ns: now_ns });
+                next_prev.push(DrmPrev { key: k, busy_ns: c.busy_ns, has_busy: c.has_busy, cyc: c.cyc, n_cyc: c.n_cyc, t_ns: now_ns });
                 if c.has_vram {
                     vram = vram.saturating_add(c.vram);
                     any_vram = true;
@@ -636,11 +686,12 @@ drm-cycles-vcs:\t100\ndrm-total-cycles-vcs:\t7655183225\ndrm-engine-capacity-vcs
         let c = parse_fdinfo(AMDGPU).unwrap();
         // gfx + compute; dec/enc are not compute or render work
         assert_eq!(c.busy_ns, 2881347726 + 1000);
+        assert!(c.has_busy);
         assert_eq!(c.vram, 209236 << 10);
         assert!(c.has_vram);
         assert!(!c.nvidia && c.key != 0 && c.n_cyc == 0);
         let o = parse_fdinfo(AMDGPU_OLD).unwrap();
-        assert_eq!((o.busy_ns, o.vram, o.has_vram), (300, 1 << 20, true));
+        assert_eq!((o.busy_ns, o.has_busy, o.vram, o.has_vram), (300, true, 1 << 20, true));
         assert_ne!(o.key, c.key);
     }
 
@@ -649,14 +700,57 @@ drm-cycles-vcs:\t100\ndrm-total-cycles-vcs:\t7655183225\ndrm-engine-capacity-vcs
         let c = parse_fdinfo(I915).unwrap();
         // render + compute/4 (capacity after the engine line); copy and video not counted
         assert_eq!(c.busy_ns, 9288864723 + 100);
+        assert!(c.has_busy);
         assert_eq!((c.vram, c.has_vram), (3 << 20, true));
         let igpu = parse_fdinfo(I915_IGPU).unwrap();
-        assert_eq!((igpu.busy_ns, igpu.vram, igpu.has_vram), (5000, 0, false));
+        assert_eq!((igpu.busy_ns, igpu.has_busy, igpu.vram, igpu.has_vram), (5000, true, 0, false));
         let x = parse_fdinfo(XE).unwrap();
         assert_eq!(x.busy_ns, 0);
+        assert!(x.has_busy);
         assert_eq!(x.n_cyc, 2, "rcs and ccs, not bcs/vcs");
         assert_eq!((x.cyc[0].1, x.cyc[0].2), (28257900, 7655183225));
         assert_eq!((x.vram, x.has_vram), (23992 << 10, true));
+    }
+
+    #[test]
+    fn fdinfo_vram_only_has_no_busy_counter_and_yields_no_delta() {
+        // Valid DRM fdinfo with VRAM but no engine or cycle accounting.
+        let vram_only = "drm-driver:\tamdgpu\ndrm-client-id:\t11\ndrm-pdev:\t0000:03:00.0\ndrm-resident-vram:\t128 MiB\n";
+        let c = parse_fdinfo(vram_only).unwrap();
+        assert_eq!((c.has_busy, c.has_vram, c.vram), (false, true, 128 << 20));
+        let prev = DrmPrev { key: c.key, busy_ns: c.busy_ns, has_busy: c.has_busy, cyc: c.cyc, n_cyc: c.n_cyc, t_ns: 1_000_000_000 };
+        assert_eq!(drm_busy_delta(&c, &prev, 3_000_000_000), None);
+
+        // Non-counted engine alone, capacity alone, or unpaired cycles do not count as usable busy counters.
+        let dec_only = "drm-driver:\tamdgpu\ndrm-client-id:\t12\ndrm-resident-vram:\t64 MiB\ndrm-engine-dec:\t5000 ns\n";
+        assert!(!parse_fdinfo(dec_only).unwrap().has_busy);
+        let cap_only = "drm-driver:\txe\ndrm-client-id:\t13\ndrm-resident-vram0:\t64 MiB\ndrm-engine-capacity-rcs:\t1\n";
+        assert!(!parse_fdinfo(cap_only).unwrap().has_busy);
+        let unpaired_cyc = "drm-driver:\txe\ndrm-client-id:\t14\ndrm-resident-vram0:\t64 MiB\ndrm-cycles-rcs:\t100\n";
+        assert!(!parse_fdinfo(unpaired_cyc).unwrap().has_busy);
+
+        // Explicit zero engine counter IS a usable busy counter (idle -> 0.0 delta).
+        let idle_eng = "drm-driver:\tamdgpu\ndrm-client-id:\t15\ndrm-resident-vram:\t64 MiB\ndrm-engine-gfx:\t0 ns\n";
+        let idle = parse_fdinfo(idle_eng).unwrap();
+        assert!(idle.has_busy);
+        let prev_idle = DrmPrev { key: idle.key, busy_ns: 0, has_busy: true, cyc: idle.cyc, n_cyc: 0, t_ns: 1_000_000_000 };
+        assert_eq!(drm_busy_delta(&idle, &prev_idle, 3_000_000_000), Some(0.0));
+    }
+
+    #[test]
+    fn should_relist_applies_periodic_timeout_to_nonzero_fd_counts() {
+        let t0 = 10_000_000_000u64;
+        let timeout_ns = RELIST_S * 1_000_000_000;
+        // Uncached / invalidated always relists.
+        assert!(should_relist(12, None, t0, t0));
+        // Changed count relists immediately.
+        assert!(should_relist(13, Some(12), t0, t0 + 1));
+        // Unchanged nonzero count stays cached before RELIST_S, then relists at RELIST_S.
+        assert!(!should_relist(12, Some(12), t0, t0 + timeout_ns - 1));
+        assert!(should_relist(12, Some(12), t0, t0 + timeout_ns));
+        // Unchanged zero count also follows RELIST_S.
+        assert!(!should_relist(0, Some(0), t0, t0 + timeout_ns - 1));
+        assert!(should_relist(0, Some(0), t0, t0 + timeout_ns));
     }
 
     #[test]
@@ -674,20 +768,24 @@ drm-cycles-vcs:\t100\ndrm-total-cycles-vcs:\t7655183225\ndrm-engine-capacity-vcs
         let mut out: HashMap<i32, PidGpu, sys::FastBuildHasher> = HashMap::default();
         // GPU 0:
         // - PID 100: compute + graphics (same 4 GiB VRAM reported twice) + 2 util samples (40%, 60%)
-        // - PID 200: idle model holding 8 GiB VRAM, no util samples
-        // - PID 300: WDDM unavailable VRAM (u64::MAX), 25% SM util
+        // - PID 200: idle model holding 8 GiB VRAM, no util samples -> synthesized 0.0%
+        // - PID 300: WDDM unavailable VRAM (u64::MAX), 25% SM util + sentinel sample -> 25.0%
+        // - PID 400: holds context with 2 GiB VRAM, ONLY sentinel SM samples (> 100) -> gpu stays None
         let p0 = [
             ProcessInfo { pid: 100, used_gpu_memory: 4 << 30, ..Default::default() },
             ProcessInfo { pid: 100, used_gpu_memory: 4 << 30, ..Default::default() },
             ProcessInfo { pid: 200, used_gpu_memory: 8 << 30, ..Default::default() },
             ProcessInfo { pid: 300, used_gpu_memory: u64::MAX, ..Default::default() },
+            ProcessInfo { pid: 400, used_gpu_memory: 2 << 30, ..Default::default() },
             ProcessInfo { pid: 0, used_gpu_memory: 1 << 20, ..Default::default() },
         ];
         let u0 = [
             ProcessUtil { pid: 100, timestamp: 10, sm_util: 40, ..Default::default() },
             ProcessUtil { pid: 100, timestamp: 20, sm_util: 60, ..Default::default() },
             ProcessUtil { pid: 300, timestamp: 20, sm_util: 25, ..Default::default() },
-            ProcessUtil { pid: 300, timestamp: 25, sm_util: u32::MAX, ..Default::default() }, // sentinel ignored
+            ProcessUtil { pid: 300, timestamp: 25, sm_util: u32::MAX, ..Default::default() }, // sentinel ignored; valid sample kept
+            ProcessUtil { pid: 400, timestamp: 20, sm_util: u32::MAX, ..Default::default() }, // all samples rejected
+            ProcessUtil { pid: 400, timestamp: 25, sm_util: 101, ..Default::default() },
         ];
         accumulate_nvml_device(&p0, &u0, true, true, &mut out);
         // GPU 1:
@@ -699,6 +797,7 @@ drm-cycles-vcs:\t100\ndrm-total-cycles-vcs:\t7655183225\ndrm-engine-capacity-vcs
         assert_eq!(out.get(&100), Some(&PidGpu { gpu: Some(130.0), vram: Some(10 << 30) }));
         assert_eq!(out.get(&200), Some(&PidGpu { gpu: Some(0.0), vram: Some(8 << 30) }));
         assert_eq!(out.get(&300), Some(&PidGpu { gpu: Some(25.0), vram: None }));
+        assert_eq!(out.get(&400), Some(&PidGpu { gpu: None, vram: Some(2 << 30) }));
         assert!(!out.contains_key(&0));
 
         // Cold scan (emit_util = false): VRAM populated immediately, GPU % stays None
@@ -750,5 +849,51 @@ drm-cycles-vcs:\t100\ndrm-total-cycles-vcs:\t7655183225\ndrm-engine-capacity-vcs
         // Pruning drops exited PIDs
         drm.prune(|_, _| false);
         assert!(drm.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_proc_drm_scan_vram_only_fdinfo_keeps_gpu_none() {
+        let root = crate::store::TmpDir::new("procgpu-drm-vram-only");
+        let pdir = root.0.join("200");
+        std::fs::create_dir_all(pdir.join("fd")).unwrap();
+        std::fs::create_dir_all(pdir.join("fdinfo")).unwrap();
+        std::os::unix::fs::symlink("/dev/dri/renderD128", pdir.join("fd/3")).unwrap();
+        std::fs::write(pdir.join("fdinfo/3"), "drm-driver:\tamdgpu\ndrm-client-id:\t4\ndrm-pdev:\t0000:03:00.0\ndrm-resident-vram:\t128 MiB\n").unwrap();
+
+        let mut drm = ProcDrmScan::new_at(root.0.to_str().unwrap());
+        assert_eq!(drm.sample_pid_once(200, 11, 1_000_000_000, 1), Some(PidGpu { gpu: None, vram: Some(128 << 20) }));
+        // Even after time elapses, missing busy counters must keep gpu == None while updating VRAM.
+        std::fs::write(pdir.join("fdinfo/3"), "drm-driver:\tamdgpu\ndrm-client-id:\t4\ndrm-pdev:\t0000:03:00.0\ndrm-resident-vram:\t256 MiB\n").unwrap();
+        assert_eq!(drm.sample_pid_once(200, 11, 3_000_000_000, 2), Some(PidGpu { gpu: None, vram: Some(256 << 20) }));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_proc_drm_scan_relists_after_timeout_when_fd_count_unchanged_and_nonzero() {
+        let root = crate::store::TmpDir::new("procgpu-drm-relist");
+        let root_s = root.0.to_str().unwrap();
+        let pdir = root.0.join("300");
+        std::fs::create_dir_all(pdir.join("fd")).unwrap();
+        std::fs::create_dir_all(pdir.join("fdinfo")).unwrap();
+        std::os::unix::fs::symlink("/dev/null", pdir.join("fd/3")).unwrap();
+
+        let n_before = linux::fd_count_at(root_s, 300).unwrap();
+        assert!(n_before > 0, "expected nonzero directory st_size");
+
+        let mut drm = ProcDrmScan::new_at(root_s);
+        let t0 = 1_000_000_000u64;
+        assert_eq!(drm.sample_pid_once(300, 22, t0, 1), None);
+
+        // Replace ordinary fd 3 with a DRM fd without changing the fd count.
+        std::fs::remove_file(pdir.join("fd/3")).unwrap();
+        std::os::unix::fs::symlink("/dev/dri/renderD128", pdir.join("fd/3")).unwrap();
+        std::fs::write(pdir.join("fdinfo/3"), "drm-driver:\tamdgpu\ndrm-client-id:\t7\ndrm-pdev:\t0000:03:00.0\ndrm-resident-vram:\t64 MiB\n").unwrap();
+        assert_eq!(linux::fd_count_at(root_s, 300), Some(n_before));
+
+        // Before RELIST_S elapses, the cached empty DRM fd list is reused.
+        assert_eq!(drm.sample_pid_once(300, 22, t0 + (RELIST_S - 1) * 1_000_000_000, 2), None);
+        // Once RELIST_S elapses, the fd table is re-listed even though st_size is nonzero and unchanged.
+        assert_eq!(drm.sample_pid_once(300, 22, t0 + RELIST_S * 1_000_000_000, 3), Some(PidGpu { gpu: None, vram: Some(64 << 20) }));
     }
 }

@@ -48,7 +48,7 @@ impl Deltas {
         let p = if c.key != 0 { self.prev.iter().find(|p| p.key == c.key) } else { None };
         let f = busy_frac(c, p, now_ns, fresh_since);
         if c.key != 0 {
-            self.next.push(DrmPrev { key: c.key, busy_ns: c.busy_ns, cyc: c.cyc, n_cyc: c.n_cyc, t_ns: now_ns });
+            self.next.push(DrmPrev { key: c.key, busy_ns: c.busy_ns, has_busy: c.has_busy, cyc: c.cyc, n_cyc: c.n_cyc, t_ns: now_ns });
         }
         Some(f)
     }
@@ -72,11 +72,8 @@ pub use linux::DrmScan;
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{Deltas, JobGpu};
-    use crate::procgpu::{fd_count, list_drm_fds, parse_fdinfo};
+    use crate::procgpu::{fd_count, list_drm_fds, parse_fdinfo, should_relist};
     use crate::procs::read_proc;
-
-    /// Rescan an fd table at least this often when st_size gives no count.
-    const RELIST_S: u64 = 60;
 
     struct PidFds {
         pid: i32,
@@ -124,8 +121,7 @@ mod linux {
                 let pf = &mut self.pids[i];
                 pf.scan_gen = self.scan_gen;
                 let Some(n) = fd_count(pid) else { continue };
-                let stale = Some(n) != pf.nfds || (n == 0 && self.now_ns.saturating_sub(pf.listed_ns) >= RELIST_S * 1_000_000_000);
-                if stale {
+                if should_relist(n, pf.nfds, pf.listed_ns, self.now_ns) {
                     list_drm_fds(pid, &mut pf.fds);
                     pf.nfds = Some(n);
                     pf.listed_ns = self.now_ns;
@@ -256,7 +252,7 @@ mod mac {
                     continue;
                 }
                 // a process's clients summed: keyed by pid
-                let c = DrmClient { key: (pid as u64) << 1 | 1, busy_ns: ns, ..Default::default() };
+                let c = DrmClient { key: (pid as u64) << 1 | 1, busy_ns: ns, has_busy: true, ..Default::default() };
                 if let Some(f) = self.deltas.client(&c, self.now_ns, fresh_since) {
                     busy += f;
                     any = true;
