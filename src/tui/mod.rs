@@ -342,7 +342,7 @@ impl<'c> State<'c> {
             show_ports: false,
             ports: portsview::View::default(),
             ports_local: None,
-            interval_s: 1,
+            interval_s: cfg.interval.max(1),
             quit: false,
             mem_split: cfg.mem_graphs == "split",
             net_sync: false,

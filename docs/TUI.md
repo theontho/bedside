@@ -98,10 +98,10 @@ same adaptive layout.
   - E/P averages and the busiest core.
 
   With the GPU box on, the GPU rows and the mirrored GPU graph move there.
-  The top border shows the host, clock, total power, battery and the sample
-  interval. Rows the cores leave free take the pressure line, then the CPU
-  split; a box without spare rows drops them (in the narrow layout, while
-  the graph keeps three rows).
+  The top border shows the host, clock, total power, battery and the live
+  graph timespan (`live 2m`, or `zoom 1h` when zoomed). Rows the cores leave
+  free take the pressure line, then the CPU split; a box without spare rows
+  drops them (in the narrow layout, while the graph keeps three rows).
 - **gpu** (`8`, off by default; GPU hosts only): one section per GPU with
   its name, utilization, temperature and power, a utilization history
   graph, a memory meter with its history, and a line of clocks, fan,

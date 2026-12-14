@@ -131,6 +131,7 @@ impl<'c> State<'c> {
             // a fresh directory comes with the subscription
             self.dir.clear();
             self.info.set(b"");
+            self.interval_s = self.cfg.interval.max(1);
             self.last_t = 0;
             self.hist_upto = None;
             self.hist_fresh = 0;

@@ -64,6 +64,30 @@ pub(crate) fn watts_str(w: f64) -> SBuf<16> {
     if w < 10.0 { sf!(16, "{w:.1}W") } else { sf!(16, "{w:.0}W") }
 }
 
+/// Format a live graph's visible timespan from milliseconds: `"<1s"`, `"23s"`,
+/// `"1m30s"`, `"2m"`, `"1h15m"`, etc.
+pub(crate) fn live_span_str(ms: u64) -> SBuf<24> {
+    if ms < 1000 {
+        return sf!(24, "<1s");
+    }
+    let secs = ms.saturating_add(500) / 1000;
+    if secs < 60 {
+        return sf!(24, "{secs}s");
+    }
+    if secs < 3600 {
+        let (m, s) = (secs / 60, secs % 60);
+        return if s == 0 { sf!(24, "{m}m") } else { sf!(24, "{m}m{s}s") };
+    }
+    let (h, rem) = (secs / 3600, secs % 3600);
+    let (m, s) = (rem / 60, rem % 60);
+    match (m, s) {
+        (0, 0) => sf!(24, "{h}h"),
+        (m, 0) => sf!(24, "{h}h{m}m"),
+        (0, s) => sf!(24, "{h}h{s}s"),
+        (m, s) => sf!(24, "{h}h{m}m{s}s"),
+    }
+}
+
 /// Terminal cells `s` takes (wide glyphs two, combining marks none).
 pub(crate) fn ulen(s: &str) -> usize {
     term::str_width(s)

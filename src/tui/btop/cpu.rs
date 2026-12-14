@@ -152,6 +152,110 @@ pub(super) fn fit_gpu_labels(cx: &Ctx, rows: &mut [GpuRow], w: usize) {
     }
 }
 
+struct CpuPanelLayout {
+    graph_w: usize,
+    panel_w: usize,
+    panel_h: usize,
+    cols: usize,
+    core_rows: usize,
+    lw: usize,
+    ew: usize,
+    gw: usize,
+    temp_on: bool,
+    det: usize,
+    press_on: bool,
+    split_on: bool,
+}
+
+fn cpu_panel_layout(st: &State, cx: &Ctx, in_r: Rect, nc: usize, gr: &[GpuRow], has_load: bool) -> CpuPanelLayout {
+    let d = &st.dir;
+    let ng = gr.len();
+    let lw = ulen(&sf!(8, "C{}", nc.saturating_sub(1))).max(3);
+    // the GPU detail line is optional: only when the cores still fit in two
+    // columns with it
+    let base_rows = 1 + ng + usize::from(has_load);
+    let ndet_rows = gr.iter().filter(|g| has_detail(st, g)).count();
+    let det = usize::from(ndet_rows > 0 && in_r.h >= 2 + base_rows + ndet_rows + nc.div_ceil(2));
+    let fixed_rows = base_rows + det * ndet_rows;
+    let avail_rows = in_r.h.saturating_sub(2 + fixed_rows);
+    let mut cols: usize = if nc >= 4 { 2 } else { 1 };
+    while avail_rows > 0 && cols * avail_rows < nc {
+        cols += 1;
+    }
+    // per-core temperatures only where the host reports them
+    let temp_on = cx.o.coretemp && d.has("t.c.0");
+    let max_panel = in_r.w * 48 / 100;
+    // no more columns than the panel has room for, each with its name and
+    // % (a short box shows the first cores rather than none legibly)
+    let min_ew = lw + 1 + 5 + if temp_on { 1 + 5 + 6 } else { 0 };
+    cols = cols.min((max_panel.saturating_sub(1) / (min_ew + 1)).max(1));
+    let core_rows = if nc == 0 { 0 } else { avail_rows.min(nc.div_ceil(cols)) };
+    // rows the cores leave go to the pressure line, then the CPU split
+    let mut spare = in_r.h.saturating_sub(2 + core_rows + fixed_rows);
+    let press_on = spare > 0 && has_psi(st);
+    spare -= usize::from(press_on);
+    let split_on = spare > 0 && split_parts(st, cx).len() > 1;
+    let extra_rows = usize::from(press_on) + usize::from(split_on);
+    // entry: "C0  ⣀⣀⣀⣀⣀⣀⣀⣀⣦⣤  52% ⣀⣀⣀⣀⣤  56°C"
+    let temp_w = if temp_on { 1 + 5 + 6 } else { 0 };
+    let mut gw: usize = if temp_on { 10 } else { 16 };
+    let mut panel_w;
+    loop {
+        let ew = lw + 1 + gw + 5 + temp_w;
+        panel_w = cols * ew + (cols - 1) + 2;
+        if panel_w <= max_panel || gw == 0 {
+            break;
+        }
+        gw -= 1;
+    }
+    panel_w = max_panel.min(panel_w.max(44));
+    let ew = (panel_w - 2 - (cols - 1)) / cols;
+    let gw = ew.saturating_sub(lw + 1 + 5 + temp_w);
+    let panel_h = in_r.h.min(2 + core_rows + fixed_rows + extra_rows);
+    let graph_w = in_r.w - panel_w;
+    CpuPanelLayout { graph_w, panel_w, panel_h, cols, core_rows, lw, ew, gw, temp_on, det, press_on, split_on }
+}
+
+fn live_interval_ms(st: &State, cx: &Ctx) -> u64 {
+    if st.local.is_some() {
+        return if cx.o.update_ms > 0 { u64::from(cx.o.update_ms) } else { u64::from(st.interval_s.max(1)) * 1000 };
+    }
+    if let Some(ms) = st.info.num("interval_ms").filter(|&v| v > 0.0) {
+        return (ms.round() as u64).clamp(1000, 3_600_000);
+    }
+    if let Some(secs) = st.info.num("interval").filter(|&v| v > 0.0) {
+        return ((secs * 1000.0).round() as u64).clamp(1000, 3_600_000);
+    }
+    if st.interval_s > 0 {
+        return u64::from(st.interval_s) * 1000;
+    }
+    u64::from(st.cfg.interval.max(1)) * 1000
+}
+
+fn cpu_top_right_tag(st: &State, cx: &Ctx, graph_w: usize, avail_w: usize) -> crate::tui::SBuf<24> {
+    let fits = |s: &str| tag_width(&[(s, PLAIN)]) <= avail_w;
+    if st.zoomed() {
+        let full = sf!(24, "zoom {}", st.mode.name());
+        if fits(&full) {
+            return full;
+        }
+        let short = sf!(24, "{}", st.mode.name());
+        return if fits(&short) { short } else { sf!(24, "") };
+    }
+    let samples = graph_w * cx.o.graph_symbol.cols();
+    if samples > 0 {
+        let span = crate::tui::live_span_str((samples as u64).saturating_mul(live_interval_ms(st, cx)));
+        let full = sf!(24, "live {span}");
+        if fits(&full) {
+            return full;
+        }
+        if fits(&span) {
+            return span;
+        }
+    }
+    if fits("live") { sf!(24, "live") } else { sf!(24, "") }
+}
+
 /// `with_gpu`: the GPU rows, detail lines and the mirrored GPU graph are
 /// drawn here (false when the dedicated GPU box is on).
 pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: bool, with_gpu: bool, hits: &mut Hits) {
@@ -162,8 +266,14 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
     if in_.r.w == 0 || in_.r.h == 0 {
         return;
     }
+    let nc = count_cores(st);
+    let mut gr = if with_gpu { gpu_rows(st) } else { Vec::new() };
+    let ng = gr.len();
+    let has_load = d.has("load1");
+    let panel = (!narrow).then(|| cpu_panel_layout(st, cx, in_.r, nc, &gr, has_load));
+    let graph_w = panel.as_ref().map_or(in_.r.w, |p| p.graph_w);
     // top border: host (and cache age), clock, then from the right the
-    // interval/zoom control, battery and total power
+    // live span / zoom window, battery and total power
     {
         let hx = 9;
         let cl = st.cached_label();
@@ -171,20 +281,14 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
         let host_w = tag_width(&[(&host, PLAIN), (&cl, PLAIN)]);
         // the right-hand tags may squeeze the host name down to 6 columns (12 on mobile)
         let mut x = hx + host_w.min(if cx.bare { 12 } else { 6 });
-        // right to left by priority: interval, battery (its meter goes
+        // right to left by priority: live span / zoom window, battery (its meter goes
         // first when short of room), power; the centred clock only takes
-        // what is left, so narrow windows keep the battery. The interval
-        // shows live ("2s") or the zoom window ("zoom 1h"); +/- zoom here,
-        // unlike btop where they set the interval, so no -/+ marks.
-        let zl = if st.zoomed() {
-            sf!(24, "zoom {}", st.mode.name())
-        } else if cx.o.update_ms > 0 {
-            sf!(24, "{}", btheme::update_ms_label(cx.o.update_ms))
-        } else {
-            sf!(24, "{}s", st.interval_s)
-        };
+        // what is left, so narrow windows keep the battery. In live mode it
+        // shows the visible graph timespan ("live 2m16s") and opens sample rate;
+        // when zoomed it shows "zoom 1h" and returns to live.
         let mut end = r.w - 1;
-        let zw = tag_r(cx, s, r, end, 0, col, &[(&zl, cx.title_st())], false);
+        let zl = cpu_top_right_tag(st, cx, graph_w, end.saturating_sub(hx));
+        let zw = if zl.is_empty() { 0 } else { tag_r(cx, s, r, end, 0, col, &[(&zl, cx.title_st())], false) };
         if zw > 0 {
             hits.add(r.x + end - zw, r.y, zw, 1, if st.zoomed() { Act::Key(b'L') } else { Act::HelpOpt(11) });
         }
@@ -264,10 +368,6 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
         let zl = sf!(96, "{} → {} ({}{since})", a.unwrap_or(""), b.unwrap_or(""), st.z.tier);
         tag(cx, s, r, 2, r.h - 1, col, &[(&zl, cx.warn_st())], true);
     }
-    let nc = count_cores(st);
-    let mut gr = if with_gpu { gpu_rows(st) } else { Vec::new() };
-    let ng = gr.len();
-    let has_load = d.has("load1");
 
     if narrow {
         // graph on top, then the CPU line, compact per-core numbers, GPUs, load
@@ -326,49 +426,7 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
     }
 
     // inner info box on the right, sized to its content and centred
-    let lw = ulen(&sf!(8, "C{}", nc.saturating_sub(1))).max(3);
-    // the GPU detail line is optional: only when the cores still fit in two
-    // columns with it
-    let base_rows = 1 + ng + usize::from(has_load);
-    let ndet_rows = gr.iter().filter(|g| has_detail(st, g)).count();
-    let det = usize::from(ndet_rows > 0 && in_.r.h >= 2 + base_rows + ndet_rows + nc.div_ceil(2));
-    let fixed_rows = base_rows + det * ndet_rows;
-    let avail_rows = in_.r.h.saturating_sub(2 + fixed_rows);
-    let mut cols: usize = if nc >= 4 { 2 } else { 1 };
-    while avail_rows > 0 && cols * avail_rows < nc {
-        cols += 1;
-    }
-    // per-core temperatures only where the host reports them
-    let temp_on = cx.o.coretemp && d.has("t.c.0");
-    let max_panel = in_.r.w * 48 / 100;
-    // no more columns than the panel has room for, each with its name and
-    // % (a short box shows the first cores rather than none legibly)
-    let min_ew = lw + 1 + 5 + if temp_on { 1 + 5 + 6 } else { 0 };
-    cols = cols.min((max_panel.saturating_sub(1) / (min_ew + 1)).max(1));
-    let core_rows = if nc == 0 { 0 } else { avail_rows.min(nc.div_ceil(cols)) };
-    // rows the cores leave go to the pressure line, then the CPU split
-    let mut spare = in_.r.h.saturating_sub(2 + core_rows + fixed_rows);
-    let press_on = spare > 0 && has_psi(st);
-    spare -= usize::from(press_on);
-    let split_on = spare > 0 && split_parts(st, cx).len() > 1;
-    let extra_rows = usize::from(press_on) + usize::from(split_on);
-    // entry: "C0  ⣀⣀⣀⣀⣀⣀⣀⣀⣦⣤  52% ⣀⣀⣀⣀⣤  56°C"
-    let temp_w = if temp_on { 1 + 5 + 6 } else { 0 };
-    let mut gw: usize = if temp_on { 10 } else { 16 };
-    let mut panel_w;
-    loop {
-        let ew = lw + 1 + gw + 5 + temp_w;
-        panel_w = cols * ew + (cols - 1) + 2;
-        if panel_w <= max_panel || gw == 0 {
-            break;
-        }
-        gw -= 1;
-    }
-    panel_w = max_panel.min(panel_w.max(44));
-    let ew = (panel_w - 2 - (cols - 1)) / cols;
-    let gw = ew.saturating_sub(lw + 1 + 5 + temp_w);
-    let panel_h = in_.r.h.min(2 + core_rows + fixed_rows + extra_rows);
-    let graph_w = in_.r.w - panel_w;
+    let CpuPanelLayout { graph_w, panel_w, panel_h, cols, core_rows, lw, ew, gw, temp_on, det, press_on, split_on } = panel.expect("non-narrow layout");
     cpu_graph(st, s, in_.sub(0, 0, graph_w, in_.r.h), ng, false);
     let pr = Rect { x: in_.r.x + graph_w, y: in_.r.y + (in_.r.h - panel_h) / 2, w: panel_w, h: panel_h };
     frame(cx, s, pr, th.div_line);
