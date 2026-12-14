@@ -54,7 +54,7 @@ impl<'c> State<'c> {
         self.z_last_ns = sys::mono_ns();
         if self.conn.is_none() {
             self.z.n = 0;
-            self.set_status(format_args!("history needs the daemon (bedside daemon)"));
+            self.set_zoom_status(format_args!("history needs the daemon (bedside daemon)"));
             return;
         }
         // the first time zoomed on this connection: how far back the
@@ -186,14 +186,18 @@ impl<'c> State<'c> {
                 match self.hist_oldest {
                     Some(o) => {
                         let since = sys::fmt_local(o);
-                        self.set_status(format_args!("history starts {} ({days}d): {mode} shows all of it", since.get(..10).unwrap_or("")));
+                        self.set_zoom_status(format_args!("history starts {} ({days}d): {mode} shows all of it", since.get(..10).unwrap_or("")));
                     }
-                    None => self.set_status(format_args!("history is kept {days}d: {mode} shows all of it")),
+                    None => self.set_zoom_status(format_args!("history is kept {days}d: {mode} shows all of it")),
                 }
                 return;
             }
         }
-        self.mode = self.mode.step(dir);
+        let next = self.mode.step(dir);
+        if next != self.mode {
+            self.clear_zoom_notice();
+        }
+        self.mode = next;
         if self.mode == Mode::Live {
             self.offset = 0;
         }
@@ -206,13 +210,18 @@ impl<'c> State<'c> {
                 self.mode = Mode::H1;
                 self.offset = 0;
                 self.z_dirty = true;
+                self.clear_zoom_notice();
             }
             return;
         }
         // no further back than the window's start reaching the oldest data
         // (else the longest retention): further back there is never data
         let oldest = (self.history_reach() - self.mode.span()).max(0);
-        self.offset = self.offset.saturating_add(self.mode.span() / 2 * dir).clamp(0, oldest);
+        let next_off = self.offset.saturating_add(self.mode.span() / 2 * dir).clamp(0, oldest);
+        if next_off != self.offset {
+            self.clear_zoom_notice();
+        }
+        self.offset = next_off;
         self.z_dirty = true;
     }
 }

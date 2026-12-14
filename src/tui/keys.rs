@@ -47,10 +47,10 @@ impl<'c> State<'c> {
             }
             return true;
         }
-        if self.pv.want_procs && !self.sub_view() && !self.show_fleet {
-            return self.pv.on_esc();
+        if self.pv.want_procs && !self.sub_view() && !self.show_fleet && self.pv.on_esc() {
+            return true;
         }
-        false
+        self.clear_notice()
     }
 
     /// A lone ESC held longer than a sequence takes to arrive was typed:
@@ -266,6 +266,7 @@ impl<'c> State<'c> {
                 b'L' | b'g' => {
                     self.mode = Mode::Live;
                     self.offset = 0;
+                    self.clear_zoom_notice();
                 }
                 // the listening sockets of the host (from the fleet: of the
                 // host the fleet was opened from)
@@ -307,6 +308,7 @@ impl<'c> State<'c> {
                             if idx != self.host_i {
                                 self.host_i = idx;
                                 self.want_connect = true;
+                                self.clear_notice();
                             }
                         } else {
                             continue;
@@ -545,6 +547,7 @@ impl<'c> State<'c> {
                 if idx != self.host_i {
                     self.host_i = idx;
                     self.want_connect = true;
+                    self.clear_notice();
                 }
                 true
             }
@@ -630,6 +633,7 @@ impl<'c> State<'c> {
         if self.hosts.len() >= 2 {
             self.host_i = (self.host_i + 1) % self.hosts.len();
             self.want_connect = true;
+            self.clear_notice();
         }
     }
 
@@ -637,6 +641,7 @@ impl<'c> State<'c> {
         if self.hosts.len() >= 2 {
             self.host_i = (self.host_i + self.hosts.len() - 1) % self.hosts.len();
             self.want_connect = true;
+            self.clear_notice();
         }
     }
 }
