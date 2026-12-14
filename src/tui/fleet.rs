@@ -752,7 +752,8 @@ impl Fleet {
             if let Some(first) = seen {
                 let extra_tags = std::mem::take(&mut self.hosts[i].tags);
                 for tag in extra_tags {
-                    if !self.hosts[first].tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
+                    let low = tag.to_lowercase();
+                    if !self.hosts[first].tags.iter().any(|t| t.to_lowercase() == low) {
                         self.hosts[first].tags.push(tag);
                     }
                 }

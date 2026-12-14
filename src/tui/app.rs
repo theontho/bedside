@@ -567,8 +567,11 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
         let is_local = host_part == "localhost" || host_part.starts_with("127.") || local_v4.iter().any(|(_, a)| a == host_part);
         if is_local {
             self_name = Some(h.name.as_str());
-            if !h.tags.is_empty() && st.hosts[0].tags.is_empty() {
-                st.hosts[0].tags = h.tags.clone();
+            for tag in &h.tags {
+                let low = tag.to_lowercase();
+                if !st.hosts[0].tags.iter().any(|t| t.to_lowercase() == low) {
+                    st.hosts[0].tags.push(tag.clone());
+                }
             }
             continue;
         }

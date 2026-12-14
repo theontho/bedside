@@ -275,16 +275,20 @@ fn os_matches(host_os: &str, query: &str) -> bool {
     h == "linux" && matches!(q.as_str(), "lin" | "linux")
 }
 
+fn is_down(h: &FHost) -> bool {
+    matches!(h.state, HostState::Down | HostState::AuthFailed | HostState::Version(_))
+}
+
 fn state_matches(h: &FHost, query: &str) -> bool {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
         return true;
     }
     let rank = state_rank(h);
-    let is_down = matches!(h.state, HostState::Down | HostState::AuthFailed | HostState::Version(_));
+    let down = is_down(h);
     match q.as_str() {
         "live" | "online" | "up" => rank == 0,
-        "down" | "offline" => is_down,
+        "down" | "offline" => down,
         "stale" | "quiet" => rank == 2,
         "conn" | "connecting" => rank == 1,
         "auth" => h.state == HostState::AuthFailed,
@@ -301,7 +305,7 @@ fn state_matches(h: &FHost, query: &str) -> bool {
             }
             if "offline".starts_with(&q) || "down".starts_with(&q) {
                 known = true;
-                matched |= is_down;
+                matched |= down;
             }
             if "connecting".starts_with(&q) {
                 known = true;
@@ -392,10 +396,11 @@ fn host_matches(f: &Fleet, h: &FHost, privacy: u8) -> bool {
     {
         return false;
     }
-    if let Some(tag) = &f.tag_filter
-        && !h.tags.iter().any(|t| t.eq_ignore_ascii_case(tag))
-    {
-        return false;
+    if let Some(tag) = &f.tag_filter {
+        let want = tag.to_lowercase();
+        if privacy > 0 || !h.tags.iter().any(|t| t.to_lowercase() == want) {
+            return false;
+        }
     }
     match f.state_filter {
         StateFilter::All => {}
@@ -405,7 +410,7 @@ fn host_matches(f: &Fleet, h: &FHost, privacy: u8) -> bool {
             }
         }
         StateFilter::Down => {
-            if state_rank(h) < 2 {
+            if !is_down(h) {
                 return false;
             }
         }
@@ -908,7 +913,11 @@ pub(super) fn filter_summary(f: &Fleet, privacy: u8) -> String {
         parts.push(format!("state:{}", f.state_filter.label()));
     }
     if !f.filter.is_empty() {
-        parts.push(format!("/{}", f.filter));
+        if privacy == 0 {
+            parts.push(format!("/{}", f.filter));
+        } else {
+            parts.push("/filter".into());
+        }
     }
     parts.join(" ")
 }
@@ -917,7 +926,7 @@ pub(super) fn filter_summary(f: &Fleet, privacy: u8) -> String {
 pub(super) fn empty_msg(f: &Fleet, privacy: u8) -> SBuf<96> {
     if !f.has_filter() {
         sf!(96, "no hosts")
-    } else if f.os_filter.is_none() && f.tag_filter.is_none() && f.state_filter == StateFilter::All {
+    } else if privacy == 0 && f.os_filter.is_none() && f.tag_filter.is_none() && f.state_filter == StateFilter::All {
         sf!(96, "no host matches \"{}\" (Esc clears)", f.filter)
     } else {
         sf!(96, "no host matches {} (Esc clears)", filter_summary(f, privacy))
@@ -1165,10 +1174,13 @@ impl Fleet {
         }
         self.tag_filter = match &self.tag_filter {
             None => tags.into_iter().next(),
-            Some(cur) => match tags.iter().position(|x| x.eq_ignore_ascii_case(cur)) {
-                Some(i) if i + 1 < tags.len() => Some(tags[i + 1].clone()),
-                _ => None,
-            },
+            Some(cur) => {
+                let cur_low = cur.to_lowercase();
+                match tags.iter().position(|x| *x == cur_low) {
+                    Some(i) if i + 1 < tags.len() => Some(tags[i + 1].clone()),
+                    _ => None,
+                }
+            }
         };
         self.reset_scroll();
         true
@@ -1806,6 +1818,45 @@ mod tests {
         assert!(f.end_filter());
         assert!(!f.has_filter());
         assert_eq!(order(&f, 0).len(), 4);
+
+        // Regression tests for Unicode tag cycling, privacy redaction/blocking, and stale vs down parity:
+        let mut f2 = Fleet::new(&[
+            CfgHost { name: "paris".into(), addr: "/x".into(), tags: vec!["Équipe".into()], ..Default::default() },
+            CfgHost { name: "stale-box".into(), addr: "/x".into(), tags: vec!["prod".into()], ..Default::default() },
+            CfgHost { name: "down-box".into(), addr: "/x".into(), tags: vec!["prod".into()], ..Default::default() },
+        ]);
+        live(&mut f2, 0, "paris", 10.0, 20.0, None);
+        live(&mut f2, 1, "stale-box", 10.0, 20.0, None);
+        // stale live connection (rank 2): last frame older than 2 * interval_s
+        f2.hosts[1].last_frame_ns = f2.hosts[1].last_frame_ns.saturating_sub(10_000_000_000);
+        f2.hosts[2].state = HostState::Down;
+
+        // Unicode tag `Équipe` cycles cleanly to `équipe` and still matches its host
+        assert!(f2.on_key(b't'));
+        assert_eq!(f2.tag_filter.as_deref(), Some("prod"));
+        assert!(f2.on_key(b't'));
+        assert_eq!(f2.tag_filter.as_deref(), Some("équipe"));
+        assert_eq!(names(&f2, &order(&f2, 0)), ["paris"]);
+        // quick tag filter is blocked at privacy > 0 (no membership leak)
+        assert!(order(&f2, 1).is_empty());
+        assert_eq!(filter_summary(&f2, 1), "#tag");
+        assert!(f2.on_key(b't'));
+        assert_eq!(f2.tag_filter, None);
+
+        // saved `/` filter is redacted in filter_summary and empty_msg at privacy > 0
+        f2.filter = "#customer-secret".into();
+        assert_eq!(filter_summary(&f2, 1), "/filter");
+        assert!(!empty_msg(&f2, 1).contains("customer-secret") && empty_msg(&f2, 1).contains("/filter"));
+        f2.filter.clear();
+
+        // quick `S` Down filter matches exact same set as `/state:down` (excludes stale)
+        f2.state_filter = StateFilter::Down;
+        let quick_down = names(&f2, &order(&f2, 0));
+        f2.state_filter = StateFilter::All;
+        f2.filter = "state:down".into();
+        let query_down = names(&f2, &order(&f2, 0));
+        assert_eq!(quick_down, ["down-box"]);
+        assert_eq!(quick_down, query_down);
     }
 
     #[test]
