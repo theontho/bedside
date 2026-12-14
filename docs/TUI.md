@@ -43,10 +43,9 @@ row back to the view.
 | `b` | ports view: every listening TCP and UDP socket with its pid, program and command line (in it, `o` `n` sort by port or program, the same key again reverses; `/` filters as you type, on what is shown; `Esc` clears the filter, then goes back) |
 | `f` | fleet view |
 | `v` | fleet view: cards or a table with one line per host; by default the table when the cards do not fit (`v` picks the other one, `v` again goes back to choosing by size) |
-| `n` `o` `s` `c` `m` `w` `$` `g` `l` `u` | fleet view: sort the hosts (cards and table) by name, OS, state, CPU, memory, power, daily energy cost, GPU, load or uptime; `<` / `>` step through every column, a click on a table heading sorts by it; `R` or the same key again reverses the order |
-| `/` | fleet view (cards, table and periods): search and filter hosts by name, OS and configured `[hosts]` `tags`, with optional `os:` (`linux`/`macos`/`windows`), `tag:`/`#` and `state:` (`online`/`down`/`stale`/`conn`/`auth`/`copy`) tokens (`Enter` keeps it, `Esc` clears all filters) |
-| `O` / `t` / `S` | fleet view (cards, table and periods): cycle quick filters by OS, configured host tag, or state (`online`/`down`); `Esc` clears |
-| `e` | fleet view: energy and cost per host over a period (in it, `d` switches between today and the last 7 or 30 days, `n` `w` `c` `$` sort by name, kWh, cost, `R` reverses) |
+| `n` `s` `c` `m` `w` `g` `l` `u` | fleet view: sort the hosts (cards and table) by name, state, CPU, memory, power, GPU, load or uptime; `<` / `>` step through every column, a click on a table heading sorts by it; the same key again reverses the order |
+| `/` | fleet view: show only hosts whose name holds the text typed (`Enter` keeps it, `Esc` clears it) |
+| `e` | fleet view: energy and cost per host over a period (in it, `d` switches between today and the last 7 or 30 days, `D` types in another number of days, `n` `w` `c` sort by name, kWh, cost) |
 | `p` | privacy level for screenshots |
 | `r` | reconnect now |
 | `c` `m` `d` `n` `e` | sort the process box by CPU, memory, disk, network or energy; `T` by cumulative CPU time, TIME+ (only the keys the host offers); the active key again (or a tap on its tag) reverses the order |

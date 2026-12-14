@@ -557,7 +557,7 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
     // from the resolved options: btop.conf's when following it
     st.sync_btop_opts();
     st.privacy = opts.privacy.min(2);
-    st.hosts.push(Host { name: "local".into(), addr: cfg.socket.clone(), ..Default::default() });
+    st.hosts.push(Host { name: "local".into(), addr: cfg.socket.clone(), token: String::new() });
     // a hosts entry for this machine (its tailnet address) would be a second
     // tab of the same host: the local socket already is it
     let mut self_name = None;
@@ -567,12 +567,6 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
         let is_local = host_part == "localhost" || host_part.starts_with("127.") || local_v4.iter().any(|(_, a)| a == host_part);
         if is_local {
             self_name = Some(h.name.as_str());
-            for tag in &h.tags {
-                let low = tag.to_lowercase();
-                if !st.hosts[0].tags.iter().any(|t| t.to_lowercase() == low) {
-                    st.hosts[0].tags.push(tag.clone());
-                }
-            }
             continue;
         }
         st.hosts.push(h.clone());
@@ -583,7 +577,7 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
         match st.hosts.iter().position(|x| x.name == h) {
             Some(i) => st.host_i = i,
             None => {
-                st.hosts.push(Host { name: h.into(), addr: h.into(), ..Default::default() });
+                st.hosts.push(Host { name: h.into(), addr: h.into(), token: String::new() });
                 st.host_i = st.hosts.len() - 1;
             }
         }

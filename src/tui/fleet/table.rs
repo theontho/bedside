@@ -6,7 +6,7 @@
 //! The period view asks each host once a minute for the power series over
 //! the period (a `c` query in buckets of 15 min or more, tagged with its
 //! start so its answer is told apart from the cards' history).
-use super::super::{Power, SBuf, cut};
+use super::super::SBuf;
 use super::*;
 
 /// How often the period view asks each host.
@@ -19,34 +19,7 @@ const TAG: &str = "~period.";
 /// Buckets of the power query at most (15 min each, or longer).
 const ENERGY_BUCKETS: u64 = 1500;
 /// The longest filter typed.
-const FILTER_MAX: usize = 64;
-
-/// Quick state filter in the fleet view (`S` cycles).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum StateFilter {
-    #[default]
-    All,
-    Online,
-    Down,
-}
-
-impl StateFilter {
-    pub fn next(self) -> Self {
-        match self {
-            Self::All => Self::Online,
-            Self::Online => Self::Down,
-            Self::Down => Self::All,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::All => "",
-            Self::Online => "online",
-            Self::Down => "down",
-        }
-    }
-}
+const FILTER_MAX: usize = 32;
 
 /// Cards or the table.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -197,7 +170,6 @@ pub(super) fn ask_period(h: &mut FHost, days: u16, now_ns: u64) {
 /// sorts last either way.
 enum Key {
     Text(String),
-    OptText(Option<String>),
     Num(Option<f64>),
 }
 
@@ -208,15 +180,6 @@ fn cmp_keys(a: &Key, b: &Key, rev: bool) -> std::cmp::Ordering {
             let o = x.to_lowercase().cmp(&y.to_lowercase());
             if rev { o.reverse() } else { o }
         }
-        (Key::OptText(x), Key::OptText(y)) => match (x, y) {
-            (Some(x), Some(y)) => {
-                let o = x.to_lowercase().cmp(&y.to_lowercase());
-                if rev { o.reverse() } else { o }
-            }
-            (Some(_), None) => Less,
-            (None, Some(_)) => Greater,
-            (None, None) => Equal,
-        },
         (Key::Num(x), Key::Num(y)) => match (x, y) {
             (Some(x), Some(y)) => {
                 let o = y.total_cmp(x);
@@ -239,189 +202,23 @@ fn sort_by_key(v: &mut [usize], key: impl Fn(usize) -> Key, rev: bool) {
     v.copy_from_slice(&out);
 }
 
-/// The host's reported OS (`os=` in info), trimmed.
-pub(super) fn host_os(h: &FHost) -> Option<&str> {
-    h.info.get("os").map(str::trim).filter(|s| !s.is_empty())
-}
-
-/// Short OS label for table cells and card borders.
-pub(super) fn os_short(os: &str) -> &str {
-    if os.eq_ignore_ascii_case("macos") || os.eq_ignore_ascii_case("darwin") {
-        "macOS"
-    } else if os.eq_ignore_ascii_case("windows") {
-        "win"
-    } else if os.eq_ignore_ascii_case("linux") {
-        "linux"
-    } else {
-        cut(os, 5)
-    }
-}
-
-fn os_matches(host_os: &str, query: &str) -> bool {
-    let q = query.trim().to_ascii_lowercase();
-    if q.is_empty() {
+/// Whether the host's name (as shown at this privacy level; at 0 also the
+/// name in the hosts table) holds the filter, case ignored.
+fn matches(h: &FHost, needle: &str, privacy: u8) -> bool {
+    if needle.is_empty() {
         return true;
     }
-    let h = host_os.to_ascii_lowercase();
-    if h.starts_with(&q) {
+    if h.label(privacy).to_lowercase().contains(needle) {
         return true;
     }
-    if (h == "macos" || h == "darwin") && (matches!(q.as_str(), "mac" | "macos" | "osx" | "darwin") || (q.len() >= 3 && "darwin".starts_with(&q))) {
-        return true;
-    }
-    if h == "windows" && matches!(q.as_str(), "win" | "windows") {
-        return true;
-    }
-    h == "linux" && matches!(q.as_str(), "lin" | "linux")
+    privacy == 0 && h.name.to_lowercase().contains(needle)
 }
 
-fn is_down(h: &FHost) -> bool {
-    matches!(h.state, HostState::Down | HostState::AuthFailed | HostState::Version(_))
-}
-
-fn state_matches(h: &FHost, query: &str) -> bool {
-    let q = query.trim().to_ascii_lowercase();
-    if q.is_empty() {
-        return true;
-    }
-    let rank = state_rank(h);
-    let down = is_down(h);
-    match q.as_str() {
-        "live" | "online" | "up" => rank == 0,
-        "down" | "offline" => down,
-        "stale" | "quiet" => rank == 2,
-        "conn" | "connecting" => rank == 1,
-        "auth" => h.state == HostState::AuthFailed,
-        "vers" | "version" => matches!(h.state, HostState::Version(_)),
-        "idle" => h.state == HostState::Idle,
-        "copy" => h.copy_shown(),
-        "err" | "error" | "warn" | "trouble" => rank >= 2,
-        _ => {
-            let mut known = false;
-            let mut matched = false;
-            if "online".starts_with(&q) || "live".starts_with(&q) {
-                known = true;
-                matched |= rank == 0;
-            }
-            if "offline".starts_with(&q) || "down".starts_with(&q) {
-                known = true;
-                matched |= down;
-            }
-            if "connecting".starts_with(&q) {
-                known = true;
-                matched |= rank == 1;
-            }
-            if "stale".starts_with(&q) || "quiet".starts_with(&q) {
-                known = true;
-                matched |= rank == 2;
-            }
-            if "auth".starts_with(&q) {
-                known = true;
-                matched |= h.state == HostState::AuthFailed;
-            }
-            if "version".starts_with(&q) || "vers".starts_with(&q) {
-                known = true;
-                matched |= matches!(h.state, HostState::Version(_));
-            }
-            if "idle".starts_with(&q) {
-                known = true;
-                matched |= h.state == HostState::Idle;
-            }
-            if "copy".starts_with(&q) {
-                known = true;
-                matched |= h.copy_shown();
-            }
-            if known { matched } else { state_short(h).0.to_lowercase().starts_with(&q) }
-        }
-    }
-}
-
-/// Whether `h` matches the `/` query: structured tokens (`os:`, `tag:`/`#`,
-/// `state:`/`is:`) plus free-text substring match on host name, OS and tags
-/// (at privacy > 0, only the masked label and OS match so work names and
-/// tags stay hidden).
-fn matches_query(h: &FHost, raw: &str, privacy: u8) -> bool {
-    let q = raw.trim();
-    if q.is_empty() {
-        return true;
-    }
-    let mut plain: Vec<&str> = Vec::new();
-    for tok in q.split_whitespace() {
-        let low = tok.to_ascii_lowercase();
-        if let Some(val) = low.strip_prefix("os:") {
-            if !val.is_empty() && !host_os(h).is_some_and(|os| os_matches(os, val)) {
-                return false;
-            }
-        } else if let Some(val) = low.strip_prefix("tag:").or_else(|| low.strip_prefix('#')) {
-            if privacy > 0 {
-                return false;
-            }
-            let ok = if val.is_empty() { !h.tags.is_empty() } else { h.tags.iter().any(|t| t.to_lowercase().contains(val)) };
-            if !ok {
-                return false;
-            }
-        } else if let Some(val) = low.strip_prefix("state:").or_else(|| low.strip_prefix("is:")) {
-            if !state_matches(h, val) {
-                return false;
-            }
-        } else {
-            plain.push(tok);
-        }
-    }
-    if plain.is_empty() {
-        return true;
-    }
-    let label = h.label(privacy).to_lowercase();
-    if privacy > 0 {
-        let joined = plain.join(" ").to_lowercase();
-        if label.contains(&joined) {
-            return true;
-        }
-        return plain.len() == 1 && plain[0].len() >= 3 && host_os(h).is_some_and(|os| os_matches(os, plain[0]));
-    }
-    let name = h.name.to_lowercase();
-    plain.iter().all(|t| {
-        let tl = t.to_lowercase();
-        label.contains(&tl)
-            || name.contains(&tl)
-            || (tl.len() >= 3 && host_os(h).is_some_and(|os| os_matches(os, &tl)))
-            || h.tags.iter().any(|tag| tag.to_lowercase().contains(&tl))
-    })
-}
-
-/// Whether `h` passes both the quick filters (`O`, `t`, `S`) and the `/` query.
-fn host_matches(f: &Fleet, h: &FHost, privacy: u8) -> bool {
-    if let Some(os) = &f.os_filter
-        && !host_os(h).is_some_and(|ho| os_matches(ho, os))
-    {
-        return false;
-    }
-    if let Some(tag) = &f.tag_filter {
-        let want = tag.to_lowercase();
-        if privacy > 0 || !h.tags.iter().any(|t| t.to_lowercase() == want) {
-            return false;
-        }
-    }
-    match f.state_filter {
-        StateFilter::All => {}
-        StateFilter::Online => {
-            if state_rank(h) != 0 {
-                return false;
-            }
-        }
-        StateFilter::Down => {
-            if !is_down(h) {
-                return false;
-            }
-        }
-    }
-    matches_query(h, &f.filter, privacy)
-}
-
-/// The hosts to show: not hidden as duplicates, matching the filters, in
+/// The hosts to show: not hidden as duplicates, matching the filter, in
 /// the order picked (the hosts table's without one).
 pub(crate) fn order(f: &Fleet, privacy: u8) -> Vec<usize> {
-    let mut v: Vec<usize> = (0..f.hosts.len()).filter(|&i| !f.hosts[i].dup && host_matches(f, &f.hosts[i], privacy)).collect();
+    let needle = f.filter.to_lowercase();
+    let mut v: Vec<usize> = (0..f.hosts.len()).filter(|&i| !f.hosts[i].dup && matches(&f.hosts[i], &needle, privacy)).collect();
     if let Some(c) = f.sort {
         let rows: Vec<Option<RowV>> = f.hosts.iter().map(|h| (!h.dup).then(|| row_v(h))).collect();
         sort_by_key(
@@ -430,12 +227,10 @@ pub(crate) fn order(f: &Fleet, privacy: u8) -> Vec<usize> {
                 let r = rows[i].as_ref().map_or(RowV::default(), |r| *r);
                 match c {
                     Col::Host => Key::Text(f.hosts[i].label(privacy).into_owned()),
-                    Col::Os => Key::OptText(host_os(&f.hosts[i]).map(|s| os_short(s).to_string())),
                     Col::State => Key::Num(Some(r.state as f64)),
                     Col::Cpu => Key::Num(r.cpu),
                     Col::Mem => Key::Num(r.mem),
                     Col::Power => Key::Num(r.watts),
-                    Col::Cost => Key::Num(r.cost),
                     Col::Gpu => Key::Num(r.gpu),
                     Col::Load => Key::Num(r.load),
                     Col::Up => Key::Num(r.up),
@@ -449,7 +244,8 @@ pub(crate) fn order(f: &Fleet, privacy: u8) -> Vec<usize> {
 
 /// The period view's hosts, in its order.
 fn porder(f: &Fleet, privacy: u8, days: u16, now: i64) -> Vec<(usize, PRow)> {
-    let mut v: Vec<usize> = (0..f.hosts.len()).filter(|&i| !f.hosts[i].dup && host_matches(f, &f.hosts[i], privacy)).collect();
+    let needle = f.filter.to_lowercase();
+    let mut v: Vec<usize> = (0..f.hosts.len()).filter(|&i| !f.hosts[i].dup && matches(&f.hosts[i], &needle, privacy)).collect();
     let rows: Vec<PRow> = f.hosts.iter().map(|h| prow(h, host_period_start(&h.info, days, now))).collect();
     if let Some(c) = f.psort {
         sort_by_key(
@@ -476,32 +272,27 @@ fn porder(f: &Fleet, privacy: u8, days: u16, now: i64) -> Vec<(usize, PRow)> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Col {
     Host,
-    Os,
     State,
     Cpu,
     Mem,
     Power,
-    Cost,
     Gpu,
     Load,
     Up,
 }
 
 impl Col {
-    pub const ALL: [Col; 10] = [Col::Host, Col::Os, Col::State, Col::Cpu, Col::Mem, Col::Power, Col::Cost, Col::Gpu, Col::Load, Col::Up];
-    /// Kept first as the window narrows (the host always; the active sort column
-    /// is promoted to the front in `draw_table`).
-    const PRIORITY: [Col; 9] = [Col::Cpu, Col::Mem, Col::Power, Col::Gpu, Col::State, Col::Os, Col::Cost, Col::Load, Col::Up];
+    pub const ALL: [Col; 8] = [Col::Host, Col::State, Col::Cpu, Col::Mem, Col::Power, Col::Gpu, Col::Load, Col::Up];
+    /// Kept first as the window narrows (the host always).
+    const PRIORITY: [Col; 7] = [Col::Cpu, Col::Mem, Col::Power, Col::Gpu, Col::State, Col::Load, Col::Up];
 
-    pub(super) fn title(self) -> &'static str {
+    fn title(self) -> &'static str {
         match self {
             Col::Host => "host",
-            Col::Os => "os",
             Col::State => "state",
             Col::Cpu => "cpu",
             Col::Mem => "mem",
             Col::Power => "power",
-            Col::Cost => "cost",
             Col::Gpu => "gpu",
             Col::Load => "load",
             Col::Up => "up",
@@ -512,12 +303,10 @@ impl Col {
     fn key(self) -> Option<u8> {
         Some(match self {
             Col::Host => b'n',
-            Col::Os => b'o',
             Col::State => b's',
             Col::Cpu => b'c',
             Col::Mem => b'm',
             Col::Power => b'w',
-            Col::Cost => b'$',
             Col::Gpu => b'g',
             Col::Load => b'l',
             Col::Up => b'u',
@@ -527,11 +316,9 @@ impl Col {
     fn width(self) -> usize {
         match self {
             Col::Host => 0,
-            Col::Os => 5,
             Col::State => 6,
             Col::Cpu | Col::Mem | Col::Gpu => 5,
             Col::Power => 7,
-            Col::Cost => 8,
             Col::Load | Col::Up => 6,
         }
     }
@@ -588,37 +375,9 @@ pub(super) struct RowV {
     pub cpu: Option<f64>,
     pub mem: Option<f64>,
     pub watts: Option<f64>,
-    /// estimated live wall energy cost per day (in the host's currency)
-    pub cost: Option<f64>,
     pub gpu: Option<f64>,
     pub load: Option<f64>,
     pub up: Option<f64>,
-}
-
-/// Live daily energy cost at the wall, matching `State::cost_line`.
-fn daily_cost_from_power(h: &FHost, pw: &Power) -> Option<f64> {
-    let price = h.info.num("price_per_kwh")?;
-    let t = pw.total?;
-    let whole = pw.label == "whole Mac";
-    let base = h.info.num("baseline_watts").unwrap_or(30.0);
-    let eff = h.info.num("psu_efficiency").unwrap_or(0.9).clamp(0.1, 1.0);
-    let wall = if whole { t } else { (t + base) / eff };
-    let day = wall * 24.0 / 1000.0 * price;
-    day.is_finite().then_some(day)
-}
-
-/// Live daily energy cost and currency symbol for a host, if available.
-pub(super) fn daily_cost_of(h: &FHost) -> Option<(f64, &str)> {
-    if !h.have || h.copy_shown() {
-        return None;
-    }
-    let pw = power_of(&h.info, &|n| h.dir.get(n));
-    let day = daily_cost_from_power(h, &pw)?;
-    Some((day, h.info.get("currency").unwrap_or("$")))
-}
-
-pub(super) fn cost_day_str(cur: &str, v: f64) -> SBuf<24> {
-    if v >= 100.0 { sf!(24, "{cur}{v:.0}/d") } else { sf!(24, "{cur}{v:.2}/d") }
 }
 
 fn state_rank(h: &FHost) -> u8 {
@@ -643,9 +402,7 @@ pub(super) fn row_v(h: &FHost) -> RowV {
     let d = &h.dir;
     r.cpu = d.get("cpu");
     r.mem = ram_pct(&|n| d.get(n));
-    let pw = power_of(&h.info, &|n| d.get(n));
-    r.watts = pw.total;
-    r.cost = daily_cost_from_power(h, &pw);
+    r.watts = power_of(&h.info, &|n| d.get(n)).total;
     r.gpu = gpus_of(&h.info).filter_map(|g| d.get(&sf!(32, "{}.u", g.prefix))).reduce(f64::max);
     r.load = d.get("load1");
     if let Some(boot) = h.info.num("boot") {
@@ -762,13 +519,7 @@ pub(super) fn draw_table(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str, 
     let room = hh - y0 - usize::from(footer);
     let mark_w = |h: &FHost| if h.copy_shown() { 7 } else { 0 };
     let host_want = order.iter().map(|&i| ulen(&f.hosts[i].label(cx.privacy)) + mark_w(&f.hosts[i])).max().unwrap_or(4).clamp(4, 28) + 3;
-    let mut prio = Col::PRIORITY;
-    if let Some(sc) = f.sort
-        && let Some(pos) = prio.iter().position(|&c| c == sc)
-    {
-        prio[..=pos].rotate_right(1);
-    }
-    let (cols, spare) = fit(w, host_want, &prio, &Col::ALL, Col::width, Col::Host);
+    let (cols, spare) = fit(w, host_want, &Col::PRIORITY, &Col::ALL, Col::width, Col::Host);
     // the rest: each host's CPU history
     let spark = (spare >= 13).then(|| (w - spare + 1, (spare - 1).min(60)));
     if head {
@@ -783,7 +534,7 @@ pub(super) fn draw_table(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str, 
     let first = f.tscroll.layout(order.len(), room);
     let shown = room.min(order.len() - first);
     if order.is_empty() && room > 0 {
-        let m = empty_msg(f, cx.privacy);
+        let m = if f.filter.is_empty() { sf!(64, "no hosts") } else { sf!(64, "no host matches \"{}\"", f.filter) };
         s.text(0, y0, &m, Style::DIM, w);
     }
     for (k, &hi) in order[first..first + shown].iter().enumerate() {
@@ -796,10 +547,6 @@ pub(super) fn draw_table(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str, 
                     host_cell(cx, s, y, cw, h);
                     continue;
                 }
-                Col::Os => match host_os(h) {
-                    Some(os) => (sf!(24, "{}", os_short(os)), cx.gtext()),
-                    None => (sf!(24, "-"), Style::DIM),
-                },
                 Col::State => {
                     let (t, warn) = state_short(h);
                     (sf!(24, "{t}"), if warn { cx.warn_st() } else { cx.gtext() })
@@ -808,10 +555,6 @@ pub(super) fn draw_table(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str, 
                 Col::Mem => (pct(r.mem), cx.pct_style(r.mem)),
                 Col::Gpu => (pct(r.gpu), cx.pct_style(r.gpu)),
                 Col::Power => (r.watts.map_or(sf!(24, "-"), |v| sf!(24, "{}", watts_str(v))), if r.watts.is_some() { Style::PLAIN } else { Style::DIM }),
-                Col::Cost => {
-                    let cur = h.info.get("currency").unwrap_or("$");
-                    (r.cost.map_or(sf!(24, "-"), |v| cost_day_str(cur, v)), if r.cost.is_some() { Style::PLAIN } else { Style::DIM })
-                }
                 Col::Load => (r.load.map_or(sf!(24, "-"), |l| if l >= 100.0 { sf!(24, "{l:.0}") } else { sf!(24, "{l:.1}") }), Style::PLAIN),
                 Col::Up => (r.up.map_or(sf!(24, "-"), |u| sf!(24, "{}", up_str(u))), cx.gtext()),
             };
@@ -842,29 +585,25 @@ pub(super) fn draw_table(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str, 
         let (ab, bb) = more_counts(first, shown, order.len());
         let more = [Hint::act(&ab, Act::Nav(Nav::PageUp)), Hint::act(&bb, Act::Nav(Nav::PageDown))];
         if let Some(fl) = filter_hint(f) {
-            let segs = [Hint::new(&fl).styled(cx.hi_st()), Hint::new("os: tag: state:"), more[0], more[1]];
-            super::super::input::hint_line(s, fy, w, &segs, 2, hits);
+            let segs = [Hint::new(&fl).styled(cx.hi_st()), more[0], more[1]];
+            super::super::input::hint_line(s, fy, w, &segs, 1, hits);
         } else if !status.is_empty() {
             let segs = [Hint::new(status).styled(cx.warn_st()), more[0], more[1]];
             super::super::input::hint_line(s, fy, w, &segs, 1, hits);
         } else {
             let sb = sort_hint(f);
-            let hb = count_hint(f, order.len(), cx.privacy);
-            let filtered = f.has_filter();
+            let hb = count_hint(f, order.len());
             // past the fleet's MAX_HOSTS: counted, never shown
             let mb = if f.extra > 0 { sf!(32, "+{} not shown", f.extra) } else { sf!(32, "") };
             let lb = if f.layout == Layout::Auto { "v cards" } else { "v auto" };
             let segs = [
                 Hint::new("q quits"),
-                Hint::new(if filtered { &hb } else { "" }).styled(cx.hi_st()),
+                Hint::new(if f.filter.is_empty() { "" } else { &hb }).styled(cx.hi_st()),
                 Hint::act("f host view", Act::Key(b'f')),
                 Hint::act("e periods", Act::Key(b'e')),
                 Hint::act(lb, Act::Key(b'v')),
                 Hint::act("/ filter", Act::Key(b'/')),
-                Hint::act("O os", Act::Key(b'O')),
-                Hint::act("t tag", Act::Key(b't')),
-                Hint::act("S state", Act::Key(b'S')),
-                Hint::new(if filtered { "" } else { &hb }),
+                Hint::new(if f.filter.is_empty() { &hb } else { "" }),
                 Hint::new(&mb),
                 Hint::new(&sb),
                 more[0],
@@ -896,64 +635,19 @@ pub(super) fn filter_hint(f: &Fleet) -> Option<SBuf<96>> {
     if f.filter_edit { Some(sf!(96, "/{}▏ Enter keeps · Esc clears", f.filter)) } else { None }
 }
 
-/// Compact summary of all active filters (e.g. `os:linux #gpu /box`).
-pub(super) fn filter_summary(f: &Fleet, privacy: u8) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(os) = &f.os_filter {
-        parts.push(format!("os:{}", os_short(os)));
-    }
-    if let Some(tag) = &f.tag_filter {
-        if privacy == 0 {
-            parts.push(format!("#{tag}"));
-        } else {
-            parts.push("#tag".into());
-        }
-    }
-    if f.state_filter != StateFilter::All {
-        parts.push(format!("state:{}", f.state_filter.label()));
-    }
-    if !f.filter.is_empty() {
-        if privacy == 0 {
-            parts.push(format!("/{}", f.filter));
-        } else {
-            parts.push("/filter".into());
-        }
-    }
-    parts.join(" ")
-}
-
-/// Message shown when zero hosts are visible (table, cards, or period view).
-pub(super) fn empty_msg(f: &Fleet, privacy: u8) -> SBuf<96> {
-    if !f.has_filter() {
-        sf!(96, "no hosts")
-    } else if privacy == 0 && f.os_filter.is_none() && f.tag_filter.is_none() && f.state_filter == StateFilter::All {
-        sf!(96, "no host matches \"{}\" (Esc clears)", f.filter)
-    } else {
-        sf!(96, "no host matches {} (Esc clears)", filter_summary(f, privacy))
-    }
-}
-
-/// "12 hosts", or "3 of 12 hosts · os:linux #gpu" with active filters.
-pub(super) fn count_hint(f: &Fleet, shown: usize, privacy: u8) -> SBuf<96> {
+/// "12 hosts", or "3 of 12 hosts · /gpu" with a filter.
+pub(super) fn count_hint(f: &Fleet, shown: usize) -> SBuf<64> {
     let all = f.hosts.iter().filter(|h| !h.dup).count();
-    if !f.has_filter() { sf!(96, "{all} hosts") } else { sf!(96, "{shown} of {all} hosts · {}", filter_summary(f, privacy)) }
+    if f.filter.is_empty() { sf!(64, "{all} hosts") } else { sf!(64, "{shown} of {all} hosts · /{}", f.filter) }
 }
 
-/// Highlighted sort badge when a sort column is active (empty when "as listed").
-pub(super) fn active_sort_hint(f: &Fleet) -> SBuf<32> {
-    match f.sort {
-        Some(c) => sf!(32, "sort {}{}", c.title(), if f.sort_rev { "▲" } else { "▼" }),
-        None => SBuf::new(),
-    }
-}
-
-/// Full sort hint at the trailing end of the footer.
+/// "sort cpu▼ (n c m w g < >)".
 pub(super) fn sort_hint(f: &Fleet) -> SBuf<64> {
     let by = match f.sort {
         Some(c) => sf!(24, "{}{}", c.title(), if f.sort_rev { "▲" } else { "▼" }),
         None => sf!(24, "as listed"),
     };
-    sf!(64, "sort {by} (n o s c m w $ g < > R)")
+    sf!(64, "sort {by} (n c m w g < >)")
 }
 
 // ------------------------------------------------------------- the period view
@@ -1025,7 +719,7 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
     let first = f.pscroll.layout(rows.len(), room);
     let shown = room.min(rows.len() - first);
     if rows.is_empty() && room > 0 {
-        let m = empty_msg(f, cx.privacy);
+        let m = if f.filter.is_empty() { sf!(64, "no hosts") } else { sf!(64, "no host matches \"{}\"", f.filter) };
         s.text(0, y0, &m, Style::DIM, w);
     }
     let cell = |s: &mut Screen, c: PCol, x: usize, y: usize, cw: usize, r: &PRow, pend: u8| {
@@ -1084,8 +778,8 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
         let (ab, bb) = more_counts(first, shown, rows.len());
         let more = [Hint::act(&ab, Act::Nav(Nav::PageUp)), Hint::act(&bb, Act::Nav(Nav::PageDown))];
         if let Some(fl) = filter_hint(f) {
-            let segs = [Hint::new(&fl).styled(cx.hi_st()), Hint::new("os: tag: state:"), more[0], more[1]];
-            super::super::input::hint_line(s, fy, w, &segs, 2, hits);
+            let segs = [Hint::new(&fl).styled(cx.hi_st()), more[0], more[1]];
+            super::super::input::hint_line(s, fy, w, &segs, 1, hits);
         } else if !status.is_empty() {
             let segs = [Hint::new(status).styled(cx.warn_st()), more[0], more[1]];
             super::super::input::hint_line(s, fy, w, &segs, 1, hits);
@@ -1094,20 +788,16 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
                 Some(c) => sf!(24, "{}{}", c.title(), if f.psort_rev { "▲" } else { "▼" }),
                 None => sf!(24, "as listed"),
             };
-            let sb = sf!(64, "sort {by} (n w c $ < > R)");
-            let hb = count_hint(f, rows.len(), cx.privacy);
-            let filtered = f.has_filter();
+            let sb = sf!(64, "sort {by} (n w c < >)");
+            let hb = count_hint(f, rows.len());
             let segs = [
                 Hint::act("e back", Act::Key(b'e')),
-                Hint::new(if filtered { &hb } else { "" }).styled(cx.hi_st()),
+                Hint::new(if f.filter.is_empty() { "" } else { &hb }).styled(cx.hi_st()),
                 Hint::new("q quits"),
                 Hint::act("d period", Act::Key(b'd')),
                 Hint::act("/ filter", Act::Key(b'/')),
-                Hint::act("O os", Act::Key(b'O')),
-                Hint::act("t tag", Act::Key(b't')),
-                Hint::act("S state", Act::Key(b'S')),
                 Hint::new(&sb),
-                Hint::new(if filtered { "" } else { &hb }),
+                Hint::new(if f.filter.is_empty() { &hb } else { "" }),
                 more[0],
                 more[1],
             ];
@@ -1119,89 +809,6 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
 // ------------------------------------------------------------- keys
 
 impl Fleet {
-    /// True when any search query or quick filter is active.
-    pub fn has_filter(&self) -> bool {
-        !self.filter.is_empty() || self.os_filter.is_some() || self.tag_filter.is_some() || self.state_filter != StateFilter::All
-    }
-
-    fn reset_scroll(&mut self) {
-        self.tscroll = Default::default();
-        self.pscroll = Default::default();
-        self.scroll = 0;
-    }
-
-    fn cycle_os_filter(&mut self) {
-        let mut oses: Vec<String> = Vec::new();
-        for h in self.hosts.iter().filter(|h| !h.dup) {
-            if let Some(os) = host_os(h) {
-                let norm = os.to_ascii_lowercase();
-                if !oses.contains(&norm) {
-                    oses.push(norm);
-                }
-            }
-        }
-        oses.sort();
-        if oses.is_empty() {
-            oses.extend(["linux", "macos", "windows"].into_iter().map(String::from));
-        }
-        self.os_filter = match &self.os_filter {
-            None => oses.into_iter().next(),
-            Some(cur) => match oses.iter().position(|x| x.eq_ignore_ascii_case(cur)) {
-                Some(i) if i + 1 < oses.len() => Some(oses[i + 1].clone()),
-                _ => None,
-            },
-        };
-        self.reset_scroll();
-    }
-
-    fn cycle_tag_filter(&mut self) -> bool {
-        let mut tags: Vec<String> = Vec::new();
-        for h in self.hosts.iter().filter(|h| !h.dup) {
-            for t in &h.tags {
-                let norm = t.to_lowercase();
-                if !norm.is_empty() && !tags.contains(&norm) {
-                    tags.push(norm);
-                }
-            }
-        }
-        tags.sort();
-        if tags.is_empty() {
-            if self.tag_filter.take().is_some() {
-                self.reset_scroll();
-                return true;
-            }
-            return false;
-        }
-        self.tag_filter = match &self.tag_filter {
-            None => tags.into_iter().next(),
-            Some(cur) => {
-                let cur_low = cur.to_lowercase();
-                match tags.iter().position(|x| *x == cur_low) {
-                    Some(i) if i + 1 < tags.len() => Some(tags[i + 1].clone()),
-                    _ => None,
-                }
-            }
-        };
-        self.reset_scroll();
-        true
-    }
-
-    fn reverse_sort(&mut self) {
-        if self.period_on {
-            if self.psort.is_some() {
-                self.psort_rev = !self.psort_rev;
-            } else {
-                self.psort = Some(PCol::Host);
-                self.psort_rev = true;
-            }
-        } else if self.sort.is_some() {
-            self.sort_rev = !self.sort_rev;
-        } else {
-            self.sort = Some(Col::Host);
-            self.sort_rev = true;
-        }
-    }
-
     /// A key in the fleet's cards, table or period view; false when it is
     /// not one of theirs (the caller goes on with it).
     pub fn on_key(&mut self, k: u8) -> bool {
@@ -1218,26 +825,14 @@ impl Fleet {
                 0x20..=0x7e if self.filter.len() < FILTER_MAX => self.filter.push(k as char),
                 _ => {}
             }
-            self.reset_scroll();
+            self.tscroll = Default::default();
+            self.pscroll = Default::default();
+            self.scroll = 0;
             return true;
         }
         match k {
             b'/' => {
                 self.filter_edit = true;
-                true
-            }
-            b'O' => {
-                self.cycle_os_filter();
-                true
-            }
-            b't' | b'T' => self.cycle_tag_filter(),
-            b'S' => {
-                self.state_filter = self.state_filter.next();
-                self.reset_scroll();
-                true
-            }
-            b'R' => {
-                self.reverse_sort();
                 true
             }
             b'e' => {
@@ -1268,10 +863,6 @@ impl Fleet {
                 }
                 true
             }
-            b'$' if self.period_on => {
-                let i = PCol::ALL.iter().position(|&c| c == PCol::Cost).unwrap_or(0);
-                self.sort_col(i as u8)
-            }
             _ => {
                 let i = if self.period_on { PCol::ALL.iter().position(|c| c.key() == Some(k)) } else { Col::ALL.iter().position(|c| c.key() == Some(k)) };
                 match i {
@@ -1282,17 +873,11 @@ impl Fleet {
         }
     }
 
-    /// Stop typing the filter and drop all active filters (Esc).
+    /// Stop typing the filter and drop it (Esc).
     pub fn end_filter(&mut self) -> bool {
-        let had = self.filter_edit || self.has_filter();
+        let had = self.filter_edit || !self.filter.is_empty();
         self.filter_edit = false;
         self.filter.clear();
-        self.os_filter = None;
-        self.tag_filter = None;
-        self.state_filter = StateFilter::All;
-        if had {
-            self.reset_scroll();
-        }
         had
     }
 
@@ -1371,7 +956,7 @@ mod tests {
     use super::*;
 
     fn fleet(n: usize) -> Fleet {
-        let list: Vec<CfgHost> = (0..n).map(|i| CfgHost { name: format!("h{i:02}"), addr: "/nonexistent".into(), ..Default::default() }).collect();
+        let list: Vec<CfgHost> = (0..n).map(|i| CfgHost { name: format!("h{i:02}"), addr: "/nonexistent".into(), token: String::new() }).collect();
         Fleet::new(&list)
     }
 
@@ -1726,204 +1311,5 @@ mod tests {
         f.table_on = true;
         f.set_sub(Sub::Cards);
         assert!(read(&mut srv).is_empty());
-    }
-
-    #[test]
-    fn fleet_filter_by_os_tag_state_and_structured_tokens() {
-        let list = vec![
-            CfgHost { name: "gpu-box".into(), addr: "/x".into(), tags: vec!["gpu".into(), "prod".into()], ..Default::default() },
-            CfgHost { name: "macbook".into(), addr: "/x".into(), tags: vec!["dev".into()], ..Default::default() },
-            CfgHost { name: "winbox".into(), addr: "/x".into(), tags: vec!["gpu".into(), "lab".into()], ..Default::default() },
-            CfgHost { name: "nas-down".into(), addr: "/x".into(), tags: vec!["prod".into(), "storage".into()], ..Default::default() },
-        ];
-        let mut f = Fleet::new(&list);
-        live(&mut f, 0, "gpu-box", 60.0, 40.0, Some(200.0));
-        f.hosts[0].info.set(b"host=gpu-box\nos=linux\nprice_per_kwh=0.3\n");
-        live(&mut f, 1, "macbook", 15.0, 70.0, Some(20.0));
-        f.hosts[1].info.set(b"host=macbook\nos=macos\nprice_per_kwh=0.5\n");
-        live(&mut f, 2, "winbox", 85.0, 55.0, Some(150.0));
-        f.hosts[2].info.set(b"host=winbox\nos=windows\nprice_per_kwh=0.2\n");
-        f.hosts[3].state = HostState::Down;
-        f.hosts[3].info.set(b"host=nas-down\nos=linux\n");
-
-        // structured os: tokens (and aliases)
-        f.filter = "os:linux".into();
-        assert_eq!(names(&f, &order(&f, 0)), ["gpu-box", "nas-down"]);
-        f.filter = "os:mac".into();
-        assert_eq!(names(&f, &order(&f, 0)), ["macbook"]);
-        f.filter = "os:win".into();
-        assert_eq!(names(&f, &order(&f, 0)), ["winbox"]);
-
-        // structured tag: and # shorthand, plus plain-text tag and OS matching
-        f.filter = "tag:gpu".into();
-        assert_eq!(names(&f, &order(&f, 0)), ["gpu-box", "winbox"]);
-        f.filter = "#prod".into();
-        assert_eq!(names(&f, &order(&f, 0)), ["gpu-box", "nas-down"]);
-        f.filter = "storage".into();
-        assert_eq!(names(&f, &order(&f, 0)), ["nas-down"]);
-        f.filter = "linux gpu".into();
-        assert_eq!(names(&f, &order(&f, 0)), ["gpu-box"]);
-        // short substring "in" must not spuriously match linux/windows OS names
-        f.filter = "in".into();
-        assert_eq!(names(&f, &order(&f, 0)), ["winbox"]);
-
-        // structured state: tokens combined with os:/tag:
-        f.filter = "state:online".into();
-        assert_eq!(names(&f, &order(&f, 0)), ["gpu-box", "macbook", "winbox"]);
-        f.filter = "state:down".into();
-        assert_eq!(names(&f, &order(&f, 0)), ["nas-down"]);
-        f.filter = "os:linux state:online".into();
-        assert_eq!(names(&f, &order(&f, 0)), ["gpu-box"]);
-        f.filter = "os:linux #prod state:down".into();
-        assert_eq!(names(&f, &order(&f, 0)), ["nas-down"]);
-
-        // privacy >= 1 hides tags from tag:/# and plain-text queries, but keeps os:
-        f.filter = "tag:gpu".into();
-        assert!(order(&f, 1).is_empty());
-        f.filter = "storage".into();
-        assert!(order(&f, 1).is_empty());
-        f.filter = "os:macos".into();
-        assert_eq!(order(&f, 1), [1]);
-
-        // quick filter cycling: O (OS), t (tag), S (state), Esc (end_filter)
-        f.filter.clear();
-        assert!(f.on_key(b'O'));
-        assert_eq!(f.os_filter.as_deref(), Some("linux"));
-        assert_eq!(names(&f, &order(&f, 0)), ["gpu-box", "nas-down"]);
-        assert!(f.on_key(b'O'));
-        assert_eq!(f.os_filter.as_deref(), Some("macos"));
-        assert_eq!(names(&f, &order(&f, 0)), ["macbook"]);
-        assert!(f.on_key(b'O'));
-        assert_eq!(f.os_filter.as_deref(), Some("windows"));
-        assert!(f.on_key(b'O'));
-        assert_eq!(f.os_filter, None);
-
-        // t cycles sorted configured tags: dev, gpu, lab, prod, storage
-        assert!(f.on_key(b't'));
-        assert_eq!(f.tag_filter.as_deref(), Some("dev"));
-        assert_eq!(names(&f, &order(&f, 0)), ["macbook"]);
-        assert!(f.on_key(b't'));
-        assert_eq!(f.tag_filter.as_deref(), Some("gpu"));
-        assert_eq!(names(&f, &order(&f, 0)), ["gpu-box", "winbox"]);
-
-        // S cycles state: All -> Online -> Down -> All, combining with tag_filter
-        assert!(f.on_key(b'S'));
-        assert_eq!(f.state_filter, StateFilter::Online);
-        assert_eq!(names(&f, &order(&f, 0)), ["gpu-box", "winbox"]);
-        assert!(f.on_key(b'S'));
-        assert_eq!(f.state_filter, StateFilter::Down);
-        assert!(order(&f, 0).is_empty(), "no down host has tag gpu");
-
-        // Esc clears all quick filters and search query
-        assert!(f.end_filter());
-        assert!(!f.has_filter());
-        assert_eq!(order(&f, 0).len(), 4);
-
-        // Regression tests for Unicode tag cycling, privacy redaction/blocking, and stale vs down parity:
-        let mut f2 = Fleet::new(&[
-            CfgHost { name: "paris".into(), addr: "/x".into(), tags: vec!["Équipe".into()], ..Default::default() },
-            CfgHost { name: "stale-box".into(), addr: "/x".into(), tags: vec!["prod".into()], ..Default::default() },
-            CfgHost { name: "down-box".into(), addr: "/x".into(), tags: vec!["prod".into()], ..Default::default() },
-        ]);
-        live(&mut f2, 0, "paris", 10.0, 20.0, None);
-        live(&mut f2, 1, "stale-box", 10.0, 20.0, None);
-        // stale live connection (rank 2): last frame older than 2 * interval_s
-        f2.hosts[1].last_frame_ns = f2.hosts[1].last_frame_ns.saturating_sub(10_000_000_000);
-        f2.hosts[2].state = HostState::Down;
-
-        // Unicode tag `Équipe` cycles cleanly to `équipe` and still matches its host
-        assert!(f2.on_key(b't'));
-        assert_eq!(f2.tag_filter.as_deref(), Some("prod"));
-        assert!(f2.on_key(b't'));
-        assert_eq!(f2.tag_filter.as_deref(), Some("équipe"));
-        assert_eq!(names(&f2, &order(&f2, 0)), ["paris"]);
-        // quick tag filter is blocked at privacy > 0 (no membership leak)
-        assert!(order(&f2, 1).is_empty());
-        assert_eq!(filter_summary(&f2, 1), "#tag");
-        assert!(f2.on_key(b't'));
-        assert_eq!(f2.tag_filter, None);
-
-        // saved `/` filter is redacted in filter_summary and empty_msg at privacy > 0
-        f2.filter = "#customer-secret".into();
-        assert_eq!(filter_summary(&f2, 1), "/filter");
-        assert!(!empty_msg(&f2, 1).contains("customer-secret") && empty_msg(&f2, 1).contains("/filter"));
-        f2.filter.clear();
-
-        // quick `S` Down filter matches exact same set as `/state:down` (excludes stale)
-        f2.state_filter = StateFilter::Down;
-        let quick_down = names(&f2, &order(&f2, 0));
-        f2.state_filter = StateFilter::All;
-        f2.filter = "state:down".into();
-        let query_down = names(&f2, &order(&f2, 0));
-        assert_eq!(quick_down, ["down-box"]);
-        assert_eq!(quick_down, query_down);
-    }
-
-    #[test]
-    fn fleet_sort_by_os_cost_and_reverse_key_r_including_narrow_table_and_period_view() {
-        let mut f = fleet(4);
-        live(&mut f, 0, "mac-m1", 20.0, 50.0, Some(30.0));
-        // whole Mac: wall = 30W -> 30*24/1000 * 0.50 = $0.36/d
-        f.hosts[0].dir.set_all([("cpu", 1), ("mem.total", 1), ("mem.used", 1), ("p.sys", 1)].into_iter());
-        f.hosts[0].dir.vals = vec![20, 1000, 500, 30];
-        f.hosts[0].info.set(b"host=mac-m1\nos=macos\nprice_per_kwh=0.50\ncurrency=$\n");
-
-        live(&mut f, 1, "gpu-lin", 80.0, 40.0, Some(240.0));
-        // (240 + 30) / 0.9 = 300W -> 300*24/1000 * 0.40 = $2.88/d
-        f.hosts[1].info.set(b"host=gpu-lin\nos=linux\nprice_per_kwh=0.40\ncurrency=$\n");
-
-        live(&mut f, 2, "win-pc", 50.0, 70.0, Some(150.0));
-        // (150 + 30) / 0.9 = 200W -> 200*24/1000 * 0.25 = $1.20/d
-        f.hosts[2].info.set(b"host=win-pc\nos=windows\nprice_per_kwh=0.25\ncurrency=$\n");
-
-        // host 3: no price and no OS -> sorts last on both Cost and OS regardless of reverse
-        live(&mut f, 3, "mystery", 10.0, 10.0, Some(10.0));
-        f.hosts[3].info.set(b"host=mystery\n");
-
-        // sort by daily energy cost ($): gpu-lin ($2.88) > win-pc ($1.20) > mac-m1 ($0.36) > mystery (None)
-        assert!(f.on_key(b'$'));
-        assert_eq!(f.sort, Some(Col::Cost));
-        assert!(!f.sort_rev);
-        assert_eq!(names(&f, &order(&f, 0)), ["gpu-lin", "win-pc", "mac-m1", "mystery"]);
-
-        // R reverses order while keeping missing values last
-        assert!(f.on_key(b'R'));
-        assert!(f.sort_rev);
-        assert_eq!(names(&f, &order(&f, 0)), ["mac-m1", "win-pc", "gpu-lin", "mystery"]);
-
-        // sort by OS (o): linux < macOS < win, missing last
-        assert!(f.on_key(b'o'));
-        assert_eq!(f.sort, Some(Col::Os));
-        assert!(!f.sort_rev);
-        assert_eq!(names(&f, &order(&f, 0)), ["gpu-lin", "mac-m1", "win-pc", "mystery"]);
-        assert!(f.on_key(b'R'));
-        assert_eq!(names(&f, &order(&f, 0)), ["win-pc", "mac-m1", "gpu-lin", "mystery"]);
-
-        // narrow table promotes active sort column (Cost / Os) so its heading stays visible
-        f.layout = Layout::Table;
-        f.on_key(b'$');
-        let mut s = Screen::default();
-        s.resize(40, 12);
-        s.clear();
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None);
-        assert!(line(&s, 0).contains("cost▼"), "{}", all(&s));
-        assert!(line(&s, 1).contains("gpu-lin") && line(&s, 1).contains("$2.88/d"), "{}", all(&s));
-
-        // period view honors OS filter, $ cost sort, and R reverse
-        let start = period_start(1, sys::now());
-        f.hosts[0].energy = Some(Energy { start, wh: 2000.0, covered_s: 36000.0 }); // $1.00
-        f.hosts[1].energy = Some(Energy { start, wh: 5000.0, covered_s: 36000.0 }); // $2.00
-        f.hosts[2].energy = Some(Energy { start, wh: 1000.0, covered_s: 36000.0 }); // $0.25
-        assert!(f.on_key(b'e'));
-        assert!(f.on_key(b'$'));
-        assert_eq!(f.psort, Some(PCol::Cost));
-        let po = porder(&f, 0, 1, sys::now());
-        assert_eq!(names(&f, &po.iter().map(|(i, _)| *i).collect::<Vec<_>>()), ["gpu-lin", "mac-m1", "win-pc", "mystery"]);
-        assert!(f.on_key(b'R'));
-        let po = porder(&f, 0, 1, sys::now());
-        assert_eq!(names(&f, &po.iter().map(|(i, _)| *i).collect::<Vec<_>>()), ["win-pc", "mac-m1", "gpu-lin", "mystery"]);
-        f.os_filter = Some("linux".into());
-        let po = porder(&f, 0, 1, sys::now());
-        assert_eq!(names(&f, &po.iter().map(|(i, _)| *i).collect::<Vec<_>>()), ["gpu-lin"]);
     }
 }

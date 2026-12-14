@@ -56,8 +56,6 @@ pub struct FHost {
     addr: String,
     /// `[hosts]` token spec ("" = none)
     token: String,
-    /// `[hosts]` tags for fleet filtering (`tags = ["gpu", "prod"]`)
-    tags: Vec<String>,
     /// handshake in progress on `conn` (TCP): info and subscription wait for it
     hs: Option<crate::auth::ClientHs>,
     /// App host index (the key that opens this host in the main view).
@@ -124,7 +122,6 @@ impl FHost {
             name: h.name.clone(),
             addr: h.addr.clone(),
             token: h.token.clone(),
-            tags: h.tags.clone(),
             hs: None,
             idx,
             conn: None,
@@ -404,16 +401,10 @@ pub struct Fleet {
     pub layout: table::Layout,
     /// the last frame showed the table (not the cards)
     pub table_on: bool,
-    /// hosts whose name/OS/tags match this query (`/`)
+    /// hosts whose name holds this (case ignored) are shown (`/`)
     pub filter: String,
     /// typing the filter
     pub filter_edit: bool,
-    /// quick OS filter (`O` cycles)
-    pub os_filter: Option<String>,
-    /// quick tag filter (`t` cycles)
-    pub tag_filter: Option<String>,
-    /// quick state filter (`S` cycles: all / online / down)
-    pub state_filter: table::StateFilter,
     /// the table's (and the cards') order: a column, or the hosts table's
     /// order (None); `sort_rev` turns it around
     pub sort: Option<table::Col>,
@@ -448,9 +439,6 @@ impl Fleet {
             table_on: false,
             filter: String::new(),
             filter_edit: false,
-            os_filter: None,
-            tag_filter: None,
-            state_filter: table::StateFilter::All,
             sort: None,
             sort_rev: false,
             tscroll: Default::default(),
@@ -748,15 +736,8 @@ impl Fleet {
                 continue;
             }
             let Some(name) = self.hosts[i].info.get("host") else { continue };
-            let seen = self.hosts[..i].iter().position(|o| !o.dup && o.info.get("host") == Some(name));
-            if let Some(first) = seen {
-                let extra_tags = std::mem::take(&mut self.hosts[i].tags);
-                for tag in extra_tags {
-                    let low = tag.to_lowercase();
-                    if !self.hosts[first].tags.iter().any(|t| t.to_lowercase() == low) {
-                        self.hosts[first].tags.push(tag);
-                    }
-                }
+            let seen = self.hosts[..i].iter().any(|o| !o.dup && o.info.get("host") == Some(name));
+            if seen {
                 let h = &mut self.hosts[i];
                 // hidden for good: drop its connection, and a reconnect in
                 // progress (its info is kept from the last connection)
@@ -1095,17 +1076,9 @@ pub(crate) fn draw(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str, mut hi
         return;
     }
     let nv = order.len();
-    let mut g = grid_for(s.w, s.h, nv, f.scroll);
-    if nv == 0 && !g.footer && s.h >= 2 {
-        g.footer = true;
-        g.avail = s.h - 1;
-    }
+    let g = grid_for(s.w, s.h, nv, f.scroll);
     f.grid = g;
     f.scroll = g.first;
-    if nv == 0 && g.avail > 0 {
-        let m = table::empty_msg(f, cx.privacy);
-        s.text(0, 0, &m, Style::DIM, s.w);
-    }
     let vis: Vec<(usize, &FHost)> = order.iter().enumerate().map(|(i, &hi)| (i, &f.hosts[hi])).collect();
     let mut y = 0;
     for vi in 0..g.vis {
@@ -1135,32 +1108,26 @@ pub(crate) fn draw(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str, mut hi
         let bb = if down > 0 { sf!(24, "▼ {down} more") } else { sf!(24, "") };
         let more = [Hint::act(&ab, Act::Nav(Nav::PageUp)), Hint::act(&bb, Act::Nav(Nav::PageDown))];
         if let Some(fl) = table::filter_hint(f) {
-            let segs = [Hint::new(&fl).styled(cx.hi_st()), Hint::new("os: tag: state:"), more[0], more[1]];
-            super::input::hint_line(s, fy, s.w, &segs, 2, hits);
+            let segs = [Hint::new(&fl).styled(cx.hi_st()), more[0], more[1]];
+            super::input::hint_line(s, fy, s.w, &segs, 1, hits);
         } else if !status.is_empty() {
             let segs = [Hint::new(status).styled(cx.warn_st()), more[0], more[1]];
             super::input::hint_line(s, fy, s.w, &segs, 1, hits);
         } else {
             let nb = sf!(24, "1-{} open a host", f.hosts.len().clamp(1, 9));
-            let hb = table::count_hint(f, nv, cx.privacy);
-            let filtered = f.has_filter();
+            let hb = table::count_hint(f, nv);
             // past the fleet's MAX_HOSTS: counted, never shown
             let mb = if f.extra > 0 { sf!(32, "+{} not shown", f.extra) } else { sf!(32, "") };
-            let sba = table::active_sort_hint(f);
-            let sb = if f.sort.is_some() { sf!(64, "n o s c m w $ g l u < > R") } else { table::sort_hint(f) };
+            let sb = table::sort_hint(f);
             let segs = [
                 Hint::new("q quits"),
-                Hint::new(if filtered { &hb } else { "" }).styled(cx.hi_st()),
-                Hint::act(&sba, Act::Key(b'R')).styled(cx.hi_st()),
+                Hint::new(if f.filter.is_empty() { "" } else { &hb }).styled(cx.hi_st()),
                 Hint::act("f host view", Act::Key(b'f')),
                 Hint::act("e periods", Act::Key(b'e')),
                 Hint::act(if f.layout == table::Layout::Auto { "v table" } else { "v auto" }, Act::Key(b'v')),
                 Hint::act("/ filter", Act::Key(b'/')),
-                Hint::act("O os", Act::Key(b'O')),
-                Hint::act("t tag", Act::Key(b't')),
-                Hint::act("S state", Act::Key(b'S')),
                 Hint::new(&nb),
-                Hint::new(if filtered { "" } else { &hb }),
+                Hint::new(if f.filter.is_empty() { &hb } else { "" }),
                 Hint::new(&mb),
                 Hint::new(&sb),
                 more[0],
@@ -1210,14 +1177,9 @@ fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize) {
     let pw = if live { power_of(&h.info, &|n| h.dir.get(n)).total } else { None };
     let mut end = r.w - 1;
     if let Some(w) = pw {
-        let full = table::daily_cost_of(h).map(|(c, cur)| sf!(40, "↯{} {}", watts_str(w), table::cost_day_str(cur, c)));
-        let short = sf!(40, "↯{}", watts_str(w));
-        let txt: &str = match full {
-            Some(ref ftxt) if end > x + ulen(ftxt) + 4 => ftxt,
-            _ => &short,
-        };
-        if end > x + ulen(txt) + 4 {
-            end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(txt, cx.warn_st())], false));
+        let txt = sf!(24, "↯{}", watts_str(w));
+        if end > x + ulen(&txt) + 4 {
+            end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(&txt, cx.warn_st())], false));
         }
     }
     // battery, as the host view shows it: BAT▼ 82% with a short meter
@@ -1244,33 +1206,14 @@ fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize) {
     if !sl.is_empty() && end > x + ulen(&sl) + 3 {
         tag_r(cx, s, r, end, 0, col, &[(&sl, if warn { cx.warn_st() } else { cx.gtext() })], false);
     }
-    // bottom border: CPU and GPU models on the left, OS / tags on the right
-    if r.h > 2 {
-        let mut bx = 2usize;
-        if cx.privacy < 2
-            && let Some(model) = models_label(&h.info, r.w.saturating_sub(8))
-        {
-            let ml = ulen(&model).min(r.w.saturating_sub(8));
-            if ml > 4 {
-                bx += tag(cx, s, r, 2, r.h - 1, col, &[(super::cut(&model, ml), cx.gtext())], true);
-            }
-        }
-        let bend = r.w - 1;
-        let os_lbl = table::host_os(h).map(table::os_short);
-        let tags_lbl = if cx.privacy == 0 && !h.tags.is_empty() { Some(h.tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" ")) } else { None };
-        let meta = match (os_lbl, tags_lbl.as_deref()) {
-            (Some(o), Some(t)) => Some(format!("{o} · {t}")),
-            (Some(o), None) => Some(o.to_string()),
-            (None, Some(t)) => Some(t.to_string()),
-            (None, None) => None,
-        };
-        let chosen = meta
-            .as_deref()
-            .filter(|m| bend > bx + ulen(m) + 3)
-            .or_else(|| tags_lbl.as_deref().filter(|m| bend > bx + ulen(m) + 3))
-            .or_else(|| os_lbl.filter(|m| bend > bx + ulen(m) + 3));
-        if let Some(m) = chosen {
-            tag_r(cx, s, r, bend, r.h - 1, col, &[(m, cx.gtext())], true);
+    // bottom border: CPU and GPU models
+    if r.h > 2
+        && cx.privacy < 2
+        && let Some(model) = models_label(&h.info, r.w.saturating_sub(8))
+    {
+        let ml = ulen(&model).min(r.w.saturating_sub(8));
+        if ml > 4 {
+            tag(cx, s, r, 2, r.h - 1, col, &[(super::cut(&model, ml), cx.gtext())], true);
         }
     }
     let in_ = cx.reg(r).sub(1, 1, r.w - 2, r.h - 2);
@@ -2050,57 +1993,5 @@ mod tests {
                 assert!(frames[0].1.contains("host 1") && !frames[0].1.contains("gpu-box"), "{}", frames[0].1);
             }
         }
-    }
-
-    #[test]
-    fn fleet_cards_show_os_tags_daily_cost_sort_badge_and_empty_filter_state() {
-        let hs = vec![
-            CfgHost { name: "gpu-box".into(), addr: "127.0.0.1:1".into(), tags: vec!["gpu".into(), "prod".into()], ..Default::default() },
-            CfgHost { name: "mac-studio".into(), addr: "127.0.0.1:2".into(), tags: vec!["dev".into()], ..Default::default() },
-        ];
-        let mut f = Fleet::new(&hs);
-        f.layout = table::Layout::Cards;
-        fake_host(&mut f, 0, b'g');
-        f.hosts[0].info.set(b"host=gpu-box\nos=linux\ncpu=Ryzen 5 5600X\ngpu.g0=RTX 3090\nprice_per_kwh=0.5\ncurrency=$\n");
-        fake_host(&mut f, 1, b'n');
-        f.hosts[1].info.set(b"host=mac-studio\nos=macos\ncpu=Apple M2 Ultra\nprice_per_kwh=0.25\ncurrency=$\n");
-        // sort by daily cost ($) -> active sort indicator in card footer, top border cost, bottom border os + tags
-        assert!(f.on_key(b'$'));
-        let mut s = Screen::default();
-        s.resize(120, 40);
-        s.clear();
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None);
-        let all: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
-        let foot = screen_line(&s, s.h - 1);
-        assert!(foot.contains("sort cost▼"), "{foot}");
-        assert!(all.contains("linux · #gpu #prod"), "{all}");
-        assert!(all.contains("macOS · #dev"), "{all}");
-        assert!(all.contains("/d"), "{all}");
-        // at privacy 1, tags are hidden from card borders
-        s.clear();
-        draw(&mut f, &Ctx { privacy: 1, ..Ctx::DEFAULT }, &mut s, "", None);
-        let priv_all: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
-        assert!(!priv_all.contains("#gpu") && !priv_all.contains("#prod") && !priv_all.contains("#dev"), "{priv_all}");
-        // empty filter in forced Cards mode shows clear empty message and keeps footer
-        f.filter = "os:windows".into();
-        s.clear();
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None);
-        let empty: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
-        assert!(empty.contains("no host matches") && empty.contains("Esc clears"), "{empty}");
-        assert!(screen_line(&s, s.h - 1).contains("0 of 2 hosts"), "{}", screen_line(&s, s.h - 1));
-    }
-
-    #[test]
-    fn fleet_duplicate_host_merges_tags_onto_kept_entry() {
-        let hs = vec![
-            CfgHost { name: "local".into(), addr: "/x".into(), ..Default::default() },
-            CfgHost { name: "mac".into(), addr: "/y".into(), tags: vec!["dev".into(), "mac".into()], ..Default::default() },
-        ];
-        let mut f = Fleet::new(&hs);
-        f.hosts[0].info.set(b"host=mac\n");
-        f.hosts[1].info.set(b"host=mac\n");
-        f.mark_dups();
-        assert!(!f.hosts[0].dup && f.hosts[1].dup);
-        assert_eq!(f.hosts[0].tags, ["dev", "mac"]);
     }
 }

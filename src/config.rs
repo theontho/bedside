@@ -21,13 +21,11 @@ pub struct Host {
     /// the client token to authenticate with: "file:PATH" or "env:VAR"
     /// ("" = none); see bedside_client::auth::TokenSpec
     pub token: String,
-    /// optional labels for filtering in the fleet view (`tags = ["gpu", "prod"]`)
-    pub tags: Vec<String>,
 }
 
 impl Host {
     pub fn new(name: &str, addr: &str) -> Host {
-        Host { name: name.into(), addr: addr.into(), token: String::new(), tags: Vec::new() }
+        Host { name: name.into(), addr: addr.into(), token: String::new() }
     }
 }
 
@@ -336,7 +334,7 @@ pub fn finish(cfg: &mut Config) {
 }
 
 /// A `[hosts]` value: "addr", or an inline table
-/// `{ addr = "nas.example:7777", token = "file:~/.config/bedside/keys/nas", tags = ["gpu", "prod"] }`.
+/// `{ addr = "nas.example:7777", token = "file:~/.config/bedside/keys/nas" }`.
 /// With the keys of the table it does not know, if any.
 fn parse_host(name: &str, val_raw: &str) -> Result<(Host, String), String> {
     let Some(items) = toml::inline_table(val_raw) else {
@@ -344,18 +342,12 @@ fn parse_host(name: &str, val_raw: &str) -> Result<(Host, String), String> {
     };
     let items = items.map_err(|_| format!("host {name}: expected key = value in {{ }}"))?;
     let (mut h, mut unknown) = (Host::new(name, ""), Vec::<&str>::new());
-    for (k, raw) in items {
+    for (k, val) in items {
+        let val = toml::string(val);
         match k {
-            "addr" => h.addr = toml::string(raw).into_owned(),
+            "addr" => h.addr = val.into_owned(),
             "encrypt" => return Err(format!("host {name}: {ENCRYPT_REMOVED}")),
-            "token" => h.token = token(&toml::string(raw)),
-            "tags" => {
-                let t = raw.trim();
-                if !t.starts_with('[') || !t.ends_with(']') {
-                    return Err(format!("host {name}: tags must be an array like [\"gpu\", \"prod\"]"));
-                }
-                h.tags = toml::array(t).into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-            }
+            "token" => h.token = token(&val),
             _ => unknown.push(k),
         }
     }
@@ -996,23 +988,6 @@ lab = { addr = "100.64.0.3:7777", token = "file:/keys/lab" }  # comment, with = 
         assert!(apply(&mut cfg, "[api]\nauth = \"maybe\"").is_err());
         let e = apply(&mut cfg, "[api]\nauth = \"optional\"").unwrap_err();
         assert!(e.contains("\"optional\"") && e.contains("\"required\" or \"off\""), "{e}");
-        // host tags in inline tables
-        let mut tcfg = Config::default();
-        apply(
-            &mut tcfg,
-            r#"[hosts]
-gpu = { addr = "100.64.0.2:7777", tags = ["gpu", "prod", "  cuda  ", ""] }
-nas = { addr = "nas:7777", token = "file:/keys/nas", tags = ['storage', 'backup'] }
-empty = { addr = "e:7777", tags = [] }
-"#,
-        )
-        .unwrap();
-        assert!(tcfg.warnings.is_empty(), "{:?}", tcfg.warnings);
-        assert_eq!(tcfg.hosts[0].tags, ["gpu", "prod", "cuda"]);
-        assert_eq!(tcfg.hosts[1].tags, ["storage", "backup"]);
-        assert_eq!(tcfg.hosts[1].token, "file:/keys/nas");
-        assert!(tcfg.hosts[2].tags.is_empty());
-        assert!(apply(&mut Config::default(), "[hosts]\nbad = { addr = \"x:7777\", tags = \"gpu\" }").is_err());
         apply(&mut cfg, "[api]\nauth = \"off\"\ntokens = \"/etc/t\"").unwrap();
         let d = Config::default();
         assert_eq!((d.proc_args.as_str(), d.proc_env.as_str()), ("auto", "auto"));
