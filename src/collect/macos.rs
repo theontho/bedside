@@ -664,8 +664,9 @@ fn map_core_sensors(e_count: usize, p_count: usize, n_e: usize, ncores: usize) -
 const MAX_FANS: usize = 4;
 
 /// A plausible SMC reading by key kind (T temperature, P power, V volts,
-/// else amps): absent sensors read 0 or junk, and some power keys hold
-/// round placeholder values.
+/// else amps): absent sensors read 0 or junk, power-gated Apple Silicon GPU
+/// die diodes (`Tg0*`) read their ~9.2 C unpowered ADC floor, and some power
+/// keys hold round placeholder values.
 fn smc_plausible(kind: u8, v: f64) -> bool {
     match kind {
         b'T' => v > 10.0 && v < 150.0,
@@ -673,6 +674,29 @@ fn smc_plausible(kind: u8, v: f64) -> bool {
         b'V' => v != 0.0 && v.abs() <= 60.0,
         _ => v != 0.0 && v.abs() <= 40.0,
     }
+}
+
+/// Whether an SMC key discovered during `enumerate_smc` should be kept in
+/// `smc_list`. Power-gated GPU die sensors (`Tg0*`) can read `0.0` or their
+/// ~9.2 C unpowered floor when the daemon starts with an idle GPU; keep them
+/// so `sensor_list` (which still filters via `smc_plausible`) shows them once
+/// the GPU wakes up.
+fn keep_smc_key_at_init(group: &str, kind: u8, v: f64) -> bool {
+    smc_plausible(kind, v) || (group == "gpu" && kind == b'T' && (0.0..150.0).contains(&v))
+}
+
+/// Mean of plausible SMC temperature readings (`smc_plausible(b'T', v)`).
+/// Returns `None` when every sensor is absent or power-gated (e.g. ~9.2 C on
+/// an idle Apple Silicon GPU) so callers fall back to IOHID.
+fn smc_temp_mean(values: impl IntoIterator<Item = f64>) -> Option<f64> {
+    let (mut sum, mut n) = (0.0, 0u32);
+    for v in values {
+        if smc_plausible(b'T', v) {
+            sum += v;
+            n += 1;
+        }
+    }
+    (n > 0).then(|| sum / f64::from(n))
 }
 
 /// A HID temperature worth keeping: NaN fails every comparison, so it is
@@ -1879,7 +1903,7 @@ impl Mac {
                 continue;
             }
             let Some(v) = sm.read_value(key, inf) else { continue };
-            if !smc_plausible(kb[0], v) {
+            if !keep_smc_key_at_init(group, kb[0], v) {
                 continue;
             }
             let ks = String::from_utf8_lossy(&kb);
@@ -2100,17 +2124,18 @@ impl Mac {
 
     fn read_temps(&mut self) {
         self.core_temp_last.fill(None);
-        // On M1/M1 Pro, IOHID only exposes PMIC `PMU tdie*`/`PMU TP*g` (~53 C);
+        // On M1/M1 Pro, IOHID only exposes PMIC `PMU tdie*`/`PMU TP*g` (~32-53 C);
         // read real AppleSMC CPU/GPU die keys first whenever IOHID lacks MTR
-        // sensors, so we skip the 10 redundant HID IPCs whose values would be
-        // immediately overwritten (falling back to HID if SMC yields nothing).
+        // sensors, so we skip the redundant HID IPCs whose values would be
+        // immediately overwritten (falling back to HID when SMC is absent or
+        // power-gated, e.g. M1 Pro `Tg0*` reading ~9.2 C on an idle GPU).
         let mut smc_cpu_ok = false;
         let mut smc_gpu_ok = false;
         if let Some(sm) = &self.smc {
             if !self.hid_has_mtr[0] && !self.smc_cpu_temp.is_empty() {
                 let (mut sum, mut n) = (0.0, 0u32);
                 for &(k, inf, slot) in &self.smc_cpu_temp {
-                    if let Some(v) = sm.read_value(k, inf).filter(|&x| plausible_temp(x)) {
+                    if let Some(v) = sm.read_value(k, inf).filter(|&x| smc_plausible(b'T', x)) {
                         sum += v;
                         n += 1;
                         if let Some(slot) = slot
@@ -2123,19 +2148,16 @@ impl Mac {
                 if n > 0 {
                     self.temp_last[0] = Some(sum / n as f64);
                     smc_cpu_ok = true;
+                } else if self.temps.is_none() {
+                    self.temp_last[0] = None;
                 }
             }
             if !self.hid_has_mtr[1] && !self.smc_gpu_temp.is_empty() {
-                let (mut sum, mut n) = (0.0, 0u32);
-                for &(k, inf) in &self.smc_gpu_temp {
-                    if let Some(v) = sm.read_value(k, inf).filter(|&x| plausible_temp(x)) {
-                        sum += v;
-                        n += 1;
-                    }
-                }
-                if n > 0 {
-                    self.temp_last[1] = Some(sum / n as f64);
+                if let Some(mean) = smc_temp_mean(self.smc_gpu_temp.iter().filter_map(|&(k, inf)| sm.read_value(k, inf))) {
+                    self.temp_last[1] = Some(mean);
                     smc_gpu_ok = true;
+                } else if self.temps.is_none() {
+                    self.temp_last[1] = None;
                 }
             }
         }
@@ -2558,6 +2580,34 @@ mod tests {
         if !m.core_temp_ids.is_empty() {
             assert!(get("t.c.0").is_some_and(|v| (10..=150).contains(&v)));
         }
+        if let Some(gt) = get("m0.t") {
+            assert!((11..=150).contains(&gt), "m0.t should never report power-gated <=10 C floor: {gt}");
+        }
+    }
+
+    #[test]
+    fn smc_gpu_power_gated_floor_rejected_and_retained_at_init() {
+        // M1 Pro idle/power-gated Tg0* sensors report 0.0 C and ~9.2 C
+        assert!(!smc_plausible(b'T', 0.0));
+        assert!(!smc_plausible(b'T', 9.2));
+        assert!(!smc_plausible(b'T', 10.0));
+        assert!(smc_plausible(b'T', 32.5));
+        assert!(!smc_plausible(b'T', 150.0));
+
+        // All power-gated -> None (triggers IOHID PMU TP*g fallback)
+        assert_eq!(smc_temp_mean([0.0, 9.2, 0.0, 9.2]), None);
+        // Active die sensors ignore zero/power-gated slots
+        assert_eq!(smc_temp_mean([0.0, 48.0, 9.2, 52.0]), Some(50.0));
+
+        // enumerate_smc retains power-gated GPU temp keys for later wake-up,
+        // but still rejects dead/unplugged non-GPU temperature keys
+        assert!(keep_smc_key_at_init("gpu", b'T', 0.0));
+        assert!(keep_smc_key_at_init("gpu", b'T', 9.2));
+        assert!(!keep_smc_key_at_init("gpu", b'T', -5.0));
+        assert!(!keep_smc_key_at_init("gpu", b'T', 150.0));
+        assert!(!keep_smc_key_at_init("other", b'T', 0.0));
+        assert!(!keep_smc_key_at_init("other", b'T', 9.2));
+        assert!(keep_smc_key_at_init("other", b'T', 25.0));
     }
 
     #[test]
