@@ -50,6 +50,9 @@ impl<'c> State<'c> {
         if self.pv.want_procs && !self.sub_view() && !self.show_fleet && self.pv.on_esc() {
             return true;
         }
+        if self.clear_hover() {
+            return true;
+        }
         self.clear_notice()
     }
 
@@ -256,7 +259,10 @@ impl<'c> State<'c> {
                 }
             }
             match k {
-                b'?' => self.show_help = true,
+                b'?' => {
+                    self.show_help = true;
+                    self.hover = None;
+                }
                 b'q' | b'Q' | 3 => self.quit = true,
                 b'\t' => self.next_host(),
                 // + zooms in (shorter span), - zooms out (longer span)
@@ -267,6 +273,7 @@ impl<'c> State<'c> {
                 b'L' | b'g' => {
                     self.mode = Mode::Live;
                     self.offset = 0;
+                    self.hover = None;
                     self.clear_zoom_notice();
                 }
                 // the listening sockets of the host (from the fleet: of the
@@ -278,6 +285,7 @@ impl<'c> State<'c> {
                     } else {
                         self.show_ports = !self.show_ports;
                     }
+                    self.hover = None;
                     self.ports.last_req_ns = 0;
                 }
                 b'r' => {
@@ -289,6 +297,7 @@ impl<'c> State<'c> {
                     self.net_sync = !self.net_sync;
                     let on = self.net_sync;
                     self.look.update_opts(|o| o.net_sync = on);
+                    self.hover = None;
                     self.persist_btop_opts();
                 }
                 b'i' => self.cycle_net_iface(),
@@ -296,6 +305,7 @@ impl<'c> State<'c> {
                     self.disk_io_mode = !self.disk_io_mode;
                     let on = self.disk_io_mode;
                     self.look.update_opts(|o| o.io_mode = on);
+                    self.hover = None;
                     self.persist_btop_opts();
                 }
                 b'f' | b'F' => self.toggle_fleet(),
@@ -309,6 +319,7 @@ impl<'c> State<'c> {
                             if idx != self.host_i {
                                 self.host_i = idx;
                                 self.want_connect = true;
+                                self.hover = None;
                                 self.clear_notice();
                             }
                         } else {
@@ -441,7 +452,11 @@ impl<'c> State<'c> {
             Nav::Up | Nav::PageUp | Nav::Home => self.vscroll.saturating_sub(step),
             Nav::Down | Nav::PageDown | Nav::End => (self.vscroll + step).min(self.vmax),
         };
-        self.vscroll != old
+        if self.vscroll != old {
+            self.hover = None;
+            return true;
+        }
+        false
     }
 
     /// Wheel (and phone swipes, which arrive as wheel events): over the
@@ -452,6 +467,15 @@ impl<'c> State<'c> {
         match m.ev {
             Ev::WheelUp | Ev::WheelDown => {
                 let up = m.ev == Ev::WheelUp;
+                if self.show_storage {
+                    self.storage.select(if up { -1 } else { 1 });
+                    return true;
+                }
+                if self.show_help {
+                    self.help_sel =
+                        if up { (self.help_sel + btop::HELP_OPT_COUNT - 1) % btop::HELP_OPT_COUNT } else { (self.help_sel + 1) % btop::HELP_OPT_COUNT };
+                    return true;
+                }
                 let dir = if up { Nav::Up } else { Nav::Down };
                 if self.show_fleet {
                     return self.nav(dir, false);
@@ -503,7 +527,18 @@ impl<'c> State<'c> {
                 }
                 self.act(t)
             }
-            Ev::Move | Ev::Other => false,
+            Ev::Move => {
+                if self.show_help || self.show_storage || self.show_menu || self.show_fleet || self.show_ports {
+                    return self.clear_hover();
+                }
+                let next = self.graphs.at(m.x, m.y).map(|(kind, col)| GraphHover { kind, col });
+                if next == self.hover {
+                    return false;
+                }
+                self.hover = next;
+                true
+            }
+            Ev::Other => false,
         }
     }
 
@@ -548,6 +583,7 @@ impl<'c> State<'c> {
                 if idx != self.host_i {
                     self.host_i = idx;
                     self.want_connect = true;
+                    self.hover = None;
                     self.clear_notice();
                 }
                 true
@@ -591,6 +627,7 @@ impl<'c> State<'c> {
             }
             Act::TouchMenu => {
                 self.show_menu = !self.show_menu;
+                self.hover = None;
                 if self.show_menu {
                     self.show_help = false;
                     self.menu_scroll = 0;
@@ -615,6 +652,7 @@ impl<'c> State<'c> {
     /// Show or leave the fleet view; its connections are open only while
     /// it is shown.
     pub(super) fn toggle_fleet(&mut self) {
+        self.hover = None;
         if self.show_fleet {
             self.show_fleet = false;
             if let Some(f) = self.fleet.as_mut() {
@@ -638,6 +676,7 @@ impl<'c> State<'c> {
         if self.hosts.len() >= 2 {
             self.host_i = (self.host_i + 1) % self.hosts.len();
             self.want_connect = true;
+            self.hover = None;
             self.clear_notice();
         }
     }
@@ -646,6 +685,7 @@ impl<'c> State<'c> {
         if self.hosts.len() >= 2 {
             self.host_i = (self.host_i + self.hosts.len() - 1) % self.hosts.len();
             self.want_connect = true;
+            self.hover = None;
             self.clear_notice();
         }
     }

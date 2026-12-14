@@ -99,11 +99,14 @@ const DEV_BAR_MIN_H: usize = 6;
 /// A development build's bar over the top row (`branch - commit - time`,
 /// amber like Sheprd's worktree strip): moves the drawn frame and its
 /// click targets down a row, then writes the bar into row 0.
-fn dev_bar(s: &mut Screen, text: &str, hits: &mut Hits) {
+fn dev_bar(s: &mut Screen, text: &str, hits: &mut Hits, graphs: &mut GraphZones) {
     let (w, h) = (s.w, s.h);
     s.back.copy_within(0..(h - 1) * w, w);
     for hit in &mut hits.items {
         hit.y += 1;
+    }
+    for gz in &mut graphs.items {
+        gz.y += 1;
     }
     let st = Style { fg: term::Ink::rgb(0x40, 0x2b, 0x08), bg: term::Ink::rgb(0xf6, 0xc4, 0x53), bold: false, dim: false };
     s.repeat(0, 0, ' ', w, st);
@@ -123,7 +126,7 @@ impl State<'_> {
         self.draw_frame(s);
         if let Some(text) = bar {
             s.h += 1;
-            dev_bar(s, text, &mut self.hits);
+            dev_bar(s, text, &mut self.hits, &mut self.graphs);
         }
     }
 
@@ -152,6 +155,7 @@ impl State<'_> {
         self.scr_w = s.w;
         self.scr_h = s.h;
         self.hits.clear();
+        self.graphs.clear();
         // only the btop host view has a page taller than the window
         self.vmax = 0;
         self.vpage = 0;
@@ -204,6 +208,7 @@ impl State<'_> {
 
     /// The `?` overlay or the storage page, over whichever view is shown.
     fn draw_overlays(&mut self, cx: &btop::Ctx, s: &mut Screen) {
+        self.graphs.clear();
         let mut hits = std::mem::take(&mut self.hits);
         if self.show_storage {
             // the info may say so only after the page opened: then nothing

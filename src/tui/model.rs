@@ -6,8 +6,24 @@ use super::*;
 /// Source of graph values: the i-th of the last n (0 = oldest), None = gap.
 pub(crate) trait Src {
     fn at(&self, n: usize, i: usize) -> Option<f32>;
+    /// Exact value at underlying zoom bucket `bucket` (None for live sources or gaps).
+    fn zoom_at(&self, _bucket: usize) -> Option<f32> {
+        None
+    }
     fn max(&self, n: usize) -> f32 {
         (0..n).filter_map(|i| self.at(n, i)).fold(0.0, f32::max)
+    }
+}
+
+impl<S: Src + ?Sized> Src for &S {
+    fn at(&self, n: usize, i: usize) -> Option<f32> {
+        (**self).at(n, i)
+    }
+    fn zoom_at(&self, bucket: usize) -> Option<f32> {
+        (**self).zoom_at(bucket)
+    }
+    fn max(&self, n: usize) -> f32 {
+        (**self).max(n)
     }
 }
 
@@ -171,8 +187,21 @@ impl Tracks {
                 | "arc.size"
                 | "mem.press.pct"
                 | "psi.mem"
+                | "p.sys"
+                | "p.cpu"
                 | "p.gpu"
+                | "p.ane"
+                | "p.dram"
+                | "p.display"
+                | "p.module"
+                | "p.module.gpu_soc"
+                | "p.module.cpu_cv"
+                | "p.module.5v"
+                | "p.apu"
+                | "p.apu.cpu"
                 | "p.apu.gfx"
+                | "p.apu.soc"
+                | "p.pkg"
         )
     }
 
@@ -624,7 +653,9 @@ impl<'c> State<'c> {
             if v.len() >= MAX {
                 break;
             }
-            v.push(name);
+            if !FIXED.contains(&name.as_str()) {
+                v.push(name);
+            }
         }
         v
     }

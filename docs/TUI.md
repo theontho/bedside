@@ -318,20 +318,33 @@ Colours are 24-bit when `COLORTERM` is `truecolor` or `24bit`; otherwise the
 
 ## Mouse and touch
 
-Mouse reporting (SGR, xterm modes 1000/1002/1006) is on only when the
+Mouse reporting (SGR, xterm modes 1000/1002/1003/1006) is on only when the
 output is a terminal, and turned off again on every exit, on `^Z` (back on
 with `fg`), on `SIGTERM`/`SIGINT`/`SIGHUP`/`SIGQUIT`, on a crash signal and
-on a panic. The wheel, a phone's swipe or a left-button drag scrolls (the
-fleet by card rows, the host page by 3 rows, the process list when the
-pointer is over it). A click acts on release over the target it was pressed
-on: fleet cards open their host, the sort keys in the process box's border
-sort, and footer hints that name a key act as that key (`q quits` does
-not). Hold `Shift` to select text, or start with `--no-mouse` (config
-`mouse = false`).
+on a panic.
+
+- **Graph hover inspection:** moving the pointer over any host graph (CPU/GPU,
+  dedicated GPU, Memory stacked/split/pressure, Disk `IO%` sparklines and
+  mirrored Disk I/O graphs, Network, or Power) draws a single-column vertical
+  crosshair (`┆`, or `|` in `tty` mode) highlighting the hovered Braille/Block
+  column and displays the exact timestamp or relative age plus metric values at
+  that column in the box border (both in live and zoomed history modes, showing
+  `-` on gaps). Moving the pointer off all graphs, pressing `Esc`, switching
+  hosts, zooming/panning, scrolling the page, or opening an overlay clears the
+  crosshair. Moving outside graphs or vertically within the same hovered column
+  does not trigger a redraw.
+- **Scrolling and clicks:** the wheel, a phone's swipe or a left-button drag
+  scrolls (the fleet by card rows, the host page by 3 rows, the process list
+  when the pointer is over it, and option lists in `?` / storage overlays). A
+  click acts on release over the target it was pressed on: fleet cards open
+  their host, the sort keys in the process box's border sort, and footer hints
+  that name a key act as that key (`q quits` does not). Hold `Shift` to select
+  text, or start with `--no-mouse` (config `mouse = false`).
 
 `--dump` takes `--scroll N` (card rows in the fleet view, rows of a host
 page) and `--keys`, which also takes mouse reports, e.g.
-`--keys $'\e[<65;10;5M'` for one wheel step down at column 10, row 5.
+`--keys $'\e[<65;10;5M'` for one wheel step down at column 10, row 5, or
+`--keys $'\e[<35;20;6M'` to inspect a graph column by hover.
 
 ## On a phone
 

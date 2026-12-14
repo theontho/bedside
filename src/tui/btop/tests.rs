@@ -2128,3 +2128,358 @@ fn live_span_indicator_tracks_graph_width_interval_resize_and_zoom() {
     assert!(!screen_lines(&s)[0].contains("zoom 1h"));
     assert!(screen_lines(&s)[0].contains("┐live "), "back to live:\n{}", screen_lines(&s)[0]);
 }
+
+#[test]
+fn hover_exact_sample_lookup_braille_block_tty_and_gaps() {
+    // Braille: 2 subcolumns per cell, prefers right (newer) subcol, falls back to left on gap.
+    let mut h = Hist::default();
+    h.push(Some(10.0)); // subcol 0 (left of col 0)
+    h.push(Some(20.0)); // subcol 1 (right of col 0)
+    h.push(Some(35.0)); // subcol 2 (left of col 1)
+    h.push(None); // subcol 3 (right of col 1 -> gap, falls back to subcol 2)
+    h.push(None); // subcol 4 (left of col 2 -> gap)
+    h.push(None); // subcol 5 (right of col 2 -> gap)
+    h.push(Some(80.0)); // subcol 6 (left of col 3)
+    h.push(Some(92.0)); // subcol 7 (right of col 3)
+    let src = BSrc::Hist(&h);
+
+    let (n, idx0) = hover::col_sample_idx(&[&src], 4, 0, graph::Symbol::Braille);
+    assert_eq!((n, idx0, src.at(n, idx0)), (8, 1, Some(20.0)));
+    let (n, idx1) = hover::col_sample_idx(&[&src], 4, 1, graph::Symbol::Braille);
+    assert_eq!((n, idx1, src.at(n, idx1)), (8, 2, Some(35.0)));
+    let (n, idx2) = hover::col_sample_idx(&[&src], 4, 2, graph::Symbol::Braille);
+    assert_eq!((n, idx2, src.at(n, idx2)), (8, 5, None));
+    let (n, idx3) = hover::col_sample_idx(&[&src], 4, 3, graph::Symbol::Braille);
+    assert_eq!((n, idx3, src.at(n, idx3)), (8, 7, Some(92.0)));
+
+    // Block and Tty: 1 sample per cell column.
+    for sym in [graph::Symbol::Block, graph::Symbol::Tty] {
+        let (n, idx) = hover::col_sample_idx(&[&src], 4, 3, sym);
+        assert_eq!((n, idx, src.at(n, idx)), (4, 3, Some(92.0)));
+        let (n, idx) = hover::col_sample_idx(&[&src], 4, 2, sym);
+        assert_eq!((n, idx, src.at(n, idx)), (4, 2, Some(80.0)));
+        let (n, idx) = hover::col_sample_idx(&[&src], 4, 1, sym);
+        assert_eq!((n, idx, src.at(n, idx)), (4, 1, None));
+    }
+}
+
+#[test]
+fn graph_hover_crosshair_and_exact_readouts_live_and_zoomed() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    st.last_t = sys::now();
+    st.interval_s = 1;
+    // Populate distinct, verifiable values at the rightmost column (newest sample)
+    // and an older column across CPU, GPU, Memory, Network, Power (+ parts), and Disks.
+    st.h_cpu.clear();
+    st.h_gpu[0].clear();
+    st.h_watts.clear();
+    st.h_rx.clear();
+    st.h_tx.clear();
+    for h in &mut st.tracks.hist {
+        h.clear();
+    }
+    for i in 0..300 {
+        let is_last = i == 299;
+        st.h_cpu.push(Some(if is_last { 73.0 } else { 15.0 }));
+        st.h_gpu[0].push(Some(if is_last { 41.0 } else { 8.0 }));
+        st.h_watts.push(Some(if is_last { 145.0 } else { 50.0 }));
+        st.h_rx.push(Some(if is_last { 2.0 * 1048576.0 } else { 1024.0 }));
+        st.h_tx.push(Some(if is_last { 512.0 * 1024.0 } else { 512.0 }));
+        for (name, hist) in st.tracks.names.iter().zip(st.tracks.hist.iter_mut()) {
+            let v = match name.as_str() {
+                "mem.app" => Some(if is_last { 16384.0 } else { 4096.0 }),
+                "mem.wired" => Some(if is_last { 2048.0 } else { 1024.0 }),
+                "mem.comp" => Some(if is_last { 2048.0 } else { 0.0 }),
+                "mem.cache" => Some(if is_last { 8192.0 } else { 2048.0 }),
+                "p.pkg" => Some(if is_last { 65.0 } else { 20.0 }),
+                "g0.pw" => Some(if is_last { 80.0 } else { 30.0 }),
+                "d.nvme0n1.u" => Some(if is_last { 67.0 } else { 5.0 }),
+                "d.nvme0n1.r" => Some(if is_last { 4096.0 } else { 10.0 }), // KiB/s -> 4.00 MiB/s
+                "d.nvme0n1.w" => Some(if is_last { 1024.0 } else { 5.0 }),  // KiB/s -> 1.00 MiB/s
+                _ => Some(10.0),
+            };
+            hist.push(v);
+        }
+    }
+    if let Some(&i) = st.dir.map.get("mem.total") {
+        st.dir.vals[i] = 65536; // 64 GiB
+    }
+
+    let mut s = Screen::default();
+    s.resize(160, 50);
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+
+    let zone_of = |st: &State, kind: GraphKind| st.graphs.items.iter().copied().find(|z| z.kind == kind).expect("graph zone");
+
+    // 1. CPU/GPU split graph (live): hover rightmost column -> CPU 73% · GPU 41% + crosshair
+    let cz = zone_of(&st, GraphKind::Cpu);
+    let col = cz.w - 1;
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", cz.x + col + 1, cz.y + 1).as_bytes()));
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let txt = screen_lines(&s).join("\n");
+    assert!(txt.contains("CPU 73%") && txt.contains("GPU 41%"), "CPU/GPU live hover readout:\n{txt}");
+    // Crosshair highlights the hovered column across the graph in hi_fg.
+    let hi_fg = st.look.theme().hi_fg;
+    assert_eq!(s.back[cz.y * s.w + cz.x + col].st.fg, hi_fg);
+
+    // 2. Memory stacked graph (live): hover rightmost column -> used 20.0G (31%) · cache 8.0G
+    let mz = zone_of(&st, GraphKind::Mem);
+    let mcol = mz.w - 1;
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", mz.x + mcol + 1, mz.y + 1).as_bytes()));
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let txt = screen_lines(&s).join("\n");
+    assert!(txt.contains("used 20.0G (31%)") && txt.contains("cache 8.0G"), "Memory live hover readout:\n{txt}");
+
+    // 3. Network graph (live): hover rightmost column -> ▼2.00 MiB/s ▲512 KiB/s
+    let nz = zone_of(&st, GraphKind::Net);
+    let ncol = nz.w - 1;
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", nz.x + ncol + 1, nz.y + 1).as_bytes()));
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let txt = screen_lines(&s).join("\n");
+    assert!(txt.contains("▼2.00 MiB/s") && txt.contains("▲512 KiB/s"), "Network live hover readout:\n{txt}");
+
+    // 4. Power graph (live): hover rightmost column -> ↯145W + CPU 65W GPU 80W
+    let pz = zone_of(&st, GraphKind::Power);
+    let pcol = pz.w - 1;
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", pz.x + pcol + 1, pz.y + 1).as_bytes()));
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let txt = screen_lines(&s).join("\n");
+    assert!(txt.contains("↯145W") && txt.contains("CPU 65W") && txt.contains("GPU 80W"), "Power live hover readout:\n{txt}");
+
+    // 5. Disk I/O mirrored graph (`I` mode, live) + privacy 2 masking
+    st.disk_io_mode = true;
+    st.hover = None;
+    st.draw(&mut s);
+    let dz = zone_of(&st, GraphKind::DiskIo(0));
+    let dcol = dz.w - 1;
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", dz.x + dcol + 1, dz.y + 1).as_bytes()));
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let txt = screen_lines(&s).join("\n");
+    assert!(txt.contains("nvme0n1") && txt.contains("▲4.00 MiB/s") && txt.contains("▼1.00 MiB/s"), "Disk I/O hover readout:\n{txt}");
+
+    // Privacy 2 hides real device name (`nvme0n1` -> `disk1`) in the hover readout.
+    st.privacy = 2;
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let txt_priv = screen_lines(&s).join("\n");
+    assert!(!txt_priv.contains("nvme0n1") && txt_priv.contains("disk1"), "privacy 2 must mask disk name:\n{txt_priv}");
+    st.privacy = 0;
+    st.disk_io_mode = false;
+    st.hover = None;
+
+    // 6. Zoomed mode: populate zoom buckets across CPU/GPU, Mem, Net, Power and verify hovered values + gap (`-`).
+    st.mode = Mode::H1;
+    st.z.n = 40;
+    st.z.start = 1_700_000_000;
+    st.z.end = 1_700_003_600;
+    st.z.tier = "1m".into();
+    st.z.cpu[..40].fill(22.0);
+    st.z.cpu[0] = f32::NAN; // gap on the far left
+    st.z.cpu[39] = 88.0;
+    st.z.gpu[0][..40].fill(11.0);
+    st.z.gpu[0][0] = f32::NAN;
+    st.z.gpu[0][39] = 55.0;
+    st.z.watts[..40].fill(60.0);
+    st.z.watts[39] = 210.0;
+    st.z.rx[..40].fill(2048.0);
+    st.z.rx[39] = 8.0 * 1048576.0;
+    st.z.tx[..40].fill(1024.0);
+    st.z.tx[39] = 3.0 * 1048576.0;
+    for (name, zv) in st.tracks.names.iter().zip(st.tracks.z.iter_mut()) {
+        zv.clear();
+        let val = match name.as_str() {
+            "mem.app" => 32768.0,
+            "mem.wired" => 0.0,
+            "mem.comp" => 0.0,
+            "mem.cache" => 16384.0,
+            _ => 10.0,
+        };
+        zv.resize(40, val);
+    }
+    st.draw(&mut s);
+
+    // Zoomed CPU rightmost column shows CPU 88% · GPU 55% AND keeps the zoom range label side-by-side on wide screens!
+    let cz = zone_of(&st, GraphKind::Cpu);
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", cz.x + cz.w, cz.y + 1).as_bytes()));
+    st.draw(&mut s);
+    let txt = screen_lines(&s).join("\n");
+    assert!(txt.contains("CPU 88%") && txt.contains("GPU 55%") && txt.contains("(1m"), "Zoomed CPU/GPU hover readout:\n{txt}");
+
+    // Zoomed CPU leftmost gap column shows CPU - · GPU - cleanly!
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", cz.x + 1, cz.y + 1).as_bytes()));
+    st.draw(&mut s);
+    let txt_gap = screen_lines(&s).join("\n");
+    assert!(txt_gap.contains("CPU -") && txt_gap.contains("GPU -"), "Zoomed gap must render '-':\n{txt_gap}");
+
+    // Zoomed Memory & Power & Net hover
+    let pz = zone_of(&st, GraphKind::Power);
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", pz.x + pz.w, pz.y + 1).as_bytes()));
+    st.draw(&mut s);
+    assert!(screen_lines(&s).join("\n").contains("↯210W"));
+
+    let nz = zone_of(&st, GraphKind::Net);
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", nz.x + nz.w, nz.y + 1).as_bytes()));
+    st.draw(&mut s);
+    let txt_net = screen_lines(&s).join("\n");
+    assert!(txt_net.contains("▼8.00 MiB/s") && txt_net.contains("▲3.00 MiB/s"), "Zoomed net hover:\n{txt_net}");
+
+    // 7. Disk default IO% sparkline, split memory, dedicated GPU box (`8`), and TTY ASCII crosshair
+    st.mode = Mode::Live;
+    st.hover = None;
+    st.panel_show[BOX_GPU] = Some(true);
+    st.mem_split = true;
+    st.draw(&mut s);
+    let uz = zone_of(&st, GraphKind::DiskUtil(0));
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", uz.x + uz.w, uz.y + 1).as_bytes()));
+    st.draw(&mut s);
+    assert!(screen_lines(&s).join("\n").contains("IO 67%"));
+
+    let ms_z = zone_of(&st, GraphKind::MemSplit(0));
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", ms_z.x + ms_z.w, ms_z.y + 1).as_bytes()));
+    st.draw(&mut s);
+    assert!(screen_lines(&s).join("\n").contains("Used 16.0G (25%)"));
+
+    let gz = zone_of(&st, GraphKind::Gpu(0));
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", gz.x + gz.w, gz.y + 1).as_bytes()));
+    st.draw(&mut s);
+    assert!(screen_lines(&s).join("\n").contains("GPU 41%"));
+
+    // TTY graph symbol mode renders pure-ASCII crosshair (`|`) and readout prefix (`| `).
+    st.look.update_opts(|o| o.graph_symbol = graph::Symbol::Tty);
+    st.draw(&mut s);
+    assert!(screen_lines(&s).join("\n").contains("| "));
+}
+
+#[test]
+fn graph_hover_narrow_mobile_and_dev_bar_never_clip() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    st.last_t = 1_700_003_600;
+    st.build = crate::sys::Build { dev: true, label: "feat/hover", bar: "feat/hover - abc1234", ..crate::sys::BUILD };
+    let mut s = Screen::default();
+
+    // Test across mobile/bare (16..60), medium, wide, and scrolled pages with dev_bar active!
+    for (w, h) in [(16, 10), (24, 16), (40, 24), (44, 42), (63, 28), (80, 24), (120, 35)] {
+        st.hover = None;
+        st.vscroll = 0;
+        s.resize(w, h);
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0, "baseline {w}x{h}");
+        let zones = st.graphs.items.clone();
+        assert!(!zones.is_empty(), "expected graph zones at {w}x{h}");
+        for z in zones {
+            let mx = z.x + z.w / 2 + 1;
+            let my = z.y + 1;
+            assert!(st.on_keys(format!("\x1b[<35;{mx};{my}M").as_bytes()), "hover hit {z:?} at {w}x{h}");
+            s.clipped = 0;
+            st.draw(&mut s);
+            assert_eq!(s.clipped, 0, "hover clipped on {z:?} at {w}x{h}");
+        }
+    }
+}
+
+#[test]
+fn graph_hover_review_edge_cases_zoom_bucket_staleness_scroll_hits_and_sumsrc() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    st.hosts.push(Host { name: "h2".into(), addr: "127.0.0.1:9999".into(), token: String::new() });
+
+    // 1. Zoomed peak source bucket: 40 buckets mapped to 20 subcolumns.
+    // Slot 19 covers buckets [38, 39]; bucket 38 has peak CPU 90% and CPU=100W/GPU=0W,
+    // while bucket 39 has CPU 20% and CPU=0W/GPU=100W (same total 100W, or lower 90W).
+    st.mode = Mode::H1;
+    st.z.n = 40;
+    st.z.start = 1_700_000_000;
+    st.z.end = 1_700_003_600; // 90s per bucket
+    st.z.cpu[..40].fill(10.0);
+    st.z.cpu[38] = 90.0;
+    st.z.cpu[39] = 20.0;
+    st.z.watts[..40].fill(50.0);
+    st.z.watts[38] = 100.0;
+    st.z.watts[39] = 100.0;
+    for (name, zv) in st.tracks.names.iter().zip(st.tracks.z.iter_mut()) {
+        zv.clear();
+        zv.resize(40, 0.0);
+        if name == "p.pkg" {
+            zv[38] = 100.0;
+            zv[39] = 0.0;
+        } else if name == "g0.pw" {
+            zv[38] = 0.0;
+            zv[39] = 100.0;
+        }
+    }
+    let cpu_src = BSrc::Zoom(&st.z.cpu[..40]);
+    let b_cpu = hover::zoom_bucket_at(&st, &[&cpu_src], 20, 19);
+    assert_eq!(b_cpu, Some(38), "peak bucket 38 must be selected over lower bucket 39");
+    let ts_38 = hover::sample_time_label(&st, &Ctx::DEFAULT, 20, 19, b_cpu, false);
+    let tm_38 = sys::local_tm(st.z.start + (3600 * (2 * 38 + 1)) / (2 * 40));
+    assert_eq!(&*ts_38, &format!("{:02}:{:02}:{:02}", tm_38.hour, tm_38.min, tm_38.sec));
+
+    // Power breakdown in zoomed mode must come from the SAME bucket (never 100W CPU + 100W GPU for 100W total).
+    let mut s = Screen::default();
+    s.resize(160, 50);
+    st.draw(&mut s);
+    let pz = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::Power).expect("power zone");
+    // Hover rightmost column: slot covers bucket 38 & 39; bucket 38 (CPU 100W, GPU 0W) is chosen consistently.
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", pz.x + pz.w, pz.y + 1).as_bytes()));
+    st.draw(&mut s);
+    let txt = screen_lines(&s).join("\n");
+    assert!(txt.contains("↯100W") && !(txt.contains("CPU 100W") && txt.contains("GPU 100W")), "consistent zoomed power breakdown:\n{txt}");
+
+    // 2. Stale / cached live host: newest sample from 3 minutes ago must NOT say "now".
+    st.mode = Mode::Live;
+    st.hover = None;
+    let stale_t = sys::now() - 180;
+    st.last_t = stale_t;
+    let lbl_full = hover::sample_time_label(&st, &Ctx::DEFAULT, 20, 19, None, false);
+    let lbl_comp = hover::sample_time_label(&st, &Ctx::DEFAULT, 20, 19, None, true);
+    let tm_stale = sys::local_tm(stale_t);
+    let clock_stale = format!("{:02}:{:02}:{:02}", tm_stale.hour, tm_stale.min, tm_stale.sec);
+    assert!(lbl_full.contains(&clock_stale) && lbl_full.contains("-3m") && !lbl_full.contains("now"), "stale full label: {lbl_full}");
+    assert!(lbl_comp.contains("-3m") && !lbl_comp.contains("now"), "stale compact label: {lbl_comp}");
+
+    // 3. Bare mobile scrolled viewport: scrolling CPU box top border off-screen still keeps readout visible,
+    // and non-scrolled bare mode clears interactive header hit targets covered by the readout.
+    st.last_t = sys::now();
+    s.resize(40, 24);
+    st.vscroll = 0;
+    st.hover = None;
+    st.draw(&mut s);
+    assert!(st.hits.has(Act::HelpOpt(11)), "live span tag clickable before hover");
+    let cz0 = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::Cpu).expect("mobile cpu zone");
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", cz0.x + cz0.w / 2 + 1, cz0.y + 1).as_bytes()));
+    st.draw(&mut s);
+    assert!(!st.hits.has(Act::HelpOpt(11)), "bare hover readout removes overwritten live-span hit");
+    assert!(st.hits.items.iter().all(|h| h.y != 0), "bare hover readout removes all overwritten row-0 header hits");
+
+    // Scroll down 3 rows so CPU box's top border (y=0) is cropped above viewport, then hover CPU graph.
+    st.vscroll = 3;
+    st.hover = None;
+    st.draw(&mut s);
+    let cz_sc = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::Cpu).expect("scrolled cpu zone");
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", cz_sc.x + cz_sc.w / 2 + 1, cz_sc.y + 1).as_bytes()));
+    s.clipped = 0;
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let scrolled_txt = screen_lines(&s).join("\n");
+    assert!(scrolled_txt.contains("┆ "), "scrolled bare viewport must still show hover readout:\n{scrolled_txt}");
+
+    // 4. SumSrc overflow beyond 8 backing devices retains all sources.
+    let mut h12: Vec<Hist> = (0..12).map(|_| Hist::default()).collect();
+    for h in &mut h12 {
+        h.push(Some(100.0));
+    }
+    let mut sum = SumSrc::default();
+    for h in &h12 {
+        sum.push(BSrc::Hist(h));
+    }
+    assert_eq!(sum.at(1, 0), Some(1200.0));
+}

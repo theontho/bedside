@@ -4,6 +4,7 @@ use super::*;
 
 impl<'c> State<'c> {
     pub(super) fn cycle_net_iface(&mut self) {
+        self.hover = None;
         let mut ifaces: Vec<String> = Vec::new();
         for kind_pass in 0..2 {
             for name in &self.dir.names {
@@ -35,6 +36,7 @@ impl<'c> State<'c> {
             _ => [Some(true), Some(true), Some(true), Some(true), Some(true), Some(false), Some(false), Some(true)],
         };
         self.vscroll = 0;
+        self.hover = None;
         self.save_panels();
     }
 
@@ -126,6 +128,7 @@ impl<'c> State<'c> {
     pub(super) fn open_storage(&mut self) {
         self.show_help = false;
         self.show_storage = true;
+        self.hover = None;
         let mut v = storageview::View { row: self.storage.row, col: self.storage.col, ..storageview::View::default() };
         v.memory = self.live_only_storage();
         if v.memory.is_none() && cfg!(feature = "storage") {

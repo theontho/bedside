@@ -51,6 +51,7 @@ fn help_keys(st: &State) -> Vec<(&'static str, &'static str)> {
         vec![
             ("1-8", "toggle boxes (cpu mem disk net pwr proc sens gpu)"),
             ("+/-  h/l", "zoom history · scroll back/fwd · L live"),
+            ("hover", "move pointer over any graph to inspect (Esc clears)"),
             ("Tab  f", "next host · fleet overview"),
             ("b", "listening ports view"),
             ("s  i  I", "net sync · cycle net NIC · disk I/O graph"),

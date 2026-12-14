@@ -288,6 +288,19 @@ impl Hits {
         true
     }
 
+    /// Remove any hit target overlapping row `y` (in page coordinates) within `[x0, x1)`.
+    pub fn clear_row_span(&mut self, y: usize, x0: usize, x1: usize) {
+        if y < self.dy || y >= self.dy.saturating_add(self.clip_h) {
+            return;
+        }
+        let sy = y - self.dy;
+        self.items.retain(|t| {
+            let row_hit = sy >= t.y && sy < t.y + t.h;
+            let col_hit = t.x < x1 && t.x + t.w > x0;
+            !(row_hit && col_hit)
+        });
+    }
+
     /// The topmost area at (x, y): later areas (tags in a border) are on top
     /// of earlier ones (the box).
     pub fn at(&self, x: usize, y: usize) -> Option<Act> {
@@ -297,6 +310,89 @@ impl Hits {
     #[cfg(test)]
     pub fn has(&self, act: Act) -> bool {
         self.items.iter().any(|t| t.act == act)
+    }
+}
+
+/// Which graph a screen region belongs to, for mouse-hover crosshair & readout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphKind {
+    /// CPU box main graph (single or split CPU/GPU / CPU stat).
+    Cpu,
+    /// Dedicated GPU box (`8 gpu`), GPU index `0..MAX_GPUS`.
+    Gpu(usize),
+    /// Memory box stacked area graph.
+    Mem,
+    /// Memory box split graph (`mem_graphs = "split"`), item index `0..6`.
+    MemSplit(usize),
+    /// Memory box pressure / PSI stall timeline.
+    MemPress,
+    /// Disks box `IO%` sparkline for entry index `ei`.
+    DiskUtil(usize),
+    /// Disks box mirrored Read/Write throughput graph (`I` mode) for disk index `di`.
+    DiskIo(usize),
+    /// Network box mirrored download/upload graph.
+    Net,
+    /// Power box total watts history graph.
+    Power,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphZone {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+    pub kind: GraphKind,
+}
+
+/// Active graph hover state (logical graph + 0-based column within the graph).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphHover {
+    pub kind: GraphKind,
+    pub col: usize,
+}
+
+/// Graph regions of the last frame, in screen cells (adjusted for page scroll
+/// and the dev bar just like `Hits`).
+#[derive(Clone, Debug)]
+pub struct GraphZones {
+    pub items: Vec<GraphZone>,
+    pub dy: usize,
+    pub clip_h: usize,
+}
+
+impl Default for GraphZones {
+    fn default() -> Self {
+        GraphZones { items: Vec::with_capacity(Self::MAX), dy: 0, clip_h: usize::MAX }
+    }
+}
+
+impl GraphZones {
+    pub const MAX: usize = 64;
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.dy = 0;
+        self.clip_h = usize::MAX;
+    }
+
+    /// Record a graph region in page coordinates; clipped to the visible viewport.
+    pub fn add(&mut self, x: usize, y: usize, w: usize, hh: usize, kind: GraphKind) -> bool {
+        if w == 0 || hh == 0 || self.items.len() == Self::MAX {
+            return false;
+        }
+        let top = y.max(self.dy);
+        let bot = (y + hh).min(self.dy.saturating_add(self.clip_h));
+        if bot <= top {
+            return false;
+        }
+        self.items.push(GraphZone { x, y: top - self.dy, w, h: bot - top, kind });
+        true
+    }
+
+    /// The graph and 0-based column (`0..w`) at screen cell `(x, y)`.
+    pub fn at(&self, x: usize, y: usize) -> Option<(GraphKind, usize)> {
+        self.items.iter().rev().find(|z| x >= z.x && x < z.x + z.w && y >= z.y && y < z.y + z.h).map(|z| (z.kind, x - z.x))
     }
 }
 
@@ -449,6 +545,8 @@ mod tests {
         assert_eq!(mouse(b"\x1b[<65;1;1M").ev, Ev::WheelDown);
         assert_eq!(mouse(b"\x1b[<69;1;1M").ev, Ev::WheelDown); // with shift
         assert_eq!(mouse(b"\x1b[<32;3;8M"), Mouse { ev: Ev::Drag, button: 0, x: 2, y: 7 });
+        assert_eq!(mouse(b"\x1b[<35;12;5M"), Mouse { ev: Ev::Move, button: 3, x: 11, y: 4 });
+        assert_eq!(mouse(b"\x1b[<39;12;5M"), Mouse { ev: Ev::Move, button: 3, x: 11, y: 4 }); // with shift
         assert_eq!(mouse(b"\x1b[<2;3;8m").ev, Ev::Release); // right button
         // coordinates past 223 (where legacy reports end)
         assert_eq!(mouse(b"\x1b[<0;300;250M"), Mouse { ev: Ev::Press, button: 0, x: 299, y: 249 });

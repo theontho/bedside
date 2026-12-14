@@ -285,6 +285,34 @@ pub fn draw(s: &mut Screen, x: usize, y: usize, w: usize, h: usize, src: &dyn Sr
     }
 }
 
+/// Draw a single-column vertical crosshair at column `col` over a drawn graph
+/// region starting at `(gx, gy)` of height `h`.
+///
+/// Empty cells get a vertical dashed line (`┆`, or `|` in ASCII/TTY mode) in
+/// `hi_fg`; filled graph cells keep their glyph and are highlighted in bold
+/// `hi_fg`. Horizontal split dividers (`─`) become `┼` (or `+` in TTY mode).
+pub fn draw_crosshair(s: &mut Screen, gx: usize, gy: usize, h: usize, col: usize, hi_fg: Ink, sym: Symbol) {
+    let x = gx + col;
+    if x >= s.w {
+        return;
+    }
+    let line_ch = if sym == Symbol::Tty { '|' } else { '┆' };
+    let cross_ch = if sym == Symbol::Tty { '+' } else { '┼' };
+    for r in 0..h {
+        let y = gy + r;
+        if y >= s.h {
+            break;
+        }
+        let cell = s.back[y * s.w + x];
+        let (ch, bold) = match cell.ch {
+            ' ' | '\u{2800}' => (line_ch, false),
+            '─' => (cross_ch, false),
+            c => (c, true),
+        };
+        s.put(x, y, ch, Style { fg: hi_fg, bg: cell.st.bg, bold, dim: false });
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct MeterOpts {
     pub grad: Grad,
@@ -420,6 +448,42 @@ mod tests {
         draw(&mut s, 0, 0, 3, 2, &ZSrc(&vals), Opts { symbol: Symbol::Tty, ..Opts::default() });
         assert_eq!(s.back[8 + 1].ch, '#');
         assert_eq!(s.back[2].ch, '#');
+        assert!(s.back.iter().all(|c| c.ch.is_ascii()));
+    }
+
+    #[test]
+    fn crosshair_highlights_braille_empty_divider_and_tty() {
+        let mut s = Screen::default();
+        s.resize(6, 5);
+        s.clear();
+        let vals = [0.0, 25.0, 50.0, 100.0, 25.0, 50.0];
+        draw(&mut s, 1, 0, 3, 2, &ZSrc(&vals), Opts::default());
+        for x in 1..4 {
+            s.put(x, 2, '─', Style::PLAIN);
+        }
+        draw(&mut s, 1, 3, 3, 2, &ZSrc(&vals), Opts { dir: Dir::Down, ..Opts::default() });
+        let hi = Ink::rgb(0xff, 0xaa, 0x00);
+        // Column 0: row 0 is empty (' '), row 1 has braille, row 2 is '─', row 3 has braille, row 4 is empty
+        let before_r1 = s.back[6 + 1].ch;
+        draw_crosshair(&mut s, 1, 0, 5, 0, hi, Symbol::Braille);
+        assert_eq!(s.back[1].ch, '┆');
+        assert_eq!(s.back[1].st.fg, hi);
+        assert!(!s.back[1].st.bold);
+        assert_eq!(s.back[6 + 1].ch, before_r1);
+        assert_eq!(s.back[6 + 1].st.fg, hi);
+        assert!(s.back[6 + 1].st.bold);
+        assert_eq!(s.back[2 * 6 + 1].ch, '┼');
+        assert_eq!(s.back[2 * 6 + 1].st.fg, hi);
+        assert_eq!(s.back[4 * 6 + 1].ch, '┆');
+        // TTY mode stays pure ASCII
+        s.clear();
+        draw(&mut s, 0, 0, 3, 2, &ZSrc(&[0.0, 50.0, 100.0]), Opts { symbol: Symbol::Tty, ..Opts::default() });
+        s.put(1, 2, '─', Style::PLAIN);
+        draw_crosshair(&mut s, 0, 0, 3, 1, hi, Symbol::Tty);
+        assert_eq!(s.back[1].ch, '|');
+        assert_eq!(s.back[6 + 1].ch, '#');
+        assert!(s.back[6 + 1].st.bold);
+        assert_eq!(s.back[2 * 6 + 1].ch, '+');
         assert!(s.back.iter().all(|c| c.ch.is_ascii()));
     }
 }

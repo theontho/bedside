@@ -388,21 +388,28 @@ impl Src for BSrc<'_> {
             BSrc::None => None,
         }
     }
+    fn zoom_at(&self, bucket: usize) -> Option<f32> {
+        match *self {
+            BSrc::Zoom(z) => z.get(bucket).copied().filter(|x| !x.is_nan()),
+            BSrc::Hist(_) | BSrc::None => None,
+        }
+    }
     fn max(&self, n: usize) -> f32 {
         (0..n).filter_map(|i| self.at(n, i)).fold(0.0, f32::max)
     }
 }
 
 /// Max over several sources (a filesystem on several disks or multiple GPUs),
-/// stored inline to avoid per-frame heap allocations.
+/// storing up to 8 inline and any overflow in a Vec (zero allocation for <= 8).
 pub(super) struct MaxSrc<'a> {
     srcs: [BSrc<'a>; 8],
     len: usize,
+    extra: Vec<BSrc<'a>>,
 }
 
 impl Default for MaxSrc<'_> {
     fn default() -> Self {
-        MaxSrc { srcs: [BSrc::None; 8], len: 0 }
+        MaxSrc { srcs: [BSrc::None; 8], len: 0, extra: Vec::new() }
     }
 }
 
@@ -411,16 +418,64 @@ impl<'a> MaxSrc<'a> {
         if self.len < self.srcs.len() {
             self.srcs[self.len] = s;
             self.len += 1;
+        } else {
+            self.extra.push(s);
         }
     }
     pub(super) fn is_empty(&self) -> bool {
         self.len == 0
     }
+    pub(super) fn iter(&self) -> impl Iterator<Item = BSrc<'a>> + '_ {
+        self.srcs[..self.len].iter().copied().chain(self.extra.iter().copied())
+    }
 }
 
 impl Src for MaxSrc<'_> {
     fn at(&self, n: usize, i: usize) -> Option<f32> {
-        self.srcs[..self.len].iter().filter_map(|s| s.at(n, i)).fold(None, |m: Option<f32>, x| Some(m.map_or(x, |y| x.max(y))))
+        self.iter().filter_map(|s| s.at(n, i)).fold(None, |m: Option<f32>, x| Some(m.map_or(x, |y| x.max(y))))
+    }
+    fn zoom_at(&self, bucket: usize) -> Option<f32> {
+        self.iter().filter_map(|s| s.zoom_at(bucket)).fold(None, |m: Option<f32>, x| Some(m.map_or(x, |y| x.max(y))))
+    }
+}
+
+/// Sum over several sources (e.g. disk read/write rates across a filesystem's
+/// backing devices), storing up to 8 inline and any overflow in a Vec.
+pub(super) struct SumSrc<'a> {
+    srcs: [BSrc<'a>; 8],
+    len: usize,
+    extra: Vec<BSrc<'a>>,
+}
+
+impl Default for SumSrc<'_> {
+    fn default() -> Self {
+        SumSrc { srcs: [BSrc::None; 8], len: 0, extra: Vec::new() }
+    }
+}
+
+impl<'a> SumSrc<'a> {
+    pub(super) fn push(&mut self, s: BSrc<'a>) {
+        if self.len < self.srcs.len() {
+            self.srcs[self.len] = s;
+            self.len += 1;
+        } else {
+            self.extra.push(s);
+        }
+    }
+    pub(super) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub(super) fn iter(&self) -> impl Iterator<Item = BSrc<'a>> + '_ {
+        self.srcs[..self.len].iter().copied().chain(self.extra.iter().copied())
+    }
+}
+
+impl Src for SumSrc<'_> {
+    fn at(&self, n: usize, i: usize) -> Option<f32> {
+        self.iter().filter_map(|s| s.at(n, i)).fold(None, |m: Option<f32>, x| Some(m.map_or(x, |y| y + x)))
+    }
+    fn zoom_at(&self, bucket: usize) -> Option<f32> {
+        self.iter().filter_map(|s| s.zoom_at(bucket)).fold(None, |m: Option<f32>, x| Some(m.map_or(x, |y| y + x)))
     }
 }
 
@@ -430,6 +485,9 @@ pub(super) struct ScaleSrc<S>(pub(super) S, pub(super) f32);
 impl<S: Src> Src for ScaleSrc<S> {
     fn at(&self, n: usize, i: usize) -> Option<f32> {
         self.0.at(n, i).map(|v| v * self.1)
+    }
+    fn zoom_at(&self, bucket: usize) -> Option<f32> {
+        self.0.zoom_at(bucket).map(|v| v * self.1)
     }
     fn max(&self, n: usize) -> f32 {
         self.0.max(n) * self.1
