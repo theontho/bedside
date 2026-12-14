@@ -15,9 +15,10 @@ pub(crate) enum Kind {
     Fs,
     Path,
     Addr,
+    Group,
 }
 
-const KINDS: usize = 4;
+const KINDS: usize = 5;
 
 impl Kind {
     fn prefix(self) -> &'static str {
@@ -26,6 +27,7 @@ impl Kind {
             Kind::Fs => "fs",
             Kind::Path => "path",
             Kind::Addr => "addr",
+            Kind::Group => "group",
         }
     }
 }
@@ -88,6 +90,16 @@ impl Anon {
             return Cow::Borrowed(base(name));
         }
         Cow::Owned(self.label(Kind::Process, name))
+    }
+
+    /// A cgroup/unit label as shown: verbatim at privacy 0, `"group N"` at
+    /// privacy 1 and above so container IDs and private service/unit names
+    /// never appear in screenshots.
+    pub fn cgroup<'a>(&self, privacy: u8, label: &'a str) -> Cow<'a, str> {
+        if privacy == 0 || label.is_empty() {
+            return Cow::Borrowed(label);
+        }
+        Cow::Owned(self.label(Kind::Group, label))
     }
 
     /// A mount point as shown: "fs N" at privacy 1 and above for one in a
@@ -234,5 +246,11 @@ mod tests {
         assert_eq!(a.scrub(1, "nothing here /usr/lib"), "nothing here /usr/lib");
         assert_eq!(a.scrub(0, "/home/u/x"), "/home/u/x");
         assert!(in_home("/root/x") && in_home("/root") && !in_home("/rootfs") && !in_home("/usr/home"));
+        // cgroups / units: verbatim at 0, stable "group N" at 1 and 2
+        assert_eq!(a.cgroup(0, "docker:a1b2c3d4e5f6"), "docker:a1b2c3d4e5f6");
+        assert_eq!(a.cgroup(1, "docker:a1b2c3d4e5f6"), "group 1");
+        assert_eq!(a.cgroup(1, "postgres.service"), "group 2");
+        assert_eq!(a.cgroup(2, "docker:a1b2c3d4e5f6"), "group 1");
+        assert_eq!(a.cgroup(1, ""), "");
     }
 }

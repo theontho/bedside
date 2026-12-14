@@ -9,12 +9,13 @@
 //! ```text
 //! pid  user  cpu%  mem_bytes  read_B/s  write_B/s  rx_B/s  tx_B/s  watts  name  args
 //! ppid  state  threads  time_s  read_total  write_total  rx_total  tx_total  gpu%  e12_J  sleep
-//! start_ms  pgid  tpgid  gpu_mem
+//! start_ms  pgid  tpgid  gpu_mem  cgroup
 //! ```
 //!
-//! (one line per process on the wire; `gpu_mem` is optional for older
-//! daemons that send 25 columns). `-` is a value that is not known; a row
-//! with fewer than [`COLUMNS`] columns is malformed and skipped.
+//! (one line per process on the wire; `gpu_mem` and `cgroup` are optional
+//! trailing columns for compatibility with older daemons that send 25 or
+//! 26 columns). `-` is a value that is not known; a row with fewer than
+//! [`COLUMNS`] columns is malformed and skipped.
 //!
 //! ```
 //! use bedside_proto::procs::{self, SortKey};
@@ -32,6 +33,20 @@ use std::time::{Duration, SystemTime};
 
 /// Most rows a daemon sends, whatever the request asks.
 pub const MAX_ROWS: u16 = 500;
+
+/// Maximum UTF-8 byte length of a `cgroup` field on the wire.
+pub const MAX_CGROUP_LEN: usize = 64;
+
+fn utf8_prefix(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
 
 /// What a `p` request sorts by (descending).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -214,6 +229,10 @@ pub struct Process {
     /// the foreground process group of its controlling terminal (Linux,
     /// macOS); None without a terminal
     pub tpgid: Option<u32>,
+    /// normalized cgroup v2 container or systemd unit label (Linux, e.g.
+    /// `docker:a1b2c3d4e5f6`, `postgres.service`, `session-2.scope`);
+    /// None for the root cgroup, unsupported platforms, or older daemons
+    pub cgroup: Option<String>,
 }
 
 impl Process {
@@ -284,6 +303,7 @@ with_fields!(Process {
     with_start => start = SystemTime,
     with_pgid => pgid = u32,
     with_tpgid => tpgid = u32,
+    with_cgroup => cgroup: String,
 });
 with_fields!(Processes {
     with_sort => sort = SortKey,
@@ -383,6 +403,7 @@ pub fn parse(payload: &[u8]) -> Result<Processes, Corrupt> {
         r.pgid = id(f.next());
         r.tpgid = id(f.next());
         r.gpu_mem = uint(f.next());
+        r.cgroup = f.next().filter(|s| !s.is_empty() && *s != "-").map(str::to_string);
         p.processes.push(r);
     }
     Ok(p)
@@ -472,6 +493,11 @@ pub fn write(out: &mut String, p: &Processes) {
         int(out, r.tpgid.map(u64::from));
         out.push('\t');
         int(out, r.gpu_mem);
+        out.push('\t');
+        match r.cgroup.as_deref().map(|s| utf8_prefix(s, MAX_CGROUP_LEN)).filter(|s| !s.is_empty() && *s != "-") {
+            Some(cg) => text(out, cg),
+            None => out.push('-'),
+        }
         out.push('\n');
     }
 }
@@ -502,7 +528,8 @@ mod tests {
             .with_sleep(["sys".to_string(), "disp".to_string()])
             .with_start(SystemTime::UNIX_EPOCH + Duration::from_millis(1_797_000_000_123))
             .with_pgid(7)
-            .with_tpgid(9);
+            .with_tpgid(9)
+            .with_cgroup("docker:a1b2c3d4e5f6");
         let p = Processes::default()
             .with_sort(SortKey::Mem)
             .with_keys([SortKey::Cpu, SortKey::Mem])
@@ -513,12 +540,14 @@ mod tests {
             .with_interval(Duration::from_secs(4))
             .with_energy_span(Duration::from_secs(3600))
             .with_by_pid(true)
-            .with_processes([a, Process::default().with_pid(8).with_name("tab\there")]);
+            .with_processes([a, Process::default().with_pid(8).with_name("tab\there").with_cgroup("unit\tname\n2")]);
         let mut text = String::new();
         write(&mut text, &p);
         let mut got = parse(text.as_bytes()).unwrap();
         assert_eq!(got.processes[1].name, "tab here");
+        assert_eq!(got.processes[1].cgroup.as_deref(), Some("unit name 2"));
         got.processes[1].name = "tab\there".into();
+        got.processes[1].cgroup = Some("unit\tname\n2".into());
         assert_eq!(got, p, "{text}");
     }
 
@@ -592,21 +621,46 @@ mod tests {
     }
 
     #[test]
-    fn parses_25_and_26_column_gpu_mem_rows() {
-        // 25 columns (older daemon without gpu_mem) -> gpu_mem is None
+    fn parses_25_26_27_and_28_column_rows() {
+        // 25 columns (older daemon without gpu_mem or cgroup) -> both None
         let row25 = "10\tu\t1.0\t1024\t-\t-\t-\t-\t-\tapp\t\t1\tS\t1\t0.50\t-\t-\t-\t-\t12.5\t-\t-\t1797000000000\t10\t10";
-        // 26 columns with explicit VRAM bytes
+        // 26 columns with explicit VRAM bytes, no cgroup -> cgroup is None
         let row26 = "11\tu\t2.0\t2048\t-\t-\t-\t-\t-\ttrain\tpython train.py\t1\tR\t4\t9.00\t-\t-\t-\t-\t85.0\t-\t-\t1797000000000\t11\t-\t2147483648";
         // 26 columns with unknown VRAM ('-')
         let row26_dash = "12\tu\t0.0\t512\t-\t-\t-\t-\t-\tsh\t\t1\tS\t1\t0.01\t-\t-\t-\t-\t-\t-\t-\t1797000000000\t12\t12\t-";
-        // 27 columns (extra trailing column ignored)
-        let row27 = "13\tu\t0.5\t4096\t-\t-\t-\t-\t-\tcuda\t\t1\tS\t2\t1.00\t-\t-\t-\t-\t40.0\t-\t-\t1797000000000\t13\t-\t536870912\tfuture";
-        let payload = format!("sort=cpu\n\n{row25}\n{row26}\n{row26_dash}\n{row27}\n");
+        // 27 columns with explicit cgroup label
+        let row27 = "13\tu\t0.5\t4096\t-\t-\t-\t-\t-\tcuda\t\t1\tS\t2\t1.00\t-\t-\t-\t-\t40.0\t-\t-\t1797000000000\t13\t-\t536870912\tdocker:a1b2c3d4e5f6";
+        // 27 columns with '-' cgroup -> None
+        let row27_dash = "14\tu\t0.1\t1024\t-\t-\t-\t-\t-\tinit\t\t0\tS\t1\t0.10\t-\t-\t-\t-\t-\t-\t-\t1797000000000\t14\t-\t-\t-";
+        // 28 columns (extra trailing column ignored)
+        let row28 = "15\tu\t1.2\t8192\t-\t-\t-\t-\t-\tpostgres\t\t1\tS\t3\t2.50\t-\t-\t-\t-\t-\t-\t-\t1797000000000\t15\t-\t-\tpostgresql.service\tfuture";
+        let payload = format!("sort=cpu\n\n{row25}\n{row26}\n{row26_dash}\n{row27}\n{row27_dash}\n{row28}\n");
         let p = parse(payload.as_bytes()).unwrap();
-        assert_eq!(p.processes.len(), 4);
-        assert_eq!((p.processes[0].pid, p.processes[0].gpu, p.processes[0].gpu_mem), (10, Some(12.5), None));
-        assert_eq!((p.processes[1].pid, p.processes[1].gpu, p.processes[1].gpu_mem), (11, Some(85.0), Some(2_147_483_648)));
-        assert_eq!((p.processes[2].pid, p.processes[2].gpu, p.processes[2].gpu_mem), (12, None, None));
-        assert_eq!((p.processes[3].pid, p.processes[3].gpu, p.processes[3].gpu_mem), (13, Some(40.0), Some(536_870_912)));
+        assert_eq!(p.processes.len(), 6);
+        assert_eq!((p.processes[0].pid, p.processes[0].gpu, p.processes[0].gpu_mem, p.processes[0].cgroup.as_deref()), (10, Some(12.5), None, None));
+        assert_eq!(
+            (p.processes[1].pid, p.processes[1].gpu, p.processes[1].gpu_mem, p.processes[1].cgroup.as_deref()),
+            (11, Some(85.0), Some(2_147_483_648), None)
+        );
+        assert_eq!((p.processes[2].pid, p.processes[2].gpu, p.processes[2].gpu_mem, p.processes[2].cgroup.as_deref()), (12, None, None, None));
+        assert_eq!(
+            (p.processes[3].pid, p.processes[3].gpu, p.processes[3].gpu_mem, p.processes[3].cgroup.as_deref()),
+            (13, Some(40.0), Some(536_870_912), Some("docker:a1b2c3d4e5f6"))
+        );
+        assert_eq!((p.processes[4].pid, p.processes[4].gpu_mem, p.processes[4].cgroup.as_deref()), (14, None, None));
+        assert_eq!((p.processes[5].pid, p.processes[5].gpu_mem, p.processes[5].cgroup.as_deref()), (15, None, Some("postgresql.service")));
+    }
+
+    #[test]
+    fn write_caps_cgroup_at_utf8_boundary() {
+        // 63 ASCII bytes + a 2-byte UTF-8 char 'é' + trailing bytes -> capped cleanly at 63 bytes
+        let long = format!("{}éxyz", "a".repeat(63));
+        let p = Processes::default().with_processes([Process::default().with_pid(1).with_name("x").with_cgroup(long)]);
+        let mut out = String::new();
+        write(&mut out, &p);
+        let got = parse(out.as_bytes()).unwrap();
+        let cg = got.processes[0].cgroup.as_deref().unwrap();
+        assert_eq!(cg.len(), 63);
+        assert_eq!(cg, "a".repeat(63));
     }
 }

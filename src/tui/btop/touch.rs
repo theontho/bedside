@@ -506,6 +506,19 @@ pub(crate) fn draw_touch_menu(st: &mut State, cx: &Ctx, s: &mut Screen) {
             cx.title_st(),
             Some(Act::Key(b'p')),
         );
+        let grp_sub = if st.pv.grouped { "by cgroup/app" } else { "individual" };
+        touch_tile(
+            cx,
+            &mut v,
+            &mut hits,
+            Rect { x: half, y, w: r_w, h: row_h },
+            "G",
+            "PROC GROUP",
+            Some(grp_sub),
+            if st.pv.grouped { th.hi_fg } else { th.proc_box },
+            cx.title_st(),
+            Some(Act::Key(b'G')),
+        );
         y += row_h;
     }
     {

@@ -590,6 +590,8 @@ pub struct Row {
     pub e12: Option<f64>,
     /// power assertion codes, comma-joined: sys disp bg net (macOS)
     pub sleep: String,
+    /// normalized cgroup v2 container or systemd unit label (Linux; empty when absent)
+    pub cgroup: String,
 }
 
 fn opt_num(s: &str) -> Option<f64> {
@@ -673,6 +675,8 @@ pub fn parse(payload: &[u8], max: usize) -> (Header, Vec<Row>) {
         let _pgid = next();
         let _tpgid = next();
         let gpu_mem = opt_u64(next());
+        let cg = next();
+        let cgroup = if cg == "-" { String::new() } else { cg.to_string() };
         rows.push(Row {
             pid,
             ppid,
@@ -697,6 +701,7 @@ pub fn parse(payload: &[u8], max: usize) -> (Header, Vec<Row>) {
             gpu_mem,
             e12,
             sleep,
+            cgroup,
         });
     }
     (hdr, rows)
@@ -712,7 +717,7 @@ fn num(out: &mut String, v: Option<f64>, prec: usize) {
 }
 
 /// Write one row (see parse for the column order).
-pub fn write_row(out: &mut String, p: &Proc, user: &str, args: &str) {
+pub fn write_row(out: &mut String, p: &Proc, user: &str, args: &str, cgroup: Option<&str>) {
     let _ = write!(out, "{}\t", p.pid);
     field(out, user);
     out.push('\t');
@@ -770,6 +775,11 @@ pub fn write_row(out: &mut String, p: &Proc, user: &str, args: &str) {
         Some(v) => {
             let _ = write!(out, "{v}");
         }
+        None => out.push('-'),
+    }
+    out.push('\t');
+    match cgroup.map(|s| sys::str_prefix(s, crate::collect::cgroup::MAX_CGROUP_LABEL_LEN)).filter(|s| !s.is_empty() && *s != "-") {
+        Some(cg) => field(out, cg),
         None => out.push('-'),
     }
     out.push('\n');
@@ -917,6 +927,8 @@ struct ProcMeta {
     name: String,
     user: String,
     args: Option<String>,
+    /// Linux: cached normalized cgroup v2 label (read once per `(pid, start)`).
+    cgroup: Option<String>,
 }
 
 pub struct Scanner {
@@ -1822,7 +1834,7 @@ impl Scanner {
                 {
                     self.list[i].e12 = self.apps.ledger.total(&self.list[i].name);
                 }
-                write_row(out, &self.list[i], &m.user, args);
+                write_row(out, &self.list[i], &m.user, args, m.cgroup.as_deref());
                 continue;
             }
             #[cfg(windows)]
@@ -1838,6 +1850,8 @@ impl Scanner {
             let mut user = String::new();
             #[cfg(unix)]
             let mut args = String::new();
+            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+            let mut cgroup: Option<String> = None;
             #[cfg(target_os = "linux")]
             {
                 let mut pbuf = [0u8; 12];
@@ -1852,6 +1866,23 @@ impl Scanner {
                     let mut cb = [0u8; 512];
                     if let Some(k) = self.proc_raw().and_then(|fd| read_at_parts(fd, pbytes, b"/cmdline", &mut cb)) {
                         args = cmdline(&cb[..k], 512);
+                    }
+                }
+                // Reuse cached cgroup for the same `(pid, start)` when still
+                // running the same executable (e.g. TTL refresh or args toggle)
+                // so steady-state scans perform zero extra `/proc/<pid>/cgroup` opens.
+                if start != 0
+                    && let Some(prev_meta) = self.meta.get(&pid)
+                    && prev_meta.start == start
+                    && prev_meta.name == self.list[i].name
+                {
+                    cgroup = prev_meta.cgroup.clone();
+                } else {
+                    let mut cgb = [0u8; 1024];
+                    if let Some(k) = self.proc_raw().and_then(|fd| read_at_parts(fd, pbytes, b"/cgroup", &mut cgb))
+                        && let Ok(text) = std::str::from_utf8(sys::utf8_prefix(&cgb[..k], k))
+                    {
+                        cgroup = crate::collect::cgroup::parse_proc_cgroup_label(text);
                     }
                 }
             }
@@ -1884,7 +1915,7 @@ impl Scanner {
             {
                 self.list[i].e12 = self.apps.ledger.total(&self.list[i].name);
             }
-            write_row(out, &self.list[i], &user, &args);
+            write_row(out, &self.list[i], &user, &args, cgroup.as_deref());
             if start != 0 {
                 self.meta.insert(
                     pid,
@@ -1896,6 +1927,7 @@ impl Scanner {
                         name: self.list[i].name.clone(),
                         user,
                         args: if o.args { Some(args) } else { None },
+                        cgroup,
                     },
                 );
             }
@@ -2595,7 +2627,7 @@ mod tests {
         };
         // set_name would clean the tab; the wire format must cope anyway
         p.name = "my\tproc".to_string();
-        write_row(&mut b, &p, "alice", "my proc --flag\twith tab");
+        write_row(&mut b, &p, "alice", "my proc --flag\twith tab", None);
         b += "88\tbob\t1.0\t-\t-\t-\t-\t-\t-\tsh\t\textra\tcolumns\n";
         let (hdr, rows) = parse(b.as_bytes(), 4);
         assert_eq!(rows.len(), 2);
@@ -2619,23 +2651,167 @@ mod tests {
         assert!(rows[1].time.is_none() && rows[1].rdtot.is_none());
         assert!(rows[1].gpu.is_none() && rows[1].e12.is_none() && rows[1].sleep.is_empty());
         assert!(rows[0].gpu.is_none() && rows[0].sleep.is_empty());
-        // GPU %, VRAM bytes, 12-hour joules, assertion codes; e12span header
+        // GPU %, VRAM bytes, 12-hour joules, assertion codes, cgroup; e12span header
         let mut b = String::from("sort=cpu\ne12span=3600\n\n");
         let q = Proc { pid: 5, gpu: Some(12.5), gpu_mem: Some(2_147_483_648), e12: Some(3600.4), sleep: "sys,disp".into(), ..Default::default() };
-        write_row(&mut b, &q, "u", "");
+        write_row(&mut b, &q, "u", "", Some("docker:a1b2c3d4e5f6"));
         let (h, r) = parse(b.as_bytes(), 4);
         assert_eq!(h.e12span, 3600.0);
         assert_eq!(r[0].gpu, Some(12.5));
         assert_eq!(r[0].gpu_mem, Some(2_147_483_648));
         assert_eq!(r[0].e12, Some(3600.0));
         assert_eq!(r[0].sleep, "sys,disp");
+        assert_eq!(r[0].cgroup, "docker:a1b2c3d4e5f6");
         let proto_p = bedside_proto::procs::parse(b.as_bytes()).unwrap();
-        assert_eq!((proto_p.processes[0].gpu, proto_p.processes[0].gpu_mem), (Some(12.5), Some(2_147_483_648)));
+        assert_eq!(
+            (proto_p.processes[0].gpu, proto_p.processes[0].gpu_mem, proto_p.processes[0].cgroup.as_deref()),
+            (Some(12.5), Some(2_147_483_648), Some("docker:a1b2c3d4e5f6"))
+        );
         // an old or garbled answer: no rows, defaults
         assert!(parse(b"", 4).1.is_empty());
         let (h, r) = parse(b"sort=bogus\n\nnot-a-pid\tx\n", 4);
         assert!(r.is_empty());
         assert_eq!(h.sort, Key::Cpu);
+    }
+
+    #[test]
+    fn cgroup_v2_label_normalization_covers_containers_systemd_and_edge_cases() {
+        use crate::collect::cgroup::{MAX_CGROUP_LABEL_LEN, normalize_cgroup_label, parse_proc_cgroup_label};
+
+        // Docker (systemd scope & cgroupfs, plus inner systemd slice inside container)
+        assert_eq!(parse_proc_cgroup_label("0::/system.slice/docker-a1b2c3d4e5f678901234567890abcdef.scope\n").as_deref(), Some("docker:a1b2c3d4e5f6"));
+        assert_eq!(parse_proc_cgroup_label("0::/docker/deadbeef1234567890\n").as_deref(), Some("docker:deadbeef1234"));
+        assert_eq!(
+            parse_proc_cgroup_label("0::/system.slice/docker-0123456789abcdef0123456789abcdef.scope/system.slice/nginx.service\n").as_deref(),
+            Some("docker:0123456789ab")
+        );
+        // Docker daemon itself is a systemd service, not a container
+        assert_eq!(parse_proc_cgroup_label("0::/system.slice/docker.service\n").as_deref(), Some("docker.service"));
+
+        // Podman (rootless & rootful)
+        assert_eq!(
+            parse_proc_cgroup_label("0::/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-abcdef0123456789abcdef.scope/container\n").as_deref(),
+            Some("podman:abcdef012345")
+        );
+        assert_eq!(parse_proc_cgroup_label("0::/machine.slice/libpod-conmon-1122334455667788.scope\n").as_deref(), Some("podman:112233445566"));
+
+        // Containerd / Kubernetes / CRI-O
+        assert_eq!(
+            parse_proc_cgroup_label("0::/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod999.slice/cri-containerd-fedcba98765432100000.scope\n")
+                .as_deref(),
+            Some("ctr:fedcba987654")
+        );
+        assert_eq!(parse_proc_cgroup_label("0::/kubepods/burstable/pod1234/99887766554433221100aabbccdd\n").as_deref(), Some("ctr:998877665544"));
+        assert_eq!(
+            parse_proc_cgroup_label("0::/kubepods.slice/kubepods-besteffort.slice/crio-aabbccddeeff00112233.scope\n").as_deref(),
+            Some("crio:aabbccddeeff")
+        );
+
+        // LXC & systemd-nspawn (with systemd \x2d escape)
+        assert_eq!(parse_proc_cgroup_label("0::/lxc.payload.web01/system.slice/nginx.service\n").as_deref(), Some("lxc:web01"));
+        assert_eq!(parse_proc_cgroup_label("0::/machine.slice/machine-lxc\\x2d101.scope\n").as_deref(), Some("lxc:101"));
+        assert_eq!(parse_proc_cgroup_label("0::/machine.slice/machine-my\\x2dbox.scope/system.slice/dbus.service\n").as_deref(), Some("nspawn:my-box"));
+
+        // Systemd services, sessions, user app scopes, init.scope
+        assert_eq!(parse_proc_cgroup_label("0::/system.slice/postgresql.service\n").as_deref(), Some("postgresql.service"));
+        assert_eq!(parse_proc_cgroup_label("0::/user.slice/user-1000.slice/session-2.scope\n").as_deref(), Some("session-2.scope"));
+        assert_eq!(
+            parse_proc_cgroup_label("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.mozilla.firefox-1a2b3c4d.scope\n").as_deref(),
+            Some("org.mozilla.firefox")
+        );
+        assert_eq!(
+            parse_proc_cgroup_label("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.mozilla.firefox-12345.scope\n").as_deref(),
+            Some("org.mozilla.firefox")
+        );
+        assert_eq!(parse_proc_cgroup_label("0::/user.slice/user-1000.slice/user@1000.service/init.scope\n").as_deref(), Some("user@1000.service"));
+        assert_eq!(parse_proc_cgroup_label("0::/init.scope\n").as_deref(), Some("init.scope"));
+
+        // Hybrid v1+v2 picks 0:: line
+        let hybrid = "12:memory:/docker/old\n0::/system.slice/redis.service\r\n";
+        assert_eq!(parse_proc_cgroup_label(hybrid).as_deref(), Some("redis.service"));
+
+        // Root cgroup, empty, traversal, and v1-only -> None
+        assert_eq!(parse_proc_cgroup_label("0::/\n"), None);
+        assert_eq!(parse_proc_cgroup_label("0::\n"), None);
+        assert_eq!(parse_proc_cgroup_label("1:name=systemd:/system.slice/foo.service\n"), None);
+        assert_eq!(normalize_cgroup_label("/system.slice/../etc/passwd"), None);
+
+        // Length capping, tab/control sanitization, and multibyte UTF-8 short_id safety
+        let long = format!("/system.slice/{}.service", "a".repeat(120));
+        let capped = normalize_cgroup_label(&long).unwrap();
+        assert!(capped.len() <= MAX_CGROUP_LABEL_LEN);
+        let tab = normalize_cgroup_label("/system.slice/foo\tbar.service").unwrap();
+        assert!(!tab.contains('\t') && tab == "foo bar.service");
+        assert_eq!(normalize_cgroup_label("/docker/abcdefghijkéx").as_deref(), Some("docker:abcdefghijk"));
+        assert_eq!(normalize_cgroup_label("/podman/abcdefghijkéx").as_deref(), Some("podman:abcdefghijk"));
+        assert_eq!(normalize_cgroup_label("/containerd/abcdefghijkéx").as_deref(), Some("ctr:abcdefghijk"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_fake_proc_cgroup_extraction_and_meta_caching() {
+        let root = crate::store::TmpDir::new("fakeproc-cgroup");
+        fake_proc(&root.0, 100, 1000, 77, 0);
+        fake_proc(&root.0, 200, 500, 88, 0);
+        fake_write(&root.0.join("100"), "cgroup", "0::/system.slice/docker-a1b2c3d4e5f67890.scope\n");
+        fake_write(&root.0.join("200"), "cgroup", "0::/\n");
+
+        let mut s = Scanner::new_at(root.0.to_str().unwrap());
+        s.scan(1_000_000_000, None);
+        let mut out = String::new();
+        s.write(&mut out, Opts { key: Key::Cpu, n: 10, args: false });
+        let (_, rows) = parse(out.as_bytes(), 10);
+        let r100 = rows.iter().find(|r| r.pid == 100).unwrap();
+        let r200 = rows.iter().find(|r| r.pid == 200).unwrap();
+        assert_eq!(r100.cgroup, "docker:a1b2c3d4e5f6");
+        assert_eq!(r200.cgroup, "");
+
+        // Remove `/proc/100/cgroup` and run a steady-state scan + write (including
+        // toggling `args: true` so meta misses TTL/args check): cgroup stays cached
+        // for the same `(pid, start)` with zero `/proc/<pid>/cgroup` re-reads.
+        std::fs::remove_file(root.0.join("100/cgroup")).unwrap();
+        fake_proc(&root.0, 100, 1100, 77, 0);
+        s.scan(3_000_000_000, None);
+        out.clear();
+        s.write(&mut out, Opts { key: Key::Cpu, n: 10, args: true });
+        let (_, rows2) = parse(out.as_bytes(), 10);
+        assert_eq!(rows2.iter().find(|r| r.pid == 100).unwrap().cgroup, "docker:a1b2c3d4e5f6");
+
+        // Reused PID with a different start invalidates cache and reads the new cgroup.
+        fake_proc(&root.0, 100, 10, 999, 0);
+        fake_write(&root.0.join("100"), "cgroup", "0::/system.slice/postgres.service\n");
+        s.scan(5_000_000_000, None);
+        out.clear();
+        s.write(&mut out, Opts { key: Key::Cpu, n: 10, args: false });
+        let (_, rows3) = parse(out.as_bytes(), 10);
+        assert_eq!(rows3.iter().find(|r| r.pid == 100).unwrap().cgroup, "postgres.service");
+    }
+
+    #[test]
+    fn meta_cache_preserves_cgroup_across_writes_for_same_pid_and_start() {
+        let mut s = Scanner::new();
+        s.list.push(Proc { pid: 42, name: "worker".into(), mem: Some(1024), ..Default::default() });
+        s.prev.insert(42, Prev { start: 555, ..Default::default() });
+        s.meta.insert(
+            42,
+            ProcMeta {
+                start: 555,
+                epoch: s.scan_gen,
+                ppid: 1,
+                state: 'S',
+                name: "worker".into(),
+                user: "alice".into(),
+                args: Some("worker --run".into()),
+                cgroup: Some("docker:a1b2c3d4e5f6".into()),
+            },
+        );
+        let mut out = String::new();
+        s.write(&mut out, Opts { key: Key::Mem, n: 5, args: true });
+        let (_, rows) = parse(out.as_bytes(), 5);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cgroup, "docker:a1b2c3d4e5f6");
+        let proto_p = bedside_proto::procs::parse(out.as_bytes()).unwrap();
+        assert_eq!(proto_p.processes[0].cgroup.as_deref(), Some("docker:a1b2c3d4e5f6"));
     }
 
     #[test]

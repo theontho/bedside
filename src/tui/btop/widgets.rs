@@ -88,6 +88,11 @@ impl<'a> Ctx<'a> {
         self.anon.program(self.privacy, name, args)
     }
 
+    /// A process cgroup/unit label as this privacy level shows it.
+    pub fn cgroup<'s>(&self, label: &'s str) -> std::borrow::Cow<'s, str> {
+        self.anon.cgroup(self.privacy, label)
+    }
+
     /// A message with the paths in home directories hidden at privacy 1
     /// and above.
     pub fn scrub<'s>(&self, text: &'s str) -> std::borrow::Cow<'s, str> {

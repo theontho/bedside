@@ -219,6 +219,8 @@ pub enum Act {
     Procs,
     /// one row in the process list: click selects; wheel scrolls the list
     ProcRow(i32),
+    /// one group header row in grouped process view: click selects / toggles detail
+    ProcGroup(usize),
     /// an option row inside the `?` help & options overlay: tap toggles/cycles it
     HelpOpt(usize),
     /// a panel toggle inside the `?` overlay (0..7)
