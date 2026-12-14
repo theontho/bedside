@@ -25,6 +25,11 @@ bedside export --since 2h [--until T] [--step 1m] [--metrics a,b] [--wall] [--tz
 bedside fsck                                      verify every chunk (CRC and decode)
 bedside connect --stdio                           the local daemon's protocol on stdin/stdout
 bedside token add NAME | list | revoke NAME       API client tokens (docs/SECURITY.md)
+bedside fleet add [NAME] [--name NAME] [--addr ADDR | --ssh TARGET]
+       [--ssh-shell auto|posix|cmd|powershell] [--ssh-bin PATH]
+       [--token file:PATH|env:VAR|TOKEN] [--token-file PATH] [--no-auth]
+       [--collector] [--dry-run] [--force] [--yes]
+                                                  verify and add a remote host (docs/FLEET.md)
 bedside import-btop [--from PATH] [--theme T] [--dry-run]
                                                   import btop.conf + theme into config.toml
 bedside service enable | disable | status | helper-plist [--dry-run]
@@ -136,6 +141,36 @@ It works on the machine it runs on: over ssh, `ssh HOST bedside storage
 daemon's next start; with a daemon that does not serve storage settings
 (no `storage_cfg=1` in its info), it writes the file and runs `bedside
 reload`.
+
+## fleet add
+
+`bedside fleet add` verifies a remote daemon over Protocol 4 and writes its
+`[hosts]` or `[collector.host.NAME]` entry atomically to `config.toml`, keeping
+existing comments and unrelated sections intact.
+
+Run `bedside fleet add` with no flags in a terminal for a guided interactive
+prompt, or pass flags directly for scripted setup:
+
+```sh
+# Encrypted TCP with an existing mode-0600 key file (`NAME SECRET` from `bedside token add`)
+bedside fleet add --name nas --addr nas.example.ts.net:7777 --token-file ~/.config/bedside/keys/nas --collector --yes
+
+# Encrypted TCP with an inline token (saved automatically as mode 0600 under <config-dir>/keys/<name>)
+bedside fleet add nas --addr nas.example.ts.net:7777 --token "laptop <64-hex-secret>" --yes
+
+# SSH via `bedside connect --stdio` (written under [collector.host.pi])
+bedside fleet add --name pi --ssh ssh://alice@pi.lan --yes
+
+# Unauthenticated TCP on a private LAN/VPN (only when explicitly chosen)
+bedside fleet add --name lan-box --addr 100.64.0.2:7777 --no-auth --yes
+```
+
+Before modifying any file, `fleet add` completes the Protocol 4 handshake
+(including Noise encryption for token hosts) and fetches the remote daemon's
+`Info`, displaying its hostname, OS, CPU core count, bedside version and
+protocol version. Duplicate host names are rejected unless `--force` is passed
+(or confirmed interactively). `--dry-run` runs the live verification and prints
+the planned edits without writing `config.toml` or key files.
 
 ## For agents
 
