@@ -196,7 +196,7 @@ pub fn parse_cgroup_v2_relpath(text: &str) -> Option<String> {
 }
 
 /// Maximum UTF-8 byte length of a normalized process cgroup/unit label.
-pub const MAX_CGROUP_LABEL_LEN: usize = 64;
+pub const MAX_CGROUP_LABEL_LEN: usize = crate::proto::procs::MAX_CGROUP_LEN;
 
 fn runtime_scope_id<'a>(seg: &'a str, prefix: &str) -> Option<&'a str> {
     seg.strip_prefix(prefix).and_then(|s| s.strip_suffix(".scope")).filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -207,7 +207,7 @@ fn is_runtime_scope(seg: &str, prefix: &str) -> bool {
 }
 
 fn short_id(id: &str) -> &str {
-    &id[..id.len().min(12)]
+    crate::sys::str_prefix(id, 12)
 }
 
 fn hex_val(b: u8) -> Option<u8> {

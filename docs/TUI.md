@@ -135,7 +135,8 @@ same adaptive layout.
   name on macOS, Windows, and ungrouped Linux processes — summing CPU %,
   memory, disk, net, watts, GPU %, VRAM, threads, and TIME+ with member
   counts (`x` expands members inline; `Enter` opens the group summary card
-  with member PIDs). Pressing `Enter` in flat/tree mode opens the process
+  with member PIDs; on hosts with more than 500 readable processes, the
+  footer and detail card mark rollups as `top 500/<total>`). Pressing `Enter` in flat/tree mode opens the process
   detail card with cumulative totals, Linux cgroup/unit label, listening
   ports, and cross-platform per-process GPU % and VRAM (NVIDIA NVML on
   Linux and Windows, Linux DRM `fdinfo` for AMD/Intel, Apple GPU on

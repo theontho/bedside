@@ -37,15 +37,23 @@ struct ViewRow<'r> {
     has_children: bool,
 }
 
+/// Composite identity of a process group, distinguishing Linux cgroup/unit
+/// groups from program-name fallback groups even when both share the same text.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct GroupId {
+    /// True when grouped by Linux cgroup/unit, false when grouped by program name.
+    pub is_cgroup: bool,
+    /// Canonical group key (cgroup label when `is_cgroup`, else program name).
+    pub key: String,
+}
+
 /// One aggregated process group (by Linux cgroup/unit label when present,
 /// falling back to program/app name on macOS, Windows, and ungrouped Linux
 /// processes).
 #[derive(Clone, Debug)]
 pub(crate) struct GroupRollup<'r> {
-    /// Canonical group key (cgroup label when `is_cgroup`, else program name).
-    pub key: String,
-    /// True when grouped by Linux cgroup/unit, false when grouped by program name.
-    pub is_cgroup: bool,
+    /// Composite group identity (`is_cgroup`, `key`).
+    pub id: GroupId,
     /// Summed metrics across all member processes.
     pub agg: procs::Row,
     /// Number of member processes in this group.
@@ -90,10 +98,10 @@ pub struct PanelState {
     pub filter: String,
     pub filter_edit: bool,
     pub collapsed: HashSet<i32>,
-    /// selected group key in Group mode
-    pub selected_group: Option<String>,
+    /// selected group identity in Group mode
+    pub selected_group: Option<GroupId>,
     /// groups expanded inline (`x`) in Group mode
-    pub expanded_groups: HashSet<String>,
+    pub expanded_groups: HashSet<GroupId>,
     /// an action waiting for y/n (local host only)
     pub kill_confirm: Option<(i32, procs::PAction)>,
     /// the signal menu (`X`) is open for this pid
@@ -109,8 +117,12 @@ pub struct PanelState {
     wake_prev: Option<(i32, u64, u64)>,
     /// Last displayed PID order (for sticky / lazy sort and selection cursor).
     pub view_pids: Vec<i32>,
-    /// Last displayed group keys in Group mode (for sticky sort, cursor, clicks).
-    pub view_groups: Vec<String>,
+    /// Last displayed group identities in Group mode (for sticky sort, cursor, clicks).
+    pub view_groups: Vec<GroupId>,
+    /// Rendered line index of each group header (parallel to `view_groups`).
+    view_group_lines: Vec<usize>,
+    /// Owning group identity of every rendered line (headers and expanded members).
+    view_line_groups: Vec<GroupId>,
     /// Total rendered lines in the last Group mode frame (headers + expanded members).
     view_len: usize,
     /// Per-process CPU% history (for the detail box graph).
@@ -180,6 +192,8 @@ impl PanelState {
         self.expanded_groups.clear();
         self.view_pids.clear();
         self.view_groups.clear();
+        self.view_group_lines.clear();
+        self.view_line_groups.clear();
         self.view_len = 0;
         self.proc_hist.clear();
     }
@@ -483,7 +497,7 @@ impl PanelState {
             b'\r' | b'\n' => {
                 if self.grouped {
                     if self.selected_group.is_none() {
-                        if let Some(g) = self.view_groups.get(self.scroll).or_else(|| self.view_groups.first()) {
+                        if let Some(g) = self.view_line_groups.get(self.scroll).or_else(|| self.view_groups.first()) {
                             self.selected_group = Some(g.clone());
                             self.detail = true;
                             return true;
@@ -514,13 +528,14 @@ impl PanelState {
             if let Some(ref sg) = self.selected_group
                 && !self.view_groups.is_empty()
             {
-                let cur = self.view_groups.iter().position(|g| g == sg).unwrap_or(self.scroll.min(self.view_groups.len() - 1));
+                let cur = self.view_groups.iter().position(|g| g == sg).unwrap_or(0);
                 let next = (cur as isize + n).clamp(0, (self.view_groups.len() - 1) as isize) as usize;
                 self.selected_group = Some(self.view_groups[next].clone());
-                if next < self.scroll {
-                    self.scroll = next;
-                } else if self.visible > 0 && next >= self.scroll + self.visible {
-                    self.scroll = next + 1 - self.visible;
+                let line = self.view_group_lines.get(next).copied().unwrap_or(next);
+                if line < self.scroll {
+                    self.scroll = line;
+                } else if self.visible > 0 && line >= self.scroll + self.visible {
+                    self.scroll = line + 1 - self.visible;
                 }
                 return;
             }
@@ -558,7 +573,17 @@ impl PanelState {
     }
 
     fn max_scroll(&self) -> usize {
+        if self.grouped {
+            return self.total().saturating_sub(self.visible);
+        }
         self.total().min(MAX_ROWS).saturating_sub(self.visible)
+    }
+
+    /// Readable processes reported by the daemon when strictly greater than
+    /// the rows received (so Group mode can label rollups as partial top-N).
+    fn partial_total_procs(&self) -> Option<usize> {
+        let readable = self.hdr.procs.saturating_sub(self.hdr.unreadable);
+        (!self.rows.is_empty() && readable > self.rows.len()).then_some(readable)
     }
 
     /// The local user's name (the scope filter compares row users to it).
@@ -668,8 +693,7 @@ impl PanelState {
                 let idx = groups.len();
                 by_key.insert((is_cgroup, key_str), idx);
                 groups.push(GroupRollup {
-                    key: key_str.to_string(),
-                    is_cgroup,
+                    id: GroupId { is_cgroup, key: key_str.to_string() },
                     agg: procs::Row {
                         name: key_str.to_string(),
                         cgroup: if is_cgroup { key_str.to_string() } else { String::new() },
@@ -744,15 +768,15 @@ impl PanelState {
         }
 
         if pv.sticky && !pv.view_groups.is_empty() {
-            let pos: HashMap<&str, usize, sys::FastBuildHasher> = pv.view_groups.iter().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
-            groups.sort_by_key(|g| pos.get(g.key.as_str()).copied().unwrap_or(usize::MAX));
+            let pos: HashMap<&GroupId, usize, sys::FastBuildHasher> = pv.view_groups.iter().enumerate().map(|(i, id)| (id, i)).collect();
+            groups.sort_by_key(|g| pos.get(&g.id).copied().unwrap_or(usize::MAX));
         } else {
             groups.sort_by(|a, b| {
                 let (ra, rb) = (row_rank(&a.agg, pv.key), row_rank(&b.agg, pv.key));
                 if ra != rb {
                     return rb.partial_cmp(&ra).unwrap_or(std::cmp::Ordering::Equal);
                 }
-                b.count.cmp(&a.count).then_with(|| a.key.cmp(&b.key))
+                b.count.cmp(&a.count).then_with(|| a.id.key.cmp(&b.id.key)).then_with(|| b.id.is_cgroup.cmp(&a.id.is_cgroup))
             });
             if pv.reverse {
                 groups.reverse();
@@ -984,7 +1008,7 @@ fn row_rank(r: &procs::Row, k: Key) -> Option<f64> {
 }
 
 fn group_display_label<'a>(cx: &btop::Ctx, g: &'a GroupRollup<'_>) -> Cow<'a, str> {
-    if g.is_cgroup { cx.cgroup(&g.key) } else { cx.program(&g.key, &g.agg.args) }
+    if g.id.is_cgroup { cx.cgroup(&g.id.key) } else { cx.program(&g.id.key, &g.agg.args) }
 }
 
 /// Cumulative CPU time as top's TIME+: "1:23.45" (minutes:seconds.hundredths)
@@ -1158,25 +1182,24 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
     if grouped {
         pv.view_pids.clear();
         pv.view_groups.clear();
-        pv.view_groups.extend(groups.iter().map(|g| g.key.clone()));
+        pv.view_group_lines.clear();
+        pv.view_line_groups.clear();
         for (gi, g) in groups.iter().enumerate() {
-            if glines.len() >= MAX_ROWS {
-                break;
-            }
-            let expanded = g.count > 1 && pv.expanded_groups.contains(&g.key);
+            pv.view_groups.push(g.id.clone());
+            pv.view_group_lines.push(glines.len());
+            let expanded = g.count > 1 && pv.expanded_groups.contains(&g.id);
             glines.push(GroupLine::Header { group_idx: gi, expanded });
+            pv.view_line_groups.push(g.id.clone());
             if expanded {
                 for (mi, &m) in g.members.iter().enumerate() {
-                    if glines.len() >= MAX_ROWS {
-                        break;
-                    }
                     glines.push(GroupLine::Member { row: m, is_last: mi + 1 == g.members.len() });
+                    pv.view_line_groups.push(g.id.clone());
                 }
             }
         }
         pv.view_len = glines.len();
         if let Some(ref sg) = pv.selected_group
-            && let Some(pos) = glines.iter().position(|it| matches!(it, GroupLine::Header { group_idx, .. } if groups[*group_idx].key == *sg))
+            && let Some(pos) = glines.iter().position(|it| matches!(it, GroupLine::Header { group_idx, .. } if groups[*group_idx].id == *sg))
         {
             if pos < pv.scroll {
                 pv.scroll = pos;
@@ -1188,6 +1211,8 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
         pv.view_pids.clear();
         pv.view_pids.extend(view.iter().map(|vr| vr.row.pid));
         pv.view_groups.clear();
+        pv.view_group_lines.clear();
+        pv.view_line_groups.clear();
         pv.view_len = view.len();
         // Follow selected PID across refreshes
         if let Some(spid) = pv.selected_pid
@@ -1200,13 +1225,14 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
             }
         }
     }
+    let partial_total = pv.partial_total_procs();
     let mut table_in = in_;
     // Optional detail sub-pane at the top of the proc box when Enter pressed
     if grouped
         && pv.detail
         && in_.r.h >= 8
         && let Some(ref sg) = pv.selected_group
-        && let Some(sel_grp) = groups.iter().find(|g| g.key == *sg)
+        && let Some(sel_grp) = groups.iter().find(|g| g.id == *sg)
     {
         let extras = mac_extras(&sel_grp.agg, pv.hdr.e12span);
         let mut dh = if in_.r.h >= 14 { 6usize } else { 4 };
@@ -1214,8 +1240,9 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
             dh += 1;
         }
         let dg = in_.sub(0, 0, in_.r.w, dh);
-        let expanded = sel_grp.count > 1 && pv.expanded_groups.contains(&sel_grp.key);
-        draw_group_detail(s, dg, sel_grp, pv.key, mem_total_bytes, cores, &extras, expanded);
+        let expanded = sel_grp.count > 1 && pv.expanded_groups.contains(&sel_grp.id);
+        let partial = partial_total.map(|tot| (pv.rows.len(), tot));
+        draw_group_detail(s, dg, sel_grp, pv.key, mem_total_bytes, cores, &extras, expanded, partial);
         st.hits.add(dg.r.x, dg.r.y, dg.r.w, 1, Act::Key(b'\r'));
         for x in 0..in_.r.w {
             in_.put(s, x, dh, '─', btop::st_(col));
@@ -1392,7 +1419,7 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
             match glines[ri] {
                 GroupLine::Header { group_idx, expanded } => {
                     let grp = &groups[group_idx];
-                    let selected = pv.selected_group.as_deref() == Some(grp.key.as_str());
+                    let selected = pv.selected_group.as_ref() == Some(&grp.id);
                     st.hits.add(table_in.r.x, table_in.r.y + y, table_in.r.w, 1, Act::ProcGroup(group_idx));
                     group_row_name(s, table_in, 0, y, name_w, grp, selected, expanded);
                     draw_metric_cols(s, table_in, &want, &on, name_w, y, &grp.agg, pv, cores, mem_total_bytes, selected);
@@ -1488,7 +1515,12 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
         } else if grouped {
             let n_grp = groups.len();
             let n_prc: usize = groups.iter().map(|g| g.count).sum();
-            if total > h_ - 1 { sf!(64, "↑↓ {first}-{last}/{total} ({n_grp} grp)") } else { sf!(64, "{n_grp} groups ({n_prc} procs)") }
+            match (total > h_ - 1, partial_total) {
+                (true, Some(tot)) => sf!(64, "↑↓ {first}-{last}/{total} (top {}/{tot})", pv.rows.len()),
+                (false, Some(tot)) => sf!(64, "{n_grp} groups (top {}/{tot} procs)", pv.rows.len()),
+                (true, None) => sf!(64, "↑↓ {first}-{last}/{total} ({n_grp} grp)"),
+                (false, None) => sf!(64, "{n_grp} groups ({n_prc} procs)"),
+            }
         } else if total > h_ - 1 {
             sf!(64, "↑↓ {first}-{last}/{total}")
         } else {
@@ -1802,7 +1834,17 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail) {
 /// member count, threads, summed CPU/mem/disk/net/watts/GPU/VRAM, cumulative
 /// totals, and top member PIDs.
 #[allow(clippy::too_many_arguments)]
-fn draw_group_detail(s: &mut Screen, g: Reg, grp: &GroupRollup<'_>, sort_key: Key, mem_total: Option<f64>, cores: f64, extras: &str, expanded: bool) {
+fn draw_group_detail(
+    s: &mut Screen,
+    g: Reg,
+    grp: &GroupRollup<'_>,
+    sort_key: Key,
+    mem_total: Option<f64>,
+    cores: f64,
+    extras: &str,
+    expanded: bool,
+    partial: Option<(usize, usize)>,
+) {
     let cx = g.cx;
     let w = g.r.w;
     if w < 12 || g.r.h < 3 {
@@ -1815,8 +1857,13 @@ fn draw_group_detail(s: &mut Screen, g: Reg, grp: &GroupRollup<'_>, sort_key: Ke
     let id_part = if grp.count == 1 { sf!(80, "{} (1 proc)", shown) } else { sf!(80, "{} ({} procs)", shown, grp.count) };
     let thr_part = if row.threads > 0 { sf!(16, "thr {}", row.threads) } else { sf!(16, "") };
     let user_part = if cx.privacy == 0 && !row.user.is_empty() { sf!(24, "{}", row.user) } else { sf!(24, "") };
-    let kind_part = if grp.is_cgroup { "cgroup" } else { "app" };
-    let l0 = join_fit(&[&id_part, &thr_part, &user_part, kind_part], " ", left_w);
+    let kind_part = match (grp.id.is_cgroup, partial) {
+        (true, Some((n, _))) => sf!(24, "cgroup top-{n}"),
+        (false, Some((n, _))) => sf!(24, "app top-{n}"),
+        (true, None) => sf!(24, "cgroup"),
+        (false, None) => sf!(24, "app"),
+    };
+    let l0 = join_fit(&[&id_part, &thr_part, &user_part, &kind_part], " ", left_w);
     g.text(s, 0, 0, &l0, cx.title_st());
     if let Some(rt) = right_txt {
         g.text_r(s, w, 0, rt, cx.hi_st());
@@ -1925,10 +1972,10 @@ fn draw_group_detail(s: &mut Screen, g: Reg, grp: &GroupRollup<'_>, sort_key: Ke
             let (line, _) = format_members_line("more: ", &grp.members[members_shown..], 0);
             g.text(s, 0, y, &cut_ellip(&line, w), cx.gtext());
         } else {
-            let summary = if grp.is_cgroup {
-                sf!(64, "cgroup rollup · {} processes · {} threads", grp.count, row.threads)
-            } else {
-                sf!(64, "program rollup · {} processes · {} threads", grp.count, row.threads)
+            let kind = if grp.id.is_cgroup { "cgroup" } else { "program" };
+            let summary = match partial {
+                Some((n, tot)) => sf!(80, "{kind} rollup (top {n}/{tot} procs) · {} threads", row.threads),
+                None => sf!(80, "{kind} rollup · {} processes · {} threads", grp.count, row.threads),
             };
             g.text(s, 0, y, &cut_ellip(&summary, w), cx.gtext());
         }
@@ -2718,9 +2765,9 @@ mod tests {
         // Default sort (CPU): rustc (75%) > docker:a1b2c3d4e5f6 (50%) > postgresql.service (10%)
         let groups = st.build_groups();
         assert_eq!(groups.len(), 3);
-        assert_eq!((groups[0].key.as_str(), groups[0].is_cgroup, groups[0].count), ("rustc", false, 2));
-        assert_eq!((groups[1].key.as_str(), groups[1].is_cgroup, groups[1].count), ("docker:a1b2c3d4e5f6", true, 2));
-        assert_eq!((groups[2].key.as_str(), groups[2].is_cgroup, groups[2].count), ("postgresql.service", true, 1));
+        assert_eq!((groups[0].id.key.as_str(), groups[0].id.is_cgroup, groups[0].count), ("rustc", false, 2));
+        assert_eq!((groups[1].id.key.as_str(), groups[1].id.is_cgroup, groups[1].count), ("docker:a1b2c3d4e5f6", true, 2));
+        assert_eq!((groups[2].id.key.as_str(), groups[2].id.is_cgroup, groups[2].count), ("postgresql.service", true, 1));
 
         // Verify full metric aggregation on the Docker container group
         let dk = &groups[1];
@@ -2746,28 +2793,28 @@ mod tests {
 
         // Sort by Mem -> postgresql.service (9000) first
         assert!(st.on_key(b'm', &info));
-        assert_eq!(st.build_groups()[0].key, "postgresql.service");
+        assert_eq!(st.build_groups()[0].id.key, "postgresql.service");
 
         // Sort by Disk -> postgresql.service (1000) first, docker (450) second
         assert!(st.on_key(b'd', &info));
         let g = st.build_groups();
-        assert_eq!((g[0].key.as_str(), g[1].key.as_str()), ("postgresql.service", "docker:a1b2c3d4e5f6"));
+        assert_eq!((g[0].id.key.as_str(), g[1].id.key.as_str()), ("postgresql.service", "docker:a1b2c3d4e5f6"));
 
         // Sort by Energy -> postgresql.service (3.0W) > docker (2.0W) > rustc (0.5W)
         assert!(st.on_key(b'e', &info));
         let g = st.build_groups();
-        assert_eq!(g.iter().map(|x| x.key.as_str()).collect::<Vec<_>>(), vec!["postgresql.service", "docker:a1b2c3d4e5f6", "rustc"]);
+        assert_eq!(g.iter().map(|x| x.id.key.as_str()).collect::<Vec<_>>(), vec!["postgresql.service", "docker:a1b2c3d4e5f6", "rustc"]);
 
         // Sort by Time -> postgresql.service (100s) > docker (35s) > rustc (11s)
         assert!(st.on_key(b'T', &info));
         let g = st.build_groups();
-        assert_eq!(g.iter().map(|x| x.key.as_str()).collect::<Vec<_>>(), vec!["postgresql.service", "docker:a1b2c3d4e5f6", "rustc"]);
+        assert_eq!(g.iter().map(|x| x.id.key.as_str()).collect::<Vec<_>>(), vec!["postgresql.service", "docker:a1b2c3d4e5f6", "rustc"]);
 
         // Filter by cgroup substring
         st.filter = "docker".into();
         let gf = st.build_groups();
         assert_eq!(gf.len(), 1);
-        assert_eq!((gf[0].key.as_str(), gf[0].count), ("docker:a1b2c3d4e5f6", 2));
+        assert_eq!((gf[0].id.key.as_str(), gf[0].count), ("docker:a1b2c3d4e5f6", 2));
         st.filter.clear();
     }
 
@@ -2819,7 +2866,7 @@ mod tests {
 
         // Enter selects top group and opens group detail card with member PIDs + summed GPU/VRAM.
         assert!(st.pv.on_key(b'\r', &st.info));
-        assert_eq!(st.pv.selected_group.as_deref(), Some("docker:a1b2c3d4e5f6"));
+        assert_eq!(st.pv.selected_group, Some(GroupId { is_cgroup: true, key: "docker:a1b2c3d4e5f6".into() }));
         assert!(st.pv.detail);
         let out_gd = render(&mut st, &btop::Ctx::DEFAULT, 90, 18);
         assert!(out_gd.contains("docker:a1b2c3d4e5f6 (2 procs)"), "expected group detail header:\n{out_gd}");
@@ -2832,9 +2879,19 @@ mod tests {
         assert!(out_exp.contains("├─ 100 python3") && out_exp.contains("└─ 101 worker"), "expected expanded members:\n{out_exp}");
         assert!(st.hits.has(Act::ProcRow(100)), "expected clickable expanded member row");
 
-        // Scrolling selection moves down to next group (`postgresql.service`).
+        // Clearing selection after expanding and pressing Enter at line index 3
+        // (`postgresql.service` header, shifted down by the 2 expanded members)
+        // resolves via `view_line_groups` to `postgresql.service`, not `view_groups[3]`.
+        st.pv.detail = false;
+        st.pv.selected_group = None;
+        st.pv.scroll = 3;
+        assert!(st.pv.on_key(b'\r', &st.info));
+        assert_eq!(st.pv.selected_group, Some(GroupId { is_cgroup: true, key: "postgresql.service".into() }));
+        st.pv.scroll = 0;
+
+        // Scrolling selection moves down to next group (`secret-app`).
         st.pv.scroll_by(1);
-        assert_eq!(st.pv.selected_group.as_deref(), Some("postgresql.service"));
+        assert_eq!(st.pv.selected_group, Some(GroupId { is_cgroup: false, key: "secret-app".into() }));
 
         // Privacy mode (1 and 2) anonymizes cgroup labels, home-dir apps, and member names.
         let out_gp1 = render(&mut st, &cx_priv1, 90, 20);
@@ -2851,5 +2908,62 @@ mod tests {
             let hdr_line = out_mob.lines().next().unwrap_or("");
             assert!(!hdr_line.contains("┐grp┌"), "no duplicate grp badge on narrow {w}x{h}: {hdr_line}");
         }
+    }
+
+    #[test]
+    fn group_composite_identity_partial_rollup_and_500_member_expansion() {
+        let cfg = crate::config::Config::default();
+        let mut st = State::new(&cfg);
+        st.have_data = true;
+        st.info.set(b"host=srv1\nos=linux\ncores=8\nprocs=cpu,mem\n");
+        // Both a custom cgroup `worker` (2 procs) and ungrouped program `worker` (2 procs)
+        // plus hdr.procs = 1200 > 4 rows -> partial top-4 rollup disclosure.
+        let payload = b"sort=cpu\nkeys=cpu,mem\nprocs=1200\nunreadable=0\nwindow=2.00\n\n\
+            10\tu\t50.0\t2000\t-\t-\t-\t-\t-\ta\t\t1\tR\t1\t1.00\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\tworker\n\
+            11\tu\t10.0\t1000\t-\t-\t-\t-\t-\tb\t\t1\tS\t1\t1.00\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\tworker\n\
+            20\tu\t20.0\t500\t-\t-\t-\t-\t-\tworker\t\t1\tS\t1\t1.00\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\n\
+            21\tu\t15.0\t500\t-\t-\t-\t-\t-\tworker\t\t1\tS\t1\t1.00\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\n";
+        st.pv.on_procs(payload);
+        assert!(st.pv.on_key(b'G', &st.info));
+
+        let render = |st: &mut State, w: usize, h: usize| -> String {
+            let mut s = Screen::default();
+            s.resize(w, h);
+            s.clear();
+            s.clipped = 0;
+            st.hits.clear();
+            proc_box(st, &btop::Ctx::DEFAULT, &mut s, Rect { x: 0, y: 0, w, h });
+            assert_eq!(s.clipped, 0);
+            (0..h).map(|y| s.back[y * w..(y + 1) * w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n")
+        };
+
+        let out = render(&mut st, 90, 18);
+        assert!(out.contains("top 4/1200 procs"), "expected partial rollup badge in footer:\n{out}");
+
+        // Select the second group (ungrouped program `worker`) and expand ONLY it:
+        // cgroup `worker` stays collapsed and unselected.
+        st.pv.select_group_idx(1);
+        assert_eq!(st.pv.selected_group, Some(GroupId { is_cgroup: false, key: "worker".into() }));
+        assert!(st.pv.on_key(b'x', &st.info));
+        assert!(st.pv.on_key(b'\r', &st.info));
+        let out2 = render(&mut st, 90, 20);
+        assert!(out2.contains("app top-4"), "expected app group detail card, not cgroup:\n{out2}");
+        assert!(out2.contains("├─ 20 worker") && out2.contains("└─ 21 worker"), "expected only app worker expanded:\n{out2}");
+        assert!(!out2.contains("├─ 10 a"), "cgroup worker must remain collapsed:\n{out2}");
+
+        // Expanding a 500-member group preserves all 501 lines and makes all reachable via max_scroll.
+        let mut big = String::from("sort=cpu\nkeys=cpu,mem\nprocs=500\nwindow=2.00\n\n");
+        for pid in 1..=500 {
+            big.push_str(&format!("{pid}\tu\t1.0\t1024\t-\t-\t-\t-\t-\tw\t\t1\tS\t1\t1.00\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\tdocker:abcdef123456\n"));
+        }
+        st.pv.on_procs(big.as_bytes());
+        let id = GroupId { is_cgroup: true, key: "docker:abcdef123456".into() };
+        st.pv.selected_group = Some(id.clone());
+        st.pv.detail = false;
+        st.pv.expanded_groups.clear();
+        st.pv.expanded_groups.insert(id);
+        let _ = render(&mut st, 90, 20);
+        assert_eq!(st.pv.view_len, 501, "header + all 500 members must fit in glines");
+        assert_eq!(st.pv.max_scroll(), 501 - st.pv.visible, "all 501 lines must be reachable");
     }
 }

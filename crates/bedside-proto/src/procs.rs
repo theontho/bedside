@@ -34,6 +34,20 @@ use std::time::{Duration, SystemTime};
 /// Most rows a daemon sends, whatever the request asks.
 pub const MAX_ROWS: u16 = 500;
 
+/// Maximum UTF-8 byte length of a `cgroup` field on the wire.
+pub const MAX_CGROUP_LEN: usize = 64;
+
+fn utf8_prefix(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// What a `p` request sorts by (descending).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -480,7 +494,7 @@ pub fn write(out: &mut String, p: &Processes) {
         out.push('\t');
         int(out, r.gpu_mem);
         out.push('\t');
-        match r.cgroup.as_deref().filter(|s| !s.is_empty() && *s != "-") {
+        match r.cgroup.as_deref().map(|s| utf8_prefix(s, MAX_CGROUP_LEN)).filter(|s| !s.is_empty() && *s != "-") {
             Some(cg) => text(out, cg),
             None => out.push('-'),
         }
@@ -635,5 +649,18 @@ mod tests {
         );
         assert_eq!((p.processes[4].pid, p.processes[4].gpu_mem, p.processes[4].cgroup.as_deref()), (14, None, None));
         assert_eq!((p.processes[5].pid, p.processes[5].gpu_mem, p.processes[5].cgroup.as_deref()), (15, None, Some("postgresql.service")));
+    }
+
+    #[test]
+    fn write_caps_cgroup_at_utf8_boundary() {
+        // 63 ASCII bytes + a 2-byte UTF-8 char 'é' + trailing bytes -> capped cleanly at 63 bytes
+        let long = format!("{}éxyz", "a".repeat(63));
+        let p = Processes::default().with_processes([Process::default().with_pid(1).with_name("x").with_cgroup(long)]);
+        let mut out = String::new();
+        write(&mut out, &p);
+        let got = parse(out.as_bytes()).unwrap();
+        let cg = got.processes[0].cgroup.as_deref().unwrap();
+        assert_eq!(cg.len(), 63);
+        assert_eq!(cg, "a".repeat(63));
     }
 }

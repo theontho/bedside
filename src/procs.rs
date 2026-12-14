@@ -2736,12 +2736,15 @@ mod tests {
         assert_eq!(parse_proc_cgroup_label("1:name=systemd:/system.slice/foo.service\n"), None);
         assert_eq!(normalize_cgroup_label("/system.slice/../etc/passwd"), None);
 
-        // Length capping and tab/control sanitization
+        // Length capping, tab/control sanitization, and multibyte UTF-8 short_id safety
         let long = format!("/system.slice/{}.service", "a".repeat(120));
         let capped = normalize_cgroup_label(&long).unwrap();
         assert!(capped.len() <= MAX_CGROUP_LABEL_LEN);
         let tab = normalize_cgroup_label("/system.slice/foo\tbar.service").unwrap();
         assert!(!tab.contains('\t') && tab == "foo bar.service");
+        assert_eq!(normalize_cgroup_label("/docker/abcdefghijkéx").as_deref(), Some("docker:abcdefghijk"));
+        assert_eq!(normalize_cgroup_label("/podman/abcdefghijkéx").as_deref(), Some("podman:abcdefghijk"));
+        assert_eq!(normalize_cgroup_label("/containerd/abcdefghijkéx").as_deref(), Some("ctr:abcdefghijk"));
     }
 
     #[cfg(target_os = "linux")]
