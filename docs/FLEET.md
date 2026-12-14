@@ -32,37 +32,6 @@ bedside 0.3 shows "protocol 3: upgrade bedside there" in the fleet view
 (and an error that says so elsewhere), and a 0.3 client reading a 0.4
 host is told to upgrade itself.
 
-## Adding a host (`bedside fleet add`)
-
-Instead of editing `config.toml` by hand, run `bedside fleet add` to verify
-connectivity and write the entry atomically while preserving existing comments
-and sections:
-
-```sh
-# Interactive onboarding wizard (prompts for transport, address/SSH target, token and collector)
-bedside fleet add
-
-# Non-interactive encrypted TCP + token file (also enables [collector])
-bedside fleet add --name nas --addr nas.example.ts.net:7777 \
-  --token-file ~/.config/bedside/keys/nas --collector --yes
-
-# Non-interactive SSH host (`ssh HOST bedside connect --stdio`, stored in [collector.host.pi])
-bedside fleet add --name pi --ssh ssh://alice@pi.lan --yes
-
-# Preview verification and planned edits without writing anything
-bedside fleet add --name nas --addr nas.example.ts.net:7777 --token env:BEDSIDE_NAS_KEY --dry-run
-```
-
-`fleet add` handles the `NAME SECRET` token format printed by `bedside token
-add` automatically: pass `--token-file PATH` (or `--token file:PATH`) for an
-existing private file (checking mode `0600` on Unix), `--token env:VAR` for an
-environment variable, or paste an inline `NAME SECRET` (which is saved with
-mode `0600` under `<config-dir>/keys/<name>` after the encrypted Noise
-handshake succeeds). Unauthenticated TCP is used only when `--no-auth` (or the
-explicit plaintext choice in the wizard) is selected. Duplicate host names are
-rejected unless `--force` is given or confirmed interactively. See
-[CLI.md](CLI.md#fleet-add) for the full option list.
-
 ## The fleet view
 
 `f` (or `--fleet`) shows every host in `[hosts]` at once, one box each:

@@ -122,11 +122,10 @@ pub fn escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// Split `a = "x", b = 'y, z', c = ["p", "q"]` at the commas outside strings
-/// and nested `[...]` / `{...}` brackets.
+/// Split `a = "x", b = 'y, z'` at the commas outside strings.
 pub fn split_top(v: &str) -> Vec<&str> {
     let mut out = Vec::new();
-    let (mut q, mut esc, mut depth, mut from) = (0u8, false, 0usize, 0);
+    let (mut q, mut esc, mut from) = (0u8, false, 0);
     for (i, c) in v.bytes().enumerate() {
         if q == b'"' && esc {
             esc = false;
@@ -138,11 +137,7 @@ pub fn split_top(v: &str) -> Vec<&str> {
             }
         } else if c == b'"' || c == b'\'' {
             q = c;
-        } else if c == b'[' || c == b'{' {
-            depth += 1;
-        } else if c == b']' || c == b'}' {
-            depth = depth.saturating_sub(1);
-        } else if c == b',' && depth == 0 {
+        } else if c == b',' {
             out.push(&v[from..i]);
             from = i + 1;
         }
@@ -194,9 +189,6 @@ mod tests {
         assert_eq!(array("[\"a, b\", 'c' , , d]"), ["a, b", "c", "d"]);
         let t = inline_table("{ addr = \"h:1\", 'token' = \"x, y\" }").unwrap().unwrap();
         assert_eq!(t, [("addr", "\"h:1\""), ("token", "\"x, y\"")]);
-        let t2 = inline_table("{ addr = \"h:1\", tags = [\"gpu\", 'prod,1', \"a]b\"], token = \"file:/k\" }").unwrap().unwrap();
-        assert_eq!(t2, [("addr", "\"h:1\""), ("tags", "[\"gpu\", 'prod,1', \"a]b\"]"), ("token", "\"file:/k\"")]);
-        assert_eq!(array(t2[1].1), ["gpu", "prod,1", "a]b"]);
         assert!(inline_table("\"x\"").is_none());
         assert!(inline_table("{ oops }").unwrap().is_err());
 
