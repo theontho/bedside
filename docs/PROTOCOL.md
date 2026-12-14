@@ -692,7 +692,7 @@ pids=2                         the request listed pids: how many (absent otherwi
 
 pid  user  cpu%  mem_bytes  read_B/s  write_B/s  rx_B/s  tx_B/s  watts  name  args
 ppid  state  threads  time_s  read_total  write_total  rx_total  tx_total  gpu%  e12_J  sleep
-start_ms  pgid  tpgid
+start_ms  pgid  tpgid  gpu_mem
 ```
 
 The second and third lines continue the same row (one line per process on
@@ -703,23 +703,34 @@ not readable either), `rx_total`/`tx_total` cumulative network bytes of the
 open sockets (macOS nettop, only while sorting by network). Sort key 5
 (`p` key byte) sorts by `time_s`.
 
-The last three columns (`gpu%`, `e12_J`, `sleep`) are macOS only (`-` elsewhere):
+Per-process GPU and macOS Activity Monitor columns:
 
-- `gpu%`: share of wall time the GPU ran this process's work over the scan
-  window, from the `accumulatedGPUTime` (ns) of each of its Metal clients
-  (`AppUsage` of the AGX user clients in the IORegistry, readable without
-  root).
-- `e12_J`: joules used over the last 12 hours (`e12span`) by every process
-  with this one's name. The daemon sweeps `ri_energy_nj` of every readable
-  process once a minute, whether or not anyone asks, into 13 hourly buckets
-  per name (at most 1024 names); the ledger lives in memory only.
-- `sleep`: power assertions the process holds that keep the Mac awake
-  (`IOPMCopyAssertionsByProcess`), comma-joined: `sys` (system sleep:
-  PreventUserIdleSystemSleep, PreventSystemSleep), `disp` (display sleep),
-  `bg` (BackgroundTask, ApplePushServiceTask), `net`
+- `gpu%`: GPU utilization, % of one GPU (can exceed 100 across multiple
+  GPUs; `-` when not available or on the first scan before a window exists):
+  - **NVIDIA (Linux and Windows)**: per-process SM utilization averaged over
+    the scan window from NVML (`nvmlDeviceGetProcessUtilization`), summed
+    across GPUs.
+  - **Linux DRM (AMD/Intel `amdgpu`, `i915`, `xe`, …)**: busy-time delta of
+    compute/render engines from `/proc/<pid>/fdinfo/<fd>` over the elapsed
+    time between reads (read only for the selected rows of the answer — the
+    requested pids for `p <pids>`, or the top `n` rows for an unfiltered
+    `p` — and skipped on hosts without a non-NVIDIA DRM device).
+  - **macOS (Apple GPU)**: share of wall time the GPU ran this process's
+    work over the scan window, from the `accumulatedGPUTime` (ns) of each of
+    its Metal clients (`AppUsage` of the AGX user clients in the IORegistry,
+    readable without root).
+- `e12_J` (macOS only, `-` elsewhere): joules used over the last 12 hours
+  (`e12span`) by every process with this one's name. The daemon sweeps
+  `ri_energy_nj` of every readable process once a minute, whether or not
+  anyone asks, into 13 hourly buckets per name (at most 1024 names); the
+  ledger lives in memory only.
+- `sleep` (macOS only, `-` elsewhere): power assertions the process holds
+  that keep the Mac awake (`IOPMCopyAssertionsByProcess`), comma-joined:
+  `sys` (system sleep: PreventUserIdleSystemSleep, PreventSystemSleep),
+  `disp` (display sleep), `bg` (BackgroundTask, ApplePushServiceTask), `net`
   (NetworkClientActive); `-` for none.
 
-The last three columns:
+The last four columns:
 
 - `start_ms`: when the process started, Unix milliseconds. Linux: the
   boot time (`btime` in `/proc/stat`) plus `starttime` (clock ticks, so
@@ -734,6 +745,12 @@ The last three columns:
   terminal (Linux `tpgid`, macOS `e_tpgid`); `-` without a terminal and on
   Windows. A process with `pgid` = `tpgid` is in its terminal's
   foreground.
+- `gpu_mem`: resident GPU VRAM in bytes (NVIDIA NVML compute/graphics
+  processes on Linux and Windows, summed across GPUs; Linux DRM `fdinfo`
+  `vram*`/`local*` regions for AMD/Intel). `-` when not using a discrete GPU,
+  when NVML reports it unavailable (e.g. WDDM), or on unified memory (macOS).
+  Older daemons send 25 columns without `gpu_mem`; clients treat the absent
+  column as unknown.
 
 A field that is not available is `-` (e.g. disk I/O of another user's process
 on Linux, net everywhere but macOS). `cpu%` is of one core (can exceed 100).

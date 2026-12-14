@@ -99,9 +99,11 @@ pub struct Proc {
     pub rxtot: Option<u64>,
     pub txtot: Option<u64>,
     pub name: String,
-    /// macOS: GPU % (time any GPU queue ran this process's work), joules
-    /// over the 12-hour ledger (its app name), power assertion codes
+    /// GPU % (NVIDIA NVML, Linux DRM fdinfo, macOS Apple GPU)
     pub gpu: Option<f32>,
+    /// resident GPU VRAM, bytes (NVIDIA NVML, Linux DRM fdinfo; None on unified memory / macOS)
+    pub gpu_mem: Option<u64>,
+    /// macOS: joules over the 12-hour ledger (its app name), power assertion codes
     pub e12: Option<f64>,
     pub sleep: String,
     /// start time, Unix ms (Linux: boot time + starttime ticks; macOS:
@@ -580,8 +582,10 @@ pub struct Row {
     pub wrtot: Option<f64>,
     pub rxtot: Option<f64>,
     pub txtot: Option<f64>,
-    /// GPU % (macOS)
+    /// GPU % (NVIDIA NVML, Linux DRM fdinfo, macOS Apple GPU)
     pub gpu: Option<f64>,
+    /// resident GPU VRAM, bytes (NVIDIA NVML, Linux DRM fdinfo)
+    pub gpu_mem: Option<u64>,
     /// joules over the host's 12-hour ledger (macOS)
     pub e12: Option<f64>,
     /// power assertion codes, comma-joined: sys disp bg net (macOS)
@@ -593,6 +597,13 @@ fn opt_num(s: &str) -> Option<f64> {
         return None;
     }
     s.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn opt_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || s == "-" {
+        return None;
+    }
+    s.parse::<u64>().ok().or_else(|| opt_num(s).filter(|v| *v >= 0.0 && *v < 1.8e19).map(|v| v as u64))
 }
 
 /// Parse a `P` payload: header lines (key=value) up to an empty line, then
@@ -658,7 +669,35 @@ pub fn parse(payload: &[u8], max: usize) -> (Header, Vec<Row>) {
         let e12 = opt_num(next());
         let sleep = next();
         let sleep = if sleep == "-" { String::new() } else { sleep.to_string() };
-        rows.push(Row { pid, ppid, state, threads, user, cpu, mem, rd, wr, rx, tx, watts, name, args, time, rdtot, wrtot, rxtot, txtot, gpu, e12, sleep });
+        let _start_ms = next();
+        let _pgid = next();
+        let _tpgid = next();
+        let gpu_mem = opt_u64(next());
+        rows.push(Row {
+            pid,
+            ppid,
+            state,
+            threads,
+            user,
+            cpu,
+            mem,
+            rd,
+            wr,
+            rx,
+            tx,
+            watts,
+            name,
+            args,
+            time,
+            rdtot,
+            wrtot,
+            rxtot,
+            txtot,
+            gpu,
+            gpu_mem,
+            e12,
+            sleep,
+        });
     }
     (hdr, rows)
 }
@@ -725,6 +764,13 @@ pub fn write_row(out: &mut String, p: &Proc, user: &str, args: &str) {
             }
             None => out.push('-'),
         }
+    }
+    out.push('\t');
+    match p.gpu_mem {
+        Some(v) => {
+            let _ = write!(out, "{v}");
+        }
+        None => out.push('-'),
     }
     out.push('\n');
 }
@@ -924,6 +970,11 @@ pub struct Scanner {
     /// the process table, for start times at each scan (macOS)
     #[cfg(target_os = "macos")]
     table: crate::rusage::ProcTable,
+    // per-PID GPU (NVML on Linux/Windows; DRM fdinfo on Linux)
+    #[cfg(any(target_os = "linux", windows))]
+    nvml: crate::procgpu::NvmlProcScan,
+    #[cfg(target_os = "linux")]
+    drm: Option<crate::procgpu::ProcDrmScan>,
     // network (macOS nettop), on demand
     net_until_ns: u64,
     net_last_ns: u64,
@@ -990,6 +1041,10 @@ impl Scanner {
             asserts: HashMap::default(),
             #[cfg(target_os = "macos")]
             table: Default::default(),
+            #[cfg(any(target_os = "linux", windows))]
+            nvml: Default::default(),
+            #[cfg(target_os = "linux")]
+            drm: (root == "/proc" && crate::procgpu::has_drm()).then(crate::procgpu::ProcDrmScan::new),
             net_until_ns: 0,
             net_last_ns: 0,
             net_prev: HashMap::default(),
@@ -1070,6 +1125,12 @@ impl Scanner {
             self.gpu_now.clear();
             self.gpu_have_prev = false;
         }
+        #[cfg(any(target_os = "linux", windows))]
+        self.nvml.reset();
+        #[cfg(target_os = "linux")]
+        if let Some(drm) = &mut self.drm {
+            drm.reset();
+        }
     }
 
     /// Keep the 12-hour per-app energy ledger (macOS; sweeps once a minute
@@ -1109,7 +1170,15 @@ impl Scanner {
 
     /// Read every process; rates are against the previous scan. `cpu_w` is
     /// the CPU package power for the Linux energy estimate (None: none).
+    #[cfg(test)]
     pub fn scan(&mut self, now_ns: u64, cpu_w: Option<f64>) {
+        self.scan_with_gpu(now_ns, cpu_w, None);
+    }
+
+    /// Like [`Scanner::scan`], also attaching NVIDIA NVML per-PID GPU % and
+    /// VRAM when `nv` is active (Linux and Windows; no-op on macOS, which uses
+    /// Apple AGX user clients).
+    pub fn scan_with_gpu(&mut self, now_ns: u64, cpu_w: Option<f64>, nv: Option<&crate::collect::nvml::Nvml>) {
         let dt = if self.last_ns > 0 && now_ns > self.last_ns { (now_ns - self.last_ns) as f64 / 1e9 } else { 0.0 };
         #[cfg(not(target_os = "linux"))]
         self.list.clear();
@@ -1119,7 +1188,7 @@ impl Scanner {
         self.scan_linux(dt, cpu_w);
         #[cfg(target_os = "macos")]
         {
-            let _ = cpu_w;
+            let _ = (cpu_w, nv);
             self.scan_mac(dt);
         }
         #[cfg(windows)]
@@ -1127,12 +1196,29 @@ impl Scanner {
             let _ = cpu_w;
             self.scan_win(dt);
         }
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(nv) = nv {
+            self.nvml.scan(nv, dt > 0.0);
+            if !self.nvml.pids.is_empty() {
+                for p in &mut self.list {
+                    if let Some(&g) = self.nvml.pids.get(&p.pid) {
+                        p.gpu = g.gpu;
+                        p.gpu_mem = g.vram;
+                    }
+                }
+            }
+        }
         Self::close_fds(&mut self.prev, &mut self.open_fds); // processes that are gone
         std::mem::swap(&mut self.prev, &mut self.next);
         self.scan_gen = self.scan_gen.wrapping_add(1);
         if !self.meta.is_empty() {
             let live = &self.prev;
             self.meta.retain(|pid, m| live.get(pid).is_some_and(|v| v.start == m.start));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(drm) = &mut self.drm {
+            let live = &self.prev;
+            drm.prune(|pid, start| live.get(&pid).is_some_and(|v| v.start == start));
         }
         self.window_s = dt;
         self.last_ns = now_ns;
@@ -1497,6 +1583,10 @@ impl Scanner {
     /// says `pids=` how many were asked for. A pid the scan did not see
     /// (gone, or not readable) has no row.
     pub fn write_pids(&mut self, out: &mut String, o: Opts, pids: &[u32]) {
+        self.write_pids_at(out, o, pids, sys::mono_ns());
+    }
+
+    fn write_pids_at(&mut self, out: &mut String, o: Opts, pids: &[u32], now_ns: u64) {
         let _ = write!(
             out,
             "sort={}\nkeys={}\nenergy={}\nprocs={}\nunreadable={}\nwindow={:.2}\ninterval={}\n\n",
@@ -1519,6 +1609,24 @@ impl Scanner {
             let _ = write!(out, "pids={}\n\n", pids.len());
         }
         let top = if pids.is_empty() { top_n(&self.list, o.key, o.n.min(500)) } else { top_of(&self.list, o.key, o.n.min(500), pids) };
+        // Linux DRM fdinfo (AMD/Intel): read on demand for the selected rows
+        // only (requested pids for `p <pids>`, or top-N rows for unfiltered
+        // `p`), at most once per scan_gen so repeated answers cost nothing.
+        #[cfg(target_os = "linux")]
+        if let Some(drm) = &mut self.drm {
+            for &i in &top {
+                let pid = self.list[i].pid;
+                let start = self.prev.get(&pid).map_or(0, |v| v.start);
+                if let Some(g) = drm.sample_pid_once(pid, start, now_ns, self.scan_gen) {
+                    let mut merged = crate::procgpu::PidGpu { gpu: self.list[i].gpu, vram: self.list[i].gpu_mem };
+                    merged.merge(g);
+                    self.list[i].gpu = merged.gpu;
+                    self.list[i].gpu_mem = merged.vram;
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = now_ns;
         #[cfg(target_os = "macos")]
         let helper_meta: HashMap<i32, crate::macos_helper::MetaRow, sys::FastBuildHasher> = if self.helper.is_active() {
             let missed: Vec<i32> = top.iter().filter(|&&i| !self.meta_hit(i, o.args).1).map(|&i| self.list[i].pid).collect();
@@ -2268,6 +2376,8 @@ mod tests {
             time_s: Some(10.0),
             rdtot: Some(100),
             wrtot: Some(200),
+            gpu: Some(42.5),
+            gpu_mem: Some(1 << 30),
             start_ms: Some(1234),
             pgid: Some(42),
             tpgid: Some(42),
@@ -2282,6 +2392,7 @@ mod tests {
         assert_eq!((p.pid, p.ppid, p.state, p.threads), (0, 0, '\0', 0));
         assert!(p.cpu.is_none() && p.mem.is_none() && p.rd.is_none() && p.wr.is_none() && p.watts.is_none());
         assert!(p.time_s.is_none() && p.rdtot.is_none() && p.wrtot.is_none() && p.start_ms.is_none() && p.pgid.is_none() && p.tpgid.is_none());
+        assert!(p.gpu.is_none() && p.gpu_mem.is_none());
         assert!(p.name.is_empty());
 
         // Writing a shorter or equal ASCII name reuses the existing heap allocation
@@ -2360,15 +2471,18 @@ mod tests {
         assert!(rows[1].time.is_none() && rows[1].rdtot.is_none());
         assert!(rows[1].gpu.is_none() && rows[1].e12.is_none() && rows[1].sleep.is_empty());
         assert!(rows[0].gpu.is_none() && rows[0].sleep.is_empty());
-        // macOS columns: GPU %, 12-hour joules, assertion codes; e12span header
+        // GPU %, VRAM bytes, 12-hour joules, assertion codes; e12span header
         let mut b = String::from("sort=cpu\ne12span=3600\n\n");
-        let q = Proc { pid: 5, gpu: Some(12.5), e12: Some(3600.4), sleep: "sys,disp".into(), ..Default::default() };
+        let q = Proc { pid: 5, gpu: Some(12.5), gpu_mem: Some(2_147_483_648), e12: Some(3600.4), sleep: "sys,disp".into(), ..Default::default() };
         write_row(&mut b, &q, "u", "");
         let (h, r) = parse(b.as_bytes(), 4);
         assert_eq!(h.e12span, 3600.0);
         assert_eq!(r[0].gpu, Some(12.5));
+        assert_eq!(r[0].gpu_mem, Some(2_147_483_648));
         assert_eq!(r[0].e12, Some(3600.0));
         assert_eq!(r[0].sleep, "sys,disp");
+        let proto_p = bedside_proto::procs::parse(b.as_bytes()).unwrap();
+        assert_eq!((proto_p.processes[0].gpu, proto_p.processes[0].gpu_mem), (Some(12.5), Some(2_147_483_648)));
         // an old or garbled answer: no rows, defaults
         assert!(parse(b"", 4).1.is_empty());
         let (h, r) = parse(b"sort=bogus\n\nnot-a-pid\tx\n", 4);
@@ -2414,7 +2528,7 @@ mod tests {
         let mut s = Scanner::new();
         s.scan(sys::mono_ns(), None);
         let mut b = String::new();
-        s.write(&mut b, Opts { key: Key::Mem, n: 500, args: false });
+        s.write_pids(&mut b, Opts { key: Key::Mem, n: 10, args: false }, &[std::process::id()]);
         let p = bedside_proto::procs::parse(b.as_bytes()).unwrap();
         let me = p.processes.iter().find(|r| r.pid == std::process::id()).expect("own process");
         let start = me.start.expect("start time");
@@ -2450,6 +2564,53 @@ mod tests {
         assert_eq!((r.pgid, r.tpgid), (Some(1), None));
         drop(s);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_fake_proc_drm_fdinfo_populates_gpu_and_gpu_mem_on_selected_pids() {
+        let root = crate::store::TmpDir::new("fakeproc-drm");
+        fake_proc(&root.0, 100, 1000, 77, 0);
+        fake_proc(&root.0, 200, 500, 88, 0);
+        let p100 = root.0.join("100");
+        std::fs::create_dir_all(p100.join("fd")).unwrap();
+        std::fs::create_dir_all(p100.join("fdinfo")).unwrap();
+        std::os::unix::fs::symlink("/dev/dri/renderD128", p100.join("fd/3")).unwrap();
+        std::fs::write(
+            p100.join("fdinfo/3"),
+            "drm-driver:\tamdgpu\ndrm-client-id:\t1\ndrm-pdev:\t0000:03:00.0\ndrm-resident-vram:\t128 MiB\ndrm-engine-compute:\t1000000000 ns\n",
+        )
+        .unwrap();
+
+        let mut s = Scanner::new_at(root.0.to_str().unwrap());
+        s.drm = Some(crate::procgpu::ProcDrmScan::new_at(root.0.to_str().unwrap()));
+        s.scan(1_000_000_000, None);
+        let mut b = String::new();
+        s.write_pids_at(&mut b, Opts { key: Key::Cpu, n: 10, args: false }, &[100, 200], 1_000_000_000);
+        let p1 = bedside_proto::procs::parse(b.as_bytes()).unwrap();
+        let r100 = p1.processes.iter().find(|r| r.pid == 100).unwrap();
+        let r200 = p1.processes.iter().find(|r| r.pid == 200).unwrap();
+        // First scan: baseline only for gpu%, immediate VRAM bytes
+        assert_eq!((r100.gpu, r100.gpu_mem), (None, Some(128 << 20)));
+        assert_eq!((r200.gpu, r200.gpu_mem), (None, None));
+
+        // Second scan 2s later: +1.5 s busy -> 75.0%, VRAM 256 MiB
+        std::fs::write(
+            p100.join("fdinfo/3"),
+            "drm-driver:\tamdgpu\ndrm-client-id:\t1\ndrm-pdev:\t0000:03:00.0\ndrm-resident-vram:\t256 MiB\ndrm-engine-compute:\t2500000000 ns\n",
+        )
+        .unwrap();
+        s.scan(3_000_000_000, None);
+        b.clear();
+        s.write_pids_at(&mut b, Opts { key: Key::Cpu, n: 10, args: false }, &[100], 3_000_000_000);
+        let p2 = bedside_proto::procs::parse(b.as_bytes()).unwrap();
+        assert_eq!(p2.processes.len(), 1);
+        assert_eq!((p2.processes[0].gpu, p2.processes[0].gpu_mem), (Some(75.0), Some(256 << 20)));
+        // Repeating write_pids on the same scan reuses the merged reading without double-counting VRAM
+        b.clear();
+        s.write_pids_at(&mut b, Opts { key: Key::Cpu, n: 10, args: false }, &[100], 3_100_000_000);
+        let p2b = bedside_proto::procs::parse(b.as_bytes()).unwrap();
+        assert_eq!((p2b.processes[0].gpu, p2b.processes[0].gpu_mem), (Some(75.0), Some(256 << 20)));
     }
 
     #[cfg(target_os = "linux")]

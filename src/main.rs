@@ -52,6 +52,7 @@ mod live;
 mod machineid;
 mod macos_helper;
 mod plug;
+mod procgpu;
 mod procs;
 mod proto;
 mod report;

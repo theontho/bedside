@@ -725,7 +725,7 @@ impl<'a> Daemon<'a> {
             self.procs_w.add(w);
             if self.procs.due(now, 100_000_000) {
                 let mean = self.procs_w.take(w);
-                self.procs.scan(now, mean);
+                self.procs.scan_with_gpu(now, mean, self.col.nvml());
             }
         }
         // nobody is asking any more: drop the kept /proc fds and old readings

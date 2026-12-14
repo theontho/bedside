@@ -897,6 +897,11 @@ impl Mac {
         self.count_agents = on;
     }
 
+    /// macOS uses Apple AGX user clients rather than NVML.
+    pub fn nvml(&self) -> Option<&super::nvml::Nvml> {
+        None
+    }
+
     pub fn new(reg: &mut Registry) -> io::Result<Mac> {
         let page = d::sysctl_int::<u64>(c"hw.pagesize").unwrap_or(16384);
         let mem_total = d::sysctl_int::<u64>(c"hw.memsize").unwrap_or(0);

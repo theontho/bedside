@@ -580,6 +580,11 @@ impl Linux {
         self.count_agents = on;
     }
 
+    /// Active NVIDIA NVML handle, for per-process GPU queries.
+    pub fn nvml(&self) -> Option<&Nvml> {
+        self.nv.as_ref()
+    }
+
     pub fn new(reg: &mut Registry) -> io::Result<Linux> {
         let mut l = Linux {
             count_agents: true,
