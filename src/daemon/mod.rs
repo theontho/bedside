@@ -31,6 +31,14 @@ use crate::sys::VERSION;
 const MAX_OUT: usize = 8 << 20;
 /// Largest request frame (type + payload), as in docs/PROTOCOL.md.
 const MAX_REQ: usize = proto::MAX_REQUEST as usize;
+const TEXT_BUF_KEEP: usize = 16 * 1024;
+
+pub(super) fn clear_text_buf(buf: &mut String) {
+    buf.clear();
+    if buf.capacity() > TEXT_BUF_KEEP {
+        buf.shrink_to(TEXT_BUF_KEEP);
+    }
+}
 const LISTEN_RETRY_NS: u64 = 30_000_000_000;
 /// How often the tokens file is checked for revocations while
 /// authenticated clients are connected.

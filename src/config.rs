@@ -197,7 +197,7 @@ impl Default for Config {
             socket: String::new(),
             interval: if sys::IS_MACOS { 2 } else { 1 },
             subsec_ms: 0,
-            fsync_seconds: 5,
+            fsync_seconds: 30,
             price_per_kwh: None,
             currency: "$".into(),
             tz: "local".into(),
@@ -1007,6 +1007,7 @@ lab = { addr = "100.64.0.3:7777", token = "file:/keys/lab" }  # comment, with = 
     /// rejected, naming the key and line.
     #[test]
     fn config_numbers_must_be_finite_and_in_range() {
+        assert_eq!(Config::default().fsync_seconds, 30);
         let keys = [
             ("", "interval", "1", "3600"),
             ("", "fsync_seconds", "1", "86400"),

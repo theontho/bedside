@@ -61,6 +61,7 @@ fn text_frame(buf: &mut String, out: &mut Vec<u8>, ty: u8, f: impl FnOnce(&mut S
     let at = proto::begin(out, ty);
     out.extend_from_slice(buf.as_bytes());
     proto::end(out, at);
+    super::clear_text_buf(buf);
 }
 
 /// Leave out the last rows of `l` (counted in `more`) until its `T` text

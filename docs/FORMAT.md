@@ -97,10 +97,11 @@ by a crash is an unfinished write and may be deleted.
 `fsync()` where the file system refuses it), since a plain `fsync()` there
 leaves the data in the drive's write cache, and `fsync()` elsewhere. bedside
 syncs at these points: the WAL every `fsync_seconds`, and each atomically
-written file and then its directory. The WAL is the exception on macOS: it uses
-`fcntl(F_BARRIERFSYNC)`, a write barrier without the full drive cache
-flush, since its replay drops a torn tail anyway; a power loss can cost
-the last seconds of the open hour, as a crash can.
+written file and then its directory. The WAL is the exception: on macOS
+it uses `fcntl(F_BARRIERFSYNC)`, a write barrier without the full drive cache
+flush, and on Linux `fdatasync()` (skipping inode metadata updates), since its
+replay drops a torn tail anyway; a power loss can cost the last seconds of the
+open hour, as a crash can.
 
 ## Chunk file (`.vch`)
 
@@ -221,8 +222,8 @@ the protocol's "no value"), so every delta a writer produces fits easily in
 64 bits. `prev` is an i64; a reader must not trap on a CRC-valid but corrupt
 record whose deltas overflow it (wrap, or stop the replay there).
 
-Records are appended every tick and the file is fsynced every 5 s (so a crash
-loses at most ~5 s). On start, the daemon replays the WAL: it stops at the
+Records are appended every tick and the file is fsynced every 30 s (so a crash
+loses at most ~30 s). On start, the daemon replays the WAL: it stops at the
 first record that is short or fails its CRC (a torn tail; it is dropped and
 the WAL rewritten). If the WAL's chunk is not the current hour (it is over,
 or ahead of a clock that was set back), or a raw chunk file for that hour
@@ -232,19 +233,19 @@ the open hour, that hour is sealed too and the hour of the new time is opened.
 
 Sealing an hour stores it in this order:
 
-1. Time retention and `[budget]` limits run first, so that a full disk can
-   free the space the seal needs.
-2. If a raw chunk file for the hour exists already (sealed before a crash
+1. If a raw chunk file for the hour exists already (sealed before a crash
    cut the WAL short, or an hour reopened after the clock was set back), the
    two are merged: each slot keeps the sealed hour's value and takes the
    file's only where the sealed hour has none. A file there that does not
    decode is moved aside (`.vch.bad`).
-3. The `1m` and `15m` rollups are written.
-4. The raw chunk file is written.
+2. The `1m` and `15m` rollups are written.
+3. The raw chunk file is written.
+4. Time retention and `[budget]` limits run (also after a failed step, so a
+   full disk can free space before the next retry).
 5. One byte is appended to `generation`, also when a step failed.
 
 Rollups come before the raw chunk, so an existing raw chunk means its
-rollups were written; writing them again (step 3 after a crash) is harmless,
+rollups were written; writing them again (step 2 after a crash) is harmless,
 since an hour only overwrites its own buckets.
 
 If any step fails (a full disk), the hour stays queued in memory and its WAL
