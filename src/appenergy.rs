@@ -178,8 +178,8 @@ impl Tracker {
     /// adds all of its energy (it started within the last minute, or just
     /// became readable). `name` is called only when a name is needed.
     pub fn observe(&mut self, pid: i32, start: u64, energy_nj: u64, name: impl FnOnce() -> String) {
-        let (delta, name) = match self.seen.get(&pid) {
-            Some(s) if s.start == start => (energy_nj.saturating_sub(s.energy_nj), s.name.clone()),
+        let (delta, name) = match self.seen.remove(&pid) {
+            Some(s) if s.start == start => (energy_nj.saturating_sub(s.energy_nj), s.name),
             _ => (if self.swept { energy_nj } else { 0 }, name()),
         };
         if delta > 0 {
@@ -201,23 +201,31 @@ impl Tracker {
         self.swept = true;
     }
 
+    /// Feed a pre-fetched rusage snapshot (e.g. from `helper.procs()` during a
+    /// `procs::Scanner` scan) into the ledger without issuing a second RPC.
+    #[cfg(target_os = "macos")]
+    pub fn sweep_rows(&mut self, now_ns: u64, rows: &[crate::macos_helper::ProcRow]) {
+        self.begin(now_ns);
+        for r in rows {
+            if let Some(e) = r.energy_nj {
+                self.observe(r.pid, r.start, e, || proc_name(r.pid));
+            }
+        }
+        self.end();
+    }
+
     /// Sweep every readable process (macOS): the root helper's rows when it
     /// runs (all users), else proc_pid_rusage for the daemon's user.
     #[cfg(target_os = "macos")]
     pub fn sweep(&mut self, now_ns: u64, helper: &mut crate::macos_helper::Client) {
         use crate::collect::darwin as d;
-        self.begin(now_ns);
         if helper.is_active()
             && let Some((rows, _)) = helper.procs()
         {
-            for r in rows {
-                if let Some(e) = r.energy_nj {
-                    self.observe(r.pid, r.start, e, || proc_name(r.pid));
-                }
-            }
-            self.end();
+            self.sweep_rows(now_ns, &rows);
             return;
         }
+        self.begin(now_ns);
         let mut pids = std::mem::take(&mut self.pids);
         // SAFETY: RusageV6 is plain old data.
         let mut ri: d::RusageV6 = unsafe { std::mem::zeroed() };
