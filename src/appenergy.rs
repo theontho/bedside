@@ -215,9 +215,10 @@ impl Tracker {
     }
 
     /// Sweep every readable process (macOS): the root helper's rows when it
-    /// runs (all users), else proc_pid_rusage for the daemon's user.
+    /// runs (all users), else `RusageReader::proc_row` (v6 with v4 fallback)
+    /// for the daemon's user so idle and active sweeps stay consistent.
     #[cfg(target_os = "macos")]
-    pub fn sweep(&mut self, now_ns: u64, helper: &mut crate::macos_helper::Client) {
+    pub fn sweep(&mut self, now_ns: u64, helper: &mut crate::macos_helper::Client, rusage: &mut crate::rusage::RusageReader) {
         use crate::collect::darwin as d;
         if helper.is_active()
             && let Some((rows, _)) = helper.procs()
@@ -230,12 +231,15 @@ impl Tracker {
         // SAFETY: RusageV6 is plain old data.
         let mut ri: d::RusageV6 = unsafe { std::mem::zeroed() };
         for &pid in d::list_all_pids(&mut pids) {
-            // SAFETY: ri is larger than any SDK's rusage_info_v6.
-            if pid <= 0 || unsafe { d::proc_pid_rusage(pid, 6, &mut ri) } != 0 {
+            if pid <= 0 {
                 continue;
             }
-            let e = if ri.f[40] > 0 { ri.f[40] } else { ri.f[31] };
-            self.observe(pid, ri.f[8], e, || proc_name(pid));
+            let Some(r) = rusage.proc_row(pid, &mut ri) else {
+                continue;
+            };
+            if let Some(e) = r.energy_nj {
+                self.observe(r.pid, r.start, e, || proc_name(r.pid));
+            }
         }
         self.pids = pids;
         self.end();

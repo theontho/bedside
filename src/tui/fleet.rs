@@ -330,36 +330,31 @@ impl FHost {
     }
 
     fn on_top(&mut self, payload: &[u8]) {
-        let (_, rows) = crate::procs::parse(payload, 1);
+        let (hdr, rows) = crate::procs::parse(payload, 1);
+        // Cold daemon baseline reply (window=0 with no computed CPU rate,
+        // including an empty reply): preserve any previously shown top process
+        // so the card does not flicker, and schedule one follow-up after the
+        // daemon's 2 s rate scan.
+        let cold_baseline = hdr.window == 0.0 && rows.first().is_none_or(|r| r.cpu.is_none());
+        if cold_baseline && self.top_retry_armed {
+            self.top_retry_armed = false;
+            self.top_followup_at_ns = sys::mono_ns() + TOP_FOLLOWUP_NS;
+            return;
+        }
+        self.top_retry_armed = false;
+        self.top_followup_at_ns = 0;
         match rows.first() {
-            Some(r) if r.cpu.is_some() => {
+            Some(r) => {
                 // 32 characters, then at most 32 bytes ending on a character
                 // boundary (a daemon other than ours may send any name)
                 self.top_name = sys::str_prefix(sys::ucut(&r.name, 32), 32).to_string();
                 // started from a home directory: its name can name the work
                 self.top_home = super::anon::in_home(&r.args) || super::anon::in_home(&r.name);
                 self.top_cpu = r.cpu;
-                self.top_retry_armed = false;
-                self.top_followup_at_ns = 0;
-            }
-            Some(r) => {
-                // Cold daemon baseline reply (window=0, cpu=None): keep any
-                // previously shown top process so the card does not flicker,
-                // and schedule one follow-up after the daemon's 2 s rate scan.
-                if self.top_retry_armed {
-                    self.top_retry_armed = false;
-                    self.top_followup_at_ns = sys::mono_ns() + TOP_FOLLOWUP_NS;
-                } else {
-                    self.top_name = sys::str_prefix(sys::ucut(&r.name, 32), 32).to_string();
-                    self.top_home = super::anon::in_home(&r.args) || super::anon::in_home(&r.name);
-                    self.top_cpu = None;
-                }
             }
             None => {
                 self.top_name.clear();
                 self.top_cpu = None;
-                self.top_retry_armed = false;
-                self.top_followup_at_ns = 0;
             }
         }
     }
@@ -681,6 +676,9 @@ impl Fleet {
             }
             if h.pend.is_some() {
                 t = t.min(h.pend_until_ns.saturating_sub(now));
+            }
+            if h.top_followup_at_ns != 0 {
+                t = t.min(h.top_followup_at_ns.saturating_sub(now));
             }
             // a lookup is checked for its answer every 50 ms
             if h.res.is_some() {
@@ -2103,20 +2101,30 @@ mod tests {
         f.tick();
         assert!(drain_peer(&mut peer).is_empty(), "must wait full 15 s between polls");
 
-        // A cold baseline reply (cpu = `-`) preserves existing top_name/top_cpu and
-        // arms a single follow-up after TOP_FOLLOWUP_NS.
+        // A cold baseline reply (window=0, cpu=`-` or empty) preserves existing
+        // top_name/top_cpu and arms a single follow-up after TOP_FOLLOWUP_NS.
         f.hosts[0].top_name = "old".into();
         f.hosts[0].top_cpu = Some(12.0);
-        f.hosts[0].on_top(b"sort=cpu\nwindow=0.00\n\n1\troot\t-\t100\t-\t-\t-\t-\t-\tinit\t\n");
+        f.hosts[0].on_top(b"sort=cpu\nwindow=0.00\n\n");
         assert_eq!(f.hosts[0].top_name, "old");
         assert_eq!(f.hosts[0].top_cpu, Some(12.0));
         assert!(f.hosts[0].top_followup_at_ns != 0 && !f.hosts[0].top_retry_armed);
+
+        // Follow-up deadline shortens timeout_ms() so the TUI wakes promptly.
+        f.hosts[0].top_followup_at_ns = sys::mono_ns() + 100_000_000;
+        assert!(f.timeout_ms() <= 150, "timeout_ms={}", f.timeout_ms());
 
         // Once the follow-up deadline arrives, exactly one follow-up `p` frame is sent.
         f.hosts[0].top_followup_at_ns = 1;
         f.tick();
         assert_eq!(drain_peer(&mut peer), want);
         assert_eq!(f.hosts[0].top_followup_at_ns, 0);
+
+        // Warm reply with unknown CPU (window > 0) does not trigger a cold retry.
+        f.hosts[0].top_retry_armed = true;
+        f.hosts[0].on_top(b"sort=cpu\nwindow=2.00\n\n1\troot\t-\t100\t-\t-\t-\t-\t-\tinit\t\n");
+        assert_eq!(f.hosts[0].top_followup_at_ns, 0);
+        assert_eq!(f.hosts[0].top_cpu, None);
 
         // Warm reply updates top_name/top_cpu and resets to the 15 s cadence.
         f.hosts[0].on_top(b"sort=cpu\nwindow=2.00\n\n7\tu\t88.5\t100\t-\t-\t-\t-\t-\trustc\t\n");

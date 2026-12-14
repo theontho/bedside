@@ -988,6 +988,10 @@ pub struct Scanner {
     /// pid -> power assertion codes, refreshed every ASSERTS_EVERY_NS (macOS)
     #[cfg(target_os = "macos")]
     asserts: HashMap<i32, String, sys::FastBuildHasher>,
+    /// rusage `start` of each pid in `asserts` when queried, so PID exit or
+    /// reuse between powerd refreshes invalidates stale assertions (macOS)
+    #[cfg(target_os = "macos")]
+    asserts_starts: HashMap<i32, u64, sys::FastBuildHasher>,
     #[cfg(target_os = "macos")]
     asserts_last_ns: u64,
     /// the process table, for start times and process groups at each scan (macOS)
@@ -1073,6 +1077,8 @@ impl Scanner {
             gpu_last_ns: 0,
             #[cfg(target_os = "macos")]
             asserts: HashMap::default(),
+            #[cfg(target_os = "macos")]
+            asserts_starts: HashMap::default(),
             #[cfg(target_os = "macos")]
             asserts_last_ns: 0,
             #[cfg(target_os = "macos")]
@@ -1191,6 +1197,8 @@ impl Scanner {
             self.gpu_last_ns = 0;
             self.asserts.clear();
             self.asserts.shrink_to_fit();
+            self.asserts_starts.clear();
+            self.asserts_starts.shrink_to_fit();
             self.asserts_last_ns = 0;
         }
         #[cfg(any(target_os = "linux", windows))]
@@ -1211,7 +1219,7 @@ impl Scanner {
         if self.apps.due(now_ns) {
             let scan_active = self.last_ns != 0 && now_ns.saturating_sub(self.last_ns) <= self.period_now().saturating_add(1_000_000_000);
             if !scan_active {
-                self.apps.sweep(now_ns, &mut self.helper);
+                self.apps.sweep(now_ns, &mut self.helper, &mut self.rusage);
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -1540,11 +1548,16 @@ impl Scanner {
             if have_gpu {
                 for p in &mut self.list {
                     let cur_start = self.next.get(&p.pid).map_or(0, |cur| cur.start);
-                    let pid_reused = self.gpu_prev_starts.get(&p.pid).is_some_and(|&old| old != cur_start);
-                    let pct = gpu_busy_pct(self.gpu_prev.get(&p.pid).copied(), self.gpu_now.get(&p.pid).copied(), pid_reused, gpu_dt);
+                    let prev_ns = self.gpu_prev.get(&p.pid).copied();
+                    // Rebaseline if either start time is unknown or changed, so a
+                    // PID that was unreadable during the previous GPU walk cannot
+                    // have its counter subtracted from a replacement process.
+                    let pid_reused = prev_ns.is_some() && (cur_start == 0 || self.gpu_prev_starts.get(&p.pid).is_none_or(|&old| old == 0 || old != cur_start));
+                    let pct = gpu_busy_pct(prev_ns, self.gpu_now.get(&p.pid).copied(), pid_reused, gpu_dt);
                     p.gpu = pct;
                     if let Some(g) = pct
                         && g > 0.0
+                        && cur_start != 0
                     {
                         self.gpu_rates.insert(p.pid, (cur_start, g));
                     }
@@ -1552,21 +1565,36 @@ impl Scanner {
             }
             self.gpu_prev_starts.clear();
             for &pid in self.gpu_now.keys() {
-                if let Some(cur) = self.next.get(&pid) {
+                if let Some(cur) = self.next.get(&pid)
+                    && cur.start != 0
+                {
                     self.gpu_prev_starts.insert(pid, cur.start);
                 }
             }
         } else if self.gpu_have_rates {
             for p in &mut self.list {
                 let cur_start = self.next.get(&p.pid).map_or(0, |cur| cur.start);
-                let pct = self.gpu_rates.get(&p.pid).filter(|&&(s, _)| s == cur_start).map_or(0.0, |&(_, g)| g);
+                let pct = if cur_start != 0 { self.gpu_rates.get(&p.pid).filter(|&&(s, _)| s == cur_start).map_or(0.0, |&(_, g)| g) } else { 0.0 };
                 p.gpu = Some(pct);
             }
         }
         // Power assertions are long-lived state: query powerd at most every ASSERTS_EVERY_NS.
-        if self.asserts_last_ns == 0 || now_ns.saturating_sub(self.asserts_last_ns) >= ASSERTS_EVERY_NS {
+        let fresh_asserts = self.asserts_last_ns == 0 || now_ns.saturating_sub(self.asserts_last_ns) >= ASSERTS_EVERY_NS;
+        if fresh_asserts {
             crate::appenergy::assertions(&mut self.asserts);
+            self.asserts_starts.clear();
+            for &pid in self.asserts.keys() {
+                if let Some(cur) = self.next.get(&pid)
+                    && cur.start != 0
+                {
+                    self.asserts_starts.insert(pid, cur.start);
+                }
+            }
             self.asserts_last_ns = now_ns.max(1);
+        } else if !self.asserts.is_empty() {
+            // Invalidate cached assertions if the owning process exited or its PID was reused.
+            self.asserts.retain(|pid, _| self.next.get(pid).is_some_and(|cur| cur.start != 0 && self.asserts_starts.get(pid) == Some(&cur.start)));
+            self.asserts_starts.retain(|pid, _| self.asserts.contains_key(pid));
         }
         if !self.asserts.is_empty() {
             for p in &mut self.list {
@@ -3159,6 +3187,7 @@ mod tests {
             assert_eq!(s.gpu_prev_starts.capacity(), 0);
             assert_eq!(s.gpu_rates.capacity(), 0);
             assert_eq!(s.asserts.capacity(), 0);
+            assert_eq!(s.asserts_starts.capacity(), 0);
             assert!(!s.gpu_have_prev && !s.gpu_have_rates);
             assert_eq!((s.gpu_last_ns, s.asserts_last_ns), (0, 0));
         }
@@ -3174,23 +3203,35 @@ mod tests {
         assert!(!s.apps.due(t0), "first scan should feed the due ledger");
         assert_eq!(s.gpu_last_ns, t0);
         assert_eq!(s.asserts_last_ns, t0);
-        // Scan #2 (2s later): computes first GPU rates immediately; assertions stay throttled (< 6s)
+        // Scan #2 (2s later): computes first GPU rates immediately when an
+        // IOAccelerator exists (on VMs without one, GPU stays throttled until
+        // GPU_EVERY_NS); assertions stay throttled (< 6s).
         let t1 = t0 + 2_000_000_000;
+        let had_gpu_prev = s.gpu_have_prev;
         s.scan(t1, None);
-        assert_eq!(s.gpu_last_ns, t1);
+        let gpu_after_t1 = if had_gpu_prev { t1 } else { t0 };
+        assert_eq!(s.gpu_last_ns, gpu_after_t1);
         assert_eq!(s.asserts_last_ns, t0);
         let me = std::process::id() as i32;
-        if s.gpu_have_prev {
+        if had_gpu_prev && s.gpu_have_prev {
             assert!(s.gpu_have_rates);
             assert!(s.list.iter().find(|p| p.pid == me).unwrap().gpu.is_some());
         }
-        // Scan #3 (2s after t1, < 4s GPU_EVERY_NS and < 6s ASSERTS_EVERY_NS): both throttled, GPU% retained
+        // Cached assertions are invalidated when a PID's start changes (PID reuse)
+        // before the next ASSERTS_EVERY_NS refresh.
+        s.asserts.insert(me, "sys".into());
+        s.asserts_starts.insert(me, u64::MAX);
+        // Scan #3 (2s after t1, < 4s GPU_EVERY_NS from gpu_after_t1 if had_gpu_prev,
+        // and < 6s ASSERTS_EVERY_NS): assertions stay throttled and stale entry is dropped.
         let t2 = t1 + 2_000_000_000;
         s.scan(t2, None);
-        assert_eq!(s.gpu_last_ns, t1);
         assert_eq!(s.asserts_last_ns, t0);
-        if s.gpu_have_rates {
-            assert!(s.list.iter().find(|p| p.pid == me).unwrap().gpu.is_some());
+        assert!(s.list.iter().find(|p| p.pid == me).unwrap().sleep.is_empty(), "reused PID must not inherit cached assertion");
+        if had_gpu_prev {
+            assert_eq!(s.gpu_last_ns, t1);
+            if s.gpu_have_rates {
+                assert!(s.list.iter().find(|p| p.pid == me).unwrap().gpu.is_some());
+            }
         }
         // Scan #4 (4s after t1, 6s after t0): both GPU and assertions refresh
         let t3 = t1 + GPU_EVERY_NS;
