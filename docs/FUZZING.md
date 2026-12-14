@@ -49,8 +49,8 @@ crash, hang or out-of-memory stops the run and leaves its input in
 again. Every fix gets a regression test in the normal test suite that
 reproduces the input.
 
-A run is CPU-heavy: on a shared machine, run it under `agent-coord run`
-(and `-jobs=N -workers=N` for N processes).
+A run is CPU-heavy: on a shared machine, bound parallelism with
+`-jobs=N -workers=N` (or run at lower priority with `nice`).
 
 When an input format or a seed changes, write the seeds again:
 

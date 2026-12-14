@@ -1,6 +1,6 @@
 [package]
 name = "bedside-client"
-description = "A client for the bedside system monitor's daemon: connect over its local socket or pipe, or over TCP with a token, and read live samples, history and host info"
+description = "A client for the bedside system monitor's daemon: connect over its local socket or pipe, SSH, or Noise-encrypted TCP with a token, and read live samples, history and host info"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

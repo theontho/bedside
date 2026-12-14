@@ -650,7 +650,7 @@ on Linux, net everywhere but macOS). `cpu%` is of one core (can exceed 100).
 `ri_phys_footprint`). `args` is the command line (spaces between arguments)
 and is sent where `[api] proc_args` allows: by default (`"auto"`) to
 local clients and to TCP clients that authenticated with a token over an
-session, which is always encrypted ([Encryption](#encryption)), and to no
+encrypted session ([Encryption](#encryption)), and to no
 other TCP client; `"local"`, `"all"` and `"none"` as their names say
 (docs/CONFIG.md has the table). Command lines can carry secrets, so they
 do not cross a network in the clear or go to a client that has not
@@ -918,7 +918,7 @@ as a generic error:
 |-----|---------|---------|
 | `host` | `gpu-box` | hostname |
 | `machine_id` | `e703c74a-317b-51a1-b5b2-c32f9879a681` | a stable id of the machine, the same whatever the host is called or renamed; see [Machine id](#machine-id). Absent from a machine without an id of its own, and over TCP when `auth` is `off` |
-| `version` | `0.1.0` | bedside version |
+| `version` | `0.4.0` | bedside version |
 | `build` | `dev main` | only from a development build (built from a git checkout off the release tag): `dev`, then the branch, commit or build time it was built from. `version` stays the plain version; a release sends no `build` |
 | `proto` | `4` | protocol version (also in the hello's answer, [The hello](#the-hello)) |
 | `auth` | `required` | the TCP auth mode: `required` or `off` |
@@ -1029,8 +1029,8 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `n.<if>.rxtot`, `n.<if>.txtot` | MiB | 1 | bytes received / sent since the interface came up (normally boot) |
 | `t.cpu`, `t.nvmeN`, `t.<d>`, `t.ssd`, `t.batt` | °C | 1 | |
 | `t.c.N` | °C | 1 | per logical CPU: Linux Intel coretemp "Core K" (every 5 s; absent on AMD k10temp), macOS Apple Silicon M1 SMC core keys / M2+ IOHID MTR sensors (every 10 s) |
-| `gN.u`, `gN.mu` | % | 1 | NVIDIA GPU / memory controller utilization (also Intel Mac / eGPU `IOAccelerator` `gN.u` when Apple Silicon `IOReport`/`AGXAccelerator` is absent). On [Jetson](METRICS.md#jetson-gpu-load), `gN.u` falls back to sysfs `load` (0–1000, rounded to whole percent). Without NVML, only `g0.u` is supplied by this fallback |
-| `gN.mem`, `gN.memt` | MiB | 1 | VRAM used / total (NVIDIA NVML, or Intel Mac / eGPU `IOAccelerator` `PerformanceStatistics`) |
+| `gN.u`, `gN.mu` | % | 1 | NVIDIA GPU / memory controller utilization; also Windows DXGI/D3DKMT GPUs (`gN.u`) and Intel Mac / eGPU `IOAccelerator` (`gN.u` when Apple Silicon `IOReport`/`AGXAccelerator` is absent). On [Jetson](METRICS.md#jetson-gpu-load), `gN.u` falls back to sysfs `load` (0–1000, rounded to whole percent). Without NVML, only `g0.u` is supplied by this fallback |
+| `gN.mem`, `gN.memt` | MiB | 1 | VRAM used / total (NVIDIA NVML, Windows DXGI/D3DKMT, or Intel Mac / eGPU `IOAccelerator` `PerformanceStatistics`) |
 | `gN.pw` | W | 10 | board power |
 | `gN.pl` | W | 1 | power limit (every 10 s) |
 | `gN.t` | °C | 1 | |
@@ -1067,7 +1067,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `batt.w` | W | 10 | battery power, + charging / − discharging (macOS Voltage × Amperage, Linux `power_now` or current × voltage, Windows `IOCTL_BATTERY_QUERY_STATUS` rate; every 10 s on macOS/Windows) |
 | `fan.N` | rpm | 1 | chassis fans: macOS SMC `F<N>Ac` (every 10 s), Linux hwmon fans of board/EC chips (`fanN_input`, up to 16); labels in info |
 | `t.board` | °C | 1 | hottest motherboard sensor (Super I/O, WMI or EC hwmon chips; Linux) |
-| `wifi.rssi`, `wifi.noise` | dBm | 1 | Wi-Fi signal and noise (macOS: `macos-helper` when active, else unprivileged CoreWLAN fallback, every 10 s; Linux `/proc/net/wireless`, first associated interface; Windows `wlanapi.dll` `wifi.rssi` every 10 s via `wlan_intf_opcode_rssi` or signal-quality mapping) |
+| `wifi.rssi`, `wifi.noise` | dBm | 1 | Wi-Fi signal and noise (macOS: `macos-helper` when active, else unprivileged CoreWLAN fallback, every 10 s; Linux `/proc/net/wireless`, first associated interface; Windows `wlanapi.dll` `wifi.rssi` every 10 s via location-free `wlan_intf_opcode_realtime_connection_quality`, `wlan_intf_opcode_rssi`, or signal-quality mapping) |
 | `wifi.rate` | Mb/s | 10 | Wi-Fi link rate (macOS: `macos-helper` when active, else unprivileged CoreWLAN fallback; Windows `wlanapi.dll` `ulTxRate`/`ulRxRate`, every 10 s) |
 | `thermal` | | 1 | macOS thermal pressure (0 nominal .. 4) |
 | `procs` | | 1 | every 30 s |

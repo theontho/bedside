@@ -18,7 +18,7 @@ fn main() -> Result<(), bedside_client::ConnError> {
         let s = live.next()?; // one a second
         println!("cpu {:?} %  memory {:?} MiB", s.cpu(), s.memory().map(|m| m.used));
         for (gpu, r) in s.gpus(&info) {
-            // the same fields for NVIDIA, AMD, Apple and Raspberry Pi GPUs
+            // the same fields for NVIDIA, AMD, Intel, Apple and Raspberry Pi GPUs
             println!("  {}: {:?} %, {:?}/{:?} MiB, {:?} W", gpu.name, r.usage, r.mem_used, r.mem_total, r.power);
         }
     }
@@ -186,10 +186,11 @@ local clients only (`Listening::env` says whether they were sent,
 withheld or not supported on the host).
 
 `Client::processes(SortKey::Cpu, 20)` (and `Subscription::processes()`)
-gives the host's top processes as `Process` values: rates, totals, the
-command line over the local socket, and the start time, process group and terminal foreground group, to tell a process
-from a later one with the same pid. `processes_report()` adds the
-answer's header (`Processes`).
+gives the host's top processes as `Process` values: rates, totals, per-PID
+GPU % and VRAM (`gpu_mem`), the command line over the local socket, and the
+start time, process group and terminal foreground group, to tell a process
+from a later one with the same pid. `processes_report()` adds the answer's
+header (`Processes`).
 
 `examples/remote_viewer.rs` prints a host's CPU, memory, GPUs, home
 filesystem and power once a second with the typed readings, on its own

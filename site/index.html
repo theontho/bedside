@@ -47,8 +47,8 @@
   <p class="actions"><a class="btn btn-primary" href="#install">Install</a></p>
 
   <figure class="shot shot-hero">
-    <img src="img/vitals-tui.webp" width="2032" height="1162" alt="Ten bedside terminal UIs side by side in one window, each pane a different size: a large btop-style host view, a classic-style view, the fleet view of three hosts, small and tiny panes, a phone-shaped portrait pane, a narrow sidebar and a one-line-per-metric strip" fetchpriority="high" decoding="async">
-    <figcaption>One TUI, ten pane sizes: btop style, classic style (since removed) and fleet views adapting from a full window down to a four-row strip and a phone-width column (privacy mode).</figcaption>
+    <img src="img/vitals-tui.webp" width="2032" height="1162" alt="Ten bedside terminal UIs side by side in one window, each pane a different size: a large host view, the fleet view of three hosts, small and tiny panes, a phone-shaped portrait pane, a narrow sidebar and a one-line-per-metric strip" fetchpriority="high" decoding="async">
+    <figcaption>One TUI, ten pane sizes: host and fleet views adapting from a full window down to a four-row strip and a phone-width column (privacy mode).</figcaption>
   </figure>
 
   <div class="stats" role="list">
@@ -63,33 +63,33 @@
   <div class="cols-3">
     <article class="card">
       <h3><code>bedside daemon</code></h3>
-      <p>Samples every 1 s on Linux and Windows (2 s on macOS) with zero subprocesses. Stores hourly raw chunks, daily 1-minute rollups, and weekly 15-minute rollups in CRC-checked Simple-8b columns with an fsynced WAL, under size budgets if you set them, and serves a read-only API over a local socket (a named pipe on Windows) or TCP with a token per client.</p>
+      <p>Samples every 1 s on Linux and Windows (2 s on macOS) with zero subprocesses. Stores hourly raw chunks, daily 1-minute rollups, and weekly 15-minute rollups in CRC-checked Simple-8b columns with an fsynced WAL, under an automatic disk limit you can tune, and serves a read-only Protocol 4 API over a local socket or named pipe, SSH (<code>connect --stdio</code>), or Noise-encrypted TCP with per-client tokens.</p>
     </article>
     <article class="card">
       <h3><code>bedside</code></h3>
-      <p>Draws a btop-style terminal UI from local daemons, remote daemons over TCP, or standalone sampling. Adapts from a 16-column sidebar to a multi-host fleet grid or table, with panels you pick that scroll instead of hiding, mouse/touch scroll, live-to-1-month zoom, and screenshot privacy masks.</p>
+      <p>Draws a btop-style terminal UI from local daemons, remote daemons over TCP, or standalone sampling. Adapts from a 16-column sidebar to a multi-host fleet grid or table, with panels you pick that scroll instead of hiding, mouse/touch scroll, live-to-1-year zoom, and screenshot privacy masks.</p>
     </article>
     <article class="card">
       <h3><code>summary · ports · export</code></h3>
-      <p>Queries live daemons or chunk files directly for p5/p50/p95/max percentiles, kWh and dollar cost, listening ports, CSV and JSON exports, and chunk verification via <code>fsck</code>.</p>
+      <p>Queries live daemons or chunk files directly for p5/p50/p95/max percentiles, kWh and dollar cost, listening ports, CSV and JSON exports, disk-limit planning (<code>storage</code>), chunk verification (<code>fsck</code>), and redacted diagnostic bundles (<code>report-issue</code>).</p>
     </article>
   </div>
 
   <div class="cols-3">
     <div class="card">
       <h3>Linux metrics</h3>
-      <p>Per-core CPU, frequencies, core temps, load, and PSI pressure; macOS-style memory breakdown (used/kernel/zram/cache/ZFS ARC); disks and network with Tailscale separated; every <code>hwmon</code> sensor; NVIDIA GPUs via NVML, Jetson GPU load via sysfs (verified on AGX Orin), AMD GPUs/APUs via <code>gpu_metrics</code>; RAPL package watts through a tiny capability-dropped helper.</p>
+      <p>Per-core CPU, frequencies, core temps, load, PSI pressure, and cgroup v2 container CPU/memory quotas; macOS-style memory breakdown (used/kernel/zram/cache/ZFS ARC); disks and network with Tailscale separated; every <code>hwmon</code> sensor; NVIDIA (NVML), AMD (<code>gpu_metrics</code>), Intel (<code>i915</code>/<code>xe</code>), Jetson and Raspberry Pi V3D GPUs; multi-socket RAPL and <code>amd_energy</code> watts via <code>bedside-rapl</code>.</p>
     </div>
     <div class="card">
       <h3>macOS metrics (no sudo)</h3>
-      <p>Per-core E/P cluster CPU, Activity Monitor memory split, Wi-Fi/Ethernet/Tailscale traffic, disks, IOReport CPU/GPU/ANE/DRAM power, Apple GPU unified memory, SMC whole-system and display watts, IOHID temperatures, fans, and battery health.</p>
+      <p>Per-core E/P cluster CPU, Activity Monitor memory split, Wi-Fi/Ethernet/Tailscale traffic, unprivileged CoreWLAN Wi-Fi PHY stats, disks, IOReport CPU/GPU/ANE/DRAM power and DVFS clocks, Apple Silicon AGX unified GPU memory, Intel/AMD GPU metrics (<code>IOAccelerator</code>), SMC whole-system and display watts, IOHID temperatures, fans, and battery health.</p>
     </div>
     <div class="card">
       <h3>Windows metrics (no admin)</h3>
-      <p>CPU per logical processor with the user/system split and mean clock, a Unix-style load average computed from runnable threads, Task Manager's memory split with page files as swap, disk I/O per physical disk, space per drive, Ethernet/Wi-Fi/Tailscale traffic, and battery. No temperatures or power: Windows only exposes them to drivers or administrators.</p>
+      <p>Per-core CPU, Unix-style load average, Task Manager memory split, physical disk I/O, NVMe/SATA drive temperatures, location-free Wi-Fi signal and link rate, NVIDIA GPUs via NVML and AMD/Intel/virtual GPUs via DXGI/D3DKMT, battery details and sensors panel, plus optional headless Windows Service mode (<code>--system</code>). CPU/chassis temps and CPU watts still require kernel drivers or admin on Windows.</p>
     </div>
   </div>
-  <p class="note-line">Per-process CPU, memory, disk, network (macOS), GPU and energy are read only while a TUI requests them and never stored.</p>
+  <p class="note-line">Per-process CPU, memory, disk, network (macOS), energy, GPU % and VRAM (NVML, Linux DRM <code>fdinfo</code>, Apple GPU) are read only on demand and never stored.</p>
 </section>
 
 <section id="features" aria-labelledby="features-h">
@@ -101,11 +101,11 @@
     </article>
     <article class="card">
       <h3>Secure by default</h3>
-      <p>The local socket admits only your user. A TCP listener reachable from the network needs per-client tokens, which key an encrypted session (a Noise handshake, then ChaCha20-Poly1305), unless you turn them off in writing; or keep TCP on loopback and reach it through an SSH tunnel. <a href="https://github.com/theontho/bedside/blob/main/docs/SECURITY.md">Security docs</a></p>
+      <p>The local socket or named pipe admits only your user (or Administrators for a <code>--system</code> Windows Service). A TCP listener reachable from the network needs per-client tokens, which key a Noise-encrypted session (ChaCha20-Poly1305); or skip TCP altogether and reach a host via <code>ssh HOST bedside connect --stdio</code>. <a href="https://github.com/theontho/bedside/blob/main/docs/SECURITY.md">Security docs</a></p>
     </article>
     <article class="card">
       <h3>Build what you need</h3>
-      <p>Cargo features leave out the TUI, the network, the store or the history collector; <code>bedside-lite</code>, a daemon-only release build, is less than half the size. <code>bedside-client</code> and <code>bedside-proto</code> on crates.io let your own programs read a daemon. <a href="https://github.com/theontho/bedside/blob/main/docs/FEATURES.md">Features docs</a></p>
+      <p>Four Cargo features (<code>tui</code>, <code>net</code>, <code>storage</code>, <code>collector</code>) leave out anything you do not need; <code>bedside-lite</code> (<code>storage,net</code>) is a smaller daemon-only release build. <code>bedside-client</code> and <code>bedside-proto</code> on crates.io let your own programs read a daemon. <a href="https://github.com/theontho/bedside/blob/main/docs/FEATURES.md">Features docs</a></p>
     </article>
   </div>
 </section>
@@ -154,7 +154,7 @@ printf '\n[bedside]\nServer = https://theontho.github.io/bedside/arch/$arch\n' \
 sudo pacman -Sy bedside-bin</code></pre>
     </div>
   </div>
-  <p class="small muted">The Linux packages need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, current Fedora and Arch) and run the daemon with <code>systemctl --user enable --now bedside</code>; with Homebrew, <code>brew services start bedside</code>. Archives for every platform are on the <a href="https://github.com/theontho/bedside/releases/latest">releases page</a>.</p>
+  <p class="small muted">The Linux packages need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, current Fedora and Arch) and run the daemon with <code>systemctl --user enable --now bedside</code>; with Homebrew, <code>brew services start bedside</code>; on Windows, <a href="https://github.com/theontho/bedside/blob/main/INSTALL.md">install.ps1</a> and winget are also supported (<code>.\install.ps1 -Service -System</code> for a headless Windows Service). Archives for every platform are on the <a href="https://github.com/theontho/bedside/releases/latest">releases page</a>.</p>
   <p class="small muted">On Omarchy, use the Arch commands, then add bedside to the launcher with Super + Space → Install → TUI and the command <code>bedside</code>.</p>
 
   <div class="cols-2">
@@ -168,12 +168,13 @@ sudo setcap cap_dac_read_search=ep ~/.local/bin/bedside-rapl</code></pre>
     </div>
     <div>
       <h3>Everyday commands</h3>
-      <pre class="code-block"><code>bedside service enable         # run the daemon (systemd, launchd, Task Scheduler)
+      <pre class="code-block"><code>bedside service enable         # user service (or --system for Windows Service)
 bedside                        # live TUI (local daemon or standalone)
 bedside --fleet                # all hosts in ~/.config/bedside/config.toml
 bedside summary --since 7d     # percentiles, threshold time, kWh, cost
 bedside ports                  # listening TCP and UDP sockets
-bedside export --since 1d --csv</code></pre>
+bedside export --since 1d --csv
+bedside report-issue           # redacted diagnostic bundle for bug reports</code></pre>
     </div>
   </div>
   <p class="small muted">Shortcuts: <code>?</code> keys and options, <code>+/-</code> zoom (live to 1 year), <code>h/l</code> scroll history, <code>tab</code> next host, <code>f</code> fleet (<code>1-9</code> opens a host), <code>1-8</code> panels, <code>p</code> privacy. Docs: <a href="https://github.com/theontho/bedside/blob/main/README.md">README</a>, <a href="https://github.com/theontho/bedside/blob/main/docs/CONFIG.md">configuration</a>, <a href="https://github.com/theontho/bedside/blob/main/docs/CLI.md">commands</a>, <a href="https://github.com/theontho/bedside/blob/main/docs/FORMAT.md">storage format</a> and <a href="https://github.com/theontho/bedside/blob/main/docs/PROTOCOL.md">wire protocol</a>.</p>

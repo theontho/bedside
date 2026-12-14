@@ -10,7 +10,7 @@
 //! dependency but `libc` (Unix). A third way in needs neither TCP nor a
 //! token: a command that carries the protocol on its standard input and
 //! output, such as `ssh HOST bedside connect --stdio`
-//! ([`Client::over_command`]).
+//! ([`Client::over_ssh`], [`Client::over_command`]).
 //!
 //! # Example
 //!

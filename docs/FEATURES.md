@@ -1,6 +1,7 @@
 # Cargo features
 
-bedside builds with every feature by default, so `cargo build` and
+bedside has four optional Cargo features (`tui`, `net`, `storage` and
+`collector`), all enabled by default, so `cargo build` and
 `cargo install bedside` give the full program. To leave parts out, build with
 `--no-default-features` and list the ones to keep:
 
@@ -22,8 +23,9 @@ with its on-disk history and the TCP API (encrypted with tokens)
 | `collector` | The history collector (`src/collector`, `[collector]`, docs/COLLECTOR.md): a daemon pulls other hosts' history into its store, and `summary`/`export --host` and the fleet view read that copy when a host does not answer. Needs `storage` (turns it on); TCP hosts need `net` too, ssh hosts do not. Off at run time unless configured |
 
 Without any feature, bedside is the collector and daemon with its local API
-(Unix socket, or a named pipe on Windows), plus `status`, `reload`, `show`, `tail`,
-`summary`, `export`, `ports`, `service` and `connect --stdio`. The local API
+(Unix socket, or a named pipe on Windows), plus `status`, `reload`, `show`,
+`tail`, `summary`, `export`, `ports`, `service`, `report-issue` and
+`connect --stdio`. The local API
 is always built: `ssh HOST bedside connect --stdio` works in every build.
 Like the process list (`p`), the listening-sockets request (`t`, `bedside
 ports`) is part of that core in every build: it has no dependency and
@@ -39,9 +41,8 @@ building a fresh clone with its own rustc: the Mac (M1 Pro, 10 cores, rustc
 1.96.1), gpu-box (x86_64, 12 cores, 1.99.1), nas (AMD APU, 8 cores, 1.96.1)
 and rpi4-hermes (Raspberry Pi 4, aarch64, 4 cores, 1.100.1, built natively).
 These are shared, busy machines; the load averages are given with each
-table. Builds ran with `-j 4` (on the Mac and the Linux PCs inside a
-4-core `agent-coord` lease, which runs them at nice 19; the Pi has no
-agent-coord and was otherwise idle).
+table. Builds ran with `-j 4` (capped to 4 cores at nice 19 on the Mac and
+the Linux PCs; the Pi was otherwise idle).
 
 Release binary (`target/release/bedside`, stripped), MB:
 

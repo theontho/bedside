@@ -11,9 +11,11 @@ are narrow and read-only; INSTALL.md).
 ## The local socket
 
 The CLI and the TUI reach the local daemon through a Unix socket, or on
-Windows through a named pipe, `\\.\pipe\bedside-<your SID>`, that only your
-account (and SYSTEM) can open and that refuses other machines; a client
-checks the pipe belongs to you before it sends anything.
+Windows through a named pipe, `\\.\pipe\bedside-<your SID>` (or
+`\\.\pipe\bedside-system` for a `--system` Windows Service, restricted to
+Administrators and SYSTEM), that only your account (and SYSTEM) can open
+and that refuses other machines; a client checks the pipe belongs to you
+before it sends anything.
 
 The socket is mode 0600 in a directory created mode 0700 (more below).
 

@@ -1,24 +1,26 @@
 # <img src="docs/bedside.svg" width="48" height="48" alt="" align="top"> bedside
 
-![bedside in ten pane sizes at once: btop style, classic style (since removed) and fleet views, from a full window down to a phone-width column, a narrow sidebar and a bottom strip](docs/screenshot.png)
+![bedside in ten pane sizes at once: host and fleet views, from a full window down to a phone-width column, a narrow sidebar and a bottom strip](docs/screenshot.png)
 
 A small native system monitor with history for Linux, macOS and Windows,
-written in Rust. One binary of about 2.7–3.6 MB has three parts:
+written in Rust. One binary of about 2.4–3.4 MB has three parts:
 
 - **`bedside daemon`** samples the machine every second (every 2 s on
   macOS) without spawning a process per sample, and keeps the samples in a
   compact columnar time-series store: raw data for 30 days, 1-minute
   rollups for 2 years and 15-minute rollups for 10 years at least, under
   a size limit it picks for the machine (a limit, not reserved; spare
-  room under it keeps history longer). It serves a read-only API on a local socket and,
-  if you ask for it, over TCP with a token per client.
+  room under it keeps history longer). It serves a read-only Protocol 4
+  API on a local socket or named pipe, over SSH (`connect --stdio`), and,
+  if you ask for it, over Noise-encrypted TCP with a token per client.
 - **`bedside`** is a terminal UI in the style of
   [btop](https://github.com/aristocratos/btop). It reads the local daemon
   or a remote one, and samples by itself when none runs. It zooms from live
   to a year with scrollback and shows many hosts at once in a fleet view.
-- **`bedside show | tail | summary | export | ports | status | fsck`**
-  report on the stored data, for people and for scripts and agents
-  (`--json`, `--csv`).
+- **`bedside show | tail | summary | export | ports | storage | status | fsck | report-issue`**
+  query stored history and live state for people and scripts (`--json`,
+  `--csv`), manage disk limits, verify chunks, and collect redacted
+  hardware/diagnostic bundles.
 
 It needs no root and no service beyond its own daemon; its dependencies
 are `libc`, `getrandom` and, for the encrypted TCP API, `snow` and `sha2`.
@@ -42,15 +44,17 @@ q quits · live · +/- zoom · ←→ scroll · tab host · 1s
 brew install theontho/tap/bedside           # macOS and Linux (Homebrew)
 cargo install bedside                       # any platform, builds from source
 scoop bucket add theontho https://github.com/theontho/scoop-bucket
-scoop install bedside                       # Windows (Scoop)
+scoop install bedside                       # Windows (Scoop; also winget & install.ps1)
 ```
 
 Linux also has signed apt, dnf and pacman repositories, and every
 [release](https://github.com/theontho/bedside/releases) has archives for
-macOS, Linux and Windows, plus `bedside-lite`, a daemon-only build less
-than half the size for headless machines. [INSTALL.md](INSTALL.md) has the
-commands, building from source, the optional helpers for CPU power on
-Linux and all users' processes on macOS, and the Raspberry Pi notes.
+macOS, Linux and Windows, plus `bedside-lite` (`--features storage,net`),
+a smaller daemon-only build (~1.7–2.4 MB) for headless machines.
+[INSTALL.md](INSTALL.md) has the commands, `install.ps1` and headless
+Windows Service mode (`--system`), building from source, the optional
+helpers for CPU power on Linux and all-UID processes on macOS, and
+Raspberry Pi notes.
 
 ## Quick start
 
@@ -70,15 +74,33 @@ names for screenshots and `q` quits. Set `price_per_kwh` in
 ## The views
 
 - **The host view** of one machine: CPU (per core, with the GPU mirrored
-  below), memory, disks, network, power, processes, sensors and GPUs, in
-  boxes you turn on and off with `1`–`8`. The layout adapts from a wide
-  window to a phone-width column or a one-line strip; when the boxes need
-  more rows than the window has, the page scrolls. Mouse and touch work.
+  below), memory, disks, network, power, processes (including cross-platform
+  per-PID GPU % and VRAM), sensors and GPUs, in boxes you turn on and off
+  with `1`–`8`. The layout adapts from a wide window to a phone-width
+  column or a one-line strip; when the boxes need more rows than the window
+  has, the page scrolls. Mouse and touch work.
 - **The fleet view** (`f`): every host at once, as cards or as a table
   with one line per host, sorted and filtered as you like, and a period
   view (`e`) of energy and cost per host.
-- **The storage page** (`S` in `?`): per-tier disk use, retention and
-  budget settings.
+- **The ports view** (`b`) and **the storage page** (`S` in `?`):
+  listening TCP/UDP sockets with owning processes, and per-tier disk use,
+  retention and budget settings.
+
+### Platforms
+
+- **Linux**: per-core CPU, PSI pressure, RAPL/`amd_energy` power (directly
+  or via `bedside-rapl`), NVIDIA (NVML), AMD (`gpu_metrics`), Intel
+  (`i915`/`xe`), Jetson and Raspberry Pi V3D GPUs, ZFS ARC, every `hwmon`
+  sensor, and cgroup v2 container CPU/memory quota awareness.
+- **macOS** (no sudo): Apple Silicon E/P clusters, IOReport power and DVFS
+  clocks, SMC whole-system and display watts, AGX unified GPU memory,
+  Intel/AMD GPU support (`IOAccelerator`), unprivileged CoreWLAN Wi-Fi PHY
+  stats, Activity Monitor memory split, and battery health.
+- **Windows** (no admin): per-core CPU, Unix-style load average, Task
+  Manager memory split, NVIDIA (NVML) and AMD/Intel/virtual (DXGI/D3DKMT)
+  GPUs, NVMe/SATA drive temperatures, location-free Wi-Fi stats, battery
+  details, plus optional headless Windows Service mode (`bedside service
+  enable --system`).
 
 [docs/TUI.md](docs/TUI.md) has every key and the layout rules;
 [docs/METRICS.md](docs/METRICS.md) lists what is measured on each system,
@@ -136,8 +158,8 @@ each feature set):
 
 - [INSTALL.md](INSTALL.md): installing, building, the service, the
   optional helpers.
-- [docs/CLI.md](docs/CLI.md): every command, and how agents should use
-  them.
+- [docs/CLI.md](docs/CLI.md): every command, scripting, SSH transport, and
+  `bedside report-issue` diagnostic bundles.
 - [docs/TUI.md](docs/TUI.md): the views, keys, layout, colours, mouse and
   privacy.
 - [docs/METRICS.md](docs/METRICS.md): what is measured on Linux, macOS and
