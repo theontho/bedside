@@ -230,6 +230,26 @@ pub fn list_chunks(dir: &Path) -> Vec<i64> {
     v
 }
 
+/// Fallible chunk listing: returns `Ok(Vec::new())` when `dir` does not exist
+/// yet, and `Err` if opening or reading `dir` fails so callers avoid caching an
+/// incomplete listing.
+fn try_list_chunks(dir: &Path) -> io::Result<Vec<i64>> {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut v = Vec::new();
+    for entry in rd {
+        let entry = entry?;
+        if let Some(s) = entry.file_name().to_str().and_then(parse_chunk_name) {
+            v.push(s);
+        }
+    }
+    v.sort_unstable();
+    Ok(v)
+}
+
 pub fn read_chunk(dir: &Path, start: i64) -> io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     read_chunk_into(dir, start, &mut buf)?;
@@ -261,11 +281,47 @@ fn entries_of(data: &[u8]) -> ChunkReader<'_> {
     ChunkReader::open_header(&data[..data.len() - 4]).expect("validated by old_rollup")
 }
 
-/// The first raw series named `name` not yet merged; marks it merged.
-fn take_raw(raw: &[RawSeries], used: &mut [bool], name: &str) -> Option<usize> {
-    let i = (0..raw.len()).find(|&i| !used[i] && raw[i].name == name)?;
-    used[i] = true;
-    Some(i)
+/// O(1) first-unused index lookup by series name, preserving duplicate-name order.
+struct NameIndex<'a> {
+    head: std::collections::HashMap<&'a str, usize, sys::FastBuildHasher>,
+    next: Vec<usize>,
+    used: Vec<bool>,
+}
+
+impl<'a> NameIndex<'a> {
+    fn new<I>(names: I, len: usize) -> Self
+    where
+        I: DoubleEndedIterator<Item = &'a str> + ExactSizeIterator,
+    {
+        let mut head = std::collections::HashMap::with_capacity_and_hasher(len, sys::FastBuildHasher::default());
+        let mut next = vec![usize::MAX; len];
+        for (i, name) in names.enumerate().rev() {
+            if let Some(prev) = head.insert(name, i) {
+                next[i] = prev;
+            }
+        }
+        NameIndex { head, next, used: vec![false; len] }
+    }
+
+    fn peek(&self, name: &str) -> Option<usize> {
+        self.head.get(name).copied()
+    }
+
+    fn consume(&mut self, name: &str) -> Option<usize> {
+        let i = self.head.get(name).copied()?;
+        self.used[i] = true;
+        let nxt = self.next[i];
+        if nxt != usize::MAX {
+            *self.head.get_mut(name).expect("present") = nxt;
+        } else {
+            self.head.remove(name);
+        }
+        Some(i)
+    }
+
+    fn is_used(&self, i: usize) -> bool {
+        self.used[i]
+    }
 }
 
 /// One raw series as input to rollups (slots at the raw interval).
@@ -370,27 +426,29 @@ pub fn rollup_into(scratch: &mut Scratch, root: &Path, tier: &Tier, raw_start: i
     let mut w = ChunkWriter::new(Kind::Rollup, cstart, tier.interval, slots as u32);
     let mut cols = Cols::new(slots);
     let mut u = Vec::new();
-    let mut used = vec![false; raw.len()];
-    if let Some(d) = &old_data {
+    let mut index = old_data.as_ref().map(|_| NameIndex::new(raw.iter().map(|r| r.name), raw.len()));
+    if let (Some(d), Some(idx)) = (&old_data, &mut index) {
         let mut o = entries_of(d);
         while let Ok(Some(e)) = o.next_entry() {
-            if decode_entry(&e, &mut cols.buf, slots, &mut u).is_err() {
-                continue;
-            }
-            // a series the raw window adds nothing to keeps its buckets, so
-            // its encoded columns are copied rather than encoded again (the
-            // decode above still drops an entry that does not decode)
-            match take_raw(raw, &mut used, &e.name) {
+            match idx.peek(&e.name) {
                 Some(i) if raw[i].vals.iter().any(|&v| v != MISSING) => {
+                    if decode_entry(&e, &mut cols.buf, slots, &mut u).is_err() {
+                        continue;
+                    }
+                    idx.consume(&e.name);
                     bucketize(&mut cols, cstart, tier.interval, raw[i].vals, raw_start, raw_interval, e.scale, raw[i].scale);
                     w.add_series(scratch, &e.name, e.scale, &cols.refs())?;
                 }
-                _ => w.add_encoded(&e.name, e.scale, e.body),
+                Some(_) => {
+                    idx.consume(&e.name);
+                    w.add_encoded(&e.name, e.scale, e.body);
+                }
+                None => w.add_encoded(&e.name, e.scale, e.body),
             }
         }
     }
     for (i, rs) in raw.iter().enumerate() {
-        if used[i] || rs.vals.iter().all(|&v| v == MISSING) {
+        if index.as_ref().is_some_and(|idx| idx.is_used(i)) || rs.vals.iter().all(|&v| v == MISSING) {
             continue;
         }
         cols.buf.fill(MISSING);
@@ -443,21 +501,21 @@ pub fn merge_pulled(scratch: &mut Scratch, root: &Path, tier: &Tier, cstart: i64
     let mut w = ChunkWriter::new(Kind::Rollup, cstart, tier.interval, slots as u32);
     let mut cols = Cols::new(slots);
     let mut u = Vec::new();
-    let mut used = vec![false; pulled.len()];
-    if let Some(d) = &old_data {
+    let mut index = old_data.as_ref().map(|_| NameIndex::new(pulled.iter().map(|p| p.name), pulled.len()));
+    if let (Some(d), Some(idx)) = (&old_data, &mut index) {
         let mut o = entries_of(d);
         while let Ok(Some(e)) = o.next_entry() {
-            if decode_entry(&e, &mut cols.buf, slots, &mut u).is_err() {
-                continue;
-            }
-            match (0..pulled.len()).find(|&i| !used[i] && pulled[i].name == e.name) {
+            match idx.peek(&e.name) {
                 Some(i) if has_data(&pulled[i]) => {
-                    used[i] = true;
+                    if decode_entry(&e, &mut cols.buf, slots, &mut u).is_err() {
+                        continue;
+                    }
+                    idx.consume(&e.name);
                     fill_pulled(&mut cols, &pulled[i], e.scale.max(1));
                     w.add_series(scratch, &e.name, e.scale, &cols.refs())?;
                 }
-                Some(i) => {
-                    used[i] = true;
+                Some(_) => {
+                    idx.consume(&e.name);
                     w.add_encoded(&e.name, e.scale, e.body);
                 }
                 None => w.add_encoded(&e.name, e.scale, e.body),
@@ -465,7 +523,7 @@ pub fn merge_pulled(scratch: &mut Scratch, root: &Path, tier: &Tier, cstart: i64
         }
     }
     for (i, p) in pulled.iter().enumerate() {
-        if used[i] || !has_data(p) {
+        if index.as_ref().is_some_and(|idx| idx.is_used(i)) || !has_data(p) {
             continue;
         }
         cols.buf.fill(MISSING);
@@ -545,7 +603,7 @@ pub fn pick_tier(tiers: &Tiers, start: i64, step: u32, now: i64) -> Tier {
 pub struct FileQuerySession {
     dir: PathBuf,
     tier: Tier,
-    chunks: Vec<i64>,
+    chunks: Option<std::sync::Arc<[i64]>>,
     cursor: usize,
     name_idx: Option<std::collections::HashMap<String, usize, sys::FastBuildHasher>>,
     cols: Vec<i64>,
@@ -558,7 +616,6 @@ pub struct FileQuerySession {
 impl FileQuerySession {
     pub fn new(root: &Path, tier: Tier, names: &[&str]) -> Self {
         let dir = tier_dir(root, tier.name);
-        let chunks = list_chunks(&dir);
         let name_idx = if names.len() > 8 {
             let mut m = std::collections::HashMap::with_capacity_and_hasher(names.len(), sys::FastBuildHasher::default());
             for (i, &n) in names.iter().enumerate() {
@@ -568,7 +625,7 @@ impl FileQuerySession {
         } else {
             None
         };
-        FileQuerySession { dir, tier, chunks, cursor: 0, name_idx, cols: Vec::new(), u: Vec::new(), file_buf: Vec::new(), matches: Vec::new() }
+        FileQuerySession { dir, tier, chunks: None, cursor: 0, name_idx, cols: Vec::new(), u: Vec::new(), file_buf: Vec::new(), matches: Vec::new() }
     }
 
     /// Fill `res` from the chunk files, reading and decoding each one.
@@ -588,14 +645,24 @@ impl FileQuerySession {
         if res.nb == 0 || res.series.is_empty() {
             return;
         }
+        let chunks = match &self.chunks {
+            Some(c) => std::sync::Arc::clone(c),
+            None => {
+                let c: std::sync::Arc<[i64]> = match cache.as_deref_mut() {
+                    Some(c) => c.tier_chunks(&self.dir),
+                    None => list_chunks(&self.dir).into(),
+                };
+                self.chunks = Some(std::sync::Arc::clone(&c));
+                c
+            }
+        };
         let end = res.end();
         let chunk_secs = self.tier.chunk_secs as i64;
         // Advance cursor past chunks that end at or before res.start (ascending queries).
-        while self.cursor < self.chunks.len() && self.chunks[self.cursor].saturating_add(chunk_secs) <= res.start {
+        while self.cursor < chunks.len() && chunks[self.cursor].saturating_add(chunk_secs) <= res.start {
             self.cursor += 1;
         }
-        for ci in self.cursor..self.chunks.len() {
-            let s = self.chunks[ci];
+        for &s in &chunks[self.cursor..] {
             if s >= end {
                 break;
             }
@@ -986,10 +1053,13 @@ pub const CACHE_IDLE_TTL_NS: u64 = 5 * 60 * 1_000_000_000;
 /// keeps the chunks it read first instead of cycling through all of them.
 ///
 /// Valid while the generation stays what `begin` saw last (the daemon's own
-/// writes go through `changed`), and each chunk while its file keeps the
-/// length and modification time it was read with.
+/// writes go through `changed`); when `generation` is absent or unknown, each
+/// chunk is also checked against its file's length and modification time.
 pub struct ChunkCache {
     map: std::collections::HashMap<PathBuf, CachedChunk>,
+    /// Sorted chunk start times per tier directory, valid while `seen` holds a
+    /// present generation (`Some(Some(_))`).
+    tier_chunks: Vec<(PathBuf, std::sync::Arc<[i64]>)>,
     bytes: usize,
     cap: usize,
     /// queries begun; a chunk's `used` is the last one that read it
@@ -999,6 +1069,12 @@ pub struct ChunkCache {
     seen: Option<Generation>,
     pub hits: u64,
     pub misses: u64,
+    #[cfg(test)]
+    tier_list_hits: u64,
+    #[cfg(test)]
+    tier_list_misses: u64,
+    #[cfg(test)]
+    chunk_stats: u64,
 }
 
 struct CachedChunk {
@@ -1101,7 +1177,22 @@ impl CachedChunk {
 
 impl ChunkCache {
     pub fn new(cap: usize) -> Self {
-        ChunkCache { map: Default::default(), bytes: 0, cap, tick: 0, seen: None, hits: 0, misses: 0 }
+        ChunkCache {
+            map: Default::default(),
+            tier_chunks: Vec::new(),
+            bytes: 0,
+            cap,
+            tick: 0,
+            seen: None,
+            hits: 0,
+            misses: 0,
+            #[cfg(test)]
+            tier_list_hits: 0,
+            #[cfg(test)]
+            tier_list_misses: 0,
+            #[cfg(test)]
+            chunk_stats: 0,
+        }
     }
 
     /// Memory held (bytes).
@@ -1112,6 +1203,7 @@ impl ChunkCache {
 
     pub fn clear(&mut self) {
         self.map.clear();
+        self.tier_chunks.clear();
         self.bytes = 0;
     }
 
@@ -1128,8 +1220,14 @@ impl ChunkCache {
                 true
             }
         });
-        if self.map.is_empty() && self.map.capacity() > 0 {
-            self.map.shrink_to_fit();
+        if self.map.is_empty() {
+            if self.map.capacity() > 0 {
+                self.map.shrink_to_fit();
+            }
+            if before > 0 && !self.tier_chunks.is_empty() {
+                self.tier_chunks.clear();
+                self.tier_chunks.shrink_to_fit();
+            }
         }
         before - self.bytes
     }
@@ -1154,6 +1252,7 @@ impl ChunkCache {
                 self.bytes -= c.bytes;
             }
         }
+        self.tier_chunks.clear();
         let len = |g: Generation| g.map_or(0, |(n, _)| n);
         self.seen = match (self.seen, bump_generation(root)) {
             // nobody else appended since `begin` saw `before`
@@ -1166,20 +1265,62 @@ impl ChunkCache {
         };
     }
 
-    /// Whether `path` is cached and unchanged (one stat); marks it read by
-    /// this query.
+    /// Sorted chunk start times for tier directory `dir`. Cached across
+    /// queries while `generation` is present and unchanged (only when directory
+    /// enumeration succeeds); falls back to `list_chunks` when `generation` is
+    /// absent or unknown.
+    fn tier_chunks(&mut self, dir: &Path) -> std::sync::Arc<[i64]> {
+        if !matches!(self.seen, Some(Some(_))) {
+            #[cfg(test)]
+            {
+                self.tier_list_misses += 1;
+            }
+            return list_chunks(dir).into();
+        }
+        if let Some((_, chunks)) = self.tier_chunks.iter().find(|(d, _)| d == dir) {
+            #[cfg(test)]
+            {
+                self.tier_list_hits += 1;
+            }
+            return std::sync::Arc::clone(chunks);
+        }
+        #[cfg(test)]
+        {
+            self.tier_list_misses += 1;
+        }
+        match try_list_chunks(dir) {
+            Ok(v) => {
+                let chunks: std::sync::Arc<[i64]> = v.into();
+                self.tier_chunks.push((dir.to_path_buf(), std::sync::Arc::clone(&chunks)));
+                chunks
+            }
+            Err(_) => std::sync::Arc::from([]),
+        }
+    }
+
+    /// Whether `path` is cached and unchanged; marks it read by this query.
+    /// Trusts `generation` without a per-file `stat()` when `generation` is
+    /// present and matched at `begin`; otherwise falls back to checking
+    /// file length and modification time.
     fn lookup(&mut self, path: &Path) -> bool {
+        let trust_generation = matches!(self.seen, Some(Some(_)));
         let Some(c) = self.map.get_mut(path) else {
             self.misses += 1;
             return false;
         };
-        let now = std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
-        if now != Some(c.stamp) {
-            let b = c.bytes;
-            self.map.remove(path);
-            self.bytes -= b;
-            self.misses += 1;
-            return false;
+        if !trust_generation {
+            #[cfg(test)]
+            {
+                self.chunk_stats += 1;
+            }
+            let now = std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
+            if now != Some(c.stamp) {
+                let b = c.bytes;
+                self.map.remove(path);
+                self.bytes -= b;
+                self.misses += 1;
+                return false;
+            }
         }
         c.used = self.tick;
         c.last_used_ns = sys::mono_ns();
@@ -1693,22 +1834,26 @@ mod tests {
         assert_eq!(max(&mut cache), 100);
         assert_eq!(max(&mut cache), 100);
         assert!(cache.bytes() > 0);
+        // without a `generation` file, a rewrite is caught by the file's
+        // changed modification time
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        write(&mut s, 150);
+        assert_eq!(max(&mut cache), 150);
         // another process rewrites the chunk and counts it: all is dropped
         write(&mut s, 200);
         bump_generation(root).unwrap();
         cache.begin(root);
         assert_eq!(cache.bytes(), 0, "the generation changed");
         assert_eq!(max(&mut cache), 200);
-        // one that does not count it (an older bedside) is caught by the
-        // file's changed modification time
-        std::thread::sleep(std::time::Duration::from_millis(5));
         write(&mut s, 300);
+        bump_generation(root).unwrap();
         assert_eq!(max(&mut cache), 300);
         assert_same(&cached_query(root, &m1, &["x"], day, day + 86400, 60, &mut cache), &uncached_query(root, &m1, &["x"], day, day + 86400, 60), "after");
         // a writer of this process forgets what it wrote and keeps the rest
         let day2 = day + 86400;
         let vals = vec![7; 3600];
         rollup_into(&mut s, root, &m1, day2, 1, &[RawSeries { name: "x", scale: 1, vals: &vals }]).unwrap();
+        bump_generation(root).unwrap();
         let _ = cached_query(root, &m1, &["x"], day, day + 2 * 86400, 60, &mut cache);
         let len = |r: &Path| generation(r).map_or(0, |g| g.0);
         let g0 = len(root);
@@ -1997,5 +2142,302 @@ mod tests {
 
         // Smoke test platform heap release helper
         sys::release_heap();
+    }
+
+    #[test]
+    fn tier_chunk_list_caches_per_generation_and_falls_back_when_absent() {
+        let root = TmpDir::new("qtierlist");
+        let root = &root.0;
+        let tiers = Tiers::default();
+        let mut s = Scratch::new();
+        let day: i64 = 1_796_515_200;
+
+        let write_raw = |s: &mut Scratch, start: i64, val: i64| {
+            let dir = tier_dir(root, "raw");
+            sys::mkdirp(&dir).unwrap();
+            let vals = vec![val; 3600];
+            let mut w = ChunkWriter::new(Kind::Raw, start, 1, 3600);
+            w.add_series(s, "x", 1, &[&vals]).unwrap();
+            sys::write_atomic(&dir, &chunk_name(start), &w.finish()).unwrap();
+        };
+        let write_m1 = |s: &mut Scratch, start: i64, val: i64| {
+            let vals = vec![val; 3600];
+            rollup_into(s, root, &tiers.m1, start, 1, &[RawSeries { name: "x", scale: 1, vals: &vals }]).unwrap();
+        };
+
+        write_raw(&mut s, day, 10);
+        write_m1(&mut s, day, 10);
+
+        let mut cache = ChunkCache::new(CACHE_BYTES);
+        // Without `generation`, every query falls back to `list_chunks()` (0 tier_list_hits).
+        let r0 = cached_query(root, &tiers.raw, &["x"], day, day + 3 * 3600, 3600, &mut cache);
+        assert_eq!(r0.series[0].aggs[0].max, 10);
+        assert_eq!((cache.tier_list_hits, cache.tier_list_misses), (0, 1));
+        assert!(cache.tier_chunks.is_empty());
+
+        // Adding another raw chunk without `generation` is immediately visible on next query.
+        write_raw(&mut s, day + 3600, 20);
+        let r1 = cached_query(root, &tiers.raw, &["x"], day, day + 3 * 3600, 3600, &mut cache);
+        assert_eq!(r1.series[0].aggs[1].max, 20);
+        assert_eq!((cache.tier_list_hits, cache.tier_list_misses), (0, 2));
+        assert!(cache.tier_chunks.is_empty());
+
+        // Create `generation`: first query per tier populates cache, subsequent queries hit it.
+        bump_generation(root).unwrap();
+        let _ = cached_query(root, &tiers.raw, &["x"], day, day + 3 * 3600, 3600, &mut cache);
+        let _ = cached_query(root, &tiers.m1, &["x"], day, day + 86400, 3600, &mut cache);
+        assert_eq!((cache.tier_list_hits, cache.tier_list_misses), (0, 4));
+        assert_eq!(cache.tier_chunks.len(), 2);
+
+        let _ = cached_query(root, &tiers.raw, &["x"], day, day + 3 * 3600, 3600, &mut cache);
+        let _ = cached_query(root, &tiers.m1, &["x"], day, day + 86400, 3600, &mut cache);
+        assert_eq!((cache.tier_list_hits, cache.tier_list_misses), (2, 4));
+
+        // Writing a new raw chunk WITHOUT bumping `generation` keeps using the cached list.
+        write_raw(&mut s, day + 2 * 3600, 30);
+        let r2 = cached_query(root, &tiers.raw, &["x"], day, day + 3 * 3600, 3600, &mut cache);
+        assert_eq!(r2.series[0].aggs[2].n, 0, "cached tier list did not re-read dir before generation bump");
+        assert_eq!((cache.tier_list_hits, cache.tier_list_misses), (3, 4));
+
+        // Bumping `generation` invalidates the cached tier list and reveals the new chunk.
+        bump_generation(root).unwrap();
+        let r3 = cached_query(root, &tiers.raw, &["x"], day, day + 3 * 3600, 3600, &mut cache);
+        assert_eq!(r3.series[0].aggs[2].max, 30);
+        assert_eq!((cache.tier_list_hits, cache.tier_list_misses), (3, 5));
+
+        // `changed()` also invalidates cached tier lists so newly added chunks are discovered.
+        write_raw(&mut s, day + 3 * 3600, 40);
+        cache.changed(root, &[tier_dir(root, "raw").join(chunk_name(day + 3 * 3600))]);
+        assert!(cache.tier_chunks.is_empty());
+        let r4 = cached_query(root, &tiers.raw, &["x"], day, day + 4 * 3600, 3600, &mut cache);
+        assert_eq!(r4.series[0].aggs[3].max, 40);
+        assert_eq!((cache.tier_list_hits, cache.tier_list_misses), (3, 6));
+        let _ = cached_query(root, &tiers.raw, &["x"], day, day + 4 * 3600, 3600, &mut cache);
+        assert_eq!((cache.tier_list_hits, cache.tier_list_misses), (4, 6));
+
+        // Removing `generation` transitions back to `list_chunks()` fallback cleanly.
+        std::fs::remove_file(root.join(GENERATION)).unwrap();
+        write_raw(&mut s, day + 4 * 3600, 50);
+        let r5 = cached_query(root, &tiers.raw, &["x"], day, day + 5 * 3600, 3600, &mut cache);
+        assert_eq!(r5.series[0].aggs[4].max, 50);
+        assert_eq!((cache.tier_list_hits, cache.tier_list_misses), (4, 7));
+        assert!(cache.tier_chunks.is_empty());
+
+        // Failed directory enumeration (e.g. non-directory blocking `15m`) is NOT cached,
+        // so subsequent queries retry and see real chunks once the error clears.
+        bump_generation(root).unwrap();
+        let m15_path = tier_dir(root, "15m");
+        std::fs::write(&m15_path, b"not a dir").unwrap();
+        let r6 = cached_query(root, &tiers.m15, &["x"], day, day + 86400, 3600, &mut cache);
+        assert_eq!(r6.series[0].aggs[0].n, 0);
+        assert!(cache.tier_chunks.iter().all(|(d, _)| d != &m15_path), "failed dir read must not be cached");
+        std::fs::remove_file(&m15_path).unwrap();
+        rollup_into(&mut s, root, &tiers.m15, day, 1, &[RawSeries { name: "x", scale: 1, vals: &vec![99; 3600] }]).unwrap();
+        let r7 = cached_query(root, &tiers.m15, &["x"], day, day + 86400, 3600, &mut cache);
+        assert_eq!(r7.series[0].aggs[0].max, 99);
+        assert!(cache.tier_chunks.iter().any(|(d, _)| d == &m15_path));
+    }
+
+    #[test]
+    fn warm_lookup_skips_stat_when_generation_matches_and_falls_back_when_absent() {
+        let root = TmpDir::new("qlookup");
+        let root = &root.0;
+        let m1 = Tiers::default().m1;
+        let day: i64 = 1_796_515_200;
+        let mut s = Scratch::new();
+        let write = |s: &mut Scratch, start: i64, val: i64| {
+            let vals = vec![val; 3600];
+            rollup_into(s, root, &m1, start, 1, &[RawSeries { name: "x", scale: 1, vals: &vals }]).unwrap();
+        };
+        write(&mut s, day, 10);
+        write(&mut s, day + 86400, 20);
+
+        let mut cache = ChunkCache::new(CACHE_BYTES);
+        let q = |cache: &mut ChunkCache| cached_query(root, &m1, &["x"], day, day + 2 * 86400, 86400, cache);
+
+        // Absent `generation`: first query misses and loads both chunks, warm query stats both hits.
+        let r0 = q(&mut cache);
+        assert_eq!((r0.series[0].aggs[0].max, r0.series[0].aggs[1].max), (10, 20));
+        assert_eq!((cache.hits, cache.misses, cache.chunk_stats), (0, 2, 0));
+
+        let r1 = q(&mut cache);
+        assert_eq!((r1.series[0].aggs[0].max, r1.series[0].aggs[1].max), (10, 20));
+        assert_eq!((cache.hits, cache.misses, cache.chunk_stats), (2, 2, 2));
+
+        // Same-size file modification without `generation` is detected by stat fallback.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        write(&mut s, day, 30);
+        let r2 = q(&mut cache);
+        assert_eq!((r2.series[0].aggs[0].max, r2.series[0].aggs[1].max), (30, 20));
+        assert_eq!((cache.hits, cache.misses, cache.chunk_stats), (3, 3, 4));
+
+        // Present `generation`: warm hits skip per-file stat() completely (`chunk_stats` stays 4).
+        bump_generation(root).unwrap();
+        let r3 = q(&mut cache);
+        assert_eq!((r3.series[0].aggs[0].max, r3.series[0].aggs[1].max), (30, 20));
+        assert_eq!((cache.hits, cache.misses, cache.chunk_stats), (3, 5, 4));
+
+        for _ in 0..3 {
+            let r = q(&mut cache);
+            assert_eq!((r.series[0].aggs[0].max, r.series[0].aggs[1].max), (30, 20));
+        }
+        assert_eq!((cache.hits, cache.misses, cache.chunk_stats), (9, 5, 4));
+
+        // Modifying a chunk without bumping `generation` keeps serving the trusted warm entry
+        // (proving no per-file stat() ran) until `generation` bumps.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        write(&mut s, day, 40);
+        let r4 = q(&mut cache);
+        assert_eq!(r4.series[0].aggs[0].max, 30);
+        assert_eq!((cache.hits, cache.misses, cache.chunk_stats), (11, 5, 4));
+
+        bump_generation(root).unwrap();
+        let r5 = q(&mut cache);
+        assert_eq!(r5.series[0].aggs[0].max, 40);
+        assert_eq!((cache.hits, cache.misses, cache.chunk_stats), (11, 7, 4));
+
+        // Partial invalidation via `changed()` keeps the untouched chunk warm with 0 per-file stats.
+        write(&mut s, day, 50);
+        cache.changed(root, &[tier_dir(root, m1.name).join(chunk_name(day))]);
+        let r6 = q(&mut cache);
+        assert_eq!((r6.series[0].aggs[0].max, r6.series[0].aggs[1].max), (50, 20));
+        assert_eq!((cache.hits, cache.misses, cache.chunk_stats), (12, 8, 4));
+    }
+
+    #[test]
+    fn rollup_into_and_merge_pulled_preserve_order_verbatim_entries_and_duplicates() {
+        let root = TmpDir::new("rollmerge");
+        let root = &root.0;
+        let mut s = Scratch::new();
+        let tier = Tiers::default().m1;
+        let dir = tier_dir(root, tier.name);
+        let day: i64 = 1_796_515_200;
+        let mut rng = codec::Rng(17);
+
+        let make_vals = |rng: &mut codec::Rng| -> Vec<i64> { (0..3600).map(|i| if i % 19 == 0 { MISSING } else { rng.range(-500, 5000) }).collect() };
+        let v_upd = make_vals(&mut rng);
+        let v_keep = make_vals(&mut rng);
+        let v_empty_upd = make_vals(&mut rng);
+        let v_dup1 = make_vals(&mut rng);
+        let v_dup2 = make_vals(&mut rng);
+        let v_rescale = make_vals(&mut rng);
+
+        // Initial rollup at hour 0 with mixed series including duplicates.
+        let init = [
+            RawSeries { name: "upd", scale: 1, vals: &v_upd },
+            RawSeries { name: "keep", scale: 10, vals: &v_keep },
+            RawSeries { name: "empty_upd", scale: 1, vals: &v_empty_upd },
+            RawSeries { name: "dup", scale: 1, vals: &v_dup1 },
+            RawSeries { name: "dup", scale: 10, vals: &v_dup2 },
+            RawSeries { name: "rescale", scale: 1, vals: &v_rescale },
+        ];
+        rollup_into(&mut s, root, &tier, day, 1, &init).unwrap();
+
+        let extract = |d: &[u8]| {
+            let mut cr = ChunkReader::open(d).unwrap();
+            let mut out = Vec::new();
+            while let Some(e) = cr.next_entry().unwrap() {
+                out.push((e.name.into_owned(), e.scale, e.body.to_vec()));
+            }
+            out
+        };
+        let before = extract(&read_chunk(&dir, day).unwrap());
+
+        // Hour 1: updates `upd`, provides all-MISSING for `empty_upd`, omits `keep`,
+        // updates both `dup` entries, rescales `rescale` (scale 10 -> chunk scale 1),
+        // adds `new_s`, and skips `new_empty`.
+        let v_upd2 = make_vals(&mut rng);
+        let v_dup1_2 = make_vals(&mut rng);
+        let v_dup2_2 = make_vals(&mut rng);
+        let v_rescale2 = make_vals(&mut rng);
+        let v_new = make_vals(&mut rng);
+        let none = vec![MISSING; 3600];
+        let hour1 = [
+            RawSeries { name: "new_empty", scale: 1, vals: &none },
+            RawSeries { name: "dup", scale: 1, vals: &v_dup1_2 },
+            RawSeries { name: "empty_upd", scale: 1, vals: &none },
+            RawSeries { name: "rescale", scale: 10, vals: &v_rescale2 },
+            RawSeries { name: "new_s", scale: 100, vals: &v_new },
+            RawSeries { name: "upd", scale: 1, vals: &v_upd2 },
+            RawSeries { name: "dup", scale: 10, vals: &v_dup2_2 },
+        ];
+        rollup_into(&mut s, root, &tier, day + 3600, 1, &hour1).unwrap();
+        let raw_after = read_chunk(&dir, day).unwrap();
+        let after = extract(&raw_after);
+
+        assert_eq!(after.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["upd", "keep", "empty_upd", "dup", "dup", "rescale", "new_s"]);
+        assert_eq!(after[1], before[1], "absent series copied verbatim");
+        assert_eq!(after[2], before[2], "all-MISSING series copied verbatim");
+        assert_eq!(after[5].1, 1, "existing scale preserved on rescale");
+        assert_eq!(after[6].1, 100, "new series keeps its scale");
+
+        // Verify exact bucket values for updated + rescaled + duplicate + new series.
+        let mut q = QueryResult::new(&["upd", "keep", "empty_upd", "rescale", "new_s"], day, day + 7200, 60, tier.name);
+        query_files(root, &tier, &mut q);
+        assert_eq!(q.find("upd").unwrap().aggs[60].n, 56);
+        assert_eq!(q.find("keep").unwrap().aggs[0].n, 56);
+        assert_eq!(q.find("empty_upd").unwrap().aggs[60].n, 0);
+        assert_eq!(q.find("rescale").unwrap().aggs[60].n, 56);
+        assert_eq!(q.find("new_s").unwrap().aggs[60].n, 56);
+
+        // Verify byte-for-byte equivalence with full decode + re-encode.
+        let mut w = ChunkWriter::new(Kind::Rollup, day, tier.interval, tier.slots());
+        let mut cr = ChunkReader::open(&raw_after).unwrap();
+        let mut cols = Cols::new(tier.slots() as usize);
+        while let Some(e) = cr.next_entry().unwrap() {
+            decode_entry(&e, &mut cols.buf, cols.slots, &mut Vec::new()).unwrap();
+            w.add_series(&mut s, &e.name, e.scale, &cols.refs()).unwrap();
+        }
+        assert_eq!(w.finish(), raw_after);
+
+        // `merge_pulled`: empty chunk + empty pulled writes nothing.
+        let mroot = TmpDir::new("mpull");
+        let mroot = &mroot.0;
+        let mdir = tier_dir(mroot, tier.name);
+        let empty_b = [bedside_proto::Bucket { n: 0, min: 0, avg: 0, max: 0 }; 10];
+        merge_pulled(&mut s, mroot, &tier, day, &[Pulled { name: "noop", scale: 1, first: 0, b: &empty_b }]).unwrap();
+        assert!(!mdir.join(chunk_name(day)).exists());
+
+        // `merge_pulled` with large N (200 series) + mixed existing/unchanged/new/rescaled/duplicate.
+        let b_data = |base: i32| -> Vec<bedside_proto::Bucket> {
+            (0..5).map(|k| bedside_proto::Bucket { n: 60, min: base + k, avg: base + k + 1, max: base + k + 2 }).collect()
+        };
+        let names: Vec<String> = (0..200).map(|i| format!("s{i:03}")).collect();
+        let b_vecs: Vec<Vec<bedside_proto::Bucket>> = (0..200).map(|i| b_data(i * 10)).collect();
+        let initial_pull: Vec<Pulled> = names.iter().zip(&b_vecs).map(|(n, b)| Pulled { name: n, scale: 1, first: 0, b }).collect();
+        merge_pulled(&mut s, mroot, &tier, day, &initial_pull).unwrap();
+        let pull_before = extract(&read_chunk(&mdir, day).unwrap());
+        assert_eq!(pull_before.len(), 200);
+
+        let b_upd = b_data(9000);
+        let b_new = b_data(777);
+        let b_rescale = b_data(500);
+        let second_pull = [
+            Pulled { name: "s000", scale: 1, first: 5, b: &b_upd },
+            Pulled { name: "s050", scale: 1, first: 5, b: &empty_b },
+            Pulled { name: "s199", scale: 10, first: 10, b: &b_rescale },
+            Pulled { name: "brand_new", scale: 10, first: 2, b: &b_new },
+            Pulled { name: "brand_new_empty", scale: 1, first: 0, b: &empty_b },
+        ];
+        merge_pulled(&mut s, mroot, &tier, day, &second_pull).unwrap();
+        let raw_pull_after = read_chunk(&mdir, day).unwrap();
+        let pull_after = extract(&raw_pull_after);
+        assert_eq!(pull_after.len(), 201);
+        assert_ne!(pull_after[0], pull_before[0], "s000 updated");
+        for i in 1..199 {
+            assert_eq!(pull_after[i], pull_before[i], "unchanged series {i} copied verbatim");
+        }
+        assert_ne!(pull_after[199], pull_before[199], "s199 updated");
+        assert_eq!(pull_after[199].1, 1, "s199 keeps existing scale");
+        assert_eq!(pull_after[200].0, "brand_new");
+        assert_eq!(pull_after[200].1, 10);
+
+        // Unchanged bucket slots on `s000` keep initial data while slot 5 takes new data.
+        let mut pq = QueryResult::new(&["s000", "s199", "brand_new"], day, day + 86400, 60, tier.name);
+        query_files(mroot, &tier, &mut pq);
+        assert_eq!(pq.find("s000").unwrap().aggs[0].min, 0);
+        assert_eq!(pq.find("s000").unwrap().aggs[5].min, 9000);
+        assert_eq!(pq.find("s199").unwrap().aggs[10].min, 50);
+        assert_eq!(pq.find("brand_new").unwrap().aggs[2].min, 777);
     }
 }
