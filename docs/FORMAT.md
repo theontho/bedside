@@ -260,13 +260,14 @@ before the next write, so that a torn record never sits in front of good ones.
 ## Generation (`generation`)
 
 The daemon keeps the chunk files that queries read, and the series decoded
-from them, in memory (64 MiB at most; the chunks read least recently go
-first). Every writer that rewrites, moves aside or deletes sealed chunk
-files appends one byte (any byte) to `generation` after the change, never
-before: the daemon's seal and its retention and `[budget]` passes. The
-file's length counts the changes; appends are atomic, so writers in
-several processes never lose a count. Its contents mean nothing and it is
-never truncated (a few bytes per stored hour: tens of KB a year).
+from them, in memory (16 MiB at most; the chunks read least recently go
+first, and idle chunks are dropped after 5 minutes). Every writer that
+rewrites, moves aside or deletes sealed chunk files appends one byte (any
+byte) to `generation` after the change, never before: the daemon's seal and
+its retention and `[budget]` passes. The file's length counts the changes;
+appends are atomic, so writers in several processes never lose a count. Its
+contents mean nothing and it is never truncated (a few bytes per stored
+hour: tens of KB a year).
 
 Before each query the daemon stats `generation` and drops everything it
 holds when the length or modification time differ from the last query's.

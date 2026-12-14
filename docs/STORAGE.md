@@ -274,12 +274,12 @@ that.
 ## The query cache
 
 The daemon keeps the chunk files that queries read, with the series
-decoded from them, in memory (at most 64 MiB, least recently read first
-out), so zooming and scrolling the TUI over the same days, the fleet view's
-history and repeated `summary` or `export` calls do not read and decode
-the same files again. It is dropped when the files change: every writer
-that rewrites or deletes sealed chunks (the hourly seal, retention,
-budgets) appends a byte to `<data>/generation`,
+decoded from them, in memory (at most 16 MiB, least recently read first
+out, and dropped after 5 minutes idle), so zooming and scrolling the TUI
+over the same days, the fleet view's history and repeated `summary` or
+`export` calls do not read and decode the same files again. It is dropped
+when the files change: every writer that rewrites or deletes sealed chunks
+(the hourly seal, retention, budgets) appends a byte to `<data>/generation`,
 and the daemon checks it before each query ([FORMAT.md](FORMAT.md#generation-generation)).
 
 ## Without the on-disk store
