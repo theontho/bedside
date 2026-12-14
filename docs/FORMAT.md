@@ -97,10 +97,11 @@ by a crash is an unfinished write and may be deleted.
 `fsync()` where the file system refuses it), since a plain `fsync()` there
 leaves the data in the drive's write cache, and `fsync()` elsewhere. bedside
 syncs at these points: the WAL every `fsync_seconds`, and each atomically
-written file and then its directory. The WAL is the exception on macOS: it uses
-`fcntl(F_BARRIERFSYNC)`, a write barrier without the full drive cache
-flush, since its replay drops a torn tail anyway; a power loss can cost
-the last seconds of the open hour, as a crash can.
+written file and then its directory. The WAL is the exception: on macOS
+it uses `fcntl(F_BARRIERFSYNC)`, a write barrier without the full drive cache
+flush, and on Linux `fdatasync()` (skipping inode metadata updates), since its
+replay drops a torn tail anyway; a power loss can cost the last seconds of the
+open hour, as a crash can.
 
 ## Chunk file (`.vch`)
 
@@ -221,8 +222,8 @@ the protocol's "no value"), so every delta a writer produces fits easily in
 64 bits. `prev` is an i64; a reader must not trap on a CRC-valid but corrupt
 record whose deltas overflow it (wrap, or stop the replay there).
 
-Records are appended every tick and the file is fsynced every 5 s (so a crash
-loses at most ~5 s). On start, the daemon replays the WAL: it stops at the
+Records are appended every tick and the file is fsynced every 30 s (so a crash
+loses at most ~30 s). On start, the daemon replays the WAL: it stops at the
 first record that is short or fails its CRC (a torn tail; it is dropped and
 the WAL rewritten). If the WAL's chunk is not the current hour (it is over,
 or ahead of a clock that was set back), or a raw chunk file for that hour

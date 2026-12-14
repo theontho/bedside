@@ -226,6 +226,7 @@ impl super::Daemon<'_> {
             }
             q.drain(&mut c.out, pending, t_ms);
         }
+        super::clear_text_buf(&mut text);
         self.text_buf = text;
     }
 }

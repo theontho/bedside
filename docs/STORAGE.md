@@ -12,8 +12,8 @@ that fits the time span and step asked for.
 - Each column picks the smallest of constant, frame-of-reference, delta or
   delta-of-delta coding, packed with Simple-8b. Missing values cost only a
   run-length entry.
-- The open hour is kept in an fsynced write-ahead log (synced every 5 s), so
-  a crash loses at most a few seconds and a torn tail is recovered on start.
+- The open hour is kept in an fsynced write-ahead log (synced every 30 s), so
+  a crash loses at most ~30 s and a torn tail is recovered on start.
 - Sealing a chunk is atomic (write to a temp file, fsync, rename).
 - The format is fully specified in [FORMAT.md](FORMAT.md) and the
   daemon API in [PROTOCOL.md](PROTOCOL.md).

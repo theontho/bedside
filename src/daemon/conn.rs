@@ -49,6 +49,15 @@ const LISTEN_BACKLOG: i32 = 16;
 /// socket has taken (a 16 MiB answer is not copied whole).
 #[cfg(feature = "net")]
 const SEAL_AHEAD: usize = 256 << 10;
+const OUT_BUF_KEEP: usize = 64 * 1024;
+const IN_BUF_KEEP: usize = 16 * 1024;
+
+fn clear_and_shrink(buf: &mut Vec<u8>, keep: usize) {
+    buf.clear();
+    if buf.capacity() > keep {
+        buf.shrink_to(keep);
+    }
+}
 
 /// An encrypted client's session: its records, and the sealed output not
 /// yet written (the plaintext waits in `Client::out`).
@@ -188,7 +197,7 @@ impl Client {
     pub(super) fn close(&mut self, now: u64) {
         self.closing = true;
         self.close_at_ns = now + LINGER_NS;
-        self.inbuf.clear();
+        clear_and_shrink(&mut self.inbuf, IN_BUF_KEEP);
         self.in_pos = 0;
     }
 
@@ -218,10 +227,10 @@ impl Client {
     #[cfg(feature = "net")]
     pub(super) fn start_sealed(&mut self, ch: bedside_client::secure::Channel) {
         let mut s = Sealed { ch, wire: self.out[self.out_pos..].to_vec(), wire_pos: 0 };
-        self.out.clear();
+        clear_and_shrink(&mut self.out, OUT_BUF_KEEP);
         self.out_pos = 0;
         s.ch.push(&self.inbuf[self.in_pos..]);
-        self.inbuf.clear();
+        clear_and_shrink(&mut self.inbuf, IN_BUF_KEEP);
         self.in_pos = 0;
         self.sec = Some(Box::new(s));
     }
@@ -273,7 +282,9 @@ impl Client {
                 }
             }
         }
-        if s.wire_pos >= 1 << 20 && s.wire_pos >= s.wire.len() - s.wire_pos {
+        if s.wire.is_empty() && s.wire.capacity() > OUT_BUF_KEEP {
+            s.wire.shrink_to(OUT_BUF_KEEP);
+        } else if s.wire_pos >= 1 << 20 && s.wire_pos >= s.wire.len() - s.wire_pos {
             s.wire.drain(..s.wire_pos);
             s.wire_pos = 0;
         }
@@ -310,7 +321,7 @@ impl Client {
     /// a closing connection down once all is sent.
     fn after_flush(&mut self) {
         if self.out_pos == self.out.len() {
-            self.out.clear();
+            clear_and_shrink(&mut self.out, OUT_BUF_KEEP);
             self.out_pos = 0;
         } else if self.out_pos >= 1 << 20 && self.out_pos >= self.out.len() - self.out_pos {
             // only once at least as much was sent as is left: each compaction
@@ -354,7 +365,11 @@ impl Client {
             return;
         }
         if self.in_pos > 0 {
-            self.inbuf.drain(..self.in_pos);
+            if self.in_pos == self.inbuf.len() {
+                clear_and_shrink(&mut self.inbuf, IN_BUF_KEEP);
+            } else {
+                self.inbuf.drain(..self.in_pos);
+            }
             self.in_pos = 0;
         }
         #[cfg(feature = "net")]
@@ -713,7 +728,7 @@ impl Daemon<'_> {
             c.inbuf = inbuf;
             c.in_pos = pos + size;
             if c.in_pos == c.inbuf.len() {
-                c.inbuf.clear();
+                clear_and_shrink(&mut c.inbuf, IN_BUF_KEEP);
                 c.in_pos = 0;
             }
             c.active_ns = sys::mono_ns();
@@ -1112,5 +1127,95 @@ mod tests {
         assert_eq!(got[answer_len + 4], resp::INFO, "the held-back request was answered");
         let n = u32::from_le_bytes(got[answer_len..answer_len + 4].try_into().unwrap()) as usize;
         assert_eq!(got.len(), answer_len + 4 + n);
+    }
+
+    #[test]
+    fn drained_client_and_text_buffers_shrink() {
+        // 1. Plaintext Client::out shrinks after draining a >64 KiB reply.
+        let (mut peer, stream) = pair_stream();
+        peer.set_nonblocking(true).unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let mut cl = Client::new(stream, false, 0);
+        cl.open();
+        cl.out.resize(256 * 1024, b'R');
+        assert!(cl.out.capacity() > OUT_BUF_KEEP);
+        let mut tmp = [0u8; 65536];
+        let mut read_all = 0;
+        while read_all < 256 * 1024 {
+            cl.flush();
+            if let Ok(n) = peer.read(&mut tmp) {
+                read_all += n;
+            }
+            assert!(!cl.dead);
+        }
+        cl.flush();
+        assert!(cl.out.is_empty());
+        assert!(cl.out.capacity() <= OUT_BUF_KEEP, "out cap={}", cl.out.capacity());
+
+        // 2. Client::inbuf shrinks after Daemon::answer drains a >16 KiB frame.
+        let (_root, cfg) = test_cfg("dshrink");
+        let mut d = test_daemon(&cfg);
+        let mut c = attach(&mut d);
+        c.set_nonblocking(true).unwrap();
+        let mut req = Vec::new();
+        let at = proto::begin(&mut req, b'z');
+        req.extend(std::iter::repeat_n(b'x', 64 * 1024));
+        proto::end(&mut req, at);
+        let mut sent = 0;
+        while sent < req.len() {
+            if let Ok(n) = c.write(&req[sent..]) {
+                sent += n;
+            }
+            d.read_client(0);
+        }
+        while d.clients[0].in_pos < d.clients[0].inbuf.len() || !d.clients[0].inbuf.is_empty() {
+            d.read_client(0);
+            let _ = c.read(&mut tmp);
+        }
+        assert!(d.clients[0].inbuf.is_empty());
+        assert!(d.clients[0].inbuf.capacity() <= IN_BUF_KEEP, "inbuf cap={}", d.clients[0].inbuf.capacity());
+
+        // 3. Daemon::text_buf shrinks after sending a >16 KiB text reply.
+        d.text_buf.reserve(128 * 1024);
+        assert!(d.text_buf.capacity() > super::super::TEXT_BUF_KEEP);
+        super::super::clear_text_buf(&mut d.text_buf);
+        assert!(d.text_buf.is_empty());
+        assert!(d.text_buf.capacity() <= super::super::TEXT_BUF_KEEP, "text_buf cap={}", d.text_buf.capacity());
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn drained_sealed_wire_and_out_shrink() {
+        let (mut peer, stream) = pair_stream();
+        peer.set_nonblocking(true).unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let key = [0x42u8; 32];
+        let (init, m1) = bedside_client::secure::Initiator::start(&key, b"shrink-test").unwrap();
+        let (m2, server_ch) = bedside_client::secure::respond(&key, b"shrink-test", &m1).unwrap();
+        let mut client_ch = init.finish(&m2).unwrap();
+
+        let mut cl = Client::new(stream, true, 0);
+        cl.open();
+        cl.start_sealed(server_ch);
+        let payload_len = 512 * 1024;
+        cl.out.resize(payload_len, b'Q');
+        assert!(cl.out.capacity() > OUT_BUF_KEEP);
+
+        let mut buf = [0u8; 65536];
+        let mut plain = Vec::new();
+        while plain.len() < payload_len {
+            cl.flush();
+            assert!(!cl.dead);
+            if let Ok(n) = peer.read(&mut buf) {
+                client_ch.push(&buf[..n]);
+                client_ch.open(&mut plain, usize::MAX).unwrap();
+            }
+        }
+        cl.flush();
+        assert!(cl.out.is_empty());
+        assert!(cl.out.capacity() <= OUT_BUF_KEEP, "out cap={}", cl.out.capacity());
+        let wire = &cl.sec.as_ref().unwrap().wire;
+        assert!(wire.is_empty());
+        assert!(wire.capacity() <= OUT_BUF_KEEP, "wire cap={}", wire.capacity());
     }
 }

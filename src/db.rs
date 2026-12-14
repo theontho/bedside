@@ -74,6 +74,16 @@ pub struct Db {
 /// More sealed hours than this waiting to be stored: the oldest leaves
 /// memory (its `wal.<n>`, if any, stays for the next start).
 const MAX_PENDING: usize = 168;
+/// Shrink `Db::wal_buf` back down to `WAL_BUF_KEEP` when it exceeds this
+/// capacity (e.g., after startup WAL recovery / rewrite).
+const WAL_BUF_SHRINK_AT: usize = 32 * 1024;
+const WAL_BUF_KEEP: usize = 16 * 1024;
+
+/// Source data for storing a sealed hour.
+enum SealSrc<'a> {
+    Series(&'a mut Vec<OwnedSeries>),
+    Chunk(&'a [u8]),
+}
 
 /// A sealed hour waiting to be stored.
 struct Pending {
@@ -113,7 +123,7 @@ impl Db {
             wal_defined: 0,
             wal_prev: Vec::new(),
             last_sync_ns: 0,
-            sync_every_ns: 5_000_000_000,
+            sync_every_ns: 30_000_000_000,
             wal_bytes: 0,
             last_t: 0,
             sealed: 0,
@@ -255,6 +265,13 @@ impl Db {
         self.wal_scratch = p;
     }
 
+    fn clear_wal_buf(&mut self) {
+        self.wal_buf.clear();
+        if self.wal_buf.capacity() > WAL_BUF_SHRINK_AT {
+            self.wal_buf.shrink_to(WAL_BUF_KEEP);
+        }
+    }
+
     /// Write buffered WAL records and fsync. On failure the records stay
     /// buffered (and in memory) for the next call.
     pub fn sync(&mut self) {
@@ -268,7 +285,7 @@ impl Db {
                 }
                 self.wal_failing = false;
                 self.wal_bytes += self.wal_buf.len() as u64;
-                self.wal_buf.clear();
+                self.clear_wal_buf();
             }
             Err(e) => {
                 // once, not every few seconds while the disk stays full
@@ -301,7 +318,7 @@ impl Db {
             return Err(e);
         }
         // the WAL's replay drops a torn tail, so ordering is enough (not a
-        // full drive cache flush every 5 s); seals use sys::fsync
+        // full drive cache flush every 30 s); seals use sys::fsync
         let _ = sys::fsync_barrier(f);
         Ok(())
     }
@@ -331,7 +348,7 @@ impl Db {
         // O_APPEND + O_TRUNC is not expressible through OpenOptions; truncate explicitly
         #[cfg(unix)]
         self.wal.as_ref().unwrap().set_len(0)?;
-        self.wal_buf.clear();
+        self.clear_wal_buf();
         self.wal_bytes = 0;
         self.wal_torn = false;
         self.wal_header();
@@ -504,33 +521,52 @@ impl Db {
         Ok(())
     }
 
-    /// The open chunk encoded as a raw chunk file; None when it holds no value.
-    fn encode_open(&mut self, reg: &Registry) -> io::Result<Option<Vec<u8>>> {
+    /// Extract and clear the open chunk's non-empty series; None when empty.
+    fn take_open_series(&mut self, reg: &Registry) -> Option<Vec<OwnedSeries>> {
         if self.cols.iter().all(|c| c.is_none()) {
-            return Ok(None);
+            return None;
         }
-        let series: Vec<OwnedSeries> = (self.cols.iter().enumerate())
+        let series = (self.cols.iter_mut().enumerate())
             .filter_map(|(id, c)| {
+                let c = c.take()?;
                 let s = reg.get(id as u32);
-                let vals = c.as_ref()?.iter().map(|&x| if x == NONE32 { MISSING } else { x as i64 }).collect();
+                let vals = c.iter().map(|&x| if x == NONE32 { MISSING } else { x as i64 }).collect();
                 Some(OwnedSeries { name: s.name.clone(), scale: s.scale, vals })
             })
             .collect();
+        Some(series)
+    }
+
+    /// The open chunk encoded as a raw chunk file; None when it holds no value.
+    fn encode_open(&mut self, reg: &Registry) -> io::Result<Option<Vec<u8>>> {
+        let Some(series) = self.take_open_series(reg) else {
+            return Ok(None);
+        };
         store::encode_raw(&mut self.scratch, self.open_start, self.interval, self.slots, &series).map(Some)
     }
 
-    /// Seal the open chunk: queue it, then store every queued hour that can
-    /// be stored now. One that cannot (a full disk) stays queued and is
-    /// retried from `append` about once a minute, while the next hour is
-    /// collected as usual; its WAL is renamed `wal.<n>` so that a crash
+    /// Seal the open chunk: store it right away when nothing else is queued
+    /// (avoiding an encode+decode round-trip), or queue behind earlier
+    /// unstored hours. One that cannot be stored (a full disk) stays queued
+    /// and is retried from `append` about once a minute, while the next hour
+    /// is collected as usual; its WAL is renamed `wal.<n>` so that a crash
     /// before then does not lose it. The caller starts a new WAL.
     fn seal_open(&mut self, reg: &Registry) -> io::Result<()> {
-        let Some(chunk) = self.encode_open(reg)? else { return Ok(()) };
+        let Some(mut series) = self.take_open_series(reg) else { return Ok(()) };
         let start = self.open_start;
-        self.clear_open();
-        self.pending.push_back(Pending { start, chunk, wal: None });
         self.fresh_seal = start;
-        let r = self.store_pending();
+        let r = if self.pending.is_empty() {
+            let res = self.store(start, SealSrc::Series(&mut series));
+            if res.is_err() {
+                let chunk = store::encode_raw(&mut self.scratch, start, self.interval, self.slots, &series)?;
+                self.pending.push_back(Pending { start, chunk, wal: None });
+            }
+            res
+        } else {
+            let chunk = store::encode_raw(&mut self.scratch, start, self.interval, self.slots, &series)?;
+            self.pending.push_back(Pending { start, chunk, wal: None });
+            self.store_pending()
+        };
         self.fresh_seal = i64::MIN;
         let Err(e) = r else { return Ok(()) };
         // still queued, and last: store_pending stops at the first failure
@@ -557,7 +593,7 @@ impl Db {
     /// Store queued hours oldest first, stopping at the first failure.
     fn store_pending(&mut self) -> io::Result<()> {
         while let Some(p) = self.pending.pop_front() {
-            if let Err(e) = self.store(p.start, &p.chunk) {
+            if let Err(e) = self.store(p.start, SealSrc::Chunk(&p.chunk)) {
                 self.pending.push_front(p);
                 return Err(e);
             }
@@ -604,19 +640,22 @@ impl Db {
         }
     }
 
-    /// Store one sealed hour: time retention and budgets first (they may
-    /// free the space this needs), then the rollups, then the raw chunk,
-    /// merged with a raw chunk already there for that hour (one sealed
-    /// before a crash cut the WAL, or an hour reopened after the clock was
-    /// set back); a chunk there that does not decode is moved aside. The
-    /// rollups go first so that an existing raw chunk means its rollups were
-    /// written too: running them again is harmless, since an hour only
-    /// overwrites its own buckets.
-    fn store(&mut self, start: i64, chunk: &[u8]) -> io::Result<()> {
+    /// Store one sealed hour: merge with a raw chunk already there for that
+    /// hour (one sealed before a crash cut the WAL, or an hour reopened after
+    /// the clock was set back; a chunk there that does not decode is moved
+    /// aside), write the rollups, then the raw chunk, then enforce retention
+    /// and budgets (or on error, still run retention so a full disk can free
+    /// space for the retry). The rollups go first so that an existing raw
+    /// chunk means its rollups were written too: running them again is
+    /// harmless, since an hour only overwrites its own buckets.
+    fn store(&mut self, start: i64, src: SealSrc<'_>) -> io::Result<()> {
         if start != self.fresh_seal {
             crate::changes::note(&self.changes, crate::changes::Store::History, start, start + self.tiers.raw.chunk_secs as i64 - 1);
         }
-        let r = self.store_files(start, chunk);
+        let r = self.store_files(start, src);
+        if r.is_err() {
+            self.retention(sys::now());
+        }
         // what it wrote or moved aside, even when a later step failed
         let mut paths = vec![self.root.join("raw").join(store::chunk_name(start))];
         for t in self.tiers.rollups() {
@@ -626,18 +665,25 @@ impl Db {
         r
     }
 
-    fn store_files(&mut self, start: i64, chunk: &[u8]) -> io::Result<()> {
-        self.retention(sys::now());
-        let Ok(mut series) = store::decode_raw(chunk, start, self.interval, self.slots) else {
-            // cannot happen (encode_open wrote it); do not block the queue
-            elog!("hour {start} does not decode; dropping it");
-            return Ok(());
+    fn store_files(&mut self, start: i64, src: SealSrc<'_>) -> io::Result<()> {
+        let mut decoded;
+        let (series, src_chunk): (&mut Vec<OwnedSeries>, Option<&[u8]>) = match src {
+            SealSrc::Series(series) => (series, None),
+            SealSrc::Chunk(chunk) => {
+                let Ok(s) = store::decode_raw(chunk, start, self.interval, self.slots) else {
+                    // cannot happen (encode_open wrote it); do not block the queue
+                    elog!("hour {start} does not decode; dropping it");
+                    return Ok(());
+                };
+                decoded = s;
+                (&mut decoded, Some(chunk))
+            }
         };
         let dir = self.root.join("raw");
         let merged = match store::read_chunk(&dir, start) {
             Ok(old) => match store::decode_raw(&old, start, self.interval, self.slots) {
                 Ok(old) => {
-                    store::merge_raw(&mut series, old);
+                    store::merge_raw(series, old);
                     true
                 }
                 Err(_) => {
@@ -653,15 +699,14 @@ impl Db {
         for tier in self.tiers.rollups() {
             store::rollup_into(&mut self.scratch, &self.root, &tier, start, self.interval, &raws)?;
         }
-        let data = if merged {
-            std::borrow::Cow::Owned(store::encode_raw(&mut self.scratch, start, self.interval, self.slots, &series)?)
-        } else {
-            std::borrow::Cow::Borrowed(chunk)
+        let data = match (src_chunk, merged) {
+            (Some(chunk), false) => std::borrow::Cow::Borrowed(chunk),
+            _ => std::borrow::Cow::Owned(store::encode_raw(&mut self.scratch, start, self.interval, self.slots, series)?),
         };
         self.fault("raw")?;
         sys::write_atomic(&dir, &store::chunk_name(start), &data)?;
         self.sealed += 1;
-        // the budgets again, now counting this chunk
+        // time retention and budgets, counting this newly written chunk
         self.retention(sys::now());
         Ok(())
     }
@@ -1220,5 +1265,82 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn wal_buf_shrinks_after_recovery_and_sync() {
+        let root = TmpDir::new("walshrink");
+        let hour = recent_hour();
+        let mut reg = Registry::new();
+        let mut db = fresh_db(&root.0).0;
+        db.sync_every_ns = u64::MAX; // hold samples in wal_buf until explicit sync()
+        db.recover(&mut reg, hour).unwrap();
+        for i in 0..32 {
+            reg.add(&format!("s.{i}"), 1);
+        }
+        let mut vals = vec![0i64; 32];
+        for dt in 0..800 {
+            for (i, v) in vals.iter_mut().enumerate() {
+                *v = (dt * 17 + i as i64) % 1000;
+            }
+            db.append(&mut reg, hour + dt, &vals).unwrap();
+        }
+        assert!(db.wal_buf.capacity() > WAL_BUF_SHRINK_AT, "cap={}", db.wal_buf.capacity());
+        db.sync();
+        assert!(db.wal_buf.is_empty());
+        assert!(db.wal_buf.capacity() <= WAL_BUF_KEEP, "cap={} after sync", db.wal_buf.capacity());
+        drop(db);
+
+        // Recovery replays the large WAL and rewrites it into wal_buf before syncing.
+        let mut reg2 = Registry::new();
+        let mut db2 = fresh_db(&root.0).0;
+        db2.recover(&mut reg2, hour + 900).unwrap();
+        assert!(db2.wal_buf.is_empty());
+        assert!(db2.wal_buf.capacity() <= WAL_BUF_KEEP, "cap={} after recover", db2.wal_buf.capacity());
+        assert_eq!(db2.value_at(reg2.find("s.5").unwrap(), hour + 500), (500 * 17 + 5) % 1000);
+    }
+
+    #[test]
+    fn hourly_seal_rollups_match_raw_chunk_decode() {
+        let root = TmpDir::new("sealdirect");
+        let ref_root = TmpDir::new("sealref");
+        let hour = recent_hour();
+        let (mut db, mut reg) = fresh_db(&root.0);
+        db.recover(&mut reg, hour).unwrap();
+        reg.add("cpu", 10);
+        reg.add("mem.used", 1);
+
+        // First seal of `hour` (unmerged fast path, no decode_raw).
+        for t in hour..hour + 180 {
+            db.append(&mut reg, t, &[(t % 13) * 10, 1000 + t % 7]).unwrap();
+        }
+        db.append(&mut reg, hour + 3600, &[1, 2]).unwrap();
+
+        let (tiers, interval, slots) = (db.tiers, db.interval, db.slots);
+        let assert_rollups_match = |hours: &[i64], ref_dir: &Path| {
+            let mut scratch = Scratch::new();
+            for &h in hours {
+                let raw_bytes = store::read_chunk(&root.0.join("raw"), h).unwrap();
+                let decoded = store::decode_raw(&raw_bytes, h, interval, slots).unwrap();
+                let raws: Vec<RawSeries> = decoded.iter().map(|s| RawSeries { name: &s.name, scale: s.scale, vals: &s.vals }).collect();
+                for tier in tiers.rollups() {
+                    store::rollup_into(&mut scratch, ref_dir, &tier, h, interval, &raws).unwrap();
+                }
+            }
+            for tier in tiers.rollups() {
+                let got = std::fs::read(store::tier_dir(&root.0, tier.name).join(store::chunk_name(tier.chunk_start(hour)))).unwrap();
+                let want = std::fs::read(store::tier_dir(ref_dir, tier.name).join(store::chunk_name(tier.chunk_start(hour)))).unwrap();
+                assert_eq!(got, want, "rollup mismatch for tier {}", tier.name);
+            }
+        };
+        assert_rollups_match(&[hour], &ref_root.0);
+
+        // Second seal of `hour` after clock set back (exercises the merge_raw path too).
+        for t in hour + 180..hour + 300 {
+            db.append(&mut reg, t, &[(t % 11) * 10, 2000 + t % 5]).unwrap();
+        }
+        db.append(&mut reg, hour + 3600 + 1, &[3, 4]).unwrap();
+        let ref_root2 = TmpDir::new("sealref2");
+        assert_rollups_match(&[hour + 3600, hour], &ref_root2.0);
     }
 }

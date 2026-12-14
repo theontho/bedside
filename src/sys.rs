@@ -494,8 +494,9 @@ pub fn fsync(f: &File) -> io::Result<()> {
 /// Order a file's writes before later ones, for a log that tolerates losing
 /// its tail: on macOS F_BARRIERFSYNC, a write barrier that does not flush
 /// the drive's whole cache as F_FULLFSYNC does (each one costs every app on
-/// the machine a cache flush). Elsewhere, and where the file system does
-/// not support it, the same as `fsync`.
+/// the machine a cache flush); on Linux `fdatasync` (avoids flushing inode
+/// metadata like mtime on every append). Elsewhere, and where the file system
+/// does not support it, the same as `fsync`.
 #[cfg(target_os = "macos")]
 pub fn fsync_barrier(f: &File) -> io::Result<()> {
     use std::os::fd::AsRawFd;
@@ -509,7 +510,17 @@ pub fn fsync_barrier(f: &File) -> io::Result<()> {
     if unsafe { libc::fsync(fd) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub fn fsync_barrier(f: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    if no_flush() {
+        return Ok(());
+    }
+    // SAFETY: f owns a valid open file descriptor.
+    if unsafe { libc::fdatasync(f.as_raw_fd()) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn fsync_barrier(f: &File) -> io::Result<()> {
     fsync(f)
 }
