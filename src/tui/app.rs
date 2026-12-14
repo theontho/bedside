@@ -109,7 +109,7 @@ impl App<'_> {
                 self.st.slow_painted = true; // "still waiting for data from …"
                 dirty = true;
             }
-            if (self.st.cached_at != 0 || self.st.jobs.cached_at != 0 || self.st.agents.cached_at != 0 || self.st.show_fleet) && sys::now() != last_age_s {
+            if (self.st.cached_at != 0 || self.st.show_fleet) && sys::now() != last_age_s {
                 last_age_s = sys::now(); // the "cached Ns ago" label ticks
                 dirty = true;
             }
@@ -148,22 +148,6 @@ impl App<'_> {
             // which boxes are on screen) before waiting: right after connecting
             // the daemon's cached process scan and sensors then arrive at
             // once instead of after the next live sample, up to a second later
-            if self.st.show_jobs
-                && let Some(cn) = self.st.conn.as_mut()
-            {
-                let groups = self.st.info.get("jobs") == Some("1");
-                self.st.jobs.maybe_request(cn, groups, self.st.look.opts().job_days);
-            }
-            if self.st.show_agents
-                && let Some(cn) = self.st.conn.as_mut()
-            {
-                self.st.agents.maybe_request(cn, self.st.look.opts());
-            }
-            if !self.st.show_fleet
-                && let Some(cn) = self.st.conn.as_mut()
-            {
-                self.st.alerts.maybe_request(cn, &self.st.info);
-            }
             // the ports view, or the process detail card's ports line
             if self.st.want_ports() {
                 let had = self.st.ports.data.is_some();
@@ -190,7 +174,7 @@ impl App<'_> {
             let mut timeout: i32 = 1000;
             let sub = self.st.fleet_sub();
             if let Some(f) = self.st.fleet.as_mut() {
-                f.set_sub(sub, self.st.look.opts());
+                f.set_sub(sub);
                 f.fds(&mut pfds);
                 timeout = timeout.min(f.timeout_ms());
             }
@@ -265,7 +249,6 @@ impl App<'_> {
             }
             let net = rev(2);
             let show_fleet = self.st.show_fleet;
-            let mut added = Vec::new();
             if let Some(f) = self.st.fleet.as_mut() {
                 if f.handle(&pfds[3..]) && show_fleet {
                     dirty = true;
@@ -273,9 +256,7 @@ impl App<'_> {
                 if f.tick() && show_fleet {
                     dirty = true;
                 }
-                added = f.take_added();
             }
-            self.st.take_found(added);
             if net & (crate::sys::POLLIN | crate::sys::POLLHUP) != 0
                 && let Some(cn) = self.st.conn.as_mut()
             {
@@ -332,14 +313,12 @@ impl App<'_> {
         Ok(())
     }
 
-    /// Headless: the answers the fleet view shown asks for (the table's
-    /// running jobs, the period view's totals), at most 3 s. True when it
-    /// asked for any.
+    /// Headless: the answers the fleet view shown asks for (the period
+    /// view's totals), at most 3 s. True when it asked for any.
     fn gather_fleet_shown(st: &mut State) -> bool {
         let sub = st.fleet_sub();
-        let o = *st.look.opts();
         let Some(f) = st.fleet.as_mut() else { return false };
-        f.gather_sub(sub, 3000, &o);
+        f.gather_sub(sub, 3000);
         true
     }
 
@@ -377,20 +356,13 @@ impl App<'_> {
         }
     }
 
-    /// Headless: what the shown ports view or detail card, and an open
-    /// job drill-down, ask for, at most 3 s.
+    /// Headless: what the shown ports view or detail card asks for, at most 3 s.
     fn gather_asked(st: &mut State) {
         let t_end = sys::mono_ns() + 3_000_000_000;
         loop {
             st.ports_tick();
-            if st.show_jobs
-                && let Some(cn) = st.conn.as_mut()
-            {
-                st.jobs.maybe_request(cn, st.info.get("jobs") == Some("1"), st.look.opts().job_days);
-            }
             let ports = st.want_ports() && st.ports.data.is_none() && st.ports.err.is_none();
-            let series = st.show_jobs && st.jobs.waiting_series();
-            if !(ports || series) || sys::mono_ns() >= t_end {
+            if !ports || sys::mono_ns() >= t_end {
                 break;
             }
             let Some(cn) = st.conn.as_mut() else { break };
@@ -407,38 +379,27 @@ impl App<'_> {
         self.scr.resize(w, h);
         let st = &mut self.st;
         if st.show_fleet {
-            // one live frame from every host, at most 3 s, then the agents or
-            // jobs shown, at most 3 s more
+            // one live frame from every host, at most 3 s, then the period
+            // view if shown, at most 3 s more
             let sub = st.fleet_sub();
             if let Some(f) = st.fleet.as_mut() {
                 f.gather(3000);
                 if sub != fleet::Sub::Cards {
-                    f.gather_sub(sub, 3000, st.look.opts());
+                    f.gather_sub(sub, 3000);
                 }
             }
-            let added = st.fleet.as_mut().map(|f| f.take_added()).unwrap_or_default();
-            st.take_found(added);
         } else {
             let n0 = st.live_n;
             st.connect_host();
-            // gather 2 samples, at most 2.5 s; the jobs and agents views
-            // take the whole time (their answers and totals come later)
+            // gather 2 samples, at most 2.5 s
             let until = sys::mono_ns() + 2_500_000_000;
-            let lists = st.show_jobs || st.show_agents;
-            while sys::mono_ns() < until && (lists || st.live_n - n0 < 2) {
+            while sys::mono_ns() < until && st.live_n - n0 < 2 {
                 if st.local.is_some() {
                     st.local_sample(true);
-                    if st.live_n - n0 < 2 || lists {
+                    if st.live_n - n0 < 2 {
                         std::thread::sleep(std::time::Duration::from_secs(st.interval_s as u64));
                     }
                 } else if let Some(cn) = st.conn.as_mut() {
-                    if st.show_jobs {
-                        st.jobs.maybe_request(cn, st.info.get("jobs") == Some("1"), st.look.opts().job_days);
-                    }
-                    if st.show_agents {
-                        st.agents.maybe_request(cn, st.look.opts());
-                    }
-                    st.alerts.maybe_request(cn, &st.info);
                     let gone = matches!(cn.fill(proto::ms(200)), Ok(Fill::Eof) | Err(_));
                     st.drain_frames();
                     if gone {
@@ -504,8 +465,8 @@ impl App<'_> {
                 st.draw(&mut self.scr);
             }
         }
-        // the ports view, a process detail card's ports, a job's drill-down
-        if !st.show_fleet && (st.want_ports() || st.show_jobs && st.jobs.detail.is_some()) {
+        // the ports view, or a process detail card's ports
+        if !st.show_fleet && st.want_ports() {
             Self::gather_asked(st);
             st.draw(&mut self.scr);
         }
@@ -621,7 +582,6 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
             }
         }
     }
-    st.discover = opts.discover || cfg.discovery.browse;
     if opts.fleet {
         st.toggle_fleet();
     }
@@ -630,9 +590,7 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
         if d.zoom > 0 {
             app.st.mode = Mode::ALL[(d.zoom as usize).min(Mode::ALL.len() - 1)];
         }
-        app.st.show_jobs = d.jobs;
-        app.st.show_agents = d.agents && !d.jobs;
-        app.st.show_ports = d.ports && !d.jobs && !d.agents;
+        app.st.show_ports = d.ports;
         return app.dump(&d.spec, d.ansi, d.keys.as_deref(), d.scroll);
     }
     let t0 = sys::mono_ns();

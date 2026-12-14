@@ -13,64 +13,9 @@ pub(super) struct Press {
 }
 
 impl<'c> State<'c> {
-    /// A key while typing a custom period (`D`).
-    fn on_days_key(&mut self, k: u8) {
-        let Some((agents, buf)) = self.days_prompt.as_mut() else { return };
-        let agents = *agents;
-        match k {
-            b'0'..=b'9' if buf.len() < 4 => buf.push(k as char),
-            8 | 127 => {
-                buf.pop();
-            }
-            b'\r' | b'\n' => {
-                let days = buf.parse::<u16>().unwrap_or(0);
-                self.days_prompt = None;
-                if !(1..=btheme::MAX_DAYS).contains(&days) {
-                    self.set_status(format_args!("a period of 1 to {} days", btheme::MAX_DAYS));
-                    return;
-                }
-                let fleet_period = self.show_fleet && !self.show_agents && !self.show_jobs && self.fleet.as_ref().is_some_and(|f| f.period_on);
-                if agents {
-                    self.look.update_opts(|o| o.agent_days = days);
-                    self.agents.want_custom(days);
-                    self.agents.last_req_ns = 0;
-                    if let Some(f) = self.fleet.as_mut() {
-                        f.agents.want_custom(days);
-                        f.want_custom_period(days);
-                        f.ask_sub_now();
-                    }
-                } else {
-                    self.look.update_opts(|o| o.job_days = days);
-                    self.jobs.want_custom(days);
-                    self.jobs.last_req_ns = 0;
-                    if let Some(f) = self.fleet.as_mut() {
-                        f.jobs.want_custom(days);
-                        f.ask_sub_now();
-                    }
-                }
-                self.persist_btop_opts();
-                let what = if fleet_period {
-                    "the fleet's energy, cost and tokens"
-                } else if agents {
-                    "agent totals"
-                } else {
-                    "jobs"
-                };
-                self.set_status(format_args!("{what} over the last {days} days"));
-            }
-            0x1b => self.days_prompt = None,
-            _ => {}
-        }
-    }
-
     pub(super) fn on_esc(&mut self) -> bool {
-        if self.days_prompt.take().is_some() {
-            return true;
-        }
         // the fleet's filter: typed or set, Esc drops it
         if self.show_fleet
-            && !self.show_agents
-            && !self.show_jobs
             && !self.show_help
             && !self.show_menu
             && let Some(f) = self.fleet.as_mut()
@@ -91,23 +36,8 @@ impl<'c> State<'c> {
             }
             return true;
         }
-        if self.show_alerts {
-            self.show_alerts = false;
-            return true;
-        }
         if self.show_help {
             self.show_help = false;
-            return true;
-        }
-        // a job's drill-down: back to the list (the host's or the fleet's)
-        if self.show_jobs && !self.show_fleet && self.jobs.close() {
-            return true;
-        }
-        if self.show_jobs
-            && self.show_fleet
-            && let Some(f) = self.fleet.as_mut()
-            && f.jobs.close()
-        {
             return true;
         }
         // the ports view: the filter first, then back to the host view
@@ -233,17 +163,6 @@ impl<'c> State<'c> {
                 changed = true;
                 continue;
             }
-            // so does the alerts list
-            if self.show_alerts {
-                match k {
-                    b'q' | b'Q' | b'!' => self.show_alerts = false,
-                    3 => self.quit = true,
-                    b'j' | b'k' => self.alerts.on_key(k),
-                    _ => continue,
-                }
-                changed = true;
-                continue;
-            }
             // `?` help & live options modal captures keys while open
             if self.show_help {
                 match k {
@@ -263,90 +182,22 @@ impl<'c> State<'c> {
                 changed = true;
                 continue;
             }
-            if self.show_menu && matches!(k, b'f' | b'F' | b'\t' | b'j' | b'J' | b'a' | b'A' | b'b' | b'B' | b'?' | b'L') {
+            if self.show_menu && matches!(k, b'f' | b'F' | b'\t' | b'b' | b'B' | b'?' | b'L') {
                 self.show_menu = false;
             }
-            // typing a custom period: digits, backspace, Enter, Esc
-            if self.days_prompt.is_some() {
-                self.on_days_key(k);
-                changed = true;
-                continue;
-            }
-            let fleet_own = self.show_fleet && !self.show_agents && !self.show_jobs && !self.show_help && !self.show_storage && !self.show_menu;
-            let fleet_period = fleet_own && self.fleet.as_ref().is_some_and(|f| f.period_on);
-            // D: a custom period of the agents' totals or the jobs' history
-            // (the fleet's period view: the agents' custom period)
-            if k == b'D' && (self.show_agents || self.show_jobs || fleet_period) && !self.show_help && !self.show_storage && !self.fleet_filtering() {
-                let o = *self.look.opts();
-                let ag = self.show_agents || fleet_period;
-                let d = if ag { o.agent_days } else { o.job_days };
-                self.days_prompt = Some((ag, if d > 0 { d.to_string() } else { String::new() }));
-                changed = true;
-                continue;
-            }
+            let fleet_own = self.show_fleet && !self.show_help && !self.show_storage && !self.show_menu;
             // the fleet's cards, table and period view: sort keys, `/`
             // filter, `v` cards or table, `e` periods, `d` period
             if fleet_own
                 && let Some(f) = self.fleet.as_mut()
-                && f.on_key(k, self.look.opts().agent_days)
+                && f.on_key(k)
             {
-                changed = true;
-                continue;
-            }
-            // i: which token kinds the agents' rates count (saved like the
-            // other options; asked for again at once)
-            if self.show_agents && k == b'i' {
-                self.look.update_opts(|o| o.rate_skip = btheme::next_rate_skip(o.rate_skip));
-                self.persist_btop_opts();
-                self.agents.last_req_ns = 0;
-                if let Some(f) = self.fleet.as_mut() {
-                    f.ask_sub_now();
-                }
-                self.set_status(format_args!("tokens/min counts: {}", btheme::rate_kinds(self.look.opts().rate_skip).replace(',', ", ")));
                 changed = true;
                 continue;
             }
             // the ports view: sort keys, and the filter takes every key
             // while it is typed
             if self.show_ports && !self.show_fleet && self.ports.on_key(k) {
-                changed = true;
-                continue;
-            }
-            // Enter on a job: its drill-down (the jobs of the day, one
-            // host's or the fleet's: asked of the job's own host)
-            if self.show_jobs && matches!(k, b'\r' | b'\n') {
-                let days = self.look.opts().job_days;
-                changed |= match self.fleet.as_mut() {
-                    Some(f) if self.show_fleet => f.jobs.open(days),
-                    _ => self.jobs.open(days),
-                };
-                continue;
-            }
-            // d: the jobs view's period (24 h of jobs, totals by label)
-            if self.show_jobs && !self.show_help && !self.show_storage {
-                if !self.show_fleet && self.jobs.on_key(k, self.look.opts().job_days) {
-                    changed = true;
-                    continue;
-                }
-                if self.show_fleet
-                    && let Some(f) = self.fleet.as_mut()
-                    && f.jobs.on_key(k, self.look.opts().job_days)
-                {
-                    f.ask_sub_now();
-                    changed = true;
-                    continue;
-                }
-            }
-            // process box interactive keys (only while shown and not in overlay)
-            if self.show_agents && !self.show_fleet && self.agents.on_key(k) {
-                changed = true;
-                continue;
-            }
-            if self.show_agents
-                && self.show_fleet
-                && let Some(f) = self.fleet.as_mut()
-                && f.agents.on_key(k)
-            {
                 changed = true;
                 continue;
             }
@@ -405,7 +256,6 @@ impl<'c> State<'c> {
             }
             match k {
                 b'?' => self.show_help = true,
-                b'!' if !self.show_fleet && cfg!(feature = "alerts") => self.show_alerts = true,
                 b'q' | b'Q' | 3 => self.quit = true,
                 b'\t' => self.next_host(),
                 // + zooms in (shorter span), - zooms out (longer span)
@@ -417,22 +267,6 @@ impl<'c> State<'c> {
                     self.mode = Mode::Live;
                     self.offset = 0;
                 }
-                b'j' | b'J' => {
-                    self.show_jobs = !self.show_jobs;
-                    self.show_agents = false;
-                    self.show_ports = false;
-                    self.jobs.last_req_ns = 0;
-                    self.jobs.detail = None;
-                    if let Some(f) = self.fleet.as_mut() {
-                        f.jobs.detail = None;
-                    }
-                }
-                b'a' | b'A' => {
-                    self.show_agents = !self.show_agents;
-                    self.show_jobs = false;
-                    self.show_ports = false;
-                    self.agents.last_req_ns = 0;
-                }
                 // the listening sockets of the host (from the fleet: of the
                 // host the fleet was opened from)
                 b'b' | b'B' => {
@@ -442,8 +276,6 @@ impl<'c> State<'c> {
                     } else {
                         self.show_ports = !self.show_ports;
                     }
-                    self.show_jobs = false;
-                    self.show_agents = false;
                     self.ports.last_req_ns = 0;
                 }
                 b'r' => {
@@ -500,13 +332,6 @@ impl<'c> State<'c> {
             _ => return false,
         };
         if params.is_empty() {
-            if self.show_alerts {
-                match a {
-                    b'A' | b'B' => self.alerts.on_key(a),
-                    _ => return false,
-                }
-                return true;
-            }
             if self.show_storage {
                 match a {
                     b'A' => self.storage.select(-1),
@@ -585,15 +410,6 @@ impl<'c> State<'c> {
         if self.show_ports && !self.show_fleet {
             return self.ports.nav(n);
         }
-        if self.show_jobs || self.show_agents {
-            let fleet = if self.show_fleet { self.fleet.as_deref_mut() } else { None };
-            return match fleet {
-                Some(f) if self.show_agents => f.agents.scroll.nav(n),
-                Some(f) => f.jobs.nav(n, self.look.opts().job_days),
-                None if self.show_agents => self.agents.scroll.nav(n),
-                None => self.jobs.nav(n, self.look.opts().job_days),
-            };
-        }
         if self.show_fleet {
             let Some(f) = self.fleet.as_mut() else { return false };
             return f.nav(n);
@@ -634,11 +450,6 @@ impl<'c> State<'c> {
             Ev::WheelUp | Ev::WheelDown => {
                 let up = m.ev == Ev::WheelUp;
                 let dir = if up { Nav::Up } else { Nav::Down };
-                // a job's drill-down: arrows browse the jobs, the wheel
-                // (easily brushed) does not
-                if self.show_jobs && self.job_detail_open() {
-                    return false;
-                }
                 if self.show_fleet {
                     return self.nav(dir, false);
                 }
@@ -780,10 +591,7 @@ impl<'c> State<'c> {
             }
             Act::MenuDo(k) => {
                 self.show_menu = false;
-                if k == b'f' {
-                    self.show_jobs = false;
-                    self.show_agents = false;
-                } else if matches!(k, b'\t' | b'?') && self.show_fleet {
+                if matches!(k, b'\t' | b'?') && self.show_fleet {
                     self.toggle_fleet();
                 }
                 self.on_keys(&[k])
@@ -791,24 +599,9 @@ impl<'c> State<'c> {
         }
     }
 
-    /// A job's drill-down is shown (the host's or the fleet's jobs view).
-    fn job_detail_open(&self) -> bool {
-        if self.show_fleet { self.fleet.as_ref().is_some_and(|f| f.jobs.detail.is_some()) } else { self.jobs.detail.is_some() }
-    }
-
-    /// What the fleet view shows: its cards, or every host's agents or jobs.
+    /// What the fleet view shows: its cards (or table) or the period view.
     pub(super) fn fleet_sub(&self) -> fleet::Sub {
-        match (self.show_fleet, self.show_agents, self.show_jobs) {
-            (true, true, _) => fleet::Sub::Agents,
-            (true, _, true) => fleet::Sub::Jobs,
-            (true, ..) if self.fleet.as_ref().is_some_and(|f| f.period_on) => fleet::Sub::Period,
-            _ => fleet::Sub::Cards,
-        }
-    }
-
-    /// The fleet's filter is being typed (keys are its own).
-    fn fleet_filtering(&self) -> bool {
-        self.show_fleet && self.fleet.as_ref().is_some_and(|f| f.filter_edit)
+        if self.show_fleet && self.fleet.as_ref().is_some_and(|f| f.period_on) { fleet::Sub::Period } else { fleet::Sub::Cards }
     }
 
     /// Show or leave the fleet view; its connections are open only while
@@ -826,34 +619,11 @@ impl<'c> State<'c> {
             return;
         }
         let copies = (cfg!(feature = "collector") && self.cfg.collector.on()).then(|| self.cfg.collector_dir());
-        let f = self.fleet.get_or_insert_with(|| {
-            let mut f = Box::new(fleet::Fleet::new(&self.hosts));
-            if self.discover {
-                f.set_browse(&self.cfg.discovery);
-            }
-            f
-        });
+        let f = self.fleet.get_or_insert_with(|| Box::new(fleet::Fleet::new(&self.hosts)));
         f.copies = copies;
         f.open();
         self.show_fleet = true;
         self.show_ports = false;
-    }
-
-    /// The fleet view's hosts found, or given a token, since the last call:
-    /// into the host list at their numbers.
-    pub(super) fn take_found(&mut self, added: Vec<fleet::Added>) {
-        for (i, h, no_token) in added {
-            match i.cmp(&self.hosts.len()) {
-                std::cmp::Ordering::Less => self.hosts[i] = h,
-                std::cmp::Ordering::Equal => self.hosts.push(h),
-                // numbers are handed out in order: never past the end
-                std::cmp::Ordering::Greater => continue,
-            }
-            self.no_token.retain(|&x| x != i);
-            if no_token {
-                self.no_token.push(i);
-            }
-        }
     }
 
     fn next_host(&mut self) {

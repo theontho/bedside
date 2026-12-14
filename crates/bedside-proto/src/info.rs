@@ -8,7 +8,7 @@
 //! let info = Info::parse(b"host=nas\nproto=4\ninterval=1\nprocs=cpu,mem\nsensors=1\n");
 //! assert_eq!(info.get("host"), Some("nas"));
 //! assert_eq!(info.proto(), Some(4));
-//! assert!(info.serves_procs() && info.serves_sensors() && !info.serves_agents());
+//! assert!(info.serves_procs() && info.serves_sensors() && !info.serves_storage_cfg());
 //! ```
 //!
 //! Typed accessors read the host's description: [`Info::cores`],
@@ -164,27 +164,11 @@ impl Info {
         self.get("sensors") == Some("1")
     }
 
-    /// The daemon answers `g` (coding agents).
-    pub fn serves_agents(&self) -> bool {
-        self.get("agents").is_some()
-    }
-
-    /// The daemon evaluates alert rules and answers `w` (`alerts=1`; see
-    /// [`crate::alerts`]).
-    pub fn serves_alerts(&self) -> bool {
-        self.get("alerts") == Some("1")
-    }
-
     /// The daemon answers the storage settings requests `v` and `u` on its
     /// local socket ([`crate::storage`]; `storage_cfg=1`): it was built
     /// with storage.
     pub fn serves_storage_cfg(&self) -> bool {
         self.get("storage_cfg") == Some("1")
-    }
-
-    /// The daemon tracks agent-coord jobs (`jobs=1`).
-    pub fn tracks_jobs(&self) -> bool {
-        self.get("jobs") == Some("1")
     }
 
     /// The protocol features the daemon has beyond the requests of its
@@ -475,15 +459,14 @@ mod tests {
 
     #[test]
     fn parse_and_capabilities() {
-        let i = Info::parse(b"host=a=b\r\nnoise\nproto=4\nagents=none\njobs=1\ninterval=inf\n");
+        let i = Info::parse(b"host=a=b\r\nnoise\nproto=4\nstorage_cfg=1\ninterval=inf\n");
         assert_eq!(i.host(), Some("a=b"));
         assert_eq!(i.proto(), Some(4));
-        assert!(i.serves_agents() && i.tracks_jobs());
+        assert!(i.serves_storage_cfg());
         assert!(!i.serves_procs() && !i.serves_sensors());
         assert_eq!(i.interval(), None);
-        assert_eq!(i.iter().count(), 5);
+        assert_eq!(i.iter().count(), 4);
         assert_eq!(Info::parse(b""), Info::default());
-        assert!(Info::parse(b"alerts=1\n").serves_alerts() && !i.serves_alerts());
         assert!(!i.serves_events() && !i.serves_changes() && i.caps().next().is_none());
     }
 

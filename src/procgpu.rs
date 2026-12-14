@@ -397,7 +397,7 @@ pub fn drm_busy_delta(c: &DrmClient, prev: &DrmPrev, now_ns: u64) -> Option<f64>
 // ---------------------------------------------------------------- Linux DRM
 
 #[cfg(target_os = "linux")]
-pub use linux::{ProcDrmScan, fd_count, has_drm, list_drm_fds};
+pub use linux::{ProcDrmScan, has_drm};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -453,12 +453,6 @@ mod linux {
         // SAFETY: path is NUL-terminated; st is a valid out-pointer.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         (unsafe { libc::stat(path.as_ptr(), &mut st) } == 0).then_some(st.st_size)
-    }
-
-    /// The fds of `pid` that are DRM device files (`/dev/dri/*`), walked with
-    /// `opendir` + `readlinkat` to avoid per-fd heap allocations.
-    pub fn list_drm_fds(pid: i32, out: &mut Vec<i32>) {
-        list_drm_fds_at("/proc", pid, out);
     }
 
     pub fn list_drm_fds_at(root: &str, pid: i32, out: &mut Vec<i32>) {

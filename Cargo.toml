@@ -66,13 +66,7 @@ path = "src/bin/bedside-rapl.rs"
 # config.toml, and a config that turns on a feature that is not built in gets
 # a warning, not an error.
 [features]
-default = ["agents", "jobs", "tui", "net", "storage", "alerts", "collector"]
-# coding-agent log tracking: src/agents, prices, backfill, `bedside agents`,
-# the TUI's agents views
-agents = []
-# agent-coord job tracking: src/jobs.rs, job GPU use, `bedside jobs`, the
-# TUI's jobs views
-jobs = []
+default = ["tui", "net", "storage", "collector"]
 # the terminal UI (`bedside` with no command)
 tui = []
 # the TCP API, remote hosts (`--host`, `[hosts]`) and the TUI's fleet view;
@@ -85,9 +79,6 @@ net = ["bedside-client/remote"]
 # reading the files without a daemon. Without it the daemon keeps a short
 # history in memory (src/live.rs)
 storage = []
-# alert rules evaluated by the daemon ([alerts.rules]), desktop and command
-# notifications, `bedside alerts`, and the TUI's alert marks and list
-alerts = []
 # the central history collector ([collector], docs/COLLECTOR.md): the daemon
 # pulls other hosts' history into its store, and `summary`/`export --host`
 # and the fleet view read that copy when a host does not answer. Off at run

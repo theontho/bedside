@@ -25,13 +25,10 @@ bench = false
 # inherit them: tests/fuzz_features.rs fails when
 # the two lists drift
 [features]
-default = ["agents", "jobs", "tui", "net", "storage", "alerts", "collector"]
-agents = []
-jobs = []
+default = ["tui", "net", "storage", "collector"]
 tui = []
 net = ["bedside-client/remote"]
 storage = []
-alerts = []
 collector = ["storage"]
 
 [dependencies]
@@ -102,34 +99,6 @@ doc = false
 bench = false
 
 [[bin]]
-name = "agent_lines"
-path = "fuzz_targets/agent_lines.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "agents_state"
-path = "fuzz_targets/agents_state.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "agents_files"
-path = "fuzz_targets/agents_files.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "opencode"
-path = "fuzz_targets/opencode.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "json"
 path = "fuzz_targets/json.rs"
 test = false
@@ -139,13 +108,6 @@ bench = false
 [[bin]]
 name = "config"
 path = "fuzz_targets/config.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "alerts"
-path = "fuzz_targets/alerts.rs"
 test = false
 doc = false
 bench = false

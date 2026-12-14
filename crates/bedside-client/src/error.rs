@@ -281,18 +281,12 @@ pub enum ServerError {
     Corrupt,
     /// `UnknownRequest`: the daemon does not know the request type
     UnknownRequest,
-    /// `NoJobs`: job tracking is off on that host
-    NoJobs,
-    /// `NoAgents`: coding-agent tracking is off on that host
-    NoAgents,
     /// `LocalOnly`: the request is served on the local socket only
     LocalOnly,
     /// `ReloadFailed`: the daemon could not apply its config file
     ReloadFailed,
     /// `Sys`: the daemon's system failed it
     Sys,
-    /// `NoAlerts`: the host has no alert rules
-    NoAlerts,
     /// `SaveFailed`: the daemon could not write its config file (`u`);
     /// nothing changed
     SaveFailed,
@@ -308,12 +302,9 @@ impl ServerError {
             err::TOO_LARGE => ServerError::TooLarge,
             err::CORRUPT => ServerError::Corrupt,
             err::UNKNOWN_REQUEST => ServerError::UnknownRequest,
-            err::NO_JOBS => ServerError::NoJobs,
-            err::NO_AGENTS => ServerError::NoAgents,
             err::LOCAL_ONLY => ServerError::LocalOnly,
             err::RELOAD_FAILED => ServerError::ReloadFailed,
             err::SYS => ServerError::Sys,
-            err::NO_ALERTS => ServerError::NoAlerts,
             err::SAVE_FAILED => ServerError::SaveFailed,
             other => ServerError::Other(other.to_string()),
         }
@@ -326,12 +317,9 @@ impl ServerError {
             ServerError::TooLarge => err::TOO_LARGE,
             ServerError::Corrupt => err::CORRUPT,
             ServerError::UnknownRequest => err::UNKNOWN_REQUEST,
-            ServerError::NoJobs => err::NO_JOBS,
-            ServerError::NoAgents => err::NO_AGENTS,
             ServerError::LocalOnly => err::LOCAL_ONLY,
             ServerError::ReloadFailed => err::RELOAD_FAILED,
             ServerError::Sys => err::SYS,
-            ServerError::NoAlerts => err::NO_ALERTS,
             ServerError::SaveFailed => err::SAVE_FAILED,
             ServerError::Other(s) => s,
         }
@@ -453,13 +441,11 @@ mod tests {
 
     #[test]
     fn names_round_trip_and_display() {
-        for n in [
-            "BadRange", "TooLarge", "Corrupt", "UnknownRequest", "NoJobs", "NoAgents", "LocalOnly", "ReloadFailed", "Sys", "NoAlerts", "SaveFailed", "Whatever",
-        ] {
+        for n in ["BadRange", "TooLarge", "Corrupt", "UnknownRequest", "LocalOnly", "ReloadFailed", "Sys", "SaveFailed", "Whatever"] {
             assert_eq!(ServerError::from_name(n).name(), n);
             assert_eq!(ConnError::Server(ServerError::from_name(n)).to_string(), format!("server error: {n}"));
         }
-        assert_eq!(ServerError::from_name("NoAgents"), ServerError::NoAgents);
+        assert_eq!(ServerError::from_name("LocalOnly"), ServerError::LocalOnly);
         assert_eq!(ServerError::from_name("Nope"), ServerError::Other("Nope".into()));
         assert!(matches!(ConnError::from_err_frame(b"AuthFailed"), ConnError::Auth(AuthError::Rejected)));
         assert!(matches!(ConnError::from_err_frame(b"RateLimited"), ConnError::Auth(AuthError::RateLimited)));

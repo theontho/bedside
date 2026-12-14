@@ -25,9 +25,7 @@ fn scratch(tag: &str) -> Scratch {
     let d = std::env::temp_dir().join(format!("bedside-client-it-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    // no agent or job tracking: nothing of this user's is read, and `g`
-    // and `k` get their errors
-    std::fs::write(d.join("config.toml"), "agents = false\njobs = false\n").unwrap();
+    std::fs::write(d.join("config.toml"), "").unwrap();
     Scratch(d)
 }
 
@@ -117,14 +115,6 @@ fn exercise(mut c: Client) {
 
     // the daemon's errors, typed
     let mut b = Vec::new();
-    proto::usage::request_frame(&mut b, &proto::usage::AgentsRequest::default());
-    assert!(matches!(c.request(&b, resp::AGENTS), Err(ConnError::Server(ServerError::NoAgents))));
-    let mut b = Vec::new();
-    let at = proto::begin(&mut b, req::JOB_SERIES);
-    proto::str16(&mut b, "nope");
-    proto::end(&mut b, at);
-    assert!(matches!(c.request(&b, resp::COMPACT), Err(ConnError::Server(ServerError::NoJobs))));
-    let mut b = Vec::new();
     proto::empty_frame(&mut b, b'~');
     assert!(matches!(c.request(&b, resp::INFO), Err(ConnError::Server(ServerError::UnknownRequest))));
     // refused before it is sent
@@ -185,10 +175,11 @@ fn client_over_connect_stdio() {
     let _d = start_daemon(&s.0);
     exercise(Client::over_command(stdio_command(&s.0)).unwrap());
     // the hello's answer is read before the first answer, whichever
-    // request comes first (alerts: an answer or NoAlerts, not Corrupt)
+    // request comes first
     let mut c = Client::over_command(stdio_command(&s.0)).unwrap();
-    let a = c.alerts();
-    assert!(a.is_ok() || matches!(a, Err(ConnError::Server(bedside_client::ServerError::NoAlerts))), "{a:?}");
+    let mut b = Vec::new();
+    proto::empty_frame(&mut b, b'~');
+    assert!(matches!(c.request(&b, resp::INFO), Err(ConnError::Server(ServerError::UnknownRequest))));
     assert!(c.info().unwrap().host().is_some());
     // binary-mode framing: `start` encodes `[0x00, 0x1a, 0x0d, 0x0a]` (NUL,
     // Ctrl-Z, CR, LF) and `nb = 10` (`0x0a`, bare LF) in both request and
@@ -224,43 +215,6 @@ fn client_over_connect_stdio() {
     assert!(matches!(e, ConnError::Io(_)), "{e:?}");
 }
 
-/// Alerts: a daemon without rules refuses `w` (and does not say `alerts=1`);
-/// one with a rule that always holds answers it with the active alert, and
-/// `bedside alerts` lists it.
-#[test]
-fn client_alerts() {
-    let s = scratch("alerts");
-    let d = start_daemon(&s.0);
-    let mut c = Client::open(&sock(&s.0), None).unwrap();
-    assert!(!c.info().unwrap().serves_alerts());
-    assert!(matches!(c.alerts(), Err(ConnError::Server(ServerError::NoAlerts))));
-    drop((c, d));
-    if !cfg!(feature = "alerts") {
-        return;
-    }
-    std::fs::write(s.0.join("config.toml"), "agents = false\njobs = false\n[alerts]\ndesktop = false\n[alerts.rules]\nalways = \"cpu >= 0\"\n").unwrap();
-    let _d = start_daemon(&s.0);
-    let mut c = Client::open(&sock(&s.0), None).unwrap();
-    assert!(c.info().unwrap().serves_alerts());
-    let until = Instant::now() + Duration::from_secs(10);
-    let a = loop {
-        let a = c.alerts().unwrap();
-        if a.active().count() > 0 || Instant::now() > until {
-            break a;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    };
-    assert!(a.t > 0);
-    let first = a.active().next().expect("the rule fired");
-    assert_eq!((first.rule.as_str(), first.subject.as_str(), first.op.as_str()), ("always", "cpu", ">="));
-    let mut cmd = Command::new(bin());
-    cmd.arg("alerts");
-    scratch_args(&mut cmd, &s.0);
-    let out = cmd.output().unwrap();
-    let text = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success() && text.contains(": 1 active, 0 cleared\nACTIVE   always  "), "{text}");
-}
-
 /// Requests on a subscribed connection, against a real daemon: history
 /// and the newest sample interleaved, info, an error answer, the
 /// listening sockets, and no sample lost or reordered around them.
@@ -278,10 +232,10 @@ fn requests_while_subscribed() {
     let zero = Some(Duration::ZERO);
     assert!(matches!(c.with_timeout(zero).history(t - 86400, t, 1, &["cpu", "mem.used"]), Err(ConnError::Timeout)));
     let mut b = Vec::new();
-    proto::usage::request_frame(&mut b, &proto::usage::AgentsRequest::default());
-    assert!(matches!(c.with_timeout(zero).request(&b, resp::AGENTS), Err(ConnError::Timeout)));
+    proto::empty_frame(&mut b, b'~');
+    assert!(matches!(c.with_timeout(zero).request(&b, resp::INFO), Err(ConnError::Timeout)));
     assert!(c.info().unwrap().host().is_some());
-    assert!(matches!(c.with_timeout(zero).request(&b, resp::AGENTS), Err(ConnError::Timeout)));
+    assert!(matches!(c.with_timeout(zero).request(&b, resp::INFO), Err(ConnError::Timeout)));
     let mut live = c.subscribe().unwrap();
     live.set_timeout(Some(Duration::from_secs(10)));
     let mut times = vec![live.next().unwrap().time()];
@@ -294,8 +248,8 @@ fn requests_while_subscribed() {
         let info = live.info().unwrap();
         assert!(info.host().is_some(), "{info:?}");
         let mut b = Vec::new();
-        proto::usage::request_frame(&mut b, &proto::usage::AgentsRequest::default());
-        assert!(matches!(live.request(&b, resp::AGENTS), Err(ConnError::Server(ServerError::NoAgents))));
+        proto::empty_frame(&mut b, b'~');
+        assert!(matches!(live.request(&b, resp::INFO), Err(ConnError::Server(ServerError::UnknownRequest))));
         let ls = live.listening_report().unwrap();
         let me = ls.listeners.iter().find(|r| r.port == port && r.pid == Some(std::process::id()));
         let me = me.unwrap_or_else(|| panic!("port {port} not in {:?}", ls.listeners));
@@ -355,7 +309,7 @@ fn storage_settings_over_the_socket_not_tcp() {
     let (port, before, _d) = loop {
         let port = free_port();
         if cfg!(feature = "net") {
-            std::fs::write(&file, format!("# scratch\nagents = false\njobs = false\n[api]\nlisten = [\"127.0.0.1:{port}\"]\nauth = \"off\"\n")).unwrap();
+            std::fs::write(&file, format!("# scratch\n[api]\nlisten = [\"127.0.0.1:{port}\"]\nauth = \"off\"\n")).unwrap();
         }
         let before = std::fs::read_to_string(&file).unwrap();
         let d = start_daemon(&s.0);
@@ -378,7 +332,7 @@ fn storage_settings_over_the_socket_not_tcp() {
     // no [budget]: the auto total (a recommended notch, at most 256M) and
     // the planner's retention, at least the default
     assert!(f.fs_size.is_some_and(|n| n > 0) && f.categories[0].retention >= 30 * 86400, "{f:?}");
-    assert!(f.total_auto && f.total.budget.is_some_and(|b| (8 << 20..=256 << 20).contains(&b)) && f.retention_auto == [true; 4], "{f:?}");
+    assert!(f.total_auto && f.total.budget.is_some_and(|b| (8 << 20..=256 << 20).contains(&b)) && f.retention_auto == [true; 3], "{f:?}");
     assert_eq!(info.get("store.limit"), Some("auto"));
     // bedside storage: the plan, a dry run, then the total set
     let run = |args: &[&str]| {
@@ -485,7 +439,7 @@ fn changes_follow_a_cursor_across_restarts() {
         assert!(Instant::now() < until, "no history: {ch:?}");
         std::thread::sleep(Duration::from_millis(200));
     };
-    assert!(first.full && first.agents.is_none() && first.jobs.is_none(), "{first:?}");
+    assert!(first.full, "{first:?}");
     assert!(first.history_from <= Some(first.t) && first.history_from == first.history_oldest.iter().flatten().min().copied(), "{first:?}");
     std::thread::sleep(Duration::from_millis(2200));
     let second = ask(&first.cursor);

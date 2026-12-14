@@ -137,9 +137,6 @@ impl Tracks {
         {
             return true;
         }
-        if name.starts_with("tok.") && (name.ends_with(".in") || name.ends_with(".out") || name.ends_with(".cache_r") || name.ends_with(".cache_w")) {
-            return true;
-        }
         matches!(
             name,
             "cpu.usr"
@@ -163,41 +160,6 @@ impl Tracks {
         )
     }
 
-    /// Sum zoomed token-rate buckets across `in`/`out`/`cache_r`/`cache_w`
-    /// for all kinds (`kind == None`) or one kind (`Some("claude")`).
-    /// Into `out` (a buffer reused across rows); false when no series has data.
-    pub(crate) fn tok_zoom(&self, kind: Option<&str>, skip: u8, n: usize, out: &mut Vec<f64>) -> bool {
-        out.clear();
-        if n == 0 {
-            return false;
-        }
-        out.resize(n, 0.0);
-        let mut any = false;
-        // the token kinds the rates count (`i` in the agents view)
-        for (suf, bit) in [
-            ("in", proto::AGENTS_SKIP_INPUT),
-            ("cache_w", proto::AGENTS_SKIP_INPUT),
-            ("out", proto::AGENTS_SKIP_OUTPUT),
-            ("cache_r", proto::AGENTS_SKIP_CACHED),
-        ] {
-            if skip & bit != 0 {
-                continue;
-            }
-            let key = match kind {
-                Some(k) => sf!(40, "tok.{k}.{suf}"),
-                None => sf!(40, "tok.{suf}"),
-            };
-            let Some(ti) = self.find(&key) else { continue };
-            let src = &self.z[ti];
-            for (o, &v) in out.iter_mut().zip(src.iter()) {
-                if !v.is_nan() {
-                    *o += f64::from(v);
-                    any = true;
-                }
-            }
-        }
-        any
-    }
     /// Add tracks for wanted names new in the directory and refresh cached indices.
     pub(super) fn sync(&mut self, names: &[String]) {
         self.dir_idx.fill(None);
@@ -363,11 +325,6 @@ impl Info {
             let line_end = if end > pos && b[end - 1] == b'\r' { end - 1 } else { end };
             if let Some(rel) = b[pos..line_end].iter().position(|&c| c == b'=') {
                 let eq = pos + rel;
-                // a view this build leaves out stays hidden (crate::features)
-                if crate::features::hidden_info_key(&b[pos..eq]) {
-                    pos = if end < b.len() { end + 1 } else { b.len() };
-                    continue;
-                }
                 if let (Ok(s), Ok(e), Ok(le)) = (u16::try_from(pos), u16::try_from(eq), u16::try_from(line_end)) {
                     self.kv.push((s, e, le));
                     if &b[pos..eq] == b"os" && &b[eq + 1..line_end] == b"linux" {
@@ -629,9 +586,9 @@ impl<'c> State<'c> {
 
     /// Series needed for graphs (history queries).
     pub(super) fn graph_names(&self) -> Vec<&str> {
-        const FIXED: [&str; 21] = [
+        const FIXED: [&str; 20] = [
             "cpu", "mem.used", "mem.total", "p.pkg", "p.core", "p.psys", "p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx", "p.sys", "p.cpu", "p.gpu", "p.ane",
-            "p.dram", "p.display", "p.wall", "p.module", "p.module.gpu_soc", "p.module.cpu_cv", "p.module.5v",
+            "p.dram", "p.display", "p.module", "p.module.gpu_soc", "p.module.cpu_cv", "p.module.5v",
         ];
         const MAX: usize = 512;
         let mut v: Vec<&str> = FIXED.to_vec();
@@ -697,8 +654,8 @@ impl<'c> State<'c> {
     }
 
     /// The cost line under the power parts: the zoom window's energy and
-    /// cost, or the cost per hour and day at the wall (a smart plug, the
-    /// whole Mac, or estimated from the total). None without a price.
+    /// cost, or the cost per hour and day at the wall (the whole Mac, or
+    /// estimated from the total). None without a price.
     pub(super) fn cost_line(&self, pw: &Power) -> Option<SBuf<128>> {
         let price = self.info.num("price_per_kwh")?;
         let cur = self.info.get("currency").unwrap_or("$");
@@ -707,19 +664,12 @@ impl<'c> State<'c> {
             return Some(sf!(128, "{} window: {kwh:.2} kWh = {cur}{:.2} ({cur}{price:.2}/kWh)", self.mode.name(), kwh * price));
         }
         let t = pw.total?;
-        let plug = self.dir.get("p.wall");
         let whole = pw.label == "whole Mac";
         let base = self.info.num("baseline_watts").unwrap_or(30.0);
         let eff = self.info.num("psu_efficiency").unwrap_or(0.9);
-        let wall = plug.unwrap_or(if whole { t } else { (t + base) / eff });
-        let approx = if plug.is_some() || whole { "" } else { "≈" };
-        let tag = if plug.is_some() {
-            " wall"
-        } else if whole {
-            ""
-        } else {
-            " wall est."
-        };
+        let wall = if whole { t } else { (t + base) / eff };
+        let approx = if whole { "" } else { "≈" };
+        let tag = if whole { "" } else { " wall est." };
         Some(sf!(128, "{cur}{:.3}/h · {cur}{:.2}/day at {approx}{wall:.0}W{tag}", wall / 1000.0 * price, wall * 24.0 / 1000.0 * price))
     }
 

@@ -1,39 +1,27 @@
-//! Generic labels for what identifies work at privacy 1 and above: job
-//! labels become "job 3", agent-coord agents and worktrees "agent 1",
-//! repositories "repo 2", agent sessions (titles and ids) "session 4",
-//! programs named by a path in a home directory "process 5", filesystems
-//! mounted in one "fs 1", other such paths in messages "path 1" and
-//! addresses a socket listens on that can name the host "addr 1".
+//! Generic labels for what identifies work at privacy 1 and above:
+//! programs named by a path in a home directory become "process 5",
+//! filesystems mounted in one "fs 1", other such paths in messages "path 1"
+//! and addresses a socket listens on that can name the host "addr 1".
 //!
 //! A number is handed out the first time a value is seen and kept while the
-//! TUI runs, one map per kind: the same job is "job 3" across refreshes,
-//! views and the fleet's hosts, and the same repository "repo 2" wherever
-//! it shows.
+//! TUI runs, one map per kind.
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
-    Job,
-    Agent,
-    Repo,
-    Session,
     Process,
     Fs,
     Path,
     Addr,
 }
 
-const KINDS: usize = 8;
+const KINDS: usize = 4;
 
 impl Kind {
     fn prefix(self) -> &'static str {
         match self {
-            Kind::Job => "job",
-            Kind::Agent => "agent",
-            Kind::Repo => "repo",
-            Kind::Session => "session",
             Kind::Process => "process",
             Kind::Fs => "fs",
             Kind::Path => "path",
@@ -81,15 +69,9 @@ impl Anon {
         n
     }
 
-    /// "job 3": `real`'s label.
+    /// "process 3": `real`'s label.
     pub fn label(&self, k: Kind, real: &str) -> String {
         format!("{} {}", k.prefix(), self.num(k, real))
-    }
-
-    /// `real`, or its label at privacy 1 and above (an empty value stays
-    /// empty: there is nothing to hide).
-    pub fn work<'a>(&self, privacy: u8, k: Kind, real: &'a str) -> Cow<'a, str> {
-        if privacy == 0 || real.is_empty() { Cow::Borrowed(real) } else { Cow::Owned(self.label(k, real)) }
     }
 
     /// A program's name as shown: at privacy 1 the last part of a path
@@ -203,28 +185,24 @@ mod tests {
     #[test]
     fn numbers_are_stable_per_kind_and_value() {
         let a = Anon::new();
-        assert_eq!(a.label(Kind::Job, "build-x"), "job 1");
-        assert_eq!(a.label(Kind::Job, "test-y"), "job 2");
-        assert_eq!(a.label(Kind::Job, "build-x"), "job 1", "seen again: the same number");
+        assert_eq!(a.label(Kind::Process, "build-x"), "process 1");
+        assert_eq!(a.label(Kind::Process, "test-y"), "process 2");
+        assert_eq!(a.label(Kind::Process, "build-x"), "process 1", "seen again: the same number");
         // each kind counts on its own
-        assert_eq!(a.label(Kind::Repo, "build-x"), "repo 1");
-        assert_eq!(a.label(Kind::Repo, "/w/secret"), "repo 2");
-        assert_eq!(a.label(Kind::Job, "test-y"), "job 2");
+        assert_eq!(a.label(Kind::Path, "build-x"), "path 1");
+        assert_eq!(a.label(Kind::Path, "/w/secret"), "path 2");
+        assert_eq!(a.label(Kind::Process, "test-y"), "process 2");
         // asked a thousand times in any order, nothing moves
         for i in 0..1000 {
-            let _ = a.label(Kind::Session, &format!("s{}", i % 7));
+            let _ = a.label(Kind::Addr, &format!("a{}", i % 7));
         }
-        assert_eq!(a.label(Kind::Session, "s3"), "session 4");
-        assert_eq!(a.label(Kind::Job, "build-x"), "job 1");
+        assert_eq!(a.label(Kind::Addr, "a3"), "addr 4");
+        assert_eq!(a.label(Kind::Process, "build-x"), "process 1");
     }
 
     #[test]
-    fn work_programs_mounts_and_free_text() {
+    fn programs_mounts_and_free_text() {
         let a = Anon::new();
-        assert_eq!(a.work(0, Kind::Job, "secret"), "secret");
-        assert_eq!(a.work(1, Kind::Job, "secret"), "job 1");
-        assert_eq!(a.work(2, Kind::Job, "secret"), "job 1");
-        assert_eq!(a.work(1, Kind::Job, ""), "");
         // programs: a plain name stays at 1; a path keeps its last part,
         // unless it is in a home directory; at 2 every name is a number
         assert_eq!(a.program(1, "sshd", "/usr/sbin/sshd -D"), "sshd");

@@ -4,13 +4,8 @@
 //! reconnect backoff as the main view, and a short in-memory history per
 //! host from live frames.
 //!
-//! The agents (`a`) and jobs (`j`) views have fleet versions: while one is
-//! shown, every host that tracks them is asked every 2 s over the same
-//! connections, and the answers are merged into one list with a host
-//! column (`agentsview::View::set_fleet`, `jobsview::View::set_fleet`).
-//!
 //! With more hosts than the cards fit, a table takes their place, and `e`
-//! shows the energy, cost and tokens per host over a period (`table`).
+//! shows the energy and cost per host over a period (`table`).
 use super::btop::{self, Ctx, Rect, Reg, st_, tag, tag_r};
 use super::graph::{self, ColorBy, Grad};
 use super::input::{Act, Hint, Hits, Nav};
@@ -29,34 +24,18 @@ pub const MAX_HOSTS: usize = 256;
 const MAX_ADDRS: usize = 8;
 const MAX_GPU_ROWS: usize = 2;
 const PREFILL_SAMPLES: i64 = 300;
-/// How often a fleet sub-view asks each host.
-const SUB_EVERY_NS: u64 = 2_000_000_000;
-/// A host's answer older than this is dropped from a fleet sub-view (the
-/// host stopped answering: down, or lost its tracking).
-const SUB_STALE_NS: u64 = 10_000_000_000;
 const PREFILL_NAMES: [&str; 18] = [
     "cpu", "mem.used", "mem.total", "p.sys", "p.cpu", "p.gpu", "p.ane", "p.dram", "p.display", "p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx", "p.pkg",
     "p.module", "p.module.gpu_soc", "p.module.cpu_cv", "p.module.5v",
 ];
 
-/// The fleet's sub-view: the cards (or the table), every host's agents or
-/// jobs, or the energy, cost and tokens per host over a period (`e`).
+/// The fleet's sub-view: the cards (or the table), or the energy and cost
+/// per host over a period (`e`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Sub {
     #[default]
     Cards,
-    Agents,
-    Jobs,
     Period,
-}
-
-/// One host's last answer for a sub-view.
-#[derive(Default)]
-struct SubAnswer {
-    /// the agents answer, in the zone shown (the jobs' are in `jobs_feed`)
-    ans: Option<crate::proto::agents::Agents>,
-    req_ns: u64,
-    at_ns: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -121,26 +100,8 @@ pub struct FHost {
     top_home: bool,
     top_cpu: Option<f64>,
     top_req_ns: u64,
-    /// active alerts (daemons with `alerts=1`), asked for every 10 s
-    alerts_active: usize,
-    alerts_req_ns: u64,
     /// reusable buffer for incoming frames (avoids per-frame Vec allocation)
     frame_buf: Vec<u8>,
-    /// last agents (`g`) and jobs (`j`) answers, for the fleet sub-views
-    /// (the jobs answers are merged into `jobs_feed`, not kept raw)
-    agents: SubAnswer,
-    jobs: SubAnswer,
-    jobs_feed: super::jobsview::Feed,
-    /// a job's series (`k` answers; None: `E NoJobs`) for the fleet's job
-    /// drill-down, handed to it after each read
-    job_series: Vec<Option<proto::RFrame>>,
-    /// a connection opened since the drill-down last looked: what it
-    /// asked of this host on the old one never comes
-    fresh_conn: bool,
-    /// when the jobs' totals by label were last asked for (a long period)
-    groups_req_ns: u64,
-    /// the table's running jobs: when last asked (every 15 s)
-    live_jobs_req_ns: u64,
     /// the period view: when its answers were last asked for (every 60 s),
     /// for the period starting at `period_start`
     period_req_ns: u64,
@@ -149,20 +110,10 @@ pub struct FHost {
     pending: u8,
     /// the energy at the wall over the period asked for last
     energy: Option<table::Energy>,
-    /// the agents' totals per period (name, tokens, cost, sessions), from
-    /// the agents answer of `ag_at_ns`
-    ag_periods: Vec<table::AgPeriod>,
-    ag_at_ns: u64,
     /// the collector's copy of its history, while it does not answer
     /// (`[collector]` on this machine); read again every minute
     copy: Option<Box<CopyView>>,
     copy_at_ns: u64,
-    /// found on the local network ([discovery] browse), not in `[hosts]`
-    found: bool,
-    /// found, wants a token and there is none for it: never connected
-    no_token: bool,
-    /// how to give it one (shown in its card)
-    hint: [String; 2],
 }
 
 impl FHost {
@@ -200,25 +151,11 @@ impl FHost {
             top_home: false,
             top_cpu: None,
             top_req_ns: 0,
-            alerts_active: 0,
-            alerts_req_ns: 0,
             frame_buf: Vec::new(),
-            agents: SubAnswer::default(),
-            jobs: SubAnswer::default(),
-            jobs_feed: Default::default(),
-            job_series: Vec::new(),
-            fresh_conn: false,
-            groups_req_ns: 0,
-            live_jobs_req_ns: 0,
             period_req_ns: 0,
             period_start: 0,
             pending: 0,
             energy: None,
-            ag_periods: Vec::new(),
-            ag_at_ns: 0,
-            found: false,
-            no_token: false,
-            hint: Default::default(),
             copy: None,
             copy_at_ns: 0,
         }
@@ -287,7 +224,6 @@ impl FHost {
         self.conn = Some(cn);
         // answers asked for on the last connection never come
         self.pending = 0;
-        self.fresh_conn = true;
         self.state = if self.hs.is_some() { HostState::Connecting } else { HostState::Live };
         self.live_seen = false;
         self.prefilled = false;
@@ -448,32 +384,8 @@ fn connect_nonblocking(sa: &SocketAddr) -> std::io::Result<(TcpStream, bool)> {
 #[cfg(windows)]
 use crate::win::net::connect_nonblocking;
 
-/// Looking for daemons on the local network.
-struct Browse {
-    disc: crate::config::Discovery,
-    /// a browse in progress
-    rx: Option<mpsc::Receiver<Vec<crate::discovery::Found>>>,
-    /// when the next one is due (while the view is open)
-    next_ns: u64,
-    /// hosts added from browses
-    found: usize,
-}
-
-/// A host found, or one whose token turned up since: its number, its
-/// entry, and whether it is still without a token (not to be connected).
-pub type Added = (usize, CfgHost, bool);
-
-/// How often the fleet view looks for daemons again while it is open.
-const BROWSE_EVERY_NS: u64 = 120_000_000_000;
-
 pub struct Fleet {
     hosts: Vec<FHost>,
-    /// the number the next host found gets (the app's host list's length)
-    next_idx: usize,
-    /// [discovery] browse: None when off
-    browse: Option<Browse>,
-    /// hosts found and not yet taken by `take_added`
-    added: Vec<Added>,
     /// pollfd index (from the first fleet fd) -> host index, as filled by fds()
     fd_host: Vec<usize>,
     open: bool,
@@ -483,13 +395,8 @@ pub struct Fleet {
     pub scroll: usize,
     /// the grid of the last frame (scroll limits, drag step)
     pub grid: Grid,
-    /// the sub-view shown (agents, jobs) and its merged lists
+    /// the sub-view shown (cards/table or period)
     sub: Sub,
-    sub_dirty: bool,
-    /// the privacy level the sub-view's lists were merged at (host labels)
-    sub_privacy: u8,
-    pub agents: super::agentsview::View,
-    pub jobs: super::jobsview::View,
     /// cards, table or either by size (`v`)
     pub layout: table::Layout,
     /// the last frame showed the table (not the cards)
@@ -507,8 +414,8 @@ pub struct Fleet {
     /// the collector's directory, when this machine runs one: hosts that
     /// do not answer show its copy of their history
     pub copies: Option<std::path::PathBuf>,
-    /// the period view (`e`): shown, its period (an index into
-    /// `jobsview::periods(agent_days)`), order and scroll
+    /// the period view (`e`): shown, its period (0=today, 1=7d, 2=30d),
+    /// order and scroll
     pub period_on: bool,
     pub pperiod: usize,
     pub psort: Option<table::PCol>,
@@ -519,7 +426,6 @@ pub struct Fleet {
 impl Fleet {
     pub fn new(hosts: &[CfgHost]) -> Fleet {
         let extra = hosts.len().saturating_sub(MAX_HOSTS);
-        let next_idx = hosts.len();
         let hosts = hosts.iter().take(MAX_HOSTS).enumerate().map(|(i, h)| FHost::new(h, i)).collect();
         Fleet {
             hosts,
@@ -529,10 +435,6 @@ impl Fleet {
             scroll: 0,
             grid: Grid::default(),
             sub: Sub::Cards,
-            sub_dirty: false,
-            sub_privacy: 0,
-            agents: Default::default(),
-            jobs: Default::default(),
             layout: table::Layout::Auto,
             table_on: false,
             filter: String::new(),
@@ -546,153 +448,7 @@ impl Fleet {
             psort_rev: false,
             pscroll: Default::default(),
             copies: None,
-            next_idx,
-            browse: None,
-            added: Vec::new(),
         }
-    }
-
-    /// Look for daemons on the local network while the view is open
-    /// (`[discovery] browse`, `--discover`): at each open and every 2
-    /// minutes while it stays open.
-    pub fn set_browse(&mut self, d: &crate::config::Discovery) {
-        self.browse = Some(Browse { disc: d.clone(), rx: None, next_ns: 0, found: 0 });
-    }
-
-    /// A browse is due: start it on a thread of its own.
-    fn start_browse(&mut self) {
-        let Some(b) = self.browse.as_mut() else { return };
-        if b.rx.is_some() {
-            return;
-        }
-        b.next_ns = sys::mono_ns() + BROWSE_EVERY_NS;
-        let (tx, rx) = mpsc::channel();
-        let run = move || {
-            let _ = tx.send(crate::discovery::browse(crate::discovery::BROWSE_MS, crate::discovery::MAX_FOUND).unwrap_or_default());
-        };
-        if std::thread::Builder::new().name("fleet-browse".into()).spawn(run).is_ok() {
-            b.rx = Some(rx);
-        }
-    }
-
-    /// A finished browse (`wait`: block until it is, at most a second past
-    /// its time): its hosts merged in. True when any was added.
-    fn take_browse(&mut self, wait: bool) -> bool {
-        let Some(b) = self.browse.as_mut() else { return false };
-        let Some(rx) = &b.rx else { return false };
-        let found = if wait {
-            rx.recv_timeout(std::time::Duration::from_millis(crate::discovery::BROWSE_MS + 1000)).map_err(|_| ())
-        } else {
-            match rx.try_recv() {
-                Err(mpsc::TryRecvError::Empty) => return false,
-                r => r.map_err(|_| ()),
-            }
-        };
-        b.rx = None;
-        self.merge_found(found.unwrap_or_default())
-    }
-
-    /// Add the found daemons that are not this machine and not already
-    /// shown (by name, case ignored, address, or the name a host reported),
-    /// at most `discovery::MAX_FOUND` of them. One that wants a token gets
-    /// its key file or `[discovery] token`; without either it is shown as
-    /// found and never connected. True when any was added.
-    fn merge_found(&mut self, found: Vec<crate::discovery::Found>) -> bool {
-        let Some(b) = self.browse.as_mut() else { return false };
-        let local = crate::discovery::local_ips();
-        let mut added = false;
-        for f in found {
-            if f.addr.ip().is_loopback() || local.contains(f.addr.ip()) {
-                continue;
-            }
-            let addr = f.addr.to_string();
-            // a host found before, at a new address or port (DHCP, a
-            // restart): moved there and connected again
-            if let Some(h) = self.hosts.iter_mut().find(|h| h.found && h.name == f.name) {
-                if h.addr != addr {
-                    h.addr = addr;
-                    h.conn = None;
-                    h.hs = None;
-                    h.pend = None;
-                    h.res = None;
-                    h.addrs.clear();
-                    h.reconnect_at_ns = 0;
-                    h.backoff_ms = 0;
-                    if !matches!(h.state, HostState::AuthFailed | HostState::Version(_)) {
-                        h.state = HostState::Idle;
-                    }
-                    self.added.push((h.idx, CfgHost { name: h.name.clone(), addr: h.addr.clone(), token: h.token.clone() }, h.no_token));
-                    if self.open && !h.no_token && !h.dup {
-                        h.start_connect();
-                    }
-                }
-                continue;
-            }
-            if b.found >= crate::discovery::MAX_FOUND || self.hosts.len() >= MAX_HOSTS {
-                continue;
-            }
-            let sa = SocketAddr::V4(f.addr);
-            let alias = crate::discovery::safe_name(&f.name);
-            let shown = |h: &FHost| {
-                h.name.eq_ignore_ascii_case(&f.name)
-                    || h.name.eq_ignore_ascii_case(&alias)
-                    || h.addr == addr
-                    || h.addrs.contains(&sa)
-                    || h.info.get("host").is_some_and(|n| n.eq_ignore_ascii_case(&f.name))
-            };
-            if self.hosts.iter().any(shown) {
-                continue;
-            }
-            // a daemon with auth off is read without a token (one that does
-            // not load would stop the connection before it learns that)
-            let token = if f.auth { crate::discovery::token_for(&b.disc, &f.name) } else { String::new() };
-            let ch = CfgHost { name: f.name.clone(), addr, token };
-            let mut h = FHost::new(&ch, self.next_idx);
-            h.found = true;
-            h.no_token = f.auth && ch.token.is_empty();
-            if h.no_token {
-                h.hint = crate::discovery::token_hint(&b.disc, &f.name);
-            }
-            if self.open && !h.no_token {
-                h.start_connect();
-            }
-            self.added.push((h.idx, ch, h.no_token));
-            self.hosts.push(h);
-            self.next_idx += 1;
-            b.found += 1;
-            added = true;
-        }
-        self.refresh_tokens();
-        added
-    }
-
-    /// A found host without a token whose key file (or `[discovery]
-    /// token`) is there now: given it, and connected while the view is
-    /// open. Done at each open and after each browse, so saving the line
-    /// its card asks for is enough.
-    fn refresh_tokens(&mut self) {
-        let Some(b) = self.browse.as_ref() else { return };
-        for h in self.hosts.iter_mut().filter(|h| h.no_token) {
-            let token = crate::discovery::token_for(&b.disc, &h.name);
-            if token.is_empty() {
-                continue;
-            }
-            h.token = token;
-            h.no_token = false;
-            h.hint = Default::default();
-            self.added.push((h.idx, CfgHost { name: h.name.clone(), addr: h.addr.clone(), token: h.token.clone() }, false));
-            if self.open && h.conn.is_none() && h.pend.is_none() && h.res.is_none() {
-                h.start_connect();
-            }
-        }
-    }
-
-    /// The hosts found, or given a token, since the last call, in the order
-    /// their numbers were given (the app's host list takes them, so `1`-`9`,
-    /// a click and tab open them; one still without a token is not
-    /// connected there either).
-    pub fn take_added(&mut self) -> Vec<Added> {
-        std::mem::take(&mut self.added)
     }
 
     /// Read the collector's copies of the hosts that do not answer (at
@@ -721,12 +477,10 @@ impl Fleet {
     /// Start connecting to every host (non-blocking).
     pub fn open(&mut self) {
         self.open = true;
-        self.refresh_tokens();
-        self.start_browse();
         for h in &mut self.hosts {
             h.backoff_ms = 0;
             h.reconnect_at_ns = 0;
-            if h.conn.is_none() && h.pend.is_none() && h.res.is_none() && !h.dup && !h.no_token {
+            if h.conn.is_none() && h.pend.is_none() && h.res.is_none() && !h.dup {
                 h.hs = None;
                 h.start_connect();
             }
@@ -793,25 +547,14 @@ impl Fleet {
         changed
     }
 
-    /// Read what host `hi`'s connection has (waiting at most `ms`): its
-    /// frames, and a job's series to the jobs' drill-down.
+    /// Read what host `hi`'s connection has (waiting at most `ms`).
     fn read_host(&mut self, hi: usize, ms: u64) {
         let h = &mut self.hosts[hi];
         let Some(cn) = h.conn.as_mut() else { return };
         match cn.fill(proto::ms(ms)) {
             Ok(Fill::Ready) => {
                 h.last_frame_ns = sys::mono_ns();
-                let before = (h.agents.at_ns, h.jobs.at_ns);
                 drain(h);
-                if before != (h.agents.at_ns, h.jobs.at_ns) {
-                    self.sub_dirty = true;
-                }
-                for f in std::mem::take(&mut self.hosts[hi].job_series) {
-                    match f {
-                        Some(f) => self.jobs.on_series_from(hi, &f),
-                        None => self.jobs.on_series_error_from(hi),
-                    }
-                }
                 self.mark_dups();
             }
             Ok(Fill::Eof) | Err(_) => h.lost(),
@@ -826,10 +569,7 @@ impl Fleet {
             return false;
         }
         let now = sys::mono_ns();
-        let mut changed = self.take_browse(false);
-        if self.browse.as_ref().is_some_and(|b| b.rx.is_none() && now >= b.next_ns) {
-            self.start_browse();
-        }
+        let mut changed = false;
         for h in &mut self.hosts {
             if h.dup {
                 continue;
@@ -861,15 +601,6 @@ impl Fleet {
                 h.top_req_ns = now;
                 let _ = cn.send(&[6, 0, 0, 0, b'p', 0, 1, 0, 0, 0]); // cpu, n = 1, no pid list
             }
-            if h.hs.is_none()
-                && h.state == HostState::Live
-                && super::alertsview::served(&h.info)
-                && now.saturating_sub(h.alerts_req_ns) >= 10_000_000_000
-                && let Some(cn) = h.conn.as_mut()
-            {
-                h.alerts_req_ns = now;
-                let _ = cn.send(&[1, 0, 0, 0, proto::req::ALERTS]);
-            }
             if h.conn.is_some() {
                 let quiet = (3 * h.interval_s as u64 * 1_000_000_000).max(10_000_000_000);
                 if now.saturating_sub(h.last_frame_ns) > quiet {
@@ -893,10 +624,6 @@ impl Fleet {
         }
         let now = sys::mono_ns();
         let mut t: u64 = 1_000_000_000;
-        // a browse is checked for its answer every 100 ms
-        if self.browse.as_ref().is_some_and(|b| b.rx.is_some()) {
-            t = 100_000_000;
-        }
         for h in &self.hosts {
             if h.reconnect_at_ns != 0 {
                 t = t.min(h.reconnect_at_ns.saturating_sub(now));
@@ -915,15 +642,13 @@ impl Fleet {
     /// Headless: wait until every visible host has a live frame (or failed),
     /// at most `ms`.
     pub fn gather(&mut self, ms: u64) {
-        // the hosts a browse finds first (they start connecting as added)
-        self.take_browse(true);
         let until = sys::mono_ns() + ms * 1_000_000;
         let mut pfds = Vec::new();
         while sys::mono_ns() < until {
             let mut done = true;
             let mut resolving = false;
             for h in &mut self.hosts {
-                if !h.dup && !h.no_token && (!h.live_seen || !h.filled) && !matches!(h.state, HostState::Down | HostState::AuthFailed | HostState::Version(_)) {
+                if !h.dup && (!h.live_seen || !h.filled) && !matches!(h.state, HostState::Down | HostState::AuthFailed | HostState::Version(_)) {
                     done = false;
                 }
                 if h.res.is_some() {
@@ -951,207 +676,43 @@ impl Fleet {
         }
     }
 
-    /// Ask every host for the agents and jobs again at the next `set_sub` (a
-    /// setting of the request changed).
-    pub fn ask_sub_now(&mut self) {
-        for h in &mut self.hosts {
-            h.agents.req_ns = 0;
-            h.jobs.req_ns = 0;
-            h.groups_req_ns = 0;
-            h.period_req_ns = 0;
-            h.live_jobs_req_ns = 0;
-        }
-        self.sub_dirty = true;
-    }
-
-    /// Show the cards (or table), every host's agents or jobs, or the
-    /// period view. Called before each wait of the main loop: while the
-    /// agents or jobs are shown it asks each host that tracks them every
-    /// 2 s (at once when the sub-view opens), the table every 15 s for the
-    /// running jobs, the period view every minute; it drops answers that
-    /// stopped coming. `o`: the options the requests follow (periods,
-    /// token kinds).
-    pub fn set_sub(&mut self, sub: Sub, o: &super::btheme::Opts) {
+    /// Show the cards (or table) or the period view. Called before each wait
+    /// of the main loop: while the period view is shown it asks each host
+    /// once a minute for its power series over the period.
+    pub fn set_sub(&mut self, sub: Sub) {
         if sub != self.sub {
             for h in &mut self.hosts {
-                h.agents.req_ns = 0;
-                h.jobs.req_ns = 0;
                 h.period_req_ns = 0;
-                h.live_jobs_req_ns = 0;
             }
             self.sub = sub;
-            self.sub_dirty = true;
         }
-        if !self.open {
+        if !self.open || sub != Sub::Period {
             return;
         }
         let now = sys::mono_ns();
-        // a host connected anew: the drill-down asks it again
-        for (i, h) in self.hosts.iter_mut().enumerate() {
-            if std::mem::take(&mut h.fresh_conn) {
-                self.jobs.host_reconnected(i);
-            }
-        }
-        // the jobs' drill-down: its job's series, from that job's host
-        if sub == Sub::Jobs
-            && let Some(h) = self.jobs.detail_host().and_then(|i| self.hosts.get_mut(i))
-            && h.hs.is_none()
-            && h.state == HostState::Live
-            && let Some(cn) = h.conn.as_mut()
-        {
-            self.jobs.ask_series(cn, now);
-        }
-        let days = self.jobs.days(o.job_days);
-        let table_on = self.table_on;
-        let pdays = self.period_days(o.agent_days);
-        // answers come every 2 s in the agents and jobs views, more slowly
-        // in the table (15 s) and the period view (60 s)
-        let stale = match sub {
-            Sub::Period => 3 * table::PERIOD_EVERY_NS,
-            Sub::Cards => 4 * table::LIVE_JOBS_EVERY_NS,
-            _ => SUB_STALE_NS,
-        };
+        let pdays = self.period_days();
         for h in &mut self.hosts {
-            if h.dup {
+            if h.dup || h.hs.is_some() || h.state != HostState::Live || h.conn.is_none() {
                 continue;
             }
-            for a in [&mut h.agents, &mut h.jobs] {
-                if a.at_ns != 0 && now.saturating_sub(a.at_ns) > stale {
-                    a.ans = None;
-                    a.at_ns = 0;
-                    self.sub_dirty = true;
-                }
-            }
-            if h.jobs.at_ns == 0 && h.jobs_feed.have() {
-                h.jobs_feed = Default::default();
-            }
-            // only once the handshake is done (see tick)
-            if h.hs.is_some() || h.state != HostState::Live || h.conn.is_none() {
-                continue;
-            }
-            match sub {
-                Sub::Cards => {
-                    if table_on {
-                        table::ask_live_jobs(h, now);
-                    }
-                    continue;
-                }
-                Sub::Period => {
-                    table::ask_period(h, pdays, o.agent_days, now);
-                    continue;
-                }
-                Sub::Agents | Sub::Jobs => {}
-            }
-            // tracked: the daemon's info has `agents=` / `jobs=1`
-            // a long period of jobs: the totals by label, every minute
-            if sub == Sub::Jobs
-                && h.info.get("jobs") == Some("1")
-                && super::jobsview::groups_due(&h.jobs_feed, days, h.groups_req_ns, now)
-                && let Some(cn) = h.conn.as_mut()
-            {
-                h.groups_req_ns = now;
-                let mut b = Vec::with_capacity(16);
-                super::jobsview::groups_request_frame(&mut b, days, sys::now());
-                let _ = cn.send(&b);
-            }
-            let (tracked, a) = match sub {
-                Sub::Agents => (h.info.get("agents").is_some(), &mut h.agents),
-                _ => (h.info.get("jobs") == Some("1"), &mut h.jobs),
-            };
-            if !tracked || (a.req_ns != 0 && now.saturating_sub(a.req_ns) < SUB_EVERY_NS) {
-                continue;
-            }
-            let Some(cn) = h.conn.as_mut() else { continue };
-            a.req_ns = now;
-            let mut b = Vec::with_capacity(16);
-            if sub == Sub::Agents {
-                // with the details at any privacy: the view numbers them
-                crate::agentzone::encode_periods(&mut b, o.rate_skip, o.agent_days, &crate::agentzone::view(), sys::now());
-            } else {
-                super::jobsview::request_frame(&mut b, h.jobs_feed.since(sys::now()));
-            }
-            let _ = cn.send(&b);
+            table::ask_period(h, pdays, now);
         }
     }
 
-    /// The period view's period in days (`d`: 1, 7, 30, the custom one).
-    pub fn period_days(&self, agent_days: u16) -> u16 {
-        let p = super::jobsview::periods(agent_days);
-        p[self.pperiod.min(p.len() - 1)]
+    /// The period view's period in days (`d`: 1, 7, 30).
+    pub fn period_days(&self) -> u16 {
+        const PERIODS: [u16; 3] = [1, 7, 30];
+        PERIODS[self.pperiod.min(PERIODS.len() - 1)]
     }
 
-    /// Whether the hosts track the sub-view: Some(true) when one does,
-    /// None while some host's info is still on its way, else Some(false).
-    fn sub_tracked(&self, sub: Sub) -> Option<bool> {
-        let mut pending = false;
-        for h in self.hosts.iter().filter(|h| !h.dup) {
-            let on = match sub {
-                Sub::Agents => h.info.get("agents").is_some(),
-                _ => h.info.get("jobs") == Some("1"),
-            };
-            if on {
-                return Some(true);
-            }
-            if h.info.get("host").is_none() && !h.no_token && !matches!(h.state, HostState::Down | HostState::AuthFailed | HostState::Version(_)) {
-                pending = true;
-            }
-        }
-        if pending { None } else { Some(false) }
-    }
-
-    /// Merge the hosts' answers into the sub-view's list when one changed.
-    fn rebuild_sub(&mut self, o: &super::btheme::Opts, privacy: u8) {
-        // a new privacy level names the hosts anew at once
-        if !std::mem::take(&mut self.sub_dirty) && self.sub_privacy == privacy {
-            return;
-        }
-        self.sub_privacy = privacy;
-        if self.sub == Sub::Agents {
-            let answers: Vec<(String, &crate::proto::agents::Agents)> =
-                self.hosts.iter().filter(|h| !h.dup).filter_map(|h| Some((h.label(privacy).into_owned(), h.agents.ans.as_ref()?))).collect();
-            self.agents.set_fleet(&answers, o.agent_days);
-        } else {
-            let feeds: Vec<super::jobsview::FleetFeed> = self
-                .hosts
-                .iter()
-                .enumerate()
-                .filter(|(_, h)| !h.dup && h.jobs_feed.have())
-                .map(|(idx, h)| super::jobsview::FleetFeed {
-                    idx,
-                    label: h.label(privacy).into_owned(),
-                    feed: &h.jobs_feed,
-                    price: h.info.num("price_per_kwh"),
-                    cur: h.info.get("currency").unwrap_or("$").to_string(),
-                    macos: h.info.get("os") == Some("macos"),
-                })
-                .collect();
-            self.jobs.set_fleet(&feeds, o.job_days);
-            self.jobs.host_labels = self.hosts.iter().map(|h| h.label(privacy).into_owned()).collect();
-            self.jobs.groups_supported = self.hosts.iter().any(|h| !h.dup && h.info.get("jobs") == Some("1"));
-        }
-    }
-
-    /// Headless: after gather(), ask for the sub-view and wait (at most
-    /// `ms`) until every host that tracks it has answered.
-    pub fn gather_sub(&mut self, sub: Sub, ms: u64, o: &super::btheme::Opts) {
+    /// Headless: after gather(), ask for the period view and wait (at most
+    /// `ms`) until every host has answered.
+    pub fn gather_sub(&mut self, sub: Sub, ms: u64) {
         let until = sys::mono_ns() + ms * 1_000_000;
         let mut pfds = Vec::new();
-        self.set_sub(sub, o);
+        self.set_sub(sub);
         while sys::mono_ns() < until {
-            let waiting = self.hosts.iter().any(|h| {
-                if h.dup || h.conn.is_none() {
-                    return false;
-                }
-                let (on, a) = match sub {
-                    Sub::Agents => (h.info.get("agents").is_some(), &h.agents),
-                    Sub::Jobs => (h.info.get("jobs") == Some("1"), &h.jobs),
-                    // the table's jobs and the period view's answers
-                    Sub::Cards | Sub::Period => return h.pending != 0,
-                };
-                on && a.at_ns == 0
-            }) || sub == Sub::Jobs
-                && self.jobs.waiting_series()
-                && self.jobs.detail_host().and_then(|i| self.hosts.get(i)).is_some_and(|h| h.conn.is_some());
+            let waiting = self.hosts.iter().any(|h| !h.dup && h.conn.is_some() && h.pending != 0);
             if !waiting {
                 break;
             }
@@ -1162,7 +723,7 @@ impl Fleet {
             }
             super::poll_fds(&mut pfds, 100);
             self.handle(&pfds);
-            self.set_sub(sub, o);
+            self.set_sub(sub);
         }
     }
 
@@ -1194,11 +755,6 @@ impl Fleet {
 pub(crate) mod table;
 
 // ---------------------------------------------------------------- frames
-
-fn keep_answer(a: &mut SubAnswer, ans: crate::proto::agents::Agents) {
-    a.ans = Some(ans);
-    a.at_ns = sys::mono_ns().max(1);
-}
 
 fn drain(h: &mut FHost) {
     let mut p = std::mem::take(&mut h.frame_buf);
@@ -1259,16 +815,6 @@ fn drain(h: &mut FHost) {
                     }
                 }
             }
-            // one job's series (`k`, the jobs' drill-down): its tier says so
-            resp::COMPACT if super::conn::history_tier(&p) == Some(b"job") => {
-                if let Ok(f) = proto::decode_history(&p) {
-                    h.job_series.push(Some(f));
-                }
-            }
-            resp::ERR if p == b"NoJobs" => {
-                h.pending = 0;
-                h.job_series.push(None);
-            }
             resp::COMPACT => {
                 if let Ok(r) = proto::decode_history(&p) {
                     // the period view's energy query is tagged with its start
@@ -1282,23 +828,6 @@ fn drain(h: &mut FHost) {
                 }
             }
             resp::PROCS => h.on_top(&p),
-            resp::AGENTS => {
-                h.pending &= !table::PEND_AGENTS;
-                // ranges summed for the zone shown: as periods; an answer
-                // that does not parse is none
-                match super::agentsview::parse_answer(&p) {
-                    Some(a) => keep_answer(&mut h.agents, a),
-                    None => {
-                        h.agents.ans = None;
-                        h.agents.at_ns = 0;
-                    }
-                }
-            }
-            resp::JOBS => {
-                h.pending &= !table::PEND_JOBS;
-                h.jobs_feed.merge(&p, sys::now());
-                h.jobs.at_ns = sys::mono_ns().max(1);
-            }
             resp::ERR => {
                 // a request refused: nothing more to wait for in a dump
                 h.pending = 0;
@@ -1308,16 +837,7 @@ fn drain(h: &mut FHost) {
                 if let Some(iv) = h.info.num("interval") {
                     h.interval_s = iv.clamp(1.0, 3600.0) as u32;
                 }
-                // its alerts at once (a dump draws them too); none from a
-                // daemon that no longer has rules
-                if !super::alertsview::served(&h.info) {
-                    h.alerts_active = 0;
-                } else if let Some(cn) = h.conn.as_mut() {
-                    h.alerts_req_ns = sys::mono_ns();
-                    let _ = cn.send(&[1, 0, 0, 0, proto::req::ALERTS]);
-                }
             }
-            resp::ALERTS => h.alerts_active = proto::alerts::parse(&p).active().count(),
             _ => {}
         }
     }
@@ -1603,8 +1123,6 @@ pub(crate) fn draw(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str, mut hi
                 Hint::new("q quits"),
                 Hint::new(if f.filter.is_empty() { "" } else { &hb }).styled(cx.hi_st()),
                 Hint::act("f host view", Act::Key(b'f')),
-                Hint::act("a agents", Act::Key(b'a')),
-                Hint::act("j jobs", Act::Key(b'j')),
                 Hint::act("e periods", Act::Key(b'e')),
                 Hint::act(if f.layout == table::Layout::Auto { "v table" } else { "v auto" }, Act::Key(b'v')),
                 Hint::act("/ filter", Act::Key(b'/')),
@@ -1620,24 +1138,8 @@ pub(crate) fn draw(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str, mut hi
     }
 }
 
-/// The fleet's agents or jobs view: every host's list merged.
-pub(crate) fn draw_sub(f: &mut Fleet, cx: &Ctx, s: &mut Screen) {
-    let sub = f.sub;
-    f.rebuild_sub(cx.o, cx.privacy);
-    let tracked = f.sub_tracked(sub);
-    let connected = f.hosts.iter().any(|h| !h.dup && (h.conn.is_some() || h.have));
-    if sub == Sub::Agents {
-        f.agents.draw(cx, s, "fleet", connected, tracked, &super::agentsview::Zoom::default());
-    } else {
-        f.jobs.draw(cx, s, "fleet", connected, tracked, None, "$", false);
-    }
-}
-
 fn state_label(h: &FHost) -> (super::SBuf<64>, bool) {
     let now = sys::mono_ns();
-    if h.no_token {
-        return (sf!(64, "found, no token"), true);
-    }
     match h.state {
         HostState::Live if h.have && h.live_seen => {
             let age = now.saturating_sub(h.last_frame_ns) / 1_000_000_000;
@@ -1669,13 +1171,6 @@ fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize) {
     let name = super::cut(&name, r.w.saturating_sub(6));
     let mut x = 2;
     x += tag(cx, s, r, x, 0, col, &[(num, cx.hi_st()), (name, cx.title_st())], false);
-    // found on the network, not in [hosts]
-    if h.found && r.w > x + 20 {
-        x += tag(cx, s, r, x, 0, col, &[("found", cx.gtext())], false);
-    }
-    if h.alerts_active > 0 && r.w > x + 8 {
-        x += tag(cx, s, r, x, 0, col, &[(&sf!(16, "!{}", h.alerts_active), cx.warn_st())], false);
-    }
     let (sl, warn) = state_label(h);
     // the last live values of a host shown from its copy are stale
     let live = h.have && !h.copy_shown();
@@ -1723,19 +1218,6 @@ fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize) {
     }
     let in_ = cx.reg(r).sub(1, 1, r.w - 2, r.h - 2);
     if in_.r.w == 0 || in_.r.h == 0 {
-        return;
-    }
-    if h.no_token {
-        // the command to give it a token (not at privacy 1: it names hosts)
-        let mut lines: Vec<&str> = vec![&sl];
-        if cx.privacy == 0 {
-            lines.extend(h.hint.iter().map(String::as_str));
-        }
-        let top = in_.r.h.saturating_sub(lines.len()) / 2;
-        for (i, l) in lines.iter().enumerate().take(in_.r.h) {
-            let m = super::cut(l, in_.r.w);
-            in_.text(s, (in_.r.w - ulen(m)) / 2, top + i, m, if i == 0 { cx.warn_st() } else { cx.gtext() });
-        }
         return;
     }
     if let Some(c) = h.copy.as_deref().filter(|_| h.copy_shown()) {
@@ -1955,12 +1437,6 @@ fn info_row(s: &mut Screen, g: Reg, h: &FHost) {
     if let Some(l) = d.get("load1") {
         parts.push(sf!(48, "load {l:.1}"));
     }
-    // coding agents: active sessions and tokens per minute (src/agents)
-    let ses = d.get("ses").unwrap_or(0.0);
-    let tok: f64 = ["tok.in", "tok.out", "tok.cache_r", "tok.cache_w"].iter().filter_map(|n| d.get(n)).sum();
-    if ses > 0.0 || tok > 0.0 {
-        parts.push(sf!(48, "agents {:.0} {}tok/m", ses, crate::textfmt::count(tok)));
-    }
     // the busiest process (its name hidden at privacy 2)
     if !h.top_name.is_empty()
         && let Some(cpu) = h.top_cpu
@@ -2093,7 +1569,7 @@ mod tests {
             let first = ((from - cstart) / 60) as usize;
             let p = [
                 crate::store::Pulled { name: "cpu", scale: 10, first, b: &b[i0..i1] },
-                crate::store::Pulled { name: "p.wall", scale: 10, first, b: &w[i0..i1] },
+                crate::store::Pulled { name: "p.sys", scale: 10, first, b: &w[i0..i1] },
             ];
             crate::store::merge_pulled(&mut scratch, &dir, &t, cstart, &p).unwrap();
             from = to;
@@ -2264,162 +1740,6 @@ mod tests {
         assert!(matches!(h.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
         drain(h);
         assert_eq!(&*state_label(h).0, "live");
-    }
-
-    #[cfg(feature = "jobs")]
-    #[test]
-    fn fleet_jobs_asks_for_the_day_once_then_only_what_ended_since() {
-        use std::io::{Read, Write};
-        // the `since` of the jobs request the fleet sends now
-        fn ask(f: &mut Fleet, srv: &mut crate::sys::LocalStream) -> i64 {
-            f.hosts[0].jobs.req_ns = 0;
-            f.set_sub(Sub::Jobs, &crate::tui::btheme::Opts::DEFAULT);
-            let mut fr = [0u8; 14];
-            srv.read_exact(&mut fr).unwrap();
-            assert_eq!((fr[4], fr[13]), (proto::req::JOBS, 0));
-            i64::from_le_bytes(fr[5..13].try_into().unwrap())
-        }
-        let mut f = Fleet::new(&hosts(&[("gpu-box", "127.0.0.1:1")]));
-        fake_host(&mut f, 0, b'g');
-        let (a, mut srv) = crate::sys::LocalStream::pair().unwrap();
-        srv.set_read_timeout(Some(std::time::Duration::from_millis(500))).unwrap();
-        let h = &mut f.hosts[0];
-        h.info.set(b"host=gpu-box\njobs=1\n");
-        h.conn = Some(Conn::new(Stream::Local(a)));
-        f.open = true;
-        let now = sys::now();
-        let s0 = ask(&mut f, &mut srv);
-        assert!((now - 86400..=now - 86400 + 5).contains(&s0), "the whole day first");
-        // the answer: one job ended 100 s ago
-        let end = now - 100;
-        let body = format!(r#"{{"live":[],"done":[{{"lease":"L3","unit":"u","start":{},"end":{end},"label":"lint"}}]}}"#, end - 50);
-        let mut fr = ((body.len() + 1) as u32).to_le_bytes().to_vec();
-        fr.push(resp::JOBS);
-        fr.extend_from_slice(body.as_bytes());
-        srv.write_all(&fr).unwrap();
-        let h = &mut f.hosts[0];
-        assert!(matches!(h.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
-        drain(h);
-        assert!(h.jobs_feed.have());
-        assert_eq!(ask(&mut f, &mut srv), end - 120, "then only what ended since the newest end held");
-        f.sub_dirty = true;
-        f.rebuild_sub(&crate::tui::btheme::Opts::DEFAULT, 0);
-        assert!(f.jobs.feed.have());
-        assert_eq!(f.jobs.feed.since(now), end - 120);
-    }
-
-    /// The fleet's job drill-down asks the job's own host for its series
-    /// (`k`), browses to a job of another host and asks that one; a late
-    /// answer from the first host is dropped, the second's is shown, and
-    /// a reconnected host is asked again.
-    #[test]
-    fn fleet_job_drill_down_asks_each_jobs_own_host() {
-        use crate::tui::fixtures::{GPU_JOBS, GPU_K_L51544, GPU_K_L51563, MAC_JOBS, MAC_K_L1148, NOW};
-        use std::io::{Read, Write};
-        let o = crate::tui::btheme::Opts::DEFAULT;
-        let mut f = Fleet::new(&hosts(&[("gpu-box", "127.0.0.1:1"), ("mac", "127.0.0.1:2")]));
-        let mut srvs = Vec::new();
-        for (i, (info, jobs)) in [(&b"host=gpu-box\njobs=1\n"[..], GPU_JOBS), (&b"host=mac\nos=macos\njobs=1\n"[..], MAC_JOBS)].into_iter().enumerate() {
-            fake_host(&mut f, i, b'n');
-            let (a, srv) = crate::sys::LocalStream::pair().unwrap();
-            srv.set_read_timeout(Some(std::time::Duration::from_millis(500))).unwrap();
-            let h = &mut f.hosts[i];
-            h.info.set(info);
-            h.conn = Some(Conn::new(Stream::Local(a)));
-            h.jobs_feed.merge(jobs.as_bytes(), NOW);
-            h.jobs.at_ns = sys::mono_ns();
-            srvs.push(Some(srv));
-        }
-        f.mark_dups();
-        f.open = true;
-        f.sub_dirty = true;
-        f.rebuild_sub(&o, 0);
-        // gpu-box's running job, then the ended ones newest first: the
-        // Mac's, then gpu-box's two
-        assert_eq!(f.jobs.feed.running(), 1);
-        assert!(f.jobs.open(0));
-        assert_eq!(f.jobs.detail_host(), Some(0));
-        // the `k` asked (the jobs requests besides are skipped)
-        fn asked(srv: &mut crate::sys::LocalStream) -> String {
-            loop {
-                let mut len = [0u8; 4];
-                srv.read_exact(&mut len).unwrap();
-                let mut fr = vec![0u8; u32::from_le_bytes(len) as usize];
-                srv.read_exact(&mut fr).unwrap();
-                if fr[0] == proto::req::JOB_SERIES {
-                    return String::from_utf8(fr[3..].to_vec()).unwrap();
-                }
-            }
-        }
-        // host `hi` answers with these series (written on a thread: they
-        // are larger than a socket pair's buffer), read as they come
-        fn answer(f: &mut Fleet, srvs: &mut [Option<crate::sys::LocalStream>], hi: usize, texts: &[&'static str]) {
-            let mut srv = srvs[hi].take().unwrap();
-            let texts = texts.to_vec();
-            let t = std::thread::spawn(move || {
-                for text in texts {
-                    let p = crate::tui::fixtures::history(text);
-                    let mut fr = ((p.len() + 1) as u32).to_le_bytes().to_vec();
-                    fr.push(resp::COMPACT);
-                    fr.extend_from_slice(&p);
-                    srv.write_all(&fr).unwrap();
-                }
-                srv
-            });
-            while !t.is_finished() {
-                f.read_host(hi, 20);
-            }
-            for _ in 0..5 {
-                f.read_host(hi, 20);
-            }
-            srvs[hi] = Some(t.join().unwrap());
-        }
-        let frame = |f: &Fleet| {
-            let mut s = Screen::default();
-            s.resize(100, 30);
-            f.jobs.draw(&Ctx::DEFAULT, &mut s, "fleet", true, Some(true), None, "$", false);
-            (0..s.h).map(|y| screen_line(&s, y) + "\n").collect::<String>()
-        };
-        f.set_sub(Sub::Jobs, &o);
-        assert_eq!(asked(srvs[0].as_mut().unwrap()), "agent-coord-L51563-2166640.scope");
-        // down to the Mac's job: asked of the Mac; then gpu-box's again
-        assert!(f.jobs.nav(Nav::Down, 0));
-        assert_eq!(f.jobs.detail_host(), Some(1));
-        f.set_sub(Sub::Jobs, &o);
-        assert_eq!(asked(srvs[1].as_mut().unwrap()), "L1148");
-        assert!(f.jobs.nav(Nav::Down, 0));
-        f.set_sub(Sub::Jobs, &o);
-        assert_eq!(asked(srvs[0].as_mut().unwrap()), "L51544");
-        // the Mac answers late: not gpu-box's job
-        answer(&mut f, &mut srvs, 1, &[MAC_K_L1148]);
-        assert!(f.jobs.waiting_series());
-        // gpu-box answers in order: its first job's (dropped), then this one's
-        answer(&mut f, &mut srvs, 0, &[GPU_K_L51563, GPU_K_L51544]);
-        assert!(!f.jobs.waiting_series());
-        let all = frame(&f);
-        assert!(all.starts_with("gpu-box · jobs · train-eval moss") && all.contains(" 3 of 4 · ended "), "{all}");
-        assert!(all.contains("── gpu busy % "), "{all}");
-        // back up to the Mac's: asked again, shown as a Mac job
-        assert!(f.jobs.nav(Nav::Up, 0));
-        f.set_sub(Sub::Jobs, &o);
-        assert_eq!(asked(srvs[1].as_mut().unwrap()), "L1148");
-        answer(&mut f, &mut srvs, 1, &[MAC_K_L1148]);
-        assert!(!f.jobs.waiting_series());
-        let all = frame(&f);
-        assert!(all.starts_with("mac · jobs · agent-coord go test") && all.contains(" 2 of 4 · ended "), "{all}");
-        assert!(all.contains("pressure stalls: not measured on macOS"), "{all}");
-        // to gpu-box's last; its connection drops before the answer: the
-        // new connection is asked again
-        assert!(f.jobs.nav(Nav::End, 0));
-        f.set_sub(Sub::Jobs, &o);
-        assert_eq!(asked(srvs[0].as_mut().unwrap()), "agent-coord-L51520-1964692.scope");
-        let (a, mut srv) = crate::sys::LocalStream::pair().unwrap();
-        srv.set_read_timeout(Some(std::time::Duration::from_millis(500))).unwrap();
-        f.hosts[0].established(Stream::Local(a));
-        f.hosts[0].hs = None;
-        f.hosts[0].state = HostState::Live;
-        f.set_sub(Sub::Jobs, &o);
-        assert_eq!(asked(&mut srv), "agent-coord-L51520-1964692.scope");
     }
 
     #[test]
@@ -2638,120 +1958,17 @@ mod tests {
         assert!(screen_line(&s, s.h - 1).contains("+4 not shown"));
     }
 
-    fn found(name: &str, addr: &str, auth: bool) -> crate::discovery::Found {
-        crate::discovery::Found { name: name.into(), addr: addr.parse().unwrap(), proto: 3, auth }
-    }
-
-    #[test]
-    fn fleet_found_hosts_are_merged_once_and_one_without_a_token_is_never_connected() {
-        let dir = std::env::temp_dir().join(format!("bedside-fleet-found-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("gpu-box"), "laptop 00\n").unwrap();
-        let hs = hosts(&[("local", "/x"), ("nas", "192.0.2.30:7777")]);
-        let mut f = Fleet::new(&hs);
-        // off unless asked for
-        assert!(!f.merge_found(vec![found("gpu-box", "192.0.2.20:7777", true)]));
-        let d = crate::config::Discovery { browse: true, keys: dir.clone(), ..Default::default() };
-        f.set_browse(&d);
-        f.hosts[0].info.set(b"host=mac\n");
-        let list = vec![
-            found("NAS", "192.0.2.31:7777", true),    // a [hosts] name (case ignored)
-            found("other", "192.0.2.30:7777", false), // a [hosts] address
-            found("mac", "192.0.2.10:7777", true),    // the name a shown host reported
-            found("self", "127.0.0.1:7777", true),    // this machine
-            found("gpu-box", "192.0.2.20:7777", true),
-            found("pi", "192.0.2.40:7777", true),
-            found("open", "192.0.2.50:7777", false),
-        ];
-        assert!(f.merge_found(list.clone()));
-        let names: Vec<(&str, usize, bool, bool)> = f.hosts.iter().map(|h| (h.name.as_str(), h.idx, h.found, h.no_token)).collect();
-        assert_eq!(names, [("local", 0, false, false), ("nas", 1, false, false), ("gpu-box", 2, true, false), ("pi", 3, true, true), ("open", 4, true, false)]);
-        assert_eq!(f.hosts[2].token, format!("file:{}", dir.join("gpu-box").display()));
-        assert!(f.hosts[3].token.is_empty() && f.hosts[4].token.is_empty());
-        assert!(
-            f.hosts[3].hint[0].contains("bedside token add") && f.hosts[3].hint[1].ends_with(&format!("{}pi", std::path::MAIN_SEPARATOR)),
-            "{:?}",
-            f.hosts[3].hint
-        );
-        // the app's host list takes them in their numbers' order, once
-        let added: Vec<String> = f.take_added().into_iter().map(|(i, h, nt)| format!("{i} {} {} {nt}", h.name, h.addr)).collect();
-        assert_eq!(added, ["2 gpu-box 192.0.2.20:7777 false", "3 pi 192.0.2.40:7777 true", "4 open 192.0.2.50:7777 false"]);
-        assert!(f.take_added().is_empty());
-        // a second browse adds nothing new
-        assert!(!f.merge_found(list));
-        assert_eq!(f.hosts.len(), 5);
-        // opening connects to the others, never to the one without a token
-        f.open();
-        assert!(f.hosts[2].res.is_some() || f.hosts[2].pend.is_some() || f.hosts[2].state != HostState::Idle);
-        let pi = &f.hosts[3];
-        assert!(pi.res.is_none() && pi.pend.is_none() && pi.conn.is_none() && pi.state == HostState::Idle);
-        f.close();
-        // its card says so, with the command (not at privacy 1)
-        let mut s = Screen::default();
-        s.resize(120, 40);
-        s.clear();
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None);
-        let all: String = (0..s.h).map(|y| screen_line(&s, y) + "\n").collect();
-        assert!(all.contains("found, no token") && all.contains("bedside token add") && all.contains("found"), "{all}");
-        assert_eq!(s.clipped, 0);
-        // saving its key file is enough: the next open gives it the token
-        std::fs::write(dir.join("pi"), "laptop 00\n").unwrap();
-        f.open();
-        assert!(!f.hosts[3].no_token && f.hosts[3].token.ends_with("pi"));
-        assert!(f.hosts[3].res.is_some() || f.hosts[3].pend.is_some() || f.hosts[3].state != HostState::Idle);
-        let added = f.take_added();
-        assert_eq!(added.len(), 1);
-        assert_eq!((added[0].0, added[0].1.name.as_str(), added[0].2), (3, "pi", false));
-        f.close();
-        // a daemon with auth off gets no token, even with [discovery] token set
-        let mut g = Fleet::new(&hosts(&[("local", "/x")]));
-        g.set_browse(&crate::config::Discovery { token: "env:BEDSIDE_NO_SUCH_VAR".into(), ..Default::default() });
-        g.merge_found(vec![found("open", "192.0.2.50:7777", false), found("locked", "192.0.2.51:7777", true)]);
-        assert_eq!((g.hosts[1].token.as_str(), g.hosts[2].token.as_str()), ("", "env:BEDSIDE_NO_SUCH_VAR"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn fleet_found_hosts_are_capped() {
-        let mut f = Fleet::new(&hosts(&[("local", "/x")]));
-        f.set_browse(&crate::config::Discovery { browse: true, ..Default::default() });
-        let list: Vec<_> = (0..100).map(|i| found(&format!("h{i}"), &format!("192.0.2.{i}:7777"), false)).collect();
-        f.merge_found(list);
-        assert_eq!(f.hosts.len(), 1 + crate::discovery::MAX_FOUND);
-        let list: Vec<_> = (0..10).map(|i| found(&format!("k{i}"), &format!("198.51.100.{i}:7777"), false)).collect();
-        assert!(!f.merge_found(list), "the cap holds across browses");
-        // one found before, now at another address: moved, not added
-        f.merge_found(vec![found("h3", "192.0.2.203:7788", false)]);
-        assert_eq!(f.hosts.len(), 1 + crate::discovery::MAX_FOUND);
-        assert_eq!(f.hosts[4].addr, "192.0.2.203:7788");
-        assert_eq!(f.take_added().last().map(|(i, h, _)| (*i, h.addr.clone())), Some((4, "192.0.2.203:7788".into())));
-    }
-
-    /// The fleet's cards and table and its agents and jobs views: at
-    /// privacy 1 and 2 no job, agent, repository, session or program path
-    /// shows, and the same job or repository has one number on every host.
-    #[cfg(all(feature = "agents", feature = "jobs"))]
+    /// The fleet's cards and table: at privacy 1 and 2 no host name or
+    /// home-directory program name shows.
     #[test]
     fn privacy_hides_work_in_the_fleet_views() {
         let mut f = Fleet::new(&hosts(&[("gpu-box", "127.0.0.1:1"), ("nas", "127.0.0.1:2")]));
-        let now = sys::now();
-        let agents = br#"{"t":1796724000,"details":true,"live":[{"kind":"claude","state":"working","model":"claude-opus-5-5","session":"zqsess-1","cwd":"/home/u/zqrepo","repo":"/home/u/zqrepo","worktree":"zqagent-wt","title":"zqtitle one","start":1796720000,"last":1796723990,"cpu":12.5,"rss":3145728,"tok_min":4500,"tok":3070,"cost":1.25}],"today":[]}"#;
-        let jobs = format!(
-            r#"{{"live":[{{"lease":"L1","label":"zqjob-build","as":"zqagent-wt","agent_kind":"claude","agent_session":"zqsess-1","now":{{"w":40}}}}],"done":[{{"lease":"D1","label":"zqjob-test","end":{},"wall":60}}],"agent_coord":true}}"#,
-            now - 60
-        );
         for (i, kind) in [(0, b'g'), (1, b'n')] {
             fake_host(&mut f, i, kind);
             let h = &mut f.hosts[i];
-            let info = format!("{}agents=claude\njobs=1\n", h.info.as_str());
-            h.info.set(info.as_bytes());
             // Linux: the comm only; the command line was in a home directory
             h.on_top(b"sort=cpu\nkeys=cpu\n\n7\tu\t99.0\t1\t0\t0\t-\t-\t1\tzqtool\t/home/u/zqproj/zqtool --x\n");
             assert!(h.top_home && h.top_name == "zqtool", "{}", h.top_name);
-            h.agents.ans = crate::tui::agentsview::parse_answer(agents);
-            h.agents.at_ns = sys::mono_ns();
-            h.jobs_feed.merge(jobs.as_bytes(), now);
-            h.jobs.at_ns = sys::mono_ns();
         }
         let mut s = Screen::default();
         for lvl in 0..3 {
@@ -2765,13 +1982,6 @@ mod tests {
                 f.layout = if w > 100 { table::Layout::Cards } else { table::Layout::Table };
                 draw(&mut f, &cx, &mut s, "", None);
                 frames.push(("cards", (0..s.h).map(|y| screen_line(&s, y) + "\n").collect::<String>()));
-                for sub in [Sub::Agents, Sub::Jobs] {
-                    s.clear();
-                    f.sub = sub;
-                    f.sub_dirty = true;
-                    draw_sub(&mut f, &cx, &mut s);
-                    frames.push((if sub == Sub::Agents { "agents" } else { "jobs" }, (0..s.h).map(|y| screen_line(&s, y) + "\n").collect::<String>()));
-                }
             }
             // the cards name each host's busiest program
             assert!(frames[0].1.contains("top "), "{}", frames[0].1);
@@ -2780,52 +1990,8 @@ mod tests {
                 assert!(lvl == 0 || !all.contains("/home/u"), "{what} at privacy {lvl}:\n{all}");
             }
             if lvl > 0 {
-                // one number per job, agent, repository and session, whichever host
-                let jobs = &frames[2].1;
-                assert_eq!(jobs.matches("job 1 ").count(), 2, "{jobs}");
-                assert_eq!(jobs.matches("agent 1 L1").count(), 2, "{jobs}");
-                let ag = &frames[1].1;
-                assert_eq!(ag.matches("repo 1 (agent 1) · session 1").count(), 2, "{ag}");
                 assert!(frames[0].1.contains("host 1") && !frames[0].1.contains("gpu-box"), "{}", frames[0].1);
             }
         }
-    }
-
-    #[cfg(feature = "agents")]
-    #[test]
-    fn corrupt_agents_answer_resets_at_ns_and_clears_table_cache() {
-        use std::io::Write;
-        let mut f = Fleet::new(&hosts(&[("gpu-box", "127.0.0.1:1")]));
-        fake_host(&mut f, 0, b'g');
-        let (a, mut srv) = crate::sys::LocalStream::pair().unwrap();
-        f.hosts[0].conn = Some(Conn::new(Stream::Local(a)));
-
-        let send_agents = |srv: &mut crate::sys::LocalStream, body: &[u8]| {
-            let mut fr = ((body.len() + 1) as u32).to_le_bytes().to_vec();
-            fr.push(resp::AGENTS);
-            fr.extend_from_slice(body);
-            srv.write_all(&fr).unwrap();
-        };
-
-        let mut s = Screen::default();
-        s.resize(120, 20);
-        let valid = br#"{"t":1796724000,"live":[],"today":[{"kind":"claude","tok":500,"cost":1.25,"sessions":1}],"periods":[{"name":"today","kinds":[{"kind":"claude","tok":500,"cost":1.25,"sessions":1}]}]}"#;
-        send_agents(&mut srv, valid);
-        f.read_host(0, 1000);
-        assert!(f.hosts[0].agents.ans.is_some());
-        assert_ne!(f.hosts[0].agents.at_ns, 0);
-        table::draw_period(&mut f, &Ctx::DEFAULT, &mut s, "", None);
-        assert_ne!(f.hosts[0].ag_at_ns, 0);
-        assert!(!f.hosts[0].ag_periods.is_empty());
-
-        f.sub_dirty = false;
-        send_agents(&mut srv, b"not json");
-        f.read_host(0, 1000);
-        assert!(f.hosts[0].agents.ans.is_none());
-        assert_eq!(f.hosts[0].agents.at_ns, 0);
-        assert!(f.sub_dirty);
-        table::draw_period(&mut f, &Ctx::DEFAULT, &mut s, "", None);
-        assert_eq!(f.hosts[0].ag_at_ns, 0);
-        assert!(f.hosts[0].ag_periods.is_empty());
     }
 }

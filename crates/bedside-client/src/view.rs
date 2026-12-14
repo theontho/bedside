@@ -263,16 +263,12 @@ mod tests {
     }
 
     #[test]
-    fn agents_and_history_range() {
+    fn history_range_buckets() {
         let (mut c, mut d) = FakeDaemon::pair().unwrap();
-        d.agents(&proto::agents::Agents::default().with_t(7)).unwrap();
         let mut r = proto::QueryResult::new(&["cpu"], 1000, 1060, 30, "raw");
         r.series[0].scale = 10;
         r.series[0].aggs[1].add_raw(50);
         d.history(&r).unwrap();
-        assert_eq!(c.agents(&AgentsRequest::new().without_details()).unwrap().t, 7);
-        let (ty, p) = d.request().unwrap();
-        assert_eq!((ty, p.as_slice()), (proto::req::AGENTS, &[0, 0, 0, 0, 0, 0, 0, 0, proto::AGENTS_NO_DETAILS, 0, 0, 0, 0, 0][..]));
         let h =
             c.history_range(UNIX_EPOCH + Duration::from_millis(1_000_200)..UNIX_EPOCH + Duration::from_secs(1060), Duration::from_secs(30), &["cpu"]).unwrap();
         let (_, p) = d.request().unwrap();

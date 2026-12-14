@@ -77,10 +77,6 @@ impl<'c> State<'c> {
                 self.look.set_follow(!self.look.following());
                 self.sync_btop_opts();
             }
-            15 => {
-                self.look.update_opts(|o| o.rate_skip = btheme::next_rate_skip(o.rate_skip));
-                self.agents.last_req_ns = 0;
-            }
             _ => return,
         }
         self.persist_btop_opts();

@@ -3,45 +3,26 @@
 use super::*;
 use crate::sys::Build;
 
-pub(crate) const HELP_OPT_COUNT: usize = 16;
+pub(crate) const HELP_OPT_COUNT: usize = 15;
 
 /// The keys the `?` overlay lists: those of the view under it.
 fn help_keys(st: &State) -> Vec<(&'static str, &'static str)> {
     let common = [("p  r  q", "privacy · reconnect · quit"), ("?  Esc", "close this help"), ("diag", "run `bedside report-issue` for diagnostics")];
-    let mut k: Vec<(&str, &str)> = if st.show_agents {
-        vec![
-            ("t c m n", "sort: tokens/min · CPU · memory · most recent"),
-            ("d", "totals: today · yesterday · last 7 · last 30 days"),
-            ("i", "tokens/min counts: all · input+output · output · ..."),
-            ("↑↓ PgUp/Dn", "scroll the sessions · Home/End"),
-            ("+/-  h/l", "zoom the history · scroll back/fwd · L live"),
-            ("a  j", "back · jobs view"),
-            ("f  1-9", if st.show_fleet { "this host's view · open a host" } else { "every host's agents (fleet)" }),
-        ]
-    } else if st.show_ports && !st.show_fleet {
+    let mut k: Vec<(&str, &str)> = if st.show_ports && !st.show_fleet {
         vec![
             ("o  n", "sort: port · program (again: reverse)"),
             ("/  Esc", "filter as you type · clear the filter"),
             ("↑↓ PgUp/Dn", "scroll the sockets · Home/End"),
             ("b  Esc", "back to the host view"),
-            ("j  a", "jobs · agents view"),
-        ]
-    } else if st.show_jobs {
-        let detail = if st.show_fleet { st.fleet.as_ref().is_some_and(|f| f.jobs.detail.is_some()) } else { st.jobs.detail.is_some() };
-        vec![
-            ("↑↓ PgUp/Dn", if detail { "previous · next job of the list · Home/End" } else { "select a job · Home/End" }),
-            ("Enter  Esc", if st.show_fleet { "the job's graphs and totals (from its host) · back" } else { "the job's graphs and totals · back to the list" }),
-            ("j  a", "back · agents view"),
-            ("f  1-9", if st.show_fleet { "this host's view · open a host" } else { "every host's jobs (fleet)" }),
         ]
     } else if st.show_fleet && st.fleet.as_ref().is_some_and(|f| f.period_on) {
         vec![
-            ("d  D", "period: today · 7 · 30 days · the last D days"),
-            ("n w c t", "sort: host · kWh · cost · tokens (again: reverse)"),
+            ("d", "period: today · 7 · 30 days"),
+            ("n w c", "sort: host · kWh · cost (again: reverse)"),
             ("<  >  click", "sort by the previous · next column · a heading"),
             ("/  Esc", "filter hosts by name · clear the filter"),
             ("e  1-9", "back to the hosts · open a host"),
-            ("a  j  f", "every host's agents · jobs · host view"),
+            ("f", "host view"),
             ("↑↓ PgUp/Dn", "scroll the hosts"),
         ]
     } else if st.show_fleet {
@@ -59,11 +40,10 @@ fn help_keys(st: &State) -> Vec<(&'static str, &'static str)> {
                 },
             ),
             ("n s c m w", "sort: host · state · CPU · memory · power"),
-            ("g t l u", "sort: GPU · tokens/min · load · uptime"),
+            ("g l u", "sort: GPU · load · uptime"),
             ("<  >  click", "sort by the previous · next column · a heading"),
             ("/  Esc", "filter hosts by name · clear the filter"),
-            ("e", "energy, cost and tokens per host over a period"),
-            ("a  j", "every host's agents · jobs"),
+            ("e", "energy and cost per host over a period"),
             ("f  Tab", "host view · next host"),
             ("↑↓ PgUp/Dn", "scroll the hosts"),
         ]
@@ -72,7 +52,7 @@ fn help_keys(st: &State) -> Vec<(&'static str, &'static str)> {
             ("1-8", "toggle boxes (cpu mem disk net pwr proc sens gpu)"),
             ("+/-  h/l", "zoom history · scroll back/fwd · L live"),
             ("Tab  f", "next host · fleet overview"),
-            ("j  a  b", "jobs · agents · listening ports view"),
+            ("b", "listening ports view"),
             ("s  i  I", "net sync · cycle net NIC · disk I/O graph"),
             ("/  t  x", "proc filter · tree · collapse children"),
             ("Enter  K", if crate::sys::IS_WINDOWS { "proc detail+graph · end it (local only)" } else { "proc detail+graph · SIGTERM (local only)" }),
@@ -80,7 +60,6 @@ fn help_keys(st: &State) -> Vec<(&'static str, &'static str)> {
             ("Space u %", "proc pause · lazy sort · % mem"),
             ("o  C  T", "proc scope mine · CPU% 1/all cores · TIME+"),
             ("c m d n e", "proc sort: cpu · mem · io · net · watts"),
-            ("!", "alerts (hosts with [alerts.rules])"),
         ]
     };
     k.extend(common);
@@ -253,7 +232,6 @@ pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut
     let bo = cx.o;
     let onoff = |b: bool| if b { "on" } else { "off" };
     let rate_lbl = btheme::rate_label(bo.update_ms, st.interval_s);
-    let tok_lbl = btheme::rate_label_tok(bo.rate_skip);
     let opts: [(&str, &str); HELP_OPT_COUNT] = [
         ("Graph symbol", bo.graph_symbol.as_str()),
         ("16-color TTY", onoff(bo.low_color)),
@@ -270,7 +248,6 @@ pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut
         ("Theme", st.look.theme_name()),
         ("Proc CPU%", if bo.proc_per_core { "1 core" } else { "all cores" }),
         ("Follow btop", onoff(st.look.following())),
-        ("Agent tok/min", &tok_lbl),
     ];
     // Reserve bottom 4 rows when room: divider, tappable Panels row, Presets/Actions row
     let show_panels_row = host_view && in_.r.h >= 15;

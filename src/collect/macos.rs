@@ -17,7 +17,7 @@
 use super::darwin::{self as d, CFTypeRef, Cf, io_object_t};
 use super::fs::Fs;
 use super::parse::sig;
-use super::{Prof, Shared, agent_kind, kib_per_s};
+use super::{Prof, kib_per_s};
 use crate::series::{Registry, Sample};
 use crate::sys::{mono_ns, thread_cpu_ns};
 use std::ffi::{c_int, c_uint, c_void};
@@ -278,7 +278,6 @@ struct Ids {
     swout: u32,
     majflt: u32,
     procs: u32,
-    ag: [u32; 3],
     /// p.cpu p.gpu p.ane p.dram m0.u, in power_last order
     power: [u32; 5],
     p_sys: u32,
@@ -757,10 +756,6 @@ struct BattKeys {
 }
 
 pub struct Mac {
-    pub shared: Shared,
-    /// count agent processes (`ag.*`): off with agent tracking off, so
-    /// no process name is read for them (`set_count_agents`)
-    count_agents: bool,
     host: d::mach_port_t,
     page: u64,
     ncores: usize,
@@ -891,12 +886,6 @@ impl Drop for Mac {
 }
 
 impl Mac {
-    /// Count agent processes by name (`ag.*`); off, the process count
-    /// reads no names and the `ag.*` series stay empty.
-    pub fn set_count_agents(&mut self, on: bool) {
-        self.count_agents = on;
-    }
-
     /// macOS uses Apple AGX user clients rather than NVML.
     pub fn nvml(&self) -> Option<&super::nvml::Nvml> {
         None
@@ -934,7 +923,6 @@ impl Mac {
             swout: reg.add("swap.out", 1),
             majflt: reg.add("majflt", 1),
             procs: reg.add("procs", 1),
-            ag: [reg.add("ag.claude", 1), reg.add("ag.codex", 1), reg.add("ag.node", 1)],
             power: [reg.add("p.cpu", 10), reg.add("p.gpu", 10), reg.add("p.ane", 10), reg.add("p.dram", 10), 0],
             p_sys: reg.add("p.sys", 10),
             p_disp: reg.add("p.display", 10),
@@ -983,8 +971,6 @@ impl Mac {
             interconnect: d::cfstr("Physical Interconnect"),
         };
         let mut m = Mac {
-            count_agents: true,
-            shared: Shared::default(),
             host: d::mach_host_self(),
             page,
             ncores,
@@ -1378,7 +1364,6 @@ impl Mac {
         let now_ns = mono_ns();
         let dt = if self.prev_ns > 0 { (now_ns - self.prev_ns) as f64 / 1e9 } else { 0.0 };
         self.prev_ns = now_ns;
-        self.shared = Shared { dt_s: dt, ..Shared::default() };
         let mut pt = self.prof.start();
         if now_ns - self.last_scan > 60 * SEC {
             self.last_scan = now_ns;
@@ -1420,8 +1405,6 @@ impl Mac {
         if let (Some(id), Some(clk)) = (self.gpu_clk_id, self.gpu_clk_last) {
             s.set_f(id, 1, clk);
         }
-        self.shared.pkg_w = self.power_last[0];
-        self.shared.gpu_w[0] = self.power_last[1];
         self.prof.mark(5, &mut pt);
         // SMC first: the battery's SystemLoad is the fallback when PSTR is
         // missing or fails to read this sample
@@ -1543,8 +1526,6 @@ impl Mac {
                 s.set_f(self.id.usr, 1, tot[0] as f64 * f);
                 s.set_f(self.id.sys, 1, tot[1] as f64 * f);
                 s.set_f(self.id.nice, 1, tot[3] as f64 * f);
-                // ticks are 1/100 s
-                self.shared.busy_us = (all - tot[2]) as f64 * 10000.0;
             }
             if let Some((mx, n)) = crate::collect::parse::core_summary(busy_pct[..nb].iter().copied()) {
                 s.set_f(self.id.cmax, 10, mx);
@@ -2214,33 +2195,14 @@ impl Mac {
 
     fn scan_procs(&mut self, s: &mut Sample) {
         let mut n = 0i64;
-        let mut ag = [0i64; 3];
-        let count_agents = self.count_agents;
-        let mut nb = [0u8; 64];
-        // One KERN_PROC_ALL sysctl (~67 us) instead of proc_listallpids + ~800
-        // proc_name syscalls (~450 us); fall back to proc_name only when the
-        // 16-byte p_comm field is full and might be truncated.
-        let ok = self.proc_table.visit_comm(|pid, _ppid, _start_us, comm| {
+        // One KERN_PROC_ALL sysctl (~67 us) instead of proc_listallpids.
+        let ok = self.proc_table.visit_comm(|_pid, _ppid, _start_us, _comm| {
             n += 1;
-            if !count_agents {
-                return;
-            }
-            let bytes = if comm.len() >= 16 { d::name_of(pid, &mut nb) } else { comm };
-            if let Ok(name) = std::str::from_utf8(bytes)
-                && let Some(a) = agent_kind(name)
-            {
-                ag[a] += 1;
-            }
         });
         if !ok || n == 0 {
             return;
         }
         s.set(self.id.procs, n);
-        if count_agents {
-            for (&id, &c) in self.id.ag.iter().zip(&ag) {
-                s.set(id, c);
-            }
-        }
     }
 
     /// Host description for clients (key=value lines; see docs/PROTOCOL.md).
@@ -2566,7 +2528,6 @@ mod tests {
         assert!((0..=1000).contains(&cpu), "cpu {cpu}");
         assert!(get("mem.total").expect("mem.total") > 0);
         assert!(get("c.0").is_some());
-        assert!(m.shared.dt_s > 2.0);
         let mut info = String::new();
         m.info(&mut info);
         assert!(info.starts_with("os=macos\nfs.root=/\n"), "{info}");
@@ -2576,7 +2537,7 @@ mod tests {
         let names: Vec<&str> = (0..reg.count() as u32).map(|i| reg.get(i).name.as_str()).collect();
         assert_eq!(&names[..10], ["cpu", "cpu.usr", "cpu.sys", "cpu.nice", "cpu.e", "cpu.p", "load1", "load5", "load15", "mem.total"]);
         assert_eq!(&names[13..17], ["mem.app", "mem.wired", "mem.comp", "mem.free"]);
-        assert_eq!(names[42], "c.0");
+        assert_eq!(names[39], "c.0");
         assert!(get("cpu.max").is_some_and(|v| (0..=1000).contains(&v)));
         assert!(get("cpu.nbusy").is_some());
         assert!(matches!(get("mem.press"), Some(1 | 2 | 4)));
@@ -2662,7 +2623,7 @@ mod tests {
         }
         let per = (thread_cpu_ns() - t0) as f64 / n as f64 / 1e3;
         println!("per-sample cpu: {per:.1} us (n={n})");
-        for name in ["p.cpu", "p.gpu", "p.ane", "p.dram", "m0.u", "cpu.mhz", "m0.clk", "t.c.0", "procs", "ag.claude"] {
+        for name in ["p.cpu", "p.gpu", "p.ane", "p.dram", "m0.u", "cpu.mhz", "m0.clk", "t.c.0", "procs"] {
             if let Some(id) = reg2.find(name) {
                 println!("  last {name} = {}", s2.get(id) as f64 / reg2.get(id).scale as f64);
             }

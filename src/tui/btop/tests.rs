@@ -1,4 +1,4 @@
-use super::super::{Dir, Mode, fleet, jobsview};
+use super::super::{Dir, Mode, fleet};
 use super::*;
 use crate::config::{Config, Host};
 use crate::proto::{Conn, Stream};
@@ -147,9 +147,9 @@ pub(crate) fn fake_state(cfg: &Config, mac: bool) -> State<'_> {
     }
     st.tracks.sync(&st.dir.names);
     st.info.set(if mac {
-        b"host=mac\nos=macos\njobs=1\ncpu=Apple M1 Pro\ncores=10\ncores.e=2\nboot=1700000000\ngpu.m0=Apple M1 Pro GPU\nif.eno1=ether\naddr.eno1=192.168.1.5\n"
+        b"host=mac\nos=macos\ncpu=Apple M1 Pro\ncores=10\ncores.e=2\nboot=1700000000\ngpu.m0=Apple M1 Pro GPU\nif.eno1=ether\naddr.eno1=192.168.1.5\n"
     } else {
-        b"host=gpu-box\nos=linux\njobs=1\ncpu=Ryzen 5 5600X 6-Core\ncores=12\nboot=1700000000\ngpu.g0=RTX 3090\nif.eno1=ether\naddr.eno1=192.168.1.5\nfs.root.dev=nvme0n1\nfs.models.dev=sda\n"
+        b"host=gpu-box\nos=linux\ncpu=Ryzen 5 5600X 6-Core\ncores=12\nboot=1700000000\ngpu.g0=RTX 3090\nif.eno1=ether\naddr.eno1=192.168.1.5\nfs.root.dev=nvme0n1\nfs.models.dev=sda\n"
     });
     for i in 0..700usize {
         st.h_cpu.push(Some((i % 100) as f64));
@@ -442,7 +442,7 @@ fn a_first_switch_holds_frames_and_keeps_the_box_layout() {
 #[test]
 fn leaving_the_btop_view_stops_the_process_and_sensor_requests() {
     // regression: want_procs was reset only when the btop view drew,
-    // so after `j` (jobs) the TUI kept asking every
+    // so after `b` (ports) the TUI kept asking every
     // interval; here a loading screen kept the last frame's flags
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
@@ -451,10 +451,10 @@ fn leaving_the_btop_view_stops_the_process_and_sensor_requests() {
     s.resize(200, 55);
     st.draw(&mut s);
     assert!(st.pv.want_procs && st.pv.want_sensors);
-    st.show_jobs = true;
+    st.show_ports = true;
     st.draw(&mut s);
     assert!(!st.pv.want_procs && !st.pv.want_sensors);
-    st.show_jobs = false;
+    st.show_ports = false;
     // `6` hides procs independently while `7` sensors stays on
     assert!(st.on_keys(b"6"));
     st.draw(&mut s);
@@ -746,7 +746,6 @@ fn dummy_conn() -> Conn {
     Conn::new(Stream::Local(a))
 }
 
-#[cfg(all(feature = "agents", feature = "jobs"))]
 #[test]
 fn before_data_arrives_every_view_says_loading() {
     let cfg = Config::default();
@@ -754,28 +753,22 @@ fn before_data_arrives_every_view_says_loading() {
     let mut s = Screen::default();
     s.resize(120, 40);
     st.have_data = false;
-    for jobs in [false, true] {
-        for conning in [true, false] {
-            st.show_jobs = jobs;
-            st.connecting = conning;
-            // waiting for the first frame on an open connection
-            st.conn = if conning { None } else { Some(dummy_conn()) };
-            st.jobs = jobsview::View::default();
-            st.connect_ns = sys::mono_ns();
-            s.clear();
-            s.clipped = 0;
-            st.draw(&mut s);
-            assert_eq!(s.clipped, 0);
-            assert!(screen_has(&s, if conning { "connecting to local" } else { "loading…" }), "jobs={jobs} conning={conning}");
-            assert!(!screen_has(&s, "no agent-coord jobs running"));
-            assert!(!screen_has(&s, "n/a"));
-            st.conn = None;
-        }
+    for conning in [true, false] {
+        st.connecting = conning;
+        // waiting for the first frame on an open connection
+        st.conn = if conning { None } else { Some(dummy_conn()) };
+        st.connect_ns = sys::mono_ns();
+        s.clear();
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0);
+        assert!(screen_has(&s, if conning { "connecting to local" } else { "loading…" }), "conning={conning}");
+        assert!(!screen_has(&s, "n/a"));
+        st.conn = None;
     }
     // after 10 s without data it says so
     st.conn = Some(dummy_conn());
     st.connecting = false;
-    st.show_jobs = false;
     st.connect_ns = sys::mono_ns().saturating_sub(11_000_000_000);
     s.clear();
     st.draw(&mut s);
@@ -807,7 +800,6 @@ fn host_switch_keeps_each_hosts_processes_and_sensors() {
     assert_eq!((st.pv.p_req_ns, st.pv.s_req_ns), (0, 0));
 }
 
-#[cfg(feature = "jobs")]
 #[test]
 fn host_switch_a_b_a_never_shows_a_under_b() {
     let cfg = Config::default();
@@ -816,48 +808,38 @@ fn host_switch_a_b_a_never_shows_a_under_b() {
     let mut s = Screen::default();
     s.resize(160, 50);
     st.loaded = Some(0);
-    // A's distinctive state: a job and the host name in info
-    st.jobs.on_jobs(br#"{"live":[{"label":"train-on-A","lease":"L1"}],"done":[]}"#);
     st.conn = Some(dummy_conn()); // connected, frames pending
     // the age is in wall-clock seconds: on a busy machine a second may
     // tick between saving A's snapshot and drawing it
     let cached_ago = |s: &Screen, t0: i64| (0..=sys::now() - t0).any(|a| screen_has(s, &format!("cached {a}s ago")));
-    for jobs in [false, true] {
-        st.show_jobs = jobs;
-        let t0 = sys::now();
-        // A -> B: B's data is delayed (no frames delivered)
-        st.host_i = 1;
-        assert!(st.switch_state().is_none());
-        s.clear();
-        st.draw(&mut s);
-        assert!(!screen_has(&s, "gpu-box"));
-        assert!(!screen_has(&s, "train-on-A"));
-        assert!(!screen_has(&s, "Ryzen"));
-        assert!(screen_has(&s, "loading…"));
-        assert!(screen_has(&s, "nas"));
-        // B -> A within the TTL: A's own snapshot, marked cached with age
-        st.host_i = 0;
-        assert!(st.switch_state().is_some());
-        s.clear();
-        st.draw(&mut s);
-        assert!(screen_has(&s, "gpu-box"));
-        assert!(cached_ago(&s, t0), "jobs={jobs}");
-        if jobs {
-            assert!(screen_has(&s, "train-on-A"));
-        }
-        // a fresh live frame (and jobs answer) drops the label
-        let mut b = Vec::new();
-        b.extend_from_slice(&sys::now().to_le_bytes());
-        b.extend_from_slice(&(st.dir.vals.len() as u16).to_le_bytes());
-        for &v in &st.dir.vals {
-            b.extend_from_slice(&(v as i32).to_le_bytes());
-        }
-        st.on_live(&b);
-        st.jobs.on_jobs(br#"{"live":[{"label":"train-on-A","lease":"L1"}],"done":[]}"#);
-        s.clear();
-        st.draw(&mut s);
-        assert!(!screen_has(&s, "cached"));
+    let t0 = sys::now();
+    // A -> B: B's data is delayed (no frames delivered)
+    st.host_i = 1;
+    assert!(st.switch_state().is_none());
+    s.clear();
+    st.draw(&mut s);
+    assert!(!screen_has(&s, "gpu-box"));
+    assert!(!screen_has(&s, "Ryzen"));
+    assert!(screen_has(&s, "loading…"));
+    assert!(screen_has(&s, "nas"));
+    // B -> A within the TTL: A's own snapshot, marked cached with age
+    st.host_i = 0;
+    assert!(st.switch_state().is_some());
+    s.clear();
+    st.draw(&mut s);
+    assert!(screen_has(&s, "gpu-box"));
+    assert!(cached_ago(&s, t0));
+    // a fresh live frame drops the label
+    let mut b = Vec::new();
+    b.extend_from_slice(&sys::now().to_le_bytes());
+    b.extend_from_slice(&(st.dir.vals.len() as u16).to_le_bytes());
+    for &v in &st.dir.vals {
+        b.extend_from_slice(&(v as i32).to_le_bytes());
     }
+    st.on_live(&b);
+    s.clear();
+    st.draw(&mut s);
+    assert!(!screen_has(&s, "cached"));
 }
 
 #[test]
@@ -1056,7 +1038,7 @@ fn help_banner_marks_a_dev_build_and_its_branch() {
         s.clipped = 0;
         st.draw(&mut s);
         assert_eq!(s.clipped, 0, "{w}x{h}");
-        assert!(screen_has(&s, "Graph symbol") && screen_has(&s, "Agent tok/min"), "every option at {w}x{h}");
+        assert!(screen_has(&s, "Graph symbol") && screen_has(&s, "Follow btop"), "every option at {w}x{h}");
         let (x, y) = screen_find(&s, "v0.3.0dev").unwrap_or_else(|| panic!("no dev version at {w}x{h}"));
         let (qx, qy) = screen_find(&s, "? help & options").unwrap();
         let hi = s.back[qy * s.w + qx].st;
@@ -1959,14 +1941,13 @@ fn mobile_44x42_procs_detail_and_sensors_audit() {
 }
 
 #[test]
-fn mobile_44x42_help_and_alerts_audit() {
+fn mobile_44x42_help_audit() {
     let cfg = Config::default();
     let mut st = fake_state_extras(&cfg, false);
     fake_panels(&mut st);
-    st.info.set(format!("{}alerts=1\n", st.info.as_str()).as_bytes());
     let mut s = Screen::default();
 
-    // 1. Help modal across mobile and tiny viewports (with GPU box available -> 8 panels).
+    // Help modal across mobile and tiny viewports (with GPU box available -> 8 panels).
     st.show_help = true;
     for (w, h) in [(44, 42), (40, 36), (50, 30), (44, 18), (30, 18), (24, 12)] {
         s.resize(w, h);
@@ -1988,73 +1969,8 @@ fn mobile_44x42_help_and_alerts_audit() {
         }
         if w == 44 && h == 18 {
             // Short viewport scrolls options and shows range indicator.
-            assert!(screen_has(&s, "/16"), "options scroll range at 44x18:\n{}", lines.join("\n"));
+            assert!(screen_has(&s, "/15"), "options scroll range at 44x18:\n{}", lines.join("\n"));
         }
     }
     st.show_help = false;
-
-    // 2. Alerts modal: unserved message wraps cleanly on 44x42.
-    st.show_alerts = true;
-    let saved_info = st.info.as_str().to_string();
-    st.info.set(saved_info.replace("alerts=1\n", "").as_bytes());
-    s.resize(44, 42);
-    s.clear();
-    s.clipped = 0;
-    st.draw(&mut s);
-    assert_eq!(s.clipped, 0, "alerts unserved 44x42");
-    assert!(screen_has(&s, "no alert rules on this host") && screen_has(&s, "[alerts.rules] in config.toml"), "{}", screen_lines(&s).join("\n"));
-
-    // 3. Alerts modal with many active + cleared long alerts: 2-line wrap, no header collision, scroll tag.
-    // (`alertsview::served()` is always false without the `alerts` feature.)
-    #[cfg(feature = "alerts")]
-    {
-        st.info.set(saved_info.as_bytes());
-        let mut payload = String::from("t=1797131800\n");
-        for i in 0..16usize {
-            if i < 2 {
-                payload.push_str(&format!(
-                    "state=active\trule=high_cpu_core_{i}\tsince={}\tmsg=cpu usage 98.4% > 90.0% on worker-{i}\n",
-                    1797131800 - (i as i64 + 1) * 300
-                ));
-            } else {
-                payload.push_str(&format!(
-                    "state=cleared\trule=nvme_temp_{i}\tsince={}\tuntil={}\tmsg=nvme0 composite 79°C > 75°C\n",
-                    1797131800 - (i as i64 + 2) * 600,
-                    1797131800 - (i as i64 + 1) * 600
-                ));
-            }
-        }
-        st.alerts.on_alerts(payload.as_bytes());
-        for (w, h) in [(44, 42), (40, 36), (50, 30), (28, 12), (120, 30)] {
-            s.resize(w, h);
-            s.clear();
-            s.clipped = 0;
-            st.draw(&mut s);
-            assert_eq!(s.clipped, 0, "alerts list {w}x{h}");
-            let lines = screen_lines(&s);
-            let top = lines.iter().find(|l| l.contains("! alerts")).unwrap_or_else(|| panic!("no alerts title at {w}x{h}:\n{}", lines.join("\n")));
-            assert!(top.contains('×'), "close tag preserved without overlap at {w}x{h}: {top:?}");
-            if w == 44 && h == 42 {
-                let joined = lines.join("\n");
-                assert!(joined.contains("● high_cpu_core_0") && joined.contains("5m ago"), "2-line alert header:\n{joined}");
-                assert!(joined.contains("cpu usage 98.4% > 90.0%"), "full alert message visible on 2nd line:\n{joined}");
-            }
-            if h == 12 && (w == 40 || w == 28) {
-                assert!(screen_has(&s, "↑↓ 1-"), "scroll indicator on overflow at {w}x{h}:\n{}", lines.join("\n"));
-            }
-        }
-        // Overflow at 44x20 also shows scroll tag and scrolling advances cleanly.
-        s.resize(44, 20);
-        s.clear();
-        s.clipped = 0;
-        st.draw(&mut s);
-        assert_eq!(s.clipped, 0);
-        assert!(screen_has(&s, "↑↓ 1-"), "{}", screen_lines(&s).join("\n"));
-        st.alerts.on_key(b'j');
-        s.clear();
-        s.clipped = 0;
-        st.draw(&mut s);
-        assert_eq!(s.clipped, 0);
-        assert!(screen_has(&s, "↑↓ 2-"), "{}", screen_lines(&s).join("\n"));
-    }
 }

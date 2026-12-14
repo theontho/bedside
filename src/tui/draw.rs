@@ -23,25 +23,6 @@ impl ListScroll {
         self.first.min(max)
     }
 
-    /// Items the last frame had room for.
-    pub fn page(&self) -> usize {
-        self.page.get().max(1)
-    }
-
-    /// Scroll so that item `i` is in view; true when it moved.
-    pub fn follow(&mut self, i: usize) -> bool {
-        let old = self.first.min(self.max.get());
-        let page = self.page();
-        self.first = if i < old {
-            i
-        } else if i >= old + page {
-            i + 1 - page
-        } else {
-            old
-        };
-        self.first != old
-    }
-
     pub fn nav(&mut self, n: Nav) -> bool {
         let (max, page) = (self.max.get(), self.page.get());
         let old = self.first.min(max);
@@ -68,7 +49,7 @@ pub(crate) fn more_tag(first: usize, shown: usize, items: usize) -> SBuf<40> {
     }
 }
 
-/// A phone-sized screen: the jobs, agents and fleet views end 3 rows
+/// A phone-sized screen: the ports and fleet views end 3 rows
 /// higher, above the touch dock drawn there.
 pub(crate) fn sub_dock(s: &Screen) -> bool {
     s.w < btop::BARE_BELOW && s.w >= 16 && s.h >= 16
@@ -130,12 +111,6 @@ fn dev_bar(s: &mut Screen, text: &str, hits: &mut Hits) {
     s.text(x.min(w), 0, text, st, w.saturating_sub(x));
 }
 
-pub(crate) fn section_rule(s: &mut Screen, y: usize, title: &str) {
-    let w = s.w;
-    s.repeat(0, y, '─', w, Style::DIM);
-    s.text(2.min(w), y, title, Style::BOLD, w.saturating_sub(2));
-}
-
 impl State<'_> {
     pub(super) fn draw(&mut self, s: &mut Screen) {
         // a development build gives its top row to the dev bar: the view is
@@ -162,26 +137,8 @@ impl State<'_> {
         // window too small for any view)
         let full = self.draw_view(cx, s);
         // the storage page captures keys, so it shows even over "too small"
-        if (full && (self.show_help || self.show_alerts)) || (self.show_storage && (full || !self.show_menu)) {
+        if (full && self.show_help) || (self.show_storage && (full || !self.show_menu)) {
             self.draw_overlays(cx, s);
-        }
-        if let Some((agents, buf)) = &self.days_prompt
-            && s.h > 1
-        {
-            let y = s.h - 1;
-            for x in 0..s.w {
-                s.put(x, y, ' ', Style::PLAIN);
-            }
-            let fleet_period = self.show_fleet && !self.show_agents && !self.show_jobs && self.fleet.as_ref().is_some_and(|f| f.period_on);
-            let what = if fleet_period {
-                "the fleet's totals"
-            } else if *agents {
-                "agent totals"
-            } else {
-                "jobs"
-            };
-            let line = format!("{what} over the last {buf}\u{2588} days · Enter sets · Esc cancels (1-{})", btheme::MAX_DAYS);
-            s.text(0, y, &line, Style::BOLD, s.w);
         }
         // after every overlay, dock and menu: no cell keeps the terminal's
         // own colours while the theme paints the rest
@@ -221,18 +178,6 @@ impl State<'_> {
             return false;
         }
         if self.show_fleet
-            && (self.show_agents || self.show_jobs)
-            && let Some(f) = self.fleet.as_mut()
-        {
-            // every host's agents or jobs
-            let dock = sub_dock(s);
-            f.agents.has_dock = dock;
-            f.jobs.has_dock = dock;
-            above_dock(s, |s| fleet::draw_sub(f, cx, s));
-            subview_back(cx, s, if self.show_agents { b'a' } else { b'j' }, &mut self.hits);
-            return true;
-        }
-        if self.show_fleet
             && let Some(f) = self.fleet.as_mut()
         {
             let status = cx.scrub(&self.status);
@@ -253,40 +198,6 @@ impl State<'_> {
             subview_back(cx, s, b'b', &mut self.hits);
             return true;
         }
-        if self.show_agents || self.show_jobs {
-            if let Some(lm) = self.loading_msg().filter(|_| self.connecting) {
-                s.text(0, 0, &self.host_name(), Style::BOLD, s.w);
-                s.text(0, 2, &lm, Style::DIM, s.w);
-                return true;
-            }
-            let back = if self.show_agents {
-                // the daemon answers `g` when its info has `agents=`
-                let supported = self.info.get("host").map(|_| self.info.get("agents").is_some());
-                let zm = agentsview::Zoom {
-                    mode: self.mode,
-                    offset: self.offset,
-                    tracks: if self.zoomed() && self.z.n > 0 { Some((&self.tracks, self.z.n)) } else { None },
-                };
-                self.agents.has_dock = sub_dock(s);
-                let (host, conn) = (self.host_name(), self.conn.is_some());
-                above_dock(s, |s| self.agents.draw(cx, s, &host, conn, supported, &zm));
-                b'a'
-            } else {
-                // the daemon advertises job tracking with jobs=1, jobs=0 when
-                // it is off in its config; only judge once the host's info
-                // has arrived
-                let tracked = self.info.get("host").map(|_| self.info.get("jobs") == Some("1"));
-                let macos = self.info.get("os") == Some("macos");
-                let cur = self.info.get("currency").unwrap_or("$");
-                self.jobs.groups_supported = self.info.get("jobs") == Some("1");
-                self.jobs.has_dock = sub_dock(s);
-                let (host, conn, price) = (self.host_name(), self.conn.is_some(), self.info.num("price_per_kwh"));
-                above_dock(s, |s| self.jobs.draw(cx, s, &host, conn, tracked, price, cur, macos));
-                b'j'
-            };
-            subview_back(cx, s, back, &mut self.hits);
-            return true;
-        }
         btop::draw(self, cx, s);
         true
     }
@@ -305,8 +216,6 @@ impl State<'_> {
             }
             let figs = storageview::from_info(|k| self.info.get(k).map(str::to_string));
             storageview::draw(&self.storage, cx, s, &mut hits, &self.host_name(), figs, sys::now());
-        } else if self.show_alerts {
-            alertsview::draw(&self.alerts, cx, s, &mut hits, &self.host_name(), alertsview::served(&self.info));
         } else if self.show_help {
             btop::draw_help_overlay(self, cx, s, &mut hits);
         }
@@ -346,8 +255,7 @@ impl State<'_> {
             let segs = [
                 Hint::act(if self.hosts.len() > 1 { "flt" } else { "" }, Act::Key(b'f')),
                 Hint::act(if self.hosts.len() > 1 { " host" } else { "" }, Act::Key(b'\t')).joined(),
-                Hint::act(if self.hosts.len() > 1 { " job" } else { "job" }, Act::Key(b'j')).joined(),
-                Hint::act(" ag", Act::Key(b'a')).joined(),
+                Hint::act(if self.hosts.len() > 1 { " port" } else { "port" }, Act::Key(b'b')).joined(),
                 Hint::act(" +", Act::Key(b'+')).joined(),
                 Hint::act(" -", Act::Key(b'-')).joined(),
                 Hint::act(" ←", Act::Key(b'h')).joined(),
@@ -384,8 +292,6 @@ impl State<'_> {
             Hint::new(panels_hint),
             Hint::act(if self.hosts.len() > 1 { "tab host" } else { "" }, Act::Key(b'\t')),
             Hint::act(if self.hosts.len() > 1 { "f fleet" } else { "" }, Act::Key(b'f')),
-            Hint::act("j jobs", Act::Key(b'j')),
-            Hint::act("a agents", Act::Key(b'a')),
             Hint::act("b ports", Act::Key(b'b')),
             Hint::act(pv, Act::Key(b'p')),
             Hint::act("? help", Act::Key(b'?')),

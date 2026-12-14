@@ -296,7 +296,7 @@ fn linux_gpu_probe_clues(lp: Option<&LinuxProbe>) -> Vec<String> {
 }
 
 fn check_power(b: &Bundle, out: &mut Vec<Finding>) {
-    let has_power = has_any_live_series(b, &["p.pkg", "p.module", "p.dram", "p.wall", "p.sys", "p.apu", "p.gpu", "p.bat"]);
+    let has_power = has_any_live_series(b, &["p.pkg", "p.module", "p.dram", "p.sys", "p.apu", "p.gpu", "p.bat"]);
 
     if let Some(lp) = b.hardware.linux.as_ref() {
         let eacces_zones: Vec<&str> = lp.powercap.iter().filter(|z| z.energy_uj.is_permission_denied()).map(|z| z.path.as_str()).collect();
@@ -350,7 +350,7 @@ fn check_power(b: &Bundle, out: &mut Vec<Finding>) {
     }
 
     if !has_power {
-        let mut detail = "None of `p.pkg`, `p.module`, `p.dram`, `p.wall`, `p.sys`, `p.apu`, `p.gpu`, or `p.bat` have readings.".to_string();
+        let mut detail = "None of `p.pkg`, `p.module`, `p.dram`, `p.sys`, `p.apu`, `p.gpu`, or `p.bat` have readings.".to_string();
         if let Some(note) = info_val(b, "note.power") {
             detail.push_str(&format!(" Daemon note: {note}"));
         }
@@ -366,7 +366,7 @@ fn check_power(b: &Bundle, out: &mut Vec<Finding>) {
                 severity: Severity::Warning,
                 code: "power_missing",
                 category: "power",
-                summary: "Power telemetry missing (`p.pkg`/`p.module`/`p.dram`/`p.wall`/`p.sys`)".to_string(),
+                summary: "Power telemetry missing (`p.pkg`/`p.module`/`p.dram`/`p.sys`)".to_string(),
                 detail,
                 hint: Some("Check powercap/hwmon/IOReport/SMC probe details below.".to_string()),
             });

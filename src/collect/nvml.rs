@@ -112,8 +112,6 @@ pub struct Nvml {
     names: Vec<String>,
     /// PCI (bus, device) from nvmlDeviceGetPciInfo_v3, when available.
     pci: Vec<Option<(u32, u32)>>,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    last_putil_ts: Vec<u64>,
     /// each GPU's `power/runtime_status` in sysfs, kept open (None: no
     /// runtime PM there, or not found)
     #[cfg(target_os = "linux")]
@@ -212,7 +210,6 @@ impl Nvml {
                 devs: Vec::new(),
                 names: Vec::new(),
                 pci: Vec::new(),
-                last_putil_ts: Vec::new(),
                 #[cfg(target_os = "linux")]
                 rpm: Vec::new(),
             };
@@ -248,7 +245,6 @@ impl Nvml {
                 nv.devs.push(h);
                 nv.names.push(s);
                 nv.pci.push(pci_addr);
-                nv.last_putil_ts.push(0);
                 #[cfg(target_os = "linux")]
                 nv.rpm.push(rpm);
             }
@@ -410,24 +406,6 @@ impl Nvml {
         s
     }
 
-    /// Processes using device i (compute and graphics), VRAM in bytes; none
-    /// while it is suspended (asking would wake it).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn processes(&self, i: usize, out: &mut [ProcessInfo]) -> usize {
-        if self.suspended(i) {
-            return 0;
-        }
-        let mut n = 0;
-        for g in [self.f.compute, self.f.graphics].into_iter().flatten() {
-            let mut cnt = (out.len() - n) as c_uint;
-            // SAFETY: out[n..] has room for cnt entries of the v2/v3 layout.
-            if cnt > 0 && unsafe { g(self.devs[i], &mut cnt, out[n..].as_mut_ptr()) } == 0 {
-                n += (cnt as usize).min(out.len() - n);
-            }
-        }
-        n
-    }
-
     /// Processes using device i (compute and graphics), VRAM in bytes, into
     /// `out` (growing up to 1024 entries on `NVML_ERROR_INSUFFICIENT_SIZE`).
     /// None while the GPU is runtime-suspended (asking would wake it).
@@ -509,24 +487,6 @@ impl Nvml {
             }
             return (0, false);
         }
-    }
-
-    /// Per-process SM utilization samples since the previous call.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn process_util(&mut self, i: usize, out: &mut [ProcessUtil]) -> usize {
-        let Some(g) = self.f.putil else { return 0 };
-        if self.suspended(i) {
-            return 0;
-        }
-        let mut cnt = out.len() as c_uint;
-        // SAFETY: out has room for cnt entries.
-        if unsafe { g(self.devs[i], out.as_mut_ptr(), &mut cnt, self.last_putil_ts[i]) } != 0 {
-            return 0;
-        }
-        let cnt = (cnt as usize).min(out.len());
-        let newest = out[..cnt].iter().map(|p| p.timestamp).max().unwrap_or(0);
-        self.last_putil_ts[i] = self.last_putil_ts[i].max(newest);
-        cnt
     }
 }
 

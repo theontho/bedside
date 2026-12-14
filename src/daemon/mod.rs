@@ -7,10 +7,8 @@ use crate::collect::Collector;
 use crate::config::Config;
 #[cfg(feature = "storage")]
 use crate::db::Db;
-use crate::features::{AgentsTracker, AlertsEngine, JobsTracker};
 #[cfg(not(feature = "storage"))]
 use crate::live::Db;
-use crate::plug::Plug;
 use crate::procs;
 use crate::proto::{self, resp};
 use crate::series::{Registry, Sample};
@@ -45,7 +43,7 @@ const STORE_INFO_NS: u64 = 300_000_000_000;
 const REPLAN_NS: u64 = 86_400_000_000_000;
 
 static STOP: AtomicBool = AtomicBool::new(false);
-/// SIGHUP: re-read `[retention]`, `[budget]` and `[alerts]` (Daemon::reload)
+/// SIGHUP: re-read `[retention]` and `[budget]` (Daemon::reload)
 static RELOAD: AtomicBool = AtomicBool::new(false);
 
 #[cfg(unix)]
@@ -149,13 +147,8 @@ pub struct Daemon<'a> {
     /// scratch for the ones a later sample of that second adds
     stored_have: Vec<bool>,
     store_extra: Vec<i64>,
-    jobs: Option<JobsTracker>,
-    agents: Option<AgentsTracker>,
-    /// what the stores wrote into the past, for `y` (crate::changes)
+    /// what the store wrote into the past, for `y` (crate::changes)
     changes: crate::changes::Shared,
-    /// alert rules (None: none configured, or not built in)
-    alerts: Option<AlertsEngine>,
-    plug: Option<Plug>,
     listeners: Vec<Listener>,
     clients: Vec<Client>,
     socket_path: String,
@@ -183,16 +176,13 @@ pub struct Daemon<'a> {
     /// `machine_id=` (src/machineid.rs), read once at start; added to
     /// the info per client (`api::info_machine_id`)
     machine_id: Option<String>,
-    /// the machine's zones over time (`<data>/tz`), noted at each info
-    zones: crate::zonelog::ZoneLog,
+    /// last seen machine time zone name, to reload libc localtime on travel
+    last_zone: Option<String>,
     pub ticks: u64,
     pub sample_ns_total: u64,
     /// TCP listen addresses that failed to bind (e.g. at boot before the
     /// tailnet address exists, or port in use); retried every 30 s.
     pending_listen: Vec<String>,
-    /// `[discovery] advertise`: answering on the local network, once a TCP
-    /// listener it can advertise is bound
-    advert: Option<crate::discovery::Responder>,
     last_listen_try_ns: u64,
     /// per-process statistics, scanned only while a client asks (`p`)
     procs: procs::Scanner,
@@ -227,28 +217,13 @@ impl<'a> Daemon<'a> {
         let mut db = Db::new(&cfg.data_dir, cfg.tiers)?;
         db.sync_every_ns = cfg.fsync_seconds as u64 * 1_000_000_000;
         db.budgets = cfg.budgets;
-        db.jobs_retention = cfg.jobs_retention;
         let mut reg = Registry::new();
-        let mut col = Collector::new(&mut reg)?;
-        // agent process counts only with agent tracking
-        col.set_count_agents(cfg.agents && cfg!(feature = "agents"));
-        let plug = if cfg.plug.url.is_empty() { None } else { Plug::new(&cfg.plug, &mut reg).map_err(|e| elog!("plug: {e}")).ok() };
-        // nothing of a tracker switched off (or not built in) is loaded,
-        // allocated or run
-        let mut jobs = crate::features::jobs_tracker(cfg)?;
-        let mut agents = crate::features::agents_tracker(cfg);
+        let col = Collector::new(&mut reg)?;
         // a daemon without storage keeps nothing on disk: its journal
         // lives as long as it does
         let journal = cfg!(feature = "storage").then(|| cfg.data_dir.join(crate::changes::FILE));
         let changes = crate::changes::Journal::open(journal, sys::now()).shared();
         db.changes = Some(changes.clone());
-        if let Some(j) = &mut jobs {
-            j.set_changes(changes.clone());
-        }
-        if let Some(a) = &mut agents {
-            a.set_changes(changes.clone());
-        }
-        let alerts = crate::features::alerts_engine(cfg);
         let (mode, tokens) = auth_setup(cfg).map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
         #[cfg_attr(not(feature = "storage"), allow(unused_mut))]
         let mut d = Daemon {
@@ -261,11 +236,7 @@ impl<'a> Daemon<'a> {
             stored_t: i64::MIN,
             stored_have: Vec::new(),
             store_extra: Vec::new(),
-            jobs,
-            agents,
             changes,
-            alerts,
-            plug,
             listeners: Vec::new(),
             clients: Vec::new(),
             socket_path: String::new(),
@@ -283,11 +254,10 @@ impl<'a> Daemon<'a> {
             last_info_ns: 0,
             info_gen: 0,
             machine_id: crate::machineid::machine_id(),
-            zones: crate::zonelog::ZoneLog::load(&cfg.data_dir),
+            last_zone: crate::tz::machine_zone_name(),
             ticks: 0,
             sample_ns_total: 0,
             pending_listen: Vec::new(),
-            advert: None,
             last_listen_try_ns: 0,
             procs: procs::Scanner::new(),
             procs_until_ns: 0,
@@ -335,12 +305,8 @@ impl<'a> Daemon<'a> {
         for (tier, ret) in [&mut t.raw, &mut t.m1, &mut t.m15].into_iter().zip(r.st.retention) {
             tier.retention = ret;
         }
-        self.db.time_retention = Some([r.time[0], r.time[1], r.time[2]]);
+        self.db.time_retention = Some(r.time);
         self.db.budgets = r.st.budgets;
-        self.db.jobs_retention = r.st.retention[3];
-        if let Some(j) = &mut self.jobs {
-            j.set_retention(r.time[3]);
-        }
         self.replan_ns = sys::mono_ns();
         self.store_info.clear();
     }
@@ -366,48 +332,36 @@ impl<'a> Daemon<'a> {
             s += &format!("price_per_kwh={p}\ncurrency={}\n", c.currency);
         }
         s += &format!("baseline_watts={}\npsu_efficiency={}\n", c.baseline_watts, c.psu_efficiency);
-        s += if self.jobs.is_some() { "jobs=1\n" } else { "jobs=0\n" };
         s += &format!("procs={}\n", self.procs.keys_text());
         // the local socket answers `v` and `u` (storage settings)
         #[cfg(feature = "storage")]
         {
             s += "storage_cfg=1\n";
         }
-        // the machine's zone: noted in the zone log when it changed (a
-        // laptop that travels), so its local days stay right for the past
         let now = sys::now();
-        let (name, mut offset) = crate::zonelog::machine_zone(now);
-        if self.zones.note(Some(&c.data_dir), now, name.as_deref(), offset) {
+        let name = crate::tz::machine_zone_name();
+        if name != self.last_zone {
             // libc reads the zone once: read it again
             crate::tz::reload_local();
-            offset = crate::tz::Zone::Local.offset_at(now);
+            self.last_zone = name.clone();
             elog!("the machine's time zone is now {}", name.as_deref().unwrap_or("?"));
         }
+        let offset = crate::tz::Zone::Local.offset_at(now);
         if let Some(n) = &name {
             s += &format!("tz={n}\n");
         }
         s += &format!("tz_offset={offset}\n");
-        if let Some(a) = &mut self.agents {
-            a.set_zones(&self.zones);
-            // the daemon answers `g` (and its ranges); the kinds whose logs
-            // exist here
-            s += &format!("agents={}\n", a.info_value());
-        }
         s += &format!("auth={}\n", self.mode.name());
         // protocol features beyond the requests of version 4: pushed
         // events (`s` flag 1 → `H`) and the change cursor (`y` → `Y`),
         // served by every build
         s += &format!("caps={},{}\n", proto::info::CAP_CHANGES, proto::info::CAP_EVENTS);
-        if self.alerts.is_some() {
-            // the daemon answers `w`
-            s += "alerts=1\n";
-        }
         let now_ns = sys::mono_ns();
         if self.store_info.is_empty() || self.db.sealed != self.store_sealed || now_ns.saturating_sub(self.store_info_ns) >= STORE_INFO_NS {
             self.store_info.clear();
             #[cfg(feature = "storage")]
             {
-                let u = budget::usage(&self.db.root, &self.db.tiers, self.db.jobs_retention, &self.db.budgets, sys::now());
+                let u = budget::usage(&self.db.root, &self.db.tiers, &self.db.budgets, sys::now());
                 budget::info_lines(&u, &mut self.store_info);
                 // whose the total is: the planner's, none, or set
                 let a = &self.storage_conf.1;
@@ -430,14 +384,13 @@ impl<'a> Daemon<'a> {
         self.info = s.into_bytes();
     }
 
-    /// Re-read `[retention]`, `[budget]` and `[alerts]` from the config
+    /// Re-read `[retention]` and `[budget]` from the config
     /// file (SIGHUP or a local `l` request). The tiers and budgets apply
-    /// from the next retention pass (the hourly seal), jobs' from its next
-    /// daily pass, the alert rules from the next sample. Every other
+    /// from the next retention pass (the hourly seal). Every other
     /// setting needs a restart.
     pub fn reload(&mut self) -> Result<String, String> {
         let path = &self.cfg.config_path;
-        let mut c = if path.as_os_str().is_empty() {
+        let c = if path.as_os_str().is_empty() {
             Config::default()
         } else {
             match crate::config::load(Some(&path.to_string_lossy())) {
@@ -451,37 +404,20 @@ impl<'a> Daemon<'a> {
             t.retention = n.retention;
         }
         self.db.budgets = c.budgets;
-        self.db.jobs_retention = c.jobs_retention;
-        if let Some(j) = &mut self.jobs {
-            j.set_retention(c.jobs_retention);
-        }
         self.storage_conf = (crate::config::Storage::of(&c), c.storage_auto);
         #[cfg(feature = "storage")]
         self.replan();
-        if let Some(a) = &mut self.agents {
-            a.set_retention(c.agents_retention);
-        }
-        // what the command line set stays (--data, --interval)
-        c.data_dir.clone_from(&self.cfg.data_dir);
-        c.interval = self.cfg.interval;
-        c.subsec_ms = self.cfg.subsec_ms;
-        let alerts = crate::features::alerts_reload(&mut self.alerts, &c);
-        if self.alerts.is_none()
-            && let Some(j) = &mut self.jobs
-        {
-            j.stop_ended();
-        }
         self.store_info.clear();
         self.build_info();
         // what is in use: the planner's settings planned
         let t = &self.db.tiers;
-        let ret = [t.raw.retention, t.m1.retention, t.m15.retention, self.db.jobs_retention];
+        let ret = [t.raw.retention, t.m1.retention, t.m15.retention];
         let (bud, marks) = (self.db.budgets, self.storage_conf.1);
         let d = |s: i64| s.div_euclid(86400);
         let b = |x: Option<u64>| x.map_or("off".to_string(), budget::fmt_size);
         let a = |auto: bool| if auto && cfg!(feature = "storage") { " (auto)" } else { "" };
-        let mut msg = format!(
-            "reloaded {}: retention raw {} d{}, 1m {} d{}, 15m {} d{}, jobs {} d{}; budget raw {}, 1m {}, 15m {}, jobs {}, total {}{}",
+        Ok(format!(
+            "reloaded {}: retention raw {} d{}, 1m {} d{}, 15m {} d{}; budget raw {}, 1m {}, 15m {}, total {}{}",
             path.display(),
             d(ret[0]),
             a(marks.retention[0]),
@@ -489,20 +425,12 @@ impl<'a> Daemon<'a> {
             a(marks.retention[1]),
             d(ret[2]),
             a(marks.retention[2]),
-            d(ret[3]),
-            a(marks.retention[3]),
             b(bud.cat[0]),
             b(bud.cat[1]),
             b(bud.cat[2]),
-            b(bud.cat[3]),
             b(bud.total),
             a(marks.total)
-        );
-        if !alerts.is_empty() {
-            msg += "; ";
-            msg += &alerts;
-        }
-        Ok(msg)
+        ))
     }
 
     /// What the storage planner needs (`v`): the files, their filesystem
@@ -510,7 +438,7 @@ impl<'a> Daemon<'a> {
     #[cfg(feature = "storage")]
     pub fn storage_facts(&self) -> proto::storage::Facts {
         let t = &self.db.tiers;
-        let st = crate::config::Storage { retention: [t.raw.retention, t.m1.retention, t.m15.retention, self.db.jobs_retention], budgets: self.db.budgets };
+        let st = crate::config::Storage { retention: [t.raw.retention, t.m1.retention, t.m15.retention], budgets: self.db.budgets };
         let mut i = crate::storageplan::Input::gather(&self.db.root, &self.cfg.config_path, &st, self.storage_conf.1, sys::now());
         i.raw_every = crate::storageplan::raw_every(self.cfg);
         i.to_facts()
@@ -542,52 +470,6 @@ impl<'a> Daemon<'a> {
         })
     }
 
-    /// Start answering discovery queries (`[discovery] advertise`, on a
-    /// thread of its own, src/discovery.rs) for the first bound TCP
-    /// listener it can advertise; called again when a listener that
-    /// failed to bind binds. `first`: the call at start, which says why
-    /// there is nothing to advertise.
-    pub(super) fn advertise(&mut self, first: bool) {
-        if !self.cfg.discovery.advertise || self.advert.is_some() {
-            return;
-        }
-        let bound: Vec<std::net::SocketAddr> = self
-            .listeners
-            .iter()
-            .filter_map(|l| match l {
-                Listener::Tcp(t) => t.local_addr().ok(),
-                Listener::Local(_) => None,
-            })
-            .collect();
-        let ad = match crate::discovery::ad_for(&self.cfg.discovery, &bound, self.mode == Mode::Required) {
-            Ok(ad) => ad,
-            Err(e) => {
-                if first && self.pending_listen.is_empty() {
-                    elog!("warning: {e}");
-                }
-                return;
-            }
-        };
-        match crate::discovery::advertise(ad.clone()) {
-            Ok(r) => {
-                elog!(
-                    "discovery: answering queries for {} on the local network as \"{}\" (port {}, auth {})",
-                    crate::discovery::SERVICE,
-                    ad.name,
-                    ad.port,
-                    if ad.auth { "required" } else { "off" }
-                );
-                self.advert = Some(r);
-            }
-            // not retried: the port is shared, so this is not a passing state
-            Err(e) => {
-                if first {
-                    elog!("warning: discovery: cannot share UDP port 5353 for multicast DNS: {e}; not advertised");
-                }
-            }
-        }
-    }
-
     pub fn run(&mut self, on_ready: impl FnOnce()) -> io::Result<()> {
         let now = sys::now();
         self.db.recover(&mut self.reg, now)?;
@@ -616,7 +498,6 @@ impl<'a> Daemon<'a> {
             }
         }
         self.last_listen_try_ns = sys::mono_ns();
-        self.advertise(true);
         // prime rate counters
         self.sample.reset(self.reg.count(), now);
         self.col.sample(&mut self.reg, &mut self.sample);
@@ -703,18 +584,6 @@ impl<'a> Daemon<'a> {
         let t0 = sys::mono_ns();
         self.sample.reset(self.reg.count(), t);
         self.col.sample(&mut self.reg, &mut self.sample);
-        if let Some(p) = &mut self.plug {
-            p.sample(&mut self.sample);
-        }
-        if let Some(j) = &mut self.jobs {
-            j.tick(t, &mut self.col);
-        }
-        if let Some(a) = &mut self.agents {
-            a.tick(t, &mut self.reg, &mut self.sample);
-        }
-        if let Some(al) = &mut self.alerts {
-            al.tick(t, &self.reg, &self.sample, crate::features::AlertFeeds { agents: self.agents.as_mut(), jobs: self.jobs.as_mut() });
-        }
         let now = sys::mono_ns();
         // the 12-hour per-app energy ledger (macOS; once a minute)
         self.procs.tick_ledger(now);
@@ -852,15 +721,6 @@ impl<'a> Daemon<'a> {
 impl Drop for Daemon<'_> {
     fn drop(&mut self) {
         self.db.close();
-        if let Some(j) = &mut self.jobs {
-            j.shutdown();
-        }
-        if let Some(a) = &mut self.agents {
-            a.shutdown();
-        }
-        if let Some(al) = &mut self.alerts {
-            al.shutdown();
-        }
         if !self.socket_path.is_empty() {
             let _ = std::fs::remove_file(&self.socket_path);
         }
@@ -1074,8 +934,7 @@ fn fuzz_daemon() -> Daemon<'static> {
     static N: AtomicU32 = AtomicU32::new(0);
     let root = std::env::temp_dir().join(format!("bedside-fuzz-daemon-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
     let _ = std::fs::remove_dir_all(&root);
-    let cfg =
-        Config { data_dir: root.clone(), interval: 1, jobs: false, agents: false, tokens: root.join("tokens"), auth: "required".into(), ..Config::default() };
+    let cfg = Config { data_dir: root.clone(), interval: 1, tokens: root.join("tokens"), auth: "required".into(), ..Config::default() };
     auth::write_tokens(&cfg.tokens, &[auth::Token { name: "fuzz".into(), secret: [0x5a; 32], extra: String::new() }]).expect("tokens file");
     let cfg: &'static Config = Box::leak(Box::new(cfg));
     let mut d = Daemon::new(cfg).expect("daemon");
@@ -1127,7 +986,7 @@ mod tests {
 
     pub(super) fn test_cfg(tag: &str) -> (crate::store::TmpDir, Config) {
         let root = crate::store::TmpDir::new(tag);
-        let cfg = Config { data_dir: root.0.clone(), interval: 1, jobs: false, agents: false, ..Config::default() };
+        let cfg = Config { data_dir: root.0.clone(), interval: 1, ..Config::default() };
         (root, cfg)
     }
 
@@ -1194,7 +1053,7 @@ mod tests {
         let info = String::from_utf8_lossy(&d.info).into_owned();
         // raw's retention by hand; the total is auto (no line)
         assert!(info.contains("\nstore.raw=0,,2592000,") && info.contains("\nstore.limit=auto\n"), "{info}");
-        std::fs::write(&file, "# mine\n[retention]\nraw = 7\njobs = 20\n[budget]\nraw = \"1M\"\ntotal = 2G\n").unwrap();
+        std::fs::write(&file, "# mine\n[retention]\nraw = 7\n1m = 20\n[budget]\nraw = \"1M\"\ntotal = 2G\n").unwrap();
         let mut reload = Vec::new();
         proto::empty_frame(&mut reload, req::RELOAD);
         let mut c = attach(&mut d);
@@ -1212,12 +1071,12 @@ mod tests {
         assert_eq!(ty, resp::RELOADED, "{body}");
         assert!(body.contains("retention raw 7 d") && body.contains("budget raw 1M") && body.contains("total 2G"), "{body}");
         assert_eq!(
-            (d.db.tiers.raw.retention, d.db.jobs_retention, d.db.budgets.cat[0], d.db.budgets.total),
+            (d.db.tiers.raw.retention, d.db.tiers.m1.retention, d.db.budgets.cat[0], d.db.budgets.total),
             (7 * 86400, 20 * 86400, Some(1 << 20), Some(2 << 30))
         );
-        // under a size every row is as written: 1m has no line, its default (a time limit)
-        assert_eq!((d.db.tiers.m1.retention, d.db.time_retention), (730 * 86400, Some([7 * 86400, 730 * 86400, 3650 * 86400])));
-        assert!(body.contains("1m 730 d (auto)"), "{body}");
+        // under a size every row is as written: 15m has no line, its default (a time limit)
+        assert_eq!((d.db.tiers.m15.retention, d.db.time_retention), (3650 * 86400, Some([7 * 86400, 20 * 86400, 3650 * 86400])));
+        assert!(body.contains("15m 3650 d (auto)"), "{body}");
         let info = String::from_utf8_lossy(&d.info).into_owned();
         assert!(info.contains("\nstore.raw=0,,604800,1048576,0\n") && info.contains("\nstore.total=0,,,2147483648,0\n"), "{info}");
         assert!(info.contains("\nstore.limit=set\n"), "{info}");
@@ -1237,11 +1096,11 @@ mod tests {
         use proto::storage;
         let (root, mut cfg) = test_cfg("dstorage");
         let file = root.0.join("config.toml");
-        std::fs::write(&file, "# mine\nagents = false\n[budget]\njobs = \"5M\"  # by hand\n").unwrap();
+        std::fs::write(&file, "# mine\ninterval = 2\n[budget]\n15m = \"5M\"  # by hand\n").unwrap();
         cfg.config_path = file.clone();
         // as the file says
-        cfg.budgets.cat[3] = Some(5 << 20);
-        cfg.storage_auto.budget[3] = false;
+        cfg.budgets.cat[2] = Some(5 << 20);
+        cfg.storage_auto.budget[2] = false;
         let mut d = test_daemon(&cfg);
         d.build_info();
         assert!(String::from_utf8_lossy(&d.info).contains("\nstorage_cfg=1\n"));
@@ -1262,7 +1121,7 @@ mod tests {
             let (ty, body) = read_answer(&mut d, &mut c);
             assert_eq!((ty, String::from_utf8_lossy(&body).as_ref()), (resp::ERR, "LocalOnly"));
         }
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "# mine\nagents = false\n[budget]\njobs = \"5M\"  # by hand\n");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "# mine\ninterval = 2\n[budget]\n15m = \"5M\"  # by hand\n");
         // locally: the figures, then the change
         d.clients[0].tcp = false;
         c.write_all(&get).unwrap();
@@ -1270,27 +1129,27 @@ mod tests {
         let (ty, body) = read_answer(&mut d, &mut c);
         assert_eq!(ty, resp::STORAGE);
         let f = storage::parse(&body);
-        assert_eq!((f.config.as_str(), f.categories[3].budget), (file.to_str().unwrap(), Some(5 << 20)));
+        assert_eq!((f.config.as_str(), f.categories[2].budget), (file.to_str().unwrap(), Some(5 << 20)));
         // the planner's: the total auto, raw kept at least its default
-        assert!(f.total_auto && f.retention_auto == [true; 4] && f.categories[0].retention >= 30 * 86400, "{f:?}");
+        assert!(f.total_auto && f.retention_auto == [true; 3] && f.categories[0].retention >= 30 * 86400, "{f:?}");
         assert!(f.fs_size.is_some_and(|s| s > 0) && !f.mount.is_empty(), "{f:?}");
         c.write_all(&put).unwrap();
         d.read_client(0);
         let (ty, body) = read_answer(&mut d, &mut c);
         let body = String::from_utf8_lossy(&body);
         assert_eq!(ty, resp::RELOADED, "{body}");
-        assert!(body.contains("retention raw 7 d") && body.contains("budget raw 64M") && body.contains("jobs 5M") && body.contains("total 1G"), "{body}");
+        assert!(body.contains("retention raw 7 d") && body.contains("budget raw 64M") && body.contains("15m 5M") && body.contains("total 1G"), "{body}");
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
-            "# mine\nagents = false\n[budget]\njobs = \"5M\"  # by hand\nraw = \"64M\"\ntotal = \"1G\"\n\n[retention]\nraw = 7\n"
+            "# mine\ninterval = 2\n[budget]\n15m = \"5M\"  # by hand\nraw = \"64M\"\ntotal = \"1G\"\n\n[retention]\nraw = 7\n"
         );
         assert_eq!((d.db.tiers.raw.retention, d.db.budgets.cat[0], d.db.budgets.total), (7 * 86400, Some(64 << 20), Some(1 << 30)));
         c.write_all(&get).unwrap();
         d.read_client(0);
         let (_, body) = read_answer(&mut d, &mut c);
-        // raw and jobs by hand; 1m and 15m without a line: the planner's
+        // raw and 15m by hand; 1m without a line: the planner's
         let f = storage::parse(&body);
-        assert_eq!((f.auto, f.retention_auto, f.total_auto), ([false, true, true, false], [false, true, true, true], false));
+        assert_eq!((f.auto, f.retention_auto, f.total_auto), ([false, true, false], [false, true, true], false));
         // a payload that does not decode changes nothing
         let mut bad = Vec::new();
         let at = proto::begin(&mut bad, req::SET_STORAGE);
@@ -1421,33 +1280,6 @@ mod tests {
         assert!(msg.contains("retention raw 30 d,") && msg.contains("total 16M (auto)"), "{msg}");
         d.db.retention(now);
         assert_eq!(crate::store::list_chunks(&raw).len(), 8 * 24);
-    }
-
-    /// A reload takes the alert rules: the engine comes and goes, and the
-    /// info says so at once. The data directory stays the one the daemon
-    /// started with, whatever the file says.
-    #[cfg(feature = "alerts")]
-    #[test]
-    fn reload_takes_the_alert_rules() {
-        let (root, mut cfg) = test_cfg("dreload-alerts");
-        let file = root.0.join("config.toml");
-        std::fs::write(&file, "data_dir = \"/nonexistent/elsewhere\"\n").unwrap();
-        cfg.config_path = file.clone();
-        let mut d = test_daemon(&cfg);
-        d.build_info();
-        assert!(d.alerts.is_none() && !String::from_utf8_lossy(&d.info).contains("\nalerts=1\n"));
-        std::fs::write(&file, "data_dir = \"/nonexistent/elsewhere\"\n[alerts]\ndesktop = false\n[alerts.rules]\nbusy = \"cpu > 90\"\n").unwrap();
-        let msg = d.reload().unwrap();
-        assert!(msg.ends_with("; alerts on, 1 rule(s)"), "{msg}");
-        assert!(d.alerts.is_some() && String::from_utf8_lossy(&d.info).contains("\nalerts=1\n"));
-        std::fs::write(&file, "[alerts.rules]\nbusy = \"cpu > 90\"\nhot = \"t.* > 80\"\n").unwrap();
-        let msg = d.reload().unwrap();
-        assert!(msg.contains("; alerts: 2 rule(s) (1 unchanged, 0 changed, 1 added, 0 removed)"), "{msg}");
-        // the history file went to the daemon's data directory
-        assert!(root.0.join(crate::alerts::FILE).exists());
-        std::fs::write(&file, "").unwrap();
-        assert!(d.reload().unwrap().ends_with("; alerts off"));
-        assert!(d.alerts.is_none() && !String::from_utf8_lossy(&d.info).contains("\nalerts=1\n"));
     }
 
     /// A new series (a filesystem, a GPU) rebuilds the info in the tick

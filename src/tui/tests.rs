@@ -1,6 +1,6 @@
 use super::*;
 use crate::storageplan::{NO_LIMIT, Total};
-use crate::textfmt::human;
+use crate::textfmt::human_in;
 
 #[cfg(target_os = "macos")]
 #[test]
@@ -12,9 +12,9 @@ fn os_dark_reads_what_defaults_prints() {
 
 #[test]
 fn formatting_helpers() {
-    assert_eq!(&*human(660.0, ""), "660B");
-    assert_eq!(&*human(7.1 * 1024.0 * 1024.0 * 1024.0, ""), "7.1G");
-    assert_eq!(&*human(512.0 * 1048576.0, "/s"), "512M/s");
+    assert_eq!(&*human_in(false, 660.0, ""), "660B");
+    assert_eq!(&*human_in(false, 7.1 * 1024.0 * 1024.0 * 1024.0, ""), "7.1G");
+    assert_eq!(&*human_in(false, 512.0 * 1048576.0, "/s"), "512M/s");
     assert_eq!(&*watts_str(4.25), "4.2W");
     assert_eq!(&*watts_str(142.0), "142W");
     let s = sf!(4, "héllo");
@@ -56,7 +56,7 @@ fn keys_zoom_direction() {
 
 /// A config whose data directory is a scratch one (the storage page
 /// measures the local host's files), with a few days of files: raw hours,
-/// 1m days, 15m weeks and jobs days.
+/// 1m days and 15m weeks.
 fn storage_cfg(tag: &str) -> (crate::store::TmpDir, Config) {
     let dir = crate::store::TmpDir::new(tag);
     let data = dir.0.join("data");
@@ -77,9 +77,6 @@ fn storage_cfg(tag: &str) -> (crate::store::TmpDir, Config) {
     let week = crate::store::Tiers::default().m15.chunk_secs as i64;
     for w in 1..=4 {
         put("15m", crate::store::chunk_name(now - now.rem_euclid(week) - w * week), 150 << 10);
-    }
-    for d in 1..=5 {
-        put("jobs", format!("{}.vjs", day - d * 86400), 40 << 10);
     }
     let cfg = Config { data_dir: data, config_path: dir.0.join("config.toml"), ..Config::default() };
     (dir, cfg)
@@ -213,13 +210,13 @@ fn storage_page_edits_the_local_config_and_stays_inside() {
     assert!(out.contains("\n15m = ") && out.contains("   # auto\n"), "{out}");
     // reopened from the file: as shown
     assert!(!st.storage.dirty() && st.storage.choice.unwrap().total == Total::Size(shown.unwrap()), "{out}");
-    assert_eq!(st.storage.choice.unwrap().set, [true, true, false, false]);
+    assert_eq!(st.storage.choice.unwrap().set, [true, true, false]);
     assert!(st.on_keys(b"q") && !st.show_storage);
     // a remote host: read-only, nothing written
     st.hosts.push(Host { name: "nas".into(), addr: "192.0.2.9:7777".into(), token: String::new() });
     st.host_i = 1;
     let mut info = st.info.as_str().to_string();
-    info.push_str("store.raw=9646899,2306867,2592000,,102\nstore.1m=2306867,207564,63072000,,31\nstore.15m=239718,6553,315360000,,6\nstore.jobs=223129,42803,15552000,,5\nstore.total=12416613,2563787,,,144\n");
+    info.push_str("store.raw=9646899,2306867,2592000,,102\nstore.1m=2306867,207564,63072000,,31\nstore.15m=239718,6553,315360000,,6\nstore.total=12193484,2520984,,,139\n");
     st.info.set(info.as_bytes());
     let before = std::fs::read_to_string(&file).unwrap();
     assert!(st.on_keys(b"?S"));
@@ -250,7 +247,7 @@ fn storage_page_on_a_phone() {
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
     assert!(screen_has(&s, "‹256M ★auto›") && screen_has(&s, "●") && screen_has(&s, "∞"));
-    for name in ["every ", "every minute", "every 15 min", "jobs "] {
+    for name in ["every ", "every minute", "every 15 min"] {
         assert!(screen_has(&s, name), "{name}");
     }
     assert!(st.on_keys(b"\x1b[B\t\x1b[D"), "into every 2 s, its uses down");
@@ -980,23 +977,6 @@ fn fleet_table_and_period_view_keep_their_last_rows_above_the_touch_dock() {
     }
 }
 
-#[test]
-fn a_found_host_without_a_token_is_not_connected_from_the_host_view() {
-    let cfg = Config::default();
-    let mut st = State::new(&cfg);
-    st.hosts.push(Host { name: "local".into(), addr: "/nonexistent".into(), token: String::new() });
-    // the fleet hands over a found host without a token, then the same
-    // one with its token
-    let h = Host { name: "pi".into(), addr: "192.0.2.40:7777".into(), token: String::new() };
-    st.take_found(vec![(1, h.clone(), true), (5, h.clone(), false)]);
-    assert_eq!((st.hosts.len(), st.no_token.as_slice()), (2, &[1][..]), "a number past the end is dropped");
-    st.host_i = 1;
-    st.connect_host();
-    assert!(st.conn.is_none() && st.auth_err.as_deref().is_some_and(|e| e.contains("no token")), "{:?}", st.auth_err);
-    st.take_found(vec![(1, Host { token: "file:/k/pi".into(), ..h }, false)]);
-    assert!(st.no_token.is_empty() && st.hosts[1].token == "file:/k/pi");
-}
-
 /// Right after connecting, the history fill-in's query is out and live
 /// samples arrive: their numbers show at once (the first frame never waits
 /// for the history, which a busy daemon can be slow to answer), and their
@@ -1126,16 +1106,16 @@ fn a_daemon_of_another_protocol_says_to_upgrade_it() {
 /// holds "zq" (or "/home/u"), so a frame that shows any of it is caught.
 const PRIVACY_SECRETS: [&str; 2] = ["zq", "/home/u"];
 
-/// A host with jobs, agent sessions, programs started from a home
-/// directory, a filesystem mounted in one, alerts, a dev build's branch
-/// and a status line naming a config file in a home directory.
+/// A host with programs started from a home directory, a filesystem mounted
+/// in one, a dev build's branch and a status line naming a config file in a
+/// home directory.
 fn privacy_state(cfg: &Config) -> State<'_> {
     use crate::proto::{Conn, Stream};
     let mut st = fake_state(cfg, false);
     fake_panels(&mut st);
     st.build = crate::sys::Build { version: "0.3.0", dev: true, label: "zqbranch-feature", bar: "zqbranch-feature - 5abd27b - 2026-12-12 18:56 UTC" };
     let cur = st.info.as_str().to_string();
-    st.info.set(format!("{cur}agents=claude,codex\nalerts=1\nfs.zqmount=/home/u/zqmount\n").as_bytes());
+    st.info.set(format!("{cur}fs.zqmount=/home/u/zqmount\n").as_bytes());
     // a filesystem mounted in a home directory (its label is its last part)
     let mut names = st.dir.names.clone();
     names.extend(["fs.zqmount.size", "fs.zqmount.used"].map(String::from));
@@ -1154,23 +1134,6 @@ fn privacy_state(cfg: &Config) -> State<'_> {
     pb.push_str("2004\tzquser\t175.5\t1048576\t0\t0\t-\t-\t1.25\tzqcomm\t/home/u/zqproj2/zqcomm --x\n");
     pb.push_str("2003\troot\t170.5\t1048576\t0\t0\t-\t-\t1.25\t/usr/bin/zsh\t/usr/bin/zsh -c cd /home/u/zqrepo\n");
     st.pv.on_procs(pb.as_bytes());
-    let now = sys::now();
-    st.jobs.on_jobs(
-        format!(
-            r#"{{"live":[{{"lease":"L1","label":"zqjob-build","as":"zqagent-wt","repo":"zqrepo","agent_kind":"claude","agent_session":"zqsess-0123456789","wall":75,"res_cores":4,"res_mem":4294967296,"now":{{"cpu":3.5,"mem":1024,"w":42.5}},"e_wh":1.25}}],
-               "done":[{{"lease":"D1","label":"zqjob-test","as":"zqagent-wt","end":{},"wall":400,"cores_avg":1,"res_cores":2,"cores_p95":3}}],"agent_coord":true}}"#,
-            now - 100
-        )
-        .as_bytes(),
-    );
-    st.agents.on_agents(
-        br#"{"t":1796724000,"details":true,"kinds":["claude","codex"],
-          "live":[{"kind":"claude","pid":42,"state":"working","model":"claude-opus-5-5","session":"zqsess-0123456789","cwd":"/home/u/zqrepo/sub","repo":"/home/u/zqrepo","worktree":"zqagent-wt","branch":"zqbranch","title":"zqtitle: fix the thing","start":1796720000,"last":1796723990,"subagents":2,"procs":3,"cpu":12.5,"rss":314572800,"tok_min":4500,"tok":3070,"cost":1.25,"jobs":["L1"],"jobs_cpu_h":0.5,"jobs_mem_peak":1048576},
-                  {"kind":"codex","pid":43,"state":"recent","model":"gpt-x","session":"zqsess-other","repo":"/home/u/zqrepo-two","worktree":"","title":"zqtitle two","start":1796700000,"last":1796723000,"tok":99}],
-          "today":[{"kind":"claude","tok":10,"cost":0.5,"sessions":1}],"limits":[{"kind":"codex","name":"5h","used_pct":91.0}],"spark":[0,5,10]}"#,
-        0,
-    );
-    st.alerts.on_alerts(b"t=1000\nstate=active\trule=zqrule\tsince=700\tmsg=job zqjob-build on /home/u/zqmount\n");
     st.set_status(format_args!("saved [btop] and [theme] to /home/u/zqcfg zqb zqc/config.toml; reloaded"));
     let (a, _) = LocalStream::pair().unwrap();
     st.conn = Some(Conn::new(Stream::Local(a)));
@@ -1181,28 +1144,21 @@ fn frame_text(s: &Screen) -> String {
     (0..s.h).map(|y| screen_row(s, y) + "\n").collect()
 }
 
-/// At privacy 1 and 2 no view, card, popup, footer or bar shows a job,
-/// agent, repository, session, program path, command line, home-directory
-/// mount or path: the btop view (with the process detail card and a zoom
-/// level), the jobs view (24 h and totals by label), the agents view, the
-/// alerts and storage pages and the `?` help, at several sizes.
-#[cfg(all(feature = "agents", feature = "jobs", feature = "alerts", feature = "storage"))]
+/// At privacy 1 and 2 no view, card, popup, footer or bar shows a program
+/// path, command line, home-directory mount or path: the btop view (with
+/// the process detail card and a zoom level), the ports and storage pages
+/// and the `?` help, at several sizes.
+#[cfg(feature = "storage")]
 #[test]
 fn privacy_shows_no_work_names_in_any_view() {
     let (_dir, cfg) = storage_cfg("tui-privacy");
     let mut s = Screen::default();
-    // the fixture names are there to hide in the first place
-    let mut st = privacy_state(&cfg);
-    s.resize(200, 55);
-    st.show_jobs = true;
-    st.draw(&mut s);
-    assert!(frame_text(&s).contains("zqjob-build"), "{}", frame_text(&s));
     for lvl in [1, 2] {
         let mut st = privacy_state(&cfg);
         st.privacy = lvl;
         // view name, setup
         type Setup = fn(&mut State);
-        let views: [(&str, &str, Setup); 12] = [
+        let views: [(&str, &str, Setup); 7] = [
             ("btop", "zqproj", |_| {}),
             ("detail card", "zqarg", |st| {
                 st.pv.selected_pid = Some(2001);
@@ -1213,30 +1169,12 @@ fn privacy_shows_no_work_names_in_any_view() {
                 st.pv.detail = true;
             }),
             ("zoom", "zqproj", |st| st.mode = Mode::D1),
-            ("jobs", "zqjob-build", |st| st.show_jobs = true),
-            ("jobs by label", "zqgroup-train", |st| {
-                st.show_jobs = true;
-                st.jobs.on_key(b'd', st.look.opts().job_days);
-                let days = st.jobs.days(st.look.opts().job_days) as i64;
-                let from = sys::now() - days * 86400;
-                st.jobs.groups_supported = true;
-                st.jobs.on_jobs(
-                    format!(r#"{{"live":[],"from":{from},"groups":[{{"label":"zqgroup-train","jobs":3,"wall_s":7200,"wh":500}}],"agent_coord":true}}"#)
-                        .as_bytes(),
-                );
-            }),
-            ("job detail", "zqrepo", |st| {
-                st.show_jobs = true;
-                st.jobs.open(st.look.opts().job_days);
-            }),
             ("ports", "zqtool", |st| {
                 st.show_ports = true;
                 st.ports.on_ports(
                     b"t=1\n\ntcp\t0.0.0.0\t8080\t2001\t1\t1000\t/home/u/zqproj/target/release/zqtool\t/home/u/zqproj/target/release/zqtool --zqarg=1\n",
                 );
             }),
-            ("agents", "zqtitle", |st| st.show_agents = true),
-            ("alerts", "zqrule", |st| st.show_alerts = true),
             ("storage", "zqfs", |st| {
                 st.open_storage();
                 if let Some(i) = st.storage.input.as_mut() {
@@ -1266,16 +1204,6 @@ fn privacy_shows_no_work_names_in_any_view() {
         }
         // the labels show in their place
         s.resize(200, 55);
-        st.show_jobs = true;
-        st.draw(&mut s);
-        let all = frame_text(&s);
-        assert!(all.contains("job 1") && all.contains("job 2") && all.contains("agent 1") && all.contains("session 1"), "{all}");
-        st.show_jobs = false;
-        st.show_agents = true;
-        st.draw(&mut s);
-        let all = frame_text(&s);
-        assert!(all.contains("repo 1 (agent 1)") && all.contains("session 1") && all.contains("repo 2") && all.contains("session 2"), "{all}");
-        st.show_agents = false;
         st.draw(&mut s);
         let all = frame_text(&s);
         let want = if lvl == 1 { ["process 1", "python3"] } else { ["process 1", "process 2"] };
@@ -1284,68 +1212,10 @@ fn privacy_shows_no_work_names_in_any_view() {
     }
 }
 
-/// The labels keep their numbers across refreshes and views: a job seen
-/// first is "job 1" in the jobs view and stays so after new answers that
-/// list it after others; a repository is the same "repo N" in every view.
-#[cfg(all(feature = "agents", feature = "jobs"))]
+/// `b` opens the ports view (Esc clears its filter, then goes back), and
+/// the process detail card lists the selected process's ports.
 #[test]
-fn privacy_labels_keep_their_numbers_across_refreshes_and_views() {
-    let cfg = Config::default();
-    let mut st = privacy_state(&cfg);
-    st.privacy = 1;
-    let mut s = Screen::default();
-    s.resize(200, 55);
-    st.show_jobs = true;
-    st.draw(&mut s);
-    let first = frame_text(&s);
-    let line_of = |all: &str, needle: &str| all.lines().find(|l| l.contains(needle)).map(str::to_string);
-    // L1 is zqjob-build: job 1, its agent agent 1, its session session 1
-    let l1 = line_of(&first, " L1").expect("L1's line");
-    assert!(l1.starts_with("job 1") && l1.contains("agent 1 L1") && l1.contains("claude session 1"), "{first}");
-    // the agents view: the same agent (its worktree) and session
-    st.show_jobs = false;
-    st.show_agents = true;
-    st.draw(&mut s);
-    let ag = frame_text(&s);
-    assert!(line_of(&ag, "repo 1 (agent 1)").is_some_and(|l| l.contains("session 1")), "{ag}");
-    // a new answer: two more jobs, running before L1 (busier), and L1
-    let now = sys::now();
-    st.jobs.on_jobs(
-        format!(
-            r#"{{"live":[{{"lease":"L7","label":"zqjob-new","as":"zqagent-other","now":{{"w":900}}}},{{"lease":"L8","label":"zqjob-newer","now":{{"w":800}}}},
-                        {{"lease":"L1","label":"zqjob-build","as":"zqagent-wt","agent_kind":"claude","agent_session":"zqsess-0123456789","now":{{"w":1}}}}],
-               "done":[{{"lease":"D1","label":"zqjob-test","end":{},"wall":400}}],"agent_coord":true}}"#,
-            now - 100
-        )
-        .as_bytes(),
-    );
-    st.show_agents = false;
-    st.show_jobs = true;
-    for _ in 0..3 {
-        st.draw(&mut s);
-        let all = frame_text(&s);
-        let l1 = line_of(&all, " L1").expect("L1's line");
-        assert!(l1.starts_with("job 1") && l1.contains("agent 1 L1") && l1.contains("session 1"), "{all}");
-        assert!(line_of(&all, " L7").is_some_and(|l| l.starts_with("job 3") && l.contains("agent 2 L7")), "{all}");
-        assert!(line_of(&all, " L8").is_some_and(|l| l.starts_with("job 4")), "{all}");
-        // the ended job keeps its number too
-        assert!(all.lines().any(|l| l.starts_with("job 2 ")), "{all}");
-    }
-    // privacy off and on again: the same numbers
-    st.privacy = 0;
-    st.draw(&mut s);
-    assert!(frame_text(&s).contains("zqjob-build"));
-    st.privacy = 1;
-    st.draw(&mut s);
-    assert!(line_of(&frame_text(&s), " L1").is_some_and(|l| l.starts_with("job 1")));
-}
-
-/// `b` opens the ports view (Esc clears its filter, then goes back), the
-/// process detail card lists the selected process's ports, and in the
-/// jobs view Enter opens the selected job's drill-down, Esc closes it; a
-/// job's series answer is told from a zoom answer by its tier.
-#[test]
-fn ports_view_detail_card_ports_and_job_drill_down_keys() {
+fn ports_view_and_detail_card_ports_keys() {
     use super::fixtures;
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
@@ -1377,79 +1247,6 @@ fn ports_view_detail_card_ports_and_job_drill_down_keys() {
     assert!(frame_text(&s).contains("listens tcp :22 · udp 127.0.0.1:5353"), "{}", frame_text(&s));
     st.pv.detail = false;
     assert!(!st.want_ports());
-    // jobs: Enter on the second job, Esc back to the list
-    st.jobs.on_jobs_at(fixtures::GPU_JOBS.as_bytes(), fixtures::NOW);
-    st.on_keys(b"j");
-    st.draw(&mut s);
-    st.on_keys(b"\x1b[B");
-    st.on_keys(b"\r");
-    assert!(st.jobs.detail.is_some());
-    st.draw(&mut s);
-    assert!(frame_text(&s).starts_with("gpu-box · jobs · train-eval moss"), "{}", frame_text(&s));
-    assert!(st.on_esc());
-    assert!(st.jobs.detail.is_none() && st.show_jobs);
-    // leaving the jobs view closes it too
-    st.on_keys(b"\r");
-    st.on_keys(b"j");
-    assert!(st.jobs.detail.is_none() && !st.show_jobs);
-    assert_eq!(history_tier(&fixtures::history(fixtures::GPU_K_L51544)), Some(&b"job"[..]));
-    assert_eq!(history_tier(b"short"), None);
-}
-
-/// In a job's drill-down the arrows show the previous and next job in its
-/// place (the wheel does not), `?` says so; the fleet's jobs view selects
-/// a job with the arrows and Enter opens it too, Esc and `j` close it.
-#[test]
-fn job_drill_down_keys_browse_jobs_here_and_in_the_fleet() {
-    use super::fixtures::{GPU_JOBS, NOW};
-    let cfg = Config::default();
-    let mut st = fake_state(&cfg, false);
-    let mut s = Screen::default();
-    s.resize(120, 40);
-    st.jobs.on_jobs_at(GPU_JOBS.as_bytes(), NOW);
-    st.on_keys(b"j");
-    st.draw(&mut s);
-    st.on_keys(b"\r");
-    st.on_keys(b"\x1b[B");
-    st.draw(&mut s);
-    let t = frame_text(&s);
-    assert!(t.starts_with("gpu-box · jobs · train-eval moss") && t.lines().next().unwrap().contains(" 2 of 3 · ended "), "{t}");
-    // a wheel step does not move to another job
-    st.on_keys(b"\x1b[<65;10;5M");
-    st.draw(&mut s);
-    assert!(frame_text(&s).starts_with("gpu-box · jobs · train-eval moss"), "{}", frame_text(&s));
-    st.on_keys(b"?");
-    st.draw(&mut s);
-    assert!(frame_text(&s).contains("previous · next job of the list"), "{}", frame_text(&s));
-    st.on_keys(b"?");
-    st.on_keys(b"\x1b[A");
-    st.draw(&mut s);
-    assert!(frame_text(&s).starts_with("gpu-box · jobs · gate browser"), "{}", frame_text(&s));
-    st.on_keys(b"\x1b[B\x1b[B");
-    assert!(st.on_esc());
-    assert!(st.jobs.detail.is_none() && st.jobs.sel == 2);
-    // the fleet's jobs: the same, from the job's own host
-    let mut feed = jobsview::Feed::default();
-    feed.merge(GPU_JOBS.as_bytes(), NOW);
-    st.fleet = Some(Box::new(fleet::Fleet::new(&st.hosts)));
-    st.show_fleet = true;
-    let ff = jobsview::FleetFeed { idx: 0, label: "gpu-box".into(), feed: &feed, price: None, cur: "$".into(), macos: false };
-    st.fleet.as_mut().unwrap().jobs.set_fleet(&[ff], 0);
-    st.on_keys(b"\x1b[B\r");
-    let f = st.fleet.as_ref().unwrap();
-    assert_eq!((f.jobs.sel, f.jobs.detail_host()), (1, Some(0)));
-    st.draw(&mut s);
-    assert!(frame_text(&s).starts_with("gpu-box · jobs · train-eval moss"), "{}", frame_text(&s));
-    st.on_keys(b"\x1b[B");
-    st.draw(&mut s);
-    assert!(frame_text(&s).lines().next().unwrap().contains(" 3 of 3 · ended "), "{}", frame_text(&s));
-    assert!(st.on_esc());
-    assert!(st.fleet.as_ref().unwrap().jobs.detail.is_none() && st.show_jobs && st.show_fleet);
-    assert_eq!(st.fleet.as_ref().unwrap().jobs.sel, 2);
-    st.on_keys(b"\r");
-    assert!(st.fleet.as_ref().unwrap().jobs.detail.is_some());
-    st.on_keys(b"j");
-    assert!(st.fleet.as_ref().unwrap().jobs.detail.is_none() && !st.show_jobs);
 }
 
 #[test]

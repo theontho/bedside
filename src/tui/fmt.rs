@@ -31,15 +31,6 @@ pub(crate) fn fmt_cut(max: usize, args: fmt::Arguments) -> String {
     t
 }
 
-pub(crate) fn pct_color(p: Option<f64>) -> Style {
-    match p {
-        None => Style::DIM,
-        Some(v) if v >= 85.0 => Style::fg(Color::Red),
-        Some(v) if v >= 60.0 => Style::fg(Color::Yellow),
-        Some(_) => Style::fg(Color::Green),
-    }
-}
-
 /// Format a temperature in °C according to `[btop] temp_scale`.
 pub(crate) fn fmt_temp(c: f64, scale: btheme::TempScale) -> SBuf<16> {
     match scale {

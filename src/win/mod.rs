@@ -38,6 +38,7 @@ pub fn mono_ns() -> u64 {
 /// CPU time (user + kernel) of the calling thread in ns. Windows charges thread times a whole clock
 /// tick (15.6 ms) at a time, so short spans read 0: count CPU cycles
 /// instead, in the time-stamp counter's units, and convert.
+#[cfg(test)]
 pub fn thread_cpu_ns() -> u64 {
     let mut c = 0u64;
     // SAFETY: the pseudo-handle and an out-pointer.
@@ -146,11 +147,6 @@ pub fn ipv4_addrs() -> Vec<(String, String)> {
     .unwrap_or_default()
 }
 
-/// Every IPv4 address of this machine with its netmask.
-pub fn ipv4_nets() -> Vec<(std::net::Ipv4Addr, std::net::Ipv4Addr)> {
-    with_ip_addr_table(|rows| rows.iter().map(|r| (r.dwAddr.to_ne_bytes().into(), r.dwMask.to_ne_bytes().into())).collect()).unwrap_or_default()
-}
-
 /// A string value under HKEY_LOCAL_MACHINE.
 pub fn reg_string(key: &str, value: &str) -> Option<String> {
     let (k, v) = (wide(key), wide(value));
@@ -230,67 +226,6 @@ pub fn command_line(pid: u32, scratch: &mut Vec<u64>) -> Option<String> {
     None
 }
 
-/// Split a Windows command line into arguments (CommandLineToArgvW rules,
-/// simplified: quotes group, backslashes before a quote escape it).
-pub fn split_args(cmd: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut inq = false;
-    let mut have = false;
-    let mut bs = 0usize;
-    for c in cmd.chars() {
-        match c {
-            '\\' => {
-                bs += 1;
-                have = true;
-            }
-            '"' => {
-                cur.extend(std::iter::repeat_n('\\', bs / 2));
-                if bs % 2 == 1 {
-                    cur.push('"');
-                } else {
-                    inq = !inq;
-                }
-                bs = 0;
-                have = true;
-            }
-            ' ' | '\t' if !inq => {
-                cur.extend(std::iter::repeat_n('\\', bs));
-                bs = 0;
-                if have {
-                    out.push(std::mem::take(&mut cur));
-                    have = false;
-                }
-            }
-            _ => {
-                cur.extend(std::iter::repeat_n('\\', bs));
-                bs = 0;
-                cur.push(c);
-                have = true;
-            }
-        }
-    }
-    cur.extend(std::iter::repeat_n('\\', bs));
-    if have {
-        out.push(cur);
-    }
-    out
-}
-
-/// (volume serial number, file index) of an open file: its identity, which
-/// replacing it under the same name changes. (Its creation time does not:
-/// Windows gives a file created or renamed onto a name freed moments
-/// before the old file's creation time, "tunneling".)
-pub fn file_id(f: &std::fs::File) -> std::io::Result<(u64, u64)> {
-    use std::os::windows::io::AsRawHandle;
-    let mut i = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: an open file's handle and an out-pointer of the right type.
-    if unsafe { GetFileInformationByHandle(f.as_raw_handle() as HANDLE, &mut i) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok((i.dwVolumeSerialNumber as u64, (i.nFileIndexHigh as u64) << 32 | i.nFileIndexLow as u64))
-}
-
 /// Windows FILETIME (100 ns since 1601) to Unix seconds.
 pub fn filetime_unix(ft: u64) -> i64 {
     (ft / 10_000_000) as i64 - 11_644_473_600
@@ -363,13 +298,4 @@ pub fn raw_stdio() -> std::io::Result<(RawStdHandle, RawStdHandle)> {
         Ok(RawStdHandle(h))
     };
     Ok((get(STD_INPUT_HANDLE, "stdin")?, get(STD_OUTPUT_HANDLE, "stdout")?))
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn split_args() {
-        assert_eq!(super::split_args(r#"C:\x\node.exe "a b" c\d "e\"f" """#), vec![r"C:\x\node.exe", "a b", r"c\d", "e\"f", ""]);
-        assert_eq!(super::split_args(r#"x "a\\" b"#), vec!["x", r"a\", "b"]);
-    }
 }

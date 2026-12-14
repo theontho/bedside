@@ -1,6 +1,6 @@
 //! The storage page (`S` in the `?` overlay): the disk limit of the host
 //! shown, on a slider with notches, and the rows it splits into ("every
-//! 2 s", "every minute", "every 15 min", "jobs"), each with how far back
+//! 2 s", "every minute", "every 15 min"), each with how far back
 //! it goes and what it uses, linked by its growth (the planner:
 //! crate::storageplan). The limit opens on what is in use: ★auto (the
 //! planner's) unless one was set. Last edit wins: `←`/`→` on the limit
@@ -23,7 +23,7 @@ use std::path::PathBuf;
 
 /// Selectable cells: the limit, then "goes back" and "uses" of each row
 /// (`Act::StorageRow`: 0, then 1 + 2 × row + column).
-pub const ROWS: usize = 9;
+pub const ROWS: usize = 7;
 
 /// Where a change goes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -40,7 +40,7 @@ pub enum Src {
 
 #[derive(Default)]
 pub struct View {
-    /// 0: the limit; 1..=4: the rows
+    /// 0: the limit; 1..=3: the rows
     pub row: usize,
     /// in a row: 0 "goes back", 1 "uses"
     pub col: usize,
@@ -79,7 +79,7 @@ impl View {
 
     pub fn select(&mut self, delta: i32) {
         if !self.confirm {
-            self.row = (self.row as i32 + delta).clamp(0, 4) as usize;
+            self.row = (self.row as i32 + delta).clamp(0, 3) as usize;
         }
     }
 
@@ -235,7 +235,7 @@ pub fn summary(input: &Input, ch: &Choice) -> Vec<String> {
 
 /// The limit's cell ("256M ★auto", "348M", "no limit") and what follows
 /// it ("(set by every 2 s 90 d)").
-fn limit_text(p: &sp::Plan, ch: &Choice, names: &[String; 4]) -> (String, String) {
+fn limit_text(p: &sp::Plan, ch: &Choice, names: &[String; 3]) -> (String, String) {
     let full = p.total_text(ch, names);
     match full.find(" (") {
         Some(i) => (full[..i].to_string(), full[i + 1..].to_string()),
@@ -246,7 +246,7 @@ fn limit_text(p: &sp::Plan, ch: &Choice, names: &[String; 4]) -> (String, String
 /// The page over `s` (a framed panel like the `?` overlay). `figs` is the
 /// use as the daemon reports it (`store.*` in its info), for a page
 /// without its own figures (over TCP).
-pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, figs: Option<([Usage; 5], bool)>, now: i64) {
+pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, figs: Option<([Usage; 4], bool)>, now: i64) {
     hits.clear();
     if s.w < 24 || s.h < 8 {
         // the page still takes the keys: say so rather than draw nothing
@@ -362,10 +362,10 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
             }
         }
     };
-    // which optional lines fit: the limit, the slider, four rows and the
+    // which optional lines fit: the limit, the slider, three rows and the
     // keys always; then the note, the column header, the marks, the
     // message line, the gap and (80 columns and wider) the notch labels
-    let spare = h.saturating_sub(7);
+    let spare = h.saturating_sub(6);
     let note = spare >= 1;
     let header = spare >= 2;
     let marks = spare >= 3;
@@ -392,7 +392,7 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
     if !by.is_empty() && x + 2 < w {
         x += 1 + in_.text(s, x + 1, y, super::cut(&by, w - x - 1), fill);
     }
-    let used = input.usage[4].bytes as f64;
+    let used = input.usage[3].bytes as f64;
     let h_ = crate::textfmt::human_bytes;
     let sum = if wide && by.is_empty() {
         format!("   using {} now · levels off at ~{}", h_(used), h_(p.steady))
@@ -629,12 +629,12 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
     }
 }
 
-/// The `store.*` lines of a daemon's info, when all five are there, and
+/// The `store.*` lines of a daemon's info, when all four are there, and
 /// whether its total is auto (`store.limit=auto`).
-pub fn from_info(get: impl Fn(&str) -> Option<String>) -> Option<([Usage; 5], bool)> {
-    let mut u: [Usage; 5] = Default::default();
+pub fn from_info(get: impl Fn(&str) -> Option<String>) -> Option<([Usage; 4], bool)> {
+    let mut u: [Usage; 4] = Default::default();
     for (i, slot) in u.iter_mut().enumerate() {
-        let name = if i == 4 { "total" } else { NAMES[i] };
+        let name = if i == 3 { "total" } else { NAMES[i] };
         *slot = budget::parse_info(&get(&format!("store.{name}"))?)?;
     }
     Some((u, get("store.limit").as_deref() == Some("auto")))
@@ -648,14 +648,14 @@ mod tests {
     const MB: u64 = 1 << 20;
 
     pub(crate) fn input() -> Input {
-        let mut u: [Usage; 5] = Default::default();
-        let pd = [3.0 * MB as f64, 300.0 * 1024.0, 20.0 * 1024.0, 40.0 * 1024.0];
-        for c in 0..4 {
+        let mut u: [Usage; 4] = Default::default();
+        let pd = [3.0 * MB as f64, 300.0 * 1024.0, 20.0 * 1024.0];
+        for c in 0..3 {
             u[c] = Usage { files: 10, bytes: (pd[c] * 5.0) as u64, oldest: 0, per_day: Some(pd[c]), retention: sp::default_retention()[c], budget: None };
-            u[4].bytes += u[c].bytes;
+            u[3].bytes += u[c].bytes;
         }
         // the daemon's auto total: the recommended 512M capped
-        u[4].budget = Some(256 * MB);
+        u[3].budget = Some(256 * MB);
         let mut i = Input::from_usage(u, true, 1_796_601_600);
         i.fs = Some(sp::Fs { mount: "/".into(), size: 2 << 40, free: 1 << 40 });
         i.raw_every = 2.0;
@@ -677,7 +677,7 @@ mod tests {
         let before = v.plan().unwrap().rows.map(|r| r.proj);
         assert!(v.step(1) && v.choice.unwrap().total == Total::Size(512 * MB));
         let after = v.plan().unwrap().rows.map(|r| r.proj);
-        assert!((0..4).all(|c| (after[c] - 2.0 * before[c]).abs() <= MB as f64), "{before:?} {after:?}");
+        assert!((0..3).all(|c| (after[c] - 2.0 * before[c]).abs() <= MB as f64), "{before:?} {after:?}");
         assert!(v.step(-1) && v.choice.unwrap() == Choice::auto() && !v.dirty(), "back onto auto");
         assert!(v.set_notch(4));
         assert_eq!(v.choice.unwrap().total, Total::Size(128 * MB));
@@ -709,8 +709,8 @@ mod tests {
         assert!(v.auto());
         let p = v.plan().unwrap();
         assert_eq!((p.total, p.rows[0].set), (t, false));
-        v.select_cell(7);
-        assert_eq!((v.row, v.col), (4, 0));
+        v.select_cell(5);
+        assert_eq!((v.row, v.col), (3, 0));
         // read-only: nothing moves
         v.src = Src::None;
         assert!(!v.step(1) && !v.set_notch(0) && !v.auto());

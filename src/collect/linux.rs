@@ -6,12 +6,11 @@ use super::fs::Fs;
 use super::nvml::{self, Nvml};
 use super::parse::{self, CpuTicks};
 use super::rapl::{Mode, Rapl};
-use super::{Prof, Shared, agent_kind, clean_cpu_name};
+use super::{Prof, clean_cpu_name};
 use crate::sensors::{self, Hwmon};
 use crate::series::{Registry, Sample};
 use crate::sys;
 use crate::sys::{pread_all, pread_one};
-use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::path::Path;
@@ -21,7 +20,6 @@ const MAX_ITEMS: usize = 32;
 const RESCAN_NS: u64 = 60_000_000_000;
 const SLOW_NS: u64 = 30_000_000_000;
 const SLOW_DEV_NS: u64 = 10_000_000_000;
-const USER_HZ: f64 = 100.0;
 const MEDIUM_NS: u64 = 5_000_000_000;
 const MAX_CORETEMPS: usize = 128;
 const PHASES: [&str; 9] = ["temps", "rapl", "nvml", "amd", "procs", "stat", "psi", "mem", "disk+net"];
@@ -90,70 +88,6 @@ fn sample_temps(temps: &mut [TempState], slow_tick: bool, s: &mut Sample) {
         if let Some(v) = t.last {
             s.set(t.id, v);
         }
-    }
-}
-
-/// Process and agent counts from every /proc/<pid>/comm. The comm files
-/// are kept open between walks and re-read with one pread each (a read
-/// fails once its process is gone, even if the pid was reused; then the
-/// file is reopened), instead of openat + read + close per process.
-struct CommWalk {
-    root: std::ffi::CString,
-    fds: HashMap<i32, File, sys::FastBuildHasher>,
-    next: HashMap<i32, File, sys::FastBuildHasher>,
-}
-
-impl CommWalk {
-    fn new(root: &str) -> CommWalk {
-        CommWalk { root: std::ffi::CString::new(root).unwrap_or_default(), fds: HashMap::default(), next: HashMap::default() }
-    }
-
-    /// How many comm files may stay open: an eighth of the soft fd limit,
-    /// at most 2048 (the process scanner keeps a stat file per process too).
-    fn cap() -> usize {
-        let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-        // SAFETY: rl is a valid out-pointer.
-        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } != 0 {
-            return 0;
-        }
-        (rl.rlim_cur / 8).min(2048) as usize
-    }
-
-    /// (processes, agents by kind), None when the root cannot be listed.
-    fn count(&mut self) -> Option<(i64, [i64; 3])> {
-        let dir = sys::ProcDir::open(&self.root)?;
-        let dfd = dir.fd()?;
-        let cap = Self::cap();
-        let mut total = 0i64;
-        let mut ag = [0i64; 3];
-        let mut comm_buf = [0u8; 64];
-        self.next.clear();
-        for e in dir {
-            total += 1;
-            let pid = e.pid;
-            let mut read = |f: &File| pread_one(f, &mut comm_buf).filter(|b| !b.is_empty()).map(|b| b.len());
-            let mut got = self.fds.remove(&pid).and_then(|f| read(&f).map(|n| (f, n)));
-            if got.is_none()
-                && dfd >= 0
-                && let Some(fd) = crate::procs::open_at_parts(dfd, e.name(), b"/comm")
-            {
-                let f = File::from(fd);
-                got = read(&f).map(|n| (f, n));
-            }
-            let Some((f, n)) = got else { continue };
-            if let Ok(text) = std::str::from_utf8(comm_buf[..n].trim_ascii())
-                && let Some(k) = agent_kind(text)
-            {
-                ag[k] += 1;
-            }
-            if self.next.len() < cap {
-                self.next.insert(pid, f);
-            }
-        }
-        // files of processes not seen this walk close here
-        std::mem::swap(&mut self.fds, &mut self.next);
-        self.next.clear();
-        Some((total, ag))
     }
 }
 
@@ -331,7 +265,6 @@ struct Ids {
     rapl_dram: Option<u32>,
     rapl_psys: Option<u32>,
     procs: u32,
-    ag: [u32; 3],
 }
 
 impl Ids {
@@ -367,10 +300,6 @@ impl Ids {
 }
 
 pub struct Linux {
-    pub shared: Shared,
-    /// count agent processes (`ag.*`): off with agent tracking off, so
-    /// no process name is read for them (`set_count_agents`)
-    count_agents: bool,
     pub nv: Option<Nvml>,
     buf: Vec<u8>,
     cores_prev: Vec<CpuTicks>,
@@ -438,8 +367,6 @@ pub struct Linux {
     /// from the last slow tick
     batt_file: Option<sensors::BatteryFile>,
     batt_last: Option<sensors::Battery>,
-    /// /proc/<pid>/comm files for the process and agent counts
-    comm: CommWalk,
     /// `sensors::hwmon_sig` at the last rescan (None: not scanned yet)
     hw_sig: Option<Vec<(String, u64)>>,
     /// /proc/net/wireless: wifi.rssi and wifi.noise (dBm), registered once a
@@ -574,12 +501,6 @@ fn net_kind_at(net_root: &Path, name: &str) -> Option<&'static str> {
 }
 
 impl Linux {
-    /// Count agent processes by name (`ag.*`); off, the process count
-    /// reads no names and the `ag.*` series stay empty.
-    pub fn set_count_agents(&mut self, on: bool) {
-        self.count_agents = on;
-    }
-
     /// Active NVIDIA NVML handle, for per-process GPU queries.
     pub fn nvml(&self) -> Option<&Nvml> {
         self.nv.as_ref()
@@ -587,8 +508,6 @@ impl Linux {
 
     pub fn new(reg: &mut Registry) -> io::Result<Linux> {
         let mut l = Linux {
-            count_agents: true,
-            shared: Shared::default(),
             nv: None,
             buf: vec![0; 256 * 1024],
             cores_prev: vec![[0; 8]; MAX_CORES],
@@ -647,7 +566,6 @@ impl Linux {
             batt_file: None,
             batt_last: None,
             hw_sig: None,
-            comm: CommWalk::new("/proc"),
             f_wifi: open("/proc/net/wireless"),
             wifi_ids: None,
             board: None,
@@ -718,7 +636,6 @@ impl Linux {
         id.swout = r.add("swap.out", 1);
         id.majflt = r.add("majflt", 1);
         id.procs = r.add("procs", 1);
-        id.ag = [r.add("ag.claude", 1), r.add("ag.codex", 1), r.add("ag.node", 1)];
         if self.f_arc.is_some() {
             id.arc = r.add("arc.size", 1);
             id.archit = r.add("arc.hit", 1);
@@ -1150,7 +1067,6 @@ impl Linux {
             self.last_scan = now_ns;
         }
         let dt = if self.prev_ns != 0 { (now_ns - self.prev_ns) as f64 / 1e9 } else { 0.0 };
-        self.shared.dt_s = dt;
         // CPU frequency, per-core temperatures, and container cgroup v2 limits
         // refresh every 5 s (limits pick up live `docker update` changes via pread).
         let medium_tick = self.last_medium.is_none_or(|t| now_ns - t >= MEDIUM_NS);
@@ -1241,9 +1157,6 @@ impl Linux {
         if self.rapl.mode != Mode::None {
             let w = self.rapl.watts(now_ns);
             self.id.sample_rapl(s, w);
-            self.shared.pkg_w = w.pkg;
-        } else {
-            self.shared.pkg_w = None;
         }
         self.prof.mark(1, &mut pt);
 
@@ -1257,7 +1170,7 @@ impl Linux {
             self.last_slow_dev = Some(now_ns);
         }
         self.fs.sample(reg, s, now_ns);
-        // sparse: process and agent counts
+        // sparse: process count
         if self.last_slow.is_none_or(|t| now_ns - t >= SLOW_NS) {
             self.last_slow = Some(now_ns);
             self.scan_procs(s);
@@ -1282,12 +1195,8 @@ impl Linux {
 
     fn sample_cpu(&mut self, reg: &mut Registry, s: &mut Sample, buf: &mut [u8], dt: f64) {
         let id = &self.id;
-        // a failed /proc/stat read must not leave the last busy figure to be
-        // counted again in job energy
-        self.shared.busy_us = 0.0;
         let mut host_cores = self.ncores;
         let mut host_split = None;
-        let mut host_busy_us = 0.0;
         if let Some(text) = read_text(&self.f_stat, buf) {
             let st = parse::parse_stat(text, &mut self.cores_cur);
             host_cores = st.ncores;
@@ -1298,13 +1207,6 @@ impl Linux {
                 && let Some(sp) = parse::cpu_split(&p, &st.total)
             {
                 host_split = Some(sp);
-                let mut busy_ticks = 0u64;
-                for (k, (&cur, &prev)) in st.total.iter().zip(&p).enumerate() {
-                    if k != 3 && k != 4 {
-                        busy_ticks = busy_ticks.saturating_add(cur.saturating_sub(prev));
-                    }
-                }
-                host_busy_us = busy_ticks as f64 * (1e6 / USER_HZ);
             }
             if st.ncores == self.ncores {
                 let mut summary: Option<(f64, i64)> = None;
@@ -1334,11 +1236,6 @@ impl Linux {
                 s.set_f(id.forks, 1, parse::sig(st.forks.saturating_sub(fp) as f64 / dt, 2));
             }
             self.forks_prev = Some(st.forks);
-        }
-        // Always keep `shared.busy_us` host-wide because `src/jobs.rs` uses it
-        // to apportion host-wide RAPL package energy.
-        if host_split.is_some() {
-            self.shared.busy_us = host_busy_us;
         }
         // In a container constrained by cgroup v2 `cpu.max` / `cpuset.cpus.effective`,
         // report overall `cpu` (and `cpu.usr`/`cpu.sys`) against the container's quota
@@ -1555,9 +1452,6 @@ impl Linux {
             if let Some(v) = g.power_w {
                 s.set_f(ids[4], 10, v);
             }
-            if i < self.shared.gpu_w.len() {
-                self.shared.gpu_w[i] = g.power_w;
-            }
             if let Some(v) = g.limit_w {
                 s.set_f(ids[5], 1, v);
             }
@@ -1628,16 +1522,8 @@ impl Linux {
     }
 
     fn scan_procs(&mut self, s: &mut Sample) {
-        if !self.count_agents {
-            if let Some(dir) = sys::ProcDir::open(&self.comm.root) {
-                s.set(self.id.procs, dir.count() as i64);
-            }
-            return;
-        }
-        let Some((total, ag)) = self.comm.count() else { return };
-        s.set(self.id.procs, total);
-        for (&id, n) in self.id.ag.iter().zip(ag) {
-            s.set(id, n);
+        if let Some(dir) = sys::ProcDir::open(c"/proc") {
+            s.set(self.id.procs, dir.count() as i64);
         }
     }
 
@@ -1978,31 +1864,6 @@ mod tests {
         assert_eq!(step(&mut temps, &mut reg, true, false), (Some(62), Some(41)));
         assert_eq!(reg.find("t.sda"), Some(sda));
         assert!(temps.iter().any(|t| t.name == "sda" && t.path.ends_with("hwmon7/temp1_input")));
-    }
-
-    /// Counts match a fresh read every walk; comm files stay open between
-    /// walks and close when their process is gone.
-    #[test]
-    fn comm_walk_counts_and_keeps_files_open() {
-        let tmp = crate::store::TmpDir::new("comm");
-        put(&tmp.0, "1/comm", "systemd\n");
-        put(&tmp.0, "20/comm", "claude\n");
-        put(&tmp.0, "31/comm", "bash\n");
-        put(&tmp.0, "4/comm", "node-MainThread\n");
-        put(&tmp.0, "self/comm", "x\n");
-        put(&tmp.0, "5/other", "");
-        let mut w = CommWalk::new(&tmp.0.to_string_lossy());
-        assert_eq!(w.count(), Some((5, [1, 0, 1])));
-        assert_eq!(w.fds.len(), 4);
-        // a process changes its name (exec): read through the open file
-        put(&tmp.0, "31/comm", "codex\n");
-        assert_eq!(w.count(), Some((5, [1, 1, 1])));
-        // a process exits: no longer counted, its file closed
-        std::fs::remove_dir_all(tmp.0.join("20")).unwrap();
-        assert_eq!(w.count(), Some((4, [0, 1, 1])));
-        assert_eq!(w.fds.len(), 3);
-        assert!(!w.fds.contains_key(&20));
-        assert_eq!(CommWalk::new("/nonexistent-bedside").count(), None);
     }
 
     #[test]

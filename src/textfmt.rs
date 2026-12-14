@@ -1,4 +1,4 @@
-//! Text formatting shared by the TUI, reports and agents: stack strings
+//! Text formatting shared by the TUI and reports: stack strings
 //! (`SBuf`, `sf!`), sizes and counts, money, durations, repository and
 //! model labels. The one home of the size and duration formatters.
 
@@ -56,12 +56,6 @@ macro_rules! sf {
 
 pub(crate) use sf;
 
-/// Compact size in binary units (1024), as outside the TUI. The TUI follows
-/// `base_10_sizes` (`Ctx::human`).
-pub(crate) fn human(n: f64, suffix: &str) -> SBuf<24> {
-    human_in(false, n, suffix)
-}
-
 /// Compact size: binary (1024), or SI (1000) when `dec`.
 pub(crate) fn human_in(dec: bool, mut n: f64, suffix: &str) -> SBuf<24> {
     let base = if dec { 1000.0 } else { 1024.0 };
@@ -79,8 +73,7 @@ pub(crate) fn human_in(dec: bool, mut n: f64, suffix: &str) -> SBuf<24> {
     unreachable!()
 }
 
-/// "1.5 KiB" style sizes (binary units), for reports and messages; the
-/// TUI's narrow columns use [`human`].
+/// "1.5 KiB" style sizes (binary units), for reports and messages.
 pub fn human_bytes(n: f64) -> String {
     let units = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut v = n;
@@ -90,56 +83,6 @@ pub fn human_bytes(n: f64) -> String {
         i += 1;
     }
     if i == 0 { format!("{v:.0} B") } else { format!("{v:.1} {}", units[i]) }
-}
-
-/// 1234 -> "1.2k", 5_600_000 -> "5.6M".
-pub fn count(v: f64) -> String {
-    let a = v.abs();
-    let (d, s) = if a >= 1e9 {
-        (1e9, "G")
-    } else if a >= 1e6 {
-        (1e6, "M")
-    } else if a >= 1e3 {
-        (1e3, "k")
-    } else {
-        return format!("{:.0}", v);
-    };
-    let x = v / d;
-    if x.abs() >= 100.0 { format!("{:.0}{s}", x) } else { format!("{:.1}{s}", x) }
-}
-
-pub fn money(c: Option<f64>) -> String {
-    match c {
-        Some(c) if c >= 100.0 => format!("${:.0}", c),
-        Some(c) => format!("${:.2}", c),
-        None => "-".into(),
-    }
-}
-
-/// "3m", "2h05m", "4d02h".
-pub fn age(s: i64) -> Dur {
-    Dur { s: s.max(0) as u64, secs: false, days_from: 86400 }
-}
-
-/// A duration for tables: "1m05s" (or "1m" without `secs`) under an hour,
-/// "2h05m" under `days_from` seconds, else "3d02h".
-pub struct Dur {
-    pub s: u64,
-    pub secs: bool,
-    pub days_from: u64,
-}
-
-impl fmt::Display for Dur {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let s = self.s;
-        if s < 3600 {
-            if self.secs { write!(f, "{}m{:02}s", s / 60, s % 60) } else { write!(f, "{}m", s / 60) }
-        } else if s < self.days_from {
-            write!(f, "{}h{:02}m", s / 3600, s % 3600 / 60)
-        } else {
-            write!(f, "{}d{:02}h", s / 86400, s % 86400 / 3600)
-        }
-    }
 }
 
 /// A duration for messages, as short as it is exact enough: "45s", "90s",
@@ -176,27 +119,6 @@ pub fn fmt_ret(secs: i64) -> String {
     if d >= 365 && d % 365 == 0 { format!("{} y", d / 365) } else { fmt_days(d as f64) }
 }
 
-/// The last path component ("" stays "").
-pub fn base(p: &str) -> &str {
-    let t = p.trim_end_matches('/');
-    t.rsplit('/').next().unwrap_or(t)
-}
-
-/// The repository column: its last component, with the worktree.
-pub fn repo_label(repo: &str, wt: &str) -> String {
-    let b = base(repo);
-    match (b.is_empty(), wt.is_empty()) {
-        (true, _) => "-".into(),
-        (false, true) => b.to_string(),
-        (false, false) => format!("{b} ({wt})"),
-    }
-}
-
-/// Model names without the vendor prefix ("claude-opus-5-5" -> "opus-5-5").
-pub fn short_model(m: &str) -> &str {
-    m.strip_prefix("claude-").unwrap_or(m)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,10 +126,9 @@ mod tests {
     #[test]
     fn sizes_and_durations() {
         assert_eq!((human_bytes(512.0), human_bytes(1536.0), human_bytes(3.0 * 1048576.0)), ("512 B".into(), "1.5 KiB".into(), "3.0 MiB".into()));
-        assert_eq!(&*human(1536.0, ""), "1.5K");
+        assert_eq!(&*human_in(false, 1536.0, ""), "1.5K");
         let spans: Vec<String> = [-5, 45, 90, 600, 7200, 5400, 86400, 86400 + 1800, 2 * 86400 + 6 * 3600].into_iter().map(span).collect();
         assert_eq!(spans, ["0s", "45s", "90s", "10m", "2h", "1h30m", "1d", "1d", "2d6h"]);
-        assert_eq!(age(3725).to_string(), "1h02m");
         assert_eq!((fmt_days(12.7), fmt_ret(730 * 86400), fmt_ret(5400)), ("12 d".into(), "2 y".into(), "90 m".into()));
     }
 }

@@ -1,21 +1,12 @@
 //! bedside: compact system stats daemon, columnar store and TUI.
 //!
 //! Optional parts are Cargo features (all on by default; docs/FEATURES.md):
-//! `agents`, `jobs`, `tui`, `net`, `storage`, `alerts` and `collector`. A
-//! build without some of them keeps shared code it no longer calls, which
-//! is not worth a warning.
-#![cfg_attr(
-    not(all(feature = "agents", feature = "jobs", feature = "tui", feature = "net", feature = "storage", feature = "alerts", feature = "collector")),
-    allow(dead_code, unused_imports)
-)]
+//! `tui`, `net`, `storage` and `collector`. A build without some of them
+//! keeps shared code it no longer calls, which is not worth a warning.
+#![cfg_attr(not(all(feature = "tui", feature = "net", feature = "storage", feature = "collector")), allow(dead_code, unused_imports))]
 // fuzz/ builds this source as a library for its targets (`--cfg fuzzing`),
 // which reach only the `fuzzing` module's entry points
 #![cfg_attr(fuzzing, allow(dead_code, unused_imports))]
-#[cfg(feature = "agents")]
-mod agents;
-mod agentzone;
-#[cfg(feature = "alerts")]
-mod alerts;
 mod appenergy;
 mod auth;
 mod budget;
@@ -31,31 +22,23 @@ mod daemon;
 #[cfg(feature = "storage")]
 mod db;
 mod diag;
-mod discovery;
 mod energy;
 mod features;
 /// The fuzz targets' entry points (fuzz/, docs/FUZZING.md).
 #[cfg(any(test, fuzzing))]
 #[doc(hidden)]
 pub mod fuzzing;
-#[cfg(feature = "jobs")]
-mod jobgpu;
-// the job tracker measures on Linux (cgroup v2) and macOS (process trees); elsewhere it is compiled for tests
-#[cfg(feature = "jobs")]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-mod jobs;
 mod json;
-mod links;
 mod listening;
 #[cfg(not(feature = "storage"))]
 mod live;
 mod machineid;
 mod macos_helper;
-mod plug;
 mod procgpu;
 mod procs;
 mod proto;
 mod report;
+#[cfg(target_os = "macos")]
 mod rusage;
 mod sensors;
 mod series;
@@ -73,7 +56,6 @@ mod tui;
 mod tz;
 #[cfg(windows)]
 mod win;
-mod zonelog;
 
 use std::process::exit;
 
@@ -81,25 +63,23 @@ const USAGE: &str = "bedside: compact system stats daemon and TUI
 
 usage: bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (default); --token: for --host
               [--fleet]                                every host at once (f toggles it)
-              [--discover]                             the fleet view also shows daemons found on
-                                                       the local network ([discovery] browse)
-              [--privacy 1|2]                          for screenshots: 1 hides host names, IPs,
-                                                       jobs, repos and sessions (job 3), 2 also
-                                                       CPU/GPU, disk, NIC and program names (p)
+              [--privacy 1|2]                          for screenshots: 1 hides host names and
+                                                       IPs, 2 also CPU/GPU, disk, NIC and program
+                                                       names (p)
               [--no-mouse]                             no clicks/wheel; the terminal keeps its
                                                        own selection (config: mouse = false)
               [--interval SECONDS]                     sampling period when no daemon runs
               [--dump WxH | --dump-ansi WxH]           one frame as text (with colours), then exit;
-              [--zoom N] [--jobs | --agents | --ports] with the zoom level (0 live .. 6 1y), the
-              [--keys STR] [--scroll ROWS]             jobs, agents or ports view, keys pressed
-                                                       first and the page scrolled
+              [--zoom N] [--ports]                     with the zoom level (0 live .. 6 1y), the
+              [--keys STR] [--scroll ROWS]             ports view, keys pressed first and the page
+                                                       scrolled
               [--tz local|host|UTC|ZONE]               the zone of days and times (config: tz)
        bedside --version | --help
        bedside daemon [--interval SECONDS]                collector + read-only API
               [--log FILE] [--windows-service]         messages to FILE; SCM mode on Windows
        bedside status                                     daemon and storage status
-       bedside reload                                     the daemon re-reads [retention], [budget]
-                                                       and [alerts] (or SIGHUP)
+       bedside reload                                     the daemon re-reads [retention] and
+                                                       [budget] (or SIGHUP)
        bedside storage [--target SIZE|auto|off] [--dry-run]
                                                        one total size for this machine's history:
                                                        the plan per store and the recommended
@@ -107,16 +87,6 @@ usage: bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (default); -
        bedside show [-n 30]                               the latest samples, one line each
        bedside tail [-n 10]                               the same, then follow new samples
        bedside summary --since 7d [--json] [--tz ZONE]    metric statistics, power and cost
-       bedside jobs [--since 7d] [--by label|as|repo] [--json]
-                                                       agent-coord job efficiency
-       bedside agents [--since 7d] [--by kind|repo|model|day] [--json] [--privacy 1] [--tz ZONE]
-                                                       coding-agent tokens, cost and sessions
-       bedside agents --live [--json] [--privacy 1]       running agent sessions
-       bedside agents-backfill [--since 30d] [--apply] [--days-only]
-                                                       rebuild the token series and per-day
-                                                       totals from the agents' logs
-       bedside prices [--defaults]                        the agent price table in use (prices.toml)
-       bedside alerts [--json]                            active and recent alerts ([alerts.rules])
        bedside ports [--json] [--env A,B]                 listening TCP and UDP sockets and their
                                                        processes (no daemon: read here); --env:
                                                        those environment variables (local only)
@@ -125,8 +95,6 @@ usage: bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (default); -
        bedside connect --stdio                            the local daemon's protocol on stdin/stdout,
                                                        for clients over SSH (ssh HOST bedside connect --stdio)
        bedside token add NAME | list | revoke NAME        API client tokens ([api] tokens)
-       bedside discover [--json]                          daemons on the local network that advertise
-                                                       themselves ([discovery] advertise)
        bedside import-btop [--from PATH] [--theme NAME] [--dry-run]
                                                        import btop.conf + theme into config.toml
        bedside service enable | disable | status | helper-plist [--system] [--dry-run]
@@ -139,11 +107,11 @@ usage: bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (default); -
                                                        hardware probes, status, logs) for GitHub issues
 
 Every command but import-btop and macos-helper takes --config PATH, --data DIR
-and --socket PATH; the TUI, show, tail, summary, jobs, agents, alerts, ports,
-export and report-issue also take --host NAME|ADDR and --token. --since and
---until take 30m, 12h, 7d, 2w, 3mo, 1y or a local time (2026-12-01, \"2026-12-01 08:00\"). --tz
-takes local (this machine's zone, the default), host (the host's), UTC, an IANA
-name (Asia/Kolkata) or an offset (+05:30).
+and --socket PATH; the TUI, show, tail, summary, ports, export and report-issue
+also take --host NAME|ADDR and --token. --since and --until take 30m, 12h, 7d,
+2w, 3mo, 1y or a local time (2026-12-01, \"2026-12-01 08:00\"). --tz takes
+local (this machine's zone, the default), host (the host's), UTC, an IANA name
+(Asia/Kolkata) or an offset (+05:30).
 ";
 
 /// The parsed command line: the options (`--name value`, `--name=value` or
@@ -188,22 +156,8 @@ const ZOOM_MAX: u64 = tui::ZOOM_LEVELS as u64 - 1;
 const ZOOM_MAX: u64 = 6;
 
 /// The Cargo feature each command needs, besides the always-built core.
-const NEEDS: &[(&str, &[&str])] = &[
-    ("tui", &["tui"]),
-    ("import-btop", &["tui"]),
-    ("agents", &["agents"]),
-    ("bench-agents", &["agents"]),
-    ("agents-backfill", &["agents", "storage"]),
-    ("prices", &["agents"]),
-    ("alerts", &["alerts"]),
-    ("jobs", &["jobs"]),
-    ("bench-jobs", &["jobs"]),
-    ("token", &["net"]),
-    ("discover", &["net"]),
-    ("fsck", &["storage"]),
-    ("storage", &["storage"]),
-    ("chunk-stats", &["storage"]),
-];
+const NEEDS: &[(&str, &[&str])] =
+    &[("tui", &["tui"]), ("import-btop", &["tui"]), ("token", &["net"]), ("fsck", &["storage"]), ("storage", &["storage"]), ("chunk-stats", &["storage"])];
 
 /// Exit with a message when `cmd` needs a feature this build leaves out.
 fn check_built(cmd: &str) {
@@ -232,13 +186,10 @@ const OPTIONS: &[(&str, Val)] = &[
     ("--interval", Val::Interval("SECONDS")),
     ("--privacy", Val::Num("0|1|2", 0, 2)),
     ("--fleet", Val::Flag),
-    ("--discover", Val::Flag),
     ("--no-mouse", Val::Flag),
     ("--dump", Val::Text("WxH")),
     ("--dump-ansi", Val::Text("WxH")),
     ("--zoom", Val::Num("N", 0, ZOOM_MAX)),
-    ("--jobs", Val::Flag),
-    ("--agents", Val::Flag),
     ("--ports", Val::Flag),
     ("--keys", Val::Text("STR")),
     ("--scroll", Val::Num("ROWS", 0, U32)),
@@ -250,14 +201,9 @@ const OPTIONS: &[(&str, Val)] = &[
     ("--step", Val::Text("S")),
     ("--metrics", Val::Text("a,b")),
     ("--env", Val::Text("A,B")),
-    ("--by", Val::Text("KEY")),
     ("--json", Val::Flag),
     ("--csv", Val::Flag),
     ("--wall", Val::Flag),
-    ("--live", Val::Flag),
-    ("--apply", Val::Flag),
-    ("--days-only", Val::Flag),
-    ("--defaults", Val::Flag),
     ("--stdio", Val::Flag),
     ("--dry-run", Val::Flag),
     ("--system", Val::Flag),
@@ -293,15 +239,7 @@ const COMMON: [&str; 3] = ["--config", "--data", "--socket"];
 const HOST: [&str; 2] = ["--host", "--token"];
 
 const COMMANDS: &[Cmd] = &[
-    cmd(
-        "tui",
-        true,
-        &[
-            "--interval", "--privacy", "--fleet", "--discover", "--no-mouse", "--dump", "--dump-ansi", "--zoom", "--jobs", "--agents", "--ports", "--keys",
-            "--scroll", "--tz",
-        ],
-        0,
-    ),
+    cmd("tui", true, &["--interval", "--privacy", "--fleet", "--no-mouse", "--dump", "--dump-ansi", "--zoom", "--ports", "--keys", "--scroll", "--tz"], 0),
     cmd("daemon", false, &["--interval", "--log", "--windows-service"], 0),
     cmd("status", false, &[], 0),
     cmd("reload", false, &[], 0),
@@ -309,25 +247,17 @@ const COMMANDS: &[Cmd] = &[
     cmd("show", true, &["--interval", "-n"], 0),
     cmd("tail", true, &["--interval", "-n"], 0),
     cmd("summary", true, &["--interval", "--since", "--json", "--tz"], 0),
-    cmd("jobs", true, &["--since", "--by", "--json"], 0),
-    cmd("agents", true, &["--since", "--by", "--json", "--live", "--privacy", "--tz"], 0),
-    cmd("alerts", true, &["--json"], 0),
     cmd("ports", true, &["--json", "--env"], 0),
     cmd("export", true, &["--interval", "--since", "--until", "--step", "--metrics", "--wall", "--csv", "--tz"], 0),
-    cmd("agents-backfill", false, &["--since", "--apply", "--days-only"], 0),
-    cmd("prices", false, &["--defaults"], 0),
     cmd("fsck", false, &[], 0),
     cmd("connect", false, &["--stdio"], 0),
     cmd("token", false, &[], 2),
-    cmd("discover", false, &["--json"], 0),
     cmd("service", false, &["--dry-run", "--system"], 1),
     cmd("report-issue", true, &["--output", "--json", "--logs", "--no-redact"], 0),
     Cmd { name: "import-btop", common: false, host: false, own: &["--config", "--from", "--theme", "--dry-run"], args: 0 },
     Cmd { name: "macos-helper", common: false, host: false, own: &["--socket", "--uid", "--gid"], args: 0 },
     // development
-    cmd("bench-agents", false, &["-n"], 0),
     cmd("bench-sample", false, &["-n", "--sleep-ms"], 0),
-    cmd("bench-jobs", false, &["-n"], 0),
     cmd("chunk-stats", false, &[], 1),
 ];
 
@@ -531,10 +461,10 @@ fn main() {
         }
     }
     // the zone days and times are shown in (`--tz`, else the config's `tz`)
-    if matches!(cmd, "tui" | "summary" | "agents" | "export") {
+    if matches!(cmd, "tui" | "summary" | "export") {
         let spec = args.opt("--tz").unwrap_or(&cfg.tz);
-        match agentzone::View::parse(spec) {
-            Ok(v) => agentzone::set_view(v),
+        match tz::View::parse(spec) {
+            Ok(v) => tz::set_view(v),
             Err(e) => {
                 elog!("--tz {spec}: {e}");
                 exit(2);
@@ -564,14 +494,12 @@ fn main() {
             let dump = spec.map(|spec| tui::Dump {
                 spec: spec.to_string(),
                 zoom,
-                jobs: args.flag("--jobs"),
-                agents: args.flag("--agents"),
                 ports: args.flag("--ports"),
                 ansi: ansi.is_some(),
                 keys: args.opt("--keys").map(|k| k.as_bytes().to_vec()),
                 scroll,
             });
-            let opts = tui::Opts { fleet: args.flag("--fleet"), discover: args.flag("--discover"), privacy: args.privacy(), no_mouse: args.flag("--no-mouse") };
+            let opts = tui::Opts { fleet: args.flag("--fleet"), privacy: args.privacy(), no_mouse: args.flag("--no-mouse") };
             tui::main(&cfg, host, dump, opts)
         }
         "daemon" => {
@@ -616,25 +544,11 @@ fn main() {
             },
         ),
         "summary" => report::summary(&cfg, host, args.opt("--since"), args.flag("--json")),
-        #[cfg(feature = "jobs")]
-        "jobs" => report::jobs(&cfg, host, args.opt("--since"), args.opt("--by"), args.flag("--json")),
-        #[cfg(feature = "agents")]
-        "agents" => agents::report::run(&cfg, host, args.opt("--since"), args.opt("--by"), args.flag("--live"), args.flag("--json"), args.privacy()),
-        #[cfg(feature = "agents")]
-        "bench-agents" => agents::bench(&cfg, &args),
-        #[cfg(all(feature = "agents", feature = "storage"))]
-        "agents-backfill" => agents::backfill::run(&cfg, &args),
-        #[cfg(feature = "agents")]
-        "prices" => agents::prices::print(&cfg, args.flag("--defaults")),
-        #[cfg(feature = "alerts")]
-        "alerts" => alerts::report(&cfg, host, args.flag("--json")),
         "ports" => report::ports(&cfg, host, args.flag("--json"), args.opt("--env")),
         "export" => report::export_csv(&cfg, host, args.opt("--since"), args.opt("--until"), args.opt("--step"), args.opt("--metrics"), args.flag("--wall")),
         #[cfg(feature = "storage")]
         "chunk-stats" => status::chunk_stats(pos.get(1).map(String::as_str).unwrap_or("")),
         "bench-sample" => status::bench_sample(&args),
-        #[cfg(feature = "jobs")]
-        "bench-jobs" => jobs::bench(&cfg, &args),
         "status" => status::status(&cfg),
         "reload" => status::reload(&cfg),
         "report-issue" => {
@@ -650,8 +564,6 @@ fn main() {
         }
         #[cfg(feature = "net")]
         "token" => auth::token_cmd(&cfg.tokens, &pos[1..]),
-        #[cfg(feature = "net")]
-        "discover" => discovery::report(&cfg, args.flag("--json")),
         #[cfg(feature = "storage")]
         "fsck" => match status::fsck(&cfg) {
             Ok(0) => Ok(()),
@@ -685,7 +597,7 @@ mod tests {
         use crate::sys::Build;
         let release = Build { version: "0.3.0", dev: false, label: "", bar: "" };
         assert_eq!(release.version_lines("", true), "bedside 0.3.0\n");
-        assert_eq!(release.version_lines("agents, jobs", false), "bedside 0.3.0 (without agents, jobs)\n");
+        assert_eq!(release.version_lines("net, storage", false), "bedside 0.3.0 (without net, storage)\n");
         assert_eq!((release.version_text().as_str(), release.info_value()), ("0.3.0", None));
         let dev = Build { version: "0.3.0", dev: true, label: "main", bar: "" };
         assert_eq!(dev.version_lines("", false), "bedside 0.3.0dev\nmain\n");
@@ -705,14 +617,14 @@ mod tests {
         assert_eq!(pos("--data D chunk-stats F"), v(&["chunk-stats", "F"]));
         assert!(pos("--dump 80x24 --host h").is_empty());
         let a = parse("--host=h --dump 80x24 --fleet").unwrap();
-        assert_eq!((a.opt("--host"), a.opt("--dump"), a.flag("--fleet"), a.flag("--jobs")), (Some("h"), Some("80x24"), true, false));
+        assert_eq!((a.opt("--host"), a.opt("--dump"), a.flag("--fleet"), a.flag("--ports")), (Some("h"), Some("80x24"), true, false));
     }
 
     /// `--help` names every command (but the development ones) and every
     /// option a command takes.
     #[test]
     fn usage_names_every_command_and_option() {
-        const DEV: [&str; 4] = ["bench-agents", "bench-sample", "bench-jobs", "chunk-stats"];
+        const DEV: [&str; 2] = ["bench-sample", "chunk-stats"];
         for c in COMMANDS.iter().filter(|c| !DEV.contains(&c.name)) {
             if c.name != "tui" {
                 assert!(super::USAGE.contains(&format!("bedside {}", c.name)), "--help lacks the command {}", c.name);
@@ -736,8 +648,8 @@ mod tests {
             "--privacy 2 --fleet --no-mouse",
             "--privacy 0",
             "--config C --data D --socket S --dump 100x30",
-            "--dump 120x40 --zoom 4 --jobs --keys oo --scroll 3",
-            "--dump-ansi 80x24 --agents --interval 2",
+            "--dump 120x40 --zoom 4 --ports --keys oo --scroll 3",
+            "--dump-ansi 80x24 --interval 2",
             "tui --fleet",
             "daemon",
             "daemon --config C --data D --socket S",
@@ -752,14 +664,7 @@ mod tests {
             "summary --since 7d",
             "summary --since 24h --json",
             "summary --host box --token env:K --since 5m",
-            "jobs --since 7d --by label --json",
-            "jobs --by as --json",
-            "agents --since 7d --by repo",
-            "agents --live --json --privacy 1",
-            "alerts",
-            "alerts --json --host nas",
-            "agents-backfill --since 30d --apply",
-            "agents-backfill --since 400d --days-only",
+            "ports --json",
             "export --since 2h --metrics cpu,cpu.max,stall.* --csv",
             "export --since 2h --until 2026-12-08T13:40 --step 1m --metrics a,b --wall --csv",
             "export --host box --token file:/k --metrics cpu --csv --since 5m",
@@ -787,12 +692,8 @@ mod tests {
             "report-issue --output /tmp/diag.md --logs 50 --no-redact",
             "report-issue --json --host nas --token file:/k",
             "report-issue --logs 0",
-            "prices",
-            "prices --defaults",
             "bench-sample -n 3",
             "bench-sample -n 20 --sleep-ms 100",
-            "bench-agents -n 5",
-            "bench-jobs -n 5",
             "chunk-stats F",
         ];
         for line in ok {
@@ -816,9 +717,7 @@ mod tests {
             ("summary -n 3", "-n does not apply"),
             ("--json", "bedside (the TUI): --json does not apply"),
             ("--since 7d", "--since does not apply"),
-            ("jobs --live", "--live does not apply"),
-            ("export --by repo", "--by does not apply"),
-            ("service enable --apply", "--apply does not apply"),
+            ("export --json", "--json does not apply"),
             ("service enable --windows-service", "--windows-service does not apply"),
             ("status --system", "--system does not apply"),
             ("token list --host h", "--host does not apply"),
@@ -859,7 +758,6 @@ mod tests {
             ("--privacy z", "--privacy takes a whole number from 0 to 2, not 'z'"),
             ("--privacy 3", "not '3'"),
             ("--privacy -1", "not '-1'"),
-            ("agents --live --privacy 9", "--privacy takes"),
             ("--dump 80x24 --style btop", "unknown option --style"),
             ("--dump 80x24 --zoom 10", "--zoom takes a whole number from 0 to"),
             ("--dump 80x24 --zoom x", "--zoom takes"),

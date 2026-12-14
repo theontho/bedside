@@ -60,7 +60,7 @@ fn touch_tile(cx: &Ctx, s: &mut Screen, hits: &mut Hits, r: Rect, key: &str, lab
 }
 
 /// 3-row thumb-friendly bottom dock for narrow phone screens (`w < BARE_BELOW`).
-/// Left = `f FLEET` (or `j JOBS`), Center = `≡ MENU`, Right = `Tab NEXT` (or `a AGENTS`).
+/// Left = `f FLEET` (or `b PORTS`), Center = `≡ MENU`, Right = `Tab NEXT` (or `? HELP`).
 pub(crate) fn draw_touch_dock(st: &State, cx: &Ctx, s: &mut Screen, y: usize, w: usize, hits: &mut Hits) {
     let h = s.h.saturating_sub(y);
     if h < 3 || w < 16 {
@@ -76,7 +76,7 @@ pub(crate) fn draw_touch_dock(st: &State, cx: &Ctx, s: &mut Screen, y: usize, w:
     if st.hosts.len() > 1 {
         touch_tile(cx, s, hits, lr, "f", "FLEET", None, th.net_box, cx.title_st(), Some(Act::Key(b'f')));
     } else {
-        touch_tile(cx, s, hits, lr, "j", "JOBS", None, th.net_box, cx.title_st(), Some(Act::Key(b'j')));
+        touch_tile(cx, s, hits, lr, "b", "PORTS", None, th.net_box, cx.title_st(), Some(Act::Key(b'b')));
     }
     let scroll_ind = match (st.vscroll > 0, st.vscroll < st.vmax) {
         (true, true) => " ▲▼",
@@ -97,11 +97,11 @@ pub(crate) fn draw_touch_dock(st: &State, cx: &Ctx, s: &mut Screen, y: usize, w:
     if st.hosts.len() > 1 {
         touch_tile(cx, s, hits, rr, "Tab", "NEXT", None, th.net_box, cx.title_st(), Some(Act::Key(b'\t')));
     } else {
-        touch_tile(cx, s, hits, rr, "a", "AGENTS", None, th.net_box, cx.title_st(), Some(Act::Key(b'a')));
+        touch_tile(cx, s, hits, rr, "?", "HELP", None, th.net_box, cx.title_st(), Some(Act::Key(b'?')));
     }
 }
 
-/// 3-row bottom dock for sub-views (`jobs`, `agents`, `fleet`) on mobile.
+/// 3-row bottom dock for sub-views (`ports`, `fleet`) on mobile.
 pub(crate) fn draw_subview_dock(cx: &Ctx, s: &mut Screen, back_key_lbl: &str, back_label: &str, back_key: u8, hits: &mut Hits) {
     if s.h < 6 || s.w < 16 {
         return;
@@ -207,24 +207,24 @@ pub(crate) fn draw_touch_menu(st: &mut State, cx: &Ctx, s: &mut Screen) {
             &mut v,
             &mut hits,
             Rect { x: 0, y, w: half, h: row_h },
-            "j",
-            "JOBS",
-            if st.show_jobs { Some("active") } else { Some("agent-coord") },
-            if st.show_jobs { th.hi_fg } else { th.mem_box },
+            "b",
+            "PORTS",
+            if st.show_ports { Some("active") } else { Some("listening") },
+            if st.show_ports { th.hi_fg } else { th.mem_box },
             cx.title_st(),
-            Some(Act::MenuDo(b'j')),
+            Some(Act::MenuDo(b'b')),
         );
         touch_tile(
             cx,
             &mut v,
             &mut hits,
             Rect { x: half, y, w: r_w, h: row_h },
-            "a",
-            "AGENTS",
-            if st.show_agents { Some("active") } else { Some("tokens & cost") },
-            if st.show_agents { th.hi_fg } else { th.mem_box },
+            "?",
+            "HELP",
+            Some("keys & options"),
+            th.mem_box,
             cx.title_st(),
-            Some(Act::MenuDo(b'a')),
+            Some(Act::MenuDo(b'?')),
         );
         y += row_h;
     }

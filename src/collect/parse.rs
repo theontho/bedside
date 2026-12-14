@@ -293,6 +293,7 @@ pub fn parse_vmstat(text: &str) -> VmStat {
 
 // ---------------------------------------------------------------- pressure
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Pressure {
     pub some_us: Option<u64>,
@@ -323,6 +324,7 @@ pub fn parse_pressure_totals(text: &str) -> (Option<u64>, Option<u64>) {
 }
 
 /// /proc/pressure/* or a cgroup's *.pressure.
+#[cfg(test)]
 pub fn parse_pressure(text: &str) -> Pressure {
     let mut p = Pressure::default();
     for line in text.split('\n') {
@@ -613,22 +615,6 @@ pub fn wrap_delta(cur: u64, prev: u64, max: u64) -> u64 {
         return 0;
     }
     cur.saturating_add(max - prev)
-}
-
-/// cgroup io.stat summed over devices: rbytes, wbytes.
-pub fn parse_io_stat(text: &str) -> [u64; 2] {
-    let mut out = [0u64; 2];
-    for line in text.split('\n') {
-        for kv in fields(line).skip(1) {
-            if let Some(v) = kv.strip_prefix("rbytes=") {
-                out[0] = out[0].saturating_add(parse_u64(v).unwrap_or(0));
-            }
-            if let Some(v) = kv.strip_prefix("wbytes=") {
-                out[1] = out[1].saturating_add(parse_u64(v).unwrap_or(0));
-            }
-        }
-    }
-    out
 }
 
 /// The unified (v2) cgroup path from /proc/PID/cgroup ("0::/path").
@@ -1382,8 +1368,6 @@ size                            4    2147483648
     #[test]
     fn cgroup_files() {
         assert_eq!(parse_cpu_stat("usage_usec 1500\nuser_usec 1000\nsystem_usec 500\nnr_periods 0\n").usage_us, 1500);
-        let io = parse_io_stat("259:0 rbytes=100 wbytes=200 rios=1 wios=2 dbytes=0 dios=0\n8:0 rbytes=1 wbytes=2\n");
-        assert_eq!(io, [101, 202]);
         assert_eq!(cgroup_v2_path("0::/user.slice/x.scope\n"), Some("/user.slice/x.scope"));
     }
 
@@ -1406,8 +1390,6 @@ size                            4    2147483648
 
     #[test]
     fn saturating_sums_and_wrap_delta() {
-        let io = parse_io_stat("8:0 rbytes=18446744073709551615 wbytes=1\n8:16 rbytes=5 wbytes=2\n");
-        assert_eq!(io, [u64::MAX, 3]);
         let m = MemInfo { sunreclaim: u64::MAX, percpu: 10, ..Default::default() };
         assert_eq!(m.wired(), u64::MAX);
         assert_eq!(wrap_delta(15, 10, 100), 5);

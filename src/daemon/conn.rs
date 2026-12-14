@@ -668,7 +668,6 @@ impl Daemon<'_> {
             }
         }
         self.pending_listen = still;
-        self.advertise(false);
     }
 
     /// Read and answer what client `i` sent, for at most `READS_PER_TURN`
@@ -737,7 +736,7 @@ impl Daemon<'_> {
 /// process scan): the answers before them are sent first.
 fn slow_request(ty: u8) -> bool {
     use proto::req;
-    matches!(ty, req::QUERY | req::JOBS | req::JOB_SERIES | req::PROCS | req::SENSORS | req::AGENTS | req::LISTENING | req::STORAGE)
+    matches!(ty, req::QUERY | req::PROCS | req::SENSORS | req::LISTENING | req::STORAGE)
 }
 
 #[cfg(test)]

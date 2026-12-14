@@ -145,17 +145,16 @@ impl FakeDaemon {
     ///
     /// ```
     /// use bedside_client::testing::FakeDaemon;
-    /// use bedside_client::{EventKind, Job};
+    /// use bedside_client::{EventKind, Listener, Proto};
     ///
     /// let (client, mut daemon) = FakeDaemon::pair().unwrap();
     /// daemon.directory(&[("cpu", 10)]).unwrap();
-    /// let mut job = Job::default();
-    /// job.lease = Some("L7".into());
-    /// daemon.events(1_800_000_000_250, &[EventKind::JobStarted(job), EventKind::Resync { dropped: 2 }]).unwrap();
+    /// let listener = Listener::new(Proto::Tcp, "127.0.0.1".parse().unwrap(), 8080);
+    /// daemon.events(1_800_000_000_250, &[EventKind::ListenerOpened(listener), EventKind::Resync { dropped: 2 }]).unwrap();
     ///
     /// let mut live = client.subscribe_events().unwrap();
     /// let e = live.next_event(None).unwrap();
-    /// assert!(matches!(&e.kind, EventKind::JobStarted(j) if j.lease.as_deref() == Some("L7")));
+    /// assert!(matches!(&e.kind, EventKind::ListenerOpened(l) if l.port == 8080));
     /// assert_eq!(e.t_ms, 1_800_000_000_250);
     /// assert_eq!(live.next_event(None).unwrap().kind, EventKind::Resync { dropped: 2 });
     /// ```
@@ -209,27 +208,6 @@ impl FakeDaemon {
         self.frame(resp::LISTENING, text.as_bytes())
     }
 
-    /// Send an alerts answer (`W`) of `a`, as for a `w` request
-    /// ([`Client::alerts`]).
-    ///
-    /// ```
-    /// use bedside_client::testing::FakeDaemon;
-    /// use bedside_client::{Alert, Alerts, proto::alerts::State};
-    ///
-    /// let (mut client, mut daemon) = FakeDaemon::pair().unwrap();
-    /// let hot = Alert::default().with_state(State::Active).with_rule("hot").with_subject("cpu").with_since(1_800_000_000).with_value(97.5);
-    /// daemon.alerts(&Alerts::default().with_t(1_800_000_060).with_list([hot])).unwrap();
-    /// let got = client.alerts().unwrap();
-    /// assert_eq!(got.active().next().map(|a| a.value), Some(Some(97.5)));
-    /// ```
-    pub fn alerts(&mut self, a: &proto::alerts::Alerts) -> io::Result<()> {
-        let mut text = format!("t={}\n", a.t);
-        for x in &a.list {
-            proto::alerts::write_line(&mut text, x);
-        }
-        self.frame(resp::ALERTS, text.as_bytes())
-    }
-
     /// Send a processes answer (`P`) of `p`, as for a `p` request
     /// ([`Client::processes`], [`Client::processes_report`]).
     ///
@@ -247,47 +225,6 @@ impl FakeDaemon {
         let mut text = String::new();
         proto::procs::write(&mut text, p);
         self.frame(resp::PROCS, text.as_bytes())
-    }
-
-    /// Send a coding-agents answer (`G`) of `a`, as for a `g` request
-    /// ([`Client::agents`]). A test of a malformed answer sends its own
-    /// text with [`FakeDaemon::frame`] (type [`resp::AGENTS`]).
-    ///
-    /// ```
-    /// use bedside_client::testing::FakeDaemon;
-    /// use bedside_client::proto::agents::{Agents, Session, SessionState, Usage};
-    /// use bedside_client::AgentsRequest;
-    ///
-    /// let (mut client, mut daemon) = FakeDaemon::pair().unwrap();
-    /// let s = Session::new("claude", SessionState::Working).with_tok_min(900.0).with_cost(0.5);
-    /// daemon.agents(&Agents::default().with_t(1_800_000_000).with_live([s]).with_today([Usage::new("claude").with_cost(2.5)])).unwrap();
-    /// let got = client.agents(&AgentsRequest::new()).unwrap();
-    /// assert_eq!((got.working().count(), got.today[0].cost), (1, Some(2.5)));
-    /// ```
-    pub fn agents(&mut self, a: &proto::agents::Agents) -> io::Result<()> {
-        let mut text = String::new();
-        proto::agents::write(&mut text, a);
-        self.frame(resp::AGENTS, text.as_bytes())
-    }
-
-    /// Send a jobs answer (`J`) of `j`, as for a `j` request
-    /// ([`Client::jobs`]).
-    ///
-    /// ```
-    /// use bedside_client::testing::FakeDaemon;
-    /// use bedside_client::proto::jobs::{Job, Jobs};
-    /// use bedside_client::JobsRequest;
-    ///
-    /// let (mut client, mut daemon) = FakeDaemon::pair().unwrap();
-    /// let build = Job::new("L7").with_label("build").with_now([("cpu".to_string(), 3.5)]);
-    /// daemon.jobs(&Jobs::default().with_live([build])).unwrap();
-    /// let got = client.jobs(&JobsRequest::new()).unwrap();
-    /// assert_eq!((got.live[0].label.as_str(), got.live[0].now("cpu")), ("build", Some(3.5)));
-    /// ```
-    pub fn jobs(&mut self, j: &proto::jobs::Jobs) -> io::Result<()> {
-        let mut text = String::new();
-        proto::jobs::write(&mut text, j);
-        self.frame(resp::JOBS, text.as_bytes())
     }
 
     /// Send an error answer (`E`): one of [`proto::err`], or any name.
@@ -315,13 +252,13 @@ impl FakeDaemon {
     /// use bedside_client::proto;
     ///
     /// let (mut client, mut daemon) = FakeDaemon::pair().unwrap();
-    /// // a jobs request one byte short
+    /// // a changes request one byte short
     /// let mut b = Vec::new();
-    /// proto::frame(&mut b, proto::req::JOBS, &[0; 8]);
+    /// proto::frame(&mut b, proto::req::CHANGES, &[0; 39]);
     /// client.conn().send(&b).unwrap();
     /// let e = daemon.request().unwrap_err();
     /// let r = e.get_ref().and_then(|e| e.downcast_ref::<RejectedRequest>()).unwrap();
-    /// assert_eq!((r.ty, r.error), (proto::req::JOBS, proto::err::CORRUPT));
+    /// assert_eq!((r.ty, r.error), (proto::req::CHANGES, proto::err::CORRUPT));
     /// ```
     pub fn request(&mut self) -> io::Result<(u8, Vec<u8>)> {
         self.request_timeout(Some(crate::DEFAULT_TIMEOUT))
@@ -491,7 +428,7 @@ mod tests {
     /// events and changes answers, and a daemon without them
     #[test]
     fn events_and_changes() {
-        use proto::changes::{Changes, Cursor, Span};
+        use proto::changes::{Changes, Cursor};
         use proto::events::EventKind;
         let (c, mut d) = FakeDaemon::pair().unwrap();
         d.info("proto=4\ncaps=changes,events\n").unwrap();
@@ -502,7 +439,7 @@ mod tests {
         let mut ch = Changes::default();
         ch.t = 9;
         ch.cursor = Cursor::from_bytes([3; proto::changes::CURSOR_LEN]);
-        ch.agents = Some(Span::new(Some(4), Some(2)));
+        ch.history_from = Some(4);
         let mut c = c;
         assert!(c.info().unwrap().serves_events());
         let mut s = c.subscribe_events().unwrap();
@@ -529,22 +466,22 @@ mod tests {
     fn malformed_requests_are_refused() {
         let (mut c, mut d) = FakeDaemon::pair().unwrap();
         let mut b = Vec::new();
-        proto::frame(&mut b, req::JOBS, &[0; 8]);
+        proto::frame(&mut b, req::CHANGES, &[0; 39]);
         c.conn().send(&b).unwrap();
         let e = d.request().unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
         let r = e.get_ref().and_then(|e| e.downcast_ref::<RejectedRequest>()).unwrap();
-        assert_eq!((r.ty, r.payload.len(), r.error), (req::JOBS, 8, proto::err::CORRUPT));
-        assert!(e.to_string().contains("`j`"), "{e}");
+        assert_eq!((r.ty, r.payload.len(), r.error), (req::CHANGES, 39, proto::err::CORRUPT));
+        assert!(e.to_string().contains("`y`"), "{e}");
         assert!(matches!(c.listening(), Err(ConnError::Server(crate::ServerError::Corrupt))), "the daemon's E reached the client");
         // a whole frame wrapped in another as its payload
         let (mut c, d) = FakeDaemon::pair().unwrap();
         let h = d.serve(|_, _, _| Ok(()));
         let mut f = Vec::new();
-        proto::jobs_frame(&mut f, 0, 0);
+        proto::changes::request_frame(&mut f, &proto::changes::Cursor::NONE);
         let mut twice = Vec::new();
-        proto::frame(&mut twice, req::JOBS, &f);
-        assert!(matches!(c.request(&twice, resp::JOBS), Err(ConnError::Server(crate::ServerError::Corrupt))));
+        proto::frame(&mut twice, req::CHANGES, &f);
+        assert!(matches!(c.request(&twice, resp::CHANGES), Err(ConnError::Server(crate::ServerError::Corrupt))));
         let e = h.join().unwrap().unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
         // over MAX_REQUEST: the connection is closed as soon as the length
@@ -590,7 +527,7 @@ mod tests {
         // raw_request takes it as it is
         let (mut c, mut d) = FakeDaemon::pair().unwrap();
         c.conn().send(&b).unwrap();
-        assert_eq!(d.raw_request().unwrap(), (req::JOBS, vec![0; 8]));
+        assert_eq!(d.raw_request().unwrap(), (req::CHANGES, vec![0; 39]));
     }
 
     /// A refused subscribe gives the client back on the same connection;

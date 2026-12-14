@@ -382,9 +382,6 @@ fn summary_and_export_read_the_copy_when_the_host_is_down() {
     assert_eq!(f.tier, "1m");
     assert!(f.series[0].buckets.iter().all(|b| b.n == 60));
     assert_eq!(f.series[0].buckets[5].avg, val(0, start + 300));
-    assert!(s.agents_json(0, 0).is_err() && s.jobs_json(0).is_err(), "nothing but metrics");
-    #[cfg(feature = "alerts")]
-    assert!(crate::alerts::report(&cfg, Some("src"), false).is_err(), "not this machine's alerts");
     // without [collector] the host is just unreachable
     let mut plain = cfg.clone();
     plain.collector.enabled = Some(false);
