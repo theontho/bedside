@@ -856,6 +856,16 @@ pub const PERIOD_LARGE_NS: u64 = 4_000_000_000;
 pub const LARGE_ABOVE: usize = 1100;
 pub const SMALL_BELOW: usize = 900;
 
+/// How often macOS scans walk `IOAccelerator` user clients for per-PID GPU %.
+/// The first two scans after reset sample immediately so a new client sees
+/// GPU % on its very first rate window; steady-state scans sample every 4 s.
+#[cfg(target_os = "macos")]
+const GPU_EVERY_NS: u64 = 4_000_000_000;
+/// How often macOS scans query `IOPMCopyAssertionsByProcess` (power assertions
+/// are long-lived state, not rates).
+#[cfg(target_os = "macos")]
+const ASSERTS_EVERY_NS: u64 = 6_000_000_000;
+
 /// The period after a scan that saw `procs` processes, from the current one.
 pub fn next_period(cur: u64, procs: usize) -> u64 {
     if cur == PERIOD_LARGE_NS {
@@ -962,14 +972,34 @@ pub struct Scanner {
     gpu_prev: HashMap<i32, u64, sys::FastBuildHasher>,
     #[cfg(target_os = "macos")]
     gpu_now: HashMap<i32, u64, sys::FastBuildHasher>,
+    /// rusage `start` of each pid in `gpu_now` when it was sampled, for exact
+    /// PID-reuse detection across multi-scan GPU windows (macOS)
+    #[cfg(target_os = "macos")]
+    gpu_prev_starts: HashMap<i32, u64, sys::FastBuildHasher>,
+    /// cached non-zero per-pid GPU % from the last GPU sample: pid -> (start, pct)
+    #[cfg(target_os = "macos")]
+    gpu_rates: HashMap<i32, (u64, f32), sys::FastBuildHasher>,
     #[cfg(target_os = "macos")]
     gpu_have_prev: bool,
-    /// pid -> power assertion codes, read at each scan (macOS)
+    #[cfg(target_os = "macos")]
+    gpu_have_rates: bool,
+    #[cfg(target_os = "macos")]
+    gpu_last_ns: u64,
+    /// pid -> power assertion codes, refreshed every ASSERTS_EVERY_NS (macOS)
     #[cfg(target_os = "macos")]
     asserts: HashMap<i32, String, sys::FastBuildHasher>,
-    /// the process table, for start times at each scan (macOS)
+    /// rusage `start` of each pid in `asserts` when queried, so PID exit or
+    /// reuse between powerd refreshes invalidates stale assertions (macOS)
+    #[cfg(target_os = "macos")]
+    asserts_starts: HashMap<i32, u64, sys::FastBuildHasher>,
+    #[cfg(target_os = "macos")]
+    asserts_last_ns: u64,
+    /// the process table, for start times and process groups at each scan (macOS)
     #[cfg(target_os = "macos")]
     table: crate::rusage::ProcTable,
+    /// reusable pid -> index map into `table.procs` (macOS)
+    #[cfg(target_os = "macos")]
+    table_by_pid: HashMap<i32, usize, sys::FastBuildHasher>,
     // per-PID GPU (NVML on Linux/Windows; DRM fdinfo on Linux)
     #[cfg(any(target_os = "linux", windows))]
     nvml: crate::procgpu::NvmlProcScan,
@@ -1036,11 +1066,25 @@ impl Scanner {
             #[cfg(target_os = "macos")]
             gpu_now: HashMap::default(),
             #[cfg(target_os = "macos")]
+            gpu_prev_starts: HashMap::default(),
+            #[cfg(target_os = "macos")]
+            gpu_rates: HashMap::default(),
+            #[cfg(target_os = "macos")]
             gpu_have_prev: false,
+            #[cfg(target_os = "macos")]
+            gpu_have_rates: false,
+            #[cfg(target_os = "macos")]
+            gpu_last_ns: 0,
             #[cfg(target_os = "macos")]
             asserts: HashMap::default(),
             #[cfg(target_os = "macos")]
+            asserts_starts: HashMap::default(),
+            #[cfg(target_os = "macos")]
+            asserts_last_ns: 0,
+            #[cfg(target_os = "macos")]
             table: Default::default(),
+            #[cfg(target_os = "macos")]
+            table_by_pid: HashMap::default(),
             #[cfg(any(target_os = "linux", windows))]
             nvml: Default::default(),
             #[cfg(target_os = "linux")]
@@ -1110,20 +1154,52 @@ impl Scanner {
         let _ = (map, open_fds);
     }
 
-    /// Forget previous readings (a scan after a long pause would average
-    /// rates over the whole pause). The period is kept: it follows the
-    /// host's process count, not the client.
+    /// Forget previous readings and release peak scan buffers while idle (a
+    /// scan after a long pause would average rates over the whole pause). The
+    /// period is kept: it follows the host's process count, not the client.
     pub fn reset(&mut self) {
+        self.list.clear();
+        self.list.shrink_to_fit();
         Self::close_fds(&mut self.prev, &mut self.open_fds);
+        Self::close_fds(&mut self.next, &mut self.open_fds);
         self.prev.clear();
+        self.prev.shrink_to_fit();
+        self.next.clear();
+        self.next.shrink_to_fit();
         self.meta.clear();
+        self.meta.shrink_to_fit();
+        self.dtks.clear();
+        self.dtks.shrink_to_fit();
+        self.pids.clear();
+        self.pids.shrink_to_fit();
+        self.args_buf = Vec::new();
         self.last_ns = 0;
         self.window_s = 0.0;
+        #[cfg(windows)]
+        {
+            self.win_buf = Vec::new();
+        }
         #[cfg(target_os = "macos")]
         {
+            self.table.release();
+            self.table_by_pid.clear();
+            self.table_by_pid.shrink_to_fit();
             self.gpu_prev.clear();
+            self.gpu_prev.shrink_to_fit();
             self.gpu_now.clear();
+            self.gpu_now.shrink_to_fit();
+            self.gpu_prev_starts.clear();
+            self.gpu_prev_starts.shrink_to_fit();
+            self.gpu_rates.clear();
+            self.gpu_rates.shrink_to_fit();
             self.gpu_have_prev = false;
+            self.gpu_have_rates = false;
+            self.gpu_last_ns = 0;
+            self.asserts.clear();
+            self.asserts.shrink_to_fit();
+            self.asserts_starts.clear();
+            self.asserts_starts.shrink_to_fit();
+            self.asserts_last_ns = 0;
         }
         #[cfg(any(target_os = "linux", windows))]
         self.nvml.reset();
@@ -1134,11 +1210,17 @@ impl Scanner {
     }
 
     /// Keep the 12-hour per-app energy ledger (macOS; sweeps once a minute
-    /// whether or not anyone is looking). A no-op elsewhere.
+    /// whether or not anyone is looking). When active process scanning is
+    /// running, defers to [`Scanner::scan_with_gpu`] so both share one
+    /// `helper.procs()` / `proc_pid_rusage` snapshot instead of issuing two in
+    /// the same tick. A no-op elsewhere.
     pub fn tick_ledger(&mut self, now_ns: u64) {
         #[cfg(target_os = "macos")]
         if self.apps.due(now_ns) {
-            self.apps.sweep(now_ns, &mut self.helper);
+            let scan_active = self.last_ns != 0 && now_ns.saturating_sub(self.last_ns) <= self.period_now().saturating_add(1_000_000_000);
+            if !scan_active {
+                self.apps.sweep(now_ns, &mut self.helper, &mut self.rusage);
+            }
         }
         #[cfg(not(target_os = "macos"))]
         let _ = now_ns;
@@ -1189,7 +1271,7 @@ impl Scanner {
         #[cfg(target_os = "macos")]
         {
             let _ = (cpu_w, nv);
-            self.scan_mac(dt);
+            self.scan_mac(now_ns, dt);
         }
         #[cfg(windows)]
         {
@@ -1210,6 +1292,7 @@ impl Scanner {
         }
         Self::close_fds(&mut self.prev, &mut self.open_fds); // processes that are gone
         std::mem::swap(&mut self.prev, &mut self.next);
+        self.next.clear();
         self.scan_gen = self.scan_gen.wrapping_add(1);
         if !self.meta.is_empty() {
             let live = &self.prev;
@@ -1426,44 +1509,119 @@ impl Scanner {
     }
 
     #[cfg(target_os = "macos")]
-    fn scan_mac(&mut self, dt: f64) {
-        self.scan_mac_rusage(dt);
-        // start times of this scan's processes (one sysctl for all): the
-        // answer checks each row's against the pid's now
+    fn scan_mac(&mut self, now_ns: u64, dt: f64) {
+        self.scan_mac_rusage(now_ns, dt);
+        // start times and process groups of this scan's processes (one
+        // KERN_PROC_ALL sysctl for all, avoiding per-row KERN_PROC_PID calls)
         if self.table.load() {
-            let starts: HashMap<i32, u64, sys::FastBuildHasher> = self.table.procs.iter().map(|e| (e.pid, e.start_us)).collect();
+            self.table_by_pid.clear();
+            self.table_by_pid.reserve(self.table.procs.len());
+            for (idx, e) in self.table.procs.iter().enumerate() {
+                self.table_by_pid.insert(e.pid, idx);
+            }
             for p in &mut self.list {
-                p.start_ms = starts.get(&p.pid).filter(|&&us| us > 0).map(|&us| (us / 1000) as i64);
+                if let Some(&idx) = self.table_by_pid.get(&p.pid) {
+                    let e = self.table.procs[idx];
+                    if e.start_us > 0 {
+                        p.start_ms = Some((e.start_us / 1000) as i64);
+                        p.pgid = Some(e.pgid);
+                        p.tpgid = e.tpgid;
+                    }
+                }
             }
         }
-        // GPU time of every Metal client, and power assertions: one
-        // IORegistry walk and one powerd call per scan
-        std::mem::swap(&mut self.gpu_prev, &mut self.gpu_now);
-        let gpu_ok = crate::appenergy::gpu_times(&mut self.gpu_now);
-        let have_gpu = gpu_ok && self.gpu_have_prev && dt > 0.0;
-        self.gpu_have_prev = gpu_ok;
-        crate::appenergy::assertions(&mut self.asserts);
-        for p in &mut self.list {
+        // GPU time of every Metal client: walk IOAccelerator on the baseline
+        // scan, immediately on the first rate scan, and then every GPU_EVERY_NS
+        // (computing exact deltas over the actual elapsed time between samples).
+        let sample_gpu = self.gpu_last_ns == 0
+            || (!self.gpu_have_rates && self.gpu_have_prev && now_ns > self.gpu_last_ns)
+            || now_ns.saturating_sub(self.gpu_last_ns) >= GPU_EVERY_NS;
+        if sample_gpu {
+            let gpu_dt = if self.gpu_last_ns > 0 && now_ns > self.gpu_last_ns { (now_ns - self.gpu_last_ns) as f64 / 1e9 } else { 0.0 };
+            std::mem::swap(&mut self.gpu_prev, &mut self.gpu_now);
+            let gpu_ok = crate::appenergy::gpu_times(&mut self.gpu_now);
+            let have_gpu = gpu_ok && self.gpu_have_prev && gpu_dt > 0.0;
+            self.gpu_have_prev = gpu_ok;
+            self.gpu_have_rates = have_gpu;
+            self.gpu_last_ns = now_ns.max(1);
+            self.gpu_rates.clear();
             if have_gpu {
-                let pid_reused = self.prev.get(&p.pid).is_some_and(|old| self.next.get(&p.pid).is_some_and(|cur| old.start != cur.start));
-                p.gpu = gpu_busy_pct(self.gpu_prev.get(&p.pid).copied(), self.gpu_now.get(&p.pid).copied(), pid_reused, dt);
+                for p in &mut self.list {
+                    let cur_start = self.next.get(&p.pid).map_or(0, |cur| cur.start);
+                    let prev_ns = self.gpu_prev.get(&p.pid).copied();
+                    // Rebaseline if either start time is unknown or changed, so a
+                    // PID that was unreadable during the previous GPU walk cannot
+                    // have its counter subtracted from a replacement process.
+                    let pid_reused = prev_ns.is_some() && (cur_start == 0 || self.gpu_prev_starts.get(&p.pid).is_none_or(|&old| old == 0 || old != cur_start));
+                    let pct = gpu_busy_pct(prev_ns, self.gpu_now.get(&p.pid).copied(), pid_reused, gpu_dt);
+                    p.gpu = pct;
+                    if let Some(g) = pct
+                        && g > 0.0
+                        && cur_start != 0
+                    {
+                        self.gpu_rates.insert(p.pid, (cur_start, g));
+                    }
+                }
             }
-            if let Some(a) = self.asserts.get(&p.pid) {
-                p.sleep = a.clone();
+            self.gpu_prev_starts.clear();
+            for &pid in self.gpu_now.keys() {
+                if let Some(cur) = self.next.get(&pid)
+                    && cur.start != 0
+                {
+                    self.gpu_prev_starts.insert(pid, cur.start);
+                }
+            }
+        } else if self.gpu_have_rates {
+            for p in &mut self.list {
+                let cur_start = self.next.get(&p.pid).map_or(0, |cur| cur.start);
+                let pct = if cur_start != 0 { self.gpu_rates.get(&p.pid).filter(|&&(s, _)| s == cur_start).map_or(0.0, |&(_, g)| g) } else { 0.0 };
+                p.gpu = Some(pct);
+            }
+        }
+        // Power assertions are long-lived state: query powerd at most every ASSERTS_EVERY_NS.
+        let fresh_asserts = self.asserts_last_ns == 0 || now_ns.saturating_sub(self.asserts_last_ns) >= ASSERTS_EVERY_NS;
+        if fresh_asserts {
+            crate::appenergy::assertions(&mut self.asserts);
+            self.asserts_starts.clear();
+            for &pid in self.asserts.keys() {
+                if let Some(cur) = self.next.get(&pid)
+                    && cur.start != 0
+                {
+                    self.asserts_starts.insert(pid, cur.start);
+                }
+            }
+            self.asserts_last_ns = now_ns.max(1);
+        } else if !self.asserts.is_empty() {
+            // Invalidate cached assertions if the owning process exited or its PID was reused.
+            self.asserts.retain(|pid, _| self.next.get(pid).is_some_and(|cur| cur.start != 0 && self.asserts_starts.get(pid) == Some(&cur.start)));
+            self.asserts_starts.retain(|pid, _| self.asserts.contains_key(pid));
+        }
+        if !self.asserts.is_empty() {
+            for p in &mut self.list {
+                if let Some(a) = self.asserts.get(&p.pid) {
+                    p.sleep = a.clone();
+                }
             }
         }
     }
 
     #[cfg(target_os = "macos")]
-    fn scan_mac_rusage(&mut self, dt: f64) {
+    fn scan_mac_rusage(&mut self, now_ns: u64, dt: f64) {
+        let feed_apps = self.apps.due(now_ns);
         if let Some((rows, unreadable)) = self.helper.procs() {
             self.unreadable = unreadable;
+            if feed_apps {
+                self.apps.sweep_rows(now_ns, &rows);
+            }
             for r in rows {
                 self.push_mac_proc(dt, r.pid, r.start, r.cpu_ns, r.mem, r.rd, r.wr, r.energy_nj);
             }
             return;
         }
         use crate::collect::darwin as d;
+        if feed_apps {
+            self.apps.begin(now_ns);
+        }
         let mut pids = std::mem::take(&mut self.pids);
         // SAFETY: RusageV6 is plain old data.
         let mut ri: d::RusageV6 = unsafe { std::mem::zeroed() };
@@ -1475,9 +1633,15 @@ impl Scanner {
                 self.unreadable += 1;
                 continue;
             };
+            if feed_apps && let Some(e) = r.energy_nj {
+                self.apps.observe(r.pid, r.start, e, || crate::appenergy::proc_name(r.pid));
+            }
             self.push_mac_proc(dt, r.pid, r.start, r.cpu_ns, r.mem, r.rd, r.wr, r.energy_nj);
         }
         self.pids = pids;
+        if feed_apps {
+            self.apps.end();
+        }
     }
 
     #[cfg(windows)]
@@ -1639,22 +1803,6 @@ impl Scanner {
         for i in top {
             let pid = self.list[i].pid;
             let (start, hit) = self.meta_hit(i, o.args);
-            // group and foreground group of any user's process (they
-            // change, so read for each answer), when it is still the
-            // process the scan saw; a pid reused since: the row is stale
-            #[cfg(target_os = "macos")]
-            if let Some(k) = kinfo(pid)
-                && k.pid == pid
-            {
-                let p = &mut self.list[i];
-                if p.start_ms.is_some_and(|s| s != k.start_ms) {
-                    continue;
-                }
-                if p.start_ms.is_some() {
-                    p.pgid = Some(k.pgid);
-                    p.tpgid = k.tpgid;
-                }
-            }
             if hit {
                 let m = &self.meta[&pid];
                 #[cfg(target_os = "macos")]
@@ -2999,5 +3147,113 @@ mod tests {
         }
         #[cfg(target_os = "linux")]
         assert!(d.anon.is_some() && d.ctx.is_some());
+    }
+
+    #[test]
+    fn reset_releases_idle_peak_buffers() {
+        #[cfg(target_os = "macos")]
+        let mut s = Scanner::new_with_helper(String::new());
+        #[cfg(not(target_os = "macos"))]
+        let mut s = Scanner::new();
+        let t0 = sys::mono_ns();
+        s.scan(t0, None);
+        let mut out = String::new();
+        s.write(&mut out, Opts { key: Key::Mem, n: 10, args: true });
+        assert!(!s.list.is_empty());
+        assert!(s.prev.capacity() > 0);
+        #[cfg(target_os = "macos")]
+        {
+            assert!(s.table.raw_capacity() > 0);
+            assert!(s.table_by_pid.capacity() > 0);
+            assert!(s.args_buf.capacity() >= 256 * 1024);
+        }
+
+        s.reset();
+        assert_eq!(s.list.capacity(), 0);
+        assert_eq!(s.prev.capacity(), 0);
+        assert_eq!(s.next.capacity(), 0);
+        assert_eq!(s.meta.capacity(), 0);
+        assert_eq!(s.dtks.capacity(), 0);
+        assert_eq!(s.pids.capacity(), 0);
+        assert_eq!(s.args_buf.capacity(), 0);
+        assert_eq!(s.last_ns, 0);
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(s.table.raw_capacity(), 0);
+            assert_eq!(s.table.procs.capacity(), 0);
+            assert_eq!(s.table_by_pid.capacity(), 0);
+            assert_eq!(s.gpu_prev.capacity(), 0);
+            assert_eq!(s.gpu_now.capacity(), 0);
+            assert_eq!(s.gpu_prev_starts.capacity(), 0);
+            assert_eq!(s.gpu_rates.capacity(), 0);
+            assert_eq!(s.asserts.capacity(), 0);
+            assert_eq!(s.asserts_starts.capacity(), 0);
+            assert!(!s.gpu_have_prev && !s.gpu_have_rates);
+            assert_eq!((s.gpu_last_ns, s.asserts_last_ns), (0, 0));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_scan_shares_ledger_snapshot_and_throttles_gpu_and_assertions() {
+        let mut s = Scanner::new();
+        let t0 = 10_000_000_000u64;
+        // Scan #1: baseline scan also satisfies initial ledger sweep (no separate tick_ledger RPC needed)
+        s.scan(t0, None);
+        assert!(!s.apps.due(t0), "first scan should feed the due ledger");
+        assert_eq!(s.gpu_last_ns, t0);
+        assert_eq!(s.asserts_last_ns, t0);
+        // Scan #2 (2s later): computes first GPU rates immediately when an
+        // IOAccelerator exists (on VMs without one, GPU stays throttled until
+        // GPU_EVERY_NS); assertions stay throttled (< 6s).
+        let t1 = t0 + 2_000_000_000;
+        let had_gpu_prev = s.gpu_have_prev;
+        s.scan(t1, None);
+        let gpu_after_t1 = if had_gpu_prev { t1 } else { t0 };
+        assert_eq!(s.gpu_last_ns, gpu_after_t1);
+        assert_eq!(s.asserts_last_ns, t0);
+        let me = std::process::id() as i32;
+        if had_gpu_prev && s.gpu_have_prev {
+            assert!(s.gpu_have_rates);
+            assert!(s.list.iter().find(|p| p.pid == me).unwrap().gpu.is_some());
+        }
+        // Cached assertions are invalidated when a PID's start changes (PID reuse)
+        // before the next ASSERTS_EVERY_NS refresh.
+        s.asserts.insert(me, "sys".into());
+        s.asserts_starts.insert(me, u64::MAX);
+        // Scan #3 (2s after t1, < 4s GPU_EVERY_NS from gpu_after_t1 if had_gpu_prev,
+        // and < 6s ASSERTS_EVERY_NS): assertions stay throttled and stale entry is dropped.
+        let t2 = t1 + 2_000_000_000;
+        s.scan(t2, None);
+        assert_eq!(s.asserts_last_ns, t0);
+        assert!(s.list.iter().find(|p| p.pid == me).unwrap().sleep.is_empty(), "reused PID must not inherit cached assertion");
+        if had_gpu_prev {
+            assert_eq!(s.gpu_last_ns, t1);
+            if s.gpu_have_rates {
+                assert!(s.list.iter().find(|p| p.pid == me).unwrap().gpu.is_some());
+            }
+        }
+        // Scan #4 (4s after t1, 6s after t0): both GPU and assertions refresh
+        let t3 = t1 + GPU_EVERY_NS;
+        s.scan(t3, None);
+        assert_eq!(s.gpu_last_ns, t3);
+        assert_eq!(s.asserts_last_ns, t3);
+
+        // When active scanning is running and the 60s ledger becomes due, tick_ledger defers
+        // to the scan in the same tick so we never issue duplicate helper.procs() / rusage sweeps.
+        let t_due = t0 + crate::appenergy::SWEEP_NS;
+        s.last_ns = t_due - 2_000_000_000;
+        assert!(s.apps.due(t_due));
+        s.tick_ledger(t_due);
+        assert!(s.apps.due(t_due), "active scan should defer ledger sweep to scan_with_gpu");
+        s.scan(t_due, None);
+        assert!(!s.apps.due(t_due), "scan_with_gpu should feed the due ledger");
+
+        // When idle (after reset), tick_ledger sweeps directly.
+        s.reset();
+        let t_idle = t_due + crate::appenergy::SWEEP_NS;
+        assert!(s.apps.due(t_idle));
+        s.tick_ledger(t_idle);
+        assert!(!s.apps.due(t_idle), "idle tick_ledger should sweep immediately");
     }
 }

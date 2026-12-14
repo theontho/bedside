@@ -23,6 +23,13 @@ use std::sync::mpsc;
 pub const MAX_HOSTS: usize = 256;
 const MAX_ADDRS: usize = 8;
 const MAX_GPU_ROWS: usize = 2;
+/// How often the fleet cards view asks each host for its busiest process.
+/// Longer than the daemon's 10 s `procs_until_ns` TTL so remote daemons can
+/// drop `/proc` FDs and idle proc-scanner buffers between refreshes.
+const TOP_EVERY_NS: u64 = 15_000_000_000;
+/// One-shot follow-up delay after a cold-daemon baseline `PROCS` reply
+/// (`cpu` unknown on the first scan), after the daemon's 2 s rate scan.
+const TOP_FOLLOWUP_NS: u64 = 2_500_000_000;
 const PREFILL_SAMPLES: i64 = 300;
 const PREFILL_NAMES: [&str; 18] = [
     "cpu", "mem.used", "mem.total", "p.sys", "p.cpu", "p.gpu", "p.ane", "p.dram", "p.display", "p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx", "p.pkg",
@@ -93,13 +100,18 @@ pub struct FHost {
     h_gpu: [Hist; MAX_GPU_ROWS],
     h_ram: Hist,
     h_watts: Hist,
-    /// busiest process (daemons with `procs=` in their info), every 5 s
+    /// busiest process (daemons with `procs=` in their info), every 15 s
+    /// while the cards view is shown
     top_name: String,
     /// the busiest program was started from a home directory (privacy
     /// shows it as "process N")
     top_home: bool,
     top_cpu: Option<f64>,
     top_req_ns: u64,
+    /// scheduled one-shot follow-up time after a cold baseline reply (0: none)
+    top_followup_at_ns: u64,
+    /// true when the latest regular poll may trigger one cold-start follow-up
+    top_retry_armed: bool,
     /// reusable buffer for incoming frames (avoids per-frame Vec allocation)
     frame_buf: Vec<u8>,
     /// the period view: when its answers were last asked for (every 60 s),
@@ -151,6 +163,8 @@ impl FHost {
             top_home: false,
             top_cpu: None,
             top_req_ns: 0,
+            top_followup_at_ns: 0,
+            top_retry_armed: false,
             frame_buf: Vec::new(),
             period_req_ns: 0,
             period_start: 0,
@@ -230,6 +244,8 @@ impl FHost {
         self.filled = false;
         self.backoff_ms = 0;
         self.reconnect_at_ns = 0;
+        self.top_followup_at_ns = 0;
+        self.top_retry_armed = false;
         self.last_frame_ns = sys::mono_ns();
     }
 
@@ -314,7 +330,19 @@ impl FHost {
     }
 
     fn on_top(&mut self, payload: &[u8]) {
-        let (_, rows) = crate::procs::parse(payload, 1);
+        let (hdr, rows) = crate::procs::parse(payload, 1);
+        // Cold daemon baseline reply (window=0 with no computed CPU rate,
+        // including an empty reply): preserve any previously shown top process
+        // so the card does not flicker, and schedule one follow-up after the
+        // daemon's 2 s rate scan.
+        let cold_baseline = hdr.window == 0.0 && rows.first().is_none_or(|r| r.cpu.is_none());
+        if cold_baseline && self.top_retry_armed {
+            self.top_retry_armed = false;
+            self.top_followup_at_ns = sys::mono_ns() + TOP_FOLLOWUP_NS;
+            return;
+        }
+        self.top_retry_armed = false;
+        self.top_followup_at_ns = 0;
         match rows.first() {
             Some(r) => {
                 // 32 characters, then at most 32 bytes ending on a character
@@ -324,7 +352,10 @@ impl FHost {
                 self.top_home = super::anon::in_home(&r.args) || super::anon::in_home(&r.name);
                 self.top_cpu = r.cpu;
             }
-            None => self.top_name.clear(),
+            None => {
+                self.top_name.clear();
+                self.top_cpu = None;
+            }
         }
     }
 }
@@ -496,6 +527,8 @@ impl Fleet {
             h.pend = None;
             h.res = None;
             h.reconnect_at_ns = 0;
+            h.top_followup_at_ns = 0;
+            h.top_retry_armed = false;
             h.state = HostState::Idle;
         }
     }
@@ -562,6 +595,12 @@ impl Fleet {
         }
     }
 
+    /// Whether the fleet currently displays cards (the only sub-view that shows
+    /// each host's busiest process; table and period views do not).
+    fn shows_top(&self) -> bool {
+        !self.period_on && self.sub == Sub::Cards && !self.table_on && self.layout != table::Layout::Table
+    }
+
     /// Timers: pending connects that took too long, silent connections,
     /// reconnects that are due. True when something changed.
     pub fn tick(&mut self) -> bool {
@@ -569,6 +608,7 @@ impl Fleet {
             return false;
         }
         let now = sys::mono_ns();
+        let shows_top = self.shows_top();
         let mut changed = false;
         for h in &mut self.hosts {
             if h.dup {
@@ -587,19 +627,25 @@ impl Fleet {
                 h.pend_failed();
                 changed = true;
             }
+            if !shows_top {
+                h.top_followup_at_ns = 0;
+                h.top_retry_armed = false;
+            }
             // only once the handshake is done: `have` and `info` survive a
             // reconnect, and a request sent mid-handshake is refused by an
             // auth = required daemon, which the handshake then takes as an
             // authentication failure
-            if h.have
-                && h.hs.is_none()
-                && h.state == HostState::Live
-                && h.info.get("procs").is_some_and(|v| !v.is_empty())
-                && now.saturating_sub(h.top_req_ns) >= 5_000_000_000
-                && let Some(cn) = h.conn.as_mut()
-            {
-                h.top_req_ns = now;
-                let _ = cn.send(&[6, 0, 0, 0, b'p', 0, 1, 0, 0, 0]); // cpu, n = 1, no pid list
+            if shows_top && h.have && h.hs.is_none() && h.state == HostState::Live && h.info.get("procs").is_some_and(|v| !v.is_empty()) {
+                let followup = h.top_followup_at_ns != 0 && now >= h.top_followup_at_ns;
+                let regular = h.top_followup_at_ns == 0 && (h.top_req_ns == 0 || now.saturating_sub(h.top_req_ns) >= TOP_EVERY_NS);
+                if (followup || regular)
+                    && let Some(cn) = h.conn.as_mut()
+                {
+                    h.top_req_ns = now.max(1);
+                    h.top_followup_at_ns = 0;
+                    h.top_retry_armed = regular;
+                    let _ = cn.send(&[6, 0, 0, 0, b'p', 0, 1, 0, 0, 0]); // cpu, n = 1, no pid list
+                }
             }
             if h.conn.is_some() {
                 let quiet = (3 * h.interval_s as u64 * 1_000_000_000).max(10_000_000_000);
@@ -630,6 +676,9 @@ impl Fleet {
             }
             if h.pend.is_some() {
                 t = t.min(h.pend_until_ns.saturating_sub(now));
+            }
+            if h.top_followup_at_ns != 0 {
+                t = t.min(h.top_followup_at_ns.saturating_sub(now));
             }
             // a lookup is checked for its answer every 50 ms
             if h.res.is_some() {
@@ -1993,5 +2042,102 @@ mod tests {
                 assert!(frames[0].1.contains("host 1") && !frames[0].1.contains("gpu-box"), "{}", frames[0].1);
             }
         }
+    }
+
+    #[test]
+    fn fleet_top_proc_polls_only_in_cards_view_at_15s_with_cold_followup() {
+        use std::io::Read;
+        let hs = hosts(&[("gpu-box", "/x")]);
+        let mut f = Fleet::new(&hs);
+        let (a, mut peer) = crate::sys::LocalStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let h = &mut f.hosts[0];
+        h.conn = Some(Conn::new(Stream::Local(a)));
+        h.info.set(b"host=gpu-box\nprocs=cpu,mem\n");
+        h.have = true;
+        h.live_seen = true;
+        h.state = HostState::Live;
+        h.last_frame_ns = sys::mono_ns();
+        f.open = true;
+
+        let drain_peer = |peer: &mut crate::sys::LocalStream| -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 64];
+            while let Ok(n) = peer.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            out
+        };
+
+        // Table and period views do not display top-proc, so tick() sends no `p` frames.
+        f.table_on = true;
+        f.tick();
+        assert!(drain_peer(&mut peer).is_empty(), "table view must not poll procs");
+        f.table_on = false;
+        f.layout = table::Layout::Table;
+        f.tick();
+        assert!(drain_peer(&mut peer).is_empty(), "Table layout must not poll procs");
+        f.layout = table::Layout::Cards;
+        f.period_on = true;
+        f.tick();
+        assert!(drain_peer(&mut peer).is_empty(), "period view must not poll procs");
+        f.period_on = false;
+        f.sub = Sub::Period;
+        f.tick();
+        assert!(drain_peer(&mut peer).is_empty(), "Period sub-view must not poll procs");
+
+        // Cards view sends one `p (n=1)` frame on first due tick, then holds off for 15 s.
+        f.sub = Sub::Cards;
+        f.tick();
+        let want = [6u8, 0, 0, 0, b'p', 0, 1, 0, 0, 0];
+        assert_eq!(drain_peer(&mut peer), want);
+        assert!(f.hosts[0].top_retry_armed);
+
+        // Even 14 s later (< 15 s TOP_EVERY_NS), no keepalive thrash frame is sent.
+        f.hosts[0].top_req_ns = sys::mono_ns().saturating_sub(14_000_000_000).max(1);
+        f.tick();
+        assert!(drain_peer(&mut peer).is_empty(), "must wait full 15 s between polls");
+
+        // A cold baseline reply (window=0, cpu=`-` or empty) preserves existing
+        // top_name/top_cpu and arms a single follow-up after TOP_FOLLOWUP_NS.
+        f.hosts[0].top_name = "old".into();
+        f.hosts[0].top_cpu = Some(12.0);
+        f.hosts[0].on_top(b"sort=cpu\nwindow=0.00\n\n");
+        assert_eq!(f.hosts[0].top_name, "old");
+        assert_eq!(f.hosts[0].top_cpu, Some(12.0));
+        assert!(f.hosts[0].top_followup_at_ns != 0 && !f.hosts[0].top_retry_armed);
+
+        // Follow-up deadline shortens timeout_ms() so the TUI wakes promptly.
+        f.hosts[0].top_followup_at_ns = sys::mono_ns() + 100_000_000;
+        assert!(f.timeout_ms() <= 150, "timeout_ms={}", f.timeout_ms());
+
+        // Once the follow-up deadline arrives, exactly one follow-up `p` frame is sent.
+        f.hosts[0].top_followup_at_ns = 1;
+        f.tick();
+        assert_eq!(drain_peer(&mut peer), want);
+        assert_eq!(f.hosts[0].top_followup_at_ns, 0);
+
+        // Warm reply with unknown CPU (window > 0) does not trigger a cold retry.
+        f.hosts[0].top_retry_armed = true;
+        f.hosts[0].on_top(b"sort=cpu\nwindow=2.00\n\n1\troot\t-\t100\t-\t-\t-\t-\t-\tinit\t\n");
+        assert_eq!(f.hosts[0].top_followup_at_ns, 0);
+        assert_eq!(f.hosts[0].top_cpu, None);
+
+        // Warm reply updates top_name/top_cpu and resets to the 15 s cadence.
+        f.hosts[0].on_top(b"sort=cpu\nwindow=2.00\n\n7\tu\t88.5\t100\t-\t-\t-\t-\t-\trustc\t\n");
+        assert_eq!(f.hosts[0].top_name, "rustc");
+        assert_eq!(f.hosts[0].top_cpu, Some(88.5));
+        f.tick();
+        assert!(drain_peer(&mut peer).is_empty());
+
+        // Switching to table view cancels any pending cold follow-up.
+        f.hosts[0].top_followup_at_ns = 1;
+        f.table_on = true;
+        f.tick();
+        assert!(drain_peer(&mut peer).is_empty());
+        assert_eq!(f.hosts[0].top_followup_at_ns, 0);
     }
 }
