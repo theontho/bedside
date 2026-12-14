@@ -1342,6 +1342,6 @@ lab = { addr = "100.64.0.3:7777", token = "file:/keys/lab" }  # comment, with = 
                 n += 1;
             }
         }
-        assert!(n >= 15, "{n} examples");
+        assert!(n >= 10, "{n} examples");
     }
 }

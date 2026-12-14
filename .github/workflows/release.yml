@@ -193,8 +193,8 @@ jobs:
           rpm -qpil "dist/bedside-$VERSION-1.$rpm_arch.rpm"
       - name: Daemon-only build (bedside-lite)
         # The headless collector (docs/FEATURES.md, INSTALL.md): the daemon
-        # with its on-disk store, the TCP API (encrypted with tokens) and alert
-        # rules (`storage,net,alerts`), no TUI, agents or jobs. Its own target directory, so it cannot replace the
+        # with its on-disk store and the TCP API (encrypted with tokens)
+        # (`storage,net`), no TUI or collector. Its own target directory, so it cannot replace the
         # full binaries packaged above. Named bedside-lite-VERSION-TARGET:
         # packaging/render.sh, pages.yml and the README ask for
         # bedside-VERSION-TARGET, which never matches it.
@@ -205,7 +205,7 @@ jobs:
           CARGO_TARGET_DIR: target/lite
         run: |
           set -euo pipefail
-          cargo build --locked --release --target "$TARGET" --no-default-features --features storage,net,alerts
+          cargo build --locked --release --target "$TARGET" --no-default-features --features storage,net
           rel=target/lite/$TARGET/release
           exe=
           [[ "$TARGET" == *windows* ]] && exe=.exe
@@ -218,7 +218,7 @@ jobs:
             echo "$ver"
             # the first line: a development build puts its branch on the next
             first=${ver%%$'\n'*}
-            [[ "$first" == *"without agents, jobs, tui"* ]] || { echo "::error::unexpected features: $ver"; exit 1; }
+            [[ "$first" == *"without tui, collector"* ]] || { echo "::error::unexpected features: $ver"; exit 1; }
             if [[ "$GITHUB_REF" == refs/tags/v* && "$ver" == *dev* ]]; then
               echo "::error::a tag build says it is a development build: $ver"
               exit 1

@@ -29,8 +29,6 @@ on:
       - "src/auth.rs"
       - "src/config.rs"
       - "src/daemon/**"
-      - "src/agents/**"
-      - "src/alerts/**"
       - "fuzz/**"
       # the program's features, which fuzz/Cargo.toml repeats
       - "Cargo.toml"
@@ -94,13 +92,8 @@ jobs:
           - chunk
           - column
           - wal
-          - agent_lines
-          - agents_state
-          - agents_files
-          - opencode
           - json
           - config
-          - alerts
           - handshake
           - records
     steps:
