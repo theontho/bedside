@@ -27,13 +27,29 @@ impl Default for Hist {
 
 impl Hist {
     pub(super) fn push(&mut self, x: Option<f64>) {
-        self.v[self.head] = x.map_or(f32::NAN, |y| y as f32);
+        self.push_f32(x.map_or(f32::NAN, |y| y as f32));
+    }
+    pub(super) fn push_f32(&mut self, x: f32) {
+        self.v[self.head] = x;
         self.head = (self.head + 1) % HIST;
         self.len = (self.len + 1).min(HIST);
     }
     pub(super) fn clear(&mut self) {
         self.len = 0;
         self.head = 0;
+    }
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+    /// Copy the newest `k` samples (oldest-to-newest) from the ring.
+    pub(super) fn tail(&self, k: usize) -> Vec<f32> {
+        let k = k.min(self.len);
+        let mut out = Vec::with_capacity(k);
+        for i in 0..k {
+            let idx = (self.head + HIST - k + i) % HIST;
+            out.push(self.v[idx]);
+        }
+        out
     }
 }
 

@@ -1449,3 +1449,429 @@ fn persistent_connection_errors_survive_esc_and_expiry() {
     assert!(st.on_esc());
     assert!(st.status.contains("retrying in"), "{}", st.status);
 }
+
+/// Test helper: attach a synthetic daemon socket pair to `st` for the current
+/// `host_i`, returning the daemon end of the pipe and the prefill `since`
+/// watermark from `switch_state()`.
+fn attach_host_pipe(st: &mut State) -> (Conn, Option<i64>) {
+    use crate::proto::{Conn, Stream};
+    st.conn = None;
+    let since = st.switch_state();
+    let (client, server) = LocalStream::pair().unwrap();
+    let cn = Conn::new(Stream::Local(client));
+    let peer = Conn::new(Stream::Local(server));
+    st.connected(cn, false);
+    st.start_prefill(since);
+    (peer, since)
+}
+
+/// Write `INFO`, `DIRECTORY`, and optionally `LIVE` from a synthetic daemon
+/// peer, then drain them into `st`.
+fn send_host_greeting(st: &mut State, peer: &mut Conn, host: &str, live_cpu_tenths: Option<i32>, t_s: i64) {
+    let mut w = Vec::new();
+    let at = proto::begin(&mut w, resp::INFO);
+    w.extend_from_slice(format!("host={host}\nos=linux\ninterval=1\n").as_bytes());
+    proto::end(&mut w, at);
+    let at = proto::begin(&mut w, resp::DIRECTORY);
+    w.extend_from_slice(&1u32.to_le_bytes());
+    w.extend_from_slice(&2u16.to_le_bytes());
+    proto::str16(&mut w, "cpu");
+    w.extend_from_slice(&10u32.to_le_bytes());
+    proto::str16(&mut w, "c.0");
+    w.extend_from_slice(&10u32.to_le_bytes());
+    proto::end(&mut w, at);
+    if let Some(cpu) = live_cpu_tenths {
+        proto::live_frame(&mut w, t_s * 1000, [cpu, cpu].into_iter());
+    }
+    peer.send(&w).unwrap();
+    let cn = st.conn.as_mut().unwrap();
+    assert!(matches!(cn.fill(proto::ms(1000)), Ok(Fill::Ready)));
+    st.drain_frames();
+}
+
+/// Read the next `req::QUERY` sent by `st` on `peer` (skipping `INFO`/`SUBSCRIBE`).
+fn recv_query(peer: &mut Conn) -> Option<(i64, i64, u32)> {
+    let mut p = Vec::new();
+    loop {
+        if let Ok(Some(ty)) = peer.poll_frame_into(&mut p) {
+            if ty == proto::req::QUERY {
+                let q = proto::decode_query(&p).unwrap();
+                return Some((q.start, q.stop, q.step));
+            }
+            continue;
+        }
+        match peer.fill(proto::ms(50)) {
+            Ok(Fill::Ready) => continue,
+            _ => return None,
+        }
+    }
+}
+
+/// Build and send a `COMPACT` history answer covering `[start, stop)` with `step`
+/// where `cpu` and `c.0` carry `cpu_tenths` (scale 10).
+fn send_history(st: &mut State, peer: &mut Conn, start: i64, stop: i64, step: u32, cpu_tenths: i64) {
+    let mut res = proto::QueryResult::new(&["cpu", "c.0"], start, stop, step, "raw");
+    for sr in &mut res.series {
+        sr.scale = 10;
+        for agg in &mut sr.aggs {
+            agg.add_raw(cpu_tenths);
+        }
+    }
+    let mut w = Vec::new();
+    proto::history_frame(&mut w, &res, None).unwrap();
+    peer.send(&w).unwrap();
+    let cn = st.conn.as_mut().unwrap();
+    assert!(matches!(cn.fill(proto::ms(1000)), Ok(Fill::Ready)));
+    st.drain_frames();
+}
+
+/// Holding Tab/Shift-Tab rapidly across local + slow remotes must never poison
+/// a slow remote's cache with an empty `Hist` ring when `I`+`D`+`L` arrive
+/// before the remote's `QUERY` (`C`) reply.
+#[test]
+fn rapid_tab_cycling_interrupted_prefill_never_loses_slow_remote_live_history() {
+    let cfg = Config::default();
+    let mut st = State::new(&cfg);
+    for name in ["local", "lin-omarchy", "rpi4-hermes"] {
+        st.hosts.push(Host { name: name.into(), addr: format!("{name}:9100"), token: String::new() });
+    }
+    let now = sys::now();
+
+    // Pass 1: local completes its full 600s backfill immediately.
+    let (mut p_loc, since) = attach_host_pipe(&mut st);
+    assert!(since.is_none());
+    send_host_greeting(&mut st, &mut p_loc, "local", Some(150), now);
+    let (q_start, q_stop, q_step) = recv_query(&mut p_loc).expect("local initial query");
+    assert!(q_stop - q_start >= (HIST as i64 - 1) * q_step as i64);
+    send_history(&mut st, &mut p_loc, q_start, q_stop, q_step, 150);
+    assert_eq!(st.h_cpu.len(), HIST);
+
+    // Rapid Tab cycling: 3 laps where slow remotes deliver I+D+L (populating
+    // dir.names and have_data) and have QUERY in flight, then Tab/Shift-Tab
+    // switches away BEFORE C arrives.
+    for lap in 0..3 {
+        // Tab -> lin-omarchy
+        st.on_keys(b"\t");
+        assert_eq!(st.host_i, 1);
+        let (mut p_lin, since) = attach_host_pipe(&mut st);
+        assert!(since.is_none(), "lap {lap}: lin-omarchy must still need full backfill");
+        send_host_greeting(&mut st, &mut p_lin, "lin-omarchy", Some(320), now);
+        assert!(st.have_data && !st.dir.names.is_empty());
+        assert_eq!(st.h_cpu.len(), 0, "live point held while prefill is in flight");
+        let (s, e, step) = recv_query(&mut p_lin).expect("lin-omarchy full query");
+        assert!(e - s >= (HIST as i64 - 1) * step as i64);
+        // Tab away BEFORE C arrives!
+
+        // Tab -> rpi4-hermes (on lap 0, interrupt after DIRECTORY only, before LIVE!)
+        st.on_keys(b"\t");
+        assert_eq!(st.host_i, 2);
+        let (mut p_rpi, since) = attach_host_pipe(&mut st);
+        assert!(since.is_none(), "lap {lap}: rpi4-hermes must still need full backfill");
+        let live = (lap > 0).then_some(210);
+        send_host_greeting(&mut st, &mut p_rpi, "rpi4-hermes", live, now);
+        let (s, e, step) = recv_query(&mut p_rpi).expect("rpi4-hermes full query");
+        assert!(e - s >= (HIST as i64 - 1) * step as i64);
+        // Tab away BEFORE C arrives!
+
+        // Tab -> local: already-loaded local keeps its full 600-point history.
+        st.on_keys(b"\t");
+        assert_eq!(st.host_i, 0);
+        let (_p_loc2, since) = attach_host_pipe(&mut st);
+        assert!(since.is_some(), "local retains completed history watermark");
+        assert_eq!(st.h_cpu.len(), HIST);
+    }
+
+    // Shift-Tab backwards onto rpi4-hermes and let its C reply finish!
+    st.on_keys(b"\x1b[Z");
+    assert_eq!(st.host_i, 2);
+    let (mut p_rpi, since) = attach_host_pipe(&mut st);
+    assert!(since.is_none(), "rpi4-hermes still requests full backfill after rapid tabs");
+    send_host_greeting(&mut st, &mut p_rpi, "rpi4-hermes", Some(210), now);
+    let (s, e, step) = recv_query(&mut p_rpi).expect("rpi4-hermes final full query");
+    assert!(e - s >= (HIST as i64 - 1) * step as i64);
+    send_history(&mut st, &mut p_rpi, s, e, step, 210);
+    assert_eq!(st.h_cpu.len(), HIST, "rpi4-hermes recovered full visual live history");
+    assert_eq!(st.h_cpu.at(HIST, 0), Some(21.0));
+    assert_eq!(st.tracks.hist[st.tracks.find("c.0").unwrap()].len(), HIST);
+
+    // Shift-Tab backwards onto lin-omarchy and let its C reply finish!
+    st.on_keys(b"\x1b[Z");
+    assert_eq!(st.host_i, 1);
+    let (mut p_lin, since) = attach_host_pipe(&mut st);
+    assert!(since.is_none(), "lin-omarchy still requests full backfill after rapid tabs");
+    send_host_greeting(&mut st, &mut p_lin, "lin-omarchy", Some(320), now);
+    let (s, e, step) = recv_query(&mut p_lin).expect("lin-omarchy final full query");
+    assert!(e - s >= (HIST as i64 - 1) * step as i64);
+    send_history(&mut st, &mut p_lin, s, e, step, 320);
+    assert_eq!(st.h_cpu.len(), HIST, "lin-omarchy recovered full visual live history");
+    assert_eq!(st.h_cpu.at(HIST, 0), Some(32.0));
+
+    // Cycling back to rpi4-hermes now preserves its full history with a valid watermark.
+    st.on_keys(b"\t");
+    assert_eq!(st.host_i, 2);
+    let (_p_rpi2, since) = attach_host_pipe(&mut st);
+    assert!(since.is_some());
+    assert_eq!(st.h_cpu.len(), HIST);
+    assert_eq!(st.h_cpu.at(HIST, 0), Some(21.0));
+}
+
+/// Sweeping rapidly across already-cached hosts (without connecting, or with
+/// `I`+`D`+`L` arriving before gap `C`) must never wipe their 600-point rings
+/// or advance `hist_upto` past an unfilled gap.
+#[test]
+fn rapid_tab_sweeping_across_cached_hosts_preserves_history_and_gap_watermark() {
+    let cfg = Config::default();
+    let mut st = State::new(&cfg);
+    for name in ["local", "lin-omarchy", "rpi4-hermes"] {
+        st.hosts.push(Host { name: name.into(), addr: format!("{name}:9100"), token: String::new() });
+    }
+    let now = sys::now();
+    let old_t = now - 45;
+
+    // Fully populate all 3 hosts and backdate their cached watermarks by 45s.
+    for (idx, (name, val)) in [("local", 100), ("lin-omarchy", 250), ("rpi4-hermes", 400)].into_iter().enumerate() {
+        st.host_i = idx;
+        let (mut p, _) = attach_host_pipe(&mut st);
+        send_host_greeting(&mut st, &mut p, name, Some(val), old_t);
+        let (s, e, step) = recv_query(&mut p).unwrap();
+        send_history(&mut st, &mut p, s, e, step, val as i64);
+        assert_eq!(st.h_cpu.len(), HIST);
+        st.hist_upto = Some(old_t);
+        st.cached_at = old_t;
+    }
+    // Switch back to local so rpi4-hermes is also in cache with old_t.
+    st.host_i = 0;
+    st.switch_state();
+
+    // Sweep 1: pass through lin-omarchy without even finishing TCP connect.
+    st.on_keys(b"\t");
+    assert_eq!(st.host_i, 1);
+    let since_lin = st.switch_state();
+    assert_eq!(since_lin, Some(old_t));
+    assert_eq!(st.h_cpu.len(), HIST);
+
+    // Sweep 2: pass through rpi4-hermes, receive I+D+L (clearing cached_at),
+    // but Tab away BEFORE the 45s gap C reply arrives!
+    st.on_keys(b"\t");
+    assert_eq!(st.host_i, 2);
+    let (mut p_rpi, since_rpi) = attach_host_pipe(&mut st);
+    assert_eq!(since_rpi, Some(old_t));
+    send_host_greeting(&mut st, &mut p_rpi, "rpi4-hermes", Some(450), now);
+    assert_eq!(st.cached_at, 0, "fresh live numbers cleared cached_at");
+    let (s, e, _) = recv_query(&mut p_rpi).expect("rpi gap query");
+    assert_eq!(s, old_t);
+    assert!(e >= now);
+
+    // Tab away back to local, then revisit both remotes: BOTH must still keep
+    // all 600 points AND still query their full 45s gap starting at old_t!
+    st.on_keys(b"\t");
+    st.switch_state();
+
+    st.on_keys(b"\t");
+    assert_eq!(st.host_i, 1);
+    let (mut p_lin, since_lin2) = attach_host_pipe(&mut st);
+    assert_eq!(since_lin2, Some(old_t), "unconnected sweep must not advance watermark");
+    assert_eq!(st.h_cpu.len(), HIST);
+    send_host_greeting(&mut st, &mut p_lin, "lin-omarchy", Some(260), now);
+    let (s, e, step) = recv_query(&mut p_lin).expect("lin gap query");
+    assert_eq!(s, old_t);
+    send_history(&mut st, &mut p_lin, s, e, step, 260);
+    assert_eq!(st.h_cpu.len(), HIST);
+    assert!(st.hist_upto.unwrap() >= now);
+
+    st.on_keys(b"\t");
+    assert_eq!(st.host_i, 2);
+    let (mut p_rpi2, since_rpi2) = attach_host_pipe(&mut st);
+    assert_eq!(since_rpi2, Some(old_t), "interrupted gap prefill must not advance watermark");
+    assert_eq!(st.h_cpu.len(), HIST);
+    send_host_greeting(&mut st, &mut p_rpi2, "rpi4-hermes", Some(450), now);
+    let (s, e, step) = recv_query(&mut p_rpi2).expect("rpi second gap query");
+    assert_eq!(s, old_t);
+    send_history(&mut st, &mut p_rpi2, s, e, step, 450);
+    assert_eq!(st.h_cpu.len(), HIST);
+    assert!(st.hist_upto.unwrap() >= now);
+}
+
+/// Failed (`ERR`) or timed-out initial prefill must recover full live history
+/// cleanly, and a late `COMPACT` reply from a timed-out prefill must never
+/// clobber zoom state.
+#[test]
+fn failed_or_timed_out_prefill_recovers_full_history_and_late_reply_never_clobbers_zoom() {
+    let cfg = Config::default();
+    let mut st = State::new(&cfg);
+    for name in ["local", "rpi4-hermes"] {
+        st.hosts.push(Host { name: name.into(), addr: format!("{name}:9100"), token: String::new() });
+    }
+    let now = sys::now();
+
+    // Part A: initial prefill gets ERR("Busy"), followed by 3 live ticks.
+    st.host_i = 1;
+    let (mut p, since) = attach_host_pipe(&mut st);
+    assert!(since.is_none());
+    send_host_greeting(&mut st, &mut p, "rpi4-hermes", Some(180), now);
+    assert!(recv_query(&mut p).is_some());
+    let mut err_f = Vec::new();
+    let at = proto::begin(&mut err_f, resp::ERR);
+    err_f.extend_from_slice(b"Busy");
+    proto::end(&mut err_f, at);
+    p.send(&err_f).unwrap();
+    assert!(matches!(st.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
+    st.drain_frames();
+    assert!(st.prefill.is_none());
+    assert!(st.hist_upto.is_none(), "failed prefill must not mark history complete");
+    assert_eq!(st.h_cpu.len(), 1);
+
+    // Two more live ticks arrive (3 samples total, still incomplete).
+    for dt in 1..=2 {
+        let mut lf = Vec::new();
+        proto::live_frame(&mut lf, (now + dt) * 1000, [180, 180].into_iter());
+        p.send(&lf).unwrap();
+        assert!(matches!(st.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
+        st.drain_frames();
+    }
+    assert_eq!(st.h_cpu.len(), 3);
+    assert!(st.hist_upto.is_none());
+
+    // Switch away via Fleet/Act::Host and come back: must retry full backfill
+    // and replace the 3-sample stub with full 600-point history.
+    assert!(st.act(Act::Host(0)));
+    st.switch_state();
+    assert!(st.act(Act::Host(1)));
+    let (mut p2, since2) = attach_host_pipe(&mut st);
+    assert!(since2.is_none(), "revisiting after ERR must retry full backfill");
+    assert_eq!(st.h_cpu.len(), 3, "stub live points stay visible while reconnecting");
+    send_host_greeting(&mut st, &mut p2, "rpi4-hermes", Some(190), now + 3);
+    let (s, e, step) = recv_query(&mut p2).expect("retry full query");
+    assert!(e - s >= (HIST as i64 - 1) * step as i64);
+    send_history(&mut st, &mut p2, s, e, step, 190);
+    assert_eq!(st.h_cpu.len(), HIST);
+    assert_eq!(st.h_cpu.at(HIST, 0), Some(19.0));
+    assert!(st.hist_upto.is_some());
+
+    // Part B: timed-out initial prefill + post-timeout live ticks + zoom query + late prefill reply.
+    st.cache[1] = None;
+    st.loaded = None;
+    st.host_i = 1;
+    let (mut p3, since3) = attach_host_pipe(&mut st);
+    assert!(since3.is_none());
+    send_host_greeting(&mut st, &mut p3, "rpi4-hermes", Some(220), now + 10);
+    let (s, e, step) = recv_query(&mut p3).expect("initial query before timeout");
+    st.timeout_prefill();
+    assert!(st.prefill.is_none());
+    assert!(st.late_prefill.is_some());
+    assert_eq!(st.h_cpu.len(), 1);
+
+    // Two newer live ticks arrive after the timeout before the late C returns.
+    for (dt, val) in [(11, 770i32), (12, 880i32)] {
+        let mut lf = Vec::new();
+        proto::live_frame(&mut lf, (now + dt) * 1000, [val, val].into_iter());
+        p3.send(&lf).unwrap();
+        assert!(matches!(st.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
+        st.drain_frames();
+    }
+    assert_eq!(st.h_cpu.len(), 3);
+
+    // User zooms to 1h while the slow prefill query is still on the wire.
+    st.on_keys(b"-");
+    assert_eq!(st.mode, Mode::H1);
+    st.refresh_zoom(100);
+    let (zs, ze, zstep) = recv_query(&mut p3).expect("zoom query");
+
+    // Late prefill reply arrives first: rescues live history, preserves the
+    // 3 post-query live samples at the tail, and leaves st.z untouched!
+    send_history(&mut st, &mut p3, s, e, step, 330);
+    assert_eq!(st.z.n, 0, "late prefill reply must never clobber zoom state");
+    assert_eq!(st.h_cpu.len(), HIST, "late prefill reply still backfills live history");
+    assert_eq!(st.h_cpu.at(HIST, 0), Some(33.0));
+    assert_eq!(st.h_cpu.at(HIST, HIST - 3), Some(22.0));
+    assert_eq!(st.h_cpu.at(HIST, HIST - 2), Some(77.0));
+    assert_eq!(st.h_cpu.at(HIST, HIST - 1), Some(88.0));
+    let c0 = &st.tracks.hist[st.tracks.find("c.0").unwrap()];
+    assert_eq!(c0.at(HIST, HIST - 1), Some(88.0));
+    assert!(st.hist_upto.is_some());
+    assert!(st.late_prefill.is_none());
+
+    // Actual zoom reply arrives next and populates st.z cleanly.
+    send_history(&mut st, &mut p3, zs, ze, zstep, 550);
+    assert!(st.z.n > 0);
+    assert_eq!(st.z.cpu[0], 55.0);
+
+    // Part C: failed gap prefill on an already-cached full-ring host must NOT
+    // advance hist_upto via pend_live/live ticks or the full-ring fallback.
+    let gap_t = now - 60;
+    st.mode = Mode::Live;
+    st.hist_upto = Some(gap_t);
+    st.cached_at = gap_t;
+    st.host_i = 0;
+    st.switch_state();
+    st.host_i = 1;
+    let (mut p4, since4) = attach_host_pipe(&mut st);
+    assert_eq!(since4, Some(gap_t));
+    assert_eq!(st.h_cpu.len(), HIST);
+    send_host_greeting(&mut st, &mut p4, "rpi4-hermes", Some(410), now + 20);
+    assert!(recv_query(&mut p4).is_some());
+    p4.send(&err_f).unwrap();
+    assert!(matches!(st.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
+    st.drain_frames();
+    assert!(st.hist_upto.is_none(), "failed gap prefill must not advance hist_upto");
+    assert_eq!(st.h_cpu.len(), HIST, "existing 600-point ring stays visible");
+
+    // Additional live tick + switching away/back must still require a clean
+    // full backfill to repair the gap (pre-gap samples must not trigger full-ring fallback).
+    let mut lf = Vec::new();
+    proto::live_frame(&mut lf, (now + 21) * 1000, [420, 420].into_iter());
+    p4.send(&lf).unwrap();
+    assert!(matches!(st.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
+    st.drain_frames();
+    assert!(st.hist_upto.is_none());
+
+    st.host_i = 0;
+    st.switch_state();
+    st.host_i = 1;
+    let (mut p5, since5) = attach_host_pipe(&mut st);
+    assert!(since5.is_none(), "revisiting after failed gap prefill must repair via full backfill");
+    send_host_greeting(&mut st, &mut p5, "rpi4-hermes", Some(430), now + 22);
+    let (rs, re, rstep) = recv_query(&mut p5).expect("full repair query");
+    assert!(re - rs >= (HIST as i64 - 1) * rstep as i64);
+    send_history(&mut st, &mut p5, rs, re, rstep, 430);
+    assert_eq!(st.h_cpu.len(), HIST);
+    assert!(st.hist_upto.is_some());
+}
+
+/// Hosts past `MAX_CACHED` still keep their live history cache, and switching
+/// to another host clears stale reconnect timers and previous host zoom data.
+#[test]
+fn host_cache_scales_past_max_cached_and_clears_stale_reconnect_and_zoom_on_switch() {
+    let cfg = Config::default();
+    let mut st = State::new(&cfg);
+    for i in 0..12 {
+        st.hosts.push(Host { name: format!("h{i}"), addr: format!("h{i}:9100"), token: String::new() });
+    }
+    let now = sys::now();
+
+    // Load host 11 (> MAX_CACHED = 10) with full history.
+    st.host_i = 11;
+    let (mut p11, _) = attach_host_pipe(&mut st);
+    send_host_greeting(&mut st, &mut p11, "h11", Some(330), now);
+    let (s, e, step) = recv_query(&mut p11).unwrap();
+    send_history(&mut st, &mut p11, s, e, step, 330);
+    assert_eq!(st.h_cpu.len(), HIST);
+
+    // Switch to host 1, simulate a failed connect + populated zoom state.
+    st.host_i = 1;
+    st.switch_state();
+    st.connect_failed();
+    st.z.n = 25;
+    assert!(st.reconnect_at_ns != 0 && st.backoff_ms != 0);
+
+    // Switch to host 11: stale reconnect timer and zoom buffer are cleared,
+    // and host 11's 600-point live history is restored intact!
+    st.host_i = 11;
+    let since11 = st.switch_state();
+    assert_eq!(st.reconnect_at_ns, 0);
+    assert_eq!(st.backoff_ms, 0);
+    assert_eq!(st.z.n, 0);
+    assert!(since11.is_some(), "host 11 must be cached past MAX_CACHED");
+    assert_eq!(st.h_cpu.len(), HIST);
+    assert_eq!(st.h_cpu.at(HIST, 0), Some(33.0));
+}

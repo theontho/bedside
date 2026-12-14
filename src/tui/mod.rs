@@ -215,6 +215,16 @@ pub(crate) struct State<'c> {
     pend_live: Vec<u8>,
     /// history being filled in after connecting (see `start_prefill`)
     prefill: Option<Prefill>,
+    /// a timed-out prefill query still in flight on `conn`, so its late
+    /// `COMPACT`/`ERR` answer does not clobber zoom state
+    late_prefill: Option<LatePrefill>,
+    /// Wall time (Unix seconds) through which the loaded host's live `Hist`
+    /// rings hold completed history (`None` until initial backfill succeeds
+    /// or `HIST` contiguous live samples replace any incomplete/gapped ring).
+    hist_upto: Option<i64>,
+    /// Contiguous live samples pushed since `hist_upto` became `None`
+    /// (tracks when all pre-gap/incomplete slots have aged out of the ring).
+    hist_fresh: usize,
     /// Fleet view (f): every host at once over its own connections.
     fleet: Option<Box<fleet::Fleet>>,
     show_fleet: bool,
@@ -364,6 +374,9 @@ impl<'c> State<'c> {
             slow_painted: false,
             pend_live: Vec::new(),
             prefill: None,
+            late_prefill: None,
+            hist_upto: None,
+            hist_fresh: 0,
             fleet: None,
             show_fleet: false,
             want_connect: false,
