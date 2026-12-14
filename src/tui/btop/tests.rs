@@ -1975,3 +1975,121 @@ fn mobile_44x42_help_audit() {
     }
     st.show_help = false;
 }
+
+#[test]
+fn live_span_indicator_tracks_graph_width_interval_resize_and_zoom() {
+    let mut s = Screen::default();
+    let cfg = Config::default();
+
+    // 1. Narrow/mobile terminal (23x20, bare mode): graph_w = 23 -> 46 braille samples, 23 block samples.
+    let mut st = fake_state(&cfg, false);
+    st.info.set(format!("{}interval=1\n", st.info.as_str()).as_bytes());
+    s.resize(23, 20);
+    s.clear();
+    s.clipped = 0;
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    assert!(screen_lines(&s)[0].contains("┐live 46s┌"), "23x20 1s braille:\n{}", screen_lines(&s)[0]);
+
+    // Switching graph symbol to Block halves sample count -> 23s.
+    st.look.update_opts(|o| o.graph_symbol = graph::Symbol::Block);
+    s.clear();
+    st.draw(&mut s);
+    assert!(screen_lines(&s)[0].contains("┐live 23s┌"), "23x20 1s block:\n{}", screen_lines(&s)[0]);
+    st.look.update_opts(|o| o.graph_symbol = graph::Symbol::Braille);
+
+    // 2. Host intervals: 2s macOS host shows 2x span of 1s Linux host; 0.5s host shows 0.5x span; 0.1s tiny host degrades cleanly.
+    let mut st_mac = fake_state(&cfg, true);
+    st_mac.info.set(format!("{}interval=2\n", st_mac.info.as_str()).as_bytes());
+    s.resize(45, 30);
+    s.clear();
+    st_mac.draw(&mut s);
+    assert!(screen_lines(&s)[0].contains("┐live 3m┌"), "45x30 2s macOS (90 * 2s = 3m):\n{}", screen_lines(&s)[0]);
+
+    let mut st_1s = fake_state(&cfg, false);
+    st_1s.info.set(format!("{}interval=1\n", st_1s.info.as_str()).as_bytes());
+    s.clear();
+    st_1s.draw(&mut s);
+    assert!(screen_lines(&s)[0].contains("┐live 1m30s┌"), "45x30 1s Linux (90 * 1s = 1m30s):\n{}", screen_lines(&s)[0]);
+
+    let mut st_half = fake_state(&cfg, false);
+    st_half.info.set(format!("{}interval=0.5\n", st_half.info.as_str()).as_bytes());
+    s.clear();
+    st_half.draw(&mut s);
+    assert!(screen_lines(&s)[0].contains("┐live 45s┌"), "45x30 0.5s host (90 * 0.5s = 45s):\n{}", screen_lines(&s)[0]);
+
+    // Sub-second 0.1s host: 45 cols block = 45 * 0.1s = 4.5s -> 5s; ultra-tiny 4-sample graph -> <1s.
+    let mut st_fast = fake_state(&cfg, false);
+    st_fast.info.set(format!("{}interval=0.1\n", st_fast.info.as_str()).as_bytes());
+    st_fast.look.update_opts(|o| o.graph_symbol = graph::Symbol::Block);
+    s.resize(45, 30);
+    s.clear();
+    st_fast.draw(&mut s);
+    assert!(screen_lines(&s)[0].contains("┐live 5s┌"), "45x30 0.1s block:\n{}", screen_lines(&s)[0]);
+    assert_eq!(&*crate::tui::live_span_str(4 * 100), "<1s");
+
+    // 3. Fallback when info omits interval: uses cfg.interval (and 1000ms default).
+    let cfg_2s = Config { interval: 2, ..Config::default() };
+    let mut st_cfg = fake_state(&cfg_2s, false);
+    s.resize(23, 20);
+    s.clear();
+    st_cfg.draw(&mut s);
+    assert!(screen_lines(&s)[0].contains("┐live 1m32s┌"), "cfg.interval=2 fallback (46 * 2s = 1m32s):\n{}", screen_lines(&s)[0]);
+
+    // 4. Desktop widths & resize: verify exact rendered graph_w * 2 * interval, and wider terminal -> larger span.
+    let mut spans_ms = Vec::new();
+    for (w, h) in [(45, 30), (100, 30), (160, 50), (220, 60)] {
+        s.resize(w, h);
+        s.clear();
+        s.clipped = 0;
+        st_1s.draw(&mut s);
+        assert_eq!(s.clipped, 0, "{w}x{h}");
+        let lines = screen_lines(&s);
+        let top = &lines[0];
+        let p = plan_with(w, h, st_1s.box_opts(st_1s.has_power()));
+        let narrow = p.kind == Kind::Narrow || (p.kind == Kind::Strip && p.cpu.w < 90);
+        let graph_w = if narrow {
+            if w < BARE_BELOW && p.kind == Kind::Narrow { p.cpu.w } else { p.cpu.w - 2 }
+        } else {
+            // Find the inner core panel's left border ('╭') inside the CPU box body to confirm actual rendered graph_w.
+            let panel_x = (1..p.cpu.h - 1).find_map(|y| lines[y].chars().skip(1).position(|c| c == '╭').map(|dx| 1 + dx)).expect("core panel border");
+            panel_x - 1
+        };
+        let ms = (graph_w * 2) as u64 * 1000;
+        let want = format!("┐live {}┌", crate::tui::live_span_str(ms));
+        assert!(top.contains(&want), "expected {want} (graph_w={graph_w}) at {w}x{h}:\n{top}");
+        spans_ms.push(ms);
+    }
+    assert!(spans_ms.windows(2).all(|w| w[0] < w[1]), "wider terminals must increase live span: {spans_ms:?}");
+
+    // Resizing back down updates the displayed live span immediately.
+    s.resize(23, 20);
+    s.clear();
+    st_1s.draw(&mut s);
+    assert!(screen_lines(&s)[0].contains("┐live 46s┌"), "resized back to 23x20:\n{}", screen_lines(&s)[0]);
+
+    // 5. Ultra-tiny terminal (16x6): never overflows or overwrites '¹cpu', degrades cleanly.
+    s.resize(16, 6);
+    s.clear();
+    s.clipped = 0;
+    st_1s.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let tiny_top = &screen_lines(&s)[0];
+    assert!(tiny_top.contains("┐¹cpu┌"), "16x6 keeps ¹cpu intact: {tiny_top}");
+    assert!(tiny_top.contains("┐32s┌"), "16x6 degrades 'live 32s' -> '32s': {tiny_top}");
+
+    // 6. Zoomed mode preserves `zoom <window>` unchanged, and returning to Live restores `live <span...>`.
+    s.resize(160, 50);
+    st_1s.mode = Mode::H1;
+    st_1s.z.n = 10;
+    st_1s.z.cpu[..10].fill(25.0);
+    s.clear();
+    st_1s.draw(&mut s);
+    assert!(screen_lines(&s)[0].contains("┐zoom 1h┌"), "zoomed top-right unchanged:\n{}", screen_lines(&s)[0]);
+
+    st_1s.mode = Mode::Live;
+    s.clear();
+    st_1s.draw(&mut s);
+    assert!(!screen_lines(&s)[0].contains("zoom 1h"));
+    assert!(screen_lines(&s)[0].contains("┐live "), "back to live:\n{}", screen_lines(&s)[0]);
+}
