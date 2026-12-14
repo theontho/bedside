@@ -217,20 +217,17 @@ fn cpu_panel_layout(st: &State, cx: &Ctx, in_r: Rect, nc: usize, gr: &[GpuRow], 
 }
 
 fn live_interval_ms(st: &State, cx: &Ctx) -> u64 {
-    if st.local.is_some() && cx.o.update_ms > 0 {
-        return u64::from(cx.o.update_ms);
+    if st.local.is_some() {
+        return if cx.o.update_ms > 0 { u64::from(cx.o.update_ms) } else { u64::from(st.interval_s.max(1)) * 1000 };
     }
     if let Some(ms) = st.info.num("interval_ms").filter(|&v| v > 0.0) {
-        return (ms.round() as u64).clamp(1, 3_600_000);
+        return (ms.round() as u64).clamp(1000, 3_600_000);
     }
     if let Some(secs) = st.info.num("interval").filter(|&v| v > 0.0) {
-        return ((secs * 1000.0).round() as u64).clamp(1, 3_600_000);
+        return ((secs * 1000.0).round() as u64).clamp(1000, 3_600_000);
     }
-    if st.interval_s > 0 && (st.interval_s != 1 || st.cfg.subsec_ms == 0) {
+    if st.interval_s > 0 {
         return u64::from(st.interval_s) * 1000;
-    }
-    if st.cfg.subsec_ms > 0 {
-        return u64::from(st.cfg.subsec_ms);
     }
     u64::from(st.cfg.interval.max(1)) * 1000
 }

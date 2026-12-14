@@ -2012,20 +2012,55 @@ fn live_span_indicator_tracks_graph_width_interval_resize_and_zoom() {
     st_1s.draw(&mut s);
     assert!(screen_lines(&s)[0].contains("┐live 1m30s┌"), "45x30 1s Linux (90 * 1s = 1m30s):\n{}", screen_lines(&s)[0]);
 
+    // Sub-second daemon (`interval=0.5`): `State::on_live` retains 1 graph point/s, so 90 points span 1m30s (even with `interval_ms=500`).
     let mut st_half = fake_state(&cfg, false);
     st_half.info.set(format!("{}interval=0.5\n", st_half.info.as_str()).as_bytes());
+    st_half.h_cpu.clear();
+    st_half.last_t = 0;
+    let base_s = sys::now() - 10;
+    for ms_off in [0i64, 500, 1000, 1500] {
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&(base_s * 1000 + ms_off).to_le_bytes());
+        pkt.extend_from_slice(&(st_half.dir.vals.len() as u16).to_le_bytes());
+        for &v in &st_half.dir.vals {
+            pkt.extend_from_slice(&(v as i32).to_le_bytes());
+        }
+        st_half.on_live(&pkt);
+    }
+    assert_eq!(st_half.h_cpu.len(), 2, "on_live retains one graph point per second for interval<1");
     s.clear();
     st_half.draw(&mut s);
-    assert!(screen_lines(&s)[0].contains("┐live 45s┌"), "45x30 0.5s host (90 * 0.5s = 45s):\n{}", screen_lines(&s)[0]);
+    assert!(screen_lines(&s)[0].contains("┐live 1m30s┌"), "45x30 0.5s daemon retains 1s graph cadence:\n{}", screen_lines(&s)[0]);
+    st_half.info.set(format!("{}interval_ms=500\n", st_half.info.as_str()).as_bytes());
+    s.clear();
+    st_half.draw(&mut s);
+    assert!(screen_lines(&s)[0].contains("┐live 1m30s┌"), "45x30 interval_ms=500 daemon retains 1s graph cadence:\n{}", screen_lines(&s)[0]);
 
-    // Sub-second 0.1s host: 45 cols block = 45 * 0.1s = 4.5s -> 5s; ultra-tiny 4-sample graph -> <1s.
-    let mut st_fast = fake_state(&cfg, false);
-    st_fast.info.set(format!("{}interval=0.1\n", st_fast.info.as_str()).as_bytes());
-    st_fast.look.update_opts(|o| o.graph_symbol = graph::Symbol::Block);
+    // Standalone local mode: `update_ms = 0` uses scheduler's `interval_s` (even if `cfg.subsec_ms` is set),
+    // while `update_ms > 0` (e.g. 500ms / 200ms) samples at `update_ms`.
+    let cfg_subsec = Config { interval: 1, subsec_ms: 500, ..Config::default() };
+    let mut st_local = State::new(&cfg_subsec);
+    st_local.build = crate::sys::Build { dev: false, label: "", bar: "", ..crate::sys::BUILD };
+    st_local.hosts.push(Host { name: "local".into(), addr: "/nonexistent".into(), token: String::new() });
+    st_local.start_local();
+    st_local.local_sample(false);
     s.resize(45, 30);
     s.clear();
-    st_fast.draw(&mut s);
-    assert!(screen_lines(&s)[0].contains("┐live 5s┌"), "45x30 0.1s block:\n{}", screen_lines(&s)[0]);
+    st_local.draw(&mut s);
+    assert!(screen_lines(&s)[0].contains("┐live 1m30s┌"), "local update_ms=0 uses 1s scheduler cadence:\n{}", screen_lines(&s)[0]);
+
+    st_local.look.update_opts(|o| o.update_ms = 500);
+    s.clear();
+    st_local.draw(&mut s);
+    assert!(screen_lines(&s)[0].contains("┐live 45s┌"), "local update_ms=500 -> 0.5x span (90 * 0.5s = 45s):\n{}", screen_lines(&s)[0]);
+
+    st_local.look.update_opts(|o| {
+        o.update_ms = 200;
+        o.graph_symbol = graph::Symbol::Block;
+    });
+    s.clear();
+    st_local.draw(&mut s);
+    assert!(screen_lines(&s)[0].contains("┐live 9s┌"), "local update_ms=200 block (45 * 0.2s = 9s):\n{}", screen_lines(&s)[0]);
     assert_eq!(&*crate::tui::live_span_str(4 * 100), "<1s");
 
     // 3. Fallback when info omits interval: uses cfg.interval (and 1000ms default).
