@@ -1440,6 +1440,12 @@ fn persistent_connection_errors_survive_esc_and_expiry() {
     // A transient notice overlays it briefly, and clearing/expiring restores the connection error.
     st.set_status(format_args!("process CPU%: of one core"));
     assert!(st.status.starts_with("process CPU%:"));
+    // A same-host background retry preserves the active transient notice while updating conn_status.
+    st.loaded = Some(0);
+    st.backoff_ms = 1000;
+    st.switch_state();
+    st.connect_failed();
+    assert!(st.status.starts_with("process CPU%:"), "{}", st.status);
     assert!(st.on_esc());
-    assert!(st.status.contains("reconnecting in"), "{}", st.status);
+    assert!(st.status.contains("retrying in"), "{}", st.status);
 }

@@ -82,6 +82,7 @@ impl<'c> State<'c> {
     /// Nothing of the previous host stays on screen. Returns the restored
     /// snapshot's time, if any.
     pub(super) fn switch_state(&mut self) -> Option<i64> {
+        let same_host = self.loaded == Some(self.host_i);
         let shown = self.info.get("host").is_some().then(|| self.box_opts(self.has_power()));
         self.save_host();
         self.ports.reset();
@@ -110,7 +111,12 @@ impl<'c> State<'c> {
         }
         self.settle_until_ns = if since.is_none() { self.connect_ns + SETTLE_NS } else { 0 };
         self.slow_painted = false;
-        self.clear_all_status();
+        if same_host {
+            // Preserve active transient notices across automatic same-host retries.
+            self.clear_conn_status();
+        } else {
+            self.clear_all_status();
+        }
         since
     }
 
@@ -128,7 +134,7 @@ impl<'c> State<'c> {
     }
 
     /// A connection attempt failed.
-    fn connect_failed(&mut self) {
+    pub(super) fn connect_failed(&mut self) {
         let wait = self.schedule_reconnect();
         let urgent = self.backoff_ms == 1000;
         let h = self.hosts[self.host_i].clone();
