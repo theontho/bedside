@@ -1349,3 +1349,97 @@ fn zooming_asks_once_per_connection_how_far_the_history_goes() {
     st.drain_frames();
     assert_eq!(st.hist_oldest, Some(1_790_000_000));
 }
+
+#[test]
+fn transient_notices_expire_and_clear_on_esc_zoom_or_host_switch() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    fake_panels(&mut st);
+    st.hosts.push(Host { name: "remote".into(), addr: "remote:7777".into(), token: String::new() });
+    let mut s = Screen::default();
+    s.resize(140, 40);
+    // Simulate a 40-day history limit; zooming past 3mo sets "history starts …".
+    let mut text = String::new();
+    let mut c = proto::changes::Changes::default();
+    c.history_oldest = [Some(sys::now() - 40 * 86400), None, None];
+    proto::changes::write(&mut text, &c);
+    st.on_changes(text.as_bytes());
+    let trigger_zoom_notice = |st: &mut State| {
+        st.mode = Mode::Mo3;
+        st.on_keys(b"-");
+        assert!(st.status.starts_with("history starts ") && st.status.ends_with("(40d): 3mo shows all of it"), "{}", st.status);
+    };
+
+    // 1. Auto-expiry restores the bottom keybinding guide even without keys.
+    trigger_zoom_notice(&mut st);
+    st.draw(&mut s);
+    let foot = screen_row(&s, s.h - 1);
+    assert!(foot.contains("history starts "), "{foot}");
+    assert!(!foot.contains("q quits"), "{foot}");
+    assert!(!st.expire_notice(st.status_until_ns.saturating_sub(1)));
+    assert!(st.expire_notice(st.status_until_ns));
+    assert!(st.status.is_empty());
+    st.draw(&mut s);
+    let foot = screen_row(&s, s.h - 1);
+    assert!(foot.contains("q quits") && foot.contains("? help"), "{foot}");
+
+    // 2. Pressing Esc (when no overlay/filter consumes it first) clears the notice immediately.
+    trigger_zoom_notice(&mut st);
+    st.draw(&mut s);
+    assert!(st.pv.want_procs, "process panel active by default");
+    // An overlay consumes Esc first, leaving the notice until a bare Esc arrives.
+    st.show_help = true;
+    st.on_keys(b"\x1b");
+    st.key_pend_ns = st.key_pend_ns.saturating_sub(2 * input::ESC_JOIN_NS);
+    assert!(st.take_lone_esc());
+    assert!(!st.show_help && !st.status.is_empty());
+    // Bare Esc now clears the active notice immediately.
+    st.on_keys(b"\x1b");
+    st.key_pend_ns = st.key_pend_ns.saturating_sub(2 * input::ESC_JOIN_NS);
+    assert!(st.take_lone_esc());
+    assert!(st.status.is_empty());
+    st.draw(&mut s);
+    assert!(screen_row(&s, s.h - 1).contains("q quits"));
+
+    // 3. Zooming back in (+) or returning to Live (L) clears stale zoom notices immediately.
+    trigger_zoom_notice(&mut st);
+    st.on_keys(b"+");
+    assert_eq!(st.mode, Mode::Mo1);
+    assert!(st.status.is_empty());
+
+    trigger_zoom_notice(&mut st);
+    st.on_keys(b"L");
+    assert_eq!(st.mode, Mode::Live);
+    assert!(st.status.is_empty());
+
+    // 4. Switching hosts clears stale notices immediately.
+    trigger_zoom_notice(&mut st);
+    st.on_keys(b"\t");
+    assert_eq!(st.host_i, 1);
+    assert!(st.status.is_empty());
+
+    // 5. Other transient notices (e.g. toggling per-core CPU%) also expire and clear on Esc.
+    st.on_keys(b"C");
+    assert!(st.status.starts_with("process CPU%:"), "{}", st.status);
+    assert!(st.on_esc());
+    assert!(st.status.is_empty());
+}
+
+#[test]
+fn persistent_connection_errors_survive_esc_and_expiry() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    st.conn_lost("closed");
+    assert!(st.status.contains("reconnecting in"), "{}", st.status);
+    assert_eq!(st.status_until_ns, 0);
+    // Neither time nor Esc clears a genuine connection error.
+    assert!(!st.expire_notice(u64::MAX));
+    assert!(!st.on_esc());
+    assert!(st.status.contains("reconnecting in"), "{}", st.status);
+
+    // A transient notice overlays it briefly, and clearing/expiring restores the connection error.
+    st.set_status(format_args!("process CPU%: of one core"));
+    assert!(st.status.starts_with("process CPU%:"));
+    assert!(st.on_esc());
+    assert!(st.status.contains("reconnecting in"), "{}", st.status);
+}

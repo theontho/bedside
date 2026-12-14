@@ -102,8 +102,14 @@ impl App<'_> {
                 }
             }
             // after the history fill-in: its answer is the next result frame
-            if self.st.mode != Mode::Live && self.st.prefill.is_none() && (self.st.z_dirty || sys::mono_ns() - self.st.z_last_ns > 30_000_000_000) {
+            if self.st.mode != Mode::Live
+                && self.st.prefill.is_none()
+                && (self.st.z_dirty || (self.st.conn.is_some() && sys::mono_ns().saturating_sub(self.st.z_last_ns) > 30_000_000_000))
+            {
                 self.st.refresh_zoom(self.scr.w);
+            }
+            if self.st.expire_notice(sys::mono_ns()) {
+                dirty = true;
             }
             if !self.st.have_data && self.st.conn.is_some() && !self.st.slow_painted && sys::mono_ns().saturating_sub(self.st.connect_ns) > 10_000_000_000 {
                 self.st.slow_painted = true; // "still waiting for data from …"
@@ -206,7 +212,14 @@ impl App<'_> {
                 let left = (self.st.key_pend_ns + input::ESC_JOIN_NS).saturating_sub(sys::mono_ns());
                 timeout = timeout.min((left / 1_000_000) as i32 + 1);
             }
+            if self.st.status_until_ns != 0 {
+                let left = self.st.status_until_ns.saturating_sub(sys::mono_ns());
+                timeout = timeout.min((left / 1_000_000).min(i32::MAX as u64 - 1) as i32 + 1);
+            }
             poll_fds(&mut pfds, timeout);
+            if self.st.expire_notice(sys::mono_ns()) {
+                dirty = true;
+            }
             if self.finish_connect() {
                 dirty = true;
             }

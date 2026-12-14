@@ -101,6 +101,21 @@ const MAX_GPUS: usize = 4;
 
 const MAX_CACHED: usize = 10;
 
+/// How long transient notices replace the bottom guide before auto-expiring.
+pub(super) const NOTICE_TTL_NS: u64 = 5_000_000_000;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) enum StatusKind {
+    #[default]
+    None,
+    /// Transient notice (auto-expires after `NOTICE_TTL_NS`, cleared by Esc).
+    Notice,
+    /// Transient zoom-history notice (also cleared on zoom or host change).
+    ZoomNotice,
+    /// Persistent connection/error status (never auto-expires or clears on Esc).
+    Conn,
+}
+
 pub(crate) const BLOCKS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
 /// Everything but the screen, so drawing can borrow state and screen apart.
@@ -130,6 +145,9 @@ pub(crate) struct State<'c> {
     hist_asked: bool,
     last_t: i64,
     status: String,
+    status_kind: StatusKind,
+    status_until_ns: u64,
+    conn_status: String,
     /// `b`: the listening sockets; their answers also feed the process
     /// detail card's ports line
     show_ports: bool,
@@ -308,6 +326,9 @@ impl<'c> State<'c> {
             hist_asked: false,
             last_t: 0,
             status: String::new(),
+            status_kind: StatusKind::None,
+            status_until_ns: 0,
+            conn_status: String::new(),
             show_ports: false,
             ports: portsview::View::default(),
             ports_local: None,
@@ -375,9 +396,74 @@ impl<'c> State<'c> {
         }
     }
 
-    fn set_status(&mut self, args: std::fmt::Arguments) {
+    fn set_notice_kind(&mut self, kind: StatusKind, args: std::fmt::Arguments) {
         // cut with "…" past STATUS_MAX bytes, so a long path cannot flood the line
         self.status = fmt_cut(STATUS_MAX, args);
+        self.status_kind = kind;
+        self.status_until_ns = sys::mono_ns().saturating_add(NOTICE_TTL_NS);
+    }
+
+    fn set_status(&mut self, args: std::fmt::Arguments) {
+        self.set_notice_kind(StatusKind::Notice, args);
+    }
+
+    fn set_zoom_status(&mut self, args: std::fmt::Arguments) {
+        self.set_notice_kind(StatusKind::ZoomNotice, args);
+    }
+
+    /// Persistent connection/error status. Background retries avoid clobbering
+    /// an active transient notice; it surfaces once the notice expires or is
+    /// dismissed.
+    fn set_conn_status(&mut self, urgent: bool, args: std::fmt::Arguments) {
+        self.conn_status = fmt_cut(STATUS_MAX, args);
+        if urgent || !matches!(self.status_kind, StatusKind::Notice | StatusKind::ZoomNotice) {
+            self.status.clone_from(&self.conn_status);
+            self.status_kind = StatusKind::Conn;
+            self.status_until_ns = 0;
+        }
+    }
+
+    pub(super) fn clear_notice(&mut self) -> bool {
+        if !matches!(self.status_kind, StatusKind::Notice | StatusKind::ZoomNotice) {
+            return false;
+        }
+        self.status_until_ns = 0;
+        if self.conn_status.is_empty() {
+            self.status.clear();
+            self.status_kind = StatusKind::None;
+        } else {
+            self.status.clone_from(&self.conn_status);
+            self.status_kind = StatusKind::Conn;
+        }
+        true
+    }
+
+    pub(super) fn clear_zoom_notice(&mut self) -> bool {
+        if self.status_kind == StatusKind::ZoomNotice { self.clear_notice() } else { false }
+    }
+
+    pub(super) fn clear_conn_status(&mut self) {
+        self.conn_status.clear();
+        if self.status_kind == StatusKind::Conn {
+            self.status.clear();
+            self.status_kind = StatusKind::None;
+            self.status_until_ns = 0;
+        }
+    }
+
+    pub(super) fn clear_all_status(&mut self) {
+        self.status.clear();
+        self.conn_status.clear();
+        self.status_kind = StatusKind::None;
+        self.status_until_ns = 0;
+    }
+
+    pub(super) fn expire_notice(&mut self, now_ns: u64) -> bool {
+        if matches!(self.status_kind, StatusKind::Notice | StatusKind::ZoomNotice) && self.status_until_ns != 0 && now_ns >= self.status_until_ns {
+            self.clear_notice()
+        } else {
+            false
+        }
     }
 
     /// Whether the current host's directory advertises any power series.

@@ -110,7 +110,7 @@ impl<'c> State<'c> {
         }
         self.settle_until_ns = if since.is_none() { self.connect_ns + SETTLE_NS } else { 0 };
         self.slow_painted = false;
-        self.status.clear();
+        self.clear_all_status();
         since
     }
 
@@ -124,22 +124,23 @@ impl<'c> State<'c> {
     pub(super) fn conn_lost(&mut self, why: &str) {
         self.conn = None;
         let wait = self.schedule_reconnect();
-        self.set_status(format_args!("daemon connection {why}; reconnecting in {wait}s (r now)"));
+        self.set_conn_status(true, format_args!("daemon connection {why}; reconnecting in {wait}s (r now)"));
     }
 
     /// A connection attempt failed.
     fn connect_failed(&mut self) {
         let wait = self.schedule_reconnect();
+        let urgent = self.backoff_ms == 1000;
         let h = self.hosts[self.host_i].clone();
         if self.host_i == 0 {
             self.start_local();
             let addr = if self.privacy >= 1 { "this host" } else { &h.addr };
-            self.set_status(format_args!("no daemon on {addr}: sampling locally, retrying in {wait}s"));
+            self.set_conn_status(urgent, format_args!("no daemon on {addr}: sampling locally, retrying in {wait}s"));
         } else if self.privacy >= 1 {
             let name = self.host_name().into_owned();
-            self.set_status(format_args!("cannot connect to {name}; retrying in {wait}s (r now)"));
+            self.set_conn_status(urgent, format_args!("cannot connect to {name}; retrying in {wait}s (r now)"));
         } else {
-            self.set_status(format_args!("cannot connect to {} ({}); retrying in {wait}s (r now)", h.name, h.addr));
+            self.set_conn_status(urgent, format_args!("cannot connect to {} ({}); retrying in {wait}s (r now)", h.name, h.addr));
             if !self.have_data {
                 self.info.set(b"");
                 self.dir.clear();
@@ -154,7 +155,7 @@ impl<'c> State<'c> {
         self.reconnect_at_ns = 0;
         self.backoff_ms = 0;
         let name = self.host_name().into_owned();
-        self.set_status(format_args!("auth failed for {name}: {why} (r retries)"));
+        self.set_conn_status(true, format_args!("auth failed for {name}: {why} (r retries)"));
         if !self.have_data {
             self.info.set(b"");
             self.dir.clear();
@@ -169,7 +170,7 @@ impl<'c> State<'c> {
         self.reconnect_at_ns = 0;
         self.backoff_ms = 0;
         let name = self.host_name().into_owned();
-        self.set_status(format_args!("{name}: {e} (r retries)"));
+        self.set_conn_status(true, format_args!("{name}: {e} (r retries)"));
         // sampling here while no daemon answered: one does now, so stop
         // and say which to upgrade
         if self.local.take().is_some() {
@@ -187,7 +188,7 @@ impl<'c> State<'c> {
     /// A retry after a lost or failed connection (the status line says so):
     /// keep saying it until data arrives, not a plain "loading…".
     fn is_retry(&self) -> bool {
-        !self.status.is_empty() && self.loaded == Some(self.host_i)
+        !self.conn_status.is_empty() && self.loaded == Some(self.host_i)
     }
 
     /// Subscribe on a fresh connection.
@@ -205,11 +206,11 @@ impl<'c> State<'c> {
         proto::empty_frame(&mut b, proto::req::SUBSCRIBE);
         let _ = cn.send(&b);
         self.conn = Some(cn);
-        self.status.clear();
+        self.clear_all_status();
         self.await_live = retry;
         if retry {
             let host = self.host_name().into_owned();
-            self.set_status(format_args!("reconnected; waiting for data from {host}…"));
+            self.set_conn_status(true, format_args!("reconnected; waiting for data from {host}…"));
         }
         self.pend_live.clear();
     }
@@ -435,7 +436,7 @@ impl<'c> State<'c> {
             self.cached_at = 0;
             if self.await_live {
                 self.await_live = false;
-                self.status.clear();
+                self.clear_conn_status();
             }
         }
         self.pend_live.clear();
@@ -453,7 +454,7 @@ impl<'c> State<'c> {
             self.cached_at = 0;
             if self.await_live {
                 self.await_live = false;
-                self.status.clear();
+                self.clear_conn_status();
             }
             if !again {
                 self.push_hist();
