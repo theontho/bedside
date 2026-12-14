@@ -224,7 +224,7 @@ impl App<'_> {
                 dirty = true;
             }
             if self.st.prefill.as_ref().is_some_and(|pf| sys::mono_ns().saturating_sub(pf.at_ns) > self.st.prefill_ns) {
-                self.st.end_prefill();
+                self.st.timeout_prefill();
                 dirty = true;
             }
             if self.st.take_lone_esc() {

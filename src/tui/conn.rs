@@ -15,6 +15,9 @@ pub(super) struct Local {
 /// State of a host switched away from, restored on return within the TTL.
 pub(super) struct HostCache {
     saved: i64,
+    /// Wall time through which `h_*`/`tracks.hist` hold completed history
+    /// (`None` when initial backfill never completed).
+    hist_upto: Option<i64>,
     last_t: i64,
     interval_s: u32,
     dir: Dir,
@@ -30,15 +33,39 @@ pub(super) struct HostCache {
 }
 
 impl<'c> State<'c> {
+    fn clear_hists(&mut self) {
+        self.h_cpu.clear();
+        self.h_gpu.iter_mut().for_each(Hist::clear);
+        self.h_watts.clear();
+        self.h_rx.clear();
+        self.h_tx.clear();
+        self.h_ram.clear();
+        for h in &mut self.tracks.hist {
+            h.clear();
+        }
+    }
+
     /// Move the loaded host's state (directory, values, info, histories)
     /// into the cache, leaving the state empty.
     fn save_host(&mut self) {
         let Some(i) = self.loaded.take() else { return };
-        if i >= MAX_CACHED || self.dir.names.is_empty() {
+        if self.dir.names.is_empty() || !self.have_data {
             return;
         }
+        if i >= self.cache.len() {
+            self.cache.resize_with(i + 1, || None);
+        }
+        // Keep the previous snapshot timestamp when no fresh live frame
+        // arrived during this visit (e.g. rapid Tab sweeping across a cached
+        // host before it reconnects), so cache age and TTL stay truthful.
+        let saved = if self.cached_at != 0 { self.cached_at } else { sys::now() };
+        // A ring that filled all HIST points from live samples (or test fixtures)
+        // is already complete; an interrupted or failed initial backfill stays
+        // None so revisiting requests the full history instead of skipping it.
+        let hist_upto = self.hist_upto.or_else(|| (self.h_cpu.len() >= HIST).then_some(saved));
         self.cache[i] = Some(Box::new(HostCache {
-            saved: sys::now(),
+            saved,
+            hist_upto,
             last_t: self.last_t,
             interval_s: self.interval_s,
             dir: std::mem::take(&mut self.dir),
@@ -55,7 +82,9 @@ impl<'c> State<'c> {
     }
 
     /// Restore host `i` from the cache if it is younger than the TTL;
-    /// returns when it was saved (the start of the gap to prefill).
+    /// returns when the snapshot was saved (for the "cached Ns ago" label).
+    /// `self.hist_upto` is restored separately so an uncompleted initial
+    /// backfill stays `None`.
     fn restore_host(&mut self, i: usize) -> Option<i64> {
         let hc = self.cache.get_mut(i)?.take()?;
         if sys::now() - hc.saved > self.cache_ttl {
@@ -67,6 +96,7 @@ impl<'c> State<'c> {
         self.info = hc.info;
         self.last_t = hc.last_t;
         self.interval_s = hc.interval_s;
+        self.hist_upto = hc.hist_upto;
         self.h_cpu = hc.h_cpu;
         self.h_gpu = hc.h_gpu;
         self.h_watts = hc.h_watts;
@@ -79,37 +109,42 @@ impl<'c> State<'c> {
 
     /// Swap the shown state to host_i: save the old host's, then restore the
     /// new one's from the cache (marked cached) or start empty (loading).
-    /// Nothing of the previous host stays on screen. Returns the restored
-    /// snapshot's time, if any.
+    /// Nothing of the previous host stays on screen. Returns the start of the
+    /// history gap to prefill (`None` when a full live backfill is needed).
     pub(super) fn switch_state(&mut self) -> Option<i64> {
         let same_host = self.loaded == Some(self.host_i);
         let shown = self.info.get("host").is_some().then(|| self.box_opts(self.has_power()));
         self.save_host();
+        self.prefill = None;
+        self.late_prefill = None;
+        self.pend_live.clear();
         self.ports.reset();
         self.pv.reset();
-        let since = self.restore_host(self.host_i);
-        self.cached_at = since.unwrap_or(0);
-        if since.is_none() {
-            self.h_cpu.clear();
-            self.h_gpu.iter_mut().for_each(Hist::clear);
-            self.h_watts.clear();
-            self.h_rx.clear();
-            self.h_tx.clear();
-            self.h_ram.clear();
+        let restored = self.restore_host(self.host_i);
+        self.cached_at = restored.unwrap_or(0);
+        if restored.is_none() {
+            self.clear_hists();
             self.tracks.clear();
             // a fresh directory comes with the subscription
             self.dir.clear();
             self.info.set(b"");
             self.last_t = 0;
+            self.hist_upto = None;
         }
         self.loaded = Some(self.host_i);
         self.z_dirty = true;
-        self.have_data = since.is_some();
+        if !same_host {
+            self.local = None;
+            self.z.n = 0;
+            self.reconnect_at_ns = 0;
+            self.backoff_ms = 0;
+        }
+        self.have_data = restored.is_some();
         self.connect_ns = sys::mono_ns();
-        if since.is_none() {
+        if restored.is_none() {
             self.layout_hint = shown.or(self.layout_hint);
         }
-        self.settle_until_ns = if since.is_none() { self.connect_ns + SETTLE_NS } else { 0 };
+        self.settle_until_ns = if restored.is_none() { self.connect_ns + SETTLE_NS } else { 0 };
         self.slow_painted = false;
         if same_host {
             // Preserve active transient notices across automatic same-host retries.
@@ -117,7 +152,7 @@ impl<'c> State<'c> {
         } else {
             self.clear_all_status();
         }
-        since
+        self.hist_upto
     }
 
     /// Arm the next reconnection attempt; returns the wait in seconds.
@@ -198,7 +233,7 @@ impl<'c> State<'c> {
     }
 
     /// Subscribe on a fresh connection.
-    fn connected(&mut self, mut cn: Conn, retry: bool) {
+    pub(super) fn connected(&mut self, mut cn: Conn, retry: bool) {
         self.auth_err = None;
         self.version_err = None;
         self.reconnect_at_ns = 0;
@@ -219,6 +254,7 @@ impl<'c> State<'c> {
             self.set_conn_status(true, format_args!("reconnected; waiting for data from {host}…"));
         }
         self.pend_live.clear();
+        self.late_prefill = None;
     }
 
     /// Without a terminal (dump, tests): the whole connect sequence.
@@ -245,7 +281,7 @@ impl<'c> State<'c> {
                         Ok(Fill::WouldBlock) => {}
                     }
                 }
-                self.end_prefill();
+                self.timeout_prefill();
             }
             Err(ConnError::Auth(why)) => self.auth_failed(proto::why(&why)),
             Err(e @ ConnError::Version { .. }) => self.wrong_version(&e),
@@ -301,6 +337,7 @@ impl<'c> State<'c> {
             *slot = v;
         }
         self.have_data = true;
+        self.cached_at = 0;
         self.last_t = l.sample.t;
         self.live_n += 1;
         self.push_hist();
@@ -329,13 +366,13 @@ impl<'c> State<'c> {
     /// meanwhile show their numbers at once; their graph points are held so
     /// the history stays in time order.
     pub(super) fn start_prefill(&mut self, since: Option<i64>) {
-        self.prefill = Some(Prefill { since, sent: false, info: false, at_ns: sys::mono_ns() });
+        self.prefill = Some(Prefill { since, info: false, dir: false, sent: false, end: 0, at_ns: sys::mono_ns() });
     }
 
     /// Send the history query once info and directory are in.
     fn prefill_step(&mut self) {
         let Some(pf) = self.prefill.as_ref() else { return };
-        if pf.sent || !pf.info || self.dir.names.is_empty() {
+        if pf.sent || !pf.info || !pf.dir || self.dir.names.is_empty() {
             return;
         }
         let since = pf.since;
@@ -355,12 +392,24 @@ impl<'c> State<'c> {
         }
         if let Some(pf) = self.prefill.as_mut() {
             pf.sent = true;
+            pf.end = now;
         }
     }
 
-    /// The history query's answer.
-    fn prefill_answer(&mut self, payload: &[u8]) {
+    /// Apply a decoded history prefill reply to the live rings.
+    fn apply_prefill_frame(&mut self, full: bool, end: i64, payload: &[u8]) {
         if let Ok(f) = proto::decode_history(payload) {
+            let has_any = f.series.iter().any(|sr| (0..f.nb as usize).any(|k| sr.avg(k).is_some()));
+            if full {
+                if has_any {
+                    self.clear_hists();
+                } else if self.h_cpu.len() > 0 {
+                    // Keep any live samples already collected rather than
+                    // overwriting them with an all-empty history answer.
+                    self.hist_upto = Some(end);
+                    return;
+                }
+            }
             for i in 0..f.nb as usize {
                 let look = f.at(i);
                 let d = self.derive(&look);
@@ -377,6 +426,24 @@ impl<'c> State<'c> {
                     self.have_data = true;
                 }
             }
+            self.hist_upto = Some(end);
+        }
+    }
+
+    /// The history query's answer.
+    fn prefill_answer(&mut self, payload: &[u8]) {
+        let (full, end) = self.prefill.as_ref().map_or((false, sys::now()), |pf| (pf.since.is_none(), pf.end));
+        self.apply_prefill_frame(full, end, payload);
+        self.end_prefill();
+    }
+
+    /// Timed out waiting for the history fill-in: let live ticks plot at once,
+    /// and remember an in-flight query so its late answer does not clobber zoom.
+    pub(super) fn timeout_prefill(&mut self) {
+        if let Some(pf) = self.prefill.as_ref()
+            && pf.sent
+        {
+            self.late_prefill = Some(LatePrefill { full: pf.since.is_none(), end: pf.end });
         }
         self.end_prefill();
     }
@@ -396,6 +463,9 @@ impl<'c> State<'c> {
             match ty {
                 resp::DIRECTORY => {
                     self.on_directory(&p);
+                    if let Some(pf) = self.prefill.as_mut() {
+                        pf.dir = true;
+                    }
                     self.prefill_step();
                 }
                 resp::LIVE if self.prefill.is_some() => self.peek_live(&p),
@@ -409,12 +479,23 @@ impl<'c> State<'c> {
                     }
                 }
                 resp::COMPACT if self.prefill.as_ref().is_some_and(|pf| pf.sent) => self.prefill_answer(&p),
+                resp::COMPACT if self.late_prefill.is_some() => {
+                    if let Some(lp) = self.late_prefill.take()
+                        && lp.full
+                        && self.hist_upto.is_none()
+                    {
+                        self.apply_prefill_frame(true, lp.end, &p);
+                    }
+                }
                 resp::COMPACT => self.on_result(&p),
                 resp::LISTENING => self.ports.on_ports(&p),
                 // `t` that the daemon could not answer (no socket table)
                 resp::ERR if self.ports.pending && (p == b"Sys" || p == b"UnknownRequest") => self.ports.on_error(&p),
                 // the history query failed: go on without it
                 resp::ERR if self.prefill.as_ref().is_some_and(|pf| pf.sent) => self.end_prefill(),
+                resp::ERR if self.late_prefill.is_some() => {
+                    self.late_prefill = None;
+                }
                 proto::resp::PROCS => self.pv.on_procs(&p),
                 proto::resp::SENSORS => self.pv.on_sensors(&p),
                 proto::resp::CHANGES => self.on_changes(&p),
@@ -464,6 +545,9 @@ impl<'c> State<'c> {
             }
             if !again {
                 self.push_hist();
+                if self.hist_upto.is_some() || self.h_cpu.len() >= HIST {
+                    self.hist_upto = Some(sys::now());
+                }
             }
         }
     }
@@ -497,7 +581,6 @@ impl App<'_> {
             return self.st.connect_host();
         }
         self.st.conn = None;
-        self.st.prefill = None;
         let retry = self.st.is_retry();
         let since = self.st.switch_state();
         self.st.connecting = true;
@@ -551,9 +634,18 @@ pub(super) struct Prefill {
     since: Option<i64>,
     /// the host's info has arrived
     info: bool,
+    /// the host's directory has arrived on this connection
+    dir: bool,
     /// the query is sent; the next `R`/`C` is its answer
     sent: bool,
+    /// wall-clock end passed to the history query
+    end: i64,
     pub(super) at_ns: u64,
+}
+
+pub(super) struct LatePrefill {
+    full: bool,
+    end: i64,
 }
 
 /// After a switch, how long frames wait for the host's data before an

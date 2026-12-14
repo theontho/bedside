@@ -35,6 +35,9 @@ impl Hist {
         self.len = 0;
         self.head = 0;
     }
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
 }
 
 impl Src for Hist {
