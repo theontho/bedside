@@ -54,7 +54,7 @@ glibc 2.35 or newer) and Windows (x86_64 and ARM), as
 `SHA256SUMS` file. For example, on an Apple silicon Mac:
 
 ```sh
-v=0.3.0 t=aarch64-apple-darwin
+v=0.4.0 t=aarch64-apple-darwin
 curl -LO https://github.com/theontho/bedside/releases/download/v$v/bedside-$v-$t.tar.gz
 curl -LO https://github.com/theontho/bedside/releases/download/v$v/SHA256SUMS
 shasum -a 256 --ignore-missing -c SHA256SUMS     # Linux: sha256sum --ignore-missing -c SHA256SUMS
@@ -66,8 +66,8 @@ Linux targets are `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`;
 the Intel Mac target is `x86_64-apple-darwin`. Windows archives are `.zip`
 files, `bedside-$v-x86_64-pc-windows-msvc.zip` and
 `bedside-$v-aarch64-pc-windows-msvc.zip` (ARM), holding `bedside.exe`; the PowerShell steps
-are below. Each target also has a daemon-only build,
-`bedside-lite-$v-<target>`, less than half the size, for headless machines
+are below. Each target also has a smaller daemon-only build,
+`bedside-lite-$v-<target>`, for headless machines
 watched from elsewhere ([below](#the-daemon-only-build-bedside-lite)).
 Each archive also holds README.md, this file and `contrib/` with the
 service files ([Run the daemon as a user service](#run-the-daemon-as-a-user-service)).
@@ -144,10 +144,10 @@ same `SHA256SUMS`. It is bedside built with
 `--no-default-features --features storage,net`
 (docs/FEATURES.md): the collector and daemon with the on-disk store, the
 local API and the TCP API with token authentication and encryption
-(docs/SECURITY.md, "Encryption"), plus `status`, `reload`, `show`, `tail`,
-`summary`, `export`, `ports`, `fsck`, `token`, `service` and
-`connect --stdio`. It leaves out the TUI and the history collector;
-`bedside --version` says so.
+(docs/SECURITY.md, "Encryption"), plus `status`, `reload`, `storage`,
+`show`, `tail`, `summary`, `export`, `ports`, `fsck`, `token`, `service`,
+`report-issue` and `connect --stdio`. It leaves out the TUI and the
+history collector; `bedside --version` says so.
 
 Use it on a headless machine that you watch from elsewhere, through the
 fleet view, `--host` or `ssh HOST bedside connect --stdio`: a server, a
@@ -160,14 +160,14 @@ same in both):
 
 | Target | full | lite |
 |---|---|---|
-| macOS, Apple silicon | 2.33 | 1.02 |
-| macOS, Intel | 2.75 | 1.17 |
-| Linux, x86_64 | 3.06 | 1.33 |
-| Linux, aarch64 | 2.55 | 1.16 |
-| Windows, x86_64 | 2.73 | 1.02 |
-| Windows, ARM | 2.25 | 0.90 |
+| macOS, Apple silicon | 2.43 | 1.65 |
+| macOS, Intel | 2.91 | 1.96 |
+| Linux, x86_64 | 3.39 | 2.35 |
+| Linux, aarch64 | 2.83 | 1.97 |
+| Windows, x86_64 | 2.96 | 1.95 |
+| Windows, ARM | 2.51 | 1.67 |
 
-(release.yml's build of 0.3.0, rustc 1.96.1; docs/FEATURES.md has more
+(release.yml's build of 0.4.0, rustc 1.96.1; docs/FEATURES.md has more
 feature sets.) Encryption (part of `net`) adds 66 KB on macOS, Apple
 silicon, and 132 KB on Linux, x86_64, to the lite and the full build
 alike (docs/FEATURES.md, "Encryption in `net`").
@@ -205,8 +205,8 @@ history collector (`collector`), for example
 remote viewer. [docs/FEATURES.md](docs/FEATURES.md) lists what each one
 covers and what a daemon without storage keeps.
 
-A build from a git checkout that is not at the release tag (`v0.3.0`) is a
-development build: `bedside --version` says `bedside 0.3.0dev` and, on the
+A build from a git checkout that is not at the release tag (`v0.4.0`) is a
+development build: `bedside --version` says `bedside 0.4.0dev` and, on the
 next line, the branch it was built from (the commit on a detached HEAD);
 the TUI's `?` banner says the same. A build from a release tag, a
 crates.io download or any source tree without `.git` beside `Cargo.toml`
@@ -343,16 +343,18 @@ changes on the Pi itself:
 - **Power:** the Pi 4 has no power sensor, so there are no watts and no
   energy totals.
 
-## All-UID processes and Wi-Fi PHY on macOS (optional)
+## All-UID processes and sockets on macOS (optional)
 
 Without root, macOS restricts `proc_pid_rusage` and `KERN_PROCARGS2` to the
 daemon user's own processes (hiding system daemons like `WindowServer` and
-`kernel_task`), and `/usr/bin/wdutil info` requires root for Wi-Fi PHY
-metrics (`wifi.rssi`, `wifi.noise`, `wifi.rate`). The same limit hides other
-users' sockets from `bedside ports`; through the helper it lists them all
-(a helper of another version is not used, and the daemon logs once that
-it should be restarted: update and restart it with the daemon, `sudo
-launchctl kickstart -k system/com.theontho.bedside-helper`).
+`kernel_task`), and hides other users' sockets from `bedside ports`.
+Wi-Fi PHY metrics (`wifi.rssi`, `wifi.noise`, `wifi.rate`) work without
+root via CoreWLAN, and when the helper is installed it also supplies them
+via `/usr/bin/wdutil info`. Through the helper, `bedside` sees every
+user's processes and listening sockets (a helper of another version is not
+used, and the daemon logs once that it should be restarted: update and
+restart it with the daemon, `sudo launchctl kickstart -k
+system/com.theontho.bedside-helper`).
 
 `bedside macos-helper` is an optional, narrow, read-only LaunchDaemon
 listening on `/var/run/bedside-helper.sock` (mode `0660`, verified via
@@ -363,4 +365,5 @@ bedside service helper-plist
 ```
 
 When the helper is not installed or stopped, `bedside daemon` silently falls
-back to its unprivileged macOS collectors.
+back to its unprivileged macOS collectors (including CoreWLAN for Wi-Fi
+PHY stats).

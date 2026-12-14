@@ -101,8 +101,10 @@ Server 2016 and newer, which is what Rust supports):
   every 5 s, when reported by the drive), space per fixed drive, and network
   rates and totals for Ethernet, Wi-Fi and Tailscale.
 - Wi-Fi signal strength (`wifi.rssi`) and link rate (`wifi.rate`) every 10 s
-  via dynamically loaded `wlanapi.dll` when connected (gracefully skipped on
-  headless servers or when WLAN AutoConfig is stopped).
+  via dynamically loaded `wlanapi.dll` (using the location-free
+  `wlan_intf_opcode_realtime_connection_quality` path on Windows 11 24H2+,
+  no Location permission required) when connected; gracefully skipped on
+  headless servers or when WLAN AutoConfig is stopped.
 - NVIDIA GPUs through `nvml.dll`, loaded dynamically without administrator
   rights: utilization, memory, power, clocks, throttle reasons, fan,
   P-state, NVENC/NVDEC utilization, and GPU temperature, fan and power in
@@ -135,17 +137,20 @@ request) and stores nothing. What each system can measure without root:
 | disk read/write | own user's (`/proc/<pid>/io` needs ptrace access) | own user's (`ri_diskio_*`) | every process (I/O transfer counts) |
 | network | n/a: Linux has no per-process byte counters without eBPF/root | every process, from one `nettop -L 1` run every 5 s, only while sorted by net | n/a |
 | energy | estimate: CPU-time share × CPU package power (RAPL or APU), shown as `W est` | measured by the kernel (`ri_energy_nj`) for own user's processes | n/a |
+| GPU % & VRAM | NVIDIA via NVML (`gpu%`, `gpu_mem`); AMD/Intel (`amdgpu`, `i915`, `xe`) via `/proc/<pid>/fdinfo` (read on demand for selected rows) | Apple GPU % via `IOAccelerator` / `AGXDeviceUserClient` `AppUsage` (unified memory is in `phys_footprint`; `gpu_mem` is `-`) | NVIDIA via NVML (`nvml.dll`: `gpu%` and `gpu_mem`) |
 
-On macOS, per-process GPU % is also reported from `IOAccelerator` / `AGXDeviceUserClient`
-`AppUsage` (`accumulatedGPUTime` deltas over wall time);
-`AGXDeviceUserClient` exposes no per-process GPU memory key (unified allocations are
-accounted in `phys_footprint`). For per-process network (`sort=net`), `/usr/bin/nettop -L 1`
-remains the safest maintained unprivileged path: neither `proc_pid_rusage` nor `libproc`
-(`PROC_PIDFDSOCKETINFO`) exposes cumulative per-process byte counters, and `nettop` itself
-relies on the private `NetworkStatistics.framework` (`NStatManager*`), whose undocumented
-kernel-control ABI changes across macOS releases. Spawning `nettop -L 1` only on demand
-(every 5 s while sorted by network) covers every user's processes without root or private
-ABI fragility.
+Per-process `gpu%` and `gpu_mem` (VRAM) are carried in the `P` protocol and
+shown in the TUI process detail card (`Enter`). On macOS, `AGXDeviceUserClient`
+exposes `accumulatedGPUTime` deltas over wall time for `gpu%`, and exposes no
+separate per-process GPU memory key because unified allocations are already
+accounted in `phys_footprint`. For per-process network (`sort=net`),
+`/usr/bin/nettop -L 1` remains the safest maintained unprivileged path: neither
+`proc_pid_rusage` nor `libproc` (`PROC_PIDFDSOCKETINFO`) exposes cumulative
+per-process byte counters, and `nettop` itself relies on the private
+`NetworkStatistics.framework` (`NStatManager*`), whose undocumented
+kernel-control ABI changes across macOS releases. Spawning `nettop -L 1` only
+on demand (every 5 s while sorted by network) covers every user's processes
+without root or private ABI fragility.
 
 On Windows the process menu (`X`) offers what Windows can do to another
 process: end it, suspend it or resume it; `K` ends it. `+` and `-` move it
@@ -190,7 +195,7 @@ limits:
   PID 1's (or `self`'s under `hostPID`) cgroup path carries a container
   runtime segment (`docker`, `kubepods`, `cri-containerd-`, `crio-`,
   `libpod-`, `lxc.payload.`, etc.). Bare-metal and VM hosts — even when
-  `bedside` runs inside a resource-limited `bedside.service` or `agents.slice`
+  `bedside` runs inside a resource-limited `bedside.service` or user slice
   — never activate container overrides and report raw host metrics unchanged.
   Inside systemd-managed containers (such as LXC), `/init.scope` and inner
   service slices are stripped so limits and usage always reflect the container

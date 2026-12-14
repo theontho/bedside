@@ -8,9 +8,12 @@ bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (local daemon by de
        [--fleet] [--privacy 1|2] [--no-mouse] [--interval SECONDS]
        [--dump WxH | --dump-ansi WxH] [--zoom N] [--ports]
        [--keys STR] [--scroll ROWS]                 one frame as text (with colours), then exit
+       [--tz local|host|UTC|ZONE]                   time zone for days and times (config: tz)
 bedside --version | --help
-bedside daemon [--interval SECONDS] [--log FILE]  collector + read-only API; --log: messages to
-                                                  FILE (kept under 1 MiB), not stderr
+bedside daemon [--interval SECONDS] [--log FILE] [--windows-service]
+                                                  collector + read-only API; --log: messages to
+                                                  FILE (kept under 1 MiB), not stderr;
+                                                  --windows-service: SCM mode on Windows
 bedside status                                    daemon, storage use per tier, projection
 bedside reload                                    daemon re-reads [retention], [budget] (or SIGHUP)
 bedside storage [--target SIZE|auto|off] [--dry-run]
@@ -27,8 +30,9 @@ bedside connect --stdio                           the local daemon's protocol on
 bedside token add NAME | list | revoke NAME       API client tokens (docs/SECURITY.md)
 bedside import-btop [--from PATH] [--theme T] [--dry-run]
                                                   import btop.conf + theme into config.toml
-bedside service enable | disable | status | helper-plist [--dry-run]
-                                                  the daemon as a user service (opt-in)
+bedside service enable | disable | status | helper-plist [--system] [--dry-run]
+                                                  the daemon as a user service (or --system for
+                                                  a headless Windows Service)
 bedside macos-helper [--socket P] [--uid U] [--gid G]   optional read-only root helper (macOS)
 bedside report-issue [--output PATH] [--json] [--logs N] [--no-redact]
                                                   collect a redacted diagnostic bundle (metrics,
@@ -42,15 +46,15 @@ also take `--host NAME|ADDR` (a `[hosts]` name or an address) and `--token
 file:PATH|env:VAR` (the token for that `--host`, else its `[hosts]`
 entry's).
 
-`bedside --version` prints `bedside 0.3.0`, with `(without …)` naming any
+`bedside --version` prints `bedside 0.4.0`, with `(without …)` naming any
 Cargo features the build leaves out. A development build (built from a git
 checkout that is not at the release tag; INSTALL.md, "Build from source")
-prints `bedside 0.3.0dev`, `dev` in colour on a terminal unless `NO_COLOR`
+prints `bedside 0.4.0dev`, `dev` in colour on a terminal unless `NO_COLOR`
 is set, and the branch it was built from on the next line (the commit on a
 detached HEAD, else the build time):
 
 ```
-bedside 0.3.0dev
+bedside 0.4.0dev
 dev-build-version
 ```
 
@@ -137,7 +141,7 @@ daemon's next start; with a daemon that does not serve storage settings
 (no `storage_cfg=1` in its info), it writes the file and runs `bedside
 reload`.
 
-## For agents
+## Scripting and diagnostics
 
 When diagnosing slowness, crashes, thermal or memory pressure or power use
 on a host that runs the daemon, read what it recorded instead of sampling

@@ -20,7 +20,7 @@ own (docs/CLI.md, "Time zones").
 
 `?` over any view lists the keys of that view and the options, which are
 saved to `[btop]` in the config file as you change them. Its banner shows
-the version; a development build shows `v0.3.0dev`, `dev` in the theme's
+the version; a development build shows `v0.4.0dev`, `dev` in the theme's
 highlight colour, with the branch it was built from under it (docs/CLI.md,
 `--version`).
 
@@ -49,7 +49,7 @@ row back to the view.
 | `p` | privacy level for screenshots |
 | `r` | reconnect now |
 | `c` `m` `d` `n` `e` | sort the process box by CPU, memory, disk, network or energy; `T` by cumulative CPU time, TIME+ (only the keys the host offers); the active key again (or a tap on its tag) reverses the order |
-| `Enter` | detail card of the selected process: totals (TIME+, disk and network bytes), the ports it listens on (`listens tcp :80 · udp 127.0.0.1:53`, in boxes 16 rows or taller) and, on the local host, nice, open files and sockets, memory split (Linux private/file/shared/swap; macOS resident/footprint), architecture (Apple or Intel under Rosetta 2) and idle wakeups (macOS) |
+| `Enter` | detail card of the selected process: totals (TIME+, disk and network bytes), per-process GPU % and VRAM (`gpu_mem`), the ports it listens on (`listens tcp :80 · udp 127.0.0.1:53`, in boxes 16 rows or taller) and, on the local host, nice, open files and sockets, memory split (Linux private/file/shared/swap; macOS resident/footprint), architecture (Apple or Intel under Rosetta 2) and idle wakeups (macOS) |
 | `K` / `X` | local host only, after a `y`: SIGTERM the selected process / signal menu (`1`–`6` TERM KILL HUP INT STOP CONT, `+`/`-` renice by 5) |
 | `o` / `C` | process scope: only your own processes / CPU% of one core or of all cores (`proc_per_core`, saved) |
 | `/` `t` `x` | process box: filter by name / tree view / collapse the selected process's children in the tree |
@@ -70,9 +70,9 @@ where you are.
 
 ## The host view
 
-The default view is modelled on [btop](https://github.com/aristocratos/btop).
-It keeps bedside's own panels and adds a process box and a sensors box. It is
-the only view.
+The host view is modelled on [btop](https://github.com/aristocratos/btop),
+with bedside's power, process, sensors and GPU panels integrated into the
+same adaptive layout.
 
 - **cpu:** a braille graph of total CPU. On hosts with any GPU (discrete,
   Apple, or an APU's Radeon), the GPU total is mirrored below it, the
@@ -127,9 +127,13 @@ the only view.
   cost line.
 - **proc:** the top processes with pid, program and command line, user,
   CPU %, memory, disk and network rates and watts (measured on macOS, an
-  estimate from CPU share of package power on Linux). Narrow boxes drop
-  user, network, disk, energy and pid, never the sort column. The bottom
-  border shows the position and how many processes could not be read.
+  estimate from CPU share of package power on Linux). Pressing `Enter`
+  opens the detail card with cumulative totals, listening ports, and
+  cross-platform per-process GPU % and VRAM (NVIDIA NVML on Linux and
+  Windows, Linux DRM `fdinfo` for AMD/Intel, Apple GPU on macOS). Narrow
+  boxes drop user, network, disk, energy and pid, never the sort column.
+  The bottom border shows the position and how many processes could not be
+  read.
 - **sensors:** every temperature, fan, voltage, current and power reading,
   grouped and flowing down columns; when not all fit, each group shows its
   hottest readings and a "+N" count.

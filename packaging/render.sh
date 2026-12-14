@@ -2,7 +2,7 @@
 # Writes the package-manager manifests for one published release, with the
 # checksums from its SHA256SUMS:
 #
-#   packaging/render.sh 0.2.0 OUTDIR
+#   packaging/render.sh 0.4.0 OUTDIR
 #
 #   OUTDIR/homebrew/Formula/bedside.rb                     -> github.com/theontho/homebrew-tap
 #   OUTDIR/scoop/bucket/bedside.json                       -> github.com/theontho/scoop-bucket
