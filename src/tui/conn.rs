@@ -16,8 +16,9 @@ pub(super) struct Local {
 pub(super) struct HostCache {
     saved: i64,
     /// Wall time through which `h_*`/`tracks.hist` hold completed history
-    /// (`None` when initial backfill never completed).
+    /// (`None` when initial backfill never completed or a gap prefill failed).
     hist_upto: Option<i64>,
+    hist_fresh: usize,
     last_t: i64,
     interval_s: u32,
     dir: Dir,
@@ -59,13 +60,14 @@ impl<'c> State<'c> {
         // arrived during this visit (e.g. rapid Tab sweeping across a cached
         // host before it reconnects), so cache age and TTL stay truthful.
         let saved = if self.cached_at != 0 { self.cached_at } else { sys::now() };
-        // A ring that filled all HIST points from live samples (or test fixtures)
-        // is already complete; an interrupted or failed initial backfill stays
-        // None so revisiting requests the full history instead of skipping it.
-        let hist_upto = self.hist_upto.or_else(|| (self.h_cpu.len() >= HIST).then_some(saved));
+        // Only mark history complete via the full-ring fallback once `HIST`
+        // contiguous post-gap live samples have replaced every older slot; an
+        // interrupted/failed initial or gap prefill otherwise stays `None`.
+        let hist_upto = self.hist_upto.or_else(|| (self.hist_fresh >= HIST).then_some(saved));
         self.cache[i] = Some(Box::new(HostCache {
             saved,
             hist_upto,
+            hist_fresh: self.hist_fresh,
             last_t: self.last_t,
             interval_s: self.interval_s,
             dir: std::mem::take(&mut self.dir),
@@ -97,6 +99,7 @@ impl<'c> State<'c> {
         self.last_t = hc.last_t;
         self.interval_s = hc.interval_s;
         self.hist_upto = hc.hist_upto;
+        self.hist_fresh = hc.hist_fresh;
         self.h_cpu = hc.h_cpu;
         self.h_gpu = hc.h_gpu;
         self.h_watts = hc.h_watts;
@@ -130,6 +133,7 @@ impl<'c> State<'c> {
             self.info.set(b"");
             self.last_t = 0;
             self.hist_upto = None;
+            self.hist_fresh = 0;
         }
         self.loaded = Some(self.host_i);
         self.z_dirty = true;
@@ -341,6 +345,7 @@ impl<'c> State<'c> {
         self.last_t = l.sample.t;
         self.live_n += 1;
         self.push_hist();
+        self.hist_fresh = (self.hist_fresh + 1).min(HIST);
         if panels {
             self.local_panels();
         }
@@ -388,7 +393,7 @@ impl<'c> State<'c> {
         let mut b = Vec::new();
         proto::query_frame(&mut b, start, now, iv as u32, &self.graph_names());
         if self.conn.as_mut().is_none_or(|c| c.send(&b).is_err()) {
-            return self.end_prefill();
+            return self.fail_prefill();
         }
         if let Some(pf) = self.prefill.as_mut() {
             pf.sent = true;
@@ -396,37 +401,90 @@ impl<'c> State<'c> {
         }
     }
 
-    /// Apply a decoded history prefill reply to the live rings.
-    fn apply_prefill_frame(&mut self, full: bool, end: i64, payload: &[u8]) {
-        if let Ok(f) = proto::decode_history(payload) {
-            let has_any = f.series.iter().any(|sr| (0..f.nb as usize).any(|k| sr.avg(k).is_some()));
-            if full {
-                if has_any {
-                    self.clear_hists();
-                } else if self.h_cpu.len() > 0 {
-                    // Keep any live samples already collected rather than
-                    // overwriting them with an all-empty history answer.
-                    self.hist_upto = Some(end);
-                    return;
+    /// Apply a decoded history prefill reply to the live rings. Returns `true`
+    /// when a full backfill replaced the rings with historical buckets.
+    fn apply_prefill_frame(&mut self, full: bool, end: i64, payload: &[u8]) -> bool {
+        let Ok(f) = proto::decode_history(payload) else {
+            return false;
+        };
+        let has_any = f.series.iter().any(|sr| (0..f.nb as usize).any(|k| sr.avg(k).is_some()));
+        if full {
+            if has_any {
+                self.clear_hists();
+            } else if self.h_cpu.len() > 0 {
+                // Keep any live samples already collected rather than
+                // overwriting them with an all-empty history answer.
+                self.hist_upto = Some(end);
+                return false;
+            }
+        }
+        for i in 0..f.nb as usize {
+            let look = f.at(i);
+            let d = self.derive(&look);
+            self.push_derived(d);
+            self.tracks.push(&look);
+        }
+        for di in 0..self.dir.names.len() {
+            if self.dir.vals[di] != MISSING {
+                continue;
+            }
+            let Some(sr) = f.find(&self.dir.names[di]) else { continue };
+            if let Some(v) = (0..f.nb as usize).rev().find_map(|k| sr.avg(k)) {
+                self.dir.vals[di] = (v * self.dir.scales[di] as f64).round() as i64;
+                self.have_data = true;
+            }
+        }
+        self.hist_upto = Some(end);
+        full && has_any
+    }
+
+    /// Apply a late full prefill reply that arrived after `timeout_prefill()`,
+    /// preserving any newer live samples already plotted since the timeout.
+    fn apply_late_prefill(&mut self, lp: LatePrefill, payload: &[u8]) {
+        if !lp.full || self.hist_upto.is_some() {
+            return;
+        }
+        let k = lp.live_since.min(self.h_cpu.len());
+        let saved = (k > 0).then(|| {
+            (
+                self.h_cpu.tail(k),
+                std::array::from_fn::<_, MAX_GPUS, _>(|i| self.h_gpu[i].tail(k)),
+                self.h_watts.tail(k),
+                self.h_ram.tail(k),
+                self.h_rx.tail(k),
+                self.h_tx.tail(k),
+                self.tracks.hist.iter().map(|h| h.tail(k)).collect::<Vec<_>>(),
+            )
+        });
+        if self.apply_prefill_frame(true, lp.end, payload)
+            && let Some((cpu, gpu, watts, ram, rx, tx, tracks)) = saved
+        {
+            for v in cpu {
+                self.h_cpu.push_f32(v);
+            }
+            for (h, vals) in self.h_gpu.iter_mut().zip(gpu) {
+                for v in vals {
+                    h.push_f32(v);
                 }
             }
-            for i in 0..f.nb as usize {
-                let look = f.at(i);
-                let d = self.derive(&look);
-                self.push_derived(d);
-                self.tracks.push(&look);
+            for v in watts {
+                self.h_watts.push_f32(v);
             }
-            for di in 0..self.dir.names.len() {
-                if self.dir.vals[di] != MISSING {
-                    continue;
-                }
-                let Some(sr) = f.find(&self.dir.names[di]) else { continue };
-                if let Some(v) = (0..f.nb as usize).rev().find_map(|k| sr.avg(k)) {
-                    self.dir.vals[di] = (v * self.dir.scales[di] as f64).round() as i64;
-                    self.have_data = true;
+            for v in ram {
+                self.h_ram.push_f32(v);
+            }
+            for v in rx {
+                self.h_rx.push_f32(v);
+            }
+            for v in tx {
+                self.h_tx.push_f32(v);
+            }
+            for (h, vals) in self.tracks.hist.iter_mut().zip(tracks) {
+                for v in vals {
+                    h.push_f32(v);
                 }
             }
-            self.hist_upto = Some(end);
+            self.hist_upto = Some(sys::now());
         }
     }
 
@@ -437,15 +495,24 @@ impl<'c> State<'c> {
         self.end_prefill();
     }
 
+    /// Prefill failed (send error, daemon `ERR`, or timeout): mark the live
+    /// rings incomplete so an unfilled gap or missing backfill is repaired on
+    /// the next visit rather than masked by subsequent live ticks.
+    fn fail_prefill(&mut self) {
+        self.hist_upto = None;
+        self.hist_fresh = 0;
+        self.end_prefill();
+    }
+
     /// Timed out waiting for the history fill-in: let live ticks plot at once,
     /// and remember an in-flight query so its late answer does not clobber zoom.
     pub(super) fn timeout_prefill(&mut self) {
         if let Some(pf) = self.prefill.as_ref()
             && pf.sent
         {
-            self.late_prefill = Some(LatePrefill { full: pf.since.is_none(), end: pf.end });
+            self.late_prefill = Some(LatePrefill { full: pf.since.is_none(), end: pf.end, live_since: 0 });
         }
-        self.end_prefill();
+        self.fail_prefill();
     }
 
     /// Done (or given up): the held live sample follows the history.
@@ -480,11 +547,8 @@ impl<'c> State<'c> {
                 }
                 resp::COMPACT if self.prefill.as_ref().is_some_and(|pf| pf.sent) => self.prefill_answer(&p),
                 resp::COMPACT if self.late_prefill.is_some() => {
-                    if let Some(lp) = self.late_prefill.take()
-                        && lp.full
-                        && self.hist_upto.is_none()
-                    {
-                        self.apply_prefill_frame(true, lp.end, &p);
+                    if let Some(lp) = self.late_prefill.take() {
+                        self.apply_late_prefill(lp, &p);
                     }
                 }
                 resp::COMPACT => self.on_result(&p),
@@ -492,7 +556,7 @@ impl<'c> State<'c> {
                 // `t` that the daemon could not answer (no socket table)
                 resp::ERR if self.ports.pending && (p == b"Sys" || p == b"UnknownRequest") => self.ports.on_error(&p),
                 // the history query failed: go on without it
-                resp::ERR if self.prefill.as_ref().is_some_and(|pf| pf.sent) => self.end_prefill(),
+                resp::ERR if self.prefill.as_ref().is_some_and(|pf| pf.sent) => self.fail_prefill(),
                 resp::ERR if self.late_prefill.is_some() => {
                     self.late_prefill = None;
                 }
@@ -545,7 +609,11 @@ impl<'c> State<'c> {
             }
             if !again {
                 self.push_hist();
-                if self.hist_upto.is_some() || self.h_cpu.len() >= HIST {
+                self.hist_fresh = (self.hist_fresh + 1).min(HIST);
+                if let Some(lp) = self.late_prefill.as_mut() {
+                    lp.live_since = (lp.live_since + 1).min(HIST);
+                }
+                if self.hist_upto.is_some() || self.hist_fresh >= HIST {
                     self.hist_upto = Some(sys::now());
                 }
             }
@@ -646,6 +714,8 @@ pub(super) struct Prefill {
 pub(super) struct LatePrefill {
     full: bool,
     end: i64,
+    /// Post-query live samples plotted since `timeout_prefill()`.
+    live_since: usize,
 }
 
 /// After a switch, how long frames wait for the host's data before an

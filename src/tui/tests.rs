@@ -1748,7 +1748,7 @@ fn failed_or_timed_out_prefill_recovers_full_history_and_late_reply_never_clobbe
     assert_eq!(st.h_cpu.at(HIST, 0), Some(19.0));
     assert!(st.hist_upto.is_some());
 
-    // Part B: timed-out initial prefill + zoom query + late prefill reply.
+    // Part B: timed-out initial prefill + post-timeout live ticks + zoom query + late prefill reply.
     st.cache[1] = None;
     st.loaded = None;
     st.host_i = 1;
@@ -1761,16 +1761,33 @@ fn failed_or_timed_out_prefill_recovers_full_history_and_late_reply_never_clobbe
     assert!(st.late_prefill.is_some());
     assert_eq!(st.h_cpu.len(), 1);
 
+    // Two newer live ticks arrive after the timeout before the late C returns.
+    for (dt, val) in [(11, 770i32), (12, 880i32)] {
+        let mut lf = Vec::new();
+        proto::live_frame(&mut lf, (now + dt) * 1000, [val, val].into_iter());
+        p3.send(&lf).unwrap();
+        assert!(matches!(st.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
+        st.drain_frames();
+    }
+    assert_eq!(st.h_cpu.len(), 3);
+
     // User zooms to 1h while the slow prefill query is still on the wire.
     st.on_keys(b"-");
     assert_eq!(st.mode, Mode::H1);
     st.refresh_zoom(100);
     let (zs, ze, zstep) = recv_query(&mut p3).expect("zoom query");
 
-    // Late prefill reply arrives first: rescues live history, leaves st.z untouched!
-    send_history(&mut st, &mut p3, s, e, step, 220);
+    // Late prefill reply arrives first: rescues live history, preserves the
+    // 3 post-query live samples at the tail, and leaves st.z untouched!
+    send_history(&mut st, &mut p3, s, e, step, 330);
     assert_eq!(st.z.n, 0, "late prefill reply must never clobber zoom state");
     assert_eq!(st.h_cpu.len(), HIST, "late prefill reply still backfills live history");
+    assert_eq!(st.h_cpu.at(HIST, 0), Some(33.0));
+    assert_eq!(st.h_cpu.at(HIST, HIST - 3), Some(22.0));
+    assert_eq!(st.h_cpu.at(HIST, HIST - 2), Some(77.0));
+    assert_eq!(st.h_cpu.at(HIST, HIST - 1), Some(88.0));
+    let c0 = &st.tracks.hist[st.tracks.find("c.0").unwrap()];
+    assert_eq!(c0.at(HIST, HIST - 1), Some(88.0));
     assert!(st.hist_upto.is_some());
     assert!(st.late_prefill.is_none());
 
@@ -1778,6 +1795,47 @@ fn failed_or_timed_out_prefill_recovers_full_history_and_late_reply_never_clobbe
     send_history(&mut st, &mut p3, zs, ze, zstep, 550);
     assert!(st.z.n > 0);
     assert_eq!(st.z.cpu[0], 55.0);
+
+    // Part C: failed gap prefill on an already-cached full-ring host must NOT
+    // advance hist_upto via pend_live/live ticks or the full-ring fallback.
+    let gap_t = now - 60;
+    st.mode = Mode::Live;
+    st.hist_upto = Some(gap_t);
+    st.cached_at = gap_t;
+    st.host_i = 0;
+    st.switch_state();
+    st.host_i = 1;
+    let (mut p4, since4) = attach_host_pipe(&mut st);
+    assert_eq!(since4, Some(gap_t));
+    assert_eq!(st.h_cpu.len(), HIST);
+    send_host_greeting(&mut st, &mut p4, "rpi4-hermes", Some(410), now + 20);
+    assert!(recv_query(&mut p4).is_some());
+    p4.send(&err_f).unwrap();
+    assert!(matches!(st.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
+    st.drain_frames();
+    assert!(st.hist_upto.is_none(), "failed gap prefill must not advance hist_upto");
+    assert_eq!(st.h_cpu.len(), HIST, "existing 600-point ring stays visible");
+
+    // Additional live tick + switching away/back must still require a clean
+    // full backfill to repair the gap (pre-gap samples must not trigger full-ring fallback).
+    let mut lf = Vec::new();
+    proto::live_frame(&mut lf, (now + 21) * 1000, [420, 420].into_iter());
+    p4.send(&lf).unwrap();
+    assert!(matches!(st.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
+    st.drain_frames();
+    assert!(st.hist_upto.is_none());
+
+    st.host_i = 0;
+    st.switch_state();
+    st.host_i = 1;
+    let (mut p5, since5) = attach_host_pipe(&mut st);
+    assert!(since5.is_none(), "revisiting after failed gap prefill must repair via full backfill");
+    send_host_greeting(&mut st, &mut p5, "rpi4-hermes", Some(430), now + 22);
+    let (rs, re, rstep) = recv_query(&mut p5).expect("full repair query");
+    assert!(re - rs >= (HIST as i64 - 1) * rstep as i64);
+    send_history(&mut st, &mut p5, rs, re, rstep, 430);
+    assert_eq!(st.h_cpu.len(), HIST);
+    assert!(st.hist_upto.is_some());
 }
 
 /// Hosts past `MAX_CACHED` still keep their live history cache, and switching

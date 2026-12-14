@@ -159,6 +159,7 @@ pub(crate) fn fake_state(cfg: &Config, mac: bool) -> State<'_> {
         st.tracks.push(&|n| dir.get(n));
     }
     st.have_data = true;
+    st.hist_upto = Some(sys::now());
     st
 }
 

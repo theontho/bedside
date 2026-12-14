@@ -220,8 +220,11 @@ pub(crate) struct State<'c> {
     late_prefill: Option<LatePrefill>,
     /// Wall time (Unix seconds) through which the loaded host's live `Hist`
     /// rings hold completed history (`None` until initial backfill succeeds
-    /// or the ring fills to `HIST` samples).
+    /// or `HIST` contiguous live samples replace any incomplete/gapped ring).
     hist_upto: Option<i64>,
+    /// Contiguous live samples pushed since `hist_upto` became `None`
+    /// (tracks when all pre-gap/incomplete slots have aged out of the ring).
+    hist_fresh: usize,
     /// Fleet view (f): every host at once over its own connections.
     fleet: Option<Box<fleet::Fleet>>,
     show_fleet: bool,
@@ -373,6 +376,7 @@ impl<'c> State<'c> {
             prefill: None,
             late_prefill: None,
             hist_upto: None,
+            hist_fresh: 0,
             fleet: None,
             show_fleet: false,
             want_connect: false,
