@@ -854,19 +854,22 @@ pub struct Mac {
     wifi_last: [Option<f64>; 3],
 }
 
-/// Zero-alloc process count via `sysctl(CTL_KERN, KERN_PROC, KERN_PROC_ALL)`
-/// with a NULL output pointer (returns `(nprocs + slack) * sizeof(kinfo_proc)`).
+/// Zero-alloc exact process count via `proc_listallpids` into a 16 KiB stack
+/// buffer (4096 PIDs), falling back to a temporary heap buffer only above 4096.
 fn count_procs() -> Option<i64> {
-    const KP: usize = 648; // sizeof(struct kinfo_proc) on LP64 macOS (arm64 and x86_64)
-    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL];
-    let mut need = 0usize;
-    // SAFETY: NULL `oldp` queries the byte size without writing to any buffer.
-    let rc = unsafe { libc::sysctl(mib.as_mut_ptr(), 3, std::ptr::null_mut(), &mut need, std::ptr::null_mut(), 0) };
-    if rc != 0 || need == 0 {
+    let mut stack = [0 as c_int; 4096];
+    let bytes = std::mem::size_of_val(&stack) as c_int;
+    // SAFETY: `stack` is writable for `bytes` bytes.
+    let n = unsafe { d::proc_listallpids(stack.as_mut_ptr().cast(), bytes) };
+    if n <= 0 {
         return None;
     }
-    let n = (need / KP) as i64;
-    (n > 0).then_some(n)
+    if (n as usize) < stack.len() {
+        return Some(i64::from(n));
+    }
+    let mut heap = Vec::new();
+    let len = d::list_all_pids(&mut heap).len() as i64;
+    (len > 0).then_some(len)
 }
 
 // SAFETY: the raw pointers are CF/IOReport/IOHID objects owned by this value and
@@ -2946,12 +2949,12 @@ mod tests {
 
     #[test]
     fn zero_alloc_proc_count_matches_live_processes() {
-        let n = count_procs().expect("sysctl KERN_PROC_ALL count");
+        let n = count_procs().expect("proc_listallpids count");
         assert!((10..100_000).contains(&n), "plausible process count: {n}");
         let mut table = crate::rusage::ProcTable::default();
         assert!(table.load(), "ProcTable::load");
         let live = table.procs.len() as i64;
-        assert!((n - live).abs() <= 32, "count_procs ({n}) should match live ProcTable ({live})");
+        assert!((n - live).abs() <= 16, "count_procs ({n}) should match live ProcTable ({live})");
     }
 
     /// Display backlight power (`p.display`) is read every ~5 s and held in between.
