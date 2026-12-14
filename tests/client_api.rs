@@ -362,7 +362,8 @@ fn storage_settings_over_the_socket_not_tcp() {
     set.total = Some(Some(1 << 30));
     let m = c.set_storage(&set).unwrap();
     assert!(m.contains("retention raw 7 d") && m.contains("total 1G"), "{m}");
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{before}\n[retention]\nraw = 7\n\n[budget]\ntotal = \"1G\"\n"));
+    let sep = if before.is_empty() { "" } else { "\n" };
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{before}{sep}[retention]\nraw = 7\n\n[budget]\ntotal = \"1G\"\n"));
     let info = c.info().unwrap();
     assert!(info.get("store.raw").is_some_and(|v| v.contains(",604800,")), "{info:?}");
     // a size: every row as written (raw 7 d by hand, the others their default)

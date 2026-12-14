@@ -1640,8 +1640,6 @@ impl Linux {
     }
 }
 
-const _: () = assert!(nvml::MAX_DEVS == super::MAX_GPUS);
-
 #[cfg(test)]
 mod tests {
     use super::*;

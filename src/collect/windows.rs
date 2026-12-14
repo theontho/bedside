@@ -278,7 +278,7 @@ impl Win {
         }
         let nv_count = w.nv.as_ref().map_or(0, Nvml::n);
         let nv_pci = w.nv.as_ref().map_or_else(Vec::new, Nvml::pci_addrs);
-        w.generic_gpu = WinGpu::load(nv_count > 0, &nv_pci, super::MAX_GPUS.saturating_sub(nv_count));
+        w.generic_gpu = WinGpu::load(nv_count > 0, &nv_pci, nvml::MAX_DEVS.saturating_sub(nv_count));
         if let Some(gg) = &w.generic_gpu {
             for k in 0..gg.n() {
                 let gi = nv_count + k;
@@ -858,8 +858,6 @@ impl Win {
         self.prof.list()
     }
 }
-
-const _: () = assert!(nvml::MAX_DEVS == super::MAX_GPUS);
 
 fn read_system_power_fallback() -> Option<SystemPowerFallback> {
     let mut ps = SYSTEM_POWER_STATUS::default();

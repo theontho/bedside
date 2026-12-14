@@ -307,9 +307,37 @@ impl Redactor {
             }
 
             // Always redact secret keys in ANY section, even with --no-redact.
-            if is_secret_key(&key_low) || (section == "api" && key_low == "tokens") || (section.starts_with("collector.host.") && key_low == "token") {
+            // Also keep redacting legacy 0.3.x sections ([alerts], [plug], [discovery])
+            // that may still sit in a user's config.toml after upgrading.
+            if is_secret_key(&key_low)
+                || (section == "api" && key_low == "tokens")
+                || (section == "discovery" && matches!(key_low.as_str(), "token" | "keys"))
+                || (section.starts_with("collector.host.") && key_low == "token")
+            {
                 out.push_str(lhs);
                 out.push_str("= \"<redacted-secret>\"");
+                append_comment(&mut out, comment_part, self);
+                continue;
+            }
+
+            // Legacy [plug] url: always scrub credentials/webhooks; under default redaction, scrub entire URL.
+            if section == "plug" && key_low == "url" {
+                out.push_str(lhs);
+                if self.redact_pii {
+                    out.push_str("= \"<redacted-url>\"");
+                } else {
+                    out.push_str("= ");
+                    out.push_str(&self.scrub_secrets(val_trimmed));
+                }
+                append_comment(&mut out, comment_part, self);
+                continue;
+            }
+
+            // Legacy [alerts] command: shell commands can embed arbitrary credentials (e.g.
+            // `curl --user user:pass`), so mask this field in BOTH default and --no-redact modes.
+            if section == "alerts" && key_low == "command" {
+                out.push_str(lhs);
+                out.push_str("= \"<redacted-command>\"");
                 append_comment(&mut out, comment_part, self);
                 continue;
             }
@@ -319,6 +347,14 @@ impl Redactor {
                 out.push_str(lhs);
                 out.push_str("= ");
                 out.push_str(&self.text(val_trimmed));
+                append_comment(&mut out, comment_part, self);
+                continue;
+            }
+
+            // Legacy [discovery] name: scrub advertised hostname under default redaction.
+            if section == "discovery" && key_low == "name" && self.redact_pii {
+                out.push_str(lhs);
+                out.push_str("= \"<redacted-host>\"");
                 append_comment(&mut out, comment_part, self);
                 continue;
             }
@@ -1392,26 +1428,37 @@ token = "env:BEDSIDE_TOKEN"
             assert!(out.contains("\"ok\":\"visible\""), "redact_pii={redact_pii}: {out}");
         }
 
-        // Commented TOML section headers and quoted TOML keys in both modes
+        // Commented TOML section headers, quoted TOML keys, and legacy 0.3.x sections in both modes
         let cfg = r#"
 "data_dir" = "/srv/customer-project/metrics"
 [hosts] # machines
 "secret-node" = "10.9.8.7:7777"
 [api] # auth
 tokens = "/srv/customer-project/tokens"
+[discovery] # lan
+name = "workstation-42"
+keys = "/srv/customer-project/keys"
+[plug]
+url = "http://admin:PlugPass987@192.168.1.80/rpc"
+[alerts] # hooks
+command = "curl --user admin:PrivatePass987 https://example.com/notify"
 "#;
         let hosts = extract_config_hosts(cfg);
         assert!(hosts.contains(&"secret-node".to_string()), "{hosts:?}");
 
         let r_def = Redactor::new(true);
         let out_def = r_def.config_toml(cfg);
-        for forbidden in ["customer-project", "secret-node", "10.9.8.7"] {
+        for forbidden in ["customer-project", "secret-node", "10.9.8.7", "workstation-42", "PlugPass987", "192.168.1.80", "PrivatePass987", "example.com"] {
             assert!(!out_def.contains(forbidden), "leaked {forbidden:?}:\n{out_def}");
         }
 
         let r_nr = Redactor::new(false);
         let out_nr = r_nr.config_toml(cfg);
         assert!(!out_nr.contains("/srv/customer-project/tokens"), "tokens path leaked in --no-redact:\n{out_nr}");
+        assert!(!out_nr.contains("/srv/customer-project/keys"), "discovery keys leaked in --no-redact:\n{out_nr}");
+        assert!(!out_nr.contains("PlugPass987"), "plug url password leaked in --no-redact:\n{out_nr}");
+        assert!(!out_nr.contains("PrivatePass987"), "alerts command leaked in --no-redact:\n{out_nr}");
+        assert!(out_nr.contains("<redacted-command>"), "{out_nr}");
 
         // Non-home custom paths registered on Redactor
         let mut r_paths = Redactor::new(true);

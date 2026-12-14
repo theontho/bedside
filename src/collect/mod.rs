@@ -43,9 +43,6 @@ pub use windows::Win as Collector;
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 compile_error!("bedside supports Linux, macOS and Windows");
 
-#[cfg(any(target_os = "linux", windows))]
-pub const MAX_GPUS: usize = 8;
-
 /// Per-phase cost of `sample` for bench-sample: ns summed per phase since
 /// `set(true)`, from `clock` (wall or thread CPU time).
 pub struct Prof<const N: usize> {
