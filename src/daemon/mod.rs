@@ -41,6 +41,13 @@ const STORE_INFO_NS: u64 = 300_000_000_000;
 /// start and on reload): the disk and the growth change slowly.
 #[cfg(feature = "storage")]
 const REPLAN_NS: u64 = 86_400_000_000_000;
+/// How often idle entries in the query chunk cache are swept.
+#[cfg(feature = "storage")]
+const CACHE_SWEEP_NS: u64 = 60_000_000_000;
+/// Cumulative idle cache bytes freed before asking the allocator to return
+/// empty pages to the OS.
+#[cfg(feature = "storage")]
+const CACHE_TRIM_MIN_BYTES: usize = 1 << 20;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 /// SIGHUP: re-read `[retention]` and `[budget]` (Daemon::reload)
@@ -165,6 +172,10 @@ pub struct Daemon<'a> {
     resolved: Option<crate::storageplan::Resolved>,
     #[cfg(feature = "storage")]
     replan_ns: u64,
+    #[cfg(feature = "storage")]
+    cache_sweep_ns: u64,
+    #[cfg(feature = "storage")]
+    cache_freed: usize,
     host: String,
     _lock: File,
     last_info_ns: u64,
@@ -249,6 +260,10 @@ impl<'a> Daemon<'a> {
             resolved: None,
             #[cfg(feature = "storage")]
             replan_ns: 0,
+            #[cfg(feature = "storage")]
+            cache_sweep_ns: 0,
+            #[cfg(feature = "storage")]
+            cache_freed: 0,
             host: sys::hostname(),
             _lock: lock,
             last_info_ns: 0,
@@ -612,6 +627,19 @@ impl<'a> Daemon<'a> {
         #[cfg(feature = "storage")]
         if sys::mono_ns().saturating_sub(self.replan_ns) >= REPLAN_NS {
             self.replan();
+        }
+        #[cfg(feature = "storage")]
+        {
+            let sweep_now = sys::mono_ns();
+            if sweep_now.saturating_sub(self.cache_sweep_ns) >= CACHE_SWEEP_NS {
+                self.cache_sweep_ns = sweep_now;
+                let freed = self.db.cache.evict_idle(sweep_now, crate::store::CACHE_IDLE_TTL_NS);
+                self.cache_freed = self.cache_freed.saturating_add(freed);
+                if self.cache_freed >= CACHE_TRIM_MIN_BYTES {
+                    self.cache_freed = 0;
+                    sys::release_heap();
+                }
+            }
         }
         if !self.pending_listen.is_empty() && sys::mono_ns() - self.last_listen_try_ns >= LISTEN_RETRY_NS {
             self.last_listen_try_ns = sys::mono_ns();

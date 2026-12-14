@@ -652,67 +652,133 @@ impl FileQuerySession {
                 alone = Some(c);
             }
         }
-        let c = match alone.as_mut() {
-            Some(c) => c,
-            None => cache.map.get_mut(&path).expect("looked up or inserted above"),
+        let (kind, start, interval, slots) = {
+            let c = match alone.as_ref() {
+                Some(c) => c,
+                None => cache.map.get(&path).expect("looked up or inserted above"),
+            };
+            if !sys::sane_time(c.start) {
+                return;
+            }
+            (c.kind, c.start, c.interval, c.slots as usize)
         };
-        if !sys::sane_time(c.start) {
+        let Some(w) = slot_window(start, interval, slots, res) else { return };
+        // the entries this query reads, in file order
+        self.matches.clear();
+        let mut any_pending = false;
+        {
+            let c = match alone.as_ref() {
+                Some(c) => c,
+                None => cache.map.get(&path).expect("looked up or inserted above"),
+            };
+            for (ei, e) in c.entries.iter().enumerate() {
+                let Some(si) = self.series_index(res, &e.name) else { continue };
+                self.matches.push((ei, si));
+                if matches!(e.vals, Decoded::Not) {
+                    any_pending = true;
+                }
+            }
+        }
+        // Fast path: all matched entries are already decoded, or the chunk is
+        // not cached (`alone`): fold in file order with a single lookup.
+        if !any_pending || alone.is_some() {
+            let c = match alone.as_mut() {
+                Some(c) => c,
+                None => cache.map.get_mut(&path).expect("looked up or inserted above"),
+            };
+            for &(ei, si) in &self.matches {
+                let e = &mut c.entries[ei];
+                match &e.vals {
+                    Decoded::I32(v) => fold_entry(kind, &w, v, slots, &mut res.series[si], e.scale),
+                    Decoded::I64(v) => fold_entry(kind, &w, v, slots, &mut res.series[si], e.scale),
+                    Decoded::Bad => {}
+                    Decoded::Not => {
+                        let entry = Entry { name: std::borrow::Cow::Borrowed(""), scale: e.scale, ncols: e.ncols, body: &c.data[e.body.0..e.body.1] };
+                        let n = slots * e.ncols;
+                        self.cols.resize(n, 0);
+                        if decode_entry(&entry, &mut self.cols, slots, &mut self.u).is_err() {
+                            e.vals = Decoded::Bad;
+                            continue;
+                        }
+                        fold_entry(kind, &w, &self.cols[..n], slots, &mut res.series[si], e.scale);
+                    }
+                }
+            }
             return;
         }
-        let slots = c.slots as usize;
-        let Some(w) = slot_window(c.start, c.interval, slots, res) else { return };
-        // the entries this query reads, in file order, and the memory those
-        // not yet decoded need
-        self.matches.clear();
-        let mut need = 0;
-        for (ei, e) in c.entries.iter().enumerate() {
-            let Some(si) = self.series_index(res, &e.name) else { continue };
-            self.matches.push((ei, si));
-            if matches!(e.vals, Decoded::Not) {
-                need += e.ncols * slots * std::mem::size_of::<i64>();
-            }
-        }
-        let keep = alone.is_none() && need > 0 && cache.make_room(need);
-        let c = match alone.as_mut() {
-            Some(c) => c,
-            None => cache.map.get_mut(&path).expect("make_room keeps the chunks of this query"),
-        };
-        let mut added = 0;
+        // Decode missing entries in file order, storing compact i32 (or i64
+        // fallback) whenever the exact decoded size fits in the cache cap.
         for &(ei, si) in &self.matches {
-            let e = &mut c.entries[ei];
-            if let Decoded::Not = e.vals {
-                let entry = Entry { name: std::borrow::Cow::Borrowed(""), scale: e.scale, ncols: e.ncols, body: &c.data[e.body.0..e.body.1] };
-                let n = slots * e.ncols;
-                if !keep {
-                    self.cols.resize(n, 0);
-                    if decode_entry(&entry, &mut self.cols, slots, &mut self.u).is_err() {
-                        e.vals = Decoded::Bad;
-                        continue;
+            let decoded_n = {
+                let c = cache.map.get_mut(&path).expect("make_room keeps the chunks of this query");
+                let e = &mut c.entries[ei];
+                match &e.vals {
+                    Decoded::I32(v) => {
+                        fold_entry(kind, &w, v, slots, &mut res.series[si], e.scale);
+                        None
                     }
-                    fold_entry(c.kind, &w, &self.cols, slots, &mut res.series[si], e.scale);
-                    continue;
+                    Decoded::I64(v) => {
+                        fold_entry(kind, &w, v, slots, &mut res.series[si], e.scale);
+                        None
+                    }
+                    Decoded::Bad => None,
+                    Decoded::Not => {
+                        let entry = Entry { name: std::borrow::Cow::Borrowed(""), scale: e.scale, ncols: e.ncols, body: &c.data[e.body.0..e.body.1] };
+                        let n = slots * e.ncols;
+                        self.cols.resize(n, 0);
+                        if decode_entry(&entry, &mut self.cols, slots, &mut self.u).is_err() {
+                            e.vals = Decoded::Bad;
+                            None
+                        } else {
+                            fold_entry(kind, &w, &self.cols[..n], slots, &mut res.series[si], e.scale);
+                            Some(n)
+                        }
+                    }
                 }
-                let mut v = vec![0; n];
-                e.vals = match decode_entry(&entry, &mut v, slots, &mut self.u) {
-                    Ok(()) => {
-                        added += n * std::mem::size_of::<i64>();
-                        Decoded::Yes(v.into_boxed_slice())
-                    }
-                    Err(_) => Decoded::Bad,
-                };
+            };
+            if let Some(n) = decoded_n {
+                let compact = fits_i32(&self.cols[..n]);
+                let added = n * if compact { std::mem::size_of::<i32>() } else { std::mem::size_of::<i64>() };
+                if cache.make_room(added) {
+                    let vals = if compact {
+                        Decoded::I32(self.cols[..n].iter().map(|&v| if v == MISSING { NONE32 } else { v as i32 }).collect())
+                    } else {
+                        Decoded::I64(self.cols[..n].to_vec().into_boxed_slice())
+                    };
+                    debug_assert_eq!(vals.bytes(), added);
+                    let c = cache.map.get_mut(&path).expect("make_room keeps the chunks of this query");
+                    c.entries[ei].vals = vals;
+                    c.bytes += added;
+                    cache.bytes += added;
+                }
             }
-            let Decoded::Yes(v) = &e.vals else { continue };
-            fold_entry(c.kind, &w, v, slots, &mut res.series[si], e.scale);
-        }
-        c.bytes += added;
-        if alone.is_none() {
-            cache.bytes += added;
         }
     }
 }
 
+/// Sentinel for `MISSING` inside `Decoded::I32`.
+const NONE32: i32 = i32::MIN;
+
+trait SlotVal: Copy {
+    fn decode(self) -> Option<i64>;
+}
+
+impl SlotVal for i64 {
+    #[inline(always)]
+    fn decode(self) -> Option<i64> {
+        (self != MISSING).then_some(self)
+    }
+}
+
+impl SlotVal for i32 {
+    #[inline(always)]
+    fn decode(self) -> Option<i64> {
+        (self != NONE32).then_some(self as i64)
+    }
+}
+
 /// Fold one decoded entry (at `scale`) into its series' buckets.
-fn fold_entry(kind: Kind, w: &SlotWindow, cols: &[i64], slots: usize, sr: &mut SeriesResult, scale: u32) {
+fn fold_entry<T: SlotVal>(kind: Kind, w: &SlotWindow, cols: &[T], slots: usize, sr: &mut SeriesResult, scale: u32) {
     if sr.scale == 0 {
         sr.scale = scale;
     }
@@ -799,14 +865,14 @@ fn slot_window(cstart: i64, interval: u32, slots: usize, res: &QueryResult) -> O
 
 /// Add the raw values `vals` (one per slot, at `from_scale`) in the window
 /// to `aggs` (at `to_scale`).
-fn fold_raw(w: &SlotWindow, vals: &[i64], aggs: &mut [Agg], from_scale: u32, to_scale: u32) {
+fn fold_raw<T: SlotVal>(w: &SlotWindow, vals: &[T], aggs: &mut [Agg], from_scale: u32, to_scale: u32) {
     let (i_start, i_end, b0, nb, iv, step) = (w.i_start, w.i_end, w.b0, w.nb, w.iv, w.step);
     let same_scale = from_scale == to_scale;
     if iv == step && same_scale {
         let count = (i_end - i_start).min(nb - b0);
-        for (v, agg) in vals[i_start..i_start + count].iter().zip(&mut aggs[b0..b0 + count]) {
-            if *v != MISSING {
-                agg.add_raw(*v);
+        for (&raw, agg) in vals[i_start..i_start + count].iter().zip(&mut aggs[b0..b0 + count]) {
+            if let Some(v) = raw.decode() {
+                agg.add_raw(v);
             }
         }
     } else if same_scale && step % iv == 0 {
@@ -822,8 +888,8 @@ fn fold_raw(w: &SlotWindow, vals: &[i64], aggs: &mut [Agg], from_scale: u32, to_
             let n = take.min(i_end - i);
             let agg = &mut aggs[b];
             let (mut cnt, mut lo, mut hi, mut sum) = (agg.n, agg.min, agg.max, agg.sum);
-            for &v in &vals[i..i + n] {
-                if v != MISSING {
+            for &raw in &vals[i..i + n] {
+                if let Some(v) = raw.decode() {
                     cnt += 1;
                     lo = lo.min(v);
                     hi = hi.max(v);
@@ -838,11 +904,11 @@ fn fold_raw(w: &SlotWindow, vals: &[i64], aggs: &mut [Agg], from_scale: u32, to_
     } else {
         let mut b = b0;
         let mut rem = w.rem0;
-        for &v in &vals[i_start..i_end] {
+        for &raw in &vals[i_start..i_end] {
             if b >= nb {
                 break;
             }
-            if v != MISSING {
+            if let Some(v) = raw.decode() {
                 aggs[b].add_raw(if same_scale { v } else { rescale(v, from_scale, to_scale) });
             }
             w.advance(&mut b, &mut rem);
@@ -852,7 +918,7 @@ fn fold_raw(w: &SlotWindow, vals: &[i64], aggs: &mut [Agg], from_scale: u32, to_
 
 /// Add the rollup buckets in `cols` (the four columns of `slots` each, at
 /// `from_scale`) in the window to `aggs` (at `to_scale`).
-fn fold_rollup(w: &SlotWindow, cols: &[i64], slots: usize, aggs: &mut [Agg], from_scale: u32, to_scale: u32) {
+fn fold_rollup<T: SlotVal>(w: &SlotWindow, cols: &[T], slots: usize, aggs: &mut [Agg], from_scale: u32, to_scale: u32) {
     let same_scale = from_scale == to_scale;
     let cn = &cols[COL_N * slots..];
     let cmin = &cols[COL_MIN * slots..];
@@ -864,12 +930,16 @@ fn fold_rollup(w: &SlotWindow, cols: &[i64], slots: usize, aggs: &mut [Agg], fro
         if b >= w.nb {
             break;
         }
-        let n = cn[i];
-        if n != MISSING && n > 0 {
+        if let Some(n) = cn[i].decode()
+            && n > 0
+        {
+            let min = cmin[i].decode().unwrap_or(MISSING);
+            let avg = cavg[i].decode().unwrap_or(MISSING);
+            let max = cmax[i].decode().unwrap_or(MISSING);
             if same_scale {
-                aggs[b].add_rollup(n, cmin[i], cavg[i], cmax[i]);
+                aggs[b].add_rollup(n, min, avg, max);
             } else {
-                aggs[b].add_rollup(n, rescale(cmin[i], from_scale, to_scale), rescale(cavg[i], from_scale, to_scale), rescale(cmax[i], from_scale, to_scale));
+                aggs[b].add_rollup(n, rescale(min, from_scale, to_scale), rescale(avg, from_scale, to_scale), rescale(max, from_scale, to_scale));
             }
         }
         w.advance(&mut b, &mut rem);
@@ -903,8 +973,11 @@ pub fn bump_generation(root: &Path) -> io::Result<Generation> {
     Ok(Some((m.len(), m.modified().ok())))
 }
 
-/// The default bound of a `ChunkCache`.
-pub const CACHE_BYTES: usize = 64 << 20;
+/// The default bound of a `ChunkCache` (16 MiB).
+pub const CACHE_BYTES: usize = 16 << 20;
+
+/// Default idle lifetime of a cached chunk before periodic eviction (5 min).
+pub const CACHE_IDLE_TTL_NS: u64 = 5 * 60 * 1_000_000_000;
 
 /// Chunk files read by earlier queries, with the series decoded from them,
 /// keyed by path. Bounded by `cap` bytes (the files plus the decoded
@@ -942,6 +1015,8 @@ struct CachedChunk {
     /// memory held: the file, the entries and the values decoded
     bytes: usize,
     used: u64,
+    /// monotonic timestamp (`sys::mono_ns`) of the last insert or cache hit
+    last_used_ns: u64,
 }
 
 struct CachedEntry {
@@ -953,13 +1028,40 @@ struct CachedEntry {
     vals: Decoded,
 }
 
+fn fits_i32(vals: &[i64]) -> bool {
+    const LO: i64 = i32::MIN as i64 + 1;
+    const HI: i64 = i32::MAX as i64;
+    vals.iter().all(|&v| v == MISSING || (LO..=HI).contains(&v))
+}
+
 enum Decoded {
     /// not decoded yet (no query read it, or it did not fit)
     Not,
     /// does not decode: skipped, as an uncached read skips it
     Bad,
-    /// the columns (ncols * slots values, column-major)
-    Yes(Box<[i64]>),
+    /// compact columns (ncols * slots values, column-major; `NONE32` = `MISSING`)
+    I32(Box<[i32]>),
+    /// full-width columns when any non-missing value is outside `(i32::MIN + 1)..=i32::MAX`
+    I64(Box<[i64]>),
+}
+
+impl Decoded {
+    #[cfg(test)]
+    fn from_i64(vals: &[i64]) -> Self {
+        if fits_i32(vals) {
+            Self::I32(vals.iter().map(|&v| if v == MISSING { NONE32 } else { v as i32 }).collect())
+        } else {
+            Self::I64(vals.to_vec().into_boxed_slice())
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Decoded::Not | Decoded::Bad => 0,
+            Decoded::I32(v) => std::mem::size_of_val(&**v),
+            Decoded::I64(v) => std::mem::size_of_val(&**v),
+        }
+    }
 }
 
 impl CachedChunk {
@@ -993,7 +1095,7 @@ impl CachedChunk {
         entries.shrink_to_fit();
         bytes += entries.capacity() * std::mem::size_of::<CachedEntry>();
         let (kind, start, interval, slots) = (cr.kind, cr.start, cr.interval, cr.slots);
-        Some(CachedChunk { stamp: (m.len(), m.modified().ok()), data, kind, start, interval, slots, entries, bytes, used: 0 })
+        Some(CachedChunk { stamp: (m.len(), m.modified().ok()), data, kind, start, interval, slots, entries, bytes, used: 0, last_used_ns: 0 })
     }
 }
 
@@ -1011,6 +1113,25 @@ impl ChunkCache {
     pub fn clear(&mut self) {
         self.map.clear();
         self.bytes = 0;
+    }
+
+    /// Drop chunks not read for at least `ttl_ns` as of `now_ns` (monotonic
+    /// nanoseconds from `sys::mono_ns`), shrinking the map when empty.
+    /// Returns the number of cached bytes freed.
+    pub fn evict_idle(&mut self, now_ns: u64, ttl_ns: u64) -> usize {
+        let before = self.bytes;
+        self.map.retain(|_, c| {
+            if now_ns.saturating_sub(c.last_used_ns) >= ttl_ns {
+                self.bytes -= c.bytes;
+                false
+            } else {
+                true
+            }
+        });
+        if self.map.is_empty() && self.map.capacity() > 0 {
+            self.map.shrink_to_fit();
+        }
+        before - self.bytes
     }
 
     /// Start a query on the data under `root`: drop everything when the
@@ -1061,12 +1182,14 @@ impl ChunkCache {
             return false;
         }
         c.used = self.tick;
+        c.last_used_ns = sys::mono_ns();
         self.hits += 1;
         true
     }
 
     fn insert(&mut self, path: PathBuf, mut c: CachedChunk) {
         c.used = self.tick;
+        c.last_used_ns = sys::mono_ns();
         self.bytes += c.bytes;
         if let Some(old) = self.map.insert(path, c) {
             self.bytes -= old.bytes;
@@ -1076,7 +1199,10 @@ impl ChunkCache {
     /// Drop the chunks least recently read until `need` more bytes fit,
     /// never one this query read; false when they would still not fit.
     fn make_room(&mut self, need: usize) -> bool {
-        while self.bytes + need > self.cap {
+        if need > self.cap {
+            return false;
+        }
+        while self.bytes.saturating_add(need) > self.cap {
             let Some(p) = self.map.iter().filter(|(_, c)| c.used < self.tick).min_by_key(|(_, c)| c.used).map(|(p, _)| p.clone()) else {
                 return false;
             };
@@ -1675,6 +1801,201 @@ mod tests {
         let got = cached_query(&root.0, &raw, &["x"], day, day + 3600, 3600, &mut cache);
         assert_same(&got, &uncached_query(&root.0, &raw, &["x"], day, day + 3600, 3600), "claimed");
         assert_eq!(got.series[0].aggs[0].n, 3600);
-        assert_eq!(cache.bytes(), held + 3600 * 8);
+        assert_eq!(cache.bytes(), held + 3600 * 4);
+    }
+
+    #[test]
+    fn decoded_compact_i32_and_i64_fallback_preserve_boundary_values() {
+        // Direct Decoded::from_i64 representation and byte accounting tests
+        let fits = [MISSING, i32::MIN as i64 + 1, -1, 0, 42, i32::MAX as i64];
+        let d32 = Decoded::from_i64(&fits);
+        assert!(matches!(d32, Decoded::I32(_)));
+        assert_eq!(d32.bytes(), fits.len() * 4);
+
+        for boundary in [i32::MIN as i64, i32::MIN as i64 - 1, i32::MAX as i64 + 1, i64::MAX] {
+            let wide = [MISSING, 0, boundary];
+            let d64 = Decoded::from_i64(&wide);
+            assert!(matches!(d64, Decoded::I64(_)), "boundary {boundary} must fall back to I64");
+            assert_eq!(d64.bytes(), wide.len() * 8);
+        }
+
+        // End-to-end cached vs uncached raw and rollup queries with boundary values
+        let root = TmpDir::new("qcompact");
+        let root = &root.0;
+        let tiers = Tiers::default();
+        let raw_dir = tier_dir(root, "raw");
+        sys::mkdirp(&raw_dir).unwrap();
+        let day: i64 = 1_796_515_200;
+        let slots = 3600usize;
+        let mut s = Scratch::new();
+
+        // Compact series: MISSING, i32::MIN + 1, i32::MAX
+        let mut v_i32 = vec![MISSING; slots];
+        v_i32[0] = i32::MIN as i64 + 1;
+        v_i32[1] = 0;
+        v_i32[2] = i32::MAX as i64;
+
+        // Fallback series 1: contains exact i32::MIN (must NOT collide with NONE32 sentinel)
+        let mut v_min32 = vec![MISSING; slots];
+        v_min32[0] = i32::MIN as i64;
+        v_min32[1] = 100;
+
+        // Fallback series 2: contains i32::MAX + 1
+        let mut v_wide = vec![MISSING; slots];
+        v_wide[0] = i32::MAX as i64 + 1;
+        v_wide[1] = -500;
+
+        let mut w = ChunkWriter::new(Kind::Raw, day, 1, slots as u32);
+        w.add_series(&mut s, "compact", 1, &[&v_i32]).unwrap();
+        w.add_series(&mut s, "min32", 1, &[&v_min32]).unwrap();
+        w.add_series(&mut s, "wide", 1, &[&v_wide]).unwrap();
+        let data = w.finish();
+        sys::write_atomic(&raw_dir, &chunk_name(day), &data).unwrap();
+
+        let raws = [
+            RawSeries { name: "compact", scale: 1, vals: &v_i32 },
+            RawSeries { name: "min32", scale: 1, vals: &v_min32 },
+            RawSeries { name: "wide", scale: 1, vals: &v_wide },
+        ];
+        rollup_into(&mut s, root, &tiers.m1, day, 1, &raws).unwrap();
+
+        let path = raw_dir.join(chunk_name(day));
+        let base_bytes = CachedChunk::load(&path).unwrap().bytes;
+
+        let mut cache = ChunkCache::new(CACHE_BYTES);
+        // Query only the compact series first: cache grows by slots * 4
+        for round in 0..2 {
+            let got = cached_query(root, &tiers.raw, &["compact"], day, day + 3600, 60, &mut cache);
+            let want = uncached_query(root, &tiers.raw, &["compact"], day, day + 3600, 60);
+            assert_same(&got, &want, &format!("compact raw round {round}"));
+            assert_eq!(got.series[0].aggs[0].n, 3);
+            assert_eq!(got.series[0].aggs[0].min, i32::MIN as i64 + 1);
+            assert_eq!(got.series[0].aggs[0].max, i32::MAX as i64);
+        }
+        assert_eq!(cache.bytes(), base_bytes + slots * 4);
+        assert!(matches!(cache.map[&path].entries[0].vals, Decoded::I32(_)));
+
+        // Query the i32::MIN series: falls back to I64, cache grows by slots * 8
+        for round in 0..2 {
+            let got = cached_query(root, &tiers.raw, &["min32"], day, day + 3600, 1, &mut cache);
+            let want = uncached_query(root, &tiers.raw, &["min32"], day, day + 3600, 1);
+            assert_same(&got, &want, &format!("min32 raw round {round}"));
+            assert_eq!(got.series[0].aggs[0].n, 1);
+            assert_eq!(got.series[0].aggs[0].min, i32::MIN as i64);
+            assert_eq!(got.series[0].aggs[0].max, i32::MIN as i64);
+        }
+        assert_eq!(cache.bytes(), base_bytes + slots * 4 + slots * 8);
+        assert!(matches!(cache.map[&path].entries[1].vals, Decoded::I64(_)));
+
+        // Query the i32::MAX + 1 series: falls back to I64, cache grows by slots * 8
+        for round in 0..2 {
+            let got = cached_query(root, &tiers.raw, &["wide"], day, day + 3600, 7, &mut cache);
+            let want = uncached_query(root, &tiers.raw, &["wide"], day, day + 3600, 7);
+            assert_same(&got, &want, &format!("wide raw round {round}"));
+            assert_eq!(got.series[0].aggs[0].n, 2);
+            assert_eq!(got.series[0].aggs[0].max, i32::MAX as i64 + 1);
+        }
+        assert_eq!(cache.bytes(), base_bytes + slots * 4 + slots * 8 + slots * 8);
+        assert!(matches!(cache.map[&path].entries[2].vals, Decoded::I64(_)));
+
+        // Rollup tier: both I32 and I64 series match uncached across cached hits
+        let mut rcache = ChunkCache::new(CACHE_BYTES);
+        for round in 0..2 {
+            let got = cached_query(root, &tiers.m1, &["compact", "min32", "wide"], day, day + 86400, 3600, &mut rcache);
+            let want = uncached_query(root, &tiers.m1, &["compact", "min32", "wide"], day, day + 86400, 3600);
+            assert_same(&got, &want, &format!("rollup round {round}"));
+        }
+        let m1_path = tier_dir(root, "1m").join(chunk_name(day));
+        assert!(matches!(rcache.map[&m1_path].entries[0].vals, Decoded::I32(_)));
+        assert!(matches!(rcache.map[&m1_path].entries[1].vals, Decoded::I64(_)));
+        assert!(matches!(rcache.map[&m1_path].entries[2].vals, Decoded::I64(_)));
+    }
+
+    #[test]
+    fn evict_idle_drops_expired_keeps_fresh_and_shrinks_when_empty() {
+        let root = TmpDir::new("qidle");
+        let root = &root.0;
+        let day = cache_data(root);
+        let raw = Tiers::default().raw;
+        let mut cache = ChunkCache::new(CACHE_BYTES);
+
+        // Populate two chunks (hour 0 and hour 1)
+        let _ = cached_query(root, &raw, &["a"], day, day + 2 * 3600, 60, &mut cache);
+        let p0 = tier_dir(root, "raw").join(chunk_name(day));
+        let p1 = tier_dir(root, "raw").join(chunk_name(day + 3600));
+        assert_eq!(cache.map.len(), 2);
+        let b0 = cache.map[&p0].bytes;
+        let b1 = cache.map[&p1].bytes;
+        assert_eq!(cache.bytes(), b0 + b1);
+
+        // Anchor timestamps deterministically: p0 idle for 6 min, p1 idle for 2 min
+        let now = 1_000_000_000_000u64;
+        cache.map.get_mut(&p0).unwrap().last_used_ns = now - 6 * 60 * 1_000_000_000;
+        cache.map.get_mut(&p1).unwrap().last_used_ns = now - 2 * 60 * 1_000_000_000;
+
+        let freed = cache.evict_idle(now, CACHE_IDLE_TTL_NS);
+        assert_eq!(freed, b0);
+        assert_eq!(cache.bytes(), b1);
+        assert!(!cache.map.contains_key(&p0));
+        assert!(cache.map.contains_key(&p1));
+
+        // A cache hit refreshes last_used_ns to current monotonic time
+        let before_hit = sys::mono_ns();
+        let _ = cached_query(root, &raw, &["a"], day + 3600, day + 2 * 3600, 60, &mut cache);
+        assert!(cache.map[&p1].last_used_ns >= before_hit);
+        assert_eq!(cache.evict_idle(sys::mono_ns(), CACHE_IDLE_TTL_NS), 0);
+        assert_eq!(cache.bytes(), b1);
+
+        // Advancing past TTL evicts the remaining chunk, resets bytes to 0, and shrinks map
+        let future = cache.map[&p1].last_used_ns + CACHE_IDLE_TTL_NS;
+        let freed2 = cache.evict_idle(future, CACHE_IDLE_TTL_NS);
+        assert_eq!(freed2, b1);
+        assert_eq!(cache.bytes(), 0);
+        assert!(cache.map.is_empty());
+        assert_eq!(cache.map.capacity(), 0);
+
+        // Calling evict_idle on an already empty cache is a safe no-op
+        assert_eq!(cache.evict_idle(future + CACHE_IDLE_TTL_NS, CACHE_IDLE_TTL_NS), 0);
+    }
+
+    #[test]
+    fn cache_bytes_default_and_lru_eviction_order() {
+        assert_eq!(CACHE_BYTES, 16 << 20);
+        assert_eq!(CACHE_IDLE_TTL_NS, 5 * 60 * 1_000_000_000);
+
+        let root = TmpDir::new("qlru");
+        let root = &root.0;
+        let day = cache_data(root);
+        let raw = Tiers::default().raw;
+
+        // Measure one decoded raw chunk with series "a" (two entries named "a" in cache_data)
+        let mut probe = ChunkCache::new(CACHE_BYTES);
+        let _ = cached_query(root, &raw, &["a"], day, day + 3600, 60, &mut probe);
+        let one = probe.bytes();
+        assert!(one > 0);
+
+        // Cap sized to hold 2 chunks, not 3
+        let cap = one * 2 + one / 2;
+        let mut cache = ChunkCache::new(cap);
+        let p = |h: i64| tier_dir(root, "raw").join(chunk_name(day + h * 3600));
+
+        // Load hour 0, then hour 1
+        let _ = cached_query(root, &raw, &["a"], day, day + 3600, 60, &mut cache);
+        let _ = cached_query(root, &raw, &["a"], day + 3600, day + 2 * 3600, 60, &mut cache);
+        assert!(cache.map.contains_key(&p(0)) && cache.map.contains_key(&p(1)));
+        assert!(cache.bytes() <= cap);
+
+        // Touch hour 0 again so hour 1 becomes least recently used
+        let _ = cached_query(root, &raw, &["a"], day, day + 3600, 60, &mut cache);
+
+        // Loading hour 2 must evict hour 1 (LRU), keeping hour 0 and hour 2
+        let _ = cached_query(root, &raw, &["a"], day + 2 * 3600, day + 3 * 3600, 60, &mut cache);
+        assert!(cache.bytes() <= cap, "{} > {cap}", cache.bytes());
+        assert!(cache.map.contains_key(&p(0)), "recently touched chunk 0 should stay");
+        assert!(!cache.map.contains_key(&p(1)), "least recently used chunk 1 should be evicted");
+        assert!(cache.map.contains_key(&p(2)), "newly read chunk 2 should be cached");
+
+        // Smoke test platform heap release helper
+        sys::release_heap();
     }
 }

@@ -235,6 +235,32 @@ pub fn mono_ns() -> u64 {
     clock_ns(libc::CLOCK_MONOTONIC)
 }
 
+/// Advise the platform allocator to return freed heap pages to the OS after
+/// releasing a large batch of cached buffers.
+#[cfg_attr(not(feature = "storage"), allow(dead_code))]
+pub fn release_heap() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut libc::c_void, goal: libc::size_t) -> libc::size_t;
+        }
+        // SAFETY: NULL zone examines all zones; goal 0 requests maximal release.
+        unsafe {
+            malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+        }
+        // SAFETY: pad 0 trims all freeable pages from glibc arenas.
+        unsafe {
+            malloc_trim(0);
+        }
+    }
+}
+
 /// CPU time of the calling thread in ns (for per-phase profiles).
 #[cfg(all(unix, any(target_os = "macos", test)))]
 pub fn thread_cpu_ns() -> u64 {
