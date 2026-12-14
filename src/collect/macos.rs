@@ -819,7 +819,6 @@ pub struct Mac {
     id: Ids,
     core_ids: Vec<u32>,
     prof: Prof<10>,
-    proc_table: crate::rusage::ProcTable,
     sc_tried: bool,
     sc: Option<d::Sc>,
     // fans (SMC F<n>Ac) and battery power, every 10 s
@@ -853,6 +852,24 @@ pub struct Mac {
     cw: Option<d::CoreWlan>,
     wifi_ids: Option<[u32; 3]>,
     wifi_last: [Option<f64>; 3],
+}
+
+/// Zero-alloc exact process count via `proc_listallpids` into a 16 KiB stack
+/// buffer (4096 PIDs), falling back to a temporary heap buffer only above 4096.
+fn count_procs() -> Option<i64> {
+    let mut stack = [0 as c_int; 4096];
+    let bytes = std::mem::size_of_val(&stack) as c_int;
+    // SAFETY: `stack` is writable for `bytes` bytes.
+    let n = unsafe { d::proc_listallpids(stack.as_mut_ptr().cast(), bytes) };
+    if n <= 0 {
+        return None;
+    }
+    if (n as usize) < stack.len() {
+        return Some(i64::from(n));
+    }
+    let mut heap = Vec::new();
+    let len = d::list_all_pids(&mut heap).len() as i64;
+    (len > 0).then_some(len)
 }
 
 // SAFETY: the raw pointers are CF/IOReport/IOHID objects owned by this value and
@@ -1024,7 +1041,6 @@ impl Mac {
             id,
             core_ids,
             prof: Prof::new(PROF_NAMES, thread_cpu_ns),
-            proc_table: crate::rusage::ProcTable::default(),
             sc_tried: false,
             sc: None,
             fan_info: Vec::new(),
@@ -2194,15 +2210,9 @@ impl Mac {
     }
 
     fn scan_procs(&mut self, s: &mut Sample) {
-        let mut n = 0i64;
-        // One KERN_PROC_ALL sysctl (~67 us) instead of proc_listallpids.
-        let ok = self.proc_table.visit_comm(|_pid, _ppid, _start_us, _comm| {
-            n += 1;
-        });
-        if !ok || n == 0 {
-            return;
+        if let Some(n) = count_procs() {
+            s.set(self.id.procs, n);
         }
-        s.set(self.id.procs, n);
     }
 
     /// Host description for clients (key=value lines; see docs/PROTOCOL.md).
@@ -2935,6 +2945,16 @@ mod tests {
         assert!(xs.used <= xs.total && xs.avail <= xs.total);
         assert!(xs_by_name.used <= xs_by_name.total && xs_by_name.avail <= xs_by_name.total);
         assert!(d::SysctlOid::resolve(c"kern.nonexistent_bedside_sysctl_key").is_none());
+    }
+
+    #[test]
+    fn zero_alloc_proc_count_matches_live_processes() {
+        let n = count_procs().expect("proc_listallpids count");
+        assert!((10..100_000).contains(&n), "plausible process count: {n}");
+        let mut table = crate::rusage::ProcTable::default();
+        assert!(table.load(), "ProcTable::load");
+        let live = table.procs.len() as i64;
+        assert!((n - live).abs() <= 16, "count_procs ({n}) should match live ProcTable ({live})");
     }
 
     /// Display backlight power (`p.display`) is read every ~5 s and held in between.
