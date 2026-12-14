@@ -9,11 +9,12 @@
 //! ```text
 //! pid  user  cpu%  mem_bytes  read_B/s  write_B/s  rx_B/s  tx_B/s  watts  name  args
 //! ppid  state  threads  time_s  read_total  write_total  rx_total  tx_total  gpu%  e12_J  sleep
-//! start_ms  pgid  tpgid
+//! start_ms  pgid  tpgid  gpu_mem
 //! ```
 //!
-//! (one line per process on the wire). `-` is a value that is not known;
-//! a row with fewer columns is malformed and skipped.
+//! (one line per process on the wire; `gpu_mem` is optional for older
+//! daemons that send 25 columns). `-` is a value that is not known; a row
+//! with fewer than [`COLUMNS`] columns is malformed and skipped.
 //!
 //! ```
 //! use bedside_proto::procs::{self, SortKey};
@@ -192,8 +193,12 @@ pub struct Process {
     pub rx_total: Option<u64>,
     /// network bytes sent so far (macOS, sorting by network)
     pub tx_total: Option<u64>,
-    /// GPU, % of wall time (macOS)
+    /// GPU, % of one GPU (NVIDIA NVML, Linux DRM fdinfo, macOS Apple GPU;
+    /// can exceed 100 across multiple GPUs)
     pub gpu: Option<f64>,
+    /// resident GPU memory (VRAM), bytes (NVIDIA NVML, Linux DRM fdinfo;
+    /// None when unavailable or on unified memory / macOS)
+    pub gpu_mem: Option<u64>,
     /// joules used over the last 12 hours by processes of its name (macOS;
     /// [`Processes::energy_span`])
     pub energy_12h: Option<f64>,
@@ -274,6 +279,7 @@ with_fields!(Process {
     with_rx_total => rx_total = u64,
     with_tx_total => tx_total = u64,
     with_gpu => gpu = f64,
+    with_gpu_mem => gpu_mem = u64,
     with_energy_12h => energy_12h = f64,
     with_start => start = SystemTime,
     with_pgid => pgid = u32,
@@ -376,6 +382,7 @@ pub fn parse(payload: &[u8]) -> Result<Processes, Corrupt> {
             f.next().and_then(|s| s.parse::<u64>().ok()).filter(|&ms| ms > 0).and_then(|ms| SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(ms)));
         r.pgid = id(f.next());
         r.tpgid = id(f.next());
+        r.gpu_mem = uint(f.next());
         p.processes.push(r);
     }
     Ok(p)
@@ -463,6 +470,8 @@ pub fn write(out: &mut String, p: &Processes) {
         int(out, r.pgid.map(u64::from));
         out.push('\t');
         int(out, r.tpgid.map(u64::from));
+        out.push('\t');
+        int(out, r.gpu_mem);
         out.push('\n');
     }
 }
@@ -488,6 +497,7 @@ mod tests {
             .with_cpu_time(Duration::from_millis(3500))
             .with_read_total(100)
             .with_gpu(5.5)
+            .with_gpu_mem(4_294_967_296)
             .with_energy_12h(60.0)
             .with_sleep(["sys".to_string(), "disp".to_string()])
             .with_start(SystemTime::UNIX_EPOCH + Duration::from_millis(1_797_000_000_123))
@@ -578,7 +588,25 @@ mod tests {
         let far = "\n1\t-\t-\t-\t-\t-\t-\t-\t-\tx\t\t0\t-\t0\t-\t-\t-\t-\t-\t-\t-\t-\t18446744073709551615\t-\t-\n";
         let p = parse(far.as_bytes()).unwrap();
         assert_eq!(p.processes[0].start, SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(u64::MAX)));
-        let p = parse(b"\n1\t-\t-\t-\t-\t-\t-\t-\t-\tx\t\t0\t-\t0\t-\t-\t-\t-\t-\t-\t-\t-\t9223372036854775807\t-\t-\n").unwrap();
-        assert_eq!(p.processes.len(), 1);
+        assert_eq!(parse(b"\n1\t-\t-\t-\t-\t-\t-\t-\t-\tx\t\t0\t-\t0\t-\t-\t-\t-\t-\t-\t-\t-\t9223372036854775807\t-\t-\n").unwrap().processes.len(), 1);
+    }
+
+    #[test]
+    fn parses_25_and_26_column_gpu_mem_rows() {
+        // 25 columns (older daemon without gpu_mem) -> gpu_mem is None
+        let row25 = "10\tu\t1.0\t1024\t-\t-\t-\t-\t-\tapp\t\t1\tS\t1\t0.50\t-\t-\t-\t-\t12.5\t-\t-\t1797000000000\t10\t10";
+        // 26 columns with explicit VRAM bytes
+        let row26 = "11\tu\t2.0\t2048\t-\t-\t-\t-\t-\ttrain\tpython train.py\t1\tR\t4\t9.00\t-\t-\t-\t-\t85.0\t-\t-\t1797000000000\t11\t-\t2147483648";
+        // 26 columns with unknown VRAM ('-')
+        let row26_dash = "12\tu\t0.0\t512\t-\t-\t-\t-\t-\tsh\t\t1\tS\t1\t0.01\t-\t-\t-\t-\t-\t-\t-\t1797000000000\t12\t12\t-";
+        // 27 columns (extra trailing column ignored)
+        let row27 = "13\tu\t0.5\t4096\t-\t-\t-\t-\t-\tcuda\t\t1\tS\t2\t1.00\t-\t-\t-\t-\t40.0\t-\t-\t1797000000000\t13\t-\t536870912\tfuture";
+        let payload = format!("sort=cpu\n\n{row25}\n{row26}\n{row26_dash}\n{row27}\n");
+        let p = parse(payload.as_bytes()).unwrap();
+        assert_eq!(p.processes.len(), 4);
+        assert_eq!((p.processes[0].pid, p.processes[0].gpu, p.processes[0].gpu_mem), (10, Some(12.5), None));
+        assert_eq!((p.processes[1].pid, p.processes[1].gpu, p.processes[1].gpu_mem), (11, Some(85.0), Some(2_147_483_648)));
+        assert_eq!((p.processes[2].pid, p.processes[2].gpu, p.processes[2].gpu_mem), (12, None, None));
+        assert_eq!((p.processes[3].pid, p.processes[3].gpu, p.processes[3].gpu_mem), (13, Some(40.0), Some(536_870_912)));
     }
 }

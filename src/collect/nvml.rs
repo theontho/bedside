@@ -7,6 +7,10 @@ use std::ffi::{CStr, c_char, c_int, c_uint, c_ulonglong, c_void};
 type Ret = c_int;
 type Dev = *mut c_void;
 
+const NVML_SUCCESS: Ret = 0;
+const NVML_ERROR_NOT_FOUND: Ret = 6;
+const NVML_ERROR_INSUFFICIENT_SIZE: Ret = 7;
+
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 pub struct Utilization {
@@ -21,7 +25,6 @@ pub struct Memory {
     pub used: c_ulonglong,
 }
 /// nvmlProcessInfo_t (v2/v3 layout).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 pub struct ProcessInfo {
@@ -30,7 +33,6 @@ pub struct ProcessInfo {
     pub gpu_instance_id: c_uint,
     pub compute_instance_id: c_uint,
 }
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 pub struct ProcessUtil {
@@ -424,6 +426,89 @@ impl Nvml {
             }
         }
         n
+    }
+
+    /// Processes using device i (compute and graphics), VRAM in bytes, into
+    /// `out` (growing up to 1024 entries on `NVML_ERROR_INSUFFICIENT_SIZE`).
+    /// None while the GPU is runtime-suspended (asking would wake it).
+    pub fn processes_into(&self, i: usize, out: &mut Vec<ProcessInfo>) -> usize {
+        if self.suspended(i) {
+            return 0;
+        }
+        const MAX_PROCS: usize = 1024;
+        if out.len() < 128 {
+            out.resize(128, ProcessInfo::default());
+        }
+        let mut n = 0;
+        for g in [self.f.compute, self.f.graphics].into_iter().flatten() {
+            let mut tries = 0;
+            loop {
+                if n >= out.len() {
+                    if out.len() >= MAX_PROCS {
+                        break;
+                    }
+                    out.resize((out.len() * 2).min(MAX_PROCS), ProcessInfo::default());
+                }
+                let mut cnt = (out.len() - n) as c_uint;
+                // SAFETY: out[n..] has room for cnt entries of the v2/v3 layout.
+                let rc = unsafe { g(self.devs[i], &mut cnt, out[n..].as_mut_ptr()) };
+                if rc == NVML_SUCCESS {
+                    n += (cnt as usize).min(out.len() - n);
+                    break;
+                }
+                if rc == NVML_ERROR_INSUFFICIENT_SIZE && tries == 0 {
+                    tries += 1;
+                    let want = n.saturating_add(cnt as usize).min(MAX_PROCS);
+                    if want > out.len() {
+                        out.resize(want, ProcessInfo::default());
+                        continue;
+                    }
+                }
+                break;
+            }
+        }
+        n
+    }
+
+    /// Per-process SM utilization samples since `*last_ts` (updated to the
+    /// newest sample timestamp seen), into `out` (growing up to 4096 entries
+    /// on `NVML_ERROR_INSUFFICIENT_SIZE`). Returns `(count, supported)` where
+    /// `supported` is true when NVML returned `SUCCESS` or `NOT_FOUND` (no
+    /// new samples). Separate callers keep independent cursors so they do
+    /// not steal samples from each other.
+    pub fn process_util_since(&self, i: usize, last_ts: &mut u64, out: &mut Vec<ProcessUtil>) -> (usize, bool) {
+        let Some(g) = self.f.putil else { return (0, false) };
+        if self.suspended(i) {
+            return (0, false);
+        }
+        const MAX_UTIL: usize = 4096;
+        if out.len() < 256 {
+            out.resize(256, ProcessUtil::default());
+        }
+        let mut tries = 0;
+        loop {
+            let mut cnt = out.len() as c_uint;
+            // SAFETY: out has room for cnt entries.
+            let rc = unsafe { g(self.devs[i], out.as_mut_ptr(), &mut cnt, *last_ts) };
+            if rc == NVML_SUCCESS {
+                let cnt = (cnt as usize).min(out.len());
+                let newest = out[..cnt].iter().map(|p| p.timestamp).max().unwrap_or(0);
+                *last_ts = (*last_ts).max(newest);
+                return (cnt, true);
+            }
+            if rc == NVML_ERROR_NOT_FOUND {
+                return (0, true);
+            }
+            if rc == NVML_ERROR_INSUFFICIENT_SIZE && tries == 0 {
+                tries += 1;
+                let want = (cnt as usize).min(MAX_UTIL);
+                if want > out.len() {
+                    out.resize(want, ProcessUtil::default());
+                    continue;
+                }
+            }
+            return (0, false);
+        }
     }
 
     /// Per-process SM utilization samples since the previous call.

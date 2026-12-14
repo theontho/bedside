@@ -242,7 +242,7 @@ impl PanelState {
             sc.tick_ledger(now0);
             let scan = sc.period_ns <= procs::PERIOD_SMALL_NS || sc.window_s == 0.0 || sc.due(now0, 100_000_000);
             if scan {
-                sc.scan(now0, pw.take(cpu_w));
+                sc.scan_with_gpu(now0, pw.take(cpu_w), col.nvml());
             }
             if scan || self.p_req_ns == 0 {
                 self.p_req_ns = now0;
@@ -1460,13 +1460,16 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail) {
     }
 }
 
-/// macOS Activity Monitor fields of a process for the detail card: GPU %,
-/// energy over the daemon's 12-hour ledger ("12h", or the shorter time it
-/// has run), and what sleep its power assertions prevent. Empty elsewhere.
+/// Per-process GPU (all platforms) and macOS Activity Monitor fields for the
+/// detail card: GPU %, VRAM, energy over the daemon's 12-hour ledger ("12h",
+/// or the shorter time it has run), and what sleep its power assertions prevent.
 pub(crate) fn mac_extras(row: &procs::Row, e12span: f64) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(g) = row.gpu {
         parts.push(format!("GPU {:.1}%", g));
+    }
+    if let Some(v) = row.gpu_mem {
+        parts.push(format!("VRAM {}", crate::textfmt::human_bytes(v as f64)));
     }
     if let Some(j) = row.e12
         && e12span > 0.0
@@ -1821,6 +1824,11 @@ mod tests {
         // no ledger yet (the daemon just started): the energy part is left out
         r.sleep.clear();
         assert_eq!(mac_extras(&r, 0.0), "GPU 3.2%");
+        // discrete GPU VRAM shown alongside GPU % (Linux/Windows NVML, Linux DRM)
+        r.gpu_mem = Some(2 << 30);
+        assert_eq!(mac_extras(&r, 0.0), "GPU 3.2% · VRAM 2.0 GiB");
+        r.gpu = None;
+        assert_eq!(mac_extras(&r, 0.0), "VRAM 2.0 GiB");
     }
 
     #[test]
