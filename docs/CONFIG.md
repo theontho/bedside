@@ -171,15 +171,17 @@ An address without a port gets 7777; a path is a Unix socket.
 ```toml
 [hosts]
 gpu-box = "100.64.0.2:7777"   # no token
-nas = { addr = "nas.example.ts.net:7777", token = "file:~/.config/bedside/keys/nas" }
+nas = { addr = "nas.example.ts.net:7777", token = "file:~/.config/bedside/keys/nas", tags = ["storage", "prod"] }
 ```
 
 `token` is `"file:PATH"` (a file holding `NAME SECRET`, readable only by
-you) or `"env:VAR"`. A host with a token is read over an encrypted
+you) or `"env:VAR"`. `tags` is an optional array of short labels used for
+filtering in the fleet view (`/` search with `tag:NAME` or `#NAME`, or
+`t` to cycle tags). A host with a token is read over an encrypted
 session, and refused if its daemon asks for no token (it would serve the
 token's holder in the clear). The collector uses a host's `[hosts]`
-setting. An entry that is this machine is skipped. See
-docs/FLEET.md and docs/SECURITY.md.
+setting. An entry that is this machine is skipped (its `tags`, if any,
+are kept on the local host). See docs/FLEET.md and docs/SECURITY.md.
 
 ## `[cache]`
 
