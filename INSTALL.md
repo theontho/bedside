@@ -141,23 +141,19 @@ extracting it clears that.
 Each release also has a smaller build for every target,
 `bedside-lite-<version>-<target>.tar.gz` (`.zip` on Windows), listed in the
 same `SHA256SUMS`. It is bedside built with
-`--no-default-features --features storage,net,alerts`
+`--no-default-features --features storage,net`
 (docs/FEATURES.md): the collector and daemon with the on-disk store, the
-local API, the TCP API with token authentication and encryption
-(docs/SECURITY.md, "Encryption"), and alert rules with their notifications
-(docs/ALERTS.md), plus `status`, `reload`, `show`, `tail`, `summary`,
-`export`, `ports`, `fsck`, `token`, `discover`, `service`, `alerts` and
-`connect --stdio`. It leaves out
-the TUI, coding-agent tracking, agent-coord job tracking and the history
-collector;
+local API and the TCP API with token authentication and encryption
+(docs/SECURITY.md, "Encryption"), plus `status`, `reload`, `show`, `tail`,
+`summary`, `export`, `ports`, `fsck`, `token`, `service` and
+`connect --stdio`. It leaves out the TUI and the history collector;
 `bedside --version` says so.
 
 Use it on a headless machine that you watch from elsewhere, through the
-fleet view, `--host` or `ssh HOST bedside connect --stdio`, and where no
-coding agents or agent-coord jobs run: a server, a NAS, a small board. Take
-the full build on a machine where you run the TUI or track agents or jobs.
-The saving is disk and download; an idle lite daemon uses about as much
-memory as a full one with `agents = false` in its config.
+fleet view, `--host` or `ssh HOST bedside connect --stdio`: a server, a
+NAS, a small board. Take the full build on a machine where you run the TUI
+or the history collector. The saving is disk and download; an idle lite
+daemon uses about as much memory as a full one.
 
 The binary in each archive, MB (bedside-rapl, the Linux helper, is the
 same in both):
@@ -171,11 +167,8 @@ same in both):
 | Windows, x86_64 | 2.73 | 1.02 |
 | Windows, ARM | 2.25 | 0.90 |
 
-(release.yml's build of 0.3.0, rustc 1.96.1, before the lite build took
-in `alerts`; docs/FEATURES.md has more feature sets.) Alerts add about
-0.08 MB to it: on macOS, Apple silicon, 1.11 MB with `storage,net` and
-1.19 MB with `storage,net,alerts` (main after 0.3.0, rustc 1.96.1).
-Encryption (part of `net` since 0.4.0) adds 66 KB on macOS, Apple
+(release.yml's build of 0.3.0, rustc 1.96.1; docs/FEATURES.md has more
+feature sets.) Encryption (part of `net`) adds 66 KB on macOS, Apple
 silicon, and 132 KB on Linux, x86_64, to the lite and the full build
 alike (docs/FEATURES.md, "Encryption in `net`").
 
@@ -184,7 +177,7 @@ in it is still `bedside`, so it installs the same way as above and in
 place of the full one. Package managers (Homebrew, Scoop, winget, apt, dnf, pacman)
 and `install.sh` always install the full build (`install.ps1 -Lite` installs
 the lite build on Windows). From source:
-`cargo install bedside --no-default-features --features storage,net,alerts`.
+`cargo install bedside --no-default-features --features storage,net`.
 
 ## Build from source
 
@@ -205,10 +198,9 @@ On Windows, `.\install.ps1 -FromSource` (or `cargo build --release`) builds
 (`cargo build --release --target x86_64-pc-windows-gnu`). Run the TUI in
 Windows Terminal or any console with VT support (Windows 10 or newer).
 
-Every part is built by default. Cargo features leave out agent tracking
-(`agents`), job tracking (`jobs`), the TUI (`tui`), the TCP API and remote
-hosts (`net`), the on-disk store (`storage`), alert rules (`alerts`) or the history
-collector (`collector`), for example
+Every part is built by default. Cargo features leave out the TUI (`tui`),
+the TCP API and remote hosts (`net`), the on-disk store (`storage`) or the
+history collector (`collector`), for example
 `cargo build --release --no-default-features --features tui,net` for a
 remote viewer. [docs/FEATURES.md](docs/FEATURES.md) lists what each one
 covers and what a daemon without storage keeps.
@@ -232,7 +224,7 @@ Crates it depends on:
 - `snow` and `sha2`, for the TCP API's token handshake and encryption
   (the `net` feature).
 
-Everything else is written by hand, including CRC32, JSON, the terminal UI, the plug's HTTP client
+Everything else is written by hand, including CRC32, JSON, the terminal UI
 and the macOS framework bindings. [the Rust port's DEV-NOTES](https://github.com/theontho/bedside-testlangs/blob/main/testlangs/rust/docs/DEV-NOTES.md)
 explains why.
 
@@ -349,7 +341,7 @@ changes on the Pi itself:
   turn it off. Add `psi=1` to `/boot/firmware/cmdline.txt` and reboot to
   get `psi.*` and the memory-stall graph.
 - **Power:** the Pi 4 has no power sensor, so there are no watts and no
-  energy totals. A smart plug (`[plug]`) gives wall power.
+  energy totals.
 
 ## All-UID processes and Wi-Fi PHY on macOS (optional)
 

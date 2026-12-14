@@ -3,7 +3,7 @@
 The wire protocol of [bedside](https://github.com/theontho/bedside), a
 system monitor with history for Linux, macOS and Windows: frames, the
 request and answer codecs, history query results, the limits a query must
-keep, the info keys, the alerts and listening-sockets answers, the error
+keep, the info keys, the listening-sockets answers, the error
 names a daemon answers with (`err`), and the handshake's messages.
 
 It does no I/O and has no dependencies. To talk to a daemon, use
@@ -34,9 +34,9 @@ history bucket's n, min, avg and max in real units, `RFrame::buckets(name)`
 each with its start time, and `align` widens a range to whole steps.
 `decode_live` reads an `L` frame: the values and the sample's time to
 the millisecond (`LiveTime`). The requests with a payload have encoders
-that write every field: `query_frame`, `jobs_frame`, `job_series_frame`,
-`Subscribe::frame`, `usage::request_frame`, `procs::request_pids_frame`,
-`listening::request_frame`, `changes::request_frame`.
+that write every field: `query_frame`, `Subscribe::frame`,
+`procs::request_pids_frame`, `listening::request_frame`,
+`changes::request_frame`.
 
 One naming rule holds throughout: a `*_frame` function appends a whole
 frame (length, type, payload), ready to send as it is; `decode*` and
@@ -45,19 +45,15 @@ answer's payload. `frame` wraps a payload built by hand, `split_frame`
 cuts a frame into its type and payload, and `check_request` checks a
 request's payload with the decoders a daemon uses.
 
-The text answers have parsers and writers too: `alerts` (`w` → `W`:
-`alerts::parse`, `alerts::write_line`), `listening` (`t` → `T`, the
-listening sockets: `listening::parse`, `listening::write`) and `storage`
+The text answers have parsers and writers too: `listening` (`t` → `T`, the
+listening sockets: `listening::parse`, `listening::write`), `storage`
 (`v` → `V`, the storage facts: `storage::parse`, `storage::write`; the
 `u` request that sets `[retention]` and `[budget]`: `storage::set_frame`,
-`storage::decode_set`) and `sensors` (`n` → `N`: `sensors::parse` gives
+`storage::decode_set`), `sensors` (`n` → `N`: `sensors::parse` gives
 readings with a typed `Group` and `Unit`, a value and the upper bound
 when the host gives one; `sensors::parse_at_most` reads the first rows
 only; `sensors::write_row`, `sensors::write`), and `procs` (`p` → `P`:
-`procs::parse`, `procs::write`). The two JSON answers read into types
-too: `agents` (`g` → `G`, the coding agents: `agents::parse`,
-`agents::write`) and `jobs` (`j` → `J`: `jobs::parse`, `jobs::write`),
-with `json`, a small strict JSON reader and writer, under them.
+`procs::parse`, `procs::write`).
 
 The protocol is described in
 [docs/PROTOCOL.md](https://github.com/theontho/bedside/blob/main/docs/PROTOCOL.md):
@@ -74,20 +70,18 @@ connection starts with a hello that carries it: a daemon of another
 version answers with an error that says which side to upgrade, and a
 client stops at a challenge of another version (docs/PROTOCOL.md,
 "Versions"). Within a protocol version daemons only add (info keys,
-series, fields of text and JSON answers): a client ignores what it does
+series, fields of text answers): a client ignores what it does
 not know.
 
-The decoded answers (`events::Event`, `alerts::Alert`,
-`listening::Listener`, `RFrame`, ...) and the requests that may grow
-(`Subscribe`, `usage::AgentsRequest`) are `#[non_exhaustive]`, so that a
-later version can add fields and variants without breaking a build:
-build them with their `new` or from `Default`, then their
+The decoded answers (`events::Event`, `listening::Listener`, `RFrame`,
+...) and the requests that may grow (`Subscribe`) are `#[non_exhaustive]`,
+so that a later version can add fields and variants without breaking a
+build: build them with their `new` or from `Default`, then their
 `with_<field>` methods, one per public field (a text takes anything that
 converts into it, an optional field the value itself:
-`sensors::Reading::new(..).with_max(5000.0)`,
-`events::Job::default().with_label("build").with_lease("L7")`). The
-wire's fixed values (`Bucket`, `LiveTime`) are plain structs, and
-`changes::Cursor` is opaque (`from_bytes`, `as_bytes`, or its text).
+`sensors::Reading::new(..).with_max(5000.0)`). The wire's fixed values
+(`Bucket`, `LiveTime`) are plain structs, and `changes::Cursor` is opaque
+(`from_bytes`, `as_bytes`, or its text).
 
 ## License
 

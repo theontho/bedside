@@ -15,19 +15,13 @@ written in Rust. One binary of about 2.7–3.6 MB has three parts:
 - **`bedside`** is a terminal UI in the style of
   [btop](https://github.com/aristocratos/btop). It reads the local daemon
   or a remote one, and samples by itself when none runs. It zooms from live
-  to a year with scrollback, shows many hosts at once in a fleet view, and
-  has views for coding agents and agent-coord jobs.
-- **`bedside show | tail | summary | export | jobs | agents | alerts | ports
-  | status | fsck`** report on the stored data, for people and for scripts
-  and agents (`--json`, `--csv`).
+  to a year with scrollback and shows many hosts at once in a fleet view.
+- **`bedside show | tail | summary | export | ports | status | fsck`**
+  report on the stored data, for people and for scripts and agents
+  (`--json`, `--csv`).
 
-It also follows the coding agents that run on the host (Claude Code,
-Codex, Pi, GitHub Copilot CLI, Antigravity, Grok Build, OpenCode) from the
-logs they already write, tracks [agent-coord](https://github.com/theontho/skill-dump)
-jobs and the GPU they use, and evaluates alert rules you write. It needs no
-root, no provider login and no service beyond its own daemon; its
-dependencies are `libc`, `getrandom` and, for the encrypted TCP API,
-`snow` and `sha2`.
+It needs no root and no service beyond its own daemon; its dependencies
+are `libc`, `getrandom` and, for the encrypted TCP API, `snow` and `sha2`.
 
 ```
 gpu-box                                                ↯411W                                               16:26:17
@@ -39,7 +33,7 @@ SWAP ███░░░░░░░░░░░░░░░░░░░░░░
 ─ Network ──────────────────────────────────────────── │ CPU  ██████░░░░░░░░░░░░░░░░░░░░░░░░  76W  18% of total
 ▼ 14.0K/s                  ▲ 11.0K/s                   │ GPU  █████████████████████████████░ 335W       of 350W
 peak 2.1M/s  ·  tailscale ▼0B/s ▲0B/s                  │ $0.269/h · $6.46/day at ≈489W wall est.
-q quits · live · +/- zoom · ←→ scroll · j jobs · tab host · 1s
+q quits · live · +/- zoom · ←→ scroll · tab host · 1s
 ```
 
 ## Install
@@ -69,9 +63,9 @@ bedside export --since 2h --metrics 'cpu,mem.*' --csv
 ```
 
 In the TUI, `?` shows the keys of the view you are in and the options;
-`+`/`-` zoom, `←`/`→` scroll back, `f` opens the fleet view, `j` the jobs,
-`a` the agents, `p` hides names for screenshots and `q` quits. Set
-`price_per_kwh` in `~/.config/bedside/config.toml` to see cost.
+`+`/`-` zoom, `←`/`→` scroll back, `f` opens the fleet view, `p` hides
+names for screenshots and `q` quits. Set `price_per_kwh` in
+`~/.config/bedside/config.toml` to see cost.
 
 ## The views
 
@@ -82,13 +76,9 @@ In the TUI, `?` shows the keys of the view you are in and the options;
   more rows than the window has, the page scrolls. Mouse and touch work.
 - **The fleet view** (`f`): every host at once, as cards or as a table
   with one line per host, sorted and filtered as you like, and a period
-  view (`e`) of energy, cost and agent tokens per host.
-- **The agents view** (`a`): coding-agent sessions with their state
-  (working, idle, recent), repository, model, CPU, memory and tokens, and
-  the totals of today or the last days.
-- **The jobs view** (`j`): agent-coord jobs, what each reserved and what
-  it used, GPU included.
-- **The alerts list** (`!`) and the **storage page** (`S` in `?`).
+  view (`e`) of energy and cost per host.
+- **The storage page** (`S` in `?`): per-tier disk use, retention and
+  budget settings.
 
 [docs/TUI.md](docs/TUI.md) has every key and the layout rules;
 [docs/METRICS.md](docs/METRICS.md) lists what is measured on each system,
@@ -109,54 +99,11 @@ On each host, `[api] listen` opens the TCP API and `bedside token add
 laptop` makes a token for your machine; a listener reachable from the
 network needs tokens unless you write `auth = "off"`. The history
 collector and programs built on bedside-client can also use `ssh HOST
-bedside connect --stdio`, which needs no TCP listener. Daemons can advertise themselves on the local network (`[discovery]`,
-`bedside discover`), and one daemon can keep a copy of every host's
-history (`[collector]`). TCP connections with a token are always
-encrypted, keyed by the same tokens. See [docs/FLEET.md](docs/FLEET.md),
-[docs/SECURITY.md](docs/SECURITY.md) and
+bedside connect --stdio`, which needs no TCP listener. One daemon can keep
+a copy of every host's history (`[collector]`). TCP connections with a
+token are always encrypted, keyed by the same tokens. See
+[docs/FLEET.md](docs/FLEET.md), [docs/SECURITY.md](docs/SECURITY.md) and
 [docs/COLLECTOR.md](docs/COLLECTOR.md).
-
-## Coding agents and jobs
-
-From the session logs each agent writes, bedside records tokens per minute
-(input, output, cache read and write, reasoning) and their cost as series,
-keeps a per-day table by agent, model and repository, and tells which
-sessions are working and which wait for you. Logs are read incrementally,
-only when the system reports them changed, so an idle host costs almost
-nothing; credential files are never opened. Cost is what the agent logged
-where it logs one, else an estimate from a price table you can override
-(`prices.toml`, `bedside prices`); models without a price are marked.
-
-```sh
-bedside agents --since 7d --by repo   # tokens and cost per repository (or kind, model, day)
-bedside agents --live                 # the sessions running now
-bedside jobs --since 7d               # agent-coord jobs: reserved and used cores, memory, GPU, energy
-```
-
-See [docs/CODING-AGENTS.md](docs/CODING-AGENTS.md) and
-[docs/JOBS.md](docs/JOBS.md). `agents = false` or `jobs = false` in the
-config turns either off.
-
-## Alerts
-
-The daemon can watch its own samples and notify you, on the desktop or
-through any command (a phone push, a chat message):
-
-```toml
-[alerts]
-command = 'curl -s -d "$BEDSIDE_ALERT_MESSAGE" ntfy.sh/my-topic'
-
-[alerts.rules]
-cpu_busy = "cpu > 90 for 5m clear 80"
-disk_full = "fs.*.free% < 10 clear 12"
-host_down = "host.*.up < 1 for 2m"
-waiting = "agents.waiting for 2m"     # a coding agent has waited 2 minutes for you
-gpu_job = "jobs.gpu.done"             # a GPU job ended
-```
-
-Nothing is evaluated until you write rules. `bedside alerts` lists the
-active and recent ones; `bedside reload` takes changed rules without a
-restart. See [docs/ALERTS.md](docs/ALERTS.md).
 
 ## Using the data from your own program
 
@@ -164,9 +111,9 @@ restart. See [docs/ALERTS.md](docs/ALERTS.md).
 are made to be read by scripts. Programs can also talk to a daemon
 directly: [bedside-client](crates/bedside-client/README.md) connects (local
 socket, TCP with a token, or SSH), reads the info, live samples with typed
-accessors, history, agents, alerts and listening sockets, and explains a
-failed connection; [bedside-proto](crates/bedside-proto/README.md) is the
-wire protocol alone. Both are on crates.io.
+accessors, history and listening sockets, and explains a failed connection;
+[bedside-proto](crates/bedside-proto/README.md) is the wire protocol alone.
+Both are on crates.io.
 `cargo run --example remote_viewer -p bedside-client -- HOST` prints a
 host's CPU, memory and power once a second.
 
@@ -179,7 +126,7 @@ each feature set):
 
 | | CPU (share of one core) | RSS |
 |---|---|---|
-| daemon, Linux (Ryzen 5600X + RTX 3090, loaded, job tracking on) | ≈0.15% | 13.4 MB, of which 4.5 MB anonymous |
+| daemon, Linux (Ryzen 5600X + RTX 3090, loaded) | ≈0.15% | 13.4 MB, of which 4.5 MB anonymous |
 | daemon, macOS (M1 Pro, 2 s interval) | ≈0.08% | 11.3 MB |
 | daemon, Windows 11 (6-core VM on the Ryzen) | ≈0.06% | 8.5 MB working set, of which 2.3 MB private |
 | TUI against the daemon, Linux | ≈0.03% | 4.0 MB |
@@ -196,12 +143,8 @@ each feature set):
 - [docs/METRICS.md](docs/METRICS.md): what is measured on Linux, macOS and
   Windows, and per process.
 - [docs/CONFIG.md](docs/CONFIG.md): every configuration key.
-- [docs/FLEET.md](docs/FLEET.md): hosts, the fleet view and finding hosts
-  on the network; [docs/COLLECTOR.md](docs/COLLECTOR.md): the history
-  collector.
-- [docs/CODING-AGENTS.md](docs/CODING-AGENTS.md) and
-  [docs/JOBS.md](docs/JOBS.md): agent and job tracking.
-- [docs/ALERTS.md](docs/ALERTS.md): alert rules and notifications.
+- [docs/FLEET.md](docs/FLEET.md): hosts and the fleet view;
+  [docs/COLLECTOR.md](docs/COLLECTOR.md): the history collector.
 - [docs/SECURITY.md](docs/SECURITY.md): the local socket, API tokens,
   encryption and what the TCP API does and does not protect.
 - [docs/STORAGE.md](docs/STORAGE.md): tiers, retention, budgets and the

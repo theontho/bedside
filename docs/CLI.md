@@ -5,14 +5,14 @@ starts the TUI (docs/TUI.md).
 
 ```
 bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (local daemon by default)
-       [--fleet] [--discover] [--privacy 1|2] [--no-mouse] [--interval SECONDS]
-       [--dump WxH | --dump-ansi WxH] [--zoom N] [--jobs | --agents | --ports]
+       [--fleet] [--privacy 1|2] [--no-mouse] [--interval SECONDS]
+       [--dump WxH | --dump-ansi WxH] [--zoom N] [--ports]
        [--keys STR] [--scroll ROWS]                 one frame as text (with colours), then exit
 bedside --version | --help
 bedside daemon [--interval SECONDS] [--log FILE]  collector + read-only API; --log: messages to
                                                   FILE (kept under 1 MiB), not stderr
 bedside status                                    daemon, storage use per tier, projection
-bedside reload                                    daemon re-reads [retention], [budget], [alerts] (or SIGHUP)
+bedside reload                                    daemon re-reads [retention], [budget] (or SIGHUP)
 bedside storage [--target SIZE|auto|off] [--dry-run]
                                                   one total size for this machine's history (below)
 bedside show [-n 30]                              the latest samples, one line each
@@ -20,15 +20,7 @@ bedside tail [-n 10]                              the same, then follow new samp
 bedside summary --since 7d [--json] [--tz Z]      avg/p5/p50/p95/max, time above thresholds,
                                                   kWh, cost, idle floor and its yearly cost,
                                                   cpu/load1/mem.used by local hour of day
-bedside jobs [--since 7d] [--by label|as|repo] [--json]
-bedside agents [--since 7d] [--by kind|repo|model|day] [--json] [--privacy 1] [--tz Z]
-bedside agents --live [--json] [--privacy 1]      running coding-agent sessions
-bedside agents-backfill [--since 30d] [--apply] [--days-only]
-                                                  rebuild the tok.*/ses.* series from the agents' logs
-bedside prices [--defaults]                       the agent price table in use, or the default file
-bedside alerts [--json]                           active and recent alerts (docs/ALERTS.md)
 bedside ports [--json] [--env A,B]                listening TCP and UDP sockets and their processes
-bedside discover [--json]                         daemons on the local network that advertise themselves
 bedside export --since 2h [--until T] [--step 1m] [--metrics a,b] [--wall] [--tz Z] --csv
 bedside fsck                                      verify every chunk (CRC and decode)
 bedside connect --stdio                           the local daemon's protocol on stdin/stdout
@@ -45,7 +37,7 @@ bedside report-issue [--output PATH] [--json] [--logs N] [--no-redact]
 
 Every command except `import-btop` and `macos-helper` also accepts
 `--config PATH`, `--data DIR` and `--socket PATH`. The TUI, `show`, `tail`,
-`summary`, `jobs`, `agents`, `alerts`, `ports`, `export` and `report-issue`
+`summary`, `ports`, `export` and `report-issue`
 also take `--host NAME|ADDR` (a `[hosts]` name or an address) and `--token
 file:PATH|env:VAR` (the token for that `--host`, else its `[hosts]`
 entry's).
@@ -65,17 +57,14 @@ dev-build-version
 `--since` and `--until` accept `30m`, `12h`, `7d`, `2w`, `3mo`, `1y`, or a
 local time such as `2026-12-01` or `"2026-12-01 08:00"`.
 
-**Time zones.** `--tz` (the TUI, `summary`, `agents`, `export`; the
+**Time zones.** `--tz` (the TUI, `summary`, `export`; the
 config's `tz` sets the default) names the zone days and times are shown
 in: `local` (this machine's, the default), `host` (the host's: its
 daemon's `tz`, else its UTC offset), `UTC`, an IANA name
 (`Asia/Kolkata`) or an offset (`+05:30`). A `--since`/`--until` date or
 time is read in it. `summary` shows its range and the hour-of-day table
 in it; `export` writes its `time` column as ISO 8601 with the offset
-(`2026-12-08T14:00:05+01:00`) in it; `agents --by day` and the agents
-totals sum the host's UTC 15-minute buckets into the days of that zone
-(docs/CODING-AGENTS.md). With `host`, or a daemon from before the
-buckets, `agents` shows the daemon's own days and says so.
+(`2026-12-08T14:00:05+01:00`) in it.
 
 Each command takes only the options listed for it: an unknown option, one
 the command does not use, a bad value (`--interval abc`, `-n 0`,
@@ -102,7 +91,7 @@ time      cpu% core% busy     u/s/io%  load availG swapG stall m/io disk r/w MB/
 `stall m/io` is memory and I/O stall in ms per second (Linux; on macOS the
 column is `mem press`, the memory-pressure percentage); disk and network
 are summed over physical disks and interfaces (not Tailscale or VPNs); `W`
-is the plug, the whole Mac, or the CPU package; the GPU is the first one.
+is the whole Mac or the CPU package; the GPU is the first one.
 
 `export --csv` writes a `time` column (ISO 8601 with the UTC offset, in
 the `--tz` zone) and a `unix` column, then one column per series.
@@ -116,7 +105,7 @@ storage page's words: where the data directory is and how big its
 filesystem is, the recommended disk limit and why, the limit in use
 (`★auto` by default: the recommended one capped at 256M, followed as the
 disk and growth change), and per row ("every 2 s", "every minute", "every
-15 min", "jobs") its use, growth per day, how far it goes back, what it
+15 min") its use, growth per day, how far it goes back, what it
 uses and whether it was set by hand (`set`) or not (`auto`). `--target`
 edits the limit the way the TUI's storage page does (docs/STORAGE.md,
 "One disk limit per machine"): `auto` gives the limit and every row back
@@ -137,8 +126,7 @@ detail              used     per day                goes back                  u
 every 2 s            0 B    ~3.0 MiB         7 days → 28 days       21 MiB → 84 MiB  auto
 every minute         0 B  ~307.2 KiB    1.4 years → 5.8 years     158 MiB → 632 MiB  auto
 every 15 min         0 B   ~21.5 KiB    10 years → 39.9 years      77 MiB → 306 MiB  auto
-jobs                 0 B         0 B                 180 days                   0 B  auto
-agents/, jobs/live.state and the open hour (the WAL) are outside the limit
+the open hour (the WAL) is outside the limit
 
 dry run: nothing written
 ```
@@ -159,7 +147,7 @@ in a loop:
 - `bedside show -n 30`: the last 30 samples, for a quick look at what is
   happening now (or, after a crash, what happened just before it).
 - `bedside tail`: the same, then each new sample as it comes; for watching a
-  job run. Stop it with Ctrl-C.
+  workload run. Stop it with Ctrl-C.
 - `bedside summary --since 24h --json`: per-series avg/p50/p95/max, % of
   time above thresholds, energy and cost, and cpu/load/memory by local hour,
   for "how has this machine been doing". Use `--since 7d` for longer
@@ -167,13 +155,6 @@ in a loop:
 - `bedside export --since 2h --metrics 'cpu,cpu.max,stall.*' --csv`: the
   raw series of a window, for a closer look at one incident (`--since` and
   `--until` take local times such as `"2026-12-08 13:40"`).
-- `bedside jobs --since 7d`: what each agent-coord job reserved and what it
-  used (cores, memory, GPU, energy), to size `--cores`/`--mem`.
-- `bedside agents --since 7d --by repo`: coding-agent tokens and estimated
-  cost per repository (or `--by kind|model|day`); `bedside agents --live`:
-  the sessions running now.
-- `bedside alerts`: the alerts that are active and those that fired lately,
-  on hosts with alert rules.
 - `bedside ports`: what listens on the host (each listening TCP socket and
   bound UDP socket, with its process and command line), from the daemon
   or, with none running, read in place; no `lsof` or `ss` needed. Other
@@ -185,13 +166,6 @@ in a loop:
   `[api] proc_env` allows it (by default: with a token; docs/CONFIG.md); on
   macOS only for the daemon's own process unless the root helper runs,
   and then for its user's processes; not on Windows.
-- `bedside agents-backfill --since 30d`: compare the stored token series
-  with a fresh count of the agents' logs; `--apply` (daemon stopped)
-  rewrites them from the logs, filling hours the daemon missed and dropping
-  what a tracker bug counted. Rewritten chunks are copied to
-  `<data>/backfill-backup-<time>/` first. It also adds the per-day totals
-  of days before the oldest one kept, from the logs still on disk;
-  `--since 400d --days-only` does only that (no token series).
 
 - `bedside report-issue [--output PATH] [--json] [--logs N] [--no-redact]`:
   collect a read-only, privacy-redacted Markdown (or `--json`) diagnostic

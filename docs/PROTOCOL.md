@@ -17,8 +17,8 @@ the connection with a message that says which side to upgrade
 with protocol 3 (bedside 0.3): it has no compatibility paths for older
 clients or daemons, which get only that message.
 
-Within a version a daemon only adds: info keys, series, fields of JSON and
-text answers, and error names. So a client ignores info keys, series,
+Within a version a daemon only adds: info keys, series, fields of text
+answers, and error names. So a client ignores info keys, series,
 fields and lines it does not know, and treats an `E` name it does not know
 as a generic error. Request payloads are fixed: a request with bytes its
 layout does not have is answered `E` `Corrupt`. A change to a request or a
@@ -319,35 +319,26 @@ request with bytes left over, or too few, is answered `E` `Corrupt`.
 | `i`  | info        | none | `I` |
 | `s`  | subscribe   | none, or u8 flags (1 = events; the other bits are reserved: `E` `Corrupt`); sent without flags as none | `D`, then `L` every sample (and a new `D` before the first `L` whose directory changed); with 1, `H` frames of events between them ([Events](#events-s-with-flag-1--h)) |
 | `c`  | query       | i64 start, i64 end, u32 step, u16 n, n × str16 name | `C` |
-| `j`  | jobs        | i64 since (0 = live jobs only), u8 flags (1 = `groups`: the finished jobs since `since` summed by label instead of listed) | `J`; with `groups`: `live`, `from`, `groups` (label, jobs, wall_s, used_core_h, res_core_h, cores_p95_max, mem_peak, vram_peak, gpu_h, e_gpu_wh, wh, last; the most energy first, at most 200), `groups_more`, and `oldest` when the files keep less than asked |
-| `k`  | job series  | str16 key (lease id such as `L123`, or the job's unit name) | `C` (tier `job`), as for `c` |
 | `p`  | processes   | u8 sort key (0 cpu, 1 mem, 2 disk, 3 net, 4 energy, 5 time), u16 n, u16 count, count × u32 pid (at most 256; 0: every process, see [By pid](#by-pid)) | `P` |
 | `n`  | sensors     | none | `N` |
-| `g`  | agents      | i64 since (0 = no per-day rows), u8 flags (1 = no details, 2 = `periods`: per-kind totals for today, yesterday, the last 7 and 30 days; 0x10, 0x20, 0x40 = leave input, cached input or output tokens out of the rates: `tok_min`, `spark`), u16 days (with 2 and not 0: a period of the last that many days too, named `<days>d`), u8 by, u16 n, n × (i64 from, i64 to) (at most 4096 ranges; see [Usage ranges](#usage-ranges)) | `G`; with `periods`, `oldest`: the first day kept; with ranges, `ranges` and `oldest_t` |
 | `l`  | reload      | none | `O`; over TCP always `E` `LocalOnly` |
-| `w`  | alerts      | none | `W`; `E` `NoAlerts` from a daemon without alert rules |
 | `t`  | listening sockets | u16 n, n × str16 environment variable name (at most 32; see "Listening sockets") | `T` |
 | `v`  | storage facts | none | `V` (daemons with `storage_cfg=1`); over TCP always `E` `LocalOnly` |
 | `u`  | set storage | text (see "Storage settings") | `O`; over TCP always `E` `LocalOnly` |
 | `y`  | changes     | 40-byte cursor (all zero: none; see [Changes](#changes-y--y)) | `Y` |
 
-The info says which of `j`, `p`, `n`, `g` and `w` a daemon serves
-(`jobs=1`; `procs=…`; `sensors=1`, absent where the platform has no
-sensor readings; `agents=…`, absent with `agents = false`; `alerts=1`),
-and whether it has events (`s` with flag 1) and `y` (`caps`);
-clients send them only then, and show no jobs, process, sensors, agents
-or alerts box otherwise (a daemon without agents answers `g` `E`
-`NoAgents`, one without alert rules `w` `E` `NoAlerts`).
+The info says which of `p` and `n` a daemon serves (`procs=…`; `sensors=1`,
+absent where the platform has no sensor readings), and whether it has
+events (`s` with flag 1) and `y` (`caps`); clients send them only then,
+and show no process or sensors box otherwise.
 
-`l` makes the daemon re-read `[retention]`, `[budget]` and `[alerts]` (with
-`[alerts.rules]`) from its config file, as SIGHUP does (`bedside reload`
-sends it); the tiers and budgets apply from the next retention pass (the
-hourly seal), jobs' retention from its next daily pass, the alert rules
-from the next sample (the info's `alerts=1` comes or goes at once). It and
-`u` are the only requests that change anything, so they are
-served on the local socket or pipe only: a TCP client gets `E` `LocalOnly`
-(authenticated or not). A config file the daemon cannot parse is answered
-`E` `ReloadFailed` and the settings stay as they were.
+`l` makes the daemon re-read `[retention]` and `[budget]` from its config
+file, as SIGHUP does (`bedside reload` sends it); the tiers and budgets
+apply from the next retention pass (the hourly seal). It and `u` are the
+only requests that change anything, so they are served on the local socket
+or pipe only: a TCP client gets `E` `LocalOnly` (authenticated or not). A
+config file the daemon cannot parse is answered `E` `ReloadFailed` and the
+settings stay as they were.
 
 ### Storage settings (`v` → `V`, `u` → `O`)
 
@@ -373,7 +364,7 @@ ignored and later versions may append fields:
 | `fs.size`, `fs.free` | `1999...`, `1200...` | its size, and the bytes free to the daemon's user |
 | `store.<c>`, `store.total` | `store.raw=9646899,2306867,2592000,52428800,102` | as in the info (below) |
 | `auto` | `auto=raw,1m` | the budgets not set by hand: `[budget]` lines whose comment ends with `# auto`, and categories with no line; a line without it (`"off"` included) was set by hand. Under `total = "auto"` the planner owns them; under a size they are applied as written and the mark only says the user did not set them (docs/STORAGE.md, "What the config file says") |
-| `auto.retention` | `auto.retention=1m,15m,jobs` | the retentions a planner owns, the same way (`[retention]` lines) |
+| `auto.retention` | `auto.retention=1m,15m` | the retentions a planner owns, the same way (`[retention]` lines) |
 | `auto.total` | `auto.total=1` | `[budget] total` is `"auto"` or absent: the `store.total` budget is the daemon's recommendation for its machine |
 | `interval_ms` | `interval_ms=2000` | milliseconds between raw samples (the page names the raw row "every 2 s"); absent from older daemons |
 | `file` | `file=raw,1800000000,1800003600,123456,0` | one file a budget counts: category, start and end of its span (Unix seconds), bytes, and `1` when no budget deletes it (the newest of its kind, or the current one); one line per file, oldest first |
@@ -382,7 +373,7 @@ ignored and later versions may append fields:
 
 | line | meaning |
 |------|---------|
-| `retention.<c>=<seconds>` | `[retention]` of `raw`, `1m`, `15m` or `jobs` (0 or more, as the config file takes) |
+| `retention.<c>=<seconds>` | `[retention]` of `raw`, `1m` or `15m` (0 or more, as the config file takes) |
 | `budget.<c>=<bytes>` or `budget.<c>=off` | that `[budget]` key, or none |
 | `budget.total=<bytes>`, `budget.total=off` or `budget.total=auto` | `[budget] total` |
 | `auto=<c>,<c>` | these budgets set in this request are a planner's: marked `# auto` (after any comment there), or with no line when `off`; the other budgets set in it lose the mark, and one set `off` is written `"off"` |
@@ -399,9 +390,8 @@ load afterwards, `E` `SaveFailed`, and nothing changed.
 
 A client that keeps its own copy of a host's data (Sheprd keeps one per
 machine) and reconnects after hours asks what changed since its last
-sync, then fetches only that: the history buckets, agent usage buckets
-and finished jobs that are new or changed, not everything the daemon
-keeps.
+sync, then fetches only that: the history buckets that are new or changed,
+not everything the daemon keeps.
 
 The request is a **cursor**: 40 bytes the last `Y` answer handed out, or
 40 zero bytes the first time (or after losing it). It is opaque: a client
@@ -413,23 +403,20 @@ A daemon with `changes` in its info's `caps` answers it; one from before
 it answers `E` `Corrupt`.
 
 `Y` is text, `key=value` lines; unknown keys are ignored (later versions
-may add some, such as another tier's `history.oldest.<tier>` or another
-store's pair). Times are Unix seconds; an empty value is none. `t`,
-`cursor`, `full` (`0` or `1`), `history.from` and the three
-`history.oldest` keys are always sent, and a store's `from` and `oldest`
-come together; a client takes an answer with one of those missing, a
-known key whose value does not read, or a line without `=` as malformed
-(bedside-proto's `changes::parse`: `Corrupt`):
+may add some, such as another tier's `history.oldest.<tier>`). Times are
+Unix seconds; an empty value is none. `t`, `cursor`, `full` (`0` or `1`),
+`history.from` and the three `history.oldest` keys are always sent; a
+client takes an answer with one of those missing, a known key whose value
+does not read, or a line without `=` as malformed (bedside-proto's
+`changes::parse`: `Corrupt`):
 
 | key | example | meaning |
 |-----|---------|---------|
 | `t` | `1800000000` | the daemon's time |
 | `cursor` | 80 hex digits | the cursor to send next time |
-| `full` | `0` | `1`: the cursor was none, another daemon's, or of a change journal that was lost: every `from` is the oldest time kept |
+| `full` | `0` | `1`: the cursor was none, another daemon's, or of a change journal that was lost: `history.from` is the oldest time kept |
 | `history.from` | `1799971200` | history at or after this time may have changed since the cursor; empty: none kept |
 | `history.oldest.raw`, `.1m`, `.15m` | `1797379200` | the first time each tier keeps (its oldest chunk, or the open hour) |
-| `agents.from`, `agents.oldest` | `1799997300`, `1792224000` | the same for coding-agent usage (by the time of the usage); absent from a daemon that does not track agents |
-| `jobs.from`, `jobs.oldest` | `1799990000`, `1787000000` | the same for finished jobs (by their `end`); absent from a daemon that does not track jobs |
 
 ```
 t=1800000000
@@ -439,28 +426,19 @@ history.from=1799971204
 history.oldest.raw=1797379200
 history.oldest.1m=1737000000
 history.oldest.15m=1737000000
-agents.from=1799970912
-agents.oldest=1792224000
 ```
 
-**The sync.** After the `Y` (one round trip), every fetch can go out at
-once, pipelined (a second round trip):
+**The sync.** After the `Y` (one round trip), every tier fetch can go out
+at once, pipelined (a second round trip):
 
-1. **History**, per tier the client keeps: a `c` of the names it keeps
-   (from `D`) over `[start, t + step)` with the tier's step (60 for `1m`,
-   900 for `15m`; the sampling interval for `raw`), where `start` is
-   `history.from`, or the tier's `oldest` when that is later
-   (bedside-client: `Changes::history_start`), rounded down to the step.
-   A name with nothing new costs its name and a few bytes in the answer;
-   a query the size limit refuses (`TooLarge`: 16 bytes a bucket and
-   series, such as 8 hours of `raw` for every series) goes as several
-   shorter ones.
-2. **Agent usage**: a `g` with one range per 15-minute bucket from
-   `agents.from` (rounded down to 15 minutes) to now, `by` = 1 (kind,
-   model and repository): [Usage ranges](#usage-ranges). 4096 ranges at
-   most per request (42 days); a full sync of a longer `oldest` takes
-   several.
-3. **Finished jobs**: `j` with `since` = `jobs.from`.
+Per tier the client keeps, send a `c` of the names it keeps (from `D`)
+over `[start, t + step)` with the tier's step (60 for `1m`, 900 for `15m`;
+the sampling interval for `raw`), where `start` is `history.from`, or the
+tier's `oldest` when that is later (bedside-client:
+`Changes::history_start`), rounded down to the step. A name with nothing
+new costs its name and a few bytes in the answer; a query the size limit
+refuses (`TooLarge`: 16 bytes a bucket and series, such as 8 hours of
+`raw` for every series) goes as several shorter ones.
 
 The client then **replaces** what it holds from those starts on with the
 answers, keeps what is older, and stores the new cursor only once all of
@@ -472,25 +450,23 @@ replaces all it holds that the daemon still has.
 budgets delete: that data was true when it was fetched, so a client keeps
 it (under its own retention), and `oldest` says what the daemon can no
 longer give again. A change to data that is still kept (an hour stored
-late, a log read late, a clock set back) is always behind `from`.
+late, a clock set back) is always behind `from`.
 
-**How the daemon knows.** Each store writes at a data time (a sample's
-time, a usage event's, a job's end) that almost always moves forward; the
-cursor holds each store's newest one (its frontier, never past the
-clock), and a write at or after it is new to the client by itself. Writes
-behind a frontier (an hour a full disk kept in memory, then stored; the
-hour reopened after the clock was set back; a log read late; usage a
-restarted daemon reads from its downtime) are lines of a small change
-journal, `<data>/changes` ([FORMAT.md](FORMAT.md#change-journal-changes)),
-and the cursor also holds the journal's id and line count. `from` is the
-cursor's frontier or the earliest journal line since, whichever is
-earlier. So:
+**How the daemon knows.** The history store writes at a data time (a
+sample's time) that almost always moves forward; the cursor holds its
+newest one (its frontier, never past the clock), and a write at or after
+it is new to the client by itself. Writes behind a frontier (an hour a
+full disk kept in memory, then stored; the hour reopened after the clock
+was set back) are lines of a small change journal, `<data>/changes`
+([FORMAT.md](FORMAT.md#change-journal-changes)), and the cursor also holds
+the journal's id and line count. `from` is the cursor's frontier or the
+earliest journal line since, whichever is earlier. So:
 
 - **Restarts** keep cursors good (the journal is a file); each start adds
-  a line per store at its own time, so a clock set back across the
-  restart, or a restarted daemon's reading of its downtime, lowers `from`
-  as needed. A daemon built without storage keeps the journal in memory:
-  after its restart every cursor gets `full=1` (its history is gone too).
+  a line at its own time, so a clock set back across the restart lowers
+  `from` as needed. A daemon built without storage keeps the journal in
+  memory: after its restart every cursor gets `full=1` (its history is
+  gone too).
 - **Clock changes** move no line numbers: a write behind a frontier is a
   line whatever the clock says. A cursor whose frontier is ahead of a
   clock set back still gets the writes since.
@@ -499,78 +475,26 @@ earlier. So:
 - A journal that is lost or does not read starts anew with another id:
   old cursors get `full=1`, never a wrong `from`.
 
-### Alerts (`w` → `W`)
-
-A daemon with alert rules ([ALERTS.md](ALERTS.md)) says `alerts=1` in its info;
-clients send `w` only then (a daemon without rules answers `E`
-`NoAlerts`). `W` is text: a header line
-`t=<unix seconds>`, then one line per alert, active ones first and then the
-recent cleared ones, newest first. A line is tab-separated `key=value`
-fields in any order; unknown keys must be ignored, and values hold no tabs
-or newlines:
-
-| key | meaning |
-|-----|---------|
-| `state` | `active` or `cleared` |
-| `rule` | the rule's name (`[alerts.rules]`) |
-| `subject` | what it fired on: a series (`cpu`, `t.cpu`), a percentage (`fs.root.free%`), `host.<name>.up`, `agents.cost.today` or `agents.<kind>.cost.today`, a waiting session (`agents.<kind>.<first 8 characters of its id>`; `agents.<kind>` to a client that does not get agent details, see below), a job that ended (`jobs.<lease>`) |
-| `since` | when it fired, Unix seconds (a job's: when the job started) |
-| `until` | when it cleared (cleared alerts only; a job's: when it ended) |
-| `value` | the value that fired it (a waiting session's: seconds waited; a job's: its run time in seconds) |
-| `peak` | the furthest past the limit it went while active |
-| `limit`, `op` | the rule's limit and comparison (`>`, `>=`, `<`, `<=`); neither for a job |
-| `msg` | one line describing it |
-| `notified` | `1` when its firing was notified (desktop or command); absent: not |
-
-A waiting session's message names its place and title ("claude session
-in bedside/wt1 (fix the flaky test) waiting for input for 2m"); to a
-client that `[api] agent_details` keeps the details from (as for `g`,
-below) the subject is `agents.<kind>` and the message "claude session
-waiting for input for 2m". A finished job's message ends with the
-agent-coord agent that held it ("job train finished after 1h (L7); it
-used the GPU; leased by wt-3"); such a client gets the message without
-"; leased by …", and with the job's generic label in place of its own
-("job 3 finished after 1h (L7)", as in `j`, below): the message is
-written anew from the lease and the run time (`value`) alone, so nothing
-of the label or the agent comes through, whatever they hold. It does not
-say whether the job used the GPU (a label could fake that too; `j` has
-each job's GPU time). A history file from before
-protocol 4 ("job train finished after 1h (L7, wt-3)") is rewritten in
-this form once when the daemon starts; the old file stays as
-`alerts.pre-v4` in the data directory.
-
-```
-t=1797069060
-state=active	rule=disk_full	subject=fs.root.free%	since=1797069018	value=9.2	peak=8.7	limit=10	op=<	msg=fs.root.free% 9.2 < 10
-state=cleared	rule=cpu_busy	subject=cpu	since=1797061000	until=1797061900	value=93.5	peak=99	limit=90	op=>	msg=cpu 93.5 > 90 for 5m; cpu back to 71 after 15m (worst 99)
-```
-
-`bedside_proto::alerts` parses and writes it; the daemon's history file
-(`alerts` in its data directory) holds the same lines after a `#` comment.
-
 ### Events (`s` with flag 1 → `H`)
 
-Clients that would otherwise poll `g`, `j`, `t` and `w` for what changed
-subscribe with flag 1: the daemon then puts `H` frames of events between
-the samples. A subscription without the flag gets exactly the frames it
-did before (the same bytes); a later `s` with or without the flag turns
-events on or off for the connection. Events came within protocol 4: an
-`s` without flags is sent with no payload, which every protocol-4 daemon
-takes. A daemon with events says so in its info (`events` in `caps`); a
-client sends flag 1 only then, and polls otherwise (a daemon from before
-events answers flag 1 with `E` `Corrupt`).
+Clients that would otherwise poll `t` for what changed subscribe with flag
+1: the daemon then puts `H` frames of events between the samples. A
+subscription without the flag gets exactly the frames it did before (the
+same bytes); a later `s` with or without the flag turns events on or off
+for the connection. Events came within protocol 4: an `s` without flags is
+sent with no payload, which every protocol-4 daemon takes. A daemon with
+events says so in its info (`events` in `caps`); a client sends flag 1
+only then, and polls otherwise (a daemon from before events answers flag 1
+with `E` `Corrupt`).
 
 While at least one subscriber has the flag, the daemon keeps what it last
-saw of each source and, after each sample, says what changed since its
-last look: the jobs and alerts every sample, the coding-agent sessions
-every 2 s (a process scan and the sessions' list, as for `g`), the
+saw and, after each sample, says what changed since its last look: the
 listening sockets every 5 s (as for `t`). With no such subscriber none of
-this runs. The first subscriber starts the keeping with a look of its
-own, which sends nothing: events say what changes from the subscribe on.
-To start, a client subscribes with the flag, then asks for the state as it
-is (`g`, `j`, `t`, `w`) on the same connection, and applies the events
-that follow to it; an event may repeat what such an answer already
-showed.
+this runs. The first subscriber starts the keeping with a look of its own,
+which sends nothing: events say what changes from the subscribe on. To
+start, a client subscribes with the flag, then asks for the state as it is
+(`t`) on the same connection, and applies the events that follow to it; an
+event may repeat what such an answer already showed.
 
 `H` is text, at most one frame a sample for each subscriber: a header
 line `t=<unix milliseconds>` (when the daemon looked), then one line per
@@ -586,52 +510,20 @@ reads the rest of the frame.
 
 | `ev` | when | fields |
 |------|------|--------|
-| `agent.started` | a session starts running: its process appears, or its log is written again after it ended | `id`, `kind`, `state` (always); `pid`, `model`, `start`, `last` when known; with details `details=1`, and `session`, `cwd`, `repo`, `worktree` (not the main one), `branch`, `title` when known |
-| `agent.working` | a running session starts working (`idle` → `working`, as `g` tells them apart) | as `agent.started` |
-| `agent.waiting` | a running session waits for input (`working` → `idle`) | as `agent.started` |
-| `agent.ended` | it stops running: its process exits (`state=recent`), or it leaves `g`'s list (`state=gone`) | as `agent.started` |
-| `job.started` | an agent-coord job starts | `label` (always); `lease`, `unit` and `start` when known; `agent` (agent-coord's) and `repo` when known and `agent_details` allows, and the label and unit as `j` gives them |
-| `job.ended` | it ends | as `job.started`, and `end` (Unix seconds, when the daemon saw it end; the same `end` as its `j` summary and its `jobs.done` alert, which follow about 10 s later) |
 | `listener.opened` | a socket starts listening (one row per socket and process, as in `T`) | `proto`, `addr` and `port`, always (the kernel's socket tables have them, also for a socket whose process cannot be read); `pid`, `ppid`, `uid`, each left out on its own when not known (a socket's `uid` may be known without its process); `name` (empty when not known); `args` where `[api] proc_args` allows |
 | `listener.closed` | it stops | as `listener.opened` |
-| `alert.fired` | an alert fires | the fields of a `W` line (`state=active`, ...) |
-| `alert.cleared` | it clears | the fields of a `W` line (`state=cleared`, `until`, ...) |
 | `resync` | this subscriber lost events (below) | `dropped`: how many |
-
-An alert that fires and clears at once (a `jobs.done` rule's, for a job
-that ended) comes as an `alert.fired` (`state=active`) and then its
-`alert.cleared`, in the same frame.
-
-A session runs while `g` calls it `working` or `idle` (an `idle` session's
-process waits for input); one with no process (`recent`) does not. `id`
-is the daemon's number for a session (below 2^53), the same in all its
-events and in `g`'s `live` rows while the daemon runs, in every view: it
-is how a client matches events to the sessions it holds where the
-session id is withheld (it is a keyed hash, which says nothing of the
-session id). `start` and `last` are Unix seconds; `pid` is left out when
-no process was found. `state` is `working`, `idle`, `recent` or `gone`; a
-client keeps one it does not know as it is.
 
 ```
 t=1800000001250
-ev=agent.waiting	id=3	kind=claude	state=idle	pid=4242	model=claude-opus-4-5	start=1799999000	last=1800000001
-ev=job.ended	lease=L812	label=cargo test	unit=agent-coord-L812.scope	agent=wt3	repo=/home/me/bedside	start=1799999400	end=1800000001
 ev=listener.opened	proto=tcp	addr=127.0.0.1	port=8080	pid=5120	ppid=4242	uid=1000	name=python3
-ev=alert.fired	state=active	rule=disk_full	subject=fs.root.free%	since=1800000001	value=9.2	limit=10	op=<	msg=fs.root.free% 9.2 < 10
 ```
 
 **Privacy.** Each connection gets what its answers would carry, by the
 same `[api]` settings and its session (local, a token's encrypted
-session, or TCP with `auth = "off"`): a session's `details` and its
-fields, and a job's `agent`, `repo`, `label` and a service's `unit` name,
-where `agent_details` allows, as for `g` and `j` (else left out, "job N"
-with the number `j` and `w` give it, and left out); a listening process's
-`args` where `proc_args` allows, as for `t` (environment variables are
-never sent with events); a waiting session's alert with
-`subject=agents.<kind>` and no place or title in `msg` where
-`agent_details` withholds them, as for `w`. So by default the local
-socket and authenticated TCP clients get everything, and a TCP client of
-a daemon with auth off gets sessions only by their `id`.
+session, or TCP with `auth = "off"`): a listening process's `args` where
+`proc_args` allows, as for `t` (environment variables are never sent with
+events).
 
 **Bounds.** A subscriber's events wait in a queue of their own, and go
 into its output only while less than 256 KiB of the output is unread
@@ -639,7 +531,7 @@ into its output only while less than 256 KiB of the output is unread
 256 KiB of them wait (the subscriber stopped reading), the queue is
 dropped, and the next frame that goes out begins with one `resync`
 counting the events lost; what the client holds may be stale, so it asks
-for the state again (`g`, `j`, `t`, `w`). A look that finds more than 4096
+for the state again (`t`). A look that finds more than 4096
 changes at once sends a `resync` instead. A subscriber is never
 disconnected for its events (the 8 MiB rule above still holds for its
 samples).
@@ -948,12 +840,9 @@ is included. Unknown names yield a series with scale 0 and no data.
 | `D`  | directory | u32 generation, u16 n, n × (str16 name, u32 scale) |
 | `L`  | live sample | i64 t (Unix milliseconds), u16 n, n × i32 value (index = directory position; `NONE` = -2147483648 missing) |
 | `C`  | history | i64 start, u32 step, u32 nb, str16 tier, u16 ns, then per series: str16 name, u32 scale, u32 len, then `len` bytes of packed buckets (below) |
-| `J`  | jobs | JSON: `{"live":[...],"done":[...],"agent_coord":true}` |
 | `P`  | processes | text (see "Processes") |
 | `N`  | sensors | text (see "Sensors") |
-| `G`  | agents | JSON (see "`G` object") |
-| `O`  | reloaded | text: the retention and budgets now in use, and what changed in the alert rules (to `l` and `u`) |
-| `W`  | alerts | text (see "Alerts") |
+| `O`  | reloaded | text: the retention and budgets now in use (to `l` and `u`) |
 | `T`  | listening sockets | text (see "Listening sockets") |
 | `V`  | storage facts | text (see "Storage settings") |
 | `H`  | events | text (see [Events](#events-s-with-flag-1--h)); not an answer: only on a subscription with flag 1 |
@@ -991,7 +880,7 @@ gives samples with `Sample::time_ms`, `Sample::subsec_millis` and a
 **History is per second.** The store's raw tier has one slot a second
 (or one per `interval` above a second), so a daemon that samples faster
 stores the first sample of each second (and readings that only a later
-one of that second has); history queries (`c`, `k`) keep
+one of that second has); history queries (`c`) keep
 their whole-second times and steps, and the sub-second samples are live
 only ([FORMAT.md](FORMAT.md)).
 
@@ -1015,162 +904,13 @@ as a generic error:
 | `E` text | when |
 |----------|------|
 | `BadRange` | a history query with `end <= start`, times outside ±2^62 s, or over 200 000 buckets |
-| `TooLarge` | a history answer, or an agents answer (`g`), would exceed 16 MiB |
+| `TooLarge` | a history answer would exceed 16 MiB |
 | `Corrupt` | a request payload that does not decode |
 | `UnknownRequest` | a request type the daemon does not know |
-| `NoJobs` | `k` to a daemon with job tracking off |
-| `NoAgents` | `g` to a daemon with coding-agent tracking off |
 | `LocalOnly` | `l`, `v` or `u` over TCP |
 | `ReloadFailed` | `l` or `u` when the config file could not be applied |
 | `SaveFailed` | `u` when the config file could not be read or written; nothing changed |
-| `NoAlerts` | `w` to a daemon without alert rules |
 | `Sys` | `a` when the daemon could not draw a nonce (and the connection is closed); `t` when it could read no socket table |
-
-### `J` objects
-
-`agent_coord` is whether agent-coord's `state.json` exists in
-`agent_coord_dir` when the reply is made (false: agent-coord is not
-installed, so there is nothing to track); a daemon with tracking off answers
-`{"live":[],"done":[]}`. Clients treat a missing `agent_coord` as true.
-
-`done` holds the summaries of jobs that ended at or after `since` (fields as
-in [FORMAT.md](FORMAT.md#yyyy-mmjsonl-summaries)). The daemon keeps the
-summaries of the last 25 hours in memory (loaded from the month files at
-start, appended as jobs end; at most 20,000 jobs or 16 MiB, oldest dropped
-first), so a `since` within them reads no file; one reaching back further
-reads the month files.
-
-Clients ask incrementally: the first request has `since` = now − 24 h; once
-they hold an answer, `since` = the newest `end` they hold − 120 s (never
-earlier than now − 24 h). They merge each answer's `done` into their list,
-keep a job once (same `lease`, `unit`, `start` and `end`; the overlap
-repeats a few), drop jobs that ended more than 24 h ago, and replace `live`
-with the answer's. So after the first answer a request carries the running
-jobs and only the few that ended since, not the whole day (on a busy host,
-about 450 KB every 2 s before). An answer covering more than asked is merged
-the same way. `live` holds running jobs
-with the same fields except `end`, plus `agent_kind` and `agent_session`
-when a coding-agent session runs the job (the session id only where `g`
-would send details), and `"now"`: an object of the latest
-value of each job series (real units: `cpu` cores, `mem` MiB, `vram` MiB,
-`sm` %, `w` watts, `psi.*` %; a series without a value is left out), and
-`"spark"`: the last 60 `cpu` readings (cores, oldest first, `null` = none).
-A numeric field the host cannot measure is `null` (macOS: the pressure and
-GPU fields); clients treat it as unavailable ("n/a"), not as an error.
-
-A job's agent-coord agent (`as`), repository (`repo`) and label
-(`label`), in `live` and `done` alike, are agent details: a client that
-`[api] agent_details` keeps them from (as for `g`, below) gets `as` and
-`repo` empty and the label "job N" (the safe view). The daemon numbers
-the jobs in the order it first shows them in a safe view, from 1, keyed
-by the lease id (a job without one: its unit), so the same job has the
-same number in every answer, event and alert while the daemon runs (a
-restart numbers them anew); the number says nothing of the real label,
-not its length or any part of it. `unit` stays when it is an
-agent-coord scope (`agent-coord-L7-1234.scope`: the lease and its
-process id) or a macOS process tree (`pid-1234`); a service's own name
-(`agent-coord run --unit NAME`, a launchd label) is sent empty. `locks`
-(the agent-coord locks held, such as `gpu`) and every figure stay. The
-lease id is sent as it is: agent-coord numbers its leases one after
-another, so it tells how many leases that agent-coord has granted, and
-nothing of the work. With `groups`, the safe view has one group,
-`all jobs`, of every finished job in the window (which jobs shared a
-label is the label's to tell).
-
-### `G` object (coding agents)
-
-JSON: `t` (the daemon's time), `details` (whether repository paths,
-worktrees, branches, working directories, session ids and titles are
-included), `kinds` (agents with logs on the host), and:
-
-- `live` (at most 64): agent processes, each matched to the newest session
-  log of its kind with the same working directory, and logs written in the
-  last 15 minutes that no process claimed: `kind`, `id` (the daemon's
-  number for the session, the same while the daemon runs and in every
-  view, also in [events](#events-s-with-flag-1--h); it says nothing of
-  the session id), `pid` (0: no process found), `state` (`working`:
-  log written in the last 30 s, the process tree above 5 % CPU, or a turn
-  of the session (or of one of its subagents) still open, for up to 30
-  minutes after its log's last write: a long generation or tool run; `idle`:
-  a process otherwise; `recent`: no process), sorted working first, `model`, `start`, `last` (Unix seconds),
-  `subagents`, `subs_active` (subagents with a turn open), `procs`, `cpu`
-  (% of a core over the process tree, `null` until two readings), `rss`
-  (bytes), `tok_min`, the session's tokens `in`, `out`, `cache_r`,
-  `cache_w`, `reason`, `tok` (sum of the first four), `cost` (USD or
-  `null`), and with details `session`, `cwd`, `repo` (git root),
-  `worktree`, `branch`, `title`. Only when there is something to say:
-  `spark` (the session's tokens per minute, oldest first) and the
-  agent-coord jobs it runs, `jobs` (lease ids), `jobs_cpu_h` (their CPU
-  hours) and `jobs_mem_peak` (bytes).
-- `unpriced`: the models of the `live` sessions whose cost is `null`
-  because the price table has no entry for them (empty when every one is
-  priced).
-- `today`: today's totals per kind (`in` … `tok`, `cost`, `reqs`,
-  `sessions`, `active_min`, and `unpriced` when some of the kind's
-  tokens that day are of models without a price: their names).
-- `periods` (flag 2 only): one object per period, `name` (`today`,
-  `yesterday`, `7d`, `30d`, `<days>d`), `from` (its first local day) and
-  `kinds` (the fields of `today`); `oldest` is the first day kept.
-- `days`: per-day rows since `since`: `day` (local `YYYY-MM-DD`), `kind`,
-  `model`, `repo` (empty without details) and the fields of `today`.
-- `ranges` and `oldest_t` (only when the request has ranges): see [Usage ranges](#usage-ranges).
-
-`today`, `periods` and `days` are the daemon machine's local days (the
-zone it was in on each day, FORMAT.md "Time zones"), as before; a client
-that shows another zone asks for `ranges`. A row of `days`, `ranges` or
-`today` that includes an older version's per-day total of a day whose
-logs were gone when the daemon converted its store carries `"approx":
-true` (that whole day sits at the start of its local day).
-- `limits`: plan-limit use where the log records it (Codex): `kind`,
-  `name` (`5h`, `week`), `used_pct`, `resets_at`, `ts`.
-- `spark`: the host's tokens per minute over the last 60 minutes, oldest
-  first.
-- `scan`: how the logs are looked at: `mode` (`inotify`, `fsevents` or
-  `poll`), `dirs` (log directories known) and `watched` (of them, those
-  whose changes the system reports), `logs`, and since the daemon started
-  `fs_ops` (stats, opens and directory reads of logs, their directories
-  and OpenCode databases) and `passes`.
-- `unsaved` (only then): why the daemon saves none of its agent totals
-  (its agents files are a newer build's format, FORMAT.md); it counts
-  from scratch in memory.
-- `rebuilding` (only then, `true`): the daemon is converting an older
-  version's store and reading every log again from its start
-  (FORMAT.md, "Converting an older store"): totals are still growing.
-
-Details are sent where `[api] agent_details` allows (the values and
-default of `proc_args`, above: local clients, and TCP clients that
-authenticated); `"none"` withholds them from
-every client. The same rule covers the agents `j` links onto jobs.
-Flag 1 withholds them for this request (the TUI's privacy levels).
-A daemon with tracking off answers `E` `NoAgents`.
-
-#### Usage ranges
-
-A daemon keeps agent usage in UTC 15-minute buckets. The ranges of a
-`g` request ask for the sums over spans the client chooses: a client that shows days of another zone than the
-daemon's (`--tz`) computes each local day's first and last instant with
-its own time-zone data, and sends them as UTC instants; the daemon needs
-none. After the flags and `u16 days` come `u8 by` (0: per kind, 1: per
-kind, model and repository), `u16 n` (at most 4096; 0: no `ranges` in
-the answer) and `n` ranges `i64 from`, `i64 to` (Unix seconds,
-`from <= to`); more ranges,
-ranges that cover more than 8192 days together, a range that ends
-before it starts or a payload of another length is `E` `Corrupt`.
-The answer's `ranges` has one object per range, in order: `from`, `to`
-and `rows`, the sums of the buckets that start in `[from, to)`: with by
-0, one row per kind with the fields of `today` (`kind`, `in` … `tok`,
-`cost`, `reqs`, `sessions`, `active_min`, `unpriced`), with by 1, one
-row per kind, model and repository (`repo` only with details) like those
-of `days`. `oldest_t` is the first bucket kept (absent when there is
-none): a range before it has no data. Every UTC offset in use is a whole
-number of quarter hours, so a local day of any zone is whole buckets. A
-session counts once per local day of the daemon's machine (in the
-bucket of its first response that day), so `sessions` summed over another
-zone's day can differ by a session from that zone's own count.
-
-`bedside_proto::usage` (crates/bedside-proto) is the request's encoder
-and decoder; `bedside_proto::agents` reads the `G` answer into types
-(and `bedside_proto::jobs` the `J` answer).
 
 ## Info keys
 
@@ -1207,18 +947,15 @@ and decoder; `bedside_proto::agents` reads the `G` answer into types
 | `nvml_paged_kib` | `18868` | NVML init memory paged out at start |
 | `price_per_kwh`, `currency` | `0.55`, `$` | from the config |
 | `baseline_watts`, `psu_efficiency` | `30`, `0.9` | wall-power estimate parameters |
-| `jobs` | `1` or `0` | `1`: per-job tracking of agent-coord leases is active (Linux: cgroups; macOS: process trees); `0`: off (`jobs = false`) |
 | `procs` | `cpu,mem,disk,energy` | the daemon answers `p`; the sort keys it supports |
-| `alerts` | `1` | the daemon has alert rules and answers `w` (absent: no rules, or built without the alerts feature) |
 | `sensors` | `1` | the daemon answers `n` |
 | `storage_cfg` | `1` | the daemon answers `v` and `u` on its local socket (absent from daemons built without storage) |
-| `agents` | `claude,codex` or `none` | the daemon answers `g`; the agents with logs on the host (absent: `agents = false`) |
 | `caps` | `changes,events` | protocol features beyond the requests of version 4, comma-separated, in any order: `events` (it pushes events, `s` with flag 1 → `H`: [Events](#events-s-with-flag-1--h)), `changes` (it answers `y`: [Changes](#changes-y--y)). Later versions may add names; a client ignores those it does not know. Absent or without a name: the daemon has none of them |
 | `tz` | `Europe/Berlin` | the machine's time zone, its IANA name (absent when the machine names none, as with `TZ` set to a rule) |
 | `tz_offset` | `3600` | the machine's UTC offset now, seconds east |
 | `fan.N`, `fan.N.max` | `fan.0=Fan 1`, `fan.0.max=5779` | label and maximum rpm of fan series `fan.N` |
-| `store.<c>` | `store.raw=9646899,2306867,2592000,52428800,102` | disk use of `raw`, `1m`, `15m` or `jobs`: bytes, bytes per day (recent growth; empty until known), retention seconds, budget bytes (empty: none), files. Measured every 5 minutes and after each seal or reload |
-| `store.total` | `store.total=12416613,2563787,,1073741824,144` | the four together: bytes, bytes per day, (empty), the total limit in use, files |
+| `store.<c>` | `store.raw=9646899,2306867,2592000,52428800,102` | disk use of `raw`, `1m` or `15m`: bytes, bytes per day (recent growth; empty until known), retention seconds, budget bytes (empty: none), files. Measured every 5 minutes and after each seal or reload |
+| `store.total` | `store.total=12416613,2563787,,1073741824,144` | the three together: bytes, bytes per day, (empty), the total limit in use, files |
 | `store.limit` | `auto`, `set` or `off` | whose the total is: the daemon's recommendation (`[budget] total` "auto" or absent), a size in the config, or none. The `store.*` retention and budgets are those in use: the planner's settings planned (docs/STORAGE.md) |
 
 Unknown keys must be ignored.
@@ -1238,10 +975,9 @@ removed. It does not send that id as read: it sends the name-based UUID
 machine with none of them sends no `machine_id`. (Sheprd reads no
 `MachineGuid` on Windows yet; bedside computes the same UUID from it.)
 
-The id names the machine, not a person, so `[api] proc_args`,
-`proc_env` and `agent_details` do not govern it, and the safe view keeps
-it: the local socket or pipe and every TCP client that authenticated with
-a token get it. A daemon whose TCP `auth` is `off` leaves
+The id names the machine, not a person, so `[api] proc_args` and
+`proc_env` do not govern it, and the safe view keeps it: the local socket
+or pipe and every TCP client that authenticated with a token get it. A daemon whose TCP `auth` is `off` leaves
 it out of the info it sends over TCP, where anyone who reaches the port
 reads the info.
 
@@ -1325,7 +1061,6 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `p.sys` | W | 10 | whole Mac, battery controller |
 | `p.display` | W | 10 | Mac built-in display backlight (SMC `PDBR`, or `PBwo` on M5; every sample, instantaneous); absent without such a key |
 | `p.in` | W | 10 | Mac laptops: power drawn from the adapter, 0 on battery (PowerTelemetryData `SystemPowerIn`, every 10 s) |
-| `p.wall` | W | 10 | smart plug |
 | `batt` | % | 1 | battery charge (macOS, Linux `power_supply` batteries, Windows) |
 | `ac` | 0/1 | 1 | 1 on external power (where `batt` is) |
 | `batt.min` | min | 1 | battery time left, or time to full while on AC (macOS `AvgTimeToEmpty`/`AvgTimeToFull`, every 10 s; Linux from energy and power; Windows `BatteryLifeTime`, on battery only) |
@@ -1335,57 +1070,15 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `wifi.rssi`, `wifi.noise` | dBm | 1 | Wi-Fi signal and noise (macOS: `macos-helper` when active, else unprivileged CoreWLAN fallback, every 10 s; Linux `/proc/net/wireless`, first associated interface; Windows `wlanapi.dll` `wifi.rssi` every 10 s via `wlan_intf_opcode_rssi` or signal-quality mapping) |
 | `wifi.rate` | Mb/s | 10 | Wi-Fi link rate (macOS: `macos-helper` when active, else unprivileged CoreWLAN fallback; Windows `wlanapi.dll` `ulTxRate`/`ulRxRate`, every 10 s) |
 | `thermal` | | 1 | macOS thermal pressure (0 nominal .. 4) |
-| `procs`, `ag.claude`, `ag.codex`, `ag.node` | | 1 | every 30 s |
-| `tok.<a>.in`, `.out`, `.cache_r`, `.cache_w`, `.reason` | tokens/min | 1 | coding agent `<a>` (`claude`, `codex`, `pi`, `copilot`, `agy`, `opencode`): tokens of requests logged since the last pass (every 5 s; OpenCode: completed messages, read a pass after the database changed), as a rate; `in` excludes cached input |
-| `tok.<a>.cost` | USD/h | 1000 | logged or estimated cost ([CODING-AGENTS.md](CODING-AGENTS.md)) |
-| `tok.in` … `tok.reason`, `tok.cost` | | | the same summed over agents |
-| `ses.<a>`, `ses` | | 1 | sessions whose log was written in the last 5 minutes (OpenCode: with a message updated in that time) |
-| `lim.<a>.<w>` | % | 10 | plan-limit use the agent logs (Codex: `5h`, `week`) |
-
-The agent series are added when an agent first shows activity, and only
-usage logged while the daemon runs goes into them; older logs (within
-`[retention] agents`) fill only the per-day table of `bedside agents`.
+| `procs` | | 1 | every 30 s |
 
 On macOS every physical disk is a `d.<d>` series (up to 16): disks are
 looked for again every 60 s, so an external drive attached later is added
 once it has done I/O. Disk images are skipped.
 
-Whole-machine power for cost figures is `p.wall` if present, else `p.sys`,
+Whole-machine power for cost figures is `p.sys` if present,
 else `(measured parts + baseline_watts) / psu_efficiency`, where parts are
 `p.module`, or `p.apu`, or `p.cpu + p.gpu + p.ane + p.dram`, or `p.pkg + Σ gN.pw + Σ aN.pw + Σ iN.pw`.
-
-## Discovery (DNS-SD)
-
-With `[discovery] advertise = true`
-([FLEET.md](FLEET.md#finding-hosts-on-the-network)) a daemon with a TCP listener beyond loopback answers multicast
-DNS queries (RFC 6762) for the DNS-SD service type `_bedside._tcp.local`
-(RFC 6763) on UDP port 5353, IPv4 group 224.0.0.251. It answers only:
-no announcements, probes or goodbyes. An answer holds four records and
-nothing else:
-
-| Record | Name | Data |
-|---|---|---|
-| PTR | `_bedside._tcp.local` | `NAME._bedside._tcp.local` |
-| SRV | `NAME._bedside._tcp.local` | priority 0, weight 0, the TCP port, target `TARGET-bedside.local` |
-| TXT | `NAME._bedside._tcp.local` | `proto=4` (the protocol version), `auth=1` (a token is required) or `auth=0` |
-| A | `TARGET-bedside.local` | the listener's IPv4 address if it is bound to one, else the address of the interface that reaches the asker |
-
-`NAME` is the host name or `[discovery] name` (one label, at most 63
-bytes); `TARGET` is it in letters, digits and `-`. A query from a port
-other than 5353 (a "legacy unicast" query, which is what bedside's own
-browser sends) is answered to its address and port, with its id and
-questions repeated and TTLs of 10 s; a question with the QU bit by
-unicast; any other to the group, at most once a second. Only queries
-from the local link are answered: the asker's address must be on the
-subnet of one of the host's interfaces (a /32, such as a Tailscale
-address, is not a link). The PTR's TTL
-is 4500 s and the others' 120 s, with the cache-flush bit. A query that
-lists the PTR among its known answers with over half its TTL left is not
-answered, and at most 20 answers go out a second.
-
-A browser takes a daemon's address from the A record of the SRV's
-target in the same answer, else the answer's source address; a missing
-`auth` counts as `auth=1`.
 
 ## bedside-rapl helper protocol
 

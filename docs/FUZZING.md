@@ -3,9 +3,8 @@
 `fuzz/` holds [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz)
 targets for the code that reads bytes bedside did not write itself, or
 that may be damaged: frames from network clients and daemons, the store's
-files, the agents tracker's files and the logs it reads, the config and
-tokens files. It is its own workspace, never published, and not part of
-`cargo test --workspace`.
+files, the config and tokens files. It is its own workspace, never
+published, and not part of `cargo test --workspace`.
 
 bedside is a program, not a library, so `fuzz/Cargo.toml` compiles its
 source (`src/main.rs`) as the fuzz package's library. cargo fuzz builds
@@ -26,16 +25,11 @@ nothing.
 | `chunk` | a chunk file: `fsck`, queries with and without the chunk cache, a seal's rollups |
 | `column` | one encoded column |
 | `wal` | the WAL: read without a daemon, then recovered, sealed and queried |
-| `agent_lines` | the log lines of each agent kind, Grok's `usage.json`, a saved context |
-| `agents_state` | the agents state file and its journal |
-| `agents_files` | a tracker's files and a log on disk, loaded, read, answered and saved |
-| `opencode` | OpenCode's database as `sqlite3` prints it |
 | `json` | the JSON parser |
 | `config` | `config.toml`, then edited as the TUI's storage page does |
 | `handshake` | the hello and the encrypted handshake: a client's `a` (of any version) and `x` to a daemon with tokens, a daemon's `A`, `X` and version errors to a client with a token, and the Noise messages and their decoders |
 | `records` | encrypted records after a real handshake, as the daemon and bedside-client read them: requests and answers sealed whole or cut, changed, replayed, dropped or in the clear |
 | `changes` | the change journal behind `y` (`<data>/changes`) as a daemon reads it at start, then follows a cursor across a restart; the same bytes as a `y` payload and a `Y` answer |
-| `alerts` | alert rules (`[alerts.rules]`), then the alerts history file and a `W` answer, read by an engine with those rules and written back |
 
 ## Running
 

@@ -35,12 +35,12 @@ retention (for a retention of the planner's under ★auto, only past the
 tier's ceiling: "The planner's split" below). `[budget]` caps
 the size as well: after each hourly retention
 pass, a category over its budget loses its oldest whole files (raw hours,
-1m days, 15m weeks, jobs days and months) until it fits; over `total`, the
+1m days, 15m weeks) until it fits; over `total`, the
 file deleted is the oldest one of the category furthest through its own
-retention (oldest file's age ÷ retention; ties go raw, 1m, 15m, jobs), so
+retention (oldest file's age ÷ retention; ties go raw, 1m, 15m), so
 each loses about the same share of its history. The newest file of each
-kind, today's and this week's or month's files, the WAL (the open hour),
-`jobs/live.state` and `agents/` are never deleted, so a budget below
+kind, today's and this week's files, and the WAL (the open hour)
+are never deleted, so a budget below
 those can be exceeded. The daemon logs each pass that deletes files.
 `bedside status` shows the disk limit in use and whether it is ★auto,
 each row's use, growth per day (from the last week's complete files), how
@@ -53,9 +53,9 @@ Every key is in [CONFIG.md](CONFIG.md#retention).
 ## One disk limit per machine
 
 A machine's history has one size limit, the **disk limit**, split by
-bedside over four rows: "every 2 s" (raw samples, named by the raw
-interval: "every 1 s" on Linux), "every minute" (1m rollups), "every
-15 min" (15m rollups) and "jobs". Each row has two values linked by its
+bedside over three rows: "every 2 s" (raw samples, named by the raw
+interval: "every 1 s" on Linux), "every minute" (1m rollups) and "every
+15 min" (15m rollups). Each row has two values linked by its
 growth per day: how far it **goes back** (its retention) and what it
 **uses** (its size). Set one and the other follows: raw at 3 MiB a day
 going back 90 days uses 270 MiB, and 64 MiB of it goes back 21 days.
@@ -92,8 +92,8 @@ When you change one value, the others move to balance it:
 - **Edit the disk limit** (the slider, or `--target SIZE`): every row's
   size scales by the same ratio, new limit over old, set rows included,
   and each row's "goes back" follows from its growth. A row that would
-  go below its minimum (raw 7 d, 1m 90 d, 15m 1 y, jobs 30 d) or past
-  its ceiling (raw 1 y, 1m 10 y, 15m 50 y, jobs 5 y) stops there, and the
+  go below its minimum (raw 7 d, 1m 90 d, 15m 1 y) or past
+  its ceiling (raw 1 y, 1m 10 y, 15m 50 y) stops there, and the
   others share the difference in proportion. With every row at an edge
   the limit stops there too: "disk limit can't go below 57M: every row
   at its minimum". Rows keep their set or auto mark. A run of limit edits
@@ -120,14 +120,14 @@ back to 505M restores them exactly.
 as a row edit leaves it, steps to the nearest notch either way). A row's
 "uses" moves along 1M, 2M, 4M and the same notches up to 8G; its "goes
 back" along 1d, 3d, 7d, 14d, 30d, 90d, 180d, 1y, 2y, 5y, 10y and 50y, as
-far as fits the tier (raw 1d to 1y, 1m 7d to 10y, 15m 30d to 50y, jobs
-7d to 5y). A value off the notches steps to the nearest one that way.
+far as fits the tier (raw 1d to 1y, 1m 7d to 10y, 15m 30d to 50y).
+A value off the notches steps to the nearest one that way.
 
 **The recommended limit** (★) comes from where the data directory is and
 how fast each category grows:
 
 - `need`: the size the history settles at under the default retention
-  (raw 30 d, 1m 2 y, 15m 10 y, jobs 180 d) at the growth measured. Until a
+  (raw 30 d, 1m 2 y, 15m 10 y) at the growth measured. Until a
   category has complete files to measure, its growth is estimated from
   raw's (1m a tenth of it, 15m 0.7%, from the sizes in the Rust port's DEV-NOTES), and
   raw's as 3 MiB a day; the page says so.
@@ -144,10 +144,10 @@ how fast each category grows:
   380 MiB at default retention: on a 2 TB disk that is 512M (auto: 256M);
   on a 16 GB card, where 2% is 327 MiB, 256M.
 - ★auto is the recommendation capped at 256M. A Mac growing 2.8 MiB of raw,
-  256 KiB of 1m, 6.8 KiB of 15m and 52 KiB of jobs a day needs ~300 MiB at
+  256 KiB of 1m and 6.8 KiB of 15m a day needs ~290 MiB at
   default retention (512M recommended); at auto's 256M raw gives up the
   difference and goes back about 14 days (a 40 MiB budget), while 1m goes
-  back 2 y, 15m 10 y and jobs 180 d.
+  back 2 y and 15m 10 y.
 
 ### The planner's split
 
@@ -157,8 +157,8 @@ not set by hand goes back:
 **Spare room extends retention.** With a limit above what the default
 retention needs, the planner lengthens every retention it owns by one
 factor `f`: each tier keeps `f` times its default (raw 30 d, 1m 2 y, 15m
-10 y, jobs 180 d), up to a ceiling per tier (raw 1 y, 1m 10 y, 15m 50 y,
-jobs 5 y), with `f` as large as fits these keeps in the limit less 10%
+10 y), up to a ceiling per tier (raw 1 y, 1m 10 y, 15m 50 y),
+with `f` as large as fits these keeps in the limit less 10%
 (headroom for growth that varies). A tier at its ceiling stops and the
 others go on. At 3 MiB of raw a day: 512M keeps raw 36 d, 1m 2.4 y, 15m
 12 y; 1G raw 73 d, 1m 4.9 y, 15m 24 y; 2G raw 146 d, 1m 9.7 y; 4G
@@ -195,15 +195,15 @@ shares what is left among the others:
   budget of their own: the limit is the only one, and every row keeps its
   full retention.
 - Otherwise each row first gets a floor of history (raw 7 days, 1m 90
-  days, jobs 30 days, 15m a year), then the rest goes to 15m, jobs, 1m and
+  days, 15m a year), then the rest goes to 15m, 1m and
   raw, in that order, each up to its steady size. A smaller limit so
-  shortens raw first, then 1m, then jobs, and 15m last: raw samples are the
+  shortens raw first, then 1m, and 15m last: raw samples are the
   costliest per day and the 1-minute rollups still cover the times raw
   loses, while the 15-minute rollups are the cheapest and the only record
   of the oldest times.
 - Below the floors' sum (the minimum retention: raw 7 d, 1m 90 d, 15m
-  1 y, jobs 30 d; ~56 MiB at 3 MiB of raw a day) the floors go in the same
-  order: 15m and jobs keep theirs, then 1m, and raw shrinks first, down to
+  1 y; ~54 MiB at 3 MiB of raw a day) the floors go in the same
+  order: 15m keeps its floor, then 1m, and raw shrinks first, down to
   almost nothing. ★auto never lands there unless the disk can spare no
   more; a limit set that small by hand stops at the minimum (above).
 
@@ -241,7 +241,7 @@ depends on `[budget] total`:
 
 - **`total` a size (or `"off"`): every row is applied as written.**
   Each row's `[retention]` line is its time limit (a row with no line has
-  the default: raw 30 d, 1m 2 y, 15m 10 y, jobs 180 d) and its `[budget]`
+  the default: raw 30 d, 1m 2 y, 15m 10 y) and its `[budget]`
   line its size limit (none without a line, or `"off"`), and `total` the
   limit over all of them. Nothing is replanned: the planner only acts
   when you edit on the page or with `--target`. Here `# auto` marks the
@@ -257,7 +257,6 @@ depends on `[budget] total`:
   raw = 90
   1m = 3650   # auto
   15m = 3650   # auto
-  jobs = 180   # auto
   [budget]
   1m = "158M"   # auto
   total = "505M"
@@ -280,7 +279,7 @@ out), so zooming and scrolling the TUI over the same days, the fleet view's
 history and repeated `summary` or `export` calls do not read and decode
 the same files again. It is dropped when the files change: every writer
 that rewrites or deletes sealed chunks (the hourly seal, retention,
-budgets, `agents-backfill --apply`) appends a byte to `<data>/generation`,
+budgets) appends a byte to `<data>/generation`,
 and the daemon checks it before each query ([FORMAT.md](FORMAT.md#generation-generation)).
 
 ## Without the on-disk store

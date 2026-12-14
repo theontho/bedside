@@ -52,7 +52,7 @@ the TUI already uses, and `ssh` needs nothing but bedside installed there
 an entry for its own socket, or for an address of this machine on a port
 it listens on (a `[hosts]` entry for the machine's tailnet address).
 Settings are read at start; change them with a restart (`bedside reload`
-re-reads only `[retention]`, `[budget]` and `[alerts]`).
+re-reads only `[retention]` and `[budget]`).
 
 ## What a round does
 
@@ -130,8 +130,7 @@ On the collector's machine (the same config):
   answer, say so on stderr and read the copy; the report's host line reads
   `H (collector copy, pulled 12m ago)`. Without a copy they fail as before.
   The step is at least the copy's tier at the start of the range (1 or
-  15 minutes). `jobs`, `agents` and `alerts` do not fall back: the copy
-  holds metrics only.
+  15 minutes).
 - The fleet view shows a card for a host that does not answer (or stopped
   answering while the view was open) with the
   copy's last hours of CPU history and when it was pulled; the table its
@@ -162,8 +161,6 @@ directory:
 
 ## Not done (yet)
 
-- Agent and job day rows (`g`, `j`) are not collected: a down host's
-  period view has energy and cost from the copy but no tokens or jobs.
 - The copy is read on the collector's machine only; other machines' TUIs
   and the protocol cannot ask a collector for another host's history.
 - The single-host view (`--host H` of the TUI) does not fall back to the
