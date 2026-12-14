@@ -24,6 +24,7 @@ mod db;
 mod diag;
 mod energy;
 mod features;
+mod fleet;
 /// The fuzz targets' entry points (fuzz/, docs/FUZZING.md).
 #[cfg(any(test, fuzzing))]
 #[doc(hidden)]
@@ -95,6 +96,11 @@ usage: bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (default); -
        bedside connect --stdio                            the local daemon's protocol on stdin/stdout,
                                                        for clients over SSH (ssh HOST bedside connect --stdio)
        bedside token add NAME | list | revoke NAME        API client tokens ([api] tokens)
+       bedside fleet add [NAME] [--name NAME] [--addr ADDR | --ssh TARGET]
+              [--ssh-shell auto|posix|cmd|powershell] [--ssh-bin PATH]
+              [--token file:PATH|env:VAR|TOKEN] [--token-file PATH] [--no-auth]
+              [--collector] [--dry-run] [--force] [--yes]
+                                                       verify and add a remote host to [hosts] or [collector]
        bedside import-btop [--from PATH] [--theme NAME] [--dry-run]
                                                        import btop.conf + theme into config.toml
        bedside service enable | disable | status | helper-plist [--system] [--dry-run]
@@ -217,6 +223,16 @@ const OPTIONS: &[(&str, Val)] = &[
     ("--output", Val::Text("PATH")),
     ("--logs", Val::Num("N", 0, 10_000)),
     ("--no-redact", Val::Flag),
+    ("--name", Val::Text("NAME")),
+    ("--addr", Val::Text("ADDR")),
+    ("--ssh", Val::Text("TARGET")),
+    ("--ssh-shell", Val::Text("auto|posix|cmd|powershell")),
+    ("--ssh-bin", Val::Text("PATH")),
+    ("--token-file", Val::Text("PATH")),
+    ("--no-auth", Val::Flag),
+    ("--collector", Val::Flag),
+    ("--force", Val::Flag),
+    ("--yes", Val::Flag),
 ];
 
 /// A command's table: its own options, whether it also takes the common
@@ -252,6 +268,12 @@ const COMMANDS: &[Cmd] = &[
     cmd("fsck", false, &[], 0),
     cmd("connect", false, &["--stdio"], 0),
     cmd("token", false, &[], 2),
+    cmd(
+        "fleet",
+        false,
+        &["--name", "--addr", "--ssh", "--ssh-shell", "--ssh-bin", "--token", "--token-file", "--no-auth", "--collector", "--dry-run", "--force", "--yes"],
+        2,
+    ),
     cmd("service", false, &["--dry-run", "--system"], 1),
     cmd("report-issue", true, &["--output", "--json", "--logs", "--no-redact"], 0),
     Cmd { name: "import-btop", common: false, host: false, own: &["--config", "--from", "--theme", "--dry-run"], args: 0 },
@@ -422,6 +444,14 @@ fn main() {
     }
     let mut cfg = match config::load(args.opt("--config")) {
         Ok(c) => c,
+        Err(e) if cmd == "fleet" && e.kind() == std::io::ErrorKind::NotFound => {
+            let mut c = config::Config::default();
+            config::finish(&mut c);
+            if let Some(p) = args.opt("--config") {
+                c.config_path = std::path::PathBuf::from(p);
+            }
+            c
+        }
         Err(e) => {
             elog!("config {e}");
             exit(2);
@@ -450,7 +480,9 @@ fn main() {
     }
     let host = args.opt("--host");
     // --token: for the --host given (a [hosts] name or an address)
-    if let Some(t) = args.opt("--token") {
+    if cmd != "fleet"
+        && let Some(t) = args.opt("--token")
+    {
         let Some(h) = host else {
             elog!("--token needs --host");
             exit(2);
@@ -564,6 +596,24 @@ fn main() {
         }
         #[cfg(feature = "net")]
         "token" => auth::token_cmd(&cfg.tokens, &pos[1..]),
+        "fleet" => fleet::run(
+            &cfg,
+            &pos[1..],
+            fleet::AddOpts {
+                name: args.opt("--name").map(str::to_string),
+                addr: args.opt("--addr").map(str::to_string),
+                ssh: args.opt("--ssh").map(str::to_string),
+                ssh_shell: args.opt("--ssh-shell").map(str::to_string),
+                ssh_bin: args.opt("--ssh-bin").map(str::to_string),
+                token: args.opt("--token").map(str::to_string),
+                token_file: args.opt("--token-file").map(str::to_string),
+                no_auth: args.flag("--no-auth"),
+                collector: args.flag("--collector"),
+                dry_run: args.flag("--dry-run"),
+                force: args.flag("--force"),
+                yes: args.flag("--yes"),
+            },
+        ),
         #[cfg(feature = "storage")]
         "fsck" => match status::fsck(&cfg) {
             Ok(0) => Ok(()),
@@ -674,6 +724,11 @@ mod tests {
             "token add laptop",
             "token list",
             "token revoke laptop --config C --data D",
+            "fleet add",
+            "fleet add nas --addr nas.ts.net:7777 --token file:/k --collector --yes",
+            "fleet add --name pi --ssh pi.lan --ssh-shell posix --ssh-bin /usr/local/bin/bedside --dry-run",
+            "fleet add --name lan --addr 10.0.0.5 --no-auth --force --yes",
+            "fleet add --name box --addr 10.0.0.6:7777 --token-file /k --yes",
             "import-btop",
             "import-btop --from /b.conf --theme light --dry-run",
             "import-btop --config C",
@@ -721,6 +776,10 @@ mod tests {
             ("service enable --windows-service", "--windows-service does not apply"),
             ("status --system", "--system does not apply"),
             ("token list --host h", "--host does not apply"),
+            ("fleet add --host h", "--host does not apply"),
+            ("fleet add a b", "unexpected argument 'b'"),
+            ("fleet add --no-auth=1", "--no-auth takes no value"),
+            ("status --ssh pi", "--ssh does not apply"),
             ("import-btop --data D", "--data does not apply"),
             ("macos-helper --config C", "--config does not apply"),
             ("connect --stdio --json", "--json does not apply"),
