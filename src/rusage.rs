@@ -1,6 +1,6 @@
-//! Per-process counters shared by the process list, the macOS helper, agent
-//! and job tracking: the macOS process table (KERN_PROC_ALL) and
-//! proc_pid_rusage. Elsewhere these read nothing.
+//! Per-process counters shared by the process list and the macOS helper:
+//! the macOS process table (KERN_PROC_ALL) and proc_pid_rusage. Elsewhere
+//! these read nothing.
 
 /// One process of the system process table (macOS KERN_PROC_ALL).
 #[derive(Clone, Copy, Debug, Default)]
@@ -8,21 +8,6 @@ pub struct ProcEntry {
     pub pid: i32,
     pub ppid: i32,
     pub start_us: u64,
-}
-
-/// Cumulative counters of one process (proc_pid_rusage): CPU in ns (own and
-/// of its reaped children), disk bytes, energy nJ, and its footprint now.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Usage {
-    pub u: u64,
-    pub s: u64,
-    pub cu: u64,
-    pub cs: u64,
-    pub rd: u64,
-    pub wr: u64,
-    pub e: u64,
-    pub mem: u64,
-    pub has_e: bool,
 }
 
 /// The process table (macOS): one KERN_PROC_ALL snapshot, sorted by ppid.
@@ -34,10 +19,6 @@ pub(crate) struct ProcTable {
 }
 
 impl ProcTable {
-    pub(crate) fn has(&self, pid: i32) -> bool {
-        self.procs.iter().any(|p| p.pid == pid)
-    }
-
     #[cfg(not(target_os = "macos"))]
     pub(crate) fn load(&mut self) -> bool {
         false
@@ -139,11 +120,6 @@ impl RusageReader {
         r
     }
 
-    #[cfg(not(target_os = "macos"))]
-    pub(crate) fn read(&mut self, _pid: i32) -> Option<Usage> {
-        None
-    }
-
     /// One process's rusage as a helper `P` row: user+system CPU in ns, and
     /// energy from ri_energy_nj (v6), else ri_billed_energy (None when
     /// neither is set). None: not readable.
@@ -178,14 +154,5 @@ impl RusageReader {
             return None;
         }
         Some(false)
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(crate) fn read(&mut self, pid: i32) -> Option<Usage> {
-        let mut ri = crate::collect::darwin::RusageV6 { uuid: [0; 16], f: [0; 80] };
-        let v6 = self.raw(pid, &mut ri)?;
-        let f = &ri.f;
-        let ns = |x: u64| x.saturating_mul(self.tb_num) / self.tb_den;
-        Some(Usage { u: ns(f[0]), s: ns(f[1]), cu: ns(f[10]), cs: ns(f[11]), rd: f[16], wr: f[17], e: if v6 { f[40] } else { 0 }, mem: f[7], has_e: v6 })
     }
 }

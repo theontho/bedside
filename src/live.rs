@@ -26,7 +26,6 @@ pub struct Db {
     pub root: PathBuf,
     pub tiers: Tiers,
     pub budgets: crate::budget::Budgets,
-    pub jobs_retention: i64,
     pub sync_every_ns: u64,
     /// never changes: nothing is sealed
     pub sealed: u64,
@@ -53,7 +52,6 @@ impl Db {
             root: root.to_path_buf(),
             tiers,
             budgets: crate::budget::Budgets::default(),
-            jobs_retention: 0,
             sync_every_ns: 0,
             sealed: 0,
             interval,

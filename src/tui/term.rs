@@ -18,8 +18,6 @@ type Saved = ();
 pub enum Color {
     #[default]
     Default = 0,
-    Red = 1,
-    Green = 2,
     Yellow = 3,
     Cyan = 6,
 }
@@ -1113,7 +1111,7 @@ mod tests {
         s.clear();
         s.text(0, 0, "hello", Style::BOLD, 10);
         assert_eq!(s.flush(&mut sink), 0);
-        s.put(9, 1, '\u{2588}', Style::fg(Color::Red));
+        s.put(9, 1, '\u{2588}', Style::fg(Color::Yellow));
         let third = s.flush(&mut sink);
         assert!(third > 0 && third < 30);
     }
@@ -1137,7 +1135,7 @@ mod tests {
         assert!(longest.len() <= Screen::MAX_SGR);
         set_truecolor(false);
         assert_eq!(sgr(Style::ink(Ink::rgb(255, 0, 0))), "\x1b[0;38;5;196m");
-        assert_eq!(sgr(Style::fg(Color::Red)), "\x1b[0;31m");
+        assert_eq!(sgr(Style::fg(Color::Yellow)), "\x1b[0;33m");
         set_low_color(true);
         assert_eq!(to16(0, 0, 0), 0);
         assert_eq!(to16(255, 255, 255), 15);

@@ -36,10 +36,8 @@ pub struct Db {
     pub last_t: i64,
     pub sealed: u64,
     pub quiet: bool,
-    /// [budget] size limits, applied after time retention, and the jobs
-    /// retention they weigh `total` with (crate::budget)
+    /// [budget] size limits, applied after time retention (crate::budget)
     pub budgets: crate::budget::Budgets,
-    pub jobs_retention: i64,
     /// the retention the time pass deletes raw, 1m and 15m files by, when
     /// not the tiers' own (the storage planner's under a total:
     /// crate::storageplan::time_retention)
@@ -121,7 +119,6 @@ impl Db {
             sealed: 0,
             quiet: false,
             budgets: crate::budget::Budgets::default(),
-            jobs_retention: 180 * 86400,
             time_retention: None,
             oldest: None,
             pending: VecDeque::new(),
@@ -669,8 +666,8 @@ impl Db {
         Ok(())
     }
 
-    /// Time retention per tier, then the size budgets (which also cover
-    /// jobs/). Returns what the budgets deleted.
+    /// Time retention per tier, then the size budgets. Returns what the
+    /// budgets deleted.
     pub fn retention(&mut self, now: i64) -> crate::budget::Trimmed {
         let mut removed = 0;
         for (i, mut t) in self.tiers.all().into_iter().enumerate() {
@@ -679,13 +676,13 @@ impl Db {
             }
             removed += store::apply_retention(&self.root, &t, now);
         }
-        let t = crate::budget::enforce(&self.root, &self.tiers, self.jobs_retention, &self.budgets, now);
+        let t = crate::budget::enforce(&self.root, &self.tiers, &self.budgets, now);
         self.oldest = None;
         if t.count() > 0 && !self.quiet {
             elog!("storage budget: {}", t.describe());
         }
         // deleted files are no longer listed, so nothing to forget
-        if removed + t.files[..3].iter().sum::<usize>() > 0 {
+        if removed + t.count() > 0 {
             self.cache.changed(&self.root, &[]);
         }
         t
@@ -944,7 +941,7 @@ mod tests {
         // a client syncs while the hour waits: it is in neither the files
         // nor the open hour, so storing it later is a change into the past
         let c = j.borrow_mut().cursor();
-        assert!(j.borrow().since(&c).unwrap()[0] > hour);
+        assert!(j.borrow().since(&c).unwrap() > hour);
         // space is free again; the next retry (once a minute) stores the hour
         db.faults.clear();
         db.append(&mut reg, hour + 3602, &[9]).unwrap();
@@ -953,7 +950,7 @@ mod tests {
         db.append(&mut reg, hour + 3603, &[9]).unwrap();
         assert_eq!(raw_at(root, hour, "cpu", 9), 9);
         assert_eq!(m1_n(root, hour, 0), 10);
-        assert_eq!(j.borrow().since(&c).unwrap()[0], hour);
+        assert_eq!(j.borrow().since(&c).unwrap(), hour);
         assert!(!root.join("wal.0").exists());
         assert_eq!(db.value_at(cpu, hour + 3601), 8);
     }
@@ -1016,7 +1013,7 @@ mod tests {
             db.append(&mut reg, t, &[t - hour]).unwrap();
         }
         assert_eq!((db.open_start, db.value_at(cpu, hour + 25)), (hour, 25));
-        assert_eq!(j.borrow().since(&c).unwrap()[0], hour + 20);
+        assert_eq!(j.borrow().since(&c).unwrap(), hour + 20);
         assert_eq!(raw_at(root, hour + 5 * 3600, "cpu", 15), 1000);
         // sealing `hour` again merges with its raw chunk rather than replacing it
         db.append(&mut reg, hour + 3600, &[1]).unwrap();

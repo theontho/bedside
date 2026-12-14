@@ -64,7 +64,7 @@ fn offline_markdown_json_output_and_redaction() {
     let dir = &s.0;
     let sock = dir.join("nonexistent.sock");
 
-    // Write a config containing secrets, private IPs, hostnames, webhook URL, and custom paths.
+    // Write a config containing secrets, private IPs, hostnames, and custom paths.
     let cfg = r#"
 interval = 2
 data_dir = "/home/zoe_tester/custom-bedside-data"
@@ -76,13 +76,6 @@ auth = "required"
 
 [hosts]
 secret-nas = { addr = "192.168.77.88:7777", token = "file:/home/zoe_tester/.config/bedside/nas-token.key" }
-
-[plug]
-kind = "shelly"
-url = "http://admin:SuperPlugPass99@192.168.77.90/rpc/Switch.GetStatus?id=0"
-
-[alerts]
-command = "curl -H 'Authorization: Bearer xoxb-98765432109876' https://hooks.slack.com/services/T11/B22/SECRETWEBHOOK"
 "#;
     std::fs::write(dir.join("config.toml"), cfg).unwrap();
 
@@ -115,8 +108,8 @@ command = "curl -H 'Authorization: Bearer xoxb-98765432109876' https://hooks.sla
     assert!(err.contains("https://github.com/theontho/bedside/issues/new"), "{err}");
 
     for forbidden in [
-        "zoe_tester", "custom-bedside-data", "100.64.9.9", "secret-tokens.txt", "secret-nas", "192.168.77.88", "nas-token.key", "SuperPlugPass99",
-        "192.168.77.90", "xoxb-98765432109876", "SECRETWEBHOOK", "hooks.slack.com", "ghp_1234567890abcdef123456", "topsecret-repo",
+        "zoe_tester", "custom-bedside-data", "100.64.9.9", "secret-tokens.txt", "secret-nas", "192.168.77.88", "nas-token.key", "ghp_1234567890abcdef123456",
+        "topsecret-repo",
     ] {
         assert!(!md.contains(forbidden), "default Markdown leaked {forbidden:?}:\n{md}");
     }
@@ -134,7 +127,7 @@ command = "curl -H 'Authorization: Bearer xoxb-98765432109876' https://hooks.sla
     assert_eq!(v.get("daemon").unwrap().str_of("state"), "unreachable");
     assert_eq!(v.get("metrics").unwrap().str_of("source"), "local-fallback");
     assert!(!v.get("metrics").unwrap().get("series").unwrap().as_arr().unwrap().is_empty());
-    for forbidden in ["zoe_tester", "secret-nas", "192.168.77.88", "SuperPlugPass99", "SECRETWEBHOOK", "ghp_1234567890abcdef123456"] {
+    for forbidden in ["zoe_tester", "secret-nas", "192.168.77.88", "ghp_1234567890abcdef123456"] {
         assert!(!json_text.contains(forbidden), "default JSON leaked {forbidden:?}");
     }
 
@@ -150,9 +143,7 @@ command = "curl -H 'Authorization: Bearer xoxb-98765432109876' https://hooks.sla
     // IPs/hostnames allowed in --no-redact:
     assert!(nr_json.contains("192.168.77.88"), "{nr_json}");
     // Secrets MUST STILL be scrubbed:
-    for secret in
-        ["SuperPlugPass99", "xoxb-98765432109876", "SECRETWEBHOOK", "hooks.slack.com", "ghp_1234567890abcdef123456", "nas-token.key", "secret-tokens.txt"]
-    {
+    for secret in ["ghp_1234567890abcdef123456", "nas-token.key", "secret-tokens.txt"] {
         assert!(!nr_json.contains(secret), "--no-redact leaked secret {secret:?}");
     }
 
@@ -169,7 +160,7 @@ fn live_daemon_and_remote_host_diagnostics() {
     let s = scratch_dir("live");
     let dir = &s.0;
     let sock = dir.join("bedside.sock");
-    std::fs::write(dir.join("config.toml"), "interval = 1\njobs = false\nagents = false\n").unwrap();
+    std::fs::write(dir.join("config.toml"), "interval = 1\n").unwrap();
 
     // Start a scratch daemon on our isolated socket.
     let log = std::fs::File::create(dir.join("daemon.log")).unwrap();

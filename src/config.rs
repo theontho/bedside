@@ -35,85 +35,6 @@ impl Default for Host {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct Plug {
-    pub kind: String,
-    pub url: String,
-    pub channel: u32,
-    pub interval: u32,
-}
-
-impl Default for Plug {
-    fn default() -> Self {
-        Plug { kind: String::new(), url: String::new(), channel: 0, interval: 10 }
-    }
-}
-
-/// `[alerts]` and `[alerts.rules]` (src/alerts, docs/ALERTS.md).
-#[derive(Clone, Debug)]
-pub struct Alerts {
-    /// `enabled`: None = on when there are rules
-    pub enabled: Option<bool>,
-    /// `[alerts.rules]` name = "rule", in file order (checked when read,
-    /// with the alerts feature built in)
-    pub rules: Vec<(String, String)>,
-    /// a program run (by the shell) for each notification
-    pub command: String,
-    /// a desktop notification (macOS osascript, Linux notify-send)
-    pub desktop: bool,
-    /// notify when an alert clears too
-    pub notify_clear: bool,
-    /// an alert that fires again within this many seconds of its last
-    /// notification is not notified again
-    pub min_gap: i64,
-    /// at most this many notifications in any hour
-    pub max_per_hour: u32,
-    /// no notifications between these minutes of the local day (from, to)
-    pub quiet: Option<(u32, u32)>,
-    /// cleared alerts kept in the history file
-    pub history: usize,
-    /// seconds between checks of the `[hosts]` (`host.NAME.up` rules)
-    pub host_check: i64,
-}
-
-impl Default for Alerts {
-    fn default() -> Self {
-        Alerts {
-            enabled: None,
-            rules: Vec::new(),
-            command: String::new(),
-            desktop: true,
-            notify_clear: true,
-            min_gap: 900,
-            max_per_hour: 20,
-            quiet: None,
-            history: 200,
-            host_check: 30,
-        }
-    }
-}
-
-impl Alerts {
-    /// Rules are evaluated: some are configured and `enabled` is not false.
-    pub fn on(&self) -> bool {
-        !self.rules.is_empty() && self.enabled != Some(false)
-    }
-}
-
-/// "22:00-07:30" as minutes of the day.
-fn quiet_hours(v: &str) -> Result<(u32, u32), String> {
-    let hm = |s: &str| -> Option<u32> {
-        let (h, m) = s.trim().split_once(':')?;
-        let (h, m) = (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?);
-        (h < 24 && m < 60 && !s.trim().starts_with('+')).then_some(h * 60 + m)
-    };
-    let (a, b) = v.split_once('-').ok_or_else(|| format!("quiet = \"{v}\": want \"HH:MM-HH:MM\""))?;
-    match (hm(a), hm(b)) {
-        (Some(a), Some(b)) => Ok((a, b)),
-        _ => Err(format!("quiet = \"{v}\": want \"HH:MM-HH:MM\"")),
-    }
-}
-
 /// `[collector]` and `[collector.host.NAME]`: the daemon pulls other hosts'
 /// history into its own store (src/collector, docs/COLLECTOR.md).
 #[derive(Clone, Debug)]
@@ -200,24 +121,6 @@ pub struct CollectorHost {
     pub m15_retention: Option<i64>,
 }
 
-/// `[discovery]`: finding daemons on the local network (src/discovery.rs,
-/// docs/FLEET.md, "Finding hosts on the network"). Everything is off by default.
-#[derive(Clone, Debug, Default)]
-pub struct Discovery {
-    /// daemon: answer multicast DNS queries for `_bedside._tcp` (needs a
-    /// TCP listener reachable from the network)
-    pub advertise: bool,
-    /// TUI: the fleet view looks for daemons on the local network
-    pub browse: bool,
-    /// the name advertised ("" = the host name)
-    pub name: String,
-    /// a token spec ("file:PATH" or "env:VAR") for found hosts that have no
-    /// key file of their own in `keys`
-    pub token: String,
-    /// where a found host's key file is looked for: `keys/NAME`
-    pub keys: PathBuf,
-}
-
 #[derive(Clone, Debug)]
 pub struct Config {
     /// Path this config was loaded from (empty for in-memory `Config::default()`).
@@ -240,7 +143,6 @@ pub struct Config {
     pub baseline_watts: f64,
     pub psu_efficiency: f64,
     pub tiers: Tiers,
-    pub jobs_retention: i64,
     /// [budget]: size limits on top of the retention (crate::budget), as
     /// written; `total` is None for "auto" too ([`StorageAuto`])
     pub budgets: crate::budget::Budgets,
@@ -249,10 +151,6 @@ pub struct Config {
     pub storage_auto: StorageAuto,
     pub listen: Vec<String>,
     pub hosts: Vec<Host>,
-    pub plug: Plug,
-    pub agent_coord_dir: PathBuf,
-    pub cgroup_root: PathBuf,
-    pub jobs: bool,
     /// TUI: mouse reporting (clicks, wheel, swipes). Off keeps the
     /// terminal's own text selection without holding Shift.
     pub mouse: bool,
@@ -284,28 +182,8 @@ pub struct Config {
     /// `summary`'s "% time above" limits ([thresholds]; names or globs),
     /// in file order, consulted before the built-in defaults.
     pub thresholds: Vec<crate::series::Threshold>,
-    /// coding-agent tracking (src/agents): on unless `agents = false`
-    pub agents: bool,
-    /// [retention] agents: the per-day table, and how far back logs are
-    /// read on first start
-    pub agents_retention: i64,
-    /// [agents] scan_seconds, read_kib: pass period and bytes read per pass
-    pub agents_scan: i64,
-    pub agents_read_kib: usize,
-    /// [agents] watch: learn of log changes from inotify/FSEvents (else poll)
-    pub agents_watch: bool,
-    /// [api] agent_details: who gets session ids, paths and titles:
-    /// "auto" (as proc_args), "local" (the local socket or pipe), "all" or
-    /// "none"
-    pub agent_details: String,
-    /// [agent_prices] model = "in, out, cache_read[, write_5m, write_1h]" (USD/Mtok)
-    pub agent_prices: Vec<(String, [f64; 5])>,
-    /// [alerts], [alerts.rules]
-    pub alerts: Alerts,
     /// [collector], [collector.host.NAME]
     pub collector: Collector,
-    /// [discovery]
-    pub discovery: Discovery,
     /// Settings that turn on a feature this build leaves out, switched off
     /// (`crate::features::fit_config`): main prints them as warnings
     pub warnings: Vec<String>,
@@ -326,15 +204,10 @@ impl Default for Config {
             baseline_watts: 30.0,
             psu_efficiency: 0.9,
             tiers: Tiers::default(),
-            jobs_retention: 180 * 86400,
             budgets: crate::budget::Budgets::default(),
             storage_auto: StorageAuto::default(),
             listen: Vec::new(),
             hosts: Vec::new(),
-            plug: Plug::default(),
-            agent_coord_dir: PathBuf::new(),
-            cgroup_root: PathBuf::new(),
-            jobs: cfg!(feature = "jobs"),
             mouse: true,
             proc_args: "auto".into(),
             proc_env: "auto".into(),
@@ -345,16 +218,7 @@ impl Default for Config {
             theme_entries: Vec::new(),
             cache_ttl: 900,
             thresholds: Vec::new(),
-            agents: cfg!(feature = "agents"),
-            agents_retention: 365 * 86400,
-            agents_scan: 5,
-            agents_read_kib: 4096,
-            agents_watch: true,
-            agent_details: "auto".into(),
-            agent_prices: Vec::new(),
-            alerts: Alerts::default(),
             collector: Collector::default(),
-            discovery: Discovery::default(),
             warnings: Vec::new(),
         }
     }
@@ -368,7 +232,7 @@ impl Config {
     }
 }
 
-/// The values of `[api] proc_args`, `proc_env` and `agent_details`.
+/// The values of `[api] proc_args` and `proc_env`.
 pub const DISCLOSURES: [&str; 4] = ["auto", "local", "all", "none"];
 
 /// A `[api]` disclosure setting, checked.
@@ -463,19 +327,8 @@ pub fn finish(cfg: &mut Config) {
     if cfg.socket.is_empty() {
         cfg.socket = default_socket(&cfg.data_dir);
     }
-    if cfg.agent_coord_dir.as_os_str().is_empty() {
-        cfg.agent_coord_dir =
-            if sys::IS_WINDOWS { state_home().join("agent-coord") } else { PathBuf::from(format!("{}/.local/state/agent-coord", sys::home())) };
-    }
-    if cfg.cgroup_root.as_os_str().is_empty() {
-        let uid = sys::uid();
-        cfg.cgroup_root = PathBuf::from(format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"));
-    }
     if cfg.tokens.as_os_str().is_empty() {
         cfg.tokens = PathBuf::from(format!("{}/tokens", config_dir()));
-    }
-    if cfg.discovery.keys.as_os_str().is_empty() {
-        cfg.discovery.keys = PathBuf::from(format!("{}/keys", config_dir()));
     }
     cfg.tiers.raw.interval = cfg.interval;
 }
@@ -587,9 +440,6 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
                 if s == "power" {
                     return Err(at("[power] was removed: its keys go at the top level".into()));
                 }
-                if s == "power.plug" {
-                    return Err(at("[power.plug] was removed: call it [plug]".into()));
-                }
                 skip = !SECTIONS.contains(&s) && !s.starts_with("collector.host.");
                 if skip {
                     cfg.warnings.push(at(format!("unknown section [{s}], ignored")));
@@ -621,10 +471,7 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
 }
 
 /// The sections the config has ([collector.host.NAME] apart).
-const SECTIONS: [&str; 16] = [
-    "", "retention", "budget", "cache", "api", "agents", "agent_prices", "alerts", "alerts.rules", "thresholds", "btop", "theme", "hosts", "collector",
-    "discovery", "plug",
-];
+const SECTIONS: [&str; 10] = ["", "retention", "budget", "cache", "api", "thresholds", "btop", "theme", "hosts", "collector"];
 
 /// Whether [`apply_kv`] knew a key.
 enum Known {
@@ -649,16 +496,12 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
             "price_per_kwh" => cfg.price_per_kwh = Some(num(key, val, 0.0, 1e9)?),
             "currency" => cfg.currency = val.to_string(),
             "tz" => {
-                crate::agentzone::View::parse(val).map_err(|e| format!("tz = {val}: {e}"))?;
+                crate::tz::View::parse(val).map_err(|e| format!("tz = {val}: {e}"))?;
                 cfg.tz = val.to_string();
             }
             "baseline_watts" => cfg.baseline_watts = num(key, val, 0.0, 1e6)?,
             // estimated wall power divides by it
             "psu_efficiency" => cfg.psu_efficiency = num(key, val, 0.1, 1.0)?,
-            "agent_coord_dir" => cfg.agent_coord_dir = PathBuf::from(expand(val)),
-            "cgroup_root" => cfg.cgroup_root = PathBuf::from(val),
-            "jobs" => cfg.jobs = flag(key, val)?,
-            "agents" => cfg.agents = flag(key, val)?,
             "mouse" => cfg.mouse = flag(key, val)?,
             "mem_graphs" => cfg.mem_graphs = val.to_string(),
             _ if key == "dir" => return Err("dir was removed: write data_dir".into()),
@@ -670,8 +513,6 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
                 "raw" => &mut cfg.tiers.raw.retention,
                 "1m" => &mut cfg.tiers.m1.retention,
                 "15m" => &mut cfg.tiers.m15.retention,
-                "jobs" => &mut cfg.jobs_retention,
-                "agents" => &mut cfg.agents_retention,
                 _ => return Ok(Known::No(key.into())),
             };
             *slot = duration(val).map_err(|e| format!("[retention] {key}: {e}"))?;
@@ -710,42 +551,8 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
             }
             "tokens" => cfg.tokens = PathBuf::from(expand(val)),
             "encrypt" => return Err(format!("[api] {ENCRYPT_REMOVED}")),
-            "agent_details" => cfg.agent_details = disclosure(key, val)?,
             _ => return Ok(Known::No(key.into())),
         },
-        "agents" => match key {
-            "scan_seconds" => cfg.agents_scan = whole(key, val, 1, 3600)? as i64,
-            "read_kib" => cfg.agents_read_kib = whole(key, val, 64, 1 << 20)? as usize,
-            "watch" => cfg.agents_watch = flag(key, val)?,
-            _ if key == "enabled" => return Err("[agents] enabled was removed: write agents = false at the top level".into()),
-            _ => return Ok(Known::No(key.into())),
-        },
-        "agent_prices" => crate::features::agent_price_entry(&mut cfg.agent_prices, key, val)?,
-        "alerts" => {
-            let a = &mut cfg.alerts;
-            match key {
-                "enabled" => a.enabled = Some(flag(key, val)?),
-                "command" => a.command = val.to_string(),
-                "desktop" => a.desktop = flag(key, val)?,
-                "notify_clear" => a.notify_clear = flag(key, val)?,
-                "min_gap" => {
-                    a.min_gap = sys::parse_duration(val).filter(|d| *d <= 7 * 86400).ok_or_else(|| format!("[alerts] min_gap: bad duration '{val}'"))?
-                }
-                "max_per_hour" => a.max_per_hour = whole(key, val, 1, 3600)?,
-                "quiet" => a.quiet = if val.is_empty() || val == "off" { None } else { Some(quiet_hours(val)?) },
-                "history" => a.history = whole(key, val, 0, 1000)? as usize,
-                "host_check" => {
-                    a.host_check =
-                        sys::parse_duration(val).filter(|d| (5..=3600).contains(d)).ok_or_else(|| format!("[alerts] host_check: want 5s to 1h, not '{val}'"))?
-                }
-                _ => return Ok(Known::No(key.into())),
-            }
-        }
-        "alerts.rules" => {
-            crate::features::alert_rule_check(key, val)?;
-            cfg.alerts.rules.retain(|(k, _)| k != key);
-            cfg.alerts.rules.push((key.to_string(), val.to_string()));
-        }
         "thresholds" => {
             // a number, or false / "off" to turn a built-in default off
             let limit = match val {
@@ -827,30 +634,6 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
                 _ => return Ok(Known::No(key.into())),
             }
         }
-        "discovery" => {
-            let d = &mut cfg.discovery;
-            match key {
-                "advertise" => d.advertise = flag(key, val).map_err(|e| format!("[discovery] {e}"))?,
-                "browse" => d.browse = flag(key, val).map_err(|e| format!("[discovery] {e}"))?,
-                "name" => {
-                    // one DNS label: no dots, no control characters
-                    if val.len() > 63 || val.contains('.') || val.chars().any(char::is_control) {
-                        return Err(format!("[discovery] name = \"{val}\": at most 63 bytes, no '.'"));
-                    }
-                    d.name = val.to_string()
-                }
-                "token" => d.token = token(val),
-                "keys" => d.keys = PathBuf::from(expand(val)),
-                _ => return Ok(Known::No(key.into())),
-            }
-        }
-        "plug" => match key {
-            "type" => cfg.plug.kind = val.to_string(),
-            "url" => cfg.plug.url = val.to_string(),
-            "channel" => cfg.plug.channel = whole(key, val, 0, 255)?,
-            "interval" => cfg.plug.interval = whole(key, val, 1, 3600)?,
-            _ => return Ok(Known::No(key.into())),
-        },
         _ => return Ok(Known::No(key.into())),
     }
     Ok(Known::Yes)
@@ -940,33 +723,33 @@ pub fn fmt_retention(secs: i64) -> String {
 /// The `[retention]` and `[budget]` settings the TUI's storage page edits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Storage {
-    /// raw, 1m, 15m, jobs (seconds)
-    pub retention: [i64; 4],
+    /// raw, 1m, 15m (seconds)
+    pub retention: [i64; 3],
     pub budgets: crate::budget::Budgets,
 }
 
 impl Storage {
     pub fn of(cfg: &Config) -> Storage {
-        Storage { retention: [cfg.tiers.raw.retention, cfg.tiers.m1.retention, cfg.tiers.m15.retention, cfg.jobs_retention], budgets: cfg.budgets }
+        Storage { retention: [cfg.tiers.raw.retention, cfg.tiers.m1.retention, cfg.tiers.m15.retention], budgets: cfg.budgets }
     }
 }
 
 /// Which storage settings are the planner's (docs/STORAGE.md, "One total
 /// per machine"): the daemon replans them from the disk and the growth
 /// it measures. Set by hand: `[budget] total` with a size or "off", and a
-/// raw, 1m, 15m or jobs line of `[retention]` or `[budget]` without the
+/// raw, 1m or 15m line of `[retention]` or `[budget]` without the
 /// [`AUTO_MARK`] comment. A missing line is the planner's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StorageAuto {
     /// `[budget] total = "auto"` (or no `total` line)
     pub total: bool,
-    pub budget: [bool; 4],
-    pub retention: [bool; 4],
+    pub budget: [bool; 3],
+    pub retention: [bool; 3],
 }
 
 impl Default for StorageAuto {
     fn default() -> StorageAuto {
-        StorageAuto { total: true, budget: [true; 4], retention: [true; 4] }
+        StorageAuto { total: true, budget: [true; 3], retention: [true; 3] }
     }
 }
 
@@ -983,13 +766,13 @@ pub fn save_storage(path: &std::path::Path, old: &Storage, st: &Storage) -> io::
 /// moves; a budget without it was set by hand and stays.
 pub const AUTO_MARK: &str = "# auto";
 
-/// Which of the raw, 1m, 15m and jobs budgets in `text` are a planner's:
+/// Which of the raw, 1m and 15m budgets in `text` are a planner's:
 /// those whose `[budget]` line ends its comment with [`AUTO_MARK`], and
 /// those without a line. A line without the mark (`"off"` included) was
 /// set by hand.
 #[cfg(test)]
-pub fn budget_auto_marks(text: &str) -> [bool; 4] {
-    let mut out = [true; 4];
+pub fn budget_auto_marks(text: &str) -> [bool; 3] {
+    let mut out = [true; 3];
     each_line(text, "budget", |c, _code, comment| out[c] = has_auto_mark(comment));
     out
 }
@@ -1033,7 +816,7 @@ fn category(l: &toml::Line, section: &str) -> Option<usize> {
 /// `text` with [`AUTO_MARK`] on the `[section]` lines of the categories in
 /// `auto` (after a comment already there) and taken off the others; other
 /// comments stay.
-fn mark_auto(text: &str, section: &str, auto: [bool; 4]) -> String {
+fn mark_auto(text: &str, section: &str, auto: [bool; 3]) -> String {
     let mut lines: Vec<String> = Vec::new();
     for l in toml::lines(text) {
         let (line, code) = (l.text, l.code);
@@ -1071,14 +854,14 @@ pub fn save_storage_marked(path: &std::path::Path, old: &Storage, st: &Storage, 
     };
     let names = crate::budget::NAMES;
     let old_auto = storage_auto_marks(&text);
-    let mut line = [[false; 4]; 2];
+    let mut line = [[false; 3]; 2];
     for (k, section) in ["budget", "retention"].into_iter().enumerate() {
         each_line(&text, section, |c, _, _| line[k][c] = true);
     }
     let (bline, rline) = (line[0], line[1]);
     let def = Storage::of(&Config::default());
     let mut ret: Vec<(&str, Option<String>)> = Vec::new();
-    for i in 0..4 {
+    for i in 0..3 {
         let changed = st.retention[i] != old.retention[i];
         let write = match auto {
             // the planner's at the default with no line: still no line
@@ -1092,11 +875,11 @@ pub fn save_storage_marked(path: &std::path::Path, old: &Storage, st: &Storage, 
     }
     let size = |b: Option<u64>| b.map(|b| format!("\"{}\"", crate::budget::fmt_size(b)));
     let mut bud: Vec<(&str, Option<String>)> =
-        (0..4).filter(|&i| st.budgets.cat[i] != old.budgets.cat[i]).map(|i| (names[i], size(st.budgets.cat[i]))).collect();
+        (0..3).filter(|&i| st.budgets.cat[i] != old.budgets.cat[i]).map(|i| (names[i], size(st.budgets.cat[i]))).collect();
     if let Some(a) = auto {
         // no budget: no line when it is the planner's, `"off"` when set by
         // hand (a missing line reads as the planner's)
-        for i in (0..4).filter(|&i| st.budgets.cat[i].is_none()) {
+        for i in (0..3).filter(|&i| st.budgets.cat[i].is_none()) {
             bud.retain(|(n, _)| *n != names[i]);
             if a.budget[i] && bline[i] {
                 bud.push((names[i], None));
@@ -1179,9 +962,6 @@ gpu-box = "100.64.0.1:7777"
 nas = "nas.example:7777"
 lab = { addr = "100.64.0.3:7777", token = "file:/keys/lab" }  # comment, with = inside
 "odd" = { token = 'env:BEDSIDE_KEY', addr = "[fd7a::1]:7777", other = "x, y" }
-[plug]
-type = "shelly"
-url = "http://192.0.2.10"
 "#,
         )
         .unwrap();
@@ -1197,7 +977,6 @@ url = "http://192.0.2.10"
         assert_eq!(cfg.hosts[1].token, "");
         assert_eq!((cfg.hosts[2].addr.as_str(), cfg.hosts[2].token.as_str()), ("100.64.0.3:7777", "file:/keys/lab"));
         assert_eq!((cfg.hosts[3].name.as_str(), cfg.hosts[3].addr.as_str(), cfg.hosts[3].token.as_str()), ("odd", "[fd7a::1]:7777", "env:BEDSIDE_KEY"));
-        assert_eq!(cfg.plug.kind, "shelly");
         assert_eq!(cfg.warnings, ["line 16: unknown key other (host odd) in [hosts], ignored"]);
         assert!(cfg.thresholds.is_empty());
         apply(&mut cfg, "[thresholds]\ncpu = 80  # busy\n\"t.cpu\" = 85\n\"g*.t\" = 80\n'd.*.u' = off\nmem.press = false\n").unwrap();
@@ -1210,10 +989,9 @@ url = "http://192.0.2.10"
         let e = apply(&mut cfg, "[api]\nauth = \"optional\"").unwrap_err();
         assert!(e.contains("\"optional\"") && e.contains("\"required\" or \"off\""), "{e}");
         apply(&mut cfg, "[api]\nauth = \"off\"\ntokens = \"/etc/t\"").unwrap();
-        assert!(apply(&mut cfg, "[api]\nagent_details = \"some\"").is_err());
         let d = Config::default();
-        assert_eq!((d.proc_args.as_str(), d.proc_env.as_str(), d.agent_details.as_str()), ("auto", "auto", "auto"));
-        for key in ["proc_args", "proc_env", "agent_details"] {
+        assert_eq!((d.proc_args.as_str(), d.proc_env.as_str()), ("auto", "auto"));
+        for key in ["proc_args", "proc_env"] {
             let e = apply(&mut cfg, &format!("[api]\n{key} = \"some\"")).unwrap_err();
             assert!(e.contains(key) && e.contains("\"auto\""), "{e}");
             for v in DISCLOSURES {
@@ -1222,21 +1000,11 @@ url = "http://192.0.2.10"
         }
         apply(&mut cfg, "[api]\nproc_args = \"local\"\nproc_env = \"all\"").unwrap();
         assert_eq!((cfg.proc_args.as_str(), cfg.proc_env.as_str()), ("local", "all"));
-        apply(&mut cfg, "agents = false\n[api]\nagent_details = \"none\"\n[retention]\nagents = 7\n[agents]\nscan_seconds = 10\n[agent_prices]\n\"gpt-x\" = \"1, 8, 0.1\"\n").unwrap();
-        assert!(!cfg.agents);
-        assert_eq!((cfg.agent_details.as_str(), cfg.agents_retention, cfg.agents_scan), ("none", 7 * 86400, 10));
-        // [agent_prices] is read only with agent tracking built in
-        if cfg!(feature = "agents") {
-            assert_eq!(cfg.agent_prices, [("gpt-x".to_string(), [1.0, 8.0, 0.1, 1.25, 2.0])]);
-            assert!(apply(&mut cfg, "[agent_prices]\nm = \"cheap\"").is_err());
-        }
         assert_eq!((cfg.auth.as_str(), cfg.tokens.to_str().unwrap()), ("off", "/etc/t"));
     }
 
-    /// Regression: `scan_seconds = nan` clamped to NaN and became 0 (an
-    /// agent pass every tick); out-of-range numbers were clamped silently.
-    /// Every numeric key now rejects non-finite, out-of-range and (for
-    /// counts) fractional values, naming the key and line.
+    /// Out-of-range, non-finite and (for counts) fractional numbers are
+    /// rejected, naming the key and line.
     #[test]
     fn config_numbers_must_be_finite_and_in_range() {
         let keys = [
@@ -1245,10 +1013,6 @@ url = "http://192.0.2.10"
             ("", "price_per_kwh", "0", "1000000000"),
             ("", "baseline_watts", "0", "1000000"),
             ("", "psu_efficiency", "0.1", "1"),
-            ("[agents]", "scan_seconds", "1", "3600"),
-            ("[agents]", "read_kib", "64", "1048576"),
-            ("[plug]", "channel", "0", "255"),
-            ("[plug]", "interval", "1", "3600"),
         ];
         for (sec, key, lo, hi) in keys {
             // the ends of the range are fine
@@ -1285,16 +1049,9 @@ url = "http://192.0.2.10"
         for v in ["0.3", "0.05", "0", "0.75", "1.5", "nan"] {
             assert!(parse_interval(v).is_none(), "{v}");
         }
-        assert_eq!(apply(&mut cfg, "[agents]\nscan_seconds = nan").unwrap_err(), "line 2: scan_seconds = nan: want a whole number from 1 to 3600");
         assert_eq!(apply(&mut cfg, "psu_efficiency = 90").unwrap_err(), "line 1: psu_efficiency = 90: out of range (0.1 to 1)");
-        apply(
-            &mut cfg,
-            "interval = 2\nfsync_seconds = 60\npsu_efficiency = 0.85\n[agents]\nscan_seconds = 10\nread_kib = 8192\nwatch = false\n[plug]\nchannel = 1\ninterval = 5\n",
-        )
-        .unwrap();
-        assert_eq!((cfg.interval, cfg.fsync_seconds, cfg.psu_efficiency, cfg.agents_scan, cfg.agents_read_kib), (2, 60, 0.85, 10, 8192));
-        assert!(!cfg.agents_watch);
-        assert_eq!((cfg.plug.channel, cfg.plug.interval), (1, 5));
+        apply(&mut cfg, "interval = 2\nfsync_seconds = 60\npsu_efficiency = 0.85\n").unwrap();
+        assert_eq!((cfg.interval, cfg.fsync_seconds, cfg.psu_efficiency), (2, 60, 0.85));
         // thresholds take any finite number
         apply(&mut cfg, "[thresholds]\ncpu = -5\n").unwrap();
         for v in ["nan", "inf", "-inf"] {
@@ -1307,7 +1064,7 @@ url = "http://192.0.2.10"
         let e = apply(&mut cfg, "[retention]\n1m = -106751991167300").unwrap_err();
         assert!(e.starts_with("line 2: [retention] 1m: bad duration"), "{e}");
         assert!(apply(&mut cfg, "[retention]\nraw = 999999999999999999").is_err());
-        assert!(apply(&mut cfg, "[retention]\njobs = nan").is_err());
+        assert!(apply(&mut cfg, "[retention]\n15m = nan").is_err());
         assert!(apply(&mut cfg, "[cache]\nttl = inf").unwrap_err().starts_with("line 2: [cache] ttl: bad duration"));
     }
 
@@ -1318,8 +1075,6 @@ url = "http://192.0.2.10"
         let err = |text: &str| apply(&mut Config::default(), text).unwrap_err();
         assert_eq!(err("dir = \"/srv/b\""), "line 1: dir was removed: write data_dir");
         assert_eq!(err("interval = 2\n[power]\nprice_per_kwh = 0.3"), "line 2: [power] was removed: its keys go at the top level");
-        assert_eq!(err("[power.plug]\ntype = \"shelly\""), "line 1: [power.plug] was removed: call it [plug]");
-        assert_eq!(err("[agents]\nenabled = false"), "line 2: [agents] enabled was removed: write agents = false at the top level");
         let mut cfg = Config::default();
         apply(&mut cfg, "style = \"btop\"\nintervall = 2\n[api]\nlisten_on = 1\n[colours]\na = 1\nb = 2\n[collector.host.nas]\nsh = \"x\"\n").unwrap();
         cfg.warnings.retain(|w| !w.contains("built without"));
@@ -1333,13 +1088,10 @@ url = "http://192.0.2.10"
                 "line 9: unknown key sh in [collector.host.nas], ignored",
             ]
         );
-        for line in ["jobs = yes", "agents = 0", "mouse = False", "[agents]\nwatch = off", "[alerts]\ndesktop = 1", "[collector]\nenabled = no"] {
+        for line in ["mouse = False", "[collector]\nenabled = no"] {
             let e = err(line);
             assert!(e.ends_with("want true or false"), "{line}: {e}");
         }
-        let mut cfg = Config::default();
-        apply(&mut cfg, "jobs = false\nagents = false\n[alerts]\nenabled = true\n").unwrap();
-        assert!(!cfg.jobs && !cfg.agents && cfg.alerts.enabled == Some(true));
         // the TUI's own sections are checked by the TUI's readers
         let mut cfg = Config::default();
         apply(&mut cfg, "[btop]\nrounded_corners = true\nnet_iface = \"en0\"\nfancy = 1\n[theme]\npreset = \"auto\"\ncpu_mid = \"#123456\"\nmain_bg = \"#000000\"\nsparkle = \"#fff\"\n").unwrap();
@@ -1362,8 +1114,8 @@ url = "http://192.0.2.10"
     fn budget_section() {
         let mut cfg = Config::default();
         assert!(!cfg.budgets.any(), "no budget by default");
-        apply(&mut cfg, "[budget]\nraw = \"500MB\"\n1m = 2G\n15m = 800k\njobs = 50\ntotal = \"off\"\n").unwrap();
-        assert_eq!(cfg.budgets.cat, [Some(500 << 20), Some(2 << 30), Some(800 << 10), Some(50 << 20)]);
+        apply(&mut cfg, "[budget]\nraw = \"500MB\"\n1m = 2G\n15m = 800k\ntotal = \"off\"\n").unwrap();
+        assert_eq!(cfg.budgets.cat, [Some(500 << 20), Some(2 << 30), Some(800 << 10)]);
         assert_eq!(cfg.budgets.total, None);
         apply(&mut cfg, "[budget]\ntotal = 1.5G").unwrap();
         assert_eq!(cfg.budgets.total, Some(3 << 29));
@@ -1371,41 +1123,36 @@ url = "http://192.0.2.10"
         assert!(e.starts_with("line 2: bad size 'lots'"), "{e}");
         assert!(apply(&mut cfg, "[budget]\nraw = -1G").is_err());
         assert!(apply(&mut cfg, "[budget]\nraw = 99999999999999T").is_err(), "overflow");
-        apply(&mut cfg, "[budget]\nagents = 1G\nraww = nonsense").unwrap();
-        assert_eq!(
-            cfg.warnings[cfg.warnings.len() - 2..],
-            ["line 2: unknown key agents in [budget], ignored", "line 3: unknown key raww in [budget], ignored"]
-        );
-        apply(&mut cfg, "[retention]\njobs = 20").unwrap();
-        assert_eq!(cfg.jobs_retention, 20 * 86400);
+        apply(&mut cfg, "[budget]\nother = 1G\nraww = nonsense").unwrap();
+        assert_eq!(cfg.warnings[cfg.warnings.len() - 2..], ["line 2: unknown key other in [budget], ignored", "line 3: unknown key raww in [budget], ignored"]);
     }
 
     /// Saving the storage page's settings changes only those keys: comments,
     /// other sections and key spellings stay; a removed budget loses its line.
     #[test]
     fn storage_settings_rewrite_only_their_keys() {
-        let text = "# my bedside\nprice_per_kwh = 0.3   # cheap\n\n[retention]   # days\nraw = 30      # a month\n\"1m\" = 730\n# keep agents short\nagents = 7\n\n[budget]\njobs = \"100M\" # tiny\n\n[hosts]\nnas = \"nas:7777\"\n";
+        let text = "# my bedside\nprice_per_kwh = 0.3   # cheap\n\n[retention]   # days\nraw = 30      # a month\n\"1m\" = 730\n\n[budget]\n15m = \"100M\" # tiny\n\n[hosts]\nnas = \"nas:7777\"\n";
         let dir = crate::store::TmpDir::new("cfg-storage");
         let p = dir.0.join("config.toml");
         std::fs::write(&p, text).unwrap();
         let before = load(Some(p.to_str().unwrap())).unwrap();
         let mut st = Storage::of(&before);
-        assert_eq!(st.retention, [30 * 86400, 730 * 86400, 3650 * 86400, 180 * 86400]);
+        assert_eq!(st.retention, [30 * 86400, 730 * 86400, 3650 * 86400]);
         st.retention[0] = 7 * 86400;
         st.retention[2] = 90 * 60; // not whole days
         st.budgets.cat[0] = Some(250 << 20);
-        st.budgets.cat[3] = None;
+        st.budgets.cat[2] = None;
         st.budgets.total = Some(2 << 30);
         save_storage(&p, &Storage::of(&before), &st).unwrap();
         let out = std::fs::read_to_string(&p).unwrap();
         assert_eq!(
             out,
-            "# my bedside\nprice_per_kwh = 0.3   # cheap\n\n[retention]   # days\nraw = 7       # a month\n\"1m\" = 730\n# keep agents short\nagents = 7\n15m = \"90m\"\n\n[budget]\nraw = \"250M\"\ntotal = \"2G\"\n\n[hosts]\nnas = \"nas:7777\"\n"
+            "# my bedside\nprice_per_kwh = 0.3   # cheap\n\n[retention]   # days\nraw = 7       # a month\n\"1m\" = 730\n15m = \"90m\"\n\n[budget]\nraw = \"250M\"\ntotal = \"2G\"\n\n[hosts]\nnas = \"nas:7777\"\n"
         );
         let after = load(Some(p.to_str().unwrap())).unwrap();
         assert_eq!(Storage::of(&after), st);
         // a TCP host needs the net feature
-        assert_eq!((after.price_per_kwh, after.agents_retention, after.hosts.len()), (Some(0.3), 7 * 86400, cfg!(feature = "net") as usize));
+        assert_eq!((after.price_per_kwh, after.hosts.len()), (Some(0.3), cfg!(feature = "net") as usize));
         // no file yet: sections are created; unchanged settings write nothing
         let q = dir.0.join("new.toml");
         let mut s2 = Storage::of(&Config::default());
@@ -1416,8 +1163,8 @@ url = "http://192.0.2.10"
         assert_eq!(std::fs::read_to_string(&q).unwrap(), "[budget]\n1m = \"1G\"\n");
         // set_keys: a key in a repeated section is changed where it is
         assert_eq!(
-            set_keys("[budget]\nraw = 1\n[x]\n[budget]\ntotal = 2\n", "budget", &[("total", Some("3".into())), ("jobs", Some("4".into()))]),
-            "[budget]\nraw = 1\njobs = 4\n[x]\n[budget]\ntotal = 3\n"
+            set_keys("[budget]\nraw = 1\n[x]\n[budget]\ntotal = 2\n", "budget", &[("total", Some("3".into())), ("15m", Some("4".into()))]),
+            "[budget]\nraw = 1\n15m = 4\n[x]\n[budget]\ntotal = 3\n"
         );
     }
 
@@ -1427,39 +1174,39 @@ url = "http://192.0.2.10"
     fn planner_budgets_are_marked_auto() {
         let dir = crate::store::TmpDir::new("cfg-auto");
         let p = dir.0.join("config.toml");
-        std::fs::write(&p, "[budget]\nraw = \"5M\"   # auto\n15m = \"9M\"  # mine\njobs = \"1M\"\n[x]\nraw = 1\n").unwrap();
+        std::fs::write(&p, "[budget]\nraw = \"5M\"   # auto\n15m = \"9M\"  # mine\n[x]\nraw = 1\n").unwrap();
         // 1m has no line: the planner's
-        assert_eq!(budget_auto_marks(&std::fs::read_to_string(&p).unwrap()), [true, true, false, false]);
+        assert_eq!(budget_auto_marks(&std::fs::read_to_string(&p).unwrap()), [true, true, false]);
         let old = load_storage(&p).unwrap().0;
-        let m = |b: [bool; 4]| Some(StorageAuto { total: false, budget: b, retention: [true; 4] });
+        let m = |b: [bool; 3]| Some(StorageAuto { total: false, budget: b, retention: [true; 3] });
         let mut st = old;
         st.budgets.cat[1] = Some(3 << 20);
         st.budgets.total = Some(1 << 30);
-        save_storage_marked(&p, &old, &st, m([false, true, true, true])).unwrap();
+        save_storage_marked(&p, &old, &st, m([false, true, true])).unwrap();
         let out = std::fs::read_to_string(&p).unwrap();
         // a comment of the user's stays, the mark goes after it
-        assert_eq!(out, "[budget]\nraw = \"5M\"\n15m = \"9M\"  # mine # auto\njobs = \"1M\"   # auto\n1m = \"3M\"   # auto\ntotal = \"1G\"\n[x]\nraw = 1\n");
-        assert_eq!(budget_auto_marks(&out), [false, true, true, true]);
+        assert_eq!(out, "[budget]\nraw = \"5M\"\n15m = \"9M\"  # mine # auto\n1m = \"3M\"   # auto\ntotal = \"1G\"\n[x]\nraw = 1\n");
+        assert_eq!(budget_auto_marks(&out), [false, true, true]);
         // only the marks change: still written; nothing changes: untouched
-        save_storage_marked(&p, &st, &st, m([true, true, false, true])).unwrap();
+        save_storage_marked(&p, &st, &st, m([true, true, false])).unwrap();
         let out = std::fs::read_to_string(&p).unwrap();
         assert!(out.starts_with("[budget]\nraw = \"5M\"   # auto\n15m = \"9M\"  # mine\n"), "{out}");
         let before = std::fs::metadata(&p).unwrap().modified().unwrap();
-        save_storage_marked(&p, &st, &st, m([true, true, false, true])).unwrap();
+        save_storage_marked(&p, &st, &st, m([true, true, false])).unwrap();
         assert_eq!(std::fs::metadata(&p).unwrap().modified().unwrap(), before);
         // no budget set by hand stays "off"; the planner's has no line
         let mut off = st;
-        off.budgets.cat = [None, None, Some(9 << 20), None];
-        save_storage_marked(&p, &st, &off, m([false, true, false, false])).unwrap();
+        off.budgets.cat = [None, None, Some(9 << 20)];
+        save_storage_marked(&p, &st, &off, m([false, true, false])).unwrap();
         let out = std::fs::read_to_string(&p).unwrap();
-        assert_eq!(out, "[budget]\nraw = \"off\"\n15m = \"9M\"  # mine\njobs = \"off\"\ntotal = \"1G\"\n[x]\nraw = 1\n");
-        assert_eq!(budget_auto_marks(&out), [false, true, false, false]);
+        assert_eq!(out, "[budget]\nraw = \"off\"\n15m = \"9M\"  # mine\ntotal = \"1G\"\n[x]\nraw = 1\n");
+        assert_eq!(budget_auto_marks(&out), [false, true, false]);
         assert_eq!(load_storage(&p).unwrap().0.budgets.cat, off.budgets.cat);
-        save_storage_marked(&p, &off, &off, m([true, true, false, true])).unwrap();
+        save_storage_marked(&p, &off, &off, m([true, true, false])).unwrap();
         assert!(std::fs::read_to_string(&p).unwrap().starts_with("[budget]\n15m = \"9M\"  # mine\ntotal"));
         // retention in seconds survives
         let mut sec = off;
-        sec.retention = [61, 120, 0, 86400];
+        sec.retention = [61, 120, 0];
         save_storage_marked(&p, &off, &sec, None).unwrap();
         assert_eq!(load_storage(&p).unwrap().0.retention, sec.retention);
     }
@@ -1479,7 +1226,7 @@ url = "http://192.0.2.10"
         let old = "[retention]\nraw = 7\n\n[budget]\nraw = \"20M\"   # auto\ntotal = \"250M\"\n";
         let mut cfg = Config::default();
         apply(&mut cfg, old).unwrap();
-        assert_eq!(cfg.storage_auto, StorageAuto { total: false, budget: [true; 4], retention: [false, true, true, true] });
+        assert_eq!(cfg.storage_auto, StorageAuto { total: false, budget: [true; 3], retention: [false, true, true] });
         assert_eq!((cfg.budgets.total, cfg.tiers.raw.retention), (Some(250 << 20), 7 * 86400));
         let dir = crate::store::TmpDir::new("cfg-total-auto");
         let p = dir.0.join("config.toml");
@@ -1500,11 +1247,11 @@ url = "http://192.0.2.10"
         // set by hand loses the mark; "off" is written for no limit
         let mut hand = new;
         hand.retention[1] = 365 * 86400;
-        hand.retention[3] = 5 * 365 * 86400;
-        let marks = StorageAuto { total: false, budget: [true; 4], retention: [true, false, true, true] };
+        hand.retention[2] = 5 * 365 * 86400;
+        let marks = StorageAuto { total: false, budget: [true; 3], retention: [true, false, true] };
         save_storage_marked(&p, &new, &hand, Some(marks)).unwrap();
         let out = std::fs::read_to_string(&p).unwrap();
-        assert_eq!(out, "[retention]\nraw = 400   # auto\n1m = 365\njobs = 1825   # auto\n\n[budget]\ntotal = \"off\"\n");
+        assert_eq!(out, "[retention]\nraw = 400   # auto\n1m = 365\n15m = 1825   # auto\n\n[budget]\ntotal = \"off\"\n");
         assert_eq!(load_storage(&p).unwrap(), (hand, marks));
         // no file: the defaults, all the planner's
         assert_eq!(load_storage(&dir.0.join("none.toml")).unwrap(), (Storage::of(&Config::default()), StorageAuto::default()));
@@ -1521,27 +1268,6 @@ url = "http://192.0.2.10"
         let e = load(Some(d.to_str().unwrap())).err().unwrap();
         assert_eq!(e.to_string(), format!("{}: line 2: expected key = value", d.display()));
         let _ = std::fs::remove_file(&d);
-    }
-
-    #[test]
-    fn discovery_is_off_unless_turned_on() {
-        let mut c = Config::default();
-        apply(&mut c, "").unwrap();
-        finish(&mut c);
-        assert!(!c.discovery.advertise && !c.discovery.browse && c.discovery.name.is_empty() && c.discovery.token.is_empty());
-        assert!(c.discovery.keys.ends_with("keys"));
-        let mut c = Config::default();
-        apply(&mut c, "[discovery]\nadvertise = true\nbrowse = true\nname = \"box\"\ntoken = \"file:~/k\"\nkeys = \"/etc/k\"\n").unwrap();
-        let d = &c.discovery;
-        // without the net feature both stay off (with a warning)
-        assert_eq!((d.advertise, d.browse), (cfg!(feature = "net"), cfg!(feature = "net")));
-        assert_eq!((d.name.as_str(), d.keys.to_str()), ("box", Some("/etc/k")));
-        assert!(d.token.starts_with("file:") && d.token.ends_with("/k") && !d.token.contains('~'));
-        assert_eq!(c.warnings.is_empty(), cfg!(feature = "net"));
-        for bad in ["advertise = yes", "browse = 1", "name = \"a.b\""] {
-            let mut c = Config::default();
-            assert!(apply(&mut c, &format!("[discovery]\n{bad}\n")).is_err(), "{bad}");
-        }
     }
 
     /// The match arms' string patterns (`"a" | "b" =>`) in `src` between
@@ -1582,7 +1308,7 @@ url = "http://192.0.2.10"
         names.extend(arm_names(btheme, "pub fn apply_entries<", "let fields: [&mut Grad"));
         names.retain(|n| !VALUES.contains(n) && !["start", "mid", "end"].contains(n));
         names.extend(["preset", "dark", "light"]);
-        assert!(names.len() > 100, "{names:?}");
+        assert!(names.len() > 80, "{names:?}");
         let missing: Vec<&str> = names.into_iter().filter(|n| !listed(n)).collect();
         assert!(missing.is_empty(), "docs/CONFIG.md does not list {missing:?}");
         for g in ["temp", "cpu", "free", "cached", "available", "used", "download", "upload", "process"] {
@@ -1597,7 +1323,6 @@ url = "http://192.0.2.10"
         let docs = [
             ("README.md", include_str!("../README.md")),
             ("docs/CONFIG.md", include_str!("../docs/CONFIG.md")),
-            ("docs/ALERTS.md", include_str!("../docs/ALERTS.md")),
             ("docs/FLEET.md", include_str!("../docs/FLEET.md")),
             ("docs/COLLECTOR.md", include_str!("../docs/COLLECTOR.md")),
             ("docs/SECURITY.md", include_str!("../docs/SECURITY.md")),
@@ -1617,6 +1342,6 @@ url = "http://192.0.2.10"
                 n += 1;
             }
         }
-        assert!(n >= 15, "{n} examples");
+        assert!(n >= 10, "{n} examples");
     }
 }

@@ -1,7 +1,7 @@
 //! What changed since a client's last sync (`y` → `Y`; docs/PROTOCOL.md,
 //! "Changes"): a client that reconnects after hours asks once, then
-//! fetches only the history buckets, agent usage and finished jobs that
-//! are new or changed, instead of everything the daemon keeps.
+//! fetches only the history buckets that are new or changed, instead of
+//! everything the daemon keeps.
 //!
 //! The request carries a [`Cursor`]: the one the last answer handed out,
 //! or [`Cursor::NONE`] the first time. The cursor is opaque: a client keeps
@@ -18,8 +18,6 @@
 //! | `full` | `0` | `1`: the cursor was not this daemon's (none, another daemon's, or from before its change journal was lost): every `from` is the oldest time kept |
 //! | `history.from` | `1799971200` | history at or after this time may have changed since the cursor; empty: nothing kept |
 //! | `history.oldest.<tier>` | `history.oldest.raw=1797379200` | the first time tier `raw`, `1m` or `15m` keeps; empty: none |
-//! | `agents.from`, `agents.oldest` | | the same for coding-agent usage; absent when the daemon does not track agents |
-//! | `jobs.from`, `jobs.oldest` | | the same for finished jobs (their `end`); absent when it does not track jobs |
 //!
 //! ```
 //! use bedside_proto::changes::{self, Changes, Cursor};
@@ -169,30 +167,6 @@ pub fn decode_request(payload: &[u8]) -> Result<Cursor, Corrupt> {
     Ok(Cursor(c))
 }
 
-/// One store's part of the answer: coding-agent usage or finished jobs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Span {
-    /// what the store holds at or after this time (Unix seconds) may have
-    /// changed since the cursor; None: it holds nothing
-    pub from: Option<i64>,
-    /// the first time it keeps; None: nothing
-    pub oldest: Option<i64>,
-}
-
-impl Span {
-    /// A span from its two times.
-    pub fn new(from: Option<i64>, oldest: Option<i64>) -> Span {
-        Span { from, oldest }
-    }
-
-    /// Where to start fetching: `from`, or `oldest` when that is later
-    /// (nothing before it is kept). None: nothing to fetch.
-    pub fn start(&self) -> Option<i64> {
-        Some(self.from?.max(self.oldest.unwrap_or(i64::MIN)))
-    }
-}
-
 /// The `Y` answer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -209,10 +183,6 @@ pub struct Changes {
     pub history_from: Option<i64>,
     /// the first time each tier keeps ([`TIERS`] order)
     pub history_oldest: [Option<i64>; 3],
-    /// coding-agent usage; None: the daemon does not track agents
-    pub agents: Option<Span>,
-    /// finished jobs, by their end; None: the daemon does not track jobs
-    pub jobs: Option<Span>,
 }
 
 impl Changes {
@@ -235,8 +205,6 @@ with_fields!(Changes {
     with_history_oldest => history_oldest = [Option<i64>; 3],
 } opt {
     with_history_from => history_from = i64,
-    with_agents => agents = Span,
-    with_jobs => jobs = Span,
 });
 
 /// The `Y` text of `c`.
@@ -246,22 +214,16 @@ pub fn write(out: &mut String, c: &Changes) {
     for (name, o) in TIERS.iter().zip(c.history_oldest) {
         let _ = writeln!(out, "history.oldest.{name}={}", opt(o));
     }
-    for (name, s) in [("agents", c.agents), ("jobs", c.jobs)] {
-        if let Some(s) = s {
-            let _ = writeln!(out, "{name}.from={}\n{name}.oldest={}", opt(s.from), opt(s.oldest));
-        }
-    }
 }
 
 /// Read a `Y` answer, strictly but open to additions: Corrupt for text
 /// that is not UTF-8, a line that is not `key=value`, a known key whose
 /// value does not read (`t` and the times: an integer, the times also
-/// empty; `cursor`: 80 hex digits; `full`: `0` or `1`), a required key
+/// empty; `cursor`: 80 hex digits; `full`: `0` or `1`), or a required key
 /// missing (`t`, `cursor`, `full`, `history.from`, and
-/// `history.oldest.<tier>` of each of [`TIERS`]), or only one of a
-/// store's `from` and `oldest`. Unknown keys (a tier, a store or a field
-/// of a later version) are ignored, as are empty lines and a `\r` before
-/// the newline.
+/// `history.oldest.<tier>` of each of [`TIERS`]). Unknown keys (a tier, a
+/// store or a field of a later version) are ignored, as are empty lines and
+/// a `\r` before the newline.
 ///
 /// ```
 /// use bedside_proto::changes;
@@ -274,8 +236,6 @@ pub fn parse(text: &[u8]) -> Result<Changes, Corrupt> {
     let mut c = Changes::default();
     // t, cursor, full, history.from, then the tiers
     let mut seen = [false; 4 + TIERS.len()];
-    // agents.from, agents.oldest, jobs.from, jobs.oldest
-    let mut spans: [Option<Option<i64>>; 4] = [None; 4];
     let time = |v: &str| -> Result<Option<i64>, Corrupt> { if v.is_empty() { Ok(None) } else { v.parse().map(Some).map_err(|_| Corrupt) } };
     for line in text.lines() {
         if line.is_empty() {
@@ -303,10 +263,6 @@ pub fn parse(text: &[u8]) -> Result<Changes, Corrupt> {
                 c.history_from = time(v)?;
                 seen[3] = true;
             }
-            "agents.from" => spans[0] = Some(time(v)?),
-            "agents.oldest" => spans[1] = Some(time(v)?),
-            "jobs.from" => spans[2] = Some(time(v)?),
-            "jobs.oldest" => spans[3] = Some(time(v)?),
             _ => {
                 if let Some(tier) = k.strip_prefix("history.oldest.")
                     && let Some(i) = TIERS.iter().position(|t| *t == tier)
@@ -320,13 +276,6 @@ pub fn parse(text: &[u8]) -> Result<Changes, Corrupt> {
     if seen.contains(&false) {
         return Err(Corrupt);
     }
-    let span = |from: Option<Option<i64>>, oldest: Option<Option<i64>>| match (from, oldest) {
-        (None, None) => Ok(None),
-        (Some(from), Some(oldest)) => Ok(Some(Span { from, oldest })),
-        _ => Err(Corrupt),
-    };
-    c.agents = span(spans[0], spans[1])?;
-    c.jobs = span(spans[2], spans[3])?;
     Ok(c)
 }
 
@@ -367,31 +316,26 @@ mod tests {
     fn answers_round_trip_and_unknown_keys_are_skipped() {
         let mut c = Changes { t: 5, full: true, history_from: Some(100), history_oldest: [Some(100), Some(50), Some(10)], ..Changes::default() };
         c.cursor.0[3] = 9;
-        c.agents = Some(Span::new(Some(200), Some(20)));
-        c.jobs = Some(Span::new(None, None));
         let mut s = String::new();
         write(&mut s, &c);
         assert_eq!(parse(s.as_bytes()), Ok(c.clone()));
         s.push_str("later.key=1\n\nhistory.oldest.5m=3\nlater.store.from=x\n");
         assert_eq!(parse(s.as_bytes()), Ok(c.clone()));
         assert_eq!(parse(s.replace('\n', "\r\n").as_bytes()), Ok(c));
-        // a daemon without agents or jobs sends no lines for them
         let bare = Changes { t: 1, ..Changes::default() };
         let mut s = String::new();
         write(&mut s, &bare);
-        assert!(!s.contains("agents") && !s.contains("jobs"), "{s}");
         assert_eq!(parse(s.as_bytes()), Ok(bare));
     }
 
     #[test]
     fn malformed_answers_are_corrupt() {
         let mut good = String::new();
-        let mut c = Changes { t: 7, ..Changes::default() };
-        c.agents = Some(Span::new(Some(1), Some(0)));
+        let c = Changes { t: 7, ..Changes::default() };
         write(&mut good, &c);
         assert!(parse(good.as_bytes()).is_ok());
         let without = |key: &str| good.lines().filter(|l| !l.starts_with(&format!("{key}="))).map(|l| format!("{l}\n")).collect::<String>();
-        for key in ["t", "cursor", "full", "history.from", "history.oldest.raw", "history.oldest.1m", "history.oldest.15m", "agents.from", "agents.oldest"] {
+        for key in ["t", "cursor", "full", "history.from", "history.oldest.raw", "history.oldest.1m", "history.oldest.15m"] {
             assert_eq!(parse(without(key).as_bytes()), Err(Corrupt), "without {key}");
         }
         let with = |from: &str, to: &str| {
@@ -404,7 +348,6 @@ mod tests {
             with("full=0", "full=yes"),
             with("history.from=", "history.from=soon"),
             with("history.oldest.raw=", "history.oldest.raw=1.5"),
-            with("agents.oldest=0", "agents.oldest=-"),
             with(&format!("cursor={}", Cursor::NONE), &format!("cursor={}", &Cursor::NONE.to_hex()[2..])),
             with(&format!("cursor={}", Cursor::NONE), &format!("cursor= {}", Cursor::NONE)),
             format!("{good}not a line\n"),
@@ -423,7 +366,5 @@ mod tests {
         assert_eq!(c.history_start(2), Some(100));
         assert_eq!(c.history_start(9), Some(100));
         assert_eq!(Changes::default().history_start(0), None);
-        assert_eq!(Span::new(Some(5), Some(9)).start(), Some(9));
-        assert_eq!(Span::new(None, Some(9)).start(), None);
     }
 }

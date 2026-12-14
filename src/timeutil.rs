@@ -1,5 +1,4 @@
-//! Calendar helpers shared by agents, jobs and budgets: proleptic Gregorian
-//! dates <-> days since 1970-01-01, and ISO 8601 times.
+//! Calendar helpers: proleptic Gregorian dates <-> days since 1970-01-01.
 
 /// Days since 1970-01-01 of a proleptic Gregorian date.
 pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -27,6 +26,7 @@ pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
 }
 
 /// "2026-12-08T10:11:12.345Z" (or "+02:00", or no zone = UTC) -> Unix seconds.
+#[cfg(test)]
 pub fn parse_iso(s: &str) -> Option<i64> {
     let b = s.as_bytes();
     if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') || b[13] != b':' || b[16] != b':' {

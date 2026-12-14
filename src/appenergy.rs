@@ -296,7 +296,7 @@ fn cf_keys() -> &'static [crate::collect::darwin::StaticCf; 4] {
 /// `IOAccelerator` exists (e.g. a VM). Note: `AGXDeviceUserClient` exposes
 /// only `AppUsage`, `IOUserClientCreator`, and `CommandQueueCount*` — no
 /// per-process GPU memory key (unified allocations are accounted in
-/// `phys_footprint`). Shared with `crate::jobgpu`.
+/// `phys_footprint`).
 #[cfg(target_os = "macos")]
 pub fn gpu_times(out: &mut HashMap<i32, u64, sys::FastBuildHasher>) -> bool {
     use crate::collect::darwin as d;

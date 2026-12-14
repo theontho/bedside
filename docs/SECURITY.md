@@ -23,7 +23,7 @@ The TCP API (`[api] listen`, off by default) is read-only. It requires a
 per-client token (below) once a tokens file exists, and refuses to start
 on an address reachable from the network without one unless `auth =
 "off"` says so. Without tokens, anything that can reach the port can read
-every series, the process list, jobs, disks, network and power, so bind it
+every series, the process list, disks, network and power, so bind it
 to a private interface such as a Tailscale address.
 
 ## API tokens
@@ -141,11 +141,11 @@ encrypts the traffic. It ends when the client closes its end.
   holds a token (or the daemon's tokens file) can pose as that daemon to
   that token's clients, and read what a recorded session of it carried
   only if they also held an ephemeral key, which never leaves memory.
-  Discovery and the local socket are never encrypted.
+  The local socket is never encrypted.
 - **What it does not protect.** With `auth = "off"` the traffic is
   neither encrypted nor integrity-protected, and the client does not
-  authenticate the daemon: anyone on the path can read the metrics,
-  process names, jobs and agent totals that go by, and pose as a daemon.
+  authenticate the daemon: anyone on the path can read the metrics and
+  process names that go by, and pose as a daemon.
 - **Safe setups.** Listen on a private, encrypted network: a Tailscale or
   WireGuard address, or `127.0.0.1` behind an SSH tunnel. For the history
   collector and bedside-client programs, simpler still: skip TCP and use
@@ -156,15 +156,6 @@ encrypts the traffic. It ends when the client closes its end.
   Never expose the port to the internet, and do not run `auth = off` on
   anything but loopback or a network where every host may read
   everything.
-- **Discovery** (`[discovery] advertise`, off by default) tells the local
-  network segment the host's name, port, protocol version and whether
-  it wants a token; nothing that lets anyone in. A found host still needs
-  its token. Answers are not authenticated: anyone on the LAN can answer
-  a browse with a fake daemon, as they can pose as a real one (above).
-  The handshake never sends a token, and a fake daemon without the
-  token's secret cannot finish it, so it learns nothing but the token's
-  name; still, keep `browse` to networks you trust, as you would
-  `listen`.
 - **Before authenticating** a TCP client may only send its hello and the
   key exchange (1 KiB frames, 10 s to finish); anything else closes the connection.
   64 connections are served at once; one address (or IPv6 /64) holds at
@@ -174,24 +165,21 @@ encrypts the traffic. It ends when the client closes its end.
   trusted not to flood the daemon with expensive queries.
 - **What it serves.** The API is read-only: no request names a file or
   writes data; `reload` re-reads the daemon's own config file and is
-  refused over TCP. Process command lines (`proc_args`), the
+  refused over TCP. Process command lines (`proc_args`) and the
   environment variables a listening-sockets request names (`proc_env`)
-  and coding-agent session ids, repositories, paths and titles
-  (`agent_details`, also in waiting-for-input alerts, and the agent-coord
-  agent, repository and label of a job, in the jobs list, job events and
-  finished-job alerts: the others get "job N") go by default
-  (`"auto"`) to local clients and to TCP clients that authenticated with
-  a token (so over an [encrypted](#encryption) session), and to no other
-  TCP client: those get program names, `env=withheld` and agent totals.
-  Command lines and environments carry secrets (passwords in arguments,
-  API keys in variables), and the defaults are for the owner of the
-  machine and their own clients: such secrets never cross a network in
-  the clear, nor go to a client that did not prove who it is. `"local"` keeps the details to local clients, `"none"` from
-  everyone, and `"all"` sends them to every client, in the clear too,
-  as the owner's explicit choice; even then environments never go to a
-  client of `auth = "off"`. docs/CONFIG.md has the table. The macOS root
-  helper reads environments only for processes of the user that asks it
-  (any for root).
+  go by default (`"auto"`) to local clients and to TCP clients that
+  authenticated with a token (so over an [encrypted](#encryption)
+  session), and to no other TCP client: those get program names and
+  `env=withheld`. Command lines and environments carry secrets (passwords
+  in arguments, API keys in variables), and the defaults are for the owner
+  of the machine and their own clients: such secrets never cross a network
+  in the clear, nor go to a client that did not prove who it is.
+  `"local"` keeps the details to local clients, `"none"` from everyone,
+  and `"all"` sends them to every client, in the clear too, as the owner's
+  explicit choice; even then environments never go to a client of
+  `auth = "off"`. docs/CONFIG.md has the table. The macOS root helper
+  reads environments only for processes of the user that asks it (any for
+  root).
 - **The local socket** is mode 0600 in a directory created mode 0700, and the daemon
   also checks that each connecting process runs as its own user (or
   root); on Windows the pipe admits only its user and SYSTEM and refuses

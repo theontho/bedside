@@ -1,15 +1,13 @@
 //! Whole-machine ("wall") power from the recorded series, shared by the TUI
 //! cost line, `summary` and `export`. Rules, in order:
-//!   1. p.wall (smart plug)                       -> measured at the wall
-//!   2. p.sys  (macOS battery controller)         -> whole machine, DC side
-//!   3. measured parts, estimated wall = (parts + baseline_watts) / psu_efficiency
+//!   1. p.sys  (macOS battery controller)         -> whole machine, DC side
+//!   2. measured parts, estimated wall = (parts + baseline_watts) / psu_efficiency
 //!      parts = p.module, or p.apu, or p.cpu + p.gpu + p.ane + p.dram, or p.pkg + every gN.pw / aN.pw / iN.pw.
 
 use bedside_proto::series::{self, PowerRole};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
-    Plug,
     System,
     Estimate,
 }
@@ -17,14 +15,12 @@ pub enum Method {
 impl Method {
     pub fn tag(self) -> &'static str {
         match self {
-            Method::Plug => "plug",
             Method::System => "system",
             Method::Estimate => "estimate",
         }
     }
     pub fn text(self) -> &'static str {
         match self {
-            Method::Plug => "measured at the wall (smart plug)",
             Method::System => "whole machine (battery controller)",
             Method::Estimate => "estimated: (measured parts + baseline) / PSU efficiency",
         }
@@ -53,9 +49,6 @@ impl Default for Params {
 /// present (to find GPU power series).
 #[cfg(test)]
 pub fn wall(look: &dyn Fn(&str) -> Option<f64>, names: &[String], p: Params) -> Option<Wall> {
-    if let Some(w) = look(series::P_WALL) {
-        return Some(Wall { w, method: Method::Plug });
-    }
     if let Some(w) = look(series::P_SYS) {
         return Some(Wall { w, method: Method::System });
     }
@@ -79,7 +72,6 @@ pub fn wall(look: &dyn Fn(&str) -> Option<f64>, names: &[String], p: Params) -> 
 /// Pre-resolved indices into a series slice for zero-allocation, zero-string-lookup
 /// wall power calculation across many buckets (identical rules to `wall`).
 pub struct WallPlan {
-    p_wall: Option<usize>,
     p_sys: Option<usize>,
     p_module: Option<usize>,
     p_apu: Option<usize>,
@@ -96,7 +88,6 @@ impl WallPlan {
     pub fn new(all_names: &[String], find_idx: impl Fn(&str) -> Option<usize>, params: Params) -> Self {
         let gpus = all_names.iter().filter(|n| is_gpu_power(n)).filter_map(|n| find_idx(n)).collect();
         WallPlan {
-            p_wall: find_idx(series::P_WALL),
             p_sys: find_idx(series::P_SYS),
             p_module: find_idx(series::P_MODULE),
             p_apu: find_idx(series::P_APU),
@@ -112,9 +103,6 @@ impl WallPlan {
 
     #[inline]
     pub fn eval(&self, get: impl Fn(usize) -> Option<f64>) -> Option<Wall> {
-        if let Some(w) = self.p_wall.and_then(&get) {
-            return Some(Wall { w, method: Method::Plug });
-        }
         if let Some(w) = self.p_sys.and_then(&get) {
             return Some(Wall { w, method: Method::System });
         }
@@ -143,8 +131,7 @@ pub fn is_gpu_power(n: &str) -> bool {
 
 /// The series `wall` may read, for a query.
 pub fn inputs(names: &[String]) -> Vec<String> {
-    const FIXED: [&str; 9] =
-        [series::P_MODULE, series::P_WALL, series::P_SYS, series::P_APU, series::P_CPU, series::P_GPU, series::P_ANE, series::P_DRAM, series::P_PKG];
+    const FIXED: [&str; 8] = [series::P_MODULE, series::P_SYS, series::P_APU, series::P_CPU, series::P_GPU, series::P_ANE, series::P_DRAM, series::P_PKG];
     names.iter().filter(|n| is_gpu_power(n) || FIXED.contains(&n.as_str())).cloned().collect()
 }
 
@@ -155,14 +142,14 @@ mod tests {
         move |n| vals.iter().find(|v| v.0 == n).map(|v| v.1)
     }
     #[test]
-    fn module_is_a_measured_part_and_plug_takes_precedence() {
-        let names = inputs(&["p.module".into(), "p.module.5v".into(), "g0.pw".into(), "p.wall".into()]);
-        assert_eq!(names, ["p.module", "g0.pw", "p.wall"]);
+    fn module_is_a_measured_part_and_sys_takes_precedence() {
+        let names = inputs(&["p.module".into(), "p.module.5v".into(), "g0.pw".into(), "p.sys".into()]);
+        assert_eq!(names, ["p.module", "g0.pw", "p.sys"]);
         let plan = WallPlan::new(&names, |n| names.iter().position(|x| x == n), Params { baseline_watts: 2.0, psu_efficiency: 0.8 });
         let est = plan.eval(|i| [Some(10.0), Some(4.0), None][i]).unwrap();
         assert_eq!((est.method, est.w), (Method::Estimate, 15.0));
-        let plug = plan.eval(|i| [Some(10.0), Some(4.0), Some(18.0)][i]).unwrap();
-        assert_eq!((plug.method, plug.w), (Method::Plug, 18.0));
+        let sys = plan.eval(|i| [Some(10.0), Some(4.0), Some(18.0)][i]).unwrap();
+        assert_eq!((sys.method, sys.w), (Method::System, 18.0));
     }
 
     #[test]

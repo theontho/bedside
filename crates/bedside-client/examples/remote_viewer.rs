@@ -91,10 +91,10 @@ fn main() {
     }
 }
 
-/// Whole-machine power as bedside's cost figures take it: a smart plug,
-/// else the Mac's own reading, else the parts it measures.
+/// Whole-machine power as bedside's cost figures take it: the Mac's own
+/// reading, else the parts it measures.
 fn power(s: &Sample, info: &Info) -> Option<f64> {
-    if let Some(w) = s.get(series::P_WALL).or_else(|| s.get(series::P_SYS)) {
+    if let Some(w) = s.get(series::P_SYS) {
         return Some(w);
     }
     if let Some(w) = s.get(series::P_APU) {

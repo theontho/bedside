@@ -37,7 +37,7 @@
 //!   [`empty_frame`] writes one without a payload.
 //! - `decode*` and `parse*` read **a payload**: the bytes after the type
 //!   byte, as a connection hands a frame out (or [`split_frame`] cuts it).
-//! - `write*` write **a text answer's payload** (`H`, `T`, `W`, `V`, `Y`,
+//! - `write*` write **a text answer's payload** (`H`, `T`, `V`, `Y`,
 //!   ...); wrap it with [`frame`] to send it.
 //!
 //! [`check_request`] runs the decoder of a request's type on its payload,
@@ -61,9 +61,9 @@
 //!
 //! # Compatibility of the types
 //!
-//! The decoded answers (such as [`events::Event`], [`alerts::Alert`],
+//! The decoded answers (such as [`events::Event`],
 //! [`listening::Listener`], [`RFrame`]) and the request structs that may
-//! grow ([`Subscribe`], [`usage::AgentsRequest`]) are `#[non_exhaustive]`:
+//! grow ([`Subscribe`]) are `#[non_exhaustive]`:
 //! a later version may add fields and variants without breaking a build.
 //! Match their enums with a `_` arm, and build them with their
 //! constructors (`new`, which takes what has no default) or from
@@ -134,14 +134,11 @@ macro_rules! with_fields {
     };
 }
 
-pub mod agents;
-pub mod alerts;
 pub mod auth;
 pub mod changes;
 pub mod codec;
 pub mod events;
 pub mod info;
-pub mod jobs;
 pub mod json;
 pub mod listening;
 pub mod procs;
@@ -149,7 +146,6 @@ pub mod query;
 pub mod sensors;
 pub mod series;
 pub mod storage;
-pub mod usage;
 
 /// The README's example, compiled as a doctest.
 #[cfg(doctest)]
@@ -174,7 +170,7 @@ pub const MAX_REQUEST: u32 = 1 << 20;
 /// 4 (bedside 0.4.0): every connection starts with a versioned hello; a
 /// token always sets up an encrypted session (the HMAC response `h` is
 /// gone); live sample times are milliseconds; history answers are `C`
-/// only; `s`, `p`, `j`, `g` and `t` carry fixed payloads
+/// only; `s`, `p` and `t` carry fixed payloads
 pub const VERSION: u32 = 4;
 /// Most buckets one query may ask for.
 pub const MAX_BUCKETS: u64 = 200_000;
@@ -202,27 +198,15 @@ pub mod req {
     pub const SUBSCRIBE: u8 = b's';
     /// history (answer `C`; see [`crate::query_frame`])
     pub const QUERY: u8 = b'c';
-    /// i64 since, u8 flags: agent-coord jobs (answer `J`, JSON; see
-    /// [`crate::jobs_frame`])
-    pub const JOBS: u8 = b'j';
-    /// str16 key: one job's series (answer `C`)
-    pub const JOB_SERIES: u8 = b'k';
     /// u8 sort key, u16 rows, u16 count, count × u32 pid: top processes,
     /// or those of the pids listed (answer `P`, text; see [`crate::procs`])
     pub const PROCS: u8 = b'p';
     /// no payload: sensor list (answer `N`, text)
     pub const SENSORS: u8 = b'n';
-    /// i64 since, u8 flags, u16 days, u8 by, u16 n, n × (i64 from, i64 to): coding
-    /// agents (answer `G`, JSON; see [`crate::usage`])
-    pub const AGENTS: u8 = b'g';
     /// no payload: re-read `[retention]` and `[budget]` from the daemon's
     /// config file (answer `O`, text). Local socket or pipe only: a TCP
     /// client gets `E` "LocalOnly".
     pub const RELOAD: u8 = b'l';
-    /// no payload: active and recent alerts (answer `W`, text; see
-    /// [`crate::alerts`]). Daemons with `alerts=1` in their info; one with
-    /// no alert rules answers `E` "NoAlerts".
-    pub const ALERTS: u8 = b'w';
     /// u16 count, count × str16 environment variable name: the listening
     /// TCP and UDP sockets and their processes (answer `T`, text; see
     /// [`crate::listening`], [`crate::listening::request_frame`])
@@ -243,21 +227,6 @@ pub mod req {
     pub const CHANGES: u8 = b'y';
 }
 
-/// `g` flags: leave out session ids, paths, branches and titles.
-pub const AGENTS_NO_DETAILS: u8 = 1;
-/// `g` flag: add `periods` (per-kind totals for today, yesterday, the last
-/// 7 and 30 days, and of the last `days` days when that is not 0)
-pub const AGENTS_PERIODS: u8 = 2;
-/// `g` flags: leave a kind of token out of the rates (tokens per minute
-/// and the graphs).
-pub const AGENTS_SKIP_INPUT: u8 = 0x10;
-/// `g` flag: leave cached input tokens out of the rates.
-pub const AGENTS_SKIP_CACHED: u8 = 0x20;
-/// `g` flag: leave output tokens out of the rates.
-pub const AGENTS_SKIP_OUTPUT: u8 = 0x40;
-/// `g` flags: every `AGENTS_SKIP_*` flag.
-pub const AGENTS_SKIP: u8 = AGENTS_SKIP_INPUT | AGENTS_SKIP_CACHED | AGENTS_SKIP_OUTPUT;
-
 /// Answer types (daemon to client).
 pub mod resp {
     /// text, `key=value` lines (see [`crate::info`])
@@ -269,20 +238,14 @@ pub mod resp {
     pub const LIVE: u8 = b'L';
     /// a history answer, packed buckets (see [`crate::history_frame`])
     pub const COMPACT: u8 = b'C';
-    /// JSON: agent-coord jobs
-    pub const JOBS: u8 = b'J';
     /// text: an error name, instead of the expected answer
     pub const ERR: u8 = b'E';
     /// text: top processes
     pub const PROCS: u8 = b'P';
     /// text: sensors
     pub const SENSORS: u8 = b'N';
-    /// JSON: coding agents
-    pub const AGENTS: u8 = b'G';
     /// text: the retention and budgets now in use
     pub const RELOADED: u8 = b'O';
-    /// text: alerts (see [`crate::alerts`])
-    pub const ALERTS: u8 = b'W';
     /// text: listening sockets (see [`crate::listening`])
     pub const LISTENING: u8 = b'T';
     /// text: storage facts (see [`crate::storage`])
@@ -307,10 +270,6 @@ pub mod err {
     pub const CORRUPT: &str = "Corrupt";
     /// a request type the daemon does not know
     pub const UNKNOWN_REQUEST: &str = "UnknownRequest";
-    /// `k` to a daemon with job tracking off
-    pub const NO_JOBS: &str = "NoJobs";
-    /// `g` to a daemon with coding-agent tracking off
-    pub const NO_AGENTS: &str = "NoAgents";
     /// `l` over TCP: served on the local socket or pipe only
     pub const LOCAL_ONLY: &str = "LocalOnly";
     /// `l` when the daemon's config file could not be read or applied
@@ -318,8 +277,6 @@ pub mod err {
     /// `u` when the daemon could not write its config file (or the result
     /// would not load); nothing was changed
     pub const SAVE_FAILED: &str = "SaveFailed";
-    /// `w` to a daemon with no alert rules (or built without alerts)
-    pub const NO_ALERTS: &str = "NoAlerts";
     /// the daemon's system failed the request: no randomness for a
     /// challenge (`a`), no socket table to read (`t`)
     pub const SYS: &str = "Sys";
@@ -345,7 +302,7 @@ pub fn end(b: &mut [u8], at: usize) {
 }
 
 /// A complete frame with an empty payload: the requests that carry
-/// nothing (`i`, `n`, `l`, `w`, `v`).
+/// nothing (`i`, `n`, `l`, `v`).
 pub fn empty_frame(b: &mut Vec<u8>, ty: u8) {
     let at = begin(b, ty);
     end(b, at);
@@ -367,13 +324,13 @@ pub fn frame(b: &mut Vec<u8>, ty: u8, payload: &[u8]) {
 /// use bedside_proto as proto;
 ///
 /// let mut b = Vec::new();
-/// proto::jobs_frame(&mut b, 0, 0);
+/// proto::changes::request_frame(&mut b, &proto::changes::Cursor::NONE);
 /// let (ty, payload) = proto::split_frame(&b).unwrap();
-/// assert_eq!((ty, proto::decode_jobs(payload).unwrap()), (proto::req::JOBS, (0, 0)));
+/// assert_eq!((ty, proto::changes::decode_request(payload).unwrap()), (proto::req::CHANGES, proto::changes::Cursor::NONE));
 /// // a frame wrapped in another frame decodes as neither
 /// let mut twice = Vec::new();
-/// proto::frame(&mut twice, proto::req::JOBS, &b);
-/// assert!(proto::decode_jobs(proto::split_frame(&twice).unwrap().1).is_err());
+/// proto::frame(&mut twice, proto::req::CHANGES, &b);
+/// assert!(proto::changes::decode_request(proto::split_frame(&twice).unwrap().1).is_err());
 /// ```
 pub fn split_frame(frame: &[u8]) -> Option<(u8, &[u8])> {
     let (len, rest) = frame.split_first_chunk::<4>()?;
@@ -391,14 +348,13 @@ pub fn split_frame(frame: &[u8]) -> Option<(u8, &[u8])> {
 /// [`auth::err`] names for a hello of another version,
 /// [`err::UNKNOWN_REQUEST`] for a type no daemon knows). It runs the
 /// same decoders the daemon does; whether the daemon then serves the
-/// request (jobs, agents, alerts, a TCP client's `l`, `v`, `u`) is the
-/// daemon's to say.
+/// request (a TCP client's `l`, `v`, `u`) is the daemon's to say.
 ///
 /// ```
 /// use bedside_proto::{self as proto, err, req};
 ///
-/// assert_eq!(proto::check_request(req::JOBS, &[0; 9]), Ok(()));
-/// assert_eq!(proto::check_request(req::JOBS, &[0; 8]), Err(err::CORRUPT));
+/// assert_eq!(proto::check_request(req::CHANGES, &[0; 40]), Ok(()));
+/// assert_eq!(proto::check_request(req::CHANGES, &[0; 39]), Err(err::CORRUPT));
 /// assert_eq!(proto::check_request(req::INFO, b"x"), Err(err::CORRUPT));
 /// assert_eq!(proto::check_request(req::SUBSCRIBE, &[0x80]), Err(err::CORRUPT));
 /// assert_eq!(proto::check_request(b'?', &[]), Err(err::UNKNOWN_REQUEST));
@@ -417,7 +373,7 @@ pub fn check_request(ty: u8, payload: &[u8]) -> Result<(), &'static str> {
         auth::req::KEY_EXCHANGE => {
             auth::parse_key_exchange(payload).map_err(|_| auth::err::CORRUPT)?;
         }
-        req::INFO | req::SENSORS | req::RELOAD | req::ALERTS | req::STORAGE => {
+        req::INFO | req::SENSORS | req::RELOAD | req::STORAGE => {
             if !payload.is_empty() {
                 return Err(err::CORRUPT);
             }
@@ -429,17 +385,8 @@ pub fn check_request(ty: u8, payload: &[u8]) -> Result<(), &'static str> {
             let q = decode_query(payload).map_err(corrupt)?;
             check_query(q.start, q.stop, q.step.max(1), &q.names).map_err(QueryError::name)?;
         }
-        req::JOBS => {
-            decode_jobs(payload).map_err(corrupt)?;
-        }
-        req::JOB_SERIES => {
-            decode_job_series(payload).map_err(corrupt)?;
-        }
         req::PROCS => {
             procs::decode_request(payload).map_err(corrupt)?;
-        }
-        req::AGENTS => {
-            usage::decode(payload).map_err(corrupt)?;
         }
         req::LISTENING => {
             listening::decode_request(payload).map_err(corrupt)?;
@@ -502,7 +449,7 @@ impl std::fmt::Display for TooLarge {
 
 impl std::error::Error for TooLarge {}
 
-/// Answer a query (`c`, `k`): a `C` frame. Each series is str16 name (the
+/// Answer a query (`c`): a `C` frame. Each series is str16 name (the
 /// request's raw bytes when given, so a name that is not UTF-8 is echoed
 /// back), u32 scale (0 goes out as 1), u32 len, then `len` bytes: for each
 /// bucket with data, varint count of empty buckets before it, varint n,
@@ -677,7 +624,7 @@ pub struct RFrame {
     pub step: u32,
     /// number of buckets in each series
     pub nb: u32,
-    /// the storage tier the buckets came from (`raw`, `1m`, `15m`, `job`)
+    /// the storage tier the buckets came from (`raw`, `1m`, `15m`)
     pub tier: String,
     /// the series, in the order asked
     pub series: Vec<RSeries>,
@@ -855,49 +802,6 @@ pub fn decode_query(payload: &[u8]) -> Result<Query<'_>, Corrupt> {
         return Err(Corrupt);
     }
     Ok(Query { start, stop, step, names })
-}
-
-/// A job series request frame (`k`): str16 key, a lease id (`L123`) or
-/// the job's unit name.
-pub fn job_series_frame(b: &mut Vec<u8>, key: &str) {
-    let at = begin(b, req::JOB_SERIES);
-    str16(b, key);
-    end(b, at);
-}
-
-/// Read a `k` payload: the key; Corrupt when it is not exactly one str16.
-pub fn decode_job_series(payload: &[u8]) -> Result<&str, Corrupt> {
-    let mut r = Reader::new(payload);
-    let key = read_str16(&mut r)?;
-    if r.rest() != 0 {
-        return Err(Corrupt);
-    }
-    Ok(key)
-}
-
-/// `j` flag: the finished jobs since `since` come summed by label
-/// (`groups`) instead of one by one.
-pub const JOBS_GROUPS: u8 = 1;
-
-/// A jobs request (`j`): i64 since (the finished jobs since then; 0: live
-/// jobs only), u8 flags ([`JOBS_GROUPS`]).
-pub fn jobs_frame(b: &mut Vec<u8>, since: i64, flags: u8) {
-    let at = begin(b, req::JOBS);
-    b.i64le(since);
-    b.push(flags);
-    end(b, at);
-}
-
-/// Read a `j` payload: since and flags; Corrupt when it is not exactly
-/// those 9 bytes.
-pub fn decode_jobs(payload: &[u8]) -> Result<(i64, u8), Corrupt> {
-    let mut r = Reader::new(payload);
-    let since = r.i64le()?;
-    let flags = r.byte()?;
-    if r.rest() != 0 {
-        return Err(Corrupt);
-    }
-    Ok((since, flags))
 }
 
 // ---------------------------------------------------------------- live samples
@@ -1218,15 +1122,6 @@ mod tests {
         assert_eq!(s, [1, 0, 0, 0, b's']);
         l[8] = 200;
         assert!(decode_live(&l, &mut v).is_err());
-    }
-
-    #[test]
-    fn jobs_requests_are_fixed() {
-        let mut b = Vec::new();
-        jobs_frame(&mut b, 1_800_000_000, JOBS_GROUPS);
-        assert_eq!((b[4], b.len()), (req::JOBS, 5 + 9));
-        assert_eq!(decode_jobs(&b[5..]), Ok((1_800_000_000, JOBS_GROUPS)));
-        assert!(decode_jobs(&b[5..b.len() - 1]).is_err() && decode_jobs(&[&b[5..], &[0]].concat()).is_err());
     }
 
     type Plain = Vec<(String, u32, Vec<(i32, i32, i32, i32)>)>;

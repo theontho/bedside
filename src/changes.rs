@@ -1,27 +1,23 @@
 //! The change journal behind `y` (docs/PROTOCOL.md, "Changes"; the file
 //! is described in docs/FORMAT.md, "Change journal").
 //!
-//! Each store (history, coding-agent usage, finished jobs) writes data at
-//! some data time `d`: a sample's time, a usage event's time, a job's end.
+//! The history store writes data at some data time `d` (a sample's time).
 //! Almost always `d` moves forward, so a client that synced when the
-//! newest `d` written was `W` (the store's *frontier*) needs only what is
-//! at or after `W`. A cursor carries the three frontiers of the moment it
-//! was handed out.
+//! newest `d` written was `W` (the *frontier*) needs only what is at or
+//! after `W`. A cursor carries the frontier of the moment it was handed out.
 //!
 //! What a frontier misses is a write into the past: below the frontier
-//! (an hour stored late after a full disk, the hour reopened after the
-//! clock was set back, a log read late, a job that ended while the clock
-//! was behind). Those, and only those, become lines of an append-only
-//! journal, each `store d`, numbered from the file's start. A cursor also
+//! (an hour stored late after a full disk, or the hour reopened after the
+//! clock was set back). Those, and only those, become lines of an append-only
+//! journal, each `h d`, numbered from the file's start. A cursor also
 //! carries the journal's id and the number of its next line, so a later
-//! `y` takes the lowest `d` of the lines written since, per store.
+//! `y` takes the lowest `d` of the lines written since.
 //!
 //! - **Restarts.** The journal is a file: lines and numbers survive a
-//!   restart, and every start adds one line per store at the time it
-//!   starts. A store's frontier starts again at that time, so what the new
-//!   daemon writes into the past (logs read after the downtime, hours the
-//!   old one could not store) is journaled, and a clock that was set back
-//!   across the restart lowers every cursor's `from` to it.
+//!   restart, and every start adds one line at the time it starts. The
+//!   frontier starts again at that time, so what the new daemon writes into
+//!   the past (hours the old one could not store) is journaled, and a clock
+//!   that was set back across the restart lowers every cursor's `from` to it.
 //! - **Clock changes** do not move line numbers: a write behind the
 //!   frontier is journaled whatever the clock says.
 //! - **Several clients** each keep their own cursor; the daemon keeps
@@ -31,8 +27,8 @@
 //!
 //! Lines are written before the data they describe, and synced, so a crash
 //! between the two leaves an extra line at worst. Consecutive writes into
-//! the past do not add lines while no cursor was handed out since a line
-//! of that store at or before them.
+//! the past do not add lines while no cursor was handed out since a line at
+//! or before them.
 use crate::elog;
 use crate::proto::changes::{CURSOR_LEN, Cursor};
 use crate::sys;
@@ -45,25 +41,19 @@ use std::rc::Rc;
 /// The file in the data directory.
 pub const FILE: &str = "changes";
 const HEADER: &str = "bedside changes 1";
-/// Past this many lines the oldest are folded into the floors, keeping a
+/// Past this many lines the oldest are folded into the floor, keeping a
 /// quarter.
 const MAX_LINES: usize = 4096;
 
-/// The stores a cursor follows, in the order of its frontiers.
+/// The store a cursor follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Store {
     History = 0,
-    Agents = 1,
-    Jobs = 2,
 }
 
-const TAGS: [&str; 3] = ["h", "a", "j"];
+const TAG: &str = "h";
 
-fn store_of(tag: &str) -> Option<usize> {
-    TAGS.iter().position(|t| *t == tag)
-}
-
-/// The journal shared by the daemon's stores (one thread).
+/// The journal shared by the daemon's store (one thread).
 pub type Shared = Rc<RefCell<Journal>>;
 
 /// Note a write of data times `lo..=hi` to `s`, if a journal is attached.
@@ -80,16 +70,14 @@ pub struct Journal {
     id: u64,
     /// the number of `lines[0]`
     base: u64,
-    /// the lowest `d` per store of the lines folded away (numbers below
-    /// `base`)
-    floor: [Option<i64>; 3],
-    lines: Vec<(usize, i64)>,
-    /// per store: the newest data time written (never past the clock)
-    frontier: [i64; 3],
-    /// per store: the lowest `d` of the lines written since the last
-    /// cursor was handed out (a write into the past at or after it needs
-    /// no line of its own)
-    cover: [Option<i64>; 3],
+    /// the lowest `d` of the lines folded away (numbers below `base`)
+    floor: Option<i64>,
+    lines: Vec<i64>,
+    /// the newest data time written (never past the clock)
+    frontier: i64,
+    /// the lowest `d` of the lines written since the last cursor was handed
+    /// out (a write into the past at or after it needs no line of its own)
+    cover: Option<i64>,
     /// the file could not be written: in memory from then on
     failed: bool,
     /// MAX_LINES (smaller in tests)
@@ -98,11 +86,9 @@ pub struct Journal {
 
 impl Journal {
     /// The journal at `path` (None: in memory), started at `now`: read, or
-    /// begun with a new id when missing or unreadable; one line per store
-    /// at `now`.
+    /// begun with a new id when missing or unreadable; one line at `now`.
     pub fn open(path: Option<PathBuf>, now: i64) -> Journal {
-        let mut j =
-            Journal { path, id: 0, base: 0, floor: [None; 3], lines: Vec::new(), frontier: [now; 3], cover: [None; 3], failed: false, max_lines: MAX_LINES };
+        let mut j = Journal { path, id: 0, base: 0, floor: None, lines: Vec::new(), frontier: now, cover: None, failed: false, max_lines: MAX_LINES };
         let text = j.path.as_ref().map(|p| sys::read_file(p, 1 << 20));
         let mut torn = false;
         match text {
@@ -120,7 +106,7 @@ impl Journal {
             // appends go after whole lines only
             j.rewrite();
         }
-        j.append(&[(Store::History as usize, now), (Store::Agents as usize, now), (Store::Jobs as usize, now)]);
+        j.append(now);
         j
     }
 
@@ -135,28 +121,23 @@ impl Journal {
 
     /// `s` wrote data at times `lo..=hi` (`now`: the clock, which bounds
     /// the frontier). Call it before the data is written.
-    pub fn note(&mut self, s: Store, lo: i64, hi: i64, now: i64) {
-        let i = s as usize;
-        if lo < self.frontier[i] && self.cover[i].is_none_or(|c| lo < c) {
-            self.append(&[(i, lo)]);
+    pub fn note(&mut self, _s: Store, lo: i64, hi: i64, now: i64) {
+        if lo < self.frontier && self.cover.is_none_or(|c| lo < c) {
+            self.append(lo);
         }
-        // a time past the clock (a bad log line) would leave every later
-        // write behind the frontier; lower frontiers only add lines
-        self.frontier[i] = self.frontier[i].max(hi.min(now));
+        // a time past the clock would leave every later write behind the
+        // frontier; lower frontiers only add lines
+        self.frontier = self.frontier.max(hi.min(now));
     }
 
-    /// Add lines (store index, d), in one synced write.
-    fn append(&mut self, add: &[(usize, i64)]) {
-        let mut text = String::new();
-        for &(i, d) in add {
-            self.lines.push((i, d));
-            self.cover[i] = Some(self.cover[i].map_or(d, |c| c.min(d)));
-            let _ = writeln!(text, "{} {d}", TAGS[i]);
-        }
+    /// Add one line `h d`, synced.
+    fn append(&mut self, d: i64) {
+        self.lines.push(d);
+        self.cover = Some(self.cover.map_or(d, |c| c.min(d)));
         if self.lines.len() > self.max_lines {
             let drop = self.lines.len() - self.max_lines / 4;
-            for (s, d) in self.lines.drain(..drop) {
-                self.floor[s] = Some(self.floor[s].map_or(d, |f| f.min(d)));
+            for d in self.lines.drain(..drop) {
+                self.floor = Some(self.floor.map_or(d, |f| f.min(d)));
             }
             self.base += drop as u64;
             self.rewrite();
@@ -168,6 +149,7 @@ impl Journal {
             return;
         }
         let Some(p) = self.path.as_ref() else { return };
+        let text = format!("{TAG} {d}\n");
         let r = sys::open_append(p).and_then(|mut f| {
             f.write_all(text.as_bytes())?;
             sys::fsync(&f)
@@ -181,13 +163,11 @@ impl Journal {
     fn rewrite(&mut self) {
         let Some(p) = self.path.as_ref().filter(|_| !self.failed) else { return };
         let mut s = format!("{HEADER}\nid {:016x}\nbase {}\n", self.id, self.base);
-        for (i, f) in self.floor.iter().enumerate() {
-            if let Some(f) = f {
-                let _ = writeln!(s, "floor {} {f}", TAGS[i]);
-            }
+        if let Some(f) = self.floor {
+            let _ = writeln!(s, "floor {TAG} {f}");
         }
-        for (i, d) in &self.lines {
-            let _ = writeln!(s, "{} {d}", TAGS[*i]);
+        for &d in &self.lines {
+            let _ = writeln!(s, "{TAG} {d}");
         }
         let (dir, name) = (p.parent().unwrap_or(Path::new(".")).to_path_buf(), p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
         if let Err(e) = sys::write_atomic(dir, &name, s.as_bytes()) {
@@ -219,52 +199,32 @@ impl Journal {
 
     /// A cursor for what has been written up to now.
     pub fn cursor(&mut self) -> Cursor {
-        self.cover = [None; 3];
+        self.cover = None;
         let mut c = [0u8; CURSOR_LEN];
         c[..8].copy_from_slice(&self.id.to_le_bytes());
         c[8..16].copy_from_slice(&self.next().to_le_bytes());
-        for (i, f) in self.frontier.iter().enumerate() {
-            c[16 + 8 * i..24 + 8 * i].copy_from_slice(&f.to_le_bytes());
-        }
+        c[16..24].copy_from_slice(&self.frontier.to_le_bytes());
         Cursor::from_bytes(c)
     }
 
-    /// Per store, the earliest data time written since `c` was handed
-    /// out; None when `c` is not one of this journal's (none, another
-    /// daemon's, or of a journal that was lost).
-    pub fn since(&self, c: &Cursor) -> Option<[i64; 3]> {
+    /// The earliest history data time written since `c` was handed out;
+    /// None when `c` is not one of this journal's (none, another daemon's,
+    /// or of a journal that was lost).
+    pub fn since(&self, c: &Cursor) -> Option<i64> {
         let u = |at: usize| u64::from_le_bytes(c.as_bytes()[at..at + 8].try_into().expect("8 bytes"));
         let (id, seq) = (u(0), u(8));
         if id != self.id || seq > self.next() {
             return None;
         }
-        let mut from = [0, 1, 2].map(|i| u(16 + 8 * i) as i64);
+        let mut from = u(16) as i64;
         if seq < self.base {
-            for (f, fl) in from.iter_mut().zip(self.floor) {
-                *f = (*f).min(fl.unwrap_or(i64::MAX));
-            }
+            from = from.min(self.floor.unwrap_or(i64::MAX));
         }
         let skip = seq.saturating_sub(self.base) as usize;
-        for &(s, d) in self.lines.iter().skip(skip) {
-            from[s] = from[s].min(d);
+        for &d in self.lines.iter().skip(skip) {
+            from = from.min(d);
         }
         Some(from)
-    }
-}
-
-/// A command that rewrites the daemon's files while it is stopped
-/// (`agents-backfill --apply`) notes what it rewrites from: the store and
-/// the earliest data time. Nothing without a journal (no cursor can be
-/// followed then anyway).
-pub fn note_offline(root: &Path, notes: &[(Store, i64)]) {
-    let p = root.join(FILE);
-    if !p.exists() {
-        return;
-    }
-    let now = sys::now();
-    let mut j = Journal::open(Some(p), now);
-    for &(s, d) in notes {
-        j.note(s, d, d, now);
     }
 }
 
@@ -282,13 +242,13 @@ fn new_id() -> u64 {
     }
 }
 
-/// id, base, floors, lines, and whether a torn last line was left out
-type Parsed = (u64, u64, [Option<i64>; 3], Vec<(usize, i64)>, bool);
+/// id, base, floor, lines, and whether a torn last line was left out
+type Parsed = (u64, u64, Option<i64>, Vec<i64>, bool);
 
 /// Line numbers stay below this (they are u64 sums on the wire).
 const MAX_BASE: u64 = 1 << 62;
 
-/// The file's id, base, floors and lines; None when it is not a journal
+/// The file's id, base, floor and lines; None when it is not a journal
 /// this build reads. A last line without its newline (a torn append) is
 /// left out.
 fn parse(text: &str) -> Option<Parsed> {
@@ -296,7 +256,7 @@ fn parse(text: &str) -> Option<Parsed> {
     if lines.next()?.trim_end() != HEADER {
         return None;
     }
-    let (mut id, mut base, mut floor, mut out, mut torn) = (None, None, [None; 3], Vec::new(), false);
+    let (mut id, mut base, mut floor, mut out, mut torn) = (None, None, None, Vec::new(), false);
     for l in lines {
         let Some(l) = l.strip_suffix('\n') else {
             torn = true;
@@ -306,8 +266,8 @@ fn parse(text: &str) -> Option<Parsed> {
         match f[..] {
             ["id", v] if out.is_empty() => id = Some(u64::from_str_radix(v, 16).ok().filter(|&v| v != 0)?),
             ["base", v] if out.is_empty() => base = Some(v.parse::<u64>().ok().filter(|&b| b < MAX_BASE)?),
-            ["floor", s, d] if out.is_empty() => floor[store_of(s)?] = Some(d.parse().ok()?),
-            [s, d] => out.push((store_of(s)?, d.parse().ok()?)),
+            ["floor", TAG, d] if out.is_empty() => floor = Some(d.parse().ok()?),
+            [TAG, d] => out.push(d.parse().ok()?),
             _ => return None,
         }
     }
@@ -322,16 +282,16 @@ fn parse(text: &str) -> Option<Parsed> {
 pub fn fuzz_input(path: &Path, now: i64) {
     let mut j = Journal::open(Some(path.to_path_buf()), now);
     let c = j.cursor();
-    assert_eq!(j.since(&c), Some([now; 3]));
-    j.note(Store::Agents, now - 100, now - 100, now);
-    assert_eq!(j.since(&c), Some([now, now - 100, now]));
+    assert_eq!(j.since(&c), Some(now));
+    j.note(Store::History, now - 100, now - 100, now);
+    assert_eq!(j.since(&c), Some(now - 100));
     assert_eq!(j.since(&Cursor::NONE), None);
     let id = j.id;
     drop(j);
     let j = Journal::open(Some(path.to_path_buf()), now + 1);
     if !j.failed {
         assert_eq!(j.id, id, "the journal it wrote reads back");
-        assert_eq!(j.since(&c), Some([now, now - 100, now]));
+        assert_eq!(j.since(&c), Some(now - 100));
     }
 }
 
@@ -353,43 +313,40 @@ mod tests {
         for t in T..T + 100 {
             j.note(Store::History, t, t, t);
         }
-        j.note(Store::Jobs, T + 50, T + 50, T + 100);
-        assert_eq!(j.lines.len(), 3, "the start lines only");
-        assert_eq!(j.since(&c), Some([T, T, T]));
+        assert_eq!(j.lines.len(), 1, "the start line only");
+        assert_eq!(j.since(&c), Some(T));
         let c2 = j.cursor();
-        assert_eq!(j.since(&c2), Some([T + 99, T, T + 50]));
+        assert_eq!(j.since(&c2), Some(T + 99));
     }
 
     #[test]
     fn writes_into_the_past_are_journaled_once_per_cursor() {
         let mut j = mem();
-        j.note(Store::Agents, T + 1000, T + 1000, T + 1000);
+        j.note(Store::History, T + 1000, T + 1000, T + 1000);
         let c = j.cursor();
         let n = j.lines.len();
-        // a log read late: usage of an hour ago
-        j.note(Store::Agents, T - 3600, T + 1000, T + 1000);
-        j.note(Store::Agents, T - 3000, T + 1000, T + 1000);
+        j.note(Store::History, T - 3600, T + 1000, T + 1000);
+        j.note(Store::History, T - 3000, T + 1000, T + 1000);
         assert_eq!(j.lines.len(), n + 1, "the second is at or after the first line");
-        j.note(Store::Agents, T - 7200, T - 7200, T + 1000);
+        j.note(Store::History, T - 7200, T - 7200, T + 1000);
         assert_eq!(j.lines.len(), n + 2, "earlier than any line since the cursor");
-        assert_eq!(j.since(&c), Some([T, T - 7200, T]));
+        assert_eq!(j.since(&c), Some(T - 7200));
         // after a new cursor the same write needs a line again
         let c2 = j.cursor();
-        j.note(Store::Agents, T - 3600, T - 3600, T + 1000);
+        j.note(Store::History, T - 3600, T - 3600, T + 1000);
         assert_eq!(j.lines.len(), n + 3);
-        assert_eq!(j.since(&c2).unwrap()[1], T - 3600);
-        assert_eq!(j.since(&c).unwrap()[1], T - 7200);
+        assert_eq!(j.since(&c2), Some(T - 3600));
+        assert_eq!(j.since(&c), Some(T - 7200));
     }
 
     #[test]
     fn the_frontier_never_passes_the_clock() {
         let mut j = mem();
-        // a log line from 2099
-        j.note(Store::Agents, 4_000_000_000, 4_000_000_000, T + 10);
+        j.note(Store::History, 4_000_000_000, 4_000_000_000, T + 10);
         let c = j.cursor();
-        assert_eq!(j.since(&c).unwrap()[1], T + 10);
+        assert_eq!(j.since(&c), Some(T + 10));
         let n = j.lines.len();
-        j.note(Store::Agents, T + 20, T + 20, T + 20);
+        j.note(Store::History, T + 20, T + 20, T + 20);
         assert_eq!(j.lines.len(), n);
     }
 
@@ -415,17 +372,17 @@ mod tests {
         drop(j);
         // started again two hours later: the WAL's hour is stored late
         let mut j = Journal::open(Some(path.clone()), T + 7200);
-        assert_eq!(j.since(&c), Some([T + 3600, T, T]), "the old cursor's frontiers");
+        assert_eq!(j.since(&c), Some(T + 3600), "the old cursor's frontier");
         j.note(Store::History, T + 3000, T + 3000, T + 7200);
-        assert_eq!(j.since(&c), Some([T + 3000, T, T]));
+        assert_eq!(j.since(&c), Some(T + 3000));
         // the file reads back the same
         let j2 = Journal::open(Some(path.clone()), T + 7300);
         assert_eq!(j2.id, j.id);
-        assert_eq!(j2.since(&c), Some([T + 3000, T, T]));
+        assert_eq!(j2.since(&c), Some(T + 3000));
     }
 
     #[test]
-    fn a_clock_set_back_across_a_restart_lowers_every_from() {
+    fn a_clock_set_back_across_a_restart_lowers_from() {
         let dir = TmpDir::new("changes-clock");
         let path = dir.0.join(FILE);
         let mut j = Journal::open(Some(path.clone()), T);
@@ -433,7 +390,7 @@ mod tests {
         let c = j.cursor();
         drop(j);
         let j = Journal::open(Some(path), T + 3600);
-        assert_eq!(j.since(&c), Some([T + 3600, T, T]), "the start's lines");
+        assert_eq!(j.since(&c), Some(T + 3600), "the start's line");
     }
 
     #[test]
@@ -453,11 +410,11 @@ mod tests {
         let c = j.cursor();
         let mut f = sys::open_append(&path).unwrap();
         f.write_all(b"h 12").unwrap();
-        assert_eq!(Journal::open(Some(path.clone()), T).since(&c), Some([T, T, T]));
-        assert_eq!(Journal::open(Some(path.clone()), T).since(&c), Some([T, T, T]));
+        assert_eq!(Journal::open(Some(path.clone()), T).since(&c), Some(T));
+        assert_eq!(Journal::open(Some(path.clone()), T).since(&c), Some(T));
         assert!(!std::fs::read_to_string(&path).unwrap().contains("h 12"));
         // the fuzz target's checks, on a few files
-        for text in ["", "bedside changes 1\nid 1\nbase 18446744073709551615\n", "bedside changes 1\nid 1\nbase 0\nh -9223372036854775808\nj 1", "x"] {
+        for text in ["", "bedside changes 1\nid 1\nbase 18446744073709551615\n", "bedside changes 1\nid 1\nbase 0\nh -9223372036854775808\nh 1", "x"] {
             std::fs::write(&path, text).unwrap();
             fuzz_input(&path, T);
         }
@@ -475,29 +432,14 @@ mod tests {
         let mut j = Journal::open(Some(path.clone()), T);
         let before = j.cursor();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
-        j.note(Store::Agents, T - 600, T - 600, T);
+        j.note(Store::History, T - 600, T - 600, T);
         assert!(j.failed && !path.exists(), "removed");
         let after = j.cursor();
-        assert_eq!(j.since(&after).unwrap(), [T, T, T], "followed while it runs");
+        assert_eq!(j.since(&after), Some(T), "followed while it runs");
         assert_eq!(j.since(&before), None, "another id now");
         drop(j);
         let j = Journal::open(Some(path), T + 10);
         assert_eq!((j.since(&before), j.since(&after)), (None, None));
-    }
-
-    #[test]
-    fn offline_rewrites_reach_the_cursors() {
-        let dir = TmpDir::new("changes-offline");
-        note_offline(&dir.0, &[(Store::History, T)]);
-        assert!(!dir.0.join(FILE).exists(), "no journal, nothing to note");
-        let now = sys::now();
-        let mut j = Journal::open(Some(dir.0.join(FILE)), now);
-        let c = j.cursor();
-        drop(j);
-        note_offline(&dir.0, &[(Store::History, now - 86400), (Store::Agents, now - 7200)]);
-        let j = Journal::open(Some(dir.0.join(FILE)), now);
-        let f = j.since(&c).unwrap();
-        assert_eq!((f[0], f[1]), (now - 86400, now - 7200));
     }
 
     #[test]
@@ -507,21 +449,20 @@ mod tests {
         let mut j = Journal::open(Some(path.clone()), T);
         j.max_lines = 16;
         let c = j.cursor();
-        j.note(Store::Jobs, T - 99, T - 99, T);
+        j.note(Store::History, T - 99, T - 99, T);
         for k in 0..40 {
             j.cursor();
             j.note(Store::History, T - k, T - k, T);
         }
         assert!(j.lines.len() <= 16 && j.base > 0);
         let from = j.since(&c).unwrap();
-        assert_eq!(from[2], T - 99, "folded into the floor");
-        assert_eq!(from[0], T - 39);
+        assert_eq!(from, T - 99, "folded into the floor");
         // a cursor of after the fold sees only the lines since
         let c2 = j.cursor();
         j.note(Store::History, T - 50, T - 50, T);
-        assert_eq!(j.since(&c2), Some([T - 50, T, T]));
+        assert_eq!(j.since(&c2), Some(T - 50));
         let j2 = Journal::open(Some(path), T);
-        assert_eq!(j2.since(&c).unwrap()[2], T - 99);
+        assert_eq!(j2.since(&c), Some(T - 99));
         assert_eq!(j2.base, j.base);
     }
 }

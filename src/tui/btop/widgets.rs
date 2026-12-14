@@ -63,8 +63,7 @@ pub(crate) struct Ctx<'a> {
     /// the content gets the full edge-to-edge width and one more row per box.
     pub bare: bool,
     /// Screenshot privacy (`State::privacy`): 1 hides host names and
-    /// addresses, and work (jobs, agents, repositories, sessions) as
-    /// "job 3" and the like; 2 also hardware and OS identity.
+    /// addresses; 2 also hides hardware and OS identity.
     pub privacy: u8,
     /// the numbers of those labels, kept while the TUI runs
     pub anon: &'a crate::tui::anon::Anon,
@@ -81,12 +80,6 @@ impl Ctx<'static> {
 impl<'a> Ctx<'a> {
     pub fn new(th: &'a btheme::Theme, o: &'a btheme::Opts, privacy: u8, anon: &'a crate::tui::anon::Anon) -> Self {
         Ctx { th, o, bare: false, privacy, anon }
-    }
-
-    /// `real` (a job label, agent, repository or session), or its label at
-    /// privacy 1 and above ("job 3").
-    pub fn work<'s>(&self, k: crate::tui::anon::Kind, real: &'s str) -> std::borrow::Cow<'s, str> {
-        self.anon.work(self.privacy, k, real)
     }
 
     /// A program's name as this privacy level shows it (`args`: its

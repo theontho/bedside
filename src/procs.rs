@@ -1437,7 +1437,7 @@ impl Scanner {
             }
         }
         // GPU time of every Metal client, and power assertions: one
-        // IORegistry walk (shared with jobgpu) and one powerd call per scan
+        // IORegistry walk and one powerd call per scan
         std::mem::swap(&mut self.gpu_prev, &mut self.gpu_now);
         let gpu_ok = crate::appenergy::gpu_times(&mut self.gpu_now);
         let have_gpu = gpu_ok && self.gpu_have_prev && dt > 0.0;

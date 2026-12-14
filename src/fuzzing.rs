@@ -1,7 +1,7 @@
 //! Entry points of the cargo-fuzz targets in `fuzz/` (docs/FUZZING.md):
 //! one function per target, taking the fuzzer's bytes. Each feeds them to
-//! code that reads untrusted bytes (frames from the network, files on disk,
-//! agent logs) and checks what must hold whatever the input: no panic, an
+//! code that reads untrusted bytes (frames from the network, files on disk)
+//! and checks what must hold whatever the input: no panic, an
 //! answer that encodes and decodes, a file written back that reads back.
 //!
 //! `fuzz/` builds this program's source as a library with `--cfg fuzzing`
@@ -28,13 +28,8 @@ pub const TARGETS: &[(&str, Target)] = &[
     ("chunk", chunk),
     ("column", column),
     ("wal", wal),
-    ("agent_lines", agent_lines),
-    ("agents_state", agents_state),
-    ("agents_files", agents_files),
-    ("opencode", opencode),
     ("json", json_text),
     ("config", config_text),
-    ("alerts", alerts),
     ("handshake", handshake),
     ("records", records),
     ("changes", changes),
@@ -142,12 +137,12 @@ pub fn frames(data: &[u8]) {
                     let mut s = String::new();
                     proto::changes::write(&mut s, &c);
                     assert_eq!(proto::changes::parse(s.as_bytes()), Ok(c.clone()));
-                    let _ = (c.history_start(0), c.agents.and_then(|a| a.start()));
+                    let _ = c.history_start(0);
                 }
             }
             resp::INFO => {
                 let i = proto::info::Info::parse(p);
-                let _ = (i.host(), i.proto(), i.interval(), i.serves_procs(), i.serves_agents(), i.tracks_jobs(), i.machine_id(), i.iter().count());
+                let _ = (i.host(), i.proto(), i.interval(), i.serves_procs(), i.machine_id(), i.iter().count());
                 let _ = (i.serves_events(), i.serves_changes(), i.caps().count());
             }
             _ => {}
@@ -579,46 +574,10 @@ pub fn chunk(_: &[u8]) {}
 #[cfg(not(feature = "storage"))]
 pub fn wal(_: &[u8]) {}
 
-// ---------------------------------------------------------------- agents and text
+// ---------------------------------------------------------------- text
 
-/// Agent log lines ([`crate::agents::parse::fuzz_tests::fuzz_lines`]).
-#[cfg(feature = "agents")]
-pub fn agent_lines(data: &[u8]) {
-    crate::agents::parse::fuzz_tests::fuzz_lines(data);
-}
-
-/// The agents state file and journal
-/// ([`crate::agents::parse::fuzz_tests::fuzz_state`]).
-#[cfg(feature = "agents")]
-pub fn agents_state(data: &[u8]) {
-    crate::agents::parse::fuzz_tests::fuzz_state(data);
-}
-
-/// A tracker's files and a log on disk
-/// ([`crate::agents::parse::fuzz_tests::fuzz_files`]).
-#[cfg(feature = "agents")]
-pub fn agents_files(data: &[u8]) {
-    crate::agents::parse::fuzz_tests::fuzz_files(data);
-}
-
-/// OpenCode's database as `sqlite3` prints it
-/// ([`crate::agents::opencode::fuzz_output`]).
-#[cfg(feature = "agents")]
-pub fn opencode(data: &[u8]) {
-    crate::agents::opencode::fuzz_output(data);
-}
-
-#[cfg(not(feature = "agents"))]
-pub fn agent_lines(_: &[u8]) {}
-#[cfg(not(feature = "agents"))]
-pub fn agents_state(_: &[u8]) {}
-#[cfg(not(feature = "agents"))]
-pub fn agents_files(_: &[u8]) {}
-#[cfg(not(feature = "agents"))]
-pub fn opencode(_: &[u8]) {}
-
-/// The JSON parser (agent logs, agent-coord's state, plugs): every string
-/// of a parsed value quotes back to itself, and an error is within the text.
+/// The JSON parser: every string of a parsed value quotes back to itself,
+/// and an error is within the text.
 pub fn json_text(data: &[u8]) {
     let text = String::from_utf8_lossy(data);
     match json::parse(&text) {
@@ -682,23 +641,12 @@ pub fn changes(data: &[u8]) {
     }
 }
 
-/// Alert rules and the alerts history file
-/// ([`crate::alerts::fuzz_input`]): rule lines, a NUL, the file.
-#[cfg(feature = "alerts")]
-pub fn alerts(data: &[u8]) {
-    let dir = Scratch::new("alerts");
-    crate::alerts::fuzz_input(data, &dir.0);
-}
-
-#[cfg(not(feature = "alerts"))]
-pub fn alerts(_: &[u8]) {}
-
 // ---------------------------------------------------------------- seeds
 
 // (the seeds, and the tests over them, use every part: the default build)
 
 /// The seed inputs of each target, from the shapes the tests use.
-#[cfg(all(test, feature = "agents", feature = "storage"))]
+#[cfg(all(test, feature = "storage"))]
 pub fn seeds(target: &str) -> Vec<Vec<u8>> {
     match target {
         "frames" => seeds::frames(),
@@ -708,13 +656,8 @@ pub fn seeds(target: &str) -> Vec<Vec<u8>> {
         "chunk" => seeds::chunk(),
         "column" => seeds::column(),
         "wal" => seeds::wal(),
-        "agent_lines" => seeds::agent_lines(),
-        "agents_state" => seeds::agents_state(),
-        "agents_files" => seeds::agents_files(),
-        "opencode" => seeds::opencode(),
         "json" => seeds::json(),
         "config" => seeds::config(),
-        "alerts" => seeds::alerts(),
         "handshake" => seeds::handshake(),
         "records" => seeds::records(),
         "changes" => seeds::changes(),
@@ -722,11 +665,9 @@ pub fn seeds(target: &str) -> Vec<Vec<u8>> {
     }
 }
 
-#[cfg(all(test, feature = "agents", feature = "storage"))]
+#[cfg(all(test, feature = "storage"))]
 mod seeds {
     use super::*;
-    use crate::agents::parse::fuzz_tests as af;
-    use crate::agents::parse::{KINDS, Kind};
     use crate::store::{self, OwnedSeries, RawSeries, Tiers};
 
     fn frame(ty: u8, payload: &[u8]) -> Vec<u8> {
@@ -752,10 +693,7 @@ mod seeds {
     }
 
     pub fn frames() -> Vec<Vec<u8>> {
-        let info = frame(
-            resp::INFO,
-            b"host=nas\nversion=0.4.0\nproto=4\ninterval=1\nprocs=cpu,mem\nsensors=1\nagents=claude\njobs=1\nauth=required\ncaps=changes,events\n",
-        );
+        let info = frame(resp::INFO, b"host=nas\nversion=0.4.0\nproto=4\ninterval=1\nprocs=cpu,mem\nsensors=1\nauth=required\ncaps=changes,events\n");
         let mut dir = Vec::new();
         dir.u32le(7);
         dir.u16le(3);
@@ -786,32 +724,14 @@ mod seeds {
         old.extend_from_slice(&[7; proto::auth::NONCE_LEN]);
         let err = frame(resp::ERR, b"BadRange");
         let y = {
-            use proto::events::{AgentDetails, AgentSession, EventKind, Job};
+            use proto::events::EventKind;
             let mut l = proto::listening::Listener::new(proto::listening::Proto::Udp, "::".parse().unwrap(), 5353);
             l.pid = Some(9);
             l.name = "mdns".into();
             l.args = Some("mdns -v".into());
-            let mut details = AgentDetails::default();
-            (details.session, details.cwd) = (Some("s-1".into()), Some("/w".into()));
-            let mut a = AgentSession::default();
-            (a.id, a.kind, a.state, a.pid, a.details) = (2, "codex".into(), proto::events::AgentState::Idle, Some(77), Some(details));
-            let mut no_details = a.clone();
-            no_details.details = None;
-            let mut al = proto::alerts::Alert::default();
-            (al.rule, al.subject, al.since, al.value) = ("busy".into(), "cpu".into(), BASE, Some(99.5));
-            al.msg = "cpu 99.5 > 90".into();
-            let mut job = Job::default();
-            (job.lease, job.label, job.start, job.end) = (Some("L3".into()), "test".into(), Some(BASE), Some(BASE + 60));
             let mut text = String::new();
             proto::events::write_header(&mut text, BASE * 1000 + 250);
-            for k in [
-                EventKind::AgentStarted(a),
-                EventKind::AgentWaiting(no_details),
-                EventKind::JobEnded(job),
-                EventKind::ListenerOpened(l),
-                EventKind::AlertFired(al),
-                EventKind::Resync { dropped: 3 },
-            ] {
+            for k in [EventKind::ListenerOpened(l.clone()), EventKind::ListenerClosed(l), EventKind::Resync { dropped: 3 }] {
                 proto::events::write_line(&mut text, &k);
             }
             text.push_str("ev=future.kind\tx=1\n");
@@ -844,7 +764,7 @@ mod seeds {
             // a daemon that samples every 250 ms
             cat(2, &[&dir, &live_ms(BASE, 0, &[1500, 42, 7]), &live_ms(BASE, 250, &[1600, 43]), &live_ms(BASE, 999, &[1, 2, 3]), &live(BASE + 1, &[1])]),
             cat(4, &[&changes_answer()]),
-            cat(4, &[&frame(resp::CHANGES, b"t=x\ncursor=12\nfull=1\nagents.from=\nhistory.oldest.raw=-5\n")]),
+            cat(4, &[&frame(resp::CHANGES, b"t=x\ncursor=12\nfull=1\nhistory.oldest.raw=-5\n")]),
         ]
     }
 
@@ -854,7 +774,6 @@ mod seeds {
         c.cursor = proto::changes::Cursor::from_bytes([1; proto::changes::CURSOR_LEN]);
         c.history_from = Some(BASE - 3600);
         c.history_oldest = [Some(BASE - 86400), Some(BASE - 30 * 86400), None];
-        c.agents = Some(proto::changes::Span::new(Some(BASE - 7200), Some(BASE - 90 * 86400)));
         let mut s = String::new();
         proto::changes::write(&mut s, &c);
         frame(resp::CHANGES, s.as_bytes())
@@ -867,15 +786,15 @@ mod seeds {
         let path = dir.0.join(crate::changes::FILE);
         let mut j = crate::changes::Journal::open(Some(path.clone()), BASE);
         j.cursor();
-        j.note(crate::changes::Store::Agents, BASE - 7200, BASE - 7200, BASE);
+        j.note(crate::changes::Store::History, BASE - 7200, BASE - 7200, BASE);
         drop(j);
         let file = std::fs::read(&path).expect("journal");
         let mut y = Vec::new();
         proto::changes::request_frame(&mut y, &proto::changes::Cursor::from_bytes([7; proto::changes::CURSOR_LEN]));
         vec![
             file.clone(),
-            b"bedside changes 1\nid 00000000000000ff\nbase 9000\nfloor h 1796000000\nfloor j 1\nh 1796724000\na 1796720000\n".to_vec(),
-            [&file[..], b"j 17967"].concat(),
+            b"bedside changes 1\nid 00000000000000ff\nbase 9000\nfloor h 1796000000\nh 1796724000\nh 1796720000\n".to_vec(),
+            [&file[..], b"h 17967"].concat(),
             b"bedside changes 2\nid 1\n".to_vec(),
             y[5..].to_vec(),
             changes_answer()[5..].to_vec(),
@@ -919,18 +838,6 @@ mod seeds {
             b[5..].to_vec()
         };
         let now = sys::now();
-        let mut agents = Vec::new();
-        agents.i64le(now - 86400);
-        agents.push(proto::AGENTS_PERIODS);
-        agents.u16le(7);
-        agents.u16le(2);
-        agents.i64le(now - 900);
-        agents.i64le(now);
-        let mut jobs = Vec::new();
-        jobs.i64le(now - 86400);
-        jobs.push(proto::JOBS_GROUPS);
-        let mut key = Vec::new();
-        proto::str16(&mut key, "lease-1");
         let mut pids = Vec::new();
         proto::procs::request_pids_frame(&mut pids, proto::procs::SortKey::Mem, 3, &[1, 42, 65536]).expect("3 pids");
         let pids = pids[5..].to_vec();
@@ -942,7 +849,7 @@ mod seeds {
             req(0, &[(b'i', vec![]), (b's', vec![])]),
             req(0, &[(b'c', query(now - 5400, now, 60, &["cpu", "mem.used"])), (b'c', query(now - 600, now, 1, &["c.0", "nope"]))]),
             req(0, &[(b'c', query(now - 86400 * 30, now, 900, &["cpu"])), (b'c', query(i64::MIN, i64::MAX, 1, &["cpu"]))]),
-            req(0, &[(b'g', agents), (b'j', jobs), (b'k', key), (b'z', vec![1, 2])]),
+            req(0, &[(b'z', vec![1, 2])]),
             req(1, &[(b'x', x.clone())]),
             req(1, &[(b'i', vec![]), (b'a', hello.clone())]),
             req(1, &[(b'a', hello), (b'x', x)]),
@@ -1097,98 +1004,11 @@ mod seeds {
         out
     }
 
-    pub fn agent_lines() -> Vec<Vec<u8>> {
-        let mut out = Vec::new();
-        for (b, k) in af::LINE_KINDS.iter().enumerate() {
-            let b = b as u8;
-            let lines = af::seeds(*k).join("\n");
-            out.push([&[b][..], lines.as_bytes()].concat());
-            let ctx = crate::agents::parse::ctx_json(&af::full_ctx());
-            out.push([&[b | 0x80][..], ctx.as_bytes(), b"\n", lines.as_bytes()].concat());
-        }
-        out
-    }
-
-    fn journal() -> String {
-        let mut j = format!("{}G\t0\n", crate::agents::header());
-        let batch = "D\t2026-12-08\tclaude\t\"claude-opus-5-5\"\t\"/home/u/proj\"\t1\t2\t3\t4\t5\t0.25\t1\t1\t2\nK\t1796688000\tabc\n";
-        j.push_str(batch);
-        j.push_str(&format!("E\t2\t{:x}\n", crate::agents::parse::Seen::hash(batch)));
-        j
-    }
-
-    pub fn agents_state() -> Vec<Vec<u8>> {
-        let st = af::state_seed();
-        vec![[&[0u8][..], st.as_bytes()].concat(), [&[1u8][..], st.as_bytes(), b"\0", journal().as_bytes()].concat()]
-    }
-
-    pub fn agents_files() -> Vec<Vec<u8>> {
-        let st = af::state_seed();
-        let mut out = Vec::new();
-        for (b, k) in af::LINE_KINDS.iter().enumerate() {
-            let lines = af::seeds(*k).join("\n") + "\n";
-            let mut v = vec![b as u8];
-            for part in [st.as_str(), &journal(), "", "", "", &lines] {
-                v.extend_from_slice(part.as_bytes());
-                v.push(0);
-            }
-            if *k == Kind::Grok {
-                v.extend_from_slice(br#"{"sessionId":"01-sess","session":{},"turns":[{"turnNumber":1,"endedAt":"2026-12-08T10:00:00.000Z","inputTokens":1000,"outputTokens":50,"cachedReadTokens":800,"cacheCreationTokens":3,"reasoningTokens":20,"costUsdTicks":20000000000,"primaryModelId":"grok-4.7-build"}]}"#);
-            } else {
-                v.pop();
-            }
-            out.push(v);
-        }
-        out
-    }
-
-    pub fn opencode() -> Vec<Vec<u8>> {
-        let (us, rs) = ("\x1f", "\x1e");
-        let probe: Vec<String> = [
-            ("session_message", "id"),
-            ("session_message", "session_id"),
-            ("session_message", "time_created"),
-            ("session_message", "data"),
-            ("session_message", "type"),
-            ("session_v2", "id"),
-            ("session_v2", "directory"),
-            ("session_v2", "parent_id"),
-            ("session_v2", "title"),
-        ]
-        .iter()
-        .map(|(t, c)| format!("{t}{us}{c}{rs}"))
-        .collect();
-        let m = |id: &str, t: i64, cost: &str| {
-            format!("M{us}{id}{us}s1{us}{us}/home/u/p{us}Fix it{us}{t}{us}claude-haiku-5-5{us}10{us}20{us}5{us}100{us}0{us}{cost}{rs}")
-        };
-        let a = format!("A{us}s1{us}{us}/home/u/p{us}Fix it{us}{}{us}1{rs}", BASE * 1000);
-        vec![
-            probe.concat().into_bytes(),
-            format!("{}{}{}\n", m("m1", BASE * 1000, ""), m("m2", BASE * 1000 + 5, "0.25"), a).into_bytes(),
-            format!("{}{}", m("m'3", BASE * 1000, "1e400"), m("m4", -1, "-1")).into_bytes(),
-        ]
-    }
-
     pub fn json() -> Vec<Vec<u8>> {
-        let mut v: Vec<Vec<u8>> = KINDS.iter().flat_map(|&k| af::seeds(k)).map(String::into_bytes).collect();
-        v.push(crate::agents::parse::ctx_json(&af::full_ctx()).into_bytes());
-        v.push(r#"{"a": [1, 2.5, -3e2, true, null], "b": "x\"é\né😀😀", "c": {}}"#.as_bytes().to_vec());
-        v.push(br#"[{"id":"l1","agent":"a","label":"bedside fuzz","pid":42,"cores":4,"mem":4294967296,"granted":1796724000.5}]"#.to_vec());
-        v
-    }
-
-    /// The rules of the alert tests and the README, and history files
-    /// as the daemon writes them.
-    pub fn alerts() -> Vec<Vec<u8>> {
-        let rules = "cpu > 90 for 5m clear 80\nfs.*.free%<10% clear 15 for 1m\nhost.*.up < 1 for 2m\nagents.cost.today >= $20\n\
-                     agents.claude.cost.today > 5\ng0.mem% >= 95\nbatt <= 10\ncpu >= 90 clear 90\nmem.avail% < 10 for 2m clear 15\n\
-                     t.* >= 80\nagents.waiting for 2m\nagents.codex.waiting\njobs.done\njobs.gpu.done\ncpu >> 90\ncpu > 90 clear 95\n";
-        let history = "# bedside alerts: active, then cleared (newest first)\n\
-                       state=active\trule=r0\tsubject=cpu\tsince=1796724000\tvalue=95\tpeak=99\tlimit=90\top=>\tnotified=1\tmsg=cpu 95 > 90 for 5m\n\
-                       state=active\trule=gone\tsubject=load1\tsince=1796724010\tvalue=3\tlimit=1\top=>\tmsg=load1 3 > 1\n\
-                       state=cleared\trule=r0\tsubject=cpu\tsince=1796720000\tuntil=1796720900\tvalue=93.5\tpeak=99\tlimit=90\top=>\tmsg=cpu 93.5 > 90; cpu back to 71 after 15m (worst 99)\n\
-                       state=cleared\trule=r12\tsubject=jobs.L7\tsince=1796710000\tuntil=1796713600\tvalue=3600\tnotified=1\tmsg=job train finished after 1h (L7); leased by a1\n";
-        vec![format!("{rules}\0{history}").into_bytes(), format!("{rules}\0").into_bytes(), format!("busy = cpu\0{history}").into_bytes(), b"cpu > 90".to_vec()]
+        vec![
+            r#"{"a": [1, 2.5, -3e2, true, null], "b": "x\"é\né😀😀", "c": {}}"#.as_bytes().to_vec(),
+            br#"[{"id":"1","label":"bedside fuzz","pid":42,"cores":4,"mem":4294967296}]"#.to_vec(),
+        ]
     }
 
     pub fn config() -> Vec<Vec<u8>> {
@@ -1214,8 +1034,6 @@ lab = { addr = "100.64.0.3:7777", token = "file:/keys/lab" }  # comment, with = 
 [thresholds]
 cpu = 80
 'd.*.u' = off
-[agent_prices]
-"gpt-x" = "1, 8, 0.1"
 "#
             .to_vec(),
             b"interval = 2\n[retention]\nraw = 30\n".to_vec(),
@@ -1224,7 +1042,7 @@ cpu = 80
     }
 }
 
-#[cfg(all(test, feature = "agents", feature = "storage"))]
+#[cfg(all(test, feature = "storage"))]
 mod tests {
     use super::*;
 

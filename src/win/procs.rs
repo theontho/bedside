@@ -6,26 +6,6 @@ use super::ffi::*;
 use super::{Handle, from_wide};
 use crate::collect::winsensors::{PROC_BUF_INIT_WORDS, next_proc_buf_words};
 
-/// One process from the system process list (owned image name).
-#[allow(dead_code)]
-pub struct WinProc {
-    pub pid: u32,
-    pub ppid: u32,
-    pub name: String,
-    /// FILETIME of creation (a pid reused by another process differs)
-    pub start: u64,
-    /// user + kernel CPU, ns
-    pub cpu_ns: u64,
-    /// private working set (Task Manager's "Memory"), bytes
-    pub mem: u64,
-    pub rd: u64,
-    pub wr: u64,
-    pub threads: u32,
-    pub handles: u32,
-    /// 'R' a thread runs or is ready, 'T' every thread suspended, 'S' else
-    pub state: char,
-}
-
 /// One process from the system process list without allocating an owned `name`
 /// `String`; the UTF-16 image name is passed as a borrowed `&[u16]` slice.
 #[derive(Clone, Copy)]
@@ -38,34 +18,12 @@ pub struct WinProcRaw {
     pub rd: u64,
     pub wr: u64,
     pub threads: u32,
-    pub handles: u32,
     pub state: char,
 }
 
-/// Call `f` for every process; `buf` is kept between calls (its capacity is
-/// reused without zero-filling). False when the list could not be read.
-pub fn scan(buf: &mut Vec<u64>, mut f: impl FnMut(WinProc)) -> bool {
-    scan_raw(buf, |w, name| {
-        f(WinProc {
-            pid: w.pid,
-            ppid: w.ppid,
-            name: String::from_utf16_lossy(name),
-            start: w.start,
-            cpu_ns: w.cpu_ns,
-            mem: w.mem,
-            rd: w.rd,
-            wr: w.wr,
-            threads: w.threads,
-            handles: w.handles,
-            state: w.state,
-        });
-        true
-    })
-}
-
-/// Zero-alloc variant of `scan`: passes numeric fields by value and the UTF-16
-/// image name borrowed directly from `buf`. Returning `false` from `f` stops
-/// walking early.
+/// Walk every process without allocating owned names: passes numeric fields
+/// by value and the UTF-16 image name borrowed directly from `buf`.
+/// Returning `false` from `f` stops walking early.
 pub fn scan_raw(buf: &mut Vec<u64>, mut f: impl FnMut(WinProcRaw, &[u16]) -> bool) -> bool {
     walk::<true>(buf, |e, name, state, _, _| {
         f(
@@ -79,7 +37,6 @@ pub fn scan_raw(buf: &mut Vec<u64>, mut f: impl FnMut(WinProcRaw, &[u16]) -> boo
                 rd: e.ReadTransferCount as u64,
                 wr: e.WriteTransferCount as u64,
                 threads: e.NumberOfThreads,
-                handles: e.HandleCount,
                 state,
             },
             name,
@@ -379,70 +336,4 @@ pub fn signal(pid: u32, sig: i32) -> std::io::Result<()> {
     let p = Handle::process(pid, PROCESS_TERMINATE).ok_or_else(err)?;
     // SAFETY: a valid process handle.
     if unsafe { TerminateProcess(p.0, 1) } == 0 { Err(err()) } else { Ok(()) }
-}
-
-/// Read `n` bytes at `addr` in process `h`.
-fn read_mem(h: HANDLE, addr: usize, buf: &mut [u8]) -> bool {
-    let mut got = 0usize;
-    // SAFETY: buf is valid for buf.len() bytes; the address is in the other
-    // process and checked by the kernel.
-    unsafe { ReadProcessMemory(h, addr as *const _, buf.as_mut_ptr().cast(), buf.len(), &mut got) != 0 && got == buf.len() }
-}
-
-/// A process's current directory, from its PEB (64-bit layout:
-/// PEB.ProcessParameters at 0x20, CurrentDirectory.DosPath at 0x38 of the
-/// parameters). Readable for the user's own processes.
-#[cfg(target_pointer_width = "64")]
-pub fn cwd(pid: u32) -> Option<String> {
-    let p = Handle::process(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ)?;
-    let mut pbi = PROCESS_BASIC_INFORMATION::default();
-    let mut ret = 0u32;
-    // SAFETY: pbi is a PROCESS_BASIC_INFORMATION-sized out-buffer.
-    let st = unsafe {
-        NtQueryInformationProcess(
-            p.0,
-            ProcessBasicInformation,
-            (&mut pbi as *mut PROCESS_BASIC_INFORMATION).cast(),
-            std::mem::size_of::<PROCESS_BASIC_INFORMATION>() as u32,
-            &mut ret,
-        )
-    };
-    if st != 0 || pbi.PebBaseAddress == 0 {
-        return None;
-    }
-    let mut w = [0u8; 8];
-    if !read_mem(p.0, pbi.PebBaseAddress + 0x20, &mut w) {
-        return None;
-    }
-    // read from the process's own memory: any value, so no plain `+`
-    let params = usize::from_ne_bytes(w);
-    let mut us = [0u8; 16];
-    if params == 0 || !read_mem(p.0, params.checked_add(0x38)?, &mut us) {
-        return None;
-    }
-    let len = u16::from_ne_bytes([us[0], us[1]]) as usize;
-    let buf = usize::from_ne_bytes(us[8..16].try_into().ok()?);
-    let units = len / 2;
-    if units == 0 || len > 4096 || buf == 0 {
-        return None;
-    }
-    let mut wide = [0u16; 2048];
-    // SAFETY: wide[..units] holds `units * 2` writable bytes.
-    let raw = unsafe { std::slice::from_raw_parts_mut(wide.as_mut_ptr().cast::<u8>(), units * 2) };
-    if !read_mem(p.0, buf, raw) {
-        return None;
-    }
-    let mut slice = &wide[..units];
-    // "C:\dev\repo\" -> "C:\dev\repo" (a drive root keeps its slash)
-    if slice.len() > 3 {
-        while slice.len() > 3 && slice.last() == Some(&(b'\\' as u16)) {
-            slice = &slice[..slice.len() - 1];
-        }
-    }
-    Some(String::from_utf16_lossy(slice))
-}
-
-#[cfg(not(target_pointer_width = "64"))]
-pub fn cwd(_pid: u32) -> Option<String> {
-    None
 }

@@ -64,11 +64,11 @@ second at 0.25), not the whole second, so they are noisier than at 1 s.
 Retention is configurable (`[retention]` in the config). A chunk is deleted
 when its whole span is older than `now - retention`.
 Size budgets (`[budget]`; none by default) then delete whole files, oldest
-first, from a tier or jobs/ over its budget, and while all four together
-are over `total`, the oldest deletable file of the category whose oldest
-file is furthest through its retention (`(now - start) / retention`, ties in
-raw, 1m, 15m, jobs order). The newest file of each kind and any file whose
-span reaches `now` are never deleted (`src/budget.rs`).
+first, from a tier over its budget, and while all three together are over
+`total`, the oldest deletable file of the tier whose oldest file is
+furthest through its retention (`(now - start) / retention`, ties in raw,
+1m, 15m order). The newest file of each kind and any file whose span
+reaches `now` are never deleted (`src/budget.rs`).
 
 ## Directory layout
 
@@ -82,19 +82,8 @@ span reaches `now` are never deleted (`src/budget.rs`).
   1m/<start>.vch             1-minute rollup chunks
   15m/<start>.vch            15-minute rollup chunks
   *.vch.bad                  chunks that failed to decode, moved aside (never read)
-  jobs/<day_start>.vjs       per-job series blocks (agent-coord leases)
-  jobs/YYYY-MM.jsonl         per-job summaries, one JSON object per line
-  jobs/live.state            accumulators of running jobs (text)
-  agents/state               coding-agent log offsets and 15-minute totals (text)
-  agents/journal             changes since agents/state was written (text)
-  agents/seen                Claude responses already counted (text)
-  agents/days                15-minute totals older than three UTC days (text)
-  agents/cold                logs not written for a week (text)
-  agents/pre-utc             present while an older store is converted (text)
-  agents.pre-utc/            the older version's agents files, kept once
   tz                         the machine's time zone and when it changed (text)
   changes                    writes into the past, for clients' sync cursors (text)
-  alerts                     active and recently cleared alerts (text)
   collector/<host>/          another host's history, pulled by the collector
                              (docs/COLLECTOR.md): 1m/ and 15m/ rollup chunks
                              as above, `info` and `state` (text)
@@ -107,9 +96,8 @@ by a crash is an unfinished write and may be deleted.
 "fsync" here and below means `fcntl(F_FULLFSYNC)` on macOS (falling back to
 `fsync()` where the file system refuses it), since a plain `fsync()` there
 leaves the data in the drive's write cache, and `fsync()` elsewhere. bedside
-syncs at these points: the WAL every `fsync_seconds`, each
-atomically written file and then its directory, and each append to a job
-file (`.vjs`, `.jsonl`). The WAL is the exception on macOS: it uses
+syncs at these points: the WAL every `fsync_seconds`, and each atomically
+written file and then its directory. The WAL is the exception on macOS: it uses
 `fcntl(F_BARRIERFSYNC)`, a write barrier without the full drive cache
 flush, since its replay drops a torn tail anyway; a power loss can cost
 the last seconds of the open hour, as a crash can.
@@ -275,8 +263,7 @@ The daemon keeps the chunk files that queries read, and the series decoded
 from them, in memory (64 MiB at most; the chunks read least recently go
 first). Every writer that rewrites, moves aside or deletes sealed chunk
 files appends one byte (any byte) to `generation` after the change, never
-before: the daemon's seal and its retention and `[budget]` passes, and
-`bedside agents-backfill --apply` (when it ends, even on an error). The
+before: the daemon's seal and its retention and `[budget]` passes. The
 file's length counts the changes; appends are atomic, so writers in
 several processes never lose a count. Its contents mean nothing and it is
 never truncated (a few bytes per stored hour: tens of KB a year).
@@ -290,302 +277,6 @@ chunk is also checked against its file's length and modification time
 that does not count its change (an older bedside) is still seen. A missing
 `generation` counts as length 0. A tool that edits chunk files by hand
 should append to `generation` afterwards, or restart the daemon.
-
-## Job files (`jobs/`)
-
-### `<day_start>.vjs`: series blocks
-
-`day_start` = start of the UTC day (Unix seconds) of the block's start. The
-file is a sequence of frames `u32 len, u32 crc32(payload), payload`; a reader
-stops at the first short or bad frame. Each payload is one 5-minute block of
-one job:
-
-```
-varint+bytes lease id     (e.g. "L37498"; may be empty)
-varint+bytes unit         (Linux: cgroup leaf name, e.g. "agent-coord-L37498-1234.scope";
-                          macOS: the lease's launchd unit, else "pid-<root pid>")
-i64          block start  (Unix seconds, multiple of the interval)
-u32          interval     (2)
-u32          slots        (150)
-varint       nseries
-nseries times: varint+bytes name, varint scale, one encoded column of `slots` slots
-```
-
-Job series (scale in parentheses): `cpu` cores used (100), `cpu.sys` (100),
-`mem` memory.current MiB (1), `io.r`/`io.w` KiB/s (1, 2 significant
-digits), `psi.cpu`/`psi.mem`/`psi.io` % of time stalled (1), `vram` MiB (1),
-`sm` % GPU busy (1: NVIDIA SM utilization, other GPUs engine busy time),
-`w` apportioned watts (10). On macOS `mem` is the process tree's
-phys_footprint, `io.*` its disk bytes, `w` its measured energy
-(`ri_energy_nj`) plus its share of GPU power, `sm` its Apple GPU busy %,
-and the `psi.*` and `vram` series have no data.
-
-On Linux `io.*` (and the summary's `io_r`/`io_w`) come from the cgroup's
-`io.stat`. When the io controller is not enabled for the cgroup (no
-`io.stat`: a systemd user manager is delegated only cpu, memory and pids
-by default, so agent-coord's scopes have none), they are the sum of
-`read_bytes`/`write_bytes` of `/proc/<pid>/io` over the processes in its
-`cgroup.procs`, sampled every 2 s. A process's counters include the
-children it reaped, which are counted once. Missed there: processes that
-lived less than one sample and were reaped outside the cgroup, and the I/O
-of processes that exited before bedside found the job; a process orphaned
-and reaped outside the cgroup can hide up to its own bytes of its
-ancestor's later I/O. To get exact
-cgroup figures, delegate the io controller to the user manager (for
-example `Delegate=cpu cpuset io memory pids` in a drop-in for
-`user@.service`).
-
-### `YYYY-MM.jsonl`: summaries
-
-One JSON object per finished job, appended 10 s after its cgroup (macOS: its
-process tree, or its lease) disappears, in case it comes back (UTC month of
-the end time). Its `end` is when it was first seen gone, as in `job.ended`. Fields: `v` (1), `lease`, `unit`, `label`, `as`
-(requester), `repo`, `locks` (comma-separated), `start`, `end`, `wall` (s),
-`res_cores`, `res_mem` (bytes) — the reservation from agent-coord —
-`cpu_user_s`, `cpu_sys_s` (cgroup lifetime), `cpu_seen_s` (observed by
-bedside), `cores_avg`, `cores_p95`, `cores_max`, `mem_peak`, `mem_avg`
-(bytes), `io_r`, `io_w` (bytes), `psi_cpu_s`, `psi_mem_s`, `psi_io_s`
-(stalled seconds), `vram_peak` (bytes), `sm_avg` (%), `gpu_active_s`,
-`e_cpu_wh`, `e_gpu_wh`, `e_wh` (apportioned energy). A field that the host
-cannot measure is `null`: on macOS `psi_cpu_s`, `psi_mem_s`, `psi_io_s`,
-`vram_peak`, and `sm_avg` and `gpu_active_s` on a Mac without an Apple GPU.
-`sm_avg` is the mean GPU busy % over the samples in which the job had a GPU
-client; `gpu_active_s` the seconds in which it was above 0.
-
-Per-process GPU use is read every 10 s while a job is alive (values held in
-between):
-
-- NVIDIA (Linux): NVML per-process used memory and SM utilization, mapped
-  pid → cgroup.
-- Other Linux GPUs (amdgpu, i915, xe and any driver with the standard DRM
-  fdinfo keys): the DRM file descriptors of the processes in each job's
-  `cgroup.procs`, from `/proc/PID/fdinfo/FD`. Busy % is the growth of the
-  compute/render engines' `drm-engine-<name>` ns (divided by
-  `drm-engine-capacity-<name>`; video, copy and DMA engines are left out),
-  or of `drm-cycles-<name>` against `drm-total-cycles-<name>` (xe), over
-  the wall time, summed over the job's clients and capped at 100. VRAM is
-  the `drm-resident-` (else `drm-memory-`, else `drm-total-`) size of the
-  `vram*`/`local*` regions. `drm-client-id` (with `drm-pdev`) counts a
-  client shared by several fds or processes once. Only processes directly
-  in the job's cgroup are read (not nested child cgroups). Work submitted
-  through ROCm's `/dev/kfd` user queues is not in the DRM engine counters.
-- macOS (Apple GPU): the `AGXDeviceUserClient` entries under
-  `AGXAccelerator`, whose `IOUserClientCreator` names the pid; the
-  `accumulatedGPUTime` (ns) of their `AppUsage` entries summed per process
-  of the job's tree. No per-process VRAM (unified memory).
-
-For DRM and Apple GPU clients, a client that appeared since the job's
-previous read (or since the job was found) counts from zero, and its busy %
-also fills the 2 s ticks since then, so a short job's GPU time does not
-depend on where the 10 s reads fall. GPU time of a client that closes
-between two reads is lost for that interval, and the clients of a job that
-was already running when the daemon started only set the baseline at the
-first read.
-
-Energy apportioning (Linux): CPU package energy over each 2 s tick is split
-by each job's share of busy CPU time; GPU energy is split by per-process GPU
-busy % (SM utilization or DRM engine time), or evenly among jobs holding the
-`gpu` lock when no utilization is reported. GPU energy comes from NVML power
-readings, so a GPU without them (an AMD APU) gives `e_gpu_wh` 0. macOS: GPU
-power over each tick goes to each job in proportion to its GPU busy %
-(shares scaled down when they add up past 100%).
-
-macOS (no cgroups): a job is a lease of agent-coord's `state.json` with a
-`pid` (`run`, `hold --pid`, and `--pidfile`/`--unit` leases, whose pid
-agent-coord keeps current; a lease without a pid is not tracked). Every 2 s
-the daemon takes one process table snapshot (`sysctl KERN_PROC_ALL`), walks
-each lease's descendants by parent pid and sums `proc_pid_rusage`
-(`RUSAGE_INFO_V6`, V4 before macOS 14, then without energy): user and
-system CPU time, `phys_footprint` (the same memory figure agent-coord
-reports as `mem_used`), disk bytes read and written, and `ri_energy_nj`
-(`e_cpu_wh`; `e_gpu_wh` is the GPU power share above). The totals are monotonic: a process that
-leaves the tree stops adding. CPU of children that exit between samples is
-counted exactly when a tree member reaps them (the reaper's
-`ri_child_user/system_time` grows by their total; the part already counted
-is subtracted, also when a child and its own children exit in the same
-2 s: what was counted of each goes to the nearest member still there,
-and what a process orphaned and reaped by launchd had counted is not held
-against later children).
-Disk bytes and energy have no child totals, so a child's
-use after its last sample, and all of a child that lived less than one
-tick, is not counted (an undercount for jobs of many short processes).
-`cpu_user_s`/`cpu_sys_s` cover the tree since its root started, unless the
-root is older than the grant (`hold --pid` of a shell): then they count
-from when bedside first saw it. When the lease's pid changes (a restarted
-unit), the job follows the new tree and keeps its totals. GPU time per
-process comes from the Apple GPU clients above (src/jobgpu.rs); there is no
-per-process VRAM.
-
-### `live.state`
-
-Text, one line per running job (macOS: the same with its unit name):
-`unit start e_cpu_j e_gpu_j cores_max mem_peak vram_peak sm_sum sm_n gpu_active_s`,
-so a daemon restart keeps accumulated energy and peaks.
-
-Job files are deleted after `[retention] jobs` (default 180 days), or
-earlier by a `[budget] jobs` or `total` limit (oldest day or month file
-first; today's `.vjs`, this month's `.jsonl`, the newest of each and
-`live.state` are kept).
-
-## Coding-agent state (`agents/state`)
-
-Text, written atomically at a compaction (below). The first line is
-`bedside-agents 3`, the second `G generation day` (a number raised at
-each compaction, and the local day it was written); then tab-separated lines (strings are JSON strings):
-
-- `F kind dev ino offset mtime last_day last_minute path ctx`: one per
-  session log: the identity and the offset of the first byte not yet
-  counted, so a restart reads only what was appended (a file with another
-  inode, or shorter than the offset, is read from 0). `ctx` is a JSON object
-  of what later lines need (session id, working directory, model, title,
-  the last request id, Codex's cumulative totals, whether a turn is in
-  progress, Copilot's running subagents; for Claude, the
-  estimated cost per model, the last `cost-state` figure per model and what
-  it has added to the day rows).
-- `B bucket kind model repo in out cache_r cache_w reason cost reqs sessions active_min approx`:
-  per 15 minutes, agent, model and git root. `bucket` is the Unix time of
-  the bucket's start (a multiple of 900: the buckets are UTC, so any zone
-  with a whole-quarter-hour offset sums them into its own days and hours).
-  `cost` is `-` when unknown. A session is counted in the bucket of its
-  first response of each local day of the machine. `approx` is `1` for a
-  row converted from an older version's per-day total of a day whose logs
-  were gone (below): the whole day sits in the bucket at the start of that
-  local day. A row past the end of the line, or a bucket that is not a
-  multiple of 900, is skipped.
-- `U bucket kind model repo tokens`: after a `B` line whose row has tokens
-  of responses without a cost (a model with no price, even where other
-  responses of the row logged one); they name the model in the `g`
-  answer's `unpriced`.
-- `L kind name used_pct resets_at ts`: the latest plan-limit reading.
-- `O path cursor ids`: one per OpenCode database. `cursor` is the latest
-  completion time (Unix ms) of a message counted; `ids` is a JSON array of
-  `[completed_ms, message_id]` for the messages counted in the 5 minutes
-  before it, which the next query (it looks 5 minutes back) skips. OpenCode
-  sessions are `F` lines of kind `opencode` with the path `<db>#<session>`,
-  dev, inode and offset 0, and the time of the session's last message as
-  mtime; they are dropped once older than `[retention] agents`.
-- `S path head minutes`: a log's tokens per minute over the last hour
-  (`minute:tokens,...`, Unix minutes) and `head`, the hex FNV-1a hash of
-  its first line (at most 512 bytes): a log replaced by a file that starts
-  the same (a sync, an editor) is read on from its offset, not counted
-  again. `P minutes`: the host's tokens per minute. Both keep the graphs
-  and tokens/min across a restart.
-
-**Journal (`agents/journal`).** Every 5 minutes when something changed,
-and at shutdown, only what changed since the last save is appended to
-`agents/journal` (and fsync'ed): the `F` and `S` lines of the logs that
-changed, the changed `B` rows of the last three UTC days with their `U` lines,
-when any of them changed, an `M` line followed by every `P`, `L` and
-`O` line (they replace the earlier ones), and the `K` lines of the Claude
-responses counted since the last save (see `agents/seen`). The file starts
-with the same first line and `G generation` of the state file it
-completes; then batches,
-one per save, each ended by `E lines hash`: the number of lines before it
-in the batch and the hex FNV-1a 64-bit hash of their bytes. Loading reads
-the state file, then applies the journal's batches in order (a later line
-replaces an earlier one of the same log or bucket row). A batch without its
-`E` line or whose count or hash differs (a crash during an append) ends
-the replay: it and anything after it are ignored, and the next save
-compacts. A journal whose `G` differs from the state file's is not read.
-
-A compaction appends the journal's `K` lines to `agents/seen`, writes the
-whole state file (atomically, under the next generation), then a new
-journal with only its two header lines, so a crash between them leaves
-an old-generation journal that is ignored. It happens at the first save
-after a start without a usable journal, at the first save on another
-local day than the state file's `G` line (a restart included), when the journal grows past the state
-file (and 64 KiB), when logs leave the state file (moved to `agents/cold`,
-deleted) and when rows are dropped by the retention.
-`bedside agents-backfill` reads the state with the journal folded in: a
-dry run compacts a copy, `--apply` compacts in place before it edits the
-state file, and either stops before writing anything when a file is a
-newer build's or the compaction fails.
-
-Claude responses already counted are in `agents/seen`, the same header and
-`K day hashes` lines, so a copy of one in another log (a forked or resumed
-subagent, a session moved to the background) is not counted again. `day`
-is the Unix time of the UTC day of the response; `hashes` is a
-comma-separated list of hex FNV-1a 64-bit hashes of
-`<message id>/<request id>`. New keys go into the journal with the
-offsets that counted them, and are appended here at the next compaction
-(a journal batch left out takes its keys with it, so its responses are
-counted when read again); the file is rewritten when keys older than 7 days are dropped (at most daily). An
-older version kept the `K` lines in `agents/state`; they are read from
-there and moved.
-
-`B` rows older than the last three UTC days (buckets before the start of
-the UTC day two days back) are in `agents/days` (the same header and `B`
-lines): they rarely change, so it is rewritten only when they do, not at
-every save. Rows of a bucket in both files are read from `agents/state`.
-
-Logs not written for 7 days (read to their end, no cost figure waiting to
-be reconciled) are in `agents/cold` instead of `agents/state`, the same
-header and one line each:
-
-- `C kind dev ino offset mtime head last_day last_minute path ctx`: the
-  fields of the `F` line, with the `S` line's `head` after the mtime (a
-  quiet log has no minutes of the last hour). The whole context is kept,
-  so a session resumed after weeks reads on from its offset (Codex's
-  cumulative totals and Claude's logged cost included) and counts nothing
-  twice.
-
-The logs in it are chosen at the first save after a start, then at most
-daily (sooner when 256 quiet logs wait in `agents/state`, as on a first
-start), and the file is written only when that choice differs from what
-it holds. A log in it that changes again goes back to `agents/state`
-right away; when a log is in both files the `agents/state` line wins. A
-deleted log leaves `agents/cold` at its next write. An older version's
-state file (every log an `F` line) is read as it is, and its quiet logs
-move at the first save. A version from before `agents/cold` does not read
-it: going back to one reads those logs again from their start.
-
-**Format version.** The number on the first line of `agents/state`,
-`agents/cold`, `agents/days`, `agents/seen` and `agents/journal` is the
-format version. `1`: before the journal. `2`: the state file is completed
-by the journal; a version-1 build would read only the state file and
-count again what the journal holds. `3`: `B` lines of UTC 15-minute
-buckets replace the `D` lines of local days (an older build would read
-none of them). It goes up only with a
-change an older build would misread like that; new line kinds an older
-build can skip, and new fields at the end of a line, keep it. A build
-that finds a higher version in any of the five files reads none of them
-and never writes them: it logs why once (`bedside: agents: ... is format
-N, newer than this build's 3 ...`), counts from scratch in memory, and its
-`g` answer carries `"unsaved"` with that reason. `bedside agents-backfill`
-refuses to run on them. Going back to an older build after a format
-change is safe: it saves nothing, and the newer build, once back, reads
-the logs on from its own offsets.
-
-**Converting an older store.** The daemon, finding files of format 1 or
-2 at its start, converts them once: it renames `agents/` to
-`agents.pre-utc/` (`agents.pre-utc-<unix time>/` when that exists),
-starts a new `agents/` holding only `pre-utc` (the first line
-`bedside-agents 3`, then the backup's path as a JSON string; the backup
-holds a copy, so a start after a crash between the steps finds it), and
-reads every agent log again from its start into `B` rows (logs are never
-written): 250 ms of reading each sample, so the daemon samples and
-answers as usual meanwhile. While it does, its `g` answer carries
-`"rebuilding":true`. When every log has been read (and every OpenCode
-database queried up to now), the older version's `D` rows of each local
-day and agent that no log counted anything for (logs deleted since) are
-added, each as one `B` row in the bucket at the start of that local day
-(in the zone of the `tz` file) with `approx` 1; rows before `[retention]
-agents` are dropped. Then the store is saved and `pre-utc` removed; the
-daemon logs what it converted (`bedside: agents: converted to UTC
-buckets: N rows from the logs; M day rows without logs kept as
-approximate ($X); ...`). A restart before that finds `pre-utc` and starts
-the conversion again from the backup. `agents.pre-utc/` is never read
-again; delete it when you no longer want to go back. Other commands
-(`agents` without a daemon, `agents-backfill`) leave an older store alone
-and say the daemon converts it at its next start. Going back to an older
-build after the conversion: put `agents.pre-utc/` back as `agents/`.
-
-Unknown or malformed lines are skipped. `D` lines are only read from an
-older store. `B` rows older than
-`[retention] agents` (default 365 days) are dropped. The file holds paths of
-session logs and repositories; it lives in the data directory like
-everything else and is not served except through `g`
-([CODING-AGENTS.md](CODING-AGENTS.md)).
 
 ## Time zones (`tz`)
 
@@ -603,77 +294,51 @@ The daemon notes the zone at its start and with each info it builds
 (and makes the daemon re-read the zone, which also changes `tz` in its
 info). A time before the first line is in the first zone; the last
 line's zone is the machine's own; an earlier one is read from the system's
-tz database by name, else is its offset. The machine's local days of the
-agents' usage (the `g` answer's `days`, `today`, `periods` and the
-`approx` rows of a conversion) follow it. Broken lines are skipped; at
+tz database by name, else is its offset. Broken lines are skipped; at
 most 1000 lines are kept.
 
 ## Change journal (`changes`)
 
 What a client's sync cursor needs ([PROTOCOL.md](PROTOCOL.md#changes-y--y),
-src/changes.rs). Each store (history, coding-agent usage, finished jobs)
-writes at a *data time*: a sample's time, a usage event's time, a job's
-end. A cursor carries each store's frontier (the newest data time written
-when it was handed out, never past the clock); what was written at or
-after it is new to that client. Writes *behind* a frontier are the lines of
-this file, in the order they happened:
+src/changes.rs). The history store writes at a *data time* (a sample's
+time). A cursor carries its frontier (the newest data time written when it
+was handed out, never past the clock); what was written at or after it is
+new to that client. Writes *behind* a frontier are the lines of this file,
+in the order they happened:
 
 ```
 bedside changes 1          header
 id 1f0c9a3e5d7b2468        the journal's id (16 hex digits, random, not 0)
 base 0                     the number of the first line below
 floor h 1796000000         only after folding: the lowest data time of
-                           the lines folded away, per store
+                           the lines folded away
 h 1796724000               a write behind the history frontier at that time
-a 1796717000               ... behind the agents frontier
-j 1796723000               ... behind the jobs frontier
 ```
 
 Lines are numbered from `base` on; a cursor holds the id and the number of
 the next line when it was handed out. The daemon writes:
 
-- at start, one line per store at the time it starts (its frontiers start
-  there again: what it writes into the past after a downtime, such as logs
-  read late, gets lines, and a clock set back across the restart lowers
-  every cursor's start to it);
+- at start, one line at the time it starts (its frontier starts there
+  again, so a clock set back across the restart lowers every cursor's
+  start to it);
 - a history sample at a time behind the frontier (the clock was set
   back), and an hour stored late (a full disk kept it in memory, or a
-  `wal.<n>` stored at start): its start;
-- agent usage counted at a time behind the frontier (a log read late, a
-  cost correction, the older rows a conversion adds): the earliest such
-  time of the pass;
-- a job's end behind the frontier (the clock was set back);
-- `bedside agents-backfill --apply` (the daemon stopped): history and
-  agents from `--since`.
+  `wal.<n>` stored at start): its start.
 
 Each line is appended and synced before the data it describes is written,
 so a crash leaves an extra line at worst. No line is written when one
-already written since the last cursor was handed out covers the write
-(same store, a data time at or before it). Past 4096 lines the oldest are
-folded into the `floor` lines and the file is rewritten (atomically); a
-cursor from before the fold takes the floors too. A last line without its
-newline (a torn append) is dropped and the file rewritten at the next
-start. A file that does not read (another header, a bad line) or is gone
-starts a journal with a new id: every older cursor gets a full answer. A
-daemon built without storage keeps the journal in memory only (a new id
-at every start). When a line cannot be written, the daemon goes on in
-memory under a new id and removes the file (retrying at later writes
-while that fails), so that no cursor is followed across the gap after a
-restart. The file is never needed to read the data.
-
-## Alerts history (`alerts`)
-
-Text, written atomically after a sample in which an alert fired or
-cleared, and at shutdown (src/alerts/mod.rs). A first line
-`# bedside alerts: active, then cleared (newest first)`, then one line per
-alert in the layout of the `W` answer's lines
-([PROTOCOL.md](PROTOCOL.md#alerts-w--w)): tab-separated `key=value`
-fields, active alerts first, then cleared ones, newest first. At most
-`[alerts] history` cleared alerts are kept (default 200, at most 1000);
-rule names, subjects and messages are cut to 512 bytes. Lines starting
-with `#` and unknown keys are skipped. At start an active alert whose
-rule still exists goes on (cleared if its series does not come back within
-10 minutes); one whose rule is gone is cleared.
+already written since the last cursor was handed out covers the write (a
+data time at or before it). Past 4096 lines the oldest are folded into the
+`floor` line and the file is rewritten (atomically); a cursor from before
+the fold takes the floor too. A last line without its newline (a torn
+append) is dropped and the file rewritten at the next start. A file that
+does not read (another header, a bad line) or is gone starts a journal
+with a new id: every older cursor gets a full answer. A daemon built
+without storage keeps the journal in memory only (a new id at every
+start). When a line cannot be written, the daemon goes on in memory under
+a new id and removes the file (retrying at later writes while that fails),
+so that no cursor is followed across the gap after a restart. The file is
+never needed to read the data.
 
 ## Size
 

@@ -1,124 +1,12 @@
 //! The typed requests, one method for each request of the protocol, the
 //! same on a [`Client`], a [`Subscription`] and a [`Timed`] view of either
 //! (a per-call timeout); the request types of those with options
-//! ([`AgentsRequest`], [`JobsRequest`], [`ListeningRequest`]).
+//! ([`ListeningRequest`]).
 use crate::conn::Conn;
 use crate::{Client, ConnError, Info, Listening, Pending, Process, Processes, RFrame, ServerError, SortKey, Subscription};
 use bedside_proto::{self as proto, req, resp};
 use std::ops::Range;
 use std::time::{Duration, SystemTime};
-
-/// A coding-agents request (`g`; docs/PROTOCOL.md, "`G` object"), for
-/// [`Client::agents`]. The default asks for the live agents and today's
-/// totals, with details, no per-day rows and no periods.
-///
-/// ```
-/// use bedside_client::AgentsRequest;
-/// use std::time::{Duration, SystemTime};
-///
-/// let r = AgentsRequest::new().days_since(SystemTime::now() - Duration::from_secs(7 * 86400)).periods(Some(90)).without_details();
-/// assert_eq!(r.flags(), bedside_client::proto::AGENTS_NO_DETAILS | bedside_client::proto::AGENTS_PERIODS);
-/// ```
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AgentsRequest {
-    since: i64,
-    flags: u8,
-    days: u16,
-    by: u8,
-    ranges: Vec<(i64, i64)>,
-}
-
-impl AgentsRequest {
-    /// Live agents and today's totals, with details.
-    pub fn new() -> AgentsRequest {
-        AgentsRequest::default()
-    }
-
-    /// Add per-day rows (`days`) from the day of `t` on.
-    pub fn days_since(mut self, t: SystemTime) -> AgentsRequest {
-        self.since = proto::unix_secs(t).max(1);
-        self
-    }
-
-    /// Leave out session ids, paths, branches and titles
-    /// ([`proto::AGENTS_NO_DETAILS`]). Without it a TCP client still gets
-    /// them only where the daemon's `[api] agent_details` allows (by
-    /// default: authenticated with a token over an encrypted session).
-    pub fn without_details(mut self) -> AgentsRequest {
-        self.flags |= proto::AGENTS_NO_DETAILS;
-        self
-    }
-
-    /// Add `periods`: per-kind totals for today, yesterday, the last 7 and
-    /// 30 days ([`proto::AGENTS_PERIODS`]), and with `Some(days)` the last
-    /// that many days too (named `<days>d`).
-    pub fn periods(mut self, days: Option<u16>) -> AgentsRequest {
-        self.flags |= proto::AGENTS_PERIODS;
-        self.days = days.unwrap_or(0);
-        self
-    }
-
-    /// Add `ranges`: the usage summed over each `[from, to)` span of time
-    /// (docs/PROTOCOL.md, "Usage ranges"), such as the days of a time zone
-    /// the caller computes, per kind or, with `by_key`, per kind, model and
-    /// repository; at most [`proto::usage::MAX_RANGES`] are sent.
-    ///
-    /// ```
-    /// use bedside_client::AgentsRequest;
-    /// use std::time::{Duration, UNIX_EPOCH};
-    ///
-    /// let day = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-    /// let r = AgentsRequest::new().ranges([day..day + Duration::from_secs(86400)], false);
-    /// assert_eq!(r.request().ranges.len(), 1);
-    /// ```
-    pub fn ranges(mut self, spans: impl IntoIterator<Item = Range<SystemTime>>, by_key: bool) -> AgentsRequest {
-        self.by = if by_key { proto::usage::BY_KEY } else { proto::usage::BY_KIND };
-        self.ranges = spans
-            .into_iter()
-            .map(|r| (proto::unix_secs(r.start), proto::unix_secs(r.end).max(proto::unix_secs(r.start))))
-            .take(proto::usage::MAX_RANGES)
-            .collect();
-        self
-    }
-
-    /// Leave uncached input tokens out of the rates (tokens per minute and
-    /// the graphs; [`proto::AGENTS_SKIP_INPUT`]).
-    pub fn skip_input(mut self) -> AgentsRequest {
-        self.flags |= proto::AGENTS_SKIP_INPUT;
-        self
-    }
-
-    /// Leave cached input tokens out of the rates
-    /// ([`proto::AGENTS_SKIP_CACHED`]).
-    pub fn skip_cached(mut self) -> AgentsRequest {
-        self.flags |= proto::AGENTS_SKIP_CACHED;
-        self
-    }
-
-    /// Leave output tokens out of the rates ([`proto::AGENTS_SKIP_OUTPUT`]).
-    pub fn skip_output(mut self) -> AgentsRequest {
-        self.flags |= proto::AGENTS_SKIP_OUTPUT;
-        self
-    }
-
-    /// The `g` flags it sends.
-    pub fn flags(&self) -> u8 {
-        self.flags
-    }
-
-    /// The request as the frame carries it ([`proto::usage::AgentsRequest`]).
-    pub fn request(&self) -> proto::usage::AgentsRequest {
-        let days = if self.flags & proto::AGENTS_PERIODS != 0 { self.days } else { 0 };
-        proto::usage::AgentsRequest::new(self.since, self.flags, days).with_ranges(self.by, self.ranges.clone())
-    }
-
-    /// The request frame.
-    pub fn frame(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(19 + 16 * self.ranges.len());
-        proto::usage::request_frame(&mut b, &self.request());
-        b
-    }
-}
 
 /// A listening-sockets request (`t`; docs/PROTOCOL.md, "Listening
 /// sockets"), for [`Client::listening_with`]: the default is the plain
@@ -182,62 +70,6 @@ impl ListeningRequest {
         let mut b = Vec::with_capacity(8 + self.env.iter().map(|n| n.len() + 2).sum::<usize>());
         proto::listening::request_frame(&mut b, &self.env);
         Ok(b)
-    }
-}
-
-/// A jobs request (`j`; docs/PROTOCOL.md, "`J` objects"), for
-/// [`Client::jobs`]. The default asks for the live jobs only;
-/// [`JobsRequest::finished_since`] adds the jobs that ended since a time,
-/// and [`JobsRequest::grouped`] sums those by label instead of listing
-/// them.
-///
-/// ```
-/// use bedside_client::JobsRequest;
-/// use std::time::{Duration, UNIX_EPOCH};
-///
-/// let r = JobsRequest::new().finished_since(UNIX_EPOCH + Duration::from_secs(1_800_000_000)).grouped();
-/// assert_eq!((r.since(), r.flags()), (1_800_000_000, bedside_client::proto::JOBS_GROUPS));
-/// ```
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct JobsRequest {
-    since: i64,
-    flags: u8,
-}
-
-impl JobsRequest {
-    /// The live jobs only.
-    pub fn new() -> JobsRequest {
-        JobsRequest::default()
-    }
-
-    /// Add the jobs that ended at or after `t` (`done`).
-    pub fn finished_since(mut self, t: SystemTime) -> JobsRequest {
-        self.since = proto::unix_secs(t).max(1);
-        self
-    }
-
-    /// Sum the finished jobs by label (`groups`, [`proto::JOBS_GROUPS`])
-    /// instead of listing them one by one.
-    pub fn grouped(mut self) -> JobsRequest {
-        self.flags |= proto::JOBS_GROUPS;
-        self
-    }
-
-    /// The `since` it sends, Unix seconds (0: live jobs only).
-    pub fn since(&self) -> i64 {
-        self.since
-    }
-
-    /// The `j` flags it sends.
-    pub fn flags(&self) -> u8 {
-        self.flags
-    }
-
-    /// The request frame.
-    pub fn frame(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(14);
-        proto::jobs_frame(&mut b, self.since, self.flags);
-        b
     }
 }
 
@@ -309,17 +141,6 @@ fn procs_pids_frame(pids: &[u32]) -> Result<Vec<u8>, ConnError> {
     Ok(b)
 }
 
-/// A `k` request frame; a key the protocol cannot carry is
-/// [`ServerError::TooLarge`], before anything is sent.
-fn job_series_frame(key: &str) -> Result<Vec<u8>, ConnError> {
-    if key.len() > u16::MAX as usize {
-        return Err(ServerError::TooLarge.into());
-    }
-    let mut b = Vec::with_capacity(7 + key.len());
-    proto::job_series_frame(&mut b, key);
-    Ok(b)
-}
-
 /// The answer to an empty pid list, which is not sent.
 fn no_pids() -> Processes {
     let mut p = Processes::default();
@@ -336,11 +157,11 @@ fn no_pids() -> Processes {
 ///
 /// Its typed calls are methods of one `Timed<'a>` (the lifetime is the
 /// type's, which Rust fixes where the method is named), so
-/// `Timed::alerts` as a function value takes that one lifetime only, and
+/// `Timed::sensors` as a function value takes that one lifetime only, and
 /// does not fit where a function of any `&mut Timed<'_>` is wanted (a
 /// `for<'a> FnOnce(&mut Timed<'a>)` bound). Pass a closure there:
-/// `|t: &mut Timed<'_>| t.alerts()`. [`Client`]'s and [`Subscription`]'s
-/// own calls (`Client::alerts`) have no such lifetime, and pass as they
+/// `|t: &mut Timed<'_>| t.sensors()`. [`Client`]'s and [`Subscription`]'s
+/// own calls (`Client::sensors`) have no such lifetime, and pass as they
 /// are.
 ///
 /// ```no_run
@@ -352,12 +173,12 @@ fn no_pids() -> Processes {
 /// }
 /// # fn main() -> Result<(), ConnError> {
 /// let mut c = Client::open("/run/user/1000/bedside.sock", None)?;
-/// // patiently(&mut c, Timed::alerts) does not compile; a closure does
-/// let alerts = patiently(&mut c, |t| t.alerts())?;
+/// // patiently(&mut c, Timed::sensors) does not compile; a closure does
+/// let sensors = patiently(&mut c, |t| t.sensors())?;
 /// // a client's own call passes as it is
-/// let call: fn(&mut Client) -> Result<_, ConnError> = Client::alerts;
+/// let call: fn(&mut Client) -> Result<_, ConnError> = Client::sensors;
 /// let again = call(&mut c)?;
-/// # let _ = (alerts, again);
+/// # let _ = (sensors, again);
 /// # Ok(())
 /// # }
 /// ```
@@ -506,42 +327,6 @@ typed_requests! {
         self.history(s, e, st, names)
     }
 
-    /// The jobs (`j` → `J`; docs/PROTOCOL.md, "`J` objects",
-    /// [`proto::jobs`]): the running jobs and, as `req` asks, the finished
-    /// ones listed ([`Jobs::done`](proto::jobs::Jobs::done)) or summed by
-    /// label ([`Jobs::groups`](proto::jobs::Jobs::groups)). A daemon with
-    /// job tracking off answers with no jobs; [`Info::tracks_jobs`] tells
-    /// beforehand. An answer that is not a JSON object is
-    /// [`ConnError::Corrupt`]; the JSON text itself, as the daemon sent
-    /// it, is [`Client::request`]'s with [`JobsRequest::frame`] and
-    /// [`resp::JOBS`].
-    ///
-    /// ```no_run
-    /// # fn main() -> Result<(), bedside_client::ConnError> {
-    /// use bedside_client::JobsRequest;
-    /// use std::time::{Duration, SystemTime};
-    /// let mut c = bedside_client::Client::open("/run/user/1000/bedside.sock", None)?;
-    /// let day = SystemTime::now() - Duration::from_secs(86400);
-    /// let jobs = c.jobs(&JobsRequest::new().finished_since(day))?;
-    /// for j in jobs.live.iter().chain(&jobs.done) {
-    ///     println!("{} {} {:.1} Wh, cores now {:?}", j.lease, j.label, j.e_wh, j.now("cpu"));
-    /// }
-    /// # Ok(())
-    /// # }
-    /// ```
-    fn jobs(&mut self, req: &JobsRequest) -> Result<proto::jobs::Jobs, ConnError> {
-        proto::jobs::parse(&self.request(&req.frame(), resp::JOBS)?).map_err(|_| ConnError::corrupt("jobs answer"))
-    }
-
-    /// One job's series (`k` → `C`, tier `job`), by its lease id (`L123`)
-    /// or its unit name: what the job used over its run, as a history
-    /// answer. A daemon with job tracking off answers
-    /// [`ServerError::NoJobs`]; a key over 65535 bytes is
-    /// [`ServerError::TooLarge`], before anything is sent.
-    fn job_series(&mut self, key: &str) -> Result<RFrame, ConnError> {
-        decode_history(&self.request(&job_series_frame(key)?, resp::COMPACT)?)
-    }
-
     /// The host's top `n` processes by `key` (`p` → `P`; docs/PROTOCOL.md,
     /// "Processes"): at most [`proto::procs::MAX_ROWS`]. Command lines
     /// come where the daemon's `[api] proc_args` allows: by default to
@@ -627,43 +412,6 @@ typed_requests! {
         proto::sensors::parse_at_most(&p, max).map_err(|_| ConnError::corrupt("sensors answer"))
     }
 
-    /// The host's coding agents (`g` → `G`; docs/PROTOCOL.md, "`G`
-    /// object", [`proto::agents`]): the sessions running, token totals
-    /// per kind (today, per period, per day, per range, as `req` asks),
-    /// plan limits and the host's tokens per minute. A daemon with agent
-    /// tracking off answers [`ServerError::NoAgents`];
-    /// [`Info::serves_agents`] tells beforehand. An answer that is not a
-    /// JSON object is [`ConnError::Corrupt`]; the JSON text itself is
-    /// [`Client::request`]'s with [`AgentsRequest::frame`] and
-    /// [`resp::AGENTS`].
-    ///
-    /// ```no_run
-    /// # fn main() -> Result<(), bedside_client::ConnError> {
-    /// use bedside_client::AgentsRequest;
-    /// let mut c = bedside_client::Client::open("/run/user/1000/bedside.sock", None)?;
-    /// let a = c.agents(&AgentsRequest::new().periods(None))?;
-    /// for s in a.working() {
-    ///     println!("{} {} {} tok/min, ${:.2}", s.kind, s.model, s.tok_min, s.cost.unwrap_or(0.0));
-    /// }
-    /// for p in &a.periods {
-    ///     let cost: f64 = p.kinds.iter().filter_map(|k| k.cost).sum();
-    ///     println!("{}: ${cost:.2}", p.name);
-    /// }
-    /// # Ok(())
-    /// # }
-    /// ```
-    fn agents(&mut self, req: &AgentsRequest) -> Result<proto::agents::Agents, ConnError> {
-        proto::agents::parse(&self.request(&req.frame(), resp::AGENTS)?).map_err(|_| ConnError::corrupt("agents answer"))
-    }
-
-    /// The daemon's active alerts and its recent cleared ones (`w` → `W`;
-    /// [`proto::alerts`]). A daemon without alert rules (no `alerts=1` in
-    /// its info, [`Info::serves_alerts`]) fails it with
-    /// [`ServerError::NoAlerts`].
-    fn alerts(&mut self) -> Result<proto::alerts::Alerts, ConnError> {
-        Ok(proto::alerts::parse(&self.request(&empty(req::ALERTS), resp::ALERTS)?))
-    }
-
     /// The host's listening sockets (`t` → `T`): each TCP socket in the
     /// listen state and each unconnected UDP socket, with the process
     /// holding it (docs/PROTOCOL.md, "Listening sockets"). Command lines
@@ -717,9 +465,9 @@ typed_requests! {
 
     /// Reload the daemon's config file (`l` → `O`), as `SIGHUP` and
     /// `bedside reload` do: returns its description of the retention and
-    /// budgets now in use and of what changed in the alert rules. Local
-    /// socket or pipe only (over TCP, [`ServerError::LocalOnly`]); a
-    /// config file that does not load is [`ServerError::ReloadFailed`].
+    /// budgets now in use. Local socket or pipe only (over TCP,
+    /// [`ServerError::LocalOnly`]); a config file that does not load is
+    /// [`ServerError::ReloadFailed`].
     fn reload(&mut self) -> Result<String, ConnError> {
         Ok(String::from_utf8_lossy(&self.request(&empty(req::RELOAD), resp::RELOADED)?).into_owned())
     }
@@ -746,10 +494,8 @@ typed_requests! {
     /// 3. Fetch only what is listed: a history query per tier the client
     ///    keeps, from
     ///    [`Changes::history_start`](proto::changes::Changes::history_start)
-    ///    to [`Changes::t`](proto::changes::Changes::t); agent usage from
-    ///    `agents`' [`Span::start`](proto::changes::Span::start); finished
-    ///    jobs from `jobs`' start. A store that is None is not tracked by
-    ///    the daemon; a start that is None has nothing to fetch.
+    ///    to [`Changes::t`](proto::changes::Changes::t). A start that is
+    ///    None has nothing to fetch.
     /// 4. Replace what the client holds from each start on with the
     ///    answers, and keep what is older. With
     ///    [`Changes::full`](proto::changes::Changes::full) the cursor was
@@ -785,9 +531,6 @@ typed_requests! {
     ///     let h = c.history(from - from.rem_euclid(60), ch.t + 60, 60, &["cpu", "mem.used"])?;
     ///     println!("replace from {from} on with {} buckets", h.nb);
     /// }
-    /// if let Some(from) = ch.jobs.and_then(|j| j.start()) {
-    ///     println!("fetch the jobs that ended since {from}");
-    /// }
     /// // every fetch arrived: keep the new cursor for next time
     /// std::fs::write("nas.cursor", ch.cursor.to_hex())?;
     /// # Ok(())
@@ -802,28 +545,6 @@ typed_requests! {
 mod tests {
     use super::*;
     use std::time::UNIX_EPOCH;
-
-    #[test]
-    fn agents_frames() {
-        let mut b = Vec::new();
-        proto::usage::request_frame(&mut b, &proto::usage::AgentsRequest::default());
-        assert_eq!(AgentsRequest::new().frame(), b);
-        let t = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-        let r = AgentsRequest::new().days_since(t).without_details().periods(Some(90)).skip_cached();
-        let q = proto::usage::AgentsRequest::new(1_800_000_000, proto::AGENTS_NO_DETAILS | proto::AGENTS_PERIODS | proto::AGENTS_SKIP_CACHED, 90);
-        assert_eq!(r.request(), q);
-        assert_eq!(proto::usage::decode(&r.frame()[5..]).unwrap(), q);
-        let r = AgentsRequest::new().skip_input().skip_output();
-        assert_eq!(r.flags(), proto::AGENTS_SKIP_INPUT | proto::AGENTS_SKIP_OUTPUT);
-        // ranges: the whole request as the daemon decodes it
-        let r = AgentsRequest::new().periods(None).ranges([t..t + Duration::from_secs(900), t..t], true);
-        let f = r.frame();
-        let got = proto::usage::decode(&f[5..]).unwrap();
-        assert_eq!(
-            (got.flags, got.by, got.ranges),
-            (proto::AGENTS_PERIODS, proto::usage::BY_KEY, vec![(1_800_000_000, 1_800_000_900), (1_800_000_000, 1_800_000_000)])
-        );
-    }
 
     /// The typed process and listening requests: the frames they send and
     /// the answers they read, on a client and a subscription.
@@ -959,16 +680,16 @@ mod tests {
         c.set_timeout(Some(Duration::from_secs(5)));
         assert_eq!(c.with_timeout(quick).timeout(), quick);
         assert!(matches!(c.with_timeout(quick).sensors(), Err(ConnError::Timeout)));
-        assert!(matches!(c.with_timeout(quick).jobs(&JobsRequest::new()), Err(ConnError::Timeout)));
+        assert!(matches!(c.with_timeout(quick).listening(), Err(ConnError::Timeout)));
         assert_eq!(c.timeout(), Some(Duration::from_secs(5)));
         // the two late answers, then this one's
         d.sensors(&Default::default()).unwrap();
-        d.frame(resp::JOBS, b"{}").unwrap();
-        d.alerts(&proto::alerts::Alerts::default().with_t(5)).unwrap();
-        assert_eq!(c.alerts().unwrap().t, 5);
+        d.frame(resp::LISTENING, b"t=1\n\n").unwrap();
+        d.info("host=five\n").unwrap();
+        assert_eq!(c.info().unwrap().host(), Some("five"));
         assert_eq!(d.request().unwrap().0, proto::req::SENSORS);
-        assert_eq!(d.request().unwrap(), (proto::req::JOBS, vec![0; 9]));
-        assert_eq!(d.request().unwrap().0, proto::req::ALERTS);
+        assert_eq!(d.request().unwrap(), (proto::req::LISTENING, vec![0, 0]));
+        assert_eq!(d.request().unwrap().0, proto::req::INFO);
         // on a subscription: samples that arrive meanwhile are held
         d.directory(&[("cpu", 10)]).unwrap();
         let Ok(mut s) = c.subscribe() else { panic!("subscribed") };
@@ -984,57 +705,26 @@ mod tests {
         assert_eq!(d.request().unwrap().0, proto::req::RELOAD);
     }
 
-    /// The requests that had no typed call before (`j`, `k`, `l`) and those
-    /// that were on a client only (`w`, `v`, `u`): the frames they send,
-    /// checked as a daemon checks them, and the answers they read, on a
-    /// client and on a subscription.
+    /// Typed requests (`l`, `v`, `u`) on a subscription: the frames they send,
+    /// checked as a daemon checks them, and the answers they read.
     #[test]
     fn every_request_is_typed() {
         use crate::testing::FakeDaemon;
-        let t = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let (c, mut d) = FakeDaemon::pair().unwrap();
         d.directory(&[("cpu", 10)]).unwrap();
         let mut s = c.subscribe().unwrap();
         assert_eq!(d.request().unwrap().0, proto::req::SUBSCRIBE);
-        let mut res = proto::QueryResult::new(&["cpu"], 1_800_000_000, 1_800_000_060, 30, "job");
-        res.series[0].scale = 10;
-        res.series[0].aggs[0].add_raw(125);
-        d.frame(resp::JOBS, br#"{"live":[],"done":[]}"#).unwrap();
-        d.history(&res).unwrap();
         d.frame(resp::RELOADED, b"ok\n").unwrap();
         d.frame(resp::STORAGE, b"now=1800000000\ndata=/d\n").unwrap();
         d.frame(resp::RELOADED, b"set\n").unwrap();
-        d.alerts(&proto::alerts::Alerts::default().with_t(9)).unwrap();
-        assert_eq!(s.jobs(&JobsRequest::new().finished_since(t).grouped()).unwrap(), proto::jobs::Jobs::default());
-        let h = s.job_series("L123").unwrap();
-        assert_eq!((h.tier.as_str(), h.find("cpu").unwrap().avg(0)), ("job", Some(12.5)));
         assert_eq!(s.reload().unwrap(), "ok\n");
         assert_eq!(s.storage().unwrap().data_dir, "/d");
         assert_eq!(s.set_storage(&proto::storage::Settings::default()).unwrap(), "set\n");
-        assert_eq!(s.alerts().unwrap().t, 9);
-        let mut want = Vec::new();
-        proto::jobs_frame(&mut want, 1_800_000_000, proto::JOBS_GROUPS);
-        assert_eq!(d.request().unwrap(), (proto::req::JOBS, want[5..].to_vec()));
-        want.clear();
-        proto::job_series_frame(&mut want, "L123");
-        assert_eq!(d.request().unwrap(), (proto::req::JOB_SERIES, want[5..].to_vec()));
-        for ty in [proto::req::RELOAD, proto::req::STORAGE, proto::req::SET_STORAGE, proto::req::ALERTS] {
+        for ty in [proto::req::RELOAD, proto::req::STORAGE, proto::req::SET_STORAGE] {
             assert_eq!(d.request().unwrap().0, ty);
         }
-        // the daemon's errors, and a key the protocol cannot carry
-        d.error(proto::err::NO_JOBS).unwrap();
-        assert!(matches!(s.job_series("L1"), Err(ConnError::Server(ServerError::NoJobs))));
-        assert!(matches!(s.job_series(&"k".repeat(65536)), Err(ConnError::Server(ServerError::TooLarge))));
         d.error(proto::err::LOCAL_ONLY).unwrap();
         assert!(matches!(s.reload(), Err(ConnError::Server(ServerError::LocalOnly))));
-        // a jobs answer that is not text
-        d.frame(resp::JOBS, b"\xff").unwrap();
-        assert!(matches!(s.jobs(&JobsRequest::new()), Err(ConnError::Corrupt { what: "jobs answer" })));
-        assert_eq!(JobsRequest::new().frame(), {
-            let mut b = Vec::new();
-            proto::jobs_frame(&mut b, 0, 0);
-            b
-        });
     }
 
     #[test]

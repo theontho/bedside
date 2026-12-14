@@ -24,9 +24,9 @@
 //! | `fs.mount` | `/` | mount point of the filesystem holding the data directory |
 //! | `fs.size`, `fs.free` | `1999…`, `1200…` | its size and the bytes free to the daemon's user |
 //! | `store.<c>` | `store.raw=9646899,2306867,2592000,52428800,102` | as in the info: bytes, bytes per day, retention seconds, budget bytes (empty: none), files |
-//! | `store.total` | `store.total=12416613,2563787,,1073741824,144` | the four together; the budget is `[budget] total` |
+//! | `store.total` | `store.total=12416613,2563787,,1073741824,144` | the three together; the budget is `[budget] total` |
 //! | `auto` | `auto=raw,1m` | the budgets marked `# auto` in the config file (set by a planner, not by hand) |
-//! | `auto.retention` | `auto.retention=raw,1m,15m,jobs` | the retentions that are the planner's (no line, or marked `# auto`) |
+//! | `auto.retention` | `auto.retention=raw,1m,15m` | the retentions that are the planner's (no line, or marked `# auto`) |
 //! | `auto.total` | `auto.total=1` | `[budget] total` is `"auto"` (or absent): the `store.total` budget is the daemon's recommendation |
 //! | `file` | `file=raw,1800000000,1800003600,123456,0` | one file: category, start and end (Unix seconds), bytes, 1 when no budget deletes it (the newest of its kind, or the current one) |
 //!
@@ -55,7 +55,7 @@ use crate::codec::Corrupt;
 use std::fmt::Write as _;
 
 /// The categories a budget trims, in the order of every array here.
-pub const CATEGORIES: [&str; 4] = ["raw", "1m", "15m", "jobs"];
+pub const CATEGORIES: [&str; 3] = ["raw", "1m", "15m"];
 
 /// One category's use and settings (a `store.<c>` line), or the total.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -105,14 +105,14 @@ pub struct Facts {
     pub fs_size: Option<u64>,
     /// its bytes free to the daemon's user
     pub fs_free: Option<u64>,
-    /// raw, 1m, 15m, jobs
-    pub categories: [Category; 4],
-    /// the four together; `budget` is `[budget] total`
+    /// raw, 1m, 15m
+    pub categories: [Category; 3],
+    /// the three together; `budget` is `[budget] total`
     pub total: Category,
     /// which budgets the config file marks `# auto`
-    pub auto: [bool; 4],
+    pub auto: [bool; 3],
     /// which retentions are the planner's (no line, or marked `# auto`)
-    pub retention_auto: [bool; 4],
+    pub retention_auto: [bool; 3],
     /// `[budget] total` is "auto": `total.budget` is the daemon's
     /// recommendation for this machine
     pub total_auto: bool,
@@ -169,9 +169,9 @@ pub fn write(out: &mut String, f: &Facts) {
         write_category(out, CATEGORIES[i], c);
     }
     write_category(out, "total", &f.total);
-    let auto: Vec<&str> = (0..4).filter(|&i| f.auto[i]).map(|i| CATEGORIES[i]).collect();
+    let auto: Vec<&str> = (0..3).filter(|&i| f.auto[i]).map(|i| CATEGORIES[i]).collect();
     let _ = writeln!(out, "auto={}", auto.join(","));
-    let ret: Vec<&str> = (0..4).filter(|&i| f.retention_auto[i]).map(|i| CATEGORIES[i]).collect();
+    let ret: Vec<&str> = (0..3).filter(|&i| f.retention_auto[i]).map(|i| CATEGORIES[i]).collect();
     let _ = writeln!(out, "auto.retention={}", ret.join(","));
     let _ = writeln!(out, "auto.total={}", u8::from(f.total_auto));
     if let Some(i) = f.interval_ms {
@@ -235,10 +235,10 @@ pub fn parse(text: &[u8]) -> Facts {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Settings {
-    /// `[retention]` raw, 1m, 15m, jobs, in seconds
-    pub retention: [Option<i64>; 4],
-    /// `[budget]` raw, 1m, 15m, jobs: Some(None) removes the budget
-    pub budget: [Option<Option<u64>>; 4],
+    /// `[retention]` raw, 1m, 15m, in seconds
+    pub retention: [Option<i64>; 3],
+    /// `[budget]` raw, 1m, 15m: Some(None) removes the budget
+    pub budget: [Option<Option<u64>>; 3],
     /// `[budget] total`: Some(None) is no limit ("off"); ignored when
     /// `total_auto`
     pub total: Option<Option<u64>>,
@@ -247,10 +247,10 @@ pub struct Settings {
     pub total_auto: bool,
     /// mark these budgets `# auto` in the config file (a planner chose
     /// them); applies to the budgets set here
-    pub auto: [bool; 4],
+    pub auto: [bool; 3],
     /// mark these retentions `# auto` (the planner's: the daemon replans
     /// them); applies to the retentions set here
-    pub retention_auto: [bool; 4],
+    pub retention_auto: [bool; 3],
 }
 
 /// Longest `u` payload a daemon reads.
@@ -278,7 +278,7 @@ pub fn set_frame(b: &mut Vec<u8>, s: &Settings) {
         let _ = writeln!(t, "budget.total={}", size(v));
     }
     for (key, marks) in [("auto", s.auto), ("auto.retention", s.retention_auto)] {
-        let names: Vec<&str> = (0..4).filter(|&i| marks[i]).map(|i| CATEGORIES[i]).collect();
+        let names: Vec<&str> = (0..3).filter(|&i| marks[i]).map(|i| CATEGORIES[i]).collect();
         if !names.is_empty() {
             let _ = writeln!(t, "{key}={}", names.join(","));
         }
@@ -354,8 +354,8 @@ mod tests {
         f.categories[0] = Category { bytes: 10, per_day: Some(3), retention: 2_592_000, budget: Some(1 << 20), files: 2 };
         f.categories[2] = Category { bytes: 5, per_day: None, retention: 315_360_000, budget: None, files: 1 };
         f.total = Category { bytes: 15, per_day: Some(3), retention: 0, budget: Some(1 << 30), files: 3 };
-        f.auto = [true, false, true, false];
-        f.retention_auto = [false, true, true, true];
+        f.auto = [true, false, true];
+        f.retention_auto = [false, true, true];
         f.total_auto = true;
         f.interval_ms = Some(2000);
         f.files = vec![File { category: 0, start: 1, end: 3601, size: 4, keep: false }, File { category: 2, start: 7, end: 9, size: 5, keep: true }];
@@ -365,38 +365,38 @@ mod tests {
             t.contains("\nstore.raw=10,3,2592000,1048576,2\n")
                 && t.contains("\nstore.total=15,3,,1073741824,3\n")
                 && t.contains("\nauto=raw,15m\n")
-                && t.contains("\nauto.retention=1m,15m,jobs\nauto.total=1\ninterval_ms=2000\n"),
+                && t.contains("\nauto.retention=1m,15m\nauto.total=1\ninterval_ms=2000\n"),
             "{t}"
         );
         assert_eq!(parse(t.as_bytes()), f);
-        let extra = format!("{t}future=1\nfile=raw,x,1,2,0\nfile=nope,1,2,3,0\nfile=raw,1\nstore.agents=1,2,3,4,5\n");
+        let extra = format!("{t}future=1\nfile=raw,x,1,2,0\nfile=nope,1,2,3,0\nfile=raw,1\nstore.extra=1,2,3,4,5\n");
         assert_eq!(parse(extra.as_bytes()), f);
         assert_eq!(parse(b"").now, 0);
     }
 
     #[test]
     fn settings_round_trip_and_reject_nonsense() {
-        let mut s = Settings { retention: [Some(86400), None, None, Some(7 * 86400)], ..Settings::default() };
-        s.budget = [Some(Some(5 << 20)), Some(None), None, None];
+        let mut s = Settings { retention: [Some(86400), None, Some(7 * 86400)], ..Settings::default() };
+        s.budget = [Some(Some(5 << 20)), Some(None), None];
         s.total = Some(None);
-        s.auto = [true, false, false, false];
+        s.auto = [true, false, false];
         let mut b = Vec::new();
         set_frame(&mut b, &s);
         assert_eq!(b[4], crate::req::SET_STORAGE);
         let text = std::str::from_utf8(&b[5..]).unwrap();
-        assert_eq!(text, "retention.raw=86400\nretention.jobs=604800\nbudget.raw=5242880\nbudget.1m=off\nbudget.total=off\nauto=raw\n");
+        assert_eq!(text, "retention.raw=86400\nretention.15m=604800\nbudget.raw=5242880\nbudget.1m=off\nbudget.total=off\nauto=raw\n");
         assert_eq!(decode_set(&b[5..]).unwrap(), s);
         assert_eq!(decode_set(b"").unwrap(), Settings::default());
         // 0 is a retention the config file takes
         assert_eq!(decode_set(b"retention.raw=0").unwrap().retention[0], Some(0));
         for bad in
-            [&b"retention.raw=-5"[..], b"retention.agents=5", b"budget.raw=lots", b"budget.raw=2000000000000000000", b"what=1", b"x", b"auto=wal", b"\xff"]
+            [&b"retention.raw=-5"[..], b"retention.other=5", b"budget.raw=lots", b"budget.raw=2000000000000000000", b"what=1", b"x", b"auto=wal", b"\xff"]
         {
             assert!(decode_set(bad).is_err(), "{}", String::from_utf8_lossy(bad));
         }
         assert!(decode_set(&vec![b'\n'; MAX_SET + 1]).is_err());
         // "auto" total and retention marks
-        let mut a = Settings { total_auto: true, total: Some(None), retention: [Some(400 * 86400), None, None, None], ..Settings::default() };
+        let mut a = Settings { total_auto: true, total: Some(None), retention: [Some(400 * 86400), None, None], ..Settings::default() };
         a.retention_auto[0] = true;
         let mut b = Vec::new();
         set_frame(&mut b, &a);

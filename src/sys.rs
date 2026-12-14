@@ -129,36 +129,6 @@ pub fn poll(fds: &mut [PollFd], timeout_ms: i32) -> i32 {
 #[cfg(unix)]
 pub use std::os::unix::fs::{FileExt, MetadataExt};
 
-/// (device, inode) of an open file: its identity, which replacing it under
-/// the same name (a rename over it) changes. Windows: (volume serial
-/// number, file index). On Unix the file's `Metadata` has them
-/// (`dev()`, `ino()`): no call of its own there.
-#[cfg(windows)]
-pub fn file_id_of(f: &fs::File) -> io::Result<(u64, u64)> {
-    crate::win::file_id(f)
-}
-
-/// The identity by path (Windows opens it for attributes only, sharing
-/// everything, so a writer or a rename is never blocked).
-#[cfg(any(windows, test))]
-pub fn file_id(p: &Path) -> io::Result<(u64, u64)> {
-    #[cfg(unix)]
-    {
-        let m = fs::metadata(p)?;
-        Ok((m.dev(), m.ino()))
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        let f = fs::OpenOptions::new()
-            .access_mode(0)
-            .share_mode(crate::win::ffi::FILE_SHARE_READ | crate::win::ffi::FILE_SHARE_WRITE | crate::win::ffi::FILE_SHARE_DELETE)
-            .custom_flags(crate::win::ffi::FILE_FLAG_BACKUP_SEMANTICS)
-            .open(p)?;
-        crate::win::file_id(&f)
-    }
-}
-
 #[cfg(windows)]
 pub trait MetadataExt {
     fn ino(&self) -> u64;
@@ -166,7 +136,6 @@ pub trait MetadataExt {
     fn mtime_nsec(&self) -> i64;
     fn ctime(&self) -> i64;
     fn ctime_nsec(&self) -> i64;
-    fn nlink(&self) -> u64;
     fn size(&self) -> u64;
 }
 
@@ -187,9 +156,6 @@ impl MetadataExt for fs::Metadata {
     fn ctime_nsec(&self) -> i64 {
         self.mtime_nsec()
     }
-    fn nlink(&self) -> u64 {
-        1
-    }
     fn size(&self) -> u64 {
         self.len()
     }
@@ -200,20 +166,6 @@ impl MetadataExt for fs::Metadata {
 #[cfg(windows)]
 pub trait FileExt {
     fn read_at(&self, buf: &mut [u8], off: u64) -> io::Result<usize>;
-    fn read_exact_at(&self, mut buf: &mut [u8], mut off: u64) -> io::Result<()> {
-        while !buf.is_empty() {
-            match self.read_at(buf, off) {
-                Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "failed to fill whole buffer")),
-                Ok(n) => {
-                    buf = &mut buf[n..];
-                    off += n as u64;
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
-    }
 }
 
 #[cfg(windows)]
@@ -270,11 +222,6 @@ pub fn mono_ns() -> u64 {
     crate::win::mono_ns()
 }
 
-#[cfg(windows)]
-pub fn thread_cpu_ns() -> u64 {
-    crate::win::thread_cpu_ns()
-}
-
 #[cfg(unix)]
 fn clock_ns(clock: libc::clockid_t) -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
@@ -289,7 +236,7 @@ pub fn mono_ns() -> u64 {
 }
 
 /// CPU time of the calling thread in ns (for per-phase profiles).
-#[cfg(unix)]
+#[cfg(all(unix, any(target_os = "macos", test)))]
 pub fn thread_cpu_ns() -> u64 {
     clock_ns(libc::CLOCK_THREAD_CPUTIME_ID)
 }
@@ -383,8 +330,7 @@ impl ProcDir {
         std::ptr::NonNull::new(dir).map(|dir| ProcDir { dir })
     }
 
-    /// The directory's fd, for openat (valid while self lives; None if
-    /// the platform has none).
+    #[cfg(test)]
     pub fn fd(&self) -> Option<RawFd> {
         // SAFETY: dir is a live DIR* until drop.
         let fd = unsafe { libc::dirfd(self.dir.as_ptr()) };
@@ -661,25 +607,6 @@ pub fn hostname() -> String {
 /// every IPv4 address of this machine's interfaces, in getifaddrs order.
 #[cfg(unix)]
 pub fn for_each_ipv4(mut f: impl FnMut(&std::ffi::CStr, [u8; 4])) {
-    for_each_ipv4_net(|name, a, _| f(name, a));
-}
-
-/// Every IPv4 address of this machine's interfaces with its netmask.
-#[cfg(unix)]
-pub fn ipv4_nets() -> Vec<(std::net::Ipv4Addr, std::net::Ipv4Addr)> {
-    let mut out = Vec::new();
-    for_each_ipv4_net(|_, a, m| out.push((a.into(), m.into())));
-    out
-}
-
-#[cfg(windows)]
-pub fn ipv4_nets() -> Vec<(std::net::Ipv4Addr, std::net::Ipv4Addr)> {
-    crate::win::ipv4_nets()
-}
-
-/// for_each_ipv4 with each address's netmask (all ones when there is none).
-#[cfg(unix)]
-fn for_each_ipv4_net(mut f: impl FnMut(&std::ffi::CStr, [u8; 4], [u8; 4])) {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills `head` with a list we free below.
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
@@ -699,10 +626,8 @@ fn for_each_ipv4_net(mut f: impl FnMut(&std::ffi::CStr, [u8; 4], [u8; 4])) {
             continue;
         }
         let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
-        // SAFETY: a non-null ifa_netmask of an AF_INET address is a sockaddr_in.
-        let mask = if ifa.ifa_netmask.is_null() { [255; 4] } else { unsafe { &*(ifa.ifa_netmask as *const libc::sockaddr_in) }.sin_addr.s_addr.to_ne_bytes() };
         // SAFETY: ifa_name is a NUL-terminated C string.
-        f(unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }, sin.sin_addr.s_addr.to_ne_bytes(), mask);
+        f(unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }, sin.sin_addr.s_addr.to_ne_bytes());
     }
     // SAFETY: head came from getifaddrs and is freed once.
     unsafe { libc::freeifaddrs(head) };

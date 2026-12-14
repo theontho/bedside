@@ -26,8 +26,6 @@ pub(super) struct HostCache {
     h_ram: Hist,
     h_rx: Hist,
     h_tx: Hist,
-    jobs: jobsview::Feed,
-    agents: Option<crate::proto::agents::Agents>,
     panels: panels::PanelData,
 }
 
@@ -52,8 +50,6 @@ impl<'c> State<'c> {
             h_ram: self.h_ram.clone(),
             h_rx: self.h_rx.clone(),
             h_tx: self.h_tx.clone(),
-            jobs: std::mem::take(&mut self.jobs.feed),
-            agents: self.agents.answer.take(),
             panels: self.pv.take_data(),
         }));
     }
@@ -77,12 +73,6 @@ impl<'c> State<'c> {
         self.h_ram = hc.h_ram;
         self.h_rx = hc.h_rx;
         self.h_tx = hc.h_tx;
-        if hc.jobs.have() {
-            self.jobs.restore(hc.jobs, hc.saved);
-        }
-        if let Some(a) = hc.agents {
-            self.agents.restore(a, hc.saved);
-        }
         self.pv.restore_data(hc.panels);
         Some(hc.saved)
     }
@@ -94,11 +84,8 @@ impl<'c> State<'c> {
     pub(super) fn switch_state(&mut self) -> Option<i64> {
         let shown = self.info.get("host").is_some().then(|| self.box_opts(self.has_power()));
         self.save_host();
-        self.jobs.reset();
-        self.agents.reset();
         self.ports.reset();
         self.pv.reset();
-        self.alerts.reset();
         let since = self.restore_host(self.host_i);
         self.cached_at = since.unwrap_or(0);
         if since.is_none() {
@@ -235,10 +222,6 @@ impl<'c> State<'c> {
         let (addr, token) = (self.hosts[self.host_i].addr.clone(), self.hosts[self.host_i].token.clone());
         self.auth_err = None;
         self.version_err = None;
-        // found on the network, wants a token, has none: not connected
-        if self.no_token.contains(&self.host_i) {
-            return self.auth_failed("found on the network with no token; its fleet card says how to add one".into());
-        }
         match crate::auth::open(&addr, &token, 3000) {
             Ok(cn) => {
                 self.connected(cn, retry);
@@ -418,26 +401,15 @@ impl<'c> State<'c> {
                         self.prefill_step();
                     }
                 }
-                resp::JOBS => self.jobs.on_jobs(&p),
-                resp::AGENTS => self.agents.on_agents(&p, self.look.opts().agent_days),
-                // one job's series (`k`): its tier says so
-                resp::COMPACT if history_tier(&p) == Some(b"job") => {
-                    if let Ok(f) = proto::decode_history(&p) {
-                        self.jobs.on_series(&f);
-                    }
-                }
                 resp::COMPACT if self.prefill.as_ref().is_some_and(|pf| pf.sent) => self.prefill_answer(&p),
                 resp::COMPACT => self.on_result(&p),
                 resp::LISTENING => self.ports.on_ports(&p),
-                // `k` to a daemon without job tracking
-                resp::ERR if p == b"NoJobs" => self.jobs.on_series_error(),
                 // `t` that the daemon could not answer (no socket table)
                 resp::ERR if self.ports.pending && (p == b"Sys" || p == b"UnknownRequest") => self.ports.on_error(&p),
                 // the history query failed: go on without it
                 resp::ERR if self.prefill.as_ref().is_some_and(|pf| pf.sent) => self.end_prefill(),
                 proto::resp::PROCS => self.pv.on_procs(&p),
                 proto::resp::SENSORS => self.pv.on_sensors(&p),
-                proto::resp::ALERTS => self.alerts.on_alerts(&p),
                 proto::resp::CHANGES => self.on_changes(&p),
                 _ => {}
             }
@@ -517,13 +489,6 @@ impl App<'_> {
         if !self.st.tty {
             return self.st.connect_host();
         }
-        if self.st.no_token.contains(&self.st.host_i) {
-            // refused here: drop a connection still opening for another host
-            self.opening = None;
-            self.st.connecting = false;
-            self.st.prefill = None;
-            return self.st.connect_host();
-        }
         self.st.conn = None;
         self.st.prefill = None;
         let retry = self.st.is_retry();
@@ -588,10 +553,3 @@ pub(super) struct Prefill {
 /// incomplete one ("connecting", "loading") is shown: a host that answers
 /// sooner goes straight from the previous screen to its full one.
 const SETTLE_NS: u64 = 100_000_000;
-
-/// The tier of a history answer (`C`), from its head: i64 start, u32
-/// step, u32 buckets, str16 tier.
-pub(super) fn history_tier(p: &[u8]) -> Option<&[u8]> {
-    let n = u16::from_le_bytes(p.get(16..18)?.try_into().ok()?) as usize;
-    p.get(18..18 + n)
-}

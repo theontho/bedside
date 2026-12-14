@@ -1,1 +1,1 @@
-{"type":"user","message":{"role":"user","content":"x"},"cwd":"/home/u/proj"}
+{"a": [1, 2.5, -3e2, true, null], "b": "x\"é\né😀😀", "c": {}}

@@ -1,4 +1,4 @@
-//! `bedside summary`, `bedside jobs` and `bedside export`.
+//! `bedside summary` and `bedside export`.
 //!
 //! Data comes from the daemon (local socket, or `--host` name/address), which
 //! includes the open hour; without a daemon the local chunk files and the
@@ -38,7 +38,7 @@ pub struct Source<'a> {
     /// its tiers, or a host's copy in the collector's store
     root: std::path::PathBuf,
     tiers: store::Tiers,
-    /// reading a host's collector copy (no agents or jobs there)
+    /// reading a host's collector copy
     copy: bool,
 }
 
@@ -113,7 +113,7 @@ impl<'a> Source<'a> {
                 let wal = crate::db::Db::read_wal(&cfg.data_dir, cfg.tiers);
                 #[cfg(feature = "storage")]
                 let names = local_names(&cfg.data_dir, wal.as_ref().map(|(_, r)| r));
-                // no files to read: only the agents and jobs answers work
+                // no files to read
                 #[cfg(not(feature = "storage"))]
                 let names = Vec::new();
                 Ok(Source {
@@ -207,58 +207,21 @@ impl<'a> Source<'a> {
         Ok(RFrame::from_result(&res))
     }
 
-    pub fn jobs_json(&mut self, since: i64) -> io::Result<String> {
-        self.not_copy("jobs")?;
-        if let Some(cn) = &mut self.conn {
-            let mut b = Vec::new();
-            proto::jobs_frame(&mut b, since, 0);
-            return Ok(String::from_utf8_lossy(&cn.request(&b, resp::JOBS, proto::ms(30_000))?).into_owned());
-        }
-        let mut out = String::from("{\"live\":[],\"done\":[");
-        crate::features::jobs_offline_summaries(&self.cfg.data_dir.join("jobs"), since, &mut out);
-        out.push_str("]}");
-        Ok(out)
-    }
-
     /// The zone days and times are shown in (`--tz`): for `host`, the
     /// host's (its info's `tz`, else its offset; this machine's without a
     /// daemon or from a daemon that does not say).
     pub fn zone(&self) -> Zone {
-        match crate::agentzone::view() {
-            crate::agentzone::View::Zone(z) => z,
-            crate::agentzone::View::Host if self.conn.is_some() => {
+        match crate::tz::view() {
+            crate::tz::View::Zone(z) => z,
+            crate::tz::View::Host if self.conn.is_some() => {
                 Zone::of_host(self.get("tz"), self.get("tz_offset").and_then(|o| o.trim().parse().ok())).unwrap_or(Zone::Local)
             }
-            crate::agentzone::View::Host => Zone::Local,
+            crate::tz::View::Host => Zone::Local,
         }
-    }
-
-    /// The `g` answer (JSON) to `req`; without a daemon, from the agents'
-    /// files.
-    pub fn agents_request(&mut self, req: &proto::usage::AgentsRequest) -> io::Result<String> {
-        self.not_copy("agents")?;
-        let supported = self.get("agents").is_some();
-        if let Some(cn) = &mut self.conn {
-            if !supported {
-                elog!("{}", crate::features::agents_off_msg());
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "NoAgents"));
-            }
-            let mut b = Vec::new();
-            proto::usage::request_frame(&mut b, req);
-            return Ok(String::from_utf8_lossy(&cn.request(&b, resp::AGENTS, proto::ms(30_000))?).into_owned());
-        }
-        Ok(crate::features::agents_offline_answer(&self.cfg.data_dir, sys::now(), req))
-    }
-
-    /// The `g` answer (JSON); without a daemon, the per-day table from the
-    /// state file.
-    pub fn agents_json(&mut self, since: i64, flags: u8) -> io::Result<String> {
-        self.agents_request(&proto::usage::AgentsRequest::new(since, flags, 0))
     }
 
     /// Without a daemon the history is in the files, which a build without
-    /// storage cannot read: Err (reported) for any metrics query then. The
-    /// agents and jobs answers do not need it.
+    /// storage cannot read: Err (reported) for any metrics query then.
     fn files_readable(&self) -> io::Result<()> {
         if cfg!(feature = "storage") {
             return Ok(());
@@ -276,15 +239,6 @@ impl<'a> Source<'a> {
             return self.interval;
         }
         store::pick_tier(&self.tiers, start, 60, sys::now()).interval.max(self.interval)
-    }
-
-    /// A collector copy holds the metrics only.
-    pub(crate) fn not_copy(&self, what: &str) -> io::Result<()> {
-        if !self.copy {
-            return Ok(());
-        }
-        elog!("{}: the collector keeps no {what}, only the metrics", self.label);
-        Err(io::Error::new(io::ErrorKind::NotFound, "NoCopy"))
     }
 
     fn is_remote(&self) -> bool {
@@ -326,11 +280,7 @@ pub fn pick_step(interval: u32, span: i64, cap: i64) -> u32 {
     if step > 60 { step.div_ceil(60) * 60 } else { step.div_ceil(interval) * interval }
 }
 
-pub(crate) fn parse_since(arg: Option<&str>, default: &str) -> io::Result<i64> {
-    since_at(arg.unwrap_or(default), sys::now(), &Zone::Local).map_err(bad_args)
-}
-
-/// `parse_since` with a date or time of day read in `z` (`--tz`).
+/// Parse `--since` with a date or time of day read in `z` (`--tz`).
 pub(crate) fn parse_since_in(arg: Option<&str>, default: &str, z: &Zone) -> io::Result<i64> {
     since_at(arg.unwrap_or(default), sys::now(), z).map_err(bad_args)
 }
@@ -699,18 +649,6 @@ fn compute_stats(s: &RSeries, thresholds: &[Threshold]) -> Option<Stats> {
     acc.finish()
 }
 
-/// Series used for coding-agent totals (tokens per minute, cost per hour):
-/// in, out, cache read, cache write, reasoning, USD.
-const AGENT_SERIES: [&str; 6] = ["tok.in", "tok.out", "tok.cache_r", "tok.cache_w", "tok.reason", "tok.cost"];
-
-/// Accumulate one coding-agent rate series into its total over the range.
-fn agent_series_total(s: &impl Buckets, k: usize, interval: u32) -> f64 {
-    let iv = interval.max(1) as f64;
-    let per = if k == 5 { 3600.0 } else { 60.0 };
-    let scale = s.scale() as f64;
-    s.data().map(|(_, avg, _, w)| (avg as f64 / scale) * w * iv / per).sum()
-}
-
 /// Series of the hour-of-day breakdown.
 const HOURLY: [&str; 3] = ["cpu", "load1", "mem.used"];
 
@@ -842,9 +780,6 @@ struct SummaryAcc<'a> {
     nb_total: u64,
     hourly_idxs: [Option<usize>; 3],
     hour_sums: [[(f64, f64); 24]; 3],
-    /// positions of AGENT_SERIES (when the host has them)
-    agent_idxs: Option<[Option<usize>; 6]>,
-    ag_totals: [f64; 6],
     wall_plan: Option<energy::WallPlan>,
     energy_idxs: Vec<usize>,
     energy: EnergyAcc,
@@ -870,13 +805,6 @@ impl SummaryAcc<'_> {
                 }
             }
         }
-        if let Some(idxs) = &self.agent_idxs {
-            for (k, idx) in idxs.iter().enumerate() {
-                if let Some(si) = idx {
-                    self.ag_totals[k] += agent_series_total(&series[*si], k, self.interval);
-                }
-            }
-        }
         if let Some(plan) = &self.wall_plan {
             self.energy.feed(plan, series, &self.energy_idxs, nb, self.interval, self.step);
         }
@@ -895,8 +823,6 @@ struct Summary {
     coverage: f64,
     stats: Vec<Stats>,
     energy: EnergyStats,
-    /// totals of AGENT_SERIES over the range (None: the host records none)
-    agents: Option<[f64; 6]>,
     /// mean by local hour of day of the HOURLY series the host has
     hours: Vec<(&'static str, [Option<f64>; 24])>,
     price: Option<f64>,
@@ -919,18 +845,10 @@ fn compute_summary(src: &mut Source, thresholds: &[Threshold], start_raw: i64, n
     let start = start_raw - start_raw.rem_euclid(step as i64);
     let wanted_names: Vec<String> = src.names.iter().filter(|n| wanted(n)).cloned().collect();
     let energy_inputs = energy::inputs(&src.names);
-    let has_agents = src.names.iter().any(|n| n == "tok.in");
     let mut query_names: Vec<&str> = wanted_names.iter().map(String::as_str).collect();
     for inp in &energy_inputs {
         if !query_names.contains(&inp.as_str()) {
             query_names.push(inp.as_str());
-        }
-    }
-    if has_agents {
-        for &a in &AGENT_SERIES {
-            if !query_names.contains(&a) {
-                query_names.push(a);
-            }
         }
     }
     let interval = src.interval;
@@ -958,8 +876,6 @@ fn compute_summary(src: &mut Source, thresholds: &[Threshold], start_raw: i64, n
         nb_total: 0,
         hourly_idxs: std::array::from_fn(|k| wanted_names.iter().position(|n| n == HOURLY[k])),
         hour_sums: [[(0.0, 0.0); 24]; 3],
-        agent_idxs: has_agents.then(|| std::array::from_fn(|k| query_names.iter().position(|&n| n == AGENT_SERIES[k]))),
-        ag_totals: [0.0; 6],
         energy: EnergyAcc { ws: Vec::with_capacity(if wall_plan.is_some() { est_nb } else { 0 }), ..EnergyAcc::default() },
         wall_plan,
         energy_idxs,
@@ -1027,9 +943,6 @@ fn compute_summary(src: &mut Source, thresholds: &[Threshold], start_raw: i64, n
                         hours.push((HOURLY[k], hs));
                     }
                 }
-                if has_agents && let Some(k) = AGENT_SERIES.iter().position(|a| *a == s.name) {
-                    acc.ag_totals[k] = agent_series_total(&s, k, interval);
-                }
                 if let Some(pos) = energy_inputs.iter().position(|e| e == &s.name) {
                     energy_series[pos] = Some(s);
                 }
@@ -1049,7 +962,6 @@ fn compute_summary(src: &mut Source, thresholds: &[Threshold], start_raw: i64, n
         coverage,
         stats,
         energy: es,
-        agents: has_agents.then_some(acc.ag_totals),
         hours,
         price: src.num("price_per_kwh"),
         currency: src.get("currency").unwrap_or("$").to_string(),
@@ -1059,7 +971,7 @@ fn compute_summary(src: &mut Source, thresholds: &[Threshold], start_raw: i64, n
 
 /// `summary --json`: `thresholds` are the [thresholds] entries in effect.
 fn summary_json(s: &Summary, thresholds: &[Threshold]) -> String {
-    let Summary { label, start, end, step, tier, coverage, stats, energy: es, agents: ag, hours, price, currency: cur, tz } = s;
+    let Summary { label, start, end, step, tier, coverage, stats, energy: es, hours, price, currency: cur, tz } = s;
     let price = *price;
     let mut o = String::new();
     let _ = write!(
@@ -1103,25 +1015,6 @@ fn summary_json(s: &Summary, thresholds: &[Threshold]) -> String {
     o.push_str(",\"idle_cost_year\":");
     json_num(&mut o, es.idle_w.zip(price).map(|(w, p)| w * 8.766 * p));
     let _ = write!(o, ",\"method\":{}}}", json::quote(es.method.map_or("none", |m| m.tag())));
-    // coding-agent tokens from the per-minute series (null: none recorded)
-    o.push_str(",\"agents\":");
-    match &ag {
-        Some(a) => {
-            let _ = write!(
-                o,
-                "{{\"tokens\":{:.0},\"in\":{:.0},\"out\":{:.0},\"cache_r\":{:.0},\"cache_w\":{:.0},\"reason\":{:.0},\"cost_usd\":",
-                a[0] + a[1] + a[2] + a[3],
-                a[0],
-                a[1],
-                a[2],
-                a[3],
-                a[4]
-            );
-            json_num(&mut o, Some(a[5]));
-            o.push('}');
-        }
-        None => o.push_str("null"),
-    }
     // local hour of day -> mean, 24 entries each (null = no data)
     o.push_str(",\"by_hour\":{");
     for (k, (name, hs)) in hours.iter().enumerate() {
@@ -1153,7 +1046,7 @@ fn summary_json(s: &Summary, thresholds: &[Threshold]) -> String {
 
 /// `summary` as text.
 fn summary_text(s: &Summary) -> String {
-    let Summary { label, start, end, step, tier, coverage, stats, energy: es, agents: ag, hours, price, currency: cur, tz } = s;
+    let Summary { label, start, end, step, tier, coverage, stats, energy: es, hours, price, currency: cur, tz } = s;
     let price = *price;
     let mut o = String::new();
     let zone = if matches!(tz, Zone::Local) { String::new() } else { format!(" ({})", tz.label()) };
@@ -1182,19 +1075,6 @@ fn summary_text(s: &Summary) -> String {
             }
         }
         None => o.push_str("energy   no power series recorded\n"),
-    }
-    if let Some(a) = ag {
-        use crate::textfmt::count;
-        let _ = writeln!(
-            o,
-            "agents   {} tokens (in {} · out {} · cache read {} · cache write {})  ·  est. ${:.2}",
-            count(a[0] + a[1] + a[2] + a[3]),
-            count(a[0]),
-            count(a[1]),
-            count(a[2]),
-            count(a[3]),
-            a[5]
-        );
     }
     hour_table(&mut o, hours, &if matches!(tz, Zone::Local) { "local".to_string() } else { tz.label() });
     o
@@ -1261,157 +1141,6 @@ pub(crate) fn write_out(s: &str) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         r => r,
     }
-}
-
-// ---------------------------------------------------------------- jobs
-
-#[derive(Default)]
-struct JobRow {
-    key: String,
-    count: usize,
-    live: usize,
-    wall: f64,
-    res_core_s: f64,
-    used_core_s: f64,
-    p95_max: f64,
-    mem_peak: f64,
-    res_mem: f64,
-    vram_peak: f64,
-    gpu_s: f64,
-    wh: f64,
-    last_end: f64,
-}
-
-/// Hours up to two days ("47h59m"), then days.
-fn dur(s: f64) -> String {
-    crate::textfmt::Dur { s: s.max(0.0) as u64, secs: true, days_from: 2 * 86400 }.to_string()
-}
-
-pub fn jobs(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&str>, as_json: bool) -> io::Result<()> {
-    let since = parse_since(since, "7d")?;
-    let mut src = Source::open(cfg, host)?;
-    let text = src.jobs_json(since)?;
-    if as_json && by.is_none() {
-        return write_out(&format!("{text}\n"));
-    }
-    let key_field = match by {
-        None => None,
-        Some(b @ ("label" | "as" | "repo")) => Some(b),
-        Some("agent" | "requester") => Some("as"),
-        Some(_) => return Err(bad_args("--by takes label, as (requester) or repo".into())),
-    };
-    // the reply comes from the socket or the network: anything but an
-    // object is Corrupt
-    let v = crate::proto::jobs::parse(text.as_bytes()).map_err(io::Error::from)?;
-    let mut rows: Vec<JobRow> = Vec::new();
-    let now = sys::now() as f64;
-    for (live, m) in v.live.iter().map(|m| (true, m)).chain(v.done.iter().map(|m| (false, m))) {
-        let key = match key_field {
-            Some("label") => m.label.as_str(),
-            Some("as") => m.requester.as_str(),
-            Some(_) => m.repo.as_str(),
-            None => m.lease.as_str(),
-        };
-        let idx = match key_field.and_then(|_| rows.iter().position(|r| r.key == key)) {
-            Some(i) => i,
-            None => {
-                let k = if key_field.is_none() && !m.label.is_empty() { m.label.as_str() } else { key };
-                rows.push(JobRow { key: k.to_string(), ..Default::default() });
-                rows.len() - 1
-            }
-        };
-        let r = &mut rows[idx];
-        let wall = m.wall;
-        r.count += 1;
-        if live {
-            r.live += 1;
-        }
-        r.wall += wall;
-        r.res_core_s += m.res_cores * wall;
-        r.used_core_s += m.cores_avg * wall;
-        r.p95_max = r.p95_max.max(m.cores_p95);
-        r.mem_peak = r.mem_peak.max(m.mem_peak as f64);
-        r.res_mem = r.res_mem.max(m.res_mem as f64);
-        r.vram_peak = r.vram_peak.max(m.vram_peak.unwrap_or(0) as f64);
-        r.gpu_s += m.gpu_active_s.unwrap_or(0.0);
-        r.wh += m.e_wh;
-        r.last_end = r.last_end.max(m.end.map_or(now, |e| e as f64));
-    }
-    rows.sort_by(|x, y| y.wh.total_cmp(&x.wh));
-    let price = src.num("price_per_kwh");
-    let cur = src.get("currency").unwrap_or("$").to_string();
-    let mut o = String::new();
-    if as_json {
-        o.push('[');
-        for (i, r) in rows.iter().enumerate() {
-            if i > 0 {
-                o.push(',');
-            }
-            let _ = write!(
-                o,
-                "{{\"key\":{},\"jobs\":{},\"live\":{},\"wall_s\":{:.0},\"reserved_core_h\":{:.2},\"used_core_h\":{:.2},\"cores_p95_max\":{:.2},\"mem_peak\":{:.0},\"res_mem\":{:.0},\"vram_peak\":{:.0},\"gpu_active_s\":{:.0},\"wh\":{:.2},\"cost\":",
-                json::quote(&r.key),
-                r.count,
-                r.live,
-                r.wall,
-                r.res_core_s / 3600.0,
-                r.used_core_s / 3600.0,
-                r.p95_max,
-                r.mem_peak,
-                r.res_mem,
-                r.vram_peak,
-                r.gpu_s,
-                r.wh
-            );
-            json_num(&mut o, price.map(|p| r.wh / 1000.0 * p));
-            o.push('}');
-        }
-        o.push_str("]\n");
-        return write_out(&o);
-    }
-    let _ = writeln!(o, "{}  ·  jobs since {}{}\n", src.label, sys::fmt_local(since), if src.is_remote() { "" } else { " (finished jobs only)" });
-    let _ = writeln!(
-        o,
-        "{:<30} {:>4} {:>8} {:>13} {:>5} {:>15} {:>7} {:>6} {:>9} {:>8}",
-        key_field.unwrap_or("job"),
-        "n",
-        "wall",
-        "core-h used/res",
-        "p95",
-        "mem peak/res",
-        "vram",
-        "gpu-h",
-        "energy",
-        "cost"
-    );
-    for r in &rows {
-        job_row(&mut o, r, price, &cur);
-    }
-    if rows.is_empty() {
-        o.push_str(crate::features::jobs_empty_note(&v, src.get("jobs")));
-        o.push('\n');
-    }
-    write_out(&o)
-}
-
-/// One line of the `jobs` table.
-fn job_row(o: &mut String, r: &JobRow, price: Option<f64>, cur: &str) {
-    let key = if r.key.is_empty() { "(none)" } else { sys::str_prefix(&r.key, 30) };
-    let mem =
-        format!("{}/{}", crate::textfmt::human_bytes(r.mem_peak.max(0.0)), if r.res_mem > 0.0 { crate::textfmt::human_bytes(r.res_mem) } else { "-".into() });
-    let _ = writeln!(
-        o,
-        "{key:<30} {:>4} {:>8} {:>13} {:>5.1} {mem:>15} {:>7} {:>6.1} {:>9} {:>8}{}",
-        r.count,
-        dur(r.wall),
-        format!("{:.1}/{:.1}", r.used_core_s / 3600.0, r.res_core_s / 3600.0),
-        r.p95_max,
-        if r.vram_peak > 0.0 { crate::textfmt::human_bytes(r.vram_peak) } else { "-".into() },
-        r.gpu_s / 3600.0,
-        format!("{:.1}Wh", r.wh),
-        price.map_or("-".into(), |p| format!("{cur}{:.4}", r.wh / 1000.0 * p)),
-        if r.live > 0 { "  (running)" } else { "" }
-    );
 }
 
 // ---------------------------------------------------------------- export
@@ -2100,11 +1829,7 @@ mod tests {
         assert_eq!(pick_step(2, 3 * 86400, 100_000), 4);
     }
     #[test]
-    fn durations_and_truncate() {
-        assert_eq!(dur(65.0), "1m05s");
-        assert_eq!(dur(7200.0), "2h00m");
-        assert_eq!(dur(90000.0), "25h00m");
-        assert_eq!(dur(3.0 * 86400.0), "3d00h");
+    fn truncate_on_char_boundary() {
         assert_eq!(sys::str_prefix("héllo", 2), "h");
     }
     #[test]
@@ -2118,25 +1843,6 @@ mod tests {
         assert_eq!(remote_interval(Some(2.0)), 2);
         // regression: span + cap - 1 overflowed
         assert_eq!(pick_step(1, i64::MAX, 50_000), 365 * 86400);
-        assert_eq!(dur(-1e300), "0m00s");
-        assert_eq!(dur(f64::NAN), "0m00s");
-    }
-    #[test]
-    fn jobs_table_row() {
-        let r = JobRow {
-            key: "steer-collect".into(),
-            count: 1,
-            used_core_s: 0.1 * 3600.0,
-            res_core_s: 0.25 * 3600.0,
-            p95_max: 0.25,
-            wh: 0.25,
-            ..Default::default()
-        };
-        let mut o = String::new();
-        job_row(&mut o, &r, Some(0.125), "$");
-        assert!(o.contains(" 0.1/0.2 "), "{o}");
-        assert!(o.contains("  0.2 "), "{o}");
-        assert!(o.contains("0.2Wh"), "{o}");
     }
 
     fn series_of(name: &str, scale: u32, vals: &[Option<i32>]) -> RSeries {
@@ -2242,8 +1948,8 @@ mod tests {
 
     /// An hour of 1 s samples, sealed into chunk files, read without a
     /// daemon: `cpu` 20 % for half an hour, then 60 % with its last six
-    /// minutes missing; a 100 W plug; 60 input tokens a minute at $2 an
-    /// hour; a per-core series. Returns the data dir and the hour.
+    /// minutes missing; 100 W system power; load1; a per-core series.
+    /// Returns the data dir and the hour.
     #[cfg(feature = "storage")]
     fn hour_of_data() -> (crate::store::TmpDir, i64) {
         use crate::codec::MISSING;
@@ -2254,7 +1960,7 @@ mod tests {
         let mut db = Db::new(&data.0, store::Tiers::default()).unwrap();
         db.quiet = true;
         db.recover(&mut reg, hour).unwrap();
-        for (n, scale) in [("cpu", 10), ("c.0", 10), ("p.wall", 1), ("tok.in", 1), ("tok.cost", 100)] {
+        for (n, scale) in [("cpu", 10), ("c.0", 10), ("p.sys", 1), ("load1", 100)] {
             reg.add(n, scale);
         }
         // the append past the hour seals it
@@ -2267,7 +1973,7 @@ mod tests {
             } else {
                 MISSING
             };
-            db.append(&mut reg, t, &[cpu, 5, 100, 60, 200]).unwrap();
+            db.append(&mut reg, t, &[cpu, 5, 100, 200]).unwrap();
         }
         db.close();
         (data, hour)
@@ -2279,11 +1985,10 @@ mod tests {
 
     /// Without storage and without a daemon there is no history to read:
     /// `summary` and `export` fail (they used to print empty reports, and
-    /// `--metrics` read the chunk files), while the agents and jobs answers,
-    /// which come from their own state files, still work.
+    /// `--metrics` read the chunk files).
     #[cfg(not(feature = "storage"))]
     #[test]
-    fn without_storage_offline_metrics_reports_fail_but_agents_and_jobs_work() {
+    fn without_storage_offline_metrics_reports_fail() {
         let data = crate::store::TmpDir::new("report-nostore");
         let cfg = local_cfg(&data.0);
         assert!(summary(&cfg, None, Some("1h"), false).is_err());
@@ -2293,8 +1998,6 @@ mod tests {
         }
         let mut src = Source::open(&cfg, None).unwrap();
         assert!(src.query(&["cpu"], 0, 60, 1).is_err());
-        assert!(src.agents_json(0, 0).unwrap().contains("\"offline\":true"));
-        assert_eq!(src.jobs_json(0).unwrap(), "{\"live\":[],\"done\":[]}");
     }
 
     /// A `--since` at or after now names an empty range: refused, with a
@@ -2333,14 +2036,8 @@ mod tests {
                 summary(&cfg, None, s, true).unwrap_err(),
                 export_csv(&cfg, None, s, None, None, None, false).unwrap_err(),
                 export_csv(&cfg, None, s, Some("2099-02-01"), None, None, false).unwrap_err(),
-                jobs(&cfg, None, s, None, false).unwrap_err(),
             ] {
                 assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{since}: {e}");
-                assert!(e.to_string().contains("not in the past"), "{since}: {e}");
-            }
-            #[cfg(feature = "agents")]
-            {
-                let e = crate::agents::report::run(&cfg, None, s, None, false, false, 0).unwrap_err();
                 assert!(e.to_string().contains("not in the past"), "{since}: {e}");
             }
         }
@@ -2365,7 +2062,7 @@ mod tests {
 
     #[cfg(feature = "storage")]
     #[test]
-    fn summary_computes_stats_energy_agents_and_hours() {
+    fn summary_computes_stats_energy_and_hours() {
         let (data, hour) = hour_of_data();
         let cfg = local_cfg(&data.0);
         let mut src = Source::open(&cfg, None).unwrap();
@@ -2377,7 +2074,7 @@ mod tests {
         // 3593 buckets, 3233 with cpu samples
         assert!(close(s.coverage, 100.0 * 3233.0 / 3593.0), "{}", s.coverage);
         let names: Vec<&str> = s.stats.iter().map(|x| x.name.as_str()).collect();
-        assert_eq!(names, ["cpu", "p.wall", "tok.in", "tok.cost"], "per-core series are left out");
+        assert_eq!(names, ["cpu", "p.sys", "load1"], "per-core series are left out");
         let cpu = &s.stats[0];
         assert_eq!(cpu.unit, "%");
         assert!(close(cpu.avg, (1793.0 * 20.0 + 1440.0 * 60.0) / 3233.0), "{}", cpu.avg);
@@ -2385,17 +2082,13 @@ mod tests {
         assert_eq!((cpu.p5, cpu.p50, cpu.p95, cpu.max), (20.0, 20.0, 60.0, 60.0));
         assert_eq!(cpu.thr, Some(50.0));
         assert!(close(cpu.above.unwrap(), 100.0 * 1440.0 / 3233.0));
-        assert_eq!(s.stats[3].avg, 2.0);
-        // the plug: 100 W over 3593 s
-        assert_eq!(s.energy.method, Some(energy::Method::Plug));
+        assert_eq!(s.stats[2].avg, 2.0);
+        // system power: 100 W over 3593 s
+        assert_eq!(s.energy.method, Some(energy::Method::System));
         assert!(close(s.energy.kwh, 100.0 * 3593.0 / 3.6e6) && close(s.energy.covered_s, 3593.0));
         assert_eq!((s.energy.avg_w, s.energy.idle_w), (100.0, Some(100.0)));
-        // tokens a minute and dollars an hour, summed over the range
-        let ag = s.agents.unwrap();
-        assert!(close(ag[0], 3593.0) && close(ag[5], 2.0 * 3593.0 / 3600.0), "{ag:?}");
-        assert_eq!(&ag[1..5], &[0.0; 4]);
-        // only cpu of the hourly series, averaged by local hour
-        assert_eq!(s.hours.len(), 1);
+        // cpu and load1 of the hourly series, averaged by local hour
+        assert_eq!(s.hours.len(), 2);
         assert_eq!(s.hours[0].0, "cpu");
         let mut want = [(0.0, 0.0); 24];
         for t in hour + 7..hour + 3240 {
@@ -2413,19 +2106,17 @@ mod tests {
         assert_eq!((s.price, s.currency.as_str()), (None, "$"));
         let j = summary_json(&s, &thr);
         let v = json::parse(&j).unwrap();
-        assert_eq!(v.get("series").and_then(json::Value::as_arr).map(|a| a.len()), Some(4));
-        assert_eq!(v.get("agents").and_then(|a| a.num_of("in")), Some(3593.0));
+        assert_eq!(v.get("series").and_then(json::Value::as_arr).map(|a| a.len()), Some(3));
         let t = summary_text(&s);
         assert!(t.contains("energy   0.10 kWh over 1.0 h  ·  avg 100 W"), "{t}");
-        assert!(t.contains("\nagents   3.6k tokens (in 3.6k · out 0 · cache read 0 · cache write 0)  ·  est. $2.00\n"), "{t}");
     }
 
     #[test]
     fn export_plan_picks_step_start_and_columns() {
-        let names: Vec<String> = ["cpu", "c.0", "p.wall", "g0.pw", "mem.used"].iter().map(|s| s.to_string()).collect();
+        let names: Vec<String> = ["cpu", "c.0", "p.sys", "g0.pw", "mem.used"].iter().map(|s| s.to_string()).collect();
         let p = export_plan(&names, 2, 1000, 4600, Some("1m"), None, false).unwrap();
         assert_eq!((p.start, p.end, p.step, p.nb), (960, 4600, 60, 61));
-        assert_eq!(p.names, ["cpu", "p.wall", "g0.pw", "mem.used"]);
+        assert_eq!(p.names, ["cpu", "p.sys", "g0.pw", "mem.used"]);
         assert!(p.energy_inputs.is_empty() && !p.has_wall);
         assert_eq!(p.query_names, p.names);
         // a step under the interval is the interval; none: the finest under 200 000 rows
@@ -2437,8 +2128,8 @@ mod tests {
         // --wall reads the power inputs, also when they are not exported
         let p = export_plan(&names, 1, 0, 600, Some("1m"), Some("cpu,g0.*"), true).unwrap();
         assert_eq!(p.names, ["cpu", "g0.pw"]);
-        assert_eq!(p.energy_inputs, ["p.wall", "g0.pw"]);
-        assert_eq!(p.query_names, ["cpu", "g0.pw", "p.wall"]);
+        assert_eq!(p.energy_inputs, ["p.sys", "g0.pw"]);
+        assert_eq!(p.query_names, ["cpu", "g0.pw", "p.sys"]);
         assert!(p.has_wall);
         let no_power: Vec<String> = vec!["cpu".into()];
         assert!(!export_plan(&no_power, 1, 0, 600, None, None, true).unwrap().has_wall);
@@ -2454,7 +2145,7 @@ mod tests {
         let cfg = local_cfg(&data.0);
         let mut src = Source::open(&cfg, None).unwrap();
         // the last minutes of cpu data and the minutes without it
-        let plan = export_plan(&src.names, src.interval, hour + 3180 + 30, hour + 3600, Some("1m"), Some("cpu,tok.*,nope"), true).unwrap();
+        let plan = export_plan(&src.names, src.interval, hour + 3180 + 30, hour + 3600, Some("1m"), Some("cpu,load*,nope"), true).unwrap();
         assert_eq!((plan.start, plan.nb), (hour + 3180, 7));
         let mut out = Vec::new();
         export_rows(&mut src, &plan, Params::default(), &mut |b| {
@@ -2464,14 +2155,14 @@ mod tests {
         .unwrap();
         let text = String::from_utf8(out).unwrap();
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines[0], "time,unix,cpu,tok.in,tok.cost,nope,wall_w");
+        assert_eq!(lines[0], "time,unix,cpu,load1,nope,wall_w");
         assert_eq!(lines.len(), 8, "{text}");
         for (i, l) in lines[1..].iter().enumerate() {
             let t = hour + 3180 + 60 * i as i64;
             let (stamp, rest) = l.split_once(',').unwrap();
             assert_eq!(stamp, Zone::Local.iso(t), "ISO 8601 with the offset");
             let cpu = if i == 0 { "60" } else { "" };
-            assert_eq!(rest, format!("{t},{cpu},60,2,,100.0"), "row {i}");
+            assert_eq!(rest, format!("{t},{cpu},2,,100.0"), "row {i}");
         }
     }
 }

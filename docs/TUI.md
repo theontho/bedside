@@ -8,20 +8,15 @@ It has these views:
   processes, sensors and GPUs of one host, live or zoomed out to a year,
   with scrollback;
 - **the fleet view** (`f`, `--fleet`): every host at once, as cards or a
-  table, and a period view of energy, cost and tokens per host
+  table, and a period view of energy and cost per host
   (docs/FLEET.md);
-- **the jobs view** (`j`): agent-coord jobs, what they reserved and what
-  they used, and one job's graphs and totals (`Enter`, docs/JOBS.md);
-- **the agents view** (`a`): coding-agent sessions and their tokens and
-  cost (docs/CODING-AGENTS.md);
 - **the ports view** (`b`): what listens on the host, socket by socket,
   with the process holding it (below);
-- **the alerts list** (`!`, docs/ALERTS.md) and **the storage page** (`S`
-  in the `?` overlay, docs/STORAGE.md).
+- **the storage page** (`S` in the `?` overlay, docs/STORAGE.md).
 
-The days of the agents view's totals and of the fleet's period view are
-those of the zone `--tz` (or the config's `tz`) names: this machine's by
-default, `host` for each host's own (docs/CLI.md, "Time zones").
+The days of the fleet's period view are those of the zone `--tz` (or the
+config's `tz`) names: this machine's by default, `host` for each host's
+own (docs/CLI.md, "Time zones").
 
 `?` over any view lists the keys of that view and the options, which are
 saved to `[btop]` in the config file as you change them. Its banner shows
@@ -45,14 +40,12 @@ row back to the view.
 | `←` / `→`, or `h` / `l` | scroll back and forth |
 | `L` / `g` | back to live |
 | `s` | one scale for download and upload (btop view) |
-| `j` | jobs view (in it, `↑` `↓` select a job and `Enter` opens its graphs and totals, where `↑` `↓` show the previous and next job, `Esc` goes back; `d` switches between each job of the last 24 h and totals by label over 7 or 30 days or the last `D` days, typed in (`job_days` in `[btop]`): jobs, wall time, core-hours used/reserved, p95 cores, peak memory, GPU hours and VRAM peak, energy and cost; in the fleet view: every host's jobs, tagged with their host, each opened from its own host) |
-| `a` | agents view: sessions with input, cached input, output and total tokens (in it, `t` `c` `m` `n` sort by tokens/min, CPU, memory, most recent; `d` shows the totals of today, yesterday, the last 7 or 30 days, or the last `D` days (typed in, 1-3650; `agent_days` in `[btop]`, saved); `i` picks the token kinds tokens/min and the graphs count: all, input+output, output, ... (`agent_rate` in `[btop]`, saved); each totals row ends with its sessions, requests and active hours (`4 sessions  8.2k reqs · 32h active`; the requests and hours go first when narrow); a session's subagents show as `+5`, or `+2/5` while 2 of them work; in the fleet view: every host's sessions with a host column, the totals summed) |
 | `b` | ports view: every listening TCP and UDP socket with its pid, program and command line (in it, `o` `n` sort by port or program, the same key again reverses; `/` filters as you type, on what is shown; `Esc` clears the filter, then goes back) |
-| `f` | fleet view (from the jobs or agents view: the same view for every host) |
+| `f` | fleet view |
 | `v` | fleet view: cards or a table with one line per host; by default the table when the cards do not fit (`v` picks the other one, `v` again goes back to choosing by size) |
-| `n` `s` `c` `m` `w` `g` `t` `l` `u` | fleet view: sort the hosts (cards and table) by name, state, CPU, memory, power, GPU, agent tokens/min, load or uptime; `<` / `>` step through every column (jobs too), a click on a table heading sorts by it; the same key again reverses the order |
+| `n` `s` `c` `m` `w` `g` `l` `u` | fleet view: sort the hosts (cards and table) by name, state, CPU, memory, power, GPU, load or uptime; `<` / `>` step through every column, a click on a table heading sorts by it; the same key again reverses the order |
 | `/` | fleet view: show only hosts whose name holds the text typed (`Enter` keeps it, `Esc` clears it) |
-| `e` | fleet view: energy, cost and tokens per host over a period (in it, `d` switches between today and the last 7 or 30 days, `D` types in another number of days, `n` `w` `c` `t` sort by name, kWh, cost, tokens) |
+| `e` | fleet view: energy and cost per host over a period (in it, `d` switches between today and the last 7 or 30 days, `D` types in another number of days, `n` `w` `c` sort by name, kWh, cost) |
 | `p` | privacy level for screenshots |
 | `r` | reconnect now |
 | `c` `m` `d` `n` `e` | sort the process box by CPU, memory, disk, network or energy; `T` by cumulative CPU time, TIME+ (only the keys the host offers); the active key again (or a tap on its tag) reverses the order |
@@ -62,8 +55,7 @@ row back to the view.
 | `/` `t` `x` | process box: filter by name / tree view / collapse the selected process's children in the tree |
 | `Space` `u` `%` | process box: pause the list / keep the order (lazy sort) / memory as % |
 | `i` / `I` | net box: cycle the interface shown / disk box: mirrored read and write graphs |
-| `!` | the host's alerts, on hosts with alert rules (docs/ALERTS.md) |
-| `↑` `↓` `PgUp` `PgDn` | select a job in the jobs list (the previous or next job in a job's graphs), scroll the agents list, else the process list while it is on screen, else a page taller than the window |
+| `↑` `↓` `PgUp` `PgDn` | scroll the process list while it is on screen, else a page taller than the window |
 | `Home` `End`, `shift-↑` `shift-↓`, `shift-PgUp` `shift-PgDn` | scroll the page |
 | `1`–`8` | show or hide individual panels in the btop view (`¹cpu`, `²mem`, `³disks`, `⁴net`, `⁵power`, `⁶proc`, `⁷sensors`, `⁸gpu`); saved as `panels` in `[btop]` |
 
@@ -107,10 +99,9 @@ the only view.
 
   With the GPU box on, the GPU rows and the mirrored GPU graph move there.
   The top border shows the host, clock, total power, battery and the sample
-  interval, and `!2 alerts` while the host has active alerts. Rows the
-  cores leave free take the pressure line, then the CPU split; a box
-  without spare rows drops them (in the narrow layout, while the graph
-  keeps three rows).
+  interval. Rows the cores leave free take the pressure line, then the CPU
+  split; a box without spare rows drops them (in the narrow layout, while
+  the graph keeps three rows).
 - **gpu** (`8`, off by default; GPU hosts only): one section per GPU with
   its name, utilization, temperature and power, a utilization history
   graph, a memory meter with its history, and a line of clocks, fan,
@@ -201,59 +192,6 @@ udp   0.0.0.0                    5353       - -
 The process detail card (`Enter` on a process) lists the ports that
 process listens on, from the same answers.
 
-## A job's graphs and totals
-
-In the jobs view `↑` `↓` select a job of the last 24 hours (its name is
-highlighted) and `Enter` opens it; `Esc` goes back to the list, with the
-job shown last selected. In it `↑` `↓` show the previous and next job of
-the list in its place, in the list's order (running jobs, busiest first,
-then those that ended, newest first), `PgUp` `PgDn` a page of the list
-and `Home` `End` the first and last; they stop at either end rather than
-wrap around. The title says where the job is in the list (`3 of 58`); it
-stays on its job when the list re-sorts or the job ends, and an answer
-for a job browsed past is dropped. The mouse wheel does not change the
-job. The
-screen has who and when (lease, unit, agent-coord agent, repository,
-coding-agent session and locks; the agent and repository only where the
-daemon's `[api] agent_details` sends them), graphs of its CPU cores,
-memory, GPU busy (when it used a GPU) and power over its lifetime from
-the daemon's `k` request, and its totals:
-
-```
-gpu-box · jobs · perf-stalls-13 fixture server            1 of 12 · running 20m31s
-L51560 · agent-coord-L51560-2156697.scope · agent perf-stalls-13 · repo primed
-started 19:10:02 · wall 20m31s · reserved 2.0 cores 3.0G
-── cpu cores ──────────────────────────────── max 2.31 · reserved 2.0 · top 5 ─
- (braille graph)
-── memory ──────────────────────────────────────────── peak 1.3G · top 1.9G ─
-── power W ─────────────────────────────────── max 24.6W · 2.41Wh · top 50 ─
-cores avg 0.62 · p95 1.25 · max 2.31 · cpu user 601.3s · sys 162.0s
-mem avg 1.1G · peak 1.3G · io read 0B · written 0B
-energy cpu 2.41Wh · gpu 0.00Wh · total 2.41Wh · cost $0.0013
-pressure stalls cpu 48.5s · mem 0.2s · io 1.1s · now cpu 5% mem 0% io 5%
-Esc back · ↑↓ previous/next job · q quits · updates live
-```
-
-- The totals: cores used on average, at the 95th percentile and at most;
-  CPU time in user and system mode; memory on average and at its peak;
-  bytes read and written; energy of the CPU share and the GPU, and its
-  cost at the host's price; seconds stalled on CPU, memory and I/O
-  (Linux pressure; a running job adds the share stalled now; macOS has
-  none and says so); a GPU job's busy time, average and VRAM peak.
-- A running job updates live: the jobs answers every 2 s move its numbers
-  and add their latest values to the graphs, and its series is asked for
-  again every 10 s. When it ends the screen says so and asks for the
-  whole series once more.
-- The graphs share the rows the totals leave; a short window drops power,
-  then the GPU graph. The totals by label have no drill-down.
-- In the fleet's jobs view (`f`, then `j`) `↑` `↓` select a job and
-  `Enter` opens it the same way: its series comes from the host it ran
-  on, the title names that host (`host 2` at privacy 1) with the job's
-  place in the fleet's list, and `↑` `↓` go on across hosts.
-- At privacy 1 the label, agent, repository and session show as `job 1`,
-  `agent 1`, `repo 1`, `session 1`; the unit is left out and locks are
-  only counted.
-
 ## The storage page
 
 `S` in the `?` overlay opens the storage page for the host shown: its
@@ -272,7 +210,6 @@ disk limit on a slider, and the rows it is split into (docs/STORAGE.md,
 │ every 2 s          7 days        21 MiB     auto                             │
 │ every minute    1.4 years       151 MiB     auto                             │
 │ every 15 min     10 years        76 MiB     auto                             │
-│ jobs             180 days       7.0 MiB     auto                             │
 │ ←→ scales every row · a row edit sets the limit                              │
 │ ←→ change  ↑↓ row  tab goes back/uses  a auto  Enter review & apply  q close │
 ╰──────────────────────────────────────────────────────────────────────────────╯
@@ -293,7 +230,7 @@ disk limit on a slider, and the rows it is split into (docs/STORAGE.md,
   need more than the limit or the limit is below the minimum retention.
   The limit is a limit, not reserved space.
 - Below it one row each for "every 2 s" (raw samples, named by the
-  daemon's raw interval), "every minute", "every 15 min" and "jobs": how
+  daemon's raw interval), "every minute" and "every 15 min": how
   far it goes back, what it uses, and whether it was set (`set`) or is the
   planner's (`auto`). `↓` moves into the rows, `tab` switches between
   "goes back" and "uses" (the focused one is shown `‹ … ›`), and `←`/`→`
@@ -407,34 +344,18 @@ footer shows it.
 
   | What | Shown as | Where |
   | --- | --- | --- |
-  | job labels | `job 1`, `job 2` … | jobs view (running, ended, totals by label), fleet jobs view |
-  | agent-coord agents (`as`) and worktrees | `agent 1` … | jobs view, agents view (`repo 2 (agent 1)`) |
-  | repositories | `repo 1` … | agents view, fleet agents view |
-  | agent sessions: titles and ids | `session 1` … | agents view, the jobs view's agent tag |
   | programs started from a home directory (by their path or their command line's first word) | `process 1` … (other paths: the program's own name, `python3`) | process box, detail card, fleet cards' busiest program |
   | command lines and arguments, users | not shown | process box, detail card (`python3 (arguments hidden by privacy mode)`), ports view |
   | addresses a socket listens on, but the wildcard and loopback ones | `addr 1` … | ports view, detail card's ports |
   | filesystems mounted in a home directory | `fs 1` … | disks box, storage page |
   | other paths in a home directory (with spaces: up to their closing quote or the end of the clause) | `path 1` … | status line, storage page messages |
-  | alerts | `alert 1` with its times and limit | alerts list |
   | the dev build's branch | `development build` | the dev bar, the `?` banner |
 
   Numbers are handed out the first time a value is seen and kept while
-  the TUI runs, one count per kind: a job stays `job 3` across refreshes,
-  views and periods, and a repository is the same `repo 2` in every view
-  and on every host of the fleet. Turning privacy off and on again keeps
-  them. CPU, memory, tokens, cost, energy and durations stay visible.
-  To keep its labels the same between answers, the TUI asks the daemon
-  for the agents' details at every level (the daemon's
-  `[api] agent_details` still decides whether it sends them). A daemon
-  that withholds them names its jobs `job N` itself; at level 0 they
-  show as sent, at level 1 they get the TUI's own numbers like any
-  label, and its one group of totals, `all jobs`, shows as it is.
+  the TUI runs, one count per kind: a host stays `host 2` and a program
+  stays `process 1` across refreshes and views. Turning privacy off and on
+  again keeps them. CPU, memory, cost, energy and durations stay visible.
 - **Level 2** also hides CPU and GPU models, network interface names,
   disk and volume names (`disk1`, `vol1`), every program name
   (`process 3`, one number per name) and sensor labels (`cpu 2`); the
   Tailscale traffic label in the net box reads `vpn`.
-
-`bedside agents --privacy 1` (the command, not the TUI) still asks the
-daemon not to send repository paths, worktrees, branches and session
-titles at all.

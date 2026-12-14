@@ -68,8 +68,6 @@ pub const SWAP_TOTAL: &str = "swap.total";
 /// swap in use: MiB (scale 1)
 pub const SWAP_USED: &str = "swap.used";
 
-/// smart-plug power: W (scale 10)
-pub const P_WALL: &str = "p.wall";
 /// whole-Mac power from the battery controller: W (scale 10)
 pub const P_SYS: &str = "p.sys";
 /// Linux RAPL platform (`psys`) power: W (scale 10)
@@ -166,8 +164,6 @@ pub fn fan(n: usize) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum PowerRole {
-    /// Whole-machine power measured at the wall outlet (`p.wall`).
-    Wall,
     /// Whole-system, whole-platform, or whole-module power (`p.sys`, `p.psys`,
     /// `p.module`).
     System,
@@ -193,19 +189,18 @@ pub enum PowerRole {
 }
 
 impl PowerRole {
-    /// Whether this rail measures whole-machine, whole-platform, or
-    /// whole-module power ([`PowerRole::Wall`] or [`PowerRole::System`]).
+    /// Whether this rail measures whole-system, whole-platform, or
+    /// whole-module power ([`PowerRole::System`]).
     ///
     /// ```
     /// use bedside_proto::series::PowerRole;
     ///
-    /// assert!(PowerRole::Wall.is_whole_system());
     /// assert!(PowerRole::System.is_whole_system());
     /// assert!(!PowerRole::CpuPackage.is_whole_system());
     /// assert!(!PowerRole::Adapter.is_whole_system());
     /// ```
     pub const fn is_whole_system(self) -> bool {
-        matches!(self, PowerRole::Wall | PowerRole::System)
+        matches!(self, PowerRole::System)
     }
 
     /// Whether this rail is a component sub-rail rather than whole-system,
@@ -216,13 +211,12 @@ impl PowerRole {
     ///
     /// assert!(PowerRole::CpuPackage.is_subrail());
     /// assert!(PowerRole::Gpu.is_subrail());
-    /// assert!(!PowerRole::Wall.is_subrail());
     /// assert!(!PowerRole::System.is_subrail());
     /// assert!(!PowerRole::Adapter.is_subrail());
     /// assert!(!PowerRole::Battery.is_subrail());
     /// ```
     pub const fn is_subrail(self) -> bool {
-        !matches!(self, PowerRole::Wall | PowerRole::System | PowerRole::Adapter | PowerRole::Battery)
+        !matches!(self, PowerRole::System | PowerRole::Adapter | PowerRole::Battery)
     }
 }
 
@@ -265,9 +259,6 @@ pub enum SeriesGroup {
     /// Process counts, scheduler queue counts, and fork rate (`procs`,
     /// `procs.*`, `forks`).
     Process,
-    /// Coding-agent activity, token rates, cost, sessions, and plan limits
-    /// (`ag.*`, `tok.*`, `ses`, `ses.*`, `lim.*`).
-    Agent,
     /// A series this version does not recognize.
     Other,
 }
@@ -283,7 +274,6 @@ pub enum SeriesGroup {
 /// ```
 /// use bedside_proto::series::{self, PowerRole};
 ///
-/// assert_eq!(series::power_role(series::P_WALL), Some(PowerRole::Wall));
 /// assert_eq!(series::power_role(series::P_SYS), Some(PowerRole::System));
 /// assert_eq!(series::power_role(series::P_PSYS), Some(PowerRole::System));
 /// assert_eq!(series::power_role(series::P_MODULE), Some(PowerRole::System));
@@ -298,7 +288,6 @@ pub enum SeriesGroup {
 /// ```
 pub fn power_role(name: &str) -> Option<PowerRole> {
     match name {
-        P_WALL => Some(PowerRole::Wall),
         P_SYS | P_PSYS | P_MODULE => Some(PowerRole::System),
         P_IN => Some(PowerRole::Adapter),
         BATT_W => Some(PowerRole::Battery),
@@ -334,7 +323,7 @@ pub fn power_role(name: &str) -> Option<PowerRole> {
 /// ```
 /// use bedside_proto::series;
 ///
-/// assert!(series::is_power(series::P_WALL));
+/// assert!(series::is_power(series::P_SYS));
 /// assert!(series::is_power(series::BATT_W));
 /// assert!(series::is_power("a0.pw"));
 /// assert!(!series::is_power("g0.pl"));
@@ -344,14 +333,13 @@ pub fn is_power(name: &str) -> bool {
     power_role(name).is_some()
 }
 
-/// Whether `name` measures whole-machine, whole-platform, or whole-module
-/// power (`p.wall`, `p.sys`, `p.psys`, `p.module`): equivalent to
+/// Whether `name` measures whole-system, whole-platform, or whole-module
+/// power (`p.sys`, `p.psys`, `p.module`): equivalent to
 /// [`power_role`]`(name).is_some_and(`[`PowerRole::is_whole_system`]`)`.
 ///
 /// ```
 /// use bedside_proto::series;
 ///
-/// assert!(series::is_whole_system_power(series::P_WALL));
 /// assert!(series::is_whole_system_power(series::P_SYS));
 /// assert!(series::is_whole_system_power(series::P_PSYS));
 /// assert!(series::is_whole_system_power(series::P_MODULE));
@@ -382,7 +370,6 @@ pub fn is_whole_system_power(name: &str) -> bool {
 /// assert_eq!(series::group("i0.pw"), SeriesGroup::Gpu);
 /// assert_eq!(series::group(series::P_PSYS), SeriesGroup::Power);
 /// assert_eq!(series::group(series::BATT_W), SeriesGroup::Battery);
-/// assert_eq!(series::group("tok.claude.cost"), SeriesGroup::Agent);
 /// assert_eq!(series::group("unknown"), SeriesGroup::Other);
 /// ```
 pub fn group(name: &str) -> SeriesGroup {
@@ -393,7 +380,6 @@ pub fn group(name: &str) -> SeriesGroup {
         "batt" | "ac" => return SeriesGroup::Battery,
         "thermal" => return SeriesGroup::Temperature,
         "pi.uv" => return SeriesGroup::Power,
-        "ses" => return SeriesGroup::Agent,
         _ => {}
     }
     let Some((head, rest)) = name.split_once('.') else {
@@ -417,7 +403,6 @@ pub fn group(name: &str) -> SeriesGroup {
         "batt" => SeriesGroup::Battery,
         "psi" | "stall" => SeriesGroup::Pressure,
         "procs" => SeriesGroup::Process,
-        "ag" | "tok" | "ses" | "lim" => SeriesGroup::Agent,
         _ if is_gpu_prefix(head) => SeriesGroup::Gpu,
         _ => SeriesGroup::Other,
     }
@@ -431,7 +416,7 @@ pub fn group(name: &str) -> SeriesGroup {
 pub fn unit(name: &str) -> Option<&'static str> {
     let fixed = match name {
         "cpu" | "cpu.usr" | "cpu.sys" | "cpu.iow" | "cpu.nice" | "cpu.e" | "cpu.p" | "cpu.max" | "batt" | "arc.hit" | "mem.press.pct" => Some("%"),
-        "cpu.nbusy" | "load1" | "load5" | "load15" | "procs.run" | "procs.blk" | "mem.press" | "thermal" | "procs" | "ac" | "pi.uv" | "ses" => Some(""),
+        "cpu.nbusy" | "load1" | "load5" | "load15" | "procs.run" | "procs.blk" | "mem.press" | "thermal" | "procs" | "ac" | "pi.uv" => Some(""),
         "cpu.mhz" => Some("MHz"),
         "forks" | "mem.dcmp" => Some("/s"),
         "swap.in" | "swap.out" | "majflt" => Some("pages/s"),
@@ -457,8 +442,6 @@ pub fn unit(name: &str) -> Option<&'static str> {
         "p" => "W",
         "t" => "°C",
         "fan" if is_ascii_digits(rest) => "rpm",
-        "lim" => "%",
-        "ses" | "ag" => "",
         "d" => match last {
             "u" => "%",
             _ => "KiB/s",
@@ -468,10 +451,6 @@ pub fn unit(name: &str) -> Option<&'static str> {
             _ => "KiB/s",
         },
         "fs" => "MiB",
-        "tok" => match last {
-            "cost" => "USD/h",
-            _ => "tokens/min",
-        },
         _ if is_gpu_prefix(head) => match rest {
             "u" | "mu" | "enc" | "dec" | "fan" => "%",
             "mem" | "memt" | "vram" | "vramt" | "gtt" | "gttt" => "MiB",
@@ -618,7 +597,6 @@ mod tests {
             ("m0.clk", "MHz"),
             ("v0.u", "%"),
             // Power & Battery
-            (P_WALL, "W"),
             (P_SYS, "W"),
             (P_PSYS, "W"),
             (P_PKG, "W"),
@@ -642,22 +620,6 @@ mod tests {
             (AC, ""),
             ("batt.min", "min"),
             (BATT_W, "W"),
-            // Agents
-            ("ag.claude", ""),
-            ("ag.codex", ""),
-            ("ag.node", ""),
-            ("tok.claude.in", "tokens/min"),
-            ("tok.claude.out", "tokens/min"),
-            ("tok.claude.cache_r", "tokens/min"),
-            ("tok.claude.cache_w", "tokens/min"),
-            ("tok.claude.reason", "tokens/min"),
-            ("tok.claude.cost", "USD/h"),
-            ("tok.in", "tokens/min"),
-            ("tok.cost", "USD/h"),
-            ("ses.claude", ""),
-            ("ses", ""),
-            ("lim.codex.5h", "%"),
-            ("lim.codex.week", "%"),
         ] {
             assert_eq!(unit(n), Some(u), "{n}");
         }
@@ -679,7 +641,6 @@ mod tests {
     #[test]
     fn power_roles_and_predicates() {
         let cases = [
-            (P_WALL, PowerRole::Wall, true, false),
             (P_SYS, PowerRole::System, true, false),
             (P_PSYS, PowerRole::System, true, false),
             (P_MODULE, PowerRole::System, true, false),
@@ -804,7 +765,6 @@ mod tests {
             ("m0.clk", SeriesGroup::Gpu),
             ("v0.u", SeriesGroup::Gpu),
             // Power
-            (P_WALL, SeriesGroup::Power),
             (P_SYS, SeriesGroup::Power),
             (P_PSYS, SeriesGroup::Power),
             (P_PKG, SeriesGroup::Power),
@@ -851,17 +811,6 @@ mod tests {
             ("procs.run", SeriesGroup::Process),
             ("procs.blk", SeriesGroup::Process),
             ("forks", SeriesGroup::Process),
-            // Agent
-            ("ag.claude", SeriesGroup::Agent),
-            ("ag.codex", SeriesGroup::Agent),
-            ("ag.node", SeriesGroup::Agent),
-            ("tok.claude.in", SeriesGroup::Agent),
-            ("tok.claude.cost", SeriesGroup::Agent),
-            ("tok.in", SeriesGroup::Agent),
-            ("tok.cost", SeriesGroup::Agent),
-            ("ses", SeriesGroup::Agent),
-            ("ses.claude", SeriesGroup::Agent),
-            ("lim.codex.5h", SeriesGroup::Agent),
             // Other / malformed
             ("", SeriesGroup::Other),
             ("whatever", SeriesGroup::Other),

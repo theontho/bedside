@@ -1,27 +1,17 @@
 //! The fleet for dozens of hosts: a table with one line per host (`v`, or
 //! by itself when the cards do not fit), sorted by any column and filtered
-//! by name (`/`), and the period view (`e`): energy at the wall, its cost,
-//! the agents' tokens and cost and the jobs per host over today or the last
-//! 7, 30 or `D` days.
+//! by name (`/`), and the period view (`e`): energy at the wall and its cost
+//! per host over today or the last 7 or 30 days.
 //!
-//! The table asks for nothing the cards do not, except each host's running
-//! jobs every 15 s. The period view asks each host once a minute for the
-//! answers its daemon already has: the agents' totals per period (`g`), the
-//! jobs' totals by label (`j` with `JOBS_GROUPS`) and the power series over
+//! The period view asks each host once a minute for the power series over
 //! the period (a `c` query in buckets of 15 min or more, tagged with its
 //! start so its answer is told apart from the cards' history).
 use super::super::SBuf;
 use super::*;
-use crate::proto::agents::{Agents, Usage};
-use crate::textfmt::{count, money};
 
 /// How often the period view asks each host.
 pub(crate) const PERIOD_EVERY_NS: u64 = 60_000_000_000;
-/// How often the table asks each host for its running jobs.
-pub(crate) const LIVE_JOBS_EVERY_NS: u64 = 15_000_000_000;
 /// Answers asked for and not come yet (`FHost::pending`).
-pub(crate) const PEND_AGENTS: u8 = 1;
-pub(crate) const PEND_JOBS: u8 = 2;
 pub(crate) const PEND_ENERGY: u8 = 4;
 /// The name that tags the period view's power query: "~period.<start>"
 /// (no series has it; the daemon echoes it back).
@@ -73,42 +63,31 @@ pub struct Energy {
     pub covered_s: f64,
 }
 
-/// The agents' totals of one period (all kinds together).
-#[derive(Clone, Debug, PartialEq)]
-pub struct AgPeriod {
-    pub name: String,
-    pub tok: f64,
-    pub cost: Option<f64>,
-    pub sessions: f64,
-}
-
 // ------------------------------------------------------------- periods
 
 /// The local midnight that starts the last `days` calendar days, today
-/// included (as the agents' periods count them), in the zone shown
-/// (`--tz`; this machine's for `host`). Counted in calendar days, so a 23-
-/// or 25-hour day on the way does not land on the wrong day.
+/// included, in the zone shown (`--tz`; this machine's for `host`). Counted
+/// in calendar days, so a 23- or 25-hour day on the way does not land on
+/// the wrong day.
 pub fn period_start(days: u16, now: i64) -> i64 {
-    let view = crate::agentzone::view();
-    let z = view.zone().unwrap_or(&crate::tz::Zone::Local);
+    let view = crate::tz::view();
+    let z = match &view {
+        crate::tz::View::Zone(z) => z,
+        crate::tz::View::Host => &crate::tz::Zone::Local,
+    };
     z.day_start_add(now, -(days.max(1) as i64 - 1))
 }
 
 /// `period_start` for one host: with `--tz host`, in the host's own zone
-/// (its info's `tz`, else its offset), as its agents' periods are.
+/// (its info's `tz`, else its offset).
 pub(in crate::tui) fn host_period_start(info: &super::Info, days: u16, now: i64) -> i64 {
-    match crate::agentzone::view() {
-        crate::agentzone::View::Host => {
+    match crate::tz::view() {
+        crate::tz::View::Host => {
             let z = crate::tz::Zone::of_host(info.get("tz"), info.get("tz_offset").and_then(|o| o.trim().parse().ok())).unwrap_or(crate::tz::Zone::Local);
             z.day_start_add(now, -(days.max(1) as i64 - 1))
         }
-        crate::agentzone::View::Zone(_) => period_start(days, now),
+        crate::tz::View::Zone(_) => period_start(days, now),
     }
-}
-
-/// The agents' name of the period: "today", "7d", ...
-fn period_name(days: u16) -> String {
-    if days <= 1 { "today".into() } else { format!("{days}d") }
 }
 
 /// "today", "last 7 days".
@@ -128,9 +107,8 @@ pub(super) fn period_tag(r: &proto::RFrame) -> Option<i64> {
 }
 
 /// The energy at the wall in a power query's answer, by the rules of
-/// `summary` (a smart plug, the whole Mac, or the measured parts plus a
-/// baseline over the PSU's efficiency); a bucket counts for the time its
-/// samples cover.
+/// `summary` (the whole Mac, or the measured parts plus a baseline over
+/// the PSU's efficiency); a bucket counts for the time its samples cover.
 pub(super) fn on_energy(h: &mut FHost, r: &proto::RFrame, start: i64) {
     h.energy = Some(energy_of(&h.info, h.interval_s, r, start));
 }
@@ -158,9 +136,9 @@ pub(super) fn energy_of(info: &super::Info, interval_s: u32, r: &proto::RFrame, 
     Energy { start, wh: j / 3600.0, covered_s: cov }
 }
 
-/// The period view's requests to one host (live, handshake done): every
+/// The period view's request to one host (live, handshake done): every
 /// minute, and at once for another period.
-pub(super) fn ask_period(h: &mut FHost, days: u16, agent_days: u16, now_ns: u64) {
+pub(super) fn ask_period(h: &mut FHost, days: u16, now_ns: u64) {
     // the power series' names come with the directory
     if !(h.have && h.live_seen) {
         return;
@@ -174,61 +152,16 @@ pub(super) fn ask_period(h: &mut FHost, days: u16, agent_days: u16, now_ns: u64)
     h.period_req_ns = now_ns;
     h.period_start = start;
     let mut b = Vec::with_capacity(256);
-    let mut pend = 0;
-    if h.info.get("agents").is_some() {
-        crate::agentzone::encode_periods(&mut b, proto::AGENTS_NO_DETAILS, agent_days, &crate::agentzone::view(), now);
-        pend |= PEND_AGENTS;
-    }
-    if h.info.get("jobs") == Some("1") {
-        proto::jobs_frame(&mut b, start, proto::JOBS_GROUPS);
-        pend |= PEND_JOBS;
-    }
     let mut names = crate::energy::inputs(&h.dir.names);
     if !names.is_empty() {
         names.push(format!("{TAG}{start}"));
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let stop = now.max(start + 1);
         proto::query_frame(&mut b, start, stop, energy_step(stop - start), &refs);
-        pend |= PEND_ENERGY;
-    }
-    if !b.is_empty() && cn.send(&b).is_ok() {
-        h.pending |= pend;
-    }
-}
-
-/// The table's running jobs: every 15 s, only the running ones (nothing
-/// that ended).
-pub(super) fn ask_live_jobs(h: &mut FHost, now_ns: u64) {
-    if h.info.get("jobs") != Some("1") || (h.live_jobs_req_ns != 0 && now_ns.saturating_sub(h.live_jobs_req_ns) < LIVE_JOBS_EVERY_NS) {
-        return;
-    }
-    let Some(cn) = h.conn.as_mut() else { return };
-    h.live_jobs_req_ns = now_ns;
-    let mut b = Vec::with_capacity(16);
-    super::super::jobsview::request_frame(&mut b, sys::now());
-    if cn.send(&b).is_ok() {
-        h.pending |= PEND_JOBS;
-    }
-}
-
-/// The agents' totals per period in an agents answer (all kinds summed);
-/// a daemon without periods: today's.
-pub(super) fn ag_periods(a: &Agents) -> Vec<AgPeriod> {
-    let sum = |name: &str, kinds: &[Usage]| {
-        let mut p = AgPeriod { name: name.into(), tok: 0.0, cost: None, sessions: 0.0 };
-        for k in kinds {
-            p.tok += k.tokens.total as f64;
-            p.sessions += k.sessions as f64;
-            if let Some(c) = k.cost {
-                p.cost = Some(p.cost.unwrap_or(0.0) + c);
-            }
+        if cn.send(&b).is_ok() {
+            h.pending |= PEND_ENERGY;
         }
-        p
-    };
-    if a.periods.is_empty() {
-        return vec![sum("today", &a.today)];
     }
-    a.periods.iter().map(|p| sum(&p.name, &p.kinds)).collect()
 }
 
 // ------------------------------------------------------------- order
@@ -299,8 +232,6 @@ pub(crate) fn order(f: &Fleet, privacy: u8) -> Vec<usize> {
                     Col::Mem => Key::Num(r.mem),
                     Col::Power => Key::Num(r.watts),
                     Col::Gpu => Key::Num(r.gpu),
-                    Col::Tok => Key::Num(r.tok),
-                    Col::Jobs => Key::Num(r.jobs),
                     Col::Load => Key::Num(r.load),
                     Col::Up => Key::Num(r.up),
                 }
@@ -312,10 +243,10 @@ pub(crate) fn order(f: &Fleet, privacy: u8) -> Vec<usize> {
 }
 
 /// The period view's hosts, in its order.
-fn porder(f: &Fleet, privacy: u8, days: u16, now: i64, pname: &str) -> Vec<(usize, PRow)> {
+fn porder(f: &Fleet, privacy: u8, days: u16, now: i64) -> Vec<(usize, PRow)> {
     let needle = f.filter.to_lowercase();
     let mut v: Vec<usize> = (0..f.hosts.len()).filter(|&i| !f.hosts[i].dup && matches(&f.hosts[i], &needle, privacy)).collect();
-    let rows: Vec<PRow> = f.hosts.iter().map(|h| prow(h, host_period_start(&h.info, days, now), pname)).collect();
+    let rows: Vec<PRow> = f.hosts.iter().map(|h| prow(h, host_period_start(&h.info, days, now))).collect();
     if let Some(c) = f.psort {
         sort_by_key(
             &mut v,
@@ -326,11 +257,6 @@ fn porder(f: &Fleet, privacy: u8, days: u16, now: i64, pname: &str) -> Vec<(usiz
                     PCol::Kwh => Key::Num(r.kwh),
                     PCol::Watts => Key::Num(r.watts),
                     PCol::Cost => Key::Num(r.cost),
-                    PCol::Tok => Key::Num(r.tok),
-                    PCol::AgCost => Key::Num(r.ag_cost),
-                    PCol::Ses => Key::Num(r.ses),
-                    PCol::Jobs => Key::Num(r.jobs),
-                    PCol::JobKwh => Key::Num(r.job_kwh),
                     PCol::Hours => Key::Num(r.hours),
                 }
             },
@@ -351,16 +277,14 @@ pub enum Col {
     Mem,
     Power,
     Gpu,
-    Tok,
-    Jobs,
     Load,
     Up,
 }
 
 impl Col {
-    pub const ALL: [Col; 10] = [Col::Host, Col::State, Col::Cpu, Col::Mem, Col::Power, Col::Gpu, Col::Tok, Col::Jobs, Col::Load, Col::Up];
+    pub const ALL: [Col; 8] = [Col::Host, Col::State, Col::Cpu, Col::Mem, Col::Power, Col::Gpu, Col::Load, Col::Up];
     /// Kept first as the window narrows (the host always).
-    const PRIORITY: [Col; 9] = [Col::Cpu, Col::Mem, Col::Power, Col::Gpu, Col::Tok, Col::Jobs, Col::State, Col::Load, Col::Up];
+    const PRIORITY: [Col; 7] = [Col::Cpu, Col::Mem, Col::Power, Col::Gpu, Col::State, Col::Load, Col::Up];
 
     fn title(self) -> &'static str {
         match self {
@@ -370,8 +294,6 @@ impl Col {
             Col::Mem => "mem",
             Col::Power => "power",
             Col::Gpu => "gpu",
-            Col::Tok => "tok/m",
-            Col::Jobs => "jobs",
             Col::Load => "load",
             Col::Up => "up",
         }
@@ -386,10 +308,8 @@ impl Col {
             Col::Mem => b'm',
             Col::Power => b'w',
             Col::Gpu => b'g',
-            Col::Tok => b't',
             Col::Load => b'l',
             Col::Up => b'u',
-            Col::Jobs => return None,
         })
     }
 
@@ -397,8 +317,8 @@ impl Col {
         match self {
             Col::Host => 0,
             Col::State => 6,
-            Col::Cpu | Col::Mem | Col::Gpu | Col::Jobs => 5,
-            Col::Power | Col::Tok => 7,
+            Col::Cpu | Col::Mem | Col::Gpu => 5,
+            Col::Power => 7,
             Col::Load | Col::Up => 6,
         }
     }
@@ -411,17 +331,12 @@ pub enum PCol {
     Kwh,
     Watts,
     Cost,
-    Tok,
-    AgCost,
-    Ses,
-    Jobs,
-    JobKwh,
     Hours,
 }
 
 impl PCol {
-    pub const ALL: [PCol; 10] = [PCol::Host, PCol::Kwh, PCol::Watts, PCol::Cost, PCol::Tok, PCol::AgCost, PCol::Ses, PCol::Jobs, PCol::JobKwh, PCol::Hours];
-    const PRIORITY: [PCol; 9] = [PCol::Kwh, PCol::Cost, PCol::Tok, PCol::AgCost, PCol::Jobs, PCol::Watts, PCol::Ses, PCol::JobKwh, PCol::Hours];
+    pub const ALL: [PCol; 5] = [PCol::Host, PCol::Kwh, PCol::Watts, PCol::Cost, PCol::Hours];
+    const PRIORITY: [PCol; 4] = [PCol::Kwh, PCol::Cost, PCol::Watts, PCol::Hours];
 
     fn title(self) -> &'static str {
         match self {
@@ -429,11 +344,6 @@ impl PCol {
             PCol::Kwh => "kWh",
             PCol::Watts => "avg W",
             PCol::Cost => "cost",
-            PCol::Tok => "tokens",
-            PCol::AgCost => "agents $",
-            PCol::Ses => "sessions",
-            PCol::Jobs => "jobs",
-            PCol::JobKwh => "job kWh",
             PCol::Hours => "hours",
         }
     }
@@ -443,7 +353,6 @@ impl PCol {
             PCol::Host => b'n',
             PCol::Kwh => b'w',
             PCol::Cost => b'c',
-            PCol::Tok => b't',
             _ => return None,
         })
     }
@@ -451,10 +360,9 @@ impl PCol {
     fn width(self) -> usize {
         match self {
             PCol::Host => 0,
-            PCol::Kwh | PCol::Tok | PCol::JobKwh => 8,
+            PCol::Kwh => 8,
             PCol::Watts | PCol::Hours => 7,
-            PCol::Cost | PCol::AgCost | PCol::Ses => 9,
-            PCol::Jobs => 6,
+            PCol::Cost => 9,
         }
     }
 }
@@ -468,16 +376,11 @@ pub(super) struct RowV {
     pub mem: Option<f64>,
     pub watts: Option<f64>,
     pub gpu: Option<f64>,
-    pub tok: Option<f64>,
-    pub jobs: Option<f64>,
     pub load: Option<f64>,
     pub up: Option<f64>,
 }
 
 fn state_rank(h: &FHost) -> u8 {
-    if h.no_token {
-        return 4;
-    }
     match h.state {
         HostState::AuthFailed | HostState::Version(_) => 4,
         HostState::Down => 3,
@@ -501,13 +404,6 @@ pub(super) fn row_v(h: &FHost) -> RowV {
     r.mem = ram_pct(&|n| d.get(n));
     r.watts = power_of(&h.info, &|n| d.get(n)).total;
     r.gpu = gpus_of(&h.info).filter_map(|g| d.get(&sf!(32, "{}.u", g.prefix))).reduce(f64::max);
-    let toks: Vec<f64> = ["tok.in", "tok.out", "tok.cache_r", "tok.cache_w"].iter().filter_map(|n| d.get(n)).collect();
-    if !toks.is_empty() || h.info.get("agents").is_some() {
-        r.tok = Some(0.0 + toks.iter().sum::<f64>());
-    }
-    if h.jobs_feed.have() {
-        r.jobs = Some(h.jobs_feed.running() as f64);
-    }
     r.load = d.get("load1");
     if let Some(boot) = h.info.num("boot") {
         let now = if h.last_t > 0 { h.last_t } else { sys::now() };
@@ -533,9 +429,6 @@ fn up_str(s: f64) -> SBuf<16> {
 
 /// The state column: (text, warn).
 fn state_short(h: &FHost) -> (SBuf<16>, bool) {
-    if h.no_token {
-        return (sf!(16, "token"), true);
-    }
     match h.state {
         HostState::Live if h.have && h.live_seen => {
             let age = sys::mono_ns().saturating_sub(h.last_frame_ns) / 1_000_000_000;
@@ -607,21 +500,10 @@ fn host_cell(cx: &Ctx, s: &mut Screen, y: usize, cw: usize, h: &FHost) {
     s.text(1, y, num, cx.hi_st(), cw.saturating_sub(1));
     let name = h.label(cx.privacy);
     s.text(2, y, &name, cx.title_st(), cw.saturating_sub(3));
-    // figures from the collector's copy of a host that does not answer,
-    // then active alerts after the name, when it leaves room, then "found"
-    // for a host found on the network
-    let mut x = 2 + ulen(&name);
+    // figures from the collector's copy of a host that does not answer
+    let x = 2 + ulen(&name);
     if h.copy_shown() && x + 7 < cw {
-        x += s.text(x, y, " (copy)", cx.gtext(), cw - x);
-    }
-    if h.alerts_active > 0 {
-        let m = sf!(16, " !{}", h.alerts_active);
-        if x + ulen(&m) < cw {
-            x += s.text(x, y, &m, cx.warn_st(), cw - x);
-        }
-    }
-    if h.found && x + 6 < cw {
-        s.text(x, y, " found", Style::DIM, cw - x);
+        s.text(x, y, " (copy)", cx.gtext(), cw - x);
     }
 }
 
@@ -635,10 +517,7 @@ pub(super) fn draw_table(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str, 
     let head = hh >= 2;
     let y0 = usize::from(head);
     let room = hh - y0 - usize::from(footer);
-    // room for " !N" after a name with active alerts
-    let mark_w = |h: &FHost| {
-        (if h.alerts_active > 0 { 2 + h.alerts_active.to_string().len() } else { 0 }) + if h.found { 6 } else { 0 } + if h.copy_shown() { 7 } else { 0 }
-    };
+    let mark_w = |h: &FHost| if h.copy_shown() { 7 } else { 0 };
     let host_want = order.iter().map(|&i| ulen(&f.hosts[i].label(cx.privacy)) + mark_w(&f.hosts[i])).max().unwrap_or(4).clamp(4, 28) + 3;
     let (cols, spare) = fit(w, host_want, &Col::PRIORITY, &Col::ALL, Col::width, Col::Host);
     // the rest: each host's CPU history
@@ -676,14 +555,6 @@ pub(super) fn draw_table(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str, 
                 Col::Mem => (pct(r.mem), cx.pct_style(r.mem)),
                 Col::Gpu => (pct(r.gpu), cx.pct_style(r.gpu)),
                 Col::Power => (r.watts.map_or(sf!(24, "-"), |v| sf!(24, "{}", watts_str(v))), if r.watts.is_some() { Style::PLAIN } else { Style::DIM }),
-                Col::Tok => match r.tok {
-                    Some(t) => (sf!(24, "{}", count(t)), if t > 0.0 { cx.hi_st() } else { Style::DIM }),
-                    None => (sf!(24, "-"), Style::DIM),
-                },
-                Col::Jobs => match r.jobs {
-                    Some(n) => (sf!(24, "{n:.0}"), if n > 0.0 { Style::PLAIN } else { Style::DIM }),
-                    None => (sf!(24, "-"), Style::DIM),
-                },
                 Col::Load => (r.load.map_or(sf!(24, "-"), |l| if l >= 100.0 { sf!(24, "{l:.0}") } else { sf!(24, "{l:.1}") }), Style::PLAIN),
                 Col::Up => (r.up.map_or(sf!(24, "-"), |u| sf!(24, "{}", up_str(u))), cx.gtext()),
             };
@@ -729,8 +600,6 @@ pub(super) fn draw_table(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str, 
                 Hint::new("q quits"),
                 Hint::new(if f.filter.is_empty() { "" } else { &hb }).styled(cx.hi_st()),
                 Hint::act("f host view", Act::Key(b'f')),
-                Hint::act("a agents", Act::Key(b'a')),
-                Hint::act("j jobs", Act::Key(b'j')),
                 Hint::act("e periods", Act::Key(b'e')),
                 Hint::act(lb, Act::Key(b'v')),
                 Hint::act("/ filter", Act::Key(b'/')),
@@ -772,13 +641,13 @@ pub(super) fn count_hint(f: &Fleet, shown: usize) -> SBuf<64> {
     if f.filter.is_empty() { sf!(64, "{all} hosts") } else { sf!(64, "{shown} of {all} hosts · /{}", f.filter) }
 }
 
-/// "sort cpu▼ (n c m w g t < >)".
+/// "sort cpu▼ (n c m w g < >)".
 pub(super) fn sort_hint(f: &Fleet) -> SBuf<64> {
     let by = match f.sort {
         Some(c) => sf!(24, "{}{}", c.title(), if f.sort_rev { "▲" } else { "▼" }),
         None => sf!(24, "as listed"),
     };
-    sf!(64, "sort {by} (n c m w g t < >)")
+    sf!(64, "sort {by} (n c m w g < >)")
 }
 
 // ------------------------------------------------------------- the period view
@@ -790,18 +659,10 @@ pub(super) struct PRow {
     pub watts: Option<f64>,
     pub cost: Option<f64>,
     pub cur: String,
-    pub tok: Option<f64>,
-    pub ag_cost: Option<f64>,
-    pub ses: Option<f64>,
-    pub jobs: Option<f64>,
-    pub job_kwh: Option<f64>,
-    /// the daemon left some job labels out (`groups_more`): jobs and job
-    /// kWh are at least these
-    pub jobs_partial: bool,
     pub hours: Option<f64>,
 }
 
-fn prow(h: &FHost, start: i64, pname: &str) -> PRow {
+fn prow(h: &FHost, start: i64) -> PRow {
     let mut r = PRow { cur: h.info.get("currency").unwrap_or("$").to_string(), ..PRow::default() };
     if let Some(e) = h.energy.filter(|e| e.start == start) {
         r.kwh = Some(e.wh / 1000.0);
@@ -809,34 +670,7 @@ fn prow(h: &FHost, start: i64, pname: &str) -> PRow {
         r.watts = (e.covered_s > 0.0).then(|| e.wh * 3600.0 / e.covered_s);
         r.cost = h.info.num("price_per_kwh").map(|p| e.wh / 1000.0 * p);
     }
-    if let Some(a) = h.ag_periods.iter().find(|a| a.name == pname) {
-        r.tok = Some(a.tok);
-        r.ag_cost = a.cost;
-        r.ses = Some(a.sessions);
-    }
-    // totals by label from the same start (within a few minutes: the
-    // daemon caches them)
-    if let Some(g) = h.jobs_feed.group_totals().filter(|g| (g.from - start).abs() < 600) {
-        r.jobs = Some(g.jobs);
-        r.job_kwh = Some(g.wh / 1000.0);
-        r.jobs_partial = g.partial;
-    }
     r
-}
-
-/// Parse the hosts' agents answers that changed since last time.
-fn refresh_agents(f: &mut Fleet) {
-    for h in &mut f.hosts {
-        if h.agents.at_ns != h.ag_at_ns {
-            h.ag_at_ns = h.agents.at_ns;
-            h.ag_periods = h.agents.ans.as_ref().map(ag_periods).unwrap_or_default();
-        }
-    }
-}
-
-/// "≥" before job totals the daemon left labels out of.
-fn at_least(r: &PRow) -> &'static str {
-    if r.jobs_partial { "≥" } else { "" }
 }
 
 fn kwh_str(k: f64) -> SBuf<24> {
@@ -862,13 +696,11 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
     if w < 8 || hh == 0 {
         return;
     }
-    refresh_agents(f);
-    let days = f.period_days(cx.o.agent_days);
+    let days = f.period_days();
     let now = sys::now();
     f.refresh_copies(Some(days));
-    let pname = period_name(days);
-    let rows = porder(f, cx.privacy, days, now, &pname);
-    let tx = super::super::view_title(s, "fleet", " · energy, cost, tokens · ", 0);
+    let rows = porder(f, cx.privacy, days, now);
+    let tx = super::super::view_title(s, "fleet", " · energy, cost · ", 0);
     s.text(tx, 0, &period_label(days), cx.hi_st(), w.saturating_sub(tx));
     let footer = hh >= 4;
     let head = hh >= 3;
@@ -898,11 +730,6 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
             PCol::Watts => (r.watts.map_or(wait(PEND_ENERGY), |v| sf!(24, "{}", watts_str(v))), Style::PLAIN),
             PCol::Hours => (r.hours.map_or(wait(PEND_ENERGY), |v| if v < 10.0 { sf!(24, "{v:.1}h") } else { sf!(24, "{v:.0}h") }), cx.gtext()),
             PCol::Cost => (r.cost.map_or(if r.kwh.is_some() { sf!(24, "-") } else { wait(PEND_ENERGY) }, |v| cur_str(&r.cur, v)), Style::PLAIN),
-            PCol::Tok => (r.tok.map_or(wait(PEND_AGENTS), |v| sf!(24, "{}", count(v))), cx.hi_st()),
-            PCol::AgCost => (r.ag_cost.map_or(if r.tok.is_some() { sf!(24, "-") } else { wait(PEND_AGENTS) }, |v| sf!(24, "{}", money(Some(v)))), Style::PLAIN),
-            PCol::Ses => (r.ses.map_or(wait(PEND_AGENTS), |v| sf!(24, "{v:.0}")), Style::PLAIN),
-            PCol::Jobs => (r.jobs.map_or(wait(PEND_JOBS), |v| sf!(24, "{}{v:.0}", at_least(r))), Style::PLAIN),
-            PCol::JobKwh => (r.job_kwh.map_or(wait(PEND_JOBS), |v| sf!(24, "{}{}", at_least(r), kwh_str(v))), Style::PLAIN),
         };
         let st = if &*txt == "-" || &*txt == "…" { Style::DIM } else { st };
         let tl = ulen(&txt).min(cw);
@@ -922,8 +749,6 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
             ht.add(0, y, w, 1, Act::Host(h.idx));
         }
     }
-    // a host's daemon left job labels out: its job totals are lower bounds
-    let partial = rows.iter().any(|(_, r)| r.jobs_partial);
     if total {
         let y = hh - 1 - usize::from(footer);
         let sum = |g: &dyn Fn(&PRow) -> Option<f64>| rows.iter().filter_map(|(_, r)| g(r)).reduce(|a, b| a + b);
@@ -934,12 +759,6 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
             watts: sum(&|r| r.watts),
             cost: if one_cur { sum(&|r| r.cost) } else { None },
             cur: curs.first().copied().unwrap_or("$").to_string(),
-            tok: sum(&|r| r.tok),
-            ag_cost: sum(&|r| r.ag_cost),
-            ses: sum(&|r| r.ses),
-            jobs: sum(&|r| r.jobs),
-            job_kwh: sum(&|r| r.job_kwh),
-            jobs_partial: partial,
             hours: None,
         };
         for &(c, x, cw) in &cols {
@@ -969,15 +788,13 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
                 Some(c) => sf!(24, "{}{}", c.title(), if f.psort_rev { "▲" } else { "▼" }),
                 None => sf!(24, "as listed"),
             };
-            let sb = sf!(64, "sort {by} (n w c t < >)");
+            let sb = sf!(64, "sort {by} (n w c < >)");
             let hb = count_hint(f, rows.len());
             let segs = [
                 Hint::act("e back", Act::Key(b'e')),
-                Hint::new(if partial { "≥: job labels left out" } else { "" }).styled(cx.warn_st()),
                 Hint::new(if f.filter.is_empty() { "" } else { &hb }).styled(cx.hi_st()),
                 Hint::new("q quits"),
                 Hint::act("d period", Act::Key(b'd')),
-                Hint::act("D days", Act::Key(b'D')),
                 Hint::act("/ filter", Act::Key(b'/')),
                 Hint::new(&sb),
                 Hint::new(if f.filter.is_empty() { &hb } else { "" }),
@@ -994,7 +811,7 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
 impl Fleet {
     /// A key in the fleet's cards, table or period view; false when it is
     /// not one of theirs (the caller goes on with it).
-    pub fn on_key(&mut self, k: u8, agent_days: u16) -> bool {
+    pub fn on_key(&mut self, k: u8) -> bool {
         if self.filter_edit {
             match k {
                 3 => return false,
@@ -1023,7 +840,7 @@ impl Fleet {
                 true
             }
             b'd' if self.period_on => {
-                self.pperiod = (self.pperiod + 1) % super::super::jobsview::periods(agent_days).len();
+                self.pperiod = (self.pperiod + 1) % 3;
                 self.pscroll = Default::default();
                 true
             }
@@ -1118,12 +935,6 @@ impl Fleet {
         if self.period_on || self.table_on { 1 } else { self.grid.row_h(0).max(1) }
     }
 
-    /// The `D` period was just set: show it.
-    pub fn want_custom_period(&mut self, days: u16) {
-        self.pperiod = super::super::jobsview::periods(days).iter().position(|&d| d == days).unwrap_or(0);
-        self.pscroll = Default::default();
-    }
-
     /// The layout picked, for the help.
     pub fn layout_name(&self) -> &'static str {
         self.layout.name()
@@ -1152,10 +963,10 @@ mod tests {
     /// A live host with these CPU, memory and power values.
     fn live(f: &mut Fleet, i: usize, name: &str, cpu: f64, mem_pct: f64, watts: Option<f64>) {
         let h = &mut f.hosts[i];
-        let names = ["cpu", "mem.total", "mem.used", "p.pkg", "load1", "tok.in", "tok.out"];
+        let names = ["cpu", "mem.total", "mem.used", "p.pkg", "load1"];
         h.dir.set_all(names.iter().map(|&n| (n, 1)));
-        h.dir.vals = vec![cpu as i64, 1000, (mem_pct * 10.0) as i64, watts.map_or(crate::codec::MISSING, |w| w as i64), 2, i as i64 * 100, 0];
-        h.info.set(format!("host={name}\nagents=claude\nboot={}\n", sys::now() - 3 * 86400).as_bytes());
+        h.dir.vals = vec![cpu as i64, 1000, (mem_pct * 10.0) as i64, watts.map_or(crate::codec::MISSING, |w| w as i64), 2];
+        h.info.set(format!("host={name}\nboot={}\n", sys::now() - 3 * 86400).as_bytes());
         h.have = true;
         h.live_seen = true;
         h.state = HostState::Live;
@@ -1184,27 +995,27 @@ mod tests {
         f.hosts[3].state = HostState::Down;
         f.hosts[3].info.set(b"host=delta\n");
         assert_eq!(names(&f, &order(&f, 0)), ["alpha", "Bravo", "charlie", "delta", "h04"], "as listed");
-        assert!(f.on_key(b'c', 0));
+        assert!(f.on_key(b'c'));
         assert_eq!(names(&f, &order(&f, 0)), ["Bravo", "charlie", "alpha", "delta", "h04"], "busiest first, no value last");
-        assert!(f.on_key(b'c', 0));
+        assert!(f.on_key(b'c'));
         assert_eq!(names(&f, &order(&f, 0)), ["alpha", "charlie", "Bravo", "delta", "h04"], "again: the other way, no value still last");
-        f.on_key(b'w', 0);
+        f.on_key(b'w');
         assert_eq!(names(&f, &order(&f, 0))[..3], ["charlie", "alpha", "Bravo"]);
-        f.on_key(b'm', 0);
+        f.on_key(b'm');
         assert_eq!(names(&f, &order(&f, 0))[..3], ["charlie", "alpha", "Bravo"]);
-        f.on_key(b'n', 0);
+        f.on_key(b'n');
         assert_eq!(names(&f, &order(&f, 0)), ["alpha", "Bravo", "charlie", "delta", "h04"], "names A to Z, case ignored");
-        f.on_key(b's', 0);
+        f.on_key(b's');
         assert_eq!(names(&f, &order(&f, 0))[0], "delta", "trouble first");
         // < > step through every column and back to the hosts table's order
         f.sort = None;
         for c in Col::ALL {
-            assert!(f.on_key(b'>', 0));
+            assert!(f.on_key(b'>'));
             assert_eq!(f.sort, Some(c));
         }
-        f.on_key(b'>', 0);
+        f.on_key(b'>');
         assert_eq!(f.sort, None);
-        f.on_key(b'<', 0);
+        f.on_key(b'<');
         assert_eq!(f.sort, Some(Col::Up));
         // a click on a heading sorts by it
         assert!(f.sort_col(Col::ALL.iter().position(|&c| c == Col::Gpu).unwrap() as u8));
@@ -1218,18 +1029,18 @@ mod tests {
         live(&mut f, 0, "gpu-box", 10.0, 50.0, None);
         live(&mut f, 1, "nas", 10.0, 50.0, None);
         live(&mut f, 2, "GPU-two", 10.0, 50.0, None);
-        assert!(f.on_key(b'/', 0));
+        assert!(f.on_key(b'/'));
         for &k in b"gpux" {
-            assert!(f.on_key(k, 0));
+            assert!(f.on_key(k));
         }
         assert!(order(&f, 0).is_empty());
-        f.on_key(127, 0);
-        assert!(f.on_key(b'\r', 0));
+        f.on_key(127);
+        assert!(f.on_key(b'\r'));
         assert!(!f.filter_edit);
         assert_eq!(names(&f, &order(&f, 0)), ["gpu-box", "GPU-two"]);
         // typed keys are the filter's while it is typed, not sort keys
-        f.on_key(b'/', 0);
-        f.on_key(b'c', 0);
+        f.on_key(b'/');
+        f.on_key(b'c');
         assert_eq!(f.sort, None);
         assert_eq!(f.filter, "gpuc");
         assert!(f.end_filter());
@@ -1268,12 +1079,12 @@ mod tests {
         assert!(f.table_on);
         assert!(line(&s, 0).contains("host") && line(&s, 0).contains("cpu"), "{}", all(&s));
         // v: the cards (they scroll), v again: back to choosing by size
-        assert!(f.on_key(b'v', 0));
+        assert!(f.on_key(b'v'));
         assert_eq!(f.layout, Layout::Cards);
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None);
         assert!(!f.table_on && f.grid.scrolls());
-        f.on_key(b'v', 0);
+        f.on_key(b'v');
         assert_eq!(f.layout, Layout::Auto);
         // a filter that leaves few hosts: cards again
         f.filter = "host-0".into();
@@ -1293,7 +1104,7 @@ mod tests {
             live(&mut f, i, &format!("host-{i:02}"), (i * 13 % 100) as f64, 40.0, Some(20.0 + i as f64));
         }
         f.layout = Layout::Table;
-        f.on_key(b'c', 0);
+        f.on_key(b'c');
         let mut s = Screen::default();
         for (w, h) in [(40, 12), (60, 20), (80, 24), (120, 40), (200, 60), (300, 80), (8, 1), (20, 2), (30, 3), (12, 5)] {
             s.resize(w, h);
@@ -1370,20 +1181,6 @@ mod tests {
         assert_eq!(energy_step(0), 900);
     }
 
-    #[test]
-    fn agents_periods_summed_over_kinds_and_today_from_an_older_daemon() {
-        let ans = br#"{"t":1,"live":[],"today":[{"kind":"claude","tok":1}],
-          "periods":[{"name":"today","kinds":[{"kind":"claude","tok":5,"cost":1.5,"sessions":2},{"kind":"codex","tok":7,"sessions":1}]},
-                     {"name":"7d","kinds":[{"kind":"claude","tok":100}]}]}"#;
-        let parse = |t: &[u8]| ag_periods(&crate::proto::agents::parse(t).unwrap());
-        let p = parse(ans);
-        assert_eq!(p[0], AgPeriod { name: "today".into(), tok: 12.0, cost: Some(1.5), sessions: 3.0 });
-        assert_eq!(p[1].tok, 100.0);
-        assert_eq!(p[1].cost, None);
-        let old = parse(br#"{"t":1,"live":[],"today":[{"kind":"pi","tok":3,"cost":0.25}]}"#);
-        assert_eq!(old, vec![AgPeriod { name: "today".into(), tok: 3.0, cost: Some(0.25), sessions: 0.0 }]);
-    }
-
     /// A power query's answer as the daemon sends it: `p.pkg` at `w` watts
     /// in every bucket (each with `n` samples), and the tag.
     fn energy_answer(start: i64, step: u32, nb: usize, w: f64, n: i32) -> proto::RFrame {
@@ -1408,12 +1205,12 @@ mod tests {
         on_energy(h, &r, 1000);
         let e = h.energy.unwrap();
         assert!((e.wh - 100.0).abs() < 1e-6 && (e.covered_s - 3600.0).abs() < 1e-6, "{e:?}");
-        let r = prow(h, 1000, "today");
+        let r = prow(h, 1000);
         assert!((r.kwh.unwrap() - 0.1).abs() < 1e-9);
         assert!((r.cost.unwrap() - 0.05).abs() < 1e-9);
         assert!((r.watts.unwrap() - 100.0).abs() < 1e-6);
         // another period's energy is not shown for this one
-        assert!(prow(h, 2000, "today").kwh.is_none());
+        assert!(prow(h, 2000).kwh.is_none());
         // half-covered buckets count half
         on_energy(h, &energy_answer(1000, 900, 4, 60.0, 450), 1000);
         assert!((h.energy.unwrap().wh - 50.0).abs() < 1e-6);
@@ -1430,15 +1227,12 @@ mod tests {
         for i in 0..30 {
             live(&mut f, i, &format!("host-{i:02}"), 5.0, 30.0, Some(50.0));
             let h = &mut f.hosts[i];
-            h.info.set(format!("host=host-{i:02}\nagents=claude\nprice_per_kwh=0.25\ncurrency=$\n").as_bytes());
+            h.info.set(format!("host=host-{i:02}\nprice_per_kwh=0.25\ncurrency=$\n").as_bytes());
             h.energy = Some(Energy { start, wh: 1000.0 * (i + 1) as f64, covered_s: 36000.0 });
-            let body =
-                format!(r#"{{"t":1,"live":[],"periods":[{{"name":"today","kinds":[{{"kind":"claude","tok":{},"cost":{},"sessions":1}}]}}]}}"#, 1000 * i, i);
-            keep_answer(&mut h.agents, crate::proto::agents::parse(body.as_bytes()).unwrap());
         }
-        assert!(f.on_key(b'e', 0));
+        assert!(f.on_key(b'e'));
         assert!(f.period_on);
-        f.on_key(b'w', 0);
+        f.on_key(b'w');
         let mut s = Screen::default();
         for (w, h) in [(40, 12), (80, 24), (120, 40), (200, 60), (300, 80), (8, 1), (20, 3), (30, 5)] {
             s.resize(w, h);
@@ -1455,39 +1249,24 @@ mod tests {
                 assert!(line(&s, h - 2).contains("Σ 30 hosts") && line(&s, h - 2).contains("465"), "{txt}");
                 if w >= 80 {
                     assert!(line(&s, h - 2).contains("$116") && line(&s, 2).contains("$7.50"), "{txt}");
-                    assert!(line(&s, 2).contains("29.0k") && line(&s, 2).contains("$29.00"), "{txt}");
                 }
             }
         }
-        // a daemon that left job labels out: its totals and the fleet's are
-        // lower bounds, marked, and the footer says why
-        let groups = format!(r#"{{"live":[],"from":{start},"groups":[{{"label":"build","jobs":4,"wh":2000}}],"groups_more":3}}"#);
-        assert!(f.hosts[29].jobs_feed.merge(groups.as_bytes(), sys::now()));
-        s.resize(160, 40);
-        s.clear();
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None);
-        let txt = all(&s);
-        assert!(line(&s, 2).contains("≥4") && line(&s, 2).contains("≥2.00"), "{txt}");
-        assert!(line(&s, 38).contains("≥4"), "{txt}");
-        assert!(line(&s, 39).contains("≥: job labels left out"), "{txt}");
         // d: the next period (7 days): nothing for it yet
-        assert!(f.on_key(b'd', 0));
-        assert_eq!(f.period_days(0), 7);
+        assert!(f.on_key(b'd'));
+        assert_eq!(f.period_days(), 7);
         s.resize(120, 40);
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None);
         assert!(line(&s, 0).contains("last 7 days") && !line(&s, 2).contains("30.0"), "{}", all(&s));
-        f.on_key(b'd', 0);
-        f.on_key(b'd', 0);
-        assert_eq!(f.period_days(0), 1, "1, 7, 30 and around");
-        f.want_custom_period(90);
-        assert_eq!(f.period_days(90), 90);
+        f.on_key(b'd');
+        f.on_key(b'd');
+        assert_eq!(f.period_days(), 1, "1, 7, 30 and around");
         // e: back to the table or cards
-        assert!(f.on_key(b'e', 0));
+        assert!(f.on_key(b'e'));
         assert!(!f.period_on);
     }
 
-    #[cfg(all(feature = "agents", feature = "jobs"))]
     #[test]
     fn period_requests_ask_once_a_minute_and_at_once_for_another_period() {
         use std::io::Read;
@@ -1496,7 +1275,7 @@ mod tests {
         let (a, mut srv) = crate::sys::LocalStream::pair().unwrap();
         srv.set_read_timeout(Some(std::time::Duration::from_millis(300))).unwrap();
         let h = &mut f.hosts[0];
-        h.info.set(b"host=box\nagents=claude\njobs=1\n");
+        h.info.set(b"host=box\n");
         h.conn = Some(Conn::new(Stream::Local(a)));
         f.open = true;
         let read = |srv: &mut crate::sys::LocalStream| {
@@ -1518,27 +1297,19 @@ mod tests {
             }
             tys
         };
-        let o = crate::tui::btheme::Opts::DEFAULT;
         f.period_on = true;
-        f.set_sub(Sub::Period, &o);
-        assert_eq!(read(&mut srv), [proto::req::AGENTS, proto::req::JOBS, proto::req::QUERY]);
-        assert_eq!(f.hosts[0].pending, PEND_AGENTS | PEND_JOBS | PEND_ENERGY);
-        f.set_sub(Sub::Period, &o);
+        f.set_sub(Sub::Period);
+        assert_eq!(read(&mut srv), [proto::req::QUERY]);
+        assert_eq!(f.hosts[0].pending, PEND_ENERGY);
+        f.set_sub(Sub::Period);
         assert!(read(&mut srv).is_empty(), "not again within the minute");
-        f.on_key(b'd', 0);
-        f.set_sub(Sub::Period, &o);
-        assert_eq!(read(&mut srv).len(), 3, "another period: at once");
-        // the table asks only for the running jobs, every 15 s
+        f.on_key(b'd');
+        f.set_sub(Sub::Period);
+        assert_eq!(read(&mut srv), [proto::req::QUERY], "another period: at once");
+        // the cards and table ask for nothing
         f.period_on = false;
         f.table_on = true;
-        f.set_sub(Sub::Cards, &o);
-        assert_eq!(read(&mut srv), [proto::req::JOBS]);
-        f.set_sub(Sub::Cards, &o);
-        assert!(read(&mut srv).is_empty());
-        // the cards ask for nothing
-        f.table_on = false;
-        f.hosts[0].live_jobs_req_ns = 0;
-        f.set_sub(Sub::Cards, &o);
+        f.set_sub(Sub::Cards);
         assert!(read(&mut srv).is_empty());
     }
 }

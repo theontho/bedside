@@ -1,5 +1,5 @@
 //! `bedside status`, `bedside fsck` and development commands
-//! (chunk-stats, bench-sample; bench-jobs is `jobs::bench`).
+//! (chunk-stats, bench-sample).
 use crate::Args;
 use crate::budget;
 use crate::codec::{self, MISSING};
@@ -318,7 +318,7 @@ pub(crate) fn storage_report(input: &crate::storageplan::Input, base: &crate::st
     let del = sp::deletions(input, &p);
     let _ = writeln!(o, "{:<13} {:>10} {:>11} {:>24} {:>21}  {:<6}now", "detail", "used", "per day", "goes back", "uses", "");
     let status = |r: &sp::Row| if r.set { "set" } else { "auto" };
-    for c in 0..4 {
+    for c in 0..3 {
         let (r, was) = (&p.rows[c], &old.rows[c]);
         let pd = format!("{}{}", if r.estimated { "~" } else { "" }, h(r.rate));
         let arrow = |a: String, b: String| if a == b { b } else { format!("{a} → {b}") };
@@ -332,11 +332,11 @@ pub(crate) fn storage_report(input: &crate::storageplan::Input, base: &crate::st
     if let Some(m) = p.below_minimum().or_else(|| p.over_limit()) {
         let _ = writeln!(o, "{m}");
     }
-    o.push_str("agents/, jobs/live.state and the open hour (the WAL) are outside the limit\n");
+    o.push_str("the open hour (the WAL) is outside the limit\n");
     o
 }
 
-/// The total, disk use per category (tiers and jobs), the budgets, and
+/// The total, disk use per category (tiers), the budgets, and
 /// the steady size each retention leads to at the recent growth (stat
 /// only). The settings are those in use: the daemon's when it reports
 /// them (`store.*`), else the config's as the daemon would plan them.
@@ -347,7 +347,7 @@ fn storage(o: &mut String, cfg: &Config, now: i64, daemon_info: Option<&str>) {
     let mut auto = r.auto;
     for (i, name) in budget::NAMES.iter().chain(&["total"]).enumerate() {
         let Some(u) = get(&format!("store.{name}")).and_then(budget::parse_info) else { continue };
-        if i == 4 {
+        if i == 3 {
             st.budgets.total = u.budget;
         } else {
             st.retention[i] = u.retention;
@@ -369,9 +369,9 @@ fn storage(o: &mut String, cfg: &Config, now: i64, daemon_info: Option<&str>) {
     for (t, ret) in [&mut tiers.raw, &mut tiers.m1, &mut tiers.m15].into_iter().zip(st.retention) {
         t.retention = ret;
     }
-    let u = budget::usage(&cfg.data_dir, &tiers, st.retention[3], &st.budgets, now);
+    let u = budget::usage(&cfg.data_dir, &tiers, &st.budgets, now);
     // whose each row is, in the storage page's words
-    let set: [bool; 4] = crate::storageplan::Choice::configured(&st, auto).set;
+    let set: [bool; 3] = crate::storageplan::Choice::configured(&st, auto).set;
     // the stored spacing: a sub-second sampling period stores one a second
     let every =
         get("interval").and_then(|v| v.trim().parse::<f64>().ok()).filter(|&v| v > 0.0).map_or_else(|| crate::storageplan::raw_every(cfg), |v| v.max(1.0));
@@ -379,9 +379,9 @@ fn storage(o: &mut String, cfg: &Config, now: i64, daemon_info: Option<&str>) {
     storage_table(o, &u, &names, &set);
 }
 
-fn storage_table(o: &mut String, u: &[budget::Usage; 5], names: &[String; 4], set: &[bool; 4]) {
+fn storage_table(o: &mut String, u: &[budget::Usage; 4], names: &[String; 3], set: &[bool; 3]) {
     let _ = writeln!(o, "{:<13} {:>6} {:>11} {:>12} {:>17}  goes back", "detail", "files", "size", "per day", "oldest");
-    for (i, x) in u[..4].iter().enumerate() {
+    for (i, x) in u[..3].iter().enumerate() {
         let _ = writeln!(
             o,
             "{:<13} {:>6} {:>11} {:>12} {:>17}  {} {}",
@@ -402,7 +402,7 @@ fn storage_table(o: &mut String, u: &[budget::Usage; 5], names: &[String; 4], se
     let st = budget::total_steady(u);
     let _ = writeln!(o, "projection (growth from the last week's complete files):");
     for (i, x) in u.iter().enumerate() {
-        let _ = writeln!(o, "  {}", budget::projection_line(if i == 4 { "total" } else { budget::NAMES[i] }, x, st));
+        let _ = writeln!(o, "  {}", budget::projection_line(if i == 3 { "total" } else { budget::NAMES[i] }, x, st));
     }
 }
 
@@ -645,12 +645,12 @@ mod tests {
         let day = 86400;
         let raw = budget::Usage { files: 73, bytes: 10 << 20, oldest: 0, per_day: Some(2.0 * 1048576.0), retention: 30 * day, budget: Some(50 << 20) };
         let m1 = budget::Usage { files: 0, bytes: 0, oldest: 0, per_day: None, retention: 730 * day, budget: None };
-        let jobs = budget::Usage { files: 4, bytes: 4096, oldest: 0, per_day: Some(1024.0), retention: 180 * day, budget: None };
+        let m15 = budget::Usage { files: 4, bytes: 4096, oldest: 0, per_day: Some(1024.0), retention: 3650 * day, budget: None };
         let total =
             budget::Usage { files: 77, bytes: (10 << 20) + 4096, oldest: 0, per_day: Some(2.0 * 1048576.0 + 1024.0), retention: 0, budget: Some(1 << 30) };
         let mut o = String::new();
-        let names = ["every 2 s", "every minute", "every 15 min", "jobs"].map(String::from);
-        storage_table(&mut o, &[raw, m1, m1, jobs, total], &names, &[true, false, false, true]);
+        let names = ["every 2 s", "every minute", "every 15 min"].map(String::from);
+        storage_table(&mut o, &[raw, m1, m15, total], &names, &[true, false, true]);
         let lines: Vec<&str> = o.lines().collect();
         assert_eq!(lines[0], "detail         files        size      per day            oldest  goes back");
         assert!(
@@ -659,9 +659,9 @@ mod tests {
             lines[1]
         );
         assert!(lines[2].starts_with("every minute       0         0 B            -                 -  2 years auto"), "{}", lines[2]);
-        assert_eq!(lines[6], "  raw   10.0 MiB, ~2.0 MiB/day, 30 d → ~60.0 MiB steady; budget 50.0 MiB holds ~25 d");
-        assert_eq!(lines[7], "  1m    0 B, 2 y retention (no complete files yet); no budget");
-        assert_eq!(lines[9], "  jobs  4.0 KiB, ~1.0 KiB/day, 180 d → ~180.0 KiB steady; no budget");
-        assert_eq!(lines[10], "  total 10.0 MiB, ~2.0 MiB/day → ~60.2 MiB steady; budget 1.0 GiB, fits");
+        assert_eq!(lines[5], "  raw   10.0 MiB, ~2.0 MiB/day, 30 d → ~60.0 MiB steady; budget 50.0 MiB holds ~25 d");
+        assert_eq!(lines[6], "  1m    0 B, 2 y retention (no complete files yet); no budget");
+        assert_eq!(lines[7], "  15m   4.0 KiB, ~1.0 KiB/day, 10 y → ~3.6 MiB steady; no budget");
+        assert_eq!(lines[8], "  total 10.0 MiB, ~2.0 MiB/day → ~63.6 MiB steady; budget 1.0 GiB, fits");
     }
 }

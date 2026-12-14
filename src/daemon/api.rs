@@ -9,9 +9,9 @@ use crate::proto::{self, check_query, req, resp};
 use crate::{elog, procs, sys};
 use std::net::{IpAddr, Ipv4Addr};
 
-/// What the `[api]` disclosure settings (`proc_args`, `proc_env`,
-/// `agent_details`) know of a connection: from the session it actually
-/// negotiated, not from the config.
+/// What the `[api]` disclosure settings (`proc_args`, `proc_env`) know of
+/// a connection: from the session it actually negotiated, not from the
+/// config.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Session {
     /// the local socket or named pipe (the CLI, the TUI, `connect --stdio`)
@@ -311,7 +311,7 @@ impl Daemon<'_> {
 
     /// What changed since `cursor` (`y`), and a new cursor.
     pub(super) fn changes_since(&mut self, cursor: &proto::changes::Cursor) -> proto::changes::Changes {
-        use proto::changes::{Changes, Span};
+        use proto::changes::Changes;
         let now = sys::now();
         let mut j = self.changes.borrow_mut();
         let since = j.since(cursor);
@@ -324,19 +324,10 @@ impl Daemon<'_> {
         let first = c.history_oldest.iter().flatten().min().copied();
         // a full answer: everything kept; else the earliest change, when
         // anything is kept at all
-        let from = |i: usize, oldest: Option<i64>| match since {
-            Some(f) => oldest.map(|_| f[i]),
-            None => oldest,
+        c.history_from = match since {
+            Some(f) => first.map(|_| f),
+            None => first,
         };
-        c.history_from = from(0, first);
-        if let Some(a) = &self.agents {
-            let o = a.oldest(now);
-            c.agents = Some(Span::new(from(1, o), o));
-        }
-        if let Some(jt) = &self.jobs {
-            let o = jt.oldest();
-            c.jobs = Some(Span::new(from(2, o), o));
-        }
         c
     }
 
@@ -364,7 +355,7 @@ impl Daemon<'_> {
                 self.clients[ci].subscribed = true;
                 if sub.events() {
                     let s = self.clients[ci].session();
-                    let view = View { details: disclose(&self.cfg.agent_details, s, false), args: disclose(&self.cfg.proc_args, s, false) };
+                    let view = View { args: disclose(&self.cfg.proc_args, s, false) };
                     self.clients[ci].events.get_or_insert_with(|| Box::new(Queue::new(view)));
                     self.start_feed();
                 } else {
@@ -387,46 +378,9 @@ impl Daemon<'_> {
                 let res = self.db.query(&self.reg, &names, start, stop, step);
                 proto::history_frame(out, &res, Some(&raw)).map_err(|_| proto::err::TOO_LARGE)?;
             }
-            req::JOBS => {
-                let (since, flags) = proto::decode_jobs(payload).map_err(|_| "Corrupt")?;
-                let groups = flags & proto::JOBS_GROUPS != 0;
-                let details = disclose(&self.cfg.agent_details, self.clients[ci].session(), false);
-                text_frame(&mut self.text_buf, out, resp::JOBS, |s| match &mut self.jobs {
-                    Some(j) => {
-                        let links = crate::links::agents_for_jobs(self.agents.as_mut(), j, sys::now(), details);
-                        if groups {
-                            j.write_groups_json(s, since, &links, details);
-                        } else {
-                            j.write_json_with_agents(s, since, &links, details);
-                        }
-                    }
-                    None => s.push_str("{\"live\":[],\"done\":[]}"),
-                });
-            }
-            req::JOB_SERIES => {
-                let key = proto::decode_job_series(payload).map_err(|_| "Corrupt")?;
-                let j = self.jobs.as_ref().ok_or("NoJobs")?;
-                proto::history_frame(out, &j.series(key), None).map_err(|_| proto::err::TOO_LARGE)?;
-            }
             req::PROCS => {
                 let session = self.clients[ci].session();
                 self.answer_procs(session, payload, out)?;
-            }
-            req::AGENTS => {
-                // every form of `g`, ranges included (proto::usage)
-                let q = proto::usage::decode(payload).map_err(|_| "Corrupt")?;
-                let details = q.flags & proto::AGENTS_NO_DETAILS == 0 && disclose(&self.cfg.agent_details, self.clients[ci].session(), false);
-                let jlinks = crate::links::jobs_for_agents(self.jobs.as_ref());
-                let a = self.agents.as_mut().ok_or("NoAgents")?;
-                self.text_buf.clear();
-                a.write_answer(&mut self.text_buf, sys::now(), details, &jlinks, &q);
-                // (years of per-day rows by model and repository)
-                if self.text_buf.len() > proto::MAX_FRAME as usize - 64 {
-                    return Err("TooLarge");
-                }
-                let at = proto::begin(out, resp::AGENTS);
-                out.extend_from_slice(self.text_buf.as_bytes());
-                proto::end(out, at);
             }
             req::SENSORS => {
                 use std::fmt::Write as _;
@@ -490,13 +444,6 @@ impl Daemon<'_> {
                 let cursor = proto::changes::decode_request(payload).map_err(|_| "Corrupt")?;
                 let c = self.changes_since(&cursor);
                 text_frame(&mut self.text_buf, out, resp::CHANGES, |s| proto::changes::write(s, &c));
-            }
-            req::ALERTS => {
-                no_payload(payload)?;
-                let a = self.alerts.as_ref().ok_or(proto::err::NO_ALERTS)?;
-                // waiting sessions' places and titles as agent details
-                let details = disclose(&self.cfg.agent_details, self.clients[ci].session(), false);
-                text_frame(&mut self.text_buf, out, resp::ALERTS, |s| a.write_answer(s, sys::now(), details));
             }
             _ => return Err("UnknownRequest"),
         }
@@ -703,20 +650,16 @@ mod tests {
     /// refuses exactly the payloads the daemon refuses, with its error.
     #[test]
     fn check_request_agrees_with_the_daemon() {
-        let (_root, mut cfg) = test_cfg("dcheckreq");
-        cfg.jobs = true;
+        let (_root, cfg) = test_cfg("dcheckreq");
         let mut d = test_daemon(&cfg);
         let mut c = attach(&mut d);
         let mut good: Vec<Vec<u8>> = Vec::new();
         let mut b = Vec::new();
-        for ty in [req::INFO, req::SENSORS, req::ALERTS] {
+        for ty in [req::INFO, req::SENSORS] {
             proto::empty_frame(&mut b, ty);
         }
         proto::query_frame(&mut b, 1_800_000_000, 1_800_000_060, 10, &["cpu"]);
-        proto::jobs_frame(&mut b, 0, proto::JOBS_GROUPS);
-        proto::job_series_frame(&mut b, "L1");
         proto::procs::request_pids_frame(&mut b, proto::procs::SortKey::Mem, 3, &[1]).unwrap();
-        proto::usage::request_frame(&mut b, &proto::usage::AgentsRequest::new(0, 0, 0));
         proto::listening::request_frame(&mut b, &["PATH"]);
         proto::changes::request_frame(&mut b, &proto::changes::Cursor::NONE);
         let mut rest = &b[..];
@@ -810,26 +753,19 @@ mod tests {
         assert!(win(b"\x05\x00cpu\0x"));
     }
 
-    /// A query is answered with `C`, holding the buckets of the result; the
-    /// old query `q` is refused, and so is a query with bytes after it.
-    /// `y` on a daemon with agents and jobs: a first answer is full and
-    /// spans what each store keeps; a cursor then follows a late write of
-    /// each store.
-    #[cfg(all(feature = "agents", feature = "jobs", feature = "storage"))]
+    /// `y` on a daemon: a first answer is full and spans what the store
+    /// keeps; a cursor then follows a late write.
+    #[cfg(feature = "storage")]
     #[test]
     fn changes_answer_follows_the_stores() {
         use crate::changes::Store;
         use proto::changes::{Cursor, decode_request, parse};
-        let (root, mut cfg) = test_cfg("dchanges");
-        cfg.jobs = true;
-        cfg.agent_coord_dir = root.0.join("ac");
-        cfg.cgroup_root = root.0.join("cg");
+        let (_root, cfg) = test_cfg("dchanges");
         let now = sys::now();
         let mut d = test_daemon(&cfg);
         // the journal as started at `now`: the daemon's own start may come
         // a second later, and its start lines would be the frontiers then
         *d.changes.borrow_mut() = crate::changes::Journal::open(None, now);
-        d.agents = Some(scratch_agents(&root.0, &d));
         let mut c = attach(&mut d);
         let ask = |d: &mut Daemon, c: &mut LocalStream, cur: &Cursor| {
             let mut b = Vec::new();
@@ -840,24 +776,15 @@ mod tests {
         };
         let first = ask(&mut d, &mut c, &Cursor::NONE);
         assert!(first.full && first.history_from.is_none(), "nothing stored yet: {first:?}");
-        let a_old = Some(crate::agents::bucket_of(now - 90 * 86400));
-        assert_eq!(first.agents, Some(proto::changes::Span::new(a_old, a_old)));
-        assert_eq!(first.jobs, Some(proto::changes::Span::new(None, None)));
         assert!(decode_request(first.cursor.as_bytes()).is_ok());
-        // a sample, a job that ends, usage of two hours ago read late
+        // a sample, and a late write two hours back
         let vals = vec![1; d.reg.count()];
         d.db.append(&mut d.reg, now, &vals).unwrap();
         let second = ask(&mut d, &mut c, &first.cursor);
         assert!(!second.full && second.history_from == Some(now) && second.history_oldest[0] == Some(now - now.rem_euclid(3600)), "{second:?}");
-        crate::changes::note(&Some(d.changes.clone()), Store::Agents, now - 7200, now - 7200);
-        crate::changes::note(&Some(d.changes.clone()), Store::Jobs, now, now);
+        crate::changes::note(&Some(d.changes.clone()), Store::History, now - 7200, now - 7200);
         let third = ask(&mut d, &mut c, &second.cursor);
-        assert_eq!(third.agents.unwrap().from, Some(now - 7200));
-        assert_eq!(third.history_from, Some(now));
-        // the start's own lines: frontiers at the daemon's start
-        assert!(third.jobs.unwrap().from.is_none(), "no job kept: nothing to fetch");
-        let fourth = ask(&mut d, &mut c, &third.cursor);
-        assert!(fourth.agents.unwrap().from.unwrap() >= now - 1, "{fourth:?}");
+        assert_eq!(third.history_from, Some(now - 7200));
         // a cursor of another daemon
         let mut alien = *third.cursor.as_bytes();
         alien[1] ^= 1;
@@ -865,273 +792,6 @@ mod tests {
         assert!(ask(&mut d, &mut c, &alien).full);
         let (ty, p) = roundtrip(&mut d, 0, &mut c, &frame(req::CHANGES, &[0; 39]));
         assert_eq!((ty, p.as_slice()), (resp::ERR, &b"Corrupt"[..]));
-    }
-
-    /// An agents tracker on a scratch home (none of this user's logs),
-    /// noting into `d`'s change journal.
-    #[cfg(all(feature = "agents", feature = "jobs", feature = "storage"))]
-    fn scratch_agents(root: &std::path::Path, d: &Daemon) -> crate::features::AgentsTracker {
-        let o = crate::agents::Opts {
-            home: root.join("home"),
-            claude_dir: None,
-            codex_dir: None,
-            opencode_dir: None,
-            opencode_db: None,
-            dir: root.join("agents"),
-            retention: 90 * 86400,
-            scan_secs: 5,
-            read_per_pass: 1 << 20,
-            watch: false,
-            migrate: false,
-        };
-        let mut a = crate::features::AgentsTracker::new(o);
-        a.set_changes(d.changes.clone());
-        a
-    }
-
-    /// The measurement in the PR of #173: a client that synced 8 hours ago
-    /// reconnects to a host with 30 days of history (the series this
-    /// machine samples), 30 days of agent usage and 1200 finished jobs.
-    /// Requests and bytes (frames both ways) of a full scan as a client
-    /// does it without `y` (per series, and all series in one query per
-    /// tier), and of the `y` sync. `cargo test --release measure_reconnect
-    /// -- --ignored --nocapture`.
-    #[cfg(all(feature = "agents", feature = "jobs", feature = "storage"))]
-    #[test]
-    #[ignore]
-    fn measure_reconnect_after_8h() {
-        use crate::agents::{DayRow, parse::Kind};
-        use crate::store::{self, OwnedSeries, RawSeries};
-        let (root, mut cfg) = test_cfg("dmeasure");
-        cfg.jobs = true;
-        cfg.agent_coord_dir = root.0.join("ac");
-        cfg.cgroup_root = root.0.join("cg");
-        let now = sys::now();
-        let days: i64 = std::env::var("BEDSIDE_MEASURE_DAYS").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
-        let away = 8 * 3600;
-        let t0 = now - away;
-        // jobs: 40 a day, summaries as the tracker writes them
-        let jdir = cfg.data_dir.join("jobs");
-        sys::mkdirp(&jdir).unwrap();
-        let mut rng = 0x9e3779b97f4a7c15u64;
-        let mut rand = move || {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            rng
-        };
-        for k in 0..days * 40 {
-            let end = now - days * 86400 + k * 86400 / 40 + 300;
-            let start = end - 60 - (rand() % 3000) as i64;
-            let line = format!(
-                "{{\"v\":1,\"lease\":\"L{k}\",\"unit\":\"agent-coord-L{k}.scope\",\"label\":\"cargo test\",\"as\":\"agent-{}\",\"repo\":\"/Users/me/src/proj{}\",\"locks\":\"\",\"start\":{start},\"end\":{end},\"wall\":{},\"res_cores\":4,\"res_mem\":8589934592,\"cpu_user_s\":812.4,\"cpu_sys_s\":61.2,\"cpu_seen_s\":870.1,\"cores_avg\":2.71,\"cores_p95\":3.9,\"cores_max\":4.0,\"mem_peak\":3221225472,\"mem_avg\":1610612736,\"io_r\":104857600,\"io_w\":52428800,\"psi_cpu_s\":null,\"psi_mem_s\":null,\"psi_io_s\":null,\"vram_peak\":null,\"sm_avg\":null,\"gpu_active_s\":null,\"e_cpu_wh\":3.2,\"e_gpu_wh\":0.0,\"e_wh\":3.9}}\n",
-                k % 7,
-                k % 3,
-                end - start
-            );
-            let month = crate::jobs::month_name(end);
-            let mut f = sys::open_append(jdir.join(format!("{month}.jsonl"))).unwrap();
-            std::io::Write::write_all(&mut f, line.as_bytes()).unwrap();
-        }
-        // the cursor of a sync 8 hours ago (as a journal written then)
-        let cursor = {
-            let mut j = crate::changes::Journal::open(Some(cfg.data_dir.join(crate::changes::FILE)), t0);
-            j.cursor()
-        };
-        let mut d = test_daemon(&cfg);
-        d.agents = Some(scratch_agents(&root.0, &d));
-        d.sample.reset(d.reg.count(), now);
-        d.col.sample(&mut d.reg, &mut d.sample);
-        let series: Vec<(String, u32)> = d.reg.list.iter().map(|s| (s.name.clone(), s.scale)).collect();
-        let names: Vec<&str> = series.iter().map(|(n, _)| n.as_str()).collect();
-        // history: every sealed hour of the 30 days, values that wander
-        // as a machine's do (most change little from second to second)
-        let tiers = cfg.tiers;
-        let mut sc = crate::codec::Scratch::new();
-        let open = tiers.raw.chunk_start(now);
-        let mut level: Vec<i64> = series.iter().map(|_| (rand() % 1000) as i64).collect();
-        let noise: Vec<u64> = series.iter().map(|_| [0u64, 1, 2, 5, 20][(rand() % 5) as usize]).collect();
-        let mut hour = open - days * 86400;
-        while hour < open {
-            let owned: Vec<OwnedSeries> = series
-                .iter()
-                .enumerate()
-                .map(|(i, (name, scale))| {
-                    let vals = (0..3600)
-                        .map(|_| {
-                            if noise[i] > 0 {
-                                level[i] = (level[i] + (rand() % (2 * noise[i] + 1)) as i64 - noise[i] as i64).clamp(0, 100_000);
-                            }
-                            level[i]
-                        })
-                        .collect();
-                    OwnedSeries { name: name.clone(), scale: *scale, vals }
-                })
-                .collect();
-            let raws: Vec<RawSeries> = owned.iter().map(|s| RawSeries { name: &s.name, scale: s.scale, vals: &s.vals }).collect();
-            for t in tiers.rollups() {
-                store::rollup_into(&mut sc, &cfg.data_dir, &t, hour, 1, &raws).unwrap();
-            }
-            let data = store::encode_raw(&mut sc, hour, 1, 3600, &owned).unwrap();
-            sys::write_atomic(cfg.data_dir.join("raw"), &store::chunk_name(hour), &data).unwrap();
-            hour += 3600;
-        }
-        for t in open..now {
-            let vals: Vec<i64> = (0..d.reg.count()).map(|i| level.get(i).copied().unwrap_or(0) + (t % 3)).collect();
-            d.db.append(&mut d.reg, t, &vals).unwrap();
-        }
-        // agent usage: 12 active hours a day, 3 of 12 (kind, model, repo)
-        // keys a bucket
-        if let Some(a) = &mut d.agents {
-            let keys: Vec<(Kind, String, String)> = (0..12)
-                .map(|k| ([Kind::Claude, Kind::Codex][k % 2], ["opus", "haiku", "gpt"][k % 3].to_string(), format!("/Users/me/src/proj{}", k % 4)))
-                .collect();
-            let mut b = (now - days * 86400) / 900 * 900;
-            while b < now {
-                if (b / 3600) % 24 >= 8 && (b / 3600) % 24 < 20 {
-                    for _ in 0..3 {
-                        let (k, m, r) = keys[(rand() % 12) as usize].clone();
-                        let row = a.usage.entry((b, k, m, r)).or_insert_with(DayRow::default);
-                        row.u.inp += rand() % 50_000;
-                        row.u.out += rand() % 20_000;
-                        row.u.cache_r += rand() % 2_000_000;
-                        row.u.cost = Some(row.u.cost.unwrap_or(0.0) + (rand() % 400) as f64 / 100.0);
-                        row.reqs += 1 + rand() % 40;
-                        row.active_min += rand() % 15;
-                    }
-                }
-                b += 900;
-            }
-        }
-        let mut c = attach(&mut d);
-        #[derive(Default)]
-        struct Tally {
-            reqs: usize,
-            up: usize,
-            down: usize,
-        }
-        let ask = |d: &mut Daemon, c: &mut LocalStream, t: &mut Tally, b: &[u8]| -> (u8, Vec<u8>) {
-            // a request larger than the socket's buffer goes in parts, the
-            // daemon reading between them
-            c.set_nonblocking(true).unwrap();
-            let mut sent = 0;
-            while sent < b.len() {
-                if let Ok(n) = c.write(&b[sent..]) {
-                    sent += n;
-                }
-                d.read_client(0);
-            }
-            c.set_nonblocking(false).unwrap();
-            c.set_read_timeout(Some(std::time::Duration::from_millis(1))).unwrap();
-            let mut got = Vec::new();
-            let mut buf = vec![0u8; 1 << 20];
-            for spin in 0.. {
-                assert!(spin < 100_000, "no answer to {:?}", b.get(4).map(|&x| x as char));
-                d.clients[0].flush();
-                d.answer(0);
-                if let Ok(n) = c.read(&mut buf) {
-                    got.extend_from_slice(&buf[..n]);
-                }
-                if got.len() >= 4 && got.len() >= 4 + u32::from_le_bytes(got[..4].try_into().unwrap()) as usize {
-                    break;
-                }
-            }
-            t.reqs += 1;
-            t.up += b.len();
-            t.down += got.len();
-            (got[4], got[5..].to_vec())
-        };
-        // history over [start, end) at `step`: split as the size check asks
-        let history = |d: &mut Daemon, c: &mut LocalStream, t: &mut Tally, names: &[&str], start: i64, end: i64, step: u32| {
-            let start = start - start.rem_euclid(step as i64);
-            let mut at = start;
-            while at < end {
-                let mut nb = proto::MAX_BUCKETS as i64;
-                while check_query(at, (at + nb * step as i64).min(end), step, names).is_err() {
-                    nb /= 2;
-                }
-                let stop = (at + nb * step as i64).min(end);
-                let (ty, p) = ask(d, c, t, &query_bytes(at, stop, step, names));
-                assert_eq!(ty, resp::COMPACT, "{}", String::from_utf8_lossy(&p));
-                at = stop;
-            }
-        };
-        let agents = |d: &mut Daemon, c: &mut LocalStream, t: &mut Tally, from: i64| {
-            let mut b = from - from.rem_euclid(900);
-            while b < now {
-                let ranges: Vec<(i64, i64)> = (0..4096).map(|k| (b + k * 900, b + (k + 1) * 900)).take_while(|r| r.0 < now).collect();
-                b = ranges.last().unwrap().1;
-                let mut f = Vec::new();
-                proto::usage::request_frame(&mut f, &proto::usage::AgentsRequest::new(0, 0, 0).with_ranges(proto::usage::BY_KEY, ranges));
-                let (ty, p) = ask(d, c, t, &f);
-                assert_eq!(ty, resp::AGENTS, "{}", String::from_utf8_lossy(&p));
-            }
-        };
-        let jobs = |d: &mut Daemon, c: &mut LocalStream, t: &mut Tally, since: i64| {
-            let mut f = Vec::new();
-            proto::jobs_frame(&mut f, since, 0);
-            assert_eq!(ask(d, c, t, &f).0, resp::JOBS);
-        };
-        eprintln!("stores written");
-        let kept = d.db.oldest_held();
-        let a_old = d.agents.as_ref().unwrap().oldest(now).unwrap();
-        let j_old = d.jobs.as_ref().unwrap().oldest().unwrap();
-        let steps = [(1usize, 60u32), (2, 900)];
-        let mut rows = Vec::new();
-        // without `y`: everything kept, one query per series
-        let mut t = Tally::default();
-        for &(i, step) in &steps {
-            for n in &names {
-                history(&mut d, &mut c, &mut t, &[n], kept[i].unwrap(), now + 1, step);
-            }
-        }
-        let hist = (t.reqs, t.up, t.down);
-        agents(&mut d, &mut c, &mut t, a_old);
-        jobs(&mut d, &mut c, &mut t, j_old);
-        rows.push(("full scan, a query per series", hist, (t.reqs, t.up, t.down)));
-        // without `y`: everything kept, every series in one query per tier
-        let mut t = Tally::default();
-        for &(i, step) in &steps {
-            history(&mut d, &mut c, &mut t, &names, kept[i].unwrap(), now + 1, step);
-        }
-        let hist = (t.reqs, t.up, t.down);
-        agents(&mut d, &mut c, &mut t, a_old);
-        jobs(&mut d, &mut c, &mut t, j_old);
-        rows.push(("full scan, every series in one query", hist, (t.reqs, t.up, t.down)));
-        // with `y`
-        let mut t = Tally::default();
-        let mut f = Vec::new();
-        proto::changes::request_frame(&mut f, &cursor);
-        let (ty, p) = ask(&mut d, &mut c, &mut t, &f);
-        assert_eq!(ty, resp::CHANGES);
-        let ch = proto::changes::parse(&p).unwrap();
-        assert!(!ch.full && ch.history_from == Some(t0), "{ch:?}");
-        eprintln!("{}", String::from_utf8_lossy(&p));
-        for &(i, step) in &steps {
-            history(&mut d, &mut c, &mut t, &names, ch.history_start(i).unwrap(), now + 1, step);
-        }
-        let hist = (t.reqs, t.up, t.down);
-        agents(&mut d, &mut c, &mut t, ch.agents.unwrap().start().unwrap());
-        jobs(&mut d, &mut c, &mut t, ch.jobs.unwrap().start().unwrap());
-        rows.push(("y, then what changed", hist, (t.reqs, t.up, t.down)));
-        // raw, for the record: 8 h with `y`, 30 days without
-        let mut r = Tally::default();
-        history(&mut d, &mut c, &mut r, &names, t0, now + 1, 1);
-        let mut r30 = Tally::default();
-        history(&mut d, &mut c, &mut r30, &names, kept[0].unwrap(), now + 1, 1);
-        eprintln!(
-            "{} series, {days} days kept, away {} h; agents rows {}, jobs {}",
-            names.len(),
-            away / 3600,
-            d.agents.as_ref().unwrap().usage.len(),
-            days * 40
-        );
-        eprintln!("| sync | requests | sent | received | of which history (1m + 15m): requests, received |");
-        eprintln!("|---|---:|---:|---:|---:|");
-        for (name, h, all) in rows {
-            eprintln!("| {name} | {} | {} | {} | {}, {} |", all.0, all.1, all.2, h.0, h.2);
-        }
-        eprintln!("raw at 1 s: 8 h {} requests {} bytes; 30 days {} requests {} bytes", r.reqs, r.down, r30.reqs, r30.down);
     }
 
     #[test]
@@ -1989,7 +1649,7 @@ mod tests {
 
     // ------------------------------------------------------------ events
 
-    use crate::proto::events::{self as ev, AgentDetails, AgentSession, EventKind, Job};
+    use crate::proto::events::{self as ev, EventKind};
 
     fn subscribe_bytes(flags: u8) -> Vec<u8> {
         let mut b = Vec::new();
@@ -1998,55 +1658,13 @@ mod tests {
     }
 
     /// One event of each kind, with everything a client may be kept from:
-    /// a session's id, place and title, a command line, a waiting
-    /// session's alert.
+    /// a command line on a listening socket.
     fn every_kind() -> Vec<EventKind> {
-        let mut details = AgentDetails::default();
-        details.session = Some("5e55-secret-id".into());
-        details.cwd = Some("/home/me/secret-project".into());
-        details.repo = Some("/home/me/secret-project".into());
-        details.branch = Some("secret-branch".into());
-        details.title = Some("secret title".into());
-        let mut session = AgentSession::default();
-        (session.id, session.kind, session.state, session.pid) = (1, "claude".into(), ev::AgentState::Working, Some(4242));
-        (session.model, session.start, session.last) = (Some("opus".into()), Some(100), Some(160));
-        session.details = Some(details);
-        let in_state = |state: &str| {
-            let mut s = session.clone();
-            s.state = ev::AgentState::from_name(state);
-            s
-        };
         let mut l = proto::listening::Listener::new(proto::listening::Proto::Tcp, "127.0.0.1".parse().unwrap(), 8080);
         l.pid = Some(77);
         l.name = "srv".into();
         l.args = Some("srv --password secret-arg".into());
-        let mut alert = proto::alerts::Alert::default();
-        (alert.rule, alert.subject, alert.since, alert.value) = ("wait".into(), "agents.claude.5e55-sec".into(), 150, Some(120.0));
-        alert.msg = "claude session in secret-project (secret title) waiting for input for 2m".into();
-        let mut job = Job::default();
-        (job.lease, job.label, job.unit) = (Some("L9".into()), "secret-label".into(), Some("secret-unit.service".into()));
-        (job.agent, job.repo, job.start) = (Some("secret-agent".into()), Some("/home/me/secret-repo".into()), Some(100));
-        let mut ended = job.clone();
-        ended.end = Some(200);
-        let mut v = vec![
-            EventKind::AgentStarted(session.clone()),
-            EventKind::AgentWaiting(in_state("idle")),
-            EventKind::AgentWorking(session.clone()),
-            EventKind::AgentEnded(in_state("recent")),
-            EventKind::JobStarted(job),
-            EventKind::JobEnded(ended),
-            EventKind::ListenerOpened(l.clone()),
-            EventKind::ListenerClosed(l),
-        ];
-        // a build without alerts has none to send (nor the rules to hide
-        // a place in one)
-        if cfg!(feature = "alerts") {
-            v.push(EventKind::AlertFired(alert.clone()));
-            let mut cleared = alert;
-            (cleared.state, cleared.until) = (proto::alerts::State::Cleared, Some(170));
-            v.push(EventKind::AlertCleared(cleared));
-        }
-        v
+        vec![EventKind::ListenerOpened(l.clone()), EventKind::ListenerClosed(l)]
     }
 
     /// The `H` payloads among `frames`.
@@ -2078,7 +1696,7 @@ mod tests {
         }
         let (ty, _) = roundtrip(&mut d, 0, &mut c, &subscribe_bytes(proto::SUBSCRIBE_EVENTS));
         assert_eq!(ty, resp::DIRECTORY);
-        assert_eq!(d.clients[0].events.as_ref().map(|q| q.view), Some(View { details: true, args: true }), "a local client sees everything");
+        assert_eq!(d.clients[0].events.as_ref().map(|q| q.view), Some(View { args: true }), "a local client sees everything");
         assert!(d.feed.is_some(), "the sources are looked at from the subscribe on");
         let (ty, _) = roundtrip(&mut d, 0, &mut c, &subscribe_bytes(0));
         assert_eq!(ty, resp::DIRECTORY);
@@ -2093,32 +1711,16 @@ mod tests {
     }
 
     /// What each connection is told follows its view: the local socket and
-    /// a token's encrypted session get the details and command lines
-    /// ("auto"), a TCP client of a daemon with auth off gets neither, nor a
-    /// waiting session's place in its alert; settings narrow them.
+    /// a token's encrypted session get command lines ("auto"), a TCP client
+    /// of a daemon with auth off does not; settings narrow or widen them.
     #[cfg(feature = "net")]
     #[test]
     fn events_follow_each_connections_view() {
-        let secrets = [
-            "5e55-secret-id", "secret-project", "secret-branch", "secret title", "secret-arg", "5e55-sec", "secret-agent", "secret-repo", "secret-label",
-            "secret-unit",
-        ];
         let kinds = every_kind();
         let check = |text: &str, open: bool, what: &str| {
             let got = ev::parse(text.as_bytes()).unwrap().events;
             assert_eq!(got.len(), kinds.len(), "{what}: every event: {text}");
-            for s in secrets {
-                assert_eq!(text.contains(s), open, "{what}: {s} in {text}");
-            }
-            // without details the session is still told apart by its id
-            assert!(text.contains("ev=agent.started\tid=1\tkind=claude\tstate=working\tpid=4242"), "{what}: {text}");
-            // a job's label: its own, or "job N" (the same in every view
-            // without details)
-            let label = if open { "secret-label".to_string() } else { crate::links::job_label("L9") };
-            assert!(text.contains(&format!("ev=job.started\tlease=L9\tlabel={label}\t")), "{what}: {text}");
-            if !open && cfg!(feature = "alerts") {
-                assert!(text.contains("subject=agents.claude\t") && text.contains("msg=claude session waiting for input for 2m"), "{what}: {text}");
-            }
+            assert_eq!(text.contains("secret-arg"), open, "{what}: secret-arg in {text}");
         };
         // required: the local socket, and a token's session
         let (_root, cfg) = auth_daemon("devview", "required");
@@ -2131,7 +1733,7 @@ mod tests {
         let mut ch = login(&mut d, i, &mut tcp, "laptop", &SECRET).unwrap();
         let (ty, _) = sealed_roundtrip(&mut d, i, &mut tcp, &mut ch, &subscribe_bytes(proto::SUBSCRIBE_EVENTS));
         assert_eq!(ty, resp::DIRECTORY);
-        assert_eq!(d.clients[i].events.as_ref().map(|q| q.view), Some(View { details: true, args: true }));
+        assert_eq!(d.clients[i].events.as_ref().map(|q| q.view), Some(View { args: true }));
         d.deliver(&kinds);
         check(&events_of(&drain(&mut d, 0, &mut local))[0], true, "local");
         let mut f = read_sealed(&mut d, i, &mut tcp, &mut ch);
@@ -2148,13 +1750,12 @@ mod tests {
         assert_eq!(hello(&mut d2, j, &mut open).0, Mode::Off);
         let (ty, _) = roundtrip(&mut d2, j, &mut open, &subscribe_bytes(proto::SUBSCRIBE_EVENTS));
         assert_eq!(ty, resp::DIRECTORY);
-        assert_eq!(d2.clients[j].events.as_ref().map(|q| q.view), Some(View { details: false, args: false }));
+        assert_eq!(d2.clients[j].events.as_ref().map(|q| q.view), Some(View { args: false }));
         d2.deliver(&kinds);
         check(&events_of(&drain(&mut d2, j, &mut open))[0], false, "auth off");
-        // agent_details = "none" keeps the details from the local socket
-        // too; proc_args = "all" gives command lines to everyone
+        // proc_args = "all" gives command lines to everyone
         let (_root3, mut cfg3) = test_cfg("devviewset");
-        (cfg3.agent_details, cfg3.proc_args, cfg3.auth) = ("none".into(), "all".into(), "off".into());
+        (cfg3.proc_args, cfg3.auth) = ("all".into(), "off".into());
         let mut d3 = test_daemon(&cfg3);
         d3.build_info();
         let mut c = attach(&mut d3);
@@ -2162,8 +1763,8 @@ mod tests {
         let (mut t3, k) = attach_tcp(&mut d3, "100.64.0.11");
         hello(&mut d3, k, &mut t3);
         roundtrip(&mut d3, k, &mut t3, &subscribe_bytes(proto::SUBSCRIBE_EVENTS));
-        assert_eq!(d3.clients[0].events.as_ref().map(|q| q.view), Some(View { details: false, args: true }));
-        assert_eq!(d3.clients[k].events.as_ref().map(|q| q.view), Some(View { details: false, args: true }));
+        assert_eq!(d3.clients[0].events.as_ref().map(|q| q.view), Some(View { args: true }));
+        assert_eq!(d3.clients[k].events.as_ref().map(|q| q.view), Some(View { args: true }));
     }
 
     /// A subscriber without the flag gets exactly the bytes it got before
@@ -2236,7 +1837,6 @@ mod tests {
         };
         assert!(all.iter().any(|e| mine(e, true)), "the socket opened: {ys:?}");
         assert!(all.iter().any(|e| mine(e, false)), "the socket closed: {ys:?}");
-        assert!(all.iter().filter(|e| matches!(e.kind, EventKind::JobStarted(_))).count() == 1);
     }
 
     /// A subscriber that stops reading: its samples back up as before,
@@ -2254,9 +1854,11 @@ mod tests {
         let big = |i: usize| -> Vec<EventKind> {
             (0..16)
                 .map(|k| {
-                    let mut j = Job::default();
-                    (j.lease, j.label) = (Some(format!("L{i}.{k}")), "x".repeat(1000));
-                    EventKind::JobStarted(j)
+                    let mut l = proto::listening::Listener::new(proto::listening::Proto::Tcp, "127.0.0.1".parse().unwrap(), (1000 + k) as u16);
+                    l.pid = Some((i * 16 + k) as u32);
+                    l.name = "srv".into();
+                    l.args = Some("x".repeat(1000));
+                    EventKind::ListenerOpened(l)
                 })
                 .collect()
         };

@@ -1,5 +1,5 @@
 //! `bedside` TUI: the btop-style view (see `btop/`) with history zoom and
-//! scrollback from the daemon's rollups, a jobs view, host switching with a
+//! scrollback from the daemon's rollups, host switching with a
 //! per-host cache, a fleet view of every host and a power/cost line. Falls
 //! back to sampling locally when no daemon runs on the local socket, and
 //! reconnects by itself when the daemon connection drops.
@@ -35,14 +35,11 @@ mod settings;
 mod tests;
 mod zoom;
 
-pub mod agentsview;
-pub mod alertsview;
 pub mod btheme;
 pub mod btop;
 pub mod fleet;
 pub mod graph;
 pub mod input;
-pub mod jobsview;
 pub mod panels;
 pub mod portsview;
 pub mod storageview;
@@ -59,14 +56,11 @@ use zoom::*;
 
 use input::{Act, Ev, Hint, Hits, Key, Mouse, Nav};
 
-/// `--dump WxH [--zoom N] [--jobs]`: render one frame as text.
+/// `--dump WxH [--zoom N] [--ports]`: render one frame as text.
 #[derive(Clone, Debug, Default)]
 pub struct Dump {
     pub spec: String,
     pub zoom: u8,
-    pub jobs: bool,
-    /// --agents: the agents view
-    pub agents: bool,
     /// --ports: the ports view
     pub ports: bool,
     /// --dump-ansi: keep the colours (truecolor SGR per style change).
@@ -93,9 +87,6 @@ pub(crate) fn masked<'a>(privacy: u8, level: u8, prefix: &str, n: usize, real: &
 pub struct Opts {
     /// --fleet: start in the fleet view.
     pub fleet: bool,
-    /// --discover: the fleet view looks for daemons on the local network
-    /// (as `[discovery] browse = true`).
-    pub discover: bool,
     /// --privacy 1|2 (p cycles it).
     pub privacy: u8,
     /// --no-mouse: no mouse reporting (config `mouse = false` too).
@@ -121,12 +112,6 @@ pub(crate) struct State<'c> {
     conn: Option<Conn>,
     hosts: Vec<Host>,
     host_i: usize,
-    /// the fleet view looks for daemons on the local network
-    /// (`[discovery] browse`, `--discover`)
-    discover: bool,
-    /// hosts the fleet view found that want a token and have none: never
-    /// connected (their number, in `hosts`)
-    no_token: Vec<usize>,
     h_cpu: Hist,
     h_gpu: [Hist; MAX_GPUS],
     h_watts: Hist,
@@ -145,10 +130,6 @@ pub(crate) struct State<'c> {
     hist_asked: bool,
     last_t: i64,
     status: String,
-    show_jobs: bool,
-    jobs: jobsview::View,
-    show_agents: bool,
-    agents: agentsview::View,
     /// `b`: the listening sockets; their answers also feed the process
     /// detail card's ports line
     show_ports: bool,
@@ -173,13 +154,7 @@ pub(crate) struct State<'c> {
     help_sel: usize,
     /// the storage page (opened with `S` in the `?` overlay)
     show_storage: bool,
-    /// `D` in the agents or jobs view: typing a custom period in days
-    /// (true: the agents view's, false: the jobs view's)
-    days_prompt: Option<(bool, String)>,
     storage: storageview::View,
-    /// the host's alerts (daemons with `alerts=1`), and the `!` list shown
-    alerts: alertsview::View,
-    show_alerts: bool,
     /// Full-screen big-button touch menu (opened by tapping `≡ MENU` on mobile).
     show_menu: bool,
     menu_scroll: usize,
@@ -317,8 +292,6 @@ impl<'c> State<'c> {
             conn: None,
             hosts: Vec::new(),
             host_i: 0,
-            discover: false,
-            no_token: Vec::new(),
             h_cpu: Hist::default(),
             h_gpu: Default::default(),
             h_watts: Hist::default(),
@@ -335,10 +308,6 @@ impl<'c> State<'c> {
             hist_asked: false,
             last_t: 0,
             status: String::new(),
-            show_jobs: false,
-            jobs: jobsview::View::default(),
-            show_agents: false,
-            agents: agentsview::View::default(),
             show_ports: false,
             ports: portsview::View::default(),
             ports_local: None,
@@ -352,10 +321,7 @@ impl<'c> State<'c> {
             build: crate::sys::BUILD,
             help_sel: 0,
             show_storage: false,
-            days_prompt: None,
             storage: storageview::View::default(),
-            alerts: alertsview::View::default(),
-            show_alerts: false,
             show_menu: false,
             menu_scroll: 0,
             menu_vmax: 0,
@@ -505,15 +471,15 @@ impl<'c> State<'c> {
         true
     }
 
-    /// A list view (jobs, agents, ports) is shown instead of the host's boxes.
+    /// A list view (ports) is shown instead of the host's boxes.
     fn sub_view(&self) -> bool {
-        self.show_jobs || self.show_agents || self.show_ports
+        self.show_ports
     }
 
     /// Whether the listening sockets are wanted now: the ports view, or the
     /// process detail card (its ports line).
     fn want_ports(&self) -> bool {
-        !self.show_fleet && (self.show_ports || !self.show_jobs && !self.show_agents && self.pv.detail && self.pv.selected_pid.is_some())
+        !self.show_fleet && (self.show_ports || self.pv.detail && self.pv.selected_pid.is_some())
     }
 
     /// Ask for (or, with no daemon, read) the listening sockets when due.

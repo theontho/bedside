@@ -903,18 +903,6 @@ pub fn bump_generation(root: &Path) -> io::Result<Generation> {
     Ok(Some((m.len(), m.modified().ok())))
 }
 
-/// Bumps the generation of `root` when dropped: for a writer outside the
-/// daemon that may stop part way.
-pub struct BumpOnDrop<'a>(pub &'a Path);
-
-impl Drop for BumpOnDrop<'_> {
-    fn drop(&mut self) {
-        if let Err(e) = bump_generation(self.0) {
-            eprintln!("{}: {e} (a running daemon may answer from chunks read before this change)", self.0.join(GENERATION).display());
-        }
-    }
-}
-
 /// The default bound of a `ChunkCache`.
 pub const CACHE_BYTES: usize = 64 << 20;
 

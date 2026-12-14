@@ -900,7 +900,7 @@ mod tests {
                 dev: true,
                 dev_label: Some("feat/report-issue-234".into()),
                 git_commit: Some("d997e8a".into()),
-                features_enabled: vec!["agents".into(), "tui".into()],
+                features_enabled: vec!["net".into(), "tui".into()],
                 features_disabled: vec!["collector".into()],
             },
             platform: PlatformInfo {

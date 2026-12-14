@@ -81,7 +81,7 @@ impl Cols {
             .into_iter()
             .find(|(_, _, u)| has(u))
             .map(|(w, t, u)| [w.to_string(), t.to_string(), u.to_string()]);
-        let power = ["p.wall", "p.sys", "p.module", "p.pkg", "p.apu"].into_iter().find(|p| has(p)).map(str::to_string);
+        let power = ["p.sys", "p.module", "p.pkg", "p.apu"].into_iter().find(|p| has(p)).map(str::to_string);
         let press = if has("stall.mem") {
             Press::Stall
         } else if has("mem.press.pct") || has("mem.press") {

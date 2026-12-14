@@ -43,7 +43,7 @@ every 30 s):
   (`p.pkg`) and DRAM (`p.dram`) readings. Fixture tests cover multi-socket
   summation, multiple child zones (`core` + `dram`), `psys`, `amd_energy`/`zenergy`,
   and legacy 4-field helpers.
-- Process count and coding-agent process counts.
+- Process count.
 - Every hwmon sensor (temperatures, fans, voltages, currents, power) for the
   sensors box; chassis fans (`fan.N`), the hottest motherboard sensor
   (`t.board`) and battery power (`batt.w`) are also stored.
@@ -115,7 +115,7 @@ Server 2016 and newer, which is what Rust supports):
 - Battery and AC state (`GetSystemPowerStatus`), plus unprivileged
   `IOCTL_BATTERY_*` details (`batt.w` power rate, health, design/full Wh,
   cycles, voltage, current, temperature and time remaining) in the sensors
-  panel; and process and coding-agent process counts.
+  panel; and process count.
 - Sensors panel (`sensors=1`) exposing drive temperatures, NVIDIA GPU
   sensors and battery details whenever any of those sources is present.
 - Canonical IANA timezone name (`tz=`) mapped from
@@ -137,7 +137,7 @@ request) and stores nothing. What each system can measure without root:
 | energy | estimate: CPU-time share × CPU package power (RAPL or APU), shown as `W est` | measured by the kernel (`ri_energy_nj`) for own user's processes | n/a |
 
 On macOS, per-process GPU % is also reported from `IOAccelerator` / `AGXDeviceUserClient`
-`AppUsage` (`accumulatedGPUTime` deltas over wall time, shared with job GPU tracking);
+`AppUsage` (`accumulatedGPUTime` deltas over wall time);
 `AGXDeviceUserClient` exposes no per-process GPU memory key (unified allocations are
 accounted in `phys_footprint`). For per-process network (`sort=net`), `/usr/bin/nettop -L 1`
 remains the safest maintained unprivileged path: neither `proc_pid_rusage` nor `libproc`
@@ -152,8 +152,9 @@ process: end it, suspend it or resume it; `K` ends it. `+` and `-` move it
 one priority class down or up, from low to high (never realtime), and the
 detail card shows the class and the handle count.
 
-Nothing spawns a process per sample. Optionally, a Shelly or Tasmota smart
-plug gives power measured at the wall.
+Nothing spawns a process per sample. Wall power is reported from the
+whole-system sensor (`p.sys`) where available, or estimated from measured
+component power, `baseline_watts` and `psu_efficiency`.
 
 ## Jetson GPU load
 

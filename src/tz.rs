@@ -8,7 +8,39 @@ use crate::sys::{Tm, local_tm};
 use crate::timeutil::{civil_from_days, days_from_civil};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+/// Where a client counts local days (`--tz` or config `tz`).
+#[derive(Clone, Debug)]
+pub enum View {
+    /// each host's own time zone
+    Host,
+    /// this zone, for every host
+    Zone(Zone),
+}
+
+impl View {
+    /// `host`, or what [`Zone::parse`] takes (`local`, `UTC`, an IANA name
+    /// such as `Asia/Kolkata`, an offset such as `+05:30`).
+    pub fn parse(spec: &str) -> Result<View, String> {
+        if spec.eq_ignore_ascii_case("host") {
+            return Ok(View::Host);
+        }
+        Zone::parse(spec).map(View::Zone)
+    }
+}
+
+static VIEW: OnceLock<View> = OnceLock::new();
+
+/// The zone the TUI and reports show (`--tz`, else config `tz`); set once at start.
+pub fn set_view(v: View) {
+    let _ = VIEW.set(v);
+}
+
+/// The zone shown: this machine's (`local`) unless set.
+pub fn view() -> View {
+    VIEW.get().cloned().unwrap_or(View::Zone(Zone::Local))
+}
 
 /// Instants are clamped to what sys::local_tm accepts (years 0..9999), so
 /// arithmetic on them and on offsets cannot overflow.
@@ -148,6 +180,7 @@ impl Zone {
     }
 
     /// "YYYY-MM-DD" of t's local day.
+    #[cfg(test)]
     pub fn date(&self, t: i64) -> String {
         let c = self.civil(t);
         format!("{:04}-{:02}-{:02}", c.year, c.mon, c.mday)
@@ -155,6 +188,7 @@ impl Zone {
 
     /// The first instant of t's local day: local midnight, or the transition
     /// instant when a DST change skips midnight.
+    #[cfg(test)]
     pub fn day_start(&self, t: i64) -> i64 {
         let c = self.civil(t);
         self.utc_of(c.year.into(), c.mon, c.mday, 0, 0, 0).min(clamp(t))

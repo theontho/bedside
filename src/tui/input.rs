@@ -473,7 +473,7 @@ mod tests {
         let mut hits = Hits::default();
         let segs = [
             Hint::new("q quits"),
-            Hint::act("a agents", Act::Key(b'a')),
+            Hint::act("b ports", Act::Key(b'b')),
             Hint::act("p privacy", Act::Key(b'p')),
             Hint::act("▼ 5 more", Act::Nav(Nav::PageDown)),
         ];
@@ -481,10 +481,10 @@ mod tests {
         let line: String = s.back[..30].iter().map(|c| c.ch).collect();
         // too long: "p privacy" is cut, "▼ 5 more" stays at the right edge
         assert!(line.ends_with("▼ 5 more"), "{line}");
-        assert!(line.starts_with("q quits · a agents    ▼"), "{line}");
+        assert!(line.starts_with("q quits · b ports     ▼"), "{line}");
         // the cut hint is not clickable; whole ones are, where they are drawn
         assert!(!hits.has(Act::Key(b'p')));
-        assert_eq!(hits.at(10, 0), Some(Act::Key(b'a')));
+        assert_eq!(hits.at(10, 0), Some(Act::Key(b'b')));
         assert_eq!(hits.at(29, 0), Some(Act::Nav(Nav::PageDown)));
         assert_eq!(hits.at(0, 0), None); // q quits: not a click target
         // areas moved and cut to the window of a scrolled page

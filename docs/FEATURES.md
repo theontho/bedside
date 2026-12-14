@@ -5,23 +5,19 @@ bedside builds with every feature by default, so `cargo build` and
 `--no-default-features` and list the ones to keep:
 
 ```sh
-cargo build --release --no-default-features --features tui,net   # a remote viewer
-cargo build --release --no-default-features --features agents    # a daemon that tracks agents
+cargo build --release --no-default-features --features tui,net      # a remote viewer
+cargo build --release --no-default-features --features storage,net  # a headless daemon with TCP API
 ```
 
 Releases ship one such build next to the full one for every target:
-`bedside-lite`, built with `--features storage,net,alerts`, a
-headless collector with its on-disk history, the TCP API (encrypted with
-tokens) and alert rules
+`bedside-lite`, built with `--features storage,net`, a headless daemon
+with its on-disk history and the TCP API (encrypted with tokens)
 (INSTALL.md, "The daemon-only build").
 
 | Feature | What it adds |
 |---|---|
-| `agents` | Coding-agent log tracking (`src/agents`): token and cost counting, prices, `bedside agents`, `agents-backfill`, `prices`, and the TUI's agents views |
-| `jobs` | agent-coord job tracking (`src/jobs.rs`, job GPU use): `bedside jobs` and the TUI's jobs views. Agent sessions are linked to jobs only when both `agents` and `jobs` are built in |
 | `tui` | The terminal UI (`bedside` with no command, `import-btop`) |
-| `net` | The TCP API with token authentication and encryption (docs/SECURITY.md and docs/PROTOCOL.md, "Encryption"), remote hosts (`--host`, TCP `[hosts]` entries), `bedside token`, the TUI's fleet view, and finding daemons on the local network (`[discovery]`, `bedside discover`; multicast DNS in `src/discovery.rs`, no extra crate). Turns on bedside-client's `remote` feature, which pulls in the `snow` crate with X25519 (`curve25519-dalek`), ChaCha20-Poly1305 and SHA-256 (`sha2`). Encryption, a feature of its own (`encrypt`) in bedside 0.3, is part of `net` since 0.4.0 ([below](#encryption-in-net)) |
-| `alerts` | Alert rules evaluated by the daemon (`src/alerts`, `[alerts.rules]`), desktop and command notifications, the history file, the `w` request, `bedside alerts`, and the TUI's alert marks and `!` list (docs/ALERTS.md). Off at run time unless rules are configured |
+| `net` | The TCP API with token authentication and encryption (docs/SECURITY.md and docs/PROTOCOL.md, "Encryption"), remote hosts (`--host`, TCP `[hosts]` entries), `bedside token` and the TUI's fleet view. Turns on bedside-client's `remote` feature, which pulls in the `snow` crate with X25519 (`curve25519-dalek`), ChaCha20-Poly1305 and SHA-256 (`sha2`) ([below](#encryption-in-net)) |
 | `storage` | The on-disk store: chunk files, the WAL, rollups, `[budget]`, the query cache, and reading the files when no daemon runs (`summary`, `export`, `show`, `fsck`) |
 | `collector` | The history collector (`src/collector`, `[collector]`, docs/COLLECTOR.md): a daemon pulls other hosts' history into its store, and `summary`/`export --host` and the fleet view read that copy when a host does not answer. Needs `storage` (turns it on); TCP hosts need `net` too, ssh hosts do not. Off at run time unless configured |
 
@@ -53,8 +49,6 @@ Release binary (`target/release/bedside`, stripped), MB:
 |---|---|---|---|---|
 | default (all) | 2.30 | 3.12 | 3.03 | 2.63 |
 | `--no-default-features` (collector + local API) | 0.91 | 1.13 | 1.13 | 0.99 |
-| `agents` | 1.32 | 1.67 | 1.67 | 1.45 |
-| `jobs` | 1.01 | 1.32 | 1.32 | 1.18 |
 | `tui,net` (remote viewer) | 1.65 | 2.24 | 2.14 | 1.91 |
 | default minus `storage` | 2.15 | 2.93 | 2.84 | 2.43 |
 
@@ -67,8 +61,6 @@ rebuilds nothing.
 |---|---|---|---|---|
 | default (all) | 40 / 39 / 38 | 43 / 36 / 51 | 79 / 62 / 51 | 251 / 225 / 227 |
 | `--no-default-features` | 14 / – / 13 | 17 / – / 14 | 20 / – / 18 | 87 / – / 78 |
-| `agents` | 22 / – / 21 | 24 / – / 22 | 33 / – / 41 | 130 / – / 122 |
-| `jobs` | 17 / – / 15 | 19 / – / 18 | 31 / – / 22 | 105 / – / 96 |
 | `tui,net` | 28 / 27 / 26 | 30 / 28 / 28 | 38 / 36 / 37 | 171 / 155 / 155 |
 | default minus `storage` | 38 / 36 / 35 | 41 / 36 / 40 | 48 / 48 / 44 | 230 / 212 / 214 |
 | 1-min load during the builds | 3.2–4.7 | 2.9–12.1 | 3.1–20.2 | 0.4–2.5 |
@@ -76,9 +68,8 @@ rebuilds nothing.
 An incremental build costs almost as much as a clean one: the program is
 one crate built with fat LTO and one codegen unit, and its dependencies
 (`libc`, `hmac`, `sha2` and the two workspace crates, as measured then)
-build in seconds. The
-nas builds of default, `agents` and `jobs` ran while its load rose to
-12–22 and are the least reliable.
+build in seconds. The nas default build ran while its load rose to 12–22
+and is the least reliable.
 
 `bedside-client` (library), clean release build in seconds and the size of
 its `.rlib` in MB; the `remote_viewer` example (which needs `remote`) is a
@@ -89,7 +80,7 @@ its `.rlib` in MB; the `remote_viewer` example (which needs `remote`) is a
 | with `remote` (default) | 1.8 s, 0.27 | 2.3 s, 0.30 | 2.2 s, 0.25 | 13.5 s, 0.31 |
 | without `remote` | 1.0 s, 0.24 | 1.2 s, 0.27 | 1.3 s, 0.23 | 6.6 s, 0.27 |
 
-Idle daemon after 10 minutes: five scratch daemons side by side, one per
+Idle daemon after 10 minutes: scratch daemons side by side, one per
 feature set, each with an empty config file (so every built-in feature is
 on with its defaults) and its own data directory and socket. RSS / heap in
 MB (heap: `RssAnon` on Linux, the physical footprint from `vmmap` on
@@ -97,72 +88,40 @@ macOS), and the CPU time used in the 10 minutes from start:
 
 | Feature set | Mac | gpu-box | nas | Pi 4 |
 |---|---|---|---|---|
-| default (all) | 23.0 / 12.3, 3.1 s | 22.8 / 12.3, 1.6 s | 14.6 / 9.7, 1.4 s | 5.5 / 1.6, 0.7 s |
 | `--no-default-features` | 11.8 / 5.8, 1.3 s | 12.6 / 3.7, 0.5 s | 5.3 / 1.6, 0.4 s | 3.7 / 1.0, 0.6 s |
-| `agents` | 22.0 / 12.4, 3.1 s | 21.5 / 12.1, 1.6 s | 13.7 / 9.5, 1.4 s | 4.5 / 1.5, 0.6 s |
-| `jobs` | 11.5 / 5.5, 1.3 s | 13.1 / 3.9, 0.5 s | 5.5 / 1.7, 0.4 s | 3.9 / 1.1, 0.6 s |
-| default minus `storage` | 22.2 / 12.1, 3.0 s | 22.6 / 12.2, 1.6 s | 14.2 / 9.6, 1.4 s | 5.3 / 1.6, 0.6 s |
 | mean 1-min load during the run | 5.5 | 2.8 | 3.4 | 0.2 |
 
 What it shows:
 
-- Agent tracking is nearly all of the daemon's variable cost: on the hosts
-  where agents run it adds 7–9 MB of heap and 1–2 s of CPU per 10 minutes,
-  and it costs almost nothing on the Pi, where none run. Job tracking, the
-  TUI and `net` add nothing measurable to an idle daemon.
+- The TUI and `net` add nothing measurable to an idle daemon.
 - Leaving out `storage` saves no memory in the first 10 minutes: the
   in-memory history (`src/live.rs`) grows to its one-hour cap of about
   14 KB per series, roughly as much as the store's open hour. It saves
   0.15–0.2 MB of binary and a few seconds of build.
-- The binary shrinks from 2.3–3.1 MB to 0.9–1.1 MB without any feature;
-  the TUI (with `net`) is the largest part, then `agents`. The resident
-  code differs by only 1–2 MB between builds, so the size saving is disk
-  and download, not RAM, as the memory note in #119 expected.
+- The TUI (with `net`) is the largest optional part of the binary. The
+  resident code differs by only 1–2 MB between builds, so the size saving
+  is disk and download, not RAM, as the memory note in #119 expected.
 - A collector-only build (`--no-default-features`) compiles in a quarter to
   two-fifths of the time of the full program.
 
 ### Encryption in `net`
 
-Encryption was a feature of its own, `encrypt`, from bedside 0.3 until
-0.4.0 made it part of `net`: every TCP connection with a token is
-encrypted, so a TCP build without it could no longer talk to anything
-with a token. Its cost, measured on 2026-12-12 before the change (rustc
-1.96.1, stripped release binaries, the Mac, M1 Pro, and an x86_64 Linux
-PC, each built from the same tree with `-j 4`), in bytes:
-
-| Build | macOS (aarch64) | Linux (x86_64) |
-|---|---|---|
-| default without `encrypt` | 2,646,992 | 3,482,312 |
-| default (with `encrypt`) | 2,713,232 (+66 KB, +2.5%) | 3,614,000 (+132 KB, +3.8%) |
-| `storage,net,alerts` without `encrypt` | 1,255,104 | 1,589,168 |
-| `storage,net,alerts` with `encrypt` (lite) | 1,321,328 (+66 KB, +5.3%) | 1,720,760 (+132 KB, +8.3%) |
-
-0.4.0 also dropped the HMAC handshake and the `hmac` crate it needed,
-and reads the OS random source through `getrandom`. These sizes are
-larger than the tables above, which were measured on an older tree.
+Every TCP connection with a token is encrypted (`net` pulls in `snow` and
+`sha2`). Its binary size cost, measured on 2026-12-12 (rustc 1.96.1,
+stripped release binaries, the Mac, M1 Pro, and an x86_64 Linux PC, each
+built from the same tree with `-j 4`), is +66 KB on macOS (aarch64) and
++132 KB on Linux (x86_64).
 
 ## A feature left out behaves like one switched off
 
-- The daemon leaves its info key out, as it does for `agents = false` or
-  `jobs = false` in config.toml (no `agents=`, `jobs=0`, no `alerts=`), so every client,
-  of any build, hides those views and never asks.
 - A client built without a feature hides its views even when the daemon it
   reads offers them.
-- A config that turns on a feature that is not built in (`agents = true`,
-  `jobs = true`, `[api] listen`, TCP `[hosts]` entries, `[discovery]`
-  `advertise` or `browse`, `[alerts.rules]`, `[collector]`) is not an error: the
-  feature stays off and bedside prints a warning. Other settings of a missing
-  feature (`[agents]`, `[agent_prices]`, `[retention]`, `[budget]`) are
-  ignored.
+- A config that turns on a feature that is not built in (`[api] listen`,
+  TCP `[hosts]` entries, `[collector]`) is not an error: the feature stays
+  off and bedside prints a warning. Other settings of a missing feature
+  (`[retention]`, `[budget]`) are ignored.
 - A command that needs a missing feature exits with status 2 and says which
   feature it needs.
-
-The runtime switches skip all of a tracker's work: with `agents = false`
-the daemon builds no agent tracker, reads no price table and scans no logs;
-with `jobs = false` it builds no job tracker, creates no `jobs/` directory and
-reads no agent-coord state; without `[alerts.rules]` (or with
-`[alerts] enabled = false`) it builds no alert engine, writes no `alerts`
-file and starts no host-check thread.
 
 ## Without `storage`: live only
 
@@ -175,8 +134,7 @@ disk (`src/live.rs`):
   rollups, so a week's graph shows only the last hour.
 - The history starts empty at every start: nothing survives a restart or a
   crash.
-- It writes nothing under the data directory except its lock file (and the
-  job and agent state files when those features are on).
+- It writes nothing under the data directory except its lock file.
 - History older than the hour before the newest sample is gone, also after a
   gap in sampling (a suspend) or a clock set back.
 - Its info says `storage=memory` and `history=3600` instead of the `store.*`
@@ -184,8 +142,7 @@ disk (`src/live.rs`):
   host or a remote one) say so, read-only: there are no retention or budget
   settings to change.
 - A client built without `storage` cannot read the files: without a daemon
-  `summary`, `export` and `show` fail (the agents and jobs reports, which
-  read their own state files, still work), `status` says it cannot show disk
+  `summary`, `export` and `show` fail, `status` says it cannot show disk
   use, and `fsck` and `chunk-stats` are left out.
 
 ## Crates
@@ -195,7 +152,7 @@ version (#119):
 
 | Crate | Contents | Features |
 |---|---|---|
-| `bedside` | The program (the package at the root, `src/`): the daemon, collectors, store, TUI, CLI, agents and jobs, as modules | the ones above |
+| `bedside` | The program (the package at the root, `src/`): the daemon, collectors, store, TUI and CLI, as modules | the ones above |
 | `bedside-proto` (`crates/bedside-proto`) | The wire protocol (docs/PROTOCOL.md): frames, request and answer codecs, history query results, query limits (`check_query`), info keys, the token handshake's messages; the byte codecs (`Put`, `Reader`) the store shares. No I/O, no dependencies | |
 | `bedside-client` (`crates/bedside-client`) | A client of the daemon: the local socket or pipe, TCP, and a command such as `ssh HOST bedside connect --stdio`; the buffered frame connection, the hello and the token handshake (client half, Noise), encrypted records, and a blocking `Client` for info, history and live samples. Depends on `bedside-proto`, `libc` (Unix), and with `remote` on `snow` and `sha2` | `remote` (default): TCP, the token handshake and encryption |
 

@@ -91,7 +91,7 @@
 //! connection per host is enough for live samples, history and the rest.
 //! Every typed request of a [`Client`] is on a [`Subscription`] too
 //! ([`Subscription::info`], [`Subscription::history`],
-//! [`Subscription::jobs`], ...), and [`Subscription::request`] sends one
+//! [`Subscription::sensors`], ...), and [`Subscription::request`] sends one
 //! built by hand; each waits for its answer. Samples that arrive
 //! meanwhile are held in the subscription, in order, and
 //! [`Subscription::next`], [`Subscription::latest`] and the others take
@@ -115,9 +115,8 @@
 //! # Events
 //!
 //! [`Client::subscribe_events`] subscribes with events: the daemon pushes
-//! what changes on the host (agent sessions starting, working, waiting
-//! and ending; jobs starting and ending; sockets starting and stopping to
-//! listen; alerts firing and clearing) between the samples.
+//! what changes on the host (sockets starting and stopping to listen)
+//! between the samples.
 //! [`Subscription::drain_events`] takes those that have arrived,
 //! [`Subscription::next_event`] waits for the next; samples arriving
 //! meanwhile are held for [`Subscription::next`]. A client that stops
@@ -174,8 +173,8 @@
 //!
 //! # Syncing after a reconnect
 //!
-//! A client that keeps its own copy of a host's history, agent usage or
-//! jobs asks [`Client::changes`] with the [`Cursor`] of its last sync and
+//! A client that keeps its own copy of a host's history asks
+//! [`Client::changes`] with the [`Cursor`] of its last sync and
 //! fetches only what changed since ([`Info::serves_changes`] says whether
 //! the daemon answers it); its documentation walks through the flow.
 //!
@@ -191,14 +190,14 @@
 //!
 //! ```no_run
 //! # fn main() -> Result<(), bedside_client::ConnError> {
-//! use bedside_client::{JobsRequest, SortKey};
+//! use bedside_client::SortKey;
 //! use std::time::Duration;
 //! let mut live = bedside_client::Client::open("/run/user/1000/bedside.sock", None)?.subscribe()?;
 //! let quick = Some(Duration::from_millis(500));
 //! let top = live.with_timeout(quick).processes(SortKey::Cpu, 10)?;
 //! let sensors = live.with_timeout(quick).sensors_at_most(32)?;
-//! let jobs = live.with_timeout(Some(Duration::from_secs(30))).jobs(&JobsRequest::new())?;
-//! # let _ = (top, sensors, jobs);
+//! let listening = live.with_timeout(Some(Duration::from_secs(30))).listening()?;
+//! # let _ = (top, sensors, listening);
 //! # Ok(())
 //! # }
 //! ```
@@ -272,7 +271,7 @@
 //!
 //! # Compatibility of the types
 //!
-//! The answers' types (such as [`Event`], [`Job`], [`Listener`],
+//! The answers' types (such as [`Event`], [`Listener`],
 //! [`Process`], [`RFrame`]) and the error enums are `#[non_exhaustive]`:
 //! a later version may add fields and variants without breaking a build.
 //! Match them with a `_` arm, and build the few a program makes itself
@@ -306,19 +305,16 @@ struct ReadmeDoctests;
 
 pub use addr::Addr;
 pub use bedside_proto as proto;
-pub use bedside_proto::agents::Agents;
-pub use bedside_proto::alerts::{Alert, Alerts};
 pub use bedside_proto::changes::{Changes, Cursor};
-pub use bedside_proto::events::{AgentDetails, AgentSession, AgentState, Event, EventKind, Job, Malformed};
+pub use bedside_proto::events::{Event, EventKind, Malformed};
 pub use bedside_proto::info::{Filesystem, Gpu, GpuVendor, Info};
-pub use bedside_proto::jobs::Jobs;
 pub use bedside_proto::listening::{EnvStatus, Listener, Listening, Proto};
 pub use bedside_proto::procs::{Process, Processes, SortKey};
 pub use bedside_proto::series;
 pub use bedside_proto::{BucketStats, Directory, LiveTime, RFrame, RSeries};
 pub use conn::{CancelHandle, Conn, Fill};
 pub use error::{AuthError, ConnError, Failure, ServerError};
-pub use requests::{AgentsRequest, JobsRequest, ListeningRequest, Timed};
+pub use requests::{ListeningRequest, Timed};
 pub use view::{FsReading, GpuReading, Load, Memory};
 
 use bedside_proto::{req, resp};
@@ -759,7 +755,7 @@ impl Client {
 
     /// Send a request frame (built with [`proto`]) and wait for the answer
     /// of type `want`: its payload. Every request of the protocol has a
-    /// typed method ([`Client::info`], [`Client::jobs`], ...): this is for
+    /// typed method ([`Client::info`], [`Client::sensors`], ...): this is for
     /// a frame built by hand, such as a test's malformed one.
     ///
     /// `frame` is a whole frame: what a `proto` `*_frame` function writes
@@ -772,9 +768,9 @@ impl Client {
     /// use bedside_client::proto::{self, req, resp};
     /// let mut c = bedside_client::Client::open("/run/user/1000/bedside.sock", None)?;
     /// let mut f = Vec::new();
-    /// proto::jobs_frame(&mut f, 0, 0); // the whole `j` frame
-    /// let json = c.request(&f, resp::JOBS)?; // the `J` payload, as c.jobs(&JobsRequest::new()) has it
-    /// # let _ = (json, req::JOBS);
+    /// proto::empty_frame(&mut f, req::SENSORS); // the whole `n` frame
+    /// let text = c.request(&f, resp::SENSORS)?; // the `N` payload, as c.sensors() reads it
+    /// # let _ = text;
     /// # Ok(())
     /// # }
     /// ```
@@ -812,18 +808,15 @@ impl Client {
         self.subscribe_with(proto::Subscribe::default())
     }
 
-    /// [`Client::subscribe`], and events too: the daemon tells of agent
-    /// sessions starting, working, waiting and ending, jobs starting and
-    /// ending, sockets starting and stopping to listen, and alerts firing
-    /// and clearing, as they happen ([`Subscription::drain_events`],
-    /// [`Subscription::next_event`]). It says what changes from now on:
-    /// ask for the state as it is (agents, jobs, [`Subscription::listening`],
-    /// alerts) after subscribing, and apply the events to it. An event may
-    /// repeat what an answer already showed. What a connection is told
-    /// follows the daemon's `[api]` disclosure settings, as for the
-    /// answers: without agent details a session is known by its
-    /// [`AgentSession::id`] only, without `proc_args` a listening process
-    /// comes without its command line. Daemons whose info lists events
+    /// [`Client::subscribe`], and events too: the daemon tells of sockets
+    /// starting and stopping to listen as they happen
+    /// ([`Subscription::drain_events`], [`Subscription::next_event`]). It
+    /// says what changes from now on: ask for the state as it is
+    /// ([`Subscription::listening`]) after subscribing, and apply the events
+    /// to it. An event may repeat what an answer already showed. What a
+    /// connection is told follows the daemon's `[api]` disclosure settings,
+    /// as for the answers: without `proc_args` a listening process comes
+    /// without its command line. Daemons whose info lists events
     /// ([`Info::serves_events`]) serve it; a daemon from before events
     /// (protocol 4 without them) refuses it: `Server` `Corrupt`, and a
     /// client polls instead. The refusal gives the client back
@@ -854,8 +847,8 @@ impl Client {
     /// loop {
     ///     let e = live.next_event(None)?;
     ///     match e.kind {
-    ///         EventKind::AgentWaiting(a) => println!("{} session {} waits for input", a.kind, a.id),
-    ///         EventKind::JobEnded(j) => println!("job {} ({}) ended", j.lease.as_deref().unwrap_or("-"), j.label),
+    ///         EventKind::ListenerOpened(l) => println!("{} {}:{} opened by {}", l.proto.name(), l.addr, l.port, l.name),
+    ///         EventKind::ListenerClosed(l) => println!("{} {}:{} closed", l.proto.name(), l.addr, l.port),
     ///         EventKind::Resync { .. } => { /* ask for the state again */ }
     ///         _ => {}
     ///     }
@@ -1664,10 +1657,8 @@ mod tests {
         proto::end(out, at);
     }
 
-    fn job(lease: &str) -> EventKind {
-        let mut j = Job::default();
-        j.lease = Some(lease.into());
-        EventKind::JobStarted(j)
+    fn listener_ev(port: u16) -> EventKind {
+        EventKind::ListenerOpened(Listener::new(Proto::Tcp, "127.0.0.1".parse().unwrap(), port))
     }
 
     /// `subscribe_events` asks for events; they come between the samples
@@ -1688,36 +1679,36 @@ mod tests {
         assert!(s.drain_events().map(|d| d.events).unwrap().is_empty());
         let mut out = Vec::new();
         live(&mut out, 100, &[10]);
-        events_frame(&mut out, 100_500, &[job("L1"), job("L2")]);
+        events_frame(&mut out, 100_500, &[listener_ev(8001), listener_ev(8002)]);
         live(&mut out, 101, &[20]);
-        events_frame(&mut out, 101_500, &[job("L3")]);
+        events_frame(&mut out, 101_500, &[listener_ev(8003)]);
         d.write_all(&out).unwrap();
         // a sample first: the events after it are kept
         assert_eq!(s.next().unwrap().time(), 100);
         assert_eq!(s.next().unwrap().time(), 101);
         let got = s.drain_events().map(|d| d.events).unwrap();
-        let leases: Vec<(i64, &str)> = got
+        let ports: Vec<(i64, u16)> = got
             .iter()
             .map(|e| match &e.kind {
-                EventKind::JobStarted(j) => (e.t_ms, j.lease.as_deref().unwrap_or("")),
-                _ => (0, ""),
+                EventKind::ListenerOpened(l) => (e.t_ms, l.port),
+                _ => (0, 0),
             })
             .collect();
-        assert_eq!(leases, [(100_500, "L1"), (100_500, "L2"), (101_500, "L3")]);
+        assert_eq!(ports, [(100_500, 8001), (100_500, 8002), (101_500, 8003)]);
         // events first: the samples are held for next
         let mut out = Vec::new();
         live(&mut out, 102, &[30]);
-        events_frame(&mut out, 102_500, &[job("L4")]);
+        events_frame(&mut out, 102_500, &[listener_ev(8004)]);
         live(&mut out, 103, &[40]);
         d.write_all(&out).unwrap();
         let e = s.next_event(Some(Duration::from_secs(5))).unwrap();
-        assert!(matches!(e.kind, EventKind::JobStarted(j) if j.lease.as_deref() == Some("L4")));
+        assert!(matches!(e.kind, EventKind::ListenerOpened(l) if l.port == 8004));
         assert_eq!(s.next().unwrap().time(), 102);
         assert_eq!(s.next().unwrap().time(), 103);
         assert!(matches!(s.next_event(Some(Duration::from_millis(20))), Err(ConnError::Timeout)));
         // events that come while a request waits are kept for later
         let mut out = Vec::new();
-        events_frame(&mut out, 104_000, &[job("L5")]);
+        events_frame(&mut out, 104_000, &[listener_ev(8005)]);
         text_answer(&mut out, resp::INFO, b"host=h\n");
         d.write_all(&out).unwrap();
         assert_eq!(s.info().unwrap().host(), Some("h"));
@@ -1729,11 +1720,11 @@ mod tests {
         assert_eq!(req[4], req::INFO);
         // the connection ends: the events it sent, then Closed
         let mut out = Vec::new();
-        events_frame(&mut out, 105_000, &[job("L6")]);
+        events_frame(&mut out, 105_000, &[listener_ev(8006)]);
         d.write_all(&out).unwrap();
         drop(d);
         let e = s.next_event(Some(Duration::from_secs(5))).unwrap();
-        assert!(matches!(e.kind, EventKind::JobStarted(j) if j.lease.as_deref() == Some("L6")));
+        assert!(matches!(e.kind, EventKind::ListenerOpened(l) if l.port == 8006));
         // the end may take a moment to show
         assert!(s.next_event(Some(Duration::from_secs(5))).unwrap_err().is_closed());
         assert!(s.drain_events().map(|d| d.events).unwrap_err().is_closed());
@@ -1747,7 +1738,7 @@ mod tests {
         let (mut s, mut d) = subscribed();
         let per = 1000;
         let frames = MAX_EVENTS / per + 2;
-        let kinds: Vec<EventKind> = (0..per).map(|i| job(&format!("L{i}"))).collect();
+        let kinds: Vec<EventKind> = (0..per).map(|i| listener_ev(1000 + i as u16)).collect();
         let mut out = Vec::new();
         events_frame(&mut out, 1, &[EventKind::Resync { dropped: 100 }]);
         for f in 0..frames {
@@ -1815,7 +1806,7 @@ mod tests {
         let (mut s, mut d) = subscribed();
         let per = 100;
         let frames = MAX_EVENTS / per + 2;
-        let kinds: Vec<EventKind> = (0..per).map(|i| job(&format!("L{i}"))).collect();
+        let kinds: Vec<EventKind> = (0..per).map(|i| listener_ev(1000 + i as u16)).collect();
         let mut out = Vec::new();
         for f in 0..frames {
             events_frame(&mut out, f as i64, &kinds);
@@ -1835,7 +1826,7 @@ mod tests {
         let EventKind::Resync { dropped } = got[0].kind else { panic!("{:?}", got[0]) };
         assert!(got.len() <= MAX_EVENTS);
         assert_eq!(dropped as usize + got.len() - 1, frames * per);
-        assert!(got[1..].iter().all(|e| matches!(e.kind, EventKind::JobStarted(_))));
+        assert!(got[1..].iter().all(|e| matches!(e.kind, EventKind::ListenerOpened(_))));
     }
 
     /// Samples of one second have distinct times, to the millisecond.
@@ -1932,7 +1923,7 @@ mod tests {
         // an E frame is the error it names
         let mut out = Vec::new();
         let at = proto::begin(&mut out, resp::ERR);
-        out.extend_from_slice(b"NoAgents");
+        out.extend_from_slice(b"LocalOnly");
         proto::end(&mut out, at);
         let at = proto::begin(&mut out, resp::ERR);
         out.extend_from_slice(b"SomethingNew");
@@ -1942,7 +1933,7 @@ mod tests {
         out.push(1);
         proto::end(&mut out, at);
         d.write_all(&out).unwrap();
-        assert!(matches!(s.next(), Err(ConnError::Server(ServerError::NoAgents))));
+        assert!(matches!(s.next(), Err(ConnError::Server(ServerError::LocalOnly))));
         assert!(matches!(s.next(), Err(ConnError::Server(ServerError::Other(n))) if n == "SomethingNew"));
         assert!(matches!(s.next(), Err(ConnError::Corrupt { what: "live sample" })));
     }
@@ -2272,11 +2263,11 @@ mod tests {
         }
         directory(&mut out, &[("cpu", 10), ("gpu", 1)]);
         live(&mut out, 51, &[510, 5]);
-        text_answer(&mut out, resp::INFO, b"host=box\njobs=1\n");
+        text_answer(&mut out, resp::INFO, b"host=box\n");
         for t in 52..=60 {
             live(&mut out, t, &[t as i32 * 10, 6]);
         }
-        text_answer(&mut out, resp::ERR, b"NoAgents");
+        text_answer(&mut out, resp::ERR, b"LocalOnly");
         live(&mut out, 61, &[610, 7]);
         let mut ls = String::new();
         let mut row = Listener::new(Proto::Tcp, "127.0.0.1".parse().unwrap(), 7777);
@@ -2289,8 +2280,8 @@ mod tests {
         let info = s.info().unwrap();
         assert!(info.host().is_some());
         let mut b = Vec::new();
-        proto::usage::request_frame(&mut b, &proto::usage::AgentsRequest::default());
-        assert!(matches!(s.request(&b, resp::AGENTS), Err(ConnError::Server(ServerError::NoAgents))));
+        proto::empty_frame(&mut b, req::RELOAD);
+        assert!(matches!(s.request(&b, resp::RELOADED), Err(ConnError::Server(ServerError::LocalOnly))));
         let l = s.listening().unwrap();
         assert_eq!((l[0].port, l[0].pid), (7777, Some(9)));
         let mut seen = Vec::new();
@@ -2358,7 +2349,7 @@ mod tests {
         s.set_timeout(Some(Duration::from_millis(50)));
         assert!(matches!(s.info(), Err(ConnError::Timeout)));
         let mut out = Vec::new();
-        text_answer(&mut out, resp::ERR, b"NoAgents");
+        text_answer(&mut out, resp::ERR, b"LocalOnly");
         live(&mut out, 1000, &[1]);
         d.write_all(&out).unwrap();
         s.set_timeout(Some(Duration::from_secs(5)));
@@ -2446,7 +2437,7 @@ mod tests {
         let mut out = Vec::new();
         directory(&mut out, &[("cpu", 10)]);
         // ... and the late answer, an E, comes among the samples
-        text_answer(&mut out, resp::ERR, b"NoAgents");
+        text_answer(&mut out, resp::ERR, b"LocalOnly");
         live(&mut out, 7, &[70]);
         d.write_all(&out).unwrap();
         let mut sub = c.subscribe().unwrap();

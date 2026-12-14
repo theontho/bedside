@@ -7,8 +7,7 @@
 //!   (exponentially damped over 1, 5 and 15 minutes) applied to the number
 //!   of runnable threads (running or ready) counted every 5 s, as the Unix
 //!   kernels sample it,
-//!   from the system process list, which also gives `procs` and the agent
-//!   process counts.
+//!   from the system process list, which also gives `procs`.
 //! - Memory: GlobalMemoryStatusEx and GetPerformanceInfo. `mem.avail` is
 //!   Windows' available memory (free, zeroed and standby pages), `mem.wired`
 //!   the non-paged kernel pool, `mem.cache` the system cache (the standby
@@ -36,7 +35,7 @@ use super::nvml::{self, Nvml};
 use super::parse::core_summary;
 use super::wingpu::{self, WinGpu};
 use super::winsensors::{self, DriveTemps, SysPerfCounters, SystemPowerFallback, WifiSample, WinBatteryReader, WinWifi};
-use super::{Prof, Shared, agent_kind_utf16, clean_cpu_name, kib_per_s};
+use super::{Prof, clean_cpu_name, kib_per_s};
 use crate::collect::fs::Fs;
 use crate::sensors::Battery;
 use crate::series::{Registry, Sample};
@@ -51,7 +50,7 @@ const MAX_NETS: usize = 16;
 const RESCAN_NS: u64 = 60_000_000_000;
 const MEDIUM_NS: u64 = 5_000_000_000;
 const SLOW_DEV_NS: u64 = 10_000_000_000;
-/// The system process list (processes, threads, agents, load) is read this
+/// The system process list (processes, threads, load) is read this
 /// often: it is the costliest call here, a few ms with ~1000 threads.
 const LOAD_NS: u64 = 5_000_000_000;
 const PHASES: [&str; 6] = ["cpu", "procs", "mem", "disk+net", "gpu", "other"];
@@ -80,7 +79,6 @@ struct Ids {
     swout: u32,
     majflt: u32,
     procs: u32,
-    ag: [u32; 3],
     cmax: u32,
     cbusy: u32,
     mhz: u32,
@@ -119,10 +117,6 @@ struct Net {
 }
 
 pub struct Win {
-    pub shared: Shared,
-    /// count agent processes (`ag.*`): off with agent tracking off, so
-    /// no process name is read for them (`set_count_agents`)
-    count_agents: bool,
     pub nv: Option<Nvml>,
     nv_ids: Vec<[u32; 14]>,
     /// held between slow ticks: limit, fan, pstate, enc, dec
@@ -193,12 +187,6 @@ fn damp(load: &mut [f64; 3], n: f64, dt: f64) {
 }
 
 impl Win {
-    /// Count agent processes by name (`ag.*`); off, the process count
-    /// reads no names and the `ag.*` series stay empty.
-    pub fn set_count_agents(&mut self, on: bool) {
-        self.count_agents = on;
-    }
-
     /// Active NVIDIA NVML handle, for per-process GPU queries.
     pub fn nvml(&self) -> Option<&Nvml> {
         self.nv.as_ref()
@@ -206,8 +194,6 @@ impl Win {
 
     pub fn new(reg: &mut Registry) -> io::Result<Win> {
         let mut w = Win {
-            count_agents: true,
-            shared: Shared::default(),
             nv: None,
             nv_ids: Vec::new(),
             nv_slow: Vec::new(),
@@ -272,7 +258,6 @@ impl Win {
         id.swout = r.add("swap.out", 1);
         id.majflt = r.add("majflt", 1);
         id.procs = r.add("procs", 1);
-        id.ag = [r.add("ag.claude", 1), r.add("ag.codex", 1), r.add("ag.node", 1)];
         id.cmax = r.add("cpu.max", 10);
         id.cbusy = r.add("cpu.nbusy", 1);
         id.mhz = r.add("cpu.mhz", 1);
@@ -293,7 +278,7 @@ impl Win {
         }
         let nv_count = w.nv.as_ref().map_or(0, Nvml::n);
         let nv_pci = w.nv.as_ref().map_or_else(Vec::new, Nvml::pci_addrs);
-        w.generic_gpu = WinGpu::load(nv_count > 0, &nv_pci, super::MAX_GPUS.saturating_sub(nv_count));
+        w.generic_gpu = WinGpu::load(nv_count > 0, &nv_pci, nvml::MAX_DEVS.saturating_sub(nv_count));
         if let Some(gg) = &w.generic_gpu {
             for k in 0..gg.n() {
                 let gi = nv_count + k;
@@ -352,7 +337,6 @@ impl Win {
             self.last_scan = now_ns;
         }
         let dt = if self.prev_ns != 0 { (now_ns - self.prev_ns) as f64 / 1e9 } else { 0.0 };
-        self.shared.dt_s = dt;
         self.sample_cpu(reg, s);
         self.prof.mark(0, &mut pt);
         if self.last_load.is_none_or(|t| now_ns - t >= LOAD_NS) {
@@ -394,7 +378,6 @@ impl Win {
     }
 
     fn sample_cpu(&mut self, reg: &mut Registry, s: &mut Sample) {
-        self.shared.busy_us = 0.0;
         let sz = std::mem::size_of::<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION>();
         let mut cap = self.active_cores.clamp(1, MAX_CORES);
         let mut ret = 0u32;
@@ -442,7 +425,6 @@ impl Win {
                 s.set_f(self.id.cpu, 10, 100.0 * b / tot as f64);
                 s.set_f(self.id.usr, 1, 100.0 * user as f64 / tot as f64);
                 s.set_f(self.id.sys, 1, 100.0 * (b - user as f64).max(0.0) / tot as f64);
-                self.shared.busy_us = b / 10.0;
             }
             if let Some((mx, nb)) = core_summary(busy.iter().copied()) {
                 s.set_f(self.id.cmax, 10, mx);
@@ -456,19 +438,14 @@ impl Win {
     }
 
     /// Process, runnable-thread and paging-blocked thread counts (one system
-    /// call), agents, load; `dt` is the time since the last call.
+    /// call), load; `dt` is the time since the last call.
     fn sample_procs(&mut self, s: &mut Sample, dt: f64) {
         let (mut n, mut run, mut blk) = (0i64, 0u32, 0u32);
-        let mut ag = [0i64; 3];
-        let count_agents = self.count_agents;
         let mut buf = std::mem::take(&mut self.proc_buf);
-        let ok = crate::win::procs::scan_brief(&mut buf, |name, runnable, blocked| {
+        let ok = crate::win::procs::scan_brief(&mut buf, |_name, runnable, blocked| {
             n += 1;
             run += runnable;
             blk += blocked;
-            if count_agents && let Some(k) = agent_kind_utf16(name) {
-                ag[k] += 1;
-            }
         });
         // the scan reserves room for growth; keep it from creeping past 4 MiB
         if buf.capacity() > winsensors::PROC_BUF_MAX_RETAIN_WORDS {
@@ -481,11 +458,6 @@ impl Win {
         s.set(self.id.procs, n);
         s.set(self.id.run, run as i64);
         s.set(self.id.blk, blk as i64);
-        if count_agents {
-            for (&id, &c) in self.id.ag.iter().zip(&ag) {
-                s.set(id, c);
-            }
-        }
         let r = run as f64;
         let load = self.load.get_or_insert([r; 3]);
         if dt > 0.0 {
@@ -721,9 +693,6 @@ impl Win {
                 if let Some(v) = g.power_w {
                     s.set_f(ids[4], 10, v);
                 }
-                if i < self.shared.gpu_w.len() {
-                    self.shared.gpu_w[i] = g.power_w;
-                }
                 if let Some(v) = g.limit_w {
                     s.set_f(ids[5], 1, v);
                 }
@@ -889,8 +858,6 @@ impl Win {
         self.prof.list()
     }
 }
-
-const _: () = assert!(nvml::MAX_DEVS == super::MAX_GPUS);
 
 fn read_system_power_fallback() -> Option<SystemPowerFallback> {
     let mut ps = SYSTEM_POWER_STATUS::default();
@@ -1065,7 +1032,7 @@ mod tests {
         });
         let mut buf = Vec::new();
         t("proc list", &mut || {
-            crate::win::procs::scan(&mut buf, |_| {});
+            crate::win::procs::scan_raw(&mut buf, |_, _| true);
         });
         let mut power_buf = Vec::new();
         t("mhz", &mut || {
