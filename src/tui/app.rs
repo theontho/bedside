@@ -96,6 +96,7 @@ impl App<'_> {
             let (w, h) = t.size();
             if w != self.scr.w || h != self.scr.h {
                 self.scr.resize(w, h);
+                self.st.hover = None;
                 dirty = true;
                 if self.st.mode != Mode::Live {
                     self.st.z_dirty = true;

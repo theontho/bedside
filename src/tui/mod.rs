@@ -54,7 +54,7 @@ use keys::*;
 use model::*;
 use zoom::*;
 
-use input::{Act, Ev, Hint, Hits, Key, Mouse, Nav};
+use input::{Act, Ev, GraphHover, GraphKind, GraphZones, Hint, Hits, Key, Mouse, Nav};
 
 /// `--dump WxH [--zoom N] [--ports]`: render one frame as text.
 #[derive(Clone, Debug, Default)]
@@ -261,6 +261,10 @@ pub(crate) struct State<'c> {
     panel_show: [Option<bool>; btop::BOX_COUNT],
     /// clickable areas of the last frame
     hits: Hits,
+    /// graph areas of the last frame (for mouse-hover crosshair & readout)
+    graphs: GraphZones,
+    /// active mouse-hover / pinned graph column
+    hover: Option<GraphHover>,
     /// host view page taller than the window (the boxes the user has on
     /// need more rows than it has): first row shown, the largest first row
     /// (0: the page fits), rows shown, boxes wholly below the window
@@ -393,6 +397,8 @@ impl<'c> State<'c> {
             pv: panels::PanelState::new(),
             panel_show: [None; btop::BOX_COUNT],
             hits: Hits::default(),
+            graphs: GraphZones::default(),
+            hover: None,
             vscroll: 0,
             vmax: 0,
             vpage: 0,
@@ -477,6 +483,15 @@ impl<'c> State<'c> {
         } else {
             false
         }
+    }
+
+    pub(super) fn clear_hover(&mut self) -> bool {
+        self.hover.take().is_some()
+    }
+
+    pub(super) fn hover_col(&self, kind: GraphKind, w: usize) -> Option<usize> {
+        let h = self.hover?;
+        (h.kind == kind && h.col < w).then_some(h.col)
     }
 
     /// Whether the current host's directory advertises any power series.
@@ -566,6 +581,7 @@ impl<'c> State<'c> {
         if idx == btop::BOX_PROCS {
             self.pv.scroll = 0;
         }
+        self.hover = None;
         self.save_panels();
         true
     }

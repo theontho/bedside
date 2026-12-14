@@ -569,10 +569,11 @@ fn narrow_everywhere(c: char) -> bool {
 // ---------------------------------------------------------------- terminal mode
 
 /// Mouse reporting: button presses and releases (1000), motion while a
-/// button is held (1002, touch drags), SGR coordinates (1006: no 223-column
-/// limit, releases say which button). Wheel and swipe arrive as buttons 64/65.
-pub const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
-pub const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
+/// button is held (1002, touch drags), any-event motion (1003, graph hover),
+/// SGR coordinates (1006: no 223-column limit, releases say which button).
+/// Wheel and swipe arrive as buttons 64/65.
+pub const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h";
+pub const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
 /// Alternate screen, cursor hidden, autowrap off: a glyph in the last
 /// column (a wide one, or one the terminal draws wider than we think)
 /// must not wrap and scroll the whole screen.
@@ -706,7 +707,7 @@ impl Term {
         if !self.active.swap(false, Ordering::SeqCst) {
             return;
         }
-        let mut b = [0u8; 64];
+        let mut b = [0u8; 80];
         let mut n = 0;
         if self.mouse_active.swap(false, Ordering::SeqCst) {
             b[..MOUSE_OFF.len()].copy_from_slice(MOUSE_OFF.as_bytes());
@@ -972,7 +973,7 @@ mod tests {
         tm.leave();
         let off = read_pipe(fds[0]);
         assert_eq!(off, format!("{MOUSE_OFF}{APPEAR_OFF}{SCREEN_OFF}"));
-        for m in ["\x1b[?1000l", "\x1b[?1002l", "\x1b[?1006l"] {
+        for m in ["\x1b[?1000l", "\x1b[?1002l", "\x1b[?1003l", "\x1b[?1006l"] {
             assert!(off.contains(m));
         }
         // a second leave (signal path, then the normal exit) writes nothing
@@ -989,7 +990,9 @@ mod tests {
         tm.enter_tty(true);
         assert!(!tm.mouse_active.load(Ordering::SeqCst));
         tm.leave();
-        assert_eq!(read_pipe(fds[0]), format!("{SCREEN_ON}{APPEAR_ON}{APPEAR_OFF}{SCREEN_OFF}"));
+        let no_mouse = read_pipe(fds[0]);
+        assert_eq!(no_mouse, format!("{SCREEN_ON}{APPEAR_ON}{APPEAR_OFF}{SCREEN_OFF}"));
+        assert!(!no_mouse.contains("1003"));
         // SAFETY: both fds are ours.
         unsafe {
             libc::close(fds[0]);
@@ -1096,7 +1099,7 @@ mod tests {
         assert!(SCREEN_ON.contains("\x1b[?7l") && SCREEN_OFF.contains("\x1b[?7h"));
         // the fixed buffers in enter_tty and leave hold every sequence
         assert!(SCREEN_ON.len() + MOUSE_ON.len() + APPEAR_ON.len() <= 96);
-        assert!(MOUSE_OFF.len() + APPEAR_OFF.len() + SCREEN_OFF.len() <= 64);
+        assert!(MOUSE_OFF.len() + APPEAR_OFF.len() + SCREEN_OFF.len() <= 80);
     }
 
     #[test]

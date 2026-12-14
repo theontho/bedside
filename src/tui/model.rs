@@ -11,6 +11,15 @@ pub(crate) trait Src {
     }
 }
 
+impl<S: Src + ?Sized> Src for &S {
+    fn at(&self, n: usize, i: usize) -> Option<f32> {
+        (**self).at(n, i)
+    }
+    fn max(&self, n: usize) -> f32 {
+        (**self).max(n)
+    }
+}
+
 /// Ring of the last HIST live values (NaN = missing).
 #[derive(Clone)]
 pub(crate) struct Hist {
@@ -171,8 +180,21 @@ impl Tracks {
                 | "arc.size"
                 | "mem.press.pct"
                 | "psi.mem"
+                | "p.sys"
+                | "p.cpu"
                 | "p.gpu"
+                | "p.ane"
+                | "p.dram"
+                | "p.display"
+                | "p.module"
+                | "p.module.gpu_soc"
+                | "p.module.cpu_cv"
+                | "p.module.5v"
+                | "p.apu"
+                | "p.apu.cpu"
                 | "p.apu.gfx"
+                | "p.apu.soc"
+                | "p.pkg"
         )
     }
 
@@ -624,7 +646,9 @@ impl<'c> State<'c> {
             if v.len() >= MAX {
                 break;
             }
-            v.push(name);
+            if !FIXED.contains(&name.as_str()) {
+                v.push(name);
+            }
         }
         v
     }

@@ -424,6 +424,37 @@ impl Src for MaxSrc<'_> {
     }
 }
 
+/// Sum over several sources (e.g. disk read/write rates across a filesystem's
+/// backing devices), stored inline with no heap allocations.
+pub(super) struct SumSrc<'a> {
+    srcs: [BSrc<'a>; 8],
+    len: usize,
+}
+
+impl Default for SumSrc<'_> {
+    fn default() -> Self {
+        SumSrc { srcs: [BSrc::None; 8], len: 0 }
+    }
+}
+
+impl<'a> SumSrc<'a> {
+    pub(super) fn push(&mut self, s: BSrc<'a>) {
+        if self.len < self.srcs.len() {
+            self.srcs[self.len] = s;
+            self.len += 1;
+        }
+    }
+    pub(super) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl Src for SumSrc<'_> {
+    fn at(&self, n: usize, i: usize) -> Option<f32> {
+        self.srcs[..self.len].iter().filter_map(|s| s.at(n, i)).fold(None, |m: Option<f32>, x| Some(m.map_or(x, |y| y + x)))
+    }
+}
+
 /// Scale every sample of a `Src` by a constant (e.g. KiB/s -> B/s).
 pub(super) struct ScaleSrc<S>(pub(super) S, pub(super) f32);
 

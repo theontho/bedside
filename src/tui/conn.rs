@@ -123,6 +123,7 @@ impl<'c> State<'c> {
         self.pend_live.clear();
         self.ports.reset();
         self.pv.reset();
+        self.hover = None;
         let restored = self.restore_host(self.host_i);
         self.cached_at = restored.unwrap_or(0);
         if restored.is_none() {

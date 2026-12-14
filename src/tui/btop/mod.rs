@@ -11,7 +11,7 @@
 //! columns: unboxed lines). The size never hides a box: when the boxes need
 //! more rows than the window has, the page scrolls.
 use super::graph::{self, ColorBy, Grad};
-use super::input::{Act, Hits};
+use super::input::{Act, GraphKind, GraphZones, Hits};
 use super::term::{Ink, Screen, Style};
 use super::{CoreWrap, GpuKind, Hist, Power, Src, State, btheme, cut, sf, short_gpu_name, sys, ulen, watts_str};
 use std::borrow::Cow;
@@ -19,6 +19,7 @@ use std::fmt::Write as _;
 
 mod cpu;
 mod help;
+mod hover;
 mod io;
 mod layout;
 mod mem;
@@ -29,6 +30,7 @@ mod widgets;
 
 use cpu::*;
 pub(crate) use help::*;
+use hover::*;
 use io::*;
 pub(crate) use layout::*;
 pub(crate) use mem::*;
@@ -111,29 +113,31 @@ pub(crate) fn draw(st: &mut State, cx: &Ctx, s: &mut Screen) {
 
 fn draw_boxes(st: &mut State, cx: &Ctx, s: &mut Screen, p: Plan) {
     let mut hits = std::mem::take(&mut st.hits);
+    let mut graphs = std::mem::take(&mut st.graphs);
     {
         let st: &State = st;
         let pw = st.power(&|n| st.dir.get(n));
         if p.cpu.h > 0 {
-            cpu_box(st, cx, s, p.cpu, p.kind == Kind::Narrow || (p.kind == Kind::Strip && p.cpu.w < 90), p.gpu.h == 0, &mut hits);
+            cpu_box(st, cx, s, p.cpu, p.kind == Kind::Narrow || (p.kind == Kind::Strip && p.cpu.w < 90), p.gpu.h == 0, &mut hits, &mut graphs);
         }
         if p.mem.h > 0 {
-            mem_box(st, cx, s, p.mem);
+            mem_box(st, cx, s, p.mem, &mut graphs);
         }
         if p.disks.h > 0 {
-            disk_box(st, cx, s, p.disks, &mut hits);
+            disk_box(st, cx, s, p.disks, &mut hits, &mut graphs);
         }
         if p.net.h > 0 {
-            net_box(st, cx, s, p.net, &mut hits);
+            net_box(st, cx, s, p.net, &mut hits, &mut graphs);
         }
         if p.gpu.h > 0 {
-            gpu_box(st, cx, s, p.gpu);
+            gpu_box(st, cx, s, p.gpu, &mut graphs);
         }
         if p.power.h > 0 {
-            power_box(st, cx, s, p.power, &pw);
+            power_box(st, cx, s, p.power, &pw, &mut graphs);
         }
     }
     st.hits = hits;
+    st.graphs = graphs;
     if p.procs.h > 0 {
         super::panels::proc_box(st, cx, s, p.procs);
     }
@@ -164,9 +168,13 @@ fn paged(st: &mut State, cx: &Ctx, s: &mut Screen, p: Plan, body: impl FnOnce(&m
     v.clipped = 0;
     st.hits.dy = st.vscroll;
     st.hits.clip_h = avail;
+    st.graphs.dy = st.vscroll;
+    st.graphs.clip_h = avail;
     body(st, cx, &mut v);
     st.hits.dy = 0;
     st.hits.clip_h = usize::MAX;
+    st.graphs.dy = 0;
+    st.graphs.clip_h = usize::MAX;
     s.clipped += v.clipped;
     let from = st.vscroll * w;
     s.back[..avail * w].copy_from_slice(&v.back[from..from + avail * w]);
@@ -231,7 +239,7 @@ fn batt_eta(d: &super::Dir) -> Option<(super::SBuf<16>, bool)> {
 
 /// Total watts and its source, battery, a braille history, the per-part
 /// bars, the cost line (or the zoom window's kWh and cost) and any note.
-fn power_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, pw: &Power) {
+fn power_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, pw: &Power, graphs: &mut GraphZones) {
     let in_ = box_(cx, s, r, cx.pwr_box_ink(), BOX_POWER, "power");
     if in_.r.w < 12 || in_.r.h < 1 {
         return;
@@ -273,6 +281,11 @@ fn power_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, pw: &Power) {
         in_.graph_at(s, 0, y, in_.r.w, gh, &src, graph::Opts { top, grad: cx.th.cpu, ..graph::Opts::default() });
         if in_.r.w > 10 {
             in_.text(s, 0, y, &watts_str(top), PLAIN);
+        }
+        graphs.add(in_.r.x, in_.r.y + y, in_.r.w, gh, GraphKind::Power);
+        if let Some(col) = st.hover_col(GraphKind::Power, in_.r.w) {
+            graph::draw_crosshair(s, in_.r.x, in_.r.y + y, gh, col, cx.th.hi_fg, cx.o.graph_symbol);
+            draw_power_hover(st, cx, s, r, in_.r.w, col, &src);
         }
         y += gh;
     }

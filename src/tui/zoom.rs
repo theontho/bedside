@@ -195,6 +195,7 @@ impl<'c> State<'c> {
         }
         let next = self.mode.step(dir);
         if next != self.mode {
+            self.hover = None;
             self.clear_zoom_notice();
         }
         self.mode = next;
@@ -209,6 +210,7 @@ impl<'c> State<'c> {
             if dir > 0 {
                 self.mode = Mode::H1;
                 self.offset = 0;
+                self.hover = None;
                 self.z_dirty = true;
                 self.clear_zoom_notice();
             }
@@ -219,6 +221,7 @@ impl<'c> State<'c> {
         let oldest = (self.history_reach() - self.mode.span()).max(0);
         let next_off = self.offset.saturating_add(self.mode.span() / 2 * dir).clamp(0, oldest);
         if next_off != self.offset {
+            self.hover = None;
             self.clear_zoom_notice();
         }
         self.offset = next_off;

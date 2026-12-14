@@ -1889,3 +1889,140 @@ fn host_cache_scales_past_max_cached_and_clears_stale_reconnect_and_zoom_on_swit
     assert_eq!(st.h_cpu.len(), HIST);
     assert_eq!(st.h_cpu.at(HIST, 0), Some(33.0));
 }
+
+#[test]
+fn sgr_mouse_move_parsing_and_no_op_redraw_avoidance() {
+    // SGR mouse-move (cb = 35 = 32|3, and with Shift cb = 39)
+    let (k, n) = input::parse_key(b"\x1b[<35;14;9Mx");
+    assert_eq!(n, 11);
+    assert_eq!(k, Key::Mouse(Mouse { ev: Ev::Move, button: 3, x: 13, y: 8 }));
+    let (k2, _) = input::parse_key(b"\x1b[<39;20;4M");
+    assert_eq!(k2, Key::Mouse(Mouse { ev: Ev::Move, button: 3, x: 19, y: 3 }));
+
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    st.hosts.push(Host { name: "h2".into(), addr: "127.0.0.1:9999".into(), token: String::new() });
+    let mut s = Screen::default();
+    s.resize(160, 50);
+    st.draw(&mut s);
+
+    let cpu_z = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::Cpu).expect("cpu graph zone");
+    let net_z = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::Net).expect("net graph zone");
+
+    // Moving outside all graphs when nothing is hovered triggers NO redraw.
+    assert!(!st.on_keys(b"\x1b[<35;1;1M"));
+    assert_eq!(st.hover, None);
+    assert!(!st.on_keys(b"\x1b[<35;160;50M"));
+    assert_eq!(st.hover, None);
+
+    // Moving onto CPU graph col 5 triggers a redraw.
+    let col = 5.min(cpu_z.w - 1);
+    let mx = cpu_z.x + col + 1;
+    let my1 = cpu_z.y + 1;
+    let my2 = cpu_z.y + (cpu_z.h.min(2));
+    assert!(st.on_keys(format!("\x1b[<35;{mx};{my1}M").as_bytes()));
+    assert_eq!(st.hover, Some(GraphHover { kind: GraphKind::Cpu, col }));
+
+    // Moving vertically inside the SAME (panel, col) triggers NO redraw!
+    assert!(!st.on_keys(format!("\x1b[<35;{mx};{my2}M").as_bytes()));
+    assert_eq!(st.hover, Some(GraphHover { kind: GraphKind::Cpu, col }));
+
+    // Moving horizontally to col + 1 triggers a redraw.
+    let mx_next = mx + 1;
+    assert!(st.on_keys(format!("\x1b[<35;{mx_next};{my1}M").as_bytes()));
+    assert_eq!(st.hover, Some(GraphHover { kind: GraphKind::Cpu, col: col + 1 }));
+
+    // Moving onto Network graph switches hover target.
+    let nx = net_z.x + 2 + 1;
+    let ny = net_z.y + 1;
+    assert!(st.on_keys(format!("\x1b[<35;{nx};{ny}M").as_bytes()));
+    assert_eq!(st.hover, Some(GraphHover { kind: GraphKind::Net, col: 2 }));
+
+    // Leaving all graphs clears hover cleanly (and moving again outside is a no-op).
+    assert!(st.on_keys(b"\x1b[<35;1;1M"));
+    assert_eq!(st.hover, None);
+    assert!(!st.on_keys(b"\x1b[<35;1;2M"));
+}
+
+#[test]
+fn graph_hover_clears_on_esc_host_switch_zoom_pan_and_modal() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    st.hosts.push(Host { name: "remote".into(), addr: "127.0.0.1:9999".into(), token: String::new() });
+    let mut s = Screen::default();
+    s.resize(160, 50);
+    st.draw(&mut s);
+
+    let cpu_z = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::Cpu).expect("cpu graph zone");
+    let hover_cpu = |st: &mut State| {
+        let seq = format!("\x1b[<35;{};{}M", cpu_z.x + 4, cpu_z.y + 2);
+        assert!(st.on_keys(seq.as_bytes()));
+        assert!(st.hover.is_some());
+    };
+
+    // 1. Esc clears hover cleanly.
+    hover_cpu(&mut st);
+    assert!(st.on_esc());
+    assert_eq!(st.hover, None);
+    assert!(!st.on_esc());
+
+    // 2. Opening `?` help modal clears hover and ignores motion while open.
+    hover_cpu(&mut st);
+    assert!(st.on_keys(b"?"));
+    assert!(st.show_help);
+    assert_eq!(st.hover, None);
+    st.draw(&mut s);
+    assert!(st.graphs.items.is_empty(), "help overlay clears graph zones");
+    assert!(!st.on_keys(format!("\x1b[<35;{};{}M", cpu_z.x + 4, cpu_z.y + 2).as_bytes()));
+    assert_eq!(st.hover, None);
+    // Wheel steps help selection instead of scrolling background page.
+    let sel0 = st.help_sel;
+    assert!(st.on_keys(b"\x1b[<65;40;15M"));
+    assert_eq!(st.help_sel, (sel0 + 1) % btop::HELP_OPT_COUNT);
+    assert!(st.on_keys(b"?"));
+    assert!(!st.show_help);
+    st.draw(&mut s);
+
+    // 3. Zooming out (`-`), panning (`h`), and returning to live (`L`) all clear hover.
+    hover_cpu(&mut st);
+    assert!(st.on_keys(b"-"));
+    assert_eq!(st.mode, Mode::H1);
+    assert_eq!(st.hover, None);
+
+    st.z.n = 20;
+    st.z.start = 1_700_000_000;
+    st.z.end = 1_700_003_600;
+    st.z.cpu[..20].fill(50.0);
+    st.draw(&mut s);
+    hover_cpu(&mut st);
+    assert!(st.on_keys(b"h"));
+    assert_eq!(st.hover, None);
+
+    hover_cpu(&mut st);
+    assert!(st.on_keys(b"L"));
+    assert_eq!(st.mode, Mode::Live);
+    assert_eq!(st.hover, None);
+
+    // 4. Host switch (`Tab`) clears hover.
+    hover_cpu(&mut st);
+    assert!(st.on_keys(b"\t"));
+    assert_eq!(st.hover, None);
+    assert_eq!(st.host_i, 1);
+
+    // 5. Opening Fleet (`f`) clears hover.
+    st.host_i = 0;
+    st.draw(&mut s);
+    hover_cpu(&mut st);
+    assert!(st.on_keys(b"f"));
+    assert_eq!(st.hover, None);
+    if st.show_fleet {
+        st.on_keys(b"f");
+    }
+
+    // 6. Opening Ports (`b`) clears hover.
+    st.draw(&mut s);
+    hover_cpu(&mut st);
+    assert!(st.on_keys(b"b"));
+    assert!(st.show_ports);
+    assert_eq!(st.hover, None);
+}
