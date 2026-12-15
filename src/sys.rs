@@ -86,18 +86,27 @@ pub const BUILD: Build = Build {
     time: parse_build_time(option_env!("BEDSIDE_BUILD_TIME")),
 };
 
-/// Fit `s` to at most `max_w` characters, ending with `…` when truncated.
+/// Fit `s` to at most `max_w` terminal cells, ending with `…` when truncated.
 pub fn fit_ellipsis(s: &str, max_w: usize) -> String {
     if max_w == 0 {
         return String::new();
     }
-    if s.chars().count() <= max_w {
+    if crate::textfmt::str_width(s) <= max_w {
         return s.to_string();
     }
     if max_w == 1 {
         return "…".to_string();
     }
-    let mut out: String = s.chars().take(max_w - 1).collect();
+    let mut out = String::new();
+    let mut w = 0;
+    for ch in s.chars() {
+        let cw = crate::textfmt::char_width(ch);
+        if w + cw > max_w - 1 {
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
     out.push('…');
     out
 }
@@ -168,20 +177,20 @@ impl Build {
         let dt = format!("{:04}-{:02}-{:02} {:02}:{:02}", tm.year, tm.mon, tm.mday, tm.hour, tm.min);
         let hm = format!("{:02}:{:02}", tm.hour, tm.min);
         let age = format!("{} ago", crate::textfmt::span(now_s.saturating_sub(t)));
-        let age_chars = age.chars().count();
+        let age_cells = crate::textfmt::str_width(&age);
         if let Some(h) = head {
             for cand in [format!("{h} · {dt} ({age})"), format!("{h} · {hm} ({age})"), format!("{h} · {age}")] {
-                if cand.chars().count() <= max_w {
+                if crate::textfmt::str_width(&cand) <= max_w {
                     return Some(cand);
                 }
             }
-            if max_w >= age_chars + 5 {
-                let h_fit = fit_ellipsis(h, max_w - age_chars - 3);
+            if max_w >= age_cells + 5 {
+                let h_fit = fit_ellipsis(h, max_w - age_cells - 3);
                 return Some(format!("{h_fit} · {age}"));
             }
         } else {
             for cand in [format!("{dt} ({age})"), format!("{hm} ({age})")] {
-                if cand.chars().count() <= max_w {
+                if crate::textfmt::str_width(&cand) <= max_w {
                     return Some(cand);
                 }
             }

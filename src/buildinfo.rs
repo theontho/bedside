@@ -240,5 +240,12 @@ mod tests {
         assert_eq!(no_head.bar_fit(&z, now, 30).as_deref(), Some("2026-12-14 15:47 (2h14m ago)"));
         assert_eq!(no_head.bar_fit(&z, now, 20).as_deref(), Some("15:47 (2h14m ago)"));
         assert_eq!(no_head.bar_fit(&z, now, 12).as_deref(), Some("2h14m ago"));
+
+        // Wide CJK branch names reserve terminal-cell width so age stays unclipped.
+        let wide_branch = "分分分分分分分分分分分分分分分分分分分分";
+        let wide = Build { version: "0.4.2", dev: true, label: wide_branch, bar: wide_branch, time: Some(build_t) };
+        let wide_30 = wide.bar_fit(&z, now, 30).unwrap();
+        assert!(crate::textfmt::str_width(&wide_30) <= 30, "{wide_30:?}");
+        assert!(wide_30.ends_with("… · 2h14m ago"), "{wide_30:?}");
     }
 }

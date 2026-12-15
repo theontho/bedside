@@ -227,6 +227,9 @@ impl App<'_> {
                 let left = self.st.status_until_ns.saturating_sub(sys::mono_ns());
                 timeout = timeout.min((left / 1_000_000).min(i32::MAX as u64 - 1) as i32 + 1);
             }
+            if self.st.build.dev && self.st.build.time.is_some() && self.st.privacy == 0 {
+                timeout = timeout.min(1000);
+            }
             poll_fds(&mut pfds, timeout);
             if self.st.expire_notice(sys::mono_ns()) {
                 dirty = true;
