@@ -196,15 +196,60 @@ impl FHost {
         super::masked(privacy, 1, "host ", self.idx + 1, self.info.get("host").unwrap_or(&self.name))
     }
 
+    /// Live sampling interval in ms for this host's history rings (clamped to
+    /// 1s..=1h to match the remote 1 sample/s graph ring cadence).
+    pub(crate) fn live_interval_ms(&self) -> u64 {
+        if let Some(ms) = self.info.num("interval_ms").filter(|&v| v > 0.0) {
+            let ms_clamped = (ms.round() as u64).clamp(1000, 3_600_000);
+            if self.interval_s > 1 && (ms_clamped / 1000) as u32 != self.interval_s {
+                return u64::from(self.interval_s) * 1000;
+            }
+            return ms_clamped;
+        }
+        if let Some(secs) = self.info.num("interval").filter(|&v| v > 0.0) {
+            let iv_s = secs.clamp(1.0, 3600.0) as u32;
+            if self.interval_s > 1 && iv_s != self.interval_s {
+                return u64::from(self.interval_s) * 1000;
+            }
+            return ((secs * 1000.0).round() as u64).clamp(1000, 3_600_000);
+        }
+        u64::from(self.interval_s.max(1)) * 1000
+    }
+
+    /// Visible graph timespan in milliseconds for a card with inner area
+    /// `in_w` × `in_h`, or `None` when no graph or CPU sparkline is drawn.
+    fn card_span_ms(&self, in_w: usize, in_h: usize, symbol_cols: usize) -> Option<u64> {
+        if in_w == 0 || in_h == 0 || symbol_cols == 0 {
+            return None;
+        }
+        if self.copy_shown() {
+            let gh = in_h.saturating_sub(1);
+            if gh == 0 || self.h_cpu.len() == 0 {
+                return None;
+            }
+            let plotted = (in_w * symbol_cols).min(self.h_cpu.len());
+            return (plotted > 0).then(|| (plotted as u64).saturating_mul(60_000));
+        }
+        if !self.have {
+            return None;
+        }
+        let lay = CardLayout::for_live(self, in_w, in_h);
+        if lay.graph_w == 0 {
+            return None;
+        }
+        let samples = lay.graph_w * symbol_cols;
+        Some((samples as u64).saturating_mul(self.live_interval_ms()))
+    }
+
     /// Time anchor `(last_t, interval_ms)` for this host's history rings:
     /// collector copies hold 60 s buckets ending at `c.until` aligned to 60 s,
-    /// while live hosts use their own `(last_t, interval_s * 1000)`.
+    /// while live hosts use their own `(last_t, live_interval_ms)`.
     pub(crate) fn hover_time_anchor(&self) -> (i64, u64) {
         if let Some(c) = self.copy.as_deref().filter(|_| self.copy_shown()) {
             let end = if c.until > 0 { c.until - c.until.rem_euclid(60) } else { 0 };
             (end, 60_000)
         } else {
-            (self.last_t, (self.interval_s.max(1) as u64).saturating_mul(1000))
+            (self.last_t, self.live_interval_ms())
         }
     }
 
@@ -867,7 +912,7 @@ fn drain(h: &mut FHost) {
             resp::LIVE => {
                 if let Ok(t) = h.dir.on_live(&p) {
                     // under a second: one sample a second to the graphs
-                    let again = t == h.last_t && h.info.num("interval").is_some_and(|i| i < 1.0);
+                    let again = t == h.last_t && (h.info.num("interval").is_some_and(|i| i < 1.0) || h.info.num("interval_ms").is_some_and(|ms| ms < 1000.0));
                     h.last_t = t;
                     h.have = true;
                     h.live_seen = true;
@@ -897,6 +942,8 @@ fn drain(h: &mut FHost) {
                 h.info.set(&p);
                 if let Some(iv) = h.info.num("interval") {
                     h.interval_s = iv.clamp(1.0, 3600.0) as u32;
+                } else if let Some(ms) = h.info.num("interval_ms").filter(|&v| v > 0.0) {
+                    h.interval_s = (ms / 1000.0).clamp(1.0, 3600.0).round() as u32;
                 }
             }
             _ => {}
@@ -1213,7 +1260,8 @@ fn state_label(h: &FHost) -> (super::SBuf<64>, bool) {
     match h.state {
         HostState::Live if h.have && h.live_seen => {
             let age = now.saturating_sub(h.last_frame_ns) / 1_000_000_000;
-            if age > 2 * h.interval_s as u64 { (sf!(64, "{age}s ago"), true) } else { (sf!(64, "live"), false) }
+            let iv_s = (h.live_interval_ms() / 1000).max(1);
+            if age > 2 * iv_s { (sf!(64, "{age}s ago"), true) } else { (sf!(64, "live"), false) }
         }
         HostState::Live if h.have => (sf!(64, "reconnected · waiting…"), true),
         HostState::Live => (sf!(64, "loading…"), false),
@@ -1230,6 +1278,42 @@ fn state_label(h: &FHost) -> (super::SBuf<64>, bool) {
     }
 }
 
+struct CardLayout {
+    ram_on: bool,
+    info_on: bool,
+    want_gpu: usize,
+    graph_h: usize,
+    graph_w: usize,
+}
+
+impl CardLayout {
+    fn for_live(h: &FHost, in_w: usize, in_h: usize) -> Self {
+        let d = &h.dir;
+        let ng_all = gpus_of(&h.info).count();
+        // rows by priority: CPU, RAM, info, first GPU, more GPUs
+        let has_ram = d.has("mem.total");
+        let mut left = in_h.saturating_sub(1); // cpu
+        let ram_on = has_ram && left > 0;
+        if ram_on {
+            left -= 1;
+        }
+        let info_on = left > 0;
+        if info_on {
+            left -= 1;
+        }
+        let want_gpu = ng_all.min(MAX_GPU_ROWS).min(left);
+        left -= want_gpu;
+        let graph_h = if left >= 2 { left } else { 0 };
+        let graph_w = if graph_h > 0 {
+            in_w
+        } else {
+            let right = d.get("t.cpu").map_or(sf!(16, ""), |c| sf!(16, "{c:.0}°C"));
+            meter_row_spark_width(in_w, "CPU", &right)
+        };
+        CardLayout { ram_on, info_on, want_gpu, graph_h, graph_w }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize, hover: Option<GraphHover>, hits: Option<&mut Hits>, graphs: Option<&mut GraphZones>) {
     if r.w < 4 || r.h < 2 {
@@ -1237,12 +1321,15 @@ fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize, hover: Optio
     }
     let col = box_ink(cx, i);
     btop::frame(cx, s, r, col);
+    let in_ = cx.reg(r).sub(1, 1, r.w - 2, r.h - 2);
     let num = SUPERSCRIPT.get(h.idx).copied().unwrap_or("");
     let name = h.label(cx.privacy);
     let name = super::cut(&name, r.w.saturating_sub(6));
     let mut x = 2;
     x += tag(cx, s, r, x, 0, col, &[(num, cx.hi_st()), (name, cx.title_st())], false);
     let (sl, warn) = state_label(h);
+    let fresh_live = !warn && &*sl == "live";
+    let span_ms = h.card_span_ms(in_.r.w, in_.r.h, cx.o.graph_symbol.cols());
     // the last live values of a host shown from its copy are stale
     let live = h.have && !h.copy_shown();
     let pw = if live { power_of(&h.info, &|n| h.dir.get(n)).total } else { None };
@@ -1274,20 +1361,35 @@ fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize, hover: Optio
             end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(&bt, bst)], false));
         }
     }
-    if !sl.is_empty() && end > x + ulen(&sl) + 3 {
+    if fresh_live && let Some(ms) = span_ms {
+        let span = super::live_span_str(ms);
+        let full = sf!(24, "live {span}");
+        if end >= x + ulen(&full) + 3 {
+            tag_r(cx, s, r, end, 0, col, &[(&full, cx.title_st())], false);
+        } else if end >= x + ulen(&span) + 3 {
+            tag_r(cx, s, r, end, 0, col, &[(&span, cx.title_st())], false);
+        }
+    } else if !sl.is_empty() && end >= x + ulen(&sl) + 3 {
         tag_r(cx, s, r, end, 0, col, &[(&sl, if warn { cx.warn_st() } else { cx.gtext() })], false);
     }
-    // bottom border: CPU and GPU models
-    if r.h > 2
-        && cx.privacy < 2
-        && let Some(model) = models_label(&h.info, r.w.saturating_sub(8))
-    {
-        let ml = ulen(&model).min(r.w.saturating_sub(8));
-        if ml > 4 {
-            tag(cx, s, r, 2, r.h - 1, col, &[(super::cut(&model, ml), cx.gtext())], true);
+    // bottom border: graph span on non-live / collector-copy cards, and CPU/GPU models
+    if r.h > 2 {
+        let span_w = if !fresh_live && let Some(ms) = span_ms {
+            let sp = super::live_span_str(ms);
+            tag_r(cx, s, r, r.w - 1, r.h - 1, col, &[(&sp, cx.title_st())], true)
+        } else {
+            0
+        };
+        let model_room = if span_w > 0 { r.w.saturating_sub(span_w + 6) } else { r.w.saturating_sub(8) };
+        if cx.privacy < 2
+            && let Some(model) = models_label(&h.info, model_room)
+        {
+            let ml = ulen(&model).min(model_room);
+            if ml > 4 {
+                tag(cx, s, r, 2, r.h - 1, col, &[(super::cut(&model, ml), cx.gtext())], true);
+            }
         }
     }
-    let in_ = cx.reg(r).sub(1, 1, r.w - 2, r.h - 2);
     if in_.r.w == 0 || in_.r.h == 0 {
         return;
     }
@@ -1367,24 +1469,12 @@ fn body(
     let d = &h.dir;
     let gpus: Vec<_> = gpus_of(&h.info).collect();
     let ng_all = gpus.len();
-    // rows by priority: CPU, RAM, info, first GPU, more GPUs
-    let has_ram = d.has("mem.total");
-    let mut left = in_.r.h.saturating_sub(1); // cpu
-    let ram_on = has_ram && left > 0;
-    if ram_on {
-        left -= 1;
-    }
-    let info_on = left > 0;
-    if info_on {
-        left -= 1;
-    }
-    let want_gpu = ng_all.min(MAX_GPU_ROWS).min(left);
-    left -= want_gpu;
+    let CardLayout { ram_on, info_on, want_gpu, graph_h, .. } = CardLayout::for_live(h, in_.r.w, in_.r.h);
     let mut y = 0;
     let (last_t, iv_ms) = h.hover_time_anchor();
     // spare rows: CPU history above the meters, GPU mirrored below it
-    if left >= 2 {
-        let gh = left;
+    if graph_h > 0 {
+        let gh = graph_h;
         let w = in_.r.w;
         let mirror = want_gpu > 0 && gh >= 4;
         // a divider row between CPU (growing up) and GPU (growing down) when
@@ -1500,6 +1590,17 @@ fn body(
     }
 }
 
+fn meter_row_spark_width(w: usize, label: &str, right_in: &str) -> usize {
+    let lw = ulen(label).max(3) + 1;
+    if w < lw + 5 {
+        return 0;
+    }
+    let right = if w < lw + 5 + 4 + ulen(right_in) + 1 { "" } else { right_in };
+    let rw = if right.is_empty() { 0 } else { ulen(right) + 1 };
+    let room = w - lw - 5 - rw;
+    if room >= 24 { room / 3 } else { 0 }
+}
+
 /// "LBL ■■■■■■ 42% ⣀⣤⣶ right": label, meter, %, optional history, right text
 /// (dropped first when narrow). Returns the sparkline's `(x, w)` within `g` when drawn.
 fn meter_row(s: &mut Screen, g: Reg, label: &str, pct: Option<f64>, hist: &Hist, right_in: &str, grad: Grad) -> Option<(usize, usize)> {
@@ -1515,7 +1616,7 @@ fn meter_row(s: &mut Screen, g: Reg, label: &str, pct: Option<f64>, hist: &Hist,
     let right = if w < lw + 5 + 4 + ulen(right_in) + 1 { "" } else { right_in };
     let rw = if right.is_empty() { 0 } else { ulen(right) + 1 };
     let room = w - lw - 5 - rw;
-    let spark = if room >= 24 { room / 3 } else { 0 };
+    let spark = meter_row_spark_width(w, label, right_in);
     let mw = room.saturating_sub(if spark > 0 { spark + 1 } else { 0 });
     g.text(s, 0, 0, label, Style::BOLD);
     if mw > 0 {
@@ -2447,5 +2548,232 @@ pub(crate) mod tests {
         draw(&mut f, &priv_cx, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetTableCpu(0), col: tz0.w - 1 }), None);
         let priv_row0 = screen_line(&s, 0);
         assert!(priv_row0.contains("host 1") && !priv_row0.contains("gpu-box") && priv_row0.contains("CPU 52%"), "privacy table hover:\n{priv_row0}");
+    }
+
+    #[test]
+    fn fleet_card_graph_timespan_tracks_width_symbols_intervals_and_resize() {
+        let now = sys::now();
+        let mut f = Fleet::new(&hosts(&[("linux-box", "127.0.0.1:1"), ("mac-box", "127.0.0.1:2")]));
+        f.layout = table::Layout::Cards;
+        seed_hover_host(&mut f, 0, b'g', 1, now, 35.0, 12.0);
+        f.hosts[0].info.set(b"host=linux-box\ncpu=Ryzen 5 5600X\ngpu.g0=RTX 3090\ninterval=1\n");
+        seed_hover_host(&mut f, 1, b'n', 1, now, 22.0, 0.0);
+        f.hosts[1].info.set(b"host=mac-box\ncpu=Apple M1 Pro\ninterval=2\n");
+
+        let mut s = Screen::default();
+        // 160x30 -> 2 columns of 80w cards (in_w = 78):
+        // 1s Linux Braille = 78 * 2 * 1s = 156s = 2m36s; 2s macOS Braille = 78 * 2 * 2s = 312s = 5m12s.
+        s.resize(160, 30);
+        s.clear();
+        s.clipped = 0;
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        assert_eq!(s.clipped, 0);
+        let row0 = screen_line(&s, 0);
+        assert!(row0.contains("┐live 2m36s┌"), "1s Linux card top border:\n{row0}");
+        assert!(row0.contains("┐live 5m12s┌"), "2s macOS card top border:\n{row0}");
+
+        // Switching to Block and TTY symbols halves plotted samples -> 1m18s and 2m36s.
+        for sym in [graph::Symbol::Block, graph::Symbol::Tty] {
+            let sym_o = crate::tui::btheme::Opts { graph_symbol: sym, ..crate::tui::btheme::Opts::DEFAULT };
+            let sym_cx = Ctx { o: &sym_o, ..Ctx::DEFAULT };
+            s.clear();
+            draw(&mut f, &sym_cx, &mut s, "", None, None, None);
+            let sym_row0 = screen_line(&s, 0);
+            assert!(sym_row0.contains("┐live 1m18s┌") && sym_row0.contains("┐live 2m36s┌"), "{sym:?}:\n{sym_row0}");
+        }
+
+        // Sub-second interval_ms=500 clamps to 1s ring cadence; interval_ms=2000 uses 2s cadence.
+        f.hosts[0].info.set(b"host=linux-box\ninterval_ms=500\n");
+        f.hosts[1].info.set(b"host=mac-box\ninterval_ms=2000\n");
+        s.clear();
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        let ms_row0 = screen_line(&s, 0);
+        assert!(ms_row0.contains("┐live 2m36s┌") && ms_row0.contains("┐live 5m12s┌"), "interval_ms:\n{ms_row0}");
+
+        // Resizing down to narrow mobile stacked cards (44x30 -> bw=44, in_w=42) updates span immediately.
+        f.hosts[0].info.set(b"host=linux-box\ninterval=1\n");
+        s.resize(44, 30);
+        s.clear();
+        s.clipped = 0;
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        assert_eq!(s.clipped, 0);
+        let narrow_all: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        assert!(narrow_all.contains("┐live 1m24s┌"), "44w 1s card (84s):\n{narrow_all}");
+        assert!(narrow_all.contains("┐live 2m48s┌"), "44w 2s card (168s):\n{narrow_all}");
+
+        // Resizing back to 160x30 restores wide spans immediately.
+        s.resize(160, 30);
+        s.clear();
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        assert!(screen_line(&s, 0).contains("┐live 2m36s┌"));
+
+        // Single short card (CARD_MIN = 5, 80x5, in_w=78, in_h=3): no main graph, CPU sparkline has width 21 -> 42s.
+        let mut f1 = Fleet::new(&hosts(&[("linux-box", "127.0.0.1:1")]));
+        f1.layout = table::Layout::Cards;
+        seed_hover_host(&mut f1, 0, b'g', 1, now, 35.0, 12.0);
+        f1.hosts[0].info.set(b"host=linux-box\ninterval=1\n");
+        s.resize(80, 5);
+        s.clear();
+        s.clipped = 0;
+        let mut gz = GraphZones::default();
+        draw(&mut f1, &Ctx::DEFAULT, &mut s, "", None, None, Some(&mut gz));
+        assert_eq!(s.clipped, 0);
+        let sp = gz.items.iter().copied().find(|z| z.kind == GraphKind::FleetCpuSpark(0)).expect("short card sparkline");
+        let want = format!("┐live {}┌", crate::tui::live_span_str((sp.w * 2) as u64 * 1000));
+        assert!(screen_line(&s, 0).contains(&want), "short card expected {want}:\n{}", screen_line(&s, 0));
+
+        // Short AND narrow card (30x5, in_w=28, in_h=3): no graph or sparkline -> plain "live" status, no bogus span.
+        s.resize(30, 5);
+        s.clear();
+        let mut gz2 = GraphZones::default();
+        draw(&mut f1, &Ctx::DEFAULT, &mut s, "", None, None, Some(&mut gz2));
+        assert!(gz2.items.is_empty());
+        assert!(screen_line(&s, 0).contains("┐live┌"), "{}", screen_line(&s, 0));
+    }
+
+    #[test]
+    fn fleet_card_narrow_degradation_and_hover_coexistence() {
+        let now = sys::now();
+        let mut f = Fleet::new(&hosts(&[("gpu-box", "127.0.0.1:1")]));
+        f.layout = table::Layout::Cards;
+        seed_hover_host(&mut f, 0, b'g', 1, now, 41.0, 18.0);
+        f.hosts[0].info.set(b"host=gpu-box\ncpu=Ryzen 5 5600X\ngpu.g0=RTX 3090\ninterval=2\n");
+        f.hosts[0].interval_s = 2;
+
+        let mut s = Screen::default();
+        // 1. Live card hover coexistence: bottom border shows hover readout while top border keeps `live <span...>`.
+        s.resize(100, 20);
+        let mut gz = GraphZones::default();
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, Some(&mut gz));
+        let card0 = gz.items.iter().copied().find(|z| z.kind == GraphKind::FleetCard(0)).expect("card 0 graph");
+        s.clear();
+        s.clipped = 0;
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetCard(0), col: card0.w - 1 }), None);
+        assert_eq!(s.clipped, 0);
+        let top = screen_line(&s, 0);
+        let bot = screen_line(&s, s.h - 2); // row s.h-1 is footer
+        assert!(top.contains("┐live 6m32s┌"), "live span preserved during hover:\n{top}");
+        assert!(bot.contains("┆ ") && bot.contains("CPU 41%") && bot.contains("GPU 18%"), "hover readout:\n{bot}");
+
+        // 2. Narrow degradation: `live {span}` -> `{span}` -> omitted at ultra-tiny widths, never colliding with name/power.
+        // At w=34 (in_w=32 -> 64 * 2s = 2m8s), `live 2m8s` fits beside `¹gpu-box` and `↯130W`.
+        s.resize(34, 12);
+        s.clear();
+        s.clipped = 0;
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        assert_eq!(s.clipped, 0);
+        let top34 = screen_line(&s, 0);
+        assert!(top34.contains("┐¹gpu-box┌") && top34.contains("┐live 2m8s┌") && top34.contains("┐↯130W┌"), "34w full:\n{top34}");
+
+        // At w=28 (in_w=26 -> 52 * 2s = 1m44s): `live 1m44s` won't fit alongside `¹gpu-box` + `↯130W`, degrades to `1m44s`.
+        s.resize(28, 12);
+        s.clear();
+        s.clipped = 0;
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        assert_eq!(s.clipped, 0);
+        let top28 = screen_line(&s, 0);
+        assert!(top28.contains("┐¹gpu-box┌") && top28.contains("┐1m44s┌") && !top28.contains("live "), "28w degraded:\n{top28}");
+
+        // Ultra-tiny w=20: omits span cleanly rather than colliding with `¹gpu-box` or power.
+        s.resize(20, 12);
+        s.clear();
+        s.clipped = 0;
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        assert_eq!(s.clipped, 0);
+        let top20 = screen_line(&s, 0);
+        assert!(top20.contains("┐¹gpu-box┌") && !top20.contains("live") && !top20.contains("1m"), "20w omitted:\n{top20}");
+
+        // 3. Paused / stale card places span on bottom-right beside models_label, and hover cleanly replaces bottom border.
+        f.hosts[0].state = HostState::Idle;
+        s.resize(80, 16);
+        s.clear();
+        s.clipped = 0;
+        let mut pgz = GraphZones::default();
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, Some(&mut pgz));
+        assert_eq!(s.clipped, 0);
+        let p_top = screen_line(&s, 0);
+        let p_bot = screen_line(&s, s.h - 2);
+        assert!(p_top.contains("┐paused┌"), "paused status on top:\n{p_top}");
+        assert!(p_bot.contains("┘Ryzen 5 5600X · RTX 3090└") && p_bot.contains("┘5m12s└"), "paused bottom border:\n{p_bot}");
+
+        let pcard = pgz.items.iter().copied().find(|z| z.kind == GraphKind::FleetCard(0)).expect("paused card graph");
+        s.clear();
+        s.clipped = 0;
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetCard(0), col: pcard.w - 1 }), None);
+        assert_eq!(s.clipped, 0);
+        let p_bot_hover = screen_line(&s, s.h - 2);
+        assert!(p_bot_hover.contains("┆ ") && p_bot_hover.contains("CPU 41%") && !p_bot_hover.contains("5m12s"), "hover replaces bottom span:\n{p_bot_hover}");
+    }
+
+    #[test]
+    fn fleet_collector_copy_card_shows_exact_span_and_hover_coexists() {
+        let now = sys::now();
+        let mut f = Fleet::new(&hosts(&[("offline-nas", "127.0.0.1:1")]));
+        f.layout = table::Layout::Cards;
+        seed_hover_host(&mut f, 0, b'n', 1, 0, 64.0, 0.0);
+        f.hosts[0].info.set(b"host=offline-nas\ncpu=Ryzen 3 PRO 5350GE\n");
+        f.hosts[0].state = HostState::Down;
+        let until = (now - 600) - (now - 600).rem_euclid(60);
+        f.hosts[0].copy = Some(Box::new(CopyView { pulled: now - 300, until, period: 0 }));
+
+        // 1. Full 300-bucket collector copy at 80w (in_w = 78): Braille 156 * 60s = 2h36m; Block 78 * 60s = 1h18m.
+        let mut s = Screen::default();
+        s.resize(80, 16);
+        let mut gz = GraphZones::default();
+        s.clear();
+        s.clipped = 0;
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, Some(&mut gz));
+        assert_eq!(s.clipped, 0);
+        let bot = screen_line(&s, s.h - 2);
+        assert!(bot.contains("┘Ryzen 3 PRO 5350GE└") && bot.contains("┘2h36m└"), "copy braille bottom:\n{bot}");
+        assert!(!screen_line(&s, 0).contains("live"), "offline card must not say live");
+
+        let blk_o = crate::tui::btheme::Opts { graph_symbol: graph::Symbol::Block, ..crate::tui::btheme::Opts::DEFAULT };
+        let blk_cx = Ctx { o: &blk_o, ..Ctx::DEFAULT };
+        s.clear();
+        draw(&mut f, &blk_cx, &mut s, "", None, None, None);
+        let bot_blk = screen_line(&s, s.h - 2);
+        assert!(bot_blk.contains("┘1h18m└"), "copy block bottom:\n{bot_blk}");
+
+        // 2. Partial collector copy with fewer buckets (80 buckets < 156 plotted slots -> 1h20m; 120 buckets -> 2h).
+        f.hosts[0].h_cpu.clear();
+        for i in 0..80 {
+            f.hosts[0].h_cpu.push(Some(20.0 + (i % 50) as f64));
+        }
+        s.clear();
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        assert!(screen_line(&s, s.h - 2).contains("┘1h20m└"), "80 buckets -> 1h20m:\n{}", screen_line(&s, s.h - 2));
+
+        // Mobile narrow width (44x18): models_label and bottom-right span coexist without collision.
+        s.resize(44, 18);
+        s.clear();
+        s.clipped = 0;
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        assert_eq!(s.clipped, 0);
+        let mob_bot = screen_line(&s, s.h - 2);
+        assert!(mob_bot.contains("┘1h20m└") && mob_bot.contains("Ryzen"), "mobile copy bottom:\n{mob_bot}");
+
+        // 120 buckets at 80w -> 2h.
+        f.hosts[0].h_cpu.clear();
+        for i in 0..120 {
+            f.hosts[0].h_cpu.push(Some(if i == 119 { 64.0 } else { 25.0 }));
+        }
+        s.resize(80, 16);
+        s.clear();
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        assert!(screen_line(&s, s.h - 2).contains("┘2h└"), "120 buckets -> 2h:\n{}", screen_line(&s, s.h - 2));
+
+        // 3. Hovering collector-copy card replaces bottom-right span cleanly without border corruption, and unhovering restores it.
+        let copy_z = gz.items.iter().copied().find(|z| z.kind == GraphKind::FleetCard(0)).expect("copy graph");
+        s.clear();
+        s.clipped = 0;
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetCard(0), col: copy_z.w - 1 }), None);
+        assert_eq!(s.clipped, 0);
+        let hover_bot = screen_line(&s, s.h - 2);
+        assert!(hover_bot.contains("┆ ") && hover_bot.contains("CPU 64%") && !hover_bot.contains("2h"), "hover replaces copy span:\n{hover_bot}");
+
+        s.clear();
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        assert!(screen_line(&s, s.h - 2).contains("┘2h└"), "unhover restores copy span");
     }
 }

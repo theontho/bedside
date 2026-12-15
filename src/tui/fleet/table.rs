@@ -507,6 +507,30 @@ fn host_cell(cx: &Ctx, s: &mut Screen, y: usize, cw: usize, h: &FHost) {
     }
 }
 
+fn spark_span_ms(h: &FHost, sw: usize, symbol_cols: usize) -> Option<u64> {
+    if sw == 0 || symbol_cols == 0 {
+        return None;
+    }
+    if h.copy_shown() {
+        let plotted = (sw * symbol_cols).min(h.h_cpu.len());
+        return (plotted > 0).then(|| (plotted as u64).saturating_mul(60_000));
+    }
+    h.have.then(|| (sw * symbol_cols) as u64 * h.live_interval_ms())
+}
+
+fn table_spark_span_ms(f: &Fleet, order: &[usize], sw: usize, symbol_cols: usize) -> Option<u64> {
+    let mut same: Option<u64> = None;
+    for &hi in order {
+        let Some(ms) = spark_span_ms(&f.hosts[hi], sw, symbol_cols) else { continue };
+        match same {
+            None => same = Some(ms),
+            Some(prev) if prev == ms => {}
+            Some(_) => return None,
+        }
+    }
+    same
+}
+
 /// The table: a heading, one line per host, the footer.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_table(
@@ -538,7 +562,13 @@ pub(super) fn draw_table(
             heading(cx, s, 0, x, cw, c.title(), (f.sort == Some(c)).then_some(f.sort_rev), c == Col::Host, i, &mut hits);
         }
         if let Some((x, sw)) = spark {
-            s.text(x, 0, "cpu history", Style::DIM, sw);
+            if let Some(ms) = table_spark_span_ms(f, order, sw, cx.o.graph_symbol.cols()) {
+                let lbl = sf!(32, "cpu history ({})", crate::tui::live_span_str(ms));
+                let hdr = if ulen(&lbl) <= sw { &*lbl } else { "cpu history" };
+                s.text(x, 0, hdr, Style::DIM, sw);
+            } else {
+                s.text(x, 0, "cpu history", Style::DIM, sw);
+            }
         }
     }
     let first = f.tscroll.layout(order.len(), room);
@@ -1333,5 +1363,52 @@ mod tests {
         f.table_on = true;
         f.set_sub(Sub::Cards);
         assert!(read(&mut srv).is_empty());
+    }
+
+    #[test]
+    fn table_cpu_history_header_shows_uniform_span_and_stays_crisp_when_mixed() {
+        let mut f = fleet(2);
+        live(&mut f, 0, "linux-1", 20.0, 30.0, Some(40.0));
+        live(&mut f, 1, "linux-2", 50.0, 40.0, Some(60.0));
+        f.hosts[0].info.set(b"host=linux-1\ninterval=1\n");
+        f.hosts[1].info.set(b"host=linux-2\ninterval=1\n");
+        f.layout = Layout::Table;
+
+        let mut s = Screen::default();
+        s.resize(160, 12);
+        let mut gz = GraphZones::default();
+        s.clear();
+        s.clipped = 0;
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, Some(&mut gz));
+        assert_eq!(s.clipped, 0);
+        let tz0 = gz.items.iter().copied().find(|z| z.kind == GraphKind::FleetTableCpu(0)).expect("table sparkline");
+        let want_braille = format!("cpu history ({})", crate::tui::live_span_str((tz0.w * 2) as u64 * 1000));
+        assert!(line(&s, 0).contains(&want_braille), "uniform 1s braille expected {want_braille}:\n{}", line(&s, 0));
+
+        // Block mode halves sample span.
+        let blk_o = crate::tui::btheme::Opts { graph_symbol: graph::Symbol::Block, ..crate::tui::btheme::Opts::DEFAULT };
+        let blk_cx = Ctx { o: &blk_o, ..Ctx::DEFAULT };
+        s.clear();
+        draw(&mut f, &blk_cx, &mut s, "", None, None, None);
+        let want_blk = format!("cpu history ({})", crate::tui::live_span_str(tz0.w as u64 * 1000));
+        assert!(line(&s, 0).contains(&want_blk), "uniform 1s block expected {want_blk}:\n{}", line(&s, 0));
+
+        // Mixed intervals (1s + 2s) keep header crisp without a misleading single span.
+        f.hosts[1].info.set(b"host=mac-2\ninterval=2\n");
+        f.hosts[1].interval_s = 2;
+        s.clear();
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        let mixed_hdr = line(&s, 0);
+        assert!(mixed_hdr.contains("cpu history") && !mixed_hdr.contains("cpu history ("), "mixed intervals:\n{mixed_hdr}");
+
+        // Hovering a table row sparkline cleanly replaces the header with the hover readout.
+        f.hosts[1].info.set(b"host=linux-2\ninterval=1\n");
+        f.hosts[1].interval_s = 1;
+        s.clear();
+        s.clipped = 0;
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetTableCpu(0), col: tz0.w - 1 }), None);
+        assert_eq!(s.clipped, 0);
+        let hover_hdr = line(&s, 0);
+        assert!(hover_hdr.contains("┆ ") && hover_hdr.contains("linux-1") && !hover_hdr.contains("cpu history"), "table hover:\n{hover_hdr}");
     }
 }

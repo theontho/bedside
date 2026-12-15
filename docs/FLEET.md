@@ -36,9 +36,13 @@ host is told to upgrade itself.
 
 `f` (or `--fleet`) shows every host in `[hosts]` at once, one box each:
 CPU, GPU and RAM meters with short histories, a CPU graph with the GPU
-mirrored below when there is room, power and battery in the top border,
-the CPU and GPU models in the bottom one (`Ryzen 5 5600X 6-Core · RTX
-3090`; the CPU's alone when both do not fit), and a
+mirrored below when there is room, power, battery and the live graph
+timespan (`live 2m36s`, computed from the rendered graph width and that
+host's own sample interval, degrading cleanly on narrow cards) in the
+top border, the CPU and GPU models in the bottom one (`Ryzen 5 5600X
+6-Core · RTX 3090`; the CPU's alone when both do not fit; offline
+collector-copy and paused/stale cards show their graph's timespan on the
+right of the bottom border, replaced while hovering), and a
 line with network, busiest disk, hottest sensor, load and the busiest
 process. The view keeps its own connections with the same backoff (name
 lookups run on a thread, every address is tried) and fills the graphs with
@@ -49,8 +53,9 @@ hosts above and below. Up to 256 hosts are shown; more are counted.
 
 When the cards do not fit, the view shows a table instead, one line per
 host: a state dot, its number (`1`-`9` open it), state, CPU, memory, power,
-busiest GPU, load, uptime and, on wide screens, a CPU history; columns drop
-out as the window narrows. `v` picks cards or the table by hand. The hosts
+busiest GPU, load, uptime and, on wide screens, a CPU history (showing
+its timespan in the column header when every host shares the same
+interval); columns drop out as the window narrows. `v` picks cards or the table by hand. The hosts
 sort by any column (`n` `s` `c` `m` `w` `g` `l` `u` for name, state, CPU,
 memory, power, GPU, load and uptime; `<` / `>` step through every column; a
 click on a heading; the same key again reverses the order) and `/` filters
