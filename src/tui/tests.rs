@@ -2160,3 +2160,43 @@ fn fleet_hover_interactions_scroll_clear_click_privacy_and_noop_redraw() {
     assert_eq!(st.host_i, 1, "clicking host 1 card switches to host 1");
     assert_eq!(st.hover, None, "opening host from Fleet clears hover");
 }
+
+#[test]
+fn fleet_cards_show_timespan_with_dev_bar_and_hover_coexistence() {
+    let cfg = Config::default();
+    let hosts = vec![
+        Host { name: "linux-1s".into(), addr: "127.0.0.1:9101".into(), token: String::new() },
+        Host { name: "mac-2s".into(), addr: "127.0.0.1:9102".into(), token: String::new() },
+    ];
+    let mut st = State::new(&cfg);
+    st.hosts = hosts;
+    st.build = crate::sys::Build { dev: true, label: "feat/fleet-span", bar: "feat/fleet-span - 110755f", ..crate::sys::BUILD };
+    let now = sys::now();
+    let mut fl = fleet::Fleet::new(&st.hosts);
+    fl.layout = fleet::table::Layout::Cards;
+    fleet::tests::seed_hover_host(&mut fl, 0, b'g', 1, now, 42.0, 15.0);
+    fleet::tests::seed_hover_host(&mut fl, 1, b'n', 2, now, 28.0, 0.0);
+    st.fleet = Some(Box::new(fl));
+    st.show_fleet = true;
+
+    let mut s = Screen::default();
+    s.resize(160, 26);
+    s.clipped = 0;
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+
+    // Row 0 is dev bar; row 1 is Fleet cards top border with 1s (2m36s) and 2s (5m12s) live spans.
+    let card_top = fleet::tests::screen_line(&s, 1);
+    assert!(card_top.contains("┐live 2m36s┌") && card_top.contains("┐live 5m12s┌"), "dev bar shifted card top:\n{card_top}");
+
+    // Hovering host 0 graph shows readout on bottom border while preserving `live 2m36s` on top border.
+    let z0 = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::FleetCard(0)).expect("card 0 graph");
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", z0.x + z0.w, z0.y + 1).as_bytes()));
+    s.clipped = 0;
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let hovered_top = fleet::tests::screen_line(&s, 1);
+    let all: String = (0..s.h).map(|y| fleet::tests::screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+    assert!(hovered_top.contains("┐live 2m36s┌"), "top span preserved under hover:\n{hovered_top}");
+    assert!(all.contains("┆ ") && all.contains("CPU 42%") && all.contains("GPU 15%"), "hover readout:\n{all}");
+}

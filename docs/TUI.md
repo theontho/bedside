@@ -7,9 +7,10 @@ It has these views:
 - **the host view** (below): CPU, memory, disks, network, power,
   processes, sensors and GPUs of one host, live or zoomed out to a year,
   with scrollback;
-- **the fleet view** (`f`, `--fleet`): every host at once, as cards or a
-  table, and a period view of energy and cost per host
-  (docs/FLEET.md);
+- **the fleet view** (`f`, `--fleet`): every host at once, as cards (each
+  showing its graph timespan in the border, e.g. `live 2m36s` or an
+  offline collector copy's span) or a table, and a period view of energy
+  and cost per host (docs/FLEET.md);
 - **the ports view** (`b`): what listens on the host, socket by socket,
   with the process holding it (below);
 - **the storage page** (`S` in the `?` overlay, docs/STORAGE.md).
