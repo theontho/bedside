@@ -992,13 +992,15 @@ fn a_dev_build_has_its_bar_on_top_and_clicks_still_land() {
     let release_hits: Vec<(usize, usize)> = st.hits.items.iter().map(|h| (h.x, h.y)).collect();
     let top: String = s.back[..s.w].iter().map(|c| c.ch).collect();
     assert!(!top.contains("DEV"), "a release has no bar");
-    st.build = Build { version: "0.3.0", dev: true, label: "main", bar: "main - 5abd27b - 2026-12-12 18:56 UTC" };
+    let build_t = crate::sys::now() - (12 * 60 + 30);
+    st.build = Build { version: "0.3.0", dev: true, label: "main", bar: "main - 5abd27b", time: Some(build_t) };
     s.clear();
     s.clipped = 0;
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
     let top: String = s.back[..s.w].iter().map(|c| c.ch).collect();
-    assert!(top.starts_with(" DEV  main - 5abd27b - 2026-12-12 18:56 UTC"), "{top:?}");
+    let want_dt = crate::sys::fmt_local(build_t);
+    assert!(top.starts_with(&format!(" DEV  main - 5abd27b · {want_dt} (12m ago)")), "{top:?}");
     let amber = s.back[0].st.bg;
     assert!(s.back[..s.w].iter().all(|c| c.st.bg == amber), "the whole row is the bar");
     // the view sits a row lower, and so do its click targets
@@ -1019,8 +1021,8 @@ fn help_banner_marks_a_dev_build_and_its_branch() {
     let mut st = fake_state(&cfg, false);
     let mut s = Screen::default();
     assert!(st.on_keys(b"?"));
-    let release = Build { version: "0.3.0", dev: false, label: "", bar: "" };
-    let dev = Build { version: "0.3.0", dev: true, label: "fix/dev-marker", bar: "bar-text" };
+    let release = Build { version: "0.3.0", dev: false, label: "", bar: "", time: None };
+    let dev = Build { version: "0.3.0", dev: true, label: "fix/dev-marker", bar: "bar-text", time: None };
     for (w, h) in [(160, 48), (120, 40), (40, 50), (56, 44)] {
         s.resize(w, h);
         // a release: the version alone, nothing under it
@@ -1063,7 +1065,7 @@ fn help_banner_marks_a_dev_build_and_its_branch() {
         }
     }
     // a long branch is cut to fit, with an ellipsis
-    st.build = Build { version: "0.3.0", dev: true, label: "a-very-long-branch-name-for-a-phone", bar: "" };
+    st.build = Build { version: "0.3.0", dev: true, label: "a-very-long-branch-name-for-a-phone", bar: "", time: None };
     s.resize(40, 50);
     s.clear();
     s.clipped = 0;
@@ -2362,7 +2364,7 @@ fn graph_hover_narrow_mobile_and_dev_bar_never_clip() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
     st.last_t = 1_700_003_600;
-    st.build = crate::sys::Build { dev: true, label: "feat/hover", bar: "feat/hover - abc1234", ..crate::sys::BUILD };
+    st.build = crate::sys::Build { dev: true, label: "feat/hover", bar: "feat/hover - abc1234", time: Some(crate::sys::now() - 8070), ..crate::sys::BUILD };
     let mut s = Screen::default();
 
     // Test across mobile/bare (16..60), medium, wide, and scrolled pages with dev_bar active!

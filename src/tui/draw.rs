@@ -96,7 +96,7 @@ pub(crate) fn view_title(s: &mut Screen, host: &str, view: &str, cached_at: i64)
 /// goes to the view.
 const DEV_BAR_MIN_H: usize = 6;
 
-/// A development build's bar over the top row (`branch - commit - time`,
+/// A development build's bar over the top row (`branch - commit · local time (age)`,
 /// amber like Sheprd's worktree strip): moves the drawn frame and its
 /// click targets down a row, then writes the bar into row 0.
 fn dev_bar(s: &mut Screen, text: &str, hits: &mut Hits, graphs: &mut GraphZones) {
@@ -119,12 +119,17 @@ impl State<'_> {
         // a development build gives its top row to the dev bar: the view is
         // drawn a row shorter, then moved down under it
         // (its branch can name the work: not at privacy 1 and above)
-        let bar = self.build.bar().filter(|_| s.h >= DEV_BAR_MIN_H && s.w >= 8).map(|b| if self.privacy > 0 { "development build" } else { b });
+        let max_w = s.w.saturating_sub(6);
+        let bar = if self.build.dev && s.h >= DEV_BAR_MIN_H && s.w >= 8 {
+            if self.privacy > 0 { Some(sys::fit_ellipsis("development build", max_w)) } else { self.build.bar_for(max_w) }
+        } else {
+            None
+        };
         if bar.is_some() {
             s.h -= 1;
         }
         self.draw_frame(s);
-        if let Some(text) = bar {
+        if let Some(ref text) = bar {
             s.h += 1;
             dev_bar(s, text, &mut self.hits, &mut self.graphs);
         }
