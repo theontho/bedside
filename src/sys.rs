@@ -21,9 +21,11 @@ pub struct Build {
     pub dev: bool,
     /// empty for a release
     pub label: &'static str,
-    /// a development build's bar in the TUI: `branch - commit - time`;
-    /// empty for a release
+    /// static identity prefix of a development build's bar in the TUI
+    /// (`branch - commit`); empty for a release
     pub bar: &'static str,
+    /// Unix seconds of the build/commit for the dev bar; None when unknown or release
+    pub time: Option<i64>,
 }
 
 /// This binary's git commit (short SHA from build.rs), or empty when not
@@ -32,6 +34,41 @@ pub const BUILD_SHA: &str = match option_env!("BEDSIDE_BUILD_SHA") {
     Some(s) => s,
     None => "",
 };
+
+/// Parse an optional decimal Unix timestamp at compile time.
+pub(crate) const fn parse_build_time(s: Option<&str>) -> Option<i64> {
+    let Some(s) = s else { return None };
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return None;
+    }
+    let (neg, digits) = match b[0] {
+        b'-' => (true, b.split_at(1).1),
+        b'+' => (false, b.split_at(1).1),
+        _ => (false, b),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut v: i64 = 0;
+    let mut i = 0;
+    while i < digits.len() {
+        let c = digits[i];
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        let d = (c - b'0') as i64;
+        v = match v.checked_mul(10) {
+            Some(x) => match if neg { x.checked_sub(d) } else { x.checked_add(d) } {
+                Some(y) => y,
+                None => return None,
+            },
+            None => return None,
+        };
+        i += 1;
+    }
+    Some(v)
+}
 
 /// This binary's build. option_env: fuzz/ compiles this source without
 /// build.rs, as a release.
@@ -46,7 +83,33 @@ pub const BUILD: Build = Build {
         Some(b) => b,
         None => "",
     },
+    time: parse_build_time(option_env!("BEDSIDE_BUILD_TIME")),
 };
+
+/// Fit `s` to at most `max_w` terminal cells, ending with `…` when truncated.
+pub fn fit_ellipsis(s: &str, max_w: usize) -> String {
+    if max_w == 0 {
+        return String::new();
+    }
+    if crate::textfmt::str_width(s) <= max_w {
+        return s.to_string();
+    }
+    if max_w == 1 {
+        return "…".to_string();
+    }
+    let mut out = String::new();
+    let mut w = 0;
+    for ch in s.chars() {
+        let cw = crate::textfmt::char_width(ch);
+        if w + cw > max_w - 1 {
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    out.push('…');
+    out
+}
 
 impl Build {
     /// The marker after a development build's version.
@@ -63,13 +126,82 @@ impl Build {
         (self.dev && !self.label.is_empty()).then_some(self.label)
     }
 
-    /// The TUI's top bar of a development build: `branch - commit -
-    /// time` (the label when the build gave no more); None for a release.
-    pub fn bar(&self) -> Option<&'static str> {
+    /// The static identity prefix of the bar (`branch - commit`), skipping
+    /// `label` when it is just the UTC fallback of `self.time`.
+    fn bar_head(&self) -> Option<&'static str> {
+        if !self.bar.is_empty() {
+            return Some(self.bar);
+        }
+        if self.label.is_empty() {
+            return None;
+        }
+        if let Some(t) = self.time {
+            let c = crate::tz::Zone::Utc.civil(t);
+            let utc = format!("{:04}-{:02}-{:02} {:02}:{:02} UTC", c.year, c.mon, c.mday, c.hour, c.min);
+            if self.label == utc {
+                return None;
+            }
+        }
+        Some(self.label)
+    }
+
+    /// The zone used for the local dev bar (`--tz`, defaulting to this machine's zone).
+    fn bar_zone() -> crate::tz::Zone {
+        match crate::tz::view() {
+            crate::tz::View::Zone(z) => z,
+            crate::tz::View::Host => crate::tz::Zone::Local,
+        }
+    }
+
+    /// The TUI's top bar of a development build at `now_s` in `zone`,
+    /// formatted without width clipping; None for a release.
+    #[cfg(test)]
+    pub fn bar_at(&self, zone: &crate::tz::Zone, now_s: i64) -> Option<String> {
+        self.bar_fit(zone, now_s, usize::MAX)
+    }
+
+    /// The TUI's top bar of a development build at `now_s` in `zone`, fit to
+    /// at most `max_w` characters without overflowing; None for a release.
+    pub fn bar_fit(&self, zone: &crate::tz::Zone, now_s: i64, max_w: usize) -> Option<String> {
         if !self.dev {
             return None;
         }
-        [self.bar, self.label].into_iter().find(|s| !s.is_empty()).or(Some(Self::DEV_MARK))
+        if max_w == 0 {
+            return Some(String::new());
+        }
+        let head = self.bar_head();
+        let Some(t) = self.time else {
+            return Some(fit_ellipsis(head.unwrap_or(Self::DEV_MARK), max_w));
+        };
+        let tm = zone.civil(t);
+        let dt = format!("{:04}-{:02}-{:02} {:02}:{:02}", tm.year, tm.mon, tm.mday, tm.hour, tm.min);
+        let hm = format!("{:02}:{:02}", tm.hour, tm.min);
+        let age = format!("{} ago", crate::textfmt::span(now_s.saturating_sub(t)));
+        let age_cells = crate::textfmt::str_width(&age);
+        if let Some(h) = head {
+            for cand in [format!("{h} · {dt} ({age})"), format!("{h} · {hm} ({age})"), format!("{h} · {age}")] {
+                if crate::textfmt::str_width(&cand) <= max_w {
+                    return Some(cand);
+                }
+            }
+            if max_w >= age_cells + 5 {
+                let h_fit = fit_ellipsis(h, max_w - age_cells - 3);
+                return Some(format!("{h_fit} · {age}"));
+            }
+        } else {
+            for cand in [format!("{dt} ({age})"), format!("{hm} ({age})")] {
+                if crate::textfmt::str_width(&cand) <= max_w {
+                    return Some(cand);
+                }
+            }
+        }
+        Some(fit_ellipsis(&age, max_w))
+    }
+
+    /// The TUI's top bar of a development build in the active timezone, fit
+    /// to `max_w` characters; None for a release.
+    pub fn bar_for(&self, max_w: usize) -> Option<String> {
+        self.bar_fit(&Self::bar_zone(), now(), max_w)
     }
 
     /// The daemon's `build` info value: `dev LABEL` for a development

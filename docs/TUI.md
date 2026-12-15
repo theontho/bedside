@@ -25,8 +25,9 @@ highlight colour, with the branch it was built from under it (docs/CLI.md,
 `--version`).
 
 A development build (see `bedside --version`) puts an amber bar on the top
-row: `DEV  branch - commit - commit time`. Windows under 6 rows give that
-row back to the view.
+row: `DEV  branch - commit · YYYY-MM-DD HH:MM (age ago)` in local time (or
+`--tz`'s zone), with the build age updating live. Windows under 6 rows give
+that row back to the view.
 
 ## Keys
 

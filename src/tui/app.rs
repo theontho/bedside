@@ -63,6 +63,7 @@ impl App<'_> {
         // a live sample held back by the update_ms limit, drawn at this time
         let mut held_ns = 0u64;
         let mut last_age_s = 0;
+        let mut last_dev_bar: Option<String> = None;
         let mut stdout = io::stdout();
         let mut kb = [0u8; input::READ_MAX];
         let mut pfds: Vec<crate::sys::PollFd> = Vec::with_capacity(3 + fleet::MAX_HOSTS);
@@ -116,9 +117,18 @@ impl App<'_> {
                 self.st.slow_painted = true; // "still waiting for data from …"
                 dirty = true;
             }
-            if (self.st.cached_at != 0 || self.st.show_fleet) && sys::now() != last_age_s {
-                last_age_s = sys::now(); // the "cached Ns ago" label ticks
-                dirty = true;
+            let now_s = sys::now();
+            if now_s != last_age_s {
+                last_age_s = now_s;
+                if self.st.cached_at != 0 || self.st.show_fleet {
+                    dirty = true; // the "cached Ns ago" label ticks
+                } else if self.st.build.dev && self.st.build.time.is_some() && self.st.privacy == 0 {
+                    let cur = self.st.build.bar_for(self.scr.w.saturating_sub(6));
+                    if cur != last_dev_bar {
+                        last_dev_bar = cur;
+                        dirty = true;
+                    }
+                }
             }
             if term::REDRAW_ALL.swap(false, Ordering::Relaxed) {
                 // back from ^Z: the terminal was in another state meanwhile
@@ -216,6 +226,9 @@ impl App<'_> {
             if self.st.status_until_ns != 0 {
                 let left = self.st.status_until_ns.saturating_sub(sys::mono_ns());
                 timeout = timeout.min((left / 1_000_000).min(i32::MAX as u64 - 1) as i32 + 1);
+            }
+            if self.st.build.dev && self.st.build.time.is_some() && self.st.privacy == 0 {
+                timeout = timeout.min(1000);
             }
             poll_fds(&mut pfds, timeout);
             if self.st.expire_notice(sys::mono_ns()) {

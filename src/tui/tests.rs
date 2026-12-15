@@ -1127,7 +1127,7 @@ fn privacy_state(cfg: &Config) -> State<'_> {
     use crate::proto::{Conn, Stream};
     let mut st = fake_state(cfg, false);
     fake_panels(&mut st);
-    st.build = crate::sys::Build { version: "0.3.0", dev: true, label: "zqbranch-feature", bar: "zqbranch-feature - 5abd27b - 2026-12-12 18:56 UTC" };
+    st.build = crate::sys::Build { version: "0.3.0", dev: true, label: "zqbranch-feature", bar: "zqbranch-feature - 5abd27b", time: Some(1_765_565_760) };
     let cur = st.info.as_str().to_string();
     st.info.set(format!("{cur}fs.zqmount=/home/u/zqmount\n").as_bytes());
     // a filesystem mounted in a home directory (its label is its last part)

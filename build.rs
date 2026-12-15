@@ -33,16 +33,21 @@ fn main() {
     // is given its label by whoever can
     let given = std::env::var("BEDSIDE_BUILD_LABEL").ok().map(|l| l.trim().to_string()).filter(|l| !l.is_empty());
     let label = label.map(|l| given.map_or(l, |g| clean(&g)));
-    // the TUI's dev bar: branch - commit - the commit's time (from git, or
-    // given by tools/deploy.sh for its container, which has no git)
+    // the TUI's dev bar: branch - commit (time is formatted dynamically at
+    // render time in local time with age, from BEDSIDE_BUILD_TIME or git, or
+    // epoch when there is no git checkout)
     let env = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     let sha = env("BEDSIDE_BUILD_SHA").or_else(|| git.as_ref().and_then(|g| g.sha.clone()));
-    let time =
-        env("BEDSIDE_BUILD_TIME").or_else(|| git.as_ref().and_then(|_| run_git(&dir, &["log", "-1", "--format=%ct"]))).and_then(|t| t.parse::<i64>().ok());
+    let time = env("BEDSIDE_BUILD_TIME")
+        .or_else(|| git.as_ref().and_then(|_| run_git(&dir, &["log", "-1", "--format=%ct"])))
+        .and_then(|t| t.parse::<i64>().ok())
+        .or_else(|| git.is_none().then_some(epoch));
     let bar = label.as_ref().map(|l| bar_text(l, sha.as_deref(), time)).unwrap_or_default();
+    let time_env = label.as_ref().and(time).map_or_else(String::new, |t| t.to_string());
     println!("cargo:rustc-env=BEDSIDE_DEV={}", if label.is_some() { "1" } else { "0" });
     println!("cargo:rustc-env=BEDSIDE_BUILD_LABEL={}", label.unwrap_or_default());
     println!("cargo:rustc-env=BEDSIDE_BUILD_BAR={bar}");
+    println!("cargo:rustc-env=BEDSIDE_BUILD_TIME={time_env}");
     println!("cargo:rustc-env=BEDSIDE_BUILD_SHA={}", sha.as_deref().unwrap_or(""));
 }
 
