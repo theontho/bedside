@@ -851,24 +851,21 @@ pub(super) fn draw_gpu_mem_hover(
     }
 }
 
-/// Draw the hover readout for the Process detail panel's per-process CPU% sparkline.
+/// Draw the hover readout for the Process detail panel's per-process CPU% sparkline
+/// using the hovered sample's own recorded Unix timestamp `sample_ts`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_proc_hist_hover(
     cx: &Ctx,
     s: &mut Screen,
     r: Rect,
-    sw: usize,
-    col: usize,
-    last_t: i64,
-    step_ms: u64,
-    paused: bool,
+    sample_ts: i64,
     cpu_pct: f64,
     bottom_left_keep: usize,
     hits: &mut Hits,
     graphs: &GraphZones,
 ) {
-    let t_full = live_time_label(if paused { 0 } else { last_t }, step_ms, sw, col, false);
-    let t_comp = live_time_label(if paused { 0 } else { last_t }, step_ms, sw, col, true);
+    let t_full = live_time_label(sample_ts, 1000, 1, 0, false);
+    let t_comp = live_time_label(sample_ts, 1000, 1, 0, true);
     let vs = sf!(16, "{cpu_pct:.1}%");
     let vst = cx.pct_style(Some(cpu_pct.min(100.0)));
     let full: [Seg; 4] = [(&t_full, cx.title_st()), (" · ", cx.gtext()), ("CPU ", PLAIN), (&vs, vst)];

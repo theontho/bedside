@@ -2570,21 +2570,44 @@ fn graph_hover_all_sparklines_core_temp_gpu_vram_ticker_and_proc_detail() {
     st.info.set(b"host=demo\ncpu=Demo CPU\ncores=4\nprocs=1\n");
     st.panel_show = [Some(false), Some(false), Some(false), Some(false), Some(false), Some(true), Some(false), Some(false)];
     for sample in [12.0, 24.0, 48.0, 76.5] {
-        let payload = format!("sort=cpu\nkeys=cpu,mem\ninterval=2\nwindow=2.0\n\n42\talice\t{sample:.1}\t1048576\t-\t-\t-\t-\t4\tworker\t/usr/bin/worker\n");
+        let payload = format!("sort=cpu\nkeys=cpu,mem\ninterval=1\nwindow=1.0\n\n42\talice\t{sample:.1}\t1048576\t-\t-\t-\t-\t4\tworker\t/usr/bin/worker\n");
         st.pv.on_procs(payload.as_bytes());
     }
+    // Stamp 1-second-apart per-sample timestamps independent of st.last_t (e.g. standalone 1s host / cached history).
+    let base_ts = sys::now() - 30;
+    if let Some(q) = st.pv.proc_hist.get_mut(&42) {
+        for (idx, (ts, _)) in q.iter_mut().enumerate() {
+            *ts = base_ts + idx as i64;
+        }
+    }
+    st.last_t = sys::now(); // advances independently of process updates
     st.pv.selected_pid = Some(42);
     st.pv.detail = true;
     s.resize(120, 24);
     st.draw(&mut s);
     let pz = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::ProcHist(42)).expect("missing ProcHist(42) zone");
-    assert!(st.on_keys(format!("\x1b[<35;{};{}M", pz.x + pz.w, pz.y + 1).as_bytes()));
+    // Hover sample 0 (base_ts, 12.0%) and sample 1 (base_ts + 1, 24.0%) — must reflect their exact 1s-apart timestamps!
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", pz.x + 1, pz.y + 1).as_bytes()));
     s.clipped = 0;
+    let t_before = sys::now();
     st.draw(&mut s);
+    let t_after = sys::now();
     assert_eq!(s.clipped, 0);
     let ptxt = screen_lines(&s).join("\n");
-    // With default proc_per_core=true, 76.5% is shown directly (or divided by 4 if false).
-    assert!(ptxt.contains("┆ ") && ptxt.contains("CPU ") && ptxt.contains('%'), "proc detail sparkline hover:\n{ptxt}");
+    let tm0 = sys::local_tm(base_ts);
+    let clock0 = format!("{:02}:{:02}:{:02}", tm0.hour, tm0.min, tm0.sec);
+    let age0_ok = (t_before..=t_after).any(|t| ptxt.contains(&format!("-{}", crate::tui::live_span_str(((t - base_ts).max(0) as u64) * 1000))));
+    assert!(ptxt.contains("┆ ") && ptxt.contains(&clock0) && age0_ok && ptxt.contains("CPU ") && ptxt.contains('%'), "proc detail sample 0 hover:\n{ptxt}");
+
+    // Even when paused, hovering sample 1 shows its exact stored timestamp (base_ts + 1).
+    st.pv.paused = true;
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", pz.x + 2, pz.y + 1).as_bytes()));
+    st.draw(&mut s);
+    let paused_txt = screen_lines(&s).join("\n");
+    let tm1 = sys::local_tm(base_ts + 1);
+    let clock1 = format!("{:02}:{:02}:{:02}", tm1.hour, tm1.min, tm1.sec);
+    assert!(paused_txt.contains("┆ ") && paused_txt.contains(&clock1), "paused proc detail hover must keep sample timestamp:\n{paused_txt}");
+    st.pv.paused = false;
 
     // Kill confirmation prompt in proc box bottom border must not be overwritten by hover readout.
     st.pv.kill_confirm = Some((42, crate::procs::PAction::Signal(crate::procs::TERM.0, crate::procs::TERM.1)));

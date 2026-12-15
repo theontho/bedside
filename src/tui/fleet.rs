@@ -2308,19 +2308,32 @@ pub(crate) mod tests {
         assert!(has_cross, "expected ┼ divider intersection at x={cx_x}:\n{all}");
 
         // 2. Hover rightmost column of Host 1 (interval_s = 5, stale by 60s):
-        //    must show exact "CPU 73%" and "-1m" staleness (never "now")!
+        //    must show exact "CPU 73%" and staleness (never "now")!
+        let host1_last_t = f.hosts[1].last_t;
         let col1 = card1.w - 1;
         s.clear();
+        let t_before = sys::now();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetCard(1), col: col1 }), None);
+        let t_after = sys::now();
         let all1: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
-        assert!(all1.contains("CPU 73%") && all1.contains("-1m") && !all1.contains("now"), "stale host 1 readout:\n{all1}");
+        let age_ok = (t_before..=t_after).any(|t| {
+            let age_ms = ((t - host1_last_t).max(0) as u64).saturating_mul(1000);
+            all1.contains(&format!("-{}", crate::tui::live_span_str(age_ms)))
+        });
+        assert!(all1.contains("CPU 73%") && age_ok && !all1.contains("now"), "stale host 1 readout:\n{all1}");
 
-        // Hover 2 columns left on Host 1 (in Braille mode, 2 cells = 4 samples * 5s = 20s + 60s stale = 1m20s):
+        // Hover 2 columns left on Host 1 (in Braille mode, 2 cells = 4 samples * 5s = 20s + staleness):
         let col1_back = card1.w - 3;
         s.clear();
+        let t_before = sys::now();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetCard(1), col: col1_back }), None);
+        let t_after = sys::now();
         let all1_back: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
-        assert!(all1_back.contains("-1m20s"), "5s interval offset on host 1:\n{all1_back}");
+        let back_age_ok = (t_before..=t_after).any(|t| {
+            let age_ms = ((t - host1_last_t).max(0) as u64).saturating_add(20).saturating_mul(1000);
+            all1_back.contains(&format!("-{}", crate::tui::live_span_str(age_ms)))
+        });
+        assert!(back_age_ok, "5s interval offset on host 1 (expected +20s beyond staleness):\n{all1_back}");
 
         // 3. Hover Host 0's CPU and GPU meter-row sparklines and Host 1's CPU sparkline.
         for (kind, w, expect) in [
@@ -2384,10 +2397,28 @@ pub(crate) mod tests {
         let copy_z = gz.items.iter().copied().find(|z| z.kind == GraphKind::FleetCard(1)).expect("collector copy graph zone");
         s.clear();
         s.clipped = 0;
+        let t_before = sys::now();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetCard(1), col: copy_z.w - 1 }), None);
+        let t_after = sys::now();
         assert_eq!(s.clipped, 0);
         let copy_txt: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
-        assert!(copy_txt.contains("CPU 64%") && copy_txt.contains("-10m") && !copy_txt.contains("now"), "collector copy hover:\n{copy_txt}");
+        let copy_age_ok = (t_before..=t_after).any(|t| {
+            let age_ms = ((t - until).max(0) as u64).saturating_mul(1000);
+            copy_txt.contains(&format!("-{}", crate::tui::live_span_str(age_ms)))
+        });
+        assert!(copy_txt.contains("CPU 64%") && copy_age_ok && !copy_txt.contains("now"), "collector copy hover:\n{copy_txt}");
+
+        // 1 column left in Braille mode = 2 * 60s = 120s older on collector copy.
+        s.clear();
+        let t_before = sys::now();
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, Some(GraphHover { kind: GraphKind::FleetCard(1), col: copy_z.w - 2 }), None);
+        let t_after = sys::now();
+        let copy_back: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        let copy_back_ok = (t_before..=t_after).any(|t| {
+            let age_ms = ((t - until).max(0) as u64).saturating_add(120).saturating_mul(1000);
+            copy_back.contains(&format!("-{}", crate::tui::live_span_str(age_ms)))
+        });
+        assert!(copy_back_ok, "collector copy 60s bucket spacing:\n{copy_back}");
 
         // 2. Fleet table view CPU history sparkline hover + privacy mode + click target preserved.
         f.layout = table::Layout::Table;
