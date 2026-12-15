@@ -324,16 +324,22 @@ output is a terminal, and turned off again on every exit, on `^Z` (back on
 with `fg`), on `SIGTERM`/`SIGINT`/`SIGHUP`/`SIGQUIT`, on a crash signal and
 on a panic.
 
-- **Graph hover inspection:** moving the pointer over any host graph (CPU/GPU,
-  dedicated GPU, Memory stacked/split/pressure, Disk `IO%` sparklines and
-  mirrored Disk I/O graphs, Network, or Power) draws a single-column vertical
-  crosshair (`┆`, or `|` in `tty` mode) highlighting the hovered Braille/Block
-  column and displays the exact timestamp or relative age plus metric values at
-  that column in the box border (both in live and zoomed history modes, showing
-  `-` on gaps). Moving the pointer off all graphs, pressing `Esc`, switching
-  hosts, zooming/panning, scrolling the page, or opening an overlay clears the
-  crosshair. Moving outside graphs or vertically within the same hovered column
-  does not trigger a redraw.
+- **Graph hover inspection:** moving the pointer over any graph or sparkline in
+  both the single-host view (CPU/GPU, CPU/per-core/GPU temperature and
+  utilization sparklines, dedicated GPU and VRAM sparklines, Memory
+  stacked/split/pressure, Disk `IO%` sparklines and mirrored Disk I/O graphs,
+  Network, Power, Ticker sparklines, and the Process detail CPU% sparkline) and
+  the Fleet view (host card CPU/GPU graphs, collector-copy graphs, CPU/GPU row
+  sparklines, and Fleet table CPU history sparklines) draws a single-column
+  vertical crosshair (`┆`, or `|` in `tty` mode; `┼` / `+` on split dividers)
+  highlighting the hovered Braille/Block column and displays the exact
+  timestamp or relative age plus metric values at that column (using each
+  host's own sample interval and staleness in Fleet, both live and zoomed
+  history in single-host mode, showing `-` on gaps, and respecting privacy mode
+  `p`). Moving the pointer off all graphs, pressing `Esc`, switching hosts or
+  Fleet view modes (`e`, `v`, sort, filter), zooming/panning, scrolling, or
+  opening an overlay clears the crosshair. Moving outside graphs or vertically
+  within the same hovered column does not trigger a redraw.
 - **Scrolling and clicks:** the wheel, a phone's swipe or a left-button drag
   scrolls (the fleet by card rows, the host page by 3 rows, the process list
   when the pointer is over it, and option lists in `?` / storage overlays). A

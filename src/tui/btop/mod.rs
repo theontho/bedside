@@ -19,7 +19,7 @@ use std::fmt::Write as _;
 
 mod cpu;
 mod help;
-mod hover;
+pub(crate) mod hover;
 mod io;
 mod layout;
 mod mem;
@@ -39,51 +39,58 @@ pub(crate) use widgets::*;
 
 /// 5 rows or fewer, or under 16 columns: no boxes, one line each for CPU, GPUs, RAM and net/power,
 /// as many as fit.
-fn draw_ticker(st: &State, cx: &Ctx, s: &mut Screen) {
-    let g = cx.reg(Rect { x: 0, y: 0, w: s.w, h: s.h });
-    let dv = st.derive(&|n| st.dir.get(n));
-    // line 0: host (cache age) and the totals the other lines may not reach
+fn draw_ticker(st: &mut State, cx: &Ctx, s: &mut Screen) {
+    let mut graphs = std::mem::take(&mut st.graphs);
     {
-        let cl = st.cached_label();
-        let mut x = g.text(s, 0, 0, &st.host_name(), cx.title_st());
-        if !cl.is_empty() {
-            x += g.text(s, x, 0, &cl, cx.gtext());
-        }
-        let pw = st.power(&|n| st.dir.get(n));
-        let pws = match pw.total {
-            Some(t) => sf!(24, "↯{} ", watts_str(t)),
-            None => sf!(24, ""),
+        let st: &State = st;
+        let g = cx.reg(Rect { x: 0, y: 0, w: s.w, h: s.h });
+        let dv = st.derive(&|n| st.dir.get(n));
+        // line 0: host (cache age) and the totals the other lines may not reach
+        let title_end = {
+            let cl = st.cached_label();
+            let mut x = g.text(s, 0, 0, &st.host_name(), cx.title_st());
+            if !cl.is_empty() {
+                x += g.text(s, x, 0, &cl, cx.gtext());
+            }
+            let pw = st.power(&|n| st.dir.get(n));
+            let pws = match pw.total {
+                Some(t) => sf!(24, "↯{} ", watts_str(t)),
+                None => sf!(24, ""),
+            };
+            let right = sf!(64, "{pws}▼{} ▲{}", dv.rx.map_or(sf!(24, "-"), mbps), dv.tx.map_or(sf!(24, "-"), mbps));
+            if x + 2 + ulen(&right) <= s.w {
+                g.text_r(s, s.w, 0, &right, PLAIN);
+            }
+            x
         };
-        let right = sf!(64, "{pws}▼{} ▲{}", dv.rx.map_or(sf!(24, "-"), mbps), dv.tx.map_or(sf!(24, "-"), mbps));
-        if x + 2 + ulen(&right) <= s.w {
-            g.text_r(s, s.w, 0, &right, PLAIN);
+        let target = HoverTarget::Inline { x: title_end + 1, y: 0, avail: s.w.saturating_sub(title_end + 1), right_align: true };
+        let mut y = 1;
+        if y < s.h {
+            cpu_line(st, s, g.sub(0, y, s.w, 1), target, None, &mut graphs);
+            y += 1;
+        }
+        let mut rows = gpu_rows(st);
+        fit_gpu_labels(cx, &mut rows, s.w);
+        if y < s.h
+            && let Some(ram) = dv.ram
+        {
+            let tot = st.dir.get("mem.total").unwrap_or(0.0);
+            let right = sf!(40, "{}/{}", cx.mib(tot * ram / 100.0), cx.mib(tot));
+            meter_line(s, g.sub(0, y, s.w, 1), "RAM", dv.ram, &BSrc::None, 100.0, &right);
+            y += 1;
+        }
+        for r in &rows {
+            if y >= s.h {
+                break;
+            }
+            gpu_line(st, s, g.sub(0, y, s.w, 1), r, target, None, &mut graphs);
+            y += 1;
+        }
+        if y < s.h && !st.status.is_empty() {
+            g.text(s, 0, y, &st.status, cx.warn_st());
         }
     }
-    let mut y = 1;
-    if y < s.h {
-        cpu_line(st, s, g.sub(0, y, s.w, 1));
-        y += 1;
-    }
-    let mut rows = gpu_rows(st);
-    fit_gpu_labels(cx, &mut rows, s.w);
-    if y < s.h
-        && let Some(ram) = dv.ram
-    {
-        let tot = st.dir.get("mem.total").unwrap_or(0.0);
-        let right = sf!(40, "{}/{}", cx.mib(tot * ram / 100.0), cx.mib(tot));
-        meter_line(s, g.sub(0, y, s.w, 1), "RAM", dv.ram, &BSrc::None, 100.0, &right);
-        y += 1;
-    }
-    for r in &rows {
-        if y >= s.h {
-            break;
-        }
-        gpu_line(st, s, g.sub(0, y, s.w, 1), r);
-        y += 1;
-    }
-    if y < s.h && !st.status.is_empty() {
-        g.text(s, 0, y, &st.status, cx.warn_st());
-    }
+    st.graphs = graphs;
 }
 
 pub(crate) fn draw(st: &mut State, cx: &Ctx, s: &mut Screen) {

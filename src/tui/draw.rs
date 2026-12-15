@@ -190,7 +190,10 @@ impl State<'_> {
             && let Some(f) = self.fleet.as_mut()
         {
             let status = cx.scrub(&self.status);
-            above_dock(s, |s| fleet::draw(f, cx, s, &status, Some(&mut self.hits)));
+            let hover = self.hover;
+            let hits = &mut self.hits;
+            let graphs = &mut self.graphs;
+            above_dock(s, |s| fleet::draw(f, cx, s, &status, Some(hits), hover, Some(graphs)));
             if sub_dock(s) {
                 btop::draw_subview_dock(cx, s, "f", "HOST", b'f', &mut self.hits);
             }

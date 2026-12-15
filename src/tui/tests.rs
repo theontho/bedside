@@ -2026,3 +2026,137 @@ fn graph_hover_clears_on_esc_host_switch_zoom_pan_and_modal() {
     assert!(st.show_ports);
     assert_eq!(st.hover, None);
 }
+
+#[test]
+fn fleet_hover_interactions_scroll_clear_click_privacy_and_noop_redraw() {
+    let cfg = Config::default();
+    let hosts: Vec<Host> = (0..4).map(|i| Host { name: format!("node-{i}"), addr: format!("127.0.0.1:{}", 9000 + i), token: String::new() }).collect();
+    let mut st = State::new(&cfg);
+    st.hosts = hosts;
+    st.build = crate::sys::Build { dev: true, label: "feat/hover", bar: "feat/hover - abc1234", ..crate::sys::BUILD };
+    let now = sys::now();
+    let mut fl = fleet::Fleet::new(&st.hosts);
+    fl.layout = fleet::table::Layout::Cards;
+    for i in 0..4 {
+        fleet::tests::seed_hover_host(&mut fl, i, if i % 2 == 0 { b'g' } else { b'n' }, (i as u32) + 1, now, 20.0 + i as f64 * 15.0, 10.0 + i as f64 * 10.0);
+    }
+    st.fleet = Some(Box::new(fl));
+    st.show_fleet = true;
+
+    // Mobile-card viewport (50x26, with touch dock + dev bar) scrolls 4 cards (1 card per screen,
+    // full mirrored CPU/GPU main graph on each card)!
+    let mut s = Screen::default();
+    s.resize(50, 26);
+    s.clipped = 0;
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+
+    let z0 = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::FleetCard(0)).expect("visible host 0 card graph");
+    assert!(z0.y >= 1, "dev bar must shift Fleet graph zones down by 1 row");
+    assert!(st.graphs.items.iter().all(|z| z.kind != GraphKind::FleetCard(3)), "host 3 must be scrolled off-screen initially");
+
+    // 1. Moving outside all Fleet graphs when not hovered triggers NO redraw.
+    assert!(!st.on_keys(b"\x1b[<35;1;1M")); // dev bar row 0
+    assert_eq!(st.hover, None);
+    assert!(!st.on_keys(format!("\x1b[<35;1;{}M", s.h).as_bytes())); // footer row
+    assert_eq!(st.hover, None);
+
+    // 2. Moving onto Host 0 graph triggers redraw; moving vertically in same column is a no-op!
+    let col = z0.w / 2;
+    let mx = z0.x + col + 1;
+    let my1 = z0.y + 1;
+    let my2 = z0.y + z0.h.min(2);
+    assert!(st.on_keys(format!("\x1b[<35;{mx};{my1}M").as_bytes()));
+    assert_eq!(st.hover, Some(GraphHover { kind: GraphKind::FleetCard(0), col }));
+    assert!(!st.on_keys(format!("\x1b[<35;{mx};{my2}M").as_bytes()), "same (host, graph, col) must not trigger redraw");
+    assert!(st.on_keys(format!("\x1b[<35;{};{my1}M", mx + 1).as_bytes()));
+    assert_eq!(st.hover, Some(GraphHover { kind: GraphKind::FleetCard(0), col: col + 1 }));
+
+    // 3. Leaving all graphs clears hover cleanly (and moving again outside is a no-op).
+    assert!(st.on_keys(b"\x1b[<35;1;1M"));
+    assert_eq!(st.hover, None);
+    assert!(!st.on_keys(b"\x1b[<35;2;1M"));
+
+    // 4. Wheel scroll scrolls Fleet cards AND clears stale hover; newly scrolled-in card is pixel-accurate!
+    assert!(st.on_keys(format!("\x1b[<35;{mx};{my1}M").as_bytes()));
+    assert!(st.hover.is_some());
+    assert!(st.on_keys(b"\x1b[<65;10;5M"), "wheel down scrolls Fleet cards");
+    assert_eq!(st.hover, None, "wheel scroll in Fleet must clear stale hover");
+    st.draw(&mut s);
+    let scrolled_first = st.fleet.as_ref().unwrap().grid.first;
+    assert!(scrolled_first > 0, "Fleet should have scrolled down");
+    let vis_z = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::FleetCard(scrolled_first)).expect("scrolled-in host card graph");
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", vis_z.x + vis_z.w, vis_z.y + 1).as_bytes()));
+    assert_eq!(st.hover, Some(GraphHover { kind: GraphKind::FleetCard(scrolled_first), col: vis_z.w - 1 }));
+    s.clipped = 0;
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let scrolled_txt: String = (0..s.h).map(|y| fleet::tests::screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+    let expect_cpu = format!("CPU {:.0}%", 20.0 + scrolled_first as f64 * 15.0);
+    assert!(scrolled_txt.contains("┆ ") && scrolled_txt.contains(&expect_cpu), "scrolled Fleet card hover expected {expect_cpu}:\n{scrolled_txt}");
+
+    // 5. Esc clears Fleet hover.
+    assert!(st.on_esc());
+    assert_eq!(st.hover, None);
+
+    // 6. View-mode switches (`v` cards <-> table, `e` periods) and `?` modal clear hover.
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", vis_z.x + 1, vis_z.y + 1).as_bytes()));
+    assert!(st.hover.is_some());
+    assert!(st.on_keys(b"e"), "switch to period view");
+    assert_eq!(st.hover, None);
+    st.draw(&mut s);
+    assert!(!st.on_keys(b"\x1b[<35;20;5M"), "period view has no graphs: motion is no-op");
+    assert!(st.on_keys(b"e"), "back to cards");
+
+    // Switch to table view (`v`) on a wide screen with `cpu history` sparklines.
+    s.resize(130, 14);
+    st.draw(&mut s);
+    let tz_card = st.graphs.items.iter().copied().find(|z| matches!(z.kind, GraphKind::FleetCard(_))).expect("card graph before v");
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", tz_card.x + 1, tz_card.y + 1).as_bytes()));
+    assert!(st.hover.is_some());
+    assert!(st.on_keys(b"v"));
+    assert_eq!(st.hover, None, "`v` layout switch must clear hover");
+    // Ensure table mode is active (`v` from Cards goes to Auto; press `v` again if Auto picked Cards).
+    st.draw(&mut s);
+    if !st.fleet.as_ref().unwrap().table_on {
+        assert!(st.on_keys(b"v"));
+        st.draw(&mut s);
+    }
+    assert!(st.fleet.as_ref().unwrap().table_on, "expected Fleet table view");
+    let t_spark = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::FleetTableCpu(0)).expect("table sparkline zone");
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", t_spark.x + t_spark.w, t_spark.y + 1).as_bytes()));
+    assert_eq!(st.hover, Some(GraphHover { kind: GraphKind::FleetTableCpu(0), col: t_spark.w - 1 }));
+    // Privacy mode (`p`) masks host name in Fleet table hover readout.
+    assert!(st.on_keys(b"p"));
+    assert_eq!(st.privacy, 1);
+    st.draw(&mut s);
+    let priv_txt: String = (0..s.h).map(|y| fleet::tests::screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+    assert!(priv_txt.contains("host 1") && !priv_txt.contains("gpu-box"), "privacy mode in Fleet table hover:\n{priv_txt}");
+    assert!(st.on_keys(b"pp")); // cycle back to privacy 0
+    assert_eq!(st.privacy, 0);
+
+    // `?` help modal clears hover and ignores motion while open.
+    assert!(st.on_keys(b"?"));
+    assert!(st.show_help);
+    assert_eq!(st.hover, None);
+    assert!(!st.on_keys(format!("\x1b[<35;{};{}M", t_spark.x + 1, t_spark.y + 1).as_bytes()));
+    assert_eq!(st.hover, None);
+    assert!(st.on_keys(b"?"));
+    assert!(!st.show_help);
+
+    // 7. Clicking a hovered Fleet card still opens that host and clears hover.
+    st.fleet.as_mut().unwrap().layout = fleet::table::Layout::Cards;
+    st.fleet.as_mut().unwrap().scroll = 0;
+    s.resize(160, 26);
+    st.draw(&mut s);
+    let card1 = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::FleetCard(1)).expect("host 1 card graph");
+    let cx1 = card1.x + card1.w / 2 + 1;
+    let cy1 = card1.y + 1;
+    assert!(st.on_keys(format!("\x1b[<35;{cx1};{cy1}M").as_bytes()));
+    assert_eq!(st.hover, Some(GraphHover { kind: GraphKind::FleetCard(1), col: card1.w / 2 }));
+    st.on_keys(format!("\x1b[<0;{cx1};{cy1}M").as_bytes());
+    assert!(st.on_keys(format!("\x1b[<0;{cx1};{cy1}m").as_bytes()), "click on hovered Fleet card opens host");
+    assert!(!st.show_fleet, "clicking Fleet card exits Fleet view");
+    assert_eq!(st.host_i, 1, "clicking host 1 card switches to host 1");
+    assert_eq!(st.hover, None, "opening host from Fleet clears hover");
+}

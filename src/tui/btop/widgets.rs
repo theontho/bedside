@@ -557,7 +557,8 @@ pub fn uptime_str(secs: i64) -> crate::tui::SBuf<32> {
 }
 
 /// "LBL ■■■■■■ 31% ⣀⣤⣶ right": meter, % and an optional history (top = `top`).
-pub(super) fn meter_line(s: &mut Screen, g: Reg, label: &str, pct: Option<f64>, hist: &BSrc, top: f64, right: &str) {
+/// Returns the sparkline's `(x, w)` within `g` when one was drawn.
+pub(super) fn meter_line(s: &mut Screen, g: Reg, label: &str, pct: Option<f64>, hist: &BSrc, top: f64, right: &str) -> Option<(usize, usize)> {
     let w = g.r.w;
     g.text(s, 0, 0, label, BOLD);
     let lw = ulen(label) + 1;
@@ -570,19 +571,24 @@ pub(super) fn meter_line(s: &mut Screen, g: Reg, label: &str, pct: Option<f64>, 
     }
     let pt = pct_txt(pct, "n/a");
     g.text_r(s, (lw + mw + 5).min(w), 0, &pt, g.cx.pct_style(pct));
-    if spark > 0 {
+    let spark_rect = if spark > 0 {
+        let sx = lw + mw + 6;
         g.graph_at(
             s,
-            lw + mw + 6,
+            sx,
             0,
             spark,
             1,
             hist,
             graph::Opts { top, color: ColorBy::Value, grad: g.cx.th.used, baseline: Some(g.cx.th.inactive_fg), ..graph::Opts::default() },
         );
-    }
+        Some((sx, spark))
+    } else {
+        None
+    };
     // too narrow for it (a ticker under 16 columns): label and % only
     if lw + 6 + rw <= w {
         g.text_r(s, w, 0, right, PLAIN);
     }
+    spark_rect
 }

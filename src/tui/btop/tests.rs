@@ -2485,3 +2485,140 @@ fn graph_hover_review_edge_cases_zoom_bucket_staleness_scroll_hits_and_sumsrc() 
     }
     assert_eq!(sum.at(1, 0), Some(1200.0));
 }
+
+#[test]
+fn graph_hover_all_sparklines_core_temp_gpu_vram_ticker_and_proc_detail() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    st.last_t = sys::now();
+    // Ensure dedicated GPU box (`8`) is hidden first so gpu_line renders inside CPU box.
+    st.panel_show[7] = Some(false);
+    // Ensure per-core temperature series `t.c.0` is present in `st.dir` and `st.tracks`.
+    if !st.dir.has("t.c.0") {
+        let mut names = st.dir.names.clone();
+        let old_vals = st.dir.vals.clone();
+        let old_scales = st.dir.scales.clone();
+        names.push("t.c.0".into());
+        st.dir.set_all(names.iter().enumerate().map(|(i, n)| (n.as_str(), old_scales.get(i).copied().unwrap_or(1))));
+        st.dir.vals[..old_vals.len()].copy_from_slice(&old_vals);
+        st.tracks.sync(&st.dir.names);
+    }
+    // Give known final values to CPU temp, core 0 util & temp, GPU 0 util, temp & VRAM.
+    let set_dir = |st: &mut State, name: &str, v: f64| {
+        if let Some(&i) = st.dir.map.get(name) {
+            st.dir.vals[i] = (v * st.dir.scales[i] as f64).round() as i64;
+        }
+    };
+    set_dir(&mut st, "t.cpu", 68.0);
+    set_dir(&mut st, "c.0", 54.0);
+    set_dir(&mut st, "t.c.0", 61.0);
+    set_dir(&mut st, "g0.u", 37.0);
+    set_dir(&mut st, "g0.t", 72.0);
+    set_dir(&mut st, "g0.mem", 8192.0);
+    set_dir(&mut st, "g0.memt", 24576.0);
+    st.push_hist();
+
+    // 1. Wide host view: CpuTemp, CoreCpu(0), CoreTemp(0), GpuUtilSpark(0), GpuTempSpark(0)
+    let mut s = Screen::default();
+    s.resize(160, 50);
+    st.draw(&mut s);
+
+    for (kind, expect) in [
+        (GraphKind::CpuTemp, "68°C"),
+        (GraphKind::CoreCpu(0), "C0 54%"),
+        (GraphKind::CoreTemp(0), "61°C"),
+        (GraphKind::GpuUtilSpark(0), "37%"),
+        (GraphKind::GpuTempSpark(0), "72°C"),
+    ] {
+        let z = st.graphs.items.iter().copied().find(|z| z.kind == kind).unwrap_or_else(|| panic!("missing zone for {kind:?}"));
+        let mx = z.x + z.w;
+        let my = z.y + 1;
+        assert!(st.on_keys(format!("\x1b[<35;{mx};{my}M").as_bytes()), "hover hit {kind:?}");
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0, "clipped on {kind:?}");
+        let txt = screen_lines(&s).join("\n");
+        assert!(txt.contains("┆ ") && txt.contains(expect), "{kind:?} expected {expect}:\n{txt}");
+    }
+
+    // 2. Dedicated GPU box (`8`) VRAM sparkline (`GraphKind::GpuMem(0)`).
+    st.panel_show[7] = Some(true);
+    st.hover = None;
+    st.draw(&mut s);
+    let vz = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::GpuMem(0)).expect("missing GpuMem(0) zone");
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", vz.x + vz.w, vz.y + 1).as_bytes()));
+    s.clipped = 0;
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let vtxt = screen_lines(&s).join("\n");
+    assert!(vtxt.contains("┆ ") && (vtxt.contains("VRAM") || vtxt.contains("MEM")), "VRAM sparkline hover:\n{vtxt}");
+
+    // 3. Ticker mode (80x5): CpuTemp and GpuUtilSpark(0) render inline hover readout on row 0.
+    st.hover = None;
+    s.resize(80, 5);
+    st.draw(&mut s);
+    for (kind, expect) in [(GraphKind::CpuTemp, "68°C"), (GraphKind::GpuUtilSpark(0), "37%")] {
+        let z = st.graphs.items.iter().copied().find(|z| z.kind == kind).unwrap_or_else(|| panic!("ticker missing {kind:?}"));
+        assert!(st.on_keys(format!("\x1b[<35;{};{}M", z.x + z.w, z.y + 1).as_bytes()));
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0, "ticker clipped on {kind:?}");
+        let row0 = screen_lines(&s)[0].clone();
+        assert!(row0.contains("┆ ") && row0.contains(expect), "ticker {kind:?} expected {expect} in row 0:\n{row0}");
+    }
+
+    // 4. Process detail panel per-process CPU% sparkline (`GraphKind::ProcHist(pid)`).
+    st.hover = None;
+    st.info.set(b"host=demo\ncpu=Demo CPU\ncores=4\nprocs=1\n");
+    st.panel_show = [Some(false), Some(false), Some(false), Some(false), Some(false), Some(true), Some(false), Some(false)];
+    for sample in [12.0, 24.0, 48.0, 76.5] {
+        let payload = format!("sort=cpu\nkeys=cpu,mem\ninterval=1\nwindow=1.0\n\n42\talice\t{sample:.1}\t1048576\t-\t-\t-\t-\t4\tworker\t/usr/bin/worker\n");
+        st.pv.on_procs(payload.as_bytes());
+    }
+    // Stamp 1-second-apart per-sample timestamps independent of st.last_t (e.g. standalone 1s host / cached history).
+    let base_ts = sys::now() - 30;
+    if let Some(q) = st.pv.proc_hist.get_mut(&42) {
+        for (idx, (ts, _)) in q.iter_mut().enumerate() {
+            *ts = base_ts + idx as i64;
+        }
+    }
+    st.last_t = sys::now(); // advances independently of process updates
+    st.pv.selected_pid = Some(42);
+    st.pv.detail = true;
+    s.resize(120, 24);
+    st.draw(&mut s);
+    let pz = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::ProcHist(42)).expect("missing ProcHist(42) zone");
+    // Hover sample 0 (base_ts, 12.0%) and sample 1 (base_ts + 1, 24.0%) — must reflect their exact 1s-apart timestamps!
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", pz.x + 1, pz.y + 1).as_bytes()));
+    s.clipped = 0;
+    let t_before = sys::now();
+    st.draw(&mut s);
+    let t_after = sys::now();
+    assert_eq!(s.clipped, 0);
+    let ptxt = screen_lines(&s).join("\n");
+    let tm0 = sys::local_tm(base_ts);
+    let clock0 = format!("{:02}:{:02}:{:02}", tm0.hour, tm0.min, tm0.sec);
+    let age0_ok = (t_before..=t_after).any(|t| ptxt.contains(&format!("-{}", crate::tui::live_span_str(((t - base_ts).max(0) as u64) * 1000))));
+    assert!(ptxt.contains("┆ ") && ptxt.contains(&clock0) && age0_ok && ptxt.contains("CPU ") && ptxt.contains('%'), "proc detail sample 0 hover:\n{ptxt}");
+
+    // Even when paused, hovering sample 1 shows its exact stored timestamp (base_ts + 1).
+    st.pv.paused = true;
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", pz.x + 2, pz.y + 1).as_bytes()));
+    st.draw(&mut s);
+    let paused_txt = screen_lines(&s).join("\n");
+    let tm1 = sys::local_tm(base_ts + 1);
+    let clock1 = format!("{:02}:{:02}:{:02}", tm1.hour, tm1.min, tm1.sec);
+    assert!(paused_txt.contains("┆ ") && paused_txt.contains(&clock1), "paused proc detail hover must keep sample timestamp:\n{paused_txt}");
+    st.pv.paused = false;
+
+    // Kill confirmation prompt in proc box bottom border must not be overwritten by hover readout.
+    st.pv.kill_confirm = Some((42, crate::procs::PAction::Signal(crate::procs::TERM.0, crate::procs::TERM.1)));
+    st.draw(&mut s);
+    let ktxt = screen_lines(&s).join("\n");
+    assert!(ktxt.contains("y/n"), "kill confirmation prompt must remain visible:\n{ktxt}");
+    st.pv.kill_confirm = None;
+
+    // Closing detail with Enter clears ProcHist hover.
+    assert!(st.on_keys(b"\r"));
+    assert_eq!(st.hover, None);
+}

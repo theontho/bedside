@@ -4,7 +4,8 @@
 //! daemons that advertise them (`procs=` / `sensors=1` info keys: no
 //! sensors on Windows, nothing before the host's info has arrived).
 use super::btop::{self, PLAIN, Rect, Reg, Seg};
-use super::input::Act;
+use super::graph;
+use super::input::{Act, GraphHover, GraphKind, GraphZones};
 use super::term::{Screen, Style};
 use super::{BLOCKS, Info, State, btheme, cut, sf, ulen};
 use crate::procs::{self, KEY_NAMES, Key};
@@ -125,8 +126,8 @@ pub struct PanelState {
     view_line_groups: Vec<GroupId>,
     /// Total rendered lines in the last Group mode frame (headers + expanded members).
     view_len: usize,
-    /// Per-process CPU% history (for the detail box graph).
-    proc_hist: HashMap<i32, VecDeque<f32>, sys::FastBuildHasher>,
+    /// Per-process CPU% history `(unix_ts, cpu_pct)` for the detail box graph.
+    pub(crate) proc_hist: HashMap<i32, VecDeque<(i64, f32)>, sys::FastBuildHasher>,
 }
 
 /// A host's last process list and sensor readings, kept in the host cache.
@@ -137,7 +138,7 @@ pub struct PanelData {
     have_procs: bool,
     ents: Vec<Reading>,
     have_sensors: bool,
-    proc_hist: HashMap<i32, VecDeque<f32>, sys::FastBuildHasher>,
+    proc_hist: HashMap<i32, VecDeque<(i64, f32)>, sys::FastBuildHasher>,
 }
 
 impl PanelState {
@@ -203,6 +204,7 @@ impl PanelState {
             return;
         }
         let (h, rows) = procs::parse(payload, MAX_ROWS);
+        let sample_ts = sys::now();
         // Update per-process CPU% history for the detail box graph
         for r in &rows {
             if let Some(c) = r.cpu {
@@ -210,7 +212,7 @@ impl PanelState {
                 if q.len() >= PROC_HIST_LEN {
                     q.pop_front();
                 }
-                q.push_back(c as f32);
+                q.push_back((sample_ts, c as f32));
             }
         }
         if self.proc_hist.len() > MAX_ROWS * 2 {
@@ -1044,6 +1046,7 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
     let in_ = btop::box_(cx, s, r, col, btop::BOX_PROCS, "proc");
     let mem_total_bytes = st.dir.get("mem.total").map(|m| m * 1048576.0).filter(|&b| b > 0.0);
     let st_local = st.is_local_host();
+    let hover = st.hover;
     st.pv.refresh_inspect(st_local);
     let pv = &mut st.pv;
     let info = &st.info;
@@ -1227,6 +1230,7 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
     }
     let partial_total = pv.partial_total_procs();
     let mut table_in = in_;
+    let mut proc_hover: Option<(i64, f64)> = None;
     // Optional detail sub-pane at the top of the proc box when Enter pressed
     if grouped
         && pv.detail
@@ -1280,7 +1284,7 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
             extras: &extras,
             ports: &ports,
         };
-        draw_detail(s, dg, sel, &dd);
+        proc_hover = draw_detail(s, dg, sel, &dd, hover, &mut st.graphs);
         // Tapping the detail header closes it without needing Enter/Esc
         st.hits.add(dg.r.x, dg.r.y, dg.r.w, 1, Act::Key(b'\r'));
         // the hint line's "X signal" opens the signal menu (touch users)
@@ -1463,6 +1467,8 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
     }
     // bottom border (or inline bar on bare phone screens when a prompt is open):
     // position, interactive hint / kill prompt, and unreadable count
+    let mut bottom_left_keep = 0usize;
+    let has_prompt = pv.kill_confirm.is_some() || pv.sig_menu.is_some();
     if bare_prompt {
         let pos = if let Some((kpid, act)) = pv.kill_confirm {
             sf!(64, "{} {kpid}? y/n", act.label())
@@ -1529,6 +1535,7 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
         let prompt = pv.kill_confirm.is_some() || pv.sig_menu.is_some();
         let psty = if prompt { cx.warn_st() } else { cx.gtext() };
         let w1 = btop::tag(cx, s, r, 2, r.h - 1, col, &[(&pos, psty)], true);
+        bottom_left_keep = w1;
         // touch: each menu entry / y / n of the prompt is tappable
         if prompt && w1 > 0 {
             let x0 = r.x + 3; // tag: corner, bracket, then the text
@@ -1556,12 +1563,17 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
             }
         }
     }
+    if let Some((sample_ts, cpu_pct)) = proc_hover
+        && !has_prompt
+    {
+        btop::hover::draw_proc_hist_hover(cx, s, r, sample_ts, cpu_pct, bottom_left_keep, &mut st.hits, &st.graphs);
+    }
 }
 
 /// What the detail card shows besides the row.
 struct Detail<'a> {
     mem_total: Option<f64>,
-    hist: Option<&'a VecDeque<f32>>,
+    hist: Option<&'a VecDeque<(i64, f32)>>,
     confirm: Option<(i32, procs::PAction)>,
     menu: Option<i32>,
     insp: Option<&'a procs::Inspect>,
@@ -1696,11 +1708,11 @@ fn cut_ellip(text: &str, w: usize) -> Cow<'_, str> {
 /// cumulative totals (TIME+, disk and network bytes) and the inspector line
 /// (local host: nice, open files and sockets, architecture, wakeups, memory
 /// split).
-fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail) {
+fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail, hover: Option<GraphHover>, graphs: &mut GraphZones) -> Option<(i64, f64)> {
     let cx = g.cx;
     let w = g.r.w;
     if w < 12 || g.r.h < 3 {
-        return;
+        return None;
     }
     let st_ch = if row.state != '\0' { row.state } else { '-' };
     let shown = cx.program(&row.name, &row.args);
@@ -1757,18 +1769,28 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail) {
         join_fit(&[&p_cpu, &p_mem, &p_io, &p_w, &p_t], " ", w)
     };
     let x1 = g.text(s, 0, 1, &l1, PLAIN);
+    let mut hovered: Option<(i64, f64)> = None;
     if let Some(h) = d.hist
         && !h.is_empty()
         && w > x1 + 6
     {
         let sw = (w - x1 - 2).min(h.len()).min(24);
         let start = h.len() - sw;
-        let top = h.iter().skip(start).fold(10.0f32, |m, &x| m.max(x));
+        let top = h.iter().skip(start).fold(10.0f32, |m, &(_, x)| m.max(x));
         let x0 = w - sw;
         for i in 0..sw {
-            let v = h[start + i];
+            let v = h[start + i].1;
             let lvl = if v > 0.0 { ((v / top * 8.0).round() as usize).clamp(1, 8) } else { 0 };
             g.put(s, x0 + i, 1, BLOCKS[lvl], cx.pct_style(Some(v.min(100.0) as f64)));
+        }
+        let kind = GraphKind::ProcHist(row.pid);
+        graphs.add(g.r.x + x0, g.r.y + 1, sw, 1, kind);
+        if let Some(col) = hover.and_then(|hv| hv.col_for(kind, sw)) {
+            graph::draw_crosshair(s, g.r.x + x0, g.r.y + 1, 1, col, cx.th.hi_fg, cx.o.graph_symbol);
+            let (sample_ts, raw_f32) = h[start + col];
+            let raw = f64::from(raw_f32);
+            let shown = cpu_shown(cx.o, Some(raw), d.cores).unwrap_or(raw);
+            hovered = Some((sample_ts, shown));
         }
     }
     // Line 2: full command line (when privacy == 0)
@@ -1828,6 +1850,7 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail) {
         };
         g.text(s, 0, y, &join_fit(hints, " · ", w), cx.gtext());
     }
+    hovered
 }
 
 /// Detail card for a selected process group in Group mode: group identity,
