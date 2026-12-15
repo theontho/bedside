@@ -943,7 +943,7 @@ fn drain(h: &mut FHost) {
                 if let Some(iv) = h.info.num("interval") {
                     h.interval_s = iv.clamp(1.0, 3600.0) as u32;
                 } else if let Some(ms) = h.info.num("interval_ms").filter(|&v| v > 0.0) {
-                    h.interval_s = (ms / 1000.0).clamp(1.0, 3600.0).round() as u32;
+                    h.interval_s = (ms / 1000.0).clamp(1.0, 3600.0) as u32;
                 }
             }
             _ => {}
@@ -1323,10 +1323,12 @@ fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize, hover: Optio
     btop::frame(cx, s, r, col);
     let in_ = cx.reg(r).sub(1, 1, r.w - 2, r.h - 2);
     let num = SUPERSCRIPT.get(h.idx).copied().unwrap_or("");
-    let name = h.label(cx.privacy);
-    let name = super::cut(&name, r.w.saturating_sub(6));
-    let mut x = 2;
-    x += tag(cx, s, r, x, 0, col, &[(num, cx.hi_st()), (name, cx.title_st())], false);
+    let full_name = h.label(cx.privacy);
+    let num_w = ulen(num);
+    // Reserve at most 12 columns for the left host tag when placing right-hand
+    // tags (matching `cpu_box`), so long runner/FQDN hostnames truncate cleanly
+    // rather than squeezing out `live <span...>`, battery, or power.
+    let x = 2 + (2 + num_w + ulen(&full_name)).min(12);
     let (sl, warn) = state_label(h);
     let fresh_live = !warn && &*sl == "live";
     let span_ms = h.card_span_ms(in_.r.w, in_.r.h, cx.o.graph_symbol.cols());
@@ -1365,12 +1367,16 @@ fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize, hover: Optio
         let span = super::live_span_str(ms);
         let full = sf!(24, "live {span}");
         if end >= x + ulen(&full) + 3 {
-            tag_r(cx, s, r, end, 0, col, &[(&full, cx.title_st())], false);
+            end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(&full, cx.title_st())], false));
         } else if end >= x + ulen(&span) + 3 {
-            tag_r(cx, s, r, end, 0, col, &[(&span, cx.title_st())], false);
+            end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(&span, cx.title_st())], false));
         }
     } else if !sl.is_empty() && end >= x + ulen(&sl) + 3 {
-        tag_r(cx, s, r, end, 0, col, &[(&sl, if warn { cx.warn_st() } else { cx.gtext() })], false);
+        end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(&sl, if warn { cx.warn_st() } else { cx.gtext() })], false));
+    }
+    let name = super::cut(&full_name, end.saturating_sub(5 + num_w));
+    if !num.is_empty() || !name.is_empty() {
+        tag(cx, s, r, 2, 0, col, &[(num, cx.hi_st()), (name, cx.title_st())], false);
     }
     // bottom border: graph span on non-live / collector-copy cards, and CPU/GPU models
     if r.h > 2 {
@@ -2582,13 +2588,43 @@ pub(crate) mod tests {
             assert!(sym_row0.contains("┐live 1m18s┌") && sym_row0.contains("┐live 2m36s┌"), "{sym:?}:\n{sym_row0}");
         }
 
-        // Sub-second interval_ms=500 clamps to 1s ring cadence; interval_ms=2000 uses 2s cadence.
+        // Sub-second interval_ms=500 clamps to 1s ring cadence; interval_ms=1500 (via INFO) keeps 1500ms; interval_ms=2000 uses 2s.
         f.hosts[0].info.set(b"host=linux-box\ninterval_ms=500\n");
         f.hosts[1].info.set(b"host=mac-box\ninterval_ms=2000\n");
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
         let ms_row0 = screen_line(&s, 0);
         assert!(ms_row0.contains("┐live 2m36s┌") && ms_row0.contains("┐live 5m12s┌"), "interval_ms:\n{ms_row0}");
+
+        // Simulate real resp::INFO with interval_ms=1500 (regression: rounded interval_s=2 must not override 1500ms).
+        let (a, mut srv) = crate::sys::LocalStream::pair().unwrap();
+        f.hosts[0].established(Stream::Local(a));
+        f.hosts[0].hs = None;
+        let mut info_fr = Vec::new();
+        let at = proto::begin(&mut info_fr, resp::INFO);
+        info_fr.extend_from_slice(b"host=linux-box\ninterval_ms=1500\n");
+        proto::end(&mut info_fr, at);
+        std::io::Write::write_all(&mut srv, &info_fr).unwrap();
+        assert!(matches!(f.hosts[0].conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
+        drain(&mut f.hosts[0]);
+        assert_eq!(f.hosts[0].live_interval_ms(), 1500);
+        f.hosts[0].conn = None;
+        f.hosts[0].state = HostState::Live;
+        f.hosts[0].live_seen = true;
+        s.clear();
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        // 78 * 2 * 1500ms = 234_000ms = 3m54s
+        assert!(screen_line(&s, 0).contains("┐live 3m54s┌"), "interval_ms=1500:\n{}", screen_line(&s, 0));
+
+        // Long 64-char runner hostname on an 80-col card truncates cleanly without pushing out `live <span...>`.
+        f.hosts[0].info.set(b"host=iad20-gt1025-9be11136-700f-4ccc-b026-b10ca59adf63-4AE6CBB3954D\ninterval=1\n");
+        f.hosts[0].interval_s = 1;
+        s.clear();
+        s.clipped = 0;
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        assert_eq!(s.clipped, 0);
+        let long_row0 = screen_line(&s, 0);
+        assert!(long_row0.contains("┐live 2m36s┌") && long_row0.contains("iad20-gt1025-"), "long hostname:\n{long_row0}");
 
         // Resizing down to narrow mobile stacked cards (44x30 -> bw=44, in_w=42) updates span immediately.
         f.hosts[0].info.set(b"host=linux-box\ninterval=1\n");
