@@ -318,8 +318,20 @@ impl Hits {
 pub enum GraphKind {
     /// CPU box main graph (single or split CPU/GPU / CPU stat).
     Cpu,
+    /// CPU box (or ticker) CPU temperature sparkline (`t.cpu`).
+    CpuTemp,
+    /// CPU box per-core utilization sparkline (`c.{core}`).
+    CoreCpu(usize),
+    /// CPU box per-core temperature sparkline (`t.c.{core}`).
+    CoreTemp(usize),
     /// Dedicated GPU box (`8 gpu`), GPU index `0..MAX_GPUS`.
     Gpu(usize),
+    /// GPU row utilization sparkline (CPU box, compact GPU box, or ticker).
+    GpuUtilSpark(usize),
+    /// GPU row temperature sparkline (CPU box, compact GPU box, or ticker).
+    GpuTempSpark(usize),
+    /// Dedicated GPU box VRAM / memory history sparkline for GPU index `gi`.
+    GpuMem(usize),
     /// Memory box stacked area graph.
     Mem,
     /// Memory box split graph (`mem_graphs = "split"`), item index `0..6`.
@@ -334,6 +346,16 @@ pub enum GraphKind {
     Net,
     /// Power box total watts history graph.
     Power,
+    /// Process detail panel per-process CPU% sparkline for `pid`.
+    ProcHist(i32),
+    /// Fleet card main graph (CPU, mirrored CPU/GPU0, or collector copy CPU) for host `h.idx`.
+    FleetCard(usize),
+    /// Fleet card CPU meter-row sparkline for host `h.idx`.
+    FleetCpuSpark(usize),
+    /// Fleet card GPU meter-row sparkline for host `h.idx` and GPU `gi`.
+    FleetGpuSpark(usize, usize),
+    /// Fleet table view CPU history sparkline for host `h.idx`.
+    FleetTableCpu(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -352,6 +374,13 @@ pub struct GraphHover {
     pub col: usize,
 }
 
+impl GraphHover {
+    /// Column index (`0..w`) if this hover targets `kind` and falls within `w`.
+    pub fn col_for(self, kind: GraphKind, w: usize) -> Option<usize> {
+        (self.kind == kind && self.col < w).then_some(self.col)
+    }
+}
+
 /// Graph regions of the last frame, in screen cells (adjusted for page scroll
 /// and the dev bar just like `Hits`).
 #[derive(Clone, Debug)]
@@ -363,12 +392,12 @@ pub struct GraphZones {
 
 impl Default for GraphZones {
     fn default() -> Self {
-        GraphZones { items: Vec::with_capacity(Self::MAX), dy: 0, clip_h: usize::MAX }
+        GraphZones { items: Vec::with_capacity(64), dy: 0, clip_h: usize::MAX }
     }
 }
 
 impl GraphZones {
-    pub const MAX: usize = 64;
+    pub const MAX: usize = 1024;
 
     pub fn clear(&mut self) {
         self.items.clear();

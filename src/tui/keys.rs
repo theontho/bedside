@@ -21,6 +21,7 @@ impl<'c> State<'c> {
             && let Some(f) = self.fleet.as_mut()
             && f.end_filter()
         {
+            self.hover = None;
             return true;
         }
         if self.show_menu {
@@ -48,6 +49,9 @@ impl<'c> State<'c> {
             return true;
         }
         if self.pv.want_procs && !self.sub_view() && !self.show_fleet && self.pv.on_esc() {
+            if matches!(self.hover, Some(GraphHover { kind: GraphKind::ProcHist(_), .. })) {
+                self.hover = None;
+            }
             return true;
         }
         if self.clear_hover() {
@@ -195,6 +199,7 @@ impl<'c> State<'c> {
                 && let Some(f) = self.fleet.as_mut()
                 && f.on_key(k)
             {
+                self.hover = None;
                 changed = true;
                 continue;
             }
@@ -254,6 +259,9 @@ impl<'c> State<'c> {
                     continue;
                 }
                 if self.pv.on_key(k, &self.info) {
+                    if matches!(self.hover, Some(GraphHover { kind: GraphKind::ProcHist(_), .. })) {
+                        self.hover = None;
+                    }
                     changed = true;
                     continue;
                 }
@@ -426,7 +434,11 @@ impl<'c> State<'c> {
         }
         if self.show_fleet {
             let Some(f) = self.fleet.as_mut() else { return false };
-            return f.nav(n);
+            if f.nav(n) {
+                self.hover = None;
+                return true;
+            }
+            return false;
         }
         if !page && self.pv.want_procs && self.procs_on_screen && n != Nav::Home && n != Nav::End {
             let before = self.pv.scroll;
@@ -528,7 +540,7 @@ impl<'c> State<'c> {
                 self.act(t)
             }
             Ev::Move => {
-                if self.show_help || self.show_storage || self.show_menu || self.show_fleet || self.show_ports {
+                if self.show_help || self.show_storage || self.show_menu || self.show_ports {
                     return self.clear_hover();
                 }
                 let next = self.graphs.at(m.x, m.y).map(|(kind, col)| GraphHover { kind, col });
@@ -589,14 +601,27 @@ impl<'c> State<'c> {
                 true
             }
             Act::Nav(n) => self.nav(n, true),
-            Act::FleetSort(c) => self.show_fleet && self.fleet.as_mut().is_some_and(|f| f.sort_col(c)),
+            Act::FleetSort(c) => {
+                if self.show_fleet && self.fleet.as_mut().is_some_and(|f| f.sort_col(c)) {
+                    self.hover = None;
+                    true
+                } else {
+                    false
+                }
+            }
             Act::Procs => false,
             Act::ProcRow(pid) => {
                 self.pv.select_pid(pid);
+                if matches!(self.hover, Some(GraphHover { kind: GraphKind::ProcHist(p), .. }) if p != pid) {
+                    self.hover = None;
+                }
                 true
             }
             Act::ProcGroup(idx) => {
                 self.pv.select_group_idx(idx);
+                if matches!(self.hover, Some(GraphHover { kind: GraphKind::ProcHist(_), .. })) {
+                    self.hover = None;
+                }
                 true
             }
             Act::HelpOpt(idx) => {

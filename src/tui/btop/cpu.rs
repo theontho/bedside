@@ -372,6 +372,7 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
         0
     };
     let hover_left_keep = zoom_tag_w;
+    let cpu_target = HoverTarget::Box { r, col: th.cpu_box, bottom_left_keep: hover_left_keep, bare_left_keep: 9 };
 
     if narrow {
         // graph on top, then the CPU line, compact per-core numbers, GPUs, load
@@ -396,7 +397,7 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
         cpu_graph(st, s, r, in_.sub(0, 0, w, gh), ng, true, hover_left_keep, hits, graphs);
         let mut y = gh;
         if y < in_.r.h {
-            cpu_line(st, s, in_.sub(0, y, w, 1));
+            cpu_line(st, s, in_.sub(0, y, w, 1), cpu_target, Some(hits), graphs);
             y += 1;
         }
         if split_on && y < in_.r.h && split_line(st, s, in_.sub(0, y, w, 1), false) {
@@ -413,7 +414,7 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
             if y >= in_.r.h {
                 break;
             }
-            gpu_line(st, s, in_.sub(0, y, w, 1), g);
+            gpu_line(st, s, in_.sub(0, y, w, 1), g, cpu_target, Some(hits), graphs);
             y += 1;
             if ndet == 1 && y < in_.r.h && gpu_detail(st, s, in_.sub(0, y, w, 1), g) {
                 y += 1;
@@ -457,7 +458,7 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
         return;
     }
     let mut y = 0;
-    cpu_line(st, s, pin.sub(0, y, pin.r.w, 1));
+    cpu_line(st, s, pin.sub(0, y, pin.r.w, 1), cpu_target, Some(hits), graphs);
     y += 1;
     if split_on && y < pin.r.h && split_line(st, s, pin.sub(0, y, pin.r.w, 1), true) {
         y += 1;
@@ -472,7 +473,7 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
             if c > 0 {
                 pin.put(s, x0 - 1, y + row, '│', cx.div_st());
             }
-            core_entry(st, s, pin.sub(x0, y + row, ew, 1), i, lw, gw, temp_on);
+            core_entry(st, s, r, pin.sub(x0, y + row, ew, 1), i, lw, gw, temp_on, hover_left_keep, hits, graphs);
         }
         y += core_rows;
     }
@@ -488,7 +489,7 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
         if y >= pin.r.h {
             break;
         }
-        gpu_line(st, s, pin.sub(0, y, pin.r.w, 1), g);
+        gpu_line(st, s, pin.sub(0, y, pin.r.w, 1), g, cpu_target, Some(hits), graphs);
         y += 1;
         if det == 1 && y < pin.r.h && gpu_detail(st, s, pin.sub(0, y, pin.r.w, 1), g) {
             y += 1;
@@ -582,11 +583,12 @@ pub(super) fn gpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut 
     if ng == 0 {
         return;
     }
+    let gpu_target = HoverTarget::Box { r, col: cx.th.cpu_box, bottom_left_keep: 0, bare_left_keep: 8 };
     let per = in_.r.h / ng;
     if per < 3 {
         fit_gpu_labels(cx, &mut rows, in_.r.w);
         for (i, g) in rows.iter().enumerate().take(in_.r.h) {
-            gpu_line(st, s, in_.sub(0, i, in_.r.w, 1), g);
+            gpu_line(st, s, in_.sub(0, i, in_.r.w, 1), g, gpu_target, Some(hits), graphs);
         }
         return;
     }
@@ -650,7 +652,8 @@ fn gpu_section(st: &State, s: &mut Screen, box_r: Rect, g: Reg, row: &GpuRow, hi
         return;
     }
     if h < 2 {
-        return gpu_line(st, s, g, row);
+        let target = HoverTarget::Box { r: box_r, col: cx.th.cpu_box, bottom_left_keep: 0, bare_left_keep: 8 };
+        return gpu_line(st, s, g, row, target, Some(hits), graphs);
     }
     let d = &st.dir;
     let pre = row.prefix;
@@ -713,7 +716,15 @@ fn gpu_section(st: &State, s: &mut Screen, box_r: Rect, g: Reg, row: &GpuRow, hi
     let mut y = 1 + gh;
     if mem_on && let Some((u, tt)) = mem {
         let right = sf!(40, "{}/{}", cx.mib(u), cx.mib(tt));
-        meter_line(s, g.sub(0, y, w, 1), mlabel, Some(100.0 * u / tt), &track(st, &sf!(32, "{pre}.{mused}")), tt, &right);
+        let msrc = track(st, &sf!(32, "{pre}.{mused}"));
+        if let Some((sx, sw)) = meter_line(s, g.sub(0, y, w, 1), mlabel, Some(100.0 * u / tt), &msrc, tt, &right) {
+            let mkind = GraphKind::GpuMem(row.gi);
+            graphs.add(g.r.x + sx, g.r.y + y, sw, 1, mkind);
+            if let Some(col) = st.hover_col(mkind, sw) {
+                graph::draw_crosshair(s, g.r.x + sx, g.r.y + y, 1, col, cx.th.hi_fg, cx.o.graph_symbol);
+                draw_gpu_mem_hover(st, cx, s, box_r, sw, col, &row.generic, mlabel, &msrc, tt, hits, graphs);
+            }
+        }
         y += 1;
     }
     if info_on && y < h {
@@ -880,7 +891,7 @@ pub(super) fn spark_opts(cx: &Ctx, grad: Grad) -> graph::Opts {
 
 /// "CPU ■■■■■■  45% ⣀⣤⣶⣿ 65°C 80W": meter, %, temperature history and
 /// temperature, package power.
-pub(super) fn cpu_line(st: &State, s: &mut Screen, g: Reg) {
+pub(super) fn cpu_line(st: &State, s: &mut Screen, g: Reg, target: HoverTarget, hits: Option<&mut Hits>, graphs: &mut GraphZones) {
     let cx = g.cx;
     let d = &st.dir;
     let w = g.r.w;
@@ -906,7 +917,13 @@ pub(super) fn cpu_line(st: &State, s: &mut Screen, g: Reg) {
     g.text_r(s, (x + 5).min(w), 0, &pt, cx.pct_style(cpu));
     x += 5;
     if spark > 0 {
-        g.graph_at(s, x + 1, 0, spark, 1, &track(st, "t.cpu"), spark_opts(cx, cx.th.temp));
+        let src = track(st, "t.cpu");
+        g.graph_at(s, x + 1, 0, spark, 1, &src, spark_opts(cx, cx.th.temp));
+        graphs.add(g.r.x + x + 1, g.r.y, spark, 1, GraphKind::CpuTemp);
+        if let Some(col) = st.hover_col(GraphKind::CpuTemp, spark) {
+            graph::draw_crosshair(s, g.r.x + x + 1, g.r.y, 1, col, cx.th.hi_fg, cx.o.graph_symbol);
+            draw_temp_spark_hover(st, cx, s, target, spark, col, "CPU", &src, hits, Some(graphs));
+        }
         x += spark + 1;
     }
     // (a ticker 8 columns wide has room for "CPU" and the % only)
@@ -923,22 +940,52 @@ pub(super) fn cpu_line(st: &State, s: &mut Screen, g: Reg) {
 
 /// "C0  ⣀⣀⣀⣀⣀⣀⣦⣤  52% ⣀⣀⣀⣤  56°C"
 #[allow(clippy::too_many_arguments)]
-fn core_entry(st: &State, s: &mut Screen, g: Reg, i: usize, lw: usize, gw: usize, temp_on: bool) {
+fn core_entry(
+    st: &State,
+    s: &mut Screen,
+    box_r: Rect,
+    g: Reg,
+    i: usize,
+    lw: usize,
+    gw: usize,
+    temp_on: bool,
+    bottom_left_keep: usize,
+    hits: &mut Hits,
+    graphs: &mut GraphZones,
+) {
     let cx = g.cx;
     g.text(s, 0, 0, &sf!(8, "C{i}"), BOLD);
     let mut x = lw + 1;
     let name = sf!(16, "c.{i}");
+    let tname = sf!(16, "t.c.{i}");
     if gw > 0 {
-        g.graph_at(s, x, 0, gw, 1, &track(st, &name), spark_opts(cx, cx.th.cpu));
+        let src = track(st, &name);
+        g.graph_at(s, x, 0, gw, 1, &src, spark_opts(cx, cx.th.cpu));
+        let kind = GraphKind::CoreCpu(i);
+        graphs.add(g.r.x + x, g.r.y, gw, 1, kind);
+        if let Some(col) = st.hover_col(kind, gw) {
+            graph::draw_crosshair(s, g.r.x + x, g.r.y, 1, col, cx.th.hi_fg, cx.o.graph_symbol);
+            let tsrc = track(st, &tname);
+            let t_opt = (!matches!(tsrc, BSrc::None)).then_some(&tsrc as &dyn Src);
+            draw_core_cpu_hover(st, cx, s, box_r, gw, col, i, &src, t_opt, bottom_left_keep, hits, graphs);
+        }
         x += gw;
     }
     let v = st.dir.get(&name);
     g.text_r(s, x + 5, 0, &pct_txt(v, ""), cx.pct_style(v));
     x += 5;
     if temp_on {
-        let tname = sf!(16, "t.c.{i}");
         if x + 6 <= g.r.w {
-            g.graph_at(s, x + 1, 0, 5, 1, &track(st, &tname), spark_opts(cx, cx.th.temp));
+            let tsrc = track(st, &tname);
+            g.graph_at(s, x + 1, 0, 5, 1, &tsrc, spark_opts(cx, cx.th.temp));
+            let kind = GraphKind::CoreTemp(i);
+            graphs.add(g.r.x + x + 1, g.r.y, 5, 1, kind);
+            if let Some(col) = st.hover_col(kind, 5) {
+                graph::draw_crosshair(s, g.r.x + x + 1, g.r.y, 1, col, cx.th.hi_fg, cx.o.graph_symbol);
+                let lbl = sf!(8, "C{i}");
+                let target = HoverTarget::Box { r: box_r, col: cx.th.cpu_box, bottom_left_keep, bare_left_keep: 9 };
+                draw_temp_spark_hover(st, cx, s, target, 5, col, &lbl, &tsrc, Some(hits), Some(graphs));
+            }
         }
         x += 6;
         if let Some(c) = st.dir.get(&tname) {
@@ -1020,7 +1067,7 @@ fn gpu_right_w(cx: &Ctx, row: &GpuRow, all: bool) -> usize {
 /// fit_gpu_labels), meter, %, utilization
 /// history, memory, temperature history and temperature, power; fields go
 /// from the right when narrow.
-pub(super) fn gpu_line(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) {
+pub(super) fn gpu_line(st: &State, s: &mut Screen, g: Reg, row: &GpuRow, target: HoverTarget, mut hits: Option<&mut Hits>, graphs: &mut GraphZones) {
     let cx = g.cx;
     let w = g.r.w;
     let (mem, temp, watts, mut lens) = gpu_line_parts(cx, row);
@@ -1047,7 +1094,14 @@ pub(super) fn gpu_line(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) {
     x += 5;
     if lens[0] > 0 {
         let z = &st.z;
-        g.graph_at(s, x + 1, 0, 5, 1, &pick(st, &st.h_gpu[row.gi], &z.gpu[row.gi][..z.n]), spark_opts(cx, cx.th.cpu));
+        let src = pick(st, &st.h_gpu[row.gi], &z.gpu[row.gi][..z.n]);
+        g.graph_at(s, x + 1, 0, 5, 1, &src, spark_opts(cx, cx.th.cpu));
+        let kind = GraphKind::GpuUtilSpark(row.gi);
+        graphs.add(g.r.x + x + 1, g.r.y, 5, 1, kind);
+        if let Some(col) = st.hover_col(kind, 5) {
+            graph::draw_crosshair(s, g.r.x + x + 1, g.r.y, 1, col, cx.th.hi_fg, cx.o.graph_symbol);
+            draw_gpu_util_spark_hover(st, cx, s, target, 5, col, &row.generic, &src, hits.as_deref_mut(), Some(graphs));
+        }
         x += 6;
     }
     if lens[1] > 0 {
@@ -1055,7 +1109,14 @@ pub(super) fn gpu_line(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) {
         x += g.text(s, x, 0, &mem, PLAIN);
     }
     if lens[2] > 0 {
-        g.graph_at(s, x + 1, 0, 5, 1, &track(st, &sf!(32, "{}.t", row.prefix)), spark_opts(cx, cx.th.temp));
+        let tsrc = track(st, &sf!(32, "{}.t", row.prefix));
+        g.graph_at(s, x + 1, 0, 5, 1, &tsrc, spark_opts(cx, cx.th.temp));
+        let kind = GraphKind::GpuTempSpark(row.gi);
+        graphs.add(g.r.x + x + 1, g.r.y, 5, 1, kind);
+        if let Some(col) = st.hover_col(kind, 5) {
+            graph::draw_crosshair(s, g.r.x + x + 1, g.r.y, 1, col, cx.th.hi_fg, cx.o.graph_symbol);
+            draw_temp_spark_hover(st, cx, s, target, 5, col, &row.generic, &tsrc, hits, Some(graphs));
+        }
         x += 6;
     }
     if lens[3] > 0 {

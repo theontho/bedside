@@ -508,7 +508,17 @@ fn host_cell(cx: &Ctx, s: &mut Screen, y: usize, cw: usize, h: &FHost) {
 }
 
 /// The table: a heading, one line per host, the footer.
-pub(super) fn draw_table(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str, mut hits: Option<&mut Hits>, order: &[usize]) {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_table(
+    f: &mut Fleet,
+    cx: &Ctx,
+    s: &mut Screen,
+    status: &str,
+    mut hits: Option<&mut Hits>,
+    hover: Option<GraphHover>,
+    mut graphs: Option<&mut GraphZones>,
+    order: &[usize],
+) {
     let (w, hh) = (s.w, view_h(s));
     if w < 8 || hh == 0 {
         return;
@@ -575,6 +585,18 @@ pub(super) fn draw_table(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str, 
                 &h.h_cpu,
                 graph::Opts { top: 100.0, color: ColorBy::Value, grad: cx.th.cpu, baseline: Some(cx.th.inactive_fg), ..graph::Opts::default() },
             );
+            let kind = GraphKind::FleetTableCpu(h.idx);
+            if let Some(gz) = graphs.as_deref_mut() {
+                gz.add(x, y, sw, 1, kind);
+            }
+            if let Some(hcol) = hover.and_then(|hv| hv.col_for(kind, sw)) {
+                graph::draw_crosshair(s, x, y, 1, hcol, cx.th.hi_fg, cx.o.graph_symbol);
+                if head {
+                    let (last_t, iv_ms) = h.hover_time_anchor();
+                    let host_lbl = h.label(cx.privacy);
+                    btop::hover::draw_fleet_table_hover(cx, s, x, w.saturating_sub(x), sw, hcol, &host_lbl, last_t, iv_ms, &h.h_cpu);
+                }
+            }
         }
         if let Some(ht) = hits.as_deref_mut() {
             ht.add(0, y, w, 1, Act::Host(h.idx));
@@ -1075,21 +1097,21 @@ mod tests {
         }
         let mut s = Screen::default();
         s.resize(120, 40);
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None);
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
         assert!(f.table_on);
         assert!(line(&s, 0).contains("host") && line(&s, 0).contains("cpu"), "{}", all(&s));
         // v: the cards (they scroll), v again: back to choosing by size
         assert!(f.on_key(b'v'));
         assert_eq!(f.layout, Layout::Cards);
         s.clear();
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None);
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
         assert!(!f.table_on && f.grid.scrolls());
         f.on_key(b'v');
         assert_eq!(f.layout, Layout::Auto);
         // a filter that leaves few hosts: cards again
         f.filter = "host-0".into();
         s.clear();
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None);
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
         assert!(!f.table_on, "{}", all(&s));
     }
 
@@ -1111,7 +1133,7 @@ mod tests {
             s.clear();
             s.clipped = 0;
             let mut hits = Hits::default();
-            draw(&mut f, &Ctx::DEFAULT, &mut s, "", Some(&mut hits));
+            draw(&mut f, &Ctx::DEFAULT, &mut s, "", Some(&mut hits), None, None);
             assert_eq!(s.clipped, 0, "{w}x{h}");
             if h >= 3 && w >= 40 {
                 let txt = all(&s);
@@ -1132,7 +1154,7 @@ mod tests {
         s.resize(80, 24);
         assert!(f.nav(Nav::End));
         s.clear();
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None);
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
         assert!(line(&s, 23).contains("▲") && !line(&s, 23).contains("▼"), "{}", all(&s));
         assert!(!f.nav(Nav::Down));
     }
@@ -1238,7 +1260,7 @@ mod tests {
             s.resize(w, h);
             s.clear();
             s.clipped = 0;
-            draw(&mut f, &Ctx::DEFAULT, &mut s, "", None);
+            draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
             assert_eq!(s.clipped, 0, "{w}x{h}");
             if h >= 6 && w >= 40 {
                 let txt = all(&s);
@@ -1257,7 +1279,7 @@ mod tests {
         assert_eq!(f.period_days(), 7);
         s.resize(120, 40);
         s.clear();
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None);
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
         assert!(line(&s, 0).contains("last 7 days") && !line(&s, 2).contains("30.0"), "{}", all(&s));
         f.on_key(b'd');
         f.on_key(b'd');
