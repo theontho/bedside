@@ -25,7 +25,9 @@ bedside summary --since 7d [--json] [--tz Z]      avg/p5/p50/p95/max, time above
                                                   cpu/load1/mem.used by local hour of day
 bedside ports [--json] [--env A,B]                listening TCP and UDP sockets and their processes
 bedside export --since 2h [--until T] [--step 1m] [--metrics a,b] [--wall] [--tz Z] --csv
-bedside fsck                                      verify every chunk (CRC and decode)
+bedside fsck [--repair]                           verify every chunk (CRC and decode); --repair: move
+                                                  damaged ones aside (.vch.bad) and rebuild rollups from
+                                                  finer data (the daemon must be stopped)
 bedside connect --stdio                           the local daemon's protocol on stdin/stdout
 bedside token add NAME | list | revoke NAME       API client tokens (docs/SECURITY.md)
 bedside import-btop [--from PATH] [--theme T] [--dry-run]
