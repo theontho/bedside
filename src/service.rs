@@ -686,6 +686,7 @@ mod tests {
         let text = steps.iter().find_map(|s| if let Step::Write(_, t) = s { Some(t) } else { None }).unwrap();
         assert!(text.contains("<string>/opt/bedside bin/bedside</string>"), "{text}");
         assert!(text.contains("<string>/home/mac/Library/Logs/bedside.log</string>"), "{text}");
+        assert!(text.contains("<string>daemon</string>\n\t\t<string>--log</string>\n\t\t<string>/home/mac/Library/Logs/bedside.log</string>\n"), "{text}");
         assert!(!text.contains("@HOME@"));
         let cmds: Vec<String> = steps.iter().map(describe).collect();
         assert_eq!(

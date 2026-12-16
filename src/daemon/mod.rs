@@ -531,6 +531,7 @@ impl<'a> Daemon<'a> {
         let mut next_ns = sys::now_ns().div_euclid(iv) * iv + iv;
         let mut pfds: Vec<crate::sys::PollFd> = Vec::new();
         while !stopping() {
+            sys::log_tend();
             if RELOAD.swap(false, Ordering::AcqRel) {
                 match self.reload() {
                     Ok(m) => elog!("{m}"),
@@ -549,7 +550,7 @@ impl<'a> Daemon<'a> {
                 let t = next_ns.div_euclid(1_000_000_000) as i64;
                 self.sample_ms = (next_ns.rem_euclid(1_000_000_000) / 1_000_000) as u16;
                 if let Err(e) = self.tick(t) {
-                    elog!("tick failed: {e}");
+                    elog!("storing a sample failed: {e}");
                 }
                 next_ns += iv;
                 let behind = sys::now_ns() - next_ns;
@@ -629,7 +630,9 @@ impl<'a> Daemon<'a> {
         if self.sample.vals.len() < self.reg.count() {
             self.sample.vals.resize(self.reg.count(), MISSING);
         }
-        self.store_sample(t)?;
+        // a store that fails does not stop what follows: the live stream,
+        // events, the listeners, the token check
+        let stored = self.store_sample(t);
         self.sample_ns_total += sys::mono_ns() - t0;
         self.ticks += 1;
         #[cfg(feature = "storage")]
@@ -697,7 +700,7 @@ impl<'a> Daemon<'a> {
         self.dir_buf = dir;
         self.live_buf = live;
         self.clients.retain(|c| !c.dead);
-        Ok(())
+        stored
     }
 
     /// Append the sample to the store. Under a second the raw tier has one
@@ -780,6 +783,7 @@ pub fn main(cfg: &Config) -> io::Result<()> {
 
 pub fn run_with_ready(cfg: &Config, on_ready: impl FnOnce()) -> io::Result<()> {
     install_signals();
+    sys::log_collapse();
     let mut d = Daemon::new(cfg).inspect_err(|e| {
         if e.kind() == ErrorKind::AddrInUse {
             elog!("another daemon already uses {}", cfg.data_dir.display());

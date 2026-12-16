@@ -8,6 +8,8 @@
 	<array>
 		<string>@HOME@/.local/bin/bedside</string>
 		<string>daemon</string>
+		<string>--log</string>
+		<string>@HOME@/Library/Logs/bedside.log</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
