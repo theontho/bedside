@@ -520,6 +520,16 @@ fn is_plain_host_slice(relpath: &str) -> bool {
     matches!(first, "init.scope" | "system.slice" | "user.slice" | "app.slice")
 }
 
+/// The standard marks of a container: `/.dockerenv`, `/run/.containerenv`,
+/// `/run/systemd/container`, or a `container=<val>` entry in PID 1's
+/// environment.
+pub fn has_container_marker(fs_root: &Path, proc_root: &Path) -> bool {
+    fs_root.join(".dockerenv").exists()
+        || fs_root.join("run/.containerenv").exists()
+        || std::fs::read_to_string(fs_root.join("run/systemd/container")).ok().is_some_and(|s| !s.trim().is_empty())
+        || std::fs::read(proc_root.join("1/environ")).ok().is_some_and(|b| has_container_env_var(&b))
+}
+
 /// Detect whether the process is running inside a Linux container and, if so,
 /// return the container's cgroup v2 ancestor chain (leaf first, ending at
 /// `cgroup_root`).
@@ -583,12 +593,8 @@ pub fn detect_container_cgroup(fs_root: &Path, proc_root: &Path, cgroup_root: &P
         return Some(chain);
     }
 
-    // Signal 3: Standard container markers (`/.dockerenv`, `/run/.containerenv`,
-    // `/run/systemd/container`, or PID 1 `container=<val>` environment entry).
-    let has_marker = fs_root.join(".dockerenv").exists()
-        || fs_root.join("run/.containerenv").exists()
-        || std::fs::read_to_string(fs_root.join("run/systemd/container")).ok().is_some_and(|s| !s.trim().is_empty())
-        || std::fs::read(proc_root.join("1/environ")).ok().is_some_and(|b| has_container_env_var(&b));
+    // Signal 3: the standard container markers.
+    let has_marker = has_container_marker(fs_root, proc_root);
 
     if has_marker {
         if pid1_contains_self
@@ -884,6 +890,8 @@ pub struct ContainerCgroup {
     f_cpuset_eff: Option<File>,
     limits: CgroupLimits,
     cpu_prev: Option<parse::CpuStat>,
+    /// only cgroup v1 (or a hybrid of the two) is mounted: no limit is read
+    pub v1: bool,
 }
 
 impl ContainerCgroup {
@@ -906,6 +914,8 @@ impl ContainerCgroup {
             f_cpuset_eff: open_file(&leaf.join("cpuset.cpus.effective")),
             limits: CgroupLimits::default(),
             cpu_prev: None,
+            // every v2 mount has the file at its root
+            v1: !cgroup_root.join("cgroup.controllers").exists(),
         };
         cg.refresh_limits();
         Some(cg)
@@ -1075,6 +1085,20 @@ mod tests {
         assert_eq!(format_cpu_quota(0.25), "0.25");
         assert_eq!(format_cpu_quota(1.333_333), "1.33");
         assert_eq!(format_cpu_quota(0.005), "0.005");
+    }
+
+    #[test]
+    fn a_container_with_only_cgroup_v1_is_noted() {
+        let tmp = crate::store::TmpDir::new("cg-v1");
+        let (fs, proc, cg) = (tmp.0.join("fs"), tmp.0.join("proc"), tmp.0.join("cgroup"));
+        put(&fs, ".dockerenv", "");
+        put(&proc, "1/cgroup", "2:memory:/docker/abc\n1:cpu,cpuacct:/docker/abc\n");
+        put(&cg, "memory/memory.limit_in_bytes", "1073741824\n");
+        let found = ContainerCgroup::detect_at(&fs, &proc, &cg).unwrap();
+        assert!(found.v1);
+        assert_eq!(found.limits(), CgroupLimits::default());
+        put(&cg, "cgroup.controllers", "cpu memory\n");
+        assert!(!ContainerCgroup::detect_at(&fs, &proc, &cg).unwrap().v1);
     }
 
     #[test]

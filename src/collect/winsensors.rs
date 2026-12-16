@@ -17,6 +17,9 @@ use crate::sensors::{self, Battery};
 pub(crate) const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
 /// `STORAGE_QUERY_TYPE::PropertyStandardQuery`.
 pub(crate) const STORAGE_PROPERTY_STANDARD_QUERY: u32 = 0;
+/// `STORAGE_PROPERTY_ID::StorageDeviceProperty`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const STORAGE_DEVICE_PROPERTY: u32 = 0;
 /// `STORAGE_PROPERTY_ID::StorageDeviceTemperatureProperty` (52 in `winioctl.h`).
 pub(crate) const STORAGE_DEVICE_TEMPERATURE_PROPERTY: u32 = 52;
 /// `STORAGE_TEMPERATURE_VALUE_NOT_REPORTED` (`0x8000` as signed `i16`).
@@ -31,6 +34,72 @@ pub(crate) struct StoragePropertyQuery {
     pub property_id: u32,
     pub query_type: u32,
     pub additional_parameters: [u8; 1],
+}
+
+/// Whether the `STORAGE_DEVICE_DESCRIPTOR` in `bytes` is of a disk people
+/// unplug: on USB, IEEE 1394, SD or MMC (`STORAGE_BUS_TYPE`, at offset 28).
+pub(crate) fn unpluggable(bytes: &[u8]) -> bool {
+    let bus = bytes.get(28..32).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    matches!(bus, Some(4 | 7 | 12 | 13))
+}
+
+/// The kind (`if.<name>`) of a Windows interface other than Tailscale's:
+/// physical adapters, and the tunnels of VPN programs once used. Filter
+/// drivers, virtual switches and other software adapters are None.
+/// `ty` is the IANA interface type and `desc` the driver's description.
+pub(crate) fn net_kind(hw: bool, filter: bool, ty: u32, desc: &str, octets: u64) -> Option<&'static str> {
+    if filter {
+        return None;
+    }
+    if hw {
+        match ty {
+            71 => return Some("wifi"),
+            // Ethernet, and mobile broadband (GSM, CDMA)
+            6 | 243 | 244 => return Some("ether"),
+            _ => {}
+        }
+    }
+    let d = desc.to_ascii_lowercase();
+    let tunnel = match ty {
+        // TAP-Windows calls itself Ethernet
+        6 => d.starts_with("tap-"),
+        // IF_TYPE_PROP_VIRTUAL: Wintun's, WireGuard's, OpenVPN's data channel
+        53 => ["wintun", "wireguard", "openvpn", "tunnel", "vpn"].iter().any(|w| d.contains(w)),
+        _ => false,
+    };
+    (tunnel && octets > 0).then_some("vpn")
+}
+
+/// Several batteries as one: capacities and rates added up, the charge
+/// weighted by capacity.
+pub(crate) fn combine_batteries(mut all: Vec<Battery>, ps: Option<SystemPowerFallback>) -> Option<Battery> {
+    if all.len() < 2 {
+        return all.pop();
+    }
+    let sum = |f: fn(&Battery) -> Option<f64>| all.iter().map(f).collect::<Option<Vec<f64>>>().map(|v| v.iter().sum::<f64>());
+    let max = |f: fn(&Battery) -> Option<f64>| all.iter().filter_map(f).fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.max(v))));
+    let (full_wh, design_wh) = (sum(|b| b.full_wh).filter(|&w| w > 0.0), sum(|b| b.design_wh).filter(|&w| w > 0.0));
+    let left_wh = sum(|b| Some(b.full_wh? * b.pct? / 100.0));
+    let mean = sum(|b| b.pct).map(|p| p / all.len() as f64);
+    let mut b = Battery {
+        pct: left_wh.zip(full_wh).map(|(l, f)| (100.0 * l / f).clamp(0.0, 100.0)).or(mean).or(ps.filter(|p| p.life_pct <= 100).map(|p| f64::from(p.life_pct))),
+        // one at work says what the machine does; the others wait their turn
+        state: ["discharging", "charging"].into_iter().find(|s| all.iter().any(|b| b.state == *s)).unwrap_or(all[0].state),
+        cycles: max(|b| b.cycles),
+        health: full_wh.zip(design_wh).map(|(f, d)| 100.0 * f / d).filter(|&h| h <= 200.0),
+        full_wh,
+        design_wh,
+        watts: sum(|b| b.watts),
+        temp: max(|b| b.temp),
+        ..Battery::default()
+    };
+    // a battery's own estimate covers itself alone
+    let secs = ps.filter(|p| p.ac_line == 0 && p.life_secs > 0 && p.life_secs != u32::MAX).map(|p| f64::from(p.life_secs));
+    b.minutes = secs.map(|s| s / 60.0).or_else(|| {
+        let (w, left, full) = (b.watts.filter(|w| w.abs() > 0.05)?, left_wh?, full_wh?);
+        Some(60.0 * (if w < 0.0 { left } else { (full - left).max(0.0) }) / w.abs())
+    });
+    Some(b)
 }
 
 /// `STORAGE_TEMPERATURE_INFO` from `winioctl.h`.
@@ -824,6 +893,27 @@ mod imp {
         query_drive_temps_into(h, &mut out).then_some(out)
     }
 
+    /// Whether the disk behind `h` is one people unplug (`unpluggable`).
+    pub(crate) fn on_removable_bus(h: HANDLE) -> bool {
+        let mut query = StoragePropertyQuery { property_id: STORAGE_DEVICE_PROPERTY, query_type: STORAGE_PROPERTY_STANDARD_QUERY, additional_parameters: [0] };
+        let mut buf = [0u8; 1024];
+        let mut ret = 0u32;
+        // SAFETY: query and buf are valid buffers of the passed sizes.
+        let ok = unsafe {
+            DeviceIoControl(
+                h,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                (&mut query as *mut StoragePropertyQuery).cast(),
+                std::mem::size_of::<StoragePropertyQuery>() as u32,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut ret,
+                std::ptr::null_mut(),
+            )
+        };
+        ok != 0 && unpluggable(&buf[..(ret as usize).min(buf.len())])
+    }
+
     /// Query `NtQuerySystemInformation(SystemPerformanceInformation)` for
     /// hard page fault and pagefile write counters (no administrator rights).
     pub(crate) fn query_sys_perf_info(buf: &mut Vec<u64>) -> Option<SysPerfCounters> {
@@ -1148,30 +1238,34 @@ mod imp {
     /// Dynamically loaded `setupapi.dll` reader for unprivileged
     /// `IOCTL_BATTERY_QUERY_INFORMATION` / `IOCTL_BATTERY_QUERY_STATUS` details.
     ///
-    /// Keeps the discovered system battery device handle and static
+    /// Keeps the discovered system batteries' handles and static
     /// `BatteryInformation` cached across samples so 10 s ticks and 2 s
     /// sensors-panel refreshes avoid repeating SetupAPI PnP enumeration and
-    /// `CreateFileW` / `CloseHandle`.
+    /// `CreateFileW` / `CloseHandle`; they are looked for anew once a minute.
     pub(crate) struct WinBatteryReader {
         dll: HMODULE,
         fns: Option<SetupApiFns>,
         dll_missing: bool,
-        handle: Option<Handle>,
+        cells: Vec<Cell>,
+    }
+
+    /// One open battery device.
+    struct Cell {
+        handle: Handle,
         tag: u32,
         info: Option<BatteryInformation>,
-        info_dirty: bool,
         temp_supported: Option<bool>,
     }
 
     impl Default for WinBatteryReader {
         fn default() -> Self {
-            Self { dll: std::ptr::null_mut(), fns: None, dll_missing: false, handle: None, tag: 0, info: None, info_dirty: false, temp_supported: None }
+            Self { dll: std::ptr::null_mut(), fns: None, dll_missing: false, cells: Vec::new() }
         }
     }
 
     impl Drop for WinBatteryReader {
         fn drop(&mut self) {
-            self.handle = None;
+            self.cells.clear();
             if !self.dll.is_null() {
                 // SAFETY: dll came from LoadLibraryExW.
                 unsafe { FreeLibrary(self.dll) };
@@ -1181,22 +1275,10 @@ mod imp {
     }
 
     impl WinBatteryReader {
-        /// Mark cached static battery metadata (`full_charged_capacity`,
-        /// `cycle_count`) and temperature-support probe for refresh on the
-        /// next read (called on 60 s rescan).
+        /// Look for the batteries again at the next read, with their static
+        /// metadata (called on the 60 s rescan).
         pub(crate) fn refresh_info(&mut self) {
-            self.info_dirty = true;
-            if self.temp_supported == Some(false) {
-                self.temp_supported = None;
-            }
-        }
-
-        fn clear_cached(&mut self) {
-            self.handle = None;
-            self.tag = 0;
-            self.info = None;
-            self.info_dirty = false;
-            self.temp_supported = None;
+            self.cells.clear();
         }
 
         fn ensure_dll(&mut self) -> Option<SetupApiFns> {
@@ -1247,12 +1329,12 @@ mod imp {
         }
 
         fn read_ioctl(&mut self, ps: Option<SystemPowerFallback>) -> Option<Battery> {
-            // Fast path: reuse the open battery device handle without SetupAPI enumeration.
-            if self.handle.is_some() {
-                if let Some(b) = self.read_cached_handle(ps) {
-                    return Some(b);
+            // Fast path: reuse the open battery device handles without SetupAPI enumeration.
+            if !self.cells.is_empty() {
+                if let Some(all) = self.cells.iter_mut().map(|c| c.read(ps)).collect::<Option<Vec<_>>>() {
+                    return combine_batteries(all, ps);
                 }
-                self.clear_cached();
+                self.cells.clear();
             }
 
             let fns = self.ensure_dll()?;
@@ -1265,6 +1347,7 @@ mod imp {
 
             let mut stack_buf = [0u64; 128];
             let mut heap_buf: Vec<u64> = Vec::new();
+            let mut all = Vec::new();
             for idx in 0..8u32 {
                 let mut did = SpDeviceInterfaceData { cb_size: std::mem::size_of::<SpDeviceInterfaceData>() as u32, ..Default::default() };
                 // SAFETY: hdev is valid; did carries its cbSize.
@@ -1300,30 +1383,24 @@ mod imp {
                 if raw_h == INVALID_HANDLE_VALUE {
                     continue;
                 }
-                self.handle = Some(Handle(raw_h));
-                self.tag = 0;
-                self.info = None;
-                self.info_dirty = true;
-                self.temp_supported = None;
-                if let Some(b) = self.read_cached_handle(ps) {
-                    return Some(b);
+                let mut cell = Cell { handle: Handle(raw_h), tag: 0, info: None, temp_supported: None };
+                if let Some(b) = cell.read(ps) {
+                    all.push(b);
+                    self.cells.push(cell);
                 }
-                self.clear_cached();
             }
-            None
+            combine_batteries(all, ps)
         }
+    }
 
-        fn read_cached_handle(&mut self, ps: Option<SystemPowerFallback>) -> Option<Battery> {
-            let h = self.handle.as_ref()?.0;
+    impl Cell {
+        fn read(&mut self, ps: Option<SystemPowerFallback>) -> Option<Battery> {
+            let h = self.handle.0;
             let tag = query_battery_tag(h)?;
-            if tag != self.tag || self.info.is_none() || self.info_dirty {
-                let info = query_battery_info(h, tag)?;
-                if tag != self.tag {
-                    self.temp_supported = None;
-                }
+            if tag != self.tag || self.info.is_none() {
+                self.info = Some(query_battery_info(h, tag)?);
+                self.temp_supported = None;
                 self.tag = tag;
-                self.info = Some(info);
-                self.info_dirty = false;
             }
             let info = self.info.as_ref()?;
             let status = query_battery_status(h, tag);
@@ -1412,7 +1489,40 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub(crate) use imp::{WinBatteryReader, WinWifi, query_drive_temps, query_drive_temps_into, query_sys_perf_info};
+pub(crate) use imp::{WinBatteryReader, WinWifi, on_removable_bus, query_drive_temps, query_drive_temps_into, query_sys_perf_info};
+
+// ---------------------------------------------------------------- account names
+
+/// How long a SID that had no name is not looked up again.
+const ACCOUNT_RETRY_NS: u64 = 600_000_000_000;
+
+/// Account names by SID. A lookup that fails is remembered too: for a domain
+/// account with no domain controller in reach it blocks for seconds.
+pub(crate) struct AccountNames(Vec<(Vec<u8>, Result<String, u64>)>);
+
+impl AccountNames {
+    pub(crate) const fn new() -> Self {
+        AccountNames(Vec::new())
+    }
+
+    /// The name of `sid`, from `lookup` the first time and, after a failure,
+    /// again once ACCOUNT_RETRY_NS have passed.
+    pub(crate) fn get(&mut self, sid: &[u8], now_ns: u64, lookup: impl FnOnce() -> Option<String>) -> Option<String> {
+        if let Some(i) = self.0.iter().position(|(k, _)| k == sid) {
+            match &self.0[i].1 {
+                Ok(name) => return Some(name.clone()),
+                Err(failed) if now_ns.saturating_sub(*failed) < ACCOUNT_RETRY_NS => return None,
+                Err(_) => drop(self.0.swap_remove(i)),
+            }
+        }
+        let r = lookup();
+        if self.0.len() >= 64 {
+            self.0.clear();
+        }
+        self.0.push((sid.to_vec(), r.clone().ok_or(now_ns)));
+        r
+    }
+}
 
 // ---------------------------------------------------------------- tests
 
@@ -1438,6 +1548,70 @@ mod tests {
             buf.extend_from_slice(&[0u8; 8]);
         }
         buf
+    }
+
+    #[test]
+    fn two_batteries_are_added_up() {
+        let cell = |cap: u32, full: u32, design: u32, rate: i32, state: u32| {
+            let info =
+                BatteryInformation { capabilities: 0, full_charged_capacity: full, designed_capacity: design, cycle_count: full / 100, ..Default::default() };
+            let status = BatteryStatus { power_state: state, capacity: cap, voltage: 12_000, rate };
+            build_battery(Some(&info), Some(&status), None, None, None).unwrap()
+        };
+        // a ThinkPad: the internal battery rests while the other discharges
+        let (a, b) = (cell(20_000, 20_000, 25_000, 0, 0), cell(10_000, 40_000, 50_000, -15_000, BATTERY_DISCHARGING));
+        let one = combine_batteries(vec![b.clone()], None).unwrap();
+        assert_eq!((one.pct, one.watts), (Some(25.0), Some(-15.0)));
+        let both = combine_batteries(vec![a, b], None).unwrap();
+        assert_eq!((both.pct, both.watts, both.state, both.full_wh), (Some(50.0), Some(-15.0), "discharging", Some(60.0)));
+        assert_eq!((both.health, both.cycles, both.minutes), (Some(80.0), Some(400.0), Some(120.0)));
+        assert!(combine_batteries(Vec::new(), None).is_none());
+    }
+
+    #[test]
+    fn windows_interface_kinds() {
+        for (hw, filter, ty, desc, octets, want) in [
+            (true, false, 6, "Intel(R) Ethernet", 0, Some("ether")),
+            (true, false, 71, "Intel(R) Wi-Fi 6E", 0, Some("wifi")),
+            (true, false, 243, "Quectel Mobile Broadband", 0, Some("ether")),
+            (true, true, 6, "Intel(R) Ethernet-WFP Filter", 9, None),
+            (false, false, 53, "Wintun Userspace Tunnel", 10, Some("vpn")),
+            (false, false, 53, "WireGuard Tunnel", 10, Some("vpn")),
+            (false, false, 53, "WireGuard Tunnel", 0, None),
+            (false, false, 6, "TAP-Windows Adapter V9", 10, Some("vpn")),
+            (true, false, 53, "OpenVPN Data Channel Offload", 10, Some("vpn")),
+            (false, false, 6, "Hyper-V Virtual Ethernet Adapter", 10, None),
+            (false, false, 131, "Microsoft Teredo Tunneling Adapter", 10, None),
+            (false, false, 53, "Microsoft Wi-Fi Direct Virtual Adapter", 10, None),
+        ] {
+            assert_eq!(net_kind(hw, filter, ty, desc, octets), want, "{desc}");
+        }
+    }
+
+    #[test]
+    fn disks_people_unplug() {
+        let on = |bus: u32| {
+            let mut d = [0u8; 40];
+            d[28..32].copy_from_slice(&bus.to_le_bytes());
+            unpluggable(&d)
+        };
+        assert!(on(7) && on(4) && on(12) && on(13));
+        assert!(!on(11) && !on(17) && !on(0) && !unpluggable(&[7; 8]));
+    }
+
+    #[test]
+    fn a_failed_account_lookup_is_not_repeated_at_once() {
+        const S: u64 = 1_000_000_000;
+        let mut a = AccountNames::new();
+        assert_eq!(a.get(b"x", S, || Some("dev".into())).as_deref(), Some("dev"));
+        assert_eq!(a.get(b"x", 2 * S, || unreachable!()).as_deref(), Some("dev"));
+        assert_eq!(a.get(b"d", S, || None), None);
+        assert_eq!(a.get(b"d", 600 * S, || unreachable!()), None);
+        assert_eq!(a.get(b"d", 601 * S, || Some("me".into())).as_deref(), Some("me"));
+        for i in 0..200u8 {
+            let _ = a.get(&[i], S, || None);
+        }
+        assert!(a.0.len() <= 64);
     }
 
     #[test]

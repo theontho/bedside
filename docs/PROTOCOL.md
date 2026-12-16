@@ -774,8 +774,8 @@ battery  State  (empty unit)  charging        text value
 ```
 
 Groups: `cpu`, `gpu`, `soc`, `memory`, `drives`, `battery`, `fans`, `board`,
-`power`, `other`, `voltage`, `current` (clients sort unknown groups last).
-Units: `C`, `rpm`, `V`, `A`, `W`, `%`, `mAh`, `Wh`, `min`, `cycles`, `ago`
+`power`, `other`, `voltage`, `current`, `frequency` (clients sort unknown
+groups last). Units: `C`, `MHz`, `rpm`, `V`, `A`, `W`, `%`, `mAh`, `Wh`, `min`, `cycles`, `ago`
 (seconds since an alarm was last seen, 0 while it is on), or empty for a
 text value. `max` is a meter's upper bound when known (critical
 temperature, fan maximum, design capacity, 100 for percentages).
@@ -797,7 +797,8 @@ Sources:
   On Jetson AGX Orin, the three INA3221 module inputs also appear in
   `power` (watts), and `pwm_tach/rpm` in `fans`. Linux falls back to the
   `cpu-thermal` zone without CPU hwmon, and to `gpu-thermal` when the Orin
-  GPU has no NVML temperature.
+  GPU has no NVML temperature. `frequency` has each CPU's current clock
+  (`cpu0`, `cpu1`, ...; not stored).
   On a Raspberry Pi, `power` `Under-voltage`: the firmware alarm
   (`rpi_volt` `in0_lcrit_alarm`) as `ago` 0 while it is on, the seconds
   since the daemon last saw it, or the text `no` when it has not seen it
@@ -944,7 +945,10 @@ as a generic error:
 | `container` | `1` | Linux: `1` when the daemon detected a container environment (Docker, Kubernetes, Podman, LXC); absent on bare-metal and VM hosts |
 | `cgroup.cpu_quota` | `1.5` | Linux containers: tightest effective cgroup v2 CPU limit in cores (`cpu.max` / `cpuset.cpus.effective`) when strictly below `cores`; absent when unlimited or outside a container |
 | `cgroup.mem_limit` | `2147483648` | Linux containers: tightest effective cgroup v2 `memory.max` in bytes when strictly below host physical RAM; absent when unlimited or outside a container |
-| `if.<name>` | `if.eth0=ether` | interface kind: `ether`, `wifi`, `tailscale` or `vpn` (WireGuard) |
+| `if.<name>` | `if.eth0=ether` | interface kind: `ether`, `wifi`, `tailscale`, `vpn` (another tunnel: WireGuard, OpenVPN, a macOS `utunN` with an IPv4 address) or `virtual` (a Linux bridge, bond or VLAN). The traffic of the last three is also counted on a physical interface: leave them out of totals |
+| `gpu_id.<p>` | `gpu_id.g0=0000:01:00.0` | the PCI address of a GPU (NVIDIA; AMD and Intel on Linux), which tells two of one model apart and stays the same when its number does not |
+| `truncated` | `disks,interfaces` | what the machine has more of than bedside records (also logged); absent when everything fits |
+| `note.cgroup` | text | Linux: this container has only cgroup v1, whose limits are not read |
 | `fs.<label>` | `fs.root=/` | mount point of filesystem series `fs.<label>.used`, `.size` and `.avail` (see [Series](#series)); labels hold only letters, digits, `_` and `-` |
 | `fs.<label>.dev` | `fs.nas.dev=sdb,sdc,sdd` | block devices (`d.<d>` series) under the filesystem: the disk of a partition, the slaves of a dm/md device, the member disks of a ZFS pool (Linux) |
 | `home_fs` | `home_fs=root` | label of the filesystem that holds the daemon user's home directory (absent when it is none of the `fs.<label>`) |
@@ -1008,6 +1012,9 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 |--------|------|-------|-------|
 | `cpu` | % | 10 | busy, all CPUs (in a CPU-constrained Linux container, normalized to the effective cgroup v2 CPU quota from `cpu.stat`) |
 | `cpu.usr`, `cpu.sys`, `cpu.iow`, `cpu.nice` | % | 1 | split (`iow` Linux only) |
+| `cpu.irq` | % | 10 | Linux: time in hardware and software interrupts (every 30 s; part of `cpu.sys`) |
+| `cpu.steal` | % | 10 | Linux: time the hypervisor gave to other machines (every 30 s; from the first time there is any) |
+| `ctxt`, `intr` | /s | 1 | Linux: context switches and interrupts (every 30 s; 2 significant digits) |
 | `cpu.e`, `cpu.p` | % | 1 | Apple efficiency / performance clusters |
 | `c.N` | % | 1 | per logical CPU |
 | `cpu.max` | % | 10 | busiest logical CPU (single-thread saturation the average hides) |
@@ -1019,7 +1026,9 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `psi.cpu`, `psi.mem`, `psi.io` (+ `.f` for "full") | % | 1 | share of the interval stalled, from PSI totals |
 | `stall.cpu`, `stall.mem`, `stall.io` (+ `.f`) | ms/s | 1 | the same stall time as milliseconds per second (10× the resolution of `psi.*`; Linux) |
 | `mem.total`, `mem.avail`, `mem.used`, `mem.cache` | MiB | 1 | macOS `used` = app + wired + compressed; in a memory-constrained Linux container, derived from cgroup v2 `memory.max`, `memory.current` and `memory.stat` (`used` = `current − inactive_file`, `avail` = `total − used`) |
-| `mem.app`, `mem.wired`, `mem.free` | MiB | 1 | Linux and Windows; on Linux `wired` = SUnreclaim + KernelStack + PageTables + Percpu, `free` = MemFree, `app` = total − available − wired − `zram.mem` (≥ 0) |
+| `mem.app`, `mem.wired`, `mem.free` | MiB | 1 | all three systems; on Linux `wired` = SUnreclaim + KernelStack + PageTables + Percpu, `free` = MemFree, `app` = total − available − wired − `zram.mem` (≥ 0) |
+| `mem.dirty`, `mem.wback`, `mem.slab` | MiB | 1 | Linux: data waiting to be written, data being written, and kernel slab caches (every 30 s) |
+| `mem.huge`, `mem.hugefree` | MiB | 1 | Linux: memory set aside for huge pages, and the part not in use (every 30 s; only where some is) |
 | `mem.comp` | MiB | 1 | macOS compressor; on Linux the compressed size is `zram.mem` |
 | `mem.comp.orig` | MiB | 1 | macOS: what the compressor holds, uncompressed (`total_uncompressed_pages_in_compressor`); the Linux analogue is `zram.orig` |
 | `mem.press` | | 1 | macOS memory-pressure level: 1 normal, 2 warn, 4 critical (`kern.memorystatus_vm_pressure_level`) |
@@ -1033,11 +1042,18 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `fs.<label>.size` | MiB | 1 | filesystem size (labels and mount points in the info, `fs.<label>`) |
 | `fs.<label>.avail` | MiB | 1 | space available to unprivileged users (`statfs` `f_bavail`, Windows `GetDiskFreeSpaceEx`) |
 | `fs.<label>.used` | MiB | 1 | size − avail: what users cannot write any more, so used + avail = size as `df` shows it. It counts blocks reserved for root, and space shared by other datasets or volumes of a ZFS pool or APFS container (a pool's size is its datasets' used plus its free space) |
+| `fs.<label>.iused`, `fs.<label>.itotal` | | 1 | Linux: inodes in use and in all (every 30 s); absent where they are made on demand (btrfs, ZFS, FAT) |
 | `d.<d>.r`, `d.<d>.w` | KiB/s | 1 | 2 significant digits |
 | `d.<d>.u` | % | 1 | busy time |
-| `n.<if>.rx`, `n.<if>.tx` | KiB/s | 1 | 2 significant digits; physical interfaces plus Tailscale and WireGuard (Linux), Wi-Fi/Ethernet/Tailscale (macOS); loopback, veth, docker and bridges are skipped |
+| `d.<d>.rio`, `d.<d>.wio` | /s | 10 | Linux: read and write requests completed (30 s averages) |
+| `d.<d>.await` | ms | 100 | Linux: mean time a request took, queue included (30 s averages; missing when there was none) |
+| `n.<if>.rx`, `n.<if>.tx` | KiB/s | 1 | 2 significant digits; physical interfaces, Tailscale and other tunnels, and on Linux bridges, bonds and VLANs. Tunnels other than Tailscale, and bridges, bonds and VLANs, are added once they are up and have carried traffic. Skipped: loopback, veth pairs, the taps of virtual machines. Inside a container its own end (`eth0`) is recorded as `ether` |
+| `n.<if>.rxpk`, `n.<if>.txpk` | /s | 100 | Linux, `ether` and `wifi`: packets (30 s averages) |
+| `n.<if>.rxerr`, `.txerr`, `.rxdrop`, `.txdrop` | /s | 100 | Linux, `ether` and `wifi`: errors and dropped packets (30 s averages) |
+| `tcp.estab` | | 1 | Linux: established TCP connections (every 30 s) |
+| `tcp.retrans`, `tcp.active`, `tcp.passive` | /s | 100 | Linux: TCP segments sent again, connections opened and connections accepted (30 s averages) |
 | `n.<if>.rxtot`, `n.<if>.txtot` | MiB | 1 | bytes received / sent since the interface came up (normally boot) |
-| `t.cpu`, `t.nvmeN`, `t.<d>`, `t.ssd`, `t.batt` | °C | 1 | |
+| `t.cpu`, `t.nvmeN`, `t.<d>`, `t.ssd`, `t.batt` | °C | 1 | on Linux a second processor package is `t.cpu1`, and so on; a spinning disk doing no I/O is read every 30 minutes, not to keep it from standby |
 | `t.c.N` | °C | 1 | per logical CPU: Linux Intel coretemp "Core K" (every 5 s; absent on AMD k10temp), macOS Apple Silicon M1 SMC core keys / M2+ IOHID MTR sensors (every 10 s) |
 | `gN.u`, `gN.mu` | % | 1 | NVIDIA GPU / memory controller utilization; also Windows DXGI/D3DKMT GPUs (`gN.u`) and Intel Mac / eGPU `IOAccelerator` (`gN.u` when Apple Silicon `IOReport`/`AGXAccelerator` is absent). On [Jetson](METRICS.md#jetson-gpu-load), `gN.u` falls back to sysfs `load` (0–1000, rounded to whole percent). Without NVML, only `g0.u` is supplied by this fallback |
 | `gN.mem`, `gN.memt` | MiB | 1 | VRAM used / total (NVIDIA NVML, Windows DXGI/D3DKMT, or Intel Mac / eGPU `IOAccelerator` `PerformanceStatistics`) |
@@ -1047,7 +1063,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `gN.sm`, `gN.mclk` | MHz | 1 | clocks |
 | `gN.thr` | | 1 | NVML clock-event-reason bitmask |
 | `gN.fan`, `gN.ps` | %, P-state | 1 | every 10 s |
-| `gN.enc`, `gN.dec` | % | 1 | NVENC / NVDEC utilization |
+| `gN.enc`, `gN.dec` | % | 1 | NVENC / NVDEC utilization (every 10 s) |
 | `aN.u` | % | 1 | AMD busy |
 | `aN.vram`, `aN.vramt`, `aN.gtt`, `aN.gttt` | MiB | 1 | |
 | `aN.pw` | W | 10 | discrete AMD power (an APU's graphics power is `p.apu.gfx`) |
@@ -1068,21 +1084,28 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `p.pkg`, `p.core`, `p.psys` | W | 10 | Linux RAPL / `amd_energy` package (summed across sockets), CPU cores, and platform (`psys`) power |
 | `p.apu`, `p.apu.cpu`, `p.apu.soc`, `p.apu.gfx` | W | 10 | AMD APU (gpu_metrics) |
 | `p.cpu`, `p.gpu`, `p.ane`, `p.dram` | W | 10 | Apple IOReport energy model (4 s averages). On Linux, `p.dram` is RAPL DRAM power. |
-| `p.sys` | W | 10 | whole Mac, battery controller |
-| `p.display` | W | 10 | Mac built-in display backlight (SMC `PDBR`, or `PBwo` on M5; every sample, instantaneous); absent without such a key |
+| `p.sys` | W | 10 | whole Mac (SMC `PSTR`, every sample; without it the battery controller's `SystemLoad`) |
+| `p.display` | W | 10 | Mac built-in display backlight (SMC `PDBR`, or `PBwo` on M5; about every 5 s, instantaneous); absent without such a key |
 | `p.in` | W | 10 | Mac laptops: power drawn from the adapter, 0 on battery (PowerTelemetryData `SystemPowerIn`, every 10 s) |
 | `batt` | % | 1 | battery charge (macOS, Linux `power_supply` batteries, Windows) |
 | `ac` | 0/1 | 1 | 1 on external power (where `batt` is) |
 | `batt.min` | min | 1 | battery time left, or time to full while on AC (macOS `AvgTimeToEmpty`/`AvgTimeToFull`, every 10 s; Linux from energy and power; Windows `BatteryLifeTime`, on battery only) |
 | `batt.w` | W | 10 | battery power, + charging / − discharging (macOS Voltage × Amperage, Linux `power_now` or current × voltage, Windows `IOCTL_BATTERY_QUERY_STATUS` rate; every 10 s on macOS/Windows) |
-| `fan.N` | rpm | 1 | chassis fans: macOS SMC `F<N>Ac` (every 10 s), Linux hwmon fans of board/EC chips (`fanN_input`, up to 16); labels in info |
+| `fan.N` | rpm | 1 | chassis fans: macOS SMC `F<N>Ac` (every 10 s), Linux hwmon fans of board/EC chips (`fanN_input`, up to 32); labels in info |
 | `t.board` | °C | 1 | hottest motherboard sensor (Super I/O, WMI or EC hwmon chips; Linux) |
 | `wifi.rssi`, `wifi.noise` | dBm | 1 | Wi-Fi signal and noise (macOS: `macos-helper` when active, else unprivileged CoreWLAN fallback, every 10 s; Linux `/proc/net/wireless`, first associated interface; Windows `wlanapi.dll` `wifi.rssi` every 10 s via location-free `wlan_intf_opcode_realtime_connection_quality`, `wlan_intf_opcode_rssi`, or signal-quality mapping) |
 | `wifi.rate` | Mb/s | 10 | Wi-Fi link rate (macOS: `macos-helper` when active, else unprivileged CoreWLAN fallback; Windows `wlanapi.dll` `ulTxRate`/`ulRxRate`, every 10 s) |
 | `thermal` | | 1 | macOS thermal pressure (0 nominal .. 4) |
-| `procs` | | 1 | every 30 s |
+| `procs` | | 1 | every 30 s (Windows: every 5 s) |
 
-On macOS every physical disk is a `d.<d>` series (up to 16): disks are
+A series with a rate of its own is either repeated in every sample in
+between or has a value only in the samples where it was read: `procs` on
+Linux and macOS, and of the 30 s ones `cpu.irq`, `ctxt`, `intr`,
+`mem.dirty`, `mem.slab`, `rio`, `wio`, `await`, `rxpk`, `txpk`,
+`tcp.estab`, `tcp.active`, `tcp.passive` and `iused`. Those change at
+every reading, and repeating them would take five times the space.
+
+On macOS every physical disk is a `d.<d>` series (up to 64): disks are
 looked for again every 60 s, so an external drive attached later is added
 once it has done I/O. Disk images are skipped.
 

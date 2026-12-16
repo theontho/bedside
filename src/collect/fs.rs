@@ -1,7 +1,8 @@
 //! Filesystem space: `fs.<label>.used`, `fs.<label>.size` and
 //! `fs.<label>.avail` in MiB, where avail is the space available to users
 //! and used = size - avail (so used + free = size, as `df` users expect on
-//! btrfs, ZFS and APFS where "free" is shared). The info names the one
+//! btrfs, ZFS and APFS where "free" is shared). On Linux a filesystem with a
+//! fixed inode table also gets `.iused` and `.itotal`. The info names the one
 //! that holds the home directory (`home_fs=<label>`).
 //!
 //! Only local, persistent filesystems at least 1 GiB in size are listed, and
@@ -16,7 +17,7 @@
 //! cached values are written every sample so live views always have them.
 use crate::series::{Registry, Sample};
 
-pub const MAX_FS: usize = 32;
+pub const MAX_FS: usize = 64;
 const REFRESH_NS: u64 = 30_000_000_000;
 const MIN_SIZE: u64 = 1 << 30;
 /// Longest mount path or key kept (PATH_MAX on macOS; longer Linux paths are
@@ -45,6 +46,10 @@ struct Entry {
     used_mib: Option<i64>,
     size_mib: Option<i64>,
     avail_mib: Option<i64>,
+    /// (iused, itotal) ids and values, for a filesystem that counts inodes
+    inode_ids: Option<[u32; 2]>,
+    inodes: Option<[i64; 2]>,
+    inodes_new: bool,
     seen: bool,
 }
 
@@ -57,6 +62,8 @@ struct Mnt {
     avail: u64,
     /// size - free (for ZFS summing)
     used: u64,
+    /// inodes: in all and free (Linux; None where they are made on demand)
+    inodes: Option<(u64, u64)>,
 }
 
 #[derive(Default)]
@@ -65,6 +72,55 @@ pub struct Fs {
     last_ns: u64,
     /// the entry that holds the home directory
     home: Option<usize>,
+    /// more filesystems than MAX_FS were found (logged once)
+    pub over: bool,
+    #[cfg(target_os = "linux")]
+    probes: Probes<Option<linux::Statfs>>,
+}
+
+/// Calls that may block for as long as a user-space program likes (statfs on
+/// a FUSE mount), each on a thread of its own. One that does not answer in
+/// time has no value until a later call finds its answer; a path with a call
+/// still out gets no second thread.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct Probes<T>(Vec<(std::ffi::CString, std::sync::mpsc::Receiver<T>)>);
+
+impl<T> Default for Probes<T> {
+    fn default() -> Self {
+        Probes(Vec::new())
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const PROBE_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl<T: Send + 'static> Probes<T> {
+    fn get(&mut self, path: &std::ffi::CStr, wait: std::time::Duration, call: impl FnOnce(&std::ffi::CStr) -> T + Send + 'static) -> Option<T> {
+        use std::sync::mpsc::{TryRecvError, channel};
+        if let Some(i) = self.0.iter().position(|p| p.0.as_c_str() == path) {
+            let r = self.0[i].1.try_recv();
+            if !matches!(r, Err(TryRecvError::Empty)) {
+                self.0.swap_remove(i);
+            }
+            return r.ok();
+        }
+        let (tx, rx) = channel();
+        let p = path.to_owned();
+        std::thread::Builder::new()
+            .name("statfs".into())
+            .spawn(move || {
+                let _ = tx.send(call(&p));
+            })
+            .ok()?;
+        match rx.recv_timeout(wait) {
+            Ok(v) => Some(v),
+            Err(_) => {
+                self.0.push((path.to_owned(), rx));
+                None
+            }
+        }
+    }
 }
 
 #[cfg_attr(windows, allow(dead_code))]
@@ -79,7 +135,7 @@ impl Fs {
             self.last_ns = now_ns;
             self.refresh_live(reg);
         }
-        for e in self.entries.iter().filter(|e| e.seen) {
+        for e in self.entries.iter_mut().filter(|e| e.seen) {
             if let Some(v) = e.used_mib {
                 s.set(e.used_id, v);
             }
@@ -88,6 +144,14 @@ impl Fs {
             }
             if let Some(v) = e.avail_mib {
                 s.set(e.avail_id, v);
+            }
+            if let (Some(ids), Some(v)) = (e.inode_ids, e.inodes) {
+                // the number in use changes at every refresh: stored once each
+                if e.inodes_new {
+                    s.set(ids[0], v[0]);
+                }
+                s.set(ids[1], v[1]);
+                e.inodes_new = false;
             }
         }
     }
@@ -121,7 +185,7 @@ impl Fs {
         #[cfg(target_os = "linux")]
         {
             // Read /proc/self/mounts once for both measured mounts and all mount points.
-            let (mnts, all) = linux::list_and_all();
+            let (mnts, all) = linux::list_and_all(&mut self.probes);
             self.refresh_in(reg, mnts, &home_path(), &all);
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -150,7 +214,15 @@ impl Fs {
                 Some(k) => k,
                 None => {
                     if self.entries.len() == MAX_FS {
-                        continue;
+                        // one that is gone makes room
+                        let Some(gone) = self.entries.iter().position(|e| !e.seen && !mnts.iter().any(|m| m.key == e.key)) else {
+                            if !self.over {
+                                crate::elog!("this machine has more filesystems than the {MAX_FS} bedside records; the rest are left out");
+                            }
+                            self.over = true;
+                            continue;
+                        };
+                        self.entries.swap_remove(gone);
                     }
                     // a label taken by an earlier filesystem (one that went
                     // away or was relabelled) gets a numeric suffix
@@ -187,6 +259,11 @@ impl Fs {
             e.size_mib = Some((pk.size >> 20) as i64);
             e.used_mib = Some((pk.size.saturating_sub(pk.avail) >> 20) as i64);
             e.avail_mib = Some((pk.size.min(pk.avail) >> 20) as i64);
+            e.inodes = pk.inodes.map(|(total, free)| [total.saturating_sub(free), total].map(|v| i64::try_from(v).unwrap_or(i64::MAX >> 1)));
+            e.inodes_new = true;
+            if e.inodes.is_some() && e.inode_ids.is_none() {
+                e.inode_ids = Some(["iused", "itotal"].map(|k| reg.add(&format!("fs.{}.{k}", e.label), 1)));
+            }
         }
         self.home = home_key.and_then(|k| self.entries.iter().position(|e| e.seen && e.key == k));
     }
@@ -214,6 +291,7 @@ struct Pick<'a> {
     zfs: bool,
     size: u64,
     avail: u64,
+    inodes: Option<(u64, u64)>,
     label: String,
 }
 
@@ -248,11 +326,11 @@ fn pick_all(mnts: &[Mnt]) -> Vec<Pick<'_>> {
                 }
             }
         }
-        if size < MIN_SIZE || out.len() == MAX_FS {
+        if size < MIN_SIZE {
             continue;
         }
         let label = if m.zfs { sanitize(&m.key) } else { label_for(mount, 1) };
-        out.push(Pick { key: &m.key, mount, zfs: m.zfs, size, avail, label });
+        out.push(Pick { key: &m.key, mount, zfs: m.zfs, size, avail, inodes: m.inodes, label });
     }
     unique_labels(&mut out);
     out
@@ -302,6 +380,14 @@ fn label_for(mount: &str, parts: usize) -> String {
     if (2..=3).contains(&b.len()) && b[0].is_ascii_alphabetic() && b[1] == b':' {
         return (b[0].to_ascii_lowercase() as char).to_string();
     }
+    // a Windows volume mounted in a folder: "C:\\mnt\\data\\"
+    let slashed;
+    let mount = if b.get(1) == Some(&b':') {
+        slashed = mount.replace('\\', "/");
+        &slashed
+    } else {
+        mount
+    };
     let trimmed = mount.trim_end_matches('/');
     let mut start = trimmed.len();
     for _ in 0..parts {
@@ -404,31 +490,72 @@ mod win {
             if out.len() == MAX_MOUNTS {
                 break;
             }
-            let ptr = root.as_ptr();
-            // SAFETY: `root` is a slice inside `buf[..n]` terminated by a 0 in `buf[..=n]`.
-            if unsafe { GetDriveTypeW(ptr) } != DRIVE_FIXED {
-                continue;
-            }
-            let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
-            // SAFETY: as above, with three out-pointers.
-            if unsafe { GetDiskFreeSpaceExW(ptr, &mut avail, &mut total, &mut free) } == 0 {
-                continue;
-            }
-            let mut serial = 0u32;
-            // SAFETY: as above; the name buffers are not wanted.
-            unsafe { GetVolumeInformationW(ptr, std::ptr::null_mut(), 0, &mut serial, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0) };
-            let mount = String::from_utf16_lossy(root);
-            out.push(Mnt {
-                key: if serial != 0 { format!("{serial:08x}") } else { mount.clone() },
-                mount,
-                zfs: false,
-                size: total,
-                avail,
-                used: total.saturating_sub(free),
-            });
+            // `root` is a slice inside `buf[..n]` terminated by a 0 in `buf[..=n]`
+            out.extend(measure(root.as_ptr(), String::from_utf16_lossy(root)));
         }
+        folder_mounts(&mut out);
         out
     }
+
+    /// The space of the fixed volume at `path`, a NUL-terminated root
+    /// ("C:\\" or "\\\\?\\Volume{...}\\"), listed as mounted at `mount`.
+    fn measure(path: *const u16, mount: String) -> Option<Mnt> {
+        // SAFETY: path is NUL-terminated (every caller's).
+        if unsafe { GetDriveTypeW(path) } != DRIVE_FIXED {
+            return None;
+        }
+        let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+        // SAFETY: as above, with three out-pointers.
+        if unsafe { GetDiskFreeSpaceExW(path, &mut avail, &mut total, &mut free) } == 0 {
+            return None;
+        }
+        let mut serial = 0u32;
+        // SAFETY: as above; the name buffers are not wanted.
+        unsafe { GetVolumeInformationW(path, std::ptr::null_mut(), 0, &mut serial, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0) };
+        Some(Mnt {
+            key: if serial != 0 { format!("{serial:08x}") } else { mount.clone() },
+            mount,
+            zfs: false,
+            size: total,
+            avail,
+            used: total.saturating_sub(free),
+            inodes: None,
+        })
+    }
+
+    /// Volumes mounted only in a folder of another one, which have no letter.
+    fn folder_mounts(out: &mut Vec<Mnt>) {
+        let mut vol = [0u16; 64]; // "\\\\?\\Volume{GUID}\\" is 49 characters
+        // SAFETY: vol is valid for its length, and NUL-terminated on success.
+        let h = unsafe { FindFirstVolumeW(vol.as_mut_ptr(), vol.len() as u32) };
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            return;
+        }
+        for _ in 0..MAX_MOUNTS {
+            let mut names = [0u16; 2048];
+            let mut n = 0u32;
+            // SAFETY: vol is NUL-terminated; names and n are valid out-pointers.
+            let ok = unsafe { GetVolumePathNamesForVolumeNameW(vol.as_ptr(), names.as_mut_ptr(), names.len() as u32, &mut n) } != 0;
+            if ok && let Some(path) = super::folder_only(&names) {
+                out.extend(measure(vol.as_ptr(), path));
+            }
+            // SAFETY: h is the open search; vol as above.
+            if unsafe { FindNextVolumeW(h, vol.as_mut_ptr(), vol.len() as u32) } == 0 {
+                break;
+            }
+        }
+        // SAFETY: h is the open search, closed once.
+        unsafe { FindVolumeClose(h) };
+    }
+}
+
+/// The first mount point of a volume from its NUL-separated list of them, if
+/// it has any and none is a drive letter's root.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn folder_only(names: &[u16]) -> Option<String> {
+    let mut paths = names.split(|&c| c == 0).take_while(|p| !p.is_empty()).peekable();
+    let first = String::from_utf16_lossy(paths.peek()?);
+    paths.all(|p| p.len() > 3).then_some(first)
 }
 
 /// Add `disk` to the comma-separated list unless it is there (or the list
@@ -466,8 +593,8 @@ fn zfs_member_of(text: &str, pool: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{MAX_MOUNTS, Mnt, PATH_MAX, append_disk, clip, unescape, zfs_member_of};
-    use std::ffi::CString;
+    use super::{MAX_MOUNTS, Mnt, PATH_MAX, PROBE_WAIT, Probes, append_disk, clip, unescape, zfs_member_of};
+    use std::ffi::{CStr, CString};
 
     const TYPES: [&str; 15] =
         ["ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "bcachefs", "zfs", "ntfs3", "ntfs", "exfat", "fuseblk", "vfat", "jfs", "reiserfs"];
@@ -476,15 +603,17 @@ mod linux {
     pub(super) fn list() -> Vec<Mnt> {
         // the mount table can be large (containers, snaps): read it whole
         let Ok(raw) = std::fs::read("/proc/self/mounts") else { return Vec::new() };
-        parse_mounts(&String::from_utf8_lossy(&raw), statfs)
+        parse_mounts(&String::from_utf8_lossy(&raw), |p, _| statfs(p))
     }
 
     /// Read `/proc/self/mounts` once and return both measured local filesystems
     /// and every mount point (for resolving `home_fs`).
-    pub(super) fn list_and_all() -> (Vec<Mnt>, Vec<String>) {
+    /// FUSE ones are measured through `probes`: the program behind one may
+    /// not answer for a long time.
+    pub(super) fn list_and_all(probes: &mut Probes<Option<Statfs>>) -> (Vec<Mnt>, Vec<String>) {
         let Ok(raw) = std::fs::read("/proc/self/mounts") else { return (Vec::new(), Vec::new()) };
         let text = String::from_utf8_lossy(&raw);
-        let mnts = parse_mounts(&text, statfs);
+        let mnts = parse_mounts(&text, |p, ty| if ty == "fuseblk" { probes.get(p, PROBE_WAIT, statfs).flatten() } else { statfs(p) });
         let all = mount_points(&text);
         (mnts, all)
     }
@@ -499,9 +628,11 @@ mod linux {
         pub blocks: u64,
         pub bfree: u64,
         pub bavail: u64,
+        pub files: u64,
+        pub ffree: u64,
     }
 
-    fn statfs(path: &CString) -> Option<Statfs> {
+    fn statfs(path: &CStr) -> Option<Statfs> {
         // SAFETY: statfs is plain old data; the kernel fills it.
         let mut st: libc::statfs = unsafe { std::mem::zeroed() };
         // SAFETY: path is NUL-terminated, st is a valid out pointer.
@@ -509,11 +640,19 @@ mod linux {
             return None;
         }
         let bsize = if st.f_frsize > 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
-        Some(Statfs { bsize, blocks: st.f_blocks as u64, bfree: st.f_bfree as u64, bavail: st.f_bavail as u64 })
+        Some(Statfs {
+            bsize,
+            blocks: st.f_blocks as u64,
+            bfree: st.f_bfree as u64,
+            bavail: st.f_bavail as u64,
+            files: st.f_files as u64,
+            ffree: st.f_ffree as u64,
+        })
     }
 
-    /// The filesystems of a /proc/self/mounts text, measured with `statfs`.
-    pub(super) fn parse_mounts(text: &str, statfs: impl Fn(&CString) -> Option<Statfs>) -> Vec<Mnt> {
+    /// The filesystems of a /proc/self/mounts text, measured with `statfs`
+    /// (the path and the filesystem type).
+    pub(super) fn parse_mounts(text: &str, mut statfs: impl FnMut(&CStr, &str) -> Option<Statfs>) -> Vec<Mnt> {
         let mut out = Vec::new();
         for line in text.split('\n') {
             if out.len() == MAX_MOUNTS {
@@ -531,7 +670,7 @@ mod linux {
             // another directory (or fail)
             let Some(mnt) = unescape(mnt_esc) else { continue };
             let Ok(path) = CString::new(mnt.as_bytes()) else { continue };
-            let Some(st) = statfs(&path) else { continue };
+            let Some(st) = statfs(&path, ty) else { continue };
             let bs = st.bsize;
             let zfs = ty == "zfs";
             let key = if zfs { dev.split('/').next().unwrap_or(dev) } else { dev };
@@ -547,6 +686,8 @@ mod linux {
                 size: st.blocks.saturating_mul(bs),
                 avail: st.bavail.saturating_mul(bs),
                 used: st.blocks.saturating_sub(st.bfree).saturating_mul(bs),
+                // btrfs and vfat say 0; ZFS counts what its free space would hold
+                inodes: (st.files > 0 && !zfs).then_some((st.files, st.ffree)),
             });
         }
         out
@@ -685,6 +826,8 @@ mod mac {
                 size: st.f_blocks.saturating_mul(bs),
                 avail: st.f_bavail.saturating_mul(bs),
                 used: st.f_blocks.saturating_sub(st.f_bfree).saturating_mul(bs),
+                // APFS makes them on demand
+                inodes: None,
             });
         }
         (out, all)
@@ -706,7 +849,7 @@ mod tests {
     }
 
     fn mnt(key: &str, mount: &str, zfs: bool, size_g: u64, avail_g: u64, used_g: u64) -> Mnt {
-        Mnt { key: key.into(), mount: mount.into(), zfs, size: size_g << 30, avail: avail_g << 30, used: used_g << 30 }
+        Mnt { key: key.into(), mount: mount.into(), zfs, size: size_g << 30, avail: avail_g << 30, used: used_g << 30, inodes: None }
     }
 
     #[test]
@@ -786,6 +929,74 @@ mod tests {
         assert_eq!(f.entries[0].mount, long);
     }
 
+    /// Regression: a FUSE filesystem whose program hangs stopped the daemon.
+    #[test]
+    fn a_filesystem_that_does_not_answer_is_left_out_until_it_does() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let (go, wait) = channel::<()>();
+        let mut p = Probes::default();
+        let t0 = std::time::Instant::now();
+        let hung = c"/mnt/hung";
+        assert_eq!(p.get(hung, Duration::from_millis(20), move |_| wait.recv().map(|()| 7).unwrap_or(0)), None);
+        // asked again while the first call is out: no wait and no second call
+        assert_eq!(p.get(hung, Duration::from_secs(60), |_| unreachable!()), None);
+        assert_eq!(p.get(c"/mnt/ok", Duration::from_secs(10), |s| s.to_bytes().len()), Some(7));
+        assert!(t0.elapsed() < Duration::from_secs(10));
+        go.send(()).unwrap();
+        // the late answer is the next one's
+        let late = (0..500).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(2));
+            p.get(hung, Duration::ZERO, |_| unreachable!())
+        });
+        assert_eq!(late, Some(7));
+        assert!(p.0.is_empty());
+    }
+
+    #[test]
+    fn inodes_are_recorded_where_the_filesystem_counts_them() {
+        let mut f = Fs::default();
+        let mut reg = Registry::new();
+        let mut a = mnt("/dev/sda1", "/", false, 100, 40, 60);
+        a.inodes = Some((1000, 400));
+        f.refresh(&mut reg, vec![a, mnt("/dev/sdb1", "/btr", false, 100, 40, 60)]);
+        f.last_ns = 1;
+        let mut s = Sample::new();
+        f.sample(&mut reg, &mut s, 1);
+        assert_eq!((s.get(reg.find("fs.root.iused").unwrap()), s.get(reg.find("fs.root.itotal").unwrap())), (600, 1000));
+        assert!(reg.find("fs.btr.iused").is_none());
+        s.reset(reg.count(), 2);
+        f.sample(&mut reg, &mut s, 2);
+        assert_eq!((s.get(reg.find("fs.root.iused").unwrap()), s.get(reg.find("fs.root.itotal").unwrap())), (crate::codec::MISSING, 1000));
+    }
+
+    #[test]
+    fn filesystems_past_the_cap_are_noted_and_gone_ones_make_room() {
+        let many = |from: usize, n: usize| -> Vec<Mnt> { (from..from + n).map(|i| mnt(&format!("/dev/x{i}"), &format!("/m/v{i}"), false, 2, 1, 1)).collect() };
+        let mut f = Fs::default();
+        let mut reg = Registry::new();
+        f.refresh(&mut reg, many(0, MAX_FS));
+        assert!(!f.over && f.entries.len() == MAX_FS);
+        // all unmounted and another mounted: it takes a place
+        f.refresh(&mut reg, many(500, 1));
+        assert!(!f.over && f.entries.iter().any(|e| e.seen && e.label == "v500"));
+        f.refresh(&mut reg, many(0, MAX_FS + 1));
+        assert!(f.over);
+        assert_eq!(f.entries.iter().filter(|e| e.seen).count(), MAX_FS);
+    }
+
+    #[test]
+    fn windows_volumes_mounted_in_a_folder() {
+        let w = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+        assert_eq!(folder_only(&w("C:\\mnt\\data\\\0D:\\x\\\0\0\0")).as_deref(), Some("C:\\mnt\\data\\"));
+        // with a letter too it is listed already; with neither it is hidden
+        assert_eq!(folder_only(&w("C:\\mnt\\data\\\0E:\\\0\0")), None);
+        assert_eq!(folder_only(&w("\0\0")), None);
+        assert_eq!(label_for("C:\\mnt\\data\\", 1), "data");
+        assert_eq!(label_for("C:\\mnt\\data\\", 2), "mnt-data");
+        assert_eq!(label_for("D:\\", 1), "d");
+    }
+
     #[test]
     fn grouping() {
         let mut f = Fs::default();
@@ -855,9 +1066,9 @@ mod tests {
         text += &"y".repeat(1020 - "/mnt/a b".len());
         text += " ext4 rw 0 0\ntank/home /home zfs rw 0 0\n";
         let seen = std::cell::RefCell::new(Vec::new());
-        let m = linux::parse_mounts(&text, |p| {
-            seen.borrow_mut().push(p.as_bytes().len());
-            Some(linux::Statfs { bsize: 4096, blocks: 1 << 20, bfree: 1 << 19, bavail: 1 << 19 })
+        let m = linux::parse_mounts(&text, |p, _| {
+            seen.borrow_mut().push(p.to_bytes().len());
+            Some(linux::Statfs { bsize: 4096, blocks: 1 << 20, bfree: 1 << 19, bavail: 1 << 19, files: 100, ffree: 40 })
         });
         assert_eq!(m.len(), 3);
         assert_eq!(seen.borrow().len(), 3);
@@ -866,6 +1077,7 @@ mod tests {
         assert!(m[1].mount.starts_with("/mnt/a b"));
         assert_eq!(m[2].key, "tank");
         assert!(m[2].zfs);
+        assert_eq!((m[0].inodes, m[2].inodes), (Some((100, 40)), None));
         assert!(seen.borrow().iter().all(|&l| l < 1100));
     }
 
@@ -875,7 +1087,7 @@ mod tests {
     #[test]
     fn absurd_statfs_sizes_saturate() {
         let text = "/dev/fuse /mnt/f fuseblk rw 0 0\n";
-        let m = linux::parse_mounts(text, |_| Some(linux::Statfs { bsize: 1 << 20, blocks: u64::MAX, bfree: 0, bavail: u64::MAX / 2 }));
+        let m = linux::parse_mounts(text, |_, _| Some(linux::Statfs { bsize: 1 << 20, blocks: u64::MAX, bfree: 0, bavail: u64::MAX / 2, files: 0, ffree: 0 }));
         assert_eq!((m[0].size, m[0].avail, m[0].used), (u64::MAX, u64::MAX, u64::MAX));
     }
 
