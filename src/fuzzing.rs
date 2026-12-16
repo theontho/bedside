@@ -33,6 +33,8 @@ pub const TARGETS: &[(&str, Target)] = &[
     ("handshake", handshake),
     ("records", records),
     ("changes", changes),
+    ("helper", helper),
+    ("scrub", scrub),
 ];
 
 /// An hour (2026-12-08 10:00 UTC) for the stores' seeds and clocks.
@@ -59,11 +61,51 @@ impl Drop for Scratch {
 
 // ---------------------------------------------------------------- protocol
 
+/// `rewrite` parses `data` and writes what it got: what it wrote parses, and
+/// is written the same again (the first time may round, cut and clean).
+fn written_twice(what: &str, data: &[u8], rewrite: impl Fn(&[u8]) -> Option<String>) {
+    let Some(one) = rewrite(data) else { return };
+    let two = rewrite(one.as_bytes()).unwrap_or_else(|| panic!("{what} written do not parse: {one:?}"));
+    assert_eq!(one, two, "{what} written twice");
+}
+
+/// The payload of a client's request as the daemon decodes it: what it
+/// takes encodes to a payload that decodes to the same.
+pub fn request_payload(ty: u8, payload: &[u8]) {
+    let mut b = Vec::new();
+    match ty {
+        proto::req::PROCS => {
+            if let Ok((key, n, pids)) = proto::procs::decode_request(payload)
+                && !pids.is_empty()
+                && let Some(k) = proto::procs::SortKey::ALL.into_iter().find(|k| k.as_u8() == key)
+            {
+                proto::procs::request_pids_frame(&mut b, k, n, &pids).expect("at most MAX_PIDS");
+                assert!(payload.starts_with(&b[5..]), "a pid list reads back");
+            }
+        }
+        proto::req::LISTENING => {
+            if let Ok(names) = proto::listening::decode_request(payload) {
+                proto::listening::request_frame(&mut b, &names);
+                assert_eq!(proto::listening::decode_request(&b[5..]).expect("names written read"), names);
+            }
+        }
+        proto::req::SET_STORAGE => {
+            if let Ok(set) = proto::storage::decode_set(payload) {
+                proto::storage::set_frame(&mut b, &set);
+                let mut again = Vec::new();
+                proto::storage::set_frame(&mut again, &proto::storage::decode_set(&b[5..]).expect("settings written read"));
+                assert_eq!(b, again, "storage settings written twice");
+            }
+        }
+        _ => {}
+    }
+}
+
 /// What a client reads from a daemon: `data` is the byte stream. Its
 /// frames go through each decoder, and the stream through bedside-client
-/// itself (the first byte: info, a history query, a subscription (with
-/// events when bit 4 is set) or the token handshake). Events (`H`) that
-/// parse write back to the same events.
+/// itself (the first byte modulo 5: info, a history query, a subscription
+/// (with events when its value has the 4 set, as 7 has), the token handshake
+/// or the changes). What parses writes back to the same.
 pub fn frames(data: &[u8]) {
     let Some((&mode, stream)) = data.split_first() else { return };
     let mut buf = stream;
@@ -113,23 +155,45 @@ pub fn frames(data: &[u8]) {
                 }
             }
             resp::EVENTS => {
-                let Ok(got) = proto::events::parse(p) else { return };
-                let mut text = String::new();
-                proto::events::write_header(&mut text, got.t_ms);
-                for e in &got.events {
-                    proto::events::write_line(&mut text, &e.kind);
+                if let Ok(got) = proto::events::parse(p) {
+                    let mut text = String::new();
+                    proto::events::write_header(&mut text, got.t_ms);
+                    for e in &got.events {
+                        proto::events::write_line(&mut text, &e.kind);
+                    }
+                    let again = proto::events::parse(text.as_bytes()).expect("events written read");
+                    assert_eq!(again.events.len(), got.events.len(), "events write back: {text:?}");
+                    assert!(again.malformed.is_empty(), "events written read: {text:?}");
+                    // written again, they read the same (values are cut and
+                    // cleaned on the first write only)
+                    let mut text2 = String::new();
+                    proto::events::write_header(&mut text2, again.t_ms);
+                    for e in &again.events {
+                        proto::events::write_line(&mut text2, &e.kind);
+                    }
+                    assert_eq!(text, text2, "events written twice");
                 }
-                let again = proto::events::parse(text.as_bytes()).expect("events written read");
-                assert_eq!(again.events.len(), got.events.len(), "events write back: {text:?}");
-                assert!(again.malformed.is_empty(), "events written read: {text:?}");
-                // written again, they read the same (values are cut and
-                // cleaned on the first write only)
-                let mut text2 = String::new();
-                proto::events::write_header(&mut text2, again.t_ms);
-                for e in &again.events {
-                    proto::events::write_line(&mut text2, &e.kind);
-                }
-                assert_eq!(text, text2, "events written twice");
+            }
+            resp::PROCS => {
+                written_twice("processes", p, |p| {
+                    let mut s = String::new();
+                    proto::procs::write(&mut s, &proto::procs::parse(p).ok()?);
+                    Some(s)
+                });
+            }
+            resp::LISTENING => {
+                written_twice("listening sockets", p, |p| {
+                    let mut s = String::new();
+                    proto::listening::write(&mut s, &proto::listening::parse(p).ok()?);
+                    Some(s)
+                });
+            }
+            resp::STORAGE => {
+                written_twice("storage facts", p, |p| {
+                    let mut s = String::new();
+                    proto::storage::write(&mut s, &proto::storage::parse(p));
+                    Some(s)
+                });
             }
             resp::CHANGES => {
                 // reading what it wrote gives what it read
@@ -641,6 +705,76 @@ pub fn changes(data: &[u8]) {
     }
 }
 
+/// The macOS root helper's protocol, both ways: `data` as the text of each
+/// answer the daemon reads, as `wdutil`'s output, and as the request lines
+/// the helper (root) reads from a client.
+pub fn helper(data: &[u8]) {
+    use crate::macos_helper as h;
+    let parsed = |d: &[u8]| String::from_utf8_lossy(d).into_owned();
+    written_twice("processes", data, |d| {
+        let (rows, unreadable) = h::parse_procs_response(&parsed(d));
+        let mut s = String::new();
+        rows.iter().for_each(|r| h::format_proc_row(&mut s, r));
+        Some(s + &format!("unreadable\t{unreadable}\n\n"))
+    });
+    written_twice("metadata", data, |d| {
+        let mut s = String::new();
+        h::parse_meta_response(&parsed(d)).iter().for_each(|r| h::format_meta_row(&mut s, r));
+        Some(s + "\n")
+    });
+    written_twice("environments", data, |d| {
+        let envs = h::parse_env_response(&parsed(d))?;
+        let mut pids: Vec<_> = envs.keys().copied().collect();
+        pids.sort_unstable();
+        let mut s = String::new();
+        pids.iter().for_each(|p| h::format_env_row(&mut s, *p, &envs[p]));
+        Some(s + "\n")
+    });
+    let wifi = |w: h::WifiInfo| {
+        let mut s = String::new();
+        h::format_wifi(&mut s, &w);
+        Some(s + "\n")
+    };
+    written_twice("Wi-Fi", data, |d| wifi(h::parse_wifi_response(&parsed(d))));
+    if let Some(s) = wifi(h::parse_wdutil_info(&parsed(data))) {
+        written_twice("wdutil", s.as_bytes(), |d| wifi(h::parse_wifi_response(&parsed(d))));
+    }
+    written_twice("sockets", data, |d| {
+        let (socks, unreadable) = crate::listening::parse_helper(&parsed(d))?;
+        let mut s = String::new();
+        crate::listening::format_helper(&mut s, &socks, unreadable);
+        Some(s + "\n")
+    });
+    for line in parsed(data).lines() {
+        if let Some(rest) = line.strip_prefix("M ") {
+            let (_, pids) = h::parse_meta_request(rest);
+            assert!(pids.len() <= h::MAX_META_PIDS && pids.iter().all(|&p| p > 0));
+        }
+        if let Some(rest) = line.strip_prefix("E ") {
+            let (pids, names) = h::parse_env_request(rest);
+            assert!(pids.len() <= h::MAX_ENV_PIDS && pids.iter().all(|&p| p > 0));
+            if !pids.is_empty() {
+                let req = h::env_request(&pids, &names);
+                assert_eq!(h::parse_env_request(req["E ".len()..].trim_end_matches('\n')), (pids, names));
+            }
+        }
+    }
+}
+
+/// Messages with the paths in a home directory hidden (privacy 1 and
+/// above); the text can come from a daemon.
+#[cfg(feature = "tui")]
+pub fn scrub(data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+    let a = crate::tui::anon::Anon::new();
+    assert_eq!(a.scrub(0, &text), text);
+    let out = a.scrub(1, &text);
+    assert!(!out.contains("/Users/") && !out.contains("/home/"), "{text:?} -> {out:?}");
+}
+
+#[cfg(not(feature = "tui"))]
+pub fn scrub(_: &[u8]) {}
+
 // ---------------------------------------------------------------- seeds
 
 // (the seeds, and the tests over them, use every part: the default build)
@@ -661,6 +795,8 @@ pub fn seeds(target: &str) -> Vec<Vec<u8>> {
         "handshake" => seeds::handshake(),
         "records" => seeds::records(),
         "changes" => seeds::changes(),
+        "helper" => seeds::helper(),
+        "scrub" => seeds::scrub(),
         t => panic!("no target {t}"),
     }
 }
@@ -750,10 +886,11 @@ mod seeds {
             cat(1, &[&c]),
             cat(1, &[&err]),
             cat(2, &[&dir, &live(BASE, &[1500, 42, proto::NONE]), &live(BASE + 1, &[1600, 43]), &dir, &live(BASE + 2, &[1, 2, 3])]),
+            // (7: modulo 5 a subscription, with the 4 set)
             // a subscription with events: between the samples, and before
             // the directory's answer
-            cat(6, &[&dir, &live(BASE, &[1500, 42, 7]), &y, &live(BASE + 1, &[1600, 43]), &y]),
-            cat(6, &[&y, &dir, &y, &live(BASE, &[1])]),
+            cat(7, &[&dir, &live(BASE, &[1500, 42, 7]), &y, &live(BASE + 1, &[1600, 43]), &y]),
+            cat(7, &[&y, &dir, &y, &live(BASE, &[1])]),
             cat(3, &[&challenge, &x]),
             cat(3, &[&open]),
             cat(3, &[&frame(proto::auth::resp::CHALLENGE, &[0])]),
@@ -765,6 +902,67 @@ mod seeds {
             cat(2, &[&dir, &live_ms(BASE, 0, &[1500, 42, 7]), &live_ms(BASE, 250, &[1600, 43]), &live_ms(BASE, 999, &[1, 2, 3]), &live(BASE + 1, &[1])]),
             cat(4, &[&changes_answer()]),
             cat(4, &[&frame(resp::CHANGES, b"t=x\ncursor=12\nfull=1\nhistory.oldest.raw=-5\n")]),
+            // the answers made of text, after an `H` that does not parse
+            cat(0, &[&frame(resp::EVENTS, b"\xff"), &texts()]),
+        ]
+    }
+
+    /// `N`, `P`, `T`, `V` and `O` answers.
+    fn texts() -> Vec<u8> {
+        let mut p = proto::procs::Processes::default();
+        p.procs = 2;
+        let mut r = proto::procs::Process::default();
+        (r.pid, r.name, r.user) = (42, "bedside".into(), "mac".into());
+        (r.cpu, r.mem, r.watts, r.ppid, r.state) = (Some(12.5), Some(8 << 20), Some(0.25), Some(1), Some('S'));
+        r.args = Some("bedside daemon".into());
+        p.processes = vec![r];
+        let mut procs = String::new();
+        proto::procs::write(&mut procs, &p);
+        let mut l = proto::listening::Listening::default();
+        (l.time, l.complete, l.source, l.env) = (BASE, true, "procfs".into(), proto::listening::EnvStatus::Sent);
+        let mut s = proto::listening::Listener::new(proto::listening::Proto::Tcp, "::1".parse().unwrap(), 7777);
+        (s.pid, s.name, s.args) = (Some(42), "bedside".into(), Some("bedside daemon".into()));
+        s.env = Some(vec![("A".into(), "x y%".into())]);
+        l.listeners = vec![s];
+        let mut socks = String::new();
+        proto::listening::write(&mut socks, &l);
+        let mut storage = String::new();
+        proto::storage::write(&mut storage, &proto::storage::Facts::default());
+        [
+            frame(resp::SENSORS, b"cpu\ttemp\tc\t51.5\t90\npower\tUnder-voltage\ttext\tno\n"),
+            frame(resp::PROCS, procs.as_bytes()),
+            frame(resp::LISTENING, socks.as_bytes()),
+            frame(resp::STORAGE, storage.as_bytes()),
+            frame(resp::RELOADED, b"reloaded"),
+        ]
+        .concat()
+    }
+
+    /// The helper's answers, its requests, `wdutil info`.
+    pub fn helper() -> Vec<Vec<u8>> {
+        use crate::macos_helper as h;
+        let mut env = String::new();
+        h::format_env_row(&mut env, 42, &[("A".into(), "x y\tz".into()), ("B".into(), String::new())]);
+        vec![
+            b"42\t999\t12345\t65536\t100\t200\t777\n99\t1000\t0\t4096\t0\t0\t0\nunreadable\t3\n\n".to_vec(),
+            b"42\t501\t1\tR\tbedside\tbedside daemon\n1\t0\t0\t-\tlaunchd\t\n\n".to_vec(),
+            env.into_bytes(),
+            b"rssi=-60\nnoise=-90\ntx_rate=866.0\ncca=12\nchannel=5g149/80\n\n".to_vec(),
+            b"WIFI\n    RSSI                 : -54 dBm\n    Tx Rate              : 866.7 Mbps\n    CCA                  : 12 %\n    Channel              : 5g149/80\nBLUETOOTH\n".to_vec(),
+            b"tcp\t127.0.0.1\t7777\t42\t501\nudp\t::\t5353\t0\t-1\nunreadable\t0\n\n".to_vec(),
+            b"V\nP\nM 1 42,7\nM 0 -1,x\nE 42,7 PATH HOME\nW\nS\n".to_vec(),
+            b"err unknown\n\n".to_vec(),
+        ]
+    }
+
+    pub fn scrub() -> Vec<Vec<u8>> {
+        vec![
+            b"cannot read '/Users/me/x y': no such file; see /home/me/.config (or ~/a), /root".to_vec(),
+            br"C:\Users\me\bedside.log: denied".to_vec(),
+            b"nothing to hide".to_vec(),
+            // no drive letter: it took the line end for one, found a path of
+            // no length there, and never got past it
+            b"x\n:\\Users\\me\\a and ':\\Users\\me".to_vec(),
         ]
     }
 
@@ -857,6 +1055,19 @@ mod seeds {
             req(0, &[(b's', vec![0]), (b'i', vec![]), (b's', vec![1]), (b's', vec![]), (b's', vec![0xfe]), (b's', vec![1, 9])]),
             // processes: plain, by pid, a list cut short
             req(0, &[(b'p', vec![1, 20, 0, 0, 0]), (b'p', pids), (b'p', vec![0, 1, 0, 3, 0, 1, 0])]),
+            // storage settings, facts, sensors, reload, the listening sockets
+            req(
+                0,
+                &[
+                    (b'u', b"retention.raw=2592000\nbudget.1m=off\nbudget.total=auto\nauto=1m\nauto.retention=raw\n".to_vec()),
+                    (b'u', b"budget.raw=-1\n".to_vec()),
+                    (b'v', vec![]),
+                    (b'n', vec![]),
+                    (b'l', vec![]),
+                    (b't', vec![0, 0]),
+                    (b't', vec![2, 0, 1, 0, b'A', 2, 0, b'=', b'B']),
+                ],
+            ),
             // changes: the first sync, a cursor of another daemon, one cut short
             req(0, &[(b'y', vec![0; proto::changes::CURSOR_LEN]), (b'y', vec![9; proto::changes::CURSOR_LEN]), (b'y', vec![0; 39])]),
         ]

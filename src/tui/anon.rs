@@ -127,6 +127,13 @@ impl Anon {
                 _ => ["; ", ": ", ", ", " (", " · ", " - ", "\n", "\t"].iter().filter_map(|sep| tail.find(sep)).min().unwrap_or(tail.len()),
             };
             let p = tail[..len].trim_end_matches(END);
+            if p.is_empty() {
+                // what stands where a drive letter would ends a clause
+                let n = tail.chars().next().map_or(0, char::len_utf8);
+                out.push_str(&tail[..n]);
+                rest = &tail[n..];
+                continue;
+            }
             out.push_str(&self.label(Kind::Path, p));
             rest = &tail[p.len()..];
         }

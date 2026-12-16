@@ -814,7 +814,8 @@ pub fn run_with_ready(cfg: &Config, on_ready: impl FnOnce()) -> io::Result<()> {
 /// 0: the client came in over TCP, so the handshake gate is in front),
 /// the client's IPv4 address, then frames as `u8` type, `u16` length and
 /// payload, sent with the protocol's `u32` length. Requests that read the
-/// machine rather than bytes (`p`, `n`) and `l` are sent as `i`.
+/// machine rather than bytes (`p`, `n`, `t`, `v`), `l` and `u` are sent as
+/// `i`.
 #[cfg(any(test, fuzzing))]
 pub fn fuzz_requests(data: &[u8]) {
     use std::cell::RefCell;
@@ -941,20 +942,14 @@ fn fuzz_frames(rest: &[u8]) -> Option<(std::net::Ipv4Addr, Vec<u8>)> {
     let mut inbuf = Vec::new();
     while let (Ok(ty), Ok(len)) = (r.byte(), r.u16le()) {
         let payload = r.take((len as usize).min(r.rest())).unwrap_or(&[]);
-        // a process request is not answered (a scan per input is too
-        // slow), but its payload is decoded as the daemon decodes it: a
-        // pid list it takes encodes back to the same bytes
-        if ty == proto::req::PROCS
-            && let Ok((key, n, pids)) = proto::procs::decode_request(payload)
-            && !pids.is_empty()
-            && let Some(k) = proto::procs::SortKey::ALL.into_iter().find(|k| k.as_u8() == key)
-        {
-            let mut b = Vec::new();
-            proto::procs::request_pids_frame(&mut b, k, n, &pids).expect("at most MAX_PIDS");
-            assert!(payload.starts_with(&b[5..]), "a pid list reads back");
-        }
+        // some requests are not answered (reading the machine for every
+        // input is too slow), but their payloads are decoded as the
+        // daemon decodes them
+        crate::fuzzing::request_payload(ty, payload);
         let ty = match ty {
-            proto::req::PROCS | proto::req::SENSORS | proto::req::RELOAD | proto::req::SET_STORAGE | proto::req::STORAGE => proto::req::INFO,
+            proto::req::PROCS | proto::req::SENSORS | proto::req::RELOAD | proto::req::LISTENING | proto::req::SET_STORAGE | proto::req::STORAGE => {
+                proto::req::INFO
+            }
             t => t,
         };
         inbuf.u32le(1 + payload.len() as u32);
