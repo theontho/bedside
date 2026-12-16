@@ -48,9 +48,8 @@ process. The arrow keys pick a host (`▶`, in the cards, the table and the
 period view) and `Enter` opens it; `Enter` also opens the only host a
 filter leaves. The view keeps its own connections with the same backoff
 plus up to a quarter (so hosts lost together do not come back at once),
-looks names up on a thread (one lookup per host at a time), tries every
-address and fills the graphs with
-the last few minutes on connect. A host listed twice is shown once. In short
+connects on a thread (one per host at a time), tries every address and
+fills the graphs with the last few minutes on connect. A host listed twice is shown once. In short
 panes the hosts sit side by side. Cards keep at least 5 rows; with more
 hosts than fit the view scrolls by card rows and the footer counts the
 hosts above and below. Up to 256 hosts are shown; more are counted.

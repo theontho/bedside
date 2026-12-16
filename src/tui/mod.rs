@@ -56,15 +56,15 @@ use fmt::*;
 use keys::*;
 use model::*;
 use opener::*;
+pub use zoom::parse_at;
 use zoom::*;
 
 use input::{Act, Ev, GraphHover, GraphKind, GraphZones, Hint, Hits, Key, Mouse, Nav};
 
-/// `--dump WxH [--zoom N] [--ports]`: render one frame as text.
+/// `--dump WxH [--ports]`: render one frame as text.
 #[derive(Clone, Debug, Default)]
 pub struct Dump {
     pub spec: String,
-    pub zoom: u8,
     /// --ports: the ports view
     pub ports: bool,
     /// --dump-ansi: keep the colours (truecolor SGR per style change).
@@ -91,6 +91,10 @@ pub(crate) fn masked<'a>(privacy: u8, level: u8, prefix: &str, n: usize, real: &
 pub struct Opts {
     /// --fleet: start in the fleet view.
     pub fleet: bool,
+    /// --at TIME: the history around then ([`parse_at`]).
+    pub at: Option<(i64, bool)>,
+    /// --zoom N: an index in the zoom levels (0: live).
+    pub zoom: u8,
     /// --privacy 1|2 (p cycles it).
     pub privacy: u8,
     /// --no-mouse: no mouse reporting (config `mouse = false` too).

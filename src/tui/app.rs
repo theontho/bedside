@@ -689,11 +689,12 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
     if opts.fleet {
         st.toggle_fleet();
     }
+    st.mode = Mode::ALL[usize::from(opts.zoom).min(Mode::ALL.len() - 1)];
+    if let Some(at) = opts.at {
+        st.show_at(at, true);
+    }
     let mut app = App { scr: Screen::default(), st, frames: 0, bytes_out: 0, mouse: cfg.mouse && !opts.no_mouse };
     if let Some(d) = dump {
-        if d.zoom > 0 {
-            app.st.mode = Mode::ALL[(d.zoom as usize).min(Mode::ALL.len() - 1)];
-        }
         if d.ports && app.st.view == View::Host {
             app.st.view = View::Ports;
         }

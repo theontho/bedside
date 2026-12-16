@@ -6,7 +6,8 @@ starts the TUI (docs/TUI.md).
 ```
 bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (local daemon by default)
        [--fleet] [--privacy 1|2] [--no-mouse] [--interval SECONDS]
-       [--dump WxH | --dump-ansi WxH] [--zoom N] [--ports]
+       [--at T] [--zoom N]                          the history around T, at a zoom level (below)
+       [--dump WxH | --dump-ansi WxH] [--ports]
        [--keys STR] [--scroll ROWS]                 one frame as text (with colours), then exit
        [--tz local|host|UTC|ZONE]                   time zone for days and times (config: tz)
 bedside --version | --help
@@ -95,6 +96,13 @@ the command does not use, a bad value (`--interval abc`, `-n 0`,
 that lists the options the command takes. A command that needs a Cargo
 feature the build leaves out exits with code 2 and names the feature. The
 TUI needs a terminal; without one, use `--dump WxH`.
+
+`bedside --at T` opens the TUI with the history around T in the middle:
+`2026-12-01` (that day), `"2026-12-01 14:30"`, `14:30` (the last one) or
+`3h` (that long ago), in this machine's time, as the `@` prompt in the TUI
+takes it. It shows a day as a day and a time in an hour, or at the level
+`--zoom N` names (0 live, 1 an hour, 2 a day, 3 a week, 4 30 days, 5 90
+days, 6 a year). A time still to come is an error (exit code 2).
 
 `show`, `tail`, `summary` and `export` read through the daemon (the local
 socket, or `--host`), which includes the current hour. Without a running

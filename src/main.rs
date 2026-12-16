@@ -66,13 +66,15 @@ usage: bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (default); -
               [--privacy 1|2]                          for screenshots: 1 hides host names and
                                                        IPs, 2 also CPU/GPU, disk, NIC and program
                                                        names (p)
+              [--at T] [--zoom N]                      the history around T (2026-12-01, \"2026-12-01
+                                                       14:30\", 14:30, 3h), at a zoom level (0 live,
+                                                       1 1h .. 6 1y)
               [--no-mouse]                             no clicks/wheel; the terminal keeps its
                                                        own selection (config: mouse = false)
               [--interval SECONDS]                     sampling period when no daemon runs
               [--dump WxH | --dump-ansi WxH]           one frame as text (with colours), then exit;
-              [--zoom N] [--ports]                     with the zoom level (0 live .. 6 1y), the
-              [--keys STR] [--scroll ROWS]             ports view, keys pressed first and the page
-                                                       scrolled
+              [--ports] [--keys STR] [--scroll ROWS]   of the ports view, with keys pressed first
+                                                       and the page scrolled
               [--tz local|host|UTC|ZONE]               the zone of days and times (config: tz)
        bedside --version | --help
        bedside daemon [--interval SECONDS]                collector + read-only API
@@ -192,6 +194,7 @@ const OPTIONS: &[(&str, Val)] = &[
     ("--interval", Val::Interval("SECONDS")),
     ("--privacy", Val::Num("0|1|2", 0, 2)),
     ("--fleet", Val::Flag),
+    ("--at", Val::Text("T")),
     ("--no-mouse", Val::Flag),
     ("--dump", Val::Text("WxH")),
     ("--dump-ansi", Val::Text("WxH")),
@@ -246,7 +249,12 @@ const COMMON: [&str; 3] = ["--config", "--data", "--socket"];
 const HOST: [&str; 2] = ["--host", "--token"];
 
 const COMMANDS: &[Cmd] = &[
-    cmd("tui", true, &["--interval", "--privacy", "--fleet", "--no-mouse", "--dump", "--dump-ansi", "--zoom", "--ports", "--keys", "--scroll", "--tz"], 0),
+    cmd(
+        "tui",
+        true,
+        &["--interval", "--privacy", "--fleet", "--at", "--no-mouse", "--dump", "--dump-ansi", "--zoom", "--ports", "--keys", "--scroll", "--tz"],
+        0,
+    ),
     cmd("daemon", false, &["--interval", "--log", "--windows-service"], 0),
     cmd("status", false, &["--json"], 0),
     cmd("reload", false, &[], 0),
@@ -626,13 +634,18 @@ fn main() {
             let scroll: usize = args.opt("--scroll").and_then(|sc| sc.parse().ok()).unwrap_or(0);
             let dump = spec.map(|spec| tui::Dump {
                 spec: spec.to_string(),
-                zoom,
                 ports: args.flag("--ports"),
                 ansi: ansi.is_some(),
                 keys: args.opt("--keys").map(|k| k.as_bytes().to_vec()),
                 scroll,
             });
-            let opts = tui::Opts { fleet: args.flag("--fleet"), privacy: args.privacy(), no_mouse: args.flag("--no-mouse") };
+            let fleet = args.flag("--fleet");
+            let at = args.opt("--at").map(|t| if fleet { Err("shows one host, not --fleet".into()) } else { tui::parse_at(t) });
+            let at = at.transpose().unwrap_or_else(|e: String| {
+                elog!("--at: {e}");
+                exit(2);
+            });
+            let opts = tui::Opts { fleet, at, zoom, privacy: args.privacy(), no_mouse: args.flag("--no-mouse") };
             tui::main(&cfg, host, dump, opts)
         }
         "daemon" => {

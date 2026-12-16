@@ -2505,6 +2505,16 @@ fn zoom_goes_to_the_hovered_column_and_to_a_typed_time() {
     st.on_keys(b"@1999-01-01\r");
     assert!(st.goto.is_some() && st.status.contains("no history at 1999-01-01"), "{}", st.status);
     st.on_esc();
+    // `--at`: the same from a fresh start, or at the level asked for
+    for (text, zoom, mode, want) in
+        [("3h", Mode::Live, Mode::H1, now - 3 * 3600), (day.as_str(), Mode::Live, Mode::D1, t0 + 43200), (day.as_str(), Mode::W1, Mode::W1, t0 + 43200)]
+    {
+        (st.mode, st.offset) = (zoom, 0);
+        st.show_at(parse_at(text).unwrap(), true);
+        assert_eq!(st.mode, mode, "{text}");
+        centred(&st, want, 5);
+    }
+    assert!(parse_at("soon").unwrap_err().contains("not a time") && parse_at("2999-01-01").unwrap_err().contains("still to come"));
 }
 
 /// TUI-10: pasted text is typed into an open filter or dropped, and never
