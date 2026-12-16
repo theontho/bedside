@@ -175,8 +175,8 @@ impl<'c> State<'c> {
                 match k {
                     b'?' | b'q' | b'Q' => self.show_help = false,
                     3 => self.quit = true,
-                    b'j' => self.help_sel = (self.help_sel + 1) % btop::HELP_OPT_COUNT,
-                    b'k' => self.help_sel = (self.help_sel + btop::HELP_OPT_COUNT - 1) % btop::HELP_OPT_COUNT,
+                    b'j' => self.help_step(false),
+                    b'k' => self.help_step(true),
                     b'\r' | b'\n' | b' ' => self.toggle_help_opt(),
                     b'0' => self.apply_preset(0),
                     b'1' => self.apply_preset(1),
@@ -377,8 +377,8 @@ impl<'c> State<'c> {
             }
             if self.show_help {
                 match a {
-                    b'A' => self.help_sel = (self.help_sel + btop::HELP_OPT_COUNT - 1) % btop::HELP_OPT_COUNT,
-                    b'B' => self.help_sel = (self.help_sel + 1) % btop::HELP_OPT_COUNT,
+                    b'A' => self.help_step(true),
+                    b'B' => self.help_step(false),
                     b'C' | b'D' => self.toggle_help_opt(),
                     _ => return false,
                 }
@@ -494,8 +494,7 @@ impl<'c> State<'c> {
                     return true;
                 }
                 if self.show_help {
-                    self.help_sel =
-                        if up { (self.help_sel + btop::HELP_OPT_COUNT - 1) % btop::HELP_OPT_COUNT } else { (self.help_sel + 1) % btop::HELP_OPT_COUNT };
+                    self.help_step(up);
                     return true;
                 }
                 let dir = if up { Nav::Up } else { Nav::Down };

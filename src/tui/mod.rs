@@ -171,6 +171,9 @@ pub(crate) struct State<'c> {
     /// tests set their own)
     build: crate::sys::Build,
     help_sel: usize,
+    /// rows `help_sel` steps through, as last drawn: the options, and the
+    /// keys where they scroll
+    help_rows: usize,
     /// the storage page (opened with `S` in the `?` overlay)
     show_storage: bool,
     storage: storageview::View,
@@ -356,6 +359,7 @@ impl<'c> State<'c> {
             show_help: false,
             build: crate::sys::BUILD,
             help_sel: 0,
+            help_rows: btop::HELP_OPT_COUNT,
             show_storage: false,
             storage: storageview::View::default(),
             show_menu: false,

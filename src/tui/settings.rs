@@ -50,6 +50,12 @@ impl<'c> State<'c> {
         self.persist_btop_opts();
     }
 
+    /// Select the row above or below in the `?` overlay.
+    pub(super) fn help_step(&mut self, up: bool) {
+        let n = self.help_rows;
+        self.help_sel = (self.help_sel.min(n - 1) + if up { n - 1 } else { 1 }) % n;
+    }
+
     pub(super) fn toggle_help_opt(&mut self) {
         match self.help_sel {
             0 => self.look.update_opts(|o| o.graph_symbol = o.graph_symbol.next()),

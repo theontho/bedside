@@ -230,7 +230,7 @@ impl State<'_> {
             let figs = storageview::from_info(|k| self.info.get(k).map(str::to_string));
             storageview::draw(&self.storage, cx, s, &mut hits, &self.host_name(), figs, sys::now());
         } else if self.show_help {
-            btop::draw_help_overlay(self, cx, s, &mut hits);
+            self.help_rows = btop::draw_help_overlay(self, cx, s, &mut hits);
         }
         self.hits = hits;
     }
