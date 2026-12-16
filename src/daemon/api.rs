@@ -9,6 +9,7 @@ use crate::auth::{self, Mode};
 use crate::config::Config;
 use crate::proto::{self, check_query, req, resp};
 use crate::{elog, procs, sys};
+#[cfg(feature = "net")]
 use std::net::{IpAddr, Ipv4Addr};
 
 /// What the `[api]` disclosure settings (`proc_args`, `proc_env`) know of
@@ -217,7 +218,6 @@ impl Daemon<'_> {
         let now = sys::mono_ns();
         let mode = self.mode;
         let c = &mut self.clients[ci];
-        let ip = c.peer.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         match (ty, c.gate) {
             (_, Gate::Open) if ty != auth::req::HELLO => Ok(false),
             (auth::req::HELLO, Gate::Hello) => {
@@ -251,7 +251,7 @@ impl Daemon<'_> {
                 Err(auth::err::CLIENT_TOO_OLD)
             }
             #[cfg(feature = "net")]
-            (auth::req::KEY_EXCHANGE, Gate::Challenged(nonce)) => self.key_exchange(ci, nonce, payload, out, now, ip),
+            (auth::req::KEY_EXCHANGE, Gate::Challenged(nonce)) => self.key_exchange(ci, nonce, payload, out, now),
             // a second hello, or a request before authenticating
             (auth::req::HELLO, _) => {
                 c.close(now);
@@ -269,7 +269,8 @@ impl Daemon<'_> {
     /// "Encryption"). On success the answer is `X` and the encrypted
     /// session starts after it.
     #[cfg(feature = "net")]
-    fn key_exchange(&mut self, ci: usize, nonce: auth::Nonce, payload: &[u8], out: &mut Vec<u8>, now: u64, ip: IpAddr) -> Result<bool, &'static str> {
+    fn key_exchange(&mut self, ci: usize, nonce: auth::Nonce, payload: &[u8], out: &mut Vec<u8>, now: u64) -> Result<bool, &'static str> {
+        let ip = self.clients[ci].peer.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         // one handshake per nonce: a failure closes the connection
         // (a source past its attempts a second does not get here: `answer`
         // holds its request back)
