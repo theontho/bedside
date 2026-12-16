@@ -34,14 +34,11 @@ bedside service enable | disable | status | helper-plist [--system] [--dry-run]
                                                   the daemon as a user service (or --system for
                                                   a headless Windows Service)
 bedside macos-helper [--socket P] [--uid U] [--gid G]   optional read-only root helper (macOS)
-bedside report-issue [--output PATH] [--json] [--logs N] [--no-redact]
-                                                  collect a redacted diagnostic bundle (metrics,
-                                                  hardware probes, status, logs) for GitHub issues
 ```
 
 Every command except `import-btop` and `macos-helper` also accepts
 `--config PATH`, `--data DIR` and `--socket PATH`. The TUI, `show`, `tail`,
-`summary`, `ports`, `export` and `report-issue`
+`summary`, `ports` and `export`
 also take `--host NAME|ADDR` (a `[hosts]` name or an address) and `--token
 file:PATH|env:VAR` (the token for that `--host`, else its `[hosts]`
 entry's).
@@ -170,18 +167,6 @@ in a loop:
   `[api] proc_env` allows it (by default: with a token; docs/CONFIG.md); on
   macOS only for the daemon's own process unless the root helper runs,
   and then for its user's processes; not on Windows.
-
-- `bedside report-issue [--output PATH] [--json] [--logs N] [--no-redact]`:
-  collect a read-only, privacy-redacted Markdown (or `--json`) diagnostic
-  bundle for filing hardware-support or bug issues: build/platform identity,
-  daemon/service/helper status, redacted `config.toml`, live `INFO`/series/
-  sample/sensors with automatic missing-metric and permission-blocker
-  detection, raw OS/sysfs/driver probes (Linux powercap/hwmon/thermal/DRM/
-  nvgpu/NVML/power_supply, macOS sysctl/helper/SMC/IOReport, Windows OS/GPU),
-  and the last `N` (default 100) lines of daemon logs. Works whether the
-  daemon is running, stopped, or uninstalled, and accepts `--host` to inspect
-  a remote daemon. Tokens and secrets are always redacted even with
-  `--no-redact`.
 
 Add `--host NAME` to ask another machine's daemon. Running the daemon is
 opt-in (`bedside service enable`); do not enable or disable it, change its

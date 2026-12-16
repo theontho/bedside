@@ -20,7 +20,7 @@ holds a token for this client: `bedside token add laptop` there prints the
 line to save in the key file here ([SECURITY.md](SECURITY.md#api-tokens)
 has the steps). `tab` and `shift-tab` step through the hosts in the TUI,
 `--host NAME` opens one, and every report command (`summary`, `export`,
-`ports`, `show`, `tail`, `report-issue`) takes `--host` too.
+`ports`, `show`, `tail`) takes `--host` too.
 
 A host entry with a token is always encrypted, keyed by the token: its
 connections from the TUI, the fleet view, `--host` and the collector. A

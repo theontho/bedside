@@ -66,11 +66,6 @@ pub fn open_raw(addr: &str) -> io::Result<Conn> {
     connect(addr).map(Conn::new)
 }
 
-/// A connection to `addr` ([`connect_timeout`]), before the handshake.
-pub fn open_raw_timeout(addr: &str, timeout: Option<Duration>) -> io::Result<Conn> {
-    connect_timeout(addr, timeout).map(Conn::new)
-}
-
 /// A connection to `addr` ([`connect`]) after the hello every connection
 /// starts with, without a token (the local socket needs none): ready for
 /// requests. A daemon of another protocol version is an error that says

@@ -24,7 +24,7 @@ with its on-disk history and the TCP API (encrypted with tokens)
 
 Without any feature, bedside is the collector and daemon with its local API
 (Unix socket, or a named pipe on Windows), plus `status`, `reload`, `show`,
-`tail`, `summary`, `export`, `ports`, `service`, `report-issue` and
+`tail`, `summary`, `export`, `ports`, `service` and
 `connect --stdio`. The local API
 is always built: `ssh HOST bedside connect --stdio` works in every build.
 Like the process list (`p`), the listening-sockets request (`t`, `bedside
