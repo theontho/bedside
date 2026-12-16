@@ -693,7 +693,7 @@ mod seeds {
     }
 
     pub fn frames() -> Vec<Vec<u8>> {
-        let info = frame(resp::INFO, b"host=nas\nversion=0.4.0\nproto=4\ninterval=1\nprocs=cpu,mem\nsensors=1\nauth=required\ncaps=changes,events\n");
+        let info = frame(resp::INFO, b"host=nas\nversion=0.4.0\nproto=4\ninterval=1\nprocs=cpu,mem\nsensors=1\nauth=required\ncaps=changes,events,names\n");
         let mut dir = Vec::new();
         dir.u32le(7);
         dir.u16le(3);

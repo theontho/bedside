@@ -326,10 +326,11 @@ request with bytes left over, or too few, is answered `E` `Corrupt`.
 | `v`  | storage facts | none | `V` (daemons with `storage_cfg=1`); over TCP always `E` `LocalOnly` |
 | `u`  | set storage | text (see "Storage settings") | `O`; over TCP always `E` `LocalOnly` |
 | `y`  | changes     | 40-byte cursor (all zero: none; see [Changes](#changes-y--y)) | `Y` |
+| `r`  | recorded names | i64 start, i64 end (Unix seconds, `end` exclusive) | `R`: the series recorded in that time, also those no longer live |
 
 The info says which of `p` and `n` a daemon serves (`procs=…`; `sensors=1`,
 absent where the platform has no sensor readings), and whether it has
-events (`s` with flag 1) and `y` (`caps`); clients send them only then,
+events (`s` with flag 1), `y` and `r` (`caps`); clients send them only then,
 and show no process or sensors box otherwise.
 
 `l` makes the daemon re-read `[retention]` and `[budget]` from its config
@@ -849,7 +850,7 @@ is included. Unknown names yield a series with scale 0 and no data.
 | `I`  | info | text, `key=value` lines (see below) |
 | `D`  | directory | u32 generation, u16 n, n × (str16 name, u32 scale) |
 | `L`  | live sample | i64 t (Unix milliseconds), u16 n, n × i32 value (index = directory position; `NONE` = -2147483648 missing) |
-| `C`  | history | i64 start, u32 step, u32 nb, str16 tier, u16 ns, then per series: str16 name, u32 scale, u32 len, then `len` bytes of packed buckets (below) |
+| `C`  | history | i64 start, u32 step, u32 nb, str16 tier, u16 ns, then per series: str16 name, u32 scale, u32 len, then `len` bytes of packed buckets; then the covered seconds (both below) |
 | `P`  | processes | text (see "Processes") |
 | `N`  | sensors | text (see "Sensors") |
 | `O`  | reloaded | text: the retention and budgets now in use (to `l` and `u`) |
@@ -857,6 +858,7 @@ is included. Unknown names yield a series with scale 0 and no data.
 | `V`  | storage facts | text (see "Storage settings") |
 | `H`  | events | text (see [Events](#events-s-with-flag-1--h)); not an answer: only on a subscription with flag 1 |
 | `Y`  | changes | text (see [Changes](#changes-y--y)) |
+| `R`  | recorded names | u16 n, n × str16 name. The directory lists the series of now; these have data around the range asked for (whole chunk files are looked at, so a name may come from a little outside it). Series of features bedside no longer has (`ag.*`, `tok.*`, `ses`, `ses.*`, `lim.*`) are left out |
 | `A`  | hello answer | u32 version, u8 mode (0: nothing more needed, 2: authenticate), 32-byte nonce with mode 2 |
 | `X`  | key exchange | 48-byte Noise message; then records (see Encryption) |
 | `E`  | error | text (error name) |
@@ -905,6 +907,15 @@ any. (varint: unsigned LEB128; svarint: zigzag, then varint.) A 7-day
 query of every series is about a seventh of a fixed 16 bytes a bucket, as
 most buckets are empty or close to the one before.
 
+After the last series come, for each series in the same order, the seconds
+the samples of its buckets cover: each sample counts the interval it was
+taken at, which `interval` in the info need not be for older data. For the
+buckets with `n > 0`, in order: varint `k + 1` and varint count for a run of
+buckets that cover `k * n` seconds each (`k` 0: not known), or varint 0 and
+varint seconds for one bucket. Raw samples count their chunk's interval; for rollup buckets it
+is read off the fullest buckets nearby. An older daemon ends the answer
+before this part.
+
 ### Error names
 
 The text of an `E` frame is one of these names (the handshake's are under
@@ -913,7 +924,7 @@ as a generic error:
 
 | `E` text | when |
 |----------|------|
-| `BadRange` | a history query with `end <= start`, times outside ±2^62 s, or over 200 000 buckets |
+| `BadRange` | a history query or `r` with `end <= start`, times outside ±2^62 s, or over 200 000 buckets |
 | `TooLarge` | a history answer would exceed 16 MiB |
 | `Corrupt` | a request payload that does not decode |
 | `UnknownRequest` | a request type the daemon does not know |
@@ -960,7 +971,7 @@ as a generic error:
 | `procs` | `cpu,mem,disk,energy` | the daemon answers `p`; the sort keys it supports |
 | `sensors` | `1` | the daemon answers `n` |
 | `storage_cfg` | `1` | the daemon answers `v` and `u` on its local socket (absent from daemons built without storage) |
-| `caps` | `changes,events` | protocol features beyond the requests of version 4, comma-separated, in any order: `events` (it pushes events, `s` with flag 1 → `H`: [Events](#events-s-with-flag-1--h)), `changes` (it answers `y`: [Changes](#changes-y--y)). Later versions may add names; a client ignores those it does not know. Absent or without a name: the daemon has none of them |
+| `caps` | `changes,events,names` | protocol features beyond the requests of version 4, comma-separated, in any order: `events` (it pushes events, `s` with flag 1 → `H`: [Events](#events-s-with-flag-1--h)), `changes` (it answers `y`: [Changes](#changes-y--y)), `names` (it answers `r`). Later versions may add names; a client ignores those it does not know. Absent or without a name: the daemon has none of them |
 | `tz` | `Europe/Berlin` | the machine's time zone, its IANA name (absent when the machine names none, as with `TZ` set to a rule) |
 | `tz_offset` | `3600` | the machine's UTC offset now, seconds east |
 | `fan.N`, `fan.N.max` | `fan.0=Fan 1`, `fan.0.max=5779` | label and maximum rpm of fan series `fan.N` |

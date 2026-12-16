@@ -38,6 +38,9 @@ pub struct Db {
     pub quiet: bool,
     /// [budget] size limits, applied after time retention (crate::budget)
     pub budgets: crate::budget::Budgets,
+    /// time retention counts from before a jump of the clock
+    /// (store::trusted_now); logged once
+    clock_doubted: bool,
     /// the retention the time pass deletes raw, 1m and 15m files by, when
     /// not the tiers' own (the storage planner's under a total:
     /// crate::storageplan::time_retention)
@@ -75,7 +78,7 @@ pub struct Db {
     fresh_seal: i64,
     /// Steps that fail as on a full disk (see `fault`)
     #[cfg(test)]
-    faults: Vec<&'static str>,
+    pub(crate) faults: Vec<&'static str>,
 }
 
 /// More sealed hours than this waiting to be stored: the oldest leaves
@@ -131,6 +134,7 @@ impl Db {
             sealed: 0,
             quiet: false,
             budgets: crate::budget::Budgets::default(),
+            clock_doubted: false,
             time_retention: None,
             oldest: None,
             pending: VecDeque::new(),
@@ -562,6 +566,7 @@ impl Db {
 
     /// Append a sample (values indexed by registry id) at unix time t.
     pub fn append(&mut self, reg: &mut Registry, t: i64, vals: &[i64]) -> io::Result<()> {
+        self.fault("append")?;
         if !self.recovered {
             self.recover(reg, t)?;
         }
@@ -808,14 +813,25 @@ impl Db {
     }
 
     /// Time retention per tier, then the size budgets. Returns what the
-    /// budgets deleted.
+    /// budgets deleted. After a jump of the clock by a week or more the time
+    /// pass goes by the time before it, until a day of samples is stored at
+    /// the new time.
     pub fn retention(&mut self, now: i64) -> crate::budget::Trimmed {
         let mut removed = 0;
+        let mut hours = store::list_chunks(&self.root.join("raw"));
+        hours.extend(self.pending.iter().map(|p| p.start));
+        hours.sort_unstable();
+        hours.dedup();
+        let trusted = store::trusted_now(&hours, now);
+        if trusted != now && !self.clock_doubted {
+            elog!("nothing was stored for {} days before now: keeping old data until a day of samples is stored", (now - trusted) / 86400);
+        }
+        self.clock_doubted = trusted != now;
         for (i, mut t) in self.tiers.all().into_iter().enumerate() {
             if let Some(r) = self.time_retention {
                 t.retention = r[i];
             }
-            removed += store::apply_retention(&self.root, &t, now);
+            removed += store::apply_retention(&self.root, &t, trusted);
         }
         let t = crate::budget::enforce(&self.root, &self.tiers, &self.budgets, now);
         self.oldest = None;
@@ -836,32 +852,39 @@ impl Db {
 
     // ------------------------------------------------------------ queries
 
-    /// Range query across files of the chosen tier plus the open chunk.
-    /// The tiers a query picks from: each tier's retention at most what
-    /// it holds, though never under its default. A retention the storage
-    /// planner extended so sends a query to the tier that has its data
-    /// (raw just raised to a year still holds 30 days: older times go to
-    /// 1m), and a new install still reads raw for its first hours.
+    /// The tiers a query picks from, by what each holds
+    /// ([`store::bound_tiers`]).
     pub fn query_tiers(&mut self, now: i64) -> Tiers {
-        let root = &self.root;
-        let tiers = self.tiers;
-        let oldest = *self.oldest.get_or_insert_with(|| tiers.all().map(|t| store::list_chunks(&store::tier_dir(root, t.name)).first().copied()));
-        let def = Tiers::default().all();
-        let mut t = self.tiers;
-        for (i, tier) in [&mut t.raw, &mut t.m1, &mut t.m15].into_iter().enumerate() {
-            let held = oldest[i].map_or(0, |o| now.saturating_sub(o));
-            tier.retention = tier.retention.min(held.max(def[i].retention));
+        let oldest = self.oldest_files();
+        store::bound_tiers(&self.tiers, oldest, now)
+    }
+
+    /// The start of each tier's oldest chunk, kept between retention passes.
+    fn oldest_files(&mut self) -> [Option<i64>; 3] {
+        *self.oldest.get_or_insert_with(|| store::oldest_chunks(&self.root, &self.tiers))
+    }
+
+    /// The series with data in [start, end), those recorded no longer
+    /// included ([`store::names_in`]).
+    pub fn names_in(&mut self, reg: &Registry, start: i64, end: i64) -> Vec<String> {
+        let now = sys::now();
+        let tiers = self.query_tiers(now);
+        let overlaps = |h: i64| h < end && h.saturating_add(HOUR as i64) > start;
+        let waiting = self.pending.iter().filter(|p| overlaps(p.start)).map(|p| p.chunk.as_slice());
+        let mut names = store::names_in(&self.root, &tiers, start, end, now, waiting);
+        if overlaps(self.open_start) {
+            let have: std::collections::HashSet<String> = names.iter().cloned().collect();
+            let open = reg.list.iter().zip(&self.cols).filter(|(_, c)| c.is_some()).map(|(s, _)| &s.name);
+            names.extend(open.filter(|n| !have.contains(*n)).cloned());
         }
-        t
+        names
     }
 
     /// The first time each tier (raw, 1m, 15m) holds: its oldest chunk,
     /// or the open hour (which queries of every tier read) when that is
     /// earlier or the tier has no file yet.
     pub fn oldest_held(&mut self) -> [Option<i64>; 3] {
-        let root = &self.root;
-        let tiers = self.tiers;
-        let oldest = *self.oldest.get_or_insert_with(|| tiers.all().map(|t| store::list_chunks(&store::tier_dir(root, t.name)).first().copied()));
+        let oldest = self.oldest_files();
         let open = self.cols.iter().any(|c| c.is_some()).then_some(self.open_start);
         oldest.map(|o| match (o, open) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -869,6 +892,7 @@ impl Db {
         })
     }
 
+    /// Range query across files of the chosen tier plus the hours in memory.
     pub fn query(&mut self, reg: &Registry, names: &[&str], start: i64, end: i64, step: u32) -> QueryResult {
         let now = sys::now();
         let tier = store::pick_tier(&self.query_tiers(now), start, step, now);
@@ -951,6 +975,16 @@ mod tests {
         assert_eq!(pick(&mut db, now - 35 * day), "raw");
         assert_eq!(pick(&mut db, now - 60 * day), "1m", "raw holds 40 days, not its year");
         assert_eq!(pick(&mut db, now - 1000 * day), "15m", "1m holds 400 days");
+        // ST-3: a disk limit left raw 10 hours: 1m has the rest
+        let short = TmpDir::new("dbpick-short");
+        let (mut sdb, _reg) = fresh_db(&short.0);
+        for (t, age) in [(sdb.tiers.raw, 10 * 3600), (sdb.tiers.m1, 20 * day)] {
+            let d = store::tier_dir(&short.0, t.name);
+            sys::mkdirp(&d).unwrap();
+            std::fs::write(d.join(store::chunk_name(t.chunk_start(now - age))), b"x").unwrap();
+        }
+        assert_eq!(pick(&mut sdb, now - 5 * 3600), "raw");
+        assert_eq!(pick(&mut sdb, now - 3 * day), "1m");
         // an empty tier, or one younger than its default: as before
         db.tiers.raw.retention = 30 * day;
         assert_eq!(pick(&mut db, now - 29 * day), "raw");
@@ -1077,6 +1111,10 @@ mod tests {
         let j = crate::changes::Journal::open(None, hour).shared();
         db.changes = Some(j.clone());
         std::fs::write(root.join("raw").join(store::chunk_name(expired)), b"old").unwrap();
+        // a day stored since: the clock is not in doubt
+        for h in 1..=24 {
+            std::fs::write(root.join("raw").join(store::chunk_name(hour - h * 3600)), b"x").unwrap();
+        }
         db.recover(&mut reg, hour).unwrap();
         let cpu = reg.add("cpu", 1);
         for t in hour..hour + 10 {
@@ -1086,7 +1124,8 @@ mod tests {
         db.append(&mut reg, hour + 3600, &[7]).unwrap();
         db.append(&mut reg, hour + 3601, &[8]).unwrap();
         assert_eq!((db.value_at(cpu, hour + 3600), db.value_at(cpu, hour + 3601)), (7, 8));
-        assert_eq!(store::list_chunks(&root.join("raw")), Vec::<i64>::new(), "retention ran before the write");
+        let raw = || store::list_chunks(&root.join("raw"));
+        assert!(!raw().contains(&expired) && !raw().contains(&hour), "retention ran before the write");
         assert!(root.join("wal.0").exists());
         // a client syncs while the hour waits: it is in neither the files
         // nor the open hour, so storing it later is a change into the past
@@ -1095,7 +1134,7 @@ mod tests {
         // space is free again; the next retry (once a minute) stores the hour
         db.faults.clear();
         db.append(&mut reg, hour + 3602, &[9]).unwrap();
-        assert!(store::list_chunks(&root.join("raw")).is_empty(), "not retried within the minute");
+        assert!(!raw().contains(&hour), "not retried within the minute");
         db.retry_every_ns = 0;
         db.append(&mut reg, hour + 3603, &[9]).unwrap();
         assert_eq!(raw_at(root, hour, "cpu", 9), 9);
@@ -1695,5 +1734,26 @@ mod tests {
         let (mut db, mut reg) = fresh_db(root);
         db.recover(&mut reg, hour + 2).unwrap();
         assert_eq!(reg.list.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["cpu"]);
+    }
+
+    /// ST-5: one sample from a clock a month ahead expires nothing.
+    #[test]
+    fn a_clock_jump_does_not_expire_history() {
+        let root = TmpDir::new("clockjump");
+        let (mut db, _reg) = fresh_db(&root.0);
+        let now = sys::now();
+        let raw = root.0.join("raw");
+        let hours: Vec<i64> = (1..=30).map(|h| db.tiers.raw.chunk_start(now) - h * 3600).collect();
+        for &h in &hours {
+            std::fs::write(raw.join(store::chunk_name(h)), b"x").unwrap();
+        }
+        db.retention(now + 31 * 86400);
+        assert_eq!(store::list_chunks(&raw).len(), 30);
+        // a day of samples at the new time
+        for h in 0..24 {
+            std::fs::write(raw.join(store::chunk_name(hours[0] + 31 * 86400 + h * 3600)), b"x").unwrap();
+        }
+        db.retention(now + 32 * 86400);
+        assert_eq!(store::list_chunks(&raw).len(), 24);
     }
 }

@@ -84,7 +84,7 @@ impl<'a> Source<'a> {
                     interval: 1,
                     label: String::new(),
                     root: cfg.data_dir.clone(),
-                    tiers: cfg.tiers,
+                    tiers: store::held_tiers(&cfg.data_dir, &cfg.tiers, sys::now()),
                     copy: false,
                 };
                 s.interval = remote_interval(s.num("interval"));
@@ -250,16 +250,19 @@ impl<'a> Source<'a> {
 fn local_names(root: &std::path::Path, wal_reg: Option<&crate::series::Registry>) -> Vec<String> {
     let dir = store::tier_dir(root, "raw");
     let mut list: Vec<String> = Vec::new();
-    if let Some(reg) = wal_reg {
-        list.extend(reg.list.iter().map(|s| s.name.clone()));
-    }
     for &start in store::list_chunks(&dir).iter().rev().take(3) {
         let Ok(data) = store::read_chunk(&dir, start) else { continue };
         let Ok(mut cr) = ChunkReader::open(&data) else { continue };
         while let Ok(Some(e)) = cr.next_entry() {
-            if !list.iter().any(|n| *n == e.name) {
+            if !crate::series::removed(&e.name) && !list.iter().any(|n| *n == e.name) {
                 list.push(e.name.to_string());
             }
+        }
+    }
+    // after those of whole hours: the WAL lacks a series without a value yet
+    for s in wal_reg.iter().flat_map(|r| &r.list) {
+        if !list.contains(&s.name) {
+            list.push(s.name.clone());
         }
     }
     list

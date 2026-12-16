@@ -446,6 +446,11 @@ impl Daemon<'_> {
                 let c = self.changes_since(&cursor);
                 text_frame(&mut self.text_buf, out, resp::CHANGES, |s| proto::changes::write(s, &c));
             }
+            req::NAMES => {
+                proto::check_request(ty, payload)?;
+                let (start, stop) = proto::decode_names_request(payload).map_err(|_| "Corrupt")?;
+                proto::names_frame(out, &self.db.names_in(&self.reg, start, stop));
+            }
             _ => return Err("UnknownRequest"),
         }
         Ok(())
@@ -504,6 +509,30 @@ mod tests {
         assert_eq!(d.clients[0].session(), ses(false, true));
         d.clients[0].gate = Gate::Hello;
         assert_eq!(d.clients[0].session(), ses(false, false), "not through the gate");
+    }
+
+    /// `r` names what was recorded in a range, and refuses an empty one.
+    #[test]
+    fn names_of_a_time_range() {
+        let (_root, cfg) = test_cfg("dnames");
+        let mut d = test_daemon(&cfg);
+        let id = d.reg.add("x.live", 1) as usize;
+        let mut vals = vec![crate::codec::MISSING; d.reg.count()];
+        vals[id] = 1;
+        let now = sys::now();
+        d.db.append(&mut d.reg, now, &vals).unwrap();
+        let mut c = attach(&mut d);
+        for (start, stop, want) in [(now - 60, now + 1, Some(vec!["x.live".to_string()])), (now - 9000, now - 8000, Some(vec![])), (now, now, None)] {
+            let mut b = Vec::new();
+            proto::names_request_frame(&mut b, start, stop);
+            c.write_all(&b).unwrap();
+            d.read_client(0);
+            let (ty, body) = read_answer(&mut d, &mut c);
+            match want {
+                Some(w) => assert_eq!((ty, proto::decode_names(&body).unwrap()), (resp::NAMES, w)),
+                None => assert_eq!((ty, body.as_slice()), (resp::ERR, &b"BadRange"[..])),
+            }
+        }
     }
 
     /// `p` scans on demand (rates on a later request), falls back to cpu for

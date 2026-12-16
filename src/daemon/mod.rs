@@ -376,9 +376,9 @@ impl<'a> Daemon<'a> {
         s += &format!("tz_offset={offset}\n");
         s += &format!("auth={}\n", self.mode.name());
         // protocol features beyond the requests of version 4: pushed
-        // events (`s` flag 1 → `H`) and the change cursor (`y` → `Y`),
-        // served by every build
-        s += &format!("caps={},{}\n", proto::info::CAP_CHANGES, proto::info::CAP_EVENTS);
+        // events (`s` flag 1 → `H`), the change cursor (`y` → `Y`) and the
+        // names of a time range (`r` → `R`), served by every build
+        s += &format!("caps={},{},{}\n", proto::info::CAP_CHANGES, proto::info::CAP_EVENTS, proto::info::CAP_NAMES);
         let now_ns = sys::mono_ns();
         if self.store_info.is_empty() || self.db.sealed != self.store_sealed || now_ns.saturating_sub(self.store_info_ns) >= STORE_INFO_NS {
             self.store_info.clear();
@@ -1075,6 +1075,22 @@ mod tests {
 
     pub(super) fn read_answer(d: &mut Daemon, c: &mut LocalStream) -> (u8, Vec<u8>) {
         read_answer_of(d, 0, c)
+    }
+
+    /// ST-4: a sample that cannot be stored still goes to the subscribers.
+    #[cfg(feature = "storage")]
+    #[test]
+    fn a_failing_store_does_not_stop_the_live_stream() {
+        let (_root, cfg) = test_cfg("dtickfail");
+        let mut d = test_daemon(&cfg);
+        let mut c = attach(&mut d);
+        d.clients[0].subscribed = true;
+        d.db.faults = vec!["append"];
+        assert!(d.tick(sys::now()).is_err());
+        assert_eq!(read_answer(&mut d, &mut c).0, resp::DIRECTORY);
+        d.db.faults.clear();
+        d.clients[0].out.clear();
+        d.tick(sys::now() + 1).unwrap();
     }
 
     /// `l` re-reads [retention] and [budget] from the config file for a

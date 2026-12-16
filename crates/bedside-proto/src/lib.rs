@@ -225,6 +225,11 @@ pub mod req {
     /// the sync that handed it out (answer `Y`, text; see
     /// [`crate::changes`])
     pub const CHANGES: u8 = b'y';
+    /// i64 start, i64 end (Unix seconds, exclusive): the names of the series
+    /// recorded in that time, those no longer live included (answer `R`;
+    /// see [`crate::names_request_frame`]). Daemons with `names` in their
+    /// `caps` ([`crate::info::CAP_NAMES`]).
+    pub const NAMES: u8 = b'r';
 }
 
 /// Answer types (daemon to client).
@@ -255,6 +260,8 @@ pub mod resp {
     pub const EVENTS: u8 = b'H';
     /// text: what changed since a cursor (see [`crate::changes`])
     pub const CHANGES: u8 = b'Y';
+    /// u16 n, n × str16: series names (see [`crate::decode_names`])
+    pub const NAMES: u8 = b'R';
 }
 
 /// The error names a daemon sends in an `E` frame (text) instead of the
@@ -397,6 +404,10 @@ pub fn check_request(ty: u8, payload: &[u8]) -> Result<(), &'static str> {
         req::CHANGES => {
             changes::decode_request(payload).map_err(corrupt)?;
         }
+        req::NAMES => {
+            let (start, stop) = decode_names_request(payload).map_err(corrupt)?;
+            check_query::<&[u8]>(start, stop, u32::MAX, &[]).map_err(QueryError::name)?;
+        }
         _ => return Err(err::UNKNOWN_REQUEST),
     }
     Ok(())
@@ -455,7 +466,10 @@ impl std::error::Error for TooLarge {}
 /// bucket with data, varint count of empty buckets before it, varint n,
 /// svarint avg minus the previous such bucket's avg (0 before the first),
 /// svarint avg - min, svarint max - avg; then the varint count of trailing
-/// empty buckets, if any.
+/// empty buckets, if any. After the last series, for each series in the same
+/// order: the seconds its buckets with data cover ([`RSeries::secs`]), as
+/// varint `k + 1`, varint count for a run of buckets whose seconds are `k * n`,
+/// or varint 0, varint seconds for one bucket.
 ///
 /// [`check_query`] bounds a query by 16 bytes a bucket; packed buckets
 /// take a few bytes each, but a series of far-apart values can take up to
@@ -496,8 +510,67 @@ pub fn history_frame(b: &mut Vec<u8>, res: &QueryResult, raw: Option<&[&[u8]]>) 
             return Err(TooLarge);
         }
     }
+    for s in &res.series {
+        write_secs(b, &s.aggs);
+    }
+    if b.len() - at - 4 > MAX_FRAME as usize {
+        b.truncate(at);
+        return Err(TooLarge);
+    }
     end(b, at);
     Ok(())
+}
+
+/// The seconds a bucket's samples cover, as [`RSeries::secs`] holds them.
+fn secs32(a: &Agg) -> u32 {
+    if a.n <= 0 { 0 } else { a.secs.clamp(0, u32::MAX as i64) as u32 }
+}
+
+/// The covered seconds of a series' buckets with data (see [`history_frame`]).
+fn write_secs(b: &mut Vec<u8>, aggs: &[Agg]) {
+    // buckets in a row whose seconds are this multiple of their n
+    let (mut k, mut count) = (0u64, 0u64);
+    let flush = |b: &mut Vec<u8>, k: u64, count: &mut u64| {
+        if *count > 0 {
+            b.varint(k + 1);
+            b.varint(std::mem::take(count));
+        }
+    };
+    for a in aggs.iter().filter(|a| a.n > 0) {
+        let (secs, n) = (secs32(a) as u64, Bucket::of(a).n as u64);
+        if !secs.is_multiple_of(n) {
+            flush(b, k, &mut count);
+            b.varint(0);
+            b.varint(secs);
+            continue;
+        }
+        if secs / n != k {
+            flush(b, k, &mut count);
+            k = secs / n;
+        }
+        count += 1;
+    }
+    flush(b, k, &mut count);
+}
+
+/// Read what [`write_secs`] wrote for `buckets`.
+fn read_secs(r: &mut Reader, buckets: &[Bucket]) -> Result<Vec<u32>, Corrupt> {
+    let mut out = vec![0u32; buckets.len()];
+    let (mut k, mut count) = (0u64, 0u64);
+    for (o, bk) in out.iter_mut().zip(buckets).filter(|(_, bk)| bk.n > 0) {
+        if count == 0 {
+            match r.varint()? {
+                0 => {
+                    *o = u32::try_from(r.varint()?).map_err(|_| Corrupt)?;
+                    continue;
+                }
+                v => (k, count) = (v - 1, r.varint()?),
+            }
+        }
+        count = count.checked_sub(1).ok_or(Corrupt)?;
+        *o = k.checked_mul(bk.n as u64).and_then(|s| u32::try_from(s).ok()).ok_or(Corrupt)?;
+    }
+    if count > 0 { Err(Corrupt) } else { Ok(out) }
 }
 
 /// One bucket of a history answer. Values are stored integers (real value
@@ -537,12 +610,23 @@ pub struct RSeries {
     pub scale: u32,
     /// the answer's `nb` buckets, stored integers
     pub buckets: Vec<Bucket>,
+    /// the seconds the samples of each bucket cover, each sample counted at
+    /// the interval it was taken at ([`RSeries::covered`]); 0 for a bucket
+    /// without data, and empty when the daemon did not say
+    pub secs: Vec<u32>,
 }
 
 impl RSeries {
     /// A series of these buckets (stored integers; real = stored / `scale`).
     pub fn new(name: impl Into<String>, scale: u32, buckets: Vec<Bucket>) -> RSeries {
-        RSeries { name: name.into(), scale, buckets }
+        RSeries { name: name.into(), scale, buckets, secs: Vec::new() }
+    }
+
+    /// The seconds bucket i's samples cover; None without data, or when the
+    /// daemon did not say (an older one). A sampling interval longer than the
+    /// bucket covers more than the bucket's width.
+    pub fn covered(&self, i: usize) -> Option<u32> {
+        self.secs.get(i).copied().filter(|&s| s > 0)
     }
 
     /// Real value of bucket i's average, if it has data.
@@ -685,7 +769,12 @@ impl RFrame {
         let series = res
             .series
             .iter()
-            .map(|s| RSeries { name: s.name.clone(), scale: if s.scale == 0 { 1 } else { s.scale }, buckets: s.aggs.iter().map(Bucket::of).collect() })
+            .map(|s| RSeries {
+                name: s.name.clone(),
+                scale: if s.scale == 0 { 1 } else { s.scale },
+                buckets: s.aggs.iter().map(Bucket::of).collect(),
+                secs: s.aggs.iter().map(secs32).collect(),
+            })
             .collect();
         RFrame { start: res.start, step: res.step, nb: res.nb as u32, tier: res.tier.clone(), series }
     }
@@ -742,7 +831,13 @@ pub fn decode_history(payload: &[u8]) -> Result<RFrame, Corrupt> {
         if br.rest() != 0 {
             return Err(Corrupt);
         }
-        series.push(RSeries { name, scale, buckets: b });
+        series.push(RSeries { name, scale, buckets: b, secs: Vec::new() });
+    }
+    // an older daemon leaves them out
+    if r.rest() > 0 {
+        for s in &mut series {
+            s.secs = read_secs(&mut r, &s.buckets)?;
+        }
     }
     Ok(RFrame { start, step, nb, tier, series })
 }
@@ -769,6 +864,48 @@ pub fn query_frame(b: &mut Vec<u8>, start: i64, stop: i64, step: u32, names: &[&
         str16(b, n);
     }
     end(b, at);
+}
+
+/// A request (`r`) for the names of the series recorded in `[start, stop)`.
+///
+/// ```
+/// use bedside_proto as proto;
+///
+/// let mut b = Vec::new();
+/// proto::names_request_frame(&mut b, 1_800_000_000, 1_800_003_600);
+/// let (ty, payload) = proto::split_frame(&b).unwrap();
+/// assert_eq!((ty, proto::decode_names_request(payload)), (proto::req::NAMES, Ok((1_800_000_000, 1_800_003_600))));
+/// ```
+pub fn names_request_frame(b: &mut Vec<u8>, start: i64, stop: i64) {
+    let at = begin(b, req::NAMES);
+    b.i64le(start);
+    b.i64le(stop);
+    end(b, at);
+}
+
+/// Read an `r` payload: (start, stop).
+pub fn decode_names_request(payload: &[u8]) -> Result<(i64, i64), Corrupt> {
+    let mut r = Reader::new(payload);
+    let range = (r.i64le()?, r.i64le()?);
+    if r.rest() == 0 { Ok(range) } else { Err(Corrupt) }
+}
+
+/// The answer to `r`: an `R` frame (at most 65535 names).
+pub fn names_frame(b: &mut Vec<u8>, names: &[String]) {
+    let names = &names[..names.len().min(u16::MAX as usize)];
+    let at = begin(b, resp::NAMES);
+    b.u16le(names.len() as u16);
+    for n in names {
+        str16(b, n);
+    }
+    end(b, at);
+}
+
+/// Read an `R` payload.
+pub fn decode_names(payload: &[u8]) -> Result<Vec<String>, Corrupt> {
+    let mut r = Reader::new(payload);
+    let n = r.u16le()?;
+    (0..n).map(|_| read_str16(&mut r).map(str::to_string)).collect()
 }
 
 /// A history query as a `c` payload carries it ([`decode_query`]).
@@ -1169,7 +1306,7 @@ mod tests {
         res.series[0].scale = 1;
         let hi = i32::MAX as i64;
         for (i, a) in res.series[0].aggs.iter_mut().enumerate() {
-            *a = Agg { n: hi, min: -hi, max: hi, sum: if i % 2 == 0 { hi } else { -hi } as f64 * hi as f64 };
+            *a = Agg { n: hi, min: -hi, max: hi, sum: if i % 2 == 0 { hi } else { -hi } as f64 * hi as f64, secs: 1 };
         }
         let mut c = vec![1, 2, 3];
         assert_eq!(history_frame(&mut c, &res, None), Err(TooLarge));
@@ -1183,7 +1320,8 @@ mod tests {
         let mut c = Vec::new();
         history_frame(&mut c, &res, None).unwrap();
         let p = &c[5..];
-        for cut in 0..p.len() {
+        // the covered seconds (2 bytes here) may be missing, not cut
+        for cut in (0..p.len()).filter(|&cut| cut != p.len() - 2) {
             assert!(decode_history(&p[..cut]).is_err(), "cut at {cut}");
         }
         // too many buckets claimed
@@ -1192,16 +1330,17 @@ mod tests {
         assert!(decode_history(&big).is_err());
         // a gap past the end, then trailing bytes
         // header 23 bytes, then "cpu" str16, scale, len: the body is
-        // gap 3, n, avg, avg - min, max - avg, trailing gap 6
+        // gap 3, n, avg, avg - min, max - avg, trailing gap 6; then the
+        // covered seconds (not counted, 1 bucket)
         let body = 23 + 5 + 4 + 4;
-        assert_eq!(&p[body..], [3, 1, 10, 0, 0, 6]);
+        assert_eq!(&p[body..], [3, 1, 10, 0, 0, 6, 1, 1]);
         let mut gap = p.to_vec();
         gap[body] = 11;
         assert!(decode_history(&gap).is_err());
         // a series body with a byte after its last bucket
         let mut extra = p.to_vec();
         extra[body - 4..body].copy_from_slice(&7u32.to_le_bytes());
-        extra.push(0);
+        extra.insert(p.len() - 2, 0);
         assert!(decode_history(&extra).is_err());
     }
 
@@ -1288,6 +1427,45 @@ mod tests {
         assert!(decoded > 500, "the mutations should still decode sometimes ({decoded})");
     }
 
+    /// RPT-8: the covered seconds travel with each bucket, also where the
+    /// interval changed within one; an answer without them still reads.
+    #[test]
+    fn covered_seconds_round_trip() {
+        let mut res = QueryResult::new(&["cpu", "slow", "none"], 0, 600, 60, "raw");
+        res.add_raw_slots(0, 0, 1, std::iter::repeat_n(5, 150), 1);
+        res.add_raw_slots(0, 150, 2, std::iter::repeat_n(5, 200), 1);
+        res.add_raw_slots(1, 0, 300, std::iter::repeat_n(5, 2), 1);
+        let mut b = Vec::new();
+        history_frame(&mut b, &res, None).unwrap();
+        let f = decode_history(&b[5..]).unwrap();
+        assert_eq!(f, RFrame::from_result(&res));
+        assert_eq!(f.series[0].secs, [60, 60, 60, 60, 60, 60, 60, 60, 60, 10]);
+        assert_eq!((f.series[0].buckets[2].n, f.series[1].covered(0), f.series[1].covered(1)), (45, Some(300), None));
+        assert_eq!(f.series[2].secs, [0; 10]);
+        // runs: (1 s, 2 buckets), one of its own, (2 s, 7 buckets); (300 s, 2)
+        let tail = [2, 2, 0, 60, 3, 7, 173, 2, 2];
+        assert!(b.ends_with(&tail), "{b:?}");
+        let old = decode_history(&b[5..b.len() - tail.len()]).unwrap();
+        assert!(old.series[0].secs.is_empty() && old.series[0].covered(0).is_none());
+        assert!(decode_history(&b[5..b.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn names_round_trip() {
+        let names = ["cpu".to_string(), "d.old.u".to_string()];
+        let mut b = Vec::new();
+        names_frame(&mut b, &names);
+        assert_eq!(split_frame(&b).map(|(ty, p)| (ty, decode_names(p).unwrap())), Some((resp::NAMES, names.to_vec())));
+        assert!(decode_names(&b[5..b.len() - 1]).is_err());
+        let ask = |a: i64, z: i64| {
+            let mut b = Vec::new();
+            names_request_frame(&mut b, a, z);
+            check_request(b[4], &b[5..])
+        };
+        assert_eq!((ask(1, 2), ask(2, 2), check_request(req::NAMES, &[0; 15])), (Ok(()), Err(err::BAD_RANGE), Err(err::CORRUPT)));
+        assert_eq!(ask(0, SANE_TIME), Err(err::BAD_RANGE));
+    }
+
     #[test]
     fn bucket_stats_and_times() {
         let mut res = QueryResult::new(&["cpu"], 1000, 1060, 30, "raw");
@@ -1334,6 +1512,7 @@ mod tests {
         for v in [55, 65, -3] {
             res.series[0].aggs[1].add_raw(v);
         }
+        res.series[0].aggs[1].add_secs(3);
         res.series[0].aggs[5].add_raw(1 << 40);
         res.series[1].scale = 1;
         res.series[1].aggs[0].add_raw(7);
@@ -1345,11 +1524,11 @@ mod tests {
         history_frame(&mut c2, &res, None).unwrap();
         assert_eq!(
             hex(&c),
-            "5100000043e8030000000000000a000000080000000200316d030003006370750a0000000f00000001034e54340301b0ffffff0f0000020200fffe010000000600000000010e000007010078010000000100000008"
+            "5700000043e8030000000000000a000000080000000200316d030003006370750a0000000f00000001034e54340301b0ffffff0f0000020200fffe010000000600000000010e000007010078010000000100000008020101010101"
         );
         assert_eq!(
             hex(&c2),
-            "5700000043e8030000000000000a000000080000000200316d030003006370750a0000000f00000001034e54340301b0ffffff0f00000208006d656d2e75736564010000000600000000010e000007010078010000000100000008"
+            "5d00000043e8030000000000000a000000080000000200316d030003006370750a0000000f00000001034e54340301b0ffffff0f00000208006d656d2e75736564010000000600000000010e000007010078010000000100000008020101010101"
         );
     }
 }

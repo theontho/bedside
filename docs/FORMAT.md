@@ -70,6 +70,12 @@ furthest through its retention (`(now - start) / retention`, ties in raw,
 1m, 15m order). The newest file of each kind and any file whose span
 reaches `now` are never deleted (`src/budget.rs`).
 
+A clock that jumps ahead would make all history look expired. So when no raw
+hour is stored for a week or more before the newest ones (or before `now`),
+the age limit counts from the end of what was stored before that gap, until
+24 hours are stored after it. A machine that was off that long so expires old
+data a day of running later.
+
 ## Directory layout
 
 ```
@@ -82,7 +88,8 @@ reaches `now` are never deleted (`src/budget.rs`).
   raw/<start>.vch            sealed raw chunks (start = Unix seconds, decimal)
   1m/<start>.vch             1-minute rollup chunks
   15m/<start>.vch            15-minute rollup chunks
-  *.vch.bad                  chunks that failed to decode, moved aside (never read)
+  *.vch.bad                  chunks that failed to decode, moved aside (never read);
+                             deleted with their tier's retention
   tz                         the machine's time zone and when it changed (text)
   changes                    writes into the past, for clients' sync cursors (text)
   collector/<host>/          another host's history, pulled by the collector
@@ -92,7 +99,8 @@ reaches `now` are never deleted (`src/budget.rs`).
 
 Every complete file is written atomically: write `.tmp-<name>`, fsync,
 rename over `<name>`, fsync the directory. Readers ignore `.tmp-*`; one left
-by a crash is an unfinished write and may be deleted.
+by a crash is an unfinished write; the daemon deletes those in the tier
+directories after a day.
 
 "fsync" here and below means `fcntl(F_FULLFSYNC)` on macOS (falling back to
 `fsync()` where the file system refuses it), since a plain `fsync()` there
@@ -113,7 +121,8 @@ offset size  field
 6      1     u8 kind: 0 = raw, 1 = rollup
 7      1     u8 reserved = 0
 8      8     i64 start          chunk start, Unix seconds
-16     4     u32 interval       seconds per slot
+16     4     u32 interval       seconds per slot (raw: the `interval` it was
+                                sampled at, whatever is configured now)
 20     4     u32 slots          slots per column (chunk_secs / interval)
 24     4     u32 nseries
 28     ...   nseries entries

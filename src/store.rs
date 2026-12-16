@@ -631,20 +631,166 @@ fn bucketize(cols: &mut Cols, cstart: i64, interval: u32, vals: &[i64], raw_star
 
 // ---------------------------------------------------------------- retention
 
-/// Delete chunks whose whole span is older than now - retention. Returns count removed.
+/// Delete what is past the retention of `tier`: chunks, and chunks moved
+/// aside (`.vch.bad`), whose whole span is older than now - retention; also
+/// the unfinished writes a crash left (`.tmp-*`), after a day. Returns the
+/// count of chunks removed.
 pub fn apply_retention(root: &Path, tier: &Tier, now: i64) -> usize {
     let dir = tier_dir(root, tier.name);
     let mut removed = 0;
-    for s in list_chunks(&dir) {
+    for name in sys::list_dir(&dir) {
+        let path = dir.join(&name);
+        if name.starts_with(".tmp-") {
+            let age = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+            if age.is_some_and(|a| a.as_secs() > 86400) {
+                let _ = std::fs::remove_file(path);
+            }
+            continue;
+        }
+        let Some(s) = parse_chunk_name(name.strip_suffix(".bad").unwrap_or(&name)) else { continue };
         if s.saturating_add(tier.chunk_secs as i64) <= now.saturating_sub(tier.retention) {
-            let _ = std::fs::remove_file(dir.join(chunk_name(s)));
+            let _ = std::fs::remove_file(path);
             removed += 1;
         }
     }
     removed
 }
 
+/// A gap in the stored hours this long may be a clock that jumped ahead.
+const JUMP_SECS: i64 = 7 * 86400;
+/// This many hours stored after such a gap: the new time is the real one.
+const JUMP_HOLDS: usize = 24;
+
+/// The time to count retention from. A clock that jumps ahead makes all
+/// history look expired, and a machine that was off for long looks the same:
+/// so after a gap of a week or more in the stored hours `starts`
+/// (ascending), the end of what was stored before it stands for `now` until
+/// a day's worth of hours is stored after it.
+pub fn trusted_now(starts: &[i64], now: i64) -> i64 {
+    let (mut t, mut next, mut after) = (now, now, 0);
+    for &s in starts.iter().rev().filter(|&&s| s <= now) {
+        if after >= JUMP_HOLDS {
+            break;
+        }
+        let end = s.saturating_add(HOUR as i64);
+        if next.saturating_sub(end) >= JUMP_SECS {
+            t = end;
+        }
+        next = s;
+        after += 1;
+    }
+    t
+}
+
+/// Rebuild the rollup chunk of `tier` at `cstart` from the finer tiers'
+/// files (1m, then raw, whose data wins), merging into the chunk there, if
+/// any. False when they hold nothing of its span.
+pub fn rebuild_rollup(scratch: &mut Scratch, root: &Path, tiers: &Tiers, tier: &Tier, cstart: i64) -> io::Result<bool> {
+    let end = cstart.saturating_add(tier.chunk_secs as i64);
+    let mut found = false;
+    for from in [tiers.m1, tiers.raw].into_iter().filter(|t| t.name != tier.name) {
+        let mut names = Names::default();
+        names.add_tier(root, &from, cstart, end);
+        let names: Vec<&str> = names.list.iter().map(String::as_str).collect();
+        let mut res = QueryResult::new(&names, cstart, end, tier.interval, from.name);
+        query_files(root, &from, &mut res);
+        let buckets: Vec<Vec<bedside_proto::Bucket>> = res.series.iter().map(|s| s.aggs.iter().map(bedside_proto::Bucket::of).collect()).collect();
+        let src: Vec<Pulled> = res.series.iter().zip(&buckets).map(|(s, b)| Pulled { name: &s.name, scale: s.scale, first: 0, b }).collect();
+        found |= src.iter().any(RollupSource::has_data);
+        merge_pulled(scratch, root, tier, cstart, &src)?;
+    }
+    Ok(found)
+}
+
+// ---------------------------------------------------------------- series names
+
+/// Series names in the order found, each once.
+#[derive(Default)]
+struct Names {
+    list: Vec<String>,
+    seen: std::collections::HashSet<String, sys::FastBuildHasher>,
+}
+
+impl Names {
+    fn add(&mut self, name: &str) {
+        if !self.seen.contains(name) {
+            self.seen.insert(name.to_string());
+            self.list.push(name.to_string());
+        }
+    }
+
+    /// The names in a chunk file (its entries are not decoded).
+    fn add_chunk(&mut self, data: &[u8]) {
+        let Ok(mut cr) = ChunkReader::open(data) else { return };
+        while let Ok(Some(e)) = cr.next_entry() {
+            self.add(&e.name);
+        }
+    }
+
+    /// The names in the chunks of `tier` that overlap [start, end).
+    fn add_tier(&mut self, root: &Path, tier: &Tier, start: i64, end: i64) {
+        let dir = tier_dir(root, tier.name);
+        let mut buf = Vec::new();
+        for s in list_chunks(&dir) {
+            if s < end && s.saturating_add(tier.chunk_secs as i64) > start && read_chunk_into(&dir, s, &mut buf).is_ok() {
+                self.add_chunk(&buf);
+            }
+        }
+    }
+}
+
+/// The series that have data in the files around [start, end), also those
+/// recorded no longer (a disk or GPU since removed), without the ones of
+/// removed features. Whole chunks are looked at, of the finest tier that
+/// has files for the range and holds it in at most 64 of them, so a name may
+/// come from a little outside the range. `tiers` are as [`held_tiers`] gives them; `more` are
+/// encoded chunks that are not in the files.
+pub fn names_in<'a>(root: &Path, tiers: &Tiers, start: i64, end: i64, now: i64, more: impl Iterator<Item = &'a [u8]>) -> Vec<String> {
+    let span = end.saturating_sub(start);
+    let fits = |t: &Tier| span <= 64 * t.chunk_secs as i64 && start >= now.saturating_sub(t.retention);
+    let mut names = Names::default();
+    for tier in [tiers.raw, tiers.m1].into_iter().filter(fits).chain([tiers.m15]) {
+        names.add_tier(root, &tier, start, end);
+        if !names.list.is_empty() {
+            break;
+        }
+    }
+    more.for_each(|d| names.add_chunk(d));
+    names.list.retain(|n| !crate::series::removed(n));
+    names.list
+}
+
 // ---------------------------------------------------------------- queries
+
+/// `tiers` for picking the one a query reads ([`pick_tier`]): each with its
+/// retention at most what it holds, given the start of its oldest chunk
+/// (raw, 1m, 15m). A tier a disk limit keeps shorter than its retention, or
+/// whose retention was just extended, so sends a query to the coarser tier
+/// that has the data. While no coarser tier holds anything older (a new
+/// install), the finest one keeps its default retention.
+pub fn bound_tiers(tiers: &Tiers, oldest: [Option<i64>; 3], now: i64) -> Tiers {
+    let def = Tiers::default().all();
+    let all = tiers.all();
+    let mut t = *tiers;
+    for (i, tier) in [&mut t.raw, &mut t.m1, &mut t.m15].into_iter().enumerate() {
+        let held = oldest[i].map_or(0, |o| now.saturating_sub(o).max(0));
+        // a coarser chunk before the one that this tier's oldest is in
+        let older = |o: i64| (i + 1..3).any(|c| oldest[c].is_some_and(|x| x < all[c].chunk_start(o)));
+        let least = if oldest[i].is_some_and(older) { 0 } else { def[i].retention };
+        tier.retention = tier.retention.min(held.max(least));
+    }
+    t
+}
+
+/// The start of the oldest chunk of each tier.
+pub fn oldest_chunks(root: &Path, tiers: &Tiers) -> [Option<i64>; 3] {
+    tiers.all().map(|t| list_chunks(&tier_dir(root, t.name)).first().copied())
+}
+
+/// [`bound_tiers`] by the files under `root`.
+pub fn held_tiers(root: &Path, tiers: &Tiers, now: i64) -> Tiers {
+    bound_tiers(tiers, oldest_chunks(root, tiers), now)
+}
 
 /// The coarsest tier with slot interval <= step that still retains `start`;
 /// else the finest tier that does.
@@ -686,7 +832,18 @@ impl FileQuerySession {
         } else {
             None
         };
-        FileQuerySession { dir, tier, chunks: None, cursor: 0, name_idx, cols: Vec::new(), u: Vec::new(), file_buf: Vec::new(), matches: Vec::new(), without: Vec::new() }
+        FileQuerySession {
+            dir,
+            tier,
+            chunks: None,
+            cursor: 0,
+            name_idx,
+            cols: Vec::new(),
+            u: Vec::new(),
+            file_buf: Vec::new(),
+            matches: Vec::new(),
+            without: Vec::new(),
+        }
     }
 
     /// Leave out what the files hold of the hours that start at `hours`
@@ -907,12 +1064,64 @@ fn fold_entry<T: SlotVal>(kind: Kind, ws: &[SlotWindow], cols: &[T], slots: usiz
         sr.scale = scale;
     }
     let to_scale = sr.scale;
-    for w in ws {
-        if kind == Kind::Raw {
+    if kind == Kind::Raw {
+        for w in ws {
             fold_raw(w, cols, &mut sr.aggs, scale, to_scale);
-        } else {
-            fold_rollup(w, cols, slots, &mut sr.aggs, scale, to_scale);
         }
+    } else if let Some(w) = ws.first() {
+        let secs = SampleSecs::of(&cols[..slots], w.iv);
+        for w in ws {
+            fold_rollup(w, cols, slots, &secs, &mut sr.aggs, scale, to_scale);
+        }
+    }
+}
+
+/// How long each raw sample counted in a rollup chunk stood for, read off
+/// its counts: a bucket sampled throughout holds bucket length / interval
+/// samples. Taken per stretch of the chunk (an hour of 1m buckets, 2 h of
+/// 15m ones), as the interval may have been changed; a stretch without
+/// several full buckets (the machine slept) goes by the whole chunk.
+struct SampleSecs {
+    stretch: usize,
+    secs: Vec<i64>,
+}
+
+impl SampleSecs {
+    fn of<T: SlotVal>(ns: &[T], iv: i64) -> Self {
+        let stretch = (3600 / iv.max(1)).max(8) as usize;
+        let whole = Self::measure(ns, iv, 1).unwrap_or(1);
+        SampleSecs { stretch, secs: ns.chunks(stretch).map(|c| Self::measure(c, iv, 4).unwrap_or(whole)).collect() }
+    }
+
+    /// The seconds a sample from the fullest buckets, when at least `least`
+    /// are that full.
+    fn measure<T: SlotVal>(ns: &[T], iv: i64, least: usize) -> Option<i64> {
+        let (mut max, mut hits) = (0, 0);
+        // the closest two buckets with data
+        let (mut last, mut gap) = (None, usize::MAX);
+        for (i, n) in ns.iter().enumerate() {
+            let Some(n) = n.decode().filter(|&n| n > 0) else { continue };
+            if n > max {
+                (max, hits) = (n, 0);
+            }
+            hits += (n == max) as usize;
+            if let Some(l) = last.replace(i) {
+                gap = gap.min(i - l);
+            }
+        }
+        match max {
+            0 => None,
+            _ if hits < least => None,
+            // an interval of a bucket or longer: one sample every so many
+            1 => Some(iv.saturating_mul(if gap == usize::MAX { 1 } else { gap as i64 })),
+            _ => Some((iv.saturating_add(max / 2) / max).max(1)),
+        }
+    }
+
+    /// The seconds the `n` samples of slot `i` (of `iv` seconds) cover.
+    fn covered(&self, i: usize, n: i64, iv: i64) -> i64 {
+        let each = self.secs[i / self.stretch];
+        n.saturating_mul(each).min(iv.max(each))
     }
 }
 
@@ -998,6 +1207,7 @@ fn fold_raw<T: SlotVal>(w: &SlotWindow, vals: &[T], aggs: &mut [Agg], from_scale
         for (&raw, agg) in vals[i_start..i_start + count].iter().zip(&mut aggs[b0..b0 + count]) {
             if let Some(v) = raw.decode() {
                 agg.add_raw(v);
+                agg.add_secs(iv);
             }
         }
     } else if same_scale && step % iv == 0 {
@@ -1021,7 +1231,8 @@ fn fold_raw<T: SlotVal>(w: &SlotWindow, vals: &[T], aggs: &mut [Agg], from_scale
                     sum += v as f64;
                 }
             }
-            *agg = Agg { n: cnt, min: lo, max: hi, sum };
+            let secs = agg.secs.saturating_add((cnt - agg.n).saturating_mul(iv));
+            *agg = Agg { n: cnt, min: lo, max: hi, sum, secs };
             i += n;
             b += 1;
             take = per;
@@ -1035,6 +1246,7 @@ fn fold_raw<T: SlotVal>(w: &SlotWindow, vals: &[T], aggs: &mut [Agg], from_scale
             }
             if let Some(v) = raw.decode() {
                 aggs[b].add_raw(if same_scale { v } else { rescale(v, from_scale, to_scale) });
+                aggs[b].add_secs(iv);
             }
             w.advance(&mut b, &mut rem);
         }
@@ -1043,7 +1255,7 @@ fn fold_raw<T: SlotVal>(w: &SlotWindow, vals: &[T], aggs: &mut [Agg], from_scale
 
 /// Add the rollup buckets in `cols` (the four columns of `slots` each, at
 /// `from_scale`) in the window to `aggs` (at `to_scale`).
-fn fold_rollup<T: SlotVal>(w: &SlotWindow, cols: &[T], slots: usize, aggs: &mut [Agg], from_scale: u32, to_scale: u32) {
+fn fold_rollup<T: SlotVal>(w: &SlotWindow, cols: &[T], slots: usize, secs: &SampleSecs, aggs: &mut [Agg], from_scale: u32, to_scale: u32) {
     let same_scale = from_scale == to_scale;
     let cn = &cols[COL_N * slots..];
     let cmin = &cols[COL_MIN * slots..];
@@ -1058,6 +1270,7 @@ fn fold_rollup<T: SlotVal>(w: &SlotWindow, cols: &[T], slots: usize, aggs: &mut 
         if let Some(n) = cn[i].decode()
             && n > 0
         {
+            aggs[b].add_secs(secs.covered(i, n, w.iv));
             let min = cmin[i].decode().unwrap_or(MISSING);
             let avg = cavg[i].decode().unwrap_or(MISSING);
             let max = cmax[i].decode().unwrap_or(MISSING);
@@ -2497,5 +2710,110 @@ mod tests {
         assert_eq!(pq.find("s000").unwrap().aggs[5].min, 9000);
         assert_eq!(pq.find("s199").unwrap().aggs[10].min, 50);
         assert_eq!(pq.find("brand_new").unwrap().aggs[2].min, 777);
+    }
+
+    /// ST-5: a gap of a week or more is believed once a day's worth of hours
+    /// is stored after it; a long power-off expires old data all the same.
+    #[test]
+    fn a_clock_far_ahead_is_not_trusted_at_once() {
+        let (h, day) = (3600i64, 86400i64);
+        let t0: i64 = 1_796_515_200;
+        let mut hours: Vec<i64> = (0..100).map(|i| t0 + i * h).collect();
+        let end = t0 + 100 * h;
+        assert_eq!(trusted_now(&hours, end + 10), end + 10);
+        assert_eq!(trusted_now(&hours, end + 6 * day), end + 6 * day, "a few days off");
+        assert_eq!(trusted_now(&[], end), end);
+        let late = end + 31 * day;
+        assert_eq!(trusted_now(&hours, late), end);
+        hours.extend((0..23).map(|i| late + i * h));
+        assert_eq!(trusted_now(&hours, late + 23 * h), end);
+        // a second jump before the first one is believed
+        assert_eq!(trusted_now(&hours, late + 90 * day), end);
+        // the clock is put right again: hours ahead of it do not count
+        assert_eq!(trusted_now(&hours, end + 10), end + 10);
+        hours.push(late + 23 * h);
+        assert_eq!(trusted_now(&hours, late + 24 * h), late + 24 * h, "a day stored at the new time");
+        // a machine used for an hour every ten days still expires old data
+        let rare: Vec<i64> = (0..60).map(|i| t0 + i * 10 * day).collect();
+        assert_eq!(trusted_now(&rare, t0 + 600 * day), t0 + 36 * 10 * day + h);
+    }
+
+    /// ST-9: what was moved aside goes with its tier's retention, and
+    /// unfinished writes after a day.
+    #[test]
+    fn retention_takes_stray_files_too() {
+        let root = TmpDir::new("stray");
+        let tier = Tiers::default().raw;
+        let dir = tier_dir(&root.0, "raw");
+        sys::mkdirp(&dir).unwrap();
+        let now: i64 = 1_796_515_200;
+        let old = now - 31 * 86400;
+        for n in [format!("{old}.vch.bad"), format!("{now}.vch.bad"), ".tmp-1.vch".into(), ".tmp-2.vch".into(), "notes".into()] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        let f = std::fs::OpenOptions::new().write(true).open(dir.join(".tmp-1.vch")).unwrap();
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86400)).unwrap();
+        drop(f);
+        apply_retention(&root.0, &tier, now);
+        let mut left = sys::list_dir(&dir);
+        left.sort();
+        assert_eq!(left, [".tmp-2.vch".to_string(), format!("{now}.vch.bad"), "notes".into()]);
+    }
+
+    /// RPT-8: the covered time of a bucket follows the interval its samples
+    /// were taken at, in every tier.
+    #[test]
+    fn buckets_know_the_seconds_they_cover() {
+        let root = TmpDir::new("covered");
+        let root = &root.0;
+        let mut s = Scratch::new();
+        let tiers = Tiers::default();
+        sys::mkdirp(tier_dir(root, "raw")).unwrap();
+        let day: i64 = 1_796_515_200;
+        // eight hours each at 1 s, 2 s and 300 s, then half an hour at 1 s
+        for hr in 0..25i64 {
+            let iv: u32 = match hr {
+                0..8 | 24 => 1,
+                8..16 => 2,
+                _ => 300,
+            };
+            let vals: Vec<i64> = (0..3600 / iv).map(|i| if hr == 24 && i >= 1800 { MISSING } else { 5 }).collect();
+            let h = Hour { start: day + hr * 3600, interval: iv, series: vec![OwnedSeries { name: "cpu".into(), scale: 1, vals }] };
+            std::fs::write(tier_dir(root, "raw").join(chunk_name(h.start)), h.encode(&mut s).unwrap()).unwrap();
+            let raws = [RawSeries { name: "cpu", scale: 1, vals: &h.series[0].vals }];
+            for t in tiers.rollups() {
+                rollup_into(&mut s, root, &t, h.start, iv, &raws).unwrap();
+            }
+        }
+        for t in tiers.all() {
+            let mut res = QueryResult::new(&["cpu"], day, day + 25 * 3600, 3600, t.name);
+            query_files(root, &t, &mut res);
+            let secs: Vec<i64> = res.series[0].aggs.iter().map(|a| a.secs).collect();
+            for (h, want) in [(0, 3600), (3, 3600), (12, 3600), (20, 3600), (24, 1800)] {
+                assert_eq!(secs[h], want, "{} hour {h}: {secs:?}", t.name);
+            }
+        }
+    }
+
+    /// ST-11: names come from the chunks of the range, whatever is live.
+    #[test]
+    fn names_of_a_range_include_series_since_gone() {
+        let root = TmpDir::new("names");
+        let root = &root.0;
+        let mut s = Scratch::new();
+        let tiers = Tiers::default();
+        let day: i64 = 1_796_515_200;
+        let now = day + 100 * 86400;
+        let v = vec![1i64; 3600];
+        for (start, name) in [(day, "d.old.u"), (day, "tok.cost"), (now - 7200, "cpu")] {
+            for t in tiers.rollups() {
+                rollup_into(&mut s, root, &t, start, 1, &[RawSeries { name, scale: 1, vals: &v }]).unwrap();
+            }
+        }
+        let held = held_tiers(root, &tiers, now);
+        let names = |a: i64, b: i64| names_in(root, &held, a, b, now, std::iter::empty());
+        assert_eq!(names(day, now), ["d.old.u", "cpu"]);
+        assert_eq!(names(day, day + 86400), ["d.old.u"]);
+        assert_eq!(names(now - 86400, now), ["cpu"], "raw has no files: 1m");
     }
 }
