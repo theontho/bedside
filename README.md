@@ -17,10 +17,9 @@ written in Rust. One binary of about 2.4–3.4 MB has three parts:
   [btop](https://github.com/aristocratos/btop). It reads the local daemon
   or a remote one, and samples by itself when none runs. It zooms from live
   to a year with scrollback and shows many hosts at once in a fleet view.
-- **`bedside show | tail | summary | export | ports | storage | status | fsck | report-issue`**
+- **`bedside show | tail | summary | export | ports | storage | status | fsck`**
   query stored history and live state for people and scripts (`--json`,
-  `--csv`), manage disk limits, verify chunks, and collect redacted
-  hardware/diagnostic bundles.
+  `--csv`), manage disk limits, and verify chunks.
 
 It needs no root and no service beyond its own daemon; its dependencies
 are `libc`, `getrandom` and, for the encrypted TCP API, `snow` and `sha2`.
@@ -158,8 +157,7 @@ each feature set):
 
 - [INSTALL.md](INSTALL.md): installing, building, the service, the
   optional helpers.
-- [docs/CLI.md](docs/CLI.md): every command, scripting, SSH transport, and
-  `bedside report-issue` diagnostic bundles.
+- [docs/CLI.md](docs/CLI.md): every command, scripting, and SSH transport.
 - [docs/TUI.md](docs/TUI.md): the views, keys, layout, colours, mouse and
   privacy.
 - [docs/METRICS.md](docs/METRICS.md): what is measured on Linux, macOS and

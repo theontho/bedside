@@ -145,8 +145,8 @@ same `SHA256SUMS`. It is bedside built with
 (docs/FEATURES.md): the collector and daemon with the on-disk store, the
 local API and the TCP API with token authentication and encryption
 (docs/SECURITY.md, "Encryption"), plus `status`, `reload`, `storage`,
-`show`, `tail`, `summary`, `export`, `ports`, `fsck`, `token`, `service`,
-`report-issue` and `connect --stdio`. It leaves out the TUI and the
+`show`, `tail`, `summary`, `export`, `ports`, `fsck`, `token`, `service`
+and `connect --stdio`. It leaves out the TUI and the
 history collector; `bedside --version` says so.
 
 Use it on a headless machine that you watch from elsewhere, through the

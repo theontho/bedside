@@ -28,13 +28,6 @@ pub struct Build {
     pub time: Option<i64>,
 }
 
-/// This binary's git commit (short SHA from build.rs), or empty when not
-/// built from a git checkout.
-pub const BUILD_SHA: &str = match option_env!("BEDSIDE_BUILD_SHA") {
-    Some(s) => s,
-    None => "",
-};
-
 /// Parse an optional decimal Unix timestamp at compile time.
 pub(crate) const fn parse_build_time(s: Option<&str>) -> Option<i64> {
     let Some(s) = s else { return None };

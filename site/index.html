@@ -71,7 +71,7 @@
     </article>
     <article class="card">
       <h3><code>summary · ports · export</code></h3>
-      <p>Queries live daemons or chunk files directly for p5/p50/p95/max percentiles, kWh and dollar cost, listening ports, CSV and JSON exports, disk-limit planning (<code>storage</code>), chunk verification (<code>fsck</code>), and redacted diagnostic bundles (<code>report-issue</code>).</p>
+      <p>Queries live daemons or chunk files directly for p5/p50/p95/max percentiles, kWh and dollar cost, listening ports, CSV and JSON exports, disk-limit planning (<code>storage</code>), and chunk verification (<code>fsck</code>).</p>
     </article>
   </div>
 
@@ -173,8 +173,7 @@ bedside                        # live TUI (local daemon or standalone)
 bedside --fleet                # all hosts in ~/.config/bedside/config.toml
 bedside summary --since 7d     # percentiles, threshold time, kWh, cost
 bedside ports                  # listening TCP and UDP sockets
-bedside export --since 1d --csv
-bedside report-issue           # redacted diagnostic bundle for bug reports</code></pre>
+bedside export --since 1d --csv</code></pre>
     </div>
   </div>
   <p class="small muted">Shortcuts: <code>?</code> keys and options, <code>+/-</code> zoom (live to 1 year), <code>h/l</code> scroll history, <code>tab</code> next host, <code>f</code> fleet (<code>1-9</code> opens a host), <code>1-8</code> panels, <code>p</code> privacy. Docs: <a href="https://github.com/theontho/bedside/blob/main/README.md">README</a>, <a href="https://github.com/theontho/bedside/blob/main/docs/CONFIG.md">configuration</a>, <a href="https://github.com/theontho/bedside/blob/main/docs/CLI.md">commands</a>, <a href="https://github.com/theontho/bedside/blob/main/docs/FORMAT.md">storage format</a> and <a href="https://github.com/theontho/bedside/blob/main/docs/PROTOCOL.md">wire protocol</a>.</p>
