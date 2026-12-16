@@ -197,7 +197,7 @@ fn cmp_keys(a: &Key, b: &Key, rev: bool) -> std::cmp::Ordering {
 fn sort_by_key(v: &mut [usize], key: impl Fn(usize) -> Key, rev: bool) {
     let keys: Vec<(usize, Key)> = v.iter().map(|&i| (i, key(i))).collect();
     let mut idx: Vec<usize> = (0..keys.len()).collect();
-    idx.sort_by(|&a, &b| cmp_keys(&keys[a].1, &keys[b].1, rev).then(keys[a].0.cmp(&keys[b].0)));
+    idx.sort_unstable_by(|&a, &b| cmp_keys(&keys[a].1, &keys[b].1, rev).then(keys[a].0.cmp(&keys[b].0)));
     let out: Vec<usize> = idx.iter().map(|&k| keys[k].0).collect();
     v.copy_from_slice(&out);
 }

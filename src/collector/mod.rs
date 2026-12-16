@@ -565,7 +565,7 @@ pub fn usage(dir: &Path) -> Vec<(String, usize, u64, State)> {
         }
         out.push((d, files, bytes, State::load(&hdir)));
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     out
 }
 

@@ -489,7 +489,7 @@ mod mac {
             }
         }
         // a socket on several descriptors of one process: once
-        out.sort_by_key(|a| (a.proto, a.port, a.addr, a.pid));
+        out.sort_unstable_by_key(|a| (a.proto, a.port, a.addr, a.pid));
         out.dedup();
         unreadable
     }
