@@ -493,6 +493,7 @@ pub struct Fleet {
     pub filter: String,
     /// typing the filter
     pub filter_edit: bool,
+    typed: super::fmt::Typed,
     /// the table's (and the cards') order: a column, or the hosts table's
     /// order (None); `sort_rev` turns it around
     pub sort: Option<table::Col>,
@@ -527,6 +528,7 @@ impl Fleet {
             table_on: false,
             filter: String::new(),
             filter_edit: false,
+            typed: Default::default(),
             sort: None,
             sort_rev: false,
             tscroll: Default::default(),
