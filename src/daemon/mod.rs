@@ -1,5 +1,6 @@
 //! `bedside daemon`: sample every interval, append to the store, serve the
-//! read-only API on a Unix socket and optional TCP listeners.
+//! read-only API on a Unix socket (a named pipe on Windows) and optional
+//! TCP listeners.
 use crate::auth::{self, Mode};
 use crate::budget;
 use crate::codec::{MISSING, Put};

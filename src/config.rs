@@ -734,8 +734,8 @@ impl Storage {
     }
 }
 
-/// Which storage settings are the planner's (docs/STORAGE.md, "One total
-/// per machine"): the daemon replans them from the disk and the growth
+/// Which storage settings are the planner's (docs/STORAGE.md, "One disk
+/// limit per machine"): the daemon replans them from the disk and the growth
 /// it measures. Set by hand: `[budget] total` with a size or "off", and a
 /// raw, 1m or 15m line of `[retention]` or `[budget]` without the
 /// [`AUTO_MARK`] comment. A missing line is the planner's.
@@ -795,7 +795,7 @@ fn has_auto_mark(comment: &str) -> bool {
     c == AUTO_MARK || c.strip_suffix(AUTO_MARK).is_some_and(|rest| rest.ends_with([' ', '\t']))
 }
 
-/// Calls `f(category, code, comment)` for each raw, 1m, 15m or jobs line
+/// Calls `f(category, code, comment)` for each raw, 1m or 15m line
 /// under `[section]` (any of its sections).
 fn each_line(text: &str, section: &str, mut f: impl FnMut(usize, &str, &str)) {
     for l in toml::lines(text) {
@@ -805,7 +805,7 @@ fn each_line(text: &str, section: &str, mut f: impl FnMut(usize, &str, &str)) {
     }
 }
 
-/// The category (raw, 1m, 15m, jobs) a `[section]` line sets.
+/// The category (raw, 1m, 15m) a `[section]` line sets.
 fn category(l: &toml::Line, section: &str) -> Option<usize> {
     match l.kind {
         toml::Kind::Pair(k, _) if l.section == section => crate::budget::NAMES.iter().position(|n| *n == k),

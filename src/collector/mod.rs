@@ -449,10 +449,7 @@ fn pull_span(
         // a 1-minute pull answered from the host's 15-minute tier (older
         // than its own 1-minute retention) would put a quarter hour into
         // one minute: the 15-minute pull has it
-        let ok = match k {
-            0 => matches!(f.tier.as_str(), "raw" | "1m"),
-            _ => f.tier != "job",
-        };
+        let ok = k != 0 || matches!(f.tier.as_str(), "raw" | "1m");
         if ok && f.step == tier.interval && f.start == from {
             let pulled: Vec<store::Pulled> = f
                 .series

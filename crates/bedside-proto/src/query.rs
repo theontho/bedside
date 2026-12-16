@@ -70,7 +70,7 @@ pub struct QueryResult {
     pub step: u32,
     /// number of buckets
     pub nb: usize,
-    /// the storage tier the buckets came from (`raw`, `1m`, `15m`, `job`)
+    /// the storage tier the buckets came from (`raw`, `1m`, `15m`)
     pub tier: String,
     /// one entry per series asked for, in the order asked
     pub series: Vec<SeriesResult>,

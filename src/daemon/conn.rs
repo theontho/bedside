@@ -24,7 +24,7 @@ const MAX_OUT_HARD: usize = MAX_OUT + proto::MAX_FRAME as usize + (1 << 20);
 /// taken output for this long is closed.
 const IDLE_NS: u64 = 30_000_000_000;
 /// Largest request frame from a TCP client that has not authenticated yet
-/// (auth = required): `a` and `h` are tiny.
+/// (auth = required): `a` and `x` are tiny.
 pub(super) const PREAUTH_REQ: usize = 1024;
 /// A TCP client must finish the handshake this soon after connecting.
 pub(super) const AUTH_DEADLINE_NS: u64 = 10_000_000_000;
