@@ -23,6 +23,15 @@ impl ListScroll {
         self.first.min(max)
     }
 
+    /// The first item and the room the last frame had.
+    pub fn shown_first(&self) -> usize {
+        self.first.min(self.max.get())
+    }
+
+    pub fn room(&self) -> usize {
+        self.page.get()
+    }
+
     pub fn nav(&mut self, n: Nav) -> bool {
         let (max, page) = (self.max.get(), self.page.get());
         let old = self.first.min(max);
@@ -147,6 +156,16 @@ impl State<'_> {
         // the storage page captures keys, so it shows even over "too small"
         if (full && self.show_help) || (self.show_storage && (full || !self.show_menu)) {
             self.draw_overlays(cx, s);
+        }
+        if let Some(text) = self.goto.as_deref() {
+            // over the footer (or the touch dock's last row) of any layout
+            let y = s.h - 1;
+            s.repeat(0, y, ' ', s.w, Style::PLAIN);
+            let typed = sf!(48, "go to: {text}▏");
+            // what was wrong with the last try, else what it takes
+            let help = if self.status_kind == StatusKind::ZoomNotice { cx.scrub(&self.status) } else { "2026-12-01 · 2026-12-01 14:30 · 14:30 · 3h".into() };
+            let segs = [Hint::new(&typed).styled(cx.hi_st()), Hint::new("Enter shows it"), Hint::new("Esc cancels"), Hint::new(&help)];
+            input::hint_line(s, y, s.w, &segs, 0, None);
         }
         // after every overlay, dock and menu: no cell keeps the terminal's
         // own colours while the theme paints the rest
@@ -301,6 +320,7 @@ impl State<'_> {
             Hint::act("←", Act::Key(b'h')),
             Hint::act("→", Act::Key(b'l')).joined(),
             Hint::new(" scroll").joined(),
+            Hint::act(if self.mode != Mode::Live { "@ go to" } else { "" }, Act::Key(b'@')),
             Hint::act(sync, Act::Key(b's')),
             Hint::new(panels_hint),
             Hint::act(if self.hosts.len() > 1 { "tab host" } else { "" }, Act::Key(b'\t')),

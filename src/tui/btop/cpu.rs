@@ -220,9 +220,6 @@ pub(super) fn live_interval_ms(st: &State, cx: &Ctx) -> u64 {
     if st.local.is_some() {
         return if cx.o.update_ms > 0 { u64::from(cx.o.update_ms) } else { u64::from(st.interval_s.max(1)) * 1000 };
     }
-    if let Some(ms) = st.info.num("interval_ms").filter(|&v| v > 0.0) {
-        return (ms.round() as u64).clamp(1000, 3_600_000);
-    }
     if let Some(secs) = st.info.num("interval").filter(|&v| v > 0.0) {
         return ((secs * 1000.0).round() as u64).clamp(1000, 3_600_000);
     }
@@ -235,7 +232,7 @@ pub(super) fn live_interval_ms(st: &State, cx: &Ctx) -> u64 {
 fn cpu_top_right_tag(st: &State, cx: &Ctx, graph_w: usize, avail_w: usize) -> crate::tui::SBuf<24> {
     let fits = |s: &str| tag_width(&[(s, PLAIN)]) <= avail_w;
     if st.zoomed() {
-        let full = sf!(24, "zoom {}", st.mode.name());
+        let full = st.zoom_label();
         if fits(&full) {
             return full;
         }

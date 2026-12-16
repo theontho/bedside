@@ -37,10 +37,11 @@ that row back to the view.
 |---|---|
 | `q` | quit |
 | `?` | help and options over any view: the keys of the view shown and the options (saved on change); in it `0` `1` `2` pick a panel preset (defaults, CPU and processes, everything but processes and sensors) and `S` opens the storage page |
-| `tab` / `shift-tab` | switch host (or press `f` for fleet view, where `1`–`9` or click opens a host) |
-| `+` / `z` | zoom in |
+| `tab` / `shift-tab` | switch host (or press `f` for fleet view, where `1`–`9`, a click, or the arrows and `Enter` open a host) |
+| `+` / `z` | zoom in; with the pointer on a zoomed graph, on the time under it (so do a click there and `Enter`) |
 | `-` / `Z` | zoom out (live → 1h → 1d → 1w → 1mo → 3mo → 1y; a level reads the coarsest tier with a value per graph dot: on windows up to 336 columns the 1-minute tier for 1d and the 15-minute one from 1w on). Not past the level that already shows all of the host's history: the status line says when it starts, and a window that starts before the data says `since 11-04` in its label |
 | `←` / `→`, or `h` / `l` | scroll back and forth |
+| `@` | go to a time in the history: type `2026-12-01` (that day), `2026-12-01 14:30`, `14:30` (the last one) or `3h` (that long ago) and `Enter`; `Esc` cancels |
 | `L` / `g` | back to live |
 | `s` | one scale for download and upload (btop view) |
 | `b` | ports view: every listening TCP and UDP socket with its pid, program and command line (in it, `o` `n` sort by port or program, the same key again reverses; `/` filters as you type, on what is shown; `Esc` clears the filter, then goes back) |
@@ -48,7 +49,8 @@ that row back to the view.
 | `v` | fleet view: cards or a table with one line per host; by default the table when the cards do not fit (`v` picks the other one, `v` again goes back to choosing by size) |
 | `n` `s` `c` `m` `w` `g` `l` `u` | fleet view: sort the hosts (cards and table) by name, state, CPU, memory, power, GPU, load or uptime; `<` / `>` step through every column, a click on a table heading sorts by it; the same key again reverses the order |
 | `/` | fleet view: show only hosts whose name holds the text typed (`Enter` keeps it, `Esc` clears it) |
-| `e` | fleet view: energy and cost per host over a period (in it, `d` switches between today and the last 7 or 30 days, `D` types in another number of days, `n` `w` `c` sort by name, kWh, cost) |
+| `e` | fleet view: energy and cost per host over a period (in it, `d` switches between today and the last 7 or 30 days, `n` `w` `c` sort by name, kWh, cost) |
+| `↑` `↓` `←` `→`, `Enter` | fleet view: pick a host (`▶`), open it; `Esc` drops the pick |
 | `p` | privacy level for screenshots |
 | `r` | reconnect now |
 | `c` `m` `d` `n` `e` | sort the process box by CPU, memory, disk, network or energy; `T` by cumulative CPU time, TIME+ (only the keys the host offers); the active key again (or a tap on its tag) reverses the order |
@@ -323,6 +325,8 @@ keeps the terminal's own background and draws dark text on it.
 `bedside import-btop --theme light` also accepts these names.
 Colours are 24-bit when `COLORTERM` is `truecolor` or `24bit`, and on
 Windows also when it is not set; otherwise the 256-colour palette is used.
+With `NO_COLOR` set (to anything but an empty value) the TUI draws without
+colours, only bold and dim text; `--dump-ansi` keeps them.
 
 ## Hosts, cache and reconnecting
 
@@ -332,9 +336,29 @@ Windows also when it is not set; otherwise the 256-colour palette is used.
 - A host whose data has not arrived yet shows "loading…", never the
   previous host's values.
 - A dropped, silent or refused connection is retried with backoff from 1 s
-  to 10 s. While the local daemon is down, the TUI samples by itself.
+  to 10 s. One the daemon refuses for too many failed attempts is tried
+  again after 1 minute, then 2, up to 5; a rejected or missing token only
+  when you press `r`. While the local daemon is down, the TUI samples by itself.
 - A `[hosts]` entry that is this machine is skipped, since the local socket
   already shows it.
+
+## The terminal
+
+Each frame is one write of what changed since the last, as a synchronized
+update (mode 2026) where the terminal knows it. A live sample waits up to
+0.1 s for the process and sensor rows that go with it, the fleet's hosts
+share a frame when their samples arrive within 0.15 s, a moving pointer
+redraws at most 30 times a second, and a window being resized is drawn once
+it has kept its size for 40 ms. While a zoomed window's history is on its way,
+the label says `loading 1w…` and no energy or cost is given. Samples that
+never came (the host slept) are gaps in the live graphs. `BEDSIDE_STATS=1`
+prints frames, bytes and CPU time on exit. Windows larger than 900 columns by
+1000 rows are drawn up to that size. Accents that follow their letter as separate characters (macOS
+stores file names so) are joined to it.
+
+Pasted text (bracketed paste, mode 2004) is typed into the filter or prompt
+that is open, up to its first line end, and otherwise dropped: it never runs
+as keys.
 
 ## Mouse and touch
 

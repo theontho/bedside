@@ -220,8 +220,9 @@ host needs a token. Any `E` during the handshake is an authentication
 failure, except the version errors.
 
 Clients show an authentication failure as its own state ("auth failed"),
-not as an unreachable host, and do not retry it on their own: retries
-would only run into the rate limit.
+not as an unreachable host, and do not retry a token the daemon rejected
+on their own. The TUI does retry `RateLimited`, after 1 minute and then up
+to 5, and any other error of the handshake after 10 s and then longer.
 
 ## Encryption
 

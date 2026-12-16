@@ -72,7 +72,8 @@ file:PATH` gives a token to `--host ADDR` on the command line. The TUI,
 the fleet view, `--host`, `export` and `summary` all authenticate; a host
 that refuses the token shows "auth failed" (in the fleet card and the host
 view) rather than "unreachable", and is not retried until you press `r`
-(or reopen the fleet view).
+(or reopen the fleet view). A host that refuses for too many failed
+attempts is tried again by itself after 1 to 5 minutes.
 
 The daemon refuses to start if the tokens file is readable by anyone else,
 and the client refuses a key file that is. After a failed attempt an

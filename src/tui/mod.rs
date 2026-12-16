@@ -4,9 +4,10 @@
 //! back to sampling locally when no daemon runs on the local socket, and
 //! reconnects by itself when the daemon connection drops.
 //!
-//! Rendering does not allocate in the steady state: text is formatted into
-//! fixed stack buffers (`SBuf`), history lives in fixed rings, and the
-//! screen's cell and output buffers change only on resize.
+//! Rendering allocates little: most text is formatted into fixed stack
+//! buffers (`SBuf`), history lives in fixed rings, and the screen's cell
+//! and output buffers change only on resize. Lists (the process rows, the
+//! fleet's order) and names are built anew for each frame.
 use crate::collect::Collector;
 use crate::config::{Config, Host};
 use crate::proto::{self, Conn, ConnError, Fill, resp};
@@ -139,6 +140,14 @@ pub(crate) struct State<'c> {
     offset: i64, // seconds back from now (scrollback)
     z: Box<Zoom>,
     z_dirty: bool,
+    /// `z` is of another window than the one picked: its answer is on the
+    /// way (`z_out` history queries are out)
+    z_stale: bool,
+    z_out: u32,
+    paste: Paste,
+    paste_ns: u64,
+    /// the go-to-time prompt (`@`) while it is typed
+    goto: Option<String>,
     z_last_ns: u64,
     /// the first time the host's history holds (the changes answer), and
     /// whether this connection asked for it
@@ -148,7 +157,9 @@ pub(crate) struct State<'c> {
     status: String,
     status_kind: StatusKind,
     status_until_ns: u64,
-    conn_status: String,
+    /// the connection's status as shown, and with the host's name masked
+    /// (privacy 1 and 2)
+    conn_status: [String; 2],
     /// `b`: the listening sockets; their answers also feed the process
     /// detail card's ports line
     show_ports: bool,
@@ -312,6 +323,8 @@ pub struct App<'c> {
 }
 
 struct Opening {
+    /// when the attempt began
+    at_ns: u64,
     host_i: usize,
     retry: bool,
     since: Option<i64>,
@@ -338,6 +351,11 @@ impl<'c> State<'c> {
             mode: Mode::Live,
             offset: 0,
             z: Box::default(),
+            z_stale: false,
+            z_out: 0,
+            paste: Paste::None,
+            paste_ns: 0,
+            goto: None,
             z_dirty: true,
             z_last_ns: 0,
             hist_oldest: None,
@@ -346,7 +364,7 @@ impl<'c> State<'c> {
             status: String::new(),
             status_kind: StatusKind::None,
             status_until_ns: 0,
-            conn_status: String::new(),
+            conn_status: Default::default(),
             show_ports: false,
             ports: portsview::View::default(),
             ports_local: None,
@@ -438,27 +456,37 @@ impl<'c> State<'c> {
     /// Persistent connection/error status. Background retries avoid clobbering
     /// an active transient notice; it surfaces once the notice expires or is
     /// dismissed.
-    fn set_conn_status(&mut self, urgent: bool, args: std::fmt::Arguments) {
-        self.conn_status = fmt_cut(STATUS_MAX, args);
+    fn set_conn_status(&mut self, urgent: bool, text: impl Fn(u8) -> String) {
+        // the text at privacy 0 and above, so `p` masks it at once
+        self.conn_status = [0, 1].map(|p| fmt_cut(STATUS_MAX, format_args!("{}", text(p))));
         if urgent || !matches!(self.status_kind, StatusKind::Notice | StatusKind::ZoomNotice) {
-            self.status.clone_from(&self.conn_status);
-            self.status_kind = StatusKind::Conn;
-            self.status_until_ns = 0;
+            self.show_conn_status();
         }
+    }
+
+    fn conn_status(&self) -> &str {
+        &self.conn_status[usize::from(self.privacy >= 1)]
+    }
+
+    /// The status line says what the connection does, or nothing.
+    fn show_conn_status(&mut self) {
+        self.status = self.conn_status().to_string();
+        self.status_kind = if self.status.is_empty() { StatusKind::None } else { StatusKind::Conn };
+        self.status_until_ns = 0;
+    }
+
+    /// `p`: the next privacy level. The status line follows: a connection's
+    /// names its host at the new level, a notice (which may name one) goes.
+    pub(super) fn cycle_privacy(&mut self) {
+        self.privacy = (self.privacy + 1) % 3;
+        self.show_conn_status();
     }
 
     pub(super) fn clear_notice(&mut self) -> bool {
         if !matches!(self.status_kind, StatusKind::Notice | StatusKind::ZoomNotice) {
             return false;
         }
-        self.status_until_ns = 0;
-        if self.conn_status.is_empty() {
-            self.status.clear();
-            self.status_kind = StatusKind::None;
-        } else {
-            self.status.clone_from(&self.conn_status);
-            self.status_kind = StatusKind::Conn;
-        }
+        self.show_conn_status();
         true
     }
 
@@ -467,7 +495,7 @@ impl<'c> State<'c> {
     }
 
     pub(super) fn clear_conn_status(&mut self) {
-        self.conn_status.clear();
+        self.conn_status = Default::default();
         if self.status_kind == StatusKind::Conn {
             self.status.clear();
             self.status_kind = StatusKind::None;
@@ -477,7 +505,7 @@ impl<'c> State<'c> {
 
     pub(super) fn clear_all_status(&mut self) {
         self.status.clear();
-        self.conn_status.clear();
+        self.conn_status = Default::default();
         self.status_kind = StatusKind::None;
         self.status_until_ns = 0;
     }
@@ -619,7 +647,12 @@ impl<'c> State<'c> {
     }
 
     fn host_name(&self) -> Cow<'_, str> {
-        masked(self.privacy, 1, "host ", self.host_i + 1, self.info.get("host").unwrap_or(&self.hosts[self.host_i].name))
+        self.host_name_at(self.privacy)
+    }
+
+    /// The host's name as shown at a privacy level.
+    fn host_name_at(&self, privacy: u8) -> Cow<'_, str> {
+        masked(privacy, 1, "host ", self.host_i + 1, self.info.get("host").unwrap_or(&self.hosts[self.host_i].name))
     }
 
     /// The CPU model, or `[btop] custom_cpu_name`, or "CPU" at privacy 2.
@@ -651,6 +684,9 @@ impl<'c> State<'c> {
         let host = masked(self.privacy, 1, "host ", self.host_i + 1, &self.hosts[self.host_i].name);
         if self.connecting {
             return Some(sf!(96, "connecting to {host}…"));
+        }
+        if self.auth_err.is_some() && self.reconnect_at_ns != 0 {
+            return Some(sf!(96, "{host} refused the connection (see the status line)"));
         }
         if self.auth_err.is_some() {
             return Some(sf!(96, "auth failed for {host} (see the status line; r retries)"));

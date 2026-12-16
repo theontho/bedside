@@ -22,13 +22,15 @@ fn help_keys(st: &State) -> Vec<(&'static str, &'static str)> {
             ("<  >  click", "sort by the previous · next column · a heading"),
             ("/  Esc", "filter hosts by name · clear the filter"),
             ("e  1-9", "back to the hosts · open a host"),
+            ("↑↓  Enter", "pick a host · open it"),
             ("f", "host view"),
-            ("↑↓ PgUp/Dn", "scroll the hosts"),
+            ("PgUp/Dn", "scroll the hosts"),
         ]
     } else if st.show_fleet {
         let lay = st.fleet.as_ref().map_or("auto", |f| f.layout_name());
         vec![
             ("1-9", "open a host"),
+            ("↑↓←→ Enter", "pick a host · open it"),
             (
                 "v",
                 if lay == "auto" {
@@ -45,13 +47,14 @@ fn help_keys(st: &State) -> Vec<(&'static str, &'static str)> {
             ("/  Esc", "filter hosts by name · clear the filter"),
             ("e", "energy and cost per host over a period"),
             ("f  Tab", "host view · next host"),
-            ("↑↓ PgUp/Dn", "scroll the hosts"),
+            ("PgUp/Dn", "scroll the hosts"),
         ]
     } else {
         vec![
             ("1-8", "toggle boxes (cpu mem disk net pwr proc sens gpu)"),
             ("+/-  h/l", "zoom history · scroll back/fwd · L live"),
-            ("hover", "move pointer over any graph to inspect (Esc clears)"),
+            ("@", "go to a date or time in the history"),
+            ("hover", "inspect any graph; zoomed: click, Enter, + zoom in there"),
             ("Tab  f", "next host · fleet overview"),
             ("b", "listening ports view"),
             ("s  i  I", "net sync · cycle net NIC · disk I/O graph"),
