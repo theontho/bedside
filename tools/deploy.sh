@@ -12,7 +12,7 @@
 # bedside-rapl is left in place, keeping its cap_dac_read_search (the
 # capability belongs to the file); a changed one that had it gets it back
 # through `sudo -n` or an active sudo-session there, else the command to run
-# is printed. On macOS an installed root helper is restarted the same way.
+# is printed. On macOS the root helper's copy is updated the same way.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 build=1
@@ -110,11 +110,14 @@ if [ -n "$cap" ]; then
 fi
 ./bedside service enable > /dev/null
 helper=/Library/LaunchDaemons/com.theontho.bedside-helper.plist
+copy=/Library/PrivilegedHelperTools/bedside
 if [ -f "$helper" ]; then
-  if as_root launchctl kickstart -k system/com.theontho.bedside-helper > /dev/null; then
-    echo "  root helper restarted"
+  if ! grep -qF "<string>$copy</string>" "$helper"; then
+    echo "  the root helper must run from a root-owned copy now: see INSTALL.md"
+  elif as_root install -o root -g wheel -m 755 "$HOME/.local/bin/bedside" "$copy" && as_root launchctl kickstart -k system/com.theontho.bedside-helper > /dev/null; then
+    echo "  root helper updated"
   else
-    echo "  root helper still runs the old binary: sudo launchctl kickstart -k system/com.theontho.bedside-helper"
+    echo "  root helper still runs the old binary: sudo install -o root -g wheel -m 755 ~/.local/bin/bedside $copy && sudo launchctl kickstart -k system/com.theontho.bedside-helper"
   fi
 fi
 sleep 2

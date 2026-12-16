@@ -70,15 +70,20 @@ fi
 
 [ -n "$service" ] || exit 0
 "$bin" service enable
-# the optional macOS root helper runs this binary too: restart it, through
-# sudo -n or an active sudo-session, else say how
+# the optional macOS root helper runs from its own root-owned copy: update it,
+# through `sudo -n` or an active sudo-session
 helper=/Library/LaunchDaemons/com.theontho.bedside-helper.plist
+copy=/Library/PrivilegedHelperTools/bedside
+as_root() {
+  sudo -n "$@" > /dev/null 2>&1 && return 0
+  command -v sudo-session > /dev/null && sudo-session status > /dev/null 2>&1 && sudo-session run -- "$@" > /dev/null
+}
 if [ "$(uname -s)" = Darwin ] && [ -f "$helper" ]; then
-  if sudo -n launchctl kickstart -k system/com.theontho.bedside-helper > /dev/null 2>&1 \
-    || { command -v sudo-session > /dev/null && sudo-session status > /dev/null 2>&1 \
-      && sudo-session run -- launchctl kickstart -k system/com.theontho.bedside-helper > /dev/null; }; then
-    echo "root helper restarted"
+  if ! grep -qF "<string>$copy</string>" "$helper"; then
+    echo "the root helper must run from a root-owned copy now: see \"root helper\" in INSTALL.md"
+  elif as_root install -o root -g wheel -m 755 "$bin" "$copy" && as_root launchctl kickstart -k system/com.theontho.bedside-helper; then
+    echo "root helper updated"
   else
-    echo "the root helper still runs the old binary: sudo launchctl kickstart -k system/com.theontho.bedside-helper"
+    echo "the root helper still runs the old binary: sudo install -o root -g wheel -m 755 $bin $copy && sudo launchctl kickstart -k system/com.theontho.bedside-helper"
   fi
 fi
