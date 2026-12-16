@@ -1,4 +1,10 @@
-# vitals: optimization benchmarks and btop comparison
+# bedside: optimization benchmarks and btop comparison
+
+> A snapshot from December 2026, before 0.4.0. bedside was still called
+> `vitals` (and `bedside-rapl` `vitals-rapl`), and it still tracked batch
+> jobs and coding agents: the `jobs` and `agents` code, the `agents` command
+> and the `bench-jobs` and `bench-agents` tools named below were removed in
+> 0.4.0.
 
 Measurements from 8 December 2026 on the same three machines used in
 [SHOOTOUT.md](SHOOTOUT.md):

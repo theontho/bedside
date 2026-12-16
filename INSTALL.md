@@ -7,8 +7,10 @@ brew install theontho/tap/bedside           # macOS and Linux (Homebrew)
 cargo install bedside                       # any platform, builds from source
 scoop bucket add theontho https://github.com/theontho/scoop-bucket
 scoop install bedside                       # Windows (Scoop)
-winget install theontho.bedside             # Windows (winget; manifests in packaging/winget/)
 ```
+
+bedside is not in winget yet: `packaging/winget/` only holds templates of
+the manifests. Use Scoop or [install.ps1](#installing-from-an-archive).
 
 On Linux, signed apt, dnf and pacman repositories (x86_64 and arm64,
 glibc 2.35 or newer) keep bedside up to date with the rest of the system.
@@ -60,6 +62,16 @@ curl -LO https://github.com/theontho/bedside/releases/download/v$v/SHA256SUMS
 shasum -a 256 --ignore-missing -c SHA256SUMS     # Linux: sha256sum --ignore-missing -c SHA256SUMS
 tar -xzf bedside-$v-$t.tar.gz && cd bedside-$v-$t
 install -m 0755 bedside ~/.local/bin/bedside
+```
+
+Releases after 0.4.3 also have `SHA256SUMS.asc`, the checksums signed with
+the key of the package repositories, and a build attestation for each file,
+which says that GitHub Actions built it from this repository:
+
+```sh
+curl -fsSL https://theontho.github.io/bedside/bedside.asc | gpg --import
+gpg --verify SHA256SUMS.asc SHA256SUMS     # key 3037DB8B9FD873CBDDA20A5685BF277C716E851C
+gh attestation verify bedside-$v-$t.tar.gz -R theontho/bedside
 ```
 
 Linux targets are `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`;
@@ -174,7 +186,7 @@ alike (docs/FEATURES.md, "Encryption in `net`").
 
 The archive's directory is `bedside-lite-<version>-<target>` and the binary
 in it is still `bedside`, so it installs the same way as above and in
-place of the full one. Package managers (Homebrew, Scoop, winget, apt, dnf, pacman)
+place of the full one. Package managers (Homebrew, Scoop, apt, dnf, pacman)
 and `install.sh` always install the full build (`install.ps1 -Lite` installs
 the lite build on Windows). From source:
 `cargo install bedside --no-default-features --features storage,net`.
