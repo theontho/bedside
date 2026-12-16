@@ -33,6 +33,7 @@ pub const TARGETS: &[(&str, Target)] = &[
     ("handshake", handshake),
     ("records", records),
     ("changes", changes),
+    ("tzif", tzif),
 ];
 
 /// An hour (2026-12-08 10:00 UTC) for the stores' seeds and clocks.
@@ -603,7 +604,8 @@ pub fn json_text(data: &[u8]) {
 }
 
 /// The config file: one that loads still loads after the TUI's storage
-/// page writes its `[retention]` and `[budget]` keys into it, with them.
+/// page writes its `[retention]` and `[budget]` keys into it, with them,
+/// and after `bedside storage` writes a plan's, with whose each is.
 pub fn config_text(data: &[u8]) {
     let text = String::from_utf8_lossy(data);
     let mut cfg = Config::default();
@@ -619,6 +621,35 @@ pub fn config_text(data: &[u8]) {
     }
     assert_eq!(back.tiers.raw.retention, 7 * 86400, "{text}");
     assert_eq!(back.budgets.total, Some(20 << 30), "{text}");
+    // (the settings differ with the input's length)
+    for k in [data.len(), data.len() + 5] {
+        save_marked(&text, &back, k);
+    }
+}
+
+/// Settings `k` saved as a planner does over the config `text` (loaded as
+/// `old`): the file loads, with them and the marks asked for.
+fn save_marked(text: &str, old: &Config, k: usize) {
+    let bit = |n: usize| k >> n & 1 == 1;
+    let auto = config::StorageAuto { total: bit(0), budget: [bit(1), bit(2), bit(3)], retention: [bit(2), bit(0), bit(1)] };
+    let mut st = config::Storage::of(old);
+    for c in 0..3 {
+        if bit(c + 1) {
+            st.retention[c] = (k as i64 % 400 + 1 + c as i64) * 86400;
+        }
+        st.budgets.cat[c] = bit(3 - c).then(|| (k as u64 % 900 + 1) << 20);
+    }
+    st.budgets.total = (!auto.total && bit(3)).then_some(3 << 30);
+    let dir = Scratch::new("config");
+    let path = dir.0.join("config.toml");
+    std::fs::write(&path, text).expect("scratch file");
+    config::save_storage_marked(&path, &config::Storage::of(old), &st, Some(auto)).expect("the config is written");
+    let text = std::fs::read_to_string(&path).expect("UTF-8");
+    let mut back = Config::default();
+    if let Err(e) = config::apply(&mut back, &text) {
+        panic!("the saved config does not load: {e}\n{text}");
+    }
+    assert_eq!((config::Storage::of(&back), back.storage_auto), (st, auto), "{text}");
 }
 
 /// The change journal behind `y` ([`crate::changes::fuzz_input`]): `data`
@@ -641,6 +672,11 @@ pub fn changes(data: &[u8]) {
     }
 }
 
+/// A zone file of the tz database ([`crate::tz::fuzz_input`]).
+pub fn tzif(data: &[u8]) {
+    crate::tz::fuzz_input(data);
+}
+
 // ---------------------------------------------------------------- seeds
 
 // (the seeds, and the tests over them, use every part: the default build)
@@ -661,6 +697,7 @@ pub fn seeds(target: &str) -> Vec<Vec<u8>> {
         "handshake" => seeds::handshake(),
         "records" => seeds::records(),
         "changes" => seeds::changes(),
+        "tzif" => crate::tz::fuzz_seeds(),
         t => panic!("no target {t}"),
     }
 }

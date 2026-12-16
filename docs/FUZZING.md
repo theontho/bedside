@@ -26,10 +26,11 @@ nothing.
 | `column` | one encoded column |
 | `wal` | the WAL: read without a daemon, then recovered, sealed and queried |
 | `json` | the JSON parser |
-| `config` | `config.toml`, then edited as the TUI's storage page does |
+| `config` | `config.toml`, then edited as the TUI's storage page and `bedside storage` do |
 | `handshake` | the hello and the encrypted handshake: a client's `a` (of any version) and `x` to a daemon with tokens, a daemon's `A`, `X` and version errors to a client with a token, and the Noise messages and their decoders |
 | `records` | encrypted records after a real handshake, as the daemon and bedside-client read them: requests and answers sealed whole or cut, changed, replayed, dropped or in the clear |
 | `changes` | the change journal behind `y` (`<data>/changes`) as a daemon reads it at start, then follows a cursor across a restart; the same bytes as a `y` payload and a `Y` answer |
+| `tzif` | a zone file of the tz database (`--tz`), then offsets, dates and local times in that zone; the same bytes as a POSIX TZ rule |
 
 ## Running
 

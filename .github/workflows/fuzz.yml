@@ -26,6 +26,7 @@ on:
       - "src/series.rs"
       - "src/json.rs"
       - "src/timeutil.rs"
+      - "src/tz.rs"
       - "src/auth.rs"
       - "src/config.rs"
       - "src/daemon/**"
@@ -96,6 +97,7 @@ jobs:
           - config
           - handshake
           - records
+          - tzif
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly

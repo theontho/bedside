@@ -132,3 +132,10 @@ path = "fuzz_targets/changes.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "tzif"
+path = "fuzz_targets/tzif.rs"
+test = false
+doc = false
+bench = false
