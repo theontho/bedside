@@ -254,7 +254,7 @@ try {
         }
         $cargoArgs = @("build", "--release", "--locked")
         if ($Lite) {
-            $cargoArgs += @("--no-default-features", "--features", "storage,net,alerts")
+            $cargoArgs += @("--no-default-features", "--features", "storage,net")
         }
         Push-Location $repoRoot
         try {
