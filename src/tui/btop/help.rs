@@ -55,11 +55,11 @@ fn help_keys(st: &State) -> Vec<(&'static str, &'static str)> {
             ("Tab  f", "next host · fleet overview"),
             ("b", "listening ports view"),
             ("s  i  I", "net sync · cycle net NIC · disk I/O graph"),
-            ("/  t  G  x", "proc filter · tree · group · fold/expand"),
+            ("/  t  G  x", "proc filter (! regex) · tree · group · fold/expand"),
             ("Enter  K", if crate::sys::IS_WINDOWS { "proc detail+graph · end it (local only)" } else { "proc detail+graph · SIGTERM (local only)" }),
-            ("X", if crate::sys::IS_WINDOWS { "proc menu: end · suspend · resume · priority" } else { "proc signal menu: KILL HUP STOP CONT… · renice" }),
+            ("X", if crate::sys::IS_WINDOWS { "proc menu: end · suspend · resume · priority" } else { "proc signal menu: KILL HUP STOP… 0 any · renice" }),
             ("Space u %", "proc pause · lazy sort · % mem"),
-            ("o  C  T", "proc scope mine · CPU% 1/all cores · TIME+"),
+            ("o H C T", "proc only mine · no kthreads · CPU% · TIME+"),
             ("c m d n e", "proc sort: cpu · mem · io · net · watts"),
         ]
     };
@@ -183,19 +183,68 @@ fn draw_banner(s: &mut Screen, rg: Reg, bg: Ink, small: bool, build: &Build) {
     }
 }
 
+/// `text` in lines of at most `w` columns, broken at spaces.
+fn wrap(text: &str, w: usize) -> Vec<String> {
+    let mut out = vec![String::new()];
+    for word in text.split(' ') {
+        let last = out.last_mut().unwrap();
+        if !last.is_empty() && ulen(last) + 1 + ulen(word) > w {
+            out.push(word.to_string());
+        } else {
+            if !last.is_empty() {
+                last.push(' ');
+            }
+            last.push_str(word);
+        }
+    }
+    out
+}
+
+/// The keys as lines for `w` columns, each with its entry: `(entry, key,
+/// text)`, the key beside the text or, in a narrow column, above it.
+fn key_lines(keys: &[(&'static str, &'static str)], w: usize) -> (usize, Vec<(usize, &'static str, String)>) {
+    let dx = if w < 34 { 2 } else { keys.iter().map(|(k, _)| ulen(k)).max().unwrap_or(9) + 1 };
+    let mut v = Vec::new();
+    for (i, &(k, desc)) in keys.iter().enumerate() {
+        let mut k = k;
+        if dx == 2 {
+            v.push((i, std::mem::take(&mut k), String::new()));
+        }
+        v.extend(wrap(desc, w - dx).into_iter().map(|t| (i, std::mem::take(&mut k), t)));
+    }
+    (dx, v)
+}
+
+/// The first of `n` lines shown in `h` rows so that line `last` is.
+fn first_line(last: usize, n: usize, h: usize) -> usize {
+    (last + 1).saturating_sub(h).min(n.saturating_sub(h))
+}
+
+/// "3-12/40" when not all `n` lines fit in `h` rows.
+fn range_label(first: usize, n: usize, h: usize) -> crate::tui::SBuf<16> {
+    if n > h { sf!(16, "{}-{}/{n}", first + 1, (first + h).min(n)) } else { crate::tui::SBuf::new() }
+}
+
 /// Draw the centered `?` Help, Live Options, Panels & Layout Presets modal
 /// over `s`, registering tap/click hits for every option, panel and action so
-/// phone/Rex users never need a keyboard.
-pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut Hits) {
+/// phone/Rex users never need a keyboard. Under 64 columns the keys follow
+/// the options in one list. Returns how many rows the selection steps
+/// through: the options, and the keys when they need scrolling.
+pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut Hits) -> usize {
     hits.clear();
     if s.w < 24 || s.h < 10 {
-        return;
+        return HELP_OPT_COUNT;
     }
     let th = cx.th;
     let mw = s.w.saturating_sub(if s.w < 56 { 2 } else { 4 }).min(110);
     // title, every option, divider, panels row (host view), actions row
     let host_view = !st.sub_view() && !st.show_fleet;
-    let want_h = HELP_OPT_COUNT + 1 + 3 + 2 - usize::from(!host_view);
+    let keys = help_keys(st);
+    let split = mw >= 66;
+    let (dx, klines) = key_lines(&keys, if split { mw - 3 - ((mw - 2) / 2).min(44) } else { mw - 2 });
+    // one list: the options, "Keys" and the keys
+    let list_h = if split { HELP_OPT_COUNT.max(klines.len()) } else { HELP_OPT_COUNT + 1 + klines.len() };
+    let want_h = list_h + 1 + 3 + 2 - usize::from(!host_view);
     // the banner only when it fits beside a full list of options; a compact
     // one (bed and plain name) on phone widths
     let room = |w: usize, h: usize| mw >= w + 2 && s.h.saturating_sub(2) >= want_h + h;
@@ -228,7 +277,7 @@ pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut
         in_ = in_.sub(0, bh, in_.r.w, in_.r.h - bh);
     }
     if in_.r.w < 10 || in_.r.h < 4 {
-        return;
+        return HELP_OPT_COUNT;
     }
     let bo = cx.o;
     let onoff = |b: bool| if b { "on" } else { "off" };
@@ -254,7 +303,11 @@ pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut
     let show_panels_row = host_view && in_.r.h >= 15;
     let footer_rows = if show_panels_row { 3 } else { 2 };
     let body_h = in_.r.h.saturating_sub(footer_rows);
-    let split = in_.r.w >= 64;
+    let vis_rows = body_h.saturating_sub(1);
+    let rows = if split && klines.len() <= vis_rows { HELP_OPT_COUNT } else { HELP_OPT_COUNT + keys.len() };
+    let help_sel = st.help_sel.min(rows - 1);
+    // a selected key only scrolls: its name is marked
+    let key_st = |i: usize| if help_sel == HELP_OPT_COUNT + i { Style { fg: th.title, bg, bold: true, dim: false } } else { fill };
     if split {
         // the options need about 40 columns; the keys get the rest
         let rw = (in_.r.w / 2).min(44);
@@ -262,24 +315,17 @@ pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut
         for y in 0..body_h {
             in_.put(s, lw, y, '│', cx.div_st());
         }
-        let keys = help_keys(st);
-        let dx = (keys.iter().map(|(k, _)| ulen(k)).max().unwrap_or(9) + 1).min(lw / 3).max(1);
+        let last = klines.iter().rposition(|l| HELP_OPT_COUNT + l.0 == help_sel).unwrap_or(0);
+        let kfirst = first_line(last, klines.len(), vis_rows);
         in_.text(s, 0, 0, "Keys", cx.title_st());
-        for (idx, &(k, desc)) in keys.iter().enumerate() {
-            let y = 1 + idx;
-            if y >= body_h {
-                break;
-            }
-            in_.text(s, 0, y, k, cx.hi_st());
-            if lw > dx {
-                in_.text(s, dx, y, cut(desc, lw - dx), fill);
-            }
+        in_.sub(0, 0, lw - 1, 1).text_r(s, lw - 1, 0, &range_label(kfirst, klines.len(), vis_rows), cx.gtext());
+        for (y, (i, k, text)) in klines.iter().skip(kfirst).take(vis_rows).enumerate() {
+            in_.text(s, 0, 1 + y, k, cx.hi_st());
+            in_.text(s, dx, 1 + y, cut(text, lw - dx), key_st(*i));
         }
         let rg = in_.sub(lw + 2, 0, rw.saturating_sub(1), body_h);
-        let vis_rows = rg.r.h.saturating_sub(1);
-        let first = st.help_sel.saturating_sub(vis_rows.saturating_sub(1));
-        let scroll_ind =
-            if opts.len() > vis_rows { sf!(16, "{}-{}/{}", first + 1, (first + vis_rows).min(opts.len()), opts.len()) } else { crate::tui::SBuf::new() };
+        let first = first_line(help_sel.min(HELP_OPT_COUNT - 1), opts.len(), vis_rows);
+        let scroll_ind = range_label(first, opts.len(), vis_rows);
         let hdr_room = rg.r.w.saturating_sub(if scroll_ind.is_empty() { 0 } else { ulen(&scroll_ind) + 1 });
         rg.text(s, 0, 0, cut("Options (auto-saved on change)", hdr_room), cx.title_st());
         if !scroll_ind.is_empty() && ulen(&scroll_ind) < rg.r.w {
@@ -290,7 +336,7 @@ pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut
             if y >= rg.r.h {
                 break;
             }
-            let sel = idx == st.help_sel;
+            let sel = idx == help_sel;
             let nst = if sel { Style { fg: th.hi_fg, bg, bold: true, dim: false } } else { fill };
             let vst = if sel { Style { fg: th.title, bg, bold: true, dim: false } } else { Style { fg: th.graph_text, bg, bold: false, dim: false } };
             let max_vw = rg.r.w.saturating_sub(8);
@@ -302,10 +348,11 @@ pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut
             hits.add(rg.r.x, rg.r.y + y, rg.r.w, 1, Act::HelpOpt(idx));
         }
     } else {
-        let vis_rows = body_h.saturating_sub(1);
-        let first = st.help_sel.saturating_sub(vis_rows.saturating_sub(1));
-        let scroll_ind =
-            if opts.len() > vis_rows { sf!(16, "{}-{}/{}", first + 1, (first + vis_rows).min(opts.len()), opts.len()) } else { crate::tui::SBuf::new() };
+        // after the options a "Keys" line and the keys
+        let total = opts.len() + 1 + klines.len();
+        let last = if help_sel < opts.len() { help_sel } else { opts.len() + 1 + klines.iter().rposition(|l| opts.len() + l.0 == help_sel).unwrap_or(0) };
+        let first = first_line(last, total, vis_rows);
+        let scroll_ind = range_label(first, total, vis_rows);
         let hdr = if in_.r.w >= 26 + ulen(&scroll_ind) { "Options (tap; auto-saved)" } else { "Options" };
         let hdr_room = in_.r.w.saturating_sub(if scroll_ind.is_empty() { 0 } else { ulen(&scroll_ind) + 1 });
         in_.text(s, 0, 0, cut(hdr, hdr_room), cx.title_st());
@@ -317,7 +364,7 @@ pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut
             if y >= body_h {
                 break;
             }
-            let sel = idx == st.help_sel;
+            let sel = idx == help_sel;
             let nst = if sel { cx.hi_st() } else { fill };
             let max_vw = in_.r.w.saturating_sub(8);
             let val_s = cut(val, max_vw);
@@ -326,6 +373,15 @@ pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut
             in_.text(s, 2, y, cut(name, name_room), nst);
             in_.text_r(s, in_.r.w, y, val_s, if sel { cx.title_st() } else { cx.gtext() });
             hits.add(in_.r.x, in_.r.y + y, in_.r.w, 1, Act::HelpOpt(idx));
+        }
+        for y in opts.len().max(first)..(first + vis_rows).min(total) {
+            let at = 1 + y - first;
+            let Some((i, k, text)) = (y - opts.len()).checked_sub(1).map(|l| &klines[l]) else {
+                in_.text(s, 0, at, "Keys", cx.title_st());
+                continue;
+            };
+            in_.text(s, 0, at, k, cx.hi_st());
+            in_.text(s, dx, at, cut(text, in_.r.w.saturating_sub(dx)), key_st(*i));
         }
     }
     // Divider
@@ -407,4 +463,5 @@ pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut
         let hit_w = (ulen(k) + ulen(lbl.trim_end())).max(2);
         hits.add(in_.r.x + x0, in_.r.y + fy, hit_w, 1, act);
     }
+    rows
 }

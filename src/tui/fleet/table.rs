@@ -874,8 +874,11 @@ impl Fleet {
                 0x1b => {
                     self.end_filter();
                 }
-                0x20..=0x7e if self.filter.len() < FILTER_MAX => self.filter.push(k as char),
-                _ => {}
+                _ => {
+                    if let Some(c) = self.typed.push(k).filter(|_| self.filter.len() < FILTER_MAX) {
+                        self.filter.push(c);
+                    }
+                }
             }
             self.tscroll = Default::default();
             self.pscroll = Default::default();
@@ -1089,6 +1092,10 @@ mod tests {
         f.on_key(127);
         assert!(f.on_key(b'\r'));
         assert!(!f.filter_edit);
+        // letters beyond ASCII too
+        let kept = std::mem::take(&mut f.filter);
+        "/Zü\r".bytes().for_each(|k| assert!(f.on_key(k)));
+        assert_eq!(std::mem::replace(&mut f.filter, kept), "Zü");
         assert_eq!(names(&f, &order(&f, 0)), ["gpu-box", "GPU-two"]);
         // typed keys are the filter's while it is typed, not sort keys
         f.on_key(b'/');

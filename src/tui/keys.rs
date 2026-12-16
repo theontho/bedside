@@ -175,14 +175,13 @@ impl<'c> State<'c> {
                 match k {
                     b'?' | b'q' | b'Q' => self.show_help = false,
                     3 => self.quit = true,
-                    b'j' => self.help_sel = (self.help_sel + 1) % btop::HELP_OPT_COUNT,
-                    b'k' => self.help_sel = (self.help_sel + btop::HELP_OPT_COUNT - 1) % btop::HELP_OPT_COUNT,
+                    b'j' => self.help_step(false),
+                    b'k' => self.help_step(true),
                     b'\r' | b'\n' | b' ' => self.toggle_help_opt(),
                     b'0' => self.apply_preset(0),
                     b'1' => self.apply_preset(1),
                     b'2' => self.apply_preset(2),
                     b'p' | b'P' => self.privacy = (self.privacy + 1) % 3,
-                    b'W' | b'w' => self.save_btop_config(),
                     b'S' if cfg!(feature = "storage") => self.open_storage(),
                     _ => continue,
                 }
@@ -223,9 +222,20 @@ impl<'c> State<'c> {
                     changed = true;
                     continue;
                 }
+                // `0` in the signal menu: the signal's name is being typed
+                if self.pv.sig_edit.is_some() {
+                    if let Some(m) = self.pv.on_signal_key(k) {
+                        self.set_status(format_args!("{m}"));
+                    }
+                    changed = true;
+                    continue;
+                }
                 // step 1 from the signal menu: pick a signal (1-6) or renice (+/-)
                 if let Some(mpid) = self.pv.sig_menu {
                     self.pv.sig_menu = None;
+                    if k == b'0' && !sys::IS_WINDOWS {
+                        self.pv.sig_edit = Some((mpid, String::new()));
+                    }
                     if let Some(act) = crate::procs::PAction::from_menu_key(k)
                         && self.is_local_host()
                     {
@@ -367,8 +377,8 @@ impl<'c> State<'c> {
             }
             if self.show_help {
                 match a {
-                    b'A' => self.help_sel = (self.help_sel + btop::HELP_OPT_COUNT - 1) % btop::HELP_OPT_COUNT,
-                    b'B' => self.help_sel = (self.help_sel + 1) % btop::HELP_OPT_COUNT,
+                    b'A' => self.help_step(true),
+                    b'B' => self.help_step(false),
                     b'C' | b'D' => self.toggle_help_opt(),
                     _ => return false,
                 }
@@ -484,8 +494,7 @@ impl<'c> State<'c> {
                     return true;
                 }
                 if self.show_help {
-                    self.help_sel =
-                        if up { (self.help_sel + btop::HELP_OPT_COUNT - 1) % btop::HELP_OPT_COUNT } else { (self.help_sel + 1) % btop::HELP_OPT_COUNT };
+                    self.help_step(up);
                     return true;
                 }
                 let dir = if up { Nav::Up } else { Nav::Down };

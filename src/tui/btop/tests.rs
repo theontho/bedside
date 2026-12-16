@@ -920,7 +920,7 @@ fn help_overlay_options_presets_disk_io_net_iface_temp_scale_and_base10() {
     assert!(screen_has(&s, "help & options"));
     assert!(screen_has(&s, &format!("v{}", crate::sys::VERSION)), "the banner shows on a tall screen");
     // a phone-width column gets the compact banner, unclipped
-    s.resize(40, 50);
+    s.resize(40, 80);
     s.clear();
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
@@ -965,11 +965,35 @@ fn help_overlay_options_presets_disk_io_net_iface_temp_scale_and_base10() {
     assert!(screen_has(&s, "°F"));
 
     // 6. disks_filter matching
-    assert!(disks_filter_allows("", "root"));
-    assert!(disks_filter_allows("/ /home", "root"));
-    assert!(!disks_filter_allows("/ /home", "/var"));
-    assert!(!disks_filter_allows("exclude=/boot", "/boot"));
-    assert!(disks_filter_allows("exclude=/boot", "root"));
+    for (filter, label, mount, shown) in [
+        ("", "root", "/", true),
+        ("/ /home", "root", "/", true),
+        ("/ /home/", "home", "/home", true),
+        ("/ /home", "var", "/var", false),
+        ("exclude=/boot", "boot", "/boot", false),
+        ("exclude=/boot", "root", "/", true),
+        // a label is the last part of the mount point
+        ("/mnt/data", "data", "/mnt/data", true),
+        ("data", "data", "/mnt/data", true),
+        ("exclude=/mnt/data", "data", "/mnt/data", false),
+        ("/data", "data", "/mnt/data", false),
+        // an older daemon names no mount points
+        ("/", "root", "", true),
+    ] {
+        assert_eq!(disks_filter_allows(filter, label, mount), shown, "{filter} on {label} at {mount}");
+    }
+    // a filesystem left out does not come back as its disk
+    let mut st = fake_state(&cfg, false);
+    let info = format!("{}fs.root=/\nfs.models=/srv/models\n", st.info.as_str());
+    st.info.set(info.as_bytes());
+    s.clear();
+    st.draw(&mut s);
+    assert!(screen_has(&s, "models"));
+    let to = btheme::TextOpts { disks_filter: "exclude=/srv/models".into(), ..Default::default() };
+    st.look.apply_config(*st.look.opts(), to, &[]);
+    s.clear();
+    st.draw(&mut s);
+    assert!(screen_has(&s, "root") && !screen_has(&s, "models") && !screen_has(&s, "sda"));
 }
 
 /// Where `needle` starts on the screen (column, row).
@@ -1014,6 +1038,71 @@ fn a_dev_build_has_its_bar_on_top_and_clicks_still_land() {
     assert!(!top.contains("DEV"));
 }
 
+/// What the views without boxes and the touch dock show is masked too.
+#[test]
+fn the_ticker_and_the_touch_dock_mask_what_privacy_hides() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    let mut s = Screen::default();
+    for (w, h) in [(120, 5), (44, 42)] {
+        s.resize(w, h);
+        for privacy in [0, 1] {
+            st.privacy = privacy;
+            st.status = "failed: /home/u/zq".into();
+            s.clear();
+            st.draw(&mut s);
+            assert_eq!(screen_has(&s, "/home/u"), privacy == 0, "{w}x{h} at privacy {privacy}");
+        }
+    }
+    st.status.clear();
+    st.net_iface = Some("eno1".into());
+    st.show_menu = true;
+    for (privacy, shown) in [(1, true), (2, false)] {
+        st.privacy = privacy;
+        s.resize(60, 80);
+        s.clear();
+        st.draw(&mut s);
+        assert_eq!(screen_has(&s, "eno1"), shown, "privacy {privacy}");
+        assert!(screen_has(&s, "NET IFACE"));
+    }
+}
+
+/// The dock's middle tile keeps its name down to 16 columns.
+#[test]
+fn the_touch_dock_names_the_menu_at_every_width() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    let mut s = Screen::default();
+    for w in 16..64 {
+        s.resize(w, 30);
+        s.clear();
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert!(screen_has(&s, "MENU") && s.clipped == 0, "{w} columns:\n{}", screen_lines(&s).join("\n"));
+    }
+}
+
+/// More GPUs than the TUI shows: the title counts the others.
+#[test]
+fn gpus_beyond_the_shown_ones_are_counted() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    let mut s = Screen::default();
+    s.resize(160, 50);
+    let base = st.info.as_str().to_string();
+    for (n, want) in [(4, ""), (5, "+1 GPU"), (8, "+4 GPUs")] {
+        let more: String = (1..n).map(|i| format!("gpu.g{i}=RTX 3090\n")).collect();
+        st.info.set(format!("{base}{more}").as_bytes());
+        for gpu_box in [false, true] {
+            st.panel_show[BOX_GPU] = Some(gpu_box);
+            s.clear();
+            st.draw(&mut s);
+            let has = (1..9).any(|i| screen_has(&s, &format!("+{i} GPU")));
+            assert!(has != want.is_empty() && screen_has(&s, want), "{n} GPUs, box {gpu_box}");
+        }
+    }
+}
+
 #[test]
 fn help_banner_marks_a_dev_build_and_its_branch() {
     use crate::sys::Build;
@@ -1023,7 +1112,7 @@ fn help_banner_marks_a_dev_build_and_its_branch() {
     assert!(st.on_keys(b"?"));
     let release = Build { version: "0.3.0", dev: false, label: "", bar: "", time: None };
     let dev = Build { version: "0.3.0", dev: true, label: "fix/dev-marker", bar: "bar-text", time: None };
-    for (w, h) in [(160, 48), (120, 40), (40, 50), (56, 44)] {
+    for (w, h) in [(160, 48), (120, 40), (40, 80), (56, 70)] {
         s.resize(w, h);
         // a release: the version alone, nothing under it
         st.build = release;
@@ -1066,7 +1155,7 @@ fn help_banner_marks_a_dev_build_and_its_branch() {
     }
     // a long branch is cut to fit, with an ellipsis
     st.build = Build { version: "0.3.0", dev: true, label: "a-very-long-branch-name-for-a-phone", bar: "", time: None };
-    s.resize(40, 50);
+    s.resize(40, 80);
     s.clear();
     s.clipped = 0;
     st.draw(&mut s);
@@ -1972,7 +2061,19 @@ fn mobile_44x42_help_audit() {
         }
         if w == 44 && h == 18 {
             // Short viewport scrolls options and shows range indicator.
-            assert!(screen_has(&s, "/15"), "options scroll range at 44x18:\n{}", lines.join("\n"));
+            assert!(screen_has(&s, "1-11/") || screen_has(&s, "1-12/"), "scroll range at 44x18:\n{}", lines.join("\n"));
+        }
+        // every option and every key can be scrolled to
+        let mut all = String::new();
+        for _ in 0..st.help_rows {
+            s.clear();
+            st.draw(&mut s);
+            all.push_str(&screen_lines(&s).join("\n"));
+            assert!(st.on_keys(b"\x1b[B"));
+        }
+        assert_eq!((s.clipped, st.help_sel), (0, 0), "back at the top at {w}x{h}");
+        for want in ["Graph", "Follow", "Keys", "Space u", "reconnect", "close this"] {
+            assert!(all.contains(want), "{want} at {w}x{h}");
         }
     }
     st.show_help = false;

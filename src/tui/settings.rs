@@ -50,6 +50,12 @@ impl<'c> State<'c> {
         self.persist_btop_opts();
     }
 
+    /// Select the row above or below in the `?` overlay.
+    pub(super) fn help_step(&mut self, up: bool) {
+        let n = self.help_rows;
+        self.help_sel = (self.help_sel.min(n - 1) + if up { n - 1 } else { 1 }) % n;
+    }
+
     pub(super) fn toggle_help_opt(&mut self) {
         match self.help_sel {
             0 => self.look.update_opts(|o| o.graph_symbol = o.graph_symbol.next()),
@@ -105,14 +111,6 @@ impl<'c> State<'c> {
         let Some(dst) = self.persist_cfg.as_ref() else { return };
         if let Err(e) = self.look.save_current(dst) {
             self.set_status(format_args!("save failed: {e}"));
-        }
-    }
-
-    pub(super) fn save_btop_config(&mut self) {
-        let dst = self.persist_cfg.clone().unwrap_or_else(crate::config::default_path);
-        match self.look.save_current(&dst) {
-            Ok(()) => self.set_status(format_args!("saved [btop] and [theme] to {}", dst.display())),
-            Err(e) => self.set_status(format_args!("save failed: {e}")),
         }
     }
 

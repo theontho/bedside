@@ -38,6 +38,16 @@ fn formatting_helpers() {
 }
 
 #[test]
+fn typed_bytes_become_characters() {
+    let mut t = fmt::Typed::default();
+    let got: String = "aé€😀ü".bytes().filter_map(|b| t.push(b)).collect();
+    assert_eq!(got, "aé€😀ü");
+    // broken sequences and control bytes are dropped, what follows is not
+    let got: String = b"\xe2\x82x\xffy\x80\x01z\xc2\x85!".iter().filter_map(|&b| t.push(b)).collect();
+    assert_eq!(got, "xyz!");
+}
+
+#[test]
 fn hist_ring_pads_left() {
     let mut h = Hist::default();
     h.push(Some(1.0));
@@ -887,6 +897,18 @@ fn signal_menu_and_renice_act_on_a_local_child_after_confirmation() {
     assert!(st.pv.on_esc());
     assert!(st.pv.sig_menu.is_none());
     assert!(child.try_wait().unwrap().is_none(), "nothing was sent without y");
+    // any other signal: X, 0, its name or number
+    st.on_keys(b"X0usr1\x7f2\r");
+    assert_eq!(st.pv.kill_confirm, Some((pid, crate::procs::PAction::Signal(libc::SIGUSR2, "USR2"))));
+    st.on_keys(b"nX0SIGwinch\r");
+    assert_eq!(st.pv.kill_confirm, Some((pid, crate::procs::PAction::Signal(libc::SIGWINCH, "WINCH"))));
+    st.on_keys(b"nX015\r");
+    assert_eq!(st.pv.kill_confirm, Some((pid, crate::procs::PAction::Signal(libc::SIGTERM, "TERM"))));
+    st.on_keys(b"nX0nope\r");
+    assert!(st.pv.kill_confirm.is_none() && st.status.contains("no signal called nope"), "{}", st.status);
+    st.on_keys(b"X0q");
+    assert!(st.pv.sig_edit.is_some() && !st.quit, "keys are typed, not run");
+    assert!(st.pv.on_esc() && st.pv.sig_edit.is_none());
     // SIGKILL: X, 2, y
     st.on_keys(b"X2");
     assert_eq!(st.pv.kill_confirm, Some((pid, crate::procs::PAction::Signal(crate::procs::sig::SIGKILL, "KILL"))));
@@ -918,6 +940,14 @@ fn detail_card_shows_totals_inspector_and_prompts() {
     st.on_keys(b"X");
     st.draw(&mut s);
     assert!(screen_has(&s, if sys::IS_WINDOWS { "1end 2suspend" } else { "1term 2kill" }));
+    // the pid in front of the entries is no entry, whatever digit it starts
+    // with: the only targets on the line are the entries themselves
+    for pid in [2345, 7, 1] {
+        st.pv.sig_menu = Some(pid);
+        st.draw(&mut s);
+        let (x, y) = (0..s.h).find_map(|y| screen_row(&s, y).find(&format!("{pid}: 1")).map(|b| (ulen(&screen_row(&s, y)[..b]), y))).expect("prompt");
+        assert!(matches!(st.hits.at(x, y), None | Some(Act::Procs)), "pid {pid}: {:?}", st.hits.at(x, y));
+    }
     let k2 = hit_of(&st, Act::Key(b'2')).expect("menu entry hit");
     assert!(click(&mut st, &mut s, k2.x, k2.y));
     assert!(screen_has(&s, if sys::IS_WINDOWS { "suspend " } else { "SIGKILL" }));
@@ -1243,8 +1273,8 @@ fn ports_view_and_detail_card_ports_keys() {
     assert!(frame_text(&s).starts_with("gpu-box · ports · 80 listening"), "{}", frame_text(&s));
     assert!(hit_of(&st, Act::Key(b'b')).is_some(), "the footer's b back");
     // the filter takes every key, also the view's own and the global ones
-    st.on_keys(b"/rex");
-    assert!(st.show_ports && st.ports.filter == "rex");
+    st.on_keys(b"/termshare");
+    assert!(st.show_ports && st.ports.filter == "termshare");
     st.draw(&mut s);
     assert!(frame_text(&s).starts_with("gpu-box · ports · 24 of 80"), "{}", frame_text(&s));
     assert!(st.on_esc());
