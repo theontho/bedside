@@ -2,7 +2,8 @@
 
 Every series has a short name (`cpu`, `mem.used`, `t.cpu`, `g0.u`, ...);
 [PROTOCOL.md](PROTOCOL.md#series) lists them with their units.
-`bedside export --since 10m --csv` prints the ones a host records.
+`bedside export --since 10m --metrics '*'` prints all a host records;
+without `--metrics` the per-core ones (`c.N`) are left out.
 
 **Linux** (every second; sensors and slow NVML fields every 10 s; processes
 every 30 s):

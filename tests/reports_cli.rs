@@ -1,0 +1,168 @@
+//! The report commands and `status` as programs, against a daemon of this
+//! build on a store of its own: exit codes, the JSON forms, and `tail`
+//! across a daemon restart.
+#![cfg(all(unix, feature = "storage"))]
+use bedside_client::Client;
+use bedside_client::proto::json::{self, Value};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    /// (under /tmp: a Unix socket's path has a length limit)
+    fn new(tag: &str) -> Scratch {
+        let p = PathBuf::from(format!("/tmp/bsr-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("config.toml"), "").unwrap();
+        Scratch(p)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Kill(Child);
+
+impl Drop for Kill {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// `bedside ARGS` on the scratch config, store and socket only.
+fn bedside(dir: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_bedside"));
+    cmd.args(args).arg("--config").arg(dir.join("config.toml")).arg("--data").arg(dir.join("data")).arg("--socket").arg(dir.join("sock"));
+    cmd.stdin(Stdio::null());
+    cmd
+}
+
+fn run(dir: &Path, args: &[&str]) -> Output {
+    bedside(dir, args).output().unwrap()
+}
+
+fn start_daemon(dir: &Path) -> Kill {
+    let log = std::fs::File::create(dir.join("daemon.log")).unwrap();
+    let d = Kill(bedside(dir, &["daemon", "--interval", "1"]).stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap());
+    let until = Instant::now() + Duration::from_secs(30);
+    while Client::open(dir.join("sock").to_str().unwrap(), None).is_err() {
+        assert!(Instant::now() < until, "no daemon: {}", std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    d
+}
+
+fn parsed(text: &str) -> Value {
+    json::parse(text).unwrap_or_else(|e| panic!("{e:?}: {text}"))
+}
+
+fn unix(v: &Value) -> i64 {
+    v.get("unix").and_then(Value::as_f64).unwrap() as i64
+}
+
+/// `status` says by its exit status whether a daemon answered.
+#[test]
+fn status_is_scriptable() {
+    let dir = Scratch::new("status");
+    let out = run(&dir.0, &["status"]);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.starts_with("daemon     not running (no answer on "), "{text}");
+    let out = run(&dir.0, &["status", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let v = parsed(&String::from_utf8_lossy(&out.stdout));
+    assert_eq!((v.get("running"), v.get("answered"), v.get("info")), (Some(&Value::Bool(false)), Some(&Value::Bool(false)), Some(&Value::Null)));
+
+    let _d = start_daemon(&dir.0);
+    let out = run(&dir.0, &["status"]);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(text.starts_with("daemon     running (") && text.contains("\n  host="), "{text}");
+    let out = run(&dir.0, &["status", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let v = parsed(&String::from_utf8_lossy(&out.stdout));
+    assert_eq!((v.get("answered"), v.get("error")), (Some(&Value::Bool(true)), Some(&Value::Null)));
+    assert!(v.get("info").and_then(|i| i.get("host")).and_then(Value::as_str).is_some());
+    let tiers = v.get("storage").and_then(|s| s.get("tiers")).and_then(Value::as_arr).unwrap();
+    let names: Vec<&str> = tiers.iter().filter_map(|t| t.get("tier")?.as_str()).collect();
+    assert_eq!(names, ["raw", "1m", "15m"]);
+}
+
+/// `tail` goes on with the samples of a daemon that was restarted under it.
+/// (It used to read the files once and then show nothing more.)
+#[test]
+fn tail_follows_a_restarted_daemon() {
+    let dir = Scratch::new("tail");
+    let d = start_daemon(&dir.0);
+    let mut tail = Kill(bedside(&dir.0, &["tail", "-n", "1", "--ndjson"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap());
+    let (tx, rx) = mpsc::channel();
+    let so = tail.0.stdout.take().unwrap();
+    std::thread::spawn(move || BufReader::new(so).lines().map_while(Result::ok).all(|l| tx.send(unix(&parsed(&l))).is_ok()));
+    let next = || rx.recv_timeout(Duration::from_secs(30)).expect("a sample");
+    let (a, b) = (next(), next());
+    assert!(b > a);
+    drop(d);
+    // long enough for tail to find it gone, and try again
+    std::thread::sleep(Duration::from_secs(3));
+    while rx.try_recv().is_ok() {}
+    let back = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let _d = start_daemon(&dir.0);
+    let mut last = 0;
+    for _ in 0..3 {
+        let t = next();
+        assert!(t > last, "each sample once, in order");
+        last = t;
+    }
+    assert!(last >= back, "samples of the new daemon: {last} < {back}");
+    let mut err = String::new();
+    let _ = tail.0.kill();
+    std::io::Read::read_to_string(&mut tail.0.stderr.take().unwrap(), &mut err).unwrap();
+    assert_eq!(err.matches("waiting for it").count(), 1, "{err}");
+}
+
+/// The reports of a live daemon, through its socket: more samples than one
+/// answer holds, the JSON forms, and bad command lines.
+#[test]
+fn reports_through_the_daemon() {
+    let dir = Scratch::new("reports");
+    let _d = start_daemon(&dir.0);
+    std::thread::sleep(Duration::from_secs(3));
+    let ok = |args: &[&str]| {
+        let out = run(&dir.0, args);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // (used to be "server error: TooLarge")
+    assert!(ok(&["show", "-n", "100000"]).lines().count() >= 3);
+    let v = parsed(&ok(&["show", "-n", "2", "--json"]));
+    assert_eq!(v.get("samples").and_then(Value::as_arr).map(|a| a.len()), Some(2));
+    let v = parsed(&ok(&["summary", "--since", "1h", "--metrics", "cpu,load1", "--json"]));
+    assert_eq!(v.get("series").and_then(Value::as_arr).map(|a| a.len()), Some(2));
+    assert!(ok(&["export", "--since", "1m", "--metrics", "cpu"]).starts_with("time,unix,cpu\n"));
+    for l in ok(&["export", "--since", "1m", "--metrics", "cpu", "--ndjson"]).lines() {
+        parsed(l);
+    }
+    parsed(&ok(&["export", "--since", "1m", "--json"]));
+    assert!(ok(&["export", "--prom", "--metrics", "cpu"]).contains("series=\"cpu\",unit=\"%\"} "));
+    for (args, want) in [
+        (&["export", "--metrics", "cpuu,cpu"][..], "has no series 'cpuu'"),
+        (&["export", "--since", "3d", "--step", "1s"], "use --step 2s or more"),
+        (&["summary", "--since", "2026-12-16 8:00"], "bad --since"),
+        (&["summary", "--since", "1h", "--until", "2h"], "--until must be later"),
+        (&["show", "--since", "1h"], "does not apply"),
+    ] {
+        let out = run(&dir.0, args);
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!out.status.success() && err.contains(want), "{args:?}: {err}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+}

@@ -503,7 +503,12 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
             // estimated wall power divides by it
             "psu_efficiency" => cfg.psu_efficiency = num(key, val, 0.1, 1.0)?,
             "mouse" => cfg.mouse = flag(key, val)?,
-            "mem_graphs" => cfg.mem_graphs = val.to_string(),
+            "mem_graphs" => {
+                if !matches!(val, "merged" | "split") {
+                    return Err(format!("mem_graphs = \"{val}\": must be \"merged\" or \"split\""));
+                }
+                cfg.mem_graphs = val.to_string();
+            }
             _ if key == "dir" => return Err("dir was removed: write data_dir".into()),
             _ if key == "style" => return Ok(Known::Removed("style was removed (the TUI has one look), ignored")),
             _ => return Ok(Known::No(key.into())),
@@ -951,6 +956,14 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn mem_graphs_is_merged_or_split() {
+        for (v, ok) in [("merged", true), ("split", true), ("splt", false), ("", false)] {
+            let r = apply(&mut Config::default(), &format!("mem_graphs = \"{v}\"\n"));
+            assert_eq!(r.is_ok(), ok, "{v}: {r:?}");
+        }
+    }
+
     #[cfg(feature = "net")]
     #[test]
     fn config_parse() {

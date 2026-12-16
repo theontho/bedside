@@ -98,14 +98,34 @@ pub fn span(secs: i64) -> String {
     }
 }
 
-/// "12 d", "1.5 y", "6 h" for a history length in days.
+/// "1.5" or "2" years of 365 days.
+fn years(days: f64) -> String {
+    let t = format!("{:.1}", days / 365.0);
+    t.strip_suffix(".0").map(str::to_string).unwrap_or(t)
+}
+
+/// "12 d", "1.5 y", "6 h" for a history length in days (whole units,
+/// rounded down: what is there).
 pub fn fmt_days(d: f64) -> String {
     if d >= 365.0 {
-        format!("{:.1} y", d / 365.0).replace(".0 ", " ")
+        format!("{} y", years(d))
     } else if d >= 1.0 {
         format!("{} d", d.floor() as i64)
     } else {
         format!("{} h", (d * 24.0).floor().max(0.0) as i64)
+    }
+}
+
+/// "14 days", "2 years", "1.5 years", "12 hours": how far back a row of
+/// the storage page goes (in words, rounded to the nearest).
+pub fn goes_back_text(days: f64) -> String {
+    let unit = |n: &str, one: &str| format!("{n} {one}{}", if n == "1" { "" } else { "s" });
+    if days >= 365.0 - 0.5 {
+        unit(&years(days), "year")
+    } else if days >= 1.0 {
+        unit(&(days.round() as i64).to_string(), "day")
+    } else {
+        format!("{} hours", (days * 24.0).round() as i64)
     }
 }
 
