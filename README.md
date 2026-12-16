@@ -128,7 +128,8 @@ token are always encrypted, keyed by the same tokens. See
 
 ## Using the data from your own program
 
-`bedside summary --json`, `bedside export --csv` and the other reports
+`bedside summary --json`, `bedside export` (CSV, JSON, Prometheus text),
+`bedside status --json` and the other reports
 are made to be read by scripts. Programs can also talk to a daemon
 directly: [bedside-client](crates/bedside-client/README.md) connects (local
 socket, TCP with a token, or SSH), reads the info, live samples with typed

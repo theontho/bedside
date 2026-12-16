@@ -375,8 +375,8 @@ fn summary_and_export_read_the_copy_when_the_host_is_down() {
     crate::config::finish(&mut cfg);
     let mut s = crate::report::Source::open(&cfg, Some("src")).unwrap();
     assert!(s.label.starts_with("src (collector copy, pulled "), "{}", s.label);
-    assert_eq!(s.step_floor(start), 60);
-    assert_eq!(s.step_floor(start - 30 * 86400), 900, "older than the 1-minute tier: 15-minute buckets");
+    assert_eq!(s.slot(start + 60, 60).unwrap(), 60);
+    assert_eq!(s.slot(start - 30 * 86400, 60).unwrap(), 900, "older than the 1-minute tier: 15-minute buckets");
     assert!(s.names.iter().any(|n| n == "cpu"));
     let f = s.query(&["cpu"], start, start + 3600, 60).unwrap();
     assert_eq!(f.tier, "1m");

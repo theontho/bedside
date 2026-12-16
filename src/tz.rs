@@ -271,6 +271,43 @@ impl Zone {
     }
 }
 
+/// Civil times of many instants in a row: the zone is asked once a minute,
+/// whose seconds count up (but in a zone whose offset has odd seconds). A
+/// change of offset inside a minute, which no zone has had since 1972,
+/// shows from the next one on.
+pub struct MinuteClock {
+    zone: Zone,
+    min: i64,
+    tm: Tm,
+    offset: String,
+    whole: bool,
+}
+
+impl MinuteClock {
+    pub fn new(zone: Zone) -> MinuteClock {
+        MinuteClock { zone, min: i64::MIN, tm: Tm { year: 0, mon: 0, mday: 0, hour: 0, min: 0, sec: 0 }, offset: String::new(), whole: false }
+    }
+
+    /// The civil time at `t`.
+    pub fn at(&mut self, t: i64) -> Tm {
+        let min = t.div_euclid(60);
+        let sec = t.rem_euclid(60) as u32;
+        if !self.whole || min != self.min {
+            self.tm = self.zone.civil(t);
+            self.offset = fmt_offset(self.zone.offset_at(t));
+            self.min = min;
+            self.whole = self.tm.sec == sec;
+            return self.tm;
+        }
+        Tm { sec, ..self.tm }
+    }
+
+    /// The UTC offset ("+05:30") at the last instant asked.
+    pub fn offset(&self) -> &str {
+        &self.offset
+    }
+}
+
 /// "+05:30", "-08:00", or "+00:01:15" when not whole minutes.
 fn fmt_offset(o: i32) -> String {
     let sign = if o < 0 { '-' } else { '+' };

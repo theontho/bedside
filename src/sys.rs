@@ -1,5 +1,5 @@
 //! OS helpers: time, files, atomic writes, local time, durations, sizes.
-//! Most of this is std; libc is used for localtime/mktime and hostname.
+//! Most of this is std; libc is used for localtime and hostname.
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 #[cfg(unix)]
@@ -949,41 +949,14 @@ pub fn parse_duration(s: &str) -> Option<i64> {
     n.checked_mul(mult)
 }
 
-/// Parse an absolute or relative time: a duration back from now, epoch
-/// seconds, "YYYY-MM-DD" or "YYYY-MM-DD[T ]HH:MM[:SS]" (local).
+/// Parse a time that is the same in every zone: a duration back from now, or
+/// epoch seconds. (Dates are read in a zone: `tz::Zone::parse_local`.)
 pub fn parse_time(s: &str, now_s: i64) -> Option<i64> {
-    if let Some(d) = parse_duration(s) {
-        if !s.contains(['s', 'm', 'h', 'd', 'w', 'y']) && d > 1_000_000_000 {
-            return Some(d);
-        }
-        return Some(now_s - d);
+    let d = parse_duration(s)?;
+    if d > 1_000_000_000 && s.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(d);
     }
-    let b = s.as_bytes();
-    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
-        return None;
-    }
-    // SAFETY: zeroed tm is valid; mktime reads and normalizes it.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    tm.tm_year = s.get(0..4)?.parse::<i32>().ok()? - 1900;
-    tm.tm_mon = s.get(5..7)?.parse::<i32>().ok()? - 1;
-    tm.tm_mday = s.get(8..10)?.parse().ok()?;
-    tm.tm_isdst = -1;
-    if b.len() >= 16 && (b[10] == b'T' || b[10] == b' ') {
-        tm.tm_hour = s.get(11..13)?.parse().ok()?;
-        tm.tm_min = s.get(14..16)?.parse().ok()?;
-        if b.len() >= 19 {
-            tm.tm_sec = s.get(17..19).and_then(|x| x.parse().ok()).unwrap_or(0);
-        }
-    }
-    #[cfg(unix)]
-    return Some(unsafe { libc::mktime(&mut tm) } as i64);
-    #[cfg(windows)]
-    {
-        unsafe extern "C" {
-            fn _mktime64(tm: *mut libc::tm) -> i64;
-        }
-        Some(unsafe { _mktime64(&mut tm) })
-    }
+    Some(now_s.saturating_sub(d))
 }
 
 /// Fast non-cryptographic hasher seeded once per process (DoS-resistant, ~4-6x
@@ -1196,6 +1169,6 @@ mod tests {
         assert_eq!(parse_duration("x"), None);
         assert_eq!(parse_time("1h", 10_000), Some(10_000 - 3600));
         assert_eq!(parse_time("1796600000", 1), Some(1_796_600_000));
-        assert!(parse_time("2026-12-01 08:00", 0).is_some());
+        assert_eq!(parse_time("2026-12-01 08:00", 0), None, "a date is read in a zone");
     }
 }

@@ -1,75 +1,213 @@
-//! `bedside status`, `bedside fsck` and development commands
+//! `bedside status`, `bedside storage`, `bedside fsck` and development commands
 //! (chunk-stats, bench-sample).
 use crate::Args;
 use crate::budget;
 use crate::codec::{self, MISSING};
 use crate::collect::Collector;
 use crate::config::Config;
+use crate::json;
 use crate::proto::{self, resp};
+use crate::report::write_out as print;
 use crate::series::{Registry, Sample};
 use crate::store::{self, ChunkReader};
 use crate::sys;
 use std::fmt::Write as _;
-use std::io::{self, Write};
+use std::io;
 
-fn print(s: &str) -> io::Result<()> {
-    let mut o = io::stdout().lock();
-    match o.write_all(s.as_bytes()).and_then(|_| o.flush()) {
-        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-        r => r,
-    }
+/// What `status` finds, before it is formatted.
+struct Status {
+    /// a daemon answered the connection (perhaps in another version)
+    running: bool,
+    /// why its info could not be read
+    error: Option<String>,
+    info: Option<String>,
 }
 
-pub fn status(cfg: &Config) -> io::Result<()> {
-    let mut o = String::new();
-    let now = sys::now();
-    let mut daemon_info = None;
+fn ask(cfg: &Config) -> Status {
     match crate::proto::open(&cfg.socket) {
         Ok(mut cn) => {
             let mut b = Vec::new();
             proto::empty_frame(&mut b, proto::req::INFO);
-            let info = cn.request(&b, resp::INFO, crate::proto::ms(3000)).unwrap_or_default();
-            let _ = writeln!(o, "daemon     running ({})", cfg.socket);
-            let info = String::from_utf8_lossy(&info).into_owned();
-            // store.* is the table below; storage_cfg is for clients
-            for line in info.split('\n').filter(|l| !l.is_empty() && !l.starts_with("store.") && !l.starts_with("storage_cfg=")) {
-                let _ = writeln!(o, "  {line}");
+            match cn.request(&b, resp::INFO, crate::proto::ms(3000)) {
+                Ok(i) => Status { running: true, error: None, info: Some(String::from_utf8_lossy(&i).into_owned()) },
+                Err(e) => Status { running: true, error: Some(crate::proto::conn_why(&e)), info: None },
             }
-            daemon_info = Some(info);
         }
-        Err(e) if crate::proto::is_version_error(&e) => {
-            let _ = writeln!(o, "daemon     running ({}), but {e}", cfg.socket);
-        }
-        Err(_) => {
-            let _ = writeln!(o, "daemon     not running (no answer on {})", cfg.socket);
-        }
+        Err(e) => Status { running: crate::proto::is_version_error(&e), error: Some(e.to_string()), info: None },
+    }
+}
+
+/// `bedside status`: whether the daemon answered its info, which is the
+/// exit status.
+pub fn status(cfg: &Config, as_json: bool) -> io::Result<bool> {
+    let now = sys::now();
+    let st = ask(cfg);
+    let text = if as_json { status_json(cfg, &st, now) } else { status_text(cfg, &st, now) };
+    print(&text)?;
+    Ok(st.info.is_some())
+}
+
+fn status_text(cfg: &Config, st: &Status, now: i64) -> String {
+    let mut o = String::new();
+    let _ = match &st.error {
+        None => writeln!(o, "daemon     running ({})", cfg.socket),
+        Some(e) if st.running => writeln!(o, "daemon     running ({}), but {e}", cfg.socket),
+        Some(_) => writeln!(o, "daemon     not running (no answer on {})", cfg.socket),
+    };
+    // store.* is the table below; storage_cfg is for clients
+    for line in st.info.iter().flat_map(|i| i.split('\n')).filter(|l| !l.is_empty() && !l.starts_with("store.") && !l.starts_with("storage_cfg=")) {
+        let _ = writeln!(o, "  {line}");
     }
     let _ = writeln!(o, "data       {}", cfg.data_dir.display());
     if let Some(w) = sys::file_size(cfg.data_dir.join("wal")) {
         let _ = writeln!(o, "wal        {}", crate::textfmt::human_bytes(w as f64));
     }
-    match storage_note(daemon_info.as_deref()) {
+    match storage_note(st.info.as_deref()) {
         Some(note) => {
             let _ = writeln!(o, "storage    {note}");
         }
-        None => storage(&mut o, cfg, now, daemon_info.as_deref()),
+        None => storage(&mut o, cfg, now, st.info.as_deref()),
     }
     #[cfg(feature = "collector")]
     if cfg.collector.on() {
         collector(&mut o, cfg, now);
     }
-    print(&o)
+    o
+}
+
+/// `status --json` (its fields: docs/CLI.md).
+fn status_json(cfg: &Config, st: &Status, now: i64) -> String {
+    let opt = |v: Option<String>| v.unwrap_or_else(|| "null".into());
+    let num = |v: Option<u64>| opt(v.map(|v| v.to_string()));
+    let mut o = format!(
+        "{{\"running\":{},\"answered\":{},\"socket\":{},\"error\":{},\"info\":",
+        st.running,
+        st.info.is_some(),
+        json::quote(&cfg.socket),
+        opt(st.error.as_deref().map(json::quote))
+    );
+    match &st.info {
+        Some(i) => {
+            let mut seen: Vec<&str> = Vec::new();
+            o.push('{');
+            // a key once, as its readers take it: the first
+            for (k, v) in i.lines().filter_map(|l| l.split_once('=')) {
+                if seen.contains(&k) {
+                    continue;
+                }
+                let sep = if seen.is_empty() { "" } else { "," };
+                let _ = write!(o, "{sep}{}:{}", json::quote(k), json::quote(v));
+                seen.push(k);
+            }
+            o.push('}');
+        }
+        None => o.push_str("null"),
+    }
+    let _ = write!(
+        o,
+        ",\"data_dir\":{},\"wal_bytes\":{},\"storage\":",
+        json::quote(&cfg.data_dir.display().to_string()),
+        num(sys::file_size(cfg.data_dir.join("wal")))
+    );
+    if storage_note(st.info.as_deref()).is_some() {
+        o.push_str("null");
+    } else {
+        let u = InUse::of(cfg, now, st.info.as_deref());
+        let _ = write!(
+            o,
+            "{{\"limit_bytes\":{},\"limit_auto\":{},\"bytes\":{},\"steady_bytes\":{},\"tiers\":[",
+            num(u.usage[3].budget),
+            u.auto,
+            u.usage[3].bytes,
+            num(budget::total_steady(&u.usage).map(|v| v as u64))
+        );
+        for (i, x) in u.usage[..3].iter().enumerate() {
+            let sep = if i > 0 { "," } else { "" };
+            let _ = write!(
+                o,
+                "{sep}{{\"tier\":{},\"files\":{},\"bytes\":{},\"bytes_per_day\":{},\"oldest\":{},\"retention_s\":{},\"budget_bytes\":{},\"goes_back_days\":{:.1},\"set\":{}}}",
+                json::quote(budget::NAMES[i]),
+                x.files,
+                x.bytes,
+                num(x.per_day.map(|v| v as u64)),
+                opt((x.files > 0).then(|| x.oldest.to_string())),
+                x.retention,
+                num(x.budget),
+                back_days(x),
+                u.set[i]
+            );
+        }
+        o.push_str("]}");
+    }
+    #[cfg(feature = "collector")]
+    if cfg.collector.on() {
+        o.push_str(",\"collector\":[");
+        for (i, h) in copies(cfg).iter().enumerate() {
+            let sep = if i > 0 { "," } else { "" };
+            let t = |v: i64| opt((v > 0).then(|| v.to_string()));
+            let _ = write!(
+                o,
+                "{sep}{{\"host\":{},\"configured\":{},\"pulled\":{},\"until\":{},\"files\":{},\"bytes\":{},\"error\":{}}}",
+                json::quote(&h.name),
+                h.configured,
+                t(h.state.ok),
+                t(h.until()),
+                h.files,
+                h.bytes,
+                opt((!h.state.err.is_empty()).then(|| json::quote(&h.state.err)))
+            );
+        }
+        o.push(']');
+    }
+    o.push_str("}\n");
+    o
+}
+
+/// One host's copy in the collector's store.
+#[cfg(feature = "collector")]
+struct CopyUse {
+    name: String,
+    configured: bool,
+    files: usize,
+    bytes: u64,
+    state: crate::collector::State,
+}
+
+#[cfg(feature = "collector")]
+impl CopyUse {
+    /// How far its history goes (0: none).
+    fn until(&self) -> i64 {
+        self.state.next.iter().copied().max().unwrap_or(0)
+    }
+}
+
+/// The hosts the collector pulls, then those it only still has files of.
+#[cfg(feature = "collector")]
+fn copies(cfg: &Config) -> Vec<CopyUse> {
+    use crate::collector::{self, copy};
+    let opts = collector::Opts::from_config(cfg);
+    let mut all: Vec<CopyUse> = opts
+        .targets
+        .iter()
+        .map(|t| CopyUse { name: copy::dir_name(&t.name), configured: true, files: 0, bytes: 0, state: collector::State::default() })
+        .collect();
+    for (name, files, bytes, state) in collector::usage(&opts.dir) {
+        match all.iter_mut().find(|c| c.name == name) {
+            Some(c) => (c.files, c.bytes, c.state) = (files, bytes, state),
+            None => all.push(CopyUse { name, configured: false, files, bytes, state }),
+        }
+    }
+    all
 }
 
 /// The collector's copies: per host, when it was last pulled, its files
 /// and size, how far its history goes, and the last error.
 #[cfg(feature = "collector")]
 fn collector(o: &mut String, cfg: &Config, now: i64) {
-    use crate::collector::{self, copy};
     let c = &cfg.collector;
-    let opts = collector::Opts::from_config(cfg);
-    let use_ = collector::usage(&opts.dir);
-    let total: u64 = use_.iter().map(|u| u.2).sum();
+    let opts = crate::collector::Opts::from_config(cfg);
+    let hosts = copies(cfg);
+    let total: u64 = hosts.iter().map(|h| h.bytes).sum();
     let budget = c.budget.map_or("no budget".to_string(), |b| format!("budget {}", budget::fmt_size(b)));
     let _ = writeln!(
         o,
@@ -81,31 +219,22 @@ fn collector(o: &mut String, cfg: &Config, now: i64) {
         opts.dir.display()
     );
     let _ = writeln!(o, "  {:<16} {:>10} {:>6} {:>10} {:>17}  note", "host", "pulled", "files", "size", "until");
-    let mut names: Vec<String> = opts.targets.iter().map(|t| copy::dir_name(&t.name)).collect();
-    for u in &use_ {
-        if !names.contains(&u.0) {
-            names.push(u.0.clone());
-        }
-    }
-    for n in names {
-        let (files, bytes, st) = use_.iter().find(|u| u.0 == n).map_or((0, 0, collector::State::default()), |u| (u.1, u.2, u.3.clone()));
-        let configured = opts.targets.iter().any(|t| copy::dir_name(&t.name) == n);
-        let until = st.next.iter().copied().max().unwrap_or(0);
-        let note = if !configured {
-            "not configured (kept until retention or the budget removes it)".to_string()
-        } else if st.tried == 0 {
-            "not pulled yet".to_string()
+    for h in hosts {
+        let note = if !h.configured {
+            "not configured (kept until retention or the budget removes it)"
+        } else if h.state.tried == 0 {
+            "not pulled yet"
         } else {
-            st.err.clone()
+            &h.state.err
         };
         let _ = writeln!(
             o,
             "  {:<16} {:>10} {:>6} {:>10} {:>17}  {note}",
-            n,
-            if st.ok > 0 { format!("{} ago", crate::textfmt::span(now - st.ok)) } else { "never".into() },
-            files,
-            crate::textfmt::human_bytes(bytes as f64),
-            if until > 0 { sys::fmt_local(until) } else { "-".into() }
+            h.name,
+            if h.state.ok > 0 { format!("{} ago", crate::textfmt::span(now - h.state.ok)) } else { "never".into() },
+            h.files,
+            crate::textfmt::human_bytes(h.bytes as f64),
+            if h.until() > 0 { sys::fmt_local(h.until()) } else { "-".into() }
         );
     }
 }
@@ -341,47 +470,76 @@ pub(crate) fn storage_report(input: &crate::storageplan::Input, base: &crate::st
     o
 }
 
-/// The total, disk use per category (tiers), the budgets, and
-/// the steady size each retention leads to at the recent growth (stat
-/// only). The settings are those in use: the daemon's when it reports
-/// them (`store.*`), else the config's as the daemon would plan them.
-fn storage(o: &mut String, cfg: &Config, now: i64, daemon_info: Option<&str>) {
-    let (_, r) = crate::storageplan::resolve(&cfg.data_dir, &cfg.config_path, &crate::config::Storage::of(cfg), cfg.storage_auto, now);
-    let mut st = r.st;
-    let get = |k: &str| daemon_info?.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('='));
-    let mut auto = r.auto;
-    for (i, name) in budget::NAMES.iter().chain(&["total"]).enumerate() {
-        let Some(u) = get(&format!("store.{name}")).and_then(budget::parse_info) else { continue };
-        if i == 3 {
-            st.budgets.total = u.budget;
-        } else {
-            st.retention[i] = u.retention;
-            st.budgets.cat[i] = u.budget;
+/// The storage settings in use and the disk use under them: the daemon's
+/// when it reports them (`store.*`), else the config's as the daemon would
+/// plan them.
+struct InUse {
+    /// the limit is the planner's
+    auto: bool,
+    /// raw, 1m, 15m and the total (stat only)
+    usage: [budget::Usage; 4],
+    /// each row was set by hand
+    set: [bool; 3],
+    /// seconds between stored raw samples
+    every: f64,
+}
+
+impl InUse {
+    fn of(cfg: &Config, now: i64, daemon_info: Option<&str>) -> InUse {
+        let (_, r) = crate::storageplan::resolve(&cfg.data_dir, &cfg.config_path, &crate::config::Storage::of(cfg), cfg.storage_auto, now);
+        let mut st = r.st;
+        let get = |k: &str| daemon_info?.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('='));
+        let mut auto = r.auto;
+        for (i, name) in budget::NAMES.iter().chain(&["total"]).enumerate() {
+            let Some(u) = get(&format!("store.{name}")).and_then(budget::parse_info) else { continue };
+            if i == 3 {
+                st.budgets.total = u.budget;
+            } else {
+                st.retention[i] = u.retention;
+                st.budgets.cat[i] = u.budget;
+            }
+        }
+        if let Some(l) = get("store.limit") {
+            auto.total = l == "auto";
+        }
+        let mut tiers = cfg.tiers;
+        for (t, ret) in [&mut tiers.raw, &mut tiers.m1, &mut tiers.m15].into_iter().zip(st.retention) {
+            t.retention = ret;
+        }
+        InUse {
+            auto: auto.total,
+            usage: budget::usage(&cfg.data_dir, &tiers, &st.budgets, now),
+            // whose each row is, in the storage page's words
+            set: crate::storageplan::Choice::configured(&st, auto).set,
+            // the stored spacing: a sub-second sampling period stores one a second
+            every: get("interval")
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|&v| v > 0.0)
+                .map_or_else(|| crate::storageplan::raw_every(cfg), |v| v.max(1.0)),
         }
     }
-    if let Some(l) = get("store.limit") {
-        auto.total = l == "auto";
-    }
-    let limit = match st.budgets.total {
-        Some(t) if auto.total => {
+}
+
+/// The total, disk use per category (tiers), the budgets, and
+/// the steady size each retention leads to at the recent growth.
+fn storage(o: &mut String, cfg: &Config, now: i64, daemon_info: Option<&str>) {
+    let u = InUse::of(cfg, now, daemon_info);
+    let limit = match u.usage[3].budget {
+        Some(t) if u.auto => {
             format!("{} ★auto for all history (what this machine's disk and growth suggest, at most 256M; a limit, not reserved)", budget::fmt_size(t))
         }
         Some(t) => format!("{} for all history ([budget] total; a limit, not reserved)", budget::fmt_size(t)),
         None => "no limit ([budget] total = \"off\")".to_string(),
     };
     let _ = writeln!(o, "disk limit {limit}");
-    let mut tiers = cfg.tiers;
-    for (t, ret) in [&mut tiers.raw, &mut tiers.m1, &mut tiers.m15].into_iter().zip(st.retention) {
-        t.retention = ret;
-    }
-    let u = budget::usage(&cfg.data_dir, &tiers, &st.budgets, now);
-    // whose each row is, in the storage page's words
-    let set: [bool; 3] = crate::storageplan::Choice::configured(&st, auto).set;
-    // the stored spacing: a sub-second sampling period stores one a second
-    let every =
-        get("interval").and_then(|v| v.trim().parse::<f64>().ok()).filter(|&v| v > 0.0).map_or_else(|| crate::storageplan::raw_every(cfg), |v| v.max(1.0));
-    let names = crate::storageplan::names_every(every);
-    storage_table(o, &u, &names, &set);
+    storage_table(o, &u.usage, &crate::storageplan::names_every(u.every), &u.set);
+}
+
+/// Days of history a tier comes to: its retention, or less when the budget
+/// holds less.
+fn back_days(x: &budget::Usage) -> f64 {
+    let kept = x.retention as f64 / 86400.0;
+    x.holds_days().map_or(kept, |d| d.min(kept))
 }
 
 fn storage_table(o: &mut String, u: &[budget::Usage; 4], names: &[String; 3], set: &[bool; 3]) {
@@ -395,12 +553,8 @@ fn storage_table(o: &mut String, u: &[budget::Usage; 4], names: &[String; 3], se
             crate::textfmt::human_bytes(x.bytes as f64),
             x.per_day.map_or("-".into(), crate::textfmt::human_bytes),
             if x.files > 0 { sys::fmt_local(x.oldest) } else { "-".into() },
-            // as the storage page says it: the retention, or less when the
-            // budget holds less
-            crate::storageplan::goes_back_text(match (x.budget, x.per_day) {
-                (Some(b), Some(d)) if d > 0.0 => (b as f64 / d).min(x.retention as f64 / 86400.0),
-                _ => x.retention as f64 / 86400.0,
-            }),
+            // as the storage page says it
+            crate::storageplan::goes_back_text(back_days(x)),
             if set[i] { "set" } else { "auto" }
         );
     }
@@ -631,6 +785,24 @@ mod tests {
         let line = t.lines().find(|l| l.contains("set → auto")).unwrap_or_else(|| panic!("{t}"));
         assert!(line.ends_with("set → auto") || line.contains("set → auto  deletes "), "{t}");
         assert!(line.contains("deletes"), "{t}");
+    }
+
+    /// The JSON form with no daemon: nulls where there is nothing, and the
+    /// store's tiers.
+    #[test]
+    fn status_as_json() {
+        let data = store::TmpDir::new("status-json");
+        let cfg = Config { data_dir: data.0.clone(), socket: "no \"daemon\"".into(), ..Config::default() };
+        let gone = Status { running: false, error: Some("no".into()), info: None };
+        let v = json::parse(&status_json(&cfg, &gone, 1_796_601_600)).unwrap();
+        assert_eq!(v.get("info"), Some(&json::Value::Null));
+        assert_eq!(v.get("socket").and_then(json::Value::as_str), Some("no \"daemon\""));
+        assert_eq!(v.get("storage") == Some(&json::Value::Null), !cfg!(feature = "storage"));
+        let live = Status { running: true, error: None, info: Some("host=h\nstorage=memory\nhost=again\nnote=a=b\n".into()) };
+        let v = json::parse(&status_json(&cfg, &live, 1_796_601_600)).unwrap();
+        let info = |k: &str| v.get("info").and_then(|i| i.get(k)).and_then(json::Value::as_str);
+        assert_eq!((info("host"), info("note")), (Some("h"), Some("a=b")));
+        assert_eq!(v.get("storage"), Some(&json::Value::Null), "a daemon that keeps nothing on disk");
     }
 
     /// fsck passes a store as sealed and counts a damaged chunk: one cut
