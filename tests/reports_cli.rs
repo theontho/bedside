@@ -172,6 +172,37 @@ fn files_of_numbers_are_recorded() {
     assert_eq!(summary().1, 12.5);
 }
 
+/// `bedside mark` and `bedside marks`, with the daemon and without; its
+/// start and the machine's boot are marks of their own, once.
+#[test]
+fn marks_of_a_daemon() {
+    let dir = Scratch::new("marks");
+    std::fs::write(dir.0.join("config.toml"), "").unwrap();
+    let marks = || {
+        let out = run(&dir.0, &["marks", "--since", "20y", "--json"]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let v = parsed(&String::from_utf8_lossy(&out.stdout));
+        let text = |m: &Value, k: &str| m.get(k).and_then(Value::as_str).unwrap().to_string();
+        v.get("marks").and_then(Value::as_arr).unwrap().iter().map(|m| (text(m, "kind"), text(m, "text"))).collect::<Vec<_>>()
+    };
+    let out = run(&dir.0, &["mark", "lost"]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("no daemon"));
+    let d = start_daemon(&dir.0);
+    let out = run(&dir.0, &["mark", "new kernel"]);
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success() && said.ends_with("  note     new kernel\n"), "{said}");
+    assert!(!run(&dir.0, &["mark", " "]).status.success());
+    let with = marks();
+    let note = ("note".to_string(), "new kernel".to_string());
+    assert!(with.contains(&note) && with.iter().filter(|m| m.0 == "start").count() == 1, "{with:?}");
+    assert!(with.iter().filter(|m| m.0 == "boot").count() <= 1, "{with:?}");
+    drop(d);
+    assert_eq!(marks(), with, "from the file");
+    // started again at once: no other mark
+    let _d = start_daemon(&dir.0);
+    assert_eq!(marks(), with);
+}
+
 /// The reports of a live daemon, through its socket: more samples than one
 /// answer holds, the JSON forms, and bad command lines.
 #[test]

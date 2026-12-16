@@ -501,6 +501,7 @@ unsafe extern "system" {
     pub fn QueryPerformanceCounter(c: *mut i64) -> BOOL;
     pub fn QueryPerformanceFrequency(f: *mut i64) -> BOOL;
     pub fn GetTickCount64() -> u64;
+    pub fn QueryUnbiasedInterruptTime(t: *mut u64) -> BOOL;
     pub fn GetCurrentThread() -> HANDLE;
     pub fn QueryThreadCycleTime(h: HANDLE, cycles: *mut u64) -> BOOL;
     pub fn QueryProcessCycleTime(h: HANDLE, cycles: *mut u64) -> BOOL;

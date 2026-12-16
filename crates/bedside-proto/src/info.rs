@@ -39,6 +39,10 @@ pub const CAP_CHANGES: &str = "changes";
 /// time range (`r` → `R`; [`crate::names_request_frame`]).
 pub const CAP_NAMES: &str = "names";
 
+/// In `caps` ([`Info::caps`]): the daemon keeps marks (`m` and `w` → `M`;
+/// [`crate::marks`]).
+pub const CAP_MARKS: &str = "marks";
+
 /// A parsed info answer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Info {
@@ -185,8 +189,8 @@ impl Info {
 
     /// The protocol features the daemon has beyond the requests of its
     /// version (`caps`, comma-separated; docs/PROTOCOL.md, "Info keys"), in
-    /// the order sent: [`CAP_EVENTS`], [`CAP_CHANGES`], [`CAP_NAMES`], and in later
-    /// versions others, which a client ignores. Empty from a daemon
+    /// the order sent: [`CAP_EVENTS`], [`CAP_CHANGES`], [`CAP_NAMES`],
+    /// [`CAP_MARKS`], and in later versions others, which a client ignores. Empty from a daemon
     /// that sends no `caps`.
     ///
     /// ```
@@ -226,6 +230,12 @@ impl Info {
     /// known, from the directory of a subscription.
     pub fn serves_names(&self) -> bool {
         self.has_cap(CAP_NAMES)
+    }
+
+    /// The daemon keeps marks, notes on times of its history (`m` → `M`;
+    /// [`crate::marks`]): `caps` has [`CAP_MARKS`].
+    pub fn serves_marks(&self) -> bool {
+        self.has_cap(CAP_MARKS)
     }
 
     /// The raw sampling interval (`interval`) as a [`Duration`]: how often

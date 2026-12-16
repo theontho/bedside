@@ -35,6 +35,15 @@ pub fn mono_ns() -> u64 {
     (c as u128 * 1_000_000_000 / f as u128) as u64
 }
 
+/// Time suspended since boot, in nanoseconds: GetTickCount64 goes on in
+/// suspend, the unbiased interrupt time (100 ns units) does not.
+pub fn asleep_ns() -> u64 {
+    let mut awake = 0u64;
+    // SAFETY: valid out-pointer.
+    let (all, ok) = unsafe { (GetTickCount64(), QueryUnbiasedInterruptTime(&mut awake)) };
+    if ok == 0 { 0 } else { all.saturating_mul(1_000_000).saturating_sub(awake.saturating_mul(100)) }
+}
+
 /// CPU time (user + kernel) of the calling thread in ns. Windows charges thread times a whole clock
 /// tick (15.6 ms) at a time, so short spans read 0: count CPU cycles
 /// instead, in the time-stamp counter's units, and convert.

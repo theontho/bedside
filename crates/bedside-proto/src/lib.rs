@@ -141,6 +141,7 @@ pub mod events;
 pub mod info;
 pub mod json;
 pub mod listening;
+pub mod marks;
 pub mod procs;
 pub mod query;
 pub mod sensors;
@@ -230,6 +231,14 @@ pub mod req {
     /// see [`crate::names_request_frame`]). Daemons with `names` in their
     /// `caps` ([`crate::info::CAP_NAMES`]).
     pub const NAMES: u8 = b'r';
+    /// i64 start, i64 end (Unix seconds, exclusive): the marks in that time
+    /// (answer `M`; see [`crate::marks`]). Daemons with `marks` in their
+    /// `caps` ([`crate::info::CAP_MARKS`]).
+    pub const MARKS: u8 = b'm';
+    /// text: keep it as a note on now (answer `M`, that mark; see
+    /// [`crate::marks::add_frame`]). Daemons with `marks` in their `caps`;
+    /// local socket or pipe only: a TCP client gets `E` "LocalOnly".
+    pub const ADD_MARK: u8 = b'w';
 }
 
 /// Answer types (daemon to client).
@@ -262,6 +271,8 @@ pub mod resp {
     pub const CHANGES: u8 = b'Y';
     /// u16 n, n × str16: series names (see [`crate::decode_names`])
     pub const NAMES: u8 = b'R';
+    /// text: marks (see [`crate::marks`])
+    pub const MARKS: u8 = b'M';
 }
 
 /// The error names a daemon sends in an `E` frame (text) instead of the
@@ -407,6 +418,13 @@ pub fn check_request(ty: u8, payload: &[u8]) -> Result<(), &'static str> {
         req::NAMES => {
             let (start, stop) = decode_names_request(payload).map_err(corrupt)?;
             check_query::<&[u8]>(start, stop, u32::MAX, &[]).map_err(QueryError::name)?;
+        }
+        req::MARKS => {
+            let (start, stop) = marks::decode_request(payload).map_err(corrupt)?;
+            check_query::<&[u8]>(start, stop, u32::MAX, &[]).map_err(QueryError::name)?;
+        }
+        req::ADD_MARK => {
+            marks::decode_add(payload).map_err(corrupt)?;
         }
         _ => return Err(err::UNKNOWN_REQUEST),
     }

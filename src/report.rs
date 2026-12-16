@@ -1760,6 +1760,78 @@ fn prometheus(src: &mut Source, metrics: Option<&str>, with_wall: bool, now: i64
 
 // ---------------------------------------------------------------- ports
 
+/// `bedside mark TEXT`: a note on now, kept by the local daemon (`w`).
+pub fn add_mark(cfg: &Config, text: Option<&str>) -> io::Result<()> {
+    let text = proto::marks::clean_text(text.unwrap_or(""));
+    if text.is_empty() {
+        return Err(bad_args("mark: say what to note (bedside mark \"new kernel\")".into()));
+    }
+    let mut src = Source::open_unlisted(cfg, None)?;
+    let Some(cn) = &mut src.conn else {
+        elog!("no daemon at {}: it keeps the marks", cfg.socket);
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "NoDaemon"));
+    };
+    let mut b = Vec::new();
+    proto::marks::add_frame(&mut b, &text);
+    cn.send(&b)?;
+    let got = proto::marks::parse(&cn.await_frame(resp::MARKS, proto::ms(5000))?)?;
+    write_out(&marks_text(&got.marks, &src.zone()))
+}
+
+/// `bedside marks`: the marks of a time range, from the daemon (`m`) or,
+/// when none runs here, from its file.
+pub fn marks(cfg: &Config, host: Option<&str>, since: Option<&str>, until: Option<&str>, as_json: bool) -> io::Result<()> {
+    let mut src = Source::open_unlisted(cfg, host)?;
+    let zone = src.zone();
+    let (start, mut end) = range_in(since, "7d", until, &zone)?;
+    if until.is_none() {
+        // one made this second, or by a clock a little ahead
+        end = end.saturating_add(60);
+    }
+    let list = if let Some(cn) = &mut src.conn {
+        let mut b = Vec::new();
+        proto::marks::request_frame(&mut b, start, end);
+        cn.send(&b)?;
+        proto::marks::parse(&cn.await_frame(resp::MARKS, proto::ms(5000))?)?.marks
+    } else if host.is_some() {
+        elog!("the collector's copy of a host has no marks");
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "NoDaemon"));
+    } else {
+        src.files_readable()?;
+        match crate::marks::read(&cfg.data_dir.join(crate::marks::FILE)) {
+            Ok((l, _)) => l.into_iter().filter(|m| m.overlaps(start, end)).collect(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        }
+    };
+    write_out(&if as_json { marks_json(&src.label, &list) } else { marks_text(&list, &zone) })
+}
+
+fn marks_text(list: &[proto::marks::Mark], z: &Zone) -> String {
+    let mut o = String::new();
+    for m in list {
+        let span = m.end.map_or(String::new(), |e| format!("until {} ", fmt_in(z, e)));
+        let _ = writeln!(o, "{}", format!("{}  {:<8} {span}{}", fmt_in(z, m.t), m.kind.name(), m.text).trim_end());
+    }
+    o
+}
+
+fn marks_json(host: &str, list: &[proto::marks::Mark]) -> String {
+    let mut o = String::from("{\"host\":");
+    json::write_str(&mut o, host);
+    o.push_str(",\"marks\":[");
+    for (i, m) in list.iter().enumerate() {
+        let end = m.end.map_or("null".to_string(), |e| e.to_string());
+        let _ = write!(o, "{}{{\"t\":{},\"end\":{end},\"kind\":", if i > 0 { "," } else { "" }, m.t);
+        json::write_str(&mut o, m.kind.name());
+        o.push_str(",\"text\":");
+        json::write_str(&mut o, &m.text);
+        o.push('}');
+    }
+    o.push_str("]}\n");
+    o
+}
+
 /// `bedside ports`: the listening TCP and UDP sockets and their processes,
 /// from the daemon (`t`), or read here when no daemon runs; with `env`
 /// (comma-separated names), those environment variables of each process.

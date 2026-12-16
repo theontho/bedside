@@ -71,6 +71,11 @@ impl Db {
     /// Nothing on disk to trim.
     pub fn retention(&mut self, _now: i64) {}
 
+    /// What is older than this has left the window.
+    pub fn kept_from(&self) -> i64 {
+        self.last_t.saturating_sub(i64::from(WINDOW_SECS))
+    }
+
     pub fn sync(&mut self) {}
 
     pub fn close(&mut self) {}

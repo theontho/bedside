@@ -94,6 +94,11 @@ fn names_frame(start: i64, end: i64) -> Vec<u8> {
     b
 }
 
+/// Read an `M` answer.
+fn decode_marks(p: &[u8]) -> Result<proto::marks::Marks, ConnError> {
+    proto::marks::parse(p).map_err(|_| ConnError::corrupt("marks answer"))
+}
+
 /// A frame without a payload.
 fn empty(ty: u8) -> Vec<u8> {
     let mut b = Vec::with_capacity(5);
@@ -387,6 +392,38 @@ typed_requests! {
         proto::decode_names(&p).map_err(|_| ConnError::corrupt("names answer"))
     }
 
+    /// The marks in `[start, end)` (Unix seconds): the host's boots and
+    /// suspends, the daemon's starts and the user's notes, for a timeline
+    /// (`m` → `M`; docs/PROTOCOL.md, "Marks"). Daemons whose info says so
+    /// ([`Info::serves_marks`]) answer it; another answers
+    /// [`ServerError::UnknownRequest`].
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), bedside_client::ConnError> {
+    /// let mut c = bedside_client::Client::open("/run/user/1000/bedside.sock", None)?;
+    /// for m in c.marks(1_790_000_000, 1_790_086_400)?.marks {
+    ///     println!("{} {} {}", m.t, m.kind.name(), m.text);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn marks(&mut self, start: i64, end: i64) -> Result<proto::marks::Marks, ConnError> {
+        let mut b = Vec::with_capacity(21);
+        proto::marks::request_frame(&mut b, start, end);
+        decode_marks(&self.request(&b, resp::MARKS)?)
+    }
+
+    /// Keep `text` as a note on now (`w` → `M`), and return it as kept:
+    /// one line without control characters, at most
+    /// [`proto::marks::MAX_TEXT`] bytes. On the local socket or pipe only:
+    /// over TCP the daemon answers [`ServerError::LocalOnly`]; a text with
+    /// nothing in it is [`ServerError::Corrupt`].
+    fn add_mark(&mut self, text: &str) -> Result<proto::marks::Mark, ConnError> {
+        let mut b = Vec::new();
+        proto::marks::add_frame(&mut b, text);
+        decode_marks(&self.request(&b, resp::MARKS)?)?.marks.pop().ok_or_else(|| ConnError::corrupt("marks answer"))
+    }
+
     /// The host's top `n` processes by `key` (`p` → `P`; docs/PROTOCOL.md,
     /// "Processes"): at most [`proto::procs::MAX_ROWS`]. Command lines
     /// come where the daemon's `[api] proc_args` allows: by default to
@@ -668,6 +705,27 @@ mod tests {
         let mut s = c.subscribe().unwrap();
         d.frame(resp::NAMES, &answer[5..]).unwrap();
         assert_eq!(s.recorded_names(100, 200).unwrap().len(), 2);
+    }
+
+    /// marks and add_mark send their requests and read the answer.
+    #[test]
+    fn marks_requests() {
+        use crate::testing::FakeDaemon;
+        use proto::marks::{Mark, MarkKind};
+        let (mut c, mut d) = FakeDaemon::pair().unwrap();
+        d.frame(resp::MARKS, b"t=9\n\nt=5\tkind=boot\nt=7\tkind=note\ttext=hi\n").unwrap();
+        let m = c.marks(1, 8).unwrap();
+        assert_eq!(m.marks, [Mark::new(5, MarkKind::Boot), Mark::new(7, MarkKind::Note).with_text("hi")]);
+        let (ty, p) = d.request().unwrap();
+        assert_eq!((ty, proto::marks::decode_request(&p)), (proto::req::MARKS, Ok((1, 8))));
+        d.frame(resp::MARKS, b"t=9\n\nt=9\tkind=note\ttext=a b\n").unwrap();
+        assert_eq!(c.add_mark("a\nb").unwrap().text, "a b");
+        assert_eq!(d.request().unwrap(), (proto::req::ADD_MARK, b"a b".to_vec()));
+        d.frame(resp::MARKS, b"t=9\n\n").unwrap();
+        assert!(matches!(c.add_mark("x"), Err(ConnError::Corrupt { .. })));
+        d.request().unwrap();
+        d.frame(resp::ERR, b"LocalOnly").unwrap();
+        assert!(matches!(c.add_mark("x"), Err(ConnError::Server(ServerError::LocalOnly))));
     }
 
     /// processes_by_pid sends the list and reads the answer, and sends

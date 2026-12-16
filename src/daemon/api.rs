@@ -463,6 +463,23 @@ impl Daemon<'_> {
                 let (start, stop) = proto::decode_names_request(payload).map_err(|_| "Corrupt")?;
                 proto::names_frame(out, &self.db.names_in(&self.reg, start, stop));
             }
+            req::MARKS => {
+                proto::check_request(ty, payload)?;
+                let (start, stop) = proto::marks::decode_request(payload).map_err(|_| "Corrupt")?;
+                let list = self.marks.within(start, stop);
+                text_frame(&mut self.text_buf, out, resp::MARKS, |s| proto::marks::write(s, sys::now(), &list));
+            }
+            req::ADD_MARK => {
+                // writes to the host's disk: never from the network
+                if self.clients[ci].tcp {
+                    return Err("LocalOnly");
+                }
+                let text = proto::marks::decode_add(payload).map_err(|_| "Corrupt")?;
+                let m = proto::marks::Mark::new(sys::now(), proto::marks::MarkKind::Note).with_text(&text);
+                self.marks.add(m.clone());
+                self.new_marks.push(proto::events::EventKind::Mark(m.clone()));
+                text_frame(&mut self.text_buf, out, resp::MARKS, |s| proto::marks::write(s, m.t, std::slice::from_ref(&m)));
+            }
             _ => return Err("UnknownRequest"),
         }
         Ok(())
@@ -479,6 +496,49 @@ mod tests {
     use std::io::{Read, Write};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+
+    /// A note comes from the local socket only, anyone reads the marks of a
+    /// range, and subscribers with events hear of new ones.
+    #[test]
+    fn marks_are_added_locally_and_read_by_all() {
+        use proto::events::EventKind;
+        let (_root, mut cfg) = test_cfg("devmarks");
+        cfg.auth = "off".into();
+        let mut d = test_daemon(&cfg);
+        d.build_info();
+        assert!(proto::info::Info::parse(&d.info).serves_marks());
+        let mut c = attach(&mut d);
+        let (mut t, k) = attach_tcp(&mut d, "100.64.0.11");
+        hello(&mut d, k, &mut t);
+        let mut add = Vec::new();
+        proto::marks::add_frame(&mut add, "new\nkernel");
+        assert_eq!(roundtrip(&mut d, k, &mut t, &add), (resp::ERR, b"LocalOnly".to_vec()));
+        let (ty, p) = roundtrip(&mut d, 0, &mut c, &add);
+        let kept = proto::marks::parse(&p).unwrap().marks;
+        assert_eq!((ty, kept.len(), kept[0].text.as_str()), (resp::MARKS, 1, "new kernel"));
+        // an hour's suspend shows in the clocks of the next sample
+        let now = kept[0].t;
+        d.mark_suspend(now, d.asleep_ns + 3600 * 1_000_000_000);
+        d.mark_suspend(now + 1, d.asleep_ns);
+        let mut ask = Vec::new();
+        proto::marks::request_frame(&mut ask, now - 1800, now + 1);
+        let (ty, p) = roundtrip(&mut d, k, &mut t, &ask);
+        let got = proto::marks::parse(&p).unwrap().marks;
+        assert_eq!((ty, got.len(), &got[1], got[0].t, got[0].end), (resp::MARKS, 2, &kept[0], now - 3600, Some(now)));
+        assert_eq!(d.new_marks, [EventKind::Mark(got[1].clone()), EventKind::Mark(got[0].clone())]);
+        // as an event reads back
+        let mut s = String::new();
+        proto::events::write_line(&mut s, &d.new_marks[1]);
+        assert_eq!(proto::events::parse_line(&s).unwrap(), d.new_marks[1]);
+        // nobody asked for events
+        d.event_pass();
+        assert!(d.new_marks.is_empty());
+        roundtrip(&mut d, 0, &mut c, &subscribe_bytes(proto::SUBSCRIBE_EVENTS));
+        d.new_marks.push(EventKind::Mark(kept[0].clone()));
+        d.event_pass();
+        assert!(d.new_marks.is_empty());
+        assert!(String::from_utf8_lossy(&d.clients[0].out).contains("ev=mark\tt="));
+    }
 
     /// The disclosure rule: "auto" gives the details to local clients and
     /// to authenticated TCP clients (whose sessions are encrypted);

@@ -73,6 +73,8 @@ pub struct Db {
     /// hour stored late (it was neither open nor in the files meanwhile),
     /// noted before it is written
     pub changes: Option<crate::changes::Shared>,
+    /// the earliest time the longest retention still keeps
+    kept_from: i64,
     /// the hour `seal_open` is storing: it was the open hour until now, so
     /// queries saw it already
     fresh_seal: i64,
@@ -144,6 +146,7 @@ impl Db {
             wal_torn: false,
             wal_failing: false,
             recovered: false,
+            kept_from: i64::MIN,
             last_wal_try_ns: 0,
             reopened: false,
             cache: store::ChunkCache::new(store::CACHE_BYTES),
@@ -827,10 +830,12 @@ impl Db {
             elog!("nothing was stored for {} days before now: keeping old data until a day of samples is stored", (now - trusted) / 86400);
         }
         self.clock_doubted = trusted != now;
+        self.kept_from = trusted;
         for (i, mut t) in self.tiers.all().into_iter().enumerate() {
             if let Some(r) = self.time_retention {
                 t.retention = r[i];
             }
+            self.kept_from = self.kept_from.min(trusted.saturating_sub(t.retention));
             removed += store::apply_retention(&self.root, &t, trusted);
         }
         let t = crate::budget::enforce(&self.root, &self.tiers, &self.budgets, now);
@@ -843,6 +848,12 @@ impl Db {
             self.cache.changed(&self.root, &[]);
         }
         t
+    }
+
+    /// What is older than this has passed every retention (as of the last
+    /// retention pass).
+    pub fn kept_from(&self) -> i64 {
+        self.kept_from
     }
 
     /// Flush (the open chunk stays in the WAL for the next start).

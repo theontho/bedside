@@ -61,6 +61,7 @@ Raspberry Pi notes.
 bedside                          # the TUI; samples by itself while no daemon runs
 bedside service enable           # run the daemon as a user service (opt-in), so history is kept
 bedside status                   # is it running, how much is stored
+bedside mark "new kernel"        # a note on now; bedside marks lists them with boots and suspends
 bedside summary --since 24h      # avg/p5/p50/p95/max, time above thresholds, kWh and cost
 bedside export --since 2h --metrics 'cpu,mem.*' --csv
 ```
