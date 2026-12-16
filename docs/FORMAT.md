@@ -98,12 +98,14 @@ data a day of running later.
   15m/<start>.vch            15-minute rollup chunks
   *.vch.bad                  chunks that failed to decode, moved aside (never read);
                              deleted with their tier's retention
-  tz                         the machine's time zone and when it changed (text)
+  marks                      notes on times of the history (text, see below)
   changes                    writes into the past, for clients' sync cursors (text)
   collector/<host>/          another host's history, pulled by the collector
                              (docs/COLLECTOR.md): 1m/ and 15m/ rollup chunks
                              as above, `info` and `state` (text)
 ```
+
+A `tz` file left by bedside 0.3 is no longer read and can be deleted.
 
 Every complete file is written atomically: write `.tmp-<name>`, fsync,
 rename over `<name>`, fsync the directory. Readers ignore `.tmp-*`; one left
