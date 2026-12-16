@@ -838,14 +838,21 @@ pub unsafe fn dlsym<F: Copy>(lib: *mut std::ffi::c_void, name: &std::ffi::CStr) 
     (!p.is_null()).then(|| unsafe { std::mem::transmute_copy::<*mut std::ffi::c_void, F>(&p) })
 }
 
-/// True when `addr` ("host:port" or "host") names this machine: localhost,
-/// 127.x, or an IPv4 address of one of its interfaces (e.g. its tailnet IP).
+/// True when `addr` ("host:port" or "host"; IPv6 in brackets, or bare
+/// without a port) names this machine: localhost, a loopback address, or an
+/// address of one of its interfaces (e.g. its tailnet IP).
 pub fn is_local_addr(addr: &str) -> bool {
-    let host = addr.rfind(':').map_or(addr, |i| &addr[..i]);
-    if host == "localhost" || host.starts_with("127.") {
+    use std::net::{IpAddr, UdpSocket};
+    let (host, _) = crate::proto::split_host_port(addr, 0);
+    if host.eq_ignore_ascii_case("localhost") || host.starts_with("127.") {
         return true;
     }
-    ipv4_addrs().iter().any(|(_, a)| a == host)
+    match host.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
+        Ok(IpAddr::V4(ip)) => ip.is_loopback() || ipv4_addrs().iter().any(|(_, a)| *a == ip.to_string()),
+        // only an address of this machine can be bound to
+        Ok(IpAddr::V6(ip)) => !ip.is_multicast() && (ip.is_loopback() || ip.is_unspecified() || UdpSocket::bind((ip, 0)).is_ok()),
+        Err(_) => false,
+    }
 }
 
 pub fn getenv(name: &str) -> Option<String> {
@@ -1130,6 +1137,20 @@ pub fn rusage() -> (i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_addresses_of_both_families() {
+        for a in ["localhost:7777", "LOCALHOST", "127.0.0.1:7777", "127.9.9.9", "[::1]:7777", "::1", "[::ffff:127.0.0.1]:1", "[::]:7777"] {
+            assert!(is_local_addr(a), "{a}");
+        }
+        for a in ["nas:7777", "192.0.2.1:7777", "[2001:db8::1]:7777", "2001:db8::1", "[ff02::1]:7777", "[::ffff:192.0.2.1]:1", ""] {
+            assert!(!is_local_addr(a), "{a}");
+        }
+        for (_, a) in ipv4_addrs() {
+            assert!(is_local_addr(&format!("{a}:7777")), "{a}");
+        }
+    }
+
     #[test]
     fn hardening_helpers() {
         assert!(sane_time(0) && sane_time((1 << 62) - 1) && !sane_time(1 << 62) && !sane_time(i64::MIN));

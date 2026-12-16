@@ -32,8 +32,8 @@ use std::path::{Path, PathBuf};
 use crate::proto::{Conn, ConnError};
 #[cfg(feature = "net")]
 pub use bedside_client::auth::fingerprint;
-use bedside_client::auth::read_private;
 pub use bedside_client::auth::{Handshake as ClientHs, KeyError};
+use bedside_client::auth::{read_private, wipe, wipe_text};
 #[cfg(all(any(test, fuzzing), feature = "net"))]
 pub use bedside_proto::auth::key_exchange_frame;
 pub use bedside_proto::auth::{
@@ -78,12 +78,26 @@ pub fn random(buf: &mut [u8]) -> io::Result<()> {
 
 // ------------------------------------------------------------ tokens file
 
-#[derive(Clone, Debug)]
+/// One client's line. The secret is overwritten in memory when the token
+/// is dropped, and `Debug` shows its fingerprint only.
+#[derive(Clone)]
 pub struct Token {
     pub name: String,
     pub secret: Secret,
     /// anything after the secret (e.g. `added=2026-12-08`), kept as is
     pub extra: String,
+}
+
+impl Drop for Token {
+    fn drop(&mut self) {
+        wipe(&mut self.secret);
+    }
+}
+
+impl std::fmt::Debug for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Token({}, sha256:{}, {:?})", self.name, fingerprint(&self.secret), self.extra)
+    }
 }
 
 /// Parse a tokens file: `NAME SECRET [extra…]` per line, `#` comments.
@@ -104,6 +118,9 @@ pub fn parse_tokens(text: &str) -> Result<Vec<Token>, String> {
         let Some(secret) = unhex(sec) else {
             return Err(format!("line {}: the secret must be {} hex digits", i + 1, 2 * SECRET_LEN));
         };
+        if secret == [0; SECRET_LEN] {
+            return Err(format!("line {}: the secret is all zeros; make one with: bedside token add NAME", i + 1));
+        }
         if out.iter().any(|t| t.name == name) {
             return Err(format!("line {}: {name} is listed twice", i + 1));
         }
@@ -144,7 +161,11 @@ impl Tokens {
     fn read(&mut self) -> Result<(), String> {
         self.stamp = std::fs::metadata(&self.path).ok().map(|m| stamp(&m));
         self.list = match read_private(&self.path).map_err(|e| crate::proto::why(&e))? {
-            Some(text) => parse_tokens(&text).map_err(|e| format!("{}: {e}", self.path.display()))?,
+            Some(text) => {
+                let list = parse_tokens(&text);
+                wipe_text(text);
+                list.map_err(|e| format!("{}: {e}", self.path.display()))?
+            }
             None => Vec::new(),
         };
         Ok(())
@@ -337,6 +358,7 @@ pub fn token_cmd(path: &Path, args: &[String]) -> io::Result<()> {
             if !valid_name(name) {
                 return Err(fail(format!("bad name '{name}': letters, digits, '.', '_' and '-', at most {MAX_NAME}")));
             }
+            let _lock = lock_tokens(path)?;
             let mut list = current()?;
             if list.iter().any(|t| &t.name == name) {
                 return Err(fail(format!("{name} already has a token; revoke it first")));
@@ -371,6 +393,7 @@ pub fn token_cmd(path: &Path, args: &[String]) -> io::Result<()> {
         }
         Some("revoke") => {
             let name = args.get(1).ok_or_else(usage)?;
+            let _lock = lock_tokens(path)?;
             let mut list = current()?;
             let n = list.len();
             list.retain(|t| &t.name != name);
@@ -394,19 +417,65 @@ pub fn tokens_text(list: &[Token]) -> String {
     text
 }
 
+/// The tokens file's directory, made if it is missing.
+fn make_parent(path: &Path) -> io::Result<()> {
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() && !dir.exists() => sys::mkdirp(dir),
+        _ => Ok(()),
+    }
+}
+
+/// Wait for our turn to change the tokens file (held until the returned
+/// file is dropped): of two commands that read and rewrite it at once, one
+/// would undo the other. The lock is on a file beside it, `tokens.lock`, as
+/// the tokens file itself is replaced.
+fn lock_tokens(path: &Path) -> io::Result<std::fs::File> {
+    make_parent(path)?;
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let name = PathBuf::from(name);
+    let mut o = std::fs::OpenOptions::new();
+    sys::private(o.read(true).write(true).create(true).truncate(false));
+    // Windows: no other handle may open the file while this one is
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut o, 0);
+    #[cfg(windows)]
+    let free = || match o.open(&name) {
+        // a sharing violation
+        Err(e) if e.raw_os_error() == Some(32) => Ok(None),
+        r => r.map(Some),
+    };
+    #[cfg(unix)]
+    let free = || {
+        use std::os::fd::AsRawFd;
+        let f = o.open(&name)?;
+        // SAFETY: valid fd owned by f.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(Some(f));
+        }
+        match io::Error::last_os_error() {
+            e if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => Ok(None),
+            e => Err(e),
+        }
+    };
+    for _ in 0..200 {
+        if let Some(f) = free()? {
+            return Ok(f);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Err(io::Error::new(io::ErrorKind::TimedOut, format!("another bedside token command holds {}", name.display())))
+}
+
 /// Replace the tokens file atomically (temporary file, fsync, rename), mode 0600.
 pub fn write_tokens(path: &Path, list: &[Token]) -> io::Result<()> {
-    if let Some(dir) = path.parent()
-        && !dir.as_os_str().is_empty()
-        && !dir.exists()
-    {
-        sys::mkdirp(dir)?;
-    }
+    make_parent(path)?;
     let text = tokens_text(list);
     let tmp = path.with_extension("tmp");
     let _ = std::fs::remove_file(&tmp);
     let mut f = sys::private(std::fs::OpenOptions::new().write(true).create_new(true)).open(&tmp)?;
     f.write_all(text.as_bytes())?;
+    wipe_text(text);
     f.sync_all()?;
     drop(f);
     std::fs::rename(&tmp, path)
@@ -448,6 +517,9 @@ mod tests {
         assert!(parse_tokens("a 00ff\n").is_err());
         assert!(parse_tokens(&format!("a {}zz\n", &s[..62])).is_err());
         assert!(parse_tokens(&format!("a {s}\na {s}\n")).is_err(), "duplicate");
+        assert!(parse_tokens(&format!("a {}\n", "0".repeat(64))).unwrap_err().contains("all zeros"));
+        let shown = format!("{t:?}");
+        assert!(shown.contains("laptop, sha256:") && !shown.contains(&s) && !shown.contains("7, 7"), "{shown}");
         assert!(!valid_name(&"x".repeat(65)));
     }
 
@@ -542,6 +614,23 @@ mod tests {
         assert_ne!(t.find("laptop"), t.find("phone"));
         token_cmd(&p, &["list".into()]).unwrap();
         assert!(token_cmd(&p, &["nope".into()]).is_err());
+    }
+
+    /// Commands at the same time each change the file the last one left.
+    #[test]
+    #[cfg(unix)]
+    fn tokens_added_at_once_are_all_kept() {
+        let d = tmp("tokrace");
+        let p = d.0.join("new/tokens");
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let p = &p;
+                s.spawn(move || token_cmd(p, &["add".into(), format!("c{i}")]).unwrap());
+            }
+        });
+        assert_eq!(Tokens::load(&p).unwrap().len(), 8);
+        let mode = std::fs::metadata(p.with_file_name("tokens.lock")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

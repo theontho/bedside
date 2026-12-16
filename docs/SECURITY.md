@@ -48,6 +48,11 @@ bedside token list             # names and fingerprints, never the secrets
 bedside token revoke laptop    # new connections at once, open ones within a minute
 ```
 
+Use only secrets that `bedside token add` made: they are 256 random bits.
+A recorded handshake lets an attacker test guesses offline, so one written
+by hand is only as strong as it is hard to guess (one of zeros only is
+refused).
+
 On the client, save the printed line in a file only you can read and name
 it in `[hosts]`:
 
