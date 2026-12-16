@@ -4,13 +4,14 @@
 //! - Memory: host_statistics64 (Activity Monitor's "used" = app + wired +
 //!   compressed), vm.swapusage, swap in/out and page-in rates.
 //! - Network: sysctl NET_RT_IFLIST2 64-bit counters; Wi-Fi vs Ethernet from
-//!   SystemConfiguration, Tailscale = utun with a 100.64/10 address.
+//!   SystemConfiguration, Tailscale = utun with a 100.64/10 address, another
+//!   tunnel with an IPv4 address = VPN.
 //! - Disk: IOBlockStorageDriver "Statistics" (bytes and busy time).
 //! - Power, GPU and clocks: IOReport "Energy Model" (CPU/GPU/ANE/DRAM energy),
 //!   "GPU Stats" residency (`GPUPH`) and "CPU Stats" ("CPU Complex Performance
 //!   States") mapped through `pmgr` `voltage-states*` DVFS tables, as macmon
-//!   does; whole-machine power from AppleSmartBattery PowerTelemetryData
-//!   (SystemLoad).
+//!   does; whole-machine power from SMC `PSTR`, else AppleSmartBattery
+//!   PowerTelemetryData (SystemLoad).
 //! - Temperatures: IOHIDEventSystem sensors (no SMC, no sudo) and AppleSMC
 //!   core die sensors, every 10 s.
 //! - Thermal pressure via notify(3); battery percent and AC state.
@@ -26,7 +27,9 @@ use std::sync::OnceLock;
 
 const MAX_CORES: usize = 64;
 const MAX_NETS: usize = 32;
-const MAX_DISKS: usize = 16;
+/// Of those, VPN tunnels: each new connection may be another utunN.
+const MAX_VPNS: usize = 8;
+const MAX_DISKS: usize = 64;
 const MAX_TEMPS: usize = 16;
 const MAX_IOACC_GPUS: usize = 4;
 const SEC: u64 = 1_000_000_000;
@@ -737,6 +740,41 @@ fn reread_smc(sm: &d::Smc, list: &mut [SmcKey], cur: &mut usize, rail: bool, max
     }
 }
 
+enum SmcScan {
+    NotAsked,
+    Running(std::sync::mpsc::Receiver<Vec<SmcKey>>),
+    Done,
+}
+
+/// Every SMC temperature, power, voltage and current key worth showing.
+/// Takes about 0.4 s (some two thousand keys at 0.2 ms).
+fn list_smc(sm: &d::Smc, m1: bool) -> Vec<SmcKey> {
+    let mut list = Vec::new();
+    for i in 0..sm.key_count().min(8192) {
+        let Some(key) = sm.key_at(i) else { continue };
+        let kb = key.to_be_bytes();
+        let Some((group, what)) = crate::sensors::smc_group_on(&kb, m1) else { continue };
+        let Some(inf) = sm.key_info(key) else { continue };
+        if !d::Smc::numeric_type(inf) {
+            continue;
+        }
+        let Some(v) = sm.read_value(key, inf) else { continue };
+        if !keep_smc_key_at_init(group, kb[0], v) {
+            continue;
+        }
+        let ks = String::from_utf8_lossy(&kb);
+        let label = if what.is_empty() { ks.into_owned() } else { format!("{what} {ks}") };
+        let unit = match kb[0] {
+            b'T' => "C",
+            b'P' => "W",
+            b'V' => "V",
+            _ => "A",
+        };
+        list.push(SmcKey { key, info: inf, group, label, unit, kind: kb[0], value: Some(v), rail: kb[0] != b'T' });
+    }
+    list
+}
+
 struct BattKeys {
     voltage: Cf,
     amperage: Cf,
@@ -840,7 +878,10 @@ pub struct Mac {
     p_in_last: Option<f64>,
     // sensors panel: every SMC temperature, power, voltage and current key
     smc_list: Vec<SmcKey>,
-    smc_enumerated: bool,
+    /// the thread listing those keys, once asked for, until it has answered
+    smc_scan: SmcScan,
+    /// what did not fit its cap (`truncated` in the info)
+    truncated: Vec<&'static str>,
     smc_temps_ns: u64,
     smc_tcur: usize,
     smc_rcur: usize,
@@ -1056,7 +1097,8 @@ impl Mac {
             p_in_id: None,
             p_in_last: None,
             smc_list: Vec::new(),
-            smc_enumerated: false,
+            smc_scan: SmcScan::NotAsked,
+            truncated: Vec::new(),
             smc_temps_ns: 0,
             smc_tcur: 0,
             smc_rcur: 0,
@@ -1254,10 +1296,12 @@ impl Mac {
                 }
             });
         }
-        let ts_name = tailscale_if();
+        let (ts_name, tunnels) = tunnels();
         for n in &mut self.nets {
             n.seen = false;
         }
+        let mut vpns = self.nets.iter().filter(|n| n.kind == "vpn").count();
+        let mut full = None;
         d::for_each_if_mib(&mut self.ifbuf, |e| {
             // only interfaces that are up and have carried traffic
             if e.flags & 1 == 0 || (e.ibytes == 0 && e.obytes == 0) {
@@ -1270,6 +1314,8 @@ impl Mac {
                 "wifi"
             } else if ether.iter().any(|w| w == name) {
                 "ether"
+            } else if tunnels.iter().any(|t| t == name) {
+                "vpn"
             } else {
                 return;
             };
@@ -1277,14 +1323,29 @@ impl Mac {
             if let Some(n) = self.nets.iter_mut().find(|n| n.name == name) {
                 n.seen = true;
                 n.index = index;
+                // a utunN goes from one VPN program to another
+                n.kind = kind;
                 return;
             }
-            if self.nets.len() == MAX_NETS {
+            if self.nets.len() == MAX_NETS || (kind == "vpn" && vpns == MAX_VPNS) {
+                full = Some(if kind == "vpn" { MAX_VPNS } else { MAX_NETS });
                 return;
             }
+            vpns += usize::from(kind == "vpn");
             let ids = super::net_ids(reg, name);
             self.nets.push(Net { name: name.to_owned(), kind, index, ids, prev: None, seen: true });
         });
+        if let Some(max) = full {
+            self.truncate("interfaces", max);
+        }
+    }
+
+    /// Note, and log the first time, that only `max` of something are recorded.
+    fn truncate(&mut self, what: &'static str, max: usize) {
+        if !self.truncated.contains(&what) {
+            crate::elog!("this machine has more {what} than the {max} bedside records; the rest are left out");
+            self.truncated.push(what);
+        }
     }
 
     fn scan_disks(&mut self, reg: &mut Registry) {
@@ -1334,8 +1395,13 @@ impl Mac {
                 continue;
             }
             // physical disks only: skip disk images ("Virtual Interface") and idle readers
-            if self.disks.len() == MAX_DISKS || self.is_virtual(obj) || !self.disk_has_io(obj) {
+            if self.is_virtual(obj) || !self.disk_has_io(obj) {
                 d::IOObjectRelease(obj);
+                continue;
+            }
+            if self.disks.len() == MAX_DISKS {
+                d::IOObjectRelease(obj);
+                self.truncate("disks", MAX_DISKS);
                 continue;
             }
             let ids = super::disk_ids(reg, &nm);
@@ -1889,36 +1955,30 @@ impl Mac {
         Some(b)
     }
 
-    /// Every SMC temperature, power, voltage and current key, once (about
-    /// 0.4 s on an M1 Pro: 2000+ keys, one call each).
+    /// List the sensors panel's SMC keys on a thread with a connection of its
+    /// own, as that takes far longer than a sample may: the panel has them
+    /// from its next refresh.
     fn enumerate_smc(&mut self) {
-        self.smc_enumerated = true;
-        let m1 = crate::sensors::is_m1_family(&self.cpu_name);
-        let Some(sm) = &self.smc else { return };
-        let n = sm.key_count();
-        for i in 0..n.min(8192) {
-            let Some(key) = sm.key_at(i) else { continue };
-            let kb = key.to_be_bytes();
-            let Some((group, what)) = crate::sensors::smc_group_on(&kb, m1) else { continue };
-            let Some(inf) = sm.key_info(key) else { continue };
-            if !d::Smc::numeric_type(inf) {
-                continue;
+        match &self.smc_scan {
+            SmcScan::NotAsked if self.smc.is_some() => {
+                let m1 = crate::sensors::is_m1_family(&self.cpu_name);
+                let (tx, rx) = std::sync::mpsc::channel();
+                let run = move || drop(tx.send(d::Smc::open().map(|sm| list_smc(&sm, m1)).unwrap_or_default()));
+                if std::thread::Builder::new().name("smc-keys".into()).spawn(run).is_ok() {
+                    self.smc_scan = SmcScan::Running(rx);
+                }
             }
-            let Some(v) = sm.read_value(key, inf) else { continue };
-            if !keep_smc_key_at_init(group, kb[0], v) {
-                continue;
-            }
-            let ks = String::from_utf8_lossy(&kb);
-            let label = if what.is_empty() { ks.into_owned() } else { format!("{what} {ks}") };
-            let unit = match kb[0] {
-                b'T' => "C",
-                b'P' => "W",
-                b'V' => "V",
-                _ => "A",
-            };
-            self.smc_list.push(SmcKey { key, info: inf, group, label, unit, kind: kb[0], value: Some(v), rail: kb[0] != b'T' });
+            SmcScan::Running(rx) => match rx.try_recv() {
+                Ok(list) => {
+                    self.smc_list = list;
+                    self.smc_temps_ns = mono_ns();
+                    self.smc_scan = SmcScan::Done;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(_) => self.smc_scan = SmcScan::Done,
+            },
+            _ => {}
         }
-        self.smc_temps_ns = mono_ns();
     }
 
     /// Sensor list for the sensors panel (see docs/PROTOCOL.md, `N`). SMC
@@ -1927,9 +1987,7 @@ impl Mac {
     /// slice of them in turn: 40 temperatures and 8 rails, about 4 ms.
     pub fn sensor_list(&mut self, _reg: &Registry, s: &Sample, out: &mut String) {
         use crate::sensors::write_row;
-        if !self.smc_enumerated {
-            self.enumerate_smc();
-        }
+        self.enumerate_smc();
         let now = mono_ns();
         if now.saturating_sub(self.smc_temps_ns) >= 4 * SEC {
             self.smc_temps_ns = now;
@@ -2236,6 +2294,10 @@ impl Mac {
                 format_ioacc_gpu_info(i, &g.name, g.vendor, out);
             }
         }
+        let full: Vec<&str> = self.truncated.iter().copied().chain(self.fs.over.then_some("filesystems")).collect();
+        if !full.is_empty() {
+            let _ = writeln!(out, "truncated={}", full.join(","));
+        }
         let addrs = crate::sys::ipv4_addrs();
         for n in &self.nets {
             let _ = writeln!(out, "if.{}={}", n.name, n.kind);
@@ -2362,16 +2424,25 @@ pub fn classify_temp(name: &str) -> Option<TempKind> {
     }
 }
 
-/// Name of the Tailscale interface: a utun with an IPv4 address in 100.64.0.0/10.
-fn tailscale_if() -> Option<String> {
-    let mut found = None;
-    crate::sys::for_each_ipv4(|name, a| {
-        let nm = name.to_string_lossy();
-        if nm.starts_with("utun") && a[0] == 100 && (a[1] & 0xc0) == 64 {
-            found = Some(nm.into_owned());
+/// The Tailscale interface and the other tunnels with an IPv4 address.
+fn tunnels() -> (Option<String>, Vec<String>) {
+    let mut addrs = Vec::new();
+    crate::sys::for_each_ipv4(|name, a| addrs.push((name.to_string_lossy().into_owned(), a)));
+    split_tunnels(addrs.iter().map(|(n, a)| (n.as_str(), a[0], a[1])))
+}
+
+/// Tailscale is a utun with an address in 100.64.0.0/10. macOS keeps several
+/// utun of its own, without an IPv4 address: those are no VPN.
+fn split_tunnels<'a>(addrs: impl Iterator<Item = (&'a str, u8, u8)>) -> (Option<String>, Vec<String>) {
+    let (mut tailscale, mut rest) = (None, Vec::new());
+    for (name, a, b) in addrs {
+        if name.starts_with("utun") && a == 100 && (b & 0xc0) == 64 {
+            tailscale = Some(name.to_owned());
+        } else if ["utun", "ipsec", "ppp", "tun", "tap"].iter().any(|p| name.starts_with(p)) && !rest.iter().any(|r| r == name) {
+            rest.push(name.to_owned());
         }
-    });
-    found
+    }
+    (tailscale, rest)
 }
 
 #[cfg(test)]
@@ -2414,8 +2485,28 @@ mod tests {
     }
 
     #[test]
-    fn max_nets_matches_linux() {
-        assert_eq!(MAX_NETS, 32);
+    fn tunnels_with_an_ipv4_address_are_vpns() {
+        let found = [("en0", 192, 168), ("utun4", 100, 101), ("utun6", 10, 8), ("utun6", 10, 9), ("ppp0", 172, 16), ("bridge100", 192, 168)];
+        assert_eq!(split_tunnels(found.into_iter()), (Some("utun4".into()), vec!["utun6".into(), "ppp0".into()]));
+        assert_eq!(split_tunnels([("utun1", 100, 128)].into_iter()), (None, vec!["utun1".into()]));
+    }
+
+    /// The panel's keys come from a thread, so no request waits for them.
+    #[test]
+    fn smc_keys_are_listed_without_holding_up_the_caller() {
+        let mut reg = Registry::new();
+        let Ok(mut m) = Mac::new(&mut reg) else { return };
+        if m.smc.is_none() {
+            return;
+        }
+        m.enumerate_smc();
+        assert!(matches!(m.smc_scan, SmcScan::Running(_)) && m.smc_list.is_empty());
+        let t0 = std::time::Instant::now();
+        while matches!(m.smc_scan, SmcScan::Running(_)) && t0.elapsed().as_secs() < 30 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            m.enumerate_smc();
+        }
+        assert!(matches!(m.smc_scan, SmcScan::Done));
     }
 
     fn encode_voltage_states(pairs: &[(u32, u32)]) -> Vec<u8> {
