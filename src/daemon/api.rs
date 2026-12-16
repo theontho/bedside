@@ -1432,7 +1432,7 @@ mod tests {
         use bedside_client::{AuthError, Conn, ConnError};
 
         fn key() -> Key {
-            Key { name: "laptop".into(), secret: SECRET }
+            Key::new("laptop", SECRET)
         }
 
         /// Run `client` on a thread, on a socket pair the daemon serves as
@@ -1511,7 +1511,7 @@ mod tests {
             wrong.secret[5] ^= 1;
             let r = session(&mut d, "100.64.9.1", Handshake::with_key(Some(wrong)));
             assert!(matches!(r, Err(ConnError::Auth(AuthError::Rejected))), "{r:?}");
-            let r = session(&mut d, "100.64.9.2", Handshake::with_key(Some(Key { name: "nobody".into(), secret: SECRET })));
+            let r = session(&mut d, "100.64.9.2", Handshake::with_key(Some(Key::new("nobody", SECRET))));
             assert!(matches!(r, Err(ConnError::Auth(AuthError::Rejected))), "{r:?}");
         }
 

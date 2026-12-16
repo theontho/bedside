@@ -177,17 +177,19 @@ std::fs::write("nas.cursor", ch.cursor.to_string())?;
 
 `Client::listening()` (and `Subscription::listening()`) lists the host's
 listening TCP and UDP sockets with the process holding each (pid, name,
-parent, and the command line over the local socket).
+parent, and the command line).
 `listening_report()` gives the same list with whether the daemon could look into every process
 (`Listening::complete`); `with_timeout(t).listening_report()` waits as
 long as one call says. `listening_with(&ListeningRequest::new().env(["NAME"]))`
-adds those environment variables of each process (`Listener::env`), for
-local clients only (`Listening::env` says whether they were sent,
-withheld or not supported on the host).
+adds those environment variables of each process (`Listener::env`;
+`Listening::env` says whether they were sent, withheld or not supported on
+the host). Command lines and environment variables go, by default, to
+local clients and to TCP clients that authenticated with a token; the
+daemon's `[api] proc_args` and `proc_env` change that.
 
 `Client::processes(SortKey::Cpu, 20)` (and `Subscription::processes()`)
 gives the host's top processes as `Process` values: rates, totals, per-PID
-GPU % and VRAM (`gpu_mem`), the command line over the local socket, and the
+GPU % and VRAM (`gpu_mem`), the command line (under the same rule), the
 start time, process group and terminal foreground group, to tell a process
 from a later one with the same pid. `processes_report()` adds the answer's
 header (`Processes`).
@@ -231,7 +233,12 @@ cargo run --example remote_viewer -p bedside-client -- --ssh nas
   Windows OpenSSH (`cmd.exe`, then PowerShell via
   `transport::SshShell`) when the remote rejects POSIX shell syntax. For
   explicit remote shell selection, use `transport::ssh_command_for` or
-  `SshOptions { shell: Some(SshShell::Cmd | SshShell::PowerShell | SshShell::Posix), .. }`.
+  `SshOptions::new().shell(SshShell::Cmd)` (or `PowerShell`, `Posix`). The
+  process remembers which shell a host has, so only the first connection
+  to it takes several logins. These ssh commands set `ControlMaster=no`
+  (ending one never ends the user's shared connections) and
+  `ServerAliveInterval` (a peer that is gone is noticed within a minute);
+  `SshOptions::arg` adds options, which win over these.
   A command that exits is `ConnError::Exited(status)`: 127 (or 9009 from
   Windows `cmd.exe`) means bedside is not installed on that host (or not
   on its `PATH`), 69 that no daemon runs there, 255 that ssh itself failed.
@@ -273,9 +280,14 @@ let all = c.with_timeout(None).listening()?; // as long as it takes
 # Ok::<(), bedside_client::ConnError>(())
 ```
 
-A request that
+A timeout is how long the connection may stay silent; an answer that
+keeps arriving is not cut off unless `with_timeout(t).within(limit)` says
+how long the whole request may take. A request that
 times out leaves the connection usable: its answer, when it comes, is
-skipped, so it neither answers a later request nor fails `subscribe`. A call blocked in
+skipped, so it neither answers a later request nor fails `subscribe`. The
+exception is a daemon that stopped reading, so that the request itself
+could not be written in time: that is a `Timeout` too, and the connection
+is closed, as half a frame may be on its way. A call blocked in
 another thread is cancelled with `cancel_handle().cancel()`, which shuts
 the connection down. Errors are a `ConnError`: `Io` (with its
 `io::Error` as `source()`), `Timeout`, `Closed`, `Exited(ExitStatus)`,

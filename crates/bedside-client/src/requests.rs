@@ -34,9 +34,11 @@ impl ListeningRequest {
     /// ([`proto::listening::Listener::env`], in this order; at most
     /// [`proto::listening::MAX_ENV_NAMES`] names of at most
     /// [`proto::listening::MAX_ENV_NAME`] bytes, printable ASCII without
-    /// `=`). Local clients only, under the same rule as command lines: a
-    /// TCP client gets [`proto::listening::EnvStatus::Withheld`]. Adds to
-    /// names given before; a repeat is asked once.
+    /// `=`). They come where the daemon's `[api] proc_env` allows: by
+    /// default to local clients and to TCP clients authenticated over an
+    /// encrypted session; another gets
+    /// [`proto::listening::EnvStatus::Withheld`]. Adds to names given
+    /// before; a repeat is asked once.
     pub fn env<I, S>(mut self, names: I) -> ListeningRequest
     where
         I: IntoIterator<Item = S>,
@@ -201,6 +203,8 @@ pub struct Timed<'a> {
     pend: &'a mut Pending,
     interval: &'a mut Option<Duration>,
     timeout: Option<Duration>,
+    /// the most a whole request may take
+    within: Option<Duration>,
     /// on a subscription: no subscribe frame through `request`
     subscribed: bool,
 }
@@ -217,7 +221,7 @@ impl Client {
     /// is: `c.with_timeout(Some(d)).sensors()`. Every typed request is
     /// there, and [`Timed::request`] for a frame built by hand.
     pub fn with_timeout(&mut self, timeout: Option<Duration>) -> Timed<'_> {
-        Timed { conn: &mut self.conn, pend: &mut self.pend, interval: &mut self.interval, timeout, subscribed: false }
+        Timed { conn: &mut self.conn, pend: &mut self.pend, interval: &mut self.interval, timeout, within: None, subscribed: false }
     }
 }
 
@@ -227,7 +231,7 @@ impl Subscription {
     /// events that arrive meanwhile are held as for
     /// [`Subscription::request`].
     pub fn with_timeout(&mut self, timeout: Option<Duration>) -> Timed<'_> {
-        Timed { conn: &mut self.conn, pend: &mut self.pend, interval: &mut self.interval, timeout, subscribed: true }
+        Timed { conn: &mut self.conn, pend: &mut self.pend, interval: &mut self.interval, timeout, within: None, subscribed: true }
     }
 }
 
@@ -237,15 +241,36 @@ impl Timed<'_> {
         self.timeout
     }
 
+    /// Limit each whole request to `limit` too: an answer that keeps
+    /// arriving, however slowly, is a [`ConnError::Timeout`] after it (and
+    /// skipped when it is complete, as after any timeout). The timeout
+    /// alone is how long the connection may stay silent.
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), bedside_client::ConnError> {
+    /// use std::time::Duration;
+    /// let mut c = bedside_client::Client::open("/run/user/1000/bedside.sock", None)?;
+    /// // 5 s of silence, or a minute in all
+    /// let info = c.with_timeout(Some(Duration::from_secs(5))).within(Duration::from_secs(60)).info()?;
+    /// # let _ = info;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn within(mut self, limit: Duration) -> Self {
+        self.within = Some(limit);
+        self
+    }
+
     /// [`Client::request`] (or [`Subscription::request`]) waiting this
     /// timeout.
     pub fn request(&mut self, frame: &[u8], want: u8) -> Result<Vec<u8>, ConnError> {
         let one = frame.first_chunk::<4>().is_some_and(|h| u32::from_le_bytes(*h) as usize + 4 == frame.len());
         if !self.subscribed && one && frame.get(4) == Some(&req::SUBSCRIBE) && want == resp::DIRECTORY {
-            self.conn.send_req(frame)?;
-            return self.pend.await_answer(self.conn, &[], self.timeout, true).map(|(_, p)| p);
+            let end = crate::deadline(self.within);
+            self.conn.send_req(frame, crate::shorter(self.timeout, self.within))?;
+            return self.pend.await_answer(self.conn, &[], self.timeout, end, true).map(|(_, p)| p);
         }
-        self.pend.request(self.conn, frame, &[want], self.timeout).map(|(_, p)| p)
+        self.pend.request(self.conn, frame, &[want], self.timeout, self.within).map(|(_, p)| p)
     }
 }
 

@@ -112,6 +112,9 @@ pub enum InvalidKey {
     BadName,
     /// a secret that is not [`SECRET_LEN`] bytes of hex
     BadSecret,
+    /// a secret of zeros only: a placeholder, not one that
+    /// `bedside token add` made
+    ZeroSecret,
 }
 
 impl fmt::Display for InvalidKey {
@@ -121,6 +124,7 @@ impl fmt::Display for InvalidKey {
             InvalidKey::NoSecret => f.write_str("expected NAME SECRET"),
             InvalidKey::BadName => f.write_str("bad name"),
             InvalidKey::BadSecret => write!(f, "the secret must be {} hex digits", 2 * SECRET_LEN),
+            InvalidKey::ZeroSecret => f.write_str("the secret is all zeros; make one with: bedside token add NAME"),
         }
     }
 }
@@ -155,16 +159,37 @@ impl std::error::Error for KeyError {
     }
 }
 
+/// Overwrite a secret that is no longer needed. Best effort: copies the
+/// compiler or the cipher made are not reached. (For bedside itself, no
+/// stable API.)
+#[doc(hidden)]
+pub fn wipe(secret: &mut [u8]) {
+    for b in secret {
+        // SAFETY: b is a valid, exclusive reference.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// [`wipe`] for a text that held one.
+#[doc(hidden)]
+pub fn wipe_text(text: String) {
+    wipe(&mut text.into_bytes());
+}
+
 /// A secret file must belong to us and be unreadable by anyone else.
 /// (Windows: not checked; files under the user's profile get an ACL that
 /// admits only the user, SYSTEM and administrators.)
 #[cfg(windows)]
+#[doc(hidden)]
 pub fn check_private(_path: &Path, _md: &std::fs::Metadata) -> Result<(), KeyError> {
     Ok(())
 }
 
 /// A secret file must belong to us and be unreadable by anyone else.
+/// (For bedside itself, no stable API.)
 #[cfg(unix)]
+#[doc(hidden)]
 pub fn check_private(path: &Path, md: &std::fs::Metadata) -> Result<(), KeyError> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     // SAFETY: geteuid cannot fail.
@@ -179,26 +204,34 @@ pub fn check_private(path: &Path, md: &std::fs::Metadata) -> Result<(), KeyError
     Ok(())
 }
 
-/// Read a secret file: at most 64 KiB, ours and private ([`check_private`]).
-/// Ok(None) when it does not exist.
+/// Read a secret file: at most 64 KiB, ours and private ([`check_private`]:
+/// of the file opened, not of what the path names a moment before or
+/// after). Ok(None) when it does not exist. (For bedside itself, no stable
+/// API.)
+#[doc(hidden)]
 pub fn read_private(path: &Path) -> Result<Option<String>, KeyError> {
     let io_err = |source| KeyError::Io { path: path.to_path_buf(), source };
-    let md = match std::fs::metadata(path) {
-        Ok(m) => m,
+    let f = match std::fs::File::open(path) {
+        Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(io_err(e)),
+        Err(e) => {
+            // another user's private file: say whose it is
+            if let Ok(md) = std::fs::metadata(path) {
+                check_private(path, &md)?;
+            }
+            return Err(io_err(e));
+        }
     };
-    check_private(path, &md)?;
-    let b = read_file(path, 64 << 10).map_err(io_err)?;
+    check_private(path, &f.metadata().map_err(io_err)?)?;
+    let b = read_file(f, 64 << 10).map_err(io_err)?;
     String::from_utf8(b).map(Some).map_err(|_| KeyError::NotUtf8(path.to_path_buf()))
 }
 
 /// Read a whole file, failing if it exceeds `max` bytes.
-fn read_file(path: &Path, max: usize) -> io::Result<Vec<u8>> {
+fn read_file(f: std::fs::File, max: usize) -> io::Result<Vec<u8>> {
     use std::io::Read;
-    let mut f = std::fs::File::open(path)?;
     let mut v = Vec::new();
-    let n = (&mut f).take(max as u64 + 1).read_to_end(&mut v)?;
+    let n = f.take(max as u64 + 1).read_to_end(&mut v)?;
     if n > max {
         return Err(io::Error::other("file too large"));
     }
@@ -225,13 +258,22 @@ fn expand(p: &Path) -> PathBuf {
     PathBuf::from(format!("{}/{rest}", home()))
 }
 
-/// A client's credentials: its name in the daemon's tokens file and the secret.
+/// A client's credentials: its name in the daemon's tokens file and the
+/// secret, which is overwritten in memory when the key is dropped. Later
+/// versions may add fields: build one with [`Key::new`] or [`Key::parse`].
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct Key {
     /// the token's name
     pub name: String,
     /// the token's secret
     pub secret: Secret,
+}
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        wipe(&mut self.secret);
+    }
 }
 
 impl fmt::Debug for Key {
@@ -262,6 +304,9 @@ impl Key {
             return Err(invalid(InvalidKey::BadName));
         }
         let secret = unhex(sec).ok_or(invalid(InvalidKey::BadSecret))?;
+        if secret == [0; SECRET_LEN] {
+            return Err(invalid(InvalidKey::ZeroSecret));
+        }
         Ok(Key { name: name.to_string(), secret })
     }
 }
@@ -286,11 +331,15 @@ impl TokenSpec {
             TokenSpec::File(p) => {
                 let path = expand(p);
                 let text = read_private(&path)?.ok_or_else(|| KeyError::NotFound(path.clone()))?;
-                Key::parse(&text).map_err(|e| e.with_origin(KeyOrigin::File(path)))
+                let key = Key::parse(&text).map_err(|e| e.with_origin(KeyOrigin::File(path)));
+                wipe_text(text);
+                key
             }
             TokenSpec::Env(v) => {
                 let text = getenv(v).ok_or_else(|| KeyError::EnvNotSet(v.clone()))?;
-                Key::parse(&text).map_err(|e| e.with_origin(KeyOrigin::Env(v.clone())))
+                let key = Key::parse(&text).map_err(|e| e.with_origin(KeyOrigin::Env(v.clone())));
+                wipe_text(text);
+                key
             }
         }
     }
@@ -400,7 +449,7 @@ impl Handshake {
     pub fn on_frame(&mut self, ty: u8, payload: &[u8], out: &mut Vec<u8>) -> Result<Option<Done>, ConnError> {
         match ty {
             bedside_proto::resp::ERR => {
-                let text = String::from_utf8_lossy(payload);
+                let text = crate::error::err_text(payload);
                 if let Some(v) = bedside_proto::auth::parse_version_error(&text) {
                     return Err(ConnError::Version { daemon: v });
                 }
@@ -517,7 +566,7 @@ pub fn run(mut cn: Conn, mut hs: Handshake, timeout: Option<Duration>) -> Result
     use crate::conn::Fill;
     let mut b = Vec::new();
     hs.first_frame(&mut b);
-    cn.send_req(&b)?;
+    cn.send_req(&b, timeout)?;
     // a deadline past what Instant holds is no deadline
     let until = timeout.and_then(|t| Instant::now().checked_add(t));
     loop {
@@ -528,7 +577,7 @@ pub fn run(mut cn: Conn, mut hs: Handshake, timeout: Option<Duration>) -> Result
                     hs.finish(&mut cn)?;
                     return Ok(cn);
                 }
-                None if !out.is_empty() => cn.send_req(&out)?,
+                None if !out.is_empty() => cn.send_req(&out, timeout)?,
                 None => {}
             }
         }
@@ -563,8 +612,48 @@ mod tests {
         assert_eq!((k.name.as_str(), k.secret), ("laptop", S1));
         assert_eq!(Key::parse(&format!("laptop:{s}")).unwrap().name, "laptop");
         assert!(Key::parse("").is_err() && Key::parse("laptop").is_err() && Key::parse("laptop 00ff").is_err());
+        // a placeholder is no secret
+        let e = Key::parse(&format!("laptop {}", hex(&[0; SECRET_LEN]))).unwrap_err();
+        assert!(matches!(e, KeyError::Invalid { origin: None, reason: InvalidKey::ZeroSecret }), "{e}");
         assert!(format!("{k:?}").starts_with("Key(laptop, sha256:"));
         assert!(!format!("{k:?}").contains(&s));
+    }
+
+    #[test]
+    fn secrets_are_wiped() {
+        let mut s = S1;
+        wipe(&mut s);
+        assert_eq!(s, [0; SECRET_LEN]);
+        // a key's clone outlives it
+        let k = Key::new("laptop", S1);
+        let k2 = k.clone();
+        drop(k);
+        assert_eq!(k2.secret, S1);
+    }
+
+    /// The checks are of the file that is read: through a link, of what it
+    /// leads to.
+    #[cfg(unix)]
+    #[test]
+    fn private_files_are_checked_once_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("bedside-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, link) = (dir.join("key"), dir.join("link"));
+        std::fs::write(&file, "text").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let mode = |m| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o644);
+        assert!(matches!(read_private(&link), Err(KeyError::NotPrivate { mode: 0o644, .. })));
+        mode(0o600);
+        assert_eq!(read_private(&link).unwrap().as_deref(), Some("text"));
+        // one that cannot be opened and is open to others: the mode is why
+        mode(0o044);
+        assert!(matches!(read_private(&file), Err(KeyError::NotPrivate { mode: 0o044, .. })));
+        std::fs::remove_file(&file).unwrap();
+        assert!(read_private(&link).unwrap().is_none(), "a link to nothing");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

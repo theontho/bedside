@@ -327,14 +327,10 @@ fn connect(t: &Target) -> Result<Client, ConnError> {
     match &t.via {
         Via::Addr { addr, token } => crate::auth::open(addr, token, CONNECT_MS).map(Client::from_conn),
         Via::Ssh { host, shell, bin } => {
-            let opts = bedside_client::transport::SshOptions {
-                shell: *shell,
-                binary: (!bin.is_empty()).then(|| bin.clone()),
-                connect_timeout: Some(10),
-                // ssh's own messages would land in the daemon's log every round
-                quiet_stderr: true,
-                ..Default::default()
-            };
+            // ssh's own messages would land in the daemon's log every round
+            let mut opts = bedside_client::transport::SshOptions::new().connect_timeout(10).quiet_stderr(true);
+            opts.shell = *shell;
+            opts.binary = (!bin.is_empty()).then(|| bin.clone());
             Client::over_ssh_with(host, &opts)
         }
     }

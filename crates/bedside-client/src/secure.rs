@@ -17,10 +17,11 @@
 //! across records anywhere. A record that does not verify (tampered with,
 //! replayed, dropped or reordered) ends the connection.
 //!
-//! [`Channel`] is the record layer; [`Initiator`] and [`respond`] are the
-//! two halves of the handshake. [`auth::Handshake`](crate::auth::Handshake)
-//! drives the client half and [`Conn`](crate::Conn) the records; a daemon
-//! (bedside's own) uses [`respond`] and [`Channel`] directly.
+//! [`Channel`] is the record layer and [`Initiator`] the client's half of
+//! the handshake. [`auth::Handshake`](crate::auth::Handshake) drives the
+//! one and [`Conn`](crate::Conn) the other: a client needs neither
+//! directly. The daemon's half is here too, for bedside's own daemon; it is
+//! left out of these docs and is no stable API.
 use bedside_proto::auth::{MAX_RECORD_PLAIN, NOISE_PARAMS, RECORD_HEADER, RECORD_TAG, Secret, record_size};
 use std::fmt;
 use std::io;
@@ -126,6 +127,7 @@ impl Initiator {
 /// the session. [`SecureError::Decrypt`]: the client does not hold
 /// `secret` (or the message was changed or belongs to another connection).
 /// The check takes the same time for any wrong message.
+#[doc(hidden)]
 pub fn respond(secret: &Secret, prologue: &[u8], msg: &[u8]) -> Result<(Vec<u8>, Channel), SecureError> {
     respond_state(builder(secret, prologue)?.build_responder().map_err(map)?, msg)
 }
@@ -176,6 +178,7 @@ impl Channel {
 
     /// Append `plain` to `wire` as records of at most
     /// [`MAX_RECORD_PLAIN`] bytes each (none for an empty `plain`).
+    #[doc(hidden)]
     pub fn seal(&mut self, plain: &[u8], wire: &mut Vec<u8>) -> Result<(), SecureError> {
         wire.reserve(plain.len() + plain.len().div_ceil(MAX_RECORD_PLAIN) * (RECORD_HEADER + RECORD_TAG));
         for chunk in plain.chunks(MAX_RECORD_PLAIN) {
@@ -196,6 +199,7 @@ impl Channel {
     }
 
     /// Take received bytes (ciphertext as it came off the socket).
+    #[doc(hidden)]
     pub fn push(&mut self, data: &[u8]) {
         if self.raw_pos > 0 {
             self.raw.drain(..self.raw_pos);
@@ -205,6 +209,7 @@ impl Channel {
     }
 
     /// Received bytes not opened yet.
+    #[doc(hidden)]
     pub fn buffered(&self) -> usize {
         self.raw.len() - self.raw_pos
     }
@@ -213,6 +218,7 @@ impl Channel {
     /// `plain`, while `plain` is shorter than `max` (one record can take it
     /// up to [`MAX_RECORD_PLAIN`] past it); the bytes opened. An error ends
     /// the session: nothing after it can be opened.
+    #[doc(hidden)]
     pub fn open(&mut self, plain: &mut Vec<u8>, max: usize) -> Result<usize, SecureError> {
         let mut opened = 0;
         while plain.len() < max {

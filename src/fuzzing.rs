@@ -69,7 +69,7 @@ pub fn frames(data: &[u8]) {
     let mut buf = stream;
     let mut dir: Option<Directory> = None;
     let mut vals = Vec::new();
-    let key = bedside_client::auth::Key { name: "fuzz".into(), secret: [0x5a; 32] };
+    let key = bedside_client::auth::Key::new("fuzz", [0x5a; 32]);
     let mut hs = bedside_client::auth::Handshake::with_key(Some(key.clone()));
     let mut out = Vec::new();
     while let Ok(Some(n)) = frame_size(buf, proto::MAX_FRAME as usize) {
@@ -316,7 +316,7 @@ pub fn handshake(data: &[u8]) {
     }
     assert!(respond(&secret, &prologue, data).is_err(), "a client's message the fuzzer made up");
     // the client's half, fed the same bytes as a daemon's frames
-    let key = bedside_client::auth::Key { name: "fuzz".into(), secret };
+    let key = bedside_client::auth::Key::new("fuzz", secret);
     let mut hs = bedside_client::auth::Handshake::with_key(Some(key));
     hs.first_frame(&mut Vec::new());
     let mut buf = data.get(1..).unwrap_or(&[]);
