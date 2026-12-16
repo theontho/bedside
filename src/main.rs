@@ -363,6 +363,43 @@ fn fail(e: std::io::Error) -> ! {
     exit(1);
 }
 
+/// Of the paths a daemon trusts, the first one under the home directory that
+/// stands in for an unset `$HOME`: /tmp, where any user could have put it.
+#[cfg(unix)]
+fn in_stand_in_home(cfg: &config::Config) -> Option<&std::path::Path> {
+    let tokens = (!cfg.listen.is_empty()).then_some(&cfg.tokens);
+    let used = [Some(&cfg.config_path), Some(&cfg.data_dir), tokens];
+    used.into_iter().flatten().map(|p| p.as_path()).find(|p| p.starts_with("/tmp/.config") || p.starts_with("/tmp/.local"))
+}
+
+/// Why other users can change what is in `dir` (None: they cannot, or it
+/// does not exist).
+#[cfg(unix)]
+fn open_to_others(dir: &std::path::Path, me: u32) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(dir).ok()?;
+    if m.uid() != me && m.uid() != 0 {
+        return Some(format!("{} belongs to another user (uid {})", dir.display(), m.uid()));
+    }
+    (m.mode() & 0o002 != 0).then(|| format!("every user can write to {} (mode {:o})", dir.display(), m.mode() & 0o7777))
+}
+
+/// Before the daemon starts: without `$HOME`, no config, tokens or history
+/// from /tmp; a warning when others can write where they are.
+#[cfg(unix)]
+fn check_dirs(cfg: &config::Config) {
+    if sys::getenv("HOME").is_none()
+        && let Some(p) = in_stand_in_home(cfg)
+    {
+        elog!("HOME is not set, and {} is a place any user can write to; set HOME, or give --config and --data", p.display());
+        exit(1);
+    }
+    let conf = cfg.config_path.parent().unwrap_or(&cfg.config_path);
+    for w in [conf, &cfg.data_dir].into_iter().filter_map(|d| open_to_others(d, sys::uid())) {
+        elog!("warning: {w}");
+    }
+}
+
 fn main() {
     // ANSI colours in CLI output (the TUI sets its own console modes)
     #[cfg(windows)]
@@ -405,6 +442,7 @@ fn main() {
         return;
     }
     if cmd == "macos-helper" {
+        sys::stamp_logs();
         let uid = args.opt("--uid").and_then(|v| v.parse::<u32>().ok());
         let gid = args.opt("--gid").and_then(|v| v.parse::<u32>().ok());
         if let Err(e) = macos_helper::run(args.opt("--socket"), uid, gid) {
@@ -500,6 +538,9 @@ fn main() {
             {
                 elog!("cannot log to {p}: {e}");
             }
+            sys::stamp_logs();
+            #[cfg(unix)]
+            check_dirs(&cfg);
             if args.flag("--windows-service") {
                 #[cfg(windows)]
                 {
@@ -685,6 +726,44 @@ mod tests {
                 panic!("'{line}': {e}");
             }
         }
+    }
+
+    /// Without HOME the paths fall back to /tmp, where anybody could have
+    /// left a config or tokens.
+    #[cfg(unix)]
+    #[test]
+    fn paths_in_the_stand_in_home_are_found() {
+        let mut c = crate::config::Config { config_path: "/etc/bedside.toml".into(), data_dir: "/var/lib/bedside".into(), ..Default::default() };
+        c.tokens = "/tmp/.config/bedside/tokens".into();
+        assert_eq!(crate::in_stand_in_home(&c), None, "no TCP listener: the tokens file is not read");
+        c.listen = vec!["127.0.0.1:7777".into()];
+        assert_eq!(crate::in_stand_in_home(&c), Some(std::path::Path::new("/tmp/.config/bedside/tokens")));
+        c.data_dir = "/tmp/.local/state/bedside".into();
+        assert_eq!(crate::in_stand_in_home(&c), Some(c.data_dir.as_path()));
+        // a scratch directory somebody chose is fine
+        c = crate::config::Config { config_path: "/tmp/x/config.toml".into(), data_dir: "/tmp/x/data".into(), ..Default::default() };
+        assert_eq!(crate::in_stand_in_home(&c), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directories_open_to_others_are_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = crate::store::TmpDir::new("dirs");
+        let _ = std::fs::create_dir_all(&d.0);
+        let mode = |m: u32| std::fs::set_permissions(&d.0, std::fs::Permissions::from_mode(m)).unwrap();
+        let me = crate::sys::uid();
+        for m in [0o700, 0o755, 0o775] {
+            mode(m);
+            assert_eq!(crate::open_to_others(&d.0, me), None, "{m:o}");
+        }
+        mode(0o777);
+        assert!(crate::open_to_others(&d.0, me).unwrap().contains("every user can write"));
+        mode(0o700);
+        if me != 0 {
+            assert!(crate::open_to_others(&d.0, me + 1).unwrap().contains("another user"));
+        }
+        assert_eq!(crate::open_to_others(&d.0.join("none"), me), None);
     }
 
     #[test]

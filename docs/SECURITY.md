@@ -194,6 +194,10 @@ encrypts the traffic. It ends when the client closes its end.
   `auth = "off"`. docs/CONFIG.md has the table. The macOS root helper
   reads environments only for processes of the user that asks it (any for
   root).
+- **Files.** The daemon's log file is mode 0600, like its data. Without
+  `HOME` the daemon does not start on paths in /tmp, where anybody could
+  have put a config; it warns when others can write to its config or data
+  directory.
 - **The local socket** is mode 0600 in a directory created mode 0700, and the daemon
   also checks that each connecting process runs as its own user (or
   root); on Windows the pipe admits only its user and SYSTEM and refuses

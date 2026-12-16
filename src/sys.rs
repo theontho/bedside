@@ -1071,7 +1071,8 @@ impl std::hash::BuildHasher for FastBuildHasher {
 pub const PROG: &str = "bedside";
 
 /// Send this process's stderr (and so `elog!`) to `path`, appended. A log
-/// over 1 MiB is moved to `path.1` first, so two at most are kept.
+/// over 1 MiB is moved to `path.1` first, so two at most are kept. Only the
+/// user can read it: messages name clients, addresses and paths.
 pub fn log_to(path: &Path) -> io::Result<()> {
     if fs::metadata(path).is_ok_and(|m| m.len() > 1 << 20) {
         let mut old = path.as_os_str().to_owned();
@@ -1081,10 +1082,14 @@ pub fn log_to(path: &Path) -> io::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         mkdirp(dir)?;
     }
-    let f = OpenOptions::new().create(true).append(true).open(path)?;
+    let f = private(OpenOptions::new().create(true).append(true)).open(path)?;
     #[cfg(unix)]
     {
         use std::os::fd::IntoRawFd;
+        // one an earlier bedside made (not a device or a pipe)
+        if f.metadata().is_ok_and(|m| m.is_file() && m.mode() & 0o077 != 0) {
+            let _ = f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600));
+        }
         // SAFETY: fd is ours; dup2 makes it fd 2 (the original is closed).
         let fd = f.into_raw_fd();
         if unsafe { libc::dup2(fd, 2) } < 0 {
@@ -1105,9 +1110,28 @@ pub fn log_to(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+static LOG_STAMPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Start each message with the local time from here on, when stderr is a log
+/// file: a terminal's reader knows when it is, the journal notes it itself.
+pub fn stamp_logs() {
+    use std::io::IsTerminal;
+    LOG_STAMPS.store(!io::stderr().is_terminal() && getenv("JOURNAL_STREAM").is_none(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What `elog!` puts before a message: "2026-12-16 08:03:00 ", or nothing.
+pub fn log_stamp() -> String {
+    if LOG_STAMPS.load(std::sync::atomic::Ordering::Relaxed) { stamp_at(&crate::tz::Zone::Local, now()) } else { String::new() }
+}
+
+fn stamp_at(zone: &crate::tz::Zone, t: i64) -> String {
+    let c = zone.civil(t);
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02} ", c.year, c.mon, c.mday, c.hour, c.min, c.sec)
+}
+
 #[macro_export]
 macro_rules! elog {
-    ($($arg:tt)*) => { eprintln!("{}: {}", $crate::sys::PROG, format_args!($($arg)*)) };
+    ($($arg:tt)*) => { eprintln!("{}{}: {}", $crate::sys::log_stamp(), $crate::sys::PROG, format_args!($($arg)*)) };
 }
 
 /// (user+system CPU microseconds, max RSS KiB) of this process.
