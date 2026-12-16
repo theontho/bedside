@@ -1,10 +1,12 @@
 # Storage
 
 The daemon keeps every series it samples in three tiers: raw samples (one
-per second, every 2 s on macOS) for 30 days, 1-minute rollups for 2 years
-and 15-minute rollups for 10 years, or longer when the machine's size
-limit has room ("One disk limit per machine" below). Queries pick the tier
-that fits the time span and step asked for.
+per second, every 2 s on macOS), 1-minute rollups and 15-minute rollups. How
+far each goes back follows from the machine's size limit, which bedside
+picks itself, 256M at most, unless you set one ("One disk limit per
+machine" below): about 30 days, 2 years and 10 years where the limit has
+room for them, longer where it has more, less where it does not. Queries
+pick the tier that fits the time span and step asked for.
 
 - Raw samples are kept in hourly chunks and the rollups in daily (1m) and
   weekly (15m) chunks. Every chunk is one self-describing, CRC-checked file

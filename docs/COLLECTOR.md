@@ -146,7 +146,7 @@ plus a scratch daemon on the Mac (68 series), into a scratch data
 directory:
 
 - First round (each host's whole history, 6.5 days): 3 hosts in 2.5 s, 26
-  queries, 40 MiB of answers (as `R` frames; less on the wire): about 600
+  queries, 40 MiB of answers (`C` frames; less on the wire): about 600
   series-days per second, mostly ssh and the answers' transfer.
 - Each later round: 2 queries per host, a few KB.
 - On disk: 0.43 MB per host-day for lin-big-omarchy and 0.35 MB for
