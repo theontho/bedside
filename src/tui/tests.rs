@@ -2516,3 +2516,86 @@ fn a_pause_in_the_samples_is_a_gap_in_the_graphs() {
     // a daemon that does not say its interval: as before
     assert_eq!(missed(&Info::default(), 1000, 5000), 0);
 }
+
+/// TUI-12: every view, at every width from 1 to 260 and every height from
+/// 1 to 80 (each with a few of the other, spread out, and every pair of the
+/// small ones): no panic, and nothing drawn outside the screen.
+#[cfg(feature = "storage")]
+#[test]
+fn every_view_draws_inside_the_screen_at_every_width_and_height() {
+    let (_dir, cfg) = storage_cfg("tui-sweep");
+    let mut sizes = Vec::new();
+    for w in 1..=260usize {
+        sizes.extend([(w * 37) % 80, (w * 11 + 23) % 80, (w * 53 + 5) % 80].map(|h| (w, h + 1)));
+    }
+    for h in 1..=80usize {
+        sizes.extend([(h * 97) % 260, (h * 41 + 60) % 260].map(|w| (w + 1, h)));
+    }
+    for h in 1..=10 {
+        sizes.extend((1..=48).step_by(2).map(|w| (w + h % 2, h)));
+    }
+    let fleet = |st: &mut State, keys: &[u8]| {
+        let mut f = fleet::Fleet::new(&st.hosts);
+        for i in 0..7 {
+            fleet::tests::seed_hover_host(&mut f, i, if i % 2 == 0 { b'g' } else { b'n' }, 1, sys::now(), 35.0, 12.0);
+        }
+        st.fleet = Some(Box::new(f));
+        st.show_fleet = true;
+        st.on_keys(keys);
+    };
+    type Setup<'a> = &'a dyn Fn(&mut State);
+    let views: [(&str, Setup); 14] = [
+        ("host", &|_| {}),
+        ("host, a process picked", &|st| {
+            st.pv.selected_pid = Some(2002);
+            st.pv.detail = true;
+        }),
+        ("groups", &|st| {
+            st.on_keys(b"G");
+        }),
+        ("tree", &|st| {
+            st.on_keys(b"t");
+        }),
+        ("zoomed", &|st| {
+            (st.mode, st.offset) = (Mode::D1, 7200);
+            (st.z.n, st.z.start, st.z.end) = (200, sys::now() - 93600, sys::now() - 7200);
+            st.hover = Some(GraphHover { kind: GraphKind::Cpu, col: 3 });
+        }),
+        ("go to", &|st| st.goto = Some("2026-12-01".into())),
+        ("ports", &|st| {
+            st.show_ports = true;
+            st.ports.on_ports(super::fixtures::GPU_PORTS.as_bytes());
+        }),
+        ("fleet cards", &|st| fleet(st, b"v")),
+        ("fleet by size", &|st| fleet(st, b"\x1b[B")),
+        ("fleet periods", &|st| fleet(st, b"e")),
+        ("help", &|st| st.show_help = true),
+        ("help over the fleet", &|st| {
+            fleet(st, b"");
+            st.show_help = true;
+        }),
+        ("storage", &|st| st.open_storage()),
+        ("menu", &|st| st.show_menu = true),
+    ];
+    let mut bad = Vec::new();
+    for (name, setup) in views {
+        let mut st = privacy_state(&cfg);
+        for i in 1..9 {
+            st.hosts.push(Host { name: format!("h{i}"), addr: "/nonexistent-h".into(), token: String::new() });
+        }
+        setup(&mut st);
+        let mut s = Screen::default();
+        for &(w, h) in &sizes {
+            s.resize(w, h);
+            s.clipped = 0;
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| st.draw(&mut s)));
+            if r.is_err() || s.clipped > 0 || s.h != h {
+                bad.push(format!("{name} {w}x{h}: {}", if r.is_err() { "panic".into() } else { format!("{} cells outside", s.clipped) }));
+                if r.is_err() {
+                    s = Screen::default();
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} of them: {:#?}", bad.len(), &bad[..bad.len().min(60)]);
+}
