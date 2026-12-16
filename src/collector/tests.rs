@@ -428,6 +428,12 @@ fn a_jump_of_the_clock_does_not_expire_the_copies() {
     let e = enforce(&o, late);
     assert_eq!((e.files, store::list_chunks(&m1).len()), (0, 20));
     assert!(e.doubted > 360 * 86400, "{e:?}");
+    // a quarter of an hour at the new time does not confirm it, however
+    // much time the files it is in span
+    seed(&o.dir.join("brief"), late - 900, late);
+    let e = enforce(&o, late);
+    assert_eq!((e.files, store::list_chunks(&m1).len()), (0, 20));
+    assert!(e.doubted > 360 * 86400, "{e:?}");
     // another host's copy of that day confirms the time for all
     seed(&o.dir.join("other"), late - 86400, late);
     let e = enforce(&o, late);

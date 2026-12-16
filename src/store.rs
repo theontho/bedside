@@ -659,7 +659,7 @@ pub fn apply_retention(root: &Path, tier: &Tier, now: i64) -> usize {
 /// A gap in the stored hours this long may be a clock that jumped ahead.
 const JUMP_SECS: i64 = 7 * 86400;
 /// This many hours stored after such a gap: the new time is the real one.
-const JUMP_HOLDS: usize = 24;
+pub const JUMP_HOLDS: usize = 24;
 
 /// The time to count retention from. A clock that jumps ahead makes all
 /// history look expired, and a machine that was off for long looks the same:
@@ -680,6 +680,24 @@ pub fn trusted_now(starts: &[i64], now: i64) -> i64 {
         after += 1;
     }
     t
+}
+
+/// The hours the chunk file `data` has a value for, of any of its series,
+/// ascending (none when it does not read).
+pub fn hours_with_data(data: &[u8]) -> Vec<i64> {
+    let Ok(mut cr) = ChunkReader::open(data) else { return Vec::new() };
+    let (start, secs) = (cr.start, cr.slots as i64 * cr.interval as i64);
+    if !sys::sane_time(start) || secs <= 0 {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    while let Ok(Some(e)) = cr.next_entry() {
+        names.push(e.name.into_owned());
+    }
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut res = QueryResult::new(&names, start, start + secs, HOUR, "");
+    FileQuerySession::new(Path::new(""), Tiers::default().m15, &names).fold_chunk(data, &mut res);
+    (0..res.nb).filter(|&i| res.series.iter().any(|s| s.aggs[i].n > 0)).map(|i| start + i as i64 * HOUR as i64).collect()
 }
 
 /// Rebuild the rollup chunk of `tier` at `cstart` from the finer tiers'

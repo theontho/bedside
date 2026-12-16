@@ -673,13 +673,20 @@ pub fn enforce(opts: &Opts, now: i64) -> Enforced {
     done
 }
 
-/// The last hours before `now` that the files of `cats` span, ascending: of
-/// each file a day's worth, all that `store::trusted_now` looks at.
+/// The last hours up to `now` the files of `cats` have data for, ascending,
+/// at least as many as `store::trusted_now` looks at. The files are read for
+/// it, newest first: a week's file can hold a quarter of an hour.
 fn last_hours(cats: &[Cat], now: i64) -> Vec<i64> {
+    let mut files: Vec<(&Cat, &DataFile)> = cats.iter().flat_map(|c| c.files.iter().map(move |f| (c, f))).filter(|(_, f)| f.start <= now).collect();
+    files.sort_by_key(|(_, f)| std::cmp::Reverse((f.end, f.start)));
     let mut hours = std::collections::BTreeSet::new();
-    for f in cats.iter().flat_map(|c| &c.files).filter(|f| f.start <= now) {
-        let last = f.end.min(now.saturating_add(1)).saturating_sub(1).div_euclid(3600) * 3600;
-        hours.extend((0..24).map(|k| last.saturating_sub(k * 3600)).take_while(|&h| h >= f.start));
+    for (c, f) in files {
+        if hours.len() >= store::JUMP_HOLDS {
+            break;
+        }
+        if let Ok(data) = store::read_chunk(&c.dir, f.start) {
+            hours.extend(store::hours_with_data(&data).into_iter().filter(|&h| h <= now));
+        }
     }
     hours.into_iter().collect()
 }

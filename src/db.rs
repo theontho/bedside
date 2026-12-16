@@ -60,6 +60,9 @@ pub struct Db {
     /// before writing again
     wal_torn: bool,
     wal_failing: bool,
+    /// the file `wal` holds samples of the open hour: of this run, or of the
+    /// last one, which no other file has until the hour is stored
+    wal_on_disk: bool,
     /// `recover` ran. The WAL may still be missing (a full disk): samples
     /// are then collected in memory, and creating it is retried.
     recovered: bool,
@@ -145,6 +148,7 @@ impl Db {
             retry_every_ns: 60_000_000_000,
             wal_torn: false,
             wal_failing: false,
+            wal_on_disk: false,
             recovered: false,
             kept_from: i64::MIN,
             last_wal_try_ns: 0,
@@ -368,6 +372,7 @@ impl Db {
                     elog!("WAL writes work again");
                 }
                 self.wal_failing = false;
+                self.wal_on_disk = true;
                 self.wal = Some(f);
                 self.wal_bytes = self.wal_buf.len() as u64;
             }
@@ -443,6 +448,7 @@ impl Db {
             self.open_hour(reg, now);
             return Ok(());
         }
+        self.wal_on_disk = true;
         // A raw chunk file for the WAL's hour: either sealed before a
         // crash cut the WAL (then sealing again changes nothing in it,
         // but rebuilds rollups a crash may have cut short) or an hour
@@ -640,10 +646,15 @@ impl Db {
             self.store_pending()
         };
         self.fresh_seal = i64::MIN;
-        let Err(e) = r else { return Ok(()) };
+        let Err(e) = r else {
+            self.wal_on_disk = false;
+            return Ok(());
+        };
         // still queued: store_pending stops at the first failure
         self.sync();
-        if self.wal.take().is_some() {
+        self.wal = None;
+        // (also one that is not open: the last run's, just recovered)
+        if self.wal_on_disk {
             match self.set_wal_aside() {
                 Ok(path) => {
                     if let Some(p) = self.pending.iter_mut().find(|p| p.start == start) {
@@ -666,6 +677,7 @@ impl Db {
     fn set_wal_aside(&mut self) -> io::Result<PathBuf> {
         let path = self.root.join(format!("wal.{}", self.next_pending));
         std::fs::rename(self.wal_path(), &path)?;
+        self.wal_on_disk = false;
         sys::fsync_dir(&self.root);
         self.next_pending += 1;
         Ok(path)
@@ -1609,6 +1621,43 @@ mod tests {
         db.recover(&mut reg, hour + 6).unwrap();
         drop(db);
         assert_eq!(Db::read_wal(root, Tiers::default()).unwrap().0.value_at(0, hour + 5), 5);
+    }
+
+    /// A recovered hour that cannot be stored keeps its WAL as `wal.<n>`:
+    /// a second stop before the disk has room again must not lose it.
+    #[test]
+    fn a_recovered_hour_that_cannot_be_stored_survives_another_stop() {
+        // (at the start itself; or at the end of the hour, after a start
+        // that could not make a new WAL)
+        for (step, later) in [("rollup", false), ("raw", false), ("rollup", true), ("raw", true)] {
+            let root = TmpDir::new("recfail");
+            let root = &root.0;
+            let hour = recent_hour();
+            {
+                let (mut db, mut reg) = fresh_db(root);
+                db.recover(&mut reg, hour).unwrap();
+                reg.add("cpu", 1);
+                db.append(&mut reg, hour + 5, &[5]).unwrap();
+                db.sync();
+            }
+            {
+                let (mut db, mut reg) = fresh_db(root);
+                if later {
+                    db.faults = vec!["wal_start"];
+                    db.recover(&mut reg, hour + 6).unwrap();
+                    db.faults = vec![step];
+                    let _ = db.append(&mut reg, hour + 3600, &[6]);
+                } else {
+                    db.faults = vec![step];
+                    db.recover(&mut reg, hour + 3600).unwrap();
+                }
+                assert!(root.join("wal.0").exists(), "{step} later={later}");
+            }
+            let (mut db, mut reg) = fresh_db(root);
+            db.recover(&mut reg, hour + 3601).unwrap();
+            let r = db.query(&reg, &["cpu"], hour, hour + 3600, 3600);
+            assert_eq!((r.series[0].aggs[0].n, r.series[0].aggs[0].max), (1, 5), "{step} later={later}");
+        }
     }
 
     /// ST-8: a changed `interval` keeps the open hour, the waiting hours
