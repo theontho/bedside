@@ -276,7 +276,7 @@ pub struct TempSources {
 /// (nvme fallbacks) are stable.
 fn hwmon_dirs(root: &str) -> Vec<String> {
     let mut names: Vec<String> = crate::sys::list_dir(root).into_iter().take(64).map(|n| crate::sys::str_prefix(&n, 15).to_string()).collect();
-    names.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+    names.sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
     names
 }
 
@@ -299,17 +299,19 @@ pub fn hwmon_sig(root: &str) -> Vec<(String, u64)> {
 pub fn temp_sources(root: &str) -> TempSources {
     let mut out = TempSources::default();
     let mut nvme_n = 0;
-    for hw in hwmon_dirs(root) {
+    let chips: Vec<(String, String)> = hwmon_dirs(root).into_iter().filter_map(|hw| Some((read_trim(&format!("{root}/{hw}/name"))?, hw))).collect();
+    let packages = cpu_packages(root, &chips);
+    for (name, hw) in chips {
         let base = format!("{root}/{hw}");
-        let Some(name) = read_trim(&format!("{base}/name")) else { continue };
         let input = format!("{base}/temp1_input");
         match name.as_str() {
             // ARM SoCs: the thermal zone's hwmon (Raspberry Pi
             // "cpu_thermal", Rockchip "soc_thermal", ...)
-            "k10temp" | "zenpower" | "cpu_thermal" | "cpu-thermal" | "soc_thermal" | "soc-thermal" | "cpu0_thermal" => out.temps.push(("cpu".into(), input)),
+            "k10temp" | "zenpower" => out.temps.push((packages[&hw].clone(), input)),
+            "cpu_thermal" | "cpu-thermal" | "soc_thermal" | "soc-thermal" | "cpu0_thermal" => out.temps.push(("cpu".into(), input)),
             "rpi_volt" if out.rpi_volt.is_none() => out.rpi_volt = Some(base),
             "coretemp" => {
-                out.temps.push(("cpu".into(), input));
+                out.temps.push((packages[&hw].clone(), input));
                 out.coretemp.push(hw);
             }
             "nvme" => {
@@ -324,6 +326,29 @@ pub fn temp_sources(root: &str) -> TempSources {
                 out.temps.push((disk, input));
             }
             _ => {}
+        }
+    }
+    out
+}
+
+/// The series names of the processor packages' chips: `cpu` for the first
+/// of a driver, then `cpu1`, `cpu2`, ... in the order of the devices
+/// (coretemp.0, coretemp.1; 0000:00:18.3, 0000:00:19.3), which is the same
+/// at every boot, unlike the hwmonN.
+fn cpu_packages(root: &str, chips: &[(String, String)]) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    for driver in ["k10temp", "zenpower", "coretemp"] {
+        let mut of: Vec<(String, &String)> = chips
+            .iter()
+            .filter(|(name, _)| name == driver)
+            .map(|(_, hw)| {
+                let link = std::fs::read_link(format!("{root}/{hw}/device")).ok();
+                (link.and_then(|t| Some(t.file_name()?.to_string_lossy().into_owned())).unwrap_or_default(), hw)
+            })
+            .collect();
+        of.sort_by(|a, b| (a.0.len(), &a.0).cmp(&(b.0.len(), &b.0)));
+        for (i, (_, hw)) in of.into_iter().enumerate() {
+            out.insert(hw.clone(), if i == 0 { "cpu".into() } else { format!("cpu{i}") });
         }
     }
     out
@@ -854,6 +879,15 @@ mod tests {
         put("hwmon11/name", "drivetemp\n");
         put("hwmon11/device/block/sdb/size", "1\n");
         assert_eq!(temp_sources(&r).temps.last(), Some(&pair("sdb", "hwmon11")));
+        // a second processor, whose chip came first this boot
+        for (hw, dev) in [("hwmon0", "coretemp.1"), ("hwmon12", "coretemp.0")] {
+            put(&format!("{hw}/name"), "coretemp\n");
+            put(&format!("{hw}/temp1_input"), "50000\n");
+            put(&format!("dev/{dev}/x"), "");
+            std::os::unix::fs::symlink(root.0.join("dev").join(dev), root.0.join(hw).join("device")).unwrap();
+        }
+        let temps = temp_sources(&r).temps;
+        assert!(temps.contains(&pair("cpu", "hwmon12")) && temps.contains(&pair("cpu1", "hwmon0")), "{temps:?}");
     }
 
     #[test]

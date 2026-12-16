@@ -23,11 +23,14 @@ pub struct Agg {
     pub max: i64,
     /// the sum of the values
     pub sum: f64,
+    /// the seconds the samples stand for: each one the sampling interval it
+    /// was taken at (which may have changed since); 0: not counted
+    pub secs: i64,
 }
 
 impl Default for Agg {
     fn default() -> Self {
-        Agg { n: 0, min: i64::MAX, max: i64::MIN, sum: 0.0 }
+        Agg { n: 0, min: i64::MAX, max: i64::MIN, sum: 0.0, secs: 0 }
     }
 }
 
@@ -45,6 +48,10 @@ impl Agg {
         self.min = self.min.min(lo);
         self.max = self.max.max(hi);
         self.sum += mean as f64 * n as f64;
+    }
+    /// Count `secs` more seconds covered by the samples.
+    pub fn add_secs(&mut self, secs: i64) {
+        self.secs = self.secs.saturating_add(secs);
     }
     /// The mean, or None while empty.
     pub fn avg(&self) -> Option<f64> {
@@ -70,7 +77,7 @@ pub struct QueryResult {
     pub step: u32,
     /// number of buckets
     pub nb: usize,
-    /// the storage tier the buckets came from (`raw`, `1m`, `15m`, `job`)
+    /// the storage tier the buckets came from (`raw`, `1m`, `15m`)
     pub tier: String,
     /// one entry per series asked for, in the order asked
     pub series: Vec<SeriesResult>,
@@ -144,7 +151,9 @@ impl QueryResult {
             if b >= nb {
                 continue;
             }
-            s.aggs[b as usize].add_raw(if same_scale { v } else { rescale(v, scale, to_scale) });
+            let a = &mut s.aggs[b as usize];
+            a.add_raw(if same_scale { v } else { rescale(v, scale, to_scale) });
+            a.add_secs(iv);
         }
     }
 }

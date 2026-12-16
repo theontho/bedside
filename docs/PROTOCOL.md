@@ -64,12 +64,21 @@ Limits:
   ([Events](#events-s-with-flag-1--h)): they go out only while less than
   256 KiB of the output is unread, and a queue past its bound is dropped
   for one `resync`.
-- **Clients.** At most 64 clients are served. A client that has not
+- **Clients.** At most 64 clients are served, at most 56 of them over TCP:
+  the other 8 slots are for local clients. A client that has not
   subscribed and for 30 s has neither sent a request nor read any output is
-  disconnected. When all 64 slots are taken, a new connection displaces the
-  longest-idle client that has not subscribed; only if all 64 are
-  subscribed is the new connection closed at once. On the local socket
-  the daemon serves only processes of its own user (and root).
+  disconnected. When the slots a new connection may take are all taken, it
+  displaces the longest-idle client that has not subscribed; if all have,
+  a TCP connection is closed at once, and a local one displaces the oldest
+  TCP subscriber. One source address (IPv6 by /64) holds at most 32 TCP
+  connections (a new one displaces its longest-idle, or is closed when all
+  have subscribed), and one token at most 16 (a new one displaces the
+  token's own oldest, an idle one first). On the local socket the daemon
+  serves only processes of its own user (and root).
+- **Turns.** The daemon answers one client's pipelined requests for up to
+  50 ms, then the other clients, and stops for the sample when it is due;
+  the rest of the requests wait for the client's next turn, and are all
+  answered. One request is always answered whole, however long it takes.
 
 ## Over a byte stream
 
@@ -155,9 +164,13 @@ authenticates is always encrypted, and one that does not never is.
 
 Any other value is a config error and the daemon does not start.
 
-When `auth` is not set it is `required` if the tokens file exists and `off`
-(with a warning at start when TCP listeners are configured) if it does not.
-`required` without a tokens file is an error.
+When `auth` is not set it is `required` if the tokens file exists. If it
+does not, a `listen` address that is not loopback stops the daemon with a
+config error, and with loopback ones only the mode is `off`, with a warning
+at start, until the file appears: the daemon looks for it at each TCP
+connection and every minute, then goes over to `required` and closes the TCP
+connections made without a token (while the file cannot be used, every new
+TCP connection is closed). `required` without a tokens file is an error.
 
 The tokens file (`[api] tokens`, default `~/.config/bedside/tokens`) has one
 line per client, `NAME SECRET [extra]`: the name (letters, digits, `.`,
@@ -166,7 +179,8 @@ comment. It must belong to the daemon's user and be readable by nobody else
 (mode 0600 or stricter): the daemon refuses to start otherwise. The daemon
 re-reads it when it changes (checked at each handshake, and every minute
 while authenticated clients are connected), so `bedside token revoke` takes
-effect without a restart and closes the revoked client's open connections.
+effect without a restart and closes the revoked client's open connections,
+as does giving the name another secret.
 A file that becomes unreadable, public or malformed accepts nobody until it
 is fixed.
 
@@ -197,7 +211,7 @@ reset):
 | `AuthFailed` | unknown name, wrong or revoked secret |
 | `AuthCorrupt` | a malformed `a` or `x` |
 | `AuthState` | a second `a`, or `x` where the daemon asked for no token |
-| `RateLimited` | too many failed attempts from this address |
+| `RateLimited` | bedside 0.4.3 and earlier: too many failed attempts from this address. Not sent since |
 
 **Limits before authentication.** A connection that has not finished its
 hello, or (auth = required, over TCP) has not authenticated, may send
@@ -205,12 +219,13 @@ frames of at most 1 KiB, and a TCP one must authenticate within 10 s;
 when all 64 client slots are taken, such clients are displaced before
 authenticated ones. One source address (IPv6 by /64) holds at most 8 such
 connections; a ninth displaces its own oldest. The malformed-frame and
-idle rules above apply too. Failed attempts are limited per source
-address (IPv6 by /64): after a failure the address may try again only
-after 1 s, and five failures within 10 minutes block it for 5 minutes
-(`E RateLimited` at the hello). A success clears its record. Failures are
-logged with the address and the claimed name; the daemon keeps at most
-256 addresses.
+idle rules above apply too. The daemon checks at most 10 `x` a second from
+one source address (IPv6 by /64); one past that is answered in the next
+second, not refused, so a client with the right secret always gets in
+however often others behind its address fail. (Failures need no block: a
+secret is 256 random bits.) Failures are logged with the address and the
+claimed name, at most once a minute per address, and a success once an
+hour per name and address; the daemon keeps at most 256 addresses.
 
 **Clients.** Mode 0: the client goes on without a token. A client with a
 token for the host refuses an `A` of mode 0 over TCP (the daemon would
@@ -220,8 +235,9 @@ host needs a token. Any `E` during the handshake is an authentication
 failure, except the version errors.
 
 Clients show an authentication failure as its own state ("auth failed"),
-not as an unreachable host, and do not retry it on their own: retries
-would only run into the rate limit.
+not as an unreachable host, and do not retry a token the daemon rejected
+on their own. The TUI does retry `RateLimited`, after 1 minute and then up
+to 5, and any other error of the handshake after 10 s and then longer.
 
 ## Encryption
 
@@ -319,17 +335,20 @@ request with bytes left over, or too few, is answered `E` `Corrupt`.
 | `i`  | info        | none | `I` |
 | `s`  | subscribe   | none, or u8 flags (1 = events; the other bits are reserved: `E` `Corrupt`); sent without flags as none | `D`, then `L` every sample (and a new `D` before the first `L` whose directory changed); with 1, `H` frames of events between them ([Events](#events-s-with-flag-1--h)) |
 | `c`  | query       | i64 start, i64 end, u32 step, u16 n, n × str16 name | `C` |
-| `p`  | processes   | u8 sort key (0 cpu, 1 mem, 2 disk, 3 net, 4 energy, 5 time), u16 n, u16 count, count × u32 pid (at most 256; 0: every process, see [By pid](#by-pid)) | `P` |
+| `p`  | processes   | u8 sort key (0 cpu, 1 mem, 2 disk, 3 net, 4 energy, 5 time), u16 n, u16 count, count × u32 pid (at most 256; 0: every process, see [By pid](#by-pid)); after a count of 0 maybe a text (see [By name](#by-name)) | `P` |
 | `n`  | sensors     | none | `N` |
 | `l`  | reload      | none | `O`; over TCP always `E` `LocalOnly` |
 | `t`  | listening sockets | u16 n, n × str16 environment variable name (at most 32; see "Listening sockets") | `T` |
 | `v`  | storage facts | none | `V` (daemons with `storage_cfg=1`); over TCP always `E` `LocalOnly` |
 | `u`  | set storage | text (see "Storage settings") | `O`; over TCP always `E` `LocalOnly` |
 | `y`  | changes     | 40-byte cursor (all zero: none; see [Changes](#changes-y--y)) | `Y` |
+| `r`  | recorded names | i64 start, i64 end (Unix seconds, `end` exclusive) | `R`: the series recorded in that time, also those no longer live |
+| `m`  | marks       | i64 start, i64 end (Unix seconds, `end` exclusive) | `M`: the marks in that time (see [Marks](#marks-m-and-w--m)) |
+| `w`  | add a mark  | text, UTF-8, at most 4096 bytes | `M`: the mark as kept; over TCP always `E` `LocalOnly` |
 
 The info says which of `p` and `n` a daemon serves (`procs=…`; `sensors=1`,
 absent where the platform has no sensor readings), and whether it has
-events (`s` with flag 1) and `y` (`caps`); clients send them only then,
+events (`s` with flag 1), `y` and `r` (`caps`); clients send them only then,
 and show no process or sensors box otherwise.
 
 `l` makes the daemon re-read `[retention]` and `[budget]` from its config
@@ -420,7 +439,7 @@ does not read, or a line without `=` as malformed (bedside-proto's
 
 ```
 t=1800000000
-cursor=ffb8bd83830478a30700000000000000e1f61d6b00000000e1f61d6b00000000e1f61d6b00000000
+cursor=ffb8bd83830478a30700000000000000ffd1496b0000000000000000000000000000000000000000
 full=0
 history.from=1799971204
 history.oldest.raw=1797379200
@@ -475,6 +494,45 @@ earliest journal line since, whichever is earlier. So:
 - A journal that is lost or does not read starts anew with another id:
   old cursors get `full=1`, never a wrong `from`.
 
+### Marks (`m` and `w` → `M`)
+
+A mark is a note on a time of the host's history, for a timeline: what
+happened when a graph changes. The daemon adds its own, and the user adds
+notes with `bedside mark TEXT` (`w`, on the local socket or pipe only).
+`M` is text: header lines (`t=<unix seconds>`, the daemon's clock; unknown
+keys are ignored), an empty line, then one line per mark in the order of
+their times, tab-separated `key=value` fields in any order:
+
+```
+t=1800004000
+
+t=1799990000	kind=boot
+t=1799990012	kind=start	text=bedside 0.4.0
+t=1800000100	kind=suspend	end=1800003700
+t=1800003900	kind=note	text=new kernel
+```
+
+| `kind` | what | other fields |
+|--------|------|--------------|
+| `boot` | the host booted (found at the daemon's next start) | |
+| `start` | the daemon started; not again within a minute of the same version's last one | `text`: its version |
+| `suspend` | the host was suspended, for a minute or longer; one that begins within 5 minutes of another's end goes on with that one | `end` |
+| `note` | the user's | `text` |
+
+`t` and `kind` are always there; clients ignore keys they do not know, and
+show a kind they do not know by its name. A text is one line of at most 200
+bytes, cut on a character boundary; control characters, line separators
+and characters that turn the writing direction become spaces. A `w` whose
+text has nothing else in it, or is not UTF-8, gets `E` `Corrupt`. A range
+takes every mark with any part in it; one with `end <= start` gets `E`
+`BadRange`.
+
+The daemon keeps at most 4096 marks: past that the oldest of its own go
+first, then the oldest notes. Marks older than the longest retention go
+too. Every client that may read the history may read the marks. Daemons
+with `marks` in `caps` have them; subscribers with events get each new one
+as `ev=mark`.
+
 ### Events (`s` with flag 1 → `H`)
 
 Clients that would otherwise poll `t` for what changed subscribe with flag
@@ -489,7 +547,7 @@ with `E` `Corrupt`).
 
 While at least one subscriber has the flag, the daemon keeps what it last
 saw and, after each sample, says what changed since its last look: the
-listening sockets every 5 s (as for `t`). With no such subscriber none of
+listening sockets every 5 s (as for `t`), and the marks added. With no such subscriber none of
 this runs. The first subscriber starts the keeping with a look of its own,
 which sends nothing: events say what changes from the subscribe on. To
 start, a client subscribes with the flag, then asks for the state as it is
@@ -512,6 +570,7 @@ reads the rest of the frame.
 |------|------|--------|
 | `listener.opened` | a socket starts listening (one row per socket and process, as in `T`) | `proto`, `addr` and `port`, always (the kernel's socket tables have them, also for a socket whose process cannot be read); `pid`, `ppid`, `uid`, each left out on its own when not known (a socket's `uid` may be known without its process); `name` (empty when not known); `args` where `[api] proc_args` allows |
 | `listener.closed` | it stops | as `listener.opened` |
+| `mark` | a [mark](#marks-m-and-w--m) was added, or the last suspend went on | `t`, `kind`, and `end` and `text` where it has them, as in `M`; a suspend that went on has the `t` it had, and a later `end` |
 | `resync` | this subscriber lost events (below) | `dropped`: how many |
 
 ```
@@ -581,6 +640,8 @@ e12span=3600                   macOS: seconds the e12 column covers (the daemon'
                                energy ledger has run this long, at most 43200; 0 or absent:
                                no ledger yet)
 pids=2                         the request listed pids: how many (absent otherwise)
+matches=12                     the request looked for a name: how many processes match it
+                               (absent otherwise; at most n of them have a row)
 
 pid  user  cpu%  mem_bytes  read_B/s  write_B/s  rx_B/s  tx_B/s  watts  name  args
 ppid  state  threads  time_s  read_total  write_total  rx_total  tx_total  gpu%  e12_J  sleep
@@ -679,6 +740,17 @@ the same rule for `args`. A count of 0 is every process; a count over 256,
 or a list of another length than its count, is answered `E` `Corrupt`.
 bedside-client's `processes_by_pid` sends one.
 
+#### By name
+
+A daemon with `procs-name` in its info's `caps` takes a text after a count
+of 0, up to the end of the request: UTF-8, at most 64 bytes. The answer has
+only the processes whose name or pid holds it (upper and lower case alike),
+the top n by the key of all the host's processes, and `matches=` in its
+header. It looks at nothing else: users, command lines and cgroups are read
+for the rows of an answer only, and a text matched there would tell a
+client that is not sent command lines what they hold. A longer text, one
+that is not UTF-8 or a text after pids is answered `E` `Corrupt`.
+
 ### Listening sockets (`t` → `T`)
 
 What listens on the host: every TCP socket in the listen state and every
@@ -730,9 +802,10 @@ proto  addr  port  pid  ppid  uid  name  args  env
   that `"all"` still sends none to a client of `auth = "off"`. Linux reads `/proc/<pid>/environ`
   (another user's only as root). macOS (`KERN_PROCARGS2`) gives an
   unprivileged process only its own environment, so without the root
-  helper only the daemon's own row has one; the helper (its `E` query)
-  reads them for processes of the user that asks it, the daemon's, and
-  for every process only when the daemon runs as root. Windows: not read
+  helper only the daemon's own row has one; a helper set up with
+  `--allow-env` (its `E` query) reads them for processes of the user that
+  asks it, the daemon's, and for every process only when the daemon runs
+  as root. Windows: not read
   (`env=unsupported`).
 
 More columns may be appended; clients must ignore them.
@@ -774,8 +847,8 @@ battery  State  (empty unit)  charging        text value
 ```
 
 Groups: `cpu`, `gpu`, `soc`, `memory`, `drives`, `battery`, `fans`, `board`,
-`power`, `other`, `voltage`, `current` (clients sort unknown groups last).
-Units: `C`, `rpm`, `V`, `A`, `W`, `%`, `mAh`, `Wh`, `min`, `cycles`, `ago`
+`power`, `other`, `voltage`, `current`, `frequency` (clients sort unknown
+groups last). Units: `C`, `MHz`, `rpm`, `V`, `A`, `W`, `%`, `mAh`, `Wh`, `min`, `cycles`, `ago`
 (seconds since an alarm was last seen, 0 while it is on), or empty for a
 text value. `max` is a meter's upper bound when known (critical
 temperature, fan maximum, design capacity, 100 for percentages).
@@ -797,7 +870,8 @@ Sources:
   On Jetson AGX Orin, the three INA3221 module inputs also appear in
   `power` (watts), and `pwm_tach/rpm` in `fans`. Linux falls back to the
   `cpu-thermal` zone without CPU hwmon, and to `gpu-thermal` when the Orin
-  GPU has no NVML temperature.
+  GPU has no NVML temperature. `frequency` has each CPU's current clock
+  (`cpu0`, `cpu1`, ...; not stored).
   On a Raspberry Pi, `power` `Under-voltage`: the firmware alarm
   (`rpi_volt` `in0_lcrit_alarm`) as `ago` 0 while it is on, the seconds
   since the daemon last saw it, or the text `no` when it has not seen it
@@ -849,7 +923,7 @@ is included. Unknown names yield a series with scale 0 and no data.
 | `I`  | info | text, `key=value` lines (see below) |
 | `D`  | directory | u32 generation, u16 n, n × (str16 name, u32 scale) |
 | `L`  | live sample | i64 t (Unix milliseconds), u16 n, n × i32 value (index = directory position; `NONE` = -2147483648 missing) |
-| `C`  | history | i64 start, u32 step, u32 nb, str16 tier, u16 ns, then per series: str16 name, u32 scale, u32 len, then `len` bytes of packed buckets (below) |
+| `C`  | history | i64 start, u32 step, u32 nb, str16 tier, u16 ns, then per series: str16 name, u32 scale, u32 len, then `len` bytes of packed buckets; then the covered seconds (both below) |
 | `P`  | processes | text (see "Processes") |
 | `N`  | sensors | text (see "Sensors") |
 | `O`  | reloaded | text: the retention and budgets now in use (to `l` and `u`) |
@@ -857,6 +931,8 @@ is included. Unknown names yield a series with scale 0 and no data.
 | `V`  | storage facts | text (see "Storage settings") |
 | `H`  | events | text (see [Events](#events-s-with-flag-1--h)); not an answer: only on a subscription with flag 1 |
 | `Y`  | changes | text (see [Changes](#changes-y--y)) |
+| `R`  | recorded names | u16 n, n × str16 name. The directory lists the series of now; these have data around the range asked for (whole chunk files are looked at, so a name may come from a little outside it). Series of features bedside no longer has (`ag.*`, `tok.*`, `ses`, `ses.*`, `lim.*`) are left out |
+| `M`  | marks | text (see [Marks](#marks-m-and-w--m)) |
 | `A`  | hello answer | u32 version, u8 mode (0: nothing more needed, 2: authenticate), 32-byte nonce with mode 2 |
 | `X`  | key exchange | 48-byte Noise message; then records (see Encryption) |
 | `E`  | error | text (error name) |
@@ -905,6 +981,15 @@ any. (varint: unsigned LEB128; svarint: zigzag, then varint.) A 7-day
 query of every series is about a seventh of a fixed 16 bytes a bucket, as
 most buckets are empty or close to the one before.
 
+After the last series come, for each series in the same order, the seconds
+the samples of its buckets cover: each sample counts the interval it was
+taken at, which `interval` in the info need not be for older data. For the
+buckets with `n > 0`, in order: varint `k + 1` and varint count for a run of
+buckets that cover `k * n` seconds each (`k` 0: not known), or varint 0 and
+varint seconds for one bucket. Raw samples count their chunk's interval; for rollup buckets it
+is read off the fullest buckets nearby. An older daemon ends the answer
+before this part.
+
 ### Error names
 
 The text of an `E` frame is one of these names (the handshake's are under
@@ -913,7 +998,7 @@ as a generic error:
 
 | `E` text | when |
 |----------|------|
-| `BadRange` | a history query with `end <= start`, times outside ±2^62 s, or over 200 000 buckets |
+| `BadRange` | a history query or `r` with `end <= start`, times outside ±2^62 s, or over 200 000 buckets |
 | `TooLarge` | a history answer would exceed 16 MiB |
 | `Corrupt` | a request payload that does not decode |
 | `UnknownRequest` | a request type the daemon does not know |
@@ -944,7 +1029,10 @@ as a generic error:
 | `container` | `1` | Linux: `1` when the daemon detected a container environment (Docker, Kubernetes, Podman, LXC); absent on bare-metal and VM hosts |
 | `cgroup.cpu_quota` | `1.5` | Linux containers: tightest effective cgroup v2 CPU limit in cores (`cpu.max` / `cpuset.cpus.effective`) when strictly below `cores`; absent when unlimited or outside a container |
 | `cgroup.mem_limit` | `2147483648` | Linux containers: tightest effective cgroup v2 `memory.max` in bytes when strictly below host physical RAM; absent when unlimited or outside a container |
-| `if.<name>` | `if.eth0=ether` | interface kind: `ether`, `wifi`, `tailscale` or `vpn` (WireGuard) |
+| `if.<name>` | `if.eth0=ether` | interface kind: `ether`, `wifi`, `tailscale`, `vpn` (another tunnel: WireGuard, OpenVPN, a macOS `utunN` with an IPv4 address) or `virtual` (a Linux bridge, bond or VLAN). The traffic of the last three is also counted on a physical interface: leave them out of totals |
+| `gpu_id.<p>` | `gpu_id.g0=0000:01:00.0` | the PCI address of a GPU (NVIDIA; AMD and Intel on Linux), which tells two of one model apart and stays the same when its number does not |
+| `truncated` | `disks,interfaces` | what the machine has more of than bedside records (also logged); absent when everything fits |
+| `note.cgroup` | text | Linux: this container has only cgroup v1, whose limits are not read |
 | `fs.<label>` | `fs.root=/` | mount point of filesystem series `fs.<label>.used`, `.size` and `.avail` (see [Series](#series)); labels hold only letters, digits, `_` and `-` |
 | `fs.<label>.dev` | `fs.nas.dev=sdb,sdc,sdd` | block devices (`d.<d>` series) under the filesystem: the disk of a partition, the slaves of a dm/md device, the member disks of a ZFS pool (Linux) |
 | `home_fs` | `home_fs=root` | label of the filesystem that holds the daemon user's home directory (absent when it is none of the `fs.<label>`) |
@@ -960,7 +1048,9 @@ as a generic error:
 | `procs` | `cpu,mem,disk,energy` | the daemon answers `p`; the sort keys it supports |
 | `sensors` | `1` | the daemon answers `n` |
 | `storage_cfg` | `1` | the daemon answers `v` and `u` on its local socket (absent from daemons built without storage) |
-| `caps` | `changes,events` | protocol features beyond the requests of version 4, comma-separated, in any order: `events` (it pushes events, `s` with flag 1 → `H`: [Events](#events-s-with-flag-1--h)), `changes` (it answers `y`: [Changes](#changes-y--y)). Later versions may add names; a client ignores those it does not know. Absent or without a name: the daemon has none of them |
+| `caps` | `changes,events,names,marks,procs-name` | protocol features beyond the requests of version 4, comma-separated, in any order: `events` (it pushes events, `s` with flag 1 → `H`: [Events](#events-s-with-flag-1--h)), `changes` (it answers `y`: [Changes](#changes-y--y)), `names` (it answers `r`), `marks` (it answers `m` and `w`: [Marks](#marks-m-and-w--m)), `procs-name` (a `p` request may look for a name: [By name](#by-name)). Later versions may add names; a client ignores those it does not know. Absent or without a name: the daemon has none of them |
+| `storage` | `memory` | only from a daemon built without storage: it keeps its history in memory, and sends no `store.*` |
+| `history` | `3600` | with `storage=memory`: seconds of history it keeps |
 | `tz` | `Europe/Berlin` | the machine's time zone, its IANA name (absent when the machine names none, as with `TZ` set to a rule) |
 | `tz_offset` | `3600` | the machine's UTC offset now, seconds east |
 | `fan.N`, `fan.N.max` | `fan.0=Fan 1`, `fan.0.max=5779` | label and maximum rpm of fan series `fan.N` |
@@ -1008,6 +1098,9 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 |--------|------|-------|-------|
 | `cpu` | % | 10 | busy, all CPUs (in a CPU-constrained Linux container, normalized to the effective cgroup v2 CPU quota from `cpu.stat`) |
 | `cpu.usr`, `cpu.sys`, `cpu.iow`, `cpu.nice` | % | 1 | split (`iow` Linux only) |
+| `cpu.irq` | % | 10 | Linux: time in hardware and software interrupts (every 30 s; part of `cpu.sys`) |
+| `cpu.steal` | % | 10 | Linux: time the hypervisor gave to other machines (every 30 s; from the first time there is any) |
+| `ctxt`, `intr` | /s | 1 | Linux: context switches and interrupts (every 30 s; 2 significant digits) |
 | `cpu.e`, `cpu.p` | % | 1 | Apple efficiency / performance clusters |
 | `c.N` | % | 1 | per logical CPU |
 | `cpu.max` | % | 10 | busiest logical CPU (single-thread saturation the average hides) |
@@ -1019,7 +1112,9 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `psi.cpu`, `psi.mem`, `psi.io` (+ `.f` for "full") | % | 1 | share of the interval stalled, from PSI totals |
 | `stall.cpu`, `stall.mem`, `stall.io` (+ `.f`) | ms/s | 1 | the same stall time as milliseconds per second (10× the resolution of `psi.*`; Linux) |
 | `mem.total`, `mem.avail`, `mem.used`, `mem.cache` | MiB | 1 | macOS `used` = app + wired + compressed; in a memory-constrained Linux container, derived from cgroup v2 `memory.max`, `memory.current` and `memory.stat` (`used` = `current − inactive_file`, `avail` = `total − used`) |
-| `mem.app`, `mem.wired`, `mem.free` | MiB | 1 | Linux and Windows; on Linux `wired` = SUnreclaim + KernelStack + PageTables + Percpu, `free` = MemFree, `app` = total − available − wired − `zram.mem` (≥ 0) |
+| `mem.app`, `mem.wired`, `mem.free` | MiB | 1 | all three systems; on Linux `wired` = SUnreclaim + KernelStack + PageTables + Percpu, `free` = MemFree, `app` = total − available − wired − `zram.mem` (≥ 0) |
+| `mem.dirty`, `mem.wback`, `mem.slab` | MiB | 1 | Linux: data waiting to be written, data being written, and kernel slab caches (every 30 s) |
+| `mem.huge`, `mem.hugefree` | MiB | 1 | Linux: memory set aside for huge pages, and the part not in use (every 30 s; only where some is) |
 | `mem.comp` | MiB | 1 | macOS compressor; on Linux the compressed size is `zram.mem` |
 | `mem.comp.orig` | MiB | 1 | macOS: what the compressor holds, uncompressed (`total_uncompressed_pages_in_compressor`); the Linux analogue is `zram.orig` |
 | `mem.press` | | 1 | macOS memory-pressure level: 1 normal, 2 warn, 4 critical (`kern.memorystatus_vm_pressure_level`) |
@@ -1033,11 +1128,18 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `fs.<label>.size` | MiB | 1 | filesystem size (labels and mount points in the info, `fs.<label>`) |
 | `fs.<label>.avail` | MiB | 1 | space available to unprivileged users (`statfs` `f_bavail`, Windows `GetDiskFreeSpaceEx`) |
 | `fs.<label>.used` | MiB | 1 | size − avail: what users cannot write any more, so used + avail = size as `df` shows it. It counts blocks reserved for root, and space shared by other datasets or volumes of a ZFS pool or APFS container (a pool's size is its datasets' used plus its free space) |
+| `fs.<label>.iused`, `fs.<label>.itotal` | | 1 | Linux: inodes in use and in all (every 30 s); absent where they are made on demand (btrfs, ZFS, FAT) |
 | `d.<d>.r`, `d.<d>.w` | KiB/s | 1 | 2 significant digits |
 | `d.<d>.u` | % | 1 | busy time |
-| `n.<if>.rx`, `n.<if>.tx` | KiB/s | 1 | 2 significant digits; physical interfaces plus Tailscale and WireGuard (Linux), Wi-Fi/Ethernet/Tailscale (macOS); loopback, veth, docker and bridges are skipped |
+| `d.<d>.rio`, `d.<d>.wio` | /s | 10 | Linux: read and write requests completed (30 s averages) |
+| `d.<d>.await` | ms | 100 | Linux: mean time a request took, queue included (30 s averages; missing when there was none) |
+| `n.<if>.rx`, `n.<if>.tx` | KiB/s | 1 | 2 significant digits; physical interfaces, Tailscale and other tunnels, and on Linux bridges, bonds and VLANs. Tunnels other than Tailscale, and bridges, bonds and VLANs, are added once they are up and have carried traffic. Skipped: loopback, veth pairs, the taps of virtual machines. Inside a container its own end (`eth0`) is recorded as `ether` |
+| `n.<if>.rxpk`, `n.<if>.txpk` | /s | 100 | Linux, `ether` and `wifi`: packets (30 s averages) |
+| `n.<if>.rxerr`, `.txerr`, `.rxdrop`, `.txdrop` | /s | 100 | Linux, `ether` and `wifi`: errors and dropped packets (30 s averages) |
+| `tcp.estab` | | 1 | Linux: established TCP connections (every 30 s) |
+| `tcp.retrans`, `tcp.active`, `tcp.passive` | /s | 100 | Linux: TCP segments sent again, connections opened and connections accepted (30 s averages) |
 | `n.<if>.rxtot`, `n.<if>.txtot` | MiB | 1 | bytes received / sent since the interface came up (normally boot) |
-| `t.cpu`, `t.nvmeN`, `t.<d>`, `t.ssd`, `t.batt` | °C | 1 | |
+| `t.cpu`, `t.nvmeN`, `t.<d>`, `t.ssd`, `t.batt` | °C | 1 | on Linux a second processor package is `t.cpu1`, and so on; a spinning disk doing no I/O is read every 30 minutes, not to keep it from standby |
 | `t.c.N` | °C | 1 | per logical CPU: Linux Intel coretemp "Core K" (every 5 s; absent on AMD k10temp), macOS Apple Silicon M1 SMC core keys / M2+ IOHID MTR sensors (every 10 s) |
 | `gN.u`, `gN.mu` | % | 1 | NVIDIA GPU / memory controller utilization; also Windows DXGI/D3DKMT GPUs (`gN.u`) and Intel Mac / eGPU `IOAccelerator` (`gN.u` when Apple Silicon `IOReport`/`AGXAccelerator` is absent). On [Jetson](METRICS.md#jetson-gpu-load), `gN.u` falls back to sysfs `load` (0–1000, rounded to whole percent). Without NVML, only `g0.u` is supplied by this fallback |
 | `gN.mem`, `gN.memt` | MiB | 1 | VRAM used / total (NVIDIA NVML, Windows DXGI/D3DKMT, or Intel Mac / eGPU `IOAccelerator` `PerformanceStatistics`) |
@@ -1047,7 +1149,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `gN.sm`, `gN.mclk` | MHz | 1 | clocks |
 | `gN.thr` | | 1 | NVML clock-event-reason bitmask |
 | `gN.fan`, `gN.ps` | %, P-state | 1 | every 10 s |
-| `gN.enc`, `gN.dec` | % | 1 | NVENC / NVDEC utilization |
+| `gN.enc`, `gN.dec` | % | 1 | NVENC / NVDEC utilization (every 10 s) |
 | `aN.u` | % | 1 | AMD busy |
 | `aN.vram`, `aN.vramt`, `aN.gtt`, `aN.gttt` | MiB | 1 | |
 | `aN.pw` | W | 10 | discrete AMD power (an APU's graphics power is `p.apu.gfx`) |
@@ -1068,21 +1170,29 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `p.pkg`, `p.core`, `p.psys` | W | 10 | Linux RAPL / `amd_energy` package (summed across sockets), CPU cores, and platform (`psys`) power |
 | `p.apu`, `p.apu.cpu`, `p.apu.soc`, `p.apu.gfx` | W | 10 | AMD APU (gpu_metrics) |
 | `p.cpu`, `p.gpu`, `p.ane`, `p.dram` | W | 10 | Apple IOReport energy model (4 s averages). On Linux, `p.dram` is RAPL DRAM power. |
-| `p.sys` | W | 10 | whole Mac, battery controller |
-| `p.display` | W | 10 | Mac built-in display backlight (SMC `PDBR`, or `PBwo` on M5; every sample, instantaneous); absent without such a key |
+| `p.sys` | W | 10 | whole Mac (SMC `PSTR`, every sample; without it the battery controller's `SystemLoad`) |
+| `p.display` | W | 10 | Mac built-in display backlight (SMC `PDBR`, or `PBwo` on M5; about every 5 s, instantaneous); absent without such a key |
 | `p.in` | W | 10 | Mac laptops: power drawn from the adapter, 0 on battery (PowerTelemetryData `SystemPowerIn`, every 10 s) |
 | `batt` | % | 1 | battery charge (macOS, Linux `power_supply` batteries, Windows) |
 | `ac` | 0/1 | 1 | 1 on external power (where `batt` is) |
 | `batt.min` | min | 1 | battery time left, or time to full while on AC (macOS `AvgTimeToEmpty`/`AvgTimeToFull`, every 10 s; Linux from energy and power; Windows `BatteryLifeTime`, on battery only) |
 | `batt.w` | W | 10 | battery power, + charging / − discharging (macOS Voltage × Amperage, Linux `power_now` or current × voltage, Windows `IOCTL_BATTERY_QUERY_STATUS` rate; every 10 s on macOS/Windows) |
-| `fan.N` | rpm | 1 | chassis fans: macOS SMC `F<N>Ac` (every 10 s), Linux hwmon fans of board/EC chips (`fanN_input`, up to 16); labels in info |
+| `fan.N` | rpm | 1 | chassis fans: macOS SMC `F<N>Ac` (every 10 s), Linux hwmon fans of board/EC chips (`fanN_input`, up to 32); labels in info |
 | `t.board` | °C | 1 | hottest motherboard sensor (Super I/O, WMI or EC hwmon chips; Linux) |
 | `wifi.rssi`, `wifi.noise` | dBm | 1 | Wi-Fi signal and noise (macOS: `macos-helper` when active, else unprivileged CoreWLAN fallback, every 10 s; Linux `/proc/net/wireless`, first associated interface; Windows `wlanapi.dll` `wifi.rssi` every 10 s via location-free `wlan_intf_opcode_realtime_connection_quality`, `wlan_intf_opcode_rssi`, or signal-quality mapping) |
 | `wifi.rate` | Mb/s | 10 | Wi-Fi link rate (macOS: `macos-helper` when active, else unprivileged CoreWLAN fallback; Windows `wlanapi.dll` `ulTxRate`/`ulRxRate`, every 10 s) |
 | `thermal` | | 1 | macOS thermal pressure (0 nominal .. 4) |
-| `procs` | | 1 | every 30 s |
+| `x.<name>` | | 100 | custom metrics: the numbers in the files of `[custom] dir`, every 10 s (docs/METRICS.md, "Custom metrics") |
+| `procs` | | 1 | every 30 s (Windows: every 5 s) |
 
-On macOS every physical disk is a `d.<d>` series (up to 16): disks are
+A series with a rate of its own is either repeated in every sample in
+between or has a value only in the samples where it was read: `procs` on
+Linux and macOS, and of the 30 s ones `cpu.irq`, `ctxt`, `intr`,
+`mem.dirty`, `mem.slab`, `rio`, `wio`, `await`, `rxpk`, `txpk`,
+`tcp.estab`, `tcp.active`, `tcp.passive` and `iused`. Those change at
+every reading, and repeating them would take five times the space.
+
+On macOS every physical disk is a `d.<d>` series (up to 64): disks are
 looked for again every 60 s, so an external drive attached later is added
 once it has done I/O. Disk images are skipped.
 
@@ -1096,11 +1206,12 @@ else `(measured parts + baseline_watts) / psu_efficiency`, where parts are
 stdout, one line each way:
 
 - `m\n` (v2 multi-zone request) → `v2 <kind>:<energy_uj>:<max_uj> ...\n`,
-  with one token per opened counter (`kind` is `pkg`, `core`, `dram` or `psys`;
-  `-` for an unavailable value; `0` when `max_energy_range_uj` is absent;
-  `v2 -\n` when no counter opened);
-- `z\n` (legacy 4-field request) → `<pkg_uj> <child_uj> <pkg_max_uj>
-  <child_max_uj>\n`, `-` for an unavailable field;
+  with one token per counter found (`kind` is `pkg`, `core`, `dram` or `psys`;
+  `-` for an unavailable value, also of a counter that could not be opened,
+  so a sum over several never looks complete without it; `0` when
+  `max_energy_range_uj` is absent; `v2 -\n` when no counter was found);
+- any other line, such as `z\n` (legacy 4-field request) → `<pkg_uj>
+  <child_uj> <pkg_max_uj> <child_max_uj>\n`, `-` for an unavailable field;
 - it exits at EOF.
 
 The helper discovers all `intel-rapl:<N>` and `intel-rapl:<N>:<M>` powercap

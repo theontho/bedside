@@ -23,6 +23,15 @@ impl ListScroll {
         self.first.min(max)
     }
 
+    /// The first item and the room the last frame had.
+    pub fn shown_first(&self) -> usize {
+        self.first.min(self.max.get())
+    }
+
+    pub fn room(&self) -> usize {
+        self.page.get()
+    }
+
     pub fn nav(&mut self, n: Nav) -> bool {
         let (max, page) = (self.max.get(), self.page.get());
         let old = self.first.min(max);
@@ -78,7 +87,7 @@ fn subview_back(cx: &btop::Ctx, s: &mut Screen, back: u8, hits: &mut Hits) {
     }
 }
 
-/// A sub-view's title line: "host · jobs", and " · cached 12s ago" while
+/// A sub-view's title line: "host · ports", and " · cached 12s ago" while
 /// it shows a cached answer (`cached_at` != 0). Returns the columns used.
 pub(crate) fn view_title(s: &mut Screen, host: &str, view: &str, cached_at: i64) -> usize {
     let w = s.w;
@@ -145,8 +154,18 @@ impl State<'_> {
         // window too small for any view)
         let full = self.draw_view(cx, s);
         // the storage page captures keys, so it shows even over "too small"
-        if (full && self.show_help) || (self.show_storage && (full || !self.show_menu)) {
+        if (full && self.overlay == Overlay::Help) || matches!(self.overlay, Overlay::Storage | Overlay::Proc) {
             self.draw_overlays(cx, s);
+        }
+        if let Some(text) = self.goto.as_deref() {
+            // over the footer (or the touch dock's last row) of any layout
+            let y = s.h - 1;
+            s.repeat(0, y, ' ', s.w, Style::PLAIN);
+            let typed = sf!(48, "go to: {text}▏");
+            // what was wrong with the last try, else what it takes
+            let help = if self.status_kind == StatusKind::ZoomNotice { cx.scrub(&self.status) } else { "2026-12-01 · 2026-12-01 14:30 · 14:30 · 3h".into() };
+            let segs = [Hint::new(&typed).styled(cx.hi_st()), Hint::new("Enter shows it"), Hint::new("Esc cancels"), Hint::new(&help)];
+            input::hint_line(s, y, s.w, &segs, 0, None);
         }
         // after every overlay, dock and menu: no cell keeps the terminal's
         // own colours while the theme paints the rest
@@ -165,28 +184,26 @@ impl State<'_> {
         self.vmax = 0;
         self.vpage = 0;
         self.procs_on_screen = false;
-        // the boxes drawn below ask again: none shown (jobs, fleet,
+        // the boxes drawn below ask again: none shown (ports, fleet,
         // `o`, too small) means no process or sensor requests
         self.pv.want_procs = false;
         self.pv.want_sensors = false;
         // the host view's ticker lines still fit 8 columns (btop::kind_of
         // gives it under BOX_MIN_W columns or TICKER_MAX_ROWS rows)
-        let tiny = if self.sub_view() {
-            s.w < 20 || s.h < 5
-        } else if self.show_fleet {
-            s.w < 16 || s.h < 2
-        } else {
-            s.w < 8 || s.h < 2
+        let (min_w, min_h) = match self.view {
+            View::Ports => (20, 5),
+            View::Fleet => (16, 2),
+            View::Host => (8, 2),
         };
-        if tiny {
+        if s.w < min_w || s.h < min_h {
             s.text(0, 0, "bedside: too small", Style::DIM, s.w);
             return false;
         }
-        if self.show_menu {
+        if self.overlay == Overlay::Menu {
             btop::draw_touch_menu(self, cx, s);
             return false;
         }
-        if self.show_fleet
+        if self.view == View::Fleet
             && let Some(f) = self.fleet.as_mut()
         {
             let status = cx.scrub(&self.status);
@@ -199,7 +216,7 @@ impl State<'_> {
             }
             return true;
         }
-        if self.show_ports {
+        if self.view == View::Ports {
             if let Some(lm) = self.loading_msg().filter(|_| self.connecting) {
                 s.text(0, 0, &self.host_name(), Style::BOLD, s.w);
                 s.text(0, 2, &lm, Style::DIM, s.w);
@@ -214,11 +231,11 @@ impl State<'_> {
         true
     }
 
-    /// The `?` overlay or the storage page, over whichever view is shown.
+    /// The `?` overlay, the storage or the process page, over whichever view is shown.
     fn draw_overlays(&mut self, cx: &btop::Ctx, s: &mut Screen) {
         self.graphs.clear();
         let mut hits = std::mem::take(&mut self.hits);
-        if self.show_storage {
+        if self.overlay == Overlay::Storage {
             // the info may say so only after the page opened: then nothing
             // stays editable
             if let Some(h) = self.live_only_storage() {
@@ -229,8 +246,10 @@ impl State<'_> {
             }
             let figs = storageview::from_info(|k| self.info.get(k).map(str::to_string));
             storageview::draw(&self.storage, cx, s, &mut hits, &self.host_name(), figs, sys::now());
-        } else if self.show_help {
-            btop::draw_help_overlay(self, cx, s, &mut hits);
+        } else if self.overlay == Overlay::Help {
+            self.help_rows = btop::draw_help_overlay(self, cx, s, &mut hits);
+        } else if let Some(p) = self.proc_page.as_ref().filter(|_| cx.privacy == 0) {
+            p.draw(cx, s, &mut hits);
         }
         self.hits = hits;
     }
@@ -301,6 +320,7 @@ impl State<'_> {
             Hint::act("←", Act::Key(b'h')),
             Hint::act("→", Act::Key(b'l')).joined(),
             Hint::new(" scroll").joined(),
+            Hint::act(if self.mode != Mode::Live { "@ go to" } else { "" }, Act::Key(b'@')),
             Hint::act(sync, Act::Key(b's')),
             Hint::new(panels_hint),
             Hint::act(if self.hosts.len() > 1 { "tab host" } else { "" }, Act::Key(b'\t')),

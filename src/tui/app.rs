@@ -1,5 +1,6 @@
 //! The main loop, `--dump` and `main`.
 
+use super::conn::Drained;
 use super::*;
 
 /// `--dump WxH`: None when it is not two numbers or larger than a terminal
@@ -7,7 +8,7 @@ use super::*;
 pub fn dump_size(spec: &str) -> Option<(usize, usize)> {
     let (w, h) = spec.split_once('x')?;
     let (w, h): (usize, usize) = (w.parse().ok()?, h.parse().ok()?);
-    if w > 900 || h > 1000 {
+    if w > term::MAX_COLS || h > term::MAX_ROWS {
         return None;
     }
     Some((w, h))
@@ -50,8 +51,8 @@ impl App<'_> {
         wake_r.set_nonblocking(true)?;
         wake_w.set_nonblocking(true)?;
         term::install_signals(wake_w.as_raw_fd());
-        self.wake = wake_w.try_clone().ok();
-        self.connect_host();
+        self.st.wake = wake_w.try_clone().ok();
+        self.st.connect_host();
         let mut next_local_ns = 0;
         let mut had_local = false;
         // the first local sample's process scan (slow when cold) waits until
@@ -60,8 +61,18 @@ impl App<'_> {
         let mut panels_due = false;
         let mut dirty = true;
         let mut last_draw_ns = 0u64;
-        // a live sample held back by the update_ms limit, drawn at this time
+        // something to draw that can wait (a live sample inside the
+        // update_ms limit, a fleet host's numbers, a moved crosshair): drawn
+        // at this time, with whatever else has come by then
         let mut held_ns = 0u64;
+        let hold = |held: &mut u64, at: u64| *held = if *held == 0 { at.max(1) } else { at.max(1).min(*held) };
+        // a live sample whose process and sensor rows may be asked for next
+        let mut fresh = false;
+        // when it may be drawn if none is asked for
+        let mut fresh_at = 0u64;
+        // a window being resized: the size last seen, when it is taken, and
+        // by when at the latest
+        let mut resize: Option<((usize, usize), u64, u64)> = None;
         let mut last_age_s = 0;
         let mut last_dev_bar: Option<String> = None;
         let mut stdout = io::stdout();
@@ -95,7 +106,15 @@ impl App<'_> {
                 }
             }
             let (w, h) = t.size();
-            if w != self.scr.w || h != self.scr.h {
+            if (w, h) == (self.scr.w, self.scr.h) {
+                resize = None;
+            } else if self.scr.w != 0 && resize.is_none_or(|(size, ..)| size != (w, h)) {
+                let now = sys::mono_ns();
+                let last = resize.map_or(now + RESIZE_MAX_NS, |r| r.2);
+                resize = Some(((w, h), (now + RESIZE_NS).min(last), last));
+            }
+            if (w, h) != (self.scr.w, self.scr.h) && resize.is_none_or(|(_, at, _)| sys::mono_ns() >= at) {
+                resize = None;
                 self.scr.resize(w, h);
                 self.st.hover = None;
                 dirty = true;
@@ -120,13 +139,17 @@ impl App<'_> {
             let now_s = sys::now();
             if now_s != last_age_s {
                 last_age_s = now_s;
-                if self.st.cached_at != 0 || self.st.show_fleet {
-                    dirty = true; // the "cached Ns ago" label ticks
+                // a clock on screen ticks: with the next sample, or by
+                // itself when none comes
+                if self.st.view == View::Fleet {
+                    hold(&mut held_ns, last_draw_ns + TICK_NS);
+                } else if self.st.cached_at != 0 {
+                    dirty = true; // "cached Ns ago"
                 } else if self.st.build.dev && self.st.build.time.is_some() && self.st.privacy == 0 {
                     let cur = self.st.build.bar_for(self.scr.w.saturating_sub(6));
                     if cur != last_dev_bar {
                         last_dev_bar = cur;
-                        dirty = true;
+                        hold(&mut held_ns, last_draw_ns + TICK_NS);
                     }
                 }
             }
@@ -135,7 +158,7 @@ impl App<'_> {
                 self.scr.invalidate();
                 dirty = true;
             }
-            if dirty {
+            if dirty && resize.is_none() {
                 // While settling on a brand-new connection before INFO or live
                 // data has arrived, a draw would only paint a throwaway
                 // placeholder and cannot trigger panel/alert requests (empty info).
@@ -158,7 +181,7 @@ impl App<'_> {
             }
             // If an async local connect already finished while sizing the
             // screen, send INFO+SUBSCRIBE right away before entering poll().
-            if self.opening.is_some() && self.finish_connect() {
+            if self.st.finish_connect() {
                 dirty = true;
             }
             // ask for what the frame just drawn shows (the drawing decides
@@ -174,13 +197,19 @@ impl App<'_> {
                     dirty = true;
                 }
             }
-            if !self.st.sub_view()
-                && !self.st.show_fleet
+            if self.st.view == View::Host
                 && let Some(cn) = self.st.conn.as_mut()
             {
                 let eff_s =
                     if self.st.look.opts().update_ms > 0 { self.st.interval_s.max((self.st.look.opts().update_ms / 1000).max(1)) } else { self.st.interval_s };
+                let asked = (self.st.pv.p_req_ns, self.st.pv.s_req_ns);
                 self.st.pv.maybe_request(cn, &self.st.info, eff_s);
+                // the sample waits a moment for the rows just asked for, so
+                // both show in one frame
+                fresh &= asked == (self.st.pv.p_req_ns, self.st.pv.s_req_ns);
+            }
+            if std::mem::take(&mut fresh) && held_ns != 0 {
+                held_ns = held_ns.min(fresh_at.max(1));
             }
             // stdin, wake pipe, the main connection (fd -1 when there is
             // none: poll skips it), then the fleet view's connections
@@ -211,6 +240,9 @@ impl App<'_> {
                 let until = if self.st.reconnect_at_ns > now { ((self.st.reconnect_at_ns - now) / 1_000_000 + 1) as i32 } else { 0 };
                 timeout = timeout.min(until);
             }
+            if let Some((_, at, _)) = resize {
+                timeout = timeout.min((at.saturating_sub(sys::mono_ns()) / 1_000_000) as i32 + 1);
+            }
             if held_ns != 0 {
                 timeout = timeout.min((held_ns.saturating_sub(sys::mono_ns()) / 1_000_000) as i32 + 1);
             }
@@ -234,7 +266,7 @@ impl App<'_> {
             if self.st.expire_notice(sys::mono_ns()) {
                 dirty = true;
             }
-            if self.finish_connect() {
+            if self.st.finish_connect() {
                 dirty = true;
             }
             if self.st.prefill.as_ref().is_some_and(|pf| sys::mono_ns().saturating_sub(pf.at_ns) > self.st.prefill_ns) {
@@ -245,6 +277,7 @@ impl App<'_> {
                 dirty = true;
             }
             if held_ns != 0 && sys::mono_ns() >= held_ns {
+                held_ns = 0;
                 dirty = true;
             }
             // held back after a switch: show what there is once the wait ends
@@ -265,23 +298,33 @@ impl App<'_> {
                 if n <= 0 {
                     break;
                 }
-                dirty |= self.st.on_keys(&kb[..n as usize]);
+                let keys = &kb[..n as usize];
+                let hover = self.st.key_pend.is_empty() && input::only_moves(keys);
+                if self.st.on_keys(keys) {
+                    if hover && sys::mono_ns() < last_draw_ns + HOVER_NS {
+                        hold(&mut held_ns, last_draw_ns + HOVER_NS);
+                    } else {
+                        dirty = true;
+                    }
+                }
                 if std::mem::take(&mut self.st.want_connect) {
-                    self.connect_host();
+                    self.st.connect_host();
                 }
             }
             if rev(1) & crate::sys::POLLIN != 0 {
-                let _ = io::Read::read(&mut &wake_r, &mut kb);
-                dirty = true;
+                // a signal; a connection that opened says itself what to draw
+                let n = io::Read::read(&mut &wake_r, &mut kb).unwrap_or(0);
+                dirty |= kb[..n].iter().any(|&b| b != WAKE);
             }
             let net = rev(2);
-            let show_fleet = self.st.show_fleet;
+            let show_fleet = self.st.view == View::Fleet;
+            let min_ns = self.st.look.opts().update_ms as u64 * 1_000_000;
             if let Some(f) = self.st.fleet.as_mut() {
-                if f.handle(&pfds[3..]) && show_fleet {
-                    dirty = true;
-                }
-                if f.tick() && show_fleet {
-                    dirty = true;
+                let changed = f.handle(&pfds[3..]);
+                if (changed | f.tick()) && show_fleet {
+                    // the hosts' samples arrive one by one: one frame for
+                    // those that come close together
+                    hold(&mut held_ns, (sys::mono_ns() + FLEET_NS).max(last_draw_ns + min_ns));
                 }
             }
             if net & (crate::sys::POLLIN | crate::sys::POLLHUP) != 0
@@ -289,11 +332,11 @@ impl App<'_> {
             {
                 // timeout/interrupt: nothing new yet, the liveness check decides
                 let mut closed = false;
-                let mut at_once = false;
+                let mut got = Drained::default();
                 match cn.fill(proto::ms(0)) {
                     Ok(Fill::Ready) => {
                         self.st.last_frame_ns = sys::mono_ns();
-                        at_once = self.st.drain_frames();
+                        got = self.st.drain_frames();
                     }
                     Ok(Fill::Eof) | Err(_) => {
                         self.st.conn_lost("closed");
@@ -301,13 +344,15 @@ impl App<'_> {
                     }
                     Ok(Fill::WouldBlock) => {}
                 }
-                let min_ns = self.st.look.opts().update_ms as u64 * 1_000_000;
-                if closed || at_once || min_ns == 0 || sys::mono_ns().saturating_sub(last_draw_ns) >= min_ns {
+                if closed || got.at_once {
                     dirty = true;
-                } else {
-                    // a live sample inside the limit: draw it when the limit
-                    // ends, not at the next sample (which would skip a beat)
-                    held_ns = last_draw_ns + min_ns;
+                } else if got.frames > 0 && !show_fleet {
+                    // a live sample: after the rows asked for with it, and
+                    // inside the limit when that ends, not at the next
+                    // sample (which would skip a beat)
+                    fresh = true;
+                    fresh_at = last_draw_ns + min_ns;
+                    hold(&mut held_ns, (sys::mono_ns() + ROWS_NS).max(fresh_at));
                 }
             }
             // a connection that silently died (network change, sleep) sends
@@ -322,7 +367,7 @@ impl App<'_> {
             }
             if self.st.reconnect_at_ns != 0 && sys::mono_ns() >= self.st.reconnect_at_ns {
                 self.st.reconnect_at_ns = 0;
-                self.connect_host();
+                self.st.connect_host();
                 dirty = true;
             }
             if had_local && self.st.local.is_some() && sys::mono_ns() >= next_local_ns {
@@ -352,7 +397,7 @@ impl App<'_> {
     /// Headless: the process and sensors boxes on screen ask for their
     /// rows (two answers, for rates), at most 4 s.
     fn gather_panels(st: &mut State) {
-        if st.show_fleet || st.sub_view() || !(st.pv.want_procs || st.pv.want_sensors) {
+        if st.view != View::Host || !(st.pv.want_procs || st.pv.want_sensors) {
             return;
         }
         if st.local.is_some() {
@@ -400,12 +445,29 @@ impl App<'_> {
         }
     }
 
+    /// Headless: the zoomed window's history, at most 3 s.
+    fn gather_zoom(st: &mut State, w: usize) {
+        if st.mode == Mode::Live {
+            return;
+        }
+        st.refresh_zoom(w);
+        let t_end = sys::mono_ns() + 3_000_000_000;
+        while st.z_out > 0 && sys::mono_ns() < t_end {
+            let Some(cn) = st.conn.as_mut() else { break };
+            let gone = matches!(cn.fill(proto::ms(200)), Ok(Fill::Eof) | Err(_));
+            st.drain_frames();
+            if gone {
+                break;
+            }
+        }
+    }
+
     /// Render one frame as text (tests and screenshots).
     fn dump(&mut self, spec: &str, ansi: bool, keys: Option<&[u8]>, scroll: usize) -> io::Result<()> {
         let (w, h) = dump_size(spec).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("bad --dump size '{spec}' (want WxH)")))?;
         self.scr.resize(w, h);
         let st = &mut self.st;
-        if st.show_fleet {
+        if st.view == View::Fleet {
             // one live frame from every host, at most 3 s, then the period
             // view if shown, at most 3 s more
             let sub = st.fleet_sub();
@@ -438,24 +500,16 @@ impl App<'_> {
                 }
             }
         }
-        if st.mode != Mode::Live {
-            st.refresh_zoom(w);
-            let t_end = sys::mono_ns() + 3_000_000_000;
-            while st.z.n == 0 && sys::mono_ns() < t_end {
-                let Some(cn) = st.conn.as_mut() else { break };
-                let _ = cn.fill(proto::ms(200));
-                st.drain_frames();
-            }
-        }
+        Self::gather_zoom(st, w);
         st.draw(&mut self.scr);
-        // the fleet's table (its running jobs) and period view ask once
+        // the fleet's table and period view ask once
         // they are shown
-        if st.show_fleet && Self::gather_fleet_shown(st) {
+        if st.view == View::Fleet && Self::gather_fleet_shown(st) {
             st.draw(&mut self.scr);
         }
         // --scroll N: card rows (fleet) or page rows (host view) scrolled
         if scroll > 0 {
-            if st.show_fleet {
+            if st.view == View::Fleet {
                 if let Some(f) = st.fleet.as_mut() {
                     f.scroll = scroll;
                 }
@@ -475,7 +529,7 @@ impl App<'_> {
             while i < ks.len() {
                 // a ports list shown (at first or after a key): its rows
                 // before keys that scroll it
-                if !st.show_fleet && st.want_ports() && st.ports.data.is_none() && st.ports.err.is_none() {
+                if st.want_ports() && st.ports.data.is_none() && st.ports.err.is_none() {
                     Self::gather_asked(st);
                     st.draw(&mut self.scr);
                 }
@@ -487,13 +541,17 @@ impl App<'_> {
                 st.draw(&mut self.scr);
                 i += n;
             }
+            // a key that changed the zoomed window
+            if st.z_dirty {
+                Self::gather_zoom(st, w);
+            }
             // a key that showed another fleet view (e, v, a, j): its answers
-            if st.show_fleet && Self::gather_fleet_shown(st) {
+            if st.view == View::Fleet && Self::gather_fleet_shown(st) {
                 st.draw(&mut self.scr);
             }
         }
         // the ports view, or a process detail card's ports
-        if !st.show_fleet && st.want_ports() {
+        if st.want_ports() {
             Self::gather_asked(st);
             st.draw(&mut self.scr);
         }
@@ -564,6 +622,24 @@ pub(super) fn os_dark() -> Option<bool> {
 /// interval away.
 const FIRST_LOCAL_NS: u64 = 100_000_000;
 
+/// A window being resized is drawn once its size has stood still this long,
+/// or at the latest `RESIZE_MAX_NS` after the first change.
+const RESIZE_NS: u64 = 40_000_000;
+const RESIZE_MAX_NS: u64 = 200_000_000;
+
+/// A moving crosshair is drawn at most every 33 ms.
+const HOVER_NS: u64 = 33_000_000;
+
+/// The fleet's samples that arrive within this time share a frame.
+const FLEET_NS: u64 = 150_000_000;
+
+/// How long a live sample waits for the process and sensor rows asked for
+/// with it.
+const ROWS_NS: u64 = 100_000_000;
+
+/// A clock on screen moves on by itself when no frame was drawn this long.
+const TICK_NS: u64 = 1_100_000_000;
+
 /// How often the auto theme re-asks the terminal for its colour scheme.
 const BG_QUERY_NS: u64 = 5_000_000_000;
 
@@ -575,6 +651,7 @@ pub const ZOOM_LEVELS: usize = Mode::ALL.len();
 
 pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) -> io::Result<()> {
     term::set_truecolor(dump.as_ref().is_some_and(|d| d.ansi) || term::detect_truecolor());
+    term::set_no_color(term::detect_no_color());
     let mut st = State::new(cfg);
     let (btop_opts, btop_text) = btheme::opts_from_entries(&cfg.btop_entries);
     st.look.apply_config(btop_opts, btop_text, &cfg.theme_entries);
@@ -612,12 +689,15 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
     if opts.fleet {
         st.toggle_fleet();
     }
-    let mut app = App { scr: Screen::default(), st, frames: 0, bytes_out: 0, mouse: cfg.mouse && !opts.no_mouse, opening: None, wake: None };
+    st.mode = Mode::ALL[usize::from(opts.zoom).min(Mode::ALL.len() - 1)];
+    if let Some(at) = opts.at {
+        st.show_at(at, true);
+    }
+    let mut app = App { scr: Screen::default(), st, frames: 0, bytes_out: 0, mouse: cfg.mouse && !opts.no_mouse };
     if let Some(d) = dump {
-        if d.zoom > 0 {
-            app.st.mode = Mode::ALL[(d.zoom as usize).min(Mode::ALL.len() - 1)];
+        if d.ports && app.st.view == View::Host {
+            app.st.view = View::Ports;
         }
-        app.st.show_ports = d.ports;
         return app.dump(&d.spec, d.ansi, d.keys.as_deref(), d.scroll);
     }
     let t0 = sys::mono_ns();

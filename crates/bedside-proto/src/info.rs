@@ -35,10 +35,24 @@ pub const CAP_EVENTS: &str = "events";
 /// request (`y` → `Y`; [`crate::changes`]).
 pub const CAP_CHANGES: &str = "changes";
 
+/// In `caps` ([`Info::caps`]): the daemon names the series recorded in a
+/// time range (`r` → `R`; [`crate::names_request_frame`]).
+pub const CAP_NAMES: &str = "names";
+
+/// In `caps` ([`Info::caps`]): the daemon keeps marks (`m` and `w` → `M`;
+/// [`crate::marks`]).
+pub const CAP_MARKS: &str = "marks";
+
+/// In `caps` ([`Info::caps`]): a `p` request may ask for the processes
+/// whose name holds a text ([`crate::procs::request_named_frame`]).
+pub const CAP_PROC_NAME: &str = "procs-name";
+
 /// A parsed info answer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Info {
     pairs: Vec<(String, String)>,
+    /// positions in `pairs`, by key; of a key sent twice the first first
+    by_key: Vec<u32>,
 }
 
 impl Info {
@@ -46,13 +60,19 @@ impl Info {
     /// the newline is dropped; bytes that are not UTF-8 are replaced.
     pub fn parse(payload: &[u8]) -> Info {
         let text = String::from_utf8_lossy(payload);
-        let pairs = text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        Info { pairs }
+        let pairs = text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        let mut by_key: Vec<u32> = (0..pairs.len() as u32).collect();
+        // stable: equal keys stay in the order sent
+        by_key.sort_by(|&a, &b| pairs[a as usize].0.cmp(&pairs[b as usize].0));
+        Info { pairs, by_key }
     }
 
-    /// The value of `key`, if the daemon sent it.
+    /// The value of `key`, if the daemon sent it (the first, if it sent
+    /// several).
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+        let at = self.by_key.partition_point(|&i| self.pairs[i as usize].0.as_str() < key);
+        let (k, v) = self.pairs.get(*self.by_key.get(at)? as usize)?;
+        (k == key).then_some(v.as_str())
     }
 
     /// The value of `key` as a finite number.
@@ -173,8 +193,8 @@ impl Info {
 
     /// The protocol features the daemon has beyond the requests of its
     /// version (`caps`, comma-separated; docs/PROTOCOL.md, "Info keys"), in
-    /// the order sent: [`CAP_EVENTS`], [`CAP_CHANGES`], and in later
-    /// versions others, which a client ignores. Empty from a daemon
+    /// the order sent: [`CAP_EVENTS`], [`CAP_CHANGES`], [`CAP_NAMES`],
+    /// [`CAP_MARKS`], and in later versions others, which a client ignores. Empty from a daemon
     /// that sends no `caps`.
     ///
     /// ```
@@ -207,6 +227,19 @@ impl Info {
     /// client that reconnects fetches everything again.
     pub fn serves_changes(&self) -> bool {
         self.has_cap(CAP_CHANGES)
+    }
+
+    /// The daemon names the series recorded in a time range (`r` → `R`):
+    /// `caps` has [`CAP_NAMES`]. Without it, only the series of now are
+    /// known, from the directory of a subscription.
+    pub fn serves_names(&self) -> bool {
+        self.has_cap(CAP_NAMES)
+    }
+
+    /// The daemon keeps marks, notes on times of its history (`m` → `M`;
+    /// [`crate::marks`]): `caps` has [`CAP_MARKS`].
+    pub fn serves_marks(&self) -> bool {
+        self.has_cap(CAP_MARKS)
     }
 
     /// The raw sampling interval (`interval`) as a [`Duration`]: how often
@@ -457,6 +490,30 @@ impl Filesystem {
 mod tests {
     use super::Info;
 
+    /// Of a key sent twice the first counts, whatever else is there.
+    #[test]
+    fn lookups_find_the_first_of_a_key() {
+        let i = Info::parse(b"b=1\na=2\nb=3\n=x\nab=4\na=5\n");
+        assert_eq!((i.get("a"), i.get("b"), i.get("ab"), i.get("")), (Some("2"), Some("1"), Some("4"), Some("x")));
+        assert_eq!((i.get("aa"), i.get("c"), i.get("A")), (None, None, None));
+        assert_eq!(i.iter().map(|(k, _)| k).collect::<Vec<_>>(), ["b", "a", "b", "", "ab", "a"], "in the order sent");
+    }
+
+    /// A very large info from a hostile daemon is read in reasonable time
+    /// (a scan of every line for each GPU took minutes here).
+    #[test]
+    fn a_huge_info_is_not_quadratic() {
+        use std::fmt::Write as _;
+        let mut t = String::new();
+        for k in 0..200_000 {
+            let _ = writeln!(t, "gpu.g{k}=x\nfs.f{k}=/m{k}");
+        }
+        let i = Info::parse(t.as_bytes());
+        let t0 = std::time::Instant::now();
+        assert_eq!((i.gpus().len(), i.filesystems().len()), (200_000, 200_000));
+        assert!(t0.elapsed() < std::time::Duration::from_secs(20), "{:?}", t0.elapsed());
+    }
+
     #[test]
     fn parse_and_capabilities() {
         let i = Info::parse(b"host=a=b\r\nnoise\nproto=4\nstorage_cfg=1\ninterval=inf\n");
@@ -476,6 +533,7 @@ mod tests {
         assert_eq!(i.caps().collect::<Vec<_>>(), ["events", "changes2", "future"]);
         assert!(i.serves_events() && !i.serves_changes(), "a name is matched whole");
         assert!(Info::parse(b"caps=changes\n").serves_changes());
+        assert!(Info::parse(b"caps=changes,names\n").serves_names() && !i.serves_names());
         assert!(Info::parse(b"caps=\n").caps().next().is_none());
     }
 

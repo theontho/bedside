@@ -271,6 +271,43 @@ impl Zone {
     }
 }
 
+/// Civil times of many instants in a row: the zone is asked once a minute,
+/// whose seconds count up (but in a zone whose offset has odd seconds). A
+/// change of offset inside a minute, which no zone has had since 1972,
+/// shows from the next one on.
+pub struct MinuteClock {
+    zone: Zone,
+    min: i64,
+    tm: Tm,
+    offset: String,
+    whole: bool,
+}
+
+impl MinuteClock {
+    pub fn new(zone: Zone) -> MinuteClock {
+        MinuteClock { zone, min: i64::MIN, tm: Tm { year: 0, mon: 0, mday: 0, hour: 0, min: 0, sec: 0 }, offset: String::new(), whole: false }
+    }
+
+    /// The civil time at `t`.
+    pub fn at(&mut self, t: i64) -> Tm {
+        let min = t.div_euclid(60);
+        let sec = t.rem_euclid(60) as u32;
+        if !self.whole || min != self.min {
+            self.tm = self.zone.civil(t);
+            self.offset = fmt_offset(self.zone.offset_at(t));
+            self.min = min;
+            self.whole = self.tm.sec == sec;
+            return self.tm;
+        }
+        Tm { sec, ..self.tm }
+    }
+
+    /// The UTC offset ("+05:30") at the last instant asked.
+    pub fn offset(&self) -> &str {
+        &self.offset
+    }
+}
+
 /// "+05:30", "-08:00", or "+00:01:15" when not whole minutes.
 fn fmt_offset(o: i32) -> String {
     let sign = if o < 0 { '-' } else { '+' };
@@ -613,6 +650,71 @@ fn parse_posix(s: &str) -> Option<Posix> {
         return None;
     }
     Some(Posix { std, dst: Some(Dst { off, start, end }) })
+}
+
+/// The fuzz target `tzif`: `data` as a zone file, then as a POSIX TZ rule.
+/// A zone that loads gives sane offsets, and times that read back, at any
+/// instant.
+#[cfg(any(test, fuzzing))]
+pub fn fuzz_input(data: &[u8]) {
+    let sane = |o: i32| assert!(o.unsigned_abs() <= MAX_OFF.unsigned_abs(), "offset {o}");
+    if let Some(p) = std::str::from_utf8(data).ok().and_then(parse_posix) {
+        for t in [MIN_T, 0, 1_800_000_000, MAX_T] {
+            sane(p.offset_at(t));
+        }
+    }
+    let Ok(r) = parse_tzif("fuzz", data) else { return };
+    let mut at = vec![i64::MIN, MIN_T, 0, 1_772_953_200, 1_800_000_000, MAX_T, i64::MAX];
+    at.extend(r.trans.iter().take(64).flat_map(|&t| [t.saturating_sub(1), t]));
+    let z = Zone::Tz(Arc::new(r));
+    for t in at {
+        sane(z.offset_at(t));
+        let c = z.civil(t);
+        assert!(c.hour < 24 && c.min < 60 && c.sec < 60 && (1..=12).contains(&c.mon) && (1..=31).contains(&c.mday), "{c:?}");
+        // the clock, asked earlier in the same minute (and at the same offset)
+        let (t, mut clock) = (clamp(t), MinuteClock::new(z.clone()));
+        let first = t - t.rem_euclid(60);
+        if z.offset_at(first) == z.offset_at(t) {
+            clock.at(first);
+        }
+        let k = clock.at(t);
+        assert_eq!((k.year, k.mon, k.mday, k.hour, k.min, k.sec), (c.year, c.mon, c.mday, c.hour, c.min, c.sec));
+        let _ = (z.iso(t), z.day_start_add(t, 1), z.day_start_add(t, i64::MIN));
+        assert!(z.parse_local("2026-03-08T02:30:00").is_some());
+    }
+}
+
+/// Zone files and rules for the fuzz target.
+#[cfg(all(test, feature = "storage"))]
+pub fn fuzz_seeds() -> Vec<Vec<u8>> {
+    let mut v = vec![tests::slim("PST8PDT,M3.2.0,M11.1.0"), tests::slim("<+0530>-5:30"), tests::slim("")];
+    // version 1: 32-bit times, no footer
+    let mut v1 = tests::slim("");
+    v1[4] = 0;
+    v1.truncate(44 + 6 + 4);
+    v.push(v1);
+    // two transitions between two types
+    let mut two = Vec::new();
+    for size in [4usize, 8] {
+        two.extend(b"TZif2");
+        two.extend([0u8; 15]);
+        for n in [0u32, 0, 0, 2, 2, 8] {
+            two.extend(n.to_be_bytes());
+        }
+        for t in [1_772_953_200i64, 1_793_512_800] {
+            two.extend(&t.to_be_bytes()[8 - size..]);
+        }
+        two.extend([1, 0]);
+        for (off, dst) in [(-18000i32, 0u8), (-14400, 1)] {
+            two.extend(off.to_be_bytes());
+            two.extend([dst, 4 * dst]);
+        }
+        two.extend(b"EST\0EDT\0");
+    }
+    two.extend(b"\nEST5EDT,M3.2.0,M11.1.0\n");
+    v.push(two);
+    v.push(b"NZST-12NZDT,M9.5.0,M4.1.0/3".to_vec());
+    v
 }
 
 // ---------------------------------------------------------------- the machine's zone
@@ -1067,7 +1169,7 @@ mod tests {
     }
 
     /// A TZif v2 file with no transitions, type 0 at UTC, and a footer.
-    fn slim(footer: &str) -> Vec<u8> {
+    pub(super) fn slim(footer: &str) -> Vec<u8> {
         let mut v = Vec::new();
         for _ in 0..2 {
             v.extend(b"TZif2");
@@ -1083,6 +1185,25 @@ mod tests {
         v.extend(footer.as_bytes());
         v.push(b'\n');
         v
+    }
+
+    /// Every fuzz seed but the last (a rule) is a zone file.
+    #[cfg(feature = "storage")]
+    #[test]
+    fn fuzz_seeds_load() {
+        let s = fuzz_seeds();
+        for (i, b) in s.iter().enumerate() {
+            assert_eq!(parse_tzif("x", b).is_ok(), i + 1 < s.len(), "seed {i}");
+        }
+        let z = Zone::Tz(Arc::new(parse_tzif("x", &s[4]).unwrap()));
+        assert_eq!((z.offset_at(1_772_953_199), z.offset_at(1_772_953_200), z.offset_at(1_793_512_800)), (-18000, -14400, -18000));
+        // the clock follows the change inside the minutes it keeps
+        let mut c = MinuteClock::new(z.clone());
+        for t in 1_772_953_100..1_772_953_300 {
+            let (a, b) = (c.at(t), z.civil(t));
+            assert_eq!((a.hour, a.min, a.sec), (b.hour, b.min, b.sec), "{t}");
+            assert_eq!(c.offset(), &z.iso(t)[19..]);
+        }
     }
 
     #[test]

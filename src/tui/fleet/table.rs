@@ -78,15 +78,12 @@ pub fn period_start(days: u16, now: i64) -> i64 {
     z.day_start_add(now, -(days.max(1) as i64 - 1))
 }
 
-/// `period_start` for one host: with `--tz host`, in the host's own zone
-/// (its info's `tz`, else its offset).
-pub(in crate::tui) fn host_period_start(info: &super::Info, days: u16, now: i64) -> i64 {
-    match crate::tz::view() {
-        crate::tz::View::Host => {
-            let z = crate::tz::Zone::of_host(info.get("tz"), info.get("tz_offset").and_then(|o| o.trim().parse().ok())).unwrap_or(crate::tz::Zone::Local);
-            z.day_start_add(now, -(days.max(1) as i64 - 1))
-        }
-        crate::tz::View::Zone(_) => period_start(days, now),
+/// `period_start` for one host: with `--tz host`, in the host's own `zone`
+/// (looked up when its info came; this machine's without one).
+pub(in crate::tui) fn host_period_start(zone: Option<&crate::tz::Zone>, days: u16, now: i64) -> i64 {
+    match (crate::tz::view(), zone) {
+        (crate::tz::View::Host, Some(z)) => z.day_start_add(now, -(days.max(1) as i64 - 1)),
+        _ => period_start(days, now),
     }
 }
 
@@ -120,16 +117,13 @@ pub(super) fn energy_of(info: &super::Info, interval_s: u32, r: &proto::RFrame, 
         crate::energy::Params { baseline_watts: info.num("baseline_watts").unwrap_or(30.0), psu_efficiency: info.num("psu_efficiency").unwrap_or(0.9) };
     let names: Vec<String> = r.series.iter().map(|s| s.name.clone()).collect();
     let plan = crate::energy::WallPlan::new(&names, |nm| names.iter().position(|x| x == nm), params);
-    let iv = interval_s.max(1) as f64;
-    let step = r.step.max(1) as f64;
     let (mut j, mut cov) = (0.0, 0.0);
     for i in 0..r.nb as usize {
         let Some(wl) = plan.eval(|k| r.series[k].avg(i)) else { continue };
-        let n = r.series.iter().filter_map(|s| s.buckets.get(i)).map(|b| b.n).max().unwrap_or(0);
-        if n <= 0 || !wl.w.is_finite() {
+        let c = crate::energy::answer_secs(r, i, interval_s);
+        if c <= 0.0 || !wl.w.is_finite() {
             continue;
         }
-        let c = (n as f64 * iv).min(step);
         j += wl.w * c;
         cov += c;
     }
@@ -144,7 +138,7 @@ pub(super) fn ask_period(h: &mut FHost, days: u16, now_ns: u64) {
         return;
     }
     let now = sys::now();
-    let start = host_period_start(&h.info, days, now);
+    let start = host_period_start(h.zone.as_ref(), days, now);
     if h.period_req_ns != 0 && now_ns.saturating_sub(h.period_req_ns) < PERIOD_EVERY_NS && h.period_start == start {
         return;
     }
@@ -197,7 +191,7 @@ fn cmp_keys(a: &Key, b: &Key, rev: bool) -> std::cmp::Ordering {
 fn sort_by_key(v: &mut [usize], key: impl Fn(usize) -> Key, rev: bool) {
     let keys: Vec<(usize, Key)> = v.iter().map(|&i| (i, key(i))).collect();
     let mut idx: Vec<usize> = (0..keys.len()).collect();
-    idx.sort_by(|&a, &b| cmp_keys(&keys[a].1, &keys[b].1, rev).then(keys[a].0.cmp(&keys[b].0)));
+    idx.sort_unstable_by(|&a, &b| cmp_keys(&keys[a].1, &keys[b].1, rev).then(keys[a].0.cmp(&keys[b].0)));
     let out: Vec<usize> = idx.iter().map(|&k| keys[k].0).collect();
     v.copy_from_slice(&out);
 }
@@ -246,7 +240,7 @@ pub(crate) fn order(f: &Fleet, privacy: u8) -> Vec<usize> {
 fn porder(f: &Fleet, privacy: u8, days: u16, now: i64) -> Vec<(usize, PRow)> {
     let needle = f.filter.to_lowercase();
     let mut v: Vec<usize> = (0..f.hosts.len()).filter(|&i| !f.hosts[i].dup && matches(&f.hosts[i], &needle, privacy)).collect();
-    let rows: Vec<PRow> = f.hosts.iter().map(|h| prow(h, host_period_start(&h.info, days, now))).collect();
+    let rows: Vec<PRow> = f.hosts.iter().map(|h| prow(h, host_period_start(h.zone.as_ref(), days, now))).collect();
     if let Some(c) = f.psort {
         sort_by_key(
             &mut v,
@@ -484,8 +478,19 @@ fn heading(cx: &Ctx, s: &mut Screen, y: usize, x: usize, cw: usize, title: &str,
     }
 }
 
-/// A host's name cell: a state dot, its number (1-9) and its name.
-fn host_cell(cx: &Ctx, s: &mut Screen, y: usize, cw: usize, h: &FHost) {
+/// `txt` right-aligned in the cell. A value too wide for it shows as "###":
+/// its first digits alone would read as another, smaller value.
+fn value_cell(s: &mut Screen, x: usize, y: usize, cw: usize, txt: &str, st: Style) {
+    let tl = ulen(txt);
+    if tl > cw {
+        return s.repeat(x, y, '#', cw, st);
+    }
+    s.text(x + cw - tl, y, txt, st, tl);
+}
+
+/// A host's name cell: a state dot (an arrow on the host picked with the
+/// arrow keys), its number (1-9) and its name.
+fn host_cell(cx: &Ctx, s: &mut Screen, y: usize, cw: usize, h: &FHost, picked: bool) {
     let (_, warn) = state_short(h);
     let live = h.state == HostState::Live && h.have && h.live_seen && !warn;
     let dot = if live {
@@ -495,11 +500,11 @@ fn host_cell(cx: &Ctx, s: &mut Screen, y: usize, cw: usize, h: &FHost) {
     } else {
         cx.inactive()
     };
-    s.text(0, y, "●", dot, cw);
+    s.text(0, y, if picked { "▶" } else { "●" }, dot, cw);
     let num = SUPERSCRIPT.get(h.idx).copied().unwrap_or(" ");
     s.text(1, y, num, cx.hi_st(), cw.saturating_sub(1));
     let name = h.label(cx.privacy);
-    s.text(2, y, &name, cx.title_st(), cw.saturating_sub(3));
+    s.text(2, y, &name, if picked { cx.hi_st() } else { cx.title_st() }, cw.saturating_sub(3));
     // figures from the collector's copy of a host that does not answer
     let x = 2 + ulen(&name);
     if h.copy_shown() && x + 7 < cw {
@@ -571,6 +576,8 @@ pub(super) fn draw_table(
             }
         }
     }
+    f.shown.clear();
+    f.shown.extend_from_slice(order);
     let first = f.tscroll.layout(order.len(), room);
     let shown = room.min(order.len() - first);
     if order.is_empty() && room > 0 {
@@ -584,7 +591,7 @@ pub(super) fn draw_table(
         for &(c, x, cw) in &cols {
             let (txt, st): (SBuf<24>, Style) = match c {
                 Col::Host => {
-                    host_cell(cx, s, y, cw, h);
+                    host_cell(cx, s, y, cw, h, f.cursor == Some(h.idx));
                     continue;
                 }
                 Col::State => {
@@ -598,8 +605,7 @@ pub(super) fn draw_table(
                 Col::Load => (r.load.map_or(sf!(24, "-"), |l| if l >= 100.0 { sf!(24, "{l:.0}") } else { sf!(24, "{l:.1}") }), Style::PLAIN),
                 Col::Up => (r.up.map_or(sf!(24, "-"), |u| sf!(24, "{}", up_str(u))), cx.gtext()),
             };
-            let tl = ulen(&txt).min(cw);
-            s.text(x + cw - tl, y, &txt, st, tl);
+            value_cell(s, x, y, cw, &txt, st);
         }
         // a host that does not answer: the history of the collector's copy
         if let Some((x, sw)) = spark
@@ -648,6 +654,7 @@ pub(super) fn draw_table(
             // past the fleet's MAX_HOSTS: counted, never shown
             let mb = if f.extra > 0 { sf!(32, "+{} not shown", f.extra) } else { sf!(32, "") };
             let lb = if f.layout == Layout::Auto { "v cards" } else { "v auto" };
+            let cb = if f.cursor.is_some() { "Enter opens" } else { "↑↓ pick a host" };
             let segs = [
                 Hint::new("q quits"),
                 Hint::new(if f.filter.is_empty() { "" } else { &hb }).styled(cx.hi_st()),
@@ -655,6 +662,7 @@ pub(super) fn draw_table(
                 Hint::act("e periods", Act::Key(b'e')),
                 Hint::act(lb, Act::Key(b'v')),
                 Hint::act("/ filter", Act::Key(b'/')),
+                Hint::new(cb),
                 Hint::new(if f.filter.is_empty() { &hb } else { "" }),
                 Hint::new(&mb),
                 Hint::new(&sb),
@@ -768,6 +776,7 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
             heading(cx, s, 1, x, cw, c.title(), (f.psort == Some(c)).then_some(f.psort_rev), c == PCol::Host, i, &mut hits);
         }
     }
+    f.shown = rows.iter().map(|&(i, _)| i).collect();
     let first = f.pscroll.layout(rows.len(), room);
     let shown = room.min(rows.len() - first);
     if rows.is_empty() && room > 0 {
@@ -784,15 +793,14 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
             PCol::Cost => (r.cost.map_or(if r.kwh.is_some() { sf!(24, "-") } else { wait(PEND_ENERGY) }, |v| cur_str(&r.cur, v)), Style::PLAIN),
         };
         let st = if &*txt == "-" || &*txt == "…" { Style::DIM } else { st };
-        let tl = ulen(&txt).min(cw);
-        s.text(x + cw - tl, y, &txt, st, tl);
+        value_cell(s, x, y, cw, &txt, st);
     };
     for (k, (hi, r)) in rows[first..first + shown].iter().enumerate() {
         let y = y0 + k;
         let h = &f.hosts[*hi];
         for &(c, x, cw) in &cols {
             if c == PCol::Host {
-                host_cell(cx, s, y, cw, h);
+                host_cell(cx, s, y, cw, h, f.cursor == Some(h.idx));
             } else {
                 cell(s, c, x, y, cw, r, h.pending);
             }
@@ -874,8 +882,11 @@ impl Fleet {
                 0x1b => {
                     self.end_filter();
                 }
-                0x20..=0x7e if self.filter.len() < FILTER_MAX => self.filter.push(k as char),
-                _ => {}
+                _ => {
+                    if let Some(c) = self.typed.push(k).filter(|_| self.filter.len() < FILTER_MAX) {
+                        self.filter.push(c);
+                    }
+                }
             }
             self.tscroll = Default::default();
             self.pscroll = Default::default();
@@ -931,6 +942,70 @@ impl Fleet {
         self.filter_edit = false;
         self.filter.clear();
         had
+    }
+
+    /// The arrow keys: move the cursor to the host that way, scrolling as
+    /// needed; the first press puts it on the first host in view. Left and
+    /// right work between cards side by side.
+    pub fn move_cursor(&mut self, (dx, dy): (isize, isize)) -> bool {
+        let n = self.shown.len();
+        if n == 0 {
+            return false;
+        }
+        let list = self.period_on || self.table_on;
+        let (cols, first, rows_on) = if list {
+            let sc = if self.period_on { &self.pscroll } else { &self.tscroll };
+            (1, sc.shown_first(), sc.room())
+        } else {
+            (self.grid.cols.max(1), self.scroll, self.grid.vis)
+        };
+        if list && dx != 0 {
+            return false;
+        }
+        let in_view = |p: usize| (first..first + rows_on.max(1)).contains(&(p / cols));
+        let at = self.cursor.and_then(|c| self.shown.iter().position(|&i| i == c));
+        let to = match at.filter(|&p| in_view(p)) {
+            None => (first * cols).min(n - 1),
+            Some(p) => {
+                let d = dx + dy * cols as isize;
+                match p.checked_add_signed(d) {
+                    Some(q) if q < n => q,
+                    // down from above a last row that is not full
+                    Some(_) if dy > 0 && p / cols < (n - 1) / cols => n - 1,
+                    _ => return false,
+                }
+            }
+        };
+        self.cursor = Some(self.shown[to]);
+        let row = to / cols;
+        let top = if row < first {
+            row
+        } else if row >= first + rows_on.max(1) {
+            row + 1 - rows_on.max(1)
+        } else {
+            first
+        };
+        if self.period_on {
+            self.pscroll.first = top;
+        } else if self.table_on {
+            self.tscroll.first = top;
+        } else {
+            self.scroll = top;
+        }
+        true
+    }
+
+    /// Enter: the host to open, the cursor's or the only one shown.
+    pub fn picked(&self) -> Option<usize> {
+        match self.shown[..] {
+            [only] => Some(only),
+            _ => self.cursor.filter(|c| self.shown.contains(c)),
+        }
+    }
+
+    /// Esc: drop the cursor.
+    pub fn drop_cursor(&mut self) -> bool {
+        self.cursor.take().is_some()
     }
 
     /// Sort by column `i` of the view shown; the same column again turns
@@ -1089,6 +1164,10 @@ mod tests {
         f.on_key(127);
         assert!(f.on_key(b'\r'));
         assert!(!f.filter_edit);
+        // letters beyond ASCII too
+        let kept = std::mem::take(&mut f.filter);
+        "/Zü\r".bytes().for_each(|k| assert!(f.on_key(k)));
+        assert_eq!(std::mem::replace(&mut f.filter, kept), "Zü");
         assert_eq!(names(&f, &order(&f, 0)), ["gpu-box", "GPU-two"]);
         // typed keys are the filter's while it is typed, not sort keys
         f.on_key(b'/');
@@ -1266,6 +1345,12 @@ mod tests {
         // half-covered buckets count half
         on_energy(h, &energy_answer(1000, 900, 4, 60.0, 450), 1000);
         assert!((h.energy.unwrap().wh - 50.0).abs() < 1e-6);
+        // hours sampled every 300 s, before the interval became 1 s, count
+        // whole, as the daemon says what each bucket covers
+        let mut r = energy_answer(1000, 900, 4, 60.0, 3);
+        r.series[0].secs = vec![900; 4];
+        on_energy(h, &r, 1000);
+        assert!((h.energy.unwrap().wh - 100.0).abs() < 1e-6);
         // the cards' history query carries no tag
         let mut plain = energy_answer(1000, 1, 4, 60.0, 1);
         plain.series.pop();
@@ -1319,6 +1404,95 @@ mod tests {
         assert!(!f.period_on);
     }
 
+    /// TUI-4: every host opens from the keyboard, past the ninth too.
+    #[test]
+    fn the_cursor_reaches_every_host_in_cards_table_and_period_view() {
+        let n = 30;
+        let mut f = fleet(n);
+        for i in 0..n {
+            live(&mut f, i, &format!("host-{i:02}"), 5.0, 30.0, Some(50.0));
+        }
+        let mut s = Screen::default();
+        s.resize(200, 20);
+        for view in ["cards", "table", "period"] {
+            (f.layout, f.period_on) = (if view == "cards" { Layout::Cards } else { Layout::Table }, view == "period");
+            let frame = |f: &mut Fleet, s: &mut Screen| {
+                s.clear();
+                let mut hits = Hits::default();
+                draw(f, &Ctx::DEFAULT, s, "", Some(&mut hits), None, None);
+                (0..s.h).map(|y| line(s, y)).collect::<Vec<_>>().join("\n")
+            };
+            assert!(!frame(&mut f, &mut s).contains('▶'), "{view}: no cursor until an arrow is pressed");
+            assert_eq!(f.picked(), None);
+            let step = if view == "cards" { [(1, 0), (-1, 0)] } else { [(0, 1), (0, -1)] };
+            for want in 0..n {
+                assert!(f.move_cursor(step[0]), "{view} {want}");
+                assert_eq!(f.picked(), Some(want), "{view}");
+                let t = frame(&mut f, &mut s);
+                // on screen, marked
+                let row = t.lines().find(|l| l.contains('▶')).unwrap_or_else(|| panic!("{view} {want}\n{t}"));
+                assert!(row.contains(&format!("host-{want:02}")), "{view} {want}\n{t}");
+            }
+            assert!(!f.move_cursor(step[0]), "{view}: the last host");
+            for want in (0..n - 1).rev() {
+                assert!(f.move_cursor(step[1]));
+                frame(&mut f, &mut s);
+                assert_eq!(f.picked(), Some(want), "{view}");
+            }
+            assert!(!f.move_cursor(step[1]));
+            // scrolled away: the next arrow starts with what is in view
+            assert!(f.nav(Nav::End));
+            frame(&mut f, &mut s);
+            assert!(f.move_cursor((0, 1)) && f.picked().is_some_and(|p| p > 0));
+            assert!(f.drop_cursor() && !f.drop_cursor());
+            f.nav(Nav::Home);
+        }
+        // a filter that leaves one host: Enter opens it
+        f.filter = "host-17".into();
+        s.clear();
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        assert_eq!(f.picked(), Some(17));
+    }
+
+    /// X-15: a value too wide for its column is never shown as its first
+    /// digits.
+    #[test]
+    fn a_value_too_wide_for_its_column_shows_as_hashes() {
+        let mut f = fleet(1);
+        live(&mut f, 0, "box", 1234567.0, 30.0, Some(50.0));
+        f.layout = Layout::Table;
+        let mut s = Screen::default();
+        s.resize(80, 6);
+        s.clear();
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        let t = line(&s, 1);
+        assert!(t.contains(" ##### ") && !t.contains("123"), "{t}");
+        assert!(t.contains("30%"), "{t}");
+        f.period_on = true;
+        f.hosts[0].info.set(b"host=box\nprice_per_kwh=9e9\ncurrency=CHF\n");
+        f.hosts[0].energy = Some(Energy { start: period_start(1, sys::now()), wh: 5000.0, covered_s: 3600.0 });
+        s.clear();
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        let t = line(&s, 2);
+        assert!(t.contains("#########") && !t.contains("CHF") && t.contains("5.00"), "{t}");
+    }
+
+    /// TUI-7: the zone is looked up when the info comes, and only for
+    /// `--tz host`.
+    #[test]
+    fn a_hosts_zone_is_kept_from_its_info() {
+        let mut f = fleet(1);
+        let h = &mut f.hosts[0];
+        h.on_info(b"host=box\ntz_offset=19800\n", true);
+        assert_eq!(h.zone.as_ref().map(|z| z.offset_at(0)), Some(19800));
+        h.on_info(b"host=box\ntz_offset=3600\n", true);
+        assert_eq!(h.zone.as_ref().map(|z| z.offset_at(0)), Some(3600));
+        h.on_info(b"host=box\n", true);
+        assert!(h.zone.is_none());
+        h.on_info(b"host=box\ntz_offset=3600\n", false);
+        assert!(h.zone.is_none(), "every host in one zone: none looked up");
+    }
+
     #[test]
     fn period_requests_ask_once_a_minute_and_at_once_for_another_period() {
         use std::io::Read;
@@ -1328,7 +1502,7 @@ mod tests {
         srv.set_read_timeout(Some(std::time::Duration::from_millis(300))).unwrap();
         let h = &mut f.hosts[0];
         h.info.set(b"host=box\n");
-        h.conn = Some(Conn::new(Stream::Local(a)));
+        h.conn = Some(Conn::new(proto::Stream::Local(a)));
         f.open = true;
         let read = |srv: &mut crate::sys::LocalStream| {
             let mut got = Vec::new();

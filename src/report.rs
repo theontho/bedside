@@ -8,7 +8,7 @@ use crate::energy::{self, Params};
 use crate::proto::{self, Conn, RFrame, RSeries, resp};
 use crate::series::{Threshold, threshold_for, unit_of, unit_suffix};
 use crate::store::{self, ChunkReader, QueryResult};
-use crate::tz::Zone;
+use crate::tz::{MinuteClock, Zone};
 use crate::{elog, json, sys};
 use std::fmt::Write as _;
 use std::io::{self, Write};
@@ -38,8 +38,21 @@ pub struct Source<'a> {
     /// its tiers, or a host's copy in the collector's store
     root: std::path::PathBuf,
     tiers: store::Tiers,
-    /// reading a host's collector copy
-    copy: bool,
+    /// the daemon's address and token ("" without one)
+    at: (&'a str, &'a str),
+}
+
+/// A daemon's info text without control characters: its values reach the
+/// terminal (the host's name, the currency).
+fn clean_info(text: &str) -> String {
+    text.split('\n').map(|l| crate::procs::no_controls(l.to_string(), ' ')).collect::<Vec<_>>().join("\n")
+}
+
+/// Series names as a daemon sent them, without those that hold a control
+/// character (no bedside records one, and they reach the terminal).
+fn clean_names(mut names: Vec<String>) -> Vec<String> {
+    names.retain(|n| !n.contains(char::is_control));
+    names
 }
 
 /// The address and token for `--host` (a `[hosts]` name, else an address
@@ -52,45 +65,111 @@ fn host_of<'a>(cfg: &'a Config, host: Option<&'a str>) -> (&'a str, &'a str) {
 }
 
 impl<'a> Source<'a> {
+    /// The daemon at `at`, over the new connection `cn`: its info, and no
+    /// names yet.
+    fn from_daemon(cfg: &'a Config, at: (&'a str, &'a str), mut cn: Conn) -> io::Result<Source<'a>> {
+        let mut b = Vec::new();
+        proto::empty_frame(&mut b, proto::req::INFO);
+        cn.send(&b)?;
+        let info = clean_info(&String::from_utf8_lossy(&cn.await_frame(resp::INFO, proto::ms(5000))?));
+        let mut s = Source {
+            cfg,
+            conn: Some(cn),
+            #[cfg(feature = "storage")]
+            wal: None,
+            info,
+            names: Vec::new(),
+            interval: 1,
+            label: String::new(),
+            root: cfg.data_dir.clone(),
+            tiers: cfg.tiers,
+            at,
+        };
+        s.interval = remote_interval(s.num("interval"));
+        s.label = s.get("host").unwrap_or(at.0).to_string();
+        Ok(s)
+    }
+
+    /// Make `names` the series the daemon has now, its directory (without
+    /// a daemon they are those of the newest files already).
+    fn list_live(&mut self) -> io::Result<()> {
+        let Some(mut cn) = self.conn.take() else { return Ok(()) };
+        let mut b = Vec::new();
+        proto::empty_frame(&mut b, proto::req::SUBSCRIBE);
+        cn.send(&b)?;
+        let dir = cn.await_frame(resp::DIRECTORY, proto::ms(5000))?;
+        // reconnect without the live subscription
+        drop(cn);
+        self.conn = Some(crate::auth::open(self.at.0, self.at.1, 5000)?);
+        let mut r = crate::codec::Reader::new(&dir);
+        let corrupt = |_| io::Error::from(crate::codec::Corrupt);
+        r.u32le().map_err(corrupt)?;
+        let n = r.u16le().map_err(corrupt)?;
+        let mut names = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            names.push(proto::read_str16(&mut r).map_err(corrupt)?.to_string());
+            r.u32le().map_err(corrupt)?;
+        }
+        self.names = clean_names(names);
+        Ok(())
+    }
+
+    /// Make `names` the series recorded in `[start, end)`, those of devices
+    /// since removed included. Where nothing was recorded, and from a
+    /// daemon that cannot tell, they are those there are now.
+    fn list_recorded(&mut self, start: i64, end: i64) -> io::Result<()> {
+        let can_tell = proto::info::Info::parse(self.info.as_bytes()).serves_names();
+        let names = match &mut self.conn {
+            Some(cn) if can_tell => {
+                let mut b = Vec::new();
+                proto::names_request_frame(&mut b, start, end);
+                cn.send(&b)?;
+                let p = cn.await_frame(resp::NAMES, proto::ms(60_000))?;
+                proto::decode_names(&p).map_err(|_| io::Error::from(crate::codec::Corrupt))?
+            }
+            Some(_) => Vec::new(),
+            None => self.recorded_in_files(start, end),
+        };
+        let names = clean_names(names);
+        if names.is_empty() {
+            return self.list_live();
+        }
+        self.names = names;
+        Ok(())
+    }
+
+    fn recorded_in_files(&mut self, start: i64, end: i64) -> Vec<String> {
+        #[cfg(feature = "storage")]
+        if let Some((db, reg)) = &mut self.wal {
+            return db.names_in(reg, start, end);
+        }
+        store::names_in(&self.root, &self.tiers, start, end, sys::now(), std::iter::empty())
+    }
+
+    /// The daemon of `open`, and only it: no fallback to files or a copy,
+    /// and nothing said when it does not answer (`tail` waiting for one).
+    pub fn reconnect(cfg: &'a Config, host: Option<&'a str>) -> Result<Source<'a>, proto::ConnError> {
+        let (addr, token) = host_of(cfg, host);
+        let cn = crate::auth::open(addr, token, 5000)?;
+        let mut s = Self::from_daemon(cfg, (addr, token), cn)?;
+        s.list_live()?;
+        Ok(s)
+    }
+
+    /// The history of `host` (None: this machine), with the series it has
+    /// now as `names`.
     pub fn open(cfg: &'a Config, host: Option<&'a str>) -> io::Result<Source<'a>> {
+        let mut s = Self::open_unlisted(cfg, host)?;
+        s.list_live()?;
+        Ok(s)
+    }
+
+    /// [`Source::open`], leaving a daemon's `names` to
+    /// [`Source::list_recorded`].
+    fn open_unlisted(cfg: &'a Config, host: Option<&'a str>) -> io::Result<Source<'a>> {
         let (addr, token) = host_of(cfg, host);
         match crate::auth::open(addr, token, 5000) {
-            Ok(mut cn) => {
-                let mut b = Vec::new();
-                proto::empty_frame(&mut b, proto::req::INFO);
-                proto::empty_frame(&mut b, proto::req::SUBSCRIBE);
-                cn.send(&b)?;
-                let info = String::from_utf8_lossy(&cn.await_frame(resp::INFO, proto::ms(5000))?).into_owned();
-                let dir = cn.await_frame(resp::DIRECTORY, proto::ms(5000))?;
-                // reconnect without the live subscription
-                drop(cn);
-                let cn = crate::auth::open(addr, token, 5000)?;
-                let mut r = crate::codec::Reader::new(&dir);
-                let corrupt = |_| io::Error::from(crate::codec::Corrupt);
-                r.u32le().map_err(corrupt)?;
-                let n = r.u16le().map_err(corrupt)?;
-                let mut names = Vec::with_capacity(n as usize);
-                for _ in 0..n {
-                    names.push(proto::read_str16(&mut r).map_err(corrupt)?.to_string());
-                    r.u32le().map_err(corrupt)?;
-                }
-                let mut s = Source {
-                    cfg,
-                    conn: Some(cn),
-                    #[cfg(feature = "storage")]
-                    wal: None,
-                    info,
-                    names,
-                    interval: 1,
-                    label: String::new(),
-                    root: cfg.data_dir.clone(),
-                    tiers: cfg.tiers,
-                    copy: false,
-                };
-                s.interval = remote_interval(s.num("interval"));
-                s.label = s.get("host").unwrap_or(addr).to_string();
-                Ok(s)
-            }
+            Ok(cn) => Self::from_daemon(cfg, (addr, token), cn),
             Err(e) => {
                 if let proto::ConnError::Auth(m) = &e {
                     elog!("{addr}: auth failed: {}", proto::why(m));
@@ -126,8 +205,8 @@ impl<'a> Source<'a> {
                     interval: cfg.interval,
                     label: format!("{} (files, no daemon)", sys::hostname()),
                     root: cfg.data_dir.clone(),
-                    tiers: cfg.tiers,
-                    copy: false,
+                    tiers: store::held_tiers(&cfg.data_dir, &cfg.tiers, sys::now()),
+                    at: ("", ""),
                 })
             }
         }
@@ -145,7 +224,7 @@ impl<'a> Source<'a> {
         let now = sys::now();
         let label = format!("{h} ({})", c.label(now));
         elog!("{h} does not answer ({}); reading the collector's copy (history until {})", proto::conn_why(e), sys::fmt_local(c.until()));
-        let mut info = c.info.clone();
+        let mut info = clean_info(&c.info);
         if !info.is_empty() && !info.ends_with('\n') {
             info.push('\n');
         }
@@ -154,13 +233,13 @@ impl<'a> Source<'a> {
             conn: None,
             #[cfg(feature = "storage")]
             wal: None,
-            names: c.names(),
+            names: clean_names(c.names()),
             interval: c.interval(),
             label,
             tiers: c.tiers(now),
             root: c.dir,
             info,
-            copy: true,
+            at: ("", ""),
         })
     }
 
@@ -183,10 +262,7 @@ impl<'a> Source<'a> {
             cn.send(&b)?;
             let (_, payload) = cn.await_any(&[resp::COMPACT], proto::ms(60_000))?;
             let f = proto::decode_history(&payload)?;
-            // callers index series by position: a daemon must answer every name
-            if f.series.len() != names.len() {
-                return Err(crate::codec::Corrupt.into());
-            }
+            check_answer(&f, names, start, end, step)?;
             return Ok(f);
         }
         self.files_readable()?;
@@ -230,18 +306,76 @@ impl<'a> Source<'a> {
         Err(io::Error::new(io::ErrorKind::InvalidInput, "NoDaemon"))
     }
 
-    /// The finest step worth asking for from `start` on: the sampling
-    /// interval, or for a collector copy the interval of the tier that
-    /// holds `start` (1 or 15 minutes), so that a bucket is never finer
-    /// than the data and coverage and energy count whole buckets.
-    pub fn step_floor(&self, start: i64) -> u32 {
-        if !self.copy {
-            return self.interval;
+    /// Seconds per stored slot of the tier that answers a query from
+    /// `start` in buckets of `step` (a daemon says which tier that is).
+    pub fn slot(&mut self, start: i64, step: u32) -> io::Result<u32> {
+        // the tier as of half a minute later, so that the retention passing
+        // `start` before the query is made cannot move it to a coarser one
+        let start = start.saturating_sub(30);
+        if self.conn.is_none() {
+            return Ok(store::pick_tier(&self.tiers, start, step, sys::now()).interval.max(1));
         }
-        store::pick_tier(&self.tiers, start, 60, sys::now()).interval.max(self.interval)
+        let f = self.query(&["cpu"], start, start.saturating_add(step.max(1) as i64), step)?;
+        Ok(match f.tier.as_str() {
+            "1m" => 60,
+            "15m" => 900,
+            _ => self.interval,
+        }
+        .max(1))
     }
 
-    fn is_remote(&self) -> bool {
+    /// The bucket grid of a report from `start_raw` in buckets of about
+    /// `step` seconds: the start aligned down to a bucket, and the step
+    /// rounded up to whole slots of the tier that answers. A slot lands
+    /// whole in the bucket it starts in, so in finer (or uneven) buckets
+    /// its samples would stand for more time than the bucket has, and the
+    /// energy and the hours covered would come out short.
+    pub fn grid(&mut self, start_raw: i64, step: u32) -> io::Result<(i64, u32)> {
+        let mut step = step.max(1);
+        loop {
+            let start = start_raw - start_raw.rem_euclid(step as i64);
+            let up = whole_slots(step, self.slot(start, step)?, self.interval);
+            if up == step {
+                return Ok((start, step));
+            }
+            // (only ever up, and a coarser step never picks a finer tier)
+            step = up;
+        }
+    }
+
+    /// `--metrics LIST`: the series it names ([`expand_metrics`]). A name
+    /// that is not listed may have history (a device since removed, on a
+    /// daemon that lists only those of now); one with no data in the range either is an error, and a
+    /// glob that matches nothing is said on stderr.
+    fn metrics(&mut self, list: &str, start: i64, end: i64) -> io::Result<Vec<String>> {
+        for item in list.split(',').map(str::trim).filter(|n| crate::series::is_glob(n)) {
+            if !self.names.iter().any(|n| crate::series::glob_match(item.as_bytes(), n.as_bytes())) {
+                elog!("--metrics: no series of {} matches '{item}'", self.label);
+            }
+        }
+        let names = expand_metrics(list, &self.names);
+        if names.is_empty() {
+            return Err(bad_args(format!("--metrics '{list}' names no series")));
+        }
+        let unknown: Vec<&str> = names.iter().filter(|n| !self.names.contains(n)).map(String::as_str).collect();
+        if !unknown.is_empty() && start < end {
+            let mut seen = vec![false; unknown.len()];
+            let (from, step) = self.grid(start, pick_step(self.interval, end - start, 1000))?;
+            query_time_sliced(self, &unknown, from, end, step, |f| {
+                for (seen, s) in seen.iter_mut().zip(&f.series) {
+                    *seen |= s.buckets.iter().any(|b| b.n > 0);
+                }
+                Ok(())
+            })?;
+            let none: Vec<&str> = unknown.iter().zip(&seen).filter(|(_, s)| !**s).map(|(n, _)| *n).collect();
+            if !none.is_empty() {
+                return Err(bad_args(format!("--metrics: {} has no series '{}' in that time", self.label, none.join("', '"))));
+            }
+        }
+        Ok(names)
+    }
+
+    pub fn is_remote(&self) -> bool {
         self.conn.is_some()
     }
 }
@@ -250,19 +384,53 @@ impl<'a> Source<'a> {
 fn local_names(root: &std::path::Path, wal_reg: Option<&crate::series::Registry>) -> Vec<String> {
     let dir = store::tier_dir(root, "raw");
     let mut list: Vec<String> = Vec::new();
-    if let Some(reg) = wal_reg {
-        list.extend(reg.list.iter().map(|s| s.name.clone()));
-    }
     for &start in store::list_chunks(&dir).iter().rev().take(3) {
         let Ok(data) = store::read_chunk(&dir, start) else { continue };
         let Ok(mut cr) = ChunkReader::open(&data) else { continue };
         while let Ok(Some(e)) = cr.next_entry() {
-            if !list.iter().any(|n| *n == e.name) {
+            if !crate::series::removed(&e.name) && !list.iter().any(|n| *n == e.name) {
                 list.push(e.name.to_string());
             }
         }
     }
+    // after those of whole hours: the WAL lacks a series without a value yet
+    for s in wal_reg.iter().flat_map(|r| &r.list) {
+        if !list.contains(&s.name) {
+            list.push(s.name.clone());
+        }
+    }
     list
+}
+
+/// Refuse a daemon's answer to another question than the one asked: the
+/// callers index its series and buckets by position, and compute times
+/// from its start and step.
+fn check_answer(f: &RFrame, names: &[&str], start: i64, end: i64, step: u32) -> io::Result<()> {
+    let step = step.max(1);
+    let nb = end.saturating_sub(start).max(0) as u64;
+    let same = f.start == start
+        && f.step == step
+        && f.nb as u64 == nb.div_ceil(step as u64)
+        && f.series.len() == names.len()
+        && f.series.iter().zip(names).all(|(s, n)| s.name == *n);
+    if same { Ok(()) } else { Err(io::Error::new(io::ErrorKind::InvalidData, "the daemon's answer is not for the query sent")) }
+}
+
+/// `step` rounded up to whole slots of `slot` seconds, themselves of
+/// samples `interval` seconds apart.
+fn whole_slots(step: u32, slot: u32, interval: u32) -> u32 {
+    let (slot, interval) = (slot.max(1) as u64, interval.max(1) as u64);
+    // a rollup of samples further apart than its slots
+    let unit = if interval > slot {
+        let (mut a, mut b) = (interval, slot);
+        while b > 0 {
+            (a, b) = (b, a % b);
+        }
+        interval / a * slot
+    } else {
+        slot
+    };
+    u32::try_from((step.max(1) as u64).div_ceil(unit) * unit).unwrap_or(step)
 }
 
 /// The daemon's sampling interval, clamped to 1 s .. 1 day: 0 divided by
@@ -285,11 +453,36 @@ pub(crate) fn parse_since_in(arg: Option<&str>, default: &str, z: &Zone) -> io::
     since_at(arg.unwrap_or(default), sys::now(), z).map_err(bad_args)
 }
 
-/// `sys::parse_time` with a date or time of day ("2026-12-01 08:00") read
-/// as civil time in `z` (durations and Unix seconds are the same anywhere).
+/// A time as `--since` and `--until` take it: a duration back from `now`,
+/// Unix seconds, or a date with or without a time of day, read as civil
+/// time in `z`.
 pub(crate) fn parse_time_in(s: &str, now: i64, z: &Zone) -> Option<i64> {
-    let date = s.len() >= 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-';
-    if date && !matches!(z, Zone::Local) { z.parse_local(s) } else { sys::parse_time(s, now) }
+    sys::parse_time(s, now).or_else(|| z.parse_local(s))
+}
+
+/// What [`parse_time_in`] takes, for error messages.
+pub(crate) const TIME_TAKES: &str = "30m, 12h, 7d, 2w, 3mo, 1y or YYYY-MM-DD[ HH:MM]";
+
+/// The end `--until TXT` names (default: now).
+pub(crate) fn parse_until_in(arg: Option<&str>, z: &Zone) -> io::Result<i64> {
+    let now = sys::now();
+    let Some(u) = arg else { return Ok(now) };
+    parse_time_in(u, now, z).ok_or_else(|| bad_args(format!("bad --until '{u}' (use {TIME_TAKES})")))
+}
+
+/// `--since` and `--until` as a range that is not empty.
+fn range_in(since: Option<&str>, default: &str, until: Option<&str>, z: &Zone) -> io::Result<(i64, i64)> {
+    let start = parse_since_in(since, default, z)?;
+    let end = parse_until_in(until, z)?;
+    // the store cannot hold times outside ±2^62 s; refusing them here keeps
+    // the bucket arithmetic from overflowing
+    if !sys::sane_time(start) || !sys::sane_time(end) {
+        return Err(bad_args("--since or --until is out of range".into()));
+    }
+    if end <= start {
+        return Err(bad_args("--until must be later than --since".into()));
+    }
+    Ok((start, end))
 }
 
 /// "2026-12-06 14:05" in `z`.
@@ -305,15 +498,15 @@ fn since_at(txt: &str, now: i64, z: &Zone) -> Result<i64, String> {
     match parse_time_in(txt, now, z) {
         Some(t) if t < now => Ok(t),
         Some(_) => Err(format!("--since '{txt}' is not in the past: nothing to report")),
-        None => Err(format!("bad --since '{txt}' (use 7d, 12h, 30m or YYYY-MM-DD[ HH:MM])")),
+        None => Err(format!("bad --since '{txt}' (use {TIME_TAKES})")),
     }
 }
 
-/// % of the samples expected in `nb` buckets of `step` s at one per
-/// `interval` s that `samples` are; 0 for no buckets (never NaN or inf).
-fn coverage_pct(samples: f64, step: u32, interval: u32, nb: u64) -> f64 {
-    let expected = step as f64 / interval.max(1) as f64 * nb as f64;
-    if expected > 0.0 { 100.0 * samples / expected } else { 0.0 }
+/// % of `nb` buckets of `step` s that `covered_s` seconds are, at most 100
+/// (the last sample may reach past the end); 0 for no buckets.
+fn coverage_pct(covered_s: f64, step: u32, nb: u64) -> f64 {
+    let span = step as f64 * nb as f64;
+    if span > 0.0 { (100.0 * covered_s / span).min(100.0) } else { 0.0 }
 }
 
 fn json_num(out: &mut String, v: Option<f64>) {
@@ -351,34 +544,6 @@ fn percentiles_5_50_95_i32(vals: &mut [i32]) -> (i32, i32, i32) {
     (p5, p50, p95)
 }
 
-/// Query `names` in batches sized to fit within `proto::MAX_FRAME`, reducing
-/// chunk reads and RPC round-trips by 10-60x compared to one series per query.
-fn query_batched(src: &mut Source, names: &[&str], start: i64, end: i64, step: u32, mut on_frame: impl FnMut(RFrame)) -> io::Result<()> {
-    if names.is_empty() {
-        return Ok(());
-    }
-    let span = end.saturating_sub(start).max(0) as u64;
-    let nb = span.div_ceil(step.max(1) as u64);
-    let budget = (proto::MAX_FRAME as u64).saturating_sub(4096);
-    let mut i = 0;
-    while i < names.len() {
-        let mut size: u64 = 24;
-        let mut j = i;
-        while j < names.len() {
-            let add = 6 + names[j].len() as u64 + nb * 16;
-            if j > i && size + add > budget {
-                break;
-            }
-            size += add;
-            j += 1;
-        }
-        let f = src.query(&names[i..j], start, end, step)?;
-        on_frame(f);
-        i = j;
-    }
-    Ok(())
-}
-
 /// Convert an `Agg` with `n > 0` to its wire-compatible rounded `i32` average,
 /// skipping float division and rounding on the common single-sample bucket.
 #[inline]
@@ -395,6 +560,8 @@ trait Buckets {
     fn nb(&self) -> usize;
     /// samples in bucket `i` (0 or less: no data)
     fn n(&self, i: usize) -> i32;
+    /// seconds bucket `i`'s samples cover, if the answer says
+    fn covered(&self, i: usize) -> Option<f64>;
     /// raw average and maximum of bucket `i` (one with samples)
     fn avg_max(&self, i: usize) -> (i32, i32);
 
@@ -403,13 +570,18 @@ trait Buckets {
         (self.n(i) > 0).then(|| self.avg_max(i).0 as f64 / self.scale() as f64)
     }
 
-    /// (index, raw average, raw maximum, samples) of each bucket with data.
-    fn data(&self) -> impl Iterator<Item = (usize, i32, i32, f64)> + '_ {
+    /// Seconds bucket `i` counts for ([`energy::bucket_secs`]).
+    fn secs(&self, i: usize, interval: u32, step: u32) -> f64 {
+        energy::bucket_secs(self.covered(i), self.n(i) as i64, interval, step)
+    }
+
+    /// (index, raw average, raw maximum, seconds) of each bucket with data.
+    fn data(&self, interval: u32, step: u32) -> impl Iterator<Item = (usize, i32, i32, f64)> + '_ {
         (0..self.nb()).filter_map(move |i| {
             let n = self.n(i);
             (n > 0).then(|| {
                 let (avg, max) = self.avg_max(i);
-                (i, avg, max, n as f64)
+                (i, avg, max, self.secs(i, interval, step))
             })
         })
     }
@@ -425,6 +597,9 @@ impl Buckets for RSeries {
     fn n(&self, i: usize) -> i32 {
         self.buckets.get(i).map_or(0, |b| b.n)
     }
+    fn covered(&self, i: usize) -> Option<f64> {
+        RSeries::covered(self, i).map(f64::from)
+    }
     fn avg_max(&self, i: usize) -> (i32, i32) {
         (self.buckets[i].avg, self.buckets[i].max)
     }
@@ -439,6 +614,9 @@ impl Buckets for store::SeriesResult {
     }
     fn n(&self, i: usize) -> i32 {
         self.aggs.get(i).map_or(0, |a| a.n.min(i32::MAX as i64) as i32)
+    }
+    fn covered(&self, i: usize) -> Option<f64> {
+        Some(self.aggs.get(i).map_or(0.0, |a| a.secs as f64))
     }
     fn avg_max(&self, i: usize) -> (i32, i32) {
         let a = &self.aggs[i];
@@ -515,32 +693,28 @@ fn query_local_sliced(
     Ok(tier_name)
 }
 
-/// Query all `names` together in time slices that fit within `proto::MAX_FRAME`,
-/// aligned to chunk boundaries when possible so every chunk file on disk is read
-/// once instead of once per series batch.
-///
-/// Returns `Ok(true)` if all slices were delivered to `on_slice`, or `Ok(false)`
-/// (before calling `on_slice`) if the caller should fall back to `query_batched`.
-fn query_time_sliced(
+/// Query all `names` together in time slices that fit within
+/// `proto::MAX_FRAME`, aligned to chunk boundaries when possible so every
+/// chunk file on disk is read once instead of once per series batch.
+pub(crate) fn query_time_sliced(
     src: &mut Source,
     names: &[&str],
     start: i64,
     end: i64,
     step: u32,
     mut on_slice: impl FnMut(RFrame) -> io::Result<()>,
-) -> io::Result<bool> {
+) -> io::Result<()> {
     if names.is_empty() || end <= start {
-        return Ok(true);
+        return Ok(());
     }
     let step64 = step.max(1) as i64;
     let nb = (end - start + step64 - 1).div_euclid(step64) as usize;
     let hdr: u64 = 24 + names.iter().map(|n| 6 + n.len() as u64).sum::<u64>();
     let per_bucket = names.len() as u64 * 16;
     let budget = (proto::MAX_FRAME as u64).saturating_sub(4096);
-    if hdr + per_bucket > budget {
-        return Ok(false);
-    }
-    let slice_nb = ((budget - hdr) / per_bucket) as usize;
+    // (a bucket of every name a daemon can list fits, unless their names
+    // alone fill a frame: then the query says it is too large)
+    let slice_nb = (budget.saturating_sub(hdr) / per_bucket).clamp(1, proto::MAX_BUCKETS) as usize;
     let chunk_secs: i64 = if step < 60 {
         3600
     } else if step < 900 {
@@ -551,16 +725,9 @@ fn query_time_sliced(
     for (i0, cnt) in slices(start, nb, step64, slice_nb, chunk_secs) {
         let s0 = start + i0 as i64 * step64;
         let s1 = (s0 + cnt as i64 * step64).min(end);
-        let f = src.query(names, s0, s1, step)?;
-        if i0 == 0 && i0 + cnt < nb {
-            let safe = f.tier == "raw" || (f.tier == "1m" && step >= 60) || (f.tier == "15m" && step >= 900);
-            if !safe {
-                return Ok(false);
-            }
-        }
-        on_slice(f)?;
+        on_slice(src.query(names, s0, s1, step)?)?;
     }
-    Ok(true)
+    Ok(())
 }
 
 // ---------------------------------------------------------------- summary
@@ -574,8 +741,11 @@ struct Stats {
     p95: f64,
     max: f64,
     thr: Option<f64>,
-    /// % of time above thr
+    /// % of time above thr, by the buckets' means
     above: Option<f64>,
+    /// % of time in buckets whose maximum is above thr: the time above is
+    /// at most this
+    above_max: Option<f64>,
 }
 
 struct SeriesAccum {
@@ -586,18 +756,19 @@ struct SeriesAccum {
     n: f64,
     mx_raw: i32,
     above: f64,
+    above_max: f64,
     vals: Vec<i32>,
 }
 
 impl SeriesAccum {
     fn new(name: String, thresholds: &[Threshold]) -> Self {
         let thr = threshold_for(&name, thresholds);
-        SeriesAccum { name, scale: 0, thr, sum: 0.0, n: 0.0, mx_raw: i32::MIN, above: 0.0, vals: Vec::new() }
+        SeriesAccum { name, scale: 0, thr, sum: 0.0, n: 0.0, mx_raw: i32::MIN, above: 0.0, above_max: 0.0, vals: Vec::new() }
     }
 
-    fn feed(&mut self, s: &impl Buckets) {
+    fn feed(&mut self, s: &impl Buckets, interval: u32, step: u32) {
         let s_scale = s.scale();
-        for (_, raw_avg, raw_max, w) in s.data() {
+        for (_, raw_avg, raw_max, w) in s.data(interval, step) {
             if self.scale == 0 {
                 self.scale = s_scale;
             }
@@ -608,16 +779,19 @@ impl SeriesAccum {
             };
             let scale = self.scale as f64;
             let v = avg_raw as f64 / scale;
-            self.vals.push(avg_raw);
+            self.vals.extend(std::iter::repeat_n(avg_raw, width(w, step)));
             self.sum += v * w;
             self.n += w;
             if max_raw > self.mx_raw {
                 self.mx_raw = max_raw;
             }
-            if let Some(t) = self.thr
-                && v > t
-            {
-                self.above += w;
+            if let Some(t) = self.thr {
+                if v > t {
+                    self.above += w;
+                }
+                if max_raw as f64 / scale > t {
+                    self.above_max += w;
+                }
             }
         }
     }
@@ -638,24 +812,28 @@ impl SeriesAccum {
             max: self.mx_raw as f64 / scale,
             thr: self.thr,
             above: self.thr.map(|_| 100.0 * self.above / self.n),
+            above_max: self.thr.map(|_| 100.0 * self.above_max / self.n),
         })
     }
 }
 
-fn compute_stats(s: &RSeries, thresholds: &[Threshold]) -> Option<Stats> {
-    let mut acc = SeriesAccum::new(s.name.clone(), thresholds);
-    acc.vals.reserve(s.buckets.len());
-    acc.feed(s);
-    acc.finish()
+/// Times a bucket of `secs` covered seconds counts in a percentile: a sample
+/// of a longer interval stands for the empty buckets up to the next one.
+fn width(secs: f64, step: u32) -> usize {
+    ((secs / step.max(1) as f64).round() as usize).max(1)
 }
 
 /// Series of the hour-of-day breakdown.
 const HOURLY: [&str; 3] = ["cpu", "load1", "mem.used"];
 
-/// Feed a series slice into an hour-of-day `(weighted_sum, weight)` accumulator.
-fn feed_by_hour(sum: &mut [(f64, f64); 24], s: &impl Buckets, start: i64, step: u32, hour_of: &dyn Fn(i64) -> u32) {
+/// Add a series slice to the sums of each local hour of the day (0..23),
+/// weighted by the time they cover: bucket `i` covers `[start + i*step, +step)` and
+/// counts for the hour its middle falls in. `hour_of` maps a Unix time to
+/// its local hour, so DST changes are followed (the repeated hour of a
+/// fall-back night gets both, a skipped spring-forward hour nothing).
+fn feed_by_hour(sum: &mut [(f64, f64); 24], s: &impl Buckets, start: i64, step: u32, interval: u32, hour_of: &dyn Fn(i64) -> u32) {
     let scale = s.scale() as f64;
-    for (i, avg, _, w) in s.data() {
+    for (i, avg, _, w) in s.data(interval, step) {
         let mid = start + i as i64 * step as i64 + step as i64 / 2;
         let h = (hour_of(mid) % 24) as usize;
         sum[h].0 += (avg as f64 / scale) * w;
@@ -663,18 +841,9 @@ fn feed_by_hour(sum: &mut [(f64, f64); 24], s: &impl Buckets, start: i64, step: 
     }
 }
 
-/// Mean of each local hour of the day (0..23), weighted by samples: bucket
-/// `i` covers `[start + i*step, +step)` and counts for the hour its middle
-/// falls in. `hour_of` maps a Unix time to its local hour, so DST changes
-/// are followed (the repeated hour of a fall-back night gets both, a
-/// skipped spring-forward hour nothing). None for buckets over an hour.
-fn by_hour(s: &RSeries, start: i64, step: u32, hour_of: &dyn Fn(i64) -> u32) -> Option<[Option<f64>; 24]> {
-    if step == 0 || step > 3600 {
-        return None;
-    }
-    let mut sum = [(0.0f64, 0.0f64); 24];
-    feed_by_hour(&mut sum, s, start, step, hour_of);
-    Some(sum.map(|(v, n)| (n > 0.0).then(|| v / n)))
+/// The means of [`feed_by_hour`]'s sums (None: no data).
+fn hour_means(sum: [(f64, f64); 24]) -> [Option<f64>; 24] {
+    sum.map(|(v, n)| (n > 0.0).then(|| v / n))
 }
 
 /// Cached hour-of-day lookup in a zone (`--tz`): reuses one conversion
@@ -730,20 +899,18 @@ struct EnergyAcc {
 
 impl EnergyAcc {
     /// Add buckets `0..nb` of `series`; `inputs` are the plan's series (the
-    /// samples of a bucket: the most-covered input).
+    /// time a bucket covers: that of its most-covered input).
     fn feed<S: Buckets>(&mut self, plan: &energy::WallPlan, series: &[S], inputs: &[usize], nb: usize, interval: u32, step: u32) {
         for i in 0..nb {
             let Some(wl) = plan.eval(|idx| series[idx].avg(i)) else { continue };
-            let n = inputs.iter().map(|&idx| series[idx].n(i)).max().unwrap_or(0);
-            if n <= 0 {
+            let covered = inputs.iter().map(|&idx| series[idx].secs(i, interval, step)).fold(0.0, f64::max);
+            if covered <= 0.0 {
                 continue;
             }
             self.es.method = Some(wl.method);
-            // rollup buckets count samples of the underlying interval
-            let covered = (n as f64 * interval as f64).min(step as f64);
             self.joules += wl.w * covered;
             self.es.covered_s += covered;
-            self.ws.push(wl.w);
+            self.ws.extend(std::iter::repeat_n(wl.w, width(covered, step)));
         }
     }
 
@@ -761,22 +928,12 @@ impl EnergyAcc {
     }
 }
 
-fn compute_energy_from(f: &RFrame, all_names: &[String], params: Params, interval: u32, step: u32) -> EnergyStats {
-    if f.series.is_empty() {
-        return EnergyStats::default();
-    }
-    let plan = energy::WallPlan::new(all_names, |nm| f.series.iter().position(|s| s.name == nm), params);
-    let inputs: Vec<usize> = (0..f.series.len()).collect();
-    let mut acc = EnergyAcc { ws: Vec::with_capacity(f.nb as usize), ..EnergyAcc::default() };
-    acc.feed(&plan, &f.series, &inputs, f.nb as usize, interval, step);
-    acc.finish()
-}
-
 /// What `summary` adds up while the slices of its query arrive.
 struct SummaryAcc<'a> {
     accs: Vec<SeriesAccum>,
     cpu_idx: Option<usize>,
-    cpu_n: f64,
+    /// seconds `cpu` has samples for
+    cpu_s: f64,
     nb_total: u64,
     hourly_idxs: [Option<usize>; 3],
     hour_sums: [[(f64, f64); 24]; 3],
@@ -793,15 +950,16 @@ impl SummaryAcc<'_> {
     fn feed<S: Buckets>(&mut self, series: &[S], f_start: i64, f_step: u32, nb: usize) {
         self.nb_total += nb as u64;
         for (acc, s) in self.accs.iter_mut().zip(series) {
-            acc.feed(s);
+            acc.feed(s, self.interval, f_step);
         }
         if let Some(ci) = self.cpu_idx {
-            self.cpu_n += series[ci].data().fold(0.0, |acc, (.., w)| acc + w);
+            let s = &series[ci];
+            self.cpu_s += (0..s.nb()).map(|i| s.secs(i, self.interval, f_step)).sum::<f64>();
         }
         if f_step > 0 && f_step <= 3600 {
             for (k, idx) in self.hourly_idxs.iter().enumerate() {
                 if let Some(si) = idx {
-                    feed_by_hour(&mut self.hour_sums[k], &series[*si], f_start, f_step, self.hour_of);
+                    feed_by_hour(&mut self.hour_sums[k], &series[*si], f_start, f_step, self.interval, self.hour_of);
                 }
             }
         }
@@ -818,6 +976,8 @@ struct Summary {
     start: i64,
     end: i64,
     step: u32,
+    /// a bucket is one sample, not a mean of several
+    fine: bool,
     tier: String,
     /// % of the range's `cpu` samples recorded (0 without `cpu`)
     coverage: f64,
@@ -831,34 +991,36 @@ struct Summary {
     tz: Zone,
 }
 
-pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: bool) -> io::Result<()> {
-    let mut src = Source::open(cfg, host)?;
-    let start_raw = parse_since_in(since, "7d", &src.zone())?;
-    let now = sys::now();
-    let s = compute_summary(&mut src, &cfg.thresholds, start_raw, now)?;
+pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, until: Option<&str>, metrics: Option<&str>, as_json: bool) -> io::Result<()> {
+    let mut src = Source::open_unlisted(cfg, host)?;
+    let (start, end) = range_in(since, "7d", until, &src.zone())?;
+    src.list_recorded(start, end)?;
+    let names = metrics.map(|m| src.metrics(m, start, end)).transpose()?;
+    let s = compute_summary(&mut src, &cfg.thresholds, names, start, end)?;
     write_out(&if as_json { summary_json(&s, &cfg.thresholds) } else { summary_text(&s) })
 }
 
-/// Statistics of every series from `start_raw` to `now`.
-fn compute_summary(src: &mut Source, thresholds: &[Threshold], start_raw: i64, now: i64) -> io::Result<Summary> {
-    let step = pick_step(src.step_floor(start_raw), now - start_raw, MAX_BUCKETS);
-    let start = start_raw - start_raw.rem_euclid(step as i64);
-    let wanted_names: Vec<String> = src.names.iter().filter(|n| wanted(n)).cloned().collect();
+/// Statistics of the series `names` (None: all but the per-core ones) from
+/// `start_raw` to `end`.
+fn compute_summary(src: &mut Source, thresholds: &[Threshold], names: Option<Vec<String>>, start_raw: i64, end: i64) -> io::Result<Summary> {
+    let (start, step) = src.grid(start_raw, pick_step(src.interval, end - start_raw, MAX_BUCKETS))?;
+    let wanted_names: Vec<String> = names.unwrap_or_else(|| src.names.iter().filter(|n| wanted(n)).cloned().collect());
     let energy_inputs = energy::inputs(&src.names);
     let mut query_names: Vec<&str> = wanted_names.iter().map(String::as_str).collect();
-    for inp in &energy_inputs {
+    // what the coverage and the energy are read from, also when not shown
+    let cpu = src.names.iter().find(|n| *n == "cpu").cloned();
+    for inp in cpu.iter().chain(&energy_inputs) {
         if !query_names.contains(&inp.as_str()) {
             query_names.push(inp.as_str());
         }
     }
     let interval = src.interval;
-    let wanted_count = wanted_names.len();
     let hour_cache = LocalHourCache::new_in(src.zone());
     let hour_of = |t: i64| hour_cache.hour(t);
     let params = src.params();
     let all_names = src.names.clone();
 
-    let est_nb = (now.saturating_sub(start).max(0) as u64).div_ceil(step.max(1) as u64).min(MAX_BUCKETS as u64) as usize;
+    let est_nb = (end.saturating_sub(start).max(0) as u64).div_ceil(step as u64).min(MAX_BUCKETS as u64) as usize;
     let accs: Vec<SeriesAccum> = wanted_names
         .iter()
         .map(|n| {
@@ -871,8 +1033,8 @@ fn compute_summary(src: &mut Source, thresholds: &[Threshold], start_raw: i64, n
     let wall_plan = (!energy_idxs.is_empty()).then(|| energy::WallPlan::new(&all_names, |nm| query_names.iter().position(|&q| q == nm), params));
     let mut acc = SummaryAcc {
         accs,
-        cpu_idx: wanted_names.iter().position(|n| n == "cpu"),
-        cpu_n: 0.0,
+        cpu_idx: query_names.iter().position(|n| *n == "cpu"),
+        cpu_s: 0.0,
         nb_total: 0,
         hourly_idxs: std::array::from_fn(|k| wanted_names.iter().position(|n| n == HOURLY[k])),
         hour_sums: [[(0.0, 0.0); 24]; 3],
@@ -885,79 +1047,39 @@ fn compute_summary(src: &mut Source, thresholds: &[Threshold], start_raw: i64, n
     };
 
     let mut tier = String::new();
-    let sliced = if !src.is_remote() {
+    if !src.is_remote() {
         // Keep the reusable QueryResult L3-resident (~4-10 MB) and skip RFrame/Bucket conversion.
         let max_slice = (327_680 / query_names.len().max(1)).clamp(256, 4096);
-        tier = query_local_sliced(src, &query_names, start, now, step, max_slice, |res| {
+        tier = query_local_sliced(src, &query_names, start, end, step, max_slice, |res| {
             acc.feed(&res.series, res.start, res.step, res.nb);
             Ok(())
         })?;
-        true
     } else {
-        query_time_sliced(src, &query_names, start, now, step, |f| {
+        query_time_sliced(src, &query_names, start, end, step, |f| {
             acc.feed(&f.series, f.start, f.step, f.nb as usize);
             tier = f.tier;
             Ok(())
-        })?
-    };
+        })?;
+    }
 
-    let (stats, coverage, hours, es) = if sliced {
-        let stats: Vec<Stats> = std::mem::take(&mut acc.accs).into_iter().filter_map(SeriesAccum::finish).collect();
-        let coverage = if acc.cpu_idx.is_some() { coverage_pct(acc.cpu_n, step, interval, acc.nb_total) } else { 0.0 };
-        let mut hours = Vec::new();
-        if step > 0 && step <= 3600 {
-            for (k, idx) in acc.hourly_idxs.iter().enumerate() {
-                if idx.is_some() {
-                    hours.push((HOURLY[k], acc.hour_sums[k].map(|(v, n)| (n > 0.0).then(|| v / n))));
-                }
+    let stats: Vec<Stats> = std::mem::take(&mut acc.accs).into_iter().filter_map(SeriesAccum::finish).collect();
+    let coverage = if acc.cpu_idx.is_some() { coverage_pct(acc.cpu_s, step, acc.nb_total) } else { 0.0 };
+    let mut hours = Vec::new();
+    // (buckets over an hour cannot be split by hour)
+    if step <= 3600 {
+        for (k, idx) in acc.hourly_idxs.iter().enumerate() {
+            if idx.is_some() {
+                hours.push((HOURLY[k], hour_means(acc.hour_sums[k])));
             }
         }
-        (stats, coverage, hours, std::mem::take(&mut acc.energy).finish())
-    } else {
-        // Rare fallback: remote daemon query spanning across a retention boundary.
-        let mut stats = Vec::with_capacity(wanted_count);
-        let mut coverage = 0.0;
-        let mut hours: Vec<(&'static str, [Option<f64>; 24])> = Vec::new();
-        let mut nb_fb = 0u32;
-        let mut energy_series: Vec<Option<RSeries>> = (0..energy_inputs.len()).map(|_| None).collect();
-        let mut seen = 0usize;
-        query_batched(src, &query_names, start, now, step, |f| {
-            tier = f.tier;
-            nb_fb = f.nb;
-            let f_start = f.start;
-            let f_step = f.step;
-            for s in f.series {
-                let is_wanted = seen < wanted_count;
-                seen += 1;
-                if is_wanted {
-                    if s.name == "cpu" {
-                        let n = s.buckets.iter().filter(|b| b.n > 0).fold(0.0, |acc, b| acc + b.n as f64);
-                        coverage = coverage_pct(n, step, interval, nb_fb as u64);
-                    }
-                    if let Some(st) = compute_stats(&s, thresholds) {
-                        stats.push(st);
-                    }
-                    if let Some(k) = HOURLY.iter().position(|h| *h == s.name)
-                        && let Some(hs) = by_hour(&s, f_start, f_step, &hour_of)
-                    {
-                        hours.push((HOURLY[k], hs));
-                    }
-                }
-                if let Some(pos) = energy_inputs.iter().position(|e| e == &s.name) {
-                    energy_series[pos] = Some(s);
-                }
-            }
-        })?;
-        hours.sort_by_key(|(n, _)| HOURLY.iter().position(|h| h == n));
-        let ef = RFrame::new(start, step, nb_fb, tier.clone(), energy_series.into_iter().flatten().collect());
-        let es = compute_energy_from(&ef, &all_names, params, interval, step);
-        (stats, coverage, hours, es)
-    };
+    }
+    let es = std::mem::take(&mut acc.energy).finish();
     Ok(Summary {
         label: src.label.clone(),
         start,
-        end: now,
+        end,
         step,
+        fine: step <= interval,
         tier,
         coverage,
         stats,
@@ -971,7 +1093,7 @@ fn compute_summary(src: &mut Source, thresholds: &[Threshold], start_raw: i64, n
 
 /// `summary --json`: `thresholds` are the [thresholds] entries in effect.
 fn summary_json(s: &Summary, thresholds: &[Threshold]) -> String {
-    let Summary { label, start, end, step, tier, coverage, stats, energy: es, hours, price, currency: cur, tz } = s;
+    let Summary { label, start, end, step, fine: _, tier, coverage, stats, energy: es, hours, price, currency: cur, tz } = s;
     let price = *price;
     let mut o = String::new();
     let _ = write!(
@@ -998,6 +1120,8 @@ fn summary_json(s: &Summary, thresholds: &[Threshold]) -> String {
         json_num(&mut o, s.thr);
         o.push_str(",\"above_pct\":");
         json_num(&mut o, s.above);
+        o.push_str(",\"above_max_pct\":");
+        json_num(&mut o, s.above_max);
         o.push('}');
     }
     o.push_str("],\"energy\":{\"kwh\":");
@@ -1046,7 +1170,7 @@ fn summary_json(s: &Summary, thresholds: &[Threshold]) -> String {
 
 /// `summary` as text.
 fn summary_text(s: &Summary) -> String {
-    let Summary { label, start, end, step, tier, coverage, stats, energy: es, hours, price, currency: cur, tz } = s;
+    let Summary { label, start, end, step, fine, tier, coverage, stats, energy: es, hours, price, currency: cur, tz } = s;
     let price = *price;
     let mut o = String::new();
     let zone = if matches!(tz, Zone::Local) { String::new() } else { format!(" ({})", tz.label()) };
@@ -1054,10 +1178,17 @@ fn summary_text(s: &Summary) -> String {
     let _ = writeln!(o, "{:<18} {:>6} {:>9} {:>9} {:>9} {:>9} {:>9}  time above", "series", "unit", "avg", "p5", "p50", "p95", "max");
     for s in stats {
         let above = match (s.above, s.thr) {
-            (Some(p), Some(t)) => format!("{p:>5.1}% >{t}"),
+            (Some(p), Some(t)) => match s.above_max {
+                // its peaks were averaged away: how much it can be at most
+                Some(m) if format!("{m:.1}") != format!("{p:.1}") => format!("{p:>5.1}% >{t}  (at most {m:.1}%)"),
+                _ => format!("{p:>5.1}% >{t}"),
+            },
             _ => String::new(),
         };
         let _ = writeln!(o, "{:<18} {:>6} {:>9.1} {:>9.1} {:>9.1} {:>9.1} {:>9.1}  {above}", s.name, s.unit, s.avg, s.p5, s.p50, s.p95, s.max);
+    }
+    if !fine {
+        let _ = writeln!(o, "(p5, p50, p95 and time above are of {step}-second means)");
     }
     o.push('\n');
     match es.method {
@@ -1306,38 +1437,94 @@ fn fill_slab<S: Buckets>(series: &[S], snb: usize, n_export: usize, slab: &mut V
     }
 }
 
-pub fn export_csv(
-    cfg: &Config,
-    host: Option<&str>,
-    since: Option<&str>,
-    until: Option<&str>,
-    step_arg: Option<&str>,
-    metrics: Option<&str>,
-    with_wall: bool,
-) -> io::Result<()> {
-    let mut src = Source::open(cfg, host)?;
-    let zone = src.zone();
-    let start_raw = parse_since_in(since, "1d", &zone)?;
-    let end = match until {
-        Some(u) => parse_time_in(u, sys::now(), &zone).ok_or_else(|| bad_args(format!("bad --until '{u}' (use 7d, 12h, 30m or YYYY-MM-DD[ HH:MM])")))?,
-        None => sys::now(),
+/// How `bedside export` writes its rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Csv,
+    /// one document: the range, the series and the rows
+    Json,
+    /// one JSON object a line, as `Json`'s rows
+    Ndjson,
+    /// the newest value of each series, for node_exporter's textfile
+    /// collector
+    Prom,
+}
+
+/// The options of `bedside export`.
+#[derive(Clone, Copy, Debug)]
+pub struct ExportArgs<'a> {
+    pub since: Option<&'a str>,
+    pub until: Option<&'a str>,
+    pub step: Option<&'a str>,
+    pub metrics: Option<&'a str>,
+    pub wall: bool,
+    pub format: Format,
+}
+
+pub fn export(cfg: &Config, host: Option<&str>, a: ExportArgs) -> io::Result<()> {
+    if a.format == Format::Prom && (a.since.is_some() || a.until.is_some() || a.step.is_some()) {
+        return Err(bad_args("--prom writes the newest values: --since, --until and --step do not apply".into()));
+    }
+    let mut src = Source::open_unlisted(cfg, host)?;
+    if a.format == Format::Prom {
+        src.list_live()?;
+        let text = prometheus(&mut src, a.metrics, a.wall, sys::now())?;
+        return write_out(&text);
+    }
+    let (start_raw, end) = range_in(a.since, "1d", a.until, &src.zone())?;
+    src.list_recorded(start_raw, end)?;
+    let names = match a.metrics {
+        Some(m) => src.metrics(m, start_raw, end)?,
+        None => src.names.iter().filter(|n| wanted(n)).cloned().collect(),
     };
-    // the store cannot hold times outside ±2^62 s; refusing them here keeps
-    // the bucket arithmetic below from overflowing
-    if !sys::sane_time(start_raw) || !sys::sane_time(end) {
-        return Err(bad_args("--since or --until is out of range".into()));
-    }
-    if end <= start_raw {
-        return Err(bad_args("--until must be later than --since".into()));
-    }
-    let plan = export_plan(&src.names, src.step_floor(start_raw), start_raw, end, step_arg, metrics, with_wall)?;
+    let (start, step) = export_grid(&mut src, start_raw, end, a.step)?;
+    let plan = export_plan(&src.names, names, start, end, step, a.wall)?;
     let params = src.params();
     let mut so = io::stdout().lock();
-    let r = export_rows(&mut src, &plan, params, &mut |b| so.write_all(b)).and_then(|_| so.flush());
+    let r = export_rows(&mut src, &plan, a.format, params, &mut |b| so.write_all(b)).and_then(|_| so.flush());
     match r {
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         r => r,
     }
+}
+
+/// Rows `export` writes at most: what one query may hold.
+const MAX_ROWS: i64 = proto::MAX_BUCKETS as i64;
+
+/// The first bucket and the step of an export: the finest the range allows
+/// without `--step`; a `--step` as given, or what is stored when that is
+/// coarser (said on stderr), and refused when it makes too many rows.
+fn export_grid(src: &mut Source, start_raw: i64, end: i64, step_arg: Option<&str>) -> io::Result<(i64, u32)> {
+    let span = end - start_raw;
+    let Some(arg) = step_arg else {
+        return src.grid(start_raw, pick_step(src.interval, span, MAX_ROWS - 1));
+    };
+    let asked = parse_step(arg).map_err(bad_args)?;
+    // an answer to buckets finer than the slots has the same rows
+    let step = asked.max(src.interval).max(src.slot(start_raw - start_raw.rem_euclid(asked as i64), asked)?);
+    check_rows(arg, step, src.interval, span).map_err(bad_args)?;
+    if step > asked {
+        elog!("--step {arg}: the history from {} on has one value every {step} s, so the rows are that far apart", fmt_in(&src.zone(), start_raw));
+    }
+    Ok((start_raw - start_raw.rem_euclid(step as i64), step))
+}
+
+/// `--step`: a duration of a second or more.
+fn parse_step(s: &str) -> Result<u32, String> {
+    let v = sys::parse_duration(s).and_then(|v| u32::try_from(v).ok()).filter(|&v| v > 0);
+    v.ok_or_else(|| format!("bad --step '{s}' (use a duration such as 10s, 1m or 1h)"))
+}
+
+/// Refuse a step that makes more than [`MAX_ROWS`] rows of `span` seconds,
+/// naming the smallest one that does not.
+fn check_rows(arg: &str, step: u32, interval: u32, span: i64) -> Result<(), String> {
+    // (aligning the start down to a bucket adds up to one row)
+    let rows = |step: i64| span / step + 2;
+    if rows(step as i64) <= MAX_ROWS {
+        return Ok(());
+    }
+    let least = (span as u64 / (MAX_ROWS as u64 - 1) + 1).next_multiple_of(interval.max(1) as u64);
+    Err(format!("--step {arg} makes {} rows of that range, more than the {MAX_ROWS} one export writes: use --step {least}s or more", rows(step as i64) - 1))
 }
 
 /// What `bedside export` writes: the bucket grid and the columns.
@@ -1347,250 +1534,176 @@ struct ExportPlan {
     start: i64,
     end: i64,
     step: u32,
-    nb: usize,
     /// the exported columns
     names: Vec<String>,
-    /// the series the wall estimate reads (empty without `--wall`)
-    energy_inputs: Vec<String>,
-    /// `names`, then the energy inputs not among them
+    /// `names`, then the series only the wall estimate reads (`--wall`)
     query_names: Vec<String>,
     /// a `wall_w` column: `--wall` and the host has power inputs
     has_wall: bool,
 }
 
-/// The export of `[start_raw, end)` from a host with series `all_names`
-/// sampled every `interval` s: a `--step` (at least the interval, and at
-/// most 200 000 rows) and the columns.
-fn export_plan(
-    all_names: &[String],
-    interval: u32,
-    start_raw: i64,
-    end: i64,
-    step_arg: Option<&str>,
-    metrics: Option<&str>,
-    with_wall: bool,
-) -> io::Result<ExportPlan> {
-    let span = end - start_raw;
-    let mut step = match step_arg {
-        Some(s) => {
-            let bad = || bad_args(format!("bad --step '{s}' (use a duration such as 10s, 1m or 1h)"));
-            let v = sys::parse_duration(s).ok_or_else(bad)?;
-            u32::try_from(v).map_err(|_| bad())?.max(1)
-        }
-        None => pick_step(interval, span, 200_000),
-    };
-    step = step.max(interval);
-    if span / step as i64 > 200_000 {
-        step = pick_step(interval, span, 200_000);
-    }
-    let start = start_raw - start_raw.rem_euclid(step as i64);
+/// The export of `names` over `[start, end)` in buckets of `step` from a
+/// host with series `all_names`.
+fn export_plan(all_names: &[String], names: Vec<String>, start: i64, end: i64, step: u32, with_wall: bool) -> io::Result<ExportPlan> {
     // before the columns are allocated (daemon or not)
     proto::check_query::<&str>(start, end, step, &[]).map_err(io::Error::other)?;
-    let names: Vec<String> = match metrics {
-        // names, or globs (`g0.*`, `stall.*`) over the series the host has
-        Some(list) => expand_metrics(list, all_names),
-        None => all_names.iter().filter(|n| wanted(n)).cloned().collect(),
-    };
-    let nb = (end - start + step as i64 - 1).div_euclid(step as i64) as usize;
     let energy_inputs = if with_wall { energy::inputs(all_names) } else { Vec::new() };
-    let has_wall = with_wall && !energy_inputs.is_empty();
     let mut query_names = names.clone();
     for inp in &energy_inputs {
         if !query_names.contains(inp) {
             query_names.push(inp.clone());
         }
     }
-    Ok(ExportPlan { start, end, step, nb, names, energy_inputs, query_names, has_wall })
+    Ok(ExportPlan { start, end, step, names, query_names, has_wall: !energy_inputs.is_empty() })
 }
 
-/// The CSV text of `plan`, handed to `sink` in pieces of about 64 KiB.
-fn export_rows(src: &mut Source, plan: &ExportPlan, params: Params, sink: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
-    let ExportPlan { start, end, step, nb, ref names, ref energy_inputs, ref query_names, has_wall } = *plan;
+/// A CSV field: quoted when it holds a comma, a quote or a line break (a
+/// filesystem's label can).
+fn csv_field(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains([',', '"', '\n', '\r']) { format!("\"{}\"", s.replace('"', "\"\"")).into() } else { s.into() }
+}
+
+/// The rows of `plan` as `format` (not `Prom`), handed to `sink` in pieces
+/// of about 64 KiB.
+fn export_rows(src: &mut Source, plan: &ExportPlan, format: Format, params: Params, sink: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+    let ExportPlan { start, end, step, ref names, ref query_names, has_wall } = *plan;
     let query_names: Vec<&str> = query_names.iter().map(String::as_str).collect();
     let n_export = names.len();
     let all_names = src.names.clone();
     let wall_plan = has_wall.then(|| energy::WallPlan::new(&all_names, |nm| query_names.iter().position(|&q| q == nm), params));
+    let csv = format == Format::Csv;
 
     let mut out: Vec<u8> = Vec::with_capacity(128 * 1024);
-    let mut cached_min: i64 = i64::MIN;
-    let mut min_prefix = Vec::with_capacity(20);
-    let mut min_ok = false;
-
     // ISO 8601 with the offset, in the zone shown (`--tz`)
     let zone = src.zone();
-    let mut offset = String::new();
-    let mut write_ts = |out: &mut Vec<u8>, t: i64| {
-        let min_key = t.div_euclid(60);
-        let sec = (t - min_key * 60) as u32;
-        if min_key != cached_min || !min_ok {
-            let tm = zone.civil(t);
-            // "+05:30" ("Z" never: the offset is always written)
-            let iso = zone.iso(t);
-            offset.clear();
-            offset.push_str(&iso[19..]);
-            min_prefix.clear();
-            push_4d(&mut min_prefix, tm.year);
-            min_prefix.push(b'-');
-            push_2d(&mut min_prefix, tm.mon);
-            min_prefix.push(b'-');
-            push_2d(&mut min_prefix, tm.mday);
-            min_prefix.push(b'T');
-            push_2d(&mut min_prefix, tm.hour);
-            min_prefix.push(b':');
-            push_2d(&mut min_prefix, tm.min);
-            min_prefix.push(b':');
-            cached_min = min_key;
-            min_ok = tm.sec == sec;
-            out.extend_from_slice(&min_prefix);
-            push_2d(out, tm.sec);
-        } else {
-            out.extend_from_slice(&min_prefix);
-            push_2d(out, sec);
-        }
-        out.extend_from_slice(offset.as_bytes());
-        out.push(b',');
-        push_i64(out, t);
+    let mut clock = MinuteClock::new(zone.clone());
+    let mut write_iso = |out: &mut Vec<u8>, t: i64| {
+        let tm = clock.at(t);
+        push_4d(out, tm.year);
+        out.push(b'-');
+        push_2d(out, tm.mon);
+        out.push(b'-');
+        push_2d(out, tm.mday);
+        out.push(b'T');
+        push_2d(out, tm.hour);
+        out.push(b':');
+        push_2d(out, tm.min);
+        out.push(b':');
+        push_2d(out, tm.sec);
+        // "+05:30" ("Z" never: the offset is always written)
+        out.extend_from_slice(clock.offset().as_bytes());
     };
 
-    out.extend_from_slice(b"time,unix");
-    for n in names {
-        out.push(b',');
-        out.extend_from_slice(n.as_bytes());
+    match format {
+        Format::Json => {
+            let _ = write!(
+                out,
+                "{{\"host\":{},\"start\":{start},\"end\":{end},\"step\":{step},\"tz\":{},\"series\":[",
+                json::quote(&src.label),
+                json::quote(&zone.label())
+            );
+            for (i, n) in names.iter().enumerate() {
+                let sep = if i > 0 { "," } else { "" };
+                let _ = write!(out, "{sep}{{\"name\":{},\"unit\":{}}}", json::quote(n), json::quote(unit_suffix(unit_of(n))));
+            }
+            out.extend_from_slice(b"],\"rows\":[");
+        }
+        Format::Csv => {
+            out.extend_from_slice(b"time,unix");
+            for n in names {
+                out.push(b',');
+                out.extend_from_slice(csv_field(n).as_bytes());
+            }
+            if has_wall {
+                out.extend_from_slice(b",wall_w");
+            }
+            out.push(b'\n');
+        }
+        Format::Ndjson | Format::Prom => {}
     }
-    if has_wall {
-        out.extend_from_slice(b",wall_w");
-    }
-    out.push(b'\n');
+    // what stands before each value: a comma, and in JSON the key
+    let keys: Vec<String> = names.iter().map(|n| if csv { ",".into() } else { format!(",{}:", json::quote(n)) }).collect();
+    let none: &[u8] = if csv { b"" } else { b"null" };
 
     // Compact L3-resident 4-byte i32 slab (n_query x slice_nb) + per-row presence
-    // bitmap so the CSV row loop avoids 16-byte Bucket/32-byte Agg cache strides.
+    // bitmap so the row loop avoids 16-byte Bucket/32-byte Agg cache strides.
     let mut slab: Vec<i32> = Vec::new();
     let mut scales: Vec<u32> = vec![1; query_names.len()];
     let mut has_row: Vec<u8> = Vec::new();
+    let mut first = true;
 
-    let emit_slab = |so: &mut dyn FnMut(&[u8]) -> io::Result<()>,
-                     out: &mut Vec<u8>,
-                     write_ts: &mut dyn FnMut(&mut Vec<u8>, i64),
-                     slab: &[i32],
-                     scales: &[u32],
-                     has_row: &[u8],
-                     slice_start: i64,
-                     slice_step: i64,
-                     snb: usize|
-     -> io::Result<()> {
+    let mut emit_slab = |out: &mut Vec<u8>, slab: &[i32], scales: &[u32], has_row: &[u8], slice_start: i64, snb: usize| -> io::Result<()> {
         for (i, &present) in has_row.iter().enumerate().take(snb) {
             if present == 0 {
                 continue;
             }
             out.reserve(n_export * 12 + 64);
-            write_ts(out, slice_start + i as i64 * slice_step);
-            for si in 0..n_export {
+            let t = slice_start + i as i64 * step as i64;
+            if csv {
+                write_iso(out, t);
                 out.push(b',');
+            } else {
+                if format == Format::Json {
+                    out.extend_from_slice(if first { b"\n" } else { b",\n" });
+                }
+                out.extend_from_slice(b"{\"time\":\"");
+                write_iso(out, t);
+                out.extend_from_slice(b"\",\"unix\":");
+            }
+            first = false;
+            push_i64(out, t);
+            for (si, key) in keys.iter().enumerate() {
+                out.extend_from_slice(key.as_bytes());
                 let v = slab[si * snb + i];
                 if v != proto::NONE {
                     push_scaled(out, v, scales[si]);
+                } else {
+                    out.extend_from_slice(none);
                 }
             }
             if let Some(plan) = &wall_plan {
-                out.push(b',');
-                if let Some(w) = plan.eval(|idx| {
+                out.extend_from_slice(if csv { b"," } else { b",\"wall_w\":" });
+                let w = plan.eval(|idx| {
                     let v = slab[idx * snb + i];
                     (v != proto::NONE).then(|| v as f64 / scales[idx] as f64)
-                }) {
-                    let _ = write!(out, "{:.1}", w.w);
+                });
+                match w {
+                    Some(w) => {
+                        let _ = write!(out, "{:.1}", w.w);
+                    }
+                    None => out.extend_from_slice(none),
                 }
             }
-            out.push(b'\n');
+            if !csv {
+                out.push(b'}');
+            }
+            if format != Format::Json {
+                out.push(b'\n');
+            }
             if out.len() >= 65536 {
-                so(out)?;
+                sink(out)?;
                 out.clear();
             }
         }
         Ok(())
     };
 
-    let sliced = if !src.is_remote() {
+    if !src.is_remote() {
         // 1 chunk (3600 buckets = ~10 MB QueryResult + 1.3 MB i32 slab) stays L3-resident.
         let max_slice = (327_680 / query_names.len().max(1)).clamp(256, 3600);
         query_local_sliced(src, &query_names, start, end, step, max_slice, |res| {
-            let snb = res.nb;
-            if snb == 0 || n_export == 0 {
-                return Ok(());
-            }
-            fill_slab(&res.series, snb, n_export, &mut slab, &mut scales, &mut has_row);
-            emit_slab(sink, &mut out, &mut write_ts, &slab, &scales, &has_row, res.start, res.step as i64, snb)
+            fill_slab(&res.series, res.nb, n_export, &mut slab, &mut scales, &mut has_row);
+            emit_slab(&mut out, &slab, &scales, &has_row, res.start, res.nb)
         })?;
-        true
     } else {
         query_time_sliced(src, &query_names, start, end, step, |f| {
             let snb = f.nb as usize;
-            if snb == 0 || n_export == 0 {
-                return Ok(());
-            }
             fill_slab(&f.series, snb, n_export, &mut slab, &mut scales, &mut has_row);
-            emit_slab(sink, &mut out, &mut write_ts, &slab, &scales, &has_row, f.start, f.step as i64, snb)
-        })?
-    };
-
-    if !sliced {
-        // Rare fallback: remote daemon query spanning across a retention boundary.
-        let mut cols: Vec<(u32, Vec<i32>)> = Vec::with_capacity(n_export);
-        let mut wall_series_cols: Vec<Option<(u32, Vec<i32>)>> = (0..energy_inputs.len()).map(|_| None).collect();
-        let mut seen = 0usize;
-        query_batched(src, &query_names, start, end, step, |f| {
-            for s in f.series {
-                let scale = s.scale.max(1);
-                let mut col = vec![proto::NONE; nb];
-                for (dst, bk) in col.iter_mut().zip(&s.buckets) {
-                    if bk.n > 0 {
-                        *dst = bk.avg;
-                    }
-                }
-                if let Some(pos) = energy_inputs.iter().position(|e| e == &s.name) {
-                    if seen < n_export {
-                        wall_series_cols[pos] = Some((scale, col.clone()));
-                    } else {
-                        wall_series_cols[pos] = Some((scale, col));
-                        seen += 1;
-                        continue;
-                    }
-                }
-                if seen < n_export {
-                    cols.push((scale, col));
-                }
-                seen += 1;
-            }
+            emit_slab(&mut out, &slab, &scales, &has_row, f.start, snb)
         })?;
-        let fb_wall = has_wall.then(|| energy::WallPlan::new(&all_names, |nm| energy_inputs.iter().position(|e| e == nm), params));
-        for i in 0..nb {
-            if cols.iter().all(|(_, c)| c[i] == proto::NONE) {
-                continue;
-            }
-            let t = start + i as i64 * step as i64;
-            write_ts(&mut out, t);
-            for (scale, c) in &cols {
-                out.push(b',');
-                let v = c[i];
-                if v != proto::NONE {
-                    push_scaled(&mut out, v, *scale);
-                }
-            }
-            if let Some(plan) = &fb_wall {
-                out.push(b',');
-                if let Some(w) = plan.eval(|idx| {
-                    let (sc, v) = wall_series_cols[idx].as_ref()?;
-                    let x = v[i];
-                    (x != proto::NONE).then(|| x as f64 / *sc as f64)
-                }) {
-                    let _ = write!(out, "{:.1}", w.w);
-                }
-            }
-            out.push(b'\n');
-            if out.len() >= 65536 {
-                sink(&out)?;
-                out.clear();
-            }
-        }
+    }
+    if format == Format::Json {
+        out.extend_from_slice(b"\n]}\n");
     }
     if !out.is_empty() {
         sink(&out)?;
@@ -1598,7 +1711,146 @@ fn export_rows(src: &mut Source, plan: &ExportPlan, params: Params, sink: &mut d
     Ok(())
 }
 
+/// How far back `--prom` looks for a series' newest value: past the
+/// slowest series (30 s and 60 s apart), and short enough that a stopped
+/// daemon's last values are not given as current.
+const PROM_WINDOW: i64 = 120;
+
+/// The newest value of each series in Prometheus' text format, for
+/// node_exporter's textfile collector (which takes no timestamps).
+fn prometheus(src: &mut Source, metrics: Option<&str>, with_wall: bool, now: i64) -> io::Result<String> {
+    let step = src.interval.max(1);
+    let end = now - now.rem_euclid(step as i64) + step as i64;
+    let start = end - PROM_WINDOW.max(3 * step as i64).div_euclid(step as i64) * step as i64;
+    let names = match metrics {
+        Some(m) => src.metrics(m, start, end)?,
+        None => src.names.iter().filter(|n| wanted(n)).cloned().collect(),
+    };
+    let plan = export_plan(&src.names, names, start, end, step, with_wall)?;
+    let query_names: Vec<&str> = plan.query_names.iter().map(String::as_str).collect();
+    // (bucket, value) of each series' newest sample
+    let mut last: Vec<Option<(i64, i32, u32)>> = vec![None; query_names.len()];
+    query_time_sliced(src, &query_names, start, end, step, |f| {
+        for (l, s) in last.iter_mut().zip(&f.series) {
+            if let Some((i, b)) = s.buckets.iter().enumerate().rev().find(|(_, b)| b.n > 0) {
+                *l = Some((f.start + i as i64 * f.step as i64, b.avg, s.scale.max(1)));
+            }
+        }
+        Ok(())
+    })?;
+    let Some(newest) = last[..plan.names.len()].iter().flatten().map(|l| l.0).max() else {
+        return Err(bad_args(format!("{}: no samples in the last {} s (is the daemon running? see bedside status)", src.label, end - start)));
+    };
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+    let host = esc(&src.get("host").map_or_else(sys::hostname, str::to_string));
+    let mut o: Vec<u8> = Vec::new();
+    o.extend_from_slice(b"# HELP bedside_series The newest value of a series bedside records (docs/PROTOCOL.md lists them).\n# TYPE bedside_series gauge\n");
+    for (n, l) in plan.names.iter().zip(&last) {
+        let Some((_, v, scale)) = *l else { continue };
+        let _ = write!(o, "bedside_series{{host=\"{host}\",series=\"{}\",unit=\"{}\"}} ", esc(n), esc(unit_suffix(unit_of(n))));
+        push_scaled(&mut o, v, scale);
+        o.push(b'\n');
+    }
+    if plan.has_wall {
+        let wall = energy::WallPlan::new(&src.names, |nm| query_names.iter().position(|&q| q == nm), src.params());
+        if let Some(w) = wall.eval(|i| last[i].map(|(_, v, scale)| v as f64 / scale as f64)) {
+            let _ = write!(
+                o,
+                "# HELP bedside_wall_watts Power at the wall, estimated.\n# TYPE bedside_wall_watts gauge\nbedside_wall_watts{{host=\"{host}\"}} {:.1}\n",
+                w.w
+            );
+        }
+    }
+    let _ = write!(
+        o,
+        "# HELP bedside_sample_time_seconds When the newest sample was taken (Unix time).\n# TYPE bedside_sample_time_seconds gauge\nbedside_sample_time_seconds{{host=\"{host}\"}} {newest}\n"
+    );
+    String::from_utf8(o).map_err(io::Error::other)
+}
+
 // ---------------------------------------------------------------- ports
+
+/// Err, in words, for a daemon from before there were marks.
+fn knows_marks(info: &str) -> io::Result<()> {
+    if proto::info::Info::parse(info.as_bytes()).has_cap(proto::info::CAP_MARKS) {
+        return Ok(());
+    }
+    Err(io::Error::new(io::ErrorKind::Unsupported, "the daemon is older than marks: update it, or restart it if it is updated"))
+}
+
+/// `bedside mark TEXT`: a note on now, kept by the local daemon (`w`).
+pub fn add_mark(cfg: &Config, text: Option<&str>) -> io::Result<()> {
+    let text = proto::marks::clean_text(text.unwrap_or(""));
+    if text.is_empty() {
+        return Err(bad_args("mark: say what to note (bedside mark \"new kernel\")".into()));
+    }
+    let mut src = Source::open_unlisted(cfg, None)?;
+    let Some(cn) = &mut src.conn else {
+        elog!("no daemon at {}: it keeps the marks", cfg.socket);
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "NoDaemon"));
+    };
+    knows_marks(&src.info)?;
+    let mut b = Vec::new();
+    proto::marks::add_frame(&mut b, &text);
+    cn.send(&b)?;
+    let got = proto::marks::parse(&cn.await_frame(resp::MARKS, proto::ms(5000))?)?;
+    write_out(&marks_text(&got.marks, &src.zone()))
+}
+
+/// `bedside marks`: the marks of a time range, from the daemon (`m`) or,
+/// when none runs here, from its file.
+pub fn marks(cfg: &Config, host: Option<&str>, since: Option<&str>, until: Option<&str>, as_json: bool) -> io::Result<()> {
+    let mut src = Source::open_unlisted(cfg, host)?;
+    let zone = src.zone();
+    let (start, mut end) = range_in(since, "7d", until, &zone)?;
+    if until.is_none() {
+        // one made this second, or by a clock a little ahead
+        end = end.saturating_add(60);
+    }
+    let list = if let Some(cn) = &mut src.conn {
+        knows_marks(&src.info)?;
+        let mut b = Vec::new();
+        proto::marks::request_frame(&mut b, start, end);
+        cn.send(&b)?;
+        proto::marks::parse(&cn.await_frame(resp::MARKS, proto::ms(5000))?)?.marks
+    } else if host.is_some() {
+        elog!("the collector's copy of a host has no marks");
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "NoDaemon"));
+    } else {
+        src.files_readable()?;
+        match crate::marks::read(&cfg.data_dir.join(crate::marks::FILE)) {
+            Ok((l, _)) => l.into_iter().filter(|m| m.overlaps(start, end)).collect(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        }
+    };
+    write_out(&if as_json { marks_json(&src.label, &list) } else { marks_text(&list, &zone) })
+}
+
+fn marks_text(list: &[proto::marks::Mark], z: &Zone) -> String {
+    let mut o = String::new();
+    for m in list {
+        let span = m.end.map_or(String::new(), |e| format!("until {} ", fmt_in(z, e)));
+        let _ = writeln!(o, "{}", format!("{}  {:<8} {span}{}", fmt_in(z, m.t), m.kind.name(), m.text).trim_end());
+    }
+    o
+}
+
+fn marks_json(host: &str, list: &[proto::marks::Mark]) -> String {
+    let mut o = String::from("{\"host\":");
+    json::write_str(&mut o, host);
+    o.push_str(",\"marks\":[");
+    for (i, m) in list.iter().enumerate() {
+        let end = m.end.map_or("null".to_string(), |e| e.to_string());
+        let _ = write!(o, "{}{{\"t\":{},\"end\":{end},\"kind\":", if i > 0 { "," } else { "" }, m.t);
+        json::write_str(&mut o, m.kind.name());
+        o.push_str(",\"text\":");
+        json::write_str(&mut o, &m.text);
+        o.push('}');
+    }
+    o.push_str("]}\n");
+    o
+}
 
 /// `bedside ports`: the listening TCP and UDP sockets and their processes,
 /// from the daemon (`t`), or read here when no daemon runs; with `env`
@@ -1865,28 +2117,33 @@ mod tests {
         ((t + off).rem_euclid(86400) / 3600) as u32
     }
 
+    /// A series' means by hour of day.
+    fn by_hour(s: &RSeries, start: i64, step: u32, hour_of: &dyn Fn(i64) -> u32) -> [Option<f64>; 24] {
+        let mut sum = [(0.0, 0.0); 24];
+        feed_by_hour(&mut sum, s, start, step, 1, hour_of);
+        hour_means(sum)
+    }
+
     #[test]
     fn hour_of_day_means_are_weighted_and_follow_dst() {
         // 15-minute buckets from 2026-03-08 00:00 EST across spring forward:
         // local 00, 01, then 03 (02:00 does not exist that night)
         let start = SPRING - 2 * 3600;
         let vals: Vec<Option<i32>> = (0..12).map(|i| Some(i / 4 * 100 + 10)).collect();
-        let hs = by_hour(&series_of("cpu", 10, &vals), start, 900, &ny_hour).unwrap();
+        let hs = by_hour(&series_of("cpu", 10, &vals), start, 900, &ny_hour);
         assert_eq!((hs[0], hs[1], hs[2], hs[3]), (Some(1.0), Some(11.0), None, Some(21.0)));
         // fall back: 01:00-02:00 local happens twice and both count for 01
         let start = FALL - 2 * 3600; // 00:00 EDT
         let vals: Vec<Option<i32>> = (0..3).map(|i| Some((i + 1) * 10)).collect();
-        let hs = by_hour(&series_of("load1", 100, &vals), start, 3600, &ny_hour).unwrap();
+        let hs = by_hour(&series_of("load1", 100, &vals), start, 3600, &ny_hour);
         assert_eq!(hs[0], Some(0.1));
         assert_eq!(hs[1], Some(0.25), "01 EDT (0.2) and 01 EST (0.3)");
         assert_eq!(hs[2], None);
         // weights: n samples per bucket; missing buckets are skipped
         let mut s = series_of("mem.used", 1, &[Some(1000), Some(4000), None]);
         s.buckets[1].n = 3;
-        let hs = by_hour(&s, SPRING + 3600 * 5, 60, &ny_hour).unwrap();
+        let hs = by_hour(&s, SPRING + 3600 * 5, 60, &ny_hour);
         assert_eq!(hs[ny_hour(SPRING + 3600 * 5) as usize], Some(3250.0));
-        // buckets wider than an hour cannot be split by hour
-        assert!(by_hour(&s, 0, 7200, &ny_hour).is_none());
     }
 
     /// The real conversion (localtime_r) across both 2026 New York changes,
@@ -1983,6 +2240,10 @@ mod tests {
         Config { data_dir: data.to_path_buf(), socket: data.join("no-daemon").to_string_lossy().into_owned(), interval: 1, ..Config::default() }
     }
 
+    fn args(since: Option<&str>) -> ExportArgs<'_> {
+        ExportArgs { since, until: None, step: None, metrics: None, wall: false, format: Format::Csv }
+    }
+
     /// Without storage and without a daemon there is no history to read:
     /// `summary` and `export` fail (they used to print empty reports, and
     /// `--metrics` read the chunk files).
@@ -1991,10 +2252,10 @@ mod tests {
     fn without_storage_offline_metrics_reports_fail() {
         let data = crate::store::TmpDir::new("report-nostore");
         let cfg = local_cfg(&data.0);
-        assert!(summary(&cfg, None, Some("1h"), false).is_err());
-        assert!(summary(&cfg, None, Some("1h"), true).is_err());
+        assert!(summary(&cfg, None, Some("1h"), None, None, false).is_err());
+        assert!(summary(&cfg, None, Some("1h"), None, None, true).is_err());
         for metrics in [None, Some("cpu"), Some("")] {
-            assert!(export_csv(&cfg, None, Some("1h"), None, None, metrics, false).is_err(), "{metrics:?}");
+            assert!(export(&cfg, None, ExportArgs { metrics, ..args(Some("1h")) }).is_err(), "{metrics:?}");
         }
         let mut src = Source::open(&cfg, None).unwrap();
         assert!(src.query(&["cpu"], 0, 60, 1).is_err());
@@ -2015,12 +2276,62 @@ mod tests {
         assert!(since_at("soon", now, &Zone::Local).unwrap_err().starts_with("bad --since"));
     }
 
+    /// RPT-8: a bucket covers the seconds its samples were taken for, not
+    /// its samples times today's interval.
+    #[test]
+    fn coverage_follows_the_interval_of_the_samples() {
+        // 60 samples of 1 s, read by a daemon that now samples every 5 s
+        let mut res = store::QueryResult::new(&["cpu"], 0, 120, 120, "raw");
+        res.add_raw_slots(0, 0, 1, std::iter::repeat_n(5, 60), 1);
+        assert_eq!(res.series[0].secs(0, 5, 120), 60.0);
+        let f = RFrame::from_result(&res);
+        assert_eq!(f.series[0].secs(0, 5, 120), 60.0);
+        // an older daemon does not say: its samples times its interval
+        let mut old = f.series[0].clone();
+        old.secs.clear();
+        assert_eq!(old.secs(0, 1, 120), 60.0);
+    }
+
+    /// Two hours at 300 s, then two at 1 s, read in buckets of 1 s by a
+    /// daemon that now samples every second: both halves count alike.
+    #[test]
+    fn a_shorter_interval_does_not_shrink_what_was_sampled_before() {
+        let mut res = store::QueryResult::new(&["cpu", "p.sys"], 0, 4 * 3600, 1, "raw");
+        for (si, (a, b)) in [(20, 90), (100, 200)].into_iter().enumerate() {
+            res.add_raw_slots(si, 0, 300, std::iter::repeat_n(a, 24), 1);
+            res.add_raw_slots(si, 7200, 1, std::iter::repeat_n(b, 7200), 1);
+        }
+        let names: Vec<String> = ["cpu", "p.sys"].map(String::from).to_vec();
+        let mut acc = SummaryAcc {
+            accs: names.iter().map(|n| SeriesAccum::new(n.clone(), &[])).collect(),
+            cpu_idx: Some(0),
+            cpu_s: 0.0,
+            nb_total: 0,
+            hourly_idxs: [None; 3],
+            hour_sums: [[(0.0, 0.0); 24]; 3],
+            wall_plan: Some(energy::WallPlan::new(&names, |nm| names.iter().position(|n| n == nm), energy::Params::default())),
+            energy_idxs: vec![1],
+            energy: EnergyAcc::default(),
+            interval: 1,
+            step: 1,
+            hour_of: &|_| 0,
+        };
+        acc.feed(&res.series, 0, 1, res.nb);
+        let es = std::mem::take(&mut acc.energy).finish();
+        assert!((es.kwh - 0.6).abs() < 1e-9 && es.covered_s == 14400.0, "{} {}", es.kwh, es.covered_s);
+        assert_eq!(es.idle_w, Some(100.0));
+        assert_eq!(coverage_pct(acc.cpu_s, 1, acc.nb_total), 100.0);
+        let cpu = acc.accs.remove(0).finish().unwrap();
+        assert!((cpu.avg - 55.0).abs() < 1e-9, "{}", cpu.avg);
+        assert_eq!((cpu.p5, cpu.p95), (20.0, 90.0));
+    }
+
     #[test]
     fn coverage_of_no_buckets_is_zero_not_nan() {
-        assert_eq!(coverage_pct(0.0, 60, 1, 0), 0.0);
-        assert_eq!(coverage_pct(5.0, 0, 1, 10), 0.0);
-        assert_eq!(coverage_pct(30.0, 60, 0, 1), 50.0);
-        assert_eq!(coverage_pct(30.0, 60, 2, 1), 100.0);
+        assert_eq!(coverage_pct(0.0, 60, 0), 0.0);
+        assert_eq!(coverage_pct(5.0, 0, 10), 0.0);
+        assert_eq!(coverage_pct(30.0, 60, 1), 50.0);
+        assert_eq!(coverage_pct(120.0, 60, 2), 100.0);
     }
 
     /// Every report that takes `--since` refuses one in the future, before
@@ -2032,10 +2343,10 @@ mod tests {
         for since in ["2099-01-01", "0s"] {
             let s = Some(since);
             for e in [
-                summary(&cfg, None, s, false).unwrap_err(),
-                summary(&cfg, None, s, true).unwrap_err(),
-                export_csv(&cfg, None, s, None, None, None, false).unwrap_err(),
-                export_csv(&cfg, None, s, Some("2099-02-01"), None, None, false).unwrap_err(),
+                summary(&cfg, None, s, None, None, false).unwrap_err(),
+                summary(&cfg, None, s, None, None, true).unwrap_err(),
+                export(&cfg, None, args(s)).unwrap_err(),
+                export(&cfg, None, ExportArgs { until: Some("2099-02-01"), ..args(s) }).unwrap_err(),
             ] {
                 assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{since}: {e}");
                 assert!(e.to_string().contains("not in the past"), "{since}: {e}");
@@ -2052,7 +2363,7 @@ mod tests {
         let cfg = local_cfg(&data.0);
         let mut src = Source::open(&cfg, None).unwrap();
         for (start, end) in [(hour + 7200, hour + 3600), (hour + 60, hour + 60)] {
-            let s = compute_summary(&mut src, &[], start, end).unwrap();
+            let s = compute_summary(&mut src, &[], None, start, end).unwrap();
             assert!(s.coverage.is_finite(), "{start}..{end}: {}", s.coverage);
             let text = summary_text(&s);
             assert!(!text.contains("NaN") && !text.contains("inf"), "{text}");
@@ -2067,7 +2378,7 @@ mod tests {
         let cfg = local_cfg(&data.0);
         let mut src = Source::open(&cfg, None).unwrap();
         let thr = [Threshold { pattern: "cpu".into(), limit: Some(50.0) }];
-        let s = compute_summary(&mut src, &thr, hour + 7, hour + 3600).unwrap();
+        let s = compute_summary(&mut src, &thr, None, hour + 7, hour + 3600).unwrap();
         // 1 s buckets: the start is not moved
         assert_eq!((s.start, s.end, s.step, s.tier.as_str()), (hour + 7, hour + 3600, 1, "raw"));
         let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
@@ -2112,30 +2423,314 @@ mod tests {
     }
 
     #[test]
-    fn export_plan_picks_step_start_and_columns() {
+    fn export_plan_picks_the_columns() {
         let names: Vec<String> = ["cpu", "c.0", "p.sys", "g0.pw", "mem.used"].iter().map(|s| s.to_string()).collect();
-        let p = export_plan(&names, 2, 1000, 4600, Some("1m"), None, false).unwrap();
-        assert_eq!((p.start, p.end, p.step, p.nb), (960, 4600, 60, 61));
-        assert_eq!(p.names, ["cpu", "p.sys", "g0.pw", "mem.used"]);
-        assert!(p.energy_inputs.is_empty() && !p.has_wall);
-        assert_eq!(p.query_names, p.names);
-        // a step under the interval is the interval; none: the finest under 200 000 rows
-        assert_eq!(export_plan(&names, 2, 1000, 4600, Some("1s"), None, false).unwrap().step, 2);
-        assert_eq!(export_plan(&names, 1, 0, 86400, None, None, false).unwrap().step, 1);
-        assert_eq!(export_plan(&names, 1, 0, 30 * 86400, None, None, false).unwrap().step, 13);
-        // too many rows for the step asked
-        assert_eq!(export_plan(&names, 1, 0, 30 * 86400, Some("1s"), None, false).unwrap().step, 13);
+        let pick = |l: &str| expand_metrics(l, &names);
+        let p = export_plan(&names, pick("cpu"), 960, 4600, 60, false).unwrap();
+        assert!(p.query_names == p.names && !p.has_wall);
         // --wall reads the power inputs, also when they are not exported
-        let p = export_plan(&names, 1, 0, 600, Some("1m"), Some("cpu,g0.*"), true).unwrap();
+        let p = export_plan(&names, pick("cpu,g0.*"), 0, 600, 60, true).unwrap();
         assert_eq!(p.names, ["cpu", "g0.pw"]);
-        assert_eq!(p.energy_inputs, ["p.sys", "g0.pw"]);
         assert_eq!(p.query_names, ["cpu", "g0.pw", "p.sys"]);
         assert!(p.has_wall);
         let no_power: Vec<String> = vec!["cpu".into()];
-        assert!(!export_plan(&no_power, 1, 0, 600, None, None, true).unwrap().has_wall);
-        for bad in ["1x", "-5s", "200000d"] {
-            assert!(export_plan(&names, 1, 0, 600, Some(bad), None, false).is_err(), "{bad}");
+        assert!(!export_plan(&no_power, no_power.clone(), 0, 600, 1, true).unwrap().has_wall);
+        for bad in ["1x", "-5s", "200000d", "0s", ""] {
+            assert!(parse_step(bad).is_err(), "{bad}");
         }
+        assert_eq!(parse_step("1m"), Ok(60));
+        assert_eq!((csv_field("fs.a,b.used"), csv_field("cpu"), csv_field("a\"b")), ("\"fs.a,b.used\"".into(), "cpu".into(), "\"a\"\"b\"".into()));
+    }
+
+    /// A --step that makes too many rows is refused, and the step it names
+    /// is the smallest that is not.
+    #[test]
+    fn a_step_with_too_many_rows_is_refused() {
+        for (span, interval) in [(3 * 86400, 1), (30 * 86400, 1), (30 * 86400, 2), (400_000, 2), (200_000, 1), (365 * 86400, 7)] {
+            let e = check_rows("1s", interval, interval, span).unwrap_err();
+            let least: u32 = e.split("use --step ").nth(1).unwrap().split('s').next().unwrap().parse().unwrap();
+            assert!(check_rows("", least, interval, span).is_ok(), "{span}: {e}");
+            assert!(check_rows("", least - interval, interval, span).is_err(), "{span}: {e}");
+            // and the query it makes is one the daemon takes, wherever it starts
+            let start = 1_790_000_000 + least as i64 - 1;
+            let start = start - start.rem_euclid(least as i64);
+            assert!(proto::check_query::<&str>(start, start + least as i64 - 1 + span, least, &[]).is_ok(), "{span}: {e}");
+        }
+        assert!(check_rows("1s", 1, 1, 86400).is_ok());
+    }
+
+    #[test]
+    fn whole_slots_round_up() {
+        assert_eq!([whole_slots(180, 900, 1), whole_slots(180, 60, 2), whole_slots(960, 900, 2), whole_slots(13, 2, 2)], [900, 180, 1800, 14]);
+        // samples further apart than the slots
+        assert_eq!([whole_slots(3660, 900, 3600), whole_slots(120, 60, 100)], [7200, 300]);
+    }
+
+    /// Three days of 2 s samples as only the rollups hold them, from
+    /// `t0` on: 100 W, and a cpu at 10 % but for one minute in fifteen at
+    /// 100 %. The config's tiers keep raw a day and 1m ten days.
+    #[cfg(feature = "storage")]
+    fn rolled_up(tag: &str, t0: i64) -> (crate::store::TmpDir, Config) {
+        let data = crate::store::TmpDir::new(tag);
+        let mut cfg = local_cfg(&data.0);
+        (cfg.interval, cfg.tiers.raw.interval) = (2, 2);
+        cfg.tiers.raw.retention = 86400;
+        cfg.tiers.m1.retention = 10 * 86400;
+        let mut scratch = crate::codec::Scratch::new();
+        let watts = vec![100i64; 1800];
+        let cpu: Vec<i64> = (0..1800).map(|i| if i % 450 < 30 { 1000 } else { 100 }).collect();
+        for h in 0..72 {
+            let raw = [store::RawSeries { name: "cpu", scale: 10, vals: &cpu }, store::RawSeries { name: "p.sys", scale: 1, vals: &watts }];
+            for t in cfg.tiers.rollups() {
+                store::rollup_into(&mut scratch, &data.0, &t, t0 + h * 3600, 2, &raw).unwrap();
+            }
+        }
+        (data, cfg)
+    }
+
+    /// The same three days of 100 W, read from the 1-minute and from the
+    /// 15-minute tier, are 7.2 kWh over 72 hours. (A 15-minute slot used to
+    /// count for one 3-minute bucket: 0.78 kWh where there were 3.02.)
+    #[cfg(feature = "storage")]
+    #[test]
+    fn energy_is_the_same_on_every_tier() {
+        let now = sys::now();
+        let t0 = now - now.rem_euclid(86400) - 6 * 86400;
+        let (_data, cfg) = rolled_up("report-tiers", t0);
+        let mut src = Source::open(&cfg, None).unwrap();
+        src.names = vec!["cpu".into(), "p.sys".into()];
+        let thr = [Threshold { pattern: "cpu".into(), limit: Some(90.0) }];
+        for (days, tier, step) in [(8, "1m", 60), (9, "1m", 60), (20, "15m", 900), (91, "15m", 900), (800, "15m", 1800)] {
+            let s = compute_summary(&mut src, &thr, None, now - days * 86400, now).unwrap();
+            assert_eq!((s.tier.as_str(), s.step), (tier, step), "{days} days");
+            assert!((s.energy.kwh - 7.2).abs() < 1e-6, "{days} days: {} kWh", s.energy.kwh);
+            assert!((s.energy.covered_s - 72.0 * 3600.0).abs() < 1e-6, "{days} days: {} s", s.energy.covered_s);
+            let want = 100.0 * 72.0 / 24.0 / days as f64;
+            assert!((s.coverage - want).abs() < 0.02 * want, "{days} days: {} %", s.coverage);
+            // the minute at 100 % is gone from the 15-minute means: the
+            // report says how much it can be, and what the means are of
+            let cpu = &s.stats[0];
+            let (above, most) = (cpu.above.unwrap(), cpu.above_max.unwrap());
+            if tier == "1m" {
+                assert!((above - 100.0 / 15.0).abs() < 0.01 && most == above, "{above} {most}");
+            } else {
+                assert_eq!((above, most), (0.0, 100.0));
+                assert!(summary_text(&s).contains("  0.0% >90  (at most 100.0%)"), "{}", summary_text(&s));
+            }
+            assert!(summary_text(&s).contains(&format!("are of {step}-second means)")));
+        }
+        // a range that ends in the past
+        let s = compute_summary(&mut src, &[], None, t0, t0 + 86400).unwrap();
+        assert!((s.energy.kwh - 2.4).abs() < 1e-6 && (s.coverage - 100.0).abs() < 1e-6, "{} {}", s.energy.kwh, s.coverage);
+        // some of the series: the coverage and the energy stay
+        let s = compute_summary(&mut src, &[], Some(vec!["p.sys".into()]), t0, t0 + 86400).unwrap();
+        assert_eq!((s.stats.len(), s.hours.len()), (1, 0));
+        assert!((s.energy.kwh - 2.4).abs() < 1e-6 && (s.coverage - 100.0).abs() < 1e-6);
+    }
+
+    /// Without --step an export's rows are whole slots; a finer --step than
+    /// what is stored becomes what is.
+    #[cfg(feature = "storage")]
+    #[test]
+    fn an_export_steps_by_what_is_stored() {
+        let now = sys::now();
+        let t0 = now - now.rem_euclid(86400) - 6 * 86400;
+        let (_data, cfg) = rolled_up("report-grid", t0);
+        let mut src = Source::open(&cfg, None).unwrap();
+        let mut grid = |days: i64, step| export_grid(&mut src, now - days * 86400, now, step).map(|g| g.1);
+        assert_eq!((grid(1, None).unwrap(), grid(5, None).unwrap(), grid(20, None).unwrap()), (60, 60, 900));
+        assert_eq!(grid(5, Some("10s")).unwrap(), 60);
+        assert_eq!(grid(5, Some("90s")).unwrap(), 90);
+        assert_eq!(grid(20, Some("1m")).unwrap(), 900);
+        assert!(grid(800, Some("1x")).is_err());
+    }
+
+    /// --metrics: a name with no series and no data is an error, one the
+    /// host no longer lists but has history of is not.
+    #[cfg(feature = "storage")]
+    #[test]
+    fn unknown_metrics_are_errors_unless_they_have_history() {
+        let (data, hour) = hour_of_data();
+        let cfg = local_cfg(&data.0);
+        let mut src = Source::open(&cfg, None).unwrap();
+        let (a, b) = (hour, hour + 3600);
+        assert_eq!(src.metrics("cpu,load*,c.*", a, b).unwrap(), ["cpu", "load1", "c.0"]);
+        let e = src.metrics("cpuu,cpu", a, b).unwrap_err().to_string();
+        assert!(e.contains("has no series 'cpuu' in that time"), "{e}");
+        assert!(src.metrics("", a, b).is_err() && src.metrics("nope.*", a, b).is_err());
+        assert_eq!(src.metrics("nope.*,cpu", a, b).unwrap(), ["cpu"], "a glob may match nothing on this host");
+        src.names.retain(|n| n != "load1");
+        assert_eq!(src.metrics("load1", a, b).unwrap(), ["load1"], "a device since removed");
+        assert!(src.metrics("load1", a - 7200, a - 3600).is_err());
+    }
+
+    /// A disk that was removed days ago is in no list of now, but in the
+    /// reports of the time it was there, by glob and by default.
+    #[cfg(feature = "storage")]
+    #[test]
+    fn a_removed_device_is_listed_for_its_time() {
+        let data = crate::store::TmpDir::new("report-gone");
+        let cfg = local_cfg(&data.0);
+        let now = sys::now();
+        let t0 = now - now.rem_euclid(3600) - 20 * 3600;
+        let mut scratch = crate::codec::Scratch::new();
+        let vals = vec![5i64; 3600];
+        let dir = store::tier_dir(&data.0, "raw");
+        sys::mkdirp(&dir).unwrap();
+        for h in 0..20 {
+            let names = if h < 10 { &["cpu", "d.old.u", "tok.cost"][..] } else { &["cpu"][..] };
+            let series = names.iter().map(|n| store::OwnedSeries { name: n.to_string(), scale: 1, vals: vals.clone() }).collect();
+            let hour = store::Hour { start: t0 + h * 3600, interval: 1, series };
+            std::fs::write(dir.join(store::chunk_name(hour.start)), hour.encode(&mut scratch).unwrap()).unwrap();
+        }
+        assert_eq!(Source::open(&cfg, None).unwrap().names, ["cpu"]);
+        let mut src = Source::open_unlisted(&cfg, None).unwrap();
+        src.list_recorded(t0 + 3600, now).unwrap();
+        assert_eq!(src.names, ["cpu", "d.old.u"]);
+        assert_eq!(src.metrics("d.*", t0 + 3600, now).unwrap(), ["d.old.u"]);
+        let s = compute_summary(&mut src, &[], None, t0 + 3600, now).unwrap();
+        assert_eq!(s.stats.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["cpu", "d.old.u"]);
+        // not for a time after it was gone
+        src.list_recorded(t0 + 12 * 3600, now).unwrap();
+        assert_eq!(src.names, ["cpu"]);
+        // where nothing was recorded, the names there were stay
+        src.list_recorded(t0 - 86400, t0 - 80000).unwrap();
+        assert_eq!(src.names, ["cpu"]);
+    }
+
+    /// A daemon with `names` in its caps is asked for those of the range,
+    /// on the one connection; another for its directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_daemon_names_the_series_of_the_range_if_it_can() {
+        use std::io::Read;
+        let dir = crate::store::TmpDir::new("report-names");
+        let sock = std::path::PathBuf::from(format!("/tmp/bsn-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        // the requests of each connection
+        let serve = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for info in ["host=new\nproto=4\ncaps=events,names\n", "host=old\nproto=4\n", "host=old\nproto=4\n"] {
+                let (mut c, _) = l.accept().unwrap();
+                let mut got = Vec::new();
+                loop {
+                    let mut head = [0u8; 5];
+                    if c.read_exact(&mut head).is_err() {
+                        break;
+                    }
+                    let mut p = vec![0u8; u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize - 1];
+                    c.read_exact(&mut p).unwrap();
+                    got.push(head[4] as char);
+                    let mut b = Vec::new();
+                    match head[4] {
+                        proto::auth::req::HELLO => proto::auth::challenge_frame(&mut b, proto::auth::Mode::Off, None),
+                        proto::req::INFO => proto::frame(&mut b, resp::INFO, info.as_bytes()),
+                        proto::req::NAMES => proto::names_frame(&mut b, &["cpu".into(), "d.old.u".into()]),
+                        _ => proto::frame(&mut b, resp::DIRECTORY, b"\x01\0\0\0\x01\0\x03\0cpu\x0a\0\0\0"),
+                    }
+                    c.write_all(&b).unwrap();
+                }
+                asked.push(got.into_iter().collect::<String>());
+            }
+            asked
+        });
+        let cfg = Config { socket: sock.to_string_lossy().into_owned(), ..local_cfg(&dir.0) };
+        for want in [&["cpu", "d.old.u"][..], &["cpu"][..]] {
+            let mut src = Source::open_unlisted(&cfg, None).unwrap();
+            src.list_recorded(1000, 2000).unwrap();
+            assert_eq!(src.names, want);
+        }
+        let _ = std::fs::remove_file(&sock);
+        assert_eq!(serve.join().unwrap(), ["air", "ais", "a"]);
+    }
+
+    #[cfg(feature = "storage")]
+    fn rows(src: &mut Source, plan: &ExportPlan, format: Format) -> String {
+        let mut out = Vec::new();
+        export_rows(src, plan, format, Params::default(), &mut |b| {
+            out.extend_from_slice(b);
+            Ok(())
+        })
+        .unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    /// The JSON forms carry the CSV's rows.
+    #[cfg(feature = "storage")]
+    #[test]
+    fn json_exports_are_json() {
+        let (data, hour) = hour_of_data();
+        let cfg = local_cfg(&data.0);
+        let mut src = Source::open(&cfg, None).unwrap();
+        let names = vec!["cpu".to_string(), "load1".into()];
+        let plan = export_plan(&src.names, names, hour + 3180, hour + 3600, 60, true).unwrap();
+        let lines = rows(&mut src, &plan, Format::Ndjson);
+        assert_eq!(lines.lines().count(), 7);
+        let first = json::parse(lines.lines().next().unwrap()).unwrap();
+        assert_eq!(first.get("time").and_then(json::Value::as_str), Some(Zone::Local.iso(hour + 3180).as_str()));
+        let num = |v: &json::Value, k: &str| v.get(k).and_then(json::Value::as_f64);
+        assert_eq!((num(&first, "unix"), num(&first, "cpu"), num(&first, "wall_w")), (Some((hour + 3180) as f64), Some(60.0), Some(100.0)));
+        assert!(lines.lines().nth(1).unwrap().contains("\"cpu\":null,\"load1\":2,"), "{lines}");
+        let doc = rows(&mut src, &plan, Format::Json);
+        let v = json::parse(&doc).unwrap();
+        assert_eq!(num(&v, "step"), Some(60.0));
+        assert_eq!(v.get("series").and_then(json::Value::as_arr).map(|a| a.len()), Some(2));
+        let got = v.get("rows").and_then(json::Value::as_arr).unwrap();
+        assert_eq!((got.len(), num(&got[0], "cpu")), (7, Some(60.0)));
+        // no rows: still a document
+        let empty = export_plan(&src.names, vec!["cpu".into()], hour - 7200, hour - 3600, 60, false).unwrap();
+        assert!(json::parse(&rows(&mut src, &empty, Format::Json)).unwrap().get("rows").and_then(json::Value::as_arr).unwrap().is_empty());
+    }
+
+    /// `--prom`: each series' newest value, not one that is too old.
+    #[cfg(feature = "storage")]
+    #[test]
+    fn prometheus_text_has_the_newest_values() {
+        let (data, hour) = hour_of_data();
+        let cfg = local_cfg(&data.0);
+        let mut src = Source::open(&cfg, None).unwrap();
+        src.info.push_str("host=a\"b\n");
+        let t = prometheus(&mut src, None, true, hour + 3599).unwrap();
+        assert!(t.contains("\nbedside_series{host=\"a\\\"b\",series=\"load1\",unit=\"\"} 2\n"), "{t}");
+        assert!(t.contains("series=\"p.sys\",unit=\"W\"} 100\n") && t.contains("bedside_wall_watts{host=\"a\\\"b\"} 100.0\n"), "{t}");
+        assert!(!t.contains("series=\"cpu\"") && !t.contains("c.0"), "cpu has had no value for 6 minutes: {t}");
+        assert!(t.ends_with(&format!("}} {}\n", hour + 3599)), "{t}");
+        assert!(prometheus(&mut src, None, false, hour + 8000).is_err(), "stale");
+        assert!(export(&cfg, None, ExportArgs { format: Format::Prom, ..args(Some("1h")) }).is_err());
+    }
+
+    #[test]
+    fn times_are_read_strictly_in_every_zone() {
+        let now = 1_800_000_000;
+        for z in [Zone::Local, Zone::Utc] {
+            for bad in ["2026-12-16 8:00", "2026-13-45", "2026-01-01xyz", "2026-02-30", "2026-12-16 08:00x", "", "2026", "x"] {
+                let r = parse_time_in(bad, now, &z);
+                assert!(r.is_none() || bad == "2026", "{bad}: {r:?}");
+            }
+            assert_eq!(parse_time_in("2w", now, &z), Some(now - 14 * 86400));
+        }
+        assert_eq!(parse_time_in("2026-12-16 08:00", now, &Zone::Utc), Some(1_797_408_000));
+        let t = parse_time_in("2026-12-16T08:00:05", now, &Zone::Local).unwrap();
+        assert_eq!(&Zone::Local.iso(t)[..19], "2026-12-16T08:00:05");
+        let e = since_at("2026-12-16 8:00", now, &Zone::Local).unwrap_err();
+        assert!(e.contains("2w, 3mo, 1y"), "{e}");
+    }
+
+    #[test]
+    fn text_from_a_daemon_loses_its_control_characters() {
+        assert_eq!(clean_info("host=a\u{1b}[2Jb\r\ncurrency=\u{9b}$\n"), "host=a [2Jb \ncurrency= $\n");
+        assert_eq!(clean_names(vec!["cpu".into(), "x\u{1b}]0;y".into()]), ["cpu"]);
+    }
+
+    #[test]
+    fn an_answer_to_another_query_is_refused() {
+        let frame = |start, step, nb: usize, name: &str| RFrame::new(start, step, nb as u32, "raw", vec![series_of(name, 1, &vec![None; nb])]);
+        assert!(check_answer(&frame(100, 10, 3, "cpu"), &["cpu"], 100, 125, 10).is_ok());
+        for f in [frame(i64::MAX, 10, 3, "cpu"), frame(100, u32::MAX, 3, "cpu"), frame(100, 10, 4, "cpu"), frame(100, 10, 3, "x")] {
+            assert!(check_answer(&f, &["cpu"], 100, 125, 10).is_err(), "{f:?}");
+        }
+        assert!(check_answer(&frame(100, 10, 3, "cpu"), &["cpu", "load1"], 100, 125, 10).is_err());
     }
 
     #[cfg(feature = "storage")]
@@ -2145,15 +2740,9 @@ mod tests {
         let cfg = local_cfg(&data.0);
         let mut src = Source::open(&cfg, None).unwrap();
         // the last minutes of cpu data and the minutes without it
-        let plan = export_plan(&src.names, src.interval, hour + 3180 + 30, hour + 3600, Some("1m"), Some("cpu,load*,nope"), true).unwrap();
-        assert_eq!((plan.start, plan.nb), (hour + 3180, 7));
-        let mut out = Vec::new();
-        export_rows(&mut src, &plan, Params::default(), &mut |b| {
-            out.extend_from_slice(b);
-            Ok(())
-        })
-        .unwrap();
-        let text = String::from_utf8(out).unwrap();
+        let names = expand_metrics("cpu,load*,nope", &src.names);
+        let plan = export_plan(&src.names, names, hour + 3180, hour + 3600, 60, true).unwrap();
+        let text = rows(&mut src, &plan, Format::Csv);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "time,unix,cpu,load1,nope,wall_w");
         assert_eq!(lines.len(), 8, "{text}");

@@ -114,6 +114,17 @@ fn parse_sgr_mouse(params: &[u8], fin: u8) -> Option<Mouse> {
     Some(Mouse::decode(v[0], v[1] as usize, v[2] as usize, fin == b'm'))
 }
 
+/// True when the bytes are mouse moves only, no button, wheel or key: such
+/// a redraw (the graph crosshair) can wait a few milliseconds.
+pub fn only_moves(mut b: &[u8]) -> bool {
+    let some = !b.is_empty();
+    while !b.is_empty() {
+        let (Key::Mouse(Mouse { ev: Ev::Move, .. }), n) = parse_key(b) else { return false };
+        b = &b[n..];
+    }
+    some
+}
+
 /// The next key in `b` (non-empty) and its length in bytes. Complete CSI and
 /// SS3 sequences are one key, so F2 (ESC O Q) is not ESC, O, Q; mouse
 /// reports are one key, so their coordinates are never read as keys.
@@ -425,7 +436,7 @@ impl GraphZones {
     }
 }
 
-/// A footer hint ("j jobs"); with an action it is clickable. `join`: no
+/// A footer hint ("b ports"); with an action it is clickable. `join`: no
 /// " · " before it ("+/- zoom" is "+", "/", "-", " zoom").
 #[derive(Clone, Copy)]
 pub struct Hint<'a> {
@@ -576,6 +587,10 @@ mod tests {
         assert_eq!(mouse(b"\x1b[<32;3;8M"), Mouse { ev: Ev::Drag, button: 0, x: 2, y: 7 });
         assert_eq!(mouse(b"\x1b[<35;12;5M"), Mouse { ev: Ev::Move, button: 3, x: 11, y: 4 });
         assert_eq!(mouse(b"\x1b[<39;12;5M"), Mouse { ev: Ev::Move, button: 3, x: 11, y: 4 }); // with shift
+        assert!(only_moves(b"\x1b[<35;12;5M\x1b[<35;13;5M"));
+        for other in [&b""[..], b"q", b"\x1b[<35;12;5Mq", b"\x1b[<0;12;5M", b"\x1b[<35;12"] {
+            assert!(!only_moves(other), "{other:?}");
+        }
         assert_eq!(mouse(b"\x1b[<2;3;8m").ev, Ev::Release); // right button
         // coordinates past 223 (where legacy reports end)
         assert_eq!(mouse(b"\x1b[<0;300;250M"), Mouse { ev: Ev::Press, button: 0, x: 299, y: 249 });

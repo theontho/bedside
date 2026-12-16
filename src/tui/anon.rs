@@ -127,6 +127,13 @@ impl Anon {
                 _ => ["; ", ": ", ", ", " (", " · ", " - ", "\n", "\t"].iter().filter_map(|sep| tail.find(sep)).min().unwrap_or(tail.len()),
             };
             let p = tail[..len].trim_end_matches(END);
+            if p.is_empty() {
+                // what stands where a drive letter would ends a clause
+                let n = tail.chars().next().map_or(0, char::len_utf8);
+                out.push_str(&tail[..n]);
+                rest = &tail[n..];
+                continue;
+            }
             out.push_str(&self.label(Kind::Path, p));
             rest = &tail[p.len()..];
         }
@@ -162,7 +169,8 @@ fn path_start(word: &str) -> Option<usize> {
     for m in HOME_MARKS {
         if let Some(i) = word.find(m) {
             // "C:\Users\…": from the drive letter
-            see(if m.starts_with(':') { i.saturating_sub(1) } else { i });
+            let drive = m.starts_with(':') && i > 0 && word.as_bytes()[i - 1].is_ascii_alphabetic();
+            see(if drive { i - 1 } else { i });
         }
     }
     if let Some(h) = home()
@@ -245,6 +253,12 @@ mod tests {
         assert_eq!(a.scrub(1, "home is /root, ok"), "home is path 6, ok");
         assert_eq!(a.scrub(1, "nothing here /usr/lib"), "nothing here /usr/lib");
         assert_eq!(a.scrub(0, "/home/u/x"), "/home/u/x");
+        // no drive letter before the colon, but half a character (SEC-6)
+        for c in ["é", "名", "😀", " ", "1"] {
+            let t = a.scrub(1, &format!("{c}:\\Users\\u\\zq, ok")).into_owned();
+            assert!(t.starts_with(&format!("{c}path ")) && t.ends_with(", ok") && !t.contains("zq"), "{t}");
+        }
+        assert!(a.scrub(2, ":\\Users\\zq").starts_with("path "));
         assert!(in_home("/root/x") && in_home("/root") && !in_home("/rootfs") && !in_home("/usr/home"));
         // cgroups / units: verbatim at 0, stable "group N" at 1 and 2
         assert_eq!(a.cgroup(0, "docker:a1b2c3d4e5f6"), "docker:a1b2c3d4e5f6");

@@ -4,9 +4,10 @@
 //! back to sampling locally when no daemon runs on the local socket, and
 //! reconnects by itself when the daemon connection drops.
 //!
-//! Rendering does not allocate in the steady state: text is formatted into
-//! fixed stack buffers (`SBuf`), history lives in fixed rings, and the
-//! screen's cell and output buffers change only on resize.
+//! Rendering allocates little: most text is formatted into fixed stack
+//! buffers (`SBuf`), history lives in fixed rings, and the screen's cell
+//! and output buffers change only on resize. Lists (the process rows, the
+//! fleet's order) and names are built anew for each frame.
 use crate::collect::Collector;
 use crate::config::{Config, Host};
 use crate::proto::{self, Conn, ConnError, Fill, resp};
@@ -21,7 +22,7 @@ use std::io::{self, Write as _};
 use std::sync::atomic::Ordering;
 use term::{Color, Screen, Style};
 
-mod anon;
+pub(crate) mod anon;
 mod app;
 mod conn;
 mod draw;
@@ -30,6 +31,9 @@ mod fixtures;
 mod fmt;
 mod keys;
 mod model;
+mod opener;
+mod pattern;
+mod procpage;
 mod settings;
 #[cfg(test)]
 mod tests;
@@ -52,15 +56,16 @@ use draw::*;
 use fmt::*;
 use keys::*;
 use model::*;
+use opener::*;
+pub use zoom::parse_at;
 use zoom::*;
 
 use input::{Act, Ev, GraphHover, GraphKind, GraphZones, Hint, Hits, Key, Mouse, Nav};
 
-/// `--dump WxH [--zoom N] [--ports]`: render one frame as text.
+/// `--dump WxH [--ports]`: render one frame as text.
 #[derive(Clone, Debug, Default)]
 pub struct Dump {
     pub spec: String,
-    pub zoom: u8,
     /// --ports: the ports view
     pub ports: bool,
     /// --dump-ansi: keep the colours (truecolor SGR per style change).
@@ -87,6 +92,10 @@ pub(crate) fn masked<'a>(privacy: u8, level: u8, prefix: &str, n: usize, real: &
 pub struct Opts {
     /// --fleet: start in the fleet view.
     pub fleet: bool,
+    /// --at TIME: the history around then ([`parse_at`]).
+    pub at: Option<(i64, bool)>,
+    /// --zoom N: an index in the zoom levels (0: live).
+    pub zoom: u8,
     /// --privacy 1|2 (p cycles it).
     pub privacy: u8,
     /// --no-mouse: no mouse reporting (config `mouse = false` too).
@@ -118,6 +127,33 @@ pub(super) enum StatusKind {
 
 pub(crate) const BLOCKS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
+/// What fills the window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum View {
+    /// the boxes of one host
+    #[default]
+    Host,
+    /// `b`: its listening sockets
+    Ports,
+    /// `f`: every host at once
+    Fleet,
+}
+
+/// What lies over the view and takes the keys; one at a time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum Overlay {
+    #[default]
+    None,
+    /// `?`: help, live options and layout presets
+    Help,
+    /// the storage page (`S` in the help)
+    Storage,
+    /// the full-screen big-button touch menu (`≡ MENU` on a phone)
+    Menu,
+    /// `O`: threads, files and environment of a process (`State::proc_page`)
+    Proc,
+}
+
 /// Everything but the screen, so drawing can borrow state and screen apart.
 pub(crate) struct State<'c> {
     cfg: &'c Config,
@@ -125,6 +161,12 @@ pub(crate) struct State<'c> {
     info: Info,
     local: Option<Box<Local>>,
     conn: Option<Conn>,
+    /// the current host's connection being opened, whether it is a retry,
+    /// and where the history to fill in after it starts (`switch_state`)
+    opener: Opener,
+    opening: (bool, Option<i64>),
+    /// written to when a connection is open, to wake the main loop
+    wake: Option<LocalStream>,
     hosts: Vec<Host>,
     host_i: usize,
     h_cpu: Hist,
@@ -138,19 +180,32 @@ pub(crate) struct State<'c> {
     offset: i64, // seconds back from now (scrollback)
     z: Box<Zoom>,
     z_dirty: bool,
+    /// `z` is of another window than the one picked: its answer is on the
+    /// way (`z_out` history queries are out)
+    z_stale: bool,
+    z_out: u32,
+    paste: Paste,
+    paste_ns: u64,
+    /// the go-to-time prompt (`@`) while it is typed
+    goto: Option<String>,
     z_last_ns: u64,
     /// the first time the host's history holds (the changes answer), and
     /// whether this connection asked for it
     hist_oldest: Option<i64>,
+    /// the marks of the zoomed window
+    marks: Vec<proto::marks::Mark>,
     hist_asked: bool,
     last_t: i64,
     status: String,
     status_kind: StatusKind,
     status_until_ns: u64,
-    conn_status: String,
-    /// `b`: the listening sockets; their answers also feed the process
-    /// detail card's ports line
-    show_ports: bool,
+    /// the connection's status as shown, and with the host's name masked
+    /// (privacy 1 and 2)
+    conn_status: [String; 2],
+    view: View,
+    overlay: Overlay,
+    /// the listening sockets; their answers also feed the process detail
+    /// card's ports line
     ports: portsview::View,
     /// reads the sockets here while no daemon runs
     ports_local: Option<crate::listening::Collector>,
@@ -164,17 +219,16 @@ pub(crate) struct State<'c> {
     net_iface: Option<String>,
     /// btop disks box: mirrored Read/Write throughput graphs (`I` toggles).
     disk_io_mode: bool,
-    /// `?` Help, live options & layout presets overlay.
-    show_help: bool,
     /// the version and dev-build label in the help banner (sys::BUILD;
     /// tests set their own)
     build: crate::sys::Build,
     help_sel: usize,
-    /// the storage page (opened with `S` in the `?` overlay)
-    show_storage: bool,
+    /// rows `help_sel` steps through, as last drawn: the options, and the
+    /// keys where they scroll
+    help_rows: usize,
     storage: storageview::View,
-    /// Full-screen big-button touch menu (opened by tapping `≡ MENU` on mobile).
-    show_menu: bool,
+    /// while `Overlay::Proc` shows it, and not after
+    proc_page: Option<procpage::View>,
     menu_scroll: usize,
     menu_vmax: usize,
     menu_page: usize,
@@ -227,7 +281,6 @@ pub(crate) struct State<'c> {
     hist_fresh: usize,
     /// Fleet view (f): every host at once over its own connections.
     fleet: Option<Box<fleet::Fleet>>,
-    show_fleet: bool,
     /// A key asked to (re)connect the current host.
     want_connect: bool,
     /// The current host refused our token (or wants one we do not have):
@@ -289,7 +342,7 @@ pub(crate) struct State<'c> {
     /// identity: CPU/GPU models, interface, disk and volume names.
     /// Level 1 also shows work as generic labels (anon.rs).
     privacy: u8,
-    /// the numbers of those labels ("job 3"), kept while the TUI runs
+    /// the numbers of those labels ("process 3"), kept while the TUI runs
     anon: std::sync::Arc<anon::Anon>,
 }
 
@@ -300,18 +353,12 @@ pub struct App<'c> {
     bytes_out: u64,
     /// mouse reporting while the TUI runs (config `mouse`, --no-mouse)
     mouse: bool,
-    /// a connection being opened on a thread: (host index, retry, cache
-    /// time, the thread's answer); a newer switch replaces it
-    opening: Option<Opening>,
-    /// written by a connect thread when it is done, to wake the loop
-    wake: Option<LocalStream>,
 }
 
-struct Opening {
-    host_i: usize,
-    retry: bool,
-    since: Option<i64>,
-    rx: std::sync::mpsc::Receiver<Result<Conn, ConnError>>,
+/// This machine's id, read once.
+fn this_machine() -> Option<&'static str> {
+    static ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ID.get_or_init(crate::machineid::machine_id).as_deref()
 }
 
 impl<'c> State<'c> {
@@ -322,6 +369,9 @@ impl<'c> State<'c> {
             info: Info::default(),
             local: None,
             conn: None,
+            opener: Opener::default(),
+            opening: (false, None),
+            wake: None,
             hosts: Vec::new(),
             host_i: 0,
             h_cpu: Hist::default(),
@@ -334,16 +384,23 @@ impl<'c> State<'c> {
             mode: Mode::Live,
             offset: 0,
             z: Box::default(),
+            z_stale: false,
+            z_out: 0,
+            paste: Paste::None,
+            paste_ns: 0,
+            goto: None,
             z_dirty: true,
             z_last_ns: 0,
             hist_oldest: None,
+            marks: Vec::new(),
             hist_asked: false,
             last_t: 0,
             status: String::new(),
             status_kind: StatusKind::None,
             status_until_ns: 0,
-            conn_status: String::new(),
-            show_ports: false,
+            conn_status: Default::default(),
+            view: View::Host,
+            overlay: Overlay::None,
             ports: portsview::View::default(),
             ports_local: None,
             interval_s: cfg.interval.max(1),
@@ -352,12 +409,11 @@ impl<'c> State<'c> {
             net_sync: false,
             net_iface: None,
             disk_io_mode: false,
-            show_help: false,
             build: crate::sys::BUILD,
             help_sel: 0,
-            show_storage: false,
+            help_rows: btop::HELP_OPT_COUNT,
             storage: storageview::View::default(),
-            show_menu: false,
+            proc_page: None,
             menu_scroll: 0,
             menu_vmax: 0,
             menu_page: 0,
@@ -382,7 +438,6 @@ impl<'c> State<'c> {
             hist_upto: None,
             hist_fresh: 0,
             fleet: None,
-            show_fleet: false,
             want_connect: false,
             auth_err: None,
             version_err: None,
@@ -433,27 +488,37 @@ impl<'c> State<'c> {
     /// Persistent connection/error status. Background retries avoid clobbering
     /// an active transient notice; it surfaces once the notice expires or is
     /// dismissed.
-    fn set_conn_status(&mut self, urgent: bool, args: std::fmt::Arguments) {
-        self.conn_status = fmt_cut(STATUS_MAX, args);
+    fn set_conn_status(&mut self, urgent: bool, text: impl Fn(u8) -> String) {
+        // the text at privacy 0 and above, so `p` masks it at once
+        self.conn_status = [0, 1].map(|p| fmt_cut(STATUS_MAX, format_args!("{}", text(p))));
         if urgent || !matches!(self.status_kind, StatusKind::Notice | StatusKind::ZoomNotice) {
-            self.status.clone_from(&self.conn_status);
-            self.status_kind = StatusKind::Conn;
-            self.status_until_ns = 0;
+            self.show_conn_status();
         }
+    }
+
+    fn conn_status(&self) -> &str {
+        &self.conn_status[usize::from(self.privacy >= 1)]
+    }
+
+    /// The status line says what the connection does, or nothing.
+    fn show_conn_status(&mut self) {
+        self.status = self.conn_status().to_string();
+        self.status_kind = if self.status.is_empty() { StatusKind::None } else { StatusKind::Conn };
+        self.status_until_ns = 0;
+    }
+
+    /// `p`: the next privacy level. The status line follows: a connection's
+    /// names its host at the new level, a notice (which may name one) goes.
+    pub(super) fn cycle_privacy(&mut self) {
+        self.privacy = (self.privacy + 1) % 3;
+        self.show_conn_status();
     }
 
     pub(super) fn clear_notice(&mut self) -> bool {
         if !matches!(self.status_kind, StatusKind::Notice | StatusKind::ZoomNotice) {
             return false;
         }
-        self.status_until_ns = 0;
-        if self.conn_status.is_empty() {
-            self.status.clear();
-            self.status_kind = StatusKind::None;
-        } else {
-            self.status.clone_from(&self.conn_status);
-            self.status_kind = StatusKind::Conn;
-        }
+        self.show_conn_status();
         true
     }
 
@@ -462,7 +527,7 @@ impl<'c> State<'c> {
     }
 
     pub(super) fn clear_conn_status(&mut self) {
-        self.conn_status.clear();
+        self.conn_status = Default::default();
         if self.status_kind == StatusKind::Conn {
             self.status.clear();
             self.status_kind = StatusKind::None;
@@ -472,7 +537,7 @@ impl<'c> State<'c> {
 
     pub(super) fn clear_all_status(&mut self) {
         self.status.clear();
-        self.conn_status.clear();
+        self.conn_status = Default::default();
         self.status_kind = StatusKind::None;
         self.status_until_ns = 0;
     }
@@ -549,7 +614,7 @@ impl<'c> State<'c> {
         self.settle_until_ns != 0
             && sys::mono_ns() < self.settle_until_ns
             && self.local.is_none()
-            && !self.show_fleet
+            && self.view != View::Fleet
             && (self.connecting || self.conn.is_some())
             && !self.have_data
             && self.info.get("host").is_none()
@@ -558,7 +623,7 @@ impl<'c> State<'c> {
     /// Toggle one of the 8 numbered btop boxes (`1`–`8`), keeping at least
     /// one box visible. Returns true when visibility changed.
     fn toggle_panel(&mut self, idx: usize) -> bool {
-        if idx >= btop::BOX_COUNT || self.sub_view() || self.show_fleet {
+        if idx >= btop::BOX_COUNT || self.view != View::Host {
             return false;
         }
         let kind = btop::kind_of(self.scr_w, self.scr_h);
@@ -586,15 +651,14 @@ impl<'c> State<'c> {
         true
     }
 
-    /// A list view (ports) is shown instead of the host's boxes.
-    fn sub_view(&self) -> bool {
-        self.show_ports
-    }
-
     /// Whether the listening sockets are wanted now: the ports view, or the
     /// process detail card (its ports line).
     fn want_ports(&self) -> bool {
-        !self.show_fleet && (self.show_ports || self.pv.detail && self.pv.selected_pid.is_some())
+        match self.view {
+            View::Ports => true,
+            View::Host => self.pv.detail && self.pv.selected_pid.is_some(),
+            View::Fleet => false,
+        }
     }
 
     /// Ask for (or, with no daemon, read) the listening sockets when due.
@@ -609,12 +673,25 @@ impl<'c> State<'c> {
         }
     }
 
+    /// The processes on the screen are this machine's: pids may be acted on.
+    /// Not right after a switch, while they are still the last host's, nor
+    /// for a socket forwarded from another machine.
     fn is_local_host(&self) -> bool {
-        self.local.is_some() || self.hosts.get(self.host_i).is_some_and(|h| sys::is_socket_path(&h.addr))
+        if self.want_connect {
+            return false;
+        }
+        self.local.is_some()
+            || (self.hosts.get(self.host_i).is_some_and(|h| sys::is_socket_path(&h.addr))
+                && self.info.get("machine_id").is_none_or(|id| this_machine().is_none_or(|me| me == id.trim())))
     }
 
     fn host_name(&self) -> Cow<'_, str> {
-        masked(self.privacy, 1, "host ", self.host_i + 1, self.info.get("host").unwrap_or(&self.hosts[self.host_i].name))
+        self.host_name_at(self.privacy)
+    }
+
+    /// The host's name as shown at a privacy level.
+    fn host_name_at(&self, privacy: u8) -> Cow<'_, str> {
+        masked(privacy, 1, "host ", self.host_i + 1, self.info.get("host").unwrap_or(&self.hosts[self.host_i].name))
     }
 
     /// The CPU model, or `[btop] custom_cpu_name`, or "CPU" at privacy 2.
@@ -646,6 +723,9 @@ impl<'c> State<'c> {
         let host = masked(self.privacy, 1, "host ", self.host_i + 1, &self.hosts[self.host_i].name);
         if self.connecting {
             return Some(sf!(96, "connecting to {host}…"));
+        }
+        if self.auth_err.is_some() && self.reconnect_at_ns != 0 {
+            return Some(sf!(96, "{host} refused the connection (see the status line)"));
         }
         if self.auth_err.is_some() {
             return Some(sf!(96, "auth failed for {host} (see the status line; r retries)"));

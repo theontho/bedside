@@ -20,8 +20,9 @@ config's `tz`) names: this machine's by default, `host` for each host's
 own (docs/CLI.md, "Time zones").
 
 `?` over any view lists the keys of that view and the options, which are
-saved to `[btop]` in the config file as you change them. Its banner shows
-the version; a development build shows `v0.4.0dev`, `dev` in the theme's
+saved to `[btop]` in the config file as you change them. In windows under
+66 columns the keys follow the options in one list that scrolls. Its banner,
+where there is room for it, shows the version; a development build shows `v0.4.0dev`, `dev` in the theme's
 highlight colour, with the branch it was built from under it (docs/CLI.md,
 `--version`).
 
@@ -35,11 +36,12 @@ that row back to the view.
 | Key | Action |
 |---|---|
 | `q` | quit |
-| `?` | help and options over any view: the keys of the view shown and the options (saved on change); in it `0` `1` `2` pick a panel preset (defaults, CPU and processes, everything but processes) and `S` opens the storage page |
-| `tab` / `shift-tab` | switch host (or press `f` for fleet view, where `1`–`9` or click opens a host) |
-| `+` / `z` | zoom in |
-| `-` / `Z` | zoom out (live → 1h → 1d → 1w → 1mo → 3mo → 1y; the months and the year come from the 15-minute tier). Not past the level that already shows all of the host's history: the status line says when it starts, and a window that starts before the data says `since 11-04` in its label |
+| `?` | help and options over any view: the keys of the view shown and the options (saved on change); in it `0` `1` `2` pick a panel preset (defaults, CPU and processes, everything but processes and sensors) and `S` opens the storage page |
+| `tab` / `shift-tab` | switch host (or press `f` for fleet view, where `1`–`9`, a click, or the arrows and `Enter` open a host) |
+| `+` / `z` | zoom in; with the pointer on a zoomed graph, on the time under it (so do a click there and `Enter`) |
+| `-` / `Z` | zoom out (live → 1h → 1d → 1w → 1mo → 3mo → 1y; a level reads the coarsest tier with a value per graph dot: on windows up to 336 columns the 1-minute tier for 1d and the 15-minute one from 1w on). Not past the level that already shows all of the host's history: the status line says when it starts, and a window that starts before the data says `since 11-04` in its label |
 | `←` / `→`, or `h` / `l` | scroll back and forth |
+| `@` | go to a time in the history: type `2026-12-01` (that day), `2026-12-01 14:30`, `14:30` (the last one) or `3h` (that long ago) and `Enter`; `Esc` cancels. `bedside --at T` starts there |
 | `L` / `g` | back to live |
 | `s` | one scale for download and upload (btop view) |
 | `b` | ports view: every listening TCP and UDP socket with its pid, program and command line (in it, `o` `n` sort by port or program, the same key again reverses; `/` filters as you type, on what is shown; `Esc` clears the filter, then goes back) |
@@ -47,14 +49,16 @@ that row back to the view.
 | `v` | fleet view: cards or a table with one line per host; by default the table when the cards do not fit (`v` picks the other one, `v` again goes back to choosing by size) |
 | `n` `s` `c` `m` `w` `g` `l` `u` | fleet view: sort the hosts (cards and table) by name, state, CPU, memory, power, GPU, load or uptime; `<` / `>` step through every column, a click on a table heading sorts by it; the same key again reverses the order |
 | `/` | fleet view: show only hosts whose name holds the text typed (`Enter` keeps it, `Esc` clears it) |
-| `e` | fleet view: energy and cost per host over a period (in it, `d` switches between today and the last 7 or 30 days, `D` types in another number of days, `n` `w` `c` sort by name, kWh, cost) |
+| `e` | fleet view: energy and cost per host over a period (in it, `d` switches between today and the last 7 or 30 days, `n` `w` `c` sort by name, kWh, cost) |
+| `↑` `↓` `←` `→`, `Enter` | fleet view: pick a host (`▶`), open it; `Esc` drops the pick |
 | `p` | privacy level for screenshots |
 | `r` | reconnect now |
 | `c` `m` `d` `n` `e` | sort the process box by CPU, memory, disk, network or energy; `T` by cumulative CPU time, TIME+ (only the keys the host offers); the active key again (or a tap on its tag) reverses the order |
 | `Enter` | detail card of the selected process (or selected group in Group mode): totals (TIME+, disk and network bytes), per-process GPU % and VRAM (`gpu_mem`), Linux cgroup/systemd unit (`cgroup`), the ports it listens on (`listens tcp :80 · udp 127.0.0.1:53`, in boxes 16 rows or taller) and, on the local host, nice, open files and sockets, memory split (Linux private/file/shared/swap; macOS resident/footprint), architecture (Apple or Intel under Rosetta 2) and idle wakeups (macOS); in Group mode shows summed metrics and top member PIDs |
-| `K` / `X` | local host only, after a `y`: SIGTERM the selected process / signal menu (`1`–`6` TERM KILL HUP INT STOP CONT, `+`/`-` renice by 5) |
-| `o` / `C` | process scope: only your own processes / CPU% of one core or of all cores (`proc_per_core`, saved) |
-| `/` `t` `G` `x` | process box: filter by name/cgroup / tree view / group view (`Grp`, rolls up by Linux cgroup/container/systemd unit or program name fallback) / collapse children in tree or expand/fold members in group view |
+| `K` / `X` | local host only, after a `y`: SIGTERM the selected process / signal menu (`1`–`6` TERM KILL HUP INT STOP CONT, `0` any other signal, typed by name or number and `Enter`, `+`/`-` renice by 5; on Windows end, suspend, resume and priority) |
+| `O` | local host only, for your own processes: the selected process's threads (`t`), open files (`f`) and environment (`e`) ([below](#inside-a-process)) |
+| `o` / `H` / `C` | process box: only your own processes / hide the Linux kernel threads / CPU% of one core or of all cores (`proc_per_core`, saved) |
+| `/` `t` `G` `x` | process box: filter by name, command line, user, cgroup or pid (text in any case, or a regular expression after a `!`: `!^(node\|python)`; at privacy 1 and 2 only by what is shown) / tree view / group view (`Grp`, rolls up by Linux cgroup/container/systemd unit or program name fallback) / collapse children in tree or expand/fold members in group view |
 | `Space` `u` `%` | process box: pause the list / keep the order (lazy sort) / memory as % |
 | `i` / `I` | net box: cycle the interface shown / disk box: mirrored read and write graphs |
 | `↑` `↓` `PgUp` `PgDn` | scroll the process list while it is on screen, else a page taller than the window |
@@ -69,6 +73,38 @@ wheel or a swipe anywhere but the process list, and `↑`/`↓` while the
 process list is not on screen (or at either end of it). The footer shows
 `▲ N rows` / `▼ N rows, M panels` and a thumb on the right border shows
 where you are.
+
+A filter in the tree also finds processes under a collapsed row; a match
+whose parent does not match hangs on its nearest ancestor that does. Every
+number of a group, or of a collapsed row, is the sum of its processes.
+The filter knows literals, `.`, `[a-z]`, `[^a-z]`, `^`, `$`, `|`, `( )`,
+`*`, `+`, `?`, `\d`, `\w` and `\s`, and ignores case.
+
+The daemon sends at most 500 processes, the top ones by the sort key. What
+works on that list (filter, scope, tree, groups, reversed order) says so
+when the host has more: `top 500/812`. A filter that
+is no regular expression is also looked for in the names and pids of all
+the others, though not in their command lines. The selected process is
+followed even when it falls out of the top: it is then asked for by its pid.
+
+### Inside a process
+
+`O` opens a page on the selected process: `t` its threads (id, state, CPU
+time, name), `f` its open files, `e` its environment, `r` reads the page
+again, `q` or `Esc` closes it. It works for your own processes on this
+machine only. The TUI reads each page once, when you ask for it; nothing of
+it goes to the daemon, over the network or to disk, and it is forgotten
+when the page closes. An environment often holds passwords and keys, so it
+is read and shown only after `e`. At privacy 1 and 2 the page does not open.
+
+| | threads | open files | environment |
+|---|---|---|---|
+| Linux | yes | yes, with paths; sockets by inode | yes, as the process was started with |
+| macOS | yes | yes, with paths; sockets, pipes and the rest by kind only | only to root: the system withholds it, and the page says so |
+| Windows | no | no | no |
+
+On Linux a process that guards itself (it changed user, or is not dumpable)
+counts as root's, so the page does not open for it.
 
 ## The host view
 
@@ -110,7 +146,8 @@ same adaptive layout.
   encoder/decoder use, power against the limit and P-state, as far as the
   GPU reports them. A GPU with utilization only (such as a Raspberry Pi's
   V3D) gets the graph alone; when the box is too short, each GPU gets one
-  row.
+  row. Four GPUs are shown; the title says how many more there are
+  (`+2 GPUs`).
 - **mem:** a stacked bar and a stacked braille graph. macOS kinds are
   app/wired/comp/cache, Linux ones used/kernel/zram/cache, plus free and
   available. Under the legend, paging: pages swapped in and out a second,
@@ -147,7 +184,8 @@ same adaptive layout.
   processes could not be read.
 - **sensors:** every temperature, fan, voltage, current and power reading,
   grouped and flowing down columns; when not all fit, each group shows its
-  hottest readings and a "+N" count.
+  most urgent readings (an active alarm, the hottest, those nearest their
+  limit) and a "+N" count.
 
 Terminals 100 columns or wider put the processes on the right at full
 height and the sensors beside power; stacks and strips add them after the
@@ -182,11 +220,11 @@ process holding it, from the daemon's `t` request every 5 s (read here
 while no daemon runs), as `bedside ports` prints it:
 
 ```
-lin-big-omarchy · ports · 80 listening · 364 processes not readable
+gpu-box · ports · 80 listening · 364 processes not readable
 PROTO ADDRESS                   ▼PORT     PID PROGRAM         COMMAND
 tcp   0.0.0.0                      22       - -
-tcp   ::                         7443 4113604 sheprd-remote-c serve --state-dir /home/mac/.local/state/…
-tcp   100.86.204.19              7777 1078135 bedside         daemon
+tcp   ::                         7443 4113604 demo-remote-con serve --state-dir /home/sam/.local/state/…
+tcp   203.0.113.7                7777 1078135 bedside         daemon
 udp   0.0.0.0                    5353       - -
 ```
 
@@ -281,8 +319,12 @@ btop's own files only with `follow_btop` (by default, under Omarchy, whose
 theme switcher changes btop's theme).
 To import an existing `btop.conf` and its theme palette into `config.toml` once,
 run `bedside import-btop` (unsupported `btop.conf` keys are reported and skipped).
+It sets what `btop.conf` sets and keeps the rest; a theme it cannot find is
+an error, and nothing is written. While btop's config is followed, an
+option you change in bedside holds until bedside exits.
 
-Built-in palettes: `default` (btop's), `dark`, `light`, `dusk` and `mono`,
+Built-in palettes: `default` (btop's), `dark`, `light`, `dusk`, `mono`
+and `colorblind` (blue, yellow and orange, for red-green colour blindness),
 plus `auto`, which follows the terminal: `default` on a dark background and
 `light` on a light one. `auto` is what you get when `[theme]` sets no palette.
 It asks the terminal for its colour scheme (DSR 996) and background colour
@@ -303,8 +345,10 @@ choice is saved as `preset = "NAME"` under `[theme]`. Colour keys under
 colour by colour). On a light terminal, `light` with `theme_background = false`
 keeps the terminal's own background and draws dark text on it.
 `bedside import-btop --theme light` also accepts these names.
-Colours are 24-bit when `COLORTERM` is `truecolor` or `24bit`; otherwise the
-256-colour palette is used.
+Colours are 24-bit when `COLORTERM` is `truecolor` or `24bit`, and on
+Windows also when it is not set; otherwise the 256-colour palette is used.
+With `NO_COLOR` set (to anything but an empty value) the TUI draws without
+colours, only bold and dim text; `--dump-ansi` keeps them.
 
 ## Hosts, cache and reconnecting
 
@@ -314,9 +358,35 @@ Colours are 24-bit when `COLORTERM` is `truecolor` or `24bit`; otherwise the
 - A host whose data has not arrived yet shows "loading…", never the
   previous host's values.
 - A dropped, silent or refused connection is retried with backoff from 1 s
-  to 10 s. While the local daemon is down, the TUI samples by itself.
+  to 10 s. One the daemon refuses for too many failed attempts is tried
+  again after 1 minute, then 2, up to 5; a rejected or missing token only
+  when you press `r`. While the local daemon is down, the TUI samples by itself.
 - A `[hosts]` entry that is this machine is skipped, since the local socket
   already shows it.
+
+## The terminal
+
+Each frame is one write of what changed since the last, as a synchronized
+update (mode 2026) where the terminal knows it. A live sample waits up to
+0.1 s for the process and sensor rows that go with it, the fleet's hosts
+share a frame when their samples arrive within 0.15 s, a moving pointer
+redraws at most 30 times a second, and a window being resized is drawn once
+it has kept its size for 40 ms. While a zoomed window's history is on its way,
+the label says `loading 1w…` and no energy or cost is given. Samples that
+never came (the host slept) are gaps in the live graphs. `BEDSIDE_STATS=1`
+prints frames, bytes and CPU time on exit. Windows larger than 900 columns by
+1000 rows are drawn up to that size. Accents that follow their letter as separate characters (macOS
+stores file names so) are joined to it.
+
+Pasted text (bracketed paste, mode 2004) is typed into the filter or prompt
+that is open, up to its first line end, and otherwise dropped: it never runs
+as keys.
+
+While zoomed, the CPU graph's top row carries a tick (`▾`) for each of the
+host's marks in the window: boots, daemon starts, suspends and the notes of
+`bedside mark` (these in the highlight colour). With the pointer on its
+column the graph says what it is; at privacy 1 and above a note's text is
+not shown.
 
 ## Mouse and touch
 
@@ -383,13 +453,14 @@ footer shows it.
   | addresses a socket listens on, but the wildcard and loopback ones | `addr 1` … | ports view, detail card's ports |
   | filesystems mounted in a home directory | `fs 1` … | disks box, storage page |
   | other paths in a home directory (with spaces: up to their closing quote or the end of the clause) | `path 1` … | status line, storage page messages |
-  | the dev build's branch | `development build` | the dev bar, the `?` banner |
+  | cgroup, container and systemd unit names | `group 1` … | process box (Group mode), detail card |
+  | the dev build's branch | `development build` in the dev bar, nothing in the `?` banner | the dev bar, the `?` banner |
 
   Numbers are handed out the first time a value is seen and kept while
   the TUI runs, one count per kind: a host stays `host 2` and a program
   stays `process 1` across refreshes and views. Turning privacy off and on
   again keeps them. CPU, memory, cost, energy and durations stay visible.
 - **Level 2** also hides CPU and GPU models, network interface names,
-  disk and volume names (`disk1`, `vol1`), every program name
-  (`process 3`, one number per name) and sensor labels (`cpu 2`); the
+  disk and volume names (`disk1`), every program name
+  (`process 3`, one number per name) and sensor labels (`cpu 2`, the second reading of its group); the
   Tailscale traffic label in the net box reads `vpn`.

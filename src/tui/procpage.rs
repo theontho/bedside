@@ -1,0 +1,440 @@
+//! The page `O` opens on the selected process: its threads, its open files
+//! and its environment. Only for the user's own processes on this machine;
+//! read once when asked for, gone when the page closes, never sent. An
+//! environment often holds secrets: it is read only when `e` is pressed,
+//! and at privacy 1 and 2 there is no page.
+use super::btop::Rect;
+use super::btop::{Ctx, panel, tag, tag_r};
+use super::draw::{ListScroll, more_tag};
+use super::input::{Act, Hits, Nav};
+use super::term::{Screen, Style};
+use super::ulen;
+
+/// Most lines read for a page.
+#[cfg(unix)]
+const MAX_LINES: usize = 8192;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Page {
+    Threads,
+    Files,
+    Env,
+}
+
+pub(crate) struct View {
+    pid: i32,
+    name: String,
+    /// when the process started: a pid used again is another process
+    start: u64,
+    page: Page,
+    /// the page's lines, or why there are none
+    lines: Result<Vec<String>, String>,
+    scroll: ListScroll,
+}
+
+impl View {
+    /// The threads of `pid`; Err: not a process the page is for.
+    pub fn open(pid: i32, name: &str) -> Result<View, String> {
+        let start = own_start(pid)?;
+        let mut v = View { pid, name: name.into(), start, page: Page::Threads, lines: Ok(Vec::new()), scroll: ListScroll::default() };
+        v.read(Page::Threads);
+        Ok(v)
+    }
+
+    fn read(&mut self, page: Page) {
+        self.page = page;
+        self.scroll = ListScroll::default();
+        let same = |r: Result<u64, String>| r.and_then(|s| if s == self.start { Ok(()) } else { Err(GONE.to_string()) });
+        self.lines = same(own_start(self.pid))
+            .and_then(|()| match page {
+                Page::Threads => threads(self.pid),
+                Page::Files => files(self.pid),
+                Page::Env => env(self.pid),
+            })
+            // still the same process after it was read
+            .and_then(|l| same(own_start(self.pid)).map(|()| l));
+    }
+
+    /// A key on the page; true when it did something.
+    pub fn on_key(&mut self, k: u8) -> bool {
+        match k {
+            b't' => self.read(Page::Threads),
+            b'f' => self.read(Page::Files),
+            b'e' => self.read(Page::Env),
+            b'r' => self.read(self.page),
+            b'j' => return self.nav(Nav::Down),
+            b'k' => return self.nav(Nav::Up),
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn nav(&mut self, n: Nav) -> bool {
+        self.scroll.nav(n)
+    }
+
+    pub fn draw(&self, cx: &Ctx, s: &mut Screen, hits: &mut Hits) {
+        hits.clear();
+        if s.w < 24 || s.h < 8 {
+            let y = s.h / 2;
+            s.repeat(0, y, ' ', s.w, Style::PLAIN);
+            s.text(0, y, "process: too small · q closes", Style::BOLD, s.w);
+            return;
+        }
+        let th = cx.th;
+        let w = if s.w <= 84 { s.w } else { (s.w - 4).min(140) };
+        let h = s.h - 2;
+        let r = Rect { x: (s.w - w) / 2, y: 1, w, h };
+        let fill = Style { fg: th.main_fg, bg: cx.bg_ink(), bold: false, dim: false };
+        panel(cx, s, r, th.proc_box, fill);
+        let title = format!("{} · {}", self.pid, self.name);
+        tag(cx, s, r, 2, 0, th.proc_box, &[(super::cut(&title, w.saturating_sub(14)), cx.title_st())], false);
+        let cw = tag_r(cx, s, r, w - 1, 0, th.proc_box, &[("×", cx.hi_st()), (" close", cx.gtext())], false);
+        if cw > 0 {
+            hits.add(r.x + w - 1 - cw, r.y, cw, 1, Act::Key(b'q'));
+        }
+        let in_ = cx.reg(r).sub(1, 1, w - 2, h - 2);
+        let mut x = 1;
+        for (page, key, rest) in [(Page::Threads, "t", "hreads"), (Page::Files, "f", "iles"), (Page::Env, "e", "nvironment")] {
+            let x0 = x;
+            x += in_.text(s, x, 0, key, cx.hi_st());
+            x += in_.text(s, x, 0, rest, if page == self.page { cx.title_st() } else { cx.gtext() });
+            hits.add(in_.r.x + x0, in_.r.y, x - x0, 1, Act::Key(key.as_bytes()[0]));
+            x += 2;
+        }
+        if x + 12 <= in_.r.w {
+            in_.text(s, x, 0, "r", cx.hi_st());
+            in_.text(s, x + 1, 0, " reads again", cx.gtext());
+        }
+        let room = in_.r.h - 2;
+        let lines = match &self.lines {
+            Ok(l) => l,
+            Err(e) => {
+                for (i, l) in super::storageview::wrap(e, in_.r.w - 2).iter().take(room).enumerate() {
+                    in_.text(s, 1, 2 + i, l, cx.gtext());
+                }
+                return;
+            }
+        };
+        let head = match self.page {
+            Page::Threads => "     TID  STATE         CPU TIME  NAME",
+            Page::Files => "  FD  OPEN",
+            Page::Env => "VARIABLE",
+        };
+        in_.text(s, 1, 1, head, cx.title_st());
+        let first = self.scroll.layout(lines.len(), room);
+        for (y, l) in lines.iter().skip(first).take(room).enumerate() {
+            in_.text(s, 1, 2 + y, super::cut(l, in_.r.w - 2), fill);
+        }
+        let more = more_tag(first, room.min(lines.len()), lines.len());
+        if ulen(&more) + 4 < w {
+            tag_r(cx, s, r, w - 1, h - 1, th.proc_box, &[(&more, cx.gtext())], true);
+        }
+    }
+}
+
+const GONE: &str = "the process has exited";
+#[cfg(unix)]
+const NOT_OWN: &str = "only for your own processes";
+#[cfg(unix)]
+const UNREADABLE: &str = "the system does not let bedside read this";
+
+/// When `pid` started, in the system's own unit; Err: it has exited or is
+/// another user's.
+#[cfg(windows)]
+fn own_start(_: i32) -> Result<u64, String> {
+    Err("threads, files and environment: not on Windows".into())
+}
+
+#[cfg(windows)]
+fn threads(_: i32) -> Result<Vec<String>, String> {
+    Err(GONE.into())
+}
+
+#[cfg(windows)]
+fn files(_: i32) -> Result<Vec<String>, String> {
+    Err(GONE.into())
+}
+
+#[cfg(windows)]
+fn env(_: i32) -> Result<Vec<String>, String> {
+    Err(GONE.into())
+}
+
+#[cfg(unix)]
+fn thread_line(tid: u64, state: &str, cpu: f64, name: &str) -> String {
+    format!("{tid:>8}  {state:<12} {:>9}  {name}", &*super::panels::fmt_time(cpu))
+}
+
+/// The `NAME=value` strings of an environment block.
+#[cfg(unix)]
+fn env_lines(block: &[u8]) -> Vec<String> {
+    let mut v: Vec<String> = block.split(|&b| b == 0).take_while(|s| !s.is_empty()).take(MAX_LINES).map(|s| String::from_utf8_lossy(s).into_owned()).collect();
+    v.sort();
+    v
+}
+
+#[cfg(target_os = "linux")]
+use linux::{env, files, own_start, threads};
+#[cfg(target_os = "macos")]
+use mac::{env, files, own_start, threads};
+
+/// From `/proc`; compiled for macOS too, where the tests read a made-up one.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod linux {
+    use super::*;
+    use crate::procs::parse_stat;
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    pub fn own_start(pid: i32) -> Result<u64, String> {
+        // SAFETY: geteuid cannot fail.
+        own_start_at("/proc", pid, unsafe { libc::geteuid() })
+    }
+
+    pub fn threads(pid: i32) -> Result<Vec<String>, String> {
+        // SAFETY: sysconf reads no memory of ours.
+        threads_at("/proc", pid, unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64)
+    }
+
+    pub fn files(pid: i32) -> Result<Vec<String>, String> {
+        files_at("/proc", pid)
+    }
+
+    pub fn env(pid: i32) -> Result<Vec<String>, String> {
+        env_at("/proc", pid)
+    }
+
+    fn unreadable(e: std::io::Error) -> String {
+        if e.kind() == std::io::ErrorKind::PermissionDenied { UNREADABLE.into() } else { GONE.into() }
+    }
+
+    pub fn own_start_at(root: &str, pid: i32, uid: u32) -> Result<u64, String> {
+        let dir = format!("{root}/{pid}");
+        if std::fs::metadata(&dir).map_err(|_| GONE)?.uid() != uid {
+            return Err(NOT_OWN.into());
+        }
+        let stat = std::fs::read(format!("{dir}/stat")).map_err(|_| GONE)?;
+        Ok(parse_stat(&stat).ok_or(GONE)?.start)
+    }
+
+    pub fn threads_at(root: &str, pid: i32, hz: f64) -> Result<Vec<String>, String> {
+        let dir = format!("{root}/{pid}/task");
+        let mut v = Vec::new();
+        for e in std::fs::read_dir(&dir).map_err(unreadable)?.flatten().take(MAX_LINES) {
+            let Some(tid) = e.file_name().to_str().and_then(|n| n.parse::<u64>().ok()) else { continue };
+            // one that ended meanwhile has no stat
+            let Ok(stat) = std::fs::read(e.path().join("stat")) else { continue };
+            let Some(f) = parse_stat(&stat) else { continue };
+            let state = match f.state {
+                b'R' => "running",
+                b'S' => "sleeping",
+                b'D' => "disk wait",
+                b'T' | b't' => "stopped",
+                b'I' => "idle",
+                b'Z' | b'X' => "ended",
+                _ => "-",
+            };
+            v.push((tid, thread_line(tid, state, f.ticks as f64 / hz, &String::from_utf8_lossy(f.comm))));
+        }
+        v.sort();
+        Ok(v.into_iter().map(|(_, l)| l).collect())
+    }
+
+    pub fn files_at(root: &str, pid: i32) -> Result<Vec<String>, String> {
+        let mut v = Vec::new();
+        for e in std::fs::read_dir(format!("{root}/{pid}/fd")).map_err(unreadable)?.flatten().take(MAX_LINES) {
+            let Some(fd) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+            let Ok(to) = std::fs::read_link(e.path()) else { continue };
+            v.push((fd, format!("{fd:>4}  {}", to.to_string_lossy())));
+        }
+        v.sort();
+        Ok(v.into_iter().map(|(_, l)| l).collect())
+    }
+
+    pub fn env_at(root: &str, pid: i32) -> Result<Vec<String>, String> {
+        let mut b = Vec::new();
+        let f = std::fs::File::open(format!("{root}/{pid}/environ")).map_err(unreadable)?;
+        f.take(1 << 20).read_to_end(&mut b).map_err(unreadable)?;
+        Ok(env_lines(&b))
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use super::*;
+    use crate::collect::darwin::proc_pidinfo;
+
+    // flavours of proc_pidinfo and proc_pidfdinfo (sys/proc_info.h)
+    const LIST_FDS: i32 = 1;
+    const SHORT_INFO: i32 = 13;
+    const THREAD_BY_ID: i32 = 15;
+    const LIST_THREAD_IDS: i32 = 28;
+    const FD_VNODE_PATH: i32 = 2;
+    /// struct vnode_fdinfowithpath: proc_fileinfo (24), vnode_info (152),
+    /// the path (1024)
+    const VNODE_PATH_SIZE: usize = 1200;
+    const VNODE_PATH_AT: usize = 176;
+
+    unsafe extern "C" {
+        fn proc_pidfdinfo(pid: i32, fd: i32, flavor: i32, buf: *mut libc::c_void, size: i32) -> i32;
+    }
+
+    /// proc_pidinfo into `buf`: the bytes written.
+    fn pidinfo<T: Copy>(pid: i32, flavor: i32, arg: u64, buf: &mut [T]) -> usize {
+        let size = std::mem::size_of_val(buf) as i32;
+        // SAFETY: buf is writable for `size` bytes, and the callers' types
+        // (integers) take any of them.
+        unsafe { proc_pidinfo(pid, flavor, arg, buf.as_mut_ptr().cast(), size) }.max(0) as usize
+    }
+
+    pub fn own_start(pid: i32) -> Result<u64, String> {
+        // proc_bsdshortinfo: pid, ppid, pgid, status, comm (16 bytes),
+        // flags, uid (effective)
+        let mut b = [0u32; 16];
+        if pidinfo(pid, SHORT_INFO, 0, &mut b) != 64 || b[0] != pid as u32 {
+            return Err(GONE.into());
+        }
+        // SAFETY: geteuid cannot fail.
+        if b[9] != unsafe { libc::geteuid() } {
+            return Err(NOT_OWN.into());
+        }
+        Ok(crate::procs::kinfo(pid).ok_or(GONE)?.start_ms as u64)
+    }
+
+    pub fn threads(pid: i32) -> Result<Vec<String>, String> {
+        let mut ids = vec![0u64; MAX_LINES];
+        let n = pidinfo(pid, LIST_THREAD_IDS, 0, &mut ids) / 8;
+        if n == 0 {
+            return Err(UNREADABLE.into());
+        }
+        let mut v = Vec::new();
+        for &id in &ids[..n.min(MAX_LINES)] {
+            // proc_threadinfo: user and system time (ns), then usage,
+            // policy, run state and five more i32, then the name (64 bytes)
+            let mut t = [0u8; 112];
+            if pidinfo(pid, THREAD_BY_ID, id, &mut t) != t.len() {
+                continue; // ended meanwhile
+            }
+            let ns = |at: usize| u64::from_ne_bytes(t[at..at + 8].try_into().unwrap_or_default()) as f64;
+            let state = match t[24] {
+                1 => "running",
+                2 => "stopped",
+                3 => "waiting",
+                4 => "blocked",
+                5 => "halted",
+                _ => "-",
+            };
+            let name = t[48..].split(|&b| b == 0).next().unwrap_or_default();
+            v.push(thread_line(id, state, (ns(0) + ns(8)) / 1e9, &String::from_utf8_lossy(name)));
+        }
+        Ok(v)
+    }
+
+    pub fn files(pid: i32) -> Result<Vec<String>, String> {
+        // proc_fdinfo: the descriptor and its type
+        let mut fds = vec![[0u32; 2]; MAX_LINES];
+        let n = pidinfo(pid, LIST_FDS, 0, &mut fds) / 8;
+        if n == 0 && pidinfo(pid, LIST_THREAD_IDS, 0, &mut [0u64; 1]) == 0 {
+            return Err(UNREADABLE.into());
+        }
+        fds.truncate(n);
+        fds.sort_unstable();
+        Ok(fds.iter().map(|&[fd, kind]| format!("{fd:>4}  {}", what(pid, fd as i32, kind))).collect())
+    }
+
+    fn what(pid: i32, fd: i32, kind: u32) -> String {
+        let name = match kind {
+            1 => {
+                let mut b = [0u8; VNODE_PATH_SIZE];
+                // SAFETY: b is writable for its length.
+                let n = unsafe { proc_pidfdinfo(pid, fd, FD_VNODE_PATH, b.as_mut_ptr().cast(), b.len() as i32) };
+                let path = b[VNODE_PATH_AT..].split(|&c| c == 0).next().unwrap_or_default();
+                if n as usize == b.len() && !path.is_empty() {
+                    return String::from_utf8_lossy(path).into_owned();
+                }
+                "file"
+            }
+            2 => "socket",
+            3 => "shared memory",
+            4 => "semaphore",
+            5 => "kqueue",
+            6 => "pipe",
+            7 => "fsevents",
+            _ => "other",
+        };
+        name.to_string()
+    }
+
+    pub fn env(pid: i32) -> Result<Vec<String>, String> {
+        let mut buf = vec![0u8; 1 << 20];
+        let mut len = buf.len();
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+        // SAFETY: buf holds len bytes; mib has 3 entries.
+        let rc = unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) };
+        let v = if rc == 0 { env_lines(crate::procs::procargs2_env(&buf[..len])) } else { Vec::new() };
+        if v.is_empty() { Err("macOS gives a process's environment to root only".into()) } else { Ok(v) }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// This process's own threads, files and (its own also on macOS)
+    /// environment; another user's process is refused.
+    #[test]
+    fn reads_the_own_process() {
+        let pid = std::process::id() as i32;
+        let path = std::env::current_exe().unwrap();
+        let held = std::fs::File::open(&path).unwrap();
+        let mut v = View::open(pid, "me").unwrap();
+        let has = |v: &View, t: &str| v.lines.as_ref().unwrap().iter().any(|l| l.contains(t));
+        // the thread a test runs on is named after it
+        assert!(has(&v, "reads_the_own") || has(&v, "running"), "{:?}", v.lines);
+        assert!(v.on_key(b'f'));
+        assert!(has(&v, path.file_name().unwrap().to_str().unwrap()), "{:?}", v.lines);
+        drop(held);
+        assert!(v.on_key(b'e') && v.page == Page::Env);
+        assert!(has(&v, "PATH="));
+        // the pid is another process's now
+        v.start += 1;
+        assert!(v.on_key(b'e'));
+        assert_eq!(v.lines.as_ref().unwrap_err(), GONE);
+        // SAFETY: geteuid cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            assert_eq!(View::open(1, "init").err().as_deref(), Some(NOT_OWN));
+        }
+        assert_eq!(View::open(i32::MAX, "none").err().as_deref(), Some(GONE));
+    }
+
+    /// Linux's files, from a made-up /proc.
+    #[test]
+    fn reads_a_made_up_proc() {
+        let root = std::env::temp_dir().join(format!("bedside-procpage-{}", std::process::id()));
+        let p = root.join("42");
+        std::fs::create_dir_all(p.join("task/43")).unwrap();
+        std::fs::create_dir_all(p.join("task/42")).unwrap();
+        std::fs::create_dir_all(p.join("fd")).unwrap();
+        let stat = |id: u32, name: &str| format!("{id} ({name}) S 1 42 42 0 -1 0 0 0 0 0 150 50 0 0 20 0 2 0 777 1000 10 0\n");
+        std::fs::write(p.join("stat"), stat(42, "srv")).unwrap();
+        std::fs::write(p.join("task/42/stat"), stat(42, "srv")).unwrap();
+        std::fs::write(p.join("task/43/stat"), stat(43, "wor) ker")).unwrap();
+        std::fs::write(p.join("environ"), b"B=2\0A=1\0").unwrap();
+        for (fd, to) in [("10", "/var/log/x"), ("3", "socket:[99]")] {
+            std::os::unix::fs::symlink(to, p.join("fd").join(fd)).unwrap();
+        }
+        let r = root.to_str().unwrap();
+        // SAFETY: geteuid cannot fail.
+        let me = unsafe { libc::geteuid() };
+        assert_eq!(linux::own_start_at(r, 42, me), Ok(777));
+        assert_eq!(linux::own_start_at(r, 42, me + 1), Err(NOT_OWN.into()));
+        assert_eq!(linux::own_start_at(r, 41, me), Err(GONE.into()));
+        let t = linux::threads_at(r, 42, 100.0).unwrap();
+        assert_eq!(t, ["      42  sleeping       0:02.00  srv", "      43  sleeping       0:02.00  wor) ker"]);
+        assert_eq!(linux::files_at(r, 42).unwrap(), ["   3  socket:[99]", "  10  /var/log/x"]);
+        assert_eq!(linux::env_at(r, 42).unwrap(), ["A=1", "B=2"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

@@ -1,10 +1,10 @@
 //! OS helpers: time, files, atomic writes, local time, durations, sizes.
-//! Most of this is std; libc is used for localtime/mktime and hostname.
+//! Most of this is std; libc is used for localtime and hostname.
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// bedside's version (Cargo.toml), shown by `--version`, the daemon's info
@@ -360,6 +360,19 @@ pub fn mono_ns() -> u64 {
     clock_ns(libc::CLOCK_MONOTONIC)
 }
 
+/// How long the machine has been suspended since it booted, in nanoseconds:
+/// a clock that goes on in suspend less one that stops.
+pub fn asleep_ns() -> u64 {
+    #[cfg(target_os = "macos")]
+    return clock_ns(libc::CLOCK_MONOTONIC_RAW).saturating_sub(clock_ns(libc::CLOCK_UPTIME_RAW));
+    #[cfg(target_os = "linux")]
+    return clock_ns(libc::CLOCK_BOOTTIME).saturating_sub(clock_ns(libc::CLOCK_MONOTONIC));
+    #[cfg(windows)]
+    return crate::win::asleep_ns();
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    0
+}
+
 /// Advise the platform allocator to return freed heap pages to the OS after
 /// releasing a large batch of cached buffers.
 #[cfg_attr(not(feature = "storage"), allow(dead_code))]
@@ -661,21 +674,81 @@ pub fn fsync_dir(dir: impl AsRef<Path>) {
 }
 
 /// Write `data` to dir/name atomically: temp file, fsync, rename, fsync dir.
+/// The temp name is fixed, so one left by a crash is written over: for
+/// files of one writer (the store's). [`replace_file`] is for the others.
 pub fn write_atomic(dir: impl AsRef<Path>, name: &str, data: &[u8]) -> io::Result<()> {
     let dir = dir.as_ref();
     let tmp = dir.join(format!(".tmp-{name}"));
-    let res = (|| {
-        let mut f = private(OpenOptions::new().write(true).create(true).truncate(true)).open(&tmp)?;
+    let f = private(OpenOptions::new().write(true).create(true).truncate(true)).open(&tmp);
+    write_renamed(f, &tmp, &dir.join(name), data)
+}
+
+/// The second half of an atomic write: `data` into the open temp file `f`
+/// (at `tmp`), then the rename to `dst`. The temp file goes on any error.
+fn write_renamed(f: io::Result<File>, tmp: &Path, dst: &Path, data: &[u8]) -> io::Result<()> {
+    let res = f.and_then(|mut f| {
         f.write_all(data)?;
-        fsync(&f)
-    })();
+        fsync(&f)?;
+        drop(f);
+        fs::rename(tmp, dst)
+    });
     if let Err(e) = res {
-        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(tmp);
         return Err(e);
     }
-    fs::rename(&tmp, dir.join(name))?;
-    fsync_dir(dir);
+    if let Some(dir) = dst.parent() {
+        fsync_dir(dir);
+    }
     Ok(())
+}
+
+/// Write `data` over a file that people and several processes write (the
+/// config file), atomically: a symlink stays and its target is written, the
+/// file keeps its mode and, where this user may set it, its owner, and the
+/// temp name is this call's own. A new file is 0600; missing parent
+/// directories are made.
+pub fn replace_file(path: &Path, data: &[u8]) -> io::Result<()> {
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let dst = resolve_links(path)?;
+    let dir = dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    mkdirp(dir)?;
+    let name = dst.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file name"))?;
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".tmp-{}-{}-{seq}", name.to_string_lossy(), std::process::id()));
+    let old = fs::metadata(&dst).ok();
+    // a leftover of an earlier process with this pid
+    let _ = fs::remove_file(&tmp);
+    let f = private(OpenOptions::new().write(true).create_new(true)).open(&tmp)?;
+    #[cfg(unix)]
+    let f = match &old {
+        Some(m) => {
+            use std::os::unix::fs::MetadataExt;
+            // the owner first: changing it can clear mode bits
+            let _ = std::os::unix::fs::fchown(&f, Some(m.uid()), Some(m.gid()));
+            f.set_permissions(m.permissions()).map(|()| f)
+        }
+        None => Ok(f),
+    };
+    #[cfg(not(unix))]
+    let f = {
+        let _ = old;
+        Ok(f)
+    };
+    write_renamed(f, &tmp, &dst, data)
+}
+
+/// `path` with the symlinks of its last part followed, also to a target
+/// that does not exist (yet).
+fn resolve_links(path: &Path) -> io::Result<PathBuf> {
+    let mut p = path.to_path_buf();
+    for _ in 0..40 {
+        match fs::read_link(&p) {
+            // a relative target is relative to the link's directory
+            Ok(to) => p = p.parent().unwrap_or_else(|| Path::new("")).join(to),
+            Err(_) => return Ok(p),
+        }
+    }
+    Err(io::Error::other(format!("{}: too many symbolic links", path.display())))
 }
 
 /// Open for append (create, 0600).
@@ -838,14 +911,21 @@ pub unsafe fn dlsym<F: Copy>(lib: *mut std::ffi::c_void, name: &std::ffi::CStr) 
     (!p.is_null()).then(|| unsafe { std::mem::transmute_copy::<*mut std::ffi::c_void, F>(&p) })
 }
 
-/// True when `addr` ("host:port" or "host") names this machine: localhost,
-/// 127.x, or an IPv4 address of one of its interfaces (e.g. its tailnet IP).
+/// True when `addr` ("host:port" or "host"; IPv6 in brackets, or bare
+/// without a port) names this machine: localhost, a loopback address, or an
+/// address of one of its interfaces (e.g. its tailnet IP).
 pub fn is_local_addr(addr: &str) -> bool {
-    let host = addr.rfind(':').map_or(addr, |i| &addr[..i]);
-    if host == "localhost" || host.starts_with("127.") {
+    use std::net::{IpAddr, UdpSocket};
+    let (host, _) = crate::proto::split_host_port(addr, 0);
+    if host.eq_ignore_ascii_case("localhost") || host.starts_with("127.") {
         return true;
     }
-    ipv4_addrs().iter().any(|(_, a)| a == host)
+    match host.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
+        Ok(IpAddr::V4(ip)) => ip.is_loopback() || ipv4_addrs().iter().any(|(_, a)| *a == ip.to_string()),
+        // only an address of this machine can be bound to
+        Ok(IpAddr::V6(ip)) => !ip.is_multicast() && (ip.is_loopback() || ip.is_unspecified() || UdpSocket::bind((ip, 0)).is_ok()),
+        Err(_) => false,
+    }
 }
 
 pub fn getenv(name: &str) -> Option<String> {
@@ -949,41 +1029,14 @@ pub fn parse_duration(s: &str) -> Option<i64> {
     n.checked_mul(mult)
 }
 
-/// Parse an absolute or relative time: a duration back from now, epoch
-/// seconds, "YYYY-MM-DD" or "YYYY-MM-DD[T ]HH:MM[:SS]" (local).
+/// Parse a time that is the same in every zone: a duration back from now, or
+/// epoch seconds. (Dates are read in a zone: `tz::Zone::parse_local`.)
 pub fn parse_time(s: &str, now_s: i64) -> Option<i64> {
-    if let Some(d) = parse_duration(s) {
-        if !s.contains(['s', 'm', 'h', 'd', 'w', 'y']) && d > 1_000_000_000 {
-            return Some(d);
-        }
-        return Some(now_s - d);
+    let d = parse_duration(s)?;
+    if d > 1_000_000_000 && s.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(d);
     }
-    let b = s.as_bytes();
-    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
-        return None;
-    }
-    // SAFETY: zeroed tm is valid; mktime reads and normalizes it.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    tm.tm_year = s.get(0..4)?.parse::<i32>().ok()? - 1900;
-    tm.tm_mon = s.get(5..7)?.parse::<i32>().ok()? - 1;
-    tm.tm_mday = s.get(8..10)?.parse().ok()?;
-    tm.tm_isdst = -1;
-    if b.len() >= 16 && (b[10] == b'T' || b[10] == b' ') {
-        tm.tm_hour = s.get(11..13)?.parse().ok()?;
-        tm.tm_min = s.get(14..16)?.parse().ok()?;
-        if b.len() >= 19 {
-            tm.tm_sec = s.get(17..19).and_then(|x| x.parse().ok()).unwrap_or(0);
-        }
-    }
-    #[cfg(unix)]
-    return Some(unsafe { libc::mktime(&mut tm) } as i64);
-    #[cfg(windows)]
-    {
-        unsafe extern "C" {
-            fn _mktime64(tm: *mut libc::tm) -> i64;
-        }
-        Some(unsafe { _mktime64(&mut tm) })
-    }
+    Some(now_s.saturating_sub(d))
 }
 
 /// Fast non-cryptographic hasher seeded once per process (DoS-resistant, ~4-6x
@@ -1070,10 +1123,117 @@ impl std::hash::BuildHasher for FastBuildHasher {
 /// Prefix for messages on stderr.
 pub const PROG: &str = "bedside";
 
+/// A log over this size is moved to `<log>.1`.
+const LOG_MAX: u64 = 1 << 20;
+/// A message repeated within this time is counted, not written again.
+const LOG_REPEAT_NS: u64 = 60_000_000_000;
+
+/// What the daemon's log keeps between messages.
+#[derive(Default)]
+struct Log {
+    /// the file `log_to` writes to
+    path: Option<std::path::PathBuf>,
+    /// whether repeats are collapsed (`log_collapse`)
+    collapse: bool,
+    /// messages of the last minute: text, when written, repeats since
+    recent: Vec<(String, u64, u64)>,
+}
+
+static LOG: std::sync::Mutex<Log> = std::sync::Mutex::new(Log { path: None, collapse: false, recent: Vec::new() });
+
+impl Log {
+    /// The lines to write for `msg` at `now` (monotonic ns).
+    fn say(&mut self, msg: String, now: u64) -> Vec<String> {
+        if !self.collapse {
+            return vec![msg];
+        }
+        let mut out = self.due(now);
+        if let Some(r) = self.recent.iter_mut().find(|r| r.0 == msg) {
+            r.2 += 1;
+            return out;
+        }
+        if self.recent.len() >= 16 {
+            let (m, _, n) = self.recent.remove(0);
+            out.extend((n > 0).then(|| format!("{m} (repeated {n} times)")));
+        }
+        out.push(msg.clone());
+        self.recent.push((msg, now, 0));
+        out
+    }
+
+    /// The repeats to report: those of messages written a minute ago. One
+    /// that goes on repeating is so written once a minute.
+    fn due(&mut self, now: u64) -> Vec<String> {
+        let mut out = Vec::new();
+        self.recent.retain_mut(|(m, at, n)| {
+            if now.saturating_sub(*at) < LOG_REPEAT_NS {
+                return true;
+            }
+            if *n == 0 {
+                return false;
+            }
+            out.push(format!("{m} (repeated {n} times)"));
+            (*at, *n) = (now, 0);
+            true
+        });
+        out
+    }
+}
+
+fn log_write(lines: &[String]) {
+    #[cfg(not(test))]
+    use std::io::Write;
+    let at = log_stamp();
+    for l in lines {
+        // not eprintln!, which panics when the write fails (a full disk);
+        // but it is what a test's captured output takes
+        #[cfg(test)]
+        eprintln!("{at}{PROG}: {l}");
+        #[cfg(not(test))]
+        let _ = writeln!(io::stderr(), "{at}{PROG}: {l}");
+    }
+}
+
+/// Write a message to stderr (`elog!`).
+pub fn log(args: std::fmt::Arguments) {
+    let msg = args.to_string();
+    let mut l = LOG.lock().unwrap_or_else(|e| e.into_inner());
+    let lines = l.say(msg, mono_ns());
+    log_write(&lines);
+}
+
+/// For the daemon: from now on write a message that repeats within a minute
+/// once, then how often it came.
+pub fn log_collapse() {
+    LOG.lock().unwrap_or_else(|e| e.into_inner()).collapse = true;
+}
+
+/// For the daemon, now and then: report the repeats that are due, and start
+/// a new log file when `log_to`'s has grown too large.
+pub fn log_tend() {
+    let mut l = LOG.lock().unwrap_or_else(|e| e.into_inner());
+    if l.recent.is_empty() {
+        return; // nothing written lately
+    }
+    let lines = l.due(mono_ns());
+    log_write(&lines);
+    if let Some(p) = l.path.as_ref().filter(|p| fs::metadata(p).is_ok_and(|m| m.len() > LOG_MAX)) {
+        let _ = open_log(p);
+    }
+}
+
 /// Send this process's stderr (and so `elog!`) to `path`, appended. A log
-/// over 1 MiB is moved to `path.1` first, so two at most are kept.
+/// over 1 MiB is moved to `path.1` first, so two at most are kept; the
+/// daemon checks again as it runs (`log_tend`). Only the user can read it:
+/// messages name clients, addresses and paths.
 pub fn log_to(path: &Path) -> io::Result<()> {
-    if fs::metadata(path).is_ok_and(|m| m.len() > 1 << 20) {
+    open_log(path)?;
+    LOG.lock().unwrap_or_else(|e| e.into_inner()).path = Some(path.to_path_buf());
+    Ok(())
+}
+
+fn open_log(path: &Path) -> io::Result<()> {
+    if fs::metadata(path).is_ok_and(|m| m.len() > LOG_MAX) {
         let mut old = path.as_os_str().to_owned();
         old.push(".1");
         let _ = fs::rename(path, old);
@@ -1081,10 +1241,14 @@ pub fn log_to(path: &Path) -> io::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         mkdirp(dir)?;
     }
-    let f = OpenOptions::new().create(true).append(true).open(path)?;
+    let f = private(OpenOptions::new().create(true).append(true)).open(path)?;
     #[cfg(unix)]
     {
         use std::os::fd::IntoRawFd;
+        // one an earlier bedside made (not a device or a pipe)
+        if f.metadata().is_ok_and(|m| m.is_file() && m.mode() & 0o077 != 0) {
+            let _ = f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600));
+        }
         // SAFETY: fd is ours; dup2 makes it fd 2 (the original is closed).
         let fd = f.into_raw_fd();
         if unsafe { libc::dup2(fd, 2) } < 0 {
@@ -1105,9 +1269,28 @@ pub fn log_to(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+static LOG_STAMPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Start each message with the local time from here on, when stderr is a log
+/// file: a terminal's reader knows when it is, the journal notes it itself.
+pub fn stamp_logs() {
+    use std::io::IsTerminal;
+    LOG_STAMPS.store(!io::stderr().is_terminal() && getenv("JOURNAL_STREAM").is_none(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What `elog!` puts before a message: "2026-12-16 08:03:00 ", or nothing.
+pub fn log_stamp() -> String {
+    if LOG_STAMPS.load(std::sync::atomic::Ordering::Relaxed) { stamp_at(&crate::tz::Zone::Local, now()) } else { String::new() }
+}
+
+fn stamp_at(zone: &crate::tz::Zone, t: i64) -> String {
+    let c = zone.civil(t);
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02} ", c.year, c.mon, c.mday, c.hour, c.min, c.sec)
+}
+
 #[macro_export]
 macro_rules! elog {
-    ($($arg:tt)*) => { eprintln!("{}: {}", $crate::sys::PROG, format_args!($($arg)*)) };
+    ($($arg:tt)*) => { $crate::sys::log(format_args!($($arg)*)) };
 }
 
 /// (user+system CPU microseconds, max RSS KiB) of this process.
@@ -1130,6 +1313,20 @@ pub fn rusage() -> (i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_addresses_of_both_families() {
+        for a in ["localhost:7777", "LOCALHOST", "127.0.0.1:7777", "127.9.9.9", "[::1]:7777", "::1", "[::ffff:127.0.0.1]:1", "[::]:7777"] {
+            assert!(is_local_addr(a), "{a}");
+        }
+        for a in ["nas:7777", "192.0.2.1:7777", "[2001:db8::1]:7777", "2001:db8::1", "[ff02::1]:7777", "[::ffff:192.0.2.1]:1", ""] {
+            assert!(!is_local_addr(a), "{a}");
+        }
+        for (_, a) in ipv4_addrs() {
+            assert!(is_local_addr(&format!("{a}:7777")), "{a}");
+        }
+    }
+
     #[test]
     fn hardening_helpers() {
         assert!(sane_time(0) && sane_time((1 << 62) - 1) && !sane_time(1 << 62) && !sane_time(i64::MIN));
@@ -1158,7 +1355,51 @@ mod tests {
         write_atomic(&d, "b", b"y").unwrap();
         write_atomic(&d, "b", b"z").unwrap();
         assert_eq!(fs::read(d.join("b")).unwrap(), b"z");
+        // a rename that fails leaves no temp file
+        mkdirp(d.join("c/full")).unwrap();
+        assert!(write_atomic(&d, "c", b"x").is_err());
+        assert!(!d.join(".tmp-c").exists());
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// `replace_file` writes through symlinks (dangling ones too), keeps
+    /// the mode and leaves nothing beside the file.
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_file_keeps_its_link_and_mode() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmp = crate::store::TmpDir::new("replace-file");
+        let d = &tmp.0;
+        mkdirp(d.join("dots")).unwrap();
+        fs::write(d.join("dots/real"), b"old").unwrap();
+        fs::set_permissions(d.join("dots/real"), fs::Permissions::from_mode(0o640)).unwrap();
+        symlink("dots/real", d.join("link")).unwrap();
+        replace_file(&d.join("link"), b"new").unwrap();
+        assert!(fs::symlink_metadata(d.join("link")).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(d.join("dots/real")).unwrap(), b"new");
+        assert_eq!(fs::metadata(d.join("dots/real")).unwrap().permissions().mode() & 0o777, 0o640);
+        // a link to a file that is not there yet, in a directory that is not
+        symlink("later/real", d.join("dangling")).unwrap();
+        replace_file(&d.join("dangling"), b"x").unwrap();
+        assert_eq!(fs::read(d.join("later/real")).unwrap(), b"x");
+        assert_eq!(fs::metadata(d.join("later/real")).unwrap().permissions().mode() & 0o777, 0o600);
+        symlink("loop", d.join("loop")).unwrap();
+        assert!(replace_file(&d.join("loop"), b"x").is_err());
+        // a failed rename cleans up
+        mkdirp(d.join("dir/full")).unwrap();
+        assert!(replace_file(&d.join("dir"), b"x").is_err());
+        // two writers at once: one of the two texts, whole
+        std::thread::scope(|s| {
+            for b in [b'a', b'b'] {
+                let p = d.join("link");
+                s.spawn(move || (0..20).for_each(|_| replace_file(&p, &[b; 4096]).unwrap()));
+            }
+        });
+        let got = fs::read(d.join("link")).unwrap();
+        assert!(got.len() == 4096 && got.iter().all(|&b| b == got[0]));
+        for dir in [d.clone(), d.join("dots"), d.join("later")] {
+            assert!(!fs::read_dir(&dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".tmp-")), "{}", dir.display());
+        }
     }
 
     #[cfg(unix)]
@@ -1196,6 +1437,30 @@ mod tests {
         assert_eq!(parse_duration("x"), None);
         assert_eq!(parse_time("1h", 10_000), Some(10_000 - 3600));
         assert_eq!(parse_time("1796600000", 1), Some(1_796_600_000));
-        assert!(parse_time("2026-12-01 08:00", 0).is_some());
+        assert_eq!(parse_time("2026-12-01 08:00", 0), None, "a date is read in a zone");
+    }
+
+    /// X-1: a message that repeats is written once, then once a minute with
+    /// how often it came; other messages go through.
+    #[test]
+    fn the_log_collapses_repeats() {
+        let sec = 1_000_000_000;
+        let mut l = Log::default();
+        assert_eq!((l.say("a".into(), 0), l.say("a".into(), 1)), (vec!["a".to_string()], vec!["a".to_string()]), "not in a command");
+        l.collapse = true;
+        let mut lines = Vec::new();
+        for t in 0..130 {
+            lines.extend(l.say("tick failed".into(), t * sec));
+            if t == 5 {
+                lines.extend(l.say("other".into(), t * sec));
+            }
+        }
+        lines.extend(l.due(400 * sec));
+        assert_eq!(lines, ["tick failed", "other", "tick failed (repeated 59 times)", "tick failed (repeated 60 times)", "tick failed (repeated 10 times)"]);
+        assert!(l.due(500 * sec).is_empty() && l.recent.is_empty());
+        for i in 0..40 {
+            assert_eq!(l.say(format!("m{i}"), 500 * sec).len(), 1);
+        }
+        assert!(l.recent.len() <= 16);
     }
 }

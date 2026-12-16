@@ -5,8 +5,8 @@
 //! The first line is `t=<unix milliseconds>`, when the daemon saw the
 //! changes. Every other line is one event: tab-separated `key=value` fields
 //! in any order, the first `ev=<name>`; values hold no tabs or newlines.
-//! A field that is not known or withheld is left out (an empty text value
-//! reads the same), and reads as None.
+//! A field that is not known or withheld is left out, and reads as None
+//! (a listener without a `name` as one with an empty name).
 //!
 //! [`parse`] tells three kinds of line apart: an event it knows, a
 //! well-formed event of a name it does not know ([`EventKind::Unknown`],
@@ -17,6 +17,7 @@
 //! | `ev` | fields |
 //! |------|--------|
 //! | `listener.opened`, `listener.closed` | `proto`, `addr`, `port` (always sent); `pid`, `ppid`, `uid` (each left out when not known), `name`; `args` where `[api] proc_args` allows |
+//! | `mark` | `t`, `kind`, and `end` and `text` where it has them: the mark as in [`crate::marks`]; a suspend that goes on is sent again with the same `t` |
 //! | `resync` | `dropped`: events this subscriber lost (its queue overflowed): ask for the state again |
 //!
 //! ```
@@ -41,7 +42,7 @@ use crate::listening::{Listener, Proto};
 use std::fmt::Write as _;
 
 /// The most bytes of one free-text value (a process name or command line);
-/// longer ones are cut on a character boundary.
+/// longer ones are cut on a character boundary, when written and when read.
 pub const MAX_VALUE: usize = 1024;
 
 /// One event: when the daemon saw it, and what happened. Later versions
@@ -63,6 +64,8 @@ pub enum EventKind {
     ListenerOpened(Listener),
     /// a socket stopped listening
     ListenerClosed(Listener),
+    /// a mark was added, or the last suspend's got a later end
+    Mark(crate::marks::Mark),
     /// this subscriber's event queue overflowed and `dropped` events were
     /// lost: what the client knows may be stale, so it asks for the state
     /// again (`t`)
@@ -88,6 +91,7 @@ impl EventKind {
         match self {
             EventKind::ListenerOpened(_) => "listener.opened",
             EventKind::ListenerClosed(_) => "listener.closed",
+            EventKind::Mark(_) => "mark",
             EventKind::Resync { .. } => "resync",
             EventKind::Unknown(name) => name,
         }
@@ -102,6 +106,14 @@ fn clean(s: &str, out: &mut String) {
         n -= 1;
     }
     out.extend(s[..n].chars().map(|c| if c.is_control() { ' ' } else { c }));
+}
+
+/// A value as read: no longer than [`MAX_VALUE`] and without control
+/// characters, whatever the peer sent.
+fn cleaned(v: &str) -> String {
+    let mut s = String::new();
+    clean(v, &mut s);
+    s
 }
 
 fn field(out: &mut String, k: &str, v: &str) {
@@ -122,8 +134,9 @@ pub fn write_header(out: &mut String, t_ms: i64) {
     let _ = writeln!(out, "t={t_ms}");
 }
 
-/// Append `e` as one line. Fields that are None are left out; a text
-/// field that is `Some("")` is left out too (it reads back as None).
+/// Append `e` as one line. Fields that are None are left out; a
+/// listener's `name` is always written, and an empty text value is written
+/// as it is (`args=`, which reads back as `Some("")`).
 pub fn write_line(out: &mut String, e: &EventKind) {
     out.push_str("ev=");
     clean(e.name(), out);
@@ -138,6 +151,7 @@ pub fn write_line(out: &mut String, e: &EventKind) {
                 field(out, "args", a);
             }
         }
+        EventKind::Mark(m) => crate::marks::write_fields(out, m),
         EventKind::Resync { dropped } => {
             let _ = write!(out, "\tdropped={dropped}");
         }
@@ -226,15 +240,16 @@ fn parse_fields(line: &str) -> Result<EventKind, &'static str> {
         l.pid = f.num("pid", "bad pid")?;
         l.ppid = f.num("ppid", "bad ppid")?;
         l.uid = f.num("uid", "bad uid")?;
-        l.name = f.get("name").unwrap_or("").to_string();
-        l.args = f.get("args").map(str::to_string);
+        l.name = cleaned(f.get("name").unwrap_or(""));
+        l.args = f.get("args").map(cleaned);
         Ok(l)
     };
     Ok(match name {
         "listener.opened" => EventKind::ListenerOpened(listener()?),
         "listener.closed" => EventKind::ListenerClosed(listener()?),
+        "mark" => EventKind::Mark(line.split_once('\t').and_then(|(_, m)| crate::marks::parse_line(m)).ok_or("bad mark")?),
         "resync" => EventKind::Resync { dropped: f.need("dropped", "no dropped")?.parse().map_err(|_| "bad dropped")? },
-        other => EventKind::Unknown(other.to_string()),
+        other => EventKind::Unknown(cleaned(other)),
     })
 }
 
@@ -380,5 +395,23 @@ mod tests {
         let Ok(EventKind::ListenerOpened(l)) = parse_line(&s) else { panic!("{s}") };
         assert_eq!(l.name.len(), MAX_VALUE);
         assert!(Malformed::new(&"é".repeat(MAX_VALUE), "x").line.len() <= MAX_VALUE);
+    }
+
+    /// A peer that does not cut or clean its values does not make the
+    /// reader hold them whole.
+    #[test]
+    fn values_are_cut_and_cleaned_when_read() {
+        let long = "x".repeat(10 * MAX_VALUE);
+        let line = format!("ev=listener.opened\tproto=tcp\taddr=::\tport=80\tname=a\x1b[2J{long}\targs={long}");
+        let Ok(EventKind::ListenerOpened(l)) = parse_line(&line) else { panic!() };
+        assert_eq!((l.name.len(), l.args.as_ref().map(String::len)), (MAX_VALUE, Some(MAX_VALUE)));
+        assert!(l.name.starts_with("a [2J"), "{:?}", &l.name[..8]);
+        assert!(matches!(parse_line(&format!("ev={long}")), Ok(EventKind::Unknown(n)) if n.len() == MAX_VALUE));
+        // an empty value is written, and reads back as it was
+        let mut l = Listener::new(Proto::Tcp, "::".parse().unwrap(), 80);
+        l.args = Some(String::new());
+        let mut s = String::new();
+        write_line(&mut s, &EventKind::ListenerOpened(l.clone()));
+        assert_eq!(parse_line(&s), Ok(EventKind::ListenerOpened(l)), "{s}");
     }
 }

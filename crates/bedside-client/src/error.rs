@@ -133,12 +133,31 @@ impl ConnError {
     /// The error for an `E` frame's text: [`ConnError::Auth`] for the
     /// handshake's names, else [`ConnError::Server`].
     pub fn from_err_frame(payload: &[u8]) -> ConnError {
-        let name = String::from_utf8_lossy(payload);
+        let name = err_text(payload);
         match AuthError::from_name(&name) {
             Some(a) => ConnError::Auth(a),
             None => ConnError::Server(ServerError::from_name(&name)),
         }
     }
+}
+
+/// The most characters of an error text this crate does not know that it
+/// hands on.
+const MAX_ERR_TEXT: usize = 200;
+
+/// `s` as a message may show it: at most [`MAX_ERR_TEXT`] characters, and
+/// no control characters (a terminal would act on them) or marks that turn
+/// the direction of the text round. A peer's error text can come before
+/// either side has proved who it is.
+fn clean(s: &str) -> String {
+    let odd = |c: char| c.is_control() || matches!(c, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    s.chars().take(MAX_ERR_TEXT).map(|c| if odd(c) { ' ' } else { c }).collect()
+}
+
+/// An `E` frame's text, cleaned (the payload may be megabytes: only its
+/// start is looked at).
+pub(crate) fn err_text(payload: &[u8]) -> String {
+    clean(&String::from_utf8_lossy(&payload[..payload.len().min(4 * MAX_ERR_TEXT)]))
 }
 
 impl fmt::Display for ConnError {
@@ -290,7 +309,8 @@ pub enum ServerError {
     /// `SaveFailed`: the daemon could not write its config file (`u`);
     /// nothing changed
     SaveFailed,
-    /// a name not listed above
+    /// a name not listed above: at most 200 characters of it, without
+    /// control characters
     Other(String),
 }
 
@@ -306,7 +326,7 @@ impl ServerError {
             err::RELOAD_FAILED => ServerError::ReloadFailed,
             err::SYS => ServerError::Sys,
             err::SAVE_FAILED => ServerError::SaveFailed,
-            other => ServerError::Other(other.to_string()),
+            other => ServerError::Other(clean(other)),
         }
     }
 
@@ -349,7 +369,9 @@ impl From<bedside_proto::QueryError> for ServerError {
 pub enum AuthError {
     /// `AuthFailed`: unknown name, wrong or revoked secret
     Rejected,
-    /// `RateLimited`: too many failed attempts from this address
+    /// `RateLimited`: too many failed attempts from this address. It says
+    /// nothing about the token: the same one may be taken later, so a
+    /// client that reconnects by itself may go on, after a longer pause.
     RateLimited,
     /// `AuthRequired`: a request before authenticating on a daemon that
     /// requires a token
@@ -367,7 +389,8 @@ pub enum AuthError {
     NoRemote,
     /// the token could not be read
     Key(KeyError),
-    /// another error during the handshake (its name)
+    /// another error during the handshake: its name, at most 200
+    /// characters of it, without control characters
     Other(String),
     /// a token was given for this host, and the daemon asks for none
     /// (`[api] auth = "off"`): the client does not go on in the clear, as
@@ -396,7 +419,7 @@ impl AuthError {
     /// The variant for an `E` frame during the handshake: any name is an
     /// authentication failure there.
     pub(crate) fn from_handshake(name: &str) -> AuthError {
-        AuthError::from_name(name).unwrap_or_else(|| AuthError::Other(name.to_string()))
+        AuthError::from_name(name).unwrap_or_else(|| AuthError::Other(clean(name)))
     }
 }
 
@@ -453,6 +476,23 @@ mod tests {
         assert_eq!(ConnError::Auth(AuthError::Rejected).to_string(), "auth failed");
         assert_eq!(chain(&ConnError::Auth(AuthError::Rejected)), "auth failed: token rejected (unknown name, wrong or revoked secret)");
         assert_eq!(ConnError::corrupt("live sample").to_string(), "Corrupt (live sample)");
+    }
+
+    /// What a peer sends as an error does not reach the terminal as it is,
+    /// nor whole.
+    #[test]
+    fn peer_error_texts_are_bounded_and_cleaned() {
+        let mut raw = "\x1b]0;x\x07é:\\Users\\a\r\n\u{9b}\u{202e}".as_bytes().to_vec();
+        raw.extend(std::iter::repeat_n("é".as_bytes(), 1 << 20).flatten());
+        let ok = |s: &str| s.chars().count() <= 200 && !s.chars().any(|c| c.is_control() || c == '\u{202e}') && s.contains("é:\\Users\\a");
+        let ConnError::Server(ServerError::Other(s)) = ConnError::from_err_frame(&raw) else { panic!() };
+        assert!(ok(&s), "{s:?}");
+        let mut hs = crate::auth::Handshake::with_key(None);
+        let Err(ConnError::Auth(AuthError::Other(s))) = hs.on_frame(bedside_proto::resp::ERR, &raw, &mut Vec::new()) else { panic!() };
+        assert!(ok(&s), "{s:?}");
+        let ServerError::Other(s) = ServerError::from_name("a\tb") else { panic!() };
+        assert_eq!(s, "a b");
+        assert!(matches!(ConnError::from_err_frame(b"\xff\xfe"), ConnError::Server(ServerError::Other(s)) if s == "\u{fffd}\u{fffd}"));
     }
 
     #[cfg(unix)]

@@ -8,7 +8,6 @@
 //! open; it is bridged to a loopback socket so that [`poll`] (WSAPoll)
 //! waits on sockets only, and a client checks that the pipe belongs to its
 //! own user (or to Administrators or SYSTEM) before it sends anything.
-//! [`LocalListener`] is the daemon's end, for servers and tests.
 use crate::addr::Addr;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -20,17 +19,45 @@ use std::time::Duration;
 pub use libc::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT};
 #[cfg(unix)]
 pub use std::os::fd::{AsRawFd, RawFd};
+/// The daemon's end of the local socket: for bedside itself, no stable API.
 #[cfg(unix)]
-pub use std::os::unix::net::{UnixListener as LocalListener, UnixStream as LocalStream};
+#[doc(hidden)]
+pub use std::os::unix::net::UnixListener as LocalListener;
+#[cfg(unix)]
+pub use std::os::unix::net::UnixStream as LocalStream;
+
 /// One entry for [`poll`]: a descriptor, the events to wait for, the
-/// events that happened.
+/// events that happened. (Laid out as the system's `pollfd`.)
 #[cfg(unix)]
-pub type PollFd = libc::pollfd;
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PollFd {
+    /// the descriptor (negative: skipped)
+    pub fd: RawFd,
+    /// what to wait for: [`POLLIN`], [`POLLOUT`]
+    pub events: i16,
+    /// what happened
+    pub revents: i16,
+}
+
+// `poll` hands a slice of these to poll(2)
+#[cfg(unix)]
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<PollFd>() == size_of::<libc::pollfd>() && align_of::<PollFd>() == align_of::<libc::pollfd>());
+    assert!(offset_of!(PollFd, fd) == offset_of!(libc::pollfd, fd));
+    assert!(offset_of!(PollFd, events) == offset_of!(libc::pollfd, events));
+    assert!(offset_of!(PollFd, revents) == offset_of!(libc::pollfd, revents));
+};
 
 #[cfg(windows)]
-pub use crate::win::net::{AsRawFd, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, RawFd, tcp_pair};
+pub use crate::win::net::{AsRawFd, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, RawFd};
 #[cfg(windows)]
-pub use crate::win::pipe::{LocalListener, LocalStream, default_name, pipe_name};
+pub use crate::win::pipe::{LocalStream, default_name, pipe_name};
+/// For bedside itself, no stable API.
+#[cfg(windows)]
+#[doc(hidden)]
+pub use crate::win::{net::tcp_pair, pipe::LocalListener};
 
 pub use crate::addr::is_socket_path;
 
@@ -73,8 +100,9 @@ pub fn pollfd(fd: RawFd, events: i16) -> PollFd {
 pub fn poll(fds: &mut [PollFd], timeout: Option<Duration>) -> i32 {
     let ms = poll_ms(timeout);
     #[cfg(unix)]
-    // SAFETY: fds is a valid, initialized pollfd slice.
-    return unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
+    // SAFETY: fds is a valid, initialized slice of entries laid out as pollfd
+    // (checked where PollFd is defined).
+    return unsafe { libc::poll(fds.as_mut_ptr().cast::<libc::pollfd>(), fds.len() as libc::nfds_t, ms) };
     #[cfg(windows)]
     return crate::win::net::poll(fds, ms);
 }
@@ -170,6 +198,18 @@ impl Stream {
         self.shutdown(std::net::Shutdown::Both)
     }
 
+    /// How long a write may wait for room (None: no limit); then it fails
+    /// with `WouldBlock` or `TimedOut`.
+    pub fn set_write_timeout(&self, d: Option<Duration>) -> io::Result<()> {
+        // zero is refused by the system calls
+        let d = d.map(|d| d.max(Duration::from_millis(1)));
+        match self {
+            Stream::Local(s) => s.set_write_timeout(d),
+            Stream::Tcp(s) => s.set_write_timeout(d),
+            Stream::Child(s) => s.sock.set_write_timeout(d),
+        }
+    }
+
     /// Switch non-blocking mode on or off.
     pub fn set_nonblocking(&self, nb: bool) -> io::Result<()> {
         match self {
@@ -208,19 +248,29 @@ type ChildSock = TcpStream;
 /// parent's, where ssh asks for passwords and reports errors).
 ///
 /// When the last handle on it ([`Stream::try_clone`] makes more) is
-/// dropped, the child is killed if it is still running, and reaped.
+/// dropped, the child's stdin closes; a child that has not ended a quarter
+/// of a second later is killed. Either way it is reaped.
 pub struct ChildStream {
+    // before `child`: dropped first, so the child sees the end of its input
     sock: ChildSock,
     child: Arc<ChildGuard>,
 }
 
 struct ChildGuard(Mutex<Child>);
 
+/// How long a child gets to end by itself once its stdin closed.
+const CHILD_GRACE: Duration = Duration::from_millis(250);
+
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         let c = self.0.get_mut().unwrap_or_else(|e| e.into_inner());
-        if let Ok(None) = c.try_wait() {
-            let _ = c.kill();
+        let until = std::time::Instant::now() + CHILD_GRACE;
+        while let Ok(None) = c.try_wait() {
+            if std::time::Instant::now() >= until {
+                let _ = c.kill();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
         let _ = c.wait();
     }
@@ -349,7 +399,11 @@ fn resolve(host: &str, port: u16, timeout: Option<Duration>) -> io::Result<Vec<s
 /// the profile that puts `~/.local/bin` (where bedside's `install.sh`, and
 /// INSTALL.md, put it) on the `PATH`, so a plain
 /// `ssh HOST bedside connect --stdio` exits with 127 there. BatchMode makes
-/// ssh fail (255) rather than ask for a password on the terminal.
+/// ssh fail (255) rather than ask for a password on the terminal. The other
+/// options are those of [`ssh_command_with`], with 10 seconds to connect.
+///
+/// Err (`InvalidInput`) for a host that is empty or holds control
+/// characters.
 ///
 /// This builds a POSIX-shell command (Linux, macOS, BSD). For Windows
 /// OpenSSH remotes (`cmd.exe` or PowerShell), use [`ssh_command_for`],
@@ -358,25 +412,28 @@ fn resolve(host: &str, port: u16, timeout: Option<Duration>) -> io::Result<Vec<s
 /// automatically).
 ///
 /// ```no_run
-/// let c = bedside_client::Client::over_command(bedside_client::transport::ssh_command("nas"));
+/// # fn main() -> Result<(), bedside_client::ConnError> {
+/// let c = bedside_client::Client::over_command(bedside_client::transport::ssh_command("nas")?)?;
+/// # Ok(())
+/// # }
 /// ```
-pub fn ssh_command(host: &str) -> Command {
+pub fn ssh_command(host: &str) -> io::Result<Command> {
     ssh_command_for(host, SshShell::Posix)
 }
 
 /// The command that reaches `host`'s daemon over SSH using a specific remote
-/// login shell ([`SshShell`]).
+/// login shell ([`SshShell`]); otherwise as [`ssh_command`].
 ///
 /// ```no_run
 /// use bedside_client::transport::{SshShell, ssh_command_for};
 ///
-/// let c = bedside_client::Client::over_command(ssh_command_for("winbox", SshShell::Cmd));
+/// # fn main() -> Result<(), bedside_client::ConnError> {
+/// let c = bedside_client::Client::over_command(ssh_command_for("winbox", SshShell::Cmd)?)?;
+/// # Ok(())
+/// # }
 /// ```
-pub fn ssh_command_for(host: &str, shell: SshShell) -> Command {
-    let mut cmd = Command::new("ssh");
-    // `--`: a host that starts with `-` is not taken for an option
-    cmd.args(["-o", "BatchMode=yes", "--", host, shell.remote_command()]);
-    cmd
+pub fn ssh_command_for(host: &str, shell: SshShell) -> io::Result<Command> {
+    ssh_command_with(host, shell, &SshOptions::new().connect_timeout(10))
 }
 
 /// The remote login shell an SSH target uses to run `bedside connect --stdio`.
@@ -458,7 +515,17 @@ impl std::str::FromStr for SshShell {
 
 /// Options for connecting to a host's daemon over SSH
 /// ([`ssh_command_with`], [`Client::over_ssh_with`](crate::Client::over_ssh_with)).
+/// Later versions may add fields: start from [`SshOptions::new`] and set
+/// what differs, with the methods or the fields.
+///
+/// ```
+/// use bedside_client::transport::{SshOptions, SshShell};
+///
+/// let o = SshOptions::new().shell(SshShell::Cmd).connect_timeout(10).arg("-p").arg("2222");
+/// assert_eq!(o.extra_args, ["-p", "2222"]);
+/// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SshOptions {
     /// The remote login shell (`None`: try [`SshShell::Posix`], then
     /// [`SshShell::Cmd`], then [`SshShell::PowerShell`]).
@@ -474,6 +541,43 @@ pub struct SshOptions {
     /// Redirect ssh's stderr to null (`Stdio::null()`), as a background
     /// daemon does so ssh messages do not flood its log.
     pub quiet_stderr: bool,
+}
+
+impl SshOptions {
+    /// Every option at its default.
+    pub fn new() -> SshOptions {
+        SshOptions::default()
+    }
+
+    /// Set [`SshOptions::shell`].
+    pub fn shell(mut self, shell: SshShell) -> SshOptions {
+        self.shell = Some(shell);
+        self
+    }
+
+    /// Set [`SshOptions::binary`].
+    pub fn binary(mut self, binary: impl Into<String>) -> SshOptions {
+        self.binary = Some(binary.into());
+        self
+    }
+
+    /// Set [`SshOptions::connect_timeout`], in seconds.
+    pub fn connect_timeout(mut self, secs: u32) -> SshOptions {
+        self.connect_timeout = Some(secs);
+        self
+    }
+
+    /// Add one to [`SshOptions::extra_args`].
+    pub fn arg(mut self, arg: impl Into<String>) -> SshOptions {
+        self.extra_args.push(arg.into());
+        self
+    }
+
+    /// Set [`SshOptions::quiet_stderr`].
+    pub fn quiet_stderr(mut self, quiet: bool) -> SshOptions {
+        self.quiet_stderr = quiet;
+        self
+    }
 }
 
 /// What [`ssh_command`] runs on a Unix host (one argument: ssh hands it to
@@ -609,6 +713,12 @@ pub fn remote_command(shell: SshShell, binary: Option<&str>) -> io::Result<Strin
 }
 
 /// Build an `ssh` [`Command`] targeting `host` with `shell` and `opts`.
+///
+/// It sets `ControlMaster=no`, so that this ssh never becomes the master
+/// of the user's shared connections, which would end with it (it still goes
+/// through a master that is already there), and `ServerAliveInterval=15`
+/// with `ServerAliveCountMax=3`, so that a peer that is gone ends it within
+/// a minute. [`SshOptions::extra_args`] come before these and win.
 pub fn ssh_command_with(host: &str, shell: SshShell, opts: &SshOptions) -> io::Result<Command> {
     validate_ssh_host(host)?;
     let remote = remote_command(shell, opts.binary.as_deref())?;
@@ -617,9 +727,9 @@ pub fn ssh_command_with(host: &str, shell: SshShell, opts: &SshOptions) -> io::R
     if let Some(secs) = opts.connect_timeout {
         cmd.args(["-o", &format!("ConnectTimeout={secs}")]);
     }
-    if !opts.extra_args.is_empty() {
-        cmd.args(&opts.extra_args);
-    }
+    cmd.args(&opts.extra_args);
+    // ssh takes the first value it is given of an option
+    cmd.args(SSH_KEEP);
     // `--`: a host that starts with `-` is not taken for an option
     cmd.args(["--", host, &remote]);
     if opts.quiet_stderr {
@@ -627,6 +737,9 @@ pub fn ssh_command_with(host: &str, shell: SshShell, opts: &SshOptions) -> io::R
     }
     Ok(cmd)
 }
+
+/// Options of every ssh that [`ssh_command_with`] builds.
+const SSH_KEEP: [&str; 6] = ["-o", "ControlMaster=no", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"];
 
 #[cfg(test)]
 mod tests {
@@ -687,8 +800,16 @@ mod tests {
         let out = Command::new("sh").args(["-c", &script.replace("exec bedside", "echo \"$PATH\" bedside")]).output().unwrap();
         let s = String::from_utf8(out.stdout).unwrap();
         assert!(s.contains("/.local/bin:") && s.ends_with("/opt/homebrew/bin bedside connect --stdio\n"), "{s}");
-        let c = ssh_command("nas");
-        assert_eq!(c.get_args().collect::<Vec<_>>(), ["-o", "BatchMode=yes", "--", "nas", SSH_REMOTE]);
+        let c = ssh_command("nas").unwrap();
+        assert_eq!(c.get_args().collect::<Vec<_>>(), short_args("nas", SSH_REMOTE));
+    }
+
+    /// What `ssh_command` and `ssh_command_for` pass to ssh.
+    fn short_args<'a>(host: &'a str, remote: &'a str) -> Vec<&'a str> {
+        let mut v = vec!["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"];
+        v.extend(SSH_KEEP);
+        v.extend(["--", host, remote]);
+        v
     }
 
     #[test]
@@ -747,11 +868,9 @@ mod tests {
         assert!(SSH_REMOTE_POWERSHELL.contains("exit $pr.ExitCode"));
 
         // ssh_command_for picks the shell's remote command
-        assert_eq!(ssh_command_for("winbox", SshShell::Cmd).get_args().collect::<Vec<_>>(), ["-o", "BatchMode=yes", "--", "winbox", SSH_REMOTE_CMD]);
-        assert_eq!(
-            ssh_command_for("winbox", SshShell::PowerShell).get_args().collect::<Vec<_>>(),
-            ["-o", "BatchMode=yes", "--", "winbox", SSH_REMOTE_POWERSHELL]
-        );
+        let args = |sh| ssh_command_for("winbox", sh).unwrap().get_args().map(|a| a.to_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(args(SshShell::Cmd), short_args("winbox", SSH_REMOTE_CMD));
+        assert_eq!(args(SshShell::PowerShell), short_args("winbox", SSH_REMOTE_POWERSHELL));
     }
 
     #[test]
@@ -818,14 +937,20 @@ mod tests {
         };
         let cmd = ssh_command_with("-oProxyCommand=evil", SshShell::PowerShell, &opts).unwrap();
         let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
-        assert_eq!(args[..9], ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-i", "/keys/win", "-p", "2222", "--"]);
+        assert_eq!(args[..8], ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-i", "/keys/win", "-p", "2222"]);
+        // never the master of the user's shared connections, and a dead
+        // peer is noticed
+        assert_eq!(args[8..14], SSH_KEEP);
+        assert_eq!(args[14], "--");
         // host starting with '-' comes strictly after '--'
-        assert_eq!(args[9], "-oProxyCommand=evil");
-        assert!(args[10].to_str().unwrap().contains(r"C:\Tools\bedside.exe"));
+        assert_eq!(args[15], "-oProxyCommand=evil");
+        assert!(args[16].to_str().unwrap().contains(r"C:\Tools\bedside.exe"));
 
         // Invalid hosts rejected
         for bad in ["", "  ", "host\nProxyCommand=id", "host\0"] {
             assert_eq!(ssh_command_with(bad, SshShell::Posix, &SshOptions::default()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(ssh_command(bad).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(ssh_command_for(bad, SshShell::Cmd).unwrap_err().kind(), io::ErrorKind::InvalidInput);
         }
     }
 
@@ -892,6 +1017,34 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ARGS:connect --stdio");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Dropping the stream lets a child that ends with its input end by
+    /// itself; one that does not is killed soon after.
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_child_may_finish_before_it_is_killed() {
+        let dir = std::env::temp_dir().join(format!("bedside-child-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let done = dir.join("done");
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "cat; : > \"$0\""]).arg(&done);
+        let mut s = Stream::Child(ChildStream::spawn(cmd).unwrap());
+        // an echo: it is running before its input ends
+        s.write_all(b"x").unwrap();
+        s.read_exact(&mut [0u8; 1]).unwrap();
+        drop(s);
+        assert!(done.exists(), "killed before it could finish");
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let s = ChildStream::spawn(cmd).unwrap();
+        let (pid, t0) = (s.id(), std::time::Instant::now());
+        drop(s);
+        assert!(t0.elapsed() >= CHILD_GRACE && t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+        // SAFETY: signal 0 only asks whether the process is there.
+        assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1, "still there");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A child process as the transport: `cat` echoes what we send, and

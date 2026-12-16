@@ -6,6 +6,9 @@
 
 use bedside_proto::series::{self, PowerRole};
 
+/// The power series besides the GPUs' own.
+const FIXED: [&str; 8] = [series::P_MODULE, series::P_SYS, series::P_APU, series::P_CPU, series::P_GPU, series::P_ANE, series::P_DRAM, series::P_PKG];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     System,
@@ -131,8 +134,30 @@ pub fn is_gpu_power(n: &str) -> bool {
 
 /// The series `wall` may read, for a query.
 pub fn inputs(names: &[String]) -> Vec<String> {
-    const FIXED: [&str; 8] = [series::P_MODULE, series::P_SYS, series::P_APU, series::P_CPU, series::P_GPU, series::P_ANE, series::P_DRAM, series::P_PKG];
     names.iter().filter(|n| is_gpu_power(n) || FIXED.contains(&n.as_str())).cloned().collect()
+}
+
+/// Seconds a bucket of `step` s with `n` samples counts for: what its daemon
+/// says they cover, which for samples taken at a longer interval is more
+/// than the bucket's width (the buckets up to the next sample are empty);
+/// from an older daemon, which does not say, `n` at its `interval`.
+pub fn bucket_secs(covered: Option<f64>, n: i64, interval: u32, step: u32) -> f64 {
+    let iv = interval.max(1);
+    match covered {
+        // (no interval is longer than an hour)
+        Some(s) => s.clamp(0.0, step.max(3600) as f64),
+        None => (n.max(0) as f64 * iv as f64).min(step.max(iv) as f64),
+    }
+}
+
+/// [`bucket_secs`] of bucket `i` of an answer's power series: that of the
+/// most covered one.
+#[cfg(feature = "tui")]
+pub fn answer_secs(r: &crate::proto::RFrame, i: usize, interval: u32) -> f64 {
+    let power = |n: &str| is_gpu_power(n) || FIXED.contains(&n);
+    (r.series.iter().filter(|s| power(&s.name)))
+        .filter_map(|s| Some(bucket_secs(s.covered(i).map(f64::from), s.buckets.get(i)?.n as i64, interval, r.step)))
+        .fold(0.0, f64::max)
 }
 
 #[cfg(test)]

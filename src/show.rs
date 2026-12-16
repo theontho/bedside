@@ -4,11 +4,13 @@
 //! Samples come through the daemon (the local socket, or `--host`), which
 //! includes the open hour; without a daemon from the chunk files and the
 //! WAL, so the seconds before a crash are there right after the reboot.
-//! `tail` prints the last few, then polls for new ones every interval.
+//! `tail` prints the last few, then polls for new ones every interval,
+//! waiting for the daemon while it is away.
 use crate::config::Config;
 use crate::proto::RFrame;
-use crate::report::Source;
-use crate::sys;
+use crate::report::{self, Source};
+use crate::tz::{MinuteClock, Zone};
+use crate::{json, proto, sys};
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::ops::Range;
@@ -61,7 +63,7 @@ impl Cols {
         let has = |n: &str| names.iter().any(|x| x == n);
         let pick = |suffix: &str| -> Vec<String> {
             let mut v: Vec<String> = names.iter().filter(|n| n.starts_with("d.") && n.ends_with(suffix)).cloned().collect();
-            v.sort();
+            v.sort_unstable();
             v
         };
         let net = |suffix: &str| -> Vec<String> {
@@ -70,11 +72,11 @@ impl Cols {
                 .filter(|n| n.starts_with("n.") && n.ends_with(suffix))
                 .filter(|n| {
                     let ifc = &n[2..n.len() - suffix.len()];
-                    !matches!(kind_of(ifc).as_deref(), Some("tailscale") | Some("vpn"))
+                    !matches!(kind_of(ifc).as_deref(), Some("tailscale" | "vpn" | "virtual"))
                 })
                 .cloned()
                 .collect();
-            v.sort();
+            v.sort_unstable();
             v
         };
         let gpu = [("g0.pw", "g0.t", "g0.u"), ("a0.pw", "t.agpu", "a0.u"), ("p.gpu", "m0.t", "m0.u"), ("v0.pw", "v0.t", "v0.u")]
@@ -299,10 +301,15 @@ fn fetch(src: &mut Source, cols: &Cols, start: i64, end: i64) -> io::Result<Vec<
     if end <= start {
         return Ok(Vec::new());
     }
-    Ok(rows_of(&src.query(&names, start, end, step)?))
+    let mut rows = Vec::new();
+    report::query_time_sliced(src, &names, start, end, step, |f| {
+        rows.extend(rows_of(&f));
+        Ok(())
+    })?;
+    Ok(rows)
 }
 
-/// The newest `n` samples: the last `n` intervals, else (a daemon that was
+/// The newest `n` samples up to `now`: the last `n` intervals, else (a daemon that was
 /// stopped, a host just rebooted) found back from the newest minute with
 /// data in the last week.
 fn latest(src: &mut Source, cols: &Cols, n: usize, now: i64) -> io::Result<Vec<Row>> {
@@ -333,36 +340,64 @@ fn latest(src: &mut Source, cols: &Cols, n: usize, now: i64) -> io::Result<Vec<R
     Ok(rows)
 }
 
-/// Prints rows, with a date line whenever the local date changes.
-struct Printer<'a> {
-    cols: &'a Cols,
-    day: Option<(i32, u32, u32)>,
+/// How rows are printed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Style {
+    Table,
+    /// one JSON object a line
+    Ndjson,
+    /// one document (`show` only: it has an end)
+    Json,
 }
 
-impl Printer<'_> {
+/// Prints rows: as a table with a date line whenever the local date
+/// changes, or as JSON.
+struct Printer {
+    cols: Cols,
+    style: Style,
+    day: Option<(i32, u32, u32)>,
+    clock: MinuteClock,
+}
+
+impl Printer {
+    fn new(cols: Cols, style: Style) -> Printer {
+        Printer { cols, style, day: None, clock: MinuteClock::new(Zone::Local) }
+    }
+
+    /// `{"time":"...","unix":N,"cpu":12.5,...}`: the series read for the
+    /// table, by name (null: no value).
+    fn json_row(&self, s: &mut String, t: i64, vals: &[Option<f64>]) {
+        let _ = write!(s, "{{\"time\":{},\"unix\":{t}", json::quote(&Zone::Local.iso(t)));
+        for (n, v) in self.cols.query.iter().zip(vals) {
+            match v {
+                Some(v) if v.is_finite() => {
+                    let _ = write!(s, ",{}:{v}", json::quote(n));
+                }
+                _ => {
+                    let _ = write!(s, ",{}:null", json::quote(n));
+                }
+            }
+        }
+        s.push('}');
+    }
+
     fn print(&mut self, out: &mut dyn Write, rows: &[Row]) -> io::Result<()> {
         let mut s = String::with_capacity(rows.len().min(512) * 140);
         let mut cell = String::with_capacity(24);
-        let mut cached_min = i64::MIN;
-        let mut cached_tm = sys::Tm { year: 0, mon: 0, mday: 0, hour: 0, min: 0, sec: 0 };
-        let mut min_ok = false;
-        for (t, vals) in rows {
-            let min_key = t.div_euclid(60);
-            let sec = (t - min_key * 60) as u32;
-            let tm = if min_ok && min_key == cached_min {
-                sys::Tm { sec, ..cached_tm }
+        for (i, (t, vals)) in rows.iter().enumerate() {
+            if self.style == Style::Table {
+                let tm = self.clock.at(*t);
+                if self.day != Some((tm.year, tm.mon, tm.mday)) {
+                    self.day = Some((tm.year, tm.mon, tm.mday));
+                    let _ = writeln!(s, "-- {:04}-{:02}-{:02}", tm.year, tm.mon, tm.mday);
+                }
+                self.cols.row_vals_into(&tm, vals, &mut cell, &mut s);
             } else {
-                let tm = sys::local_tm(*t);
-                cached_min = min_key;
-                cached_tm = tm;
-                min_ok = tm.sec == sec;
-                tm
-            };
-            if self.day != Some((tm.year, tm.mon, tm.mday)) {
-                self.day = Some((tm.year, tm.mon, tm.mday));
-                let _ = writeln!(s, "-- {:04}-{:02}-{:02}", tm.year, tm.mon, tm.mday);
+                self.json_row(&mut s, *t, vals);
+                if self.style == Style::Json && i + 1 < rows.len() {
+                    s.push(',');
+                }
             }
-            self.cols.row_vals_into(&tm, vals, &mut cell, &mut s);
             s.push('\n');
             if s.len() >= 65536 {
                 out.write_all(s.as_bytes())?;
@@ -376,65 +411,106 @@ impl Printer<'_> {
     }
 }
 
-/// `bedside show [-n N]` (follow = false) and `bedside tail [-n N]`.
-pub fn run(cfg: &Config, host: Option<&str>, n: Option<&str>, follow: bool) -> io::Result<()> {
-    let n = match n {
-        None => {
-            if follow {
-                10
-            } else {
-                30
-            }
-        }
-        Some(v) => v.parse::<usize>().ok().filter(|&k| (1..=100_000).contains(&k)).ok_or_else(|| {
-            crate::elog!("-n takes a number of samples (1 to 100000)");
-            io::Error::new(io::ErrorKind::InvalidInput, "BadArgs")
-        })?,
-    };
+/// The samples `-n` takes at most (the parser checks it).
+pub const MAX_SAMPLES: u64 = 100_000;
+
+/// The options of `bedside show` and `bedside tail`.
+#[derive(Clone, Copy, Debug)]
+pub struct Opts<'a> {
+    pub n: usize,
+    /// `tail`: then follow new samples
+    pub follow: bool,
+    /// `show --until`: the samples up to then, not to now
+    pub until: Option<&'a str>,
+    pub style: Style,
+}
+
+/// `bedside show` and `bedside tail`.
+pub fn run(cfg: &Config, host: Option<&str>, opts: Opts) -> io::Result<()> {
     let mut so = io::stdout().lock();
-    match show_to(&mut so, cfg, host, n, follow) {
+    match show_to(&mut so, cfg, host, opts) {
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         r => r,
     }
 }
 
-pub fn show_to(out: &mut dyn Write, cfg: &Config, host: Option<&str>, n: usize, follow: bool) -> io::Result<()> {
+fn cols_of(src: &Source) -> Cols {
+    Cols::new(&src.names, &|i| src.get(&format!("if.{i}")).map(str::to_string))
+}
+
+pub fn show_to(out: &mut dyn Write, cfg: &Config, host: Option<&str>, opts: Opts) -> io::Result<()> {
     let mut src = Source::open(cfg, host)?;
-    let cols = {
-        let src = &src;
-        Cols::new(&src.names, &|i| src.get(&format!("if.{i}")).map(str::to_string))
-    };
-    let rows = latest(&mut src, &cols, n, sys::now())?;
-    if rows.is_empty() && !follow {
-        crate::elog!("no samples yet (is the daemon running? see bedside status)");
+    let now = report::parse_until_in(opts.until, &Zone::Local)?;
+    let mut p = Printer::new(cols_of(&src), opts.style);
+    let rows = latest(&mut src, &p.cols, opts.n, now)?;
+    if rows.is_empty() && !opts.follow {
+        crate::elog!("no samples {} (is the daemon running? see bedside status)", if opts.until.is_some() { "in the week before that" } else { "yet" });
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "NoSamples"));
     }
-    writeln!(out, "{}", cols.header())?;
-    let mut p = Printer { cols: &cols, day: None };
-    p.print(out, &rows)?;
-    if !follow {
-        return Ok(());
+    match opts.style {
+        Style::Table => writeln!(out, "{}", p.cols.header())?,
+        Style::Ndjson => {}
+        Style::Json => writeln!(out, "{{\"host\":{},\"interval\":{},\"samples\":[", json::quote(&src.label), src.interval)?,
     }
-    let iv = src.interval.max(1) as i64;
-    let mut last = rows.last().map_or(sys::now() - iv, |r| r.0);
+    p.print(out, &rows)?;
+    if opts.style == Style::Json {
+        writeln!(out, "]}}")?;
+    }
+    if opts.follow {
+        let last = rows.last().map_or(sys::now() - src.interval.max(1) as i64, |r| r.0);
+        follow(out, cfg, host, src, p, last)?;
+    }
+    Ok(())
+}
+
+/// `tail`: print each sample after `last` as it comes. While the daemon is
+/// away (it restarts, or never ran) nothing new is recorded, so this waits
+/// for it, then goes on from the last sample printed.
+fn follow<'a>(out: &mut dyn Write, cfg: &'a Config, host: Option<&'a str>, src: Source<'a>, mut p: Printer, mut last: i64) -> io::Result<()> {
+    let mut iv = src.interval.max(1) as i64;
+    let at = host.unwrap_or(&cfg.socket);
+    let mut live = Some(src).filter(Source::is_remote);
+    if live.is_none() {
+        crate::elog!("no daemon at {at}: waiting for it");
+    }
     loop {
         std::thread::sleep(std::time::Duration::from_millis(1000 * iv as u64));
-        let now = sys::now();
-        let got = match fetch(&mut src, &cols, last + iv, now - now.rem_euclid(iv) + iv) {
-            Ok(r) => r,
-            Err(_) => {
-                // the daemon restarted: reconnect (or fall back to the files)
-                if let Ok(s) = Source::open(cfg, host) {
-                    src = s;
+        let src = match &mut live {
+            Some(s) => s,
+            None => match Source::reconnect(cfg, host) {
+                Ok(s) => {
+                    iv = s.interval.max(1) as i64;
+                    // it may record other series than before
+                    let cols = cols_of(&s);
+                    if cols.query != p.cols.query {
+                        p.cols = cols;
+                        if p.style == Style::Table {
+                            writeln!(out, "{}", p.cols.header())?;
+                        }
+                    }
+                    live.insert(s)
                 }
-                continue;
-            }
+                // waiting does not help with these
+                Err(e @ (proto::ConnError::Auth(_) | proto::ConnError::Version { .. })) => return Err(e.into()),
+                Err(_) => continue,
+            },
         };
-        let fresh: Vec<Row> = got.into_iter().filter(|r| r.0 > last).collect();
-        if let Some(r) = fresh.last() {
-            last = r.0;
+        let now = sys::now();
+        // what a query reaches at full resolution, after a long absence
+        let from = (last + 1).max(now - MAX_SAMPLES as i64 * iv);
+        match fetch(src, &p.cols, from, now - now.rem_euclid(iv) + iv) {
+            Ok(mut rows) => {
+                rows.retain(|r| r.0 > last);
+                if let Some(r) = rows.last() {
+                    last = r.0;
+                }
+                p.print(out, &rows)?;
+            }
+            Err(e) => {
+                live = None;
+                crate::elog!("lost the daemon at {at} ({}): waiting for it", crate::procs::no_controls(proto::why(&e), ' '));
+            }
         }
-        p.print(out, &fresh)?;
     }
 }
 
@@ -445,6 +521,11 @@ mod tests {
     use crate::db::Db;
     use crate::series::Registry;
     use crate::store::{QueryResult, Tiers, TmpDir};
+
+    #[cfg(feature = "storage")]
+    fn opts(n: usize) -> Opts<'static> {
+        Opts { n, follow: false, until: None, style: Style::Table }
+    }
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
@@ -577,7 +658,7 @@ mod tests {
             db.sync();
         }
         let mut out = Vec::new();
-        show_to(&mut out, &cfg, None, 5, false).unwrap();
+        show_to(&mut out, &cfg, None, opts(5)).unwrap();
         let text = String::from_utf8(out).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines[0].starts_with("time      cpu% core%"), "{text}");
@@ -590,6 +671,6 @@ mod tests {
         assert!(rows[4].contains("   4.0 "), "{text}");
         // nothing recorded: an error, not an empty table
         let empty = Config { data_dir: dir.0.join("empty"), ..cfg.clone() };
-        assert!(show_to(&mut Vec::new(), &empty, None, 5, false).is_err());
+        assert!(show_to(&mut Vec::new(), &empty, None, opts(5)).is_err());
     }
 }

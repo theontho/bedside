@@ -40,6 +40,13 @@ impl Registry {
     }
 }
 
+/// Whether `name` is a series of a feature bedside no longer has (the
+/// coding-agent figures up to 0.3). Old files still hold them; they are not
+/// listed.
+pub fn removed(name: &str) -> bool {
+    name == "ses" || ["ag.", "tok.", "ses.", "lim."].iter().any(|p| name.starts_with(p))
+}
+
 /// One sample: a value per registry id (MISSING when not measured).
 #[derive(Default, Clone)]
 pub struct Sample {

@@ -15,6 +15,16 @@ fn never() -> bool {
     false
 }
 
+/// One round of a collector that has just started.
+fn round(o: &Opts, stop: fn() -> bool) -> Vec<Result<Pulled, String>> {
+    Rounds::default().round(o, stop)
+}
+
+/// What a source does wrong ([`Source::fault`]).
+const NO_1M: u64 = 1;
+const SHIFTED: u64 = 2;
+const SILENT: u64 = 3;
+
 /// The value the source holds for series `k` at minute `t`.
 fn val(k: usize, t: i64) -> i32 {
     match k {
@@ -23,7 +33,8 @@ fn val(k: usize, t: i64) -> i32 {
     }
 }
 
-const NAMES: [(&str, u32); 2] = [("cpu", 10), ("mem.total", 1)];
+/// (the last is of a feature bedside no longer has)
+const NAMES: [(&str, u32); 3] = [("cpu", 10), ("mem.total", 1), ("tok.cost", 1)];
 
 /// Write the source's 1m and 15m tiers for `[from, to)` (whole minutes).
 fn seed(root: &Path, from: i64, to: i64) {
@@ -62,6 +73,10 @@ struct Source {
     now: Arc<AtomicI64>,
     up: Arc<AtomicBool>,
     queries: Arc<AtomicU64>,
+    /// one of the faults above (0: none)
+    fault: Arc<AtomicU64>,
+    /// its machine_id (0: none sent)
+    machine: Arc<AtomicU64>,
 }
 
 impl Source {
@@ -70,7 +85,15 @@ impl Source {
         // short: a Unix socket path has a length limit
         static N: AtomicU64 = AtomicU64::new(0);
         let sock = format!("/tmp/bsc-{}-{}.sock", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
-        let s = Source { root, sock, now: Arc::new(AtomicI64::new(now)), up: Arc::new(AtomicBool::new(false)), queries: Arc::new(AtomicU64::new(0)) };
+        let s = Source {
+            root,
+            sock,
+            now: Arc::new(AtomicI64::new(now)),
+            up: Arc::new(AtomicBool::new(false)),
+            queries: Arc::default(),
+            fault: Arc::default(),
+            machine: Arc::default(),
+        };
         s.listen();
         s
     }
@@ -81,12 +104,14 @@ impl Source {
         l.set_nonblocking(true).unwrap();
         self.up.store(true, Ordering::SeqCst);
         let (root, now, up, queries, sock) = (self.root.clone(), self.now.clone(), self.up.clone(), self.queries.clone(), self.sock.clone());
+        let (fault, machine) = (self.fault.clone(), self.machine.clone());
         std::thread::spawn(move || {
             while up.load(Ordering::SeqCst) {
                 match l.accept() {
                     Ok((c, _)) => {
                         let (root, now, queries) = (root.clone(), now.clone(), queries.clone());
-                        std::thread::spawn(move || serve(c, &root, &now, &queries));
+                        let (fault, machine) = (fault.load(Ordering::SeqCst), machine.load(Ordering::SeqCst));
+                        std::thread::spawn(move || serve(c, &root, &now, &queries, fault, machine));
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(5)),
                 }
@@ -124,7 +149,7 @@ impl Drop for Source {
     }
 }
 
-fn serve(mut c: crate::sys::LocalStream, root: &Path, now: &AtomicI64, queries: &AtomicU64) {
+fn serve(mut c: crate::sys::LocalStream, root: &Path, now: &AtomicI64, queries: &AtomicU64, fault: u64, machine: u64) {
     let _ = c.set_nonblocking(false);
     loop {
         let mut hdr = [0u8; 4];
@@ -141,7 +166,11 @@ fn serve(mut c: crate::sys::LocalStream, root: &Path, now: &AtomicI64, queries: 
             proto::auth::req::HELLO => proto::auth::challenge_frame(&mut out, proto::auth::Mode::Off, None),
             req::INFO => {
                 let at = proto::begin(&mut out, resp::INFO);
-                out.extend_from_slice(format!("host=src\nversion=0.4.0\nproto={}\ninterval=1\nbaseline_watts=30\n", proto::VERSION).as_bytes());
+                let interval = if fault == SILENT { 3600 } else { 1 };
+                out.extend_from_slice(format!("host=src\nversion=0.4.0\nproto={}\ninterval={interval}\nbaseline_watts=30\n", proto::VERSION).as_bytes());
+                if machine != 0 {
+                    out.extend_from_slice(format!("machine_id=m-{machine}\n").as_bytes());
+                }
                 proto::end(&mut out, at);
             }
             req::SUBSCRIBE => {
@@ -153,7 +182,9 @@ fn serve(mut c: crate::sys::LocalStream, root: &Path, now: &AtomicI64, queries: 
                     out.u32le(sc);
                 }
                 proto::end(&mut out, at);
-                proto::live_frame(&mut out, t * 1000, (0..NAMES.len()).map(|k| val(k, t)));
+                if fault != SILENT {
+                    proto::live_frame(&mut out, t * 1000, (0..NAMES.len()).map(|k| val(k, t)));
+                }
             }
             req::QUERY => {
                 queries.fetch_add(1, Ordering::SeqCst);
@@ -163,8 +194,16 @@ fn serve(mut c: crate::sys::LocalStream, root: &Path, now: &AtomicI64, queries: 
                 let names: Vec<String> = (0..n).map(|_| proto::read_str16(&mut r).unwrap().to_string()).collect();
                 let refs: Vec<&str> = names.iter().map(String::as_str).collect();
                 let tier = store::pick_tier(&store::Tiers::default(), start, step, t);
-                let mut res = QueryResult::new(&refs, start, stop, step, tier.name);
+                let by = if fault == SHIFTED && step < 86400 { step as i64 } else { 0 };
+                let mut res = QueryResult::new(&refs, start + by, stop + by, step, tier.name);
                 store::query_files(root, &tier, &mut res);
+                if fault == NO_1M && step == 60 {
+                    let at = proto::begin(&mut out, resp::ERR);
+                    out.extend_from_slice(b"Sys");
+                    proto::end(&mut out, at);
+                    let _ = c.write_all(&out);
+                    continue;
+                }
                 proto::history_frame(&mut out, &res, None).unwrap();
             }
             _ => {
@@ -195,7 +234,13 @@ fn opts(dir: &Path, src: &Source) -> Opts {
         pause_ms: 0,
         m1_retention: 30 * 86400,
         m15_retention: 365 * 86400,
+        // the sources' clocks are the tests'
+        max_skew: i64::MAX,
     }
+}
+
+fn state(o: &Opts) -> State {
+    State::load(&o.dir.join("src"))
 }
 
 /// The buckets of an answer, comparable.
@@ -335,28 +380,212 @@ fn retention_and_the_budget_remove_the_oldest_files_but_never_a_tiers_newest() {
     let now = T0 + 20 * 86400;
     // retention: 10 days of 1m
     o.targets[0].m1_retention = 10 * 86400;
-    let (n, _) = enforce(&o, now);
-    assert_eq!(n, 10);
+    assert_eq!(enforce(&o, now).files, 10);
     assert_eq!(store::list_chunks(&m1).first(), Some(&(T0 + 10 * 86400)));
     // a budget of a third of what is left: oldest first
     let total = |o: &Opts| usage(&o.dir).iter().map(|u| u.2).sum::<u64>();
     let all = total(&o);
     o.budget = Some(all / 3);
-    let (n, b) = enforce(&o, now);
-    assert!(n > 0 && b > 0);
+    let e = enforce(&o, now);
+    assert!(e.files > 0 && e.bytes > 0 && e.over == 0, "{e:?}");
     assert!(total(&o) <= all / 3, "{} > {}", total(&o), all / 3);
     // the newest of each tier stays
     assert_eq!(store::list_chunks(&m1).last(), Some(&(T0 + 19 * 86400)));
     assert!(!store::list_chunks(&o.dir.join("src").join("15m")).is_empty());
     // a budget of nothing keeps exactly the newest file of each tier
+    // (and says by how much that is too much)
     o.budget = Some(0);
-    enforce(&o, now);
+    let e = enforce(&o, now);
+    assert_eq!(e.over, total(&o));
+    assert!(e.over > 0);
     assert_eq!(store::list_chunks(&m1).len(), 1);
     assert_eq!(store::list_chunks(&o.dir.join("src").join("15m")).len(), 1);
+    // file names at the ends of time do not overflow
+    std::fs::write(m1.join(store::chunk_name(i64::MAX - 5)), b"x").unwrap();
+    std::fs::write(m1.join(store::chunk_name(i64::MAX - 4)), b"x").unwrap();
+    enforce(&o, now);
+    enforce(&o, i64::MIN);
     // a tier at 0 is not kept
     o.targets[0].m15_retention = 0;
     enforce(&o, now);
     assert!(store::list_chunks(&o.dir.join("src").join("15m")).is_empty());
+}
+
+/// This machine's clock jumps ahead by a year: the copies stay until a day
+/// of history is stored at the new time.
+#[test]
+fn a_jump_of_the_clock_does_not_expire_the_copies() {
+    let td = TmpDir::new("coll-jump");
+    let src = Source::start(&td.0, T0 + 20 * 86400);
+    seed(&src.root, T0, T0 + 20 * 86400);
+    let mut o = opts(&td.0, &src);
+    o.catchup = 30 * 86400;
+    o.targets[0].m1_retention = 30 * 86400;
+    round(&o, never)[0].as_ref().unwrap();
+    let m1 = o.dir.join("src").join("1m");
+    assert!(!copy_of(&o).names().iter().any(|n| n == "tok.cost"), "a removed feature's series is not pulled");
+    let late = T0 + 385 * 86400;
+    let e = enforce(&o, late);
+    assert_eq!((e.files, store::list_chunks(&m1).len()), (0, 20));
+    assert!(e.doubted > 360 * 86400, "{e:?}");
+    // a quarter of an hour at the new time does not confirm it, however
+    // much time the files it is in span
+    seed(&o.dir.join("brief"), late - 900, late);
+    let e = enforce(&o, late);
+    assert_eq!((e.files, store::list_chunks(&m1).len()), (0, 20));
+    assert!(e.doubted > 360 * 86400, "{e:?}");
+    // another host's copy of that day confirms the time for all
+    seed(&o.dir.join("other"), late - 86400, late);
+    let e = enforce(&o, late);
+    assert_eq!(e.doubted, 0);
+    assert!(store::list_chunks(&m1).is_empty());
+}
+
+/// A host whose clock is wrong is refused, and says so; a cursor saved
+/// while it was ahead does not stop the collection once it is right.
+#[test]
+fn a_host_with_a_wrong_clock_is_refused_and_recovers() {
+    assert!(check_clock(1000, 1300, 300).is_ok() && check_clock(1300, 1000, 300).is_ok());
+    assert_eq!(check_clock(1000 + 7200, 1000, 300).unwrap_err(), "its clock is 2h ahead of this machine's: not pulled until they agree");
+    assert!(check_clock(1000, 1000 + 7200, 300).unwrap_err().contains("2h behind"));
+    assert!(check_clock(i64::MAX, i64::MIN, 300).is_err() && check_clock(i64::MIN, 5, 300).is_err());
+    let td = TmpDir::new("coll-clock");
+    let src = Source::start(&td.0, T0 + 3 * 86400);
+    seed(&src.root, T0, T0 + 3 * 86400);
+    let mut o = opts(&td.0, &src);
+    o.max_skew = MAX_SKEW;
+    assert!(round(&o, never)[0].as_ref().unwrap_err().contains("behind"), "the source lives in the past");
+    assert!(!o.dir.join("src").exists());
+    o.max_skew = i64::MAX;
+    assert!(round(&o, never)[0].is_ok());
+    let good = state(&o);
+    // the cursors of a round with the clock a month ahead, and damaged ones
+    seed(&src.root, T0 + 3 * 86400, T0 + 4 * 86400);
+    src.set_now(T0 + 4 * 86400);
+    for bad in [[T0 + 40 * 86400; 2], [i64::MAX; 2], [T0 + 3 * 86400 + 7, -5]] {
+        let _ = std::fs::remove_dir_all(o.dir.join("src").join("1m"));
+        State { next: bad, ..good.clone() }.save(&o.dir.join("src")).unwrap();
+        let r = round(&o, never);
+        assert!(r[0].as_ref().unwrap().requests > 0, "{bad:?}");
+        assert_eq!(state(&o).next, [T0 + 4 * 86400 - 60, T0 + 4 * 86400 - 900], "{bad:?}");
+        let (a, b) = (T0 + 3 * 86400 + 60, T0 + 4 * 86400 - 60);
+        assert_eq!(buckets(&copy_of(&o).query(&["cpu"], a, b, 60, b)), buckets(&src.query(&["cpu"], a, b, 60)), "{bad:?}");
+    }
+}
+
+/// Deleting a copy's state file pulls the host's whole history again, into
+/// the copy there is.
+#[test]
+fn without_its_state_file_a_host_is_pulled_from_the_start() {
+    let td = TmpDir::new("coll-again");
+    let src = Source::start(&td.0, T0 + 2 * 86400);
+    seed(&src.root, T0 + 86400, T0 + 2 * 86400);
+    let o = opts(&td.0, &src);
+    assert!(round(&o, never)[0].is_ok());
+    // the host's past changes (a restored backup)
+    seed(&src.root, T0, T0 + 86400);
+    assert_eq!(round(&o, never)[0].as_ref().unwrap().requests, 0);
+    std::fs::remove_file(o.dir.join("src").join("state")).unwrap();
+    assert!(round(&o, never)[0].is_ok());
+    let (a, b) = (T0, T0 + 2 * 86400 - 120);
+    assert_eq!(buckets(&copy_of(&o).query(&["cpu"], a, b, 60, b)), buckets(&src.query(&["cpu"], a, b, 60)));
+}
+
+#[test]
+fn a_tier_that_fails_does_not_hold_up_the_other() {
+    let td = TmpDir::new("coll-tiers");
+    let src = Source::start(&td.0, T0 + 86400);
+    seed(&src.root, T0, T0 + 86400);
+    let o = opts(&td.0, &src);
+    src.fault.store(NO_1M, Ordering::SeqCst);
+    let r = round(&o, never);
+    let e = r[0].as_ref().unwrap_err();
+    assert!(e.starts_with("1m history: ") && !e.contains("15m"), "{e}");
+    let st = state(&o);
+    assert_eq!((st.next[1], &st.err, st.ok), (T0 + 86400 - 900, e, 0));
+    assert!(st.next[0] <= T0);
+    src.fault.store(0, Ordering::SeqCst);
+    assert!(round(&o, never)[0].is_ok());
+    assert_eq!(state(&o).next[0], T0 + 86400 - 60);
+}
+
+/// An answer that is not what was asked for is an error, and the span is
+/// asked for again.
+#[test]
+fn a_mismatched_answer_does_not_move_the_cursor() {
+    let td = TmpDir::new("coll-shift");
+    let src = Source::start(&td.0, T0 + 86400);
+    seed(&src.root, T0, T0 + 86400);
+    let o = opts(&td.0, &src);
+    src.fault.store(SHIFTED, Ordering::SeqCst);
+    let r = round(&o, never);
+    let e = r[0].as_ref().unwrap_err();
+    assert!(e.contains("asked for") && e.contains("15m history"), "{e}");
+    assert!(state(&o).next.iter().all(|&n| n <= T0), "{:?}", state(&o));
+    src.fault.store(0, Ordering::SeqCst);
+    assert!(round(&o, never)[0].is_ok());
+    let (a, b) = (T0, T0 + 86400 - 60);
+    assert_eq!(buckets(&copy_of(&o).query(&["cpu"], a, b, 60, b)), buckets(&src.query(&["cpu"], a, b, 60)));
+}
+
+#[test]
+fn another_machine_under_the_name_is_refused() {
+    let td = TmpDir::new("coll-mach");
+    let src = Source::start(&td.0, T0 + 86400);
+    seed(&src.root, T0, T0 + 2 * 86400);
+    let o = opts(&td.0, &src);
+    let id = |n| src.machine.store(n, Ordering::SeqCst);
+    // an id that comes later is taken; one that is missing says nothing
+    assert!(round(&o, never)[0].is_ok());
+    id(1);
+    assert!(round(&o, never)[0].is_ok());
+    id(0);
+    assert!(round(&o, never)[0].is_ok());
+    let before = state(&o);
+    assert_eq!(before.machine, "m-1");
+    id(2);
+    src.set_now(T0 + 2 * 86400);
+    let r = round(&o, never);
+    let e = r[0].as_ref().unwrap_err();
+    assert!(e.contains("another machine") && e.contains("m-2, not m-1"), "{e}");
+    let st = state(&o);
+    assert_eq!((st.next, st.machine.as_str(), &st.err), (before.next, "m-1", e));
+    // as the error says
+    std::fs::remove_file(o.dir.join("src").join("state")).unwrap();
+    assert!(round(&o, never)[0].is_ok());
+    assert_eq!(state(&o).machine, "m-2");
+}
+
+/// A host that keeps failing is tried less often, its error is told once
+/// also when it has no directory, and a silent one lets its worker go.
+#[test]
+fn failing_hosts_back_off() {
+    assert_eq!([0, 1, 2, 3, 4, 40].map(|n| backoff(900, n)), [0, 0, 1800, 3600, 3600, 3600]);
+    assert_eq!((backoff(7200, 9), backoff(i64::MAX, u32::MAX)), (7200, i64::MAX));
+    let td = TmpDir::new("coll-back");
+    let src = Source::start(&td.0, T0 + 86400);
+    seed(&src.root, T0, T0 + 86400);
+    let o = opts(&td.0, &src);
+    let rounds = Rounds::default();
+    let health = || rounds.hosts.lock().unwrap()["src"].clone();
+    src.fault.store(SILENT, Ordering::SeqCst);
+    let t0 = std::time::Instant::now();
+    let e = rounds.round(&o, never)[0].clone().unwrap_err();
+    assert!(t0.elapsed() < Duration::from_secs(30), "waited for its interval");
+    assert!(!o.dir.join("src").exists(), "never pulled: no directory");
+    assert_eq!((health().fails, &health().err), (1, &e), "remembered, so not logged again");
+    assert!(rounds.round(&o, never)[0].is_err());
+    assert_eq!(health().fails, 2);
+    // not due: not tried, the error stands
+    src.fault.store(0, Ordering::SeqCst);
+    assert_eq!(rounds.round(&o, never)[0].clone().unwrap_err(), e);
+    assert_eq!(health().fails, 2);
+    // due again
+    rounds.hosts.lock().unwrap().get_mut("src").unwrap().tried_ns = 0;
+    if sys::mono_ns() > 120_000_000_000 {
+        assert!(rounds.round(&o, never)[0].is_ok());
+        assert_eq!((health().fails, health().err), (0, String::new()));
+    }
 }
 
 #[test]
@@ -375,8 +604,8 @@ fn summary_and_export_read_the_copy_when_the_host_is_down() {
     crate::config::finish(&mut cfg);
     let mut s = crate::report::Source::open(&cfg, Some("src")).unwrap();
     assert!(s.label.starts_with("src (collector copy, pulled "), "{}", s.label);
-    assert_eq!(s.step_floor(start), 60);
-    assert_eq!(s.step_floor(start - 30 * 86400), 900, "older than the 1-minute tier: 15-minute buckets");
+    assert_eq!(s.slot(start + 60, 60).unwrap(), 60);
+    assert_eq!(s.slot(start - 30 * 86400, 60).unwrap(), 900, "older than the 1-minute tier: 15-minute buckets");
     assert!(s.names.iter().any(|n| n == "cpu"));
     let f = s.query(&["cpu"], start, start + 3600, 60).unwrap();
     assert_eq!(f.tier, "1m");
@@ -465,6 +694,10 @@ fn config_targets_and_this_daemon_left_out() {
     ] {
         assert!(crate::config::apply(&mut crate::config::Config::default(), bad).is_err(), "{bad}");
     }
+    // two names that one directory would serve on some volumes
+    let mut case = crate::config::Config::default();
+    crate::config::apply(&mut case, "[collector.host.Pi]\nssh = \"a\"\n[collector.host.pi]\nssh = \"b\"\n[collector.host.pi2]\nssh = \"c\"\n").unwrap();
+    assert_eq!(targets(&case).iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Pi", "pi2"]);
     assert_eq!(copy::dir_name("a b/../c"), "a%20b%2F..%2Fc");
     assert_eq!(copy::dir_name(".x"), "%2Ex");
     assert_ne!(copy::dir_name("lab one"), copy::dir_name("lab_one"));

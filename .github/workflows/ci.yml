@@ -6,33 +6,55 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+# a new push to a pull request stops the run of the one before; every commit
+# on main keeps its own
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 
+# actions are pinned to commits (the comment names the release), as a tag can
+# be moved
+
 jobs:
   msrv:
     # the oldest toolchain Cargo.toml's rust-version promises (read from
-    # there, so the two cannot drift apart); one OS is enough
+    # there, so the two cannot drift apart), for each OS's code: a check
+    # links nothing, so Linux does all three
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TARGETS: x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - id: msrv
         run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
+          targets: aarch64-apple-darwin,x86_64-pc-windows-msvc
       - name: Check on rust-version ${{ steps.msrv.outputs.version }}
-        run: cargo check --locked --workspace --all-targets
+        run: |
+          set -euo pipefail
+          for t in $TARGETS; do
+            cargo check --locked --workspace --all-targets --target "$t"
+          done
   rust:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
           toolchain: 1.96.1
           components: clippy, rustfmt
@@ -43,6 +65,18 @@ jobs:
       - name: Unit tests
         # includes every fuzz target over its seeds (fuzzing::tests)
         run: cargo test --locked --workspace
+      - name: Against bedside 0.3
+        # the last release of protocol 3: each side names the one to upgrade
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          n=bedside-0.3.0-x86_64-unknown-linux-gnu
+          cd "$RUNNER_TEMP"
+          curl -fsSLO --retry 3 "https://github.com/theontho/bedside/releases/download/v0.3.0/$n.tar.gz"
+          echo "b4283ec01d8a1a43310c0e3a4f593edd417868e33bc86ff34f87cbbbd6195170  $n.tar.gz" | sha256sum -c
+          tar -xzf "$n.tar.gz"
+          cd "$GITHUB_WORKSPACE"
+          BEDSIDE_OLD_BIN=$RUNNER_TEMP/$n/bedside cargo test --locked --test disclosure_api -- --ignored --exact protocol_3_peers_are_told_to_upgrade
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Client without the remote feature
@@ -64,7 +98,11 @@ jobs:
           # not through v: $! must be bedside itself, or TERM stops only the subshell
           ./target/release/bedside daemon --config "$d/empty.toml" --data "$d/data" --socket "$d/sock" > "$d/log" 2>&1 &
           pid=$!
-          sleep 8
+          # until it has three samples (under a header and a date), 30 s at most
+          for _ in $(seq 60); do
+            [ "$(v show -n 3 2> /dev/null | wc -l)" -ge 5 ] && break
+            sleep 0.5
+          done
           v status
           v summary --since 5m
           v summary --since 5m --json > /dev/null
@@ -82,9 +120,10 @@ jobs:
     # the packages before it, so a release cannot stop halfway on a missing
     # file or a dependency that only resolves inside the workspace
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
           toolchain: 1.96.1
       - name: Package the crates
@@ -98,50 +137,79 @@ jobs:
         run: cargo doc --locked --no-deps -p bedside-proto -p bedside-client
   links:
     # the relative links and #anchors of the README, INSTALL.md, docs/,
-    # the crates' READMEs and site/ (no web requests)
+    # the crates' READMEs, the release notes and site/, the site's data
+    # files (no web requests), and the Cargo features the installers,
+    # workflows and documents name
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0 # the release notes link to files at their tag
       - run: python3 tools/check-links.py
+      - run: python3 tools/check-features.py
+  targets:
+    # the release.yml targets no job above builds for, full and lite, so
+    # that a release is not the first to compile them
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TARGETS: x86_64-apple-darwin aarch64-unknown-linux-gnu aarch64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: 1.96.1
+          targets: x86_64-apple-darwin,aarch64-unknown-linux-gnu,aarch64-pc-windows-msvc
+      - name: Check
+        run: |
+          set -euo pipefail
+          for t in $TARGETS; do
+            cargo check --locked --workspace --all-targets --target "$t"
+            cargo check --locked -p bedside --no-default-features --features storage,net --target "$t"
+          done
   features:
-    # the supported Cargo feature sets (docs/FEATURES.md), each built,
-    # linted and tested; the default set is the rust job above. macOS
-    # checks that each set compiles there too. The sets are the bedside
-    # program's (-p bedside); `net` turns on bedside-client's `remote`.
+    # the supported Cargo feature sets (docs/FEATURES.md), each linted for
+    # every OS (clippy links nothing, so Linux does it without waiting for a
+    # macOS runner) and tested on Linux; the default set is the rust job
+    # above. The sets are the bedside program's (-p bedside); `net` turns on
+    # bedside-client's `remote`.
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+        features:
+          - "" # --no-default-features: the daemon core
+          - tui
+          - net
+          - storage
+          - collector # the history collector over ssh only
+          - tui,net # a pure remote viewer
+          - storage,net # bedside-lite (release.yml)
+    name: features (${{ matrix.features || 'none' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      FEATURES: ${{ matrix.features }}
+      TARGETS: x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
           toolchain: 1.96.1
           components: clippy
-      - name: Feature sets
-        shell: bash
+          targets: aarch64-apple-darwin,x86_64-pc-windows-msvc
+      - name: Clippy
         run: |
           set -euo pipefail
-          sets=(
-            ""                       # --no-default-features: the daemon core
-            tui net storage
-            collector                # the history collector over ssh only
-            tui,net                  # a pure remote viewer
-            storage,net              # bedside-lite (release.yml)
-          )
-          for f in "${sets[@]}"; do
-            echo "::group::--no-default-features --features '$f'"
-            cargo clippy --locked -p bedside --all-targets --no-default-features --features "$f" -- -D warnings
-            if [ "$RUNNER_OS" = Linux ]; then
-              cargo test --locked -p bedside --no-default-features --features "$f"
-            fi
-            echo "::endgroup::"
+          for t in $TARGETS; do
+            cargo clippy --locked -p bedside --all-targets --target "$t" --no-default-features --features "$FEATURES" -- -D warnings
           done
+      - name: Tests
+        run: cargo test --locked -p bedside --no-default-features --features "$FEATURES"
       - name: Live-only daemon smoke test
         # no storage: the daemon keeps its history in memory and writes no
         # chunks, and a client asks it like any other
-        if: runner.os == 'Linux'
+        if: matrix.features == ''
         shell: bash
         run: |
           set -euo pipefail
@@ -152,7 +220,11 @@ jobs:
           v() { "$b" "$@" --config "$d/empty.toml" --data "$d/data" --socket "$d/sock"; }
           "$b" daemon --config "$d/empty.toml" --data "$d/data" --socket "$d/sock" > "$d/log" 2>&1 &
           pid=$!
-          sleep 8
+          # until it has three samples (under a header and a date), 30 s at most
+          for _ in $(seq 60); do
+            [ "$(v show -n 3 2> /dev/null | wc -l)" -ge 5 ] && break
+            sleep 0.5
+          done
           v status
           v summary --since 5m
           v show -n 3

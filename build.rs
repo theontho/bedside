@@ -15,6 +15,11 @@ fn main() {
     println!("cargo:rerun-if-env-changed=BEDSIDE_BUILD_LABEL");
     println!("cargo:rerun-if-env-changed=BEDSIDE_BUILD_SHA");
     println!("cargo:rerun-if-env-changed=BEDSIDE_BUILD_TIME");
+    // Windows: load the DLLs the program is linked to from System32 only,
+    // not from the directory it is started from or its own
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+    }
     let dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let version = std::env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION");
     // only a checkout of bedside itself: a crate unpacked inside some other

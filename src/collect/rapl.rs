@@ -106,6 +106,9 @@ fn read_counter(f: &File) -> Option<u64> {
     parse_u64_trimmed(crate::sys::pread_one(f, &mut b)?)
 }
 
+/// How long to wait for a helper told to stop.
+const STOP_MS: u64 = 50;
+
 impl Helper {
     fn spawn(path: &Path) -> Option<Helper> {
         let mut child = Command::new(path).env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
@@ -163,12 +166,22 @@ impl Helper {
         self.read_line()
     }
 
+    /// End the helper: it exits when its stdin closes or on SIGTERM. One
+    /// that does not within STOP_MS is killed and left to a thread to reap,
+    /// so a stuck one (in a kernel call) does not hold up the daemon.
     fn stop(mut self) {
         drop(self.to);
         drop(self.from);
         // SAFETY: the pid is our own unreaped child.
         unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
-        let _ = self.child.wait();
+        for _ in 0..STOP_MS / 2 {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let _ = self.child.kill();
+        let _ = std::thread::Builder::new().name("rapl-reap".into()).spawn(move || self.child.wait());
     }
 }
 
@@ -470,6 +483,18 @@ impl Drop for Rapl {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    /// A helper stuck past SIGTERM does not hold up the daemon.
+    #[test]
+    fn a_helper_that_ignores_the_signal_is_not_waited_for() {
+        let tmp = crate::store::TmpDir::new("rapl-stuck");
+        let p = write_script(&tmp.0, "stuck", "#!/bin/sh\ntrap '' TERM\necho ready\nwhile :; do sleep 1; done\n");
+        let mut h = Helper::spawn(&p).unwrap();
+        assert_eq!(h.read_line(), Some("ready")); // the trap is set
+        let t0 = std::time::Instant::now();
+        h.stop();
+        assert!(t0.elapsed().as_millis() < 900, "{:?}", t0.elapsed());
+    }
 
     /// Write an executable fake helper. Another test thread that forks while
     /// the file is open for writing leaves the child holding that descriptor

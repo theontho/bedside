@@ -1,0 +1,32 @@
+name: audit
+
+# cargo audit: the locked dependencies (bedside's and the fuzz targets')
+# against the RustSec advisory database. Weekly, as an advisory can appear
+# for a version that was fine when it was locked, and on a change of a lock
+# file; not part of ci.yml, so that a new advisory does not fail unrelated
+# pull requests.
+
+on:
+  schedule:
+    - cron: "41 5 * * 1"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["Cargo.lock", "fuzz/Cargo.lock", ".github/workflows/audit.yml"]
+  pull_request:
+    paths: ["Cargo.lock", "fuzz/Cargo.lock", ".github/workflows/audit.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: cargo-audit
+      - run: cargo audit
+      - run: cargo audit --file fuzz/Cargo.lock

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build bedside and install it for the current user.
 #
-#   ./install.sh [--service] [PREFIX]     (PREFIX defaults to ~/.local)
+#   ./install.sh [--service] [PREFIX]     (in any order; PREFIX defaults to ~/.local)
 #
 # Installs PREFIX/bin/bedside (release build), and on Linux PREFIX/bin/bedside-rapl,
 # the CPU power helper (give it its capability once; see INSTALL.md). With
@@ -14,16 +14,19 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 service=
+prefix=
 while [ $# -gt 0 ]; do
   case $1 in
     --service) service=1 ;;
     -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
     -*) echo "install.sh: unknown option $1" >&2; exit 2 ;;
-    *) break ;;
+    *)
+      [ -z "$prefix" ] || { echo "install.sh: more than one PREFIX: $prefix and $1" >&2; exit 2; }
+      prefix=$1 ;;
   esac
   shift
 done
-prefix=${1:-$HOME/.local}
+prefix=${prefix:-$HOME/.local}
 bin=$prefix/bin/bedside
 
 (cd "$here" && cargo build --release --locked)
@@ -38,6 +41,10 @@ mkdir -p "$prefix/bin"
 install -m 0755 "$out/bedside" "$bin.new"
 mv -f "$bin.new" "$bin"
 echo "installed $bin"
+case :$PATH: in
+  *:"$prefix/bin":*) ;;
+  *) echo "  $prefix/bin is not on your PATH: add it in your shell's profile (export PATH=\"$prefix/bin:\$PATH\")" ;;
+esac
 if [ "$(uname -s)" = Linux ]; then
   rapl=$prefix/bin/bedside-rapl
   had_cap=
@@ -63,15 +70,20 @@ fi
 
 [ -n "$service" ] || exit 0
 "$bin" service enable
-# the optional macOS root helper runs this binary too: restart it, through
-# sudo -n or an active sudo-session, else say how
+# the optional macOS root helper runs from its own root-owned copy: update it,
+# through `sudo -n` or an active sudo-session
 helper=/Library/LaunchDaemons/com.theontho.bedside-helper.plist
+copy=/Library/PrivilegedHelperTools/bedside
+as_root() {
+  sudo -n "$@" > /dev/null 2>&1 && return 0
+  command -v sudo-session > /dev/null && sudo-session status > /dev/null 2>&1 && sudo-session run -- "$@" > /dev/null
+}
 if [ "$(uname -s)" = Darwin ] && [ -f "$helper" ]; then
-  if sudo -n launchctl kickstart -k system/com.theontho.bedside-helper > /dev/null 2>&1 \
-    || { command -v sudo-session > /dev/null && sudo-session status > /dev/null 2>&1 \
-      && sudo-session run -- launchctl kickstart -k system/com.theontho.bedside-helper > /dev/null; }; then
-    echo "root helper restarted"
+  if ! grep -qF "<string>$copy</string>" "$helper"; then
+    echo "the root helper must run from a root-owned copy now: see \"root helper\" in INSTALL.md"
+  elif as_root install -o root -g wheel -m 755 "$bin" "$copy" && as_root launchctl kickstart -k system/com.theontho.bedside-helper; then
+    echo "root helper updated"
   else
-    echo "the root helper still runs the old binary: sudo launchctl kickstart -k system/com.theontho.bedside-helper"
+    echo "the root helper still runs the old binary: sudo install -o root -g wheel -m 755 $bin $copy && sudo launchctl kickstart -k system/com.theontho.bedside-helper"
   fi
 fi

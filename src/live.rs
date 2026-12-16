@@ -71,6 +71,11 @@ impl Db {
     /// Nothing on disk to trim.
     pub fn retention(&mut self, _now: i64) {}
 
+    /// What is older than this has left the window.
+    pub fn kept_from(&self) -> i64 {
+        self.last_t.saturating_sub(i64::from(WINDOW_SECS))
+    }
+
     pub fn sync(&mut self) {}
 
     pub fn close(&mut self) {}
@@ -111,6 +116,14 @@ impl Db {
         let span = self.slots as i64 * self.interval as i64;
         let first = self.times.iter().copied().filter(|&t| t != 0 && t > self.last_t - span).min();
         [first; 3]
+    }
+
+    /// The series with a value in [start, end).
+    pub fn names_in(&mut self, reg: &Registry, start: i64, end: i64) -> Vec<String> {
+        let start = start.max(self.last_t - self.slots as i64 * self.interval as i64 + 1);
+        let slots: Vec<usize> = (0..self.slots).filter(|&i| self.times[i] != 0 && self.times[i] >= start && self.times[i] < end.min(self.last_t + 1)).collect();
+        let has = |c: &Option<Box<[i32]>>| c.as_ref().is_some_and(|c| slots.iter().any(|&i| c[i] != NONE32));
+        reg.list.iter().zip(&self.cols).filter(|(_, c)| has(c)).map(|(s, _)| s.name.clone()).collect()
     }
 
     /// The samples in [start, end) bucketed by `step`, from memory.
@@ -164,6 +177,8 @@ mod tests {
         assert_eq!((a[0].n, a[1].n), (0, 60));
         assert_eq!((a[1].min, a[1].max), (60, 119));
         assert_eq!(res.series[1].aggs[1].n, 0);
+        assert_eq!(db.names_in(&reg, t0, t0 + 120 * 60), ["cpu"]);
+        assert!(db.names_in(&reg, t0, t0 + 60 * 60).is_empty(), "older than the window");
         let mut s = String::new();
         db.info_lines(&mut s);
         assert_eq!(s, "storage=memory\nhistory=3600\n");

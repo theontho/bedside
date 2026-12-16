@@ -3,24 +3,24 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Dev experience · 16-language shootout · bedside</title>
+<title>Dev experience · 15-language shootout · bedside</title>
 <meta name="description" content="Build times, lines of code, parity results, Zig bugs uncovered during porting, safety tooling, agent effort, and per-language engineering notes across sixteen bedside ports.">
 <link rel="canonical" href="https://theontho.github.io/bedside/shootout-dev.html">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="bedside">
 <meta property="og:url" content="https://theontho.github.io/bedside/shootout-dev.html">
-<meta property="og:title" content="bedside shootout dev experience: builds, disk, parity, and friction in 16 languages">
+<meta property="og:title" content="bedside shootout dev experience: builds, disk, parity, and friction in 15 languages">
 <meta property="og:description" content="Clean and incremental build times, dev build and toolchain disk size, 22-group parity matrices, ~80 Zig bugs caught while porting, fuzzing, and per-language notes.">
 <meta property="og:image" content="https://theontho.github.io/bedside/img/og-card.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="bedside terminal UI showing CPU, GPU, memory, disks, network, and power panels alongside 16-language shootout metrics">
+<meta property="og:image:alt" content="bedside terminal UI showing CPU, GPU, memory, disks, network, and power panels alongside 15-language shootout metrics">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="bedside shootout dev experience: builds, disk, parity, and friction in 16 languages">
+<meta name="twitter:title" content="bedside shootout dev experience: builds, disk, parity, and friction in 15 languages">
 <meta name="twitter:description" content="Build times, dev disk usage, 22-group parity matrices, ~80 Zig bugs caught, safety tooling, and per-language notes.">
 <meta name="twitter:image" content="https://theontho.github.io/bedside/img/og-card.png">
-<meta name="twitter:image:alt" content="bedside terminal UI showing CPU, GPU, memory, disks, network, and power panels alongside 16-language shootout metrics">
+<meta name="twitter:image:alt" content="bedside terminal UI showing CPU, GPU, memory, disks, network, and power panels alongside 15-language shootout metrics">
 <meta name="theme-color" content="#111419">
 <meta name="color-scheme" content="light dark">
 <link rel="icon" href="img/bedside.svg" type="image/svg+xml">
@@ -34,7 +34,7 @@
     <ul class="page-tabs">
       <li><a href="index.html">Overview</a></li>
       <li><a href="performance.html">Performance</a></li>
-      <li><a class="is-active" aria-current="page" href="shootout.html">16-language shootout</a></li>
+      <li><a class="is-active" aria-current="page" href="shootout.html">15-language shootout</a></li>
     </ul>
     <a class="nav-ext" href="https://github.com/theontho/bedside">GitHub</a>
   </div>
@@ -282,7 +282,7 @@
 
 <section id="opinions" aria-labelledby="opinions-h">
   <h2 id="opinions-h">Opinions: what to pick, and what we learned</h2>
-  <p class="takeaway">This part is opinion: Claude's reading of the measurements on these two pages and of writing sixteen ports of the same program, not a measurement in itself.</p>
+  <p class="takeaway">This part is opinion: Claude's reading of the measurements on these two pages and of writing sixteen implementations of the same program, not a measurement in itself.</p>
   <div class="verdict">
     <h3>What I would pick, by case</h3>
     <dl class="verdict-list">
@@ -324,7 +324,7 @@
     <ol>
       <li><strong>Method beats language.</strong> The first measurements showed large gaps between ports, and almost all came from the code: C's repeated float formatting, Odin's linear buffer growth, Go's poller registrations, Python's caches. Once every port used the same methods, the compiled ports tied. Most "language X is faster" results are comparisons of two programs.</li>
       <li><strong>The costs that differ are not steady CPU.</strong> Memory, start-up, binary size, build time and toolchain weight separate the languages far more than idle CPU does, and those are what decide a background tool.</li>
-      <li><strong>A reference plus a byte-for-byte harness made sixteen ports possible.</strong> Comparing every port with Zig's output turned each port into a test of the reference: re-reading Zig in other languages found bugs its own tests had missed.</li>
+      <li><strong>A reference plus a byte-for-byte harness made fifteen ports possible.</strong> Comparing every port with Zig's output turned each port into a test of the reference: re-reading Zig in other languages found bugs its own tests had missed.</li>
       <li><strong>Test where the assumptions change.</strong> x86 parity passed ports that hard-coded x86's <code>O_DIRECTORY</code>; only the arm64 Pi exposed it. The harness also compared every client against the same daemon, so it could not see a daemon returning empty lists. Comparing daemons with each other now closes that gap.</li>
       <li><strong>Checks left on pay for themselves.</strong> Languages that trap on overflow and bounds errors (Rust, Swift, Nim, C#, Common Lisp) turned the worst bugs into loud failures. In C, C++, Odin and Objective-C the same safety had to be built and enforced by hand.</li>
       <li><strong>On shared machines, measure side by side and repeat.</strong> Running all sixteen in the same windows, and measuring each window twice, showed which differences repeat and which are noise. Without the repeat, a noise-level order would have read as a ranking.</li>

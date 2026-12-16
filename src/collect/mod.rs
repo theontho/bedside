@@ -14,6 +14,7 @@
 //! ```
 pub mod cgroup;
 pub mod fs;
+pub mod netif;
 pub mod parse;
 
 #[cfg(target_os = "linux")]

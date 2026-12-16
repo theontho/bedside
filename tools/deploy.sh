@@ -12,7 +12,7 @@
 # bedside-rapl is left in place, keeping its cap_dac_read_search (the
 # capability belongs to the file); a changed one that had it gets it back
 # through `sudo -n` or an active sudo-session there, else the command to run
-# is printed. On macOS an installed root helper is restarted the same way.
+# is printed. On macOS the root helper's copy is updated the same way.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 build=1
@@ -21,7 +21,8 @@ if [ "${1:-}" = --no-build ]; then
   shift
 fi
 case ${1:-} in
-  ''|-h|--help) sed -n '2,16p' "$0"; exit 2 ;;
+  -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+  '') sed -n '2,15p' "$0" >&2; exit 2 ;;
 esac
 
 image=bedside-build:bookworm
@@ -50,9 +51,11 @@ EOF
     && ! git -C "$here" tag --points-at HEAD 2>/dev/null | grep -qxF "v$version"; then
     buildenv="-e BEDSIDE_BUILD=dev -e BEDSIDE_BUILD_LABEL=$label -e BEDSIDE_BUILD_SHA=$(git -C "$here" rev-parse --short HEAD) -e BEDSIDE_BUILD_TIME=$(git -C "$here" log -1 --format=%ct)"
   fi
+  # mounted by itself: `target` may be a link to a place outside the checkout
+  mkdir -p "$out"
   # shellcheck disable=SC2086 # $buildenv is several words on purpose
-  docker run --rm -v "$here:/src" -v bedside-cargo-registry:/usr/local/cargo/registry $buildenv \
-    -w /src -e CARGO_TARGET_DIR=/src/target/docker -e CARGO_BUILD_BUILD_DIR=/src/target/docker/build "$image" \
+  docker run --rm -v "$here:/src" -v "$(cd "$out" && pwd -P):/out" -v bedside-cargo-registry:/usr/local/cargo/registry $buildenv \
+    -w /src -e CARGO_TARGET_DIR=/out -e CARGO_BUILD_BUILD_DIR=/out/build "$image" \
     sh -c 'cargo build -q --locked --release --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu'
 fi
 
@@ -109,11 +112,14 @@ if [ -n "$cap" ]; then
 fi
 ./bedside service enable > /dev/null
 helper=/Library/LaunchDaemons/com.theontho.bedside-helper.plist
+copy=/Library/PrivilegedHelperTools/bedside
 if [ -f "$helper" ]; then
-  if as_root launchctl kickstart -k system/com.theontho.bedside-helper > /dev/null; then
-    echo "  root helper restarted"
+  if ! grep -qF "<string>$copy</string>" "$helper"; then
+    echo "  the root helper must run from a root-owned copy now: see INSTALL.md"
+  elif as_root install -o root -g wheel -m 755 "$HOME/.local/bin/bedside" "$copy" && as_root launchctl kickstart -k system/com.theontho.bedside-helper > /dev/null; then
+    echo "  root helper updated"
   else
-    echo "  root helper still runs the old binary: sudo launchctl kickstart -k system/com.theontho.bedside-helper"
+    echo "  root helper still runs the old binary: sudo install -o root -g wheel -m 755 ~/.local/bin/bedside $copy && sudo launchctl kickstart -k system/com.theontho.bedside-helper"
   fi
 fi
 sleep 2

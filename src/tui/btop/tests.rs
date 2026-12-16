@@ -1,4 +1,4 @@
-use super::super::{Dir, Mode, fleet};
+use super::super::{Dir, Mode, Overlay, fleet};
 use super::*;
 use crate::config::{Config, Host};
 use crate::proto::{Conn, Stream};
@@ -377,7 +377,7 @@ fn the_fleet_view_does_not_ask_for_processes_or_sensors() {
     let mut st = fake_state(&cfg, true);
     fake_panels(&mut st);
     st.fleet = Some(Box::new(fleet::Fleet::new(&st.hosts)));
-    st.show_fleet = true;
+    st.view = View::Fleet;
     let mut s = Screen::default();
     s.resize(200, 55);
     st.pv.want_procs = false;
@@ -452,10 +452,10 @@ fn leaving_the_btop_view_stops_the_process_and_sensor_requests() {
     s.resize(200, 55);
     st.draw(&mut s);
     assert!(st.pv.want_procs && st.pv.want_sensors);
-    st.show_ports = true;
+    st.view = View::Ports;
     st.draw(&mut s);
     assert!(!st.pv.want_procs && !st.pv.want_sensors);
-    st.show_ports = false;
+    st.view = View::Host;
     // `6` hides procs independently while `7` sensors stays on
     assert!(st.on_keys(b"6"));
     st.draw(&mut s);
@@ -517,9 +517,9 @@ fn number_keys_toggle_btop_panels_and_do_not_switch_hosts() {
     // tab switches hosts; fleet view `f` + `2` opens host 2
     st.on_keys(b"\t");
     assert_eq!(st.host_i, 1);
-    st.show_fleet = true;
+    st.view = View::Fleet;
     assert!(st.on_keys(b"1"));
-    assert!(!st.show_fleet);
+    assert!(st.view != View::Fleet);
     assert_eq!(st.host_i, 0);
 }
 
@@ -709,7 +709,7 @@ pub(crate) fn screen_has(s: &Screen, needle: &str) -> bool {
     (0..s.h).any(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>().contains(needle))
 }
 
-/// The Raspberry Pi's sensors (rpi4-hermes: cpu_thermal temp1_input 36511,
+/// The Raspberry Pi's sensors (cpu_thermal temp1_input 36511,
 /// V3D gpu_stats, rpi_volt in0_lcrit_alarm 0) as its daemon lists them: the
 /// under-voltage row fits the narrowest box column with its whole label
 /// (it used to read "Under-voltage (Pi fir 0").
@@ -718,7 +718,7 @@ fn pi_under_voltage_reads_no_now_or_ago() {
     let cfg = Config::default();
     for (alarm, age, want) in [(false, None, "no"), (true, Some(0), "now"), (false, Some(720), "12m ago")] {
         let mut st = fake_state(&cfg, false);
-        st.info.set(b"host=rpi4-hermes\nos=linux\ncpu=Cortex-A72\ncores=4\nboard=Raspberry Pi 4 Model B Rev 1.2\ngpu.v0=V3D\ngpu_series.v0=broadcom,v0.u,,,,\nboot=1700000000\nif.wlan0=wifi\nsensors=1\n");
+        st.info.set(b"host=pi-shelf\nos=linux\ncpu=Cortex-A72\ncores=4\nboard=Raspberry Pi 4 Model B Rev 1.2\ngpu.v0=V3D\ngpu_series.v0=broadcom,v0.u,,,,\nboot=1700000000\nif.wlan0=wifi\nsensors=1\n");
         // the cpu box and the sensors box, as on a small terminal
         for b in [BOX_MEM, BOX_DISKS, BOX_NET, BOX_POWER, BOX_PROCS] {
             st.panel_show[b] = Some(false);
@@ -912,7 +912,7 @@ fn help_overlay_options_presets_disk_io_net_iface_temp_scale_and_base10() {
 
     // 1. Open `?` help overlay and verify zero clipping
     assert!(st.on_keys(b"?"));
-    assert!(st.show_help);
+    assert!(st.overlay == Overlay::Help);
     s.clear();
     s.clipped = 0;
     st.draw(&mut s);
@@ -920,7 +920,7 @@ fn help_overlay_options_presets_disk_io_net_iface_temp_scale_and_base10() {
     assert!(screen_has(&s, "help & options"));
     assert!(screen_has(&s, &format!("v{}", crate::sys::VERSION)), "the banner shows on a tall screen");
     // a phone-width column gets the compact banner, unclipped
-    s.resize(40, 50);
+    s.resize(40, 80);
     s.clear();
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
@@ -951,7 +951,7 @@ fn help_overlay_options_presets_disk_io_net_iface_temp_scale_and_base10() {
 
     // 4. Close overlay with '?'
     assert!(st.on_keys(b"?"));
-    assert!(!st.show_help);
+    assert!(st.overlay != Overlay::Help);
 
     // 5. Disk I/O graph mode (`I`) and net interface cycling (`i`)
     assert!(st.on_keys(b"I"));
@@ -965,11 +965,35 @@ fn help_overlay_options_presets_disk_io_net_iface_temp_scale_and_base10() {
     assert!(screen_has(&s, "°F"));
 
     // 6. disks_filter matching
-    assert!(disks_filter_allows("", "root"));
-    assert!(disks_filter_allows("/ /home", "root"));
-    assert!(!disks_filter_allows("/ /home", "/var"));
-    assert!(!disks_filter_allows("exclude=/boot", "/boot"));
-    assert!(disks_filter_allows("exclude=/boot", "root"));
+    for (filter, label, mount, shown) in [
+        ("", "root", "/", true),
+        ("/ /home", "root", "/", true),
+        ("/ /home/", "home", "/home", true),
+        ("/ /home", "var", "/var", false),
+        ("exclude=/boot", "boot", "/boot", false),
+        ("exclude=/boot", "root", "/", true),
+        // a label is the last part of the mount point
+        ("/mnt/data", "data", "/mnt/data", true),
+        ("data", "data", "/mnt/data", true),
+        ("exclude=/mnt/data", "data", "/mnt/data", false),
+        ("/data", "data", "/mnt/data", false),
+        // an older daemon names no mount points
+        ("/", "root", "", true),
+    ] {
+        assert_eq!(disks_filter_allows(filter, label, mount), shown, "{filter} on {label} at {mount}");
+    }
+    // a filesystem left out does not come back as its disk
+    let mut st = fake_state(&cfg, false);
+    let info = format!("{}fs.root=/\nfs.models=/srv/models\n", st.info.as_str());
+    st.info.set(info.as_bytes());
+    s.clear();
+    st.draw(&mut s);
+    assert!(screen_has(&s, "models"));
+    let to = btheme::TextOpts { disks_filter: "exclude=/srv/models".into(), ..Default::default() };
+    st.look.apply_config(*st.look.opts(), to, &[]);
+    s.clear();
+    st.draw(&mut s);
+    assert!(screen_has(&s, "root") && !screen_has(&s, "models") && !screen_has(&s, "sda"));
 }
 
 /// Where `needle` starts on the screen (column, row).
@@ -1014,6 +1038,71 @@ fn a_dev_build_has_its_bar_on_top_and_clicks_still_land() {
     assert!(!top.contains("DEV"));
 }
 
+/// What the views without boxes and the touch dock show is masked too.
+#[test]
+fn the_ticker_and_the_touch_dock_mask_what_privacy_hides() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    let mut s = Screen::default();
+    for (w, h) in [(120, 5), (44, 42)] {
+        s.resize(w, h);
+        for privacy in [0, 1] {
+            st.privacy = privacy;
+            st.status = "failed: /home/u/zq".into();
+            s.clear();
+            st.draw(&mut s);
+            assert_eq!(screen_has(&s, "/home/u"), privacy == 0, "{w}x{h} at privacy {privacy}");
+        }
+    }
+    st.status.clear();
+    st.net_iface = Some("eno1".into());
+    st.overlay = Overlay::Menu;
+    for (privacy, shown) in [(1, true), (2, false)] {
+        st.privacy = privacy;
+        s.resize(60, 80);
+        s.clear();
+        st.draw(&mut s);
+        assert_eq!(screen_has(&s, "eno1"), shown, "privacy {privacy}");
+        assert!(screen_has(&s, "NET IFACE"));
+    }
+}
+
+/// The dock's middle tile keeps its name down to 16 columns.
+#[test]
+fn the_touch_dock_names_the_menu_at_every_width() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    let mut s = Screen::default();
+    for w in 16..64 {
+        s.resize(w, 30);
+        s.clear();
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert!(screen_has(&s, "MENU") && s.clipped == 0, "{w} columns:\n{}", screen_lines(&s).join("\n"));
+    }
+}
+
+/// More GPUs than the TUI shows: the title counts the others.
+#[test]
+fn gpus_beyond_the_shown_ones_are_counted() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    let mut s = Screen::default();
+    s.resize(160, 50);
+    let base = st.info.as_str().to_string();
+    for (n, want) in [(4, ""), (5, "+1 GPU"), (8, "+4 GPUs")] {
+        let more: String = (1..n).map(|i| format!("gpu.g{i}=RTX 3090\n")).collect();
+        st.info.set(format!("{base}{more}").as_bytes());
+        for gpu_box in [false, true] {
+            st.panel_show[BOX_GPU] = Some(gpu_box);
+            s.clear();
+            st.draw(&mut s);
+            let has = (1..9).any(|i| screen_has(&s, &format!("+{i} GPU")));
+            assert!(has != want.is_empty() && screen_has(&s, want), "{n} GPUs, box {gpu_box}");
+        }
+    }
+}
+
 #[test]
 fn help_banner_marks_a_dev_build_and_its_branch() {
     use crate::sys::Build;
@@ -1023,7 +1112,7 @@ fn help_banner_marks_a_dev_build_and_its_branch() {
     assert!(st.on_keys(b"?"));
     let release = Build { version: "0.3.0", dev: false, label: "", bar: "", time: None };
     let dev = Build { version: "0.3.0", dev: true, label: "fix/dev-marker", bar: "bar-text", time: None };
-    for (w, h) in [(160, 48), (120, 40), (40, 50), (56, 44)] {
+    for (w, h) in [(160, 48), (120, 40), (40, 80), (56, 70)] {
         s.resize(w, h);
         // a release: the version alone, nothing under it
         st.build = release;
@@ -1066,7 +1155,7 @@ fn help_banner_marks_a_dev_build_and_its_branch() {
     }
     // a long branch is cut to fit, with an ellipsis
     st.build = Build { version: "0.3.0", dev: true, label: "a-very-long-branch-name-for-a-phone", bar: "", time: None };
-    s.resize(40, 50);
+    s.resize(40, 80);
     s.clear();
     s.clipped = 0;
     st.draw(&mut s);
@@ -1097,7 +1186,7 @@ fn mobile_bare_layout_and_keyboard_free_tap_targets() {
     }
     // Tap MENU -> full-screen big-button touch deck (zero clipping)
     assert!(st.act(Act::TouchMenu));
-    assert!(st.show_menu);
+    assert!(st.overlay == Overlay::Menu);
     s.resize(45, 49);
     s.clear();
     s.clipped = 0;
@@ -1131,11 +1220,11 @@ fn mobile_bare_layout_and_keyboard_free_tap_targets() {
     assert_eq!(s.clipped, 0);
     // Tap FLEET VIEW -> closes menu and opens fleet view
     assert!(st.act(Act::MenuDo(b'f')));
-    assert!(!st.show_menu && st.show_fleet);
+    assert!(st.overlay != Overlay::Menu && st.view == View::Fleet);
     // Short phone viewport when on-screen keyboard pops up (45x20, 49x22):
     // stays Narrow with dock, and menu scrolls smoothly to reach all tiles!
-    st.show_fleet = false;
-    st.show_menu = true;
+    st.view = View::Host;
+    st.overlay = Overlay::Menu;
     st.menu_scroll = 0;
     s.resize(45, 20);
     s.clear();
@@ -1397,7 +1486,7 @@ fn panel_choices_are_saved_as_panels_in_btop_and_read_back() {
     st2.sync_btop_opts();
     assert_eq!(st2.panel_show[BOX_SENSORS], Some(false));
     // `0` in `?` (show defaults) removes the key again
-    st.show_help = true;
+    st.overlay = Overlay::Help;
     assert!(st.on_keys(b"0"));
     let loaded = crate::config::load(Some(cfg_file.to_str().unwrap())).unwrap();
     assert!(!loaded.btop_entries.iter().any(|(k, _)| k == "panels"), "{:?}", loaded.btop_entries);
@@ -1951,7 +2040,7 @@ fn mobile_44x42_help_audit() {
     let mut s = Screen::default();
 
     // Help modal across mobile and tiny viewports (with GPU box available -> 8 panels).
-    st.show_help = true;
+    st.overlay = Overlay::Help;
     for (w, h) in [(44, 42), (40, 36), (50, 30), (44, 18), (30, 18), (24, 12)] {
         s.resize(w, h);
         s.clear();
@@ -1972,10 +2061,22 @@ fn mobile_44x42_help_audit() {
         }
         if w == 44 && h == 18 {
             // Short viewport scrolls options and shows range indicator.
-            assert!(screen_has(&s, "/15"), "options scroll range at 44x18:\n{}", lines.join("\n"));
+            assert!(screen_has(&s, "1-11/") || screen_has(&s, "1-12/"), "scroll range at 44x18:\n{}", lines.join("\n"));
+        }
+        // every option and every key can be scrolled to
+        let mut all = String::new();
+        for _ in 0..st.help_rows {
+            s.clear();
+            st.draw(&mut s);
+            all.push_str(&screen_lines(&s).join("\n"));
+            assert!(st.on_keys(b"\x1b[B"));
+        }
+        assert_eq!((s.clipped, st.help_sel), (0, 0), "back at the top at {w}x{h}");
+        for want in ["Graph", "Follow", "Keys", "Space u", "reconnect", "close this"] {
+            assert!(all.contains(want), "{want} at {w}x{h}");
         }
     }
-    st.show_help = false;
+    st.overlay = Overlay::None;
 }
 
 #[test]
@@ -2014,7 +2115,7 @@ fn live_span_indicator_tracks_graph_width_interval_resize_and_zoom() {
     st_1s.draw(&mut s);
     assert!(screen_lines(&s)[0].contains("┐live 1m30s┌"), "45x30 1s Linux (90 * 1s = 1m30s):\n{}", screen_lines(&s)[0]);
 
-    // Sub-second daemon (`interval=0.5`): `State::on_live` retains 1 graph point/s, so 90 points span 1m30s (even with `interval_ms=500`).
+    // Sub-second daemon (`interval=0.5`): `State::on_live` retains 1 graph point/s, so 90 points span 1m30s.
     let mut st_half = fake_state(&cfg, false);
     st_half.info.set(format!("{}interval=0.5\n", st_half.info.as_str()).as_bytes());
     st_half.h_cpu.clear();
@@ -2033,10 +2134,6 @@ fn live_span_indicator_tracks_graph_width_interval_resize_and_zoom() {
     s.clear();
     st_half.draw(&mut s);
     assert!(screen_lines(&s)[0].contains("┐live 1m30s┌"), "45x30 0.5s daemon retains 1s graph cadence:\n{}", screen_lines(&s)[0]);
-    st_half.info.set(format!("{}interval_ms=500\n", st_half.info.as_str()).as_bytes());
-    s.clear();
-    st_half.draw(&mut s);
-    assert!(screen_lines(&s)[0].contains("┐live 1m30s┌"), "45x30 interval_ms=500 daemon retains 1s graph cadence:\n{}", screen_lines(&s)[0]);
 
     // Standalone local mode: `update_ms = 0` uses scheduler's `interval_s` (even if `cfg.subsec_ms` is set),
     // while `update_ms > 0` (e.g. 500ms / 200ms) samples at `update_ms`.

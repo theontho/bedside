@@ -32,8 +32,8 @@ use std::path::{Path, PathBuf};
 use crate::proto::{Conn, ConnError};
 #[cfg(feature = "net")]
 pub use bedside_client::auth::fingerprint;
-use bedside_client::auth::read_private;
 pub use bedside_client::auth::{Handshake as ClientHs, KeyError};
+use bedside_client::auth::{read_private, wipe, wipe_text};
 #[cfg(all(any(test, fuzzing), feature = "net"))]
 pub use bedside_proto::auth::key_exchange_frame;
 pub use bedside_proto::auth::{
@@ -55,9 +55,15 @@ pub fn client_hs(token: &str) -> Result<ClientHs, KeyError> {
 /// Connect to `addr` and run the handshake: over TCP with `token` ("" =
 /// none; see bedside_client::auth::TokenSpec), which sets up an encrypted
 /// session, within `timeout_ms`. The local socket needs no token (and the
-/// setting is not read there).
+/// setting is not read there). The lookup of a host's name gets 10 s (or
+/// `timeout_ms`, if longer), so a resolver that hangs ends the attempt.
 pub fn open(addr: &str, token: &str, timeout_ms: u64) -> Result<Conn, ConnError> {
-    let cn = crate::proto::open_raw(addr)?;
+    let cn = Conn::new(crate::proto::connect_timeout(addr, crate::proto::ms(timeout_ms.max(10_000)))?);
+    authenticate(cn, token, timeout_ms)
+}
+
+/// Run the handshake on a connection just made, as [`open`] does.
+pub fn authenticate(cn: Conn, token: &str, timeout_ms: u64) -> Result<Conn, ConnError> {
     let hs = if cn.stream().is_tcp() { client_hs(token).map_err(|e| ConnError::Auth(e.into()))? } else { ClientHs::with_key(None) };
     bedside_client::auth::run(cn, hs, crate::proto::ms(timeout_ms))
 }
@@ -78,12 +84,26 @@ pub fn random(buf: &mut [u8]) -> io::Result<()> {
 
 // ------------------------------------------------------------ tokens file
 
-#[derive(Clone, Debug)]
+/// One client's line. The secret is overwritten in memory when the token
+/// is dropped, and `Debug` shows its fingerprint only.
+#[derive(Clone)]
 pub struct Token {
     pub name: String,
     pub secret: Secret,
     /// anything after the secret (e.g. `added=2026-12-08`), kept as is
     pub extra: String,
+}
+
+impl Drop for Token {
+    fn drop(&mut self) {
+        wipe(&mut self.secret);
+    }
+}
+
+impl std::fmt::Debug for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Token({}, sha256:{}, {:?})", self.name, fingerprint(&self.secret), self.extra)
+    }
 }
 
 /// Parse a tokens file: `NAME SECRET [extra…]` per line, `#` comments.
@@ -104,6 +124,9 @@ pub fn parse_tokens(text: &str) -> Result<Vec<Token>, String> {
         let Some(secret) = unhex(sec) else {
             return Err(format!("line {}: the secret must be {} hex digits", i + 1, 2 * SECRET_LEN));
         };
+        if secret == [0; SECRET_LEN] {
+            return Err(format!("line {}: the secret is all zeros; make one with: bedside token add NAME", i + 1));
+        }
         if out.iter().any(|t| t.name == name) {
             return Err(format!("line {}: {name} is listed twice", i + 1));
         }
@@ -144,7 +167,11 @@ impl Tokens {
     fn read(&mut self) -> Result<(), String> {
         self.stamp = std::fs::metadata(&self.path).ok().map(|m| stamp(&m));
         self.list = match read_private(&self.path).map_err(|e| crate::proto::why(&e))? {
-            Some(text) => parse_tokens(&text).map_err(|e| format!("{}: {e}", self.path.display()))?,
+            Some(text) => {
+                let list = parse_tokens(&text);
+                wipe_text(text);
+                list.map_err(|e| format!("{}: {e}", self.path.display()))?
+            }
             None => Vec::new(),
         };
         Ok(())
@@ -177,34 +204,45 @@ impl Tokens {
 
 // ----------------------------------------------------------- rate limiting
 
-/// After a failed attempt an address may try again only after this.
-pub const RETRY_NS: u64 = 1_000_000_000;
-/// Failures within this window count toward a block.
+/// Handshakes one source may have checked in a second; one past it waits
+/// for the next second ([`Limiter::attempt`]). At least
+/// `daemon::conn::MAX_PENDING_PER_SOURCE`, so whatever a source has pending
+/// is checked within about a second.
+pub const ATTEMPTS_PER_SEC: u32 = 10;
+/// Failures within this window are counted together in the log.
 pub const FAIL_WINDOW_NS: u64 = 600_000_000_000;
-/// This many failures in the window block the address ...
-pub const MAX_FAILS: u32 = 5;
-/// ... for this long.
-pub const BLOCK_NS: u64 = 300_000_000_000;
-/// The same address is logged at most this often (blocks always are).
+/// Failures of the same address are logged at most this often.
 const LOG_EVERY_NS: u64 = 60_000_000_000;
-/// Addresses tracked at once (the table never grows past this).
+/// A token's successful authentications from one address are logged at most
+/// this often.
+const LOGIN_LOG_EVERY_NS: u64 = 3_600_000_000_000;
+/// Addresses tracked at once (neither table grows past this).
 const MAX_ENTRIES: usize = 256;
 
 #[derive(Clone, Copy, Debug)]
 struct Entry {
     key: IpAddr,
+    /// the second being counted: when it began, the attempts in it
+    sec_ns: u64,
+    attempts: u32,
     fails: u32,
     last_fail_ns: u64,
-    blocked_until_ns: u64,
     log_ns: u64,
+    /// last attempt or failure
+    used_ns: u64,
 }
 
-/// Per-source-address limits on failed authentication. IPv6 addresses are
-/// grouped by /64 (one host usually has a whole /64), IPv4-mapped ones
-/// count as IPv4.
+/// Per-source-address pacing of authentication, and what of it is logged.
+/// IPv6 addresses are grouped by /64 (one host usually has a whole /64),
+/// IPv4-mapped ones count as IPv4. Nobody is refused for another's
+/// failures: secrets are 256 random bits, so guessing needs no block, and
+/// one would lock out whoever shares the address. Pacing only bounds the
+/// time a flood of handshakes takes.
 #[derive(Default)]
 pub struct Limiter {
     list: Vec<Entry>,
+    /// (token name, source, when logged)
+    logins: Vec<(String, IpAddr, u64)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -213,8 +251,6 @@ pub enum Fail {
     Log(u32),
     /// counted; logged recently
     Quiet,
-    /// this failure started a block
-    Blocked,
 }
 
 pub fn source_key(ip: IpAddr) -> IpAddr {
@@ -231,62 +267,44 @@ pub fn source_key(ip: IpAddr) -> IpAddr {
 }
 
 impl Limiter {
-    fn find(&mut self, key: IpAddr) -> Option<&mut Entry> {
-        self.list.iter_mut().find(|e| e.key == key)
-    }
-
     fn entry(&mut self, key: IpAddr, now: u64) -> &mut Entry {
         if let Some(i) = self.list.iter().position(|e| e.key == key) {
             return &mut self.list[i];
         }
-        if self.list.len() >= MAX_ENTRIES {
-            self.list.retain(|e| e.blocked_until_ns > now || now.saturating_sub(e.last_fail_ns) < FAIL_WINDOW_NS);
+        if self.list.len() >= MAX_ENTRIES
+            && let Some(v) = (0..self.list.len()).min_by_key(|&i| self.list[i].used_ns)
+        {
+            self.list.swap_remove(v);
         }
-        if self.list.len() >= MAX_ENTRIES {
-            // full of recent failures: forget the least recent that is not blocked
-            let victim = (0..self.list.len()).filter(|&i| self.list[i].blocked_until_ns <= now).min_by_key(|&i| self.list[i].last_fail_ns);
-            match victim {
-                Some(v) => {
-                    self.list.swap_remove(v);
-                }
-                None => {
-                    let v = (0..self.list.len()).min_by_key(|&i| self.list[i].blocked_until_ns).unwrap_or(0);
-                    self.list.swap_remove(v);
-                }
-            }
-        }
-        self.list.push(Entry { key, fails: 0, last_fail_ns: 0, blocked_until_ns: 0, log_ns: 0 });
+        self.list.push(Entry { key, sec_ns: now, attempts: 0, fails: 0, last_fail_ns: 0, log_ns: 0, used_ns: now });
         self.list.last_mut().expect("just pushed")
     }
 
-    /// May `ip` try to authenticate now?
-    pub fn allowed(&mut self, ip: IpAddr, now: u64) -> bool {
-        let key = source_key(ip);
-        match self.find(key) {
-            None => true,
-            Some(e) => {
-                if e.blocked_until_ns > now {
-                    return false;
-                }
-                e.fails == 0 || now.saturating_sub(e.last_fail_ns) >= RETRY_NS
-            }
+    /// Count a handshake from `ip` and go on with it; Err: the source had
+    /// its [`ATTEMPTS_PER_SEC`], check this one at the time returned.
+    pub fn attempt(&mut self, ip: IpAddr, now: u64) -> Result<(), u64> {
+        let e = self.entry(source_key(ip), now);
+        e.used_ns = now;
+        if now.saturating_sub(e.sec_ns) >= 1_000_000_000 {
+            e.sec_ns = now;
+            e.attempts = 0;
         }
+        if e.attempts >= ATTEMPTS_PER_SEC {
+            return Err(e.sec_ns + 1_000_000_000);
+        }
+        e.attempts += 1;
+        Ok(())
     }
 
     /// Count a failed attempt.
     pub fn fail(&mut self, ip: IpAddr, now: u64) -> Fail {
         let e = self.entry(source_key(ip), now);
-        if now.saturating_sub(e.last_fail_ns) >= FAIL_WINDOW_NS || e.blocked_until_ns != 0 && e.blocked_until_ns <= now {
+        if now.saturating_sub(e.last_fail_ns) >= FAIL_WINDOW_NS {
             e.fails = 0;
-            e.blocked_until_ns = 0;
         }
-        e.fails += 1;
+        e.fails = e.fails.saturating_add(1);
         e.last_fail_ns = now;
-        if e.fails >= MAX_FAILS {
-            e.blocked_until_ns = now + BLOCK_NS;
-            e.log_ns = now;
-            return Fail::Blocked;
-        }
+        e.used_ns = now;
         if e.log_ns == 0 || now.saturating_sub(e.log_ns) >= LOG_EVERY_NS {
             e.log_ns = now;
             Fail::Log(e.fails)
@@ -295,15 +313,29 @@ impl Limiter {
         }
     }
 
-    /// A good response clears the address's record.
-    pub fn success(&mut self, ip: IpAddr) {
+    /// Token `name` authenticated from `ip`: whether to log it (the first
+    /// time, then once an hour).
+    pub fn login(&mut self, name: &str, ip: IpAddr, now: u64) -> bool {
         let key = source_key(ip);
-        self.list.retain(|e| e.key != key);
+        if let Some(l) = self.logins.iter_mut().find(|l| l.0 == name && l.1 == key) {
+            let due = now.saturating_sub(l.2) >= LOGIN_LOG_EVERY_NS;
+            if due {
+                l.2 = now;
+            }
+            return due;
+        }
+        if self.logins.len() >= MAX_ENTRIES
+            && let Some(v) = (0..self.logins.len()).min_by_key(|&i| self.logins[i].2)
+        {
+            self.logins.swap_remove(v);
+        }
+        self.logins.push((name.to_string(), key, now));
+        true
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.list.len()
+        self.list.len().max(self.logins.len())
     }
 }
 
@@ -337,6 +369,7 @@ pub fn token_cmd(path: &Path, args: &[String]) -> io::Result<()> {
             if !valid_name(name) {
                 return Err(fail(format!("bad name '{name}': letters, digits, '.', '_' and '-', at most {MAX_NAME}")));
             }
+            let _lock = lock_tokens(path)?;
             let mut list = current()?;
             if list.iter().any(|t| &t.name == name) {
                 return Err(fail(format!("{name} already has a token; revoke it first")));
@@ -371,6 +404,7 @@ pub fn token_cmd(path: &Path, args: &[String]) -> io::Result<()> {
         }
         Some("revoke") => {
             let name = args.get(1).ok_or_else(usage)?;
+            let _lock = lock_tokens(path)?;
             let mut list = current()?;
             let n = list.len();
             list.retain(|t| &t.name != name);
@@ -394,19 +428,65 @@ pub fn tokens_text(list: &[Token]) -> String {
     text
 }
 
+/// The tokens file's directory, made if it is missing.
+fn make_parent(path: &Path) -> io::Result<()> {
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() && !dir.exists() => sys::mkdirp(dir),
+        _ => Ok(()),
+    }
+}
+
+/// Wait for our turn to change the tokens file (held until the returned
+/// file is dropped): of two commands that read and rewrite it at once, one
+/// would undo the other. The lock is on a file beside it, `tokens.lock`, as
+/// the tokens file itself is replaced.
+fn lock_tokens(path: &Path) -> io::Result<std::fs::File> {
+    make_parent(path)?;
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let name = PathBuf::from(name);
+    let mut o = std::fs::OpenOptions::new();
+    sys::private(o.read(true).write(true).create(true).truncate(false));
+    // Windows: no other handle may open the file while this one is
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut o, 0);
+    #[cfg(windows)]
+    let free = || match o.open(&name) {
+        // a sharing violation
+        Err(e) if e.raw_os_error() == Some(32) => Ok(None),
+        r => r.map(Some),
+    };
+    #[cfg(unix)]
+    let free = || {
+        use std::os::fd::AsRawFd;
+        let f = o.open(&name)?;
+        // SAFETY: valid fd owned by f.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(Some(f));
+        }
+        match io::Error::last_os_error() {
+            e if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => Ok(None),
+            e => Err(e),
+        }
+    };
+    for _ in 0..200 {
+        if let Some(f) = free()? {
+            return Ok(f);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Err(io::Error::new(io::ErrorKind::TimedOut, format!("another bedside token command holds {}", name.display())))
+}
+
 /// Replace the tokens file atomically (temporary file, fsync, rename), mode 0600.
 pub fn write_tokens(path: &Path, list: &[Token]) -> io::Result<()> {
-    if let Some(dir) = path.parent()
-        && !dir.as_os_str().is_empty()
-        && !dir.exists()
-    {
-        sys::mkdirp(dir)?;
-    }
+    make_parent(path)?;
     let text = tokens_text(list);
     let tmp = path.with_extension("tmp");
     let _ = std::fs::remove_file(&tmp);
     let mut f = sys::private(std::fs::OpenOptions::new().write(true).create_new(true)).open(&tmp)?;
     f.write_all(text.as_bytes())?;
+    wipe_text(text);
     f.sync_all()?;
     drop(f);
     std::fs::rename(&tmp, path)
@@ -448,6 +528,9 @@ mod tests {
         assert!(parse_tokens("a 00ff\n").is_err());
         assert!(parse_tokens(&format!("a {}zz\n", &s[..62])).is_err());
         assert!(parse_tokens(&format!("a {s}\na {s}\n")).is_err(), "duplicate");
+        assert!(parse_tokens(&format!("a {}\n", "0".repeat(64))).unwrap_err().contains("all zeros"));
+        let shown = format!("{t:?}");
+        assert!(shown.contains("laptop, sha256:") && !shown.contains(&s) && !shown.contains("7, 7"), "{shown}");
         assert!(!valid_name(&"x".repeat(65)));
     }
 
@@ -544,38 +627,41 @@ mod tests {
         assert!(token_cmd(&p, &["nope".into()]).is_err());
     }
 
+    /// Commands at the same time each change the file the last one left.
     #[test]
-    fn rate_limit_delays_then_blocks_then_forgets() {
+    #[cfg(unix)]
+    fn tokens_added_at_once_are_all_kept() {
+        let d = tmp("tokrace");
+        let p = d.0.join("new/tokens");
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let p = &p;
+                s.spawn(move || token_cmd(p, &["add".into(), format!("c{i}")]).unwrap());
+            }
+        });
+        assert_eq!(Tokens::load(&p).unwrap().len(), 8);
+        let mode = std::fs::metadata(p.with_file_name("tokens.lock")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    /// A source gets so many handshakes a second and is told when the next
+    /// may go on; failures block nobody, they are only logged.
+    #[test]
+    fn attempts_are_paced_and_failures_do_not_block() {
         let mut l = Limiter::default();
         let ip: IpAddr = "100.64.0.9".parse().unwrap();
         let other: IpAddr = "100.64.0.10".parse().unwrap();
-        let mut now = 1_000_000_000_000u64;
-        assert!(l.allowed(ip, now));
-        assert_eq!(l.fail(ip, now), Fail::Log(1));
-        // a short delay after each failure
-        assert!(!l.allowed(ip, now + RETRY_NS - 1));
-        assert!(l.allowed(other, now));
-        now += RETRY_NS;
-        assert!(l.allowed(ip, now));
-        for k in 2..MAX_FAILS {
-            assert_eq!(l.fail(ip, now), Fail::Quiet, "{k}");
-            now += RETRY_NS;
+        let now = 1_000_000_000_000u64;
+        for k in 0..ATTEMPTS_PER_SEC {
+            assert_eq!(l.attempt(ip, now + k as u64), Ok(()));
+            assert_eq!(l.fail(ip, now + k as u64), if k == 0 { Fail::Log(1) } else { Fail::Quiet });
         }
-        assert_eq!(l.fail(ip, now), Fail::Blocked);
-        assert!(!l.allowed(ip, now + RETRY_NS));
-        assert!(!l.allowed(ip, now + BLOCK_NS - 1));
-        assert!(l.allowed(ip, now + BLOCK_NS));
-        // after the block the count starts over
-        assert_eq!(l.fail(ip, now + BLOCK_NS), Fail::Log(1));
-        // success clears
-        l.success(ip);
-        assert!(l.allowed(ip, now + BLOCK_NS));
-        // failures far apart never block
-        let mut t = now;
-        for _ in 0..20 {
-            t += FAIL_WINDOW_NS;
-            assert_ne!(l.fail(other, t), Fail::Blocked);
-        }
+        let next = now + 1_000_000_000;
+        assert_eq!(l.attempt(ip, now + 500), Err(next));
+        assert_eq!(l.attempt(other, now + 500), Ok(()), "another source");
+        assert_eq!(l.attempt(ip, next), Ok(()), "the next second");
+        assert_eq!(l.fail(ip, now + LOG_EVERY_NS), Fail::Log(ATTEMPTS_PER_SEC + 1));
+        assert_eq!(l.fail(ip, now + LOG_EVERY_NS + FAIL_WINDOW_NS), Fail::Log(1), "an old count starts over");
         // an IPv6 /64 is one source; v4-mapped is v4
         let a: IpAddr = "fd7a:115c:a1e0:1::1".parse().unwrap();
         let b: IpAddr = "fd7a:115c:a1e0:1::2".parse().unwrap();
@@ -583,13 +669,28 @@ mod tests {
         assert_eq!(source_key("::ffff:100.64.0.9".parse().unwrap()), ip);
     }
 
+    /// A successful authentication is logged once per name and source an
+    /// hour.
     #[test]
-    fn rate_limit_table_stays_bounded() {
+    fn logins_are_logged_once_an_hour() {
+        let mut l = Limiter::default();
+        let (a, b): (IpAddr, IpAddr) = ("100.64.0.9".parse().unwrap(), "100.64.0.10".parse().unwrap());
+        assert!(l.login("laptop", a, 5));
+        assert!(!l.login("laptop", a, 6));
+        assert!(l.login("laptop", b, 6) && l.login("phone", a, 6));
+        assert!(!l.login("laptop", a, 4 + LOGIN_LOG_EVERY_NS));
+        assert!(l.login("laptop", a, 5 + LOGIN_LOG_EVERY_NS));
+    }
+
+    #[test]
+    fn rate_limit_tables_stay_bounded() {
         let mut l = Limiter::default();
         let now = 1_000_000_000_000u64;
         for i in 0..5000u32 {
             let ip = IpAddr::V4(std::net::Ipv4Addr::from(0x6440_0000 + i));
+            let _ = l.attempt(ip, now + i as u64);
             l.fail(ip, now + i as u64);
+            l.login("laptop", ip, now + i as u64);
         }
         assert!(l.len() <= MAX_ENTRIES);
     }

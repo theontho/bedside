@@ -13,7 +13,7 @@
 use super::graph::{self, ColorBy, Grad};
 use super::input::{Act, GraphKind, GraphZones, Hits};
 use super::term::{Ink, Screen, Style};
-use super::{CoreWrap, GpuKind, Hist, Power, Src, State, btheme, cut, sf, short_gpu_name, sys, ulen, watts_str};
+use super::{CoreWrap, GpuKind, Hist, Power, Src, State, View, btheme, cut, sf, short_gpu_name, sys, ulen, watts_str};
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
@@ -87,7 +87,7 @@ fn draw_ticker(st: &mut State, cx: &Ctx, s: &mut Screen) {
             y += 1;
         }
         if y < s.h && !st.status.is_empty() {
-            g.text(s, 0, y, &st.status, cx.warn_st());
+            g.text(s, 0, y, &cx.scrub(&st.status), cx.warn_st());
         }
     }
     st.graphs = graphs;
