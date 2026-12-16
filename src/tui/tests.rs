@@ -918,6 +918,14 @@ fn detail_card_shows_totals_inspector_and_prompts() {
     st.on_keys(b"X");
     st.draw(&mut s);
     assert!(screen_has(&s, if sys::IS_WINDOWS { "1end 2suspend" } else { "1term 2kill" }));
+    // the pid in front of the entries is no entry, whatever digit it starts
+    // with: the only targets on the line are the entries themselves
+    for pid in [2345, 7, 1] {
+        st.pv.sig_menu = Some(pid);
+        st.draw(&mut s);
+        let (x, y) = (0..s.h).find_map(|y| screen_row(&s, y).find(&format!("{pid}: 1")).map(|b| (ulen(&screen_row(&s, y)[..b]), y))).expect("prompt");
+        assert!(matches!(st.hits.at(x, y), None | Some(Act::Procs)), "pid {pid}: {:?}", st.hits.at(x, y));
+    }
     let k2 = hit_of(&st, Act::Key(b'2')).expect("menu entry hit");
     assert!(click(&mut st, &mut s, k2.x, k2.y));
     assert!(screen_has(&s, if sys::IS_WINDOWS { "suspend " } else { "SIGKILL" }));

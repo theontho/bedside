@@ -1489,26 +1489,7 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
             super::SBuf::new()
         };
         prompt_in.text(s, 0, prompt_y, cut(&pos, prompt_in.r.w), cx.warn_st());
-        let x0 = prompt_in.r.x;
-        let yb = prompt_in.r.y + prompt_y;
-        let mut bx = 0usize;
-        for word in pos.split(' ') {
-            let ww = ulen(word);
-            if bx + ww > prompt_in.r.w {
-                break;
-            }
-            let first = word.as_bytes().first().copied().unwrap_or(0);
-            if pv.sig_menu.is_some() && first >= b'1' && first < b'1' + procs::SIGNALS.len() as u8 {
-                st.hits.add(x0 + bx, yb, ww, 1, Act::Key(first));
-            } else if word == "y/n" {
-                st.hits.add(x0 + bx, yb, 1, 1, Act::Key(b'y'));
-                st.hits.add(x0 + bx + 2, yb, 1, 1, Act::Key(b'n'));
-            } else if matches!(word, "+/-nice" | "+/-priority" | "+/-pri" | "+/-n") {
-                st.hits.add(x0 + bx, yb, 1, 1, Act::Key(b'+'));
-                st.hits.add(x0 + bx + 2, yb, 1, 1, Act::Key(b'-'));
-            }
-            bx += ww + 1;
-        }
+        prompt_hits(&mut st.hits, &pos, pv.sig_menu.is_some(), prompt_in.r.x, prompt_in.r.y + prompt_y, prompt_in.r.w);
     } else if !cx.bare && r.h >= 3 {
         let total = pv.total();
         let n = if grouped { glines.len() } else { view.len() };
@@ -1538,23 +1519,8 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
         bottom_left_keep = w1;
         // touch: each menu entry / y / n of the prompt is tappable
         if prompt && w1 > 0 {
-            let x0 = r.x + 3; // tag: corner, bracket, then the text
-            let yb = r.y + r.h - 1;
-            let mut bx = 0usize;
-            for word in pos.split(' ') {
-                let ww = ulen(word);
-                let first = word.as_bytes().first().copied().unwrap_or(0);
-                if pv.sig_menu.is_some() && first >= b'1' && first < b'1' + procs::SIGNALS.len() as u8 {
-                    st.hits.add(x0 + bx, yb, ww, 1, Act::Key(first));
-                } else if word == "y/n" {
-                    st.hits.add(x0 + bx, yb, 1, 1, Act::Key(b'y'));
-                    st.hits.add(x0 + bx + 2, yb, 1, 1, Act::Key(b'n'));
-                } else if word == "+/-nice" || word == "+/-priority" {
-                    st.hits.add(x0 + bx, yb, 1, 1, Act::Key(b'+'));
-                    st.hits.add(x0 + bx + 2, yb, 1, 1, Act::Key(b'-'));
-                }
-                bx += ww + 1;
-            }
+            // tag: corner, bracket, then the text
+            prompt_hits(&mut st.hits, &pos, pv.sig_menu.is_some(), r.x + 3, r.y + r.h - 1, usize::MAX);
         }
         if hdr.unreadable > 0 {
             let t = sf!(48, "{} other users' not readable", hdr.unreadable);
@@ -1567,6 +1533,30 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
         && !has_prompt
     {
         btop::hover::draw_proc_hist_hover(cx, s, r, sample_ts, cpu_pct, bottom_left_keep, &mut st.hits, &st.graphs);
+    }
+}
+
+/// Click targets of the prompt `pos` drawn at (`x0`, `y`), as far as `w`
+/// columns: the signal menu's entries ("2kill": a digit and its name, so the
+/// pid in front is none), `y` and `n`, `+` and `-`.
+fn prompt_hits(hits: &mut super::input::Hits, pos: &str, menu: bool, x0: usize, y: usize, w: usize) {
+    let mut bx = 0usize;
+    for word in pos.split(' ') {
+        let ww = ulen(word);
+        if bx + ww > w {
+            break;
+        }
+        match *word.as_bytes() {
+            [k, c, ..] if menu && c.is_ascii_alphabetic() && procs::PAction::from_menu_key(k).is_some() => {
+                hits.add(x0 + bx, y, ww, 1, Act::Key(k));
+            }
+            [a, b'/', c, ..] if word == "y/n" || menu && a == b'+' => {
+                hits.add(x0 + bx, y, 1, 1, Act::Key(a));
+                hits.add(x0 + bx + 2, y, 1, 1, Act::Key(c));
+            }
+            _ => {}
+        }
+        bx += ww + 1;
     }
 }
 
