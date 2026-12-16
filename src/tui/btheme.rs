@@ -1441,7 +1441,10 @@ pub fn import_btop(from: Option<&str>, theme_over: Option<&str>, config_path: Op
                 (None, None) => {
                     return Err(io::Error::new(
                         io::ErrorKind::NotFound,
-                        format!("theme '{n}' not found, nothing written; --theme picks another (a .theme file, or one of {})", PRESETS.map(|(k, _)| k).join(", ")),
+                        format!(
+                            "theme '{n}' not found, nothing written; --theme picks another (a .theme file, or one of {})",
+                            PRESETS.map(|(k, _)| k).join(", ")
+                        ),
                     ));
                 }
             }
@@ -1635,7 +1638,8 @@ mod tests {
         let dir = crate::store::TmpDir::new("import-btop");
         let (conf, dst) = (dir.0.join("btop.conf"), dir.0.join("config.toml"));
         let (conf_s, dst_s) = (conf.to_str().unwrap(), dst.to_str().unwrap());
-        let own = "[btop]\npanels = \"cpu proc\" # two\nfollow_btop = false\nnet_iface = \"en0\"\nvim_keys = true\n\n[theme]\npreset = \"dusk\"\nlight = \"mono\"\n";
+        let own =
+            "[btop]\npanels = \"cpu proc\" # two\nfollow_btop = false\nnet_iface = \"en0\"\nvim_keys = true\n\n[theme]\npreset = \"dusk\"\nlight = \"mono\"\n";
         std::fs::write(&dst, own).unwrap();
         std::fs::write(&conf, "color_theme = \"nowhere\"\nvim_keys = False\nshow_uptime = True\nio_mode = True\n").unwrap();
         let e = import_btop(Some(conf_s), None, Some(dst_s), false).unwrap_err().to_string();

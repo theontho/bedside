@@ -222,9 +222,20 @@ impl<'c> State<'c> {
                     changed = true;
                     continue;
                 }
+                // `0` in the signal menu: the signal's name is being typed
+                if self.pv.sig_edit.is_some() {
+                    if let Some(m) = self.pv.on_signal_key(k) {
+                        self.set_status(format_args!("{m}"));
+                    }
+                    changed = true;
+                    continue;
+                }
                 // step 1 from the signal menu: pick a signal (1-6) or renice (+/-)
                 if let Some(mpid) = self.pv.sig_menu {
                     self.pv.sig_menu = None;
+                    if k == b'0' && !sys::IS_WINDOWS {
+                        self.pv.sig_edit = Some((mpid, String::new()));
+                    }
                     if let Some(act) = crate::procs::PAction::from_menu_key(k)
                         && self.is_local_host()
                     {

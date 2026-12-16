@@ -52,9 +52,9 @@ that row back to the view.
 | `r` | reconnect now |
 | `c` `m` `d` `n` `e` | sort the process box by CPU, memory, disk, network or energy; `T` by cumulative CPU time, TIME+ (only the keys the host offers); the active key again (or a tap on its tag) reverses the order |
 | `Enter` | detail card of the selected process (or selected group in Group mode): totals (TIME+, disk and network bytes), per-process GPU % and VRAM (`gpu_mem`), Linux cgroup/systemd unit (`cgroup`), the ports it listens on (`listens tcp :80 · udp 127.0.0.1:53`, in boxes 16 rows or taller) and, on the local host, nice, open files and sockets, memory split (Linux private/file/shared/swap; macOS resident/footprint), architecture (Apple or Intel under Rosetta 2) and idle wakeups (macOS); in Group mode shows summed metrics and top member PIDs |
-| `K` / `X` | local host only, after a `y`: SIGTERM the selected process / signal menu (`1`–`6` TERM KILL HUP INT STOP CONT, `+`/`-` renice by 5) |
-| `o` / `C` | process scope: only your own processes / CPU% of one core or of all cores (`proc_per_core`, saved) |
-| `/` `t` `G` `x` | process box: filter by name/cgroup / tree view / group view (`Grp`, rolls up by Linux cgroup/container/systemd unit or program name fallback) / collapse children in tree or expand/fold members in group view |
+| `K` / `X` | local host only, after a `y`: SIGTERM the selected process / signal menu (`1`–`6` TERM KILL HUP INT STOP CONT, `0` any other signal, typed by name or number and `Enter`, `+`/`-` renice by 5; on Windows end, suspend, resume and priority) |
+| `o` / `H` / `C` | process box: only your own processes / hide the Linux kernel threads / CPU% of one core or of all cores (`proc_per_core`, saved) |
+| `/` `t` `G` `x` | process box: filter by name, command line, user, cgroup or pid (text in any case, or a regular expression after a `!`: `!^(node\|python)`; at privacy 1 and 2 only by what is shown) / tree view / group view (`Grp`, rolls up by Linux cgroup/container/systemd unit or program name fallback) / collapse children in tree or expand/fold members in group view |
 | `Space` `u` `%` | process box: pause the list / keep the order (lazy sort) / memory as % |
 | `i` / `I` | net box: cycle the interface shown / disk box: mirrored read and write graphs |
 | `↑` `↓` `PgUp` `PgDn` | scroll the process list while it is on screen, else a page taller than the window |
@@ -69,6 +69,17 @@ wheel or a swipe anywhere but the process list, and `↑`/`↓` while the
 process list is not on screen (or at either end of it). The footer shows
 `▲ N rows` / `▼ N rows, M panels` and a thumb on the right border shows
 where you are.
+
+A filter in the tree also finds processes under a collapsed row; a match
+whose parent does not match hangs on its nearest ancestor that does. Every
+number of a group, or of a collapsed row, is the sum of its processes.
+The filter knows literals, `.`, `[a-z]`, `[^a-z]`, `^`, `$`, `|`, `( )`,
+`*`, `+`, `?`, `\d`, `\w` and `\s`, and ignores case.
+
+The daemon sends at most 500 processes, the top ones by the sort key. What
+works on that list (filter, scope, tree, groups, reversed order) says so
+when the host has more: `top 500/812`. The selected process is followed
+even when it falls out of the top: it is then asked for by its pid.
 
 ## The host view
 

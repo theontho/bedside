@@ -557,6 +557,8 @@ pub struct Header {
     pub interval: f64,
     /// seconds the 12-hour energy column covers (0: not offered)
     pub e12span: f64,
+    /// the answer to a request for single pids, not the top rows
+    pub by_pid: bool,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -635,6 +637,7 @@ pub fn parse(payload: &[u8], max: usize) -> (Header, Vec<Row>) {
             "window" => hdr.window = opt_num(v).unwrap_or(0.0),
             "interval" => hdr.interval = opt_num(v).unwrap_or(0.0),
             "e12span" => hdr.e12span = opt_num(v).unwrap_or(0.0),
+            "pids" => hdr.by_pid = true,
             _ => {}
         }
     }
@@ -1966,9 +1969,49 @@ pub const SIGNALS: &[(i32, &str)] = &[(sig::SIGTERM, "end"), (sig::SIGSTOP, "sus
 pub const TERM: (i32, &str) = SIGNALS[0];
 /// The menu as the process box's bottom line and the detail card show it.
 #[cfg(unix)]
-pub const MENU: (&str, &str) = ("1term 2kill 3hup 4int 5stop 6cont +/-nice", " signal: 1-6 · +/- nice ");
+pub const MENU: (&str, &str) = ("1term 2kill 3hup 4int 5stop 6cont 0other +/-nice", " signal: 1-6 · 0 other · +/- nice ");
 #[cfg(windows)]
 pub const MENU: (&str, &str) = ("1end 2suspend 3resume +/-priority", " 1 end · 2 suspend · 3 resume · +/- priority ");
+
+/// Every signal by its name, for the menu's `0`.
+#[cfg(unix)]
+const ALL_SIGNALS: &[(i32, &str)] = &[
+    (libc::SIGHUP, "HUP"),
+    (libc::SIGINT, "INT"),
+    (libc::SIGQUIT, "QUIT"),
+    (libc::SIGILL, "ILL"),
+    (libc::SIGTRAP, "TRAP"),
+    (libc::SIGABRT, "ABRT"),
+    (libc::SIGBUS, "BUS"),
+    (libc::SIGFPE, "FPE"),
+    (libc::SIGKILL, "KILL"),
+    (libc::SIGUSR1, "USR1"),
+    (libc::SIGSEGV, "SEGV"),
+    (libc::SIGUSR2, "USR2"),
+    (libc::SIGPIPE, "PIPE"),
+    (libc::SIGALRM, "ALRM"),
+    (libc::SIGTERM, "TERM"),
+    (libc::SIGCHLD, "CHLD"),
+    (libc::SIGCONT, "CONT"),
+    (libc::SIGSTOP, "STOP"),
+    (libc::SIGTSTP, "TSTP"),
+    (libc::SIGTTIN, "TTIN"),
+    (libc::SIGTTOU, "TTOU"),
+    (libc::SIGURG, "URG"),
+    (libc::SIGXCPU, "XCPU"),
+    (libc::SIGXFSZ, "XFSZ"),
+    (libc::SIGVTALRM, "VTALRM"),
+    (libc::SIGPROF, "PROF"),
+    (libc::SIGWINCH, "WINCH"),
+    (libc::SIGIO, "IO"),
+    (libc::SIGSYS, "SYS"),
+    #[cfg(target_os = "linux")]
+    (libc::SIGPWR, "PWR"),
+    #[cfg(target_os = "macos")]
+    (libc::SIGINFO, "INFO"),
+];
+#[cfg(windows)]
+const ALL_SIGNALS: &[(i32, &str)] = SIGNALS;
 
 /// How much `+` / `-` in the signal menu change the nice value.
 pub const RENICE_STEP: i32 = 5;
@@ -1982,6 +2025,14 @@ impl PAction {
             b'-' | b'_' => Some(PAction::Renice(-RENICE_STEP)),
             _ => None,
         }
+    }
+
+    /// The signal called `text`: "usr1", "SIGUSR1" or its number here.
+    pub fn from_signal_name(text: &str) -> Option<PAction> {
+        let t = text.trim().to_ascii_uppercase();
+        let name = t.strip_prefix("SIG").unwrap_or(&t);
+        let num = name.parse::<i32>().ok();
+        ALL_SIGNALS.iter().find(|(n, s)| num == Some(*n) || s.eq_ignore_ascii_case(name)).map(|&(n, s)| PAction::Signal(n, s))
     }
 
     /// "SIGKILL", "nice +5"; on Windows "end", "priority down"

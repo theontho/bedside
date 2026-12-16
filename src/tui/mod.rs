@@ -30,6 +30,7 @@ mod fixtures;
 mod fmt;
 mod keys;
 mod model;
+mod pattern;
 mod settings;
 #[cfg(test)]
 mod tests;

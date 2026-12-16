@@ -42,6 +42,7 @@ pub struct View {
     /// the filter typed (`/`), and whether it is being typed
     pub filter: String,
     pub filter_edit: bool,
+    typed: super::fmt::Typed,
     /// a `t` was sent and not answered yet
     pub pending: bool,
 }
@@ -169,8 +170,10 @@ impl View {
                     self.filter_edit = false;
                 }
                 // a full filter takes no more (nor runs them as shortcuts)
-                32..=126 if self.filter.len() < 64 => self.filter.push(k as char),
-                32..=126 => return true,
+                32.. => match self.typed.push(k) {
+                    Some(c) if self.filter.len() < 64 => self.filter.push(c),
+                    _ => return true,
+                },
                 _ => return false,
             }
             self.scroll = super::ListScroll::default();

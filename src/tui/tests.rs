@@ -38,6 +38,16 @@ fn formatting_helpers() {
 }
 
 #[test]
+fn typed_bytes_become_characters() {
+    let mut t = fmt::Typed::default();
+    let got: String = "aé€😀ü".bytes().filter_map(|b| t.push(b)).collect();
+    assert_eq!(got, "aé€😀ü");
+    // broken sequences and control bytes are dropped, what follows is not
+    let got: String = b"\xe2\x82x\xffy\x80\x01z\xc2\x85!".iter().filter_map(|&b| t.push(b)).collect();
+    assert_eq!(got, "xyz!");
+}
+
+#[test]
 fn hist_ring_pads_left() {
     let mut h = Hist::default();
     h.push(Some(1.0));
@@ -887,6 +897,18 @@ fn signal_menu_and_renice_act_on_a_local_child_after_confirmation() {
     assert!(st.pv.on_esc());
     assert!(st.pv.sig_menu.is_none());
     assert!(child.try_wait().unwrap().is_none(), "nothing was sent without y");
+    // any other signal: X, 0, its name or number
+    st.on_keys(b"X0usr1\x7f2\r");
+    assert_eq!(st.pv.kill_confirm, Some((pid, crate::procs::PAction::Signal(libc::SIGUSR2, "USR2"))));
+    st.on_keys(b"nX0SIGwinch\r");
+    assert_eq!(st.pv.kill_confirm, Some((pid, crate::procs::PAction::Signal(libc::SIGWINCH, "WINCH"))));
+    st.on_keys(b"nX015\r");
+    assert_eq!(st.pv.kill_confirm, Some((pid, crate::procs::PAction::Signal(libc::SIGTERM, "TERM"))));
+    st.on_keys(b"nX0nope\r");
+    assert!(st.pv.kill_confirm.is_none() && st.status.contains("no signal called nope"), "{}", st.status);
+    st.on_keys(b"X0q");
+    assert!(st.pv.sig_edit.is_some() && !st.quit, "keys are typed, not run");
+    assert!(st.pv.on_esc() && st.pv.sig_edit.is_none());
     // SIGKILL: X, 2, y
     st.on_keys(b"X2");
     assert_eq!(st.pv.kill_confirm, Some((pid, crate::procs::PAction::Signal(crate::procs::sig::SIGKILL, "KILL"))));

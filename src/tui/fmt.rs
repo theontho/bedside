@@ -88,6 +88,35 @@ pub(crate) fn live_span_str(ms: u64) -> SBuf<24> {
     }
 }
 
+/// Puts the bytes of typed keys together into characters (UTF-8).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Typed {
+    buf: [u8; 4],
+    n: usize,
+}
+
+impl Typed {
+    /// The character key byte `k` is or completes; None: a control byte,
+    /// more bytes to come, or not UTF-8 (dropped).
+    pub(crate) fn push(&mut self, k: u8) -> Option<char> {
+        // anything but a continuation byte starts anew
+        if k & 0xc0 != 0x80 {
+            self.n = 0;
+        } else if self.n == 0 {
+            return None;
+        }
+        self.buf[self.n] = k;
+        self.n += 1;
+        let c = match std::str::from_utf8(&self.buf[..self.n]) {
+            Ok(s) => s.chars().next(),
+            Err(e) if e.error_len().is_none() => return None,
+            Err(_) => None,
+        };
+        self.n = 0;
+        c.filter(|c| !c.is_control())
+    }
+}
+
 /// Terminal cells `s` takes (wide glyphs two, combining marks none).
 pub(crate) fn ulen(s: &str) -> usize {
     term::str_width(s)

@@ -55,11 +55,11 @@ fn help_keys(st: &State) -> Vec<(&'static str, &'static str)> {
             ("Tab  f", "next host · fleet overview"),
             ("b", "listening ports view"),
             ("s  i  I", "net sync · cycle net NIC · disk I/O graph"),
-            ("/  t  G  x", "proc filter · tree · group · fold/expand"),
+            ("/  t  G  x", "proc filter (! regex) · tree · group · fold/expand"),
             ("Enter  K", if crate::sys::IS_WINDOWS { "proc detail+graph · end it (local only)" } else { "proc detail+graph · SIGTERM (local only)" }),
-            ("X", if crate::sys::IS_WINDOWS { "proc menu: end · suspend · resume · priority" } else { "proc signal menu: KILL HUP STOP CONT… · renice" }),
+            ("X", if crate::sys::IS_WINDOWS { "proc menu: end · suspend · resume · priority" } else { "proc signal menu: KILL HUP STOP… 0 any · renice" }),
             ("Space u %", "proc pause · lazy sort · % mem"),
-            ("o  C  T", "proc scope mine · CPU% 1/all cores · TIME+"),
+            ("o H C T", "proc only mine · no kthreads · CPU% · TIME+"),
             ("c m d n e", "proc sort: cpu · mem · io · net · watts"),
         ]
     };
