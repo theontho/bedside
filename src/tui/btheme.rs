@@ -9,9 +9,8 @@
 use super::graph::{Grad, Symbol};
 use super::term::{self, Ink};
 use crate::toml;
-use std::fmt::Write as _;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Theme {
@@ -249,16 +248,26 @@ pub fn resolve_auto<K: AsRef<str>, V: AsRef<str>>(entries: &[(K, V)]) -> Option<
     if !auto {
         return None;
     }
+    let mut a = sides_of(entries);
+    for (k, v) in entries {
+        if !["preset", "dark", "light"].contains(&k.as_ref()) {
+            a.overrides.push((k.as_ref().to_string(), v.as_ref().to_string()));
+        }
+    }
+    Some(a)
+}
+
+/// The `dark` and `light` presets of `[theme]` entries, whatever the palette.
+fn sides_of<K: AsRef<str>, V: AsRef<str>>(entries: &[(K, V)]) -> Auto {
     let mut a = Auto::default();
     for (k, v) in entries {
         match k.as_ref() {
             "dark" => a.dark = preset_name(v.as_ref()).unwrap_or(a.dark),
             "light" => a.light = preset_name(v.as_ref()).unwrap_or(a.light),
-            "preset" => {}
-            k => a.overrides.push((k.to_string(), v.as_ref().to_string())),
+            _ => {}
         }
     }
-    Some(a)
+    a
 }
 
 /// Resolve `[theme]` entries: `preset = "NAME"` picks the base palette
@@ -637,6 +646,15 @@ pub struct Look {
     base: Own,
     /// following btop's config: its directory, and the files' last state
     following: Option<Followed>,
+    /// options changed by hand while following: they win over btop's
+    edited: Vec<&'static str>,
+    /// the options as `config.toml` has them (read or last saved): saving
+    /// writes only what differs
+    saved: Opts,
+    /// a palette was picked by hand and is not saved yet
+    picked: bool,
+    /// the `dark` and `light` of `[theme]`, for when auto is picked
+    sides: Auto,
 }
 
 impl Default for Look {
@@ -649,6 +667,10 @@ impl Default for Look {
             text: TextOpts::default(),
             base: Own { o: Opts::default(), to: TextOpts::default(), theme: DEFAULT_THEME, auto: None },
             following: None,
+            edited: Vec::new(),
+            saved: Opts::default(),
+            picked: false,
+            sides: Auto::default(),
         }
     }
 }
@@ -675,13 +697,19 @@ impl Look {
     }
 
     /// Change options by hand: `f` applies to the options in use and, while
-    /// btop's config is followed, to bedside's own too, so the change is saved
-    /// and kept after unfollowing (btop's other options are not copied over).
+    /// btop's config is followed, the values it changed are bedside's own too,
+    /// so they are saved, win over a reload of btop's config, and stay after
+    /// unfollowing (btop's other options are not copied over).
     pub fn update_opts(&mut self, f: impl Fn(&mut Opts)) {
         let mut o = self.opts;
         f(&mut o);
         if self.following() {
-            f(&mut self.base.o);
+            for k in changed_opts(&self.opts, &o) {
+                copy_opt(&mut self.base.o, &o, k);
+                if !self.edited.contains(&k) {
+                    self.edited.push(k);
+                }
+            }
         }
         self.set_opts(o);
     }
@@ -709,8 +737,12 @@ impl Look {
     /// own. Never reads anything else from the environment.
     pub fn apply_config_in<K: AsRef<str>, V: AsRef<str>>(&mut self, o: Opts, to: TextOpts, theme_entries: &[(K, V)], btop_dir: Option<&str>) {
         let own = Own { o, to, theme: resolve_theme(theme_entries), auto: resolve_auto(theme_entries) };
+        self.saved = o;
+        self.picked = false;
+        self.sides = sides_of(theme_entries);
         self.base = own.clone();
         self.following = None;
+        self.edited.clear();
         if let Some(dir) = btop_dir
             && self.follow_btop_at(dir)
         {
@@ -751,6 +783,7 @@ impl Look {
             // picking a palette by hand stops following btop's
             self.set_follow(false);
         }
+        self.picked = true;
         if self.auto.take().is_some() {
             self.theme = PRESETS[0].1;
             return;
@@ -758,7 +791,7 @@ impl Look {
         match PRESETS.iter().position(|(_, p)| *p == self.theme) {
             Some(i) if i + 1 < PRESETS.len() => self.theme = PRESETS[i + 1].1,
             _ => {
-                self.auto = Some(Auto::default());
+                self.auto = Some(self.sides.clone());
                 self.pick_auto();
             }
         }
@@ -811,6 +844,7 @@ impl Look {
         own.o.follow_btop = if on { Follow::On } else { Follow::Off };
         self.base = own.clone();
         self.following = None;
+        self.edited.clear();
         if on
             && let Some(dir) = dir
             && self.follow_btop_at(dir)
@@ -830,6 +864,7 @@ impl Look {
         let (name, _) = parse_conf_text(&mut o, &mut to, &text);
         o.follow_btop = follow;
         let name = name.unwrap_or_default();
+        let by_hand = std::mem::take(&mut self.edited);
         let mut theme = DEFAULT_THEME;
         let mut theme_path = None;
         if name.eq_ignore_ascii_case("TTY") {
@@ -842,6 +877,10 @@ impl Look {
                 theme = t;
             }
         }
+        for k in &by_hand {
+            copy_opt(&mut o, &self.base.o, k);
+        }
+        self.edited = by_hand;
         self.opts = o;
         term::set_low_color(o.low_color);
         self.text = to;
@@ -869,14 +908,151 @@ impl Look {
         true
     }
 
-    /// Save the active `[btop]` options and `[theme]` colours to `config.toml`.
-    pub fn save_current(&self, dst: &std::path::Path) -> io::Result<()> {
-        if self.following() {
-            // btop's palette stays btop's: save bedside's own beside the flag
-            let own = &self.base;
-            return write_sections(dst, &format_toml_auto(&own.o, &own.to, &own.theme, own.auto.as_ref()));
+    /// Save what was changed by hand since `config.toml` was read or last
+    /// saved: those `[btop]` keys and, when one was picked, the palette.
+    /// While btop's config is followed these are bedside's own, not btop's.
+    pub fn save_current(&mut self, dst: &Path) -> io::Result<()> {
+        let own = if self.following() { self.base.o } else { self.opts };
+        let keys = changed_opts(&self.saved, &own);
+        let picked = self.picked.then(|| if self.auto.is_some() { "auto" } else { preset_of(&self.theme).unwrap_or("default") });
+        if keys.is_empty() && picked.is_none() {
+            return Ok(());
         }
-        write_sections(dst, &format_toml_auto(&self.opts, &self.text, &self.theme, self.auto.as_ref()))
+        crate::config::edit_file(dst, |text| {
+            let mut vals = opt_values(&own);
+            vals.retain(|(k, _)| keys.contains(k));
+            let text = set_options(text, &vals);
+            match picked {
+                Some(name) => set_palette(&text, &Palette::Preset(name)),
+                None => text,
+            }
+        })?;
+        self.saved = own;
+        self.picked = false;
+        Ok(())
+    }
+}
+
+/// Every option of `o` as `[btop]` has it: its key and TOML value, None for
+/// the default of one that then has no line (`panels`).
+fn opt_values(o: &Opts) -> Vec<(&'static str, Option<String>)> {
+    let q = |s: &str| format!("\"{}\"", toml::escape(s));
+    let mut v: Vec<(&'static str, Option<String>)> = [
+        ("theme_background", o.background),
+        ("rounded_corners", o.rounded),
+        ("force_tty", o.low_color),
+        ("base_10_sizes", o.base_10_sizes),
+        ("vim_keys", o.vim_keys),
+        ("proc_per_core", o.proc_per_core),
+        ("cpu_single_graph", o.single_graph),
+        ("cpu_invert_lower", o.invert_lower),
+        ("show_coretemp", o.coretemp),
+        ("show_cpu_freq", o.cpu_freq),
+        ("show_battery", o.battery),
+        ("show_battery_watts", o.battery_watts),
+        ("net_sync", o.net_sync),
+        ("net_auto", o.net_auto),
+        ("swap_disk", o.swap_disk),
+        ("zfs_arc_cached", o.zfs_arc_cached),
+        ("show_io_stat", o.io_stat),
+        ("io_mode", o.io_mode),
+        ("show_uptime", o.uptime),
+    ]
+    .into_iter()
+    .map(|(k, b)| (k, Some(b.to_string())))
+    .collect();
+    v.extend([
+        ("graph_symbol", Some(q(o.graph_symbol.as_str()))),
+        ("temp_scale", Some(q(o.temp_scale.as_str()))),
+        ("cpu_graph_upper", Some(q(o.cpu_upper.as_str()))),
+        ("cpu_graph_lower", Some(q(o.cpu_lower.as_str()))),
+        ("net_download", Some(o.net_download_mbit.to_string())),
+        ("net_upload", Some(o.net_upload_mbit.to_string())),
+        ("update_ms", Some(o.update_ms.to_string())),
+        (
+            "follow_btop",
+            Some(match o.follow_btop {
+                Follow::Auto => q("auto"),
+                f => (f == Follow::On).to_string(),
+            }),
+        ),
+        ("panels", panels_str(&o.panels).map(|p| q(&p))),
+    ]);
+    v
+}
+
+/// The keys of the options `a` and `b` differ in.
+fn changed_opts(a: &Opts, b: &Opts) -> Vec<&'static str> {
+    if a == b {
+        return Vec::new();
+    }
+    opt_values(a).into_iter().zip(opt_values(b)).filter(|(x, y)| x != y).map(|(x, _)| x.0).collect()
+}
+
+/// Give `to` the value `from` has for option `key`.
+fn copy_opt(to: &mut Opts, from: &Opts, key: &str) {
+    match opt_values(from).into_iter().find(|(k, _)| *k == key) {
+        Some((k, Some(v))) => {
+            apply_opt(to, k, &toml::string(&v));
+        }
+        _ => to.panels = from.panels,
+    }
+}
+
+/// Whether `[section]` of `text` has a line for `key`.
+fn has_line(text: &str, section: &str, key: &str) -> bool {
+    toml::lines(text).any(|l| l.section == section && matches!(l.kind, toml::Kind::Pair(k, _) if k == key))
+}
+
+/// Config text `text` with these `[btop]` options, each on its own line if
+/// it has one. A default without a line gets none, so a later default is
+/// not pinned; nothing else in the file changes.
+fn set_options(text: &str, vals: &[(&'static str, Option<String>)]) -> String {
+    let mut defaults = opt_values(&Opts::DEFAULT);
+    defaults.extend(text_values(&TextOpts::default()));
+    let mut set: Vec<(&str, Option<String>)> = Vec::new();
+    for (k, v) in vals {
+        // `low_color` is the same option: the line there is the one to change
+        let alias = if *k == "force_tty" && has_line(text, "btop", "low_color") { Some("low_color") } else { None };
+        set.extend(alias.map(|a| (a, v.clone())));
+        if has_line(text, "btop", k) || alias.is_none() && !defaults.contains(&(*k, v.clone())) {
+            set.push((k, v.clone()));
+        }
+    }
+    if set.is_empty() { text.to_string() } else { crate::config::set_keys(text, "btop", &set) }
+}
+
+/// What `[theme]` is set to: a built-in palette (or `auto`) by name, or
+/// every colour.
+enum Palette {
+    Preset(&'static str),
+    Colours(Box<Theme>),
+}
+
+/// Config text `text` with `[theme]` set to `p`. Colour keys would override
+/// a preset, and a preset is not what a custom palette starts from: those
+/// lines go. `dark`, `light`, unknown keys and comments stay.
+fn set_palette(text: &str, p: &Palette) -> String {
+    let mut set: Vec<(&str, Option<String>)> = Vec::new();
+    match p {
+        Palette::Preset(name) => {
+            set.push(("preset", Some(format!("\"{name}\""))));
+            for l in toml::lines(text).filter(|l| l.section == "theme") {
+                if let toml::Kind::Pair(k, _) = l.kind
+                    && is_theme_key(k)
+                    && !["preset", "dark", "light"].contains(&k)
+                {
+                    set.push((k, None));
+                }
+            }
+            crate::config::set_keys(text, "theme", &set)
+        }
+        Palette::Colours(t) => {
+            let colours = colour_values(t);
+            set.push(("preset", None));
+            set.extend(colours.iter().map(|(k, v)| (k.as_str(), Some(format!("\"{v}\"")))));
+            crate::config::set_keys(text, "theme", &set)
+        }
     }
 }
 
@@ -1130,88 +1306,16 @@ fn hex_str(ink: Ink) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 
-/// Format `[btop]` options and resolved `[theme]` colours as TOML sections.
-pub fn format_toml(o: &Opts, to: &TextOpts, t: &Theme) -> String {
-    format_toml_auto(o, to, t, None)
+/// The string options as `[btop]` has them (see [`opt_values`]).
+fn text_values(to: &TextOpts) -> Vec<(&'static str, Option<String>)> {
+    [("net_iface", &to.net_iface), ("disks_filter", &to.disks_filter), ("custom_cpu_name", &to.custom_cpu_name)]
+        .map(|(k, v)| (k, Some(format!("\"{}\"", toml::escape(v)))))
+        .to_vec()
 }
 
-/// `format_toml`, saving `preset = "auto"` (and its sides and overrides)
-/// instead of the palette when `auto` is given.
-pub fn format_toml_auto(o: &Opts, to: &TextOpts, t: &Theme, auto: Option<&Auto>) -> String {
-    let mut s = String::with_capacity(1280);
-    let _ = writeln!(s, "[btop]");
-    let _ = writeln!(s, "theme_background = {}", o.background);
-    let _ = writeln!(s, "rounded_corners = {}", o.rounded);
-    let _ = writeln!(s, "graph_symbol = \"{}\"", o.graph_symbol.as_str());
-    let _ = writeln!(s, "force_tty = {}", o.low_color);
-    let _ = writeln!(s, "temp_scale = \"{}\"", o.temp_scale.as_str());
-    let _ = writeln!(s, "base_10_sizes = {}", o.base_10_sizes);
-    let _ = writeln!(s, "vim_keys = {}", o.vim_keys);
-    let _ = writeln!(s, "proc_per_core = {}", o.proc_per_core);
-    if let Some(p) = panels_str(&o.panels) {
-        let _ = writeln!(s, "panels = \"{p}\"");
-    }
-    let _ = writeln!(s, "cpu_single_graph = {}", o.single_graph);
-    let _ = writeln!(s, "cpu_invert_lower = {}", o.invert_lower);
-    let _ = writeln!(s, "cpu_graph_upper = \"{}\"", o.cpu_upper.as_str());
-    let _ = writeln!(s, "cpu_graph_lower = \"{}\"", o.cpu_lower.as_str());
-    let _ = writeln!(s, "show_coretemp = {}", o.coretemp);
-    let _ = writeln!(s, "show_cpu_freq = {}", o.cpu_freq);
-    let _ = writeln!(s, "show_battery = {}", o.battery);
-    let _ = writeln!(s, "show_battery_watts = {}", o.battery_watts);
-    let _ = writeln!(s, "net_sync = {}", o.net_sync);
-    let _ = writeln!(s, "net_auto = {}", o.net_auto);
-    if !o.net_auto || o.net_download_mbit != 100 {
-        let _ = writeln!(s, "net_download = {}", o.net_download_mbit);
-    }
-    if !o.net_auto || o.net_upload_mbit != 100 {
-        let _ = writeln!(s, "net_upload = {}", o.net_upload_mbit);
-    }
-    if !to.net_iface.is_empty() {
-        let _ = writeln!(s, "net_iface = \"{}\"", toml::escape(&to.net_iface));
-    }
-    let _ = writeln!(s, "swap_disk = {}", o.swap_disk);
-    let _ = writeln!(s, "zfs_arc_cached = {}", o.zfs_arc_cached);
-    let _ = writeln!(s, "show_io_stat = {}", o.io_stat);
-    let _ = writeln!(s, "io_mode = {}", o.io_mode);
-    if !to.disks_filter.is_empty() {
-        let _ = writeln!(s, "disks_filter = \"{}\"", toml::escape(&to.disks_filter));
-    }
-    if !to.custom_cpu_name.is_empty() {
-        let _ = writeln!(s, "custom_cpu_name = \"{}\"", toml::escape(&to.custom_cpu_name));
-    }
-    let _ = writeln!(s, "show_uptime = {}", o.uptime);
-    match o.follow_btop {
-        Follow::Auto => {}
-        f => {
-            let _ = writeln!(s, "follow_btop = {}", f == Follow::On);
-        }
-    }
-    if o.update_ms > 0 {
-        let _ = writeln!(s, "update_ms = {}", o.update_ms);
-    }
-    let _ = writeln!(s, "\n[theme]");
-    if let Some(a) = auto {
-        let _ = writeln!(s, "preset = \"auto\"");
-        let d = Auto::default();
-        if a.dark != d.dark {
-            let _ = writeln!(s, "dark = \"{}\"", a.dark);
-        }
-        if a.light != d.light {
-            let _ = writeln!(s, "light = \"{}\"", a.light);
-        }
-        for (k, v) in &a.overrides {
-            let _ = writeln!(s, "{k} = \"{}\"", toml::escape(v));
-        }
-        return s;
-    }
-    if let Some(name) = preset_of(t) {
-        // A built-in palette is saved by name, so editing `preset` by hand
-        // switches it; a custom palette keeps every colour below.
-        let _ = writeln!(s, "preset = \"{name}\"");
-        return s;
-    }
-    for (k, v) in [
+/// Every colour of `t` as `[theme]` has it.
+fn colour_values(t: &Theme) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = [
         ("main_bg", t.main_bg),
         ("main_fg", t.main_fg),
         ("title", t.title),
@@ -1224,50 +1328,12 @@ pub fn format_toml_auto(o: &Opts, to: &TextOpts, t: &Theme, auto: Option<&Auto>)
         ("mem_box", t.mem_box),
         ("net_box", t.net_box),
         ("proc_box", t.proc_box),
-    ] {
-        let _ = writeln!(s, "{k} = \"{}\"", hex_str(v));
+    ]
+    .map(|(k, v)| (k.to_string(), hex_str(v)))
+    .to_vec();
+    for (k, g) in GRADS.iter().zip([t.temp, t.cpu, t.free, t.cached, t.available, t.used, t.download, t.upload, t.process]) {
+        out.extend([("start", g.s), ("mid", g.m), ("end", g.e)].map(|(p, c)| (format!("{k}_{p}"), hex_str(c))));
     }
-    for (k, g) in [
-        ("temp", t.temp),
-        ("cpu", t.cpu),
-        ("free", t.free),
-        ("cached", t.cached),
-        ("available", t.available),
-        ("used", t.used),
-        ("download", t.download),
-        ("upload", t.upload),
-        ("process", t.process),
-    ] {
-        let _ = writeln!(s, "{k}_start = \"{}\"", hex_str(g.s));
-        let _ = writeln!(s, "{k}_mid = \"{}\"", hex_str(g.m));
-        let _ = writeln!(s, "{k}_end = \"{}\"", hex_str(g.e));
-    }
-    s
-}
-
-/// Replace any existing `[btop]` and `[theme]` sections in `existing` with
-/// `imported`, preserving all other sections and comments.
-pub fn merge_config_toml(existing: &str, imported: &str) -> String {
-    let mut out = String::with_capacity(existing.len() + imported.len() + 4);
-    for line in toml::lines(existing) {
-        if line.section != "btop" && line.section != "theme" {
-            out.push_str(line.text);
-            out.push('\n');
-        }
-    }
-    if !existing.ends_with('\n') {
-        out.pop();
-    }
-    while out.ends_with('\n') && out.len() >= 2 && out.as_bytes()[out.len() - 2] == b'\n' {
-        out.pop();
-    }
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push('\n');
-    }
-    if !out.is_empty() {
-        out.push('\n');
-    }
-    out.push_str(imported);
     out
 }
 
@@ -1320,9 +1386,27 @@ fn stamp(paths: &[&str]) -> u64 {
     h.finish()
 }
 
+/// Config text `text` with the options of btop.conf text `conf` and the
+/// palette `p` (None: the one it has). The options btop.conf does not set,
+/// bedside's own among them, stay as they are.
+fn import_into(text: &str, conf: &str, low_color: bool, p: Option<&Palette>) -> String {
+    let mut cfg = crate::config::Config::default();
+    // a config that does not load is refused when it is written
+    let _ = crate::config::apply(&mut cfg, text);
+    let (mut o, mut to) = opts_from_entries(&cfg.btop_entries);
+    let values = |o: &Opts, to: &TextOpts| [opt_values(o), text_values(to)].concat();
+    let before = values(&o, &to);
+    parse_conf_text(&mut o, &mut to, conf);
+    o.low_color |= low_color;
+    let vals: Vec<_> = values(&o, &to).into_iter().zip(before).filter(|(new, old)| new != old).map(|(new, _)| new).collect();
+    let text = set_options(text, &vals);
+    p.map_or_else(|| text.clone(), |p| set_palette(&text, p))
+}
+
 /// `bedside import-btop [--from PATH] [--theme NAME|PATH] [--config PATH] [--dry-run]`:
-/// one-shot import of `btop.conf` and its resolved theme colours into bedside'
-/// own `config.toml`. Reports any unsupported btop.conf keys and skips them.
+/// one-shot import of `btop.conf` and its resolved theme colours into bedside's
+/// own `config.toml`. Reports any unsupported btop.conf keys and skips them;
+/// a theme that is not found is an error, and nothing is written.
 pub fn import_btop(from: Option<&str>, theme_over: Option<&str>, config_path: Option<&str>, dry_run: bool) -> io::Result<()> {
     let bdir = btop_config_dir().unwrap_or_default();
     let src = match from {
@@ -1330,66 +1414,60 @@ pub fn import_btop(from: Option<&str>, theme_over: Option<&str>, config_path: Op
         None if !bdir.is_empty() => format!("{bdir}/btop.conf"),
         None => return Err(io::Error::new(io::ErrorKind::NotFound, "HOME not set; pass --from PATH")),
     };
-    let text = match crate::sys::read_file(&src, 64 * 1024) {
+    let conf = match crate::sys::read_file(&src, 64 * 1024) {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(e) if from.is_none() && theme_over.is_some() && e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(io::Error::new(e.kind(), format!("{src}: {e}"))),
     };
-    let mut o = Opts::default();
-    let mut to = TextOpts::default();
-    let (conf_theme, skipped) = parse_conf_text(&mut o, &mut to, &text);
-    let mut theme = DEFAULT_THEME;
-    let name = theme_over.map(str::to_string).or(conf_theme).unwrap_or_else(|| "Default".to_string());
-    let mut theme_src = String::from("Default (built-in)");
-    if name.eq_ignore_ascii_case("TTY") {
-        o.low_color = true;
-        theme_src = String::from("TTY (16-color)");
-    } else if !(name.is_empty() || name.eq_ignore_ascii_case("Default")) {
-        let parent = std::path::Path::new(&src).parent().and_then(|p| p.to_str()).unwrap_or("");
-        match find_theme(&name, &[parent, bdir.as_str()]) {
-            Some((p, t)) => {
-                parse_theme(&mut theme, &t);
-                theme_src = p;
-            }
-            None if preset(&name).is_some() => {
-                theme = preset(&name).unwrap_or(DEFAULT_THEME);
-                theme_src = format!("{} (bedside built-in)", name.to_ascii_lowercase());
-            }
-            None => {
-                crate::elog!("import-btop: theme '{name}' not found; keeping Default palette");
+    let (conf_theme, skipped) = parse_conf_text(&mut Opts::default(), &mut TextOpts::default(), &conf);
+    let name = theme_over.map(str::to_string).or(conf_theme);
+    let mut low_color = false;
+    let (palette, theme_src) = match name.as_deref() {
+        None => (None, "unchanged".to_string()),
+        Some(n) if n.eq_ignore_ascii_case("TTY") => {
+            low_color = true;
+            (Some(Palette::Preset("default")), "TTY (16-color)".to_string())
+        }
+        Some(n) if n.is_empty() || n.eq_ignore_ascii_case("Default") => (Some(Palette::Preset("default")), "Default (built-in)".to_string()),
+        Some(n) => {
+            let parent = Path::new(&src).parent().and_then(|p| p.to_str()).unwrap_or("");
+            match (find_theme(n, &[parent, bdir.as_str()]), preset_name(n)) {
+                (Some((p, t)), _) => {
+                    let mut theme = DEFAULT_THEME;
+                    parse_theme(&mut theme, &t);
+                    (Some(preset_of(&theme).map_or_else(|| Palette::Colours(Box::new(theme)), Palette::Preset)), p)
+                }
+                (None, Some(k)) => (Some(Palette::Preset(k)), format!("{k} (bedside built-in)")),
+                (None, None) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("theme '{n}' not found, nothing written; --theme picks another (a .theme file, or one of {})", PRESETS.map(|(k, _)| k).join(", ")),
+                    ));
+                }
             }
         }
-    }
-    let block = format_toml(&o, &to, &theme);
+    };
     if !skipped.is_empty() {
         eprintln!("skipped {} unsupported btop.conf keys: {}", skipped.len(), skipped.join(", "));
-    }
-    if dry_run {
-        print!("{block}");
-        return Ok(());
     }
     let dst: PathBuf = match config_path {
         Some(p) => PathBuf::from(p),
         None => crate::config::default_path(),
     };
-    write_sections(&dst, &block)?;
-    println!("imported {} (theme: {}) -> {}", if text.is_empty() { "defaults" } else { src.as_str() }, theme_src, dst.display());
+    if dry_run {
+        let text = match crate::sys::read_file(&dst, 1 << 20) {
+            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", dst.display()))),
+        };
+        for l in toml::lines(&import_into(&text, &conf, low_color, palette.as_ref())).filter(|l| l.section == "btop" || l.section == "theme") {
+            println!("{}", l.text);
+        }
+        return Ok(());
+    }
+    crate::config::edit_file(&dst, |text| import_into(text, &conf, low_color, palette.as_ref()))?;
+    println!("imported {} (theme: {}) -> {}", if conf.is_empty() { "defaults" } else { src.as_str() }, theme_src, dst.display());
     Ok(())
-}
-
-/// Write `[btop]` and `[theme]` TOML sections into `dst`, preserving all other
-/// sections in the file.
-pub fn write_sections(dst: &std::path::Path, block: &str) -> io::Result<()> {
-    let existing = match crate::sys::read_file(dst, 1 << 20) {
-        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e),
-    };
-    let merged = merge_config_toml(&existing, block);
-    let dir = dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
-    let file = dst.file_name().and_then(|n| n.to_str()).unwrap_or("config.toml");
-    crate::sys::mkdirp(dir)?;
-    crate::sys::write_atomic(dir, file, merged.as_bytes())
 }
 
 #[cfg(test)]
@@ -1453,8 +1531,17 @@ mod tests {
         assert_eq!(skipped, vec!["clock_format"]);
     }
 
+    /// `[btop]` and `[theme]` as the config reader hands them to the TUI.
+    fn read(text: &str) -> (Opts, TextOpts, Vec<(String, String)>) {
+        let mut cfg = crate::config::Config::default();
+        crate::config::apply(&mut cfg, text).unwrap();
+        let (o, to) = opts_from_entries(&cfg.btop_entries);
+        (o, to, cfg.theme_entries)
+    }
+
+    /// Every option and colour reads back as it was written.
     #[test]
-    fn import_round_trip_and_merge_preserves_other_sections() {
+    fn options_and_colours_round_trip() {
         let o = Opts {
             background: false,
             rounded: false,
@@ -1465,30 +1552,109 @@ mod tests {
             io_mode: true,
             vim_keys: true,
             cpu_upper: CpuStat::User,
-            cpu_lower: CpuLower::System,
+            cpu_lower: CpuLower::Gpu,
             net_auto: false,
             net_download_mbit: 500,
             net_upload_mbit: 250,
+            update_ms: 2000,
+            follow_btop: Follow::Off,
+            panels: panels_of("cpu gpu"),
             ..Opts::default()
         };
-        let to = TextOpts { net_iface: "en0".into(), disks_filter: "/ /home".into(), custom_cpu_name: "Custom".into() };
-        let mut t = DEFAULT_THEME;
-        t.main_bg = Ink::rgb(0x2d, 0x35, 0x3b);
-        t.cpu_box = Ink::rgb(0xa7, 0xc0, 0x80);
-        let toml = format_toml(&o, &to, &t);
-        let base = "interval = 2\n\n[btop]\nrounded_corners = true\n\n[hosts]\nnas = \"10.0.0.2:7777\"\n\n[theme]\nmain_bg = \"#000000\"\n";
-        let merged = merge_config_toml(base, &toml);
-        assert!(merged.contains("interval = 2"));
-        assert!(merged.contains("nas = \"10.0.0.2:7777\""));
-        assert!(!merged.contains("main_bg = \"#000000\""));
-        let mut cfg = crate::config::Config::default();
-        crate::config::apply(&mut cfg, &merged).unwrap();
-        assert_eq!(opts_from_entries(&cfg.btop_entries), (o, to));
-        let mut t2 = DEFAULT_THEME;
-        apply_entries(&mut t2, &cfg.theme_entries);
-        assert_eq!(t2, t);
-        assert_eq!(resolve_theme(&cfg.theme_entries), t);
-        assert!(!merged.contains("preset ="), "custom palettes are saved colour by colour");
+        let to = TextOpts { net_iface: "en0".into(), disks_filter: "/ /home".into(), custom_cpu_name: "Custom \"x\"".into() };
+        let text = set_options("", &[opt_values(&o), text_values(&to)].concat());
+        assert_eq!((read(&text).0, read(&text).1), (o, to));
+        assert!(!text.contains("show_uptime"), "a default is not written: {text}");
+        assert_eq!(set_options("x = 1\n", &opt_values(&Opts::default())), "x = 1\n");
+        for k in changed_opts(&Opts::default(), &o) {
+            let mut c = Opts::default();
+            copy_opt(&mut c, &o, k);
+            assert_eq!(changed_opts(&Opts::default(), &c), [k]);
+        }
+        // `low_color` is `force_tty`: its line is the one that changes
+        assert_eq!(set_options("[btop]\nlow_color = true # x\n", &[("force_tty", Some("false".into()))]), "[btop]\nlow_color = false # x\n");
+
+        let t = Theme { main_bg: hex(0x2d353b), cpu_box: hex(0xa7c080), ..DUSK_THEME };
+        let text = set_palette("[theme]\npreset = \"dusk\"\ndark = \"mono\"\nmine = 1\n", &Palette::Colours(Box::new(t)));
+        assert!(text.starts_with("[theme]\ndark = \"mono\"\nmine = 1\nmain_bg = \"#2d353b\"\n") && !text.contains("preset"), "{text}");
+        assert_eq!(resolve_theme(&read(&text).2), t);
+        assert_eq!(set_palette(&text, &Palette::Preset("light")), "[theme]\ndark = \"mono\"\nmine = 1\npreset = \"light\"\n");
+    }
+
+    /// A change in the TUI edits its own key: comments, unknown keys, the
+    /// order of the file and edits made meanwhile in an editor stay.
+    #[test]
+    fn a_change_rewrites_only_its_line() {
+        let dir = crate::store::TmpDir::new("btop-keys");
+        let dst = dir.0.join("config.toml");
+        let text = "interval = 2\n\n[btop] # looks\n# corners\nrounded_corners = true   # round\nfancy = 1\n\n[theme]\ndark = \"dusk\"\ncpu_box = \"#112233\" # mine\npreset = \"auto\"\n\n[hosts]\nnas = \"192.0.2.2:7777\"\n";
+        std::fs::write(&dst, text).unwrap();
+        let mut look = Look::default();
+        let (o, to, theme) = read(text);
+        look.apply_config_in(o, to, &theme, None);
+        look.save_current(&dst).unwrap();
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), text, "nothing changed, nothing written");
+        look.update_opts(|o| o.rounded = false);
+        // edited by hand since the TUI read it
+        let text = text.replace("interval = 2", "interval = 5").replace("fancy = 1", "fancy = 1\nvim_keys = true");
+        std::fs::write(&dst, &text).unwrap();
+        look.save_current(&dst).unwrap();
+        let want = text.replace("rounded_corners = true   # round", "rounded_corners = false  # round");
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), want);
+        // back to the default: the line there says so; one without a line gets none
+        look.update_opts(|o| o.rounded = true);
+        look.update_opts(|o| o.uptime = false);
+        look.save_current(&dst).unwrap();
+        look.update_opts(|o| o.uptime = true);
+        look.save_current(&dst).unwrap();
+        let want = text.replace("vim_keys = true", "vim_keys = true\nshow_uptime = true");
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), want);
+        // a palette picked: the colour keys that would override it go
+        look.next_preset();
+        look.save_current(&dst).unwrap();
+        let want = want.replace("cpu_box = \"#112233\" # mine\npreset = \"auto\"", "preset = \"default\"");
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), want);
+        // round to auto: with the dark side the config names
+        for _ in 0..PRESETS.len() {
+            look.next_preset();
+        }
+        assert!(look.is_auto());
+        assert_eq!(look.theme(), &DUSK_THEME);
+        // a save that fails is tried again by the next one
+        std::fs::write(&dst, b"\xff").unwrap();
+        assert!(look.save_current(&dst).is_err());
+        std::fs::write(&dst, "").unwrap();
+        look.save_current(&dst).unwrap();
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "\n[theme]\npreset = \"auto\"\n".trim_start());
+    }
+
+    /// `import-btop` changes what btop.conf sets and the palette; a theme
+    /// that is not there changes nothing.
+    #[test]
+    fn import_keeps_bedsides_own_settings() {
+        let dir = crate::store::TmpDir::new("import-btop");
+        let (conf, dst) = (dir.0.join("btop.conf"), dir.0.join("config.toml"));
+        let (conf_s, dst_s) = (conf.to_str().unwrap(), dst.to_str().unwrap());
+        let own = "[btop]\npanels = \"cpu proc\" # two\nfollow_btop = false\nnet_iface = \"en0\"\nvim_keys = true\n\n[theme]\npreset = \"dusk\"\nlight = \"mono\"\n";
+        std::fs::write(&dst, own).unwrap();
+        std::fs::write(&conf, "color_theme = \"nowhere\"\nvim_keys = False\nshow_uptime = True\nio_mode = True\n").unwrap();
+        let e = import_btop(Some(conf_s), None, Some(dst_s), false).unwrap_err().to_string();
+        assert!(e.contains("theme 'nowhere' not found"), "{e}");
+        assert!(import_btop(Some(conf_s), Some("typo"), Some(dst_s), false).is_err());
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), own);
+        import_btop(Some(conf_s), Some("light"), Some(dst_s), true).unwrap();
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), own, "a dry run writes nothing");
+        import_btop(Some(conf_s), Some("light"), Some(dst_s), false).unwrap();
+        let want = own.replace("vim_keys = true", "vim_keys = false\nio_mode = true").replace("dusk", "light");
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), want);
+        // no theme named anywhere: the palette stays; a theme file: its colours
+        std::fs::write(&conf, "io_mode = False\n").unwrap();
+        import_btop(Some(conf_s), None, Some(dst_s), false).unwrap();
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), want.replace("io_mode = true", "io_mode = false"));
+        std::fs::write(dir.0.join("my.theme"), "theme[main_bg]=\"#2d353b\"\n").unwrap();
+        import_btop(Some(conf_s), Some(dir.0.join("my.theme").to_str().unwrap()), Some(dst_s), false).unwrap();
+        let (_, _, theme) = read(&std::fs::read_to_string(&dst).unwrap());
+        assert_eq!(resolve_theme(&theme), Theme { main_bg: hex(0x2d353b), ..DEFAULT_THEME });
     }
 
     #[test]
@@ -1566,7 +1732,7 @@ mod tests {
         assert_eq!(resolve_auto(&[("main_bg", "#123456")]), None, "a custom palette stays fixed");
         assert_eq!(resolve_auto(&[("preset", "default")]), None);
         // the default palette written out colour by colour is a fixed palette
-        let whole = format_toml(&Opts::default(), &TextOpts::default(), &Theme { hi_fg: hex(0xb54041), ..DEFAULT_THEME });
+        let whole = set_palette("", &Palette::Colours(Box::new(Theme { hi_fg: hex(0xb54041), ..DEFAULT_THEME })));
         let cfg_dir = crate::store::TmpDir::new("theme-whole");
         let path = cfg_dir.0.join("config.toml");
         std::fs::write(&path, &whole).unwrap();
@@ -1613,10 +1779,6 @@ mod tests {
         look.apply_config_in(o, TextOpts::default(), &[("preset", "dusk")], None);
         assert!(!look.set_light(true));
         assert_eq!(look.theme(), &DUSK_THEME);
-        // auto with its sides is saved as such
-        let a = Auto { dark: "dark", light: "light", overrides: vec![("hi_fg".into(), "#010203".into())] };
-        let toml = format_toml_auto(look.opts(), look.text(), look.theme(), Some(&a));
-        assert!(toml.contains("preset = \"auto\"\ndark = \"dark\"\nhi_fg = \"#010203\"\n"), "{toml}");
     }
 
     #[test]
@@ -1651,8 +1813,7 @@ mod tests {
         let mut own = Opts { follow_btop: Follow::On, swap_disk: false, ..Opts::default() };
         own.rounded = true;
         let entries = vec![("preset".to_string(), "dusk".to_string())];
-        look.base = Own { o: own, to: TextOpts::default(), theme: resolve_theme(&entries), auto: None };
-        assert!(look.follow_btop_at(dir));
+        look.apply_config_in(own, TextOpts::default(), &entries, Some(dir));
         assert!(look.following());
         assert_eq!(look.theme_name(), "btop");
         assert_eq!(look.theme().main_bg, Ink::rgb(0x2d, 0x35, 0x3b));
@@ -1669,10 +1830,23 @@ mod tests {
 
         // saving keeps bedside's own palette and the flag, not btop's colours
         let cfg = d.0.join("config.toml");
+        let text = "[btop]\nfollow_btop = true\nswap_disk = false\n\n[theme]\npreset = \"dusk\"\n";
+        std::fs::write(&cfg, text).unwrap();
         look.save_current(&cfg).unwrap();
-        let saved = std::fs::read_to_string(&cfg).unwrap();
-        assert!(saved.contains("follow_btop = true") && saved.contains("preset = \"dusk\""), "{saved}");
-        assert!(!saved.contains("#fabd2f"), "{saved}");
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), text);
+        // a toggle flips what is shown, saves that, and survives a reload
+        look.update_opts(|o| o.vim_keys = !o.vim_keys);
+        look.update_opts(|o| o.rounded = !o.rounded);
+        look.save_current(&cfg).unwrap();
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), text, "both are the defaults, which need no line");
+        look.update_opts(|o| o.temp_scale = o.temp_scale.next());
+        look.save_current(&cfg).unwrap();
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), text.replace("= false\n", "= false\ntemp_scale = \"fahrenheit\"\n"));
+        std::fs::write(d.0.join("btop.conf"), "color_theme = \"current\"\nrounded_corners = False\nvim_keys = True\nbase_10_sizes = True\n").unwrap();
+        assert!(look.poll_btop());
+        let o = *look.opts();
+        assert!(o.rounded && !o.vim_keys && o.temp_scale == TempScale::Fahrenheit, "changed by hand");
+        assert!(o.base_10_sizes, "btop's other options still apply");
 
         // btop.conf gone: back to bedside's own settings
         std::fs::remove_file(d.0.join("btop.conf")).unwrap();
@@ -1722,14 +1896,11 @@ mod tests {
     fn follow_btop_setting_round_trips() {
         let mut o = Opts::default();
         assert_eq!(o.follow_btop, Follow::Auto);
-        assert!(!format_toml(&o, &TextOpts::default(), &DEFAULT_THEME).contains("follow_btop"));
-        assert!(apply_opt(&mut o, "follow_btop", "false"));
-        assert_eq!(o.follow_btop, Follow::Off);
-        assert!(format_toml(&o, &TextOpts::default(), &DEFAULT_THEME).contains("follow_btop = false"));
-        apply_opt(&mut o, "follow_btop", "true");
-        assert_eq!(o.follow_btop, Follow::On);
-        apply_opt(&mut o, "follow_btop", "auto");
-        assert_eq!(o.follow_btop, Follow::Auto);
+        for (v, f) in [("false", Follow::Off), ("true", Follow::On), ("auto", Follow::Auto)] {
+            assert!(apply_opt(&mut o, "follow_btop", v));
+            assert_eq!(o.follow_btop, f);
+            assert_eq!(read(&crate::config::set_keys("", "btop", &opt_values(&o))).0.follow_btop, f);
+        }
     }
 
     #[test]

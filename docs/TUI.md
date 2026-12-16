@@ -281,6 +281,9 @@ btop's own files only with `follow_btop` (by default, under Omarchy, whose
 theme switcher changes btop's theme).
 To import an existing `btop.conf` and its theme palette into `config.toml` once,
 run `bedside import-btop` (unsupported `btop.conf` keys are reported and skipped).
+It sets what `btop.conf` sets and keeps the rest; a theme it cannot find is
+an error, and nothing is written. While btop's config is followed, an
+option you change in bedside holds until bedside exits.
 
 Built-in palettes: `default` (btop's), `dark`, `light`, `dusk` and `mono`,
 plus `auto`, which follows the terminal: `default` on a dark background and

@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// bedside's version (Cargo.toml), shown by `--version`, the daemon's info
@@ -661,21 +661,81 @@ pub fn fsync_dir(dir: impl AsRef<Path>) {
 }
 
 /// Write `data` to dir/name atomically: temp file, fsync, rename, fsync dir.
+/// The temp name is fixed, so one left by a crash is written over: for
+/// files of one writer (the store's). [`replace_file`] is for the others.
 pub fn write_atomic(dir: impl AsRef<Path>, name: &str, data: &[u8]) -> io::Result<()> {
     let dir = dir.as_ref();
     let tmp = dir.join(format!(".tmp-{name}"));
-    let res = (|| {
-        let mut f = private(OpenOptions::new().write(true).create(true).truncate(true)).open(&tmp)?;
+    let f = private(OpenOptions::new().write(true).create(true).truncate(true)).open(&tmp);
+    write_renamed(f, &tmp, &dir.join(name), data)
+}
+
+/// The second half of an atomic write: `data` into the open temp file `f`
+/// (at `tmp`), then the rename to `dst`. The temp file goes on any error.
+fn write_renamed(f: io::Result<File>, tmp: &Path, dst: &Path, data: &[u8]) -> io::Result<()> {
+    let res = f.and_then(|mut f| {
         f.write_all(data)?;
-        fsync(&f)
-    })();
+        fsync(&f)?;
+        drop(f);
+        fs::rename(tmp, dst)
+    });
     if let Err(e) = res {
-        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(tmp);
         return Err(e);
     }
-    fs::rename(&tmp, dir.join(name))?;
-    fsync_dir(dir);
+    if let Some(dir) = dst.parent() {
+        fsync_dir(dir);
+    }
     Ok(())
+}
+
+/// Write `data` over a file that people and several processes write (the
+/// config file), atomically: a symlink stays and its target is written, the
+/// file keeps its mode and, where this user may set it, its owner, and the
+/// temp name is this call's own. A new file is 0600; missing parent
+/// directories are made.
+pub fn replace_file(path: &Path, data: &[u8]) -> io::Result<()> {
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let dst = resolve_links(path)?;
+    let dir = dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    mkdirp(dir)?;
+    let name = dst.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file name"))?;
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".tmp-{}-{}-{seq}", name.to_string_lossy(), std::process::id()));
+    let old = fs::metadata(&dst).ok();
+    // a leftover of an earlier process with this pid
+    let _ = fs::remove_file(&tmp);
+    let f = private(OpenOptions::new().write(true).create_new(true)).open(&tmp)?;
+    #[cfg(unix)]
+    let f = match &old {
+        Some(m) => {
+            use std::os::unix::fs::MetadataExt;
+            // the owner first: changing it can clear mode bits
+            let _ = std::os::unix::fs::fchown(&f, Some(m.uid()), Some(m.gid()));
+            f.set_permissions(m.permissions()).map(|()| f)
+        }
+        None => Ok(f),
+    };
+    #[cfg(not(unix))]
+    let f = {
+        let _ = old;
+        Ok(f)
+    };
+    write_renamed(f, &tmp, &dst, data)
+}
+
+/// `path` with the symlinks of its last part followed, also to a target
+/// that does not exist (yet).
+fn resolve_links(path: &Path) -> io::Result<PathBuf> {
+    let mut p = path.to_path_buf();
+    for _ in 0..40 {
+        match fs::read_link(&p) {
+            // a relative target is relative to the link's directory
+            Ok(to) => p = p.parent().unwrap_or_else(|| Path::new("")).join(to),
+            Err(_) => return Ok(p),
+        }
+    }
+    Err(io::Error::other(format!("{}: too many symbolic links", path.display())))
 }
 
 /// Open for append (create, 0600).
@@ -1158,7 +1218,51 @@ mod tests {
         write_atomic(&d, "b", b"y").unwrap();
         write_atomic(&d, "b", b"z").unwrap();
         assert_eq!(fs::read(d.join("b")).unwrap(), b"z");
+        // a rename that fails leaves no temp file
+        mkdirp(d.join("c/full")).unwrap();
+        assert!(write_atomic(&d, "c", b"x").is_err());
+        assert!(!d.join(".tmp-c").exists());
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// `replace_file` writes through symlinks (dangling ones too), keeps
+    /// the mode and leaves nothing beside the file.
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_file_keeps_its_link_and_mode() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmp = crate::store::TmpDir::new("replace-file");
+        let d = &tmp.0;
+        mkdirp(d.join("dots")).unwrap();
+        fs::write(d.join("dots/real"), b"old").unwrap();
+        fs::set_permissions(d.join("dots/real"), fs::Permissions::from_mode(0o640)).unwrap();
+        symlink("dots/real", d.join("link")).unwrap();
+        replace_file(&d.join("link"), b"new").unwrap();
+        assert!(fs::symlink_metadata(d.join("link")).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(d.join("dots/real")).unwrap(), b"new");
+        assert_eq!(fs::metadata(d.join("dots/real")).unwrap().permissions().mode() & 0o777, 0o640);
+        // a link to a file that is not there yet, in a directory that is not
+        symlink("later/real", d.join("dangling")).unwrap();
+        replace_file(&d.join("dangling"), b"x").unwrap();
+        assert_eq!(fs::read(d.join("later/real")).unwrap(), b"x");
+        assert_eq!(fs::metadata(d.join("later/real")).unwrap().permissions().mode() & 0o777, 0o600);
+        symlink("loop", d.join("loop")).unwrap();
+        assert!(replace_file(&d.join("loop"), b"x").is_err());
+        // a failed rename cleans up
+        mkdirp(d.join("dir/full")).unwrap();
+        assert!(replace_file(&d.join("dir"), b"x").is_err());
+        // two writers at once: one of the two texts, whole
+        std::thread::scope(|s| {
+            for b in [b'a', b'b'] {
+                let p = d.join("link");
+                s.spawn(move || (0..20).for_each(|_| replace_file(&p, &[b; 4096]).unwrap()));
+            }
+        });
+        let got = fs::read(d.join("link")).unwrap();
+        assert!(got.len() == 4096 && got.iter().all(|&b| b == got[0]));
+        for dir in [d.clone(), d.join("dots"), d.join("later")] {
+            assert!(!fs::read_dir(&dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".tmp-")), "{}", dir.display());
+        }
     }
 
     #[cfg(unix)]

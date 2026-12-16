@@ -711,6 +711,28 @@ pub fn set_keys(text: &str, section: &str, keys: &[(&str, Option<String>)]) -> S
     text
 }
 
+/// Rewrite the config file at `path` (created when missing) with `edit`:
+/// the one way bedside changes it (the TUI, `bedside storage`,
+/// `import-btop`, the daemon's `u`). A file that is not UTF-8, and an edit
+/// whose result would not load, are refused; a symlink, the file's mode and
+/// its owner stay (`sys::replace_file`). An edit that changes nothing does
+/// not touch the file.
+pub fn edit_file(path: &std::path::Path, edit: impl FnOnce(&str) -> String) -> io::Result<()> {
+    let bad = |e: String| io::Error::new(io::ErrorKind::InvalidData, e);
+    let old = match sys::read_file(path, 1 << 20) {
+        Ok(b) => Some(String::from_utf8(b).map_err(|_| bad(format!("{} is not UTF-8 text", path.display())))?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let new = edit(old.as_deref().unwrap_or(""));
+    if old.as_ref() == Some(&new) {
+        return Ok(());
+    }
+    // a mistake here must not leave a config the daemon refuses
+    apply(&mut Config::default(), &new).map_err(bad)?;
+    sys::replace_file(path, new.as_bytes())
+}
+
 /// A retention as written to the config: whole days bare ("30"), else "90m".
 pub fn fmt_retention(secs: i64) -> String {
     match secs {
@@ -847,16 +869,16 @@ fn mark_auto(text: &str, section: &str, auto: [bool; 3]) -> String {
 /// planner's with no line keeps having none; `total` "auto" is written
 /// only over a line already there), the others lose it.
 pub fn save_storage_marked(path: &std::path::Path, old: &Storage, st: &Storage, auto: Option<StorageAuto>) -> io::Result<()> {
-    let text = match sys::read_file(path, 1 << 20) {
-        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e),
-    };
+    edit_file(path, |text| storage_text(text, old, st, auto))
+}
+
+/// Config text `text` with the settings of [`save_storage_marked`].
+fn storage_text(text: &str, old: &Storage, st: &Storage, auto: Option<StorageAuto>) -> String {
     let names = crate::budget::NAMES;
-    let old_auto = storage_auto_marks(&text);
+    let old_auto = storage_auto_marks(text);
     let mut line = [[false; 3]; 2];
     for (k, section) in ["budget", "retention"].into_iter().enumerate() {
-        each_line(&text, section, |c, _, _| line[k][c] = true);
+        each_line(text, section, |c, _, _| line[k][c] = true);
     }
     let (bline, rline) = (line[0], line[1]);
     let def = Storage::of(&Config::default());
@@ -898,23 +920,12 @@ pub fn save_storage_marked(path: &std::path::Path, old: &Storage, st: &Storage, 
         _ if st.budgets.total != old.budgets.total => bud.push(("total", size(st.budgets.total))),
         _ => {}
     }
-    let before = text.clone();
-    let text = if ret.is_empty() { text } else { set_keys(&text, "retention", &ret) };
+    let text = if ret.is_empty() { text.to_string() } else { set_keys(text, "retention", &ret) };
     let text = if bud.is_empty() { text } else { set_keys(&text, "budget", &bud) };
-    let text = match auto {
+    match auto {
         Some(a) => mark_auto(&mark_auto(&text, "budget", a.budget), "retention", a.retention),
         None => text,
-    };
-    if text == before && path.exists() {
-        return Ok(());
     }
-    // a mistake here must not leave a config the daemon refuses
-    let mut check = Config::default();
-    apply(&mut check, &text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
-    let file = path.file_name().and_then(|n| n.to_str()).unwrap_or("config.toml");
-    sys::mkdirp(dir)?;
-    sys::write_atomic(dir, file, text.as_bytes())
 }
 
 /// Re-read only `[retention]` and `[budget]` from the config file at
@@ -1167,6 +1178,30 @@ lab = { addr = "100.64.0.3:7777", token = "file:/keys/lab" }  # comment, with = 
             set_keys("[budget]\nraw = 1\n[x]\n[budget]\ntotal = 2\n", "budget", &[("total", Some("3".into())), ("15m", Some("4".into()))]),
             "[budget]\nraw = 1\n15m = 4\n[x]\n[budget]\ntotal = 3\n"
         );
+    }
+
+    /// Every rewrite goes through `edit_file`: it writes a symlink's
+    /// target, and leaves a file alone that is not UTF-8 or would not load.
+    #[test]
+    fn config_rewrites_refuse_what_they_would_damage() {
+        let dir = crate::store::TmpDir::new("cfg-edit");
+        let p = dir.0.join("config.toml");
+        let (d, mut st) = (Storage::of(&Config::default()), Storage::of(&Config::default()));
+        st.budgets.total = Some(1 << 30);
+        for bad in [&b"currency = \"\xe9\"\n"[..], b"interval = nonsense\n"] {
+            std::fs::write(&p, bad).unwrap();
+            assert_eq!(save_storage(&p, &d, &st).unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert_eq!(std::fs::read(&p).unwrap(), bad);
+        }
+        #[cfg(unix)]
+        {
+            let l = dir.0.join("link.toml");
+            std::fs::write(&p, "interval = 2\n").unwrap();
+            std::os::unix::fs::symlink("config.toml", &l).unwrap();
+            save_storage(&l, &d, &st).unwrap();
+            assert!(std::fs::symlink_metadata(&l).unwrap().file_type().is_symlink());
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), "interval = 2\n\n[budget]\ntotal = \"1G\"\n");
+        }
     }
 
     /// The planner's budgets carry `# auto`; a budget set by hand loses

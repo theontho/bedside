@@ -108,14 +108,6 @@ impl<'c> State<'c> {
         }
     }
 
-    pub(super) fn save_btop_config(&mut self) {
-        let dst = self.persist_cfg.clone().unwrap_or_else(crate::config::default_path);
-        match self.look.save_current(&dst) {
-            Ok(()) => self.set_status(format_args!("saved [btop] and [theme] to {}", dst.display())),
-            Err(e) => self.set_status(format_args!("save failed: {e}")),
-        }
-    }
-
     /// The config file the storage page edits: the one this TUI loaded.
     fn storage_cfg_path(&self) -> Option<std::path::PathBuf> {
         self.persist_cfg.clone()

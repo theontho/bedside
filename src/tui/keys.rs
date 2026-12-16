@@ -182,7 +182,6 @@ impl<'c> State<'c> {
                     b'1' => self.apply_preset(1),
                     b'2' => self.apply_preset(2),
                     b'p' | b'P' => self.privacy = (self.privacy + 1) % 3,
-                    b'W' | b'w' => self.save_btop_config(),
                     b'S' if cfg!(feature = "storage") => self.open_storage(),
                     _ => continue,
                 }
