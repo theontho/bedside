@@ -1,6 +1,7 @@
 //! The CPU box and the GPU rows and box.
 
 use super::*;
+use crate::proto::marks::MarkKind;
 
 /// "E 36% P 27% · max c2 57% · 3 of 12 ≥90%".
 fn core_summary(st: &State, nc: usize) -> crate::tui::SBuf<128> {
@@ -753,6 +754,7 @@ fn cpu_graph(st: &State, s: &mut Screen, box_r: Rect, g: Reg, ng: usize, chip: b
         return;
     }
     cpu_graph_body(st, s, box_r, g, ng, left_keep, hits, graphs);
+    draw_marks(st, s, g);
     let mut used = 0;
     if cx.o.uptime
         && let Some(boot) = st.info.num("boot")
@@ -771,6 +773,38 @@ fn cpu_graph(st: &State, s: &mut Screen, box_r: Rect, g: Reg, ng: usize, chip: b
             g.text(s, w - mw - 1, h - 1, &model, cx.gtext());
         }
     }
+}
+
+/// The marks of the zoomed window: a tick on the graph's top row for each,
+/// and under the crosshair what it says.
+fn draw_marks(st: &State, s: &mut Screen, g: Reg) {
+    let (cx, w) = (g.cx, g.r.w);
+    if st.marks.is_empty() || !st.zoomed() || g.r.h < 3 {
+        return;
+    }
+    let tick = if cx.o.graph_symbol == graph::Symbol::Tty { 'v' } else { '▾' };
+    for col in 0..w {
+        if let Some(m) = st.mark_at(col, w) {
+            g.put(s, col, 0, tick, if m.kind == MarkKind::Note { cx.hi_st() } else { cx.gtext() });
+        }
+    }
+    let Some((col, m)) = st.hover_col(GraphKind::Cpu, w).and_then(|c| Some((c, st.mark_at(c, w)?))) else { return };
+    let mut text = match (&m.kind, &*m.text) {
+        // the user's own words can name anything
+        (MarkKind::Note, _) if st.privacy >= 1 => "note".into(),
+        (MarkKind::Note, t) => t.to_string(),
+        (k, "") => k.name().to_string(),
+        (k, t) => format!("{}: {t}", k.name()),
+    };
+    if let Some(e) = m.end {
+        text += &format!(" ({})", crate::textfmt::span(e.saturating_sub(m.t).max(0)));
+    }
+    let text = cx.scrub(&text);
+    let text = crate::tui::cut(&text, w.saturating_sub(2).min(60));
+    let n = ulen(text);
+    // beside the crosshair, on the side with room
+    let x = if col + 2 + n <= w { col + 2 } else { col.saturating_sub(n + 1) };
+    g.text(s, x, 0, text, cx.title_st());
 }
 
 fn cpu_stat_src<'a>(st: &'a State, which: btheme::CpuStat) -> BSrc<'a> {

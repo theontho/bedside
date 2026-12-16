@@ -192,6 +192,8 @@ pub(crate) struct State<'c> {
     /// the first time the host's history holds (the changes answer), and
     /// whether this connection asked for it
     hist_oldest: Option<i64>,
+    /// the marks of the zoomed window
+    marks: Vec<proto::marks::Mark>,
     hist_asked: bool,
     last_t: i64,
     status: String,
@@ -384,6 +386,7 @@ impl<'c> State<'c> {
             z_dirty: true,
             z_last_ns: 0,
             hist_oldest: None,
+            marks: Vec::new(),
             hist_asked: false,
             last_t: 0,
             status: String::new(),

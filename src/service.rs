@@ -777,9 +777,9 @@ mod tests {
         Env {
             os,
             bin: "/opt/bedside bin/bedside".into(),
-            home: "/home/mac".into(),
+            home: "/home/ann".into(),
             uid: 501,
-            unit_dir: "/home/mac/.config/systemd/user".into(),
+            unit_dir: "/home/ann/.config/systemd/user".into(),
             user: String::new(),
             program_data: PathBuf::new(),
             socket: String::new(),
@@ -805,7 +805,7 @@ mod tests {
         let d = Opts::default();
         let steps = plan(&env(Os::Linux), "enable", &d).unwrap();
         let Step::Write(path, text) = &steps[0] else { panic!("{steps:?}") };
-        assert_eq!(path, Path::new("/home/mac/.config/systemd/user/bedside.service"));
+        assert_eq!(path, Path::new("/home/ann/.config/systemd/user/bedside.service"));
         assert!(text.contains("\nExecStart=\"/opt/bedside bin/bedside\" daemon\n"), "{text}");
         assert!(text.contains("Restart=always") && text.contains("WantedBy=default.target"));
         let cmds: Vec<String> = steps[1..].iter().map(describe).collect();
@@ -824,19 +824,19 @@ mod tests {
         let steps = plan(&env(Os::Mac), "enable", &d).unwrap();
         let text = steps.iter().find_map(|s| if let Step::Write(_, t) = s { Some(t) } else { None }).unwrap();
         assert!(text.contains("<string>/opt/bedside bin/bedside</string>"), "{text}");
-        assert!(text.contains("<string>/home/mac/Library/Logs/bedside.log</string>"), "{text}");
-        assert!(text.contains("<string>daemon</string>\n\t\t<string>--log</string>\n\t\t<string>/home/mac/Library/Logs/bedside.log</string>\n"), "{text}");
+        assert!(text.contains("<string>/home/ann/Library/Logs/bedside.log</string>"), "{text}");
+        assert!(text.contains("<string>daemon</string>\n\t\t<string>--log</string>\n\t\t<string>/home/ann/Library/Logs/bedside.log</string>\n"), "{text}");
         assert!(!text.contains("@HOME@"));
         let cmds: Vec<String> = steps.iter().map(describe).collect();
         assert_eq!(
             cmds,
             [
-                "mkdir -p /home/mac/Library/Logs",
-                "write /home/mac/Library/LaunchAgents/com.theontho.bedside.plist",
+                "mkdir -p /home/ann/Library/Logs",
+                "write /home/ann/Library/LaunchAgents/com.theontho.bedside.plist",
                 "launchctl enable gui/501/com.theontho.bedside",
                 "launchctl bootout gui/501/com.theontho.bedside (may fail)",
                 "wait until gui/501/com.theontho.bedside is unloaded",
-                "launchctl bootstrap gui/501 /home/mac/Library/LaunchAgents/com.theontho.bedside.plist",
+                "launchctl bootstrap gui/501 /home/ann/Library/LaunchAgents/com.theontho.bedside.plist",
             ]
         );
         let off: Vec<String> = plan(&env(Os::Mac), "disable", &d).unwrap().iter().map(describe).collect();

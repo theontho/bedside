@@ -167,7 +167,7 @@ On the collector's machine (the same config):
 ## Measured
 
 2026-12-12, a scratch collector on the Mac (M1 Pro) pulling the running
-daemons of lin-big-omarchy (Ryzen 5600X, 136 series) and lin-omarchy (Ryzen
+daemons of a desktop (Ryzen 5600X, 136 series) and a mini PC (Ryzen
 5350GE, 102 series) over `ssh HOST bedside connect --stdio` on the tailnet,
 plus a scratch daemon on the Mac (68 series), into a scratch data
 directory:
@@ -176,13 +176,13 @@ directory:
   queries, 40 MiB of answers (as `R` frames; less on the wire): about 600
   series-days per second, mostly ssh and the answers' transfer.
 - Each later round: 2 queries per host, a few KB.
-- On disk: 0.43 MB per host-day for lin-big-omarchy and 0.35 MB for
-  lin-omarchy (the 1-minute tier; the 15-minute tier adds about 15 KB a
+- On disk: 0.43 MB per host-day for a desktop and 0.35 MB for
+  a mini PC (the 1-minute tier; the 15-minute tier adds about 15 KB a
   day), the same size as the hosts' own 1-minute chunks. The copy's
   buckets are the host's: `export --step 1m` from the copy and from the
   host give identical CSV.
 - Cost on the pulled daemons: five back-to-back full pulls (6.5 days each)
-  added 0.24 s of CPU on lin-big-omarchy and 0.18 s on lin-omarchy over
+  added 0.24 s of CPU on a desktop and 0.18 s on a mini PC over
   their idle use in the same time: about 0.04–0.05 s per full history;
   an incremental round is below what `/proc/PID/stat` resolves.
 

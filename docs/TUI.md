@@ -382,6 +382,12 @@ Pasted text (bracketed paste, mode 2004) is typed into the filter or prompt
 that is open, up to its first line end, and otherwise dropped: it never runs
 as keys.
 
+While zoomed, the CPU graph's top row carries a tick (`▾`) for each of the
+host's marks in the window: boots, daemon starts, suspends and the notes of
+`bedside mark` (these in the highlight colour). With the pointer on its
+column the graph says what it is; at privacy 1 and above a note's text is
+not shown.
+
 ## Mouse and touch
 
 Mouse reporting (SGR, xterm modes 1000/1002/1003/1006) is on only when the

@@ -78,6 +78,9 @@ impl<'c> State<'c> {
         let step = (span / nb).max(1) as u32;
         let mut b = Vec::new();
         proto::query_frame(&mut b, end - span, end, step, &self.graph_names());
+        if self.info.get("caps").is_some_and(|c| c.split(',').any(|c| c.trim() == proto::info::CAP_MARKS)) {
+            proto::marks::request_frame(&mut b, end - span, end);
+        }
         // the answer arrives through drain_frames -> on_result
         if let Some(cn) = self.conn.as_mut() {
             let _ = cn.send(&b);
@@ -143,6 +146,17 @@ impl<'c> State<'c> {
 
     pub(super) fn zoomed(&self) -> bool {
         self.mode != Mode::Live && self.z.n > 0
+    }
+
+    /// The mark to show in column `col` of a zoomed graph `w` wide: a note
+    /// before the daemon's own, else the last one that starts there.
+    pub(super) fn mark_at(&self, col: usize, w: usize) -> Option<&proto::marks::Mark> {
+        let span = self.z.end.saturating_sub(self.z.start);
+        if !self.zoomed() || span <= 0 {
+            return None;
+        }
+        let col_of = |t: i64| t.checked_sub(self.z.start).filter(|d| (0..span).contains(d)).map(|d| (d as i128 * w as i128 / span as i128) as usize);
+        self.marks.iter().filter(|m| col_of(m.t) == Some(col)).max_by_key(|m| (m.kind == proto::marks::MarkKind::Note, m.t))
     }
 
     /// The daemon's answer to the changes request: the first time its

@@ -2385,6 +2385,60 @@ fn fleet_cards_show_timespan_with_dev_bar_and_hover_coexistence() {
 
 /// TUI-5: until a window's history arrives, the graphs' label says so and
 /// no energy or cost is given under its name.
+/// F-17: the host's marks are asked for with a zoomed window, and shown on
+/// its CPU graph; what a note says is hidden at privacy 1.
+#[test]
+fn marks_show_on_the_zoomed_cpu_graph() {
+    use crate::proto::marks::{self, Mark, MarkKind};
+    let cfg = Config::default();
+    let mut st = State::new(&cfg);
+    st.hosts.push(Host { name: "a".into(), addr: "/nonexistent".into(), token: String::new() });
+    let now = sys::now();
+    let (mut peer, _) = attach_host_pipe(&mut st);
+    send_host_greeting(&mut st, &mut peer, "a", Some(330), now);
+    let (s, e, step) = recv_query(&mut peer).unwrap();
+    send_history(&mut st, &mut peer, s, e, step, 330);
+    let info = st.info.as_str().to_string();
+    st.info.set(format!("{info}caps=changes,marks\n").as_bytes());
+    st.zoom(1);
+    st.refresh_zoom(80);
+    let (s, e, step) = recv_query(&mut peer).unwrap();
+    send_history(&mut st, &mut peer, s, e, step, 400);
+    let mut text = String::new();
+    // the middle of column 40 of 80
+    let mid = st.z.start + (st.z.end - st.z.start) * 81 / 160;
+    marks::write(&mut text, now, &[Mark::new(mid, MarkKind::Start).with_text("bedside 1"), Mark::new(mid, MarkKind::Note).with_text("new kernel")]);
+    let mut b = Vec::new();
+    let at = proto::begin(&mut b, resp::MARKS);
+    b.extend_from_slice(text.as_bytes());
+    proto::end(&mut b, at);
+    peer.send(&b).unwrap();
+    st.conn.as_mut().unwrap().fill(proto::ms(1000)).unwrap();
+    st.drain_frames();
+    assert_eq!(st.marks.len(), 2);
+    // the note is shown before the daemon's own in the same column
+    assert_eq!(st.mark_at(40, 80).map(|m| m.text.as_str()), Some("new kernel"));
+    assert!(st.mark_at(10, 80).is_none() && st.mark_at(79, 80).is_none());
+    let mut scr = Screen::default();
+    scr.resize(160, 50);
+    let mut draw = |st: &mut State| {
+        scr.clear();
+        st.draw(&mut scr);
+        frame_text(&scr)
+    };
+    assert!(draw(&mut st).contains('▾'));
+    let w = st.graphs.items.iter().find(|g| g.kind == GraphKind::Cpu).unwrap().w;
+    let col = (0..w).find(|&c| st.mark_at(c, w).is_some()).unwrap();
+    st.hover = Some(GraphHover { kind: GraphKind::Cpu, col });
+    assert!(draw(&mut st).contains("new kernel"));
+    st.privacy = 1;
+    let t = draw(&mut st);
+    assert!(t.contains('▾') && !t.contains("new kernel"));
+    // another host's connection starts without them
+    st.mode = Mode::Live;
+    assert!(st.mark_at(40, 80).is_none());
+}
+
 #[test]
 fn a_zoomed_window_is_marked_until_its_own_history_arrives() {
     let cfg = Config::default();
