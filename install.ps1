@@ -76,6 +76,15 @@ if ($System -and -not $Service) {
     throw "-System requires -Service (use: .\install.ps1 -Service -System)"
 }
 
+# -System writes to Program Files, the Machine PATH and the service manager:
+# say so before the download or the build, not after it.
+if ($System) {
+    $principal = New-Object System.Security.Principal.WindowsPrincipal([System.Security.Principal.WindowsIdentity]::GetCurrent())
+    if (-not $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw "-System needs an elevated shell: right-click PowerShell or Terminal, 'Run as administrator', and run install.ps1 again."
+    }
+}
+
 $Repo = "theontho/bedside"
 $Headers = @{ "User-Agent" = "bedside-installer" }
 $WebParams = @{ Headers = $Headers }
@@ -151,21 +160,39 @@ function Add-ToPath {
         [string]$Scope = "User"
     )
     $norm = $Dir.Trim().TrimEnd('\')
-    $current = [Environment]::GetEnvironmentVariable("Path", $Scope)
-    $entries = @()
-    if ($current) {
-        $entries = @($current -split ';' | Where-Object { $_ -and $_.Trim() -ne "" })
+    # The registry value as it is stored: [Environment]::GetEnvironmentVariable
+    # expands it, and writing that back would freeze every %VARIABLE% in it.
+    if ($Scope -eq "Machine") {
+        $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Control\Session Manager\Environment", $true)
+    } else {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
     }
-    $exists = $false
-    foreach ($entry in $entries) {
-        if ($entry.Trim().TrimEnd('\').Equals($norm, [System.StringComparison]::OrdinalIgnoreCase)) {
-            $exists = $true
-            break
+    if (-not $key) { throw "Cannot open the registry key of the $Scope PATH" }
+    try {
+        $current = [string]$key.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $entries = @($current -split ';' | Where-Object { $_ -and $_.Trim() -ne "" })
+        $exists = $false
+        foreach ($entry in $entries) {
+            $expanded = [Environment]::ExpandEnvironmentVariables($entry)
+            if ($expanded.Trim().TrimEnd('\').Equals($norm, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $exists = $true
+                break
+            }
         }
+        if (-not $exists) {
+            $updated = ($entries + $Dir) -join ';'
+            $key.SetValue("Path", $updated, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+        }
+    } finally {
+        $key.Close()
     }
     if (-not $exists) {
-        $updated = if ($entries.Count -gt 0) { ($entries + $Dir) -join ';' } else { $Dir }
-        [Environment]::SetEnvironmentVariable("Path", $updated, $Scope)
+        # A registry write tells nobody. Setting and removing a variable
+        # through [Environment] broadcasts the change, so that terminals
+        # started from now on see the new PATH.
+        $dummy = "BEDSIDE_INSTALL_" + [System.Guid]::NewGuid().ToString("N")
+        [Environment]::SetEnvironmentVariable($dummy, "1", "User")
+        [Environment]::SetEnvironmentVariable($dummy, [NullString]::Value, "User")
         Write-Host "added $Dir to $Scope PATH (new terminals pick it up)"
     }
     # Also add to the current session PATH so `bedside` works immediately.
@@ -320,8 +347,14 @@ try {
     try {
         Move-Item -Path $stagedExe -Destination $DestExe -Force
     } catch {
+        $reason = $_.Exception.Message
         Remove-Item -Path $stagedExe -Force -ErrorAction SilentlyContinue
-        throw "Could not replace $DestExe (it may be running). Stop the daemon first ('bedside service disable' or 'bedside service disable --system') and re-run install.ps1. Details: $($_.Exception.Message)"
+        # Path is empty for a process this user may not query: count it
+        $running = @(Get-Process -Name bedside -ErrorAction SilentlyContinue | Where-Object { -not $_.Path -or $_.Path -eq $DestExe })
+        if ($running.Count -gt 0) {
+            throw "Could not replace ${DestExe}: bedside is running (pid $($running.Id -join ', ')). Close its windows, stop the daemon ('bedside service disable' or 'bedside service disable --system') and re-run install.ps1. Details: $reason"
+        }
+        throw "Could not replace ${DestExe}: $reason"
     }
     Write-Host "installed $DestExe"
 

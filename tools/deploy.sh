@@ -21,7 +21,8 @@ if [ "${1:-}" = --no-build ]; then
   shift
 fi
 case ${1:-} in
-  ''|-h|--help) sed -n '2,16p' "$0"; exit 2 ;;
+  -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+  '') sed -n '2,15p' "$0" >&2; exit 2 ;;
 esac
 
 image=bedside-build:bookworm
