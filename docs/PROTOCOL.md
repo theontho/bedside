@@ -64,12 +64,21 @@ Limits:
   ([Events](#events-s-with-flag-1--h)): they go out only while less than
   256 KiB of the output is unread, and a queue past its bound is dropped
   for one `resync`.
-- **Clients.** At most 64 clients are served. A client that has not
+- **Clients.** At most 64 clients are served, at most 56 of them over TCP:
+  the other 8 slots are for local clients. A client that has not
   subscribed and for 30 s has neither sent a request nor read any output is
-  disconnected. When all 64 slots are taken, a new connection displaces the
-  longest-idle client that has not subscribed; only if all 64 are
-  subscribed is the new connection closed at once. On the local socket
-  the daemon serves only processes of its own user (and root).
+  disconnected. When the slots a new connection may take are all taken, it
+  displaces the longest-idle client that has not subscribed; if all have,
+  a TCP connection is closed at once, and a local one displaces the oldest
+  TCP subscriber. One source address (IPv6 by /64) holds at most 32 TCP
+  connections (a new one displaces its longest-idle, or is closed when all
+  have subscribed), and one token at most 16 (a new one displaces the
+  token's own oldest, an idle one first). On the local socket the daemon
+  serves only processes of its own user (and root).
+- **Turns.** The daemon answers one client's pipelined requests for up to
+  50 ms, then the other clients, and stops for the sample when it is due;
+  the rest of the requests wait for the client's next turn, and are all
+  answered. One request is always answered whole, however long it takes.
 
 ## Over a byte stream
 
@@ -155,9 +164,13 @@ authenticates is always encrypted, and one that does not never is.
 
 Any other value is a config error and the daemon does not start.
 
-When `auth` is not set it is `required` if the tokens file exists and `off`
-(with a warning at start when TCP listeners are configured) if it does not.
-`required` without a tokens file is an error.
+When `auth` is not set it is `required` if the tokens file exists. If it
+does not, a `listen` address that is not loopback stops the daemon with a
+config error, and with loopback ones only the mode is `off`, with a warning
+at start, until the file appears: the daemon looks for it at each TCP
+connection and every minute, then goes over to `required` and closes the TCP
+connections made without a token (while the file cannot be used, every new
+TCP connection is closed). `required` without a tokens file is an error.
 
 The tokens file (`[api] tokens`, default `~/.config/bedside/tokens`) has one
 line per client, `NAME SECRET [extra]`: the name (letters, digits, `.`,
@@ -166,7 +179,8 @@ comment. It must belong to the daemon's user and be readable by nobody else
 (mode 0600 or stricter): the daemon refuses to start otherwise. The daemon
 re-reads it when it changes (checked at each handshake, and every minute
 while authenticated clients are connected), so `bedside token revoke` takes
-effect without a restart and closes the revoked client's open connections.
+effect without a restart and closes the revoked client's open connections,
+as does giving the name another secret.
 A file that becomes unreadable, public or malformed accepts nobody until it
 is fixed.
 
@@ -197,7 +211,7 @@ reset):
 | `AuthFailed` | unknown name, wrong or revoked secret |
 | `AuthCorrupt` | a malformed `a` or `x` |
 | `AuthState` | a second `a`, or `x` where the daemon asked for no token |
-| `RateLimited` | too many failed attempts from this address |
+| `RateLimited` | bedside 0.4.3 and earlier: too many failed attempts from this address. Not sent since |
 
 **Limits before authentication.** A connection that has not finished its
 hello, or (auth = required, over TCP) has not authenticated, may send
@@ -205,12 +219,13 @@ frames of at most 1 KiB, and a TCP one must authenticate within 10 s;
 when all 64 client slots are taken, such clients are displaced before
 authenticated ones. One source address (IPv6 by /64) holds at most 8 such
 connections; a ninth displaces its own oldest. The malformed-frame and
-idle rules above apply too. Failed attempts are limited per source
-address (IPv6 by /64): after a failure the address may try again only
-after 1 s, and five failures within 10 minutes block it for 5 minutes
-(`E RateLimited` at the hello). A success clears its record. Failures are
-logged with the address and the claimed name; the daemon keeps at most
-256 addresses.
+idle rules above apply too. The daemon checks at most 10 `x` a second from
+one source address (IPv6 by /64); one past that is answered in the next
+second, not refused, so a client with the right secret always gets in
+however often others behind its address fail. (Failures need no block: a
+secret is 256 random bits.) Failures are logged with the address and the
+claimed name, at most once a minute per address, and a success once an
+hour per name and address; the daemon keeps at most 256 addresses.
 
 **Clients.** Mode 0: the client goes on without a token. A client with a
 token for the host refuses an `A` of mode 0 over TCP (the daemon would
@@ -732,9 +747,10 @@ proto  addr  port  pid  ppid  uid  name  args  env
   that `"all"` still sends none to a client of `auth = "off"`. Linux reads `/proc/<pid>/environ`
   (another user's only as root). macOS (`KERN_PROCARGS2`) gives an
   unprivileged process only its own environment, so without the root
-  helper only the daemon's own row has one; the helper (its `E` query)
-  reads them for processes of the user that asks it, the daemon's, and
-  for every process only when the daemon runs as root. Windows: not read
+  helper only the daemon's own row has one; a helper set up with
+  `--allow-env` (its `E` query) reads them for processes of the user that
+  asks it, the daemon's, and for every process only when the daemon runs
+  as root. Windows: not read
   (`env=unsupported`).
 
 More columns may be appended; clients must ignore them.
@@ -977,6 +993,8 @@ as a generic error:
 | `sensors` | `1` | the daemon answers `n` |
 | `storage_cfg` | `1` | the daemon answers `v` and `u` on its local socket (absent from daemons built without storage) |
 | `caps` | `changes,events,names` | protocol features beyond the requests of version 4, comma-separated, in any order: `events` (it pushes events, `s` with flag 1 → `H`: [Events](#events-s-with-flag-1--h)), `changes` (it answers `y`: [Changes](#changes-y--y)), `names` (it answers `r`). Later versions may add names; a client ignores those it does not know. Absent or without a name: the daemon has none of them |
+| `storage` | `memory` | only from a daemon built without storage: it keeps its history in memory, and sends no `store.*` |
+| `history` | `3600` | with `storage=memory`: seconds of history it keeps |
 | `tz` | `Europe/Berlin` | the machine's time zone, its IANA name (absent when the machine names none, as with `TZ` set to a rule) |
 | `tz_offset` | `3600` | the machine's UTC offset now, seconds east |
 | `fan.N`, `fan.N.max` | `fan.0=Fan 1`, `fan.0.max=5779` | label and maximum rpm of fan series `fan.N` |
@@ -1131,11 +1149,12 @@ else `(measured parts + baseline_watts) / psu_efficiency`, where parts are
 stdout, one line each way:
 
 - `m\n` (v2 multi-zone request) → `v2 <kind>:<energy_uj>:<max_uj> ...\n`,
-  with one token per opened counter (`kind` is `pkg`, `core`, `dram` or `psys`;
-  `-` for an unavailable value; `0` when `max_energy_range_uj` is absent;
-  `v2 -\n` when no counter opened);
-- `z\n` (legacy 4-field request) → `<pkg_uj> <child_uj> <pkg_max_uj>
-  <child_max_uj>\n`, `-` for an unavailable field;
+  with one token per counter found (`kind` is `pkg`, `core`, `dram` or `psys`;
+  `-` for an unavailable value, also of a counter that could not be opened,
+  so a sum over several never looks complete without it; `0` when
+  `max_energy_range_uj` is absent; `v2 -\n` when no counter was found);
+- any other line, such as `z\n` (legacy 4-field request) → `<pkg_uj>
+  <child_uj> <pkg_max_uj> <child_max_uj>\n`, `-` for an unavailable field;
 - it exits at EOF.
 
 The helper discovers all `intel-rapl:<N>` and `intel-rapl:<N>:<M>` powercap

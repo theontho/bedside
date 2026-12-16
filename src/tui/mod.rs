@@ -22,7 +22,7 @@ use std::io::{self, Write as _};
 use std::sync::atomic::Ordering;
 use term::{Color, Screen, Style};
 
-mod anon;
+pub(crate) mod anon;
 mod app;
 mod conn;
 mod draw;

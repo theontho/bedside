@@ -16,6 +16,18 @@ pub(super) const MAX_CLIENTS: usize = 64;
 /// of the slots (the oldest pending connection makes room) before it could
 /// finish, so no new client could authenticate.
 pub(super) const MAX_PENDING_PER_SOURCE: usize = 8;
+/// Slots TCP clients may take; the rest are for local ones, so the network
+/// cannot lock this machine's own clients out.
+pub(super) const TCP_SLOTS: usize = MAX_CLIENTS - 8;
+/// TCP connections one source may hold, authenticated or not.
+pub(super) const MAX_PER_SOURCE: usize = 32;
+/// TCP connections one token may hold: past it, the new one replaces the
+/// token's oldest.
+#[cfg(feature = "net")]
+pub(super) const MAX_PER_TOKEN: usize = 16;
+/// How long one client's requests are answered before the others (and the
+/// sampling tick) get their turn; at least one request is.
+const TURN_NS: u64 = 50_000_000;
 /// A client whose unread output passes this is dropped (cannot happen to a
 /// client that sends requests: see `MAX_OUT`; a stalled subscriber is
 /// dropped at `MAX_OUT`).
@@ -125,8 +137,14 @@ pub(super) struct Client {
     pub(super) gate: Gate,
     /// source address of a TCP client (rate limits, logs)
     pub(super) peer: Option<IpAddr>,
-    /// the token name it authenticated with ("" = none)
+    /// the token name it authenticated with ("" = none), and the secret:
+    /// the connection ends when the name gets another
     pub(super) user: String,
+    pub(super) secret: Option<auth::Secret>,
+    /// the requests in `inbuf` wait until then (monotonic ns; 0: nothing is
+    /// held): its turn was over, or its source is past its handshakes a
+    /// second. Nothing is read meanwhile.
+    pub(super) held_ns: u64,
     /// largest request frame accepted now
     pub(super) limit: usize,
     pub(super) born_ns: u64,
@@ -165,6 +183,8 @@ impl Client {
             gate: Gate::Hello,
             peer: None,
             user: String::new(),
+            secret: None,
+            held_ns: 0,
             limit: PREAUTH_REQ,
             born_ns: now,
             closing: false,
@@ -469,41 +489,51 @@ impl Client {
     }
 }
 
-/// The client that has been idle longest and has not subscribed; one that
-/// has not authenticated goes first.
-fn oldest_idle(clients: &[Client]) -> Option<usize> {
-    let key = |c: &Client| (c.gate == Gate::Open && !c.closing, c.active_ns);
-    let mut best: Option<usize> = None;
-    for (i, c) in clients.iter().enumerate() {
-        if c.subscribed {
-            continue;
-        }
-        if best.is_none_or(|b| key(c) < key(&clients[b])) {
-            best = Some(i);
-        }
-    }
-    best
+/// Of the clients `among` takes, the one that has been idle longest and has
+/// not subscribed; one that has not authenticated goes first.
+fn oldest_idle(clients: &[Client], among: impl Fn(&Client) -> bool) -> Option<usize> {
+    let idle = clients.iter().enumerate().filter(|(_, c)| !c.subscribed && among(c));
+    idle.min_by_key(|(_, c)| (c.gate == Gate::Open && !c.closing, c.active_ns)).map(|(i, _)| i)
 }
 
-/// Serve a new connection. When all slots are taken, the client that has
-/// been idle longest (not subscribed) makes room; if every client is
-/// subscribed, the new one is closed (dropped).
-pub(super) fn add_client(clients: &mut Vec<Client>, s: proto::Stream, tcp: bool, now: u64) -> Result<(), &'static str> {
+/// The connection to drop for a new one (None: the newcomer is refused): an
+/// unauthenticated one ([`pending_victim`]), else the one idle longest. A
+/// TCP client only displaces TCP clients while they hold all their slots; a
+/// local one, with nobody idle, takes the oldest TCP subscriber's place.
+fn victim(clients: &[Client], tcp: bool, new: Option<IpAddr>) -> Option<usize> {
+    let only_tcp = tcp && tcp_count(clients) >= TCP_SLOTS;
+    let among = |c: &Client| c.tcp || !only_tcp;
+    pending_victim(clients, new, among).or_else(|| oldest_idle(clients, among)).or_else(|| {
+        let subs = clients.iter().enumerate().filter(|(_, c)| c.tcp && !tcp);
+        subs.min_by_key(|(_, c)| c.born_ns).map(|(i, _)| i)
+    })
+}
+
+fn tcp_count(clients: &[Client]) -> usize {
+    clients.iter().filter(|c| c.tcp).count()
+}
+
+/// Serve a new connection from the source `new` (TCP). When the slots it may
+/// take are all taken, [`victim`] makes room, or the new one is closed
+/// (dropped).
+pub(super) fn add_client(clients: &mut Vec<Client>, s: proto::Stream, tcp: bool, new: Option<IpAddr>, now: u64) -> Result<(), &'static str> {
     clients.retain(|c| !c.dead);
-    if clients.len() >= MAX_CLIENTS {
-        let victim = oldest_idle(clients).ok_or("Full")?;
-        clients.swap_remove(victim);
+    if clients.len() >= MAX_CLIENTS || tcp && tcp_count(clients) >= TCP_SLOTS {
+        let v = victim(clients, tcp, new).ok_or("Full")?;
+        clients.swap_remove(v);
     }
     s.set_nonblocking(true).map_err(|_| "Sys")?;
     clients.push(Client::new(s, tcp, now));
     Ok(())
 }
 
-/// The unauthenticated TCP connection to drop for a newcomer from source
-/// `new`: the oldest of `new`'s own, else the oldest of the source with
-/// the most (ties: the source whose oldest is older).
-fn pending_victim(clients: &[Client], new: Option<IpAddr>) -> Option<usize> {
-    let pending = |c: &Client| c.gate != Gate::Open && !c.subscribed;
+/// The unauthenticated connection among those `among` takes to drop for a
+/// newcomer from source `new`: the oldest of `new`'s own, else the oldest of
+/// the source with the most (ties: the source whose oldest is older), so one
+/// source's flood never displaces another's handshake while it holds more
+/// of them.
+fn pending_victim(clients: &[Client], new: Option<IpAddr>, among: impl Fn(&Client) -> bool) -> Option<usize> {
+    let pending = |c: &Client| c.gate != Gate::Open && !c.subscribed && among(c);
     let src = |c: &Client| c.peer.map(auth::source_key);
     let oldest_of = |k: Option<IpAddr>| clients.iter().enumerate().filter(|(_, c)| pending(c) && src(c) == k).min_by_key(|(_, c)| c.born_ns).map(|(i, _)| i);
     if new.is_some()
@@ -523,34 +553,43 @@ fn pending_victim(clients: &[Client], new: Option<IpAddr>) -> Option<usize> {
 
 /// Serve a new connection from `peer` (TCP) and put it behind the auth
 /// gate. A source at its `MAX_PENDING_PER_SOURCE` loses its oldest
-/// unauthenticated connection first.
+/// unauthenticated connection first; one at its `MAX_PER_SOURCE` its longest
+/// idle one, or gets no other when all have subscribed.
 pub(super) fn add_peer(clients: &mut Vec<Client>, s: proto::Stream, tcp: bool, peer: Option<IpAddr>, mode: Mode, now: u64) -> Result<(), &'static str> {
-    if tcp
-        && mode == Mode::Required
-        && let Some(ip) = peer
-    {
-        let key = auth::source_key(ip);
-        let mine = || clients.iter().enumerate().filter(|(_, c)| !c.dead && c.gate != Gate::Open && c.peer.map(auth::source_key) == Some(key));
-        if mine().count() >= MAX_PENDING_PER_SOURCE
-            && let Some((i, _)) = mine().min_by_key(|(_, c)| c.born_ns)
+    clients.retain(|c| !c.dead);
+    let key = peer.map(auth::source_key);
+    if tcp && key.is_some() {
+        let mine = |c: &Client| c.peer.map(auth::source_key) == key;
+        let pending = || clients.iter().enumerate().filter(|(_, c)| mine(c) && c.gate != Gate::Open);
+        if mode == Mode::Required
+            && pending().count() >= MAX_PENDING_PER_SOURCE
+            && let Some((i, _)) = pending().min_by_key(|(_, c)| c.born_ns)
         {
-            clients[i].dead = true;
+            clients.swap_remove(i);
+        }
+        if clients.iter().filter(|c| mine(c)).count() >= MAX_PER_SOURCE {
+            let v = oldest_idle(clients, mine).ok_or("Full")?;
+            clients.swap_remove(v);
         }
     }
-    // all slots taken: an unauthenticated connection makes room, taken from
-    // the newcomer's own source if it has any, else from the source holding
-    // the most, so one source's flood never displaces another's handshake
-    // while it holds more of them
-    clients.retain(|c| !c.dead);
-    if clients.len() >= MAX_CLIENTS
-        && let Some(i) = pending_victim(clients, peer.map(auth::source_key))
-    {
-        clients.swap_remove(i);
-    }
-    add_client(clients, s, tcp, now)?;
+    add_client(clients, s, tcp, key, now)?;
     let c = clients.last_mut().expect("just added");
     c.peer = peer;
     Ok(())
+}
+
+/// Client `ci` has just authenticated: when its token now has more than
+/// `MAX_PER_TOKEN` connections, the oldest of the others ends, one that has
+/// not subscribed first.
+#[cfg(feature = "net")]
+pub(super) fn make_token_room(clients: &mut [Client], ci: usize) {
+    let name = clients[ci].user.clone();
+    let mine = |c: &Client| !c.dead && c.user == name;
+    if clients.iter().filter(|c| mine(c)).count() > MAX_PER_TOKEN
+        && let Some((i, _)) = clients.iter().enumerate().filter(|(i, c)| *i != ci && mine(c)).min_by_key(|(_, c)| (c.subscribed, c.active_ns))
+    {
+        clients[i].dead = true;
+    }
 }
 
 /// Close clients that have not subscribed and have been idle for `IDLE_NS`
@@ -580,7 +619,14 @@ pub(super) fn listen_local(path: &str) -> io::Result<LocalListener> {
     // away with its process
     #[cfg(unix)]
     {
-        let _ = std::fs::remove_file(path);
+        // (only a socket: a mistyped path must not delete a file)
+        use std::os::unix::fs::FileTypeExt;
+        if let Ok(m) = std::fs::symlink_metadata(path) {
+            if !m.file_type().is_socket() {
+                return Err(io::Error::new(ErrorKind::AlreadyExists, "the path exists and is not a socket"));
+            }
+            std::fs::remove_file(path)?;
+        }
         if let Some(parent) = std::path::Path::new(path).parent() {
             sys::mkdirp(parent)?;
         }
@@ -599,8 +645,12 @@ pub(super) fn listen_local(path: &str) -> io::Result<LocalListener> {
 pub(super) fn listen_tcp(addr: &str) -> io::Result<TcpListener> {
     let (host, port) = proto::split_host_port(addr, proto::PORT_DEFAULT);
     let ip: std::net::IpAddr = host.parse().map_err(|_| io::Error::new(ErrorKind::InvalidInput, "Resolve"))?;
+    #[cfg(windows)]
+    let l = crate::win::net::listen_tcp(&SocketAddr::new(ip, port), LISTEN_BACKLOG)?;
     // std sets SO_REUSEADDR on Unix
+    #[cfg(unix)]
     let l = TcpListener::bind(SocketAddr::new(ip, port))?;
+    #[cfg(unix)]
     set_backlog(l.as_raw_fd())?;
     l.set_nonblocking(true)?;
     Ok(l)
@@ -608,15 +658,12 @@ pub(super) fn listen_tcp(addr: &str) -> io::Result<TcpListener> {
 
 /// listen(2) again on a listening socket: Linux and macOS take the new
 /// queue length.
+#[cfg(unix)]
 fn set_backlog(fd: RawFd) -> io::Result<()> {
-    #[cfg(windows)]
-    return crate::win::net::set_backlog(fd, LISTEN_BACKLOG);
     // SAFETY: fd is a valid listening socket owned by the caller.
-    #[cfg(unix)]
     if unsafe { libc::listen(fd, LISTEN_BACKLOG) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    #[cfg(unix)]
     Ok(())
 }
 
@@ -667,6 +714,9 @@ impl Daemon<'_> {
                 }
             }
             // refused: dropping the stream closes the connection
+            if tcp && !self.adopt_tokens() {
+                continue;
+            }
             let _ = add_peer(&mut self.clients, s, tcp, peer, self.mode, sys::mono_ns());
         }
     }
@@ -685,6 +735,60 @@ impl Daemon<'_> {
         self.pending_listen = still;
     }
 
+    /// When to poll again for the requests held back, in ms from `now`
+    /// (None: no client has any).
+    pub(super) fn held_ms(&self, now: u64) -> Option<i32> {
+        let next = self.clients.iter().filter(|c| c.held_ns != 0 && !c.dead).map(|c| c.held_ns).min()?;
+        Some(if next <= now { 0 } else { ((next - now) / 1_000_000 + 1).min(1000) as i32 })
+    }
+
+    /// One round of the loop: what each client sent or can take now (`polled`,
+    /// in the order of `clients`) and the requests held back, until the
+    /// next sample is due at `tick_ns`. Whoever did not get its turn by then
+    /// is first in the next round.
+    pub(super) fn serve_clients(&mut self, polled: &[sys::PollFd], tick_ns: u64) {
+        use crate::sys::{POLLERR, POLLHUP, POLLIN, POLLOUT};
+        let n = polled.len();
+        let from = self.turn_from;
+        let mut served = false;
+        for i in (0..n).map(|k| (from + k) % n) {
+            let re = polled[i].revents;
+            let now = sys::mono_ns();
+            let c = &mut self.clients[i];
+            let held = c.held_ns != 0;
+            if re == 0 && !(held && c.held_ns <= now) {
+                continue;
+            }
+            if served && now >= tick_ns {
+                self.turn_from = i;
+                break;
+            }
+            served = true;
+            // gone with its handshake held back
+            if held && c.gate != Gate::Open && re & (POLLHUP | POLLERR) != 0 {
+                c.dead = true;
+                continue;
+            }
+            self.turn_ends_ns = now.saturating_add(TURN_NS).min(tick_ns);
+            if held || re & (POLLIN | POLLHUP | POLLERR) != 0 {
+                self.read_client(i);
+            }
+            if !self.clients[i].dead && re & POLLOUT != 0 {
+                self.clients[i].flush();
+                // requests held back by the output cap
+                if self.clients[i].held_ns == 0 {
+                    self.answer(i);
+                }
+            }
+            // the peer is gone while output is held back: nothing to read
+            if re & (POLLHUP | POLLERR) != 0 && self.clients[i].pending() > MAX_OUT {
+                self.clients[i].dead = true;
+            }
+        }
+        self.turn_ends_ns = u64::MAX;
+        self.clients.retain(|c| !c.dead);
+    }
+
     /// Read and answer what client `i` sent, for at most `READS_PER_TURN`
     /// reads: a client that keeps sending is served again at the next poll
     /// round, after the other clients and the sampling tick.
@@ -694,20 +798,49 @@ impl Daemon<'_> {
             if self.clients[i].dead {
                 break;
             }
+            // requests held back: answer those before reading more
+            if self.clients[i].held_ns != 0 {
+                self.answer(i);
+                break;
+            }
             let before = self.clients[i].unanswered().len();
             self.clients[i].read_input(&mut rbuf);
             self.answer(i);
-            // stop when the socket had nothing new or output is over the cap
-            if self.clients[i].unanswered().len() == before || self.clients[i].pending() > MAX_OUT {
+            // stop when its turn is over, the socket had nothing new or
+            // output is over the cap
+            if self.clients[i].held_ns != 0 || self.clients[i].unanswered().len() == before || self.clients[i].pending() > MAX_OUT {
                 break;
             }
         }
         self.read_buf = rbuf;
     }
 
-    /// Answer buffered requests while the client's unread output allows.
+    /// Answer buffered requests while the client's unread output allows,
+    /// until its turn ends (`turn_ends_ns`; one is always answered). A key
+    /// exchange past its source's `auth::ATTEMPTS_PER_SEC` waits: refusing
+    /// it would turn a client with the right key away.
     pub(super) fn answer(&mut self, i: usize) {
+        self.clients[i].held_ns = 0;
+        let mut first = true;
         while let Some(size) = self.clients[i].next_frame() {
+            let now = sys::mono_ns();
+            if !first && now >= self.turn_ends_ns {
+                self.clients[i].held_ns = now;
+                break;
+            }
+            first = false;
+            #[cfg(feature = "net")]
+            {
+                let c = &mut self.clients[i];
+                if matches!(c.gate, Gate::Challenged(_))
+                    && c.unanswered()[4] == auth::req::KEY_EXCHANGE
+                    && let Some(ip) = c.peer
+                    && let Err(until) = self.limiter.attempt(ip, now)
+                {
+                    c.held_ns = until;
+                    break;
+                }
+            }
             let inbuf = std::mem::take(&mut self.clients[i].inbuf);
             let pos = self.clients[i].in_pos;
             // send the answers so far before a request that can take a
@@ -965,7 +1098,7 @@ mod tests {
         for i in 0..MAX_CLIENTS {
             let (a, b) = pair_stream();
             peers.push(a);
-            add_client(&mut clients, b, true, 1000 + i as u64).unwrap();
+            add_client(&mut clients, b, false, None, 1000 + i as u64).unwrap();
             clients.last_mut().unwrap().open();
         }
         // the TUI keeps its subscription however long it is quiet
@@ -974,7 +1107,7 @@ mod tests {
         let oldest_idle_fd = clients[1].stream.as_raw_fd();
         let (a, b) = pair_stream();
         peers.push(a);
-        add_client(&mut clients, b, true, 5000).unwrap();
+        add_client(&mut clients, b, false, None, 5000).unwrap();
         clients.last_mut().unwrap().open();
         assert_eq!(clients.len(), MAX_CLIENTS);
         assert!(clients.iter().all(|c| c.stream.as_raw_fd() != oldest_idle_fd || c.active_ns == 5000));
@@ -985,7 +1118,7 @@ mod tests {
         }
         let (a, b) = pair_stream();
         peers.push(a);
-        assert_eq!(add_client(&mut clients, b, true, 6000), Err("Full"));
+        assert_eq!(add_client(&mut clients, b, false, None, 6000), Err("Full"));
         assert_eq!(clients.len(), MAX_CLIENTS);
         // idle sweep: only clients without a subscription
         let sub = clients.iter().position(|c| c.stream.as_raw_fd() == sub_fd && c.active_ns == 1000).unwrap();
@@ -1012,7 +1145,7 @@ mod tests {
             let (mut a, b) = pair_stream();
             a.set_nonblocking(true).unwrap();
             let mut clients = Vec::new();
-            add_client(&mut clients, b, false, 0).unwrap();
+            add_client(&mut clients, b, false, None, 0).unwrap();
             let cl = &mut clients[0];
             cl.open();
             let mut frame = vec![0u8; 4 + len];
@@ -1040,6 +1173,165 @@ mod tests {
         }
     }
 
+    /// The network cannot take the local clients' slots, nor one source or
+    /// one token everybody's; a local client always gets in while a TCP one
+    /// can make room.
+    #[test]
+    fn tcp_clients_are_bounded_and_local_ones_get_in() {
+        let mut clients: Vec<Client> = Vec::new();
+        let mut peers = Vec::new();
+        let mut now = 1000;
+        let mut add = |clients: &mut Vec<Client>, ip: Option<[u8; 4]>, sub: bool| {
+            let (a, b) = pair_stream();
+            peers.push(a);
+            now += 1;
+            add_peer(clients, b, ip.is_some(), ip.map(Into::into), Mode::Off, now)?;
+            let c = clients.last_mut().unwrap();
+            c.open();
+            c.subscribed = sub;
+            Ok::<u64, &'static str>(now)
+        };
+        let tcp = |c: &[Client]| c.iter().filter(|c| c.tcp).count();
+        // one source: subscribers up to its cap, then no more
+        for _ in 0..MAX_PER_SOURCE - 1 {
+            add(&mut clients, Some([100, 64, 0, 1]), true).unwrap();
+        }
+        let idle = add(&mut clients, Some([100, 64, 0, 1]), false).unwrap();
+        add(&mut clients, Some([100, 64, 0, 1]), true).unwrap();
+        assert!(clients.iter().all(|c| c.born_ns != idle), "its own idle connection made room");
+        assert_eq!(add(&mut clients, Some([100, 64, 0, 1]), true), Err("Full"));
+        // others fill what TCP may take
+        for k in 0..TCP_SLOTS - MAX_PER_SOURCE {
+            add(&mut clients, Some([100, 64, 1, k as u8]), true).unwrap();
+        }
+        assert_eq!((tcp(&clients), add(&mut clients, Some([100, 64, 2, 1]), true)), (TCP_SLOTS, Err("Full")));
+        // the local slots are still there; past them a TCP subscriber goes
+        for _ in 0..MAX_CLIENTS - TCP_SLOTS {
+            add(&mut clients, None, true).unwrap();
+        }
+        assert_eq!((clients.len(), tcp(&clients)), (MAX_CLIENTS, TCP_SLOTS));
+        add(&mut clients, None, true).unwrap();
+        assert_eq!((clients.len(), tcp(&clients)), (MAX_CLIENTS, TCP_SLOTS - 1));
+        assert!(clients.iter().all(|c| c.born_ns != 1001), "the oldest TCP subscriber");
+        // a TCP newcomer never displaces a local client within its slots
+        clients.iter_mut().filter(|c| !c.tcp).for_each(|c| c.subscribed = false);
+        clients.retain(|c| c.tcp || c.born_ns % 2 == 0);
+        let local = clients.len() - tcp(&clients);
+        add(&mut clients, Some([100, 64, 2, 1]), true).unwrap();
+        assert_eq!(add(&mut clients, Some([100, 64, 2, 2]), true), Err("Full"));
+        assert_eq!(clients.len() - tcp(&clients), local);
+    }
+
+    /// One token holds `MAX_PER_TOKEN` connections: the next takes the place
+    /// of its longest idle one, or of its oldest subscriber.
+    #[cfg(feature = "net")]
+    #[test]
+    fn a_token_replaces_its_own_oldest_connection() {
+        let mut clients: Vec<Client> = Vec::new();
+        let mut peers = Vec::new();
+        for k in 0..=MAX_PER_TOKEN + 1 {
+            let (a, b) = pair_stream();
+            peers.push(a);
+            let mut c = Client::new(b, true, k as u64);
+            c.user = if k == 0 { "phone" } else { "laptop" }.into();
+            c.subscribed = k != 3;
+            clients.push(c);
+        }
+        let last = clients.len() - 1;
+        make_token_room(&mut clients, last);
+        let dead = |c: &[Client]| c.iter().enumerate().filter(|(_, c)| c.dead).map(|(i, _)| i).collect::<Vec<_>>();
+        assert_eq!(dead(&clients), [3], "the idle one first");
+        make_token_room(&mut clients, last);
+        assert_eq!(dead(&clients), [3], "within the cap again");
+        clients[3].dead = false;
+        clients[3].subscribed = true;
+        make_token_room(&mut clients, last);
+        assert_eq!(dead(&clients), [1], "then its oldest; never another token's");
+    }
+
+    /// Regression: requests sent back to back were all answered in one turn,
+    /// however long that took, and a list of sockets takes tens of
+    /// milliseconds: the samples due meanwhile were lost. A turn ends, the
+    /// rest waits, every request is answered in the end, and the sockets are
+    /// read once a second.
+    #[test]
+    fn pipelined_slow_requests_end_their_turn() {
+        let (_root, cfg) = test_cfg("dslow");
+        let mut d = test_daemon(&cfg);
+        let mut c = attach(&mut d);
+        c.set_nonblocking(true).unwrap();
+        let n = 40;
+        let mut reqs = Vec::new();
+        for _ in 0..n {
+            proto::listening::request_frame(&mut reqs, &[] as &[&str]);
+        }
+        c.write_all(&reqs).unwrap();
+        // the sample is due already: one request a round
+        let polled = |re| [sys::PollFd { fd: 0, events: 0, revents: re }];
+        d.serve_clients(&polled(sys::POLLIN), sys::mono_ns());
+        assert!(d.clients[0].held_ns != 0, "the rest waits");
+        assert_eq!(d.held_ms(sys::mono_ns()), Some(0), "and is served without new input");
+        let (mut got, mut answers, mut rounds) = (Vec::new(), 0, 1);
+        let mut buf = vec![0u8; 1 << 16];
+        let t0 = std::time::Instant::now();
+        while answers < n {
+            while let Ok(k) = c.read(&mut buf) {
+                got.extend_from_slice(&buf[..k]);
+            }
+            while let Ok(Some(size)) = proto::frame_size(&got, proto::MAX_FRAME as usize) {
+                assert_eq!(got[4], resp::LISTENING);
+                got.drain(..size);
+                answers += 1;
+            }
+            assert!(answers <= rounds, "{answers} answers in {rounds} rounds");
+            d.serve_clients(&polled(sys::POLLOUT), sys::mono_ns());
+            rounds += 1;
+            assert!(t0.elapsed().as_secs() < 60, "{answers} answers");
+        }
+        assert_eq!(d.clients[0].held_ns, 0);
+        assert!(d.listening.reads <= t0.elapsed().as_secs() + 2, "{} looks at the sockets", d.listening.reads);
+    }
+
+    /// A client that uses up the time until the sample does not keep the
+    /// next one from its turn.
+    #[test]
+    fn a_client_left_out_of_a_round_is_first_in_the_next() {
+        let (_root, cfg) = test_cfg("dfair");
+        let mut d = test_daemon(&cfg);
+        let mut peers = [attach(&mut d), attach(&mut d), attach(&mut d)];
+        let mut reqs = Vec::new();
+        for _ in 0..10 {
+            proto::empty_frame(&mut reqs, proto::req::INFO);
+        }
+        for c in &mut peers {
+            c.write_all(&reqs).unwrap();
+        }
+        let polled = [0, 1, 2].map(|_| sys::PollFd { fd: 0, events: 0, revents: sys::POLLIN });
+        let left = |d: &Daemon| d.clients.iter().map(|c| c.held_ns != 0).collect::<Vec<_>>();
+        d.serve_clients(&polled, 1);
+        assert_eq!(left(&d), [true, false, false]);
+        d.serve_clients(&polled, 1);
+        assert_eq!(left(&d), [true, true, false]);
+        d.serve_clients(&polled, 1);
+        assert_eq!(left(&d), [true, true, true]);
+    }
+
+    /// The daemon removes a stale socket, never another file.
+    #[test]
+    #[cfg(unix)]
+    fn listen_local_replaces_only_a_socket() {
+        let root = crate::store::TmpDir::new("dsockfile");
+        let _ = std::fs::create_dir_all(&root.0);
+        let path = root.0.join("s");
+        std::fs::write(&path, "precious").unwrap();
+        assert!(listen_local(path.to_str().unwrap()).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "precious");
+        std::fs::remove_file(&path).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        assert!(path.exists(), "a stale socket");
+        listen_local(path.to_str().unwrap()).unwrap();
+    }
+
     /// Regression: an 8-16 MiB answer the socket could not take at once
     /// dropped the client without an R or E frame.
     // Windows' loopback sockets (the pipe bridge's) take the whole answer
@@ -1050,7 +1342,7 @@ mod tests {
     fn an_answer_over_the_8mib_backlog_is_delivered_requests_wait_until_it_drains() {
         let (mut a, b) = pair_stream();
         let mut clients = Vec::new();
-        add_client(&mut clients, b, false, 0).unwrap();
+        add_client(&mut clients, b, false, None, 0).unwrap();
         let cl = &mut clients[0];
         cl.open();
         // an 11 MB answer (65 535 one-letter names over 10 buckets) passes check_query

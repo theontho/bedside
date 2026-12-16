@@ -3324,7 +3324,7 @@ mod tests {
         // SAFETY: getuid cannot fail.
         let uid = unsafe { libc::getuid() };
         let h = std::thread::spawn(move || {
-            let _ = crate::macos_helper::serve(&sock_bg, Some(uid), None, Some(&stop_bg));
+            let _ = crate::macos_helper::serve(&sock_bg, Some(uid), None, false, Some(&stop_bg));
         });
         for _ in 0..40 {
             if crate::macos_helper::probe_path(&sock) {

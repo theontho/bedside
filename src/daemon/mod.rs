@@ -218,6 +218,10 @@ pub struct Daemon<'a> {
     tokens: Option<auth::Tokens>,
     limiter: auth::Limiter,
     tokens_check_ns: u64,
+    /// when the client being answered must let the others go on, and the
+    /// client served first in the next round (`conn::serve_clients`)
+    turn_ends_ns: u64,
+    turn_from: usize,
     /// a local connection from another user was refused (logged once)
     #[cfg_attr(windows, allow(dead_code))]
     refused_local: bool,
@@ -291,6 +295,8 @@ impl<'a> Daemon<'a> {
             tokens,
             limiter: auth::Limiter::default(),
             tokens_check_ns: 0,
+            turn_ends_ns: u64::MAX,
+            turn_from: 0,
             refused_local: false,
             dir_buf: Vec::new(),
             live_buf: Vec::new(),
@@ -504,10 +510,10 @@ impl<'a> Daemon<'a> {
                 self.socket_path = self.cfg.socket.clone();
             }
             Err(e) => {
+                // without it no local command reaches this daemon: say so by
+                // failing, not by running unreachable
                 elog!("cannot listen on {}: {e}", self.cfg.socket);
-                if e.kind() == ErrorKind::AddrInUse {
-                    return Err(e);
-                }
+                return Err(e);
             }
         }
         // without the net feature config::apply has emptied the list
@@ -564,36 +570,24 @@ impl<'a> Daemon<'a> {
             pfds.extend(self.clients.iter().map(|c| crate::sys::PollFd {
                 fd: c.stream.as_raw_fd(),
                 // over the output cap: only write until the client catches up;
-                // after its EOF there is nothing more to read
-                events: if c.pending() > MAX_OUT || c.eof { 0 } else { crate::sys::POLLIN } | if c.pending() > 0 { crate::sys::POLLOUT } else { 0 },
+                // after its EOF there is nothing more to read, and while its
+                // requests are held back nothing is
+                events: if c.pending() > MAX_OUT || c.eof || c.held_ns != 0 { 0 } else { crate::sys::POLLIN }
+                    | if c.pending() > 0 { crate::sys::POLLOUT } else { 0 },
                 revents: 0,
             }));
+            let now_ns = sys::mono_ns();
+            let held = self.held_ms(now_ns);
             let ms = (wait_ns / 1_000_000 + 1).min(1000) as i32;
-            let n = sys::poll(&mut pfds, ms);
+            let n = sys::poll(&mut pfds, held.map_or(ms, |h| h.min(ms)));
             sweep_idle(&mut self.clients, sys::mono_ns());
-            if n <= 0 {
+            if n <= 0 && held.is_none() {
                 self.clients.retain(|c| !c.dead);
                 continue;
             }
             let nl = self.listeners.len();
             // clients first: accepting may evict one and reorder the list
-            let ncl = pfds.len() - nl;
-            for i in 0..ncl {
-                let re = pfds[nl + i].revents;
-                if re & (crate::sys::POLLIN | crate::sys::POLLHUP | crate::sys::POLLERR) != 0 {
-                    self.read_client(i);
-                }
-                if !self.clients[i].dead && re & crate::sys::POLLOUT != 0 {
-                    self.clients[i].flush();
-                    // requests held back by the output cap
-                    self.answer(i);
-                }
-                // the peer is gone while output is held back: nothing to read
-                if re & (crate::sys::POLLHUP | crate::sys::POLLERR) != 0 && self.clients[i].pending() > MAX_OUT {
-                    self.clients[i].dead = true;
-                }
-            }
-            self.clients.retain(|c| !c.dead);
+            self.serve_clients(&pfds[nl..], now_ns.saturating_add(wait_ns as u64));
             for (i, p) in pfds[..nl].iter().enumerate() {
                 if p.revents & crate::sys::POLLIN != 0 {
                     self.accept(i);
@@ -661,11 +655,15 @@ impl<'a> Daemon<'a> {
             self.last_info_ns = sys::mono_ns();
         }
         // revocations reach open connections within a minute; nothing is
-        // checked while no authenticated client is connected
-        if self.tokens.is_some() && sys::mono_ns().saturating_sub(self.tokens_check_ns) >= TOKENS_CHECK_NS && self.clients.iter().any(|c| !c.user.is_empty()) {
+        // checked while no authenticated client is connected. Without a
+        // tokens file, one that appears is taken up as soon
+        if sys::mono_ns().saturating_sub(self.tokens_check_ns) >= TOKENS_CHECK_NS && (self.tokens.is_none() || self.clients.iter().any(|c| !c.user.is_empty()))
+        {
+            self.adopt_tokens();
             self.tokens_check_ns = sys::mono_ns();
             self.refresh_tokens();
         }
+        self.listening.sweep();
         // events, for the subscribers that asked for them
         self.event_pass();
         // live stream
@@ -741,8 +739,10 @@ impl<'a> Daemon<'a> {
     fn write_directory(&self, b: &mut Vec<u8>) {
         let at = proto::begin(b, resp::DIRECTORY);
         b.u32le(self.reg.generation);
-        b.u16le(self.reg.count() as u16);
-        for s in &self.reg.list {
+        // as many as the live frame has values for (proto::live_frame)
+        let n = self.reg.count().min(u16::MAX as usize);
+        b.u16le(n as u16);
+        for s in &self.reg.list[..n] {
             proto::str16(b, &s.name);
             b.u32le(s.scale);
         }
@@ -778,6 +778,8 @@ fn interval_text(cfg: &Config) -> String {
 }
 
 pub fn main(cfg: &Config) -> io::Result<()> {
+    #[cfg(windows)]
+    crate::win::service::stop_on_event(&crate::service::stop_event_name(&cfg.socket));
     run_with_ready(cfg, || {})
 }
 
@@ -816,7 +818,8 @@ pub fn run_with_ready(cfg: &Config, on_ready: impl FnOnce()) -> io::Result<()> {
 /// 0: the client came in over TCP, so the handshake gate is in front),
 /// the client's IPv4 address, then frames as `u8` type, `u16` length and
 /// payload, sent with the protocol's `u32` length. Requests that read the
-/// machine rather than bytes (`p`, `n`) and `l` are sent as `i`.
+/// machine rather than bytes (`p`, `n`, `t`, `v`), `l` and `u` are sent as
+/// `i`.
 #[cfg(any(test, fuzzing))]
 pub fn fuzz_requests(data: &[u8]) {
     use std::cell::RefCell;
@@ -943,20 +946,14 @@ fn fuzz_frames(rest: &[u8]) -> Option<(std::net::Ipv4Addr, Vec<u8>)> {
     let mut inbuf = Vec::new();
     while let (Ok(ty), Ok(len)) = (r.byte(), r.u16le()) {
         let payload = r.take((len as usize).min(r.rest())).unwrap_or(&[]);
-        // a process request is not answered (a scan per input is too
-        // slow), but its payload is decoded as the daemon decodes it: a
-        // pid list it takes encodes back to the same bytes
-        if ty == proto::req::PROCS
-            && let Ok((key, n, pids)) = proto::procs::decode_request(payload)
-            && !pids.is_empty()
-            && let Some(k) = proto::procs::SortKey::ALL.into_iter().find(|k| k.as_u8() == key)
-        {
-            let mut b = Vec::new();
-            proto::procs::request_pids_frame(&mut b, k, n, &pids).expect("at most MAX_PIDS");
-            assert!(payload.starts_with(&b[5..]), "a pid list reads back");
-        }
+        // some requests are not answered (reading the machine for every
+        // input is too slow), but their payloads are decoded as the
+        // daemon decodes them
+        crate::fuzzing::request_payload(ty, payload);
         let ty = match ty {
-            proto::req::PROCS | proto::req::SENSORS | proto::req::RELOAD | proto::req::SET_STORAGE | proto::req::STORAGE => proto::req::INFO,
+            proto::req::PROCS | proto::req::SENSORS | proto::req::RELOAD | proto::req::LISTENING | proto::req::SET_STORAGE | proto::req::STORAGE => {
+                proto::req::INFO
+            }
             t => t,
         };
         inbuf.u32le(1 + payload.len() as u32);

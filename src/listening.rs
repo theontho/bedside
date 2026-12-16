@@ -23,6 +23,7 @@ use bedside_proto::listening::{EnvStatus, Listener, Listening, Proto};
 #[cfg(target_os = "linux")]
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::rc::Rc;
 
 /// A socket as the OS lists it, before its process is looked up.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,8 +45,27 @@ pub struct Sock {
 #[cfg(target_os = "linux")]
 const WALK_TTL_NS: u64 = 60_000_000_000;
 
+/// How long an answer to `t` is given again to the same question: reading
+/// every socket takes tens of milliseconds, and a client may ask as fast as
+/// it can write.
+const ANSWER_TTL_NS: u64 = 1_000_000_000;
+
+/// The last answer to `t`.
+struct Answer {
+    /// the question: command lines, the variables named, whether the client
+    /// may have them. Another question never gets this answer.
+    args: bool,
+    names: Vec<String>,
+    env_ok: bool,
+    at_ns: u64,
+    text: Result<Rc<String>, &'static str>,
+}
+
 /// The collector, kept by the daemon between requests.
 pub struct Collector {
+    last: Option<Answer>,
+    /// times the sockets were read
+    pub reads: u64,
     #[cfg(target_os = "linux")]
     proc_root: String,
     /// inode → (pid, fd) of each process holding it, from the last walk
@@ -75,6 +95,8 @@ impl Default for Collector {
 impl Collector {
     pub fn new() -> Collector {
         Collector {
+            last: None,
+            reads: 0,
             #[cfg(target_os = "linux")]
             proc_root: "/proc".into(),
             #[cfg(target_os = "linux")]
@@ -98,9 +120,51 @@ impl Collector {
         self.collect_with(args, &[])
     }
 
+    /// The `T` answer for a client that gets command lines when `args` and
+    /// the variables `names` when `env_ok`, or the error's `E` name; one
+    /// made less than a second ago for the same question is given again.
+    pub fn answer(&mut self, args: bool, names: &[String], env_ok: bool) -> Result<Rc<String>, &'static str> {
+        let now = crate::sys::mono_ns();
+        if let Some(a) = &self.last
+            && now.saturating_sub(a.at_ns) < ANSWER_TTL_NS
+            && (a.args, a.env_ok) == (args, env_ok)
+            && a.names == names
+        {
+            return a.text.clone();
+        }
+        let text = match self.collect_with(args, if env_ok { names } else { &[] }) {
+            Ok(mut l) => {
+                if !names.is_empty() && !env_ok {
+                    l.env = EnvStatus::Withheld;
+                }
+                fit(&mut l, bedside_proto::MAX_FRAME as usize - 1);
+                let mut s = String::new();
+                bedside_proto::listening::write(&mut s, &l);
+                Ok(Rc::new(s))
+            }
+            Err(e) => {
+                crate::elog!("listening sockets: {e}");
+                Err("Sys")
+            }
+        };
+        self.last = Some(Answer { args, names: names.to_vec(), env_ok, at_ns: crate::sys::mono_ns(), text: text.clone() });
+        text
+    }
+
+    /// Let go of the last answer once it is too old to be given again.
+    pub fn sweep(&mut self) {
+        if self.last.as_ref().is_some_and(|a| crate::sys::mono_ns().saturating_sub(a.at_ns) >= ANSWER_TTL_NS) {
+            self.last = None;
+        }
+    }
+
     /// [`Collector::collect`], with the environment variables `env` of each
     /// process (none asked: `env` empty).
     pub fn collect_with(&mut self, args: bool, env: &[String]) -> Result<Listening, String> {
+        // a kept answer is older than this look: a client told of a socket
+        // by an event must find it when it asks
+        self.last = None;
+        self.reads += 1;
         let mut l = self.collect_os(args, env)?;
         if !env.is_empty() && l.env == EnvStatus::NotAsked {
             l.env = EnvStatus::Sent;
@@ -122,6 +186,26 @@ impl Collector {
             l.listeners.truncate(max);
         }
         Ok(l)
+    }
+}
+
+/// Leave out the last rows of `l` (counted in `more`) until its `T` text
+/// fits in `max` bytes: environment variables can make a list of
+/// thousands of sockets larger than a frame.
+fn fit(l: &mut Listening, max: usize) {
+    let mut s = String::new();
+    bedside_proto::listening::write_header(&mut s, l);
+    // `more=` may come into the header: room for it
+    let mut size = s.len() + 16;
+    for (i, r) in l.listeners.iter().enumerate() {
+        s.clear();
+        bedside_proto::listening::write_row(&mut s, r);
+        size += s.len();
+        if size > max {
+            l.more = l.more.saturating_add((l.listeners.len() - i) as u32);
+            l.listeners.truncate(i);
+            return;
+        }
     }
 }
 
@@ -709,6 +793,26 @@ mod tests {
         assert_eq!(parse_helper("err unknown\n\n"), None);
     }
 
+    /// A list larger than a frame loses its last rows, counted in `more`.
+    #[test]
+    fn listening_answers_fit_in_a_frame() {
+        let mut l = Listening::default();
+        for port in 1..=100 {
+            let mut r = Listener::new(Proto::Tcp, "127.0.0.1".parse().unwrap(), port);
+            r.env = Some(vec![("A".into(), "x".repeat(1000))]);
+            l.listeners.push(r);
+        }
+        let mut whole = String::new();
+        bedside_proto::listening::write(&mut whole, &l);
+        fit(&mut l, whole.len() + 100);
+        assert_eq!((l.listeners.len(), l.more), (100, 0), "fits: untouched");
+        fit(&mut l, whole.len() / 2);
+        let mut s = String::new();
+        bedside_proto::listening::write(&mut s, &l);
+        assert!(s.len() <= whole.len() / 2 && l.listeners.len() >= 45, "{} rows, {} bytes", l.listeners.len(), s.len());
+        assert_eq!(l.listeners.len() as u32 + l.more, 100);
+    }
+
     #[test]
     fn picks_named_variables_from_an_environment_block() {
         let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -765,6 +869,34 @@ mod tests {
         drop(tcp);
         let l = c.collect(false).unwrap();
         assert!(!l.listeners.iter().any(|r| r.proto == Proto::Tcp && r.port == port && r.pid == Some(me)));
+    }
+
+    /// The same question within a second gets the same answer without
+    /// another look; another question (a client that gets no command lines,
+    /// other variables) never gets it, and neither does one after the
+    /// daemon looked for its events.
+    #[test]
+    fn an_answer_is_kept_for_the_same_question_only() {
+        let mut c = Collector::new();
+        let path = ["PATH".to_string()];
+        let a = c.answer(true, &[], true).unwrap();
+        let t = crate::sys::mono_ns();
+        let b = c.answer(true, &[], true).unwrap();
+        if crate::sys::mono_ns() - t < ANSWER_TTL_NS / 2 {
+            assert!(Rc::ptr_eq(&a, &b) && c.reads == 1, "{} reads", c.reads);
+        }
+        let n = c.reads;
+        assert!(!Rc::ptr_eq(&a, &c.answer(false, &[], true).unwrap()));
+        assert!(c.answer(false, &path, false).unwrap().contains("\nenv=withheld\n"));
+        assert!(!c.answer(false, &path, true).unwrap().contains("\nenv=withheld\n"));
+        assert_eq!(c.reads, n + 3);
+        c.collect(false).unwrap();
+        c.answer(false, &path, true).unwrap();
+        assert_eq!(c.reads, n + 5, "asked again after the daemon looked");
+        // an old answer is let go
+        c.last.as_mut().unwrap().at_ns = 0;
+        c.sweep();
+        assert!(c.last.is_none());
     }
 
     /// Linux, on a made-up /proc: the walk finds the holder, a second

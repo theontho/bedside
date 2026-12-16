@@ -28,9 +28,14 @@ use std::process::Command;
 
 pub const UNIT: &str = "bedside.service";
 pub const LABEL: &str = "com.theontho.bedside";
+#[cfg(unix)]
 pub const HELPER_LABEL: &str = "com.theontho.bedside-helper";
+/// The root-owned copy of bedside the helper runs from.
+#[cfg(unix)]
+pub const HELPER_BIN: &str = "/Library/PrivilegedHelperTools/bedside";
 const SYSTEMD_UNIT: &str = include_str!("../contrib/bedside.service");
 const PLIST: &str = include_str!("../contrib/com.theontho.bedside.plist");
+#[cfg(unix)]
 const HELPER_PLIST: &str = include_str!("../contrib/com.theontho.bedside-helper.plist");
 pub const TASK: &str = "bedside";
 pub const WIN_SERVICE: &str = "bedside";
@@ -43,6 +48,8 @@ const TASK_XML: &str = include_str!("../contrib/bedside-task.xml");
 pub struct Opts {
     pub dry_run: bool,
     pub system: bool,
+    /// `helper-plist`: the helper also reads environments
+    pub allow_env: bool,
     pub config: Option<String>,
     pub data: Option<String>,
     pub socket: Option<String>,
@@ -65,6 +72,12 @@ enum Step {
     WaitUnloaded(String),
     /// wait (up to 10 s) until `sc.exe query SERVICE` reports stopped or absent
     WaitServiceStopped(String),
+    /// Windows: ask the daemon serving this pipe to stop, and wait (up to
+    /// 10 s) until it let go of its data directory
+    StopDaemon(String, PathBuf),
+    /// Windows: fail when this exists and belongs to anyone but the
+    /// administrators or the system, or is a link
+    CheckOwner(PathBuf),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -85,6 +98,9 @@ struct Env {
     user: String,
     /// Windows: `%ProgramData%\bedside`, default config/data/log dir for `--system`
     program_data: PathBuf,
+    /// the daemon's socket or pipe, and its data directory
+    socket: String,
+    data: PathBuf,
 }
 
 fn cmd(args: &[&str]) -> Vec<String> {
@@ -113,8 +129,71 @@ fn render_task(bin: &str, user: &str, log: &str) -> String {
     TASK_XML.replace("@BIN@", &esc(bin)).replace("@USER@", &esc(user)).replace("@LOG@", &esc(log))
 }
 
-fn render_helper_plist(bin: &str, gid: u32) -> String {
-    HELPER_PLIST.replace("@BIN@", &esc(bin)).replace("@GID@", &gid.to_string())
+/// The helper's LaunchDaemon: it serves the user `uid` only (and root).
+#[cfg(unix)]
+fn render_helper_plist(bin: &str, uid: u32, allow_env: bool) -> String {
+    let user = format!("<string>{uid}</string>\n");
+    let flag = if allow_env { "\t\t<string>--allow-env</string>\n" } else { "" };
+    HELPER_PLIST.replace("@BIN@", &esc(bin)).replace("<string>@UID@</string>\n", &(user + flag))
+}
+
+/// `service helper-plist`: the plist on stdout and how to install it on
+/// stderr, when the program is one only root can change.
+#[cfg(unix)]
+fn helper_plist(env: &Env, allow_env: bool) -> io::Result<()> {
+    let flag = if allow_env { " --allow-env" } else { "" };
+    let install = |bin: &str| {
+        format!(
+            "  {bin} service helper-plist{flag} | sudo tee /Library/LaunchDaemons/{HELPER_LABEL}.plist >/dev/null
+  sudo chown root:wheel /Library/LaunchDaemons/{HELPER_LABEL}.plist
+  sudo chmod 644 /Library/LaunchDaemons/{HELPER_LABEL}.plist
+  sudo launchctl bootstrap system /Library/LaunchDaemons/{HELPER_LABEL}.plist"
+        )
+    };
+    if let Err(e) = crate::macos_helper::check_root_owned(Path::new(&env.bin)) {
+        crate::elog!("the helper runs as root, so only from a program nobody else can replace: {e}");
+        eprintln!(
+            "Install a copy that belongs to root (again after each update), and make the plist with it:
+  sudo mkdir -p /Library/PrivilegedHelperTools
+  sudo install -o root -g wheel -m 755 \"{}\" {HELPER_BIN}
+{}",
+            env.bin,
+            install(HELPER_BIN)
+        );
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "NotRootOwned"));
+    }
+    // the person, also when this runs under sudo
+    let uid = sys::getenv("SUDO_UID").filter(|_| env.uid == 0).and_then(|u| u.parse().ok()).unwrap_or(env.uid);
+    print!("{}", render_helper_plist(&env.bin, uid, allow_env));
+    eprintln!(
+        "\n# Optional macOS root helper, for uid {uid} (read-only socket /var/run/bedside-helper.sock). Install:
+{}
+# Uninstall:
+  sudo launchctl bootout system/{HELPER_LABEL}
+  sudo rm -f /Library/LaunchDaemons/{HELPER_LABEL}.plist {HELPER_BIN}",
+        install(&format!("\"{}\"", env.bin))
+    );
+    Ok(())
+}
+
+/// What to tell about `loginctl show-user UID -p Linger --value`: without
+/// lingering, systemd ends a user's services at logout and starts them at
+/// login.
+fn linger_note(answer: Option<&str>) -> Option<&'static str> {
+    (answer == Some("no"))
+        .then_some("lingering is off: the daemon stops when you log out and starts when you log in; to keep it running: loginctl enable-linger")
+}
+
+fn linger(uid: u32) -> Option<&'static str> {
+    linger_note(capture(&["loginctl", "show-user", &uid.to_string(), "-p", "Linger", "--value"]).as_deref())
+}
+
+/// The event that asks the Windows daemon serving the pipe `socket` to stop
+/// (ending its task ends the process at once, in the middle of a write).
+#[cfg(any(windows, test))]
+pub fn stop_event_name(socket: &str) -> String {
+    let leaf = socket.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
+    format!("Global\\bedside-stop-{}", leaf.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '.', "_"))
 }
 
 /// Quote one argument for a Windows `CommandLineToArgvW` command line (used in
@@ -157,6 +236,44 @@ fn join_win(dir: &Path, leaf: &str) -> String {
 }
 
 const DEFAULT_SYSTEM_CONFIG: &str = "# bedside Windows Service configuration\n";
+
+/// Whether `path` is inside one of `roots` (Windows paths, any case), without
+/// a way back out of it.
+fn is_under(path: &str, roots: &[&str]) -> bool {
+    let norm = |p: &str| p.trim().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+    let p = norm(path);
+    !p.split('\\').any(|c| c == "..") && roots.iter().map(|r| norm(r)).any(|r| !r.is_empty() && p.starts_with(&format!("{r}\\")))
+}
+
+/// Whether a LocalSystem service may run `bin` with these paths: the
+/// program, and a config outside the data directory (whose owner and access
+/// are checked and set), only from where Windows lets nobody but
+/// administrators write (`machine`: Program Files, the system directory).
+fn check_system_paths(bin: &str, config: &str, data: &str, user: &[&str], machine: &[&str]) -> Result<(), (String, &'static str)> {
+    let admin_only = |p: &str| is_under(p, machine) && !is_unsafe_system_path(p, user);
+    if !admin_only(bin) {
+        return Err((
+            format!(
+                "refusing to run '{bin}' as LocalSystem: install bedside.exe where only administrators can write, such as 'C:\\Program Files\\bedside\\bin'"
+            ),
+            "UnsafeSystemBinPath",
+        ));
+    }
+    let d = data.trim().replace('/', "\\");
+    if is_unsafe_system_path(data, user) || d.split('\\').any(|c| c == "..") || d.trim_end_matches('\\').len() < 3 {
+        return Err((
+            format!("refusing to use '{data}' as a LocalSystem service's data directory; use '%ProgramData%\\bedside' or another directory of its own"),
+            "UnsafeSystemDataPath",
+        ));
+    }
+    if !is_under(config, &[data]) && !admin_only(config) {
+        return Err((
+            format!("refusing the config '{config}' for a LocalSystem service: keep it in the data directory or under 'C:\\Program Files'"),
+            "UnsafeSystemDataPath",
+        ));
+    }
+    Ok(())
+}
 
 /// True when `path` sits under a user-writable profile or temp location that
 /// must not hold a LocalSystem service executable or its config/data.
@@ -246,26 +363,43 @@ fn plan(env: &Env, verb: &str, opts: &Opts) -> Option<Vec<Step>> {
             let log = env.unit_dir.join(LOG_FILE);
             vec![
                 Step::WriteUtf16(xml, render_task(&env.bin, &env.user, &log.to_string_lossy())),
+                Step::StopDaemon(env.socket.clone(), env.data.clone()),
                 Step::Try(cmd(&["schtasks", "/End", "/TN", TASK])),
                 Step::Run(cmd(&["schtasks", "/Create", "/TN", TASK, "/XML", &xs, "/F"])),
                 Step::Run(cmd(&["schtasks", "/Run", "/TN", TASK])),
             ]
         }
         (Os::Windows, "disable", false) => {
-            vec![Step::Try(cmd(&["schtasks", "/End", "/TN", TASK])), Step::Run(cmd(&["schtasks", "/Change", "/TN", TASK, "/DISABLE"]))]
+            vec![
+                Step::StopDaemon(env.socket.clone(), env.data.clone()),
+                Step::Try(cmd(&["schtasks", "/End", "/TN", TASK])),
+                Step::Run(cmd(&["schtasks", "/Change", "/TN", TASK, "/DISABLE"])),
+            ]
         }
         (Os::Windows, "enable", true) => {
             let (config, data, socket, log) = win_service_paths(env, opts);
             let bin_path = render_win_service_bin_path(&env.bin, &config, &data, &socket, &log);
+            // (*S-1-5-32-544: the local Administrators group)
+            let own = |p: &str| Step::Run(cmd(&["icacls", p, "/setowner", "*S-1-5-32-544"]));
             let mut steps = vec![
+                // any user can make directories in %ProgramData%: one made
+                // before the service was installed is its maker's, who can
+                // always change its access again
+                Step::CheckOwner(PathBuf::from(&data)),
                 Step::Mkdir(PathBuf::from(&data)),
+                own(&data),
                 // Lock down the service data/config directory to SYSTEM and local Administrators
                 // using locale-independent well-known SIDs so pre-created user ACEs cannot tamper
                 // with config.toml loaded by LocalSystem.
                 Step::Run(cmd(&["icacls", &data, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F"])),
+                Step::CheckOwner(PathBuf::from(&data)),
             ];
             if opts.config.is_none() {
+                steps.push(Step::CheckOwner(PathBuf::from(&config)));
                 steps.push(Step::WriteIfAbsent(PathBuf::from(&config), DEFAULT_SYSTEM_CONFIG.into()));
+                steps.push(own(&config));
+            } else if is_under(&config, &[&data]) {
+                steps.push(Step::CheckOwner(PathBuf::from(&config)));
             }
             steps.extend([
                 Step::Try(cmd(&["sc.exe", "stop", WIN_SERVICE])),
@@ -297,6 +431,8 @@ fn describe(s: &Step) -> String {
         Step::Try(a) => format!("{} (may fail)", a.join(" ")),
         Step::WaitUnloaded(t) => format!("wait until {t} is unloaded"),
         Step::WaitServiceStopped(n) => format!("wait until Windows Service {n} is stopped"),
+        Step::StopDaemon(s, _) => format!("ask the daemon on {s} to stop and wait for it"),
+        Step::CheckOwner(p) => format!("check that {} is absent or belongs to the administrators", p.display()),
     }
 }
 
@@ -358,6 +494,12 @@ fn execute(steps: &[Step]) -> io::Result<()> {
                     std::thread::sleep(std::time::Duration::from_millis(200));
                 }
             }
+            #[cfg(windows)]
+            Step::StopDaemon(socket, data) => crate::win::service::stop_daemon(&stop_event_name(socket), &data.join("lock")),
+            #[cfg(windows)]
+            Step::CheckOwner(p) => crate::win::service::check_owner(p)?,
+            #[cfg(not(windows))]
+            Step::StopDaemon(..) | Step::CheckOwner(_) => {}
             Step::WaitServiceStopped(name) => {
                 for _ in 0..50 {
                     let Ok(out) = Command::new("sc.exe").args(["query", name]).output() else {
@@ -443,6 +585,9 @@ fn status(env: &Env, cfg: &Config, opts: &Opts) -> io::Result<()> {
             let active = capture(&["systemctl", "--user", "is-active", UNIT]).filter(|s| !s.is_empty()).unwrap_or_else(|| "unknown".into());
             let enabled = capture(&["systemctl", "--user", "is-enabled", UNIT]).filter(|s| !s.is_empty()).unwrap_or_else(|| "not installed".into());
             println!("{UNIT}: {active} ({enabled})");
+            if let Some(note) = linger(env.uid) {
+                println!("{note}");
+            }
         }
         Os::Windows if opts.system => {
             let (_config, data, socket, log) = win_service_paths(env, opts);
@@ -506,7 +651,7 @@ fn unversioned(bin: &str) -> Option<String> {
     None
 }
 
-fn this_env() -> io::Result<Env> {
+fn this_env(cfg: &Config) -> io::Result<Env> {
     let exe = std::env::current_exe()?;
     let bin = std::fs::canonicalize(&exe).unwrap_or(exe).to_string_lossy().into_owned();
     let home = sys::home();
@@ -544,11 +689,13 @@ fn this_env() -> io::Result<Env> {
         unit_dir,
         user,
         program_data,
+        socket: cfg.socket.clone(),
+        data: cfg.data_dir.clone(),
     })
 }
 
 pub fn run(cfg: &Config, verb: Option<&str>, mut opts: Opts) -> io::Result<()> {
-    let env = this_env()?;
+    let env = this_env(cfg)?;
     let verb = verb.unwrap_or("status");
     if opts.system && env.os != Os::Windows {
         crate::elog!("--system is only supported on Windows (on Linux/macOS, bedside service manages the user service)");
@@ -570,41 +717,24 @@ pub fn run(cfg: &Config, verb: Option<&str>, mut opts: Opts) -> io::Result<()> {
         let temp = sys::getenv("TEMP").unwrap_or_default();
         let tmp = sys::getenv("TMP").unwrap_or_default();
         let roots = [env.home.as_str(), local_app.as_str(), app_data.as_str(), temp.as_str(), tmp.as_str()];
-        if is_unsafe_system_path(&env.bin, &roots) {
-            crate::elog!(
-                "refusing to register LocalSystem service from user-writable path '{}'; install bedside.exe under a machine-wide path such as 'C:\\Program Files\\bedside\\bin'",
-                env.bin
-            );
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "UnsafeSystemBinPath"));
-        }
+        let machine: Vec<String> = ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)", "SystemRoot"].iter().filter_map(|v| sys::getenv(v)).collect();
+        let machine: Vec<&str> = machine.iter().map(String::as_str).collect();
         let (config_p, data_p, _, _) = win_service_paths(&env, &opts);
-        if is_unsafe_system_path(&config_p, &roots) || is_unsafe_system_path(&data_p, &roots) {
-            crate::elog!(
-                "refusing to use user-writable config/data path for a LocalSystem service; use '%ProgramData%\\bedside' or another admin-only directory"
-            );
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "UnsafeSystemDataPath"));
+        if let Err((why, name)) = check_system_paths(&env.bin, &config_p, &data_p, &roots, &machine) {
+            crate::elog!("{why}");
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, name));
         }
     }
     if verb == "status" {
         return status(&env, cfg, &opts);
     }
+    if opts.allow_env && verb != "helper-plist" {
+        crate::elog!("--allow-env only applies to helper-plist");
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "BadArgs"));
+    }
+    #[cfg(unix)]
     if verb == "helper-plist" {
-        #[cfg(unix)]
-        // SAFETY: getgid cannot fail.
-        let gid = unsafe { libc::getgid() };
-        #[cfg(windows)]
-        let gid = 0;
-        let plist = render_helper_plist(&env.bin, gid);
-        print!("{plist}");
-        eprintln!("\n# Optional macOS root helper install (read-only socket /var/run/bedside-helper.sock):");
-        eprintln!("#   bedside service helper-plist | sudo tee /Library/LaunchDaemons/{HELPER_LABEL}.plist >/dev/null");
-        eprintln!("#   sudo chown root:wheel /Library/LaunchDaemons/{HELPER_LABEL}.plist");
-        eprintln!("#   sudo chmod 644 /Library/LaunchDaemons/{HELPER_LABEL}.plist");
-        eprintln!("#   sudo launchctl bootstrap system /Library/LaunchDaemons/{HELPER_LABEL}.plist");
-        eprintln!("# Uninstall:");
-        eprintln!("#   sudo launchctl bootout system/{HELPER_LABEL}");
-        eprintln!("#   sudo rm -f /Library/LaunchDaemons/{HELPER_LABEL}.plist");
-        return Ok(());
+        return helper_plist(&env, opts.allow_env);
     }
     let Some(steps) = plan(&env, verb, &opts) else {
         crate::elog!("usage: bedside service enable | disable | status | helper-plist [--system] [--dry-run]");
@@ -625,7 +755,14 @@ pub fn run(cfg: &Config, verb: Option<&str>, mut opts: Opts) -> io::Result<()> {
     match (verb, opts.system) {
         ("enable", true) => println!("enabled: Windows Service {WIN_SERVICE} runs now and at boot as LocalSystem (bedside service disable --system stops it)"),
         ("disable", true) => println!("disabled: Windows Service {WIN_SERVICE} is stopped and does not start at boot"),
-        ("enable", false) => println!("enabled: the daemon runs now and at login (bedside service disable stops it)"),
+        ("enable", false) => {
+            println!("enabled: the daemon runs now and at login (bedside service disable stops it)");
+            if env.os == Os::Linux
+                && let Some(note) = linger(env.uid)
+            {
+                println!("{note}");
+            }
+        }
         _ => println!("disabled: the daemon is stopped and does not start at login"),
     }
     Ok(())
@@ -645,6 +782,8 @@ mod tests {
             unit_dir: "/home/mac/.config/systemd/user".into(),
             user: String::new(),
             program_data: PathBuf::new(),
+            socket: String::new(),
+            data: PathBuf::new(),
         }
     }
 
@@ -703,8 +842,11 @@ mod tests {
         let off: Vec<String> = plan(&env(Os::Mac), "disable", &d).unwrap().iter().map(describe).collect();
         assert_eq!(off, ["launchctl disable gui/501/com.theontho.bedside", "launchctl bootout gui/501/com.theontho.bedside (may fail)"]);
         assert!(render_plist("/a&b/bedside", "/h").contains("<string>/a&amp;b/bedside</string>"));
-        let hp = render_helper_plist("/opt/bedside", 20);
-        assert!(hp.contains("<string>/opt/bedside</string>") && hp.contains("<string>20</string>") && !hp.contains("@BIN@"));
+        // the helper serves one user, and environments only when asked to
+        let hp = render_helper_plist("/opt/bedside", 501, false);
+        assert!(hp.contains("<string>/opt/bedside</string>") && hp.contains("<string>--uid</string>\n\t\t<string>501</string>\n\t</array>"), "{hp}");
+        assert!(!hp.contains('@') && !hp.contains("--gid"));
+        assert!(render_helper_plist("/opt/bedside", 501, true).contains("<string>501</string>\n\t\t<string>--allow-env</string>\n\t</array>"));
         assert_eq!(launchd_state("gui/501/x = {\n\tactive count = 1\n\tstate = running\n"), Some("running"));
     }
 
@@ -718,6 +860,8 @@ mod tests {
             unit_dir: r"C:\Users\dev\AppData\Local\bedside".into(),
             user: r"PC\dev".into(),
             program_data: r"C:\ProgramData\bedside".into(),
+            socket: r"\\.\pipe\bedside-dev".into(),
+            data: r"C:\Users\dev\AppData\Local\bedside".into(),
         };
         let d = Opts::default();
         let steps = plan(&e, "enable", &d).unwrap();
@@ -728,11 +872,30 @@ mod tests {
         assert!(xml.contains(r#"<Arguments>daemon --log "C:\Users\dev\AppData\Local\bedside"#) && xml.contains(r#"bedside.log"</Arguments>"#), "{xml}");
         assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>") && xml.contains("<LogonType>S4U</LogonType>") && !xml.contains('@'));
         let cmds: Vec<String> = steps[1..].iter().map(describe).collect();
-        assert_eq!(cmds[0], "schtasks /End /TN bedside (may fail)");
-        assert!(cmds[1].starts_with("schtasks /Create /TN bedside /XML ") && cmds[1].ends_with(" /F"));
-        assert_eq!(cmds[2], "schtasks /Run /TN bedside");
+        let stop = r"ask the daemon on \\.\pipe\bedside-dev to stop and wait for it";
+        assert_eq!(cmds[..2], [stop, "schtasks /End /TN bedside (may fail)"]);
+        assert!(cmds[2].starts_with("schtasks /Create /TN bedside /XML ") && cmds[2].ends_with(" /F"));
+        assert_eq!(cmds[3], "schtasks /Run /TN bedside");
         let off: Vec<String> = plan(&e, "disable", &d).unwrap().iter().map(describe).collect();
-        assert_eq!(off, ["schtasks /End /TN bedside (may fail)", "schtasks /Change /TN bedside /DISABLE"]);
+        assert_eq!(off, [stop, "schtasks /End /TN bedside (may fail)", "schtasks /Change /TN bedside /DISABLE"]);
+        assert_eq!(stop_event_name(r"\\.\pipe\Bedside dev"), r"Global\bedside-stop-bedside_dev");
+    }
+
+    #[test]
+    fn linger_is_mentioned_only_when_it_is_off() {
+        assert!(linger_note(Some("no")).is_some_and(|n| n.contains("loginctl enable-linger")));
+        for a in [None, Some("yes"), Some("")] {
+            assert_eq!(linger_note(a), None);
+        }
+    }
+
+    /// The unit's umask keeps new files to the user, and nothing in it
+    /// stops bedside-rapl from getting its file capability.
+    #[test]
+    fn the_systemd_unit_allows_the_energy_helper() {
+        let settings: Vec<&str> = SYSTEMD_UNIT.lines().filter(|l| !l.starts_with('#')).collect();
+        assert!(settings.contains(&"UMask=0077") && settings.contains(&"LimitCORE=0"));
+        assert!(!settings.iter().any(|l| ["NoNewPrivileges", "Protect", "Private", "Restrict", "SystemCall", "After"].iter().any(|k| l.starts_with(k))));
     }
 
     #[test]
@@ -745,6 +908,8 @@ mod tests {
             unit_dir: r"C:\Users\dev\AppData\Local\bedside".into(),
             user: r"PC\dev".into(),
             program_data: r"C:\ProgramData\bedside".into(),
+            socket: r"\\.\pipe\bedside-dev".into(),
+            data: r"C:\Users\dev\AppData\Local\bedside".into(),
         };
         let sys_opts = Opts { system: true, ..Opts::default() };
         let steps = plan(&e, "enable", &sys_opts).unwrap();
@@ -755,12 +920,23 @@ mod tests {
             r#"--socket "\\.\pipe\bedside-system" "#,
             r#"--log "C:\ProgramData\bedside\bedside.log""#,
         );
-        assert_eq!(steps[0], Step::Mkdir(PathBuf::from(r"C:\ProgramData\bedside")));
+        let dir = r"C:\ProgramData\bedside";
+        let file = r"C:\ProgramData\bedside\config.toml";
+        let own = |p: &str| Step::Run(cmd(&["icacls", p, "/setowner", "*S-1-5-32-544"]));
         assert_eq!(
-            steps[1],
-            Step::Run(cmd(&["icacls", r"C:\ProgramData\bedside", "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F"]))
+            steps[..8],
+            [
+                Step::CheckOwner(dir.into()),
+                Step::Mkdir(dir.into()),
+                own(dir),
+                Step::Run(cmd(&["icacls", dir, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F"])),
+                Step::CheckOwner(dir.into()),
+                Step::CheckOwner(file.into()),
+                Step::WriteIfAbsent(file.into(), DEFAULT_SYSTEM_CONFIG.into()),
+                own(file),
+            ]
         );
-        assert_eq!(steps[2], Step::WriteIfAbsent(PathBuf::from(r"C:\ProgramData\bedside\config.toml"), DEFAULT_SYSTEM_CONFIG.into()));
+        let steps = &steps[5..];
         assert_eq!(steps[3], Step::Try(cmd(&["sc.exe", "stop", "bedside"])));
         assert_eq!(steps[4], Step::WaitServiceStopped("bedside".into()));
         assert_eq!(
@@ -785,12 +961,12 @@ mod tests {
             config: Some(r"D:\cfg\my bedside.toml".into()),
             data: Some(r"D:\bedside data".into()),
             socket: Some(r"\\.\pipe\bedside-custom".into()),
-            dry_run: false,
+            ..Opts::default()
         };
         let steps = plan(&e, "enable", &custom).unwrap();
-        assert_eq!(steps[0], Step::Mkdir(PathBuf::from(r"D:\bedside data")));
+        assert_eq!(steps[1], Step::Mkdir(PathBuf::from(r"D:\bedside data")));
         assert!(!steps.iter().any(|s| matches!(s, Step::WriteIfAbsent(..))));
-        let Step::Run(cfg_cmd) = &steps[5] else { panic!("{steps:?}") };
+        let Step::Run(cfg_cmd) = &steps[8] else { panic!("{steps:?}") };
         assert_eq!(cfg_cmd[3], "binPath=");
         assert!(cfg_cmd[4].contains(r#"--config "D:\cfg\my bedside.toml""#), "{}", cfg_cmd[4]);
         assert!(cfg_cmd[4].contains(r#"--data "D:\bedside data""#), "{}", cfg_cmd[4]);
@@ -804,6 +980,25 @@ mod tests {
         assert!(is_unsafe_system_path(r"C:\Windows\Temp\bedside.exe", &roots));
         assert!(!is_unsafe_system_path(r"C:\Program Files\bedside\bin\bedside.exe", &roots));
         assert!(!is_unsafe_system_path(r"C:\ProgramData\bedside\config.toml", &roots));
+
+        // the program only from where nobody but administrators can write
+        let machine = [r"C:\Program Files", r"C:\Windows", ""];
+        let check = |bin: &str, config: &str, data: &str| check_system_paths(bin, config, data, &roots, &machine).map_err(|e| e.1);
+        let (bin, conf, data) = (r"c:\program files\bedside\bedside.exe", r"C:\ProgramData\bedside\config.toml", r"C:\ProgramData\bedside");
+        assert_eq!(check(bin, conf, data), Ok(()));
+        assert_eq!(check(bin, r"C:/Program Files/bedside/config.toml", r"D:\bedside data"), Ok(()));
+        for b in [
+            r"C:\tools\bedside.exe",
+            r"C:\Program Files\..\tools\bedside.exe",
+            r"C:\Program Files x\bedside.exe",
+            r"C:\Windows\Temp\bedside.exe",
+            r"C:\ProgramData\x\bedside.exe",
+        ] {
+            assert_eq!(check(b, conf, data), Err("UnsafeSystemBinPath"), "{b}");
+        }
+        for (c, d) in [(r"D:\cfg\bedside.toml", data), (r"D:\config.toml", r"D:\"), (conf, r"C:\ProgramData\bedside\..\x"), (conf, r"C:\Users\dev\x")] {
+            assert_eq!(check(bin, c, d), Err("UnsafeSystemDataPath"), "{c} {d}");
+        }
 
         // Relative overrides resolve against cwd; named pipes and absolute paths stay unchanged
         let cwd = Path::new(r"C:\Admin");

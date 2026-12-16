@@ -135,7 +135,7 @@ proc_env = "auto"             # environment variables a listening request names:
 |---|---|---|
 | `socket` | `$XDG_RUNTIME_DIR/bedside.sock`, else `sock` in the data directory; on Windows the pipe `\\.\pipe\bedside-<your SID>` | The local socket; `--socket` overrides it |
 | `listen` | none | Addresses the read-only TCP API listens on (port 7777 by convention). Each is retried every 30 s until it binds |
-| `auth` | unset | `"required"`: TCP clients must hold a token. `"off"`: no tokens. Unset: required when the tokens file exists; without one, a listener reachable from the network stops the daemon with a config error and a loopback-only one runs with a warning. Anything else is an error |
+| `auth` | unset | `"required"`: TCP clients must hold a token. `"off"`: no tokens. Unset: required when the tokens file exists; without one, a listener reachable from the network stops the daemon with a config error and a loopback-only one runs with a warning until the file appears, then requires tokens. Anything else is an error |
 | `tokens` | `~/.config/bedside/tokens` | The daemon's tokens file (`bedside token`) |
 | `proc_args` | `"auto"` | Who gets process command lines (in the process list and the listening sockets); the others get program names. See the table below |
 | `proc_env` | `"auto"` | Who gets the environment variables a listening-sockets request names (only those it names); the others get `env=withheld`. See the table below |

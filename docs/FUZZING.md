@@ -18,9 +18,9 @@ nothing.
 
 | target | what it reads |
 |---|---|
-| `frames` | a daemon's answers, as bedside-client reads them: `D`, `L`, `C`, `I`, `Y`, the hello's answer and version errors |
+| `frames` | a daemon's answers, as bedside-client reads them: `D`, `L`, `C`, `I`, `Y`, `H`, `N`, `P`, `T`, `V`, the hello's answer and version errors |
 | `query` | a history query (`c`): the daemon's check, then its answer encoded and decoded |
-| `daemon_requests` | a client's requests to a running daemon, local or over TCP before authenticating; a process request's payload (its pid list) is decoded but not answered |
+| `daemon_requests` | a client's requests to a running daemon, local or over TCP before authenticating; the payloads of process, listening-sockets and storage-settings requests are decoded but not answered |
 | `tokens` | the daemon's tokens file and a client's key |
 | `chunk` | a chunk file: `fsck`, queries with and without the chunk cache, a seal's rollups |
 | `column` | one encoded column |
@@ -31,6 +31,8 @@ nothing.
 | `records` | encrypted records after a real handshake, as the daemon and bedside-client read them: requests and answers sealed whole or cut, changed, replayed, dropped or in the clear |
 | `changes` | the change journal behind `y` (`<data>/changes`) as a daemon reads it at start, then follows a cursor across a restart; the same bytes as a `y` payload and a `Y` answer |
 | `tzif` | a zone file of the tz database (`--tz`), then offsets, dates and local times in that zone; the same bytes as a POSIX TZ rule |
+| `helper` | the macOS root helper's protocol: its answers as the daemon reads them, `wdutil info`, and the request lines the helper (root) reads |
+| `scrub` | a message (which can come from a daemon) with the paths in home directories hidden, as the TUI shows it at privacy 1 |
 
 ## Running
 

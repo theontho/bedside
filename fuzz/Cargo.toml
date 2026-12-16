@@ -139,3 +139,17 @@ path = "fuzz_targets/tzif.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "helper"
+path = "fuzz_targets/helper.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "scrub"
+path = "fuzz_targets/scrub.rs"
+test = false
+doc = false
+bench = false
