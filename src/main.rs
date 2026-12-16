@@ -730,8 +730,8 @@ mod tests {
     #[test]
     fn bad_values_are_rejected() {
         let bad = [
-            ("daemon --interval abc", "--interval takes a whole number from 1 to 3600, or 0.1, 0.125, 0.2, 0.25 or 0.5, not 'abc'"),
-            ("daemon --interval 0.3", "--interval takes a whole number from 1 to 3600, or 0.1, 0.125, 0.2, 0.25 or 0.5, not '0.3'"),
+            ("daemon --interval abc", "--interval takes a whole number of seconds that divides 3600 (such as 1, 2, 5, 10, 30, 60), or 0.1, 0.125, 0.2, 0.25 or 0.5, not 'abc'"),
+            ("daemon --interval 0.3", "--interval takes a whole number of seconds that divides 3600 (such as 1, 2, 5, 10, 30, 60), or 0.1, 0.125, 0.2, 0.25 or 0.5, not '0.3'"),
             ("daemon --interval 0", "0.25 or 0.5, not '0'"),
             ("daemon --interval 3601", "not '3601'"),
             ("daemon --interval=-5", "not '-5'"),
