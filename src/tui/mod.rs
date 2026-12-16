@@ -355,6 +355,12 @@ pub struct App<'c> {
     mouse: bool,
 }
 
+/// This machine's id, read once.
+fn this_machine() -> Option<&'static str> {
+    static ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ID.get_or_init(crate::machineid::machine_id).as_deref()
+}
+
 impl<'c> State<'c> {
     fn new(cfg: &'c Config) -> Self {
         State {
@@ -667,8 +673,16 @@ impl<'c> State<'c> {
         }
     }
 
+    /// The processes on the screen are this machine's: pids may be acted on.
+    /// Not right after a switch, while they are still the last host's, nor
+    /// for a socket forwarded from another machine.
     fn is_local_host(&self) -> bool {
-        self.local.is_some() || self.hosts.get(self.host_i).is_some_and(|h| sys::is_socket_path(&h.addr))
+        if self.want_connect {
+            return false;
+        }
+        self.local.is_some()
+            || (self.hosts.get(self.host_i).is_some_and(|h| sys::is_socket_path(&h.addr))
+                && self.info.get("machine_id").is_none_or(|id| this_machine().is_none_or(|me| me == id.trim())))
     }
 
     fn host_name(&self) -> Cow<'_, str> {

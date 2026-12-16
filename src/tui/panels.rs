@@ -108,6 +108,9 @@ pub struct PanelState {
     pub expanded_groups: HashSet<GroupId>,
     /// an action waiting for y/n (local host only)
     pub kill_confirm: Option<(i32, procs::PAction)>,
+    /// when the process of the open prompt started: by the answer its pid
+    /// may be another's
+    pub prompt_start: Option<u64>,
     /// the signal menu (`X`) is open for this pid
     pub sig_menu: Option<i32>,
     /// `0` in that menu: the name or number of a signal, being typed

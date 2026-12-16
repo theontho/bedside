@@ -2185,6 +2185,17 @@ pub fn nice_of(pid: i32) -> Option<i32> {
     if v == -1 && unsafe { *errno_loc() } != 0 { None } else { Some(v) }
 }
 
+/// When the local process `pid` started, in the system's own unit: tells a
+/// process from a later one with its pid (None: gone or unreadable).
+pub fn start_of(pid: i32) -> Option<u64> {
+    #[cfg(windows)]
+    return crate::win::procs::start_of(u32::try_from(pid).ok()?);
+    #[cfg(target_os = "macos")]
+    return kinfo(pid).map(|k| k.start_ms as u64);
+    #[cfg(target_os = "linux")]
+    return parse_stat(&std::fs::read(format!("/proc/{pid}/stat")).ok()?).map(|s| s.start);
+}
+
 /// Do `a` to the local process `pid`; Ok holds a status line. pid 0 and 1
 /// (and negative pids, which mean process groups) are refused.
 pub fn act(pid: i32, a: PAction) -> Result<String, String> {

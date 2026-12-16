@@ -132,7 +132,7 @@ impl<'c> State<'c> {
             z.rx[i] = to(d.rx);
             z.tx[i] = to(d.tx);
             if let Some(w) = d.watts {
-                kwh += w * f.step as f64 / 3.6e6;
+                kwh += w * crate::energy::answer_secs(&f, i, self.interval_s) / 3.6e6;
             }
         }
         z.kwh = kwh;

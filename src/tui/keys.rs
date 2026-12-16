@@ -237,7 +237,8 @@ impl<'c> State<'c> {
                 if let Some((kpid, act)) = self.pv.kill_confirm {
                     self.pv.kill_confirm = None;
                     if (k == b'y' || k == b'Y') && self.is_local_host() && kpid > 1 {
-                        match crate::procs::act(kpid, act) {
+                        let same = crate::procs::start_of(kpid) == self.pv.prompt_start;
+                        match if same { crate::procs::act(kpid, act) } else { Err(format!("pid {kpid} has exited: nothing sent")) } {
                             Ok(m) | Err(m) => self.set_status(format_args!("{m}")),
                         }
                         self.pv.p_req_ns = 0;
@@ -276,8 +277,10 @@ impl<'c> State<'c> {
                     if !self.is_local_host() {
                         self.set_status(format_args!("signals are local-host only (remote hosts are read-only)"));
                     } else if k == b'K' {
+                        self.pv.prompt_start = crate::procs::start_of(pid);
                         self.pv.kill_confirm = Some((pid, crate::procs::PAction::Signal(crate::procs::TERM.0, crate::procs::TERM.1)));
                     } else {
+                        self.pv.prompt_start = crate::procs::start_of(pid);
                         self.pv.sig_menu = Some(pid);
                     }
                     changed = true;

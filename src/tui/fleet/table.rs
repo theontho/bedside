@@ -117,16 +117,13 @@ pub(super) fn energy_of(info: &super::Info, interval_s: u32, r: &proto::RFrame, 
         crate::energy::Params { baseline_watts: info.num("baseline_watts").unwrap_or(30.0), psu_efficiency: info.num("psu_efficiency").unwrap_or(0.9) };
     let names: Vec<String> = r.series.iter().map(|s| s.name.clone()).collect();
     let plan = crate::energy::WallPlan::new(&names, |nm| names.iter().position(|x| x == nm), params);
-    let iv = interval_s.max(1) as f64;
-    let step = r.step.max(1) as f64;
     let (mut j, mut cov) = (0.0, 0.0);
     for i in 0..r.nb as usize {
         let Some(wl) = plan.eval(|k| r.series[k].avg(i)) else { continue };
-        let n = r.series.iter().filter_map(|s| s.buckets.get(i)).map(|b| b.n).max().unwrap_or(0);
-        if n <= 0 || !wl.w.is_finite() {
+        let c = crate::energy::answer_secs(r, i, interval_s);
+        if c <= 0.0 || !wl.w.is_finite() {
             continue;
         }
-        let c = (n as f64 * iv).min(step);
         j += wl.w * c;
         cov += c;
     }
@@ -1348,6 +1345,12 @@ mod tests {
         // half-covered buckets count half
         on_energy(h, &energy_answer(1000, 900, 4, 60.0, 450), 1000);
         assert!((h.energy.unwrap().wh - 50.0).abs() < 1e-6);
+        // hours sampled every 300 s, before the interval became 1 s, count
+        // whole, as the daemon says what each bucket covers
+        let mut r = energy_answer(1000, 900, 4, 60.0, 3);
+        r.series[0].secs = vec![900; 4];
+        on_energy(h, &r, 1000);
+        assert!((h.energy.unwrap().wh - 100.0).abs() < 1e-6);
         // the cards' history query carries no tag
         let mut plain = energy_answer(1000, 1, 4, 60.0, 1);
         plain.series.pop();

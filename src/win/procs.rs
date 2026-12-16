@@ -318,6 +318,14 @@ pub fn past_tense(action: &str) -> String {
     }
 }
 
+/// When process `pid` started (None: gone or unreadable).
+pub fn start_of(pid: u32) -> Option<u64> {
+    let p = Handle::process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let (mut c, mut e, mut k, mut u) = Default::default();
+    // SAFETY: a valid process handle and valid out-pointers.
+    (unsafe { GetProcessTimes(p.0, &mut c, &mut e, &mut k, &mut u) } != 0).then(|| c.u64())
+}
+
 /// What the signal menu does on Windows: TERM, KILL, HUP and INT end the
 /// process (TerminateProcess: Windows has no polite request to send to an
 /// arbitrary process), STOP and CONT suspend and resume it.

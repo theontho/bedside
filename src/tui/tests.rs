@@ -1071,6 +1071,50 @@ fn signal_menu_and_renice_act_on_a_local_child_after_confirmation() {
     assert!(st.status.contains("SIGKILL"), "{}", st.status);
 }
 
+/// A pid is acted on only while it is the process that was picked, and the
+/// list it was picked from is this machine's.
+#[test]
+#[cfg(unix)]
+fn a_signal_never_reaches_another_process_than_the_one_picked() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    fake_panels(&mut st);
+    st.pv.want_procs = true;
+    let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let pid = child.id() as i32;
+    // the pid was used again while the question stood
+    st.pv.selected_pid = Some(pid);
+    st.on_keys(b"K");
+    assert!(st.pv.kill_confirm.is_some() && st.pv.prompt_start.is_some());
+    st.pv.prompt_start = st.pv.prompt_start.map(|t| t - 1);
+    st.on_keys(b"y");
+    assert!(st.status.contains("nothing sent"), "{}", st.status);
+    // picked on a remote host, then Tab to this one and K, y in one read
+    st.hosts.truncate(1);
+    st.hosts[0].addr = "gpu-box:7777".into();
+    st.hosts.push(Host { name: "here".into(), addr: "/nonexistent".into(), token: String::new() });
+    st.host_i = 0;
+    st.pv.selected_pid = Some(pid);
+    st.on_keys(b"\tKy");
+    assert!(st.host_i == 1 && st.want_connect && st.pv.kill_confirm.is_none());
+    st.want_connect = false;
+    assert!(st.is_local_host());
+    // a socket forwarded from another machine
+    if let Some(me) = this_machine() {
+        let info = st.info.as_str().to_string();
+        st.info.set(format!("{info}machine_id={me}\n").as_bytes());
+        assert!(st.is_local_host());
+        st.info.set(format!("{info}machine_id=another\n").as_bytes());
+        st.pv.selected_pid = Some(pid);
+        st.on_keys(b"Ky");
+        assert!(!st.is_local_host() && st.status.contains("local-host only"), "{}", st.status);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(child.try_wait().unwrap().is_none(), "nothing was sent");
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
 #[test]
 fn detail_card_shows_totals_inspector_and_prompts() {
     let cfg = Config::default();

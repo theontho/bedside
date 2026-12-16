@@ -502,11 +502,11 @@ fn since_at(txt: &str, now: i64, z: &Zone) -> Result<i64, String> {
     }
 }
 
-/// % of the samples expected in `nb` buckets of `step` s at one per
-/// `interval` s that `samples` are; 0 for no buckets (never NaN or inf).
+/// % of `nb` buckets of `step` s that `covered_s` seconds are, at most 100
+/// (the last sample may reach past the end); 0 for no buckets.
 fn coverage_pct(covered_s: f64, step: u32, nb: u64) -> f64 {
     let span = step as f64 * nb as f64;
-    if span > 0.0 { 100.0 * covered_s / span } else { 0.0 }
+    if span > 0.0 { (100.0 * covered_s / span).min(100.0) } else { 0.0 }
 }
 
 fn json_num(out: &mut String, v: Option<f64>) {
@@ -560,9 +560,8 @@ trait Buckets {
     fn nb(&self) -> usize;
     /// samples in bucket `i` (0 or less: no data)
     fn n(&self, i: usize) -> i32;
-    /// seconds bucket `i`'s samples cover; `interval` is for an answer that
-    /// does not say (an older daemon's)
-    fn secs(&self, i: usize, interval: u32) -> f64;
+    /// seconds bucket `i`'s samples cover, if the answer says
+    fn covered(&self, i: usize) -> Option<f64>;
     /// raw average and maximum of bucket `i` (one with samples)
     fn avg_max(&self, i: usize) -> (i32, i32);
 
@@ -571,13 +570,18 @@ trait Buckets {
         (self.n(i) > 0).then(|| self.avg_max(i).0 as f64 / self.scale() as f64)
     }
 
-    /// (index, raw average, raw maximum, samples) of each bucket with data.
-    fn data(&self) -> impl Iterator<Item = (usize, i32, i32, f64)> + '_ {
+    /// Seconds bucket `i` counts for ([`energy::bucket_secs`]).
+    fn secs(&self, i: usize, interval: u32, step: u32) -> f64 {
+        energy::bucket_secs(self.covered(i), self.n(i) as i64, interval, step)
+    }
+
+    /// (index, raw average, raw maximum, seconds) of each bucket with data.
+    fn data(&self, interval: u32, step: u32) -> impl Iterator<Item = (usize, i32, i32, f64)> + '_ {
         (0..self.nb()).filter_map(move |i| {
             let n = self.n(i);
             (n > 0).then(|| {
                 let (avg, max) = self.avg_max(i);
-                (i, avg, max, n as f64)
+                (i, avg, max, self.secs(i, interval, step))
             })
         })
     }
@@ -593,8 +597,8 @@ impl Buckets for RSeries {
     fn n(&self, i: usize) -> i32 {
         self.buckets.get(i).map_or(0, |b| b.n)
     }
-    fn secs(&self, i: usize, interval: u32) -> f64 {
-        self.covered(i).map_or_else(|| self.n(i).max(0) as f64 * interval as f64, f64::from)
+    fn covered(&self, i: usize) -> Option<f64> {
+        RSeries::covered(self, i).map(f64::from)
     }
     fn avg_max(&self, i: usize) -> (i32, i32) {
         (self.buckets[i].avg, self.buckets[i].max)
@@ -611,8 +615,8 @@ impl Buckets for store::SeriesResult {
     fn n(&self, i: usize) -> i32 {
         self.aggs.get(i).map_or(0, |a| a.n.min(i32::MAX as i64) as i32)
     }
-    fn secs(&self, i: usize, _interval: u32) -> f64 {
-        self.aggs.get(i).map_or(0.0, |a| a.secs as f64)
+    fn covered(&self, i: usize) -> Option<f64> {
+        Some(self.aggs.get(i).map_or(0.0, |a| a.secs as f64))
     }
     fn avg_max(&self, i: usize) -> (i32, i32) {
         let a = &self.aggs[i];
@@ -762,9 +766,9 @@ impl SeriesAccum {
         SeriesAccum { name, scale: 0, thr, sum: 0.0, n: 0.0, mx_raw: i32::MIN, above: 0.0, above_max: 0.0, vals: Vec::new() }
     }
 
-    fn feed(&mut self, s: &impl Buckets) {
+    fn feed(&mut self, s: &impl Buckets, interval: u32, step: u32) {
         let s_scale = s.scale();
-        for (_, raw_avg, raw_max, w) in s.data() {
+        for (_, raw_avg, raw_max, w) in s.data(interval, step) {
             if self.scale == 0 {
                 self.scale = s_scale;
             }
@@ -775,7 +779,7 @@ impl SeriesAccum {
             };
             let scale = self.scale as f64;
             let v = avg_raw as f64 / scale;
-            self.vals.push(avg_raw);
+            self.vals.extend(std::iter::repeat_n(avg_raw, width(w, step)));
             self.sum += v * w;
             self.n += w;
             if max_raw > self.mx_raw {
@@ -813,17 +817,23 @@ impl SeriesAccum {
     }
 }
 
+/// Times a bucket of `secs` covered seconds counts in a percentile: a sample
+/// of a longer interval stands for the empty buckets up to the next one.
+fn width(secs: f64, step: u32) -> usize {
+    ((secs / step.max(1) as f64).round() as usize).max(1)
+}
+
 /// Series of the hour-of-day breakdown.
 const HOURLY: [&str; 3] = ["cpu", "load1", "mem.used"];
 
 /// Add a series slice to the sums of each local hour of the day (0..23),
-/// weighted by samples: bucket `i` covers `[start + i*step, +step)` and
+/// weighted by the time they cover: bucket `i` covers `[start + i*step, +step)` and
 /// counts for the hour its middle falls in. `hour_of` maps a Unix time to
 /// its local hour, so DST changes are followed (the repeated hour of a
 /// fall-back night gets both, a skipped spring-forward hour nothing).
-fn feed_by_hour(sum: &mut [(f64, f64); 24], s: &impl Buckets, start: i64, step: u32, hour_of: &dyn Fn(i64) -> u32) {
+fn feed_by_hour(sum: &mut [(f64, f64); 24], s: &impl Buckets, start: i64, step: u32, interval: u32, hour_of: &dyn Fn(i64) -> u32) {
     let scale = s.scale() as f64;
-    for (i, avg, _, w) in s.data() {
+    for (i, avg, _, w) in s.data(interval, step) {
         let mid = start + i as i64 * step as i64 + step as i64 / 2;
         let h = (hour_of(mid) % 24) as usize;
         sum[h].0 += (avg as f64 / scale) * w;
@@ -893,14 +903,14 @@ impl EnergyAcc {
     fn feed<S: Buckets>(&mut self, plan: &energy::WallPlan, series: &[S], inputs: &[usize], nb: usize, interval: u32, step: u32) {
         for i in 0..nb {
             let Some(wl) = plan.eval(|idx| series[idx].avg(i)) else { continue };
-            let covered = inputs.iter().map(|&idx| series[idx].secs(i, interval)).fold(0.0, f64::max).min(step as f64);
+            let covered = inputs.iter().map(|&idx| series[idx].secs(i, interval, step)).fold(0.0, f64::max);
             if covered <= 0.0 {
                 continue;
             }
             self.es.method = Some(wl.method);
             self.joules += wl.w * covered;
             self.es.covered_s += covered;
-            self.ws.push(wl.w);
+            self.ws.extend(std::iter::repeat_n(wl.w, width(covered, step)));
         }
     }
 
@@ -940,16 +950,16 @@ impl SummaryAcc<'_> {
     fn feed<S: Buckets>(&mut self, series: &[S], f_start: i64, f_step: u32, nb: usize) {
         self.nb_total += nb as u64;
         for (acc, s) in self.accs.iter_mut().zip(series) {
-            acc.feed(s);
+            acc.feed(s, self.interval, f_step);
         }
         if let Some(ci) = self.cpu_idx {
-            let (s, step) = (&series[ci], f_step as f64);
-            self.cpu_s += (0..s.nb()).map(|i| s.secs(i, self.interval).min(step)).sum::<f64>();
+            let s = &series[ci];
+            self.cpu_s += (0..s.nb()).map(|i| s.secs(i, self.interval, f_step)).sum::<f64>();
         }
         if f_step > 0 && f_step <= 3600 {
             for (k, idx) in self.hourly_idxs.iter().enumerate() {
                 if let Some(si) = idx {
-                    feed_by_hour(&mut self.hour_sums[k], &series[*si], f_start, f_step, self.hour_of);
+                    feed_by_hour(&mut self.hour_sums[k], &series[*si], f_start, f_step, self.interval, self.hour_of);
                 }
             }
         }
@@ -1760,6 +1770,14 @@ fn prometheus(src: &mut Source, metrics: Option<&str>, with_wall: bool, now: i64
 
 // ---------------------------------------------------------------- ports
 
+/// Err, in words, for a daemon from before there were marks.
+fn knows_marks(info: &str) -> io::Result<()> {
+    if proto::info::Info::parse(info.as_bytes()).has_cap(proto::info::CAP_MARKS) {
+        return Ok(());
+    }
+    Err(io::Error::new(io::ErrorKind::Unsupported, "the daemon is older than marks: update it, or restart it if it is updated"))
+}
+
 /// `bedside mark TEXT`: a note on now, kept by the local daemon (`w`).
 pub fn add_mark(cfg: &Config, text: Option<&str>) -> io::Result<()> {
     let text = proto::marks::clean_text(text.unwrap_or(""));
@@ -1771,6 +1789,7 @@ pub fn add_mark(cfg: &Config, text: Option<&str>) -> io::Result<()> {
         elog!("no daemon at {}: it keeps the marks", cfg.socket);
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "NoDaemon"));
     };
+    knows_marks(&src.info)?;
     let mut b = Vec::new();
     proto::marks::add_frame(&mut b, &text);
     cn.send(&b)?;
@@ -1789,6 +1808,7 @@ pub fn marks(cfg: &Config, host: Option<&str>, since: Option<&str>, until: Optio
         end = end.saturating_add(60);
     }
     let list = if let Some(cn) = &mut src.conn {
+        knows_marks(&src.info)?;
         let mut b = Vec::new();
         proto::marks::request_frame(&mut b, start, end);
         cn.send(&b)?;
@@ -2100,7 +2120,7 @@ mod tests {
     /// A series' means by hour of day.
     fn by_hour(s: &RSeries, start: i64, step: u32, hour_of: &dyn Fn(i64) -> u32) -> [Option<f64>; 24] {
         let mut sum = [(0.0, 0.0); 24];
-        feed_by_hour(&mut sum, s, start, step, hour_of);
+        feed_by_hour(&mut sum, s, start, step, 1, hour_of);
         hour_means(sum)
     }
 
@@ -2263,13 +2283,47 @@ mod tests {
         // 60 samples of 1 s, read by a daemon that now samples every 5 s
         let mut res = store::QueryResult::new(&["cpu"], 0, 120, 120, "raw");
         res.add_raw_slots(0, 0, 1, std::iter::repeat_n(5, 60), 1);
-        assert_eq!(res.series[0].secs(0, 5), 60.0);
+        assert_eq!(res.series[0].secs(0, 5, 120), 60.0);
         let f = RFrame::from_result(&res);
-        assert_eq!(f.series[0].secs(0, 5), 60.0);
+        assert_eq!(f.series[0].secs(0, 5, 120), 60.0);
         // an older daemon does not say: its samples times its interval
         let mut old = f.series[0].clone();
         old.secs.clear();
-        assert_eq!(old.secs(0, 1), 60.0);
+        assert_eq!(old.secs(0, 1, 120), 60.0);
+    }
+
+    /// Two hours at 300 s, then two at 1 s, read in buckets of 1 s by a
+    /// daemon that now samples every second: both halves count alike.
+    #[test]
+    fn a_shorter_interval_does_not_shrink_what_was_sampled_before() {
+        let mut res = store::QueryResult::new(&["cpu", "p.sys"], 0, 4 * 3600, 1, "raw");
+        for (si, (a, b)) in [(20, 90), (100, 200)].into_iter().enumerate() {
+            res.add_raw_slots(si, 0, 300, std::iter::repeat_n(a, 24), 1);
+            res.add_raw_slots(si, 7200, 1, std::iter::repeat_n(b, 7200), 1);
+        }
+        let names: Vec<String> = ["cpu", "p.sys"].map(String::from).to_vec();
+        let mut acc = SummaryAcc {
+            accs: names.iter().map(|n| SeriesAccum::new(n.clone(), &[])).collect(),
+            cpu_idx: Some(0),
+            cpu_s: 0.0,
+            nb_total: 0,
+            hourly_idxs: [None; 3],
+            hour_sums: [[(0.0, 0.0); 24]; 3],
+            wall_plan: Some(energy::WallPlan::new(&names, |nm| names.iter().position(|n| n == nm), energy::Params::default())),
+            energy_idxs: vec![1],
+            energy: EnergyAcc::default(),
+            interval: 1,
+            step: 1,
+            hour_of: &|_| 0,
+        };
+        acc.feed(&res.series, 0, 1, res.nb);
+        let es = std::mem::take(&mut acc.energy).finish();
+        assert!((es.kwh - 0.6).abs() < 1e-9 && es.covered_s == 14400.0, "{} {}", es.kwh, es.covered_s);
+        assert_eq!(es.idle_w, Some(100.0));
+        assert_eq!(coverage_pct(acc.cpu_s, 1, acc.nb_total), 100.0);
+        let cpu = acc.accs.remove(0).finish().unwrap();
+        assert!((cpu.avg - 55.0).abs() < 1e-9, "{}", cpu.avg);
+        assert_eq!((cpu.p5, cpu.p95), (20.0, 90.0));
     }
 
     #[test]
