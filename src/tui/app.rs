@@ -1,5 +1,6 @@
 //! The main loop, `--dump` and `main`.
 
+use super::conn::Drained;
 use super::*;
 
 /// `--dump WxH`: None when it is not two numbers or larger than a terminal
@@ -60,8 +61,18 @@ impl App<'_> {
         let mut panels_due = false;
         let mut dirty = true;
         let mut last_draw_ns = 0u64;
-        // a live sample held back by the update_ms limit, drawn at this time
+        // something to draw that can wait (a live sample inside the
+        // update_ms limit, a fleet host's numbers, a moved crosshair): drawn
+        // at this time, with whatever else has come by then
         let mut held_ns = 0u64;
+        let hold = |held: &mut u64, at: u64| *held = if *held == 0 { at.max(1) } else { at.max(1).min(*held) };
+        // a live sample whose process and sensor rows may be asked for next
+        let mut fresh = false;
+        // when it may be drawn if none is asked for
+        let mut fresh_at = 0u64;
+        // a window being resized: the size last seen, when it is taken, and
+        // by when at the latest
+        let mut resize: Option<((usize, usize), u64, u64)> = None;
         let mut last_age_s = 0;
         let mut last_dev_bar: Option<String> = None;
         let mut stdout = io::stdout();
@@ -95,7 +106,15 @@ impl App<'_> {
                 }
             }
             let (w, h) = t.size();
-            if w != self.scr.w || h != self.scr.h {
+            if (w, h) == (self.scr.w, self.scr.h) {
+                resize = None;
+            } else if self.scr.w != 0 && resize.is_none_or(|(size, ..)| size != (w, h)) {
+                let now = sys::mono_ns();
+                let last = resize.map_or(now + RESIZE_MAX_NS, |r| r.2);
+                resize = Some(((w, h), (now + RESIZE_NS).min(last), last));
+            }
+            if (w, h) != (self.scr.w, self.scr.h) && resize.is_none_or(|(_, at, _)| sys::mono_ns() >= at) {
+                resize = None;
                 self.scr.resize(w, h);
                 self.st.hover = None;
                 dirty = true;
@@ -120,13 +139,17 @@ impl App<'_> {
             let now_s = sys::now();
             if now_s != last_age_s {
                 last_age_s = now_s;
-                if self.st.cached_at != 0 || self.st.show_fleet {
-                    dirty = true; // the "cached Ns ago" label ticks
+                // a clock on screen ticks: with the next sample, or by
+                // itself when none comes
+                if self.st.show_fleet {
+                    hold(&mut held_ns, last_draw_ns + TICK_NS);
+                } else if self.st.cached_at != 0 {
+                    dirty = true; // "cached Ns ago"
                 } else if self.st.build.dev && self.st.build.time.is_some() && self.st.privacy == 0 {
                     let cur = self.st.build.bar_for(self.scr.w.saturating_sub(6));
                     if cur != last_dev_bar {
                         last_dev_bar = cur;
-                        dirty = true;
+                        hold(&mut held_ns, last_draw_ns + TICK_NS);
                     }
                 }
             }
@@ -135,7 +158,7 @@ impl App<'_> {
                 self.scr.invalidate();
                 dirty = true;
             }
-            if dirty {
+            if dirty && resize.is_none() {
                 // While settling on a brand-new connection before INFO or live
                 // data has arrived, a draw would only paint a throwaway
                 // placeholder and cannot trigger panel/alert requests (empty info).
@@ -180,7 +203,14 @@ impl App<'_> {
             {
                 let eff_s =
                     if self.st.look.opts().update_ms > 0 { self.st.interval_s.max((self.st.look.opts().update_ms / 1000).max(1)) } else { self.st.interval_s };
+                let asked = (self.st.pv.p_req_ns, self.st.pv.s_req_ns);
                 self.st.pv.maybe_request(cn, &self.st.info, eff_s);
+                // the sample waits a moment for the rows just asked for, so
+                // both show in one frame
+                fresh &= asked == (self.st.pv.p_req_ns, self.st.pv.s_req_ns);
+            }
+            if std::mem::take(&mut fresh) && held_ns != 0 {
+                held_ns = held_ns.min(fresh_at.max(1));
             }
             // stdin, wake pipe, the main connection (fd -1 when there is
             // none: poll skips it), then the fleet view's connections
@@ -210,6 +240,9 @@ impl App<'_> {
                 let now = sys::mono_ns();
                 let until = if self.st.reconnect_at_ns > now { ((self.st.reconnect_at_ns - now) / 1_000_000 + 1) as i32 } else { 0 };
                 timeout = timeout.min(until);
+            }
+            if let Some((_, at, _)) = resize {
+                timeout = timeout.min((at.saturating_sub(sys::mono_ns()) / 1_000_000) as i32 + 1);
             }
             if held_ns != 0 {
                 timeout = timeout.min((held_ns.saturating_sub(sys::mono_ns()) / 1_000_000) as i32 + 1);
@@ -245,6 +278,7 @@ impl App<'_> {
                 dirty = true;
             }
             if held_ns != 0 && sys::mono_ns() >= held_ns {
+                held_ns = 0;
                 dirty = true;
             }
             // held back after a switch: show what there is once the wait ends
@@ -265,7 +299,15 @@ impl App<'_> {
                 if n <= 0 {
                     break;
                 }
-                dirty |= self.st.on_keys(&kb[..n as usize]);
+                let keys = &kb[..n as usize];
+                let hover = self.st.key_pend.is_empty() && input::only_moves(keys);
+                if self.st.on_keys(keys) {
+                    if hover && sys::mono_ns() < last_draw_ns + HOVER_NS {
+                        hold(&mut held_ns, last_draw_ns + HOVER_NS);
+                    } else {
+                        dirty = true;
+                    }
+                }
                 if std::mem::take(&mut self.st.want_connect) {
                     self.connect_host();
                 }
@@ -276,12 +318,13 @@ impl App<'_> {
             }
             let net = rev(2);
             let show_fleet = self.st.show_fleet;
+            let min_ns = self.st.look.opts().update_ms as u64 * 1_000_000;
             if let Some(f) = self.st.fleet.as_mut() {
-                if f.handle(&pfds[3..]) && show_fleet {
-                    dirty = true;
-                }
-                if f.tick() && show_fleet {
-                    dirty = true;
+                let changed = f.handle(&pfds[3..]);
+                if (changed | f.tick()) && show_fleet {
+                    // the hosts' samples arrive one by one: one frame for
+                    // those that come close together
+                    hold(&mut held_ns, (sys::mono_ns() + FLEET_NS).max(last_draw_ns + min_ns));
                 }
             }
             if net & (crate::sys::POLLIN | crate::sys::POLLHUP) != 0
@@ -289,11 +332,11 @@ impl App<'_> {
             {
                 // timeout/interrupt: nothing new yet, the liveness check decides
                 let mut closed = false;
-                let mut at_once = false;
+                let mut got = Drained::default();
                 match cn.fill(proto::ms(0)) {
                     Ok(Fill::Ready) => {
                         self.st.last_frame_ns = sys::mono_ns();
-                        at_once = self.st.drain_frames();
+                        got = self.st.drain_frames();
                     }
                     Ok(Fill::Eof) | Err(_) => {
                         self.st.conn_lost("closed");
@@ -301,13 +344,15 @@ impl App<'_> {
                     }
                     Ok(Fill::WouldBlock) => {}
                 }
-                let min_ns = self.st.look.opts().update_ms as u64 * 1_000_000;
-                if closed || at_once || min_ns == 0 || sys::mono_ns().saturating_sub(last_draw_ns) >= min_ns {
+                if closed || got.at_once {
                     dirty = true;
-                } else {
-                    // a live sample inside the limit: draw it when the limit
-                    // ends, not at the next sample (which would skip a beat)
-                    held_ns = last_draw_ns + min_ns;
+                } else if got.frames > 0 && !show_fleet {
+                    // a live sample: after the rows asked for with it, and
+                    // inside the limit when that ends, not at the next
+                    // sample (which would skip a beat)
+                    fresh = true;
+                    fresh_at = last_draw_ns + min_ns;
+                    hold(&mut held_ns, (sys::mono_ns() + ROWS_NS).max(fresh_at));
                 }
             }
             // a connection that silently died (network change, sleep) sends
@@ -563,6 +608,24 @@ pub(super) fn os_dark() -> Option<bool> {
 /// the rate counters, soon, so the first frame with numbers is not a whole
 /// interval away.
 const FIRST_LOCAL_NS: u64 = 100_000_000;
+
+/// A window being resized is drawn once its size has stood still this long,
+/// or at the latest `RESIZE_MAX_NS` after the first change.
+const RESIZE_NS: u64 = 40_000_000;
+const RESIZE_MAX_NS: u64 = 200_000_000;
+
+/// A moving crosshair is drawn at most every 33 ms.
+const HOVER_NS: u64 = 33_000_000;
+
+/// The fleet's samples that arrive within this time share a frame.
+const FLEET_NS: u64 = 150_000_000;
+
+/// How long a live sample waits for the process and sensor rows asked for
+/// with it.
+const ROWS_NS: u64 = 100_000_000;
+
+/// A clock on screen moves on by itself when no frame was drawn this long.
+const TICK_NS: u64 = 1_100_000_000;
 
 /// How often the auto theme re-asks the terminal for its colour scheme.
 const BG_QUERY_NS: u64 = 5_000_000_000;

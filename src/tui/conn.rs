@@ -12,6 +12,15 @@ pub(super) struct Local {
     procs_w: crate::procs::PowerMean,
 }
 
+/// What `drain_frames` took from the connection.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Drained {
+    /// whole frames; 0 when only a part of one had arrived
+    pub frames: usize,
+    /// one of them is worth a draw at once: an answer, or the first sample
+    pub at_once: bool,
+}
+
 /// State of a host switched away from, restored on return within the TTL.
 pub(super) struct HostCache {
     saved: i64,
@@ -523,12 +532,13 @@ impl<'c> State<'c> {
         self.apply_pend_live();
     }
 
-    pub(super) fn drain_frames(&mut self) -> bool {
+    pub(super) fn drain_frames(&mut self) -> Drained {
         let mut p = std::mem::take(&mut self.frame_buf);
-        let mut now = false;
+        let mut got = Drained::default();
         while let Some(cn) = self.conn.as_mut() {
             let Ok(Some(ty)) = cn.poll_frame_into(&mut p) else { break };
-            now |= ty != resp::LIVE || !self.have_data;
+            got.frames += 1;
+            got.at_once |= ty != resp::LIVE || !self.have_data;
             match ty {
                 resp::DIRECTORY => {
                     self.on_directory(&p);
@@ -569,7 +579,7 @@ impl<'c> State<'c> {
             }
         }
         self.frame_buf = p;
-        now
+        got
     }
 
     pub(super) fn on_directory(&mut self, p: &[u8]) {
