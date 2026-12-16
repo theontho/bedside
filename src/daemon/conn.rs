@@ -884,7 +884,7 @@ impl Daemon<'_> {
 /// process scan): the answers before them are sent first.
 fn slow_request(ty: u8) -> bool {
     use proto::req;
-    matches!(ty, req::QUERY | req::PROCS | req::SENSORS | req::LISTENING | req::STORAGE)
+    matches!(ty, req::QUERY | req::NAMES | req::PROCS | req::SENSORS | req::LISTENING | req::STORAGE)
 }
 
 #[cfg(test)]

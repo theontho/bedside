@@ -185,7 +185,7 @@ impl Info {
 
     /// The protocol features the daemon has beyond the requests of its
     /// version (`caps`, comma-separated; docs/PROTOCOL.md, "Info keys"), in
-    /// the order sent: [`CAP_EVENTS`], [`CAP_CHANGES`], and in later
+    /// the order sent: [`CAP_EVENTS`], [`CAP_CHANGES`], [`CAP_NAMES`], and in later
     /// versions others, which a client ignores. Empty from a daemon
     /// that sends no `caps`.
     ///
@@ -219,6 +219,13 @@ impl Info {
     /// client that reconnects fetches everything again.
     pub fn serves_changes(&self) -> bool {
         self.has_cap(CAP_CHANGES)
+    }
+
+    /// The daemon names the series recorded in a time range (`r` → `R`):
+    /// `caps` has [`CAP_NAMES`]. Without it, only the series of now are
+    /// known, from the directory of a subscription.
+    pub fn serves_names(&self) -> bool {
+        self.has_cap(CAP_NAMES)
     }
 
     /// The raw sampling interval (`interval`) as a [`Duration`]: how often
@@ -512,6 +519,7 @@ mod tests {
         assert_eq!(i.caps().collect::<Vec<_>>(), ["events", "changes2", "future"]);
         assert!(i.serves_events() && !i.serves_changes(), "a name is matched whole");
         assert!(Info::parse(b"caps=changes\n").serves_changes());
+        assert!(Info::parse(b"caps=changes,names\n").serves_names() && !i.serves_names());
         assert!(Info::parse(b"caps=\n").caps().next().is_none());
     }
 

@@ -64,8 +64,13 @@ value and upper bound), from daemons whose info has `sensors=1`
 says whether there were more). `reload()` reloads the daemon's config file
 (local socket only).
 
+`Client::recorded_names(start, end)` names the series recorded in a time
+range, also those of a disk or GPU that is gone now (a subscription's
+directory has only the series of now), from daemons whose info says
+`Info::serves_names()`.
+
 Every request of the protocol has its typed method, the same on a
-`Client` and a `Subscription`: `info`, `history`, `history_range`,
+`Client` and a `Subscription`: `info`, `history`, `history_range`, `recorded_names`,
 `processes`, `processes_by_pid` (and their `_report`s), `sensors`,
 `sensors_at_most`, `listening`, `listening_report`, `listening_with`,
 `storage`, `set_storage`, `reload` and `changes`. `request(frame, want)` sends a

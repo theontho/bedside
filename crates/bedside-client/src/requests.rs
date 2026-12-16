@@ -87,6 +87,13 @@ fn changes_frame(cursor: &proto::changes::Cursor) -> Vec<u8> {
     b
 }
 
+/// An `r` request frame.
+fn names_frame(start: i64, end: i64) -> Vec<u8> {
+    let mut b = Vec::with_capacity(21);
+    proto::names_request_frame(&mut b, start, end);
+    b
+}
+
 /// A frame without a payload.
 fn empty(ty: u8) -> Vec<u8> {
     let mut b = Vec::with_capacity(5);
@@ -352,6 +359,34 @@ typed_requests! {
         self.history(s, e, st, names)
     }
 
+    /// The names of the series recorded in `[start, end)` (Unix seconds;
+    /// `r` → `R`; docs/PROTOCOL.md, "Requests"), those of devices that are
+    /// gone now included: a subscription's directory lists only the series
+    /// of now. The daemon looks at whole files, so a name may come from a
+    /// little outside the range and have no data in it. Daemons whose info
+    /// says so ([`Info::serves_names`]) answer it; another answers
+    /// [`ServerError::UnknownRequest`]. A range that is empty or out of
+    /// bounds fails with [`ServerError::BadRange`].
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), bedside_client::ConnError> {
+    /// let mut c = bedside_client::Client::open("/run/user/1000/bedside.sock", None)?;
+    /// let (start, end) = (1_790_000_000, 1_790_086_400);
+    /// if c.info()?.serves_names() {
+    ///     // every disk of that day, also one unplugged since
+    ///     let names = c.recorded_names(start, end)?;
+    ///     let disks: Vec<&String> = names.iter().filter(|n| n.starts_with("d.")).collect();
+    ///     let h = c.history(start, end, 60, &disks)?;
+    ///     println!("{} series", h.series.len());
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn recorded_names(&mut self, start: i64, end: i64) -> Result<Vec<String>, ConnError> {
+        let p = self.request(&names_frame(start, end), resp::NAMES)?;
+        proto::decode_names(&p).map_err(|_| ConnError::corrupt("names answer"))
+    }
+
     /// The host's top `n` processes by `key` (`p` → `P`; docs/PROTOCOL.md,
     /// "Processes"): at most [`proto::procs::MAX_ROWS`]. Command lines
     /// come where the daemon's `[api] proc_args` allows: by default to
@@ -612,6 +647,27 @@ mod tests {
     /// A `P` row of every column: pid `pid`, 4096 bytes of memory.
     fn row(pid: u32) -> String {
         format!("{pid}\tme\t1.0\t4096\t-\t-\t-\t-\t-\tsh\t\t1\tS\t1\t0.50\t-\t-\t-\t-\t-\t-\t-\t1797000000000\t{pid}\t-")
+    }
+
+    /// recorded_names sends the range and reads the list, on a client and a
+    /// subscription; a daemon without the request says so.
+    #[test]
+    fn recorded_names_requests() {
+        use crate::testing::FakeDaemon;
+        let (mut c, mut d) = FakeDaemon::pair().unwrap();
+        let mut answer = Vec::new();
+        proto::names_frame(&mut answer, &["cpu".to_string(), "d.old.u".into()]);
+        d.frame(resp::NAMES, &answer[5..]).unwrap();
+        assert_eq!(c.recorded_names(100, 200).unwrap(), ["cpu", "d.old.u"]);
+        assert_eq!(d.request().unwrap(), (proto::req::NAMES, names_frame(100, 200)[5..].to_vec()));
+        d.frame(resp::NAMES, b"\x02\x00\x03\x00cpu").unwrap();
+        assert!(matches!(c.recorded_names(100, 200), Err(ConnError::Corrupt { .. })));
+        d.frame(resp::ERR, b"UnknownRequest").unwrap();
+        assert!(matches!(c.recorded_names(100, 200), Err(ConnError::Server(ServerError::UnknownRequest))));
+        d.directory(&[("cpu", 10)]).unwrap();
+        let mut s = c.subscribe().unwrap();
+        d.frame(resp::NAMES, &answer[5..]).unwrap();
+        assert_eq!(s.recorded_names(100, 200).unwrap().len(), 2);
     }
 
     /// processes_by_pid sends the list and reads the answer, and sends

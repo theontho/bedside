@@ -130,15 +130,18 @@ the line also says how much the time above can be at most: the time in
 buckets whose maximum was above. A bucket is a whole number of the stored
 tier's slots (docs/STORAGE.md), so energy and cost do not depend on the
 tier. `summary --metrics` picks the series shown; the coverage and the
-energy stay those of the machine.
+energy stay those of the machine. Series are those recorded in the time
+asked for, also of a disk or GPU that is gone now (from a daemon that
+cannot say what was recorded then, those it has now).
 
 ## export
 
 `export` writes a `time` column (ISO 8601 with the UTC offset, in
-the `--tz` zone) and a `unix` column, then one column per series: all the
-host records but the per-core `c.N`, or those `--metrics` names (names and
-globs, `cpu,g0.*`; `'*'` is every series). A name that is no series and
-has no data in the range is an error; a glob may match nothing.
+the `--tz` zone) and a `unix` column, then one column per series: all
+recorded in that time, also of devices gone since, but the per-core
+`c.N`, or those `--metrics` names (names and globs, `cpu,g0.*`; `'*'` is
+every series). A name that is no series and has no data in the range is
+an error; a glob may match nothing.
 `--wall` adds a `wall_w` column, the estimated power at the wall.
 
 `--step` averages the samples into buckets of that size. One export
