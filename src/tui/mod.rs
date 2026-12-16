@@ -31,6 +31,7 @@ mod fixtures;
 mod fmt;
 mod keys;
 mod model;
+mod opener;
 mod pattern;
 mod settings;
 #[cfg(test)]
@@ -54,6 +55,7 @@ use draw::*;
 use fmt::*;
 use keys::*;
 use model::*;
+use opener::*;
 use zoom::*;
 
 use input::{Act, Ev, GraphHover, GraphKind, GraphZones, Hint, Hits, Key, Mouse, Nav};
@@ -152,6 +154,12 @@ pub(crate) struct State<'c> {
     info: Info,
     local: Option<Box<Local>>,
     conn: Option<Conn>,
+    /// the current host's connection being opened, whether it is a retry,
+    /// and where the history to fill in after it starts (`switch_state`)
+    opener: Opener,
+    opening: (bool, Option<i64>),
+    /// written to when a connection is open, to wake the main loop
+    wake: Option<LocalStream>,
     hosts: Vec<Host>,
     host_i: usize,
     h_cpu: Hist,
@@ -334,20 +342,6 @@ pub struct App<'c> {
     bytes_out: u64,
     /// mouse reporting while the TUI runs (config `mouse`, --no-mouse)
     mouse: bool,
-    /// a connection being opened on a thread: (host index, retry, cache
-    /// time, the thread's answer); a newer switch replaces it
-    opening: Option<Opening>,
-    /// written by a connect thread when it is done, to wake the loop
-    wake: Option<LocalStream>,
-}
-
-struct Opening {
-    /// when the attempt began
-    at_ns: u64,
-    host_i: usize,
-    retry: bool,
-    since: Option<i64>,
-    rx: std::sync::mpsc::Receiver<Result<Conn, ConnError>>,
 }
 
 impl<'c> State<'c> {
@@ -358,6 +352,9 @@ impl<'c> State<'c> {
             info: Info::default(),
             local: None,
             conn: None,
+            opener: Opener::default(),
+            opening: (false, None),
+            wake: None,
             hosts: Vec::new(),
             host_i: 0,
             h_cpu: Hist::default(),

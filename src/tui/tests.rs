@@ -884,17 +884,71 @@ fn opening_a_connection_has_a_deadline() {
     let mut st = fake_state(&cfg, false);
     st.hosts.push(Host { name: "far".into(), addr: "far:1".into(), token: String::new() });
     st.host_i = 1;
-    st.connecting = true;
-    let mut app = App { scr: Screen::default(), st, frames: 0, bytes_out: 0, mouse: false, opening: None, wake: None };
-    let (_tx, rx) = std::sync::mpsc::channel();
-    let now = sys::mono_ns();
-    app.opening = Some(Opening { at_ns: now, host_i: 1, retry: false, since: None, rx });
-    assert!(!app.finish_connect() && app.st.connecting);
-    app.opening.as_mut().unwrap().at_ns = now.saturating_sub(31_000_000_000).max(1);
-    if now > 31_000_000_000 {
-        assert!(app.finish_connect());
-        assert!(!app.st.connecting && app.opening.is_none() && app.st.reconnect_at_ns != 0);
-        assert!(app.st.status.contains("cannot connect to far"), "{}", app.st.status);
+    let (tx, rx) = std::sync::mpsc::channel();
+    (st.opener, st.connecting) = (Opener::fake(rx), true);
+    assert!(!st.finish_connect() && st.connecting);
+    st.opener.expire();
+    assert!(st.finish_connect());
+    assert!(!st.connecting && st.reconnect_at_ns != 0);
+    assert!(st.status.contains("cannot connect to far"), "{}", st.status);
+    // its late answer is taken in place of the retry
+    let (a, _b) = LocalStream::pair().unwrap();
+    tx.send(Ok(Conn::new(proto::Stream::Local(a)))).unwrap();
+    assert!(st.finish_connect());
+    assert!(st.conn.is_some() && st.reconnect_at_ns == 0 && st.prefill.is_some());
+}
+
+/// The host view opens its connection beside the loop: switching away from
+/// a host that does not answer drops that attempt, and a lost connection is
+/// made again, saying so until data comes.
+#[test]
+fn the_host_view_connects_beside_the_loop() {
+    use std::io::{Read, Write};
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    st.tty = true;
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    st.hosts = [&silent, &l]
+        .iter()
+        .enumerate()
+        .map(|(i, l)| Host { name: format!("h{i}"), addr: l.local_addr().unwrap().to_string(), token: String::new() })
+        .collect();
+    let daemon = std::thread::spawn(move || {
+        (0..2)
+            .map(|_| {
+                let (mut s, _) = l.accept().unwrap();
+                s.read_exact(&mut [0u8; 9]).unwrap();
+                let mut ch = Vec::new();
+                proto::auth::challenge_frame(&mut ch, proto::auth::Mode::Off, None);
+                s.write_all(&ch).unwrap();
+                let mut asked = [0u8; 10];
+                s.read_exact(&mut asked).unwrap();
+                (asked[4], asked[9], s)
+            })
+            .collect::<Vec<_>>()
+    });
+    let finish = |st: &mut State| {
+        let until = sys::mono_ns() + 5_000_000_000;
+        while !st.finish_connect() && sys::mono_ns() < until {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    st.host_i = 0;
+    st.loaded = None;
+    st.connect_host();
+    assert!(st.connecting && !st.finish_connect());
+    st.host_i = 1;
+    st.connect_host();
+    finish(&mut st);
+    assert!(st.conn.is_some() && !st.connecting && st.prefill.is_some() && st.status.is_empty(), "{}", st.status);
+    st.conn_lost("closed");
+    assert!(st.conn.is_none() && st.reconnect_at_ns != 0);
+    st.connect_host();
+    finish(&mut st);
+    assert!(st.conn.is_some() && st.reconnect_at_ns == 0 && st.status.contains("reconnected; waiting for data from"), "{}", st.status);
+    for (a, b, _s) in daemon.join().unwrap() {
+        assert_eq!((a, b), (proto::req::INFO, proto::req::SUBSCRIBE));
     }
 }
 

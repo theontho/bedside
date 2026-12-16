@@ -51,8 +51,8 @@ impl App<'_> {
         wake_r.set_nonblocking(true)?;
         wake_w.set_nonblocking(true)?;
         term::install_signals(wake_w.as_raw_fd());
-        self.wake = wake_w.try_clone().ok();
-        self.connect_host();
+        self.st.wake = wake_w.try_clone().ok();
+        self.st.connect_host();
         let mut next_local_ns = 0;
         let mut had_local = false;
         // the first local sample's process scan (slow when cold) waits until
@@ -181,7 +181,7 @@ impl App<'_> {
             }
             // If an async local connect already finished while sizing the
             // screen, send INFO+SUBSCRIBE right away before entering poll().
-            if self.opening.is_some() && self.finish_connect() {
+            if self.st.finish_connect() {
                 dirty = true;
             }
             // ask for what the frame just drawn shows (the drawing decides
@@ -266,7 +266,7 @@ impl App<'_> {
             if self.st.expire_notice(sys::mono_ns()) {
                 dirty = true;
             }
-            if self.finish_connect() {
+            if self.st.finish_connect() {
                 dirty = true;
             }
             if self.st.prefill.as_ref().is_some_and(|pf| sys::mono_ns().saturating_sub(pf.at_ns) > self.st.prefill_ns) {
@@ -308,12 +308,13 @@ impl App<'_> {
                     }
                 }
                 if std::mem::take(&mut self.st.want_connect) {
-                    self.connect_host();
+                    self.st.connect_host();
                 }
             }
             if rev(1) & crate::sys::POLLIN != 0 {
-                let _ = io::Read::read(&mut &wake_r, &mut kb);
-                dirty = true;
+                // a signal; a connection that opened says itself what to draw
+                let n = io::Read::read(&mut &wake_r, &mut kb).unwrap_or(0);
+                dirty |= kb[..n].iter().any(|&b| b != WAKE);
             }
             let net = rev(2);
             let show_fleet = self.st.view == View::Fleet;
@@ -366,7 +367,7 @@ impl App<'_> {
             }
             if self.st.reconnect_at_ns != 0 && sys::mono_ns() >= self.st.reconnect_at_ns {
                 self.st.reconnect_at_ns = 0;
-                self.connect_host();
+                self.st.connect_host();
                 dirty = true;
             }
             if had_local && self.st.local.is_some() && sys::mono_ns() >= next_local_ns {
@@ -688,7 +689,7 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
     if opts.fleet {
         st.toggle_fleet();
     }
-    let mut app = App { scr: Screen::default(), st, frames: 0, bytes_out: 0, mouse: cfg.mouse && !opts.no_mouse, opening: None, wake: None };
+    let mut app = App { scr: Screen::default(), st, frames: 0, bytes_out: 0, mouse: cfg.mouse && !opts.no_mouse };
     if let Some(d) = dump {
         if d.zoom > 0 {
             app.st.mode = Mode::ALL[(d.zoom as usize).min(Mode::ALL.len() - 1)];

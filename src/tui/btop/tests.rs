@@ -1,4 +1,4 @@
-use super::super::{Dir, Mode, fleet};
+use super::super::{Dir, Mode, Overlay, fleet};
 use super::*;
 use crate::config::{Config, Host};
 use crate::proto::{Conn, Stream};

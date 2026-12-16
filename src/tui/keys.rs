@@ -344,6 +344,7 @@ impl<'c> State<'c> {
                 b'r' => {
                     self.backoff_ms = 0;
                     self.reconnect_at_ns = 0;
+                    self.opener = Opener::default(); // not one that hangs
                     self.want_connect = true;
                 }
                 b's' | b'S' => {
@@ -815,6 +816,7 @@ impl<'c> State<'c> {
         let copies = (cfg!(feature = "collector") && self.cfg.collector.on()).then(|| self.cfg.collector_dir());
         let f = self.fleet.get_or_insert_with(|| Box::new(fleet::Fleet::new(&self.hosts)));
         f.copies = copies;
+        f.wake = self.wake.as_ref().and_then(|w| w.try_clone().ok());
         f.open();
         self.view = View::Fleet;
     }
