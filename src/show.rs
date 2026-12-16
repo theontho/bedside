@@ -70,7 +70,7 @@ impl Cols {
                 .filter(|n| n.starts_with("n.") && n.ends_with(suffix))
                 .filter(|n| {
                     let ifc = &n[2..n.len() - suffix.len()];
-                    !matches!(kind_of(ifc).as_deref(), Some("tailscale") | Some("vpn"))
+                    !matches!(kind_of(ifc).as_deref(), Some("tailscale" | "vpn" | "virtual"))
                 })
                 .cloned()
                 .collect();

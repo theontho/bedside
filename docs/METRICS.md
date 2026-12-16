@@ -8,21 +8,37 @@ Every series has a short name (`cpu`, `mem.used`, `t.cpu`, `g0.u`, ...);
 every 30 s):
 - CPU: total, per core, the busiest core and how many cores are at or
   above 80 % (`cpu.max`, `cpu.nbusy`: single-thread saturation the average
-  hides), and the user/system/iowait/nice split; 1/5/15-minute load; mean
-  frequency and per-core temperatures (Intel coretemp) every 5 s; PSI
+  hides), and the user/system/iowait/nice split; interrupt time, time stolen
+  by the hypervisor, context switches and interrupts every 30 s; 1/5/15-minute
+  load; mean frequency and per-core temperatures (Intel coretemp) every 5 s
+  (each core's own frequency is in the sensors box, not stored); PSI
   pressure from the exact `total` counters, as % of time (`psi.*`) and as
   stalled ms per second (`stall.*`).
 - Memory split like macOS: app, wired (unreclaimable kernel memory:
   SUnreclaim, kernel stacks, page tables, per-CPU), compressed (zram), cache
-  and free; swap and zram; ZFS ARC. Inside a constrained Linux container
+  and free; dirty, writeback, slab and huge pages every 30 s; swap and zram;
+  ZFS ARC. Inside a constrained Linux container
   (Docker, Kubernetes, Podman, LXC), [cgroup v2 quota awareness](#linux-container-and-cgroup-v2-quotas)
   reflects the container's effective `memory.max` / `cpu.max` limits instead
   of raw host totals.
-- Devices: disk I/O (read/write rate, busy %), space per filesystem
-  (`fs.<label>.used/size`, one entry per device, ZFS pool or APFS container,
-  with the disks underneath it), and network rates and totals since boot. Tailscale is reported separately; virtual
-  interfaces are skipped.
-- Temperatures.
+- Disks: read/write rate and busy %; requests per second and their mean
+  time (`rio`, `wio`, `await`) every 30 s; space per filesystem
+  (`fs.<label>.used/avail/size`, one entry per device, ZFS pool or APFS
+  container, with the disks underneath it) and its inodes
+  (`iused`, `itotal`) where their number is fixed.
+- Network: rates and totals since boot of the physical interfaces, with
+  packets, errors and drops every 30 s, and TCP connections, opens and
+  retransmissions for the whole machine. [Tunnels and virtual
+  interfaces](#network-interfaces) are reported separately.
+- Wi-Fi signal and noise (`wifi.rssi`, `wifi.noise`) every 10 s.
+- Temperatures: the CPU (`t.cpu`; further packages `t.cpu1`, ...), NVMe and
+  SATA drives. A spinning disk that does no I/O is read only every 30
+  minutes, because reading it may keep it from going to standby.
+- Battery charge, AC state and time left (`batt`, `ac`, `batt.min`).
+- Raspberry Pi: GPU use (`v0.u`) and the firmware's under-voltage alarm
+  (`pi.uv`).
+- Jetson AGX Orin: the module's input power and its three rails
+  (`p.module`, `p.module.gpu_soc`, `p.module.cpu_cv`, `p.module.5v`).
 - NVIDIA GPUs through NVML, loaded with dlopen: utilization, memory, power,
   clocks, throttle reasons, fan, P-state, NVENC/NVDEC utilization,
   per-process VRAM and SM use. On Jetson, [GPU load](#jetson-gpu-load)
@@ -58,7 +74,8 @@ every 30 s):
   (`mem.press.pct`, 0–100 as Activity Monitor shows) and jetsam band
   (`mem.press`: 1 normal, 2 warn, 4 critical), decompressions per second and
   what the compressor holds uncompressed.
-- Wi-Fi, Ethernet and Tailscale traffic, separately, with totals since boot.
+- Wi-Fi, Ethernet, Tailscale and [other VPN](#network-interfaces) traffic,
+  separately, with totals since boot.
 - Wi-Fi PHY stats (`wifi.rssi`, `wifi.noise`, `wifi.rate`) every 10 s: read
   from `macos-helper` (`wdutil info`) when active, with an unprivileged
   CoreWLAN (`CWInterface` `rssiValue`, `noiseMeasurement`, `transmitRate`)
@@ -88,7 +105,9 @@ every 30 s):
 **Windows** (every second, no administrator rights; Windows 10 or Windows
 Server 2016 and newer, which is what Rust supports):
 - CPU per logical processor, with the busiest core and the cores at or
-  above 80 %, the user/system split and the mean clock.
+  above 80 %, the user/system split and the mean clock. (The clock
+  Windows gives, `cpu.mhz`, may leave out turbo boost: take it as a rough
+  figure.)
 - A 1/5/15-minute load average. Windows keeps none, so bedside computes the
   Unix one: runnable threads counted every 5 s, damped the same way, along
   with `procs.blk` (threads waiting on paging/memory I/O).
@@ -98,8 +117,11 @@ Server 2016 and newer, which is what Rust supports):
   writes) from `NtQuerySystemInformation(SystemPerformanceInformation)`.
 - Disk I/O per physical disk (read/write rate, busy %), drive temperatures
   (`t.diskN` via `IOCTL_STORAGE_QUERY_PROPERTY` `StorageDeviceTemperatureProperty`,
-  every 5 s, when reported by the drive), space per fixed drive, and network
-  rates and totals for Ethernet, Wi-Fi and Tailscale.
+  every 5 s, when reported by the drive), space per fixed drive and per volume
+  mounted in a folder, and network rates and totals for Ethernet, Wi-Fi,
+  mobile broadband, Tailscale and [other VPN](#network-interfaces) adapters.
+  A disk on USB, FireWire or an SD slot is opened for each reading, so that
+  it can be removed safely.
 - Wi-Fi signal strength (`wifi.rssi`) and link rate (`wifi.rate`) every 10 s
   via dynamically loaded `wlanapi.dll` (using the location-free
   `wlan_intf_opcode_realtime_connection_quality` path on Windows 11 24H2+,
@@ -117,7 +139,7 @@ Server 2016 and newer, which is what Rust supports):
 - Battery and AC state (`GetSystemPowerStatus`), plus unprivileged
   `IOCTL_BATTERY_*` details (`batt.w` power rate, health, design/full Wh,
   cycles, voltage, current, temperature and time remaining) in the sensors
-  panel; and process count.
+  panel, where several batteries count as one; and process count.
 - Sensors panel (`sensors=1`) exposing drive temperatures, NVIDIA GPU
   sensors and battery details whenever any of those sources is present.
 - Canonical IANA timezone name (`tz=`) mapped from
@@ -133,9 +155,9 @@ request) and stores nothing. What each system can measure without root:
 | sort key | Linux | macOS | Windows |
 |----------|-------|-------|---------|
 | CPU % | every process (`/proc/<pid>/stat`) | own user's processes (`proc_pid_rusage`); others are counted as not readable | every process (one system process list) |
-| memory | every process (resident, `statm`) | own user's (physical footprint) | every process (private working set) |
+| memory | every process (resident, `/proc/<pid>/stat`) | own user's (physical footprint) | every process (private working set) |
 | disk read/write | own user's (`/proc/<pid>/io` needs ptrace access) | own user's (`ri_diskio_*`) | every process (I/O transfer counts) |
-| network | n/a: Linux has no per-process byte counters without eBPF/root | every process, from one `nettop -L 1` run every 5 s, only while sorted by net | n/a |
+| network | n/a: Linux has no per-process byte counters without eBPF/root | every process, from `nettop -L 1`, run every 5 s on a thread of its own, only while sorted by net | n/a |
 | energy | estimate: CPU-time share × CPU package power (RAPL or APU), shown as `W est` | measured by the kernel (`ri_energy_nj`) for own user's processes | n/a |
 | GPU % & VRAM | NVIDIA via NVML (`gpu%`, `gpu_mem`); AMD/Intel (`amdgpu`, `i915`, `xe`) via `/proc/<pid>/fdinfo` (read on demand for selected rows) | Apple GPU % via `IOAccelerator` / `AGXDeviceUserClient` `AppUsage` (unified memory is in `phys_footprint`; `gpu_mem` is `-`) | NVIDIA via NVML (`nvml.dll`: `gpu%` and `gpu_mem`) |
 
@@ -160,6 +182,31 @@ detail card shows the class and the handle count.
 Nothing spawns a process per sample. Wall power is reported from the
 whole-system sensor (`p.sys`) where available, or estimated from measured
 component power, `baseline_watts` and `psu_efficiency`.
+
+## Network interfaces
+
+Each interface has a kind, in the info as `if.<name>`:
+
+| kind | which | in totals |
+|------|-------|-----------|
+| `ether`, `wifi` | physical interfaces; inside a Linux container, the container's own (`eth0`) | yes |
+| `tailscale` | Tailscale | no |
+| `vpn` | Linux: WireGuard, tun and tap devices. macOS: `utun`, `ipsec`, `ppp`, `tun` and `tap` with an IPv4 address (macOS keeps a few `utun` of its own without one). Windows: Wintun, WireGuard, OpenVPN and TAP adapters | no |
+| `virtual` | Linux: bridges, bonds and VLANs | no |
+
+Traffic of the last three also passes a physical interface, so adding it up
+would count it twice. They are recorded once they are up and have carried
+traffic. veth pairs and the taps of virtual machines never are: a container
+engine makes them by the hundred. At most 16 virtual interfaces and tunnels
+are recorded on Linux, of which 8 may be a container engine's networks
+(`br-<id>`), and 8 tunnels on macOS.
+
+## Large machines
+
+There are limits to what is recorded: on Linux 1,024 CPUs, 128 disks, 64
+interfaces, 128 temperatures, 32 fans and 32 NVIDIA GPUs; 64 filesystems
+anywhere. Past one, bedside logs it once and names it in the info
+(`truncated`).
 
 ## Jetson GPU load
 
@@ -214,6 +261,8 @@ limits:
   from `cpu.stat` `usage_usec` / `user_usec` / `system_usec` deltas normalized
   to that effective CPU quota (clamped to `0–100 %`). Unlimited (`max`) falls
   back to `/proc/stat`.
+- **cgroup v1**: its limits are not read. In a container with only v1, CPU
+  and memory are the host's, and the info says so (`note.cgroup`).
 - **Dynamic updates & metadata**: Pre-opened cgroup files are re-read with
   `pread` every 5 s so live quota changes (`docker update --memory` / `--cpus`)
   take effect without restarting the daemon. In container mode, `info`

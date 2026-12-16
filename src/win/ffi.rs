@@ -13,6 +13,7 @@ pub type SOCKET = usize;
 pub type HKEY = *mut c_void;
 pub const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
 pub const INVALID_SOCKET: SOCKET = !0;
+pub const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
 pub const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
 #[repr(C)]
@@ -514,6 +515,7 @@ unsafe extern "system" {
     pub fn K32GetProcessMemoryInfo(h: HANDLE, p: *mut PROCESS_MEMORY_COUNTERS_EX, cb: u32) -> BOOL;
     pub fn GetProcessIoCounters(h: HANDLE, io: *mut IO_COUNTERS) -> BOOL;
     pub fn GetActiveProcessorCount(group: u16) -> u32;
+    pub fn GetActiveProcessorGroupCount() -> u16;
     pub fn GetComputerNameExW(kind: u32, buf: *mut u16, n: *mut u32) -> BOOL;
     pub fn OpenProcess(access: u32, inherit: BOOL, pid: u32) -> HANDLE;
     pub fn TerminateProcess(h: HANDLE, code: u32) -> BOOL;
@@ -523,6 +525,11 @@ unsafe extern "system" {
     pub fn QueryFullProcessImageNameW(h: HANDLE, flags: u32, buf: *mut u16, n: *mut u32) -> BOOL;
     pub fn WaitForSingleObject(h: HANDLE, ms: u32) -> u32;
     pub fn GetSystemPowerStatus(s: *mut SYSTEM_POWER_STATUS) -> BOOL;
+    pub fn GetCurrentThreadId() -> u32;
+    pub fn FindFirstVolumeW(name: *mut u16, len: u32) -> HANDLE;
+    pub fn FindNextVolumeW(find: HANDLE, name: *mut u16, len: u32) -> BOOL;
+    pub fn FindVolumeClose(find: HANDLE) -> BOOL;
+    pub fn GetVolumePathNamesForVolumeNameW(volume: *const u16, names: *mut u16, len: u32, needed: *mut u32) -> BOOL;
     pub fn GetLogicalDriveStringsW(n: u32, buf: *mut u16) -> u32;
     pub fn GetDriveTypeW(root: *const u16) -> u32;
     pub fn GetDiskFreeSpaceExW(root: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> BOOL;
@@ -651,7 +658,6 @@ pub struct PROCESS_BASIC_INFORMATION {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     pub fn ReadProcessMemory(h: HANDLE, addr: *const c_void, buf: *mut c_void, n: usize, read: *mut usize) -> BOOL;
-    pub fn LoadLibraryW(name: *const u16) -> HMODULE;
     pub fn LoadLibraryExW(name: *const u16, file: HANDLE, flags: u32) -> HMODULE;
     pub fn FreeLibrary(module: HMODULE) -> BOOL;
     pub fn GetProcAddress(module: HMODULE, name: *const std::ffi::c_char) -> FARPROC;

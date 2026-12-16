@@ -3,8 +3,9 @@
 //! helper. No process is spawned per sample.
 use super::cgroup::{self, ContainerCgroup};
 use super::fs::Fs;
+use super::netif;
 use super::nvml::{self, Nvml};
-use super::parse::{self, CpuTicks};
+use super::parse::{self, CpuTicks, DiskCounters};
 use super::rapl::{Mode, Rapl};
 use super::{Prof, clean_cpu_name};
 use crate::sensors::{self, Hwmon};
@@ -15,19 +16,34 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 
-pub const MAX_CORES: usize = 256;
-const MAX_ITEMS: usize = 32;
+const MAX_DISKS: usize = 128;
+/// Physical interfaces and tunnels; `netif` caps the virtual ones.
+const MAX_NETS: usize = 64;
+const MAX_TEMPS: usize = 128;
+const MAX_FANS: usize = 32;
+const MAX_ZRAM: usize = 32;
+const MAX_AMD: usize = 16;
 const RESCAN_NS: u64 = 60_000_000_000;
 const SLOW_NS: u64 = 30_000_000_000;
 const SLOW_DEV_NS: u64 = 10_000_000_000;
 const MEDIUM_NS: u64 = 5_000_000_000;
-const MAX_CORETEMPS: usize = 128;
+/// The secondary counters (requests, packets, errors, interrupts, TCP): each
+/// new value costs about 6 bytes of history, for every disk and NIC.
+const RATE_NS: u64 = 30_000_000_000;
+const MAX_CORETEMPS: usize = 1024;
+/// How long the temperature of a spinning disk that does no I/O is held:
+/// reading it can restart the disk's standby timer.
+const IDLE_DRIVE_NS: u64 = 1_800_000_000_000;
 const PHASES: [&str; 9] = ["temps", "rapl", "nvml", "amd", "procs", "stat", "psi", "mem", "disk+net"];
 
 struct DiskState {
     name: String,
     ids: [u32; 3], // r w u
-    prev: Option<[u64; 3]>,
+    /// rio wio await
+    io_ids: [u32; 3],
+    prev: Option<DiskCounters>,
+    /// the counters at the last rate tick
+    prev_io: Option<DiskCounters>,
     seen: bool,
 }
 
@@ -36,7 +52,55 @@ struct NetState {
     kind: &'static str,
     ids: [u32; 4], // rx tx rxtot txtot
     prev: Option<[u64; 2]>,
+    /// packets, errors and drops (`parse::NET_DETAIL`) of a physical NIC,
+    /// and their counters at the last rate tick
+    detail: Option<[u32; 6]>,
+    prev_detail: Option<[u64; 6]>,
     seen: bool,
+}
+
+/// Values measured less often than every sample.
+#[derive(Default)]
+struct Held {
+    /// Written every sample: those that rarely change, when a held value
+    /// costs next to nothing to store.
+    kept: Vec<(u32, i64)>,
+    /// Written once, at their tick: those that change with every reading,
+    /// which take a fifth of the space that way.
+    once: Vec<(u32, i64)>,
+}
+
+impl Held {
+    fn clear(&mut self) {
+        self.kept.clear();
+        self.once.clear();
+    }
+
+    fn stored(scale: u32, v: f64) -> Option<i64> {
+        v.is_finite().then(|| (v * f64::from(scale)).clamp(0.0, 2e9).round() as i64)
+    }
+
+    fn keep(&mut self, id: u32, scale: u32, v: f64) {
+        self.kept.extend(Self::stored(scale, v).map(|v| (id, v)));
+    }
+
+    fn once(&mut self, id: u32, scale: u32, v: f64) {
+        self.once.extend(Self::stored(scale, v).map(|v| (id, v)));
+    }
+
+    fn write(&mut self, s: &mut Sample) {
+        for &(id, v) in self.kept.iter().chain(&self.once) {
+            s.set(id, v);
+        }
+        self.once.clear();
+    }
+}
+
+/// A per-second rate in hundredths: whole numbers to two digits, as the
+/// other rates are, and slow ones (an error a minute) not rounded away.
+fn slow_rate(delta: u64, dt: f64) -> f64 {
+    let v = delta as f64 / dt;
+    if v < 10.0 { v } else { parse::sig(v, 2) }
 }
 
 struct TempState {
@@ -50,21 +114,36 @@ struct TempState {
     last: Option<i64>,
     /// not read yet (drive sensors are read at once, then every 10 s)
     fresh: bool,
+    /// a spinning disk: when it was read and its request count then
+    spins: bool,
+    read_ns: u64,
+    io: Option<u64>,
+}
+
+/// Whether the sensor at `input` is drivetemp's for a disk with platters.
+fn spins(name: &str, input: &str) -> bool {
+    let chip = Path::new(input).parent().and_then(|d| sys::read_small(d.join("name")));
+    chip.as_deref() == Some("drivetemp") && sys::read_small(format!("/sys/block/{name}/queue/rotational")).as_deref() != Some("0")
 }
 
 /// Bring the temperature list in line with what hwmon offers now: entries
 /// whose device is gone (or moved to another hwmonN) are dropped, new and
 /// returned devices are opened. Series ids are kept by name in the registry.
-fn sync_temps(temps: &mut Vec<TempState>, reg: &mut Registry, sources: &[(String, String)]) {
+/// False when some did not fit.
+fn sync_temps(temps: &mut Vec<TempState>, reg: &mut Registry, sources: &[(String, String)]) -> bool {
     temps.retain(|t| sources.iter().any(|(n, p)| *n == t.name && *p == t.path) && Path::new(&t.path).exists());
     for (name, path) in sources {
-        if temps.iter().any(|t| t.name == *name) || temps.len() == MAX_ITEMS {
+        if temps.iter().any(|t| t.name == *name) {
             continue;
+        }
+        if temps.len() == MAX_TEMPS {
+            return false;
         }
         let Some(file) = open(path) else { continue };
         let id = reg.add(&format!("t.{name}"), 1);
-        temps.push(TempState { name: name.clone(), path: path.clone(), file, id, last: None, fresh: true });
+        temps.push(TempState { name: name.clone(), path: path.clone(), file, id, last: None, fresh: true, spins: spins(name, path), read_ns: 0, io: None });
     }
+    true
 }
 
 /// Whether the hwmon tree at `root` changed since `last` (then updated):
@@ -76,12 +155,23 @@ fn hwmon_changed(last: &mut Option<Vec<(String, u64)>>, root: &str) -> bool {
     changed
 }
 
-/// Read the temperatures due this sample (the CPU every time, the rest on
+/// Read the temperatures due this sample (the CPUs every time, the rest on
 /// `slow_tick` or when new) and publish them. A failed read publishes
-/// nothing, rather than the value from before the device went away.
-fn sample_temps(temps: &mut [TempState], slow_tick: bool, s: &mut Sample) {
+/// nothing, rather than the value from before the device went away. A
+/// spinning disk whose request count (`ios`) stands still keeps its value
+/// for IDLE_DRIVE_NS, so that reading it does not keep it from standby.
+fn sample_temps(temps: &mut [TempState], slow_tick: bool, now_ns: u64, ios: impl Fn(&str) -> Option<u64>, s: &mut Sample) {
     for t in temps {
-        if slow_tick || t.fresh || t.name == "cpu" {
+        let mut due = slow_tick || t.fresh || t.name.starts_with("cpu");
+        if t.spins && due {
+            let io = ios(&t.name);
+            if !t.fresh && io.is_some() && io == t.io && now_ns.saturating_sub(t.read_ns) < IDLE_DRIVE_NS {
+                due = false;
+            } else {
+                (t.io, t.read_ns) = (io, now_ns);
+            }
+        }
+        if due {
             t.last = read_temp(&t.file);
             t.fresh = false;
         }
@@ -92,6 +182,9 @@ fn sample_temps(temps: &mut [TempState], slow_tick: bool, s: &mut Sample) {
 }
 
 struct AmdState {
+    /// the N of its `aN` series, and its PCI address
+    idx: usize,
+    pci: String,
     apu: bool,
     busy: Option<File>,
     vram: Option<File>,
@@ -107,7 +200,32 @@ struct AmdState {
     ids: [u32; 10],
 }
 
+/// The number of the GPU at PCI address `id` among those seen in this run.
+fn gpu_index(known: &mut Vec<String>, id: &str) -> usize {
+    known.iter().position(|k| k == id).unwrap_or_else(|| {
+        known.push(id.to_string());
+        known.len() - 1
+    })
+}
+
+/// The PCI address of a DRM card, or the card's name without one.
+fn card_pci(drm_root: &Path, card: &str) -> String {
+    std::fs::read_link(drm_root.join(card).join("device")).ok().and_then(|t| Some(t.file_name()?.to_str()?.to_string())).unwrap_or_else(|| card.to_string())
+}
+
+/// The GPUs under /sys/class/drm (`cardN`, not the connectors) with their
+/// inodes, by number: a driver reload or a reset makes new ones.
+fn drm_cards(root: &str) -> Vec<(String, u64)> {
+    let mut v = sensors::hwmon_sig(root);
+    v.retain(|(n, _)| n.strip_prefix("card").is_some_and(|r| !r.is_empty() && r.bytes().all(|c| c.is_ascii_digit())));
+    v.sort_by_key(|(n, _)| (n.len(), n.clone()));
+    v
+}
+
 struct IntelGpuState {
+    /// the N of its `iN` series, and its PCI address
+    idx: usize,
+    pci: String,
     discrete: bool,
     busy: Option<File>,
     idle_ms: Option<File>,
@@ -152,6 +270,8 @@ fn open_intel_gpu(p: &parse::IntelGpuPaths, idx: usize, reg: &mut Registry) -> O
     let id_t = temp.is_some().then(|| reg.add(&format!("i{idx}.t"), 1));
     let id_sm = freq_mhz.is_some().then(|| reg.add(&format!("i{idx}.sm"), 1));
     Some(IntelGpuState {
+        idx,
+        pci: String::new(),
         discrete: p.discrete,
         busy,
         idle_ms,
@@ -270,14 +390,19 @@ fn sample_amd_gpu(a: &mut AmdState, s: &mut Sample, medium_tick: bool) {
         a.vram_last = a.vram.as_ref().and_then(read_u64).map(|v| (v >> 20) as i64);
         a.gtt_last = a.gtt.as_ref().and_then(read_u64).map(|v| (v >> 20) as i64);
     }
+    // the sizes were read once: not written for a GPU that stopped answering
     if let Some(v) = a.vram_last {
         s.set(a.ids[1], v);
     }
-    s.set(a.ids[2], (a.vram_total >> 20) as i64);
+    if a.vram.is_none() || a.vram_last.is_some() {
+        s.set(a.ids[2], (a.vram_total >> 20) as i64);
+    }
     if let Some(v) = a.gtt_last {
         s.set(a.ids[3], v);
     }
-    s.set(a.ids[4], (a.gtt_total >> 20) as i64);
+    if a.gtt.is_none() || a.gtt_last.is_some() {
+        s.set(a.ids[4], (a.gtt_total >> 20) as i64);
+    }
 
     let mut busy = None;
     let mut temp = None;
@@ -327,6 +452,13 @@ struct Ids {
     sys: u32,
     iow: u32,
     nice: u32,
+    irq: u32,
+    /// registered once the hypervisor has taken any time
+    steal: Option<u32>,
+    ctxt: u32,
+    intr: u32,
+    /// estab retrans active passive
+    tcp: [u32; 4],
     load1: u32,
     load5: u32,
     load15: u32,
@@ -346,6 +478,11 @@ struct Ids {
     mfree: u32,
     mwired: u32,
     mapp: u32,
+    mdirty: u32,
+    mwback: u32,
+    mslab: u32,
+    /// mem.huge, mem.hugefree: only where huge pages are set aside
+    mhuge: Option<[u32; 2]>,
     swused: u32,
     swtotal: u32,
     swin: u32,
@@ -396,7 +533,20 @@ impl Ids {
 
 pub struct Linux {
     pub nv: Option<Nvml>,
+    nv_reload: nvml::Reload,
+    /// PCI address -> N of `gN`, for every GPU seen in this run
+    nv_known: Vec<(String, usize)>,
     buf: Vec<u8>,
+    /// refreshed on the rate tick
+    held: Held,
+    /// the last two rate ticks
+    last_rate: [Option<u64>; 2],
+    /// what did not fit its cap (`truncated` in the info)
+    truncated: Vec<&'static str>,
+    /// total ticks, context switches and interrupts at the last rate tick
+    stat_prev: Option<(CpuTicks, u64, u64)>,
+    f_snmp: Option<File>,
+    tcp_prev: Option<parse::TcpCounters>,
     cores_prev: Vec<CpuTicks>,
     cores_cur: Vec<CpuTicks>,
     ncores: usize,
@@ -418,8 +568,14 @@ pub struct Linux {
     disks: Vec<DiskState>,
     nets: Vec<NetState>,
     temps: Vec<TempState>,
+    /// `drm_cards` at the last rescan, and the AMD and Intel GPUs seen
+    drm_sig: Vec<(String, u64)>,
     amd: Vec<AmdState>,
+    amd_known: Vec<String>,
     intel: Vec<IntelGpuState>,
+    intel_known: Vec<String>,
+    /// this is a container's network namespace
+    in_container: bool,
     nv_ids: Vec<[u32; 14]>,
     /// held between slow ticks: limit, fan, pstate, enc, dec
     nv_slow: Vec<[Option<f64>; 5]>,
@@ -433,8 +589,8 @@ pub struct Linux {
     cpu_name: String,
     fs: Fs,
     boot_time: Option<i64>,
-    /// CPU frequency: scaling_cur_freq per CPU (kHz), else /proc/cpuinfo
-    freq: Vec<File>,
+    /// CPU frequency: CPU number and scaling_cur_freq (kHz), else /proc/cpuinfo
+    freq: Vec<(usize, File)>,
     f_cpuinfo: Option<File>,
     mhz_last: Option<f64>,
     last_medium: Option<u64>,
@@ -582,26 +738,6 @@ fn exists(p: &str) -> bool {
     Path::new(p).exists()
 }
 
-fn net_kind_at(net_root: &Path, name: &str) -> Option<&'static str> {
-    if name.starts_with("tailscale") {
-        Some("tailscale")
-    } else if name.starts_with("wg") {
-        Some("vpn")
-    } else if net_root.join(name).join("device").exists() {
-        // Skip VF/slave NICs whose master is itself a device-backed NIC
-        // (e.g. Azure Accelerated Networking MANA/Mellanox VF enslaved
-        // under hv_netvsc eth0) so total rx/tx rates are not doubled;
-        // virtual masters (br0, bond0) lack `master/device`.
-        if net_root.join(name).join("master").join("device").exists() {
-            return None;
-        }
-        let wireless = net_root.join(name).join("wireless").exists() || net_root.join(name).join("phy80211").exists();
-        Some(if wireless { "wifi" } else { "ether" })
-    } else {
-        None
-    }
-}
-
 impl Linux {
     /// Active NVIDIA NVML handle, for per-process GPU queries.
     pub fn nvml(&self) -> Option<&Nvml> {
@@ -611,9 +747,17 @@ impl Linux {
     pub fn new(reg: &mut Registry) -> io::Result<Linux> {
         let mut l = Linux {
             nv: None,
+            nv_reload: Default::default(),
+            nv_known: Vec::new(),
             buf: vec![0; 256 * 1024],
-            cores_prev: vec![[0; 8]; MAX_CORES],
-            cores_cur: vec![[0; 8]; MAX_CORES],
+            held: Held::default(),
+            last_rate: [None; 2],
+            truncated: Vec::new(),
+            stat_prev: None,
+            f_snmp: open("/proc/net/snmp"),
+            tcp_prev: None,
+            cores_prev: Vec::new(),
+            cores_cur: Vec::new(),
             ncores: 0,
             total_prev: None,
             forks_prev: None,
@@ -633,8 +777,12 @@ impl Linux {
             disks: Vec::new(),
             nets: Vec::new(),
             temps: Vec::new(),
+            drm_sig: Vec::new(),
             amd: Vec::new(),
+            amd_known: Vec::new(),
             intel: Vec::new(),
+            intel_known: Vec::new(),
+            in_container: false,
             nv_ids: Vec::new(),
             nv_slow: Vec::new(),
             nv_mem: Vec::new(),
@@ -652,10 +800,10 @@ impl Linux {
             last_medium: None,
             ct_files: Vec::new(),
             ct_last: Vec::new(),
-            ct_of_cpu: vec![(usize::MAX, 0); MAX_CORES],
+            ct_of_cpu: Vec::new(),
             ct_scanned: false,
             id: Ids::default(),
-            core_ids: vec![0; MAX_CORES],
+            core_ids: Vec::new(),
             prof: Prof::new(PHASES, sys::mono_ns),
             hw: Hwmon::default(),
             module_ids: None,
@@ -676,24 +824,11 @@ impl Linux {
             cgroup: ContainerCgroup::detect(),
             host_mem_bytes: 0,
         };
+        l.in_container = l.cgroup.is_some() || cgroup::has_container_marker(Path::new("/"), Path::new("/proc"));
         l.register_fixed(reg);
         l.read_cpu_name();
         l.open_freq(reg);
-        l.nv = Nvml::load();
-        if let Some(nv) = &l.nv {
-            let _ = nv.read(0, true, true);
-            l.nv_paged = Nvml::page_out_init_memory();
-            const NAMES: [&str; 14] = ["u", "mu", "mem", "memt", "pw", "pl", "t", "sm", "mclk", "thr", "fan", "ps", "enc", "dec"];
-            for i in 0..nv.n() {
-                let mut ids = [0u32; 14];
-                for (k, n) in NAMES.iter().enumerate() {
-                    ids[k] = reg.add(&format!("g{i}.{n}"), if k == 4 { 10 } else { 1 });
-                }
-                l.nv_ids.push(ids);
-                l.nv_slow.push([None; 5]);
-                l.nv_mem.push((None, None));
-            }
-        }
+        l.load_nvml(reg);
         let now_ns = sys::mono_ns();
         l.rapl = Rapl::new(now_ns);
         if l.rapl.mode != Mode::None {
@@ -702,6 +837,42 @@ impl Linux {
         l.rescan(reg, now_ns);
         l.last_scan = now_ns;
         Ok(l)
+    }
+
+    /// Load NVML (again) and register its GPUs' series. The old handles are
+    /// closed first: while they are open the driver cannot be unloaded.
+    fn load_nvml(&mut self, reg: &mut Registry) {
+        self.nv = None;
+        self.nv_ids.clear();
+        self.nv_slow.clear();
+        self.nv_mem.clear();
+        let Some(mut nv) = Nvml::load() else { return };
+        nv.keep_slots(&mut self.nv_known);
+        let _ = nv.read(0, true, true);
+        self.nv_paged = Nvml::page_out_init_memory();
+        const NAMES: [&str; 14] = ["u", "mu", "mem", "memt", "pw", "pl", "t", "sm", "mclk", "thr", "fan", "ps", "enc", "dec"];
+        for i in 0..nv.n() {
+            let slot = nv.slot(i);
+            let mut ids = [0u32; 14];
+            for (k, n) in NAMES.iter().enumerate() {
+                ids[k] = reg.add(&format!("g{slot}.{n}"), if k == 4 { 10 } else { 1 });
+            }
+            self.nv_ids.push(ids);
+            self.nv_slow.push([None; 5]);
+            self.nv_mem.push((None, None));
+        }
+        if nv.over {
+            self.truncate("gpus", nvml::MAX_DEVS);
+        }
+        self.nv = Some(nv);
+    }
+
+    /// Note, and log the first time, that only `max` of something are recorded.
+    fn truncate(&mut self, what: &'static str, max: usize) {
+        if !self.truncated.contains(&what) {
+            crate::elog!("this machine has more {what} than the {max} bedside records; the rest are left out");
+            self.truncated.push(what);
+        }
     }
 
     fn add_rapl(&mut self, reg: &mut Registry) {
@@ -715,6 +886,9 @@ impl Linux {
         id.sys = r.add("cpu.sys", 1);
         id.iow = r.add("cpu.iow", 1);
         id.nice = r.add("cpu.nice", 1);
+        id.irq = r.add("cpu.irq", 10);
+        id.ctxt = r.add("ctxt", 1);
+        id.intr = r.add("intr", 1);
         id.load1 = r.add("load1", 100);
         id.load5 = r.add("load5", 100);
         id.load15 = r.add("load15", 100);
@@ -731,6 +905,12 @@ impl Linux {
         id.mfree = r.add("mem.free", 1);
         id.mwired = r.add("mem.wired", 1);
         id.mapp = r.add("mem.app", 1);
+        id.mdirty = r.add("mem.dirty", 1);
+        id.mwback = r.add("mem.wback", 1);
+        id.mslab = r.add("mem.slab", 1);
+        if self.f_snmp.is_some() {
+            id.tcp = [r.add("tcp.estab", 1), r.add("tcp.retrans", 100), r.add("tcp.active", 100), r.add("tcp.passive", 100)];
+        }
         id.swused = r.add("swap.used", 1);
         id.swtotal = r.add("swap.total", 1);
         id.swin = r.add("swap.in", 1);
@@ -752,10 +932,10 @@ impl Linux {
     }
 
     fn open_freq(&mut self, reg: &mut Registry) {
-        for i in 0..MAX_CORES {
-            match open(format!("/sys/devices/system/cpu/cpu{i}/cpufreq/scaling_cur_freq")) {
-                Some(f) => self.freq.push(f),
-                None => break,
+        // an offline CPU has no cpufreq: look at every one there is
+        for cpu in parse::cpu_numbers(&sys::list_dir("/sys/devices/system/cpu")) {
+            if let Some(f) = open(format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_cur_freq")) {
+                self.freq.push((cpu, f));
             }
         }
         if self.freq.is_empty() {
@@ -770,7 +950,7 @@ impl Linux {
     fn read_mhz(&self, buf: &mut [u8]) -> Option<f64> {
         if !self.freq.is_empty() {
             let (mut sum, mut n) = (0f64, 0usize);
-            for v in self.freq.iter().filter_map(read_u64) {
+            for v in self.freq.iter().filter_map(|(_, f)| read_u64(f)) {
                 sum += v as f64;
                 n += 1;
             }
@@ -792,30 +972,30 @@ impl Linux {
                 Some(base[dot + 1..].parse().unwrap_or(0))
             })
             .unwrap_or(0);
-        for k in 1..256 {
-            let Some(label) = sys::read_small(format!("{dir}/temp{k}_label")) else {
-                if k > 2 {
-                    break;
-                }
-                continue;
-            };
-            let Some(core) = parse::core_label(&label) else { continue };
+        // an offline CPU has no topology; the others keep their numbers
+        let cpus: Vec<(usize, u64)> = parse::cpu_numbers(&sys::list_dir("/sys/devices/system/cpu"))
+            .into_iter()
+            .filter_map(|cpu| {
+                let topo = |f: &str| sys::read_small(format!("/sys/devices/system/cpu/cpu{cpu}/topology/{f}")).and_then(|s| parse::parse_u64(&s));
+                let core = topo("core_id")?;
+                (topo("physical_package_id").unwrap_or(0) == pkg).then_some((cpu, core))
+            })
+            .collect();
+        // core numbers, and with them the label files, have gaps
+        for file in sys::list_dir(&dir) {
+            let Some(k) = file.strip_prefix("temp").and_then(|f| f.strip_suffix("_label")) else { continue };
+            let Some(core) = sys::read_small(format!("{dir}/{file}")).and_then(|l| parse::core_label(&l)) else { continue };
             if self.ct_files.len() == MAX_CORETEMPS {
+                self.truncate("core temperatures", MAX_CORETEMPS);
                 return;
             }
             let Some(f) = open(format!("{dir}/temp{k}_input")) else { continue };
             let slot = self.ct_files.len();
             self.ct_files.push(f);
             self.ct_last.push(None);
-            for cpu in 0..MAX_CORES {
-                let topo = format!("/sys/devices/system/cpu/cpu{cpu}/topology");
-                let Some(cid) = sys::read_small(format!("{topo}/core_id")) else { break };
-                let pid = sys::read_small(format!("{topo}/physical_package_id")).unwrap_or_else(|| "0".into());
-                if parse::parse_u64(cid.trim()).unwrap_or(999999) != u64::from(core) {
-                    continue;
-                }
-                if parse::parse_u64(pid.trim()).unwrap_or(0) != pkg {
-                    continue;
+            for &(cpu, _) in cpus.iter().filter(|c| c.1 == u64::from(core)) {
+                if cpu >= self.ct_of_cpu.len() {
+                    self.ct_of_cpu.resize(cpu + 1, (usize::MAX, 0));
                 }
                 self.ct_of_cpu[cpu] = (slot, reg.add(&format!("t.c.{cpu}"), 1));
             }
@@ -861,14 +1041,24 @@ impl Linux {
         if self.zram.is_empty() {
             self.scan_zram(reg, &blocks);
         }
-        // Read /sys/class/drm at most once when any DRM GPU family is still undiscovered.
-        if self.amd.is_empty() || self.intel.is_empty() || self.v3d.is_none() {
-            let drm_cards: Vec<String> = sys::list_dir("/sys/class/drm").into_iter().filter(|c| c.starts_with("card") && !c.contains('-')).collect();
-            if !drm_cards.is_empty() {
-                self.scan_amd(reg, &drm_cards);
-                self.scan_intel(reg, &drm_cards);
-                self.scan_v3d(reg, &drm_cards);
-            }
+        // a driver that came up after the daemon
+        if self.nv.is_none() && Nvml::driver_loaded() && self.nv_reload.due(now_ns) {
+            self.load_nvml(reg);
+        }
+        // the GPUs' files are opened anew when a card came, went or was
+        // re-created; a family not found yet is looked for each time
+        let cards = drm_cards("/sys/class/drm");
+        if cards != self.drm_sig {
+            self.amd.clear();
+            self.intel.clear();
+            self.v3d = None;
+            self.drm_sig = cards;
+        }
+        if !self.drm_sig.is_empty() && (self.amd.is_empty() || self.intel.is_empty() || self.v3d.is_none()) {
+            let names: Vec<String> = self.drm_sig.iter().map(|c| c.0.clone()).collect();
+            self.scan_amd(reg, &names);
+            self.scan_intel(reg, &names);
+            self.scan_v3d(reg, &names);
         }
         #[cfg(target_arch = "aarch64")]
         {
@@ -899,13 +1089,20 @@ impl Linux {
                 self.hw.has_orin_power().then(|| ["p.module", "p.module.gpu_soc", "p.module.cpu_cv", "p.module.5v"].map(|name| reg.add(name, 10)));
             self.hw.scan_ns = sys::mono_ns();
             self.fan_ids.clear();
+            let mut fans = 0;
             for (i, it) in self.hw.items.iter().enumerate() {
                 if it.board && self.board_id.is_none() {
                     self.board_id = Some(reg.add("t.board", 1));
                 }
-                if it.kind == sensors::Kind::Fan && it.group == "fans" && self.fan_ids.len() < 16 {
-                    self.fan_ids.push((reg.add(&format!("fan.{}", self.fan_ids.len()), 1), i));
+                if it.kind == sensors::Kind::Fan && it.group == "fans" {
+                    fans += 1;
+                    if self.fan_ids.len() < MAX_FANS {
+                        self.fan_ids.push((reg.add(&format!("fan.{}", self.fan_ids.len()), 1), i));
+                    }
                 }
+            }
+            if fans > MAX_FANS {
+                self.truncate("fans", MAX_FANS);
             }
         }
         // the open battery is kept while it answers; else look again
@@ -936,6 +1133,10 @@ impl Linux {
         self.hw.write(out);
         if let Some(cpu) = self.temps.iter().find(|t| t.name == "cpu" && t.path.starts_with("/sys/class/thermal/")) {
             sensors::write_row(out, "cpu", "cpu-thermal", "C", sval(cpu.id), None);
+        }
+        // live only: a series per core would be the largest part of the store
+        for (cpu, f) in &self.freq {
+            sensors::write_row(out, "frequency", &format!("cpu{cpu}"), "MHz", read_u64(f).map(|khz| (khz / 1000) as f64), None);
         }
         if self.rapl.mode != Mode::None {
             if let Some(id) = self.id.pkg {
@@ -1003,11 +1204,22 @@ impl Linux {
                 d.seen = true;
                 continue;
             }
-            if self.disks.len() == MAX_ITEMS {
-                continue;
+            // a disk that is gone makes room; its series keep their ids by name
+            if self.disks.len() == MAX_DISKS {
+                match self.disks.iter().position(|d| !d.seen && !blocks.contains(&d.name)) {
+                    Some(gone) => drop(self.disks.swap_remove(gone)),
+                    None => {
+                        self.truncate("disks", MAX_DISKS);
+                        continue;
+                    }
+                }
             }
             let ids = super::disk_ids(reg, name);
-            self.disks.push(DiskState { name: name.clone(), ids, prev: None, seen: true });
+            let io_ids = [("rio", 10), ("wio", 10), ("await", 100)].map(|(k, scale)| reg.add(&format!("d.{name}.{k}"), scale));
+            self.disks.push(DiskState { name: name.clone(), ids, io_ids, prev: None, prev_io: None, seen: true });
+        }
+        for d in self.disks.iter_mut().filter(|d| !d.seen) {
+            (d.prev, d.prev_io) = (None, None);
         }
     }
 
@@ -1017,25 +1229,45 @@ impl Linux {
             n.seen = false;
         }
         let net_root = Path::new("/sys/class/net");
-        for name in rd.filter_map(|e| e.ok()?.file_name().into_string().ok()) {
-            let Some(kind) = net_kind_at(net_root, &name) else {
-                continue;
-            };
-            if let Some(n) = self.nets.iter_mut().find(|n| n.name == name) {
+        let names: Vec<String> = rd.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect();
+        let mut virt = Vec::new();
+        for name in &names {
+            if let Some(n) = self.nets.iter_mut().find(|n| n.name == *name) {
                 n.seen = true;
                 continue;
             }
-            if self.nets.len() == MAX_ITEMS {
-                continue;
-            }
-            let ids = super::net_ids(reg, &name);
-            self.nets.push(NetState { name, kind, ids, prev: None, seen: true });
-        }
-        for n in &mut self.nets {
-            if !n.seen {
-                n.prev = None;
+            match netif::kind(net_root, name, self.in_container) {
+                None => {}
+                Some(kind) if !netif::capped(kind) => self.add_net(reg, name, kind, &names),
+                // one that someone made and never used is left out
+                Some(_) if !netif::in_use(net_root, name) => {}
+                Some(_) => virt.push(name.clone()),
             }
         }
+        let known: Vec<String> = self.nets.iter().filter(|n| netif::capped(n.kind)).map(|n| n.name.clone()).collect();
+        for name in netif::admit(&known, virt) {
+            if let Some(kind) = netif::kind(net_root, &name, self.in_container) {
+                self.add_net(reg, &name, kind, &names);
+            }
+        }
+        for n in self.nets.iter_mut().filter(|n| !n.seen) {
+            (n.prev, n.prev_detail) = (None, None);
+        }
+    }
+
+    /// Record interface `name`; `present` are the interfaces there are now.
+    /// At the cap one that is gone makes room, except a virtual one or a tunnel:
+    /// those count against their own cap for as long as the daemon runs.
+    fn add_net(&mut self, reg: &mut Registry, name: &str, kind: &'static str, present: &[String]) {
+        if !netif::capped(kind) && self.nets.iter().filter(|n| !netif::capped(n.kind)).count() >= MAX_NETS {
+            match self.nets.iter().position(|n| !netif::capped(n.kind) && !present.contains(&n.name)) {
+                Some(gone) => drop(self.nets.swap_remove(gone)),
+                None => return self.truncate("interfaces", MAX_NETS),
+            }
+        }
+        let ids = super::net_ids(reg, name);
+        let detail = matches!(kind, "ether" | "wifi").then(|| parse::NET_DETAIL.map(|k| reg.add(&format!("n.{name}.{k}"), 100)));
+        self.nets.push(NetState { name: name.to_string(), kind, ids, prev: None, detail, prev_detail: None, seen: true });
     }
 
     fn scan_temps(&mut self, reg: &mut Registry) {
@@ -1059,7 +1291,9 @@ impl Linux {
                 self.scan_core_temps(reg, hw);
             }
         }
-        sync_temps(&mut self.temps, reg, &found.temps);
+        if !sync_temps(&mut self.temps, reg, &found.temps) {
+            self.truncate("temperatures", MAX_TEMPS);
+        }
     }
 
     fn scan_zram(&mut self, reg: &mut Registry, blocks: &[String]) {
@@ -1067,8 +1301,12 @@ impl Linux {
             return;
         }
         for name in blocks {
-            if !name.starts_with("zram") || self.zram.len() == 8 {
+            if !name.starts_with("zram") {
                 continue;
+            }
+            if self.zram.len() == MAX_ZRAM {
+                self.truncate("zram devices", MAX_ZRAM);
+                break;
             }
             if let Some(f) = open(format!("/sys/block/{name}/mm_stat")) {
                 self.zram.push(f);
@@ -1104,17 +1342,22 @@ impl Linux {
             return;
         }
         for card in drm_cards {
-            if self.amd.len() == 4 {
-                break;
-            }
             let dev = format!("/sys/class/drm/{card}/device");
             if sys::read_small(format!("{dev}/vendor")).as_deref() != Some("0x1002") {
                 continue;
             }
+            if self.amd.len() == MAX_AMD {
+                self.truncate("gpus", MAX_AMD);
+                break;
+            }
+            let pci = card_pci(Path::new("/sys/class/drm"), card);
+            let i = gpu_index(&mut self.amd_known, &pci);
             let num = |f: &str| sys::read_small(format!("{dev}/{f}")).and_then(|s| parse::parse_u64(&s)).unwrap_or(0);
             let vram_total = num("mem_info_vram_total");
             let gtt_total = num("mem_info_gtt_total");
             let mut a = AmdState {
+                idx: i,
+                pci,
                 apu: vram_total <= 2 << 30,
                 busy: open(format!("{dev}/gpu_busy_percent")),
                 vram: open(format!("{dev}/mem_info_vram_used")),
@@ -1134,7 +1377,6 @@ impl Linux {
                 a.power = open(format!("{hdir}/{h}/power1_average")).or_else(|| open(format!("{hdir}/{h}/power1_input")));
                 a.temp = open(format!("{hdir}/{h}/temp1_input"));
             }
-            let i = self.amd.len();
             const NAMES: [&str; 10] = ["u", "vram", "vramt", "gtt", "gttt", "pw", "", "", "", "t"];
             for (k, n) in NAMES.iter().enumerate() {
                 if !n.is_empty() {
@@ -1155,9 +1397,14 @@ impl Linux {
         if !self.intel.is_empty() {
             return;
         }
-        for p in parse::discover_intel_gpus_in(Path::new("/sys/class/drm"), drm_cards) {
-            let idx = self.intel.len();
-            if let Some(g) = open_intel_gpu(&p, idx, reg) {
+        let root = Path::new("/sys/class/drm");
+        for p in parse::discover_intel_gpus_in(root, drm_cards) {
+            let pci = card_pci(root, &p.card);
+            let next = self.intel_known.iter().position(|k| *k == pci).unwrap_or(self.intel_known.len());
+            // one that offers nothing takes no number
+            if let Some(mut g) = open_intel_gpu(&p, next, reg) {
+                gpu_index(&mut self.intel_known, &pci);
+                g.pci = pci;
                 self.intel.push(g);
             }
         }
@@ -1176,24 +1423,38 @@ impl Linux {
         // CPU frequency, per-core temperatures, and container cgroup v2 limits
         // refresh every 5 s (limits pick up live `docker update` changes via pread).
         let medium_tick = self.last_medium.is_none_or(|t| now_ns - t >= MEDIUM_NS);
+        let slow_tick = self.last_slow_dev.is_none_or(|t| now_ns - t >= SLOW_DEV_NS);
+        // Seconds since the last rate tick (0: this is the first). The second
+        // comes early, so that a new daemon soon has the rates.
+        let every = if self.last_rate[1].is_some() { RATE_NS } else { MEDIUM_NS };
+        let rate = match self.last_rate[0] {
+            None => Some(0.0),
+            Some(t) => (now_ns - t >= every).then(|| (now_ns - t) as f64 / 1e9),
+        };
+        if rate.is_some() {
+            self.held.clear();
+            self.last_rate = [Some(now_ns), self.last_rate[0]];
+        }
         if medium_tick && let Some(cg) = &mut self.cgroup {
             cg.refresh_limits();
         }
         let mut buf = std::mem::take(&mut self.buf);
-        self.sample_cpu(reg, s, &mut buf, dt);
+        self.sample_cpu(reg, s, &mut buf, dt, rate);
         self.prof.mark(5, &mut pt);
         self.sample_psi(s, &mut buf, dt);
         self.prof.mark(6, &mut pt);
-        self.sample_mem(s, &mut buf, dt);
+        self.sample_mem(reg, s, &mut buf, dt, rate.is_some());
         self.prof.mark(7, &mut pt);
-        self.sample_disk_net(s, &mut buf, dt);
+        self.sample_disk_net(s, &mut buf, dt, rate);
+        self.held.write(s);
         self.prof.mark(8, &mut pt);
 
         // temperatures (millidegrees). Only the CPU sensor every sample: NVMe
         // and drive sensors issue device commands (milliseconds of blocking),
         // so they refresh every 10 s.
-        let slow_tick = self.last_slow_dev.is_none_or(|t| now_ns - t >= SLOW_DEV_NS);
-        sample_temps(&mut self.temps, slow_tick, s);
+        let disks = &self.disks;
+        let ios = |name: &str| disks.iter().find(|d| d.name == name)?.prev.map(|c| c.rd_ios.wrapping_add(c.wr_ios));
+        sample_temps(&mut self.temps, slow_tick, now_ns, ios, s);
         self.sample_pi(s);
         if let Some(ids) = self.module_ids
             && let Some([gpu, cpu, sys]) = self.hw.sample_orin()
@@ -1212,7 +1473,7 @@ impl Linux {
             }
         }
         if !self.ct_files.is_empty() {
-            for &(slot, id) in &self.ct_of_cpu[..self.ncores.min(MAX_CORES)] {
+            for (&(slot, id), _) in self.ct_of_cpu.iter().zip(&self.cores_prev).filter(|(_, ticks)| **ticks != [0; 8]) {
                 if let Some(Some(v)) = self.ct_last.get(slot) {
                     s.set(id, *v);
                 }
@@ -1266,7 +1527,14 @@ impl Linux {
         }
         self.prof.mark(1, &mut pt);
 
-        self.sample_nvml(s, slow_tick, medium_tick);
+        if self.sample_nvml(s, slow_tick, medium_tick) {
+            if self.nv_reload.sampled(now_ns, true) {
+                crate::elog!("NVML has had no answer from a GPU for 30 s; loading it again");
+                self.load_nvml(reg);
+            }
+        } else if self.nv.is_some() {
+            self.nv_reload.sampled(now_ns, false);
+        }
         self.prof.mark(2, &mut pt);
         self.sample_amd(s, medium_tick);
         self.sample_intel(s, dt);
@@ -1288,37 +1556,51 @@ impl Linux {
 
     // Wi-Fi is sampled via `sample_wifi(&mut self.wifi, reg, s, slow_tick)` below.
 
-    fn sample_cpu(&mut self, reg: &mut Registry, s: &mut Sample, buf: &mut [u8], dt: f64) {
-        let id = &self.id;
+    fn sample_cpu(&mut self, reg: &mut Registry, s: &mut Sample, buf: &mut [u8], dt: f64, rate: Option<f64>) {
+        let id = &mut self.id;
         let mut host_cores = self.ncores;
         let mut host_split = None;
         if let Some(text) = read_text(&self.f_stat, buf) {
             let st = parse::parse_stat(text, &mut self.cores_cur);
             host_cores = st.ncores;
-            for i in self.ncores..st.ncores {
-                self.core_ids[i] = reg.add(&format!("c.{i}"), 1);
+            for i in self.core_ids.len()..self.cores_cur.len() {
+                self.core_ids.push(reg.add(&format!("c.{i}"), 1));
+            }
+            if let Some(wide) = rate
+                && let Some((ticks, ctxt, intr)) = self.stat_prev.replace((st.total, st.ctxt, st.intr))
+                && wide > 0.0
+            {
+                if st.total[7] > 0 && id.steal.is_none() {
+                    id.steal = Some(reg.add("cpu.steal", 10));
+                }
+                if let Some(sp) = parse::cpu_split(&ticks, &st.total) {
+                    self.held.once(id.irq, 10, sp.irq);
+                    if let Some(steal) = id.steal {
+                        self.held.keep(steal, 10, sp.steal);
+                    }
+                }
+                self.held.once(id.ctxt, 1, parse::sig(st.ctxt.saturating_sub(ctxt) as f64 / wide, 2));
+                self.held.once(id.intr, 1, parse::sig(st.intr.saturating_sub(intr) as f64 / wide, 2));
             }
             if let Some(p) = self.total_prev
                 && let Some(sp) = parse::cpu_split(&p, &st.total)
             {
                 host_split = Some(sp);
             }
-            if st.ncores == self.ncores {
-                let mut summary: Option<(f64, i64)> = None;
-                for i in 0..st.ncores {
-                    if let Some(b) = parse::cpu_busy(&self.cores_prev[i], &self.cores_cur[i]) {
-                        s.set_f(self.core_ids[i], 1, b);
-                        let (mx, n) = summary.get_or_insert((f64::NEG_INFINITY, 0));
-                        *mx = mx.max(b);
-                        if b >= parse::BUSY_CORE_PCT {
-                            *n += 1;
-                        }
+            let mut summary: Option<(f64, i64)> = None;
+            for ((prev, cur), &core) in self.cores_prev.iter().zip(&self.cores_cur).zip(&self.core_ids) {
+                if let Some(b) = parse::cpu_busy(prev, cur) {
+                    s.set_f(core, 1, b);
+                    let (mx, n) = summary.get_or_insert((f64::NEG_INFINITY, 0));
+                    *mx = mx.max(b);
+                    if b >= parse::BUSY_CORE_PCT {
+                        *n += 1;
                     }
                 }
-                if let Some((mx, n)) = summary {
-                    s.set_f(id.cmax, 10, mx);
-                    s.set(id.cbusy, n);
-                }
+            }
+            if let Some((mx, n)) = summary {
+                s.set_f(id.cmax, 10, mx);
+                s.set(id.cbusy, n);
             }
             self.total_prev = Some(st.total);
             self.ncores = st.ncores;
@@ -1331,7 +1613,11 @@ impl Linux {
                 s.set_f(id.forks, 1, parse::sig(st.forks.saturating_sub(fp) as f64 / dt, 2));
             }
             self.forks_prev = Some(st.forks);
+            if st.over {
+                self.truncate("cpus", parse::MAX_CPUS);
+            }
         }
+        let id = &self.id;
         // In a container constrained by cgroup v2 `cpu.max` / `cpuset.cpus.effective`,
         // report overall `cpu` (and `cpu.usr`/`cpu.sys`) against the container's quota
         // from `cpu.stat`. Always keep `cpu.stat` warm in container mode so dynamic
@@ -1385,8 +1671,8 @@ impl Linux {
         }
     }
 
-    fn sample_mem(&mut self, s: &mut Sample, buf: &mut [u8], dt: f64) {
-        let id = &self.id;
+    fn sample_mem(&mut self, reg: &mut Registry, s: &mut Sample, buf: &mut [u8], dt: f64, rate_tick: bool) {
+        let id = &mut self.id;
         let mut meminfo = None;
         let mut host_mem_bytes = 0u64;
         let mut host_swap_bytes = 0u64;
@@ -1415,6 +1701,17 @@ impl Linux {
             s.set(id.mcache, mib(m.buffers.saturating_add(m.cached).saturating_add(m.sreclaimable)));
             s.set(id.mfree, mib(m.free));
             s.set(id.mwired, mib(m.wired()));
+            if rate_tick {
+                let held = &mut self.held;
+                held.once.extend([(id.mdirty, mib(m.dirty)), (id.mslab, mib(m.slab()))]);
+                held.kept.push((id.mwback, mib(m.writeback)));
+                if m.huge_total > 0 && id.mhuge.is_none() {
+                    id.mhuge = Some([reg.add("mem.huge", 1), reg.add("mem.hugefree", 1)]);
+                }
+                if let Some([total, free]) = id.mhuge {
+                    held.kept.extend([(total, mib(m.huge().0)), (free, mib(m.huge().1))]);
+                }
+            }
         }
         if let Some((swtotal, swused)) = cg_swap {
             s.set(id.swtotal, swtotal);
@@ -1470,7 +1767,7 @@ impl Linux {
         }
     }
 
-    fn sample_disk_net(&mut self, s: &mut Sample, buf: &mut [u8], dt: f64) {
+    fn sample_disk_net(&mut self, s: &mut Sample, buf: &mut [u8], dt: f64, rate: Option<f64>) {
         if self.disks.iter().any(|d| d.seen)
             && let Some(text) = read_text(&self.f_disk, buf)
         {
@@ -1481,11 +1778,21 @@ impl Linux {
                 if let Some(p) = ds.prev
                     && dt > 0.0
                 {
-                    s.set_f(ds.ids[0], 1, parse::sig(cur[0].saturating_sub(p[0]) as f64 * 0.5 / dt, 2));
-                    s.set_f(ds.ids[1], 1, parse::sig(cur[1].saturating_sub(p[1]) as f64 * 0.5 / dt, 2));
-                    s.set_f(ds.ids[2], 1, (cur[2].saturating_sub(p[2]) as f64 / 10.0 / dt).min(100.0));
+                    s.set_f(ds.ids[0], 1, parse::sig(cur.rd_sectors.saturating_sub(p.rd_sectors) as f64 * 0.5 / dt, 2));
+                    s.set_f(ds.ids[1], 1, parse::sig(cur.wr_sectors.saturating_sub(p.wr_sectors) as f64 * 0.5 / dt, 2));
+                    s.set_f(ds.ids[2], 1, (cur.io_ms.saturating_sub(p.io_ms) as f64 / 10.0 / dt).min(100.0));
                 }
                 ds.prev = Some(cur);
+                if let Some(wide) = rate
+                    && let Some((r, w, wait)) = ds.prev_io.replace(cur).and_then(|p| cur.io_since(&p, wide))
+                {
+                    let two = |v: f64| if v < 10.0 { v } else { parse::sig(v, 2) };
+                    self.held.once(ds.io_ids[0], 10, two(r));
+                    self.held.once(ds.io_ids[1], 10, two(w));
+                    if let Some(ms) = wait {
+                        self.held.once(ds.io_ids[2], 100, two(ms));
+                    }
+                }
             }
         }
         if self.nets.iter().any(|n| n.seen)
@@ -1494,25 +1801,55 @@ impl Linux {
             for line in text.split('\n') {
                 let Some((name, rest)) = parse::netdev_name(line) else { continue };
                 let Some(ns) = self.nets.iter_mut().find(|x| x.seen && x.name == name) else { continue };
-                let Some((rx, tx)) = parse::parse_netdev_rest(rest) else { continue };
-                super::set_net(s, &ns.ids, &mut ns.prev, rx, tx, dt);
+                let Some(c) = parse::parse_netdev_rest(rest) else { continue };
+                super::set_net(s, &ns.ids, &mut ns.prev, c.rx, c.tx, dt);
+                if let (Some(wide), Some(ids)) = (rate, ns.detail)
+                    && let Some(p) = ns.prev_detail.replace(c.detail)
+                    && wide > 0.0
+                {
+                    for k in 0..6 {
+                        let put = if k < 2 { Held::once } else { Held::keep };
+                        put(&mut self.held, ids[k], 100, slow_rate(c.detail[k].saturating_sub(p[k]), wide));
+                    }
+                }
+            }
+        }
+        if let Some(wide) = rate
+            && let Some(t) = read_text(&self.f_snmp, buf).and_then(parse::parse_snmp_tcp)
+        {
+            let ids = self.id.tcp;
+            self.held.once(ids[0], 1, t.estab as f64);
+            if let Some(p) = self.tcp_prev.replace(t)
+                && wide > 0.0
+            {
+                let rate = |cur: u64, prev: u64| slow_rate(cur.saturating_sub(prev), wide);
+                self.held.keep(ids[1], 100, rate(t.retrans, p.retrans));
+                self.held.once(ids[2], 100, rate(t.active, p.active));
+                self.held.once(ids[3], 100, rate(t.passive, p.passive));
             }
         }
     }
 
     /// NVIDIA GPUs: the fast fields every sample, memory use every 5 s and
-    /// the slow fields every 10 s, held in between.
-    fn sample_nvml(&mut self, s: &mut Sample, slow_tick: bool, medium_tick: bool) {
+    /// the slow fields every 10 s, held in between. True when one of them
+    /// answered nothing.
+    fn sample_nvml(&mut self, s: &mut Sample, slow_tick: bool, medium_tick: bool) -> bool {
         let Some(nv) = &self.nv else {
             if let Some((id, file)) = &self.jetson_load
                 && let Some(percent) = jetson_percent(file)
             {
                 s.set(*id, percent);
             }
-            return;
+            return false;
         };
+        let mut dead = false;
         for i in 0..nv.n() {
             let mut g = nv.read(i, slow_tick, medium_tick || slow_tick);
+            if g.dead() {
+                // nor the held values of a GPU that is gone
+                dead = true;
+                continue;
+            }
             if g.suspended {
                 // powered down: nothing in VRAM; the size held from before
                 g.mem_used = Some(0);
@@ -1566,6 +1903,7 @@ impl Linux {
             set(s, 12, g.enc.map(i64::from));
             set(s, 13, g.dec.map(i64::from));
         }
+        dead
     }
 
     fn sample_amd(&mut self, s: &mut Sample, medium_tick: bool) {
@@ -1617,6 +1955,9 @@ impl Linux {
         out.push_str("os=linux\n");
         if let Some(cg) = &self.cgroup {
             out.push_str("container=1\n");
+            if cg.v1 {
+                out.push_str("note.cgroup=cgroup v1: this container's limits are not read; CPU and memory are the host's\n");
+            }
             let lim = cg.limits();
             if let Some(cpus) = lim.constrained_cpus(self.ncores) {
                 let _ = writeln!(out, "cgroup.cpu_quota={}", cgroup::format_cpu_quota(cpus));
@@ -1630,6 +1971,10 @@ impl Linux {
         if let Some(b) = &self.board {
             let _ = writeln!(out, "board={b}");
         }
+        let full: Vec<&str> = self.truncated.iter().copied().chain(self.fs.over.then_some("filesystems")).collect();
+        if !full.is_empty() {
+            let _ = writeln!(out, "truncated={}", full.join(","));
+        }
         // gpu_series.<p>: vendor and the names of the usage, memory used,
         // memory total, power and temperature series (docs/PROTOCOL.md)
         if self.v3d.is_some() {
@@ -1640,18 +1985,26 @@ impl Linux {
         }
         if let Some(nv) = &self.nv {
             for i in 0..nv.n() {
-                let _ = writeln!(out, "gpu.g{i}={}\ngpu_series.g{i}=nvidia,g{i}.u,g{i}.mem,g{i}.memt,g{i}.pw,g{i}.t", nv.dev_name(i));
+                let n = nv.slot(i);
+                let _ = writeln!(out, "gpu.g{n}={}\ngpu_series.g{n}=nvidia,g{n}.u,g{n}.mem,g{n}.memt,g{n}.pw,g{n}.t", nv.dev_name(i));
+                if !nv.pci_id(i).is_empty() {
+                    let _ = writeln!(out, "gpu_id.g{n}={}", nv.pci_id(i));
+                }
             }
         } else if self.jetson_load.is_some() {
             out.push_str("gpu.g0=NVIDIA Tegra (nvgpu)\ngpu_series.g0=nvidia,g0.u,,,,\n");
         }
-        for (i, a) in self.amd.iter().enumerate() {
+        for a in &self.amd {
+            let i = a.idx;
+            let _ = writeln!(out, "gpu_id.a{i}={}", a.pci);
             let _ = writeln!(out, "gpu.a{i}={}", if a.apu { "Radeon (integrated)" } else { "Radeon" });
             // an APU's graphics power is p.apu.gfx; a discrete GPU's aN.pw
             let pw = if a.apu { "p.apu.gfx".to_string() } else { format!("a{i}.pw") };
             let _ = writeln!(out, "gpu_series.a{i}=amd,a{i}.u,a{i}.vram,a{i}.vramt,{pw},a{i}.t");
         }
-        for (i, g) in self.intel.iter().enumerate() {
+        for g in &self.intel {
+            let i = g.idx;
+            let _ = writeln!(out, "gpu_id.i{i}={}", g.pci);
             let name = if g.discrete { "Intel Graphics" } else { "Intel Graphics (integrated)" };
             let _ = writeln!(out, "gpu.i{i}={name}");
             let u = if g.id_u.is_some() { format!("i{i}.u") } else { String::new() };
@@ -1877,10 +2230,10 @@ mod tests {
         let mut step = |temps: &mut Vec<TempState>, reg: &mut Registry, rescan: bool, slow: bool| {
             // a rescan with the tree unchanged keeps every open file
             if rescan && hwmon_changed(&mut sig, &root) {
-                sync_temps(temps, reg, &sensors::temp_sources(&root).temps);
+                assert!(sync_temps(temps, reg, &sensors::temp_sources(&root).temps));
             }
             s.reset(reg.count(), sys::now());
-            sample_temps(temps, slow, &mut s);
+            sample_temps(temps, slow, 0, |_| None, &mut s);
             let get = |n: &str| reg.find(n).map(|id| s.get(id)).filter(|&v| v != crate::codec::MISSING);
             (get("t.cpu"), get("t.sda"))
         };
@@ -1923,29 +2276,79 @@ mod tests {
         assert!(temps.iter().any(|t| t.name == "sda" && t.path.ends_with("hwmon7/temp1_input")));
     }
 
+    /// A spinning disk doing no I/O is not asked for its temperature: the
+    /// question can keep it from going to standby.
     #[test]
-    fn net_kind_skips_device_backed_slaves_but_keeps_bridge_slaves() {
-        let tmp = crate::store::TmpDir::new("netkind");
-        put(&tmp.0, "eth0/device/vendor", "0x1414\n");
-        put(&tmp.0, "ens1/device/vendor", "0x1414\n");
-        std::os::unix::fs::symlink("../eth0", tmp.0.join("ens1/master")).unwrap();
-        put(&tmp.0, "wlan0/device/vendor", "0x8086\n");
-        put(&tmp.0, "wlan0/wireless/empty", "");
-        put(&tmp.0, "br0/bridge/bridge_id", "8000.0\n");
-        put(&tmp.0, "eth1/device/vendor", "0x10ec\n");
-        std::os::unix::fs::symlink("../br0", tmp.0.join("eth1/master")).unwrap();
-        put(&tmp.0, "tailscale0/mtu", "1280\n");
-        put(&tmp.0, "wg0/mtu", "1420\n");
-        put(&tmp.0, "lo/mtu", "65536\n");
+    fn an_idle_spinning_disk_is_left_alone() {
+        let tmp = crate::store::TmpDir::new("spin");
+        put(&tmp.0, "hwmon1/name", "drivetemp\n");
+        put(&tmp.0, "hwmon1/temp1_input", "38000\n");
+        let path = tmp.0.join("hwmon1/temp1_input").to_string_lossy().into_owned();
+        assert!(spins("no-such-disk", &path));
+        let mut reg = Registry::new();
+        let mut temps = Vec::new();
+        assert!(sync_temps(&mut temps, &mut reg, &[("no-such-disk".into(), path)]));
+        let mut s = Sample::new();
+        let mut step = |t_s: u64, ios: u64, deg: u32| {
+            put(&tmp.0, "hwmon1/temp1_input", &format!("{deg}000\n"));
+            s.reset(reg.count(), sys::now());
+            sample_temps(&mut temps, true, t_s * 1_000_000_000, |_| Some(ios), &mut s);
+            s.get(0)
+        };
+        assert_eq!(step(10, 500, 38), 38);
+        assert_eq!(step(20, 501, 39), 39);
+        assert_eq!(step(30, 501, 30), 39); // idle: the last value
+        assert_eq!(step(1800, 501, 30), 39);
+        assert_eq!(step(1821, 501, 30), 30); // half an hour after the last read
+        assert_eq!(step(1830, 502, 35), 35); // busy again
+    }
 
-        assert_eq!(net_kind_at(&tmp.0, "eth0"), Some("ether"));
-        assert_eq!(net_kind_at(&tmp.0, "ens1"), None);
-        assert_eq!(net_kind_at(&tmp.0, "wlan0"), Some("wifi"));
-        assert_eq!(net_kind_at(&tmp.0, "br0"), None);
-        assert_eq!(net_kind_at(&tmp.0, "eth1"), Some("ether"));
-        assert_eq!(net_kind_at(&tmp.0, "tailscale0"), Some("tailscale"));
-        assert_eq!(net_kind_at(&tmp.0, "wg0"), Some("vpn"));
-        assert_eq!(net_kind_at(&tmp.0, "lo"), None);
+    #[test]
+    fn drm_cards_are_numbered_by_address_and_change_with_their_inodes() {
+        let tmp = crate::store::TmpDir::new("drmsig");
+        for n in ["card10", "card1", "card1-DP-1", "renderD128", "card", "version"] {
+            std::fs::create_dir_all(tmp.0.join(n)).unwrap();
+        }
+        let root = tmp.0.to_string_lossy().into_owned();
+        let a = drm_cards(&root);
+        assert_eq!(a.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["card1", "card10"]);
+        std::fs::create_dir_all(tmp.0.join("card1-HDMI-A-1")).unwrap();
+        assert_eq!(drm_cards(&root), a);
+        std::fs::rename(tmp.0.join("card1"), tmp.0.join("old")).unwrap();
+        std::fs::create_dir_all(tmp.0.join("card1")).unwrap();
+        assert_ne!(drm_cards(&root), a);
+        assert_eq!(card_pci(&tmp.0, "card1"), "card1");
+        std::os::unix::fs::symlink("../../0000:0a:00.0", tmp.0.join("card1/device")).unwrap();
+        assert_eq!(card_pci(&tmp.0, "card1"), "0000:0a:00.0");
+        // the second of two GPUs keeps its number when the first goes
+        let mut known = Vec::new();
+        assert_eq!((gpu_index(&mut known, "0000:03:00.0"), gpu_index(&mut known, "0000:0a:00.0")), (0, 1));
+        assert_eq!(gpu_index(&mut known, "0000:0a:00.0"), 1);
+    }
+
+    #[test]
+    fn noisy_values_are_written_once_and_steady_ones_every_sample() {
+        let mut h = Held::default();
+        h.once(0, 10, 12.34);
+        h.once(0, 10, f64::NAN);
+        h.keep(1, 100, 0.5);
+        let mut read = || {
+            let mut s = Sample::new();
+            s.reset(2, 0);
+            h.write(&mut s);
+            (s.get(0), s.get(1))
+        };
+        assert_eq!(read(), (123, 50));
+        assert_eq!(read(), (crate::codec::MISSING, 50));
+    }
+
+    #[test]
+    fn slow_rates_keep_a_rare_error() {
+        let mut h = Held::default();
+        h.keep(0, 100, slow_rate(1, 10.0));
+        h.keep(1, 100, slow_rate(123_456, 10.0));
+        h.keep(2, 100, slow_rate(0, 10.0));
+        assert_eq!(h.kept, [(0, 10), (1, 1_200_000), (2, 0)]);
     }
 
     #[test]
@@ -2012,6 +2415,8 @@ mod tests {
 
         // 1. Discrete GPU: vram/gtt held between medium_ticks; busy/temp/power live every tick
         let mut dgpu = AmdState {
+            idx: 0,
+            pci: String::new(),
             apu: false,
             busy: open(root.join("busy")),
             vram: open(root.join("vram")),
@@ -2054,6 +2459,13 @@ mod tests {
         assert_eq!(s.get(dgpu.ids[1]), 1024);
         assert_eq!(s.get(dgpu.ids[3]), 512);
 
+        // a GPU that stops answering: not its size alone, from memory
+        put(root, "vram", "");
+        s.reset(reg.count(), sys::now());
+        sample_amd_gpu(&mut dgpu, &mut s, true);
+        assert_eq!((s.get(dgpu.ids[1]), s.get(dgpu.ids[2])), (crate::codec::MISSING, crate::codec::MISSING));
+        assert_eq!(s.get(dgpu.ids[4]), 16384);
+
         // 2. APU with gpu_metrics v2.2: temp/busy/socket power come from gpu_metrics,
         // skipping redundant sysfs reads; falls back to sysfs when fields are 0xFFFF.
         let mut gm = [0u8; 80];
@@ -2068,6 +2480,8 @@ mod tests {
         std::fs::write(root.join("gpu_metrics"), gm).unwrap();
 
         let mut apu = AmdState {
+            idx: 1,
+            pci: String::new(),
             apu: true,
             busy: open(root.join("busy")),
             vram: open(root.join("vram")),
