@@ -60,7 +60,15 @@ pub fn kind(net_root: &Path, name: &str, in_container: bool) -> Option<&'static 
     // the container's uplink: linked to an interface in another namespace,
     // and not a port of a bridge in here (containers in this container)
     let linked = matches!((read("ifindex"), read("iflink")), (Some(a), Some(b)) if a != b);
-    (in_container && linked && !has("master")).then_some("ether")
+    (in_container && linked && uplink_name(name) && !has("master")).then_some("ether")
+}
+
+/// What container engines call a container's own interfaces: eth0, net1
+/// (further Kubernetes networks), host0 (systemd-nspawn). The veths that a
+/// cluster node in a container, or a container on the host's network, sees
+/// of other containers (cali..., lxc..., veth...) are none.
+fn uplink_name(name: &str) -> bool {
+    ["eth", "net", "host"].iter().any(|p| name.strip_prefix(p).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
 }
 
 /// Whether interfaces of this kind count against `MAX_VIRTUAL`: programs
@@ -170,6 +178,10 @@ mod tests {
         put(r, "eth9/iflink", "12\n");
         assert_eq!(kind(r, "eth9", true), Some("ether"));
         assert_eq!(kind(r, "eth9", false), None);
+        // another container's, seen from one on the host's network
+        put(r, "cali0a1b2c/ifindex", "14\n");
+        put(r, "cali0a1b2c/iflink", "2\n");
+        assert_eq!(kind(r, "cali0a1b2c", true), None);
     }
 
     #[test]
