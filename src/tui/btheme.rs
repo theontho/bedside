@@ -170,8 +170,35 @@ pub const MONO_THEME: Theme = Theme {
     process: g3(0x5a5a5a, 0xb0b0b0, 0xffb000),
 };
 
+/// Blue, yellow and orange in place of green, yellow and red, told apart
+/// also with a red-green colour blindness (after Okabe and Ito).
+pub const COLORBLIND_THEME: Theme = Theme {
+    main_bg: hex(0x101418),
+    main_fg: hex(0xd8dee6),
+    title: hex(0xffffff),
+    hi_fg: hex(0xf0a030),
+    inactive_fg: hex(0x4a5260),
+    graph_text: hex(0x7a8494),
+    meter_bg: hex(0x2a313c),
+    div_line: hex(0x2a313c),
+    cpu_box: hex(0x56b4e9),
+    mem_box: hex(0xc9a227),
+    net_box: hex(0x4f7fd0),
+    proc_box: hex(0xcc79a7),
+    temp: g3(0x3d8fd1, 0xf0e442, 0xe8700a),
+    cpu: g3(0x3d8fd1, 0xf0e442, 0xe8700a),
+    free: g3(0x1d4e6b, 0x56b4e9, 0xa8dcff),
+    cached: g3(0x2c3a8c, 0x5e78e6, 0xaab8ff),
+    available: g3(0x6b5314, 0xd9b83a, 0xf0e442),
+    used: g3(0x6b3408, 0xe8700a, 0xffa352),
+    download: g3(0x1d4e6b, 0x3d8fd1, 0xa8dcff),
+    upload: g3(0x6b3408, 0xe8700a, 0xffc078),
+    process: g3(0x3d8fd1, 0xf0e442, 0xe8700a),
+};
+
 /// Built-in palettes, in the order the live switcher cycles them.
-pub const PRESETS: [(&str, Theme); 5] = [("default", DEFAULT_THEME), ("dark", DARK_THEME), ("light", LIGHT_THEME), ("dusk", DUSK_THEME), ("mono", MONO_THEME)];
+pub const PRESETS: [(&str, Theme); 6] =
+    [("default", DEFAULT_THEME), ("dark", DARK_THEME), ("light", LIGHT_THEME), ("dusk", DUSK_THEME), ("mono", MONO_THEME), ("colorblind", COLORBLIND_THEME)];
 
 /// A built-in palette by name (case-insensitive, so btop's "Default" too).
 pub fn preset(name: &str) -> Option<Theme> {
@@ -1682,6 +1709,26 @@ mod tests {
         assert!(lum(DARK_THEME.main_fg) > 180 && lum(DARK_THEME.main_bg) < 40);
     }
 
+    /// With red and green seen as one, low, middle and high values still
+    /// differ in `colorblind`, in lightness or in blue.
+    #[test]
+    fn the_colorblind_palette_does_not_need_red_and_green() {
+        let seen = |i: Ink| {
+            let (r, g, b) = i.rgb8();
+            let (r, g, b) = (i32::from(r), i32::from(g), i32::from(b));
+            ((r * 3 + g * 6 + b) / 10, b)
+        };
+        let t = COLORBLIND_THEME;
+        let apart = |a: Ink, b: Ink| {
+            let (a, b) = (seen(a), seen(b));
+            (a.0 - b.0).abs() + (a.1 - b.1).abs()
+        };
+        for g in [t.cpu, t.temp, t.process] {
+            assert!(apart(g.s, g.m) > 80 && apart(g.m, g.e) > 80 && apart(g.s, g.e) > 80);
+        }
+        assert!(apart(t.download.m, t.upload.m) > 80);
+    }
+
     #[test]
     fn preset_entries_resolve_and_colours_override() {
         let e = [("preset", "light")];
@@ -1716,7 +1763,7 @@ mod tests {
             assert_eq!(&resolve_theme(&cfg.theme_entries), look.theme());
             assert_eq!(resolve_auto(&cfg.theme_entries).is_some(), look.is_auto());
         }
-        assert_eq!(seen, ["dark", "light", "dusk", "mono", "auto (dark)", "default"]);
+        assert_eq!(seen, ["dark", "light", "dusk", "mono", "colorblind", "auto (dark)", "default"]);
         // a custom palette cycles to auto
         let mut custom = DARK_THEME;
         custom.hi_fg = Ink::rgb(1, 2, 3);
