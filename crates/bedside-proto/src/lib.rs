@@ -596,9 +596,13 @@ pub fn align(start: i64, end: i64, step: u32) -> (i64, i64) {
     (s, e)
 }
 
-/// Unix seconds as a [`SystemTime`] (times before 1970 too).
+/// Unix seconds as a [`SystemTime`] (times before 1970 too). A time past
+/// what the system's `SystemTime` holds (Windows: some 30,000 years, and
+/// none before 1601), which only a broken or hostile daemon sends, is
+/// [`UNIX_EPOCH`].
 pub fn system_time(t: i64) -> SystemTime {
-    if t >= 0 { UNIX_EPOCH + Duration::from_secs(t as u64) } else { UNIX_EPOCH - Duration::from_secs(t.unsigned_abs()) }
+    let d = Duration::from_secs(t.unsigned_abs());
+    if t >= 0 { UNIX_EPOCH.checked_add(d) } else { UNIX_EPOCH.checked_sub(d) }.unwrap_or(UNIX_EPOCH)
 }
 
 /// A [`SystemTime`] as Unix seconds, rounded down (towards the past).
@@ -1311,6 +1315,12 @@ mod tests {
         assert_eq!(align(5, 6, 0), (5, 6));
         for t in [-3_i64, -1, 0, 1, 1_800_000_000] {
             assert_eq!(unix_secs(system_time(t)), t);
+        }
+        // whatever a daemon sends is a time, not a panic
+        let _ = system_time(i64::MIN);
+        for t in [i64::MIN + 1, i64::MAX] {
+            let s = system_time(t);
+            assert!(unix_secs(s) == t || s == UNIX_EPOCH, "{t}");
         }
         assert_eq!(unix_secs(UNIX_EPOCH - Duration::from_millis(1500)), -2);
         assert_eq!(unix_secs(UNIX_EPOCH + Duration::from_millis(1500)), 1);
