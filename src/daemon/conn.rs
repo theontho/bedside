@@ -645,8 +645,12 @@ pub(super) fn listen_local(path: &str) -> io::Result<LocalListener> {
 pub(super) fn listen_tcp(addr: &str) -> io::Result<TcpListener> {
     let (host, port) = proto::split_host_port(addr, proto::PORT_DEFAULT);
     let ip: std::net::IpAddr = host.parse().map_err(|_| io::Error::new(ErrorKind::InvalidInput, "Resolve"))?;
+    #[cfg(windows)]
+    let l = crate::win::net::listen_tcp(&SocketAddr::new(ip, port), LISTEN_BACKLOG)?;
     // std sets SO_REUSEADDR on Unix
+    #[cfg(unix)]
     let l = TcpListener::bind(SocketAddr::new(ip, port))?;
+    #[cfg(unix)]
     set_backlog(l.as_raw_fd())?;
     l.set_nonblocking(true)?;
     Ok(l)
@@ -654,15 +658,12 @@ pub(super) fn listen_tcp(addr: &str) -> io::Result<TcpListener> {
 
 /// listen(2) again on a listening socket: Linux and macOS take the new
 /// queue length.
+#[cfg(unix)]
 fn set_backlog(fd: RawFd) -> io::Result<()> {
-    #[cfg(windows)]
-    return crate::win::net::set_backlog(fd, LISTEN_BACKLOG);
     // SAFETY: fd is a valid listening socket owned by the caller.
-    #[cfg(unix)]
     if unsafe { libc::listen(fd, LISTEN_BACKLOG) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    #[cfg(unix)]
     Ok(())
 }
 

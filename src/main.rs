@@ -96,10 +96,10 @@ usage: bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (default); -
        bedside token add NAME | list | revoke NAME        API client tokens ([api] tokens)
        bedside import-btop [--from PATH] [--theme NAME] [--dry-run]
                                                        import btop.conf + theme into config.toml
-       bedside service enable | disable | status | helper-plist [--system] [--dry-run]
+       bedside service enable | disable | status | helper-plist [--system] [--dry-run] [--allow-env]
                                                        run the daemon as a user service (or --system
                                                        headless Windows Service)
-       bedside macos-helper [--socket PATH] [--uid UID] [--gid GID]
+       bedside macos-helper [--socket PATH] [--uid UID] [--gid GID] [--allow-env]
                                                        optional read-only root helper (macOS)
 
 Every command but import-btop and macos-helper takes --config PATH, --data DIR
@@ -210,6 +210,7 @@ const OPTIONS: &[(&str, Val)] = &[
     ("--sleep-ms", Val::Num("MS", 0, 3_600_000)),
     ("--uid", Val::Num("UID", 0, U32)),
     ("--gid", Val::Num("GID", 0, U32)),
+    ("--allow-env", Val::Flag),
 ];
 
 /// A command's table: its own options, whether it also takes the common
@@ -245,9 +246,9 @@ const COMMANDS: &[Cmd] = &[
     cmd("fsck", false, &[], 0),
     cmd("connect", false, &["--stdio"], 0),
     cmd("token", false, &[], 2),
-    cmd("service", false, &["--dry-run", "--system"], 1),
+    cmd("service", false, &["--dry-run", "--system", "--allow-env"], 1),
     Cmd { name: "import-btop", common: false, host: false, own: &["--config", "--from", "--theme", "--dry-run"], args: 0 },
-    Cmd { name: "macos-helper", common: false, host: false, own: &["--socket", "--uid", "--gid"], args: 0 },
+    Cmd { name: "macos-helper", common: false, host: false, own: &["--socket", "--uid", "--gid", "--allow-env"], args: 0 },
     // development
     cmd("bench-sample", false, &["-n", "--sleep-ms"], 0),
     cmd("chunk-stats", false, &[], 1),
@@ -445,7 +446,7 @@ fn main() {
         sys::stamp_logs();
         let uid = args.opt("--uid").and_then(|v| v.parse::<u32>().ok());
         let gid = args.opt("--gid").and_then(|v| v.parse::<u32>().ok());
-        if let Err(e) = macos_helper::run(args.opt("--socket"), uid, gid) {
+        if let Err(e) = macos_helper::run(args.opt("--socket"), uid, gid, args.flag("--allow-env")) {
             fail(e);
         }
         return;
@@ -571,6 +572,7 @@ fn main() {
             service::Opts {
                 dry_run: args.flag("--dry-run"),
                 system: args.flag("--system"),
+                allow_env: args.flag("--allow-env"),
                 config: args.opt("--config").map(str::to_string),
                 data: args.opt("--data").map(str::to_string),
                 socket: args.opt("--socket").map(str::to_string),
@@ -717,6 +719,8 @@ mod tests {
             "daemon --windows-service",
             "macos-helper --socket /var/run/bedside-helper.sock --gid 20",
             "macos-helper --uid 501 --gid 20",
+            "macos-helper --uid 501 --allow-env",
+            "service helper-plist --allow-env",
             "bench-sample -n 3",
             "bench-sample -n 20 --sleep-ms 100",
             "chunk-stats F",

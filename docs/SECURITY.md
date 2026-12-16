@@ -3,10 +3,13 @@
 bedside's daemon serves read-only data to three kinds of client: processes
 of your own user through the local socket, other machines through an
 optional TCP listener that needs a token, and anyone who can run
-`bedside connect --stdio` over SSH as you. No request names a file or
-writes data (`reload`, which re-reads the daemon's own config file, is
-refused over TCP), and it runs without root (the optional root helpers
-are narrow and read-only; INSTALL.md).
+`bedside connect --stdio` over SSH as you. No request names a file, and
+only one writes: the storage settings (`u`, what `bedside storage --target`
+and the TUI's storage page send) go into `[retention]` and `[budget]` of the
+daemon's own config file, and so decide how much history is kept. It and
+`reload`, which re-reads that file, are for local clients, `connect
+--stdio` included, and refused over TCP. The daemon runs without root (the
+optional root helpers are narrow and read-only; INSTALL.md).
 
 ## The local socket
 
@@ -177,9 +180,9 @@ encrypts the traffic. It ends when the client closes its end.
   connecting. An authenticated client that sends many requests takes turns
   with the others and does not hold up the samples, but a single expensive
   query is answered whole: it is trusted not to send those all the time.
-- **What it serves.** The API is read-only: no request names a file or
-  writes data; `reload` re-reads the daemon's own config file and is
-  refused over TCP. Process command lines (`proc_args`) and the
+- **What it serves.** Over TCP the API is read-only: no request names a
+  file or writes data; `reload` and the storage settings are refused.
+  Process command lines (`proc_args`) and the
   environment variables a listening-sockets request names (`proc_env`)
   go by default (`"auto"`) to local clients and to TCP clients that
   authenticated with a token (so over an [encrypted](#encryption)
@@ -192,8 +195,16 @@ encrypts the traffic. It ends when the client closes its end.
   and `"all"` sends them to every client, in the clear too, as the owner's
   explicit choice; even then environments never go to a client of
   `auth = "off"`. docs/CONFIG.md has the table. The macOS root helper
-  reads environments only for processes of the user that asks it (any for
-  root).
+  reads no environments unless it was set up with `--allow-env`, and then
+  only of processes that are wholly (effective, real and saved user) those
+  of the user that asks it (any for root): macOS keeps even your own
+  processes' environments from your other programs, and that option ends
+  it for any program that runs as you.
+- **What runs as root.** The macOS helper serves only from a program that
+  nobody but root can replace: the file and every directory above it must
+  belong to root and not be writable by others. `bedside service
+  helper-plist` says how to install such a copy. Its socket is mode 0600
+  and serves the one user named in the plist.
 - **Files.** The daemon's log file is mode 0600, like its data. Without
   `HOME` the daemon does not start on paths in /tmp, where anybody could
   have put a config; it warns when others can write to its config or data

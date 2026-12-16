@@ -745,9 +745,10 @@ proto  addr  port  pid  ppid  uid  name  args  env
   that `"all"` still sends none to a client of `auth = "off"`. Linux reads `/proc/<pid>/environ`
   (another user's only as root). macOS (`KERN_PROCARGS2`) gives an
   unprivileged process only its own environment, so without the root
-  helper only the daemon's own row has one; the helper (its `E` query)
-  reads them for processes of the user that asks it, the daemon's, and
-  for every process only when the daemon runs as root. Windows: not read
+  helper only the daemon's own row has one; a helper set up with
+  `--allow-env` (its `E` query) reads them for processes of the user that
+  asks it, the daemon's, and for every process only when the daemon runs
+  as root. Windows: not read
   (`env=unsupported`).
 
 More columns may be appended; clients must ignore them.
@@ -1113,11 +1114,12 @@ else `(measured parts + baseline_watts) / psu_efficiency`, where parts are
 stdout, one line each way:
 
 - `m\n` (v2 multi-zone request) → `v2 <kind>:<energy_uj>:<max_uj> ...\n`,
-  with one token per opened counter (`kind` is `pkg`, `core`, `dram` or `psys`;
-  `-` for an unavailable value; `0` when `max_energy_range_uj` is absent;
-  `v2 -\n` when no counter opened);
-- `z\n` (legacy 4-field request) → `<pkg_uj> <child_uj> <pkg_max_uj>
-  <child_max_uj>\n`, `-` for an unavailable field;
+  with one token per counter found (`kind` is `pkg`, `core`, `dram` or `psys`;
+  `-` for an unavailable value, also of a counter that could not be opened,
+  so a sum over several never looks complete without it; `0` when
+  `max_energy_range_uj` is absent; `v2 -\n` when no counter was found);
+- any other line, such as `z\n` (legacy 4-field request) → `<pkg_uj>
+  <child_uj> <pkg_max_uj> <child_max_uj>\n`, `-` for an unavailable field;
 - it exits at EOF.
 
 The helper discovers all `intel-rapl:<N>` and `intel-rapl:<N>:<M>` powercap

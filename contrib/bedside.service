@@ -1,7 +1,8 @@
 [Unit]
 Description=bedside system stats daemon
-After=network-online.target
 
+# No NoNewPrivileges= here, nor the sandbox settings that imply it: it would
+# take away the file capability bedside-rapl reads the CPU's energy with.
 [Service]
 ExecStart=%h/.local/bin/bedside daemon
 Restart=always
@@ -9,6 +10,8 @@ RestartSec=5
 Nice=5
 CPUWeight=20
 IOWeight=10
+UMask=0077
+LimitCORE=0
 
 [Install]
 WantedBy=default.target

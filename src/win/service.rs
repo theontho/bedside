@@ -11,6 +11,7 @@ use super::ffi::*;
 use crate::config::Config;
 use std::ffi::c_void;
 use std::io;
+use std::path::Path;
 use std::ptr::null_mut;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -99,4 +100,88 @@ pub fn run_service(cfg: &Config) -> io::Result<()> {
         return Err(io::Error::from_raw_os_error(code as i32));
     }
     Ok(())
+}
+
+/// Call [`crate::daemon::request_stop`] when somebody (`bedside service`)
+/// sets the event `name`. The scheduled task's daemon has no console and no
+/// service manager to tell it, and ending the task ends the process.
+pub fn stop_on_event(name: &str) {
+    let w = super::wide(name);
+    // SAFETY: w is NUL-terminated; default access (this user, the system).
+    let h = unsafe { CreateEventW(null_mut(), 1, 0, w.as_ptr()) };
+    // SAFETY: no arguments.
+    if h.is_null() || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        // somebody else's event is not one to obey
+        return;
+    }
+    let h = h as usize;
+    let _ = std::thread::Builder::new().name("stop-event".into()).spawn(move || {
+        // SAFETY: h stays open for the life of the process.
+        if unsafe { WaitForSingleObject(h as HANDLE, INFINITE) } == 0 {
+            crate::daemon::request_stop();
+        }
+    });
+}
+
+/// Ask the daemon that waits for the event `name` to stop, then wait up to
+/// 10 s until it lets go of its `lock` file. Without one (none runs, or an
+/// older bedside does), returns at once.
+pub fn stop_daemon(name: &str, lock: &Path) {
+    use std::os::windows::fs::OpenOptionsExt;
+    let w = super::wide(name);
+    // SAFETY: w is NUL-terminated.
+    let h = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, w.as_ptr()) };
+    if h.is_null() {
+        return;
+    }
+    // SAFETY: h is an event we opened; not used after.
+    unsafe {
+        SetEvent(h);
+        CloseHandle(h);
+    }
+    for _ in 0..50 {
+        // (32: a sharing violation, it is still held)
+        if std::fs::OpenOptions::new().read(true).share_mode(0).open(lock).err().and_then(|e| e.raw_os_error()) != Some(32) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+/// Fails when `p` exists and is a link, or belongs to anyone but the
+/// administrators or the system: its owner could give itself access to a
+/// service's files again whatever access is set on them.
+pub fn check_owner(p: &Path) -> io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let refuse = |why: String| {
+        crate::elog!("{}: {why}", p.display());
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "UnsafeSystemDataPath"))
+    };
+    let m = match std::fs::symlink_metadata(p) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return refuse("is a link; remove it and run this again".into());
+    }
+    let w = super::wide(p.as_os_str());
+    let (mut owner, mut sd) = (null_mut(), null_mut());
+    // SAFETY: w is NUL-terminated; owner and sd are valid out-pointers.
+    let r = unsafe { GetNamedSecurityInfoW(w.as_ptr(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &mut owner, null_mut(), null_mut(), null_mut(), &mut sd) };
+    if r != 0 {
+        return Err(io::Error::from_raw_os_error(r as i32));
+    }
+    let sid = super::procs::sid_string(owner);
+    // SAFETY: allocated by GetNamedSecurityInfoW.
+    unsafe { LocalFree(sd) };
+    match sid.as_deref() {
+        Some("S-1-5-32-544" | "S-1-5-18") => Ok(()),
+        s => refuse(format!(
+            "belongs to {}, not to the administrators; if you made it, look at what is in it, then: icacls \"{}\" /setowner *S-1-5-32-544",
+            s.unwrap_or("an unknown user"),
+            p.display()
+        )),
+    }
 }

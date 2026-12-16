@@ -30,10 +30,11 @@ bedside connect --stdio                           the local daemon's protocol on
 bedside token add NAME | list | revoke NAME       API client tokens (docs/SECURITY.md)
 bedside import-btop [--from PATH] [--theme T] [--dry-run]
                                                   import btop.conf + theme into config.toml
-bedside service enable | disable | status | helper-plist [--system] [--dry-run]
+bedside service enable | disable | status | helper-plist [--system] [--dry-run] [--allow-env]
                                                   the daemon as a user service (or --system for
                                                   a headless Windows Service)
-bedside macos-helper [--socket P] [--uid U] [--gid G]   optional read-only root helper (macOS)
+bedside macos-helper [--socket P] [--uid U] [--gid G] [--allow-env]
+                                                  optional read-only root helper (macOS)
 ```
 
 Every command except `import-btop` and `macos-helper` also accepts
@@ -165,7 +166,7 @@ in a loop:
   where they could not be read; values percent-encode `%`, spaces and
   control characters): from a local daemon, or over TCP from one whose
   `[api] proc_env` allows it (by default: with a token; docs/CONFIG.md); on
-  macOS only for the daemon's own process unless the root helper runs,
+  macOS only for the daemon's own process unless the root helper runs with `--allow-env`,
   and then for its user's processes; not on Windows.
 
 Add `--host NAME` to ask another machine's daemon. Running the daemon is

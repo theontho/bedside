@@ -626,6 +626,31 @@ unsafe extern "system" {
     pub fn GetLengthSid(sid: *mut c_void) -> u32;
     pub fn LookupAccountSidW(sys: *const u16, sid: *mut c_void, name: *mut u16, name_n: *mut u32, dom: *mut u16, dom_n: *mut u32, use_: *mut u32) -> BOOL;
     pub fn GetUserNameW(buf: *mut u16, n: *mut u32) -> BOOL;
+    /// an error code (0: done); `sd` is LocalAlloc'd, `owner` points into it
+    pub fn GetNamedSecurityInfoW(
+        name: *const u16,
+        kind: u32,
+        info: u32,
+        owner: *mut *mut c_void,
+        group: *mut *mut c_void,
+        dacl: *mut *mut c_void,
+        sacl: *mut *mut c_void,
+        sd: *mut *mut c_void,
+    ) -> u32;
+}
+
+/// SE_OBJECT_TYPE: a file or directory
+pub const SE_FILE_OBJECT: u32 = 1;
+pub const OWNER_SECURITY_INFORMATION: u32 = 1;
+pub const EVENT_MODIFY_STATE: u32 = 2;
+pub const INFINITE: u32 = u32::MAX;
+pub const ERROR_ALREADY_EXISTS: u32 = 183;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    pub fn CreateEventW(attrs: *mut c_void, manual: BOOL, initial: BOOL, name: *const u16) -> HANDLE;
+    pub fn OpenEventW(access: u32, inherit: BOOL, name: *const u16) -> HANDLE;
+    pub fn SetEvent(h: HANDLE) -> BOOL;
 }
 
 #[link(name = "ntdll")]

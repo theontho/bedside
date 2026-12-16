@@ -3,7 +3,8 @@
 //! `bedside daemon` (same narrow pattern as Linux's `bedside-rapl`).
 //!
 //! When running, the helper listens on `/var/run/bedside-helper.sock` (mode
-//! `0660`, verified via `getpeereid`) and serves only these read-only queries:
+//! `0600`, the peer's user verified via `getpeereid`) and serves only these
+//! read-only queries:
 //! - `V\n` -> version/health check (`ok 2\n\n`, [`HELPER_VERSION`]); the
 //!   client asks once per connection and treats a helper of another
 //!   version as absent
@@ -34,6 +35,28 @@ pub const HELPER_VERSION: u32 = 2;
 pub const MAX_META_PIDS: usize = 500;
 /// Longest answer the client reads.
 const MAX_RESP: usize = 2 << 20;
+
+/// Whether nobody but root can change the program at `bin` or put another in
+/// its place: the file, every directory above it, and the same of what the
+/// path resolves to belong to root and are not writable by a group or
+/// everyone. Err says which is not. (What root runs from anywhere else, any
+/// process of the user who can write there can replace.)
+#[cfg(unix)]
+pub fn check_root_owned(bin: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let real = std::fs::canonicalize(bin).map_err(|e| format!("{}: {e}", bin.display()))?;
+    for p in bin.ancestors().chain(real.ancestors()).filter(|p| !p.as_os_str().is_empty()) {
+        let m = std::fs::symlink_metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        if m.uid() != 0 {
+            return Err(format!("{} belongs to uid {}, not root", p.display(), m.uid()));
+        }
+        // (a symbolic link's own mode means nothing)
+        if m.mode() & 0o022 != 0 && !m.is_symlink() {
+            return Err(format!("{} can be written by others than root (mode {:o})", p.display(), m.mode() & 0o7777));
+        }
+    }
+    Ok(())
+}
 
 /// Resolve the helper socket path (`BEDSIDE_HELPER_SOCK` or `DEFAULT_SOCK`).
 pub fn socket_path() -> String {
@@ -124,6 +147,27 @@ pub fn format_env_row(out: &mut String, pid: i32, env: &[(String, String)]) {
     let _ = write!(out, "{pid}\t");
     bedside_proto::listening::write_env(out, env);
     out.push('\n');
+}
+
+/// The pids of a request's comma-separated list: at most `max`, none that
+/// is not a process.
+fn parse_pids(list: &str, max: usize) -> Vec<i32> {
+    list.split(',').take(max).filter_map(|t| t.trim().parse().ok()).filter(|&p| p > 0).collect()
+}
+
+/// An `M` request after its letter: whether command lines are wanted, the
+/// pids.
+pub fn parse_meta_request(rest: &str) -> (bool, Vec<i32>) {
+    let (args, pids) = rest.split_once(' ').unwrap_or((rest, ""));
+    (args == "1", parse_pids(pids, MAX_META_PIDS))
+}
+
+/// An `E` request after its letter: the pids, the variables' names.
+pub fn parse_env_request(rest: &str) -> (Vec<i32>, Vec<String>) {
+    use bedside_proto::listening::{MAX_ENV_NAMES, valid_env_name};
+    let mut parts = rest.split(' ');
+    let pids = parse_pids(parts.next().unwrap_or(""), MAX_ENV_PIDS);
+    (pids, parts.filter(|n| valid_env_name(n)).take(MAX_ENV_NAMES).map(str::to_string).collect())
 }
 
 /// Environment variables by pid (the `E` answer).
@@ -338,8 +382,9 @@ mod imp {
                             self.version_logged = true;
                             let v = v.map_or("no".to_string(), |v| v.to_string());
                             crate::elog!(
-                                "macOS helper at {}: {v} version, not {HELPER_VERSION}; not used (restart it on this bedside: sudo launchctl kickstart -k system/{})",
+                                "macOS helper at {}: {v} version, not {HELPER_VERSION}; not used (copy this bedside over {}, then: sudo launchctl kickstart -k system/{})",
                                 self.path,
+                                crate::service::HELPER_BIN,
                                 crate::service::HELPER_LABEL
                             );
                         }
@@ -358,7 +403,9 @@ mod imp {
         }
 
         /// Send one request line and read response lines up to the empty line `\n\n`
-        /// (or a single `\n` for an empty body).
+        /// (or a single `\n` for an empty body). `timeout_ms` bounds each
+        /// wait for more of the answer, twice that the whole of it: one that
+        /// trickles in must not hold up the caller (the sampling thread).
         fn call(&mut self, req: &[u8], timeout_ms: u64) -> Option<String> {
             for attempt in 0..2 {
                 if !self.ensure_conn(timeout_ms) {
@@ -380,7 +427,13 @@ mod imp {
                 }
                 self.buf.clear();
                 let mut tmp = [0u8; 8192];
+                let until = sys::mono_ns() + 2 * timeout_ms * 1_000_000;
                 let ok = loop {
+                    if sys::mono_ns() >= until {
+                        self.stream = None;
+                        self.active = false;
+                        return None;
+                    }
                     match s.read(&mut tmp) {
                         Ok(0) => break false,
                         Ok(n) => {
@@ -469,7 +522,11 @@ mod imp {
         s.write_all(b"V\n").map_err(|_| ())?;
         let mut buf = Vec::new();
         let mut tmp = [0u8; 64];
+        let until = sys::mono_ns() + 2 * timeout_ms * 1_000_000;
         while !buf.ends_with(b"\n\n") && buf != b"\n" && buf.len() < 256 {
+            if sys::mono_ns() >= until {
+                return Err(());
+            }
             match s.read(&mut tmp) {
                 Ok(0) => break,
                 Ok(n) => buf.extend_from_slice(&tmp[..n]),
@@ -585,11 +642,31 @@ mod imp {
         wifi_cache: std::sync::Arc<std::sync::Mutex<WifiInfo>>,
         /// a `wdutil` run is in progress
         wifi_running: std::sync::Arc<AtomicBool>,
+        /// `E` is answered (`--allow-env`)
+        env: bool,
+    }
+
+    /// The effective, real and saved user of `pid`.
+    fn uids(pid: i32) -> Option<[u32; 3]> {
+        let mut si = d::BsdShortInfo::default();
+        let sz = std::mem::size_of::<d::BsdShortInfo>() as i32;
+        // SAFETY: si is a proc_bsdshortinfo-sized buffer.
+        let n = unsafe { d::proc_pidinfo(pid, 13, 0, (&mut si as *mut d::BsdShortInfo).cast(), sz) };
+        (n == sz).then_some([si.uid, si.ruid, si.svuid])
+    }
+
+    /// Whether `peer` may read the environment of a process of these users:
+    /// all of them are the peer (a set-uid program run by another user, or
+    /// one that has put its privileges aside, is not only the peer's), or
+    /// the peer is root.
+    pub(super) fn env_allowed(uids: [u32; 3], peer: u32) -> bool {
+        peer == 0 || uids == [peer; 3]
     }
 
     impl HelperState {
-        fn new() -> Self {
+        fn new(env: bool) -> Self {
             HelperState {
+                env,
                 rusage: crate::rusage::RusageReader::new(),
                 pids: Vec::with_capacity(1024),
                 args_buf: Vec::new(),
@@ -657,14 +734,8 @@ mod imp {
         }
 
         fn handle_meta(&mut self, rest: &str, out: &mut String) {
-            let mut parts = rest.splitn(2, ' ');
-            let want_args = parts.next() == Some("1");
-            let pid_list = parts.next().unwrap_or("");
-            for tok in pid_list.split(',').take(MAX_META_PIDS) {
-                let Ok(pid) = tok.trim().parse::<i32>() else { continue };
-                if pid <= 0 {
-                    continue;
-                }
+            let (want_args, pids) = parse_meta_request(rest);
+            for pid in pids {
                 let m = crate::procs::mac_meta(pid, want_args.then_some(&mut self.args_buf));
                 if m.ids.is_none() && m.name.is_empty() {
                     continue;
@@ -677,30 +748,28 @@ mod imp {
         /// `E pids NAME...`: the named variables of each process the peer
         /// may see: its own user's (which the kernel no longer shows it
         /// unprivileged), every process's for root. Another user's
-        /// environment can hold secrets that user's `ps` never showed.
+        /// environment can hold secrets that user's `ps` never showed, and
+        /// the user's own are kept from its other programs by the system,
+        /// so only a helper started with `--allow-env` answers.
         fn handle_env(&mut self, rest: &str, peer: u32, out: &mut String) {
-            let mut parts = rest.split(' ');
-            let pid_list = parts.next().unwrap_or("");
-            let names: Vec<String> =
-                parts.filter(|n| bedside_proto::listening::valid_env_name(n)).take(bedside_proto::listening::MAX_ENV_NAMES).map(str::to_string).collect();
+            if !self.env {
+                out.push_str("err environments are off (--allow-env)\n");
+                return;
+            }
+            let (pids, names) = parse_env_request(rest);
             if names.is_empty() {
                 return;
             }
-            for tok in pid_list.split(',').take(MAX_ENV_PIDS) {
-                let Ok(pid) = tok.trim().parse::<i32>() else { continue };
-                if pid <= 0 {
-                    continue;
-                }
+            for pid in pids {
                 // who owns which incarnation of the pid, before and after
                 // the read: a pid reused (or a process that changed its
                 // user) in between gets nothing
-                let who = |pid: i32| -> Option<(u32, i64)> {
-                    let uid = crate::procs::mac_meta(pid, None).ids?.0;
+                let who = |pid: i32| -> Option<([u32; 3], i64)> {
                     let k = crate::procs::kinfo(pid).filter(|k| k.pid == pid)?;
-                    Some((uid, k.start_ms))
+                    Some((uids(pid)?, k.start_ms))
                 };
                 let Some(before) = who(pid) else { continue };
-                if peer != 0 && before.0 != peer {
+                if !env_allowed(before.0, peer) {
                     continue;
                 }
                 let env = crate::procs::mac_env(pid, &mut self.args_buf, &names);
@@ -812,8 +881,18 @@ mod imp {
         revents: libc::c_short,
     }
 
+    impl ClientSlot {
+        /// A whole request waits in `buf`.
+        fn has_line(&self) -> bool {
+            self.buf.contains(&b'\n')
+        }
+    }
+
+    /// Most clients at once.
+    pub(super) const MAX_CLIENTS: usize = 8;
+
     /// Run the read-only helper loop until SIGTERM/SIGINT (or `stop` flag in tests).
-    pub fn serve(sock_path: &str, allow_uid: Option<u32>, allow_gid: Option<u32>, stop: Option<&AtomicBool>) -> io::Result<()> {
+    pub fn serve(sock_path: &str, allow_uid: Option<u32>, allow_gid: Option<u32>, env: bool, stop: Option<&AtomicBool>) -> io::Result<()> {
         let path = Path::new(sock_path);
         remove_stale_socket(path)?;
         let listener = UnixListener::bind(path)?;
@@ -840,7 +919,7 @@ mod imp {
                 libc::signal(libc::SIGPIPE, libc::SIG_IGN);
             }
         }
-        let mut state = HelperState::new();
+        let mut state = HelperState::new(env);
         let mut clients: Vec<ClientSlot> = Vec::with_capacity(8);
         let mut out = String::with_capacity(64 * 1024);
         let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(10);
@@ -856,7 +935,7 @@ mod imp {
                 pfds.push(libc::pollfd { fd: c.stream.as_raw_fd(), events: libc::POLLIN, revents: 0 });
             }
             // SAFETY: pfds is a contiguous array of valid pollfds.
-            let r = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 250) };
+            let r = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, if clients.iter().any(ClientSlot::has_line) { 0 } else { 250 }) };
             if r < 0 {
                 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                     continue;
@@ -877,8 +956,11 @@ mod imp {
                     };
                     let _ = s.set_nonblocking(true);
                     let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
-                    if clients.len() >= 8 {
-                        clients.remove(0);
+                    // the one quiet for longest makes room
+                    if clients.len() >= MAX_CLIENTS
+                        && let Some((i, _)) = clients.iter().enumerate().min_by_key(|(_, c)| c.last_ns)
+                    {
+                        clients.remove(i);
                     }
                     clients.push(ClientSlot { stream: s, buf: Vec::with_capacity(256), last_ns: now, uid, revents: 0 });
                 }
@@ -887,29 +969,29 @@ mod imp {
             while i < clients.len() {
                 let rev = clients[i].revents;
                 let mut drop_it = (rev & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 || now.saturating_sub(clients[i].last_ns) > 60_000_000_000;
-                if (rev & libc::POLLIN) != 0 {
-                    match clients[i].stream.read(&mut tmp) {
+                let c = &mut clients[i];
+                if !drop_it && (rev & libc::POLLIN) != 0 && !c.has_line() {
+                    match c.stream.read(&mut tmp) {
                         Ok(0) => drop_it = true,
                         Ok(n) => {
-                            clients[i].last_ns = now;
-                            clients[i].buf.extend_from_slice(&tmp[..n]);
-                            if clients[i].buf.len() > 8192 {
-                                drop_it = true;
-                            }
-                            while !drop_it && let Some(nl) = clients[i].buf.iter().position(|&b| b == b'\n') {
-                                let line = String::from_utf8_lossy(&clients[i].buf[..=nl]).into_owned();
-                                clients[i].buf.drain(..=nl);
-                                state.handle(&line, clients[i].uid, &mut out);
-                                let _ = clients[i].stream.set_nonblocking(false);
-                                if clients[i].stream.write_all(out.as_bytes()).is_err() {
-                                    drop_it = true;
-                                }
-                                let _ = clients[i].stream.set_nonblocking(true);
-                            }
+                            c.last_ns = now;
+                            c.buf.extend_from_slice(&tmp[..n]);
+                            drop_it = c.buf.len() > 8192 && !c.has_line();
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted => {}
                         Err(_) => drop_it = true,
                     }
+                }
+                // one request a round, so a client that sends many at once
+                // takes turns with the others
+                if !drop_it && let Some(nl) = c.buf.iter().position(|&b| b == b'\n') {
+                    let line = String::from_utf8_lossy(&c.buf[..=nl]).into_owned();
+                    c.buf.drain(..=nl);
+                    c.last_ns = now;
+                    state.handle(&line, c.uid, &mut out);
+                    let _ = c.stream.set_nonblocking(false);
+                    drop_it = c.stream.write_all(out.as_bytes()).is_err();
+                    let _ = c.stream.set_nonblocking(true);
                 }
                 if drop_it {
                     clients.swap_remove(i);
@@ -922,8 +1004,21 @@ mod imp {
         Ok(())
     }
 
-    pub fn run(sock_path: Option<&str>, allow_uid: Option<u32>, allow_gid: Option<u32>) -> io::Result<()> {
-        serve(sock_path.unwrap_or(DEFAULT_SOCK), allow_uid, allow_gid, None)
+    pub fn run(sock_path: Option<&str>, allow_uid: Option<u32>, allow_gid: Option<u32>, env: bool) -> io::Result<()> {
+        // SAFETY: geteuid cannot fail.
+        if unsafe { libc::geteuid() } == 0
+            && let Err(e) = std::env::current_exe().map_err(|e| e.to_string()).and_then(|p| check_root_owned(&p))
+        {
+            let e = format!("not serving as root from a program others can replace: {e}; see `bedside service helper-plist`");
+            if !io::IsTerminal::is_terminal(&io::stderr()) {
+                // launchd starts it again at once: say so once an hour, not
+                // every ten seconds
+                crate::elog!("macos-helper: {e}");
+                std::thread::sleep(Duration::from_secs(3600));
+            }
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, e));
+        }
+        serve(sock_path.unwrap_or(DEFAULT_SOCK), allow_uid, allow_gid, env, None)
     }
 }
 
@@ -933,7 +1028,7 @@ pub use imp::serve;
 pub use imp::{Client, WifiPoller, probe_default, probe_path, run};
 
 #[cfg(not(target_os = "macos"))]
-pub fn run(_sock_path: Option<&str>, _allow_uid: Option<u32>, _allow_gid: Option<u32>) -> std::io::Result<()> {
+pub fn run(_sock_path: Option<&str>, _allow_uid: Option<u32>, _allow_gid: Option<u32>, _env: bool) -> std::io::Result<()> {
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "macos-helper is only supported on macOS"))
 }
 
@@ -1027,7 +1122,7 @@ BLUETOOTH
         // SAFETY: getuid cannot fail.
         let my_uid = unsafe { libc::getuid() };
         let h = std::thread::spawn(move || {
-            let _ = serve(&sock_bg, Some(my_uid), None, Some(&stop_bg));
+            let _ = serve(&sock_bg, Some(my_uid), None, true, Some(&stop_bg));
         });
         // Wait briefly for socket bind
         let mut ok = false;
@@ -1065,6 +1160,139 @@ BLUETOOTH
 
         stop.store(true, Ordering::Relaxed);
         let _ = h.join();
+    }
+
+    /// A helper on a scratch socket, stopped when dropped.
+    #[cfg(target_os = "macos")]
+    struct Scratch {
+        sock: String,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+        _dir: crate::store::TmpDir,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Scratch {
+        fn new(tag: &str, env: bool) -> Scratch {
+            let dir = crate::store::TmpDir::new(tag);
+            let sock = dir.0.join("h.sock").to_string_lossy().into_owned();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (path, flag) = (sock.clone(), stop.clone());
+            // SAFETY: getuid cannot fail.
+            let uid = unsafe { libc::getuid() };
+            let thread = std::thread::spawn(move || serve(&path, Some(uid), None, env, Some(&flag)).unwrap());
+            for _ in 0..200 {
+                if probe_path(&sock) {
+                    return Scratch { sock, stop, thread: Some(thread), _dir: dir };
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            panic!("no helper");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = self.thread.take().unwrap().join();
+        }
+    }
+
+    /// Environments only when the helper was started with them on, and only
+    /// of processes that are the peer's in every way.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn environments_are_opt_in_and_for_the_same_user_only() {
+        let h = Scratch::new("hlpe", false);
+        let mut cl = Client::new(h.sock.clone());
+        assert_eq!(cl.env(&[std::process::id() as i32], &["PATH".to_string()]), None);
+        assert!(cl.ping(), "the other queries are answered");
+        use imp::env_allowed;
+        assert!(env_allowed([501; 3], 501));
+        for uids in [[0, 501, 0], [501, 501, 0], [501, 502, 501], [502; 3], [0; 3]] {
+            assert!(!env_allowed(uids, 501), "{uids:?}");
+            assert!(env_allowed(uids, 0));
+        }
+    }
+
+    /// Regression: a ninth client pushed out the first one, usually the
+    /// daemon, however busy it was. And a client that sends many requests at
+    /// once gets every answer, taking turns with the others.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn busy_clients_stay_and_take_turns() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::UnixStream;
+        let h = Scratch::new("hlpb", false);
+        let answer = format!("ok {HELPER_VERSION}\n\n").into_bytes();
+        let ask = |s: &mut UnixStream, n: usize| -> bool {
+            // (fails on a socket the helper has closed)
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(20)));
+            let mut got = vec![0u8; answer.len() * n];
+            s.write_all(&b"V\n".repeat(n)).is_ok() && s.read_exact(&mut got).is_ok() && got == answer.repeat(n)
+        };
+        let mut first = UnixStream::connect(&h.sock).unwrap();
+        assert!(ask(&mut first, 1));
+        let mut others = Vec::new();
+        for _ in 0..3 * imp::MAX_CLIENTS {
+            let mut s = UnixStream::connect(&h.sock).unwrap();
+            assert!(ask(&mut s, 1));
+            others.push(s);
+            assert!(ask(&mut first, 1), "the busy client was dropped for a new one");
+        }
+        assert!(!ask(&mut others[0], 1), "the quiet ones make room");
+        assert!(ask(&mut first, 500));
+    }
+
+    /// Regression: each read had its own timeout, so an answer that trickled
+    /// in held up the daemon's sampling thread for as long as it went on.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_answer_that_trickles_in_is_given_up() {
+        use std::io::{Read as _, Write as _};
+        let dir = crate::store::TmpDir::new("hlpt");
+        let sock = dir.0.join("h.sock");
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let h = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut b = [0u8; 16];
+            let _ = c.read(&mut b);
+            let _ = c.write_all(format!("ok {HELPER_VERSION}\n\n").as_bytes());
+            let _ = c.read(&mut b);
+            for _ in 0..60 {
+                if c.write_all(b"x").is_err() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+        let mut cl = Client::new(sock.to_string_lossy().into_owned());
+        let t = std::time::Instant::now();
+        assert_eq!(cl.procs(), None);
+        assert!(!cl.is_active());
+        assert!(t.elapsed() < std::time::Duration::from_secs(4), "{:?}", t.elapsed());
+        let _ = h.join();
+    }
+
+    /// Root runs the helper only from where nobody else can put another
+    /// program.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_root_owned_program_is_trusted() {
+        use std::path::Path;
+        assert_eq!(check_root_owned(Path::new("/bin/ls")), Ok(()));
+        let dir = crate::store::TmpDir::new("hlpo");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let bin = dir.0.join("bedside");
+        std::fs::write(&bin, "").unwrap();
+        // (run as root, the directory above is one that everyone can write)
+        assert!(check_root_owned(&bin).is_err());
+        assert!(check_root_owned(&dir.0.join("missing")).is_err());
+        // a root-owned program reached through a link somebody else owns
+        let link = dir.0.join("link");
+        std::os::unix::fs::symlink("/bin/ls", &link).unwrap();
+        assert!(check_root_owned(&link).is_err());
     }
 
     /// A helper slow to answer `W` (it runs `wdutil`) never holds up the

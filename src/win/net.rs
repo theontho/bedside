@@ -3,9 +3,8 @@
 //! to the daemon (bridged to a socket, so the loops wait on sockets only)
 //! are bedside-client's (`bedside_client::transport`).
 use super::ffi::*;
-use crate::sys::RawFd;
 use std::io;
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::windows::io::FromRawSocket;
 
 fn startup() {
@@ -35,24 +34,12 @@ fn set_nonblocking(s: SOCKET, nb: bool) -> io::Result<()> {
     if unsafe { ioctlsocket(s, FIONBIO, &mut v) } != 0 { Err(last_err()) } else { Ok(()) }
 }
 
-/// listen() again with a shorter queue (Windows takes the new length while
-/// nothing is queued, as Linux and macOS do).
-pub fn set_backlog(fd: RawFd, n: i32) -> io::Result<()> {
-    // SAFETY: fd is a listening socket owned by the caller.
-    if unsafe { listen(fd as SOCKET, n) } != 0 { Err(last_err()) } else { Ok(()) }
-}
-
-/// Start a non-blocking TCP connect: (socket, connected already).
-pub fn connect_nonblocking(sa: &SocketAddr) -> io::Result<(TcpStream, bool)> {
-    let s = new_socket(if sa.is_ipv4() { AF_INET } else { AF_INET6 })?;
-    // SAFETY: s is a fresh socket we own.
-    let st = unsafe { TcpStream::from_raw_socket(s as u64) };
-    set_nonblocking(s, true)?;
-    let r = match sa {
+/// `call` with `sa` as the sockaddr it takes.
+fn with_sockaddr(sa: &SocketAddr, call: impl FnOnce(*const std::ffi::c_void, i32) -> i32) -> i32 {
+    match sa {
         SocketAddr::V4(a) => {
             let s4 = sockaddr_in { sin_family: AF_INET as u16, sin_port: a.port().to_be(), sin_addr: a.ip().octets(), sin_zero: [0; 8] };
-            // SAFETY: s4 is a valid sockaddr_in.
-            unsafe { connect(s, (&s4 as *const sockaddr_in).cast(), std::mem::size_of::<sockaddr_in>() as i32) }
+            call((&s4 as *const sockaddr_in).cast(), std::mem::size_of::<sockaddr_in>() as i32)
         }
         SocketAddr::V6(a) => {
             let s6 = sockaddr_in6 {
@@ -62,10 +49,34 @@ pub fn connect_nonblocking(sa: &SocketAddr) -> io::Result<(TcpStream, bool)> {
                 sin6_addr: a.ip().octets(),
                 sin6_scope_id: a.scope_id(),
             };
-            // SAFETY: s6 is a valid sockaddr_in6.
-            unsafe { connect(s, (&s6 as *const sockaddr_in6).cast(), std::mem::size_of::<sockaddr_in6>() as i32) }
+            call((&s6 as *const sockaddr_in6).cast(), std::mem::size_of::<sockaddr_in6>() as i32)
         }
-    };
+    }
+}
+
+/// A listener with a queue of `backlog` connections. (std's has 128, and
+/// Windows keeps the length of the first listen(): a second one succeeds
+/// and changes nothing.)
+pub fn listen_tcp(sa: &SocketAddr, backlog: i32) -> io::Result<TcpListener> {
+    let s = new_socket(if sa.is_ipv4() { AF_INET } else { AF_INET6 })?;
+    // SAFETY: s is a fresh socket we own.
+    let l = unsafe { TcpListener::from_raw_socket(s as u64) };
+    // SAFETY: p points to a sockaddr of n bytes.
+    if with_sockaddr(sa, |p, n| unsafe { bind(s, p, n) }) != 0 {
+        return Err(last_err());
+    }
+    // SAFETY: s is a bound socket.
+    if unsafe { listen(s, backlog) } != 0 { Err(last_err()) } else { Ok(l) }
+}
+
+/// Start a non-blocking TCP connect: (socket, connected already).
+pub fn connect_nonblocking(sa: &SocketAddr) -> io::Result<(TcpStream, bool)> {
+    let s = new_socket(if sa.is_ipv4() { AF_INET } else { AF_INET6 })?;
+    // SAFETY: s is a fresh socket we own.
+    let st = unsafe { TcpStream::from_raw_socket(s as u64) };
+    set_nonblocking(s, true)?;
+    // SAFETY: p points to a sockaddr of n bytes.
+    let r = with_sockaddr(sa, |p, n| unsafe { connect(s, p, n) });
     if r == 0 {
         set_nonblocking(s, false)?;
         return Ok((st, true));

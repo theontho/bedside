@@ -255,6 +255,10 @@ restarts the daemon on it. The files it installs (or copy them by hand):
 - Linux: [contrib/bedside.service](contrib/bedside.service) as
   `~/.config/systemd/user/bedside.service`, then
   `systemctl --user daemon-reload && systemctl --user enable --now bedside`.
+  systemd starts your services when you log in and stops them when your
+  last session ends, unless lingering is on: on a server, run
+  `loginctl enable-linger` once, so the daemon runs from boot on. `bedside
+  service enable` and `status` say when it is off.
 - macOS: [contrib/com.theontho.bedside.plist](contrib/com.theontho.bedside.plist)
   as `~/Library/LaunchAgents/com.theontho.bedside.plist` with `@HOME@`
   replaced by your home directory, then
@@ -269,7 +273,9 @@ restarts the daemon on it. The files it installs (or copy them by hand):
   keeps the file and the log, `bedside.log` (`daemon --log`; kept under
   1 MiB, the previous one as `bedside.log.1`), in `%LOCALAPPDATA%\bedside`.
   Windows cannot replace a running `bedside.exe`: run
-  `bedside service disable` before updating it, then `enable` again.
+  `bedside service disable` before updating it, then `enable` again. Both
+  ask the running daemon to stop and wait until it has saved its samples
+  (a shutdown of Windows does not: the next start recovers them).
 - Windows (headless Windows Service, `--system`): for headless Windows
   servers that should collect metrics immediately after reboot with no
   interactive login, run from an elevated Administrator shell:
@@ -288,7 +294,11 @@ restarts the daemon on it. The files it installs (or copy them by hand):
   and `bedside.log` in `%ProgramData%\bedside` and serves local
   Administrators on `\\.\pipe\bedside-system` (pass `--config`, `--data` or
   `--socket` to `service enable --system` to override them; query it locally
-  with `bedside status --socket \\.\pipe\bedside-system`). To remove the
+  with `bedside status --socket \\.\pipe\bedside-system`). Because it runs
+  as LocalSystem, `enable` refuses a `bedside.exe` outside Program Files
+  and the Windows directory, and a data directory or `config.toml` that
+  exists already and does not belong to the administrators (any user can
+  make directories in `%ProgramData%`), and gives both to them. To remove the
   service completely after disabling it, run `sc.exe delete bedside`.
 
 Manifest templates for Homebrew, Scoop (`packaging/scoop/bedside.json`),
@@ -352,17 +362,31 @@ Wi-Fi PHY metrics (`wifi.rssi`, `wifi.noise`, `wifi.rate`) work without
 root via CoreWLAN, and when the helper is installed it also supplies them
 via `/usr/bin/wdutil info`. Through the helper, `bedside` sees every
 user's processes and listening sockets (a helper of another version is not
-used, and the daemon logs once that it should be restarted: update and
-restart it with the daemon, `sudo launchctl kickstart -k
-system/com.theontho.bedside-helper`).
+used, and the daemon logs that once).
 
 `bedside macos-helper` is an optional, narrow, read-only LaunchDaemon
-listening on `/var/run/bedside-helper.sock` (mode `0660`, verified via
-`getpeereid`). Print the LaunchDaemon plist and install commands with:
+listening on `/var/run/bedside-helper.sock` (mode `0600`, for your user
+only, verified via `getpeereid`). It runs as root, so it must run from a
+copy of bedside that only root can change; from anywhere else (your home
+directory, Homebrew) it refuses to serve:
 
 ```sh
-bedside service helper-plist
+sudo mkdir -p /Library/PrivilegedHelperTools
+sudo install -o root -g wheel -m 755 "$(command -v bedside)" /Library/PrivilegedHelperTools/bedside
+/Library/PrivilegedHelperTools/bedside service helper-plist | sudo tee /Library/LaunchDaemons/com.theontho.bedside-helper.plist >/dev/null
+sudo launchctl bootstrap system /Library/LaunchDaemons/com.theontho.bedside-helper.plist
 ```
+
+After an update of bedside, run the `install` line again, then `sudo
+launchctl kickstart -k system/com.theontho.bedside-helper`. A helper set up
+by bedside 0.4.3 or earlier stops serving when the binary it runs is
+updated (`/var/log/bedside-helper.log` says why): `sudo launchctl bootout
+system/com.theontho.bedside-helper`, then the steps above. `bedside service
+helper-plist` prints the steps too, and how to uninstall it.
+
+The helper does not read environment variables (`bedside ports --env`)
+unless the plist is made with `service helper-plist --allow-env`: it would
+then read those of your own processes for any program that runs as you.
 
 When the helper is not installed or stopped, `bedside daemon` silently falls
 back to its unprivileged macOS collectors (including CoreWLAN for Wi-Fi
