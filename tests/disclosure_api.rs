@@ -286,15 +286,12 @@ fn export_fails(b: &str, dir: &Path) -> String {
 
 /// bedside 0.3 (protocol 3) and this one, both ways, over TCP with a
 /// token, over TCP without one, and on the local socket: each side says
-/// which to upgrade. Needs a 0.3.0 binary in BEDSIDE_OLD_BIN (skipped
-/// without one).
+/// which to upgrade. Needs a 0.3.0 binary in BEDSIDE_OLD_BIN, so it runs
+/// only when asked for (`-- --ignored`), as ci.yml does.
 #[test]
+#[ignore = "needs a bedside 0.3.0 binary in BEDSIDE_OLD_BIN"]
 fn protocol_3_peers_are_told_to_upgrade() {
-    let Some(old) = std::env::var_os("BEDSIDE_OLD_BIN") else {
-        eprintln!("BEDSIDE_OLD_BIN not set: skipped");
-        return;
-    };
-    let old = old.to_str().unwrap().to_string();
+    let old = std::env::var("BEDSIDE_OLD_BIN").expect("BEDSIDE_OLD_BIN: the path of a bedside 0.3.0 binary");
     let upgrade_client = "upgrade bedside on the client";
     // a new daemon, an old client: TCP with a token, and the local socket
     let s = setup("newd", "auth = \"required\"");
@@ -319,6 +316,7 @@ fn protocol_3_peers_are_told_to_upgrade() {
         let _s = Scratch(dir.clone());
         let mut addr = format!("127.0.0.1:{}", free_port());
         let tokens = dir.join("tokens").display().to_string().replace('\\', "/");
+        // `jobs` is a 0.3 key: its daemon is not to track this machine's jobs
         let cfg = |addr: &str| format!("jobs = false\n[api]\nlisten = [\"{addr}\"]\nauth = \"{auth}\"\ntokens = \"{tokens}\"\n");
         std::fs::write(dir.join("config.toml"), cfg(&addr)).unwrap();
         let o = command_of(&old, &dir, &["token", "add", "laptop"]).output().unwrap();
