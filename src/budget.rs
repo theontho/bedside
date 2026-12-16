@@ -129,7 +129,8 @@ fn mark_keep(files: &mut [DataFile], now: i64) {
     }
 }
 
-fn tier_cat(root: &Path, t: &store::Tier, now: i64) -> Cat {
+/// The files of one tier under `root` (a store, or a collector's copy).
+pub fn tier_cat(root: &Path, t: &store::Tier, now: i64) -> Cat {
     let dir = store::tier_dir(root, t.name);
     let span = t.chunk_secs as i64;
     let mut files: Vec<DataFile> = store::list_chunks(&dir)
@@ -189,16 +190,17 @@ pub fn enforce(root: &Path, tiers: &Tiers, b: &Budgets, now: i64) -> Trimmed {
         return out;
     }
     let cats = scan(root, tiers, now);
-    plan(&cats, b, now, |c, f| {
+    plan_cats(&cats, &b.cat, b.total, now, |c, f| {
         let file = &cats[c].files[f];
         // a file already gone (time retention racing us) still counts as freed
         match std::fs::remove_file(cats[c].dir.join(&file.name)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return,
+            Err(_) => return false,
         }
         out.files[c] += 1;
         out.bytes[c] += file.size;
+        true
     });
     out
 }
@@ -206,33 +208,49 @@ pub fn enforce(root: &Path, tiers: &Tiers, b: &Budgets, now: i64) -> Trimmed {
 /// The budget rule over `cats` without touching disk: calls `del(category,
 /// file index)` for each file to delete, in order.
 pub fn plan(cats: &[Cat; 3], b: &Budgets, now: i64, mut del: impl FnMut(usize, usize)) {
-    let mut used: [u64; 3] = std::array::from_fn(|c| cats[c].bytes());
-    let mut next = [0usize; 3];
-    for c in 0..3 {
-        let Some(limit) = b.cat[c] else { continue };
+    plan_cats(cats, &b.cat, b.total, now, |c, f| {
+        del(c, f);
+        true
+    });
+}
+
+/// The budget rule over any number of categories (the store's three tiers,
+/// or two for each host a collector copies): `limits` holds each one's own
+/// limit (missing: none), `total` the limit of all together. `del` says
+/// whether the file's space was freed; when not, the next file is tried.
+/// Returns the bytes left.
+pub fn plan_cats(cats: &[Cat], limits: &[Option<u64>], total: Option<u64>, now: i64, mut del: impl FnMut(usize, usize) -> bool) -> u64 {
+    let mut used: Vec<u64> = cats.iter().map(Cat::bytes).collect();
+    let mut next = vec![0usize; cats.len()];
+    for (c, cat) in cats.iter().enumerate() {
+        let Some(limit) = limits.get(c).copied().flatten() else { continue };
         while used[c] > limit {
-            let Some(f) = next_deletable(&cats[c], &mut next[c]) else { break };
-            del(c, f);
-            used[c] -= cats[c].files[f].size;
+            let Some(f) = next_deletable(cat, &mut next[c]) else { break };
+            if del(c, f) {
+                used[c] -= cat.files[f].size;
+            }
             next[c] += 1;
         }
     }
-    let Some(limit) = b.total else { return };
-    while used.iter().sum::<u64>() > limit {
+    let mut sum: u64 = used.iter().sum();
+    let Some(limit) = total else { return sum };
+    while sum > limit {
         let mut best: Option<(usize, usize, f64)> = None;
-        for c in 0..3 {
-            let Some(f) = next_deletable(&cats[c], &mut next[c]) else { continue };
-            let age = now.saturating_sub(cats[c].files[f].start) as f64;
-            let frac = age / cats[c].retention.max(1) as f64;
+        for (c, cat) in cats.iter().enumerate() {
+            let Some(f) = next_deletable(cat, &mut next[c]) else { continue };
+            let age = now.saturating_sub(cat.files[f].start) as f64;
+            let frac = age / cat.retention.max(1) as f64;
             if best.is_none_or(|(_, _, bf)| frac > bf) {
                 best = Some((c, f, frac));
             }
         }
         let Some((c, f, _)) = best else { break };
-        del(c, f);
-        used[c] -= cats[c].files[f].size;
+        if del(c, f) {
+            sum -= cats[c].files[f].size;
+        }
         next[c] += 1;
     }
+    sum
 }
 
 // ---------------------------------------------------------------- usage and projection
@@ -263,16 +281,15 @@ impl Usage {
     }
 }
 
-/// Bytes per day of `cat` measured from the recent complete files: the mean
-/// of up to a week's worth of whole chunks (at least 4), leaving out the
-/// oldest file (it is usually partial).
+/// Bytes per day of `cat` measured from the recent complete files: up to a
+/// week's worth of whole chunks (at least 4), leaving out the oldest file
+/// (it is usually partial), over the calendar time from the first of them to
+/// the last: an hour the machine was off has no file.
 fn per_day(cat: &Cat, now: i64) -> Option<f64> {
     let want = ((7 * 86400) / cat.span).max(4) as usize;
-    let full: Vec<u64> = cat.files.iter().skip(1).filter(|f| f.end <= now).rev().take(want).map(|f| f.size).collect();
-    if full.is_empty() {
-        return None;
-    }
-    Some(full.iter().sum::<u64>() as f64 / full.len() as f64 * 86400.0 / cat.span as f64)
+    let full: Vec<&DataFile> = cat.files.iter().skip(1).filter(|f| f.end <= now).rev().take(want).collect();
+    let span = full.first()?.end.saturating_sub(full.last()?.start).max(cat.span);
+    Some(full.iter().map(|f| f.size).sum::<u64>() as f64 * 86400.0 / span as f64)
 }
 
 /// Use of the three categories, then the total (its `retention` is unused).
@@ -528,6 +545,15 @@ mod tests {
         assert_eq!(u[0].per_day, Some(24_000.0), "a week's worth of whole hours, not the partial first one");
         assert_eq!(u[0].steady(), Some(720_000.0));
         assert_eq!(u[1].per_day, None);
+        // RPT-6: on for 8 hours a day grows by 8 hours a day
+        let nights = TmpDir::new("budget-nights");
+        for d in 0..6 {
+            for h in 0..8 {
+                put(&nights.0, "raw", &store::chunk_name(NOW0 - 6 * DAY + d * DAY + h * 3600), 1000);
+            }
+        }
+        let grows = usage(&nights.0, &tiers, &b, now)[0].per_day.unwrap();
+        assert!((8_000.0..9_500.0).contains(&grows), "{grows}");
         assert_eq!((u[3].files, u[3].bytes, u[3].per_day, u[3].budget), (73, 72_010, Some(24_000.0), Some(1 << 30)));
         let st = total_steady(&u);
         assert_eq!(st, Some(720_000.0));
@@ -547,5 +573,25 @@ mod tests {
         assert_eq!((back.bytes, back.per_day, back.retention, back.budget, back.files), (72_010, Some(24_000.0), 30 * DAY, Some(10 << 20), 73));
         assert_eq!(parse_info("12,,,,").unwrap().budget, None);
         assert!(parse_info("x").is_none());
+    }
+
+    /// The rule over more than three categories; a file that cannot be
+    /// removed frees nothing, and the next one is tried.
+    #[test]
+    fn any_number_of_categories_share_a_total() {
+        let file = |start: i64| DataFile { name: String::new(), start, end: start + DAY, size: 100, keep: false };
+        let cat = || {
+            let mut files: Vec<DataFile> = (1..=3).rev().map(|d| file(NOW0 - d * DAY)).collect();
+            mark_keep(&mut files, NOW0);
+            Cat { dir: PathBuf::new(), span: DAY, retention: 10 * DAY, files }
+        };
+        let cats: Vec<Cat> = (0..5).map(|_| cat()).collect();
+        let mut gone = Vec::new();
+        let left = plan_cats(&cats, &[], Some(1200), NOW0, |c, f| {
+            gone.push((c, f));
+            c != 0
+        });
+        assert_eq!((left, gone), (1200, vec![(0, 0), (1, 0), (2, 0), (3, 0)]));
+        assert_eq!(plan_cats(&cats, &[], Some(0), NOW0, |_, _| true), 500, "the newest of each stays");
     }
 }
