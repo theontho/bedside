@@ -51,9 +51,11 @@ EOF
     && ! git -C "$here" tag --points-at HEAD 2>/dev/null | grep -qxF "v$version"; then
     buildenv="-e BEDSIDE_BUILD=dev -e BEDSIDE_BUILD_LABEL=$label -e BEDSIDE_BUILD_SHA=$(git -C "$here" rev-parse --short HEAD) -e BEDSIDE_BUILD_TIME=$(git -C "$here" log -1 --format=%ct)"
   fi
+  # mounted by itself: `target` may be a link to a place outside the checkout
+  mkdir -p "$out"
   # shellcheck disable=SC2086 # $buildenv is several words on purpose
-  docker run --rm -v "$here:/src" -v bedside-cargo-registry:/usr/local/cargo/registry $buildenv \
-    -w /src -e CARGO_TARGET_DIR=/src/target/docker -e CARGO_BUILD_BUILD_DIR=/src/target/docker/build "$image" \
+  docker run --rm -v "$here:/src" -v "$(cd "$out" && pwd -P):/out" -v bedside-cargo-registry:/usr/local/cargo/registry $buildenv \
+    -w /src -e CARGO_TARGET_DIR=/out -e CARGO_BUILD_BUILD_DIR=/out/build "$image" \
     sh -c 'cargo build -q --locked --release --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu'
 fi
 
