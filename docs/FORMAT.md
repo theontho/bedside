@@ -70,6 +70,12 @@ furthest through its retention (`(now - start) / retention`, ties in raw,
 1m, 15m order). The newest file of each kind and any file whose span
 reaches `now` are never deleted (`src/budget.rs`).
 
+A clock that jumps ahead would make all history look expired. So when no raw
+hour is stored for a week or more before the newest ones (or before `now`),
+the age limit counts from the end of what was stored before that gap, until
+24 hours are stored after it. A machine that was off that long so expires old
+data a day of running later.
+
 ## Directory layout
 
 ```
@@ -77,11 +83,13 @@ reaches `now` are never deleted (`src/budget.rs`).
   lock                       flock(2) held by the running daemon
   wal                        write-ahead log of the open raw chunk
   wal.<n>                    WAL of a sealed hour not yet stored (a full disk)
+  wal.bad                    a WAL that did not read at a start (never read)
   generation                 counts changes to sealed chunk files (one byte each)
   raw/<start>.vch            sealed raw chunks (start = Unix seconds, decimal)
   1m/<start>.vch             1-minute rollup chunks
   15m/<start>.vch            15-minute rollup chunks
-  *.vch.bad                  chunks that failed to decode, moved aside (never read)
+  *.vch.bad                  chunks that failed to decode, moved aside (never read);
+                             deleted with their tier's retention
   tz                         the machine's time zone and when it changed (text)
   changes                    writes into the past, for clients' sync cursors (text)
   collector/<host>/          another host's history, pulled by the collector
@@ -91,7 +99,8 @@ reaches `now` are never deleted (`src/budget.rs`).
 
 Every complete file is written atomically: write `.tmp-<name>`, fsync,
 rename over `<name>`, fsync the directory. Readers ignore `.tmp-*`; one left
-by a crash is an unfinished write and may be deleted.
+by a crash is an unfinished write; the daemon deletes those in the tier
+directories after a day.
 
 "fsync" here and below means `fcntl(F_FULLFSYNC)` on macOS (falling back to
 `fsync()` where the file system refuses it), since a plain `fsync()` there
@@ -112,7 +121,8 @@ offset size  field
 6      1     u8 kind: 0 = raw, 1 = rollup
 7      1     u8 reserved = 0
 8      8     i64 start          chunk start, Unix seconds
-16     4     u32 interval       seconds per slot
+16     4     u32 interval       seconds per slot (raw: the `interval` it was
+                                sampled at, whatever is configured now)
 20     4     u32 slots          slots per column (chunk_secs / interval)
 24     4     u32 nseries
 28     ...   nseries entries
@@ -211,33 +221,49 @@ Payload, first byte = type:
 
 | type | contents | meaning |
 |------|----------|---------|
-| `H`  | i64 chunk start, u32 interval | starts a new open chunk; resets ids and previous values |
+| `H`  | i64 chunk start, u32 interval | the open chunk; the first record, and the only one of its type |
 | `D`  | varint id, varint scale, varint name_len + name | defines WAL series id `id` (ids are dense: 0, 1, 2, ... in order of definition) |
 | `S`  | varint slot, varint n, then n varints | one sample at `start + slot*interval`, for series ids 0..n-1 |
 
 In an `S` record each value is `0` (missing) or `zigzag(value - prev[id]) + 1`,
-where `prev[id]` is the last present value of that id since the `H` record
+where `prev[id]` is the last present value of that id before it
 (initially 0). Values are clamped to `[i32::MIN + 1, i32::MAX]` (i32::MIN is
 the protocol's "no value"), so every delta a writer produces fits easily in
-64 bits. `prev` is an i64; a reader must not trap on a CRC-valid but corrupt
+64 bits. `interval` divides 3600. `prev` is an i64; a reader must not trap on a CRC-valid but corrupt
 record whose deltas overflow it (wrap, or stop the replay there).
 
 Records are appended every tick and the file is fsynced every 30 s (so a crash
 loses at most ~30 s). On start, the daemon replays the WAL: it stops at the
 first record that is short or fails its CRC (a torn tail; it is dropped and
 the WAL rewritten). If the WAL's chunk is not the current hour (it is over,
-or ahead of a clock that was set back), or a raw chunk file for that hour
-exists already, it is sealed. When an hour ends the open chunk is sealed and
-the WAL restarts with a new `H` record. When the clock is set back before
-the open hour, that hour is sealed too and the hour of the new time is opened.
+or ahead of a clock that was set back), was sampled at another `interval`
+than the one configured now, or a raw chunk file for that hour exists
+already, it is sealed. When an hour ends the open chunk is sealed and a new
+WAL starts. When the clock is set back before the open hour, that hour is
+sealed too and the hour of the new time is opened. An hour opened a second
+time starts, in memory, with what was stored of it at the same interval.
+
+A new or rewritten WAL is written atomically like any complete file, so the
+old one stays until the new one is on disk. While it cannot be created (a
+full disk), samples are collected in memory only and creating it, with the
+hour so far, is retried about once a minute. A WAL without a valid `H` record
+is moved to `wal.bad`; one that cannot be read is kept as `wal.<n>`.
+
+A series in the WAL that has no value there is not taken over at a start, nor
+are the series of features bedside no longer has (`ag.*`, `tok.*`, `ses`,
+`ses.*`, `lim.*`); older chunk files still hold those, and they are not
+listed.
 
 Sealing an hour stores it in this order:
 
 1. If a raw chunk file for the hour exists already (sealed before a crash
    cut the WAL short, or an hour reopened after the clock was set back), the
    two are merged: each slot keeps the sealed hour's value and takes the
-   file's only where the sealed hour has none. A file there that does not
-   decode is moved aside (`.vch.bad`).
+   file's only where the sealed hour has none. Two intervals (it was changed
+   within the hour) are merged on the slots both fit, each sample filling
+   the slots its interval covered. A file there that does not decode is
+   moved aside (`.vch.bad`); one that cannot be read fails the step, as does
+   a rollup chunk in step 2.
 2. The `1m` and `15m` rollups are written.
 3. The raw chunk file is written.
 4. Time retention and `[budget]` limits run (also after a failed step, so a
@@ -253,7 +279,10 @@ is renamed `wal.<n>` (n counts up), so that a crash does not lose it. The
 daemon keeps collecting the next hour in a fresh `wal` and retries the queue,
 oldest first, about once a minute; a stored hour's `wal.<n>` is deleted. On
 start, each `wal.<n>` is replayed like `wal` and queued in order of n before
-the current WAL. Until stored, a queued hour is missing from query results.
+the current WAL; one that cannot be read is left for the next start. At most
+168 hours are queued: past that the oldest leaves memory, and its `wal.<n>`
+stays for the next start. Queries read a queued hour from memory, and leave
+out what the files have of it.
 
 A WAL write that fails part way is cut back to the last complete record
 before the next write, so that a torn record never sits in front of good ones.

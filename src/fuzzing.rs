@@ -488,11 +488,11 @@ pub fn chunk(data: &[u8]) {
         proto::decode_history(&a[5..]).expect("the answer decodes");
     }
     // a seal: the hour's raw chunk merged, then rolled up into each tier
-    if let Ok(series) = store::decode_raw(&d, start, tiers.raw.interval, tiers.raw.slots()) {
-        let raw: Vec<RawSeries> = series.iter().map(|s| RawSeries { name: &s.name, scale: s.scale, vals: &s.vals }).collect();
+    if let Ok(hour) = store::Hour::decode(&d, start) {
+        let raw: Vec<RawSeries> = hour.series.iter().map(|s| RawSeries { name: &s.name, scale: s.scale, vals: &s.vals }).collect();
         let mut sc = codec::Scratch::new();
         for t in tiers.rollups() {
-            if store::rollup_into(&mut sc, &root.0, &t, start, tiers.raw.interval, &raw).is_ok() {
+            if store::rollup_into(&mut sc, &root.0, &t, start, hour.interval, &raw).is_ok() {
                 let back = store::read_chunk(&store::tier_dir(&root.0, t.name), t.chunk_start(start)).expect("the rollup was written");
                 let checked = crate::status::check_chunk(&back, &mut cols, &mut u);
                 assert!(checked.is_ok(), "{} tier: a rollup written does not read back: {checked:?}", t.name);
@@ -730,7 +730,7 @@ mod seeds {
     }
 
     pub fn frames() -> Vec<Vec<u8>> {
-        let info = frame(resp::INFO, b"host=nas\nversion=0.4.0\nproto=4\ninterval=1\nprocs=cpu,mem\nsensors=1\nauth=required\ncaps=changes,events\n");
+        let info = frame(resp::INFO, b"host=nas\nversion=0.4.0\nproto=4\ninterval=1\nprocs=cpu,mem\nsensors=1\nauth=required\ncaps=changes,events,names\n");
         let mut dir = Vec::new();
         dir.u32le(7);
         dir.u16le(3);
@@ -971,9 +971,10 @@ mod seeds {
             OwnedSeries { name: "net.rx".into(), scale: 1, vals: (0..slots as i64).map(|i| if i < 1800 { m } else { i * 1_000_003 - (i & 7) }).collect() },
         ];
         let mut sc = codec::Scratch::new();
-        let raw = store::encode_raw(&mut sc, BASE, 1, slots as u32, &series).unwrap();
+        let hour = store::Hour { start: BASE, interval: tiers.raw.interval, series };
+        let raw = hour.encode(&mut sc).unwrap();
         let dir = Scratch::new("seed-chunk");
-        let rs: Vec<RawSeries> = series.iter().map(|s| RawSeries { name: &s.name, scale: s.scale, vals: &s.vals }).collect();
+        let rs: Vec<RawSeries> = hour.series.iter().map(|s| RawSeries { name: &s.name, scale: s.scale, vals: &s.vals }).collect();
         let mut out = vec![raw[..raw.len() - 4].to_vec()];
         for t in tiers.rollups() {
             store::rollup_into(&mut sc, &dir.0, &t, BASE, 1, &rs).unwrap();
@@ -981,8 +982,9 @@ mod seeds {
             out.push(d[..d.len() - 4].to_vec());
         }
         // a small raw chunk: one series, ten slots
-        let small =
-            store::encode_raw(&mut sc, BASE, 1, 10, &[OwnedSeries { name: "cpu".into(), scale: 100, vals: vec![1, 2, m, 4, 4, 4, 4, m, m, 10] }]).unwrap();
+        let mut w = store::ChunkWriter::new(store::Kind::Raw, BASE, 1, 10);
+        w.add_series(&mut sc, "cpu", 100, &[&[1, 2, m, 4, 4, 4, 4, m, m, 10]]).unwrap();
+        let small = w.finish();
         out.push(small[..small.len() - 4].to_vec());
         out
     }

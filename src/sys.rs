@@ -1110,10 +1110,115 @@ impl std::hash::BuildHasher for FastBuildHasher {
 /// Prefix for messages on stderr.
 pub const PROG: &str = "bedside";
 
+/// A log over this size is moved to `<log>.1`.
+const LOG_MAX: u64 = 1 << 20;
+/// A message repeated within this time is counted, not written again.
+const LOG_REPEAT_NS: u64 = 60_000_000_000;
+
+/// What the daemon's log keeps between messages.
+#[derive(Default)]
+struct Log {
+    /// the file `log_to` writes to
+    path: Option<std::path::PathBuf>,
+    /// whether repeats are collapsed (`log_collapse`)
+    collapse: bool,
+    /// messages of the last minute: text, when written, repeats since
+    recent: Vec<(String, u64, u64)>,
+}
+
+static LOG: std::sync::Mutex<Log> = std::sync::Mutex::new(Log { path: None, collapse: false, recent: Vec::new() });
+
+impl Log {
+    /// The lines to write for `msg` at `now` (monotonic ns).
+    fn say(&mut self, msg: String, now: u64) -> Vec<String> {
+        if !self.collapse {
+            return vec![msg];
+        }
+        let mut out = self.due(now);
+        if let Some(r) = self.recent.iter_mut().find(|r| r.0 == msg) {
+            r.2 += 1;
+            return out;
+        }
+        if self.recent.len() >= 16 {
+            let (m, _, n) = self.recent.remove(0);
+            out.extend((n > 0).then(|| format!("{m} (repeated {n} times)")));
+        }
+        out.push(msg.clone());
+        self.recent.push((msg, now, 0));
+        out
+    }
+
+    /// The repeats to report: those of messages written a minute ago. One
+    /// that goes on repeating is so written once a minute.
+    fn due(&mut self, now: u64) -> Vec<String> {
+        let mut out = Vec::new();
+        self.recent.retain_mut(|(m, at, n)| {
+            if now.saturating_sub(*at) < LOG_REPEAT_NS {
+                return true;
+            }
+            if *n == 0 {
+                return false;
+            }
+            out.push(format!("{m} (repeated {n} times)"));
+            (*at, *n) = (now, 0);
+            true
+        });
+        out
+    }
+}
+
+fn log_write(lines: &[String]) {
+    #[cfg(not(test))]
+    use std::io::Write;
+    for l in lines {
+        // not eprintln!, which panics when the write fails (a full disk);
+        // but it is what a test's captured output takes
+        #[cfg(test)]
+        eprintln!("{PROG}: {l}");
+        #[cfg(not(test))]
+        let _ = writeln!(io::stderr(), "{PROG}: {l}");
+    }
+}
+
+/// Write a message to stderr (`elog!`).
+pub fn log(args: std::fmt::Arguments) {
+    let msg = args.to_string();
+    let mut l = LOG.lock().unwrap_or_else(|e| e.into_inner());
+    let lines = l.say(msg, mono_ns());
+    log_write(&lines);
+}
+
+/// For the daemon: from now on write a message that repeats within a minute
+/// once, then how often it came.
+pub fn log_collapse() {
+    LOG.lock().unwrap_or_else(|e| e.into_inner()).collapse = true;
+}
+
+/// For the daemon, now and then: report the repeats that are due, and start
+/// a new log file when `log_to`'s has grown too large.
+pub fn log_tend() {
+    let mut l = LOG.lock().unwrap_or_else(|e| e.into_inner());
+    if l.recent.is_empty() {
+        return; // nothing written lately
+    }
+    let lines = l.due(mono_ns());
+    log_write(&lines);
+    if let Some(p) = l.path.as_ref().filter(|p| fs::metadata(p).is_ok_and(|m| m.len() > LOG_MAX)) {
+        let _ = open_log(p);
+    }
+}
+
 /// Send this process's stderr (and so `elog!`) to `path`, appended. A log
-/// over 1 MiB is moved to `path.1` first, so two at most are kept.
+/// over 1 MiB is moved to `path.1` first, so two at most are kept; the
+/// daemon checks again as it runs (`log_tend`).
 pub fn log_to(path: &Path) -> io::Result<()> {
-    if fs::metadata(path).is_ok_and(|m| m.len() > 1 << 20) {
+    open_log(path)?;
+    LOG.lock().unwrap_or_else(|e| e.into_inner()).path = Some(path.to_path_buf());
+    Ok(())
+}
+
+fn open_log(path: &Path) -> io::Result<()> {
+    if fs::metadata(path).is_ok_and(|m| m.len() > LOG_MAX) {
         let mut old = path.as_os_str().to_owned();
         old.push(".1");
         let _ = fs::rename(path, old);
@@ -1147,7 +1252,7 @@ pub fn log_to(path: &Path) -> io::Result<()> {
 
 #[macro_export]
 macro_rules! elog {
-    ($($arg:tt)*) => { eprintln!("{}: {}", $crate::sys::PROG, format_args!($($arg)*)) };
+    ($($arg:tt)*) => { $crate::sys::log(format_args!($($arg)*)) };
 }
 
 /// (user+system CPU microseconds, max RSS KiB) of this process.
@@ -1295,5 +1400,29 @@ mod tests {
         assert_eq!(parse_time("1h", 10_000), Some(10_000 - 3600));
         assert_eq!(parse_time("1796600000", 1), Some(1_796_600_000));
         assert_eq!(parse_time("2026-12-01 08:00", 0), None, "a date is read in a zone");
+    }
+
+    /// X-1: a message that repeats is written once, then once a minute with
+    /// how often it came; other messages go through.
+    #[test]
+    fn the_log_collapses_repeats() {
+        let sec = 1_000_000_000;
+        let mut l = Log::default();
+        assert_eq!((l.say("a".into(), 0), l.say("a".into(), 1)), (vec!["a".to_string()], vec!["a".to_string()]), "not in a command");
+        l.collapse = true;
+        let mut lines = Vec::new();
+        for t in 0..130 {
+            lines.extend(l.say("tick failed".into(), t * sec));
+            if t == 5 {
+                lines.extend(l.say("other".into(), t * sec));
+            }
+        }
+        lines.extend(l.due(400 * sec));
+        assert_eq!(lines, ["tick failed", "other", "tick failed (repeated 59 times)", "tick failed (repeated 60 times)", "tick failed (repeated 10 times)"]);
+        assert!(l.due(500 * sec).is_empty() && l.recent.is_empty());
+        for i in 0..40 {
+            assert_eq!(l.say(format!("m{i}"), 500 * sec).len(), 1);
+        }
+        assert!(l.recent.len() <= 16);
     }
 }

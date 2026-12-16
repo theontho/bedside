@@ -401,7 +401,8 @@ fn num(key: &str, v: &str, lo: f64, hi: f64) -> Result<f64, String> {
 pub const SUBSEC_MS: [u32; 5] = [100, 125, 200, 250, 500];
 
 /// `interval` (config file or `--interval`): a whole number of seconds from
-/// 1 to 3600, or a fraction of a second that divides it (0.1, 0.125, 0.2,
+/// 1 to 3600 that divides an hour (an hour of the store is a whole number
+/// of samples), or a fraction of a second that divides it (0.1, 0.125, 0.2,
 /// 0.25, 0.5). Returns (seconds, sub-second milliseconds): (1, ms) for a
 /// fraction, (s, 0) otherwise.
 pub fn parse_interval(v: &str) -> Option<(u32, u32)> {
@@ -409,7 +410,7 @@ pub fn parse_interval(v: &str) -> Option<(u32, u32)> {
     if !x.is_finite() {
         return None;
     }
-    if x.fract() == 0.0 && (1.0..=3600.0).contains(&x) {
+    if x.fract() == 0.0 && (1.0..=3600.0).contains(&x) && 3600 % x as u32 == 0 {
         return Some((x as u32, 0));
     }
     let ms = x * 1000.0;
@@ -417,7 +418,7 @@ pub fn parse_interval(v: &str) -> Option<(u32, u32)> {
 }
 
 /// What `interval` takes, for messages.
-pub const INTERVAL_TAKES: &str = "a whole number from 1 to 3600, or 0.1, 0.125, 0.2, 0.25 or 0.5";
+pub const INTERVAL_TAKES: &str = "a whole number of seconds that divides 3600 (such as 1, 2, 5, 10, 30, 60), or 0.1, 0.125, 0.2, 0.25 or 0.5";
 
 fn whole(key: &str, v: &str, lo: u32, hi: u32) -> Result<u32, String> {
     let x = num(key, v, lo as f64, hi as f64).map_err(|_| format!("{key} = {v}: want a whole number from {lo} to {hi}"))?;
@@ -1061,7 +1062,7 @@ lab = { addr = "100.64.0.3:7777", token = "file:/keys/lab" }  # comment, with = 
         let mut cfg = Config::default();
         assert_eq!(
             apply(&mut cfg, "interval = 2.5").unwrap_err(),
-            "line 1: interval = 2.5: want a whole number from 1 to 3600, or 0.1, 0.125, 0.2, 0.25 or 0.5"
+            "line 1: interval = 2.5: want a whole number of seconds that divides 3600 (such as 1, 2, 5, 10, 30, 60), or 0.1, 0.125, 0.2, 0.25 or 0.5"
         );
         // fractions of a second that divide it
         for (v, ms) in [("0.25", 250), ("0.1", 100), (".125", 125), ("0.2", 200), ("0.5", 500), ("0.500", 500)] {
@@ -1071,8 +1072,11 @@ lab = { addr = "100.64.0.3:7777", token = "file:/keys/lab" }  # comment, with = 
             apply(&mut c, "interval = 3").unwrap();
             assert_eq!((c.interval, c.subsec_ms), (3, 0));
         }
-        for v in ["0.3", "0.05", "0", "0.75", "1.5", "nan"] {
+        for v in ["0.3", "0.05", "0", "0.75", "1.5", "nan", "7", "3599", "7200"] {
             assert!(parse_interval(v).is_none(), "{v}");
+        }
+        for v in ["1", "45", "48", "1800", "3600"] {
+            assert!(parse_interval(v).is_some(), "{v} divides an hour");
         }
         assert_eq!(apply(&mut cfg, "psu_efficiency = 90").unwrap_err(), "line 1: psu_efficiency = 90: out of range (0.1 to 1)");
         apply(&mut cfg, "interval = 2\nfsync_seconds = 60\npsu_efficiency = 0.85\n").unwrap();

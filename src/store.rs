@@ -338,46 +338,81 @@ pub struct OwnedSeries {
     pub vals: Vec<i64>,
 }
 
-/// Encode a raw chunk file.
-pub fn encode_raw(scratch: &mut Scratch, start: i64, interval: u32, slots: u32, series: &[OwnedSeries]) -> io::Result<Vec<u8>> {
-    let mut w = ChunkWriter::new(Kind::Raw, start, interval, slots);
-    for s in series {
-        w.add_series(scratch, &s.name, s.scale, &[&s.vals])?;
-    }
-    Ok(w.finish())
+/// One raw hour: what a raw chunk file holds, decoded.
+pub struct Hour {
+    pub start: i64,
+    /// seconds a slot
+    pub interval: u32,
+    pub series: Vec<OwnedSeries>,
 }
 
-/// The series of a raw chunk file for `start` with this interval and slot
-/// count; Corrupt when the data is not one.
-pub fn decode_raw(data: &[u8], start: i64, interval: u32, slots: u32) -> Result<Vec<OwnedSeries>, Corrupt> {
-    let mut r = ChunkReader::open(data)?;
-    if r.kind != Kind::Raw || r.start != start || r.interval != interval || r.slots != slots {
-        return Err(Corrupt);
-    }
-    let (mut out, mut u) = (Vec::new(), Vec::new());
-    while let Some(e) = r.next_entry()? {
-        let mut vals = vec![MISSING; slots as usize];
-        decode_entry(&e, &mut vals, slots as usize, &mut u)?;
-        out.push(OwnedSeries { name: e.name.into_owned(), scale: e.scale.max(1), vals });
-    }
-    Ok(out)
+/// Seconds in a raw chunk.
+pub const HOUR: u32 = 3600;
+
+fn gcd(a: u32, b: u32) -> u32 {
+    if b == 0 { a } else { gcd(b, a % b) }
 }
 
-/// Merge the series of a raw chunk already on disk for the same hour into
-/// `into`. A slot keeps the value `into` has and takes the old one only where
-/// `into` has none, so nothing stored before is lost and the newer sample
-/// wins where both have one.
-pub fn merge_raw(into: &mut Vec<OwnedSeries>, old: Vec<OwnedSeries>) {
-    for o in old {
-        match into.iter_mut().find(|s| s.name == o.name) {
-            Some(s) => {
-                for (v, &ov) in s.vals.iter_mut().zip(&o.vals) {
-                    if *v == MISSING && ov != MISSING {
-                        *v = rescale(ov, o.scale, s.scale);
+impl Hour {
+    /// Encode as a raw chunk file.
+    pub fn encode(&self, scratch: &mut Scratch) -> io::Result<Vec<u8>> {
+        let mut w = ChunkWriter::new(Kind::Raw, self.start, self.interval, HOUR / self.interval);
+        for s in &self.series {
+            w.add_series(scratch, &s.name, s.scale, &[&s.vals])?;
+        }
+        Ok(w.finish())
+    }
+
+    /// The raw chunk file for `start`, at whatever interval it was sampled;
+    /// Corrupt when the data is not one.
+    pub fn decode(data: &[u8], start: i64) -> Result<Hour, Corrupt> {
+        let mut r = ChunkReader::open(data)?;
+        if r.kind != Kind::Raw || r.start != start || r.slots.checked_mul(r.interval) != Some(HOUR) {
+            return Err(Corrupt);
+        }
+        let slots = r.slots as usize;
+        let (mut series, mut u) = (Vec::new(), Vec::new());
+        while let Some(e) = r.next_entry()? {
+            let mut vals = vec![MISSING; slots];
+            decode_entry(&e, &mut vals, slots, &mut u)?;
+            series.push(OwnedSeries { name: e.name.into_owned(), scale: e.scale.max(1), vals });
+        }
+        Ok(Hour { start, interval: r.interval, series })
+    }
+
+    /// Put the hour on slots of `to` seconds (a divisor of its interval).
+    /// Each sample fills the slots its interval covered, so that counts,
+    /// means and covered time stay right beside finer samples.
+    fn regrid(&mut self, to: u32) {
+        let k = (self.interval / to) as usize;
+        if k > 1 {
+            for s in &mut self.series {
+                s.vals = s.vals.iter().flat_map(|&v| std::iter::repeat_n(v, k)).collect();
+            }
+        }
+        self.interval = to;
+    }
+
+    /// Merge the same hour as stored before into this one. A slot keeps the
+    /// value it has here and takes the old one only where it has none, so
+    /// nothing stored before is lost and the newer sample wins where both
+    /// have one. Hours sampled at two intervals (it was changed within the
+    /// hour) are merged on the slots both fit.
+    pub fn merge(&mut self, mut old: Hour) {
+        let iv = gcd(self.interval, old.interval);
+        self.regrid(iv);
+        old.regrid(iv);
+        for o in old.series {
+            match self.series.iter_mut().find(|s| s.name == o.name) {
+                Some(s) => {
+                    for (v, &ov) in s.vals.iter_mut().zip(&o.vals) {
+                        if *v == MISSING && ov != MISSING {
+                            *v = rescale(ov, o.scale, s.scale);
+                        }
                     }
                 }
+                None => self.series.push(o),
             }
-            None => into.push(o),
         }
     }
 }
@@ -401,61 +436,117 @@ impl Cols {
     }
 }
 
-/// Read the existing rollup chunk at `cstart`, if valid; a corrupt or
-/// mismatched one is moved aside. Its entries are read with `entries_of`.
-fn old_rollup(dir: &Path, tier: &Tier, cstart: i64) -> Option<Vec<u8>> {
-    let data = read_chunk(dir, cstart).ok()?;
-    match ChunkReader::open(&data) {
-        Ok(o) if o.slots == tier.slots() && o.interval == tier.interval && o.start == cstart && o.kind == Kind::Rollup => Some(data),
-        _ => {
-            preserve_corrupt(dir, cstart);
-            None
-        }
+/// Read the existing rollup chunk at `cstart`: None when there is none, or
+/// when it is corrupt or mismatched (it is moved aside). One that cannot be
+/// read is an error: taking it for absent would overwrite it. Its entries
+/// are read with `entries_of`.
+fn old_rollup(dir: &Path, tier: &Tier, cstart: i64) -> io::Result<Option<Vec<u8>>> {
+    let data = match read_chunk(dir, cstart) {
+        Ok(d) => d,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", dir.join(chunk_name(cstart)).display()))),
+    };
+    let sound = |mut o: ChunkReader| {
+        while let Some(_e) = o.next_entry()? {}
+        Ok::<bool, Corrupt>(o.slots == tier.slots() && o.interval == tier.interval && o.start == cstart && o.kind == Kind::Rollup)
+    };
+    if ChunkReader::open(&data).and_then(sound) == Ok(true) {
+        return Ok(Some(data));
     }
+    preserve_corrupt(dir, cstart);
+    Ok(None)
 }
 
-/// Merge buckets computed from a raw window into the rollup chunk for `tier`
-/// and rewrite that chunk atomically. Existing series keep their file order
-/// and scale; new series are appended in `raw` order.
-pub fn rollup_into(scratch: &mut Scratch, root: &Path, tier: &Tier, raw_start: i64, raw_interval: u32, raw: &[RawSeries]) -> io::Result<()> {
+/// What a rollup chunk takes in: one series with the buckets it adds.
+trait RollupSource {
+    fn name(&self) -> &str;
+    fn scale(&self) -> u32;
+    /// whether it adds any bucket
+    fn has_data(&self) -> bool;
+    /// write its buckets into the columns at scale `to`; a bucket it has no
+    /// data for keeps what the chunk had
+    fn fill(&self, cols: &mut Cols, to: u32);
+}
+
+/// Merge `src` into the rollup chunk of `tier` at `cstart` and rewrite it
+/// atomically. Existing series keep their file order and scale (copied as
+/// they are when nothing is added to them); new ones are appended in `src`
+/// order. Nothing to add: nothing is written.
+fn merge_rollup<S: RollupSource>(scratch: &mut Scratch, root: &Path, tier: &Tier, cstart: i64, src: &[S]) -> io::Result<()> {
     let dir = tier_dir(root, tier.name);
     sys::mkdirp(&dir)?;
-    let cstart = tier.chunk_start(raw_start);
+    if !src.iter().any(S::has_data) {
+        return Ok(());
+    }
     let slots = tier.slots() as usize;
-    let old_data = old_rollup(&dir, tier, cstart);
+    let old_data = old_rollup(&dir, tier, cstart)?;
     let mut w = ChunkWriter::new(Kind::Rollup, cstart, tier.interval, slots as u32);
     let mut cols = Cols::new(slots);
     let mut u = Vec::new();
-    let mut index = old_data.as_ref().map(|_| NameIndex::new(raw.iter().map(|r| r.name), raw.len()));
-    if let (Some(d), Some(idx)) = (&old_data, &mut index) {
+    let mut index = NameIndex::new(src.iter().map(S::name), src.len());
+    if let Some(d) = &old_data {
         let mut o = entries_of(d);
         while let Ok(Some(e)) = o.next_entry() {
-            match idx.peek(&e.name) {
-                Some(i) if raw[i].vals.iter().any(|&v| v != MISSING) => {
+            match index.peek(&e.name) {
+                Some(i) if src[i].has_data() => {
                     if decode_entry(&e, &mut cols.buf, slots, &mut u).is_err() {
                         continue;
                     }
-                    idx.consume(&e.name);
-                    bucketize(&mut cols, cstart, tier.interval, raw[i].vals, raw_start, raw_interval, e.scale, raw[i].scale);
-                    w.add_series(scratch, &e.name, e.scale, &cols.refs())?;
+                    index.consume(&e.name);
+                    src[i].fill(&mut cols, e.scale.max(1));
+                    w.add_series(scratch, &e.name, e.scale.max(1), &cols.refs())?;
                 }
                 Some(_) => {
-                    idx.consume(&e.name);
+                    index.consume(&e.name);
                     w.add_encoded(&e.name, e.scale, e.body);
                 }
                 None => w.add_encoded(&e.name, e.scale, e.body),
             }
         }
     }
-    for (i, rs) in raw.iter().enumerate() {
-        if index.as_ref().is_some_and(|idx| idx.is_used(i)) || rs.vals.iter().all(|&v| v == MISSING) {
+    for (i, s) in src.iter().enumerate() {
+        if index.is_used(i) || !s.has_data() {
             continue;
         }
         cols.buf.fill(MISSING);
-        bucketize(&mut cols, cstart, tier.interval, rs.vals, raw_start, raw_interval, rs.scale, rs.scale);
-        w.add_series(scratch, rs.name, rs.scale, &cols.refs())?;
+        let scale = s.scale().max(1);
+        s.fill(&mut cols, scale);
+        w.add_series(scratch, s.name(), scale, &cols.refs())?;
     }
     sys::write_atomic(&dir, &chunk_name(cstart), &w.finish())
+}
+
+/// A raw window on its way into the rollup chunk at `cstart`.
+struct RawWindow<'a> {
+    s: &'a RawSeries<'a>,
+    cstart: i64,
+    /// the tier's interval
+    interval: u32,
+    raw_start: i64,
+    raw_interval: u32,
+}
+
+impl RollupSource for RawWindow<'_> {
+    fn name(&self) -> &str {
+        self.s.name
+    }
+    fn scale(&self) -> u32 {
+        self.s.scale
+    }
+    fn has_data(&self) -> bool {
+        self.s.vals.iter().any(|&v| v != MISSING)
+    }
+    fn fill(&self, cols: &mut Cols, to: u32) {
+        bucketize(cols, self.cstart, self.interval, self.s.vals, self.raw_start, self.raw_interval, to, self.s.scale.max(1));
+    }
+}
+
+/// Merge buckets computed from a raw window into the rollup chunk of `tier`
+/// that holds it ([`merge_rollup`]).
+pub fn rollup_into(scratch: &mut Scratch, root: &Path, tier: &Tier, raw_start: i64, raw_interval: u32, raw: &[RawSeries]) -> io::Result<()> {
+    let cstart = tier.chunk_start(raw_start);
+    let src: Vec<RawWindow> = raw.iter().map(|s| RawWindow { s, cstart, interval: tier.interval, raw_start, raw_interval }).collect();
+    merge_rollup(scratch, root, tier, cstart, &src)
 }
 
 /// One series of buckets pulled from another host's daemon (the
@@ -468,69 +559,37 @@ pub struct Pulled<'a> {
     pub b: &'a [bedside_proto::Bucket],
 }
 
-/// Copy the buckets with data of `p` into the columns (rescaled to
-/// `to_scale`); a bucket without data keeps what the chunk had.
-fn fill_pulled(cols: &mut Cols, p: &Pulled, to_scale: u32) {
-    let from = p.scale.max(1);
-    for (i, b) in p.b.iter().enumerate() {
-        let slot = p.first + i;
-        if b.n <= 0 || slot >= cols.slots {
-            continue;
+impl RollupSource for Pulled<'_> {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn scale(&self) -> u32 {
+        self.scale
+    }
+    fn has_data(&self) -> bool {
+        self.b.iter().any(|b| b.n > 0)
+    }
+    fn fill(&self, cols: &mut Cols, to: u32) {
+        let from = self.scale.max(1);
+        for (i, b) in self.b.iter().enumerate() {
+            let slot = self.first + i;
+            if b.n <= 0 || slot >= cols.slots {
+                continue;
+            }
+            cols.col(COL_N)[slot] = b.n as i64;
+            cols.col(COL_MIN)[slot] = rescale(b.min as i64, from, to);
+            cols.col(COL_AVG)[slot] = rescale(b.avg as i64, from, to);
+            cols.col(COL_MAX)[slot] = rescale(b.max as i64, from, to);
         }
-        cols.col(COL_N)[slot] = b.n as i64;
-        cols.col(COL_MIN)[slot] = rescale(b.min as i64, from, to_scale);
-        cols.col(COL_AVG)[slot] = rescale(b.avg as i64, from, to_scale);
-        cols.col(COL_MAX)[slot] = rescale(b.max as i64, from, to_scale);
     }
 }
 
 /// Merge pulled buckets into the rollup chunk of `tier` at `cstart` under
-/// `root` and rewrite it atomically, as `rollup_into` does for a raw
-/// window: series already in the chunk keep their order and scale, new
-/// ones are appended, and a bucket the pull has no data for keeps the
-/// chunk's (a host that lost its history does not erase the copy).
+/// `root`, as `rollup_into` does for a raw window: a bucket the pull has no
+/// data for keeps the chunk's (a host that lost its history does not erase
+/// the copy).
 pub fn merge_pulled(scratch: &mut Scratch, root: &Path, tier: &Tier, cstart: i64, pulled: &[Pulled]) -> io::Result<()> {
-    let dir = tier_dir(root, tier.name);
-    sys::mkdirp(&dir)?;
-    let slots = tier.slots() as usize;
-    let has_data = |p: &Pulled| p.b.iter().any(|b| b.n > 0);
-    let old_data = old_rollup(&dir, tier, cstart);
-    if old_data.is_none() && !pulled.iter().any(has_data) {
-        return Ok(());
-    }
-    let mut w = ChunkWriter::new(Kind::Rollup, cstart, tier.interval, slots as u32);
-    let mut cols = Cols::new(slots);
-    let mut u = Vec::new();
-    let mut index = old_data.as_ref().map(|_| NameIndex::new(pulled.iter().map(|p| p.name), pulled.len()));
-    if let (Some(d), Some(idx)) = (&old_data, &mut index) {
-        let mut o = entries_of(d);
-        while let Ok(Some(e)) = o.next_entry() {
-            match idx.peek(&e.name) {
-                Some(i) if has_data(&pulled[i]) => {
-                    if decode_entry(&e, &mut cols.buf, slots, &mut u).is_err() {
-                        continue;
-                    }
-                    idx.consume(&e.name);
-                    fill_pulled(&mut cols, &pulled[i], e.scale.max(1));
-                    w.add_series(scratch, &e.name, e.scale, &cols.refs())?;
-                }
-                Some(_) => {
-                    idx.consume(&e.name);
-                    w.add_encoded(&e.name, e.scale, e.body);
-                }
-                None => w.add_encoded(&e.name, e.scale, e.body),
-            }
-        }
-    }
-    for (i, p) in pulled.iter().enumerate() {
-        if index.as_ref().is_some_and(|idx| idx.is_used(i)) || !has_data(p) {
-            continue;
-        }
-        cols.buf.fill(MISSING);
-        fill_pulled(&mut cols, p, p.scale.max(1));
-        w.add_series(scratch, p.name, p.scale.max(1), &cols.refs())?;
-    }
-    sys::write_atomic(&dir, &chunk_name(cstart), &w.finish())
+    merge_rollup(scratch, root, tier, cstart, pulled)
 }
 
 /// Overwrite the buckets covered by the raw window with n/min/avg/max of the
@@ -572,20 +631,166 @@ fn bucketize(cols: &mut Cols, cstart: i64, interval: u32, vals: &[i64], raw_star
 
 // ---------------------------------------------------------------- retention
 
-/// Delete chunks whose whole span is older than now - retention. Returns count removed.
+/// Delete what is past the retention of `tier`: chunks, and chunks moved
+/// aside (`.vch.bad`), whose whole span is older than now - retention; also
+/// the unfinished writes a crash left (`.tmp-*`), after a day. Returns the
+/// count of chunks removed.
 pub fn apply_retention(root: &Path, tier: &Tier, now: i64) -> usize {
     let dir = tier_dir(root, tier.name);
     let mut removed = 0;
-    for s in list_chunks(&dir) {
+    for name in sys::list_dir(&dir) {
+        let path = dir.join(&name);
+        if name.starts_with(".tmp-") {
+            let age = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+            if age.is_some_and(|a| a.as_secs() > 86400) {
+                let _ = std::fs::remove_file(path);
+            }
+            continue;
+        }
+        let Some(s) = parse_chunk_name(name.strip_suffix(".bad").unwrap_or(&name)) else { continue };
         if s.saturating_add(tier.chunk_secs as i64) <= now.saturating_sub(tier.retention) {
-            let _ = std::fs::remove_file(dir.join(chunk_name(s)));
+            let _ = std::fs::remove_file(path);
             removed += 1;
         }
     }
     removed
 }
 
+/// A gap in the stored hours this long may be a clock that jumped ahead.
+const JUMP_SECS: i64 = 7 * 86400;
+/// This many hours stored after such a gap: the new time is the real one.
+const JUMP_HOLDS: usize = 24;
+
+/// The time to count retention from. A clock that jumps ahead makes all
+/// history look expired, and a machine that was off for long looks the same:
+/// so after a gap of a week or more in the stored hours `starts`
+/// (ascending), the end of what was stored before it stands for `now` until
+/// a day's worth of hours is stored after it.
+pub fn trusted_now(starts: &[i64], now: i64) -> i64 {
+    let (mut t, mut next, mut after) = (now, now, 0);
+    for &s in starts.iter().rev().filter(|&&s| s <= now) {
+        if after >= JUMP_HOLDS {
+            break;
+        }
+        let end = s.saturating_add(HOUR as i64);
+        if next.saturating_sub(end) >= JUMP_SECS {
+            t = end;
+        }
+        next = s;
+        after += 1;
+    }
+    t
+}
+
+/// Rebuild the rollup chunk of `tier` at `cstart` from the finer tiers'
+/// files (1m, then raw, whose data wins), merging into the chunk there, if
+/// any. False when they hold nothing of its span.
+pub fn rebuild_rollup(scratch: &mut Scratch, root: &Path, tiers: &Tiers, tier: &Tier, cstart: i64) -> io::Result<bool> {
+    let end = cstart.saturating_add(tier.chunk_secs as i64);
+    let mut found = false;
+    for from in [tiers.m1, tiers.raw].into_iter().filter(|t| t.name != tier.name) {
+        let mut names = Names::default();
+        names.add_tier(root, &from, cstart, end);
+        let names: Vec<&str> = names.list.iter().map(String::as_str).collect();
+        let mut res = QueryResult::new(&names, cstart, end, tier.interval, from.name);
+        query_files(root, &from, &mut res);
+        let buckets: Vec<Vec<bedside_proto::Bucket>> = res.series.iter().map(|s| s.aggs.iter().map(bedside_proto::Bucket::of).collect()).collect();
+        let src: Vec<Pulled> = res.series.iter().zip(&buckets).map(|(s, b)| Pulled { name: &s.name, scale: s.scale, first: 0, b }).collect();
+        found |= src.iter().any(RollupSource::has_data);
+        merge_pulled(scratch, root, tier, cstart, &src)?;
+    }
+    Ok(found)
+}
+
+// ---------------------------------------------------------------- series names
+
+/// Series names in the order found, each once.
+#[derive(Default)]
+struct Names {
+    list: Vec<String>,
+    seen: std::collections::HashSet<String, sys::FastBuildHasher>,
+}
+
+impl Names {
+    fn add(&mut self, name: &str) {
+        if !self.seen.contains(name) {
+            self.seen.insert(name.to_string());
+            self.list.push(name.to_string());
+        }
+    }
+
+    /// The names in a chunk file (its entries are not decoded).
+    fn add_chunk(&mut self, data: &[u8]) {
+        let Ok(mut cr) = ChunkReader::open(data) else { return };
+        while let Ok(Some(e)) = cr.next_entry() {
+            self.add(&e.name);
+        }
+    }
+
+    /// The names in the chunks of `tier` that overlap [start, end).
+    fn add_tier(&mut self, root: &Path, tier: &Tier, start: i64, end: i64) {
+        let dir = tier_dir(root, tier.name);
+        let mut buf = Vec::new();
+        for s in list_chunks(&dir) {
+            if s < end && s.saturating_add(tier.chunk_secs as i64) > start && read_chunk_into(&dir, s, &mut buf).is_ok() {
+                self.add_chunk(&buf);
+            }
+        }
+    }
+}
+
+/// The series that have data in the files around [start, end), also those
+/// recorded no longer (a disk or GPU since removed), without the ones of
+/// removed features. Whole chunks are looked at, of the finest tier that
+/// has files for the range and holds it in at most 64 of them, so a name may
+/// come from a little outside the range. `tiers` are as [`held_tiers`] gives them; `more` are
+/// encoded chunks that are not in the files.
+pub fn names_in<'a>(root: &Path, tiers: &Tiers, start: i64, end: i64, now: i64, more: impl Iterator<Item = &'a [u8]>) -> Vec<String> {
+    let span = end.saturating_sub(start);
+    let fits = |t: &Tier| span <= 64 * t.chunk_secs as i64 && start >= now.saturating_sub(t.retention);
+    let mut names = Names::default();
+    for tier in [tiers.raw, tiers.m1].into_iter().filter(fits).chain([tiers.m15]) {
+        names.add_tier(root, &tier, start, end);
+        if !names.list.is_empty() {
+            break;
+        }
+    }
+    more.for_each(|d| names.add_chunk(d));
+    names.list.retain(|n| !crate::series::removed(n));
+    names.list
+}
+
 // ---------------------------------------------------------------- queries
+
+/// `tiers` for picking the one a query reads ([`pick_tier`]): each with its
+/// retention at most what it holds, given the start of its oldest chunk
+/// (raw, 1m, 15m). A tier a disk limit keeps shorter than its retention, or
+/// whose retention was just extended, so sends a query to the coarser tier
+/// that has the data. While no coarser tier holds anything older (a new
+/// install), the finest one keeps its default retention.
+pub fn bound_tiers(tiers: &Tiers, oldest: [Option<i64>; 3], now: i64) -> Tiers {
+    let def = Tiers::default().all();
+    let all = tiers.all();
+    let mut t = *tiers;
+    for (i, tier) in [&mut t.raw, &mut t.m1, &mut t.m15].into_iter().enumerate() {
+        let held = oldest[i].map_or(0, |o| now.saturating_sub(o).max(0));
+        // a coarser chunk before the one that this tier's oldest is in
+        let older = |o: i64| (i + 1..3).any(|c| oldest[c].is_some_and(|x| x < all[c].chunk_start(o)));
+        let least = if oldest[i].is_some_and(older) { 0 } else { def[i].retention };
+        tier.retention = tier.retention.min(held.max(least));
+    }
+    t
+}
+
+/// The start of the oldest chunk of each tier.
+pub fn oldest_chunks(root: &Path, tiers: &Tiers) -> [Option<i64>; 3] {
+    tiers.all().map(|t| list_chunks(&tier_dir(root, t.name)).first().copied())
+}
+
+/// [`bound_tiers`] by the files under `root`.
+pub fn held_tiers(root: &Path, tiers: &Tiers, now: i64) -> Tiers {
+    bound_tiers(tiers, oldest_chunks(root, tiers), now)
+}
 
 /// The coarsest tier with slot interval <= step that still retains `start`;
 /// else the finest tier that does.
@@ -611,6 +816,8 @@ pub struct FileQuerySession {
     file_buf: Vec<u8>,
     /// (entry index, series index) of the entries a cached chunk adds
     matches: Vec<(usize, usize)>,
+    /// starts of the hours not read from the files, ascending
+    without: Vec<i64>,
 }
 
 impl FileQuerySession {
@@ -625,7 +832,43 @@ impl FileQuerySession {
         } else {
             None
         };
-        FileQuerySession { dir, tier, chunks: None, cursor: 0, name_idx, cols: Vec::new(), u: Vec::new(), file_buf: Vec::new(), matches: Vec::new() }
+        FileQuerySession {
+            dir,
+            tier,
+            chunks: None,
+            cursor: 0,
+            name_idx,
+            cols: Vec::new(),
+            u: Vec::new(),
+            file_buf: Vec::new(),
+            matches: Vec::new(),
+            without: Vec::new(),
+        }
+    }
+
+    /// Leave out what the files hold of the hours that start at `hours`
+    /// (the caller has them whole elsewhere).
+    pub fn without_hours(mut self, mut hours: Vec<i64>) -> Self {
+        hours.sort_unstable();
+        self.without = hours;
+        self
+    }
+
+    /// Where the slots of a chunk land in `res`, the hours of
+    /// `without_hours` left out.
+    fn windows(&self, cstart: i64, interval: u32, slots: usize, res: &QueryResult) -> Vec<SlotWindow> {
+        let (mut from, end) = (res.start, res.end());
+        let mut out = Vec::new();
+        for &h in &self.without {
+            let h_end = h.saturating_add(HOUR as i64);
+            if h_end <= from || h >= end {
+                continue;
+            }
+            out.extend(slot_window(cstart, interval, slots, res, from, h));
+            from = h_end;
+        }
+        out.extend(slot_window(cstart, interval, slots, res, from, end));
+        out
     }
 
     /// Fill `res` from the chunk files, reading and decoding each one.
@@ -685,24 +928,33 @@ impl FileQuerySession {
     }
 
     fn fill_chunk(&mut self, s: i64, res: &mut QueryResult) {
-        if read_chunk_into(&self.dir, s, &mut self.file_buf).is_err() {
-            return;
+        let mut buf = std::mem::take(&mut self.file_buf);
+        if read_chunk_into(&self.dir, s, &mut buf).is_ok() {
+            self.fold_chunk(&buf, res);
         }
-        let Ok(mut cr) = ChunkReader::open(&self.file_buf) else { return };
+        self.file_buf = buf;
+    }
+
+    /// Add the chunk file `data` to `res` (nothing when it does not read).
+    pub fn fold_chunk(&mut self, data: &[u8], res: &mut QueryResult) {
+        let Ok(mut cr) = ChunkReader::open(data) else { return };
         // A CRC-valid header with an absurd start (far from the file name)
         // would overflow the slot times below; it cannot hold real data.
         if !sys::sane_time(cr.start) {
             return;
         }
         let slots = cr.slots as usize;
-        let Some(w) = slot_window(cr.start, cr.interval, slots, res) else { return };
+        let ws = self.windows(cr.start, cr.interval, slots, res);
+        if ws.is_empty() {
+            return;
+        }
         while let Ok(Some(e)) = cr.next_entry() {
             let Some(si) = self.series_index(res, &e.name) else { continue };
             self.cols.resize(slots * e.ncols, 0);
             if decode_entry(&e, &mut self.cols, slots, &mut self.u).is_err() {
                 continue;
             }
-            fold_entry(cr.kind, &w, &self.cols, slots, &mut res.series[si], e.scale);
+            fold_entry(cr.kind, &ws, &self.cols, slots, &mut res.series[si], e.scale);
         }
     }
 
@@ -719,45 +971,37 @@ impl FileQuerySession {
                 alone = Some(c);
             }
         }
-        let (kind, start, interval, slots) = {
-            let c = match alone.as_ref() {
-                Some(c) => c,
-                None => cache.map.get(&path).expect("looked up or inserted above"),
-            };
-            if !sys::sane_time(c.start) {
-                return;
-            }
-            (c.kind, c.start, c.interval, c.slots as usize)
-        };
-        let Some(w) = slot_window(start, interval, slots, res) else { return };
+        let keep = alone.is_none();
+        let c = alone.as_ref().unwrap_or_else(|| cache.map.get(&path).expect("looked up or inserted above"));
+        if !sys::sane_time(c.start) {
+            return;
+        }
+        let (kind, slots) = (c.kind, c.slots as usize);
+        let ws = self.windows(c.start, c.interval, slots, res);
+        if ws.is_empty() {
+            return;
+        }
         // the entries this query reads, in file order
         self.matches.clear();
-        let mut any_pending = false;
-        {
-            let c = match alone.as_ref() {
-                Some(c) => c,
-                None => cache.map.get(&path).expect("looked up or inserted above"),
-            };
-            for (ei, e) in c.entries.iter().enumerate() {
-                let Some(si) = self.series_index(res, &e.name) else { continue };
-                self.matches.push((ei, si));
-                if matches!(e.vals, Decoded::Not) {
-                    any_pending = true;
-                }
-            }
+        for (ei, e) in c.entries.iter().enumerate() {
+            let Some(si) = self.series_index(res, &e.name) else { continue };
+            self.matches.push((ei, si));
         }
-        // Fast path: all matched entries are already decoded, or the chunk is
-        // not cached (`alone`): fold in file order with a single lookup.
-        if !any_pending || alone.is_some() {
-            let c = match alone.as_mut() {
-                Some(c) => c,
-                None => cache.map.get_mut(&path).expect("looked up or inserted above"),
-            };
-            for &(ei, si) in &self.matches {
+        // Fold them in file order, decoding those no query read before. Of a
+        // cached chunk the decoded values are kept, as compact i32 (or i64)
+        // columns, whenever their exact size fits in the cache cap.
+        let mut at = 0;
+        while at < self.matches.len() {
+            let c = alone.as_mut().unwrap_or_else(|| cache.map.get_mut(&path).expect("make_room keeps the chunks of this query"));
+            let mut decoded = None;
+            while decoded.is_none() && at < self.matches.len() {
+                let (ei, si) = self.matches[at];
+                at += 1;
                 let e = &mut c.entries[ei];
+                let sr = &mut res.series[si];
                 match &e.vals {
-                    Decoded::I32(v) => fold_entry(kind, &w, v, slots, &mut res.series[si], e.scale),
-                    Decoded::I64(v) => fold_entry(kind, &w, v, slots, &mut res.series[si], e.scale),
+                    Decoded::I32(v) => fold_entry(kind, &ws, v, slots, sr, e.scale),
+                    Decoded::I64(v) => fold_entry(kind, &ws, v, slots, sr, e.scale),
                     Decoded::Bad => {}
                     Decoded::Not => {
                         let entry = Entry { name: std::borrow::Cow::Borrowed(""), scale: e.scale, ncols: e.ncols, body: &c.data[e.body.0..e.body.1] };
@@ -767,57 +1011,27 @@ impl FileQuerySession {
                             e.vals = Decoded::Bad;
                             continue;
                         }
-                        fold_entry(kind, &w, &self.cols[..n], slots, &mut res.series[si], e.scale);
-                    }
-                }
-            }
-            return;
-        }
-        // Decode missing entries in file order, storing compact i32 (or i64
-        // fallback) whenever the exact decoded size fits in the cache cap.
-        for &(ei, si) in &self.matches {
-            let decoded_n = {
-                let c = cache.map.get_mut(&path).expect("make_room keeps the chunks of this query");
-                let e = &mut c.entries[ei];
-                match &e.vals {
-                    Decoded::I32(v) => {
-                        fold_entry(kind, &w, v, slots, &mut res.series[si], e.scale);
-                        None
-                    }
-                    Decoded::I64(v) => {
-                        fold_entry(kind, &w, v, slots, &mut res.series[si], e.scale);
-                        None
-                    }
-                    Decoded::Bad => None,
-                    Decoded::Not => {
-                        let entry = Entry { name: std::borrow::Cow::Borrowed(""), scale: e.scale, ncols: e.ncols, body: &c.data[e.body.0..e.body.1] };
-                        let n = slots * e.ncols;
-                        self.cols.resize(n, 0);
-                        if decode_entry(&entry, &mut self.cols, slots, &mut self.u).is_err() {
-                            e.vals = Decoded::Bad;
-                            None
-                        } else {
-                            fold_entry(kind, &w, &self.cols[..n], slots, &mut res.series[si], e.scale);
-                            Some(n)
+                        fold_entry(kind, &ws, &self.cols[..n], slots, sr, e.scale);
+                        if keep {
+                            decoded = Some((ei, n));
                         }
                     }
                 }
-            };
-            if let Some(n) = decoded_n {
-                let compact = fits_i32(&self.cols[..n]);
-                let added = n * if compact { std::mem::size_of::<i32>() } else { std::mem::size_of::<i64>() };
-                if cache.make_room(added) {
-                    let vals = if compact {
-                        Decoded::I32(self.cols[..n].iter().map(|&v| if v == MISSING { NONE32 } else { v as i32 }).collect())
-                    } else {
-                        Decoded::I64(self.cols[..n].to_vec().into_boxed_slice())
-                    };
-                    debug_assert_eq!(vals.bytes(), added);
-                    let c = cache.map.get_mut(&path).expect("make_room keeps the chunks of this query");
-                    c.entries[ei].vals = vals;
-                    c.bytes += added;
-                    cache.bytes += added;
-                }
+            }
+            let Some((ei, n)) = decoded else { continue };
+            let compact = fits_i32(&self.cols[..n]);
+            let added = n * if compact { std::mem::size_of::<i32>() } else { std::mem::size_of::<i64>() };
+            if cache.make_room(added) {
+                let vals = if compact {
+                    Decoded::I32(self.cols[..n].iter().map(|&v| if v == MISSING { NONE32 } else { v as i32 }).collect())
+                } else {
+                    Decoded::I64(self.cols[..n].to_vec().into_boxed_slice())
+                };
+                debug_assert_eq!(vals.bytes(), added);
+                let c = cache.map.get_mut(&path).expect("make_room keeps the chunks of this query");
+                c.entries[ei].vals = vals;
+                c.bytes += added;
+                cache.bytes += added;
             }
         }
     }
@@ -845,21 +1059,75 @@ impl SlotVal for i32 {
 }
 
 /// Fold one decoded entry (at `scale`) into its series' buckets.
-fn fold_entry<T: SlotVal>(kind: Kind, w: &SlotWindow, cols: &[T], slots: usize, sr: &mut SeriesResult, scale: u32) {
+fn fold_entry<T: SlotVal>(kind: Kind, ws: &[SlotWindow], cols: &[T], slots: usize, sr: &mut SeriesResult, scale: u32) {
     if sr.scale == 0 {
         sr.scale = scale;
     }
     let to_scale = sr.scale;
     if kind == Kind::Raw {
-        fold_raw(w, cols, &mut sr.aggs, scale, to_scale);
-    } else {
-        fold_rollup(w, cols, slots, &mut sr.aggs, scale, to_scale);
+        for w in ws {
+            fold_raw(w, cols, &mut sr.aggs, scale, to_scale);
+        }
+    } else if let Some(w) = ws.first() {
+        let secs = SampleSecs::of(&cols[..slots], w.iv);
+        for w in ws {
+            fold_rollup(w, cols, slots, &secs, &mut sr.aggs, scale, to_scale);
+        }
+    }
+}
+
+/// How long each raw sample counted in a rollup chunk stood for, read off
+/// its counts: a bucket sampled throughout holds bucket length / interval
+/// samples. Taken per stretch of the chunk (an hour of 1m buckets, 2 h of
+/// 15m ones), as the interval may have been changed; a stretch without
+/// several full buckets (the machine slept) goes by the whole chunk.
+struct SampleSecs {
+    stretch: usize,
+    secs: Vec<i64>,
+}
+
+impl SampleSecs {
+    fn of<T: SlotVal>(ns: &[T], iv: i64) -> Self {
+        let stretch = (3600 / iv.max(1)).max(8) as usize;
+        let whole = Self::measure(ns, iv, 1).unwrap_or(1);
+        SampleSecs { stretch, secs: ns.chunks(stretch).map(|c| Self::measure(c, iv, 4).unwrap_or(whole)).collect() }
+    }
+
+    /// The seconds a sample from the fullest buckets, when at least `least`
+    /// are that full.
+    fn measure<T: SlotVal>(ns: &[T], iv: i64, least: usize) -> Option<i64> {
+        let (mut max, mut hits) = (0, 0);
+        // the closest two buckets with data
+        let (mut last, mut gap) = (None, usize::MAX);
+        for (i, n) in ns.iter().enumerate() {
+            let Some(n) = n.decode().filter(|&n| n > 0) else { continue };
+            if n > max {
+                (max, hits) = (n, 0);
+            }
+            hits += (n == max) as usize;
+            if let Some(l) = last.replace(i) {
+                gap = gap.min(i - l);
+            }
+        }
+        match max {
+            0 => None,
+            _ if hits < least => None,
+            // an interval of a bucket or longer: one sample every so many
+            1 => Some(iv.saturating_mul(if gap == usize::MAX { 1 } else { gap as i64 })),
+            _ => Some((iv.saturating_add(max / 2) / max).max(1)),
+        }
+    }
+
+    /// The seconds the `n` samples of slot `i` (of `iv` seconds) cover.
+    fn covered(&self, i: usize, n: i64, iv: i64) -> i64 {
+        let each = self.secs[i / self.stretch];
+        n.saturating_mul(each).min(iv.max(each))
     }
 }
 
 /// Where a chunk's slots land in a query's buckets: the slots
-/// [i_start, i_end) fall in [res.start, res.end()), the first of them in
-/// bucket `b0` at `rem0` seconds into it.
+/// [i_start, i_end) fall in the part of the query asked for, the first of
+/// them in bucket `b0` at `rem0` seconds into it.
 struct SlotWindow {
     i_start: usize,
     i_end: usize,
@@ -887,18 +1155,17 @@ impl SlotWindow {
     }
 }
 
-/// The slots of a chunk starting at `cstart` that fall in `res`; None when
-/// none do.
-fn slot_window(cstart: i64, interval: u32, slots: usize, res: &QueryResult) -> Option<SlotWindow> {
-    let end = res.end();
+/// The slots of a chunk starting at `cstart` that fall in [from, end), a
+/// part of `res`; None when none do.
+fn slot_window(cstart: i64, interval: u32, slots: usize, res: &QueryResult, from: i64, end: i64) -> Option<SlotWindow> {
     let step = res.step as i64;
     let iv = interval as i64;
-    // Precompute the exact slot index range [i_start, i_end) that falls in [res.start, end).
+    // Precompute the exact slot index range [i_start, i_end) that falls in [from, end).
     let iv128 = iv as i128;
-    let i_start = if cstart >= res.start {
+    let i_start = if cstart >= from {
         0usize
     } else {
-        let diff = res.start as i128 - cstart as i128;
+        let diff = from as i128 - cstart as i128;
         let k = (diff + iv128 - 1) / iv128;
         if k >= slots as i128 {
             return None;
@@ -940,6 +1207,7 @@ fn fold_raw<T: SlotVal>(w: &SlotWindow, vals: &[T], aggs: &mut [Agg], from_scale
         for (&raw, agg) in vals[i_start..i_start + count].iter().zip(&mut aggs[b0..b0 + count]) {
             if let Some(v) = raw.decode() {
                 agg.add_raw(v);
+                agg.add_secs(iv);
             }
         }
     } else if same_scale && step % iv == 0 {
@@ -963,7 +1231,8 @@ fn fold_raw<T: SlotVal>(w: &SlotWindow, vals: &[T], aggs: &mut [Agg], from_scale
                     sum += v as f64;
                 }
             }
-            *agg = Agg { n: cnt, min: lo, max: hi, sum };
+            let secs = agg.secs.saturating_add((cnt - agg.n).saturating_mul(iv));
+            *agg = Agg { n: cnt, min: lo, max: hi, sum, secs };
             i += n;
             b += 1;
             take = per;
@@ -977,6 +1246,7 @@ fn fold_raw<T: SlotVal>(w: &SlotWindow, vals: &[T], aggs: &mut [Agg], from_scale
             }
             if let Some(v) = raw.decode() {
                 aggs[b].add_raw(if same_scale { v } else { rescale(v, from_scale, to_scale) });
+                aggs[b].add_secs(iv);
             }
             w.advance(&mut b, &mut rem);
         }
@@ -985,7 +1255,7 @@ fn fold_raw<T: SlotVal>(w: &SlotWindow, vals: &[T], aggs: &mut [Agg], from_scale
 
 /// Add the rollup buckets in `cols` (the four columns of `slots` each, at
 /// `from_scale`) in the window to `aggs` (at `to_scale`).
-fn fold_rollup<T: SlotVal>(w: &SlotWindow, cols: &[T], slots: usize, aggs: &mut [Agg], from_scale: u32, to_scale: u32) {
+fn fold_rollup<T: SlotVal>(w: &SlotWindow, cols: &[T], slots: usize, secs: &SampleSecs, aggs: &mut [Agg], from_scale: u32, to_scale: u32) {
     let same_scale = from_scale == to_scale;
     let cn = &cols[COL_N * slots..];
     let cmin = &cols[COL_MIN * slots..];
@@ -1000,6 +1270,7 @@ fn fold_rollup<T: SlotVal>(w: &SlotWindow, cols: &[T], slots: usize, aggs: &mut 
         if let Some(n) = cn[i].decode()
             && n > 0
         {
+            aggs[b].add_secs(secs.covered(i, n, w.iv));
             let min = cmin[i].decode().unwrap_or(MISSING);
             let avg = cavg[i].decode().unwrap_or(MISSING);
             let max = cmax[i].decode().unwrap_or(MISSING);
@@ -2439,5 +2710,110 @@ mod tests {
         assert_eq!(pq.find("s000").unwrap().aggs[5].min, 9000);
         assert_eq!(pq.find("s199").unwrap().aggs[10].min, 50);
         assert_eq!(pq.find("brand_new").unwrap().aggs[2].min, 777);
+    }
+
+    /// ST-5: a gap of a week or more is believed once a day's worth of hours
+    /// is stored after it; a long power-off expires old data all the same.
+    #[test]
+    fn a_clock_far_ahead_is_not_trusted_at_once() {
+        let (h, day) = (3600i64, 86400i64);
+        let t0: i64 = 1_796_515_200;
+        let mut hours: Vec<i64> = (0..100).map(|i| t0 + i * h).collect();
+        let end = t0 + 100 * h;
+        assert_eq!(trusted_now(&hours, end + 10), end + 10);
+        assert_eq!(trusted_now(&hours, end + 6 * day), end + 6 * day, "a few days off");
+        assert_eq!(trusted_now(&[], end), end);
+        let late = end + 31 * day;
+        assert_eq!(trusted_now(&hours, late), end);
+        hours.extend((0..23).map(|i| late + i * h));
+        assert_eq!(trusted_now(&hours, late + 23 * h), end);
+        // a second jump before the first one is believed
+        assert_eq!(trusted_now(&hours, late + 90 * day), end);
+        // the clock is put right again: hours ahead of it do not count
+        assert_eq!(trusted_now(&hours, end + 10), end + 10);
+        hours.push(late + 23 * h);
+        assert_eq!(trusted_now(&hours, late + 24 * h), late + 24 * h, "a day stored at the new time");
+        // a machine used for an hour every ten days still expires old data
+        let rare: Vec<i64> = (0..60).map(|i| t0 + i * 10 * day).collect();
+        assert_eq!(trusted_now(&rare, t0 + 600 * day), t0 + 36 * 10 * day + h);
+    }
+
+    /// ST-9: what was moved aside goes with its tier's retention, and
+    /// unfinished writes after a day.
+    #[test]
+    fn retention_takes_stray_files_too() {
+        let root = TmpDir::new("stray");
+        let tier = Tiers::default().raw;
+        let dir = tier_dir(&root.0, "raw");
+        sys::mkdirp(&dir).unwrap();
+        let now: i64 = 1_796_515_200;
+        let old = now - 31 * 86400;
+        for n in [format!("{old}.vch.bad"), format!("{now}.vch.bad"), ".tmp-1.vch".into(), ".tmp-2.vch".into(), "notes".into()] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        let f = std::fs::OpenOptions::new().write(true).open(dir.join(".tmp-1.vch")).unwrap();
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86400)).unwrap();
+        drop(f);
+        apply_retention(&root.0, &tier, now);
+        let mut left = sys::list_dir(&dir);
+        left.sort();
+        assert_eq!(left, [".tmp-2.vch".to_string(), format!("{now}.vch.bad"), "notes".into()]);
+    }
+
+    /// RPT-8: the covered time of a bucket follows the interval its samples
+    /// were taken at, in every tier.
+    #[test]
+    fn buckets_know_the_seconds_they_cover() {
+        let root = TmpDir::new("covered");
+        let root = &root.0;
+        let mut s = Scratch::new();
+        let tiers = Tiers::default();
+        sys::mkdirp(tier_dir(root, "raw")).unwrap();
+        let day: i64 = 1_796_515_200;
+        // eight hours each at 1 s, 2 s and 300 s, then half an hour at 1 s
+        for hr in 0..25i64 {
+            let iv: u32 = match hr {
+                0..8 | 24 => 1,
+                8..16 => 2,
+                _ => 300,
+            };
+            let vals: Vec<i64> = (0..3600 / iv).map(|i| if hr == 24 && i >= 1800 { MISSING } else { 5 }).collect();
+            let h = Hour { start: day + hr * 3600, interval: iv, series: vec![OwnedSeries { name: "cpu".into(), scale: 1, vals }] };
+            std::fs::write(tier_dir(root, "raw").join(chunk_name(h.start)), h.encode(&mut s).unwrap()).unwrap();
+            let raws = [RawSeries { name: "cpu", scale: 1, vals: &h.series[0].vals }];
+            for t in tiers.rollups() {
+                rollup_into(&mut s, root, &t, h.start, iv, &raws).unwrap();
+            }
+        }
+        for t in tiers.all() {
+            let mut res = QueryResult::new(&["cpu"], day, day + 25 * 3600, 3600, t.name);
+            query_files(root, &t, &mut res);
+            let secs: Vec<i64> = res.series[0].aggs.iter().map(|a| a.secs).collect();
+            for (h, want) in [(0, 3600), (3, 3600), (12, 3600), (20, 3600), (24, 1800)] {
+                assert_eq!(secs[h], want, "{} hour {h}: {secs:?}", t.name);
+            }
+        }
+    }
+
+    /// ST-11: names come from the chunks of the range, whatever is live.
+    #[test]
+    fn names_of_a_range_include_series_since_gone() {
+        let root = TmpDir::new("names");
+        let root = &root.0;
+        let mut s = Scratch::new();
+        let tiers = Tiers::default();
+        let day: i64 = 1_796_515_200;
+        let now = day + 100 * 86400;
+        let v = vec![1i64; 3600];
+        for (start, name) in [(day, "d.old.u"), (day, "tok.cost"), (now - 7200, "cpu")] {
+            for t in tiers.rollups() {
+                rollup_into(&mut s, root, &t, start, 1, &[RawSeries { name, scale: 1, vals: &v }]).unwrap();
+            }
+        }
+        let held = held_tiers(root, &tiers, now);
+        let names = |a: i64, b: i64| names_in(root, &held, a, b, now, std::iter::empty());
+        assert_eq!(names(day, now), ["d.old.u", "cpu"]);
+        assert_eq!(names(day, day + 86400), ["d.old.u"]);
+        assert_eq!(names(now - 86400, now), ["cpu"], "raw has no files: 1m");
     }
 }

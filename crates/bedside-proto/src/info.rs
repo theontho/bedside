@@ -35,6 +35,10 @@ pub const CAP_EVENTS: &str = "events";
 /// request (`y` → `Y`; [`crate::changes`]).
 pub const CAP_CHANGES: &str = "changes";
 
+/// In `caps` ([`Info::caps`]): the daemon names the series recorded in a
+/// time range (`r` → `R`; [`crate::names_request_frame`]).
+pub const CAP_NAMES: &str = "names";
+
 /// A parsed info answer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Info {

@@ -32,7 +32,9 @@ data dir), and TCP listeners and host addresses default to port 7777.
 
 Retention deletes whole files once they are older than their tier's
 retention (for a retention of the planner's under ★auto, only past the
-tier's ceiling: "The planner's split" below). `[budget]` caps
+tier's ceiling: "The planner's split" below). After a
+gap of a week or more, which may be a clock that jumped ahead, that waits for
+a day of samples ([FORMAT.md](FORMAT.md#data-model)). `[budget]` caps
 the size as well: after each hourly retention
 pass, a category over its budget loses its oldest whole files (raw hours,
 1m days, 15m weeks) until it fits; over `total`, the
@@ -42,8 +44,12 @@ each loses about the same share of its history. The newest file of each
 kind, today's and this week's files, and the WAL (the open hour)
 are never deleted, so a budget below
 those can be exceeded. The daemon logs each pass that deletes files.
+`bedside fsck` checks every file, and `bedside fsck --repair`, with the
+daemon stopped, moves damaged ones aside and rebuilds the rollups among
+them from finer data.
 `bedside status` shows the disk limit in use and whether it is ★auto,
-each row's use, growth per day (from the last week's complete files), how
+each row's use, growth per day (from up to a week's worth of complete files, over the time
+they span), how
 far it goes back (marked `set` when set by hand, else `auto`), the size it
 leads to, and how many days a budget holds. `bedside reload` (or SIGHUP) applies `[retention]` and
 `[budget]` after editing the config file by hand.

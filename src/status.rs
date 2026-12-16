@@ -10,7 +10,7 @@ use crate::proto::{self, resp};
 use crate::report::write_out as print;
 use crate::series::{Registry, Sample};
 use crate::store::{self, ChunkReader};
-use crate::sys;
+use crate::{elog, sys};
 use std::fmt::Write as _;
 use std::io;
 
@@ -569,7 +569,7 @@ fn storage_table(o: &mut String, u: &[budget::Usage; 4], names: &[String; 3], se
 /// or what is wrong with it.
 pub fn check_chunk(data: &[u8], cols: &mut Vec<i64>, u: &mut Vec<u64>) -> Result<(ChunkHeader, usize), String> {
     let mut cr = ChunkReader::open(data).map_err(|_| "bad checksum or header".to_string())?;
-    let hdr = ChunkHeader { start: cr.start, interval: cr.interval, slots: cr.slots };
+    let hdr = ChunkHeader { start: cr.start, interval: cr.interval, slots: cr.slots, kind: cr.kind };
     let slots = cr.slots as usize;
     let mut n = 0;
     loop {
@@ -593,29 +593,52 @@ pub struct ChunkHeader {
     pub start: i64,
     pub interval: u32,
     pub slots: u32,
+    pub kind: store::Kind,
 }
 
 /// `fsck`: decode every chunk file of every tier, checking its checksum,
 /// that its header matches the tier and the file's name, and that every
-/// series decodes. Prints one line a tier and one a damaged file; returns
-/// how many are damaged.
-pub fn fsck(cfg: &Config) -> io::Result<usize> {
+/// series decodes. A raw chunk has its own interval (the one it was sampled
+/// at). Prints one line a tier, one a damaged file and one a file moved
+/// aside; returns how many are damaged.
+///
+/// With `repair` (no daemon may run on the data) a damaged file is moved
+/// aside (`.vch.bad`), and rollups moved aside, now or earlier, are rebuilt
+/// from the finer tiers as far as those go back. Returns those still
+/// damaged.
+pub fn fsck(cfg: &Config, repair: bool) -> io::Result<usize> {
+    let _lock = match repair.then(|| crate::daemon::lock_data_dir(cfg)).transpose() {
+        Ok(l) => l,
+        Err(e) => {
+            if e.kind() == io::ErrorKind::AddrInUse {
+                elog!("a daemon uses {}: stop it before fsck --repair", cfg.data_dir.display());
+            }
+            return Err(e);
+        }
+    };
+    let mut fixed = 0;
     let mut o = String::new();
     let (mut bad, mut total) = (0, 0);
     let (mut cols, mut u) = (Vec::new(), Vec::new());
+    // raw first: rollups are rebuilt from sound files only
     for t in cfg.tiers.all() {
         let dir = store::tier_dir(&cfg.data_dir, t.name);
         let starts = store::list_chunks(&dir);
         let (mut series, mut tier_bad) = (0, 0);
         let mut problems = String::new();
         for &s in &starts {
+            let mut readable = true;
             let problem = match store::read_chunk(&dir, s) {
-                Err(e) => Some(format!("cannot be read: {e}")),
+                Err(e) => {
+                    readable = false;
+                    Some(format!("cannot be read: {e}"))
+                }
                 Ok(data) => match check_chunk(&data, &mut cols, &mut u) {
                     Err(why) => Some(why),
                     Ok((h, _)) if h.start != s => Some(format!("its header says it starts at {}", h.start)),
-                    Ok((h, _)) if h.interval != t.interval || h.slots != t.slots() => {
-                        Some(format!("its header has {} slots of {}s, the tier {} of {}s", h.slots, h.interval, t.slots(), t.interval))
+                    Ok((h, _)) if (h.kind == store::Kind::Raw) != (t.name == "raw") => Some("it belongs to another tier".to_string()),
+                    Ok((h, _)) if h.slots.checked_mul(h.interval) != Some(t.chunk_secs) || (t.name != "raw" && h.interval != t.interval) => {
+                        Some(format!("its header has {} slots of {}s, not a {} file's", h.slots, h.interval, t.name))
                     }
                     Ok((_, n)) => {
                         series += n;
@@ -624,9 +647,29 @@ pub fn fsck(cfg: &Config) -> io::Result<usize> {
                 },
             };
             if let Some(why) = problem {
-                tier_bad += 1;
-                let _ = writeln!(problems, "  {}: {why}", dir.join(store::chunk_name(s)).display());
+                let file = dir.join(store::chunk_name(s));
+                let _ = writeln!(problems, "  {}: {why}", file.display());
+                if repair && readable {
+                    std::fs::rename(&file, dir.join(format!("{s}.vch.bad")))?;
+                    fixed += 1;
+                } else {
+                    tier_bad += 1;
+                }
             }
+        }
+        let mut aside: Vec<i64> = sys::list_dir(&dir).iter().filter_map(|n| store::parse_chunk_name(n.strip_suffix(".bad")?)).collect();
+        aside.sort_unstable();
+        for s in aside {
+            let what = match t.name {
+                "raw" => "moved aside",
+                _ if !repair => "moved aside (--repair rebuilds it)",
+                _ if store::rebuild_rollup(&mut codec::Scratch::new(), &cfg.data_dir, &cfg.tiers, &t, s)? => {
+                    fixed += 1;
+                    "moved aside; rebuilt from the finer tiers as far as they go back"
+                }
+                _ => "moved aside; no finer data to rebuild it from",
+            };
+            let _ = writeln!(problems, "  {}.bad: {what}", dir.join(store::chunk_name(s)).display());
         }
         total += starts.len();
         bad += tier_bad;
@@ -635,7 +678,13 @@ pub fn fsck(cfg: &Config) -> io::Result<usize> {
         let _ = writeln!(o, "{:<4} {:>6} {files}  {:>8} series  {state}", t.name, starts.len(), series);
         o.push_str(&problems);
     }
+    if fixed > 0 {
+        store::bump_generation(&cfg.data_dir)?;
+    }
     match bad {
+        0 if fixed > 0 => {
+            let _ = writeln!(o, "the chunk files left are sound");
+        }
         0 => {
             let _ = writeln!(o, "all {total} chunk files are sound");
         }
@@ -826,7 +875,7 @@ mod tests {
         }
         db.close();
         let cfg = Config { data_dir: data.0.clone(), ..Config::default() };
-        assert_eq!(fsck(&cfg).unwrap(), 0);
+        assert_eq!(fsck(&cfg, false).unwrap(), 0);
         let raw = data.0.join("raw");
         let file = raw.join(store::chunk_name(hour));
         let good = std::fs::read(&file).unwrap();
@@ -837,7 +886,49 @@ mod tests {
         assert_eq!(check_chunk(&flipped, &mut cols, &mut u).unwrap_err(), "bad checksum or header");
         std::fs::write(&file, &flipped).unwrap();
         std::fs::write(raw.join(store::chunk_name(hour - 3600)), &good).unwrap();
-        assert_eq!(fsck(&cfg).unwrap(), 2, "a damaged file and one at the wrong name");
+        assert_eq!(fsck(&cfg, false).unwrap(), 2, "a damaged file and one at the wrong name");
+    }
+
+    /// BLD-5: a raw chunk is checked by its own interval. ST-9: --repair
+    /// moves a damaged file aside and rebuilds rollups from finer data.
+    #[cfg(feature = "storage")]
+    #[test]
+    fn fsck_repairs_rollups_from_the_finer_tiers() {
+        use crate::db::Db;
+        use crate::store::TmpDir;
+        let data = TmpDir::new("fsckfix");
+        let hour = (sys::now() / 3600 - 30) * 3600;
+        let mut reg = Registry::new();
+        let mut db = Db::new(&data.0, store::Tiers::default()).unwrap();
+        db.quiet = true;
+        db.recover(&mut reg, hour).unwrap();
+        reg.add("cpu", 10);
+        for t in hour..hour + 3 * 3600 + 1 {
+            db.append(&mut reg, t, &[t % 1000]).unwrap();
+        }
+        db.close();
+        let mut cfg = Config { data_dir: data.0.clone(), ..Config::default() };
+        cfg.tiers.raw.interval = 2;
+        assert_eq!(fsck(&cfg, false).unwrap(), 0, "sampled at 1 s, configured at 2");
+        let totals = |t: store::Tier| {
+            let mut q = store::QueryResult::new(&["cpu"], hour, hour + 3 * 3600, 900, t.name);
+            store::query_files(&data.0, &t, &mut q);
+            q.series[0].aggs.iter().map(|a| (a.n, a.min, a.max, a.avg().map(f64::round))).collect::<Vec<_>>()
+        };
+        let want = totals(cfg.tiers.m15);
+        for t in cfg.tiers.rollups() {
+            for s in store::list_chunks(&data.0.join(t.name)) {
+                std::fs::write(data.0.join(t.name).join(store::chunk_name(s)), b"broken").unwrap();
+            }
+        }
+        assert!(fsck(&cfg, false).unwrap() >= 2);
+        let lock = crate::daemon::lock_data_dir(&cfg).unwrap();
+        assert!(fsck(&cfg, true).is_err(), "not under a running daemon");
+        drop(lock);
+        assert_eq!(fsck(&cfg, true).unwrap(), 0);
+        assert_eq!(fsck(&cfg, false).unwrap(), 0);
+        assert_eq!(totals(cfg.tiers.m15), want);
+        assert!(totals(cfg.tiers.m1).iter().all(|a| a.0 == 900));
     }
 
     #[test]

@@ -30,7 +30,9 @@ bedside ports [--json] [--env A,B]                listening TCP and UDP sockets 
 bedside export --since 2h [--until T] [--step 1m] [--metrics a,b] [--wall] [--tz Z]
        [--csv | --json | --ndjson]                  the recorded series (CSV unless asked)
 bedside export --prom [--metrics a,b] [--wall]    the newest values as Prometheus text
-bedside fsck                                      verify every chunk (CRC and decode)
+bedside fsck [--repair]                           verify every chunk (CRC and decode); --repair: move
+                                                  damaged ones aside (.vch.bad) and rebuild rollups from
+                                                  finer data (the daemon must be stopped)
 bedside connect --stdio                           the local daemon's protocol on stdin/stdout
 bedside token add NAME | list | revoke NAME       API client tokens (docs/SECURITY.md)
 bedside import-btop [--from PATH] [--theme T] [--dry-run]

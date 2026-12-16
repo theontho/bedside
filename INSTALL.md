@@ -259,7 +259,8 @@ restarts the daemon on it. The files it installs (or copy them by hand):
   as `~/Library/LaunchAgents/com.theontho.bedside.plist` with `@HOME@`
   replaced by your home directory, then
   `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.theontho.bedside.plist`.
-  The log goes to `~/Library/Logs/bedside.log`.
+  The log goes to `~/Library/Logs/bedside.log`, the previous one, from 1 MiB
+  on, to `bedside.log.1`.
 - Windows (per-user Scheduled Task, default): a Task Scheduler task named
   `bedside`, from [contrib/bedside-task.xml](contrib/bedside-task.xml) with
   `@BIN@` replaced by the path of `bedside.exe`, `@USER@` by your account

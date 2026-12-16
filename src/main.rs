@@ -96,7 +96,8 @@ usage: bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (default); -
        bedside export --since 2h [--until T] [--step S] [--metrics a,b] [--wall] [--tz ZONE]
               [--csv | --json | --ndjson]              the recorded series (CSV unless asked)
        bedside export --prom [--metrics a,b] [--wall]     the newest values as Prometheus text
-       bedside fsck                                       verify stored chunks
+       bedside fsck [--repair]                            verify stored chunks; --repair: move damaged
+                                                       ones aside and rebuild rollups (no daemon)
        bedside connect --stdio                            the local daemon's protocol on stdin/stdout,
                                                        for clients over SSH (ssh HOST bedside connect --stdio)
        bedside token add NAME | list | revoke NAME        API client tokens ([api] tokens)
@@ -213,6 +214,7 @@ const OPTIONS: &[(&str, Val)] = &[
     ("--wall", Val::Flag),
     ("--stdio", Val::Flag),
     ("--dry-run", Val::Flag),
+    ("--repair", Val::Flag),
     ("--system", Val::Flag),
     ("--windows-service", Val::Flag),
     ("--target", Val::Text("SIZE|auto|off")),
@@ -253,7 +255,7 @@ const COMMANDS: &[Cmd] = &[
     cmd("summary", true, &["--interval", "--since", "--until", "--metrics", "--json", "--tz"], 0),
     cmd("ports", true, &["--json", "--env"], 0),
     cmd("export", true, &["--interval", "--since", "--until", "--step", "--metrics", "--wall", "--csv", "--json", "--ndjson", "--prom", "--tz"], 0),
-    cmd("fsck", false, &[], 0),
+    cmd("fsck", false, &["--repair"], 0),
     cmd("connect", false, &["--stdio"], 0),
     cmd("token", false, &[], 2),
     cmd("service", false, &["--dry-run", "--system"], 1),
@@ -687,7 +689,7 @@ fn main() {
         #[cfg(feature = "net")]
         "token" => auth::token_cmd(&cfg.tokens, &pos[1..]),
         #[cfg(feature = "storage")]
-        "fsck" => match status::fsck(&cfg) {
+        "fsck" => match status::fsck(&cfg, args.flag("--repair")) {
             Ok(0) => Ok(()),
             Ok(_) => exit(1),
             Err(e) => Err(e),
@@ -810,6 +812,7 @@ mod tests {
             "export --host box --token file:/k --metrics cpu --csv --since 5m",
             "export --socket S --metrics cpu --csv --since 5m",
             "fsck",
+            "fsck --repair",
             "connect --stdio",
             "token add laptop",
             "token list",
@@ -901,8 +904,14 @@ mod tests {
     #[test]
     fn bad_values_are_rejected() {
         let bad = [
-            ("daemon --interval abc", "--interval takes a whole number from 1 to 3600, or 0.1, 0.125, 0.2, 0.25 or 0.5, not 'abc'"),
-            ("daemon --interval 0.3", "--interval takes a whole number from 1 to 3600, or 0.1, 0.125, 0.2, 0.25 or 0.5, not '0.3'"),
+            (
+                "daemon --interval abc",
+                "--interval takes a whole number of seconds that divides 3600 (such as 1, 2, 5, 10, 30, 60), or 0.1, 0.125, 0.2, 0.25 or 0.5, not 'abc'",
+            ),
+            (
+                "daemon --interval 0.3",
+                "--interval takes a whole number of seconds that divides 3600 (such as 1, 2, 5, 10, 30, 60), or 0.1, 0.125, 0.2, 0.25 or 0.5, not '0.3'",
+            ),
             ("daemon --interval 0", "0.25 or 0.5, not '0'"),
             ("daemon --interval 3601", "not '3601'"),
             ("daemon --interval=-5", "not '-5'"),

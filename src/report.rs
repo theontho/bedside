@@ -147,7 +147,7 @@ impl<'a> Source<'a> {
                     interval: cfg.interval,
                     label: format!("{} (files, no daemon)", sys::hostname()),
                     root: cfg.data_dir.clone(),
-                    tiers: cfg.tiers,
+                    tiers: store::held_tiers(&cfg.data_dir, &cfg.tiers, sys::now()),
                 })
             }
         }
@@ -324,16 +324,19 @@ impl<'a> Source<'a> {
 fn local_names(root: &std::path::Path, wal_reg: Option<&crate::series::Registry>) -> Vec<String> {
     let dir = store::tier_dir(root, "raw");
     let mut list: Vec<String> = Vec::new();
-    if let Some(reg) = wal_reg {
-        list.extend(reg.list.iter().map(|s| s.name.clone()));
-    }
     for &start in store::list_chunks(&dir).iter().rev().take(3) {
         let Ok(data) = store::read_chunk(&dir, start) else { continue };
         let Ok(mut cr) = ChunkReader::open(&data) else { continue };
         while let Ok(Some(e)) = cr.next_entry() {
-            if !list.iter().any(|n| *n == e.name) {
+            if !crate::series::removed(&e.name) && !list.iter().any(|n| *n == e.name) {
                 list.push(e.name.to_string());
             }
+        }
+    }
+    // after those of whole hours: the WAL lacks a series without a value yet
+    for s in wal_reg.iter().flat_map(|r| &r.list) {
+        if !list.contains(&s.name) {
+            list.push(s.name.clone());
         }
     }
     list
@@ -441,9 +444,9 @@ fn since_at(txt: &str, now: i64, z: &Zone) -> Result<i64, String> {
 
 /// % of the samples expected in `nb` buckets of `step` s at one per
 /// `interval` s that `samples` are; 0 for no buckets (never NaN or inf).
-fn coverage_pct(samples: f64, step: u32, interval: u32, nb: u64) -> f64 {
-    let expected = step as f64 / interval.max(1) as f64 * nb as f64;
-    if expected > 0.0 { 100.0 * samples / expected } else { 0.0 }
+fn coverage_pct(covered_s: f64, step: u32, nb: u64) -> f64 {
+    let span = step as f64 * nb as f64;
+    if span > 0.0 { 100.0 * covered_s / span } else { 0.0 }
 }
 
 fn json_num(out: &mut String, v: Option<f64>) {
@@ -497,6 +500,9 @@ trait Buckets {
     fn nb(&self) -> usize;
     /// samples in bucket `i` (0 or less: no data)
     fn n(&self, i: usize) -> i32;
+    /// seconds bucket `i`'s samples cover; `interval` is for an answer that
+    /// does not say (an older daemon's)
+    fn secs(&self, i: usize, interval: u32) -> f64;
     /// raw average and maximum of bucket `i` (one with samples)
     fn avg_max(&self, i: usize) -> (i32, i32);
 
@@ -527,6 +533,9 @@ impl Buckets for RSeries {
     fn n(&self, i: usize) -> i32 {
         self.buckets.get(i).map_or(0, |b| b.n)
     }
+    fn secs(&self, i: usize, interval: u32) -> f64 {
+        self.covered(i).map_or_else(|| self.n(i).max(0) as f64 * interval as f64, f64::from)
+    }
     fn avg_max(&self, i: usize) -> (i32, i32) {
         (self.buckets[i].avg, self.buckets[i].max)
     }
@@ -541,6 +550,9 @@ impl Buckets for store::SeriesResult {
     }
     fn n(&self, i: usize) -> i32 {
         self.aggs.get(i).map_or(0, |a| a.n.min(i32::MAX as i64) as i32)
+    }
+    fn secs(&self, i: usize, _interval: u32) -> f64 {
+        self.aggs.get(i).map_or(0.0, |a| a.secs as f64)
     }
     fn avg_max(&self, i: usize) -> (i32, i32) {
         let a = &self.aggs[i];
@@ -817,17 +829,15 @@ struct EnergyAcc {
 
 impl EnergyAcc {
     /// Add buckets `0..nb` of `series`; `inputs` are the plan's series (the
-    /// samples of a bucket: the most-covered input).
+    /// time a bucket covers: that of its most-covered input).
     fn feed<S: Buckets>(&mut self, plan: &energy::WallPlan, series: &[S], inputs: &[usize], nb: usize, interval: u32, step: u32) {
         for i in 0..nb {
             let Some(wl) = plan.eval(|idx| series[idx].avg(i)) else { continue };
-            let n = inputs.iter().map(|&idx| series[idx].n(i)).max().unwrap_or(0);
-            if n <= 0 {
+            let covered = inputs.iter().map(|&idx| series[idx].secs(i, interval)).fold(0.0, f64::max).min(step as f64);
+            if covered <= 0.0 {
                 continue;
             }
             self.es.method = Some(wl.method);
-            // rollup buckets count samples of the underlying interval
-            let covered = (n as f64 * interval as f64).min(step as f64);
             self.joules += wl.w * covered;
             self.es.covered_s += covered;
             self.ws.push(wl.w);
@@ -852,7 +862,8 @@ impl EnergyAcc {
 struct SummaryAcc<'a> {
     accs: Vec<SeriesAccum>,
     cpu_idx: Option<usize>,
-    cpu_n: f64,
+    /// seconds `cpu` has samples for
+    cpu_s: f64,
     nb_total: u64,
     hourly_idxs: [Option<usize>; 3],
     hour_sums: [[(f64, f64); 24]; 3],
@@ -872,7 +883,8 @@ impl SummaryAcc<'_> {
             acc.feed(s);
         }
         if let Some(ci) = self.cpu_idx {
-            self.cpu_n += series[ci].data().fold(0.0, |acc, (.., w)| acc + w);
+            let (s, step) = (&series[ci], f_step as f64);
+            self.cpu_s += (0..s.nb()).map(|i| s.secs(i, self.interval).min(step)).sum::<f64>();
         }
         if f_step > 0 && f_step <= 3600 {
             for (k, idx) in self.hourly_idxs.iter().enumerate() {
@@ -951,7 +963,7 @@ fn compute_summary(src: &mut Source, thresholds: &[Threshold], names: Option<Vec
     let mut acc = SummaryAcc {
         accs,
         cpu_idx: query_names.iter().position(|n| *n == "cpu"),
-        cpu_n: 0.0,
+        cpu_s: 0.0,
         nb_total: 0,
         hourly_idxs: std::array::from_fn(|k| wanted_names.iter().position(|n| n == HOURLY[k])),
         hour_sums: [[(0.0, 0.0); 24]; 3],
@@ -980,7 +992,7 @@ fn compute_summary(src: &mut Source, thresholds: &[Threshold], names: Option<Vec
     }
 
     let stats: Vec<Stats> = std::mem::take(&mut acc.accs).into_iter().filter_map(SeriesAccum::finish).collect();
-    let coverage = if acc.cpu_idx.is_some() { coverage_pct(acc.cpu_n, step, interval, acc.nb_total) } else { 0.0 };
+    let coverage = if acc.cpu_idx.is_some() { coverage_pct(acc.cpu_s, step, acc.nb_total) } else { 0.0 };
     let mut hours = Vec::new();
     // (buckets over an hour cannot be split by hour)
     if step <= 3600 {
@@ -2109,12 +2121,28 @@ mod tests {
         assert!(since_at("soon", now, &Zone::Local).unwrap_err().starts_with("bad --since"));
     }
 
+    /// RPT-8: a bucket covers the seconds its samples were taken for, not
+    /// its samples times today's interval.
+    #[test]
+    fn coverage_follows_the_interval_of_the_samples() {
+        // 60 samples of 1 s, read by a daemon that now samples every 5 s
+        let mut res = store::QueryResult::new(&["cpu"], 0, 120, 120, "raw");
+        res.add_raw_slots(0, 0, 1, std::iter::repeat_n(5, 60), 1);
+        assert_eq!(res.series[0].secs(0, 5), 60.0);
+        let f = RFrame::from_result(&res);
+        assert_eq!(f.series[0].secs(0, 5), 60.0);
+        // an older daemon does not say: its samples times its interval
+        let mut old = f.series[0].clone();
+        old.secs.clear();
+        assert_eq!(old.secs(0, 1), 60.0);
+    }
+
     #[test]
     fn coverage_of_no_buckets_is_zero_not_nan() {
-        assert_eq!(coverage_pct(0.0, 60, 1, 0), 0.0);
-        assert_eq!(coverage_pct(5.0, 0, 1, 10), 0.0);
-        assert_eq!(coverage_pct(30.0, 60, 0, 1), 50.0);
-        assert_eq!(coverage_pct(30.0, 60, 2, 1), 100.0);
+        assert_eq!(coverage_pct(0.0, 60, 0), 0.0);
+        assert_eq!(coverage_pct(5.0, 0, 10), 0.0);
+        assert_eq!(coverage_pct(30.0, 60, 1), 50.0);
+        assert_eq!(coverage_pct(120.0, 60, 2), 100.0);
     }
 
     /// Every report that takes `--since` refuses one in the future, before
