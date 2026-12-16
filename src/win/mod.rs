@@ -52,7 +52,12 @@ pub fn thread_cpu_ns() -> u64 {
 }
 
 /// CPU time of this process, in cycles converted as for `thread_cpu_ns`.
+/// Off x86_64 nothing says how fast the cycle counter ticks: there it is the
+/// process times, which move in whole clock ticks (15.6 ms).
 pub fn process_cpu_ns() -> u64 {
+    if !cfg!(target_arch = "x86_64") {
+        return (rusage().0 as u64).saturating_mul(1000);
+    }
     let mut c = 0u64;
     // SAFETY: the pseudo-handle and an out-pointer.
     unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut c) };

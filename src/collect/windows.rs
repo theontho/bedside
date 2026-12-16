@@ -45,8 +45,8 @@ use crate::win::ffi::*;
 use std::io;
 
 const MAX_CORES: usize = 1024;
-const MAX_DISKS: usize = 16;
-const MAX_NETS: usize = 16;
+const MAX_DISKS: usize = 64;
+const MAX_NETS: usize = 64;
 const RESCAN_NS: u64 = 60_000_000_000;
 const MEDIUM_NS: u64 = 5_000_000_000;
 const SLOW_DEV_NS: u64 = 10_000_000_000;
@@ -87,7 +87,9 @@ struct Ids {
 struct Disk {
     num: usize,
     name: String,
-    h: Handle,
+    /// None for a disk people unplug: an open handle may keep Windows from
+    /// letting it go, so it is opened for each reading
+    h: Option<Handle>,
     ids: [u32; 3],
     /// bytes read, bytes written, idle time, query time (100 ns)
     prev: Option<[u64; 4]>,
@@ -97,6 +99,24 @@ struct Disk {
     temp_supported: Option<bool>,
     /// latest parsed `StorageDeviceTemperatureProperty` snapshot (reused in place)
     temps: Option<DriveTemps>,
+}
+
+impl Disk {
+    fn with_handle<T>(&self, f: impl FnOnce(HANDLE) -> T) -> Option<T> {
+        match &self.h {
+            Some(h) => Some(f(h.0)),
+            None => open_disk(self.num).map(|h| f(h.0)),
+        }
+    }
+}
+
+/// `\\.\PhysicalDrive<n>`, without read or write access: no administrator
+/// rights needed.
+fn open_disk(n: usize) -> Option<Handle> {
+    let (path, _) = winsensors::physical_drive_wide(n);
+    // SAFETY: path is NUL-terminated; no security attributes or template.
+    let h = unsafe { CreateFileW(path.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null_mut(), OPEN_EXISTING, 0, std::ptr::null_mut()) };
+    (h != INVALID_HANDLE_VALUE).then_some(Handle(h))
 }
 
 struct Net {
@@ -118,6 +138,13 @@ struct Net {
 
 pub struct Win {
     pub nv: Option<Nvml>,
+    gpu_reload: nvml::Reload,
+    /// the gN of every GPU seen in this run
+    gpu_known: Vec<(String, usize)>,
+    /// more interfaces than MAX_NETS were found (logged once)
+    nets_over: bool,
+    /// NtQuerySystemInformationEx, for more than one processor group
+    query_ex: Option<FnQueryEx>,
     nv_ids: Vec<[u32; 14]>,
     /// held between slow ticks: limit, fan, pstate, enc, dec
     nv_slow: Vec<[Option<f64>; 5]>,
@@ -195,6 +222,10 @@ impl Win {
     pub fn new(reg: &mut Registry) -> io::Result<Win> {
         let mut w = Win {
             nv: None,
+            gpu_reload: Default::default(),
+            gpu_known: Vec::new(),
+            nets_over: false,
+            query_ex: load_query_ex(),
             nv_ids: Vec::new(),
             nv_slow: Vec::new(),
             nv_mem: Vec::new(),
@@ -268,30 +299,45 @@ impl Win {
         if unsafe { GetSystemPowerStatus(&mut ps) } != 0 && ps.BatteryFlag != 128 && ps.BatteryFlag != 255 {
             w.batt_ids = Some([r.add("batt", 1), r.add("ac", 1), r.add("batt.min", 1)]);
         }
-        w.nv = Nvml::load();
-        if let Some(nv) = &w.nv {
-            for i in 0..nv.n() {
-                w.nv_ids.push(wingpu::register_nvml_series(r, i));
-                w.nv_slow.push([None; 5]);
-                w.nv_mem.push((None, None));
-            }
-        }
-        let nv_count = w.nv.as_ref().map_or(0, Nvml::n);
-        let nv_pci = w.nv.as_ref().map_or_else(Vec::new, Nvml::pci_addrs);
-        w.generic_gpu = WinGpu::load(nv_count > 0, &nv_pci, nvml::MAX_DEVS.saturating_sub(nv_count));
-        if let Some(gg) = &w.generic_gpu {
-            for k in 0..gg.n() {
-                let gi = nv_count + k;
-                w.generic_gpu_ids.push((gi, wingpu::register_generic_series(r, gi)));
-            }
-        }
+        w.load_gpus(r);
         w.rescan(r);
         w.last_scan = sys::mono_ns();
         Ok(w)
     }
 
+    /// List the GPUs (again), those seen before under their old gN.
+    fn load_gpus(&mut self, reg: &mut Registry) {
+        (self.nv, self.generic_gpu) = (None, None);
+        self.nv_ids.clear();
+        self.nv_slow.clear();
+        self.nv_mem.clear();
+        self.generic_gpu_ids.clear();
+        self.nv = Nvml::load();
+        if let Some(nv) = &mut self.nv {
+            nv.keep_slots(&mut self.gpu_known);
+            for i in 0..nv.n() {
+                self.nv_ids.push(wingpu::register_nvml_series(reg, nv.slot(i)));
+                self.nv_slow.push([None; 5]);
+                self.nv_mem.push((None, None));
+            }
+        }
+        let nv_count = self.nv.as_ref().map_or(0, Nvml::n);
+        let nv_pci = self.nv.as_ref().map_or_else(Vec::new, Nvml::pci_addrs);
+        self.generic_gpu = WinGpu::load(nv_count > 0, &nv_pci, nvml::MAX_DEVS.saturating_sub(nv_count));
+        if let Some(gg) = &self.generic_gpu {
+            let names: Vec<&str> = (0..gg.n()).map(|k| gg.dev_name(k)).collect();
+            let found: Vec<(usize, String)> = (0..gg.n()).map(|k| (nv_count + k, wingpu::generic_id(&names, k))).collect();
+            for gi in nvml::assign_slots(&mut self.gpu_known, &found) {
+                self.generic_gpu_ids.push((gi, wingpu::register_generic_series(reg, gi)));
+            }
+        }
+    }
+
     fn rescan(&mut self, reg: &mut Registry) {
         self.active_cores = active_processor_count();
+        // a disk whose last reading failed was unplugged; its number goes to
+        // the next one
+        self.disks.retain(|d| d.prev.is_some());
         for d in &mut self.disks {
             if d.temp_supported == Some(false) {
                 d.temp_supported = None;
@@ -302,20 +348,13 @@ impl Win {
         self.batt_reader.refresh_info();
     }
 
-    /// \\.\PhysicalDrive0..15 that answer IOCTL_DISK_PERFORMANCE (opened
-    /// without read or write access: no administrator rights needed).
+    /// The physical drives that answer IOCTL_DISK_PERFORMANCE.
     fn scan_disks(&mut self, reg: &mut Registry) {
         for n in 0..MAX_DISKS {
             if self.disks.iter().any(|d| d.num == n) {
                 continue;
             }
-            let (path, _) = winsensors::physical_drive_wide(n);
-            // SAFETY: path is NUL-terminated; no security attributes or template.
-            let h = unsafe { CreateFileW(path.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null_mut(), OPEN_EXISTING, 0, std::ptr::null_mut()) };
-            if h == INVALID_HANDLE_VALUE {
-                continue;
-            }
-            let h = Handle(h);
+            let Some(h) = open_disk(n) else { continue };
             if disk_perf(h.0).is_none() {
                 continue; // dropped: closes the handle
             }
@@ -324,6 +363,7 @@ impl Win {
             let temps = winsensors::query_drive_temps(h.0);
             let temp_supported = Some(temps.is_some());
             let temp_id = temps.as_ref().map(|_| reg.add(&format!("t.{name}"), 1));
+            let h = (!winsensors::on_removable_bus(h.0)).then_some(h);
             self.disks.push(Disk { num: n, name, h, ids, prev: None, temp_id, temp_supported, temps });
         }
     }
@@ -357,7 +397,11 @@ impl Win {
         self.prof.mark(3, &mut pt);
         let medium_tick = self.last_medium.is_none_or(|t| now_ns - t >= MEDIUM_NS);
         let slow_tick = self.last_slow_dev.is_none_or(|t| now_ns - t >= SLOW_DEV_NS);
-        self.sample_gpus(s, dt, slow_tick, medium_tick);
+        let lost = self.sample_gpus(s, dt, slow_tick, medium_tick);
+        if self.gpu_reload.sampled(now_ns, lost) {
+            crate::elog!("a GPU has not answered for 30 s; listing the GPUs again");
+            self.load_gpus(reg);
+        }
         if slow_tick {
             self.last_slow_dev = Some(now_ns);
         }
@@ -377,7 +421,8 @@ impl Win {
         self.prev_ns = now_ns;
     }
 
-    fn sample_cpu(&mut self, reg: &mut Registry, s: &mut Sample) {
+    /// Read every CPU's times into `cur`; how many there are.
+    fn cpu_times(&mut self) -> Option<usize> {
         let sz = std::mem::size_of::<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION>();
         let mut cap = self.active_cores.clamp(1, MAX_CORES);
         let mut ret = 0u32;
@@ -394,11 +439,56 @@ impl Win {
                 continue;
             }
             if st != 0 {
-                return;
+                return None;
             }
             break;
         }
-        let n = (ret as usize / sz).min(cap);
+        Some((ret as usize / sz).min(cap))
+    }
+
+    /// The same one processor group at a time, where there are several: the
+    /// plain call may answer for the caller's group only (64 CPUs at most).
+    /// None with one group, or when that fails.
+    fn cpu_times_by_group(&mut self) -> Option<usize> {
+        // SAFETY: no arguments.
+        let groups = unsafe { GetActiveProcessorGroupCount() };
+        if groups < 2 {
+            return None;
+        }
+        let query = self.query_ex?;
+        let sz = std::mem::size_of::<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION>();
+        let mut n = 0;
+        for group in 0..groups {
+            // SAFETY: no memory arguments.
+            let cpus = unsafe { GetActiveProcessorCount(group) } as usize;
+            if n + cpus > MAX_CORES {
+                break;
+            }
+            if self.cur.len() < n + cpus {
+                self.cur.resize(n + cpus, Default::default());
+            }
+            let mut ret = 0u32;
+            // SAFETY: the input is the group number; cur holds cpus entries of
+            // sz bytes from n on.
+            let st = unsafe {
+                query(SystemProcessorPerformanceInformation, (&group as *const u16).cast(), 2, self.cur[n..].as_mut_ptr().cast(), (cpus * sz) as u32, &mut ret)
+            };
+            if st != 0 || ret as usize != cpus * sz {
+                return None;
+            }
+            n += cpus;
+        }
+        (n > 0).then_some(n)
+    }
+
+    fn sample_cpu(&mut self, reg: &mut Registry, s: &mut Sample) {
+        let n = match self.cpu_times_by_group() {
+            Some(n) => n,
+            None => match self.cpu_times() {
+                Some(n) => n,
+                None => return,
+            },
+        };
         for i in self.core_ids.len()..n {
             self.core_ids.push(reg.add(&format!("c.{i}"), 1));
         }
@@ -536,7 +626,7 @@ impl Win {
 
     fn sample_disks(&mut self, s: &mut Sample, dt: f64) {
         for d in &mut self.disks {
-            let Some(p) = disk_perf(d.h.0) else {
+            let Some(p) = d.with_handle(disk_perf).flatten() else {
                 d.prev = None;
                 continue;
             };
@@ -588,7 +678,8 @@ impl Win {
         }
     }
 
-    /// Physical adapters (Ethernet, Wi-Fi) and Tailscale; filter drivers
+    /// Physical adapters (Ethernet, Wi-Fi, mobile broadband), Tailscale and
+    /// other VPN tunnels that carried traffic; filter drivers
     /// and virtual switches are skipped. Also records counters directly from
     /// the returned table rows so rescan ticks make zero extra `GetIfEntry2`
     /// calls.
@@ -627,20 +718,27 @@ impl Win {
                 }
                 continue;
             }
-            if self.nets.len() == MAX_NETS || paired_vf {
+            if paired_vf {
                 continue;
             }
             let kind = if is_tailscale {
                 "tailscale"
-            } else if !hw || filter {
-                continue;
-            } else if r.Type == 71 {
-                "wifi"
-            } else if r.Type == 6 {
-                "ether"
             } else {
-                continue;
+                let octets = r.InOctets.saturating_add(r.OutOctets);
+                let Some(k) = winsensors::net_kind(hw, filter, r.Type, &crate::win::from_wide(&r.Description), octets) else { continue };
+                k
             };
+            if self.nets.len() == MAX_NETS {
+                // one that is gone makes room
+                let Some(gone) = self.nets.iter().position(|n| n.absent && !rows.iter().any(|r| r.InterfaceLuid == n.luid)) else {
+                    if !self.nets_over {
+                        crate::elog!("this machine has more interfaces than the {MAX_NETS} bedside records; the rest are left out");
+                    }
+                    self.nets_over = true;
+                    continue;
+                };
+                self.nets.swap_remove(gone);
+            }
             let alias = crate::win::from_wide(&r.Alias);
             let mut name = net_name(&alias);
             if self.nets.iter().any(|n| n.name == name) {
@@ -661,10 +759,16 @@ impl Win {
         true
     }
 
-    fn sample_gpus(&mut self, s: &mut Sample, dt: f64, slow_tick: bool, medium_tick: bool) {
+    /// True when a GPU that should answer did not.
+    fn sample_gpus(&mut self, s: &mut Sample, dt: f64, slow_tick: bool, medium_tick: bool) -> bool {
+        let mut lost = false;
         if let Some(nv) = &self.nv {
             for i in 0..nv.n() {
                 let mut g = nv.read(i, slow_tick, medium_tick || slow_tick);
+                if g.dead() {
+                    lost = true;
+                    continue;
+                }
                 if medium_tick || slow_tick {
                     self.nv_mem[i] = (g.mem_used, g.mem_total);
                 } else {
@@ -712,14 +816,18 @@ impl Win {
                 let st = gg.sample(k, dt, read_mem);
                 wingpu::apply_generic_sample(s, ids, st);
             }
+            lost |= gg.lost();
         }
+        lost
     }
 
     fn sample_drive_temps(&mut self, reg: &mut Registry, s: &mut Sample, medium_tick: bool) {
         for d in &mut self.disks {
             if medium_tick && d.temp_supported != Some(false) {
-                let slot = d.temps.get_or_insert_with(DriveTemps::default);
-                if winsensors::query_drive_temps_into(d.h.0, slot) {
+                let mut slot = d.temps.take().unwrap_or_default();
+                let ok = d.with_handle(|h| winsensors::query_drive_temps_into(h, &mut slot)).unwrap_or(false);
+                d.temps = Some(slot);
+                if ok {
                     d.temp_supported = Some(true);
                     if d.temp_id.is_none() {
                         d.temp_id = Some(reg.add(&format!("t.{}", d.name), 1));
@@ -828,13 +936,22 @@ impl Win {
         let _ = write!(out, "cpu={}\ncores={}\nboot={}\n", self.cpu_name, self.ncores, self.boot);
         if let Some(nv) = &self.nv {
             for i in 0..nv.n() {
-                wingpu::write_nvml_info(out, i, nv.dev_name(i));
+                wingpu::write_nvml_info(out, nv.slot(i), nv.dev_name(i));
+                if !nv.pci_id(i).is_empty() {
+                    let _ = writeln!(out, "gpu_id.g{}={}", nv.slot(i), nv.pci_id(i));
+                }
             }
         }
         if let Some(gg) = &self.generic_gpu {
             for (k, &(gi, _)) in self.generic_gpu_ids.iter().enumerate() {
                 wingpu::write_generic_info(out, gi, gg.dev_name(k), gg.dev_vendor(k));
             }
+        }
+        let gpus_over = self.nv.as_ref().is_some_and(|nv| nv.over);
+        let over = [(self.nets_over, "interfaces"), (self.fs.over, "filesystems"), (gpus_over, "GPUs")];
+        let full: Vec<&str> = over.iter().filter(|o| o.0).map(|o| o.1).collect();
+        if !full.is_empty() {
+            let _ = writeln!(out, "truncated={}", full.join(","));
         }
         let addrs = sys::ipv4_addrs();
         for n in self.nets.iter().filter(|n| n.seen) {
@@ -885,6 +1002,20 @@ fn disk_perf(h: HANDLE) -> Option<DISK_PERFORMANCE> {
         )
     };
     (ok != 0).then_some(p)
+}
+
+type FnQueryEx = unsafe extern "system" fn(u32, *const std::ffi::c_void, u32, *mut std::ffi::c_void, u32, *mut u32) -> i32;
+
+/// ntdll's NtQuerySystemInformationEx (Windows 7 and later). ntdll is in
+/// every process and never unloaded.
+fn load_query_ex() -> Option<FnQueryEx> {
+    let name = crate::win::wide("ntdll.dll");
+    // SAFETY: a NUL-terminated name looked up in System32 only; the symbol
+    // has the signature above.
+    unsafe {
+        let lib = LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if lib.is_null() { None } else { crate::sys::dlsym(lib, c"NtQuerySystemInformationEx") }
+    }
 }
 
 fn active_processor_count() -> usize {
