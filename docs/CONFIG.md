@@ -51,7 +51,7 @@ tz = "local"                  # the zone days and times are shown in: local, hos
 | `fsync_seconds` | 30 | How often the daemon syncs the write-ahead log (the open hour) to disk |
 | `data_dir` | `$XDG_STATE_HOME/bedside`, else `~/.local/state/bedside` (`%LOCALAPPDATA%\bedside` on Windows) | Where the store lives; `--data` overrides it |
 | `mouse` | `true` | Mouse and touch reporting in the TUI; `--no-mouse` turns it off |
-| `mem_graphs` | `"merged"` | The memory box: one stacked graph, or `"split"` for one graph per kind |
+| `mem_graphs` | `"merged"` | The memory box: one stacked graph, or `"split"` for one graph per kind (any other value is an error) |
 | `tz` | `"local"` | The zone the TUI, `summary` and `export` show days and times in: `"local"` (this machine's), `"host"` (the host's), `"UTC"`, an IANA name (`"Asia/Kolkata"`) or an offset (`"+05:30"`); `--tz` overrides it (docs/CLI.md) |
 
 ## `[retention]`
@@ -80,7 +80,8 @@ raw = 30                      # 1-second (2 s on macOS) samples, hourly files
 
 Size limits on top of the retention. After each hourly retention pass a
 category over its budget loses its oldest whole files until it fits
-(docs/STORAGE.md). Any other key is an error.
+(docs/STORAGE.md). Any other key is ignored with a warning, as everywhere
+in the file.
 
 `total` is `"auto"` unless set: the limit the planner recommends for this
 machine from the disk the data is on and how fast the history grows,
