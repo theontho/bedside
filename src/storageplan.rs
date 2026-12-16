@@ -688,6 +688,23 @@ impl Choice {
             *self = Choice::restore(&o);
             return None;
         }
+        self.scale_from(input, o, t)
+    }
+
+    /// `bedside storage --target SIZE`: the limit fixed at `b`, also when
+    /// that is what ★auto comes to now (which [`Choice::set_limit`] takes
+    /// as the slider back at its start, so as ★auto).
+    pub fn fix_limit(&mut self, input: &Input, b: u64) -> Option<String> {
+        self.origin = None;
+        if self.total != Total::Auto {
+            return self.set_limit(input, Total::Size(b));
+        }
+        let o = self.origin_now(input);
+        self.scale_from(input, o, Total::Size(b))
+    }
+
+    /// The rows of `o` scaled to the limit `t` (not ★auto).
+    fn scale_from(&mut self, input: &Input, o: Origin, t: Total) -> Option<String> {
         // the origin's rows as values, then the sizes scaled
         let mut ch = Choice::restore(&o);
         let p0 = plan(input, &ch);
@@ -706,7 +723,11 @@ impl Choice {
         let rates = p0.rows.map(|r| r.rate);
         // a minimum as written (whole units, up), so rows at it add up to
         // no more than the edge
-        let lo: [f64; 3] = std::array::from_fn(|c| (round_unit(rates[c] * FLOOR_DAYS[c] as f64, true) as f64).min(o.sizes[c]));
+        // (a row already under its minimum stays where it is)
+        let lo: [f64; 3] = std::array::from_fn(|c| {
+            let floor = rates[c] * FLOOR_DAYS[c] as f64;
+            if o.sizes[c] < floor { o.sizes[c] } else { round_unit(floor, true) as f64 }
+        });
         let hi: [f64; 3] = std::array::from_fn(|c| (rates[c] * CEILING_DAYS[c] as f64).max(o.sizes[c]));
         let base: f64 = o.sizes.iter().sum();
         let (sizes, mut limit, edge) = if base <= 0.0 || o.limit <= 0.0 {
@@ -1114,20 +1135,7 @@ pub fn names_every(s: f64) -> [String; 3] {
     [raw, "every minute".into(), "every 15 min".into()]
 }
 
-/// "14 days", "2 years", "1.5 years", "12 hours": how far back a row goes.
-pub fn goes_back_text(days: f64) -> String {
-    if days >= 365.0 - 0.5 {
-        let y = days / 365.0;
-        let t = format!("{y:.1}");
-        let t = t.strip_suffix(".0").unwrap_or(&t);
-        format!("{t} {}", if t == "1" { "year" } else { "years" })
-    } else if days >= 1.0 {
-        let d = days.round() as i64;
-        format!("{d} {}", if d == 1 { "day" } else { "days" })
-    } else {
-        format!("{} hours", (days * 24.0).round() as i64)
-    }
-}
+pub use crate::textfmt::goes_back_text;
 
 /// "40 MiB", "9.4 MiB", "1.2 GiB": what a row uses.
 pub fn uses_text(b: f64) -> String {
@@ -1353,6 +1361,52 @@ mod tests {
             (crate::textfmt::fmt_ret(30 * DAY), crate::textfmt::fmt_ret(730 * DAY), crate::textfmt::fmt_ret(5400), crate::textfmt::fmt_ret(400 * DAY)),
             ("30 d".into(), "2 y".into(), "90 m".into(), "1.1 y".into())
         );
+    }
+
+    /// `bedside storage --target` with the size ★auto comes to now fixes
+    /// it: the limit is the user's, the rows keep their sizes. (The slider
+    /// back at its start means ★auto again.)
+    #[test]
+    fn a_target_equal_to_the_automatic_limit_is_fixed() {
+        let mut i = host(Some((2 << 40, 1 << 40)));
+        i.usage[3].budget = Some(256 * MB);
+        i.marks = StorageAuto::default();
+        let auto = Choice::current(&i);
+        let mut slider = auto;
+        slider.set_limit(&i, Total::Size(256 * MB));
+        assert_eq!(slider.total, Total::Auto);
+        let mut c = auto;
+        assert_eq!(c.fix_limit(&i, 256 * MB), None);
+        assert_eq!((c.total, changes(&i, &c)), (Total::Size(256 * MB), true));
+        let (a, b) = (plan(&i, &auto), plan(&i, &c));
+        for (x, y) in a.rows.iter().zip(&b.rows) {
+            assert!((x.proj - y.proj).abs() <= MB as f64, "{x:?} {y:?}");
+        }
+        let (st, marks) = b.storage(&c);
+        assert_eq!((st.budgets.total, marks.total), (Some(256 * MB), false));
+        // once fixed, the same size again changes nothing
+        let mut again = c;
+        again.fix_limit(&i, 256 * MB);
+        assert_eq!(again.total, Total::Size(256 * MB));
+    }
+
+    /// The least limit leaves every row its minimum, also one that is at it
+    /// already (written down to whole units it came to 89 of 90 days).
+    #[test]
+    fn the_least_limit_keeps_whole_minimums() {
+        for kib in [200.0, 301.3, 307.2, 999.9] {
+            let mut i = host(None);
+            i.usage[1].per_day = Some(kib * 1024.0);
+            i.usage[1].retention = FLOOR_DAYS[1] * DAY;
+            i.marks.retention[1] = false;
+            let mut c = Choice::current(&i);
+            assert!(c.fix_limit(&i, 0).unwrap().contains("every row at its minimum"));
+            let p = plan(&i, &c);
+            for (r, floor) in p.rows.iter().zip(FLOOR_DAYS) {
+                assert!(r.days >= floor as f64, "{kib}: {} of {floor} days", r.days);
+            }
+            assert!(p.over_limit().is_none(), "{:?}", p.over_limit());
+        }
     }
 
     /// need at default retention: 90 + 214 + 71 ≈ 375 MiB; 10% over it

@@ -206,7 +206,10 @@ pub fn storage_cmd(cfg: &Config, target: Option<&str>, dry_run: bool) -> io::Res
     let mut edge = None;
     let choice = total.map(|t| {
         let mut c = base;
-        edge = c.set_limit(&input, t);
+        edge = match t {
+            Total::Size(b) => c.fix_limit(&input, b),
+            _ => c.set_limit(&input, t),
+        };
         c
     });
     let mut o = storage_report(&input, &base, choice.as_ref());
@@ -316,8 +319,10 @@ pub(crate) fn storage_report(input: &crate::storageplan::Input, base: &crate::st
     let lim = if sp::total_changes(input, &p, ch) { format!("{was} → {now}") } else { now };
     let _ = writeln!(o, "disk limit   {lim}, levels off at ~{} (a limit, not reserved)", h(p.steady));
     let del = sp::deletions(input, &p);
-    let _ = writeln!(o, "{:<13} {:>10} {:>11} {:>24} {:>21}  {:<6}now", "detail", "used", "per day", "goes back", "uses", "");
     let status = |r: &sp::Row| if r.set { "set" } else { "auto" };
+    // wide enough for "set → auto" when a row changes hands
+    let w = if (0..3).any(|c| p.rows[c].set != old.rows[c].set) { 12 } else { 6 };
+    let _ = writeln!(o, "{:<13} {:>10} {:>11} {:>24} {:>21}  {:<w$}now", "detail", "used", "per day", "goes back", "uses", "");
     for c in 0..3 {
         let (r, was) = (&p.rows[c], &old.rows[c]);
         let pd = format!("{}{}", if r.estimated { "~" } else { "" }, h(r.rate));
@@ -326,7 +331,7 @@ pub(crate) fn storage_report(input: &crate::storageplan::Input, base: &crate::st
         let uses = arrow(sp::uses_text(was.proj), sp::uses_text(r.proj));
         let st = arrow(status(was).into(), status(r).into());
         let gone = del.map(|d| sp::deleted_line(&d[c], input.now)).unwrap_or_default();
-        let line = format!("{:<13} {:>10} {:>11} {back:>24} {uses:>21}  {st:<6}{gone}", names[c], h(input.usage[c].bytes as f64), pd);
+        let line = format!("{:<13} {:>10} {:>11} {back:>24} {uses:>21}  {st:<w$}{gone}", names[c], h(input.usage[c].bytes as f64), pd);
         let _ = writeln!(o, "{}", line.trim_end());
     }
     if let Some(m) = p.below_minimum().or_else(|| p.over_limit()) {
@@ -603,6 +608,29 @@ mod tests {
         for info in [Some(disk), None] {
             assert_eq!(storage_note(info), want);
         }
+    }
+
+    /// A row that changes hands keeps a space before what it deletes.
+    #[cfg(feature = "storage")]
+    #[test]
+    fn the_storage_report_keeps_its_columns_apart() {
+        use crate::storageplan as sp;
+        let day = 86400;
+        let now = 1_796_601_600;
+        let mut u: [budget::Usage; 4] = Default::default();
+        for (c, (rate, days)) in [(3.0e6, 30), (3.0e5, 730), (2.0e4, 3650)].into_iter().enumerate() {
+            u[c] = budget::Usage { per_day: Some(rate), retention: days * day, ..Default::default() };
+        }
+        let mut i = sp::Input::from_usage(u, false, now);
+        i.marks.retention[0] = false; // raw set by hand
+        let file = |k: i64| budget::DataFile { start: now - (k + 1) * day, end: now - k * day, size: 100 << 20, name: String::new(), keep: false };
+        let cat = |files| budget::Cat { dir: Default::default(), span: day, retention: 365 * day, files };
+        i.cats = Some([cat((0..29).rev().map(file).collect()), cat(Vec::new()), cat(Vec::new())]);
+        let base = sp::Choice::current(&i);
+        let t = storage_report(&i, &base, Some(&sp::Choice::auto()));
+        let line = t.lines().find(|l| l.contains("set → auto")).unwrap_or_else(|| panic!("{t}"));
+        assert!(line.ends_with("set → auto") || line.contains("set → auto  deletes "), "{t}");
+        assert!(line.contains("deletes"), "{t}");
     }
 
     /// fsck passes a store as sealed and counts a damaged chunk: one cut
