@@ -129,6 +129,49 @@ fn tail_follows_a_restarted_daemon() {
     assert_eq!(err.matches("waiting for it").count(), 1, "{err}");
 }
 
+/// `[custom] dir`: the numbers in its files become series with history, and
+/// are still found by glob once their file is gone.
+#[test]
+fn files_of_numbers_are_recorded() {
+    let dir = Scratch::new("custom");
+    let m = dir.0.join("metrics");
+    std::fs::create_dir_all(&m).unwrap();
+    std::fs::write(m.join("queue"), "queue.depth 12.5\n../evil 1\n").unwrap();
+    std::fs::write(dir.0.join("config.toml"), format!("fsync_seconds = 1\n[custom]\ndir = \"{}\"\n", m.display())).unwrap();
+    let d = start_daemon(&dir.0);
+    let sock = dir.0.join("sock").to_str().unwrap().to_string();
+    let mut c = Client::open(&sock, None).unwrap();
+    let until = Instant::now() + Duration::from_secs(30);
+    let found = |r: &bedside_client::proto::sensors::Reading| r.label == "x.queue.depth" && r.number() == Some(12.5);
+    while !c.sensors().unwrap().readings.iter().any(found) {
+        assert!(Instant::now() < until, "{}", std::fs::read_to_string(dir.0.join("daemon.log")).unwrap_or_default());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(c.info().unwrap().serves_sensors());
+    let log = std::fs::read_to_string(dir.0.join("daemon.log")).unwrap();
+    assert_eq!(log.matches("queue line 2: not a name").count(), 1, "{log}");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let x: Vec<String> = c.recorded_names(now - 60, now + 60).unwrap().into_iter().filter(|n| n.starts_with("x.")).collect();
+    assert_eq!(x, ["x.queue.depth"]);
+    let summary = || {
+        let out = run(&dir.0, &["summary", "--since", "1h", "--metrics", "x.*", "--json"]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let v = parsed(&String::from_utf8_lossy(&out.stdout));
+        let s = v.get("series").and_then(Value::as_arr).unwrap().first().cloned().unwrap();
+        (s.get("name").and_then(Value::as_str).unwrap().to_string(), s.get("max").and_then(Value::as_f64).unwrap())
+    };
+    // (a range ends before the second it is asked in)
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(summary(), ("x.queue.depth".to_string(), 12.5));
+    std::fs::remove_file(m.join("queue")).unwrap();
+    // (the daemon is killed: let it write the log first)
+    std::thread::sleep(Duration::from_secs(2));
+    drop((c, d));
+    assert_eq!(summary().1, 12.5, "from the files");
+    let _d = start_daemon(&dir.0);
+    assert_eq!(summary().1, 12.5);
+}
+
 /// The reports of a live daemon, through its socket: more samples than one
 /// answer holds, the JSON forms, and bad command lines.
 #[test]

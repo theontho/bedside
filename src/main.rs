@@ -19,6 +19,7 @@ mod collect;
 mod collector;
 mod completions;
 mod config;
+mod custom;
 mod daemon;
 #[cfg(feature = "storage")]
 mod db;

@@ -151,6 +151,8 @@ pub struct Daemon<'a> {
     reg: Registry,
     db: Db,
     col: Collector,
+    /// the series of `[custom] dir`, when it is set
+    custom: Option<crate::custom::Custom>,
     sample: Sample,
     /// milliseconds past `sample.t` of the sample (0 unless the interval
     /// is under a second)
@@ -254,6 +256,7 @@ impl<'a> Daemon<'a> {
             reg,
             db,
             col,
+            custom: None,
             sample: Sample::new(),
             sample_ms: 0,
             stored_t: i64::MIN,
@@ -357,6 +360,10 @@ impl<'a> Daemon<'a> {
             s += &format!("build={b}\n");
         }
         self.col.info(&mut s);
+        // (their values are in the sensor list)
+        if self.custom.is_some() && !s.contains("\nsensors=1\n") {
+            s += "sensors=1\n";
+        }
         if let Some(p) = c.price_per_kwh {
             s += &format!("price_per_kwh={p}\ncurrency={}\n", c.currency);
         }
@@ -530,6 +537,10 @@ impl<'a> Daemon<'a> {
         // prime rate counters
         self.sample.reset(self.reg.count(), now);
         self.col.sample(&mut self.reg, &mut self.sample);
+        if !self.cfg.custom_dir.as_os_str().is_empty() {
+            let max_age = std::time::Duration::from_secs(self.cfg.custom_max_age.unsigned_abs());
+            self.custom = crate::custom::Custom::start(self.cfg.custom_dir.clone(), max_age);
+        }
         self.build_info();
         self.last_info_ns = sys::mono_ns();
         on_ready();
@@ -602,6 +613,9 @@ impl<'a> Daemon<'a> {
         let t0 = sys::mono_ns();
         self.sample.reset(self.reg.count(), t);
         self.col.sample(&mut self.reg, &mut self.sample);
+        if let Some(c) = &mut self.custom {
+            c.sample(&mut self.reg, &mut self.sample);
+        }
         let now = sys::mono_ns();
         // the 12-hour per-app energy ledger (macOS; once a minute)
         self.procs.tick_ledger(now);

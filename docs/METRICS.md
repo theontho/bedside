@@ -40,7 +40,8 @@ every 30 s):
   (`pi.uv`).
 - Jetson AGX Orin: the module's input power and its three rails
   (`p.module`, `p.module.gpu_soc`, `p.module.cpu_cv`, `p.module.5v`).
-- NVIDIA GPUs through NVML, loaded with dlopen: utilization, memory, power,
+- NVIDIA GPUs through NVML (a GPU that takes over a quarter of a second to
+  answer is read less often), loaded with dlopen: utilization, memory, power,
   clocks, throttle reasons, fan, P-state, NVENC/NVDEC utilization,
   per-process VRAM and SM use. On Jetson, [GPU load](#jetson-gpu-load)
   can also come from the Linux platform driver.
@@ -183,6 +184,35 @@ detail card shows the class and the handle count.
 Nothing spawns a process per sample. Wall power is reported from the
 whole-system sensor (`p.sys`) where available, or estimated from measured
 component power, `baseline_watts` and `psu_efficiency`.
+
+## Custom metrics
+
+With `[custom] dir` in the config (docs/CONFIG.md) the daemon reads the
+files of that directory every 10 s and records each line `name value` as
+the series `x.<name>`, with history, like any other: in `export`,
+`summary` (`--metrics 'x.*'`), the protocol and the sensor list. bedside
+runs no program; a script or a cron job writes the files:
+
+```sh
+d=~/.config/bedside/metrics.d
+echo "queue.depth $(ls /var/spool/myqueue | wc -l)" > $d/.queue && mv $d/.queue $d/queue
+```
+
+- A name has ASCII letters, digits, `_`, `-`, and `.` between them, at
+  most 48 characters. A value is a number from -20 million to 20 million;
+  two decimals are kept. Empty lines and lines that start with `#` are
+  skipped. Any other line is skipped too, with a message in the log.
+- A file that was not written for `max_age` (5 minutes) is ignored, so a
+  script that stopped leaves a gap and not its last value.
+- Only regular files of the daemon's user or of root are read, up to
+  16 KiB each; links, FIFOs and devices are not. Hidden files and those that
+  end in `.tmp` or `~` are skipped: write one of these and rename it, and
+  the daemon never sees half a file.
+- At most 64 files are read, and 64 names recorded per run of the daemon.
+- The files are read apart from the sampling, so a directory on a network
+  mount that hangs costs only its own values.
+
+Every client of the daemon can read these series.
 
 ## Network interfaces
 

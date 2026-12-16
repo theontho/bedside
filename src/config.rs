@@ -184,6 +184,11 @@ pub struct Config {
     pub thresholds: Vec<crate::series::Threshold>,
     /// [collector], [collector.host.NAME]
     pub collector: Collector,
+    /// [custom] dir: a directory of `name value` files the daemon records
+    /// (crate::custom; empty: off)
+    pub custom_dir: PathBuf,
+    /// [custom] max_age: seconds after its last write that a file is ignored
+    pub custom_max_age: i64,
     /// Settings that turn on a feature this build leaves out, switched off
     /// (`crate::features::fit_config`): main prints them as warnings
     pub warnings: Vec<String>,
@@ -219,6 +224,8 @@ impl Default for Config {
             cache_ttl: 900,
             thresholds: Vec::new(),
             collector: Collector::default(),
+            custom_dir: PathBuf::new(),
+            custom_max_age: 300,
             warnings: Vec::new(),
         }
     }
@@ -472,7 +479,7 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
 }
 
 /// The sections the config has ([collector.host.NAME] apart).
-const SECTIONS: [&str; 10] = ["", "retention", "budget", "cache", "api", "thresholds", "btop", "theme", "hosts", "collector"];
+const SECTIONS: [&str; 11] = ["", "retention", "budget", "cache", "api", "thresholds", "btop", "theme", "hosts", "collector", "custom"];
 
 /// Whether [`apply_kv`] knew a key.
 enum Known {
@@ -614,6 +621,21 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
                 _ => return Ok(Known::No(key.into())),
             }
         }
+        "custom" => match key {
+            "dir" => {
+                let dir = PathBuf::from(expand(val));
+                if !val.is_empty() && !dir.is_absolute() {
+                    return Err(format!("[custom] dir = \"{val}\": want an absolute path, or one in ~/"));
+                }
+                cfg.custom_dir = dir;
+            }
+            "max_age" => {
+                cfg.custom_max_age = sys::parse_duration(val)
+                    .filter(|d| (20..=366 * 86400).contains(d))
+                    .ok_or_else(|| format!("[custom] max_age: want 20s to 1y, not '{val}'"))?
+            }
+            _ => return Ok(Known::No(key.into())),
+        },
         s if s.starts_with("collector.host.") => {
             let name = &s["collector.host.".len()..];
             if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) || name.starts_with('.') {

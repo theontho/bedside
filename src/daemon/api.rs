@@ -404,6 +404,9 @@ impl Daemon<'_> {
                 text_frame(&mut self.text_buf, out, resp::SENSORS, |s| {
                     let _ = write!(s, "t={}\n\n", self.sample.t);
                     self.col.sensor_list(&self.reg, &self.sample, s);
+                    if let Some(c) = &self.custom {
+                        c.sensor_list(&self.reg, &self.sample, s);
+                    }
                 });
             }
             req::LISTENING => {
