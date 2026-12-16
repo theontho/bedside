@@ -41,7 +41,7 @@ that row back to the view.
 | `+` / `z` | zoom in; with the pointer on a zoomed graph, on the time under it (so do a click there and `Enter`) |
 | `-` / `Z` | zoom out (live → 1h → 1d → 1w → 1mo → 3mo → 1y; a level reads the coarsest tier with a value per graph dot: on windows up to 336 columns the 1-minute tier for 1d and the 15-minute one from 1w on). Not past the level that already shows all of the host's history: the status line says when it starts, and a window that starts before the data says `since 11-04` in its label |
 | `←` / `→`, or `h` / `l` | scroll back and forth |
-| `@` | go to a time in the history: type `2026-12-01` (that day), `2026-12-01 14:30`, `14:30` (the last one) or `3h` (that long ago) and `Enter`; `Esc` cancels |
+| `@` | go to a time in the history: type `2026-12-01` (that day), `2026-12-01 14:30`, `14:30` (the last one) or `3h` (that long ago) and `Enter`; `Esc` cancels. `bedside --at T` starts there |
 | `L` / `g` | back to live |
 | `s` | one scale for download and upload (btop view) |
 | `b` | ports view: every listening TCP and UDP socket with its pid, program and command line (in it, `o` `n` sort by port or program, the same key again reverses; `/` filters as you type, on what is shown; `Esc` clears the filter, then goes back) |
@@ -56,6 +56,7 @@ that row back to the view.
 | `c` `m` `d` `n` `e` | sort the process box by CPU, memory, disk, network or energy; `T` by cumulative CPU time, TIME+ (only the keys the host offers); the active key again (or a tap on its tag) reverses the order |
 | `Enter` | detail card of the selected process (or selected group in Group mode): totals (TIME+, disk and network bytes), per-process GPU % and VRAM (`gpu_mem`), Linux cgroup/systemd unit (`cgroup`), the ports it listens on (`listens tcp :80 · udp 127.0.0.1:53`, in boxes 16 rows or taller) and, on the local host, nice, open files and sockets, memory split (Linux private/file/shared/swap; macOS resident/footprint), architecture (Apple or Intel under Rosetta 2) and idle wakeups (macOS); in Group mode shows summed metrics and top member PIDs |
 | `K` / `X` | local host only, after a `y`: SIGTERM the selected process / signal menu (`1`–`6` TERM KILL HUP INT STOP CONT, `0` any other signal, typed by name or number and `Enter`, `+`/`-` renice by 5; on Windows end, suspend, resume and priority) |
+| `O` | local host only, for your own processes: the selected process's threads (`t`), open files (`f`) and environment (`e`) ([below](#inside-a-process)) |
 | `o` / `H` / `C` | process box: only your own processes / hide the Linux kernel threads / CPU% of one core or of all cores (`proc_per_core`, saved) |
 | `/` `t` `G` `x` | process box: filter by name, command line, user, cgroup or pid (text in any case, or a regular expression after a `!`: `!^(node\|python)`; at privacy 1 and 2 only by what is shown) / tree view / group view (`Grp`, rolls up by Linux cgroup/container/systemd unit or program name fallback) / collapse children in tree or expand/fold members in group view |
 | `Space` `u` `%` | process box: pause the list / keep the order (lazy sort) / memory as % |
@@ -81,8 +82,29 @@ The filter knows literals, `.`, `[a-z]`, `[^a-z]`, `^`, `$`, `|`, `( )`,
 
 The daemon sends at most 500 processes, the top ones by the sort key. What
 works on that list (filter, scope, tree, groups, reversed order) says so
-when the host has more: `top 500/812`. The selected process is followed
-even when it falls out of the top: it is then asked for by its pid.
+when the host has more: `top 500/812`. A filter that
+is no regular expression is also looked for in the names and pids of all
+the others, though not in their command lines. The selected process is
+followed even when it falls out of the top: it is then asked for by its pid.
+
+### Inside a process
+
+`O` opens a page on the selected process: `t` its threads (id, state, CPU
+time, name), `f` its open files, `e` its environment, `r` reads the page
+again, `q` or `Esc` closes it. It works for your own processes on this
+machine only. The TUI reads each page once, when you ask for it; nothing of
+it goes to the daemon, over the network or to disk, and it is forgotten
+when the page closes. An environment often holds passwords and keys, so it
+is read and shown only after `e`. At privacy 1 and 2 the page does not open.
+
+| | threads | open files | environment |
+|---|---|---|---|
+| Linux | yes | yes, with paths; sockets by inode | yes, as the process was started with |
+| macOS | yes | yes, with paths; sockets, pipes and the rest by kind only | only to root: the system withholds it, and the page says so |
+| Windows | no | no | no |
+
+On Linux a process that guards itself (it changed user, or is not dumpable)
+counts as root's, so the page does not open for it.
 
 ## The host view
 

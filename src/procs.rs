@@ -214,6 +214,17 @@ pub fn top_of(list: &[Proc], k: Key, n: usize, pids: &[u32]) -> Vec<usize> {
     idx
 }
 
+/// [`top_n`] among the processes whose name or pid holds `text` (whatever
+/// the case), and how many there are.
+fn top_named(list: &[Proc], k: Key, n: usize, text: &str) -> (Vec<usize>, usize) {
+    let text = text.to_lowercase();
+    let mut idx: Vec<usize> = (0..list.len()).filter(|&i| list[i].name.to_lowercase().contains(&text) || list[i].pid.to_string().contains(&text)).collect();
+    let all = idx.len();
+    idx.sort_by(|&a, &b| by_rank(list, k, a, b));
+    idx.truncate(n);
+    (idx, all)
+}
+
 // ---------------------------------------------------------------- Linux parsers
 
 #[derive(Debug, PartialEq)]
@@ -560,6 +571,8 @@ pub struct Header {
     pub e12span: f64,
     /// the answer to a request for single pids, not the top rows
     pub by_pid: bool,
+    /// the answer to a request for a name: how many processes match it
+    pub matches: Option<usize>,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -639,6 +652,7 @@ pub fn parse(payload: &[u8], max: usize) -> (Header, Vec<Row>) {
             "interval" => hdr.interval = opt_num(v).unwrap_or(0.0),
             "e12span" => hdr.e12span = opt_num(v).unwrap_or(0.0),
             "pids" => hdr.by_pid = true,
+            "matches" => hdr.matches = v.parse().ok(),
             _ => {}
         }
     }
@@ -1821,6 +1835,31 @@ impl Scanner {
     }
 
     fn write_pids_at(&mut self, out: &mut String, o: Opts, pids: &[u32], now_ns: u64) {
+        let top = if pids.is_empty() { top_n(&self.list, o.key, o.n.min(500)) } else { top_of(&self.list, o.key, o.n.min(500), pids) };
+        self.write_head(out, o, if pids.is_empty() { None } else { Some(("pids", pids.len())) });
+        self.write_rows(out, o, top, now_ns);
+    }
+
+    /// [`Scanner::write`] for the processes whose name or pid holds `text`;
+    /// the header says `matches=` how many do. It looks at what every client
+    /// is sent only: not at users or command lines, which are read for the
+    /// rows of an answer, not for every process.
+    pub fn write_named(&mut self, out: &mut String, o: Opts, text: &str) {
+        // the names this scan left out (macOS), once per scan
+        #[cfg(target_os = "macos")]
+        for p in self.list.iter_mut().filter(|p| p.name.is_empty()) {
+            match self.meta.get(&p.pid).filter(|m| self.prev.get(&p.pid).is_some_and(|v| v.start == m.start)) {
+                Some(m) => p.set_name(m.name.as_bytes()),
+                None => p.set_name(crate::appenergy::proc_name(p.pid).as_bytes()),
+            }
+        }
+        let (top, all) = top_named(&self.list, o.key, o.n.min(500), text);
+        self.write_head(out, o, Some(("matches", all)));
+        self.write_rows(out, o, top, sys::mono_ns());
+    }
+
+    /// The answer's header; `sel`: what its rows were selected by.
+    fn write_head(&self, out: &mut String, o: Opts, sel: Option<(&str, usize)>) {
         let _ = write!(
             out,
             "sort={}\nkeys={}\nenergy={}\nprocs={}\nunreadable={}\nwindow={:.2}\ninterval={}\n\n",
@@ -1838,11 +1877,13 @@ impl Scanner {
             out.pop();
             let _ = write!(out, "e12span={}\n\n", self.apps.ledger.span_s(sys::mono_ns()));
         }
-        if !pids.is_empty() {
+        if let Some((what, n)) = sel {
             out.pop();
-            let _ = write!(out, "pids={}\n\n", pids.len());
+            let _ = write!(out, "{what}={n}\n\n");
         }
-        let top = if pids.is_empty() { top_n(&self.list, o.key, o.n.min(500)) } else { top_of(&self.list, o.key, o.n.min(500), pids) };
+    }
+
+    fn write_rows(&mut self, out: &mut String, o: Opts, top: Vec<usize>, now_ns: u64) {
         // Linux DRM fdinfo (AMD/Intel): read on demand for the selected rows
         // only (requested pids for `p <pids>`, or top-N rows for unfiltered
         // `p`), at most once per scan_gen so repeated answers cost nothing.
@@ -2947,6 +2988,35 @@ mod tests {
         if rows.len() > 1 {
             assert!(rows[0].mem.unwrap() >= rows[1].mem.unwrap());
         }
+    }
+
+    /// A name asked for is looked for among all processes, not the top
+    /// ones; users and arguments are not (a client may not be sent them).
+    #[test]
+    fn a_name_is_found_below_the_top_rows() {
+        let mut s = Scanner::new();
+        s.scan(sys::mono_ns(), None);
+        let o = Opts { key: Key::Mem, n: 1, args: true };
+        let all = s.list.len();
+        let mut ask = |text: &str| {
+            let mut b = String::new();
+            s.write_named(&mut b, o, text);
+            let (h, rows) = parse(b.as_bytes(), 8);
+            (h.matches.unwrap(), rows)
+        };
+        let me = std::process::id().to_string();
+        let (n, rows) = ask(&me);
+        assert!((1..=all).contains(&n) && rows.len() == 1, "{n}");
+        let name = rows[0].name.clone();
+        let (n, rows) = ask(&name.to_uppercase());
+        assert!(n >= 1 && rows.len() == 1, "{name}");
+        assert!(rows[0].name.to_lowercase().contains(&name.to_lowercase()));
+        // this test's arguments hold no such name
+        assert_eq!(ask("no process is called this").0, 0);
+        let list =
+            [(1, "init", 9.0), (7, "Äpfel", 1.0), (70, "x", 2.0)].map(|(pid, name, cpu)| Proc { pid, name: name.into(), cpu: Some(cpu), ..Default::default() });
+        assert_eq!(top_named(&list, Key::Cpu, 9, "äP"), (vec![1], 1));
+        assert_eq!(top_named(&list, Key::Cpu, 1, "7"), (vec![2], 2));
     }
 
     /// The start time, process group and foreground group columns, read

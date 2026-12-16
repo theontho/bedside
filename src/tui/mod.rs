@@ -31,7 +31,9 @@ mod fixtures;
 mod fmt;
 mod keys;
 mod model;
+mod opener;
 mod pattern;
+mod procpage;
 mod settings;
 #[cfg(test)]
 mod tests;
@@ -54,15 +56,16 @@ use draw::*;
 use fmt::*;
 use keys::*;
 use model::*;
+use opener::*;
+pub use zoom::parse_at;
 use zoom::*;
 
 use input::{Act, Ev, GraphHover, GraphKind, GraphZones, Hint, Hits, Key, Mouse, Nav};
 
-/// `--dump WxH [--zoom N] [--ports]`: render one frame as text.
+/// `--dump WxH [--ports]`: render one frame as text.
 #[derive(Clone, Debug, Default)]
 pub struct Dump {
     pub spec: String,
-    pub zoom: u8,
     /// --ports: the ports view
     pub ports: bool,
     /// --dump-ansi: keep the colours (truecolor SGR per style change).
@@ -89,6 +92,10 @@ pub(crate) fn masked<'a>(privacy: u8, level: u8, prefix: &str, n: usize, real: &
 pub struct Opts {
     /// --fleet: start in the fleet view.
     pub fleet: bool,
+    /// --at TIME: the history around then ([`parse_at`]).
+    pub at: Option<(i64, bool)>,
+    /// --zoom N: an index in the zoom levels (0: live).
+    pub zoom: u8,
     /// --privacy 1|2 (p cycles it).
     pub privacy: u8,
     /// --no-mouse: no mouse reporting (config `mouse = false` too).
@@ -120,6 +127,33 @@ pub(super) enum StatusKind {
 
 pub(crate) const BLOCKS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
+/// What fills the window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum View {
+    /// the boxes of one host
+    #[default]
+    Host,
+    /// `b`: its listening sockets
+    Ports,
+    /// `f`: every host at once
+    Fleet,
+}
+
+/// What lies over the view and takes the keys; one at a time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum Overlay {
+    #[default]
+    None,
+    /// `?`: help, live options and layout presets
+    Help,
+    /// the storage page (`S` in the help)
+    Storage,
+    /// the full-screen big-button touch menu (`≡ MENU` on a phone)
+    Menu,
+    /// `O`: threads, files and environment of a process (`State::proc_page`)
+    Proc,
+}
+
 /// Everything but the screen, so drawing can borrow state and screen apart.
 pub(crate) struct State<'c> {
     cfg: &'c Config,
@@ -127,6 +161,12 @@ pub(crate) struct State<'c> {
     info: Info,
     local: Option<Box<Local>>,
     conn: Option<Conn>,
+    /// the current host's connection being opened, whether it is a retry,
+    /// and where the history to fill in after it starts (`switch_state`)
+    opener: Opener,
+    opening: (bool, Option<i64>),
+    /// written to when a connection is open, to wake the main loop
+    wake: Option<LocalStream>,
     hosts: Vec<Host>,
     host_i: usize,
     h_cpu: Hist,
@@ -160,9 +200,10 @@ pub(crate) struct State<'c> {
     /// the connection's status as shown, and with the host's name masked
     /// (privacy 1 and 2)
     conn_status: [String; 2],
-    /// `b`: the listening sockets; their answers also feed the process
-    /// detail card's ports line
-    show_ports: bool,
+    view: View,
+    overlay: Overlay,
+    /// the listening sockets; their answers also feed the process detail
+    /// card's ports line
     ports: portsview::View,
     /// reads the sockets here while no daemon runs
     ports_local: Option<crate::listening::Collector>,
@@ -176,8 +217,6 @@ pub(crate) struct State<'c> {
     net_iface: Option<String>,
     /// btop disks box: mirrored Read/Write throughput graphs (`I` toggles).
     disk_io_mode: bool,
-    /// `?` Help, live options & layout presets overlay.
-    show_help: bool,
     /// the version and dev-build label in the help banner (sys::BUILD;
     /// tests set their own)
     build: crate::sys::Build,
@@ -185,11 +224,9 @@ pub(crate) struct State<'c> {
     /// rows `help_sel` steps through, as last drawn: the options, and the
     /// keys where they scroll
     help_rows: usize,
-    /// the storage page (opened with `S` in the `?` overlay)
-    show_storage: bool,
     storage: storageview::View,
-    /// Full-screen big-button touch menu (opened by tapping `≡ MENU` on mobile).
-    show_menu: bool,
+    /// while `Overlay::Proc` shows it, and not after
+    proc_page: Option<procpage::View>,
     menu_scroll: usize,
     menu_vmax: usize,
     menu_page: usize,
@@ -242,7 +279,6 @@ pub(crate) struct State<'c> {
     hist_fresh: usize,
     /// Fleet view (f): every host at once over its own connections.
     fleet: Option<Box<fleet::Fleet>>,
-    show_fleet: bool,
     /// A key asked to (re)connect the current host.
     want_connect: bool,
     /// The current host refused our token (or wants one we do not have):
@@ -315,20 +351,6 @@ pub struct App<'c> {
     bytes_out: u64,
     /// mouse reporting while the TUI runs (config `mouse`, --no-mouse)
     mouse: bool,
-    /// a connection being opened on a thread: (host index, retry, cache
-    /// time, the thread's answer); a newer switch replaces it
-    opening: Option<Opening>,
-    /// written by a connect thread when it is done, to wake the loop
-    wake: Option<LocalStream>,
-}
-
-struct Opening {
-    /// when the attempt began
-    at_ns: u64,
-    host_i: usize,
-    retry: bool,
-    since: Option<i64>,
-    rx: std::sync::mpsc::Receiver<Result<Conn, ConnError>>,
 }
 
 impl<'c> State<'c> {
@@ -339,6 +361,9 @@ impl<'c> State<'c> {
             info: Info::default(),
             local: None,
             conn: None,
+            opener: Opener::default(),
+            opening: (false, None),
+            wake: None,
             hosts: Vec::new(),
             host_i: 0,
             h_cpu: Hist::default(),
@@ -365,7 +390,8 @@ impl<'c> State<'c> {
             status_kind: StatusKind::None,
             status_until_ns: 0,
             conn_status: Default::default(),
-            show_ports: false,
+            view: View::Host,
+            overlay: Overlay::None,
             ports: portsview::View::default(),
             ports_local: None,
             interval_s: cfg.interval.max(1),
@@ -374,13 +400,11 @@ impl<'c> State<'c> {
             net_sync: false,
             net_iface: None,
             disk_io_mode: false,
-            show_help: false,
             build: crate::sys::BUILD,
             help_sel: 0,
             help_rows: btop::HELP_OPT_COUNT,
-            show_storage: false,
             storage: storageview::View::default(),
-            show_menu: false,
+            proc_page: None,
             menu_scroll: 0,
             menu_vmax: 0,
             menu_page: 0,
@@ -405,7 +429,6 @@ impl<'c> State<'c> {
             hist_upto: None,
             hist_fresh: 0,
             fleet: None,
-            show_fleet: false,
             want_connect: false,
             auth_err: None,
             version_err: None,
@@ -582,7 +605,7 @@ impl<'c> State<'c> {
         self.settle_until_ns != 0
             && sys::mono_ns() < self.settle_until_ns
             && self.local.is_none()
-            && !self.show_fleet
+            && self.view != View::Fleet
             && (self.connecting || self.conn.is_some())
             && !self.have_data
             && self.info.get("host").is_none()
@@ -591,7 +614,7 @@ impl<'c> State<'c> {
     /// Toggle one of the 8 numbered btop boxes (`1`–`8`), keeping at least
     /// one box visible. Returns true when visibility changed.
     fn toggle_panel(&mut self, idx: usize) -> bool {
-        if idx >= btop::BOX_COUNT || self.sub_view() || self.show_fleet {
+        if idx >= btop::BOX_COUNT || self.view != View::Host {
             return false;
         }
         let kind = btop::kind_of(self.scr_w, self.scr_h);
@@ -619,15 +642,14 @@ impl<'c> State<'c> {
         true
     }
 
-    /// A list view (ports) is shown instead of the host's boxes.
-    fn sub_view(&self) -> bool {
-        self.show_ports
-    }
-
     /// Whether the listening sockets are wanted now: the ports view, or the
     /// process detail card (its ports line).
     fn want_ports(&self) -> bool {
-        !self.show_fleet && (self.show_ports || self.pv.detail && self.pv.selected_pid.is_some())
+        match self.view {
+            View::Ports => true,
+            View::Host => self.pv.detail && self.pv.selected_pid.is_some(),
+            View::Fleet => false,
+        }
     }
 
     /// Ask for (or, with no daemon, read) the listening sockets when due.

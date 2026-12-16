@@ -59,6 +59,11 @@ pub fn client_hs(token: &str) -> Result<ClientHs, KeyError> {
 /// `timeout_ms`, if longer), so a resolver that hangs ends the attempt.
 pub fn open(addr: &str, token: &str, timeout_ms: u64) -> Result<Conn, ConnError> {
     let cn = Conn::new(crate::proto::connect_timeout(addr, crate::proto::ms(timeout_ms.max(10_000)))?);
+    authenticate(cn, token, timeout_ms)
+}
+
+/// Run the handshake on a connection just made, as [`open`] does.
+pub fn authenticate(cn: Conn, token: &str, timeout_ms: u64) -> Result<Conn, ConnError> {
     let hs = if cn.stream().is_tcp() { client_hs(token).map_err(|e| ConnError::Auth(e.into()))? } else { ClientHs::with_key(None) };
     bedside_client::auth::run(cn, hs, crate::proto::ms(timeout_ms))
 }

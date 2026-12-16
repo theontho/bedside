@@ -167,7 +167,7 @@ impl View {
 
 /// `l` in lines of at most `w` columns, broken at spaces; the lines after
 /// the first are indented.
-fn wrap(l: &str, w: usize) -> Vec<String> {
+pub(super) fn wrap(l: &str, w: usize) -> Vec<String> {
     let w = w.max(8);
     let mut out = Vec::new();
     let mut cur = String::new();

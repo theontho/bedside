@@ -51,8 +51,8 @@ impl App<'_> {
         wake_r.set_nonblocking(true)?;
         wake_w.set_nonblocking(true)?;
         term::install_signals(wake_w.as_raw_fd());
-        self.wake = wake_w.try_clone().ok();
-        self.connect_host();
+        self.st.wake = wake_w.try_clone().ok();
+        self.st.connect_host();
         let mut next_local_ns = 0;
         let mut had_local = false;
         // the first local sample's process scan (slow when cold) waits until
@@ -141,7 +141,7 @@ impl App<'_> {
                 last_age_s = now_s;
                 // a clock on screen ticks: with the next sample, or by
                 // itself when none comes
-                if self.st.show_fleet {
+                if self.st.view == View::Fleet {
                     hold(&mut held_ns, last_draw_ns + TICK_NS);
                 } else if self.st.cached_at != 0 {
                     dirty = true; // "cached Ns ago"
@@ -181,7 +181,7 @@ impl App<'_> {
             }
             // If an async local connect already finished while sizing the
             // screen, send INFO+SUBSCRIBE right away before entering poll().
-            if self.opening.is_some() && self.finish_connect() {
+            if self.st.finish_connect() {
                 dirty = true;
             }
             // ask for what the frame just drawn shows (the drawing decides
@@ -197,8 +197,7 @@ impl App<'_> {
                     dirty = true;
                 }
             }
-            if !self.st.sub_view()
-                && !self.st.show_fleet
+            if self.st.view == View::Host
                 && let Some(cn) = self.st.conn.as_mut()
             {
                 let eff_s =
@@ -267,7 +266,7 @@ impl App<'_> {
             if self.st.expire_notice(sys::mono_ns()) {
                 dirty = true;
             }
-            if self.finish_connect() {
+            if self.st.finish_connect() {
                 dirty = true;
             }
             if self.st.prefill.as_ref().is_some_and(|pf| sys::mono_ns().saturating_sub(pf.at_ns) > self.st.prefill_ns) {
@@ -309,15 +308,16 @@ impl App<'_> {
                     }
                 }
                 if std::mem::take(&mut self.st.want_connect) {
-                    self.connect_host();
+                    self.st.connect_host();
                 }
             }
             if rev(1) & crate::sys::POLLIN != 0 {
-                let _ = io::Read::read(&mut &wake_r, &mut kb);
-                dirty = true;
+                // a signal; a connection that opened says itself what to draw
+                let n = io::Read::read(&mut &wake_r, &mut kb).unwrap_or(0);
+                dirty |= kb[..n].iter().any(|&b| b != WAKE);
             }
             let net = rev(2);
-            let show_fleet = self.st.show_fleet;
+            let show_fleet = self.st.view == View::Fleet;
             let min_ns = self.st.look.opts().update_ms as u64 * 1_000_000;
             if let Some(f) = self.st.fleet.as_mut() {
                 let changed = f.handle(&pfds[3..]);
@@ -367,7 +367,7 @@ impl App<'_> {
             }
             if self.st.reconnect_at_ns != 0 && sys::mono_ns() >= self.st.reconnect_at_ns {
                 self.st.reconnect_at_ns = 0;
-                self.connect_host();
+                self.st.connect_host();
                 dirty = true;
             }
             if had_local && self.st.local.is_some() && sys::mono_ns() >= next_local_ns {
@@ -397,7 +397,7 @@ impl App<'_> {
     /// Headless: the process and sensors boxes on screen ask for their
     /// rows (two answers, for rates), at most 4 s.
     fn gather_panels(st: &mut State) {
-        if st.show_fleet || st.sub_view() || !(st.pv.want_procs || st.pv.want_sensors) {
+        if st.view != View::Host || !(st.pv.want_procs || st.pv.want_sensors) {
             return;
         }
         if st.local.is_some() {
@@ -467,7 +467,7 @@ impl App<'_> {
         let (w, h) = dump_size(spec).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("bad --dump size '{spec}' (want WxH)")))?;
         self.scr.resize(w, h);
         let st = &mut self.st;
-        if st.show_fleet {
+        if st.view == View::Fleet {
             // one live frame from every host, at most 3 s, then the period
             // view if shown, at most 3 s more
             let sub = st.fleet_sub();
@@ -504,12 +504,12 @@ impl App<'_> {
         st.draw(&mut self.scr);
         // the fleet's table (its running jobs) and period view ask once
         // they are shown
-        if st.show_fleet && Self::gather_fleet_shown(st) {
+        if st.view == View::Fleet && Self::gather_fleet_shown(st) {
             st.draw(&mut self.scr);
         }
         // --scroll N: card rows (fleet) or page rows (host view) scrolled
         if scroll > 0 {
-            if st.show_fleet {
+            if st.view == View::Fleet {
                 if let Some(f) = st.fleet.as_mut() {
                     f.scroll = scroll;
                 }
@@ -529,7 +529,7 @@ impl App<'_> {
             while i < ks.len() {
                 // a ports list shown (at first or after a key): its rows
                 // before keys that scroll it
-                if !st.show_fleet && st.want_ports() && st.ports.data.is_none() && st.ports.err.is_none() {
+                if st.want_ports() && st.ports.data.is_none() && st.ports.err.is_none() {
                     Self::gather_asked(st);
                     st.draw(&mut self.scr);
                 }
@@ -546,12 +546,12 @@ impl App<'_> {
                 Self::gather_zoom(st, w);
             }
             // a key that showed another fleet view (e, v, a, j): its answers
-            if st.show_fleet && Self::gather_fleet_shown(st) {
+            if st.view == View::Fleet && Self::gather_fleet_shown(st) {
                 st.draw(&mut self.scr);
             }
         }
         // the ports view, or a process detail card's ports
-        if !st.show_fleet && st.want_ports() {
+        if st.want_ports() {
             Self::gather_asked(st);
             st.draw(&mut self.scr);
         }
@@ -689,12 +689,15 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
     if opts.fleet {
         st.toggle_fleet();
     }
-    let mut app = App { scr: Screen::default(), st, frames: 0, bytes_out: 0, mouse: cfg.mouse && !opts.no_mouse, opening: None, wake: None };
+    st.mode = Mode::ALL[usize::from(opts.zoom).min(Mode::ALL.len() - 1)];
+    if let Some(at) = opts.at {
+        st.show_at(at, true);
+    }
+    let mut app = App { scr: Screen::default(), st, frames: 0, bytes_out: 0, mouse: cfg.mouse && !opts.no_mouse };
     if let Some(d) = dump {
-        if d.zoom > 0 {
-            app.st.mode = Mode::ALL[(d.zoom as usize).min(Mode::ALL.len() - 1)];
+        if d.ports && app.st.view == View::Host {
+            app.st.view = View::Ports;
         }
-        app.st.show_ports = d.ports;
         return app.dump(&d.spec, d.ansi, d.keys.as_deref(), d.scroll);
     }
     let t0 = sys::mono_ns();

@@ -13,37 +13,6 @@ pub(super) struct Local {
     procs_w: crate::procs::PowerMean,
 }
 
-/// Whether a refused handshake is worth another try later: not a token that
-/// is missing, rejected or unreadable, nor a daemon that cannot prove who it
-/// is. Those stay until the setting changes.
-pub(super) fn retryable(e: &AuthError) -> bool {
-    !matches!(
-        e,
-        AuthError::Rejected
-            | AuthError::Required
-            | AuthError::NoToken
-            | AuthError::NoRemote
-            | AuthError::Key(_)
-            | AuthError::NotEncrypted
-            | AuthError::ServerProof
-    )
-}
-
-/// The wait after a refusal worth retrying, in ms: 1 minute doubling to 5
-/// when the daemon limits this address, else from 10 s.
-pub(super) fn refused_wait_ms(last: u64, e: &AuthError) -> u64 {
-    let first = if matches!(e, AuthError::RateLimited) { 60_000 } else { 10_000 };
-    last.saturating_mul(2).clamp(first, 300_000)
-}
-
-/// A refusal in words.
-pub(super) fn refusal(e: &AuthError) -> String {
-    match e {
-        AuthError::RateLimited => "too many failed attempts from this address".into(),
-        e => proto::why(e),
-    }
-}
-
 /// Samples missing between the last one and the one at `t` (the host slept,
 /// or its daemon stalled): the graphs get that many gaps, so a column's
 /// place says its time. None while less than two intervals are missing, or
@@ -218,7 +187,7 @@ impl<'c> State<'c> {
 
     /// Arm the next reconnection attempt; returns the wait in seconds.
     fn schedule_reconnect(&mut self) -> u64 {
-        self.backoff_ms = if self.backoff_ms == 0 { 1000 } else { (self.backoff_ms * 2).min(10_000) };
+        self.backoff_ms = lost_wait_ms(self.backoff_ms);
         self.reconnect_at_ns = sys::mono_ns() + self.backoff_ms * 1_000_000;
         self.backoff_ms / 1000
     }
@@ -336,36 +305,59 @@ impl<'c> State<'c> {
         self.z_out = 0;
     }
 
-    /// Without a terminal (dump, tests): the whole connect sequence.
+    /// (Re)connect the current host. The connection is opened on a thread
+    /// and the main loop goes on (keys, drawing): a cached host shows at
+    /// once, and holding Tab never waits for the network; `finish_connect`
+    /// takes it. Without a terminal (dump, tests) nothing else runs
+    /// meanwhile: the whole sequence, history included, is waited for.
     pub(super) fn connect_host(&mut self) {
         self.conn = None;
         let retry = self.is_retry();
+        if self.loaded != Some(self.host_i) {
+            self.opener = Opener::default(); // another host's
+        }
         let since = self.switch_state();
-        let (addr, token) = (self.hosts[self.host_i].addr.clone(), self.hosts[self.host_i].token.clone());
         self.auth_err = None;
         self.version_err = None;
-        match crate::auth::open(&addr, &token, 3000) {
+        self.connecting = true;
+        let h = &self.hosts[self.host_i];
+        self.opener.start(&h.addr, &h.token, self.wake.as_ref());
+        self.opening = (retry, since);
+        if self.tty {
+            return;
+        }
+        while !self.finish_connect() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let until = sys::mono_ns() + self.prefill_ns;
+        while self.prefill.is_some() && sys::mono_ns() < until {
+            let Some(cn) = self.conn.as_mut() else { break };
+            match cn.fill(proto::ms(100)) {
+                Ok(Fill::Ready) => {
+                    self.drain_frames();
+                }
+                Ok(Fill::Eof) | Err(_) => break,
+                Ok(Fill::WouldBlock) => {}
+            }
+        }
+        self.timeout_prefill();
+    }
+
+    /// Take the connection being opened, if it is done. True when it was.
+    pub(super) fn finish_connect(&mut self) -> bool {
+        let Some(res) = self.opener.poll() else { return false };
+        self.connecting = false;
+        let (retry, since) = self.opening;
+        match res {
             Ok(cn) => {
                 self.connected(cn, retry);
                 self.start_prefill(since);
-                // without a terminal nothing else runs meanwhile: wait for it
-                let until = sys::mono_ns() + self.prefill_ns;
-                while self.prefill.is_some() && sys::mono_ns() < until {
-                    let Some(cn) = self.conn.as_mut() else { break };
-                    match cn.fill(proto::ms(100)) {
-                        Ok(Fill::Ready) => {
-                            self.drain_frames();
-                        }
-                        Ok(Fill::Eof) | Err(_) => break,
-                        Ok(Fill::WouldBlock) => {}
-                    }
-                }
-                self.timeout_prefill();
             }
             Err(ConnError::Auth(why)) => self.auth_failed(&why),
             Err(e @ ConnError::Version { .. }) => self.wrong_version(&e),
             Err(_) => self.connect_failed(),
         }
+        true
     }
 
     fn apply_pend_live(&mut self) {
@@ -720,69 +712,6 @@ impl<'c> State<'c> {
         self.h_tx.push(d.tx);
     }
 }
-
-impl App<'_> {
-    /// (Re)connect the current host. The connection is opened on a thread
-    /// and the loop goes on (keys, drawing): a cached host shows at once,
-    /// and holding Tab never waits for the network. `finish_connect` takes
-    /// the connection when the thread is done.
-    pub(super) fn connect_host(&mut self) {
-        if !self.st.tty {
-            return self.st.connect_host();
-        }
-        self.st.conn = None;
-        let retry = self.st.is_retry();
-        let since = self.st.switch_state();
-        self.st.connecting = true;
-        let (addr, token) = (self.st.hosts[self.st.host_i].addr.clone(), self.st.hosts[self.st.host_i].token.clone());
-        self.st.auth_err = None;
-        self.st.version_err = None;
-        let (tx, rx) = std::sync::mpsc::channel();
-        let wake = self.wake.as_ref().and_then(|w| w.try_clone().ok());
-        std::thread::spawn(move || {
-            // after a newer switch nobody listens: the connection is dropped
-            if tx.send(crate::auth::open(&addr, &token, 3000)).is_ok()
-                && let Some(mut w) = wake
-            {
-                let _ = io::Write::write(&mut w, b"c");
-            }
-        });
-        self.opening = Some(Opening { host_i: self.st.host_i, retry, since, rx, at_ns: sys::mono_ns() });
-    }
-
-    /// Take the connection the thread opened, if it is done. True when it was.
-    pub(super) fn finish_connect(&mut self) -> bool {
-        let Some(op) = self.opening.as_ref() else { return false };
-        let res = match op.rx.try_recv() {
-            Ok(r) => r,
-            // long past every limit of its own: given up, the thread's
-            // answer is dropped
-            Err(std::sync::mpsc::TryRecvError::Empty) if sys::mono_ns().saturating_sub(op.at_ns) > OPEN_MAX_NS => Err(ConnError::Timeout),
-            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(ConnError::Closed),
-        };
-        let Some(op) = self.opening.take() else { return false };
-        if op.host_i != self.st.host_i {
-            return false;
-        }
-        self.st.connecting = false;
-        match res {
-            Ok(cn) => {
-                self.st.connected(cn, op.retry);
-                self.st.start_prefill(op.since);
-            }
-            Err(ConnError::Auth(why)) => self.st.auth_failed(&why),
-            Err(e @ ConnError::Version { .. }) => self.st.wrong_version(&e),
-            Err(_) => self.st.connect_failed(),
-        }
-        true
-    }
-}
-
-/// How long opening a connection may take in all. Its steps have limits of
-/// their own (the name lookup 10 s, each address 3 s, each answer of the
-/// handshake 3 s); this one ends whatever slips past them.
-const OPEN_MAX_NS: u64 = 30_000_000_000;
 
 /// How long the history fill-in after connecting may take before it is
 /// given up (live samples' graph points are held meanwhile).

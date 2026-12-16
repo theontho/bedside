@@ -154,7 +154,7 @@ impl State<'_> {
         // window too small for any view)
         let full = self.draw_view(cx, s);
         // the storage page captures keys, so it shows even over "too small"
-        if (full && self.show_help) || (self.show_storage && (full || !self.show_menu)) {
+        if (full && self.overlay == Overlay::Help) || matches!(self.overlay, Overlay::Storage | Overlay::Proc) {
             self.draw_overlays(cx, s);
         }
         if let Some(text) = self.goto.as_deref() {
@@ -190,22 +190,20 @@ impl State<'_> {
         self.pv.want_sensors = false;
         // the host view's ticker lines still fit 8 columns (btop::kind_of
         // gives it under BOX_MIN_W columns or TICKER_MAX_ROWS rows)
-        let tiny = if self.sub_view() {
-            s.w < 20 || s.h < 5
-        } else if self.show_fleet {
-            s.w < 16 || s.h < 2
-        } else {
-            s.w < 8 || s.h < 2
+        let (min_w, min_h) = match self.view {
+            View::Ports => (20, 5),
+            View::Fleet => (16, 2),
+            View::Host => (8, 2),
         };
-        if tiny {
+        if s.w < min_w || s.h < min_h {
             s.text(0, 0, "bedside: too small", Style::DIM, s.w);
             return false;
         }
-        if self.show_menu {
+        if self.overlay == Overlay::Menu {
             btop::draw_touch_menu(self, cx, s);
             return false;
         }
-        if self.show_fleet
+        if self.view == View::Fleet
             && let Some(f) = self.fleet.as_mut()
         {
             let status = cx.scrub(&self.status);
@@ -218,7 +216,7 @@ impl State<'_> {
             }
             return true;
         }
-        if self.show_ports {
+        if self.view == View::Ports {
             if let Some(lm) = self.loading_msg().filter(|_| self.connecting) {
                 s.text(0, 0, &self.host_name(), Style::BOLD, s.w);
                 s.text(0, 2, &lm, Style::DIM, s.w);
@@ -233,11 +231,11 @@ impl State<'_> {
         true
     }
 
-    /// The `?` overlay or the storage page, over whichever view is shown.
+    /// The `?` overlay, the storage or the process page, over whichever view is shown.
     fn draw_overlays(&mut self, cx: &btop::Ctx, s: &mut Screen) {
         self.graphs.clear();
         let mut hits = std::mem::take(&mut self.hits);
-        if self.show_storage {
+        if self.overlay == Overlay::Storage {
             // the info may say so only after the page opened: then nothing
             // stays editable
             if let Some(h) = self.live_only_storage() {
@@ -248,8 +246,10 @@ impl State<'_> {
             }
             let figs = storageview::from_info(|k| self.info.get(k).map(str::to_string));
             storageview::draw(&self.storage, cx, s, &mut hits, &self.host_name(), figs, sys::now());
-        } else if self.show_help {
+        } else if self.overlay == Overlay::Help {
             self.help_rows = btop::draw_help_overlay(self, cx, s, &mut hits);
+        } else if let Some(p) = self.proc_page.as_ref().filter(|_| cx.privacy == 0) {
+            p.draw(cx, s, &mut hits);
         }
         self.hits = hits;
     }

@@ -289,27 +289,29 @@ impl<'c> State<'c> {
             return;
         }
         let now = sys::now();
-        let Some((t, day)) = parse_goto(text.trim(), &crate::tz::Zone::Local, now) else {
-            self.set_zoom_status(format_args!("not a time: {text}"));
-            return;
+        let at @ (t, day) = match parse_at(&text) {
+            Ok(at) => at,
+            Err(e) => return self.set_zoom_status(format_args!("{e}")),
         };
-        if t > now {
-            self.set_zoom_status(format_args!("{text} is still to come"));
-            return;
-        }
         if self.history_reach() < now - t - if day { 86400 } else { 0 } {
             let oldest = sys::fmt_local(now - self.history_reach());
             self.set_zoom_status(format_args!("no history at {text}: it starts {oldest}"));
             return;
         }
         self.goto = None;
-        // a day shows as a day; a time in the level shown, from live 1 hour
-        let (mode, t) = match self.mode {
-            _ if day => (Mode::D1, t + 43200),
-            Mode::Live => (Mode::H1, t),
-            m => (m, t),
+        self.show_at(at, false);
+    }
+
+    /// Show a time `parse_at` read, in the middle of the window: a day as a
+    /// day (or, to `keep` the zoom level, in that), a time in the level
+    /// shown, from live 1 hour.
+    pub(super) fn show_at(&mut self, (t, day): (i64, bool), keep: bool) {
+        let mode = match self.mode {
+            Mode::Live if !day => Mode::H1,
+            m if !day || keep && m != Mode::Live => m,
+            _ => Mode::D1,
         };
-        self.zoom_about(mode, t);
+        self.zoom_about(mode, if day { t + 43200 } else { t });
     }
 
     pub(super) fn scroll(&mut self, dir: i64) {
@@ -339,6 +341,17 @@ impl<'c> State<'c> {
 
 /// The longest text the go-to prompt takes.
 const GOTO_MAX: usize = 24;
+
+/// The time the go-to prompt and `--at` name (and whether it is a whole
+/// day), or what is wrong with it.
+pub fn parse_at(text: &str) -> Result<(i64, bool), String> {
+    let now = sys::now();
+    match parse_goto(text.trim(), &crate::tz::Zone::Local, now) {
+        None => Err(format!("not a time: {text}")),
+        Some((t, _)) if t > now => Err(format!("{text} is still to come")),
+        Some(at) => Ok(at),
+    }
+}
 
 /// What the go-to prompt takes: a date ("2026-12-01", true: the whole day)
 /// with or without a time, a time today ("14:05"; yesterday's when that is

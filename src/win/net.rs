@@ -1,10 +1,10 @@
-//! Sockets for the daemon's and the TUI's event loops: listen backlogs and
-//! non-blocking connects. WSAPoll, loopback socket pairs and the named pipe
+//! Listening sockets with a backlog of our choosing, and the table of the
+//! host's. WSAPoll, loopback socket pairs and the named pipe
 //! to the daemon (bridged to a socket, so the loops wait on sockets only)
 //! are bedside-client's (`bedside_client::transport`).
 use super::ffi::*;
 use std::io;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener};
 use std::os::windows::io::FromRawSocket;
 
 fn startup() {
@@ -26,12 +26,6 @@ fn new_socket(af: i32) -> io::Result<SOCKET> {
     // SAFETY: WSASocketW with no protocol info.
     let s = unsafe { WSASocketW(af, SOCK_STREAM, 0, std::ptr::null_mut(), 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT) };
     if s == INVALID_SOCKET { Err(last_err()) } else { Ok(s) }
-}
-
-fn set_nonblocking(s: SOCKET, nb: bool) -> io::Result<()> {
-    let mut v = nb as u32;
-    // SAFETY: FIONBIO takes a u32.
-    if unsafe { ioctlsocket(s, FIONBIO, &mut v) } != 0 { Err(last_err()) } else { Ok(()) }
 }
 
 /// `call` with `sa` as the sockaddr it takes.
@@ -67,25 +61,6 @@ pub fn listen_tcp(sa: &SocketAddr, backlog: i32) -> io::Result<TcpListener> {
     }
     // SAFETY: s is a bound socket.
     if unsafe { listen(s, backlog) } != 0 { Err(last_err()) } else { Ok(l) }
-}
-
-/// Start a non-blocking TCP connect: (socket, connected already).
-pub fn connect_nonblocking(sa: &SocketAddr) -> io::Result<(TcpStream, bool)> {
-    let s = new_socket(if sa.is_ipv4() { AF_INET } else { AF_INET6 })?;
-    // SAFETY: s is a fresh socket we own.
-    let st = unsafe { TcpStream::from_raw_socket(s as u64) };
-    set_nonblocking(s, true)?;
-    // SAFETY: p points to a sockaddr of n bytes.
-    let r = with_sockaddr(sa, |p, n| unsafe { connect(s, p, n) });
-    if r == 0 {
-        set_nonblocking(s, false)?;
-        return Ok((st, true));
-    }
-    let e = last_err();
-    if matches!(e.raw_os_error(), Some(WSAEWOULDBLOCK) | Some(WSAEINPROGRESS)) {
-        return Ok((st, false));
-    }
-    Err(e)
 }
 
 /// The listening TCP sockets and the bound UDP sockets (UDP has no listen

@@ -119,6 +119,10 @@ pub struct PanelState {
     /// the selected process was not among the top rows of the last answer:
     /// it is asked for by its pid too
     off_top: bool,
+    /// the last rows of `rows` are from below the top ones: the selected
+    /// process, and what the daemon found for the filter (`find_names`)
+    extra: usize,
+    find_names: bool,
     /// the local user's name (for the scope filter), looked up once
     me: String,
     /// on-demand details of the selected local process: (pid, read at, data)
@@ -158,6 +162,7 @@ impl PanelState {
 
     /// The host's process and sensor data, moved out for the host cache.
     pub fn take_data(&mut self) -> PanelData {
+        self.rows.truncate(self.top_rows());
         PanelData {
             hdr: std::mem::take(&mut self.hdr),
             rows: std::mem::take(&mut self.rows),
@@ -195,6 +200,8 @@ impl PanelState {
         self.filter_edit = false;
         self.cancel_prompt();
         self.off_top = false;
+        self.extra = 0;
+        self.find_names = false;
         self.insp = None;
         self.wake_prev = None;
         self.wake_rate = None;
@@ -214,6 +221,14 @@ impl PanelState {
             return;
         }
         let (h, mut rows) = procs::parse(payload, MAX_ROWS);
+        let top = self.top_rows();
+        if h.by_pid {
+            // the selected process from below the top rows (gone: no row)
+            rows.retain(|r| self.off_top && Some(r.pid) == self.selected_pid);
+        } else if h.matches.is_some() {
+            // what matches the filter there: the top ones are shown already
+            rows.retain(|r| self.find_names && !self.rows[..top].iter().any(|t| t.pid == r.pid));
+        }
         let sample_ts = sys::now();
         // Update per-process CPU% history for the detail box graph
         for r in &rows {
@@ -225,27 +240,43 @@ impl PanelState {
                 q.push_back((sample_ts, c as f32));
             }
         }
-        if self.proc_hist.len() > MAX_ROWS * 2 {
-            let live: HashSet<i32> = rows.iter().map(|r| r.pid).collect();
-            self.proc_hist.retain(|pid, _| live.contains(pid));
-        }
-        if h.by_pid {
-            // the selected process from below the top rows (gone: no row)
-            if self.off_top {
-                self.rows.retain(|r| Some(r.pid) != self.selected_pid);
-                self.rows.extend(rows.into_iter().filter(|r| Some(r.pid) == self.selected_pid));
-            }
+        if h.by_pid || h.matches.is_some() {
+            // in place of the rows the last such answer added
+            let mut extra = self.rows.split_off(top);
+            let sel = self.selected_pid;
+            extra.retain(|r| if h.by_pid { !self.off_top || Some(r.pid) != sel } else { self.off_top && Some(r.pid) == sel });
+            rows.retain(|r| !extra.iter().any(|e| e.pid == r.pid));
+            extra.extend(rows);
+            self.add_below_top(extra);
             return;
         }
-        self.off_top = self.selected_pid.is_some_and(|p| h.procs.saturating_sub(h.unreadable) > rows.len() && !rows.iter().any(|r| r.pid == p));
-        if self.off_top {
-            // its last row until the answer for its pid
-            let sel = self.selected_pid;
-            rows.extend(self.rows.iter().find(|r| Some(r.pid) == sel).cloned());
+        if self.proc_hist.len() > MAX_ROWS * 3 {
+            let live: HashSet<i32> = rows.iter().chain(&self.rows[top..]).map(|r| r.pid).collect();
+            self.proc_hist.retain(|pid, _| live.contains(pid));
         }
+        self.off_top = self.selected_pid.is_some_and(|p| h.procs.saturating_sub(h.unreadable) > rows.len() && !rows.iter().any(|r| r.pid == p));
+        // the last rows from below the top until the answers for them
+        let new: HashSet<i32> = rows.iter().map(|r| r.pid).collect();
+        let sel = self.selected_pid.filter(|_| self.off_top);
+        let keep = |(i, r): &(usize, procs::Row)| !new.contains(&r.pid) && (*i >= top && self.find_names || Some(r.pid) == sel);
+        let below = std::mem::take(&mut self.rows).into_iter().enumerate().filter(keep).map(|(_, r)| r).collect();
         self.hdr = h;
         self.rows = rows;
+        self.add_below_top(below);
         self.have_procs = true;
+    }
+
+    /// `below`, from below the top rows, after them.
+    fn add_below_top(&mut self, mut below: Vec<procs::Row>) {
+        below.sort_by(|a, b| row_rank(b, self.key).partial_cmp(&row_rank(a, self.key)).unwrap_or(std::cmp::Ordering::Equal));
+        self.extra = below.len();
+        self.rows.extend(below);
+    }
+
+    /// Text to have the daemon look for among the processes below the top
+    /// rows: the filter, unless it is an expression.
+    fn names_wanted(&self) -> Option<&str> {
+        (!self.filter.is_empty() && !self.filter.starts_with('!') && self.partial_total_procs().is_some()).then_some(self.filter.as_str())
     }
 
     pub fn on_sensors(&mut self, payload: &[u8]) {
@@ -284,6 +315,10 @@ impl PanelState {
             if let Some(pid) = self.selected_pid.filter(|_| self.off_top) {
                 let _ = crate::proto::procs::request_pids_frame(&mut b, key, 1, &[pid as u32]);
             }
+            let cap = crate::proto::info::CAP_PROC_NAME;
+            let can = info.get("caps").is_some_and(|c| c.split(',').any(|c| c == cap));
+            let name = self.names_wanted().filter(|_| can);
+            self.find_names = name.is_some_and(|n| crate::proto::procs::request_named_frame(&mut b, key, MAX_ROWS as u16, n).is_some());
         }
         if self.want_sensors && supports_sensors(info) && (self.s_req_ns == 0 || now.saturating_sub(self.s_req_ns) >= 5_000_000_000) {
             self.s_req_ns = now;
@@ -328,6 +363,12 @@ impl PanelState {
                     sc.write_pids(&mut b, procs::Opts { key: self.key, n: 1, args: true }, &[pid as u32]);
                     self.on_procs(b.as_bytes());
                 }
+                self.find_names = self.names_wanted().is_some();
+                if let Some(name) = self.names_wanted() {
+                    b.clear();
+                    sc.write_named(&mut b, procs::Opts { key: self.key, n: MAX_ROWS, args: true }, name);
+                    self.on_procs(b.as_bytes());
+                }
             }
         }
         let now = sys::mono_ns();
@@ -359,6 +400,7 @@ impl PanelState {
             8 | 127 => {
                 self.filter.pop();
                 self.scroll = 0;
+                self.p_req_ns = 0;
             }
             _ => {
                 if let Some(c) = self.typed.push(k).filter(|c| self.filter.len() + c.len_utf8() <= 48) {
@@ -674,6 +716,7 @@ impl PanelState {
         }
         match self.partial_total_procs() {
             _ if !self.narrowed() => sf!(64, "no readable processes"),
+            Some(tot) if self.find_names => sf!(64, "no match in the names of {tot} processes"),
             Some(tot) => sf!(64, "no match in the top {} of {tot} processes", self.top_rows()),
             None => sf!(64, "no matching processes"),
         }
@@ -684,9 +727,9 @@ impl PanelState {
         self.narrowed() || self.tree || self.reverse || self.grouped
     }
 
-    /// The top rows received (without a process followed by its pid).
+    /// The top rows received (without those from below them).
     fn top_rows(&self) -> usize {
-        self.rows.len() - usize::from(self.off_top && self.rows.last().is_some_and(|r| Some(r.pid) == self.selected_pid))
+        self.rows.len().saturating_sub(self.extra)
     }
 
     /// Only some of the rows are shown: a filter, or a kind left out.
@@ -1924,7 +1967,10 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail, hover: Opti
         let hints: &[&str] = if d.local && sys::IS_WINDOWS {
             &["X menu", "K end", "Enter close", "/ filter", "G grp", "t tree", "x fold", "o mine", "C cpu%", "T time", "u lazy", "Space pause", "% mem"]
         } else if d.local {
-            &["X signal", "K term", "Enter close", "/ filter", "G grp", "t tree", "x fold", "o mine", "C cpu%", "T time", "u lazy", "Space pause", "% mem"]
+            &[
+                "X signal", "K term", "Enter close", "O threads, files", "/ filter", "G grp", "t tree", "x fold", "o mine", "C cpu%", "T time", "u lazy",
+                "Space pause", "% mem",
+            ]
         } else {
             &["Enter close", "/ filter", "G grp", "t tree", "x fold", "o mine", "C cpu%", "T time", "u lazy", "Space pause", "% mem"]
         };
@@ -2998,6 +3044,69 @@ mod tests {
         // not all that many processes: it is simply gone
         st.on_procs(b"sort=cpu\nkeys=cpu\nprocs=1\nwindow=2.00\n\n10\tu\t9\t1\t-\t-\t-\t-\t-\tbusy\t\t1\tS\t1\n");
         assert!(st.rows.len() == 1 && !st.off_top);
+    }
+
+    /// TUI-1: the filter also finds processes below the top rows, where the
+    /// daemon can look for a name.
+    #[test]
+    fn the_filter_finds_names_below_the_top_rows() {
+        use crate::proto::Conn;
+        let mut st = with_rows(&[(10, 1, "busy"), (11, 1, "pgtop")], 900);
+        let (a, mut b) = sys::LocalStream::pair().unwrap();
+        let mut cn = Conn::new(crate::proto::Stream::Local(a));
+        let mut asked = |st: &mut PanelState, info: &str| {
+            let mut i = Info::default();
+            i.set(info.as_bytes());
+            (st.want_procs, st.p_req_ns) = (true, 0);
+            st.maybe_request(&mut cn, &i, 2);
+            let mut buf = [0u8; 64];
+            let n = std::io::Read::read(&mut b, &mut buf).unwrap();
+            buf[..n].to_vec()
+        };
+        let new = "procs=cpu\ncaps=changes,procs-name\n";
+        let plain = |n: u16| {
+            let mut w = Vec::new();
+            crate::proto::procs::request_frame(&mut w, Default::default(), n);
+            w
+        };
+        let mut named = plain(MAX_ROWS as u16);
+        crate::proto::procs::request_named_frame(&mut named, Default::default(), MAX_ROWS as u16, "pg").unwrap();
+        // no filter, an older daemon, an expression: the top rows only
+        assert_eq!(asked(&mut st, new), plain(40));
+        for (f, info) in [("pg", "procs=cpu\n"), ("!pg", new)] {
+            st.filter = f.into();
+            assert_eq!(asked(&mut st, info), plain(MAX_ROWS as u16), "{f}");
+        }
+        st.filter = "pg".into();
+        assert_eq!(asked(&mut st, new), named);
+        let row = |pid: i32, cpu: f32, name: &str| format!("{pid}\tu\t{cpu}\t1\t-\t-\t-\t-\t-\t{name}\t\t1\tS\t1\n");
+        let head = "sort=cpu\nkeys=cpu\nprocs=900\nwindow=2.00\n";
+        let top = format!("{head}\n{}{}", row(10, 9.0, "busy"), row(11, 8.0, "pgtop"));
+        let found = format!("{head}matches=3\n\n{}{}{}", row(11, 8.0, "pgtop"), row(12, 0.5, "pg"), row(13, 0.2, "pgbouncer"));
+        for _ in 0..2 {
+            st.on_procs(top.as_bytes());
+            st.on_procs(found.as_bytes());
+            assert_eq!(pids(&mut st), [11, 12, 13]);
+            assert_eq!((st.top_rows(), st.partial_total_procs()), (2, Some(900)));
+            // one point each a round (the fixture gave the first two one)
+            let n = st.proc_hist[&10].len();
+            assert_eq!((st.proc_hist[&11].len(), st.proc_hist[&12].len()), (n, n - 1));
+        }
+        // they stay until the next answer, also with one of them selected
+        st.on_procs(top.as_bytes());
+        assert_eq!(pids(&mut st), [11, 12, 13]);
+        st.selected_pid = Some(13);
+        st.on_procs(top.as_bytes());
+        assert!(st.off_top);
+        st.on_procs(format!("{head}pids=1\n\n{}", row(13, 0.7, "pgbouncer")).as_bytes());
+        st.on_procs(format!("{head}matches=2\n\n{}", row(12, 0.5, "pg")).as_bytes());
+        assert_eq!(pids(&mut st), [11, 13, 12]);
+        // without the filter they go
+        st.selected_pid = None;
+        st.filter.clear();
+        asked(&mut st, new);
+        st.on_procs(top.as_bytes());
+        assert_eq!(pids(&mut st), [10, 11]);
     }
 
     #[test]

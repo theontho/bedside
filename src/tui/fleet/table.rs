@@ -1499,7 +1499,7 @@ mod tests {
         srv.set_read_timeout(Some(std::time::Duration::from_millis(300))).unwrap();
         let h = &mut f.hosts[0];
         h.info.set(b"host=box\n");
-        h.conn = Some(Conn::new(Stream::Local(a)));
+        h.conn = Some(Conn::new(proto::Stream::Local(a)));
         f.open = true;
         let read = |srv: &mut crate::sys::LocalStream| {
             let mut got = Vec::new();

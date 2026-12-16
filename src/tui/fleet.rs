@@ -7,23 +7,20 @@
 //! With more hosts than the cards fit, a table takes their place, and `e`
 //! shows the energy and cost per host over a period (`table`).
 use super::btop::{self, Ctx, Rect, Reg, st_, tag, tag_r};
-use super::conn::{missed, refusal, refused_wait_ms, retryable};
+use super::conn::missed;
 use super::graph::{self, ColorBy, Grad};
 use super::input::{Act, GraphHover, GraphKind, GraphZones, Hint, Hits, Nav};
+use super::opener::{Opener, lost_wait_ms, refusal, refused_wait_ms, retryable};
 use super::term::{Ink, Screen, Style};
 use super::{Dir, GpuKind, Hist, Info, gpus_of, power_of, sf, short_gpu_name, ulen, watts_str};
 use crate::config::Host as CfgHost;
-use crate::proto::{self, Conn, Fill, Stream, resp};
-use crate::sys;
-use crate::sys::AsRawFd;
+use crate::proto::{self, Conn, ConnError, Fill, resp};
+use crate::sys::{self, LocalStream};
 use bedside_client::AuthError;
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::mpsc;
 
 /// Hosts the fleet view connects to and shows (more are counted in the
 /// footer); the view scrolls when they do not fit.
 pub const MAX_HOSTS: usize = 256;
-const MAX_ADDRS: usize = 8;
 const MAX_GPU_ROWS: usize = 2;
 /// How often the fleet cards view asks each host for its busiest process.
 /// Longer than the daemon's 10 s `procs_until_ns` TTL so remote daemons can
@@ -65,21 +62,13 @@ pub struct FHost {
     addr: String,
     /// `[hosts]` token spec ("" = none)
     token: String,
-    /// handshake in progress on `conn` (TCP): info and subscription wait for it
-    hs: Option<crate::auth::ClientHs>,
     /// App host index (the key that opens this host in the main view).
     idx: usize,
+    /// the connection, past its handshake
     conn: Option<Conn>,
-    /// name lookup in progress (TCP hosts), on its own thread so slow DNS
-    /// never freezes the UI. Kept past its deadline (and while the view is
-    /// closed), so a resolver that hangs holds one thread per host
-    res: Option<mpsc::Receiver<Vec<SocketAddr>>>,
-    /// its addresses, tried in order until one connects
-    addrs: Vec<SocketAddr>,
-    addr_i: usize,
-    /// non-blocking connect in progress
-    pend: Option<TcpStream>,
-    pend_until_ns: u64,
+    /// the connection being opened. Kept while the view is closed, so a
+    /// resolver that hangs holds one thread per host
+    opener: Opener,
     state: HostState,
     /// why the daemon refused the last connection ("" when it did not)
     why: String,
@@ -142,14 +131,9 @@ impl FHost {
             name: h.name.clone(),
             addr: h.addr.clone(),
             token: h.token.clone(),
-            hs: None,
             idx,
             conn: None,
-            res: None,
-            addrs: Vec::new(),
-            addr_i: 0,
-            pend: None,
-            pend_until_ns: 0,
+            opener: Opener::default(),
             state: HostState::Idle,
             why: String::new(),
             zone: None,
@@ -257,7 +241,7 @@ impl FHost {
     }
 
     fn schedule(&mut self) {
-        self.backoff_ms = if self.backoff_ms == 0 { 1000 } else { (self.backoff_ms * 2).min(10_000) };
+        self.backoff_ms = lost_wait_ms(self.backoff_ms);
         self.why.clear();
         self.retry_later();
     }
@@ -272,11 +256,6 @@ impl FHost {
         self.state = HostState::Down;
     }
 
-    fn failed(&mut self) {
-        self.pend = None;
-        self.schedule();
-    }
-
     fn lost(&mut self) {
         self.conn = None;
         self.schedule();
@@ -286,7 +265,6 @@ impl FHost {
     /// that can help, else shown as failed until the view is reopened.
     fn auth_failed(&mut self, e: &AuthError) {
         self.conn = None;
-        self.hs = None;
         self.why = refusal(e);
         if retryable(e) {
             self.backoff_ms = refused_wait_ms(self.backoff_ms, e);
@@ -312,25 +290,13 @@ impl FHost {
         self.zone = own_zone.then(|| crate::tz::Zone::of_host(self.info.get("tz"), self.info.get("tz_offset").and_then(|o| o.trim().parse().ok()))).flatten();
     }
 
-    fn established(&mut self, stream: Stream) {
-        let mut cn = Conn::new(stream);
+    /// A connection ready for requests: ask for the info and the samples.
+    fn established(&mut self, mut cn: Conn) {
         let mut b = Vec::with_capacity(16);
-        // the hello first, on every stream; a token over TCP only
-        let token = if cn.stream().is_tcp() { self.token.as_str() } else { "" };
-        match crate::auth::client_hs(token) {
-            Ok(mut hs) => {
-                hs.first_frame(&mut b);
-                self.hs = Some(hs);
-            }
-            Err(e) => return self.auth_failed(&AuthError::Key(e)),
-        }
-        if cn.send(&b).is_err() {
-            return self.lost();
-        }
-        self.conn = Some(cn);
+        proto::empty_frame(&mut b, proto::req::INFO);
+        proto::subscribe_frame(&mut b);
         // answers asked for on the last connection never come
         self.pending = 0;
-        self.state = if self.hs.is_some() { HostState::Connecting } else { HostState::Live };
         self.live_seen = false;
         self.prefilled = false;
         self.filled = false;
@@ -338,94 +304,33 @@ impl FHost {
         self.top_followup_at_ns = 0;
         self.top_retry_armed = false;
         self.last_frame_ns = sys::mono_ns();
+        if cn.send(&b).is_err() {
+            return self.lost();
+        }
+        self.backoff_ms = 0;
+        self.why.clear();
+        self.conn = Some(cn);
+        self.state = HostState::Live;
     }
 
-    fn start_connect(&mut self) {
+    fn start_connect(&mut self, wake: Option<&LocalStream>) {
         self.state = HostState::Connecting;
-        let path = self.addr.strip_prefix("unix:");
-        if path.is_some() || sys::is_socket_path(&self.addr) {
-            match proto::connect(&self.addr) {
-                Ok(s) => self.established(s),
-                Err(_) => self.failed(),
-            }
-            return;
-        }
-        self.pend_until_ns = sys::mono_ns() + 10_000_000_000;
-        // the last lookup is still out: its answer will do
-        if let Some(rx) = &self.res
-            && matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty))
-        {
-            return;
-        }
-        // resolved again on every attempt (addresses change); the answer is
-        // picked up by tick()
-        let (host, port) = proto::split_host_port(&self.addr, proto::PORT_DEFAULT);
-        let (tx, rx) = mpsc::channel();
-        let lookup = move || {
-            let list: Vec<SocketAddr> = (host.as_str(), port).to_socket_addrs().map(|it| it.take(MAX_ADDRS).collect()).unwrap_or_default();
-            // the fleet gave up on it meanwhile: nobody receives
-            let _ = tx.send(list);
-        };
-        if let Err(e) = std::thread::Builder::new().name("fleet-lookup".into()).spawn(lookup) {
-            // no thread: resolve here (blocking, as before)
-            drop(e);
-            let (host, port) = proto::split_host_port(&self.addr, proto::PORT_DEFAULT);
-            self.addrs = (host.as_str(), port).to_socket_addrs().map(|it| it.take(MAX_ADDRS).collect()).unwrap_or_default();
-            self.addr_i = 0;
-            return self.connect_next();
-        }
-        self.res = Some(rx);
-        self.take_resolve();
+        self.opener.start(&self.addr, &self.token, wake);
     }
 
-    /// A finished lookup: connect to its first address.
-    fn take_resolve(&mut self) {
-        let Some(rx) = &self.res else { return };
-        match rx.try_recv() {
-            Ok(list) => {
-                self.res = None;
-                self.reconnect_at_ns = 0; // a late answer, in place of a retry
-                self.state = HostState::Connecting;
-                self.addrs = list;
-                self.addr_i = 0;
-                self.connect_next();
+    /// The attempt to connect, if it is done. True when it was.
+    fn finish_connect(&mut self) -> bool {
+        match self.opener.poll() {
+            None => return false,
+            Some(Ok(cn)) => self.established(cn),
+            Some(Err(ConnError::Auth(e))) => self.auth_failed(&e),
+            Some(Err(ConnError::Version { daemon })) => {
+                self.reconnect_at_ns = 0;
+                self.state = HostState::Version(daemon);
             }
-            Err(mpsc::TryRecvError::Empty) => {}
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.res = None;
-                self.addrs.clear();
-                self.addr_i = 0;
-                self.connect_next();
-            }
+            Some(Err(_)) => self.schedule(),
         }
-    }
-
-    /// Non-blocking connect to the next address of the lookup; every
-    /// address failed: down (retried with backoff).
-    fn connect_next(&mut self) {
-        while self.addr_i < self.addrs.len() {
-            match connect_nonblocking(&self.addrs[self.addr_i]) {
-                Ok((tcp, true)) => {
-                    let _ = tcp.set_nonblocking(false);
-                    let _ = tcp.set_nodelay(true);
-                    return self.established(Stream::Tcp(tcp));
-                }
-                Ok((fd, false)) => {
-                    self.pend = Some(fd);
-                    self.pend_until_ns = sys::mono_ns() + 3_000_000_000;
-                    return;
-                }
-                Err(_) => self.addr_i += 1,
-            }
-        }
-        self.failed();
-    }
-
-    /// The pending connect failed or timed out: the next address, if any.
-    fn pend_failed(&mut self) {
-        self.pend = None;
-        self.addr_i += 1;
-        self.connect_next();
+        true
     }
 
     fn on_top(&mut self, payload: &[u8]) {
@@ -459,66 +364,13 @@ impl FHost {
     }
 }
 
-/// Start a non-blocking TCP connect: (socket, connected already).
-#[cfg(unix)]
-fn connect_nonblocking(sa: &SocketAddr) -> std::io::Result<(TcpStream, bool)> {
-    use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
-    // SAFETY: plain socket(2)/fcntl(2)/connect(2) calls on a fresh fd with
-    // properly sized and zero-initialized sockaddr structures.
-    unsafe {
-        let fam = if sa.is_ipv4() { libc::AF_INET } else { libc::AF_INET6 };
-        let raw = libc::socket(fam, libc::SOCK_STREAM, 0);
-        if raw < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let fd = OwnedFd::from_raw_fd(raw);
-        let fl = libc::fcntl(raw, libc::F_GETFL);
-        libc::fcntl(raw, libc::F_SETFL, fl | libc::O_NONBLOCK);
-        let r = match sa {
-            SocketAddr::V4(a) => {
-                let mut s: libc::sockaddr_in = std::mem::zeroed();
-                #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-                {
-                    s.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
-                }
-                s.sin_family = libc::AF_INET as libc::sa_family_t;
-                s.sin_port = a.port().to_be();
-                s.sin_addr = libc::in_addr { s_addr: u32::from_ne_bytes(a.ip().octets()) };
-                libc::connect(raw, (&s as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t)
-            }
-            SocketAddr::V6(a) => {
-                let mut s: libc::sockaddr_in6 = std::mem::zeroed();
-                #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-                {
-                    s.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
-                }
-                s.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-                s.sin6_port = a.port().to_be();
-                s.sin6_addr = libc::in6_addr { s6_addr: a.ip().octets() };
-                s.sin6_scope_id = a.scope_id();
-                libc::connect(raw, (&s as *const libc::sockaddr_in6).cast(), std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t)
-            }
-        };
-        if r == 0 {
-            libc::fcntl(raw, libc::F_SETFL, fl);
-            return Ok((TcpStream::from_raw_fd(fd.into_raw_fd()), true));
-        }
-        let e = std::io::Error::last_os_error();
-        if e.raw_os_error() == Some(libc::EINPROGRESS) {
-            return Ok((TcpStream::from_raw_fd(fd.into_raw_fd()), false));
-        }
-        Err(e)
-    }
-}
-
-#[cfg(windows)]
-use crate::win::net::connect_nonblocking;
-
 pub struct Fleet {
     hosts: Vec<FHost>,
     /// pollfd index (from the first fleet fd) -> host index, as filled by fds()
     fd_host: Vec<usize>,
     open: bool,
+    /// written to when a connection is open, to wake the main loop
+    pub(super) wake: Option<LocalStream>,
     /// hosts in the table beyond MAX_HOSTS (named in the footer)
     pub extra: usize,
     /// first card row shown (wheel, swipe, arrows, PgUp/PgDn, Home/End)
@@ -566,6 +418,7 @@ impl Fleet {
             hosts,
             fd_host: Vec::new(),
             open: false,
+            wake: None,
             extra,
             scroll: 0,
             grid: Grid::default(),
@@ -618,9 +471,8 @@ impl Fleet {
         for h in &mut self.hosts {
             h.backoff_ms = 0;
             h.reconnect_at_ns = 0;
-            if h.conn.is_none() && h.pend.is_none() && !h.dup {
-                h.hs = None;
-                h.start_connect();
+            if h.conn.is_none() && !h.dup {
+                h.start_connect(self.wake.as_ref());
             }
         }
     }
@@ -630,8 +482,7 @@ impl Fleet {
         self.open = false;
         for h in &mut self.hosts {
             h.conn = None;
-            h.hs = None;
-            h.pend = None;
+            h.opener.stop();
             h.reconnect_at_ns = 0;
             h.top_followup_at_ns = 0;
             h.top_retry_armed = false;
@@ -639,22 +490,17 @@ impl Fleet {
         }
     }
 
-    /// Append the pollfds to wait on (connections and pending connects).
+    /// Append the pollfds to wait on.
     pub fn fds(&mut self, out: &mut Vec<crate::sys::PollFd>) {
         self.fd_host.clear();
         if !self.open {
             return;
         }
         for (i, h) in self.hosts.iter().enumerate() {
-            let p = if let Some(cn) = &h.conn {
-                crate::sys::PollFd { fd: cn.fd(), events: crate::sys::POLLIN, revents: 0 }
-            } else if let Some(fd) = &h.pend {
-                crate::sys::PollFd { fd: fd.as_raw_fd(), events: crate::sys::POLLOUT, revents: 0 }
-            } else {
-                continue;
-            };
-            out.push(p);
-            self.fd_host.push(i);
+            if let Some(cn) = &h.conn {
+                out.push(crate::sys::pollfd(cn.fd(), crate::sys::POLLIN));
+                self.fd_host.push(i);
+            }
         }
     }
 
@@ -665,23 +511,7 @@ impl Fleet {
             if p.revents == 0 {
                 continue;
             }
-            let hi = self.fd_host[k];
-            let h = &mut self.hosts[hi];
-            if let Some(fd) = h.pend.as_ref().filter(|fd| fd.as_raw_fd() == p.fd) {
-                changed = true;
-                // SO_ERROR: the connect's outcome
-                let failed = !matches!(fd.take_error(), Ok(None));
-                if failed || p.revents & (crate::sys::POLLERR | crate::sys::POLLHUP | crate::sys::POLLNVAL) != 0 {
-                    h.pend_failed();
-                    continue;
-                }
-                let Some(tcp) = h.pend.take() else { continue };
-                let _ = tcp.set_nonblocking(false);
-                let _ = tcp.set_nodelay(true);
-                h.established(Stream::Tcp(tcp));
-                continue;
-            }
-            changed |= self.read_host(hi, 0);
+            changed |= self.read_host(self.fd_host[k], 0);
         }
         changed
     }
@@ -716,10 +546,14 @@ impl Fleet {
         !self.period_on && self.sub == Sub::Cards && !self.table_on && self.layout != table::Layout::Table
     }
 
-    /// Timers: pending connects that took too long, silent connections,
+    /// Connections that opened, and the timers: silent connections,
     /// reconnects that are due. True when something changed.
     pub fn tick(&mut self) -> bool {
         if !self.open {
+            // what was still opening when the view closed
+            for h in &mut self.hosts {
+                h.opener.poll();
+            }
             return false;
         }
         let now = sys::mono_ns();
@@ -729,28 +563,12 @@ impl Fleet {
             if h.dup {
                 continue;
             }
-            if h.res.is_some() {
-                h.take_resolve();
-                if h.res.is_none() {
-                    changed = true;
-                } else if h.state == HostState::Connecting && now >= h.pend_until_ns {
-                    h.failed(); // a lookup that does not finish
-                    changed = true;
-                }
-            }
-            if h.pend.is_some() && now >= h.pend_until_ns {
-                h.pend_failed();
-                changed = true;
-            }
+            changed |= h.conn.is_none() && h.finish_connect();
             if !shows_top {
                 h.top_followup_at_ns = 0;
                 h.top_retry_armed = false;
             }
-            // only once the handshake is done: `have` and `info` survive a
-            // reconnect, and a request sent mid-handshake is refused by an
-            // auth = required daemon, which the handshake then takes as an
-            // authentication failure
-            if shows_top && h.have && h.hs.is_none() && h.state == HostState::Live && h.info.get("procs").is_some_and(|v| !v.is_empty()) {
+            if shows_top && h.have && h.state == HostState::Live && h.info.get("procs").is_some_and(|v| !v.is_empty()) {
                 let followup = h.top_followup_at_ns != 0 && now >= h.top_followup_at_ns;
                 let regular = h.top_followup_at_ns == 0 && (h.top_req_ns == 0 || now.saturating_sub(h.top_req_ns) >= TOP_EVERY_NS);
                 if (followup || regular)
@@ -769,9 +587,9 @@ impl Fleet {
                     changed = true;
                 }
             }
-            if h.conn.is_none() && h.pend.is_none() && h.reconnect_at_ns != 0 && now >= h.reconnect_at_ns {
+            if h.conn.is_none() && h.reconnect_at_ns != 0 && now >= h.reconnect_at_ns {
                 h.reconnect_at_ns = 0;
-                h.start_connect();
+                h.start_connect(self.wake.as_ref());
                 changed = true;
             }
         }
@@ -789,16 +607,8 @@ impl Fleet {
             if h.reconnect_at_ns != 0 {
                 t = t.min(h.reconnect_at_ns.saturating_sub(now));
             }
-            if h.pend.is_some() {
-                t = t.min(h.pend_until_ns.saturating_sub(now));
-            }
             if h.top_followup_at_ns != 0 {
                 t = t.min(h.top_followup_at_ns.saturating_sub(now));
-            }
-            // a lookup is checked for its answer every 50 ms (one past its
-            // deadline: whenever the loop wakes)
-            if h.res.is_some() && h.state == HostState::Connecting {
-                t = t.min(50_000_000);
             }
         }
         (t / 1_000_000 + 1) as i32
@@ -811,33 +621,24 @@ impl Fleet {
         let mut pfds = Vec::new();
         while sys::mono_ns() < until {
             let mut done = true;
-            let mut resolving = false;
+            let mut opening = false;
             for h in &mut self.hosts {
+                h.finish_connect();
                 if !h.dup && (!h.live_seen || !h.filled) && !matches!(h.state, HostState::Down | HostState::AuthFailed | HostState::Version(_)) {
                     done = false;
                 }
-                if h.res.is_some() {
-                    h.take_resolve();
-                    resolving |= h.res.is_some() && h.state == HostState::Connecting;
-                }
+                opening |= h.opener.busy();
             }
             if done {
                 break;
             }
             pfds.clear();
             self.fds(&mut pfds);
-            if pfds.is_empty() && !resolving {
+            if pfds.is_empty() && !opening {
                 break;
             }
-            super::poll_fds(&mut pfds, if resolving { 20 } else { 100 });
+            super::poll_fds(&mut pfds, if opening { 5 } else { 100 });
             self.handle(&pfds);
-            // only pending-connect timeouts here: no reconnects in a dump
-            let now = sys::mono_ns();
-            for h in &mut self.hosts {
-                if h.pend.is_some() && now >= h.pend_until_ns {
-                    h.pend_failed();
-                }
-            }
         }
     }
 
@@ -857,7 +658,7 @@ impl Fleet {
         let now = sys::mono_ns();
         let pdays = self.period_days();
         for h in &mut self.hosts {
-            if h.dup || h.hs.is_some() || h.state != HostState::Live || h.conn.is_none() {
+            if h.dup || h.state != HostState::Live || h.conn.is_none() {
                 continue;
             }
             table::ask_period(h, pdays, now);
@@ -908,8 +709,7 @@ impl Fleet {
                 // progress (its info is kept from the last connection)
                 h.dup = true;
                 h.conn = None;
-                h.pend = None;
-                h.res = None;
+                h.opener.stop();
                 h.reconnect_at_ns = 0;
                 h.state = HostState::Idle;
             }
@@ -934,50 +734,6 @@ fn drain(h: &mut FHost) -> Got {
     while let Some(cn) = h.conn.as_mut() {
         let Ok(Some(ty)) = cn.poll_frame_into(&mut p) else { break };
         got.frames += 1;
-        if let Some(hs) = h.hs.as_mut() {
-            let mut out = Vec::new();
-            match hs.on_frame(ty, &p, &mut out) {
-                Ok(None) => {
-                    if !out.is_empty() && cn.send(&out).is_err() {
-                        h.lost();
-                        break;
-                    }
-                }
-                Ok(Some(_)) => {
-                    // an encrypted session starts here
-                    if hs.finish(cn).is_err() {
-                        h.lost();
-                        break;
-                    }
-                    h.hs = None;
-                    h.backoff_ms = 0;
-                    h.why.clear();
-                    proto::empty_frame(&mut out, proto::req::INFO);
-                    proto::subscribe_frame(&mut out);
-                    if cn.send(&out).is_err() {
-                        h.lost();
-                        break;
-                    }
-                    h.state = HostState::Live;
-                }
-                Err(crate::proto::ConnError::Version { daemon }) => {
-                    (h.conn, h.hs) = (None, None);
-                    h.state = HostState::Version(daemon);
-                    break;
-                }
-                Err(crate::proto::ConnError::Auth(e)) => {
-                    h.auth_failed(&e);
-                    break;
-                }
-                // not an answer of ours at all: as a lost connection
-                Err(_) => {
-                    h.hs = None;
-                    h.lost();
-                    break;
-                }
-            }
-            continue;
-        }
         match ty {
             resp::DIRECTORY => {
                 let _ = h.dir.on_directory(&p);
@@ -1980,29 +1736,28 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn fleet_sends_no_request_but_hello_while_a_reconnect_is_authenticating() {
+    fn fleet_asks_for_nothing_before_the_handshake_is_done() {
         // regression: after a reconnect `have` and `info` were still set, so
-        // the 5 s top-process request went out mid-handshake; a daemon with
+        // the top-process request went out mid-handshake; a daemon with
         // auth = required refused it, and the card stuck at "auth failed"
         use std::io::Read;
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap().to_string();
         let mut f = Fleet::new(&hosts(&[("gpu-box", &addr)]));
-        let h = &mut f.hosts[0];
-        h.info.set(b"host=gpu-box\nprocs=cpu,mem\n");
-        h.have = true;
-        h.established(Stream::Tcp(std::net::TcpStream::connect(&addr).unwrap()));
-        assert_eq!(h.state, HostState::Connecting);
-        f.open = true;
-        f.tick();
+        f.hosts[0].info.set(b"host=gpu-box\nprocs=cpu,mem\n");
+        f.hosts[0].have = true;
+        f.open();
+        assert_eq!(f.hosts[0].state, HostState::Connecting);
         let (mut srv, _) = l.accept().unwrap();
         srv.set_read_timeout(Some(std::time::Duration::from_millis(200))).unwrap();
+        f.tick();
         let mut got = Vec::new();
         let mut b = [0u8; 256];
         while let Ok(n) = srv.read(&mut b) {
             if n == 0 {
                 break;
             }
+            f.tick();
             got.extend_from_slice(&b[..n]);
         }
         // the hello, with this protocol's version
@@ -2054,7 +1809,7 @@ pub(crate) mod tests {
             let mut peers = Vec::new();
             for h in &mut f.hosts {
                 let (a, b) = crate::sys::LocalStream::pair().unwrap();
-                h.established(Stream::Local(a));
+                h.established(Conn::new(proto::Stream::Local(a)));
                 peers.push(b);
             }
             f.hosts[1].reconnect_at_ns = 1;
@@ -2096,14 +1851,7 @@ pub(crate) mod tests {
         assert_eq!(&*state_label(h).0, "live");
         let (a, mut b) = crate::sys::LocalStream::pair().unwrap();
         h.lost();
-        h.established(Stream::Local(a));
-        assert_ne!(&*state_label(h).0, "live");
-        // the daemon's challenge: no token needed
-        let mut fr = Vec::new();
-        proto::auth::challenge_frame(&mut fr, proto::auth::Mode::Off, None);
-        std::io::Write::write_all(&mut b, &fr).unwrap();
-        assert!(matches!(h.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
-        drain(h);
+        h.established(Conn::new(proto::Stream::Local(a)));
         let (t, warn) = state_label(h);
         assert_ne!(&*t, "live");
         assert!(warn);
@@ -2117,41 +1865,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn fleet_tries_every_address_of_a_host_not_only_the_first() {
-        // regression: fleet used the first lookup result only; a name
-        // resolving to ::1 first failed while the daemon listened on 127.0.0.1
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
-        let hs = hosts(&[("x", "localhost:1")]);
-        let mut f = Fleet::new(&hs);
-        f.open = true;
-        let h = &mut f.hosts[0];
-        // a closed port on ::1 (or no IPv6 at all), then the listener
-        h.addrs = vec![SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port)), SocketAddr::from(([127, 0, 0, 1], port))];
-        h.addr_i = 0;
-        h.state = HostState::Connecting;
-        h.connect_next();
-        let until = sys::mono_ns() + 3_000_000_000;
-        let mut pfds = Vec::new();
-        while f.hosts[0].conn.is_none() && f.hosts[0].state != HostState::Down && sys::mono_ns() < until {
-            pfds.clear();
-            f.fds(&mut pfds);
-            if pfds.is_empty() {
-                break;
-            }
-            super::super::poll_fds(&mut pfds, 100);
-            f.handle(&pfds);
-        }
-        let h = &f.hosts[0];
-        assert!(h.conn.is_some());
-        // connected; the protocol 2 handshake (`a`) waits for the daemon
-        assert_eq!(h.state, HostState::Connecting);
-        assert!(h.hs.is_some());
-        assert_eq!(h.addr_i, 1);
-    }
-
-    #[test]
-    fn fleet_lookups_run_off_the_ui_thread_and_resolve_numeric_hosts() {
+    fn fleet_connects_off_the_ui_thread() {
         let hs = hosts(&[("a", "127.0.0.1:1"), ("b", "127.0.0.1:2")]);
         let mut f = Fleet::new(&hs);
         f.open();
@@ -2164,46 +1878,34 @@ pub(crate) mod tests {
             f.handle(&pfds);
             f.tick();
         }
-        // port 1 and 2 on localhost refuse: both down, lookups done
+        // port 1 and 2 on localhost refuse: both down, to be retried
         assert_eq!(f.hosts[0].state, HostState::Down);
-        assert!(f.hosts[0].res.is_none());
+        assert!(!f.hosts[0].opener.busy() && f.hosts[0].reconnect_at_ns != 0);
     }
 
-    /// NET-11: a resolver that hangs holds one lookup per host, however
-    /// often the host is retried or the view reopened.
+    /// NET-11: a resolver that hangs holds one thread per host, however
+    /// often the host is retried or the view reopened (Opener::start); what
+    /// opens while the view is closed is closed again.
     #[test]
-    fn fleet_keeps_one_lookup_per_host_while_a_resolver_hangs() {
+    fn fleet_keeps_one_attempt_per_host_while_a_resolver_hangs() {
         let mut f = Fleet::new(&hosts(&[("a", "127.0.0.1:1")]));
         f.open = true;
-        let (tx, rx) = mpsc::channel();
-        let h = &mut f.hosts[0];
-        h.res = Some(rx);
-        h.state = HostState::Connecting;
-        h.pend_until_ns = 1;
+        let (tx, rx) = std::sync::mpsc::channel();
+        f.hosts[0].opener = Opener::fake(rx);
+        f.hosts[0].state = HostState::Connecting;
         // past its deadline: down, to be retried, the lookup still out
-        assert!(f.tick());
-        assert!(f.hosts[0].state == HostState::Down && f.hosts[0].res.is_some());
-        for reopen in [false, true] {
-            if reopen {
-                f.close();
-                f.open();
-            } else {
-                f.hosts[0].reconnect_at_ns = 1;
-                f.tick();
-            }
-            assert_eq!(f.hosts[0].state, HostState::Connecting);
-            // the same lookup: its sender still has someone to answer
-            assert!(f.hosts[0].res.is_some() && f.hosts[0].pend.is_none());
-        }
-        // its answer comes late, while the host waits for a retry
-        f.hosts[0].pend_until_ns = 1;
-        f.tick();
-        assert_eq!(f.hosts[0].state, HostState::Down);
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        tx.send(vec![l.local_addr().unwrap()]).expect("the first lookup's receiver is still there");
-        assert!(f.tick());
-        let h = &f.hosts[0];
-        assert!(h.res.is_none() && h.state == HostState::Connecting && (h.pend.is_some() || h.conn.is_some()));
+        f.hosts[0].opener.expire();
+        assert!(f.tick() && f.hosts[0].state == HostState::Down);
+        f.hosts[0].reconnect_at_ns = 1;
+        assert!(f.tick() && f.hosts[0].state == HostState::Connecting);
+        f.close();
+        f.open();
+        assert_eq!(f.hosts[0].state, HostState::Connecting);
+        f.close();
+        let (a, mut b) = LocalStream::pair().unwrap();
+        tx.send(Ok(Conn::new(proto::Stream::Local(a)))).expect("the first attempt's receiver is still there");
+        assert!(!f.tick() && f.hosts[0].conn.is_none());
+        assert_eq!(std::io::Read::read(&mut b, &mut [0u8; 8]).unwrap(), 0, "closed, nothing sent");
     }
 
     /// Hosts lost in the same instant do not all come back in one.
@@ -2227,38 +1929,32 @@ pub(crate) mod tests {
     /// whether the host is tried again, and the card says why.
     #[test]
     fn fleet_retries_a_refusal_that_can_pass_and_says_why() {
-        let refuse = |f: &mut Fleet, what: &str| {
-            let (a, mut b) = crate::sys::LocalStream::pair().unwrap();
+        let refuse = |f: &mut Fleet, e: AuthError| {
             let h = &mut f.hosts[0];
-            h.established(Stream::Local(a));
-            let mut fr = Vec::new();
-            let at = proto::begin(&mut fr, resp::ERR);
-            fr.extend_from_slice(what.as_bytes());
-            proto::end(&mut fr, at);
-            std::io::Write::write_all(&mut b, &fr).unwrap();
-            assert!(matches!(h.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
-            drain(h);
-            assert!(h.conn.is_none() && h.hs.is_none());
+            let (tx, rx) = std::sync::mpsc::channel();
+            h.opener = Opener::fake(rx);
+            tx.send(Err(ConnError::Auth(e))).unwrap();
+            assert!(h.finish_connect() && h.conn.is_none());
             let wait_s = if h.reconnect_at_ns == 0 { 0 } else { (h.reconnect_at_ns - sys::mono_ns()) / 1_000_000_000 };
             (h.state, wait_s, state_label(h).0)
         };
         let mut f = Fleet::new(&hosts(&[("nas", "/x")]));
         f.open = true;
         // the rate limit: a minute, then longer, at most 5 minutes and a quarter
-        let (st, w, label) = refuse(&mut f, proto::auth::err::RATE);
+        let (st, w, label) = refuse(&mut f, AuthError::RateLimited);
         assert!(st == HostState::Down && (59..=76).contains(&w), "{st:?} {w}");
         assert!(label.starts_with("refused, retrying in ") && label.contains("too many failed attempts"), "{}", &*label);
         for _ in 0..5 {
-            refuse(&mut f, proto::auth::err::RATE);
+            refuse(&mut f, AuthError::RateLimited);
         }
-        assert!((299..=376).contains(&refuse(&mut f, proto::auth::err::RATE).1));
+        assert!((299..=376).contains(&refuse(&mut f, AuthError::RateLimited).1));
         // any other trouble: from 10 s
         f.hosts[0].backoff_ms = 0;
-        let (st, w, label) = refuse(&mut f, "TooManyClients");
+        let (st, w, label) = refuse(&mut f, AuthError::Other("TooManyClients".into()));
         assert!(st == HostState::Down && (9..=13).contains(&w), "{st:?} {w}");
         assert!(label.contains("TooManyClients"), "{}", &*label);
         // a token the daemon does not take: not again
-        let (st, w, label) = refuse(&mut f, proto::auth::err::FAILED);
+        let (st, w, label) = refuse(&mut f, AuthError::Rejected);
         assert_eq!((st, w), (HostState::AuthFailed, 0));
         assert_eq!(&*label, "auth failed: token rejected");
     }
@@ -2271,8 +1967,7 @@ pub(crate) mod tests {
         let mut peers = Vec::new();
         for h in &mut f.hosts {
             let (a, b) = crate::sys::LocalStream::pair().unwrap();
-            h.established(Stream::Local(a));
-            h.hs = None;
+            h.established(Conn::new(proto::Stream::Local(a)));
             h.state = HostState::Live;
             h.info.set(b"host=mac\n");
             peers.push(b);
@@ -2497,7 +2192,7 @@ pub(crate) mod tests {
         let (a, mut peer) = crate::sys::LocalStream::pair().unwrap();
         peer.set_nonblocking(true).unwrap();
         let h = &mut f.hosts[0];
-        h.conn = Some(Conn::new(Stream::Local(a)));
+        h.conn = Some(Conn::new(proto::Stream::Local(a)));
         h.info.set(b"host=gpu-box\nprocs=cpu,mem\n");
         h.have = true;
         h.live_seen = true;

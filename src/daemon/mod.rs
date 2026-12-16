@@ -401,7 +401,14 @@ impl<'a> Daemon<'a> {
         // protocol features beyond the requests of version 4: pushed
         // events (`s` flag 1 → `H`), the change cursor (`y` → `Y`) and the
         // names of a time range (`r` → `R`), served by every build
-        s += &format!("caps={},{},{},{}\n", proto::info::CAP_CHANGES, proto::info::CAP_EVENTS, proto::info::CAP_NAMES, proto::info::CAP_MARKS);
+        s += &format!(
+            "caps={},{},{},{},{}\n",
+            proto::info::CAP_CHANGES,
+            proto::info::CAP_EVENTS,
+            proto::info::CAP_NAMES,
+            proto::info::CAP_MARKS,
+            proto::info::CAP_PROC_NAME
+        );
         let now_ns = sys::mono_ns();
         if self.store_info.is_empty() || self.db.sealed != self.store_sealed || now_ns.saturating_sub(self.store_info_ns) >= STORE_INFO_NS {
             self.store_info.clear();

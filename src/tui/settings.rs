@@ -124,8 +124,7 @@ impl<'c> State<'c> {
     /// local daemon without it, or no daemon at all, has the files measured
     /// and the config file written here; over TCP the page is read-only.
     pub(super) fn open_storage(&mut self) {
-        self.show_help = false;
-        self.show_storage = true;
+        self.overlay = Overlay::Storage;
         self.hover = None;
         let mut v = storageview::View { row: self.storage.row, col: self.storage.col, ..storageview::View::default() };
         v.memory = self.live_only_storage();
