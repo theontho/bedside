@@ -201,7 +201,7 @@ pub fn top_n(list: &[Proc], k: Key, n: usize) -> Vec<usize> {
         idx.select_nth_unstable_by(n, cmp);
         idx.truncate(n);
     }
-    idx.sort_by(cmp);
+    idx.sort_unstable_by(cmp);
     idx
 }
 
@@ -209,7 +209,7 @@ pub fn top_n(list: &[Proc], k: Key, n: usize) -> Vec<usize> {
 pub fn top_of(list: &[Proc], k: Key, n: usize, pids: &[u32]) -> Vec<usize> {
     let want: std::collections::HashSet<u32, sys::FastBuildHasher> = pids.iter().copied().collect();
     let mut idx: Vec<usize> = (0..list.len()).filter(|&i| u32::try_from(list[i].pid).is_ok_and(|p| want.contains(&p))).collect();
-    idx.sort_by(|&a, &b| by_rank(list, k, a, b));
+    idx.sort_unstable_by(|&a, &b| by_rank(list, k, a, b));
     idx.truncate(n);
     idx
 }

@@ -94,12 +94,12 @@ for a in x86_64 aarch64; do
 		gpg --batch --yes --local-user "$key" --detach-sign -o "$p.sig" "$p"
 	done
 done
-# repo-add signs the database with the same key, so the key travels into the
-# container too (its own throwaway keyring)
-gpg --armor --export-secret-keys "$key" >"$work/key.asc"
-docker run --rm --platform linux/amd64 -v "$work:/w" -v "$arch:/out" -e KEY="$key" archlinux:latest bash -euo pipefail -c '
+# repo-add signs the database with the same key, so the key goes into the
+# container too: on stdin, into its own throwaway keyring, never to a file
+# here
+gpg --batch --armor --export-secret-keys "$key" | docker run --rm -i --platform linux/amd64 -v "$arch:/out" -e KEY="$key" archlinux:latest bash -euo pipefail -c '
 	export GNUPGHOME=$(mktemp -d)
-	gpg --batch --quiet --import /w/key.asc
+	gpg --batch --quiet --import
 	for a in x86_64 aarch64; do
 		cd /out/$a
 		repo-add --quiet --sign --key "$KEY" bedside.db.tar.gz *.pkg.tar.zst
@@ -110,6 +110,5 @@ docker run --rm --platform linux/amd64 -v "$work:/w" -v "$arch:/out" -e KEY="$ke
 	done
 	chown -R '"$(id -u):$(id -g)"' /out
 '
-rm -f "$work/key.asc"
 
 echo "repositories in $out: apt/ rpm/ arch/ (key $key)"

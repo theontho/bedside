@@ -276,7 +276,7 @@ pub struct TempSources {
 /// (nvme fallbacks) are stable.
 fn hwmon_dirs(root: &str) -> Vec<String> {
     let mut names: Vec<String> = crate::sys::list_dir(root).into_iter().take(64).map(|n| crate::sys::str_prefix(&n, 15).to_string()).collect();
-    names.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+    names.sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
     names
 }
 

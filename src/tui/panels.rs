@@ -897,7 +897,7 @@ impl PanelState {
             if !sleep_sets[gi].is_empty() {
                 g.agg.sleep = sleep_sets[gi].join(",");
             }
-            g.members.sort_by(|a, b| {
+            g.members.sort_unstable_by(|a, b| {
                 let (ra, rb) = (row_rank(a, pv.key), row_rank(b, pv.key));
                 if ra != rb {
                     return rb.partial_cmp(&ra).unwrap_or(std::cmp::Ordering::Equal);
@@ -910,7 +910,7 @@ impl PanelState {
             let pos: HashMap<&GroupId, usize, sys::FastBuildHasher> = pv.view_groups.iter().enumerate().map(|(i, id)| (id, i)).collect();
             groups.sort_by_key(|g| pos.get(&g.id).copied().unwrap_or(usize::MAX));
         } else {
-            groups.sort_by(|a, b| {
+            groups.sort_unstable_by(|a, b| {
                 let (ra, rb) = (row_rank(&a.agg, pv.key), row_rank(&b.agg, pv.key));
                 if ra != rb {
                     return rb.partial_cmp(&ra).unwrap_or(std::cmp::Ordering::Equal);

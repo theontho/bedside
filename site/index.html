@@ -34,7 +34,7 @@
     <ul class="page-tabs">
       <li><a class="is-active" aria-current="page" href="index.html">Overview</a></li>
       <li><a href="performance.html">Performance</a></li>
-      <li><a href="shootout.html">16-language shootout</a></li>
+      <li><a href="shootout.html">15-language shootout</a></li>
     </ul>
     <a class="nav-ext" href="https://github.com/theontho/bedside">GitHub</a>
   </div>
@@ -154,7 +154,7 @@ printf '\n[bedside]\nServer = https://theontho.github.io/bedside/arch/$arch\n' \
 sudo pacman -Sy bedside-bin</code></pre>
     </div>
   </div>
-  <p class="small muted">The Linux packages need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, current Fedora and Arch) and run the daemon with <code>systemctl --user enable --now bedside</code>; with Homebrew, <code>brew services start bedside</code>; on Windows, <a href="https://github.com/theontho/bedside/blob/main/INSTALL.md">install.ps1</a> and winget are also supported (<code>.\install.ps1 -Service -System</code> for a headless Windows Service). Archives for every platform are on the <a href="https://github.com/theontho/bedside/releases/latest">releases page</a>.</p>
+  <p class="small muted">The Linux packages need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, current Fedora and Arch) and run the daemon with <code>systemctl --user enable --now bedside</code>; with Homebrew, <code>brew services start bedside</code>; on Windows, <a href="https://github.com/theontho/bedside/blob/main/INSTALL.md">install.ps1</a> is also supported (<code>.\install.ps1 -Service -System</code> for a headless Windows Service). Archives for every platform are on the <a href="https://github.com/theontho/bedside/releases/latest">releases page</a>.</p>
   <p class="small muted">On Omarchy, use the Arch commands, then add bedside to the launcher with Super + Space → Install → TUI and the command <code>bedside</code>.</p>
 
   <div class="cols-2">
@@ -183,7 +183,7 @@ bedside export --since 1d --csv</code></pre>
 <footer>
   <div class="inner">
     <p><a href="index.html">Overview</a> · <a href="performance.html">Performance</a> · <a href="shootout.html">Shootout: performance</a> · <a href="shootout-dev.html">Shootout: dev experience</a> · <a href="https://github.com/theontho/bedside">GitHub</a> · <a href="https://github.com/theontho/bedside/blob/main/docs/SHOOTOUT.md">full report</a> · <a href="https://github.com/theontho/bedside/tree/main/docs/shootout">raw CSVs</a></p>
-    <p>Measured 7 December 2026.</p>
+    <p>Measured 9 and 10 December 2026 on bedside 0.2.0 (<a href="performance.html">Performance</a>).</p>
   </div>
 </footer>
 <script src="copy.js" defer></script>

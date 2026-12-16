@@ -646,8 +646,8 @@ fn classify_hid_services<T: Copy>(items: impl IntoIterator<Item = (String, T)>) 
         per[kind as usize] += 1;
         list.push((svc, kind));
     }
-    mtr_e.sort_by_key(|(k, _)| *k);
-    mtr_p.sort_by_key(|(k, _)| *k);
+    mtr_e.sort_unstable_by_key(|(k, _)| *k);
+    mtr_p.sort_unstable_by_key(|(k, _)| *k);
     HidTempSet { mtr_e, mtr_p, list, hid_has_mtr }
 }
 

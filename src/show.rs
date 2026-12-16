@@ -63,7 +63,7 @@ impl Cols {
         let has = |n: &str| names.iter().any(|x| x == n);
         let pick = |suffix: &str| -> Vec<String> {
             let mut v: Vec<String> = names.iter().filter(|n| n.starts_with("d.") && n.ends_with(suffix)).cloned().collect();
-            v.sort();
+            v.sort_unstable();
             v
         };
         let net = |suffix: &str| -> Vec<String> {
@@ -76,7 +76,7 @@ impl Cols {
                 })
                 .cloned()
                 .collect();
-            v.sort();
+            v.sort_unstable();
             v
         };
         let gpu = [("g0.pw", "g0.t", "g0.u"), ("a0.pw", "t.agpu", "a0.u"), ("p.gpu", "m0.t", "m0.u"), ("v0.pw", "v0.t", "v0.u")]

@@ -1134,7 +1134,7 @@ mod tests {
         let mut s = Screen::default();
         s.resize(40, 2);
         s.clear();
-        // a process or job name from a remote daemon
+        // a process name from a remote daemon
         let name = "x\x1b]0;pwned\x07\x1b[2J\u{9b}31m\u{7f}\ty";
         s.text(0, 0, name, Style::PLAIN, 40);
         s.put(0, 1, '\x1b', Style::PLAIN);

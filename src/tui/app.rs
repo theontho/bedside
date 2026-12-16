@@ -502,7 +502,7 @@ impl App<'_> {
         }
         Self::gather_zoom(st, w);
         st.draw(&mut self.scr);
-        // the fleet's table (its running jobs) and period view ask once
+        // the fleet's table and period view ask once
         // they are shown
         if st.view == View::Fleet && Self::gather_fleet_shown(st) {
             st.draw(&mut self.scr);

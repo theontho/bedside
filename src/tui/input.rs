@@ -436,7 +436,7 @@ impl GraphZones {
     }
 }
 
-/// A footer hint ("j jobs"); with an action it is clickable. `join`: no
+/// A footer hint ("b ports"); with an action it is clickable. `join`: no
 /// " · " before it ("+/- zoom" is "+", "/", "-", " zoom").
 #[derive(Clone, Copy)]
 pub struct Hint<'a> {

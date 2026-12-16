@@ -1081,7 +1081,7 @@ pub fn discover_powercap_zones(powercap_root: &std::path::Path) -> Vec<RaplZoneP
 pub fn discover_amd_energy_zones(hwmon_root: &std::path::Path) -> Vec<RaplZonePath> {
     let Ok(rd) = std::fs::read_dir(hwmon_root) else { return Vec::new() };
     let mut dirs: Vec<String> = rd.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
-    dirs.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+    dirs.sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
     let mut out = Vec::new();
     for hw in dirs {
         let base = hwmon_root.join(&hw);
@@ -1213,7 +1213,7 @@ fn first_existing(paths: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
 fn first_hwmon_dir(dev: &std::path::Path) -> Option<std::path::PathBuf> {
     let hdir = dev.join("hwmon");
     let mut dirs: Vec<String> = std::fs::read_dir(&hdir).ok()?.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
-    dirs.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+    dirs.sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
     dirs.into_iter().next().map(|h| hdir.join(h))
 }
 
@@ -1292,7 +1292,7 @@ pub fn discover_intel_gpus_in(drm_root: &std::path::Path, card_names: &[String])
             Some((idx, name.as_str()))
         })
         .collect();
-    cards.sort_by_key(|(idx, _)| *idx);
+    cards.sort_unstable();
     let mut out = Vec::new();
     for (_, card) in cards {
         if out.len() >= 4 {

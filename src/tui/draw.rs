@@ -87,7 +87,7 @@ fn subview_back(cx: &btop::Ctx, s: &mut Screen, back: u8, hits: &mut Hits) {
     }
 }
 
-/// A sub-view's title line: "host · jobs", and " · cached 12s ago" while
+/// A sub-view's title line: "host · ports", and " · cached 12s ago" while
 /// it shows a cached answer (`cached_at` != 0). Returns the columns used.
 pub(crate) fn view_title(s: &mut Screen, host: &str, view: &str, cached_at: i64) -> usize {
     let w = s.w;
@@ -184,7 +184,7 @@ impl State<'_> {
         self.vmax = 0;
         self.vpage = 0;
         self.procs_on_screen = false;
-        // the boxes drawn below ask again: none shown (jobs, fleet,
+        // the boxes drawn below ask again: none shown (ports, fleet,
         // `o`, too small) means no process or sensor requests
         self.pv.want_procs = false;
         self.pv.want_sensors = false;

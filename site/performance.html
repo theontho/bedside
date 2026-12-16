@@ -34,7 +34,7 @@
     <ul class="page-tabs">
       <li><a href="index.html">Overview</a></li>
       <li><a class="is-active" aria-current="page" href="performance.html">Performance</a></li>
-      <li><a href="shootout.html">16-language shootout</a></li>
+      <li><a href="shootout.html">15-language shootout</a></li>
     </ul>
     <a class="nav-ext" href="https://github.com/theontho/bedside">GitHub</a>
   </div>
@@ -43,7 +43,7 @@
 <main id="main">
 <header id="top">
   <h1>Performance</h1>
-  <p class="lede">What today's bedside costs the machine it watches and the person waiting on it, and what it costs to build and change. For how the Rust version compares with the ten other ports it was chosen from, see the <a href="shootout.html">16-language shootout</a>.</p>
+  <p class="lede">What today's bedside costs the machine it watches and the person waiting on it, and what it costs to build and change. For how the Rust version compares with the ten other ports it was chosen from, see the <a href="shootout.html">15-language shootout</a>.</p>
   <p class="dateline">Snapshot of bedside 0.2.0, measured 9 and 10 December 2026 (before the 0.4.0 crate split and slim-down; see <a href="https://github.com/theontho/bedside/blob/main/docs/FEATURES.md">docs/FEATURES.md</a> for current Cargo features and binary sizes).</p>
 
   <nav class="subnav" aria-label="On this page">
@@ -70,17 +70,17 @@
       <caption>Daemon and TUI cost per machine</caption>
       <thead><tr><th scope="col">machine</th><th scope="col">what</th><th scope="col" class="num">CPU, share of one core</th><th scope="col" class="num">memory</th><th scope="col">measured</th></tr></thead>
       <tbody>
-        <tr><th scope="row">gpu-box: Ryzen 5 5600X, RTX 3090, Linux</th><td>daemon, 1 s, job and agent tracking on, no client</td><td class="num">0.25%</td><td class="num" rowspan="2">38 MB (28 MB anonymous)</td><td>9 December 2026, 60 s, load 4 to 8</td></tr>
+        <tr><th scope="row">gpu-box: Ryzen 5 5600X, RTX 3090, Linux</th><td>daemon, 1 s, no client (with the job and agent tracking that 0.4.0 removed)</td><td class="num">0.25%</td><td class="num" rowspan="2">38 MB (28 MB anonymous)</td><td>9 December 2026, 60 s, load 4 to 8</td></tr>
         <tr><th scope="row">gpu-box</th><td>the same daemon serving a TUI</td><td class="num">0.65%</td><td>20 s; 0.47% averaged over its 4.5 hours</td></tr>
         <tr><th scope="row">gpu-box</th><td>TUI, 160×45, btop view, against that daemon</td><td class="num">0.057%</td><td class="num">6.3 MB (1.8 MB anonymous)</td><td>9 December 2026, 5 min; 11.6 KB/s to the terminal</td></tr>
-        <tr><th scope="row">nas: Ryzen 5 PRO 5350GE, Linux, ZFS</th><td>daemon, 1 s</td><td class="num">0.09%</td><td class="num">30.8 MB</td><td>December 2026, 5 min</td></tr>
+        <tr><th scope="row">nas: Ryzen 3 PRO 5350GE, Linux, ZFS</th><td>daemon, 1 s</td><td class="num">0.09%</td><td class="num">30.8 MB</td><td>December 2026, 5 min</td></tr>
         <tr><th scope="row">mac: M1 Pro, macOS</th><td>daemon, 2 s</td><td class="num">0.18%</td><td class="num">12.5 MB</td><td>December 2026, 5 min</td></tr>
         <tr><th scope="row">Windows 11 VM: 6 cores of the Ryzen</th><td>daemon, 1 s, idle</td><td class="num">0.063%</td><td class="num">8.5 MB (2.3 MB private)</td><td>9 December 2026, CPU cycle counts</td></tr>
         <tr><th scope="row">Windows 11 VM</th><td>daemon with a TUI attached / the TUI, over ssh</td><td class="num">0.078% / 0.039%</td><td class="num">10.4 MB / 8.7 MB</td><td>same day</td></tr>
       </tbody>
     </table>
   </div>
-  <p>The daemon's CPU follows what the machine is doing: every new process, agent session and batch job is something to read. Over a 5-minute window in which builds, test runs and agent sessions were busy on gpu-box it used 1.9% of a core with a TUI attached. Of its 38 MB, 20 MB is heap that held the query results of the latency runs below (it peaked at 79 MB); glibc keeps freed memory for reuse rather than returning it.</p>
+  <p>The daemon's CPU follows what the machine is doing. In 0.2.0 that included reading agent sessions and batch jobs, which bedside no longer tracks: over a 5-minute window in which builds, test runs and agent sessions were busy on gpu-box it used 1.9% of a core with a TUI attached. Of its 38 MB, 20 MB is heap that held the query results of the latency runs below (it peaked at 79 MB); glibc keeps freed memory for reuse rather than returning it.</p>
   <p>On nas about 23 MB of the daemon's memory is anonymous, against about 4 MB elsewhere; it comes with reading the AMD GPU's <code>gpu_metrics</code>. Collecting one sample costs 0.55 ms of CPU on gpu-box (74 series, NVML about 0.23 ms of it), 0.85 ms on nas (72 series), 0.46 to 0.78 ms on the Mac (50 series) and about 0.3 ms on Windows (38 series).</p>
   <p>Per-process figures (CPU, memory, disk, network, energy) are only read while a TUI shows the process box; on Windows the process list is read every 5 s for the load average and costs about 0.3 ms.</p>
 </section>
@@ -109,16 +109,16 @@
 
 <section id="storage" aria-labelledby="storage-h">
   <h2 id="storage-h">Storage</h2>
-  <p>gpu-box records 115 series every second. Raw samples are kept 30 days, 1-minute rollups 2 years and 15-minute rollups 10 years, in CRC-checked columnar chunks.</p>
+  <p>gpu-box recorded 115 series every second, in CRC-checked columnar chunks: raw samples, 1-minute rollups and 15-minute rollups. Since 0.4.0 a machine has one size limit, 256 MiB at most unless you set it, and how far each tier goes back follows from it (<a href="https://github.com/theontho/bedside/blob/main/docs/STORAGE.md">docs/STORAGE.md</a>); the table has the fixed times 0.2.0 kept.</p>
   <div class="tablewrap">
     <table>
-      <caption>Disk use on gpu-box</caption>
+      <caption>Disk use on gpu-box, bedside 0.2.0</caption>
       <thead><tr><th scope="col">tier</th><th scope="col" class="num">per day</th><th scope="col">kept</th></tr></thead>
       <tbody>
         <tr><th scope="row">raw, 1 s</th><td class="num">3.8 MiB</td><td>30 days</td></tr>
         <tr><th scope="row">1-minute rollups</th><td class="num">326 KiB</td><td>2 years</td></tr>
         <tr><th scope="row">15-minute rollups</th><td class="num">about 25 KiB</td><td>10 years</td></tr>
-        <tr><th scope="row">everything, once every tier is full</th><td class="num" colspan="2">347 MiB (the daemon's own projection)</td></tr>
+        <tr><th scope="row">everything, with every tier full at those times</th><td class="num" colspan="2">347 MiB (0.2.0's own projection)</td></tr>
       </tbody>
     </table>
   </div>
@@ -144,7 +144,7 @@
     </table>
   </div>
   <p>The debug profile builds with <code>opt-level = 1</code> so the codec and fuzz tests run quickly. The release profile is fat LTO with one codegen unit and keeps overflow checks on; that makes every release build a whole-program build.</p>
-  <p>CI runs the unit tests, clippy, a release build and smoke tests of the collector and daemon on Linux, macOS and Windows: a median of 3 min 5 s per push over the last 26 green runs on <code>main</code>. The Windows build cross-compiles from Linux with <code>rustup target add x86_64-pc-windows-gnu</code> and MinGW, so one machine can build all three.</p>
+  <p>CI runs the unit tests, clippy, a release build and smoke tests of the collector and daemon on Linux, macOS and Windows runners: at 0.2.0, a median of 3 min 5 s per push over 26 green runs on <code>main</code>. Releases for Windows are built on Windows runners, for the MSVC targets (x86_64 and ARM).</p>
 </section>
 
 <section id="method" aria-labelledby="method-h">
@@ -163,7 +163,7 @@
     </a>
     <a class="pager-link pager-next" href="shootout.html">
       <span class="small muted">Next</span>
-      <strong>16-language shootout</strong>
+      <strong>15-language shootout</strong>
     </a>
   </nav>
 </section>

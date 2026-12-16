@@ -1,8 +1,14 @@
 # vitals (Zig) vs vitals-rs (Rust)
 
+> A snapshot from December 2026. Features it describes as part of this
+> repository have been removed since: job tracking and the jobs view,
+> smart-plug power (`plug`) and `import-host-telemetry`. Dependencies, line
+> counts and sizes are those of the time (today: `libc`, `getrandom`, `snow`
+> and `sha2`).
+
 Rust is now the chosen implementation: it lives at the repository root
-and is installed as `vitals`. Here, written before the rename, "vitals-rs" is
-today's `vitals`, and "vitals" for the Zig build is today's `vitals-zig`
+and is installed as `bedside`. Here, written before the rename, "vitals-rs" is
+today's `bedside`, and "vitals" for the Zig build is today's `vitals-zig`
 (frozen in [testlangs/zig](https://github.com/theontho/bedside-testlangs/tree/main/testlangs/zig), with the other ports).
 
 This compares two implementations of the same program, written from the same
@@ -26,7 +32,7 @@ Hosts:
 - **mac:** an M1 Pro laptop.
 - **gpu-box:** a Ryzen 5 5600X with an RTX 3090, Arch, usually loaded by
   batch jobs.
-- **nas:** a Ryzen 5 PRO 5350GE APU with ZFS.
+- **nas:** a Ryzen 3 PRO 5350GE APU with ZFS.
 
 ## Headline
 
@@ -91,8 +97,8 @@ design decisions had already been made.
 
 ### `unsafe` in vitals-rs
 
-118 `unsafe { }` blocks in 18 889 lines (97 in 12 819 at the first port),
-all at the C boundary:
+118 `unsafe { }` blocks in 18 889 lines at the second round (97 in 12 819 at
+the first port, 161 in 25 705 at the catch-up), all at the C boundary:
 
 | where | blocks | for |
 |---|---|---|
@@ -386,8 +392,8 @@ Two things had to change to get there:
 
 ### Deliberate differences
 
-- The fleet view and `--host` use port 7778 for addresses without a port
-  (Rust's default), not 7777.
+- The fleet view and `--host` used port 7778 for addresses without a port
+  (the Rust port's default then), not 7777. bedside's default is 7777.
 - A read error on a connection (I/O or a corrupt frame) counts as a lost
   connection at once. Zig ignores it and relies on silence detection,
   which reconnects up to 10 s later.

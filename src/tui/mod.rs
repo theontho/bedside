@@ -342,7 +342,7 @@ pub(crate) struct State<'c> {
     /// identity: CPU/GPU models, interface, disk and volume names.
     /// Level 1 also shows work as generic labels (anon.rs).
     privacy: u8,
-    /// the numbers of those labels ("job 3"), kept while the TUI runs
+    /// the numbers of those labels ("process 3"), kept while the TUI runs
     anon: std::sync::Arc<anon::Anon>,
 }
 

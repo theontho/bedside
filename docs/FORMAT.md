@@ -41,7 +41,7 @@ look back on (fans, board and battery) are stored.
 Time is Unix seconds (UTC). Data are kept in three **tiers**, each split into
 fixed, epoch-aligned **chunks** (`chunk_start = t - t mod chunk_secs`):
 
-| tier  | slot interval        | chunk length | default retention | columns per series   |
+| tier  | slot interval        | chunk length | usual retention   | columns per series   |
 |-------|----------------------|--------------|-------------------|----------------------|
 | `raw` | sampling interval (2 s macOS, else 1 s; 1 s when it is under a second) | 3600 s (1 h) | 30 days  | 1: value      |
 | `1m`  | 60 s                 | 86400 s (1 day) | 2 years       | 4: n, min, avg, max  |
@@ -61,10 +61,14 @@ readings few look back on at that grain, and every reader of the store
 stored sample's rates cover the sample period before it (a quarter of a
 second at 0.25), not the whole second, so they are noisier than at 1 s.
 
-Retention is configurable (`[retention]` in the config). A chunk is deleted
+Retention is configurable (`[retention]` in the config). Without settings
+of its own, a machine gets a total limit picked from its disk and growth,
+256M at most, and how far each tier goes back follows from that total: less
+than the table on a busy machine, more where there is room
+([STORAGE.md](STORAGE.md#one-disk-limit-per-machine)). A chunk is deleted
 when its whole span is older than `now - retention`.
-Size budgets (`[budget]`; none by default) then delete whole files, oldest
-first, from a tier over its budget, and while all three together are over
+Size budgets (`[budget]`: the total, and any set per tier) then delete
+whole files, oldest first, from a tier over its budget, and while all three together are over
 `total`, the oldest deletable file of the tier whose oldest file is
 furthest through its retention (`(now - start) / retention`, ties in raw,
 1m, 15m order). The newest file of each kind and any file whose span
@@ -80,7 +84,11 @@ data a day of running later.
 
 ```
 <data>/                      default $XDG_STATE_HOME/bedside or ~/.local/state/bedside
-  lock                       flock(2) held by the running daemon
+  lock                       held by the running daemon: flock(2), on Windows
+                             the file opened without sharing
+  sock                       the daemon's Unix socket, unless $XDG_RUNTIME_DIR
+                             or the config puts it elsewhere (Windows: a named
+                             pipe, no file)
   wal                        write-ahead log of the open raw chunk
   wal.<n>                    WAL of a sealed hour not yet stored (a full disk)
   wal.bad                    a WAL that did not read at a start (never read)
@@ -156,8 +164,10 @@ For bucket `b` (time `start + b*interval`), the four columns hold:
 
 All four are in the series' scale. If a raw window was recorded with a
 different scale than the rollup chunk, values are converted with
-`round(v * to_scale / from_scale)`. Rollups are always computed from raw data
-(both `1m` and `15m` are built from the sealed raw hour, not from each other).
+`round(v * to_scale / from_scale)`. A daemon's own rollups are always computed
+from raw data (both `1m` and `15m` are built from the sealed raw hour, not from
+each other); those under `collector/<host>/` are copies of the buckets the
+host answered with.
 A bucket is written by exactly one raw hour, because hour boundaries are also
 1-minute and 15-minute boundaries.
 
@@ -221,7 +231,7 @@ Payload, first byte = type:
 
 | type | contents | meaning |
 |------|----------|---------|
-| `H`  | i64 chunk start, u32 interval | the open chunk; the first record, and the only one of its type |
+| `H`  | i64 chunk start, u32 interval | the open chunk's start and slot interval; the first record, and the only one of its type. No ids are defined and every previous value is 0 at this point |
 | `D`  | varint id, varint scale, varint name_len + name | defines WAL series id `id` (ids are dense: 0, 1, 2, ... in order of definition) |
 | `S`  | varint slot, varint n, then n varints | one sample at `start + slot*interval`, for series ids 0..n-1 |
 
@@ -232,8 +242,10 @@ the protocol's "no value"), so every delta a writer produces fits easily in
 64 bits. `interval` divides 3600. `prev` is an i64; a reader must not trap on a CRC-valid but corrupt
 record whose deltas overflow it (wrap, or stop the replay there).
 
-Records are appended every tick and the file is fsynced every 30 s (so a crash
-loses at most ~30 s). On start, the daemon replays the WAL: it stops at the
+Each tick's records go to a buffer in memory, which is appended to the file
+and synced every `fsync_seconds` (30 by default) and at a clean stop. So a
+daemon that is killed, like a power cut, loses up to that much. On start, the
+daemon replays the WAL: it stops at the
 first record that is short or fails its CRC (a torn tail; it is dropped and
 the WAL rewritten). If the WAL's chunk is not the current hour (it is over,
 or ahead of a clock that was set back), was sampled at another `interval`
@@ -302,31 +314,13 @@ hour: tens of KB a year).
 Before each query the daemon stats `generation` and drops everything it
 holds when the length or modification time differ from the last query's.
 Its own writes drop only the files they rewrote: it appends, and keeps the
-rest when the length then is exactly one more than it saw last. Each held
-chunk is also checked against its file's length and modification time
-(chunk files are replaced by rename, never written in place), so a writer
-that does not count its change (an older bedside) is still seen. A missing
-`generation` counts as length 0. A tool that edits chunk files by hand
-should append to `generation` afterwards, or restart the daemon.
-
-## Time zones (`tz`)
-
-The machine's time zone and when it changed, so that a past day of the
-machine is the day it was where the machine was then (a laptop that
-travels). Text, rewritten atomically when it changes: the first line
-`bedside-tz 1`, then one tab-separated line per zone, oldest first:
-
-- `since name offset`: from Unix time `since`, the zone `name` (its IANA
-  name as a JSON string, such as `"Europe/Berlin"`) whose UTC offset was
-  `offset` seconds then.
-
-The daemon notes the zone at its start and with each info it builds
-(about once a minute); a name other than the last line's adds a line
-(and makes the daemon re-read the zone, which also changes `tz` in its
-info). A time before the first line is in the first zone; the last
-line's zone is the machine's own; an earlier one is read from the system's
-tz database by name, else is its offset. Broken lines are skipped; at
-most 1000 lines are kept.
+rest when the length then is exactly one more than it saw last. While
+`generation` exists it is trusted: the chunk files themselves are not looked
+at again, so a writer that does not count its change is not seen. Only
+without a `generation` file is each held chunk checked against its file's
+length and modification time (chunk files are replaced by rename, never
+written in place). A tool that edits chunk files by hand must append to
+`generation` afterwards, or restart the daemon.
 
 ## Change journal (`changes`)
 

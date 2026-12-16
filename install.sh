@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build bedside and install it for the current user.
 #
-#   ./install.sh [--service] [PREFIX]     (PREFIX defaults to ~/.local)
+#   ./install.sh [--service] [PREFIX]     (in any order; PREFIX defaults to ~/.local)
 #
 # Installs PREFIX/bin/bedside (release build), and on Linux PREFIX/bin/bedside-rapl,
 # the CPU power helper (give it its capability once; see INSTALL.md). With
@@ -14,16 +14,19 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 service=
+prefix=
 while [ $# -gt 0 ]; do
   case $1 in
     --service) service=1 ;;
     -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
     -*) echo "install.sh: unknown option $1" >&2; exit 2 ;;
-    *) break ;;
+    *)
+      [ -z "$prefix" ] || { echo "install.sh: more than one PREFIX: $prefix and $1" >&2; exit 2; }
+      prefix=$1 ;;
   esac
   shift
 done
-prefix=${1:-$HOME/.local}
+prefix=${prefix:-$HOME/.local}
 bin=$prefix/bin/bedside
 
 (cd "$here" && cargo build --release --locked)
@@ -38,6 +41,10 @@ mkdir -p "$prefix/bin"
 install -m 0755 "$out/bedside" "$bin.new"
 mv -f "$bin.new" "$bin"
 echo "installed $bin"
+case :$PATH: in
+  *:"$prefix/bin":*) ;;
+  *) echo "  $prefix/bin is not on your PATH: add it in your shell's profile (export PATH=\"$prefix/bin:\$PATH\")" ;;
+esac
 if [ "$(uname -s)" = Linux ]; then
   rapl=$prefix/bin/bedside-rapl
   had_cap=

@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Apples-to-apples benchmark: vitals (daemon + TUI) vs btop at 160x48."""
+"""Apples-to-apples benchmark: bedside (daemon + TUI) vs btop at 160x48.
+
+Measures the installed ~/.local/bin/bedside (or $BEDSIDE) and its running
+daemon, and prints JSON. The write-up is docs/BENCHMARKS.md.
+"""
 import ctypes
 import fcntl
 import json
@@ -69,17 +73,18 @@ else:
         return (cpu_s, rss_mb, priv_mb)
 
 
-def find_pid(substr):
+def find_pid(name, *args):
+    """The first process whose program is called `name`, with these first arguments."""
     out = subprocess.check_output(["ps", "-eo", "pid=,args="], text=True)
     for line in out.splitlines():
-        parts = line.strip().split(None, 1)
-        if len(parts) == 2 and substr in parts[1] and "bench_vitals" not in parts[1]:
-            return int(parts[0])
+        pid, *argv = line.split()
+        if argv and os.path.basename(argv[0]) == name and argv[1 : 1 + len(args)] == list(args):
+            return int(pid)
     return None
 
 
-def get_daemon_interval(vitals_bin):
-    out = subprocess.check_output([vitals_bin, "status"], text=True)
+def get_daemon_interval(bedside_bin):
+    out = subprocess.check_output([bedside_bin, "status"], text=True)
     m = re.search(r"interval=(\d+)", out)
     return int(m.group(1)) if m else 1
 
@@ -247,12 +252,14 @@ def bench_idle(pids):
 
 
 def main():
-    vitals = os.path.expanduser("~/.local/bin/vitals")
+    bedside = os.environ.get("BEDSIDE") or os.path.expanduser("~/.local/bin/bedside")
     btop = subprocess.check_output(["which", "btop"], text=True).strip()
-    iv_s = get_daemon_interval(vitals)
+    iv_s = get_daemon_interval(bedside)
     iv_ms = iv_s * 1000
-    dpid = find_pid("vitals daemon")
-    rpid = find_pid("bedside-rapl") or find_pid("vitals-rapl")
+    dpid = find_pid("bedside", "daemon")
+    if dpid is None:
+        sys.exit("no bedside daemon is running")
+    rpid = find_pid("bedside-rapl")
     extra = {"daemon": dpid}
     if rpid:
         extra["rapl"] = rpid
@@ -264,13 +271,13 @@ def main():
         "geometry": f"{W}x{H}",
         "daemon_pid": dpid,
         "rapl_pid": rpid,
-        "vitals_ver": subprocess.check_output([vitals, "--version"], text=True).strip(),
+        "bedside_ver": subprocess.check_output([bedside, "--version"], text=True).strip(),
         "btop_ver": subprocess.check_output([btop, "--version"], text=True).splitlines()[0].strip(),
     }
     res["daemon_idle"] = bench_idle(extra)
-    res["vitals_startup"] = bench_startup([vitals])
+    res["bedside_startup"] = bench_startup([bedside])
     res["btop_startup"] = bench_startup([btop, "-u", str(iv_ms)])
-    res["vitals_steady"] = bench_steady([vitals], extra)
+    res["bedside_steady"] = bench_steady([bedside], extra)
     time.sleep(1.0)
     res["btop_steady"] = bench_steady([btop, "-u", str(iv_ms)], {})
     print(json.dumps(res, indent=2))

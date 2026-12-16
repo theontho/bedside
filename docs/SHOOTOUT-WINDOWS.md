@@ -192,22 +192,26 @@ measured natively on Windows 11 with isolated caches or pre-clean steps.
 Data: [shootout/binaries-win.csv](shootout/binaries-win.csv) and
 [shootout/builds-win.csv](shootout/builds-win.csv).
 
+Sizes here are in KiB and MiB (1024 and 1024² bytes), as in the CSV's `kb`
+and `mb` columns; the website gives the same files in MB of 10⁶ bytes
+(root `bedside.exe`: 2.32 MiB, 2.43 MB).
+
 | Target | Release Artifact | Binary Size | Clean Build (s) | No-op Build (s) |
 |---|---|---:|---:|---:|
-| **bedside** (root Rust) | `target/release/bedside.exe` | 2,376.5 KB (2.32 MB) | 57.61 | 0.07 |
-| **rust** (`vitals-rs`) | `testlangs/rust/target/release/vitals-rs.exe` | 1,473.0 KB (1.44 MB) | 30.87 | 0.06 |
-| **zig** | `testlangs/zig/zig-out/bin/vitals-zig.exe` | 1,995.5 KB (1.95 MB) | 150.38 | 9.18 |
-| **c** | `testlangs/c/build/vitals-c.exe` | 726.5 KB (0.71 MB) | 30.22 | 0.82 |
-| **cpp** | `testlangs/cpp/build/vitals-cpp.exe` | 1,699.5 KB (1.66 MB) | 40.43 | 0.20 |
-| **go** | `testlangs/go/build/vitals-go.exe` | 7,052.0 KB (6.89 MB) | 14.56 | 0.12 |
-| **odin** | `testlangs/odin/build/vitals-odin.exe` | 1,696.5 KB (1.66 MB) | 20.58 | 18.74 |
-| **nim** | `testlangs/nim/build/vitals-nim.exe` | 1,317.0 KB (1.29 MB) | 16.33 | 2.27 |
-| **csharp** | `testlangs/csharp/src/bin/Release/net10.0/publish/vitals-cs.exe` | 158.5 KB (0.15 MB)* | 4.12 | 0.80 |
-| **java** | `testlangs/java/build/vitals-java.jar` | 583.7 KB (0.57 MB)* | 8.80 | 7.27 |
-| **kotlin-jvm** | `testlangs/kotlin/build/ktjvm/vitals-ktjvm.jar` | 2,866.4 KB (2.80 MB)* | 40.57 | 0.91 |
-| **kotlin-native** | `testlangs/kotlin/build/bin/mingwX64/releaseExecutable/vitals-kt.exe` | 3,114.0 KB (3.04 MB) | 85.58 | 1.11 |
-| **ts** (Bun) | `testlangs/ts/dist/vitals-ts.exe` | 113,002.5 KB (110.35 MB) | 0.59 | 0.32 |
-| **lisp** (SBCL) | `testlangs/lisp/build/vitals-lisp.exe` | 45,444.9 KB (44.38 MB) | 9.53 | 1.45 |
+| **bedside** (root Rust) | `target/release/bedside.exe` | 2,376.5 KiB (2.32 MiB) | 57.61 | 0.07 |
+| **rust** (`vitals-rs`) | `testlangs/rust/target/release/vitals-rs.exe` | 1,473.0 KiB (1.44 MiB) | 30.87 | 0.06 |
+| **zig** | `testlangs/zig/zig-out/bin/vitals-zig.exe` | 1,995.5 KiB (1.95 MiB) | 150.38 | 9.18 |
+| **c** | `testlangs/c/build/vitals-c.exe` | 726.5 KiB (0.71 MiB) | 30.22 | 0.82 |
+| **cpp** | `testlangs/cpp/build/vitals-cpp.exe` | 1,699.5 KiB (1.66 MiB) | 40.43 | 0.20 |
+| **go** | `testlangs/go/build/vitals-go.exe` | 7,052.0 KiB (6.89 MiB) | 14.56 | 0.12 |
+| **odin** | `testlangs/odin/build/vitals-odin.exe` | 1,696.5 KiB (1.66 MiB) | 20.58 | 18.74 |
+| **nim** | `testlangs/nim/build/vitals-nim.exe` | 1,317.0 KiB (1.29 MiB) | 16.33 | 2.27 |
+| **csharp** | `testlangs/csharp/src/bin/Release/net10.0/publish/vitals-cs.exe` | 158.5 KiB (0.15 MiB)* | 4.12 | 0.80 |
+| **java** | `testlangs/java/build/vitals-java.jar` | 583.7 KiB (0.57 MiB)* | 8.80 | 7.27 |
+| **kotlin-jvm** | `testlangs/kotlin/build/ktjvm/vitals-ktjvm.jar` | 2,866.4 KiB (2.80 MiB)* | 40.57 | 0.91 |
+| **kotlin-native** | `testlangs/kotlin/build/bin/mingwX64/releaseExecutable/vitals-kt.exe` | 3,114.0 KiB (3.04 MiB) | 85.58 | 1.11 |
+| **ts** (Bun) | `testlangs/ts/dist/vitals-ts.exe` | 113,002.5 KiB (110.35 MiB) | 0.59 | 0.32 |
+| **lisp** (SBCL) | `testlangs/lisp/build/vitals-lisp.exe` | 45,444.9 KiB (44.38 MiB) | 9.53 | 1.45 |
 | **python** | `testlangs/python/vitals_py/` (interpreted) | — | — | — |
 
 *\*Framework/runtime-dependent artifacts: `vitals-cs.exe` is a .NET 10 apphost
@@ -216,12 +220,12 @@ and `vitals-ktjvm.jar` require JDK 27 (and optionally their `.aot` cache).*
 
 **Key observations:**
 
-- **Smallest standalone native executable**: `c` (**726.5 KB**), followed by
-  `nim` (1.29 MB), `rust` (1.44 MB), `odin` (1.66 MB), `cpp` (1.66 MB), `zig`
-  (1.95 MB), root `bedside` (2.32 MB), `kotlin-native` (3.04 MB), and `go`
-  (6.89 MB).
-- **Bundled-runtime executables**: `lisp` (44.38 MB SBCL core image) and `ts`
-  (110.35 MB Bun + JavaScriptCore runtime).
+- **Smallest standalone native executable**: `c` (**726.5 KiB**), followed by
+  `nim` (1.29 MiB), `rust` (1.44 MiB), `odin` (1.66 MiB), `cpp` (1.66 MiB), `zig`
+  (1.95 MiB), root `bedside` (2.32 MiB), `kotlin-native` (3.04 MiB), and `go`
+  (6.89 MiB).
+- **Bundled-runtime executables**: `lisp` (44.38 MiB SBCL core image) and `ts`
+  (110.35 MiB Bun + JavaScriptCore runtime).
 - **Fastest clean builds**: `ts` (**0.59 s**), `csharp` (**4.12 s**), `java`
   (**8.80 s** including AOT cache training), `lisp` (**9.53 s**), `go`
   (**14.56 s**), `nim` (**16.33 s**), and `odin` (**20.58 s**).
