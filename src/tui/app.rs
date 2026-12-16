@@ -141,7 +141,7 @@ impl App<'_> {
                 last_age_s = now_s;
                 // a clock on screen ticks: with the next sample, or by
                 // itself when none comes
-                if self.st.show_fleet {
+                if self.st.view == View::Fleet {
                     hold(&mut held_ns, last_draw_ns + TICK_NS);
                 } else if self.st.cached_at != 0 {
                     dirty = true; // "cached Ns ago"
@@ -197,8 +197,7 @@ impl App<'_> {
                     dirty = true;
                 }
             }
-            if !self.st.sub_view()
-                && !self.st.show_fleet
+            if self.st.view == View::Host
                 && let Some(cn) = self.st.conn.as_mut()
             {
                 let eff_s =
@@ -317,7 +316,7 @@ impl App<'_> {
                 dirty = true;
             }
             let net = rev(2);
-            let show_fleet = self.st.show_fleet;
+            let show_fleet = self.st.view == View::Fleet;
             let min_ns = self.st.look.opts().update_ms as u64 * 1_000_000;
             if let Some(f) = self.st.fleet.as_mut() {
                 let changed = f.handle(&pfds[3..]);
@@ -397,7 +396,7 @@ impl App<'_> {
     /// Headless: the process and sensors boxes on screen ask for their
     /// rows (two answers, for rates), at most 4 s.
     fn gather_panels(st: &mut State) {
-        if st.show_fleet || st.sub_view() || !(st.pv.want_procs || st.pv.want_sensors) {
+        if st.view != View::Host || !(st.pv.want_procs || st.pv.want_sensors) {
             return;
         }
         if st.local.is_some() {
@@ -467,7 +466,7 @@ impl App<'_> {
         let (w, h) = dump_size(spec).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("bad --dump size '{spec}' (want WxH)")))?;
         self.scr.resize(w, h);
         let st = &mut self.st;
-        if st.show_fleet {
+        if st.view == View::Fleet {
             // one live frame from every host, at most 3 s, then the period
             // view if shown, at most 3 s more
             let sub = st.fleet_sub();
@@ -504,12 +503,12 @@ impl App<'_> {
         st.draw(&mut self.scr);
         // the fleet's table (its running jobs) and period view ask once
         // they are shown
-        if st.show_fleet && Self::gather_fleet_shown(st) {
+        if st.view == View::Fleet && Self::gather_fleet_shown(st) {
             st.draw(&mut self.scr);
         }
         // --scroll N: card rows (fleet) or page rows (host view) scrolled
         if scroll > 0 {
-            if st.show_fleet {
+            if st.view == View::Fleet {
                 if let Some(f) = st.fleet.as_mut() {
                     f.scroll = scroll;
                 }
@@ -529,7 +528,7 @@ impl App<'_> {
             while i < ks.len() {
                 // a ports list shown (at first or after a key): its rows
                 // before keys that scroll it
-                if !st.show_fleet && st.want_ports() && st.ports.data.is_none() && st.ports.err.is_none() {
+                if st.want_ports() && st.ports.data.is_none() && st.ports.err.is_none() {
                     Self::gather_asked(st);
                     st.draw(&mut self.scr);
                 }
@@ -546,12 +545,12 @@ impl App<'_> {
                 Self::gather_zoom(st, w);
             }
             // a key that showed another fleet view (e, v, a, j): its answers
-            if st.show_fleet && Self::gather_fleet_shown(st) {
+            if st.view == View::Fleet && Self::gather_fleet_shown(st) {
                 st.draw(&mut self.scr);
             }
         }
         // the ports view, or a process detail card's ports
-        if !st.show_fleet && st.want_ports() {
+        if st.want_ports() {
             Self::gather_asked(st);
             st.draw(&mut self.scr);
         }
@@ -694,7 +693,9 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
         if d.zoom > 0 {
             app.st.mode = Mode::ALL[(d.zoom as usize).min(Mode::ALL.len() - 1)];
         }
-        app.st.show_ports = d.ports;
+        if d.ports && app.st.view == View::Host {
+            app.st.view = View::Ports;
+        }
         return app.dump(&d.spec, d.ansi, d.keys.as_deref(), d.scroll);
     }
     let t0 = sys::mono_ns();

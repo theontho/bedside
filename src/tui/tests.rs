@@ -125,7 +125,7 @@ fn storage_page_too_small_says_so_and_still_closes() {
         st.draw(&mut s);
         assert!(screen_has(&s, "storage: too"), "{w}x{h}");
         assert_eq!(s.clipped, 0, "{w}x{h}");
-        assert!(st.on_keys(b"q") && !st.show_storage);
+        assert!(st.on_keys(b"q") && st.overlay != Overlay::Storage);
         st.draw(&mut s);
         assert!(!screen_has(&s, "storage: too"), "{w}x{h}");
     }
@@ -144,7 +144,7 @@ fn storage_page_edits_the_local_config_and_stays_inside() {
     std::fs::write(&file, "# mine\nstyle = \"btop\"\n[retention]\nraw = 30   # a month\n").unwrap();
     st.persist_cfg = Some(file.clone());
     assert!(st.on_keys(b"?S"));
-    assert!(st.show_storage && !st.show_help && st.storage.editable());
+    assert!(st.overlay == Overlay::Storage && st.overlay != Overlay::Help && st.storage.editable());
     let mut s = Screen::default();
     let sizes = [(24, 8), (30, 10), (36, 30), (38, 12), (40, 24), (45, 49), (60, 20), (70, 9), (80, 24), (120, 40), (200, 60)];
     // the page adds no write outside the screen to what the view below
@@ -154,12 +154,12 @@ fn storage_page_edits_the_local_config_and_stays_inside() {
             st.look.set_light(light);
             for (w, h) in sizes {
                 s.resize(w, h);
-                st.show_storage = false;
+                st.overlay = Overlay::None;
                 s.clear();
                 s.clipped = 0;
                 st.draw(s);
                 let below = s.clipped;
-                st.show_storage = true;
+                st.overlay = Overlay::Storage;
                 s.clear();
                 s.clipped = 0;
                 st.draw(s);
@@ -210,7 +210,7 @@ fn storage_page_edits_the_local_config_and_stays_inside() {
     st.draw(&mut s);
     assert!(screen_has(&s, "apply to gpu-box:") && screen_has(&s, "disk limit: 256M ★auto → ") && screen_has(&s, "every minute: "), "summary\n{}", text(&s));
     assert!(st.hits.has(Act::Key(b'y')));
-    assert!(st.on_esc() && !st.storage.confirm && st.show_storage);
+    assert!(st.on_esc() && !st.storage.confirm && st.overlay == Overlay::Storage);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "# mine\nstyle = \"btop\"\n[retention]\nraw = 30   # a month\n", "nothing written yet");
     // y before a frame showed the review applies nothing
     assert!(st.on_keys(b"\ry") && st.storage.confirm);
@@ -235,7 +235,7 @@ fn storage_page_edits_the_local_config_and_stays_inside() {
     // reopened from the file: as shown
     assert!(!st.storage.dirty() && st.storage.choice.unwrap().total == Total::Size(shown.unwrap()), "{out}");
     assert_eq!(st.storage.choice.unwrap().set, [true, true, false]);
-    assert!(st.on_keys(b"q") && !st.show_storage);
+    assert!(st.on_keys(b"q") && st.overlay != Overlay::Storage);
     // a remote host: read-only, nothing written
     st.hosts.push(Host { name: "nas".into(), addr: "192.0.2.9:7777".into(), token: String::new() });
     st.host_i = 1;
@@ -337,7 +337,7 @@ fn storage_page_of_a_live_only_daemon_is_read_only() {
         }
         for late in [false, true] {
             st.info.set(if late { b"host=x\n" } else { live.as_bytes() });
-            assert!(st.on_keys(b"?S") && st.show_storage);
+            assert!(st.on_keys(b"?S") && st.overlay == Overlay::Storage);
             st.info.set(live.as_bytes());
             s.clear();
             st.draw(&mut s);
@@ -346,7 +346,7 @@ fn storage_page_of_a_live_only_daemon_is_read_only() {
             assert!(st.on_keys(b"+j+\ry"));
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "[retention]\nraw = 30\n");
             assert!(st.hits.has(Act::Key(b'q')));
-            assert!(st.on_keys(b"q") && !st.show_storage);
+            assert!(st.on_keys(b"q") && st.overlay != Overlay::Storage);
         }
     }
 }
@@ -678,12 +678,12 @@ fn mouse_reports_never_act_as_keys_split_or_in_bursts() {
     assert_eq!(st.host_i, 0);
     // one typed Escape closes an overlay by itself once no sequence
     // follows (the loop wakes for it), without a second key
-    st.show_help = true;
+    st.overlay = Overlay::Help;
     st.on_keys(b"\x1b");
-    assert!(st.show_help && !st.take_lone_esc(), "not before the join window");
+    assert!(st.overlay == Overlay::Help && !st.take_lone_esc(), "not before the join window");
     st.key_pend_ns = st.key_pend_ns.saturating_sub(2 * input::ESC_JOIN_NS);
     assert!(st.take_lone_esc());
-    assert!(!st.show_help && st.key_pend.is_empty());
+    assert!(st.overlay != Overlay::Help && st.key_pend.is_empty());
     // a typed ESC is dropped when the next key comes later: that key works
     st.on_keys(b"\x1b");
     assert_eq!(st.key_pend.len(), 1);
@@ -693,14 +693,14 @@ fn mouse_reports_never_act_as_keys_split_or_in_bursts() {
     // an unfinished sequence longer than any reply is not waited for:
     // the keys after its introducer still work, nothing stays pending
     for intro in [&b"\x1b]"[..], b"\x1b[", b"\x1bO"] {
-        st.show_help = false;
+        st.overlay = Overlay::None;
         let mut k = intro.to_vec();
         k.extend_from_slice(&[b'x'; input::KEY_PEND_MAX]);
         k.push(b'?');
         st.on_keys(&k);
-        assert!(st.show_help && st.key_pend.is_empty(), "{intro:?}");
+        assert!(st.overlay == Overlay::Help && st.key_pend.is_empty(), "{intro:?}");
     }
-    st.show_help = false;
+    st.overlay = Overlay::None;
 }
 
 #[test]
@@ -750,7 +750,7 @@ fn fleet_a_click_on_a_card_opens_that_host_wheel_and_keys_scroll_by_rows() {
         st.hosts.push(Host { name: format!("h{i}"), addr: "/nonexistent-h".into(), token: String::new() });
     }
     st.fleet = Some(Box::new(fleet::Fleet::new(&st.hosts)));
-    st.show_fleet = true;
+    st.view = View::Fleet;
     // the cards (thirty hosts would get the table by themselves)
     st.on_keys(b"v");
     let mut s = Screen::default();
@@ -784,7 +784,7 @@ fn fleet_a_click_on_a_card_opens_that_host_wheel_and_keys_scroll_by_rows() {
     let rh = g.row_h(0);
     st.on_keys(format!("\x1b[<0;5;{}M\x1b[<32;5;{}M\x1b[<0;5;{}m", rh + 2, 2, 2).as_bytes());
     assert_eq!(f(&st).0, 1);
-    assert!(st.show_fleet); // the drag did not open a card
+    assert!(st.view == View::Fleet); // the drag did not open a card
     // the "▼ N more" count pages down
     st.draw(&mut s);
     let more = hit_of(&st, Act::Nav(Nav::PageDown)).expect("more count");
@@ -796,7 +796,7 @@ fn fleet_a_click_on_a_card_opens_that_host_wheel_and_keys_scroll_by_rows() {
     let last = st.hosts.len() - 1;
     let card = hit_of(&st, Act::Host(last)).expect("card");
     assert!(click(&mut st, &mut s, card.x + 2, card.y + 1));
-    assert!(!st.show_fleet);
+    assert!(st.view != View::Fleet);
     assert_eq!(st.host_i, last);
     // the keyboard alone: the last host and the one before it, Enter
     st.on_keys(b"f\x1b[F");
@@ -806,13 +806,13 @@ fn fleet_a_click_on_a_card_opens_that_host_wheel_and_keys_scroll_by_rows() {
         st.on_keys(b"\x1b[B");
         st.draw(&mut s);
     }
-    assert!(st.show_fleet && st.on_keys(b"\x1b[A\r"));
-    assert!(!st.show_fleet);
+    assert!(st.view == View::Fleet && st.on_keys(b"\x1b[A\r"));
+    assert!(st.view != View::Fleet);
     assert_eq!(st.host_i, last - 1);
     assert!(std::mem::take(&mut st.want_connect));
     // Esc drops the cursor, and Enter then opens nothing
     st.on_keys(b"f\x1b[B");
-    assert!(st.on_esc() && !st.on_keys(b"\r") && st.show_fleet);
+    assert!(st.on_esc() && !st.on_keys(b"\r") && st.view == View::Fleet);
 }
 
 /// TUI-16: `p` masks (and shows again) the host a connection's status names.
@@ -1092,7 +1092,7 @@ fn fleet_table_and_period_view_keep_their_last_rows_above_the_touch_dock() {
         st.hosts.push(Host { name: format!("h{i}"), addr: "/nonexistent-h".into(), token: String::new() });
     }
     st.fleet = Some(Box::new(fleet::Fleet::new(&st.hosts)));
-    st.show_fleet = true;
+    st.view = View::Fleet;
     let mut s = Screen::default();
     for (w, h) in [(40, 20), (63, 16), (20, 30)] {
         s.resize(w, h);
@@ -1312,7 +1312,7 @@ fn privacy_shows_no_work_names_in_any_view() {
             }),
             ("zoom", "zqproj", |st| st.mode = Mode::D1),
             ("ports", "zqtool", |st| {
-                st.show_ports = true;
+                st.view = View::Ports;
                 st.ports.on_ports(
                     b"t=1\n\ntcp\t0.0.0.0\t8080\t2001\t1\t1000\t/home/u/zqproj/target/release/zqtool\t/home/u/zqproj/target/release/zqtool --zqarg=1\n",
                 );
@@ -1324,7 +1324,7 @@ fn privacy_shows_no_work_names_in_any_view() {
                 }
                 st.storage.msg = "save failed: '/home/u/zqcfg zqb/config.toml' denied".into();
             }),
-            ("help", "zqbranch", |st| st.show_help = true),
+            ("help", "zqbranch", |st| st.overlay = Overlay::Help),
         ];
         for (name, shown, setup) in views {
             // without privacy the view shows the name it is to hide
@@ -1366,19 +1366,19 @@ fn ports_view_and_detail_card_ports_keys() {
     s.resize(120, 40);
     st.ports.on_ports(fixtures::GPU_PORTS.as_bytes());
     st.on_keys(b"b");
-    assert!(st.show_ports && st.want_ports());
+    assert!(st.view == View::Ports && st.want_ports());
     st.draw(&mut s);
     assert!(frame_text(&s).starts_with("gpu-box · ports · 80 listening"), "{}", frame_text(&s));
     assert!(hit_of(&st, Act::Key(b'b')).is_some(), "the footer's b back");
     // the filter takes every key, also the view's own and the global ones
     st.on_keys(b"/termshare");
-    assert!(st.show_ports && st.ports.filter == "termshare");
+    assert!(st.view == View::Ports && st.ports.filter == "termshare");
     st.draw(&mut s);
     assert!(frame_text(&s).starts_with("gpu-box · ports · 24 of 80"), "{}", frame_text(&s));
     assert!(st.on_esc());
-    assert!(st.show_ports && st.ports.filter.is_empty());
+    assert!(st.view == View::Ports && st.ports.filter.is_empty());
     assert!(st.on_esc());
-    assert!(!st.show_ports);
+    assert!(st.view != View::Ports);
     // the detail card's ports line
     st.ports.on_ports(b"t=1\n\ntcp\t0.0.0.0\t22\t1000\t1\t0\tsshd-session\t-\nudp\t127.0.0.1\t5353\t1000\t1\t0\tsshd-session\t-\n");
     s.resize(200, 55);
@@ -1530,11 +1530,11 @@ fn transient_notices_expire_and_clear_on_esc_zoom_or_host_switch() {
     st.draw(&mut s);
     assert!(st.pv.want_procs, "process panel active by default");
     // An overlay consumes Esc first, leaving the notice until a bare Esc arrives.
-    st.show_help = true;
+    st.overlay = Overlay::Help;
     st.on_keys(b"\x1b");
     st.key_pend_ns = st.key_pend_ns.saturating_sub(2 * input::ESC_JOIN_NS);
     assert!(st.take_lone_esc());
-    assert!(!st.show_help && !st.status.is_empty());
+    assert!(st.overlay != Overlay::Help && !st.status.is_empty());
     // Bare Esc now clears the active notice immediately.
     st.on_keys(b"\x1b");
     st.key_pend_ns = st.key_pend_ns.saturating_sub(2 * input::ESC_JOIN_NS);
@@ -1674,7 +1674,7 @@ fn send_history(st: &mut State, peer: &mut Conn, start: i64, stop: i64, step: u3
 fn rapid_tab_cycling_interrupted_prefill_never_loses_slow_remote_live_history() {
     let cfg = Config::default();
     let mut st = State::new(&cfg);
-    for name in ["local", "lin-omarchy", "rpi4-hermes"] {
+    for name in ["local", "linux-desk", "pi-shelf"] {
         st.hosts.push(Host { name: name.into(), addr: format!("{name}:9100"), token: String::new() });
     }
     let now = sys::now();
@@ -1692,26 +1692,26 @@ fn rapid_tab_cycling_interrupted_prefill_never_loses_slow_remote_live_history() 
     // dir.names and have_data) and have QUERY in flight, then Tab/Shift-Tab
     // switches away BEFORE C arrives.
     for lap in 0..3 {
-        // Tab -> lin-omarchy
+        // Tab -> linux-desk
         st.on_keys(b"\t");
         assert_eq!(st.host_i, 1);
         let (mut p_lin, since) = attach_host_pipe(&mut st);
-        assert!(since.is_none(), "lap {lap}: lin-omarchy must still need full backfill");
-        send_host_greeting(&mut st, &mut p_lin, "lin-omarchy", Some(320), now);
+        assert!(since.is_none(), "lap {lap}: linux-desk must still need full backfill");
+        send_host_greeting(&mut st, &mut p_lin, "linux-desk", Some(320), now);
         assert!(st.have_data && !st.dir.names.is_empty());
         assert_eq!(st.h_cpu.len(), 0, "live point held while prefill is in flight");
-        let (s, e, step) = recv_query(&mut p_lin).expect("lin-omarchy full query");
+        let (s, e, step) = recv_query(&mut p_lin).expect("linux-desk full query");
         assert!(e - s >= (HIST as i64 - 1) * step as i64);
         // Tab away BEFORE C arrives!
 
-        // Tab -> rpi4-hermes (on lap 0, interrupt after DIRECTORY only, before LIVE!)
+        // Tab -> pi-shelf (on lap 0, interrupt after DIRECTORY only, before LIVE!)
         st.on_keys(b"\t");
         assert_eq!(st.host_i, 2);
         let (mut p_rpi, since) = attach_host_pipe(&mut st);
-        assert!(since.is_none(), "lap {lap}: rpi4-hermes must still need full backfill");
+        assert!(since.is_none(), "lap {lap}: pi-shelf must still need full backfill");
         let live = (lap > 0).then_some(210);
-        send_host_greeting(&mut st, &mut p_rpi, "rpi4-hermes", live, now);
-        let (s, e, step) = recv_query(&mut p_rpi).expect("rpi4-hermes full query");
+        send_host_greeting(&mut st, &mut p_rpi, "pi-shelf", live, now);
+        let (s, e, step) = recv_query(&mut p_rpi).expect("pi-shelf full query");
         assert!(e - s >= (HIST as i64 - 1) * step as i64);
         // Tab away BEFORE C arrives!
 
@@ -1723,32 +1723,32 @@ fn rapid_tab_cycling_interrupted_prefill_never_loses_slow_remote_live_history() 
         assert_eq!(st.h_cpu.len(), HIST);
     }
 
-    // Shift-Tab backwards onto rpi4-hermes and let its C reply finish!
+    // Shift-Tab backwards onto pi-shelf and let its C reply finish!
     st.on_keys(b"\x1b[Z");
     assert_eq!(st.host_i, 2);
     let (mut p_rpi, since) = attach_host_pipe(&mut st);
-    assert!(since.is_none(), "rpi4-hermes still requests full backfill after rapid tabs");
-    send_host_greeting(&mut st, &mut p_rpi, "rpi4-hermes", Some(210), now);
-    let (s, e, step) = recv_query(&mut p_rpi).expect("rpi4-hermes final full query");
+    assert!(since.is_none(), "pi-shelf still requests full backfill after rapid tabs");
+    send_host_greeting(&mut st, &mut p_rpi, "pi-shelf", Some(210), now);
+    let (s, e, step) = recv_query(&mut p_rpi).expect("pi-shelf final full query");
     assert!(e - s >= (HIST as i64 - 1) * step as i64);
     send_history(&mut st, &mut p_rpi, s, e, step, 210);
-    assert_eq!(st.h_cpu.len(), HIST, "rpi4-hermes recovered full visual live history");
+    assert_eq!(st.h_cpu.len(), HIST, "pi-shelf recovered full visual live history");
     assert_eq!(st.h_cpu.at(HIST, 0), Some(21.0));
     assert_eq!(st.tracks.hist[st.tracks.find("c.0").unwrap()].len(), HIST);
 
-    // Shift-Tab backwards onto lin-omarchy and let its C reply finish!
+    // Shift-Tab backwards onto linux-desk and let its C reply finish!
     st.on_keys(b"\x1b[Z");
     assert_eq!(st.host_i, 1);
     let (mut p_lin, since) = attach_host_pipe(&mut st);
-    assert!(since.is_none(), "lin-omarchy still requests full backfill after rapid tabs");
-    send_host_greeting(&mut st, &mut p_lin, "lin-omarchy", Some(320), now);
-    let (s, e, step) = recv_query(&mut p_lin).expect("lin-omarchy final full query");
+    assert!(since.is_none(), "linux-desk still requests full backfill after rapid tabs");
+    send_host_greeting(&mut st, &mut p_lin, "linux-desk", Some(320), now);
+    let (s, e, step) = recv_query(&mut p_lin).expect("linux-desk final full query");
     assert!(e - s >= (HIST as i64 - 1) * step as i64);
     send_history(&mut st, &mut p_lin, s, e, step, 320);
-    assert_eq!(st.h_cpu.len(), HIST, "lin-omarchy recovered full visual live history");
+    assert_eq!(st.h_cpu.len(), HIST, "linux-desk recovered full visual live history");
     assert_eq!(st.h_cpu.at(HIST, 0), Some(32.0));
 
-    // Cycling back to rpi4-hermes now preserves its full history with a valid watermark.
+    // Cycling back to pi-shelf now preserves its full history with a valid watermark.
     st.on_keys(b"\t");
     assert_eq!(st.host_i, 2);
     let (_p_rpi2, since) = attach_host_pipe(&mut st);
@@ -1764,14 +1764,14 @@ fn rapid_tab_cycling_interrupted_prefill_never_loses_slow_remote_live_history() 
 fn rapid_tab_sweeping_across_cached_hosts_preserves_history_and_gap_watermark() {
     let cfg = Config::default();
     let mut st = State::new(&cfg);
-    for name in ["local", "lin-omarchy", "rpi4-hermes"] {
+    for name in ["local", "linux-desk", "pi-shelf"] {
         st.hosts.push(Host { name: name.into(), addr: format!("{name}:9100"), token: String::new() });
     }
     let now = sys::now();
     let old_t = now - 45;
 
     // Fully populate all 3 hosts and backdate their cached watermarks by 45s.
-    for (idx, (name, val)) in [("local", 100), ("lin-omarchy", 250), ("rpi4-hermes", 400)].into_iter().enumerate() {
+    for (idx, (name, val)) in [("local", 100), ("linux-desk", 250), ("pi-shelf", 400)].into_iter().enumerate() {
         st.host_i = idx;
         let (mut p, _) = attach_host_pipe(&mut st);
         send_host_greeting(&mut st, &mut p, name, Some(val), old_t);
@@ -1781,24 +1781,24 @@ fn rapid_tab_sweeping_across_cached_hosts_preserves_history_and_gap_watermark() 
         st.hist_upto = Some(old_t);
         st.cached_at = old_t;
     }
-    // Switch back to local so rpi4-hermes is also in cache with old_t.
+    // Switch back to local so pi-shelf is also in cache with old_t.
     st.host_i = 0;
     st.switch_state();
 
-    // Sweep 1: pass through lin-omarchy without even finishing TCP connect.
+    // Sweep 1: pass through linux-desk without even finishing TCP connect.
     st.on_keys(b"\t");
     assert_eq!(st.host_i, 1);
     let since_lin = st.switch_state();
     assert_eq!(since_lin, Some(old_t));
     assert_eq!(st.h_cpu.len(), HIST);
 
-    // Sweep 2: pass through rpi4-hermes, receive I+D+L (clearing cached_at),
+    // Sweep 2: pass through pi-shelf, receive I+D+L (clearing cached_at),
     // but Tab away BEFORE the 45s gap C reply arrives!
     st.on_keys(b"\t");
     assert_eq!(st.host_i, 2);
     let (mut p_rpi, since_rpi) = attach_host_pipe(&mut st);
     assert_eq!(since_rpi, Some(old_t));
-    send_host_greeting(&mut st, &mut p_rpi, "rpi4-hermes", Some(450), now);
+    send_host_greeting(&mut st, &mut p_rpi, "pi-shelf", Some(450), now);
     assert_eq!(st.cached_at, 0, "fresh live numbers cleared cached_at");
     let (s, e, _) = recv_query(&mut p_rpi).expect("rpi gap query");
     assert_eq!(s, old_t);
@@ -1814,7 +1814,7 @@ fn rapid_tab_sweeping_across_cached_hosts_preserves_history_and_gap_watermark() 
     let (mut p_lin, since_lin2) = attach_host_pipe(&mut st);
     assert_eq!(since_lin2, Some(old_t), "unconnected sweep must not advance watermark");
     assert_eq!(st.h_cpu.len(), HIST);
-    send_host_greeting(&mut st, &mut p_lin, "lin-omarchy", Some(260), now);
+    send_host_greeting(&mut st, &mut p_lin, "linux-desk", Some(260), now);
     let (s, e, step) = recv_query(&mut p_lin).expect("lin gap query");
     assert_eq!(s, old_t);
     send_history(&mut st, &mut p_lin, s, e, step, 260);
@@ -1826,7 +1826,7 @@ fn rapid_tab_sweeping_across_cached_hosts_preserves_history_and_gap_watermark() 
     let (mut p_rpi2, since_rpi2) = attach_host_pipe(&mut st);
     assert_eq!(since_rpi2, Some(old_t), "interrupted gap prefill must not advance watermark");
     assert_eq!(st.h_cpu.len(), HIST);
-    send_host_greeting(&mut st, &mut p_rpi2, "rpi4-hermes", Some(450), now);
+    send_host_greeting(&mut st, &mut p_rpi2, "pi-shelf", Some(450), now);
     let (s, e, step) = recv_query(&mut p_rpi2).expect("rpi second gap query");
     assert_eq!(s, old_t);
     send_history(&mut st, &mut p_rpi2, s, e, step, 450);
@@ -1841,7 +1841,7 @@ fn rapid_tab_sweeping_across_cached_hosts_preserves_history_and_gap_watermark() 
 fn failed_or_timed_out_prefill_recovers_full_history_and_late_reply_never_clobbers_zoom() {
     let cfg = Config::default();
     let mut st = State::new(&cfg);
-    for name in ["local", "rpi4-hermes"] {
+    for name in ["local", "pi-shelf"] {
         st.hosts.push(Host { name: name.into(), addr: format!("{name}:9100"), token: String::new() });
     }
     let now = sys::now();
@@ -1850,7 +1850,7 @@ fn failed_or_timed_out_prefill_recovers_full_history_and_late_reply_never_clobbe
     st.host_i = 1;
     let (mut p, since) = attach_host_pipe(&mut st);
     assert!(since.is_none());
-    send_host_greeting(&mut st, &mut p, "rpi4-hermes", Some(180), now);
+    send_host_greeting(&mut st, &mut p, "pi-shelf", Some(180), now);
     assert!(recv_query(&mut p).is_some());
     let mut err_f = Vec::new();
     let at = proto::begin(&mut err_f, resp::ERR);
@@ -1882,7 +1882,7 @@ fn failed_or_timed_out_prefill_recovers_full_history_and_late_reply_never_clobbe
     let (mut p2, since2) = attach_host_pipe(&mut st);
     assert!(since2.is_none(), "revisiting after ERR must retry full backfill");
     assert_eq!(st.h_cpu.len(), 3, "stub live points stay visible while reconnecting");
-    send_host_greeting(&mut st, &mut p2, "rpi4-hermes", Some(190), now + 3);
+    send_host_greeting(&mut st, &mut p2, "pi-shelf", Some(190), now + 3);
     let (s, e, step) = recv_query(&mut p2).expect("retry full query");
     assert!(e - s >= (HIST as i64 - 1) * step as i64);
     send_history(&mut st, &mut p2, s, e, step, 190);
@@ -1896,7 +1896,7 @@ fn failed_or_timed_out_prefill_recovers_full_history_and_late_reply_never_clobbe
     st.host_i = 1;
     let (mut p3, since3) = attach_host_pipe(&mut st);
     assert!(since3.is_none());
-    send_host_greeting(&mut st, &mut p3, "rpi4-hermes", Some(220), now + 10);
+    send_host_greeting(&mut st, &mut p3, "pi-shelf", Some(220), now + 10);
     let (s, e, step) = recv_query(&mut p3).expect("initial query before timeout");
     st.timeout_prefill();
     assert!(st.prefill.is_none());
@@ -1950,7 +1950,7 @@ fn failed_or_timed_out_prefill_recovers_full_history_and_late_reply_never_clobbe
     let (mut p4, since4) = attach_host_pipe(&mut st);
     assert_eq!(since4, Some(gap_t));
     assert_eq!(st.h_cpu.len(), HIST);
-    send_host_greeting(&mut st, &mut p4, "rpi4-hermes", Some(410), now + 20);
+    send_host_greeting(&mut st, &mut p4, "pi-shelf", Some(410), now + 20);
     assert!(recv_query(&mut p4).is_some());
     p4.send(&err_f).unwrap();
     assert!(matches!(st.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
@@ -1972,7 +1972,7 @@ fn failed_or_timed_out_prefill_recovers_full_history_and_late_reply_never_clobbe
     st.host_i = 1;
     let (mut p5, since5) = attach_host_pipe(&mut st);
     assert!(since5.is_none(), "revisiting after failed gap prefill must repair via full backfill");
-    send_host_greeting(&mut st, &mut p5, "rpi4-hermes", Some(430), now + 22);
+    send_host_greeting(&mut st, &mut p5, "pi-shelf", Some(430), now + 22);
     let (rs, re, rstep) = recv_query(&mut p5).expect("full repair query");
     assert!(re - rs >= (HIST as i64 - 1) * rstep as i64);
     send_history(&mut st, &mut p5, rs, re, rstep, 430);
@@ -2097,7 +2097,7 @@ fn graph_hover_clears_on_esc_host_switch_zoom_pan_and_modal() {
     // 2. Opening `?` help modal clears hover and ignores motion while open.
     hover_cpu(&mut st);
     assert!(st.on_keys(b"?"));
-    assert!(st.show_help);
+    assert!(st.overlay == Overlay::Help);
     assert_eq!(st.hover, None);
     st.draw(&mut s);
     assert!(st.graphs.items.is_empty(), "help overlay clears graph zones");
@@ -2108,7 +2108,7 @@ fn graph_hover_clears_on_esc_host_switch_zoom_pan_and_modal() {
     assert!(st.on_keys(b"\x1b[<65;40;15M"));
     assert_eq!(st.help_sel, (sel0 + 1) % btop::HELP_OPT_COUNT);
     assert!(st.on_keys(b"?"));
-    assert!(!st.show_help);
+    assert!(st.overlay != Overlay::Help);
     st.draw(&mut s);
 
     // 3. Zooming out (`-`), panning (`h`), and returning to live (`L`) all clear hover.
@@ -2143,7 +2143,7 @@ fn graph_hover_clears_on_esc_host_switch_zoom_pan_and_modal() {
     hover_cpu(&mut st);
     assert!(st.on_keys(b"f"));
     assert_eq!(st.hover, None);
-    if st.show_fleet {
+    if st.view == View::Fleet {
         st.on_keys(b"f");
     }
 
@@ -2151,7 +2151,7 @@ fn graph_hover_clears_on_esc_host_switch_zoom_pan_and_modal() {
     st.draw(&mut s);
     hover_cpu(&mut st);
     assert!(st.on_keys(b"b"));
-    assert!(st.show_ports);
+    assert!(st.view == View::Ports);
     assert_eq!(st.hover, None);
 }
 
@@ -2169,7 +2169,7 @@ fn fleet_hover_interactions_scroll_clear_click_privacy_and_noop_redraw() {
         fleet::tests::seed_hover_host(&mut fl, i, if i % 2 == 0 { b'g' } else { b'n' }, (i as u32) + 1, now, 20.0 + i as f64 * 15.0, 10.0 + i as f64 * 10.0);
     }
     st.fleet = Some(Box::new(fl));
-    st.show_fleet = true;
+    st.view = View::Fleet;
 
     // Mobile-card viewport (50x26, with touch dock + dev bar) scrolls 4 cards (1 card per screen,
     // full mirrored CPU/GPU main graph on each card)!
@@ -2265,12 +2265,12 @@ fn fleet_hover_interactions_scroll_clear_click_privacy_and_noop_redraw() {
 
     // `?` help modal clears hover and ignores motion while open.
     assert!(st.on_keys(b"?"));
-    assert!(st.show_help);
+    assert!(st.overlay == Overlay::Help);
     assert_eq!(st.hover, None);
     assert!(!st.on_keys(format!("\x1b[<35;{};{}M", t_spark.x + 1, t_spark.y + 1).as_bytes()));
     assert_eq!(st.hover, None);
     assert!(st.on_keys(b"?"));
-    assert!(!st.show_help);
+    assert!(st.overlay != Overlay::Help);
 
     // 7. Clicking a hovered Fleet card still opens that host and clears hover.
     st.fleet.as_mut().unwrap().layout = fleet::table::Layout::Cards;
@@ -2284,7 +2284,7 @@ fn fleet_hover_interactions_scroll_clear_click_privacy_and_noop_redraw() {
     assert_eq!(st.hover, Some(GraphHover { kind: GraphKind::FleetCard(1), col: card1.w / 2 }));
     st.on_keys(format!("\x1b[<0;{cx1};{cy1}M").as_bytes());
     assert!(st.on_keys(format!("\x1b[<0;{cx1};{cy1}m").as_bytes()), "click on hovered Fleet card opens host");
-    assert!(!st.show_fleet, "clicking Fleet card exits Fleet view");
+    assert!(st.view != View::Fleet, "clicking Fleet card exits Fleet view");
     assert_eq!(st.host_i, 1, "clicking host 1 card switches to host 1");
     assert_eq!(st.hover, None, "opening host from Fleet clears hover");
 }
@@ -2305,7 +2305,7 @@ fn fleet_cards_show_timespan_with_dev_bar_and_hover_coexistence() {
     fleet::tests::seed_hover_host(&mut fl, 0, b'g', 1, now, 42.0, 15.0);
     fleet::tests::seed_hover_host(&mut fl, 1, b'n', 2, now, 28.0, 0.0);
     st.fleet = Some(Box::new(fl));
-    st.show_fleet = true;
+    st.view = View::Fleet;
 
     let mut s = Screen::default();
     s.resize(160, 26);
@@ -2467,7 +2467,7 @@ fn a_paste_never_runs_as_keys() {
     let before = (st.mode, st.panel_show, st.privacy);
     for t in ["q", "Q\x03", "12345678pf-b", "K\ry", "\x1bq", "\x1b[A\x1bOP+", "é名q"] {
         st.on_keys(&paste(t));
-        assert!(!st.quit && (st.mode, st.panel_show, st.privacy) == before && !st.show_fleet && !st.show_ports, "{t:?}");
+        assert!(!st.quit && (st.mode, st.panel_show, st.privacy) == before && st.view != View::Fleet && st.view != View::Ports, "{t:?}");
         assert!(st.pv.kill_confirm.is_none() && st.paste == Paste::None, "{t:?}");
     }
     // into the process filter: its first line
@@ -2570,7 +2570,7 @@ fn every_view_draws_inside_the_screen_at_every_width_and_height() {
             fleet::tests::seed_hover_host(&mut f, i, if i % 2 == 0 { b'g' } else { b'n' }, 1, sys::now(), 35.0, 12.0);
         }
         st.fleet = Some(Box::new(f));
-        st.show_fleet = true;
+        st.view = View::Fleet;
         st.on_keys(keys);
     };
     type Setup<'a> = &'a dyn Fn(&mut State);
@@ -2593,19 +2593,19 @@ fn every_view_draws_inside_the_screen_at_every_width_and_height() {
         }),
         ("go to", &|st| st.goto = Some("2026-12-01".into())),
         ("ports", &|st| {
-            st.show_ports = true;
+            st.view = View::Ports;
             st.ports.on_ports(super::fixtures::GPU_PORTS.as_bytes());
         }),
         ("fleet cards", &|st| fleet(st, b"v")),
         ("fleet by size", &|st| fleet(st, b"\x1b[B")),
         ("fleet periods", &|st| fleet(st, b"e")),
-        ("help", &|st| st.show_help = true),
+        ("help", &|st| st.overlay = Overlay::Help),
         ("help over the fleet", &|st| {
             fleet(st, b"");
-            st.show_help = true;
+            st.overlay = Overlay::Help;
         }),
         ("storage", &|st| st.open_storage()),
-        ("menu", &|st| st.show_menu = true),
+        ("menu", &|st| st.overlay = Overlay::Menu),
     ];
     let mut bad = Vec::new();
     for (name, setup) in views {

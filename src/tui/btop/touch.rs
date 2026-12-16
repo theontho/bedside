@@ -176,7 +176,7 @@ pub(crate) fn draw_touch_menu(st: &mut State, cx: &Ctx, s: &mut Screen) {
     // 1. Views & Host switching
     sec(&mut v, &mut y, "VIEWS & HOSTS");
     {
-        let fl_sub = if st.show_fleet { Some("active") } else { Some("all hosts") };
+        let fl_sub = if st.view == View::Fleet { Some("active") } else { Some("all hosts") };
         touch_tile(
             cx,
             &mut v,
@@ -185,7 +185,7 @@ pub(crate) fn draw_touch_menu(st: &mut State, cx: &Ctx, s: &mut Screen) {
             "f",
             "FLEET VIEW",
             fl_sub,
-            if st.show_fleet { th.hi_fg } else { th.net_box },
+            if st.view == View::Fleet { th.hi_fg } else { th.net_box },
             cx.title_st(),
             Some(Act::MenuDo(b'f')),
         );
@@ -212,8 +212,8 @@ pub(crate) fn draw_touch_menu(st: &mut State, cx: &Ctx, s: &mut Screen) {
             Rect { x: 0, y, w: half, h: row_h },
             "b",
             "PORTS",
-            if st.show_ports { Some("active") } else { Some("listening") },
-            if st.show_ports { th.hi_fg } else { th.mem_box },
+            if st.view == View::Ports { Some("active") } else { Some("listening") },
+            if st.view == View::Ports { th.hi_fg } else { th.mem_box },
             cx.title_st(),
             Some(Act::MenuDo(b'b')),
         );

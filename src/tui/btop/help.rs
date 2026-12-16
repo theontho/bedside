@@ -8,14 +8,14 @@ pub(crate) const HELP_OPT_COUNT: usize = 15;
 /// The keys the `?` overlay lists: those of the view under it.
 fn help_keys(st: &State) -> Vec<(&'static str, &'static str)> {
     let common = [("p  r  q", "privacy · reconnect · quit"), ("?  Esc", "close this help")];
-    let mut k: Vec<(&str, &str)> = if st.show_ports && !st.show_fleet {
+    let mut k: Vec<(&str, &str)> = if st.view == View::Ports {
         vec![
             ("o  n", "sort: port · program (again: reverse)"),
             ("/  Esc", "filter as you type · clear the filter"),
             ("↑↓ PgUp/Dn", "scroll the sockets · Home/End"),
             ("b  Esc", "back to the host view"),
         ]
-    } else if st.show_fleet && st.fleet.as_ref().is_some_and(|f| f.period_on) {
+    } else if st.view == View::Fleet && st.fleet.as_ref().is_some_and(|f| f.period_on) {
         vec![
             ("d", "period: today · 7 · 30 days"),
             ("n w c", "sort: host · kWh · cost (again: reverse)"),
@@ -26,7 +26,7 @@ fn help_keys(st: &State) -> Vec<(&'static str, &'static str)> {
             ("f", "host view"),
             ("PgUp/Dn", "scroll the hosts"),
         ]
-    } else if st.show_fleet {
+    } else if st.view == View::Fleet {
         let lay = st.fleet.as_ref().map_or("auto", |f| f.layout_name());
         vec![
             ("1-9", "open a host"),
@@ -241,7 +241,7 @@ pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut
     let th = cx.th;
     let mw = s.w.saturating_sub(if s.w < 56 { 2 } else { 4 }).min(110);
     // title, every option, divider, panels row (host view), actions row
-    let host_view = !st.sub_view() && !st.show_fleet;
+    let host_view = st.view == View::Host;
     let keys = help_keys(st);
     let split = mw >= 66;
     let (dx, klines) = key_lines(&keys, if split { mw - 3 - ((mw - 2) / 2).min(44) } else { mw - 2 });

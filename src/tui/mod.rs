@@ -120,6 +120,31 @@ pub(super) enum StatusKind {
 
 pub(crate) const BLOCKS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
+/// What fills the window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum View {
+    /// the boxes of one host
+    #[default]
+    Host,
+    /// `b`: its listening sockets
+    Ports,
+    /// `f`: every host at once
+    Fleet,
+}
+
+/// What lies over the view and takes the keys; one at a time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum Overlay {
+    #[default]
+    None,
+    /// `?`: help, live options and layout presets
+    Help,
+    /// the storage page (`S` in the help)
+    Storage,
+    /// the full-screen big-button touch menu (`≡ MENU` on a phone)
+    Menu,
+}
+
 /// Everything but the screen, so drawing can borrow state and screen apart.
 pub(crate) struct State<'c> {
     cfg: &'c Config,
@@ -160,9 +185,10 @@ pub(crate) struct State<'c> {
     /// the connection's status as shown, and with the host's name masked
     /// (privacy 1 and 2)
     conn_status: [String; 2],
-    /// `b`: the listening sockets; their answers also feed the process
-    /// detail card's ports line
-    show_ports: bool,
+    view: View,
+    overlay: Overlay,
+    /// the listening sockets; their answers also feed the process detail
+    /// card's ports line
     ports: portsview::View,
     /// reads the sockets here while no daemon runs
     ports_local: Option<crate::listening::Collector>,
@@ -176,8 +202,6 @@ pub(crate) struct State<'c> {
     net_iface: Option<String>,
     /// btop disks box: mirrored Read/Write throughput graphs (`I` toggles).
     disk_io_mode: bool,
-    /// `?` Help, live options & layout presets overlay.
-    show_help: bool,
     /// the version and dev-build label in the help banner (sys::BUILD;
     /// tests set their own)
     build: crate::sys::Build,
@@ -185,11 +209,7 @@ pub(crate) struct State<'c> {
     /// rows `help_sel` steps through, as last drawn: the options, and the
     /// keys where they scroll
     help_rows: usize,
-    /// the storage page (opened with `S` in the `?` overlay)
-    show_storage: bool,
     storage: storageview::View,
-    /// Full-screen big-button touch menu (opened by tapping `≡ MENU` on mobile).
-    show_menu: bool,
     menu_scroll: usize,
     menu_vmax: usize,
     menu_page: usize,
@@ -242,7 +262,6 @@ pub(crate) struct State<'c> {
     hist_fresh: usize,
     /// Fleet view (f): every host at once over its own connections.
     fleet: Option<Box<fleet::Fleet>>,
-    show_fleet: bool,
     /// A key asked to (re)connect the current host.
     want_connect: bool,
     /// The current host refused our token (or wants one we do not have):
@@ -365,7 +384,8 @@ impl<'c> State<'c> {
             status_kind: StatusKind::None,
             status_until_ns: 0,
             conn_status: Default::default(),
-            show_ports: false,
+            view: View::Host,
+            overlay: Overlay::None,
             ports: portsview::View::default(),
             ports_local: None,
             interval_s: cfg.interval.max(1),
@@ -374,13 +394,10 @@ impl<'c> State<'c> {
             net_sync: false,
             net_iface: None,
             disk_io_mode: false,
-            show_help: false,
             build: crate::sys::BUILD,
             help_sel: 0,
             help_rows: btop::HELP_OPT_COUNT,
-            show_storage: false,
             storage: storageview::View::default(),
-            show_menu: false,
             menu_scroll: 0,
             menu_vmax: 0,
             menu_page: 0,
@@ -405,7 +422,6 @@ impl<'c> State<'c> {
             hist_upto: None,
             hist_fresh: 0,
             fleet: None,
-            show_fleet: false,
             want_connect: false,
             auth_err: None,
             version_err: None,
@@ -582,7 +598,7 @@ impl<'c> State<'c> {
         self.settle_until_ns != 0
             && sys::mono_ns() < self.settle_until_ns
             && self.local.is_none()
-            && !self.show_fleet
+            && self.view != View::Fleet
             && (self.connecting || self.conn.is_some())
             && !self.have_data
             && self.info.get("host").is_none()
@@ -591,7 +607,7 @@ impl<'c> State<'c> {
     /// Toggle one of the 8 numbered btop boxes (`1`–`8`), keeping at least
     /// one box visible. Returns true when visibility changed.
     fn toggle_panel(&mut self, idx: usize) -> bool {
-        if idx >= btop::BOX_COUNT || self.sub_view() || self.show_fleet {
+        if idx >= btop::BOX_COUNT || self.view != View::Host {
             return false;
         }
         let kind = btop::kind_of(self.scr_w, self.scr_h);
@@ -619,15 +635,14 @@ impl<'c> State<'c> {
         true
     }
 
-    /// A list view (ports) is shown instead of the host's boxes.
-    fn sub_view(&self) -> bool {
-        self.show_ports
-    }
-
     /// Whether the listening sockets are wanted now: the ports view, or the
     /// process detail card (its ports line).
     fn want_ports(&self) -> bool {
-        !self.show_fleet && (self.show_ports || self.pv.detail && self.pv.selected_pid.is_some())
+        match self.view {
+            View::Ports => true,
+            View::Host => self.pv.detail && self.pv.selected_pid.is_some(),
+            View::Fleet => false,
+        }
     }
 
     /// Ask for (or, with no daemon, read) the listening sockets when due.

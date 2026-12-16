@@ -377,7 +377,7 @@ fn the_fleet_view_does_not_ask_for_processes_or_sensors() {
     let mut st = fake_state(&cfg, true);
     fake_panels(&mut st);
     st.fleet = Some(Box::new(fleet::Fleet::new(&st.hosts)));
-    st.show_fleet = true;
+    st.view = View::Fleet;
     let mut s = Screen::default();
     s.resize(200, 55);
     st.pv.want_procs = false;
@@ -452,10 +452,10 @@ fn leaving_the_btop_view_stops_the_process_and_sensor_requests() {
     s.resize(200, 55);
     st.draw(&mut s);
     assert!(st.pv.want_procs && st.pv.want_sensors);
-    st.show_ports = true;
+    st.view = View::Ports;
     st.draw(&mut s);
     assert!(!st.pv.want_procs && !st.pv.want_sensors);
-    st.show_ports = false;
+    st.view = View::Host;
     // `6` hides procs independently while `7` sensors stays on
     assert!(st.on_keys(b"6"));
     st.draw(&mut s);
@@ -517,9 +517,9 @@ fn number_keys_toggle_btop_panels_and_do_not_switch_hosts() {
     // tab switches hosts; fleet view `f` + `2` opens host 2
     st.on_keys(b"\t");
     assert_eq!(st.host_i, 1);
-    st.show_fleet = true;
+    st.view = View::Fleet;
     assert!(st.on_keys(b"1"));
-    assert!(!st.show_fleet);
+    assert!(st.view != View::Fleet);
     assert_eq!(st.host_i, 0);
 }
 
@@ -709,7 +709,7 @@ pub(crate) fn screen_has(s: &Screen, needle: &str) -> bool {
     (0..s.h).any(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>().contains(needle))
 }
 
-/// The Raspberry Pi's sensors (rpi4-hermes: cpu_thermal temp1_input 36511,
+/// The Raspberry Pi's sensors (cpu_thermal temp1_input 36511,
 /// V3D gpu_stats, rpi_volt in0_lcrit_alarm 0) as its daemon lists them: the
 /// under-voltage row fits the narrowest box column with its whole label
 /// (it used to read "Under-voltage (Pi fir 0").
@@ -718,7 +718,7 @@ fn pi_under_voltage_reads_no_now_or_ago() {
     let cfg = Config::default();
     for (alarm, age, want) in [(false, None, "no"), (true, Some(0), "now"), (false, Some(720), "12m ago")] {
         let mut st = fake_state(&cfg, false);
-        st.info.set(b"host=rpi4-hermes\nos=linux\ncpu=Cortex-A72\ncores=4\nboard=Raspberry Pi 4 Model B Rev 1.2\ngpu.v0=V3D\ngpu_series.v0=broadcom,v0.u,,,,\nboot=1700000000\nif.wlan0=wifi\nsensors=1\n");
+        st.info.set(b"host=pi-shelf\nos=linux\ncpu=Cortex-A72\ncores=4\nboard=Raspberry Pi 4 Model B Rev 1.2\ngpu.v0=V3D\ngpu_series.v0=broadcom,v0.u,,,,\nboot=1700000000\nif.wlan0=wifi\nsensors=1\n");
         // the cpu box and the sensors box, as on a small terminal
         for b in [BOX_MEM, BOX_DISKS, BOX_NET, BOX_POWER, BOX_PROCS] {
             st.panel_show[b] = Some(false);
@@ -912,7 +912,7 @@ fn help_overlay_options_presets_disk_io_net_iface_temp_scale_and_base10() {
 
     // 1. Open `?` help overlay and verify zero clipping
     assert!(st.on_keys(b"?"));
-    assert!(st.show_help);
+    assert!(st.overlay == Overlay::Help);
     s.clear();
     s.clipped = 0;
     st.draw(&mut s);
@@ -951,7 +951,7 @@ fn help_overlay_options_presets_disk_io_net_iface_temp_scale_and_base10() {
 
     // 4. Close overlay with '?'
     assert!(st.on_keys(b"?"));
-    assert!(!st.show_help);
+    assert!(st.overlay != Overlay::Help);
 
     // 5. Disk I/O graph mode (`I`) and net interface cycling (`i`)
     assert!(st.on_keys(b"I"));
@@ -1056,7 +1056,7 @@ fn the_ticker_and_the_touch_dock_mask_what_privacy_hides() {
     }
     st.status.clear();
     st.net_iface = Some("eno1".into());
-    st.show_menu = true;
+    st.overlay = Overlay::Menu;
     for (privacy, shown) in [(1, true), (2, false)] {
         st.privacy = privacy;
         s.resize(60, 80);
@@ -1186,7 +1186,7 @@ fn mobile_bare_layout_and_keyboard_free_tap_targets() {
     }
     // Tap MENU -> full-screen big-button touch deck (zero clipping)
     assert!(st.act(Act::TouchMenu));
-    assert!(st.show_menu);
+    assert!(st.overlay == Overlay::Menu);
     s.resize(45, 49);
     s.clear();
     s.clipped = 0;
@@ -1220,11 +1220,11 @@ fn mobile_bare_layout_and_keyboard_free_tap_targets() {
     assert_eq!(s.clipped, 0);
     // Tap FLEET VIEW -> closes menu and opens fleet view
     assert!(st.act(Act::MenuDo(b'f')));
-    assert!(!st.show_menu && st.show_fleet);
+    assert!(st.overlay != Overlay::Menu && st.view == View::Fleet);
     // Short phone viewport when on-screen keyboard pops up (45x20, 49x22):
     // stays Narrow with dock, and menu scrolls smoothly to reach all tiles!
-    st.show_fleet = false;
-    st.show_menu = true;
+    st.view = View::Host;
+    st.overlay = Overlay::Menu;
     st.menu_scroll = 0;
     s.resize(45, 20);
     s.clear();
@@ -1486,7 +1486,7 @@ fn panel_choices_are_saved_as_panels_in_btop_and_read_back() {
     st2.sync_btop_opts();
     assert_eq!(st2.panel_show[BOX_SENSORS], Some(false));
     // `0` in `?` (show defaults) removes the key again
-    st.show_help = true;
+    st.overlay = Overlay::Help;
     assert!(st.on_keys(b"0"));
     let loaded = crate::config::load(Some(cfg_file.to_str().unwrap())).unwrap();
     assert!(!loaded.btop_entries.iter().any(|(k, _)| k == "panels"), "{:?}", loaded.btop_entries);
@@ -2040,7 +2040,7 @@ fn mobile_44x42_help_audit() {
     let mut s = Screen::default();
 
     // Help modal across mobile and tiny viewports (with GPU box available -> 8 panels).
-    st.show_help = true;
+    st.overlay = Overlay::Help;
     for (w, h) in [(44, 42), (40, 36), (50, 30), (44, 18), (30, 18), (24, 12)] {
         s.resize(w, h);
         s.clear();
@@ -2076,7 +2076,7 @@ fn mobile_44x42_help_audit() {
             assert!(all.contains(want), "{want} at {w}x{h}");
         }
     }
-    st.show_help = false;
+    st.overlay = Overlay::None;
 }
 
 #[test]

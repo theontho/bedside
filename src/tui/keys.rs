@@ -30,44 +30,38 @@ impl<'c> State<'c> {
         if self.goto.take().is_some() {
             return true;
         }
-        // the fleet's filter: typed or set, Esc drops it
-        if self.show_fleet
-            && !self.show_help
-            && !self.show_menu
-            && let Some(f) = self.fleet.as_mut()
-            && f.end_filter()
-        {
-            self.hover = None;
-            return true;
-        }
-        if self.fleet_keys() && self.fleet.as_mut().is_some_and(|f| f.drop_cursor()) {
-            return true;
-        }
-        if self.show_menu {
-            self.show_menu = false;
-            return true;
-        }
-        if self.show_storage {
+        match self.overlay {
+            Overlay::None => {}
             // Esc leaves the summary first, then the page (nothing written)
-            if self.storage.confirm {
+            Overlay::Storage if self.storage.confirm => {
                 self.storage.confirm = false;
-            } else {
-                self.show_storage = false;
+                return true;
             }
-            return true;
+            Overlay::Storage | Overlay::Help | Overlay::Menu => {
+                self.overlay = Overlay::None;
+                return true;
+            }
         }
-        if self.show_help {
-            self.show_help = false;
-            return true;
+        // the fleet's filter (typed or set), then its cursor
+        if self.view == View::Fleet
+            && let Some(f) = self.fleet.as_mut()
+        {
+            if f.end_filter() {
+                self.hover = None;
+                return true;
+            }
+            if f.drop_cursor() {
+                return true;
+            }
         }
         // the ports view: the filter first, then back to the host view
-        if self.show_ports && !self.show_fleet {
+        if self.view == View::Ports {
             if !self.ports.on_esc() {
-                self.show_ports = false;
+                self.view = View::Host;
             }
             return true;
         }
-        if self.pv.want_procs && !self.sub_view() && !self.show_fleet && self.pv.on_esc() {
+        if self.pv.want_procs && self.view == View::Host && self.pv.on_esc() {
             if matches!(self.hover, Some(GraphHover { kind: GraphKind::ProcHist(_), .. })) {
                 self.hover = None;
             }
@@ -197,47 +191,18 @@ impl<'c> State<'c> {
                 changed = true;
                 continue;
             }
-            // the storage page captures keys while open
-            if self.show_storage {
-                match k {
-                    b'q' | b'Q' | b'S' | b'?' => self.show_storage = false,
-                    3 => self.quit = true,
-                    b'j' => self.storage.select(1),
-                    b'k' => self.storage.select(-1),
-                    b'\t' => self.storage.toggle_col(),
-                    b'+' | b'=' | b'l' | b' ' => self.storage_step(1),
-                    b'-' | b'_' | b'h' => self.storage_step(-1),
-                    b'a' | b'A' => {
-                        self.storage.auto();
-                    }
-                    b'\r' | b'\n' => self.storage_review(),
-                    b'y' | b'Y' => self.storage_apply(),
-                    b'n' | b'N' => self.storage.confirm = false,
-                    _ => continue,
+            match self.overlay {
+                // these two capture the keys while open
+                Overlay::Storage => {
+                    changed |= self.storage_key(k);
+                    continue;
                 }
-                changed = true;
-                continue;
-            }
-            // `?` help & live options modal captures keys while open
-            if self.show_help {
-                match k {
-                    b'?' | b'q' | b'Q' => self.show_help = false,
-                    3 => self.quit = true,
-                    b'j' => self.help_step(false),
-                    b'k' => self.help_step(true),
-                    b'\r' | b'\n' | b' ' => self.toggle_help_opt(),
-                    b'0' => self.apply_preset(0),
-                    b'1' => self.apply_preset(1),
-                    b'2' => self.apply_preset(2),
-                    b'p' | b'P' => self.cycle_privacy(),
-                    b'S' if cfg!(feature = "storage") => self.open_storage(),
-                    _ => continue,
+                Overlay::Help => {
+                    changed |= self.help_key(k);
+                    continue;
                 }
-                changed = true;
-                continue;
-            }
-            if self.show_menu && matches!(k, b'f' | b'F' | b'\t' | b'b' | b'B' | b'?' | b'L') {
-                self.show_menu = false;
+                Overlay::Menu if matches!(k, b'f' | b'F' | b'\t' | b'b' | b'B' | b'?' | b'L') => self.overlay = Overlay::None,
+                Overlay::Menu | Overlay::None => {}
             }
             // the fleet's cards, table and period view: sort keys, `/`
             // filter, `v` cards or table, `e` periods, `d` period
@@ -258,11 +223,11 @@ impl<'c> State<'c> {
             }
             // the ports view: sort keys, and the filter takes every key
             // while it is typed
-            if self.show_ports && !self.show_fleet && self.ports.on_key(k) {
+            if self.view == View::Ports && self.ports.on_key(k) {
                 changed = true;
                 continue;
             }
-            if self.pv.want_procs && !self.sub_view() && !self.show_fleet {
+            if self.pv.want_procs && self.view == View::Host {
                 // step 2 of a process action: y runs it, any other key cancels
                 if let Some((kpid, act)) = self.pv.kill_confirm {
                     self.pv.kill_confirm = None;
@@ -332,7 +297,7 @@ impl<'c> State<'c> {
             }
             match k {
                 b'?' => {
-                    self.show_help = true;
+                    self.overlay = Overlay::Help;
                     self.hover = None;
                 }
                 b'q' | b'Q' | 3 => self.quit = true,
@@ -345,15 +310,15 @@ impl<'c> State<'c> {
                     }
                 }
                 b'\r' | b'\n' => {
-                    if self.show_fleet || self.sub_view() || !self.zoom_to_hover() {
+                    if self.view != View::Host || !self.zoom_to_hover() {
                         continue;
                     }
                 }
                 b'@' => {
-                    if self.show_fleet || self.sub_view() {
+                    if self.view != View::Host {
                         continue;
                     }
-                    self.show_menu = false;
+                    self.overlay = Overlay::None;
                     self.goto = Some(String::new());
                 }
                 b'-' | b'_' | b'Z' => self.zoom(1),
@@ -369,12 +334,10 @@ impl<'c> State<'c> {
                 // the listening sockets of the host (from the fleet: of the
                 // host the fleet was opened from)
                 b'b' | b'B' => {
-                    if self.show_fleet {
+                    if self.view == View::Fleet {
                         self.toggle_fleet();
-                        self.show_ports = true;
-                    } else {
-                        self.show_ports = !self.show_ports;
                     }
+                    self.view = if self.view == View::Ports { View::Host } else { View::Ports };
                     self.hover = None;
                     self.ports.last_req_ns = 0;
                 }
@@ -400,10 +363,10 @@ impl<'c> State<'c> {
                 }
                 b'f' | b'F' => self.toggle_fleet(),
                 b'p' | b'P' => self.cycle_privacy(),
-                b'0' if self.show_menu => self.apply_preset(0),
+                b'0' if self.overlay == Overlay::Menu => self.apply_preset(0),
                 b'1'..=b'9' => {
                     let idx = (k - b'1') as usize;
-                    if self.show_fleet {
+                    if self.view == View::Fleet {
                         if idx < self.hosts.len() {
                             self.toggle_fleet();
                             if idx != self.host_i {
@@ -426,23 +389,62 @@ impl<'c> State<'c> {
         changed
     }
 
+    /// A key on the storage page.
+    fn storage_key(&mut self, k: u8) -> bool {
+        match k {
+            b'q' | b'Q' | b'S' | b'?' => self.overlay = Overlay::None,
+            3 => self.quit = true,
+            b'j' => self.storage.select(1),
+            b'k' => self.storage.select(-1),
+            b'\t' => self.storage.toggle_col(),
+            b'+' | b'=' | b'l' | b' ' => self.storage_step(1),
+            b'-' | b'_' | b'h' => self.storage_step(-1),
+            b'a' | b'A' => {
+                self.storage.auto();
+            }
+            b'\r' | b'\n' => self.storage_review(),
+            b'y' | b'Y' => self.storage_apply(),
+            b'n' | b'N' => self.storage.confirm = false,
+            _ => return false,
+        }
+        true
+    }
+
+    /// A key in the `?` help and options.
+    fn help_key(&mut self, k: u8) -> bool {
+        match k {
+            b'?' | b'q' | b'Q' => self.overlay = Overlay::None,
+            3 => self.quit = true,
+            b'j' => self.help_step(false),
+            b'k' => self.help_step(true),
+            b'\r' | b'\n' | b' ' => self.toggle_help_opt(),
+            b'0' => self.apply_preset(0),
+            b'1' => self.apply_preset(1),
+            b'2' => self.apply_preset(2),
+            b'p' | b'P' => self.cycle_privacy(),
+            b'S' if cfg!(feature = "storage") => self.open_storage(),
+            _ => return false,
+        }
+        true
+    }
+
     /// Pasted text: typed into the filter or prompt that is open, up to its
     /// first line end, and never run as keys.
     fn paste_byte(&mut self, b: u8) -> bool {
         if matches!(b, b'\r' | b'\n') {
             self.paste = Paste::Rest;
         }
-        if self.paste == Paste::Rest || b < 0x20 || b == 0x7f || self.show_storage || self.show_help || self.show_menu {
+        if self.paste == Paste::Rest || b < 0x20 || b == 0x7f || self.overlay != Overlay::None {
             return false;
         }
         if self.goto.is_some() {
             self.goto_key(b);
             return true;
         }
-        if self.show_fleet {
+        if self.view == View::Fleet {
             return self.fleet.as_mut().is_some_and(|f| f.filter_edit && f.on_key(b));
         }
-        if self.show_ports {
+        if self.view == View::Ports {
             return self.ports.filter_edit && self.ports.on_key(b);
         }
         self.pv.want_procs && self.pv.on_filter_key(b)
@@ -450,7 +452,7 @@ impl<'c> State<'c> {
 
     /// The fleet view has the keys: nothing lies over it.
     fn fleet_keys(&self) -> bool {
-        self.show_fleet && !self.show_help && !self.show_storage && !self.show_menu
+        self.view == View::Fleet && self.overlay == Overlay::None
     }
 
     /// Arrows, shift-tab, page keys and Home/End; every other complete
@@ -466,7 +468,7 @@ impl<'c> State<'c> {
             return false;
         }
         if params.is_empty() {
-            if self.show_storage {
+            if self.overlay == Overlay::Storage {
                 match a {
                     b'A' => self.storage.select(-1),
                     b'B' => self.storage.select(1),
@@ -477,7 +479,7 @@ impl<'c> State<'c> {
                 }
                 return true;
             }
-            if self.show_help {
+            if self.overlay == Overlay::Help {
                 match a {
                     b'A' => self.help_step(true),
                     b'B' => self.help_step(false),
@@ -533,7 +535,7 @@ impl<'c> State<'c> {
     /// window; at either end of the list, the page goes on (as nested scroll
     /// areas do in a browser). True when something moved.
     fn nav(&mut self, n: Nav, page: bool) -> bool {
-        if self.show_menu {
+        if self.overlay == Overlay::Menu {
             if self.menu_vmax == 0 {
                 return false;
             }
@@ -549,10 +551,10 @@ impl<'c> State<'c> {
             };
             return self.menu_scroll != old;
         }
-        if self.show_ports && !self.show_fleet {
+        if self.view == View::Ports {
             return self.ports.nav(n);
         }
-        if self.show_fleet {
+        if self.view == View::Fleet {
             let Some(f) = self.fleet.as_mut() else { return false };
             if f.nav(n) {
                 self.hover = None;
@@ -599,16 +601,16 @@ impl<'c> State<'c> {
         match m.ev {
             Ev::WheelUp | Ev::WheelDown => {
                 let up = m.ev == Ev::WheelUp;
-                if self.show_storage {
+                if self.overlay == Overlay::Storage {
                     self.storage.select(if up { -1 } else { 1 });
                     return true;
                 }
-                if self.show_help {
+                if self.overlay == Overlay::Help {
                     self.help_step(up);
                     return true;
                 }
                 let dir = if up { Nav::Up } else { Nav::Down };
-                if self.show_fleet {
+                if self.view == View::Fleet {
                     return self.nav(dir, false);
                 }
                 let on_procs = matches!(self.hits.at(m.x, m.y), Some(Act::Procs | Act::ProcRow(_) | Act::ProcGroup(_)));
@@ -628,7 +630,7 @@ impl<'c> State<'c> {
             Ev::Drag => {
                 let Some(mut p) = self.press else { return false };
                 // along the storage page's slider: the notch under the pointer
-                if self.show_storage && m.button == 0 && matches!(p.target, Some(Act::StorageNotch(_))) {
+                if self.overlay == Overlay::Storage && m.button == 0 && matches!(p.target, Some(Act::StorageNotch(_))) {
                     p.moved = true;
                     self.press = Some(p);
                     return match self.hits.at(m.x, m.y).or_else(|| self.hits.at(m.x, p.last_y)) {
@@ -654,7 +656,7 @@ impl<'c> State<'c> {
                 // a click: pressed and released on the same target; on a
                 // zoomed graph, a level closer to the time under it
                 let Some(t) = p.target else {
-                    let on_graph = self.hits.at(m.x, m.y).is_none() && !self.show_fleet && !self.sub_view() && m.y == p.last_y;
+                    let on_graph = self.hits.at(m.x, m.y).is_none() && self.view == View::Host && m.y == p.last_y;
                     self.hover = self.graphs.at(m.x, m.y).filter(|_| on_graph).map(|(kind, col)| GraphHover { kind, col }).or(self.hover);
                     return on_graph && self.graphs.at(m.x, m.y).is_some() && self.zoom_to_hover();
                 };
@@ -664,7 +666,7 @@ impl<'c> State<'c> {
                 self.act(t)
             }
             Ev::Move => {
-                if self.show_help || self.show_storage || self.show_menu || self.show_ports {
+                if self.overlay != Overlay::None || self.view == View::Ports {
                     return self.clear_hover();
                 }
                 let next = self.graphs.at(m.x, m.y).map(|(kind, col)| GraphHover { kind, col });
@@ -681,7 +683,7 @@ impl<'c> State<'c> {
     /// Drag scrolling: the fleet by whole card rows, the page or the process
     /// list (when the drag started on it) by lines.
     fn drag_by(&mut self, d: isize, p: &mut Press) -> bool {
-        if self.show_fleet {
+        if self.view == View::Fleet {
             let Some(f) = self.fleet.as_ref() else { return false };
             p.acc += d;
             let rh = f.drag_row_h() as isize;
@@ -713,7 +715,7 @@ impl<'c> State<'c> {
                     return false;
                 }
                 // as its number key does in the fleet view
-                if self.show_fleet {
+                if self.view == View::Fleet {
                     self.toggle_fleet();
                 }
                 if idx != self.host_i {
@@ -726,7 +728,7 @@ impl<'c> State<'c> {
             }
             Act::Nav(n) => self.nav(n, true),
             Act::FleetSort(c) => {
-                if self.show_fleet && self.fleet.as_mut().is_some_and(|f| f.sort_col(c)) {
+                if self.view == View::Fleet && self.fleet.as_mut().is_some_and(|f| f.sort_col(c)) {
                     self.hover = None;
                     true
                 } else {
@@ -759,7 +761,7 @@ impl<'c> State<'c> {
             }
             Act::HelpPanel(idx) => self.toggle_panel(idx),
             Act::StorageRow(idx) => {
-                if !self.show_storage || idx >= storageview::ROWS {
+                if self.overlay != Overlay::Storage || idx >= storageview::ROWS {
                     return false;
                 }
                 if self.storage.cell() == idx {
@@ -769,23 +771,20 @@ impl<'c> State<'c> {
                 }
                 true
             }
-            Act::StorageNotch(i) => self.show_storage && self.storage.set_notch(i),
+            Act::StorageNotch(i) => self.overlay == Overlay::Storage && self.storage.set_notch(i),
             Act::Quit => {
                 self.quit = true;
                 true
             }
             Act::TouchMenu => {
-                self.show_menu = !self.show_menu;
                 self.hover = None;
-                if self.show_menu {
-                    self.show_help = false;
-                    self.menu_scroll = 0;
-                }
+                self.overlay = if self.overlay == Overlay::Menu { Overlay::None } else { Overlay::Menu };
+                self.menu_scroll = 0;
                 true
             }
             Act::MenuDo(k) => {
-                self.show_menu = false;
-                if matches!(k, b'\t' | b'?') && self.show_fleet {
+                self.overlay = Overlay::None;
+                if matches!(k, b'\t' | b'?') && self.view == View::Fleet {
                     self.toggle_fleet();
                 }
                 self.on_keys(&[k])
@@ -795,15 +794,15 @@ impl<'c> State<'c> {
 
     /// What the fleet view shows: its cards (or table) or the period view.
     pub(super) fn fleet_sub(&self) -> fleet::Sub {
-        if self.show_fleet && self.fleet.as_ref().is_some_and(|f| f.period_on) { fleet::Sub::Period } else { fleet::Sub::Cards }
+        if self.view == View::Fleet && self.fleet.as_ref().is_some_and(|f| f.period_on) { fleet::Sub::Period } else { fleet::Sub::Cards }
     }
 
     /// Show or leave the fleet view; its connections are open only while
     /// it is shown.
     pub(super) fn toggle_fleet(&mut self) {
         self.hover = None;
-        if self.show_fleet {
-            self.show_fleet = false;
+        if self.view == View::Fleet {
+            self.view = View::Host;
             if let Some(f) = self.fleet.as_mut() {
                 f.close();
             }
@@ -817,8 +816,7 @@ impl<'c> State<'c> {
         let f = self.fleet.get_or_insert_with(|| Box::new(fleet::Fleet::new(&self.hosts)));
         f.copies = copies;
         f.open();
-        self.show_fleet = true;
-        self.show_ports = false;
+        self.view = View::Fleet;
     }
 
     fn next_host(&mut self) {
