@@ -12,9 +12,10 @@
 //!   needs eBPF or netlink sock_diag with root, so it is not offered; energy
 //!   is an estimate: CPU package power split by CPU time share ("est").
 //! - macOS: proc_pid_rusage for processes of the daemon's user only (others
-//!   are counted as unreadable): CPU time, phys_footprint, disk bytes and
-//!   ri_energy_nj (measured energy). Network per process comes from
-//!   /usr/bin/nettop, run once per refresh while a client sorts by network.
+//!   are counted as unreadable, unless the root helper is installed and reads
+//!   them all): CPU time, phys_footprint, disk bytes and ri_energy_nj
+//!   (measured energy). Network per process comes from /usr/bin/nettop, run
+//!   every 5 s on a thread of its own while a client sorts by network.
 //! - Windows: NtQuerySystemInformation lists every process of every user:
 //!   CPU time, private working set, I/O bytes (all reads and writes, not
 //!   only disk). No per-process network or energy.
@@ -931,6 +932,101 @@ struct ProcMeta {
     cgroup: Option<String>,
 }
 
+/// Per-process network bytes of one run of nettop, and the rates since the
+/// run before.
+#[derive(Default)]
+struct NetReading {
+    t_ns: u64,
+    totals: HashMap<i32, [u64; 2], sys::FastBuildHasher>,
+    rates: HashMap<i32, [f64; 2], sys::FastBuildHasher>,
+}
+
+impl NetReading {
+    /// The reading after `self` from nettop's output. Its counters are per
+    /// open socket, so a closed socket lowers a total: such deltas count as 0.
+    fn next(&self, t_ns: u64, out: &str) -> NetReading {
+        let dt = if self.t_ns > 0 { t_ns.saturating_sub(self.t_ns) as f64 / 1e9 } else { 0.0 };
+        let mut r = NetReading { t_ns, ..Default::default() };
+        for (pid, rx, tx) in out.split('\n').filter_map(parse_nettop_line) {
+            r.totals.insert(pid, [rx, tx]);
+            if dt > 0.0
+                && let Some(p) = self.totals.get(&pid)
+            {
+                r.rates.insert(pid, [rx.saturating_sub(p[0]) as f64 / dt, tx.saturating_sub(p[1]) as f64 / dt]);
+            }
+        }
+        r
+    }
+}
+
+/// nettop on a thread of its own: a run takes up to a second and a half,
+/// and the daemon's one thread (samples, clients) must not wait for it. The
+/// thread starts when a client first wants network data and ends by itself
+/// once none has for NET_KEEP_NS.
+#[derive(Default)]
+struct NetPoller {
+    shared: std::sync::Arc<NetShared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct NetShared {
+    last: std::sync::Mutex<NetReading>,
+    until_ns: std::sync::atomic::AtomicU64,
+}
+
+const NET_KEEP_NS: u64 = 10_000_000_000;
+const NET_EVERY: std::time::Duration = std::time::Duration::from_millis(4900);
+
+impl NetPoller {
+    /// Keep `run` (nettop's output) going for NET_KEEP_NS from now.
+    fn want(&mut self, now_ns: u64, run: fn() -> Option<String>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.shared.until_ns.store(now_ns.saturating_add(NET_KEEP_NS), Relaxed);
+        if self.thread.as_ref().is_some_and(|t| !t.is_finished()) {
+            return;
+        }
+        // what an earlier thread read is from before the pause
+        self.shared = Default::default();
+        self.shared.until_ns.store(now_ns.saturating_add(NET_KEEP_NS), Relaxed);
+        let sh = self.shared.clone();
+        let body = move || {
+            while sys::mono_ns() < sh.until_ns.load(Relaxed) {
+                if let Some(out) = run()
+                    && let Ok(mut last) = sh.last.lock()
+                {
+                    *last = last.next(sys::mono_ns(), &out);
+                }
+                std::thread::park_timeout(NET_EVERY);
+            }
+        };
+        self.thread = std::thread::Builder::new().name("nettop".into()).spawn(body).ok();
+    }
+
+    /// The last reading while one is wanted; never waits for nettop.
+    fn with_latest(&self, now_ns: u64, f: impl FnOnce(&NetReading)) {
+        if now_ns < self.shared.until_ns.load(std::sync::atomic::Ordering::Relaxed)
+            && let Ok(last) = self.shared.last.lock()
+        {
+            f(&last);
+        }
+    }
+}
+
+impl Drop for NetPoller {
+    fn drop(&mut self) {
+        self.shared.until_ns.store(0, std::sync::atomic::Ordering::Relaxed);
+        if let Some(t) = &self.thread {
+            t.thread().unpark();
+        }
+    }
+}
+
+fn nettop() -> Option<String> {
+    let out = run_capture("/usr/bin/nettop", &["-P", "-L", "1", "-x", "-n", "-J", "bytes_in,bytes_out"], 1500)?;
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
 pub struct Scanner {
     pub list: Vec<Proc>,
     prev: HashMap<i32, Prev, sys::FastBuildHasher>,
@@ -1018,10 +1114,7 @@ pub struct Scanner {
     #[cfg(target_os = "linux")]
     drm: Option<crate::procgpu::ProcDrmScan>,
     // network (macOS nettop), on demand
-    net_until_ns: u64,
-    net_last_ns: u64,
-    net_prev: HashMap<i32, [u64; 2], sys::FastBuildHasher>,
-    net_rates: HashMap<i32, [f64; 2], sys::FastBuildHasher>,
+    net: NetPoller,
     net_ok: bool,
 }
 
@@ -1101,10 +1194,7 @@ impl Scanner {
             nvml: Default::default(),
             #[cfg(target_os = "linux")]
             drm: (root == "/proc" && crate::procgpu::has_drm()).then(crate::procgpu::ProcDrmScan::new),
-            net_until_ns: 0,
-            net_last_ns: 0,
-            net_prev: HashMap::default(),
-            net_rates: HashMap::default(),
+            net: NetPoller::default(),
             net_ok: false,
         };
         #[cfg(target_os = "linux")]
@@ -1318,21 +1408,16 @@ impl Scanner {
         self.window_s = dt;
         self.last_ns = now_ns;
         self.period_ns = next_period(self.period_ns, self.list.len() + self.unreadable);
-        if sys::IS_MACOS && now_ns < self.net_until_ns && now_ns.saturating_sub(self.net_last_ns) >= 4_900_000_000 {
-            self.sample_net(now_ns);
-        }
-        if sys::IS_MACOS && !self.net_rates.is_empty() && now_ns < self.net_until_ns {
+        self.net.with_latest(now_ns, |r| {
             for p in &mut self.list {
-                if let Some(r) = self.net_rates.get(&p.pid) {
-                    p.rx = Some(r[0]);
-                    p.tx = Some(r[1]);
+                if let Some(&[rx, tx]) = r.rates.get(&p.pid) {
+                    (p.rx, p.tx) = (Some(rx), Some(tx));
                 }
-                if let Some(t) = self.net_prev.get(&p.pid) {
-                    p.rxtot = Some(t[0]);
-                    p.txtot = Some(t[1]);
+                if let Some(&[rx, tx]) = r.totals.get(&p.pid) {
+                    (p.rxtot, p.txtot) = (Some(rx), Some(tx));
                 }
             }
-        }
+        });
     }
 
     /// The process root's fd, for openat (None when it could not be opened).
@@ -1409,21 +1494,21 @@ impl Scanner {
             p.ppid = st.ppid;
             p.state = state;
             p.threads = st.threads;
-            p.mem = Some(st.rss_pages * self.page);
+            p.mem = Some(st.rss_pages.saturating_mul(self.page));
             p.set_name(st.comm);
             p.pgid = Some(st.pgrp);
             p.tpgid = st.tpgid;
             p.start_ms = self.boot_ms.map(|b| b.saturating_add((st.start.saturating_mul(1000) / self.hz.max(1)).min(i64::MAX as u64) as i64));
-            p.time_s = Some(st.ticks as f64 / 100.0);
+            p.time_s = Some(st.ticks as f64 / self.hz.max(1) as f64);
             let same = old.as_ref().is_some_and(|o| o.start == st.start);
             let o = old.unwrap_or_default();
             let mut np = Prev { start: st.start, cpu: st.ticks, stat_fd: fd, ..Default::default() };
             let mut dtk_for_energy = u64::MAX;
             if same && dt > 0.0 {
                 let dtk = st.ticks.saturating_sub(o.cpu);
-                total_dticks += dtk;
+                total_dticks = total_dticks.saturating_add(dtk);
                 dtk_for_energy = dtk;
-                p.cpu = Some((dtk as f64 / 100.0 / dt * 100.0) as f32);
+                p.cpu = Some((dtk as f64 / self.hz.max(1) as f64 / dt * 100.0) as f32);
             }
             // storage I/O: readable for our own processes only; a denied
             // process is not retried. /proc/<pid>/io sums every thread and
@@ -1697,40 +1782,10 @@ impl Scanner {
         self.list.push(p);
     }
 
-    /// Per-process network bytes from one run of nettop (macOS). Its
-    /// counters are per open socket, so a closed socket lowers a total:
-    /// such deltas count as 0.
-    fn sample_net(&mut self, now_ns: u64) {
-        if !sys::IS_MACOS || !self.net_ok {
-            return;
-        }
-        let dt = if self.net_last_ns > 0 { (now_ns - self.net_last_ns) as f64 / 1e9 } else { 0.0 };
-        self.net_last_ns = now_ns;
-        let Some(out) = run_capture("/usr/bin/nettop", &["-P", "-L", "1", "-x", "-n", "-J", "bytes_in,bytes_out"], 1500) else { return };
-        let mut cur = HashMap::default();
-        self.net_rates.clear();
-        for line in String::from_utf8_lossy(&out).split('\n') {
-            let Some((pid, rx, tx)) = parse_nettop_line(line) else { continue };
-            cur.insert(pid, [rx, tx]);
-            if dt > 0.0
-                && let Some(p) = self.net_prev.get(&pid)
-            {
-                self.net_rates.insert(pid, [rx.saturating_sub(p[0]) as f64 / dt, tx.saturating_sub(p[1]) as f64 / dt]);
-            }
-        }
-        self.net_prev = cur;
-    }
-
     /// Keep network sampling on while a client sorts by network.
     pub fn want_net(&mut self, now_ns: u64) {
-        if !sys::IS_MACOS || !self.net_ok {
-            return;
-        }
-        let was = now_ns < self.net_until_ns;
-        self.net_until_ns = now_ns + 10_000_000_000;
-        if !was {
-            self.net_last_ns = 0;
-            self.sample_net(now_ns);
+        if sys::IS_MACOS && self.net_ok {
+            self.net.want(now_ns, nettop);
         }
     }
 
@@ -2047,16 +2102,15 @@ pub fn act(pid: i32, a: PAction) -> Result<String, String> {
     match a {
         PAction::Signal(sig, name) => {
             #[cfg(windows)]
-            let sent = crate::win::procs::signal(pid as u32, sig).is_ok();
+            return match crate::win::procs::signal(pid as u32, sig) {
+                Ok(()) => Ok(format!("{} pid {pid}", crate::win::procs::past_tense(name))),
+                Err(e) => Err(format!("cannot {name} pid {pid}: {e}")),
+            };
             // SAFETY: kill(2) to one user-confirmed local pid.
             #[cfg(unix)]
             let sent = unsafe { libc::kill(pid, sig) } == 0;
+            #[cfg(unix)]
             let e = std::io::Error::last_os_error();
-            #[cfg(windows)]
-            return match sent {
-                true => Ok(format!("{} pid {pid}", crate::win::procs::past_tense(name))),
-                false => Err(format!("cannot {name} pid {pid}: {e}")),
-            };
             #[cfg(unix)]
             if sent { Ok(format!("sent SIG{name} to pid {pid}")) } else { Err(format!("cannot SIG{name} pid {pid}: {e}")) }
         }
@@ -2073,7 +2127,7 @@ pub fn act(pid: i32, a: PAction) -> Result<String, String> {
         #[cfg(unix)]
         PAction::Renice(d) => {
             let Some(cur) = nice_of(pid) else { return Err(format!("cannot read nice of pid {pid}: {}", std::io::Error::last_os_error())) };
-            let new = (cur + d).clamp(-20, 19);
+            let new = cur.saturating_add(d).clamp(-20, 19);
             // SAFETY: setpriority has no memory arguments.
             let done = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, new) } == 0;
             if done {
@@ -2125,10 +2179,10 @@ pub fn parse_status_detail(text: &str, out: &mut Inspect) {
         let Some((k, v)) = line.split_once(':') else { continue };
         let num = || v.trim().trim_end_matches("kB").trim().parse::<u64>().ok();
         match k {
-            "RssAnon" => out.anon = num().map(|x| x * 1024),
-            "RssFile" => out.file = num().map(|x| x * 1024),
-            "RssShmem" => out.shmem = num().map(|x| x * 1024),
-            "VmSwap" => out.swap = num().map(|x| x * 1024),
+            "RssAnon" => out.anon = num().map(|x| x.saturating_mul(1024)),
+            "RssFile" => out.file = num().map(|x| x.saturating_mul(1024)),
+            "RssShmem" => out.shmem = num().map(|x| x.saturating_mul(1024)),
+            "VmSwap" => out.swap = num().map(|x| x.saturating_mul(1024)),
             "voluntary_ctxt_switches" => vol = num(),
             "nonvoluntary_ctxt_switches" => inv = num(),
             _ => {}
@@ -2974,6 +3028,74 @@ mod tests {
         m.add(Some(20.0));
         assert_eq!(m.take(Some(99.0)), Some(15.0));
         assert_eq!(m.take(Some(99.0)), Some(99.0)); // cleared
+    }
+
+    /// Regression: nettop ran on the caller's thread, the daemon's only one.
+    #[test]
+    fn network_readings_come_from_another_thread() {
+        let mut a = NetReading::default().next(1_000_000_000, "time,,\nfoo.12,1000,200,\nbar.7,50,0,\n");
+        assert_eq!((a.totals.len(), a.rates.len()), (2, 0));
+        a = a.next(3_000_000_000, "foo.12,3000,100,\nnew.9,1,1,\n");
+        assert_eq!(a.rates.get(&12), Some(&[1000.0, 0.0]));
+        assert!(!a.rates.contains_key(&9) && !a.totals.contains_key(&7));
+
+        fn slow() -> Option<String> {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Some("foo.12,1000,200,\n".into())
+        }
+        let mut p = NetPoller::default();
+        let t0 = sys::mono_ns();
+        let seen = |p: &NetPoller| {
+            let mut n = 0;
+            p.with_latest(sys::mono_ns(), |r| n = r.totals.len());
+            n
+        };
+        p.want(t0, slow);
+        assert_eq!(seen(&p), 0);
+        assert!(sys::mono_ns() - t0 < 250_000_000, "waited for the reading");
+        let until = t0 + 20_000_000_000;
+        while seen(&p) == 0 && sys::mono_ns() < until {
+            p.want(sys::mono_ns(), slow);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(seen(&p), 1);
+        // nobody wants it any more: nothing is shown
+        p.shared.until_ns.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(seen(&p), 0);
+    }
+
+    /// Regression: huge values from /proc overflowed (an abort in release
+    /// builds), and CPU and time assumed 100 ticks a second.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_absurd_proc_values_saturate_and_the_tick_rate_counts() {
+        let root = std::env::temp_dir().join(format!("bedside-fakeproc-huge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let stat = |pid: i32, ticks: u64| {
+            fake_write(&root.join(pid.to_string()), "stat", &format!("{pid} (x) S 1 1 1 0 -1 0 0 0 0 0 {ticks} 0 0 0 20 0 1 0 7 100 {} 0\n", u64::MAX));
+        };
+        for pid in [10, 11, 12] {
+            stat(pid, if pid == 12 { 1000 } else { 0 });
+        }
+        let mut s = Scanner::new_at(root.to_str().unwrap());
+        s.hz = 1000;
+        s.scan(1_000_000_000, Some(10.0));
+        assert_eq!(s.list[0].mem, Some(u64::MAX));
+        stat(10, u64::MAX);
+        stat(11, u64::MAX);
+        stat(12, 2000);
+        s.scan(3_000_000_000, Some(10.0));
+        let p = s.list.iter().find(|p| p.pid == 12).unwrap();
+        assert_eq!((p.time_s, p.cpu), (Some(2.0), Some(50.0)));
+        drop(s);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn status_detail_saturates() {
+        let mut i = Inspect::default();
+        parse_status_detail(&format!("RssAnon: {} kB\nVmSwap: 2 kB\n", u64::MAX), &mut i);
+        assert_eq!((i.anon, i.swap), (Some(u64::MAX), Some(2048)));
     }
 
     /// (raw fd, (dev, ino)) of a kept fd, to see it closed later.
