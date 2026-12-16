@@ -2298,3 +2298,221 @@ fn fleet_cards_show_timespan_with_dev_bar_and_hover_coexistence() {
     assert!(hovered_top.contains("┐live 2m36s┌"), "top span preserved under hover:\n{hovered_top}");
     assert!(all.contains("┆ ") && all.contains("CPU 42%") && all.contains("GPU 15%"), "hover readout:\n{all}");
 }
+
+/// TUI-5: until a window's history arrives, the graphs' label says so and
+/// no energy or cost is given under its name.
+#[test]
+fn a_zoomed_window_is_marked_until_its_own_history_arrives() {
+    let cfg = Config::default();
+    let mut st = State::new(&cfg);
+    for n in ["a", "b"] {
+        st.hosts.push(Host { name: n.into(), addr: "/nonexistent".into(), token: String::new() });
+    }
+    st.host_i = 1;
+    let now = sys::now();
+    let (mut peer, _) = attach_host_pipe(&mut st);
+    send_host_greeting(&mut st, &mut peer, "b", Some(330), now);
+    let (s, e, step) = recv_query(&mut peer).unwrap();
+    send_history(&mut st, &mut peer, s, e, step, 330);
+    let info = st.info.as_str().to_string();
+    st.info.set(format!("{info}price_per_kwh=0.5\n").as_bytes());
+    let cost = |st: &State| st.cost_line(&Power::default()).map(|c| c.to_string()).unwrap_or_default();
+    // live -> 1h: nothing zoomed to show yet
+    st.zoom(1);
+    st.refresh_zoom(80);
+    let q1 = recv_query(&mut peer).unwrap();
+    assert!(!st.zoomed());
+    send_history(&mut st, &mut peer, q1.0, q1.1, q1.2, 400);
+    assert!(st.zoomed() && &*st.zoom_label() == "zoom 1h" && cost(&st).contains("1h window: 0.00 kWh"), "{}", cost(&st));
+    // 1h -> 1d -> 1w, quickly: the old window stays up, marked, until the
+    // last one's answer
+    st.zoom(1);
+    st.refresh_zoom(80);
+    st.zoom(1);
+    assert!(st.zoomed() && &*st.zoom_label() == "loading 1w…");
+    st.refresh_zoom(80);
+    let (q2, q3) = (recv_query(&mut peer).unwrap(), recv_query(&mut peer).unwrap());
+    assert!(!cost(&st).contains("kWh") && cost(&st).contains("loading"), "{}", cost(&st));
+    send_history(&mut st, &mut peer, q2.0, q2.1, q2.2, 500);
+    assert_eq!(&*st.zoom_label(), "loading 1w…", "the day's answer is not the week");
+    send_history(&mut st, &mut peer, q3.0, q3.1, q3.2, 600);
+    assert_eq!(&*st.zoom_label(), "zoom 1w");
+    assert!(cost(&st).contains("1w window: "));
+    // the same window again (every 30 s): not marked
+    st.refresh_zoom(80);
+    assert_eq!(&*st.zoom_label(), "zoom 1w");
+    // a refused query does not leave the mark on for good
+    st.zoom(-1);
+    st.refresh_zoom(80);
+    let mut err = Vec::new();
+    let at = proto::begin(&mut err, resp::ERR);
+    err.extend_from_slice(b"Busy");
+    proto::end(&mut err, at);
+    peer.send(&err).unwrap();
+    peer.send(&err).unwrap();
+    while st.z_out > 0 {
+        assert!(matches!(st.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
+        st.drain_frames();
+    }
+    assert!(!st.z_stale);
+}
+
+/// TUI-6: zooming in on the time under the pointer, and the go-to prompt.
+#[test]
+fn zoom_goes_to_the_hovered_column_and_to_a_typed_time() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    let now = sys::now();
+    st.hist_oldest = Some(now - 400 * 86400);
+    let mut s = Screen::default();
+    s.resize(160, 50);
+    let week = 7 * 86400;
+    let reset = |st: &mut State, s: &mut Screen| {
+        (st.mode, st.offset, st.z_stale) = (Mode::W1, 0, false);
+        (st.z.n, st.z.start, st.z.end) = (320, now - week, now);
+        st.draw(s);
+        st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::Cpu).expect("cpu graph")
+    };
+    // the middle of the window about `t`, to the width of a column
+    let centred = |st: &State, t: i64, slack: i64| {
+        let mid = sys::now() - st.offset - st.mode.span() / 2;
+        assert!((mid - t).abs() <= slack, "{} from {t}", mid - t);
+    };
+    let g = reset(&mut st, &mut s);
+    let (col, t) = (g.w / 4, now - week + week * (2 * (g.w as i64 / 4) + 1) / (2 * g.w as i64));
+    let (x, y) = (g.x + col + 1, g.y + g.h / 2 + 1);
+    let hover = format!("\x1b[<35;{x};{y}M");
+    for how in ["\r", "+", "click"] {
+        reset(&mut st, &mut s);
+        if how == "click" {
+            assert!(st.on_keys(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes()));
+        } else {
+            st.on_keys(hover.as_bytes());
+            assert!(st.on_keys(how.as_bytes()));
+        }
+        assert!(st.mode == Mode::D1 && st.z_stale && st.hover.is_none(), "{how}: {:?}", st.mode);
+        centred(&st, t, 5);
+    }
+    // the newest column: the window ends now, never later
+    let g = reset(&mut st, &mut s);
+    st.hover = Some(GraphHover { kind: GraphKind::Cpu, col: g.w - 1 });
+    assert!(st.zoom_to_hover() && st.offset == 0);
+    // live, or without a crosshair: a click and Enter change nothing
+    reset(&mut st, &mut s);
+    assert!(!st.on_keys(b"\r") && st.mode == Mode::W1);
+    st.mode = Mode::Live;
+    st.draw(&mut s);
+    st.on_keys(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes());
+    assert_eq!(st.mode, Mode::Live);
+    // `@`: digits are text, not panel toggles; a wrong time keeps the prompt
+    st.on_keys(b"@12x\r");
+    st.draw(&mut s);
+    let last = |s: &Screen| screen_row(s, s.h - 1);
+    assert!(last(&s).contains("go to: 12x") && last(&s).contains("not a time"), "{}", last(&s));
+    assert!(st.on_esc() && st.goto.is_none() && st.mode == Mode::Live);
+    st.on_keys(b"@3h\r");
+    assert!(st.goto.is_none() && st.mode == Mode::H1);
+    centred(&st, now - 3 * 3600, 5);
+    let day = sys::fmt_local(now - 30 * 86400)[..10].to_string();
+    st.on_keys(format!("@{day}\r").as_bytes());
+    let t0 = crate::tz::Zone::Local.parse_local(&day).unwrap();
+    assert_eq!(st.mode, Mode::D1);
+    centred(&st, t0 + 43200, 5);
+    st.on_keys(b"@1999-01-01\r");
+    assert!(st.goto.is_some() && st.status.contains("no history at 1999-01-01"), "{}", st.status);
+    st.on_esc();
+}
+
+/// TUI-10: pasted text is typed into an open filter or dropped, and never
+/// runs as keys.
+#[test]
+fn a_paste_never_runs_as_keys() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    fake_panels(&mut st);
+    let mut s = Screen::default();
+    s.resize(160, 50);
+    st.draw(&mut s);
+    let paste = |t: &str| format!("\x1b[200~{t}\x1b[201~").into_bytes();
+    let before = (st.mode, st.panel_show, st.privacy);
+    for t in ["q", "Q\x03", "12345678pf-b", "K\ry", "\x1bq", "\x1b[A\x1bOP+", "é名q"] {
+        st.on_keys(&paste(t));
+        assert!(!st.quit && (st.mode, st.panel_show, st.privacy) == before && !st.show_fleet && !st.show_ports, "{t:?}");
+        assert!(st.pv.kill_confirm.is_none() && st.paste == Paste::None, "{t:?}");
+    }
+    // into the process filter: its first line
+    st.on_keys(b"/");
+    st.on_keys(&paste("post\x07gres\nq"));
+    assert!(st.pv.filter == "postgres" && st.pv.filter_edit && !st.quit);
+    // cut anywhere between reads
+    st.on_esc();
+    st.on_keys(b"/");
+    let p = paste("ab");
+    for b in &p {
+        st.on_keys(std::slice::from_ref(b));
+    }
+    assert_eq!((st.pv.filter.as_str(), st.paste), ("ab", Paste::None));
+    st.on_esc();
+    // the ports filter and the go-to prompt
+    st.on_keys(b"b");
+    st.on_keys(&paste("o"));
+    assert!(st.ports.filter.is_empty());
+    st.on_keys(b"/");
+    st.on_keys(&paste("ssh"));
+    assert_eq!(st.ports.filter, "ssh");
+    st.on_keys(b"\rb@");
+    st.on_keys(&paste("2026-12-01"));
+    assert_eq!(st.goto.as_deref(), Some("2026-12-01"));
+    st.on_esc();
+    // keys work again after it; an end that never comes holds them 5 s
+    st.on_keys(b"p");
+    assert_eq!(st.privacy, 1);
+    st.on_keys(b"\x1b[200~p");
+    st.on_keys(b"p");
+    assert_eq!(st.privacy, 1);
+    st.paste_ns = 1;
+    if sys::mono_ns() > 6_000_000_000 {
+        st.on_keys(b"p");
+        assert_eq!(st.privacy, 2);
+    }
+}
+
+/// TUI-13: samples that never came (the host slept) are gaps in the live
+/// graphs, so a column's place still says its time.
+#[test]
+fn a_pause_in_the_samples_is_a_gap_in_the_graphs() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    let info = st.info.as_str().to_string();
+    let live = |st: &mut State, t: i64| {
+        let mut p = Vec::new();
+        p.extend_from_slice(&(t * 1000).to_le_bytes());
+        p.extend_from_slice(&(st.dir.vals.len() as u16).to_le_bytes());
+        for &v in &st.dir.vals {
+            p.extend_from_slice(&(v as i32).to_le_bytes());
+        }
+        st.on_live(&p);
+    };
+    for (interval, step, late) in [("1", 1, 2), ("5", 5, 9), ("0.5", 1, 2)] {
+        st.info.set(format!("{info}interval={interval}\n").as_bytes());
+        st.h_cpu.clear();
+        st.last_t = 0;
+        let t = 1_700_000_000;
+        live(&mut st, t);
+        live(&mut st, t + step);
+        // a late one is no gap
+        live(&mut st, t + step + late);
+        assert_eq!(st.h_cpu.len(), 3, "{interval}");
+        // ten samples never came
+        live(&mut st, t + step + late + 11 * step);
+        assert_eq!(st.h_cpu.len(), 14, "{interval}");
+        assert!((1..=10).all(|i| st.h_cpu.at(14, 13 - i).is_none()) && st.h_cpu.at(14, 13).is_some() && st.h_cpu.at(14, 2).is_some());
+        // a night, or a clock set back: bounded
+        live(&mut st, t + 50_000);
+        assert_eq!(st.h_cpu.len(), HIST);
+        live(&mut st, t);
+        assert_eq!(st.h_cpu.len(), HIST);
+    }
+    // a daemon that does not say its interval: as before
+    assert_eq!(missed(&Info::default(), 1000, 5000), 0);
+}

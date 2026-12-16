@@ -7,7 +7,7 @@
 //! With more hosts than the cards fit, a table takes their place, and `e`
 //! shows the energy and cost per host over a period (`table`).
 use super::btop::{self, Ctx, Rect, Reg, st_, tag, tag_r};
-use super::conn::{refusal, refused_wait_ms, retryable};
+use super::conn::{missed, refusal, refused_wait_ms, retryable};
 use super::graph::{self, ColorBy, Grad};
 use super::input::{Act, GraphHover, GraphKind, GraphZones, Hint, Hits, Nav};
 use super::term::{Ink, Screen, Style};
@@ -987,10 +987,14 @@ fn drain(h: &mut FHost) -> Got {
                 if let Ok(t) = h.dir.on_live(&p) {
                     // under a second: one sample a second to the graphs
                     let again = t == h.last_t && h.info.num("interval").is_some_and(|i| i < 1.0);
+                    let gaps = missed(&h.info, h.last_t, t);
                     h.last_t = t;
                     h.have = true;
                     h.live_seen = true;
                     if !again {
+                        for _ in 0..gaps {
+                            [&mut h.h_cpu, &mut h.h_ram, &mut h.h_watts].into_iter().chain(&mut h.h_gpu).for_each(|r| r.push(None));
+                        }
                         push_hist(h);
                     }
                 }

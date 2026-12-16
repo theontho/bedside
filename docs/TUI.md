@@ -37,9 +37,10 @@ that row back to the view.
 | `q` | quit |
 | `?` | help and options over any view: the keys of the view shown and the options (saved on change); in it `0` `1` `2` pick a panel preset (defaults, CPU and processes, everything but processes) and `S` opens the storage page |
 | `tab` / `shift-tab` | switch host (or press `f` for fleet view, where `1`–`9`, a click, or the arrows and `Enter` open a host) |
-| `+` / `z` | zoom in |
+| `+` / `z` | zoom in; with the pointer on a zoomed graph, on the time under it (so do a click there and `Enter`) |
 | `-` / `Z` | zoom out (live → 1h → 1d → 1w → 1mo → 3mo → 1y; the months and the year come from the 15-minute tier). Not past the level that already shows all of the host's history: the status line says when it starts, and a window that starts before the data says `since 11-04` in its label |
 | `←` / `→`, or `h` / `l` | scroll back and forth |
+| `@` | go to a time in the history: type `2026-12-01` (that day), `2026-12-01 14:30`, `14:30` (the last one) or `3h` (that long ago) and `Enter`; `Esc` cancels |
 | `L` / `g` | back to live |
 | `s` | one scale for download and upload (btop view) |
 | `b` | ports view: every listening TCP and UDP socket with its pid, program and command line (in it, `o` `n` sort by port or program, the same key again reverses; `/` filters as you type, on what is shown; `Esc` clears the filter, then goes back) |
@@ -330,10 +331,16 @@ update (mode 2026) where the terminal knows it. A live sample waits up to
 0.1 s for the process and sensor rows that go with it, the fleet's hosts
 share a frame when their samples arrive within 0.15 s, a moving pointer
 redraws at most 30 times a second, and a window being resized is drawn once
-it has kept its size for 40 ms. `BEDSIDE_STATS=1` prints frames, bytes and
-CPU time on exit. Windows larger than 900 columns by 1000 rows are drawn up
-to that size. Accents that follow their letter as separate characters (macOS
+it has kept its size for 40 ms. While a zoomed window's history is on its way,
+the label says `loading 1w…` and no energy or cost is given. Samples that
+never came (the host slept) are gaps in the live graphs. `BEDSIDE_STATS=1`
+prints frames, bytes and CPU time on exit. Windows larger than 900 columns by
+1000 rows are drawn up to that size. Accents that follow their letter as separate characters (macOS
 stores file names so) are joined to it.
+
+Pasted text (bracketed paste, mode 2004) is typed into the filter or prompt
+that is open, up to its first line end, and otherwise dropped: it never runs
+as keys.
 
 ## Mouse and touch
 

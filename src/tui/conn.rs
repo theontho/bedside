@@ -44,6 +44,20 @@ pub(super) fn refusal(e: &AuthError) -> String {
     }
 }
 
+/// Samples missing between the last one and the one at `t` (the host slept,
+/// or its daemon stalled): the graphs get that many gaps, so a column's
+/// place says its time. None while less than two intervals are missing, or
+/// when the host's info does not give the interval.
+pub(super) fn missed(info: &Info, last_t: i64, t: i64) -> usize {
+    let Some(iv) = info.num("interval").filter(|v| v.is_finite() && *v > 0.0) else { return 0 };
+    let iv = iv.max(1.0);
+    let gap = t.saturating_sub(last_t) as f64;
+    if last_t <= 0 || gap <= 2.0 * iv {
+        return 0;
+    }
+    ((gap / iv).round() as usize).saturating_sub(1).min(HIST)
+}
+
 /// What `drain_frames` took from the connection.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Drained {
@@ -318,6 +332,8 @@ impl<'c> State<'c> {
         }
         self.pend_live.clear();
         self.late_prefill = None;
+        // answers asked for on the last connection never come
+        self.z_out = 0;
     }
 
     /// Without a terminal (dump, tests): the whole connect sequence.
@@ -620,6 +636,7 @@ impl<'c> State<'c> {
                 resp::ERR if self.late_prefill.is_some() => {
                     self.late_prefill = None;
                 }
+                resp::ERR if self.z_out > 0 => self.zoom_answered(),
                 proto::resp::PROCS => self.pv.on_procs(&p),
                 proto::resp::SENSORS => self.pv.on_sensors(&p),
                 proto::resp::CHANGES => self.on_changes(&p),
@@ -656,6 +673,7 @@ impl<'c> State<'c> {
 
     pub(super) fn on_live(&mut self, p: &[u8]) {
         if let Ok(t) = self.dir.on_live(p) {
+            let gaps = missed(&self.info, self.last_t, t);
             // a daemon that samples more than once a second: the graphs
             // take one sample a second (the first), the numbers every one
             let again = t == self.last_t && self.info.num("interval").is_some_and(|i| i < 1.0);
@@ -668,10 +686,14 @@ impl<'c> State<'c> {
                 self.clear_conn_status();
             }
             if !again {
+                for _ in 0..gaps {
+                    self.push_derived(Derived::default());
+                }
+                self.tracks.push_gaps(gaps);
                 self.push_hist();
-                self.hist_fresh = (self.hist_fresh + 1).min(HIST);
+                self.hist_fresh = (self.hist_fresh + gaps + 1).min(HIST);
                 if let Some(lp) = self.late_prefill.as_mut() {
-                    lp.live_since = (lp.live_since + 1).min(HIST);
+                    lp.live_since = (lp.live_since + gaps + 1).min(HIST);
                 }
                 if self.hist_upto.is_some() || self.hist_fresh >= HIST {
                     self.hist_upto = Some(sys::now());

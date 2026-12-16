@@ -445,6 +445,23 @@ impl App<'_> {
         }
     }
 
+    /// Headless: the zoomed window's history, at most 3 s.
+    fn gather_zoom(st: &mut State, w: usize) {
+        if st.mode == Mode::Live {
+            return;
+        }
+        st.refresh_zoom(w);
+        let t_end = sys::mono_ns() + 3_000_000_000;
+        while st.z_out > 0 && sys::mono_ns() < t_end {
+            let Some(cn) = st.conn.as_mut() else { break };
+            let gone = matches!(cn.fill(proto::ms(200)), Ok(Fill::Eof) | Err(_));
+            st.drain_frames();
+            if gone {
+                break;
+            }
+        }
+    }
+
     /// Render one frame as text (tests and screenshots).
     fn dump(&mut self, spec: &str, ansi: bool, keys: Option<&[u8]>, scroll: usize) -> io::Result<()> {
         let (w, h) = dump_size(spec).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("bad --dump size '{spec}' (want WxH)")))?;
@@ -483,15 +500,7 @@ impl App<'_> {
                 }
             }
         }
-        if st.mode != Mode::Live {
-            st.refresh_zoom(w);
-            let t_end = sys::mono_ns() + 3_000_000_000;
-            while st.z.n == 0 && sys::mono_ns() < t_end {
-                let Some(cn) = st.conn.as_mut() else { break };
-                let _ = cn.fill(proto::ms(200));
-                st.drain_frames();
-            }
-        }
+        Self::gather_zoom(st, w);
         st.draw(&mut self.scr);
         // the fleet's table (its running jobs) and period view ask once
         // they are shown
@@ -531,6 +540,10 @@ impl App<'_> {
                 }
                 st.draw(&mut self.scr);
                 i += n;
+            }
+            // a key that changed the zoomed window
+            if st.z_dirty {
+                Self::gather_zoom(st, w);
             }
             // a key that showed another fleet view (e, v, a, j): its answers
             if st.show_fleet && Self::gather_fleet_shown(st) {

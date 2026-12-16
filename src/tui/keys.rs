@@ -12,8 +12,24 @@ pub(super) struct Press {
     target: Option<Act>,
 }
 
+/// Between a terminal's paste marks (mode 2004).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) enum Paste {
+    #[default]
+    None,
+    Text,
+    /// past the first line of the pasted text: dropped
+    Rest,
+}
+
+/// A paste that sends nothing for this long is over.
+const PASTE_QUIET_NS: u64 = 5_000_000_000;
+
 impl<'c> State<'c> {
     pub(super) fn on_esc(&mut self) -> bool {
+        if self.goto.take().is_some() {
+            return true;
+        }
         // the fleet's filter: typed or set, Esc drops it
         if self.show_fleet
             && !self.show_help
@@ -68,6 +84,9 @@ impl<'c> State<'c> {
     pub(super) fn take_lone_esc(&mut self) -> bool {
         if self.key_pend == [0x1b] && sys::mono_ns().saturating_sub(self.key_pend_ns) > input::ESC_JOIN_NS {
             self.key_pend.clear();
+            if self.paste != Paste::None {
+                return false; // pasted
+            }
             return self.on_esc();
         }
         false
@@ -78,6 +97,13 @@ impl<'c> State<'c> {
         // a lone ESC held from a read long ago was typed: drop it, so the
         // next key is not read as alt+key
         let mut changed = self.take_lone_esc();
+        // a paste whose end never came (the connection to the terminal
+        // dropped it) does not hold the keyboard for good
+        let now = sys::mono_ns();
+        if self.paste != Paste::None && now.saturating_sub(self.paste_ns) > PASTE_QUIET_NS {
+            self.paste = Paste::None;
+        }
+        self.paste_ns = now;
         // a sequence cut by the previous read comes first
         let joined: Vec<u8>;
         let keys: &[u8] = if self.key_pend.is_empty() {
@@ -102,6 +128,20 @@ impl<'c> State<'c> {
                 break;
             }
             let (pk, len) = input::parse_key(&keys[i..]);
+            if let Key::Csi { params, fin: b'~' } = pk
+                && matches!(params, b"200" | b"201")
+            {
+                self.paste = if params == b"200" { Paste::Text } else { Paste::None };
+                i += len;
+                continue;
+            }
+            if self.paste != Paste::None && !matches!(pk, Key::Incomplete) {
+                i += len;
+                if let Key::Byte(b) = pk {
+                    changed |= self.paste_byte(b);
+                }
+                continue;
+            }
             let k = match pk {
                 Key::Byte(b) => b,
                 Key::Mouse(m) => {
@@ -152,6 +192,11 @@ impl<'c> State<'c> {
                 }
             };
             i += len;
+            if self.goto.is_some() {
+                self.goto_key(k);
+                changed = true;
+                continue;
+            }
             // the storage page captures keys while open
             if self.show_storage {
                 match k {
@@ -283,13 +328,31 @@ impl<'c> State<'c> {
                 b'q' | b'Q' | 3 => self.quit = true,
                 b'\t' => self.next_host(),
                 // + zooms in (shorter span), - zooms out (longer span)
-                b'+' | b'=' | b'z' => self.zoom(-1),
+                // (about the crosshair when there is one)
+                b'+' | b'=' | b'z' => {
+                    if self.mode == Mode::H1 || !self.zoom_to_hover() {
+                        self.zoom(-1);
+                    }
+                }
+                b'\r' | b'\n' => {
+                    if self.show_fleet || self.sub_view() || !self.zoom_to_hover() {
+                        continue;
+                    }
+                }
+                b'@' => {
+                    if self.show_fleet || self.sub_view() {
+                        continue;
+                    }
+                    self.show_menu = false;
+                    self.goto = Some(String::new());
+                }
                 b'-' | b'_' | b'Z' => self.zoom(1),
                 b'h' => self.scroll(1),
                 b'l' => self.scroll(-1),
                 b'L' | b'g' => {
                     self.mode = Mode::Live;
                     self.offset = 0;
+                    self.z_stale = false;
                     self.hover = None;
                     self.clear_zoom_notice();
                 }
@@ -353,6 +416,28 @@ impl<'c> State<'c> {
         changed
     }
 
+    /// Pasted text: typed into the filter or prompt that is open, up to its
+    /// first line end, and never run as keys.
+    fn paste_byte(&mut self, b: u8) -> bool {
+        if matches!(b, b'\r' | b'\n') {
+            self.paste = Paste::Rest;
+        }
+        if self.paste == Paste::Rest || b < 0x20 || b == 0x7f || self.show_storage || self.show_help || self.show_menu {
+            return false;
+        }
+        if self.goto.is_some() {
+            self.goto_key(b);
+            return true;
+        }
+        if self.show_fleet {
+            return self.fleet.as_mut().is_some_and(|f| f.filter_edit && f.on_key(b));
+        }
+        if self.show_ports {
+            return self.ports.filter_edit && self.ports.on_key(b);
+        }
+        self.pv.want_procs && self.pv.on_filter_key(b)
+    }
+
     /// The fleet view has the keys: nothing lies over it.
     fn fleet_keys(&self) -> bool {
         self.show_fleet && !self.show_help && !self.show_storage && !self.show_menu
@@ -367,6 +452,9 @@ impl<'c> State<'c> {
             Key::Ss3(f) => (f, b"", false), // application cursor keys: ESC O C
             _ => return false,
         };
+        if self.goto.is_some() {
+            return false;
+        }
         if params.is_empty() {
             if self.show_storage {
                 match a {
@@ -554,8 +642,13 @@ impl<'c> State<'c> {
                 if p.moved {
                     return false;
                 }
-                // a click: pressed and released on the same target
-                let Some(t) = p.target else { return false };
+                // a click: pressed and released on the same target; on a
+                // zoomed graph, a level closer to the time under it
+                let Some(t) = p.target else {
+                    let on_graph = self.hits.at(m.x, m.y).is_none() && !self.show_fleet && !self.sub_view() && m.y == p.last_y;
+                    self.hover = self.graphs.at(m.x, m.y).filter(|_| on_graph).map(|(kind, col)| GraphHover { kind, col }).or(self.hover);
+                    return on_graph && self.graphs.at(m.x, m.y).is_some() && self.zoom_to_hover();
+                };
                 if self.hits.at(m.x, m.y) != Some(t) {
                     return false;
                 }

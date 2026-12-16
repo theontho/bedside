@@ -54,6 +54,7 @@ impl<'c> State<'c> {
         self.z_last_ns = sys::mono_ns();
         if self.conn.is_none() {
             self.z.n = 0;
+            (self.z_out, self.z_stale) = (0, false);
             self.set_zoom_status(format_args!("history needs the daemon (bedside daemon)"));
             return;
         }
@@ -80,10 +81,33 @@ impl<'c> State<'c> {
         // the answer arrives through drain_frames -> on_result
         if let Some(cn) = self.conn.as_mut() {
             let _ = cn.send(&b);
+            self.z_out = self.z_out.saturating_add(1);
         }
     }
 
+    /// A zoom query was answered (or refused). Answers come in the order
+    /// asked: the last one out is the window picked.
+    pub(super) fn zoom_answered(&mut self) {
+        self.z_out = self.z_out.saturating_sub(1);
+        if self.z_out == 0 && !self.z_dirty {
+            self.z_stale = false;
+        }
+    }
+
+    /// Another window was picked: what is drawn until its answer is not it.
+    fn window_changed(&mut self) {
+        self.z_dirty = true;
+        self.z_stale = true;
+    }
+
+    /// The label of the zoomed graphs: "zoom 1d", or "loading 1d…" while
+    /// they still show another window.
+    pub(super) fn zoom_label(&self) -> SBuf<24> {
+        if self.z_stale { sf!(24, "loading {}…", self.mode.name()) } else { sf!(24, "zoom {}", self.mode.name()) }
+    }
+
     pub(super) fn on_result(&mut self, payload: &[u8]) {
+        self.zoom_answered();
         let Ok(f) = proto::decode_history(payload) else { return };
         let mut z = std::mem::take(&mut self.z);
         let n = (f.nb as usize).min(ZMAX);
@@ -202,7 +226,90 @@ impl<'c> State<'c> {
         if self.mode == Mode::Live {
             self.offset = 0;
         }
-        self.z_dirty = true;
+        self.window_changed();
+    }
+
+    /// How far back the window may end: its start at the oldest data (else
+    /// the longest retention); further back there is never data.
+    fn max_offset(&self) -> i64 {
+        (self.history_reach() - self.mode.span()).max(0)
+    }
+
+    /// Show `mode` with `t` in the middle of the window, as far as the
+    /// history and the present allow.
+    fn zoom_about(&mut self, mode: Mode, t: i64) {
+        self.mode = mode;
+        self.offset = sys::now().saturating_sub(t).saturating_sub(mode.span() / 2).clamp(0, self.max_offset());
+        self.hover = None;
+        self.clear_zoom_notice();
+        self.window_changed();
+    }
+
+    /// The time under the crosshair of a zoomed graph.
+    fn hover_time(&self) -> Option<i64> {
+        let hv = self.hover.filter(|_| self.zoomed())?;
+        // a process's own history is never zoomed
+        if matches!(hv.kind, GraphKind::ProcHist(_)) {
+            return None;
+        }
+        let w = self.graphs.items.iter().find(|g| g.kind == hv.kind)?.w as i64;
+        let span = (self.z.end - self.z.start).max(0);
+        Some(self.z.start + span * (2 * hv.col as i64 + 1) / (2 * w.max(1)))
+    }
+
+    /// Zoom in one level on the time under the crosshair (at 1 hour: centre
+    /// on it). False without one.
+    pub(super) fn zoom_to_hover(&mut self) -> bool {
+        let Some(t) = self.hover_time() else { return false };
+        let mode = if self.mode == Mode::H1 { Mode::H1 } else { self.mode.step(-1) };
+        self.zoom_about(mode, t);
+        true
+    }
+
+    /// A key while the go-to-time prompt is open.
+    pub(super) fn goto_key(&mut self, k: u8) {
+        let Some(text) = self.goto.as_mut() else { return };
+        match k {
+            8 | 127 => {
+                text.pop();
+            }
+            b'\r' | b'\n' => self.goto_enter(),
+            3 => self.quit = true,
+            0x20..=0x7e if text.len() < GOTO_MAX => text.push(k as char),
+            _ => {}
+        }
+    }
+
+    /// Enter in the prompt: show that time, or say what is wrong and keep
+    /// the text.
+    fn goto_enter(&mut self) {
+        let Some(text) = self.goto.clone() else { return };
+        if text.trim().is_empty() {
+            self.goto = None;
+            return;
+        }
+        let now = sys::now();
+        let Some((t, day)) = parse_goto(text.trim(), &crate::tz::Zone::Local, now) else {
+            self.set_zoom_status(format_args!("not a time: {text}"));
+            return;
+        };
+        if t > now {
+            self.set_zoom_status(format_args!("{text} is still to come"));
+            return;
+        }
+        if self.history_reach() < now - t - if day { 86400 } else { 0 } {
+            let oldest = sys::fmt_local(now - self.history_reach());
+            self.set_zoom_status(format_args!("no history at {text}: it starts {oldest}"));
+            return;
+        }
+        self.goto = None;
+        // a day shows as a day; a time in the level shown, from live 1 hour
+        let (mode, t) = match self.mode {
+            _ if day => (Mode::D1, t + 43200),
+            Mode::Live => (Mode::H1, t),
+            m => (m, t),
+        };
+        self.zoom_about(mode, t);
     }
 
     pub(super) fn scroll(&mut self, dir: i64) {
@@ -211,20 +318,64 @@ impl<'c> State<'c> {
                 self.mode = Mode::H1;
                 self.offset = 0;
                 self.hover = None;
-                self.z_dirty = true;
+                self.window_changed();
                 self.clear_zoom_notice();
             }
             return;
         }
-        // no further back than the window's start reaching the oldest data
-        // (else the longest retention): further back there is never data
-        let oldest = (self.history_reach() - self.mode.span()).max(0);
-        let next_off = self.offset.saturating_add(self.mode.span() / 2 * dir).clamp(0, oldest);
+        let next_off = self.offset.saturating_add(self.mode.span() / 2 * dir).clamp(0, self.max_offset());
         if next_off != self.offset {
             self.hover = None;
             self.clear_zoom_notice();
         }
+        if next_off == self.offset {
+            self.z_dirty = true; // the same window, up to date
+            return;
+        }
         self.offset = next_off;
-        self.z_dirty = true;
+        self.window_changed();
+    }
+}
+
+/// The longest text the go-to prompt takes.
+const GOTO_MAX: usize = 24;
+
+/// What the go-to prompt takes: a date ("2026-12-01", true: the whole day)
+/// with or without a time, a time today ("14:05"; yesterday's when that is
+/// still to come), or how long ago ("3h", "2d").
+fn parse_goto(s: &str, z: &crate::tz::Zone, now: i64) -> Option<(i64, bool)> {
+    if let Some(t) = z.parse_local(s) {
+        return Some((t, s.len() == 10));
+    }
+    if s.as_bytes().last().is_some_and(u8::is_ascii_alphabetic) {
+        return sys::parse_duration(s).map(|d| (now.saturating_sub(d), false));
+    }
+    let at = |day: i64| {
+        let d = z.civil(day);
+        z.parse_local(&format!("{:04}-{:02}-{:02} {s:0>5}", d.year, d.mon, d.mday))
+    };
+    let t = at(now)?;
+    Some((if t > now { at(z.day_start_add(now, -1))? } else { t }, false))
+}
+
+#[test]
+fn the_go_to_prompt_reads_dates_times_and_ages() {
+    let z = crate::tz::Zone::Fixed(3600);
+    let now = z.parse_local("2026-12-16 12:00").unwrap();
+    let t = |s: &str| z.parse_local(s).unwrap();
+    for (text, want) in [
+        ("2026-12-01", (t("2026-12-01"), true)),
+        ("2026-12-01 08:30", (t("2026-12-01 08:30"), false)),
+        ("2026-12-01T08:30:10", (t("2026-12-01 08:30:10"), false)),
+        ("11:59", (t("2026-12-16 11:59"), false)),
+        ("8:05", (t("2026-12-16 08:05"), false)),
+        ("23:10", (t("2026-12-15 23:10"), false)),
+        ("3h", (now - 3 * 3600, false)),
+        ("2d", (now - 2 * 86400, false)),
+    ] {
+        assert_eq!(parse_goto(text, &z, now), Some(want), "{text}");
+    }
+    for bad in ["", "x", "2026-13-01", "25:00", "12", "-3h", "12:00 pm", "2026-12-01 8", "99999999999999999999d"] {
+        assert_eq!(parse_goto(bad, &z, now), None, "{bad}");
     }
 }

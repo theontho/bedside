@@ -139,6 +139,14 @@ pub(crate) struct State<'c> {
     offset: i64, // seconds back from now (scrollback)
     z: Box<Zoom>,
     z_dirty: bool,
+    /// `z` is of another window than the one picked: its answer is on the
+    /// way (`z_out` history queries are out)
+    z_stale: bool,
+    z_out: u32,
+    paste: Paste,
+    paste_ns: u64,
+    /// the go-to-time prompt (`@`) while it is typed
+    goto: Option<String>,
     z_last_ns: u64,
     /// the first time the host's history holds (the changes answer), and
     /// whether this connection asked for it
@@ -339,6 +347,11 @@ impl<'c> State<'c> {
             mode: Mode::Live,
             offset: 0,
             z: Box::default(),
+            z_stale: false,
+            z_out: 0,
+            paste: Paste::None,
+            paste_ns: 0,
+            goto: None,
             z_dirty: true,
             z_last_ns: 0,
             hist_oldest: None,

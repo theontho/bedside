@@ -232,7 +232,7 @@ pub(super) fn live_interval_ms(st: &State, cx: &Ctx) -> u64 {
 fn cpu_top_right_tag(st: &State, cx: &Ctx, graph_w: usize, avail_w: usize) -> crate::tui::SBuf<24> {
     let fits = |s: &str| tag_width(&[(s, PLAIN)]) <= avail_w;
     if st.zoomed() {
-        let full = sf!(24, "zoom {}", st.mode.name());
+        let full = st.zoom_label();
         if fits(&full) {
             return full;
         }

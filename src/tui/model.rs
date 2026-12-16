@@ -229,6 +229,12 @@ impl Tracks {
             h.push(look(n));
         }
     }
+    /// Samples that never came: `n` gaps.
+    pub(super) fn push_gaps(&mut self, n: usize) {
+        for h in &mut self.hist {
+            (0..n).for_each(|_| h.push(None));
+        }
+    }
     pub(super) fn push_dir(&mut self, dir: &Dir) {
         for (idx, h) in self.dir_idx.iter().zip(self.hist.iter_mut()) {
             h.push(idx.and_then(|di| dir.val_at(di)));
@@ -706,6 +712,9 @@ impl<'c> State<'c> {
     pub(super) fn cost_line(&self, pw: &Power) -> Option<SBuf<128>> {
         let price = self.info.num("price_per_kwh")?;
         let cur = self.info.get("currency").unwrap_or("$");
+        if self.zoomed() && self.z_stale {
+            return Some(sf!(128, "{} window: loading…", self.mode.name()));
+        }
         if self.zoomed() {
             let kwh = self.z.kwh;
             return Some(sf!(128, "{} window: {kwh:.2} kWh = {cur}{:.2} ({cur}{price:.2}/kWh)", self.mode.name(), kwh * price));
