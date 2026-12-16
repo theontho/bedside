@@ -1492,7 +1492,7 @@ mod tests {
     #[cfg(unix)]
     fn unreadable(path: &Path, f: impl FnOnce()) {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o0)).unwrap();
         let root = File::open(path).is_ok(); // root reads it all the same
         if !root {
             f();
