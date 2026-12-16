@@ -156,6 +156,41 @@ impl Reload {
     }
 }
 
+/// How one GPU's reads go: NVML answers in microseconds, but a failing card
+/// or a driver in trouble can take seconds, on the sampling thread. After two
+/// slow reads in a row the GPU is left alone for a hundred times as long as
+/// the last one took, so it costs at most one tick in a hundred.
+#[derive(Default)]
+struct Pace {
+    slow: u32,
+    until_ns: u64,
+    /// the last read had no answer
+    dead: bool,
+}
+
+const SLOW_READ_NS: u64 = 250_000_000;
+
+impl Pace {
+    fn resting(&self, now_ns: u64) -> bool {
+        now_ns < self.until_ns
+    }
+
+    /// Note a read that took `took_ns` and ended at `now_ns`. True when the
+    /// GPU is left alone for the first time.
+    fn read(&mut self, now_ns: u64, took_ns: u64, dead: bool) -> bool {
+        self.dead = dead;
+        if took_ns < SLOW_READ_NS {
+            self.slow = 0;
+            return false;
+        }
+        self.slow = self.slow.saturating_add(1);
+        if self.slow >= 2 {
+            self.until_ns = now_ns.saturating_add(took_ns.saturating_mul(100));
+        }
+        self.slow == 2
+    }
+}
+
 /// The `gN` numbers of the GPUs `found` now, as (NVML index, PCI address).
 /// One seen before in this run (`known`, then extended) keeps its number
 /// wherever it is listed now; a new one takes its NVML index, or the first
@@ -225,6 +260,7 @@ pub struct Nvml {
     found: Vec<(usize, String)>,
     /// the N of each GPU's `gN` series
     slots: Vec<usize>,
+    pace: Vec<Pace>,
     /// GPUs past MAX_DEVS were left out
     pub over: bool,
     /// PCI (bus, device) from nvmlDeviceGetPciInfo_v3, when available.
@@ -367,6 +403,7 @@ impl Nvml {
                 names: Vec::new(),
                 found: Vec::new(),
                 slots: Vec::new(),
+                pace: Vec::new(),
                 over: count as usize > MAX_DEVS,
                 pci: Vec::new(),
                 #[cfg(target_os = "linux")]
@@ -407,6 +444,7 @@ impl Nvml {
                 nv.names.push(s);
                 nv.found.push((i as usize, id));
                 nv.slots.push(i as usize);
+                nv.pace.push(Pace::default());
                 nv.pci.push(pci_addr);
                 #[cfg(target_os = "linux")]
                 nv.rpm.push(rpm);
@@ -580,6 +618,22 @@ impl Nvml {
         s
     }
 
+    /// [`Nvml::read`] for the sampling thread: a GPU that is slow to answer is
+    /// left alone for a while ([`Pace`]). None then, or no reading at all
+    /// (`Stats::dead`) if that is how its last read ended.
+    pub fn read_paced(&mut self, i: usize, slow: bool, mem: bool) -> Option<Stats> {
+        let t = crate::sys::mono_ns();
+        if self.pace[i].resting(t) {
+            return self.pace[i].dead.then(Stats::default);
+        }
+        let s = self.read(i, slow, mem);
+        let now = crate::sys::mono_ns();
+        if self.pace[i].read(now, now.saturating_sub(t), s.dead()) {
+            crate::elog!("NVML takes {} ms to read GPU {} ({}): reading it less often", now.saturating_sub(t) / 1_000_000, self.slots[i], self.names[i]);
+        }
+        Some(s)
+    }
+
     /// Processes using device i (compute and graphics), VRAM in bytes, into
     /// `out` (growing up to 1024 entries on `NVML_ERROR_INSUFFICIENT_SIZE`).
     /// None while the GPU is runtime-suspended (asking would wake it).
@@ -741,6 +795,21 @@ fn maps_path(line: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A GPU that takes a second to answer holds up two samples, then one
+    /// every hundred seconds, until it is quick again.
+    #[test]
+    fn a_slow_gpu_is_read_less_often() {
+        const S: u64 = 1_000_000_000;
+        let mut p = Pace::default();
+        assert!(!p.read(S, 1000, false) && !p.resting(S));
+        assert!(!p.read(2 * S, S, false) && !p.resting(2 * S), "once can be chance");
+        assert!(p.read(3 * S, S, true) && p.resting(4 * S) && p.resting(102 * S) && p.dead);
+        assert!(!p.resting(103 * S));
+        assert!(!p.read(104 * S, S, true) && p.resting(203 * S), "said once");
+        assert!(!p.read(205 * S, 1000, false) && !p.resting(205 * S) && !p.dead);
+        assert!(!p.read(206 * S, S, false) && !p.resting(206 * S));
+    }
 
     #[test]
     fn runtime_pm_status() {

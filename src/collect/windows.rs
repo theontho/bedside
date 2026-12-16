@@ -762,9 +762,9 @@ impl Win {
     /// True when a GPU that should answer did not.
     fn sample_gpus(&mut self, s: &mut Sample, dt: f64, slow_tick: bool, medium_tick: bool) -> bool {
         let mut lost = false;
-        if let Some(nv) = &self.nv {
+        if let Some(nv) = &mut self.nv {
             for i in 0..nv.n() {
-                let mut g = nv.read(i, slow_tick, medium_tick || slow_tick);
+                let Some(mut g) = nv.read_paced(i, slow_tick, medium_tick || slow_tick) else { continue };
                 if g.dead() {
                     lost = true;
                     continue;
