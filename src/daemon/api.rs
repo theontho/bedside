@@ -182,11 +182,11 @@ impl Daemon<'_> {
     /// Answer a process request. A cold start (nobody asked in the last
     /// 10 s) scans once and answers without rates (window=0); clients ask
     /// again a second later. The daemon never sleeps for a client.
-    /// A pid list answers only those processes; Err: the request is
-    /// malformed or the list too long.
+    /// A pid list or a name answers only those processes; Err: the request
+    /// is malformed or the list too long.
     fn answer_procs(&mut self, session: Session, payload: &[u8], out: &mut Vec<u8>) -> Result<(), &'static str> {
-        let (kraw, n, pids) = proto::procs::decode_request(payload).map_err(|_| "Corrupt")?;
-        let key = match procs::Key::from_u8(kraw) {
+        let req = proto::procs::decode_request(payload).map_err(|_| "Corrupt")?;
+        let key = match procs::Key::from_u8(req.key) {
             Some(k) if self.procs.keys()[k as usize] => k,
             _ => procs::Key::Cpu,
         };
@@ -205,7 +205,11 @@ impl Daemon<'_> {
         }
         self.procs_until_ns = sys::mono_ns() + 10_000_000_000;
         let args = disclose(&self.cfg.proc_args, session, false);
-        text_frame(&mut self.text_buf, out, resp::PROCS, |s| self.procs.write_pids(s, procs::Opts { key, n: (n as usize).max(1), args }, &pids));
+        let o = procs::Opts { key, n: usize::from(req.n).max(1), args };
+        text_frame(&mut self.text_buf, out, resp::PROCS, |s| match req.name.as_str() {
+            "" => self.procs.write_pids(s, o, &req.pids),
+            name => self.procs.write_named(s, o, name),
+        });
         Ok(())
     }
 

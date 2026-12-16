@@ -335,7 +335,7 @@ request with bytes left over, or too few, is answered `E` `Corrupt`.
 | `i`  | info        | none | `I` |
 | `s`  | subscribe   | none, or u8 flags (1 = events; the other bits are reserved: `E` `Corrupt`); sent without flags as none | `D`, then `L` every sample (and a new `D` before the first `L` whose directory changed); with 1, `H` frames of events between them ([Events](#events-s-with-flag-1--h)) |
 | `c`  | query       | i64 start, i64 end, u32 step, u16 n, n × str16 name | `C` |
-| `p`  | processes   | u8 sort key (0 cpu, 1 mem, 2 disk, 3 net, 4 energy, 5 time), u16 n, u16 count, count × u32 pid (at most 256; 0: every process, see [By pid](#by-pid)) | `P` |
+| `p`  | processes   | u8 sort key (0 cpu, 1 mem, 2 disk, 3 net, 4 energy, 5 time), u16 n, u16 count, count × u32 pid (at most 256; 0: every process, see [By pid](#by-pid)); after a count of 0 maybe a text (see [By name](#by-name)) | `P` |
 | `n`  | sensors     | none | `N` |
 | `l`  | reload      | none | `O`; over TCP always `E` `LocalOnly` |
 | `t`  | listening sockets | u16 n, n × str16 environment variable name (at most 32; see "Listening sockets") | `T` |
@@ -598,6 +598,8 @@ e12span=3600                   macOS: seconds the e12 column covers (the daemon'
                                energy ledger has run this long, at most 43200; 0 or absent:
                                no ledger yet)
 pids=2                         the request listed pids: how many (absent otherwise)
+matches=12                     the request looked for a name: how many processes match it
+                               (absent otherwise; at most n of them have a row)
 
 pid  user  cpu%  mem_bytes  read_B/s  write_B/s  rx_B/s  tx_B/s  watts  name  args
 ppid  state  threads  time_s  read_total  write_total  rx_total  tx_total  gpu%  e12_J  sleep
@@ -695,6 +697,17 @@ above: the same 10-second window, the same first answer without rates,
 the same rule for `args`. A count of 0 is every process; a count over 256,
 or a list of another length than its count, is answered `E` `Corrupt`.
 bedside-client's `processes_by_pid` sends one.
+
+#### By name
+
+A daemon with `procs-name` in its info's `caps` takes a text after a count
+of 0, up to the end of the request: UTF-8, at most 64 bytes. The answer has
+only the processes whose name or pid holds it (upper and lower case alike),
+the top n by the key of all the host's processes, and `matches=` in its
+header. It looks at nothing else: users, command lines and cgroups are read
+for the rows of an answer only, and a text matched there would tell a
+client that is not sent command lines what they hold. A longer text, one
+that is not UTF-8 or a text after pids is answered `E` `Corrupt`.
 
 ### Listening sockets (`t` → `T`)
 
@@ -992,7 +1005,7 @@ as a generic error:
 | `procs` | `cpu,mem,disk,energy` | the daemon answers `p`; the sort keys it supports |
 | `sensors` | `1` | the daemon answers `n` |
 | `storage_cfg` | `1` | the daemon answers `v` and `u` on its local socket (absent from daemons built without storage) |
-| `caps` | `changes,events,names` | protocol features beyond the requests of version 4, comma-separated, in any order: `events` (it pushes events, `s` with flag 1 → `H`: [Events](#events-s-with-flag-1--h)), `changes` (it answers `y`: [Changes](#changes-y--y)), `names` (it answers `r`). Later versions may add names; a client ignores those it does not know. Absent or without a name: the daemon has none of them |
+| `caps` | `changes,events,names,procs-name` | protocol features beyond the requests of version 4, comma-separated, in any order: `events` (it pushes events, `s` with flag 1 → `H`: [Events](#events-s-with-flag-1--h)), `changes` (it answers `y`: [Changes](#changes-y--y)), `names` (it answers `r`), `procs-name` (a `p` request may look for a name: [By name](#by-name)). Later versions may add names; a client ignores those it does not know. Absent or without a name: the daemon has none of them |
 | `storage` | `memory` | only from a daemon built without storage: it keeps its history in memory, and sends no `store.*` |
 | `history` | `3600` | with `storage=memory`: seconds of history it keeps |
 | `tz` | `Europe/Berlin` | the machine's time zone, its IANA name (absent when the machine names none, as with `TZ` set to a rule) |

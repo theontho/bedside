@@ -81,8 +81,10 @@ The filter knows literals, `.`, `[a-z]`, `[^a-z]`, `^`, `$`, `|`, `( )`,
 
 The daemon sends at most 500 processes, the top ones by the sort key. What
 works on that list (filter, scope, tree, groups, reversed order) says so
-when the host has more: `top 500/812`. The selected process is followed
-even when it falls out of the top: it is then asked for by its pid.
+when the host has more: `top 500/812`. A filter that
+is no regular expression is also looked for in the names and pids of all
+the others, though not in their command lines. The selected process is
+followed even when it falls out of the top: it is then asked for by its pid.
 
 ## The host view
 

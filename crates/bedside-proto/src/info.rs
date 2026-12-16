@@ -39,6 +39,10 @@ pub const CAP_CHANGES: &str = "changes";
 /// time range (`r` → `R`; [`crate::names_request_frame`]).
 pub const CAP_NAMES: &str = "names";
 
+/// In `caps` ([`Info::caps`]): a `p` request may ask for the processes
+/// whose name holds a text ([`crate::procs::request_named_frame`]).
+pub const CAP_PROC_NAME: &str = "procs-name";
+
 /// A parsed info answer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Info {

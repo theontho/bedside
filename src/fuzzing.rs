@@ -76,12 +76,14 @@ pub fn request_payload(ty: u8, payload: &[u8]) {
     let mut b = Vec::new();
     match ty {
         proto::req::PROCS => {
-            if let Ok((key, n, pids)) = proto::procs::decode_request(payload)
-                && !pids.is_empty()
-                && let Some(k) = proto::procs::SortKey::ALL.into_iter().find(|k| k.as_u8() == key)
+            if let Ok(r) = proto::procs::decode_request(payload)
+                && let Some(k) = proto::procs::SortKey::ALL.into_iter().find(|k| k.as_u8() == r.key)
             {
-                proto::procs::request_pids_frame(&mut b, k, n, &pids).expect("at most MAX_PIDS");
-                assert!(payload.starts_with(&b[5..]), "a pid list reads back");
+                match r.name.as_str() {
+                    "" => proto::procs::request_pids_frame(&mut b, k, r.n, &r.pids).expect("at most MAX_PIDS"),
+                    name => proto::procs::request_named_frame(&mut b, k, r.n, name).expect("at most MAX_NAME"),
+                }
+                assert_eq!(payload, &b[5..], "a process request reads back");
             }
         }
         proto::req::LISTENING => {
@@ -866,7 +868,8 @@ mod seeds {
     }
 
     pub fn frames() -> Vec<Vec<u8>> {
-        let info = frame(resp::INFO, b"host=nas\nversion=0.4.0\nproto=4\ninterval=1\nprocs=cpu,mem\nsensors=1\nauth=required\ncaps=changes,events,names\n");
+        let info =
+            frame(resp::INFO, b"host=nas\nversion=0.4.0\nproto=4\ninterval=1\nprocs=cpu,mem\nsensors=1\nauth=required\ncaps=changes,events,names,procs-name\n");
         let mut dir = Vec::new();
         dir.u32le(7);
         dir.u16le(3);
@@ -1090,8 +1093,8 @@ mod seeds {
             req(1, &[(b'a', hello), (b'x', x)]),
             // subscribe (flags 0), with events, without flags, then payloads it does not take
             req(0, &[(b's', vec![0]), (b'i', vec![]), (b's', vec![1]), (b's', vec![]), (b's', vec![0xfe]), (b's', vec![1, 9])]),
-            // processes: plain, by pid, a list cut short
-            req(0, &[(b'p', vec![1, 20, 0, 0, 0]), (b'p', pids), (b'p', vec![0, 1, 0, 3, 0, 1, 0])]),
+            // processes: plain, by pid, by name, a list cut short
+            req(0, &[(b'p', vec![1, 20, 0, 0, 0]), (b'p', pids), (b'p', b"\0\x14\0\0\0Fuzz".to_vec()), (b'p', vec![0, 1, 0, 3, 0, 1, 0])]),
             // storage settings, facts, sensors, reload, the listening sockets
             req(
                 0,
