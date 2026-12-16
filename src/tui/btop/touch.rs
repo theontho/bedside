@@ -67,8 +67,9 @@ pub(crate) fn draw_touch_dock(st: &State, cx: &Ctx, s: &mut Screen, y: usize, w:
         return;
     }
     let th = cx.th;
-    let lw = (w * 28 / 100).max(7);
-    let rw = (w * 28 / 100).max(7);
+    // the menu's name needs six columns; its sides get the rest
+    let lw = (w * 28 / 100).max(7).min((w - 6) / 2);
+    let rw = lw;
     let cw = w.saturating_sub(lw + rw);
     let lr = Rect { x: 0, y, w: lw, h: 3 };
     let cr = Rect { x: lw, y, w: cw, h: 3 };
@@ -84,8 +85,10 @@ pub(crate) fn draw_touch_dock(st: &State, cx: &Ctx, s: &mut Screen, y: usize, w:
         (false, true) => " ▼",
         _ => "",
     };
-    let menu_lbl = if !st.status.is_empty() {
-        sf!(48, "≡ {}", cut(&st.status, cw.saturating_sub(4)))
+    let menu_lbl = if cw < 9 {
+        sf!(48, "MENU")
+    } else if !st.status.is_empty() {
+        sf!(48, "≡ {}", cut(&cx.scrub(&st.status), cw.saturating_sub(4)))
     } else if st.mode != crate::tui::Mode::Live {
         sf!(48, "≡ MENU {}{scroll_ind}", st.mode.name())
     } else if !scroll_ind.is_empty() {
@@ -293,7 +296,11 @@ pub(crate) fn draw_touch_menu(st: &mut State, cx: &Ctx, s: &mut Screen) {
             cx.title_st(),
             Some(Act::Key(b'I')),
         );
-        let n_sub = st.net_iface.as_deref().unwrap_or("all NICs");
+        let n_sub = match st.net_iface.as_deref() {
+            None => "all NICs",
+            Some(_) if cx.privacy >= 2 => "one NIC",
+            Some(n) => n,
+        };
         touch_tile(
             cx,
             &mut v,

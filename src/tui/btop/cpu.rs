@@ -256,6 +256,12 @@ fn cpu_top_right_tag(st: &State, cx: &Ctx, graph_w: usize, avail_w: usize) -> cr
     if fits("live") { sf!(24, "live") } else { sf!(24, "") }
 }
 
+/// "+2 GPUs": those the TUI has no room for (it shows MAX_GPUS).
+fn more_gpus(st: &State) -> crate::tui::SBuf<16> {
+    let n = st.info.as_str().lines().filter(|l| l.starts_with("gpu.") && l.contains('=')).count().saturating_sub(crate::tui::MAX_GPUS);
+    if n == 0 { crate::tui::SBuf::new() } else { sf!(16, "+{n} GPU{}", if n == 1 { "" } else { "s" }) }
+}
+
 /// `with_gpu`: the GPU rows, detail lines and the mirrored GPU graph are
 /// drawn here (false when the dedicated GPU box is on).
 #[allow(clippy::too_many_arguments)]
@@ -352,6 +358,10 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
                 hits.add(r.x + hx, r.y, tw, 1, Act::Key(b'\t'));
             }
             x += tw;
+        }
+        let more = if with_gpu { more_gpus(st) } else { crate::tui::SBuf::new() };
+        if x + ulen(&more) + 3 < end {
+            x += tag(cx, s, r, x, 0, col, &[(&more, cx.gtext())], false);
         }
         let tm = sys::local_tm(if st.last_t > 0 { st.last_t } else { sys::now() });
         let clock = sf!(16, "{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec);
@@ -575,6 +585,7 @@ fn dot_parts<'p>(s: &mut Screen, g: Reg, mut x: usize, y: usize, parts: impl Ite
 /// one-line row instead.
 pub(super) fn gpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut Hits, graphs: &mut GraphZones) {
     let in_ = box_(cx, s, r, cx.th.cpu_box, BOX_GPU, "gpu");
+    tag_r(cx, s, r, r.w.saturating_sub(1), 0, cx.th.cpu_box, &[(&more_gpus(st), cx.gtext())], false);
     if in_.r.w < 8 || in_.r.h < 1 {
         return;
     }

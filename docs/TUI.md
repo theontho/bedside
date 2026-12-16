@@ -20,8 +20,9 @@ config's `tz`) names: this machine's by default, `host` for each host's
 own (docs/CLI.md, "Time zones").
 
 `?` over any view lists the keys of that view and the options, which are
-saved to `[btop]` in the config file as you change them. Its banner shows
-the version; a development build shows `v0.4.0dev`, `dev` in the theme's
+saved to `[btop]` in the config file as you change them. In windows under
+66 columns the keys follow the options in one list that scrolls. Its banner,
+where there is room for it, shows the version; a development build shows `v0.4.0dev`, `dev` in the theme's
 highlight colour, with the branch it was built from under it (docs/CLI.md,
 `--version`).
 
@@ -35,10 +36,10 @@ that row back to the view.
 | Key | Action |
 |---|---|
 | `q` | quit |
-| `?` | help and options over any view: the keys of the view shown and the options (saved on change); in it `0` `1` `2` pick a panel preset (defaults, CPU and processes, everything but processes) and `S` opens the storage page |
+| `?` | help and options over any view: the keys of the view shown and the options (saved on change); in it `0` `1` `2` pick a panel preset (defaults, CPU and processes, everything but processes and sensors) and `S` opens the storage page |
 | `tab` / `shift-tab` | switch host (or press `f` for fleet view, where `1`–`9` or click opens a host) |
 | `+` / `z` | zoom in |
-| `-` / `Z` | zoom out (live → 1h → 1d → 1w → 1mo → 3mo → 1y; the months and the year come from the 15-minute tier). Not past the level that already shows all of the host's history: the status line says when it starts, and a window that starts before the data says `since 11-04` in its label |
+| `-` / `Z` | zoom out (live → 1h → 1d → 1w → 1mo → 3mo → 1y; a level reads the coarsest tier with a value per graph dot: on windows up to 336 columns the 1-minute tier for 1d and the 15-minute one from 1w on). Not past the level that already shows all of the host's history: the status line says when it starts, and a window that starts before the data says `since 11-04` in its label |
 | `←` / `→`, or `h` / `l` | scroll back and forth |
 | `L` / `g` | back to live |
 | `s` | one scale for download and upload (btop view) |
@@ -121,7 +122,8 @@ same adaptive layout.
   encoder/decoder use, power against the limit and P-state, as far as the
   GPU reports them. A GPU with utilization only (such as a Raspberry Pi's
   V3D) gets the graph alone; when the box is too short, each GPU gets one
-  row.
+  row. Four GPUs are shown; the title says how many more there are
+  (`+2 GPUs`).
 - **mem:** a stacked bar and a stacked braille graph. macOS kinds are
   app/wired/comp/cache, Linux ones used/kernel/zram/cache, plus free and
   available. Under the legend, paging: pages swapped in and out a second,
@@ -158,7 +160,8 @@ same adaptive layout.
   processes could not be read.
 - **sensors:** every temperature, fan, voltage, current and power reading,
   grouped and flowing down columns; when not all fit, each group shows its
-  hottest readings and a "+N" count.
+  most urgent readings (an active alarm, the hottest, those nearest their
+  limit) and a "+N" count.
 
 Terminals 100 columns or wider put the processes on the right at full
 height and the sensors beside power; stacks and strips add them after the
@@ -193,11 +196,11 @@ process holding it, from the daemon's `t` request every 5 s (read here
 while no daemon runs), as `bedside ports` prints it:
 
 ```
-lin-big-omarchy · ports · 80 listening · 364 processes not readable
+gpu-box · ports · 80 listening · 364 processes not readable
 PROTO ADDRESS                   ▼PORT     PID PROGRAM         COMMAND
 tcp   0.0.0.0                      22       - -
-tcp   ::                         7443 4113604 sheprd-remote-c serve --state-dir /home/mac/.local/state/…
-tcp   100.86.204.19              7777 1078135 bedside         daemon
+tcp   ::                         7443 4113604 demo-remote-con serve --state-dir /home/sam/.local/state/…
+tcp   203.0.113.7                7777 1078135 bedside         daemon
 udp   0.0.0.0                    5353       - -
 ```
 
@@ -296,7 +299,8 @@ It sets what `btop.conf` sets and keeps the rest; a theme it cannot find is
 an error, and nothing is written. While btop's config is followed, an
 option you change in bedside holds until bedside exits.
 
-Built-in palettes: `default` (btop's), `dark`, `light`, `dusk` and `mono`,
+Built-in palettes: `default` (btop's), `dark`, `light`, `dusk`, `mono`
+and `colorblind` (blue, yellow and orange, for red-green colour blindness),
 plus `auto`, which follows the terminal: `default` on a dark background and
 `light` on a light one. `auto` is what you get when `[theme]` sets no palette.
 It asks the terminal for its colour scheme (DSR 996) and background colour
@@ -317,8 +321,8 @@ choice is saved as `preset = "NAME"` under `[theme]`. Colour keys under
 colour by colour). On a light terminal, `light` with `theme_background = false`
 keeps the terminal's own background and draws dark text on it.
 `bedside import-btop --theme light` also accepts these names.
-Colours are 24-bit when `COLORTERM` is `truecolor` or `24bit`; otherwise the
-256-colour palette is used.
+Colours are 24-bit when `COLORTERM` is `truecolor` or `24bit`, and on
+Windows also when it is not set; otherwise the 256-colour palette is used.
 
 ## Hosts, cache and reconnecting
 
@@ -397,13 +401,14 @@ footer shows it.
   | addresses a socket listens on, but the wildcard and loopback ones | `addr 1` … | ports view, detail card's ports |
   | filesystems mounted in a home directory | `fs 1` … | disks box, storage page |
   | other paths in a home directory (with spaces: up to their closing quote or the end of the clause) | `path 1` … | status line, storage page messages |
-  | the dev build's branch | `development build` | the dev bar, the `?` banner |
+  | cgroup, container and systemd unit names | `group 1` … | process box (Group mode), detail card |
+  | the dev build's branch | `development build` in the dev bar, nothing in the `?` banner | the dev bar, the `?` banner |
 
   Numbers are handed out the first time a value is seen and kept while
   the TUI runs, one count per kind: a host stays `host 2` and a program
   stays `process 1` across refreshes and views. Turning privacy off and on
   again keeps them. CPU, memory, cost, energy and durations stay visible.
 - **Level 2** also hides CPU and GPU models, network interface names,
-  disk and volume names (`disk1`, `vol1`), every program name
-  (`process 3`, one number per name) and sensor labels (`cpu 2`); the
+  disk and volume names (`disk1`), every program name
+  (`process 3`, one number per name) and sensor labels (`cpu 2`, the second reading of its group); the
   Tailscale traffic label in the net box reads `vpn`.

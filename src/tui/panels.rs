@@ -2401,6 +2401,37 @@ fn value_style(cx: &btop::Ctx, e: &Reading) -> Style {
     PLAIN
 }
 
+/// What a group's reading is sorted by when not all fit, the one to show
+/// first highest: an alarm now, temperatures, then readings with a limit
+/// by how near they are to it, and the others, unit by unit in the order
+/// they came (volts do not compare with watts).
+fn urgency(group: &[Reading], e: &Reading) -> (u8, isize, f64) {
+    let Some(v) = e.number() else { return (0, 0, 0.0) };
+    if e.unit == Unit::SecondsAgo && v <= 0.0 {
+        return (4, 0, 0.0);
+    }
+    if e.unit == Unit::Celsius {
+        return (3, 0, v);
+    }
+    if let Some(m) = e.max.filter(|&m| m > 0.0) {
+        return (2, 0, v / m);
+    }
+    if e.unit == Unit::Percent {
+        return (2, 0, v / 100.0);
+    }
+    let first = group.iter().position(|o| o.unit == e.unit).unwrap_or(0) as isize;
+    // of past alarms the latest
+    (1, -first, if e.unit == Unit::SecondsAgo { -v } else { v })
+}
+
+/// A group's readings by [`urgency`], as indexes into it.
+fn by_urgency(group: &[Reading]) -> Vec<usize> {
+    let key: Vec<_> = group.iter().map(|e| urgency(group, e)).collect();
+    let mut v: Vec<usize> = (0..group.len()).collect();
+    v.sort_by(|&a, &b| key[b].partial_cmp(&key[a]).unwrap_or(std::cmp::Ordering::Equal));
+    v
+}
+
 struct GroupSpan<'a> {
     name: &'a str,
     first: usize,
@@ -2470,16 +2501,7 @@ pub(crate) fn sensors_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rec
             let col_i = gi / in_.r.h;
             let g = col_reg(col_i);
             let y = gi % in_.r.h;
-            let mut best: Option<usize> = None;
-            for e in sp.first..sp.first + sp.n {
-                let Some(v) = ents[e].number() else { continue };
-                if sp.temps && ents[e].unit != Unit::Celsius {
-                    continue;
-                }
-                if best.is_none_or(|b| ents[b].number().is_none_or(|bv| v > bv)) {
-                    best = Some(e);
-                }
-            }
+            let best = by_urgency(&ents[sp.first..sp.first + sp.n]).first().map(|i| sp.first + i).filter(|&e| ents[e].number().is_some());
             let val = best.map(|e| (unit_text(cx, &ents[e]), value_style(cx, &ents[e])));
             let vw = val.as_ref().map_or(0, |(v, _)| ulen(v).min(g.r.w));
             let name_room = g.r.w.saturating_sub(vw + usize::from(vw > 0));
@@ -2549,21 +2571,13 @@ pub(crate) fn sensors_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rec
             }
         }
         cy += 1;
-        // the shown entries: all in order, or the largest values first
-        let mut sorted: Vec<usize> = Vec::new();
-        if sp.shown < sp.n {
-            sorted.extend(sp.first..sp.first + sp.n);
-            // a stable sort, as std.mem.sort (insertion sort for small n) is
-            sorted.sort_by(|&a, &b| {
-                let (va, vb) = (ents[a].number().unwrap_or(-1e9), ents[b].number().unwrap_or(-1e9));
-                vb.partial_cmp(&va).unwrap_or(std::cmp::Ordering::Equal)
-            });
-        }
+        // the shown entries: all in order, or the most urgent first
+        let sorted = if sp.shown < sp.n { by_urgency(&ents[sp.first..sp.first + sp.n]) } else { Vec::new() };
         for (shown, k) in (0..sp.n).enumerate() {
             if shown == sp.shown {
                 break;
             }
-            let e = if sorted.is_empty() { sp.first + k } else { sorted[k] };
+            let e = sp.first + sorted.get(k).copied().unwrap_or(k);
             if cy >= in_.r.h {
                 col_i += 1;
                 cy = 0;
@@ -2576,7 +2590,7 @@ pub(crate) fn sensors_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rec
             let val = unit_text(cx, ent);
             let masked;
             let label: &str = if cx.privacy >= 2 {
-                masked = super::fmt_cut(32, format_args!("{} {}", sp.name, k + 1));
+                masked = super::fmt_cut(32, format_args!("{} {}", sp.name, e - sp.first + 1));
                 &masked
             } else {
                 &ent.label
@@ -2789,6 +2803,35 @@ mod tests {
         assert_eq!(st.rows.len(), 3);
         assert!(st.on_key(b'%', &info));
         assert!(st.mem_pct);
+    }
+
+    /// The readings that do not all fit: an alarm, the hottest, the nearest
+    /// to their limit; at privacy 2 a reading keeps its number.
+    #[test]
+    fn urgent_sensors_come_first() {
+        let p = "t=1\n\nfans\tfront\trpm\t900\t3000\nfans\trear\trpm\t800\t900\nfans\tpump\trpm\t1200\n\
+                 drives\tssd\tC\t71\ndrives\tssd life\t%\t99\ndrives\thours\tmin\t12000\ndrives\talarm\tago\t0\n\
+                 power\t12V\tV\t12\npower\ttotal\tW\t300\npower\tcore\tV\t13\n";
+        let mut st = PanelState::new();
+        st.on_sensors(p.as_bytes());
+        let labels = |g: &str| {
+            let ents: Vec<Reading> = st.ents.iter().filter(|e| e.group.name() == g).cloned().collect();
+            by_urgency(&ents).iter().map(|&i| ents[i].label.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(labels("fans"), ["rear", "front", "pump"]);
+        assert_eq!(labels("drives"), ["alarm", "ssd", "ssd life", "hours"]);
+        assert_eq!(labels("power"), ["core", "12V", "total"]);
+        let cfg = crate::config::Config::default();
+        let mut tui = State::new(&cfg);
+        tui.hosts.push(crate::config::Host::new("h", "unix:/tmp/h.sock"));
+        tui.pv = st;
+        let mut s = Screen::default();
+        s.resize(30, 10);
+        let cx = btop::Ctx { privacy: 2, ..btop::Ctx::DEFAULT };
+        sensors_box(&mut tui, &cx, &mut s, Rect { x: 0, y: 0, w: 30, h: 9 });
+        let all: String = s.back.chunks(30).map(|l| l.iter().map(|c| c.ch).collect::<String>() + "\n").collect();
+        // 7 rows: 3 headers and 4 readings, the rear fan being the second one
+        assert!(all.contains("fans 2") && all.contains("drives 4") && !all.contains("fans 1 "), "{all}");
     }
 
     /// Rows `(pid, ppid, name)` with 1 % CPU, 1 byte of memory, one thread,

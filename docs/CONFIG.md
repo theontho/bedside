@@ -274,7 +274,7 @@ reported and left as it is.
 | `zfs_arc_cached` | `true` | Count the ZFS ARC as cache, not used memory |
 | `show_io_stat` | `true` | I/O rates in the disks box |
 | `io_mode` | `false` | Mirrored read/write graphs per disk (`I` toggles it) |
-| `disks_filter` | `""` | Only these filesystems in the disks box, by label or mount point, separated by spaces; `exclude=` first: all but these |
+| `disks_filter` | `""` | Only these filesystems (and their disks) in the disks box, by label (`data`) or mount point (`/mnt/data`), separated by spaces; `exclude=` first: all but these |
 | `custom_cpu_name` | `""` | A CPU name to show instead of the model |
 | `update_ms` | auto | Redraw period in ms (200 to 60000); `0` or `"auto"` follows the host's sample interval |
 | `follow_btop` | `"auto"` | Take options and palette from btop's own config, live; `auto` does so under Omarchy. An option changed in bedside meanwhile holds until bedside exits |
@@ -286,7 +286,7 @@ a dark terminal background and `light` on a light one (docs/TUI.md#colours).
 
 ```toml
 [theme]
-preset = "auto"               # auto, default, dark, light, dusk or mono (Theme in the ? overlay saves it)
+preset = "auto"               # auto, default, dark, light, dusk, mono or colorblind (Theme in the ? overlay saves it)
 dark = "default"              # with auto: the preset for a dark background
 light = "light"               # ... and for a light one
 cpu_box = "#556d59"           # colour keys override the preset

@@ -87,7 +87,7 @@ fn draw_ticker(st: &mut State, cx: &Ctx, s: &mut Screen) {
             y += 1;
         }
         if y < s.h && !st.status.is_empty() {
-            g.text(s, 0, y, &st.status, cx.warn_st());
+            g.text(s, 0, y, &cx.scrub(&st.status), cx.warn_st());
         }
     }
     st.graphs = graphs;
