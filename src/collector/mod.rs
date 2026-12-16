@@ -16,6 +16,7 @@
 //! together are enforced.
 pub mod copy;
 
+use crate::budget::{self, Cat, DataFile};
 use crate::config::{CollectorHost, Config};
 use crate::store::{self, Tier};
 use crate::{elog, sys};
@@ -196,7 +197,7 @@ pub fn start(cfg: &Config) {
 pub fn run(opts: &Opts, stop: fn() -> bool) {
     let rounds = Rounds::default();
     let mut first = true;
-    let mut over = false;
+    let (mut over, mut doubted) = (false, false);
     while !stop() {
         let t0 = sys::mono_ns();
         let res = rounds.round(opts, stop);
@@ -221,6 +222,10 @@ pub fn run(opts: &Opts, stop: fn() -> bool) {
         if e.files > 0 {
             elog!("collector: removed {} file(s) ({}) past retention or the budget", e.files, crate::textfmt::human_bytes(e.bytes as f64));
         }
+        if e.doubted > 0 && !doubted {
+            elog!("collector: nothing was stored for {} days before now: keeping old copies until a day of history is stored", e.doubted / 86400);
+        }
+        doubted = e.doubted > 0;
         // once, until the budget is met again
         if e.over > 0 && !over {
             elog!(
@@ -467,7 +472,8 @@ pub fn pull_host(opts: &Opts, t: &Target, stop: fn() -> bool) -> Result<Pulled, 
     let wait = (2 * interval as u64 + 5).min(FIRST_SAMPLE_SECS);
     let host_now = sub.latest_or_wait(Some(Duration::from_secs(wait))).map_err(|e| why(&e))?.time();
     check_clock(host_now, sys::now(), opts.max_skew.saturating_add(2 * interval))?;
-    let names: Vec<String> = sub.directory().series.iter().map(|(n, _)| n.clone()).collect();
+    // (an older daemon may still list the series of removed features)
+    let names: Vec<String> = sub.directory().series.iter().map(|(n, _)| n.clone()).filter(|n| !crate::series::removed(n)).collect();
     sys::mkdirp(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     if crate::sys::read_file(dir.join("info"), 1 << 20).ok().as_deref() != Some(info_raw.as_slice()) {
         let _ = sys::write_atomic(&dir, "info", &info_raw);
@@ -607,22 +613,6 @@ fn pull_span(
 
 // ---------------------------------------------------------------- disk
 
-/// One file of a copy.
-struct CFile {
-    path: PathBuf,
-    start: i64,
-    span: i64,
-    bytes: u64,
-}
-
-/// Every chunk of one host's tier, oldest first, and its retention.
-struct CCat {
-    files: Vec<CFile>,
-    retention: i64,
-    /// the next file that may be deleted
-    at: usize,
-}
-
 /// What [`enforce`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Enforced {
@@ -632,16 +622,23 @@ pub struct Enforced {
     /// bytes still over the budget: in files that are never deleted, or
     /// could not be
     pub over: u64,
+    /// seconds by which the clock is ahead of the time retention went by
+    /// (0: it is believed)
+    pub doubted: i64,
 }
 
 /// Retention of every copy (its host's, or the defaults for a host no
 /// longer configured; a tier at 0 is deleted), then the budget over all
-/// of them: while over it, the oldest file of the host and tier furthest
-/// through its retention goes, never the newest file of a host's tier nor
-/// one whose span reaches now.
+/// of them (`budget::plan_cats`): while over it, the oldest file of the host
+/// and tier furthest through its retention goes, never the newest file of a
+/// host's tier nor one whose span reaches now.
+///
+/// After a jump of the clock by a week or more retention goes by the time
+/// before it, as the store's does ([`store::trusted_now`], here over the
+/// hours of all copies): a wrong clock must not empty every copy.
 pub fn enforce(opts: &Opts, now: i64) -> Enforced {
     let mut done = Enforced::default();
-    let mut cats: Vec<CCat> = Vec::new();
+    let mut cats: Vec<Cat> = Vec::new();
     for d in sys::list_dir(&opts.dir) {
         let hdir = opts.dir.join(&d);
         if !hdir.is_dir() {
@@ -649,53 +646,42 @@ pub fn enforce(opts: &Opts, now: i64) -> Enforced {
         }
         let t = opts.targets.iter().find(|t| copy::dir_name(&t.name) == d);
         let rets = [t.map_or(opts.m1_retention, |t| t.m1_retention), t.map_or(opts.m15_retention, |t| t.m15_retention)];
-        for (tier, ret) in [copy::M1, copy::M15].into_iter().zip(rets) {
-            let tdir = store::tier_dir(&hdir, tier.name);
-            let span = tier.chunk_secs as i64;
-            let mut files = Vec::new();
-            for s in store::list_chunks(&tdir) {
-                let path = tdir.join(store::chunk_name(s));
-                let size = sys::file_size(&path).unwrap_or(0);
-                // a tier kept 0 days is not kept at all
-                let old = ret <= 0 || s.saturating_add(span) <= now.saturating_sub(ret);
-                if old && std::fs::remove_file(&path).is_ok() {
-                    done.files += 1;
-                    done.bytes = done.bytes.saturating_add(size);
-                    continue;
-                }
-                files.push(CFile { path, start: s, span, bytes: size });
-            }
-            if !files.is_empty() {
-                cats.push(CCat { files, retention: ret.max(1), at: 0 });
-            }
-        }
+        cats.extend([copy::M1, copy::M15].into_iter().zip(rets).map(|(tier, retention)| budget::tier_cat(&hdir, &Tier { retention, ..tier }, now)));
     }
-    let Some(budget) = opts.budget else { return done };
-    let mut total = cats.iter().flat_map(|c| c.files.iter()).fold(0u64, |t, f| t.saturating_add(f.bytes));
-    while total > budget {
-        // the deletable file furthest through its retention
-        let pick = cats
-            .iter()
-            .enumerate()
-            .filter_map(|(i, c)| {
-                let f = c.files.get(c.at)?;
-                let deletable = c.at + 1 < c.files.len() && f.start.saturating_add(f.span) <= now;
-                deletable.then(|| (i, now.saturating_sub(f.start) as f64 / c.retention as f64))
-            })
-            .max_by(|a, b| a.1.total_cmp(&b.1));
-        let Some((i, _)) = pick else { break };
-        let c = &mut cats[i];
-        let f = &c.files[c.at];
-        c.at += 1;
-        // a file that cannot be removed still counts; the next one is tried
-        if std::fs::remove_file(&f.path).is_ok() {
+    let trusted = store::trusted_now(&last_hours(&cats, now), now);
+    done.doubted = now.saturating_sub(trusted);
+    let mut remove = |path: PathBuf, size: u64| {
+        let gone = std::fs::remove_file(path).is_ok();
+        if gone {
             done.files += 1;
-            done.bytes = done.bytes.saturating_add(f.bytes);
-            total = total.saturating_sub(f.bytes);
+            done.bytes = done.bytes.saturating_add(size);
         }
+        gone
+    };
+    for c in &mut cats {
+        // a tier kept 0 days is not kept at all
+        let old = |f: &DataFile| c.retention <= 0 || f.end <= trusted.saturating_sub(c.retention);
+        c.files.retain(|f| !(old(f) && remove(c.dir.join(&f.name), f.size)));
     }
-    done.over = total.saturating_sub(budget);
+    if let Some(budget) = opts.budget {
+        let left = budget::plan_cats(&cats, &[], Some(budget), now, |c, f| {
+            let f = &cats[c].files[f];
+            remove(cats[c].dir.join(&f.name), f.size)
+        });
+        done.over = left.saturating_sub(budget);
+    }
     done
+}
+
+/// The last hours before `now` that the files of `cats` span, ascending: of
+/// each file a day's worth, all that `store::trusted_now` looks at.
+fn last_hours(cats: &[Cat], now: i64) -> Vec<i64> {
+    let mut hours = std::collections::BTreeSet::new();
+    for f in cats.iter().flat_map(|c| &c.files).filter(|f| f.start <= now) {
+        let last = f.end.min(now.saturating_add(1)).saturating_sub(1).div_euclid(3600) * 3600;
+        hours.extend((0..24).map(|k| last.saturating_sub(k * 3600)).take_while(|&h| h >= f.start));
+    }
+    hours.into_iter().collect()
 }
 
 /// Disk use of every copy: (host dir name, files, bytes, the state).

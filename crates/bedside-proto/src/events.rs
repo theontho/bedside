@@ -17,6 +17,7 @@
 //! | `ev` | fields |
 //! |------|--------|
 //! | `listener.opened`, `listener.closed` | `proto`, `addr`, `port` (always sent); `pid`, `ppid`, `uid` (each left out when not known), `name`; `args` where `[api] proc_args` allows |
+//! | `mark` | `t`, `kind`, and `end` and `text` where it has them: the mark as in [`crate::marks`]; a suspend that goes on is sent again with the same `t` |
 //! | `resync` | `dropped`: events this subscriber lost (its queue overflowed): ask for the state again |
 //!
 //! ```
@@ -63,6 +64,8 @@ pub enum EventKind {
     ListenerOpened(Listener),
     /// a socket stopped listening
     ListenerClosed(Listener),
+    /// a mark was added, or the last suspend's got a later end
+    Mark(crate::marks::Mark),
     /// this subscriber's event queue overflowed and `dropped` events were
     /// lost: what the client knows may be stale, so it asks for the state
     /// again (`t`)
@@ -88,6 +91,7 @@ impl EventKind {
         match self {
             EventKind::ListenerOpened(_) => "listener.opened",
             EventKind::ListenerClosed(_) => "listener.closed",
+            EventKind::Mark(_) => "mark",
             EventKind::Resync { .. } => "resync",
             EventKind::Unknown(name) => name,
         }
@@ -147,6 +151,7 @@ pub fn write_line(out: &mut String, e: &EventKind) {
                 field(out, "args", a);
             }
         }
+        EventKind::Mark(m) => crate::marks::write_fields(out, m),
         EventKind::Resync { dropped } => {
             let _ = write!(out, "\tdropped={dropped}");
         }
@@ -242,6 +247,7 @@ fn parse_fields(line: &str) -> Result<EventKind, &'static str> {
     Ok(match name {
         "listener.opened" => EventKind::ListenerOpened(listener()?),
         "listener.closed" => EventKind::ListenerClosed(listener()?),
+        "mark" => EventKind::Mark(line.split_once('\t').and_then(|(_, m)| crate::marks::parse_line(m)).ok_or("bad mark")?),
         "resync" => EventKind::Resync { dropped: f.need("dropped", "no dropped")?.parse().map_err(|_| "bad dropped")? },
         other => EventKind::Unknown(cleaned(other)),
     })

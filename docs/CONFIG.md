@@ -217,6 +217,18 @@ retention_1m = "30d"    # this host's own retention
 retention_15m = "0"
 ```
 
+## `[custom]`
+
+The daemon records the numbers in the files of one directory as the series
+`x.<name>` (docs/METRICS.md, "Custom metrics"). Off unless `dir` is set;
+a change takes a restart.
+
+```toml
+[custom]
+dir = "~/.config/bedside/metrics.d"   # files of "name value" lines (an absolute path)
+max_age = "5m"          # a file not written for this long is ignored (20s to 1y)
+```
+
 ## `[thresholds]`
 
 `summary`'s "% of time above". Keys are series names or globs; an exact

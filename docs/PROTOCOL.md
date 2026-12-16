@@ -343,6 +343,8 @@ request with bytes left over, or too few, is answered `E` `Corrupt`.
 | `u`  | set storage | text (see "Storage settings") | `O`; over TCP always `E` `LocalOnly` |
 | `y`  | changes     | 40-byte cursor (all zero: none; see [Changes](#changes-y--y)) | `Y` |
 | `r`  | recorded names | i64 start, i64 end (Unix seconds, `end` exclusive) | `R`: the series recorded in that time, also those no longer live |
+| `m`  | marks       | i64 start, i64 end (Unix seconds, `end` exclusive) | `M`: the marks in that time (see [Marks](#marks-m-and-w--m)) |
+| `w`  | add a mark  | text, UTF-8, at most 4096 bytes | `M`: the mark as kept; over TCP always `E` `LocalOnly` |
 
 The info says which of `p` and `n` a daemon serves (`procs=…`; `sensors=1`,
 absent where the platform has no sensor readings), and whether it has
@@ -492,6 +494,45 @@ earliest journal line since, whichever is earlier. So:
 - A journal that is lost or does not read starts anew with another id:
   old cursors get `full=1`, never a wrong `from`.
 
+### Marks (`m` and `w` → `M`)
+
+A mark is a note on a time of the host's history, for a timeline: what
+happened when a graph changes. The daemon adds its own, and the user adds
+notes with `bedside mark TEXT` (`w`, on the local socket or pipe only).
+`M` is text: header lines (`t=<unix seconds>`, the daemon's clock; unknown
+keys are ignored), an empty line, then one line per mark in the order of
+their times, tab-separated `key=value` fields in any order:
+
+```
+t=1800004000
+
+t=1799990000	kind=boot
+t=1799990012	kind=start	text=bedside 0.4.0
+t=1800000100	kind=suspend	end=1800003700
+t=1800003900	kind=note	text=new kernel
+```
+
+| `kind` | what | other fields |
+|--------|------|--------------|
+| `boot` | the host booted (found at the daemon's next start) | |
+| `start` | the daemon started; not again within a minute of the same version's last one | `text`: its version |
+| `suspend` | the host was suspended, for a minute or longer; one that begins within 5 minutes of another's end goes on with that one | `end` |
+| `note` | the user's | `text` |
+
+`t` and `kind` are always there; clients ignore keys they do not know, and
+show a kind they do not know by its name. A text is one line of at most 200
+bytes, cut on a character boundary; control characters, line separators
+and characters that turn the writing direction become spaces. A `w` whose
+text has nothing else in it, or is not UTF-8, gets `E` `Corrupt`. A range
+takes every mark with any part in it; one with `end <= start` gets `E`
+`BadRange`.
+
+The daemon keeps at most 4096 marks: past that the oldest of its own go
+first, then the oldest notes. Marks older than the longest retention go
+too. Every client that may read the history may read the marks. Daemons
+with `marks` in `caps` have them; subscribers with events get each new one
+as `ev=mark`.
+
 ### Events (`s` with flag 1 → `H`)
 
 Clients that would otherwise poll `t` for what changed subscribe with flag
@@ -506,7 +547,7 @@ with `E` `Corrupt`).
 
 While at least one subscriber has the flag, the daemon keeps what it last
 saw and, after each sample, says what changed since its last look: the
-listening sockets every 5 s (as for `t`). With no such subscriber none of
+listening sockets every 5 s (as for `t`), and the marks added. With no such subscriber none of
 this runs. The first subscriber starts the keeping with a look of its own,
 which sends nothing: events say what changes from the subscribe on. To
 start, a client subscribes with the flag, then asks for the state as it is
@@ -529,6 +570,7 @@ reads the rest of the frame.
 |------|------|--------|
 | `listener.opened` | a socket starts listening (one row per socket and process, as in `T`) | `proto`, `addr` and `port`, always (the kernel's socket tables have them, also for a socket whose process cannot be read); `pid`, `ppid`, `uid`, each left out on its own when not known (a socket's `uid` may be known without its process); `name` (empty when not known); `args` where `[api] proc_args` allows |
 | `listener.closed` | it stops | as `listener.opened` |
+| `mark` | a [mark](#marks-m-and-w--m) was added, or the last suspend went on | `t`, `kind`, and `end` and `text` where it has them, as in `M`; a suspend that went on has the `t` it had, and a later `end` |
 | `resync` | this subscriber lost events (below) | `dropped`: how many |
 
 ```
@@ -877,6 +919,7 @@ is included. Unknown names yield a series with scale 0 and no data.
 | `H`  | events | text (see [Events](#events-s-with-flag-1--h)); not an answer: only on a subscription with flag 1 |
 | `Y`  | changes | text (see [Changes](#changes-y--y)) |
 | `R`  | recorded names | u16 n, n × str16 name. The directory lists the series of now; these have data around the range asked for (whole chunk files are looked at, so a name may come from a little outside it). Series of features bedside no longer has (`ag.*`, `tok.*`, `ses`, `ses.*`, `lim.*`) are left out |
+| `M`  | marks | text (see [Marks](#marks-m-and-w--m)) |
 | `A`  | hello answer | u32 version, u8 mode (0: nothing more needed, 2: authenticate), 32-byte nonce with mode 2 |
 | `X`  | key exchange | 48-byte Noise message; then records (see Encryption) |
 | `E`  | error | text (error name) |
@@ -992,7 +1035,7 @@ as a generic error:
 | `procs` | `cpu,mem,disk,energy` | the daemon answers `p`; the sort keys it supports |
 | `sensors` | `1` | the daemon answers `n` |
 | `storage_cfg` | `1` | the daemon answers `v` and `u` on its local socket (absent from daemons built without storage) |
-| `caps` | `changes,events,names` | protocol features beyond the requests of version 4, comma-separated, in any order: `events` (it pushes events, `s` with flag 1 → `H`: [Events](#events-s-with-flag-1--h)), `changes` (it answers `y`: [Changes](#changes-y--y)), `names` (it answers `r`). Later versions may add names; a client ignores those it does not know. Absent or without a name: the daemon has none of them |
+| `caps` | `changes,events,names,marks` | protocol features beyond the requests of version 4, comma-separated, in any order: `events` (it pushes events, `s` with flag 1 → `H`: [Events](#events-s-with-flag-1--h)), `changes` (it answers `y`: [Changes](#changes-y--y)), `names` (it answers `r`), `marks` (it answers `m` and `w`: [Marks](#marks-m-and-w--m)). Later versions may add names; a client ignores those it does not know. Absent or without a name: the daemon has none of them |
 | `storage` | `memory` | only from a daemon built without storage: it keeps its history in memory, and sends no `store.*` |
 | `history` | `3600` | with `storage=memory`: seconds of history it keeps |
 | `tz` | `Europe/Berlin` | the machine's time zone, its IANA name (absent when the machine names none, as with `TZ` set to a rule) |
@@ -1126,6 +1169,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `wifi.rssi`, `wifi.noise` | dBm | 1 | Wi-Fi signal and noise (macOS: `macos-helper` when active, else unprivileged CoreWLAN fallback, every 10 s; Linux `/proc/net/wireless`, first associated interface; Windows `wlanapi.dll` `wifi.rssi` every 10 s via location-free `wlan_intf_opcode_realtime_connection_quality`, `wlan_intf_opcode_rssi`, or signal-quality mapping) |
 | `wifi.rate` | Mb/s | 10 | Wi-Fi link rate (macOS: `macos-helper` when active, else unprivileged CoreWLAN fallback; Windows `wlanapi.dll` `ulTxRate`/`ulRxRate`, every 10 s) |
 | `thermal` | | 1 | macOS thermal pressure (0 nominal .. 4) |
+| `x.<name>` | | 100 | custom metrics: the numbers in the files of `[custom] dir`, every 10 s (docs/METRICS.md, "Custom metrics") |
 | `procs` | | 1 | every 30 s (Windows: every 5 s) |
 
 A series with a rate of its own is either repeated in every sample in

@@ -27,6 +27,10 @@ bedside summary --since 7d [--until T] [--metrics a,b] [--json] [--tz Z]
                                                   kWh, cost, idle floor and its yearly cost,
                                                   cpu/load1/mem.used by local hour of day
 bedside ports [--json] [--env A,B]                listening TCP and UDP sockets and their processes
+bedside mark TEXT                                 keep TEXT as a note on now, with the history
+bedside marks [--since 7d] [--until T] [--json] [--tz Z]
+                                                  those notes, and the boots, suspends and
+                                                  daemon starts
 bedside export --since 2h [--until T] [--step 1m] [--metrics a,b] [--wall] [--tz Z]
        [--csv | --json | --ndjson]                  the recorded series (CSV unless asked)
 bedside export --prom [--metrics a,b] [--wall]    the newest values as Prometheus text
@@ -57,7 +61,7 @@ The man page: `bedside man > ~/.local/share/man/man1/bedside.1`.
 Every command except `import-btop`, `macos-helper`, `completions` and
 `man` also accepts
 `--config PATH`, `--data DIR` and `--socket PATH`. The TUI, `show`, `tail`,
-`summary`, `ports` and `export`
+`summary`, `ports`, `marks` and `export`
 also take `--host NAME|ADDR` (a `[hosts]` name or an address) and `--token
 file:PATH|env:VAR` (the token for that `--host`, else its `[hosts]`
 entry's).
@@ -130,15 +134,18 @@ the line also says how much the time above can be at most: the time in
 buckets whose maximum was above. A bucket is a whole number of the stored
 tier's slots (docs/STORAGE.md), so energy and cost do not depend on the
 tier. `summary --metrics` picks the series shown; the coverage and the
-energy stay those of the machine.
+energy stay those of the machine. Series are those recorded in the time
+asked for, also of a disk or GPU that is gone now (from a daemon that
+cannot say what was recorded then, those it has now).
 
 ## export
 
 `export` writes a `time` column (ISO 8601 with the UTC offset, in
-the `--tz` zone) and a `unix` column, then one column per series: all the
-host records but the per-core `c.N`, or those `--metrics` names (names and
-globs, `cpu,g0.*`; `'*'` is every series). A name that is no series and
-has no data in the range is an error; a glob may match nothing.
+the `--tz` zone) and a `unix` column, then one column per series: all
+recorded in that time, also of devices gone since, but the per-core
+`c.N`, or those `--metrics` names (names and globs, `cpu,g0.*`; `'*'` is
+every series). A name that is no series and has no data in the range is
+an error; a glob may match nothing.
 `--wall` adds a `wall_w` column, the estimated power at the wall.
 
 `--step` averages the samples into buckets of that size. One export
@@ -228,6 +235,14 @@ in a loop:
 - `bedside export --since 2h --metrics 'cpu,cpu.max,stall.*' --csv`: the
   raw series of a window, for a closer look at one incident (`--since` and
   `--until` take local times such as `"2026-12-08 13:40"`).
+- `bedside mark "new kernel"`: a note on this moment, so that a later look
+  at the history says what changed then. The local daemon keeps it (one
+  line, at most 200 bytes) as long as the longest `[retention]`.
+- `bedside marks --since 7d`: those notes, with the marks the daemon makes
+  itself: the machine's boots, suspends of a minute or longer, and the
+  daemon's own starts. Without a daemon it reads the file. `--json`:
+  `{"host", "marks": [{"t", "end", "kind", "text"}]}` (`end` is null except
+  for a suspend).
 - `bedside ports`: what listens on the host (each listening TCP socket and
   bound UDP socket, with its process and command line), from the daemon
   or, with none running, read in place; no `lsof` or `ss` needed. Other

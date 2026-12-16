@@ -33,7 +33,8 @@ fn val(k: usize, t: i64) -> i32 {
     }
 }
 
-const NAMES: [(&str, u32); 2] = [("cpu", 10), ("mem.total", 1)];
+/// (the last is of a feature bedside no longer has)
+const NAMES: [(&str, u32); 3] = [("cpu", 10), ("mem.total", 1), ("tok.cost", 1)];
 
 /// Write the source's 1m and 15m tiers for `[from, to)` (whole minutes).
 fn seed(root: &Path, from: i64, to: i64) {
@@ -408,6 +409,30 @@ fn retention_and_the_budget_remove_the_oldest_files_but_never_a_tiers_newest() {
     o.targets[0].m15_retention = 0;
     enforce(&o, now);
     assert!(store::list_chunks(&o.dir.join("src").join("15m")).is_empty());
+}
+
+/// This machine's clock jumps ahead by a year: the copies stay until a day
+/// of history is stored at the new time.
+#[test]
+fn a_jump_of_the_clock_does_not_expire_the_copies() {
+    let td = TmpDir::new("coll-jump");
+    let src = Source::start(&td.0, T0 + 20 * 86400);
+    seed(&src.root, T0, T0 + 20 * 86400);
+    let mut o = opts(&td.0, &src);
+    o.catchup = 30 * 86400;
+    o.targets[0].m1_retention = 30 * 86400;
+    round(&o, never)[0].as_ref().unwrap();
+    let m1 = o.dir.join("src").join("1m");
+    assert!(!copy_of(&o).names().iter().any(|n| n == "tok.cost"), "a removed feature's series is not pulled");
+    let late = T0 + 385 * 86400;
+    let e = enforce(&o, late);
+    assert_eq!((e.files, store::list_chunks(&m1).len()), (0, 20));
+    assert!(e.doubted > 360 * 86400, "{e:?}");
+    // another host's copy of that day confirms the time for all
+    seed(&o.dir.join("other"), late - 86400, late);
+    let e = enforce(&o, late);
+    assert_eq!(e.doubted, 0);
+    assert!(store::list_chunks(&m1).is_empty());
 }
 
 /// A host whose clock is wrong is refused, and says so; a cursor saved

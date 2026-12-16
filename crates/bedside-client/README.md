@@ -64,11 +64,21 @@ value and upper bound), from daemons whose info has `sensors=1`
 says whether there were more). `reload()` reloads the daemon's config file
 (local socket only).
 
+`Client::recorded_names(start, end)` names the series recorded in a time
+range, also those of a disk or GPU that is gone now (a subscription's
+directory has only the series of now), from daemons whose info says
+`Info::serves_names()`.
+
+`Client::marks(start, end)` returns the marks in a time range: the host's
+boots and suspends, the daemon's starts and the user's notes, for the
+timeline of a graph; `add_mark(text)` adds a note on now (local socket
+only). Daemons that keep marks say `Info::serves_marks()`.
+
 Every request of the protocol has its typed method, the same on a
-`Client` and a `Subscription`: `info`, `history`, `history_range`,
+`Client` and a `Subscription`: `info`, `history`, `history_range`, `recorded_names`,
 `processes`, `processes_by_pid` (and their `_report`s), `sensors`,
 `sensors_at_most`, `listening`, `listening_report`, `listening_with`,
-`storage`, `set_storage`, `reload` and `changes`. `request(frame, want)` sends a
+`storage`, `set_storage`, `reload`, `changes`, `marks` and `add_mark`. `request(frame, want)` sends a
 frame built by hand (a test's malformed one, say): every `proto`
 function named `*_frame` writes that whole frame (length, type,
 payload): pass its output to `request` as it is, never wrapped again;
@@ -94,7 +104,7 @@ answer is skipped).
 
 `Client::subscribe_events()` subscribes as `subscribe()` does, and the
 daemon also pushes events as they happen, so a client need not poll for
-them: sockets starting and stopping to listen.
+them: sockets starting and stopping to listen, and new marks.
 `Subscription::drain_events()` takes those that have arrived without
 waiting (a `Drained`: the events, the lines that did not read, and how
 many of each were lost); `next_event(timeout)` waits

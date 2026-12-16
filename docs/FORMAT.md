@@ -371,6 +371,27 @@ a new id and removes the file (retrying at later writes while that fails),
 so that no cursor is followed across the gap after a restart. The file is
 never needed to read the data.
 
+## Marks (`marks`)
+
+Notes on times of the history ([PROTOCOL.md](PROTOCOL.md#marks-m-and-w--m),
+src/marks.rs): a header line `bedside marks 1`, then one line per mark, as
+in an `M` answer:
+
+```
+bedside marks 1
+t=1799990000	kind=boot
+t=1800000100	kind=suspend	end=1800003700
+t=1800003900	kind=note	text=new kernel
+```
+
+A new mark is a line appended and synced, so the lines may be out of order;
+the daemon rewrites the file (atomically) when marks expire, when there are
+more than 4096, and when a suspend goes on. Marks expire with the longest
+`[retention]`; the size budgets do not count them (the file stays under
+about 1 MB). Lines that do not read are skipped. A file with another header
+is left alone, and the daemon then keeps its marks in memory, as a daemon
+built without storage always does.
+
 ## Size
 
 Measured sizes are in [the Rust port's DEV-NOTES](https://github.com/theontho/bedside-testlangs/blob/main/testlangs/rust/docs/DEV-NOTES.md#storage-size). The

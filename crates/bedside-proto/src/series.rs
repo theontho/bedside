@@ -458,6 +458,8 @@ pub fn unit(name: &str) -> Option<&'static str> {
             "iused" | "itotal" => "",
             _ => "MiB",
         },
+        // custom metrics: whatever their file holds
+        "x" => "",
         _ if is_gpu_prefix(head) => match rest {
             "u" | "mu" | "enc" | "dec" | "fan" => "%",
             "mem" | "memt" | "vram" | "vramt" | "gtt" | "gttt" => "MiB",
@@ -488,6 +490,7 @@ mod tests {
     #[test]
     fn units_all_protocol_series() {
         for (n, u) in [
+            ("x.room.temp", ""),
             // CPU
             (CPU, "%"),
             (CPU_USR, "%"),

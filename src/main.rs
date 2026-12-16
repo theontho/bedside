@@ -19,6 +19,7 @@ mod collect;
 mod collector;
 mod completions;
 mod config;
+mod custom;
 mod daemon;
 #[cfg(feature = "storage")]
 mod db;
@@ -34,6 +35,7 @@ mod listening;
 mod live;
 mod machineid;
 mod macos_helper;
+mod marks;
 mod procgpu;
 mod procs;
 mod proto;
@@ -93,6 +95,10 @@ usage: bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (default); -
        bedside ports [--json] [--env A,B]                 listening TCP and UDP sockets and their
                                                        processes (no daemon: read here); --env:
                                                        those environment variables (local only)
+       bedside mark TEXT                                  keep TEXT as a note on now, with the history
+       bedside marks [--since 7d] [--until T] [--json] [--tz ZONE]
+                                                       those notes, and the boots, suspends and
+                                                       daemon starts
        bedside export --since 2h [--until T] [--step S] [--metrics a,b] [--wall] [--tz ZONE]
               [--csv | --json | --ndjson]              the recorded series (CSV unless asked)
        bedside export --prom [--metrics a,b] [--wall]     the newest values as Prometheus text
@@ -113,8 +119,8 @@ usage: bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (default); -
 
 bedside COMMAND --help shows one command and its options; -- ends the options.
 Every command but import-btop, macos-helper, completions and man takes --config PATH, --data DIR
-and --socket PATH; the TUI, show, tail, summary, ports and export
-also take --host NAME|ADDR and --token. --since and --until take 30m, 12h, 7d,
+and --socket PATH; the TUI, show, tail, summary, ports, marks and
+export also take --host NAME|ADDR and --token. --since and --until take 30m, 12h, 7d,
 2w, 3mo, 1y or a local time (2026-12-01, \"2026-12-01 08:00\"). --tz takes
 local (this machine's zone, the default), host (the host's), UTC, an IANA name
 (Asia/Kolkata) or an offset (+05:30).
@@ -255,6 +261,8 @@ const COMMANDS: &[Cmd] = &[
     cmd("tail", true, &["--interval", "-n", "--ndjson"], 0),
     cmd("summary", true, &["--interval", "--since", "--until", "--metrics", "--json", "--tz"], 0),
     cmd("ports", true, &["--json", "--env"], 0),
+    cmd("mark", false, &[], 1),
+    cmd("marks", true, &["--since", "--until", "--json", "--tz"], 0),
     cmd("export", true, &["--interval", "--since", "--until", "--step", "--metrics", "--wall", "--csv", "--json", "--ndjson", "--prom", "--tz"], 0),
     cmd("fsck", false, &["--repair"], 0),
     cmd("connect", false, &["--stdio"], 0),
@@ -594,7 +602,7 @@ fn main() {
         }
     }
     // the zone days and times are shown in (`--tz`, else the config's `tz`)
-    if matches!(cmd, "tui" | "summary" | "export") {
+    if matches!(cmd, "tui" | "summary" | "export" | "marks") {
         let spec = args.opt("--tz").unwrap_or(&cfg.tz);
         match tz::View::parse(spec) {
             Ok(v) => tz::set_view(v),
@@ -693,6 +701,8 @@ fn main() {
         ),
         "summary" => report::summary(&cfg, host, args.opt("--since"), args.opt("--until"), args.opt("--metrics"), args.flag("--json")),
         "ports" => report::ports(&cfg, host, args.flag("--json"), args.opt("--env")),
+        "mark" => report::add_mark(&cfg, pos.get(1).map(String::as_str)),
+        "marks" => report::marks(&cfg, host, args.opt("--since"), args.opt("--until"), args.flag("--json")),
         "export" => {
             let format = if args.flag("--json") {
                 report::Format::Json
@@ -854,6 +864,8 @@ mod tests {
             "export --since 2h --until 2026-12-08T13:40 --step 1m --metrics a,b --wall --csv",
             "export --host box --token file:/k --metrics cpu --csv --since 5m",
             "export --socket S --metrics cpu --csv --since 5m",
+            "mark upgraded",
+            "marks --since 24h --json --host nas",
             "fsck",
             "fsck --repair",
             "connect --stdio",

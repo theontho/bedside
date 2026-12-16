@@ -336,12 +336,16 @@ mod imp {
     }
 
     const RECONNECT_NS: u64 = 10_000_000_000;
+    /// The longest wait before a helper that does not answer is asked again.
+    const HUNG_MAX_NS: u64 = 600_000_000_000;
 
     /// Persistent reconnecting client for the optional macOS helper.
     pub struct Client {
         path: String,
         stream: Option<UnixStream>,
         last_try_ns: u64,
+        /// how long after `last_try_ns` to connect again
+        wait_ns: u64,
         active: bool,
         buf: Vec<u8>,
         /// a helper of another version was logged (once)
@@ -350,7 +354,7 @@ mod imp {
 
     impl Client {
         pub fn new(path: String) -> Self {
-            Client { path, stream: None, last_try_ns: 0, active: false, buf: Vec::with_capacity(64 * 1024), version_logged: false }
+            Client { path, stream: None, last_try_ns: 0, wait_ns: RECONNECT_NS, active: false, buf: Vec::with_capacity(64 * 1024), version_logged: false }
         }
 
         pub fn default_path() -> Self {
@@ -364,7 +368,7 @@ mod imp {
         fn ensure_conn(&mut self, timeout_ms: u64) -> bool {
             if self.stream.is_none() {
                 let now = sys::mono_ns();
-                if self.last_try_ns != 0 && now.saturating_sub(self.last_try_ns) < RECONNECT_NS {
+                if self.last_try_ns != 0 && now.saturating_sub(self.last_try_ns) < self.wait_ns {
                     return false;
                 }
                 self.last_try_ns = now;
@@ -375,7 +379,10 @@ mod imp {
                 // version (installed by another bedside) is not used
                 match helper_version(&mut s, timeout_ms) {
                     // no answer in time: try again later
-                    Err(()) => return false,
+                    Err(()) => {
+                        self.hung();
+                        return false;
+                    }
                     Ok(Some(HELPER_VERSION)) => {}
                     Ok(v) => {
                         if !self.version_logged {
@@ -400,6 +407,16 @@ mod imp {
             } else {
                 false
             }
+        }
+
+        /// The helper did not answer in time: each time this happens it is
+        /// left alone for twice as long, as the caller waits on the sampling
+        /// thread.
+        fn hung(&mut self) {
+            self.stream = None;
+            self.active = false;
+            self.last_try_ns = sys::mono_ns();
+            self.wait_ns = (self.wait_ns * 2).min(HUNG_MAX_NS);
         }
 
         /// Send one request line and read response lines up to the empty line `\n\n`
@@ -430,8 +447,7 @@ mod imp {
                 let until = sys::mono_ns() + 2 * timeout_ms * 1_000_000;
                 let ok = loop {
                     if sys::mono_ns() >= until {
-                        self.stream = None;
-                        self.active = false;
+                        self.hung();
                         return None;
                     }
                     match s.read(&mut tmp) {
@@ -446,11 +462,17 @@ mod imp {
                             }
                         }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        // silence: asking again would only double the wait
+                        Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                            self.hung();
+                            return None;
+                        }
                         Err(_) => break false,
                     }
                 };
                 if ok {
                     self.active = true;
+                    self.wait_ns = RECONNECT_NS;
                     return Some(String::from_utf8_lossy(&self.buf).into_owned());
                 }
                 self.stream = None;
@@ -1273,6 +1295,37 @@ BLUETOOTH
         assert!(!cl.is_active());
         assert!(t.elapsed() < std::time::Duration::from_secs(4), "{:?}", t.elapsed());
         let _ = h.join();
+    }
+
+    /// A helper that stops answering costs one timeout, not two, and is then
+    /// asked again after longer and longer waits.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_silent_helper_is_left_alone() {
+        use std::io::{Read as _, Write as _};
+        let dir = crate::store::TmpDir::new("hlps");
+        let sock = dir.0.join("h.sock");
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let h = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut b = [0u8; 16];
+            let _ = c.read(&mut b);
+            let _ = c.write_all(format!("ok {HELPER_VERSION}\n\n").as_bytes());
+            // the request, then nothing until the client hangs up
+            while c.read(&mut b).is_ok_and(|n| n > 0) {}
+            l
+        });
+        let mut cl = Client::new(sock.to_string_lossy().into_owned());
+        let t = std::time::Instant::now();
+        assert_eq!(cl.procs(), None);
+        assert!(t.elapsed() < std::time::Duration::from_millis(750), "{:?}", t.elapsed());
+        let _l = h.join().unwrap();
+        // the listener is still there and would take the connection
+        let t = std::time::Instant::now();
+        for _ in 0..50 {
+            assert_eq!(cl.procs(), None);
+        }
+        assert!(t.elapsed() < std::time::Duration::from_millis(300), "{:?}", t.elapsed());
     }
 
     /// Root runs the helper only from where nobody else can put another

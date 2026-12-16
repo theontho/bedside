@@ -38,6 +38,8 @@ pub struct Source<'a> {
     /// its tiers, or a host's copy in the collector's store
     root: std::path::PathBuf,
     tiers: store::Tiers,
+    /// the daemon's address and token ("" without one)
+    at: (&'a str, &'a str),
 }
 
 /// A daemon's info text without control characters: its values reach the
@@ -63,17 +65,42 @@ fn host_of<'a>(cfg: &'a Config, host: Option<&'a str>) -> (&'a str, &'a str) {
 }
 
 impl<'a> Source<'a> {
-    /// The daemon at `addr`, over the new connection `cn`.
-    fn from_daemon(cfg: &'a Config, addr: &str, token: &str, mut cn: Conn) -> io::Result<Source<'a>> {
+    /// The daemon at `at`, over the new connection `cn`: its info, and no
+    /// names yet.
+    fn from_daemon(cfg: &'a Config, at: (&'a str, &'a str), mut cn: Conn) -> io::Result<Source<'a>> {
         let mut b = Vec::new();
         proto::empty_frame(&mut b, proto::req::INFO);
-        proto::empty_frame(&mut b, proto::req::SUBSCRIBE);
         cn.send(&b)?;
         let info = clean_info(&String::from_utf8_lossy(&cn.await_frame(resp::INFO, proto::ms(5000))?));
+        let mut s = Source {
+            cfg,
+            conn: Some(cn),
+            #[cfg(feature = "storage")]
+            wal: None,
+            info,
+            names: Vec::new(),
+            interval: 1,
+            label: String::new(),
+            root: cfg.data_dir.clone(),
+            tiers: cfg.tiers,
+            at,
+        };
+        s.interval = remote_interval(s.num("interval"));
+        s.label = s.get("host").unwrap_or(at.0).to_string();
+        Ok(s)
+    }
+
+    /// Make `names` the series the daemon has now, its directory (without
+    /// a daemon they are those of the newest files already).
+    fn list_live(&mut self) -> io::Result<()> {
+        let Some(mut cn) = self.conn.take() else { return Ok(()) };
+        let mut b = Vec::new();
+        proto::empty_frame(&mut b, proto::req::SUBSCRIBE);
+        cn.send(&b)?;
         let dir = cn.await_frame(resp::DIRECTORY, proto::ms(5000))?;
         // reconnect without the live subscription
         drop(cn);
-        let cn = crate::auth::open(addr, token, 5000)?;
+        self.conn = Some(crate::auth::open(self.at.0, self.at.1, 5000)?);
         let mut r = crate::codec::Reader::new(&dir);
         let corrupt = |_| io::Error::from(crate::codec::Corrupt);
         r.u32le().map_err(corrupt)?;
@@ -83,21 +110,40 @@ impl<'a> Source<'a> {
             names.push(proto::read_str16(&mut r).map_err(corrupt)?.to_string());
             r.u32le().map_err(corrupt)?;
         }
-        let mut s = Source {
-            cfg,
-            conn: Some(cn),
-            #[cfg(feature = "storage")]
-            wal: None,
-            info,
-            names: clean_names(names),
-            interval: 1,
-            label: String::new(),
-            root: cfg.data_dir.clone(),
-            tiers: cfg.tiers,
+        self.names = clean_names(names);
+        Ok(())
+    }
+
+    /// Make `names` the series recorded in `[start, end)`, those of devices
+    /// since removed included. Where nothing was recorded, and from a
+    /// daemon that cannot tell, they are those there are now.
+    fn list_recorded(&mut self, start: i64, end: i64) -> io::Result<()> {
+        let can_tell = proto::info::Info::parse(self.info.as_bytes()).serves_names();
+        let names = match &mut self.conn {
+            Some(cn) if can_tell => {
+                let mut b = Vec::new();
+                proto::names_request_frame(&mut b, start, end);
+                cn.send(&b)?;
+                let p = cn.await_frame(resp::NAMES, proto::ms(60_000))?;
+                proto::decode_names(&p).map_err(|_| io::Error::from(crate::codec::Corrupt))?
+            }
+            Some(_) => Vec::new(),
+            None => self.recorded_in_files(start, end),
         };
-        s.interval = remote_interval(s.num("interval"));
-        s.label = s.get("host").unwrap_or(addr).to_string();
-        Ok(s)
+        let names = clean_names(names);
+        if names.is_empty() {
+            return self.list_live();
+        }
+        self.names = names;
+        Ok(())
+    }
+
+    fn recorded_in_files(&mut self, start: i64, end: i64) -> Vec<String> {
+        #[cfg(feature = "storage")]
+        if let Some((db, reg)) = &mut self.wal {
+            return db.names_in(reg, start, end);
+        }
+        store::names_in(&self.root, &self.tiers, start, end, sys::now(), std::iter::empty())
     }
 
     /// The daemon of `open`, and only it: no fallback to files or a copy,
@@ -105,13 +151,25 @@ impl<'a> Source<'a> {
     pub fn reconnect(cfg: &'a Config, host: Option<&'a str>) -> Result<Source<'a>, proto::ConnError> {
         let (addr, token) = host_of(cfg, host);
         let cn = crate::auth::open(addr, token, 5000)?;
-        Ok(Self::from_daemon(cfg, addr, token, cn)?)
+        let mut s = Self::from_daemon(cfg, (addr, token), cn)?;
+        s.list_live()?;
+        Ok(s)
     }
 
+    /// The history of `host` (None: this machine), with the series it has
+    /// now as `names`.
     pub fn open(cfg: &'a Config, host: Option<&'a str>) -> io::Result<Source<'a>> {
+        let mut s = Self::open_unlisted(cfg, host)?;
+        s.list_live()?;
+        Ok(s)
+    }
+
+    /// [`Source::open`], leaving a daemon's `names` to
+    /// [`Source::list_recorded`].
+    fn open_unlisted(cfg: &'a Config, host: Option<&'a str>) -> io::Result<Source<'a>> {
         let (addr, token) = host_of(cfg, host);
         match crate::auth::open(addr, token, 5000) {
-            Ok(cn) => Self::from_daemon(cfg, addr, token, cn),
+            Ok(cn) => Self::from_daemon(cfg, (addr, token), cn),
             Err(e) => {
                 if let proto::ConnError::Auth(m) = &e {
                     elog!("{addr}: auth failed: {}", proto::why(m));
@@ -148,6 +206,7 @@ impl<'a> Source<'a> {
                     label: format!("{} (files, no daemon)", sys::hostname()),
                     root: cfg.data_dir.clone(),
                     tiers: store::held_tiers(&cfg.data_dir, &cfg.tiers, sys::now()),
+                    at: ("", ""),
                 })
             }
         }
@@ -180,6 +239,7 @@ impl<'a> Source<'a> {
             tiers: c.tiers(now),
             root: c.dir,
             info,
+            at: ("", ""),
         })
     }
 
@@ -284,8 +344,8 @@ impl<'a> Source<'a> {
     }
 
     /// `--metrics LIST`: the series it names ([`expand_metrics`]). A name
-    /// the host does not list now may have history (a device since
-    /// removed); one with no data in the range either is an error, and a
+    /// that is not listed may have history (a device since removed, on a
+    /// daemon that lists only those of now); one with no data in the range either is an error, and a
     /// glob that matches nothing is said on stderr.
     fn metrics(&mut self, list: &str, start: i64, end: i64) -> io::Result<Vec<String>> {
         for item in list.split(',').map(str::trim).filter(|n| crate::series::is_glob(n)) {
@@ -922,8 +982,9 @@ struct Summary {
 }
 
 pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, until: Option<&str>, metrics: Option<&str>, as_json: bool) -> io::Result<()> {
-    let mut src = Source::open(cfg, host)?;
+    let mut src = Source::open_unlisted(cfg, host)?;
     let (start, end) = range_in(since, "7d", until, &src.zone())?;
+    src.list_recorded(start, end)?;
     let names = metrics.map(|m| src.metrics(m, start, end)).transpose()?;
     let s = compute_summary(&mut src, &cfg.thresholds, names, start, end)?;
     write_out(&if as_json { summary_json(&s, &cfg.thresholds) } else { summary_text(&s) })
@@ -1394,12 +1455,14 @@ pub fn export(cfg: &Config, host: Option<&str>, a: ExportArgs) -> io::Result<()>
     if a.format == Format::Prom && (a.since.is_some() || a.until.is_some() || a.step.is_some()) {
         return Err(bad_args("--prom writes the newest values: --since, --until and --step do not apply".into()));
     }
-    let mut src = Source::open(cfg, host)?;
+    let mut src = Source::open_unlisted(cfg, host)?;
     if a.format == Format::Prom {
+        src.list_live()?;
         let text = prometheus(&mut src, a.metrics, a.wall, sys::now())?;
         return write_out(&text);
     }
     let (start_raw, end) = range_in(a.since, "1d", a.until, &src.zone())?;
+    src.list_recorded(start_raw, end)?;
     let names = match a.metrics {
         Some(m) => src.metrics(m, start_raw, end)?,
         None => src.names.iter().filter(|n| wanted(n)).cloned().collect(),
@@ -1696,6 +1759,78 @@ fn prometheus(src: &mut Source, metrics: Option<&str>, with_wall: bool, now: i64
 }
 
 // ---------------------------------------------------------------- ports
+
+/// `bedside mark TEXT`: a note on now, kept by the local daemon (`w`).
+pub fn add_mark(cfg: &Config, text: Option<&str>) -> io::Result<()> {
+    let text = proto::marks::clean_text(text.unwrap_or(""));
+    if text.is_empty() {
+        return Err(bad_args("mark: say what to note (bedside mark \"new kernel\")".into()));
+    }
+    let mut src = Source::open_unlisted(cfg, None)?;
+    let Some(cn) = &mut src.conn else {
+        elog!("no daemon at {}: it keeps the marks", cfg.socket);
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "NoDaemon"));
+    };
+    let mut b = Vec::new();
+    proto::marks::add_frame(&mut b, &text);
+    cn.send(&b)?;
+    let got = proto::marks::parse(&cn.await_frame(resp::MARKS, proto::ms(5000))?)?;
+    write_out(&marks_text(&got.marks, &src.zone()))
+}
+
+/// `bedside marks`: the marks of a time range, from the daemon (`m`) or,
+/// when none runs here, from its file.
+pub fn marks(cfg: &Config, host: Option<&str>, since: Option<&str>, until: Option<&str>, as_json: bool) -> io::Result<()> {
+    let mut src = Source::open_unlisted(cfg, host)?;
+    let zone = src.zone();
+    let (start, mut end) = range_in(since, "7d", until, &zone)?;
+    if until.is_none() {
+        // one made this second, or by a clock a little ahead
+        end = end.saturating_add(60);
+    }
+    let list = if let Some(cn) = &mut src.conn {
+        let mut b = Vec::new();
+        proto::marks::request_frame(&mut b, start, end);
+        cn.send(&b)?;
+        proto::marks::parse(&cn.await_frame(resp::MARKS, proto::ms(5000))?)?.marks
+    } else if host.is_some() {
+        elog!("the collector's copy of a host has no marks");
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "NoDaemon"));
+    } else {
+        src.files_readable()?;
+        match crate::marks::read(&cfg.data_dir.join(crate::marks::FILE)) {
+            Ok((l, _)) => l.into_iter().filter(|m| m.overlaps(start, end)).collect(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        }
+    };
+    write_out(&if as_json { marks_json(&src.label, &list) } else { marks_text(&list, &zone) })
+}
+
+fn marks_text(list: &[proto::marks::Mark], z: &Zone) -> String {
+    let mut o = String::new();
+    for m in list {
+        let span = m.end.map_or(String::new(), |e| format!("until {} ", fmt_in(z, e)));
+        let _ = writeln!(o, "{}", format!("{}  {:<8} {span}{}", fmt_in(z, m.t), m.kind.name(), m.text).trim_end());
+    }
+    o
+}
+
+fn marks_json(host: &str, list: &[proto::marks::Mark]) -> String {
+    let mut o = String::from("{\"host\":");
+    json::write_str(&mut o, host);
+    o.push_str(",\"marks\":[");
+    for (i, m) in list.iter().enumerate() {
+        let end = m.end.map_or("null".to_string(), |e| e.to_string());
+        let _ = write!(o, "{}{{\"t\":{},\"end\":{end},\"kind\":", if i > 0 { "," } else { "" }, m.t);
+        json::write_str(&mut o, m.kind.name());
+        o.push_str(",\"text\":");
+        json::write_str(&mut o, &m.text);
+        o.push('}');
+    }
+    o.push_str("]}\n");
+    o
+}
 
 /// `bedside ports`: the listening TCP and UDP sockets and their processes,
 /// from the daemon (`t`), or read here when no daemon runs; with `env`
@@ -2373,6 +2508,87 @@ mod tests {
         src.names.retain(|n| n != "load1");
         assert_eq!(src.metrics("load1", a, b).unwrap(), ["load1"], "a device since removed");
         assert!(src.metrics("load1", a - 7200, a - 3600).is_err());
+    }
+
+    /// A disk that was removed days ago is in no list of now, but in the
+    /// reports of the time it was there, by glob and by default.
+    #[cfg(feature = "storage")]
+    #[test]
+    fn a_removed_device_is_listed_for_its_time() {
+        let data = crate::store::TmpDir::new("report-gone");
+        let cfg = local_cfg(&data.0);
+        let now = sys::now();
+        let t0 = now - now.rem_euclid(3600) - 20 * 3600;
+        let mut scratch = crate::codec::Scratch::new();
+        let vals = vec![5i64; 3600];
+        let dir = store::tier_dir(&data.0, "raw");
+        sys::mkdirp(&dir).unwrap();
+        for h in 0..20 {
+            let names = if h < 10 { &["cpu", "d.old.u", "tok.cost"][..] } else { &["cpu"][..] };
+            let series = names.iter().map(|n| store::OwnedSeries { name: n.to_string(), scale: 1, vals: vals.clone() }).collect();
+            let hour = store::Hour { start: t0 + h * 3600, interval: 1, series };
+            std::fs::write(dir.join(store::chunk_name(hour.start)), hour.encode(&mut scratch).unwrap()).unwrap();
+        }
+        assert_eq!(Source::open(&cfg, None).unwrap().names, ["cpu"]);
+        let mut src = Source::open_unlisted(&cfg, None).unwrap();
+        src.list_recorded(t0 + 3600, now).unwrap();
+        assert_eq!(src.names, ["cpu", "d.old.u"]);
+        assert_eq!(src.metrics("d.*", t0 + 3600, now).unwrap(), ["d.old.u"]);
+        let s = compute_summary(&mut src, &[], None, t0 + 3600, now).unwrap();
+        assert_eq!(s.stats.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["cpu", "d.old.u"]);
+        // not for a time after it was gone
+        src.list_recorded(t0 + 12 * 3600, now).unwrap();
+        assert_eq!(src.names, ["cpu"]);
+        // where nothing was recorded, the names there were stay
+        src.list_recorded(t0 - 86400, t0 - 80000).unwrap();
+        assert_eq!(src.names, ["cpu"]);
+    }
+
+    /// A daemon with `names` in its caps is asked for those of the range,
+    /// on the one connection; another for its directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_daemon_names_the_series_of_the_range_if_it_can() {
+        use std::io::Read;
+        let dir = crate::store::TmpDir::new("report-names");
+        let sock = std::path::PathBuf::from(format!("/tmp/bsn-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        // the requests of each connection
+        let serve = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for info in ["host=new\nproto=4\ncaps=events,names\n", "host=old\nproto=4\n", "host=old\nproto=4\n"] {
+                let (mut c, _) = l.accept().unwrap();
+                let mut got = Vec::new();
+                loop {
+                    let mut head = [0u8; 5];
+                    if c.read_exact(&mut head).is_err() {
+                        break;
+                    }
+                    let mut p = vec![0u8; u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize - 1];
+                    c.read_exact(&mut p).unwrap();
+                    got.push(head[4] as char);
+                    let mut b = Vec::new();
+                    match head[4] {
+                        proto::auth::req::HELLO => proto::auth::challenge_frame(&mut b, proto::auth::Mode::Off, None),
+                        proto::req::INFO => proto::frame(&mut b, resp::INFO, info.as_bytes()),
+                        proto::req::NAMES => proto::names_frame(&mut b, &["cpu".into(), "d.old.u".into()]),
+                        _ => proto::frame(&mut b, resp::DIRECTORY, b"\x01\0\0\0\x01\0\x03\0cpu\x0a\0\0\0"),
+                    }
+                    c.write_all(&b).unwrap();
+                }
+                asked.push(got.into_iter().collect::<String>());
+            }
+            asked
+        });
+        let cfg = Config { socket: sock.to_string_lossy().into_owned(), ..local_cfg(&dir.0) };
+        for want in [&["cpu", "d.old.u"][..], &["cpu"][..]] {
+            let mut src = Source::open_unlisted(&cfg, None).unwrap();
+            src.list_recorded(1000, 2000).unwrap();
+            assert_eq!(src.names, want);
+        }
+        let _ = std::fs::remove_file(&sock);
+        assert_eq!(serve.join().unwrap(), ["air", "ais", "a"]);
     }
 
     #[cfg(feature = "storage")]

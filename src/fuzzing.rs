@@ -98,6 +98,12 @@ pub fn request_payload(ty: u8, payload: &[u8]) {
                 assert_eq!(b, again, "storage settings written twice");
             }
         }
+        proto::req::ADD_MARK => {
+            if let Ok(text) = proto::marks::decode_add(payload) {
+                proto::marks::add_frame(&mut b, &text);
+                assert_eq!(proto::marks::decode_add(&b[5..]), Ok(text), "a note written reads back");
+            }
+        }
         _ => {}
     }
 }
@@ -204,6 +210,14 @@ pub fn frames(data: &[u8]) {
                     assert_eq!(proto::changes::parse(s.as_bytes()), Ok(c.clone()));
                     let _ = c.history_start(0);
                 }
+            }
+            resp::MARKS => {
+                written_twice("marks", p, |p| {
+                    let m = proto::marks::parse(p).ok()?;
+                    let mut s = String::new();
+                    proto::marks::write(&mut s, m.t, &m.marks);
+                    Some(s)
+                });
             }
             resp::INFO => {
                 let i = proto::info::Info::parse(p);
@@ -718,12 +732,15 @@ fn save_marked(text: &str, old: &Config, k: usize) {
 
 /// The change journal behind `y` ([`crate::changes::fuzz_input`]): `data`
 /// as the journal file a daemon reads at start; then as a `y` payload and
-/// as a `Y` answer.
+/// as a `Y` answer. Also as its file of marks ([`crate::marks::fuzz_input`]).
 pub fn changes(data: &[u8]) {
     let dir = Scratch::new("changes");
     let path = dir.0.join(crate::changes::FILE);
     std::fs::write(&path, data).expect("scratch file");
     crate::changes::fuzz_input(&path, BASE);
+    let path = dir.0.join(crate::marks::FILE);
+    std::fs::write(&path, data).expect("scratch file");
+    crate::marks::fuzz_input(&path, BASE);
     if let Ok(c) = proto::changes::decode_request(data) {
         let mut b = Vec::new();
         proto::changes::request_frame(&mut b, &c);
@@ -866,7 +883,8 @@ mod seeds {
     }
 
     pub fn frames() -> Vec<Vec<u8>> {
-        let info = frame(resp::INFO, b"host=nas\nversion=0.4.0\nproto=4\ninterval=1\nprocs=cpu,mem\nsensors=1\nauth=required\ncaps=changes,events,names\n");
+        let info =
+            frame(resp::INFO, b"host=nas\nversion=0.4.0\nproto=4\ninterval=1\nprocs=cpu,mem\nsensors=1\nauth=required\ncaps=changes,events,names,marks\n");
         let mut dir = Vec::new();
         dir.u32le(7);
         dir.u16le(3);
@@ -1033,6 +1051,7 @@ mod seeds {
             b"bedside changes 2\nid 1\n".to_vec(),
             y[5..].to_vec(),
             changes_answer()[5..].to_vec(),
+            b"bedside marks 1\nt=1796724000\tkind=note\ttext=new kernel\nt=1796720000\tkind=suspend\tend=1796723000\nt=17967".to_vec(),
         ]
     }
 
@@ -1107,6 +1126,7 @@ mod seeds {
             ),
             // changes: the first sync, a cursor of another daemon, one cut short
             req(0, &[(b'y', vec![0; proto::changes::CURSOR_LEN]), (b'y', vec![9; proto::changes::CURSOR_LEN]), (b'y', vec![0; 39])]),
+            req(0, &[(b'm', [0i64.to_le_bytes(), (BASE + 1).to_le_bytes()].concat()), (b'm', vec![0; 16]), (b'w', b"new\tkernel".to_vec())]),
         ]
     }
 

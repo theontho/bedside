@@ -151,6 +151,8 @@ pub struct Daemon<'a> {
     reg: Registry,
     db: Db,
     col: Collector,
+    /// the series of `[custom] dir`, when it is set
+    custom: Option<crate::custom::Custom>,
     sample: Sample,
     /// milliseconds past `sample.t` of the sample (0 unless the interval
     /// is under a second)
@@ -164,6 +166,12 @@ pub struct Daemon<'a> {
     store_extra: Vec<i64>,
     /// what the store wrote into the past, for `y` (crate::changes)
     changes: crate::changes::Shared,
+    /// notes on times of the history (crate::marks)
+    marks: crate::marks::Marks,
+    /// marks no event pass has sent yet
+    new_marks: Vec<proto::events::EventKind>,
+    /// `sys::asleep_ns` at the last sample
+    asleep_ns: u64,
     listeners: Vec<Listener>,
     clients: Vec<Client>,
     socket_path: String,
@@ -245,6 +253,7 @@ impl<'a> Daemon<'a> {
         // a daemon without storage keeps nothing on disk: its journal
         // lives as long as it does
         let journal = cfg!(feature = "storage").then(|| cfg.data_dir.join(crate::changes::FILE));
+        let marks = cfg!(feature = "storage").then(|| cfg.data_dir.join(crate::marks::FILE));
         let changes = crate::changes::Journal::open(journal, sys::now()).shared();
         db.changes = Some(changes.clone());
         let (mode, tokens) = auth_setup(cfg).map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
@@ -254,12 +263,16 @@ impl<'a> Daemon<'a> {
             reg,
             db,
             col,
+            custom: None,
             sample: Sample::new(),
             sample_ms: 0,
             stored_t: i64::MIN,
             stored_have: Vec::new(),
             store_extra: Vec::new(),
             changes,
+            marks: crate::marks::Marks::open(marks),
+            new_marks: Vec::new(),
+            asleep_ns: sys::asleep_ns(),
             listeners: Vec::new(),
             clients: Vec::new(),
             socket_path: String::new(),
@@ -357,6 +370,10 @@ impl<'a> Daemon<'a> {
             s += &format!("build={b}\n");
         }
         self.col.info(&mut s);
+        // (their values are in the sensor list)
+        if self.custom.is_some() && !s.contains("\nsensors=1\n") {
+            s += "sensors=1\n";
+        }
         if let Some(p) = c.price_per_kwh {
             s += &format!("price_per_kwh={p}\ncurrency={}\n", c.currency);
         }
@@ -384,7 +401,7 @@ impl<'a> Daemon<'a> {
         // protocol features beyond the requests of version 4: pushed
         // events (`s` flag 1 → `H`), the change cursor (`y` → `Y`) and the
         // names of a time range (`r` → `R`), served by every build
-        s += &format!("caps={},{},{}\n", proto::info::CAP_CHANGES, proto::info::CAP_EVENTS, proto::info::CAP_NAMES);
+        s += &format!("caps={},{},{},{}\n", proto::info::CAP_CHANGES, proto::info::CAP_EVENTS, proto::info::CAP_NAMES, proto::info::CAP_MARKS);
         let now_ns = sys::mono_ns();
         if self.store_info.is_empty() || self.db.sealed != self.store_sealed || now_ns.saturating_sub(self.store_info_ns) >= STORE_INFO_NS {
             self.store_info.clear();
@@ -530,8 +547,13 @@ impl<'a> Daemon<'a> {
         // prime rate counters
         self.sample.reset(self.reg.count(), now);
         self.col.sample(&mut self.reg, &mut self.sample);
+        if !self.cfg.custom_dir.as_os_str().is_empty() {
+            let max_age = std::time::Duration::from_secs(self.cfg.custom_max_age.unsigned_abs());
+            self.custom = crate::custom::Custom::start(self.cfg.custom_dir.clone(), max_age);
+        }
         self.build_info();
         self.last_info_ns = sys::mono_ns();
+        self.mark_start(now);
         on_ready();
         let iv = sample_period_ns(self.cfg);
         let mut next_ns = sys::now_ns().div_euclid(iv) * iv + iv;
@@ -598,10 +620,31 @@ impl<'a> Daemon<'a> {
         Ok(())
     }
 
+    /// The marks of this start, and of the host's boot when no daemon has
+    /// made one since.
+    fn mark_start(&mut self, now: i64) {
+        use std::time::UNIX_EPOCH;
+        let boot = proto::info::Info::parse(&self.info).boot().and_then(|b| b.duration_since(UNIX_EPOCH).ok());
+        let boot = boot.and_then(|b| i64::try_from(b.as_secs()).ok());
+        self.marks.started(now, boot, self.db.kept_from(), &sys::BUILD.version_text());
+    }
+
+    /// A mark when the host was suspended since the last sample: `asleep`
+    /// is `sys::asleep_ns` at this one, `t`.
+    fn mark_suspend(&mut self, t: i64, asleep: u64) {
+        let slept = asleep.saturating_sub(std::mem::replace(&mut self.asleep_ns, asleep)) / 1_000_000_000;
+        if let Some(m) = self.marks.suspended(t, slept as i64) {
+            self.new_marks.push(proto::events::EventKind::Mark(m));
+        }
+    }
+
     fn tick(&mut self, t: i64) -> io::Result<()> {
         let t0 = sys::mono_ns();
         self.sample.reset(self.reg.count(), t);
         self.col.sample(&mut self.reg, &mut self.sample);
+        if let Some(c) = &mut self.custom {
+            c.sample(&mut self.reg, &mut self.sample);
+        }
         let now = sys::mono_ns();
         // the 12-hour per-app energy ledger (macOS; once a minute)
         self.procs.tick_ledger(now);
@@ -624,11 +667,13 @@ impl<'a> Daemon<'a> {
         if self.sample.vals.len() < self.reg.count() {
             self.sample.vals.resize(self.reg.count(), MISSING);
         }
+        self.mark_suspend(t, sys::asleep_ns());
         // a store that fails does not stop what follows: the live stream,
         // events, the listeners, the token check
         let stored = self.store_sample(t);
         self.sample_ns_total += sys::mono_ns() - t0;
         self.ticks += 1;
+        self.marks.expire(self.db.kept_from());
         #[cfg(feature = "storage")]
         if sys::mono_ns().saturating_sub(self.replan_ns) >= REPLAN_NS {
             self.replan();
@@ -910,9 +955,13 @@ pub fn fuzz_records(data: &[u8]) {
         let Ok(mut ch) = init.finish(&m2) else { panic!("daemon's proof") };
         assert!(d.clients[i].sec.is_some());
         let wire = crate::fuzzing::sealed_stream(&mut ch, data, |ty| match ty {
-            proto::req::PROCS | proto::req::SENSORS | proto::req::RELOAD | proto::req::LISTENING | proto::req::SET_STORAGE | proto::req::STORAGE => {
-                proto::req::INFO
-            }
+            proto::req::PROCS
+            | proto::req::SENSORS
+            | proto::req::RELOAD
+            | proto::req::LISTENING
+            | proto::req::SET_STORAGE
+            | proto::req::STORAGE
+            | proto::req::ADD_MARK => proto::req::INFO,
             t => t,
         });
         d.clients[i].feed_sealed(&wire);
@@ -951,9 +1000,13 @@ fn fuzz_frames(rest: &[u8]) -> Option<(std::net::Ipv4Addr, Vec<u8>)> {
         // daemon decodes them
         crate::fuzzing::request_payload(ty, payload);
         let ty = match ty {
-            proto::req::PROCS | proto::req::SENSORS | proto::req::RELOAD | proto::req::LISTENING | proto::req::SET_STORAGE | proto::req::STORAGE => {
-                proto::req::INFO
-            }
+            proto::req::PROCS
+            | proto::req::SENSORS
+            | proto::req::RELOAD
+            | proto::req::LISTENING
+            | proto::req::SET_STORAGE
+            | proto::req::STORAGE
+            | proto::req::ADD_MARK => proto::req::INFO,
             t => t,
         };
         inbuf.u32le(1 + payload.len() as u32);

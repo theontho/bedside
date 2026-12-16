@@ -113,7 +113,10 @@ enforced: while all copies together are over it, the oldest file of the
 host and tier that is furthest through its retention is deleted, as
 `[budget] total` does in the store (docs/FORMAT.md); the newest file of a
 host's tier and any file whose span reaches the present are never deleted.
-When those alone are over the budget, the log says so once.
+When those alone are over the budget, the log says so once. As in the
+store, after a gap of a week or more in what all the copies hold, time
+retention goes by the time before the gap until a day of history is stored
+after it: a clock that jumped ahead does not empty the copies.
 
 To pull a host's whole history again (its past changed, say from a
 restored backup), delete its `state` file: the next round starts from the

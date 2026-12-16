@@ -196,11 +196,12 @@ impl super::Daemon<'_> {
     pub(super) fn event_pass(&mut self) {
         if !self.events_wanted() {
             self.feed = None;
+            self.new_marks.clear();
             return;
         }
         self.start_feed();
         let mut f = self.feed.take().unwrap_or_default();
-        let mut pass = Pass::new();
+        let mut pass: Pass = std::mem::take(&mut self.new_marks);
         self.look(&mut f, &mut pass);
         self.feed = Some(f);
         self.deliver(&pass);

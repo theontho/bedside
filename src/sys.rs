@@ -360,6 +360,19 @@ pub fn mono_ns() -> u64 {
     clock_ns(libc::CLOCK_MONOTONIC)
 }
 
+/// How long the machine has been suspended since it booted, in nanoseconds:
+/// a clock that goes on in suspend less one that stops.
+pub fn asleep_ns() -> u64 {
+    #[cfg(target_os = "macos")]
+    return clock_ns(libc::CLOCK_MONOTONIC_RAW).saturating_sub(clock_ns(libc::CLOCK_UPTIME_RAW));
+    #[cfg(target_os = "linux")]
+    return clock_ns(libc::CLOCK_BOOTTIME).saturating_sub(clock_ns(libc::CLOCK_MONOTONIC));
+    #[cfg(windows)]
+    return crate::win::asleep_ns();
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    0
+}
+
 /// Advise the platform allocator to return freed heap pages to the OS after
 /// releasing a large batch of cached buffers.
 #[cfg_attr(not(feature = "storage"), allow(dead_code))]

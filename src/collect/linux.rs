@@ -1834,7 +1834,7 @@ impl Linux {
     /// the slow fields every 10 s, held in between. True when one of them
     /// answered nothing.
     fn sample_nvml(&mut self, s: &mut Sample, slow_tick: bool, medium_tick: bool) -> bool {
-        let Some(nv) = &self.nv else {
+        let Some(nv) = &mut self.nv else {
             if let Some((id, file)) = &self.jetson_load
                 && let Some(percent) = jetson_percent(file)
             {
@@ -1844,7 +1844,7 @@ impl Linux {
         };
         let mut dead = false;
         for i in 0..nv.n() {
-            let mut g = nv.read(i, slow_tick, medium_tick || slow_tick);
+            let Some(mut g) = nv.read_paced(i, slow_tick, medium_tick || slow_tick) else { continue };
             if g.dead() {
                 // nor the held values of a GPU that is gone
                 dead = true;
