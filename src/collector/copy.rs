@@ -14,7 +14,8 @@ pub const M15: Tier = Tier { name: "15m", interval: 900, chunk_secs: 7 * 86400, 
 
 /// The directory name of a host's copy: its config name with every byte
 /// but letters, digits, `_` and `-` (and `.` past the first) as `%XX`, so
-/// that two names never share a directory.
+/// that two names share a directory only if they differ in letter case
+/// alone and the volume ignores case (`super::targets` takes one of them).
 pub fn dir_name(name: &str) -> String {
     let mut s = String::with_capacity(name.len());
     for (i, b) in name.bytes().enumerate() {

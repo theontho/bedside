@@ -20,13 +20,27 @@ use crate::config::{CollectorHost, Config};
 use crate::store::{self, Tier};
 use crate::{elog, sys};
 use bedside_client::{Client, ConnError};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-/// The longest a request may take to answer.
+/// The longest a request may go without a byte of its answer.
 const REQ_TIMEOUT: Duration = Duration::from_secs(60);
+/// The longest a request may take in all, while its answer keeps arriving.
+const REQ_LIMIT: Duration = Duration::from_secs(600);
+/// The longest wait for a host's first sample. A daemon sends its newest
+/// one at once, so only one that has just started has none, whatever
+/// interval it reports.
+const FIRST_SAMPLE_SECS: u64 = if cfg!(test) { 1 } else { 60 };
+/// How far a host's clock may be from this machine's (seconds, besides the
+/// age its newest sample may have).
+const MAX_SKEW: i64 = 300;
+/// A host that keeps failing is tried at least this often (seconds), or
+/// every round when rounds are further apart.
+const MAX_BACKOFF: i64 = 3600;
 /// Connecting (and the handshake) may take this long.
 const CONNECT_MS: u64 = 10_000;
 /// The `R` size of one request at most (the daemon's limit is 16 MiB).
@@ -73,6 +87,8 @@ pub struct Opts {
     /// retention of a copy whose host is no longer configured
     pub m1_retention: i64,
     pub m15_retention: i64,
+    /// how far a host's clock may be off (seconds)
+    pub max_skew: i64,
 }
 
 impl Opts {
@@ -88,6 +104,7 @@ impl Opts {
             pause_ms: c.pause_ms,
             m1_retention: c.m1_retention,
             m15_retention: c.m15_retention,
+            max_skew: MAX_SKEW,
         }
     }
 }
@@ -96,7 +113,9 @@ impl Opts {
 /// every `[collector.host.NAME]` section), each reached as its
 /// `[collector.host.NAME]` says, else as its `[hosts]` entry, else by its
 /// name as an address. This daemon itself is left out: its own socket,
-/// and a TCP address of this machine on a port it listens on.
+/// and a TCP address of this machine on a port it listens on. Of two names
+/// that differ only in letter case the second is left out, as their copies
+/// would be one directory on a volume that ignores case.
 pub fn targets(cfg: &Config) -> Vec<Target> {
     let c = &cfg.collector;
     let mut names: Vec<String> = c.hosts.clone();
@@ -106,7 +125,10 @@ pub fn targets(cfg: &Config) -> Vec<Target> {
     }
     let mut out: Vec<Target> = Vec::new();
     for name in names {
-        if out.iter().any(|t| t.name == name) {
+        if let Some(t) = out.iter().find(|t| t.name.eq_ignore_ascii_case(&name)) {
+            if t.name != name {
+                elog!("collector: {name} is not pulled: its name differs from {} only in letter case; rename one", t.name);
+            }
             continue;
         }
         let over: Option<&CollectorHost> = c.per_host.iter().find(|h| h.name == name);
@@ -172,10 +194,12 @@ pub fn start(cfg: &Config) {
 
 /// Rounds until `stop` says so.
 pub fn run(opts: &Opts, stop: fn() -> bool) {
+    let rounds = Rounds::default();
     let mut first = true;
+    let mut over = false;
     while !stop() {
         let t0 = sys::mono_ns();
-        let res = round(opts, stop);
+        let res = rounds.round(opts, stop);
         let ok: Vec<&Pulled> = res.iter().filter_map(|r| r.as_ref().ok()).collect();
         let behind = ok.iter().filter(|p| p.behind).count();
         // the first round, and rounds that catch up, say what they did
@@ -193,10 +217,19 @@ pub fn run(opts: &Opts, stop: fn() -> bool) {
         }
         first = false;
         let now = sys::now();
-        let (n, b) = enforce(opts, now);
-        if n > 0 {
-            elog!("collector: removed {n} file(s) ({}) past retention or the budget", crate::textfmt::human_bytes(b as f64));
+        let e = enforce(opts, now);
+        if e.files > 0 {
+            elog!("collector: removed {} file(s) ({}) past retention or the budget", e.files, crate::textfmt::human_bytes(e.bytes as f64));
         }
+        // once, until the budget is met again
+        if e.over > 0 && !over {
+            elog!(
+                "collector: the copies are {} over the budget of {}: the newest file of each host's tier is kept; raise the budget, shorten the retention or pull fewer hosts",
+                crate::textfmt::human_bytes(e.over as f64),
+                crate::textfmt::human_bytes(opts.budget.unwrap_or(0) as f64)
+            );
+        }
+        over = e.over > 0;
         while !stop() && sys::mono_ns().saturating_sub(t0) < opts.every as u64 * 1_000_000_000 {
             std::thread::sleep(Duration::from_millis(500));
         }
@@ -217,37 +250,89 @@ pub struct Pulled {
     pub behind: bool,
 }
 
-/// One round: every target, at most `concurrency` at once.
-pub fn round(opts: &Opts, stop: fn() -> bool) -> Vec<Result<Pulled, String>> {
-    let next = AtomicUsize::new(0);
-    let results: std::sync::Mutex<Vec<Option<Result<Pulled, String>>>> = std::sync::Mutex::new(vec![None; opts.targets.len()]);
-    let workers = opts.concurrency.min(opts.targets.len()).max(1);
-    std::thread::scope(|s| {
-        for _ in 0..workers {
-            s.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= opts.targets.len() || stop() {
-                        break;
-                    }
-                    let t = &opts.targets[i];
-                    let r = pull_host(opts, t, stop);
-                    if let Err(e) = &r {
-                        // said once per change, not every round
-                        let st = State::load(&host_dir(opts, t));
-                        if st.err != *e {
-                            elog!("collector: {}: {e}", t.name);
+/// What the rounds remember of the hosts while the daemon runs.
+#[derive(Default)]
+pub struct Rounds {
+    hosts: Mutex<HashMap<String, Health>>,
+}
+
+/// How a host's last attempts went.
+#[derive(Clone, Debug, Default)]
+struct Health {
+    /// the last error written to the log ("" after a pull that worked)
+    err: String,
+    /// failed attempts in a row
+    fails: u32,
+    /// the last attempt (`sys::mono_ns`)
+    tried_ns: u64,
+}
+
+/// How long after the last attempt a host is tried again when `fails`
+/// attempts in a row have failed: the next round after the first, then
+/// twice as long each time, up to [`MAX_BACKOFF`].
+fn backoff(every: i64, fails: u32) -> i64 {
+    if fails < 2 {
+        return 0;
+    }
+    every.saturating_mul(1i64 << (fails - 1).min(20)).min(MAX_BACKOFF.max(every))
+}
+
+impl Rounds {
+    /// One round: every target that is due, at most `concurrency` at once.
+    pub fn round(&self, opts: &Opts, stop: fn() -> bool) -> Vec<Result<Pulled, String>> {
+        let next = AtomicUsize::new(0);
+        let results: Mutex<Vec<Option<Result<Pulled, String>>>> = Mutex::new(vec![None; opts.targets.len()]);
+        let workers = opts.concurrency.min(opts.targets.len()).max(1);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= opts.targets.len() || stop() {
+                            break;
+                        }
+                        let r = self.host(opts, &opts.targets[i], stop);
+                        if let Ok(mut v) = results.lock() {
+                            v[i] = Some(r);
                         }
                     }
-                    record(opts, t, &r);
-                    if let Ok(mut v) = results.lock() {
-                        v[i] = Some(r);
-                    }
-                }
-            });
+                });
+            }
+        });
+        results.into_inner().unwrap_or_default().into_iter().map(|r| r.unwrap_or_else(|| Err("not pulled (stopping)".into()))).collect()
+    }
+
+    /// Pull one host if it is due, and note how it went.
+    fn host(&self, opts: &Opts, t: &Target, stop: fn() -> bool) -> Result<Pulled, String> {
+        let lock = || self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        // (the last run's error is in the state file: not news either)
+        let mut h = lock().get(&t.name).cloned().unwrap_or_else(|| Health { err: State::load(&host_dir(opts, t)).err, ..Health::default() });
+        let now = sys::mono_ns();
+        // half a round of slack: rounds do not start to the second
+        let since = (now.saturating_sub(h.tried_ns) / 1_000_000_000) as i64 + opts.every / 2;
+        if since < backoff(opts.every, h.fails) {
+            return Err(h.err);
         }
-    });
-    results.into_inner().unwrap_or_default().into_iter().map(|r| r.unwrap_or_else(|| Err("not pulled (stopping)".into()))).collect()
+        h.tried_ns = now;
+        let r = pull_host(opts, t, stop);
+        record(opts, t, &r);
+        match &r {
+            Ok(_) => {
+                h.fails = 0;
+                h.err.clear();
+            }
+            Err(e) => {
+                h.fails = h.fails.saturating_add(1);
+                // said once per change, not every round
+                if h.err != *e {
+                    elog!("collector: {}: {e}", t.name);
+                    h.err = e.clone();
+                }
+            }
+        }
+        lock().insert(t.name.clone(), h);
+        r
+    }
 }
 
 fn host_dir(opts: &Opts, t: &Target) -> PathBuf {
@@ -268,6 +353,9 @@ pub struct State {
     pub err: String,
     /// the name the host reports
     pub host: String,
+    /// the machine the copy is of: the `machine_id` of its info ("" until a
+    /// pull that had one)
+    pub machine: String,
     /// answer bytes pulled in all
     pub bytes: u64,
 }
@@ -277,11 +365,12 @@ impl State {
         let text = sys::read_file(dir.join("state"), 1 << 16).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
         let num = |k: &str| copy::kv(&text, k).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
         State {
-            next: [num("next.1m"), num("next.15m")],
+            next: [num("next.1m").max(0), num("next.15m").max(0)],
             ok: num("ok"),
             tried: num("tried"),
             err: copy::kv(&text, "err").unwrap_or("").to_string(),
             host: copy::kv(&text, "host").unwrap_or("").to_string(),
+            machine: copy::kv(&text, "machine").unwrap_or("").to_string(),
             bytes: num("bytes").max(0) as u64,
         }
     }
@@ -292,13 +381,14 @@ impl State {
         let one_line = |v: &str| v.replace(['\n', '\r'], " ");
         let _ = write!(
             s,
-            "next.1m={}\nnext.15m={}\nok={}\ntried={}\nerr={}\nhost={}\nbytes={}\n",
+            "next.1m={}\nnext.15m={}\nok={}\ntried={}\nerr={}\nhost={}\nmachine={}\nbytes={}\n",
             self.next[0],
             self.next[1],
             self.ok,
             self.tried,
             one_line(&self.err),
             one_line(&self.host),
+            one_line(&self.machine),
             self.bytes
         );
         sys::write_atomic(dir, "state", s.as_bytes())
@@ -341,7 +431,8 @@ fn why(e: &ConnError) -> String {
 }
 
 /// Pull one host: everything that ended since its last pull, at most the
-/// catch-up of each tier.
+/// catch-up of each tier. What a tier got before an error stays, and the
+/// other tier is pulled all the same.
 pub fn pull_host(opts: &Opts, t: &Target, stop: fn() -> bool) -> Result<Pulled, String> {
     let dir = host_dir(opts, t);
     let mut st = State::load(&dir);
@@ -356,11 +447,26 @@ pub fn pull_host(opts: &Opts, t: &Target, stop: fn() -> bool) -> Result<Pulled, 
         return Err(format!("speaks protocol {proto_v:?}, not {}", crate::proto::VERSION));
     }
     let reported = copy::kv(&info, "host").unwrap_or("").to_string();
+    // a name that now leads to another machine: its history does not belong
+    // in this copy (a host that gives no id cannot be told apart)
+    let machine = copy::kv(&info, "machine_id").unwrap_or("").trim();
+    if !machine.is_empty() {
+        if !st.machine.is_empty() && st.machine != machine {
+            return Err(format!(
+                "this is another machine than the one the copy is of (machine_id {machine}, not {}): move {} away to start a new copy, or delete its state file to go on with this one",
+                st.machine,
+                dir.display()
+            ));
+        }
+        st.machine = machine.to_string();
+    }
     let interval = copy::kv(&info, "interval").and_then(|v| v.parse::<f64>().ok()).map_or(1, |v| v.clamp(1.0, 3600.0) as i64);
     let mut sub = c.subscribe().map_err(|e| why(&ConnError::from(e)))?;
     // the host's clock, not ours: a bucket is complete when its time has
     // passed there
-    let host_now = sub.latest_or_wait(Some(Duration::from_secs(2 * interval as u64 + 5))).map_err(|e| why(&e))?.time();
+    let wait = (2 * interval as u64 + 5).min(FIRST_SAMPLE_SECS);
+    let host_now = sub.latest_or_wait(Some(Duration::from_secs(wait))).map_err(|e| why(&e))?.time();
+    check_clock(host_now, sys::now(), opts.max_skew.saturating_add(2 * interval))?;
     let names: Vec<String> = sub.directory().series.iter().map(|(n, _)| n.clone()).collect();
     sys::mkdirp(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     if crate::sys::read_file(dir.join("info"), 1 << 20).ok().as_deref() != Some(info_raw.as_slice()) {
@@ -369,20 +475,28 @@ pub fn pull_host(opts: &Opts, t: &Target, stop: fn() -> bool) -> Result<Pulled, 
     st.host = reported;
     let mut p = Pulled { series: names.len(), ..Pulled::default() };
     let mut scratch = crate::codec::Scratch::new();
-    for (k, (tier, ret, catchup)) in
-        [(copy::M1, t.m1_retention, opts.catchup), (copy::M15, t.m15_retention, opts.catchup.saturating_mul(15))].into_iter().enumerate()
-    {
-        if ret <= 0 {
-            continue;
-        }
+    let mut pull_tier = |k: usize, tier: &Tier, ret: i64, catchup: i64| -> Result<(), String> {
         let iv = tier.interval as i64;
         // complete buckets only: the host's last samples of a bucket may
         // come up to an interval or two after it ends
         let done_to = (host_now - 2 * interval - 2).div_euclid(iv) * iv;
-        let floor = (host_now - ret).div_euclid(iv) * iv;
-        let mut from = st.next[k].max(floor);
+        let floor = host_now.saturating_sub(ret).div_euclid(iv) * iv;
+        let mut from = st.next[k].max(floor).div_euclid(iv) * iv;
         if st.next[k] == 0 {
             from = probe(&mut sub, floor, done_to, &mut p)?.unwrap_or(done_to);
+            st.next[k] = from;
+        } else if from > done_to.saturating_add(MAX_SKEW + 2 * interval) {
+            // saved while the host's clock was ahead, or a damaged state
+            // file: nothing would be pulled until that time. What was
+            // really pulled is not known, and pulling it twice is harmless
+            from = done_to.saturating_sub(catchup).max(floor).div_euclid(iv) * iv;
+            elog!(
+                "collector: {}: its {} history was marked as pulled up to {}, which is ahead of its clock; pulling again from {}",
+                t.name,
+                tier.name,
+                sys::fmt_local(st.next[k]),
+                sys::fmt_local(from)
+            );
             st.next[k] = from;
         }
         let limit = from.saturating_add(catchup);
@@ -390,18 +504,42 @@ pub fn pull_host(opts: &Opts, t: &Target, stop: fn() -> bool) -> Result<Pulled, 
             let cstart = tier.chunk_start(from);
             let to = (cstart + tier.chunk_secs as i64).min(done_to).min(limit.div_euclid(iv) * iv).max(from + iv);
             let before = p.bytes;
-            pull_span(&mut sub, &dir, &tier, k, &names, from, to, opts.pause_ms, &mut scratch, &mut p)?;
+            pull_span(&mut sub, &dir, tier, &names, from, to, opts.pause_ms, &mut scratch, &mut p)?;
             from = to;
             st.next[k] = to;
             st.bytes = st.bytes.saturating_add(p.bytes - before);
             st.save(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
-        if from < done_to {
-            p.behind = true;
+        p.behind |= from < done_to;
+        Ok(())
+    };
+    // each tier by itself: one the host cannot answer does not hold up the
+    // other
+    let mut errs: Vec<String> = Vec::new();
+    for (k, (tier, ret, catchup)) in
+        [(copy::M1, t.m1_retention, opts.catchup), (copy::M15, t.m15_retention, opts.catchup.saturating_mul(15))].into_iter().enumerate()
+    {
+        if ret > 0
+            && let Err(e) = pull_tier(k, &tier, ret, catchup)
+        {
+            errs.push(format!("{} history: {e}", tier.name));
         }
     }
     st.save(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    Ok(p)
+    if errs.is_empty() { Ok(p) } else { Err(errs.join("; ")) }
+}
+
+/// Refuse a host whose clock is over `max` seconds from ours: its buckets
+/// would go into the copy at the wrong times, and once its clock is set
+/// right nothing would be pulled until the time it had reached.
+fn check_clock(host: i64, ours: i64, max: i64) -> Result<(), String> {
+    let off = i64::try_from(host.abs_diff(ours)).unwrap_or(i64::MAX);
+    if off <= max {
+        return Ok(());
+    }
+    // whole minutes: the same text from round to round
+    let by = crate::textfmt::span(off / 60 * 60);
+    Err(format!("its clock is {by} {} this machine's: not pulled until they agree", if host > ours { "ahead of" } else { "behind" }))
 }
 
 /// Where the host's history starts in `[floor, to)` (aligned to the
@@ -412,7 +550,7 @@ fn probe(sub: &mut bedside_client::Subscription, floor: i64, to: i64, p: &mut Pu
         return Ok(None);
     }
     let start = floor.div_euclid(86400) * 86400;
-    let f = sub.with_timeout(Some(REQ_TIMEOUT)).history(start, to, 86400, &PROBE).map_err(|e| why(&e))?;
+    let f = sub.with_timeout(Some(REQ_TIMEOUT)).within(REQ_LIMIT).history(start, to, 86400, &PROBE).map_err(|e| why(&e))?;
     p.requests += 1;
     let first = (0..f.nb as usize).find(|&i| f.series.iter().any(|s| s.buckets.get(i).is_some_and(|b| b.n > 0)));
     Ok(first.map(|i| (start + i as i64 * 86400).max(floor).div_euclid(900) * 900))
@@ -425,7 +563,6 @@ fn pull_span(
     sub: &mut bedside_client::Subscription,
     dir: &Path,
     tier: &Tier,
-    k: usize,
     names: &[String],
     from: i64,
     to: i64,
@@ -439,17 +576,20 @@ fn pull_span(
     let first = ((from - cstart) / iv) as usize;
     let per = (MAX_ANSWER / (16 * nb + 64)).max(1) as usize;
     for batch in names.chunks(per) {
-        let f = sub.with_timeout(Some(REQ_TIMEOUT)).history(from, to, tier.interval, batch).map_err(|e| why(&e))?;
+        let f = sub.with_timeout(Some(REQ_TIMEOUT)).within(REQ_LIMIT).history(from, to, tier.interval, batch).map_err(|e| why(&e))?;
         p.requests += 1;
         p.bytes += 24 + f.series.iter().map(|s| 6 + s.name.len() as u64 + 16 * s.buckets.len() as u64).sum::<u64>();
+        // any other answer would leave a hole for good: the cursor stays
+        if f.step != tier.interval || f.start != from || f.nb as u64 != nb || !matches!(f.tier.as_str(), "raw" | "1m" | "15m") {
+            return Err(format!(
+                "asked for {nb} buckets of {} s from {from}, got {} of {} s from {} (tier {:?})",
+                tier.interval, f.nb, f.step, f.start, f.tier
+            ));
+        }
         // a 1-minute pull answered from the host's 15-minute tier (older
         // than its own 1-minute retention) would put a quarter hour into
         // one minute: the 15-minute pull has it
-        let ok = match k {
-            0 => matches!(f.tier.as_str(), "raw" | "1m"),
-            _ => f.tier != "job",
-        };
-        if ok && f.step == tier.interval && f.start == from {
+        if tier.interval >= 900 || f.tier != "15m" {
             let pulled: Vec<store::Pulled> = f
                 .series
                 .iter()
@@ -483,13 +623,24 @@ struct CCat {
     at: usize,
 }
 
+/// What [`enforce`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Enforced {
+    /// files removed, and their size
+    pub files: usize,
+    pub bytes: u64,
+    /// bytes still over the budget: in files that are never deleted, or
+    /// could not be
+    pub over: u64,
+}
+
 /// Retention of every copy (its host's, or the defaults for a host no
 /// longer configured; a tier at 0 is deleted), then the budget over all
 /// of them: while over it, the oldest file of the host and tier furthest
 /// through its retention goes, never the newest file of a host's tier nor
-/// one whose span reaches now. Returns the files and bytes removed.
-pub fn enforce(opts: &Opts, now: i64) -> (usize, u64) {
-    let (mut n, mut bytes) = (0usize, 0u64);
+/// one whose span reaches now.
+pub fn enforce(opts: &Opts, now: i64) -> Enforced {
+    let mut done = Enforced::default();
     let mut cats: Vec<CCat> = Vec::new();
     for d in sys::list_dir(&opts.dir) {
         let hdir = opts.dir.join(&d);
@@ -508,8 +659,8 @@ pub fn enforce(opts: &Opts, now: i64) -> (usize, u64) {
                 // a tier kept 0 days is not kept at all
                 let old = ret <= 0 || s.saturating_add(span) <= now.saturating_sub(ret);
                 if old && std::fs::remove_file(&path).is_ok() {
-                    n += 1;
-                    bytes += size;
+                    done.files += 1;
+                    done.bytes = done.bytes.saturating_add(size);
                     continue;
                 }
                 files.push(CFile { path, start: s, span, bytes: size });
@@ -519,8 +670,8 @@ pub fn enforce(opts: &Opts, now: i64) -> (usize, u64) {
             }
         }
     }
-    let Some(budget) = opts.budget else { return (n, bytes) };
-    let mut total: u64 = cats.iter().flat_map(|c| c.files.iter()).map(|f| f.bytes).sum();
+    let Some(budget) = opts.budget else { return done };
+    let mut total = cats.iter().flat_map(|c| c.files.iter()).fold(0u64, |t, f| t.saturating_add(f.bytes));
     while total > budget {
         // the deletable file furthest through its retention
         let pick = cats
@@ -528,8 +679,8 @@ pub fn enforce(opts: &Opts, now: i64) -> (usize, u64) {
             .enumerate()
             .filter_map(|(i, c)| {
                 let f = c.files.get(c.at)?;
-                let deletable = c.at + 1 < c.files.len() && f.start + f.span <= now;
-                deletable.then(|| (i, (now - f.start) as f64 / c.retention as f64))
+                let deletable = c.at + 1 < c.files.len() && f.start.saturating_add(f.span) <= now;
+                deletable.then(|| (i, now.saturating_sub(f.start) as f64 / c.retention as f64))
             })
             .max_by(|a, b| a.1.total_cmp(&b.1));
         let Some((i, _)) = pick else { break };
@@ -538,12 +689,13 @@ pub fn enforce(opts: &Opts, now: i64) -> (usize, u64) {
         c.at += 1;
         // a file that cannot be removed still counts; the next one is tried
         if std::fs::remove_file(&f.path).is_ok() {
-            n += 1;
-            bytes += f.bytes;
+            done.files += 1;
+            done.bytes = done.bytes.saturating_add(f.bytes);
             total = total.saturating_sub(f.bytes);
         }
     }
-    (n, bytes)
+    done.over = total.saturating_sub(budget);
+    done
 }
 
 /// Disk use of every copy: (host dir name, files, bytes, the state).
