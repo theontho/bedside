@@ -37,8 +37,9 @@ impl<'c> State<'c> {
                 self.storage.confirm = false;
                 return true;
             }
-            Overlay::Storage | Overlay::Help | Overlay::Menu => {
+            Overlay::Storage | Overlay::Help | Overlay::Menu | Overlay::Proc => {
                 self.overlay = Overlay::None;
+                self.proc_page = None;
                 return true;
             }
         }
@@ -192,7 +193,11 @@ impl<'c> State<'c> {
                 continue;
             }
             match self.overlay {
-                // these two capture the keys while open
+                // these capture the keys while open
+                Overlay::Proc => {
+                    changed |= self.proc_page_key(k);
+                    continue;
+                }
                 Overlay::Storage => {
                     changed |= self.storage_key(k);
                     continue;
@@ -275,6 +280,15 @@ impl<'c> State<'c> {
                     } else {
                         self.pv.sig_menu = Some(pid);
                     }
+                    changed = true;
+                    continue;
+                }
+                if k == b'O'
+                    && !self.pv.filter_edit
+                    && !self.pv.grouped
+                    && let Some(pid) = self.pv.selected_pid
+                {
+                    self.open_proc_page(pid);
                     changed = true;
                     continue;
                 }
@@ -411,6 +425,36 @@ impl<'c> State<'c> {
         true
     }
 
+    /// The threads, files and environment of a process: of this machine's
+    /// only, and not while names are hidden.
+    fn open_proc_page(&mut self, pid: i32) {
+        if !self.is_local_host() {
+            self.set_status(format_args!("threads, files and environment are local-host only"));
+        } else if self.privacy > 0 {
+            self.set_status(format_args!("threads, files and environment are hidden by privacy mode"));
+        } else {
+            let name = self.pv.rows.iter().find(|r| r.pid == pid).map_or("", |r| r.name.as_str());
+            match procpage::View::open(pid, name) {
+                Ok(v) => {
+                    self.proc_page = Some(v);
+                    self.overlay = Overlay::Proc;
+                    self.hover = None;
+                }
+                Err(e) => self.set_status(format_args!("{e}")),
+            }
+        }
+    }
+
+    /// A key on the process page.
+    fn proc_page_key(&mut self, k: u8) -> bool {
+        match k {
+            b'q' | b'Q' | b'O' => return self.on_esc(),
+            3 => self.quit = true,
+            _ => return self.proc_page.as_mut().is_some_and(|p| p.on_key(k)),
+        }
+        true
+    }
+
     /// A key in the `?` help and options.
     fn help_key(&mut self, k: u8) -> bool {
         match k {
@@ -489,6 +533,9 @@ impl<'c> State<'c> {
                 }
                 return true;
             }
+            if self.overlay == Overlay::Proc && !matches!(a, b'A' | b'B' | b'H' | b'F') {
+                return false;
+            }
             if self.fleet_keys() && matches!(a, b'A'..=b'D') {
                 let d = [(0, -1), (0, 1), (1, 0), (-1, 0)][usize::from(a - b'A')];
                 let moved = self.fleet.as_mut().is_some_and(|f| f.move_cursor(d));
@@ -551,6 +598,9 @@ impl<'c> State<'c> {
                 Nav::Down | Nav::PageDown | Nav::End => (self.menu_scroll + step).min(self.menu_vmax),
             };
             return self.menu_scroll != old;
+        }
+        if self.overlay == Overlay::Proc {
+            return self.proc_page.as_mut().is_some_and(|p| p.nav(n));
         }
         if self.view == View::Ports {
             return self.ports.nav(n);

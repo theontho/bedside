@@ -2638,7 +2638,7 @@ fn every_view_draws_inside_the_screen_at_every_width_and_height() {
         st.on_keys(keys);
     };
     type Setup<'a> = &'a dyn Fn(&mut State);
-    let views: [(&str, Setup); 14] = [
+    let views: &[(&str, Setup)] = &[
         ("host", &|_| {}),
         ("host, a process picked", &|st| {
             st.pv.selected_pid = Some(2002);
@@ -2670,6 +2670,12 @@ fn every_view_draws_inside_the_screen_at_every_width_and_height() {
         }),
         ("storage", &|st| st.open_storage()),
         ("menu", &|st| st.overlay = Overlay::Menu),
+        #[cfg(unix)]
+        ("process", &|st| {
+            st.privacy = 0;
+            st.proc_page = procpage::View::open(std::process::id() as i32, "a rather long process name").ok();
+            st.overlay = Overlay::Proc;
+        }),
     ];
     let mut bad = Vec::new();
     for (name, setup) in views {
@@ -2692,4 +2698,50 @@ fn every_view_draws_inside_the_screen_at_every_width_and_height() {
         }
     }
     assert!(bad.is_empty(), "{} of them: {:#?}", bad.len(), &bad[..bad.len().min(60)]);
+}
+
+/// F-16: `O` opens the process page for a local process only and not in
+/// privacy mode; the environment is there only after `e`, and nothing of
+/// the page stays once it is closed.
+#[cfg(unix)]
+#[test]
+fn the_process_page_is_local_and_shows_the_environment_only_when_asked() {
+    let cfg = Config::default();
+    let mut st = State::new(&cfg);
+    st.hosts = vec![Host::new("here", "/tmp/h.sock"), Host::new("there", "10.0.0.2:7777")];
+    st.have_data = true;
+    let pid = std::process::id() as i32;
+    let press = |st: &mut State, k: &[u8]| {
+        st.pv.want_procs = true;
+        st.pv.selected_pid = Some(pid);
+        st.on_keys(k)
+    };
+    let draw = |st: &mut State| {
+        let mut s = Screen::default();
+        s.resize(120, 40);
+        st.draw(&mut s);
+        s.back.iter().map(|c| c.ch).collect::<String>()
+    };
+    st.host_i = 1;
+    assert!(press(&mut st, b"O") && st.overlay == Overlay::None && st.proc_page.is_none());
+    (st.host_i, st.privacy) = (0, 1);
+    assert!(press(&mut st, b"O") && st.overlay == Overlay::None && st.proc_page.is_none());
+    st.privacy = 0;
+    assert!(press(&mut st, b"O") && st.overlay == Overlay::Proc);
+    let t = draw(&mut st);
+    assert!(t.contains("CPU TIME") && !t.contains("PATH="));
+    press(&mut st, b"f");
+    let t = draw(&mut st);
+    assert!(t.contains("OPEN") && !t.contains("PATH="));
+    press(&mut st, b"e");
+    let mut found = draw(&mut st).contains("PATH=");
+    while !found && press(&mut st, b"\x1b[6~") {
+        found = draw(&mut st).contains("PATH=");
+    }
+    assert!(found);
+    // keys of the view below do nothing; a privacy level set elsewhere hides it
+    assert!(!press(&mut st, b"\x1b[C") && !press(&mut st, b"p"));
+    st.privacy = 1;
+    assert!(!draw(&mut st).contains("PATH="));
+    assert!(press(&mut st, b"q") && st.overlay == Overlay::None && st.proc_page.is_none());
 }

@@ -61,6 +61,7 @@ fn help_keys(st: &State) -> Vec<(&'static str, &'static str)> {
             ("/  t  G  x", "proc filter (! regex) · tree · group · fold/expand"),
             ("Enter  K", if crate::sys::IS_WINDOWS { "proc detail+graph · end it (local only)" } else { "proc detail+graph · SIGTERM (local only)" }),
             ("X", if crate::sys::IS_WINDOWS { "proc menu: end · suspend · resume · priority" } else { "proc signal menu: KILL HUP STOP… 0 any · renice" }),
+            ("O", "proc threads · files · environment (own, local only)"),
             ("Space u %", "proc pause · lazy sort · % mem"),
             ("o H C T", "proc only mine · no kthreads · CPU% · TIME+"),
             ("c m d n e", "proc sort: cpu · mem · io · net · watts"),

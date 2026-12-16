@@ -154,7 +154,7 @@ impl State<'_> {
         // window too small for any view)
         let full = self.draw_view(cx, s);
         // the storage page captures keys, so it shows even over "too small"
-        if (full && self.overlay == Overlay::Help) || self.overlay == Overlay::Storage {
+        if (full && self.overlay == Overlay::Help) || matches!(self.overlay, Overlay::Storage | Overlay::Proc) {
             self.draw_overlays(cx, s);
         }
         if let Some(text) = self.goto.as_deref() {
@@ -231,7 +231,7 @@ impl State<'_> {
         true
     }
 
-    /// The `?` overlay or the storage page, over whichever view is shown.
+    /// The `?` overlay, the storage or the process page, over whichever view is shown.
     fn draw_overlays(&mut self, cx: &btop::Ctx, s: &mut Screen) {
         self.graphs.clear();
         let mut hits = std::mem::take(&mut self.hits);
@@ -248,6 +248,8 @@ impl State<'_> {
             storageview::draw(&self.storage, cx, s, &mut hits, &self.host_name(), figs, sys::now());
         } else if self.overlay == Overlay::Help {
             self.help_rows = btop::draw_help_overlay(self, cx, s, &mut hits);
+        } else if let Some(p) = self.proc_page.as_ref().filter(|_| cx.privacy == 0) {
+            p.draw(cx, s, &mut hits);
         }
         self.hits = hits;
     }

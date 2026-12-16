@@ -1967,7 +1967,10 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail, hover: Opti
         let hints: &[&str] = if d.local && sys::IS_WINDOWS {
             &["X menu", "K end", "Enter close", "/ filter", "G grp", "t tree", "x fold", "o mine", "C cpu%", "T time", "u lazy", "Space pause", "% mem"]
         } else if d.local {
-            &["X signal", "K term", "Enter close", "/ filter", "G grp", "t tree", "x fold", "o mine", "C cpu%", "T time", "u lazy", "Space pause", "% mem"]
+            &[
+                "X signal", "K term", "Enter close", "O threads, files", "/ filter", "G grp", "t tree", "x fold", "o mine", "C cpu%", "T time", "u lazy",
+                "Space pause", "% mem",
+            ]
         } else {
             &["Enter close", "/ filter", "G grp", "t tree", "x fold", "o mine", "C cpu%", "T time", "u lazy", "Space pause", "% mem"]
         };

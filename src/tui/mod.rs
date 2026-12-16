@@ -33,6 +33,7 @@ mod keys;
 mod model;
 mod opener;
 mod pattern;
+mod procpage;
 mod settings;
 #[cfg(test)]
 mod tests;
@@ -149,6 +150,8 @@ pub(crate) enum Overlay {
     Storage,
     /// the full-screen big-button touch menu (`≡ MENU` on a phone)
     Menu,
+    /// `O`: threads, files and environment of a process (`State::proc_page`)
+    Proc,
 }
 
 /// Everything but the screen, so drawing can borrow state and screen apart.
@@ -222,6 +225,8 @@ pub(crate) struct State<'c> {
     /// keys where they scroll
     help_rows: usize,
     storage: storageview::View,
+    /// while `Overlay::Proc` shows it, and not after
+    proc_page: Option<procpage::View>,
     menu_scroll: usize,
     menu_vmax: usize,
     menu_page: usize,
@@ -399,6 +404,7 @@ impl<'c> State<'c> {
             help_sel: 0,
             help_rows: btop::HELP_OPT_COUNT,
             storage: storageview::View::default(),
+            proc_page: None,
             menu_scroll: 0,
             menu_vmax: 0,
             menu_page: 0,
