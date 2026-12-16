@@ -304,7 +304,9 @@ colour by colour). On a light terminal, `light` with `theme_background = false`
 keeps the terminal's own background and draws dark text on it.
 `bedside import-btop --theme light` also accepts these names.
 Colours are 24-bit when `COLORTERM` is `truecolor` or `24bit`; otherwise the
-256-colour palette is used.
+256-colour palette is used. With `NO_COLOR` set (to anything but an empty
+value) the TUI draws without colours, only bold and dim text;
+`--dump-ansi` keeps them.
 
 ## Hosts, cache and reconnecting
 
@@ -317,6 +319,18 @@ Colours are 24-bit when `COLORTERM` is `truecolor` or `24bit`; otherwise the
   to 10 s. While the local daemon is down, the TUI samples by itself.
 - A `[hosts]` entry that is this machine is skipped, since the local socket
   already shows it.
+
+## The terminal
+
+Each frame is one write of what changed since the last, as a synchronized
+update (mode 2026) where the terminal knows it. A live sample waits up to
+0.1 s for the process and sensor rows that go with it, the fleet's hosts
+share a frame when their samples arrive within 0.15 s, a moving pointer
+redraws at most 30 times a second, and a window being resized is drawn once
+it has kept its size for 40 ms. `BEDSIDE_STATS=1` prints frames, bytes and
+CPU time on exit. Windows larger than 900 columns by 1000 rows are drawn up
+to that size. Accents that follow their letter as separate characters (macOS
+stores file names so) are joined to it.
 
 ## Mouse and touch
 

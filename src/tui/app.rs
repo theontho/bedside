@@ -7,7 +7,7 @@ use super::*;
 pub fn dump_size(spec: &str) -> Option<(usize, usize)> {
     let (w, h) = spec.split_once('x')?;
     let (w, h): (usize, usize) = (w.parse().ok()?, h.parse().ok()?);
-    if w > 900 || h > 1000 {
+    if w > term::MAX_COLS || h > term::MAX_ROWS {
         return None;
     }
     Some((w, h))
@@ -575,6 +575,7 @@ pub const ZOOM_LEVELS: usize = Mode::ALL.len();
 
 pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) -> io::Result<()> {
     term::set_truecolor(dump.as_ref().is_some_and(|d| d.ansi) || term::detect_truecolor());
+    term::set_no_color(term::detect_no_color());
     let mut st = State::new(cfg);
     let (btop_opts, btop_text) = btheme::opts_from_entries(&cfg.btop_entries);
     st.look.apply_config(btop_opts, btop_text, &cfg.theme_entries);
