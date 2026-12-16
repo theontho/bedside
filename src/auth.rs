@@ -177,34 +177,45 @@ impl Tokens {
 
 // ----------------------------------------------------------- rate limiting
 
-/// After a failed attempt an address may try again only after this.
-pub const RETRY_NS: u64 = 1_000_000_000;
-/// Failures within this window count toward a block.
+/// Handshakes one source may have checked in a second; one past it waits
+/// for the next second ([`Limiter::attempt`]). At least
+/// `daemon::conn::MAX_PENDING_PER_SOURCE`, so whatever a source has pending
+/// is checked within about a second.
+pub const ATTEMPTS_PER_SEC: u32 = 10;
+/// Failures within this window are counted together in the log.
 pub const FAIL_WINDOW_NS: u64 = 600_000_000_000;
-/// This many failures in the window block the address ...
-pub const MAX_FAILS: u32 = 5;
-/// ... for this long.
-pub const BLOCK_NS: u64 = 300_000_000_000;
-/// The same address is logged at most this often (blocks always are).
+/// Failures of the same address are logged at most this often.
 const LOG_EVERY_NS: u64 = 60_000_000_000;
-/// Addresses tracked at once (the table never grows past this).
+/// A token's successful authentications from one address are logged at most
+/// this often.
+const LOGIN_LOG_EVERY_NS: u64 = 3_600_000_000_000;
+/// Addresses tracked at once (neither table grows past this).
 const MAX_ENTRIES: usize = 256;
 
 #[derive(Clone, Copy, Debug)]
 struct Entry {
     key: IpAddr,
+    /// the second being counted: when it began, the attempts in it
+    sec_ns: u64,
+    attempts: u32,
     fails: u32,
     last_fail_ns: u64,
-    blocked_until_ns: u64,
     log_ns: u64,
+    /// last attempt or failure
+    used_ns: u64,
 }
 
-/// Per-source-address limits on failed authentication. IPv6 addresses are
-/// grouped by /64 (one host usually has a whole /64), IPv4-mapped ones
-/// count as IPv4.
+/// Per-source-address pacing of authentication, and what of it is logged.
+/// IPv6 addresses are grouped by /64 (one host usually has a whole /64),
+/// IPv4-mapped ones count as IPv4. Nobody is refused for another's
+/// failures: secrets are 256 random bits, so guessing needs no block, and
+/// one would lock out whoever shares the address. Pacing only bounds the
+/// time a flood of handshakes takes.
 #[derive(Default)]
 pub struct Limiter {
     list: Vec<Entry>,
+    /// (token name, source, when logged)
+    logins: Vec<(String, IpAddr, u64)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -213,8 +224,6 @@ pub enum Fail {
     Log(u32),
     /// counted; logged recently
     Quiet,
-    /// this failure started a block
-    Blocked,
 }
 
 pub fn source_key(ip: IpAddr) -> IpAddr {
@@ -231,62 +240,44 @@ pub fn source_key(ip: IpAddr) -> IpAddr {
 }
 
 impl Limiter {
-    fn find(&mut self, key: IpAddr) -> Option<&mut Entry> {
-        self.list.iter_mut().find(|e| e.key == key)
-    }
-
     fn entry(&mut self, key: IpAddr, now: u64) -> &mut Entry {
         if let Some(i) = self.list.iter().position(|e| e.key == key) {
             return &mut self.list[i];
         }
-        if self.list.len() >= MAX_ENTRIES {
-            self.list.retain(|e| e.blocked_until_ns > now || now.saturating_sub(e.last_fail_ns) < FAIL_WINDOW_NS);
+        if self.list.len() >= MAX_ENTRIES
+            && let Some(v) = (0..self.list.len()).min_by_key(|&i| self.list[i].used_ns)
+        {
+            self.list.swap_remove(v);
         }
-        if self.list.len() >= MAX_ENTRIES {
-            // full of recent failures: forget the least recent that is not blocked
-            let victim = (0..self.list.len()).filter(|&i| self.list[i].blocked_until_ns <= now).min_by_key(|&i| self.list[i].last_fail_ns);
-            match victim {
-                Some(v) => {
-                    self.list.swap_remove(v);
-                }
-                None => {
-                    let v = (0..self.list.len()).min_by_key(|&i| self.list[i].blocked_until_ns).unwrap_or(0);
-                    self.list.swap_remove(v);
-                }
-            }
-        }
-        self.list.push(Entry { key, fails: 0, last_fail_ns: 0, blocked_until_ns: 0, log_ns: 0 });
+        self.list.push(Entry { key, sec_ns: now, attempts: 0, fails: 0, last_fail_ns: 0, log_ns: 0, used_ns: now });
         self.list.last_mut().expect("just pushed")
     }
 
-    /// May `ip` try to authenticate now?
-    pub fn allowed(&mut self, ip: IpAddr, now: u64) -> bool {
-        let key = source_key(ip);
-        match self.find(key) {
-            None => true,
-            Some(e) => {
-                if e.blocked_until_ns > now {
-                    return false;
-                }
-                e.fails == 0 || now.saturating_sub(e.last_fail_ns) >= RETRY_NS
-            }
+    /// Count a handshake from `ip` and go on with it; Err: the source had
+    /// its [`ATTEMPTS_PER_SEC`], check this one at the time returned.
+    pub fn attempt(&mut self, ip: IpAddr, now: u64) -> Result<(), u64> {
+        let e = self.entry(source_key(ip), now);
+        e.used_ns = now;
+        if now.saturating_sub(e.sec_ns) >= 1_000_000_000 {
+            e.sec_ns = now;
+            e.attempts = 0;
         }
+        if e.attempts >= ATTEMPTS_PER_SEC {
+            return Err(e.sec_ns + 1_000_000_000);
+        }
+        e.attempts += 1;
+        Ok(())
     }
 
     /// Count a failed attempt.
     pub fn fail(&mut self, ip: IpAddr, now: u64) -> Fail {
         let e = self.entry(source_key(ip), now);
-        if now.saturating_sub(e.last_fail_ns) >= FAIL_WINDOW_NS || e.blocked_until_ns != 0 && e.blocked_until_ns <= now {
+        if now.saturating_sub(e.last_fail_ns) >= FAIL_WINDOW_NS {
             e.fails = 0;
-            e.blocked_until_ns = 0;
         }
-        e.fails += 1;
+        e.fails = e.fails.saturating_add(1);
         e.last_fail_ns = now;
-        if e.fails >= MAX_FAILS {
-            e.blocked_until_ns = now + BLOCK_NS;
-            e.log_ns = now;
-            return Fail::Blocked;
-        }
+        e.used_ns = now;
         if e.log_ns == 0 || now.saturating_sub(e.log_ns) >= LOG_EVERY_NS {
             e.log_ns = now;
             Fail::Log(e.fails)
@@ -295,15 +286,29 @@ impl Limiter {
         }
     }
 
-    /// A good response clears the address's record.
-    pub fn success(&mut self, ip: IpAddr) {
+    /// Token `name` authenticated from `ip`: whether to log it (the first
+    /// time, then once an hour).
+    pub fn login(&mut self, name: &str, ip: IpAddr, now: u64) -> bool {
         let key = source_key(ip);
-        self.list.retain(|e| e.key != key);
+        if let Some(l) = self.logins.iter_mut().find(|l| l.0 == name && l.1 == key) {
+            let due = now.saturating_sub(l.2) >= LOGIN_LOG_EVERY_NS;
+            if due {
+                l.2 = now;
+            }
+            return due;
+        }
+        if self.logins.len() >= MAX_ENTRIES
+            && let Some(v) = (0..self.logins.len()).min_by_key(|&i| self.logins[i].2)
+        {
+            self.logins.swap_remove(v);
+        }
+        self.logins.push((name.to_string(), key, now));
+        true
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.list.len()
+        self.list.len().max(self.logins.len())
     }
 }
 
@@ -544,38 +549,24 @@ mod tests {
         assert!(token_cmd(&p, &["nope".into()]).is_err());
     }
 
+    /// A source gets so many handshakes a second and is told when the next
+    /// may go on; failures block nobody, they are only logged.
     #[test]
-    fn rate_limit_delays_then_blocks_then_forgets() {
+    fn attempts_are_paced_and_failures_do_not_block() {
         let mut l = Limiter::default();
         let ip: IpAddr = "100.64.0.9".parse().unwrap();
         let other: IpAddr = "100.64.0.10".parse().unwrap();
-        let mut now = 1_000_000_000_000u64;
-        assert!(l.allowed(ip, now));
-        assert_eq!(l.fail(ip, now), Fail::Log(1));
-        // a short delay after each failure
-        assert!(!l.allowed(ip, now + RETRY_NS - 1));
-        assert!(l.allowed(other, now));
-        now += RETRY_NS;
-        assert!(l.allowed(ip, now));
-        for k in 2..MAX_FAILS {
-            assert_eq!(l.fail(ip, now), Fail::Quiet, "{k}");
-            now += RETRY_NS;
+        let now = 1_000_000_000_000u64;
+        for k in 0..ATTEMPTS_PER_SEC {
+            assert_eq!(l.attempt(ip, now + k as u64), Ok(()));
+            assert_eq!(l.fail(ip, now + k as u64), if k == 0 { Fail::Log(1) } else { Fail::Quiet });
         }
-        assert_eq!(l.fail(ip, now), Fail::Blocked);
-        assert!(!l.allowed(ip, now + RETRY_NS));
-        assert!(!l.allowed(ip, now + BLOCK_NS - 1));
-        assert!(l.allowed(ip, now + BLOCK_NS));
-        // after the block the count starts over
-        assert_eq!(l.fail(ip, now + BLOCK_NS), Fail::Log(1));
-        // success clears
-        l.success(ip);
-        assert!(l.allowed(ip, now + BLOCK_NS));
-        // failures far apart never block
-        let mut t = now;
-        for _ in 0..20 {
-            t += FAIL_WINDOW_NS;
-            assert_ne!(l.fail(other, t), Fail::Blocked);
-        }
+        let next = now + 1_000_000_000;
+        assert_eq!(l.attempt(ip, now + 500), Err(next));
+        assert_eq!(l.attempt(other, now + 500), Ok(()), "another source");
+        assert_eq!(l.attempt(ip, next), Ok(()), "the next second");
+        assert_eq!(l.fail(ip, now + LOG_EVERY_NS), Fail::Log(ATTEMPTS_PER_SEC + 1));
+        assert_eq!(l.fail(ip, now + LOG_EVERY_NS + FAIL_WINDOW_NS), Fail::Log(1), "an old count starts over");
         // an IPv6 /64 is one source; v4-mapped is v4
         let a: IpAddr = "fd7a:115c:a1e0:1::1".parse().unwrap();
         let b: IpAddr = "fd7a:115c:a1e0:1::2".parse().unwrap();
@@ -583,13 +574,28 @@ mod tests {
         assert_eq!(source_key("::ffff:100.64.0.9".parse().unwrap()), ip);
     }
 
+    /// A successful authentication is logged once per name and source an
+    /// hour.
     #[test]
-    fn rate_limit_table_stays_bounded() {
+    fn logins_are_logged_once_an_hour() {
+        let mut l = Limiter::default();
+        let (a, b): (IpAddr, IpAddr) = ("100.64.0.9".parse().unwrap(), "100.64.0.10".parse().unwrap());
+        assert!(l.login("laptop", a, 5));
+        assert!(!l.login("laptop", a, 6));
+        assert!(l.login("laptop", b, 6) && l.login("phone", a, 6));
+        assert!(!l.login("laptop", a, 4 + LOGIN_LOG_EVERY_NS));
+        assert!(l.login("laptop", a, 5 + LOGIN_LOG_EVERY_NS));
+    }
+
+    #[test]
+    fn rate_limit_tables_stay_bounded() {
         let mut l = Limiter::default();
         let now = 1_000_000_000_000u64;
         for i in 0..5000u32 {
             let ip = IpAddr::V4(std::net::Ipv4Addr::from(0x6440_0000 + i));
+            let _ = l.attempt(ip, now + i as u64);
             l.fail(ip, now + i as u64);
+            l.login("laptop", ip, now + i as u64);
         }
         assert!(l.len() <= MAX_ENTRIES);
     }

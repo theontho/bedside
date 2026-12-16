@@ -61,7 +61,8 @@ pub mod err {
     pub const REQUIRED: &str = "AuthRequired";
     /// unknown name, wrong or revoked secret
     pub const FAILED: &str = "AuthFailed";
-    /// too many failed attempts from this address; try later
+    /// too many failed attempts from this address; try later (bedside 0.4.3
+    /// and earlier; later daemons never refuse for it)
     pub const RATE: &str = "RateLimited";
     /// `x` without a challenge that asked for a token, a second `a`
     pub const STATE: &str = "AuthState";

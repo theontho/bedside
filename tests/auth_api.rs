@@ -256,11 +256,6 @@ fn auth_required_daemon_over_tcp() {
         a.extend(since);
         let o = bedside(dir, &a);
         assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("auth failed"), "{}", text(&o));
-        // a wrong secret counts as a failure (no token does not): wait out
-        // the retry delay before the fleet view connects with the key
-        if host.len() > 2 {
-            std::thread::sleep(Duration::from_millis(1100));
-        }
     }
     if v6 {
         let o = bedside(dir, &["--host", "bare6", "--dump", "100x30"]);
@@ -288,6 +283,7 @@ fn auth_required_daemon_over_tcp() {
     let log = std::fs::read_to_string(dir.join("daemon.log")).unwrap();
     assert!(log.contains("TCP API auth: required"), "{log}");
     assert!(log.contains("failed attempt"), "{log}");
+    assert_eq!(log.matches("auth: laptop from 127.0.0.1").count(), 1, "{log}");
     assert!(!log.contains(key_line.split(' ').nth(1).unwrap().trim()), "no secret in the log");
 }
 

@@ -2,6 +2,8 @@
 //! type.
 use super::Daemon;
 use super::conn::Gate;
+#[cfg(feature = "net")]
+use super::conn::make_token_room;
 use super::events::{Queue, View};
 use crate::auth::{self, Mode};
 use crate::config::Config;
@@ -64,26 +66,6 @@ fn text_frame(buf: &mut String, out: &mut Vec<u8>, ty: u8, f: impl FnOnce(&mut S
     super::clear_text_buf(buf);
 }
 
-/// Leave out the last rows of `l` (counted in `more`) until its `T` text
-/// fits in `max` bytes: environment variables can make a list of
-/// thousands of sockets larger than a frame.
-fn fit_listening(l: &mut proto::listening::Listening, max: usize) {
-    let mut s = String::new();
-    proto::listening::write_header(&mut s, l);
-    // `more=` may come into the header: room for it
-    let mut size = s.len() + 16;
-    for (i, r) in l.listeners.iter().enumerate() {
-        s.clear();
-        proto::listening::write_row(&mut s, r);
-        size += s.len();
-        if size > max {
-            l.more = l.more.saturating_add((l.listeners.len() - i) as u32);
-            l.listeners.truncate(i);
-            return;
-        }
-    }
-}
-
 /// Whether a `[api] listen` address only accepts connections from this
 /// machine: a loopback IP or `localhost`. A bare port, a wildcard or a name
 /// that is not `localhost` counts as the network.
@@ -139,8 +121,43 @@ pub fn auth_setup(cfg: &Config) -> Result<(Mode, Option<auth::Tokens>), String> 
 }
 
 impl Daemon<'_> {
-    /// Re-read the tokens file if it changed, and drop the connections of
-    /// tokens no longer in it.
+    /// `[api] auth` unset and no tokens file at start (so a loopback
+    /// listener without authentication): once the file exists, require
+    /// tokens from here on, as a restart would, and drop the TCP clients
+    /// that came in without one. False: the file is there but cannot be
+    /// used, so no TCP client may be served.
+    pub(super) fn adopt_tokens(&mut self) -> bool {
+        if !cfg!(feature = "net") || self.mode != Mode::Off || !self.cfg.auth.is_empty() || self.cfg.listen.is_empty() {
+            return true;
+        }
+        let path = &self.cfg.tokens;
+        if path.as_os_str().is_empty() || std::fs::symlink_metadata(path).is_err() {
+            return true;
+        }
+        match auth::Tokens::load(path) {
+            Ok(t) => {
+                elog!("auth: {} exists now: TCP clients need a token from here on", path.display());
+                self.mode = Mode::Required;
+                self.tokens = Some(t);
+                for c in self.clients.iter_mut().filter(|c| c.tcp) {
+                    c.dead = true;
+                }
+                self.build_info();
+                true
+            }
+            Err(e) => {
+                let now = sys::mono_ns();
+                if self.tokens_check_ns == 0 || now.saturating_sub(self.tokens_check_ns) >= super::TOKENS_CHECK_NS {
+                    self.tokens_check_ns = now;
+                    elog!("auth: {e}; no TCP client is served until it is fixed");
+                }
+                false
+            }
+        }
+    }
+
+    /// Re-read the tokens file if it changed, and drop the connections
+    /// whose token is no longer in it, or is there with another secret.
     pub(super) fn refresh_tokens(&mut self) {
         let Some(t) = self.tokens.as_mut() else { return };
         match t.refresh() {
@@ -149,8 +166,8 @@ impl Daemon<'_> {
             Err(e) => elog!("auth: {e}; no client can authenticate until it is fixed"),
         }
         for c in &mut self.clients {
-            if !c.user.is_empty() && t.find(&c.user).is_none() {
-                elog!("auth: closing a connection of {} (token revoked)", c.user);
+            if !c.user.is_empty() && t.find(&c.user) != c.secret.as_ref() {
+                elog!("auth: closing a connection of {} (token revoked or changed)", c.user);
                 c.dead = true;
             }
         }
@@ -220,10 +237,6 @@ impl Daemon<'_> {
                     auth::challenge_frame(out, Mode::Off, None);
                     return Ok(true);
                 }
-                if !self.limiter.allowed(ip, now) {
-                    c.close(now);
-                    return Err(auth::err::RATE);
-                }
                 let mut n = [0u8; auth::NONCE_LEN];
                 if auth::random(&mut n).is_err() {
                     c.close(now);
@@ -258,10 +271,8 @@ impl Daemon<'_> {
     #[cfg(feature = "net")]
     fn key_exchange(&mut self, ci: usize, nonce: auth::Nonce, payload: &[u8], out: &mut Vec<u8>, now: u64, ip: IpAddr) -> Result<bool, &'static str> {
         // one handshake per nonce: a failure closes the connection
-        if !self.limiter.allowed(ip, now) {
-            self.clients[ci].close(now);
-            return Err(auth::err::RATE);
-        }
+        // (a source past its attempts a second does not get here: `answer`
+        // holds its request back)
         let parsed = auth::parse_key_exchange(payload).ok().map(|(n, m)| (n.to_string(), m.to_vec()));
         self.refresh_tokens();
         let secret = match (&parsed, &self.tokens) {
@@ -291,20 +302,23 @@ impl Daemon<'_> {
         });
         let c = &mut self.clients[ci];
         if let (Some((msg2, ch)), Some((name, _))) = (session, &parsed) {
-            self.limiter.success(ip);
             c.open();
             let at = proto::begin(out, auth::resp::KEY_EXCHANGE);
             out.extend_from_slice(&msg2);
             proto::end(out, at);
             c.user = name.clone();
+            c.secret = secret;
             c.sec_next = Some(ch);
+            if self.limiter.login(name, ip, now) {
+                elog!("auth: {name} from {ip}");
+            }
+            make_token_room(&mut self.clients, ci);
             return Ok(true);
         }
         c.close(now);
         let who = parsed.as_ref().map_or("(malformed key exchange)".to_string(), |p| format!("as \"{}\"", auth::log_name(&p.0)));
         match self.limiter.fail(ip, now) {
             auth::Fail::Log(n) => elog!("auth: failed attempt from {ip} {who} ({n} in the last 10 min)"),
-            auth::Fail::Blocked => elog!("auth: blocking {ip} for {} min after {} failed attempts", auth::BLOCK_NS / 60_000_000_000, auth::MAX_FAILS),
             auth::Fail::Quiet => {}
         }
         Err(if parsed.is_none() { auth::err::CORRUPT } else { auth::err::FAILED })
@@ -397,16 +411,10 @@ impl Daemon<'_> {
                 let names = proto::listening::decode_request(payload).map_err(|_| "Corrupt")?;
                 // only the variables asked for, where proc_env allows
                 let env_ok = disclose(&self.cfg.proc_env, session, true);
-                let got = self.listening.collect_with(args, if env_ok { &names } else { &[] });
-                let mut l = got.map_err(|e| {
-                    elog!("listening sockets: {e}");
-                    "Sys"
-                })?;
-                if !names.is_empty() && !env_ok {
-                    l.env = proto::listening::EnvStatus::Withheld;
-                }
-                fit_listening(&mut l, proto::MAX_FRAME as usize - 1);
-                text_frame(&mut self.text_buf, out, resp::LISTENING, |s| proto::listening::write(s, &l));
+                let text = self.listening.answer(args, &names, env_ok)?;
+                let at = proto::begin(out, resp::LISTENING);
+                out.extend_from_slice(text.as_bytes());
+                proto::end(out, at);
             }
             req::RELOAD => {
                 no_payload(payload)?;
@@ -456,7 +464,7 @@ impl Daemon<'_> {
 mod tests {
     use super::*;
     use crate::codec::Put;
-    use crate::daemon::conn::{AUTH_DEADLINE_NS, Client, MAX_CLIENTS, MAX_PENDING_PER_SOURCE, PREAUTH_REQ, add_client, add_peer, sweep_idle};
+    use crate::daemon::conn::{AUTH_DEADLINE_NS, Client, MAX_PENDING_PER_SOURCE, PREAUTH_REQ, TCP_SLOTS, add_client, add_peer, sweep_idle};
     use crate::daemon::tests::*;
     use crate::sys::AsRawFd;
     use std::io::{Read, Write};
@@ -700,27 +708,6 @@ mod tests {
                 Ok(()) => assert!(!matches!(name.as_deref(), Some("Corrupt" | "BadRange" | "TooLarge")), "{} {p:?}: {name:?}", ty as char),
             }
         }
-    }
-
-    /// A list larger than a frame loses its last rows, counted in `more`.
-    #[test]
-    fn listening_answers_fit_in_a_frame() {
-        use proto::listening::{Listener, Listening, Proto};
-        let mut l = Listening::default();
-        for port in 1..=100 {
-            let mut r = Listener::new(Proto::Tcp, "127.0.0.1".parse().unwrap(), port);
-            r.env = Some(vec![("A".into(), "x".repeat(1000))]);
-            l.listeners.push(r);
-        }
-        let mut whole = String::new();
-        proto::listening::write(&mut whole, &l);
-        fit_listening(&mut l, whole.len() + 100);
-        assert_eq!((l.listeners.len(), l.more), (100, 0), "fits: untouched");
-        fit_listening(&mut l, whole.len() / 2);
-        let mut s = String::new();
-        proto::listening::write(&mut s, &l);
-        assert!(s.len() <= whole.len() / 2 && l.listeners.len() >= 45, "{} rows, {} bytes", l.listeners.len(), s.len());
-        assert_eq!(l.listeners.len() as u32 + l.more, 100);
     }
 
     /// Regression: a name that is not UTF-8 got `E:Corrupt` for the whole
@@ -1069,30 +1056,48 @@ mod tests {
         assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::STATE.as_bytes()));
     }
 
+    /// Regression: failed attempts from an address made the daemon refuse
+    /// the next ones from it, with the right key too, for up to minutes:
+    /// anyone behind the same address could lock a client out. Now a source
+    /// past its handshakes a second only waits for the next second.
     #[cfg(feature = "net")]
     #[test]
-    fn auth_failures_are_rate_limited_per_address() {
+    fn failed_attempts_never_refuse_the_right_key() {
         let (_root, cfg) = auth_daemon("dauthrl", "required");
         let mut d = test_daemon(&cfg);
-        let (mut c, i) = attach_tcp(&mut d, "100.64.0.20");
-        assert!(login(&mut d, i, &mut c, "laptop", &[1; 32]).is_err());
-        // at once again from the same address: refused before any challenge
-        let (mut c, i) = attach_tcp(&mut d, "100.64.0.20");
-        let (ty, p) = roundtrip(&mut d, i, &mut c, &hello_bytes());
-        assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::RATE.as_bytes()));
-        assert_closed(&mut d, i, &mut c);
-        // another address is not affected
-        let (mut c, i) = attach_tcp(&mut d, "100.64.0.21");
-        assert!(login(&mut d, i, &mut c, "laptop", &SECRET).is_ok());
-        // five failures block the address even for the right secret
-        let ip: IpAddr = "100.64.0.22".parse().unwrap();
-        let now = sys::mono_ns();
-        for k in 0..auth::MAX_FAILS as u64 {
-            d.limiter.fail(ip, now - (10 - k) * auth::RETRY_NS);
+        for _ in 0..7 {
+            let (mut c, i) = attach_tcp(&mut d, "100.64.0.20");
+            let (ty, p) = login(&mut d, i, &mut c, "laptop", &[1; 32]).unwrap_err();
+            assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::FAILED.as_bytes()));
+            d.clients.clear();
         }
+        let (mut c, i) = attach_tcp(&mut d, "100.64.0.20");
+        assert!(login(&mut d, i, &mut c, "laptop", &SECRET).is_ok());
+        // a source that used up its second, which began just now
+        d.limiter = auth::Limiter::default();
+        let ip: IpAddr = "100.64.0.22".parse().unwrap();
+        let t0 = sys::mono_ns();
+        while d.limiter.attempt(ip, t0).is_ok() {}
         let (mut c, i) = attach_tcp(&mut d, "100.64.0.22");
-        let (ty, p) = roundtrip(&mut d, i, &mut c, &hello_bytes());
-        assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::RATE.as_bytes()));
+        let h = hello_bytes();
+        let (_, a) = roundtrip(&mut d, i, &mut c, &h);
+        let prologue = auth::noise_prologue(&h[5..], &a, "laptop");
+        let (init, m1) = bedside_client::secure::Initiator::start(&SECRET, &prologue).unwrap();
+        let mut x = Vec::new();
+        auth::key_exchange_frame(&mut x, "laptop", &m1);
+        c.write_all(&x).unwrap();
+        d.read_client(i);
+        if sys::mono_ns() < t0 + 1_000_000_000 {
+            assert_eq!((d.clients[i].held_ns, d.clients[i].pending()), (t0 + 1_000_000_000, 0), "waits, not refused");
+        }
+        while sys::mono_ns() < t0 + 1_000_000_000 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // what the loop does once the time is up, with nothing new to read
+        d.serve_clients(&vec![sys::PollFd { fd: 0, events: 0, revents: 0 }; i + 1], u64::MAX);
+        let (ty, m2) = read_answer_of(&mut d, i, &mut c);
+        assert_eq!(ty, auth::resp::KEY_EXCHANGE);
+        assert!(init.finish(&m2).is_ok());
     }
 
     /// A TCP client that sends `i` after the hello but before
@@ -1151,6 +1156,56 @@ mod tests {
         let (mut c, i) = attach_tcp(&mut d, "100.64.0.41");
         let (ty, p) = login(&mut d, i, &mut c, "laptop", &SECRET).unwrap_err();
         assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::FAILED.as_bytes()));
+    }
+
+    /// Regression: a name given another secret kept the connections made
+    /// with the old one.
+    #[cfg(feature = "net")]
+    #[test]
+    fn a_replaced_secret_ends_the_connections_made_with_the_old_one() {
+        let (_root, cfg) = auth_daemon("dauthrot", "required");
+        let mut d = test_daemon(&cfg);
+        let (mut c, i) = attach_tcp(&mut d, "100.64.0.42");
+        login(&mut d, i, &mut c, "laptop", &SECRET).unwrap();
+        let write = |names: &[(&str, u8)]| {
+            let t: Vec<_> = names.iter().map(|(n, b)| auth::Token { name: n.to_string(), secret: [*b; 32], extra: String::new() }).collect();
+            auth::write_tokens(&cfg.tokens, &t).unwrap();
+        };
+        write(&[("laptop", 0x5a), ("phone", 7)]);
+        d.refresh_tokens();
+        assert!(!d.clients[i].dead, "another token changes nothing for this one");
+        write(&[("laptop", 9), ("phone", 7), ("tv", 8)]);
+        d.refresh_tokens();
+        assert!(d.clients[i].dead);
+    }
+
+    /// Regression: with `[api] auth` unset and no tokens file at start, a
+    /// loopback listener stayed open to everybody after the first `token
+    /// add`, until a restart.
+    #[cfg(feature = "net")]
+    #[test]
+    fn a_tokens_file_that_appears_is_required_from_then_on() {
+        let (_root, mut cfg) = auth_daemon("dauthnew", "");
+        cfg.listen = vec!["127.0.0.1:0".into()];
+        let file = std::fs::read(&cfg.tokens).unwrap();
+        std::fs::remove_file(&cfg.tokens).unwrap();
+        let mut d = test_daemon(&cfg);
+        let (mut c, i) = attach_tcp(&mut d, "127.0.0.1");
+        assert_eq!(hello(&mut d, i, &mut c).0, Mode::Off);
+        let _local = attach(&mut d);
+        assert!(d.adopt_tokens() && d.mode == Mode::Off, "no file yet");
+        // a file that cannot be used: nobody is served over TCP
+        std::fs::write(&cfg.tokens, "nonsense\n").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&cfg.tokens, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        assert!(!d.adopt_tokens());
+        std::fs::write(&cfg.tokens, file).unwrap();
+        assert!(d.adopt_tokens());
+        assert_eq!(d.mode, Mode::Required);
+        assert!(d.clients[0].dead && !d.clients[1].dead, "the TCP client goes, the local one stays");
+        assert!(String::from_utf8_lossy(&d.info).contains("\nauth=required\n"));
+        let (mut c, i) = attach_tcp(&mut d, "127.0.0.1");
+        assert!(login(&mut d, i, &mut c, "laptop", &SECRET).is_ok());
     }
 
     /// Without the `net` feature there is no TCP API: whatever [api] says,
@@ -1245,7 +1300,7 @@ mod tests {
         // the first client still finishes its handshake
         assert_eq!(d.clients[0].born_ns, 1);
         assert!(login(&mut d, 0, &mut legit, "laptop", &SECRET).is_ok());
-        // auth off: no per-source limit
+        // auth off: only the limit on all of a source's connections
         let mut clients = Vec::new();
         for k in 0..20 {
             let (_far, b) = pair_stream();
@@ -1254,9 +1309,9 @@ mod tests {
         assert_eq!(clients.len(), 20);
     }
 
-    /// Regression (review of #109): with 57 authenticated subscribers, an
+    /// Regression (review of #109): with authenticated subscribers, an
     /// older legitimate handshake and six pending connections from one
-    /// attacker filled the 64 slots; the attacker's seventh was within its
+    /// attacker filling the slots; the attacker's seventh was within its
     /// per-source quota, so the oldest pending connection, the legitimate
     /// one, made room. Now the attacker's own oldest does, and a newcomer
     /// from a third source takes room from the source holding the most.
@@ -1269,7 +1324,7 @@ mod tests {
         let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
         let key = |s: &str| ip(s).map(auth::source_key);
         let mut far = Vec::new();
-        for k in 0..57u64 {
+        for k in 0..TCP_SLOTS as u64 - 7 {
             let (a, b) = pair_stream();
             far.push(a);
             add_peer(&mut d.clients, b, true, ip(&format!("100.64.1.{k}")), mode, k).unwrap();
@@ -1283,10 +1338,10 @@ mod tests {
             let (a, b) = pair_stream();
             far.push(a);
             add_peer(&mut d.clients, b, true, ip("100.64.0.66"), mode, 200 + k).unwrap();
-            assert!(d.clients.len() <= MAX_CLIENTS);
+            assert!(d.clients.len() <= TCP_SLOTS);
         }
         let from = |d: &Daemon, s: &str| d.clients.iter().filter(|c| c.peer.map(auth::source_key) == key(s)).count();
-        assert_eq!(d.clients.len(), MAX_CLIENTS);
+        assert_eq!(d.clients.len(), TCP_SLOTS);
         assert_eq!(from(&d, "100.64.0.60"), 1, "the legitimate handshake stays");
         assert_eq!(from(&d, "100.64.0.66"), 6);
         assert!(d.clients.iter().all(|c| c.born_ns != 200), "the attacker's oldest made room");
@@ -1407,18 +1462,18 @@ mod tests {
         // eviction prefers a pending client over an older authenticated one
         let mut clients = Vec::new();
         let mut peers = Vec::new();
-        for k in 0..MAX_CLIENTS {
+        for k in 0..TCP_SLOTS {
             let (a, b) = pair_stream();
             peers.push(a);
-            add_client(&mut clients, b, true, 1000 + k as u64).unwrap();
+            add_client(&mut clients, b, true, None, 1000 + k as u64).unwrap();
         }
-        for c in &mut clients[..MAX_CLIENTS - 1] {
+        for c in &mut clients[..TCP_SLOTS - 1] {
             c.gate = Gate::Open;
         }
-        let pend_fd = clients[MAX_CLIENTS - 1].stream.as_raw_fd();
+        let pend_fd = clients[TCP_SLOTS - 1].stream.as_raw_fd();
         let (a, b) = pair_stream();
         peers.push(a);
-        add_client(&mut clients, b, true, 9000).unwrap();
+        add_client(&mut clients, b, true, None, 9000).unwrap();
         assert!(clients.iter().all(|c| c.stream.as_raw_fd() != pend_fd || c.active_ns == 9000));
     }
 

@@ -70,17 +70,22 @@ view) rather than "unreachable", and is not retried until you press `r`
 (or reopen the fleet view).
 
 The daemon refuses to start if the tokens file is readable by anyone else,
-and the client refuses a key file that is. After a failed attempt an
-address may retry after 1 s; five failures in 10 minutes block it for 5
-minutes. Failures are logged with the address and claimed name, never the
-secret.
+and the client refuses a key file that is. (On Windows neither checks who
+can read the file: keep it in your profile, which other users cannot
+read.) The daemon checks at most 10 handshakes a second from one address;
+more wait their turn, and none is refused for the failures of others, so
+nobody can lock out a client that shares their address. Failures are
+logged with the address and claimed name, never the secret, and a token's
+first use from an address with its name (then once an hour).
 
 `auth` defaults to `required` once a tokens file exists. Without one, a
 `listen` address reachable from the network (anything but loopback or
 `localhost`) stops the daemon with a config error naming the missing file:
 running a TCP API without authentication has to be written down as
 `auth = "off"`, not left to a missing file. Loopback-only listeners still
-start without tokens, with a warning. Any other
+start without tokens, with a warning; the first `bedside token add` then
+makes the running daemon require tokens within a minute and drop the TCP
+clients without one. Any other
 value, including the former `"optional"`, stops the daemon with a config
 error. A TCP request sent before authenticating gets `AuthRequired` and the
 connection closes.
@@ -134,8 +139,11 @@ encrypts the traffic. It ends when the client closes its end.
   256 random bits, checked by a Noise handshake over a fresh nonce per
   connection (tags checked in constant time), so it is never sent and a
   captured handshake cannot be replayed. Revoke a token with `bedside token
-  revoke NAME`; to rotate one, revoke it and add a new one. Tokens do not
-  expire.
+  revoke NAME`; to rotate one, revoke it and add a new one, which also ends
+  the connections made with the old secret. Tokens do not
+  expire. The strength is all in the secret's randomness (a recorded
+  handshake lets its holder test guesses offline), so use only secrets that
+  `bedside token add` made, never a password.
 - **What encryption protects.** An attacker on the path sees only the
   token name, the timing and the sizes of what goes by; cannot read,
   change, replay or reorder it; and cannot pose as the daemon without the
@@ -143,6 +151,8 @@ encrypts the traffic. It ends when the client closes its end.
   holds a token (or the daemon's tokens file) can pose as that daemon to
   that token's clients, and read what a recorded session of it carried
   only if they also held an ephemeral key, which never leaves memory.
+  A session keeps its keys for as long as it lasts (no rekeying): its
+  record counter has 64 bits, and each record is at most 64 KiB.
   The local socket is never encrypted.
 - **What it does not protect.** With `auth = "off"` the traffic is
   neither encrypted nor integrity-protected, and the client does not
@@ -160,11 +170,13 @@ encrypts the traffic. It ends when the client closes its end.
   everything.
 - **Before authenticating** a TCP client may only send its hello and the
   key exchange (1 KiB frames, 10 s to finish); anything else closes the connection.
-  64 connections are served at once; one address (or IPv6 /64) holds at
-  most 8 unauthenticated ones, failed attempts are rate-limited per
-  address, and idle connections close after 30 s. Many addresses together
-  can still keep new clients from connecting; an authenticated client is
-  trusted not to flood the daemon with expensive queries.
+  64 connections are served at once, 8 of them kept for local clients; one
+  address (or IPv6 /64) holds at most 32, of which at most 8
+  unauthenticated, one token at most 16, and idle connections close after
+  30 s. Many addresses together can still keep new TCP clients from
+  connecting. An authenticated client that sends many requests takes turns
+  with the others and does not hold up the samples, but a single expensive
+  query is answered whole: it is trusted not to send those all the time.
 - **What it serves.** The API is read-only: no request names a file or
   writes data; `reload` re-reads the daemon's own config file and is
   refused over TCP. Process command lines (`proc_args`) and the
