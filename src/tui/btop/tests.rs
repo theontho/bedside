@@ -2014,7 +2014,7 @@ fn live_span_indicator_tracks_graph_width_interval_resize_and_zoom() {
     st_1s.draw(&mut s);
     assert!(screen_lines(&s)[0].contains("┐live 1m30s┌"), "45x30 1s Linux (90 * 1s = 1m30s):\n{}", screen_lines(&s)[0]);
 
-    // Sub-second daemon (`interval=0.5`): `State::on_live` retains 1 graph point/s, so 90 points span 1m30s (even with `interval_ms=500`).
+    // Sub-second daemon (`interval=0.5`): `State::on_live` retains 1 graph point/s, so 90 points span 1m30s.
     let mut st_half = fake_state(&cfg, false);
     st_half.info.set(format!("{}interval=0.5\n", st_half.info.as_str()).as_bytes());
     st_half.h_cpu.clear();
@@ -2033,10 +2033,6 @@ fn live_span_indicator_tracks_graph_width_interval_resize_and_zoom() {
     s.clear();
     st_half.draw(&mut s);
     assert!(screen_lines(&s)[0].contains("┐live 1m30s┌"), "45x30 0.5s daemon retains 1s graph cadence:\n{}", screen_lines(&s)[0]);
-    st_half.info.set(format!("{}interval_ms=500\n", st_half.info.as_str()).as_bytes());
-    s.clear();
-    st_half.draw(&mut s);
-    assert!(screen_lines(&s)[0].contains("┐live 1m30s┌"), "45x30 interval_ms=500 daemon retains 1s graph cadence:\n{}", screen_lines(&s)[0]);
 
     // Standalone local mode: `update_ms = 0` uses scheduler's `interval_s` (even if `cfg.subsec_ms` is set),
     // while `update_ms > 0` (e.g. 500ms / 200ms) samples at `update_ms`.

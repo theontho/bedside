@@ -36,7 +36,7 @@ that row back to the view.
 |---|---|
 | `q` | quit |
 | `?` | help and options over any view: the keys of the view shown and the options (saved on change); in it `0` `1` `2` pick a panel preset (defaults, CPU and processes, everything but processes) and `S` opens the storage page |
-| `tab` / `shift-tab` | switch host (or press `f` for fleet view, where `1`–`9` or click opens a host) |
+| `tab` / `shift-tab` | switch host (or press `f` for fleet view, where `1`–`9`, a click, or the arrows and `Enter` open a host) |
 | `+` / `z` | zoom in |
 | `-` / `Z` | zoom out (live → 1h → 1d → 1w → 1mo → 3mo → 1y; the months and the year come from the 15-minute tier). Not past the level that already shows all of the host's history: the status line says when it starts, and a window that starts before the data says `since 11-04` in its label |
 | `←` / `→`, or `h` / `l` | scroll back and forth |
@@ -47,7 +47,8 @@ that row back to the view.
 | `v` | fleet view: cards or a table with one line per host; by default the table when the cards do not fit (`v` picks the other one, `v` again goes back to choosing by size) |
 | `n` `s` `c` `m` `w` `g` `l` `u` | fleet view: sort the hosts (cards and table) by name, state, CPU, memory, power, GPU, load or uptime; `<` / `>` step through every column, a click on a table heading sorts by it; the same key again reverses the order |
 | `/` | fleet view: show only hosts whose name holds the text typed (`Enter` keeps it, `Esc` clears it) |
-| `e` | fleet view: energy and cost per host over a period (in it, `d` switches between today and the last 7 or 30 days, `D` types in another number of days, `n` `w` `c` sort by name, kWh, cost) |
+| `e` | fleet view: energy and cost per host over a period (in it, `d` switches between today and the last 7 or 30 days, `n` `w` `c` sort by name, kWh, cost) |
+| `↑` `↓` `←` `→`, `Enter` | fleet view: pick a host (`▶`), open it; `Esc` drops the pick |
 | `p` | privacy level for screenshots |
 | `r` | reconnect now |
 | `c` `m` `d` `n` `e` | sort the process box by CPU, memory, disk, network or energy; `T` by cumulative CPU time, TIME+ (only the keys the host offers); the active key again (or a tap on its tag) reverses the order |
@@ -316,7 +317,9 @@ value) the TUI draws without colours, only bold and dim text;
 - A host whose data has not arrived yet shows "loading…", never the
   previous host's values.
 - A dropped, silent or refused connection is retried with backoff from 1 s
-  to 10 s. While the local daemon is down, the TUI samples by itself.
+  to 10 s. One the daemon refuses for too many failed attempts is tried
+  again after 1 minute, then 2, up to 5; a rejected or missing token only
+  when you press `r`. While the local daemon is down, the TUI samples by itself.
 - A `[hosts]` entry that is this machine is skipped, since the local socket
   already shows it.
 

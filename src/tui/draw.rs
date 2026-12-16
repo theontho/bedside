@@ -23,6 +23,15 @@ impl ListScroll {
         self.first.min(max)
     }
 
+    /// The first item and the room the last frame had.
+    pub fn shown_first(&self) -> usize {
+        self.first.min(self.max.get())
+    }
+
+    pub fn room(&self) -> usize {
+        self.page.get()
+    }
+
     pub fn nav(&mut self, n: Nav) -> bool {
         let (max, page) = (self.max.get(), self.page.get());
         let old = self.first.min(max);

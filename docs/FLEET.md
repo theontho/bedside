@@ -44,8 +44,12 @@ top border, the CPU and GPU models in the bottom one (`Ryzen 5 5600X
 collector-copy and paused/stale cards show their graph's timespan on the
 right of the bottom border, replaced while hovering), and a
 line with network, busiest disk, hottest sensor, load and the busiest
-process. The view keeps its own connections with the same backoff (name
-lookups run on a thread, every address is tried) and fills the graphs with
+process. The arrow keys pick a host (`▶`, in the cards, the table and the
+period view) and `Enter` opens it; `Enter` also opens the only host a
+filter leaves. The view keeps its own connections with the same backoff
+plus up to a quarter (so hosts lost together do not come back at once),
+looks names up on a thread (one lookup per host at a time), tries every
+address and fills the graphs with
 the last few minutes on connect. A host listed twice is shown once. In short
 panes the hosts sit side by side. Cards keep at least 5 rows; with more
 hosts than fit the view scrolls by card rows and the footer counts the
@@ -55,7 +59,8 @@ When the cards do not fit, the view shows a table instead, one line per
 host: a state dot, its number (`1`-`9` open it), state, CPU, memory, power,
 busiest GPU, load, uptime and, on wide screens, a CPU history (showing
 its timespan in the column header when every host shares the same
-interval); columns drop out as the window narrows. `v` picks cards or the table by hand. The hosts
+interval); columns drop out as the window narrows, and a value too wide
+for its column shows as `###`. `v` picks cards or the table by hand. The hosts
 sort by any column (`n` `s` `c` `m` `w` `g` `l` `u` for name, state, CPU,
 memory, power, GPU, load and uptime; `<` / `>` step through every column; a
 click on a heading; the same key again reverses the order) and `/` filters
@@ -63,10 +68,9 @@ them by name, in the cards as in the table. The table asks each host for
 nothing the cards do not.
 
 `e` shows the fleet's period view (`d` steps through today, 7 and 30
-days, `D` types in a number of days, `n` `w` `c` sort by name, kWh and
-cost): per host the energy at the wall (kWh, average watts and the hours
+days, `n` `w` `c` sort by name, kWh and cost): per host the energy at the wall (kWh, average watts and the hours
 with samples, by the same rules as `summary`) and its cost at that host's
-`price_per_kwh`, over today or the last 7, 30 or `D` days (calendar days,
+`price_per_kwh`, over today or the last 7 or 30 days (calendar days,
 today included), with the fleet's totals below. It is built from the power
 series' rollups that every daemon already keeps, asked for once a minute.
 

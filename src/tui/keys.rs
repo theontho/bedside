@@ -24,6 +24,9 @@ impl<'c> State<'c> {
             self.hover = None;
             return true;
         }
+        if self.fleet_keys() && self.fleet.as_mut().is_some_and(|f| f.drop_cursor()) {
+            return true;
+        }
         if self.show_menu {
             self.show_menu = false;
             return true;
@@ -181,7 +184,7 @@ impl<'c> State<'c> {
                     b'0' => self.apply_preset(0),
                     b'1' => self.apply_preset(1),
                     b'2' => self.apply_preset(2),
-                    b'p' | b'P' => self.privacy = (self.privacy + 1) % 3,
+                    b'p' | b'P' => self.cycle_privacy(),
                     b'W' | b'w' => self.save_btop_config(),
                     b'S' if cfg!(feature = "storage") => self.open_storage(),
                     _ => continue,
@@ -192,15 +195,21 @@ impl<'c> State<'c> {
             if self.show_menu && matches!(k, b'f' | b'F' | b'\t' | b'b' | b'B' | b'?' | b'L') {
                 self.show_menu = false;
             }
-            let fleet_own = self.show_fleet && !self.show_help && !self.show_storage && !self.show_menu;
             // the fleet's cards, table and period view: sort keys, `/`
             // filter, `v` cards or table, `e` periods, `d` period
-            if fleet_own
+            if self.fleet_keys()
                 && let Some(f) = self.fleet.as_mut()
                 && f.on_key(k)
             {
                 self.hover = None;
                 changed = true;
+                continue;
+            }
+            // the host picked with the arrows
+            if matches!(k, b'\r' | b'\n') && self.fleet_keys() {
+                if let Some(i) = self.fleet.as_ref().and_then(|f| f.picked()) {
+                    changed |= self.act(Act::Host(i));
+                }
                 continue;
             }
             // the ports view: sort keys, and the filter takes every key
@@ -317,7 +326,7 @@ impl<'c> State<'c> {
                     self.persist_btop_opts();
                 }
                 b'f' | b'F' => self.toggle_fleet(),
-                b'p' | b'P' => self.privacy = (self.privacy + 1) % 3,
+                b'p' | b'P' => self.cycle_privacy(),
                 b'0' if self.show_menu => self.apply_preset(0),
                 b'1'..=b'9' => {
                     let idx = (k - b'1') as usize;
@@ -342,6 +351,11 @@ impl<'c> State<'c> {
             changed = true;
         }
         changed
+    }
+
+    /// The fleet view has the keys: nothing lies over it.
+    fn fleet_keys(&self) -> bool {
+        self.show_fleet && !self.show_help && !self.show_storage && !self.show_menu
     }
 
     /// Arrows, shift-tab, page keys and Home/End; every other complete
@@ -373,6 +387,14 @@ impl<'c> State<'c> {
                     _ => return false,
                 }
                 return true;
+            }
+            if self.fleet_keys() && matches!(a, b'A'..=b'D') {
+                let d = [(0, -1), (0, 1), (1, 0), (-1, 0)][usize::from(a - b'A')];
+                let moved = self.fleet.as_mut().is_some_and(|f| f.move_cursor(d));
+                if moved {
+                    self.hover = None;
+                }
+                return moved;
             }
             match a {
                 b'D' => self.scroll(1),

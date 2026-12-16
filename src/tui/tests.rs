@@ -758,10 +758,10 @@ fn fleet_a_click_on_a_card_opens_that_host_wheel_and_keys_scroll_by_rows() {
     let (sc, g) = f(&st);
     assert!(g.scrolls());
     assert_eq!(sc, 0);
-    // wheel down: one card row; ↓ one more; PgDn a page; End; Home
+    // wheel down: one card row, and one more; PgDn a page; End; Home
     st.on_keys(b"\x1b[<65;10;10M");
     assert_eq!(f(&st).0, 1);
-    st.on_keys(b"\x1b[B");
+    st.on_keys(b"\x1b[<65;10;10M");
     assert_eq!(f(&st).0, 2);
     st.on_keys(b"\x1b[6~");
     assert_eq!(f(&st).0, 2 + g.vis - 1);
@@ -788,6 +788,104 @@ fn fleet_a_click_on_a_card_opens_that_host_wheel_and_keys_scroll_by_rows() {
     assert!(click(&mut st, &mut s, card.x + 2, card.y + 1));
     assert!(!st.show_fleet);
     assert_eq!(st.host_i, last);
+    // the keyboard alone: the last host and the one before it, Enter
+    st.on_keys(b"f\x1b[F");
+    st.draw(&mut s);
+    assert!(!st.on_keys(b"\r"), "no host picked yet");
+    for _ in 0..g.vis {
+        st.on_keys(b"\x1b[B");
+        st.draw(&mut s);
+    }
+    assert!(st.show_fleet && st.on_keys(b"\x1b[A\r"));
+    assert!(!st.show_fleet);
+    assert_eq!(st.host_i, last - 1);
+    assert!(std::mem::take(&mut st.want_connect));
+    // Esc drops the cursor, and Enter then opens nothing
+    st.on_keys(b"f\x1b[B");
+    assert!(st.on_esc() && !st.on_keys(b"\r") && st.show_fleet);
+}
+
+/// TUI-16: `p` masks (and shows again) the host a connection's status names.
+#[test]
+fn privacy_masks_the_host_in_the_status_line_at_once() {
+    let cfg = Config::default();
+    let mut st = State::new(&cfg);
+    st.hosts.push(Host { name: "local".into(), addr: "/nonexistent".into(), token: String::new() });
+    st.hosts.push(Host { name: "zqbox".into(), addr: "zqaddr:1".into(), token: String::new() });
+    st.host_i = 1;
+    st.have_data = true;
+    type Case = (&'static str, fn(&mut State));
+    let cases: [Case; 4] = [
+        ("cannot connect to", |st| st.connect_failed()),
+        ("auth failed for", |st| st.auth_failed(&bedside_client::AuthError::Rejected)),
+        ("refused the connection", |st| st.auth_failed(&bedside_client::AuthError::RateLimited)),
+        ("protocol 3", |st| st.wrong_version(&ConnError::Version { daemon: 3 })),
+    ];
+    for (what, fail) in cases {
+        fail(&mut st);
+        assert!(st.status.contains(what) && st.status.contains("zqbox"), "{}", st.status);
+        for _ in 0..2 {
+            assert!(st.on_keys(b"p"));
+            assert!(st.status.contains(what) && st.status.contains("host 2") && !st.status.contains("zq"), "{}", st.status);
+        }
+        st.on_keys(b"p");
+        assert!(st.status.contains("zqbox"), "{}", st.status);
+        // made while masked, then shown
+        st.on_keys(b"p");
+        fail(&mut st);
+        assert!(!st.status.contains("zq"), "{}", st.status);
+        st.on_keys(b"pp");
+        assert!(st.status.contains("zqbox"), "{}", st.status);
+    }
+    // a notice may name anything: gone with the next level
+    st.set_status(format_args!("saved to zqfile"));
+    st.on_keys(b"p");
+    assert!(!st.status.contains("zqfile"), "{}", st.status);
+}
+
+/// SEC-3: the daemon's rate limit passes, so the host view tries again by
+/// itself after a long wait; a rejected token waits for `r`.
+#[test]
+fn a_rate_limited_host_is_retried_after_a_long_wait() {
+    use bedside_client::AuthError;
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    for want_s in [60, 120, 240, 300, 300] {
+        let t0 = sys::mono_ns();
+        st.auth_failed(&AuthError::RateLimited);
+        assert_eq!((st.reconnect_at_ns - t0) / 1_000_000_000, want_s);
+        assert!(st.status.contains(&format!("retrying in {want_s}s")), "{}", st.status);
+    }
+    // a lost connection after that: the usual short wait
+    st.conn_lost("closed");
+    assert!(st.backoff_ms <= 10_000);
+    st.auth_failed(&AuthError::Rejected);
+    assert_eq!(st.reconnect_at_ns, 0);
+    assert!(st.status.contains("r retries"), "{}", st.status);
+    st.auth_failed(&AuthError::Other("Busy".into()));
+    assert_eq!(st.backoff_ms, 10_000);
+}
+
+/// TUI-8: a connection that is never opened (a resolver that hangs) is
+/// given up and retried.
+#[test]
+fn opening_a_connection_has_a_deadline() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    st.hosts.push(Host { name: "far".into(), addr: "far:1".into(), token: String::new() });
+    st.host_i = 1;
+    st.connecting = true;
+    let mut app = App { scr: Screen::default(), st, frames: 0, bytes_out: 0, mouse: false, opening: None, wake: None };
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let now = sys::mono_ns();
+    app.opening = Some(Opening { at_ns: now, host_i: 1, retry: false, since: None, rx });
+    assert!(!app.finish_connect() && app.st.connecting);
+    app.opening.as_mut().unwrap().at_ns = now.saturating_sub(31_000_000_000).max(1);
+    if now > 31_000_000_000 {
+        assert!(app.finish_connect());
+        assert!(!app.st.connecting && app.opening.is_none() && app.st.reconnect_at_ns != 0);
+        assert!(app.st.status.contains("cannot connect to far"), "{}", app.st.status);
+    }
 }
 
 #[test]

@@ -2,6 +2,7 @@
 //! fill-in after connecting and the frames that arrive; local sampling.
 
 use super::*;
+use bedside_client::AuthError;
 
 pub(super) struct Local {
     reg: Registry,
@@ -10,6 +11,37 @@ pub(super) struct Local {
     procs: crate::procs::Scanner,
     /// CPU package power since the last process scan (energy split)
     procs_w: crate::procs::PowerMean,
+}
+
+/// Whether a refused handshake is worth another try later: not a token that
+/// is missing, rejected or unreadable, nor a daemon that cannot prove who it
+/// is. Those stay until the setting changes.
+pub(super) fn retryable(e: &AuthError) -> bool {
+    !matches!(
+        e,
+        AuthError::Rejected
+            | AuthError::Required
+            | AuthError::NoToken
+            | AuthError::NoRemote
+            | AuthError::Key(_)
+            | AuthError::NotEncrypted
+            | AuthError::ServerProof
+    )
+}
+
+/// The wait after a refusal worth retrying, in ms: 1 minute doubling to 5
+/// when the daemon limits this address, else from 10 s.
+pub(super) fn refused_wait_ms(last: u64, e: &AuthError) -> u64 {
+    let first = if matches!(e, AuthError::RateLimited) { 60_000 } else { 10_000 };
+    last.saturating_mul(2).clamp(first, 300_000)
+}
+
+/// A refusal in words.
+pub(super) fn refusal(e: &AuthError) -> String {
+    match e {
+        AuthError::RateLimited => "too many failed attempts from this address".into(),
+        e => proto::why(e),
+    }
 }
 
 /// What `drain_frames` took from the connection.
@@ -180,38 +212,54 @@ impl<'c> State<'c> {
     pub(super) fn conn_lost(&mut self, why: &str) {
         self.conn = None;
         let wait = self.schedule_reconnect();
-        self.set_conn_status(true, format_args!("daemon connection {why}; reconnecting in {wait}s (r now)"));
+        self.set_conn_status(true, |_| format!("daemon connection {why}; reconnecting in {wait}s (r now)"));
     }
 
     /// A connection attempt failed.
     pub(super) fn connect_failed(&mut self) {
         let wait = self.schedule_reconnect();
         let urgent = self.backoff_ms == 1000;
-        let h = self.hosts[self.host_i].clone();
+        let addr = self.hosts[self.host_i].addr.clone();
         if self.host_i == 0 {
             self.start_local();
-            let addr = if self.privacy >= 1 { "this host" } else { &h.addr };
-            self.set_conn_status(urgent, format_args!("no daemon on {addr}: sampling locally, retrying in {wait}s"));
-        } else if self.privacy >= 1 {
-            let name = self.host_name().into_owned();
-            self.set_conn_status(urgent, format_args!("cannot connect to {name}; retrying in {wait}s (r now)"));
-        } else {
-            self.set_conn_status(urgent, format_args!("cannot connect to {} ({}); retrying in {wait}s (r now)", h.name, h.addr));
-            if !self.have_data {
-                self.info.set(b"");
-                self.dir.clear();
+            self.set_conn_status(urgent, |p| {
+                let addr = if p >= 1 { "this host" } else { &addr };
+                format!("no daemon on {addr}: sampling locally, retrying in {wait}s")
+            });
+            return;
+        }
+        let (name, masked) = (self.hosts[self.host_i].name.clone(), self.host_name_at(1).into_owned());
+        self.set_conn_status(urgent, |p| {
+            if p >= 1 {
+                format!("cannot connect to {masked}; retrying in {wait}s (r now)")
+            } else {
+                format!("cannot connect to {name} ({addr}); retrying in {wait}s (r now)")
             }
+        });
+        if !self.have_data {
+            self.info.set(b"");
+            self.dir.clear();
         }
     }
 
-    /// The daemon refused to authenticate us: no automatic retries (they
-    /// would only run into its rate limit); `r` tries again.
-    fn auth_failed(&mut self, why: String) {
+    /// The daemon refused to authenticate us. A refusal that can pass by
+    /// itself (its rate limit, a garbled handshake) is tried again after a
+    /// long wait; a token it does not take is not, and `r` tries again.
+    pub(super) fn auth_failed(&mut self, e: &AuthError) {
         self.conn = None;
-        self.reconnect_at_ns = 0;
-        self.backoff_ms = 0;
-        let name = self.host_name().into_owned();
-        self.set_conn_status(true, format_args!("auth failed for {name}: {why} (r retries)"));
+        let why = refusal(e);
+        let names = [self.host_name_at(0).into_owned(), self.host_name_at(1).into_owned()];
+        let name = |p: u8| &names[usize::from(p >= 1)];
+        if retryable(e) {
+            self.backoff_ms = refused_wait_ms(self.backoff_ms, e);
+            self.reconnect_at_ns = sys::mono_ns() + self.backoff_ms * 1_000_000;
+            let wait = self.backoff_ms / 1000;
+            self.set_conn_status(true, |p| format!("{} refused the connection: {why}; retrying in {wait}s (r now)", name(p)));
+        } else {
+            self.reconnect_at_ns = 0;
+            self.backoff_ms = 0;
+            self.set_conn_status(true, |p| format!("auth failed for {}: {why} (r retries)", name(p)));
+        }
         if !self.have_data {
             self.info.set(b"");
             self.dir.clear();
@@ -221,12 +269,12 @@ impl<'c> State<'c> {
 
     /// The daemon speaks another protocol version: no automatic retries
     /// (it will not change by itself); `r` tries again.
-    fn wrong_version(&mut self, e: &ConnError) {
+    pub(super) fn wrong_version(&mut self, e: &ConnError) {
         self.conn = None;
         self.reconnect_at_ns = 0;
         self.backoff_ms = 0;
-        let name = self.host_name().into_owned();
-        self.set_conn_status(true, format_args!("{name}: {e} (r retries)"));
+        let names = [self.host_name_at(0).into_owned(), self.host_name_at(1).into_owned()];
+        self.set_conn_status(true, |p| format!("{}: {e} (r retries)", names[usize::from(p >= 1)]));
         // sampling here while no daemon answered: one does now, so stop
         // and say which to upgrade
         if self.local.take().is_some() {
@@ -244,7 +292,7 @@ impl<'c> State<'c> {
     /// A retry after a lost or failed connection (the status line says so):
     /// keep saying it until data arrives, not a plain "loading…".
     fn is_retry(&self) -> bool {
-        !self.conn_status.is_empty() && self.loaded == Some(self.host_i)
+        !self.conn_status().is_empty() && self.loaded == Some(self.host_i)
     }
 
     /// Subscribe on a fresh connection.
@@ -265,8 +313,8 @@ impl<'c> State<'c> {
         self.clear_all_status();
         self.await_live = retry;
         if retry {
-            let host = self.host_name().into_owned();
-            self.set_conn_status(true, format_args!("reconnected; waiting for data from {host}…"));
+            let names = [self.host_name_at(0).into_owned(), self.host_name_at(1).into_owned()];
+            self.set_conn_status(true, |p| format!("reconnected; waiting for data from {}…", names[usize::from(p >= 1)]));
         }
         self.pend_live.clear();
         self.late_prefill = None;
@@ -298,7 +346,7 @@ impl<'c> State<'c> {
                 }
                 self.timeout_prefill();
             }
-            Err(ConnError::Auth(why)) => self.auth_failed(proto::why(&why)),
+            Err(ConnError::Auth(why)) => self.auth_failed(&why),
             Err(e @ ConnError::Version { .. }) => self.wrong_version(&e),
             Err(_) => self.connect_failed(),
         }
@@ -677,7 +725,7 @@ impl App<'_> {
                 let _ = io::Write::write(&mut w, b"c");
             }
         });
-        self.opening = Some(Opening { host_i: self.st.host_i, retry, since, rx });
+        self.opening = Some(Opening { host_i: self.st.host_i, retry, since, rx, at_ns: sys::mono_ns() });
     }
 
     /// Take the connection the thread opened, if it is done. True when it was.
@@ -685,6 +733,9 @@ impl App<'_> {
         let Some(op) = self.opening.as_ref() else { return false };
         let res = match op.rx.try_recv() {
             Ok(r) => r,
+            // long past every limit of its own: given up, the thread's
+            // answer is dropped
+            Err(std::sync::mpsc::TryRecvError::Empty) if sys::mono_ns().saturating_sub(op.at_ns) > OPEN_MAX_NS => Err(ConnError::Timeout),
             Err(std::sync::mpsc::TryRecvError::Empty) => return false,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(ConnError::Closed),
         };
@@ -698,13 +749,18 @@ impl App<'_> {
                 self.st.connected(cn, op.retry);
                 self.st.start_prefill(op.since);
             }
-            Err(ConnError::Auth(why)) => self.st.auth_failed(proto::why(&why)),
+            Err(ConnError::Auth(why)) => self.st.auth_failed(&why),
             Err(e @ ConnError::Version { .. }) => self.st.wrong_version(&e),
             Err(_) => self.st.connect_failed(),
         }
         true
     }
 }
+
+/// How long opening a connection may take in all. Its steps have limits of
+/// their own (the name lookup 10 s, each address 3 s, each answer of the
+/// handshake 3 s); this one ends whatever slips past them.
+const OPEN_MAX_NS: u64 = 30_000_000_000;
 
 /// How long the history fill-in after connecting may take before it is
 /// given up (live samples' graph points are held meanwhile).

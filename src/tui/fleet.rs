@@ -7,6 +7,7 @@
 //! With more hosts than the cards fit, a table takes their place, and `e`
 //! shows the energy and cost per host over a period (`table`).
 use super::btop::{self, Ctx, Rect, Reg, st_, tag, tag_r};
+use super::conn::{refusal, refused_wait_ms, retryable};
 use super::graph::{self, ColorBy, Grad};
 use super::input::{Act, GraphHover, GraphKind, GraphZones, Hint, Hits, Nav};
 use super::term::{Ink, Screen, Style};
@@ -15,6 +16,7 @@ use crate::config::Host as CfgHost;
 use crate::proto::{self, Conn, Fill, Stream, resp};
 use crate::sys;
 use crate::sys::AsRawFd;
+use bedside_client::AuthError;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc;
 
@@ -69,7 +71,8 @@ pub struct FHost {
     idx: usize,
     conn: Option<Conn>,
     /// name lookup in progress (TCP hosts), on its own thread so slow DNS
-    /// never freezes the UI; dropping the receiver abandons it
+    /// never freezes the UI. Kept past its deadline (and while the view is
+    /// closed), so a resolver that hangs holds one thread per host
     res: Option<mpsc::Receiver<Vec<SocketAddr>>>,
     /// its addresses, tried in order until one connects
     addrs: Vec<SocketAddr>,
@@ -78,6 +81,11 @@ pub struct FHost {
     pend: Option<TcpStream>,
     pend_until_ns: u64,
     state: HostState,
+    /// why the daemon refused the last connection ("" when it did not)
+    why: String,
+    /// the host's own time zone, for `--tz host` (None: not asked for, or
+    /// its info names none)
+    zone: Option<crate::tz::Zone>,
     dir: Dir,
     info: Info,
     have: bool,
@@ -143,6 +151,8 @@ impl FHost {
             pend: None,
             pend_until_ns: 0,
             state: HostState::Idle,
+            why: String::new(),
+            zone: None,
             dir: Dir::default(),
             info: Info::default(),
             have: false,
@@ -199,13 +209,6 @@ impl FHost {
     /// Live sampling interval in ms for this host's history rings (clamped to
     /// 1s..=1h to match the remote 1 sample/s graph ring cadence).
     pub(crate) fn live_interval_ms(&self) -> u64 {
-        if let Some(ms) = self.info.num("interval_ms").filter(|&v| v > 0.0) {
-            let ms_clamped = (ms.round() as u64).clamp(1000, 3_600_000);
-            if self.interval_s > 1 && (ms_clamped / 1000) as u32 != self.interval_s {
-                return u64::from(self.interval_s) * 1000;
-            }
-            return ms_clamped;
-        }
         if let Some(secs) = self.info.num("interval").filter(|&v| v > 0.0) {
             let iv_s = secs.clamp(1.0, 3600.0) as u32;
             if self.interval_s > 1 && iv_s != self.interval_s {
@@ -241,7 +244,7 @@ impl FHost {
         Some((samples as u64).saturating_mul(self.live_interval_ms()))
     }
 
-    /// Time anchor `(last_t, interval_ms)` for this host's history rings:
+    /// Time anchor (last sample, ms between samples) for this host's history rings:
     /// collector copies hold 60 s buckets ending at `c.until` aligned to 60 s,
     /// while live hosts use their own `(last_t, live_interval_ms)`.
     pub(crate) fn hover_time_anchor(&self) -> (i64, u64) {
@@ -255,13 +258,22 @@ impl FHost {
 
     fn schedule(&mut self) {
         self.backoff_ms = if self.backoff_ms == 0 { 1000 } else { (self.backoff_ms * 2).min(10_000) };
-        self.reconnect_at_ns = sys::mono_ns() + self.backoff_ms * 1_000_000;
+        self.why.clear();
+        self.retry_later();
+    }
+
+    /// Down until `backoff_ms` from now and up to a quarter more, so hosts
+    /// lost together do not all come back in the same instant.
+    fn retry_later(&mut self) {
+        let mut b = [0u8; 1];
+        let _ = crate::auth::random(&mut b);
+        let wait_ms = self.backoff_ms + self.backoff_ms / 4 * u64::from(b[0]) / 255;
+        self.reconnect_at_ns = sys::mono_ns() + wait_ms * 1_000_000;
         self.state = HostState::Down;
     }
 
     fn failed(&mut self) {
         self.pend = None;
-        self.res = None;
         self.schedule();
     }
 
@@ -270,11 +282,34 @@ impl FHost {
         self.schedule();
     }
 
-    fn auth_failed(&mut self) {
+    /// The daemon refused the handshake: tried again after a long wait when
+    /// that can help, else shown as failed until the view is reopened.
+    fn auth_failed(&mut self, e: &AuthError) {
         self.conn = None;
         self.hs = None;
+        self.why = refusal(e);
+        if retryable(e) {
+            self.backoff_ms = refused_wait_ms(self.backoff_ms, e);
+            self.retry_later();
+            return;
+        }
         self.reconnect_at_ns = 0;
         self.state = HostState::AuthFailed;
+    }
+
+    /// The daemon's info arrived.
+    fn on_info(&mut self, p: &[u8], own_zone: bool) {
+        self.info.set(p);
+        if let Some(iv) = self.info.num("interval") {
+            self.interval_s = iv.clamp(1.0, 3600.0) as u32;
+        }
+        self.find_zone(own_zone);
+    }
+
+    /// Look the host's time zone up (it reads a file), when the view counts
+    /// days in each host's own.
+    fn find_zone(&mut self, own_zone: bool) {
+        self.zone = own_zone.then(|| crate::tz::Zone::of_host(self.info.get("tz"), self.info.get("tz_offset").and_then(|o| o.trim().parse().ok()))).flatten();
     }
 
     fn established(&mut self, stream: Stream) {
@@ -287,7 +322,7 @@ impl FHost {
                 hs.first_frame(&mut b);
                 self.hs = Some(hs);
             }
-            Err(_) => return self.auth_failed(),
+            Err(e) => return self.auth_failed(&AuthError::Key(e)),
         }
         if cn.send(&b).is_err() {
             return self.lost();
@@ -299,7 +334,6 @@ impl FHost {
         self.live_seen = false;
         self.prefilled = false;
         self.filled = false;
-        self.backoff_ms = 0;
         self.reconnect_at_ns = 0;
         self.top_followup_at_ns = 0;
         self.top_retry_armed = false;
@@ -314,6 +348,13 @@ impl FHost {
                 Ok(s) => self.established(s),
                 Err(_) => self.failed(),
             }
+            return;
+        }
+        self.pend_until_ns = sys::mono_ns() + 10_000_000_000;
+        // the last lookup is still out: its answer will do
+        if let Some(rx) = &self.res
+            && matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty))
+        {
             return;
         }
         // resolved again on every attempt (addresses change); the answer is
@@ -334,7 +375,6 @@ impl FHost {
             return self.connect_next();
         }
         self.res = Some(rx);
-        self.pend_until_ns = sys::mono_ns() + 10_000_000_000;
         self.take_resolve();
     }
 
@@ -344,6 +384,8 @@ impl FHost {
         match rx.try_recv() {
             Ok(list) => {
                 self.res = None;
+                self.reconnect_at_ns = 0; // a late answer, in place of a retry
+                self.state = HostState::Connecting;
                 self.addrs = list;
                 self.addr_i = 0;
                 self.connect_next();
@@ -509,6 +551,10 @@ pub struct Fleet {
     pub psort: Option<table::PCol>,
     pub psort_rev: bool,
     pub pscroll: super::ListScroll,
+    /// the host picked with the arrows (an index in `hosts`); Enter opens it
+    cursor: Option<usize>,
+    /// the hosts of the last frame, in its order (the cursor moves on them)
+    shown: Vec<usize>,
 }
 
 impl Fleet {
@@ -535,6 +581,8 @@ impl Fleet {
             psort: None,
             psort_rev: false,
             pscroll: Default::default(),
+            cursor: None,
+            shown: Vec::new(),
             copies: None,
         }
     }
@@ -549,7 +597,7 @@ impl Fleet {
             let now_ns = sys::mono_ns();
             let now = sys::now();
             for h in self.hosts.iter_mut().filter(|h| !h.dup && matches!(h.state, HostState::Down | HostState::AuthFailed | HostState::Version(_))) {
-                let period = period.map(|d| table::host_period_start(&h.info, d, now));
+                let period = period.map(|d| table::host_period_start(h.zone.as_ref(), d, now));
                 let new_period = period.is_some_and(|p| h.copy.as_ref().is_some_and(|c| c.period != p));
                 if h.copy_at_ns != 0 && now_ns.saturating_sub(h.copy_at_ns) < 60_000_000_000 && !new_period {
                     continue;
@@ -568,7 +616,7 @@ impl Fleet {
         for h in &mut self.hosts {
             h.backoff_ms = 0;
             h.reconnect_at_ns = 0;
-            if h.conn.is_none() && h.pend.is_none() && h.res.is_none() && !h.dup {
+            if h.conn.is_none() && h.pend.is_none() && !h.dup {
                 h.hs = None;
                 h.start_connect();
             }
@@ -582,7 +630,6 @@ impl Fleet {
             h.conn = None;
             h.hs = None;
             h.pend = None;
-            h.res = None;
             h.reconnect_at_ns = 0;
             h.top_followup_at_ns = 0;
             h.top_retry_armed = false;
@@ -617,9 +664,9 @@ impl Fleet {
                 continue;
             }
             let hi = self.fd_host[k];
-            changed = true;
             let h = &mut self.hosts[hi];
             if let Some(fd) = h.pend.as_ref().filter(|fd| fd.as_raw_fd() == p.fd) {
+                changed = true;
                 // SO_ERROR: the connect's outcome
                 let failed = !matches!(fd.take_error(), Ok(None));
                 if failed || p.revents & (crate::sys::POLLERR | crate::sys::POLLHUP | crate::sys::POLLNVAL) != 0 {
@@ -632,23 +679,32 @@ impl Fleet {
                 h.established(Stream::Tcp(tcp));
                 continue;
             }
-            self.read_host(hi, 0);
+            changed |= self.read_host(hi, 0);
         }
         changed
     }
 
-    /// Read what host `hi`'s connection has (waiting at most `ms`).
-    fn read_host(&mut self, hi: usize, ms: u64) {
+    /// Read what host `hi`'s connection has (waiting at most `ms`); true
+    /// when a whole frame was in it, or the connection ended.
+    fn read_host(&mut self, hi: usize, ms: u64) -> bool {
         let h = &mut self.hosts[hi];
-        let Some(cn) = h.conn.as_mut() else { return };
+        let Some(cn) = h.conn.as_mut() else { return false };
         match cn.fill(proto::ms(ms)) {
             Ok(Fill::Ready) => {
                 h.last_frame_ns = sys::mono_ns();
-                drain(h);
-                self.mark_dups();
+                let got = drain(h);
+                let changed = got.frames > 0 || h.conn.is_none();
+                // the names that tell one host from another come with info
+                if got.info {
+                    self.mark_dups();
+                }
+                changed
             }
-            Ok(Fill::Eof) | Err(_) => h.lost(),
-            Ok(Fill::WouldBlock) => {}
+            Ok(Fill::Eof) | Err(_) => {
+                h.lost();
+                true
+            }
+            Ok(Fill::WouldBlock) => false,
         }
     }
 
@@ -675,7 +731,7 @@ impl Fleet {
                 h.take_resolve();
                 if h.res.is_none() {
                     changed = true;
-                } else if now >= h.pend_until_ns {
+                } else if h.state == HostState::Connecting && now >= h.pend_until_ns {
                     h.failed(); // a lookup that does not finish
                     changed = true;
                 }
@@ -711,7 +767,7 @@ impl Fleet {
                     changed = true;
                 }
             }
-            if h.conn.is_none() && h.pend.is_none() && h.res.is_none() && h.reconnect_at_ns != 0 && now >= h.reconnect_at_ns {
+            if h.conn.is_none() && h.pend.is_none() && h.reconnect_at_ns != 0 && now >= h.reconnect_at_ns {
                 h.reconnect_at_ns = 0;
                 h.start_connect();
                 changed = true;
@@ -737,8 +793,9 @@ impl Fleet {
             if h.top_followup_at_ns != 0 {
                 t = t.min(h.top_followup_at_ns.saturating_sub(now));
             }
-            // a lookup is checked for its answer every 50 ms
-            if h.res.is_some() {
+            // a lookup is checked for its answer every 50 ms (one past its
+            // deadline: whenever the loop wakes)
+            if h.res.is_some() && h.state == HostState::Connecting {
                 t = t.min(50_000_000);
             }
         }
@@ -759,7 +816,7 @@ impl Fleet {
                 }
                 if h.res.is_some() {
                     h.take_resolve();
-                    resolving |= h.res.is_some();
+                    resolving |= h.res.is_some() && h.state == HostState::Connecting;
                 }
             }
             if done {
@@ -834,7 +891,7 @@ impl Fleet {
     }
 
     /// Hide every host that reports the same name as an earlier, visible
-    /// one. Run over all hosts after each read, so the earlier entry wins
+    /// one. Run over all hosts after each info, so the earlier entry wins
     /// whichever host answers first.
     fn mark_dups(&mut self) {
         for i in 0..self.hosts.len() {
@@ -862,10 +919,19 @@ pub(crate) mod table;
 
 // ---------------------------------------------------------------- frames
 
-fn drain(h: &mut FHost) {
+/// What `drain` took: whole frames, and whether an info was among them.
+#[derive(Clone, Copy, Debug, Default)]
+struct Got {
+    frames: usize,
+    info: bool,
+}
+
+fn drain(h: &mut FHost) -> Got {
     let mut p = std::mem::take(&mut h.frame_buf);
+    let mut got = Got::default();
     while let Some(cn) = h.conn.as_mut() {
         let Ok(Some(ty)) = cn.poll_frame_into(&mut p) else { break };
+        got.frames += 1;
         if let Some(hs) = h.hs.as_mut() {
             let mut out = Vec::new();
             match hs.on_frame(ty, &p, &mut out) {
@@ -882,6 +948,8 @@ fn drain(h: &mut FHost) {
                         break;
                     }
                     h.hs = None;
+                    h.backoff_ms = 0;
+                    h.why.clear();
                     proto::empty_frame(&mut out, proto::req::INFO);
                     proto::subscribe_frame(&mut out);
                     if cn.send(&out).is_err() {
@@ -891,12 +959,18 @@ fn drain(h: &mut FHost) {
                     h.state = HostState::Live;
                 }
                 Err(crate::proto::ConnError::Version { daemon }) => {
-                    h.auth_failed();
+                    (h.conn, h.hs) = (None, None);
                     h.state = HostState::Version(daemon);
                     break;
                 }
+                Err(crate::proto::ConnError::Auth(e)) => {
+                    h.auth_failed(&e);
+                    break;
+                }
+                // not an answer of ours at all: as a lost connection
                 Err(_) => {
-                    h.auth_failed();
+                    h.hs = None;
+                    h.lost();
                     break;
                 }
             }
@@ -912,7 +986,7 @@ fn drain(h: &mut FHost) {
             resp::LIVE => {
                 if let Ok(t) = h.dir.on_live(&p) {
                     // under a second: one sample a second to the graphs
-                    let again = t == h.last_t && (h.info.num("interval").is_some_and(|i| i < 1.0) || h.info.num("interval_ms").is_some_and(|ms| ms < 1000.0));
+                    let again = t == h.last_t && h.info.num("interval").is_some_and(|i| i < 1.0);
                     h.last_t = t;
                     h.have = true;
                     h.live_seen = true;
@@ -939,17 +1013,14 @@ fn drain(h: &mut FHost) {
                 h.pending = 0;
             }
             resp::INFO => {
-                h.info.set(&p);
-                if let Some(iv) = h.info.num("interval") {
-                    h.interval_s = iv.clamp(1.0, 3600.0) as u32;
-                } else if let Some(ms) = h.info.num("interval_ms").filter(|&v| v > 0.0) {
-                    h.interval_s = (ms / 1000.0).clamp(1.0, 3600.0) as u32;
-                }
+                h.on_info(&p, matches!(crate::tz::view(), crate::tz::View::Host));
+                got.info = true;
             }
             _ => {}
         }
     }
     h.frame_buf = p;
+    got
 }
 
 /// Ask for the last few minutes so the histories start full (the answer
@@ -1036,6 +1107,7 @@ fn load_copy(root: &std::path::Path, h: &mut FHost, period: Option<i64>) {
     // the period view's price and currency come with the info
     if h.info.get("host").is_none() {
         h.info = info;
+        h.find_zone(matches!(crate::tz::view(), crate::tz::View::Host));
     }
     h.copy = Some(Box::new(CopyView { pulled: c.pulled_at(), until: c.until(), period: period.unwrap_or(0) }));
 }
@@ -1193,6 +1265,7 @@ pub(crate) fn draw(
         return;
     }
     let nv = order.len();
+    f.shown.clone_from(&order);
     let g = grid_for(s.w, s.h, nv, f.scroll);
     f.grid = g;
     f.scroll = g.first;
@@ -1207,7 +1280,7 @@ pub(crate) fn draw(
         for ci in 0..in_row {
             let bw = s.w / in_row + usize::from(ci < s.w % in_row);
             let (i, h) = vis[first + ci];
-            host_box(cx, s, Rect { x, y, w: bw, h: bh }, h, i, hover, hits.as_deref_mut(), graphs.as_deref_mut());
+            host_box(cx, s, Rect { x, y, w: bw, h: bh }, h, i, f.cursor == Some(h.idx), hover, hits.as_deref_mut(), graphs.as_deref_mut());
             if let Some(ht) = hits.as_deref_mut() {
                 ht.add(x, y, bw, bh, Act::Host(h.idx));
             }
@@ -1231,7 +1304,7 @@ pub(crate) fn draw(
             let segs = [Hint::new(status).styled(cx.warn_st()), more[0], more[1]];
             super::input::hint_line(s, fy, s.w, &segs, 1, hits);
         } else {
-            let nb = sf!(24, "1-{} open a host", f.hosts.len().clamp(1, 9));
+            let nb = sf!(32, "1-{} or Enter opens a host", f.hosts.len().clamp(1, 9));
             let hb = table::count_hint(f, nv);
             // past the fleet's MAX_HOSTS: counted, never shown
             let mb = if f.extra > 0 { sf!(32, "+{} not shown", f.extra) } else { sf!(32, "") };
@@ -1266,13 +1339,18 @@ fn state_label(h: &FHost) -> (super::SBuf<64>, bool) {
         HostState::Live if h.have => (sf!(64, "reconnected · waiting…"), true),
         HostState::Live => (sf!(64, "loading…"), false),
         HostState::Connecting => (sf!(64, "connecting…"), false),
-        HostState::AuthFailed => (sf!(64, "auth failed"), true),
+        HostState::AuthFailed if h.why.is_empty() => (sf!(64, "auth failed"), true),
+        // the first words of the reason: "token rejected (unknown name, …)"
+        HostState::AuthFailed => (sf!(64, "auth failed: {}", h.why.split(['(', ':', ';']).next().unwrap_or("").trim_end()), true),
         HostState::Version(v) if v < proto::VERSION => (sf!(64, "protocol {v}: upgrade bedside there"), true),
         HostState::Version(v) => (sf!(64, "protocol {v}: upgrade bedside here"), true),
         HostState::Idle => (if h.have { sf!(64, "paused") } else { sf!(64, "") }, false),
         HostState::Down => {
             let secs = h.reconnect_at_ns.saturating_sub(now).div_ceil(1_000_000_000);
             let secs = secs.max(1);
+            if !h.why.is_empty() {
+                return (sf!(64, "refused, retrying in {secs}s: {}", h.why), true);
+            }
             (if h.have { sf!(64, "lost · retrying in {secs}s") } else { sf!(64, "unreachable, retrying in {secs}s") }, true)
         }
     }
@@ -1315,14 +1393,25 @@ impl CardLayout {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize, hover: Option<GraphHover>, hits: Option<&mut Hits>, graphs: Option<&mut GraphZones>) {
+fn host_box(
+    cx: &Ctx,
+    s: &mut Screen,
+    r: Rect,
+    h: &FHost,
+    i: usize,
+    picked: bool,
+    hover: Option<GraphHover>,
+    hits: Option<&mut Hits>,
+    graphs: Option<&mut GraphZones>,
+) {
     if r.w < 4 || r.h < 2 {
         return;
     }
-    let col = box_ink(cx, i);
+    let col = if picked { cx.th.hi_fg } else { box_ink(cx, i) };
     btop::frame(cx, s, r, col);
     let in_ = cx.reg(r).sub(1, 1, r.w - 2, r.h - 2);
-    let num = SUPERSCRIPT.get(h.idx).copied().unwrap_or("");
+    let num = sf!(16, "{}{}", if picked { "▶" } else { "" }, SUPERSCRIPT.get(h.idx).copied().unwrap_or(""));
+    let num: &str = &num;
     let full_name = h.label(cx.privacy);
     let num_w = ulen(num);
     // Reserve at most 12 columns for the left host tag when placing right-hand
@@ -1331,6 +1420,8 @@ fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize, hover: Optio
     let x = 2 + (2 + num_w + ulen(&full_name)).min(12);
     let (sl, warn) = state_label(h);
     let fresh_live = !warn && &*sl == "live";
+    // beside the name: without the reason when that does not fit
+    let sl_tag = if r.w >= x + ulen(&sl) + 4 { &*sl } else { sl.split(':').next().unwrap_or("") };
     let span_ms = h.card_span_ms(in_.r.w, in_.r.h, cx.o.graph_symbol.cols());
     // the last live values of a host shown from its copy are stale
     let live = h.have && !h.copy_shown();
@@ -1371,8 +1462,8 @@ fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize, hover: Optio
         } else if end >= x + ulen(&span) + 3 {
             end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(&span, cx.title_st())], false));
         }
-    } else if !sl.is_empty() && end >= x + ulen(&sl) + 3 {
-        end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(&sl, if warn { cx.warn_st() } else { cx.gtext() })], false));
+    } else if !sl_tag.is_empty() && end >= x + ulen(sl_tag) + 3 {
+        end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(sl_tag, if warn { cx.warn_st() } else { cx.gtext() })], false));
     }
     let name = super::cut(&full_name, end.saturating_sub(5 + num_w));
     if !num.is_empty() || !name.is_empty() {
@@ -1403,7 +1494,13 @@ fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize, hover: Optio
         return copy_body(s, r, col, in_, h, c, hover, hits, graphs);
     }
     if !h.have {
-        let msg = if sl.is_empty() { "waiting…" } else { &sl };
+        let msg = if sl.is_empty() {
+            "waiting…"
+        } else if ulen(&sl) <= in_.r.w {
+            &sl
+        } else {
+            sl.split(':').next().unwrap_or("")
+        };
         in_.text_mid(s, msg, if warn { cx.warn_st() } else { cx.gtext() });
         return;
     }
@@ -2064,11 +2161,131 @@ pub(crate) mod tests {
         // port 1 and 2 on localhost refuse: both down, lookups done
         assert_eq!(f.hosts[0].state, HostState::Down);
         assert!(f.hosts[0].res.is_none());
-        // closing with a lookup in flight abandons it
-        f.hosts[1].reconnect_at_ns = 1;
+    }
+
+    /// NET-11: a resolver that hangs holds one lookup per host, however
+    /// often the host is retried or the view reopened.
+    #[test]
+    fn fleet_keeps_one_lookup_per_host_while_a_resolver_hangs() {
+        let mut f = Fleet::new(&hosts(&[("a", "127.0.0.1:1")]));
+        f.open = true;
+        let (tx, rx) = mpsc::channel();
+        let h = &mut f.hosts[0];
+        h.res = Some(rx);
+        h.state = HostState::Connecting;
+        h.pend_until_ns = 1;
+        // past its deadline: down, to be retried, the lookup still out
+        assert!(f.tick());
+        assert!(f.hosts[0].state == HostState::Down && f.hosts[0].res.is_some());
+        for reopen in [false, true] {
+            if reopen {
+                f.close();
+                f.open();
+            } else {
+                f.hosts[0].reconnect_at_ns = 1;
+                f.tick();
+            }
+            assert_eq!(f.hosts[0].state, HostState::Connecting);
+            // the same lookup: its sender still has someone to answer
+            assert!(f.hosts[0].res.is_some() && f.hosts[0].pend.is_none());
+        }
+        // its answer comes late, while the host waits for a retry
+        f.hosts[0].pend_until_ns = 1;
         f.tick();
-        f.close();
-        assert!(f.hosts[1].res.is_none());
+        assert_eq!(f.hosts[0].state, HostState::Down);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        tx.send(vec![l.local_addr().unwrap()]).expect("the first lookup's receiver is still there");
+        assert!(f.tick());
+        let h = &f.hosts[0];
+        assert!(h.res.is_none() && h.state == HostState::Connecting && (h.pend.is_some() || h.conn.is_some()));
+    }
+
+    /// Hosts lost in the same instant do not all come back in one.
+    #[test]
+    fn fleet_retries_are_spread_out() {
+        let mut f = Fleet::new(&hosts(&[("a", "127.0.0.1:1")]));
+        let h = &mut f.hosts[0];
+        let mut waits = std::collections::HashSet::new();
+        for _ in 0..32 {
+            h.backoff_ms = 5000;
+            let t0 = sys::mono_ns();
+            h.schedule();
+            let ms = (h.reconnect_at_ns - t0) / 1_000_000;
+            assert!((10_000..=12_600).contains(&ms), "{ms}");
+            waits.insert(ms / 10);
+        }
+        assert!(waits.len() > 4, "{waits:?}");
+    }
+
+    /// NET-6 and SEC-3: what the daemon says during the handshake decides
+    /// whether the host is tried again, and the card says why.
+    #[test]
+    fn fleet_retries_a_refusal_that_can_pass_and_says_why() {
+        let refuse = |f: &mut Fleet, what: &str| {
+            let (a, mut b) = crate::sys::LocalStream::pair().unwrap();
+            let h = &mut f.hosts[0];
+            h.established(Stream::Local(a));
+            let mut fr = Vec::new();
+            let at = proto::begin(&mut fr, resp::ERR);
+            fr.extend_from_slice(what.as_bytes());
+            proto::end(&mut fr, at);
+            std::io::Write::write_all(&mut b, &fr).unwrap();
+            assert!(matches!(h.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
+            drain(h);
+            assert!(h.conn.is_none() && h.hs.is_none());
+            let wait_s = if h.reconnect_at_ns == 0 { 0 } else { (h.reconnect_at_ns - sys::mono_ns()) / 1_000_000_000 };
+            (h.state, wait_s, state_label(h).0)
+        };
+        let mut f = Fleet::new(&hosts(&[("nas", "/x")]));
+        f.open = true;
+        // the rate limit: a minute, then longer, at most 5 minutes and a quarter
+        let (st, w, label) = refuse(&mut f, proto::auth::err::RATE);
+        assert!(st == HostState::Down && (59..=76).contains(&w), "{st:?} {w}");
+        assert!(label.starts_with("refused, retrying in ") && label.contains("too many failed attempts"), "{}", &*label);
+        for _ in 0..5 {
+            refuse(&mut f, proto::auth::err::RATE);
+        }
+        assert!((299..=376).contains(&refuse(&mut f, proto::auth::err::RATE).1));
+        // any other trouble: from 10 s
+        f.hosts[0].backoff_ms = 0;
+        let (st, w, label) = refuse(&mut f, "TooManyClients");
+        assert!(st == HostState::Down && (9..=13).contains(&w), "{st:?} {w}");
+        assert!(label.contains("TooManyClients"), "{}", &*label);
+        // a token the daemon does not take: not again
+        let (st, w, label) = refuse(&mut f, proto::auth::err::FAILED);
+        assert_eq!((st, w), (HostState::AuthFailed, 0));
+        assert_eq!(&*label, "auth failed: token rejected");
+    }
+
+    /// TUI-2: the names are compared when one can have changed, not on
+    /// every sample.
+    #[test]
+    fn fleet_looks_for_duplicates_after_an_info_only() {
+        let mut f = Fleet::new(&hosts(&[("local", "/x"), ("mac", "/y")]));
+        let mut peers = Vec::new();
+        for h in &mut f.hosts {
+            let (a, b) = crate::sys::LocalStream::pair().unwrap();
+            h.established(Stream::Local(a));
+            h.hs = None;
+            h.state = HostState::Live;
+            h.info.set(b"host=mac\n");
+            peers.push(b);
+        }
+        let mut live = Vec::new();
+        proto::live_frame(&mut live, 1000, std::iter::empty());
+        // half a frame: nothing to draw
+        std::io::Write::write_all(&mut peers[1], &live[..6]).unwrap();
+        assert!(!f.read_host(1, 1000));
+        std::io::Write::write_all(&mut peers[1], &live[6..]).unwrap();
+        assert!(f.read_host(1, 1000));
+        assert!(!f.hosts[1].dup);
+        let mut info = Vec::new();
+        let at = proto::begin(&mut info, resp::INFO);
+        info.extend_from_slice(b"host=mac\n");
+        proto::end(&mut info, at);
+        std::io::Write::write_all(&mut peers[1], &info).unwrap();
+        assert!(f.read_host(1, 1000));
+        assert!(f.hosts[1].dup);
     }
 
     pub(crate) fn screen_line(s: &Screen, y: usize) -> String {
@@ -2588,33 +2805,13 @@ pub(crate) mod tests {
             assert!(sym_row0.contains("┐live 1m18s┌") && sym_row0.contains("┐live 2m36s┌"), "{sym:?}:\n{sym_row0}");
         }
 
-        // Sub-second interval_ms=500 clamps to 1s ring cadence; interval_ms=1500 (via INFO) keeps 1500ms; interval_ms=2000 uses 2s.
-        f.hosts[0].info.set(b"host=linux-box\ninterval_ms=500\n");
-        f.hosts[1].info.set(b"host=mac-box\ninterval_ms=2000\n");
-        s.clear();
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        let ms_row0 = screen_line(&s, 0);
-        assert!(ms_row0.contains("┐live 2m36s┌") && ms_row0.contains("┐live 5m12s┌"), "interval_ms:\n{ms_row0}");
-
-        // Simulate real resp::INFO with interval_ms=1500 (regression: rounded interval_s=2 must not override 1500ms).
-        let (a, mut srv) = crate::sys::LocalStream::pair().unwrap();
-        f.hosts[0].established(Stream::Local(a));
-        f.hosts[0].hs = None;
-        let mut info_fr = Vec::new();
-        let at = proto::begin(&mut info_fr, resp::INFO);
-        info_fr.extend_from_slice(b"host=linux-box\ninterval_ms=1500\n");
-        proto::end(&mut info_fr, at);
-        std::io::Write::write_all(&mut srv, &info_fr).unwrap();
-        assert!(matches!(f.hosts[0].conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
-        drain(&mut f.hosts[0]);
+        // The daemon's `interval` may hold a fraction: 1.5 s between samples.
+        f.hosts[0].on_info(b"host=linux-box\ninterval=1.5\n", false);
         assert_eq!(f.hosts[0].live_interval_ms(), 1500);
-        f.hosts[0].conn = None;
-        f.hosts[0].state = HostState::Live;
-        f.hosts[0].live_seen = true;
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
         // 78 * 2 * 1500ms = 234_000ms = 3m54s
-        assert!(screen_line(&s, 0).contains("┐live 3m54s┌"), "interval_ms=1500:\n{}", screen_line(&s, 0));
+        assert!(screen_line(&s, 0).contains("┐live 3m54s┌"), "interval=1.5:\n{}", screen_line(&s, 0));
 
         // Long 64-char runner hostname on an 80-col card truncates cleanly without pushing out `live <span...>`.
         f.hosts[0].info.set(b"host=iad20-gt1025-9be11136-700f-4ccc-b026-b10ca59adf63-4AE6CBB3954D\ninterval=1\n");

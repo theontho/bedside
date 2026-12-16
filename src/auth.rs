@@ -55,9 +55,10 @@ pub fn client_hs(token: &str) -> Result<ClientHs, KeyError> {
 /// Connect to `addr` and run the handshake: over TCP with `token` ("" =
 /// none; see bedside_client::auth::TokenSpec), which sets up an encrypted
 /// session, within `timeout_ms`. The local socket needs no token (and the
-/// setting is not read there).
+/// setting is not read there). The lookup of a host's name gets 10 s (or
+/// `timeout_ms`, if longer), so a resolver that hangs ends the attempt.
 pub fn open(addr: &str, token: &str, timeout_ms: u64) -> Result<Conn, ConnError> {
-    let cn = crate::proto::open_raw(addr)?;
+    let cn = Conn::new(crate::proto::connect_timeout(addr, crate::proto::ms(timeout_ms.max(10_000)))?);
     let hs = if cn.stream().is_tcp() { client_hs(token).map_err(|e| ConnError::Auth(e.into()))? } else { ClientHs::with_key(None) };
     bedside_client::auth::run(cn, hs, crate::proto::ms(timeout_ms))
 }
