@@ -378,7 +378,7 @@ mod tests {
         assert!(l.starts_with("tcp   0.0.0.0") && l.contains("77489 ControlCenter"), "{l}");
         // a command line without its program's path
         let py = all.lines().find(|l| l.contains("   80 ")).unwrap();
-        assert!(py.ends_with("77485 Python               /Users/mac/src/homebase/hub.py --catalog /Users/mac/src/homebase/catalog.json serve"), "{py}");
+        assert!(py.ends_with("77485 Python               /Users/sam/src/catalog-hub/hub.py --catalog /Users/sam/src/catalog-hub/catalog.json serve"), "{py}");
         // by port: 22 first
         assert!(all.lines().nth(2).is_some_and(|l| l.contains("   22 ") && l.contains("launchd")), "{all}");
         let mut v = v;
@@ -399,7 +399,7 @@ mod tests {
         assert!(end.lines().nth(1).is_some_and(|l| l.ends_with("▲ 49 more")), "{end}");
     }
 
-    /// gpu-box's answer (procfs, the daemon not root): sockets of other
+    /// A Linux answer (procfs, the daemon not root): sockets of other
     /// users' processes have no process; the title says how many processes
     /// could not be read.
     #[test]
@@ -409,7 +409,7 @@ mod tests {
         assert!(all.starts_with("mac · ports · 80 listening · 364 processes not readable"), "{all}");
         let ssh = all.lines().find(|l| l.contains("   22 ")).unwrap();
         assert!(ssh.trim_end().ends_with('-'), "{ssh}");
-        assert!(all.lines().any(|l| l.starts_with("tcp   100.86.204.19") && l.contains(" 7777 1078135 bedside") && l.ends_with(" daemon")), "{all}");
+        assert!(all.lines().any(|l| l.starts_with("tcp   203.0.113.7") && l.contains(" 7777 1078135 bedside") && l.ends_with(" daemon")), "{all}");
     }
 
     /// `/` filters as you type (on what is shown), Esc clears.
@@ -443,7 +443,7 @@ mod tests {
             let cx = Ctx { privacy: lvl, anon: &anon, ..Ctx::DEFAULT };
             for (w, h) in [(200, 80), (80, 24), (40, 12)] {
                 let all = draw(&v, &cx, w, h);
-                for bad in ["/Users/", "homebase", "hub.py", "100.103.", "fd7a:", "/System/", "/sbin/"] {
+                for bad in ["/Users/", "catalog-hub", "hub.py", "203.0.113.", "2001:db8", "/System/", "/sbin/"] {
                     assert!(!all.contains(bad), "privacy {lvl} {w}x{h}: {bad}\n{all}");
                 }
                 assert!(all.contains("0.0.0.0"), "{all}");
@@ -458,7 +458,7 @@ mod tests {
             }
             // the hidden path does not match the filter
             let mut f = view(fixtures::MAC_PORTS);
-            for &k in b"/homebase" {
+            for &k in b"/catalog-hub" {
                 f.on_key(k);
             }
             assert!(draw(&f, &cx, 120, 30).contains("no socket matches"), "privacy {lvl}");
@@ -484,6 +484,12 @@ mod tests {
         let mut v = view(fixtures::MAC_PORTS);
         v.on_error(b"Sys");
         assert!(draw(&v, &Ctx::DEFAULT, 80, 24).contains("cannot list the listening sockets: Sys"));
+        // letters beyond ASCII too
+        let mut v = view("t=1\n\ntcp\t::\t80\t1\t1\t0\tcafé\t-\ntcp\t::\t81\t2\t1\t0\tcafe\t-\n");
+        for &k in "/É".as_bytes() {
+            assert!(v.on_key(k));
+        }
+        assert!(draw(&v, &Ctx::DEFAULT, 80, 24).contains("1 of 2"));
         // a full filter keeps taking keys (none falls through as a shortcut)
         let mut v = view(fixtures::MAC_PORTS);
         assert!(v.on_key(b'/'));
@@ -504,7 +510,7 @@ mod tests {
         assert_eq!(ports_of(&Ctx::DEFAULT, &l, 1), "tcp :22 :445 127.0.0.1:8021 [::1]:8021 · udp :137 :138");
         assert_eq!(ports_of(&Ctx::DEFAULT, &l, 4242), "");
         let ts = ports_of(&Ctx::DEFAULT, &l, 84874);
-        assert!(ts.starts_with("tcp 100.103.80.104:2708 [fd7a:"), "{ts}");
+        assert!(ts.starts_with("tcp 203.0.113.4:2708 [2001:db8:"), "{ts}");
         let anon = super::super::anon::Anon::new();
         let cx = Ctx { privacy: 1, anon: &anon, ..Ctx::DEFAULT };
         let ts = ports_of(&cx, &l, 84874);

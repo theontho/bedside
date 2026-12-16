@@ -1273,8 +1273,8 @@ fn ports_view_and_detail_card_ports_keys() {
     assert!(frame_text(&s).starts_with("gpu-box · ports · 80 listening"), "{}", frame_text(&s));
     assert!(hit_of(&st, Act::Key(b'b')).is_some(), "the footer's b back");
     // the filter takes every key, also the view's own and the global ones
-    st.on_keys(b"/rex");
-    assert!(st.show_ports && st.ports.filter == "rex");
+    st.on_keys(b"/termshare");
+    assert!(st.show_ports && st.ports.filter == "termshare");
     st.draw(&mut s);
     assert!(frame_text(&s).starts_with("gpu-box · ports · 24 of 80"), "{}", frame_text(&s));
     assert!(st.on_esc());
