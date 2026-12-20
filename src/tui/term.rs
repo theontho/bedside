@@ -1320,8 +1320,10 @@ mod tests {
         replay(&flushed(&mut s), &mut shown, n * 2);
         let same = |s: &Screen, shown: &[(char, Style)]| {
             for (c, got) in s.back.iter().zip(shown) {
-                // a blank shows its background only
-                assert!(c.ch == got.0 && c.st.bg == got.1.bg && (c.ch == ' ' || c.st == got.1), "{c:?} shown as {got:?}");
+                // a blank shows its background only (and is a no-break
+                // space where WIN_FILL says so)
+                let ch = if got.0 == '\u{a0}' { ' ' } else { got.0 };
+                assert!(c.ch == ch && c.st.bg == got.1.bg && (c.ch == ' ' || c.st == got.1), "{c:?} shown as {got:?}");
             }
         };
         same(&s, &shown);

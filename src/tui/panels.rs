@@ -108,9 +108,9 @@ pub struct PanelState {
     pub expanded_groups: HashSet<GroupId>,
     /// an action waiting for y/n (local host only)
     pub kill_confirm: Option<(i32, procs::PAction)>,
-    /// when the process of the open prompt started: by the answer its pid
-    /// may be another's
-    pub prompt_start: Option<u64>,
+    /// when the displayed process of the open prompt started (Unix ms): by
+    /// the answer its pid may be another's
+    pub prompt_start: Option<i64>,
     /// the signal menu (`X`) is open for this pid
     pub sig_menu: Option<i32>,
     /// `0` in that menu: the name or number of a signal, being typed
@@ -418,8 +418,9 @@ impl PanelState {
 
     /// Close the signal menu, its input or the y/n question; whether one
     /// was open.
-    fn cancel_prompt(&mut self) -> bool {
+    pub fn cancel_prompt(&mut self) -> bool {
         // all three, not only the first one open
+        self.prompt_start = None;
         self.kill_confirm.take().is_some() | self.sig_menu.take().is_some() | self.sig_edit.take().is_some()
     }
 
@@ -432,10 +433,15 @@ impl PanelState {
                 let (pid, name) = (*pid, std::mem::take(name));
                 self.sig_edit = None;
                 if name.is_empty() {
+                    self.prompt_start = None;
                     return None;
                 }
                 self.kill_confirm = procs::PAction::from_signal_name(&name).map(|a| (pid, a));
-                return self.kill_confirm.is_none().then(|| format!("no signal called {name} here"));
+                if self.kill_confirm.is_none() {
+                    self.prompt_start = None;
+                    return Some(format!("no signal called {name} here"));
+                }
+                return None;
             }
             8 | 127 => {
                 name.pop();

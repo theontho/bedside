@@ -20,6 +20,8 @@ pub const COL_N: usize = 0;
 pub const COL_MIN: usize = 1;
 pub const COL_AVG: usize = 2;
 pub const COL_MAX: usize = 3;
+pub const COL_SECS: usize = 4;
+const ROLLUP_COLS: usize = 5;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Tier {
@@ -86,7 +88,7 @@ impl ChunkWriter {
         out.u32le(interval);
         out.u32le(slots);
         out.u32le(0); // nseries, patched in finish
-        ChunkWriter { out, body: Vec::new(), nseries: 0, ncols: if kind == Kind::Raw { 1 } else { 4 } }
+        ChunkWriter { out, body: Vec::new(), nseries: 0, ncols: if kind == Kind::Raw { 1 } else { ROLLUP_COLS } }
     }
 
     pub fn add_series(&mut self, scratch: &mut Scratch, name: &str, scale: u32, cols: &[&[i64]]) -> io::Result<()> {
@@ -106,10 +108,10 @@ impl ChunkWriter {
 
     /// Add a series whose columns are already encoded (an entry of another
     /// chunk of the same kind and slot count), copying them as they are.
-    pub fn add_encoded(&mut self, name: &str, scale: u32, body: &[u8]) {
+    pub fn add_encoded(&mut self, name: &str, scale: u32, ncols: usize, body: &[u8]) {
         self.out.vstr(name.as_bytes());
         self.out.varint(scale as u64);
-        self.out.push(self.ncols as u8);
+        self.out.push(ncols as u8);
         self.out.varint(body.len() as u64);
         self.out.extend_from_slice(body);
         self.nseries += 1;
@@ -192,7 +194,11 @@ impl<'a> ChunkReader<'a> {
         }
         let body = self.r.take(blen as usize)?;
         self.seen += 1;
-        if ncols != if self.kind == Kind::Raw { 1 } else { 4 } {
+        let valid = match self.kind {
+            Kind::Raw => ncols == 1,
+            Kind::Rollup => ncols == 4 || ncols == ROLLUP_COLS,
+        };
+        if !valid {
             return Err(Corrupt);
         }
         Ok(Some(Entry { name, scale: scale.min(u32::MAX as u64) as u32, ncols, body }))
@@ -417,7 +423,7 @@ impl Hour {
     }
 }
 
-/// Column-major buffer of the 4 rollup columns of one chunk.
+/// Column-major buffer of the rollup columns of one chunk.
 struct Cols {
     buf: Vec<i64>,
     slots: usize,
@@ -425,14 +431,14 @@ struct Cols {
 
 impl Cols {
     fn new(slots: usize) -> Self {
-        Cols { buf: vec![MISSING; 4 * slots], slots }
+        Cols { buf: vec![MISSING; ROLLUP_COLS * slots], slots }
     }
     fn col(&mut self, c: usize) -> &mut [i64] {
         &mut self.buf[c * self.slots..(c + 1) * self.slots]
     }
-    fn refs(&self) -> [&[i64]; 4] {
+    fn refs(&self) -> [&[i64]; ROLLUP_COLS] {
         let s = self.slots;
-        [&self.buf[..s], &self.buf[s..2 * s], &self.buf[2 * s..3 * s], &self.buf[3 * s..]]
+        [&self.buf[..s], &self.buf[s..2 * s], &self.buf[2 * s..3 * s], &self.buf[3 * s..4 * s], &self.buf[4 * s..]]
     }
 }
 
@@ -465,7 +471,7 @@ trait RollupSource {
     fn has_data(&self) -> bool;
     /// write its buckets into the columns at scale `to`; a bucket it has no
     /// data for keeps what the chunk had
-    fn fill(&self, cols: &mut Cols, to: u32);
+    fn fill(&self, cols: &mut Cols, to: u32, tier_iv: i64);
 }
 
 /// Merge `src` into the rollup chunk of `tier` at `cstart` and rewrite it
@@ -479,6 +485,7 @@ fn merge_rollup<S: RollupSource>(scratch: &mut Scratch, root: &Path, tier: &Tier
         return Ok(());
     }
     let slots = tier.slots() as usize;
+    let tier_iv = tier.interval as i64;
     let old_data = old_rollup(&dir, tier, cstart)?;
     let mut w = ChunkWriter::new(Kind::Rollup, cstart, tier.interval, slots as u32);
     let mut cols = Cols::new(slots);
@@ -489,18 +496,28 @@ fn merge_rollup<S: RollupSource>(scratch: &mut Scratch, root: &Path, tier: &Tier
         while let Ok(Some(e)) = o.next_entry() {
             match index.peek(&e.name) {
                 Some(i) if src[i].has_data() => {
+                    cols.buf.fill(MISSING);
                     if decode_entry(&e, &mut cols.buf, slots, &mut u).is_err() {
                         continue;
                     }
                     index.consume(&e.name);
-                    src[i].fill(&mut cols, e.scale.max(1));
+                    if e.ncols == 4 {
+                        let inferred = SampleSecs::of(&cols.buf[..slots], tier_iv);
+                        for slot in 0..slots {
+                            let n = cols.buf[slot];
+                            if n != MISSING && n > 0 {
+                                cols.col(COL_SECS)[slot] = inferred.covered(slot, n, tier_iv);
+                            }
+                        }
+                    }
+                    src[i].fill(&mut cols, e.scale.max(1), tier_iv);
                     w.add_series(scratch, &e.name, e.scale.max(1), &cols.refs())?;
                 }
                 Some(_) => {
                     index.consume(&e.name);
-                    w.add_encoded(&e.name, e.scale, e.body);
+                    w.add_encoded(&e.name, e.scale, e.ncols, e.body);
                 }
-                None => w.add_encoded(&e.name, e.scale, e.body),
+                None => w.add_encoded(&e.name, e.scale, e.ncols, e.body),
             }
         }
     }
@@ -510,7 +527,7 @@ fn merge_rollup<S: RollupSource>(scratch: &mut Scratch, root: &Path, tier: &Tier
         }
         cols.buf.fill(MISSING);
         let scale = s.scale().max(1);
-        s.fill(&mut cols, scale);
+        s.fill(&mut cols, scale, tier_iv);
         w.add_series(scratch, s.name(), scale, &cols.refs())?;
     }
     sys::write_atomic(&dir, &chunk_name(cstart), &w.finish())
@@ -536,7 +553,7 @@ impl RollupSource for RawWindow<'_> {
     fn has_data(&self) -> bool {
         self.s.vals.iter().any(|&v| v != MISSING)
     }
-    fn fill(&self, cols: &mut Cols, to: u32) {
+    fn fill(&self, cols: &mut Cols, to: u32, _tier_iv: i64) {
         bucketize(cols, self.cstart, self.interval, self.s.vals, self.raw_start, self.raw_interval, to, self.s.scale.max(1));
     }
 }
@@ -557,6 +574,8 @@ pub struct Pulled<'a> {
     pub scale: u32,
     pub first: usize,
     pub b: &'a [bedside_proto::Bucket],
+    /// covered seconds per bucket (empty when the peer did not say)
+    pub secs: &'a [u32],
 }
 
 impl RollupSource for Pulled<'_> {
@@ -569,17 +588,26 @@ impl RollupSource for Pulled<'_> {
     fn has_data(&self) -> bool {
         self.b.iter().any(|b| b.n > 0)
     }
-    fn fill(&self, cols: &mut Cols, to: u32) {
+    fn fill(&self, cols: &mut Cols, to: u32, tier_iv: i64) {
         let from = self.scale.max(1);
+        let mut inferred = None;
         for (i, b) in self.b.iter().enumerate() {
             let slot = self.first + i;
             if b.n <= 0 || slot >= cols.slots {
                 continue;
             }
+            let cov = self.secs.get(i).copied().filter(|&s| s > 0).map(i64::from).unwrap_or_else(|| {
+                let ss = inferred.get_or_insert_with(|| {
+                    let ns: Vec<i32> = self.b.iter().map(|x| if x.n > 0 { x.n } else { NONE32 }).collect();
+                    SampleSecs::of(&ns, tier_iv)
+                });
+                ss.covered(i, b.n as i64, tier_iv)
+            });
             cols.col(COL_N)[slot] = b.n as i64;
             cols.col(COL_MIN)[slot] = rescale(b.min as i64, from, to);
             cols.col(COL_AVG)[slot] = rescale(b.avg as i64, from, to);
             cols.col(COL_MAX)[slot] = rescale(b.max as i64, from, to);
+            cols.col(COL_SECS)[slot] = cov;
         }
     }
 }
@@ -626,6 +654,7 @@ fn bucketize(cols: &mut Cols, cstart: i64, interval: u32, vals: &[i64], raw_star
         cols.col(COL_MIN)[b] = rescale(lo, from_scale, to_scale);
         cols.col(COL_AVG)[b] = rescale(avg, from_scale, to_scale);
         cols.col(COL_MAX)[b] = rescale(hi, from_scale, to_scale);
+        cols.col(COL_SECS)[b] = n.saturating_mul(riv).min(iv.max(riv));
     }
 }
 
@@ -713,7 +742,9 @@ pub fn rebuild_rollup(scratch: &mut Scratch, root: &Path, tiers: &Tiers, tier: &
         let mut res = QueryResult::new(&names, cstart, end, tier.interval, from.name);
         query_files(root, &from, &mut res);
         let buckets: Vec<Vec<bedside_proto::Bucket>> = res.series.iter().map(|s| s.aggs.iter().map(bedside_proto::Bucket::of).collect()).collect();
-        let src: Vec<Pulled> = res.series.iter().zip(&buckets).map(|(s, b)| Pulled { name: &s.name, scale: s.scale, first: 0, b }).collect();
+        let secs: Vec<Vec<u32>> = res.series.iter().map(|s| s.aggs.iter().map(|a| a.secs.clamp(0, u32::MAX as i64) as u32).collect()).collect();
+        let src: Vec<Pulled> =
+            res.series.iter().zip(&buckets).zip(&secs).map(|((s, b), sc)| Pulled { name: &s.name, scale: s.scale, first: 0, b, secs: sc }).collect();
         found |= src.iter().any(RollupSource::has_data);
         merge_pulled(scratch, root, tier, cstart, &src)?;
     }
@@ -1087,9 +1118,10 @@ fn fold_entry<T: SlotVal>(kind: Kind, ws: &[SlotWindow], cols: &[T], slots: usiz
             fold_raw(w, cols, &mut sr.aggs, scale, to_scale);
         }
     } else if let Some(w) = ws.first() {
-        let secs = SampleSecs::of(&cols[..slots], w.iv);
+        let csecs = (cols.len() >= ROLLUP_COLS * slots).then(|| &cols[COL_SECS * slots..]);
+        let inferred = csecs.is_none().then(|| SampleSecs::of(&cols[..slots], w.iv));
         for w in ws {
-            fold_rollup(w, cols, slots, &secs, &mut sr.aggs, scale, to_scale);
+            fold_rollup(w, cols, slots, csecs, inferred.as_ref(), &mut sr.aggs, scale, to_scale);
         }
     }
 }
@@ -1271,9 +1303,20 @@ fn fold_raw<T: SlotVal>(w: &SlotWindow, vals: &[T], aggs: &mut [Agg], from_scale
     }
 }
 
-/// Add the rollup buckets in `cols` (the four columns of `slots` each, at
-/// `from_scale`) in the window to `aggs` (at `to_scale`).
-fn fold_rollup<T: SlotVal>(w: &SlotWindow, cols: &[T], slots: usize, secs: &SampleSecs, aggs: &mut [Agg], from_scale: u32, to_scale: u32) {
+/// Add the rollup buckets in `cols` (4 columns for legacy files, or 5 with
+/// persisted `COL_SECS`, of `slots` each, at `from_scale`) in the window to
+/// `aggs` (at `to_scale`).
+#[allow(clippy::too_many_arguments)]
+fn fold_rollup<T: SlotVal>(
+    w: &SlotWindow,
+    cols: &[T],
+    slots: usize,
+    csecs: Option<&[T]>,
+    inferred: Option<&SampleSecs>,
+    aggs: &mut [Agg],
+    from_scale: u32,
+    to_scale: u32,
+) {
     let same_scale = from_scale == to_scale;
     let cn = &cols[COL_N * slots..];
     let cmin = &cols[COL_MIN * slots..];
@@ -1288,7 +1331,8 @@ fn fold_rollup<T: SlotVal>(w: &SlotWindow, cols: &[T], slots: usize, secs: &Samp
         if let Some(n) = cn[i].decode()
             && n > 0
         {
-            aggs[b].add_secs(secs.covered(i, n, w.iv));
+            let cov = csecs.and_then(|s| s[i].decode()).filter(|&s| s > 0).unwrap_or_else(|| inferred.map_or_else(|| n.min(w.iv), |ss| ss.covered(i, n, w.iv)));
+            aggs[b].add_secs(cov);
             let min = cmin[i].decode().unwrap_or(MISSING);
             let avg = cavg[i].decode().unwrap_or(MISSING);
             let max = cmax[i].decode().unwrap_or(MISSING);
@@ -1885,16 +1929,18 @@ mod tests {
         sys::mkdirp(&m1_dir).unwrap();
         let mut days = Vec::new();
         for (d, scale) in [(day, 1u32), (day + 86400, 100)] {
-            let mut cols = vec![MISSING; 4 * 1440];
+            let mut cols = vec![MISSING; ROLLUP_COLS * 1440];
             for i in 0..1440 {
                 if i % 17 == 4 {
                     continue;
                 }
                 let (lo, hi) = (rng.range(-500, 500), rng.range(500, 5000));
-                cols[COL_N * 1440 + i] = rng.range(1, 60);
+                let n = rng.range(1, 60);
+                cols[COL_N * 1440 + i] = n;
                 cols[COL_MIN * 1440 + i] = lo;
                 cols[COL_AVG * 1440 + i] = (lo + hi) / 2;
                 cols[COL_MAX * 1440 + i] = hi;
+                cols[COL_SECS * 1440 + i] = n;
             }
             let mut w = ChunkWriter::new(Kind::Rollup, d, 60, 1440);
             let c: Vec<&[i64]> = cols.chunks(1440).collect();
@@ -2022,7 +2068,7 @@ mod tests {
             for o in &series {
                 w.add_series(&mut s, &o.name, o.scale, &[&o.vals]).unwrap();
             }
-            w.add_encoded("bad", 1, &[9, 9, 9]);
+            w.add_encoded("bad", 1, 1, &[9, 9, 9]);
             sys::write_atomic(&raw_dir, &chunk_name(start), &w.finish()).unwrap();
             let raws: Vec<RawSeries> = series.iter().map(|o| RawSeries { name: &o.name, scale: o.scale, vals: &o.vals }).collect();
             for t in tiers.rollups() {
@@ -2684,7 +2730,7 @@ mod tests {
         let mroot = &mroot.0;
         let mdir = tier_dir(mroot, tier.name);
         let empty_b = [bedside_proto::Bucket { n: 0, min: 0, avg: 0, max: 0 }; 10];
-        merge_pulled(&mut s, mroot, &tier, day, &[Pulled { name: "noop", scale: 1, first: 0, b: &empty_b }]).unwrap();
+        merge_pulled(&mut s, mroot, &tier, day, &[Pulled { name: "noop", scale: 1, first: 0, b: &empty_b, secs: &[] }]).unwrap();
         assert!(!mdir.join(chunk_name(day)).exists());
 
         // `merge_pulled` with large N (200 series) + mixed existing/unchanged/new/rescaled/duplicate.
@@ -2693,7 +2739,7 @@ mod tests {
         };
         let names: Vec<String> = (0..200).map(|i| format!("s{i:03}")).collect();
         let b_vecs: Vec<Vec<bedside_proto::Bucket>> = (0..200).map(|i| b_data(i * 10)).collect();
-        let initial_pull: Vec<Pulled> = names.iter().zip(&b_vecs).map(|(n, b)| Pulled { name: n, scale: 1, first: 0, b }).collect();
+        let initial_pull: Vec<Pulled> = names.iter().zip(&b_vecs).map(|(n, b)| Pulled { name: n, scale: 1, first: 0, b, secs: &[] }).collect();
         merge_pulled(&mut s, mroot, &tier, day, &initial_pull).unwrap();
         let pull_before = extract(&read_chunk(&mdir, day).unwrap());
         assert_eq!(pull_before.len(), 200);
@@ -2702,11 +2748,11 @@ mod tests {
         let b_new = b_data(777);
         let b_rescale = b_data(500);
         let second_pull = [
-            Pulled { name: "s000", scale: 1, first: 5, b: &b_upd },
-            Pulled { name: "s050", scale: 1, first: 5, b: &empty_b },
-            Pulled { name: "s199", scale: 10, first: 10, b: &b_rescale },
-            Pulled { name: "brand_new", scale: 10, first: 2, b: &b_new },
-            Pulled { name: "brand_new_empty", scale: 1, first: 0, b: &empty_b },
+            Pulled { name: "s000", scale: 1, first: 5, b: &b_upd, secs: &[] },
+            Pulled { name: "s050", scale: 1, first: 5, b: &empty_b, secs: &[] },
+            Pulled { name: "s199", scale: 10, first: 10, b: &b_rescale, secs: &[] },
+            Pulled { name: "brand_new", scale: 10, first: 2, b: &b_new, secs: &[] },
+            Pulled { name: "brand_new_empty", scale: 1, first: 0, b: &empty_b, secs: &[] },
         ];
         merge_pulled(&mut s, mroot, &tier, day, &second_pull).unwrap();
         let raw_pull_after = read_chunk(&mdir, day).unwrap();
@@ -2833,5 +2879,99 @@ mod tests {
         assert_eq!(names(day, now), ["d.old.u", "cpu"]);
         assert_eq!(names(day, day + 86400), ["d.old.u"]);
         assert_eq!(names(now - 86400, now), ["cpu"], "raw has no files: 1m");
+    }
+
+    /// Covered seconds persist in rollups: sparse buckets and adjacent hours
+    /// with different sampling intervals stay exact across tiers, and legacy
+    /// 4-column rollups still read and upgrade on merge.
+    #[test]
+    fn rollup_persists_covered_seconds_and_reads_legacy_4_col_chunks() {
+        let root = TmpDir::new("rollup-secs");
+        let root = &root.0;
+        let mut s = Scratch::new();
+        let tiers = Tiers::default();
+        let day: i64 = 1_796_515_200;
+
+        // 5 1-second samples alone in a 1m bucket -> 5 covered seconds in 1m and 15m
+        let mut sparse = vec![MISSING; 3600];
+        for v in &mut sparse[..5] {
+            *v = 42;
+        }
+        for t in tiers.rollups() {
+            rollup_into(&mut s, root, &t, day, 1, &[RawSeries { name: "cpu", scale: 1, vals: &sparse }]).unwrap();
+        }
+        // Adjacent hours at 1 s and 2 s in the same 15m chunk (day + 3600 and day + 7200)
+        let hr1 = vec![10i64; 3600];
+        let mut hr2 = vec![20i64; 1800];
+        hr2[1500..].fill(MISSING); // 3000 covered seconds in hour 2
+        for (start, iv, vals) in [(day + 3600, 1u32, &hr1), (day + 7200, 2u32, &hr2)] {
+            for t in tiers.rollups() {
+                rollup_into(&mut s, root, &t, start, iv, &[RawSeries { name: "cpu", scale: 1, vals }]).unwrap();
+            }
+        }
+        for t in tiers.rollups() {
+            let mut q = QueryResult::new(&["cpu"], day, day + 3 * 3600, 3600, t.name);
+            query_files(root, &t, &mut q);
+            let secs: Vec<i64> = q.series[0].aggs.iter().map(|a| a.secs).collect();
+            assert_eq!(secs, [5, 3600, 3000], "{} tier", t.name);
+        }
+
+        // Legacy 4-column rollup chunk: reads via SampleSecs fallback and
+        // upgrades updated series to 5 columns while keeping untouched ones
+        // verbatim.
+        let leg_root = TmpDir::new("rollup-legacy");
+        let leg_root = &leg_root.0;
+        let m1_dir = tier_dir(leg_root, tiers.m1.name);
+        sys::mkdirp(&m1_dir).unwrap();
+        let slots = tiers.m1.slots() as usize;
+        let mut leg_cols = vec![MISSING; 4 * slots];
+        for b in 0..60 {
+            leg_cols[COL_N * slots + b] = 60;
+            leg_cols[COL_MIN * slots + b] = 10;
+            leg_cols[COL_AVG * slots + b] = 10;
+            leg_cols[COL_MAX * slots + b] = 10;
+        }
+        // Build a 4-column ChunkWriter manually (like an older bedside release).
+        let mut lw = ChunkWriter { out: Vec::new(), body: Vec::new(), nseries: 0, ncols: 4 };
+        lw.out.extend_from_slice(MAGIC);
+        lw.out.u16le(VERSION);
+        lw.out.push(Kind::Rollup as u8);
+        lw.out.push(0);
+        lw.out.i64le(day);
+        lw.out.u32le(tiers.m1.interval);
+        lw.out.u32le(slots as u32);
+        lw.out.u32le(0);
+        let refs: Vec<&[i64]> = leg_cols.chunks(slots).collect();
+        lw.add_series(&mut s, "upd", 1, &refs).unwrap();
+        lw.add_series(&mut s, "keep", 1, &refs).unwrap();
+        sys::write_atomic(&m1_dir, &chunk_name(day), &lw.finish()).unwrap();
+
+        let mut lq = QueryResult::new(&["upd", "keep"], day, day + 3600, 3600, tiers.m1.name);
+        query_files(leg_root, &tiers.m1, &mut lq);
+        assert_eq!(lq.find("upd").unwrap().aggs[0].secs, 3600);
+        assert_eq!(lq.find("keep").unwrap().aggs[0].secs, 3600);
+
+        // Merge an hour at 2 s for "upd" only; "upd" upgrades to 5 columns
+        // while "keep" stays 4-column verbatim, and both report exact secs.
+        let upd2 = vec![50i64; 1800];
+        rollup_into(&mut s, leg_root, &tiers.m1, day + 3600, 2, &[RawSeries { name: "upd", scale: 1, vals: &upd2 }]).unwrap();
+        let raw_leg = read_chunk(&m1_dir, day).unwrap();
+        let mut cr = ChunkReader::open(&raw_leg).unwrap();
+        let e0 = cr.next_entry().unwrap().unwrap();
+        let e1 = cr.next_entry().unwrap().unwrap();
+        assert_eq!((e0.name.as_ref(), e0.ncols, e1.name.as_ref(), e1.ncols), ("upd", 5, "keep", 4));
+        let mut lq2 = QueryResult::new(&["upd", "keep"], day, day + 7200, 3600, tiers.m1.name);
+        query_files(leg_root, &tiers.m1, &mut lq2);
+        assert_eq!(lq2.find("upd").unwrap().aggs.iter().map(|a| a.secs).collect::<Vec<_>>(), [3600, 3600]);
+        assert_eq!(lq2.find("keep").unwrap().aggs.iter().map(|a| a.secs).collect::<Vec<_>>(), [3600, 0]);
+
+        // merge_pulled with explicit secs persists exact covered seconds
+        let mroot = TmpDir::new("pull-secs");
+        let mroot = &mroot.0;
+        let b = [bedside_proto::Bucket { n: 5, min: 10, avg: 10, max: 10 }];
+        merge_pulled(&mut s, mroot, &tiers.m1, day, &[Pulled { name: "cpu", scale: 1, first: 0, b: &b, secs: &[5] }]).unwrap();
+        let mut pq = QueryResult::new(&["cpu"], day, day + 60, 60, tiers.m1.name);
+        query_files(mroot, &tiers.m1, &mut pq);
+        assert_eq!(pq.series[0].aggs[0].secs, 5);
     }
 }

@@ -1379,7 +1379,7 @@ fn btop_config_dir() -> Option<String> {
 /// A btop theme by `color_theme` value: a path, or a name looked up in each
 /// of `dirs`' `themes/` and then btop's installed themes. Its path and text.
 fn find_theme(name: &str, dirs: &[&str]) -> Option<(String, String)> {
-    if name.contains('/') {
+    if name.contains('/') || cfg!(windows) && name.contains('\\') {
         return read_small(name).map(|t| (name.to_string(), t));
     }
     dirs.iter().copied().chain(["/usr/share/btop", "/usr/local/share/btop", "/opt/homebrew/share/btop"]).filter(|d| !d.is_empty()).find_map(|d| {

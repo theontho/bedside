@@ -599,7 +599,13 @@ fn pull_span(
             let pulled: Vec<store::Pulled> = f
                 .series
                 .iter()
-                .map(|s| store::Pulled { name: s.name.as_str(), scale: s.scale, first, b: &s.buckets[..s.buckets.len().min(nb as usize)] })
+                .map(|s| store::Pulled {
+                    name: s.name.as_str(),
+                    scale: s.scale,
+                    first,
+                    b: &s.buckets[..s.buckets.len().min(nb as usize)],
+                    secs: &s.secs[..s.secs.len().min(nb as usize)],
+                })
                 .collect();
             p.buckets += pulled.iter().map(|x| x.b.iter().filter(|b| b.n > 0).count() as u64).sum::<u64>();
             store::merge_pulled(scratch, dir, tier, cstart, &pulled).map_err(|e| format!("{}: {e}", dir.display()))?;

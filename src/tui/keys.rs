@@ -236,8 +236,9 @@ impl<'c> State<'c> {
                 // step 2 of a process action: y runs it, any other key cancels
                 if let Some((kpid, act)) = self.pv.kill_confirm {
                     self.pv.kill_confirm = None;
+                    let expected = self.pv.prompt_start.take();
                     if (k == b'y' || k == b'Y') && self.is_local_host() && kpid > 1 {
-                        let same = crate::procs::start_of(kpid) == self.pv.prompt_start;
+                        let same = expected.is_some() && crate::procs::start_of(kpid) == expected;
                         match if same { crate::procs::act(kpid, act) } else { Err(format!("pid {kpid} has exited: nothing sent")) } {
                             Ok(m) | Err(m) => self.set_status(format_args!("{m}")),
                         }
@@ -260,11 +261,12 @@ impl<'c> State<'c> {
                     self.pv.sig_menu = None;
                     if k == b'0' && !sys::IS_WINDOWS {
                         self.pv.sig_edit = Some((mpid, String::new()));
-                    }
-                    if let Some(act) = crate::procs::PAction::from_menu_key(k)
+                    } else if let Some(act) = crate::procs::PAction::from_menu_key(k)
                         && self.is_local_host()
                     {
                         self.pv.kill_confirm = Some((mpid, act));
+                    } else {
+                        self.pv.prompt_start = None;
                     }
                     changed = true;
                     continue;
@@ -276,12 +278,23 @@ impl<'c> State<'c> {
                 {
                     if !self.is_local_host() {
                         self.set_status(format_args!("signals are local-host only (remote hosts are read-only)"));
-                    } else if k == b'K' {
-                        self.pv.prompt_start = crate::procs::start_of(pid);
-                        self.pv.kill_confirm = Some((pid, crate::procs::PAction::Signal(crate::procs::TERM.0, crate::procs::TERM.1)));
                     } else {
-                        self.pv.prompt_start = crate::procs::start_of(pid);
-                        self.pv.sig_menu = Some(pid);
+                        let shown = self.pv.rows.iter().find(|r| r.pid == pid).and_then(|r| r.start_ms);
+                        self.pv.prompt_start = None;
+                        match shown {
+                            None => self.set_status(format_args!("cannot verify pid {pid}: nothing sent")),
+                            Some(s) if crate::procs::start_of(pid) != Some(s) => {
+                                self.set_status(format_args!("pid {pid} has exited: nothing sent"));
+                            }
+                            Some(s) => {
+                                self.pv.prompt_start = Some(s);
+                                if k == b'K' {
+                                    self.pv.kill_confirm = Some((pid, crate::procs::PAction::Signal(crate::procs::TERM.0, crate::procs::TERM.1)));
+                                } else {
+                                    self.pv.sig_menu = Some(pid);
+                                }
+                            }
+                        }
                     }
                     changed = true;
                     continue;
@@ -388,10 +401,7 @@ impl<'c> State<'c> {
                         if idx < self.hosts.len() {
                             self.toggle_fleet();
                             if idx != self.host_i {
-                                self.host_i = idx;
-                                self.want_connect = true;
-                                self.hover = None;
-                                self.clear_notice();
+                                self.switch_host(idx);
                             }
                         } else {
                             continue;
@@ -773,10 +783,7 @@ impl<'c> State<'c> {
                     self.toggle_fleet();
                 }
                 if idx != self.host_i {
-                    self.host_i = idx;
-                    self.want_connect = true;
-                    self.hover = None;
-                    self.clear_notice();
+                    self.switch_host(idx);
                 }
                 true
             }
@@ -874,21 +881,25 @@ impl<'c> State<'c> {
         self.view = View::Fleet;
     }
 
+    fn switch_host(&mut self, idx: usize) {
+        self.host_i = idx;
+        self.want_connect = true;
+        self.hover = None;
+        self.clear_notice();
+        self.pv.cancel_prompt();
+    }
+
     fn next_host(&mut self) {
         if self.hosts.len() >= 2 {
-            self.host_i = (self.host_i + 1) % self.hosts.len();
-            self.want_connect = true;
-            self.hover = None;
-            self.clear_notice();
+            let idx = (self.host_i + 1) % self.hosts.len();
+            self.switch_host(idx);
         }
     }
 
     fn prev_host(&mut self) {
         if self.hosts.len() >= 2 {
-            self.host_i = (self.host_i + self.hosts.len() - 1) % self.hosts.len();
-            self.want_connect = true;
-            self.hover = None;
-            self.clear_notice();
+            let idx = (self.host_i + self.hosts.len() - 1) % self.hosts.len();
+            self.switch_host(idx);
         }
     }
 }

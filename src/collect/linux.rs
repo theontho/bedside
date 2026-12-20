@@ -1041,8 +1041,9 @@ impl Linux {
         if self.zram.is_empty() {
             self.scan_zram(reg, &blocks);
         }
-        // a driver that came up after the daemon
-        if self.nv.is_none() && Nvml::driver_loaded() && self.nv_reload.due(now_ns) {
+        // a driver that came up after the daemon, or a GPU that returned
+        let nv_n = self.nv.as_ref().map_or(0, Nvml::n);
+        if nv_n < self.nv_known.len().max(1) && Nvml::driver_loaded() && self.nv_reload.due(now_ns) {
             self.load_nvml(reg);
         }
         // the GPUs' files are opened anew when a card came, went or was
@@ -1527,13 +1528,15 @@ impl Linux {
         }
         self.prof.mark(1, &mut pt);
 
-        if self.sample_nvml(s, slow_tick, medium_tick) {
-            if self.nv_reload.sampled(now_ns, true) {
+        let nv_dead = self.sample_nvml(s, slow_tick, medium_tick);
+        let nv_missing = self.nv.as_ref().map_or(0, Nvml::n) < self.nv_known.len();
+        if (self.nv.is_some() || (nv_missing && Nvml::driver_loaded())) && self.nv_reload.check(now_ns, nv_dead, nv_missing) {
+            if nv_dead {
                 crate::elog!("NVML has had no answer from a GPU for 30 s; loading it again");
-                self.load_nvml(reg);
+            } else {
+                crate::elog!("an NVIDIA GPU is missing; loading NVML again");
             }
-        } else if self.nv.is_some() {
-            self.nv_reload.sampled(now_ns, false);
+            self.load_nvml(reg);
         }
         self.prof.mark(2, &mut pt);
         self.sample_amd(s, medium_tick);

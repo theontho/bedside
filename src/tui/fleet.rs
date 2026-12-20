@@ -1698,8 +1698,8 @@ pub(crate) mod tests {
             let (i0, i1) = (((from - start) / 60) as usize, ((to - start) / 60) as usize);
             let first = ((from - cstart) / 60) as usize;
             let p = [
-                crate::store::Pulled { name: "cpu", scale: 10, first, b: &b[i0..i1] },
-                crate::store::Pulled { name: "p.sys", scale: 10, first, b: &w[i0..i1] },
+                crate::store::Pulled { name: "cpu", scale: 10, first, b: &b[i0..i1], secs: &[] },
+                crate::store::Pulled { name: "p.sys", scale: 10, first, b: &w[i0..i1], secs: &[] },
             ];
             crate::store::merge_pulled(&mut scratch, &dir, &t, cstart, &p).unwrap();
             from = to;
@@ -1736,6 +1736,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg(feature = "net")]
     fn fleet_asks_for_nothing_before_the_handshake_is_done() {
         // regression: after a reconnect `have` and `info` were still set, so
         // the top-process request went out mid-handshake; a daemon with

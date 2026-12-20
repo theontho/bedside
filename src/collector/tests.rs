@@ -58,7 +58,7 @@ fn seed(root: &Path, from: i64, to: i64) {
                     v
                 })
                 .collect();
-            let pulled: Vec<store::Pulled> = NAMES.iter().zip(&cols).map(|(&(name, scale), b)| store::Pulled { name, scale, first, b }).collect();
+            let pulled: Vec<store::Pulled> = NAMES.iter().zip(&cols).map(|(&(name, scale), b)| store::Pulled { name, scale, first, b, secs: &[] }).collect();
             store::merge_pulled(&mut scratch, root, &tier, cstart, &pulled).unwrap();
             t = cend;
         }
@@ -720,7 +720,7 @@ fn a_copy_without_a_tier_is_read_from_the_other() {
             let cstart = tier.chunk_start(t);
             let to = (cstart + tier.chunk_secs as i64).min(now);
             let b: Vec<Bucket> = (0..(to - t) / iv).map(|_| Bucket { n: iv as i32, min: 5, avg: 5, max: 5 }).collect();
-            let p = [store::Pulled { name: "cpu", scale: 1, first: ((t - cstart) / iv) as usize, b: &b }];
+            let p = [store::Pulled { name: "cpu", scale: 1, first: ((t - cstart) / iv) as usize, b: &b, secs: &[] }];
             store::merge_pulled(&mut crate::codec::Scratch::new(), &dir, &tier, cstart, &p).unwrap();
             t = to;
         }

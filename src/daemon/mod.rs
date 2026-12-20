@@ -638,15 +638,19 @@ impl<'a> Daemon<'a> {
     }
 
     /// A mark when the host was suspended since the last sample: `asleep`
-    /// is `sys::asleep_ns` at this one, `t`.
-    fn mark_suspend(&mut self, t: i64, asleep: u64) {
+    /// is `sys::asleep_ns` read at wall-clock time `now`.
+    fn mark_suspend(&mut self, now: i64, asleep: u64) {
         let slept = asleep.saturating_sub(std::mem::replace(&mut self.asleep_ns, asleep)) / 1_000_000_000;
-        if let Some(m) = self.marks.suspended(t, slept as i64) {
+        if let Some(m) = self.marks.suspended(now, slept as i64) {
             self.new_marks.push(proto::events::EventKind::Mark(m));
         }
     }
 
     fn tick(&mut self, t: i64) -> io::Result<()> {
+        self.tick_with_asleep(t, sys::asleep_ns())
+    }
+
+    fn tick_with_asleep(&mut self, t: i64, asleep: u64) -> io::Result<()> {
         let t0 = sys::mono_ns();
         self.sample.reset(self.reg.count(), t);
         self.col.sample(&mut self.reg, &mut self.sample);
@@ -675,7 +679,7 @@ impl<'a> Daemon<'a> {
         if self.sample.vals.len() < self.reg.count() {
             self.sample.vals.resize(self.reg.count(), MISSING);
         }
-        self.mark_suspend(t, sys::asleep_ns());
+        self.mark_suspend(sys::now(), asleep);
         // a store that fails does not stop what follows: the live stream,
         // events, the listeners, the token check
         let stored = self.store_sample(t);
@@ -1473,6 +1477,24 @@ interval=0.25
         let times: Vec<_> = lives.iter().map(|p| proto::decode_live(p, &mut v).unwrap()).collect();
         let ms: Vec<i64> = times.iter().map(|x| x.unix_ms() - t * 1000).collect();
         assert_eq!(ms, [0, 250, 500, 750, 1000, 1250]);
+    }
+
+    /// After a suspend, `tick` runs with the overdue scheduled timestamp `t`,
+    /// but the suspend mark must use the actual resume/read wall-clock time.
+    #[test]
+    fn suspend_mark_uses_actual_resume_time_not_overdue_tick() {
+        let (_root, cfg) = test_cfg("dsuspend");
+        let mut d = test_daemon(&cfg);
+        let before = sys::now();
+        let overdue_t = before - 3600;
+        let asleep = d.asleep_ns + 3600 * 1_000_000_000;
+        d.tick_with_asleep(overdue_t, asleep).unwrap();
+        let after = sys::now();
+        let susp: Vec<_> = d.marks.within(0, i64::MAX).into_iter().filter(|m| m.kind == proto::marks::MarkKind::Suspend).collect();
+        assert_eq!(susp.len(), 1);
+        let end = susp[0].end.expect("suspend end");
+        assert!(end >= before && end <= after, "end={end} not in {before}..={after} (overdue={overdue_t})");
+        assert_eq!(susp[0].t, end - 3600);
     }
 
     /// Under a second, a reading a collector takes now and then (Linux's

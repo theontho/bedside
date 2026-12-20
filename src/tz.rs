@@ -588,7 +588,7 @@ impl Cur<'_> {
         (self.i - start >= 3).then_some(())
     }
 
-    /// [+-]hh[:mm[:ss]] in seconds, hours at most `max_h`.
+    /// [+-]hh[:mm[:ss]] in seconds, at most `max_h` hours.
     fn hms(&mut self, max_h: i32) -> Option<i32> {
         let sign = if self.eat(b'-') {
             -1
@@ -604,7 +604,7 @@ impl Cur<'_> {
                 v += self.num(2).filter(|&s| s < 60)?;
             }
         }
-        Some(sign * v)
+        (v <= max_h * 3600).then_some(sign * v)
     }
 
     /// A day rule and its time ("/time", 02:00 by default; RFC 8536 allows
@@ -1231,6 +1231,8 @@ mod tests {
         assert_eq!(us.offset_at(utc("2026-03-08T10:00:00Z")), -25200);
         assert_eq!(us.offset_at(utc("2026-11-01T08:59:59Z")), -25200);
         assert_eq!(us.offset_at(utc("2026-11-01T09:00:00Z")), -28800);
+        // no zone is more than a day off (the fuzzer's TTZ-24:2)
+        assert!(parse_posix("AAA-24").is_some() && parse_posix("AAA-24:02").is_none() && parse_posix("AAA-1BBB24:00:01").is_none());
         // southern hemisphere, times past 24 h and negative ones
         let nz = parse_posix("NZST-12NZDT,M9.5.0,M4.1.0/3").unwrap();
         assert_eq!(nz.offset_at(utc("2026-01-15T00:00:00Z")), 13 * 3600);

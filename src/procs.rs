@@ -606,6 +606,8 @@ pub struct Row {
     pub e12: Option<f64>,
     /// power assertion codes, comma-joined: sys disp bg net (macOS)
     pub sleep: String,
+    /// start time, Unix ms (None: unknown or omitted)
+    pub start_ms: Option<i64>,
     /// normalized cgroup v2 container or systemd unit label (Linux; empty when absent)
     pub cgroup: String,
 }
@@ -689,7 +691,7 @@ pub fn parse(payload: &[u8], max: usize) -> (Header, Vec<Row>) {
         let e12 = opt_num(next());
         let sleep = next();
         let sleep = if sleep == "-" { String::new() } else { sleep.to_string() };
-        let _start_ms = next();
+        let start_ms = next().parse::<i64>().ok().filter(|&v| v > 0);
         let _pgid = next();
         let _tpgid = next();
         let gpu_mem = opt_u64(next());
@@ -719,6 +721,7 @@ pub fn parse(payload: &[u8], max: usize) -> (Header, Vec<Row>) {
             gpu_mem,
             e12,
             sleep,
+            start_ms,
             cgroup,
         });
     }
@@ -1515,7 +1518,7 @@ impl Scanner {
             p.set_name(st.comm);
             p.pgid = Some(st.pgrp);
             p.tpgid = st.tpgid;
-            p.start_ms = self.boot_ms.map(|b| b.saturating_add((st.start.saturating_mul(1000) / self.hz.max(1)).min(i64::MAX as u64) as i64));
+            p.start_ms = self.boot_ms.and_then(|b| linux_start_ms(b, self.hz, st.start));
             p.time_s = Some(st.ticks as f64 / self.hz.max(1) as f64);
             let same = old.as_ref().is_some_and(|o| o.start == st.start);
             let o = old.unwrap_or_default();
@@ -1765,8 +1768,7 @@ impl Scanner {
             self.push_mac_proc(dt, w.pid as i32, w.start, w.cpu_ns, w.mem, w.rd, w.wr, None);
             if let Some(p) = self.list.last_mut() {
                 p.ppid = w.ppid as i32;
-                // FILETIME: 100 ns ticks since 1601
-                p.start_ms = (w.start > 0).then(|| (w.start / 10_000) as i64 - 11_644_473_600_000);
+                p.start_ms = filetime_to_ms(w.start);
                 p.state = w.state;
                 p.threads = w.threads;
                 p.set_name_utf16(crate::collect::winsensors::strip_exe_utf16(name));
@@ -2185,15 +2187,39 @@ pub fn nice_of(pid: i32) -> Option<i32> {
     if v == -1 && unsafe { *errno_loc() } != 0 { None } else { Some(v) }
 }
 
-/// When the local process `pid` started, in the system's own unit: tells a
-/// process from a later one with its pid (None: gone or unreadable).
-pub fn start_of(pid: i32) -> Option<u64> {
+#[cfg(windows)]
+fn filetime_to_ms(ft: u64) -> Option<i64> {
+    // FILETIME: 100 ns ticks since 1601
+    (ft > 0).then(|| (ft / 10_000) as i64 - 11_644_473_600_000).filter(|&v| v > 0)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_start_ms(boot_ms: i64, hz: u64, start_ticks: u64) -> Option<i64> {
+    Some(boot_ms.saturating_add((start_ticks.saturating_mul(1000) / hz.max(1)).min(i64::MAX as u64) as i64)).filter(|&v| v > 0)
+}
+
+/// When the local process `pid` started, in Unix milliseconds: matches
+/// `Row::start_ms` so a reused PID never passes for the displayed row
+/// (None: gone, unreadable, or unknown).
+pub fn start_of(pid: i32) -> Option<i64> {
     #[cfg(windows)]
-    return crate::win::procs::start_of(u32::try_from(pid).ok()?);
+    return filetime_to_ms(crate::win::procs::start_of(u32::try_from(pid).ok()?)?);
     #[cfg(target_os = "macos")]
-    return kinfo(pid).map(|k| k.start_ms as u64);
+    return kinfo(pid).map(|k| k.start_ms).filter(|&v| v > 0);
     #[cfg(target_os = "linux")]
-    return parse_stat(&std::fs::read(format!("/proc/{pid}/stat")).ok()?).map(|s| s.start);
+    {
+        static CLK: std::sync::OnceLock<Option<(i64, u64)>> = std::sync::OnceLock::new();
+        let (boot_ms, hz) = (*CLK.get_or_init(|| {
+            // SAFETY: sysconf has no memory arguments.
+            let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+            let hz = if hz > 0 { hz as u64 } else { 100 };
+            let boot_ms = std::fs::read_to_string("/proc/stat").ok().and_then(|t| crate::collect::parse::parse_btime(&t))?.saturating_mul(1000);
+            Some((boot_ms, hz))
+        }))?;
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+        let st = parse_stat(&stat)?;
+        linux_start_ms(boot_ms, hz, st.start)
+    }
 }
 
 /// Do `a` to the local process `pid`; Ok holds a status line. pid 0 and 1
@@ -2737,6 +2763,23 @@ mod tests {
         assert_eq!(p.name, "systemd");
         assert_eq!(p.name.as_ptr(), ptr_before);
         assert_eq!(p.name.capacity(), cap_before);
+    }
+
+    #[test]
+    fn write_row_and_parse_preserve_start_ms() {
+        let mut out = String::from("\n");
+        let p = Proc { pid: 42, ppid: 1, state: 'S', threads: 2, start_ms: Some(1_700_000_123_456), ..Default::default() };
+        write_row(&mut out, &p, "alice", "sleep 10", None);
+        let (_, rows) = parse(out.as_bytes(), 8);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].pid, 42);
+        assert_eq!(rows[0].start_ms, Some(1_700_000_123_456));
+
+        let mut no_start = String::from("\n");
+        let p2 = Proc { pid: 43, ppid: 1, state: 'S', threads: 1, start_ms: Some(0), ..Default::default() };
+        write_row(&mut no_start, &p2, "alice", "sleep 10", None);
+        let (_, rows2) = parse(no_start.as_bytes(), 8);
+        assert_eq!(rows2[0].start_ms, None);
     }
 
     #[cfg(unix)]

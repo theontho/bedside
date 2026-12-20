@@ -305,6 +305,10 @@ impl Win {
         Ok(w)
     }
 
+    fn gpu_count(&self) -> usize {
+        self.nv.as_ref().map_or(0, Nvml::n) + self.generic_gpu_ids.len()
+    }
+
     /// List the GPUs (again), those seen before under their old gN.
     fn load_gpus(&mut self, reg: &mut Registry) {
         (self.nv, self.generic_gpu) = (None, None);
@@ -398,8 +402,13 @@ impl Win {
         let medium_tick = self.last_medium.is_none_or(|t| now_ns - t >= MEDIUM_NS);
         let slow_tick = self.last_slow_dev.is_none_or(|t| now_ns - t >= SLOW_DEV_NS);
         let lost = self.sample_gpus(s, dt, slow_tick, medium_tick);
-        if self.gpu_reload.sampled(now_ns, lost) {
-            crate::elog!("a GPU has not answered for 30 s; listing the GPUs again");
+        let missing = self.gpu_count() < self.gpu_known.len();
+        if self.gpu_reload.check(now_ns, lost, missing) {
+            if lost {
+                crate::elog!("a GPU has not answered for 30 s; listing the GPUs again");
+            } else {
+                crate::elog!("a GPU is missing; listing the GPUs again");
+            }
             self.load_gpus(reg);
         }
         if slow_tick {

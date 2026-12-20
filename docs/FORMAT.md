@@ -44,8 +44,8 @@ fixed, epoch-aligned **chunks** (`chunk_start = t - t mod chunk_secs`):
 | tier  | slot interval        | chunk length | usual retention   | columns per series   |
 |-------|----------------------|--------------|-------------------|----------------------|
 | `raw` | sampling interval (2 s macOS, else 1 s; 1 s when it is under a second) | 3600 s (1 h) | 30 days  | 1: value      |
-| `1m`  | 60 s                 | 86400 s (1 day) | 2 years       | 4: n, min, avg, max  |
-| `15m` | 900 s                | 604800 s (7 days) | 10 years    | 4: n, min, avg, max  |
+| `1m`  | 60 s                 | 86400 s (1 day) | 2 years       | 5: n, min, avg, max, secs |
+| `15m` | 900 s                | 604800 s (7 days) | 10 years    | 5: n, min, avg, max, secs |
 
 A daemon whose `interval` is under a second (0.1 to 0.5 s) still stores
 one sample a second: the first of each second, at its slot's time, with
@@ -145,7 +145,7 @@ Entry:
 varint name_len, name bytes (UTF-8; a reader should not reject a chunk
                               only because a name is not valid UTF-8)
 varint scale                  (>= 1)
-u8     ncols                  1 for raw, 4 for rollup
+u8     ncols                  1 for raw, 5 for rollup (4 accepted for older files)
 varint body_len
 body   ncols encoded columns, back to back (column encoding below)
 ```
@@ -157,14 +157,16 @@ value in the chunk; readers treat an absent series as all-missing.
 
 ### Rollup columns
 
-For bucket `b` (time `start + b*interval`), the four columns hold:
+For bucket `b` (time `start + b*interval`), the five columns hold:
 
 - `n`: number of raw samples aggregated (0 or missing means no data).
 - `min`, `max`: minimum and maximum raw stored value.
 - `avg`: arithmetic mean of the raw stored values, rounded half up:
   `floor((2*sum + n) / (2*n))`.
+- `secs`: seconds covered by the aggregated samples (`n * sample_interval`,
+  unscaled; omitted in older 4-column files, where readers infer it from `n`).
 
-All four are in the series' scale. If a raw window was recorded with a
+`min`, `avg` and `max` are in the series' scale (`n` and `secs` are unscaled). If a raw window was recorded with a
 different scale than the rollup chunk, values are converted with
 `round(v * to_scale / from_scale)`. A daemon's own rollups are always computed
 from raw data (both `1m` and `15m` are built from the sealed raw hour, not from

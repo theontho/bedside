@@ -154,6 +154,19 @@ impl Reload {
         }
         now_ns.saturating_sub(*self.dead_since.get_or_insert(now_ns)) >= RELOAD_DEAD_NS && self.due(now_ns)
     }
+
+    /// Note a sample: `dead` when a loaded GPU handle stopped answering,
+    /// `missing` when a previously seen GPU is not currently loaded.
+    /// True when it is time to enumerate GPUs again.
+    pub fn check(&mut self, now_ns: u64, dead: bool, missing: bool) -> bool {
+        if dead {
+            return self.sampled(now_ns, true);
+        }
+        if missing {
+            return self.due(now_ns);
+        }
+        self.sampled(now_ns, false)
+    }
 }
 
 /// How one GPU's reads go: NVML answers in microseconds, but a failing card
@@ -862,6 +875,24 @@ mod tests {
         assert_eq!(tries[..3], [192, 252, 372]);
         assert!(tries.windows(2).all(|w| w[1] - w[0] <= 3600) && tries.len() < 12, "{tries:?}");
         assert!(!r.sampled(20_000 * S, false));
+        // a GPU that dropped out after a reload (dead=false, missing=true) is
+        // still retried with backoff, and resets once it returns
+        let mut r = Reload::default();
+        assert!(!r.check(100 * S, true, false));
+        assert!(r.check(130 * S, true, false));
+        let mut m_tries = Vec::new();
+        for t in 131..131 + 3 * 3600 {
+            if r.check(t * S, false, true) {
+                m_tries.push(t);
+            }
+        }
+        assert_eq!(m_tries[..3], [160, 220, 340], "{m_tries:?}");
+        assert!(m_tries.windows(2).all(|w| w[1] - w[0] <= 3600) && m_tries.len() < 12, "{m_tries:?}");
+        // once the missing GPU is back, the backoff resets to 30 s
+        assert!(!r.check(20_000 * S, false, false));
+        assert!(r.check(20_001 * S, false, true));
+        assert!(!r.check(20_030 * S, false, true));
+        assert!(r.check(20_031 * S, false, true));
         // not loaded at all: the same waits
         let mut r = Reload::default();
         assert!(r.due(S) && !r.due(20 * S) && r.due(31 * S) && !r.due(62 * S) && r.due(91 * S));

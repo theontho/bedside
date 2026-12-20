@@ -533,6 +533,7 @@ impl Drop for ProcDir {
 
 /// A directory entry name as a pid: all digits, fitting an i32.
 #[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn proc_entry(name: &[u8]) -> Option<ProcEntry> {
     if name.is_empty() || name.len() > 10 || !name.iter().all(u8::is_ascii_digit) {
         return None;

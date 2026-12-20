@@ -130,7 +130,9 @@ pub(crate) struct StorageTemperatureDataDescriptorHeader {
     pub reserved1: [u32; 2],
 }
 
-/// `STORAGE_TEMPERATURE_DATA_DESCRIPTOR` with `TemperatureInfo[ANYSIZE_ARRAY]` from `winioctl.h`.
+/// `STORAGE_TEMPERATURE_DATA_DESCRIPTOR` with `TemperatureInfo[ANYSIZE_ARRAY]` from `winioctl.h`:
+/// only its layout is used, by the checks below.
+#[allow(dead_code)]
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
 pub(crate) struct StorageTemperatureDataDescriptor {

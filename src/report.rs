@@ -522,26 +522,19 @@ fn wanted(name: &str) -> bool {
     !name.starts_with("c.") // per-core: see cpu
 }
 
-fn percentile_idx(len: usize, p: f64) -> usize {
-    (p * (len - 1) as f64).round() as usize
-}
-
-/// Select (p5, p50, p95) on scaled `i32` values in O(n) via partial integer
-/// selection (half the memory and no `f64::total_cmp` bit-mangling).
-fn percentiles_5_50_95_i32(vals: &mut [i32]) -> (i32, i32, i32) {
-    let len = vals.len();
-    if len <= 16 {
-        vals.sort_unstable();
-        return (vals[percentile_idx(len, 0.05)], vals[percentile_idx(len, 0.50)], vals[percentile_idx(len, 0.95)]);
+/// Weighted percentile over `(value, weight)` pairs sorted ascending by
+/// `value` with positive weights summing to `total`. Returns the first value
+/// whose cumulative weight reaches `p * total`.
+fn weighted_percentile<T: Copy>(sorted: &[(T, f64)], total: f64, p: f64) -> T {
+    let target = p * total;
+    let mut cum = 0.0;
+    for &(v, w) in sorted {
+        cum += w;
+        if cum >= target {
+            return v;
+        }
     }
-    let i5 = percentile_idx(len, 0.05);
-    let i50 = percentile_idx(len, 0.50);
-    let i95 = percentile_idx(len, 0.95);
-    let (lo, mid, hi) = vals.select_nth_unstable(i50);
-    let p50 = *mid;
-    let p5 = if i5 < i50 { *lo.select_nth_unstable(i5).1 } else { p50 };
-    let p95 = if i95 > i50 { *hi.select_nth_unstable(i95 - i50 - 1).1 } else { p50 };
-    (p5, p50, p95)
+    sorted.last().expect("non-empty").0
 }
 
 /// Convert an `Agg` with `n > 0` to its wire-compatible rounded `i32` average,
@@ -757,7 +750,7 @@ struct SeriesAccum {
     mx_raw: i32,
     above: f64,
     above_max: f64,
-    vals: Vec<i32>,
+    vals: Vec<(i32, f64)>,
 }
 
 impl SeriesAccum {
@@ -769,6 +762,9 @@ impl SeriesAccum {
     fn feed(&mut self, s: &impl Buckets, interval: u32, step: u32) {
         let s_scale = s.scale();
         for (_, raw_avg, raw_max, w) in s.data(interval, step) {
+            if w <= 0.0 {
+                continue;
+            }
             if self.scale == 0 {
                 self.scale = s_scale;
             }
@@ -779,7 +775,7 @@ impl SeriesAccum {
             };
             let scale = self.scale as f64;
             let v = avg_raw as f64 / scale;
-            self.vals.extend(std::iter::repeat_n(avg_raw, width(w, step)));
+            self.vals.push((avg_raw, w));
             self.sum += v * w;
             self.n += w;
             if max_raw > self.mx_raw {
@@ -801,7 +797,10 @@ impl SeriesAccum {
             return None;
         }
         let scale = self.scale.max(1) as f64;
-        let (p5, p50, p95) = percentiles_5_50_95_i32(&mut self.vals);
+        self.vals.sort_unstable_by_key(|&(v, _)| v);
+        let p5 = weighted_percentile(&self.vals, self.n, 0.05);
+        let p50 = weighted_percentile(&self.vals, self.n, 0.50);
+        let p95 = weighted_percentile(&self.vals, self.n, 0.95);
         Some(Stats {
             unit: unit_suffix(unit_of(&self.name)),
             name: self.name,
@@ -815,12 +814,6 @@ impl SeriesAccum {
             above_max: self.thr.map(|_| 100.0 * self.above_max / self.n),
         })
     }
-}
-
-/// Times a bucket of `secs` covered seconds counts in a percentile: a sample
-/// of a longer interval stands for the empty buckets up to the next one.
-fn width(secs: f64, step: u32) -> usize {
-    ((secs / step.max(1) as f64).round() as usize).max(1)
 }
 
 /// Series of the hour-of-day breakdown.
@@ -894,7 +887,7 @@ struct EnergyStats {
 struct EnergyAcc {
     es: EnergyStats,
     joules: f64,
-    ws: Vec<f64>,
+    ws: Vec<(f64, f64)>,
 }
 
 impl EnergyAcc {
@@ -910,7 +903,7 @@ impl EnergyAcc {
             self.es.method = Some(wl.method);
             self.joules += wl.w * covered;
             self.es.covered_s += covered;
-            self.ws.extend(std::iter::repeat_n(wl.w, width(covered, step)));
+            self.ws.push((wl.w, covered));
         }
     }
 
@@ -921,8 +914,8 @@ impl EnergyAcc {
             es.avg_w = self.joules / es.covered_s;
         }
         if !self.ws.is_empty() {
-            let idx5 = percentile_idx(self.ws.len(), 0.05);
-            es.idle_w = Some(*self.ws.select_nth_unstable_by(idx5, f64::total_cmp).1);
+            self.ws.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            es.idle_w = Some(weighted_percentile(&self.ws, es.covered_s, 0.05));
         }
         es
     }
@@ -2324,6 +2317,39 @@ mod tests {
         let cpu = acc.accs.remove(0).finish().unwrap();
         assert!((cpu.avg - 55.0).abs() < 1e-9, "{}", cpu.avg);
         assert_eq!((cpu.p5, cpu.p95), (20.0, 90.0));
+    }
+
+    /// Partial buckets count by their actual covered seconds in percentiles,
+    /// not as full buckets.
+    #[test]
+    fn percentiles_weight_by_covered_seconds_not_whole_buckets() {
+        let mut res = store::QueryResult::new(&["cpu", "p.sys"], 0, 120, 60, "raw");
+        // bucket 0: 60 covered seconds at 0% / 100 W
+        res.add_raw_slots(0, 0, 1, std::iter::repeat_n(0, 60), 1);
+        res.add_raw_slots(1, 0, 1, std::iter::repeat_n(100, 60), 1);
+        // bucket 1: 1 covered second at 100% / 10 W
+        res.add_raw_slots(0, 60, 1, std::iter::once(100), 1);
+        res.add_raw_slots(1, 60, 1, std::iter::once(10), 1);
+        let names: Vec<String> = ["cpu", "p.sys"].map(String::from).to_vec();
+        let mut acc = SummaryAcc {
+            accs: names.iter().map(|n| SeriesAccum::new(n.clone(), &[])).collect(),
+            cpu_idx: Some(0),
+            cpu_s: 0.0,
+            nb_total: 0,
+            hourly_idxs: [None; 3],
+            hour_sums: [[(0.0, 0.0); 24]; 3],
+            wall_plan: Some(energy::WallPlan::new(&names, |nm| names.iter().position(|n| n == nm), energy::Params::default())),
+            energy_idxs: vec![1],
+            energy: EnergyAcc::default(),
+            interval: 1,
+            step: 60,
+            hour_of: &|_| 0,
+        };
+        acc.feed(&res.series, 0, 60, res.nb);
+        let es = std::mem::take(&mut acc.energy).finish();
+        assert_eq!(es.idle_w, Some(100.0));
+        let cpu = acc.accs.remove(0).finish().unwrap();
+        assert_eq!((cpu.p5, cpu.p50, cpu.p95), (0.0, 0.0, 0.0));
     }
 
     #[test]

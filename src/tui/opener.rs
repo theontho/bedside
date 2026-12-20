@@ -151,6 +151,7 @@ pub(super) mod tests {
     }
 
     /// A daemon that answers one hello with `answer`.
+    #[cfg(feature = "net")]
     fn daemon(answer: Vec<u8>) -> (String, std::thread::JoinHandle<Vec<u8>>) {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
@@ -169,6 +170,7 @@ pub(super) mod tests {
         (format!("localhost:{port}"), t)
     }
 
+    #[cfg(feature = "net")]
     fn refuse(what: &str) -> Vec<u8> {
         let mut b = Vec::new();
         let at = proto::begin(&mut b, proto::resp::ERR);
@@ -180,6 +182,7 @@ pub(super) mod tests {
     /// Every address of a name is tried, the loop is woken, and nothing but
     /// the hello is sent before the handshake is done.
     #[test]
+    #[cfg(feature = "net")]
     fn opens_a_connection_by_name_and_wakes_the_loop() {
         let mut ch = Vec::new();
         challenge_frame(&mut ch, Mode::Off, None);
@@ -199,6 +202,7 @@ pub(super) mod tests {
     }
 
     #[test]
+    #[cfg(feature = "net")]
     fn says_why_a_daemon_refused() {
         for (what, want) in [(err::RATE, AuthError::RateLimited), (err::FAILED, AuthError::Rejected)] {
             let (addr, t) = daemon(refuse(what));

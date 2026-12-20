@@ -743,6 +743,7 @@ fn clicks_sort_tags_footer_keys_nothing_else_drags_do_not_click() {
 }
 
 #[test]
+#[cfg(feature = "net")]
 fn fleet_a_click_on_a_card_opens_that_host_wheel_and_keys_scroll_by_rows() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
@@ -902,6 +903,7 @@ fn opening_a_connection_has_a_deadline() {
 /// a host that does not answer drops that attempt, and a lost connection is
 /// made again, saying so until data comes.
 #[test]
+#[cfg(feature = "net")]
 fn the_host_view_connects_beside_the_loop() {
     use std::io::{Read, Write};
     let cfg = Config::default();
@@ -1032,6 +1034,8 @@ fn signal_menu_and_renice_act_on_a_local_child_after_confirmation() {
     assert!(st.is_local_host());
     let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
     let pid = child.id() as i32;
+    let start_ms = crate::procs::start_of(pid).unwrap();
+    st.pv.rows.push(crate::procs::Row { pid, start_ms: Some(start_ms), ..Default::default() });
     st.pv.selected_pid = Some(pid);
     // renice: X, +, then y
     st.on_keys(b"X");
@@ -1082,11 +1086,31 @@ fn a_signal_never_reaches_another_process_than_the_one_picked() {
     st.pv.want_procs = true;
     let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
     let pid = child.id() as i32;
-    // the pid was used again while the question stood
+    let start_ms = crate::procs::start_of(pid).unwrap();
     st.pv.selected_pid = Some(pid);
+    // unknown start identity on the displayed row refuses immediately
+    let row_i = st.pv.rows.len();
+    st.pv.rows.push(crate::procs::Row { pid, start_ms: None, ..Default::default() });
     st.on_keys(b"K");
-    assert!(st.pv.kill_confirm.is_some() && st.pv.prompt_start.is_some());
-    st.pv.prompt_start = st.pv.prompt_start.map(|t| t - 1);
+    assert!(st.pv.kill_confirm.is_none() && st.pv.sig_menu.is_none() && st.status.contains("cannot verify"), "{}", st.status);
+    st.on_keys(b"X");
+    assert!(st.pv.kill_confirm.is_none() && st.pv.sig_menu.is_none() && st.status.contains("cannot verify"), "{}", st.status);
+    // stale or reused PID on the displayed row refuses before opening a prompt
+    st.pv.rows[row_i].start_ms = Some(start_ms - 1);
+    st.on_keys(b"K");
+    assert!(st.pv.kill_confirm.is_none() && st.pv.sig_menu.is_none() && st.status.contains("nothing sent"), "{}", st.status);
+    st.on_keys(b"X");
+    assert!(st.pv.kill_confirm.is_none() && st.pv.sig_menu.is_none() && st.status.contains("nothing sent"), "{}", st.status);
+    // matching start identity opens the prompt, then a changed identity before `y` refuses
+    st.pv.rows[row_i].start_ms = Some(start_ms);
+    st.on_keys(b"K");
+    assert!(st.pv.kill_confirm.is_some() && st.pv.prompt_start == Some(start_ms));
+    st.pv.prompt_start = Some(start_ms - 1);
+    st.on_keys(b"y");
+    assert!(st.status.contains("nothing sent"), "{}", st.status);
+    // confirming `y` without a verified `prompt_start` also refuses
+    st.pv.kill_confirm = Some((pid, crate::procs::PAction::Signal(crate::procs::TERM.0, crate::procs::TERM.1)));
+    st.pv.prompt_start = None;
     st.on_keys(b"y");
     assert!(st.status.contains("nothing sent"), "{}", st.status);
     // picked on a remote host, then Tab to this one and K, y in one read
@@ -1125,6 +1149,7 @@ fn detail_card_shows_totals_inspector_and_prompts() {
     st.draw(&mut s);
     let me = std::process::id() as i32;
     st.pv.rows[0].pid = me;
+    st.pv.rows[0].start_ms = crate::procs::start_of(me);
     st.pv.rows[0].time = Some(83.5);
     st.pv.selected_pid = Some(me);
     st.pv.detail = true;
