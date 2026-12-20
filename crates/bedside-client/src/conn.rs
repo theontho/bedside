@@ -362,21 +362,47 @@ mod tests {
         assert!(matches!(frame_size(&[10, 0, 0, 0], 9), Err(ConnError::Corrupt { .. })));
     }
 
+    /// A connected pair whose write buffer is already full, so the next
+    /// write blocks until the peer reads or the write timeout fires.
+    fn full_pair() -> (LocalStream, Stream) {
+        let (a, b) = LocalStream::pair().unwrap();
+        let mut s = Stream::Local(b);
+        let chunk = [0u8; 65536];
+        s.set_nonblocking(true).unwrap();
+        let mut filled = false;
+        for _ in 0..4096 {
+            match s.write(&chunk) {
+                Ok(0) => panic!("peer closed"),
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    filled = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected error filling socket buffer: {e}"),
+            }
+        }
+        assert!(filled, "peer socket buffer never filled");
+        s.set_nonblocking(false).unwrap();
+        (a, s)
+    }
+
     /// A peer that stops reading does not hold a writer for ever, and the
     /// connection is over after it (half a frame may have been sent).
     #[test]
     fn a_peer_that_does_not_read_times_the_write_out() {
-        let big = vec![0u8; 8 << 20];
-        let (_a, b) = LocalStream::pair().unwrap();
-        let mut cn = Conn::new(Stream::Local(b));
+        let chunk = [0u8; 65536];
+        let (_a, s) = full_pair();
+        let mut cn = Conn::new(s);
         let t0 = std::time::Instant::now();
-        assert!(matches!(cn.request(&big, resp::INFO, Some(Duration::from_millis(100))), Err(ConnError::Timeout)));
+        assert!(matches!(cn.request(&chunk, resp::INFO, Some(Duration::from_millis(100))), Err(ConnError::Timeout)));
         assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+        let t1 = std::time::Instant::now();
         assert!(cn.send(&[1, 0, 0, 0, b'i']).is_err(), "not usable again");
-        let (_a, b) = LocalStream::pair().unwrap();
-        let mut cn = Conn::new(Stream::Local(b));
+        assert!(t1.elapsed() < Duration::from_secs(2), "failed immediately after shutdown: {:?}", t1.elapsed());
+        let (_a, s) = full_pair();
+        let mut cn = Conn::new(s);
         cn.set_write_timeout(Some(Duration::ZERO));
-        assert_eq!(cn.send(&big).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(cn.send(&chunk).unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 
     /// Regression: a peer that announced a frame over `MAX_FRAME` and kept
