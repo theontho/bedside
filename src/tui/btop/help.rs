@@ -52,19 +52,19 @@ fn help_keys(st: &State) -> Vec<(&'static str, &'static str)> {
     } else {
         vec![
             ("1-8", "toggle boxes (cpu mem disk net pwr proc sens gpu)"),
-            ("+/-  h/l", "zoom history · scroll back/fwd · L live"),
+            ("+/-  h/l", "zoom history + recorded top procs · scroll · L live"),
             ("@", "go to a date or time in the history"),
             ("hover", "inspect any graph; zoomed: click, Enter, + zoom in there"),
             ("Tab  f", "next host · fleet overview"),
             ("b", "listening ports view"),
             ("s  i  I", "net sync · cycle net NIC · disk I/O graph"),
-            ("/  t  G  x", "proc filter (! regex) · tree · group · fold/expand"),
+            ("/  t  G  U  x", "proc filter · tree · group · cgroup units · fold"),
             ("Enter  K", if crate::sys::IS_WINDOWS { "proc detail+graph · end it (local only)" } else { "proc detail+graph · SIGTERM (local only)" }),
             ("X", if crate::sys::IS_WINDOWS { "proc menu: end · suspend · resume · priority" } else { "proc signal menu: KILL HUP STOP… 0 any · renice" }),
             ("O", "proc threads · files · environment (own, local only)"),
             ("Space u %", "proc pause · lazy sort · % mem"),
             ("o H C T", "proc only mine · no kthreads · CPU% · TIME+"),
-            ("c m d n e", "proc sort: cpu · mem · io · net · watts"),
+            ("c m d n e V", "proc sort: cpu · mem · io · net · watts · gpu (hist)"),
         ]
     };
     k.extend(common);

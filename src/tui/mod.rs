@@ -194,6 +194,8 @@ pub(crate) struct State<'c> {
     hist_oldest: Option<i64>,
     /// the marks of the zoomed window
     marks: Vec<proto::marks::Mark>,
+    /// recorded top-process snapshots of the zoomed window (`[top_procs]`, F-1)
+    top_hist: Vec<proto::top_procs::TopSnapshot>,
     hist_asked: bool,
     last_t: i64,
     status: String,
@@ -393,6 +395,7 @@ impl<'c> State<'c> {
             z_last_ns: 0,
             hist_oldest: None,
             marks: Vec::new(),
+            top_hist: Vec::new(),
             hist_asked: false,
             last_t: 0,
             status: String::new(),

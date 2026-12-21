@@ -7,8 +7,9 @@ use super::btop::{self, PLAIN, Rect, Reg, Seg};
 use super::fmt::Typed;
 use super::graph;
 use super::input::{Act, GraphHover, GraphKind, GraphZones};
+use super::model::Src;
 use super::pattern::Pattern;
-use super::term::{Screen, Style};
+use super::term::{Ink, Screen, Style};
 use super::{BLOCKS, Info, State, btheme, cut, sf, ulen};
 use crate::procs::{self, KEY_NAMES, Key};
 use crate::proto::Conn;
@@ -145,6 +146,12 @@ pub struct PanelState {
     view_len: usize,
     /// Per-process CPU% history `(unix_ts, cpu_pct)` for the detail box graph.
     pub(crate) proc_hist: HashMap<i32, VecDeque<(i64, f32)>, sys::FastBuildHasher>,
+    /// Show `[cgroups]` per-unit/cgroup historical view in the process box (`U`).
+    pub units_mode: bool,
+    /// Sort column in recorded history mode (`0`=cpu, `1`=mem, `2`=disk, `3`=gpu).
+    pub hist_sort: u8,
+    /// True when the latest `proc_box` frame rendered `top-procs` history or `units` (`view_len` owns scroll).
+    custom_view_len: bool,
 }
 
 /// A host's last process list and sensor readings, kept in the host cache.
@@ -217,6 +224,9 @@ impl PanelState {
         self.view_line_groups.clear();
         self.view_len = 0;
         self.proc_hist.clear();
+        self.units_mode = false;
+        self.hist_sort = 0;
+        self.custom_view_len = false;
     }
 
     pub fn on_procs(&mut self, payload: &[u8]) {
@@ -454,6 +464,11 @@ impl PanelState {
 
     /// Clear detail / filter / selection on Esc. Returns true if anything changed.
     pub fn on_esc(&mut self) -> bool {
+        if self.units_mode {
+            self.units_mode = false;
+            self.scroll = 0;
+            return true;
+        }
         if self.cancel_prompt() {
             return true;
         }
@@ -515,8 +530,28 @@ impl PanelState {
         if self.filter_edit {
             return self.on_filter_key(k);
         }
+        if k == b'U' {
+            self.units_mode = !self.units_mode;
+            self.scroll = 0;
+            if self.units_mode {
+                self.detail = false;
+                self.cancel_prompt();
+            }
+            return true;
+        }
+        if k == b'V' {
+            self.hist_sort = 3;
+            self.scroll = 0;
+            return true;
+        }
         if let Some(i) = SORT_KEYS.iter().position(|&sk| sk == k) {
             let key = procs::KEYS[i];
+            match key {
+                Key::Cpu => self.hist_sort = 0,
+                Key::Mem => self.hist_sort = 1,
+                Key::Disk => self.hist_sort = 2,
+                _ => {}
+            }
             if !has_key(info, key) {
                 return false;
             }
@@ -676,7 +711,7 @@ impl PanelState {
     }
 
     fn total(&self) -> usize {
-        if self.grouped {
+        if self.grouped || self.custom_view_len {
             return self.view_len;
         }
         if self.narrowed() || self.tree {
@@ -686,7 +721,7 @@ impl PanelState {
     }
 
     fn max_scroll(&self) -> usize {
-        if self.grouped {
+        if self.grouped || self.custom_view_len {
             return self.total().saturating_sub(self.visible);
         }
         self.total().min(self.rows.len().max(MAX_ROWS)).saturating_sub(self.visible)
@@ -1192,10 +1227,20 @@ fn cpu_shown(o: &btheme::Opts, v: Option<f64>, cores: f64) -> Option<f64> {
 pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) {
     let loading = st.loading_msg();
     st.pv.want_procs = true;
+    st.pv.custom_view_len = false;
     // the wheel over the box scrolls the list
     st.procs_on_screen = st.hits.add(r.x, r.y, r.w, r.h, Act::Procs);
     let col = cx.th.proc_box;
     let in_ = btop::box_(cx, s, r, col, btop::BOX_PROCS, "proc");
+    let has_cgroups = st.dir.names.iter().any(|n| n.starts_with("cg."));
+    if st.pv.units_mode && has_cgroups {
+        draw_cgroups_box(st, cx, s, r, in_, col);
+        return;
+    }
+    if st.mode != super::Mode::Live && st.info.serves_top_procs() {
+        draw_top_history_box(st, cx, s, r, in_, col, has_cgroups);
+        return;
+    }
     let mem_total_bytes = st.dir.get("mem.total").map(|m| m * 1048576.0).filter(|&b| b > 0.0);
     let st_local = st.is_local_host();
     let hover = st.hover;
@@ -1300,6 +1345,42 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
             // a click on the tag sorts as its key does
             st.hits.add(r.x + end - w, r.y, w, 1, Act::Key(SORT_KEYS[i]));
             end -= w;
+        }
+        if has_cgroups {
+            let full: [Seg; 2] = [("U", cx.hi_st()), ("nits", cx.inactive())];
+            let short: [Seg; 1] = [("U", cx.hi_st())];
+            let segs: &[Seg] = if end > left_end + btop::tag_width(&full) {
+                &full
+            } else if end > left_end + btop::tag_width(&short) {
+                &short
+            } else {
+                &[]
+            };
+            if !segs.is_empty() {
+                let w = btop::tag_r(cx, s, r, end, 0, col, segs, false);
+                if w > 0 {
+                    st.hits.add(r.x + end - w, r.y, w, 1, Act::Key(b'U'));
+                    end -= w;
+                }
+            }
+        }
+        if st.info.serves_top_procs() {
+            let full: [Seg; 2] = [("-", cx.hi_st()), ("hist", cx.inactive())];
+            let short: [Seg; 1] = [("-", cx.hi_st())];
+            let segs: &[Seg] = if end > left_end + btop::tag_width(&full) {
+                &full
+            } else if end > left_end + btop::tag_width(&short) {
+                &short
+            } else {
+                &[]
+            };
+            if !segs.is_empty() {
+                let w = btop::tag_r(cx, s, r, end, 0, col, segs, false);
+                if w > 0 {
+                    st.hits.add(r.x + end - w, r.y, w, 1, Act::Key(b'-'));
+                    end -= w;
+                }
+            }
         }
         // Tappable `Grp`, `tree` and `own` (scope) tags when room permits, lit
         // like `Io` and `sync`; only the key letter when the name won't fit.
@@ -1674,7 +1755,444 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
     if let Some((sample_ts, cpu_pct)) = proc_hover
         && !has_prompt
     {
+        let _ = (prompt_in, prompt_y);
         btop::hover::draw_proc_hist_hover(cx, s, r, sample_ts, cpu_pct, bottom_left_keep, &mut st.hits, &st.graphs);
+    }
+}
+
+fn hovered_history_ts(st: &State) -> Option<i64> {
+    let GraphHover { kind, col } = st.hover?;
+    if st.z.end <= st.z.start {
+        return None;
+    }
+    let z = st.graphs.items.iter().find(|z| z.kind == kind && z.w > 0)?;
+    let span = st.z.end - st.z.start;
+    let c = col.min(z.w - 1) as i64;
+    Some(st.z.start + span.saturating_mul(c) / z.w as i64)
+}
+
+fn top_proc_score(sort: u8, p: &crate::proto::top_procs::TopProc) -> f64 {
+    match sort {
+        1 => p.mem.unwrap_or(0) as f64,
+        2 => p.rd.unwrap_or(0).saturating_add(p.wr.unwrap_or(0)) as f64,
+        3 => f64::from(p.gpu.unwrap_or(0.0)) * 1e6 + p.gpu_mem.unwrap_or(0) as f64,
+        _ => f64::from(p.cpu.unwrap_or(0.0)),
+    }
+}
+
+fn fmt_hhmm(t: i64) -> super::SBuf<8> {
+    let tm = crate::tz::Zone::Local.civil(t);
+    sf!(8, "{:02}:{:02}", tm.hour, tm.min)
+}
+
+fn draw_hist_top_border(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect, col: Ink, left_tag: &str, has_cgroups: bool) {
+    let mut left_end = 10usize;
+    left_end += btop::tag(cx, s, r, left_end, 0, col, &[(left_tag, cx.title_st())], false);
+    let mut end = r.w.saturating_sub(1);
+    for (label, key, active) in
+        [("Vgpu", b'V', st.pv.hist_sort == 3), ("disk", b'd', st.pv.hist_sort == 2), ("mem", b'm', st.pv.hist_sort == 1), ("cpu", b'c', st.pv.hist_sort == 0)]
+    {
+        let (ks, rest) = label.split_at(1);
+        let arrow = if active { "▼" } else { "" };
+        let rtxt = sf!(12, "{rest}{arrow}");
+        let segs: [Seg; 2] = [(ks, cx.hi_st()), (&rtxt, if active { cx.title_st() } else { cx.inactive() })];
+        if end < left_end + btop::tag_width(&segs) {
+            break;
+        }
+        let w = btop::tag_r(cx, s, r, end, 0, col, &segs, false);
+        if w == 0 {
+            break;
+        }
+        st.hits.add(r.x + end - w, r.y, w, 1, Act::Key(key));
+        end -= w;
+    }
+    if has_cgroups {
+        let segs: [Seg; 2] = [("U", cx.hi_st()), ("nits", cx.inactive())];
+        if end > left_end + btop::tag_width(&segs) {
+            let w = btop::tag_r(cx, s, r, end, 0, col, &segs, false);
+            if w > 0 {
+                st.hits.add(r.x + end - w, r.y, w, 1, Act::Key(b'U'));
+                end -= w;
+            }
+        }
+    }
+    let live_segs: [Seg; 2] = [("L", cx.hi_st()), ("ive", cx.inactive())];
+    if end > left_end + btop::tag_width(&live_segs) {
+        let w = btop::tag_r(cx, s, r, end, 0, col, &live_segs, false);
+        if w > 0 {
+            st.hits.add(r.x + end - w, r.y, w, 1, Act::Key(b'L'));
+        }
+    }
+}
+
+/// F-1: Render recorded top processes in the process box whenever history zoom is active.
+fn draw_top_history_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect, in_: Reg, col: Ink, has_cgroups: bool) {
+    let hover_t = hovered_history_ts(st);
+    let nearest_idx = hover_t.and_then(|ht| st.top_hist.iter().enumerate().min_by_key(|(_, snap)| snap.t.abs_diff(ht)).map(|(i, _)| i));
+    let left_tag =
+        if let Some(ni) = nearest_idx { sf!(32, "hist {}", fmt_hhmm(st.top_hist[ni].t)) } else { sf!(32, "hist {} ({})", st.mode.name(), st.top_hist.len()) };
+    draw_hist_top_border(st, cx, s, r, col, &left_tag, has_cgroups);
+
+    if in_.r.w < 14 || in_.r.h < 2 {
+        return;
+    }
+    st.pv.custom_view_len = true;
+    st.pv.visible = in_.r.h - 1;
+
+    if st.top_hist.is_empty() {
+        st.pv.view_len = 0;
+        st.pv.scroll = 0;
+        let msg = if st.z_stale { "loading recorded process history…" } else { "no recorded process snapshots in this window" };
+        in_.text_mid(s, msg, cx.inactive());
+        return;
+    }
+
+    let w_ = in_.r.w;
+    let h_ = in_.r.h - 1;
+    let cores = st.info.num("cores").unwrap_or(1.0);
+    let per_core = cx.o.proc_per_core;
+    let cpu_adj = |c: Option<f32>| c.map(|v| if per_core || cores <= 1.0 { f64::from(v) } else { f64::from(v) / cores });
+
+    if let Some(ni) = nearest_idx {
+        let mut rows = st.top_hist[ni].procs.clone();
+        rows.sort_by(|a, b| top_proc_score(st.pv.hist_sort, b).total_cmp(&top_proc_score(st.pv.hist_sort, a)));
+        st.pv.view_len = rows.len();
+        if st.pv.scroll > st.pv.max_scroll() {
+            st.pv.scroll = st.pv.max_scroll();
+        }
+        let show_user = cx.privacy == 0 && w_ >= 64;
+        let show_gpu = w_ >= 48 && (st.pv.hist_sort == 3 || st.top_hist.iter().any(|sn| sn.procs.iter().any(|p| p.gpu.is_some())));
+        let show_disk = w_ >= 44;
+        let fixed = 8 + usize::from(show_user) * 10 + 7 + 8 + usize::from(show_disk) * 8 + usize::from(show_gpu) * 7;
+        let nw = w_.saturating_sub(fixed).max(8);
+
+        let mut x = 0;
+        in_.text(s, x, 0, "Pid", cx.title_st());
+        x += 8;
+        if show_user {
+            in_.text(s, x, 0, "User", cx.title_st());
+            x += 10;
+        }
+        in_.text(s, x, 0, "Command", cx.title_st());
+        x += nw;
+        if show_gpu {
+            in_.text_r(s, x + 7, 0, "Gpu%", cx.title_st());
+            x += 7;
+        }
+        if show_disk {
+            in_.text_r(s, x + 8, 0, "Disk/s", cx.title_st());
+            x += 8;
+        }
+        in_.text_r(s, x + 8, 0, "Mem", cx.title_st());
+        in_.text_r(s, x + 15, 0, "Cpu%", cx.title_st());
+
+        for (ri, p) in rows.iter().skip(st.pv.scroll).take(h_).enumerate() {
+            let y = 1 + ri;
+            let mut rx = 0;
+            in_.text(s, rx, y, &sf!(12, "{}", p.pid), cx.inactive());
+            rx += 8;
+            if show_user {
+                let u = if p.user.is_empty() { "-" } else { &p.user };
+                in_.text(s, rx, y, cut(u, 9), PLAIN);
+                rx += 10;
+            }
+            let pname = cx.program(if p.name.is_empty() { "?" } else { &p.name }, "");
+            in_.text(s, rx, y, cut(&pname, nw.saturating_sub(1)), PLAIN);
+            rx += nw;
+            if show_gpu {
+                let gt = p.gpu.map_or_else(|| sf!(10, "-"), |g| sf!(10, "{g:.1}"));
+                in_.text_r(s, rx + 7, y, &gt, PLAIN);
+                rx += 7;
+            }
+            if show_disk {
+                let dt = if p.rd.is_none() && p.wr.is_none() { sf!(24, "-") } else { rate(cx, Some((p.rd.unwrap_or(0) + p.wr.unwrap_or(0)) as f64)) };
+                in_.text_r(s, rx + 8, y, &dt, PLAIN);
+                rx += 8;
+            }
+            let mt = p.mem.map_or_else(|| sf!(24, "-"), |m| cx.human(m as f64, ""));
+            in_.text_r(s, rx + 8, y, &mt, PLAIN);
+            let ct = cpu_adj(p.cpu).map_or_else(|| sf!(10, "-"), |c| sf!(10, "{c:.1}"));
+            in_.text_r(s, rx + 15, y, &ct, cx.pct_style(cpu_adj(p.cpu)));
+        }
+        return;
+    }
+
+    struct AggHist {
+        user: String,
+        name: String,
+        seen: usize,
+        cpu_peak: Option<f32>,
+        mem_peak: Option<u64>,
+        disk_peak: Option<u64>,
+        gpu_peak: Option<f32>,
+        score: f64,
+        peak_t: i64,
+    }
+    let mut map: HashMap<(String, String), AggHist, sys::FastBuildHasher> = HashMap::default();
+    for snap in &st.top_hist {
+        for p in &snap.procs {
+            let key = (p.user.clone(), p.name.clone());
+            let sc = top_proc_score(st.pv.hist_sort, p);
+            let e = map.entry(key).or_insert_with(|| AggHist {
+                user: p.user.clone(),
+                name: p.name.clone(),
+                seen: 0,
+                cpu_peak: None,
+                mem_peak: None,
+                disk_peak: None,
+                gpu_peak: None,
+                score: -1.0,
+                peak_t: snap.t,
+            });
+            e.seen += 1;
+            if let Some(c) = p.cpu {
+                e.cpu_peak = Some(e.cpu_peak.map_or(c, |m| m.max(c)));
+            }
+            if let Some(m) = p.mem {
+                e.mem_peak = Some(e.mem_peak.map_or(m, |cur| cur.max(m)));
+            }
+            if p.rd.is_some() || p.wr.is_some() {
+                let d = p.rd.unwrap_or(0).saturating_add(p.wr.unwrap_or(0));
+                e.disk_peak = Some(e.disk_peak.map_or(d, |cur| cur.max(d)));
+            }
+            if let Some(g) = p.gpu {
+                e.gpu_peak = Some(e.gpu_peak.map_or(g, |cur| cur.max(g)));
+            }
+            if sc > e.score {
+                e.score = sc;
+                e.peak_t = snap.t;
+            }
+        }
+    }
+    let mut rows: Vec<AggHist> = map.into_values().collect();
+    rows.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| b.seen.cmp(&a.seen)));
+    st.pv.view_len = rows.len();
+    if st.pv.scroll > st.pv.max_scroll() {
+        st.pv.scroll = st.pv.max_scroll();
+    }
+
+    let show_user = cx.privacy == 0 && w_ >= 74;
+    let show_seen = w_ >= 60;
+    let show_gpu = w_ >= 50 && (st.pv.hist_sort == 3 || st.top_hist.iter().any(|sn| sn.procs.iter().any(|p| p.gpu.is_some())));
+    let show_disk = w_ >= 44;
+    let show_at = w_ >= 38;
+    let fixed =
+        usize::from(show_user) * 10 + usize::from(show_seen) * 5 + usize::from(show_gpu) * 7 + usize::from(show_disk) * 8 + 8 + 7 + usize::from(show_at) * 6;
+    let nw = w_.saturating_sub(fixed).max(8);
+
+    let mut x = 0;
+    if show_user {
+        in_.text(s, x, 0, "User", cx.title_st());
+        x += 10;
+    }
+    in_.text(s, x, 0, "Command (peak)", cx.title_st());
+    x += nw;
+    if show_seen {
+        in_.text_r(s, x + 5, 0, "Seen", cx.title_st());
+        x += 5;
+    }
+    if show_gpu {
+        in_.text_r(s, x + 7, 0, "Gpu%", cx.title_st());
+        x += 7;
+    }
+    if show_disk {
+        in_.text_r(s, x + 8, 0, "Disk/s", cx.title_st());
+        x += 8;
+    }
+    in_.text_r(s, x + 8, 0, "Mem", cx.title_st());
+    x += 8;
+    in_.text_r(s, x + 7, 0, "Cpu%", cx.title_st());
+    x += 7;
+    if show_at {
+        in_.text_r(s, x + 6, 0, "At", cx.title_st());
+    }
+
+    for (ri, rrow) in rows.iter().skip(st.pv.scroll).take(h_).enumerate() {
+        let y = 1 + ri;
+        let mut rx = 0;
+        if show_user {
+            let u = if rrow.user.is_empty() { "-" } else { &rrow.user };
+            in_.text(s, rx, y, cut(u, 9), PLAIN);
+            rx += 10;
+        }
+        let pname = cx.program(if rrow.name.is_empty() { "?" } else { &rrow.name }, "");
+        in_.text(s, rx, y, cut(&pname, nw.saturating_sub(1)), PLAIN);
+        rx += nw;
+        if show_seen {
+            in_.text_r(s, rx + 5, y, &sf!(8, "{}", rrow.seen), cx.inactive());
+            rx += 5;
+        }
+        if show_gpu {
+            let gt = rrow.gpu_peak.map_or_else(|| sf!(10, "-"), |g| sf!(10, "{g:.1}"));
+            in_.text_r(s, rx + 7, y, &gt, PLAIN);
+            rx += 7;
+        }
+        if show_disk {
+            let dt = rrow.disk_peak.map_or_else(|| sf!(24, "-"), |d| rate(cx, Some(d as f64)));
+            in_.text_r(s, rx + 8, y, &dt, PLAIN);
+            rx += 8;
+        }
+        let mt = rrow.mem_peak.map_or_else(|| sf!(24, "-"), |m| cx.human(m as f64, ""));
+        in_.text_r(s, rx + 8, y, &mt, PLAIN);
+        rx += 8;
+        let ct = cpu_adj(rrow.cpu_peak).map_or_else(|| sf!(10, "-"), |c| sf!(10, "{c:.1}"));
+        in_.text_r(s, rx + 7, y, &ct, cx.pct_style(cpu_adj(rrow.cpu_peak)));
+        rx += 7;
+        if show_at {
+            in_.text_r(s, rx + 6, y, &fmt_hhmm(rrow.peak_t), cx.inactive());
+        }
+    }
+}
+
+/// F-6: Render `[cgroups]` per-unit/per-cgroup historical series inside the process box.
+fn draw_cgroups_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect, in_: Reg, col: Ink) {
+    let mut left_end = 10usize;
+    let ltag = if st.zoomed() { sf!(24, "units {}", st.mode.name()) } else { sf!(24, "units") };
+    left_end += btop::tag(cx, s, r, left_end, 0, col, &[(&ltag, cx.title_st())], false);
+    let mut end = r.w.saturating_sub(1);
+    for (label, key, active) in
+        [("disk", b'd', st.pv.hist_sort == 2), ("mem", b'm', st.pv.hist_sort == 1), ("cpu", b'c', st.pv.hist_sort == 0 || st.pv.hist_sort == 3)]
+    {
+        let (ks, rest) = label.split_at(1);
+        let arrow = if active { "▼" } else { "" };
+        let rtxt = sf!(12, "{rest}{arrow}");
+        let segs: [Seg; 2] = [(ks, cx.hi_st()), (&rtxt, if active { cx.title_st() } else { cx.inactive() })];
+        if end < left_end + btop::tag_width(&segs) {
+            break;
+        }
+        let w = btop::tag_r(cx, s, r, end, 0, col, &segs, false);
+        if w == 0 {
+            break;
+        }
+        st.hits.add(r.x + end - w, r.y, w, 1, Act::Key(key));
+        end -= w;
+    }
+    let usegs: [Seg; 2] = [("U", cx.hi_st()), ("nits", cx.title_st())];
+    if end > left_end + btop::tag_width(&usegs) {
+        let w = btop::tag_r(cx, s, r, end, 0, col, &usegs, false);
+        if w > 0 {
+            st.hits.add(r.x + end - w, r.y, w, 1, Act::Key(b'U'));
+        }
+    }
+
+    if in_.r.w < 14 || in_.r.h < 2 {
+        return;
+    }
+    let mut labels: Vec<&str> = Vec::new();
+    for name in &st.dir.names {
+        let Some(rest) = name.strip_prefix("cg.") else { continue };
+        let Some((lbl, _)) = rest.rsplit_once('.') else { continue };
+        if !labels.contains(&lbl) {
+            labels.push(lbl);
+        }
+    }
+
+    struct CgRow {
+        label: String,
+        cpu: Option<f64>,
+        mem: Option<f64>,
+        disk: Option<f64>,
+        path: String,
+    }
+    let zoomed = st.zoomed();
+    let mut rows: Vec<CgRow> = labels
+        .into_iter()
+        .map(|label| {
+            let val_of = |suffix: &str| -> Option<f64> {
+                let sname = sf!(64, "cg.{label}.{suffix}");
+                if zoomed { st.tracks.find(&sname).and_then(|ti| super::last_z(&st.tracks.z[ti])) } else { st.dir.get(&sname) }
+            };
+            let cpu = val_of("cpu");
+            let mem = val_of("mem");
+            let rd = val_of("r");
+            let wr = val_of("w");
+            let disk = if rd.is_some() || wr.is_some() { Some(rd.unwrap_or(0.0) + wr.unwrap_or(0.0)) } else { None };
+            let path = st.info.get2("cg.", label).unwrap_or("").to_string();
+            CgRow { label: label.to_string(), cpu, mem, disk, path }
+        })
+        .collect();
+
+    rows.sort_by(|a, b| {
+        let key_val = |r: &CgRow| match st.pv.hist_sort {
+            1 => r.mem.unwrap_or(-1.0),
+            2 => r.disk.unwrap_or(-1.0),
+            _ => r.cpu.unwrap_or(-1.0),
+        };
+        key_val(b).total_cmp(&key_val(a)).then_with(|| a.label.cmp(&b.label))
+    });
+
+    st.pv.custom_view_len = true;
+    st.pv.visible = in_.r.h - 1;
+    st.pv.view_len = rows.len();
+    if st.pv.scroll > st.pv.max_scroll() {
+        st.pv.scroll = st.pv.max_scroll();
+    }
+    if rows.is_empty() {
+        in_.text_mid(s, "no cgroup series recorded", cx.inactive());
+        return;
+    }
+
+    let w_ = in_.r.w;
+    let h_ = in_.r.h - 1;
+    let show_spark = w_ >= 44;
+    let show_disk = w_ >= 38;
+    let show_path = cx.privacy < 2 && w_ >= 64;
+    let path_w = if show_path { (w_ / 3).min(28) } else { 0 };
+    let spark_w = if show_spark { 8 } else { 0 };
+    let fixed = usize::from(show_spark) * (spark_w + 1) + usize::from(show_disk) * 9 + 8 + 7 + path_w;
+    let lw = w_.saturating_sub(fixed).max(8);
+
+    let mut x = 0;
+    in_.text(s, x, 0, "Unit / Cgroup", cx.title_st());
+    x += lw;
+    if show_spark {
+        in_.text(s, x, 0, "History", cx.title_st());
+        x += spark_w + 1;
+    }
+    if show_disk {
+        in_.text_r(s, x + 9, 0, "Disk/s", cx.title_st());
+        x += 9;
+    }
+    in_.text_r(s, x + 8, 0, "Mem", cx.title_st());
+    x += 8;
+    in_.text_r(s, x + 7, 0, "Cpu%", cx.title_st());
+    x += 7;
+    if show_path {
+        in_.text(s, x + 1, 0, "Path", cx.title_st());
+    }
+
+    let z_len = st.z.n;
+    for (ri, rrow) in rows.iter().skip(st.pv.scroll).take(h_).enumerate() {
+        let y = 1 + ri;
+        let mut rx = 0;
+        let lbl = cx.cgroup(&rrow.label);
+        in_.text(s, rx, y, cut(&lbl, lw.saturating_sub(1)), PLAIN);
+        rx += lw;
+        if show_spark {
+            let src = btop::track(st, &sf!(64, "cg.{}.cpu", rrow.label));
+            let n = if st.zoomed() { z_len.max(spark_w) } else { spark_w };
+            let top = src.max(n).max(100.0);
+            for c in 0..spark_w {
+                let sample_i = if n <= spark_w { c } else { c * n / spark_w };
+                let ch = src.at(n, sample_i).map_or(' ', |v| super::BLOCKS[((v / top).clamp(0.0, 1.0) * 7.0).round() as usize]);
+                in_.put(s, rx + c, y, ch, cx.pct_style(rrow.cpu));
+            }
+            rx += spark_w + 1;
+        }
+        if show_disk {
+            let dt = rrow.disk.map_or_else(|| sf!(24, "-"), |d| rate(cx, Some(d * 1024.0)));
+            in_.text_r(s, rx + 9, y, &dt, PLAIN);
+            rx += 9;
+        }
+        let mt = rrow.mem.map_or_else(|| sf!(24, "-"), |m| cx.mib(m));
+        in_.text_r(s, rx + 8, y, &mt, PLAIN);
+        rx += 8;
+        let ct = rrow.cpu.map_or_else(|| sf!(10, "-"), |c| sf!(10, "{c:.1}"));
+        in_.text_r(s, rx + 7, y, &ct, cx.pct_style(rrow.cpu));
+        rx += 7;
+        if show_path && !rrow.path.is_empty() {
+            in_.text(s, rx + 1, y, cut(&rrow.path, path_w.saturating_sub(1)), cx.inactive());
+        }
     }
 }
 
@@ -2428,6 +2946,7 @@ fn unit_text(cx: &btop::Ctx, e: &Reading) -> super::SBuf<24> {
         }
         "mAh" => sf!(24, "{:.0}mAh", v),
         "Wh" => sf!(24, "{:.1}Wh", v),
+        "h" => sf!(24, "{:.0}h", v),
         // seconds since an alarm was last seen, 0 while it is on
         "ago" => match v.max(0.0) as u64 {
             0 => sf!(24, "now"),
@@ -2440,7 +2959,16 @@ fn unit_text(cx: &btop::Ctx, e: &Reading) -> super::SBuf<24> {
     }
 }
 
+fn is_drive_warn(txt: &str) -> bool {
+    txt.starts_with("warn") || matches!(txt, "DEGRADED" | "FAULTED" | "OFFLINE" | "UNAVAIL" | "degraded" | "inactive")
+}
+
 fn value_style(cx: &btop::Ctx, e: &Reading) -> Style {
+    if let Some(txt) = e.text()
+        && is_drive_warn(txt)
+    {
+        return cx.warn_st();
+    }
     let Some(v) = e.number() else { return cx.inactive() };
     if e.unit == Unit::Celsius {
         return cx.temp_style(v);
@@ -2461,6 +2989,11 @@ fn value_style(cx: &btop::Ctx, e: &Reading) -> Style {
 /// by how near they are to it, and the others, unit by unit in the order
 /// they came (volts do not compare with watts).
 fn urgency(group: &[Reading], e: &Reading) -> (u8, isize, f64) {
+    if let Some(txt) = e.text()
+        && is_drive_warn(txt)
+    {
+        return (4, 0, 0.0);
+    }
     let Some(v) = e.number() else { return (0, 0, 0.0) };
     if e.unit == Unit::SecondsAgo && v <= 0.0 {
         return (4, 0, 0.0);

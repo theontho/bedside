@@ -23,6 +23,8 @@ struct DiskEnt<'a> {
     util: Option<f64>,
     /// swap: pages in and out a second
     paging: Option<(f64, f64)>,
+    /// F-13: compact storage/SMART health badge (`(text, warn)`)
+    health: Option<(String, bool)>,
 }
 
 impl<'a> DiskEnt<'a> {
@@ -40,6 +42,7 @@ impl<'a> DiskEnt<'a> {
             wr: 0.0,
             util: None,
             paging: None,
+            health: None,
         }
     }
     /// Rows this entry takes in layout mode m (4: name, IO, Used, Free;
@@ -69,6 +72,88 @@ impl<'a> DiskEnt<'a> {
 
 fn dev_list<'a>(st: &'a State, label: &str) -> Option<&'a str> {
     st.info.get2("fs.", &sf!(96, "{label}.dev"))
+}
+
+/// Map a block device name (`nvme0n1`) to its NVMe controller SMART name (`nvme0`)
+/// when appropriate, otherwise returning `dev`.
+fn smart_dev_key(dev: &str) -> &str {
+    if let Some(rest) = dev.strip_prefix("nvme")
+        && let Some((ctrl, ns)) = rest.split_once('n')
+        && !ctrl.is_empty()
+        && ctrl.bytes().all(|b| b.is_ascii_digit())
+        && !ns.is_empty()
+        && ns.bytes().all(|b| b.is_ascii_digit())
+    {
+        return &dev[..4 + ctrl.len()];
+    }
+    dev
+}
+
+fn dev_health_badge(st: &State, devs: &[&str]) -> Option<(String, bool)> {
+    let d = &st.dir;
+    let mut saw_ok = false;
+    let mut max_wear: Option<f64> = None;
+    let mut any_err = false;
+    let mut md_warn: Option<(String, bool)> = None;
+
+    for &raw_dev in devs {
+        if raw_dev.is_empty() {
+            continue;
+        }
+        if let Some(md_info) = st.info.get2("md.", raw_dev) {
+            let warn = !md_info.ends_with("clean") && md_info != "clean";
+            if warn || md_warn.is_none() {
+                md_warn = Some((sf!(24, "md {}", md_info).to_string(), warn));
+            }
+        }
+        let k = smart_dev_key(raw_dev);
+        let h_val = d.get(&sf!(96, "d.{k}.health")).or_else(|| d.get(&sf!(96, "d.{raw_dev}.health")));
+        let s_info = st.info.get2("smart.", k).or_else(|| st.info.get2("smart.", raw_dev));
+        if h_val.is_some_and(|v| v > 0.0) || s_info.is_some_and(|v| v.starts_with("warn")) {
+            return Some(("SMART WARN".into(), true));
+        }
+        if d.get(&sf!(96, "d.{k}.err")).or_else(|| d.get(&sf!(96, "d.{raw_dev}.err"))).is_some_and(|v| v > 0.0) {
+            any_err = true;
+        }
+        if let Some(w) = d.get(&sf!(96, "d.{k}.wear")).or_else(|| d.get(&sf!(96, "d.{raw_dev}.wear"))) {
+            max_wear = Some(max_wear.map_or(w, |cur| cur.max(w)));
+            saw_ok = true;
+        }
+        if h_val == Some(0.0) || s_info == Some("ok") {
+            saw_ok = true;
+        }
+    }
+    if any_err {
+        return Some((max_wear.map_or_else(|| "SMART err".into(), |w| format!("{w:.0}%w !err")), true));
+    }
+    if let Some((_, true)) = &md_warn {
+        return md_warn;
+    }
+    if let Some(w) = max_wear {
+        let warn = w >= 90.0;
+        return Some((if warn { format!("{w:.0}%w!") } else { format!("ok {w:.0}%w") }, warn));
+    }
+    if md_warn.is_some() {
+        return md_warn;
+    }
+    saw_ok.then(|| ("ok".into(), false))
+}
+
+fn fs_health_badge(st: &State, label: &str, devs: &[&str]) -> Option<(String, bool)> {
+    let zstate = st.info.get2("zfs.", label);
+    if let Some(zs) = zstate
+        && zs != "ONLINE"
+    {
+        return Some((format!("ZFS {zs}"), true));
+    }
+    let dev_badge = dev_health_badge(st, devs);
+    if let Some((_, true)) = &dev_badge {
+        return dev_badge;
+    }
+    if let Some(zs) = zstate {
+        return Some((format!("ZFS {zs}"), false));
+    }
+    dev_badge
 }
 
 /// Whether `[btop] disks_filter` shows the filesystem `label`, mounted on
@@ -137,10 +222,10 @@ pub(super) fn disk_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut
         let mut e = DiskEnt::new(label, DiskKind::Fs);
         e.size = d.get(name).unwrap_or(0.0);
         e.used = d.get(&sf!(96, "fs.{label}.used")).unwrap_or(0.0);
-        for dev in dev_list(st, label).or(only_disk).unwrap_or("").split(',') {
-            if dev.is_empty() {
-                continue;
-            }
+        let devs_raw = dev_list(st, label).or(only_disk).unwrap_or("");
+        let dev_vec: Vec<&str> = devs_raw.split(',').filter(|x| !x.is_empty()).collect();
+        e.health = fs_health_badge(st, label, &dev_vec);
+        for &dev in &dev_vec {
             let src = track(st, &sf!(96, "d.{dev}.u"));
             if matches!(src, BSrc::None) {
                 continue;
@@ -174,6 +259,7 @@ pub(super) fn disk_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut
             }
             let mut e = DiskEnt::new(dev, DiskKind::Bare);
             e.has_io = true;
+            e.health = dev_health_badge(st, &[dev]);
             e.ms.push(track(st, &sf!(96, "d.{dev}.u")));
             e.rd_s.push(track(st, &sf!(96, "d.{dev}.r")));
             e.wr_s.push(track(st, &sf!(96, "d.{dev}.w")));
@@ -216,6 +302,36 @@ pub(super) fn disk_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut
         y += e.rows(mode);
         disk_entry(st, s, r, g, e, ei, mode, hits, graphs);
     }
+    if y < in_.r.h && cx.privacy < 2 {
+        let mut extra: Vec<(String, bool)> = Vec::new();
+        for (k, v) in st.info.iter() {
+            if let Some(pool) = k.strip_prefix("zfs.") {
+                let shown = ents.iter().any(|e| e.kind == DiskKind::Fs && e.label == pool);
+                if !shown {
+                    extra.push((format!("ZFS {pool}:{v}"), v != "ONLINE"));
+                }
+            } else if let Some(arr) = k.strip_prefix("md.") {
+                let shown = ents.iter().any(|e| {
+                    (e.kind == DiskKind::Bare && e.label == arr)
+                        || (e.kind == DiskKind::Fs && dev_list(st, &e.label).unwrap_or("").split(',').any(|d| d == arr))
+                });
+                if !shown {
+                    let warn = !v.ends_with("clean") && v != "clean";
+                    extra.push((format!("md {arr}:{v}"), warn));
+                }
+            }
+        }
+        if !extra.is_empty() {
+            let warn = extra.iter().any(|(_, w)| *w);
+            let txt: Vec<&str> = extra.iter().map(|(s, _)| s.as_str()).collect();
+            let line = txt.join(" · ");
+            in_.text(s, 0, y, cut(&line, in_.r.w), if warn { cx.warn_st() } else { cx.gtext() });
+        } else if !st.info.iter().any(|(k, _)| k.starts_with("smart."))
+            && let Some(note) = st.info.get("note.smart")
+        {
+            in_.text(s, 0, y, cut(note, in_.r.w), cx.inactive());
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -227,13 +343,24 @@ fn disk_entry(st: &State, s: &mut Screen, box_r: Rect, g: Reg, e: &DiskEnt, ei: 
     let pt = pct_txt(pct, "");
     let label = cut(&e.label, lw);
     if mode == 1 {
-        // name ■■■■ 45% 420G/1.9T   (or: name IO ⣀⣤ ▼1M ▲2M 12%)
+        // name [ok 8%w] ■■■■ 45% 420G/1.9T   (or: name IO ⣀⣤ ▼1M ▲2M 12%)
         g.text(s, 0, 0, label, cx.title_st());
         if e.kind == DiskKind::Bare {
             return io_line(st, s, box_r, g, lw + 1, e, ei, true, hits, graphs);
         }
         let tail = sf!(40, "{}/{}", cx.mib(e.used), cx.mib(e.size));
-        let mx = lw + 1;
+        let mut mx = lw + 1;
+        let mut badge_shown = false;
+        if let Some((btxt, warn)) = &e.health
+            && cx.privacy < 2
+            && w > mx + ulen(btxt) + 1 + 6 + 5 + ulen(&tail) + 1
+        {
+            mx += g.text(s, mx, 0, btxt, if *warn { cx.warn_st() } else { cx.gtext() }) + 1;
+            badge_shown = true;
+        }
+        if !badge_shown && matches!(&e.health, Some((_, true))) && w > lw + 26 {
+            g.text(s, ulen(label), 0, "!", cx.warn_st());
+        }
         let room = w.saturating_sub(mx + 5 + ulen(&tail) + 1);
         if room > 0 {
             g.meter_g(s, mx, 0, room, pct, cx.th.used);
@@ -242,7 +369,7 @@ fn disk_entry(st: &State, s: &mut Screen, box_r: Rect, g: Reg, e: &DiskEnt, ei: 
         g.text_r(s, w, 0, &tail, PLAIN);
         return;
     }
-    // header: "name ───── ▼1.2M ▲300K ── 1.81T"
+    // header: "name [ok 8%w] ── ▼1.2M ▲300K ── 1.81T"
     g.text(s, 0, 0, label, cx.title_st());
     let size_s = if e.kind == DiskKind::Bare { sf!(24, "") } else { cx.mib(e.size) };
     let mut x = ulen(label) + 1;
@@ -256,6 +383,14 @@ fn disk_entry(st: &State, s: &mut Screen, box_r: Rect, g: Reg, e: &DiskEnt, ei: 
         sf!(48, "")
     };
     let rx = end.saturating_sub(ulen(&rates));
+    let badge_limit = if rates.is_empty() { dash_end } else { rx };
+    if let Some((btxt, warn)) = &e.health
+        && cx.privacy < 2
+        && x + ulen(btxt) + 2 <= badge_limit
+    {
+        x += g.text(s, x, 0, btxt, if *warn { cx.warn_st() } else { cx.gtext() });
+        x += 1;
+    }
     while x < dash_end {
         g.put(s, x, 0, '─', cx.div_st());
         x += 1;

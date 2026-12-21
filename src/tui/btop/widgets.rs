@@ -498,7 +498,7 @@ pub(super) fn pick<'a>(st: &'a State, h: &'a Hist, z: &'a [f32]) -> BSrc<'a> {
     if st.zoomed() { BSrc::Zoom(z) } else { BSrc::Hist(h) }
 }
 
-pub(super) fn track<'a>(st: &'a State, name: &str) -> BSrc<'a> {
+pub(crate) fn track<'a>(st: &'a State, name: &str) -> BSrc<'a> {
     let Some(i) = st.tracks.find(name) else { return BSrc::None };
     if st.zoomed() {
         return BSrc::Zoom(&st.tracks.z[i]);

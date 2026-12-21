@@ -151,6 +151,9 @@ impl Tracks {
         if name.starts_with("n.") && (name.ends_with(".rx") || name.ends_with(".tx")) {
             return true;
         }
+        if name.starts_with("cg.") {
+            return true;
+        }
         // temperatures (btop sparklines): CPU, per core, GPU
         if name.starts_with("t.c.") || name == "t.cpu" {
             return true;
@@ -363,6 +366,12 @@ pub(crate) struct Info {
 impl Info {
     pub(crate) fn as_str(&self) -> &str {
         &self.text
+    }
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.kv.iter().map(|&(s, eq, le)| (&self.text[s as usize..eq as usize], &self.text[eq as usize + 1..le as usize]))
+    }
+    pub(crate) fn serves_top_procs(&self) -> bool {
+        self.get("caps").is_some_and(|c| c.split(',').any(|k| k.trim() == crate::proto::info::CAP_TOP_PROCS))
     }
     pub(super) fn set(&mut self, text: &[u8]) {
         self.text.clear();

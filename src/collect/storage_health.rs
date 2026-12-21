@@ -578,7 +578,7 @@ mod linux_helper {
                 if rem_ns == 0 {
                     return None;
                 }
-                let ms = (rem_ns / 1_000_000).max(1).min(1000) as i32;
+                let ms = (rem_ns / 1_000_000).clamp(1, 1000) as i32;
                 let mut pfd = crate::sys::PollFd { fd: self.from.as_raw_fd(), events: crate::sys::POLLIN, revents: 0 };
                 if crate::sys::poll(std::slice::from_mut(&mut pfd), ms) <= 0 {
                     return None;
