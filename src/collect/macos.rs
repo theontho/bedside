@@ -893,6 +893,7 @@ pub struct Mac {
     cw: Option<d::CoreWlan>,
     wifi_ids: Option<[u32; 3]>,
     wifi_last: [Option<f64>; 3],
+    storage_health: super::storage_health::StorageHealth,
 }
 
 /// Zero-alloc exact process count via `proc_listallpids` into a 16 KiB stack
@@ -1124,6 +1125,7 @@ impl Mac {
             cw: None,
             wifi_ids: None,
             wifi_last: [None; 3],
+            storage_health: super::storage_health::StorageHealth::default(),
         };
         let dvfs = read_dvfs_tables();
         let has_cpu_dvfs = !dvfs.ecpu.is_empty() || !dvfs.pcpu.is_empty();
@@ -1467,6 +1469,7 @@ impl Mac {
         self.prof.mark(3, &mut pt);
         self.sample_disk(s, dt);
         self.fs.sample(reg, s, now_ns);
+        self.storage_health.sample_with(reg, s, now_ns, |_| d::read_nvme_smart().into_iter().map(|sh| (sh, false)).collect());
         self.prof.mark(4, &mut pt);
         // IOReport sampling costs ~4.5 ms of CPU (mostly inside the Energy
         // Model driver), so it runs every 4 s; counters are cumulative, so
@@ -2009,6 +2012,7 @@ impl Mac {
         if let Some(b) = self.battery(s) {
             b.write(out);
         }
+        self.storage_health.write_sensors(out);
     }
 
     /// SMC system and display power; true when p.sys came from PSTR.
@@ -2278,6 +2282,7 @@ impl Mac {
         use std::fmt::Write as _;
         out.push_str("os=macos\n");
         self.fs.info(out);
+        self.storage_health.info(out);
         let _ = write!(out, "cpu={}\ncores={}\n", self.cpu_name, self.ncores);
         if self.n_e > 0 {
             let _ = writeln!(out, "cores.e={}", self.n_e);
@@ -2315,7 +2320,7 @@ impl Mac {
                 let _ = writeln!(out, "fan.{k}.max={:.0}", x);
             }
         }
-        if self.smc.is_some() || self.batt != 0 {
+        if self.smc.is_some() || self.batt != 0 || self.storage_health.has_sensors() {
             out.push_str("sensors=1\n");
         }
         if self.wifi.is_active() || crate::macos_helper::probe_default() {

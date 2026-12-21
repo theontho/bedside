@@ -154,6 +154,10 @@ pub fn default_threshold(name: &str) -> Option<f64> {
         _ if name.starts_with("psi.mem") => Some(10.0),
         _ if name.starts_with("psi.io") => Some(20.0),
         _ if name.starts_with("d.") && name.ends_with(".u") => Some(90.0),
+        _ if name.starts_with("d.") && name.ends_with(".health") => Some(0.0),
+        _ if name.starts_with("d.") && name.ends_with(".wear") => Some(90.0),
+        _ if name.starts_with("zfs.") && name.ends_with(".state") => Some(0.0),
+        _ if name.starts_with("md.") && (name.ends_with(".state") || name.ends_with(".degraded")) => Some(0.0),
         _ => None,
     }
 }

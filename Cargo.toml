@@ -46,6 +46,7 @@ description = "A top-style system monitor with history for Linux, macOS and Wind
 repository.workspace = true
 homepage.workspace = true
 readme = "README.md"
+default-run = "bedside"
 keywords = ["system-monitor", "tui", "metrics", "daemon", "time-series"]
 categories = ["command-line-utilities", "os"]
 # only the Rust program
@@ -60,6 +61,12 @@ path = "src/main.rs"
 [[bin]]
 name = "bedside-rapl"
 path = "src/bin/bedside-rapl.rs"
+
+# Linux: optional helper for root-only NVMe/SATA SMART health logs, given
+# cap_sys_admin,cap_sys_rawio (INSTALL.md, "Disk SMART health on Linux (optional)")
+[[bin]]
+name = "bedside-smart"
+path = "src/bin/bedside-smart.rs"
 
 # What a build includes (docs/FEATURES.md). Everything is on by default; a
 # build without a feature behaves like a daemon with it switched off in

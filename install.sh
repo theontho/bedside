@@ -46,26 +46,30 @@ case :$PATH: in
   *) echo "  $prefix/bin is not on your PATH: add it in your shell's profile (export PATH=\"$prefix/bin:\$PATH\")" ;;
 esac
 if [ "$(uname -s)" = Linux ]; then
-  rapl=$prefix/bin/bedside-rapl
-  had_cap=
-  if [ -e "$rapl" ] && command -v getcap > /dev/null && getcap "$rapl" | grep -q cap_dac_read_search; then
-    had_cap=1
-  fi
-  # replace it unless it is byte for byte the same: an older helper (such as
-  # the Zig one) speaks a protocol this bedside no longer reads. The
-  # capability belongs to the old file, so a new one has to be given it again.
-  if [ -e "$rapl" ] && cmp -s "$out/bedside-rapl" "$rapl"; then
-    echo "$rapl unchanged"
-  else
-    install -m 0755 "$out/bedside-rapl" "$rapl.new"
-    mv -f "$rapl.new" "$rapl"
-    if [ -n "$had_cap" ]; then
-      echo "installed $rapl; it lost its capability: sudo setcap cap_dac_read_search=ep $rapl"
-      echo "  (the daemon picks the helper up within a minute; no restart needed)"
-    else
-      echo "installed $rapl (for CPU power: sudo setcap cap_dac_read_search=ep $rapl; picked up within a minute)"
+  install_helper() {
+    hname=$1
+    cap=$2
+    desc=$3
+    dst=$prefix/bin/$hname
+    had_cap=
+    if [ -e "$dst" ] && command -v getcap > /dev/null && getcap "$dst" | grep -q "$cap"; then
+      had_cap=1
     fi
-  fi
+    if [ -e "$dst" ] && cmp -s "$out/$hname" "$dst"; then
+      echo "$dst unchanged"
+    else
+      install -m 0755 "$out/$hname" "$dst.new"
+      mv -f "$dst.new" "$dst"
+      if [ -n "$had_cap" ]; then
+        echo "installed $dst; it lost its capability: sudo setcap $cap=ep $dst"
+        echo "  (the daemon picks the helper up automatically; no restart needed)"
+      else
+        echo "installed $dst (for $desc: sudo setcap $cap=ep $dst)"
+      fi
+    fi
+  }
+  install_helper bedside-rapl cap_dac_read_search "CPU power"
+  install_helper bedside-smart cap_sys_admin,cap_sys_rawio "drive SMART"
 fi
 
 [ -n "$service" ] || exit 0

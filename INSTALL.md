@@ -87,12 +87,13 @@ service files ([Run the daemon as a user service](#run-the-daemon-as-a-user-serv
 ## Installing from an archive
 
 The archive holds the binary, `bedside` (and on Linux the `bedside-rapl`
-helper), with no dependencies beyond the system C library. Install it for
-your user:
+and `bedside-smart` helpers), with no dependencies beyond the system C
+library. Install it for your user:
 
 ```sh
 install -m 0755 bedside ~/.local/bin/bedside      # make sure ~/.local/bin is on PATH
 install -m 0755 bedside-rapl ~/.local/bin/        # Linux: the CPU power helper (below)
+install -m 0755 bedside-smart ~/.local/bin/       # Linux: the SMART health helper (below)
 bedside --version
 bedside                                          # TUI; samples by itself until a daemon runs
 ```
@@ -167,8 +168,8 @@ NAS, a small board. Take the full build on a machine where you run the TUI
 or the history collector. The saving is disk and download; an idle lite
 daemon uses about as much memory as a full one.
 
-The binary in each archive, MB (bedside-rapl, the Linux helper, is the
-same in both):
+The binary in each archive, MB (`bedside-rapl` and `bedside-smart`, the
+Linux helpers, are the same in both):
 
 | Target | full | lite |
 |---|---|---|
@@ -351,6 +352,29 @@ files once a minute and starts using the helper within about a minute of
 `setcap` or an install, without a restart. A helper that dies is restarted
 within a minute, waiting up to twice as long each time it dies again soon
 after (at most an hour).
+
+## Disk SMART health on Linux (optional)
+
+Reading NVMe and SATA SMART health pages requires opening `/dev/nvme*` and
+issuing `NVME_IOCTL_ADMIN_CMD` / `SG_IO` ioctls, which the kernel restricts to
+privileged processes. `bedside-smart` is a small helper that sets
+`PR_SET_NO_NEW_PRIVS`, discovers drives strictly from `/sys/class/nvme` and
+`/sys/block` (never taking paths from stdin), and answers `s`/`S` queries over
+a pipe (protocol in
+[docs/PROTOCOL.md](docs/PROTOCOL.md#bedside-smart-helper-protocol)).
+`install.sh`, the release archives, and the Linux packages install it next to
+`bedside`. Grant its capabilities once (and again after updates):
+
+```sh
+sudo setcap cap_sys_admin,cap_sys_rawio=ep "$(dirname "$(command -v bedside)")/bedside-smart"
+```
+
+They are not granted by default because `CAP_SYS_ADMIN`/`CAP_SYS_RAWIO` let
+the helper issue read-only SMART ioctls to fixed block devices. Without
+`bedside-smart`, ZFS pool state, mdraid state, and NVMe controller liveness in
+`/sys/class/nvme/*/state` still work without privileges; SMART health, wear,
+spare, power-on hours, and error counts appear within ~5 minutes once
+`setcap` is granted.
 
 ## Raspberry Pi
 

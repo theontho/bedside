@@ -26,7 +26,15 @@ every 30 s):
   time (`rio`, `wio`, `await`) every 30 s; space per filesystem
   (`fs.<label>.used/avail/size`, one entry per device, ZFS pool or APFS
   container, with the disks underneath it) and its inodes
-  (`iused`, `itotal`) where their number is fixed.
+  (`iused`, `itotal`) where their number is fixed; storage health every
+  60 s for ZFS pools (`zfs.<pool>.state`) and mdraid arrays
+  (`md.<name>.state`, `md.<name>.degraded`) from `/proc`, plus unprivileged
+  NVMe controller state (`d.<dev>.health`) from `/sys/class/nvme`; and
+  NVMe/SATA SMART health, wear, available spare, power-on hours and media
+  errors (`d.<dev>.health`, `.wear`, `.spare`, `.err`) every 5 minutes for
+  NVMe/SSD or every 30 minutes for rotational SATA drives, read directly
+  when permitted or via the
+  [bedside-smart helper](../INSTALL.md#disk-smart-health-on-linux-optional).
 - Network: rates and totals since boot of the physical interfaces, with
   packets, errors and drops every 30 s, and TCP connections, opens and
   retransmissions for the whole machine. [Tunnels and virtual
@@ -84,7 +92,9 @@ every 30 s):
   fallback loaded via `dlopen` / Objective-C runtime when the helper is not
   installed (no sudo or Location Services required).
 - Every physical disk, including external drives attached later (looked
-  for every 60 s); disk images are skipped.
+  for every 60 s); disk images are skipped; plus unprivileged internal NVMe
+  SMART health, wear, spare, power-on hours and media errors every 5 minutes
+  via `IOKit` `NVMeSMARTLib.plugin`.
 - From IOReport: CPU, GPU, ANE and DRAM power, GPU utilization, and Apple
   Silicon CPU/GPU clock frequencies (`cpu.mhz`, `m0.clk`) mapped from
   DVFS state residency via `pmgr` `voltage-states*` tables.
@@ -122,8 +132,11 @@ Server 2016 and newer, which is what Rust supports):
   every 5 s, when reported by the drive), space per fixed drive and per volume
   mounted in a folder, and network rates and totals for Ethernet, Wi-Fi,
   mobile broadband, Tailscale and [other VPN](#network-interfaces) adapters.
-  A disk on USB, FireWire or an SD slot is opened for each reading, so that
-  it can be removed safely.
+  An external disk on USB, FireWire or an SD slot is opened for each reading,
+  so that it can be removed safely; fixed NVMe drives also report SMART health,
+  wear, spare, power-on hours and media errors every 5 minutes via
+  `IOCTL_STORAGE_QUERY_PROPERTY` protocol-specific log queries without
+  administrator rights.
 - Wi-Fi signal strength (`wifi.rssi`) and link rate (`wifi.rate`) every 10 s
   via dynamically loaded `wlanapi.dll` (using the location-free
   `wlan_intf_opcode_realtime_connection_quality` path on Windows 11 24H2+,

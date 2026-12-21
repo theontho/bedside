@@ -149,6 +149,8 @@ pub enum Unit {
     Minutes,
     /// charge cycles (`cycles`)
     Cycles,
+    /// hours (`h`)
+    Hours,
     /// seconds since an alarm was last seen, 0 while it is on (`ago`)
     SecondsAgo,
     /// a unit this version does not know, as sent
@@ -170,6 +172,7 @@ impl Unit {
             "Wh" => Unit::WattHours,
             "min" => Unit::Minutes,
             "cycles" => Unit::Cycles,
+            "h" => Unit::Hours,
             "ago" => Unit::SecondsAgo,
             _ => Unit::Other(s.to_string()),
         }
@@ -189,6 +192,7 @@ impl Unit {
             Unit::WattHours => "Wh",
             Unit::Minutes => "min",
             Unit::Cycles => "cycles",
+            Unit::Hours => "h",
             Unit::SecondsAgo => "ago",
             Unit::Other(s) => s,
         }

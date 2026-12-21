@@ -20,8 +20,21 @@ pub(crate) const STORAGE_PROPERTY_STANDARD_QUERY: u32 = 0;
 /// `STORAGE_PROPERTY_ID::StorageDeviceProperty`.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const STORAGE_DEVICE_PROPERTY: u32 = 0;
+/// `STORAGE_PROPERTY_ID::StorageAdapterProtocolSpecificProperty` (49 in `winioctl.h`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const STORAGE_ADAPTER_PROTOCOL_SPECIFIC_PROPERTY: u32 = 49;
+/// `STORAGE_PROPERTY_ID::StorageDeviceProtocolSpecificProperty` (50 in `winioctl.h`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const STORAGE_DEVICE_PROTOCOL_SPECIFIC_PROPERTY: u32 = 50;
 /// `STORAGE_PROPERTY_ID::StorageDeviceTemperatureProperty` (52 in `winioctl.h`).
 pub(crate) const STORAGE_DEVICE_TEMPERATURE_PROPERTY: u32 = 52;
+/// `STORAGE_PROTOCOL_TYPE::ProtocolTypeNvme` (3 in `winioctl.h`).
+pub(crate) const STORAGE_PROTOCOL_TYPE_NVME: u32 = 3;
+/// `STORAGE_PROTOCOL_NVME_DATA_TYPE::NVMeDataTypeLogPage` (2 in `winioctl.h`).
+pub(crate) const NVME_DATA_TYPE_LOG_PAGE: u32 = 2;
+/// NVMe Log Page `0x02` (SMART / Health Information).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const NVME_LOG_PAGE_HEALTH_INFO: u32 = 2;
 /// `STORAGE_TEMPERATURE_VALUE_NOT_REPORTED` (`0x8000` as signed `i16`).
 pub(crate) const STORAGE_TEMPERATURE_VALUE_NOT_REPORTED: i16 = i16::MIN;
 
@@ -144,6 +157,58 @@ pub(crate) struct StorageTemperatureDataDescriptor {
     pub reserved0: [u8; 2],
     pub reserved1: [u32; 2],
     pub temperature_info: [StorageTemperatureInfo; 1],
+}
+
+/// `STORAGE_PROTOCOL_SPECIFIC_DATA` from `winioctl.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct StorageProtocolSpecificData {
+    pub protocol_type: u32,
+    pub data_type: u32,
+    pub protocol_data_request_value: u32,
+    pub protocol_data_request_sub_value: u32,
+    pub protocol_data_offset: u32,
+    pub protocol_data_length: u32,
+    pub fixed_protocol_return_data: u32,
+    pub protocol_data_request_sub_value2: u32,
+    pub protocol_data_request_sub_value3: u32,
+    pub protocol_data_request_sub_value4: u32,
+}
+
+/// `STORAGE_PROPERTY_QUERY` with inline `STORAGE_PROTOCOL_SPECIFIC_DATA`.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct StorageProtocolQuery {
+    pub property_id: u32,
+    pub query_type: u32,
+    pub protocol_specific: StorageProtocolSpecificData,
+}
+
+/// Fixed header of `STORAGE_PROTOCOL_DATA_DESCRIPTOR` (`winioctl.h`).
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct StorageProtocolDataDescriptorHeader {
+    pub version: u32,
+    pub size: u32,
+    pub protocol_specific_data: StorageProtocolSpecificData,
+}
+
+/// Parse a `STORAGE_PROTOCOL_DATA_DESCRIPTOR` containing NVMe Log Page `0x02`.
+pub(crate) fn parse_nvme_protocol_descriptor(dev: &str, bytes: &[u8]) -> Option<super::smart_raw::SmartHealth> {
+    if bytes.len() < std::mem::size_of::<StorageProtocolDataDescriptorHeader>() {
+        return None;
+    }
+    let protocol_type = le_u32(bytes, 8);
+    let data_type = le_u32(bytes, 12);
+    let data_offset = le_u32(bytes, 24) as usize;
+    let data_len = le_u32(bytes, 28) as usize;
+    if protocol_type != STORAGE_PROTOCOL_TYPE_NVME || data_type != NVME_DATA_TYPE_LOG_PAGE || data_len < 512 {
+        return None;
+    }
+    let start = 8usize.checked_add(data_offset)?;
+    let end = start.checked_add(512)?;
+    let payload: &[u8; 512] = bytes.get(start..end)?.try_into().ok()?;
+    Some(super::smart_raw::parse_nvme_smart_log(dev, payload))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -895,6 +960,60 @@ mod imp {
         query_drive_temps_into(h, &mut out).then_some(out)
     }
 
+    /// Query NVMe Log Page `0x02` (SMART / Health) via `IOCTL_STORAGE_QUERY_PROPERTY`,
+    /// trying adapter-level then device-level protocol-specific property queries.
+    pub(crate) fn query_nvme_smart(h: HANDLE, dev: &str) -> Option<crate::collect::smart_raw::SmartHealth> {
+        for prop_id in [STORAGE_ADAPTER_PROTOCOL_SPECIFIC_PROPERTY, STORAGE_DEVICE_PROTOCOL_SPECIFIC_PROPERTY] {
+            let query = StorageProtocolQuery {
+                property_id: prop_id,
+                query_type: STORAGE_PROPERTY_STANDARD_QUERY,
+                protocol_specific: StorageProtocolSpecificData {
+                    protocol_type: STORAGE_PROTOCOL_TYPE_NVME,
+                    data_type: NVME_DATA_TYPE_LOG_PAGE,
+                    protocol_data_request_value: NVME_LOG_PAGE_HEALTH_INFO,
+                    protocol_data_request_sub_value: 0,
+                    protocol_data_offset: std::mem::size_of::<StorageProtocolSpecificData>() as u32,
+                    protocol_data_length: 512,
+                    ..Default::default()
+                },
+            };
+            // 48-byte query/descriptor header + 512-byte NVMe log payload (4-byte aligned).
+            let mut in_buf = [0u32; (48 + 512) / 4];
+            let mut out_buf = [0u32; (48 + 512) / 4];
+            // SAFETY: `query` is 48 bytes (`#[repr(C)]` POD) and fits inside `in_buf`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (&query as *const StorageProtocolQuery).cast::<u8>(),
+                    in_buf.as_mut_ptr().cast::<u8>(),
+                    std::mem::size_of::<StorageProtocolQuery>(),
+                );
+            }
+            let mut ret = 0u32;
+            // SAFETY: `in_buf` and `out_buf` are valid 560-byte buffers.
+            let ok = unsafe {
+                DeviceIoControl(
+                    h,
+                    IOCTL_STORAGE_QUERY_PROPERTY,
+                    in_buf.as_mut_ptr().cast(),
+                    (in_buf.len() * 4) as u32,
+                    out_buf.as_mut_ptr().cast(),
+                    (out_buf.len() * 4) as u32,
+                    &mut ret,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok != 0 {
+                let n = (ret as usize).min(out_buf.len() * 4);
+                // SAFETY: `out_buf` holds initialized bytes.
+                let bytes = unsafe { std::slice::from_raw_parts(out_buf.as_ptr().cast::<u8>(), n) };
+                if let Some(sh) = parse_nvme_protocol_descriptor(dev, bytes) {
+                    return Some(sh);
+                }
+            }
+        }
+        None
+    }
+
     /// Whether the disk behind `h` is one people unplug (`unpluggable`).
     pub(crate) fn on_removable_bus(h: HANDLE) -> bool {
         let mut query = StoragePropertyQuery { property_id: STORAGE_DEVICE_PROPERTY, query_type: STORAGE_PROPERTY_STANDARD_QUERY, additional_parameters: [0] };
@@ -1491,7 +1610,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub(crate) use imp::{WinBatteryReader, WinWifi, on_removable_bus, query_drive_temps, query_drive_temps_into, query_sys_perf_info};
+pub(crate) use imp::{WinBatteryReader, WinWifi, on_removable_bus, query_drive_temps, query_drive_temps_into, query_nvme_smart, query_sys_perf_info};
 
 // ---------------------------------------------------------------- account names
 
@@ -1622,6 +1741,9 @@ mod tests {
         assert_eq!(std::mem::size_of::<StorageTemperatureInfo>(), 16);
         assert_eq!(std::mem::size_of::<StorageTemperatureDataDescriptorHeader>(), 24);
         assert_eq!(std::mem::size_of::<StorageTemperatureDataDescriptor>(), 40);
+        assert_eq!(std::mem::size_of::<StorageProtocolSpecificData>(), 40);
+        assert_eq!(std::mem::size_of::<StorageProtocolQuery>(), 48);
+        assert_eq!(std::mem::size_of::<StorageProtocolDataDescriptorHeader>(), 48);
         assert_eq!(std::mem::size_of::<WlanInterfaceInfo>(), 532);
         assert_eq!(std::mem::size_of::<WlanInterfaceInfoList>(), 540);
         assert_eq!(std::mem::size_of::<Dot11Ssid>(), 36);
@@ -1903,5 +2025,39 @@ mod tests {
         // Bogus NextEntryOffset past buffer end stops cleanly without panic
         raw[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(parse_pagefiles(&raw, 4096), (1024 * 4096, 256 * 4096));
+    }
+
+    #[test]
+    fn parses_nvme_protocol_descriptor_payload() {
+        let mut buf = vec![0u8; 48 + 512];
+        let total = buf.len() as u32;
+        buf[0..4].copy_from_slice(&1u32.to_le_bytes()); // version
+        buf[4..8].copy_from_slice(&total.to_le_bytes()); // size
+        buf[8..12].copy_from_slice(&STORAGE_PROTOCOL_TYPE_NVME.to_le_bytes());
+        buf[12..16].copy_from_slice(&NVME_DATA_TYPE_LOG_PAGE.to_le_bytes());
+        buf[24..28].copy_from_slice(&40u32.to_le_bytes()); // protocol_data_offset
+        buf[28..32].copy_from_slice(&512u32.to_le_bytes()); // protocol_data_length
+        buf[48] = 0x04; // critical warning
+        buf[49..51].copy_from_slice(&315u16.to_le_bytes()); // 42 C
+        buf[51] = 97; // spare
+        buf[53] = 11; // wear
+        buf[48 + 128..48 + 136].copy_from_slice(&1234u64.to_le_bytes());
+        buf[48 + 160..48 + 168].copy_from_slice(&2u64.to_le_bytes());
+
+        let parsed = parse_nvme_protocol_descriptor("disk0", &buf).unwrap();
+        assert_eq!(parsed.dev, "disk0");
+        assert!(!parsed.healthy);
+        assert_eq!(parsed.critical_warning, 0x04);
+        assert_eq!(parsed.temp_c, Some(42));
+        assert_eq!(parsed.avail_spare, Some(97));
+        assert_eq!(parsed.wear_pct, Some(11));
+        assert_eq!(parsed.power_on_hours, Some(1234));
+        assert_eq!(parsed.media_errors, Some(2));
+
+        // Reject wrong protocol or truncated payload
+        let mut wrong_proto = buf.clone();
+        wrong_proto[8..12].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(parse_nvme_protocol_descriptor("disk0", &wrong_proto), None);
+        assert_eq!(parse_nvme_protocol_descriptor("disk0", &buf[..100]), None);
     }
 }

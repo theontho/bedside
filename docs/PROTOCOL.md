@@ -848,7 +848,7 @@ battery  State  (empty unit)  charging        text value
 
 Groups: `cpu`, `gpu`, `soc`, `memory`, `drives`, `battery`, `fans`, `board`,
 `power`, `other`, `voltage`, `current`, `frequency` (clients sort unknown
-groups last). Units: `C`, `MHz`, `rpm`, `V`, `A`, `W`, `%`, `mAh`, `Wh`, `min`, `cycles`, `ago`
+groups last). Units: `C`, `MHz`, `rpm`, `V`, `A`, `W`, `%`, `mAh`, `Wh`, `min`, `cycles`, `h`, `ago`
 (seconds since an alarm was last seen, 0 while it is on), or empty for a
 text value. `max` is a meter's upper bound when known (critical
 temperature, fan maximum, design capacity, 100 for percentages).
@@ -878,6 +878,9 @@ Sources:
   since it started (the driver clears the firmware's since-boot bit at
   every poll, so the daemon's own memory is all there is).
   Read at most every 2 s (drive sensors every 10 s) while asked.
+  Where storage health is present, `drives` also includes ZFS pool status,
+  mdraid status, and SMART health, wear (`%`), spare (`%`), power-on time
+  (`h`) and media errors.
 - **macOS**: every SMC key `T*`, `P*`, `V*`, `I*` of a numeric type, found by
   enumerating the SMC once (about 0.4 s, at the first `n`), grouped by the
   key's prefix (`Tp`/`Te` P/E cores, `Tg` GPU, `Tm` memory, `Ts` SoC, `TB`
@@ -895,7 +898,8 @@ Sources:
   limits itself (the `thermal` series is its pressure level).
 - **Windows**: NVMe/storage drive temperatures from
   `IOCTL_STORAGE_QUERY_PROPERTY` (`StorageDeviceTemperatureProperty`, with
-  critical/over-temperature thresholds when reported), NVIDIA GPU
+  critical/over-temperature thresholds when reported), NVMe SMART health /
+  wear / spare / power-on hours / media errors in `drives`, NVIDIA GPU
   temperature, fan and power from NVML when `nvml.dll` is present, and
   battery details via unprivileged `IOCTL_BATTERY_QUERY_INFORMATION` /
   `IOCTL_BATTERY_QUERY_STATUS` (falling back to `GetSystemPowerStatus`).
@@ -1040,6 +1044,10 @@ as a generic error:
 | `addr.<if>` | `addr.eth0=192.168.1.5` | first IPv4 address of the interface when the host description was made |
 | `rapl` | `helper` | how CPU package power is read: `direct`, `helper` |
 | `note.rapl` | text | why CPU power is unavailable |
+| `zfs.<pool>` | `ONLINE` | Linux: ZFS pool state (`ONLINE`, `DEGRADED`, `FAULTED`, `OFFLINE`, `REMOVED`, `UNAVAIL`) |
+| `md.<name>` | `raid1 2/2 clean` | Linux: mdraid level, active/total disks, and state (`clean`, `degraded`, `syncing`, `inactive`) |
+| `smart.<dev>` | `ok` | drive SMART status (`ok`, or `warn(0xXX)` when critical warning / health fail is asserted) |
+| `note.smart` | text | Linux: why SMART health is unavailable without `bedside-smart` |
 | `note.power` | `IOReport unavailable` | macOS: why the `p.*` power series are missing |
 | `helper` | `1` | macOS: the root helper (`bedside macos-helper`) answers |
 | `nvml_paged_kib` | `18868` | NVML init memory paged out at start |
@@ -1133,6 +1141,13 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `d.<d>.u` | % | 1 | busy time |
 | `d.<d>.rio`, `d.<d>.wio` | /s | 10 | Linux: read and write requests completed (30 s averages) |
 | `d.<d>.await` | ms | 100 | Linux: mean time a request took, queue included (30 s averages; missing when there was none) |
+| `d.<d>.health` | | 1 | drive health / controller state: `0` healthy (`live` / ok), non-zero unhealthy (SMART every 5 min NVMe/SSD, 30 min spinning HDD; Linux `/sys/class/nvme/*/state` every 60 s as fallback) |
+| `d.<d>.wear` | % | 1 | SMART percentage of rated endurance used (NVMe/SSD, SATA SSD attributes 231/233) |
+| `d.<d>.spare` | % | 1 | SMART available spare capacity remaining (NVMe) |
+| `d.<d>.err` | | 1 | SMART cumulative media/data-integrity errors (NVMe) or reallocated/pending/offline sectors (SATA) |
+| `zfs.<pool>.state` | | 1 | Linux ZFS pool state (`0` ONLINE, `1` DEGRADED, `2` FAULTED, `3` OFFLINE/REMOVED/UNAVAIL) |
+| `md.<name>.state` | | 1 | Linux mdraid state (`0` clean, `1` degraded, `2` syncing, `3` inactive) |
+| `md.<name>.degraded` | | 1 | Linux mdraid failed/missing member count |
 | `n.<if>.rx`, `n.<if>.tx` | KiB/s | 1 | 2 significant digits; physical interfaces, Tailscale and other tunnels, and on Linux bridges, bonds and VLANs. Tunnels other than Tailscale, and bridges, bonds and VLANs, are added once they are up and have carried traffic. Skipped: loopback, veth pairs, the taps of virtual machines. Inside a container its own end (`eth0`) is recorded as `ether` |
 | `n.<if>.rxpk`, `n.<if>.txpk` | /s | 100 | Linux, `ether` and `wifi`: packets (30 s averages) |
 | `n.<if>.rxerr`, `.txerr`, `.rxdrop`, `.txdrop` | /s | 100 | Linux, `ether` and `wifi`: errors and dropped packets (30 s averages) |
@@ -1222,3 +1237,17 @@ and falls back transparently to legacy 4-field parsing when talking to an older
 helper. Each counter wraps independently at its `max_energy_range_uj` before
 summing sockets or cores in the same domain (`p.pkg`, `p.core`, `p.dram`,
 `p.psys`).
+
+## bedside-smart helper protocol
+
+`bedside-smart` (installed with `cap_sys_admin,cap_sys_rawio=ep`) sets
+`PR_SET_NO_NEW_PRIVS`, discovers NVMe controllers under `/sys/class/nvme` and
+non-removable SATA devices under `/sys/block`, and talks over its stdin and
+stdout, one line each way (never accepting device paths from stdin):
+
+- `s\n` → `v1 <dev>:<health>:<crit_hex>:<wear>:<spare>:<hours>:<errors> ...\n`
+  for NVMe controllers and non-rotational SATA drives (`v1 -\n` when none),
+  where `health` is `1` (ok) or `0` (failing), `crit_hex` is the hexadecimal
+  NVMe critical-warning byte (`0` on SATA), and missing fields are `-`;
+- `S\n` → same format, also probing rotational SATA drives;
+- it exits at EOF.

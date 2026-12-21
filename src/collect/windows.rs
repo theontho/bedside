@@ -187,6 +187,7 @@ pub struct Win {
     batt_sensor_ns: u64,
     /// per-core busy %, kept between samples for its allocation
     busy: Vec<f64>,
+    storage_health: super::storage_health::StorageHealth,
     prof: Prof<6>,
 }
 
@@ -265,6 +266,7 @@ impl Win {
             batt_sensor: None,
             batt_sensor_ns: 0,
             busy: Vec::new(),
+            storage_health: super::storage_health::StorageHealth::default(),
             prof: Prof::new(PHASES, sys::mono_ns),
         };
         let r = reg;
@@ -426,6 +428,10 @@ impl Win {
         self.sample_wifi(reg, s, slow_tick);
         self.sample_battery(reg, s, slow_tick, now_ns);
         self.fs.sample(reg, s, now_ns);
+        let disks = &self.disks;
+        self.storage_health.sample_with(reg, s, now_ns, |_| {
+            disks.iter().filter_map(|d| d.h.as_ref().and_then(|h| winsensors::query_nvme_smart(h.0, &d.name)).map(|sh| (sh, false))).collect()
+        });
         self.prof.mark(5, &mut pt);
         self.prev_ns = now_ns;
     }
@@ -905,7 +911,10 @@ impl Win {
     }
 
     pub(crate) fn has_sensors(&self) -> bool {
-        self.nv.is_some() || self.batt_ids.is_some() || self.disks.iter().any(|d| d.temps.as_ref().is_some_and(|t| !t.sensors.is_empty()))
+        self.nv.is_some()
+            || self.batt_ids.is_some()
+            || self.disks.iter().any(|d| d.temps.as_ref().is_some_and(|t| !t.sensors.is_empty()))
+            || self.storage_health.has_sensors()
     }
 
     /// Drive temperatures, NVIDIA GPU sensors (NVML), and battery details
@@ -936,12 +945,14 @@ impl Win {
                 b.write(out);
             }
         }
+        self.storage_health.write_sensors(out);
     }
 
     pub fn info(&self, out: &mut String) {
         use std::fmt::Write as _;
         out.push_str("os=windows\n");
         self.fs.info(out);
+        self.storage_health.info(out);
         let _ = write!(out, "cpu={}\ncores={}\nboot={}\n", self.cpu_name, self.ncores, self.boot);
         if let Some(nv) = &self.nv {
             for i in 0..nv.n() {

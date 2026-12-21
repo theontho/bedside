@@ -637,6 +637,8 @@ pub struct Linux {
     /// Host total physical memory in bytes from `/proc/meminfo` (for comparing
     /// against cgroup v2 `memory.max` in `info()` and `sample_mem()`)
     host_mem_bytes: u64,
+    /// Storage health (F-13): ZFS pool state, mdraid state, and NVMe/SATA SMART.
+    storage_health: super::storage_health::StorageHealth,
 }
 
 struct WifiState {
@@ -823,6 +825,7 @@ impl Linux {
             uv_last: None,
             cgroup: ContainerCgroup::detect(),
             host_mem_bytes: 0,
+            storage_health: super::storage_health::StorageHealth::default(),
         };
         l.in_container = l.cgroup.is_some() || cgroup::has_container_marker(Path::new("/"), Path::new("/proc"));
         l.register_fixed(reg);
@@ -1190,6 +1193,7 @@ impl Linux {
         if let Some(v3d) = &self.v3d {
             sensors::write_row(out, "gpu", "V3D busy", "%", sval(v3d.id), Some(100.0));
         }
+        self.storage_health.write_sensors(out);
     }
 
     fn scan_disks(&mut self, reg: &mut Registry, blocks: &[String]) {
@@ -1547,6 +1551,7 @@ impl Linux {
             self.last_slow_dev = Some(now_ns);
         }
         self.fs.sample(reg, s, now_ns);
+        self.storage_health.sample_linux(reg, s, now_ns);
         // sparse: process count
         if self.last_slow.is_none_or(|t| now_ns - t >= SLOW_NS) {
             self.last_slow = Some(now_ns);
@@ -1970,6 +1975,7 @@ impl Linux {
             }
         }
         self.fs.info(out);
+        self.storage_health.info(out);
         let _ = write!(out, "cpu={}\ncores={}\n", self.cpu_name, self.ncores);
         if let Some(b) = &self.board {
             let _ = writeln!(out, "board={b}");
