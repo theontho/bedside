@@ -63,7 +63,7 @@ name = "bedside-rapl"
 path = "src/bin/bedside-rapl.rs"
 
 # Linux: optional helper for root-only NVMe/SATA SMART health logs, given
-# cap_sys_admin,cap_sys_rawio (INSTALL.md, "Disk SMART health on Linux (optional)")
+# cap_dac_read_search,cap_sys_rawio,cap_sys_admin (INSTALL.md, "Disk SMART health on Linux (optional)")
 [[bin]]
 name = "bedside-smart"
 path = "src/bin/bedside-smart.rs"

@@ -217,6 +217,7 @@ pub struct CgroupSeries {
     last_sample_ns: u64,
     last_discover_ns: u64,
     entries: Vec<CgEntry>,
+    label_cache: std::collections::HashMap<String, String>,
 }
 
 impl CgroupSeries {
@@ -229,26 +230,35 @@ impl CgroupSeries {
     /// Create a sampler rooted at a custom directory (for tests).
     pub fn new_at(cgroup_root: PathBuf, cfg: Cgroups) -> Self {
         let every_secs = u64::from(cfg.every.max(2));
-        Self { cgroup_root, cfg, every_ns: every_secs * 1_000_000_000, last_sample_ns: 0, last_discover_ns: 0, entries: Vec::new() }
+        Self {
+            cgroup_root,
+            cfg,
+            every_ns: every_secs * 1_000_000_000,
+            last_sample_ns: 0,
+            last_discover_ns: 0,
+            entries: Vec::new(),
+            label_cache: std::collections::HashMap::new(),
+        }
     }
 
-    fn unique_label(entries: &[CgEntry], base: &str) -> String {
-        if !entries.iter().any(|e| e.label == base) {
+    fn unique_label(entries: &[CgEntry], label_cache: &std::collections::HashMap<String, String>, base: &str) -> String {
+        let used = |cand: &str| entries.iter().any(|e| e.label == cand) || label_cache.values().any(|v| v == cand);
+        if !used(base) {
             return base.to_string();
         }
-        for suffix in 2u32..=64 {
+        for suffix in 2u32..=128 {
             let sfx = format!("-{suffix}");
             let stem_len = 32usize.saturating_sub(sfx.len());
             let stem = crate::sys::str_prefix(base, stem_len);
             let cand = format!("{stem}{sfx}");
-            if !entries.iter().any(|e| e.label == cand) {
+            if !used(&cand) {
                 return cand;
             }
         }
         base.to_string()
     }
 
-    fn ensure_entry(entries: &mut Vec<CgEntry>, relpath: &str, configured: bool) {
+    fn ensure_entry(entries: &mut Vec<CgEntry>, label_cache: &mut std::collections::HashMap<String, String>, relpath: &str, configured: bool) {
         if let Some(existing) = entries.iter_mut().find(|e| e.relpath == relpath) {
             existing.configured |= configured;
             return;
@@ -256,8 +266,16 @@ impl CgroupSeries {
         if entries.len() >= MAX_CGROUPS {
             return;
         }
-        let base = sanitize_cg_label(relpath);
-        let label = Self::unique_label(entries, &base);
+        let label = if let Some(cached) = label_cache.get(relpath) {
+            cached.clone()
+        } else {
+            let base = sanitize_cg_label(relpath);
+            let lbl = Self::unique_label(entries, label_cache, &base);
+            if label_cache.len() < 256 {
+                label_cache.insert(relpath.to_string(), lbl.clone());
+            }
+            lbl
+        };
         entries.push(CgEntry {
             relpath: relpath.to_string(),
             label,
@@ -275,27 +293,34 @@ impl CgroupSeries {
 
     fn refresh_targets(&mut self) {
         let mut exclude = HashSet::new();
+        let mut configured_paths = Vec::new();
         for p in &self.cfg.paths {
             if let Some(norm) = validate_cgroup_relpath(p)
                 && norm != "/"
+                && exclude.insert(norm.clone())
             {
-                exclude.insert(norm.clone());
-                Self::ensure_entry(&mut self.entries, &norm, true);
+                configured_paths.push(norm);
             }
         }
         for u in &self.cfg.units {
             if let Some(rel) = resolve_unit_path(&self.cgroup_root, u)
                 && rel != "/"
+                && exclude.insert(rel.clone())
             {
-                exclude.insert(rel.clone());
-                Self::ensure_entry(&mut self.entries, &rel, true);
+                configured_paths.push(rel);
             }
         }
-        if self.cfg.auto_top > 0 {
-            let top = discover_auto_top(&self.cgroup_root, self.cfg.auto_top as usize, &exclude);
-            for rel in top {
-                Self::ensure_entry(&mut self.entries, &rel, false);
-            }
+        let auto_paths = if self.cfg.auto_top > 0 { discover_auto_top(&self.cgroup_root, self.cfg.auto_top as usize, &exclude) } else { Vec::new() };
+        let keep: HashSet<&str> = configured_paths.iter().chain(auto_paths.iter()).map(String::as_str).collect();
+        self.entries.retain(|e| keep.contains(e.relpath.as_str()));
+        for e in &mut self.entries {
+            e.configured = exclude.contains(e.relpath.as_str());
+        }
+        for norm in &configured_paths {
+            Self::ensure_entry(&mut self.entries, &mut self.label_cache, norm, true);
+        }
+        for rel in &auto_paths {
+            Self::ensure_entry(&mut self.entries, &mut self.label_cache, rel, false);
         }
     }
 
@@ -525,5 +550,28 @@ bad line without numbers
         excl.insert("/system.slice/beta.service".to_string());
         let top = discover_auto_top(&root.0, 2, &excl);
         assert_eq!(top, vec!["/system.slice/gamma.service".to_string(), "/system.slice/alpha.service".to_string()]);
+    }
+
+    #[test]
+    fn auto_top_reconciles_rotating_workloads_without_exhausting_slots() {
+        let root = TmpDir::new("rotate");
+        let cfg = Cgroups { every: 2, auto_top: 1, ..Default::default() };
+        let mut cs = CgroupSeries::new_at(root.0.clone(), cfg);
+        let mut reg = Registry::new();
+        for i in 0..40usize {
+            let name = format!("job{i}.service");
+            let d = root.0.join("system.slice").join(&name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("memory.current"), (((i + 1) as u64 * 100) << 20).to_string()).unwrap();
+            std::fs::write(d.join("cpu.stat"), format!("usage_usec {}\n", (i + 1) * 1_000_000)).unwrap();
+            let mut s = Sample::new();
+            // Advance by AUTO_DISCOVER_NS so every iteration refreshes targets.
+            cs.sample(&mut reg, &mut s, (i as u64 + 1) * AUTO_DISCOVER_NS);
+        }
+        let mut info = String::new();
+        cs.info(&mut info);
+        assert!(info.contains("cg.job39=/system.slice/job39.service\n"), "{info}");
+        assert!(!info.contains("cg.job0="), "{info}");
+        assert_eq!(info.lines().count(), 1, "{info}");
     }
 }

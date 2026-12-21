@@ -366,11 +366,13 @@ a pipe (protocol in
 `bedside`. Grant its capabilities once (and again after updates):
 
 ```sh
-sudo setcap cap_sys_admin,cap_sys_rawio=ep "$(dirname "$(command -v bedside)")/bedside-smart"
+sudo setcap cap_dac_read_search,cap_sys_rawio,cap_sys_admin=ep "$(dirname "$(command -v bedside)")/bedside-smart"
 ```
 
-They are not granted by default because `CAP_SYS_ADMIN`/`CAP_SYS_RAWIO` let
-the helper issue read-only SMART ioctls to fixed block devices. Without
+They are not granted by default because `CAP_DAC_READ_SEARCH` allows read-only
+opening of `/dev/nvme*` / `/dev/sd*` device nodes while
+`CAP_SYS_ADMIN`/`CAP_SYS_RAWIO` let the helper issue read-only SMART ioctls to
+fixed block devices. Without
 `bedside-smart`, ZFS pool state, mdraid state, and NVMe controller liveness in
 `/sys/class/nvme/*/state` still work without privileges; SMART health, wear,
 spare, power-on hours, and error counts appear within ~5 minutes once

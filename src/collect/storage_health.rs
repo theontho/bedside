@@ -22,6 +22,7 @@ const ROT_SMART_REFRESH_NS: u64 = 1_800_000_000_000;
 /// ZFS pool state read from `/proc/spl/kstat/zfs/<pool>/state`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZfsPool {
+    pub raw_name: String,
     pub name: String,
     pub state_name: &'static str,
     /// `0 = ONLINE`, `1 = DEGRADED`, `2 = FAULTED`, `3 = OFFLINE`,
@@ -95,7 +96,7 @@ pub struct StorageHealth {
 // `ZfsPool`, `MdArray`, and `SmartEntry` implement Default via explicit impls where needed.
 impl Default for ZfsPool {
     fn default() -> Self {
-        ZfsPool { name: String::new(), state_name: "UNKNOWN", state: 7 }
+        ZfsPool { raw_name: String::new(), name: String::new(), state_name: "UNKNOWN", state: 7 }
     }
 }
 
@@ -151,7 +152,7 @@ pub fn scan_zfs_at(root: &Path) -> Vec<ZfsPool> {
             continue;
         }
         let (state_name, state) = parse_zfs_state(&text);
-        out.push(ZfsPool { name, state_name, state });
+        out.push(ZfsPool { raw_name, name, state_name, state });
     }
     out
 }
@@ -293,15 +294,33 @@ pub fn scan_nvme_sysfs_at(root: &Path) -> Vec<(String, i64)> {
 }
 
 impl StorageHealth {
+    fn unique_zfs_label(entries: &[ZfsEntry], base: &str) -> String {
+        if !entries.iter().any(|e| e.pool.name == base) {
+            return base.to_string();
+        }
+        for suffix in 2u32..=64 {
+            let sfx = format!("-{suffix}");
+            let stem_len = 48usize.saturating_sub(sfx.len());
+            let stem = crate::sys::str_prefix(base, stem_len);
+            let cand = format!("{stem}{sfx}");
+            if !entries.iter().any(|e| e.pool.name == cand) {
+                return cand;
+            }
+        }
+        base.to_string()
+    }
+
     fn update_zfs(&mut self, reg: &mut Registry, pools: Vec<ZfsPool>) {
         for e in &mut self.zfs {
             e.seen = false;
         }
-        for p in pools {
-            if let Some(e) = self.zfs.iter_mut().find(|e| e.pool.name == p.name) {
+        for mut p in pools {
+            if let Some(e) = self.zfs.iter_mut().find(|e| e.pool.raw_name == p.raw_name) {
+                p.name = e.pool.name.clone();
                 e.pool = p;
                 e.seen = true;
             } else if self.zfs.len() < MAX_ITEMS {
+                p.name = Self::unique_zfs_label(&self.zfs, &p.name);
                 let id_state = reg.add(&format!("zfs.{}.state", p.name), 1);
                 self.zfs.push(ZfsEntry { pool: p, id_state, seen: true });
             }
@@ -427,12 +446,16 @@ impl StorageHealth {
                 self.last_rot_ns = now_ns.max(1);
             }
             let (mut items, denied) = super::smart_raw::linux_ioctl::scan_smart(include_rot);
-            if items.is_empty() && denied {
+            if denied {
                 if let Some(helper_items) = self.helper.query(now_ns, include_rot) {
-                    items = helper_items;
+                    for sh in helper_items {
+                        if !items.iter().any(|existing| existing.dev == sh.dev) {
+                            items.push(sh);
+                        }
+                    }
                     self.note_smart = "";
                 } else {
-                    self.note_smart = "SMART is root-only; install bedside-smart with cap_sys_admin,cap_sys_rawio (see INSTALL.md)";
+                    self.note_smart = "SMART is root-only; install bedside-smart with cap_dac_read_search,cap_sys_rawio,cap_sys_admin (see INSTALL.md)";
                 }
             } else {
                 self.note_smart = "";
@@ -620,6 +643,7 @@ mod linux_helper {
                     return Some(items);
                 }
                 self.proc = None;
+                self.sigs.clear();
             }
             if self.paths.is_empty() {
                 self.paths = helper_paths();
@@ -671,7 +695,10 @@ mod tests {
         let pools = scan_zfs_at(&dir.0);
         assert_eq!(
             pools,
-            vec![ZfsPool { name: "nas".into(), state_name: "ONLINE", state: 0 }, ZfsPool { name: "tank_2".into(), state_name: "DEGRADED", state: 1 },]
+            vec![
+                ZfsPool { raw_name: "nas".into(), name: "nas".into(), state_name: "ONLINE", state: 0 },
+                ZfsPool { raw_name: "tank.2".into(), name: "tank_2".into(), state_name: "DEGRADED", state: 1 },
+            ]
         );
     }
 
@@ -712,7 +739,7 @@ unused devices: <none>
         let mut reg = Registry::new();
         let mut s = Sample::new();
         let mut sh = StorageHealth::default();
-        sh.update_zfs(&mut reg, vec![ZfsPool { name: "nas".into(), state_name: "ONLINE", state: 0 }]);
+        sh.update_zfs(&mut reg, vec![ZfsPool { raw_name: "nas".into(), name: "nas".into(), state_name: "ONLINE", state: 0 }]);
         sh.update_md(&mut reg, vec![MdArray { name: "md0".into(), level: "raid1".into(), total: 2, active: 1, degraded: 1, state_name: "degraded", state: 1 }]);
         sh.sample_with(&mut reg, &mut s, 1_000_000_000, |_| {
             vec![(
@@ -754,5 +781,25 @@ unused devices: <none>
         assert!(sens.contains("drives\tnvme0 spare\t%\t95\t100"), "{sens}");
         assert!(sens.contains("drives\tnvme0 power-on\th\t500"), "{sens}");
         assert!(sens.contains("drives\tnvme0 media errors\t\t2"), "{sens}");
+    }
+
+    #[test]
+    fn zfs_sanitized_label_collisions_keep_distinct_pools() {
+        let mut reg = Registry::new();
+        let mut s = Sample::new();
+        let mut sh = StorageHealth::default();
+        sh.update_zfs(
+            &mut reg,
+            vec![
+                ZfsPool { raw_name: "tank.2".into(), name: "tank_2".into(), state_name: "DEGRADED", state: 1 },
+                ZfsPool { raw_name: "tank_2".into(), name: "tank_2".into(), state_name: "ONLINE", state: 0 },
+            ],
+        );
+        sh.write_sample(&mut s);
+        assert_eq!(reg.find("zfs.tank_2.state").map(|id| s.get(id)), Some(1));
+        assert_eq!(reg.find("zfs.tank_2-2.state").map(|id| s.get(id)), Some(0));
+        let mut info = String::new();
+        sh.info(&mut info);
+        assert!(info.contains("zfs.tank_2=DEGRADED\n") && info.contains("zfs.tank_2-2=ONLINE\n"), "{info}");
     }
 }

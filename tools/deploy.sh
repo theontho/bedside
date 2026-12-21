@@ -90,6 +90,20 @@ as_root() {
   sudo -n "$@" 2> /dev/null && return 0
   command -v sudo-session > /dev/null && sudo-session status > /dev/null 2>&1 && sudo-session run -- "$@"
 }
+has_all_caps() {
+  out=$(getcap "$1" 2> /dev/null) || return 1
+  [ -n "$out" ] || return 1
+  old_ifs=$IFS
+  IFS=,
+  for c in $2; do
+    case "$out" in
+      *"$c"*) ;;
+      *) IFS=$old_ifs; return 1 ;;
+    esac
+  done
+  IFS=$old_ifs
+  return 0
+}
 restore_helper() {
   hname=$1
   cap_name=$2
@@ -98,7 +112,7 @@ restore_helper() {
     rm -f "$hname.new"
   fi
   had=
-  if [ -f "$hname.new" ] && [ -e "$hname" ] && command -v getcap > /dev/null && getcap "$hname" | grep -q "$cap_name"; then
+  if [ -f "$hname.new" ] && [ -e "$hname" ] && command -v getcap > /dev/null && has_all_caps "$hname" "$cap_name"; then
     had=1
   fi
   if [ -f "$hname.new" ]; then
@@ -114,7 +128,7 @@ restore_helper() {
   fi
 }
 restore_helper bedside-rapl cap_dac_read_search "CPU power"
-restore_helper bedside-smart cap_sys_admin,cap_sys_rawio "drive SMART"
+restore_helper bedside-smart cap_dac_read_search,cap_sys_rawio,cap_sys_admin "drive SMART"
 if [ -f bedside.new ]; then
   chmod 0755 bedside.new && mv -f bedside.new bedside
 fi

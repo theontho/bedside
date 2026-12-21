@@ -1,7 +1,7 @@
 //! bedside-smart: optional Linux helper for reading NVMe and SATA SMART
 //! health logs without running the bedside daemon as root.
 //!
-//! Install with `sudo setcap cap_sys_admin,cap_sys_rawio=ep /usr/local/bin/bedside-smart`.
+//! Install with `sudo setcap cap_dac_read_search,cap_sys_rawio,cap_sys_admin=ep /usr/local/bin/bedside-smart`.
 //! It only reads SMART log pages from `/dev/nvme*` and `/dev/sd*` devices
 //! discovered in `/sys/class/nvme` and `/sys/block`, never taking paths from
 //! its input.

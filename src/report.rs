@@ -2139,14 +2139,14 @@ pub fn top(
     if at.is_some() && (since.is_some() || until.is_some()) {
         return Err(bad_args("top: cannot combine --at with --since or --until".into()));
     }
+    let src_tmp = Source::open_unlisted(cfg, host)?;
+    let z = src_tmp.zone();
+    drop(src_tmp);
     if let Some(at_raw) = at {
         let now = sys::now();
-        let src_tmp = Source::open_unlisted(cfg, host)?;
-        let z = src_tmp.zone();
-        drop(src_tmp);
         let target = parse_at_in(at_raw, now, &z).ok_or_else(|| bad_args(format!("bad --at '{at_raw}' (use HH:MM, {TIME_TAKES})")))?;
-        let start = target.saturating_sub(300);
-        let end = target.saturating_add(300);
+        let start = target.saturating_sub(3600);
+        let end = target.saturating_add(3600);
         let (src, snaps) = fetch_top_procs(cfg, host, start, end)?;
         let nearest = snaps.iter().min_by_key(|s| s.t.abs_diff(target));
         let out = if as_json {
@@ -2160,16 +2160,14 @@ pub fn top(
         return write_out(&out);
     }
 
-    let z = Zone::Local;
     let (start, end) = range_in(since, "1h", until, &z)?;
     let (src, snaps) = fetch_top_procs(cfg, host, start, end)?;
-    let zone = src.zone();
     let out = if as_json {
         format_top_json(&src.label, start, end, &snaps)
     } else if snaps.is_empty() {
-        format!("no recorded process snapshots between {} and {}\n", fmt_in(&zone, start), fmt_in(&zone, end))
+        format!("no recorded process snapshots between {} and {}\n", fmt_in(&z, start), fmt_in(&z, end))
     } else {
-        format_top_range(&snaps, start, end, sort_key, limit, &zone)
+        format_top_range(&snaps, start, end, sort_key, limit, &z)
     };
     write_out(&out)
 }
@@ -3133,5 +3131,10 @@ mod tests {
 
         let js = format_top_json("host", now - 300, now, &[s1]);
         assert!(js.contains("\"snapshots\":[") && js.contains("\"name\":\"train\""), "{js}");
+
+        // range_in uses the passed Zone (`Fixed(3600)`), not Zone::Local.
+        let z_plus1 = Zone::Fixed(3600);
+        let (rs, _) = range_in(Some("2026-12-16 08:00"), "1h", Some("2026-12-16 09:00"), &z_plus1).unwrap();
+        assert_eq!(rs, z_plus1.parse_local("2026-12-16 08:00").unwrap());
     }
 }

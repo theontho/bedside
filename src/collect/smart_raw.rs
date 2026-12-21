@@ -364,11 +364,12 @@ pub mod linux_ioctl {
         };
         // SAFETY: `hdr2` points to valid stack buffers (`cdb_status`, `sense2`).
         let rc2 = unsafe { libc::ioctl(f.as_raw_fd(), SG_IO, &mut hdr2) };
-        let smart_ok = if rc2 == 0 {
-            let n = (hdr2.sb_len_wr as usize).min(sense2.len());
-            parse_ata_return_status_sense(&sense2[..n]).unwrap_or(true)
-        } else {
-            true
+        if rc2 != 0 {
+            return (None, is_perm_denied(&std::io::Error::last_os_error()));
+        }
+        let n = (hdr2.sb_len_wr as usize).min(sense2.len());
+        let Some(smart_ok) = parse_ata_return_status_sense(&sense2[..n]) else {
+            return (None, false);
         };
         (Some(parse_ata_smart_data(dev, smart_ok, &page)), false)
     }
@@ -514,6 +515,9 @@ mod tests {
         sense[17] = 0xF4;
         sense[19] = 0x2C;
         assert_eq!(parse_ata_return_status_sense(&sense), Some(false));
+        assert_eq!(parse_ata_return_status_sense(&[]), None);
+        sense[8] = 0xFF;
+        assert_eq!(parse_ata_return_status_sense(&sense), None);
     }
 
     #[test]

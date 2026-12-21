@@ -9,8 +9,8 @@ use crate::proto::top_procs::{MAX_ROWS_PER_SNAPSHOT, MAX_SNAPSHOTS, TopProc, Top
 use crate::tz::Zone;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write as _};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 
 /// Subdirectory under `<data_dir>` holding daily TSV snapshots.
@@ -153,30 +153,78 @@ pub fn query_dir(dir: &Path, start: i64, end: i64) -> io::Result<Vec<TopSnapshot
     let start_day = last_day.saturating_sub(span_days).saturating_add(1);
 
     let mut snaps: Vec<TopSnapshot> = Vec::new();
+    let mut stride: usize = 1;
+    let mut snap_index: usize = 0;
+    let mut cur_snap: Option<TopSnapshot> = None;
+    let mut last_snap: Option<TopSnapshot> = None;
+
+    let flush_snap = |snap: TopSnapshot, snaps: &mut Vec<TopSnapshot>, last_snap: &mut Option<TopSnapshot>, stride: &mut usize, snap_index: &mut usize| {
+        *last_snap = Some(snap.clone());
+        if (*snap_index).is_multiple_of(*stride) {
+            if snaps.len() >= MAX_SNAPSHOTS {
+                let mut kept = 0usize;
+                for i in 0..snaps.len() {
+                    if i.is_multiple_of(2) {
+                        snaps.swap(kept, i);
+                        kept += 1;
+                    }
+                }
+                snaps.truncate(kept);
+                *stride = stride.saturating_mul(2);
+            }
+            if (*snap_index).is_multiple_of(*stride) {
+                snaps.push(snap);
+            }
+        }
+        *snap_index += 1;
+    };
+
     for d in start_day..=last_day {
         let p = dir.join(day_filename(d));
-        let text = match fs::read_to_string(&p) {
-            Ok(s) => s,
+        let f = match File::open(&p) {
+            Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
-        for line in text.lines() {
-            let Some((t, proc)) = parse_tsv_line(line) else { continue };
+        let mut reader = BufReader::new(f);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            let Some((t, proc)) = parse_tsv_line(trimmed) else { continue };
             if t < start || t >= end {
                 continue;
             }
-            if let Some(last) = snaps.last_mut()
-                && last.t == t
+            if let Some(cur) = cur_snap.as_mut()
+                && cur.t == t
             {
-                if last.procs.len() < MAX_ROWS_PER_SNAPSHOT {
-                    last.procs.push(proc);
+                if cur.procs.len() < MAX_ROWS_PER_SNAPSHOT {
+                    cur.procs.push(proc);
                 }
             } else {
-                snaps.push(TopSnapshot::new(t, vec![proc]));
+                if let Some(prev) = cur_snap.take() {
+                    flush_snap(prev, &mut snaps, &mut last_snap, &mut stride, &mut snap_index);
+                }
+                cur_snap = Some(TopSnapshot::new(t, vec![proc]));
             }
         }
     }
-    Ok(downsample(snaps))
+    if let Some(prev) = cur_snap.take() {
+        flush_snap(prev, &mut snaps, &mut last_snap, &mut stride, &mut snap_index);
+    }
+    if let Some(ls) = last_snap
+        && snaps.last().is_none_or(|s| s.t < ls.t)
+    {
+        if snaps.len() < MAX_SNAPSHOTS {
+            snaps.push(ls);
+        } else if let Some(slot) = snaps.last_mut() {
+            *slot = ls;
+        }
+    }
+    Ok(snaps)
 }
 
 /// Daemon-side store for recorded top-process snapshots.
@@ -358,5 +406,18 @@ mod tests {
         let many: Vec<TopSnapshot> = (0..5000).map(|i| TopSnapshot::new(1_800_000_000 + i, vec![p.clone()])).collect();
         let capped = downsample(many);
         assert!(capped.len() <= MAX_SNAPSHOTS);
+
+        // Streaming query_dir keeps working set <= MAX_SNAPSHOTS and retains first + last snapshot.
+        let dir = TmpDir::new("streamcap");
+        let mut dstore = Store::open(Some(dir.0.clone()), 7 * 86400, None);
+        let t0 = 1_800_000_000;
+        let total = MAX_SNAPSHOTS as i64 + 500;
+        for i in 0..total {
+            dstore.append(&TopSnapshot::new(t0 + i * 10, vec![p.clone()]));
+        }
+        let queried = dstore.query(t0, t0 + total * 10);
+        assert!(queried.len() <= MAX_SNAPSHOTS, "len={}", queried.len());
+        assert_eq!(queried.first().unwrap().t, t0);
+        assert_eq!(queried.last().unwrap().t, t0 + (total - 1) * 10);
     }
 }

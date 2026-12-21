@@ -46,13 +46,27 @@ case :$PATH: in
   *) echo "  $prefix/bin is not on your PATH: add it in your shell's profile (export PATH=\"$prefix/bin:\$PATH\")" ;;
 esac
 if [ "$(uname -s)" = Linux ]; then
+  has_all_caps() {
+    out=$(getcap "$1" 2> /dev/null) || return 1
+    [ -n "$out" ] || return 1
+    old_ifs=$IFS
+    IFS=,
+    for c in $2; do
+      case "$out" in
+        *"$c"*) ;;
+        *) IFS=$old_ifs; return 1 ;;
+      esac
+    done
+    IFS=$old_ifs
+    return 0
+  }
   install_helper() {
     hname=$1
     cap=$2
     desc=$3
     dst=$prefix/bin/$hname
     had_cap=
-    if [ -e "$dst" ] && command -v getcap > /dev/null && getcap "$dst" | grep -q "$cap"; then
+    if [ -e "$dst" ] && command -v getcap > /dev/null && has_all_caps "$dst" "$cap"; then
       had_cap=1
     fi
     if [ -e "$dst" ] && cmp -s "$out/$hname" "$dst"; then
@@ -69,7 +83,7 @@ if [ "$(uname -s)" = Linux ]; then
     fi
   }
   install_helper bedside-rapl cap_dac_read_search "CPU power"
-  install_helper bedside-smart cap_sys_admin,cap_sys_rawio "drive SMART"
+  install_helper bedside-smart cap_dac_read_search,cap_sys_rawio,cap_sys_admin "drive SMART"
 fi
 
 [ -n "$service" ] || exit 0

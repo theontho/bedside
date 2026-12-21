@@ -1260,7 +1260,7 @@ summing sockets or cores in the same domain (`p.pkg`, `p.core`, `p.dram`,
 
 ## bedside-smart helper protocol
 
-`bedside-smart` (installed with `cap_sys_admin,cap_sys_rawio=ep`) sets
+`bedside-smart` (installed with `cap_dac_read_search,cap_sys_rawio,cap_sys_admin=ep`) sets
 `PR_SET_NO_NEW_PRIVS`, discovers NVMe controllers under `/sys/class/nvme` and
 non-removable SATA devices under `/sys/block`, and talks over its stdin and
 stdout, one line each way (never accepting device paths from stdin):

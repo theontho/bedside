@@ -1826,6 +1826,24 @@ impl Scanner {
     /// Select top CPU, GPU, and memory processes from the latest scan
     /// without reading command-line args or spawning external helpers.
     pub fn snapshot_top(&mut self, max_rows: usize, now_ns: u64) -> Vec<crate::proto::top_procs::TopProc> {
+        #[cfg(target_os = "linux")]
+        if let Some(drm) = &mut self.drm {
+            for p in &mut self.list {
+                if p.mem.is_none_or(|m| m == 0) {
+                    continue;
+                }
+                let start = self.prev.get(&p.pid).map_or(0, |v| v.start);
+                if let Some(g) = drm.sample_pid_once(p.pid, start, now_ns, self.scan_gen) {
+                    let mut merged = crate::procgpu::PidGpu { gpu: p.gpu, vram: p.gpu_mem };
+                    merged.merge(g);
+                    p.gpu = merged.gpu;
+                    p.gpu_mem = merged.vram;
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = now_ns;
+
         let cap = max_rows.clamp(1, crate::proto::top_procs::MAX_ROWS_PER_SNAPSHOT);
         let mut chosen: Vec<usize> = Vec::with_capacity(cap);
         fn push_unique(chosen: &mut Vec<usize>, cap: usize, idx: usize) {
@@ -1854,6 +1872,16 @@ impl Scanner {
             push_unique(&mut chosen, cap, i);
         }
 
+        let disk_quota = if cap >= 3 { (cap / 4).clamp(1, 2) } else { 0 };
+        if disk_quota > 0 {
+            let disk_of = |i: usize| self.list[i].rd.unwrap_or(0.0) + self.list[i].wr.unwrap_or(0.0);
+            let mut by_disk: Vec<usize> = (0..self.list.len()).filter(|&i| disk_of(i) > 0.0).collect();
+            by_disk.sort_by(|&a, &b| disk_of(b).total_cmp(&disk_of(a)));
+            for &i in by_disk.iter().take(disk_quota) {
+                push_unique(&mut chosen, cap, i);
+            }
+        }
+
         for i in top_n(&self.list, Key::Mem, cap) {
             if chosen.len() >= cap {
                 break;
@@ -1872,22 +1900,6 @@ impl Scanner {
                 push_unique(&mut chosen, cap, i);
             }
         }
-
-        #[cfg(target_os = "linux")]
-        if let Some(drm) = &mut self.drm {
-            for &i in &chosen {
-                let pid = self.list[i].pid;
-                let start = self.prev.get(&pid).map_or(0, |v| v.start);
-                if let Some(g) = drm.sample_pid_once(pid, start, now_ns, self.scan_gen) {
-                    let mut merged = crate::procgpu::PidGpu { gpu: self.list[i].gpu, vram: self.list[i].gpu_mem };
-                    merged.merge(g);
-                    self.list[i].gpu = merged.gpu;
-                    self.list[i].gpu_mem = merged.vram;
-                }
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = now_ns;
 
         let mut out = Vec::with_capacity(chosen.len());
         for &i in &chosen {
@@ -3898,5 +3910,18 @@ mod tests {
         let snap4 = s.snapshot_top(4, 1_000_000_000);
         assert_eq!(snap4.len(), 4);
         assert!(snap4.iter().any(|p| p.pid == 20));
+
+        // Disk-heavy process with low CPU & memory must still be captured within disk quota.
+        s.list.push(Proc {
+            pid: 60,
+            name: "rsync".into(),
+            cpu: Some(0.0),
+            mem: Some(1 << 20),
+            rd: Some((80 << 20) as f64),
+            wr: Some((40 << 20) as f64),
+            ..Default::default()
+        });
+        let snap_disk = s.snapshot_top(4, 1_000_000_000);
+        assert!(snap_disk.iter().any(|p| p.pid == 60), "disk-heavy process should be captured: {snap_disk:?}");
     }
 }
