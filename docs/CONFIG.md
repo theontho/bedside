@@ -229,6 +229,37 @@ dir = "~/.config/bedside/metrics.d"   # files of "name value" lines (an absolute
 max_age = "5m"          # a file not written for this long is ignored (20s to 1y)
 ```
 
+## `[cgroups]`
+
+Linux only (cgroup v2). Opt-in historical series (`cg.<label>.cpu`, `.mem`,
+`.r`, `.w`) for selected systemd units or cgroup v2 paths
+(docs/METRICS.md, "Linux container and cgroup v2 quotas"). Off unless `units`,
+`paths`, or `auto_top` is set; a change takes a restart.
+
+```toml
+[cgroups]
+units = ["postgresql", "caddy.service"]   # systemd unit names (resolved under /sys/fs/cgroup)
+paths = ["/docker/0123456789ab"]          # explicit cgroup v2 relative paths
+auto_top = 0                              # also discover up to N busiest units/containers (0..=32)
+every = "10s"                             # sampling interval (2s to 5m; sparse storage)
+```
+
+## `[top_procs]`
+
+Periodic recorded top-process snapshots (`bedside top`; docs/METRICS.md,
+"Processes"). Enabled by default with bounded compact storage under
+`<data_dir>/top_procs/YYYY-MM-DD.tsv`. Setting `enabled = false` or
+`retention = "0"` disables recording with zero overhead.
+
+```toml
+[top_procs]
+enabled = true        # record periodic top-process snapshots
+every = "60s"         # sampling interval (10s to 1h)
+top_n = 8             # max processes per snapshot (1..=32)
+retention = "7d"      # how long daily snapshot files are kept ("0" disables)
+budget = "32MiB"      # max total size of top_procs/ ("off" for unlimited)
+```
+
 ## `[thresholds]`
 
 `summary`'s "% of time above". Keys are series names or globs; an exact

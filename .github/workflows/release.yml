@@ -139,6 +139,7 @@ jobs:
             install -m 0755 "target/$TARGET/release/bedside" "dist/$name/bedside"
             if [[ "$TARGET" == *linux* ]]; then
               install -m 0755 "target/$TARGET/release/bedside-rapl" "dist/$name/bedside-rapl"
+              install -m 0755 "target/$TARGET/release/bedside-smart" "dist/$name/bedside-smart"
             fi
             tar -C dist -czf "dist/$name.tar.gz" "$name"
             tar -tzvf "dist/$name.tar.gz"
@@ -161,6 +162,7 @@ jobs:
           root=$PWD/pkgroot
           install -Dm 0755 "target/$TARGET/release/bedside" "$root/usr/bin/bedside"
           install -Dm 0755 "target/$TARGET/release/bedside-rapl" "$root/usr/bin/bedside-rapl"
+          install -Dm 0755 "target/$TARGET/release/bedside-smart" "$root/usr/bin/bedside-smart"
           install -Dm 0644 README.md "$root/usr/share/doc/bedside/README.md"
           install -Dm 0644 INSTALL.md "$root/usr/share/doc/bedside/INSTALL.md"
           install -Dm 0644 LICENSE "$root/usr/share/licenses/bedside/LICENSE"
@@ -203,6 +205,7 @@ jobs:
           %files
           /usr/bin/bedside
           /usr/bin/bedside-rapl
+          /usr/bin/bedside-smart
           /usr/lib/systemd/user/bedside.service
           %doc /usr/share/doc/bedside
           %license /usr/share/licenses/bedside/LICENSE
@@ -256,6 +259,7 @@ jobs:
             install -m 0755 "$rel/bedside" "dist/$name/bedside"
             if [[ "$TARGET" == *linux* ]]; then
               install -m 0755 "$rel/bedside-rapl" "dist/$name/bedside-rapl"
+              install -m 0755 "$rel/bedside-smart" "dist/$name/bedside-smart"
             fi
             tar -C dist -czf "dist/$name.tar.gz" "$name"
             tar -tzvf "dist/$name.tar.gz"

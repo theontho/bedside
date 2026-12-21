@@ -2719,3 +2719,133 @@ fn graph_hover_all_sparklines_core_temp_gpu_vram_ticker_and_proc_detail() {
     assert!(st.on_keys(b"\r"));
     assert_eq!(st.hover, None);
 }
+
+#[test]
+fn disk_box_shows_smart_zfs_and_md_health() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    let mut names = st.dir.names.clone();
+    let mut vals = st.dir.vals.clone();
+    let mut scales = st.dir.scales.clone();
+    for (k, v) in [("d.nvme0.health", 0), ("d.nvme0.wear", 8), ("d.sda.health", 1), ("d.sda.err", 3)] {
+        names.push(k.into());
+        vals.push(v);
+        scales.push(1);
+    }
+    st.dir.set_all(names.iter().zip(scales.iter()).map(|(n, &s)| (n.as_str(), s)));
+    st.dir.vals = vals;
+    st.tracks.sync(&st.dir.names);
+    let base_info = st.info.as_str().to_string();
+    st.info.set(
+        format!(
+            "{base_info}smart.nvme0=ok\n\
+             smart.sda=warn(0x04)\n\
+             zfs.tank=DEGRADED\n\
+             md.md0=raid1 2/2 clean\n\
+             note.smart=smartctl failed\n"
+        )
+        .as_bytes(),
+    );
+    let mut s = Screen::default();
+    s.resize(140, 42);
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let txt = screen_lines(&s).join("\n");
+    assert!(txt.contains("ok 8%w"), "expected NVMe SMART badge via nvme0n1 -> nvme0:\n{txt}");
+    assert!(txt.contains("SMART WARN"), "expected SMART WARN badge on sda:\n{txt}");
+    assert!(txt.contains("ZFS tank:DEGRADED") && txt.contains("md md0:raid1 2/2 clean"), "expected unshown pool/md health summary:\n{txt}");
+
+    st.info.set(format!("{base_info}smart.nvme0=ok\nsmart.sda=warn(0x04)\nzfs.root=ONLINE\nzfs.tank=DEGRADED\n").as_bytes());
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let txt2 = screen_lines(&s).join("\n");
+    assert!(txt2.contains("ZFS ONLINE"), "expected ZFS ONLINE badge:\n{txt2}");
+}
+
+#[test]
+fn proc_box_renders_recorded_top_history_cgroups_and_drive_sensors() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    fake_panels(&mut st);
+    let mut names = st.dir.names.clone();
+    let mut vals = st.dir.vals.clone();
+    let mut scales = st.dir.scales.clone();
+    for (k, v, sc) in [("cg.docker.cpu", 420, 10), ("cg.docker.mem", 512, 1), ("cg.docker.r", 2, 1), ("cg.docker.w", 1, 1)] {
+        names.push(k.into());
+        vals.push(v);
+        scales.push(sc);
+    }
+    st.dir.set_all(names.iter().zip(scales.iter()).map(|(n, &s)| (n.as_str(), s)));
+    st.dir.vals = vals;
+    st.tracks.sync(&st.dir.names);
+    let dir = &st.dir;
+    st.tracks.push(&|n| dir.get(n));
+    let cur = st.info.as_str().to_string();
+    st.info.set(format!("{cur}caps=top-procs\ncg.docker=/system.slice/docker.service\n").as_bytes());
+    let sens = "t=1\n\ndrives\tnvme0 Power on\th\t6761\ndrives\tzfs tank\t\tDEGRADED\ncpu\tk10temp Tctl\tC\t71.50\t95\n";
+    st.pv.on_sensors(sens.as_bytes());
+
+    let mut s = Screen::default();
+    s.resize(140, 42);
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let live_txt = screen_lines(&s).join("\n");
+    assert!(
+        live_txt.contains("Units") && live_txt.contains("6761h") && live_txt.contains("DEGRADED"),
+        "expected Units tag, hours unit, and DEGRADED status:\n{live_txt}"
+    );
+
+    // `U` toggles cgroup unit history view; Esc exits it.
+    assert!(st.on_keys(b"U"));
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let cg_txt = screen_lines(&s).join("\n");
+    assert!(cg_txt.contains("units") && cg_txt.contains("docker") && cg_txt.contains("42.0"), "expected cgroup unit view:\n{cg_txt}");
+    assert!(st.on_esc());
+    assert!(!st.pv.units_mode);
+
+    // Recorded top history in zoom mode (`-` -> 1h) with GPU sort (`V`) and exact snapshot hover.
+    st.top_hist = vec![
+        crate::proto::top_procs::TopSnapshot::new(
+            1_700_000_000,
+            vec![
+                crate::proto::top_procs::TopProc::new(2001, "alice", "train.py")
+                    .with_cpu(185.0)
+                    .with_mem(4 * 1024 * 1024 * 1024)
+                    .with_rd(512 * 1024)
+                    .with_gpu(94.0)
+                    .with_gpu_mem(12_000 * 1024 * 1024),
+            ],
+        ),
+        crate::proto::top_procs::TopSnapshot::new(
+            1_700_000_060,
+            vec![crate::proto::top_procs::TopProc::new(2002, "alice", "rsync").with_cpu(32.0).with_mem(512 * 1024 * 1024).with_rd(4096 * 1024)],
+        ),
+    ];
+    st.z.start = 1_700_000_000;
+    st.z.end = 1_700_000_060;
+    st.z.n = 60;
+    st.mode = Mode::H1;
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let hist_txt = screen_lines(&s).join("\n");
+    assert!(hist_txt.contains("hist 1h (2)") && hist_txt.contains("train.py"), "expected aggregated top history:\n{hist_txt}");
+
+    assert!(st.on_keys(b"V"));
+    assert_eq!(st.pv.hist_sort, 3);
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let gpu_txt = screen_lines(&s).join("\n");
+    assert!(gpu_txt.contains("Gpu%") && gpu_txt.contains("94.0"), "expected GPU sort columns in top history:\n{gpu_txt}");
+
+    st.hover = Some(crate::tui::input::GraphHover { kind: GraphKind::Cpu, col: 0 });
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let hov_txt = screen_lines(&s).join("\n");
+    let tm0 = sys::local_tm(1_700_000_000);
+    let clock0 = format!("{:02}:{:02}", tm0.hour, tm0.min);
+    assert!(
+        hov_txt.contains(&format!("hist {clock0}")) && hov_txt.contains("train.py") && !hov_txt.contains("rsync"),
+        "expected single hovered snapshot:\n{hov_txt}"
+    );
+}

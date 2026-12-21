@@ -67,8 +67,8 @@ for h in "$@"; do
   fi
   sys=$(ssh -o BatchMode=yes "$h" 'uname -sm')
   case $sys in
-    "Linux x86_64") dir=$(linux_bin x86_64-unknown-linux-gnu); files="bedside bedside-rapl" ;;
-    "Linux aarch64") dir=$(linux_bin aarch64-unknown-linux-gnu); files="bedside bedside-rapl" ;;
+    "Linux x86_64") dir=$(linux_bin x86_64-unknown-linux-gnu); files="bedside bedside-rapl bedside-smart" ;;
+    "Linux aarch64") dir=$(linux_bin aarch64-unknown-linux-gnu); files="bedside bedside-rapl bedside-smart" ;;
     Darwin*)
       [ -n "$build" ] && (cd "$here" && cargo build -q --locked --release)
       dir=$here/target/release
@@ -90,25 +90,47 @@ as_root() {
   sudo -n "$@" 2> /dev/null && return 0
   command -v sudo-session > /dev/null && sudo-session status > /dev/null 2>&1 && sudo-session run -- "$@"
 }
-# an unchanged helper keeps its file, and with it its capability
-if [ -f bedside-rapl.new ] && [ -e bedside-rapl ] && cmp -s bedside-rapl.new bedside-rapl; then
-  rm -f bedside-rapl.new
-fi
-cap=
-if [ -f bedside-rapl.new ] && [ -e bedside-rapl ] && command -v getcap > /dev/null && getcap bedside-rapl | grep -q cap_dac_read_search; then
-  cap=1
-fi
-for f in bedside bedside-rapl; do
-  [ -f "$f.new" ] && chmod 0755 "$f.new" && mv -f "$f.new" "$f"
-done
-if [ -n "$cap" ]; then
-  set_cap="setcap cap_dac_read_search=ep $HOME/.local/bin/bedside-rapl"
-  if as_root $set_cap; then
-    echo "  bedside-rapl: capability restored"
-  else
-    # the daemon looks for the helper again every minute (#97)
-    echo "  bedside-rapl: for CPU power run there: sudo $set_cap (picked up within a minute)"
+has_all_caps() {
+  out=$(getcap "$1" 2> /dev/null) || return 1
+  [ -n "$out" ] || return 1
+  old_ifs=$IFS
+  IFS=,
+  for c in $2; do
+    case "$out" in
+      *"$c"*) ;;
+      *) IFS=$old_ifs; return 1 ;;
+    esac
+  done
+  IFS=$old_ifs
+  return 0
+}
+restore_helper() {
+  hname=$1
+  cap_name=$2
+  label=$3
+  if [ -f "$hname.new" ] && [ -e "$hname" ] && cmp -s "$hname.new" "$hname"; then
+    rm -f "$hname.new"
   fi
+  had=
+  if [ -f "$hname.new" ] && [ -e "$hname" ] && command -v getcap > /dev/null && has_all_caps "$hname" "$cap_name"; then
+    had=1
+  fi
+  if [ -f "$hname.new" ]; then
+    chmod 0755 "$hname.new" && mv -f "$hname.new" "$hname"
+  fi
+  if [ -n "$had" ]; then
+    set_cap="setcap $cap_name=ep $HOME/.local/bin/$hname"
+    if as_root $set_cap; then
+      echo "  $hname: capability restored"
+    else
+      echo "  $hname: for $label run there: sudo $set_cap"
+    fi
+  fi
+}
+restore_helper bedside-rapl cap_dac_read_search "CPU power"
+restore_helper bedside-smart cap_dac_read_search,cap_sys_rawio,cap_sys_admin "drive SMART"
+if [ -f bedside.new ]; then
+  chmod 0755 bedside.new && mv -f bedside.new bedside
 fi
 ./bedside service enable > /dev/null
 helper=/Library/LaunchDaemons/com.theontho.bedside-helper.plist

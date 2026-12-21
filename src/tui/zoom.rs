@@ -81,6 +81,9 @@ impl<'c> State<'c> {
         if self.info.get("caps").is_some_and(|c| c.split(',').any(|c| c.trim() == proto::info::CAP_MARKS)) {
             proto::marks::request_frame(&mut b, end - span, end);
         }
+        if self.info.get("caps").is_some_and(|c| c.split(',').any(|c| c.trim() == proto::info::CAP_TOP_PROCS)) {
+            proto::top_procs::request_frame(&mut b, end - span, end);
+        }
         // the answer arrives through drain_frames -> on_result
         if let Some(cn) = self.conn.as_mut() {
             let _ = cn.send(&b);

@@ -26,7 +26,15 @@ every 30 s):
   time (`rio`, `wio`, `await`) every 30 s; space per filesystem
   (`fs.<label>.used/avail/size`, one entry per device, ZFS pool or APFS
   container, with the disks underneath it) and its inodes
-  (`iused`, `itotal`) where their number is fixed.
+  (`iused`, `itotal`) where their number is fixed; storage health every
+  60 s for ZFS pools (`zfs.<pool>.state`) and mdraid arrays
+  (`md.<name>.state`, `md.<name>.degraded`) from `/proc`, plus unprivileged
+  NVMe controller state (`d.<dev>.health`) from `/sys/class/nvme`; and
+  NVMe/SATA SMART health, wear, available spare, power-on hours and media
+  errors (`d.<dev>.health`, `.wear`, `.spare`, `.err`) every 5 minutes for
+  NVMe/SSD or every 30 minutes for rotational SATA drives, read directly
+  when permitted or via the
+  [bedside-smart helper](../INSTALL.md#disk-smart-health-on-linux-optional).
 - Network: rates and totals since boot of the physical interfaces, with
   packets, errors and drops every 30 s, and TCP connections, opens and
   retransmissions for the whole machine. [Tunnels and virtual
@@ -61,7 +69,9 @@ every 30 s):
   (`p.pkg`) and DRAM (`p.dram`) readings. Fixture tests cover multi-socket
   summation, multiple child zones (`core` + `dram`), `psys`, `amd_energy`/`zenergy`,
   and legacy 4-field helpers.
-- Process count.
+- Process count, and opt-in Linux cgroup v2 / systemd unit historical series
+  (`cg.<label>.cpu`, `.mem`, `.r`, `.w`) when `[cgroups]` is configured
+  (docs/CONFIG.md).
 - Every hwmon sensor (temperatures, fans, voltages, currents, power) for the
   sensors box; chassis fans (`fan.N`), the hottest motherboard sensor
   (`t.board`) and battery power (`batt.w`) are also stored.
@@ -84,7 +94,9 @@ every 30 s):
   fallback loaded via `dlopen` / Objective-C runtime when the helper is not
   installed (no sudo or Location Services required).
 - Every physical disk, including external drives attached later (looked
-  for every 60 s); disk images are skipped.
+  for every 60 s); disk images are skipped; plus unprivileged internal NVMe
+  SMART health, wear, spare, power-on hours and media errors every 5 minutes
+  via `IOKit` `NVMeSMARTLib.plugin`.
 - From IOReport: CPU, GPU, ANE and DRAM power, GPU utilization, and Apple
   Silicon CPU/GPU clock frequencies (`cpu.mhz`, `m0.clk`) mapped from
   DVFS state residency via `pmgr` `voltage-states*` tables.
@@ -122,8 +134,11 @@ Server 2016 and newer, which is what Rust supports):
   every 5 s, when reported by the drive), space per fixed drive and per volume
   mounted in a folder, and network rates and totals for Ethernet, Wi-Fi,
   mobile broadband, Tailscale and [other VPN](#network-interfaces) adapters.
-  A disk on USB, FireWire or an SD slot is opened for each reading, so that
-  it can be removed safely.
+  An external disk on USB, FireWire or an SD slot is opened for each reading,
+  so that it can be removed safely; fixed NVMe drives also report SMART health,
+  wear, spare, power-on hours and media errors every 5 minutes via
+  `IOCTL_STORAGE_QUERY_PROPERTY` protocol-specific log queries without
+  administrator rights.
 - Wi-Fi signal strength (`wifi.rssi`) and link rate (`wifi.rate`) every 10 s
   via dynamically loaded `wlanapi.dll` (using the location-free
   `wlan_intf_opcode_realtime_connection_quality` path on Windows 11 24H2+,
@@ -149,10 +164,15 @@ Server 2016 and newer, which is what Rust supports):
 - No CPU or chassis temperatures, fans or CPU power: Windows exposes them
   only to a kernel driver or to WMI with administrator rights.
 
-**Processes** (all three, on request only): the process box asks the daemon for
-the top processes by CPU, memory, disk I/O, network (macOS) or energy; the
-daemon reads them only while some client is asking (10 s after the last
-request) and stores nothing. What each system can measure without root:
+**Processes** (all three, live on request and periodic recorded snapshots): the
+interactive process box asks the daemon for live top processes by CPU, memory,
+disk I/O, network (macOS) or energy (`p` → `P`, read only while a client asks).
+In addition, `[top_procs]` (on by default in [docs/CONFIG.md](CONFIG.md))
+records compact periodic top-process snapshots (`every = "60s"`, `top_n = 8`,
+retaining `(pid, user, name, cpu%, mem, rd/wr, gpu%, gpu_mem)` without command
+lines or environment variables) for `bedside top --at ...` / `--since ...`
+retrospective queries (`~4–5 MiB/week` on disk). What each system can measure
+without root:
 
 | sort key | Linux | macOS | Windows |
 |----------|-------|-------|---------|
@@ -286,6 +306,12 @@ limits:
   reflect the container's cgroup v2 quota and usage. Likewise, a finite
   `memory.swap.max` (`0` when container swap is disabled) caps `swap.total`
   and `swap.used`. Unlimited (`max`) falls back to `/proc/meminfo`.
+- **Per-unit / per-cgroup history (`[cgroups]`)**: Opt-in tracking of selected
+  systemd units (`units`), explicit cgroup v2 paths (`paths`), or the busiest
+  slices/containers (`auto_top`) under `[cgroups]` in [docs/CONFIG.md](CONFIG.md).
+  Records `cg.<label>.cpu` (% of one CPU core), `cg.<label>.mem` (MiB), and
+  `cg.<label>.r` / `cg.<label>.w` (KiB/s) sparsely at `[cgroups] every`
+  (default 10 s), capped at 32 cgroups with zero overhead when unconfigured.
 - **CPU** (`cpu.max`, `cpuset.cpus.effective`, `cpu.stat`): When the tightest
   effective CPU limit (`min(quota / period, cpuset_cpus)`) is strictly below
   the host's logical CPU count, `cpu`, `cpu.usr`, and `cpu.sys` are computed

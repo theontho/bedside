@@ -47,6 +47,11 @@ pub const CAP_MARKS: &str = "marks";
 /// whose name holds a text ([`crate::procs::request_named_frame`]).
 pub const CAP_PROC_NAME: &str = "procs-name";
 
+/// In `caps` ([`Info::caps`]): the daemon records periodic top-process
+/// snapshots and serves [`crate::req::TOP_PROCS`] (`j` → `J`;
+/// [`crate::top_procs`]).
+pub const CAP_TOP_PROCS: &str = "top-procs";
+
 /// A parsed info answer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Info {
@@ -240,6 +245,12 @@ impl Info {
     /// [`crate::marks`]): `caps` has [`CAP_MARKS`].
     pub fn serves_marks(&self) -> bool {
         self.has_cap(CAP_MARKS)
+    }
+
+    /// The daemon records periodic top-process snapshots (`j` → `J`;
+    /// [`crate::top_procs`]): `caps` has [`CAP_TOP_PROCS`].
+    pub fn serves_top_procs(&self) -> bool {
+        self.has_cap(CAP_TOP_PROCS)
     }
 
     /// The raw sampling interval (`interval`) as a [`Duration`]: how often

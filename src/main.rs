@@ -53,6 +53,7 @@ mod sys;
 mod textfmt;
 mod timeutil;
 mod toml;
+mod top_procs;
 #[cfg(feature = "tui")]
 mod tui;
 mod tz;
@@ -101,6 +102,9 @@ usage: bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (default); -
        bedside marks [--since 7d] [--until T] [--json] [--tz ZONE]
                                                        those notes, and the boots, suspends and
                                                        daemon starts
+       bedside top [--at T | --since 1h] [--until T] [--sort cpu|mem|disk|gpu] [-n 10]
+              [--json] [--tz ZONE]                     recorded top processes at a past time or
+                                                       over a range
        bedside export --since 2h [--until T] [--step S] [--metrics a,b] [--wall] [--tz ZONE]
               [--csv | --json | --ndjson]              the recorded series (CSV unless asked)
        bedside export --prom [--metrics a,b] [--wall]     the newest values as Prometheus text
@@ -227,6 +231,7 @@ const OPTIONS: &[(&str, Val)] = &[
     ("--system", Val::Flag),
     ("--windows-service", Val::Flag),
     ("--target", Val::Text("SIZE|auto|off")),
+    ("--sort", Val::Text("KEY")),
     ("--from", Val::Text("PATH")),
     ("--theme", Val::Text("NAME")),
     ("--sleep-ms", Val::Num("MS", 0, 3_600_000)),
@@ -271,6 +276,7 @@ const COMMANDS: &[Cmd] = &[
     cmd("ports", true, &["--json", "--env"], 0),
     cmd("mark", false, &[], 1),
     cmd("marks", true, &["--since", "--until", "--json", "--tz"], 0),
+    cmd("top", true, &["--at", "--since", "--until", "--sort", "-n", "--json", "--tz"], 0),
     cmd("export", true, &["--interval", "--since", "--until", "--step", "--metrics", "--wall", "--csv", "--json", "--ndjson", "--prom", "--tz"], 0),
     cmd("fsck", false, &["--repair"], 0),
     cmd("connect", false, &["--stdio"], 0),
@@ -610,7 +616,7 @@ fn main() {
         }
     }
     // the zone days and times are shown in (`--tz`, else the config's `tz`)
-    if matches!(cmd, "tui" | "summary" | "export" | "marks") {
+    if matches!(cmd, "tui" | "summary" | "export" | "marks" | "top") {
         let spec = args.opt("--tz").unwrap_or(&cfg.tz);
         match tz::View::parse(spec) {
             Ok(v) => tz::set_view(v),
@@ -716,6 +722,10 @@ fn main() {
         "ports" => report::ports(&cfg, host, args.flag("--json"), args.opt("--env")),
         "mark" => report::add_mark(&cfg, pos.get(1).map(String::as_str)),
         "marks" => report::marks(&cfg, host, args.opt("--since"), args.opt("--until"), args.flag("--json")),
+        "top" => {
+            let n = args.opt("-n").and_then(|v| v.parse::<usize>().ok()).unwrap_or(10);
+            report::top(&cfg, host, args.opt("--at"), args.opt("--since"), args.opt("--until"), args.opt("--sort"), n, args.flag("--json"))
+        }
         "export" => {
             let format = if args.flag("--json") {
                 report::Format::Json
@@ -879,6 +889,8 @@ mod tests {
             "export --socket S --metrics cpu --csv --since 5m",
             "mark upgraded",
             "marks --since 24h --json --host nas",
+            "top --at 03:00",
+            "top --since 6h --sort gpu --json",
             "fsck",
             "fsck --repair",
             "connect --stdio",

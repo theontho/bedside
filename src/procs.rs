@@ -1823,6 +1823,165 @@ impl Scanner {
         (start, hit)
     }
 
+    /// Select top CPU, GPU, and memory processes from the latest scan
+    /// without reading command-line args or spawning external helpers.
+    pub fn snapshot_top(&mut self, max_rows: usize, now_ns: u64) -> Vec<crate::proto::top_procs::TopProc> {
+        #[cfg(target_os = "linux")]
+        if let Some(drm) = &mut self.drm {
+            for p in &mut self.list {
+                if p.mem.is_none_or(|m| m == 0) {
+                    continue;
+                }
+                let start = self.prev.get(&p.pid).map_or(0, |v| v.start);
+                if let Some(g) = drm.sample_pid_once(p.pid, start, now_ns, self.scan_gen) {
+                    let mut merged = crate::procgpu::PidGpu { gpu: p.gpu, vram: p.gpu_mem };
+                    merged.merge(g);
+                    p.gpu = merged.gpu;
+                    p.gpu_mem = merged.vram;
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = now_ns;
+
+        let cap = max_rows.clamp(1, crate::proto::top_procs::MAX_ROWS_PER_SNAPSHOT);
+        let mut chosen: Vec<usize> = Vec::with_capacity(cap);
+        fn push_unique(chosen: &mut Vec<usize>, cap: usize, idx: usize) {
+            if chosen.len() < cap && !chosen.contains(&idx) {
+                chosen.push(idx);
+            }
+        }
+
+        let cpu_quota = cap.div_ceil(2);
+        let mut by_cpu: Vec<usize> = (0..self.list.len()).filter(|&i| self.list[i].cpu.is_some_and(|c| c > 0.1)).collect();
+        by_cpu.sort_by(|&a, &b| self.list[b].cpu.unwrap_or(0.0).total_cmp(&self.list[a].cpu.unwrap_or(0.0)));
+        for &i in by_cpu.iter().take(cpu_quota) {
+            push_unique(&mut chosen, cap, i);
+        }
+
+        let mut by_gpu: Vec<usize> =
+            (0..self.list.len()).filter(|&i| self.list[i].gpu.is_some_and(|g| g > 0.5) || self.list[i].gpu_mem.is_some_and(|m| m > 0)).collect();
+        by_gpu.sort_by(|&a, &b| {
+            self.list[b]
+                .gpu
+                .unwrap_or(0.0)
+                .total_cmp(&self.list[a].gpu.unwrap_or(0.0))
+                .then_with(|| self.list[b].gpu_mem.unwrap_or(0).cmp(&self.list[a].gpu_mem.unwrap_or(0)))
+        });
+        for &i in by_gpu.iter().take(2) {
+            push_unique(&mut chosen, cap, i);
+        }
+
+        let disk_quota = if cap >= 3 { (cap / 4).clamp(1, 2) } else { 0 };
+        if disk_quota > 0 {
+            let disk_of = |i: usize| self.list[i].rd.unwrap_or(0.0) + self.list[i].wr.unwrap_or(0.0);
+            let mut by_disk: Vec<usize> = (0..self.list.len()).filter(|&i| disk_of(i) > 0.0).collect();
+            by_disk.sort_by(|&a, &b| disk_of(b).total_cmp(&disk_of(a)));
+            for &i in by_disk.iter().take(disk_quota) {
+                push_unique(&mut chosen, cap, i);
+            }
+        }
+
+        for i in top_n(&self.list, Key::Mem, cap) {
+            if chosen.len() >= cap {
+                break;
+            }
+            if self.list[i].mem.is_some_and(|m| m > 0) {
+                push_unique(&mut chosen, cap, i);
+            }
+        }
+        if chosen.len() < cap {
+            for i in top_n(&self.list, Key::Cpu, cap) {
+                push_unique(&mut chosen, cap, i);
+            }
+        }
+        if chosen.len() < cap {
+            for i in top_n(&self.list, Key::Mem, cap) {
+                push_unique(&mut chosen, cap, i);
+            }
+        }
+
+        let mut out = Vec::with_capacity(chosen.len());
+        for &i in &chosen {
+            let pid = self.list[i].pid;
+            let (start, hit) = self.meta_hit(i, false);
+            let mut user = if hit { self.meta[&pid].user.clone() } else { String::new() };
+            #[cfg(target_os = "macos")]
+            if hit && self.list[i].name.is_empty() && !self.meta[&pid].name.is_empty() {
+                self.list[i].set_name(self.meta[&pid].name.as_bytes());
+            }
+            if !hit {
+                #[cfg(target_os = "linux")]
+                {
+                    let mut pbuf = [0u8; 12];
+                    let pbytes = fmt_pid_bytes(&mut pbuf, pid);
+                    let mut sb = [0u8; 2048];
+                    if let Some(k) = self.proc_raw().and_then(|fd| read_at_parts(fd, pbytes, b"/status", &mut sb))
+                        && let Some(uid) = parse_status_uid(&sb[..k])
+                    {
+                        user = self.users.name(uid).to_string();
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let m = mac_meta(pid, None);
+                    if !m.name.is_empty() {
+                        self.list[i].name = m.name;
+                    }
+                    if let Some((uid, ppid, state)) = m.ids {
+                        user = self.users.name(uid).to_string();
+                        self.list[i].ppid = ppid;
+                        self.list[i].state = state;
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    user = crate::win::procs::user_of(pid as u32).unwrap_or_default();
+                }
+                if start != 0 {
+                    self.meta.insert(
+                        pid,
+                        ProcMeta {
+                            start,
+                            epoch: self.scan_gen,
+                            ppid: self.list[i].ppid,
+                            state: self.list[i].state,
+                            name: self.list[i].name.clone(),
+                            user: user.clone(),
+                            args: None,
+                            cgroup: None,
+                        },
+                    );
+                }
+            }
+
+            let p = &self.list[i];
+            let mut tp = crate::proto::top_procs::TopProc::new(p.pid, &user, &p.name);
+            tp.cpu = p.cpu.filter(|v| v.is_finite() && *v >= 0.0);
+            tp.mem = p.mem;
+            tp.rd = p.rd.filter(|v| v.is_finite() && *v >= 0.0).map(|v| v.round() as u64);
+            tp.wr = p.wr.filter(|v| v.is_finite() && *v >= 0.0).map(|v| v.round() as u64);
+            tp.gpu = p.gpu.filter(|v| v.is_finite() && *v >= 0.0);
+            tp.gpu_mem = p.gpu_mem;
+            out.push(tp);
+        }
+
+        out.sort_by(|a, b| {
+            b.cpu
+                .unwrap_or(0.0)
+                .total_cmp(&a.cpu.unwrap_or(0.0))
+                .then_with(|| b.gpu.unwrap_or(0.0).total_cmp(&a.gpu.unwrap_or(0.0)))
+                .then_with(|| b.mem.unwrap_or(0).cmp(&a.mem.unwrap_or(0)))
+        });
+        out
+    }
+
+    /// Close cached `/proc` file descriptors while retaining `prev` counters.
+    pub fn release_fds(&mut self) {
+        Self::close_fds(&mut self.prev, &mut self.open_fds);
+        Self::close_fds(&mut self.next, &mut self.open_fds);
+    }
+
     /// Answer: header, then the top `o.n` rows for `o.key`.
     pub fn write(&mut self, out: &mut String, o: Opts) {
         self.write_pids(out, o, &[]);
@@ -3728,5 +3887,41 @@ mod tests {
         assert!(s.apps.due(t_idle));
         s.tick_ledger(t_idle);
         assert!(!s.apps.due(t_idle), "idle tick_ledger should sweep immediately");
+    }
+
+    #[test]
+    fn snapshot_top_selects_unique_union_of_cpu_gpu_and_mem() {
+        let mut s = Scanner::new();
+        s.list = vec![
+            Proc { pid: 10, name: "train".into(), cpu: Some(150.0), mem: Some(200 << 20), gpu: Some(90.0), gpu_mem: Some(4 << 30), ..Default::default() },
+            Proc { pid: 20, name: "postgres".into(), cpu: Some(5.0), mem: Some(8 << 30), ..Default::default() },
+            Proc { pid: 30, name: "render".into(), cpu: Some(12.0), mem: Some(100 << 20), gpu: Some(45.0), ..Default::default() },
+            Proc { pid: 40, name: "worker".into(), cpu: Some(95.0), mem: Some(50 << 20), ..Default::default() },
+            Proc { pid: 50, name: "idle".into(), cpu: Some(0.0), mem: Some(10 << 20), ..Default::default() },
+        ];
+        let snap = s.snapshot_top(3, 1_000_000_000);
+        assert_eq!(snap.len(), 3);
+        let pids: Vec<i32> = snap.iter().map(|p| p.pid).collect();
+        // Top CPU: 10, 40; GPU adds 30 (since 10 already included). Unique count = 3.
+        assert!(pids.contains(&10));
+        assert!(pids.contains(&40));
+        assert!(pids.contains(&30));
+
+        let snap4 = s.snapshot_top(4, 1_000_000_000);
+        assert_eq!(snap4.len(), 4);
+        assert!(snap4.iter().any(|p| p.pid == 20));
+
+        // Disk-heavy process with low CPU & memory must still be captured within disk quota.
+        s.list.push(Proc {
+            pid: 60,
+            name: "rsync".into(),
+            cpu: Some(0.0),
+            mem: Some(1 << 20),
+            rd: Some((80 << 20) as f64),
+            wr: Some((40 << 20) as f64),
+            ..Default::default()
+        });
+        let snap_disk = s.snapshot_top(4, 1_000_000_000);
+        assert!(snap_disk.iter().any(|p| p.pid == 60), "disk-heavy process should be captured: {snap_disk:?}");
     }
 }

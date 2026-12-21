@@ -288,6 +288,7 @@ impl<'c> State<'c> {
         self.local = None;
         self.hist_oldest = None;
         self.marks.clear();
+        self.top_hist.clear();
         self.hist_asked = false;
         let mut b = Vec::with_capacity(16);
         proto::empty_frame(&mut b, proto::req::INFO);
@@ -634,6 +635,7 @@ impl<'c> State<'c> {
                 proto::resp::SENSORS => self.pv.on_sensors(&p),
                 proto::resp::CHANGES => self.on_changes(&p),
                 proto::resp::MARKS => self.marks = proto::marks::parse(&p).map(|m| m.marks).unwrap_or_default(),
+                proto::resp::TOP_PROCS => self.top_hist = proto::top_procs::parse(&p).map(|h| h.snapshots).unwrap_or_default(),
                 _ => {}
             }
         }

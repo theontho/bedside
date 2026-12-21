@@ -67,6 +67,7 @@ class Bedside < Formula
     bin.install "bedside"
     # releases made before the helper existed ship none
     bin.install "bedside-rapl" if OS.linux? && File.exist?("bedside-rapl")
+    bin.install "bedside-smart" if OS.linux? && File.exist?("bedside-smart")
     doc.install "README.md", "INSTALL.md"
   end
 
@@ -139,6 +140,7 @@ package() {
   install -Dm755 bedside "\$pkgdir/usr/bin/bedside"
   # releases made before the helper existed ship none
   if [ -e bedside-rapl ]; then install -Dm755 bedside-rapl "\$pkgdir/usr/bin/bedside-rapl"; fi
+  if [ -e bedside-smart ]; then install -Dm755 bedside-smart "\$pkgdir/usr/bin/bedside-smart"; fi
   install -Dm644 LICENSE "\$pkgdir/usr/share/licenses/\$pkgname/LICENSE"
   install -Dm644 README.md INSTALL.md -t "\$pkgdir/usr/share/doc/\$pkgname"
   sed 's|%h/.local/bin/bedside|/usr/bin/bedside|' contrib/bedside.service |

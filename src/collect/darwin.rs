@@ -172,6 +172,26 @@ unsafe extern "C" {
     pub fn CFBooleanGetValue(b: CFTypeRef) -> u8;
     pub fn CFStringCreateWithCString(alloc: *const c_void, s: *const c_char, enc: u32) -> CFTypeRef;
     pub fn CFStringGetCString(s: CFTypeRef, buf: *mut c_char, size: CFIndex, enc: u32) -> u8;
+    pub fn CFUUIDGetConstantUUIDWithBytes(
+        alloc: *const c_void,
+        b0: u8,
+        b1: u8,
+        b2: u8,
+        b3: u8,
+        b4: u8,
+        b5: u8,
+        b6: u8,
+        b7: u8,
+        b8: u8,
+        b9: u8,
+        b10: u8,
+        b11: u8,
+        b12: u8,
+        b13: u8,
+        b14: u8,
+        b15: u8,
+    ) -> CFTypeRef;
+    pub fn CFUUIDGetUUIDBytes(uuid: CFTypeRef) -> CFUUIDBytes;
     pub fn CFDictionaryGetValue(d: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
     pub fn CFDictionaryGetCount(d: CFTypeRef) -> CFIndex;
     pub fn CFDictionaryGetKeysAndValues(d: CFTypeRef, keys: *mut CFTypeRef, values: *mut CFTypeRef);
@@ -223,6 +243,139 @@ unsafe extern "C" {
         output: *mut c_void,
         out_size: *mut usize,
     ) -> kern_return_t;
+    pub fn IOCreatePlugInInterfaceForService(
+        service: io_object_t,
+        plugin_type: CFTypeRef,
+        interface_type: CFTypeRef,
+        the_interface: *mut *mut *mut IOCFPlugInInterface,
+        the_score: *mut i32,
+    ) -> kern_return_t;
+    pub fn IODestroyPlugInInterface(interface: *mut *mut IOCFPlugInInterface) -> kern_return_t;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CFUUIDBytes {
+    pub bytes: [u8; 16],
+}
+
+#[repr(C)]
+pub struct IOCFPlugInInterface {
+    pub _reserved: *mut c_void,
+    pub query_interface: unsafe extern "C" fn(*mut c_void, CFUUIDBytes, *mut *mut c_void) -> i32,
+    pub add_ref: unsafe extern "C" fn(*mut c_void) -> u32,
+    pub release: unsafe extern "C" fn(*mut c_void) -> u32,
+    pub version: u16,
+    pub revision: u16,
+}
+
+#[repr(C)]
+pub struct IONVMeSMARTInterface {
+    pub _reserved: *mut c_void,
+    pub query_interface: unsafe extern "C" fn(*mut c_void, CFUUIDBytes, *mut *mut c_void) -> i32,
+    pub add_ref: unsafe extern "C" fn(*mut c_void) -> u32,
+    pub release: unsafe extern "C" fn(*mut c_void) -> u32,
+    pub version: u16,
+    pub revision: u16,
+    pub smart_read_data: unsafe extern "C" fn(*mut c_void, *mut [u8; 512]) -> kern_return_t,
+}
+
+/// Read NVMe SMART / Health Information (Log Page `0x02`) from all internal
+/// NVMe block devices via IOKit `NVMeSMARTLib.plugin` (no root required).
+pub fn read_nvme_smart() -> Vec<super::smart_raw::SmartHealth> {
+    let mut out = Vec::new();
+    let mut iter: io_object_t = 0;
+    // SAFETY: literal class name; matching dict consumed; iter is a valid out-pointer.
+    if unsafe { IOServiceGetMatchingServices(0, IOServiceMatching(c"IOBlockStorageDevice".as_ptr()), &mut iter) } != 0 {
+        return out;
+    }
+    let k_capable = CfStr::new("NVMe SMART Capable");
+    let k_bsd = CfStr::new("BSD Name");
+    // SAFETY: constant UUID bytes from NVMeSMARTLibExternal.h and IOCFPlugIn.h.
+    let (user_client_id, plugin_iid, smart_iid) = unsafe {
+        (
+            CFUUIDGetConstantUUIDWithBytes(std::ptr::null(), 0xAA, 0x0F, 0xA6, 0xF9, 0xC2, 0xD6, 0x45, 0x7F, 0xB1, 0x0B, 0x59, 0xA1, 0x32, 0x53, 0x29, 0x2F),
+            CFUUIDGetConstantUUIDWithBytes(std::ptr::null(), 0xC2, 0x44, 0xE8, 0x58, 0x10, 0x9C, 0x11, 0xD4, 0x91, 0xD4, 0x00, 0x50, 0xE4, 0xC6, 0x42, 0x6F),
+            CFUUIDGetConstantUUIDWithBytes(std::ptr::null(), 0xCC, 0xD1, 0xDB, 0x19, 0xFD, 0x9A, 0x4D, 0xAF, 0xBF, 0x95, 0x12, 0x45, 0x4B, 0x23, 0x0A, 0xB6),
+        )
+    };
+    let mut idx = 0usize;
+    loop {
+        let obj = IOIteratorNext(iter);
+        if obj == 0 {
+            break;
+        }
+        // SAFETY: `obj` is a live registry entry and `k_capable` is a CFString.
+        let cap = unsafe { IORegistryEntryCreateCFProperty(obj, k_capable.ptr(), std::ptr::null(), 0) };
+        let is_smart = !cap.is_null() && unsafe { CFGetTypeID(cap) == CFBooleanGetTypeID() && CFBooleanGetValue(cap) != 0 };
+        if !cap.is_null() {
+            // SAFETY: `cap` was created by IORegistryEntryCreateCFProperty (+1).
+            unsafe { CFRelease(cap) };
+        }
+        if !is_smart {
+            IOObjectRelease(obj);
+            continue;
+        }
+        // SAFETY: `obj` is live and `k_bsd` is a CFString; opts=1 searches children for IOMedia.
+        let bsd_ref = unsafe { IORegistryEntrySearchCFProperty(obj, c"IOService".as_ptr(), k_bsd.ptr(), std::ptr::null(), 1) };
+        let dev = if !bsd_ref.is_null() {
+            let s = to_string(bsd_ref);
+            // SAFETY: `bsd_ref` was retained by SearchCFProperty (+1).
+            unsafe { CFRelease(bsd_ref) };
+            if s.is_empty() { format!("nvme{idx}") } else { s }
+        } else {
+            format!("nvme{idx}")
+        };
+        idx += 1;
+
+        let mut plugin: *mut *mut IOCFPlugInInterface = std::ptr::null_mut();
+        let mut score: i32 = 0;
+        // SAFETY: valid UUIDs and out-pointers for IOCreatePlugInInterfaceForService.
+        let kr = unsafe { IOCreatePlugInInterfaceForService(obj, user_client_id, plugin_iid, &mut plugin, &mut score) };
+        if kr == 0 && !plugin.is_null() {
+            let mut smart_raw: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `plugin` is a valid COM interface pointer returned above.
+            let hr = unsafe { ((*(*plugin)).query_interface)(plugin.cast(), CFUUIDGetUUIDBytes(smart_iid), &mut smart_raw) };
+            if hr == 0 && !smart_raw.is_null() {
+                let smart = smart_raw as *mut *mut IONVMeSMARTInterface;
+                let mut log = [0u8; 512];
+                // SAFETY: `smart` is a valid IONVMeSMARTInterface; `log` is 512 bytes.
+                if unsafe { ((*(*smart)).smart_read_data)(smart.cast(), &mut log) } == 0 {
+                    out.push(super::smart_raw::parse_nvme_smart_log(&dev, &log));
+                }
+                // SAFETY: balance QueryInterface's AddRef.
+                unsafe { ((*(*smart)).release)(smart.cast()) };
+            }
+            // SAFETY: release plugin created by IOCreatePlugInInterfaceForService.
+            unsafe { IODestroyPlugInInterface(plugin) };
+        }
+        IOObjectRelease(obj);
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    IOObjectRelease(iter);
+    out
+}
+
+struct CfStr(CFTypeRef);
+impl CfStr {
+    fn new(s: &str) -> Self {
+        let c = CString::new(s).unwrap();
+        // SAFETY: `c` is NUL-terminated UTF-8.
+        CfStr(unsafe { CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), UTF8) })
+    }
+    fn ptr(&self) -> CFTypeRef {
+        self.0
+    }
+}
+impl Drop for CfStr {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was created by CFStringCreateWithCString (+1).
+            unsafe { CFRelease(self.0) };
+        }
+    }
 }
 
 // ---------------------------------------------------------------- SMC
@@ -918,6 +1071,25 @@ impl CoreWlan {
             let noise = (self.msg_isize)(iface, self.sel_noise);
             let tx_rate = (self.msg_f64)(iface, self.sel_tx_rate);
             Some((power_on, associated, rssi, noise, tx_rate))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_nvme_smart_runs_and_returns_valid_data() {
+        let items = read_nvme_smart();
+        for item in &items {
+            assert!(!item.dev.is_empty(), "device name should be non-empty");
+            if let Some(spare) = item.avail_spare {
+                assert!(spare <= 100, "avail_spare out of range: {spare}");
+            }
+            if let Some(t) = item.temp_c {
+                assert!((-40..=150).contains(&t), "temp_c out of range: {t}");
+            }
         }
     }
 }

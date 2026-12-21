@@ -533,6 +533,22 @@ too. Every client that may read the history may read the marks. Daemons
 with `marks` in `caps` have them; subscribers with events get each new one
 as `ev=mark`.
 
+### Top process history (`j` → `J`)
+
+`j` takes `i64 start, i64 end` (Unix seconds, exclusive `[start, end)`),
+checked like a query's range (`BadRange`). `J` is text: a header (`t=<unix
+seconds>`, the daemon's clock; unknown keys are ignored), an empty line,
+then one tab-separated row per process entry in ascending timestamp order:
+
+```
+t  pid  user  name  cpu%  mem_bytes  rd_B/s  wr_B/s  gpu%  gpu_mem_bytes
+```
+
+`-` is an absent value, `user` and `name` omit control characters and are
+capped to 32 bytes each, and at most 2048 snapshots / 32 rows per snapshot
+are sent (`bedside_proto::top_procs`). Daemons with `[top_procs]` active
+advertise `top-procs` in `caps`.
+
 ### Events (`s` with flag 1 → `H`)
 
 Clients that would otherwise poll `t` for what changed subscribe with flag
@@ -848,7 +864,7 @@ battery  State  (empty unit)  charging        text value
 
 Groups: `cpu`, `gpu`, `soc`, `memory`, `drives`, `battery`, `fans`, `board`,
 `power`, `other`, `voltage`, `current`, `frequency` (clients sort unknown
-groups last). Units: `C`, `MHz`, `rpm`, `V`, `A`, `W`, `%`, `mAh`, `Wh`, `min`, `cycles`, `ago`
+groups last). Units: `C`, `MHz`, `rpm`, `V`, `A`, `W`, `%`, `mAh`, `Wh`, `min`, `cycles`, `h`, `ago`
 (seconds since an alarm was last seen, 0 while it is on), or empty for a
 text value. `max` is a meter's upper bound when known (critical
 temperature, fan maximum, design capacity, 100 for percentages).
@@ -878,6 +894,9 @@ Sources:
   since it started (the driver clears the firmware's since-boot bit at
   every poll, so the daemon's own memory is all there is).
   Read at most every 2 s (drive sensors every 10 s) while asked.
+  Where storage health is present, `drives` also includes ZFS pool status,
+  mdraid status, and SMART health, wear (`%`), spare (`%`), power-on time
+  (`h`) and media errors.
 - **macOS**: every SMC key `T*`, `P*`, `V*`, `I*` of a numeric type, found by
   enumerating the SMC once (about 0.4 s, at the first `n`), grouped by the
   key's prefix (`Tp`/`Te` P/E cores, `Tg` GPU, `Tm` memory, `Ts` SoC, `TB`
@@ -895,7 +914,8 @@ Sources:
   limits itself (the `thermal` series is its pressure level).
 - **Windows**: NVMe/storage drive temperatures from
   `IOCTL_STORAGE_QUERY_PROPERTY` (`StorageDeviceTemperatureProperty`, with
-  critical/over-temperature thresholds when reported), NVIDIA GPU
+  critical/over-temperature thresholds when reported), NVMe SMART health /
+  wear / spare / power-on hours / media errors in `drives`, NVIDIA GPU
   temperature, fan and power from NVML when `nvml.dll` is present, and
   battery details via unprivileged `IOCTL_BATTERY_QUERY_INFORMATION` /
   `IOCTL_BATTERY_QUERY_STATUS` (falling back to `GetSystemPowerStatus`).
@@ -1039,7 +1059,12 @@ as a generic error:
 | `boot` | `1795946074` | boot time, Unix seconds (uptime = sample time − boot) |
 | `addr.<if>` | `addr.eth0=192.168.1.5` | first IPv4 address of the interface when the host description was made |
 | `rapl` | `helper` | how CPU package power is read: `direct`, `helper` |
+| `cg.<label>` | `cg.postgresql=/system.slice/postgresql.service` | Linux: opt-in `[cgroups]` mapping from sanitized label to cgroup v2 relative path |
 | `note.rapl` | text | why CPU power is unavailable |
+| `zfs.<pool>` | `ONLINE` | Linux: ZFS pool state (`ONLINE`, `DEGRADED`, `FAULTED`, `OFFLINE`, `REMOVED`, `UNAVAIL`) |
+| `md.<name>` | `raid1 2/2 clean` | Linux: mdraid level, active/total disks, and state (`clean`, `degraded`, `syncing`, `inactive`) |
+| `smart.<dev>` | `ok` | drive SMART status (`ok`, or `warn(0xXX)` when critical warning / health fail is asserted) |
+| `note.smart` | text | Linux: why SMART health is unavailable without `bedside-smart` |
 | `note.power` | `IOReport unavailable` | macOS: why the `p.*` power series are missing |
 | `helper` | `1` | macOS: the root helper (`bedside macos-helper`) answers |
 | `nvml_paged_kib` | `18868` | NVML init memory paged out at start |
@@ -1048,7 +1073,7 @@ as a generic error:
 | `procs` | `cpu,mem,disk,energy` | the daemon answers `p`; the sort keys it supports |
 | `sensors` | `1` | the daemon answers `n` |
 | `storage_cfg` | `1` | the daemon answers `v` and `u` on its local socket (absent from daemons built without storage) |
-| `caps` | `changes,events,names,marks,procs-name` | protocol features beyond the requests of version 4, comma-separated, in any order: `events` (it pushes events, `s` with flag 1 → `H`: [Events](#events-s-with-flag-1--h)), `changes` (it answers `y`: [Changes](#changes-y--y)), `names` (it answers `r`), `marks` (it answers `m` and `w`: [Marks](#marks-m-and-w--m)), `procs-name` (a `p` request may look for a name: [By name](#by-name)). Later versions may add names; a client ignores those it does not know. Absent or without a name: the daemon has none of them |
+| `caps` | `changes,events,names,marks,procs-name,top-procs` | protocol features beyond the requests of version 4, comma-separated, in any order: `events` (it pushes events, `s` with flag 1 → `H`: [Events](#events-s-with-flag-1--h)), `changes` (it answers `y`: [Changes](#changes-y--y)), `names` (it answers `r`), `marks` (it answers `m` and `w`: [Marks](#marks-m-and-w--m)), `procs-name` (a `p` request may look for a name: [By name](#by-name)), `top-procs` (it records periodic top-process snapshots, `j` → `J`: [Top process history](#top-process-history-j--j)). Later versions may add names; a client ignores those it does not know. Absent or without a name: the daemon has none of them |
 | `storage` | `memory` | only from a daemon built without storage: it keeps its history in memory, and sends no `store.*` |
 | `history` | `3600` | with `storage=memory`: seconds of history it keeps |
 | `tz` | `Europe/Berlin` | the machine's time zone, its IANA name (absent when the machine names none, as with `TZ` set to a rule) |
@@ -1133,6 +1158,13 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `d.<d>.u` | % | 1 | busy time |
 | `d.<d>.rio`, `d.<d>.wio` | /s | 10 | Linux: read and write requests completed (30 s averages) |
 | `d.<d>.await` | ms | 100 | Linux: mean time a request took, queue included (30 s averages; missing when there was none) |
+| `d.<d>.health` | | 1 | drive health / controller state: `0` healthy (`live` / ok), non-zero unhealthy (SMART every 5 min NVMe/SSD, 30 min spinning HDD; Linux `/sys/class/nvme/*/state` every 60 s as fallback) |
+| `d.<d>.wear` | % | 1 | SMART percentage of rated endurance used (NVMe/SSD, SATA SSD attributes 231/233) |
+| `d.<d>.spare` | % | 1 | SMART available spare capacity remaining (NVMe) |
+| `d.<d>.err` | | 1 | SMART cumulative media/data-integrity errors (NVMe) or reallocated/pending/offline sectors (SATA) |
+| `zfs.<pool>.state` | | 1 | Linux ZFS pool state (`0` ONLINE, `1` DEGRADED, `2` FAULTED, `3` OFFLINE/REMOVED/UNAVAIL) |
+| `md.<name>.state` | | 1 | Linux mdraid state (`0` clean, `1` degraded, `2` syncing, `3` inactive) |
+| `md.<name>.degraded` | | 1 | Linux mdraid failed/missing member count |
 | `n.<if>.rx`, `n.<if>.tx` | KiB/s | 1 | 2 significant digits; physical interfaces, Tailscale and other tunnels, and on Linux bridges, bonds and VLANs. Tunnels other than Tailscale, and bridges, bonds and VLANs, are added once they are up and have carried traffic. Skipped: loopback, veth pairs, the taps of virtual machines. Inside a container its own end (`eth0`) is recorded as `ether` |
 | `n.<if>.rxpk`, `n.<if>.txpk` | /s | 100 | Linux, `ether` and `wifi`: packets (30 s averages) |
 | `n.<if>.rxerr`, `.txerr`, `.rxdrop`, `.txdrop` | /s | 100 | Linux, `ether` and `wifi`: errors and dropped packets (30 s averages) |
@@ -1183,6 +1215,9 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `wifi.rate` | Mb/s | 10 | Wi-Fi link rate (macOS: `macos-helper` when active, else unprivileged CoreWLAN fallback; Windows `wlanapi.dll` `ulTxRate`/`ulRxRate`, every 10 s) |
 | `thermal` | | 1 | macOS thermal pressure (0 nominal .. 4) |
 | `x.<name>` | | 100 | custom metrics: the numbers in the files of `[custom] dir`, every 10 s (docs/METRICS.md, "Custom metrics") |
+| `cg.<label>.cpu` | % | 10 | Linux `[cgroups]`: cgroup v2 CPU usage (% of one core, from `cpu.stat`), sparse every `[cgroups] every` |
+| `cg.<label>.mem` | MiB | 1 | Linux `[cgroups]`: cgroup v2 memory usage (`memory.current`), sparse every `[cgroups] every` |
+| `cg.<label>.r`, `cg.<label>.w` | KiB/s | 1 | Linux `[cgroups]`: cgroup v2 block read/write rate (`io.stat`), when readable, sparse every `[cgroups] every` |
 | `procs` | | 1 | every 30 s (Windows: every 5 s) |
 
 A series with a rate of its own is either repeated in every sample in
@@ -1222,3 +1257,17 @@ and falls back transparently to legacy 4-field parsing when talking to an older
 helper. Each counter wraps independently at its `max_energy_range_uj` before
 summing sockets or cores in the same domain (`p.pkg`, `p.core`, `p.dram`,
 `p.psys`).
+
+## bedside-smart helper protocol
+
+`bedside-smart` (installed with `cap_dac_read_search,cap_sys_rawio,cap_sys_admin=ep`) sets
+`PR_SET_NO_NEW_PRIVS`, discovers NVMe controllers under `/sys/class/nvme` and
+non-removable SATA devices under `/sys/block`, and talks over its stdin and
+stdout, one line each way (never accepting device paths from stdin):
+
+- `s\n` → `v1 <dev>:<health>:<crit_hex>:<wear>:<spare>:<hours>:<errors> ...\n`
+  for NVMe controllers and non-rotational SATA drives (`v1 -\n` when none),
+  where `health` is `1` (ok) or `0` (failing), `crit_hex` is the hexadecimal
+  NVMe critical-warning byte (`0` on SATA), and missing fields are `-`;
+- `S\n` → same format, also probing rotational SATA drives;
+- it exits at EOF.

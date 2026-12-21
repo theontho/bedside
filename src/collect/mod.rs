@@ -13,9 +13,12 @@
 //! }
 //! ```
 pub mod cgroup;
+pub mod cgroup_series;
 pub mod fs;
 pub mod netif;
 pub mod parse;
+pub mod smart_raw;
+pub mod storage_health;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
