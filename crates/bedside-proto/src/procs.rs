@@ -126,7 +126,7 @@ pub const MAX_PIDS: usize = 256;
 /// let mut b = Vec::new();
 /// procs::request_pids_frame(&mut b, SortKey::Cpu, 2, &[7, 300]).unwrap();
 /// assert_eq!(&b[4..], &[b'p', 0, 2, 0, 2, 0, 7, 0, 0, 0, 0x2c, 1, 0, 0]);
-/// assert_eq!(procs::decode_request(&b[5..]).unwrap(), (0, 2, vec![7, 300]));
+/// assert_eq!(procs::decode_request(&b[5..]).unwrap().pids, [7, 300]);
 /// ```
 pub fn request_pids_frame(b: &mut Vec<u8>, key: SortKey, n: u16, pids: &[u32]) -> Option<()> {
     use crate::codec::Put as _;
@@ -144,20 +144,57 @@ pub fn request_pids_frame(b: &mut Vec<u8>, key: SortKey, n: u16, pids: &[u32]) -
     Some(())
 }
 
-/// A `p` request's payload: the key byte (as sent; it may be one this
-/// version does not know), n and the pids (empty: every process).
-/// Corrupt: a payload that is not exactly those fields, or a list longer
-/// than [`MAX_PIDS`].
-pub fn decode_request(payload: &[u8]) -> Result<(u8, u16, Vec<u32>), Corrupt> {
+/// Longest text a `p` request may look for, in bytes ([`request_named_frame`]).
+pub const MAX_NAME: usize = 64;
+
+/// A `p` request frame for the top `n` processes by `key` whose name or pid
+/// holds `name` (upper and lower case alike): the request without pids, then
+/// the text. Only for a daemon with [`crate::info::CAP_PROC_NAME`] in its
+/// `caps`. None: an empty text, or one over [`MAX_NAME`] (nothing is
+/// written).
+pub fn request_named_frame(b: &mut Vec<u8>, key: SortKey, n: u16, name: &str) -> Option<()> {
+    use crate::codec::Put as _;
+    if name.is_empty() || name.len() > MAX_NAME {
+        return None;
+    }
+    let at = crate::begin(b, crate::req::PROCS);
+    b.push(key.as_u8());
+    b.u16le(n);
+    b.u16le(0);
+    b.extend_from_slice(name.as_bytes());
+    crate::end(b, at);
+    Some(())
+}
+
+/// A `p` request, decoded.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Request {
+    /// the sort key as sent; it may be one this version does not know
+    pub key: u8,
+    /// at most this many rows
+    pub n: u16,
+    /// only these processes (empty: every process)
+    pub pids: Vec<u32>,
+    /// only those whose name or pid holds this (empty: every process)
+    pub name: String,
+}
+
+/// A `p` request's payload. Corrupt: one that is not exactly those fields,
+/// a list longer than [`MAX_PIDS`], a text longer than [`MAX_NAME`] or not
+/// UTF-8, or both a list and a text.
+pub fn decode_request(payload: &[u8]) -> Result<Request, Corrupt> {
     let mut r = crate::codec::Reader::new(payload);
     let key = r.byte()?;
     let n = r.u16le()?;
     let count = r.u16le()? as usize;
-    if count > MAX_PIDS || r.rest() != count * 4 {
+    let name = if count == 0 { &payload[payload.len() - r.rest()..] } else { &[] };
+    if count > MAX_PIDS || name.len() > MAX_NAME || r.rest() != count * 4 + name.len() {
         return Err(Corrupt);
     }
     let pids = (0..count).map(|_| r.u32le()).collect::<Result<_, _>>()?;
-    Ok((key, n, pids))
+    let name = std::str::from_utf8(name).map_err(|_| Corrupt)?.to_string();
+    Ok(Request { key, n, pids, name })
 }
 
 /// One process of a `P` answer.
@@ -271,6 +308,9 @@ pub struct Processes {
     /// the answer holds only the pids the request listed (`pids=` in the
     /// header; [`request_pids_frame`])
     pub by_pid: bool,
+    /// the request looked for a name ([`request_named_frame`]): how many
+    /// processes it matches (`matches=`), of which at most n are here
+    pub matches: Option<u32>,
     /// the processes, by the sort key, highest first
     pub processes: Vec<Process>,
 }
@@ -316,6 +356,8 @@ with_fields!(Processes {
     with_energy_span => energy_span = Duration,
     with_by_pid => by_pid = bool,
     with_processes => processes: Vec<Process>,
+} opt {
+    with_matches => matches = u32,
 });
 
 fn secs(v: &str) -> Duration {
@@ -361,6 +403,7 @@ pub fn parse(payload: &[u8]) -> Result<Processes, Corrupt> {
             "interval" => p.interval = secs(v),
             "e12span" => p.energy_span = secs(v),
             "pids" => p.by_pid = true,
+            "matches" => p.matches = v.parse().ok(),
             _ => {}
         }
     }
@@ -433,6 +476,9 @@ pub fn write(out: &mut String, p: &Processes) {
     }
     if p.by_pid {
         let _ = writeln!(out, "pids={}", p.processes.len());
+    }
+    if let Some(n) = p.matches {
+        let _ = writeln!(out, "matches={n}");
     }
     out.push('\n');
     let text = |out: &mut String, s: &str| out.extend(s.chars().map(|c| if matches!(c, '\t' | '\n' | '\r') { ' ' } else { c }));
@@ -540,6 +586,7 @@ mod tests {
             .with_interval(Duration::from_secs(4))
             .with_energy_span(Duration::from_secs(3600))
             .with_by_pid(true)
+            .with_matches(3)
             .with_processes([a, Process::default().with_pid(8).with_name("tab\there").with_cgroup("unit\tname\n2")]);
         let mut text = String::new();
         write(&mut text, &p);
@@ -570,21 +617,29 @@ mod tests {
         let mut plain = Vec::new();
         request_frame(&mut plain, SortKey::Mem, 5);
         assert_eq!(b, plain, "no pids: the plain request");
-        assert_eq!(decode_request(&b[5..]).unwrap(), (1, 5, vec![]));
+        assert_eq!(decode_request(&b[5..]).unwrap(), Request { key: 1, n: 5, ..Default::default() });
         let many: Vec<u32> = (1..=MAX_PIDS as u32).collect();
         let mut b = Vec::new();
         request_pids_frame(&mut b, SortKey::Cpu, 9, &many).unwrap();
-        assert_eq!(decode_request(&b[5..]).unwrap(), (0, 9, many.clone()));
+        assert_eq!(decode_request(&b[5..]).unwrap(), Request { n: 9, pids: many.clone(), ..Default::default() });
         assert_eq!(request_pids_frame(&mut Vec::new(), SortKey::Cpu, 9, &[many, vec![1]].concat()), None);
         // every field is there: a short payload, a list cut short or too
         // long, or bytes after the list are corrupt
-        for bad in [&b""[..], &[3, 7], &[0, 1, 0], &[0, 1, 0, 2, 0, 1, 0, 0, 0], &[0, 1, 0, 1], &[0, 1, 0, 1, 0, 9, 0, 0, 0, 0xff]] {
+        for bad in [&b""[..], &[3, 7], &[0, 1, 0], &[0, 1, 0, 2, 0, 1, 0, 0, 0], &[0, 1, 0, 1], &[0, 1, 0, 1, 0, 9, 0, 0, 0, 0xff], &[0, 1, 0, 0, 0, 0xff]] {
             assert_eq!(decode_request(bad), Err(Corrupt), "{bad:?}");
         }
         assert_eq!(decode_request(&[&[0u8, 1, 0][..], &257u16.to_le_bytes(), &[0; 257 * 4]].concat()), Err(Corrupt));
-        assert_eq!(decode_request(&[0, 1, 0, 1, 0, 9, 0, 0, 0]).unwrap(), (0, 1, vec![9]));
+        assert_eq!(decode_request(&[0, 1, 0, 1, 0, 9, 0, 0, 0]).unwrap().pids, [9]);
         assert!(parse(b"sort=cpu\npids=2\n\n").unwrap().by_pid);
         assert!(!parse(b"sort=cpu\n\n").unwrap().by_pid);
+        // a name in place of the pids
+        let mut b = Vec::new();
+        request_named_frame(&mut b, SortKey::Mem, 7, "Änd").unwrap();
+        assert_eq!(decode_request(&b[5..]).unwrap(), Request { key: 1, n: 7, name: "Änd".into(), ..Default::default() });
+        assert_eq!(request_named_frame(&mut b, SortKey::Cpu, 1, ""), None);
+        assert_eq!(request_named_frame(&mut b, SortKey::Cpu, 1, &"x".repeat(MAX_NAME + 1)), None);
+        assert_eq!(decode_request(&[&[0u8, 1, 0, 0, 0][..], &[b'x'; MAX_NAME + 1]].concat()), Err(Corrupt));
+        assert_eq!(parse(b"sort=cpu\nmatches=12\n\n").unwrap().matches, Some(12));
     }
 
     #[test]

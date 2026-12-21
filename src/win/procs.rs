@@ -4,7 +4,7 @@
 //! users and command lines are looked up only for the rows sent.
 use super::ffi::*;
 use super::{Handle, from_wide};
-use crate::collect::winsensors::{PROC_BUF_INIT_WORDS, next_proc_buf_words};
+use crate::collect::winsensors::{AccountNames, PROC_BUF_INIT_WORDS, next_proc_buf_words};
 
 /// One process from the system process list without allocating an owned `name`
 /// `String`; the UTF-16 image name is passed as a borrowed `&[u16]` slice.
@@ -62,7 +62,8 @@ pub fn find_pid(pid: u32) -> Option<(u32, u64)> {
 /// Like `scan` with only the image name (UTF-16, borrowed from `buf`), the
 /// threads running or ready to run (for the load average), and the threads
 /// blocked on paging/memory I/O (`procs.blk`): nothing is allocated per process
-/// and per-thread suspended-state tracking is skipped.
+/// and per-thread suspended-state tracking is skipped. The calling thread,
+/// always running here, is not counted.
 pub fn scan_brief(buf: &mut Vec<u64>, mut f: impl FnMut(&[u16], u32, u32)) -> bool {
     walk::<false>(buf, |_, name, _, runnable, blocked| {
         f(name, runnable, blocked);
@@ -101,6 +102,8 @@ fn walk<const NEED_STATE: bool>(buf: &mut Vec<u64>, mut f: impl FnMut(&SYSTEM_PR
     let total = (ret as usize).min(cap_bytes);
     let base = buf.as_ptr() as *const u8;
     let base_addr = base as usize;
+    // SAFETY: no arguments.
+    let this_thread = unsafe { GetCurrentThreadId() } as usize;
     let mut off = 0usize;
     loop {
         if off.saturating_add(std::mem::size_of::<SYSTEM_PROCESS_INFORMATION>()) > total {
@@ -145,7 +148,7 @@ fn walk<const NEED_STATE: bool>(buf: &mut Vec<u64>, mut f: impl FnMut(&SYSTEM_PR
                             if NEED_STATE {
                                 state = 'R';
                             }
-                            runnable += 1;
+                            runnable += u32::from(t.UniqueThread as usize != this_thread);
                         }
                         5 if NEED_STATE && t.WaitReason == WAIT_SUSPENDED => suspended += 1,
                         5 if matches!(t.WaitReason, WAIT_FREE_PAGE | WAIT_PAGE_IN | WAIT_WR_FREE_PAGE | WAIT_WR_PAGE_IN | WAIT_WR_PAGE_OUT) => blocked += 1,
@@ -179,28 +182,22 @@ pub fn user_of(pid: u32) -> Option<String> {
     let mut buf = [0u64; 64];
     let sid = token_user(p.0, &mut buf)?;
     // the name lookup costs ~50 us (the token ~5 us): once per account
-    static NAMES: std::sync::Mutex<Vec<(Vec<u8>, String)>> = std::sync::Mutex::new(Vec::new());
+    static NAMES: std::sync::Mutex<AccountNames> = std::sync::Mutex::new(AccountNames::new());
     // SAFETY: sid is a valid SID inside buf.
     let len = (unsafe { GetLengthSid(sid) } as usize).min(512);
     // SAFETY: the SID is len bytes long, inside buf.
     let key = unsafe { std::slice::from_raw_parts(sid as *const u8, len) };
     let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, n)) = names.iter().find(|(k, _)| k.as_slice() == key) {
-        return Some(n.clone());
-    }
-    let mut name = [0u16; 128];
-    let mut dom = [0u16; 128];
-    let (mut nn, mut dn, mut use_) = (128u32, 128u32, 0u32);
-    // SAFETY: sid points into buf; name and dom hold nn and dn units.
-    if unsafe { LookupAccountSidW(std::ptr::null(), sid, name.as_mut_ptr(), &mut nn, dom.as_mut_ptr(), &mut dn, &mut use_) } == 0 {
-        return None;
-    }
-    let n = String::from_utf16_lossy(&name[..(nn as usize).min(name.len())]);
-    if names.len() >= 64 {
-        names.clear();
-    }
-    names.push((key.to_vec(), n.clone()));
-    Some(n)
+    names.get(key, super::mono_ns(), || {
+        let mut name = [0u16; 128];
+        let mut dom = [0u16; 128];
+        let (mut nn, mut dn, mut use_) = (128u32, 128u32, 0u32);
+        // SAFETY: sid points into buf; name and dom hold nn and dn units.
+        if unsafe { LookupAccountSidW(std::ptr::null(), sid, name.as_mut_ptr(), &mut nn, dom.as_mut_ptr(), &mut dn, &mut use_) } == 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&name[..(nn as usize).min(name.len())]))
+    })
 }
 
 /// The user SID of a process's token; it points into `buf`.
@@ -319,6 +316,14 @@ pub fn past_tense(action: &str) -> String {
         "end" => "ended".into(),
         a => format!("{a}d"),
     }
+}
+
+/// When process `pid` started (None: gone or unreadable).
+pub fn start_of(pid: u32) -> Option<u64> {
+    let p = Handle::process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let (mut c, mut e, mut k, mut u) = Default::default();
+    // SAFETY: a valid process handle and valid out-pointers.
+    (unsafe { GetProcessTimes(p.0, &mut c, &mut e, &mut k, &mut u) } != 0).then(|| c.u64())
 }
 
 /// What the signal menu does on Windows: TERM, KILL, HUP and INT end the

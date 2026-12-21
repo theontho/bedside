@@ -12,43 +12,57 @@ pub(super) struct Press {
     target: Option<Act>,
 }
 
+/// Between a terminal's paste marks (mode 2004).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) enum Paste {
+    #[default]
+    None,
+    Text,
+    /// past the first line of the pasted text: dropped
+    Rest,
+}
+
+/// A paste that sends nothing for this long is over.
+const PASTE_QUIET_NS: u64 = 5_000_000_000;
+
 impl<'c> State<'c> {
     pub(super) fn on_esc(&mut self) -> bool {
-        // the fleet's filter: typed or set, Esc drops it
-        if self.show_fleet
-            && !self.show_help
-            && !self.show_menu
-            && let Some(f) = self.fleet.as_mut()
-            && f.end_filter()
-        {
-            self.hover = None;
+        if self.goto.take().is_some() {
             return true;
         }
-        if self.show_menu {
-            self.show_menu = false;
-            return true;
-        }
-        if self.show_storage {
+        match self.overlay {
+            Overlay::None => {}
             // Esc leaves the summary first, then the page (nothing written)
-            if self.storage.confirm {
+            Overlay::Storage if self.storage.confirm => {
                 self.storage.confirm = false;
-            } else {
-                self.show_storage = false;
+                return true;
             }
-            return true;
+            Overlay::Storage | Overlay::Help | Overlay::Menu | Overlay::Proc => {
+                self.overlay = Overlay::None;
+                self.proc_page = None;
+                return true;
+            }
         }
-        if self.show_help {
-            self.show_help = false;
-            return true;
+        // the fleet's filter (typed or set), then its cursor
+        if self.view == View::Fleet
+            && let Some(f) = self.fleet.as_mut()
+        {
+            if f.end_filter() {
+                self.hover = None;
+                return true;
+            }
+            if f.drop_cursor() {
+                return true;
+            }
         }
         // the ports view: the filter first, then back to the host view
-        if self.show_ports && !self.show_fleet {
+        if self.view == View::Ports {
             if !self.ports.on_esc() {
-                self.show_ports = false;
+                self.view = View::Host;
             }
             return true;
         }
-        if self.pv.want_procs && !self.sub_view() && !self.show_fleet && self.pv.on_esc() {
+        if self.pv.want_procs && self.view == View::Host && self.pv.on_esc() {
             if matches!(self.hover, Some(GraphHover { kind: GraphKind::ProcHist(_), .. })) {
                 self.hover = None;
             }
@@ -65,6 +79,9 @@ impl<'c> State<'c> {
     pub(super) fn take_lone_esc(&mut self) -> bool {
         if self.key_pend == [0x1b] && sys::mono_ns().saturating_sub(self.key_pend_ns) > input::ESC_JOIN_NS {
             self.key_pend.clear();
+            if self.paste != Paste::None {
+                return false; // pasted
+            }
             return self.on_esc();
         }
         false
@@ -75,6 +92,13 @@ impl<'c> State<'c> {
         // a lone ESC held from a read long ago was typed: drop it, so the
         // next key is not read as alt+key
         let mut changed = self.take_lone_esc();
+        // a paste whose end never came (the connection to the terminal
+        // dropped it) does not hold the keyboard for good
+        let now = sys::mono_ns();
+        if self.paste != Paste::None && now.saturating_sub(self.paste_ns) > PASTE_QUIET_NS {
+            self.paste = Paste::None;
+        }
+        self.paste_ns = now;
         // a sequence cut by the previous read comes first
         let joined: Vec<u8>;
         let keys: &[u8] = if self.key_pend.is_empty() {
@@ -99,6 +123,20 @@ impl<'c> State<'c> {
                 break;
             }
             let (pk, len) = input::parse_key(&keys[i..]);
+            if let Key::Csi { params, fin: b'~' } = pk
+                && matches!(params, b"200" | b"201")
+            {
+                self.paste = if params == b"200" { Paste::Text } else { Paste::None };
+                i += len;
+                continue;
+            }
+            if self.paste != Paste::None && !matches!(pk, Key::Incomplete) {
+                i += len;
+                if let Key::Byte(b) = pk {
+                    changed |= self.paste_byte(b);
+                }
+                continue;
+            }
             let k = match pk {
                 Key::Byte(b) => b,
                 Key::Mouse(m) => {
@@ -149,53 +187,31 @@ impl<'c> State<'c> {
                 }
             };
             i += len;
-            // the storage page captures keys while open
-            if self.show_storage {
-                match k {
-                    b'q' | b'Q' | b'S' | b'?' => self.show_storage = false,
-                    3 => self.quit = true,
-                    b'j' => self.storage.select(1),
-                    b'k' => self.storage.select(-1),
-                    b'\t' => self.storage.toggle_col(),
-                    b'+' | b'=' | b'l' | b' ' => self.storage_step(1),
-                    b'-' | b'_' | b'h' => self.storage_step(-1),
-                    b'a' | b'A' => {
-                        self.storage.auto();
-                    }
-                    b'\r' | b'\n' => self.storage_review(),
-                    b'y' | b'Y' => self.storage_apply(),
-                    b'n' | b'N' => self.storage.confirm = false,
-                    _ => continue,
-                }
+            if self.goto.is_some() {
+                self.goto_key(k);
                 changed = true;
                 continue;
             }
-            // `?` help & live options modal captures keys while open
-            if self.show_help {
-                match k {
-                    b'?' | b'q' | b'Q' => self.show_help = false,
-                    3 => self.quit = true,
-                    b'j' => self.help_sel = (self.help_sel + 1) % btop::HELP_OPT_COUNT,
-                    b'k' => self.help_sel = (self.help_sel + btop::HELP_OPT_COUNT - 1) % btop::HELP_OPT_COUNT,
-                    b'\r' | b'\n' | b' ' => self.toggle_help_opt(),
-                    b'0' => self.apply_preset(0),
-                    b'1' => self.apply_preset(1),
-                    b'2' => self.apply_preset(2),
-                    b'p' | b'P' => self.privacy = (self.privacy + 1) % 3,
-                    b'W' | b'w' => self.save_btop_config(),
-                    b'S' if cfg!(feature = "storage") => self.open_storage(),
-                    _ => continue,
+            match self.overlay {
+                // these capture the keys while open
+                Overlay::Proc => {
+                    changed |= self.proc_page_key(k);
+                    continue;
                 }
-                changed = true;
-                continue;
+                Overlay::Storage => {
+                    changed |= self.storage_key(k);
+                    continue;
+                }
+                Overlay::Help => {
+                    changed |= self.help_key(k);
+                    continue;
+                }
+                Overlay::Menu if matches!(k, b'f' | b'F' | b'\t' | b'b' | b'B' | b'?' | b'L') => self.overlay = Overlay::None,
+                Overlay::Menu | Overlay::None => {}
             }
-            if self.show_menu && matches!(k, b'f' | b'F' | b'\t' | b'b' | b'B' | b'?' | b'L') {
-                self.show_menu = false;
-            }
-            let fleet_own = self.show_fleet && !self.show_help && !self.show_storage && !self.show_menu;
             // the fleet's cards, table and period view: sort keys, `/`
             // filter, `v` cards or table, `e` periods, `d` period
-            if fleet_own
+            if self.fleet_keys()
                 && let Some(f) = self.fleet.as_mut()
                 && f.on_key(k)
             {
@@ -203,18 +219,27 @@ impl<'c> State<'c> {
                 changed = true;
                 continue;
             }
+            // the host picked with the arrows
+            if matches!(k, b'\r' | b'\n') && self.fleet_keys() {
+                if let Some(i) = self.fleet.as_ref().and_then(|f| f.picked()) {
+                    changed |= self.act(Act::Host(i));
+                }
+                continue;
+            }
             // the ports view: sort keys, and the filter takes every key
             // while it is typed
-            if self.show_ports && !self.show_fleet && self.ports.on_key(k) {
+            if self.view == View::Ports && self.ports.on_key(k) {
                 changed = true;
                 continue;
             }
-            if self.pv.want_procs && !self.sub_view() && !self.show_fleet {
+            if self.pv.want_procs && self.view == View::Host {
                 // step 2 of a process action: y runs it, any other key cancels
                 if let Some((kpid, act)) = self.pv.kill_confirm {
                     self.pv.kill_confirm = None;
+                    let expected = self.pv.prompt_start.take();
                     if (k == b'y' || k == b'Y') && self.is_local_host() && kpid > 1 {
-                        match crate::procs::act(kpid, act) {
+                        let same = expected.is_some() && crate::procs::start_of(kpid) == expected;
+                        match if same { crate::procs::act(kpid, act) } else { Err(format!("pid {kpid} has exited: nothing sent")) } {
                             Ok(m) | Err(m) => self.set_status(format_args!("{m}")),
                         }
                         self.pv.p_req_ns = 0;
@@ -223,13 +248,25 @@ impl<'c> State<'c> {
                     changed = true;
                     continue;
                 }
+                // `0` in the signal menu: the signal's name is being typed
+                if self.pv.sig_edit.is_some() {
+                    if let Some(m) = self.pv.on_signal_key(k) {
+                        self.set_status(format_args!("{m}"));
+                    }
+                    changed = true;
+                    continue;
+                }
                 // step 1 from the signal menu: pick a signal (1-6) or renice (+/-)
                 if let Some(mpid) = self.pv.sig_menu {
                     self.pv.sig_menu = None;
-                    if let Some(act) = crate::procs::PAction::from_menu_key(k)
+                    if k == b'0' && !sys::IS_WINDOWS {
+                        self.pv.sig_edit = Some((mpid, String::new()));
+                    } else if let Some(act) = crate::procs::PAction::from_menu_key(k)
                         && self.is_local_host()
                     {
                         self.pv.kill_confirm = Some((mpid, act));
+                    } else {
+                        self.pv.prompt_start = None;
                     }
                     changed = true;
                     continue;
@@ -241,11 +278,33 @@ impl<'c> State<'c> {
                 {
                     if !self.is_local_host() {
                         self.set_status(format_args!("signals are local-host only (remote hosts are read-only)"));
-                    } else if k == b'K' {
-                        self.pv.kill_confirm = Some((pid, crate::procs::PAction::Signal(crate::procs::TERM.0, crate::procs::TERM.1)));
                     } else {
-                        self.pv.sig_menu = Some(pid);
+                        let shown = self.pv.rows.iter().find(|r| r.pid == pid).and_then(|r| r.start_ms);
+                        self.pv.prompt_start = None;
+                        match shown {
+                            None => self.set_status(format_args!("cannot verify pid {pid}: nothing sent")),
+                            Some(s) if crate::procs::start_of(pid) != Some(s) => {
+                                self.set_status(format_args!("pid {pid} has exited: nothing sent"));
+                            }
+                            Some(s) => {
+                                self.pv.prompt_start = Some(s);
+                                if k == b'K' {
+                                    self.pv.kill_confirm = Some((pid, crate::procs::PAction::Signal(crate::procs::TERM.0, crate::procs::TERM.1)));
+                                } else {
+                                    self.pv.sig_menu = Some(pid);
+                                }
+                            }
+                        }
                     }
+                    changed = true;
+                    continue;
+                }
+                if k == b'O'
+                    && !self.pv.filter_edit
+                    && !self.pv.grouped
+                    && let Some(pid) = self.pv.selected_pid
+                {
+                    self.open_proc_page(pid);
                     changed = true;
                     continue;
                 }
@@ -268,37 +327,54 @@ impl<'c> State<'c> {
             }
             match k {
                 b'?' => {
-                    self.show_help = true;
+                    self.overlay = Overlay::Help;
                     self.hover = None;
                 }
                 b'q' | b'Q' | 3 => self.quit = true,
                 b'\t' => self.next_host(),
                 // + zooms in (shorter span), - zooms out (longer span)
-                b'+' | b'=' | b'z' => self.zoom(-1),
+                // (about the crosshair when there is one)
+                b'+' | b'=' | b'z' => {
+                    if self.mode == Mode::H1 || !self.zoom_to_hover() {
+                        self.zoom(-1);
+                    }
+                }
+                b'\r' | b'\n' => {
+                    if self.view != View::Host || !self.zoom_to_hover() {
+                        continue;
+                    }
+                }
+                b'@' => {
+                    if self.view != View::Host {
+                        continue;
+                    }
+                    self.overlay = Overlay::None;
+                    self.goto = Some(String::new());
+                }
                 b'-' | b'_' | b'Z' => self.zoom(1),
                 b'h' => self.scroll(1),
                 b'l' => self.scroll(-1),
                 b'L' | b'g' => {
                     self.mode = Mode::Live;
                     self.offset = 0;
+                    self.z_stale = false;
                     self.hover = None;
                     self.clear_zoom_notice();
                 }
                 // the listening sockets of the host (from the fleet: of the
                 // host the fleet was opened from)
                 b'b' | b'B' => {
-                    if self.show_fleet {
+                    if self.view == View::Fleet {
                         self.toggle_fleet();
-                        self.show_ports = true;
-                    } else {
-                        self.show_ports = !self.show_ports;
                     }
+                    self.view = if self.view == View::Ports { View::Host } else { View::Ports };
                     self.hover = None;
                     self.ports.last_req_ns = 0;
                 }
                 b'r' => {
                     self.backoff_ms = 0;
                     self.reconnect_at_ns = 0;
+                    self.opener = Opener::default(); // not one that hangs
                     self.want_connect = true;
                 }
                 b's' | b'S' => {
@@ -317,18 +393,15 @@ impl<'c> State<'c> {
                     self.persist_btop_opts();
                 }
                 b'f' | b'F' => self.toggle_fleet(),
-                b'p' | b'P' => self.privacy = (self.privacy + 1) % 3,
-                b'0' if self.show_menu => self.apply_preset(0),
+                b'p' | b'P' => self.cycle_privacy(),
+                b'0' if self.overlay == Overlay::Menu => self.apply_preset(0),
                 b'1'..=b'9' => {
                     let idx = (k - b'1') as usize;
-                    if self.show_fleet {
+                    if self.view == View::Fleet {
                         if idx < self.hosts.len() {
                             self.toggle_fleet();
                             if idx != self.host_i {
-                                self.host_i = idx;
-                                self.want_connect = true;
-                                self.hover = None;
-                                self.clear_notice();
+                                self.switch_host(idx);
                             }
                         } else {
                             continue;
@@ -344,6 +417,102 @@ impl<'c> State<'c> {
         changed
     }
 
+    /// A key on the storage page.
+    fn storage_key(&mut self, k: u8) -> bool {
+        match k {
+            b'q' | b'Q' | b'S' | b'?' => self.overlay = Overlay::None,
+            3 => self.quit = true,
+            b'j' => self.storage.select(1),
+            b'k' => self.storage.select(-1),
+            b'\t' => self.storage.toggle_col(),
+            b'+' | b'=' | b'l' | b' ' => self.storage_step(1),
+            b'-' | b'_' | b'h' => self.storage_step(-1),
+            b'a' | b'A' => {
+                self.storage.auto();
+            }
+            b'\r' | b'\n' => self.storage_review(),
+            b'y' | b'Y' => self.storage_apply(),
+            b'n' | b'N' => self.storage.confirm = false,
+            _ => return false,
+        }
+        true
+    }
+
+    /// The threads, files and environment of a process: of this machine's
+    /// only, and not while names are hidden.
+    fn open_proc_page(&mut self, pid: i32) {
+        if !self.is_local_host() {
+            self.set_status(format_args!("threads, files and environment are local-host only"));
+        } else if self.privacy > 0 {
+            self.set_status(format_args!("threads, files and environment are hidden by privacy mode"));
+        } else {
+            let name = self.pv.rows.iter().find(|r| r.pid == pid).map_or("", |r| r.name.as_str());
+            match procpage::View::open(pid, name) {
+                Ok(v) => {
+                    self.proc_page = Some(v);
+                    self.overlay = Overlay::Proc;
+                    self.hover = None;
+                }
+                Err(e) => self.set_status(format_args!("{e}")),
+            }
+        }
+    }
+
+    /// A key on the process page.
+    fn proc_page_key(&mut self, k: u8) -> bool {
+        match k {
+            b'q' | b'Q' | b'O' => return self.on_esc(),
+            3 => self.quit = true,
+            _ => return self.proc_page.as_mut().is_some_and(|p| p.on_key(k)),
+        }
+        true
+    }
+
+    /// A key in the `?` help and options.
+    fn help_key(&mut self, k: u8) -> bool {
+        match k {
+            b'?' | b'q' | b'Q' => self.overlay = Overlay::None,
+            3 => self.quit = true,
+            b'j' => self.help_step(false),
+            b'k' => self.help_step(true),
+            b'\r' | b'\n' | b' ' => self.toggle_help_opt(),
+            b'0' => self.apply_preset(0),
+            b'1' => self.apply_preset(1),
+            b'2' => self.apply_preset(2),
+            b'p' | b'P' => self.cycle_privacy(),
+            b'S' if cfg!(feature = "storage") => self.open_storage(),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Pasted text: typed into the filter or prompt that is open, up to its
+    /// first line end, and never run as keys.
+    fn paste_byte(&mut self, b: u8) -> bool {
+        if matches!(b, b'\r' | b'\n') {
+            self.paste = Paste::Rest;
+        }
+        if self.paste == Paste::Rest || b < 0x20 || b == 0x7f || self.overlay != Overlay::None {
+            return false;
+        }
+        if self.goto.is_some() {
+            self.goto_key(b);
+            return true;
+        }
+        if self.view == View::Fleet {
+            return self.fleet.as_mut().is_some_and(|f| f.filter_edit && f.on_key(b));
+        }
+        if self.view == View::Ports {
+            return self.ports.filter_edit && self.ports.on_key(b);
+        }
+        self.pv.want_procs && self.pv.on_filter_key(b)
+    }
+
+    /// The fleet view has the keys: nothing lies over it.
+    fn fleet_keys(&self) -> bool {
+        self.view == View::Fleet && self.overlay == Overlay::None
+    }
+
     /// Arrows, shift-tab, page keys and Home/End; every other complete
     /// sequence (F1, F2, modified arrows, ...) is ignored rather than read
     /// as its bytes.
@@ -353,8 +522,11 @@ impl<'c> State<'c> {
             Key::Ss3(f) => (f, b"", false), // application cursor keys: ESC O C
             _ => return false,
         };
+        if self.goto.is_some() {
+            return false;
+        }
         if params.is_empty() {
-            if self.show_storage {
+            if self.overlay == Overlay::Storage {
                 match a {
                     b'A' => self.storage.select(-1),
                     b'B' => self.storage.select(1),
@@ -365,14 +537,25 @@ impl<'c> State<'c> {
                 }
                 return true;
             }
-            if self.show_help {
+            if self.overlay == Overlay::Help {
                 match a {
-                    b'A' => self.help_sel = (self.help_sel + btop::HELP_OPT_COUNT - 1) % btop::HELP_OPT_COUNT,
-                    b'B' => self.help_sel = (self.help_sel + 1) % btop::HELP_OPT_COUNT,
+                    b'A' => self.help_step(true),
+                    b'B' => self.help_step(false),
                     b'C' | b'D' => self.toggle_help_opt(),
                     _ => return false,
                 }
                 return true;
+            }
+            if self.overlay == Overlay::Proc && !matches!(a, b'A' | b'B' | b'H' | b'F') {
+                return false;
+            }
+            if self.fleet_keys() && matches!(a, b'A'..=b'D') {
+                let d = [(0, -1), (0, 1), (1, 0), (-1, 0)][usize::from(a - b'A')];
+                let moved = self.fleet.as_mut().is_some_and(|f| f.move_cursor(d));
+                if moved {
+                    self.hover = None;
+                }
+                return moved;
             }
             match a {
                 b'D' => self.scroll(1),
@@ -413,7 +596,7 @@ impl<'c> State<'c> {
     /// window; at either end of the list, the page goes on (as nested scroll
     /// areas do in a browser). True when something moved.
     fn nav(&mut self, n: Nav, page: bool) -> bool {
-        if self.show_menu {
+        if self.overlay == Overlay::Menu {
             if self.menu_vmax == 0 {
                 return false;
             }
@@ -429,10 +612,13 @@ impl<'c> State<'c> {
             };
             return self.menu_scroll != old;
         }
-        if self.show_ports && !self.show_fleet {
+        if self.overlay == Overlay::Proc {
+            return self.proc_page.as_mut().is_some_and(|p| p.nav(n));
+        }
+        if self.view == View::Ports {
             return self.ports.nav(n);
         }
-        if self.show_fleet {
+        if self.view == View::Fleet {
             let Some(f) = self.fleet.as_mut() else { return false };
             if f.nav(n) {
                 self.hover = None;
@@ -479,17 +665,16 @@ impl<'c> State<'c> {
         match m.ev {
             Ev::WheelUp | Ev::WheelDown => {
                 let up = m.ev == Ev::WheelUp;
-                if self.show_storage {
+                if self.overlay == Overlay::Storage {
                     self.storage.select(if up { -1 } else { 1 });
                     return true;
                 }
-                if self.show_help {
-                    self.help_sel =
-                        if up { (self.help_sel + btop::HELP_OPT_COUNT - 1) % btop::HELP_OPT_COUNT } else { (self.help_sel + 1) % btop::HELP_OPT_COUNT };
+                if self.overlay == Overlay::Help {
+                    self.help_step(up);
                     return true;
                 }
                 let dir = if up { Nav::Up } else { Nav::Down };
-                if self.show_fleet {
+                if self.view == View::Fleet {
                     return self.nav(dir, false);
                 }
                 let on_procs = matches!(self.hits.at(m.x, m.y), Some(Act::Procs | Act::ProcRow(_) | Act::ProcGroup(_)));
@@ -509,7 +694,7 @@ impl<'c> State<'c> {
             Ev::Drag => {
                 let Some(mut p) = self.press else { return false };
                 // along the storage page's slider: the notch under the pointer
-                if self.show_storage && m.button == 0 && matches!(p.target, Some(Act::StorageNotch(_))) {
+                if self.overlay == Overlay::Storage && m.button == 0 && matches!(p.target, Some(Act::StorageNotch(_))) {
                     p.moved = true;
                     self.press = Some(p);
                     return match self.hits.at(m.x, m.y).or_else(|| self.hits.at(m.x, p.last_y)) {
@@ -532,15 +717,20 @@ impl<'c> State<'c> {
                 if p.moved {
                     return false;
                 }
-                // a click: pressed and released on the same target
-                let Some(t) = p.target else { return false };
+                // a click: pressed and released on the same target; on a
+                // zoomed graph, a level closer to the time under it
+                let Some(t) = p.target else {
+                    let on_graph = self.hits.at(m.x, m.y).is_none() && self.view == View::Host && m.y == p.last_y;
+                    self.hover = self.graphs.at(m.x, m.y).filter(|_| on_graph).map(|(kind, col)| GraphHover { kind, col }).or(self.hover);
+                    return on_graph && self.graphs.at(m.x, m.y).is_some() && self.zoom_to_hover();
+                };
                 if self.hits.at(m.x, m.y) != Some(t) {
                     return false;
                 }
                 self.act(t)
             }
             Ev::Move => {
-                if self.show_help || self.show_storage || self.show_menu || self.show_ports {
+                if self.overlay != Overlay::None || self.view == View::Ports {
                     return self.clear_hover();
                 }
                 let next = self.graphs.at(m.x, m.y).map(|(kind, col)| GraphHover { kind, col });
@@ -557,7 +747,7 @@ impl<'c> State<'c> {
     /// Drag scrolling: the fleet by whole card rows, the page or the process
     /// list (when the drag started on it) by lines.
     fn drag_by(&mut self, d: isize, p: &mut Press) -> bool {
-        if self.show_fleet {
+        if self.view == View::Fleet {
             let Some(f) = self.fleet.as_ref() else { return false };
             p.acc += d;
             let rh = f.drag_row_h() as isize;
@@ -589,20 +779,17 @@ impl<'c> State<'c> {
                     return false;
                 }
                 // as its number key does in the fleet view
-                if self.show_fleet {
+                if self.view == View::Fleet {
                     self.toggle_fleet();
                 }
                 if idx != self.host_i {
-                    self.host_i = idx;
-                    self.want_connect = true;
-                    self.hover = None;
-                    self.clear_notice();
+                    self.switch_host(idx);
                 }
                 true
             }
             Act::Nav(n) => self.nav(n, true),
             Act::FleetSort(c) => {
-                if self.show_fleet && self.fleet.as_mut().is_some_and(|f| f.sort_col(c)) {
+                if self.view == View::Fleet && self.fleet.as_mut().is_some_and(|f| f.sort_col(c)) {
                     self.hover = None;
                     true
                 } else {
@@ -635,7 +822,7 @@ impl<'c> State<'c> {
             }
             Act::HelpPanel(idx) => self.toggle_panel(idx),
             Act::StorageRow(idx) => {
-                if !self.show_storage || idx >= storageview::ROWS {
+                if self.overlay != Overlay::Storage || idx >= storageview::ROWS {
                     return false;
                 }
                 if self.storage.cell() == idx {
@@ -645,23 +832,20 @@ impl<'c> State<'c> {
                 }
                 true
             }
-            Act::StorageNotch(i) => self.show_storage && self.storage.set_notch(i),
+            Act::StorageNotch(i) => self.overlay == Overlay::Storage && self.storage.set_notch(i),
             Act::Quit => {
                 self.quit = true;
                 true
             }
             Act::TouchMenu => {
-                self.show_menu = !self.show_menu;
                 self.hover = None;
-                if self.show_menu {
-                    self.show_help = false;
-                    self.menu_scroll = 0;
-                }
+                self.overlay = if self.overlay == Overlay::Menu { Overlay::None } else { Overlay::Menu };
+                self.menu_scroll = 0;
                 true
             }
             Act::MenuDo(k) => {
-                self.show_menu = false;
-                if matches!(k, b'\t' | b'?') && self.show_fleet {
+                self.overlay = Overlay::None;
+                if matches!(k, b'\t' | b'?') && self.view == View::Fleet {
                     self.toggle_fleet();
                 }
                 self.on_keys(&[k])
@@ -671,15 +855,15 @@ impl<'c> State<'c> {
 
     /// What the fleet view shows: its cards (or table) or the period view.
     pub(super) fn fleet_sub(&self) -> fleet::Sub {
-        if self.show_fleet && self.fleet.as_ref().is_some_and(|f| f.period_on) { fleet::Sub::Period } else { fleet::Sub::Cards }
+        if self.view == View::Fleet && self.fleet.as_ref().is_some_and(|f| f.period_on) { fleet::Sub::Period } else { fleet::Sub::Cards }
     }
 
     /// Show or leave the fleet view; its connections are open only while
     /// it is shown.
     pub(super) fn toggle_fleet(&mut self) {
         self.hover = None;
-        if self.show_fleet {
-            self.show_fleet = false;
+        if self.view == View::Fleet {
+            self.view = View::Host;
             if let Some(f) = self.fleet.as_mut() {
                 f.close();
             }
@@ -692,26 +876,30 @@ impl<'c> State<'c> {
         let copies = (cfg!(feature = "collector") && self.cfg.collector.on()).then(|| self.cfg.collector_dir());
         let f = self.fleet.get_or_insert_with(|| Box::new(fleet::Fleet::new(&self.hosts)));
         f.copies = copies;
+        f.wake = self.wake.as_ref().and_then(|w| w.try_clone().ok());
         f.open();
-        self.show_fleet = true;
-        self.show_ports = false;
+        self.view = View::Fleet;
+    }
+
+    fn switch_host(&mut self, idx: usize) {
+        self.host_i = idx;
+        self.want_connect = true;
+        self.hover = None;
+        self.clear_notice();
+        self.pv.cancel_prompt();
     }
 
     fn next_host(&mut self) {
         if self.hosts.len() >= 2 {
-            self.host_i = (self.host_i + 1) % self.hosts.len();
-            self.want_connect = true;
-            self.hover = None;
-            self.clear_notice();
+            let idx = (self.host_i + 1) % self.hosts.len();
+            self.switch_host(idx);
         }
     }
 
     fn prev_host(&mut self) {
         if self.hosts.len() >= 2 {
-            self.host_i = (self.host_i + self.hosts.len() - 1) % self.hosts.len();
-            self.want_connect = true;
-            self.hover = None;
-            self.clear_notice();
+            let idx = (self.host_i + self.hosts.len() - 1) % self.hosts.len();
+            self.switch_host(idx);
         }
     }
 }

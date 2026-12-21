@@ -186,7 +186,9 @@
 //! One call waits as long as it says through [`Client::with_timeout`] (or
 //! [`Subscription::with_timeout`]): a [`Timed`] view with every typed
 //! request, whose answers wait that long, leaving the client's own
-//! timeout as it is.
+//! timeout as it is. A timeout is how long the connection may stay
+//! silent, so an answer that keeps arriving is not cut off;
+//! [`Timed::within`] limits the whole request.
 //!
 //! ```no_run
 //! # fn main() -> Result<(), bedside_client::ConnError> {
@@ -204,7 +206,9 @@
 //!
 //! A request that times out leaves the connection usable: its answer, when
 //! it comes, is skipped, so it neither answers a later request nor fails
-//! [`Client::subscribe`].
+//! [`Client::subscribe`]. (Only when the daemon stopped reading, so that
+//! the request itself could not be written in time, is the connection
+//! closed: half a frame may be on its way.)
 //! A call blocked in another thread is cancelled with a [`CancelHandle`]
 //! ([`Client::cancel_handle`], [`Subscription::cancel_handle`],
 //! [`Conn::cancel_handle`]): it shuts the connection down, and the blocked
@@ -271,6 +275,11 @@
 //!
 //! # Compatibility of the types
 //!
+//! bedside's own daemon is built on this crate too. What only it needs (the
+//! listener, the daemon's half of the handshake, the record layer's
+//! functions, the checks of its tokens file) is public but left out of
+//! these docs: it may change or go in any version.
+//!
 //! The answers' types (such as [`Event`], [`Listener`],
 //! [`Process`], [`RFrame`]) and the error enums are `#[non_exhaustive]`:
 //! a later version may add fields and variants without breaking a build.
@@ -309,6 +318,7 @@ pub use bedside_proto::changes::{Changes, Cursor};
 pub use bedside_proto::events::{Event, EventKind, Malformed};
 pub use bedside_proto::info::{Filesystem, Gpu, GpuVendor, Info};
 pub use bedside_proto::listening::{EnvStatus, Listener, Listening, Proto};
+pub use bedside_proto::marks::{Mark, MarkKind, Marks};
 pub use bedside_proto::procs::{Process, Processes, SortKey};
 pub use bedside_proto::series;
 pub use bedside_proto::{BucketStats, Directory, LiveTime, RFrame, RSeries};
@@ -376,10 +386,75 @@ where
     unreachable!("shells is non-empty")
 }
 
+/// The shells hosts were found to have ([`Client::over_ssh_with`] without
+/// a shell), by host and extra ssh arguments.
+#[derive(Default)]
+struct KnownShells(std::sync::Mutex<HashMap<(String, Vec<String>), transport::SshShell>>);
+
+static KNOWN_SHELLS: std::sync::LazyLock<KnownShells> = std::sync::LazyLock::new(KnownShells::default);
+
+impl KnownShells {
+    /// [`ssh_try_shells`] over every shell, or first the one this host was
+    /// found to have: with that one, "bedside is not installed" is the
+    /// answer, not a reason to log in again with the next.
+    fn connect<T, F>(&self, host: &str, extra_args: &[String], mut connect: F) -> Result<T, ConnError>
+    where
+        F: FnMut(transport::SshShell) -> Result<T, ConnError>,
+    {
+        let key = (host.to_string(), extra_args.to_vec());
+        let lock = || self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let known = lock().get(&key).copied();
+        let mut first = None;
+        if let Some(shell) = known {
+            match connect(shell) {
+                // it did not read the command: the host's shell changed
+                Err(e @ ConnError::Corrupt { .. }) => first = Some(e),
+                Err(ConnError::Exited(st)) if !matches!(st.code(), Some(127 | 255 | proto::NO_DAEMON_EXIT)) => first = Some(ConnError::Exited(st)),
+                r => return r,
+            }
+        }
+        let shells: Vec<transport::SshShell> = transport::SshShell::ALL.into_iter().filter(|s| Some(*s) != known).collect();
+        // each shell tried, and whether it says "not found" for sure
+        let mut tried: Vec<(transport::SshShell, bool)> = Vec::new();
+        let r = ssh_try_shells(&shells, |shell| {
+            let r = connect(shell);
+            tried.push((shell, matches!(&r, Err(ConnError::Exited(st)) if st.code() == Some(127))));
+            r
+        });
+        let found = match &r {
+            Ok(_) => tried.last().map(|t| t.0),
+            Err(e) if matches!(e, ConnError::Exited(_)) && e.failure() == Failure::NoDaemon => tried.last().map(|t| t.0),
+            // the last shell said it is not there, or only an earlier one
+            // did and the others did not read their command
+            Err(ConnError::Exited(st)) if st.code() == Some(127) => tried.iter().rev().find(|t| t.1).map(|t| t.0),
+            Err(_) => None,
+        };
+        if let Some(shell) = found {
+            let mut m = lock();
+            // a program that names hosts without end starts over
+            if m.len() >= 4096 {
+                m.clear();
+            }
+            m.insert(key, shell);
+            return r;
+        }
+        // no other shell answers: what the known one said
+        match (r, first) {
+            (Err(_), Some(e)) => Err(e),
+            (r, _) => r,
+        }
+    }
+}
+
 /// Most live frames a [`Subscription`] holds while it waits for the answer
-/// to a request; past it the oldest samples are dropped (directories are
-/// kept). At one sample a second that is 17 minutes of samples.
+/// to a request; past it the oldest samples are dropped (a directory is
+/// kept while samples after it need it). At one sample a second that is 17
+/// minutes of samples. Frames of 32 MiB together are the other limit.
 pub const MAX_HELD: usize = 1024;
+
+/// Most bytes of live frames held: a few of the largest frames, or
+/// [`MAX_HELD`] samples of a host with thousands of series.
+const MAX_HELD_BYTES: usize = 2 * proto::MAX_FRAME as usize;
 
 /// Most events a [`Subscription`] keeps until
 /// [`Subscription::drain_events`] or [`Subscription::next_event`] takes
@@ -427,6 +502,17 @@ fn lost_in(p: &[u8]) -> (u64, u64) {
 /// dropped ([`Drained::malformed_dropped`]).
 pub const MAX_MALFORMED: usize = 64;
 
+/// When `timeout` from now is over (None: no limit, or one past what
+/// [`Instant`] holds).
+fn deadline(timeout: Option<Duration>) -> Option<Instant> {
+    timeout.and_then(|t| Instant::now().checked_add(t))
+}
+
+/// The shorter of two limits (None: no limit).
+fn shorter(a: Option<Duration>, b: Option<Duration>) -> Option<Duration> {
+    [a, b].into_iter().flatten().min()
+}
+
 /// What a connection holds between requests: live frames that arrived
 /// while a request waited for its answer, and how many answers are still
 /// to come for requests that timed out (each request but `s` gets exactly
@@ -435,13 +521,15 @@ pub const MAX_MALFORMED: usize = 64;
 struct Pending {
     /// live frames (`L`, `D`, `H`), oldest first; read before the connection's
     held: VecDeque<(u8, Vec<u8>)>,
+    /// the payload bytes in `held`
+    held_bytes: usize,
     /// the `L` frames in `held`
     held_live: usize,
     /// the `H` frames in `held`, and the events in them
     held_events: usize,
     held_event_count: usize,
-    /// events in `H` frames dropped from `held` (past [`MAX_HELD`] frames
-    /// or [`MAX_EVENTS`] events): owed as one [`EventKind::Resync`]
+    /// events in `H` frames dropped from `held` ([`Pending::hold`]): owed
+    /// as one [`EventKind::Resync`]
     events_lost: u64,
     /// malformed event lines in those frames
     malformed_lost: u64,
@@ -453,47 +541,75 @@ struct Pending {
 }
 
 impl Pending {
-    /// Keep a live frame for later, dropping the oldest sample past
-    /// [`MAX_HELD`].
+    /// Keep a live frame for later. Past [`MAX_HELD`] samples or event
+    /// frames, [`MAX_EVENTS`] events or [`MAX_HELD_BYTES`] in all the
+    /// oldest go (events are counted as lost), and so does a directory with
+    /// no sample between it and the next.
     fn hold(&mut self, ty: u8, p: Vec<u8>) {
-        if ty == resp::LIVE {
-            if self.held_live >= MAX_HELD
-                && let Some(i) = self.held.iter().position(|(t, _)| *t == resp::LIVE)
-            {
-                self.held.remove(i);
-                self.held_live -= 1;
+        self.held_bytes += p.len();
+        match ty {
+            resp::LIVE => self.held_live += 1,
+            resp::EVENTS => {
+                self.held_events += 1;
+                self.held_event_count += event_lines(&p);
             }
-            self.held_live += 1;
-        }
-        if ty == resp::EVENTS {
-            let n = event_lines(&p);
-            while (self.held_events >= MAX_HELD || self.held_event_count + n > MAX_EVENTS)
-                && let Some(i) = self.held.iter().position(|(t, _)| *t == resp::EVENTS)
-                && let Some((_, f)) = self.held.remove(i)
-            {
-                let (events, malformed) = lost_in(&f);
-                self.events_lost += events;
-                self.malformed_lost += malformed;
-                self.held_events -= 1;
-                self.held_event_count -= event_lines(&f);
-            }
-            self.held_events += 1;
-            self.held_event_count += n;
+            _ => {}
         }
         self.held.push_back((ty, p));
+        let last = self.held.len() - 1;
+        self.drop_superseded(last);
+        loop {
+            let live = self.held_live > MAX_HELD || self.held_bytes > MAX_HELD_BYTES;
+            let events = self.held_events > MAX_HELD || self.held_event_count > MAX_EVENTS || self.held_bytes > MAX_HELD_BYTES;
+            if !live && !events {
+                break;
+            }
+            // the frame just held stays
+            let old = self.held.len() - 1;
+            let Some(i) = self.held.range(..old).position(|(t, _)| *t == resp::LIVE && live || *t == resp::EVENTS && events) else { break };
+            let Some((t, f)) = self.held.remove(i) else { break };
+            self.released(t, &f);
+            if t == resp::EVENTS {
+                let (events, malformed) = lost_in(&f);
+                self.events_lost = self.events_lost.saturating_add(events);
+                self.malformed_lost = self.malformed_lost.saturating_add(malformed);
+            }
+            self.drop_superseded(i);
+        }
+    }
+
+    /// Drop the directory before position `i` if the next frame from there
+    /// on that is not events is a directory too: no sample needs it.
+    fn drop_superseded(&mut self, i: usize) {
+        let i = i.min(self.held.len());
+        let not_events = |(t, _): &(u8, Vec<u8>)| *t != resp::EVENTS;
+        let Some(before) = self.held.range(..i).rposition(not_events) else { return };
+        let after = self.held.range(i..).find(|f| not_events(f));
+        if self.held[before].0 == resp::DIRECTORY
+            && after.is_some_and(|f| f.0 == resp::DIRECTORY)
+            && let Some((t, f)) = self.held.remove(before)
+        {
+            self.released(t, &f);
+        }
+    }
+
+    /// Count a frame that is no longer held.
+    fn released(&mut self, ty: u8, p: &[u8]) {
+        self.held_bytes -= p.len();
+        match ty {
+            resp::LIVE => self.held_live -= 1,
+            resp::EVENTS => {
+                self.held_events -= 1;
+                self.held_event_count -= event_lines(p);
+            }
+            _ => {}
+        }
     }
 
     /// The oldest held frame.
     fn pop(&mut self) -> Option<(u8, Vec<u8>)> {
         let f = self.held.pop_front()?;
-        match f.0 {
-            resp::LIVE => self.held_live -= 1,
-            resp::EVENTS => {
-                self.held_events -= 1;
-                self.held_event_count -= event_lines(&f.1);
-            }
-            _ => {}
-        }
+        self.released(f.0, &f.1);
         Some(f)
     }
 
@@ -504,12 +620,15 @@ impl Pending {
         }
         let mut out = Vec::with_capacity(self.held_events);
         let mut rest = VecDeque::with_capacity(self.held.len());
-        for (ty, p) in self.held.drain(..) {
-            if ty == resp::EVENTS { out.push(p) } else { rest.push_back((ty, p)) }
+        for (ty, p) in std::mem::take(&mut self.held) {
+            if ty == resp::EVENTS {
+                self.released(ty, &p);
+                out.push(p);
+            } else {
+                rest.push_back((ty, p));
+            }
         }
         self.held = rest;
-        self.held_events = 0;
-        self.held_event_count = 0;
         out
     }
 
@@ -519,10 +638,18 @@ impl Pending {
     /// an `E` is the error it names. With `directory`, the answer is the
     /// `D` of a subscribe instead. `timeout` is how long the answer may
     /// take to start arriving, or stall once it has: live samples do not
-    /// count as progress. A timeout leaves the answer to be skipped when
-    /// it comes.
-    fn await_answer(&mut self, conn: &mut Conn, want: &[u8], timeout: Option<Duration>, directory: bool) -> Result<(u8, Vec<u8>), ConnError> {
-        let deadline = |t: Option<Duration>| t.and_then(|t| Instant::now().checked_add(t));
+    /// count as progress. `end` is when the whole answer must be there,
+    /// progress or not. A timeout leaves the answer to be skipped when it
+    /// comes.
+    fn await_answer(
+        &mut self,
+        conn: &mut Conn,
+        want: &[u8],
+        timeout: Option<Duration>,
+        end: Option<Instant>,
+        directory: bool,
+    ) -> Result<(u8, Vec<u8>), ConnError> {
+        let deadline = |t: Option<Duration>| [deadline(t), end].into_iter().flatten().min();
         let mut until = deadline(timeout);
         // bytes of the answer seen so far, to renew the deadline on progress
         let mut seen = 0;
@@ -575,16 +702,17 @@ impl Pending {
     }
 
     /// Send one request (`frame`: exactly one, not a subscribe) and wait
-    /// for its answer, one of the types in `want`.
-    fn request(&mut self, conn: &mut Conn, frame: &[u8], want: &[u8], timeout: Option<Duration>) -> Result<(u8, Vec<u8>), ConnError> {
+    /// for its answer, one of the types in `want`, at most `within` in all.
+    fn request(&mut self, conn: &mut Conn, frame: &[u8], want: &[u8], timeout: Option<Duration>, within: Option<Duration>) -> Result<(u8, Vec<u8>), ConnError> {
         // the answer must be the one frame after it that is not a live one
         let one = frame.first_chunk::<4>().is_some_and(|h| u32::from_le_bytes(*h) as usize + 4 == frame.len() && frame.len() > 4);
         if !one || frame[4] == req::SUBSCRIBE {
             let e = "a request must be one frame, and not a subscribe (Client::subscribe)";
             return Err(ConnError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)));
         }
-        conn.send_req(frame)?;
-        self.await_answer(conn, want, timeout, false)
+        let end = deadline(within);
+        conn.send_req(frame, shorter(timeout, within))?;
+        self.await_answer(conn, want, timeout, end, false)
     }
 }
 
@@ -677,7 +805,9 @@ impl Client {
     ///
     /// Unlike [`Client::over_command`], this completes the protocol hello
     /// handshake before returning so it can detect an incompatible remote
-    /// shell and fall back cleanly.
+    /// shell and fall back cleanly. Each shell tried is one ssh login; the
+    /// process remembers which one a host has, so the next connection to it
+    /// takes one.
     ///
     /// ```no_run
     /// # fn main() -> Result<(), bedside_client::ConnError> {
@@ -695,20 +825,16 @@ impl Client {
     /// suppressed stderr).
     pub fn over_ssh_with(host: &str, opts: &transport::SshOptions) -> Result<Client, ConnError> {
         let timeout = opts.connect_timeout.map(|s| Duration::from_secs(u64::from(s).max(1) + 5)).unwrap_or(SSH_HANDSHAKE_TIMEOUT);
-        let one;
-        let shells: &[transport::SshShell] = match opts.shell {
-            Some(sh) => {
-                one = [sh];
-                &one
-            }
-            None => &transport::SshShell::ALL,
-        };
-        ssh_try_shells(shells, |shell| {
+        let connect = |shell| {
             let cmd = transport::ssh_command_with(host, shell, opts)?;
             let s = transport::ChildStream::spawn(cmd).map_err(error::spawn_failed)?;
             let conn = auth::handshake(Conn::new(transport::Stream::Child(s)), None, Some(timeout))?;
             Ok(Client::from_conn(conn))
-        })
+        };
+        match opts.shell {
+            Some(sh) => ssh_try_shells(&[sh], connect),
+            None => KNOWN_SHELLS.connect(host, &opts.extra_args, connect),
+        }
     }
 
     /// [`Client::over_command`] on a child started: send the hello.
@@ -719,7 +845,7 @@ impl Client {
         // a command that ended (or closed its input) before the hello was
         // written shows on the first request, as when it ends a moment later:
         // its write fails the same way, and its read finds the end
-        match conn.send_req(&b) {
+        match conn.send_req(&b, Some(DEFAULT_TIMEOUT)) {
             Err(ConnError::Exited(_)) => {}
             Err(ConnError::Io(e))
                 if matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted) => {}
@@ -737,7 +863,10 @@ impl Client {
 
     /// How long to wait for each answer (default [`DEFAULT_TIMEOUT`]; None:
     /// no limit). It is how long the connection may stay silent: an answer
-    /// that keeps arriving is not cut off. A [`Subscription`] starts with it.
+    /// that keeps arriving is not cut off ([`Timed::within`] limits the
+    /// whole of it). A daemon that does not read the request for as long is
+    /// a [`ConnError::Timeout`] too, and the connection is over then. A
+    /// [`Subscription`] starts with it.
     pub fn set_timeout(&mut self, timeout: Option<Duration>) {
         self.timeout = timeout;
     }
@@ -865,11 +994,11 @@ impl Client {
     pub fn subscribe_with(mut self, sub: proto::Subscribe) -> Result<Subscription, SubscribeError> {
         let mut b = Vec::with_capacity(6);
         sub.frame(&mut b);
-        if let Err(e) = self.conn.send_req(&b) {
+        if let Err(e) = self.conn.send_req(&b, self.timeout) {
             return Err(SubscribeError::lost(e));
         }
         // late answers of requests that timed out are skipped on the way
-        let p = match self.pend.await_answer(&mut self.conn, &[], self.timeout, true) {
+        let p = match self.pend.await_answer(&mut self.conn, &[], self.timeout, None, true) {
             Ok((_, p)) => p,
             // the daemon answered E: the connection stays as it was
             Err(e @ ConnError::Server(_)) => return Err(SubscribeError { error: e, client: Some(Box::new(self)) }),
@@ -1135,10 +1264,10 @@ impl Subscription {
         let mut lost = std::mem::take(&mut self.pend.events_lost).saturating_add(past);
         if self.events.len() + new.len() + usize::from(lost > 0) > MAX_EVENTS {
             for e in self.events.drain(..).chain(new.drain(..)) {
-                lost += match e.kind {
+                lost = lost.saturating_add(match e.kind {
                     EventKind::Resync { dropped } => dropped,
                     _ => 1,
-                };
+                });
             }
         }
         if lost > 0 {
@@ -1212,7 +1341,7 @@ impl Subscription {
     /// [`ConnError::Timeout`] if none comes. Samples that arrive meanwhile
     /// are held, as during a request.
     pub fn next_event(&mut self, timeout: Option<Duration>) -> Result<Event, ConnError> {
-        let until = timeout.and_then(|t| Instant::now().checked_add(t));
+        let until = deadline(timeout);
         loop {
             let open = self.pull_events()?;
             if let Some(e) = self.events.pop_front() {
@@ -1329,9 +1458,8 @@ impl Subscription {
         }
     }
 
-    /// Wait for one more sample, `timeout` being how long the connection
-    /// may stay silent, or with a deadline when `until` is given.
-    fn wait_one(&mut self, timeout: Option<Duration>, until: Option<std::time::Instant>) -> Result<(), ConnError> {
+    /// Wait for one more sample, until `until` (None: no limit).
+    fn wait_one(&mut self, until: Option<Instant>) -> Result<(), ConnError> {
         loop {
             if self.take_buffered(false)? {
                 return Ok(());
@@ -1340,13 +1468,13 @@ impl Subscription {
                 Some(u) => {
                     // checked here: a peer that keeps sending other frames
                     // would keep fill(0) Ready past the deadline
-                    let left = u.saturating_duration_since(std::time::Instant::now());
+                    let left = u.saturating_duration_since(Instant::now());
                     if left.is_zero() {
                         return Err(ConnError::Timeout);
                     }
                     Some(left)
                 }
-                None => timeout,
+                None => None,
             };
             match self.conn.fill(wait)? {
                 Fill::Ready => {}
@@ -1357,13 +1485,13 @@ impl Subscription {
     }
 
     /// Wait for the next sample, up to the timeout ([`Subscription::set_timeout`];
-    /// it starts as the client's). A sample comes every sampling interval,
+    /// it starts as the client's), whatever else arrives meanwhile. A sample comes every sampling interval,
     /// the info's `interval`: set the timeout above it for a daemon that
     /// samples less often than every few seconds. A new directory on the
     /// way is taken in.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Sample<'_>, ConnError> {
-        self.wait_one(self.timeout, None)?;
+        self.wait_one(deadline(self.timeout))?;
         Ok(self.sample())
     }
 
@@ -1417,9 +1545,7 @@ impl Subscription {
     /// ```
     pub fn latest_or_wait(&mut self, timeout: Option<Duration>) -> Result<Sample<'_>, ConnError> {
         if !self.take_latest()? {
-            // a deadline past what Instant holds is no deadline
-            let until = timeout.and_then(|t| std::time::Instant::now().checked_add(t));
-            self.wait_one(None, until)?;
+            self.wait_one(deadline(timeout))?;
         }
         Ok(self.sample())
     }
@@ -2292,6 +2418,134 @@ mod tests {
         assert!(seen.windows(2).all(|w| w[0].0 + 1 == w[1].0), "in order");
         // the directory held between them applies from its place on
         assert_eq!((seen[49], seen[50], seen[60]), ((50, None), (51, Some(5.0)), (61, Some(7.0))));
+    }
+
+    /// The shell a host was found to have is asked alone from then on.
+    #[test]
+    fn a_hosts_shell_is_remembered() {
+        use std::os::unix::process::ExitStatusExt;
+        use transport::SshShell::{self, Cmd, Posix, PowerShell};
+        let exit = |c: i32| Err(ConnError::Exited(std::process::ExitStatus::from_raw(c << 8)));
+        let known = KnownShells::default();
+        // what each shell answers on the host -> the shells tried, the result
+        let go = |host: &str, answer: &dyn Fn(SshShell) -> Result<(), ConnError>| {
+            let mut tried = Vec::new();
+            let r = known.connect(host, &[], |sh| {
+                tried.push(sh);
+                answer(sh)
+            });
+            (tried, r.map_err(|e| e.failure()))
+        };
+        // a Unix host without bedside: three logins once, then one
+        let bare = |sh| if sh == Posix { exit(127) } else { exit(2) };
+        assert_eq!(go("bare", &bare), (vec![Posix, Cmd, PowerShell], Err(Failure::NotInstalled)));
+        assert_eq!(go("bare", &bare), (vec![Posix], Err(Failure::NotInstalled)));
+        // bedside was installed there
+        assert_eq!(go("bare", &|_| Ok(())), (vec![Posix], Ok(())));
+        // a Windows host
+        let win = |sh| if sh == PowerShell { Ok(()) } else { exit(1) };
+        assert_eq!(go("win", &win), (vec![Posix, Cmd, PowerShell], Ok(())));
+        assert_eq!(go("win", &win), (vec![PowerShell], Ok(())));
+        assert_eq!(go("win", &|_| exit(proto::NO_DAEMON_EXIT)), (vec![PowerShell], Err(Failure::NoDaemon)));
+        // its shell changed: the others are tried, and the new one kept
+        let cmd = |sh| if sh == Cmd { exit(127) } else { exit(1) };
+        assert_eq!(go("win", &cmd), (vec![PowerShell, Posix, Cmd], Err(Failure::NotInstalled)));
+        assert_eq!(go("win", &cmd), (vec![Cmd], Err(Failure::NotInstalled)));
+        // a host that cannot be reached teaches nothing
+        assert_eq!(go("off", &|_| exit(255)), (vec![Posix], Err(Failure::Transport)));
+        assert_eq!(go("off", &win), (vec![Posix, Cmd, PowerShell], Ok(())));
+    }
+
+    /// The counts a daemon sends are added without overflow, in the queue
+    /// of events and in the frames held during a request.
+    #[test]
+    fn absurd_loss_counts_do_not_overflow() {
+        let (mut s, _d) = subscribed();
+        let mut huge = Vec::new();
+        events_frame(&mut huge, 1, &[EventKind::Resync { dropped: u64::MAX }, EventKind::Resync { dropped: u64::MAX }]);
+        let mut many = Vec::new();
+        let kinds: Vec<EventKind> = (0..MAX_EVENTS).map(|_| listener_ev(80)).collect();
+        events_frame(&mut many, 2, &kinds);
+        s.keep_events(&huge[5..]);
+        s.keep_events(&many[5..]);
+        assert!(matches!(s.events.front().unwrap().kind, EventKind::Resync { dropped: u64::MAX }));
+        let mut p = Pending::default();
+        for _ in 0..3 {
+            p.hold(resp::EVENTS, huge[5..].to_vec());
+            p.hold(resp::EVENTS, many[5..].to_vec());
+        }
+        assert_eq!(p.events_lost, u64::MAX);
+    }
+
+    /// Held frames are bounded in bytes, and a directory that no sample
+    /// needs does not stay.
+    #[test]
+    fn held_frames_are_bounded_in_bytes() {
+        let sum = |p: &Pending| p.held.iter().map(|f| f.1.len()).sum::<usize>();
+        let big = proto::MAX_FRAME as usize / 2;
+        let mut p = Pending::default();
+        for k in 0..20u8 {
+            p.hold(resp::DIRECTORY, vec![k; big]);
+            p.hold(resp::EVENTS, b"t=1\nev=x\n".to_vec());
+        }
+        assert_eq!(p.held.iter().filter(|f| f.0 == resp::DIRECTORY).count(), 1);
+        assert_eq!(p.held.iter().find(|f| f.0 == resp::DIRECTORY).unwrap().1[0], 19, "the newest");
+        assert_eq!(p.held_events, 20);
+        for k in 0..20u8 {
+            p.hold(resp::LIVE, vec![k; big]);
+            p.hold(resp::DIRECTORY, vec![k; big]);
+            assert!(sum(&p) <= MAX_HELD_BYTES && p.held_bytes == sum(&p), "{}", sum(&p));
+        }
+        // the oldest went, the newest are there in order
+        assert_eq!(p.events_lost, 20);
+        let order: Vec<(u8, u8)> = p.held.iter().map(|f| (f.0, f.1[0])).collect();
+        assert_eq!(order.last(), Some(&(resp::DIRECTORY, 19)));
+        assert!(order.contains(&(resp::LIVE, 19)));
+        while p.pop().is_some() {}
+        assert_eq!((p.held_bytes, p.held_live, p.held_events, p.held_event_count), (0, 0, 0, 0));
+    }
+
+    /// A peer that keeps sending something else, or an answer a byte at a
+    /// time, does not hold a call past its limit.
+    #[test]
+    fn other_traffic_does_not_extend_the_limits() {
+        let (mut s, mut d) = subscribed();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let t = std::thread::spawn(move || {
+            let mut ev = Vec::new();
+            events_frame(&mut ev, 1, &[listener_ev(80)]);
+            while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                d.write_all(&ev).unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            d
+        });
+        s.set_timeout(Some(Duration::from_millis(100)));
+        let t0 = Instant::now();
+        assert!(matches!(s.next(), Err(ConnError::Timeout)));
+        assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut d = t.join().unwrap();
+        // an info answer that trickles in
+        let t = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            text_answer(&mut out, resp::INFO, &b"host=slow\n".repeat(8));
+            for b in out {
+                d.write_all(&[b]).unwrap();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            d
+        });
+        let long = Some(Duration::from_secs(20));
+        assert!(matches!(s.with_timeout(long).within(Duration::from_millis(100)).info(), Err(ConnError::Timeout)));
+        assert!(!t.is_finished(), "before the answer was complete");
+        let mut d = t.join().unwrap();
+        // and the connection goes on: that answer is skipped
+        let mut out = Vec::new();
+        text_answer(&mut out, resp::INFO, b"host=next\n");
+        d.write_all(&out).unwrap();
+        assert_eq!(s.with_timeout(long).info().unwrap().host(), Some("next"));
     }
 
     /// The held samples are bounded: the oldest go first.

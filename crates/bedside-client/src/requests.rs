@@ -34,9 +34,11 @@ impl ListeningRequest {
     /// ([`proto::listening::Listener::env`], in this order; at most
     /// [`proto::listening::MAX_ENV_NAMES`] names of at most
     /// [`proto::listening::MAX_ENV_NAME`] bytes, printable ASCII without
-    /// `=`). Local clients only, under the same rule as command lines: a
-    /// TCP client gets [`proto::listening::EnvStatus::Withheld`]. Adds to
-    /// names given before; a repeat is asked once.
+    /// `=`). They come where the daemon's `[api] proc_env` allows: by
+    /// default to local clients and to TCP clients authenticated over an
+    /// encrypted session; another gets
+    /// [`proto::listening::EnvStatus::Withheld`]. Adds to names given
+    /// before; a repeat is asked once.
     pub fn env<I, S>(mut self, names: I) -> ListeningRequest
     where
         I: IntoIterator<Item = S>,
@@ -83,6 +85,18 @@ fn changes_frame(cursor: &proto::changes::Cursor) -> Vec<u8> {
     let mut b = Vec::with_capacity(5 + proto::changes::CURSOR_LEN);
     proto::changes::request_frame(&mut b, cursor);
     b
+}
+
+/// An `r` request frame.
+fn names_frame(start: i64, end: i64) -> Vec<u8> {
+    let mut b = Vec::with_capacity(21);
+    proto::names_request_frame(&mut b, start, end);
+    b
+}
+
+/// Read an `M` answer.
+fn decode_marks(p: &[u8]) -> Result<proto::marks::Marks, ConnError> {
+    proto::marks::parse(p).map_err(|_| ConnError::corrupt("marks answer"))
 }
 
 /// A frame without a payload.
@@ -201,6 +215,8 @@ pub struct Timed<'a> {
     pend: &'a mut Pending,
     interval: &'a mut Option<Duration>,
     timeout: Option<Duration>,
+    /// the most a whole request may take
+    within: Option<Duration>,
     /// on a subscription: no subscribe frame through `request`
     subscribed: bool,
 }
@@ -217,7 +233,7 @@ impl Client {
     /// is: `c.with_timeout(Some(d)).sensors()`. Every typed request is
     /// there, and [`Timed::request`] for a frame built by hand.
     pub fn with_timeout(&mut self, timeout: Option<Duration>) -> Timed<'_> {
-        Timed { conn: &mut self.conn, pend: &mut self.pend, interval: &mut self.interval, timeout, subscribed: false }
+        Timed { conn: &mut self.conn, pend: &mut self.pend, interval: &mut self.interval, timeout, within: None, subscribed: false }
     }
 }
 
@@ -227,7 +243,7 @@ impl Subscription {
     /// events that arrive meanwhile are held as for
     /// [`Subscription::request`].
     pub fn with_timeout(&mut self, timeout: Option<Duration>) -> Timed<'_> {
-        Timed { conn: &mut self.conn, pend: &mut self.pend, interval: &mut self.interval, timeout, subscribed: true }
+        Timed { conn: &mut self.conn, pend: &mut self.pend, interval: &mut self.interval, timeout, within: None, subscribed: true }
     }
 }
 
@@ -237,15 +253,36 @@ impl Timed<'_> {
         self.timeout
     }
 
+    /// Limit each whole request to `limit` too: an answer that keeps
+    /// arriving, however slowly, is a [`ConnError::Timeout`] after it (and
+    /// skipped when it is complete, as after any timeout). The timeout
+    /// alone is how long the connection may stay silent.
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), bedside_client::ConnError> {
+    /// use std::time::Duration;
+    /// let mut c = bedside_client::Client::open("/run/user/1000/bedside.sock", None)?;
+    /// // 5 s of silence, or a minute in all
+    /// let info = c.with_timeout(Some(Duration::from_secs(5))).within(Duration::from_secs(60)).info()?;
+    /// # let _ = info;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn within(mut self, limit: Duration) -> Self {
+        self.within = Some(limit);
+        self
+    }
+
     /// [`Client::request`] (or [`Subscription::request`]) waiting this
     /// timeout.
     pub fn request(&mut self, frame: &[u8], want: u8) -> Result<Vec<u8>, ConnError> {
         let one = frame.first_chunk::<4>().is_some_and(|h| u32::from_le_bytes(*h) as usize + 4 == frame.len());
         if !self.subscribed && one && frame.get(4) == Some(&req::SUBSCRIBE) && want == resp::DIRECTORY {
-            self.conn.send_req(frame)?;
-            return self.pend.await_answer(self.conn, &[], self.timeout, true).map(|(_, p)| p);
+            let end = crate::deadline(self.within);
+            self.conn.send_req(frame, crate::shorter(self.timeout, self.within))?;
+            return self.pend.await_answer(self.conn, &[], self.timeout, end, true).map(|(_, p)| p);
         }
-        self.pend.request(self.conn, frame, &[want], self.timeout).map(|(_, p)| p)
+        self.pend.request(self.conn, frame, &[want], self.timeout, self.within).map(|(_, p)| p)
     }
 }
 
@@ -325,6 +362,66 @@ typed_requests! {
     fn history_range(&mut self, range: Range<SystemTime>, step: Duration, names: &[impl AsRef<str>]) -> Result<RFrame, ConnError> {
         let (s, e, st) = secs_of(&range, step)?;
         self.history(s, e, st, names)
+    }
+
+    /// The names of the series recorded in `[start, end)` (Unix seconds;
+    /// `r` → `R`; docs/PROTOCOL.md, "Requests"), those of devices that are
+    /// gone now included: a subscription's directory lists only the series
+    /// of now. The daemon looks at whole files, so a name may come from a
+    /// little outside the range and have no data in it. Daemons whose info
+    /// says so ([`Info::serves_names`]) answer it; another answers
+    /// [`ServerError::UnknownRequest`]. A range that is empty or out of
+    /// bounds fails with [`ServerError::BadRange`].
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), bedside_client::ConnError> {
+    /// let mut c = bedside_client::Client::open("/run/user/1000/bedside.sock", None)?;
+    /// let (start, end) = (1_790_000_000, 1_790_086_400);
+    /// if c.info()?.serves_names() {
+    ///     // every disk of that day, also one unplugged since
+    ///     let names = c.recorded_names(start, end)?;
+    ///     let disks: Vec<&String> = names.iter().filter(|n| n.starts_with("d.")).collect();
+    ///     let h = c.history(start, end, 60, &disks)?;
+    ///     println!("{} series", h.series.len());
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn recorded_names(&mut self, start: i64, end: i64) -> Result<Vec<String>, ConnError> {
+        let p = self.request(&names_frame(start, end), resp::NAMES)?;
+        proto::decode_names(&p).map_err(|_| ConnError::corrupt("names answer"))
+    }
+
+    /// The marks in `[start, end)` (Unix seconds): the host's boots and
+    /// suspends, the daemon's starts and the user's notes, for a timeline
+    /// (`m` → `M`; docs/PROTOCOL.md, "Marks"). Daemons whose info says so
+    /// ([`Info::serves_marks`]) answer it; another answers
+    /// [`ServerError::UnknownRequest`].
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), bedside_client::ConnError> {
+    /// let mut c = bedside_client::Client::open("/run/user/1000/bedside.sock", None)?;
+    /// for m in c.marks(1_790_000_000, 1_790_086_400)?.marks {
+    ///     println!("{} {} {}", m.t, m.kind.name(), m.text);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn marks(&mut self, start: i64, end: i64) -> Result<proto::marks::Marks, ConnError> {
+        let mut b = Vec::with_capacity(21);
+        proto::marks::request_frame(&mut b, start, end);
+        decode_marks(&self.request(&b, resp::MARKS)?)
+    }
+
+    /// Keep `text` as a note on now (`w` → `M`), and return it as kept:
+    /// one line without control characters, at most
+    /// [`proto::marks::MAX_TEXT`] bytes. On the local socket or pipe only:
+    /// over TCP the daemon answers [`ServerError::LocalOnly`]; a text with
+    /// nothing in it is [`ServerError::Corrupt`].
+    fn add_mark(&mut self, text: &str) -> Result<proto::marks::Mark, ConnError> {
+        let mut b = Vec::new();
+        proto::marks::add_frame(&mut b, text);
+        decode_marks(&self.request(&b, resp::MARKS)?)?.marks.pop().ok_or_else(|| ConnError::corrupt("marks answer"))
     }
 
     /// The host's top `n` processes by `key` (`p` → `P`; docs/PROTOCOL.md,
@@ -587,6 +684,48 @@ mod tests {
     /// A `P` row of every column: pid `pid`, 4096 bytes of memory.
     fn row(pid: u32) -> String {
         format!("{pid}\tme\t1.0\t4096\t-\t-\t-\t-\t-\tsh\t\t1\tS\t1\t0.50\t-\t-\t-\t-\t-\t-\t-\t1797000000000\t{pid}\t-")
+    }
+
+    /// recorded_names sends the range and reads the list, on a client and a
+    /// subscription; a daemon without the request says so.
+    #[test]
+    fn recorded_names_requests() {
+        use crate::testing::FakeDaemon;
+        let (mut c, mut d) = FakeDaemon::pair().unwrap();
+        let mut answer = Vec::new();
+        proto::names_frame(&mut answer, &["cpu".to_string(), "d.old.u".into()]);
+        d.frame(resp::NAMES, &answer[5..]).unwrap();
+        assert_eq!(c.recorded_names(100, 200).unwrap(), ["cpu", "d.old.u"]);
+        assert_eq!(d.request().unwrap(), (proto::req::NAMES, names_frame(100, 200)[5..].to_vec()));
+        d.frame(resp::NAMES, b"\x02\x00\x03\x00cpu").unwrap();
+        assert!(matches!(c.recorded_names(100, 200), Err(ConnError::Corrupt { .. })));
+        d.frame(resp::ERR, b"UnknownRequest").unwrap();
+        assert!(matches!(c.recorded_names(100, 200), Err(ConnError::Server(ServerError::UnknownRequest))));
+        d.directory(&[("cpu", 10)]).unwrap();
+        let mut s = c.subscribe().unwrap();
+        d.frame(resp::NAMES, &answer[5..]).unwrap();
+        assert_eq!(s.recorded_names(100, 200).unwrap().len(), 2);
+    }
+
+    /// marks and add_mark send their requests and read the answer.
+    #[test]
+    fn marks_requests() {
+        use crate::testing::FakeDaemon;
+        use proto::marks::{Mark, MarkKind};
+        let (mut c, mut d) = FakeDaemon::pair().unwrap();
+        d.frame(resp::MARKS, b"t=9\n\nt=5\tkind=boot\nt=7\tkind=note\ttext=hi\n").unwrap();
+        let m = c.marks(1, 8).unwrap();
+        assert_eq!(m.marks, [Mark::new(5, MarkKind::Boot), Mark::new(7, MarkKind::Note).with_text("hi")]);
+        let (ty, p) = d.request().unwrap();
+        assert_eq!((ty, proto::marks::decode_request(&p)), (proto::req::MARKS, Ok((1, 8))));
+        d.frame(resp::MARKS, b"t=9\n\nt=9\tkind=note\ttext=a b\n").unwrap();
+        assert_eq!(c.add_mark("a\nb").unwrap().text, "a b");
+        assert_eq!(d.request().unwrap(), (proto::req::ADD_MARK, b"a b".to_vec()));
+        d.frame(resp::MARKS, b"t=9\n\n").unwrap();
+        assert!(matches!(c.add_mark("x"), Err(ConnError::Corrupt { .. })));
+        d.request().unwrap();
+        d.frame(resp::ERR, b"LocalOnly").unwrap();
+        assert!(matches!(c.add_mark("x"), Err(ConnError::Server(ServerError::LocalOnly))));
     }
 
     /// processes_by_pid sends the list and reads the answer, and sends

@@ -41,11 +41,11 @@ look back on (fans, board and battery) are stored.
 Time is Unix seconds (UTC). Data are kept in three **tiers**, each split into
 fixed, epoch-aligned **chunks** (`chunk_start = t - t mod chunk_secs`):
 
-| tier  | slot interval        | chunk length | default retention | columns per series   |
+| tier  | slot interval        | chunk length | usual retention   | columns per series   |
 |-------|----------------------|--------------|-------------------|----------------------|
 | `raw` | sampling interval (2 s macOS, else 1 s; 1 s when it is under a second) | 3600 s (1 h) | 30 days  | 1: value      |
-| `1m`  | 60 s                 | 86400 s (1 day) | 2 years       | 4: n, min, avg, max  |
-| `15m` | 900 s                | 604800 s (7 days) | 10 years    | 4: n, min, avg, max  |
+| `1m`  | 60 s                 | 86400 s (1 day) | 2 years       | 5: n, min, avg, max, secs |
+| `15m` | 900 s                | 604800 s (7 days) | 10 years    | 5: n, min, avg, max, secs |
 
 A daemon whose `interval` is under a second (0.1 to 0.5 s) still stores
 one sample a second: the first of each second, at its slot's time, with
@@ -61,37 +61,56 @@ readings few look back on at that grain, and every reader of the store
 stored sample's rates cover the sample period before it (a quarter of a
 second at 0.25), not the whole second, so they are noisier than at 1 s.
 
-Retention is configurable (`[retention]` in the config). A chunk is deleted
+Retention is configurable (`[retention]` in the config). Without settings
+of its own, a machine gets a total limit picked from its disk and growth,
+256M at most, and how far each tier goes back follows from that total: less
+than the table on a busy machine, more where there is room
+([STORAGE.md](STORAGE.md#one-disk-limit-per-machine)). A chunk is deleted
 when its whole span is older than `now - retention`.
-Size budgets (`[budget]`; none by default) then delete whole files, oldest
-first, from a tier over its budget, and while all three together are over
+Size budgets (`[budget]`: the total, and any set per tier) then delete
+whole files, oldest first, from a tier over its budget, and while all three together are over
 `total`, the oldest deletable file of the tier whose oldest file is
 furthest through its retention (`(now - start) / retention`, ties in raw,
 1m, 15m order). The newest file of each kind and any file whose span
 reaches `now` are never deleted (`src/budget.rs`).
 
+A clock that jumps ahead would make all history look expired. So when no raw
+hour is stored for a week or more before the newest ones (or before `now`),
+the age limit counts from the end of what was stored before that gap, until
+24 hours are stored after it. A machine that was off that long so expires old
+data a day of running later.
+
 ## Directory layout
 
 ```
 <data>/                      default $XDG_STATE_HOME/bedside or ~/.local/state/bedside
-  lock                       flock(2) held by the running daemon
+  lock                       held by the running daemon: flock(2), on Windows
+                             the file opened without sharing
+  sock                       the daemon's Unix socket, unless $XDG_RUNTIME_DIR
+                             or the config puts it elsewhere (Windows: a named
+                             pipe, no file)
   wal                        write-ahead log of the open raw chunk
   wal.<n>                    WAL of a sealed hour not yet stored (a full disk)
+  wal.bad                    a WAL that did not read at a start (never read)
   generation                 counts changes to sealed chunk files (one byte each)
   raw/<start>.vch            sealed raw chunks (start = Unix seconds, decimal)
   1m/<start>.vch             1-minute rollup chunks
   15m/<start>.vch            15-minute rollup chunks
-  *.vch.bad                  chunks that failed to decode, moved aside (never read)
-  tz                         the machine's time zone and when it changed (text)
+  *.vch.bad                  chunks that failed to decode, moved aside (never read);
+                             deleted with their tier's retention
+  marks                      notes on times of the history (text, see below)
   changes                    writes into the past, for clients' sync cursors (text)
   collector/<host>/          another host's history, pulled by the collector
                              (docs/COLLECTOR.md): 1m/ and 15m/ rollup chunks
                              as above, `info` and `state` (text)
 ```
 
+A `tz` file left by bedside 0.3 is no longer read and can be deleted.
+
 Every complete file is written atomically: write `.tmp-<name>`, fsync,
 rename over `<name>`, fsync the directory. Readers ignore `.tmp-*`; one left
-by a crash is an unfinished write and may be deleted.
+by a crash is an unfinished write; the daemon deletes those in the tier
+directories after a day.
 
 "fsync" here and below means `fcntl(F_FULLFSYNC)` on macOS (falling back to
 `fsync()` where the file system refuses it), since a plain `fsync()` there
@@ -112,7 +131,8 @@ offset size  field
 6      1     u8 kind: 0 = raw, 1 = rollup
 7      1     u8 reserved = 0
 8      8     i64 start          chunk start, Unix seconds
-16     4     u32 interval       seconds per slot
+16     4     u32 interval       seconds per slot (raw: the `interval` it was
+                                sampled at, whatever is configured now)
 20     4     u32 slots          slots per column (chunk_secs / interval)
 24     4     u32 nseries
 28     ...   nseries entries
@@ -125,7 +145,7 @@ Entry:
 varint name_len, name bytes (UTF-8; a reader should not reject a chunk
                               only because a name is not valid UTF-8)
 varint scale                  (>= 1)
-u8     ncols                  1 for raw, 4 for rollup
+u8     ncols                  1 for raw, 5 for rollup (4 accepted for older files)
 varint body_len
 body   ncols encoded columns, back to back (column encoding below)
 ```
@@ -137,17 +157,21 @@ value in the chunk; readers treat an absent series as all-missing.
 
 ### Rollup columns
 
-For bucket `b` (time `start + b*interval`), the four columns hold:
+For bucket `b` (time `start + b*interval`), the five columns hold:
 
 - `n`: number of raw samples aggregated (0 or missing means no data).
 - `min`, `max`: minimum and maximum raw stored value.
 - `avg`: arithmetic mean of the raw stored values, rounded half up:
   `floor((2*sum + n) / (2*n))`.
+- `secs`: seconds covered by the aggregated samples (`n * sample_interval`,
+  unscaled; omitted in older 4-column files, where readers infer it from `n`).
 
-All four are in the series' scale. If a raw window was recorded with a
+`min`, `avg` and `max` are in the series' scale (`n` and `secs` are unscaled). If a raw window was recorded with a
 different scale than the rollup chunk, values are converted with
-`round(v * to_scale / from_scale)`. Rollups are always computed from raw data
-(both `1m` and `15m` are built from the sealed raw hour, not from each other).
+`round(v * to_scale / from_scale)`. A daemon's own rollups are always computed
+from raw data (both `1m` and `15m` are built from the sealed raw hour, not from
+each other); those under `collector/<host>/` are copies of the buckets the
+host answered with.
 A bucket is written by exactly one raw hour, because hour boundaries are also
 1-minute and 15-minute boundaries.
 
@@ -211,33 +235,51 @@ Payload, first byte = type:
 
 | type | contents | meaning |
 |------|----------|---------|
-| `H`  | i64 chunk start, u32 interval | starts a new open chunk; resets ids and previous values |
+| `H`  | i64 chunk start, u32 interval | the open chunk's start and slot interval; the first record, and the only one of its type. No ids are defined and every previous value is 0 at this point |
 | `D`  | varint id, varint scale, varint name_len + name | defines WAL series id `id` (ids are dense: 0, 1, 2, ... in order of definition) |
 | `S`  | varint slot, varint n, then n varints | one sample at `start + slot*interval`, for series ids 0..n-1 |
 
 In an `S` record each value is `0` (missing) or `zigzag(value - prev[id]) + 1`,
-where `prev[id]` is the last present value of that id since the `H` record
+where `prev[id]` is the last present value of that id before it
 (initially 0). Values are clamped to `[i32::MIN + 1, i32::MAX]` (i32::MIN is
 the protocol's "no value"), so every delta a writer produces fits easily in
-64 bits. `prev` is an i64; a reader must not trap on a CRC-valid but corrupt
+64 bits. `interval` divides 3600. `prev` is an i64; a reader must not trap on a CRC-valid but corrupt
 record whose deltas overflow it (wrap, or stop the replay there).
 
-Records are appended every tick and the file is fsynced every 30 s (so a crash
-loses at most ~30 s). On start, the daemon replays the WAL: it stops at the
+Each tick's records go to a buffer in memory, which is appended to the file
+and synced every `fsync_seconds` (30 by default) and at a clean stop. So a
+daemon that is killed, like a power cut, loses up to that much. On start, the
+daemon replays the WAL: it stops at the
 first record that is short or fails its CRC (a torn tail; it is dropped and
 the WAL rewritten). If the WAL's chunk is not the current hour (it is over,
-or ahead of a clock that was set back), or a raw chunk file for that hour
-exists already, it is sealed. When an hour ends the open chunk is sealed and
-the WAL restarts with a new `H` record. When the clock is set back before
-the open hour, that hour is sealed too and the hour of the new time is opened.
+or ahead of a clock that was set back), was sampled at another `interval`
+than the one configured now, or a raw chunk file for that hour exists
+already, it is sealed. When an hour ends the open chunk is sealed and a new
+WAL starts. When the clock is set back before the open hour, that hour is
+sealed too and the hour of the new time is opened. An hour opened a second
+time starts, in memory, with what was stored of it at the same interval.
+
+A new or rewritten WAL is written atomically like any complete file, so the
+old one stays until the new one is on disk. While it cannot be created (a
+full disk), samples are collected in memory only and creating it, with the
+hour so far, is retried about once a minute. A WAL without a valid `H` record
+is moved to `wal.bad`; one that cannot be read is kept as `wal.<n>`.
+
+A series in the WAL that has no value there is not taken over at a start, nor
+are the series of features bedside no longer has (`ag.*`, `tok.*`, `ses`,
+`ses.*`, `lim.*`); older chunk files still hold those, and they are not
+listed.
 
 Sealing an hour stores it in this order:
 
 1. If a raw chunk file for the hour exists already (sealed before a crash
    cut the WAL short, or an hour reopened after the clock was set back), the
    two are merged: each slot keeps the sealed hour's value and takes the
-   file's only where the sealed hour has none. A file there that does not
-   decode is moved aside (`.vch.bad`).
+   file's only where the sealed hour has none. Two intervals (it was changed
+   within the hour) are merged on the slots both fit, each sample filling
+   the slots its interval covered. A file there that does not decode is
+   moved aside (`.vch.bad`); one that cannot be read fails the step, as does
+   a rollup chunk in step 2.
 2. The `1m` and `15m` rollups are written.
 3. The raw chunk file is written.
 4. Time retention and `[budget]` limits run (also after a failed step, so a
@@ -253,7 +295,10 @@ is renamed `wal.<n>` (n counts up), so that a crash does not lose it. The
 daemon keeps collecting the next hour in a fresh `wal` and retries the queue,
 oldest first, about once a minute; a stored hour's `wal.<n>` is deleted. On
 start, each `wal.<n>` is replayed like `wal` and queued in order of n before
-the current WAL. Until stored, a queued hour is missing from query results.
+the current WAL; one that cannot be read is left for the next start. At most
+168 hours are queued: past that the oldest leaves memory, and its `wal.<n>`
+stays for the next start. Queries read a queued hour from memory, and leave
+out what the files have of it.
 
 A WAL write that fails part way is cut back to the last complete record
 before the next write, so that a torn record never sits in front of good ones.
@@ -273,31 +318,13 @@ hour: tens of KB a year).
 Before each query the daemon stats `generation` and drops everything it
 holds when the length or modification time differ from the last query's.
 Its own writes drop only the files they rewrote: it appends, and keeps the
-rest when the length then is exactly one more than it saw last. Each held
-chunk is also checked against its file's length and modification time
-(chunk files are replaced by rename, never written in place), so a writer
-that does not count its change (an older bedside) is still seen. A missing
-`generation` counts as length 0. A tool that edits chunk files by hand
-should append to `generation` afterwards, or restart the daemon.
-
-## Time zones (`tz`)
-
-The machine's time zone and when it changed, so that a past day of the
-machine is the day it was where the machine was then (a laptop that
-travels). Text, rewritten atomically when it changes: the first line
-`bedside-tz 1`, then one tab-separated line per zone, oldest first:
-
-- `since name offset`: from Unix time `since`, the zone `name` (its IANA
-  name as a JSON string, such as `"Europe/Berlin"`) whose UTC offset was
-  `offset` seconds then.
-
-The daemon notes the zone at its start and with each info it builds
-(about once a minute); a name other than the last line's adds a line
-(and makes the daemon re-read the zone, which also changes `tz` in its
-info). A time before the first line is in the first zone; the last
-line's zone is the machine's own; an earlier one is read from the system's
-tz database by name, else is its offset. Broken lines are skipped; at
-most 1000 lines are kept.
+rest when the length then is exactly one more than it saw last. While
+`generation` exists it is trusted: the chunk files themselves are not looked
+at again, so a writer that does not count its change is not seen. Only
+without a `generation` file is each held chunk checked against its file's
+length and modification time (chunk files are replaced by rename, never
+written in place). A tool that edits chunk files by hand must append to
+`generation` afterwards, or restart the daemon.
 
 ## Change journal (`changes`)
 
@@ -341,6 +368,27 @@ start). When a line cannot be written, the daemon goes on in memory under
 a new id and removes the file (retrying at later writes while that fails),
 so that no cursor is followed across the gap after a restart. The file is
 never needed to read the data.
+
+## Marks (`marks`)
+
+Notes on times of the history ([PROTOCOL.md](PROTOCOL.md#marks-m-and-w--m),
+src/marks.rs): a header line `bedside marks 1`, then one line per mark, as
+in an `M` answer:
+
+```
+bedside marks 1
+t=1799990000	kind=boot
+t=1800000100	kind=suspend	end=1800003700
+t=1800003900	kind=note	text=new kernel
+```
+
+A new mark is a line appended and synced, so the lines may be out of order;
+the daemon rewrites the file (atomically) when marks expire, when there are
+more than 4096, and when a suspend goes on. Marks expire with the longest
+`[retention]`; the size budgets do not count them (the file stays under
+about 1 MB). Lines that do not read are skipped. A file with another header
+is left alone, and the daemon then keeps its marks in memory, as a daemon
+built without storage always does.
 
 ## Size
 

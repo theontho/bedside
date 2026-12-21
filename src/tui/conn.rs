@@ -2,6 +2,7 @@
 //! fill-in after connecting and the frames that arrive; local sampling.
 
 use super::*;
+use bedside_client::AuthError;
 
 pub(super) struct Local {
     reg: Registry,
@@ -10,6 +11,29 @@ pub(super) struct Local {
     procs: crate::procs::Scanner,
     /// CPU package power since the last process scan (energy split)
     procs_w: crate::procs::PowerMean,
+}
+
+/// Samples missing between the last one and the one at `t` (the host slept,
+/// or its daemon stalled): the graphs get that many gaps, so a column's
+/// place says its time. None while less than two intervals are missing, or
+/// when the host's info does not give the interval.
+pub(super) fn missed(info: &Info, last_t: i64, t: i64) -> usize {
+    let Some(iv) = info.num("interval").filter(|v| v.is_finite() && *v > 0.0) else { return 0 };
+    let iv = iv.max(1.0);
+    let gap = t.saturating_sub(last_t) as f64;
+    if last_t <= 0 || gap <= 2.0 * iv {
+        return 0;
+    }
+    ((gap / iv).round() as usize).saturating_sub(1).min(HIST)
+}
+
+/// What `drain_frames` took from the connection.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Drained {
+    /// whole frames; 0 when only a part of one had arrived
+    pub frames: usize,
+    /// one of them is worth a draw at once: an answer, or the first sample
+    pub at_once: bool,
 }
 
 /// State of a host switched away from, restored on return within the TTL.
@@ -163,7 +187,7 @@ impl<'c> State<'c> {
 
     /// Arm the next reconnection attempt; returns the wait in seconds.
     fn schedule_reconnect(&mut self) -> u64 {
-        self.backoff_ms = if self.backoff_ms == 0 { 1000 } else { (self.backoff_ms * 2).min(10_000) };
+        self.backoff_ms = lost_wait_ms(self.backoff_ms);
         self.reconnect_at_ns = sys::mono_ns() + self.backoff_ms * 1_000_000;
         self.backoff_ms / 1000
     }
@@ -171,38 +195,54 @@ impl<'c> State<'c> {
     pub(super) fn conn_lost(&mut self, why: &str) {
         self.conn = None;
         let wait = self.schedule_reconnect();
-        self.set_conn_status(true, format_args!("daemon connection {why}; reconnecting in {wait}s (r now)"));
+        self.set_conn_status(true, |_| format!("daemon connection {why}; reconnecting in {wait}s (r now)"));
     }
 
     /// A connection attempt failed.
     pub(super) fn connect_failed(&mut self) {
         let wait = self.schedule_reconnect();
         let urgent = self.backoff_ms == 1000;
-        let h = self.hosts[self.host_i].clone();
+        let addr = self.hosts[self.host_i].addr.clone();
         if self.host_i == 0 {
             self.start_local();
-            let addr = if self.privacy >= 1 { "this host" } else { &h.addr };
-            self.set_conn_status(urgent, format_args!("no daemon on {addr}: sampling locally, retrying in {wait}s"));
-        } else if self.privacy >= 1 {
-            let name = self.host_name().into_owned();
-            self.set_conn_status(urgent, format_args!("cannot connect to {name}; retrying in {wait}s (r now)"));
-        } else {
-            self.set_conn_status(urgent, format_args!("cannot connect to {} ({}); retrying in {wait}s (r now)", h.name, h.addr));
-            if !self.have_data {
-                self.info.set(b"");
-                self.dir.clear();
+            self.set_conn_status(urgent, |p| {
+                let addr = if p >= 1 { "this host" } else { &addr };
+                format!("no daemon on {addr}: sampling locally, retrying in {wait}s")
+            });
+            return;
+        }
+        let (name, masked) = (self.hosts[self.host_i].name.clone(), self.host_name_at(1).into_owned());
+        self.set_conn_status(urgent, |p| {
+            if p >= 1 {
+                format!("cannot connect to {masked}; retrying in {wait}s (r now)")
+            } else {
+                format!("cannot connect to {name} ({addr}); retrying in {wait}s (r now)")
             }
+        });
+        if !self.have_data {
+            self.info.set(b"");
+            self.dir.clear();
         }
     }
 
-    /// The daemon refused to authenticate us: no automatic retries (they
-    /// would only run into its rate limit); `r` tries again.
-    fn auth_failed(&mut self, why: String) {
+    /// The daemon refused to authenticate us. A refusal that can pass by
+    /// itself (its rate limit, a garbled handshake) is tried again after a
+    /// long wait; a token it does not take is not, and `r` tries again.
+    pub(super) fn auth_failed(&mut self, e: &AuthError) {
         self.conn = None;
-        self.reconnect_at_ns = 0;
-        self.backoff_ms = 0;
-        let name = self.host_name().into_owned();
-        self.set_conn_status(true, format_args!("auth failed for {name}: {why} (r retries)"));
+        let why = refusal(e);
+        let names = [self.host_name_at(0).into_owned(), self.host_name_at(1).into_owned()];
+        let name = |p: u8| &names[usize::from(p >= 1)];
+        if retryable(e) {
+            self.backoff_ms = refused_wait_ms(self.backoff_ms, e);
+            self.reconnect_at_ns = sys::mono_ns() + self.backoff_ms * 1_000_000;
+            let wait = self.backoff_ms / 1000;
+            self.set_conn_status(true, |p| format!("{} refused the connection: {why}; retrying in {wait}s (r now)", name(p)));
+        } else {
+            self.reconnect_at_ns = 0;
+            self.backoff_ms = 0;
+            self.set_conn_status(true, |p| format!("auth failed for {}: {why} (r retries)", name(p)));
+        }
         if !self.have_data {
             self.info.set(b"");
             self.dir.clear();
@@ -212,12 +252,12 @@ impl<'c> State<'c> {
 
     /// The daemon speaks another protocol version: no automatic retries
     /// (it will not change by itself); `r` tries again.
-    fn wrong_version(&mut self, e: &ConnError) {
+    pub(super) fn wrong_version(&mut self, e: &ConnError) {
         self.conn = None;
         self.reconnect_at_ns = 0;
         self.backoff_ms = 0;
-        let name = self.host_name().into_owned();
-        self.set_conn_status(true, format_args!("{name}: {e} (r retries)"));
+        let names = [self.host_name_at(0).into_owned(), self.host_name_at(1).into_owned()];
+        self.set_conn_status(true, |p| format!("{}: {e} (r retries)", names[usize::from(p >= 1)]));
         // sampling here while no daemon answered: one does now, so stop
         // and say which to upgrade
         if self.local.take().is_some() {
@@ -235,7 +275,7 @@ impl<'c> State<'c> {
     /// A retry after a lost or failed connection (the status line says so):
     /// keep saying it until data arrives, not a plain "loading…".
     fn is_retry(&self) -> bool {
-        !self.conn_status.is_empty() && self.loaded == Some(self.host_i)
+        !self.conn_status().is_empty() && self.loaded == Some(self.host_i)
     }
 
     /// Subscribe on a fresh connection.
@@ -247,6 +287,7 @@ impl<'c> State<'c> {
         self.last_frame_ns = sys::mono_ns();
         self.local = None;
         self.hist_oldest = None;
+        self.marks.clear();
         self.hist_asked = false;
         let mut b = Vec::with_capacity(16);
         proto::empty_frame(&mut b, proto::req::INFO);
@@ -256,43 +297,68 @@ impl<'c> State<'c> {
         self.clear_all_status();
         self.await_live = retry;
         if retry {
-            let host = self.host_name().into_owned();
-            self.set_conn_status(true, format_args!("reconnected; waiting for data from {host}…"));
+            let names = [self.host_name_at(0).into_owned(), self.host_name_at(1).into_owned()];
+            self.set_conn_status(true, |p| format!("reconnected; waiting for data from {}…", names[usize::from(p >= 1)]));
         }
         self.pend_live.clear();
         self.late_prefill = None;
+        // answers asked for on the last connection never come
+        self.z_out = 0;
     }
 
-    /// Without a terminal (dump, tests): the whole connect sequence.
+    /// (Re)connect the current host. The connection is opened on a thread
+    /// and the main loop goes on (keys, drawing): a cached host shows at
+    /// once, and holding Tab never waits for the network; `finish_connect`
+    /// takes it. Without a terminal (dump, tests) nothing else runs
+    /// meanwhile: the whole sequence, history included, is waited for.
     pub(super) fn connect_host(&mut self) {
         self.conn = None;
         let retry = self.is_retry();
+        if self.loaded != Some(self.host_i) {
+            self.opener = Opener::default(); // another host's
+        }
         let since = self.switch_state();
-        let (addr, token) = (self.hosts[self.host_i].addr.clone(), self.hosts[self.host_i].token.clone());
         self.auth_err = None;
         self.version_err = None;
-        match crate::auth::open(&addr, &token, 3000) {
+        self.connecting = true;
+        let h = &self.hosts[self.host_i];
+        self.opener.start(&h.addr, &h.token, self.wake.as_ref());
+        self.opening = (retry, since);
+        if self.tty {
+            return;
+        }
+        while !self.finish_connect() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let until = sys::mono_ns() + self.prefill_ns;
+        while self.prefill.is_some() && sys::mono_ns() < until {
+            let Some(cn) = self.conn.as_mut() else { break };
+            match cn.fill(proto::ms(100)) {
+                Ok(Fill::Ready) => {
+                    self.drain_frames();
+                }
+                Ok(Fill::Eof) | Err(_) => break,
+                Ok(Fill::WouldBlock) => {}
+            }
+        }
+        self.timeout_prefill();
+    }
+
+    /// Take the connection being opened, if it is done. True when it was.
+    pub(super) fn finish_connect(&mut self) -> bool {
+        let Some(res) = self.opener.poll() else { return false };
+        self.connecting = false;
+        let (retry, since) = self.opening;
+        match res {
             Ok(cn) => {
                 self.connected(cn, retry);
                 self.start_prefill(since);
-                // without a terminal nothing else runs meanwhile: wait for it
-                let until = sys::mono_ns() + self.prefill_ns;
-                while self.prefill.is_some() && sys::mono_ns() < until {
-                    let Some(cn) = self.conn.as_mut() else { break };
-                    match cn.fill(proto::ms(100)) {
-                        Ok(Fill::Ready) => {
-                            self.drain_frames();
-                        }
-                        Ok(Fill::Eof) | Err(_) => break,
-                        Ok(Fill::WouldBlock) => {}
-                    }
-                }
-                self.timeout_prefill();
             }
-            Err(ConnError::Auth(why)) => self.auth_failed(proto::why(&why)),
+            Err(ConnError::Auth(why)) => self.auth_failed(&why),
             Err(e @ ConnError::Version { .. }) => self.wrong_version(&e),
             Err(_) => self.connect_failed(),
         }
+        true
     }
 
     fn apply_pend_live(&mut self) {
@@ -523,12 +589,13 @@ impl<'c> State<'c> {
         self.apply_pend_live();
     }
 
-    pub(super) fn drain_frames(&mut self) -> bool {
+    pub(super) fn drain_frames(&mut self) -> Drained {
         let mut p = std::mem::take(&mut self.frame_buf);
-        let mut now = false;
+        let mut got = Drained::default();
         while let Some(cn) = self.conn.as_mut() {
             let Ok(Some(ty)) = cn.poll_frame_into(&mut p) else { break };
-            now |= ty != resp::LIVE || !self.have_data;
+            got.frames += 1;
+            got.at_once |= ty != resp::LIVE || !self.have_data;
             match ty {
                 resp::DIRECTORY => {
                     self.on_directory(&p);
@@ -562,14 +629,16 @@ impl<'c> State<'c> {
                 resp::ERR if self.late_prefill.is_some() => {
                     self.late_prefill = None;
                 }
+                resp::ERR if self.z_out > 0 => self.zoom_answered(),
                 proto::resp::PROCS => self.pv.on_procs(&p),
                 proto::resp::SENSORS => self.pv.on_sensors(&p),
                 proto::resp::CHANGES => self.on_changes(&p),
+                proto::resp::MARKS => self.marks = proto::marks::parse(&p).map(|m| m.marks).unwrap_or_default(),
                 _ => {}
             }
         }
         self.frame_buf = p;
-        now
+        got
     }
 
     pub(super) fn on_directory(&mut self, p: &[u8]) {
@@ -598,6 +667,7 @@ impl<'c> State<'c> {
 
     pub(super) fn on_live(&mut self, p: &[u8]) {
         if let Ok(t) = self.dir.on_live(p) {
+            let gaps = missed(&self.info, self.last_t, t);
             // a daemon that samples more than once a second: the graphs
             // take one sample a second (the first), the numbers every one
             let again = t == self.last_t && self.info.num("interval").is_some_and(|i| i < 1.0);
@@ -610,10 +680,14 @@ impl<'c> State<'c> {
                 self.clear_conn_status();
             }
             if !again {
+                for _ in 0..gaps {
+                    self.push_derived(Derived::default());
+                }
+                self.tracks.push_gaps(gaps);
                 self.push_hist();
-                self.hist_fresh = (self.hist_fresh + 1).min(HIST);
+                self.hist_fresh = (self.hist_fresh + gaps + 1).min(HIST);
                 if let Some(lp) = self.late_prefill.as_mut() {
-                    lp.live_since = (lp.live_since + 1).min(HIST);
+                    lp.live_since = (lp.live_since + gaps + 1).min(HIST);
                 }
                 if self.hist_upto.is_some() || self.hist_fresh >= HIST {
                     self.hist_upto = Some(sys::now());
@@ -638,61 +712,6 @@ impl<'c> State<'c> {
         self.h_ram.push(d.ram);
         self.h_rx.push(d.rx);
         self.h_tx.push(d.tx);
-    }
-}
-
-impl App<'_> {
-    /// (Re)connect the current host. The connection is opened on a thread
-    /// and the loop goes on (keys, drawing): a cached host shows at once,
-    /// and holding Tab never waits for the network. `finish_connect` takes
-    /// the connection when the thread is done.
-    pub(super) fn connect_host(&mut self) {
-        if !self.st.tty {
-            return self.st.connect_host();
-        }
-        self.st.conn = None;
-        let retry = self.st.is_retry();
-        let since = self.st.switch_state();
-        self.st.connecting = true;
-        let (addr, token) = (self.st.hosts[self.st.host_i].addr.clone(), self.st.hosts[self.st.host_i].token.clone());
-        self.st.auth_err = None;
-        self.st.version_err = None;
-        let (tx, rx) = std::sync::mpsc::channel();
-        let wake = self.wake.as_ref().and_then(|w| w.try_clone().ok());
-        std::thread::spawn(move || {
-            // after a newer switch nobody listens: the connection is dropped
-            if tx.send(crate::auth::open(&addr, &token, 3000)).is_ok()
-                && let Some(mut w) = wake
-            {
-                let _ = io::Write::write(&mut w, b"c");
-            }
-        });
-        self.opening = Some(Opening { host_i: self.st.host_i, retry, since, rx });
-    }
-
-    /// Take the connection the thread opened, if it is done. True when it was.
-    pub(super) fn finish_connect(&mut self) -> bool {
-        let Some(op) = self.opening.as_ref() else { return false };
-        let res = match op.rx.try_recv() {
-            Ok(r) => r,
-            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(ConnError::Closed),
-        };
-        let Some(op) = self.opening.take() else { return false };
-        if op.host_i != self.st.host_i {
-            return false;
-        }
-        self.st.connecting = false;
-        match res {
-            Ok(cn) => {
-                self.st.connected(cn, op.retry);
-                self.st.start_prefill(op.since);
-            }
-            Err(ConnError::Auth(why)) => self.st.auth_failed(proto::why(&why)),
-            Err(e @ ConnError::Version { .. }) => self.st.wrong_version(&e),
-            Err(_) => self.st.connect_failed(),
-        }
-        true
     }
 }
 

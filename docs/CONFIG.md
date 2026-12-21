@@ -33,7 +33,7 @@ price_per_kwh = 0.55          # enables cost figures (none by default)
 currency = "$"
 baseline_watts = 30           # unmeasured parts, added for the wall estimate
 psu_efficiency = 0.9          # 0.1 to 1.0; the wall estimate divides by it
-interval = 1                  # seconds between samples, 1 to 3600, or 0.1 0.125 0.2 0.25 0.5 (default 1, 2 on macOS)
+interval = 1                  # seconds between samples: a divisor of 3600, or 0.1 0.125 0.2 0.25 0.5 (default 1, 2 on macOS)
 fsync_seconds = 30            # how often the write-ahead log is synced, 1 to 86400
 data_dir = "~/.local/state/bedside"
 mouse = true                  # TUI clicks, wheel and swipes (false: the terminal keeps its selection)
@@ -47,11 +47,11 @@ tz = "local"                  # the zone days and times are shown in: local, hos
 | `currency` | `"$"` | Prefix of every cost figure |
 | `baseline_watts` | 30 | Watts of parts nothing measures (board, disks, fans), added for the wall estimate when no whole-system sensor is there |
 | `psu_efficiency` | 0.9 | The power supply's efficiency; the wall estimate divides by it |
-| `interval` | 1 (2 on macOS) | Seconds between samples of the daemon, and of the TUI when it samples by itself; `--interval` overrides it. The daemon also takes a fraction of a second that divides it (0.1, 0.125, 0.2, 0.25 or 0.5): live clients then get that many samples a second, to the millisecond when they ask (docs/PROTOCOL.md, "Live sample times"), while the store keeps one a second (docs/FORMAT.md). Everything else (the TUI sampling by itself, `show`, `tail`) takes such a value as 1 |
+| `interval` | 1 (2 on macOS) | Seconds between samples of the daemon, and of the TUI when it samples by itself; `--interval` overrides it. A whole number must divide 3600 (1, 2, 3, 4, 5, 6, 8, 9, 10, 12, 15, 20, 30, 60, ...), so that each hour of the store holds a whole number of samples. The daemon also takes a fraction of a second that divides it (0.1, 0.125, 0.2, 0.25 or 0.5): live clients then get that many samples a second, to the millisecond when they ask (docs/PROTOCOL.md, "Live sample times"), while the store keeps one a second (docs/FORMAT.md). Everything else (the TUI sampling by itself, `show`, `tail`) takes such a value as 1 |
 | `fsync_seconds` | 30 | How often the daemon syncs the write-ahead log (the open hour) to disk |
 | `data_dir` | `$XDG_STATE_HOME/bedside`, else `~/.local/state/bedside` (`%LOCALAPPDATA%\bedside` on Windows) | Where the store lives; `--data` overrides it |
 | `mouse` | `true` | Mouse and touch reporting in the TUI; `--no-mouse` turns it off |
-| `mem_graphs` | `"merged"` | The memory box: one stacked graph, or `"split"` for one graph per kind |
+| `mem_graphs` | `"merged"` | The memory box: one stacked graph, or `"split"` for one graph per kind (any other value is an error) |
 | `tz` | `"local"` | The zone the TUI, `summary` and `export` show days and times in: `"local"` (this machine's), `"host"` (the host's), `"UTC"`, an IANA name (`"Asia/Kolkata"`) or an offset (`"+05:30"`); `--tz` overrides it (docs/CLI.md) |
 
 ## `[retention]`
@@ -80,7 +80,8 @@ raw = 30                      # 1-second (2 s on macOS) samples, hourly files
 
 Size limits on top of the retention. After each hourly retention pass a
 category over its budget loses its oldest whole files until it fits
-(docs/STORAGE.md). Any other key is an error.
+(docs/STORAGE.md). Any other key is ignored with a warning, as everywhere
+in the file.
 
 `total` is `"auto"` unless set: the limit the planner recommends for this
 machine from the disk the data is on and how fast the history grows,
@@ -134,7 +135,7 @@ proc_env = "auto"             # environment variables a listening request names:
 |---|---|---|
 | `socket` | `$XDG_RUNTIME_DIR/bedside.sock`, else `sock` in the data directory; on Windows the pipe `\\.\pipe\bedside-<your SID>` | The local socket; `--socket` overrides it |
 | `listen` | none | Addresses the read-only TCP API listens on (port 7777 by convention). Each is retried every 30 s until it binds |
-| `auth` | unset | `"required"`: TCP clients must hold a token. `"off"`: no tokens. Unset: required when the tokens file exists; without one, a listener reachable from the network stops the daemon with a config error and a loopback-only one runs with a warning. Anything else is an error |
+| `auth` | unset | `"required"`: TCP clients must hold a token. `"off"`: no tokens. Unset: required when the tokens file exists; without one, a listener reachable from the network stops the daemon with a config error and a loopback-only one runs with a warning until the file appears, then requires tokens. Anything else is an error |
 | `tokens` | `~/.config/bedside/tokens` | The daemon's tokens file (`bedside token`) |
 | `proc_args` | `"auto"` | Who gets process command lines (in the process list and the listening sockets); the others get program names. See the table below |
 | `proc_env` | `"auto"` | Who gets the environment variables a listening-sockets request names (only those it names); the others get `env=withheld`. See the table below |
@@ -216,6 +217,18 @@ retention_1m = "30d"    # this host's own retention
 retention_15m = "0"
 ```
 
+## `[custom]`
+
+The daemon records the numbers in the files of one directory as the series
+`x.<name>` (docs/METRICS.md, "Custom metrics"). Off unless `dir` is set;
+a change takes a restart.
+
+```toml
+[custom]
+dir = "~/.config/bedside/metrics.d"   # files of "name value" lines (an absolute path)
+max_age = "5m"          # a file not written for this long is ignored (20s to 1y)
+```
+
 ## `[thresholds]`
 
 `summary`'s "% of time above". Keys are series names or globs; an exact
@@ -238,6 +251,13 @@ The TUI's host-view options. bedside writes this section itself when you
 change an option in the `?` overlay or toggle a panel, and
 `bedside import-btop` fills it from btop's `btop.conf`; the names are
 btop's where btop has the option. Booleans are `true`/`false`.
+
+Whatever writes the config (the TUI, `bedside storage`, the daemon,
+`import-btop`) changes only the keys that changed, in their lines:
+comments, other sections and keys bedside does not know stay. A config
+that is a symlink stays one (the file it points to is written), and keeps
+its permissions. A file that is not UTF-8, or that does not load, is
+reported and left as it is.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -267,10 +287,10 @@ btop's where btop has the option. Booleans are `true`/`false`.
 | `zfs_arc_cached` | `true` | Count the ZFS ARC as cache, not used memory |
 | `show_io_stat` | `true` | I/O rates in the disks box |
 | `io_mode` | `false` | Mirrored read/write graphs per disk (`I` toggles it) |
-| `disks_filter` | `""` | Only these filesystems in the disks box, by label or mount point, separated by spaces; `exclude=` first: all but these |
+| `disks_filter` | `""` | Only these filesystems (and their disks) in the disks box, by label (`data`) or mount point (`/mnt/data`), separated by spaces; `exclude=` first: all but these |
 | `custom_cpu_name` | `""` | A CPU name to show instead of the model |
 | `update_ms` | auto | Redraw period in ms (200 to 60000); `0` or `"auto"` follows the host's sample interval |
-| `follow_btop` | `"auto"` | Take options and palette from btop's own config, live; `auto` does so under Omarchy |
+| `follow_btop` | `"auto"` | Take options and palette from btop's own config, live; `auto` does so under Omarchy. An option changed in bedside meanwhile holds until bedside exits |
 
 ## `[theme]`
 
@@ -279,7 +299,7 @@ a dark terminal background and `light` on a light one (docs/TUI.md#colours).
 
 ```toml
 [theme]
-preset = "auto"               # auto, default, dark, light, dusk or mono (Theme in the ? overlay saves it)
+preset = "auto"               # auto, default, dark, light, dusk, mono or colorblind (Theme in the ? overlay saves it)
 dark = "default"              # with auto: the preset for a dark background
 light = "light"               # ... and for a light one
 cpu_box = "#556d59"           # colour keys override the preset

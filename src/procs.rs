@@ -12,9 +12,10 @@
 //!   needs eBPF or netlink sock_diag with root, so it is not offered; energy
 //!   is an estimate: CPU package power split by CPU time share ("est").
 //! - macOS: proc_pid_rusage for processes of the daemon's user only (others
-//!   are counted as unreadable): CPU time, phys_footprint, disk bytes and
-//!   ri_energy_nj (measured energy). Network per process comes from
-//!   /usr/bin/nettop, run once per refresh while a client sorts by network.
+//!   are counted as unreadable, unless the root helper is installed and reads
+//!   them all): CPU time, phys_footprint, disk bytes and ri_energy_nj
+//!   (measured energy). Network per process comes from /usr/bin/nettop, run
+//!   every 5 s on a thread of its own while a client sorts by network.
 //! - Windows: NtQuerySystemInformation lists every process of every user:
 //!   CPU time, private working set, I/O bytes (all reads and writes, not
 //!   only disk). No per-process network or energy.
@@ -200,7 +201,7 @@ pub fn top_n(list: &[Proc], k: Key, n: usize) -> Vec<usize> {
         idx.select_nth_unstable_by(n, cmp);
         idx.truncate(n);
     }
-    idx.sort_by(cmp);
+    idx.sort_unstable_by(cmp);
     idx
 }
 
@@ -208,9 +209,20 @@ pub fn top_n(list: &[Proc], k: Key, n: usize) -> Vec<usize> {
 pub fn top_of(list: &[Proc], k: Key, n: usize, pids: &[u32]) -> Vec<usize> {
     let want: std::collections::HashSet<u32, sys::FastBuildHasher> = pids.iter().copied().collect();
     let mut idx: Vec<usize> = (0..list.len()).filter(|&i| u32::try_from(list[i].pid).is_ok_and(|p| want.contains(&p))).collect();
-    idx.sort_by(|&a, &b| by_rank(list, k, a, b));
+    idx.sort_unstable_by(|&a, &b| by_rank(list, k, a, b));
     idx.truncate(n);
     idx
+}
+
+/// [`top_n`] among the processes whose name or pid holds `text` (whatever
+/// the case), and how many there are.
+fn top_named(list: &[Proc], k: Key, n: usize, text: &str) -> (Vec<usize>, usize) {
+    let text = text.to_lowercase();
+    let mut idx: Vec<usize> = (0..list.len()).filter(|&i| list[i].name.to_lowercase().contains(&text) || list[i].pid.to_string().contains(&text)).collect();
+    let all = idx.len();
+    idx.sort_by(|&a, &b| by_rank(list, k, a, b));
+    idx.truncate(n);
+    (idx, all)
 }
 
 // ---------------------------------------------------------------- Linux parsers
@@ -557,6 +569,10 @@ pub struct Header {
     pub interval: f64,
     /// seconds the 12-hour energy column covers (0: not offered)
     pub e12span: f64,
+    /// the answer to a request for single pids, not the top rows
+    pub by_pid: bool,
+    /// the answer to a request for a name: how many processes match it
+    pub matches: Option<usize>,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -590,6 +606,8 @@ pub struct Row {
     pub e12: Option<f64>,
     /// power assertion codes, comma-joined: sys disp bg net (macOS)
     pub sleep: String,
+    /// start time, Unix ms (None: unknown or omitted)
+    pub start_ms: Option<i64>,
     /// normalized cgroup v2 container or systemd unit label (Linux; empty when absent)
     pub cgroup: String,
 }
@@ -635,6 +653,8 @@ pub fn parse(payload: &[u8], max: usize) -> (Header, Vec<Row>) {
             "window" => hdr.window = opt_num(v).unwrap_or(0.0),
             "interval" => hdr.interval = opt_num(v).unwrap_or(0.0),
             "e12span" => hdr.e12span = opt_num(v).unwrap_or(0.0),
+            "pids" => hdr.by_pid = true,
+            "matches" => hdr.matches = v.parse().ok(),
             _ => {}
         }
     }
@@ -671,7 +691,7 @@ pub fn parse(payload: &[u8], max: usize) -> (Header, Vec<Row>) {
         let e12 = opt_num(next());
         let sleep = next();
         let sleep = if sleep == "-" { String::new() } else { sleep.to_string() };
-        let _start_ms = next();
+        let start_ms = next().parse::<i64>().ok().filter(|&v| v > 0);
         let _pgid = next();
         let _tpgid = next();
         let gpu_mem = opt_u64(next());
@@ -701,6 +721,7 @@ pub fn parse(payload: &[u8], max: usize) -> (Header, Vec<Row>) {
             gpu_mem,
             e12,
             sleep,
+            start_ms,
             cgroup,
         });
     }
@@ -931,6 +952,101 @@ struct ProcMeta {
     cgroup: Option<String>,
 }
 
+/// Per-process network bytes of one run of nettop, and the rates since the
+/// run before.
+#[derive(Default)]
+struct NetReading {
+    t_ns: u64,
+    totals: HashMap<i32, [u64; 2], sys::FastBuildHasher>,
+    rates: HashMap<i32, [f64; 2], sys::FastBuildHasher>,
+}
+
+impl NetReading {
+    /// The reading after `self` from nettop's output. Its counters are per
+    /// open socket, so a closed socket lowers a total: such deltas count as 0.
+    fn next(&self, t_ns: u64, out: &str) -> NetReading {
+        let dt = if self.t_ns > 0 { t_ns.saturating_sub(self.t_ns) as f64 / 1e9 } else { 0.0 };
+        let mut r = NetReading { t_ns, ..Default::default() };
+        for (pid, rx, tx) in out.split('\n').filter_map(parse_nettop_line) {
+            r.totals.insert(pid, [rx, tx]);
+            if dt > 0.0
+                && let Some(p) = self.totals.get(&pid)
+            {
+                r.rates.insert(pid, [rx.saturating_sub(p[0]) as f64 / dt, tx.saturating_sub(p[1]) as f64 / dt]);
+            }
+        }
+        r
+    }
+}
+
+/// nettop on a thread of its own: a run takes up to a second and a half,
+/// and the daemon's one thread (samples, clients) must not wait for it. The
+/// thread starts when a client first wants network data and ends by itself
+/// once none has for NET_KEEP_NS.
+#[derive(Default)]
+struct NetPoller {
+    shared: std::sync::Arc<NetShared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct NetShared {
+    last: std::sync::Mutex<NetReading>,
+    until_ns: std::sync::atomic::AtomicU64,
+}
+
+const NET_KEEP_NS: u64 = 10_000_000_000;
+const NET_EVERY: std::time::Duration = std::time::Duration::from_millis(4900);
+
+impl NetPoller {
+    /// Keep `run` (nettop's output) going for NET_KEEP_NS from now.
+    fn want(&mut self, now_ns: u64, run: fn() -> Option<String>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.shared.until_ns.store(now_ns.saturating_add(NET_KEEP_NS), Relaxed);
+        if self.thread.as_ref().is_some_and(|t| !t.is_finished()) {
+            return;
+        }
+        // what an earlier thread read is from before the pause
+        self.shared = Default::default();
+        self.shared.until_ns.store(now_ns.saturating_add(NET_KEEP_NS), Relaxed);
+        let sh = self.shared.clone();
+        let body = move || {
+            while sys::mono_ns() < sh.until_ns.load(Relaxed) {
+                if let Some(out) = run()
+                    && let Ok(mut last) = sh.last.lock()
+                {
+                    *last = last.next(sys::mono_ns(), &out);
+                }
+                std::thread::park_timeout(NET_EVERY);
+            }
+        };
+        self.thread = std::thread::Builder::new().name("nettop".into()).spawn(body).ok();
+    }
+
+    /// The last reading while one is wanted; never waits for nettop.
+    fn with_latest(&self, now_ns: u64, f: impl FnOnce(&NetReading)) {
+        if now_ns < self.shared.until_ns.load(std::sync::atomic::Ordering::Relaxed)
+            && let Ok(last) = self.shared.last.lock()
+        {
+            f(&last);
+        }
+    }
+}
+
+impl Drop for NetPoller {
+    fn drop(&mut self) {
+        self.shared.until_ns.store(0, std::sync::atomic::Ordering::Relaxed);
+        if let Some(t) = &self.thread {
+            t.thread().unpark();
+        }
+    }
+}
+
+fn nettop() -> Option<String> {
+    let out = run_capture("/usr/bin/nettop", &["-P", "-L", "1", "-x", "-n", "-J", "bytes_in,bytes_out"], 1500)?;
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
 pub struct Scanner {
     pub list: Vec<Proc>,
     prev: HashMap<i32, Prev, sys::FastBuildHasher>,
@@ -1018,10 +1134,7 @@ pub struct Scanner {
     #[cfg(target_os = "linux")]
     drm: Option<crate::procgpu::ProcDrmScan>,
     // network (macOS nettop), on demand
-    net_until_ns: u64,
-    net_last_ns: u64,
-    net_prev: HashMap<i32, [u64; 2], sys::FastBuildHasher>,
-    net_rates: HashMap<i32, [f64; 2], sys::FastBuildHasher>,
+    net: NetPoller,
     net_ok: bool,
 }
 
@@ -1101,10 +1214,7 @@ impl Scanner {
             nvml: Default::default(),
             #[cfg(target_os = "linux")]
             drm: (root == "/proc" && crate::procgpu::has_drm()).then(crate::procgpu::ProcDrmScan::new),
-            net_until_ns: 0,
-            net_last_ns: 0,
-            net_prev: HashMap::default(),
-            net_rates: HashMap::default(),
+            net: NetPoller::default(),
             net_ok: false,
         };
         #[cfg(target_os = "linux")]
@@ -1318,21 +1428,16 @@ impl Scanner {
         self.window_s = dt;
         self.last_ns = now_ns;
         self.period_ns = next_period(self.period_ns, self.list.len() + self.unreadable);
-        if sys::IS_MACOS && now_ns < self.net_until_ns && now_ns.saturating_sub(self.net_last_ns) >= 4_900_000_000 {
-            self.sample_net(now_ns);
-        }
-        if sys::IS_MACOS && !self.net_rates.is_empty() && now_ns < self.net_until_ns {
+        self.net.with_latest(now_ns, |r| {
             for p in &mut self.list {
-                if let Some(r) = self.net_rates.get(&p.pid) {
-                    p.rx = Some(r[0]);
-                    p.tx = Some(r[1]);
+                if let Some(&[rx, tx]) = r.rates.get(&p.pid) {
+                    (p.rx, p.tx) = (Some(rx), Some(tx));
                 }
-                if let Some(t) = self.net_prev.get(&p.pid) {
-                    p.rxtot = Some(t[0]);
-                    p.txtot = Some(t[1]);
+                if let Some(&[rx, tx]) = r.totals.get(&p.pid) {
+                    (p.rxtot, p.txtot) = (Some(rx), Some(tx));
                 }
             }
-        }
+        });
     }
 
     /// The process root's fd, for openat (None when it could not be opened).
@@ -1409,21 +1514,21 @@ impl Scanner {
             p.ppid = st.ppid;
             p.state = state;
             p.threads = st.threads;
-            p.mem = Some(st.rss_pages * self.page);
+            p.mem = Some(st.rss_pages.saturating_mul(self.page));
             p.set_name(st.comm);
             p.pgid = Some(st.pgrp);
             p.tpgid = st.tpgid;
-            p.start_ms = self.boot_ms.map(|b| b.saturating_add((st.start.saturating_mul(1000) / self.hz.max(1)).min(i64::MAX as u64) as i64));
-            p.time_s = Some(st.ticks as f64 / 100.0);
+            p.start_ms = self.boot_ms.and_then(|b| linux_start_ms(b, self.hz, st.start));
+            p.time_s = Some(st.ticks as f64 / self.hz.max(1) as f64);
             let same = old.as_ref().is_some_and(|o| o.start == st.start);
             let o = old.unwrap_or_default();
             let mut np = Prev { start: st.start, cpu: st.ticks, stat_fd: fd, ..Default::default() };
             let mut dtk_for_energy = u64::MAX;
             if same && dt > 0.0 {
                 let dtk = st.ticks.saturating_sub(o.cpu);
-                total_dticks += dtk;
+                total_dticks = total_dticks.saturating_add(dtk);
                 dtk_for_energy = dtk;
-                p.cpu = Some((dtk as f64 / 100.0 / dt * 100.0) as f32);
+                p.cpu = Some((dtk as f64 / self.hz.max(1) as f64 / dt * 100.0) as f32);
             }
             // storage I/O: readable for our own processes only; a denied
             // process is not retried. /proc/<pid>/io sums every thread and
@@ -1663,8 +1768,7 @@ impl Scanner {
             self.push_mac_proc(dt, w.pid as i32, w.start, w.cpu_ns, w.mem, w.rd, w.wr, None);
             if let Some(p) = self.list.last_mut() {
                 p.ppid = w.ppid as i32;
-                // FILETIME: 100 ns ticks since 1601
-                p.start_ms = (w.start > 0).then(|| (w.start / 10_000) as i64 - 11_644_473_600_000);
+                p.start_ms = filetime_to_ms(w.start);
                 p.state = w.state;
                 p.threads = w.threads;
                 p.set_name_utf16(crate::collect::winsensors::strip_exe_utf16(name));
@@ -1697,40 +1801,10 @@ impl Scanner {
         self.list.push(p);
     }
 
-    /// Per-process network bytes from one run of nettop (macOS). Its
-    /// counters are per open socket, so a closed socket lowers a total:
-    /// such deltas count as 0.
-    fn sample_net(&mut self, now_ns: u64) {
-        if !sys::IS_MACOS || !self.net_ok {
-            return;
-        }
-        let dt = if self.net_last_ns > 0 { (now_ns - self.net_last_ns) as f64 / 1e9 } else { 0.0 };
-        self.net_last_ns = now_ns;
-        let Some(out) = run_capture("/usr/bin/nettop", &["-P", "-L", "1", "-x", "-n", "-J", "bytes_in,bytes_out"], 1500) else { return };
-        let mut cur = HashMap::default();
-        self.net_rates.clear();
-        for line in String::from_utf8_lossy(&out).split('\n') {
-            let Some((pid, rx, tx)) = parse_nettop_line(line) else { continue };
-            cur.insert(pid, [rx, tx]);
-            if dt > 0.0
-                && let Some(p) = self.net_prev.get(&pid)
-            {
-                self.net_rates.insert(pid, [rx.saturating_sub(p[0]) as f64 / dt, tx.saturating_sub(p[1]) as f64 / dt]);
-            }
-        }
-        self.net_prev = cur;
-    }
-
     /// Keep network sampling on while a client sorts by network.
     pub fn want_net(&mut self, now_ns: u64) {
-        if !sys::IS_MACOS || !self.net_ok {
-            return;
-        }
-        let was = now_ns < self.net_until_ns;
-        self.net_until_ns = now_ns + 10_000_000_000;
-        if !was {
-            self.net_last_ns = 0;
-            self.sample_net(now_ns);
+        if sys::IS_MACOS && self.net_ok {
+            self.net.want(now_ns, nettop);
         }
     }
 
@@ -1763,6 +1837,31 @@ impl Scanner {
     }
 
     fn write_pids_at(&mut self, out: &mut String, o: Opts, pids: &[u32], now_ns: u64) {
+        let top = if pids.is_empty() { top_n(&self.list, o.key, o.n.min(500)) } else { top_of(&self.list, o.key, o.n.min(500), pids) };
+        self.write_head(out, o, if pids.is_empty() { None } else { Some(("pids", pids.len())) });
+        self.write_rows(out, o, top, now_ns);
+    }
+
+    /// [`Scanner::write`] for the processes whose name or pid holds `text`;
+    /// the header says `matches=` how many do. It looks at what every client
+    /// is sent only: not at users or command lines, which are read for the
+    /// rows of an answer, not for every process.
+    pub fn write_named(&mut self, out: &mut String, o: Opts, text: &str) {
+        // the names this scan left out (macOS), once per scan
+        #[cfg(target_os = "macos")]
+        for p in self.list.iter_mut().filter(|p| p.name.is_empty()) {
+            match self.meta.get(&p.pid).filter(|m| self.prev.get(&p.pid).is_some_and(|v| v.start == m.start)) {
+                Some(m) => p.set_name(m.name.as_bytes()),
+                None => p.set_name(crate::appenergy::proc_name(p.pid).as_bytes()),
+            }
+        }
+        let (top, all) = top_named(&self.list, o.key, o.n.min(500), text);
+        self.write_head(out, o, Some(("matches", all)));
+        self.write_rows(out, o, top, sys::mono_ns());
+    }
+
+    /// The answer's header; `sel`: what its rows were selected by.
+    fn write_head(&self, out: &mut String, o: Opts, sel: Option<(&str, usize)>) {
         let _ = write!(
             out,
             "sort={}\nkeys={}\nenergy={}\nprocs={}\nunreadable={}\nwindow={:.2}\ninterval={}\n\n",
@@ -1780,11 +1879,13 @@ impl Scanner {
             out.pop();
             let _ = write!(out, "e12span={}\n\n", self.apps.ledger.span_s(sys::mono_ns()));
         }
-        if !pids.is_empty() {
+        if let Some((what, n)) = sel {
             out.pop();
-            let _ = write!(out, "pids={}\n\n", pids.len());
+            let _ = write!(out, "{what}={n}\n\n");
         }
-        let top = if pids.is_empty() { top_n(&self.list, o.key, o.n.min(500)) } else { top_of(&self.list, o.key, o.n.min(500), pids) };
+    }
+
+    fn write_rows(&mut self, out: &mut String, o: Opts, top: Vec<usize>, now_ns: u64) {
         // Linux DRM fdinfo (AMD/Intel): read on demand for the selected rows
         // only (requested pids for `p <pids>`, or top-N rows for unfiltered
         // `p`), at most once per scan_gen so repeated answers cost nothing.
@@ -1966,9 +2067,49 @@ pub const SIGNALS: &[(i32, &str)] = &[(sig::SIGTERM, "end"), (sig::SIGSTOP, "sus
 pub const TERM: (i32, &str) = SIGNALS[0];
 /// The menu as the process box's bottom line and the detail card show it.
 #[cfg(unix)]
-pub const MENU: (&str, &str) = ("1term 2kill 3hup 4int 5stop 6cont +/-nice", " signal: 1-6 · +/- nice ");
+pub const MENU: (&str, &str) = ("1term 2kill 3hup 4int 5stop 6cont 0other +/-nice", " signal: 1-6 · 0 other · +/- nice ");
 #[cfg(windows)]
 pub const MENU: (&str, &str) = ("1end 2suspend 3resume +/-priority", " 1 end · 2 suspend · 3 resume · +/- priority ");
+
+/// Every signal by its name, for the menu's `0`.
+#[cfg(unix)]
+const ALL_SIGNALS: &[(i32, &str)] = &[
+    (libc::SIGHUP, "HUP"),
+    (libc::SIGINT, "INT"),
+    (libc::SIGQUIT, "QUIT"),
+    (libc::SIGILL, "ILL"),
+    (libc::SIGTRAP, "TRAP"),
+    (libc::SIGABRT, "ABRT"),
+    (libc::SIGBUS, "BUS"),
+    (libc::SIGFPE, "FPE"),
+    (libc::SIGKILL, "KILL"),
+    (libc::SIGUSR1, "USR1"),
+    (libc::SIGSEGV, "SEGV"),
+    (libc::SIGUSR2, "USR2"),
+    (libc::SIGPIPE, "PIPE"),
+    (libc::SIGALRM, "ALRM"),
+    (libc::SIGTERM, "TERM"),
+    (libc::SIGCHLD, "CHLD"),
+    (libc::SIGCONT, "CONT"),
+    (libc::SIGSTOP, "STOP"),
+    (libc::SIGTSTP, "TSTP"),
+    (libc::SIGTTIN, "TTIN"),
+    (libc::SIGTTOU, "TTOU"),
+    (libc::SIGURG, "URG"),
+    (libc::SIGXCPU, "XCPU"),
+    (libc::SIGXFSZ, "XFSZ"),
+    (libc::SIGVTALRM, "VTALRM"),
+    (libc::SIGPROF, "PROF"),
+    (libc::SIGWINCH, "WINCH"),
+    (libc::SIGIO, "IO"),
+    (libc::SIGSYS, "SYS"),
+    #[cfg(target_os = "linux")]
+    (libc::SIGPWR, "PWR"),
+    #[cfg(target_os = "macos")]
+    (libc::SIGINFO, "INFO"),
+];
+#[cfg(windows)]
+const ALL_SIGNALS: &[(i32, &str)] = SIGNALS;
 
 /// How much `+` / `-` in the signal menu change the nice value.
 pub const RENICE_STEP: i32 = 5;
@@ -1982,6 +2123,14 @@ impl PAction {
             b'-' | b'_' => Some(PAction::Renice(-RENICE_STEP)),
             _ => None,
         }
+    }
+
+    /// The signal called `text`: "usr1", "SIGUSR1" or its number here.
+    pub fn from_signal_name(text: &str) -> Option<PAction> {
+        let t = text.trim().to_ascii_uppercase();
+        let name = t.strip_prefix("SIG").unwrap_or(&t);
+        let num = name.parse::<i32>().ok();
+        ALL_SIGNALS.iter().find(|(n, s)| num == Some(*n) || s.eq_ignore_ascii_case(name)).map(|&(n, s)| PAction::Signal(n, s))
     }
 
     /// "SIGKILL", "nice +5"; on Windows "end", "priority down"
@@ -2038,6 +2187,41 @@ pub fn nice_of(pid: i32) -> Option<i32> {
     if v == -1 && unsafe { *errno_loc() } != 0 { None } else { Some(v) }
 }
 
+#[cfg(windows)]
+fn filetime_to_ms(ft: u64) -> Option<i64> {
+    // FILETIME: 100 ns ticks since 1601
+    (ft > 0).then(|| (ft / 10_000) as i64 - 11_644_473_600_000).filter(|&v| v > 0)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_start_ms(boot_ms: i64, hz: u64, start_ticks: u64) -> Option<i64> {
+    Some(boot_ms.saturating_add((start_ticks.saturating_mul(1000) / hz.max(1)).min(i64::MAX as u64) as i64)).filter(|&v| v > 0)
+}
+
+/// When the local process `pid` started, in Unix milliseconds: matches
+/// `Row::start_ms` so a reused PID never passes for the displayed row
+/// (None: gone, unreadable, or unknown).
+pub fn start_of(pid: i32) -> Option<i64> {
+    #[cfg(windows)]
+    return filetime_to_ms(crate::win::procs::start_of(u32::try_from(pid).ok()?)?);
+    #[cfg(target_os = "macos")]
+    return kinfo(pid).map(|k| k.start_ms).filter(|&v| v > 0);
+    #[cfg(target_os = "linux")]
+    {
+        static CLK: std::sync::OnceLock<Option<(i64, u64)>> = std::sync::OnceLock::new();
+        let (boot_ms, hz) = (*CLK.get_or_init(|| {
+            // SAFETY: sysconf has no memory arguments.
+            let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+            let hz = if hz > 0 { hz as u64 } else { 100 };
+            let boot_ms = std::fs::read_to_string("/proc/stat").ok().and_then(|t| crate::collect::parse::parse_btime(&t))?.saturating_mul(1000);
+            Some((boot_ms, hz))
+        }))?;
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+        let st = parse_stat(&stat)?;
+        linux_start_ms(boot_ms, hz, st.start)
+    }
+}
+
 /// Do `a` to the local process `pid`; Ok holds a status line. pid 0 and 1
 /// (and negative pids, which mean process groups) are refused.
 pub fn act(pid: i32, a: PAction) -> Result<String, String> {
@@ -2047,16 +2231,15 @@ pub fn act(pid: i32, a: PAction) -> Result<String, String> {
     match a {
         PAction::Signal(sig, name) => {
             #[cfg(windows)]
-            let sent = crate::win::procs::signal(pid as u32, sig).is_ok();
+            return match crate::win::procs::signal(pid as u32, sig) {
+                Ok(()) => Ok(format!("{} pid {pid}", crate::win::procs::past_tense(name))),
+                Err(e) => Err(format!("cannot {name} pid {pid}: {e}")),
+            };
             // SAFETY: kill(2) to one user-confirmed local pid.
             #[cfg(unix)]
             let sent = unsafe { libc::kill(pid, sig) } == 0;
+            #[cfg(unix)]
             let e = std::io::Error::last_os_error();
-            #[cfg(windows)]
-            return match sent {
-                true => Ok(format!("{} pid {pid}", crate::win::procs::past_tense(name))),
-                false => Err(format!("cannot {name} pid {pid}: {e}")),
-            };
             #[cfg(unix)]
             if sent { Ok(format!("sent SIG{name} to pid {pid}")) } else { Err(format!("cannot SIG{name} pid {pid}: {e}")) }
         }
@@ -2073,7 +2256,7 @@ pub fn act(pid: i32, a: PAction) -> Result<String, String> {
         #[cfg(unix)]
         PAction::Renice(d) => {
             let Some(cur) = nice_of(pid) else { return Err(format!("cannot read nice of pid {pid}: {}", std::io::Error::last_os_error())) };
-            let new = (cur + d).clamp(-20, 19);
+            let new = cur.saturating_add(d).clamp(-20, 19);
             // SAFETY: setpriority has no memory arguments.
             let done = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, new) } == 0;
             if done {
@@ -2125,10 +2308,10 @@ pub fn parse_status_detail(text: &str, out: &mut Inspect) {
         let Some((k, v)) = line.split_once(':') else { continue };
         let num = || v.trim().trim_end_matches("kB").trim().parse::<u64>().ok();
         match k {
-            "RssAnon" => out.anon = num().map(|x| x * 1024),
-            "RssFile" => out.file = num().map(|x| x * 1024),
-            "RssShmem" => out.shmem = num().map(|x| x * 1024),
-            "VmSwap" => out.swap = num().map(|x| x * 1024),
+            "RssAnon" => out.anon = num().map(|x| x.saturating_mul(1024)),
+            "RssFile" => out.file = num().map(|x| x.saturating_mul(1024)),
+            "RssShmem" => out.shmem = num().map(|x| x.saturating_mul(1024)),
+            "VmSwap" => out.swap = num().map(|x| x.saturating_mul(1024)),
             "voluntary_ctxt_switches" => vol = num(),
             "nonvoluntary_ctxt_switches" => inv = num(),
             _ => {}
@@ -2582,6 +2765,23 @@ mod tests {
         assert_eq!(p.name.capacity(), cap_before);
     }
 
+    #[test]
+    fn write_row_and_parse_preserve_start_ms() {
+        let mut out = String::from("\n");
+        let p = Proc { pid: 42, ppid: 1, state: 'S', threads: 2, start_ms: Some(1_700_000_123_456), ..Default::default() };
+        write_row(&mut out, &p, "alice", "sleep 10", None);
+        let (_, rows) = parse(out.as_bytes(), 8);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].pid, 42);
+        assert_eq!(rows[0].start_ms, Some(1_700_000_123_456));
+
+        let mut no_start = String::from("\n");
+        let p2 = Proc { pid: 43, ppid: 1, state: 'S', threads: 1, start_ms: Some(0), ..Default::default() };
+        write_row(&mut no_start, &p2, "alice", "sleep 10", None);
+        let (_, rows2) = parse(no_start.as_bytes(), 8);
+        assert_eq!(rows2[0].start_ms, None);
+    }
+
     #[cfg(unix)]
     #[test]
     fn inspect_linux_at_classifies_fd_symlinks_via_readlinkat() {
@@ -2844,6 +3044,35 @@ mod tests {
         }
     }
 
+    /// A name asked for is looked for among all processes, not the top
+    /// ones; users and arguments are not (a client may not be sent them).
+    #[test]
+    fn a_name_is_found_below_the_top_rows() {
+        let mut s = Scanner::new();
+        s.scan(sys::mono_ns(), None);
+        let o = Opts { key: Key::Mem, n: 1, args: true };
+        let all = s.list.len();
+        let mut ask = |text: &str| {
+            let mut b = String::new();
+            s.write_named(&mut b, o, text);
+            let (h, rows) = parse(b.as_bytes(), 8);
+            (h.matches.unwrap(), rows)
+        };
+        let me = std::process::id().to_string();
+        let (n, rows) = ask(&me);
+        assert!((1..=all).contains(&n) && rows.len() == 1, "{n}");
+        let name = rows[0].name.clone();
+        let (n, rows) = ask(&name.to_uppercase());
+        assert!(n >= 1 && rows.len() == 1, "{name}");
+        assert!(rows[0].name.to_lowercase().contains(&name.to_lowercase()));
+        // this test's arguments hold no such name
+        assert_eq!(ask("no process is called this").0, 0);
+        let list =
+            [(1, "init", 9.0), (7, "Äpfel", 1.0), (70, "x", 2.0)].map(|(pid, name, cpu)| Proc { pid, name: name.into(), cpu: Some(cpu), ..Default::default() });
+        assert_eq!(top_named(&list, Key::Cpu, 9, "äP"), (vec![1], 1));
+        assert_eq!(top_named(&list, Key::Cpu, 1, "7"), (vec![2], 2));
+    }
+
     /// The start time, process group and foreground group columns, read
     /// back as bedside-proto's parser reads them: this process started
     /// before now and after the machine booted, and is in a group.
@@ -2974,6 +3203,74 @@ mod tests {
         m.add(Some(20.0));
         assert_eq!(m.take(Some(99.0)), Some(15.0));
         assert_eq!(m.take(Some(99.0)), Some(99.0)); // cleared
+    }
+
+    /// Regression: nettop ran on the caller's thread, the daemon's only one.
+    #[test]
+    fn network_readings_come_from_another_thread() {
+        let mut a = NetReading::default().next(1_000_000_000, "time,,\nfoo.12,1000,200,\nbar.7,50,0,\n");
+        assert_eq!((a.totals.len(), a.rates.len()), (2, 0));
+        a = a.next(3_000_000_000, "foo.12,3000,100,\nnew.9,1,1,\n");
+        assert_eq!(a.rates.get(&12), Some(&[1000.0, 0.0]));
+        assert!(!a.rates.contains_key(&9) && !a.totals.contains_key(&7));
+
+        fn slow() -> Option<String> {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Some("foo.12,1000,200,\n".into())
+        }
+        let mut p = NetPoller::default();
+        let t0 = sys::mono_ns();
+        let seen = |p: &NetPoller| {
+            let mut n = 0;
+            p.with_latest(sys::mono_ns(), |r| n = r.totals.len());
+            n
+        };
+        p.want(t0, slow);
+        assert_eq!(seen(&p), 0);
+        assert!(sys::mono_ns() - t0 < 250_000_000, "waited for the reading");
+        let until = t0 + 20_000_000_000;
+        while seen(&p) == 0 && sys::mono_ns() < until {
+            p.want(sys::mono_ns(), slow);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(seen(&p), 1);
+        // nobody wants it any more: nothing is shown
+        p.shared.until_ns.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(seen(&p), 0);
+    }
+
+    /// Regression: huge values from /proc overflowed (an abort in release
+    /// builds), and CPU and time assumed 100 ticks a second.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_absurd_proc_values_saturate_and_the_tick_rate_counts() {
+        let root = std::env::temp_dir().join(format!("bedside-fakeproc-huge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let stat = |pid: i32, ticks: u64| {
+            fake_write(&root.join(pid.to_string()), "stat", &format!("{pid} (x) S 1 1 1 0 -1 0 0 0 0 0 {ticks} 0 0 0 20 0 1 0 7 100 {} 0\n", u64::MAX));
+        };
+        for pid in [10, 11, 12] {
+            stat(pid, if pid == 12 { 1000 } else { 0 });
+        }
+        let mut s = Scanner::new_at(root.to_str().unwrap());
+        s.hz = 1000;
+        s.scan(1_000_000_000, Some(10.0));
+        assert_eq!(s.list[0].mem, Some(u64::MAX));
+        stat(10, u64::MAX);
+        stat(11, u64::MAX);
+        stat(12, 2000);
+        s.scan(3_000_000_000, Some(10.0));
+        let p = s.list.iter().find(|p| p.pid == 12).unwrap();
+        assert_eq!((p.time_s, p.cpu), (Some(2.0), Some(50.0)));
+        drop(s);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn status_detail_saturates() {
+        let mut i = Inspect::default();
+        parse_status_detail(&format!("RssAnon: {} kB\nVmSwap: 2 kB\n", u64::MAX), &mut i);
+        assert_eq!((i.anon, i.swap), (Some(u64::MAX), Some(2048)));
     }
 
     /// (raw fd, (dev, ino)) of a kept fd, to see it closed later.
@@ -3151,7 +3448,7 @@ mod tests {
         // SAFETY: getuid cannot fail.
         let uid = unsafe { libc::getuid() };
         let h = std::thread::spawn(move || {
-            let _ = crate::macos_helper::serve(&sock_bg, Some(uid), None, Some(&stop_bg));
+            let _ = crate::macos_helper::serve(&sock_bg, Some(uid), None, false, Some(&stop_bg));
         });
         for _ in 0..40 {
             if crate::macos_helper::probe_path(&sock) {

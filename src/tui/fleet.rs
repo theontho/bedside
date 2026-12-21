@@ -7,21 +7,20 @@
 //! With more hosts than the cards fit, a table takes their place, and `e`
 //! shows the energy and cost per host over a period (`table`).
 use super::btop::{self, Ctx, Rect, Reg, st_, tag, tag_r};
+use super::conn::missed;
 use super::graph::{self, ColorBy, Grad};
 use super::input::{Act, GraphHover, GraphKind, GraphZones, Hint, Hits, Nav};
+use super::opener::{Opener, lost_wait_ms, refusal, refused_wait_ms, retryable};
 use super::term::{Ink, Screen, Style};
 use super::{Dir, GpuKind, Hist, Info, gpus_of, power_of, sf, short_gpu_name, ulen, watts_str};
 use crate::config::Host as CfgHost;
-use crate::proto::{self, Conn, Fill, Stream, resp};
-use crate::sys;
-use crate::sys::AsRawFd;
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::mpsc;
+use crate::proto::{self, Conn, ConnError, Fill, resp};
+use crate::sys::{self, LocalStream};
+use bedside_client::AuthError;
 
 /// Hosts the fleet view connects to and shows (more are counted in the
 /// footer); the view scrolls when they do not fit.
 pub const MAX_HOSTS: usize = 256;
-const MAX_ADDRS: usize = 8;
 const MAX_GPU_ROWS: usize = 2;
 /// How often the fleet cards view asks each host for its busiest process.
 /// Longer than the daemon's 10 s `procs_until_ns` TTL so remote daemons can
@@ -63,21 +62,19 @@ pub struct FHost {
     addr: String,
     /// `[hosts]` token spec ("" = none)
     token: String,
-    /// handshake in progress on `conn` (TCP): info and subscription wait for it
-    hs: Option<crate::auth::ClientHs>,
     /// App host index (the key that opens this host in the main view).
     idx: usize,
+    /// the connection, past its handshake
     conn: Option<Conn>,
-    /// name lookup in progress (TCP hosts), on its own thread so slow DNS
-    /// never freezes the UI; dropping the receiver abandons it
-    res: Option<mpsc::Receiver<Vec<SocketAddr>>>,
-    /// its addresses, tried in order until one connects
-    addrs: Vec<SocketAddr>,
-    addr_i: usize,
-    /// non-blocking connect in progress
-    pend: Option<TcpStream>,
-    pend_until_ns: u64,
+    /// the connection being opened. Kept while the view is closed, so a
+    /// resolver that hangs holds one thread per host
+    opener: Opener,
     state: HostState,
+    /// why the daemon refused the last connection ("" when it did not)
+    why: String,
+    /// the host's own time zone, for `--tz host` (None: not asked for, or
+    /// its info names none)
+    zone: Option<crate::tz::Zone>,
     dir: Dir,
     info: Info,
     have: bool,
@@ -134,15 +131,12 @@ impl FHost {
             name: h.name.clone(),
             addr: h.addr.clone(),
             token: h.token.clone(),
-            hs: None,
             idx,
             conn: None,
-            res: None,
-            addrs: Vec::new(),
-            addr_i: 0,
-            pend: None,
-            pend_until_ns: 0,
+            opener: Opener::default(),
             state: HostState::Idle,
+            why: String::new(),
+            zone: None,
             dir: Dir::default(),
             info: Info::default(),
             have: false,
@@ -199,13 +193,6 @@ impl FHost {
     /// Live sampling interval in ms for this host's history rings (clamped to
     /// 1s..=1h to match the remote 1 sample/s graph ring cadence).
     pub(crate) fn live_interval_ms(&self) -> u64 {
-        if let Some(ms) = self.info.num("interval_ms").filter(|&v| v > 0.0) {
-            let ms_clamped = (ms.round() as u64).clamp(1000, 3_600_000);
-            if self.interval_s > 1 && (ms_clamped / 1000) as u32 != self.interval_s {
-                return u64::from(self.interval_s) * 1000;
-            }
-            return ms_clamped;
-        }
         if let Some(secs) = self.info.num("interval").filter(|&v| v > 0.0) {
             let iv_s = secs.clamp(1.0, 3600.0) as u32;
             if self.interval_s > 1 && iv_s != self.interval_s {
@@ -241,7 +228,7 @@ impl FHost {
         Some((samples as u64).saturating_mul(self.live_interval_ms()))
     }
 
-    /// Time anchor `(last_t, interval_ms)` for this host's history rings:
+    /// Time anchor (last sample, ms between samples) for this host's history rings:
     /// collector copies hold 60 s buckets ending at `c.until` aligned to 60 s,
     /// while live hosts use their own `(last_t, live_interval_ms)`.
     pub(crate) fn hover_time_anchor(&self) -> (i64, u64) {
@@ -254,15 +241,19 @@ impl FHost {
     }
 
     fn schedule(&mut self) {
-        self.backoff_ms = if self.backoff_ms == 0 { 1000 } else { (self.backoff_ms * 2).min(10_000) };
-        self.reconnect_at_ns = sys::mono_ns() + self.backoff_ms * 1_000_000;
-        self.state = HostState::Down;
+        self.backoff_ms = lost_wait_ms(self.backoff_ms);
+        self.why.clear();
+        self.retry_later();
     }
 
-    fn failed(&mut self) {
-        self.pend = None;
-        self.res = None;
-        self.schedule();
+    /// Down until `backoff_ms` from now and up to a quarter more, so hosts
+    /// lost together do not all come back in the same instant.
+    fn retry_later(&mut self) {
+        let mut b = [0u8; 1];
+        let _ = crate::auth::random(&mut b);
+        let wait_ms = self.backoff_ms + self.backoff_ms / 4 * u64::from(b[0]) / 255;
+        self.reconnect_at_ns = sys::mono_ns() + wait_ms * 1_000_000;
+        self.state = HostState::Down;
     }
 
     fn lost(&mut self) {
@@ -270,120 +261,76 @@ impl FHost {
         self.schedule();
     }
 
-    fn auth_failed(&mut self) {
+    /// The daemon refused the handshake: tried again after a long wait when
+    /// that can help, else shown as failed until the view is reopened.
+    fn auth_failed(&mut self, e: &AuthError) {
         self.conn = None;
-        self.hs = None;
+        self.why = refusal(e);
+        if retryable(e) {
+            self.backoff_ms = refused_wait_ms(self.backoff_ms, e);
+            self.retry_later();
+            return;
+        }
         self.reconnect_at_ns = 0;
         self.state = HostState::AuthFailed;
     }
 
-    fn established(&mut self, stream: Stream) {
-        let mut cn = Conn::new(stream);
+    /// The daemon's info arrived.
+    fn on_info(&mut self, p: &[u8], own_zone: bool) {
+        self.info.set(p);
+        if let Some(iv) = self.info.num("interval") {
+            self.interval_s = iv.clamp(1.0, 3600.0) as u32;
+        }
+        self.find_zone(own_zone);
+    }
+
+    /// Look the host's time zone up (it reads a file), when the view counts
+    /// days in each host's own.
+    fn find_zone(&mut self, own_zone: bool) {
+        self.zone = own_zone.then(|| crate::tz::Zone::of_host(self.info.get("tz"), self.info.get("tz_offset").and_then(|o| o.trim().parse().ok()))).flatten();
+    }
+
+    /// A connection ready for requests: ask for the info and the samples.
+    fn established(&mut self, mut cn: Conn) {
         let mut b = Vec::with_capacity(16);
-        // the hello first, on every stream; a token over TCP only
-        let token = if cn.stream().is_tcp() { self.token.as_str() } else { "" };
-        match crate::auth::client_hs(token) {
-            Ok(mut hs) => {
-                hs.first_frame(&mut b);
-                self.hs = Some(hs);
-            }
-            Err(_) => return self.auth_failed(),
-        }
-        if cn.send(&b).is_err() {
-            return self.lost();
-        }
-        self.conn = Some(cn);
+        proto::empty_frame(&mut b, proto::req::INFO);
+        proto::subscribe_frame(&mut b);
         // answers asked for on the last connection never come
         self.pending = 0;
-        self.state = if self.hs.is_some() { HostState::Connecting } else { HostState::Live };
         self.live_seen = false;
         self.prefilled = false;
         self.filled = false;
-        self.backoff_ms = 0;
         self.reconnect_at_ns = 0;
         self.top_followup_at_ns = 0;
         self.top_retry_armed = false;
         self.last_frame_ns = sys::mono_ns();
+        if cn.send(&b).is_err() {
+            return self.lost();
+        }
+        self.backoff_ms = 0;
+        self.why.clear();
+        self.conn = Some(cn);
+        self.state = HostState::Live;
     }
 
-    fn start_connect(&mut self) {
+    fn start_connect(&mut self, wake: Option<&LocalStream>) {
         self.state = HostState::Connecting;
-        let path = self.addr.strip_prefix("unix:");
-        if path.is_some() || sys::is_socket_path(&self.addr) {
-            match proto::connect(&self.addr) {
-                Ok(s) => self.established(s),
-                Err(_) => self.failed(),
-            }
-            return;
-        }
-        // resolved again on every attempt (addresses change); the answer is
-        // picked up by tick()
-        let (host, port) = proto::split_host_port(&self.addr, proto::PORT_DEFAULT);
-        let (tx, rx) = mpsc::channel();
-        let lookup = move || {
-            let list: Vec<SocketAddr> = (host.as_str(), port).to_socket_addrs().map(|it| it.take(MAX_ADDRS).collect()).unwrap_or_default();
-            // the fleet gave up on it meanwhile: nobody receives
-            let _ = tx.send(list);
-        };
-        if let Err(e) = std::thread::Builder::new().name("fleet-lookup".into()).spawn(lookup) {
-            // no thread: resolve here (blocking, as before)
-            drop(e);
-            let (host, port) = proto::split_host_port(&self.addr, proto::PORT_DEFAULT);
-            self.addrs = (host.as_str(), port).to_socket_addrs().map(|it| it.take(MAX_ADDRS).collect()).unwrap_or_default();
-            self.addr_i = 0;
-            return self.connect_next();
-        }
-        self.res = Some(rx);
-        self.pend_until_ns = sys::mono_ns() + 10_000_000_000;
-        self.take_resolve();
+        self.opener.start(&self.addr, &self.token, wake);
     }
 
-    /// A finished lookup: connect to its first address.
-    fn take_resolve(&mut self) {
-        let Some(rx) = &self.res else { return };
-        match rx.try_recv() {
-            Ok(list) => {
-                self.res = None;
-                self.addrs = list;
-                self.addr_i = 0;
-                self.connect_next();
+    /// The attempt to connect, if it is done. True when it was.
+    fn finish_connect(&mut self) -> bool {
+        match self.opener.poll() {
+            None => return false,
+            Some(Ok(cn)) => self.established(cn),
+            Some(Err(ConnError::Auth(e))) => self.auth_failed(&e),
+            Some(Err(ConnError::Version { daemon })) => {
+                self.reconnect_at_ns = 0;
+                self.state = HostState::Version(daemon);
             }
-            Err(mpsc::TryRecvError::Empty) => {}
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.res = None;
-                self.addrs.clear();
-                self.addr_i = 0;
-                self.connect_next();
-            }
+            Some(Err(_)) => self.schedule(),
         }
-    }
-
-    /// Non-blocking connect to the next address of the lookup; every
-    /// address failed: down (retried with backoff).
-    fn connect_next(&mut self) {
-        while self.addr_i < self.addrs.len() {
-            match connect_nonblocking(&self.addrs[self.addr_i]) {
-                Ok((tcp, true)) => {
-                    let _ = tcp.set_nonblocking(false);
-                    let _ = tcp.set_nodelay(true);
-                    return self.established(Stream::Tcp(tcp));
-                }
-                Ok((fd, false)) => {
-                    self.pend = Some(fd);
-                    self.pend_until_ns = sys::mono_ns() + 3_000_000_000;
-                    return;
-                }
-                Err(_) => self.addr_i += 1,
-            }
-        }
-        self.failed();
-    }
-
-    /// The pending connect failed or timed out: the next address, if any.
-    fn pend_failed(&mut self) {
-        self.pend = None;
-        self.addr_i += 1;
-        self.connect_next();
+        true
     }
 
     fn on_top(&mut self, payload: &[u8]) {
@@ -417,66 +364,13 @@ impl FHost {
     }
 }
 
-/// Start a non-blocking TCP connect: (socket, connected already).
-#[cfg(unix)]
-fn connect_nonblocking(sa: &SocketAddr) -> std::io::Result<(TcpStream, bool)> {
-    use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
-    // SAFETY: plain socket(2)/fcntl(2)/connect(2) calls on a fresh fd with
-    // properly sized and zero-initialized sockaddr structures.
-    unsafe {
-        let fam = if sa.is_ipv4() { libc::AF_INET } else { libc::AF_INET6 };
-        let raw = libc::socket(fam, libc::SOCK_STREAM, 0);
-        if raw < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let fd = OwnedFd::from_raw_fd(raw);
-        let fl = libc::fcntl(raw, libc::F_GETFL);
-        libc::fcntl(raw, libc::F_SETFL, fl | libc::O_NONBLOCK);
-        let r = match sa {
-            SocketAddr::V4(a) => {
-                let mut s: libc::sockaddr_in = std::mem::zeroed();
-                #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-                {
-                    s.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
-                }
-                s.sin_family = libc::AF_INET as libc::sa_family_t;
-                s.sin_port = a.port().to_be();
-                s.sin_addr = libc::in_addr { s_addr: u32::from_ne_bytes(a.ip().octets()) };
-                libc::connect(raw, (&s as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t)
-            }
-            SocketAddr::V6(a) => {
-                let mut s: libc::sockaddr_in6 = std::mem::zeroed();
-                #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-                {
-                    s.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
-                }
-                s.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-                s.sin6_port = a.port().to_be();
-                s.sin6_addr = libc::in6_addr { s6_addr: a.ip().octets() };
-                s.sin6_scope_id = a.scope_id();
-                libc::connect(raw, (&s as *const libc::sockaddr_in6).cast(), std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t)
-            }
-        };
-        if r == 0 {
-            libc::fcntl(raw, libc::F_SETFL, fl);
-            return Ok((TcpStream::from_raw_fd(fd.into_raw_fd()), true));
-        }
-        let e = std::io::Error::last_os_error();
-        if e.raw_os_error() == Some(libc::EINPROGRESS) {
-            return Ok((TcpStream::from_raw_fd(fd.into_raw_fd()), false));
-        }
-        Err(e)
-    }
-}
-
-#[cfg(windows)]
-use crate::win::net::connect_nonblocking;
-
 pub struct Fleet {
     hosts: Vec<FHost>,
     /// pollfd index (from the first fleet fd) -> host index, as filled by fds()
     fd_host: Vec<usize>,
     open: bool,
+    /// written to when a connection is open, to wake the main loop
+    pub(super) wake: Option<LocalStream>,
     /// hosts in the table beyond MAX_HOSTS (named in the footer)
     pub extra: usize,
     /// first card row shown (wheel, swipe, arrows, PgUp/PgDn, Home/End)
@@ -493,6 +387,7 @@ pub struct Fleet {
     pub filter: String,
     /// typing the filter
     pub filter_edit: bool,
+    typed: super::fmt::Typed,
     /// the table's (and the cards') order: a column, or the hosts table's
     /// order (None); `sort_rev` turns it around
     pub sort: Option<table::Col>,
@@ -509,6 +404,10 @@ pub struct Fleet {
     pub psort: Option<table::PCol>,
     pub psort_rev: bool,
     pub pscroll: super::ListScroll,
+    /// the host picked with the arrows (an index in `hosts`); Enter opens it
+    cursor: Option<usize>,
+    /// the hosts of the last frame, in its order (the cursor moves on them)
+    shown: Vec<usize>,
 }
 
 impl Fleet {
@@ -519,6 +418,7 @@ impl Fleet {
             hosts,
             fd_host: Vec::new(),
             open: false,
+            wake: None,
             extra,
             scroll: 0,
             grid: Grid::default(),
@@ -527,6 +427,7 @@ impl Fleet {
             table_on: false,
             filter: String::new(),
             filter_edit: false,
+            typed: Default::default(),
             sort: None,
             sort_rev: false,
             tscroll: Default::default(),
@@ -535,6 +436,8 @@ impl Fleet {
             psort: None,
             psort_rev: false,
             pscroll: Default::default(),
+            cursor: None,
+            shown: Vec::new(),
             copies: None,
         }
     }
@@ -549,7 +452,7 @@ impl Fleet {
             let now_ns = sys::mono_ns();
             let now = sys::now();
             for h in self.hosts.iter_mut().filter(|h| !h.dup && matches!(h.state, HostState::Down | HostState::AuthFailed | HostState::Version(_))) {
-                let period = period.map(|d| table::host_period_start(&h.info, d, now));
+                let period = period.map(|d| table::host_period_start(h.zone.as_ref(), d, now));
                 let new_period = period.is_some_and(|p| h.copy.as_ref().is_some_and(|c| c.period != p));
                 if h.copy_at_ns != 0 && now_ns.saturating_sub(h.copy_at_ns) < 60_000_000_000 && !new_period {
                     continue;
@@ -568,9 +471,8 @@ impl Fleet {
         for h in &mut self.hosts {
             h.backoff_ms = 0;
             h.reconnect_at_ns = 0;
-            if h.conn.is_none() && h.pend.is_none() && h.res.is_none() && !h.dup {
-                h.hs = None;
-                h.start_connect();
+            if h.conn.is_none() && !h.dup {
+                h.start_connect(self.wake.as_ref());
             }
         }
     }
@@ -580,9 +482,7 @@ impl Fleet {
         self.open = false;
         for h in &mut self.hosts {
             h.conn = None;
-            h.hs = None;
-            h.pend = None;
-            h.res = None;
+            h.opener.stop();
             h.reconnect_at_ns = 0;
             h.top_followup_at_ns = 0;
             h.top_retry_armed = false;
@@ -590,22 +490,17 @@ impl Fleet {
         }
     }
 
-    /// Append the pollfds to wait on (connections and pending connects).
+    /// Append the pollfds to wait on.
     pub fn fds(&mut self, out: &mut Vec<crate::sys::PollFd>) {
         self.fd_host.clear();
         if !self.open {
             return;
         }
         for (i, h) in self.hosts.iter().enumerate() {
-            let p = if let Some(cn) = &h.conn {
-                crate::sys::PollFd { fd: cn.fd(), events: crate::sys::POLLIN, revents: 0 }
-            } else if let Some(fd) = &h.pend {
-                crate::sys::PollFd { fd: fd.as_raw_fd(), events: crate::sys::POLLOUT, revents: 0 }
-            } else {
-                continue;
-            };
-            out.push(p);
-            self.fd_host.push(i);
+            if let Some(cn) = &h.conn {
+                out.push(crate::sys::pollfd(cn.fd(), crate::sys::POLLIN));
+                self.fd_host.push(i);
+            }
         }
     }
 
@@ -616,39 +511,32 @@ impl Fleet {
             if p.revents == 0 {
                 continue;
             }
-            let hi = self.fd_host[k];
-            changed = true;
-            let h = &mut self.hosts[hi];
-            if let Some(fd) = h.pend.as_ref().filter(|fd| fd.as_raw_fd() == p.fd) {
-                // SO_ERROR: the connect's outcome
-                let failed = !matches!(fd.take_error(), Ok(None));
-                if failed || p.revents & (crate::sys::POLLERR | crate::sys::POLLHUP | crate::sys::POLLNVAL) != 0 {
-                    h.pend_failed();
-                    continue;
-                }
-                let Some(tcp) = h.pend.take() else { continue };
-                let _ = tcp.set_nonblocking(false);
-                let _ = tcp.set_nodelay(true);
-                h.established(Stream::Tcp(tcp));
-                continue;
-            }
-            self.read_host(hi, 0);
+            changed |= self.read_host(self.fd_host[k], 0);
         }
         changed
     }
 
-    /// Read what host `hi`'s connection has (waiting at most `ms`).
-    fn read_host(&mut self, hi: usize, ms: u64) {
+    /// Read what host `hi`'s connection has (waiting at most `ms`); true
+    /// when a whole frame was in it, or the connection ended.
+    fn read_host(&mut self, hi: usize, ms: u64) -> bool {
         let h = &mut self.hosts[hi];
-        let Some(cn) = h.conn.as_mut() else { return };
+        let Some(cn) = h.conn.as_mut() else { return false };
         match cn.fill(proto::ms(ms)) {
             Ok(Fill::Ready) => {
                 h.last_frame_ns = sys::mono_ns();
-                drain(h);
-                self.mark_dups();
+                let got = drain(h);
+                let changed = got.frames > 0 || h.conn.is_none();
+                // the names that tell one host from another come with info
+                if got.info {
+                    self.mark_dups();
+                }
+                changed
             }
-            Ok(Fill::Eof) | Err(_) => h.lost(),
-            Ok(Fill::WouldBlock) => {}
+            Ok(Fill::Eof) | Err(_) => {
+                h.lost();
+                true
+            }
+            Ok(Fill::WouldBlock) => false,
         }
     }
 
@@ -658,10 +546,14 @@ impl Fleet {
         !self.period_on && self.sub == Sub::Cards && !self.table_on && self.layout != table::Layout::Table
     }
 
-    /// Timers: pending connects that took too long, silent connections,
+    /// Connections that opened, and the timers: silent connections,
     /// reconnects that are due. True when something changed.
     pub fn tick(&mut self) -> bool {
         if !self.open {
+            // what was still opening when the view closed
+            for h in &mut self.hosts {
+                h.opener.poll();
+            }
             return false;
         }
         let now = sys::mono_ns();
@@ -671,28 +563,12 @@ impl Fleet {
             if h.dup {
                 continue;
             }
-            if h.res.is_some() {
-                h.take_resolve();
-                if h.res.is_none() {
-                    changed = true;
-                } else if now >= h.pend_until_ns {
-                    h.failed(); // a lookup that does not finish
-                    changed = true;
-                }
-            }
-            if h.pend.is_some() && now >= h.pend_until_ns {
-                h.pend_failed();
-                changed = true;
-            }
+            changed |= h.conn.is_none() && h.finish_connect();
             if !shows_top {
                 h.top_followup_at_ns = 0;
                 h.top_retry_armed = false;
             }
-            // only once the handshake is done: `have` and `info` survive a
-            // reconnect, and a request sent mid-handshake is refused by an
-            // auth = required daemon, which the handshake then takes as an
-            // authentication failure
-            if shows_top && h.have && h.hs.is_none() && h.state == HostState::Live && h.info.get("procs").is_some_and(|v| !v.is_empty()) {
+            if shows_top && h.have && h.state == HostState::Live && h.info.get("procs").is_some_and(|v| !v.is_empty()) {
                 let followup = h.top_followup_at_ns != 0 && now >= h.top_followup_at_ns;
                 let regular = h.top_followup_at_ns == 0 && (h.top_req_ns == 0 || now.saturating_sub(h.top_req_ns) >= TOP_EVERY_NS);
                 if (followup || regular)
@@ -711,9 +587,9 @@ impl Fleet {
                     changed = true;
                 }
             }
-            if h.conn.is_none() && h.pend.is_none() && h.res.is_none() && h.reconnect_at_ns != 0 && now >= h.reconnect_at_ns {
+            if h.conn.is_none() && h.reconnect_at_ns != 0 && now >= h.reconnect_at_ns {
                 h.reconnect_at_ns = 0;
-                h.start_connect();
+                h.start_connect(self.wake.as_ref());
                 changed = true;
             }
         }
@@ -731,15 +607,8 @@ impl Fleet {
             if h.reconnect_at_ns != 0 {
                 t = t.min(h.reconnect_at_ns.saturating_sub(now));
             }
-            if h.pend.is_some() {
-                t = t.min(h.pend_until_ns.saturating_sub(now));
-            }
             if h.top_followup_at_ns != 0 {
                 t = t.min(h.top_followup_at_ns.saturating_sub(now));
-            }
-            // a lookup is checked for its answer every 50 ms
-            if h.res.is_some() {
-                t = t.min(50_000_000);
             }
         }
         (t / 1_000_000 + 1) as i32
@@ -752,33 +621,24 @@ impl Fleet {
         let mut pfds = Vec::new();
         while sys::mono_ns() < until {
             let mut done = true;
-            let mut resolving = false;
+            let mut opening = false;
             for h in &mut self.hosts {
+                h.finish_connect();
                 if !h.dup && (!h.live_seen || !h.filled) && !matches!(h.state, HostState::Down | HostState::AuthFailed | HostState::Version(_)) {
                     done = false;
                 }
-                if h.res.is_some() {
-                    h.take_resolve();
-                    resolving |= h.res.is_some();
-                }
+                opening |= h.opener.busy();
             }
             if done {
                 break;
             }
             pfds.clear();
             self.fds(&mut pfds);
-            if pfds.is_empty() && !resolving {
+            if pfds.is_empty() && !opening {
                 break;
             }
-            super::poll_fds(&mut pfds, if resolving { 20 } else { 100 });
+            super::poll_fds(&mut pfds, if opening { 5 } else { 100 });
             self.handle(&pfds);
-            // only pending-connect timeouts here: no reconnects in a dump
-            let now = sys::mono_ns();
-            for h in &mut self.hosts {
-                if h.pend.is_some() && now >= h.pend_until_ns {
-                    h.pend_failed();
-                }
-            }
         }
     }
 
@@ -798,7 +658,7 @@ impl Fleet {
         let now = sys::mono_ns();
         let pdays = self.period_days();
         for h in &mut self.hosts {
-            if h.dup || h.hs.is_some() || h.state != HostState::Live || h.conn.is_none() {
+            if h.dup || h.state != HostState::Live || h.conn.is_none() {
                 continue;
             }
             table::ask_period(h, pdays, now);
@@ -834,7 +694,7 @@ impl Fleet {
     }
 
     /// Hide every host that reports the same name as an earlier, visible
-    /// one. Run over all hosts after each read, so the earlier entry wins
+    /// one. Run over all hosts after each info, so the earlier entry wins
     /// whichever host answers first.
     fn mark_dups(&mut self) {
         for i in 0..self.hosts.len() {
@@ -849,8 +709,7 @@ impl Fleet {
                 // progress (its info is kept from the last connection)
                 h.dup = true;
                 h.conn = None;
-                h.pend = None;
-                h.res = None;
+                h.opener.stop();
                 h.reconnect_at_ns = 0;
                 h.state = HostState::Idle;
             }
@@ -862,46 +721,19 @@ pub(crate) mod table;
 
 // ---------------------------------------------------------------- frames
 
-fn drain(h: &mut FHost) {
+/// What `drain` took: whole frames, and whether an info was among them.
+#[derive(Clone, Copy, Debug, Default)]
+struct Got {
+    frames: usize,
+    info: bool,
+}
+
+fn drain(h: &mut FHost) -> Got {
     let mut p = std::mem::take(&mut h.frame_buf);
+    let mut got = Got::default();
     while let Some(cn) = h.conn.as_mut() {
         let Ok(Some(ty)) = cn.poll_frame_into(&mut p) else { break };
-        if let Some(hs) = h.hs.as_mut() {
-            let mut out = Vec::new();
-            match hs.on_frame(ty, &p, &mut out) {
-                Ok(None) => {
-                    if !out.is_empty() && cn.send(&out).is_err() {
-                        h.lost();
-                        break;
-                    }
-                }
-                Ok(Some(_)) => {
-                    // an encrypted session starts here
-                    if hs.finish(cn).is_err() {
-                        h.lost();
-                        break;
-                    }
-                    h.hs = None;
-                    proto::empty_frame(&mut out, proto::req::INFO);
-                    proto::subscribe_frame(&mut out);
-                    if cn.send(&out).is_err() {
-                        h.lost();
-                        break;
-                    }
-                    h.state = HostState::Live;
-                }
-                Err(crate::proto::ConnError::Version { daemon }) => {
-                    h.auth_failed();
-                    h.state = HostState::Version(daemon);
-                    break;
-                }
-                Err(_) => {
-                    h.auth_failed();
-                    break;
-                }
-            }
-            continue;
-        }
+        got.frames += 1;
         match ty {
             resp::DIRECTORY => {
                 let _ = h.dir.on_directory(&p);
@@ -912,11 +744,15 @@ fn drain(h: &mut FHost) {
             resp::LIVE => {
                 if let Ok(t) = h.dir.on_live(&p) {
                     // under a second: one sample a second to the graphs
-                    let again = t == h.last_t && (h.info.num("interval").is_some_and(|i| i < 1.0) || h.info.num("interval_ms").is_some_and(|ms| ms < 1000.0));
+                    let again = t == h.last_t && h.info.num("interval").is_some_and(|i| i < 1.0);
+                    let gaps = missed(&h.info, h.last_t, t);
                     h.last_t = t;
                     h.have = true;
                     h.live_seen = true;
                     if !again {
+                        for _ in 0..gaps {
+                            [&mut h.h_cpu, &mut h.h_ram, &mut h.h_watts].into_iter().chain(&mut h.h_gpu).for_each(|r| r.push(None));
+                        }
                         push_hist(h);
                     }
                 }
@@ -939,17 +775,14 @@ fn drain(h: &mut FHost) {
                 h.pending = 0;
             }
             resp::INFO => {
-                h.info.set(&p);
-                if let Some(iv) = h.info.num("interval") {
-                    h.interval_s = iv.clamp(1.0, 3600.0) as u32;
-                } else if let Some(ms) = h.info.num("interval_ms").filter(|&v| v > 0.0) {
-                    h.interval_s = (ms / 1000.0).clamp(1.0, 3600.0) as u32;
-                }
+                h.on_info(&p, matches!(crate::tz::view(), crate::tz::View::Host));
+                got.info = true;
             }
             _ => {}
         }
     }
     h.frame_buf = p;
+    got
 }
 
 /// Ask for the last few minutes so the histories start full (the answer
@@ -1036,6 +869,7 @@ fn load_copy(root: &std::path::Path, h: &mut FHost, period: Option<i64>) {
     // the period view's price and currency come with the info
     if h.info.get("host").is_none() {
         h.info = info;
+        h.find_zone(matches!(crate::tz::view(), crate::tz::View::Host));
     }
     h.copy = Some(Box::new(CopyView { pulled: c.pulled_at(), until: c.until(), period: period.unwrap_or(0) }));
 }
@@ -1193,6 +1027,7 @@ pub(crate) fn draw(
         return;
     }
     let nv = order.len();
+    f.shown.clone_from(&order);
     let g = grid_for(s.w, s.h, nv, f.scroll);
     f.grid = g;
     f.scroll = g.first;
@@ -1207,7 +1042,7 @@ pub(crate) fn draw(
         for ci in 0..in_row {
             let bw = s.w / in_row + usize::from(ci < s.w % in_row);
             let (i, h) = vis[first + ci];
-            host_box(cx, s, Rect { x, y, w: bw, h: bh }, h, i, hover, hits.as_deref_mut(), graphs.as_deref_mut());
+            host_box(cx, s, Rect { x, y, w: bw, h: bh }, h, i, f.cursor == Some(h.idx), hover, hits.as_deref_mut(), graphs.as_deref_mut());
             if let Some(ht) = hits.as_deref_mut() {
                 ht.add(x, y, bw, bh, Act::Host(h.idx));
             }
@@ -1231,7 +1066,7 @@ pub(crate) fn draw(
             let segs = [Hint::new(status).styled(cx.warn_st()), more[0], more[1]];
             super::input::hint_line(s, fy, s.w, &segs, 1, hits);
         } else {
-            let nb = sf!(24, "1-{} open a host", f.hosts.len().clamp(1, 9));
+            let nb = sf!(32, "1-{} or Enter opens a host", f.hosts.len().clamp(1, 9));
             let hb = table::count_hint(f, nv);
             // past the fleet's MAX_HOSTS: counted, never shown
             let mb = if f.extra > 0 { sf!(32, "+{} not shown", f.extra) } else { sf!(32, "") };
@@ -1266,13 +1101,18 @@ fn state_label(h: &FHost) -> (super::SBuf<64>, bool) {
         HostState::Live if h.have => (sf!(64, "reconnected · waiting…"), true),
         HostState::Live => (sf!(64, "loading…"), false),
         HostState::Connecting => (sf!(64, "connecting…"), false),
-        HostState::AuthFailed => (sf!(64, "auth failed"), true),
+        HostState::AuthFailed if h.why.is_empty() => (sf!(64, "auth failed"), true),
+        // the first words of the reason: "token rejected (unknown name, …)"
+        HostState::AuthFailed => (sf!(64, "auth failed: {}", h.why.split(['(', ':', ';']).next().unwrap_or("").trim_end()), true),
         HostState::Version(v) if v < proto::VERSION => (sf!(64, "protocol {v}: upgrade bedside there"), true),
         HostState::Version(v) => (sf!(64, "protocol {v}: upgrade bedside here"), true),
         HostState::Idle => (if h.have { sf!(64, "paused") } else { sf!(64, "") }, false),
         HostState::Down => {
             let secs = h.reconnect_at_ns.saturating_sub(now).div_ceil(1_000_000_000);
             let secs = secs.max(1);
+            if !h.why.is_empty() {
+                return (sf!(64, "refused, retrying in {secs}s: {}", h.why), true);
+            }
             (if h.have { sf!(64, "lost · retrying in {secs}s") } else { sf!(64, "unreachable, retrying in {secs}s") }, true)
         }
     }
@@ -1315,14 +1155,25 @@ impl CardLayout {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize, hover: Option<GraphHover>, hits: Option<&mut Hits>, graphs: Option<&mut GraphZones>) {
+fn host_box(
+    cx: &Ctx,
+    s: &mut Screen,
+    r: Rect,
+    h: &FHost,
+    i: usize,
+    picked: bool,
+    hover: Option<GraphHover>,
+    hits: Option<&mut Hits>,
+    graphs: Option<&mut GraphZones>,
+) {
     if r.w < 4 || r.h < 2 {
         return;
     }
-    let col = box_ink(cx, i);
+    let col = if picked { cx.th.hi_fg } else { box_ink(cx, i) };
     btop::frame(cx, s, r, col);
     let in_ = cx.reg(r).sub(1, 1, r.w - 2, r.h - 2);
-    let num = SUPERSCRIPT.get(h.idx).copied().unwrap_or("");
+    let num = sf!(16, "{}{}", if picked { "▶" } else { "" }, SUPERSCRIPT.get(h.idx).copied().unwrap_or(""));
+    let num: &str = &num;
     let full_name = h.label(cx.privacy);
     let num_w = ulen(num);
     // Reserve at most 12 columns for the left host tag when placing right-hand
@@ -1331,6 +1182,8 @@ fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize, hover: Optio
     let x = 2 + (2 + num_w + ulen(&full_name)).min(12);
     let (sl, warn) = state_label(h);
     let fresh_live = !warn && &*sl == "live";
+    // beside the name: without the reason when that does not fit
+    let sl_tag = if r.w >= x + ulen(&sl) + 4 { &*sl } else { sl.split(':').next().unwrap_or("") };
     let span_ms = h.card_span_ms(in_.r.w, in_.r.h, cx.o.graph_symbol.cols());
     // the last live values of a host shown from its copy are stale
     let live = h.have && !h.copy_shown();
@@ -1371,8 +1224,8 @@ fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize, hover: Optio
         } else if end >= x + ulen(&span) + 3 {
             end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(&span, cx.title_st())], false));
         }
-    } else if !sl.is_empty() && end >= x + ulen(&sl) + 3 {
-        end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(&sl, if warn { cx.warn_st() } else { cx.gtext() })], false));
+    } else if !sl_tag.is_empty() && end >= x + ulen(sl_tag) + 3 {
+        end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(sl_tag, if warn { cx.warn_st() } else { cx.gtext() })], false));
     }
     let name = super::cut(&full_name, end.saturating_sub(5 + num_w));
     if !num.is_empty() || !name.is_empty() {
@@ -1403,7 +1256,13 @@ fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize, hover: Optio
         return copy_body(s, r, col, in_, h, c, hover, hits, graphs);
     }
     if !h.have {
-        let msg = if sl.is_empty() { "waiting…" } else { &sl };
+        let msg = if sl.is_empty() {
+            "waiting…"
+        } else if ulen(&sl) <= in_.r.w {
+            &sl
+        } else {
+            sl.split(':').next().unwrap_or("")
+        };
         in_.text_mid(s, msg, if warn { cx.warn_st() } else { cx.gtext() });
         return;
     }
@@ -1839,8 +1698,8 @@ pub(crate) mod tests {
             let (i0, i1) = (((from - start) / 60) as usize, ((to - start) / 60) as usize);
             let first = ((from - cstart) / 60) as usize;
             let p = [
-                crate::store::Pulled { name: "cpu", scale: 10, first, b: &b[i0..i1] },
-                crate::store::Pulled { name: "p.sys", scale: 10, first, b: &w[i0..i1] },
+                crate::store::Pulled { name: "cpu", scale: 10, first, b: &b[i0..i1], secs: &[] },
+                crate::store::Pulled { name: "p.sys", scale: 10, first, b: &w[i0..i1], secs: &[] },
             ];
             crate::store::merge_pulled(&mut scratch, &dir, &t, cstart, &p).unwrap();
             from = to;
@@ -1877,29 +1736,29 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn fleet_sends_no_request_but_hello_while_a_reconnect_is_authenticating() {
+    #[cfg(feature = "net")]
+    fn fleet_asks_for_nothing_before_the_handshake_is_done() {
         // regression: after a reconnect `have` and `info` were still set, so
-        // the 5 s top-process request went out mid-handshake; a daemon with
+        // the top-process request went out mid-handshake; a daemon with
         // auth = required refused it, and the card stuck at "auth failed"
         use std::io::Read;
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap().to_string();
         let mut f = Fleet::new(&hosts(&[("gpu-box", &addr)]));
-        let h = &mut f.hosts[0];
-        h.info.set(b"host=gpu-box\nprocs=cpu,mem\n");
-        h.have = true;
-        h.established(Stream::Tcp(std::net::TcpStream::connect(&addr).unwrap()));
-        assert_eq!(h.state, HostState::Connecting);
-        f.open = true;
-        f.tick();
+        f.hosts[0].info.set(b"host=gpu-box\nprocs=cpu,mem\n");
+        f.hosts[0].have = true;
+        f.open();
+        assert_eq!(f.hosts[0].state, HostState::Connecting);
         let (mut srv, _) = l.accept().unwrap();
         srv.set_read_timeout(Some(std::time::Duration::from_millis(200))).unwrap();
+        f.tick();
         let mut got = Vec::new();
         let mut b = [0u8; 256];
         while let Ok(n) = srv.read(&mut b) {
             if n == 0 {
                 break;
             }
+            f.tick();
             got.extend_from_slice(&b[..n]);
         }
         // the hello, with this protocol's version
@@ -1951,7 +1810,7 @@ pub(crate) mod tests {
             let mut peers = Vec::new();
             for h in &mut f.hosts {
                 let (a, b) = crate::sys::LocalStream::pair().unwrap();
-                h.established(Stream::Local(a));
+                h.established(Conn::new(proto::Stream::Local(a)));
                 peers.push(b);
             }
             f.hosts[1].reconnect_at_ns = 1;
@@ -1993,14 +1852,7 @@ pub(crate) mod tests {
         assert_eq!(&*state_label(h).0, "live");
         let (a, mut b) = crate::sys::LocalStream::pair().unwrap();
         h.lost();
-        h.established(Stream::Local(a));
-        assert_ne!(&*state_label(h).0, "live");
-        // the daemon's challenge: no token needed
-        let mut fr = Vec::new();
-        proto::auth::challenge_frame(&mut fr, proto::auth::Mode::Off, None);
-        std::io::Write::write_all(&mut b, &fr).unwrap();
-        assert!(matches!(h.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
-        drain(h);
+        h.established(Conn::new(proto::Stream::Local(a)));
         let (t, warn) = state_label(h);
         assert_ne!(&*t, "live");
         assert!(warn);
@@ -2014,41 +1866,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn fleet_tries_every_address_of_a_host_not_only_the_first() {
-        // regression: fleet used the first lookup result only; a name
-        // resolving to ::1 first failed while the daemon listened on 127.0.0.1
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
-        let hs = hosts(&[("x", "localhost:1")]);
-        let mut f = Fleet::new(&hs);
-        f.open = true;
-        let h = &mut f.hosts[0];
-        // a closed port on ::1 (or no IPv6 at all), then the listener
-        h.addrs = vec![SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port)), SocketAddr::from(([127, 0, 0, 1], port))];
-        h.addr_i = 0;
-        h.state = HostState::Connecting;
-        h.connect_next();
-        let until = sys::mono_ns() + 3_000_000_000;
-        let mut pfds = Vec::new();
-        while f.hosts[0].conn.is_none() && f.hosts[0].state != HostState::Down && sys::mono_ns() < until {
-            pfds.clear();
-            f.fds(&mut pfds);
-            if pfds.is_empty() {
-                break;
-            }
-            super::super::poll_fds(&mut pfds, 100);
-            f.handle(&pfds);
-        }
-        let h = &f.hosts[0];
-        assert!(h.conn.is_some());
-        // connected; the protocol 2 handshake (`a`) waits for the daemon
-        assert_eq!(h.state, HostState::Connecting);
-        assert!(h.hs.is_some());
-        assert_eq!(h.addr_i, 1);
-    }
-
-    #[test]
-    fn fleet_lookups_run_off_the_ui_thread_and_resolve_numeric_hosts() {
+    fn fleet_connects_off_the_ui_thread() {
         let hs = hosts(&[("a", "127.0.0.1:1"), ("b", "127.0.0.1:2")]);
         let mut f = Fleet::new(&hs);
         f.open();
@@ -2061,14 +1879,115 @@ pub(crate) mod tests {
             f.handle(&pfds);
             f.tick();
         }
-        // port 1 and 2 on localhost refuse: both down, lookups done
+        // port 1 and 2 on localhost refuse: both down, to be retried
         assert_eq!(f.hosts[0].state, HostState::Down);
-        assert!(f.hosts[0].res.is_none());
-        // closing with a lookup in flight abandons it
-        f.hosts[1].reconnect_at_ns = 1;
-        f.tick();
+        assert!(!f.hosts[0].opener.busy() && f.hosts[0].reconnect_at_ns != 0);
+    }
+
+    /// NET-11: a resolver that hangs holds one thread per host, however
+    /// often the host is retried or the view reopened (Opener::start); what
+    /// opens while the view is closed is closed again.
+    #[test]
+    fn fleet_keeps_one_attempt_per_host_while_a_resolver_hangs() {
+        let mut f = Fleet::new(&hosts(&[("a", "127.0.0.1:1")]));
+        f.open = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        f.hosts[0].opener = Opener::fake(rx);
+        f.hosts[0].state = HostState::Connecting;
+        // past its deadline: down, to be retried, the lookup still out
+        f.hosts[0].opener.expire();
+        assert!(f.tick() && f.hosts[0].state == HostState::Down);
+        f.hosts[0].reconnect_at_ns = 1;
+        assert!(f.tick() && f.hosts[0].state == HostState::Connecting);
         f.close();
-        assert!(f.hosts[1].res.is_none());
+        f.open();
+        assert_eq!(f.hosts[0].state, HostState::Connecting);
+        f.close();
+        let (a, mut b) = LocalStream::pair().unwrap();
+        tx.send(Ok(Conn::new(proto::Stream::Local(a)))).expect("the first attempt's receiver is still there");
+        assert!(!f.tick() && f.hosts[0].conn.is_none());
+        assert_eq!(std::io::Read::read(&mut b, &mut [0u8; 8]).unwrap(), 0, "closed, nothing sent");
+    }
+
+    /// Hosts lost in the same instant do not all come back in one.
+    #[test]
+    fn fleet_retries_are_spread_out() {
+        let mut f = Fleet::new(&hosts(&[("a", "127.0.0.1:1")]));
+        let h = &mut f.hosts[0];
+        let mut waits = std::collections::HashSet::new();
+        for _ in 0..32 {
+            h.backoff_ms = 5000;
+            let t0 = sys::mono_ns();
+            h.schedule();
+            let ms = (h.reconnect_at_ns - t0) / 1_000_000;
+            assert!((10_000..=12_600).contains(&ms), "{ms}");
+            waits.insert(ms / 10);
+        }
+        assert!(waits.len() > 4, "{waits:?}");
+    }
+
+    /// NET-6 and SEC-3: what the daemon says during the handshake decides
+    /// whether the host is tried again, and the card says why.
+    #[test]
+    fn fleet_retries_a_refusal_that_can_pass_and_says_why() {
+        let refuse = |f: &mut Fleet, e: AuthError| {
+            let h = &mut f.hosts[0];
+            let (tx, rx) = std::sync::mpsc::channel();
+            h.opener = Opener::fake(rx);
+            tx.send(Err(ConnError::Auth(e))).unwrap();
+            assert!(h.finish_connect() && h.conn.is_none());
+            let wait_s = if h.reconnect_at_ns == 0 { 0 } else { (h.reconnect_at_ns - sys::mono_ns()) / 1_000_000_000 };
+            (h.state, wait_s, state_label(h).0)
+        };
+        let mut f = Fleet::new(&hosts(&[("nas", "/x")]));
+        f.open = true;
+        // the rate limit: a minute, then longer, at most 5 minutes and a quarter
+        let (st, w, label) = refuse(&mut f, AuthError::RateLimited);
+        assert!(st == HostState::Down && (59..=76).contains(&w), "{st:?} {w}");
+        assert!(label.starts_with("refused, retrying in ") && label.contains("too many failed attempts"), "{}", &*label);
+        for _ in 0..5 {
+            refuse(&mut f, AuthError::RateLimited);
+        }
+        assert!((299..=376).contains(&refuse(&mut f, AuthError::RateLimited).1));
+        // any other trouble: from 10 s
+        f.hosts[0].backoff_ms = 0;
+        let (st, w, label) = refuse(&mut f, AuthError::Other("TooManyClients".into()));
+        assert!(st == HostState::Down && (9..=13).contains(&w), "{st:?} {w}");
+        assert!(label.contains("TooManyClients"), "{}", &*label);
+        // a token the daemon does not take: not again
+        let (st, w, label) = refuse(&mut f, AuthError::Rejected);
+        assert_eq!((st, w), (HostState::AuthFailed, 0));
+        assert_eq!(&*label, "auth failed: token rejected");
+    }
+
+    /// TUI-2: the names are compared when one can have changed, not on
+    /// every sample.
+    #[test]
+    fn fleet_looks_for_duplicates_after_an_info_only() {
+        let mut f = Fleet::new(&hosts(&[("local", "/x"), ("mac", "/y")]));
+        let mut peers = Vec::new();
+        for h in &mut f.hosts {
+            let (a, b) = crate::sys::LocalStream::pair().unwrap();
+            h.established(Conn::new(proto::Stream::Local(a)));
+            h.state = HostState::Live;
+            h.info.set(b"host=mac\n");
+            peers.push(b);
+        }
+        let mut live = Vec::new();
+        proto::live_frame(&mut live, 1000, std::iter::empty());
+        // half a frame: nothing to draw
+        std::io::Write::write_all(&mut peers[1], &live[..6]).unwrap();
+        assert!(!f.read_host(1, 1000));
+        std::io::Write::write_all(&mut peers[1], &live[6..]).unwrap();
+        assert!(f.read_host(1, 1000));
+        assert!(!f.hosts[1].dup);
+        let mut info = Vec::new();
+        let at = proto::begin(&mut info, resp::INFO);
+        info.extend_from_slice(b"host=mac\n");
+        proto::end(&mut info, at);
+        std::io::Write::write_all(&mut peers[1], &info).unwrap();
+        assert!(f.read_host(1, 1000));
+        assert!(f.hosts[1].dup);
     }
 
     pub(crate) fn screen_line(s: &Screen, y: usize) -> String {
@@ -2274,7 +2193,7 @@ pub(crate) mod tests {
         let (a, mut peer) = crate::sys::LocalStream::pair().unwrap();
         peer.set_nonblocking(true).unwrap();
         let h = &mut f.hosts[0];
-        h.conn = Some(Conn::new(Stream::Local(a)));
+        h.conn = Some(Conn::new(proto::Stream::Local(a)));
         h.info.set(b"host=gpu-box\nprocs=cpu,mem\n");
         h.have = true;
         h.live_seen = true;
@@ -2588,33 +2507,13 @@ pub(crate) mod tests {
             assert!(sym_row0.contains("┐live 1m18s┌") && sym_row0.contains("┐live 2m36s┌"), "{sym:?}:\n{sym_row0}");
         }
 
-        // Sub-second interval_ms=500 clamps to 1s ring cadence; interval_ms=1500 (via INFO) keeps 1500ms; interval_ms=2000 uses 2s.
-        f.hosts[0].info.set(b"host=linux-box\ninterval_ms=500\n");
-        f.hosts[1].info.set(b"host=mac-box\ninterval_ms=2000\n");
-        s.clear();
-        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
-        let ms_row0 = screen_line(&s, 0);
-        assert!(ms_row0.contains("┐live 2m36s┌") && ms_row0.contains("┐live 5m12s┌"), "interval_ms:\n{ms_row0}");
-
-        // Simulate real resp::INFO with interval_ms=1500 (regression: rounded interval_s=2 must not override 1500ms).
-        let (a, mut srv) = crate::sys::LocalStream::pair().unwrap();
-        f.hosts[0].established(Stream::Local(a));
-        f.hosts[0].hs = None;
-        let mut info_fr = Vec::new();
-        let at = proto::begin(&mut info_fr, resp::INFO);
-        info_fr.extend_from_slice(b"host=linux-box\ninterval_ms=1500\n");
-        proto::end(&mut info_fr, at);
-        std::io::Write::write_all(&mut srv, &info_fr).unwrap();
-        assert!(matches!(f.hosts[0].conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
-        drain(&mut f.hosts[0]);
+        // The daemon's `interval` may hold a fraction: 1.5 s between samples.
+        f.hosts[0].on_info(b"host=linux-box\ninterval=1.5\n", false);
         assert_eq!(f.hosts[0].live_interval_ms(), 1500);
-        f.hosts[0].conn = None;
-        f.hosts[0].state = HostState::Live;
-        f.hosts[0].live_seen = true;
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
         // 78 * 2 * 1500ms = 234_000ms = 3m54s
-        assert!(screen_line(&s, 0).contains("┐live 3m54s┌"), "interval_ms=1500:\n{}", screen_line(&s, 0));
+        assert!(screen_line(&s, 0).contains("┐live 3m54s┌"), "interval=1.5:\n{}", screen_line(&s, 0));
 
         // Long 64-char runner hostname on an 80-col card truncates cleanly without pushing out `live <span...>`.
         f.hosts[0].info.set(b"host=iad20-gt1025-9be11136-700f-4ccc-b026-b10ca59adf63-4AE6CBB3954D\ninterval=1\n");

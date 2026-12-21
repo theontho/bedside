@@ -415,10 +415,11 @@ pub fn group(name: &str) -> SeriesGroup {
 /// (`gN.*`, `aN.*`, `iN.*`, `m0.*`, `v0.*`).
 pub fn unit(name: &str) -> Option<&'static str> {
     let fixed = match name {
-        "cpu" | "cpu.usr" | "cpu.sys" | "cpu.iow" | "cpu.nice" | "cpu.e" | "cpu.p" | "cpu.max" | "batt" | "arc.hit" | "mem.press.pct" => Some("%"),
-        "cpu.nbusy" | "load1" | "load5" | "load15" | "procs.run" | "procs.blk" | "mem.press" | "thermal" | "procs" | "ac" | "pi.uv" => Some(""),
+        "cpu" | "cpu.usr" | "cpu.sys" | "cpu.iow" | "cpu.nice" | "cpu.e" | "cpu.p" | "cpu.max" | "cpu.irq" | "cpu.steal" | "batt" | "arc.hit"
+        | "mem.press.pct" => Some("%"),
+        "cpu.nbusy" | "load1" | "load5" | "load15" | "procs.run" | "procs.blk" | "mem.press" | "thermal" | "procs" | "ac" | "pi.uv" | "tcp.estab" => Some(""),
         "cpu.mhz" => Some("MHz"),
-        "forks" | "mem.dcmp" => Some("/s"),
+        "forks" | "mem.dcmp" | "ctxt" | "intr" | "tcp.retrans" | "tcp.active" | "tcp.passive" => Some("/s"),
         "swap.in" | "swap.out" | "majflt" => Some("pages/s"),
         "batt.min" => Some("min"),
         "batt.w" => Some("W"),
@@ -444,13 +445,21 @@ pub fn unit(name: &str) -> Option<&'static str> {
         "fan" if is_ascii_digits(rest) => "rpm",
         "d" => match last {
             "u" => "%",
+            "rio" | "wio" => "/s",
+            "await" => "ms",
             _ => "KiB/s",
         },
         "n" => match last {
             "rxtot" | "txtot" => "MiB",
+            "rxpk" | "txpk" | "rxerr" | "txerr" | "rxdrop" | "txdrop" => "/s",
             _ => "KiB/s",
         },
-        "fs" => "MiB",
+        "fs" => match last {
+            "iused" | "itotal" => "",
+            _ => "MiB",
+        },
+        // custom metrics: whatever their file holds
+        "x" => "",
         _ if is_gpu_prefix(head) => match rest {
             "u" | "mu" | "enc" | "dec" | "fan" => "%",
             "mem" | "memt" | "vram" | "vramt" | "gtt" | "gttt" => "MiB",
@@ -481,6 +490,7 @@ mod tests {
     #[test]
     fn units_all_protocol_series() {
         for (n, u) in [
+            ("x.room.temp", ""),
             // CPU
             (CPU, "%"),
             (CPU_USR, "%"),
@@ -491,6 +501,17 @@ mod tests {
             (CPU_P, "%"),
             (CPU_MAX, "%"),
             (CPU_NBUSY, ""),
+            ("cpu.irq", "%"),
+            ("cpu.steal", "%"),
+            ("ctxt", "/s"),
+            ("intr", "/s"),
+            ("tcp.estab", ""),
+            ("tcp.retrans", "/s"),
+            ("d.sda.rio", "/s"),
+            ("d.sda.await", "ms"),
+            ("n.eth0.20.rxerr", "/s"),
+            ("fs.root.iused", ""),
+            ("mem.huge", "MiB"),
             (CPU_MHZ, "MHz"),
             (LOAD1, ""),
             (LOAD5, ""),

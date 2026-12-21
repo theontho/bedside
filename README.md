@@ -7,10 +7,10 @@ written in Rust. One binary of about 2.4–3.4 MB has three parts:
 
 - **`bedside daemon`** samples the machine every second (every 2 s on
   macOS) without spawning a process per sample, and keeps the samples in a
-  compact columnar time-series store: raw data for 30 days, 1-minute
-  rollups for 2 years and 15-minute rollups for 10 years at least, under
-  a size limit it picks for the machine (a limit, not reserved; spare
-  room under it keeps history longer). It serves a read-only Protocol 4
+  compact columnar time-series store: about 30 days of raw data, 2 years
+  of 1-minute rollups and 10 years of 15-minute rollups, under a size
+  limit it picks for the machine (a limit, not reserved: less history on a
+  busy machine, more where there is room). It serves a read-only Protocol 4
   API on a local socket or named pipe, over SSH (`connect --stdio`), and,
   if you ask for it, over Noise-encrypted TCP with a token per client.
 - **`bedside`** is a terminal UI in the style of
@@ -43,7 +43,7 @@ q quits · live · +/- zoom · ←→ scroll · tab host · 1s
 brew install theontho/tap/bedside           # macOS and Linux (Homebrew)
 cargo install bedside                       # any platform, builds from source
 scoop bucket add theontho https://github.com/theontho/scoop-bucket
-scoop install bedside                       # Windows (Scoop; also winget & install.ps1)
+scoop install bedside                       # Windows (Scoop; or install.ps1)
 ```
 
 Linux also has signed apt, dnf and pacman repositories, and every
@@ -61,6 +61,7 @@ Raspberry Pi notes.
 bedside                          # the TUI; samples by itself while no daemon runs
 bedside service enable           # run the daemon as a user service (opt-in), so history is kept
 bedside status                   # is it running, how much is stored
+bedside mark "new kernel"        # a note on now; bedside marks lists them with boots and suspends
 bedside summary --since 24h      # avg/p5/p50/p95/max, time above thresholds, kWh and cost
 bedside export --since 2h --metrics 'cpu,mem.*' --csv
 ```
@@ -128,7 +129,8 @@ token are always encrypted, keyed by the same tokens. See
 
 ## Using the data from your own program
 
-`bedside summary --json`, `bedside export --csv` and the other reports
+`bedside summary --json`, `bedside export` (CSV, JSON, Prometheus text),
+`bedside status --json` and the other reports
 are made to be read by scripts. Programs can also talk to a daemon
 directly: [bedside-client](crates/bedside-client/README.md) connects (local
 socket, TCP with a token, or SSH), reads the info, live samples with typed
@@ -140,17 +142,19 @@ host's CPU, memory and power once a second.
 
 ## Footprint
 
-Measured on the machines it was developed on (details in
-[the Rust port's DEV-NOTES](https://github.com/theontho/bedside-testlangs/blob/main/testlangs/rust/docs/DEV-NOTES.md#footprint-measured);
-[docs/FEATURES.md](docs/FEATURES.md) has the binary sizes and memory of
-each feature set):
+Measured on 9 and 10 December 2026 with bedside 0.2.0, on the machines it
+was developed on (the same round as the website's
+[performance page](https://theontho.github.io/bedside/performance.html),
+which has the conditions; [docs/FEATURES.md](docs/FEATURES.md) has the
+binary sizes and memory of each feature set):
 
 | | CPU (share of one core) | RSS |
 |---|---|---|
-| daemon, Linux (Ryzen 5600X + RTX 3090, loaded) | ≈0.15% | 13.4 MB, of which 4.5 MB anonymous |
-| daemon, macOS (M1 Pro, 2 s interval) | ≈0.08% | 11.3 MB |
+| daemon, Linux (Ryzen 5600X + RTX 3090, loaded) | ≈0.25% | 38 MB, of which 20 MB freed query results |
+| daemon, Linux (Ryzen 5350GE, ZFS) | ≈0.09% | 30.8 MB |
+| daemon, macOS (M1 Pro, 2 s interval) | ≈0.18% | 12.5 MB |
 | daemon, Windows 11 (6-core VM on the Ryzen) | ≈0.06% | 8.5 MB working set, of which 2.3 MB private |
-| TUI against the daemon, Linux | ≈0.03% | 4.0 MB |
+| TUI against the daemon, Linux | ≈0.06% | 6.3 MB |
 | TUI against the daemon, Windows 11 over ssh | ≈0.04% | 8.7 MB working set |
 
 ## Documentation
@@ -185,9 +189,11 @@ each feature set):
 ## Other implementations
 
 Rust is the chosen implementation and the only one still developed. It was
-picked after an eleven-language shootout ([docs/SHOOTOUT.md](docs/SHOOTOUT.md)).
+picked after an eleven-language shootout ([docs/SHOOTOUT.md](docs/SHOOTOUT.md));
+C#, Java, Kotlin and Common Lisp were measured later.
 The other implementations (Zig, the former reference, and ports to C, C++,
-Odin, Go, Nim, Swift, Objective-C, Python and TypeScript), their
+Odin, Go, Nim, Swift, Objective-C, Python, TypeScript, C#, Java, Kotlin
+(native and JVM) and Common Lisp), their
 measurement scripts and the parity harness live in their own repository,
 [bedside-testlangs](https://github.com/theontho/bedside-testlangs), with
 their full history. They are frozen, share the on-disk format and wire

@@ -1,5 +1,6 @@
 //! `bedside daemon`: sample every interval, append to the store, serve the
-//! read-only API on a Unix socket and optional TCP listeners.
+//! read-only API on a Unix socket (a named pipe on Windows) and optional
+//! TCP listeners.
 use crate::auth::{self, Mode};
 use crate::budget;
 use crate::codec::{MISSING, Put};
@@ -151,6 +152,8 @@ pub struct Daemon<'a> {
     reg: Registry,
     db: Db,
     col: Collector,
+    /// the series of `[custom] dir`, when it is set
+    custom: Option<crate::custom::Custom>,
     sample: Sample,
     /// milliseconds past `sample.t` of the sample (0 unless the interval
     /// is under a second)
@@ -164,6 +167,12 @@ pub struct Daemon<'a> {
     store_extra: Vec<i64>,
     /// what the store wrote into the past, for `y` (crate::changes)
     changes: crate::changes::Shared,
+    /// notes on times of the history (crate::marks)
+    marks: crate::marks::Marks,
+    /// marks no event pass has sent yet
+    new_marks: Vec<proto::events::EventKind>,
+    /// `sys::asleep_ns` at the last sample
+    asleep_ns: u64,
     listeners: Vec<Listener>,
     clients: Vec<Client>,
     socket_path: String,
@@ -218,6 +227,10 @@ pub struct Daemon<'a> {
     tokens: Option<auth::Tokens>,
     limiter: auth::Limiter,
     tokens_check_ns: u64,
+    /// when the client being answered must let the others go on, and the
+    /// client served first in the next round (`conn::serve_clients`)
+    turn_ends_ns: u64,
+    turn_from: usize,
     /// a local connection from another user was refused (logged once)
     #[cfg_attr(windows, allow(dead_code))]
     refused_local: bool,
@@ -241,6 +254,7 @@ impl<'a> Daemon<'a> {
         // a daemon without storage keeps nothing on disk: its journal
         // lives as long as it does
         let journal = cfg!(feature = "storage").then(|| cfg.data_dir.join(crate::changes::FILE));
+        let marks = cfg!(feature = "storage").then(|| cfg.data_dir.join(crate::marks::FILE));
         let changes = crate::changes::Journal::open(journal, sys::now()).shared();
         db.changes = Some(changes.clone());
         let (mode, tokens) = auth_setup(cfg).map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
@@ -250,12 +264,16 @@ impl<'a> Daemon<'a> {
             reg,
             db,
             col,
+            custom: None,
             sample: Sample::new(),
             sample_ms: 0,
             stored_t: i64::MIN,
             stored_have: Vec::new(),
             store_extra: Vec::new(),
             changes,
+            marks: crate::marks::Marks::open(marks),
+            new_marks: Vec::new(),
+            asleep_ns: sys::asleep_ns(),
             listeners: Vec::new(),
             clients: Vec::new(),
             socket_path: String::new(),
@@ -291,6 +309,8 @@ impl<'a> Daemon<'a> {
             tokens,
             limiter: auth::Limiter::default(),
             tokens_check_ns: 0,
+            turn_ends_ns: u64::MAX,
+            turn_from: 0,
             refused_local: false,
             dir_buf: Vec::new(),
             live_buf: Vec::new(),
@@ -351,6 +371,10 @@ impl<'a> Daemon<'a> {
             s += &format!("build={b}\n");
         }
         self.col.info(&mut s);
+        // (their values are in the sensor list)
+        if self.custom.is_some() && !s.contains("\nsensors=1\n") {
+            s += "sensors=1\n";
+        }
         if let Some(p) = c.price_per_kwh {
             s += &format!("price_per_kwh={p}\ncurrency={}\n", c.currency);
         }
@@ -376,9 +400,16 @@ impl<'a> Daemon<'a> {
         s += &format!("tz_offset={offset}\n");
         s += &format!("auth={}\n", self.mode.name());
         // protocol features beyond the requests of version 4: pushed
-        // events (`s` flag 1 → `H`) and the change cursor (`y` → `Y`),
-        // served by every build
-        s += &format!("caps={},{}\n", proto::info::CAP_CHANGES, proto::info::CAP_EVENTS);
+        // events (`s` flag 1 → `H`), the change cursor (`y` → `Y`) and the
+        // names of a time range (`r` → `R`), served by every build
+        s += &format!(
+            "caps={},{},{},{},{}\n",
+            proto::info::CAP_CHANGES,
+            proto::info::CAP_EVENTS,
+            proto::info::CAP_NAMES,
+            proto::info::CAP_MARKS,
+            proto::info::CAP_PROC_NAME
+        );
         let now_ns = sys::mono_ns();
         if self.store_info.is_empty() || self.db.sealed != self.store_sealed || now_ns.saturating_sub(self.store_info_ns) >= STORE_INFO_NS {
             self.store_info.clear();
@@ -504,10 +535,10 @@ impl<'a> Daemon<'a> {
                 self.socket_path = self.cfg.socket.clone();
             }
             Err(e) => {
+                // without it no local command reaches this daemon: say so by
+                // failing, not by running unreachable
                 elog!("cannot listen on {}: {e}", self.cfg.socket);
-                if e.kind() == ErrorKind::AddrInUse {
-                    return Err(e);
-                }
+                return Err(e);
             }
         }
         // without the net feature config::apply has emptied the list
@@ -524,13 +555,19 @@ impl<'a> Daemon<'a> {
         // prime rate counters
         self.sample.reset(self.reg.count(), now);
         self.col.sample(&mut self.reg, &mut self.sample);
+        if !self.cfg.custom_dir.as_os_str().is_empty() {
+            let max_age = std::time::Duration::from_secs(self.cfg.custom_max_age.unsigned_abs());
+            self.custom = crate::custom::Custom::start(self.cfg.custom_dir.clone(), max_age);
+        }
         self.build_info();
         self.last_info_ns = sys::mono_ns();
+        self.mark_start(now);
         on_ready();
         let iv = sample_period_ns(self.cfg);
         let mut next_ns = sys::now_ns().div_euclid(iv) * iv + iv;
         let mut pfds: Vec<crate::sys::PollFd> = Vec::new();
         while !stopping() {
+            sys::log_tend();
             if RELOAD.swap(false, Ordering::AcqRel) {
                 match self.reload() {
                     Ok(m) => elog!("{m}"),
@@ -549,7 +586,7 @@ impl<'a> Daemon<'a> {
                 let t = next_ns.div_euclid(1_000_000_000) as i64;
                 self.sample_ms = (next_ns.rem_euclid(1_000_000_000) / 1_000_000) as u16;
                 if let Err(e) = self.tick(t) {
-                    elog!("tick failed: {e}");
+                    elog!("storing a sample failed: {e}");
                 }
                 next_ns += iv;
                 let behind = sys::now_ns() - next_ns;
@@ -563,36 +600,24 @@ impl<'a> Daemon<'a> {
             pfds.extend(self.clients.iter().map(|c| crate::sys::PollFd {
                 fd: c.stream.as_raw_fd(),
                 // over the output cap: only write until the client catches up;
-                // after its EOF there is nothing more to read
-                events: if c.pending() > MAX_OUT || c.eof { 0 } else { crate::sys::POLLIN } | if c.pending() > 0 { crate::sys::POLLOUT } else { 0 },
+                // after its EOF there is nothing more to read, and while its
+                // requests are held back nothing is
+                events: if c.pending() > MAX_OUT || c.eof || c.held_ns != 0 { 0 } else { crate::sys::POLLIN }
+                    | if c.pending() > 0 { crate::sys::POLLOUT } else { 0 },
                 revents: 0,
             }));
+            let now_ns = sys::mono_ns();
+            let held = self.held_ms(now_ns);
             let ms = (wait_ns / 1_000_000 + 1).min(1000) as i32;
-            let n = sys::poll(&mut pfds, ms);
+            let n = sys::poll(&mut pfds, held.map_or(ms, |h| h.min(ms)));
             sweep_idle(&mut self.clients, sys::mono_ns());
-            if n <= 0 {
+            if n <= 0 && held.is_none() {
                 self.clients.retain(|c| !c.dead);
                 continue;
             }
             let nl = self.listeners.len();
             // clients first: accepting may evict one and reorder the list
-            let ncl = pfds.len() - nl;
-            for i in 0..ncl {
-                let re = pfds[nl + i].revents;
-                if re & (crate::sys::POLLIN | crate::sys::POLLHUP | crate::sys::POLLERR) != 0 {
-                    self.read_client(i);
-                }
-                if !self.clients[i].dead && re & crate::sys::POLLOUT != 0 {
-                    self.clients[i].flush();
-                    // requests held back by the output cap
-                    self.answer(i);
-                }
-                // the peer is gone while output is held back: nothing to read
-                if re & (crate::sys::POLLHUP | crate::sys::POLLERR) != 0 && self.clients[i].pending() > MAX_OUT {
-                    self.clients[i].dead = true;
-                }
-            }
-            self.clients.retain(|c| !c.dead);
+            self.serve_clients(&pfds[nl..], now_ns.saturating_add(wait_ns as u64));
             for (i, p) in pfds[..nl].iter().enumerate() {
                 if p.revents & crate::sys::POLLIN != 0 {
                     self.accept(i);
@@ -603,10 +628,35 @@ impl<'a> Daemon<'a> {
         Ok(())
     }
 
+    /// The marks of this start, and of the host's boot when no daemon has
+    /// made one since.
+    fn mark_start(&mut self, now: i64) {
+        use std::time::UNIX_EPOCH;
+        let boot = proto::info::Info::parse(&self.info).boot().and_then(|b| b.duration_since(UNIX_EPOCH).ok());
+        let boot = boot.and_then(|b| i64::try_from(b.as_secs()).ok());
+        self.marks.started(now, boot, self.db.kept_from(), &sys::BUILD.version_text());
+    }
+
+    /// A mark when the host was suspended since the last sample: `asleep`
+    /// is `sys::asleep_ns` read at wall-clock time `now`.
+    fn mark_suspend(&mut self, now: i64, asleep: u64) {
+        let slept = asleep.saturating_sub(std::mem::replace(&mut self.asleep_ns, asleep)) / 1_000_000_000;
+        if let Some(m) = self.marks.suspended(now, slept as i64) {
+            self.new_marks.push(proto::events::EventKind::Mark(m));
+        }
+    }
+
     fn tick(&mut self, t: i64) -> io::Result<()> {
+        self.tick_with_asleep(t, sys::asleep_ns())
+    }
+
+    fn tick_with_asleep(&mut self, t: i64, asleep: u64) -> io::Result<()> {
         let t0 = sys::mono_ns();
         self.sample.reset(self.reg.count(), t);
         self.col.sample(&mut self.reg, &mut self.sample);
+        if let Some(c) = &mut self.custom {
+            c.sample(&mut self.reg, &mut self.sample);
+        }
         let now = sys::mono_ns();
         // the 12-hour per-app energy ledger (macOS; once a minute)
         self.procs.tick_ledger(now);
@@ -629,9 +679,13 @@ impl<'a> Daemon<'a> {
         if self.sample.vals.len() < self.reg.count() {
             self.sample.vals.resize(self.reg.count(), MISSING);
         }
-        self.store_sample(t)?;
+        self.mark_suspend(sys::now(), asleep);
+        // a store that fails does not stop what follows: the live stream,
+        // events, the listeners, the token check
+        let stored = self.store_sample(t);
         self.sample_ns_total += sys::mono_ns() - t0;
         self.ticks += 1;
+        self.marks.expire(self.db.kept_from());
         #[cfg(feature = "storage")]
         if sys::mono_ns().saturating_sub(self.replan_ns) >= REPLAN_NS {
             self.replan();
@@ -658,11 +712,15 @@ impl<'a> Daemon<'a> {
             self.last_info_ns = sys::mono_ns();
         }
         // revocations reach open connections within a minute; nothing is
-        // checked while no authenticated client is connected
-        if self.tokens.is_some() && sys::mono_ns().saturating_sub(self.tokens_check_ns) >= TOKENS_CHECK_NS && self.clients.iter().any(|c| !c.user.is_empty()) {
+        // checked while no authenticated client is connected. Without a
+        // tokens file, one that appears is taken up as soon
+        if sys::mono_ns().saturating_sub(self.tokens_check_ns) >= TOKENS_CHECK_NS && (self.tokens.is_none() || self.clients.iter().any(|c| !c.user.is_empty()))
+        {
+            self.adopt_tokens();
             self.tokens_check_ns = sys::mono_ns();
             self.refresh_tokens();
         }
+        self.listening.sweep();
         // events, for the subscribers that asked for them
         self.event_pass();
         // live stream
@@ -697,7 +755,7 @@ impl<'a> Daemon<'a> {
         self.dir_buf = dir;
         self.live_buf = live;
         self.clients.retain(|c| !c.dead);
-        Ok(())
+        stored
     }
 
     /// Append the sample to the store. Under a second the raw tier has one
@@ -738,8 +796,10 @@ impl<'a> Daemon<'a> {
     fn write_directory(&self, b: &mut Vec<u8>) {
         let at = proto::begin(b, resp::DIRECTORY);
         b.u32le(self.reg.generation);
-        b.u16le(self.reg.count() as u16);
-        for s in &self.reg.list {
+        // as many as the live frame has values for (proto::live_frame)
+        let n = self.reg.count().min(u16::MAX as usize);
+        b.u16le(n as u16);
+        for s in &self.reg.list[..n] {
             proto::str16(b, &s.name);
             b.u32le(s.scale);
         }
@@ -775,11 +835,14 @@ fn interval_text(cfg: &Config) -> String {
 }
 
 pub fn main(cfg: &Config) -> io::Result<()> {
+    #[cfg(windows)]
+    crate::win::service::stop_on_event(&crate::service::stop_event_name(&cfg.socket));
     run_with_ready(cfg, || {})
 }
 
 pub fn run_with_ready(cfg: &Config, on_ready: impl FnOnce()) -> io::Result<()> {
     install_signals();
+    sys::log_collapse();
     let mut d = Daemon::new(cfg).inspect_err(|e| {
         if e.kind() == ErrorKind::AddrInUse {
             elog!("another daemon already uses {}", cfg.data_dir.display());
@@ -812,7 +875,8 @@ pub fn run_with_ready(cfg: &Config, on_ready: impl FnOnce()) -> io::Result<()> {
 /// 0: the client came in over TCP, so the handshake gate is in front),
 /// the client's IPv4 address, then frames as `u8` type, `u16` length and
 /// payload, sent with the protocol's `u32` length. Requests that read the
-/// machine rather than bytes (`p`, `n`) and `l` are sent as `i`.
+/// machine rather than bytes (`p`, `n`, `t`, `v`), `l` and `u` are sent as
+/// `i`.
 #[cfg(any(test, fuzzing))]
 pub fn fuzz_requests(data: &[u8]) {
     use std::cell::RefCell;
@@ -903,9 +967,13 @@ pub fn fuzz_records(data: &[u8]) {
         let Ok(mut ch) = init.finish(&m2) else { panic!("daemon's proof") };
         assert!(d.clients[i].sec.is_some());
         let wire = crate::fuzzing::sealed_stream(&mut ch, data, |ty| match ty {
-            proto::req::PROCS | proto::req::SENSORS | proto::req::RELOAD | proto::req::LISTENING | proto::req::SET_STORAGE | proto::req::STORAGE => {
-                proto::req::INFO
-            }
+            proto::req::PROCS
+            | proto::req::SENSORS
+            | proto::req::RELOAD
+            | proto::req::LISTENING
+            | proto::req::SET_STORAGE
+            | proto::req::STORAGE
+            | proto::req::ADD_MARK => proto::req::INFO,
             t => t,
         });
         d.clients[i].feed_sealed(&wire);
@@ -939,20 +1007,18 @@ fn fuzz_frames(rest: &[u8]) -> Option<(std::net::Ipv4Addr, Vec<u8>)> {
     let mut inbuf = Vec::new();
     while let (Ok(ty), Ok(len)) = (r.byte(), r.u16le()) {
         let payload = r.take((len as usize).min(r.rest())).unwrap_or(&[]);
-        // a process request is not answered (a scan per input is too
-        // slow), but its payload is decoded as the daemon decodes it: a
-        // pid list it takes encodes back to the same bytes
-        if ty == proto::req::PROCS
-            && let Ok((key, n, pids)) = proto::procs::decode_request(payload)
-            && !pids.is_empty()
-            && let Some(k) = proto::procs::SortKey::ALL.into_iter().find(|k| k.as_u8() == key)
-        {
-            let mut b = Vec::new();
-            proto::procs::request_pids_frame(&mut b, k, n, &pids).expect("at most MAX_PIDS");
-            assert!(payload.starts_with(&b[5..]), "a pid list reads back");
-        }
+        // some requests are not answered (reading the machine for every
+        // input is too slow), but their payloads are decoded as the
+        // daemon decodes them
+        crate::fuzzing::request_payload(ty, payload);
         let ty = match ty {
-            proto::req::PROCS | proto::req::SENSORS | proto::req::RELOAD | proto::req::SET_STORAGE | proto::req::STORAGE => proto::req::INFO,
+            proto::req::PROCS
+            | proto::req::SENSORS
+            | proto::req::RELOAD
+            | proto::req::LISTENING
+            | proto::req::SET_STORAGE
+            | proto::req::STORAGE
+            | proto::req::ADD_MARK => proto::req::INFO,
             t => t,
         };
         inbuf.u32le(1 + payload.len() as u32);
@@ -1071,6 +1137,22 @@ mod tests {
 
     pub(super) fn read_answer(d: &mut Daemon, c: &mut LocalStream) -> (u8, Vec<u8>) {
         read_answer_of(d, 0, c)
+    }
+
+    /// ST-4: a sample that cannot be stored still goes to the subscribers.
+    #[cfg(feature = "storage")]
+    #[test]
+    fn a_failing_store_does_not_stop_the_live_stream() {
+        let (_root, cfg) = test_cfg("dtickfail");
+        let mut d = test_daemon(&cfg);
+        let mut c = attach(&mut d);
+        d.clients[0].subscribed = true;
+        d.db.faults = vec!["append"];
+        assert!(d.tick(sys::now()).is_err());
+        assert_eq!(read_answer(&mut d, &mut c).0, resp::DIRECTORY);
+        d.db.faults.clear();
+        d.clients[0].out.clear();
+        d.tick(sys::now() + 1).unwrap();
     }
 
     /// `l` re-reads [retention] and [budget] from the config file for a
@@ -1395,6 +1477,24 @@ interval=0.25
         let times: Vec<_> = lives.iter().map(|p| proto::decode_live(p, &mut v).unwrap()).collect();
         let ms: Vec<i64> = times.iter().map(|x| x.unix_ms() - t * 1000).collect();
         assert_eq!(ms, [0, 250, 500, 750, 1000, 1250]);
+    }
+
+    /// After a suspend, `tick` runs with the overdue scheduled timestamp `t`,
+    /// but the suspend mark must use the actual resume/read wall-clock time.
+    #[test]
+    fn suspend_mark_uses_actual_resume_time_not_overdue_tick() {
+        let (_root, cfg) = test_cfg("dsuspend");
+        let mut d = test_daemon(&cfg);
+        let before = sys::now();
+        let overdue_t = before - 3600;
+        let asleep = d.asleep_ns + 3600 * 1_000_000_000;
+        d.tick_with_asleep(overdue_t, asleep).unwrap();
+        let after = sys::now();
+        let susp: Vec<_> = d.marks.within(0, i64::MAX).into_iter().filter(|m| m.kind == proto::marks::MarkKind::Suspend).collect();
+        assert_eq!(susp.len(), 1);
+        let end = susp[0].end.expect("suspend end");
+        assert!(end >= before && end <= after, "end={end} not in {before}..={after} (overdue={overdue_t})");
+        assert_eq!(susp[0].t, end - 3600);
     }
 
     /// Under a second, a reading a collector takes now and then (Linux's

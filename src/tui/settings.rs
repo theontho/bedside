@@ -50,6 +50,12 @@ impl<'c> State<'c> {
         self.persist_btop_opts();
     }
 
+    /// Select the row above or below in the `?` overlay.
+    pub(super) fn help_step(&mut self, up: bool) {
+        let n = self.help_rows;
+        self.help_sel = (self.help_sel.min(n - 1) + if up { n - 1 } else { 1 }) % n;
+    }
+
     pub(super) fn toggle_help_opt(&mut self) {
         match self.help_sel {
             0 => self.look.update_opts(|o| o.graph_symbol = o.graph_symbol.next()),
@@ -108,14 +114,6 @@ impl<'c> State<'c> {
         }
     }
 
-    pub(super) fn save_btop_config(&mut self) {
-        let dst = self.persist_cfg.clone().unwrap_or_else(crate::config::default_path);
-        match self.look.save_current(&dst) {
-            Ok(()) => self.set_status(format_args!("saved [btop] and [theme] to {}", dst.display())),
-            Err(e) => self.set_status(format_args!("save failed: {e}")),
-        }
-    }
-
     /// The config file the storage page edits: the one this TUI loaded.
     fn storage_cfg_path(&self) -> Option<std::path::PathBuf> {
         self.persist_cfg.clone()
@@ -126,8 +124,7 @@ impl<'c> State<'c> {
     /// local daemon without it, or no daemon at all, has the files measured
     /// and the config file written here; over TCP the page is read-only.
     pub(super) fn open_storage(&mut self) {
-        self.show_help = false;
-        self.show_storage = true;
+        self.overlay = Overlay::Storage;
         self.hover = None;
         let mut v = storageview::View { row: self.storage.row, col: self.storage.col, ..storageview::View::default() };
         v.memory = self.live_only_storage();

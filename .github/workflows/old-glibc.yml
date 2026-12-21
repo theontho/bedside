@@ -1,0 +1,39 @@
+name: old-glibc
+
+# A proposal, not part of a release: the Linux binaries built against glibc
+# 2.31 (Debian 11) instead of release.yml's 2.35, and run on Ubuntu 20.04,
+# which the release archives do not support. If release.yml built this way,
+# Debian 11, Ubuntu 20.04 and the like would be covered. Not musl: a static
+# binary cannot dlopen() NVIDIA's libnvidia-ml.so.1.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: [".github/workflows/old-glibc.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Build on Debian 11
+        # the container has no git: BEDSIDE_BUILD says what build.rs would ask it
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD:/src" -w /src -e CARGO_TARGET_DIR=/src/target/glibc -e BEDSIDE_BUILD=release rust:1.96.1-slim-bullseye sh -euc '
+            cargo build --locked --release
+            for b in bedside bedside-rapl; do
+              v=$(objdump -T "target/glibc/release/$b" | grep -o "GLIBC_[0-9.]*" | sort -Vu | tail -1)
+              echo "$b needs $v"
+              [ "$(printf "%s\n" "$v" GLIBC_2.31 | sort -V | tail -1)" = GLIBC_2.31 ]
+            done'
+      - name: Run on Ubuntu 20.04
+        run: docker run --rm -v "$PWD/target/glibc/release:/b:ro" ubuntu:20.04 sh -euc '/b/bedside --version; /b/bedside bench-sample -n 3'

@@ -410,6 +410,12 @@ pub(crate) const NVML_SERIES: [(&str, u32); 14] = [
     ("dec", 1),
 ];
 
+/// How a GPU not known to NVML is recognised after the adapters are listed
+/// anew: by its name, and its place among those of the same name.
+pub(crate) fn generic_id(names: &[&str], k: usize) -> String {
+    format!("{}#{}", names[k], names[..k].iter().filter(|n| **n == names[k]).count())
+}
+
 /// Register the 14 NVML series for `g{idx}.*`.
 pub(crate) fn register_nvml_series(reg: &mut crate::series::Registry, idx: usize) -> [u32; 14] {
     let mut ids = [0u32; 14];
@@ -679,6 +685,9 @@ mod imp {
         mem_total: Option<u64>,
         prev_nodes: Vec<Option<i64>>,
         cur_nodes: Vec<Option<i64>>,
+        /// its engines were read once, and cannot be read now
+        answered: bool,
+        lost: bool,
     }
 
     pub(crate) struct WinGpu {
@@ -785,6 +794,8 @@ mod imp {
                     mem_total,
                     prev_nodes: Vec::with_capacity(node_count as usize),
                     cur_nodes: Vec::with_capacity(node_count as usize),
+                    answered: false,
+                    lost: false,
                 });
             }
 
@@ -793,6 +804,12 @@ mod imp {
 
         pub(crate) fn n(&self) -> usize {
             self.adapters.len()
+        }
+
+        /// An adapter that answered before no longer does: a driver update or
+        /// an eGPU plugged in again gives it another LUID.
+        pub(crate) fn lost(&self) -> bool {
+            self.adapters.iter().any(|a| a.lost)
         }
 
         pub(crate) fn dev_name(&self, i: usize) -> &str {
@@ -821,12 +838,14 @@ mod imp {
             if let Some(d) = d3dkmt
                 && d.query_nodes(ad.luid, ad.node_count, &mut ad.cur_nodes)
             {
+                (ad.answered, ad.lost) = (true, false);
                 util = node_utilization_pct(&ad.prev_nodes, &ad.cur_nodes, dt_s);
                 std::mem::swap(&mut ad.prev_nodes, &mut ad.cur_nodes);
             } else {
                 // Clear baseline on failure so recovery primes cleanly instead of
                 // dividing multi-interval work by a single-tick dt_s.
                 ad.prev_nodes.clear();
+                ad.lost = ad.answered;
             }
             GenericGpuStats { util, mem_used: ad.mem_used, mem_total: ad.mem_total }
         }

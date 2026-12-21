@@ -78,6 +78,17 @@ impl Style {
 /// the 16-colour ANSI palette when `LOW_COLOR` (`force_tty`) is enabled.
 static TRUECOLOR: AtomicBool = AtomicBool::new(false);
 static LOW_COLOR: AtomicBool = AtomicBool::new(false);
+/// No colours at all on the terminal: only bold and dim.
+static NO_COLOR: AtomicBool = AtomicBool::new(false);
+
+/// <https://no-color.org>: `NO_COLOR` set and not empty.
+pub fn detect_no_color() -> bool {
+    std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
+}
+
+pub fn set_no_color(on: bool) {
+    NO_COLOR.store(on, Ordering::Relaxed);
+}
 
 pub fn set_truecolor(on: bool) {
     TRUECOLOR.store(on, Ordering::Relaxed);
@@ -242,7 +253,8 @@ impl Screen {
 
     /// Write text at (x, y), clipped at `maxw` cells; returns cells used.
     /// Wide glyphs (CJK, emoji) take two cells, or '…' when only one is
-    /// left; zero-width ones (combining marks, joiners) are dropped.
+    /// left; a combining mark joins the character before it when Unicode has
+    /// the two as one (`compose`), other zero-width ones are dropped.
     pub fn text(&mut self, x: usize, y: usize, s: &str, st: Style, maxw: usize) -> usize {
         let mut n = 0;
         for ch in s.chars() {
@@ -255,7 +267,11 @@ impl Screen {
                 continue;
             }
             match char_width(ch) {
-                0 => {}
+                0 => {
+                    if n > 0 {
+                        self.combine(x + n - 1, y, ch);
+                    }
+                }
                 1 => {
                     self.put(x + n, y, ch, st);
                     n += 1;
@@ -273,6 +289,20 @@ impl Screen {
             }
         }
         n
+    }
+
+    /// Join a combining mark to the character whose last cell is (x, y).
+    fn combine(&mut self, x: usize, y: usize, mark: char) {
+        if x >= self.w || y >= self.h {
+            return;
+        }
+        let mut i = y * self.w + x;
+        if self.back[i].ch == WIDE_TAIL && x > 0 {
+            i -= 1;
+        }
+        if let Some(c) = compose(self.back[i].ch, mark) {
+            self.back[i].ch = c;
+        }
     }
 
     pub fn repeat(&mut self, x: usize, y: usize, ch: char, n: usize, st: Style) {
@@ -385,17 +415,58 @@ impl Screen {
         Self::sgr_tc(out, st, TRUECOLOR.load(Ordering::Relaxed), LOW_COLOR.load(Ordering::Relaxed));
     }
 
-    /// Emit changed cells and swap. Returns bytes written.
+    /// The SGR sequence from style `cur` to `to`: only what differs.
+    fn sgr_diff(out: &mut Vec<u8>, cur: Style, to: Style, truecolor: bool, low_color: bool) {
+        if to == Style::PLAIN {
+            out.extend_from_slice(b"\x1b[0m");
+            return;
+        }
+        let at = out.len();
+        // 22 ends bold and dim alike
+        let off = (cur.bold && !to.bold) || (cur.dim && !to.dim);
+        if off {
+            out.extend_from_slice(b";22");
+        }
+        if to.bold && (off || !cur.bold) {
+            out.extend_from_slice(b";1");
+        }
+        if to.dim && (off || !cur.dim) {
+            out.extend_from_slice(b";2");
+        }
+        for (was, ink, bg) in [(cur.fg, to.fg, false), (cur.bg, to.bg, true)] {
+            if was == ink {
+                continue;
+            }
+            if ink.is_default() {
+                out.extend_from_slice(if bg { b";49" } else { b";39" });
+            } else {
+                Self::ink_sgr(out, ink, bg, truecolor, low_color);
+            }
+        }
+        if out.len() > at {
+            // "\x1b[" in place of the first ';'
+            out[at] = b'[';
+            out.insert(at, 0x1b);
+            out.push(b'm');
+        }
+    }
+
+    /// Emit changed cells and swap, as one synchronized update (mode 2026:
+    /// a terminal that knows it shows the frame whole). Returns bytes written.
     pub fn flush(&mut self, w: &mut dyn Write) -> usize {
         let mut o = std::mem::take(&mut self.out);
         o.clear();
         let full = self.full;
+        o.extend_from_slice(SYNC_ON);
+        let empty = o.len();
         if full {
             o.extend_from_slice(b"\x1b[0m\x1b[2J");
         }
         let truecolor = TRUECOLOR.load(Ordering::Relaxed);
         let low_color = LOW_COLOR.load(Ordering::Relaxed);
-        let mut cur: Option<Style> = None;
+        let no_color = NO_COLOR.load(Ordering::Relaxed);
+        // every frame ends with a reset, so each starts plain
+        let mut cur = Style::PLAIN;
         let (mut cx, mut cy) = (usize::MAX, usize::MAX);
         let width = self.w;
         for y in 0..self.h {
@@ -422,9 +493,17 @@ impl Screen {
                     Self::push_usize(&mut o, x + 1);
                     o.push(b'H');
                 }
-                if cur != Some(b.st) {
-                    Self::sgr_tc(&mut o, b.st, truecolor, low_color);
-                    cur = Some(b.st);
+                let mut st = b.st;
+                if no_color {
+                    (st.fg, st.bg) = (Ink::Default, Ink::Default);
+                }
+                // a blank shows its background only
+                if b.ch == ' ' {
+                    st = Style { bg: st.bg, ..cur };
+                }
+                if cur != st {
+                    Self::sgr_diff(&mut o, cur, st, truecolor, low_color);
+                    cur = st;
                 }
                 if b.ch == ' ' && WIN_FILL && b.st.bg != Ink::Default {
                     // Windows' console host skips plain spaces it thinks are
@@ -445,10 +524,13 @@ impl Screen {
                 cy = y;
             }
         }
-        let (n, ok) = if o.is_empty() {
+        let (n, ok) = if o.len() == empty {
             (0, true)
         } else {
-            o.extend_from_slice(b"\x1b[0m");
+            if cur != Style::PLAIN {
+                o.extend_from_slice(b"\x1b[0m");
+            }
+            o.extend_from_slice(SYNC_OFF);
             let ok = w.write_all(&o).is_ok() && w.flush().is_ok();
             self.front.copy_from_slice(&self.back);
             (o.len(), ok)
@@ -471,6 +553,63 @@ pub const WIDE_TAIL: char = '\0';
 pub fn clean_char(c: char) -> char {
     let u = c as u32;
     if (0x20..0x7f).contains(&u) || u > 0x9f { c } else { '?' }
+}
+
+/// What each combining mark makes of the letters before it, as pairs of
+/// letter and composed letter: the marks of Latin names.
+const COMPOSED: [(char, &str); 13] = [
+    ('\u{300}', "AÀEÈIÌOÒUÙNǸWẀYỲaàeèiìoòuùnǹwẁyỳÂẦâầÊỀêềÔỒôồĂẰăằƠỜơờƯỪưừÜǛüǜ"),
+    ('\u{301}', "AÁEÉIÍOÓUÚYÝCĆLĹNŃRŔSŚZŹGǴKḰMḾPṔWẂaáeéiíoóuúyýcćlĺnńrŕsśzźgǵkḱmḿpṕwẃÂẤâấÊẾêếÔỐôốĂẮăắƠỚơớƯỨưứÜǗüǘ"),
+    ('\u{302}', "AÂEÊIÎOÔUÛCĈGĜHĤJĴSŜWŴYŶZẐaâeêiîoôuûcĉgĝhĥjĵsŝwŵyŷzẑẠẬạậẸỆẹệỌỘọộ"),
+    ('\u{303}', "AÃNÑOÕIĨUŨEẼYỸVṼaãnñoõiĩuũeẽyỹvṽÂẪâẫÊỄêễÔỖôỗĂẴăẵƠỠơỡƯỮưữ"),
+    ('\u{304}', "AĀEĒIĪOŌUŪYȲGḠaāeēiīoōuūyȳgḡÜǕüǖ"),
+    ('\u{306}', "AĂEĔGĞIĬOŎUŬaăeĕgğiĭoŏuŭẠẶạặИЙийУЎуў"),
+    ('\u{307}', "CĊEĖGĠIİZŻAȦBḂDḊFḞHḢMṀNṄOȮPṖRṘSṠTṪWẆXẊYẎcċeėgġzżaȧbḃdḋfḟhḣmṁnṅoȯpṗrṙsṡtṫwẇxẋyẏ"),
+    ('\u{308}', "AÄEËIÏOÖUÜYŸHḦWẄXẌaäeëiïoöuüyÿhḧwẅxẍtẗЕЁеёІЇії"),
+    ('\u{309}', "AẢEẺIỈOỎUỦYỶaảeẻiỉoỏuủyỷÂẨâẩÊỂêểÔỔôổĂẲăẳƠỞơởƯỬưử"),
+    ('\u{30a}', "AÅUŮaåuůwẘyẙ"),
+    ('\u{30b}', "OŐUŰoőuű"),
+    ('\u{30c}', "CČDĎEĚNŇRŘSŠTŤZŽAǍIǏOǑUǓGǦKǨLĽHȞcčdďeěnňrřsštťzžaǎiǐoǒuǔgǧjǰkǩlľhȟÜǙüǚ"),
+    ('\u{323}', "AẠEẸIỊOỌUỤYỴBḄDḌHḤKḲLḶMṂNṆRṚSṢTṬVṾWẈZẒaạeẹiịoọuụyỵbḅdḍhḥkḳlḷmṃnṇrṛsṣtṭvṿwẉzẓƠỢơợƯỰưự"),
+];
+/// Marks below the letter, and the horn.
+const COMPOSED_LOW: [(char, &str); 4] =
+    [('\u{31b}', "OƠUƯoơuư"), ('\u{326}', "SȘTȚsștț"), ('\u{327}', "CÇSŞTŢGĢKĶLĻNŅRŖEȨDḐHḨcçsştţgģkķlļnņrŗeȩdḑhḩ"), ('\u{328}', "AĄEĘIĮUŲOǪaąeęiįuųoǫ")];
+
+/// The one character for `base` followed by the combining `mark`: Latin and
+/// Cyrillic letters, Japanese voiced kana and Korean syllables. macOS stores
+/// file names decomposed, so program names arrive in this form.
+fn compose(base: char, mark: char) -> Option<char> {
+    let (b, m) = (base as u32, mark as u32);
+    match m {
+        // kana: the voiced form follows the plain one
+        0x3099 => match b {
+            0x3046 => Some('\u{3094}'),
+            0x30a6 => Some('\u{30f4}'),
+            _ => {
+                let k = b.checked_sub(if b >= 0x30a0 { 0x30a0 } else { 0x3040 })?;
+                let voiced = (0x0b..=0x21).contains(&k) && k % 2 == 1 || [0x24, 0x26, 0x28].contains(&k) || (0x2f..=0x3b).contains(&k) && k % 3 == 2;
+                char::from_u32(b + 1).filter(|_| voiced)
+            }
+        },
+        0x309a => {
+            let k = b.checked_sub(if b >= 0x30a0 { 0x30a0 } else { 0x3040 })?;
+            char::from_u32(b + 2).filter(|_| (0x2f..=0x3b).contains(&k) && k % 3 == 2)
+        }
+        // Hangul: a leading consonant and a vowel, then a final consonant
+        0x1161..=0x1175 if (0x1100..=0x1112).contains(&b) => char::from_u32(0xac00 + ((b - 0x1100) * 21 + (m - 0x1161)) * 28),
+        0x11a8..=0x11c2 if (0xac00..=0xd7a3).contains(&b) && (b - 0xac00).is_multiple_of(28) => char::from_u32(b + (m - 0x11a7)),
+        _ => {
+            let (_, pairs) = COMPOSED.iter().chain(&COMPOSED_LOW).find(|(c, _)| *c == mark)?;
+            let mut it = pairs.chars();
+            while let (Some(from), Some(to)) = (it.next(), it.next()) {
+                if from == base {
+                    return Some(to);
+                }
+            }
+            None
+        }
+    }
 }
 
 pub use crate::textfmt::{char_width, str_width};
@@ -497,7 +636,14 @@ pub const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
 /// column (a wide one, or one the terminal draws wider than we think)
 /// must not wrap and scroll the whole screen.
 const SCREEN_ON: &str = "\x1b[?1049h\x1b[?25l\x1b[?7l";
-const SCREEN_OFF: &str = "\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l";
+const SCREEN_OFF: &str = "\x1b[?2026l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l";
+/// Bracketed paste (mode 2004): pasted text arrives between `ESC[200~` and
+/// `ESC[201~`, so it is never taken for key presses.
+pub const PASTE_ON: &str = "\x1b[?2004h";
+pub const PASTE_OFF: &str = "\x1b[?2004l";
+/// Synchronized output around each frame.
+const SYNC_ON: &[u8] = b"\x1b[?2026h";
+const SYNC_OFF: &[u8] = b"\x1b[?2026l";
 /// Colour-scheme reports on (mode 2031: the terminal says when it turns
 /// light or dark) and queries for the scheme now (DSR 996) and the
 /// background colour (OSC 11), so `preset = "auto"` can follow the terminal.
@@ -506,6 +652,14 @@ const APPEAR_OFF: &str = "\x1b[?2031l";
 /// Ask again for the colour scheme and background (for terminals that do
 /// not report a change by themselves).
 pub const BG_QUERY: &str = "\x1b[?996n\x1b]11;?\x1b\\";
+
+/// The largest screen drawn: a terminal can report up to 65535 by 65535, and
+/// the cells are allocated. What lies beyond stays blank.
+pub const MAX_COLS: usize = 900;
+pub const MAX_ROWS: usize = 1000;
+
+/// Room for the mode sequences enter_tty or leave writes at once.
+const MODES_MAX: usize = 128;
 
 /// The terminal's modes. `leave` is async-signal-safe (write and tcsetattr
 /// only, flags in atomics): the signal and panic paths use it too.
@@ -521,7 +675,7 @@ pub struct Term {
     pub mouse_active: AtomicBool,
     /// in the alternate screen with the raw mode set
     pub active: AtomicBool,
-    /// colour-scheme reports are on (leave turns them off)
+    /// colour-scheme reports and bracketed paste are on (leave turns them off)
     appear_active: AtomicBool,
 }
 
@@ -596,12 +750,14 @@ impl Term {
         #[cfg(unix)]
         if let Some(mut tio) = self.saved {
             tio.c_lflag &= !(libc::ICANON | libc::ECHO);
+            // no flow control: a stray ^S must not freeze the screen
+            tio.c_iflag &= !libc::IXON;
             tio.c_cc[libc::VMIN] = 1;
             tio.c_cc[libc::VTIME] = 0;
             // SAFETY: tio is a valid termios derived from the saved one.
             unsafe { libc::tcsetattr(self.fd_in, libc::TCSAFLUSH, &tio) };
         }
-        let mut b = [0u8; 96];
+        let mut b = [0u8; MODES_MAX];
         let mut n = SCREEN_ON.len();
         b[..n].copy_from_slice(SCREEN_ON.as_bytes());
         let on = self.mouse && out_tty;
@@ -612,6 +768,8 @@ impl Term {
         }
         self.appear_active.store(out_tty, Ordering::SeqCst);
         if out_tty {
+            b[n..n + PASTE_ON.len()].copy_from_slice(PASTE_ON.as_bytes());
+            n += PASTE_ON.len();
             b[n..n + APPEAR_ON.len()].copy_from_slice(APPEAR_ON.as_bytes());
             n += APPEAR_ON.len();
         }
@@ -626,7 +784,7 @@ impl Term {
         if !self.active.swap(false, Ordering::SeqCst) {
             return;
         }
-        let mut b = [0u8; 80];
+        let mut b = [0u8; MODES_MAX];
         let mut n = 0;
         if self.mouse_active.swap(false, Ordering::SeqCst) {
             b[..MOUSE_OFF.len()].copy_from_slice(MOUSE_OFF.as_bytes());
@@ -635,6 +793,8 @@ impl Term {
         if self.appear_active.swap(false, Ordering::SeqCst) {
             b[n..n + APPEAR_OFF.len()].copy_from_slice(APPEAR_OFF.as_bytes());
             n += APPEAR_OFF.len();
+            b[n..n + PASTE_OFF.len()].copy_from_slice(PASTE_OFF.as_bytes());
+            n += PASTE_OFF.len();
         }
         b[n..n + SCREEN_OFF.len()].copy_from_slice(SCREEN_OFF.as_bytes());
         n += SCREEN_OFF.len();
@@ -650,8 +810,14 @@ impl Term {
         }
     }
 
-    /// (columns, rows) of the terminal on stdout, 80x24 if unknown.
+    /// (columns, rows) of the terminal on stdout, 80x24 if unknown, at most
+    /// `MAX_COLS` by `MAX_ROWS`.
     pub fn size(&self) -> (usize, usize) {
+        let (w, h) = Self::tty_size();
+        (w.min(MAX_COLS), h.min(MAX_ROWS))
+    }
+
+    fn tty_size() -> (usize, usize) {
         #[cfg(windows)]
         return crate::win::console::size().unwrap_or((80, 24));
         #[cfg(unix)]
@@ -714,10 +880,16 @@ extern "C" fn on_signal(sig: libc::c_int) {
 
 #[cfg(unix)]
 fn set_handler(sig: libc::c_int, h: libc::sighandler_t) {
+    set_handler_flags(sig, h, 0);
+}
+
+#[cfg(unix)]
+fn set_handler_flags(sig: libc::c_int, h: libc::sighandler_t, flags: libc::c_int) {
     // SAFETY: a zeroed sigaction with a plain handler (or SIG_DFL) is valid.
     unsafe {
         let mut act: libc::sigaction = std::mem::zeroed();
         act.sa_sigaction = h;
+        act.sa_flags = flags;
         libc::sigaction(sig, &act, std::ptr::null_mut());
     }
 }
@@ -771,6 +943,25 @@ extern "C" fn on_crash(sig: libc::c_int) {
     unsafe { libc::raise(sig) };
 }
 
+/// A stack for the crash handlers: a stack overflow leaves no room on the
+/// normal one. Rust's runtime gives the main thread one, kept when it is there.
+#[cfg(unix)]
+fn crash_stack() {
+    const SIZE: usize = 64 * 1024;
+    // SAFETY: sigaltstack reads and writes the local structs only; the new
+    // stack is leaked, so it outlives every signal.
+    unsafe {
+        let mut old: libc::stack_t = std::mem::zeroed();
+        if libc::sigaltstack(std::ptr::null(), &mut old) == 0 && old.ss_flags & libc::SS_DISABLE == 0 {
+            return;
+        }
+        let mut st: libc::stack_t = std::mem::zeroed();
+        st.ss_sp = Box::leak(vec![0u8; SIZE].into_boxed_slice()).as_mut_ptr().cast();
+        st.ss_size = SIZE;
+        libc::sigaltstack(&st, std::ptr::null_mut());
+    }
+}
+
 #[cfg(unix)]
 /// SIGWINCH and the quit signals wake the loop through `wake_fd` (a
 /// non-blocking socket); ^Z and fg give the terminal back and take it again;
@@ -783,9 +974,10 @@ pub fn install_signals(wake_fd: RawFd) {
     }
     set_handler(libc::SIGTSTP, on_tstp as extern "C" fn(libc::c_int) as libc::sighandler_t);
     set_handler(libc::SIGCONT, on_cont as extern "C" fn(libc::c_int) as libc::sighandler_t);
+    crash_stack();
     let c = on_crash as extern "C" fn(libc::c_int) as libc::sighandler_t;
     for sg in [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGABRT] {
-        set_handler(sg, c);
+        set_handler_flags(sg, c, libc::SA_ONSTACK);
     }
     // a panic prints its message on the main screen, mouse reporting off
     let prev = std::panic::take_hook();
@@ -888,19 +1080,19 @@ mod tests {
         // on a terminal: alternate screen, cursor hidden, mouse reporting on;
         // leave turns mouse reporting off before leaving the alternate screen
         tm.enter_tty(true);
-        assert_eq!(read_pipe(fds[0]), format!("{SCREEN_ON}{MOUSE_ON}{APPEAR_ON}"));
+        assert_eq!(read_pipe(fds[0]), format!("{SCREEN_ON}{MOUSE_ON}{PASTE_ON}{APPEAR_ON}"));
         tm.leave();
         let off = read_pipe(fds[0]);
-        assert_eq!(off, format!("{MOUSE_OFF}{APPEAR_OFF}{SCREEN_OFF}"));
+        assert_eq!(off, format!("{MOUSE_OFF}{APPEAR_OFF}{PASTE_OFF}{SCREEN_OFF}"));
         for m in ["\x1b[?1000l", "\x1b[?1002l", "\x1b[?1003l", "\x1b[?1006l"] {
             assert!(off.contains(m));
         }
         // a second leave (signal path, then the normal exit) writes nothing
         tm.leave();
         tm.enter_tty(true); // SIGCONT: the same sequences again
-        assert_eq!(read_pipe(fds[0]), format!("{SCREEN_ON}{MOUSE_ON}{APPEAR_ON}"));
+        assert_eq!(read_pipe(fds[0]), format!("{SCREEN_ON}{MOUSE_ON}{PASTE_ON}{APPEAR_ON}"));
         tm.leave();
-        assert_eq!(read_pipe(fds[0]), format!("{MOUSE_OFF}{APPEAR_OFF}{SCREEN_OFF}"));
+        assert_eq!(read_pipe(fds[0]), format!("{MOUSE_OFF}{APPEAR_OFF}{PASTE_OFF}{SCREEN_OFF}"));
         // not a terminal, or --no-mouse: never enabled, so not disabled either
         tm.enter_tty(false);
         tm.leave();
@@ -910,7 +1102,7 @@ mod tests {
         assert!(!tm.mouse_active.load(Ordering::SeqCst));
         tm.leave();
         let no_mouse = read_pipe(fds[0]);
-        assert_eq!(no_mouse, format!("{SCREEN_ON}{APPEAR_ON}{APPEAR_OFF}{SCREEN_OFF}"));
+        assert_eq!(no_mouse, format!("{SCREEN_ON}{PASTE_ON}{APPEAR_ON}{APPEAR_OFF}{PASTE_OFF}{SCREEN_OFF}"));
         assert!(!no_mouse.contains("1003"));
         // SAFETY: both fds are ours.
         unsafe {
@@ -942,7 +1134,7 @@ mod tests {
         let mut s = Screen::default();
         s.resize(40, 2);
         s.clear();
-        // a process or job name from a remote daemon
+        // a process name from a remote daemon
         let name = "x\x1b]0;pwned\x07\x1b[2J\u{9b}31m\u{7f}\ty";
         s.text(0, 0, name, Style::PLAIN, 40);
         s.put(0, 1, '\x1b', Style::PLAIN);
@@ -953,7 +1145,8 @@ mod tests {
         assert!(s.back[40..43].iter().all(|c| c.ch == '?'));
         // only our own sequences: every ESC starts a CSI we wrote
         assert!(!t.contains('\x07') && !t.contains('\u{9b}') && !t.contains('\u{85}') && !t.contains('\x7f') && !t.contains('\t'), "{t:?}");
-        // the ESCs are ours: clear, two cursor moves and three SGR resets
+        // the ESCs are ours: the update's start and end, the clear (two) and
+        // two cursor moves
         assert_eq!(t.matches('\x1b').count(), 6, "{t:?}");
     }
 
@@ -986,7 +1179,7 @@ mod tests {
         let row: Vec<char> = s.back[..8].iter().map(|c| c.ch).collect();
         assert_eq!(row, ['a', ' ', 'z', 'y', ' ', 'b', ' ', ' ']);
         let t = flushed(&mut s);
-        assert!(t.contains("\x1b[1;2H\x1b[0m zy "), "{t:?}");
+        assert!(t.contains("\x1b[1;2H zy "), "{t:?}");
         assert!(!t.contains('\0'));
     }
 
@@ -1009,7 +1202,7 @@ mod tests {
         assert!(s.flush(&mut Fail) > 0);
         // the same frame again: not "unchanged" but a full repaint
         let t = flushed(&mut s);
-        assert!(t.starts_with("\x1b[0m\x1b[2J") && t.contains("hello"), "{t:?}");
+        assert!(t.starts_with("\x1b[?2026h\x1b[0m\x1b[2J") && t.contains("hello"), "{t:?}");
         assert_eq!(flushed(&mut s), "");
     }
 
@@ -1017,8 +1210,8 @@ mod tests {
     fn autowrap_is_off_on_the_alternate_screen() {
         assert!(SCREEN_ON.contains("\x1b[?7l") && SCREEN_OFF.contains("\x1b[?7h"));
         // the fixed buffers in enter_tty and leave hold every sequence
-        assert!(SCREEN_ON.len() + MOUSE_ON.len() + APPEAR_ON.len() <= 96);
-        assert!(MOUSE_OFF.len() + APPEAR_OFF.len() + SCREEN_OFF.len() <= 80);
+        assert!(SCREEN_ON.len() + MOUSE_ON.len() + PASTE_ON.len() + APPEAR_ON.len() <= MODES_MAX);
+        assert!(MOUSE_OFF.len() + APPEAR_OFF.len() + PASTE_OFF.len() + SCREEN_OFF.len() <= MODES_MAX);
     }
 
     #[test]
@@ -1035,11 +1228,171 @@ mod tests {
         assert_eq!(s.flush(&mut sink), 0);
         s.put(9, 1, '\u{2588}', Style::fg(Color::Yellow));
         let third = s.flush(&mut sink);
-        assert!(third > 0 && third < 30);
+        assert!(third > 0 && third < 45);
+    }
+
+    /// What a terminal shows after `t`: each cell's character and style,
+    /// from the sequences `flush` writes (RGB inks, cursor moves).
+    fn replay(t: &str, cells: &mut [(char, Style)], w: usize) {
+        let mut st = Style::PLAIN;
+        let mut at = 0;
+        let mut it = t.chars().peekable();
+        while let Some(c) = it.next() {
+            if c != '\x1b' {
+                cells[at] = (c, st);
+                at += 1;
+                continue;
+            }
+            assert_eq!(it.next(), Some('['));
+            let mut arg = String::new();
+            let end = loop {
+                let c = it.next().unwrap();
+                if c.is_ascii_alphabetic() {
+                    break c;
+                }
+                arg.push(c);
+            };
+            match end {
+                'H' => {
+                    let (y, x) = arg.split_once(';').unwrap();
+                    at = (y.parse::<usize>().unwrap() - 1) * w + x.parse::<usize>().unwrap() - 1;
+                }
+                'J' => cells.fill((' ', Style::PLAIN)),
+                'm' => {
+                    let v: Vec<u8> = arg.split(';').map(|p| p.parse().unwrap()).collect();
+                    let mut i = 0;
+                    while i < v.len() {
+                        match v[i] {
+                            0 => st = Style::PLAIN,
+                            1 => st.bold = true,
+                            2 => st.dim = true,
+                            22 => (st.bold, st.dim) = (false, false),
+                            39 => st.fg = Ink::Default,
+                            49 => st.bg = Ink::Default,
+                            k @ (38 | 48) => {
+                                assert_eq!(v[i + 1], 2);
+                                let ink = Ink::rgb(v[i + 2], v[i + 3], v[i + 4]);
+                                if k == 38 {
+                                    st.fg = ink
+                                } else {
+                                    st.bg = ink
+                                }
+                                i += 4;
+                            }
+                            k => panic!("SGR {k}"),
+                        }
+                        i += 1;
+                    }
+                }
+                _ => assert!(arg.starts_with("?2026"), "{arg}{end}"),
+            }
+        }
+    }
+
+    /// TUI-3's regression: only what changes between styles is sent, and
+    /// the terminal still shows every cell as drawn.
+    #[test]
+    fn style_changes_send_only_what_differs_and_show_the_same_cells() {
+        let _g = COLOUR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = TRUECOLOR.load(Ordering::Relaxed);
+        set_truecolor(true);
+        let inks = [Ink::Default, Ink::rgb(1, 2, 3), Ink::rgb(200, 100, 50)];
+        let mut styles = Vec::new();
+        for fg in inks {
+            for bg in inks {
+                for (bold, dim) in [(false, false), (true, false), (false, true), (true, true)] {
+                    styles.push(Style { fg, bg, bold, dim });
+                }
+            }
+        }
+        // every style after every other one
+        let n = styles.len();
+        let mut s = Screen::default();
+        s.resize(n * 2, n);
+        s.clear();
+        for (y, &a) in styles.iter().enumerate() {
+            for (i, &b) in styles.iter().enumerate() {
+                s.put(i * 2, y, 'a', a);
+                s.put(i * 2 + 1, y, if i % 5 == 0 { ' ' } else { 'b' }, b);
+            }
+        }
+        let mut shown = vec![('x', Style::PLAIN); n * 2 * n];
+        replay(&flushed(&mut s), &mut shown, n * 2);
+        let same = |s: &Screen, shown: &[(char, Style)]| {
+            for (c, got) in s.back.iter().zip(shown) {
+                // a blank shows its background only (and is a no-break
+                // space where WIN_FILL says so)
+                let ch = if got.0 == '\u{a0}' { ' ' } else { got.0 };
+                assert!(c.ch == ch && c.st.bg == got.1.bg && (c.ch == ' ' || c.st == got.1), "{c:?} shown as {got:?}");
+            }
+        };
+        same(&s, &shown);
+        // a few cells changed: the next frame starts from a plain style
+        for i in 0..n {
+            s.put(i, i, 'c', styles[n - 1 - i]);
+        }
+        replay(&flushed(&mut s), &mut shown, n * 2);
+        same(&s, &shown);
+        // one colour changes: its sequence only, no reset
+        let mut s = Screen::default();
+        s.resize(3, 1);
+        s.clear();
+        flushed(&mut s);
+        let st = Style { fg: Ink::rgb(1, 2, 3), bg: Ink::rgb(4, 5, 6), bold: true, dim: false };
+        s.put(0, 0, 'a', st);
+        s.put(1, 0, 'b', Style { fg: Ink::rgb(7, 8, 9), ..st });
+        s.put(2, 0, 'c', Style { bold: false, fg: Ink::rgb(7, 8, 9), ..st });
+        let t = flushed(&mut s);
+        assert_eq!(t, "\x1b[?2026h\x1b[1;1H\x1b[1;38;2;1;2;3;48;2;4;5;6ma\x1b[38;2;7;8;9mb\x1b[22mc\x1b[0m\x1b[?2026l");
+        assert_eq!(flushed(&mut s), "", "nothing changed: not even the update marks");
+        // NO_COLOR: bold and dim only
+        set_no_color(true);
+        s.invalidate();
+        let t = flushed(&mut s);
+        set_no_color(false);
+        set_truecolor(saved);
+        assert_eq!(t, "\x1b[?2026h\x1b[0m\x1b[2J\x1b[1;1H\x1b[1mab\x1b[0mc\x1b[?2026l");
     }
 
     #[test]
+    fn combining_marks_join_their_letter() {
+        let mut s = Screen::default();
+        s.resize(20, 1);
+        for (text, want) in [
+            ("Cafe\u{301} Mu\u{308}ller", "Café Müller"),
+            ("a\u{302}\u{301}n\u{303}C\u{327}", "ấñÇ"),
+            // no single character for it: the letter alone, as before
+            ("x\u{301}\u{200d}y", "xy"),
+            ("\u{301}z", "z"),
+        ] {
+            s.clear();
+            let n = s.text(0, 0, text, Style::PLAIN, 20);
+            let row: String = s.back.iter().map(|c| c.ch).collect();
+            assert_eq!(row.trim_end(), want);
+            assert_eq!(n, want.chars().count());
+        }
+        // kana and Hangul take two cells
+        for (text, want) in [("\u{304b}\u{3099}\u{30cf}\u{309a}\u{30c4}\u{3099}", "がパヅ"), ("\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}", "한글")]
+        {
+            s.clear();
+            assert_eq!(s.text(0, 0, text, Style::PLAIN, 20), want.chars().count() * 2);
+            assert_eq!(str_width(text), want.chars().count() * 2);
+            let row: String = s.back.iter().map(|c| c.ch).filter(|&c| c != WIDE_TAIL).collect();
+            assert_eq!(row.trim_end(), want);
+        }
+        assert_eq!(compose('\u{30c3}', '\u{3099}'), None, "small tsu has no voiced form");
+        for (_, pairs) in COMPOSED.iter().chain(&COMPOSED_LOW) {
+            assert_eq!(pairs.chars().count() % 2, 0, "{pairs}");
+            assert!(pairs.chars().all(|c| char_width(c) == 1), "{pairs}");
+        }
+    }
+
+    /// Tests that set the process-wide colour mode.
+    static COLOUR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
     fn colour_256_mapping_and_sgr() {
+        let _g = COLOUR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(to256(0, 0, 0), 16);
         assert_eq!(to256(255, 255, 255), 231);
         assert_eq!(to256(255, 0, 0), 196);

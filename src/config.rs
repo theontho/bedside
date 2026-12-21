@@ -184,6 +184,11 @@ pub struct Config {
     pub thresholds: Vec<crate::series::Threshold>,
     /// [collector], [collector.host.NAME]
     pub collector: Collector,
+    /// [custom] dir: a directory of `name value` files the daemon records
+    /// (crate::custom; empty: off)
+    pub custom_dir: PathBuf,
+    /// [custom] max_age: seconds after its last write that a file is ignored
+    pub custom_max_age: i64,
     /// Settings that turn on a feature this build leaves out, switched off
     /// (`crate::features::fit_config`): main prints them as warnings
     pub warnings: Vec<String>,
@@ -219,6 +224,8 @@ impl Default for Config {
             cache_ttl: 900,
             thresholds: Vec::new(),
             collector: Collector::default(),
+            custom_dir: PathBuf::new(),
+            custom_max_age: 300,
             warnings: Vec::new(),
         }
     }
@@ -401,7 +408,8 @@ fn num(key: &str, v: &str, lo: f64, hi: f64) -> Result<f64, String> {
 pub const SUBSEC_MS: [u32; 5] = [100, 125, 200, 250, 500];
 
 /// `interval` (config file or `--interval`): a whole number of seconds from
-/// 1 to 3600, or a fraction of a second that divides it (0.1, 0.125, 0.2,
+/// 1 to 3600 that divides an hour (an hour of the store is a whole number
+/// of samples), or a fraction of a second that divides it (0.1, 0.125, 0.2,
 /// 0.25, 0.5). Returns (seconds, sub-second milliseconds): (1, ms) for a
 /// fraction, (s, 0) otherwise.
 pub fn parse_interval(v: &str) -> Option<(u32, u32)> {
@@ -409,7 +417,7 @@ pub fn parse_interval(v: &str) -> Option<(u32, u32)> {
     if !x.is_finite() {
         return None;
     }
-    if x.fract() == 0.0 && (1.0..=3600.0).contains(&x) {
+    if x.fract() == 0.0 && (1.0..=3600.0).contains(&x) && 3600 % x as u32 == 0 {
         return Some((x as u32, 0));
     }
     let ms = x * 1000.0;
@@ -417,7 +425,7 @@ pub fn parse_interval(v: &str) -> Option<(u32, u32)> {
 }
 
 /// What `interval` takes, for messages.
-pub const INTERVAL_TAKES: &str = "a whole number from 1 to 3600, or 0.1, 0.125, 0.2, 0.25 or 0.5";
+pub const INTERVAL_TAKES: &str = "a whole number of seconds that divides 3600 (such as 1, 2, 5, 10, 30, 60), or 0.1, 0.125, 0.2, 0.25 or 0.5";
 
 fn whole(key: &str, v: &str, lo: u32, hi: u32) -> Result<u32, String> {
     let x = num(key, v, lo as f64, hi as f64).map_err(|_| format!("{key} = {v}: want a whole number from {lo} to {hi}"))?;
@@ -471,7 +479,7 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
 }
 
 /// The sections the config has ([collector.host.NAME] apart).
-const SECTIONS: [&str; 10] = ["", "retention", "budget", "cache", "api", "thresholds", "btop", "theme", "hosts", "collector"];
+const SECTIONS: [&str; 11] = ["", "retention", "budget", "cache", "api", "thresholds", "btop", "theme", "hosts", "collector", "custom"];
 
 /// Whether [`apply_kv`] knew a key.
 enum Known {
@@ -503,7 +511,12 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
             // estimated wall power divides by it
             "psu_efficiency" => cfg.psu_efficiency = num(key, val, 0.1, 1.0)?,
             "mouse" => cfg.mouse = flag(key, val)?,
-            "mem_graphs" => cfg.mem_graphs = val.to_string(),
+            "mem_graphs" => {
+                if !matches!(val, "merged" | "split") {
+                    return Err(format!("mem_graphs = \"{val}\": must be \"merged\" or \"split\""));
+                }
+                cfg.mem_graphs = val.to_string();
+            }
             _ if key == "dir" => return Err("dir was removed: write data_dir".into()),
             _ if key == "style" => return Ok(Known::Removed("style was removed (the TUI has one look), ignored")),
             _ => return Ok(Known::No(key.into())),
@@ -608,6 +621,21 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
                 _ => return Ok(Known::No(key.into())),
             }
         }
+        "custom" => match key {
+            "dir" => {
+                let dir = PathBuf::from(expand(val));
+                if !val.is_empty() && !dir.is_absolute() {
+                    return Err(format!("[custom] dir = \"{val}\": want an absolute path, or one in ~/"));
+                }
+                cfg.custom_dir = dir;
+            }
+            "max_age" => {
+                cfg.custom_max_age = sys::parse_duration(val)
+                    .filter(|d| (20..=366 * 86400).contains(d))
+                    .ok_or_else(|| format!("[custom] max_age: want 20s to 1y, not '{val}'"))?
+            }
+            _ => return Ok(Known::No(key.into())),
+        },
         s if s.starts_with("collector.host.") => {
             let name = &s["collector.host.".len()..];
             if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) || name.starts_with('.') {
@@ -711,6 +739,28 @@ pub fn set_keys(text: &str, section: &str, keys: &[(&str, Option<String>)]) -> S
     text
 }
 
+/// Rewrite the config file at `path` (created when missing) with `edit`:
+/// the one way bedside changes it (the TUI, `bedside storage`,
+/// `import-btop`, the daemon's `u`). A file that is not UTF-8, and an edit
+/// whose result would not load, are refused; a symlink, the file's mode and
+/// its owner stay (`sys::replace_file`). An edit that changes nothing does
+/// not touch the file.
+pub fn edit_file(path: &std::path::Path, edit: impl FnOnce(&str) -> String) -> io::Result<()> {
+    let bad = |e: String| io::Error::new(io::ErrorKind::InvalidData, e);
+    let old = match sys::read_file(path, 1 << 20) {
+        Ok(b) => Some(String::from_utf8(b).map_err(|_| bad(format!("{} is not UTF-8 text", path.display())))?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let new = edit(old.as_deref().unwrap_or(""));
+    if old.as_ref() == Some(&new) {
+        return Ok(());
+    }
+    // a mistake here must not leave a config the daemon refuses
+    apply(&mut Config::default(), &new).map_err(bad)?;
+    sys::replace_file(path, new.as_bytes())
+}
+
 /// A retention as written to the config: whole days bare ("30"), else "90m".
 pub fn fmt_retention(secs: i64) -> String {
     match secs {
@@ -734,8 +784,8 @@ impl Storage {
     }
 }
 
-/// Which storage settings are the planner's (docs/STORAGE.md, "One total
-/// per machine"): the daemon replans them from the disk and the growth
+/// Which storage settings are the planner's (docs/STORAGE.md, "One disk
+/// limit per machine"): the daemon replans them from the disk and the growth
 /// it measures. Set by hand: `[budget] total` with a size or "off", and a
 /// raw, 1m or 15m line of `[retention]` or `[budget]` without the
 /// [`AUTO_MARK`] comment. A missing line is the planner's.
@@ -795,7 +845,7 @@ fn has_auto_mark(comment: &str) -> bool {
     c == AUTO_MARK || c.strip_suffix(AUTO_MARK).is_some_and(|rest| rest.ends_with([' ', '\t']))
 }
 
-/// Calls `f(category, code, comment)` for each raw, 1m, 15m or jobs line
+/// Calls `f(category, code, comment)` for each raw, 1m or 15m line
 /// under `[section]` (any of its sections).
 fn each_line(text: &str, section: &str, mut f: impl FnMut(usize, &str, &str)) {
     for l in toml::lines(text) {
@@ -805,7 +855,7 @@ fn each_line(text: &str, section: &str, mut f: impl FnMut(usize, &str, &str)) {
     }
 }
 
-/// The category (raw, 1m, 15m, jobs) a `[section]` line sets.
+/// The category (raw, 1m, 15m) a `[section]` line sets.
 fn category(l: &toml::Line, section: &str) -> Option<usize> {
     match l.kind {
         toml::Kind::Pair(k, _) if l.section == section => crate::budget::NAMES.iter().position(|n| *n == k),
@@ -847,16 +897,16 @@ fn mark_auto(text: &str, section: &str, auto: [bool; 3]) -> String {
 /// planner's with no line keeps having none; `total` "auto" is written
 /// only over a line already there), the others lose it.
 pub fn save_storage_marked(path: &std::path::Path, old: &Storage, st: &Storage, auto: Option<StorageAuto>) -> io::Result<()> {
-    let text = match sys::read_file(path, 1 << 20) {
-        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e),
-    };
+    edit_file(path, |text| storage_text(text, old, st, auto))
+}
+
+/// Config text `text` with the settings of [`save_storage_marked`].
+fn storage_text(text: &str, old: &Storage, st: &Storage, auto: Option<StorageAuto>) -> String {
     let names = crate::budget::NAMES;
-    let old_auto = storage_auto_marks(&text);
+    let old_auto = storage_auto_marks(text);
     let mut line = [[false; 3]; 2];
     for (k, section) in ["budget", "retention"].into_iter().enumerate() {
-        each_line(&text, section, |c, _, _| line[k][c] = true);
+        each_line(text, section, |c, _, _| line[k][c] = true);
     }
     let (bline, rline) = (line[0], line[1]);
     let def = Storage::of(&Config::default());
@@ -898,23 +948,12 @@ pub fn save_storage_marked(path: &std::path::Path, old: &Storage, st: &Storage, 
         _ if st.budgets.total != old.budgets.total => bud.push(("total", size(st.budgets.total))),
         _ => {}
     }
-    let before = text.clone();
-    let text = if ret.is_empty() { text } else { set_keys(&text, "retention", &ret) };
+    let text = if ret.is_empty() { text.to_string() } else { set_keys(text, "retention", &ret) };
     let text = if bud.is_empty() { text } else { set_keys(&text, "budget", &bud) };
-    let text = match auto {
+    match auto {
         Some(a) => mark_auto(&mark_auto(&text, "budget", a.budget), "retention", a.retention),
         None => text,
-    };
-    if text == before && path.exists() {
-        return Ok(());
     }
-    // a mistake here must not leave a config the daemon refuses
-    let mut check = Config::default();
-    apply(&mut check, &text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
-    let file = path.file_name().and_then(|n| n.to_str()).unwrap_or("config.toml");
-    sys::mkdirp(dir)?;
-    sys::write_atomic(dir, file, text.as_bytes())
 }
 
 /// Re-read only `[retention]` and `[budget]` from the config file at
@@ -940,6 +979,14 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn mem_graphs_is_merged_or_split() {
+        for (v, ok) in [("merged", true), ("split", true), ("splt", false), ("", false)] {
+            let r = apply(&mut Config::default(), &format!("mem_graphs = \"{v}\"\n"));
+            assert_eq!(r.is_ok(), ok, "{v}: {r:?}");
+        }
+    }
+
     #[cfg(feature = "net")]
     #[test]
     fn config_parse() {
@@ -1037,7 +1084,7 @@ lab = { addr = "100.64.0.3:7777", token = "file:/keys/lab" }  # comment, with = 
         let mut cfg = Config::default();
         assert_eq!(
             apply(&mut cfg, "interval = 2.5").unwrap_err(),
-            "line 1: interval = 2.5: want a whole number from 1 to 3600, or 0.1, 0.125, 0.2, 0.25 or 0.5"
+            "line 1: interval = 2.5: want a whole number of seconds that divides 3600 (such as 1, 2, 5, 10, 30, 60), or 0.1, 0.125, 0.2, 0.25 or 0.5"
         );
         // fractions of a second that divide it
         for (v, ms) in [("0.25", 250), ("0.1", 100), (".125", 125), ("0.2", 200), ("0.5", 500), ("0.500", 500)] {
@@ -1047,8 +1094,11 @@ lab = { addr = "100.64.0.3:7777", token = "file:/keys/lab" }  # comment, with = 
             apply(&mut c, "interval = 3").unwrap();
             assert_eq!((c.interval, c.subsec_ms), (3, 0));
         }
-        for v in ["0.3", "0.05", "0", "0.75", "1.5", "nan"] {
+        for v in ["0.3", "0.05", "0", "0.75", "1.5", "nan", "7", "3599", "7200"] {
             assert!(parse_interval(v).is_none(), "{v}");
+        }
+        for v in ["1", "45", "48", "1800", "3600"] {
+            assert!(parse_interval(v).is_some(), "{v} divides an hour");
         }
         assert_eq!(apply(&mut cfg, "psu_efficiency = 90").unwrap_err(), "line 1: psu_efficiency = 90: out of range (0.1 to 1)");
         apply(&mut cfg, "interval = 2\nfsync_seconds = 60\npsu_efficiency = 0.85\n").unwrap();
@@ -1167,6 +1217,30 @@ lab = { addr = "100.64.0.3:7777", token = "file:/keys/lab" }  # comment, with = 
             set_keys("[budget]\nraw = 1\n[x]\n[budget]\ntotal = 2\n", "budget", &[("total", Some("3".into())), ("15m", Some("4".into()))]),
             "[budget]\nraw = 1\n15m = 4\n[x]\n[budget]\ntotal = 3\n"
         );
+    }
+
+    /// Every rewrite goes through `edit_file`: it writes a symlink's
+    /// target, and leaves a file alone that is not UTF-8 or would not load.
+    #[test]
+    fn config_rewrites_refuse_what_they_would_damage() {
+        let dir = crate::store::TmpDir::new("cfg-edit");
+        let p = dir.0.join("config.toml");
+        let (d, mut st) = (Storage::of(&Config::default()), Storage::of(&Config::default()));
+        st.budgets.total = Some(1 << 30);
+        for bad in [&b"currency = \"\xe9\"\n"[..], b"interval = nonsense\n"] {
+            std::fs::write(&p, bad).unwrap();
+            assert_eq!(save_storage(&p, &d, &st).unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert_eq!(std::fs::read(&p).unwrap(), bad);
+        }
+        #[cfg(unix)]
+        {
+            let l = dir.0.join("link.toml");
+            std::fs::write(&p, "interval = 2\n").unwrap();
+            std::os::unix::fs::symlink("config.toml", &l).unwrap();
+            save_storage(&l, &d, &st).unwrap();
+            assert!(std::fs::symlink_metadata(&l).unwrap().file_type().is_symlink());
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), "interval = 2\n\n[budget]\ntotal = \"1G\"\n");
+        }
     }
 
     /// The planner's budgets carry `# auto`; a budget set by hand loses

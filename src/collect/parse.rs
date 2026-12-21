@@ -127,15 +127,26 @@ pub type CpuTicks = [u64; 8];
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stat {
     pub total: CpuTicks,
+    /// CPUs online (the `cpuN` lines), which may be fewer than the slots
     pub ncores: usize,
+    /// a CPU numbered `MAX_CPUS` or above was left out
+    pub over: bool,
+    pub ctxt: u64,
+    pub intr: u64,
     pub procs_running: u64,
     pub procs_blocked: u64,
     pub forks: u64,
 }
 
-/// Parse /proc/stat; per-core ticks go into `cores` (up to its length).
-pub fn parse_stat(text: &str, cores: &mut [CpuTicks]) -> Stat {
+/// Logical CPUs recorded: per-CPU series stop at this number.
+pub const MAX_CPUS: usize = 1024;
+
+/// Parse /proc/stat. The ticks of `cpuN` go into `cores[N]`, which grows to
+/// the highest CPU online; an offline CPU below it has no line, and its slot
+/// stays all zero (see `cpu_busy`).
+pub fn parse_stat(text: &str, cores: &mut Vec<CpuTicks>) -> Stat {
     let mut st = Stat::default();
+    cores.clear();
     for line in text.as_bytes().split(|&b| b == b'\n') {
         match line.first() {
             Some(b'c') if line.starts_with(b"cpu") => {
@@ -147,9 +158,27 @@ pub fn parse_stat(text: &str, cores: &mut [CpuTicks]) -> Stat {
                 }
                 if name.len() == 3 {
                     st.total = ticks;
-                } else if st.ncores < cores.len() {
-                    cores[st.ncores] = ticks;
+                } else if let Some(n) = parse_u64_bytes(&name[3..]).and_then(|n| usize::try_from(n).ok()) {
+                    if n >= MAX_CPUS {
+                        st.over = true;
+                        continue;
+                    }
+                    if n >= cores.len() {
+                        cores.resize(n + 1, [0; 8]);
+                    }
+                    cores[n] = ticks;
                     st.ncores += 1;
+                }
+            }
+            Some(b'c') => {
+                if let Some(v) = line.strip_prefix(b"ctxt ") {
+                    st.ctxt = parse_u64_bytes(v).unwrap_or(0);
+                }
+            }
+            // the first number is the total; the per-interrupt counts follow
+            Some(b'i') => {
+                if let Some(mut v) = line.strip_prefix(b"intr ") {
+                    st.intr = next_field(&mut v).and_then(parse_u64_bytes).unwrap_or(0);
                 }
             }
             Some(b'p') => {
@@ -174,11 +203,19 @@ pub struct CpuSplit {
     pub sys: f64,
     pub iow: f64,
     pub nice: f64,
+    /// time in hardware and software interrupts (part of `sys`)
+    pub irq: f64,
+    /// time a hypervisor ran something else (part of `busy`)
+    pub steal: f64,
 }
 
 /// Per-core busy percentage only (avoids computing unused usr/sys/iow/nice splits
-/// for every logical CPU on each 1 Hz tick).
+/// for every logical CPU on each 1 Hz tick). None for a CPU that is offline
+/// or was at the last reading (all zero): its counters start from boot.
 pub fn cpu_busy(prev: &CpuTicks, cur: &CpuTicks) -> Option<f64> {
+    if *prev == [0; 8] {
+        return None;
+    }
     let mut total = 0u128;
     let mut busy = 0u128;
     for i in 0..8 {
@@ -205,7 +242,24 @@ pub fn cpu_split(prev: &CpuTicks, cur: &CpuTicks) -> Option<CpuSplit> {
         return None;
     }
     let k = 100.0 / total;
-    Some(CpuSplit { busy: (total - d[3] - d[4]) * k, usr: d[0] * k, sys: (d[2] + d[5] + d[6]) * k, iow: d[4] * k, nice: d[1] * k })
+    Some(CpuSplit {
+        busy: (total - d[3] - d[4]) * k,
+        usr: d[0] * k,
+        sys: (d[2] + d[5] + d[6]) * k,
+        iow: d[4] * k,
+        nice: d[1] * k,
+        irq: (d[5] + d[6]) * k,
+        steal: d[7] * k,
+    })
+}
+
+/// The CPU numbers among the entries of /sys/devices/system/cpu ("cpu0",
+/// "cpu12"; not "cpufreq"), in order. Offline CPUs are listed too.
+pub fn cpu_numbers(names: &[String]) -> Vec<usize> {
+    let mut v: Vec<usize> =
+        names.iter().filter_map(|n| parse_u64(n.strip_prefix("cpu")?)).filter_map(|n| usize::try_from(n).ok()).filter(|&n| n < MAX_CPUS).collect();
+    v.sort_unstable();
+    v
 }
 
 // ---------------------------------------------------------------- meminfo
@@ -225,9 +279,28 @@ pub struct MemInfo {
     pub kernel_stack: u64,
     pub page_tables: u64,
     pub percpu: u64,
+    pub dirty: u64,
+    pub writeback: u64,
+    /// pages set aside as huge pages, and those of them not in use
+    pub huge_total: u64,
+    pub huge_free: u64,
+    /// the size of one
+    pub huge_size: u64,
 }
 
 impl MemInfo {
+    /// Kernel slab caches, reclaimable or not (kB).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn slab(&self) -> u64 {
+        self.sreclaimable.saturating_add(self.sunreclaim)
+    }
+
+    /// Memory set aside for huge pages, and how much of it is free (kB).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn huge(&self) -> (u64, u64) {
+        (self.huge_total.saturating_mul(self.huge_size), self.huge_free.saturating_mul(self.huge_size))
+    }
+
     /// Kernel memory that cannot be reclaimed (kB): the Linux "wired".
     pub fn wired(&self) -> u64 {
         self.sunreclaim.saturating_add(self.kernel_stack).saturating_add(self.page_tables).saturating_add(self.percpu)
@@ -251,6 +324,11 @@ pub fn parse_meminfo(text: &str) -> MemInfo {
             b"KernelStack" => &mut m.kernel_stack,
             b"PageTables" => &mut m.page_tables,
             b"Percpu" => &mut m.percpu,
+            b"Dirty" => &mut m.dirty,
+            b"Writeback" => &mut m.writeback,
+            b"HugePages_Total" => &mut m.huge_total,
+            b"HugePages_Free" => &mut m.huge_free,
+            b"Hugepagesize" => &mut m.huge_size,
             _ => continue,
         };
         let mut rest = &line[colon + 1..];
@@ -402,28 +480,49 @@ pub fn diskstat_name(line: &str) -> Option<(&str, &[u8])> {
     Some((name_str, b))
 }
 
-/// Parse `(rd_sectors, wr_sectors, io_ms)` from the bytes after column 2 of a
-/// `/proc/diskstats` line, requiring all 14 standard columns to be present.
-pub fn parse_diskstat_rest(mut rest: &[u8]) -> Option<[u64; 3]> {
-    let _ = next_field(&mut rest)?; // 3
-    let _ = next_field(&mut rest)?; // 4
-    let rd = parse_u64_bytes(next_field(&mut rest)?).unwrap_or(0); // 5
-    let _ = next_field(&mut rest)?; // 6
-    let _ = next_field(&mut rest)?; // 7
-    let _ = next_field(&mut rest)?; // 8
-    let wr = parse_u64_bytes(next_field(&mut rest)?).unwrap_or(0); // 9
-    let _ = next_field(&mut rest)?; // 10
-    let _ = next_field(&mut rest)?; // 11
-    let io = parse_u64_bytes(next_field(&mut rest)?).unwrap_or(0); // 12
-    let _ = next_field(&mut rest)?; // 13
-    Some([rd, wr, io])
+/// A disk's counters from /proc/diskstats.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DiskCounters {
+    pub rd_sectors: u64,
+    pub wr_sectors: u64,
+    /// time with at least one request in flight
+    pub io_ms: u64,
+    /// requests completed, and the time they took added up
+    pub rd_ios: u64,
+    pub wr_ios: u64,
+    pub rd_ms: u64,
+    pub wr_ms: u64,
+}
+
+impl DiskCounters {
+    /// Reads and writes completed per second, and the milliseconds each took
+    /// on average (None when none completed), since `prev`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn io_since(&self, prev: &DiskCounters, dt: f64) -> Option<(f64, f64, Option<f64>)> {
+        if dt <= 0.0 || self.rd_ios < prev.rd_ios || self.wr_ios < prev.wr_ios {
+            return None;
+        }
+        let (r, w) = ((self.rd_ios - prev.rd_ios) as f64, (self.wr_ios - prev.wr_ios) as f64);
+        let ms = self.rd_ms.saturating_sub(prev.rd_ms) as f64 + self.wr_ms.saturating_sub(prev.wr_ms) as f64;
+        Some((r / dt, w / dt, (r + w > 0.0).then(|| ms / (r + w))))
+    }
+}
+
+/// Parse the counters in the bytes after column 2 of a `/proc/diskstats`
+/// line, requiring all 14 standard columns to be present.
+pub fn parse_diskstat_rest(mut rest: &[u8]) -> Option<DiskCounters> {
+    let mut c = [0u64; 11]; // columns 3 to 13
+    for v in &mut c {
+        *v = parse_u64_bytes(next_field(&mut rest)?).unwrap_or(0);
+    }
+    Some(DiskCounters { rd_ios: c[0], rd_sectors: c[2], rd_ms: c[3], wr_ios: c[4], wr_sectors: c[6], wr_ms: c[7], io_ms: c[9] })
 }
 
 #[cfg(test)]
 pub fn diskstats(text: &str) -> impl Iterator<Item = Disk<'_>> {
     text.split('\n').filter_map(|line| {
         let (name, rest) = diskstat_name(line)?;
-        let [rd_sectors, wr_sectors, io_ms] = parse_diskstat_rest(rest)?;
+        let DiskCounters { rd_sectors, wr_sectors, io_ms, .. } = parse_diskstat_rest(rest)?;
         Some(Disk { name, rd_sectors, wr_sectors, io_ms })
     })
 }
@@ -442,24 +541,72 @@ pub fn netdev_name(line: &str) -> Option<(&str, &[u8])> {
     Some((line[..colon].trim_matches(' '), &line.as_bytes()[colon + 1..]))
 }
 
-/// Parse `(rx_bytes, tx_bytes)` from the bytes after `:` of a `/proc/net/dev` line,
-/// requiring at least 9 columns (skipping parsing of columns 1..8).
-pub fn parse_netdev_rest(mut rest: &[u8]) -> Option<(u64, u64)> {
-    let rx = parse_u64_bytes(next_field(&mut rest)?).unwrap_or(0); // 0
-    for _ in 1..8 {
-        let _ = next_field(&mut rest)?;
+/// An interface's counters from /proc/net/dev, received then sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NetCounters {
+    pub rx: u64,
+    pub tx: u64,
+    /// received and sent packets, errors and drops, in the order of `NET_DETAIL`
+    pub detail: [u64; 6],
+}
+
+/// The series suffixes of `NetCounters::detail`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const NET_DETAIL: [&str; 6] = ["rxpk", "txpk", "rxerr", "txerr", "rxdrop", "txdrop"];
+
+/// Parse the counters in the bytes after `:` of a `/proc/net/dev` line,
+/// requiring at least the columns up to the sent bytes.
+pub fn parse_netdev_rest(mut rest: &[u8]) -> Option<NetCounters> {
+    let mut c = [0u64; 12];
+    for (i, v) in c.iter_mut().enumerate() {
+        match next_field(&mut rest) {
+            Some(f) => *v = parse_u64_bytes(f).unwrap_or(0),
+            None if i > 8 => break,
+            None => return None,
+        }
     }
-    let tx = parse_u64_bytes(next_field(&mut rest)?).unwrap_or(0); // 8
-    Some((rx, tx))
+    Some(NetCounters { rx: c[0], tx: c[8], detail: [c[1], c[9], c[2], c[10], c[3], c[11]] })
 }
 
 #[cfg(test)]
 pub fn netdev(text: &str) -> impl Iterator<Item = Net<'_>> {
     text.split('\n').filter_map(|line| {
         let (name, rest) = netdev_name(line)?;
-        let (rx, tx) = parse_netdev_rest(rest)?;
+        let NetCounters { rx, tx, .. } = parse_netdev_rest(rest)?;
         Some(Net { name, rx, tx })
     })
+}
+
+/// TCP counters from /proc/net/snmp.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TcpCounters {
+    /// connections open now (established or closing from the other side)
+    pub estab: u64,
+    /// segments sent again, connections opened and accepted since boot
+    pub retrans: u64,
+    pub active: u64,
+    pub passive: u64,
+}
+
+/// The `Tcp:` pair of lines of /proc/net/snmp: names, then values.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn parse_snmp_tcp(text: &str) -> Option<TcpCounters> {
+    let mut lines = text.split('\n').filter_map(|l| l.strip_prefix("Tcp:"));
+    let (names, values) = (lines.next()?, lines.next()?);
+    let mut t = TcpCounters::default();
+    let mut found = false;
+    for (k, v) in fields(names).zip(fields(values)) {
+        let slot = match k {
+            "CurrEstab" => &mut t.estab,
+            "RetransSegs" => &mut t.retrans,
+            "ActiveOpens" => &mut t.active,
+            "PassiveOpens" => &mut t.passive,
+            _ => continue,
+        };
+        *slot = parse_u64(v)?;
+        found = true;
+    }
+    found.then_some(t)
 }
 
 // ---------------------------------------------------------------- zfs / zram / misc
@@ -934,7 +1081,7 @@ pub fn discover_powercap_zones(powercap_root: &std::path::Path) -> Vec<RaplZoneP
 pub fn discover_amd_energy_zones(hwmon_root: &std::path::Path) -> Vec<RaplZonePath> {
     let Ok(rd) = std::fs::read_dir(hwmon_root) else { return Vec::new() };
     let mut dirs: Vec<String> = rd.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
-    dirs.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+    dirs.sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
     let mut out = Vec::new();
     for hw in dirs {
         let base = hwmon_root.join(&hw);
@@ -1066,7 +1213,7 @@ fn first_existing(paths: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
 fn first_hwmon_dir(dev: &std::path::Path) -> Option<std::path::PathBuf> {
     let hdir = dev.join("hwmon");
     let mut dirs: Vec<String> = std::fs::read_dir(&hdir).ok()?.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
-    dirs.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+    dirs.sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
     dirs.into_iter().next().map(|h| hdir.join(h))
 }
 
@@ -1145,7 +1292,7 @@ pub fn discover_intel_gpus_in(drm_root: &std::path::Path, card_names: &[String])
             Some((idx, name.as_str()))
         })
         .collect();
-    cards.sort_by_key(|(idx, _)| *idx);
+    cards.sort_unstable();
     let mut out = Vec::new();
     for (_, card) in cards {
         if out.len() >= 4 {
@@ -1250,8 +1397,7 @@ procs_blocked 1
         assert_eq!(core_summary([12.5, 99.6, 80.0, 79.9]), Some((99.6, 2)));
         assert_eq!(core_summary([0.0, 0.0]), Some((0.0, 0)));
         // from /proc/stat ticks, as the Linux collector computes them
-        let mut c0 = [[0u64; 8]; 4];
-        let mut c1 = [[0u64; 8]; 4];
+        let (mut c0, mut c1) = (Vec::new(), Vec::new());
         parse_stat("cpu  0 0 0 0 0 0 0 0\ncpu0 100 0 0 900 0 0 0 0\ncpu1 100 0 0 900 0 0 0 0\n", &mut c0);
         parse_stat("cpu  0 0 0 0 0 0 0 0\ncpu0 190 0 5 905 0 0 0 0\ncpu1 110 0 0 990 0 0 0 0\n", &mut c1);
         let busy = (0..2).filter_map(|i| cpu_split(&c0[i], &c1[i])).map(|s| s.busy);
@@ -1260,9 +1406,74 @@ procs_blocked 1
         assert_eq!(n, 1);
     }
 
+    /// Regression: with a CPU offline, every later one took the slot (and
+    /// the series) of the one before it.
+    #[test]
+    fn an_offline_cpu_keeps_the_others_in_their_slots() {
+        let line = |n: usize, busy: u64, idle: u64| format!("cpu{n} {busy} 0 0 {idle} 0 0 0 0 0 0\n");
+        let all = "cpu  9 0 0 9 0 0 0 0 0 0\n";
+        let (mut prev, mut cur) = (Vec::new(), Vec::new());
+        // cpu2 of four is offline
+        let st = parse_stat(&format!("{all}{}{}{}", line(0, 100, 900), line(1, 100, 900), line(3, 100, 900)), &mut prev);
+        assert_eq!((st.ncores, prev.len(), st.over), (3, 4, false));
+        assert_eq!(prev[2], [0; 8]);
+        parse_stat(&format!("{all}{}{}{}", line(0, 100, 1000), line(1, 150, 950), line(3, 200, 900)), &mut cur);
+        let busy = |a: &[CpuTicks], b: &[CpuTicks]| -> Vec<Option<i64>> { a.iter().zip(b).map(|(a, b)| cpu_busy(a, b).map(|v| v as i64)).collect() };
+        assert_eq!(busy(&prev, &cur), [Some(0), Some(50), None, Some(100)]);
+        // it comes online: no value made of its counters since boot, then one
+        let mut on = Vec::new();
+        parse_stat(&format!("{all}{}{}{}{}", line(0, 100, 1100), line(1, 150, 1050), line(2, 500, 500), line(3, 300, 900)), &mut on);
+        assert_eq!(busy(&cur, &on), [Some(0), Some(0), None, Some(100)]);
+        // and goes offline again: no value
+        assert_eq!(cpu_busy(&on[2], &cur[2]), None);
+        // the last CPU offline only shortens the list
+        let st = parse_stat(&format!("{all}{}", line(0, 1, 1)), &mut on);
+        assert_eq!((st.ncores, on.len()), (1, 1));
+        let st = parse_stat(&format!("{all}{}cpu99999999 1 1 1 1\n", line(0, 1, 1)), &mut on);
+        assert_eq!((st.ncores, on.len(), st.over), (1, 1, true));
+        let names = ["cpu10", "cpu2", "cpufreq", "cpuidle", "cpu0", "online", "cpu"].map(String::from);
+        assert_eq!(cpu_numbers(&names), [0, 2, 10]);
+    }
+
+    #[test]
+    fn disk_net_and_tcp_detail_counters() {
+        let at = |line: &str| parse_diskstat_rest(diskstat_name(line).unwrap().1).unwrap();
+        let a = at("   8       0 sda 100 5 8000 50 200 7 16000 400 0 300 450 0 0 0 0");
+        assert_eq!(a, DiskCounters { rd_sectors: 8000, wr_sectors: 16000, io_ms: 300, rd_ios: 100, wr_ios: 200, rd_ms: 50, wr_ms: 400 });
+        let b = at("   8       0 sda 110 5 8000 60 230 7 16000 430 0 300 450 0 0 0 0");
+        assert_eq!(b.io_since(&a, 5.0), Some((2.0, 6.0, Some(1.0))));
+        assert_eq!(b.io_since(&b, 5.0), Some((0.0, 0.0, None)));
+        // a disk re-plugged under the same name starts over
+        assert_eq!(a.io_since(&b, 5.0), None);
+        assert_eq!(b.io_since(&a, 0.0), None);
+
+        let (name, rest) = netdev_name("  eth0: 1000 10 1 2 0 0 0 5 2000 20 3 4 0 0 0 0").unwrap();
+        let n = parse_netdev_rest(rest).unwrap();
+        assert_eq!((name, n.rx, n.tx, n.detail), ("eth0", 1000, 2000, [10, 20, 1, 3, 2, 4]));
+        assert_eq!(parse_netdev_rest(b"1 2 3"), None);
+
+        let snmp = "Ip: Forwarding DefaultTTL\nIp: 1 64\nTcp: RtoAlgorithm RtoMin RtoMax MaxConn ActiveOpens PassiveOpens AttemptFails EstabResets CurrEstab InSegs OutSegs RetransSegs InErrs OutRsts InCsumErrors\nTcp: 1 200 120000 -1 5021 310 9 80 14 900000 800000 77 0 12 0\nUdp: InDatagrams\nUdp: 4\n";
+        assert_eq!(parse_snmp_tcp(snmp), Some(TcpCounters { estab: 14, retrans: 77, active: 5021, passive: 310 }));
+        assert_eq!(parse_snmp_tcp("Ip: a\nIp: 1\n"), None);
+        assert_eq!(parse_snmp_tcp("Tcp: CurrEstab\n"), None);
+    }
+
+    #[test]
+    fn steal_interrupts_and_switches() {
+        let mut cores = Vec::new();
+        let st = parse_stat(STAT, &mut cores);
+        assert_eq!((st.intr, st.ctxt), (12345, 999));
+        let s = cpu_split(&[0; 8], &[10, 0, 10, 50, 0, 5, 5, 20]).unwrap();
+        assert!((s.irq - 10.0).abs() < 1e-9 && (s.steal - 20.0).abs() < 1e-9 && (s.sys - 20.0).abs() < 1e-9, "{s:?}");
+        let m = parse_meminfo(
+            "Dirty: 2048 kB\nWriteback: 1024 kB\nSReclaimable: 10 kB\nSUnreclaim: 20 kB\nHugePages_Total: 8\nHugePages_Free: 3\nHugepagesize: 2048 kB\n",
+        );
+        assert_eq!((m.dirty, m.writeback, m.slab(), m.huge()), (2048, 1024, 30, (16384, 6144)));
+    }
+
     #[test]
     fn stat_and_cpu_split() {
-        let mut cores = [[0u64; 8]; 4];
+        let mut cores = Vec::new();
         let st = parse_stat(STAT, &mut cores);
         assert_eq!(st.ncores, 2);
         assert_eq!(st.total[0], 1000);
@@ -1698,7 +1909,7 @@ size                            4    2147483648
             ([100, 10, 50, 800, 40, 5, 5, 0], [160, 15, 70, 900, 60, 10, 10, 5]),
             ([100, 0, 0, 900, 0, 0, 0, 0], [100, 0, 0, 900, 0, 0, 0, 0]),
             ([0, 0, 0, 100, 0, 0, 0, 0], [0, 0, 0, 200, 0, 0, 0, 0]),
-            ([0, 0, 0, 0, 0, 0, 0, 0], [u64::MAX, 0, 0, u64::MAX, 0, 0, 0, 0]),
+            ([0, 0, 0, 1, 0, 0, 0, 0], [u64::MAX, 0, 0, u64::MAX, 0, 0, 0, 0]),
         ];
         for (prev, cur) in cases {
             let b = cpu_busy(&prev, &cur);
@@ -1721,7 +1932,7 @@ size                            4    2147483648
         // Large /proc/stat with a multi-kilobyte intr line skipped cleanly
         let big_intr = format!("intr {}\n", "0 ".repeat(2000));
         let stat_txt = format!("cpu  10 20 30 40 50 60 70 80\ncpu0 1 2 3 4 5 6 7 8\n{big_intr}processes 777\nprocs_running 4\nprocs_blocked 2\n");
-        let mut cores = [[0u64; 8]; 4];
+        let mut cores = Vec::new();
         let st = parse_stat(&stat_txt, &mut cores);
         assert_eq!(st.ncores, 1);
         assert_eq!(st.total, [10, 20, 30, 40, 50, 60, 70, 80]);

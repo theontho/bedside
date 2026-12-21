@@ -39,7 +39,7 @@ costs nothing until asked.
 Measured on 2026-12-11 at 34c0194 (#119, step 5) on four hosts, each
 building a fresh clone with its own rustc: the Mac (M1 Pro, 10 cores, rustc
 1.96.1), gpu-box (x86_64, 12 cores, 1.99.1), nas (AMD APU, 8 cores, 1.96.1)
-and rpi4-hermes (Raspberry Pi 4, aarch64, 4 cores, 1.100.1, built natively).
+and a Raspberry Pi 4 (aarch64, 4 cores, 1.100.1, built natively).
 These are shared, busy machines; the load averages are given with each
 table. Builds ran with `-j 4` (capped to 4 cores at nice 19 on the Mac and
 the Linux PCs; the Pi was otherwise idle).

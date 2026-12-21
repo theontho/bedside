@@ -1,5 +1,5 @@
 //! Generic per-process GPU telemetry (utilization % and resident VRAM bytes)
-//! for `procs::Scanner` (`p` -> `P`), independent of job tracking.
+//! for `procs::Scanner` (`p` -> `P`).
 //!
 //! - **NVIDIA (Linux and Windows)**: per-PID VRAM (`processes_into`) and SM
 //!   utilization (`process_util_since`) via NVML, with its own per-device

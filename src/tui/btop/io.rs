@@ -71,7 +71,9 @@ fn dev_list<'a>(st: &'a State, label: &str) -> Option<&'a str> {
     st.info.get2("fs.", &sf!(96, "{label}.dev"))
 }
 
-pub(super) fn disks_filter_allows(filter: &str, label: &str) -> bool {
+/// Whether `[btop] disks_filter` shows the filesystem `label`, mounted on
+/// `mount`: it names either of them.
+pub(super) fn disks_filter_allows(filter: &str, label: &str, mount: &str) -> bool {
     let f = filter.trim();
     if f.is_empty() {
         return true;
@@ -84,10 +86,10 @@ pub(super) fn disks_filter_allows(filter: &str, label: &str) -> bool {
     let mut matched = false;
     for tok in rest.split_whitespace() {
         any = true;
-        let t = tok.trim_end_matches('/');
-        let norm_tok = if t.is_empty() { "/" } else { t };
-        let norm_lbl = if label == "root" { "/" } else { label };
-        if label == tok || norm_lbl == norm_tok || (norm_tok == "/" && label == "root") {
+        let path = |p: &str| if p.starts_with('/') { p.trim_end_matches('/').to_string() } else { "-".to_string() };
+        // without the mount point in the info: the root by its label
+        let mount = if mount.is_empty() && label == "root" { "/" } else { mount };
+        if label == tok || tok.starts_with('/') && path(tok) == path(mount) {
             matched = true;
             break;
         }
@@ -121,12 +123,15 @@ pub(super) fn disk_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut
     let mut ents: Vec<DiskEnt> = Vec::new();
     let only_disk = if disks.len() == 1 { Some(disks[0]) } else { None };
     let filter = st.look.text().disks_filter.clone();
+    // the disks of filesystems the filter leaves out
+    let mut left_out: Vec<&str> = Vec::new();
     for name in &d.names {
         if ents.len() + 2 >= MAX_ENTS {
             break;
         }
         let Some(label) = name.strip_prefix("fs.").and_then(|x| x.strip_suffix(".size")) else { continue };
-        if !disks_filter_allows(&filter, label) {
+        if !disks_filter_allows(&filter, label, st.info.get2("fs.", label).unwrap_or("")) {
+            left_out.extend(dev_list(st, label).unwrap_or("").split(','));
             continue;
         }
         let mut e = DiskEnt::new(label, DiskKind::Fs);
@@ -164,7 +169,7 @@ pub(super) fn disk_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut
                 break;
             }
             let claimed = ents.iter().any(|e| e.kind == DiskKind::Fs && dev_list(st, &e.label).unwrap_or("").split(',').any(|x| x == dev));
-            if claimed {
+            if claimed || left_out.contains(&dev) {
                 continue;
             }
             let mut e = DiskEnt::new(dev, DiskKind::Bare);

@@ -1,6 +1,7 @@
 //! The CPU box and the GPU rows and box.
 
 use super::*;
+use crate::proto::marks::MarkKind;
 
 /// "E 36% P 27% · max c2 57% · 3 of 12 ≥90%".
 fn core_summary(st: &State, nc: usize) -> crate::tui::SBuf<128> {
@@ -220,9 +221,6 @@ pub(super) fn live_interval_ms(st: &State, cx: &Ctx) -> u64 {
     if st.local.is_some() {
         return if cx.o.update_ms > 0 { u64::from(cx.o.update_ms) } else { u64::from(st.interval_s.max(1)) * 1000 };
     }
-    if let Some(ms) = st.info.num("interval_ms").filter(|&v| v > 0.0) {
-        return (ms.round() as u64).clamp(1000, 3_600_000);
-    }
     if let Some(secs) = st.info.num("interval").filter(|&v| v > 0.0) {
         return ((secs * 1000.0).round() as u64).clamp(1000, 3_600_000);
     }
@@ -235,7 +233,7 @@ pub(super) fn live_interval_ms(st: &State, cx: &Ctx) -> u64 {
 fn cpu_top_right_tag(st: &State, cx: &Ctx, graph_w: usize, avail_w: usize) -> crate::tui::SBuf<24> {
     let fits = |s: &str| tag_width(&[(s, PLAIN)]) <= avail_w;
     if st.zoomed() {
-        let full = sf!(24, "zoom {}", st.mode.name());
+        let full = st.zoom_label();
         if fits(&full) {
             return full;
         }
@@ -254,6 +252,12 @@ fn cpu_top_right_tag(st: &State, cx: &Ctx, graph_w: usize, avail_w: usize) -> cr
         }
     }
     if fits("live") { sf!(24, "live") } else { sf!(24, "") }
+}
+
+/// "+2 GPUs": those the TUI has no room for (it shows MAX_GPUS).
+fn more_gpus(st: &State) -> crate::tui::SBuf<16> {
+    let n = st.info.as_str().lines().filter(|l| l.starts_with("gpu.") && l.contains('=')).count().saturating_sub(crate::tui::MAX_GPUS);
+    if n == 0 { crate::tui::SBuf::new() } else { sf!(16, "+{n} GPU{}", if n == 1 { "" } else { "s" }) }
 }
 
 /// `with_gpu`: the GPU rows, detail lines and the mirrored GPU graph are
@@ -352,6 +356,10 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
                 hits.add(r.x + hx, r.y, tw, 1, Act::Key(b'\t'));
             }
             x += tw;
+        }
+        let more = if with_gpu { more_gpus(st) } else { crate::tui::SBuf::new() };
+        if x + ulen(&more) + 3 < end {
+            x += tag(cx, s, r, x, 0, col, &[(&more, cx.gtext())], false);
         }
         let tm = sys::local_tm(if st.last_t > 0 { st.last_t } else { sys::now() });
         let clock = sf!(16, "{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec);
@@ -575,6 +583,7 @@ fn dot_parts<'p>(s: &mut Screen, g: Reg, mut x: usize, y: usize, parts: impl Ite
 /// one-line row instead.
 pub(super) fn gpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut Hits, graphs: &mut GraphZones) {
     let in_ = box_(cx, s, r, cx.th.cpu_box, BOX_GPU, "gpu");
+    tag_r(cx, s, r, r.w.saturating_sub(1), 0, cx.th.cpu_box, &[(&more_gpus(st), cx.gtext())], false);
     if in_.r.w < 8 || in_.r.h < 1 {
         return;
     }
@@ -745,6 +754,7 @@ fn cpu_graph(st: &State, s: &mut Screen, box_r: Rect, g: Reg, ng: usize, chip: b
         return;
     }
     cpu_graph_body(st, s, box_r, g, ng, left_keep, hits, graphs);
+    draw_marks(st, s, g);
     let mut used = 0;
     if cx.o.uptime
         && let Some(boot) = st.info.num("boot")
@@ -763,6 +773,38 @@ fn cpu_graph(st: &State, s: &mut Screen, box_r: Rect, g: Reg, ng: usize, chip: b
             g.text(s, w - mw - 1, h - 1, &model, cx.gtext());
         }
     }
+}
+
+/// The marks of the zoomed window: a tick on the graph's top row for each,
+/// and under the crosshair what it says.
+fn draw_marks(st: &State, s: &mut Screen, g: Reg) {
+    let (cx, w) = (g.cx, g.r.w);
+    if st.marks.is_empty() || !st.zoomed() || g.r.h < 3 {
+        return;
+    }
+    let tick = if cx.o.graph_symbol == graph::Symbol::Tty { 'v' } else { '▾' };
+    for col in 0..w {
+        if let Some(m) = st.mark_at(col, w) {
+            g.put(s, col, 0, tick, if m.kind == MarkKind::Note { cx.hi_st() } else { cx.gtext() });
+        }
+    }
+    let Some((col, m)) = st.hover_col(GraphKind::Cpu, w).and_then(|c| Some((c, st.mark_at(c, w)?))) else { return };
+    let mut text = match (&m.kind, &*m.text) {
+        // the user's own words can name anything
+        (MarkKind::Note, _) if st.privacy >= 1 => "note".into(),
+        (MarkKind::Note, t) => t.to_string(),
+        (k, "") => k.name().to_string(),
+        (k, t) => format!("{}: {t}", k.name()),
+    };
+    if let Some(e) = m.end {
+        text += &format!(" ({})", crate::textfmt::span(e.saturating_sub(m.t).max(0)));
+    }
+    let text = cx.scrub(&text);
+    let text = crate::tui::cut(&text, w.saturating_sub(2).min(60));
+    let n = ulen(text);
+    // beside the crosshair, on the side with room
+    let x = if col + 2 + n <= w { col + 2 } else { col.saturating_sub(n + 1) };
+    g.text(s, x, 0, text, cx.title_st());
 }
 
 fn cpu_stat_src<'a>(st: &'a State, which: btheme::CpuStat) -> BSrc<'a> {

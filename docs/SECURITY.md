@@ -3,10 +3,14 @@
 bedside's daemon serves read-only data to three kinds of client: processes
 of your own user through the local socket, other machines through an
 optional TCP listener that needs a token, and anyone who can run
-`bedside connect --stdio` over SSH as you. No request names a file or
-writes data (`reload`, which re-reads the daemon's own config file, is
-refused over TCP), and it runs without root (the optional root helpers
-are narrow and read-only; INSTALL.md).
+`bedside connect --stdio` over SSH as you. No request names a file, and
+two write. A mark (`w`, `bedside mark`) adds one short line to the daemon's
+bounded file of marks. The storage settings (`u`, what `bedside storage --target`
+and the TUI's storage page send) go into `[retention]` and `[budget]` of the
+daemon's own config file, and so decide how much history is kept. Both, and
+`reload`, which re-reads that file, are for local clients, `connect
+--stdio` included, and refused over TCP. The daemon runs without root (the
+optional root helpers are narrow and read-only; INSTALL.md).
 
 ## The local socket
 
@@ -48,6 +52,11 @@ bedside token list             # names and fingerprints, never the secrets
 bedside token revoke laptop    # new connections at once, open ones within a minute
 ```
 
+Use only secrets that `bedside token add` made: they are 256 random bits.
+A recorded handshake lets an attacker test guesses offline, so one written
+by hand is only as strong as it is hard to guess (one of zeros only is
+refused).
+
 On the client, save the printed line in a file only you can read and name
 it in `[hosts]`:
 
@@ -67,20 +76,26 @@ file:PATH` gives a token to `--host ADDR` on the command line. The TUI,
 the fleet view, `--host`, `export` and `summary` all authenticate; a host
 that refuses the token shows "auth failed" (in the fleet card and the host
 view) rather than "unreachable", and is not retried until you press `r`
-(or reopen the fleet view).
+(or reopen the fleet view). A host that refuses for too many failed
+attempts is tried again by itself after 1 to 5 minutes.
 
 The daemon refuses to start if the tokens file is readable by anyone else,
-and the client refuses a key file that is. After a failed attempt an
-address may retry after 1 s; five failures in 10 minutes block it for 5
-minutes. Failures are logged with the address and claimed name, never the
-secret.
+and the client refuses a key file that is. (On Windows neither checks who
+can read the file: keep it in your profile, which other users cannot
+read.) The daemon checks at most 10 handshakes a second from one address;
+more wait their turn, and none is refused for the failures of others, so
+nobody can lock out a client that shares their address. Failures are
+logged with the address and claimed name, never the secret, and a token's
+first use from an address with its name (then once an hour).
 
 `auth` defaults to `required` once a tokens file exists. Without one, a
 `listen` address reachable from the network (anything but loopback or
 `localhost`) stops the daemon with a config error naming the missing file:
 running a TCP API without authentication has to be written down as
 `auth = "off"`, not left to a missing file. Loopback-only listeners still
-start without tokens, with a warning. Any other
+start without tokens, with a warning; the first `bedside token add` then
+makes the running daemon require tokens within a minute and drop the TCP
+clients without one. Any other
 value, including the former `"optional"`, stops the daemon with a config
 error. A TCP request sent before authenticating gets `AuthRequired` and the
 connection closes.
@@ -134,8 +149,11 @@ encrypts the traffic. It ends when the client closes its end.
   256 random bits, checked by a Noise handshake over a fresh nonce per
   connection (tags checked in constant time), so it is never sent and a
   captured handshake cannot be replayed. Revoke a token with `bedside token
-  revoke NAME`; to rotate one, revoke it and add a new one. Tokens do not
-  expire.
+  revoke NAME`; to rotate one, revoke it and add a new one, which also ends
+  the connections made with the old secret. Tokens do not
+  expire. The strength is all in the secret's randomness (a recorded
+  handshake lets its holder test guesses offline), so use only secrets that
+  `bedside token add` made, never a password.
 - **What encryption protects.** An attacker on the path sees only the
   token name, the timing and the sizes of what goes by; cannot read,
   change, replay or reorder it; and cannot pose as the daemon without the
@@ -143,6 +161,8 @@ encrypts the traffic. It ends when the client closes its end.
   holds a token (or the daemon's tokens file) can pose as that daemon to
   that token's clients, and read what a recorded session of it carried
   only if they also held an ephemeral key, which never leaves memory.
+  A session keeps its keys for as long as it lasts (no rekeying): its
+  record counter has 64 bits, and each record is at most 64 KiB.
   The local socket is never encrypted.
 - **What it does not protect.** With `auth = "off"` the traffic is
   neither encrypted nor integrity-protected, and the client does not
@@ -160,14 +180,16 @@ encrypts the traffic. It ends when the client closes its end.
   everything.
 - **Before authenticating** a TCP client may only send its hello and the
   key exchange (1 KiB frames, 10 s to finish); anything else closes the connection.
-  64 connections are served at once; one address (or IPv6 /64) holds at
-  most 8 unauthenticated ones, failed attempts are rate-limited per
-  address, and idle connections close after 30 s. Many addresses together
-  can still keep new clients from connecting; an authenticated client is
-  trusted not to flood the daemon with expensive queries.
-- **What it serves.** The API is read-only: no request names a file or
-  writes data; `reload` re-reads the daemon's own config file and is
-  refused over TCP. Process command lines (`proc_args`) and the
+  64 connections are served at once, 8 of them kept for local clients; one
+  address (or IPv6 /64) holds at most 32, of which at most 8
+  unauthenticated, one token at most 16, and idle connections close after
+  30 s. Many addresses together can still keep new TCP clients from
+  connecting. An authenticated client that sends many requests takes turns
+  with the others and does not hold up the samples, but a single expensive
+  query is answered whole: it is trusted not to send those all the time.
+- **What it serves.** Over TCP the API is read-only: no request names a
+  file or writes data; `reload`, the storage settings and new marks are refused.
+  Process command lines (`proc_args`) and the
   environment variables a listening-sockets request names (`proc_env`)
   go by default (`"auto"`) to local clients and to TCP clients that
   authenticated with a token (so over an [encrypted](#encryption)
@@ -180,8 +202,20 @@ encrypts the traffic. It ends when the client closes its end.
   and `"all"` sends them to every client, in the clear too, as the owner's
   explicit choice; even then environments never go to a client of
   `auth = "off"`. docs/CONFIG.md has the table. The macOS root helper
-  reads environments only for processes of the user that asks it (any for
-  root).
+  reads no environments unless it was set up with `--allow-env`, and then
+  only of processes that are wholly (effective, real and saved user) those
+  of the user that asks it (any for root): macOS keeps even your own
+  processes' environments from your other programs, and that option ends
+  it for any program that runs as you.
+- **What runs as root.** The macOS helper serves only from a program that
+  nobody but root can replace: the file and every directory above it must
+  belong to root and not be writable by others. `bedside service
+  helper-plist` says how to install such a copy. Its socket is mode 0600
+  and serves the one user named in the plist.
+- **Files.** The daemon's log file is mode 0600, like its data. Without
+  `HOME` the daemon does not start on paths in /tmp, where anybody could
+  have put a config; it warns when others can write to its config or data
+  directory.
 - **The local socket** is mode 0600 in a directory created mode 0700, and the daemon
   also checks that each connecting process runs as its own user (or
   root); on Windows the pipe admits only its user and SYSTEM and refuses

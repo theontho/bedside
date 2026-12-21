@@ -2,6 +2,11 @@
 
 > The ports, the harness and the measurement scripts named here (`testlangs/...`, `tools/shootout/...`) now live in
 > [bedside-testlangs](https://github.com/theontho/bedside-testlangs); this repository keeps the results.
+>
+> Written before the program was renamed: `vitals` is today's `bedside`. The
+> first sections are the round of 7 December, with eleven implementations;
+> [10 December](#10-december-sixteen-implementations-leveled) has all
+> sixteen, with C#, Java, Kotlin (native and JVM) and Common Lisp added.
 
 vitals exists in eleven implementations that share one on-disk format, one
 wire protocol, one CLI and one TUI: the Zig original (`testlangs/zig/src/`) and ports to
@@ -11,12 +16,12 @@ By December 2026 every port had caught up with Zig `main` (the history is in
 same work. One language will be kept; this document collects the numbers
 that decision needs.
 
-**Outcome.** Rust was kept. It is now `vitals`, at the repository root, and
+**Outcome.** Rust was kept. It is now `bedside`, at the repository root, and
 the only implementation still developed. Zig and the other nine are a frozen
 comparison set in [testlangs/](https://github.com/theontho/bedside-testlangs/blob/main/testlangs/README.md): they still build,
 but get no new features or parity upkeep. The numbers below are unchanged
 from the shootout; in them the Rust row ("rs", `vitals-rs`) is today's
-`vitals`, and Zig's is today's `vitals-zig`.
+`bedside`, and Zig's is today's `vitals-zig`.
 
 The raw numbers behind every table are in [shootout/](shootout/) and the
 scripts that produced them in [tools/shootout/](https://github.com/theontho/bedside-testlangs/tree/main/tools/shootout).
