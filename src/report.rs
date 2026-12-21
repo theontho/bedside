@@ -1771,6 +1771,14 @@ fn knows_marks(info: &str) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "the daemon is older than marks: update it, or restart it if it is updated"))
 }
 
+/// Err, in words, for a daemon from before there was top-process history.
+fn knows_top_procs(info: &str) -> io::Result<()> {
+    if proto::info::Info::parse(info.as_bytes()).serves_top_procs() {
+        return Ok(());
+    }
+    Err(io::Error::new(io::ErrorKind::Unsupported, "the daemon does not serve recorded top processes (check [top_procs] or update it)"))
+}
+
 /// `bedside mark TEXT`: a note on now, kept by the local daemon (`w`).
 pub fn add_mark(cfg: &Config, text: Option<&str>) -> io::Result<()> {
     let text = proto::marks::clean_text(text.unwrap_or(""));
@@ -1843,6 +1851,327 @@ fn marks_json(host: &str, list: &[proto::marks::Mark]) -> String {
     }
     o.push_str("]}\n");
     o
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TopSort {
+    Cpu,
+    Mem,
+    Disk,
+    Gpu,
+}
+
+impl TopSort {
+    fn parse(s: Option<&str>) -> io::Result<Self> {
+        match s.unwrap_or("cpu") {
+            "cpu" => Ok(Self::Cpu),
+            "mem" => Ok(Self::Mem),
+            "disk" => Ok(Self::Disk),
+            "gpu" => Ok(Self::Gpu),
+            other => Err(bad_args(format!("bad --sort '{other}' (use cpu, mem, disk, or gpu)"))),
+        }
+    }
+
+    fn val(self, p: &proto::top_procs::TopProc) -> f64 {
+        match self {
+            Self::Cpu => f64::from(p.cpu.unwrap_or(0.0)),
+            Self::Mem => p.mem.unwrap_or(0) as f64,
+            Self::Disk => p.rd.unwrap_or(0).saturating_add(p.wr.unwrap_or(0)) as f64,
+            Self::Gpu => f64::from(p.gpu.unwrap_or(0.0)) * 1e6 + p.gpu_mem.unwrap_or(0) as f64,
+        }
+    }
+}
+
+/// Parse `--at T`: full date/time/duration via [`parse_time_in`], or time of
+/// day (`03:00` / `3:00`, resolved to the most recent occurrence at or before `now` in `z`).
+pub(crate) fn parse_at_in(s: &str, now: i64, z: &Zone) -> Option<i64> {
+    let s = s.trim();
+    if let Some(t) = parse_time_in(s, now, z) {
+        return Some(t);
+    }
+    if (4..=5).contains(&s.len()) && s.contains(':') {
+        let today = z.civil(now);
+        let t = z.parse_local(&format!("{:04}-{:02}-{:02} {s:0>5}", today.year, today.mon, today.mday))?;
+        return Some(if t > now {
+            let prev = z.civil(z.day_start_add(now, -1));
+            z.parse_local(&format!("{:04}-{:02}-{:02} {s:0>5}", prev.year, prev.mon, prev.mday))?
+        } else {
+            t
+        });
+    }
+    None
+}
+
+fn fetch_top_procs<'a>(cfg: &'a Config, host: Option<&'a str>, start: i64, end: i64) -> io::Result<(Source<'a>, Vec<proto::top_procs::TopSnapshot>)> {
+    let mut src = Source::open_unlisted(cfg, host)?;
+    let snaps = if let Some(cn) = &mut src.conn {
+        knows_top_procs(&src.info)?;
+        let mut b = Vec::with_capacity(21);
+        proto::top_procs::request_frame(&mut b, start, end);
+        cn.send(&b)?;
+        proto::top_procs::parse(&cn.await_frame(resp::TOP_PROCS, proto::ms(10_000))?)?.snapshots
+    } else if host.is_some() {
+        elog!("the collector's copy of a host has no recorded top processes");
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "NoDaemon"));
+    } else {
+        src.files_readable()?;
+        crate::top_procs::query_dir(&cfg.data_dir.join(crate::top_procs::DIR), start, end)?
+    };
+    Ok((src, snaps))
+}
+
+fn fmt_opt_pct(v: Option<f32>) -> String {
+    v.map_or_else(|| "-".to_string(), |x| format!("{x:.1}%"))
+}
+
+fn fmt_opt_mib(bytes: Option<u64>) -> String {
+    bytes.map_or_else(|| "-".to_string(), |b| format!("{}M", b.saturating_add(524_288) >> 20))
+}
+
+fn fmt_opt_disk_kib(rd: Option<u64>, wr: Option<u64>) -> String {
+    match (rd, wr) {
+        (None, None) => "-".to_string(),
+        _ => format!("{}K", rd.unwrap_or(0).saturating_add(wr.unwrap_or(0)).saturating_add(512) >> 10),
+    }
+}
+
+fn fmt_opt_gpu(gpu: Option<f32>, vram: Option<u64>) -> String {
+    match (gpu, vram) {
+        (None, None) => "-".to_string(),
+        (Some(g), None) => format!("{g:.1}%"),
+        (None, Some(v)) => fmt_opt_mib(Some(v)),
+        (Some(g), Some(v)) => format!("{g:.1}%/{}M", v.saturating_add(524_288) >> 20),
+    }
+}
+
+fn format_top_at(snap: &proto::top_procs::TopSnapshot, sort: TopSort, limit: usize, z: &Zone) -> String {
+    let mut rows = snap.procs.clone();
+    rows.sort_by(|a, b| sort.val(b).total_cmp(&sort.val(a)));
+    rows.truncate(limit.max(1));
+
+    let mut out = String::new();
+    let _ = writeln!(out, "snapshot at {} (nearest recorded sample)\n", fmt_in(z, snap.t));
+    let _ = writeln!(out, "{:<8} {:<12} {:<20} {:>7} {:>8} {:>9} {:>12}", "PID", "USER", "NAME", "CPU", "MEM", "DISK/s", "GPU/VRAM");
+    for p in &rows {
+        let user = if p.user.is_empty() { "-" } else { &p.user };
+        let name = if p.name.is_empty() { "-" } else { &p.name };
+        let _ = writeln!(
+            out,
+            "{:<8} {:<12} {:<20} {:>7} {:>8} {:>9} {:>12}",
+            p.pid,
+            sys::str_prefix(user, 12),
+            sys::str_prefix(name, 20),
+            fmt_opt_pct(p.cpu),
+            fmt_opt_mib(p.mem),
+            fmt_opt_disk_kib(p.rd, p.wr),
+            fmt_opt_gpu(p.gpu, p.gpu_mem)
+        );
+    }
+    out
+}
+
+fn format_top_range(snaps: &[proto::top_procs::TopSnapshot], start: i64, end: i64, sort: TopSort, limit: usize, z: &Zone) -> String {
+    struct AggRow {
+        user: String,
+        name: String,
+        seen: usize,
+        cpu_sum: f64,
+        cpu_n: usize,
+        cpu_peak: Option<f32>,
+        mem_peak: Option<u64>,
+        disk_peak: Option<u64>,
+        gpu_peak: Option<f32>,
+        vram_peak: Option<u64>,
+        peak_score: f64,
+        peak_t: i64,
+    }
+    let mut map: std::collections::HashMap<(String, String), AggRow> = std::collections::HashMap::new();
+    for snap in snaps {
+        for p in &snap.procs {
+            let key = (p.user.clone(), p.name.clone());
+            let score = sort.val(p);
+            let e = map.entry(key).or_insert_with(|| AggRow {
+                user: p.user.clone(),
+                name: p.name.clone(),
+                seen: 0,
+                cpu_sum: 0.0,
+                cpu_n: 0,
+                cpu_peak: None,
+                mem_peak: None,
+                disk_peak: None,
+                gpu_peak: None,
+                vram_peak: None,
+                peak_score: -1.0,
+                peak_t: snap.t,
+            });
+            e.seen += 1;
+            if let Some(c) = p.cpu {
+                e.cpu_sum += f64::from(c);
+                e.cpu_n += 1;
+                e.cpu_peak = Some(e.cpu_peak.map_or(c, |m| m.max(c)));
+            }
+            if let Some(m) = p.mem {
+                e.mem_peak = Some(e.mem_peak.map_or(m, |cur| cur.max(m)));
+            }
+            if p.rd.is_some() || p.wr.is_some() {
+                let d = p.rd.unwrap_or(0).saturating_add(p.wr.unwrap_or(0));
+                e.disk_peak = Some(e.disk_peak.map_or(d, |cur| cur.max(d)));
+            }
+            if let Some(g) = p.gpu {
+                e.gpu_peak = Some(e.gpu_peak.map_or(g, |cur| cur.max(g)));
+            }
+            if let Some(vm) = p.gpu_mem {
+                e.vram_peak = Some(e.vram_peak.map_or(vm, |cur| cur.max(vm)));
+            }
+            if score > e.peak_score {
+                e.peak_score = score;
+                e.peak_t = snap.t;
+            }
+        }
+    }
+    let mut rows: Vec<AggRow> = map.into_values().collect();
+    rows.sort_by(|a, b| b.peak_score.total_cmp(&a.peak_score).then_with(|| b.seen.cmp(&a.seen)));
+    rows.truncate(limit.max(1));
+
+    let mut out = String::new();
+    let _ = writeln!(out, "{} snapshots from {} to {}\n", snaps.len(), fmt_in(z, start), fmt_in(z, end));
+    let _ = writeln!(
+        out,
+        "{:<12} {:<20} {:>5} {:>8} {:>8} {:>8} {:>9} {:>12} {:<16}",
+        "USER", "NAME", "SEEN", "AVG CPU", "PEAK CPU", "PEAK MEM", "PEAK DISK", "PEAK GPU", "PEAK AT"
+    );
+    for r in &rows {
+        let user = if r.user.is_empty() { "-" } else { &r.user };
+        let name = if r.name.is_empty() { "-" } else { &r.name };
+        let avg_cpu = (r.cpu_n > 0).then(|| (r.cpu_sum / r.cpu_n as f64) as f32);
+        let _ = writeln!(
+            out,
+            "{:<12} {:<20} {:>5} {:>8} {:>8} {:>8} {:>9} {:>12} {:<16}",
+            sys::str_prefix(user, 12),
+            sys::str_prefix(name, 20),
+            r.seen,
+            fmt_opt_pct(avg_cpu),
+            fmt_opt_pct(r.cpu_peak),
+            fmt_opt_mib(r.mem_peak),
+            r.disk_peak.map_or_else(|| "-".to_string(), |b| format!("{}K", b.saturating_add(512) >> 10)),
+            fmt_opt_gpu(r.gpu_peak, r.vram_peak),
+            fmt_in(z, r.peak_t)
+        );
+    }
+    out
+}
+
+fn format_top_json(host: &str, start: i64, end: i64, snaps: &[proto::top_procs::TopSnapshot]) -> String {
+    let mut o = String::from("{\"host\":");
+    json::write_str(&mut o, host);
+    let _ = write!(o, ",\"start\":{start},\"end\":{end},\"snapshots\":[");
+    for (si, snap) in snaps.iter().enumerate() {
+        let _ = write!(o, "{}{{\"t\":{},\"procs\":[", if si > 0 { "," } else { "" }, snap.t);
+        for (pi, p) in snap.procs.iter().enumerate() {
+            let _ = write!(o, "{}{{\"pid\":{},\"user\":", if pi > 0 { "," } else { "" }, p.pid);
+            json::write_str(&mut o, &p.user);
+            o.push_str(",\"name\":");
+            json::write_str(&mut o, &p.name);
+            o.push_str(",\"cpu\":");
+            match p.cpu {
+                Some(v) => {
+                    let _ = write!(o, "{v:.1}");
+                }
+                None => o.push_str("null"),
+            }
+            o.push_str(",\"mem\":");
+            match p.mem {
+                Some(v) => {
+                    let _ = write!(o, "{v}");
+                }
+                None => o.push_str("null"),
+            }
+            o.push_str(",\"rd\":");
+            match p.rd {
+                Some(v) => {
+                    let _ = write!(o, "{v}");
+                }
+                None => o.push_str("null"),
+            }
+            o.push_str(",\"wr\":");
+            match p.wr {
+                Some(v) => {
+                    let _ = write!(o, "{v}");
+                }
+                None => o.push_str("null"),
+            }
+            o.push_str(",\"gpu\":");
+            match p.gpu {
+                Some(v) => {
+                    let _ = write!(o, "{v:.1}");
+                }
+                None => o.push_str("null"),
+            }
+            o.push_str(",\"gpu_mem\":");
+            match p.gpu_mem {
+                Some(v) => {
+                    let _ = write!(o, "{v}");
+                }
+                None => o.push_str("null"),
+            }
+            o.push('}');
+        }
+        o.push_str("]}");
+    }
+    o.push_str("]}\n");
+    o
+}
+
+/// `bedside top`: query recorded periodic top-process snapshots (`--at` for a
+/// point in time, or `--since`/`--until` for peak/average summary over a range).
+#[allow(clippy::too_many_arguments)]
+pub fn top(
+    cfg: &Config,
+    host: Option<&str>,
+    at: Option<&str>,
+    since: Option<&str>,
+    until: Option<&str>,
+    sort: Option<&str>,
+    limit: usize,
+    as_json: bool,
+) -> io::Result<()> {
+    let sort_key = TopSort::parse(sort)?;
+    if at.is_some() && (since.is_some() || until.is_some()) {
+        return Err(bad_args("top: cannot combine --at with --since or --until".into()));
+    }
+    if let Some(at_raw) = at {
+        let now = sys::now();
+        let src_tmp = Source::open_unlisted(cfg, host)?;
+        let z = src_tmp.zone();
+        drop(src_tmp);
+        let target = parse_at_in(at_raw, now, &z).ok_or_else(|| bad_args(format!("bad --at '{at_raw}' (use HH:MM, {TIME_TAKES})")))?;
+        let start = target.saturating_sub(300);
+        let end = target.saturating_add(300);
+        let (src, snaps) = fetch_top_procs(cfg, host, start, end)?;
+        let nearest = snaps.iter().min_by_key(|s| s.t.abs_diff(target));
+        let out = if as_json {
+            let slice = nearest.map_or(&[][..], std::slice::from_ref);
+            format_top_json(&src.label, start, end, slice)
+        } else if let Some(snap) = nearest {
+            format_top_at(snap, sort_key, limit, &z)
+        } else {
+            format!("no recorded process snapshots near {}\n", fmt_in(&z, target))
+        };
+        return write_out(&out);
+    }
+
+    let z = Zone::Local;
+    let (start, end) = range_in(since, "1h", until, &z)?;
+    let (src, snaps) = fetch_top_procs(cfg, host, start, end)?;
+    let zone = src.zone();
+    let out = if as_json {
+        format_top_json(&src.label, start, end, &snaps)
+    } else if snaps.is_empty() {
+        format!("no recorded process snapshots between {} and {}\n", fmt_in(&zone, start), fmt_in(&zone, end))
+    } else {
+        format_top_range(&snaps, start, end, sort_key, limit, &zone)
+    };
+    write_out(&out)
 }
 
 /// `bedside ports`: the listening TCP and UDP sockets and their processes,
@@ -2779,5 +3108,30 @@ mod tests {
             let cpu = if i == 0 { "60" } else { "" };
             assert_eq!(rest, format!("{t},{cpu},2,,100.0"), "row {i}");
         }
+    }
+
+    #[test]
+    fn top_parses_at_and_formats_tables_and_json() {
+        let z = Zone::Fixed(0);
+        let now = z.parse_local("2026-12-16 08:00").unwrap();
+        assert_eq!(parse_at_in("03:00", now, &z), z.parse_local("2026-12-16 03:00"));
+        assert_eq!(parse_at_in("23:00", now, &z), z.parse_local("2026-12-15 23:00"));
+
+        let s1 = proto::top_procs::TopSnapshot::new(
+            now - 120,
+            vec![
+                proto::top_procs::TopProc::new(10, "alice", "train").with_cpu(95.2).with_mem(512 << 20).with_gpu(80.0),
+                proto::top_procs::TopProc::new(20, "postgres", "postgres").with_cpu(5.0).with_mem(2 << 30).with_rd(4096),
+            ],
+        );
+        let s2 = proto::top_procs::TopSnapshot::new(now - 60, vec![proto::top_procs::TopProc::new(10, "alice", "train").with_cpu(55.2).with_mem(512 << 20)]);
+        let tbl = format_top_at(&s1, TopSort::Mem, 10, &z);
+        assert!(tbl.contains("postgres") && tbl.find("postgres").unwrap() < tbl.find("train").unwrap(), "{tbl}");
+
+        let rng = format_top_range(&[s1.clone(), s2], now - 300, now, TopSort::Cpu, 10, &z);
+        assert!(rng.contains("2 snapshots") && rng.contains("train") && rng.contains("95.2%"), "{rng}");
+
+        let js = format_top_json("host", now - 300, now, &[s1]);
+        assert!(js.contains("\"snapshots\":[") && js.contains("\"name\":\"train\""), "{js}");
     }
 }

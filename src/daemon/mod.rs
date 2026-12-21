@@ -156,6 +156,12 @@ pub struct Daemon<'a> {
     custom: Option<crate::custom::Custom>,
     /// opt-in Linux per-cgroup/unit historical series (`[cgroups]`)
     cgroups: Option<crate::collect::cgroup_series::CgroupSeries>,
+    /// periodic recorded top-process snapshots (`[top_procs]`, `bedside top`)
+    top_store: Option<crate::top_procs::Store>,
+    top_scanner: Option<procs::Scanner>,
+    top_next_ns: u64,
+    top_primed: bool,
+    top_last_prune: i64,
     sample: Sample,
     /// milliseconds past `sample.t` of the sample (0 unless the interval
     /// is under a second)
@@ -260,6 +266,12 @@ impl<'a> Daemon<'a> {
         let changes = crate::changes::Journal::open(journal, sys::now()).shared();
         db.changes = Some(changes.clone());
         let (mode, tokens) = auth_setup(cfg).map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
+        let top_active = cfg.top_procs.active();
+        let top_store = top_active.then(|| {
+            let dir = (cfg!(feature = "storage") && !cfg.data_dir.as_os_str().is_empty()).then(|| cfg.data_dir.join(crate::top_procs::DIR));
+            crate::top_procs::Store::open(dir, cfg.top_procs.retention, cfg.top_procs.budget)
+        });
+        let top_scanner = top_active.then(procs::Scanner::new);
         #[cfg_attr(not(feature = "storage"), allow(unused_mut))]
         let mut d = Daemon {
             cfg,
@@ -306,6 +318,11 @@ impl<'a> Daemon<'a> {
             procs_until_ns: 0,
             listening: crate::listening::Collector::new(),
             cgroups: None,
+            top_store,
+            top_scanner,
+            top_next_ns: 0,
+            top_primed: false,
+            top_last_prune: 0,
             feed: None,
             procs_w: procs::PowerMean::default(),
             mode,
@@ -409,13 +426,18 @@ impl<'a> Daemon<'a> {
         // events (`s` flag 1 → `H`), the change cursor (`y` → `Y`) and the
         // names of a time range (`r` → `R`), served by every build
         s += &format!(
-            "caps={},{},{},{},{}\n",
+            "caps={},{},{},{},{}",
             proto::info::CAP_CHANGES,
             proto::info::CAP_EVENTS,
             proto::info::CAP_NAMES,
             proto::info::CAP_MARKS,
             proto::info::CAP_PROC_NAME
         );
+        if self.top_store.is_some() {
+            s.push(',');
+            s.push_str(proto::info::CAP_TOP_PROCS);
+        }
+        s.push('\n');
         let now_ns = sys::mono_ns();
         if self.store_info.is_empty() || self.db.sealed != self.store_sealed || now_ns.saturating_sub(self.store_info_ns) >= STORE_INFO_NS {
             self.store_info.clear();
@@ -695,6 +717,28 @@ impl<'a> Daemon<'a> {
         if now >= self.procs_until_ns && self.procs.last_ns != 0 {
             self.procs.reset();
             self.procs_w = procs::PowerMean::default();
+        }
+        // periodic recorded top-process snapshots (`[top_procs]`, F-1)
+        if self.top_store.is_some() && now >= self.top_next_ns {
+            let w = self.cpu_watts();
+            let nv = self.col.nvml();
+            if let (Some(store), Some(scanner)) = (&mut self.top_store, &mut self.top_scanner) {
+                scanner.scan_with_gpu(now, w, nv);
+                if self.top_primed {
+                    let rows = scanner.snapshot_top(self.cfg.top_procs.top_n as usize, now);
+                    if !rows.is_empty() {
+                        store.append(&proto::top_procs::TopSnapshot::new(t, rows));
+                    }
+                } else {
+                    self.top_primed = true;
+                }
+                scanner.release_fds();
+                self.top_next_ns = now.saturating_add(u64::from(self.cfg.top_procs.every) * 1_000_000_000);
+                if t.saturating_sub(self.top_last_prune) >= 3600 {
+                    store.prune(t);
+                    self.top_last_prune = t;
+                }
+            }
         }
         // a series registered after reset() but never set must still get an id slot
         if self.sample.vals.len() < self.reg.count() {

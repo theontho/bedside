@@ -533,6 +533,22 @@ too. Every client that may read the history may read the marks. Daemons
 with `marks` in `caps` have them; subscribers with events get each new one
 as `ev=mark`.
 
+### Top process history (`j` → `J`)
+
+`j` takes `i64 start, i64 end` (Unix seconds, exclusive `[start, end)`),
+checked like a query's range (`BadRange`). `J` is text: a header (`t=<unix
+seconds>`, the daemon's clock; unknown keys are ignored), an empty line,
+then one tab-separated row per process entry in ascending timestamp order:
+
+```
+t  pid  user  name  cpu%  mem_bytes  rd_B/s  wr_B/s  gpu%  gpu_mem_bytes
+```
+
+`-` is an absent value, `user` and `name` omit control characters and are
+capped to 32 bytes each, and at most 2048 snapshots / 32 rows per snapshot
+are sent (`bedside_proto::top_procs`). Daemons with `[top_procs]` active
+advertise `top-procs` in `caps`.
+
 ### Events (`s` with flag 1 → `H`)
 
 Clients that would otherwise poll `t` for what changed subscribe with flag
@@ -1057,7 +1073,7 @@ as a generic error:
 | `procs` | `cpu,mem,disk,energy` | the daemon answers `p`; the sort keys it supports |
 | `sensors` | `1` | the daemon answers `n` |
 | `storage_cfg` | `1` | the daemon answers `v` and `u` on its local socket (absent from daemons built without storage) |
-| `caps` | `changes,events,names,marks,procs-name` | protocol features beyond the requests of version 4, comma-separated, in any order: `events` (it pushes events, `s` with flag 1 → `H`: [Events](#events-s-with-flag-1--h)), `changes` (it answers `y`: [Changes](#changes-y--y)), `names` (it answers `r`), `marks` (it answers `m` and `w`: [Marks](#marks-m-and-w--m)), `procs-name` (a `p` request may look for a name: [By name](#by-name)). Later versions may add names; a client ignores those it does not know. Absent or without a name: the daemon has none of them |
+| `caps` | `changes,events,names,marks,procs-name,top-procs` | protocol features beyond the requests of version 4, comma-separated, in any order: `events` (it pushes events, `s` with flag 1 → `H`: [Events](#events-s-with-flag-1--h)), `changes` (it answers `y`: [Changes](#changes-y--y)), `names` (it answers `r`), `marks` (it answers `m` and `w`: [Marks](#marks-m-and-w--m)), `procs-name` (a `p` request may look for a name: [By name](#by-name)), `top-procs` (it records periodic top-process snapshots, `j` → `J`: [Top process history](#top-process-history-j--j)). Later versions may add names; a client ignores those it does not know. Absent or without a name: the daemon has none of them |
 | `storage` | `memory` | only from a daemon built without storage: it keeps its history in memory, and sends no `store.*` |
 | `history` | `3600` | with `storage=memory`: seconds of history it keeps |
 | `tz` | `Europe/Berlin` | the machine's time zone, its IANA name (absent when the machine names none, as with `TZ` set to a rule) |

@@ -128,6 +128,34 @@ impl Cgroups {
     }
 }
 
+/// `[top_procs]` (F-1): periodic lightweight recorded top-process snapshots (`bedside top`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TopProcs {
+    /// `enabled`: record periodic top-process snapshots (default `true`)
+    pub enabled: bool,
+    /// `every`: sampling interval in seconds (`10s`..`1h`, default `60`)
+    pub every: u32,
+    /// `top_n`: max rows per snapshot (`1`..`32`, default `8`)
+    pub top_n: u16,
+    /// `retention`: seconds to retain daily TSV files (`0` disables recording, default `7d`)
+    pub retention: i64,
+    /// `budget`: max total size of `top_procs/` in bytes (None: unlimited, default `32MiB`)
+    pub budget: Option<u64>,
+}
+
+impl Default for TopProcs {
+    fn default() -> Self {
+        Self { enabled: true, every: 60, top_n: 8, retention: 7 * 86400, budget: Some(32 << 20) }
+    }
+}
+
+impl TopProcs {
+    /// Whether periodic top-process snapshot recording should run.
+    pub fn active(&self) -> bool {
+        self.enabled && self.retention > 0 && self.top_n > 0
+    }
+}
+
 /// `[collector.host.NAME]`: how to reach one host and what to keep of it.
 #[derive(Clone, Debug, Default)]
 pub struct CollectorHost {
@@ -218,6 +246,8 @@ pub struct Config {
     pub custom_max_age: i64,
     /// [cgroups]: Linux per-cgroup / systemd unit historical series (empty: off)
     pub cgroups: Cgroups,
+    /// [top_procs]: periodic recorded top-process snapshots (`bedside top`)
+    pub top_procs: TopProcs,
     /// Settings that turn on a feature this build leaves out, switched off
     /// (`crate::features::fit_config`): main prints them as warnings
     pub warnings: Vec<String>,
@@ -256,6 +286,7 @@ impl Default for Config {
             custom_dir: PathBuf::new(),
             custom_max_age: 300,
             cgroups: Cgroups::default(),
+            top_procs: TopProcs::default(),
             warnings: Vec::new(),
         }
     }
@@ -509,7 +540,7 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
 }
 
 /// The sections the config has ([collector.host.NAME] apart).
-const SECTIONS: [&str; 12] = ["", "retention", "budget", "cache", "api", "thresholds", "btop", "theme", "hosts", "collector", "custom", "cgroups"];
+const SECTIONS: [&str; 13] = ["", "retention", "budget", "cache", "api", "thresholds", "btop", "theme", "hosts", "collector", "custom", "cgroups", "top_procs"];
 
 /// Whether [`apply_kv`] knew a key.
 enum Known {
@@ -689,6 +720,18 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
                 cfg.cgroups.every =
                     sys::parse_duration(val).filter(|d| (2..=300).contains(d)).ok_or_else(|| format!("[cgroups] every: want 2s to 5m, not '{val}'"))? as u32;
             }
+            _ => return Ok(Known::No(key.into())),
+        },
+        "top_procs" => match key {
+            "enabled" => cfg.top_procs.enabled = flag(key, val)?,
+            "every" => {
+                cfg.top_procs.every = sys::parse_duration(val)
+                    .filter(|d| (10..=3600).contains(d))
+                    .ok_or_else(|| format!("[top_procs] every: want 10s to 1h, not '{val}'"))? as u32;
+            }
+            "top_n" => cfg.top_procs.top_n = whole(key, val, 1, 32)? as u16,
+            "retention" => cfg.top_procs.retention = duration(val).map_err(|e| format!("[top_procs] {key}: {e}"))?,
+            "budget" => cfg.top_procs.budget = crate::budget::parse_size(val)?,
             _ => return Ok(Known::No(key.into())),
         },
         s if s.starts_with("collector.host.") => {
@@ -1487,6 +1530,23 @@ lab = { addr = "100.64.0.3:7777", token = "file:/keys/lab" }  # comment, with = 
         assert_eq!(c.cgroups.every, 15);
 
         for bad in ["[cgroups]\npaths = [\"/../etc\"]\n", "[cgroups]\nunits = [\"foo/bar\"]\n", "[cgroups]\nauto_top = 33\n", "[cgroups]\nevery = \"1s\"\n"] {
+            let mut tmp = Config::default();
+            assert!(apply(&mut tmp, bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn top_procs_config_parses_and_validates() {
+        let mut c = Config::default();
+        assert!(c.top_procs.active());
+        apply(&mut c, "[top_procs]\nenabled = true\nevery = \"2m\"\ntop_n = 12\nretention = \"14d\"\nbudget = \"64MiB\"\n").unwrap();
+        assert_eq!(c.top_procs, TopProcs { enabled: true, every: 120, top_n: 12, retention: 14 * 86400, budget: Some(64 << 20) });
+
+        apply(&mut c, "[top_procs]\nenabled = false\nretention = \"0\"\nbudget = \"off\"\n").unwrap();
+        assert!(!c.top_procs.active());
+        assert_eq!(c.top_procs.budget, None);
+
+        for bad in ["[top_procs]\nevery = \"5s\"\n", "[top_procs]\ntop_n = 33\n", "[top_procs]\ntop_n = 0\n"] {
             let mut tmp = Config::default();
             assert!(apply(&mut tmp, bad).is_err(), "{bad}");
         }

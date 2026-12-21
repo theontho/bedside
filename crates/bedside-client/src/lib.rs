@@ -321,6 +321,7 @@ pub use bedside_proto::listening::{EnvStatus, Listener, Listening, Proto};
 pub use bedside_proto::marks::{Mark, MarkKind, Marks};
 pub use bedside_proto::procs::{Process, Processes, SortKey};
 pub use bedside_proto::series;
+pub use bedside_proto::top_procs::{TopHistory, TopProc, TopSnapshot};
 pub use bedside_proto::{BucketStats, Directory, LiveTime, RFrame, RSeries};
 pub use conn::{CancelHandle, Conn, Fill};
 pub use error::{AuthError, ConnError, Failure, ServerError};

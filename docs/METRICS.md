@@ -164,10 +164,15 @@ Server 2016 and newer, which is what Rust supports):
 - No CPU or chassis temperatures, fans or CPU power: Windows exposes them
   only to a kernel driver or to WMI with administrator rights.
 
-**Processes** (all three, on request only): the process box asks the daemon for
-the top processes by CPU, memory, disk I/O, network (macOS) or energy; the
-daemon reads them only while some client is asking (10 s after the last
-request) and stores nothing. What each system can measure without root:
+**Processes** (all three, live on request and periodic recorded snapshots): the
+interactive process box asks the daemon for live top processes by CPU, memory,
+disk I/O, network (macOS) or energy (`p` → `P`, read only while a client asks).
+In addition, `[top_procs]` (on by default in [docs/CONFIG.md](CONFIG.md))
+records compact periodic top-process snapshots (`every = "60s"`, `top_n = 8`,
+retaining `(pid, user, name, cpu%, mem, rd/wr, gpu%, gpu_mem)` without command
+lines or environment variables) for `bedside top --at ...` / `--since ...`
+retrospective queries (`~4–5 MiB/week` on disk). What each system can measure
+without root:
 
 | sort key | Linux | macOS | Windows |
 |----------|-------|-------|---------|

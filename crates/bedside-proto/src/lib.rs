@@ -147,6 +147,7 @@ pub mod query;
 pub mod sensors;
 pub mod series;
 pub mod storage;
+pub mod top_procs;
 
 /// The README's example, compiled as a doctest.
 #[cfg(doctest)]
@@ -239,6 +240,11 @@ pub mod req {
     /// [`crate::marks::add_frame`]). Daemons with `marks` in their `caps`;
     /// local socket or pipe only: a TCP client gets `E` "LocalOnly".
     pub const ADD_MARK: u8 = b'w';
+    /// i64 start, i64 end (Unix seconds, exclusive): recorded periodic top
+    /// process snapshots in `[start, end)` (answer `J`; see
+    /// [`crate::top_procs`]). Daemons with `top-procs` in their `caps`
+    /// ([`crate::info::CAP_TOP_PROCS`]).
+    pub const TOP_PROCS: u8 = b'j';
 }
 
 /// Answer types (daemon to client).
@@ -273,6 +279,8 @@ pub mod resp {
     pub const NAMES: u8 = b'R';
     /// text: marks (see [`crate::marks`])
     pub const MARKS: u8 = b'M';
+    /// text: recorded periodic top-process snapshots (see [`crate::top_procs`])
+    pub const TOP_PROCS: u8 = b'J';
 }
 
 /// The error names a daemon sends in an `E` frame (text) instead of the
@@ -425,6 +433,10 @@ pub fn check_request(ty: u8, payload: &[u8]) -> Result<(), &'static str> {
         }
         req::ADD_MARK => {
             marks::decode_add(payload).map_err(corrupt)?;
+        }
+        req::TOP_PROCS => {
+            let (start, stop) = top_procs::decode_request(payload).map_err(corrupt)?;
+            check_query::<&[u8]>(start, stop, u32::MAX, &[]).map_err(QueryError::name)?;
         }
         _ => return Err(err::UNKNOWN_REQUEST),
     }

@@ -484,6 +484,12 @@ impl Daemon<'_> {
                 self.new_marks.push(proto::events::EventKind::Mark(m.clone()));
                 text_frame(&mut self.text_buf, out, resp::MARKS, |s| proto::marks::write(s, m.t, std::slice::from_ref(&m)));
             }
+            req::TOP_PROCS => {
+                proto::check_request(ty, payload)?;
+                let (start, stop) = proto::top_procs::decode_request(payload).map_err(|_| "Corrupt")?;
+                let snaps = self.top_store.as_ref().map_or_else(Vec::new, |st| st.query(start, stop));
+                text_frame(&mut self.text_buf, out, resp::TOP_PROCS, |s| proto::top_procs::write(s, sys::now(), &snaps));
+            }
             _ => return Err("UnknownRequest"),
         }
         Ok(())
@@ -2065,5 +2071,31 @@ mod tests {
         assert_eq!(events.len() - 1 + told as usize, passes * 16, "every event either sent or counted as dropped");
         assert_eq!(events.len() - r - 1, n, "after it, the events queued since");
         assert!(!d.clients[0].dead, "a subscriber is not dropped for its events");
+    }
+
+    #[test]
+    fn top_procs_request_returns_recorded_snapshots() {
+        let (_root, mut cfg) = test_cfg("top-procs-api");
+        cfg.auth = "off".into();
+        let mut d = test_daemon(&cfg);
+        d.build_info();
+        assert!(proto::info::Info::parse(&d.info).serves_top_procs());
+
+        let snap =
+            proto::top_procs::TopSnapshot::new(1_800_000_060, vec![proto::top_procs::TopProc::new(42, "alice", "python3").with_cpu(75.5).with_mem(128 << 20)]);
+        d.top_store.as_mut().unwrap().append(&snap);
+
+        let mut c = attach(&mut d);
+        let mut b = Vec::new();
+        proto::top_procs::request_frame(&mut b, 1_800_000_000, 1_800_000_120);
+        c.write_all(&b).unwrap();
+        d.read_client(0);
+        let (ty, body) = read_answer(&mut d, &mut c);
+        assert_eq!(ty, resp::TOP_PROCS);
+        let parsed = proto::top_procs::parse(&body).unwrap();
+        assert_eq!(parsed.snapshots.len(), 1);
+        assert_eq!(parsed.snapshots[0].t, 1_800_000_060);
+        assert_eq!(parsed.snapshots[0].procs[0].name, "python3");
+        assert_eq!(parsed.snapshots[0].procs[0].cpu, Some(75.5));
     }
 }

@@ -99,6 +99,11 @@ fn decode_marks(p: &[u8]) -> Result<proto::marks::Marks, ConnError> {
     proto::marks::parse(p).map_err(|_| ConnError::corrupt("marks answer"))
 }
 
+/// Read a `J` answer.
+fn decode_top_procs(p: &[u8]) -> Result<proto::top_procs::TopHistory, ConnError> {
+    proto::top_procs::parse(p).map_err(|_| ConnError::corrupt("top_procs answer"))
+}
+
 /// A frame without a payload.
 fn empty(ty: u8) -> Vec<u8> {
     let mut b = Vec::with_capacity(5);
@@ -424,6 +429,16 @@ typed_requests! {
         decode_marks(&self.request(&b, resp::MARKS)?)?.marks.pop().ok_or_else(|| ConnError::corrupt("marks answer"))
     }
 
+    /// Recorded top-process snapshots in `[start, end)` (Unix seconds, `j` → `J`;
+    /// docs/PROTOCOL.md, "Top process history"). Daemons whose info says so
+    /// ([`Info::serves_top_procs`]) answer it; another answers
+    /// [`ServerError::UnknownRequest`].
+    fn top_procs(&mut self, start: i64, end: i64) -> Result<proto::top_procs::TopHistory, ConnError> {
+        let mut b = Vec::with_capacity(21);
+        proto::top_procs::request_frame(&mut b, start, end);
+        decode_top_procs(&self.request(&b, resp::TOP_PROCS)?)
+    }
+
     /// The host's top `n` processes by `key` (`p` → `P`; docs/PROTOCOL.md,
     /// "Processes"): at most [`proto::procs::MAX_ROWS`]. Command lines
     /// come where the daemon's `[api] proc_args` allows: by default to
@@ -726,6 +741,19 @@ mod tests {
         d.request().unwrap();
         d.frame(resp::ERR, b"LocalOnly").unwrap();
         assert!(matches!(c.add_mark("x"), Err(ConnError::Server(ServerError::LocalOnly))));
+    }
+
+    #[test]
+    fn top_procs_request() {
+        use crate::testing::FakeDaemon;
+        let (mut c, mut d) = FakeDaemon::pair().unwrap();
+        d.frame(resp::TOP_PROCS, b"t=200\n\n180\t42\talice\tpython3\t55.2\t1048576\t1024\t-\t12.5\t-\n").unwrap();
+        let hist = c.top_procs(100, 200).unwrap();
+        assert_eq!(hist.t, 200);
+        assert_eq!(hist.snapshots.len(), 1);
+        assert_eq!(hist.snapshots[0].procs[0].name, "python3");
+        let (ty, p) = d.request().unwrap();
+        assert_eq!((ty, proto::top_procs::decode_request(&p)), (proto::req::TOP_PROCS, Ok((100, 200))));
     }
 
     /// processes_by_pid sends the list and reads the answer, and sends
