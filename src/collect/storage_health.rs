@@ -615,6 +615,7 @@ mod linux_helper {
                     && p.to.flush().is_ok()
                     && let Some(line) = p.read_line()
                     && let Some(items) = parse_smart_helper_line(line)
+                    && !items.is_empty()
                 {
                     return Some(items);
                 }
@@ -642,6 +643,7 @@ mod linux_helper {
                     && cp.to.flush().is_ok()
                     && let Some(line) = cp.read_line()
                     && let Some(items) = parse_smart_helper_line(line)
+                    && !items.is_empty()
                 {
                     self.proc = Some(cp);
                     return Some(items);
