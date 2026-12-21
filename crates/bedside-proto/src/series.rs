@@ -404,7 +404,7 @@ pub fn group(name: &str) -> SeriesGroup {
         "fan" if is_ascii_digits(rest) => SeriesGroup::Fan,
         "batt" => SeriesGroup::Battery,
         "psi" | "stall" => SeriesGroup::Pressure,
-        "procs" => SeriesGroup::Process,
+        "procs" | "cg" => SeriesGroup::Process,
         _ if is_gpu_prefix(head) => SeriesGroup::Gpu,
         _ => SeriesGroup::Other,
     }
@@ -464,6 +464,12 @@ pub fn unit(name: &str) -> Option<&'static str> {
         },
         // custom metrics: whatever their file holds
         "x" => "",
+        "cg" => match last {
+            "cpu" => "%",
+            "mem" => "MiB",
+            "r" | "w" => "KiB/s",
+            _ => return None,
+        },
         _ if is_gpu_prefix(head) => match rest {
             "u" | "mu" | "enc" | "dec" | "fan" => "%",
             "mem" | "memt" | "vram" | "vramt" | "gtt" | "gttt" => "MiB",
@@ -520,6 +526,10 @@ mod tests {
             ("zfs.nas.state", ""),
             ("md.md0.state", ""),
             ("md.md0.degraded", ""),
+            ("cg.postgres.cpu", "%"),
+            ("cg.postgres.mem", "MiB"),
+            ("cg.postgres.r", "KiB/s"),
+            ("cg.postgres.w", "KiB/s"),
             ("n.eth0.20.rxerr", "/s"),
             ("fs.root.iused", ""),
             ("mem.huge", "MiB"),

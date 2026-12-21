@@ -1043,6 +1043,7 @@ as a generic error:
 | `boot` | `1795946074` | boot time, Unix seconds (uptime = sample time − boot) |
 | `addr.<if>` | `addr.eth0=192.168.1.5` | first IPv4 address of the interface when the host description was made |
 | `rapl` | `helper` | how CPU package power is read: `direct`, `helper` |
+| `cg.<label>` | `cg.postgresql=/system.slice/postgresql.service` | Linux: opt-in `[cgroups]` mapping from sanitized label to cgroup v2 relative path |
 | `note.rapl` | text | why CPU power is unavailable |
 | `zfs.<pool>` | `ONLINE` | Linux: ZFS pool state (`ONLINE`, `DEGRADED`, `FAULTED`, `OFFLINE`, `REMOVED`, `UNAVAIL`) |
 | `md.<name>` | `raid1 2/2 clean` | Linux: mdraid level, active/total disks, and state (`clean`, `degraded`, `syncing`, `inactive`) |
@@ -1198,6 +1199,9 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `wifi.rate` | Mb/s | 10 | Wi-Fi link rate (macOS: `macos-helper` when active, else unprivileged CoreWLAN fallback; Windows `wlanapi.dll` `ulTxRate`/`ulRxRate`, every 10 s) |
 | `thermal` | | 1 | macOS thermal pressure (0 nominal .. 4) |
 | `x.<name>` | | 100 | custom metrics: the numbers in the files of `[custom] dir`, every 10 s (docs/METRICS.md, "Custom metrics") |
+| `cg.<label>.cpu` | % | 10 | Linux `[cgroups]`: cgroup v2 CPU usage (% of one core, from `cpu.stat`), sparse every `[cgroups] every` |
+| `cg.<label>.mem` | MiB | 1 | Linux `[cgroups]`: cgroup v2 memory usage (`memory.current`), sparse every `[cgroups] every` |
+| `cg.<label>.r`, `cg.<label>.w` | KiB/s | 1 | Linux `[cgroups]`: cgroup v2 block read/write rate (`io.stat`), when readable, sparse every `[cgroups] every` |
 | `procs` | | 1 | every 30 s (Windows: every 5 s) |
 
 A series with a rate of its own is either repeated in every sample in

@@ -13,6 +13,7 @@
 //! }
 //! ```
 pub mod cgroup;
+pub mod cgroup_series;
 pub mod fs;
 pub mod netif;
 pub mod parse;

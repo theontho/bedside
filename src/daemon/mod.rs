@@ -154,6 +154,8 @@ pub struct Daemon<'a> {
     col: Collector,
     /// the series of `[custom] dir`, when it is set
     custom: Option<crate::custom::Custom>,
+    /// opt-in Linux per-cgroup/unit historical series (`[cgroups]`)
+    cgroups: Option<crate::collect::cgroup_series::CgroupSeries>,
     sample: Sample,
     /// milliseconds past `sample.t` of the sample (0 unless the interval
     /// is under a second)
@@ -303,6 +305,7 @@ impl<'a> Daemon<'a> {
             procs: procs::Scanner::new(),
             procs_until_ns: 0,
             listening: crate::listening::Collector::new(),
+            cgroups: None,
             feed: None,
             procs_w: procs::PowerMean::default(),
             mode,
@@ -371,6 +374,9 @@ impl<'a> Daemon<'a> {
             s += &format!("build={b}\n");
         }
         self.col.info(&mut s);
+        if let Some(cg) = &self.cgroups {
+            cg.info(&mut s);
+        }
         // (their values are in the sensor list)
         if self.custom.is_some() && !s.contains("\nsensors=1\n") {
             s += "sensors=1\n";
@@ -559,6 +565,18 @@ impl<'a> Daemon<'a> {
             let max_age = std::time::Duration::from_secs(self.cfg.custom_max_age.unsigned_abs());
             self.custom = crate::custom::Custom::start(self.cfg.custom_dir.clone(), max_age);
         }
+        if self.cfg.cgroups.enabled() {
+            #[cfg(target_os = "linux")]
+            {
+                let mut cg = crate::collect::cgroup_series::CgroupSeries::new(self.cfg.cgroups.clone());
+                cg.sample(&mut self.reg, &mut self.sample, sys::mono_ns());
+                self.cgroups = Some(cg);
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                elog!("[cgroups] is Linux-only, ignored on this OS");
+            }
+        }
         self.build_info();
         self.last_info_ns = sys::mono_ns();
         self.mark_start(now);
@@ -658,6 +676,9 @@ impl<'a> Daemon<'a> {
             c.sample(&mut self.reg, &mut self.sample);
         }
         let now = sys::mono_ns();
+        if let Some(cg) = &mut self.cgroups {
+            cg.sample(&mut self.reg, &mut self.sample, now);
+        }
         // the 12-hour per-app energy ledger (macOS; once a minute)
         self.procs.tick_ledger(now);
         // processes: while asked, every 2 s, or 4 s on hosts with many

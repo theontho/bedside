@@ -69,7 +69,9 @@ every 30 s):
   (`p.pkg`) and DRAM (`p.dram`) readings. Fixture tests cover multi-socket
   summation, multiple child zones (`core` + `dram`), `psys`, `amd_energy`/`zenergy`,
   and legacy 4-field helpers.
-- Process count.
+- Process count, and opt-in Linux cgroup v2 / systemd unit historical series
+  (`cg.<label>.cpu`, `.mem`, `.r`, `.w`) when `[cgroups]` is configured
+  (docs/CONFIG.md).
 - Every hwmon sensor (temperatures, fans, voltages, currents, power) for the
   sensors box; chassis fans (`fan.N`), the hottest motherboard sensor
   (`t.board`) and battery power (`batt.w`) are also stored.
@@ -299,6 +301,12 @@ limits:
   reflect the container's cgroup v2 quota and usage. Likewise, a finite
   `memory.swap.max` (`0` when container swap is disabled) caps `swap.total`
   and `swap.used`. Unlimited (`max`) falls back to `/proc/meminfo`.
+- **Per-unit / per-cgroup history (`[cgroups]`)**: Opt-in tracking of selected
+  systemd units (`units`), explicit cgroup v2 paths (`paths`), or the busiest
+  slices/containers (`auto_top`) under `[cgroups]` in [docs/CONFIG.md](CONFIG.md).
+  Records `cg.<label>.cpu` (% of one CPU core), `cg.<label>.mem` (MiB), and
+  `cg.<label>.r` / `cg.<label>.w` (KiB/s) sparsely at `[cgroups] every`
+  (default 10 s), capped at 32 cgroups with zero overhead when unconfigured.
 - **CPU** (`cpu.max`, `cpuset.cpus.effective`, `cpu.stat`): When the tightest
   effective CPU limit (`min(quota / period, cpuset_cpus)`) is strictly below
   the host's logical CPU count, `cpu`, `cpu.usr`, and `cpu.sys` are computed

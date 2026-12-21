@@ -101,6 +101,33 @@ impl Collector {
     }
 }
 
+/// `[cgroups]` (Linux only, F-6): opt-in historical series for selected
+/// systemd units or cgroup v2 paths (`cg.<label>.*`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cgroups {
+    /// `units`: systemd unit names (`"postgresql"`, `"postgresql.service"`)
+    pub units: Vec<String>,
+    /// `paths`: explicit cgroup v2 paths relative to `/sys/fs/cgroup`
+    pub paths: Vec<String>,
+    /// `auto_top`: discover up to N busiest slices/units automatically (0 = off)
+    pub auto_top: u32,
+    /// `every`: sampling period in seconds (2..=300, default 10)
+    pub every: u32,
+}
+
+impl Default for Cgroups {
+    fn default() -> Self {
+        Self { units: Vec::new(), paths: Vec::new(), auto_top: 0, every: 10 }
+    }
+}
+
+impl Cgroups {
+    /// Whether any per-cgroup historical tracking is enabled.
+    pub fn enabled(&self) -> bool {
+        !self.units.is_empty() || !self.paths.is_empty() || self.auto_top > 0
+    }
+}
+
 /// `[collector.host.NAME]`: how to reach one host and what to keep of it.
 #[derive(Clone, Debug, Default)]
 pub struct CollectorHost {
@@ -189,6 +216,8 @@ pub struct Config {
     pub custom_dir: PathBuf,
     /// [custom] max_age: seconds after its last write that a file is ignored
     pub custom_max_age: i64,
+    /// [cgroups]: Linux per-cgroup / systemd unit historical series (empty: off)
+    pub cgroups: Cgroups,
     /// Settings that turn on a feature this build leaves out, switched off
     /// (`crate::features::fit_config`): main prints them as warnings
     pub warnings: Vec<String>,
@@ -226,6 +255,7 @@ impl Default for Config {
             collector: Collector::default(),
             custom_dir: PathBuf::new(),
             custom_max_age: 300,
+            cgroups: Cgroups::default(),
             warnings: Vec::new(),
         }
     }
@@ -479,7 +509,7 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
 }
 
 /// The sections the config has ([collector.host.NAME] apart).
-const SECTIONS: [&str; 11] = ["", "retention", "budget", "cache", "api", "thresholds", "btop", "theme", "hosts", "collector", "custom"];
+const SECTIONS: [&str; 12] = ["", "retention", "budget", "cache", "api", "thresholds", "btop", "theme", "hosts", "collector", "custom", "cgroups"];
 
 /// Whether [`apply_kv`] knew a key.
 enum Known {
@@ -633,6 +663,31 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
                 cfg.custom_max_age = sys::parse_duration(val)
                     .filter(|d| (20..=366 * 86400).contains(d))
                     .ok_or_else(|| format!("[custom] max_age: want 20s to 1y, not '{val}'"))?
+            }
+            _ => return Ok(Known::No(key.into())),
+        },
+        "cgroups" => match key {
+            "units" => {
+                let items = toml::array(val_raw);
+                for u in &items {
+                    if u.len() > 128 || u.contains('/') || u.contains('\\') || u.contains('\0') || u.contains("..") {
+                        return Err(format!("[cgroups] units: invalid unit name '{u}'"));
+                    }
+                }
+                cfg.cgroups.units = items;
+            }
+            "paths" => {
+                let mut out = Vec::new();
+                for p in toml::array(val_raw) {
+                    let norm = crate::collect::cgroup::validate_cgroup_relpath(&p).ok_or_else(|| format!("[cgroups] paths: invalid cgroup path '{p}'"))?;
+                    out.push(norm);
+                }
+                cfg.cgroups.paths = out;
+            }
+            "auto_top" => cfg.cgroups.auto_top = whole(key, val, 0, 32)?,
+            "every" => {
+                cfg.cgroups.every =
+                    sys::parse_duration(val).filter(|d| (2..=300).contains(d)).ok_or_else(|| format!("[cgroups] every: want 2s to 5m, not '{val}'"))? as u32;
             }
             _ => return Ok(Known::No(key.into())),
         },
@@ -1418,5 +1473,22 @@ lab = { addr = "100.64.0.3:7777", token = "file:/keys/lab" }  # comment, with = 
             }
         }
         assert!(n >= 10, "{n} examples");
+    }
+
+    #[test]
+    fn cgroups_config_parses_and_validates() {
+        let mut c = Config::default();
+        assert!(!c.cgroups.enabled());
+        apply(&mut c, "[cgroups]\nunits = [\"postgresql\", \"caddy.service\"]\npaths = [\"/docker/abc/\"]\nauto_top = 4\nevery = \"15s\"\n").unwrap();
+        assert!(c.cgroups.enabled());
+        assert_eq!(c.cgroups.units, vec!["postgresql", "caddy.service"]);
+        assert_eq!(c.cgroups.paths, vec!["/docker/abc"]);
+        assert_eq!(c.cgroups.auto_top, 4);
+        assert_eq!(c.cgroups.every, 15);
+
+        for bad in ["[cgroups]\npaths = [\"/../etc\"]\n", "[cgroups]\nunits = [\"foo/bar\"]\n", "[cgroups]\nauto_top = 33\n", "[cgroups]\nevery = \"1s\"\n"] {
+            let mut tmp = Config::default();
+            assert!(apply(&mut tmp, bad).is_err(), "{bad}");
+        }
     }
 }
