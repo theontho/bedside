@@ -120,6 +120,7 @@ pub(super) fn energy_of(info: &super::Info, interval_s: u32, r: &proto::RFrame, 
         psu_efficiency: info.num("psu_efficiency").unwrap_or(0.9),
         model: info.get("power_method") == Some("model"),
         power_est: info.get("power_est").and_then(crate::energy::PowerEst::parse_info),
+        power_est_gpu: info.get("power_est.gpu").and_then(crate::energy::PowerEst::parse_gpu_info).unwrap_or(0.0),
     };
     let names: Vec<String> = r.series.iter().map(|s| s.name.clone()).collect();
     let plan = crate::energy::WallPlan::new(&names, |nm| names.iter().position(|x| x == nm), params);

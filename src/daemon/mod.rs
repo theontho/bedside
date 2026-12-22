@@ -233,6 +233,8 @@ pub struct Daemon<'a> {
     /// Self-calibrated AC system power estimator from battery discharge history
     power_est: crate::energy::PowerEst,
     power_est_last_ns: u64,
+    /// Last observed `ac` state for auto-marking AC ↔ battery transitions.
+    last_ac: Option<bool>,
     /// TCP authentication ([api] auth) and the tokens it checks
     mode: Mode,
     tokens: Option<auth::Tokens>,
@@ -330,6 +332,7 @@ impl<'a> Daemon<'a> {
             procs_w: procs::PowerMean::default(),
             power_est: crate::energy::PowerEst::default(),
             power_est_last_ns: 0,
+            last_ac: None,
             mode,
             tokens,
             limiter: auth::Limiter::default(),
@@ -360,21 +363,28 @@ impl<'a> Daemon<'a> {
             return;
         }
         let now = sys::now();
+        let gpu_u_name = self.reg.list.iter().find(|s| crate::energy::is_gpu_util(&s.name)).map(|s| s.name.clone());
         let feed_range = |db: &mut Db, reg: &Registry, est: &mut crate::energy::PowerEst, span_s: i64, step: u32| {
-            let res = db.query(reg, &["batt.w", "ac", "cpu"], now - span_s, now, step);
-            if res.series.len() != 3 {
+            let mut req_names = vec!["batt.w", "ac", "cpu"];
+            if let Some(gn) = gpu_u_name.as_deref() {
+                req_names.push(gn);
+            }
+            let res = db.query(reg, &req_names, now - span_s, now, step);
+            if res.series.len() < 3 {
                 return;
             }
             let sb = res.series[0].scale.max(1) as f64;
             let sa = res.series[1].scale.max(1) as f64;
             let sc = res.series[2].scale.max(1) as f64;
+            let sg = res.series.get(3).map(|s| s.scale.max(1) as f64);
             for i in 0..res.nb {
                 if let (Some(bw), Some(ac), Some(cpu)) =
                     (res.series[0].aggs[i].avg().map(|v| v / sb), res.series[1].aggs[i].avg().map(|v| v / sa), res.series[2].aggs[i].avg().map(|v| v / sc))
                     && ac < 0.1
                     && bw < -0.1
                 {
-                    est.push(cpu, -bw);
+                    let gpu = sg.and_then(|s| res.series[3].aggs[i].avg().map(|v| v / s)).unwrap_or(0.0);
+                    est.push_with_gpu(cpu, gpu, -bw);
                 }
             }
         };
@@ -401,7 +411,15 @@ impl<'a> Daemon<'a> {
         ) && ac < 0.1
             && bw < -0.1
         {
-            self.power_est.push(cpu, -bw);
+            let gpu = self
+                .reg
+                .list
+                .iter()
+                .enumerate()
+                .find(|(_, s)| crate::energy::is_gpu_util(&s.name))
+                .and_then(|(id, _)| crate::collect::sval(&self.reg, &self.sample, id as u32))
+                .unwrap_or(0.0);
+            self.power_est.push_with_gpu(cpu, gpu, -bw);
             self.power_est_last_ns = now_ns;
         }
     }
@@ -470,6 +488,9 @@ impl<'a> Daemon<'a> {
             && let Some(pe) = self.power_est.format_info()
         {
             s += &format!("power_est={pe}\n");
+            if let Some(pg) = self.power_est.format_gpu_info() {
+                s += &format!("power_est.gpu={pg}\n");
+            }
         }
         s += &format!("procs={}\n", self.procs.keys_text());
         // the local socket answers `v` and `u` (storage settings)
@@ -771,6 +792,17 @@ impl<'a> Daemon<'a> {
         }
         let now = sys::mono_ns();
         self.update_power_est(now);
+        if let Some(ai) = self.reg.find("ac")
+            && let Some(ac_val) = crate::collect::sval(&self.reg, &self.sample, ai)
+        {
+            let cur = ac_val >= 0.5;
+            if let Some(prev) = self.last_ac.replace(cur)
+                && prev != cur
+                && let Some(m) = self.marks.power_changed(t, cur)
+            {
+                self.new_marks.push(proto::events::EventKind::Mark(m));
+            }
+        }
         if let Some(cg) = &mut self.cgroups {
             cg.sample(&mut self.reg, &mut self.sample, now);
         }

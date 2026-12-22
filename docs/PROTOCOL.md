@@ -1070,7 +1070,8 @@ as a generic error:
 | `rapl` | `helper` | how CPU package power is read: `direct`, `helper` |
 | `cg.<label>` | `cg.postgresql=/system.slice/postgresql.service` | Linux: opt-in `[cgroups]` mapping from sanitized label to cgroup v2 relative path |
 | `note.rapl` | text | why CPU power is unavailable |
-| `power_est` | `4.6,43.6` | battery-only hosts: self-calibrated linear AC system power model (`base_w,slope_w` learned from battery discharge history, rendered with `≈`) |
+| `power_est` | `4.6,43.6` | battery-only hosts: self-calibrated linear AC system power model (`base_w,cpu_slope_w` learned from battery discharge history, rendered with `≈`) |
+| `power_est.gpu` | `15.0` | battery-only hosts: optional GPU-utilization slope (`W` per 100% GPU busy) when calibrated alongside `power_est` |
 | `zfs.<pool>` | `ONLINE` | Linux: ZFS pool state (`ONLINE`, `DEGRADED`, `FAULTED`, `OFFLINE`, `REMOVED`, `UNAVAIL`) |
 | `md.<name>` | `raid1 2/2 clean` | Linux: mdraid level, active/total disks, and state (`clean`, `degraded`, `syncing`, `inactive`) |
 | `smart.<dev>` | `ok` | drive SMART status (`ok`, or `warn(0xXX)` when critical warning / health fail is asserted) |
@@ -1145,7 +1146,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `cpu.nbusy` | | 1 | logical CPUs at or above 80 % busy |
 | `load1`, `load5`, `load15` | | 100 | 1, 5 and 15-minute load averages |
 | `cpu.mhz` | MHz | 1 | mean current frequency over all CPUs (Linux `scaling_cur_freq`, else `/proc/cpuinfo`, every 5 s; Windows Actual Frequency, falling back to `CallNtPowerInformation` every 5 s; macOS Apple Silicon IOReport DVFS + `pmgr` / `pmgr-child` tables, active-cluster weighted mean every 4 s) |
-| `cpu.e.mhz`, `cpu.p.mhz`, `cpu.s.mhz` | MHz | 1 | Apple Silicon per-tier active-residency weighted frequencies (efficiency, performance, and super on 3-tier chips such as M6; `0` when a tier is idle, every 4 s) |
+| `cpu.e.mhz`, `cpu.p.mhz`, `cpu.s.mhz` | MHz | 1 | per-tier cluster frequencies (Apple Silicon active-residency weighted every 4 s; Linux `scaling_cur_freq` mean per `E`/`P`/`S` tier every 5 s) |
 | `procs.run`, `procs.blk` | | 1 | runnable / blocked (Linux; Windows: runnable threads and threads waiting on paging/memory I/O) |
 | `procs.threads` | | 1 | macOS: total system thread count (`processor_set_statistics`, every 30 s) |
 | `forks` | /s | 1 | 2 significant digits |
@@ -1221,7 +1222,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `m0.t` | °C | 1 | Apple GPU temperature |
 | `m0.clk` | MHz | 1 | Apple GPU effective clock while active (`0` when `OFF`; IOReport `GPUPH` + `pmgr` / `pmgr-child` / `sgx` DVFS, every 4 s) |
 | `ane.u` | % | 1 | Apple Neural Engine active residency across ANE blocks (IOReport `SoC Stats` / `Device States` `ANE*_SYS`, every 4 s) |
-| `media.enc`, `media.dec` | % | 1 | Apple Silicon hardware video encoder (`VENC*_SYS`/`AVE*_SYS`) and decoder (`AVD*_SYS`) active residency (IOReport `SoC Stats` / `Device States`, every 4 s) |
+| `media.enc`, `media.dec` | % | 1 | hardware video encoder/decoder active residency (Apple Silicon `VENC*_SYS`/`AVE*_SYS`/`AVD*_SYS` every 4 s; Linux V4L2 video codec runtime PM such as Qualcomm Iris `media.dec` every 5 s) |
 | `p.module` | W | 10 | Jetson AGX Orin module input (sum of all three rails below) or external I²C `ina2xx` (`ina219`/`ina226`/`ina260`) hwmon `power1_input` |
 | `p.module.gpu_soc`, `p.module.cpu_cv`, `p.module.5v` | W | 10 | INA3221 VDD_GPU_SOC, VDD_CPU_CV and VIN_SYS_5V0 respectively (mV × mA / 10⁶) |
 | `p.pkg`, `p.core`, `p.psys` | W | 10 | Linux RAPL / `amd_energy` package (summed across sockets), CPU cores, and platform (`psys`) power |
@@ -1238,8 +1239,8 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `t.board` | °C | 1 | hottest motherboard sensor (Super I/O, WMI or EC hwmon chips; Linux) |
 | `wifi.rssi`, `wifi.noise` | dBm | 1 | Wi-Fi signal and noise (macOS: `macos-helper` when active, else unprivileged CoreWLAN fallback, every 10 s; Linux: unprivileged `nl80211` station query with `/proc/net/wireless` fallback for signal and noise, first associated interface, every 10 s; Windows `wlanapi.dll` `wifi.rssi` every 10 s via location-free `wlan_intf_opcode_realtime_connection_quality`, `wlan_intf_opcode_rssi`, or signal-quality mapping) |
 | `wifi.rate` | Mb/s | 10 | Wi-Fi link rate (macOS: `macos-helper` when active, else unprivileged CoreWLAN fallback; Linux: unprivileged `nl80211` TX/RX station bitrate; Windows `wlanapi.dll` `ulTxRate`/`ulRxRate`, every 10 s) |
-| `wifi.cca` | % | 1 | macOS: Wi-Fi channel utilization / airtime busy % (`macos-helper` `wdutil info`, every 10 s; channel string in `wifi.channel` info key) |
-| `thermal` | | 1 | macOS thermal pressure (0 nominal .. 4) |
+| `wifi.cca` | % | 1 | Wi-Fi channel utilization / airtime busy % (macOS `macos-helper` `wdutil info`, Linux unprivileged `nl80211` `GET_SURVEY`, every 10 s; channel string in `wifi.channel` info key) |
+| `thermal` | | 1 | thermal pressure (0 nominal .. 4: macOS `thermalState`; Linux max cooling-device throttle ratio) |
 | `x.<name>` | | 100 | custom metrics: the numbers in the files of `[custom] dir`, every 10 s (docs/METRICS.md, "Custom metrics") |
 | `cg.<label>.cpu` | % | 10 | Linux `[cgroups]`: cgroup v2 CPU usage (% of one core, from `cpu.stat`), sparse every `[cgroups] every` |
 | `cg.<label>.mem` | MiB | 1 | Linux `[cgroups]`: cgroup v2 memory usage (`memory.current`), sparse every `[cgroups] every` |
