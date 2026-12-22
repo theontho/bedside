@@ -176,6 +176,7 @@ pub struct Win {
     active_cores: usize,
     ncores: usize,
     prev_ns: u64,
+    prev_cpu_ns: u64,
     disks: Vec<Disk>,
     nets: Vec<Net>,
     last_scan: u64,
@@ -279,6 +280,7 @@ impl Win {
             active_cores: active_processor_count(),
             ncores: 0,
             prev_ns: 0,
+            prev_cpu_ns: 0,
             disks: Vec::new(),
             nets: Vec::new(),
             last_scan: 0,
@@ -446,7 +448,7 @@ impl Win {
             self.last_scan = now_ns;
         }
         let dt = if self.prev_ns != 0 { (now_ns - self.prev_ns) as f64 / 1e9 } else { 0.0 };
-        self.sample_cpu(reg, s, dt);
+        self.sample_cpu(reg, s, now_ns);
         self.prof.mark(0, &mut pt);
         if self.last_load.is_none_or(|t| now_ns - t >= LOAD_NS) {
             let ldt = self.last_load.map_or(0.0, |t| (now_ns - t) as f64 / 1e9);
@@ -572,7 +574,7 @@ impl Win {
         (n > 0).then_some(n)
     }
 
-    fn sample_cpu(&mut self, reg: &mut Registry, s: &mut Sample, dt: f64) {
+    fn sample_cpu(&mut self, reg: &mut Registry, s: &mut Sample, now_ns: u64) {
         let n = match self.cpu_times_by_group() {
             Some(n) => n,
             None => match self.cpu_times() {
@@ -580,6 +582,8 @@ impl Win {
                 None => return,
             },
         };
+        let cpu_dt = if self.prev_cpu_ns != 0 { (now_ns.saturating_sub(self.prev_cpu_ns)) as f64 / 1e9 } else { 0.0 };
+        self.prev_cpu_ns = now_ns;
         for i in self.core_ids.len()..n {
             self.core_ids.push(reg.add(&format!("c.{i}"), 1));
         }
@@ -625,8 +629,8 @@ impl Win {
                 s.set_f(self.id.sys, 1, 100.0 * (b - user as f64).max(0.0) / tot as f64);
                 s.set_f(self.id.irq, 10, (100.0 * irq_time as f64 / tot as f64).clamp(0.0, 100.0));
             }
-            if dt > 0.0 {
-                s.set_f(self.id.intr, 1, super::parse::sig(intr_cnt as f64 / dt, 2));
+            if cpu_dt > 0.0 {
+                s.set_f(self.id.intr, 1, super::parse::sig(intr_cnt as f64 / cpu_dt, 2));
             }
             if has_ep && (e_tot > 0 || p_tot > 0) {
                 let [e_id, p_id] = *self.cpu_ep_ids.get_or_insert_with(|| [reg.add("cpu.e", 1), reg.add("cpu.p", 1)]);

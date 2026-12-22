@@ -2307,6 +2307,10 @@ fn inspect_line(cx: &btop::Ctx, d: &procs::Inspect, wake_rate: Option<f64>) -> S
             sep(&mut l);
             let _ = write!(l, "swap {}", cx.human(sw as f64, ""));
         }
+        if let Some(cm) = d.commit.filter(|&x| x > 0) {
+            sep(&mut l);
+            let _ = write!(l, "commit {}", cx.human(cm as f64, ""));
+        }
         if let Some(res) = d.resident.filter(|&r| r > a) {
             sep(&mut l);
             let _ = write!(l, "res {}", cx.human(res as f64, ""));

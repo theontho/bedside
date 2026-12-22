@@ -2273,19 +2273,14 @@ impl Scanner {
             }
             #[cfg(windows)]
             let (user, args, cgroup) = {
-                let cg = self.win_svcs.get(&(pid as u32)).cloned();
-                let mut cmd = if o.args {
+                let cmd = if o.args {
                     crate::win::command_line(pid as u32, &mut cmd_buf).map(|a| sys::str_prefix(&a, 512).to_string()).unwrap_or_default()
                 } else {
                     String::new()
                 };
-                if o.args
-                    && let Some(svc) = cg.as_deref().and_then(|s| s.strip_prefix("svc:"))
-                    && (cmd.is_empty() || self.list[i].name.eq_ignore_ascii_case("svchost"))
-                {
-                    cmd = if cmd.is_empty() { svc.to_string() } else { format!("{svc} · {cmd}") };
-                }
-                (crate::win::procs::user_of(pid as u32).unwrap_or_default(), cmd, cg)
+                // Keep `win_svcs` authoritative and cache only undecorated
+                // command lines in `ProcMeta`; decorate `svchost` at write time.
+                (crate::win::procs::user_of(pid as u32).unwrap_or_default(), cmd, None::<String>)
             };
             #[cfg(unix)]
             let mut user = String::new();
@@ -2365,6 +2360,22 @@ impl Scanner {
             {
                 self.list[i].e12 = self.apps.ledger.total(&self.list[i].name);
             }
+            #[cfg(windows)]
+            {
+                let cg = self.win_svcs.get(&(pid as u32)).map(String::as_str);
+                let svc_args: String;
+                let shown_args = if o.args
+                    && let Some(svc) = cg.and_then(|s| s.strip_prefix("svc:"))
+                    && (args.is_empty() || self.list[i].name.eq_ignore_ascii_case("svchost"))
+                {
+                    svc_args = if args.is_empty() { svc.to_string() } else { format!("{svc} · {args}") };
+                    svc_args.as_str()
+                } else {
+                    args.as_str()
+                };
+                write_row(out, &self.list[i], &user, shown_args, cg, bundle.as_deref());
+            }
+            #[cfg(not(windows))]
             write_row(out, &self.list[i], &user, &args, cgroup.as_deref(), bundle.as_deref());
             if start != 0 {
                 self.meta.insert(
@@ -2648,6 +2659,8 @@ pub struct Inspect {
     pub file: Option<u64>,
     pub shmem: Option<u64>,
     pub swap: Option<u64>,
+    /// Windows: private commit charge (`PagefileUsage`)
+    pub commit: Option<u64>,
     /// Linux: voluntary / involuntary context switches
     pub ctx: Option<(u64, u64)>,
     /// macOS / Windows: total context switches (`PROC_PIDTASKINFO` / `SYSTEM_THREAD_INFORMATION.ContextSwitches`)
@@ -2763,7 +2776,7 @@ pub fn inspect(pid: i32) -> Inspect {
             out.fds = Some(info.handles as usize);
             out.resident = Some(info.working_set);
             out.anon = Some(info.private_ws);
-            out.swap = Some(info.pagefile.saturating_sub(info.private_ws));
+            out.commit = Some(info.pagefile);
             out.csw = Some(info.ctx_switches);
         }
         out.arch = crate::win::procs::arch_of(pid as u32);
@@ -3992,8 +4005,52 @@ mod tests {
         let d = inspect(me);
         // a priority class (CI runners start tests below normal)
         assert!(matches!(d.nice, Some(-10 | -5 | 0 | 10 | 19)), "{d:?}");
-        assert!(d.fds.unwrap() >= 3 && d.resident.unwrap() > 0 && d.anon.unwrap() > 0 && d.csw.unwrap() > 0, "{d:?}");
-        assert!(d.arch.is_some(), "{d:?}");
+        assert!(d.fds.unwrap() >= 3 && d.resident.unwrap() > 0 && d.anon.unwrap() > 0 && d.commit.unwrap() > 0 && d.csw.unwrap() > 0, "{d:?}");
+        assert!(d.swap.is_none(), "Windows should not misreport private commit as swap: {d:?}");
+        assert!(d.arch.is_none_or(|a| matches!(a, "ARM64" | "x64" | "x86" | "x64 (Prism)" | "x86 (Prism)")), "{d:?}");
+
+        // Windows service attribution keeps win_svcs authoritative across refreshes
+        // without retaining stopped services or duplicating svchost arg prefixes.
+        let mut sc = Scanner::new();
+        sc.win_svcs_ns = sys::mono_ns().max(1);
+        sc.win_svcs.insert(9999, "svc:Dhcp".into());
+        sc.list.push(Proc { pid: 9999, ppid: 4, state: 'S', threads: 2, name: "svchost".into(), mem: Some(4096), ..Default::default() });
+        sc.prev.insert(9999, Prev { start: 12345, ..Default::default() });
+        sc.meta.insert(
+            9999,
+            ProcMeta {
+                start: 12345,
+                epoch: sc.scan_gen,
+                ppid: 4,
+                state: 'S',
+                name: "svchost".into(),
+                user: "SYSTEM".into(),
+                args: Some(r"C:\Windows\system32\svchost.exe -k LocalService".into()),
+                cgroup: None,
+                bundle: None,
+            },
+        );
+        let mut w1 = String::new();
+        sc.write(&mut w1, Opts { key: Key::Mem, n: 5, args: true });
+        let r1 = parse(w1.as_bytes(), 5).1;
+        assert_eq!(r1[0].cgroup, "svc:Dhcp");
+        assert!(r1[0].args.starts_with("Dhcp · C:\\Windows"), "{}", r1[0].args);
+
+        // Service set changes: no duplicate prefix
+        sc.win_svcs.insert(9999, "svc:Dhcp,EventLog".into());
+        let mut w2 = String::new();
+        sc.write(&mut w2, Opts { key: Key::Mem, n: 5, args: true });
+        let r2 = parse(w2.as_bytes(), 5).1;
+        assert_eq!(r2[0].cgroup, "svc:Dhcp,EventLog");
+        assert_eq!(r2[0].args, r"Dhcp,EventLog · C:\Windows\system32\svchost.exe -k LocalService");
+
+        // Service stops: stale label cleared and raw command line restored
+        sc.win_svcs.remove(&9999);
+        let mut w3 = String::new();
+        sc.write(&mut w3, Opts { key: Key::Mem, n: 5, args: true });
+        let r3 = parse(w3.as_bytes(), 5).1;
+        assert_eq!(r3[0].cgroup, "");
+        assert_eq!(r3[0].args, r"C:\Windows\system32\svchost.exe -k LocalService");
         let mut s = Scanner::new();
         s.scan(sys::mono_ns(), None);
         std::thread::sleep(std::time::Duration::from_millis(200));

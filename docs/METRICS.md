@@ -242,7 +242,7 @@ Server 2016 and newer, which is what Rust supports):
   automatic fallback to `bedside-helper` in non-interactive S4U sessions),
   appearing in Group mode, flat args when command lines are unreadable, and
   the detail card; plus on-demand process inspection of handles, working set,
-  private working set, paged-out commit (`swap`), total thread context
+  private working set, private commit (`PagefileUsage`), total thread context
   switches, and Prism/native architecture (`IsWow64Process2`).
 - Canonical IANA timezone name (`tz=`) mapped from
   `GetDynamicTimeZoneInformation` via CLDR `windowsZones.xml`.
