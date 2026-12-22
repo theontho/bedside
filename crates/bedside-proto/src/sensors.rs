@@ -37,7 +37,9 @@ pub enum Group {
     Cpu,
     /// GPU temperatures, fans and power
     Gpu,
-    /// the SoC (Apple Silicon, APUs)
+    /// NPU / neural accelerator temperatures and state
+    Npu,
+    /// the SoC (Apple Silicon, APUs, ARM SoCs)
     Soc,
     /// memory
     Memory,
@@ -63,9 +65,10 @@ pub enum Group {
 
 impl Group {
     /// The groups in the order a display shows them (unknown ones last).
-    pub const ALL: [Group; 12] = [
+    pub const ALL: [Group; 13] = [
         Group::Cpu,
         Group::Gpu,
+        Group::Npu,
         Group::Soc,
         Group::Memory,
         Group::Drives,
@@ -83,6 +86,7 @@ impl Group {
         match s {
             "cpu" => Group::Cpu,
             "gpu" => Group::Gpu,
+            "npu" => Group::Npu,
             "soc" => Group::Soc,
             "memory" => Group::Memory,
             "drives" => Group::Drives,
@@ -102,6 +106,7 @@ impl Group {
         match self {
             Group::Cpu => "cpu",
             Group::Gpu => "gpu",
+            Group::Npu => "npu",
             Group::Soc => "soc",
             Group::Memory => "memory",
             Group::Drives => "drives",

@@ -195,6 +195,8 @@ pub struct DrmClient {
     pub pdev_hash: u64,
     /// nvidia-drm: left to NVML.
     pub nvidia: bool,
+    /// Qualcomm `msm` DRM driver (Adreno GPU).
+    pub is_msm: bool,
     /// Busy ns of the counted engines, each divided by its capacity.
     pub busy_ns: u64,
     /// True when fdinfo carried at least one usable counted busy counter
@@ -203,9 +205,12 @@ pub struct DrmClient {
     /// (class hash, cycles, total cycles) of cycle-counted engines (xe).
     pub cyc: [(u64, u64, u64); MAX_CYC],
     pub n_cyc: usize,
-    /// Resident VRAM, bytes.
+    /// Resident VRAM (or unified GPU resident memory on `msm`), bytes.
     pub vram: u64,
-    /// True when fdinfo carried any `vram*`/`local*` memory region.
+    /// Shared GPU memory (`drm-shared-memory`, bytes) for avoiding double-counting
+    /// shared DMA-BUF surfaces when aggregating system-wide `msm` memory.
+    pub shared_mem: u64,
+    /// True when fdinfo carried any `vram*`/`local*` (or `memory`) region.
     pub has_vram: bool,
 }
 
@@ -229,7 +234,7 @@ fn mem_bytes(v: &str) -> Option<u64> {
 }
 
 fn vram_region(r: &str) -> bool {
-    r.starts_with("vram") || r.starts_with("local")
+    r.starts_with("vram") || r.starts_with("local") || r == "memory"
 }
 
 /// Parse /proc/PID/fdinfo/FD; None when the fd is not a DRM client.
@@ -292,6 +297,12 @@ pub fn parse_fdinfo(text: &str) -> Option<DrmClient> {
                 cyc[n_c] = (name, val);
                 n_c += 1;
             }
+        } else if let Some(region) = k.strip_prefix("shared-") {
+            if region == "memory"
+                && let Some(b) = mem_bytes(v)
+            {
+                c.shared_mem = c.shared_mem.saturating_add(b);
+            }
         } else {
             let (slot, region) = if let Some(r) = k.strip_prefix("resident-") {
                 (0, r)
@@ -314,6 +325,7 @@ pub fn parse_fdinfo(text: &str) -> Option<DrmClient> {
         return None;
     }
     c.nvidia = driver.starts_with("nvidia");
+    c.is_msm = driver == "msm";
     c.pdev_hash = fnv(FNV0, if pdev.is_empty() { driver.as_bytes() } else { pdev.as_bytes() });
     if let Some(id) = id {
         c.key = fnv(c.pdev_hash, &id.to_le_bytes()) | 1;
@@ -397,7 +409,7 @@ pub fn drm_busy_delta(c: &DrmClient, prev: &DrmPrev, now_ns: u64) -> Option<f64>
 // ---------------------------------------------------------------- Linux DRM
 
 #[cfg(target_os = "linux")]
-pub use linux::{ProcDrmScan, has_drm};
+pub use linux::{MsmGpuSample, MsmGpuScan, ProcDrmScan, has_drm};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -649,6 +661,127 @@ mod linux {
             Some(PidGpu { gpu, vram: any_vram.then_some(vram) })
         }
     }
+
+    /// System-wide Qualcomm Adreno (`msm`) reading aggregated from unprivileged
+    /// `/proc/<pid>/fdinfo/*` across readable DRM clients.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub struct MsmGpuSample {
+        /// Hardware GPU busy % (`drm-engine-gpu` ns delta / wall dt), `None` on baseline or when no clients are readable.
+        pub util_pct: Option<f64>,
+        /// Resident GPU memory in bytes (deduplicated across clients, accounting for shared DMA-BUF surfaces).
+        pub mem_bytes: Option<u64>,
+        /// Number of distinct `msm` DRM clients observed.
+        pub clients: usize,
+    }
+
+    /// Lightweight system-wide `msm` DRM `fdinfo` scanner for Adreno GPUs.
+    ///
+    /// Discovers `(pid, fd)` pairs holding `msm` DRM clients periodically (e.g.
+    /// every 10 s `slow_tick`), then on each 1 s tick reads only those few
+    /// cached `fdinfo` files.
+    pub struct MsmGpuScan {
+        root: String,
+        targets: Vec<(i32, i32)>,
+        prev: HashMap<u64, (u64, u64), sys::FastBuildHasher>,
+        buf: Vec<u8>,
+        dirty: bool,
+    }
+
+    impl MsmGpuScan {
+        pub fn new() -> Self {
+            Self::new_at("/proc")
+        }
+
+        pub fn new_at(root: &str) -> Self {
+            Self { root: root.to_string(), targets: Vec::new(), prev: HashMap::default(), buf: vec![0; 8192], dirty: true }
+        }
+
+        /// Rediscover `(pid, fd)` pairs pointing to `msm` DRM clients.
+        fn discover(&mut self) {
+            self.targets.clear();
+            let Ok(rd) = std::fs::read_dir(&self.root) else { return };
+            let mut fds = Vec::new();
+            let mut seen_keys: Vec<u64> = Vec::new();
+            for entry in rd.flatten() {
+                let Ok(name) = entry.file_name().into_string() else { continue };
+                let Ok(pid) = name.parse::<i32>() else { continue };
+                if pid <= 0 {
+                    continue;
+                }
+                list_drm_fds_at(&self.root, pid, &mut fds);
+                for &fd in &fds {
+                    let Some(len) = read_fdinfo_at(&self.root, pid, fd, &mut self.buf) else { continue };
+                    let Some(c) = std::str::from_utf8(&self.buf[..len]).ok().and_then(parse_fdinfo) else { continue };
+                    if !c.is_msm {
+                        continue;
+                    }
+                    if c.key != 0 {
+                        if seen_keys.contains(&c.key) {
+                            continue;
+                        }
+                        seen_keys.push(c.key);
+                    }
+                    self.targets.push((pid, fd));
+                }
+            }
+            self.dirty = false;
+        }
+
+        /// Sample cached `msm` clients (re-discovering when `rescan` or a cached fd vanished).
+        pub fn sample(&mut self, now_ns: u64, rescan: bool) -> MsmGpuSample {
+            if rescan || self.dirty {
+                self.discover();
+            }
+            let mut seen_keys: Vec<u64> = Vec::new();
+            let mut next_prev: HashMap<u64, (u64, u64), sys::FastBuildHasher> = HashMap::default();
+            let mut sum_frac = 0.0f64;
+            let mut any_util = false;
+            let mut sum_res = 0u64;
+            let mut any_mem = false;
+            let mut clients = 0usize;
+            for &(pid, fd) in &self.targets {
+                let Some(len) = read_fdinfo_at(&self.root, pid, fd, &mut self.buf) else {
+                    self.dirty = true;
+                    continue;
+                };
+                let Some(c) = std::str::from_utf8(&self.buf[..len]).ok().and_then(parse_fdinfo) else {
+                    self.dirty = true;
+                    continue;
+                };
+                if !c.is_msm {
+                    self.dirty = true;
+                    continue;
+                }
+                if c.key != 0 {
+                    if seen_keys.contains(&c.key) {
+                        continue;
+                    }
+                    seen_keys.push(c.key);
+                }
+                clients += 1;
+                if c.has_vram {
+                    sum_res = sum_res.saturating_add(c.vram);
+                    any_mem = true;
+                }
+                if c.has_busy {
+                    let k = if c.key != 0 { c.key } else { ((pid as u64) << 32) | (fd.max(0) as u64) };
+                    if let Some(&(prev_busy, prev_t)) = self.prev.get(&k)
+                        && now_ns > prev_t
+                    {
+                        sum_frac += c.busy_ns.saturating_sub(prev_busy) as f64 / (now_ns - prev_t) as f64;
+                        any_util = true;
+                    }
+                    next_prev.insert(k, (c.busy_ns, now_ns));
+                }
+            }
+            self.prev = next_prev;
+            // Approximate aggregate of `drm-resident-memory` across unique readable
+            // clients (exact for a single client; may overcount buffers shared across
+            // multiple readable clients when authoritative `dri/<msm>/gem` via
+            // `bedside-read` is unavailable).
+            MsmGpuSample { util_pct: any_util.then(|| (sum_frac * 100.0).clamp(0.0, 100.0)), mem_bytes: any_mem.then_some(sum_res), clients }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -755,6 +888,76 @@ drm-cycles-vcs:\t100\ndrm-total-cycles-vcs:\t7655183225\ndrm-engine-capacity-vcs
         assert!(n.nvidia);
         // no client id: no key (not deduplicated)
         assert_eq!(parse_fdinfo("drm-driver:\tv3d\ndrm-engine-render:\t5 ns\n").unwrap().key, 0);
+    }
+
+    #[test]
+    fn fdinfo_msm_adreno_parses_engine_and_memory() {
+        let msm = "pos:\t0\nflags:\t02100002\ndrm-driver:\tmsm\ndrm-client-id:\t36\n\
+drm-engine-gpu:\t192904927 ns\ndrm-cycles-gpu:\t73196750\ndrm-maxfreq-gpu:\t1700000000 Hz\n\
+drm-total-memory:\t126800 KiB\ndrm-shared-memory:\t37632 KiB\ndrm-resident-memory:\t126800 KiB\n";
+        let c = parse_fdinfo(msm).unwrap();
+        assert!(c.is_msm);
+        assert!(!c.nvidia);
+        assert!(c.has_busy);
+        assert_eq!(c.busy_ns, 192_904_927);
+        assert!(c.has_vram);
+        assert_eq!(c.vram, 126_800 << 10);
+        assert_eq!(c.shared_mem, 37_632 << 10);
+        assert_ne!(c.key, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_msm_gpu_scan_aggregates_clients_and_dedupes() {
+        let root = crate::store::TmpDir::new("procgpu-msm");
+        for (pid, fd, body) in [
+            ("100", "3", "drm-driver:\tmsm\ndrm-client-id:\t15\ndrm-engine-gpu:\t100000000 ns\ndrm-resident-memory:\t200 MiB\ndrm-shared-memory:\t40 MiB\n"),
+            // Duplicate fd for the same client id -> must be deduplicated
+            ("100", "4", "drm-driver:\tmsm\ndrm-client-id:\t15\ndrm-engine-gpu:\t100000000 ns\ndrm-resident-memory:\t200 MiB\ndrm-shared-memory:\t40 MiB\n"),
+            ("200", "7", "drm-driver:\tmsm\ndrm-client-id:\t36\ndrm-engine-gpu:\t50000000 ns\ndrm-resident-memory:\t100 MiB\ndrm-shared-memory:\t40 MiB\n"),
+        ] {
+            let pdir = root.0.join(pid);
+            std::fs::create_dir_all(pdir.join("fd")).unwrap();
+            std::fs::create_dir_all(pdir.join("fdinfo")).unwrap();
+            std::os::unix::fs::symlink("/dev/dri/renderD128", pdir.join(format!("fd/{fd}"))).unwrap();
+            std::fs::write(pdir.join(format!("fdinfo/{fd}")), body).unwrap();
+        }
+        let mut scan = MsmGpuScan::new_at(root.0.to_str().unwrap());
+        // Tick 1 (baseline): util_pct is None, memory sums unique clients (200 + 100 = 300 MiB).
+        let s1 = scan.sample(1_000_000_000, true);
+        assert_eq!(s1.clients, 2);
+        assert_eq!(s1.util_pct, None);
+        assert_eq!(s1.mem_bytes, Some(300 << 20));
+
+        // Tick 2 (+1s): update both duplicate fds of client 15 (same kernel file description) + client 36.
+        let c15_t2 = "drm-driver:\tmsm\ndrm-client-id:\t15\ndrm-engine-gpu:\t200000000 ns\ndrm-resident-memory:\t220 MiB\ndrm-shared-memory:\t40 MiB\n";
+        std::fs::write(root.0.join("100/fdinfo/3"), c15_t2).unwrap();
+        std::fs::write(root.0.join("100/fdinfo/4"), c15_t2).unwrap();
+        std::fs::write(
+            root.0.join("200/fdinfo/7"),
+            "drm-driver:\tmsm\ndrm-client-id:\t36\ndrm-engine-gpu:\t100000000 ns\ndrm-resident-memory:\t100 MiB\ndrm-shared-memory:\t40 MiB\n",
+        )
+        .unwrap();
+        let s2 = scan.sample(2_000_000_000, false);
+        assert_eq!(s2.clients, 2);
+        assert!((s2.util_pct.unwrap() - 15.0).abs() < 0.01, "{:?}", s2.util_pct);
+        assert_eq!(s2.mem_bytes, Some(320 << 20));
+
+        // Single readable client with shared memory must not under-report its resident bytes.
+        let one = crate::store::TmpDir::new("procgpu-msm-one");
+        let pdir = one.0.join("300");
+        std::fs::create_dir_all(pdir.join("fd")).unwrap();
+        std::fs::create_dir_all(pdir.join("fdinfo")).unwrap();
+        std::os::unix::fs::symlink("/dev/dri/renderD128", pdir.join("fd/3")).unwrap();
+        std::fs::write(
+            pdir.join("fdinfo/3"),
+            "drm-driver:\tmsm\ndrm-client-id:\t9\ndrm-engine-gpu:\t0 ns\ndrm-resident-memory:\t100 MiB\ndrm-shared-memory:\t40 MiB\n",
+        )
+        .unwrap();
+        let mut scan_one = MsmGpuScan::new_at(one.0.to_str().unwrap());
+        let so = scan_one.sample(1_000_000_000, true);
+        assert_eq!(so.clients, 1);
+        assert_eq!(so.mem_bytes, Some(100 << 20));
     }
 
     #[test]

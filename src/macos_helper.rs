@@ -1,6 +1,6 @@
 //! Optional macOS privileged read-only helper (`bedside macos-helper`),
 //! designed to run as an opt-in root LaunchDaemon alongside the unprivileged
-//! `bedside daemon` (same narrow pattern as Linux's `bedside-rapl`).
+//! `bedside daemon` (same narrow pattern as Linux's `bedside-read`).
 //!
 //! When running, the helper listens on `/var/run/bedside-helper.sock` (mode
 //! `0600`, the peer's user verified via `getpeereid`) and serves only these

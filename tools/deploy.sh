@@ -8,8 +8,8 @@
 # built in one Docker container here (Debian bookworm, glibc 2.36, so they
 # run on any distribution with glibc 2.36 or newer); a macOS host other than
 # this one is built for on this Mac. Each host gets ~/.local/bin/bedside (and
-# bedside-rapl on Linux) and its user service restarted. An unchanged
-# bedside-rapl is left in place, keeping its cap_dac_read_search (the
+# bedside-read + bedside-smart on Linux) and its user service restarted. An
+# unchanged helper is left in place, keeping its file capabilities (the
 # capability belongs to the file); a changed one that had it gets it back
 # through `sudo -n` or an active sudo-session there, else the command to run
 # is printed. On macOS the root helper's copy is updated the same way.
@@ -67,8 +67,8 @@ for h in "$@"; do
   fi
   sys=$(ssh -o BatchMode=yes "$h" 'uname -sm')
   case $sys in
-    "Linux x86_64") dir=$(linux_bin x86_64-unknown-linux-gnu); files="bedside bedside-rapl bedside-smart bedside-vcio" ;;
-    "Linux aarch64") dir=$(linux_bin aarch64-unknown-linux-gnu); files="bedside bedside-rapl bedside-smart bedside-vcio" ;;
+    "Linux x86_64") dir=$(linux_bin x86_64-unknown-linux-gnu); files="bedside bedside-read bedside-smart bedside-vcio" ;;
+    "Linux aarch64") dir=$(linux_bin aarch64-unknown-linux-gnu); files="bedside bedside-read bedside-smart bedside-vcio" ;;
     Darwin*)
       [ -n "$build" ] && (cd "$here" && cargo build -q --locked --release)
       dir=$here/target/release
@@ -90,20 +90,18 @@ as_root() {
   sudo -n "$@" 2> /dev/null && return 0
   command -v sudo-session > /dev/null && sudo-session status > /dev/null 2>&1 && sudo-session run -- "$@"
 }
-has_all_caps() {
-  out=$(getcap "$1" 2> /dev/null) || return 1
-  [ -n "$out" ] || return 1
-  old_ifs=$IFS
+has_all_caps() (
+  caps_out=$(getcap "$1" 2> /dev/null) || exit 1
+  [ -n "$caps_out" ] || exit 1
   IFS=,
   for c in $2; do
-    case "$out" in
+    case "$caps_out" in
       *"$c"*) ;;
-      *) IFS=$old_ifs; return 1 ;;
+      *) exit 1 ;;
     esac
   done
-  IFS=$old_ifs
-  return 0
-}
+  exit 0
+)
 restore_helper() {
   hname=$1
   cap_name=$2
@@ -127,7 +125,25 @@ restore_helper() {
     fi
   fi
 }
-restore_helper bedside-rapl cap_dac_read_search "CPU power"
+migrated_read=
+for old in bedside-rapl bedside-qcom; do
+  if [ -e "$old" ]; then
+    if command -v getcap > /dev/null && has_all_caps "$old" cap_dac_read_search; then
+      migrated_read=1
+    fi
+    rm -f "$old"
+    echo "  removed obsolete $old (replaced by bedside-read)"
+  fi
+done
+restore_helper bedside-read cap_dac_read_search "read-only counters (RAPL, Qualcomm)"
+if [ -n "$migrated_read" ] && ! { command -v getcap > /dev/null && has_all_caps bedside-read cap_dac_read_search; }; then
+  set_cap="setcap cap_dac_read_search=ep $HOME/.local/bin/bedside-read"
+  if as_root $set_cap; then
+    echo "  bedside-read: capability migrated"
+  else
+    echo "  bedside-read: migrate capability there: sudo $set_cap"
+  fi
+fi
 restore_helper bedside-smart cap_dac_read_search,cap_sys_rawio,cap_sys_admin "drive SMART"
 restore_helper bedside-vcio cap_dac_override "Raspberry Pi VideoCore voltage/PMIC"
 if [ -f bedside.new ]; then
@@ -146,6 +162,6 @@ if [ -f "$helper" ]; then
   fi
 fi
 sleep 2
-echo "  $(./bedside --version) · $(./bedside status 2> /dev/null | grep -E '^  (rapl|note.rapl)=' | sed 's/^ *//' | head -1)"
+echo "  $(./bedside --version) · $(./bedside status 2> /dev/null | grep -E '^  (rapl|note.rapl|qcom|note.qcom)=' | sed 's/^ *//' | head -1)"
 EOF
 done

@@ -256,6 +256,9 @@ pub(crate) struct State<'c> {
     /// not known yet: the placeholder keeps them instead of a bare layout.
     layout_hint: Option<btop::Opts>,
     connect_ns: u64,
+    /// When `INFO` was last received/requested on the active connection (60 s
+    /// periodic refresh picks up dynamic keys such as calibrated `power_est`).
+    info_req_ns: u64,
     // automatic reconnection: when the daemon connection drops, goes silent
     // or cannot be made, retry with backoff (1 s doubling to 10 s); while the
     // local daemon is down, sample locally and keep retrying
@@ -430,6 +433,7 @@ impl<'c> State<'c> {
             settle_until_ns: 0,
             layout_hint: None,
             connect_ns: 0,
+            info_req_ns: 0,
             reconnect_at_ns: 0,
             backoff_ms: 0,
             last_frame_ns: 0,
@@ -566,7 +570,7 @@ impl<'c> State<'c> {
     fn has_power(&self) -> bool {
         self.dir.names.iter().any(|n| {
             let b = n.as_bytes();
-            n.starts_with("p.") || (b.len() > 3 && b[1].is_ascii_digit() && n.ends_with(".pw"))
+            n == "batt.w" || n.starts_with("p.") || (b.len() > 3 && b[1].is_ascii_digit() && n.ends_with(".pw"))
         })
     }
 

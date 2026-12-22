@@ -53,8 +53,8 @@ fn draw_ticker(st: &mut State, cx: &Ctx, s: &mut Screen) {
                 x += g.text(s, x, 0, &cl, cx.gtext());
             }
             let pw = st.power(&|n| st.dir.get(n));
-            let pws = match pw.total {
-                Some(t) => sf!(24, "↯{} ", watts_est_str(t, pw.estimated)),
+            let pws = match crate::tui::power_badge(&pw) {
+                Some(b) => sf!(24, "{b} "),
                 None => sf!(24, ""),
             };
             let right = sf!(64, "{pws}▼{} ▲{}", dv.rx.map_or(sf!(24, "-"), mbps), dv.tx.map_or(sf!(24, "-"), mbps));
@@ -114,7 +114,8 @@ pub(crate) fn draw(st: &mut State, cx: &Ctx, s: &mut Screen) {
         st.vscroll = 0;
         return draw_ticker(st, cx, s);
     }
-    paged(st, cx, s, p, |st, cx, v| draw_boxes(st, cx, v, p));
+    let (p, scrollbar) = paged_plan(s.w, s.h, o, p, cx.bare);
+    paged(st, cx, s, p, scrollbar, |st, cx, v| draw_boxes(st, cx, v, p));
     st.footer(cx, s, p.footer_y, s.w);
 }
 
@@ -153,19 +154,28 @@ fn draw_boxes(st: &mut State, cx: &Ctx, s: &mut Screen, p: Plan) {
     }
 }
 
+/// Reserve a dedicated rightmost column for the vertical scrollbar when a
+/// boxed page scrolls, so the thumb sits cleanly beside the boxes instead of
+/// overwriting their right borders, corners, or tags.
+fn paged_plan(w: usize, h: usize, o: Opts, p: Plan, bare: bool) -> (Plan, bool) {
+    let avail = p.footer_y.min(h);
+    if p.page_h > avail && !bare && avail >= 3 && w > BOX_MIN_W { (plan_in_width(w - 1, p, o, w < BARE_BELOW), true) } else { (p, false) }
+}
+
 /// Draw the boxes with `body`: straight onto the screen when the page fits
 /// the window, else onto a page `p.page_h` rows tall off screen, showing
-/// its rows from st.vscroll, with a scroll bar on the right border.
-fn paged(st: &mut State, cx: &Ctx, s: &mut Screen, p: Plan, body: impl FnOnce(&mut State, &Ctx, &mut Screen)) {
+/// its rows from st.vscroll, with a scrollbar in its own rightmost column.
+fn paged(st: &mut State, cx: &Ctx, s: &mut Screen, p: Plan, scrollbar: bool, body: impl FnOnce(&mut State, &Ctx, &mut Screen)) {
     let avail = p.footer_y.min(s.h);
     if p.page_h <= avail {
         st.vscroll = 0;
         return body(st, cx, s);
     }
     let w = s.w;
+    let cw = if scrollbar { w - 1 } else { w };
     let total = p.page_h;
     let mut v = std::mem::take(&mut st.vscr);
-    v.resize_grid(w, total);
+    v.resize_grid(cw, total);
     st.vmax = total - avail;
     st.vpage = avail;
     st.vscroll = st.vscroll.min(st.vmax);
@@ -183,12 +193,21 @@ fn paged(st: &mut State, cx: &Ctx, s: &mut Screen, p: Plan, body: impl FnOnce(&m
     st.graphs.dy = 0;
     st.graphs.clip_h = usize::MAX;
     s.clipped += v.clipped;
-    let from = st.vscroll * w;
-    s.back[..avail * w].copy_from_slice(&v.back[from..from + avail * w]);
+    if cw == w {
+        let from = st.vscroll * w;
+        s.back[..avail * w].copy_from_slice(&v.back[from..from + avail * w]);
+    } else {
+        for y in 0..avail {
+            let src = (st.vscroll + y) * cw;
+            let dst = y * w;
+            s.back[dst..dst + cw].copy_from_slice(&v.back[src..src + cw]);
+            s.back[dst + cw] = super::term::Cell::default();
+        }
+    }
     st.vscr = v;
-    // the thumb on the right border: where the window is on the page (bare
-    // boxes have no right border, and the touch dock shows the counts)
-    if !cx.bare && avail >= 3 {
+    // the thumb in its dedicated rightmost column: where the window is on the
+    // page (bare boxes have no scrollbar column, and the touch dock shows counts)
+    if scrollbar {
         let thumb = (avail * avail).div_ceil(total).clamp(1, avail);
         let top = (st.vscroll * (avail - thumb)).div_ceil(st.vmax.max(1));
         for y in top..top + thumb {
@@ -201,7 +220,8 @@ fn paged(st: &mut State, cx: &Ctx, s: &mut Screen, p: Plan, body: impl FnOnce(&m
 fn draw_loading(st: &mut State, cx: &Ctx, s: &mut Screen, msg: &str) {
     // the boxes the host will have (or the screen had), so nothing moves
     // when the data arrives
-    let p = plan_with(s.w, s.h, st.loading_layout());
+    let o = st.loading_layout();
+    let p = plan_with(s.w, s.h, o);
     let cx = &Ctx { bare: s.w < BARE_BELOW && p.kind == Kind::Narrow, ..*cx };
     if p.kind == Kind::Ticker {
         s.text(0, 0, &st.host_name(), cx.title_st(), s.w);
@@ -210,7 +230,8 @@ fn draw_loading(st: &mut State, cx: &Ctx, s: &mut Screen, msg: &str) {
         }
         return;
     }
-    paged(st, cx, s, p, |st, cx, v| {
+    let (p, scrollbar) = paged_plan(s.w, s.h, o, p, cx.bare);
+    paged(st, cx, s, p, scrollbar, |st, cx, v| {
         let th = cx.th;
         let boxes = [
             (p.cpu, th.cpu_box, BOX_CPU, "cpu"),
@@ -254,8 +275,15 @@ fn power_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, pw: &Power, hits: &m
     let d = &st.dir;
     let mut x = in_.text(s, 0, 0, "↯ ", cx.warn_st());
     if let Some(tot) = pw.total {
-        x += in_.text(s, x, 0, &watts_est_str(tot, pw.estimated), BOLD);
-        x += in_.text(s, x, 0, &sf!(96, " total · {}", pw.label), PLAIN);
+        if pw.label == "charging" {
+            x += in_.text(s, x, 0, &sf!(24, "+{}", watts_str(tot)), BOLD);
+            x += in_.text(s, x, 0, " · charging", PLAIN);
+        } else {
+            x += in_.text(s, x, 0, &watts_est_str(tot, pw.estimated), BOLD);
+            x += in_.text(s, x, 0, &sf!(96, " total · {}", pw.label), PLAIN);
+        }
+    } else if pw.note.starts_with("on AC") {
+        x += in_.text(s, x, 0, "on AC", PLAIN);
     } else {
         x += in_.text(s, x, 0, "total n/a", PLAIN);
     }

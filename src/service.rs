@@ -1007,7 +1007,7 @@ mod tests {
     }
 
     /// The unit's umask keeps new files to the user, and nothing in it
-    /// stops bedside-rapl from getting its file capability.
+    /// stops bedside-read / bedside-smart from getting their file capabilities.
     #[test]
     fn the_systemd_unit_allows_the_energy_helper() {
         let settings: Vec<&str> = SYSTEMD_UNIT.lines().filter(|l| !l.starts_with('#')).collect();

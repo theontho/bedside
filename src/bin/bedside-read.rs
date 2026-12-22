@@ -1,17 +1,30 @@
-//! bedside-rapl: the only bedside binary that needs a capability.
+//! bedside-read: Tier-1 Linux read-only helper (requires only `cap_dac_read_search`).
 //!
-//! Install with `sudo setcap cap_dac_read_search=ep /usr/local/bin/bedside-rapl`.
-//! It opens the Linux RAPL powercap `energy_uj` counters across all sockets and
-//! child zones (`package-*`, `core`, `dram`, `psys`) — or `amd_energy`/`zenergy`
-//! hwmon `energy*_input` counters when powercap is absent — plus the legacy
-//! `intel-rapl:0` / `intel-rapl:0:0` counters, then drops every capability and
-//! sets no_new_privs before reading any input. It never opens another file.
+//! Install with `sudo setcap cap_dac_read_search=ep /usr/local/bin/bedside-read`.
+//!
+//! Security model (open-and-drop):
+//! At startup it closes all inherited descriptors, opens only fixed read-only
+//! kernel sysfs/debugfs counter files (never paths from stdin, args, or env),
+//! then immediately drops every capability (`CapEff = CapPrm = CapInh = 0`) and
+//! sets `PR_SET_NO_NEW_PRIVS` + `PR_SET_PDEATHSIG(SIGTERM)` before reading any
+//! input. It never opens another file.
+//!
+//! Covered read-only sources:
+//! - RAPL powercap `energy_uj` counters across all sockets and child zones
+//!   (`package-*`, `core`, `dram`, `psys`), or `amd_energy`/`zenergy` hwmon
+//!   `energy*_input` counters when powercap is absent, plus legacy
+//!   `intel-rapl:0` / `intel-rapl:0:0`
+//! - Qualcomm Hexagon NPU CDSP sleep residency (`/sys/kernel/debug/qcom_stats/cdsp`)
+//! - Qualcomm Adreno/msm global GEM resident memory (`/sys/kernel/debug/dri/<msm>/gem`)
 //!
 //! Protocol (stdin/stdout, one line each way; see docs/PROTOCOL.md):
-//! - `m\n` -> `v2 <kind>:<energy_uj>:<max_uj> ...\n` (`v2 -\n` when none opened)
-//! - `z\n` (legacy) -> `<pkg_uj> <child_uj> <pkg_max> <child_max>\n`
+//! - `m\n`  -> `v2 <kind>:<energy_uj>:<max_uj> ...\n` (`v2 -\n` when none)
+//! - `z\n`  -> `<pkg_uj> <child_uj> <pkg_max> <child_max>\n` (legacy RAPL)
+//! - `q\n`  -> `v1 cdsp:<ticks> gem_res:<bytes>\n` (`v1 -\n` when neither)
+//! - `qn\n` -> `v1 cdsp:<ticks>\n` (fast 1s CDSP-only read)
+//! - `qg\n` -> `v1 gem_res:<bytes>\n` (medium 5s GEM-only read)
 //!
-//! It exits on EOF.
+//! Exits on EOF.
 
 #[cfg(target_os = "linux")]
 fn main() {
@@ -20,7 +33,7 @@ fn main() {
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
-    eprintln!("bedside-rapl: RAPL counters are Linux-only");
+    eprintln!("bedside-read: read-only kernel counter helper is Linux-only");
     std::process::exit(1);
 }
 
@@ -170,6 +183,70 @@ mod discover {
         }
         line.push(b'\n');
     }
+
+    /// Discover `/sys/kernel/debug/dri/<entry>/gem` for the `msm` DRM device.
+    pub fn discover_msm_gem(dri_root: &Path) -> Option<PathBuf> {
+        let Ok(rd) = std::fs::read_dir(dri_root) else { return None };
+        let mut names: Vec<String> = rd.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
+        names.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+        for name in names {
+            if name.starts_with("client-") {
+                continue;
+            }
+            let dir = dri_root.join(&name);
+            let Ok(drv) = std::fs::read_to_string(dir.join("name")) else { continue };
+            let drv = drv.trim();
+            if drv == "msm" || drv.starts_with("msm ") {
+                let gem = dir.join("gem");
+                if gem.exists() {
+                    return Some(gem);
+                }
+            }
+        }
+        None
+    }
+
+    /// Extract `Accumulated Duration: <ticks>` from `/sys/kernel/debug/qcom_stats/cdsp`.
+    pub fn parse_cdsp_accumulated(text: &str) -> Option<u64> {
+        for line in text.lines() {
+            if let Some(rest) = line.trim().strip_prefix("Accumulated Duration:") {
+                return rest.trim().parse::<u64>().ok();
+            }
+        }
+        None
+    }
+
+    /// Extract `Resident: <N> objects, <bytes> bytes` from the tail of `/sys/kernel/debug/dri/<msm>/gem`.
+    pub fn parse_gem_resident_bytes(text: &str) -> Option<u64> {
+        for line in text.rsplit('\n') {
+            let trimmed = line.trim();
+            let Some(rest) = trimmed.strip_prefix("Resident:") else { continue };
+            let Some((_, after_comma)) = rest.split_once(',') else { continue };
+            let bytes_tok = after_comma.split_ascii_whitespace().next()?;
+            return bytes_tok.parse::<u64>().ok();
+        }
+        None
+    }
+
+    /// Format a Qualcomm `v1` response line.
+    pub fn format_qcom_v1(cdsp: Option<u64>, gem_res: Option<u64>, out: &mut Vec<u8>) {
+        use std::io::Write as _;
+        out.clear();
+        out.extend_from_slice(b"v1");
+        let mut any = false;
+        if let Some(v) = cdsp {
+            let _ = write!(out, " cdsp:{v}");
+            any = true;
+        }
+        if let Some(v) = gem_res {
+            let _ = write!(out, " gem_res:{v}");
+            any = true;
+        }
+        if !any {
+            out.extend_from_slice(b" -");
+        }
+        out.push(b'\n');
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -185,6 +262,9 @@ mod linux {
         c"/sys/class/powercap/intel-rapl:0/max_energy_range_uj",
         c"/sys/class/powercap/intel-rapl:0:0/max_energy_range_uj",
     ];
+    const CDSP_PATH: &CStr = c"/sys/kernel/debug/qcom_stats/cdsp";
+    const MAX_GEM_READ: usize = 64 * 1024 * 1024;
+    const TAIL_LEN: usize = 2048;
 
     struct OpenZone {
         tag: &'static str,
@@ -192,7 +272,6 @@ mod linux {
         max_uj: Vec<u8>,
     }
 
-    /// The counter in `fd` as its digits, or "-" when it is absent or unreadable.
     fn read_num(fd: i32, out: &mut [u8; 24]) -> &[u8] {
         if fd < 0 {
             return b"-";
@@ -214,9 +293,8 @@ mod linux {
     fn open_zones(specs: Vec<ZoneSpec>) -> Vec<OpenZone> {
         let mut out = Vec::with_capacity(specs.len());
         for spec in specs {
-            // Preserve every discovered slot even if open fails (fd = -1) or a
-            // startup read would return "-"; omitting a slot would make a
-            // multi-socket/multi-core domain look complete with a partial sum.
+            // Preserve every discovered slot even if open fails (fd = -1) so a
+            // multi-socket/multi-core domain never looks complete with a partial sum.
             let fd = match CString::new(spec.energy_path.as_os_str().as_bytes()) {
                 Ok(cpath) => {
                     // SAFETY: cpath is a NUL-terminated C string.
@@ -229,8 +307,64 @@ mod linux {
         out
     }
 
-    /// Close every descriptor but stdin, stdout and stderr: the helper keeps
-    /// nothing its parent happened to leave open.
+    fn read_cdsp(fd: i32) -> Option<u64> {
+        if fd < 0 {
+            return None;
+        }
+        let mut buf = [0u8; 512];
+        // SAFETY: buf is valid for buf.len() bytes.
+        let n = unsafe { libc::pread(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+        if n <= 0 {
+            return None;
+        }
+        let s = std::str::from_utf8(&buf[..n as usize]).ok()?;
+        discover::parse_cdsp_accumulated(s)
+    }
+
+    /// Rewind `fd` to 0 and drain `dri/<msm>/gem`, keeping only the trailing
+    /// `TAIL_LEN` bytes (where `Resident:` lives) so peak memory stays bounded.
+    fn read_gem_resident(fd: i32, chunk: &mut [u8], tail: &mut Vec<u8>) -> Option<u64> {
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: lseek on an open read-only fd.
+        if unsafe { libc::lseek(fd, 0, libc::SEEK_SET) } < 0 {
+            return None;
+        }
+        tail.clear();
+        let mut total = 0usize;
+        loop {
+            // SAFETY: chunk is valid for chunk.len() bytes.
+            let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+            if n < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return None;
+            }
+            if n == 0 {
+                break;
+            }
+            let k = n as usize;
+            total = total.saturating_add(k);
+            if k >= TAIL_LEN {
+                tail.clear();
+                tail.extend_from_slice(&chunk[k - TAIL_LEN..k]);
+            } else {
+                let overflow = (tail.len() + k).saturating_sub(TAIL_LEN);
+                if overflow > 0 {
+                    tail.drain(..overflow);
+                }
+                tail.extend_from_slice(&chunk[..k]);
+            }
+            if total >= MAX_GEM_READ {
+                break;
+            }
+        }
+        let s = String::from_utf8_lossy(tail);
+        discover::parse_gem_resident_bytes(&s)
+    }
+
     fn close_inherited_fds() {
         // SAFETY: close_range takes plain integers.
         let rc = unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) };
@@ -256,7 +390,7 @@ mod linux {
         inheritable: u32,
     }
 
-    /// Drop every capability and set no_new_privs. False when either fails
+    /// Drop every capability and set `no_new_privs`. False when either fails
     /// (the helper must not serve with its capability kept) or the parent is
     /// already gone.
     fn drop_privileges() -> bool {
@@ -271,8 +405,6 @@ mod linux {
             if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                 return false;
             }
-            // The kernel clears pdeath_signal on execve of a setcap binary, so
-            // set it here after execve; exit at once if the parent already died.
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0);
             libc::getppid() != 1
         }
@@ -293,17 +425,29 @@ mod linux {
 
     pub fn main() {
         close_inherited_fds();
+        // 1. RAPL powercap / amd_energy
         // SAFETY: each path is a NUL-terminated C string.
         let legacy_fds = ZONES.map(|p| unsafe { libc::open(p.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) });
         let mut v2 = open_zones(discover::powercap_zones(Path::new("/sys/class/powercap")));
         if v2.is_empty() {
             v2 = open_zones(discover::amd_energy_zones(Path::new("/sys/class/hwmon")));
         }
+        // 2. Qualcomm debugfs (Hexagon CDSP sleep residency + Adreno/msm GEM memory)
+        // SAFETY: CDSP_PATH is a NUL-terminated C string.
+        let cdsp_fd = unsafe { libc::open(CDSP_PATH.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        let gem_fd = discover::discover_msm_gem(Path::new("/sys/kernel/debug/dri")).and_then(|p| CString::new(p.as_os_str().as_bytes()).ok()).map_or(-1, |c| {
+            // SAFETY: c is a NUL-terminated C string.
+            unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) }
+        });
+
         if !drop_privileges() {
             return;
         }
+
         let (mut a, mut b, mut m1, mut m2) = ([0u8; 24], [0u8; 24], [0u8; 24], [0u8; 24]);
         let mut num = [0u8; 24];
+        let mut gem_chunk = Vec::new();
+        let mut gem_tail = Vec::new();
         let mut line = Vec::with_capacity(256);
         let mut input = [0u8; 256];
         let mut have = 0usize;
@@ -316,26 +460,52 @@ mod linux {
             have += n as usize;
             while let Some(nl) = input[..have].iter().position(|&c| c == b'\n') {
                 let req = input[..nl].trim_ascii();
-                if req == b"m" {
-                    discover::start_v2(&mut line);
-                    for z in &v2 {
-                        let val = read_num(z.fd, &mut num);
-                        discover::push_v2(&mut line, z.tag, val, &z.max_uj);
-                    }
-                    discover::finish_v2(&mut line, !v2.is_empty());
-                } else {
-                    line.clear();
-                    for (i, v) in
-                        [read_num(legacy_fds[0], &mut a), read_num(legacy_fds[1], &mut b), read_num(legacy_fds[2], &mut m1), read_num(legacy_fds[3], &mut m2)]
-                            .iter()
-                            .enumerate()
-                    {
-                        if i > 0 {
-                            line.push(b' ');
+                match req {
+                    b"m" => {
+                        discover::start_v2(&mut line);
+                        for z in &v2 {
+                            let val = read_num(z.fd, &mut num);
+                            discover::push_v2(&mut line, z.tag, val, &z.max_uj);
                         }
-                        line.extend_from_slice(v);
+                        discover::finish_v2(&mut line, !v2.is_empty());
                     }
-                    line.push(b'\n');
+                    b"qn" => {
+                        discover::format_qcom_v1(read_cdsp(cdsp_fd), None, &mut line);
+                    }
+                    b"qg" => {
+                        if gem_chunk.is_empty() && gem_fd >= 0 {
+                            gem_chunk.resize(65536, 0);
+                            gem_tail.reserve(TAIL_LEN);
+                        }
+                        let gem = if gem_fd >= 0 { read_gem_resident(gem_fd, &mut gem_chunk, &mut gem_tail) } else { None };
+                        discover::format_qcom_v1(None, gem, &mut line);
+                    }
+                    b"q" => {
+                        if gem_chunk.is_empty() && gem_fd >= 0 {
+                            gem_chunk.resize(65536, 0);
+                            gem_tail.reserve(TAIL_LEN);
+                        }
+                        let gem = if gem_fd >= 0 { read_gem_resident(gem_fd, &mut gem_chunk, &mut gem_tail) } else { None };
+                        discover::format_qcom_v1(read_cdsp(cdsp_fd), gem, &mut line);
+                    }
+                    _ => {
+                        line.clear();
+                        for (i, v) in [
+                            read_num(legacy_fds[0], &mut a),
+                            read_num(legacy_fds[1], &mut b),
+                            read_num(legacy_fds[2], &mut m1),
+                            read_num(legacy_fds[3], &mut m2),
+                        ]
+                        .iter()
+                        .enumerate()
+                        {
+                            if i > 0 {
+                                line.push(b' ');
+                            }
+                            line.extend_from_slice(v);
+                        }
+                        line.push(b'\n');
+                    }
                 }
                 if !emit(&line) {
                     return;
@@ -344,7 +514,7 @@ mod linux {
                 have -= nl + 1;
             }
             if have == input.len() {
-                have = 0; // overlong line: discard
+                have = 0;
             }
         }
     }
@@ -370,7 +540,7 @@ mod tests {
 
     #[test]
     fn amd_energy_discovery_reads_sockets_and_cores() {
-        let dir = std::env::temp_dir().join(format!("bedside-rapl-bin-amd-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("bedside-read-bin-amd-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let hw = dir.join("hwmon3");
         std::fs::create_dir_all(&hw).unwrap();
@@ -390,7 +560,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn powercap_discovery_handles_multi_socket_children_and_psys() {
-        let dir = std::env::temp_dir().join(format!("bedside-rapl-bin-pc-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("bedside-read-bin-pc-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let put = |rel: &str, body: &str| {
             let p = dir.join(rel);
@@ -412,6 +582,41 @@ mod tests {
         put("intel-rapl-mmio:0/energy_uj", "100\n");
         let zones = powercap_zones(&dir);
         assert_eq!(zones.iter().map(|z| z.tag).collect::<Vec<_>>(), ["pkg", "core", "dram", "pkg", "psys"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_cdsp_and_gem_and_formats_qcom_v1() {
+        let cdsp = "Count: 13\nLast Entered At: 230860516414\nLast Exited At: 230860491904\nAccumulated Duration: 318052967521\n";
+        assert_eq!(parse_cdsp_accumulated(cdsp), Some(318_052_967_521));
+        assert_eq!(parse_cdsp_accumulated(""), None);
+
+        let gem = "Total:      892 objects, 666783744 bytes\nResident:   791 objects, 622157824 bytes\n";
+        assert_eq!(parse_gem_resident_bytes(gem), Some(622_157_824));
+        assert_eq!(parse_gem_resident_bytes("Total: 0 objects, 0 bytes\n"), None);
+
+        let mut out = Vec::new();
+        format_qcom_v1(None, None, &mut out);
+        assert_eq!(out, b"v1 -\n");
+        format_qcom_v1(Some(42), None, &mut out);
+        assert_eq!(out, b"v1 cdsp:42\n");
+        format_qcom_v1(None, Some(99), &mut out);
+        assert_eq!(out, b"v1 gem_res:99\n");
+        format_qcom_v1(Some(42), Some(99), &mut out);
+        assert_eq!(out, b"v1 cdsp:42 gem_res:99\n");
+    }
+
+    #[test]
+    fn discovers_msm_gem_in_dri_root() {
+        let dir = std::env::temp_dir().join(format!("bedside-read-dri-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("client-15")).unwrap();
+        std::fs::create_dir_all(dir.join("0")).unwrap();
+        std::fs::write(dir.join("0/name"), "simpledrm dev=0\n").unwrap();
+        std::fs::create_dir_all(dir.join("1")).unwrap();
+        std::fs::write(dir.join("1/name"), "msm dev=ae01000.display-controller unique=ae01000.display-controller\n").unwrap();
+        std::fs::write(dir.join("1/gem"), "Resident: 1 objects, 4096 bytes\n").unwrap();
+        assert_eq!(discover_msm_gem(&dir), Some(dir.join("1/gem")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

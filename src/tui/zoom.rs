@@ -36,6 +36,8 @@ pub(crate) struct Zoom {
     pub(super) rx: Vec<f32>,
     pub(super) tx: Vec<f32>,
     pub(super) kwh: f64,
+    pub(super) kwh_charging_only: bool,
+    pub(super) kwh_est: bool,
     pub(super) start: i64,
     pub(super) end: i64,
     pub(super) tier: String,
@@ -44,7 +46,21 @@ pub(crate) struct Zoom {
 impl Default for Zoom {
     fn default() -> Self {
         let v = || vec![f32::NAN; ZMAX];
-        Zoom { n: 0, cpu: v(), gpu: [v(), v(), v(), v()], watts: v(), ram: v(), rx: v(), tx: v(), kwh: 0.0, start: 0, end: 0, tier: String::new() }
+        Zoom {
+            n: 0,
+            cpu: v(),
+            gpu: [v(), v(), v(), v()],
+            watts: v(),
+            ram: v(),
+            rx: v(),
+            tx: v(),
+            kwh: 0.0,
+            kwh_charging_only: false,
+            kwh_est: false,
+            start: 0,
+            end: 0,
+            tier: String::new(),
+        }
     }
 }
 
@@ -124,6 +140,7 @@ impl<'c> State<'c> {
         z.tier.push_str(&f.tier);
         let to = |x: Option<f64>| x.map_or(f32::NAN, |v| v as f32);
         let mut kwh = 0.0;
+        let (mut any_draw, mut any_charging, mut any_est) = (false, false, false);
         for i in 0..n {
             let d = self.derive(&f.at(i));
             z.cpu[i] = to(d.cpu);
@@ -134,11 +151,21 @@ impl<'c> State<'c> {
             z.ram[i] = to(d.ram);
             z.rx[i] = to(d.rx);
             z.tx[i] = to(d.tx);
-            if let Some(w) = d.watts {
-                kwh += w * crate::energy::answer_secs(&f, i, self.interval_s) / 3.6e6;
+            if d.watts_charging {
+                any_charging = true;
+            }
+            if let Some(w) = d.draw_watts {
+                let secs = crate::energy::answer_secs(&f, i, self.interval_s);
+                if secs > 0.0 {
+                    kwh += w * secs / 3.6e6;
+                    any_draw = true;
+                    any_est |= d.watts_est;
+                }
             }
         }
         z.kwh = kwh;
+        z.kwh_charging_only = any_charging && !any_draw;
+        z.kwh_est = any_est;
         self.z = z;
         for (name, zv) in self.tracks.names.iter().zip(self.tracks.z.iter_mut()) {
             zv.clear();

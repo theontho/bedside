@@ -34,7 +34,7 @@ every 30 s):
   errors (`d.<dev>.health`, `.wear`, `.spare`, `.err`) every 5 minutes for
   NVMe/SSD or every 30 minutes for rotational SATA drives, read directly
   when permitted or via the
-  [bedside-smart helper](../INSTALL.md#disk-smart-health-on-linux-optional).
+  [bedside-smart helper](../INSTALL.md#tier-2-bedside-smart-cap_dac_read_searchcap_sys_rawiocap_sys_admin).
 - Network: rates and totals since boot of the physical interfaces, with
   packets, errors and drops every 30 s, and TCP connections, opens and
   retransmissions for the whole machine. [Tunnels and virtual
@@ -70,11 +70,19 @@ every 30 s):
   or `gpu_busy_percent`, clock frequency (`iN.sm`), and on discrete GPUs
   power (`iN.pw` from `power1_*` or `energy1_input`), power limit (`iN.pl`),
   temperature (`iN.t`), and VRAM (`iN.mem`, `iN.memt`) where exposed in sysfs.
+- Qualcomm Snapdragon SoCs (Adreno GPU `qN.*` and Hexagon NPU `npu.u`, `t.npu`):
+  unprivileged Adreno busy % and resident memory from `msm` DRM `fdinfo` (with
+  devfreq runtime PM fallback), GPU clock (`qN.sm`), shared GPU memory budget
+  (`qN.memt`), per-core and multi-zone SoC/GPU/NPU temperatures, and Hexagon
+  CDSP online state; with the optional
+  [bedside-read helper](../INSTALL.md#tier-1-bedside-read-cap_dac_read_search-open-and-drop),
+  adds Hexagon NPU active % (`npu.u` from 19.2 MHz XO CDSP sleep residency) and
+  authoritative global `msm` GEM resident memory (`q0.mem`).
 - RAPL CPU power across all sockets (`package-*` summed into `p.pkg`), all
   `core` and `dram` child zones (`p.core`, `p.dram`), platform power (`psys`
   as `p.psys`), and AMD `amd_energy`/`zenergy` hwmon energy counters (`Esocket*`,
   `Ecore*`) when powercap is absent or unreadable. Reads counters directly
-  when permitted or via the [bedside-rapl helper](../INSTALL.md#cpu-power-on-linux-optional).
+  when permitted or via the [bedside-read helper](../INSTALL.md#tier-1-bedside-read-cap_dac_read_search-open-and-drop).
   On an Intel Xeon D-1541, the helper was verified with live package
   (`p.pkg`) and DRAM (`p.dram`) readings. Fixture tests cover multi-socket
   summation, multiple child zones (`core` + `dram`), `psys`, `amd_energy`/`zenergy`,

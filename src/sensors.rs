@@ -155,6 +155,83 @@ pub fn parse_uevent(text: &str) -> Battery {
 
 // ---------------------------------------------------------------- Linux hwmon
 
+/// Whether `name` is a Qualcomm Snapdragon per-core/cluster CPU thermal hwmon
+/// (e.g. `cpu_0_0_0_thermal`, `cpu-1-3-0-thermal`, `cpu0_0_thermal`,
+/// `cpuss0_thermal`, `cpuss-0-thermal`).
+pub fn is_qcom_cpu_thermal(name: &str) -> bool {
+    if let Some(rest) = name.strip_prefix("cpu_").or_else(|| name.strip_prefix("cpu-")) {
+        return rest.as_bytes().first().is_some_and(u8::is_ascii_digit);
+    }
+    if let Some(rest) = name.strip_prefix("cpuss") {
+        return rest.as_bytes().first().is_some_and(|b| b.is_ascii_digit() || *b == b'_' || *b == b'-');
+    }
+    if let Some(rest) = name.strip_prefix("cpu") {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 {
+            let tail = &rest[digits..];
+            return tail.starts_with('_') || tail.starts_with('-');
+        }
+    }
+    false
+}
+
+/// Parse a Qualcomm `cpu_<cluster>_<core>[_<sensor>]_thermal` hwmon name into
+/// `(cluster_id, core_id, optional_sensor_idx)`.
+pub fn parse_qcom_cpu_core_sensor_idx(name: &str) -> Option<(u64, u64, Option<u64>)> {
+    let rest = name.strip_prefix("cpu_").or_else(|| name.strip_prefix("cpu-"))?;
+    let body = rest.strip_suffix("_thermal").or_else(|| rest.strip_suffix("-thermal")).unwrap_or(rest);
+    let mut parts = body.split(['_', '-']);
+    let cluster = parts.next()?.parse::<u64>().ok()?;
+    let core = parts.next()?.parse::<u64>().ok()?;
+    let sensor = match parts.next() {
+        Some(s) => {
+            let v = s.parse::<u64>().ok()?;
+            if parts.next().is_some() {
+                return None;
+            }
+            Some(v)
+        }
+        None => None,
+    };
+    Some((cluster, core, sensor))
+}
+
+/// Parse a Qualcomm `cpu_<cluster>_<core>[_<sensor>]_thermal` hwmon name into
+/// `(cluster_id, core_id)` for mapping onto `/sys/devices/system/cpu/cpuN/topology`.
+pub fn parse_qcom_cpu_core_sensor(name: &str) -> Option<(u64, u64)> {
+    let (cl, core, _) = parse_qcom_cpu_core_sensor_idx(name)?;
+    Some((cl, core))
+}
+
+/// Whether `name` is a Qualcomm Snapdragon GPU thermal hwmon
+/// (e.g. `gpu_0_0_thermal`, `gpu-3-2-thermal`, `gpuss_0_thermal`, `gpuss-1-thermal`).
+pub fn is_qcom_gpu_thermal(name: &str) -> bool {
+    if matches!(name, "gpu_thermal" | "gpu-thermal") {
+        return true;
+    }
+    if let Some(rest) = name.strip_prefix("gpu_").or_else(|| name.strip_prefix("gpu-")) {
+        return rest.as_bytes().first().is_some_and(u8::is_ascii_digit);
+    }
+    if let Some(rest) = name.strip_prefix("gpuss") {
+        return rest.as_bytes().first().is_some_and(|b| b.is_ascii_digit() || *b == b'_' || *b == b'-');
+    }
+    false
+}
+
+/// Whether `name` is a Qualcomm Hexagon NPU / CDSP thermal hwmon
+/// (e.g. `nsphvx_0_thermal`, `nsphmx_0_thermal`, `nsp_0_thermal`, `cdsp_0_thermal`).
+pub fn is_qcom_npu_thermal(name: &str) -> bool {
+    if name.starts_with("nsphvx") || name.starts_with("nsphmx") {
+        return true;
+    }
+    for prefix in ["nsp_", "nsp-", "cdsp_", "cdsp-"] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            return rest.as_bytes().first().is_some_and(u8::is_ascii_digit) || rest == "thermal";
+        }
+    }
+    false
+}
+
 /// Group of an hwmon chip by its driver name.
 pub fn chip_group(name: &str) -> &'static str {
     let sw = |p: &str| name.starts_with(p);
@@ -163,20 +240,189 @@ pub fn chip_group(name: &str) -> &'static str {
         "amdgpu" | "radeon" | "nouveau" | "i915" | "xe" => return "gpu",
         "nvme" | "drivetemp" => return "drives",
         "spd5118" | "jc42" => return "memory",
-        "battery" => return "battery",
-        "gigabyte_wmi" | "dell_smm" | "thinkpad" => return "board",
+        "battery" | "qcom_battmgr_bat" | "qcom-battmgr-bat" => return "battery",
+        "gigabyte_wmi" | "dell_smm" | "thinkpad" | "ath12k_hwmon" => return "board",
         _ => {}
     }
-    if sw("x86_pkg") {
+    if sw("x86_pkg") || is_qcom_cpu_thermal(name) || sw("cpullc") || sw("cpuillc") {
         return "cpu";
+    }
+    if is_qcom_gpu_thermal(name) {
+        return "gpu";
+    }
+    if is_qcom_npu_thermal(name) {
+        return "npu";
+    }
+    if sw("qmx_") || sw("qmx-") || sw("aoss_") || sw("aoss-") || sw("video_") || sw("camera_") {
+        return "soc";
+    }
+    if sw("ddr_") || sw("ddr-") {
+        return "memory";
     }
     if sw("BAT") {
         return "battery";
     }
-    if sw("nct") || sw("it8") || sw("w83") || sw("f71") || sw("asus") || sw("applesmc") {
+    if sw("nct") || sw("it8") || sw("w83") || sw("f71") || sw("asus") || sw("applesmc") || sw("pmh") || sw("pmcx") {
+        return "board";
+    }
+    if sw("iwlwifi") || sw("mt79") || sw("rtw89") || sw("wsa88") {
         return "board";
     }
     "other"
+}
+
+/// Strip a trailing `_thermal` or `-thermal` suffix from a thermal-zone hwmon chip name.
+fn strip_thermal_suffix(name: &str) -> &str {
+    name.strip_suffix("_thermal").or_else(|| name.strip_suffix("-thermal")).unwrap_or(name)
+}
+
+/// Parse trailing `_a` or `_a_b` (or `-a` / `-a-b`) numeric indices after `prefix`.
+fn parse_one_or_two_nums(body: &str, prefix: &str) -> Option<(u64, Option<u64>)> {
+    let rest = body.strip_prefix(prefix)?;
+    let rest = rest.strip_prefix(['_', '-']).unwrap_or(rest);
+    let mut it = rest.split(['_', '-']);
+    let a = it.next()?.parse::<u64>().ok()?;
+    let b = match it.next() {
+        Some(s) => {
+            let v = s.parse::<u64>().ok()?;
+            if it.next().is_some() {
+                return None;
+            }
+            Some(v)
+        }
+        None => None,
+    };
+    Some((a, b))
+}
+
+/// Human-readable iStat-style label for raw Linux thermal-zone / SoC / driver
+/// hwmon chips when sysfs provides no descriptive `*_label` file.
+/// Returns `None` for standard chips (`k10temp`, `nct*`, `amdgpu`, `nvme`,
+/// `ina3221`, etc.) so their existing labels remain unchanged.
+pub fn friendly_hwmon_label(
+    chip: &str,
+    raw_label: Option<&str>,
+    kind: Kind,
+    n: u32,
+    core_labels: &std::collections::HashMap<(u64, u64), String>,
+) -> Option<String> {
+    // Only rename single-temp / unlabeled thermal-zone or driver sensors.
+    if raw_label.is_some_and(|l| !l.is_empty()) || kind != Kind::Temp {
+        return None;
+    }
+    let body = strip_thermal_suffix(chip);
+
+    // 1. Qualcomm per-core CPU thermal sensors: cpu_<cluster>_<core>[_<diode>]_thermal
+    if let Some((cl, core, diode)) = parse_qcom_cpu_core_sensor_idx(chip) {
+        let base = core_labels.get(&(cl, core)).cloned().unwrap_or_else(|| format!("CPU Core {cl}.{core}"));
+        return Some(match diode {
+            Some(d) if d > 0 => format!("{base} ({})", d + 1),
+            _ => base,
+        });
+    }
+    if let Some((a, b)) = parse_one_or_two_nums(body, "cpuss") {
+        return Some(match b {
+            Some(b) => format!("CPU Subsystem {a}.{}", b + 1),
+            None => format!("CPU Subsystem {}", a + 1),
+        });
+    }
+    if let Some((a, b)) = parse_one_or_two_nums(body, "cpullc") {
+        return Some(match b {
+            Some(b) => format!("CPU L3 Cache {a}.{}", b + 1),
+            None => format!("CPU L3 Cache {}", a + 1),
+        });
+    }
+    if let Some((a, b)) = parse_one_or_two_nums(body, "cpuillc") {
+        return Some(match b {
+            Some(b) => format!("CPU Cache Link {a}.{}", b + 1),
+            None => format!("CPU Cache Link {}", a + 1),
+        });
+    }
+
+    // 2. Qualcomm GPU thermal zones
+    if body == "gpu" && chip != body {
+        return Some("GPU".into());
+    }
+    if let Some((a, b)) = parse_one_or_two_nums(body, "gpu") {
+        return Some(match b {
+            Some(b) => format!("GPU Core {a}.{}", b + 1),
+            None => format!("GPU Core {}", a + 1),
+        });
+    }
+    if let Some((a, b)) = parse_one_or_two_nums(body, "gpuss") {
+        return Some(match b {
+            Some(b) => format!("GPU Subsystem {a}.{}", b + 1),
+            None => format!("GPU Subsystem {}", a + 1),
+        });
+    }
+
+    // 3. Qualcomm Hexagon NPU (HVX vector / HMX matrix / CDSP)
+    if let Some((a, _)) = parse_one_or_two_nums(body, "nsphvx") {
+        return Some(format!("NPU Vector {}", a + 1));
+    }
+    if let Some((a, _)) = parse_one_or_two_nums(body, "nsphmx") {
+        return Some(format!("NPU Matrix {}", a + 1));
+    }
+    if let Some((a, _)) = parse_one_or_two_nums(body, "nsp").or_else(|| parse_one_or_two_nums(body, "cdsp")) {
+        return Some(format!("NPU {}", a + 1));
+    }
+
+    // 4. Memory, SoC rails, multimedia, and Always-On subsystem
+    if let Some((a, b)) = parse_one_or_two_nums(body, "ddr") {
+        return Some(match b {
+            Some(b) => format!("Memory Channel {a}.{}", b + 1),
+            None => format!("Memory Channel {}", a + 1),
+        });
+    }
+    if let Some((a, _)) = parse_one_or_two_nums(body, "aoss") {
+        return Some(format!("SoC Always-On {}", a + 1));
+    }
+    if let Some((a, b)) = parse_one_or_two_nums(body, "qmx") {
+        return Some(match b {
+            Some(b) => format!("SoC Rail {a}.{}", b + 1),
+            None => format!("SoC Rail {}", a + 1),
+        });
+    }
+    if let Some((a, _)) = parse_one_or_two_nums(body, "video") {
+        return Some(format!("Video Engine {}", a + 1));
+    }
+    if let Some((a, _)) = parse_one_or_two_nums(body, "camera") {
+        return Some(format!("Camera ISP {}", a + 1));
+    }
+
+    // 5. Qualcomm PMICs (pmcx0102_c0_thermal -> Power Controller C0; pmh0110_f0_thermal -> PMIC F0)
+    if body.starts_with("pmcx") {
+        let id = body.split_once(['_', '-']).map(|(_, s)| s.to_ascii_uppercase());
+        return Some(match id {
+            Some(s) if !s.is_empty() => format!("Power Controller {s}"),
+            _ => "Power Controller".into(),
+        });
+    }
+    if body.starts_with("pmh") {
+        let id = body.split_once(['_', '-']).map(|(_, s)| s.to_ascii_uppercase());
+        return Some(match id {
+            Some(s) if !s.is_empty() => format!("PMIC {s}"),
+            _ => "PMIC Main".into(),
+        });
+    }
+
+    // 6. Common wireless / audio / generic thermal zones
+    if chip == "ath12k_hwmon" || chip.starts_with("iwlwifi") || chip.starts_with("mt79") || chip.starts_with("rtw89") {
+        return Some(if n > 1 { format!("Wi-Fi {n}") } else { "Wi-Fi".into() });
+    }
+    if chip.starts_with("wsa88") {
+        return Some("Speaker Amp".into());
+    }
+    if matches!(chip, "cpu_thermal" | "cpu-thermal") {
+        return Some("CPU".into());
+    }
+    if matches!(chip, "soc_thermal" | "soc-thermal") {
+        return Some("SoC".into());
+    }
+    if chip == "acpitz" {
+        return Some(if n > 1 { format!("ACPI Thermal {n}") } else { "ACPI Thermal".into() });
+    }
+    None
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -250,6 +496,9 @@ pub struct Hwmon {
     orin: Option<[(usize, usize); 3]>,
     // Single-rail I2C INA2xx power monitor (e.g. INA219/INA226/INA260 power1_input).
     ina_power: Option<usize>,
+    /// Optional `(cluster_id, core_id) -> "E-core 0" / "P-core 4"` map for
+    /// naming Qualcomm per-core thermal zones cleanly.
+    core_labels: std::collections::HashMap<(u64, u64), String>,
     pub scan_ns: u64,
     read_ns: u64,
     slow_ns: u64,
@@ -257,7 +506,16 @@ pub struct Hwmon {
 
 impl Default for Hwmon {
     fn default() -> Self {
-        Hwmon { root: "/sys/class/hwmon".into(), items: Vec::new(), orin: None, ina_power: None, scan_ns: 0, read_ns: 0, slow_ns: 0 }
+        Hwmon {
+            root: "/sys/class/hwmon".into(),
+            items: Vec::new(),
+            orin: None,
+            ina_power: None,
+            core_labels: Default::default(),
+            scan_ns: 0,
+            read_ns: 0,
+            slow_ns: 0,
+        }
     }
 }
 
@@ -270,14 +528,24 @@ pub struct TempSources {
     pub temps: Vec<(String, String)>,
     /// hwmonN directories of Intel coretemp chips (per-core temperatures)
     pub coretemp: Vec<String>,
+    /// (chip name, temp1_input path) of Qualcomm per-core/cluster CPU thermal zones
+    pub cpu_multi: Vec<(String, String)>,
+    /// temp1_input paths of Qualcomm GPU thermal zones
+    pub gpu_multi: Vec<String>,
+    /// temp1_input paths of Qualcomm Hexagon NPU (HVX/HMX) thermal zones
+    pub npu_multi: Vec<String>,
     /// directory of the Raspberry Pi firmware voltage monitor
     pub rpi_volt: Option<String>,
 }
 
+/// Cap on hwmon directories scanned: modern ARM SoCs (e.g. Snapdragon X2 Elite)
+/// expose >110 thermal/PMIC/driver hwmon entries.
+const MAX_HWMON_DIRS: usize = 256;
+
 /// hwmonN entries of `root` in numeric order, so order-dependent names
 /// (nvme fallbacks) are stable.
 fn hwmon_dirs(root: &str) -> Vec<String> {
-    let mut names: Vec<String> = crate::sys::list_dir(root).into_iter().take(64).map(|n| crate::sys::str_prefix(&n, 15).to_string()).collect();
+    let mut names: Vec<String> = crate::sys::list_dir(root).into_iter().take(MAX_HWMON_DIRS).map(|n| crate::sys::str_prefix(&n, 15).to_string()).collect();
     names.sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
     names
 }
@@ -327,6 +595,9 @@ pub fn temp_sources(root: &str) -> TempSources {
                 let Some(disk) = crate::sys::list_dir(format!("{base}/device/block")).into_iter().next() else { continue };
                 out.temps.push((disk, input));
             }
+            _ if is_qcom_cpu_thermal(&name) => out.cpu_multi.push((name, input)),
+            _ if is_qcom_gpu_thermal(&name) => out.gpu_multi.push(input),
+            _ if is_qcom_npu_thermal(&name) => out.npu_multi.push(input),
             _ => {}
         }
     }
@@ -373,6 +644,12 @@ pub fn thermal_zone(root: &str, kind: &str) -> Option<String> {
 }
 
 impl Hwmon {
+    /// Provide `(cluster_id, core_id) -> human label` (e.g. `"E-core 0"`,
+    /// `"P-core 3"`) so Qualcomm per-core thermal zones get friendly names.
+    pub fn set_core_labels(&mut self, map: std::collections::HashMap<(u64, u64), String>) {
+        self.core_labels = map;
+    }
+
     pub fn scan(&mut self) {
         self.items.clear();
         self.orin = None;
@@ -386,6 +663,13 @@ impl Hwmon {
     fn scan_chip(&mut self, hw: &str) {
         let root = self.root.clone();
         let Some(chip_raw) = read_trim(&format!("{root}/{hw}/name")) else { return };
+        // `qcom_battmgr_*` mirrors `/sys/class/power_supply/qcom-battmgr-bat`
+        // (already read in full by `Battery::write()`); `ucsi_source_psy_*`
+        // exposes USB-C Rp/PDO port current limits (e.g. 3.00A even while
+        // offline at 0 V) rather than live draw.
+        if chip_raw.starts_with("qcom_battmgr_") || chip_raw.starts_with("qcom-battmgr-") || chip_raw.starts_with("ucsi_source_psy_") {
+            return;
+        }
         let mut chip = crate::sys::str_prefix(&chip_raw, 64).to_string();
         let group = chip_group(&chip);
         // a drive's sensors are named after the drive (nvme0, sda)
@@ -436,10 +720,15 @@ impl Hwmon {
             };
             let board = group == "board" && kind == Kind::Temp;
             let pre = KIND_PREFIX[kind as usize];
-            let label = match read_trim(&format!("{dir}/{pre}{n}_label")) {
-                Some(l) if !l.is_empty() => format!("{chip} {l}"),
-                Some(_) => chip.clone(),
-                None => format!("{chip} {pre}{n}"),
+            let raw_label = read_trim(&format!("{dir}/{pre}{n}_label"));
+            let label = if let Some(nice) = friendly_hwmon_label(&chip, raw_label.as_deref(), kind, n, &self.core_labels) {
+                nice
+            } else {
+                match raw_label {
+                    Some(l) if !l.is_empty() => format!("{chip} {l}"),
+                    Some(_) => chip.clone(),
+                    None => format!("{chip} {pre}{n}"),
+                }
             };
             let label = crate::sys::str_prefix(&label, 64).to_string();
             let max_name = match kind {
@@ -899,9 +1188,78 @@ mod tests {
         assert_eq!(chip_group("gigabyte_wmi"), "board");
         assert_eq!(chip_group("nvme"), "drives");
         assert_eq!(chip_group("amdgpu"), "gpu");
-        assert_eq!(chip_group("iwlwifi_1"), "other");
+        assert_eq!(chip_group("iwlwifi_1"), "board");
         assert_eq!(chip_group("acpitz"), "other");
+        // Qualcomm Snapdragon thermal/PMIC/driver hwmon names
+        assert_eq!(chip_group("cpu_0_0_0_thermal"), "cpu");
+        assert_eq!(chip_group("cpuss0_thermal"), "cpu");
+        assert_eq!(chip_group("cpullc0_thermal"), "cpu");
+        assert_eq!(chip_group("gpu_3_2_thermal"), "gpu");
+        assert_eq!(chip_group("gpuss_0_thermal"), "gpu");
+        assert_eq!(chip_group("nsphvx_0_thermal"), "npu");
+        assert_eq!(chip_group("nsphmx_2_thermal"), "npu");
+        assert_eq!(chip_group("qmx_1_2_thermal"), "soc");
+        assert_eq!(chip_group("aoss_0_thermal"), "soc");
+        assert_eq!(chip_group("ddr_0_thermal"), "memory");
+        assert_eq!(chip_group("qcom_battmgr_bat"), "battery");
+        assert_eq!(chip_group("ath12k_hwmon"), "board");
+        assert_eq!(chip_group("pmh0101_a_tz"), "board");
+        assert!(is_qcom_npu_thermal("nsphvx_0_thermal") && is_qcom_npu_thermal("nsphmx_3_thermal") && is_qcom_npu_thermal("cdsp_0_thermal"));
+        assert!(!is_qcom_npu_thermal("nsp_foo"));
+        assert!(is_qcom_cpu_thermal("cpu_2_5_1_thermal") && is_qcom_cpu_thermal("cpu-0-1-thermal") && is_qcom_cpu_thermal("cpuss_0_thermal"));
+        assert!(!is_qcom_cpu_thermal("cpu_thermal") && !is_qcom_cpu_thermal("cpullc0_thermal"));
+        assert_eq!(parse_qcom_cpu_core_sensor("cpu_2_5_1_thermal"), Some((2, 5)));
+        assert_eq!(parse_qcom_cpu_core_sensor("cpu-1-3-thermal"), Some((1, 3)));
+        assert_eq!(parse_qcom_cpu_core_sensor("cpuss0_thermal"), None);
+        assert!(is_qcom_gpu_thermal("gpu_0_0_thermal") && is_qcom_gpu_thermal("gpuss_1_thermal") && is_qcom_gpu_thermal("gpu_thermal"));
+        assert!(!is_qcom_gpu_thermal("gpu_foo"));
         assert!(!plausible(Kind::Temp, 0.0) && plausible(Kind::Temp, 45.0) && !plausible(Kind::Temp, -273.0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_sources_scans_past_64_hwmon_entries_and_collects_qcom_zones() {
+        let root = crate::store::TmpDir::new("qcom-hwmon");
+        let put = |p: &str, body: &str| {
+            let path = root.0.join(p);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        for i in 0..80 {
+            put(&format!("hwmon{i}/name"), "pmh0101_tz\n");
+            put(&format!("hwmon{i}/temp1_input"), "31000\n");
+        }
+        put("hwmon81/name", "cpu_0_0_0_thermal\n");
+        put("hwmon81/temp1_input", "34000\n");
+        put("hwmon82/name", "cpu_1_2_1_thermal\n");
+        put("hwmon82/temp1_input", "36000\n");
+        put("hwmon95/name", "gpu_0_0_thermal\n");
+        put("hwmon95/temp1_input", "29000\n");
+        put("hwmon96/name", "gpuss_0_thermal\n");
+        put("hwmon96/temp1_input", "30000\n");
+        put("hwmon97/name", "nsphvx_0_thermal\n");
+        put("hwmon97/temp1_input", "31000\n");
+        put("hwmon103/name", "nvme\n");
+        put("hwmon103/temp1_input", "33000\n");
+        put("hwmon104/name", "qcom_battmgr_bat\n");
+        put("hwmon104/temp1_input", "29000\n");
+        put("hwmon108/name", "ucsi_source_psy_pmic_glink.ucsi.01\n");
+        put("hwmon108/curr1_input", "3000\n");
+        put("dev/nvme0/x", "");
+        std::os::unix::fs::symlink(root.0.join("dev/nvme0"), root.0.join("hwmon103/device")).unwrap();
+
+        let r = root.0.to_string_lossy().into_owned();
+        let found = temp_sources(&r);
+        assert_eq!(found.temps, vec![("nvme0".into(), format!("{r}/hwmon103/temp1_input"))]);
+        assert_eq!(found.cpu_multi.len(), 2);
+        assert_eq!(found.cpu_multi[0].0, "cpu_0_0_0_thermal");
+        assert_eq!(found.cpu_multi[1].0, "cpu_1_2_1_thermal");
+        assert_eq!(found.gpu_multi, vec![format!("{r}/hwmon95/temp1_input"), format!("{r}/hwmon96/temp1_input")]);
+        assert_eq!(found.npu_multi, vec![format!("{r}/hwmon97/temp1_input")]);
+        let mut hw = Hwmon { root: r, ..Default::default() };
+        hw.scan();
+        assert!(hw.items.iter().any(|i| i.group == "npu"));
+        assert!(!hw.items.iter().any(|i| i.label.contains("qcom_battmgr_bat") || i.label.contains("ucsi_source_psy")));
     }
 
     #[test]
@@ -1211,5 +1569,37 @@ mod tests {
         let mut rows = String::new();
         h.write(&mut rows);
         assert!(rows.contains("power\tina219 power1\tW\t3.16\n"), "{rows}");
+    }
+
+    #[test]
+    fn friendly_hwmon_labels_humanize_qcom_and_driver_sensors() {
+        let mut core_map = std::collections::HashMap::new();
+        core_map.insert((0, 0), "E-core 0".into());
+        core_map.insert((1, 3), "P-core 3".into());
+        let f = |chip: &str| friendly_hwmon_label(chip, None, Kind::Temp, 1, &core_map);
+        assert_eq!(f("cpu_0_0_0_thermal").as_deref(), Some("E-core 0"));
+        assert_eq!(f("cpu_0_0_1_thermal").as_deref(), Some("E-core 0 (2)"));
+        assert_eq!(f("cpu_1_3_0_thermal").as_deref(), Some("P-core 3"));
+        assert_eq!(f("cpu_2_5_1_thermal").as_deref(), Some("CPU Core 2.5 (2)"));
+        assert_eq!(f("cpullc_0_1_thermal").as_deref(), Some("CPU L3 Cache 0.2"));
+        assert_eq!(f("cpuillc_2_1_thermal").as_deref(), Some("CPU Cache Link 2.2"));
+        assert_eq!(f("gpu_0_2_thermal").as_deref(), Some("GPU Core 0.3"));
+        assert_eq!(f("gpuss_0_thermal").as_deref(), Some("GPU Subsystem 1"));
+        assert_eq!(f("nsphvx_0_thermal").as_deref(), Some("NPU Vector 1"));
+        assert_eq!(f("nsphmx_3_thermal").as_deref(), Some("NPU Matrix 4"));
+        assert_eq!(f("ddr_0_thermal").as_deref(), Some("Memory Channel 1"));
+        assert_eq!(f("aoss_4_thermal").as_deref(), Some("SoC Always-On 5"));
+        assert_eq!(f("qmx_1_2_thermal").as_deref(), Some("SoC Rail 1.3"));
+        assert_eq!(f("video_0_thermal").as_deref(), Some("Video Engine 1"));
+        assert_eq!(f("camera_1_thermal").as_deref(), Some("Camera ISP 2"));
+        assert_eq!(f("pmcx0102_c0_thermal").as_deref(), Some("Power Controller C0"));
+        assert_eq!(f("pmh0101_thermal").as_deref(), Some("PMIC Main"));
+        assert_eq!(f("pmh0110_f0_thermal").as_deref(), Some("PMIC F0"));
+        assert_eq!(f("ath12k_hwmon").as_deref(), Some("Wi-Fi"));
+        assert_eq!(f("wsa884x").as_deref(), Some("Speaker Amp"));
+        // Standard chips keep their own labels untouched.
+        assert_eq!(f("k10temp"), None);
+        assert_eq!(f("nct6798"), None);
+        assert_eq!(friendly_hwmon_label("nvme0", Some("Composite"), Kind::Temp, 1, &core_map), None);
     }
 }

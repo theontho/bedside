@@ -402,18 +402,21 @@ pub enum GpuVendor {
     Apple,
     /// Broadcom V3D, Raspberry Pi (`v0`)
     Broadcom,
+    /// Qualcomm Adreno (`qN`)
+    Qualcomm,
     /// another
     Other,
 }
 
 impl GpuVendor {
-    /// The name in `gpu_series` (`nvidia`, `amd`, `apple`, `broadcom`).
+    /// The name in `gpu_series` (`nvidia`, `amd`, `apple`, `broadcom`, `qualcomm`).
     pub fn name(&self) -> &'static str {
         match self {
             GpuVendor::Nvidia => "nvidia",
             GpuVendor::Amd => "amd",
             GpuVendor::Apple => "apple",
             GpuVendor::Broadcom => "broadcom",
+            GpuVendor::Qualcomm => "qualcomm",
             GpuVendor::Other => "other",
         }
     }
@@ -424,6 +427,7 @@ impl GpuVendor {
             "amd" => GpuVendor::Amd,
             "apple" => GpuVendor::Apple,
             "broadcom" => GpuVendor::Broadcom,
+            "qualcomm" => GpuVendor::Qualcomm,
             _ => GpuVendor::Other,
         }
     }
@@ -570,7 +574,7 @@ mod tests {
         let i = Info::parse(
             b"os=macos\ncores=14\ncores.e=4\ncpu=Apple M4 Pro\nboot=1800000000\ninterval=0.5\n\
 gpu.m0=Apple M4 Pro GPU\ngpu_series.m0=apple,m0.u,m0.mem,m0.memt,p.gpu,m0.t\ngpu.a1=Radeon (integrated)\ngpu_series.a1=amd,a1.u,a1.vram,a1.vramt,p.apu.gfx,a1.t\n\
-gpu.g1=RTX\ngpu_series.g1=nvidia,g1.u,g1.mem,g1.memt,,g1.t,extra\ngpu.v0=V3D\ngpu_series.v0=broadcom,v0.u,,,,\ngpu.a0=Radeon\ngpu_series.a0=amd,a0.u,a0.vram,a0.vramt,a0.pw,a0.t\ngpu.x0=Mystery\n\
+gpu.g1=RTX\ngpu_series.g1=nvidia,g1.u,g1.mem,g1.memt,,g1.t,extra\ngpu.v0=V3D\ngpu_series.v0=broadcom,v0.u,,,,\ngpu.q0=Qualcomm Adreno\ngpu_series.q0=qualcomm,q0.u,,,,q0.t\ngpu.a0=Radeon\ngpu_series.a0=amd,a0.u,a0.vram,a0.vramt,a0.pw,a0.t\ngpu.x0=Mystery\n\
 fs.root=/\nfs.tank=/tank\nfs.tank.dev=sdb,sdc\nhome_fs=tank\n",
         );
         assert_eq!(i.os(), Some(Os::MacOs));
@@ -584,14 +588,16 @@ fs.root=/\nfs.tank=/tank\nfs.tank.dev=sdb,sdc\nhome_fs=tank\n",
         let mut g = i.gpus();
         let apu = g.remove(1);
         assert_eq!((apu.vendor, apu.power.as_deref()), (GpuVendor::Amd, Some("p.apu.gfx")));
-        assert_eq!(g.iter().map(|g| g.prefix.as_str()).collect::<Vec<_>>(), ["m0", "g1", "v0", "a0", "x0"]);
+        assert_eq!(g.iter().map(|g| g.prefix.as_str()).collect::<Vec<_>>(), ["m0", "g1", "v0", "q0", "a0", "x0"]);
         assert_eq!((g[0].vendor, g[0].power.as_deref(), g[0].mem_used.as_deref()), (GpuVendor::Apple, Some("p.gpu"), Some("m0.mem")));
         assert_eq!((g[1].vendor, g[1].power.as_deref(), g[1].temp.as_deref()), (GpuVendor::Nvidia, None, Some("g1.t")));
         assert_eq!((g[2].vendor, g[2].usage.as_deref(), g[2].mem_total.as_deref()), (GpuVendor::Broadcom, Some("v0.u"), None));
-        assert_eq!((g[3].vendor, g[3].mem_used.as_deref(), g[3].mem_total.as_deref()), (GpuVendor::Amd, Some("a0.vram"), Some("a0.vramt")));
-        assert_eq!(g[3].series_value(), "amd,a0.u,a0.vram,a0.vramt,a0.pw,a0.t");
+        assert_eq!((g[3].vendor, g[3].usage.as_deref(), g[3].temp.as_deref()), (GpuVendor::Qualcomm, Some("q0.u"), Some("q0.t")));
+        assert_eq!(g[3].series_value(), "qualcomm,q0.u,,,,q0.t");
+        assert_eq!((g[4].vendor, g[4].mem_used.as_deref(), g[4].mem_total.as_deref()), (GpuVendor::Amd, Some("a0.vram"), Some("a0.vramt")));
+        assert_eq!(g[4].series_value(), "amd,a0.u,a0.vram,a0.vramt,a0.pw,a0.t");
         // a GPU the daemon describes no series of: no guessing from its prefix
-        assert_eq!((g[4].vendor, g[4].usage.as_deref(), g[4].series_value()), (GpuVendor::Other, None, "other,,,,,".to_string()));
+        assert_eq!((g[5].vendor, g[5].usage.as_deref(), g[5].series_value()), (GpuVendor::Other, None, "other,,,,,".to_string()));
         let f = i.filesystems();
         assert_eq!(f.len(), 2);
         assert_eq!((f[1].label.as_str(), f[1].mount.as_str(), f[1].devices.clone()), ("tank", "/tank", vec!["sdb".to_string(), "sdc".to_string()]));
