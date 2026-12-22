@@ -1158,11 +1158,12 @@ enum SmcScan {
 /// Every SMC temperature, power, voltage and current key worth showing.
 /// Takes about 0.4 s (some two thousand keys at 0.2 ms).
 fn list_smc(sm: &d::Smc, m1: bool) -> Vec<SmcKey> {
-    let mut list = Vec::new();
+    let mut raw = Vec::new();
+    let mut desc = Vec::new();
     for i in 0..sm.key_count().min(8192) {
         let Some(key) = sm.key_at(i) else { continue };
         let kb = key.to_be_bytes();
-        let Some((group, what)) = crate::sensors::smc_group_on(&kb, m1) else { continue };
+        let Some((group, what)) = crate::sensors::smc_describe_on(&kb, m1) else { continue };
         let Some(inf) = sm.key_info(key) else { continue };
         if !d::Smc::numeric_type(inf) {
             continue;
@@ -1171,17 +1172,20 @@ fn list_smc(sm: &d::Smc, m1: bool) -> Vec<SmcKey> {
         if !keep_smc_key_at_init(group, kb[0], v) {
             continue;
         }
-        let ks = String::from_utf8_lossy(&kb);
-        let label = if what.is_empty() { ks.into_owned() } else { format!("{what} {ks}") };
         let unit = match kb[0] {
             b'T' => "C",
             b'P' => "W",
             b'V' => "V",
             _ => "A",
         };
-        list.push(SmcKey { key, info: inf, group, label, unit, kind: kb[0], value: Some(v), rail: kb[0] != b'T' });
+        raw.push((key, inf, group, unit, kb[0], v));
+        desc.push((group, what, kb));
     }
-    list
+    let labels = crate::sensors::format_smc_labels(&desc);
+    raw.into_iter()
+        .zip(labels)
+        .map(|((key, info, group, unit, kind, v), label)| SmcKey { key, info, group, label, unit, kind, value: Some(v), rail: kind != b'T' })
+        .collect()
 }
 
 struct BattKeys {
@@ -2649,7 +2653,7 @@ impl Mac {
         if !self.has_batt
             && let Some(loss) = self.psu_loss_last
         {
-            write_row(out, "power", "Internal PSU loss", "W", Some(loss), None);
+            write_row(out, "power", "Internal PSU Loss", "W", Some(loss), None);
         }
         for k in 0..self.fan_ids.len() {
             write_row(out, "fans", &format!("Fan {}", k + 1), "rpm", self.fan_last[k], self.fan_max[k]);
