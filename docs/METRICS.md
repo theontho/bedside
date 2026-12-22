@@ -201,14 +201,22 @@ Server 2016 and newer, which is what Rust supports):
   `_STR` descriptions from `HKLM\HARDWARE\ACPI\{DSDT,SSDT}` (unprivileged)
   to give zones friendly names and canonical groups (`cpu`, `gpu`, `soc`,
   `board`, etc.) instead of raw ACPI paths. `t.cpu` tracks the hottest active
-  CPU zone (falling back to hottest active zone when firmware provides no
-  `_STR` descriptions), a dedicated GPU thermal zone (such as Qualcomm's
+  CPU zone (falling back to the hottest active zone that has been seen to
+  change when firmware provides no `_STR` descriptions), a dedicated GPU
+  thermal zone (such as Qualcomm's
   `GPU Thermal Zone`) feeds `g0.t` on single-iGPU hosts, and `thermal`
   reports the passive throttling level (`0` nominal, `1` fair, `2` serious,
   `3` critical) from `% Passive Limit` and `Throttle Reasons`. Thermal Zone
   Information's High Precision Temperature is in tenths of a kelvin; zero
   (inactive) and readings outside 0–125 °C are ignored. The zones are read
-  every 5 s and held between readings.
+  every 5 s and held between readings. Desktop boards often have one zone
+  whose `_TMP` returns a fixed number rather than reading a sensor (one AM4
+  board's `\_TZ.TZ10` returns 16.9 °C at any load, with its passive trip
+  point at the same value). When the ACPI tables show a zone's `_TMP` always
+  returning one constant and the zone reads exactly that, the zone is left out
+  of `t.cpu`, `thermal` and the sensors panel. Such a desktop then has no
+  `t.cpu`: Windows offers no unprivileged CPU die temperature there
+  (see [PLATFORM-SUPPORT.md](PLATFORM-SUPPORT.md#amd-ryzen-desktop-on-windows-11-x64-308)).
 - Where available, Energy Meter gives interval-average watts from changes
   in Energy (picowatt-hours) and Time (milliseconds). `p.cpu` sums the
   `cpu_cluster_*` rails; `p.gpu`, `p.npu`, `p.dram` and `p.sys` are the
@@ -277,11 +285,15 @@ Server 2016 and newer, which is what Rust supports):
   cycles, voltage, current, temperature and time remaining) in the sensors
   panel, where several batteries count as one; and process count.
 - Sensors panel (`sensors=1`) exposing individual thermal zones with
-  iStat-style friendly names, power rails, active Windows Power Plan and
+  iStat-style friendly names, power rails, each logical processor's clock
+  (Actual Frequency, labelled `CPU 0` or `E-core 0` / `P-core 0` /
+  `S-core 0` as on Linux; live only, not stored), active Windows Power Plan and
   Windows 10/11 Power Mode (`PowerGetActiveScheme` /
   `PowerGetEffectiveOverlayScheme`, plus Energy Saver), drive temperatures,
   NVIDIA GPU sensors and battery details when present. No general chassis
-  fan readings.
+  fan readings, and on AMD and Intel desktops no CPU die temperature or CPU
+  package power: Windows exposes those only through MSRs, SMN and SuperIO
+  registers, which need a kernel driver ([#309](https://github.com/theontho/bedside/issues/309)).
 - Process list & detail card: active Win32 service attribution (`svc:<name>`)
   for `svchost.exe` and service hosts via `EnumServicesStatusExW` (with
   automatic fallback to `bedside-helper` in non-interactive S4U sessions),
