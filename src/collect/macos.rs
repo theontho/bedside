@@ -3124,12 +3124,8 @@ impl Mac {
         let cw_complete = cw_w.as_ref().is_some_and(|w| w.rssi.is_some() && w.noise.is_some() && w.tx_rate.is_some() && !w.channel.is_empty());
         let need_helper_wifi = !cw_complete || (cw_ch > 0 && self.wifi.cca_unavailable());
         self.wifi.set_need_wifi(need_helper_wifi);
+        self.wifi.set_cca_channel(cw_ch);
         let helper_w = self.wifi.latest();
-        if helper_w.as_ref().is_some_and(|w| w.cca.is_some()) {
-            self.wifi.set_cca_channel(0);
-        } else {
-            self.wifi.set_cca_channel(cw_ch);
-        }
         let Some(w) = resolve_wifi(helper_w.as_ref(), cw_w.as_ref()) else {
             self.wifi_last = [None; 3];
             self.wifi_cca_last = None;

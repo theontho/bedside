@@ -1078,15 +1078,22 @@ mod imp {
                             if let Ok(mut lc) = t.last_cca.lock() {
                                 *lc = None;
                             }
+                            if ch <= 0 {
+                                t.cca_unavailable.store(false, Ordering::Relaxed);
+                            }
                         } else {
                             if !cca_tried {
                                 cca_tried = true;
                                 cca_reader = d::WifiCcaReader::open();
-                                t.cca_unavailable.store(cca_reader.is_none(), Ordering::Relaxed);
                             }
                             let val = cca_reader.as_mut().and_then(|r| r.read_cca(ch)).filter(|v| (0..=100).contains(v)).map(|v| (ch, v));
-                            if let Ok(mut lc) = t.last_cca.lock() {
-                                *lc = if t.cca_channel.load(Ordering::Relaxed) == ch { val } else { None };
+                            if t.cca_channel.load(Ordering::Relaxed) == ch {
+                                t.cca_unavailable.store(val.is_none(), Ordering::Relaxed);
+                                if let Ok(mut lc) = t.last_cca.lock() {
+                                    *lc = val;
+                                }
+                            } else if let Ok(mut lc) = t.last_cca.lock() {
+                                *lc = None;
                             }
                         }
                         // Also poll kernel TCP stats (`T`) every 30 s on the same helper connection.
@@ -1151,6 +1158,7 @@ mod imp {
             let Some(sh) = self.ensure_started() else { return };
             let prev = sh.cca_channel.swap(ch, Ordering::Relaxed);
             if prev != ch {
+                sh.cca_unavailable.store(false, Ordering::Relaxed);
                 if let Ok(mut lc) = sh.last_cca.lock()
                     && lc.is_some_and(|(sampled_ch, _)| sampled_ch != ch)
                 {

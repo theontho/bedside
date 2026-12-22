@@ -2378,12 +2378,8 @@ impl Linux {
             s.set(id, t);
         }
         if medium_tick {
-            if !self.npu_temps.is_empty() {
-                self.npu_temp_last = max_temp(&self.npu_temps);
-            }
-            if !self.adreno_temps.is_empty() {
-                self.adreno_temp_last = max_temp(&self.adreno_temps);
-            }
+            self.npu_temp_last = max_temp(&self.npu_temps);
+            self.adreno_temp_last = max_temp(&self.adreno_temps);
         }
         if let (Some(id), Some(t)) = (self.npu_temp_id, self.npu_temp_last) {
             s.set(id, t);
@@ -3684,8 +3680,9 @@ mod tests {
 
         // First sample establishes PM baseline; suspended -> 0 MHz; max temp -> 34 C; memt = 16 GiB / 2 = 8192 MiB
         let host_mem = 16u64 << 30;
+        let t_gpu = max_temp(&temps);
         s.reset(reg.count(), sys::now());
-        sample_adreno_gpu(&mut gpu, &temps, None, None, host_mem, &mut s);
+        sample_adreno_gpu(&mut gpu, t_gpu, None, None, host_mem, &mut s);
         assert_eq!(s.get(reg.find("q0.u").unwrap()), crate::codec::MISSING);
         assert_eq!(s.get(reg.find("q0.mem").unwrap()), crate::codec::MISSING);
         assert_eq!(s.get(reg.find("q0.memt").unwrap()), 8192);
@@ -3697,7 +3694,7 @@ mod tests {
         put(root, "devfreq/3d00000.gpu/device/power/runtime_suspended_time", "9250\n");
         put(root, "devfreq/3d00000.gpu/device/power/runtime_status", "active\n");
         s.reset(reg.count(), sys::now());
-        sample_adreno_gpu(&mut gpu, &temps, None, None, host_mem, &mut s);
+        sample_adreno_gpu(&mut gpu, t_gpu, None, None, host_mem, &mut s);
         assert_eq!(s.get(reg.find("q0.u").unwrap()), 75);
         assert_eq!(s.get(reg.find("q0.sm").unwrap()), 680);
         assert_eq!(s.get(reg.find("q0.t").unwrap()), 34);
@@ -3706,12 +3703,12 @@ mod tests {
         // privileged global GEM resident bytes override fdinfo memory when present.
         let msm = MsmGpuSample { util_pct: Some(12.4), mem_bytes: Some(460 << 20), clients: 3 };
         s.reset(reg.count(), sys::now());
-        sample_adreno_gpu(&mut gpu, &temps, Some(msm), None, host_mem, &mut s);
+        sample_adreno_gpu(&mut gpu, t_gpu, Some(msm), None, host_mem, &mut s);
         assert_eq!(s.get(reg.find("q0.u").unwrap()), 12);
         assert_eq!(s.get(reg.find("q0.mem").unwrap()), 460);
 
         s.reset(reg.count(), sys::now());
-        sample_adreno_gpu(&mut gpu, &temps, Some(msm), Some(593 << 20), host_mem, &mut s);
+        sample_adreno_gpu(&mut gpu, t_gpu, Some(msm), Some(593 << 20), host_mem, &mut s);
         assert_eq!(s.get(reg.find("q0.u").unwrap()), 12);
         assert_eq!(s.get(reg.find("q0.mem").unwrap()), 593);
 
