@@ -14,6 +14,8 @@
 //! - `W\n` -> rate-limited Wi-Fi PHY snapshot from `/usr/bin/wdutil info`
 //! - `R\n` -> rate-limited Apple Silicon power rails from `/usr/bin/powermetrics`
 //!   (CPU/GPU/ANE/DRAM watts; lazily started, stops when idle)
+//! - `T\n` -> kernel TCP statistics (`net.inet.tcp.stats` + `pcblist`:
+//!   established connections, retransmits, active/passive opens)
 //! - `S\n` -> listening TCP and unconnected UDP sockets of every process
 //!   (libproc `PROC_PIDFDSOCKETINFO`; `crate::listening`)
 //! - `E <pid1,pid2,...> NAME...\n` -> the named environment variables
@@ -110,6 +112,16 @@ impl PowerInfo {
     pub fn is_empty(&self) -> bool {
         self.cpu_w.is_none() && self.gpu_w.is_none() && self.ane_w.is_none() && self.dram_w.is_none()
     }
+}
+
+/// Kernel TCP statistics vended by the helper's `T` query (cumulative counters
+/// plus live established socket count).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TcpInfo {
+    pub estab: u64,
+    pub retrans: u64,
+    pub active: u64,
+    pub passive: u64,
 }
 
 // ---------------------------------------------------------------- wire format
@@ -419,6 +431,46 @@ pub fn parse_power_response(text: &str) -> Option<PowerInfo> {
     Some(p)
 }
 
+pub fn format_tcp(out: &mut String, t: &TcpInfo) {
+    let _ = writeln!(out, "estab={}\nretrans={}\nactive={}\npassive={}", t.estab, t.retrans, t.active, t.passive);
+}
+
+/// Parse a `T` helper answer; returns `None` if rejected (`err ...`) or empty.
+pub fn parse_tcp_response(text: &str) -> Option<TcpInfo> {
+    if text.starts_with("err ") {
+        return None;
+    }
+    let mut t = TcpInfo::default();
+    let mut any = false;
+    for line in text.split('\n') {
+        if line.is_empty() {
+            break;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let Ok(n) = v.parse::<u64>() else { continue };
+        match k {
+            "estab" => {
+                t.estab = n;
+                any = true;
+            }
+            "retrans" => {
+                t.retrans = n;
+                any = true;
+            }
+            "active" => {
+                t.active = n;
+                any = true;
+            }
+            "passive" => {
+                t.passive = n;
+                any = true;
+            }
+            _ => {}
+        }
+    }
+    any.then_some(t)
+}
+
 // ---------------------------------------------------------------- macOS client & server
 
 #[cfg(target_os = "macos")]
@@ -678,6 +730,7 @@ mod imp {
     #[derive(Default)]
     struct WifiShared {
         last: std::sync::Mutex<Option<WifiInfo>>,
+        last_tcp: std::sync::Mutex<Option<TcpInfo>>,
         active: AtomicBool,
         stop: AtomicBool,
     }
@@ -695,36 +748,53 @@ mod imp {
             Self::new(socket_path())
         }
 
+        fn ensure_started(&mut self) -> Option<&std::sync::Arc<WifiShared>> {
+            if self.shared.is_none() {
+                let sh = std::sync::Arc::new(WifiShared::default());
+                let (t, path) = (sh.clone(), self.path.clone());
+                let spawned = std::thread::Builder::new().name("helper-wifi".into()).spawn(move || {
+                    let mut c = Client::new(path);
+                    let mut tick = 0u64;
+                    while !t.stop.load(Ordering::Relaxed) {
+                        let w = c.wifi();
+                        t.active.store(c.is_active(), Ordering::Relaxed);
+                        if let Ok(mut l) = t.last.lock() {
+                            *l = w;
+                        }
+                        // Also poll kernel TCP stats (`T`) every 30 s on the same helper connection.
+                        if tick.is_multiple_of(3) {
+                            let tcp = c.call(b"T\n", 400).and_then(|txt| parse_tcp_response(&txt));
+                            if let Ok(mut lt) = t.last_tcp.lock() {
+                                *lt = tcp;
+                            }
+                        }
+                        tick = tick.wrapping_add(1);
+                        std::thread::park_timeout(WIFI_EVERY);
+                    }
+                });
+                match spawned {
+                    Ok(h) => {
+                        self.shared = Some(sh);
+                        self.thread = Some(h);
+                    }
+                    Err(_) => return None,
+                }
+            }
+            self.shared.as_ref()
+        }
+
         /// The last reading (None before the first answer or without a
         /// helper); starts the thread on the first call.
         pub fn latest(&mut self) -> Option<WifiInfo> {
-            let sh = match &self.shared {
-                Some(sh) => sh,
-                None => {
-                    let sh = std::sync::Arc::new(WifiShared::default());
-                    let (t, path) = (sh.clone(), self.path.clone());
-                    let spawned = std::thread::Builder::new().name("helper-wifi".into()).spawn(move || {
-                        let mut c = Client::new(path);
-                        while !t.stop.load(Ordering::Relaxed) {
-                            let w = c.wifi();
-                            t.active.store(c.is_active(), Ordering::Relaxed);
-                            if let Ok(mut l) = t.last.lock() {
-                                *l = w;
-                            }
-                            std::thread::park_timeout(WIFI_EVERY);
-                        }
-                    });
-                    match spawned {
-                        Ok(h) => {
-                            self.shared = Some(sh);
-                            self.thread = Some(h);
-                        }
-                        Err(_) => return None,
-                    }
-                    self.shared.as_ref()?
-                }
-            };
+            let sh = self.ensure_started()?;
             sh.last.lock().ok()?.clone()
+        }
+
+        /// The last TCP statistics reading from `T` (`None` before first answer
+        /// or without a helper supporting `T`).
+        pub fn latest_tcp(&mut self) -> Option<TcpInfo> {
+            let sh = self.ensure_started()?;
+            sh.last_tcp.lock().ok().and_then(|l| *l)
         }
 
         /// The helper answered the thread's last request.
@@ -957,6 +1027,13 @@ mod imp {
             }
             if line == "R" {
                 self.handle_power(out);
+                out.push('\n');
+                return;
+            }
+            if line == "T" {
+                if let Some(t) = d::read_tcp_stats() {
+                    format_tcp(out, &TcpInfo { estab: t.estab, retrans: t.retrans, active: t.active, passive: t.passive });
+                }
                 out.push('\n');
                 return;
             }
@@ -1466,6 +1543,14 @@ Combined Power (CPU + GPU + ANE): 1466 mW
         assert_eq!(parse_power_response(&wire), Some(p));
         assert_eq!(parse_power_response("err unknown\n\n"), None);
         assert_eq!(parse_power_response("\n"), Some(PowerInfo::default()));
+
+        let tcp = TcpInfo { estab: 14, retrans: 613, active: 939, passive: 827 };
+        let mut tw = String::new();
+        format_tcp(&mut tw, &tcp);
+        tw.push('\n');
+        assert_eq!(parse_tcp_response(&tw), Some(tcp));
+        assert_eq!(parse_tcp_response("err unknown\n\n"), None);
+        assert_eq!(parse_tcp_response("\n"), None);
     }
 
     #[test]

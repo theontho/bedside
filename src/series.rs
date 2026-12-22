@@ -295,6 +295,7 @@ mod tests {
         assert_eq!(unit_of("media.enc"), Unit::Pct);
         assert_eq!(unit_of("media.dec"), Unit::Pct);
         assert_eq!(unit_of("mem.bw"), Unit::GigaBytesPerS);
+        assert_eq!(unit_of("wifi.cca"), Unit::Pct);
         assert_eq!(unit_of("m0.clk"), Unit::Mhz);
         assert_eq!(unit_of("t.c.3"), Unit::Celsius);
         assert_eq!(unit_of("load15"), Unit::Load);

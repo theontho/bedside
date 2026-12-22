@@ -435,7 +435,7 @@ pub fn group(name: &str) -> SeriesGroup {
 pub fn unit(name: &str) -> Option<&'static str> {
     let fixed = match name {
         "cpu" | "cpu.usr" | "cpu.sys" | "cpu.iow" | "cpu.nice" | "cpu.e" | "cpu.p" | "cpu.s" | "cpu.max" | "cpu.irq" | "cpu.steal" | "batt" | "arc.hit"
-        | "mem.press.pct" | "ane.u" | "media.enc" | "media.dec" => Some("%"),
+        | "mem.press.pct" | "ane.u" | "media.enc" | "media.dec" | "wifi.cca" => Some("%"),
         "cpu.nbusy" | "load1" | "load5" | "load15" | "procs.run" | "procs.blk" | "mem.press" | "thermal" | "procs" | "ac" | "pi.uv" | "tcp.estab" => Some(""),
         "cpu.mhz" | "cpu.e.mhz" | "cpu.p.mhz" | "cpu.s.mhz" => Some("MHz"),
         "mem.bw" => Some("GB/s"),
@@ -618,6 +618,7 @@ mod tests {
             ("wifi.rssi", "dBm"),
             ("wifi.noise", "dBm"),
             ("wifi.rate", "Mb/s"),
+            ("wifi.cca", "%"),
             // Temperatures & Fans
             (T_CPU, "°C"),
             ("t.nvme0", "°C"),
@@ -818,6 +819,7 @@ mod tests {
             ("wifi.rssi", SeriesGroup::Wifi),
             ("wifi.noise", SeriesGroup::Wifi),
             ("wifi.rate", SeriesGroup::Wifi),
+            ("wifi.cca", SeriesGroup::Wifi),
             // Gpu
             ("g0.u", SeriesGroup::Gpu),
             ("g0.pw", SeriesGroup::Gpu),

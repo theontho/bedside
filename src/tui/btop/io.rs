@@ -604,19 +604,38 @@ pub(super) fn net_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut 
             } else {
                 cx.warn_st()
             };
-            let mut rest = crate::tui::SBuf::<48>::new();
+            let mut rest = crate::tui::SBuf::<64>::new();
             if let Some(n) = d.get("wifi.noise") {
                 let _ = write!(rest, " snr {:.0}", rssi - n);
             }
             if let Some(rate) = d.get("wifi.rate").filter(|&x| x > 0.0) {
                 let _ = write!(rest, " · {:.0}Mb/s", rate);
             }
+            if let Some(cca) = d.get("wifi.cca") {
+                let _ = write!(rest, " · cca {cca:.0}%");
+            }
+            if let Some(ch) = st.info.get("wifi.channel").filter(|s| !s.is_empty() && cx.privacy < 2) {
+                let _ = write!(rest, " · {ch}");
+            }
             let parts = [(&*sig, sig_st), (&*rest, cx.gtext())];
             let full_w = tag_width(&parts);
             if 2 + full_w + ts_w + 1 < r.w {
                 tag(cx, s, r, 2, r.h - 1, col, &parts, true);
-            } else if 2 + tag_width(&parts[..1]) + ts_w + 1 < r.w {
-                tag(cx, s, r, 2, r.h - 1, col, &parts[..1], true);
+            } else {
+                // Fall back to RSSI + SNR + rate (without channel/cca) before dropping to RSSI alone.
+                let mut short = crate::tui::SBuf::<40>::new();
+                if let Some(n) = d.get("wifi.noise") {
+                    let _ = write!(short, " snr {:.0}", rssi - n);
+                }
+                if let Some(rate) = d.get("wifi.rate").filter(|&x| x > 0.0) {
+                    let _ = write!(short, " · {:.0}Mb/s", rate);
+                }
+                let sparts = [(&*sig, sig_st), (&*short, cx.gtext())];
+                if 2 + tag_width(&sparts) + ts_w + 1 < r.w {
+                    tag(cx, s, r, 2, r.h - 1, col, &sparts, true);
+                } else if 2 + tag_width(&parts[..1]) + ts_w + 1 < r.w {
+                    tag(cx, s, r, 2, r.h - 1, col, &parts[..1], true);
+                }
             }
         }
     }

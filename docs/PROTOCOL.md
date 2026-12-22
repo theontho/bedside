@@ -1066,6 +1066,9 @@ as a generic error:
 | `md.<name>` | `raid1 2/2 clean` | Linux: mdraid level, active/total disks, and state (`clean`, `degraded`, `syncing`, `inactive`) |
 | `smart.<dev>` | `ok` | drive SMART status (`ok`, or `warn(0xXX)` when critical warning / health fail is asserted) |
 | `note.smart` | text | Linux: why SMART health is unavailable without `bedside-smart` |
+| `power_method` | `model` | Linux (Raspberry Pi 4): `p.sys` / `p.cpu` / `p.gpu` are estimated by the software power model rather than a hardware wattmeter; clients render them with `≈` |
+| `vcio` | `direct`, `helper` | Linux (Raspberry Pi): how `/dev/vcio` mailbox telemetry (core voltage, PMIC temperature) is read |
+| `note.vcio` | text | Linux (Raspberry Pi): why `/dev/vcio` is unavailable (add user to `video` group or install `bedside-vcio`) |
 | `note.power` | `IOReport unavailable` | macOS: why the `p.*` power series are missing |
 | `helper` | `1` | macOS: the root helper (`bedside macos-helper`) answers |
 | `nvml_paged_kib` | `18868` | NVML init memory paged out at start |
@@ -1159,8 +1162,8 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `fs.<label>.iused`, `fs.<label>.itotal` | | 1 | Linux: inodes in use and in all (every 30 s); absent where they are made on demand (btrfs, ZFS, FAT) |
 | `d.<d>.r`, `d.<d>.w` | KiB/s | 1 | 2 significant digits |
 | `d.<d>.u` | % | 1 | busy time |
-| `d.<d>.rio`, `d.<d>.wio` | /s | 10 | Linux: read and write requests completed (30 s averages) |
-| `d.<d>.await` | ms | 100 | Linux: mean time a request took, queue included (30 s averages; missing when there was none) |
+| `d.<d>.rio`, `d.<d>.wio` | /s | 10 | Linux & macOS: read and write requests completed (30 s averages) |
+| `d.<d>.await` | ms | 100 | Linux & macOS: mean time a request took, queue included (30 s averages; missing when there was none) |
 | `d.<d>.health` | | 1 | drive health / controller state: `0` healthy (`live` / ok), non-zero unhealthy (SMART every 5 min NVMe/SSD, 30 min spinning HDD; Linux `/sys/class/nvme/*/state` every 60 s as fallback) |
 | `d.<d>.wear` | % | 1 | SMART percentage of rated endurance used (NVMe/SSD, SATA SSD attributes 231/233) |
 | `d.<d>.spare` | % | 1 | SMART available spare capacity remaining (NVMe) |
@@ -1169,10 +1172,10 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `md.<name>.state` | | 1 | Linux mdraid state (`0` clean, `1` degraded, `2` syncing, `3` inactive) |
 | `md.<name>.degraded` | | 1 | Linux mdraid failed/missing member count |
 | `n.<if>.rx`, `n.<if>.tx` | KiB/s | 1 | 2 significant digits; physical interfaces, Tailscale and other tunnels, and on Linux bridges, bonds and VLANs. Tunnels other than Tailscale, and bridges, bonds and VLANs, are added once they are up and have carried traffic. Skipped: loopback, veth pairs, the taps of virtual machines. Inside a container its own end (`eth0`) is recorded as `ether` |
-| `n.<if>.rxpk`, `n.<if>.txpk` | /s | 100 | Linux, `ether` and `wifi`: packets (30 s averages) |
-| `n.<if>.rxerr`, `.txerr`, `.rxdrop`, `.txdrop` | /s | 100 | Linux, `ether` and `wifi`: errors and dropped packets (30 s averages) |
-| `tcp.estab` | | 1 | Linux: established TCP connections (every 30 s) |
-| `tcp.retrans`, `tcp.active`, `tcp.passive` | /s | 100 | Linux: TCP segments sent again, connections opened and connections accepted (30 s averages) |
+| `n.<if>.rxpk`, `n.<if>.txpk` | /s | 100 | Linux & macOS, `ether` and `wifi`: packets (30 s averages) |
+| `n.<if>.rxerr`, `.txerr`, `.rxdrop`, `.txdrop` | /s | 100 | Linux & macOS, `ether` and `wifi`: errors and dropped packets (30 s averages) |
+| `tcp.estab` | | 1 | Linux & macOS (via `macos-helper` `T`, or direct `sysctl` when permitted): established TCP connections (every 30 s) |
+| `tcp.retrans`, `tcp.active`, `tcp.passive` | /s | 100 | Linux & macOS: TCP segments sent again, connections opened and connections accepted (30 s averages) |
 | `n.<if>.rxtot`, `n.<if>.txtot` | MiB | 1 | bytes received / sent since the interface came up (normally boot) |
 | `t.cpu`, `t.nvmeN`, `t.<d>`, `t.ssd`, `t.batt` | °C | 1 | on Linux a second processor package is `t.cpu1`, and so on; a spinning disk doing no I/O is read every 30 minutes, not to keep it from standby |
 | `t.c.N` | °C | 1 | per logical CPU: Linux Intel coretemp "Core K" (every 5 s; absent on AMD k10temp), macOS Apple Silicon M1 SMC core keys / M2+ IOHID MTR sensors (every 10 s) |
@@ -1202,12 +1205,12 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `m0.clk` | MHz | 1 | Apple GPU effective clock while active (`0` when `OFF`; IOReport `GPUPH` + `pmgr` / `pmgr-child` / `sgx` DVFS, every 4 s) |
 | `ane.u` | % | 1 | Apple Neural Engine active residency across ANE blocks (IOReport `SoC Stats` / `Device States` `ANE*_SYS`, every 4 s) |
 | `media.enc`, `media.dec` | % | 1 | Apple Silicon hardware video encoder (`VENC*_SYS`/`AVE*_SYS`) and decoder (`AVD*_SYS`) active residency (IOReport `SoC Stats` / `Device States`, every 4 s) |
-| `p.module` | W | 10 | Jetson AGX Orin module input, sum of all three rails below when available |
+| `p.module` | W | 10 | Jetson AGX Orin module input (sum of all three rails below) or external I²C `ina2xx` (`ina219`/`ina226`/`ina260`) hwmon `power1_input` |
 | `p.module.gpu_soc`, `p.module.cpu_cv`, `p.module.5v` | W | 10 | INA3221 VDD_GPU_SOC, VDD_CPU_CV and VIN_SYS_5V0 respectively (mV × mA / 10⁶) |
 | `p.pkg`, `p.core`, `p.psys` | W | 10 | Linux RAPL / `amd_energy` package (summed across sockets), CPU cores, and platform (`psys`) power |
 | `p.apu`, `p.apu.cpu`, `p.apu.soc`, `p.apu.gfx` | W | 10 | AMD APU (gpu_metrics) |
 | `p.cpu`, `p.gpu`, `p.ane`, `p.dram` | W | 10 | Apple IOReport energy model (4 s averages; on M6+, where unprivileged `Energy Model` omits CPU/ANE energy, `macos-helper` vends `powermetrics` CPU/GPU/ANE/DRAM watts when active, and unprivileged `p.cpu` falls back to `PMP` / `Energy` histograms). On Linux, `p.dram` is RAPL DRAM power. |
-| `p.sys` | W | 10 | whole Mac (SMC `PSTR`, every sample; on desktop Macs without a battery, adds `PowerTelemetryData` `AdapterEfficiencyLoss` for internal AC/DC PSU loss; without `PSTR`, falls back to `WallEnergyEstimate` / `SystemLoad`) |
+| `p.sys` | W | 10 | whole-system power: macOS SMC `PSTR` (on desktop Macs without a battery, adds `PowerTelemetryData` `AdapterEfficiencyLoss` for internal AC/DC PSU loss; without `PSTR`, falls back to `WallEnergyEstimate` / `SystemLoad`); on Raspberry Pi 4 without a hardware power sensor, estimated AC wall power (`power_method=model`) |
 | `p.display` | W | 10 | Mac built-in display backlight (SMC `PDBR`, or `PBwo` on M5; about every 5 s, instantaneous); absent without such a key |
 | `p.in` | W | 10 | Mac laptops: power drawn from the adapter, 0 on battery (PowerTelemetryData `SystemPowerIn`, every 10 s) |
 | `batt` | % | 1 | battery charge (macOS, Linux `power_supply` batteries, Windows) |
@@ -1218,6 +1221,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `t.board` | °C | 1 | hottest motherboard sensor (Super I/O, WMI or EC hwmon chips; Linux) |
 | `wifi.rssi`, `wifi.noise` | dBm | 1 | Wi-Fi signal and noise (macOS: `macos-helper` when active, else unprivileged CoreWLAN fallback, every 10 s; Linux `/proc/net/wireless`, first associated interface; Windows `wlanapi.dll` `wifi.rssi` every 10 s via location-free `wlan_intf_opcode_realtime_connection_quality`, `wlan_intf_opcode_rssi`, or signal-quality mapping) |
 | `wifi.rate` | Mb/s | 10 | Wi-Fi link rate (macOS: `macos-helper` when active, else unprivileged CoreWLAN fallback; Windows `wlanapi.dll` `ulTxRate`/`ulRxRate`, every 10 s) |
+| `wifi.cca` | % | 1 | macOS: Wi-Fi channel utilization / airtime busy % (`macos-helper` `wdutil info`, every 10 s; channel string in `wifi.channel` info key) |
 | `thermal` | | 1 | macOS thermal pressure (0 nominal .. 4) |
 | `x.<name>` | | 100 | custom metrics: the numbers in the files of `[custom] dir`, every 10 s (docs/METRICS.md, "Custom metrics") |
 | `cg.<label>.cpu` | % | 10 | Linux `[cgroups]`: cgroup v2 CPU usage (% of one core, from `cpu.stat`), sparse every `[cgroups] every` |
@@ -1275,4 +1279,17 @@ stdout, one line each way (never accepting device paths from stdin):
   where `health` is `1` (ok) or `0` (failing), `crit_hex` is the hexadecimal
   NVMe critical-warning byte (`0` on SATA), and missing fields are `-`;
 - `S\n` → same format, also probing rotational SATA drives;
+- it exits at EOF.
+
+## bedside-vcio helper protocol
+
+`bedside-vcio` (installed with `cap_dac_override=ep`) closes inherited
+descriptors, opens `/dev/vcio` read-only once, immediately drops all
+capabilities (`capset` to zero) and sets `PR_SET_NO_NEW_PRIVS`, and talks over
+its stdin and stdout, one line each way:
+
+- `v\n` → `v1 <core_mv|-> <pmic_mc|->\n`, where `core_mv` is the SoC core rail
+  voltage in millivolts (`measure_volts core`) and `pmic_mc` is the PMIC die
+  temperature in millidegrees Celsius (`measure_temp pmic`), or `-` when
+  unavailable;
 - it exits at EOF.

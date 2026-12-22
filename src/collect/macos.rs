@@ -50,6 +50,11 @@ struct Net {
     /// rx tx rxtot txtot
     ids: [u32; 4],
     prev: Option<[u64; 2]>,
+    /// rxpk txpk rxerr txerr rxdrop txdrop (ether/wifi only, 30 s averages)
+    detail: Option<[u32; 6]>,
+    prev_detail: Option<[u64; 6]>,
+    /// held 30 s error/drop rates (emitted between 30 s ticks, like Linux)
+    err_held: [Option<f64>; 4],
     seen: bool,
 }
 
@@ -58,7 +63,11 @@ struct Disk {
     obj: io_object_t,
     /// r w u
     ids: [u32; 3],
+    /// rio wio await (30 s averages)
+    io_ids: [u32; 3],
     prev: Option<[u64; 3]>,
+    /// [ops_r, ops_w, total_time_ns] at previous 30 s tick
+    prev_io: Option<[u64; 3]>,
     seen: bool,
 }
 
@@ -242,6 +251,8 @@ struct Keys {
     stats: Cf,
     bytes_r: Cf,
     bytes_w: Cf,
+    ops_r: Cf,
+    ops_w: Cf,
     time_r: Cf,
     time_w: Cf,
     bsd: Cf,
@@ -1223,6 +1234,7 @@ pub struct Mac {
     ifbuf: Vec<u8>,
     last_scan: u64,
     last_slow: u64,
+    last_rate: u64,
     last_procs: u64,
     oid_mpress: Option<d::SysctlOid>,
     oid_mpress_pct: Option<d::SysctlOid>,
@@ -1295,9 +1307,17 @@ pub struct Mac {
     /// (SMC F<n>Ac key, its key info) for each fan kept: n is the SMC index,
     /// which differs from the position once a fan is skipped
     fan_info: Vec<(u32, [u32; 2])>,
+    fan_tg_info: Vec<Option<(u32, [u32; 2])>>,
     fan_ids: Vec<u32>,
     fan_max: Vec<Option<f64>>,
     fan_last: Vec<Option<f64>>,
+    fan_tg_last: Vec<Option<f64>>,
+    /// Bluetooth / Apple wireless HID peripheral batteries (refreshed every 60 s)
+    bt_batts: Vec<(String, f64)>,
+    /// TCP stats (30 s averages, from helper `T` or direct sysctl)
+    tcp_ids: Option<[u32; 4]>,
+    tcp_prev: Option<d::TcpStats>,
+    tcp_retrans_held: Option<f64>,
     batt_w_id: Option<u32>,
     batt_w_last: Option<f64>,
     batt_pct_last: Option<f64>,
@@ -1328,6 +1348,9 @@ pub struct Mac {
     cw: Option<d::CoreWlan>,
     wifi_ids: Option<[u32; 3]>,
     wifi_last: [Option<f64>; 3],
+    wifi_cca_id: Option<u32>,
+    wifi_cca_last: Option<f64>,
+    wifi_channel: String,
     storage_health: super::storage_health::StorageHealth,
 }
 
@@ -1454,6 +1477,8 @@ impl Mac {
             stats: d::cfstr("Statistics"),
             bytes_r: d::cfstr("Bytes (Read)"),
             bytes_w: d::cfstr("Bytes (Write)"),
+            ops_r: d::cfstr("Operations (Read)"),
+            ops_w: d::cfstr("Operations (Write)"),
             time_r: d::cfstr("Total Time (Read)"),
             time_w: d::cfstr("Total Time (Write)"),
             bsd: d::cfstr("BSD Name"),
@@ -1487,6 +1512,7 @@ impl Mac {
             ifbuf: Vec::new(),
             last_scan: mono_ns(),
             last_slow: 0,
+            last_rate: 0,
             last_procs: 0,
             oid_mpress: d::SysctlOid::resolve(c"kern.memorystatus_vm_pressure_level"),
             oid_mpress_pct: d::SysctlOid::resolve(c"kern.memorystatus_level"),
@@ -1544,9 +1570,15 @@ impl Mac {
             sc_tried: false,
             sc: None,
             fan_info: Vec::new(),
+            fan_tg_info: Vec::new(),
             fan_ids: Vec::new(),
             fan_max: Vec::new(),
             fan_last: Vec::new(),
+            fan_tg_last: Vec::new(),
+            bt_batts: Vec::new(),
+            tcp_ids: None,
+            tcp_prev: None,
+            tcp_retrans_held: None,
             batt_w_id: None,
             batt_w_last: None,
             batt_pct_last: None,
@@ -1584,6 +1616,9 @@ impl Mac {
             cw: None,
             wifi_ids: None,
             wifi_last: [None; 3],
+            wifi_cca_id: None,
+            wifi_cca_last: None,
+            wifi_channel: String::new(),
             storage_health: super::storage_health::StorageHealth::default(),
         };
         let dvfs = read_dvfs_tables();
@@ -1840,10 +1875,11 @@ impl Mac {
         Some(Temps { h, _client: client, _services: services, list, mtr_cores })
     }
 
-    /// Discover interfaces and disks (startup and every 60 s).
+    /// Discover interfaces, disks, and Bluetooth HID peripherals (startup and every 60 s).
     fn scan(&mut self, reg: &mut Registry) {
         self.scan_nets(reg);
         self.scan_disks(reg);
+        self.bt_batts = d::read_bt_batteries();
     }
 
     fn scan_nets(&mut self, reg: &mut Registry) {
@@ -1909,7 +1945,8 @@ impl Mac {
             }
             vpns += usize::from(kind == "vpn");
             let ids = super::net_ids(reg, name);
-            self.nets.push(Net { name: name.to_owned(), kind, index, ids, prev: None, seen: true });
+            let detail = matches!(kind, "ether" | "wifi").then(|| super::parse::NET_DETAIL.map(|k| reg.add(&format!("n.{name}.{k}"), 100)));
+            self.nets.push(Net { name: name.to_owned(), kind, index, ids, prev: None, detail, prev_detail: None, err_held: [None; 4], seen: true });
         });
         if let Some(max) = full {
             self.truncate("interfaces", max);
@@ -1966,6 +2003,7 @@ impl Mac {
                     }
                     dk.obj = obj;
                     dk.prev = None;
+                    dk.prev_io = None;
                     dk.seen = true;
                 }
                 continue;
@@ -1981,7 +2019,8 @@ impl Mac {
                 continue;
             }
             let ids = super::disk_ids(reg, &nm);
-            self.disks.push(Disk { name: nm, obj, ids, prev: None, seen: true });
+            let io_ids = [("rio", 10), ("wio", 10), ("await", 100)].map(|(k, scale)| reg.add(&format!("d.{nm}.{k}"), scale));
+            self.disks.push(Disk { name: nm, obj, ids, io_ids, prev: None, prev_io: None, seen: true });
         }
         d::IOObjectRelease(iter);
         // Release handles for disconnected external disks so sample_disk skips them.
@@ -1990,6 +2029,7 @@ impl Mac {
                 d::IOObjectRelease(dk.obj);
                 dk.obj = 0;
                 dk.prev = None;
+                dk.prev_io = None;
             }
         }
     }
@@ -2006,14 +2046,14 @@ impl Mac {
         self.disk_stats(obj).is_some_and(|st| st[0] + st[1] > 0)
     }
 
-    fn disk_stats(&self, obj: io_object_t) -> Option<[u64; 3]> {
+    fn disk_stats(&self, obj: io_object_t) -> Option<[u64; 5]> {
         let p = d::io_property(obj, &self.k.stats)?;
         if d::type_of(p.ptr()) != d::CFDictionaryGetTypeID() {
             return None;
         }
         // SAFETY: p.ptr() is a verified CFDictionary.
         let get = |k: &Cf| unsafe { d::dict_i64_raw(p.ptr(), k) }.unwrap_or(0).max(0) as u64;
-        Some([get(&self.k.bytes_r), get(&self.k.bytes_w), get(&self.k.time_r) + get(&self.k.time_w)])
+        Some([get(&self.k.bytes_r), get(&self.k.bytes_w), get(&self.k.time_r) + get(&self.k.time_w), get(&self.k.ops_r), get(&self.k.ops_w)])
     }
 
     // ------------------------------------------------------------ sampling
@@ -2036,12 +2076,20 @@ impl Mac {
             s.set_f(self.id.load5, 100, la[1]);
             s.set_f(self.id.load15, 100, la[2]);
         }
+        let rate = if self.last_rate == 0 || now_ns.saturating_sub(self.last_rate) >= 30 * SEC {
+            let wide = if self.last_rate > 0 { (now_ns - self.last_rate) as f64 / 1e9 } else { 0.0 };
+            self.last_rate = now_ns;
+            Some(wide)
+        } else {
+            None
+        };
         self.prof.mark(1, &mut pt);
         self.sample_mem(s, dt);
         self.prof.mark(2, &mut pt);
-        self.sample_net(s, dt);
+        self.sample_net(s, dt, rate);
+        self.sample_tcp(reg, s, rate);
         self.prof.mark(3, &mut pt);
-        self.sample_disk(s, dt);
+        self.sample_disk(s, dt, rate);
         self.fs.sample(reg, s, now_ns);
         self.storage_health.sample_with(reg, s, now_ns, |_| d::read_nvme_smart().into_iter().map(|sh| (sh, false)).collect());
         self.prof.mark(4, &mut pt);
@@ -2110,6 +2158,9 @@ impl Mac {
             if let Some(v) = self.wifi_last[2] {
                 s.set_f(ids[2], 10, v);
             }
+        }
+        if let (Some(id), Some(cca)) = (self.wifi_cca_id, self.wifi_cca_last) {
+            s.set(id, cca.round() as i64);
         }
         if let Some(pct) = self.batt_pct_last {
             s.set_f(self.id.batt, 1, pct);
@@ -2275,13 +2326,13 @@ impl Mac {
         }
     }
 
-    fn sample_net(&mut self, s: &mut Sample, dt: f64) {
+    fn sample_net(&mut self, s: &mut Sample, dt: f64, rate: Option<f64>) {
         if self.nets.is_empty() {
             return;
         }
         // Query each tracked interface directly via IFMIB_IFDATA (180-byte
-        // struct ifmibdata with true 64-bit byte counters; ~23x faster than
-        // NET_RT_IFLIST2 and verifies interface name against index recycling).
+        // struct ifmibdata with true 64-bit byte, packet, error, and drop
+        // counters; ~23x faster than NET_RT_IFLIST2 and verifies interface name).
         let mut buf = [0u8; d::IFMIB_SIZE];
         for n in self.nets.iter_mut().filter(|n| n.seen) {
             let entry = match d::if_mib_for(n.index, &mut buf) {
@@ -2298,11 +2349,59 @@ impl Mac {
             };
             if let Some(e) = entry {
                 super::set_net(s, &n.ids, &mut n.prev, e.ibytes, e.obytes, dt);
+                if let Some(ids) = n.detail {
+                    if let Some(wide) = rate {
+                        let cur = [e.ipackets, e.opackets, e.ierrors, e.oerrors, e.iqdrops, 0];
+                        if let Some(p) = n.prev_detail.replace(cur)
+                            && wide > 0.0
+                        {
+                            for k in 0..6 {
+                                let v = slow_rate(cur[k].saturating_sub(p[k]), wide);
+                                if k < 2 {
+                                    s.set_f(ids[k], 100, v);
+                                } else {
+                                    n.err_held[k - 2] = Some(v);
+                                }
+                            }
+                        }
+                    }
+                    for k in 0..4 {
+                        if let Some(v) = n.err_held[k] {
+                            s.set_f(ids[k + 2], 100, v);
+                        }
+                    }
+                }
             }
         }
     }
 
-    fn sample_disk(&mut self, s: &mut Sample, dt: f64) {
+    fn sample_tcp(&mut self, reg: &mut Registry, s: &mut Sample, rate: Option<f64>) {
+        if let Some(wide) = rate {
+            let cur = self
+                .wifi
+                .latest_tcp()
+                .map(|t| d::TcpStats { estab: t.estab, retrans: t.retrans, active: t.active, passive: t.passive })
+                .or_else(d::read_tcp_stats);
+            if let Some(t) = cur {
+                let ids = *self
+                    .tcp_ids
+                    .get_or_insert_with(|| [reg.add("tcp.estab", 1), reg.add("tcp.retrans", 100), reg.add("tcp.active", 100), reg.add("tcp.passive", 100)]);
+                s.set(ids[0], t.estab as i64);
+                if let Some(p) = self.tcp_prev.replace(t)
+                    && wide > 0.0
+                {
+                    self.tcp_retrans_held = Some(slow_rate(t.retrans.saturating_sub(p.retrans), wide));
+                    s.set_f(ids[2], 100, slow_rate(t.active.saturating_sub(p.active), wide));
+                    s.set_f(ids[3], 100, slow_rate(t.passive.saturating_sub(p.passive), wide));
+                }
+            }
+        }
+        if let (Some(ids), Some(r)) = (self.tcp_ids, self.tcp_retrans_held) {
+            s.set_f(ids[1], 100, r);
+        }
+    }
+
+    fn sample_disk(&mut self, s: &mut Sample, dt: f64, rate: Option<f64>) {
         for i in 0..self.disks.len() {
             let obj = self.disks[i].obj;
             if obj == 0 {
@@ -2317,7 +2416,18 @@ impl Mac {
                 s.set_f(dk.ids[1], 1, kib_per_s(cur[1].saturating_sub(p[1]), dt));
                 s.set_f(dk.ids[2], 1, (cur[2].saturating_sub(p[2]) as f64 / 1e7 / dt).min(100.0));
             }
-            dk.prev = Some(cur);
+            dk.prev = Some([cur[0], cur[1], cur[2]]);
+            if let Some(wide) = rate
+                && let Some(p) = dk.prev_io.replace([cur[3], cur[4], cur[2]])
+                && wide > 0.0
+            {
+                let (rio, wio, await_ms) = disk_io_since([cur[3], cur[4], cur[2]], p, wide);
+                s.set_f(dk.io_ids[0], 10, rio);
+                s.set_f(dk.io_ids[1], 10, wio);
+                if let Some(ms) = await_ms {
+                    s.set_f(dk.io_ids[2], 100, ms);
+                }
+            }
         }
     }
 
@@ -2441,7 +2551,7 @@ impl Mac {
         self.smc = Some(sm);
     }
 
-    /// Fans from the SMC: F<n>Ac (actual rpm), F<n>Mx (limit).
+    /// Fans from the SMC: F<n>Ac (actual rpm), F<n>Tg (target rpm), F<n>Mx (limit).
     fn init_fans(&mut self, reg: &mut Registry) {
         let Some(sm) = &self.smc else { return };
         let mut n = 0usize;
@@ -2456,10 +2566,13 @@ impl Mac {
             }
             let k = self.fan_ids.len();
             self.fan_info.push((key, inf));
+            let tk = fan_key(i, b"Tg");
+            self.fan_tg_info.push(sm.key_info(tk).filter(|&ti| d::Smc::numeric_type(ti)).map(|ti| (tk, ti)));
             self.fan_ids.push(reg.add(&format!("fan.{k}"), 1));
             let mk = fan_key(i, b"Mx");
             self.fan_max.push(sm.key_info(mk).and_then(|li| sm.read_value(mk, li)));
             self.fan_last.push(None);
+            self.fan_tg_last.push(None);
         }
     }
 
@@ -2468,6 +2581,7 @@ impl Mac {
         for k in 0..self.fan_ids.len() {
             let (key, inf) = self.fan_info[k];
             self.fan_last[k] = sm.read_value(key, inf).filter(|x| (0.0..30000.0).contains(x));
+            self.fan_tg_last[k] = self.fan_tg_info[k].and_then(|(tk, ti)| sm.read_value(tk, ti)).filter(|x| (0.0..30000.0).contains(x));
         }
     }
 
@@ -2657,9 +2771,15 @@ impl Mac {
         }
         for k in 0..self.fan_ids.len() {
             write_row(out, "fans", &format!("Fan {}", k + 1), "rpm", self.fan_last[k], self.fan_max[k]);
+            if let Some(tg) = self.fan_tg_last[k] {
+                write_row(out, "fans", &format!("Fan {} Target", k + 1), "rpm", Some(tg), self.fan_max[k]);
+            }
         }
         if let Some(b) = self.battery(s) {
             b.write(out);
+        }
+        for (name, pct) in &self.bt_batts {
+            write_row(out, "battery", name, "%", Some(*pct), None);
         }
         self.storage_health.write_sensors(out);
     }
@@ -2828,12 +2948,19 @@ impl Mac {
         let cw_w = if need_fallback { self.read_corewlan_wifi() } else { None };
         let Some(w) = resolve_wifi(helper_w.as_ref(), cw_w.as_ref()) else {
             self.wifi_last = [None; 3];
+            self.wifi_cca_last = None;
+            self.wifi_channel.clear();
             return;
         };
         if self.wifi_ids.is_none() {
             self.wifi_ids = Some([reg.add("wifi.rssi", 1), reg.add("wifi.noise", 1), reg.add("wifi.rate", 10)]);
         }
         self.wifi_last = [w.rssi.map(f64::from), w.noise.map(f64::from), w.tx_rate];
+        self.wifi_cca_last = w.cca.filter(|&c| (0..=100).contains(&c)).map(f64::from);
+        if self.wifi_cca_last.is_some() && self.wifi_cca_id.is_none() {
+            self.wifi_cca_id = Some(reg.add("wifi.cca", 1));
+        }
+        self.wifi_channel = w.channel;
     }
 
     fn read_temps(&mut self) {
@@ -2973,7 +3100,10 @@ impl Mac {
                 let _ = writeln!(out, "fan.{k}.max={:.0}", x);
             }
         }
-        if self.smc.is_some() || self.has_batt || self.storage_health.has_sensors() {
+        if !self.wifi_channel.is_empty() {
+            let _ = writeln!(out, "wifi.channel={}", self.wifi_channel);
+        }
+        if self.smc.is_some() || self.has_batt || !self.bt_batts.is_empty() || self.storage_health.has_sensors() {
             out.push_str("sensors=1\n");
         }
         if self.wifi.is_active() || self.helper_power.is_active() || crate::macos_helper::probe_default() {
@@ -3012,6 +3142,26 @@ fn telemetry_watts(mw: Option<i64>) -> Option<f64> {
 /// `1 uWh / 1 s = 3.6 mW = 0.0036 W`.
 fn telemetry_uwh_watts(uwh: Option<i64>) -> Option<f64> {
     uwh.filter(|&v| v > 0).map(|v| v as f64 * 0.0036).filter(|&w| w < 500.0)
+}
+
+/// Slow 30 s per-second rate (packets, errors, drops, TCP opens/retransmits),
+/// matching Linux's `slow_rate` rounding so quiet values keep 2 decimals while
+/// busy values compress to 2 significant digits.
+fn slow_rate(delta: u64, dt: f64) -> f64 {
+    let v = delta as f64 / dt;
+    if v < 10.0 { v } else { sig(v, 2) }
+}
+
+/// Disk read IOPS, write IOPS, and mean I/O latency (ms) over `dt` seconds
+/// from `[ops_r, ops_w, total_time_ns]` deltas.
+fn disk_io_since(cur: [u64; 3], prev: [u64; 3], dt: f64) -> (f64, f64, Option<f64>) {
+    let dr = cur[0].saturating_sub(prev[0]);
+    let dw = cur[1].saturating_sub(prev[1]);
+    let dt_ns = cur[2].saturating_sub(prev[2]);
+    let ops = dr.saturating_add(dw);
+    let two = |v: f64| if v < 10.0 { v } else { sig(v, 2) };
+    let await_ms = (ops > 0).then(|| two(dt_ns as f64 / 1e6 / ops as f64));
+    (two(dr as f64 / dt), two(dw as f64 / dt), await_ms)
 }
 
 /// Merge Apple Silicon power rails (`[cpu, gpu, ane, dram]` in watts) with
@@ -4116,6 +4266,51 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(merge_power_rails(&m1_delta, 4.0, Some(&helper)), [Some(1.0), Some(0.5), Some(0.1), Some(0.4)]);
+    }
+
+    #[test]
+    fn disk_iops_ifmib_packets_and_tcp_parsers() {
+        // Disk IOPS + latency math (ns -> ms)
+        let (rio, wio, await_ms) = disk_io_since([300, 600, 300_000_000], [150, 300, 150_000_000], 30.0);
+        assert!((rio - 5.0).abs() < 1e-9);
+        assert!((wio - 10.0).abs() < 1e-9);
+        // 150 ms across 450 ops -> 0.3333 ms
+        assert!((await_ms.unwrap() - (150.0 / 450.0)).abs() < 1e-9);
+        assert_eq!(disk_io_since([10, 20, 0], [10, 20, 0], 30.0), (0.0, 0.0, None));
+        assert!((slow_rate(15, 30.0) - 0.5).abs() < 1e-9);
+        assert_eq!(slow_rate(3750, 30.0), 130.0); // 125 -> 2 sig figs
+
+        // IFMIB packet/error/drop offsets inside 180-byte struct ifmibdata
+        let mut rec = [0u8; d::IFMIB_SIZE];
+        rec[..3].copy_from_slice(b"en1");
+        rec[20..24].copy_from_slice(&1u32.to_le_bytes());
+        rec[76..84].copy_from_slice(&1000u64.to_le_bytes()); // ipackets
+        rec[84..92].copy_from_slice(&2u64.to_le_bytes()); // ierrors
+        rec[92..100].copy_from_slice(&2000u64.to_le_bytes()); // opackets
+        rec[100..108].copy_from_slice(&3u64.to_le_bytes()); // oerrors
+        rec[116..124].copy_from_slice(&500_000u64.to_le_bytes()); // ibytes
+        rec[124..132].copy_from_slice(&600_000u64.to_le_bytes()); // obytes
+        rec[148..156].copy_from_slice(&4u64.to_le_bytes()); // iqdrops
+        let e = d::parse_ifmib_record(&rec).expect("parsed ifmib");
+        assert_eq!((e.ipackets, e.opackets, e.ierrors, e.oerrors, e.iqdrops), (1000, 2000, 2, 3, 4));
+
+        // tcpstat parser
+        let mut ts = [0u8; 912];
+        ts[0..4].copy_from_slice(&939u32.to_le_bytes());
+        ts[4..8].copy_from_slice(&827u32.to_le_bytes());
+        ts[72..76].copy_from_slice(&613u32.to_le_bytes());
+        assert_eq!(d::parse_tcpstat_bytes(&ts), Some((613, 939, 827)));
+
+        // pcblist parser (24-byte header + two 524-byte xtcpcb records + 24-byte trailer)
+        let mut pcb = vec![0u8; 24 + 524 * 2 + 24];
+        pcb[0..4].copy_from_slice(&24u32.to_le_bytes());
+        pcb[24..28].copy_from_slice(&524u32.to_le_bytes());
+        pcb[24 + 244..24 + 248].copy_from_slice(&4i32.to_le_bytes()); // ESTABLISHED
+        pcb[548..552].copy_from_slice(&524u32.to_le_bytes());
+        pcb[548 + 244..548 + 248].copy_from_slice(&1i32.to_le_bytes()); // LISTEN
+        pcb[1072..1076].copy_from_slice(&24u32.to_le_bytes());
+        assert_eq!(d::parse_pcblist_established(&pcb), Some(1));
+        assert_eq!(d::parse_pcblist_established(&[0u8; 48]), None);
     }
 
     /// CPU per call of the parts sampled on the collector's tick:
