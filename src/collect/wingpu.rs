@@ -24,6 +24,7 @@ pub(crate) const DXGI_ADAPTER_FLAG_REMOTE: u32 = 1;
 pub(crate) const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
 
 pub(crate) const D3DKMT_QUERYSTATISTICS_ADAPTER: u32 = 0;
+pub(crate) const D3DKMT_QUERYSTATISTICS_PROCESS: u32 = 1;
 pub(crate) const D3DKMT_QUERYSTATISTICS_SEGMENT: u32 = 3;
 pub(crate) const D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT: u32 = 4;
 pub(crate) const D3DKMT_QUERYSTATISTICS_NODE: u32 = 5;
@@ -838,27 +839,58 @@ mod imp {
             any.then_some(totals)
         }
 
-        /// Read cumulative `RunningTime` (100ns) for each engine node of an adapter.
+        /// Probe engine nodes once at startup and return a bitmask of valid nodes
+        /// (`1u64 << node`). Returns `0` only if `node_count == 0` or every node
+        /// query fails (callers treat `0` as "all `0..node_count`" so recovery works).
+        fn probe_nodes(&self, luid: Luid, node_count: u32) -> u64 {
+            let mut mask = 0u64;
+            let mut qs = D3dkmtQueryStatistics::new(D3DKMT_QUERYSTATISTICS_NODE, luid, 0);
+            for node in 0..node_count.min(MAX_NODES) {
+                qs.query_id = node;
+                qs.query_result[..2].fill(0);
+                // SAFETY: qs has exact Windows SDK size 0x328.
+                if unsafe { (self.query_statistics)(&mut qs) } == 0 {
+                    mask |= 1u64 << node;
+                }
+            }
+            mask
+        }
+
+        /// Read cumulative `RunningTime` (100ns) for each valid engine node of
+        /// an adapter, keeping indices aligned to `0..node_count` so
+        /// `encode_mask` / `decode_mask` bit positions stay exact.
         /// Failed per-node queries record `None` instead of `0` so recovery never
         /// produces a bogus spike against a zero baseline.
-        fn query_nodes(&self, luid: Luid, node_count: u32, out: &mut Vec<Option<i64>>) -> bool {
+        fn query_nodes(&self, luid: Luid, node_count: u32, valid_node_mask: u64, out: &mut Vec<Option<i64>>) -> bool {
             out.clear();
-            if node_count == 0 {
+            let count = node_count.min(MAX_NODES);
+            if count == 0 {
                 return false;
             }
+            out.resize(count as usize, None);
+            let mut mask = if valid_node_mask != 0 {
+                valid_node_mask
+            } else if count >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << count) - 1
+            };
             let mut any = false;
             let mut qs = D3dkmtQueryStatistics::new(D3DKMT_QUERYSTATISTICS_NODE, luid, 0);
-            for node in 0..node_count {
+            while mask != 0 {
+                let node = mask.trailing_zeros();
+                mask &= mask - 1;
+                if node >= count {
+                    break;
+                }
                 qs.query_id = node;
                 qs.query_result[..2].fill(0);
                 // SAFETY: qs has exact Windows SDK size 0x328.
                 if unsafe { (self.query_statistics)(&mut qs) } == 0 {
                     // SAFETY: D3dkmtNodeInfoHead fits inside query_result[..2].
                     let head = unsafe { std::ptr::read_unaligned(qs.query_result.as_ptr().cast::<D3dkmtNodeInfoHead>()) };
-                    out.push(Some(head.running_time));
+                    out[node as usize] = Some(head.running_time);
                     any = true;
-                } else {
-                    out.push(None);
                 }
             }
             any
@@ -886,6 +918,7 @@ mod imp {
         is_integrated: bool,
         segment_mask: u64,
         node_count: u32,
+        valid_node_mask: u64,
         encode_mask: u64,
         decode_mask: u64,
         mem_used: Option<u64>,
@@ -987,6 +1020,7 @@ mod imp {
                 let shared_total = desc.shared_system_memory as u64;
                 let is_integrated = is_integrated_adapter(dedicated_total, shared_total, adapter_type);
                 let (nb_segments, node_count) = wg.d3dkmt.and_then(|d| d.query_adapter_counts(desc.adapter_luid)).unwrap_or((0, 0));
+                let valid_node_mask = wg.d3dkmt.map_or(0, |d| d.probe_nodes(desc.adapter_luid, node_count));
                 let (encode_mask, decode_mask) = wg.d3dkmt.map_or((0, 0), |d| d.query_node_engine_masks(desc.adapter_luid, node_count));
                 let (initial_segs, valid_mask, aperture_mask) = wg.d3dkmt.map_or((None, 0, 0), |d| d.probe_segments(desc.adapter_luid, nb_segments));
                 let segment_mask = select_segment_mask(dedicated_total, is_integrated, nb_segments, valid_mask, aperture_mask);
@@ -1000,6 +1034,7 @@ mod imp {
                     is_integrated,
                     segment_mask,
                     node_count,
+                    valid_node_mask,
                     encode_mask,
                     decode_mask,
                     mem_used,
@@ -1058,7 +1093,7 @@ mod imp {
             let mut enc = None;
             let mut dec = None;
             if let Some(d) = d3dkmt
-                && d.query_nodes(ad.luid, ad.node_count, &mut ad.cur_nodes)
+                && d.query_nodes(ad.luid, ad.node_count, ad.valid_node_mask, &mut ad.cur_nodes)
             {
                 (ad.answered, ad.lost) = (true, false);
                 util = node_utilization_pct(&ad.prev_nodes, &ad.cur_nodes, dt_s);
@@ -1074,13 +1109,11 @@ mod imp {
             GenericGpuStats { util, mem_used: ad.mem_used, mem_total: ad.mem_total, enc, dec }
         }
 
-        /// Query cumulative WDDM `(running_time_100ns, committed_bytes)` for a
-        /// single process across all generic GPUs. Called on demand by the
-        /// process scanner (never on the 1 Hz collector tick).
-        pub(crate) fn query_proc_stats(&self, pid: u32) -> Option<(i64, u64)> {
+        /// Query cumulative WDDM `(running_time_100ns, committed_bytes)` using
+        /// an already-opened process handle (`PROCESS_QUERY_INFORMATION`).
+        pub(crate) fn query_proc_stats_handle(&self, proc_h: crate::win::ffi::HANDLE) -> Option<(i64, u64)> {
             let d = self.d3dkmt?;
-            let proc_h = crate::win::Handle::process(pid, crate::win::ffi::PROCESS_QUERY_INFORMATION)?;
-            query_adapters_proc_stats(d, proc_h.0, &self.adapters)
+            query_adapters_proc_stats(d, proc_h, &self.adapters)
         }
     }
 
@@ -1089,9 +1122,26 @@ mod imp {
         let mut total_mem = 0u64;
         let mut any = false;
         for ad in adapters {
+            // Fast 1-syscall pre-check: skip per-node and per-segment ioctls
+            // completely for processes with no WDDM device/context on `ad`.
+            let mut qp = D3dkmtQueryStatistics::new(D3DKMT_QUERYSTATISTICS_PROCESS, ad.luid, 0);
+            qp.h_process = proc_h;
+            // SAFETY: qp has exact SDK size 0x328 and valid process handle.
+            if unsafe { (d.query_statistics)(&mut qp) } != 0 {
+                continue;
+            }
+            let mut nmask = if ad.valid_node_mask != 0 {
+                ad.valid_node_mask
+            } else if ad.node_count >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << ad.node_count) - 1
+            };
             let mut qn = D3dkmtQueryStatistics::new(D3DKMT_QUERYSTATISTICS_PROCESS_NODE, ad.luid, 0);
             qn.h_process = proc_h;
-            for node in 0..ad.node_count {
+            while nmask != 0 {
+                let node = nmask.trailing_zeros();
+                nmask &= nmask - 1;
                 qn.query_id = node;
                 qn.query_result[0] = 0;
                 // SAFETY: qn has exact SDK size 0x328 and valid process handle.
@@ -1306,6 +1356,7 @@ mod imp {
                 unsafe { FreeLibrary(gdi32_lib) };
                 return None;
             }
+            let valid_node_mask = d3dkmt.probe_nodes(luid, node_count);
             let (initial_segs, valid_mask, aperture_mask) = d3dkmt.probe_segments(luid, nb_segments);
             let segment_mask = select_segment_mask(dedicated_total, true, nb_segments, valid_mask, aperture_mask);
             let (mem_used, mem_total) = resolve_vram(dedicated_total, shared_total, true, initial_segs);
@@ -1319,6 +1370,7 @@ mod imp {
                     is_integrated: true,
                     segment_mask,
                     node_count,
+                    valid_node_mask,
                     encode_mask: 0,
                     decode_mask: 0,
                     mem_used,
@@ -1346,7 +1398,7 @@ mod imp {
                 ad.mem_total = mem_total;
             }
             let mut util = None;
-            if self.d3dkmt.query_nodes(ad.luid, ad.node_count, &mut ad.cur_nodes) {
+            if self.d3dkmt.query_nodes(ad.luid, ad.node_count, ad.valid_node_mask, &mut ad.cur_nodes) {
                 (ad.answered, ad.lost) = (true, false);
                 util = node_utilization_pct(&ad.prev_nodes, &ad.cur_nodes, dt_s);
                 std::mem::swap(&mut ad.prev_nodes, &mut ad.cur_nodes);
@@ -1357,11 +1409,10 @@ mod imp {
             GenericGpuStats { util, mem_used: ad.mem_used, mem_total: ad.mem_total, enc: None, dec: None }
         }
 
-        /// Query cumulative WDDM `(running_time_100ns, committed_bytes)` for a
-        /// single process on the hardware NPU adapter.
-        pub(crate) fn query_proc_stats(&self, pid: u32) -> Option<(i64, u64)> {
-            let proc_h = crate::win::Handle::process(pid, crate::win::ffi::PROCESS_QUERY_INFORMATION)?;
-            query_adapters_proc_stats(self.d3dkmt, proc_h.0, std::slice::from_ref(&self.ad))
+        /// Query cumulative WDDM `(running_time_100ns, committed_bytes)` using
+        /// an already-opened process handle (`PROCESS_QUERY_INFORMATION`).
+        pub(crate) fn query_proc_stats_handle(&self, proc_h: crate::win::ffi::HANDLE) -> Option<(i64, u64)> {
+            query_adapters_proc_stats(self.d3dkmt, proc_h, std::slice::from_ref(&self.ad))
         }
     }
 }

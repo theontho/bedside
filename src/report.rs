@@ -1825,12 +1825,9 @@ pub fn marks(cfg: &Config, host: Option<&str>, since: Option<&str>, until: Optio
         proto::marks::request_frame(&mut b, start, end);
         cn.send(&b)?;
         proto::marks::parse(&cn.await_frame(resp::MARKS, proto::ms(5000))?)?.marks
-    } else if host.is_some() {
-        elog!("the collector's copy of a host has no marks");
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "NoDaemon"));
     } else {
         src.files_readable()?;
-        match crate::marks::read(&cfg.data_dir.join(crate::marks::FILE)) {
+        match crate::marks::read(&src.root.join(crate::marks::FILE)) {
             Ok((l, _)) => l.into_iter().filter(|m| m.overlaps(start, end)).collect(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),
@@ -1921,12 +1918,9 @@ fn fetch_top_procs<'a>(cfg: &'a Config, host: Option<&'a str>, start: i64, end: 
         proto::top_procs::request_frame(&mut b, start, end);
         cn.send(&b)?;
         proto::top_procs::parse(&cn.await_frame(resp::TOP_PROCS, proto::ms(10_000))?)?.snapshots
-    } else if host.is_some() {
-        elog!("the collector's copy of a host has no recorded top processes");
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "NoDaemon"));
     } else {
         src.files_readable()?;
-        crate::top_procs::query_dir(&cfg.data_dir.join(crate::top_procs::DIR), start, end)?
+        crate::top_procs::query_dir(&src.root.join(crate::top_procs::DIR), start, end)?
     };
     Ok((src, snaps))
 }

@@ -1019,7 +1019,10 @@ fn interval_text(cfg: &Config) -> String {
 
 pub fn main(cfg: &Config) -> io::Result<()> {
     #[cfg(windows)]
-    crate::win::service::stop_on_event(&crate::service::stop_event_name(&cfg.socket));
+    {
+        crate::win::enable_efficiency_mode();
+        crate::win::service::stop_on_event(&crate::service::stop_event_name(&cfg.socket));
+    }
     run_with_ready(cfg, || {})
 }
 

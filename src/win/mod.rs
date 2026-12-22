@@ -61,15 +61,13 @@ pub fn thread_cpu_ns() -> u64 {
 }
 
 /// CPU time of this process, in cycles converted as for `thread_cpu_ns`.
-/// Off x86_64 nothing says how fast the cycle counter ticks: there it is the
-/// process times, which move in whole clock ticks (15.6 ms).
+/// Falls back to `GetProcessTimes` (15.6 ms ticks) only if `QueryProcessCycleTime` fails.
 pub fn process_cpu_ns() -> u64 {
-    if !cfg!(target_arch = "x86_64") {
-        return (rusage().0 as u64).saturating_mul(1000);
-    }
     let mut c = 0u64;
     // SAFETY: the pseudo-handle and an out-pointer.
-    unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut c) };
+    if unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut c) } == 0 {
+        return (rusage().0 as u64).saturating_mul(1000);
+    }
     cycles_to_ns(c)
 }
 
@@ -273,6 +271,39 @@ pub fn read_acpi_tables() -> Vec<Vec<u8>> {
         }
     }
     out
+}
+
+/// Opt this background process into Windows 11 Efficiency Mode (EcoQoS) so
+/// hybrid x86 and ARM64 (Snapdragon X / X2) schedulers keep periodic 1 Hz
+/// ticks on efficiency cores instead of waking Prime/Performance cores.
+/// Silently ignored on older Windows builds that lack `SetProcessInformation`
+/// or `ProcessPowerThrottling`.
+pub fn enable_efficiency_mode() {
+    type FnSetProcessInformation = unsafe extern "system" fn(HANDLE, u32, *mut std::ffi::c_void, u32) -> BOOL;
+    let k32 = wide("kernel32.dll");
+    // SAFETY: kernel32 is permanently loaded in every Win32 process.
+    let m = unsafe { GetModuleHandleW(k32.as_ptr()) };
+    if m.is_null() {
+        return;
+    }
+    // SAFETY: SetProcessInformation matches processthreadsapi.h.
+    let Some(f) = (unsafe { crate::sys::dlsym::<FnSetProcessInformation>(m, c"SetProcessInformation") }) else {
+        return;
+    };
+    let mut state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    };
+    // SAFETY: pseudo-handle and valid PROCESS_POWER_THROTTLING_STATE struct.
+    unsafe {
+        let _ = f(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&mut state as *mut PROCESS_POWER_THROTTLING_STATE).cast(),
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
 }
 
 /// An owned kernel handle (a process, token, file, event or pipe), closed on Drop.

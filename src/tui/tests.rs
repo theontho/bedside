@@ -1563,8 +1563,8 @@ fn the_zoomed_window_says_when_its_data_starts() {
     st.z.n = 100;
     st.z.start = 1_790_000_000;
     st.z.end = st.z.start + 365 * 86400;
-    for i in 0..100 {
-        st.z.cpu[i] = if i < 90 { f32::NAN } else { 10.0 };
+    for (i, slot) in st.z.cpu.iter_mut().enumerate().take(100) {
+        *slot = if i < 90 { f32::NAN } else { 10.0 };
     }
     // an older daemon: the window's first bucket with data
     let first = st.z.start + (st.z.end - st.z.start) * 90 / 100;

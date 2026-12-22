@@ -984,6 +984,7 @@ fn cpu_stat_src<'a>(st: &'a State, which: btheme::CpuStat) -> BSrc<'a> {
         btheme::CpuStat::System => track(st, "cpu.sys"),
         btheme::CpuStat::Nice => track(st, "cpu.nice"),
         btheme::CpuStat::Iowait => track(st, "cpu.iow"),
+        btheme::CpuStat::Irq => track(st, "cpu.irq"),
     }
 }
 
@@ -994,6 +995,7 @@ fn cpu_stat_short(which: btheme::CpuStat) -> &'static str {
         btheme::CpuStat::System => "sys",
         btheme::CpuStat::Nice => "nice",
         btheme::CpuStat::Iowait => "iow",
+        btheme::CpuStat::Irq => "irq",
     }
 }
 
@@ -1062,6 +1064,7 @@ fn cpu_graph_body(st: &State, s: &mut Screen, box_r: Rect, g: Reg, ng: usize, le
                 btheme::CpuLower::System => btheme::CpuStat::System,
                 btheme::CpuLower::Nice => btheme::CpuStat::Nice,
                 btheme::CpuLower::Iowait => btheme::CpuStat::Iowait,
+                btheme::CpuLower::Irq => btheme::CpuStat::Irq,
                 _ => btheme::CpuStat::Total,
             };
             let dn_src = cpu_stat_src(st, dn_stat);
@@ -1475,13 +1478,13 @@ fn pressure_line(st: &State, s: &mut Screen, g: Reg, right: bool) -> bool {
     true
 }
 
-/// The CPU time split: "usr 5%  sys 22%  nice 63%  iow 1%" (what the
-/// graph's `user`, `system`, `nice` and `iowait` choices draw). Empty
+/// The CPU time split: "usr 5%  sys 22%  nice 63%  iow 1%  irq 1%" (what the
+/// graph's `user`, `system`, `nice`, `iowait` and `irq` choices draw). Empty
 /// without the split.
 pub(super) fn split_parts(st: &State, cx: &Ctx) -> Vec<Part> {
     let d = &st.dir;
     let mut parts: Vec<Part> = Vec::new();
-    for (name, key) in [("usr", "cpu.usr"), ("sys", "cpu.sys"), ("nice", "cpu.nice"), ("iow", "cpu.iow")] {
+    for (name, key) in [("usr", "cpu.usr"), ("sys", "cpu.sys"), ("nice", "cpu.nice"), ("iow", "cpu.iow"), ("irq", "cpu.irq")] {
         if let Some(v) = d.get(key) {
             parts.push((sf!(40, "{name} {v:.0}%"), cx.pct_style(Some(v))));
         }

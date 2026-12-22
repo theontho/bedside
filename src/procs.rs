@@ -1554,8 +1554,11 @@ impl Scanner {
                 continue;
             }
             let pid = p.pid as u32;
-            let gs = gpu.and_then(|g| g.query_proc_stats(pid));
-            let ns = npu.and_then(|n| n.query_proc_stats(pid));
+            let Some(proc_h) = crate::win::Handle::process(pid, crate::win::ffi::PROCESS_QUERY_INFORMATION) else {
+                continue;
+            };
+            let gs = gpu.and_then(|g| g.query_proc_stats_handle(proc_h.0));
+            let ns = npu.and_then(|n| n.query_proc_stats_handle(proc_h.0));
             let (cur_rt, cur_mem) = match (gs, ns) {
                 (Some((gr, gm)), Some((nr, nm))) => (gr.saturating_add(nr), gm.saturating_add(nm)),
                 (Some(x), None) | (None, Some(x)) => x,

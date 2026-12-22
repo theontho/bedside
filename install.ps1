@@ -36,6 +36,12 @@
     With -Service, register and start the headless Windows Service (LocalSystem,
     runs at boot before login; requires an elevated Administrator shell).
 
+.PARAMETER Helper
+    Register and start the optional read-only LocalSystem PerfLib V2 helper
+    service (`bedside-helper`) so per-user S4U/SSH daemons can read Energy Meter
+    power rails, ACPI thermal zones, and Actual Frequency (requires an elevated
+    Administrator shell; installs under Program Files by default).
+
 .PARAMETER NoPath
     Do not add PREFIX\bin to the User PATH environment variable.
 
@@ -56,6 +62,7 @@ param(
     [switch]$FromSource,
     [switch]$Service,
     [switch]$System,
+    [switch]$Helper,
     [switch]$NoPath,
     [switch]$Help
 )
@@ -67,7 +74,7 @@ if ($Help) {
     if ($MyInvocation.MyCommand.Path) {
         Get-Help $MyInvocation.MyCommand.Path -Detailed
     } else {
-        Write-Host "usage: install.ps1 [-Version VERSION] [-Prefix DIR] [-Lite] [-FromSource] [-Service [-System]] [-NoPath] [-Help]"
+        Write-Host "usage: install.ps1 [-Version VERSION] [-Prefix DIR] [-Lite] [-FromSource] [-Service [-System]] [-Helper] [-NoPath] [-Help]"
     }
     exit 0
 }
@@ -76,12 +83,14 @@ if ($System -and -not $Service) {
     throw "-System requires -Service (use: .\install.ps1 -Service -System)"
 }
 
-# -System writes to Program Files, the Machine PATH and the service manager:
-# say so before the download or the build, not after it.
-if ($System) {
+$NeedsElevation = $System -or $Helper
+
+# -System / -Helper write to Program Files, the Machine PATH and the service
+# manager: say so before the download or the build, not after it.
+if ($NeedsElevation) {
     $principal = New-Object System.Security.Principal.WindowsPrincipal([System.Security.Principal.WindowsIdentity]::GetCurrent())
     if (-not $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) {
-        throw "-System needs an elevated shell: right-click PowerShell or Terminal, 'Run as administrator', and run install.ps1 again."
+        throw "-System and -Helper need an elevated shell: right-click PowerShell or Terminal, 'Run as administrator', and run install.ps1 again."
     }
 }
 
@@ -249,7 +258,7 @@ function Stop-NamedWinService {
 }
 
 function Stop-RunningServiceIfNeeded {
-    param([switch]$UseSystem)
+    param([switch]$UseSystem, [switch]$UseHelper)
     $restartedHelper = $false
     if ($UseSystem) {
         $null = Stop-NamedWinService -Name "bedside"
@@ -257,12 +266,15 @@ function Stop-RunningServiceIfNeeded {
     } else {
         & schtasks.exe /End /TN bedside *> $null
         Start-Sleep -Milliseconds 300
+        if ($UseHelper) {
+            $restartedHelper = Stop-NamedWinService -Name "bedside-helper"
+        }
     }
     return $restartedHelper
 }
 
 if (-not $Prefix) {
-    if ($System) {
+    if ($NeedsElevation) {
         $progFiles = $env:ProgramFiles
         if (-not $progFiles) {
             $progFiles = "C:\Program Files"
@@ -275,7 +287,7 @@ if (-not $Prefix) {
         }
         $Prefix = Join-Path $localAppData "bedside"
     }
-} elseif ($System) {
+} elseif ($NeedsElevation) {
     Assert-SafeSystemPrefix -PathToCheck $Prefix
 }
 
@@ -352,8 +364,8 @@ try {
     New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
 
     $restartHelper = $false
-    if ($Service -and (Test-Path $DestExe)) {
-        $restartHelper = Stop-RunningServiceIfNeeded -UseSystem:$System
+    if (($Service -or $Helper) -and (Test-Path $DestExe)) {
+        $restartHelper = Stop-RunningServiceIfNeeded -UseSystem:$System -UseHelper:$Helper
     }
 
     $stagedExe = "$DestExe.new"
@@ -373,7 +385,7 @@ try {
     Write-Host "installed $DestExe"
 
     if (-not $NoPath) {
-        $pathScope = if ($System) { "Machine" } else { "User" }
+        $pathScope = if ($NeedsElevation) { "Machine" } else { "User" }
         Add-ToPath -Dir $BinDir -Scope $pathScope
     }
 
@@ -392,7 +404,12 @@ try {
             throw "$DestExe $($svcArgs -join ' ') failed with exit code $LASTEXITCODE"
         }
     }
-    if ($restartHelper) {
+    if ($Helper) {
+        & $DestExe service enable --helper
+        if ($LASTEXITCODE -ne 0) {
+            throw "$DestExe service enable --helper failed with exit code $LASTEXITCODE"
+        }
+    } elseif ($restartHelper) {
         & sc.exe start bedside-helper *> $null
     }
 } finally {

@@ -84,7 +84,7 @@ fn parse(mut data: &[u8], order: &[Counter], name: &mut String, mut read: impl F
                 _ => continue,
             };
             name.clear();
-            let words = inst[8..].chunks_exact(2).map(|w| u16::from_le_bytes([w[0], w[1]]));
+            let words = inst[8..].as_chunks::<2>().0.iter().map(|&w| u16::from_le_bytes(w));
             for ch in char::decode_utf16(words) {
                 match ch.unwrap_or(char::REPLACEMENT_CHARACTER) {
                     '\0' => {
@@ -108,6 +108,7 @@ fn parse(mut data: &[u8], order: &[Counter], name: &mut String, mut read: impl F
 struct Pair {
     cur: [Option<u64>; 2],
     prev: Option<(u64, u64)>,
+    last_val: Option<f64>,
 }
 
 impl Pair {
@@ -175,12 +176,23 @@ pub(crate) fn thermal_level(passive_min: Option<u64>, throttle_reasons: u64) -> 
     })
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ZoneReading {
+    raw: String,
+    group: &'static str,
+    label: String,
+    temp: f64,
+}
+
 #[derive(Default)]
 pub(super) struct Readings {
     name: String,
-    cores: BTreeMap<String, Pair>,
+    cores: BTreeMap<(u16, u16), Pair>,
     meters: BTreeMap<String, Pair>,
-    zones: Vec<(String, f64)>,
+    zones: Vec<ZoneReading>,
+    /// Cached hottest CPU / GPU zone temps, recomputed only on 5 s zone ticks.
+    cpu_temp: Option<f64>,
+    gpu_temp: Option<f64>,
     /// ACPI DSDT/SSDT `_STR` descriptions keyed by uppercase NameSeg (e.g. "TZ6" -> "GPU Thermal Zone").
     zone_names: BTreeMap<String, String>,
     passive_min: Option<u64>,
@@ -197,16 +209,50 @@ impl Readings {
         Self { zone_names, ..Default::default() }
     }
 
-    fn resolve_zone(&self, raw_path: &str) -> (&'static str, String) {
-        let seg = super::winsensors::acpi_zone_seg(raw_path);
-        super::winsensors::friendly_acpi_zone(raw_path, self.zone_names.get(&seg).map(String::as_str))
+    fn recompute_zone_temps(&mut self) {
+        let mut cpu_max: Option<f64> = None;
+        let mut any_max: Option<f64> = None;
+        let mut gpu_max: Option<f64> = None;
+        for z in &self.zones {
+            any_max = Some(any_max.map_or(z.temp, |m| m.max(z.temp)));
+            if z.group == "cpu" {
+                cpu_max = Some(cpu_max.map_or(z.temp, |m| m.max(z.temp)));
+            } else if z.group == "gpu" {
+                gpu_max = Some(gpu_max.map_or(z.temp, |m| m.max(z.temp)));
+            }
+        }
+        self.cpu_temp = cpu_max.or(any_max);
+        self.gpu_temp = gpu_max;
     }
 
     /// Hottest active GPU thermal zone (when firmware identifies one via ACPI `_STR`,
     /// e.g. Snapdragon X2 Elite `TZ6` = `"GPU Thermal Zone"`).
     pub(super) fn gpu_temp(&self) -> Option<f64> {
-        self.zones.iter().filter_map(|(name, c)| (self.resolve_zone(name).0 == "gpu").then_some(*c)).reduce(f64::max)
+        self.gpu_temp
     }
+
+    /// Mean actual frequency (MHz) per cluster tier `[E, P, S]` from the latest
+    /// `Processor Information` readings, matched against `clusters`.
+    pub(super) fn cluster_mhz(&self, clusters: &super::winsensors::CpuClusters) -> [Option<f64>; 3] {
+        if clusters.core_keys.is_empty() {
+            return [None; 3];
+        }
+        let mut sum = [0.0f64; 3];
+        let mut cnt = [0u32; 3];
+        for (&(g, p), core) in &self.cores {
+            let Some(mhz) = core.last_val else { continue };
+            let idx = match clusters.tier_of(g, p) {
+                Some(b'E') => 0,
+                Some(b'P') => 1,
+                Some(b'S') => 2,
+                _ => continue,
+            };
+            sum[idx] += mhz;
+            cnt[idx] += 1;
+        }
+        [0, 1, 2].map(|i| (cnt[i] > 0).then(|| sum[i] / f64::from(cnt[i])))
+    }
+
     fn update(&mut self, data: &[u8], order: &[Counter], on_battery: bool) -> Option<f64> {
         let mut nz = 0;
         let mut min_passive: Option<u64> = None;
@@ -221,10 +267,17 @@ impl Readings {
                 let c = v as f64 / 10.0 - 273.15;
                 if (0.0..=125.0).contains(&c) && !name.is_empty() {
                     if nz == self.zones.len() {
-                        self.zones.push(Default::default());
+                        self.zones.push(ZoneReading::default());
                     }
-                    name.clone_into(&mut self.zones[nz].0);
-                    self.zones[nz].1 = c;
+                    if self.zones[nz].raw != name {
+                        let seg = super::winsensors::acpi_zone_seg(name);
+                        let (group, label) = super::winsensors::friendly_acpi_zone(name, self.zone_names.get(&seg).map(String::as_str));
+                        self.zones[nz].raw.clear();
+                        self.zones[nz].raw.push_str(name);
+                        self.zones[nz].group = group;
+                        self.zones[nz].label = label;
+                    }
+                    self.zones[nz].temp = c;
                     nz += 1;
                 }
             }
@@ -254,10 +307,9 @@ impl Readings {
             Frequency | Base => {
                 // group,processor; omit both _Total and group,_Total.
                 if let Some((g, p)) = name.split_once(',')
-                    && g.parse::<u16>().is_ok()
-                    && p.parse::<u16>().is_ok()
+                    && let (Ok(gn), Ok(pn)) = (g.parse::<u16>(), p.parse::<u16>())
                 {
-                    pair(&mut self.cores, name).cur[usize::from(kind == Base)] = Some(v);
+                    self.cores.entry((gn, pn)).or_default().cur[usize::from(kind == Base)] = Some(v);
                 }
             }
             Energy | Time => pair(&mut self.meters, name).cur[usize::from(kind == Time)] = Some(v),
@@ -270,6 +322,7 @@ impl Readings {
             self.zones.truncate(if ok.is_some() { nz } else { 0 });
             self.passive_min = if ok.is_some() { min_passive } else { None };
             self.throttle_reasons = if ok.is_some() { throttle_mask } else { 0 };
+            self.recompute_zone_temps();
             if !is_rates {
                 return None;
             }
@@ -301,7 +354,8 @@ impl Readings {
         // 32-bit base, in MHz. A parked core may have no base ticks.
         let (mut sum, mut n) = (0.0, 0);
         self.cores.retain(|_, core| {
-            if let Some(mhz) = core.ratio(true).filter(|v| (1.0..=20000.0).contains(v)) {
+            core.last_val = core.ratio(true).filter(|v| (1.0..=20000.0).contains(v));
+            if let Some(mhz) = core.last_val {
                 sum += mhz;
                 n += 1;
             }
@@ -312,20 +366,14 @@ impl Readings {
 
     pub(super) fn clear_zones(&mut self) {
         self.zones.clear();
+        self.cpu_temp = None;
+        self.gpu_temp = None;
         self.passive_min = None;
         self.throttle_reasons = 0;
     }
 
     pub(super) fn record(&mut self, reg: &mut Registry, s: &mut Sample) {
-        // Prefer the hottest explicitly CPU-labelled ACPI thermal zone when
-        // DSDT `_STR` identifies CPU zones, falling back to hottest active zone.
-        let cpu_t = self
-            .zones
-            .iter()
-            .filter_map(|(name, c)| (self.resolve_zone(name).0 == "cpu").then_some(*c))
-            .reduce(f64::max)
-            .or_else(|| self.zones.iter().map(|z| z.1).reduce(f64::max));
-        if let Some(t) = cpu_t {
+        if let Some(t) = self.cpu_temp {
             s.set_f(*self.temp_id.get_or_insert_with(|| reg.add("t.cpu", 1)), 1, t);
         }
         if let Some(lvl) = thermal_level(self.passive_min, self.throttle_reasons) {
@@ -353,9 +401,8 @@ impl Readings {
         for ((_, label), w) in EXTRA_RAILS.into_iter().zip(self.extra_watts) {
             crate::sensors::write_row(out, "power", label, "W", w, None);
         }
-        for (name, c) in &self.zones {
-            let (group, label) = self.resolve_zone(name);
-            crate::sensors::write_row(out, group, &label, "C", Some(*c), None);
+        for z in &self.zones {
+            crate::sensors::write_row(out, z.group, &z.label, "C", Some(z.temp), None);
         }
         if let Some(p) = self.passive_min.filter(|&p| p < 100) {
             crate::sensors::write_row(out, "cpu", "Thermal Limit", "%", Some(p as f64), Some(100.0));
@@ -666,6 +713,15 @@ mod tests {
         let mhz = r.update(SECOND, ORDER, false).unwrap();
         assert_eq!(r.cores.len(), 18);
         assert!((mhz - 798.413).abs() < 0.001);
+        // Verify per-cluster frequency rollup on Snapdragon X2 Elite (6 E + 6 P + 6 S)
+        let clusters = crate::collect::winsensors::CpuClusters {
+            is_efficiency: (0..18).map(|i| i < 6).collect(),
+            leading_e: 6,
+            types: "EEEEEEPPPPPPSSSSSS".into(),
+            core_keys: (0..18u8).map(|lp| (0u16, lp)).collect(),
+        };
+        let cmhz = r.cluster_mhz(&clusters);
+        assert!(cmhz[0].is_some() && cmhz[1].is_some() && cmhz[2].is_some(), "expected E/P/S MHz: {cmhz:?}");
         assert_eq!(r.zones.len(), 12);
         assert!((r.watts[0].unwrap() - 1.034519).abs() < 0.000001); // three clusters
         assert!((r.watts[4].unwrap() - 6.759628).abs() < 0.000001);
@@ -721,7 +777,7 @@ mod tests {
         assert!(r.update(&b, ORDER, false).is_some());
         assert!(r.watts[0].is_some());
         assert_eq!(r.zones.len(), 12);
-        assert_eq!(r.zones[0].0, "\u{fffd}_SB.TZ37");
+        assert_eq!(r.zones[0].raw, "\u{fffd}_SB.TZ37");
     }
 
     #[test]
@@ -741,7 +797,7 @@ mod tests {
 
     #[test]
     fn meter_time_must_advance() {
-        let mut p = Pair { prev: Some((100, 20)), cur: [Some(200), Some(20)] };
+        let mut p = Pair { prev: Some((100, 20)), cur: [Some(200), Some(20)], last_val: None };
         assert_eq!(p.ratio(false), None);
         p.cur = [Some(260), Some(30)];
         assert_eq!(p.ratio(false), Some(6.0));
@@ -777,7 +833,7 @@ mod tests {
 
     #[test]
     fn frequency_base_wrap() {
-        let mut p = Pair { prev: Some((100, u64::from(u32::MAX) - 1)), cur: [Some(4100), Some(2)] };
+        let mut p = Pair { prev: Some((100, u64::from(u32::MAX) - 1)), cur: [Some(4100), Some(2)], last_val: None };
         assert_eq!(p.ratio(true), Some(1000.0));
         assert_eq!(p.ratio(true), None);
     }

@@ -1108,6 +1108,34 @@ pub(crate) fn draw(
     }
 }
 
+/// Compact hardware/storage/power health anomaly badge for a live Fleet host:
+/// `(card_badge, table_state_badge)`. Returns `None` when healthy or offline.
+pub(super) fn health_alert(h: &FHost) -> Option<(&'static str, &'static str)> {
+    if !h.have || h.copy_shown() {
+        return None;
+    }
+    if h.info.iter().any(|(k, v)| k.starts_with("zfs.") && !v.eq_ignore_ascii_case("ONLINE")) {
+        return Some(("!ZFS", "!ZFS"));
+    }
+    if h.info.iter().any(|(k, v)| k.starts_with("md.") && (v.contains("degraded") || v.contains("inactive") || v.contains("FAILED")))
+        || h.dir.names.iter().any(|n| n.starts_with("md.") && n.ends_with(".degraded") && h.dir.get(n).is_some_and(|v| v > 0.0))
+    {
+        return Some(("!RAID", "!RAID"));
+    }
+    if h.info.iter().any(|(k, v)| k.starts_with("smart.") && v.starts_with("warn"))
+        || h.dir.names.iter().any(|n| n.starts_with("d.") && n.ends_with(".health") && h.dir.get(n).is_some_and(|v| v > 0.0))
+    {
+        return Some(("!SMART", "!SMRT"));
+    }
+    if h.dir.get("pi.uv").is_some_and(|v| v > 0.0) {
+        return Some(("!UV", "!UV"));
+    }
+    if h.dir.get("thermal").is_some_and(|v| v >= 2.0) {
+        return Some(("!THRM", "!THRM"));
+    }
+    None
+}
+
 fn state_label(h: &FHost) -> (super::SBuf<64>, bool) {
     let now = sys::mono_ns();
     match h.state {
@@ -1207,6 +1235,11 @@ fn host_box(
     let live = h.have && !h.copy_shown();
     let pw = if live { crate::tui::power_badge(&power_of(&h.info, &|n| h.dir.get(n))) } else { None };
     let mut end = r.w - 1;
+    if let Some((badge, _)) = health_alert(h)
+        && end > x + ulen(badge) + 3
+    {
+        end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(badge, cx.warn_st())], false));
+    }
     if let Some(txt) = pw
         && end > x + ulen(&txt) + 4
     {
@@ -2727,5 +2760,49 @@ pub(crate) mod tests {
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
         assert!(screen_line(&s, s.h - 2).contains("┘2h└"), "unhover restores copy span");
+    }
+
+    #[test]
+    fn fleet_health_alerts_surface_on_cards_table_and_state_sort() {
+        let mut f = Fleet::new(&hosts(&[("healthy", "127.0.0.1:1"), ("nas-zfs", "127.0.0.1:2"), ("pi-uv", "127.0.0.1:3"), ("disk-bad", "127.0.0.1:4")]));
+        for i in 0..4 {
+            seed_hover_host(&mut f, i, b'n', 1, 0, 20.0, 0.0);
+        }
+        f.hosts[0].info.set(b"host=healthy\nzfs.pool=ONLINE\nsmart.nvme0=ok\n");
+        f.hosts[1].info.set(b"host=nas-zfs\nzfs.tank=DEGRADED\n");
+        f.hosts[2].info.set(b"host=pi-uv\n");
+        let idx = f.hosts[2].dir.names.len();
+        f.hosts[2].dir.names.push("pi.uv".into());
+        f.hosts[2].dir.scales.push(1);
+        f.hosts[2].dir.vals.push(1);
+        f.hosts[2].dir.map.insert("pi.uv".into(), idx);
+        f.hosts[3].info.set(b"host=disk-bad\nsmart.nvme0=warn(0x04)\n");
+
+        assert_eq!(health_alert(&f.hosts[0]), None);
+        assert_eq!(health_alert(&f.hosts[1]), Some(("!ZFS", "!ZFS")));
+        assert_eq!(health_alert(&f.hosts[2]), Some(("!UV", "!UV")));
+        assert_eq!(health_alert(&f.hosts[3]), Some(("!SMART", "!SMRT")));
+
+        // Cards render the badge in the top border
+        f.layout = table::Layout::Cards;
+        let mut s = Screen::default();
+        s.resize(120, 24);
+        s.clear();
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        let all: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        assert!(all.contains("┐!ZFS┌") && all.contains("┐!UV┌") && all.contains("┐!SMART┌"), "missing card badges:\n{all}");
+
+        // Table renders short alert tags in STATE and state sort bubbles alerting hosts ahead of healthy
+        f.layout = table::Layout::Table;
+        f.sort = Some(table::Col::State);
+        f.sort_rev = false;
+        s.resize(100, 12);
+        s.clear();
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
+        let tbl: String = (0..s.h).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        assert!(tbl.contains("!ZFS") && tbl.contains("!UV") && tbl.contains("!SMRT"), "missing table badges:\n{tbl}");
+        let healthy_pos = tbl.find("healthy").unwrap();
+        let zfs_pos = tbl.find("nas-zfs").unwrap();
+        assert!(zfs_pos < healthy_pos, "alerting host should sort ahead of healthy under state sort:\n{tbl}");
     }
 }

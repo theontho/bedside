@@ -637,10 +637,13 @@ fn status(env: &Env, cfg: &Config, opts: &Opts) -> io::Result<()> {
                 None => println!("service {WIN_HELPER_SERVICE}: not installed"),
             }
             #[cfg(windows)]
-            if crate::win_helper::probe_pipe(&pipe) {
-                println!("helper pipe {pipe}: active");
-            } else {
-                println!("helper pipe {pipe}: not answering");
+            {
+                if crate::win_helper::probe_pipe(&pipe) {
+                    println!("helper pipe {pipe}: active");
+                } else {
+                    println!("helper pipe {pipe}: not answering");
+                }
+                warn_if_win_helper_stale(&env.bin);
             }
             #[cfg(not(windows))]
             println!("helper pipe {pipe}");
@@ -676,6 +679,7 @@ fn status(env: &Env, cfg: &Config, opts: &Opts) -> io::Result<()> {
                 } else {
                     println!("{WIN_HELPER_SERVICE}: not running (optional; 'bedside service enable --helper' as Administrator for PerfLib V2)");
                 }
+                warn_if_win_helper_stale(&env.bin);
             }
         }
         Os::Mac => {
@@ -783,12 +787,12 @@ fn print_linux_helper_status(bedside_bin: &Path) {
     }
 }
 
-/// Compare the installed macOS privileged helper binary (`helper_bin`) against
-/// the running `bedside` binary (`current_bin`). Returns `None` if `helper_bin`
-/// does not exist or either file cannot be opened, `Some(false)` if they are
-/// the same file or have identical bytes, and `Some(true)` if the helper copy
-/// is stale after an upgrade.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+/// Compare an installed helper binary (`helper_bin`) against the running
+/// `bedside` binary (`current_bin`). Returns `None` if `helper_bin` does not
+/// exist or either file cannot be opened, `Some(false)` if they are the same
+/// file or have identical bytes, and `Some(true)` if the helper copy is stale
+/// after an upgrade.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 fn helper_binary_stale(current_bin: &Path, helper_bin: &Path) -> Option<bool> {
     if !helper_bin.exists() {
         return None;
@@ -815,6 +819,37 @@ fn helper_binary_stale(current_bin: &Path, helper_bin: &Path) -> Option<bool> {
         if ba[..na] != bb[..na] {
             return Some(true);
         }
+    }
+}
+
+/// Extract the executable path from `sc.exe qc <service>` output
+/// (`BINARY_PATH_NAME : "C:\path\bedside.exe" win-helper ...`).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn parse_sc_binary_path(qc_out: &str) -> Option<String> {
+    let line = qc_out.lines().find(|l| l.trim_start().starts_with("BINARY_PATH_NAME"))?;
+    let (_, rhs) = line.split_once(':')?;
+    let s = rhs.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let p = &rest[..end];
+        return (!p.is_empty()).then(|| p.to_string());
+    }
+    let p = s.split_whitespace().next()?;
+    (!p.is_empty()).then(|| p.to_string())
+}
+
+#[cfg(windows)]
+fn warn_if_win_helper_stale(current_bin: &str) {
+    let Some(qc) = capture(&["sc.exe", "qc", WIN_HELPER_SERVICE]) else { return };
+    let Some(svc_bin) = parse_sc_binary_path(&qc) else { return };
+    let svc_path = Path::new(&svc_bin);
+    if !svc_path.exists() {
+        println!("warning: {WIN_HELPER_SERVICE} points to missing binary {svc_bin} (update with: bedside service enable --helper as Administrator)");
+    } else if helper_binary_stale(Path::new(current_bin), svc_path) == Some(true) {
+        println!("warning: {WIN_HELPER_SERVICE} binary ({svc_bin}) differs from {current_bin} (update with: bedside service enable --helper as Administrator)");
     }
 }
 
@@ -1325,5 +1360,14 @@ SERVICE_NAME: bedside
         // Unavailable getcap must NOT falsely report missing caps.
         let unavail = linux_helper_status_line(&cur, &hlp, "bedside-read", &["cap_dac_read_search"], None).unwrap();
         assert!(unavail.contains("getcap unavailable") && !unavail.contains("missing caps"), "{unavail}");
+    }
+
+    #[test]
+    fn parse_sc_binary_path_handles_quoted_and_unquoted_paths() {
+        let quoted = "SERVICE_NAME: bedside-helper\n        TYPE               : 10  WIN32_OWN_PROCESS\n        BINARY_PATH_NAME   : \"C:\\Program Files\\bedside\\bedside.exe\" win-helper --windows-service\n";
+        assert_eq!(parse_sc_binary_path(quoted).as_deref(), Some(r"C:\Program Files\bedside\bedside.exe"));
+        let unquoted = "        BINARY_PATH_NAME   : C:\\bin\\bedside.exe win-helper --windows-service\n";
+        assert_eq!(parse_sc_binary_path(unquoted).as_deref(), Some(r"C:\bin\bedside.exe"));
+        assert_eq!(parse_sc_binary_path("SERVICE_NAME: foo\n"), None);
     }
 }

@@ -1764,10 +1764,21 @@ fn line_parts_drop_from_the_right_and_rates_stay_short() {
     let r = Rect { x: 0, y: 0, w: 100, h: 1 };
     assert_eq!(draw_parts(&mut s, Ctx::DEFAULT.reg(r), &parts, 2, true), parts.len());
     assert_eq!(rows_of(&s)[0].trim_start(), "pressure  cpu 76%  mem 3%  io 4%  stall cpu 758ms/s  full mem 3%");
-    // the CPU time split names nice and is the graph's choice too
+    // the CPU time split names nice and irq and both are graph choices too
     assert_eq!(btheme::CpuStat::parse("nice"), Some(btheme::CpuStat::Nice));
     assert_eq!(btheme::CpuStat::System.next(), btheme::CpuStat::Nice);
+    assert_eq!(btheme::CpuStat::Iowait.next(), btheme::CpuStat::Irq);
+    assert_eq!(btheme::CpuStat::Irq.next(), btheme::CpuStat::Total);
+    assert_eq!(btheme::CpuStat::parse("irq"), Some(btheme::CpuStat::Irq));
+    assert_eq!(btheme::CpuStat::parse("dpc"), Some(btheme::CpuStat::Irq));
     assert_eq!(btheme::CpuLower::parse("nice"), Some(btheme::CpuLower::Nice));
+    assert_eq!(btheme::CpuLower::parse("irq"), Some(btheme::CpuLower::Irq));
+    assert_eq!(btheme::CpuLower::Iowait.next(), btheme::CpuLower::Irq);
+    assert_eq!(btheme::CpuLower::Irq.next(), btheme::CpuLower::Auto);
+    let mut irq_st = fake_state(&cfg, false);
+    with_series(&mut irq_st, &[("cpu.usr", 15.0, 1), ("cpu.sys", 5.0, 1), ("cpu.irq", 2.0, 10)]);
+    let sp: Vec<String> = super::cpu::split_parts(&irq_st, &Ctx::DEFAULT).into_iter().map(|(t, _)| t.to_string()).collect();
+    assert!(sp.iter().any(|p| p == "irq 2%"), "expected irq in split_parts: {sp:?}");
 }
 
 /// The screen's rows as text.

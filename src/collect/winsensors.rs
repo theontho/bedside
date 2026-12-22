@@ -711,6 +711,8 @@ pub(crate) const SYS_PERF_PAGE_READ_COUNT_OFF: usize = 0x50;
 pub(crate) const SYS_PERF_PAGE_READ_IO_COUNT_OFF: usize = 0x54;
 /// Offset of `DirtyPagesWriteCount` (`ULONG`) in `SYSTEM_PERFORMANCE_INFORMATION`.
 pub(crate) const SYS_PERF_DIRTY_PAGES_WRITE_COUNT_OFF: usize = 0x60;
+/// Offset of `ContextSwitches` (`ULONG`) in `SYSTEM_PERFORMANCE_INFORMATION`.
+pub(crate) const SYS_PERF_CONTEXT_SWITCHES_OFF: usize = 0x128;
 /// Minimum byte length needed to read paging counters safely.
 pub(crate) const SYS_PERF_MIN_BYTES: usize = 0x64;
 
@@ -722,20 +724,103 @@ pub(crate) struct SysPerfCounters {
     pub page_read_io_count: u32,
     /// Dirty pages written to the pagefile (`\Memory\Pages Output/sec`, pages).
     pub dirty_pages_write_count: u32,
+    /// System-wide thread context switches (`\System\Context Switches/sec`).
+    pub context_switches: Option<u32>,
 }
 
-/// Extract `PageReadCount`, `PageReadIoCount`, and `DirtyPagesWriteCount` from
-/// a raw `SYSTEM_PERFORMANCE_INFORMATION` buffer. Resilient to trailing struct
-/// growth across Windows 10/11/Server builds.
+/// Extract `PageReadCount`, `PageReadIoCount`, `DirtyPagesWriteCount`, and
+/// `ContextSwitches` from a raw `SYSTEM_PERFORMANCE_INFORMATION` buffer.
+/// Resilient to trailing struct growth across Windows 10/11/Server builds.
 pub(crate) fn parse_sys_perf_info(bytes: &[u8]) -> Option<SysPerfCounters> {
     if bytes.len() < SYS_PERF_MIN_BYTES {
         return None;
     }
+    let context_switches = (bytes.len() >= SYS_PERF_CONTEXT_SWITCHES_OFF + 4).then(|| le_u32(bytes, SYS_PERF_CONTEXT_SWITCHES_OFF));
     Some(SysPerfCounters {
         page_read_count: le_u32(bytes, SYS_PERF_PAGE_READ_COUNT_OFF),
         page_read_io_count: le_u32(bytes, SYS_PERF_PAGE_READ_IO_COUNT_OFF),
         dirty_pages_write_count: le_u32(bytes, SYS_PERF_DIRTY_PAGES_WRITE_COUNT_OFF),
+        context_switches,
     })
+}
+
+/// Context switches per second (2 significant digits) from two consecutive
+/// `SYSTEM_PERFORMANCE_INFORMATION::ContextSwitches` (`ULONG`) counters.
+pub(crate) fn ctxt_rate(prev: u32, cur: u32, dt_s: f64) -> Option<f64> {
+    if dt_s <= 0.0 || !dt_s.is_finite() {
+        return None;
+    }
+    Some(parse::sig(f64::from(cur.wrapping_sub(prev)) / dt_s, 2))
+}
+
+/// Keep full precision for fractional values under 10 (matching Linux/macOS
+/// `slow_rate`), rounding larger numbers to two significant digits.
+fn slow_val(v: f64) -> f64 {
+    if v.is_nan() || v <= 0.0 {
+        0.0
+    } else if v < 10.0 {
+        v
+    } else {
+        parse::sig(v, 2)
+    }
+}
+
+/// Disk read/write IOPS and mean wait time in ms from two `DISK_PERFORMANCE`
+/// snapshots: `[ReadCount, WriteCount, ReadTime + WriteTime]` where `ReadTime`
+/// and `WriteTime` are in 100 ns ticks and counts are 32-bit.
+pub(crate) fn disk_io_since(cur: [u64; 3], prev: [u64; 3], dt_s: f64) -> Option<(f64, f64, Option<f64>)> {
+    if dt_s <= 0.0 || !dt_s.is_finite() {
+        return None;
+    }
+    let dr = (cur[0] as u32).wrapping_sub(prev[0] as u32) as u64;
+    let dw = (cur[1] as u32).wrapping_sub(prev[1] as u32) as u64;
+    let dt_100ns = cur[2].saturating_sub(prev[2]);
+    let ops = dr.saturating_add(dw);
+    let await_ms = (ops > 0).then(|| slow_val(dt_100ns as f64 / 10_000.0 / ops as f64));
+    Some((slow_val(dr as f64 / dt_s), slow_val(dw as f64 / dt_s), await_ms))
+}
+
+/// Per-interface 30 s detail rates (`rxpk`, `txpk`, `rxerr`, `txerr`, `rxdrop`,
+/// `txdrop`) in /s from two `MIB_IF_ROW2` snapshots.
+pub(crate) fn net_detail_rates(prev: [u64; 6], cur: [u64; 6], dt_s: f64) -> Option<[f64; 6]> {
+    if dt_s <= 0.0 || !dt_s.is_finite() {
+        return None;
+    }
+    let mut out = [0.0; 6];
+    for i in 0..6 {
+        out[i] = slow_val(cur[i].saturating_sub(prev[i]) as f64 / dt_s);
+    }
+    Some(out)
+}
+
+/// TCP rates `(retrans, active, passive)` per second from two summed IPv4+IPv6
+/// `MIB_TCPSTATS_LH` snapshots (`[retrans, active, passive]`).
+pub(crate) fn tcp_rates_since(prev: [u32; 3], cur: [u32; 3], dt_s: f64) -> Option<(f64, f64, f64)> {
+    if dt_s <= 0.0 || !dt_s.is_finite() {
+        return None;
+    }
+    let r = |i: usize| slow_val(f64::from(cur[i].wrapping_sub(prev[i])) / dt_s);
+    Some((r(0), r(1), r(2)))
+}
+
+/// Parse `VOLUME_DISK_EXTENTS` into deduplicated physical disk numbers in order.
+/// Layout: `NumberOfDiskExtents: u32` (offset 0), 4 bytes padding, then
+/// `NumberOfDiskExtents` `DISK_EXTENT` structs (24 bytes each, `DiskNumber: u32`
+/// at offset 0 of each extent).
+pub(crate) fn parse_volume_disk_extents(bytes: &[u8]) -> Vec<u32> {
+    if bytes.len() < 8 {
+        return Vec::new();
+    }
+    let count = le_u32(bytes, 0) as usize;
+    let max_fit = (bytes.len() - 8) / 24;
+    let mut out = Vec::new();
+    for i in 0..count.min(max_fit) {
+        let disk = le_u32(bytes, 8 + i * 24);
+        if !out.contains(&disk) {
+            out.push(disk);
+        }
+    }
+    out
 }
 
 /// Compute `(majflt_per_s, swap_in_per_s, swap_out_per_s)` (2 significant
@@ -1284,6 +1369,18 @@ pub(crate) struct CpuClusters {
     /// Per-logical-core cluster map (`E`, `P`, `S`), one ASCII character per
     /// logical CPU in `(group, logical_processor)` order. Empty on homogeneous CPUs.
     pub types: String,
+    /// Sorted `(group, logical_processor)` keys parallel to `types` for exact
+    /// lookup of PerfLib `Processor Information` (`group,proc`) instances.
+    pub core_keys: Vec<(u16, u8)>,
+}
+
+impl CpuClusters {
+    /// Return the tier byte (`b'E'`, `b'P'`, `b'S'`) for logical processor `(group, lp)`.
+    pub fn tier_of(&self, group: u16, lp: u16) -> Option<u8> {
+        let lp = u8::try_from(lp).ok()?;
+        let idx = self.core_keys.binary_search(&(group, lp)).ok()?;
+        self.types.as_bytes().get(idx).copied()
+    }
 }
 
 /// Parse a raw `SYSTEM_CPU_SET_INFORMATION` stream into [`CpuClusters`].
@@ -1343,7 +1440,8 @@ pub(crate) fn parse_cpu_sets(bytes: &[u8]) -> CpuClusters {
             }
         })
         .collect();
-    CpuClusters { is_efficiency, leading_e, types }
+    let core_keys: Vec<(u16, u8)> = entries.iter().map(|&(g, lp, _)| (g, lp)).collect();
+    CpuClusters { is_efficiency, leading_e, types, core_keys }
 }
 
 /// Sum `(total_bytes, used_bytes)` across a `SYSTEM_PAGEFILE_INFORMATION`
@@ -2190,7 +2288,7 @@ mod imp {
                     // SAFETY: buf has sz writable bytes.
                     if unsafe { PowerReadFriendlyName(std::ptr::null_mut(), active_ptr, std::ptr::null(), std::ptr::null(), buf.as_mut_ptr(), &mut sz) } == 0 {
                         let n = (sz as usize / 2).min(buf.len() / 2);
-                        let wide: Vec<u16> = buf[..n * 2].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                        let wide: Vec<u16> = buf[..n * 2].as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
                         let s = crate::win::from_wide(&wide);
                         let trimmed = s.trim();
                         if !trimmed.is_empty() {
@@ -2555,16 +2653,17 @@ mod tests {
         raw[0x54..0x58].copy_from_slice(&400u32.to_le_bytes());
         raw[0x60..0x64].copy_from_slice(&250u32.to_le_bytes());
         let c1 = parse_sys_perf_info(&raw).unwrap();
-        assert_eq!(c1, SysPerfCounters { page_read_count: 1000, page_read_io_count: 400, dirty_pages_write_count: 250 });
+        assert_eq!(c1, SysPerfCounters { page_read_count: 1000, page_read_io_count: 400, dirty_pages_write_count: 250, context_switches: Some(0) });
 
-        let c2 = SysPerfCounters { page_read_count: 1045, page_read_io_count: 412, dirty_pages_write_count: 270 };
+        let c2 = SysPerfCounters { page_read_count: 1045, page_read_io_count: 412, dirty_pages_write_count: 270, context_switches: Some(0) };
         assert_eq!(paging_rates(c1, c2, 1.0), Some((12.0, 45.0, 20.0)));
         assert_eq!(paging_rates(c1, c2, 0.0), None);
         assert_eq!(paging_rates(c1, c2, f64::NAN), None);
 
         // 32-bit ULONG wraparound
-        let before = SysPerfCounters { page_read_count: u32::MAX - 9, page_read_io_count: u32::MAX - 2, dirty_pages_write_count: u32::MAX - 4 };
-        let after = SysPerfCounters { page_read_count: 10, page_read_io_count: 5, dirty_pages_write_count: 5 };
+        let before =
+            SysPerfCounters { page_read_count: u32::MAX - 9, page_read_io_count: u32::MAX - 2, dirty_pages_write_count: u32::MAX - 4, context_switches: None };
+        let after = SysPerfCounters { page_read_count: 10, page_read_io_count: 5, dirty_pages_write_count: 5, context_switches: None };
         assert_eq!(paging_rates(before, after, 1.0), Some((8.0, 20.0, 10.0)));
 
         // Memory pressure bands
@@ -2864,5 +2963,52 @@ mod tests {
         assert_eq!(power_mode_name(&efficiency, false), Some("Best Power Efficiency"));
         assert_eq!(power_mode_name(&best_perf, true), Some("Energy Saver"));
         assert_eq!(power_mode_name(&unknown, false), None);
+    }
+
+    #[test]
+    fn windows_disk_net_tcp_ctxt_and_volume_extents_helpers() {
+        // Context switches offset 0x128 in SYSTEM_PERFORMANCE_INFORMATION
+        let mut buf = vec![0u8; 0x130];
+        buf[SYS_PERF_PAGE_READ_COUNT_OFF..SYS_PERF_PAGE_READ_COUNT_OFF + 4].copy_from_slice(&100u32.to_le_bytes());
+        buf[SYS_PERF_PAGE_READ_IO_COUNT_OFF..SYS_PERF_PAGE_READ_IO_COUNT_OFF + 4].copy_from_slice(&50u32.to_le_bytes());
+        buf[SYS_PERF_DIRTY_PAGES_WRITE_COUNT_OFF..SYS_PERF_DIRTY_PAGES_WRITE_COUNT_OFF + 4].copy_from_slice(&20u32.to_le_bytes());
+        buf[SYS_PERF_CONTEXT_SWITCHES_OFF..SYS_PERF_CONTEXT_SWITCHES_OFF + 4].copy_from_slice(&900_000u32.to_le_bytes());
+        let parsed = parse_sys_perf_info(&buf).unwrap();
+        assert_eq!(parsed.context_switches, Some(900_000));
+        // Short buffer still parses paging counters with context_switches = None
+        assert_eq!(parse_sys_perf_info(&buf[..SYS_PERF_MIN_BYTES]).unwrap().context_switches, None);
+        // 32-bit wrapping delta for ctxt_rate
+        assert_eq!(ctxt_rate(u32::MAX - 99, 200, 30.0), Some(10.0));
+        assert_eq!(ctxt_rate(0, 100, 0.0), None);
+
+        // Disk IOPS + await (100 ns -> ms)
+        let (rio, wio, await_ms) = disk_io_since([300, 600, 3_000_000], [150, 300, 1_500_000], 30.0).unwrap();
+        assert!((rio - 5.0).abs() < 1e-9);
+        assert!((wio - 10.0).abs() < 1e-9);
+        assert!((await_ms.unwrap() - (150.0 / 450.0)).abs() < 1e-9);
+        // Zero ops -> await_ms is None
+        let (rio0, wio0, aw0) = disk_io_since([10, 20, 500], [10, 20, 500], 30.0).unwrap();
+        assert_eq!((rio0, wio0, aw0), (0.0, 0.0, None));
+        // 32-bit wrap on ReadCount/WriteCount
+        let (riow, wiow, _) = disk_io_since([5, 10, 100_000], [u32::MAX as u64 - 4, u32::MAX as u64 - 9, 0], 10.0).unwrap();
+        assert!((riow - 1.0).abs() < 1e-9);
+        assert!((wiow - 2.0).abs() < 1e-9);
+
+        // Net detail rates
+        let nr = net_detail_rates([100, 200, 1, 2, 3, 4], [400, 800, 1, 5, 6, 4], 30.0).unwrap();
+        assert_eq!(nr, [10.0, 20.0, 0.0, 0.1, 0.1, 0.0]);
+
+        // TCP rates with 32-bit wrap
+        let (retrans, active, passive) = tcp_rates_since([u32::MAX - 2, 10, 20], [3, 40, 80], 30.0).unwrap();
+        assert_eq!((retrans, active, passive), (0.2, 1.0, 2.0));
+
+        // VOLUME_DISK_EXTENTS parsing (deduplicates disks, ignores truncated trailing extent)
+        let mut vde = vec![0u8; 8 + 24 * 3];
+        vde[0..4].copy_from_slice(&3u32.to_le_bytes());
+        vde[8..12].copy_from_slice(&0u32.to_le_bytes());
+        vde[32..36].copy_from_slice(&2u32.to_le_bytes());
+        vde[56..60].copy_from_slice(&0u32.to_le_bytes()); // duplicate
+        assert_eq!(parse_volume_disk_extents(&vde), vec![0, 2]);
+        assert_eq!(parse_volume_disk_extents(&vde[..4]), Vec::<u32>::new());
     }
 }

@@ -351,6 +351,8 @@ pub struct State {
     /// the next bucket to pull of the 1-minute and 15-minute tiers (0:
     /// never pulled)
     pub next: [i64; 2],
+    /// the next timestamp to pull of recorded top-process snapshots (0: never pulled)
+    pub next_top: i64,
     /// the last successful pull and the last attempt (Unix seconds)
     pub ok: i64,
     pub tried: i64,
@@ -371,6 +373,7 @@ impl State {
         let num = |k: &str| copy::kv(&text, k).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
         State {
             next: [num("next.1m").max(0), num("next.15m").max(0)],
+            next_top: num("next.top").max(0),
             ok: num("ok"),
             tried: num("tried"),
             err: copy::kv(&text, "err").unwrap_or("").to_string(),
@@ -386,9 +389,10 @@ impl State {
         let one_line = |v: &str| v.replace(['\n', '\r'], " ");
         let _ = write!(
             s,
-            "next.1m={}\nnext.15m={}\nok={}\ntried={}\nerr={}\nhost={}\nmachine={}\nbytes={}\n",
+            "next.1m={}\nnext.15m={}\nnext.top={}\nok={}\ntried={}\nerr={}\nhost={}\nmachine={}\nbytes={}\n",
             self.next[0],
             self.next[1],
+            self.next_top,
             self.ok,
             self.tried,
             one_line(&self.err),
@@ -529,6 +533,52 @@ pub fn pull_host(opts: &Opts, t: &Target, stop: fn() -> bool) -> Result<Pulled, 
             && let Err(e) = pull_tier(k, &tier, ret, catchup)
         {
             errs.push(format!("{} history: {e}", tier.name));
+        }
+    }
+    let host_info = crate::proto::info::Info::parse(info.as_bytes());
+    if host_info.serves_marks() && !stop() {
+        let keep_ret = t.m1_retention.max(t.m15_retention).max(86400);
+        let floor = host_now.saturating_sub(keep_ret);
+        let mut f = Vec::with_capacity(21);
+        crate::proto::marks::request_frame(&mut f, floor, host_now.saturating_add(60));
+        if let Ok(raw) = sub.with_timeout(Some(REQ_TIMEOUT)).within(REQ_LIMIT).request(&f, crate::proto::resp::MARKS) {
+            p.requests += 1;
+            p.bytes = p.bytes.saturating_add(raw.len() as u64);
+            if let Ok(got) = crate::proto::marks::parse(&raw) {
+                let _ = crate::marks::merge_to_dir(&dir, &got.marks, floor);
+            }
+        }
+    }
+    if host_info.serves_top_procs() && !stop() {
+        let top_ret = t.m1_retention.min(30 * 86400);
+        if top_ret > 0 {
+            let floor = host_now.saturating_sub(top_ret);
+            let mut from = if st.next_top > 0 && st.next_top <= host_now.saturating_add(MAX_SKEW + 2 * interval) {
+                st.next_top.max(floor)
+            } else {
+                host_now.saturating_sub(opts.catchup.min(top_ret)).max(floor)
+            };
+            let limit = from.saturating_add(opts.catchup).min(host_now);
+            let top_dir = dir.join(crate::top_procs::DIR);
+            // Pull in 6 h windows so each answer stays well under MAX_SNAPSHOTS (720) without downsampling.
+            const TOP_SPAN: i64 = 6 * 3600;
+            while from < limit && !stop() {
+                let to = from.saturating_add(TOP_SPAN).min(limit);
+                let mut f = Vec::with_capacity(21);
+                crate::proto::top_procs::request_frame(&mut f, from, to);
+                match sub.with_timeout(Some(REQ_TIMEOUT)).within(REQ_LIMIT).request(&f, crate::proto::resp::TOP_PROCS) {
+                    Ok(raw) => {
+                        p.requests += 1;
+                        p.bytes = p.bytes.saturating_add(raw.len() as u64);
+                        if let Ok(got) = crate::proto::top_procs::parse(&raw) {
+                            let _ = crate::top_procs::merge_snapshots(&top_dir, &got.snapshots);
+                        }
+                        from = to;
+                        st.next_top = to;
+                    }
+                    Err(_) => break,
+                }
+            }
         }
     }
     st.save(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -675,6 +725,25 @@ pub fn enforce(opts: &Opts, now: i64) -> Enforced {
             remove(cats[c].dir.join(&f.name), f.size)
         });
         done.over = left.saturating_sub(budget);
+    }
+    for d in sys::list_dir(&opts.dir) {
+        let hdir = opts.dir.join(&d);
+        if !hdir.is_dir() {
+            continue;
+        }
+        let t = opts.targets.iter().find(|t| copy::dir_name(&t.name) == d);
+        let m1_ret = t.map_or(opts.m1_retention, |t| t.m1_retention);
+        let m15_ret = t.map_or(opts.m15_retention, |t| t.m15_retention);
+        let max_ret = m1_ret.max(m15_ret);
+        if max_ret > 0 {
+            crate::marks::expire_dir(&hdir, trusted.saturating_sub(max_ret));
+        }
+        let top_ret = m1_ret.min(30 * 86400);
+        if top_ret > 0 {
+            let (tf, tb) = crate::top_procs::prune_dir(&hdir.join(crate::top_procs::DIR), top_ret, trusted);
+            done.files += tf;
+            done.bytes = done.bytes.saturating_add(tb);
+        }
     }
     done
 }

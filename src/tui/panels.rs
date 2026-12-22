@@ -3528,7 +3528,7 @@ mod tests {
             s.back.iter().map(|c| c.ch).collect::<String>()
         };
         assert!(!draw(&mut st, 90, false).contains("top 2/900"), "the plain list is the top rows");
-        for k in [b'o', b't', b'c', b'H', b'G'] {
+        for k in *b"otcHG" {
             let info = st.info.clone();
             assert!(st.pv.on_key(k, &info));
             let t = draw(&mut st, 90, false);

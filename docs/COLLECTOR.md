@@ -88,9 +88,13 @@ end of its pull:
    retention) is not stored: the 15-minute pull has that span. An answer
    that does not match its query in any other way is an error, and the span
    is asked for again.
-5. The `state` file records where each tier got to after every chunk, so
-   an interrupted round resumes where it stopped. Each tier is pulled by
-   itself: an error in one does not hold up the other.
+5. When the host advertises `marks` or `top-procs`, the collector also pulls
+   its marks (`m`) and recorded top-process snapshots (`j`) into the copy
+   (`marks` and `top_procs/YYYY-MM-DD.tsv`), deduplicated on disk and expired
+   by retention in the same pass as series chunks.
+6. The `state` file records where each tier (and `next.top`) got to after
+   every chunk, so an interrupted round resumes where it stopped. Each tier
+   is pulled by itself: an error in one does not hold up the other.
 
 The first pull of a host looks for where its history starts (one query of
 `cpu` and `mem.total` in day buckets over the retention) and starts there,
@@ -138,8 +142,10 @@ budget.
                                 the first) as `%XX`
   1m/<start>.vch                1-minute rollup chunks (one day each)
   15m/<start>.vch               15-minute rollup chunks (one week each)
+  marks                         the host's marks (when the host serves them)
+  top_procs/YYYY-MM-DD.tsv      recorded top-process snapshots (when served)
   info                          the host's info at the last pull
-  state                         next.1m, next.15m (the next bucket to pull),
+  state                         next.1m, next.15m, next.top (the next cursor),
                                 ok, tried (Unix seconds), err, host,
                                 machine (the host's machine_id), bytes
 ```
@@ -153,11 +159,11 @@ store's query code serves them. The copy has no raw tier: it is read at
 
 On the collector's machine (the same config):
 
-- `bedside summary --host H` and `bedside export --host H`, when H does not
-  answer, say so on stderr and read the copy; the report's host line reads
-  `H (collector copy, pulled 12m ago)`. Without a copy they fail as before.
-  The step is at least the copy's tier at the start of the range (1 or
-  15 minutes).
+- `bedside summary --host H`, `bedside export --host H`, `bedside marks --host H`,
+  and `bedside top --host H`, when H does not answer, say so on stderr and read
+  the copy; the report's host line reads `H (collector copy, pulled 12m ago)`.
+  Without a copy they fail as before. The step is at least the copy's tier at
+  the start of the range (1 or 15 minutes).
 - The fleet view shows a card for a host that does not answer (or stopped
   answering while the view was open) with the
   copy's last hours of CPU history and when it was pulled; the table its
