@@ -106,9 +106,13 @@ every 30 s):
   `AGXAccelerator` are absent), generic `IOAccelerator` `PerformanceStatistics`
   (`Device Utilization %`, `vramUsedBytes`/`inUseSystemMemory`, `VRAM,totalMB`)
   populates `g0.u`, `g0.mem`, and `g0.memt` without sudo.
-- From the SMC (no sudo): whole-system power (`PSTR`, every sample) and
-  built-in display power (`PDBR`/`PBwo`).
-- Whole-machine power from the battery controller when the SMC is unavailable.
+- From the SMC (no sudo): whole-system power (`PSTR`, every sample; on
+  desktop Macs without a battery, plus `PowerTelemetryData`
+  `AdapterEfficiencyLoss` for the internal AC/DC PSU) and built-in display
+  power (`PDBR`/`PBwo`).
+- Whole-machine power from `AppleSmartBattery` `PowerTelemetryData`
+  (`WallEnergyEstimate` on desktop Macs, else `SystemLoad`) when the SMC is
+  unavailable.
 - Temperatures (IOHID and AppleSMC die sensors, including per-core `t.c.N`
   on Apple Silicon), thermal pressure, battery and AC state.
 - Fans (`fan.N`), battery power (`batt.w`, + charging / − discharging) and

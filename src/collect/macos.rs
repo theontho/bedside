@@ -248,6 +248,8 @@ struct Keys {
     telemetry: Cf,
     sys_load: Cf,
     power_in: Cf,
+    eff_loss: Cf,
+    wall_est: Cf,
     cur_cap: Cf,
     max_cap: Cf,
     ext: Cf,
@@ -1096,6 +1098,9 @@ pub struct Mac {
     /// adapter input (PowerTelemetryData SystemPowerIn), every 10 s
     p_in_id: Option<u32>,
     p_in_last: Option<f64>,
+    /// desktop Mac internal AC/DC PSU loss (PowerTelemetryData AdapterEfficiencyLoss),
+    /// refreshed every 10 s and added to SMC PSTR so p.sys reflects wall power
+    psu_loss_last: Option<f64>,
     // sensors panel: every SMC temperature, power, voltage and current key
     smc_list: Vec<SmcKey>,
     /// the thread listing those keys, once asked for, until it has answered
@@ -1245,6 +1250,8 @@ impl Mac {
             telemetry: d::cfstr("PowerTelemetryData"),
             sys_load: d::cfstr("SystemLoad"),
             power_in: d::cfstr("SystemPowerIn"),
+            eff_loss: d::cfstr("AdapterEfficiencyLoss"),
+            wall_est: d::cfstr("WallEnergyEstimate"),
             cur_cap: d::cfstr("CurrentCapacity"),
             max_cap: d::cfstr("MaxCapacity"),
             ext: d::cfstr("ExternalConnected"),
@@ -1323,6 +1330,7 @@ impl Mac {
             batt_min_last: None,
             p_in_id: None,
             p_in_last: None,
+            psu_loss_last: None,
             smc_list: Vec::new(),
             smc_scan: SmcScan::NotAsked,
             truncated: Vec::new(),
@@ -1376,6 +1384,11 @@ impl Mac {
                 Some(v) => v != 0,
                 None => d::io_property(m.batt, &m.k.max_cap).and_then(|p| d::to_i64(p.ptr())).is_some_and(|v| v > 0),
             };
+            if !m.has_batt
+                && let Some(t) = d::io_property(m.batt, &m.k.telemetry)
+            {
+                m.psu_loss_last = telemetry_uwh_watts(d::dict_i64(t.ptr(), &m.k.eff_loss));
+            }
         }
         m.init_smc(reg);
         if m.has_batt {
@@ -2224,7 +2237,14 @@ impl Mac {
             };
         }
         if self.p_in_id.is_some() {
-            self.p_in_last = d::io_property(self.batt, &self.k.telemetry).and_then(|t| telemetry_watts(d::dict_i64(t.ptr(), &self.k.power_in)));
+            if let Some(t) = d::io_property(self.batt, &self.k.telemetry) {
+                self.p_in_last = telemetry_watts(d::dict_i64(t.ptr(), &self.k.power_in));
+                if !self.has_batt {
+                    self.psu_loss_last = telemetry_uwh_watts(d::dict_i64(t.ptr(), &self.k.eff_loss));
+                }
+            } else {
+                self.p_in_last = None;
+            }
         }
     }
 
@@ -2346,7 +2366,7 @@ impl Mac {
             && let Some(w) = sm.read_float(d::fourcc(b"PSTR"), inf)
             && w > 0.0
         {
-            s.set_f(self.id.p_sys, 10, w as f64);
+            s.set_f(self.id.p_sys, 10, desktop_wall_watts(w as f64, self.has_batt, self.psu_loss_last));
             sys = true;
         }
         if let Some(inf) = self.smc_disp {
@@ -2476,11 +2496,12 @@ impl Mac {
         if self.batt == 0 || sys_from_smc {
             return;
         }
-        if let Some(t) = d::io_property(self.batt, &self.k.telemetry)
-            && let Some(mw) = d::dict_i64(t.ptr(), &self.k.sys_load)
-            && mw > 0
-        {
-            s.set_f(self.id.p_sys, 10, mw as f64 / 1000.0);
+        if let Some(t) = d::io_property(self.batt, &self.k.telemetry) {
+            let wall = (!self.has_batt).then(|| telemetry_uwh_watts(d::dict_i64(t.ptr(), &self.k.wall_est))).flatten();
+            let sys_load = d::dict_i64(t.ptr(), &self.k.sys_load).filter(|&mw| mw > 0).map(|mw| mw as f64 / 1000.0);
+            if let Some(w) = wall.or(sys_load) {
+                s.set_f(self.id.p_sys, 10, w);
+            }
         }
     }
 
@@ -2676,6 +2697,22 @@ fn pressure_pct(free_level: c_int) -> Option<i64> {
 /// A PowerTelemetryData milliwatt field as watts (negative = not a reading).
 fn telemetry_watts(mw: Option<i64>) -> Option<f64> {
     mw.filter(|&v| v >= 0).map(|v| v as f64 / 1000.0)
+}
+
+/// A PowerTelemetryData 1-second micro-watt-hour energy field
+/// (`AdapterEfficiencyLoss`, `WallEnergyEstimate`) converted to watts:
+/// `1 uWh / 1 s = 3.6 mW = 0.0036 W`.
+fn telemetry_uwh_watts(uwh: Option<i64>) -> Option<f64> {
+    uwh.filter(|&v| v > 0).map(|v| v as f64 * 0.0036).filter(|&w| w < 500.0)
+}
+
+/// Whole-system power from SMC `PSTR`: on battery-equipped laptops `PSTR` is
+/// the DC system draw directly; on battery-less desktop Macs (Mac mini, Mac
+/// Studio, iMac) whose AC/DC PSU is inside the chassis, add `PowerTelemetryData`
+/// `AdapterEfficiencyLoss` so `p.sys` matches AC wall draw (`WallEnergyEstimate`)
+/// while preserving `PSTR`'s 1 Hz responsiveness.
+fn desktop_wall_watts(dc_w: f64, has_batt: bool, psu_loss_w: Option<f64>) -> f64 {
+    if has_batt { dc_w } else { dc_w + psu_loss_w.unwrap_or(0.0) }
 }
 
 /// Convert raw CoreWLAN `CWInterface` readings into a `WifiInfo`. Returns
@@ -3584,6 +3621,28 @@ mod tests {
                 assert!(rate > 0.0 && rate < 100_000.0, "plausible tx_rate: {rate}");
             }
         }
+    }
+
+    #[test]
+    fn desktop_psu_loss_and_wall_estimate_conversion() {
+        // Real Mac mini M6 PowerTelemetryData values:
+        // idle: SystemLoad=1077 mW (SysEnC=299 uWh), EffLoss=453 uWh -> WallEst=752 uWh (~2.71 W)
+        assert!((telemetry_uwh_watts(Some(453)).unwrap() - 1.6308).abs() < 1e-9);
+        assert!((telemetry_uwh_watts(Some(752)).unwrap() - 2.7072).abs() < 1e-9);
+        // 12-core burn: SystemLoad=16059 mW (SysEnC=4460 uWh), EffLoss=597 uWh -> WallEst=5057 uWh (~18.21 W)
+        assert!((telemetry_uwh_watts(Some(597)).unwrap() - 2.1492).abs() < 1e-9);
+        assert!((telemetry_uwh_watts(Some(5057)).unwrap() - 18.2052).abs() < 1e-9);
+        // Absent, zero, negative, or implausibly large values are rejected
+        assert_eq!(telemetry_uwh_watts(None), None);
+        assert_eq!(telemetry_uwh_watts(Some(0)), None);
+        assert_eq!(telemetry_uwh_watts(Some(-10)), None);
+        assert_eq!(telemetry_uwh_watts(Some(200_000)), None);
+
+        // Desktop Mac (no battery) adds internal PSU loss to SMC PSTR;
+        // battery-equipped MacBook keeps DC PSTR untouched.
+        assert!((desktop_wall_watts(1.15, false, Some(1.6308)) - 2.7808).abs() < 1e-9);
+        assert!((desktop_wall_watts(1.15, false, None) - 1.15).abs() < 1e-9);
+        assert!((desktop_wall_watts(8.7, true, Some(1.6308)) - 8.7).abs() < 1e-9);
     }
 
     /// CPU per call of the parts sampled on the collector's tick:

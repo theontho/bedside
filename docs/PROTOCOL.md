@@ -1203,7 +1203,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `p.pkg`, `p.core`, `p.psys` | W | 10 | Linux RAPL / `amd_energy` package (summed across sockets), CPU cores, and platform (`psys`) power |
 | `p.apu`, `p.apu.cpu`, `p.apu.soc`, `p.apu.gfx` | W | 10 | AMD APU (gpu_metrics) |
 | `p.cpu`, `p.gpu`, `p.ane`, `p.dram` | W | 10 | Apple IOReport energy model (4 s averages; on M6+, where `Energy Model` omits CPU energy, `p.cpu` falls back to `PMP` / `Energy` histograms and absent rails are omitted). On Linux, `p.dram` is RAPL DRAM power. |
-| `p.sys` | W | 10 | whole Mac (SMC `PSTR`, every sample; without it the battery controller's `SystemLoad`) |
+| `p.sys` | W | 10 | whole Mac (SMC `PSTR`, every sample; on desktop Macs without a battery, adds `PowerTelemetryData` `AdapterEfficiencyLoss` for internal AC/DC PSU loss; without `PSTR`, falls back to `WallEnergyEstimate` / `SystemLoad`) |
 | `p.display` | W | 10 | Mac built-in display backlight (SMC `PDBR`, or `PBwo` on M5; about every 5 s, instantaneous); absent without such a key |
 | `p.in` | W | 10 | Mac laptops: power drawn from the adapter, 0 on battery (PowerTelemetryData `SystemPowerIn`, every 10 s) |
 | `batt` | % | 1 | battery charge (macOS, Linux `power_supply` batteries, Windows) |
