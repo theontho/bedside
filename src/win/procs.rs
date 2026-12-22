@@ -242,6 +242,13 @@ fn token_user(proc_: HANDLE, buf: &mut [u64; 64]) -> Option<*mut std::ffi::c_voi
     Some(buf[0] as usize as *mut std::ffi::c_void)
 }
 
+/// The user SID string (`"S-1-5-21-..."`) of process `pid`.
+pub fn sid_of(pid: u32) -> Option<String> {
+    let p = Handle::process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let mut buf = [0u64; 64];
+    sid_string(token_user(p.0, &mut buf)?)
+}
+
 /// This program's user as a SID string ("S-1-5-21-..."): what a scheduled
 /// task names its account by without a name lookup (USERDOMAIN is
 /// WORKGROUP, not the computer, in an SSH session).

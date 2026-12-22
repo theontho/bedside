@@ -3103,4 +3103,10 @@ fn hybrid_core_labels_support_ep_eps_and_p_first_layouts() {
     assert_eq!(s.clipped, 0);
     let itxt = screen_lines(&s).join("\n");
     assert!(itxt.contains("P0 ") && itxt.contains("P3 ") && itxt.contains("E4 ") && itxt.contains("E7 "), "expected P-first labels:\n{itxt}");
+
+    // 3. Overflowing remote cluster counts fall back safely without panicking
+    let mut bad = fake_state(&cfg, false);
+    bad.info.set(b"os=linux\nhost=bad\ncpu=Test\ncores=8\ncores.e=1e30\ncores.p=1e30\ncores.s=1\n");
+    assert_eq!(cpu::core_kind(&bad, 0, 8), 'C');
+    assert_eq!(cpu::core_kind(&bad, 7, 8), 'C');
 }

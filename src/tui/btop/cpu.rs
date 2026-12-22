@@ -531,7 +531,7 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
             if c > 0 {
                 pin.put(s, x0 - 1, y + row, '│', cx.div_st());
             }
-            core_entry(st, s, r, pin.sub(x0, y + row, ew, 1), i, nc, lw, gw, temp_on, hover_left_keep, hits, graphs);
+            core_entry(st, s, r, pin.sub(x0, y + row, ew, 1), i, lw, gw, temp_on, hover_left_keep, hits, graphs);
         }
         y += core_rows;
     }
@@ -1147,7 +1147,6 @@ fn core_entry(
     box_r: Rect,
     g: Reg,
     i: usize,
-    nc: usize,
     lw: usize,
     gw: usize,
     temp_on: bool,
@@ -1156,7 +1155,7 @@ fn core_entry(
     graphs: &mut GraphZones,
 ) {
     let cx = g.cx;
-    let lbl = sf!(8, "{}{i}", core_kind(st, i, nc));
+    let lbl = core_label(st, i);
     g.text(s, 0, 0, &lbl, BOLD);
     let mut x = lw + 1;
     let name = sf!(16, "c.{i}");

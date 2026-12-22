@@ -203,7 +203,7 @@ mod tests {
     fn windows_rails_without_system_meter() {
         let names = inputs(&["p.cpu".into(), "p.npu".into(), "p.in".into()]);
         assert_eq!(names, ["p.cpu", "p.npu"]);
-        let params = Params { baseline_watts: 0.0, psu_efficiency: 1.0 };
+        let params = Params { baseline_watts: 0.0, psu_efficiency: 1.0, model: false };
         let plan = WallPlan::new(&names, |n| names.iter().position(|x| x == n), params);
         assert_eq!(plan.eval(|i| Some([2.0, 1.0][i])).unwrap().w, 3.0);
         assert_eq!(wall(&look(&[("p.cpu", 2.0), ("p.npu", 1.0)]), &names, params).unwrap().w, 3.0);

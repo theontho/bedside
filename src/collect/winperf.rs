@@ -310,6 +310,12 @@ impl Readings {
         (n > 0).then(|| sum / f64::from(n))
     }
 
+    pub(super) fn clear_zones(&mut self) {
+        self.zones.clear();
+        self.passive_min = None;
+        self.throttle_reasons = 0;
+    }
+
     pub(super) fn record(&mut self, reg: &mut Registry, s: &mut Sample) {
         // Prefer the hottest explicitly CPU-labelled ACPI thermal zone when
         // DSDT `_STR` identifies CPU zones, falling back to hottest active zone.
@@ -431,18 +437,23 @@ pub(crate) mod native {
                 return self.rates.as_mut()?.sample(readings, on_battery);
             }
             if !self.helper.connected() {
+                readings.clear_zones();
+                readings.update(&[], &[Energy, Time, PowerMeter, Frequency, Base], on_battery);
                 return None;
             }
             if medium_tick {
                 if self.helper.query(b'Z', &mut self.h_order, &mut self.h_data) {
                     readings.update(&self.h_data, &self.h_order, on_battery);
                 } else {
-                    readings.update(&[], &[Temperature, PassiveLimit, ThrottleReason], on_battery);
+                    readings.clear_zones();
                 }
             }
             if self.helper.query(b'R', &mut self.h_order, &mut self.h_data) {
                 readings.update(&self.h_data, &self.h_order, on_battery)
             } else {
+                if !self.helper.connected() {
+                    readings.clear_zones();
+                }
                 readings.update(&[], &[Energy, Time, PowerMeter, Frequency, Base], on_battery)
             }
         }
@@ -863,5 +874,15 @@ mod tests {
         let mut s2 = String::new();
         r2.write_sensors(&mut s2);
         assert!(s2.contains("cpu\tThermal Limit\t%\t70\t100\n"), "{s2}");
+
+        // Clearing zones (e.g. when win-helper disconnects between thermal ticks)
+        // must stop publishing stale temperatures and throttling levels.
+        r.clear_zones();
+        assert_eq!(r.gpu_temp(), None);
+        let mut reg = Registry::new();
+        let mut samp = Sample::new();
+        r.record(&mut reg, &mut samp);
+        assert_eq!(reg.find("t.cpu"), None);
+        assert_eq!(reg.find("thermal"), None);
     }
 }

@@ -366,6 +366,8 @@ impl PanelState {
             let scan = sc.period_ns <= procs::PERIOD_SMALL_NS || sc.window_s == 0.0 || sc.due(now0, 100_000_000);
             if scan {
                 sc.scan_with_gpu(now0, pw.take(cpu_w), col.nvml());
+                #[cfg(windows)]
+                sc.fill_win_gpu(col.generic_gpu(), col.npu());
             }
             if scan || self.p_req_ns == 0 {
                 self.p_req_ns = now0;

@@ -816,6 +816,63 @@ fn aml_pkg_len(aml: &[u8], off: usize) -> Option<(usize, usize)> {
     (len >= hdr).then_some((hdr, len))
 }
 
+fn is_aml_name_seg(seg: &[u8]) -> bool {
+    seg.len() == 4 && (seg[0].is_ascii_uppercase() || seg[0] == b'_') && seg[1..].iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+/// Decode an AML `NameString` (ACPI §20.2.2) starting at `off` within `aml[..end]`.
+/// Returns `(final_segment_trimmed_uppercase, next_offset)` so bare names
+/// (`TZ0_`), rooted names (`\_TZ.TZ00`), multi-segment paths (`\_SB.PCI0.TZ01`),
+/// and parent-prefixed names (`^TZ2_`) all resolve cleanly.
+fn aml_name_string(aml: &[u8], off: usize, end: usize) -> Option<(String, usize)> {
+    let mut p = off;
+    if p >= end {
+        return None;
+    }
+    if aml[p] == b'\\' {
+        p += 1;
+    } else {
+        while p < end && aml[p] == b'^' {
+            p += 1;
+        }
+    }
+    if p >= end {
+        return None;
+    }
+    let seg_count = match aml[p] {
+        0x00 => return None, // NullName
+        0x2E => {
+            p += 1;
+            2usize
+        }
+        0x2F => {
+            if p + 1 >= end {
+                return None;
+            }
+            let n = usize::from(aml[p + 1]);
+            if n == 0 {
+                return None;
+            }
+            p += 2;
+            n
+        }
+        _ => 1usize,
+    };
+    let seg_bytes = seg_count.checked_mul(4)?;
+    let next = p.checked_add(seg_bytes)?;
+    if next > end {
+        return None;
+    }
+    for i in 0..seg_count {
+        if !is_aml_name_seg(&aml[p + i * 4..p + (i + 1) * 4]) {
+            return None;
+        }
+    }
+    let last = &aml[next - 4..next];
+    let seg = std::str::from_utf8(last).ok()?.trim_end_matches('_').to_ascii_uppercase();
+    (!seg.is_empty()).then_some((seg, next))
+}
+
 /// Extract ACPI `ThermalZone` `_STR` description strings from an ACPI DSDT or
 /// SSDT AML table into `out` (keyed by uppercase 4-char NameSeg without
 /// trailing `_`, e.g. `"TZ0"` -> `"CPU Cluster 0 Thermal Zone"`).
@@ -837,22 +894,14 @@ pub(crate) fn parse_acpi_thermal_zone_strs(aml: &[u8], out: &mut std::collection
         };
         let pkg_end = pkg_start.saturating_add(pkg_len).min(aml.len());
         let name_off = pkg_start + hdr;
-        if name_off + 4 > pkg_end {
+        let Some((zone_seg, body_off)) = aml_name_string(aml, name_off, pkg_end) else {
             p += 2;
             continue;
-        }
-        let raw_seg = &aml[name_off..name_off + 4];
-        let valid_seg = raw_seg[0].is_ascii_uppercase() || raw_seg[0] == b'_';
-        let valid_rest = raw_seg[1..].iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_');
-        if !valid_seg || !valid_rest {
-            p += 2;
-            continue;
-        }
-        let zone_seg = std::str::from_utf8(raw_seg).unwrap_or("").trim_end_matches('_').to_ascii_uppercase();
-        if !zone_seg.is_empty() && !out.contains_key(&zone_seg) {
+        };
+        if !out.contains_key(&zone_seg) {
             // Search inside this ThermalZone's package for `_STR` followed by
             // a UTF-16LE Unicode string buffer (ACPI spec §6.1.10).
-            let mut k = name_off + 4;
+            let mut k = body_off;
             while k + 8 < pkg_end {
                 if &aml[k..k + 4] == b"_STR" {
                     let scan_end = (k + 40).min(pkg_end);
@@ -2555,10 +2604,11 @@ mod tests {
 
     #[test]
     fn parses_acpi_thermal_zone_strs_and_friendly_names() {
-        // Synthetic DSDT with three ThermalZone packages carrying _STR UTF-16LE buffers
-        let make_tz = |seg: &[u8; 4], desc: &str| -> Vec<u8> {
+        // Synthetic DSDT with bare, rooted, dual, multi, and parent-prefixed
+        // ThermalZone AML NameStrings carrying _STR UTF-16LE buffers.
+        let make_tz = |name_bytes: &[u8], desc: &str| -> Vec<u8> {
             let mut body = Vec::new();
-            body.extend_from_slice(seg);
+            body.extend_from_slice(name_bytes);
             body.extend_from_slice(b"_STR");
             body.push(0x11); // BufferOp
             body.push(0x00); // placeholder
@@ -2580,13 +2630,24 @@ mod tests {
         aml.extend_from_slice(&make_tz(b"TZ0_", "CPU Cluster 0 Thermal Zone"));
         aml.extend_from_slice(&make_tz(b"TZ6_", "GPU Thermal Zone"));
         aml.extend_from_slice(&make_tz(b"TZ11", "NSP Thermal Zone"));
+        // Rooted DualNamePath: \_TZ.TZ00
+        aml.extend_from_slice(&make_tz(b"\\\x2E_TZ_TZ00", "Rooted GPU Thermal Zone"));
+        // Rooted MultiNamePath: \_SB.PCI0.TZ02
+        aml.extend_from_slice(&make_tz(b"\\\x2F\x03_SB_PCI0TZ02", "Chassis Skin Thermal Zone"));
+        // Parent-prefixed NameSeg: ^^TZ03
+        aml.extend_from_slice(&make_tz(b"^^TZ03", "Memory Thermal Zone"));
         let mut map = std::collections::BTreeMap::new();
         parse_acpi_thermal_zone_strs(&aml, &mut map);
         assert_eq!(map.get("TZ0").map(String::as_str), Some("CPU Cluster 0 Thermal Zone"));
         assert_eq!(map.get("TZ6").map(String::as_str), Some("GPU Thermal Zone"));
         assert_eq!(map.get("TZ11").map(String::as_str), Some("NSP Thermal Zone"));
+        assert_eq!(map.get("TZ00").map(String::as_str), Some("Rooted GPU Thermal Zone"));
+        assert_eq!(map.get("TZ02").map(String::as_str), Some("Chassis Skin Thermal Zone"));
+        assert_eq!(map.get("TZ03").map(String::as_str), Some("Memory Thermal Zone"));
 
-        // Truncated AML never panics
+        // Truncated or malformed AML NameStrings never panic
+        assert_eq!(aml_name_string(b"\\\x2F\x03_SB_", 0, 7), None);
+        assert_eq!(aml_name_string(b"\x00", 0, 1), None);
         let mut empty = std::collections::BTreeMap::new();
         parse_acpi_thermal_zone_strs(&[0x5B, 0x85, 0xFF], &mut empty);
         assert!(empty.is_empty());

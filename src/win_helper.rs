@@ -141,6 +141,7 @@ mod imp {
     use crate::collect::winperf::native::{Query, RATES, ZONES};
     use crate::win::Handle;
     use crate::win::ffi::*;
+    use std::collections::HashMap;
     use std::ffi::c_void;
     use std::ptr::null_mut;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -152,7 +153,15 @@ mod imp {
     const PIPE_TYPE_BYTE: u32 = 0;
     const PIPE_REJECT_REMOTE_CLIENTS: u32 = 8;
     const PIPE_UNLIMITED_INSTANCES: u32 = 255;
-    const GENERIC_WRITE: u32 = 0x4000_0000;
+    // Explicit named-pipe client rights: read/write data, attributes, and owner
+    // check, deliberately excluding FILE_CREATE_PIPE_INSTANCE (0x0004) so local
+    // Authenticated Users cannot create extra server instances under this name.
+    const FILE_READ_DATA: u32 = 0x0000_0001;
+    const FILE_WRITE_DATA: u32 = 0x0000_0002;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const CLIENT_PIPE_ACCESS: u32 = READ_CONTROL | SYNCHRONIZE | FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES;
     const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
     const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
     const ERROR_ACCESS_DENIED: u32 = 5;
@@ -163,6 +172,9 @@ mod imp {
     const SDDL_REVISION_1: u32 = 1;
     const PIPE_BUF: u32 = 64 << 10;
     const MAX_CLIENTS: usize = 16;
+    const MAX_PER_USER: usize = 6;
+    const FIRST_REQ_TIMEOUT_MS: u32 = 5_000;
+    const CLIENT_IDLE_MS: u32 = 30_000;
     const RESCAN_NS: u64 = 60_000_000_000;
 
     #[repr(C)]
@@ -198,6 +210,7 @@ mod imp {
         fn GetOverlappedResult(h: HANDLE, ov: *mut Overlapped, n: *mut u32, wait: BOOL) -> BOOL;
         fn WaitForMultipleObjects(n: u32, hs: *const HANDLE, all: BOOL, ms: u32) -> u32;
         fn CancelIoEx(h: HANDLE, ov: *mut Overlapped) -> BOOL;
+        fn GetNamedPipeClientProcessId(pipe: HANDLE, pid: *mut u32) -> BOOL;
     }
 
     #[link(name = "advapi32")]
@@ -259,24 +272,31 @@ mod imp {
         }
     }
 
+    fn helper_sddl(sid: &str, allow_local_users: bool) -> String {
+        if allow_local_users && (sid == "S-1-5-18" || sid == "S-1-5-32-544") {
+            // LocalSystem / Administrators: grant local Authenticated Users
+            // explicit client data-access rights without FILE_CREATE_PIPE_INSTANCE
+            // (PIPE_REJECT_REMOTE_CLIENTS blocks all network clients).
+            format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x{CLIENT_PIPE_ACCESS:08x};;;AU)")
+        } else {
+            format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})")
+        }
+    }
+
     impl Sd {
-        fn for_helper(allow_local_users: bool) -> io::Result<Sd> {
-            let sid = crate::win::procs::my_sid().ok_or_else(|| io::Error::other("cannot read this user's SID"))?;
-            let sddl_str = if allow_local_users && (sid == "S-1-5-18" || sid == "S-1-5-32-544") {
-                // LocalSystem / Administrators: allow local Authenticated Users
-                // read/write access to this narrow read-only PerfLib pipe
-                // (PIPE_REJECT_REMOTE_CLIENTS blocks all network clients).
-                "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)".to_string()
-            } else {
-                format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})")
-            };
-            let sddl = crate::win::wide(&sddl_str);
+        fn from_sddl(sddl_str: &str) -> io::Result<Sd> {
+            let sddl = crate::win::wide(sddl_str);
             let mut sd = null_mut();
             // SAFETY: NUL-terminated SDDL; sd receives a LocalAlloc'd block.
             if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut()) } == 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(Sd(sd))
+        }
+
+        fn for_helper(allow_local_users: bool) -> io::Result<Sd> {
+            let sid = crate::win::procs::my_sid().ok_or_else(|| io::Error::other("cannot read this user's SID"))?;
+            Self::from_sddl(&helper_sddl(&sid, allow_local_users))
         }
     }
 
@@ -394,24 +414,79 @@ mod imp {
         }
     }
 
-    fn serve_client(pipe: Handle, stop: Arc<Handle>, state: Arc<Mutex<PerfState>>, active: Arc<AtomicUsize>) {
-        struct Guard(Arc<AtomicUsize>);
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::Relaxed);
+    #[derive(Default)]
+    struct ClientSlots {
+        total: usize,
+        by_user: HashMap<String, usize>,
+    }
+
+    impl ClientSlots {
+        fn try_acquire(&mut self, user: &str) -> bool {
+            let cur = self.by_user.get(user).copied().unwrap_or(0);
+            if self.total >= MAX_CLIENTS || cur >= MAX_PER_USER {
+                return false;
+            }
+            self.total += 1;
+            *self.by_user.entry(user.to_string()).or_insert(0) += 1;
+            true
+        }
+
+        fn release(&mut self, user: &str) {
+            self.total = self.total.saturating_sub(1);
+            if let Some(n) = self.by_user.get_mut(user) {
+                if *n <= 1 {
+                    self.by_user.remove(user);
+                } else {
+                    *n -= 1;
+                }
             }
         }
-        let _guard = Guard(active);
+    }
+
+    fn client_user_key(pipe: &Handle) -> String {
+        let mut pid = 0u32;
+        // SAFETY: valid server-side pipe handle and writable u32 out-pointer.
+        if unsafe { GetNamedPipeClientProcessId(pipe.0, &mut pid) } != 0
+            && pid != 0
+            && let Some(sid) = crate::win::procs::sid_of(pid)
+        {
+            return sid;
+        }
+        "unknown".to_string()
+    }
+
+    fn serve_client(
+        pipe: Handle,
+        stop: Arc<Handle>,
+        state: Arc<Mutex<PerfState>>,
+        slots: Arc<Mutex<ClientSlots>>,
+        user: String,
+        first_timeout_ms: u32,
+        idle_timeout_ms: u32,
+    ) {
+        struct Guard {
+            slots: Arc<Mutex<ClientSlots>>,
+            user: String,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.slots.lock().unwrap_or_else(|e| e.into_inner()).release(&self.user);
+            }
+        }
+        let _guard = Guard { slots, user };
         let Ok(ev) = make_event() else { return };
         let mut req = [0u8; 2];
         let mut reply = Vec::with_capacity(4096);
+        let mut first = true;
         while !STOP.load(Ordering::Acquire) {
-            if pipe_read_exact(&pipe, &ev, Some(&stop), &mut req, INFINITE).is_err() {
+            let timeout = if first { first_timeout_ms } else { idle_timeout_ms };
+            if pipe_read_exact(&pipe, &ev, Some(&stop), &mut req, timeout).is_err() {
                 break;
             }
             if req[1] != b'\n' {
                 break;
             }
+            first = false;
             match req[0] {
                 b'V' => {
                     let v = encode_version();
@@ -448,7 +523,7 @@ mod imp {
         let sd = Sd::for_helper(allow_local_users)?;
         let mut cur = create_instance(pipe_name, &sd, true)?;
         let state = Arc::new(Mutex::new(PerfState::new()));
-        let active = Arc::new(AtomicUsize::new(0));
+        let slots = Arc::new(Mutex::new(ClientSlots::default()));
         let ev = make_event()?;
         on_ready();
 
@@ -495,14 +570,18 @@ mod imp {
             if !connected {
                 continue;
             }
-            if active.fetch_add(1, Ordering::Relaxed) >= MAX_CLIENTS {
-                active.fetch_sub(1, Ordering::Relaxed);
+            let user = client_user_key(&client);
+            if !slots.lock().unwrap_or_else(|e| e.into_inner()).try_acquire(&user) {
                 continue;
             }
-            let (st, stop_c, act) = (state.clone(), stop.clone(), active.clone());
-            if std::thread::Builder::new().name("bedside win-helper".into()).stack_size(64 << 10).spawn(move || serve_client(client, stop_c, st, act)).is_err()
+            let (st, stop_c, sl, u) = (state.clone(), stop.clone(), slots.clone(), user.clone());
+            if std::thread::Builder::new()
+                .name("bedside win-helper".into())
+                .stack_size(64 << 10)
+                .spawn(move || serve_client(client, stop_c, st, sl, u, FIRST_REQ_TIMEOUT_MS, CLIENT_IDLE_MS))
+                .is_err()
             {
-                active.fetch_sub(1, Ordering::Relaxed);
+                slots.lock().unwrap_or_else(|e| e.into_inner()).release(&user);
             }
         }
         Ok(())
@@ -549,7 +628,7 @@ mod imp {
             let h = unsafe {
                 CreateFileW(
                     w.as_ptr(),
-                    GENERIC_READ | GENERIC_WRITE,
+                    CLIENT_PIPE_ACCESS,
                     0,
                     null_mut(),
                     OPEN_EXISTING,
@@ -713,6 +792,80 @@ mod imp {
             drop(client);
             unsafe { SetEvent(stop.0) };
             srv.join().unwrap();
+        }
+
+        #[test]
+        fn sddl_excludes_create_pipe_instance_and_parses() {
+            const FILE_CREATE_PIPE_INSTANCE: u32 = 0x0000_0004;
+            assert_eq!(CLIENT_PIPE_ACCESS, 0x0012_0083);
+            assert_eq!(CLIENT_PIPE_ACCESS & FILE_CREATE_PIPE_INSTANCE, 0);
+            let sddl = helper_sddl("S-1-5-18", true);
+            assert!(!sddl.contains("GW"), "SDDL must not grant GENERIC_WRITE: {sddl}");
+            assert!(sddl.contains("(A;;0x00120083;;;AU)"), "unexpected AU ACE: {sddl}");
+            Sd::from_sddl(&sddl).expect("valid SDDL");
+        }
+
+        #[test]
+        fn client_slots_cap_per_user_and_total() {
+            let mut slots = ClientSlots::default();
+            for _ in 0..MAX_PER_USER {
+                assert!(slots.try_acquire("S-1-5-21-1"));
+            }
+            // Same user cannot exceed MAX_PER_USER
+            assert!(!slots.try_acquire("S-1-5-21-1"));
+            // Other users can still connect up to MAX_CLIENTS
+            for _ in 0..MAX_PER_USER {
+                assert!(slots.try_acquire("S-1-5-21-2"));
+            }
+            for _ in 0..(MAX_CLIENTS - 2 * MAX_PER_USER) {
+                assert!(slots.try_acquire("S-1-5-21-3"));
+            }
+            assert!(!slots.try_acquire("S-1-5-21-4"));
+            slots.release("S-1-5-21-1");
+            assert!(slots.try_acquire("S-1-5-21-1"));
+        }
+
+        #[test]
+        fn idle_client_times_out_and_releases_slot() {
+            let name = format!(r"\\.\pipe\bedside-win-helper-idle-{}-{}", std::process::id(), crate::sys::mono_ns());
+            let sd = Sd::for_helper(false).unwrap();
+            let pipe = create_instance(&name, &sd, true).unwrap();
+            let stop = Arc::new(make_event().unwrap());
+            let state = Arc::new(Mutex::new(PerfState { rates: None, zones: None, last_rescan_ns: 1 }));
+            let slots = Arc::new(Mutex::new(ClientSlots::default()));
+            assert!(slots.lock().unwrap().try_acquire("idle-user"));
+            let (st_srv, sl_srv, stop_srv) = (state.clone(), slots.clone(), stop.clone());
+            let srv = std::thread::spawn(move || {
+                let ev = make_event().unwrap();
+                let mut ov = Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, h_event: ev.0 };
+                let ok = unsafe { ConnectNamedPipe(pipe.0, &mut ov) != 0 || last_error() == ERROR_PIPE_CONNECTED };
+                if !ok && last_error() == ERROR_IO_PENDING {
+                    let mut n = 0u32;
+                    unsafe {
+                        WaitForSingleObject(ev.0, 5000);
+                        GetOverlappedResult(pipe.0, &mut ov, &mut n, 1);
+                    }
+                }
+                serve_client(pipe, stop_srv, st_srv, sl_srv, "idle-user".into(), 120, 120);
+            });
+
+            // Open pipe without sending any bytes; server must evict it and release the slot.
+            let w = crate::win::wide(&name);
+            let h = unsafe {
+                CreateFileW(
+                    w.as_ptr(),
+                    CLIENT_PIPE_ACCESS,
+                    0,
+                    null_mut(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                    null_mut(),
+                )
+            };
+            assert_ne!(h, INVALID_HANDLE_VALUE);
+            let _client_hold = Handle(h);
+            srv.join().unwrap();
+            assert_eq!(slots.lock().unwrap().total, 0);
         }
     }
 }
