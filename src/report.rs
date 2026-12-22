@@ -251,6 +251,18 @@ impl<'a> Source<'a> {
         self.get(key)?.parse().ok()
     }
 
+    /// Re-read the daemon's `INFO` lines over the live connection so dynamic
+    /// metadata (such as calibrated `power_est` / `power_est.gpu`) stays fresh
+    /// during long-running `tail` sessions.
+    pub fn refresh_info(&mut self) -> io::Result<()> {
+        let Some(cn) = &mut self.conn else { return Ok(()) };
+        let mut b = Vec::new();
+        proto::empty_frame(&mut b, proto::req::INFO);
+        cn.send(&b)?;
+        self.info = clean_info(&String::from_utf8_lossy(&cn.await_frame(resp::INFO, proto::ms(5000))?));
+        Ok(())
+    }
+
     pub fn params(&self) -> Params {
         Params {
             baseline_watts: self.num("baseline_watts").unwrap_or(30.0),

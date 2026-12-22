@@ -153,14 +153,22 @@ impl Cols {
         c
     }
 
+    #[cfg(test)]
     pub fn with_power_est(mut self, est: bool) -> Self {
         self.power_est = est;
         self
     }
 
+    #[cfg(test)]
     pub fn with_batt_model(mut self, model: Option<(f64, f64)>, gpu_slope: f64) -> Self {
         self.batt_model = model.map(|(base, slope)| (base, slope, gpu_slope));
         self
+    }
+
+    fn apply_power_info(&mut self, src: &Source) {
+        self.power_est = src.get("power_method") == Some("model");
+        let gpu = src.get("power_est.gpu").and_then(crate::energy::PowerEst::parse_gpu_info).unwrap_or(0.0);
+        self.batt_model = src.get("power_est").and_then(crate::energy::PowerEst::parse_info).map(|(b, s)| (b, s, gpu));
     }
 
     pub fn header(&self) -> String {
@@ -484,11 +492,13 @@ pub fn run(cfg: &Config, host: Option<&str>, opts: Opts) -> io::Result<()> {
     }
 }
 
+/// How often `bedside tail` refreshes `INFO` to pick up live `power_est` updates.
+const INFO_REFRESH_S: i64 = 60;
+
 fn cols_of(src: &Source) -> Cols {
-    Cols::new(&src.names, &|i| src.get(&format!("if.{i}")).map(str::to_string)).with_power_est(src.get("power_method") == Some("model")).with_batt_model(
-        src.get("power_est").and_then(crate::energy::PowerEst::parse_info),
-        src.get("power_est.gpu").and_then(crate::energy::PowerEst::parse_gpu_info).unwrap_or(0.0),
-    )
+    let mut c = Cols::new(&src.names, &|i| src.get(&format!("if.{i}")).map(str::to_string));
+    c.apply_power_info(src);
+    c
 }
 
 pub fn show_to(out: &mut dyn Write, cfg: &Config, host: Option<&str>, opts: Opts) -> io::Result<()> {
@@ -523,23 +533,33 @@ fn follow<'a>(out: &mut dyn Write, cfg: &'a Config, host: Option<&'a str>, src: 
     let mut iv = src.interval.max(1) as i64;
     let at = host.unwrap_or(&cfg.socket);
     let mut live = Some(src).filter(Source::is_remote);
+    let mut last_info = sys::now();
     if live.is_none() {
         crate::elog!("no daemon at {at}: waiting for it");
     }
     loop {
         std::thread::sleep(std::time::Duration::from_millis(1000 * iv as u64));
+        let now = sys::now();
         let src = match &mut live {
-            Some(s) => s,
+            Some(s) => {
+                if now.saturating_sub(last_info) >= INFO_REFRESH_S {
+                    last_info = now;
+                    if s.refresh_info().is_ok() {
+                        p.cols.apply_power_info(s);
+                    }
+                }
+                s
+            }
             None => match Source::reconnect(cfg, host) {
                 Ok(s) => {
                     iv = s.interval.max(1) as i64;
-                    // it may record other series than before
+                    last_info = now;
+                    // Refresh columns and power model even when query names are unchanged.
                     let cols = cols_of(&s);
-                    if cols.query != p.cols.query {
-                        p.cols = cols;
-                        if p.style == Style::Table {
-                            writeln!(out, "{}", p.cols.header())?;
-                        }
+                    let changed = cols.query != p.cols.query;
+                    p.cols = cols;
+                    if changed && p.style == Style::Table {
+                        writeln!(out, "{}", p.cols.header())?;
                     }
                     live.insert(s)
                 }
@@ -548,7 +568,6 @@ fn follow<'a>(out: &mut dyn Write, cfg: &'a Config, host: Option<&'a str>, src: 
                 Err(_) => continue,
             },
         };
-        let now = sys::now();
         // what a query reaches at full resolution, after a long absence
         let from = (last + 1).max(now - MAX_SAMPLES as i64 * iv);
         match fetch(src, &p.cols, from, now - now.rem_euclid(iv) + iv) {

@@ -282,17 +282,15 @@ fn clean_app_scope(seg: &str) -> Option<String> {
     {
         base = head;
     }
-    if let Some(rest) = base
-        .strip_prefix("flatpak-")
-        .or_else(|| base.strip_prefix("Hyprland-"))
-        .or_else(|| base.strip_prefix("hyprland-"))
-        .or_else(|| base.strip_prefix("sway-"))
-        .or_else(|| base.strip_prefix("niri-"))
-        .or_else(|| base.strip_prefix("uwsm-"))
+    // Only strip a launcher prefix when its trailing `-` was a literal
+    // separator in `raw` (not an escaped `\x2d` belonging to the app ID,
+    // such as `app-sway\x2dnotification\x2dcenter-1a2b3c4d.scope`).
+    if let Some(rest) =
+        ["flatpak-", "Hyprland-", "hyprland-", "sway-", "niri-", "uwsm-"].into_iter().find_map(|p| raw.starts_with(p).then(|| base.strip_prefix(p)).flatten())
         && !rest.is_empty()
     {
         base = rest;
-    } else if let Some(rest) = base.strip_prefix("gnome-").or_else(|| base.strip_prefix("kde-"))
+    } else if let Some(rest) = ["gnome-", "kde-"].into_iter().find_map(|p| raw.starts_with(p).then(|| base.strip_prefix(p)).flatten())
         && rest.contains('.')
     {
         base = rest;
