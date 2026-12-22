@@ -352,6 +352,12 @@ pub(crate) struct Guid {
     pub d4: [u8; 8],
 }
 
+impl Guid {
+    pub(crate) const fn new(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> Self {
+        Self { d1, d2, d3, d4 }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct WlanInterfaceInfo {
@@ -1077,6 +1083,104 @@ pub(crate) fn friendly_acpi_zone(raw_path: &str, acpi_str: Option<&str>) -> (&'s
         return ("board", "VRM".into());
     }
     if !seg.is_empty() { ("board", seg) } else { ("board", raw_path.to_string()) }
+}
+
+/// Format the list of Windows Services hosted by one PID into a compact
+/// `"svc:Name1,Name2,+N"` label fitting `MAX_CGROUP_LABEL_LEN` (64 UTF-8 bytes).
+pub(crate) fn format_win_services(names: Vec<String>) -> Option<String> {
+    let mut clean: Vec<String> = names
+        .into_iter()
+        .map(|s| s.chars().filter(|c| !matches!(c, '\t' | '\n' | '\r' | '\0')).collect::<String>().trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if clean.is_empty() {
+        return None;
+    }
+    clean.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()).then_with(|| a.cmp(b)));
+    clean.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+
+    const MAX_LEN: usize = crate::collect::cgroup::MAX_CGROUP_LABEL_LEN;
+    let mut out = String::from("svc:");
+    for (idx, name) in clean.iter().enumerate() {
+        let rem = clean.len() - idx;
+        let sep = if idx == 0 { "" } else { "," };
+        if idx == 0 {
+            let room = MAX_LEN - out.len();
+            let take = crate::sys::str_prefix(name, room);
+            out.push_str(take);
+            if take.len() < name.len() {
+                break;
+            }
+            continue;
+        }
+        // Leave room for `,+N` suffix if additional services remain after this one.
+        let tail_reserve = if rem > 1 { 6 } else { 0 };
+        if out.len() + sep.len() + name.len() + tail_reserve <= MAX_LEN {
+            out.push_str(sep);
+            out.push_str(name);
+        } else {
+            let suffix = format!(",+{rem}");
+            if out.len() + suffix.len() <= MAX_LEN {
+                out.push_str(&suffix);
+            }
+            break;
+        }
+    }
+    Some(out)
+}
+
+/// Well-known Windows Power Plan GUIDs -> friendly display name.
+pub(crate) fn power_plan_name(g: &Guid) -> Option<&'static str> {
+    // Balanced: 381b4222-f694-41f0-9685-ff5bb260df2e
+    const BALANCED: Guid = Guid::new(0x381b_4222, 0xf694, 0x41f0, [0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e]);
+    // High Performance: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c
+    const HIGH_PERF: Guid = Guid::new(0x8c5e_7fda, 0xe8bf, 0x4a96, [0x9a, 0x85, 0xa6, 0xe2, 0x3a, 0x8c, 0x63, 0x5c]);
+    // Power Saver: a1841308-3541-4fab-bc81-f71556f20b4a
+    const POWER_SAVER: Guid = Guid::new(0xa184_1308, 0x3541, 0x4fab, [0xbc, 0x81, 0xf7, 0x15, 0x56, 0xf2, 0x0b, 0x4a]);
+    // Ultimate Performance: e9a42b02-d5df-448d-aa00-03f14749eb61
+    const ULTIMATE: Guid = Guid::new(0xe9a4_2b02, 0xd5df, 0x448d, [0xaa, 0x00, 0x03, 0xf1, 0x47, 0x49, 0xeb, 0x61]);
+    if *g == BALANCED {
+        Some("Balanced")
+    } else if *g == HIGH_PERF {
+        Some("High Performance")
+    } else if *g == POWER_SAVER {
+        Some("Power Saver")
+    } else if *g == ULTIMATE {
+        Some("Ultimate Performance")
+    } else {
+        None
+    }
+}
+
+/// Windows 10/11 Power Mode (effective overlay scheme GUID) + Energy Saver flag
+/// -> friendly display name.
+pub(crate) fn power_mode_name(g: &Guid, energy_saver: bool) -> Option<&'static str> {
+    if energy_saver {
+        return Some("Energy Saver");
+    }
+    const ZERO: Guid = Guid::new(0, 0, 0, [0; 8]);
+    // Balanced: 381b4222-f694-41f0-9685-ff5bb260df2e
+    const BALANCED: Guid = Guid::new(0x381b_4222, 0xf694, 0x41f0, [0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e]);
+    // Best Power Efficiency (Win11) / Better Battery (Win10): 961cc777-2547-4f9d-8174-7d86181b8a7a
+    const EFFICIENCY: Guid = Guid::new(0x961c_c777, 0x2547, 0x4f9d, [0x81, 0x74, 0x7d, 0x86, 0x18, 0x1b, 0x8a, 0x7a]);
+    // Best Performance: ded574b5-45a0-4f42-8737-46345c09c238
+    const BEST_PERF: Guid = Guid::new(0xded5_74b5, 0x45a0, 0x4f42, [0x87, 0x37, 0x46, 0x34, 0x5c, 0x09, 0xc2, 0x38]);
+    // Legacy Win10 slider overlays
+    const BETTER_BATTERY: Guid = Guid::new(0x3af9_b8d9, 0x7c97, 0x431d, [0xad, 0x78, 0x34, 0xa8, 0xbf, 0xea, 0x43, 0x9f]);
+    const BETTER_PERF: Guid = Guid::new(0x7d24_baa7, 0x0b84, 0x480f, [0x84, 0x0c, 0x1b, 0x07, 0x43, 0xc0, 0x0f, 0x5f]);
+    if *g == EFFICIENCY {
+        Some("Best Power Efficiency")
+    } else if *g == BEST_PERF {
+        Some("Best Performance")
+    } else if *g == BALANCED || *g == ZERO {
+        Some("Balanced")
+    } else if *g == BETTER_BATTERY {
+        Some("Better Battery")
+    } else if *g == BETTER_PERF {
+        Some("Better Performance")
+    } else {
+        None
+    }
 }
 
 // ---------------------------------------------------------------- pure hot-path helpers
@@ -2062,12 +2166,81 @@ mod imp {
         } != 0;
         ok.then_some(val)
     }
+
+    /// Query the active Windows Power Plan name (`PowerGetActiveScheme` +
+    /// `PowerReadFriendlyName`) and effective Windows 10/11 Power Mode
+    /// (`PowerGetEffectiveOverlayScheme` + `GetSystemPowerStatus().SystemStatusFlag`).
+    pub(crate) fn query_power_policy() -> (Option<String>, Option<&'static str>) {
+        use crate::win::ffi::{GUID, GetModuleHandleW, GetSystemPowerStatus, LocalFree, PowerGetActiveScheme, PowerReadFriendlyName, SYSTEM_POWER_STATUS};
+        let mut plan: Option<String> = None;
+        let mut active_ptr: *mut GUID = std::ptr::null_mut();
+        // SAFETY: valid out-pointer; freed with LocalFree below.
+        if unsafe { PowerGetActiveScheme(std::ptr::null_mut(), &mut active_ptr) } == 0 && !active_ptr.is_null() {
+            // SAFETY: active_ptr points to a valid GUID allocated by PowerGetActiveScheme.
+            let raw = unsafe { *active_ptr };
+            let g = Guid::new(raw.d1, raw.d2, raw.d3, raw.d4);
+            if let Some(known) = power_plan_name(&g) {
+                plan = Some(known.to_string());
+            } else {
+                let mut sz = 0u32;
+                // SAFETY: querying required byte length for friendly name.
+                let rc = unsafe { PowerReadFriendlyName(std::ptr::null_mut(), active_ptr, std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), &mut sz) };
+                if rc == 0 && (2..=512).contains(&sz) {
+                    let mut buf = vec![0u8; sz as usize];
+                    // SAFETY: buf has sz writable bytes.
+                    if unsafe { PowerReadFriendlyName(std::ptr::null_mut(), active_ptr, std::ptr::null(), std::ptr::null(), buf.as_mut_ptr(), &mut sz) } == 0 {
+                        let n = (sz as usize / 2).min(buf.len() / 2);
+                        let wide: Vec<u16> = buf[..n * 2].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                        let s = crate::win::from_wide(&wide);
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            plan = Some(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+            // SAFETY: allocated by PowerGetActiveScheme.
+            unsafe { LocalFree(active_ptr.cast()) };
+        }
+
+        let mut ps = SYSTEM_POWER_STATUS::default();
+        // SAFETY: valid out-pointer.
+        let energy_saver = unsafe { GetSystemPowerStatus(&mut ps) } != 0 && ps.SystemStatusFlag == 1;
+
+        type FnOverlay = unsafe extern "system" fn(*mut GUID) -> u32;
+        static OVERLAY_FN: std::sync::OnceLock<Option<FnOverlay>> = std::sync::OnceLock::new();
+        let overlay_fn = *OVERLAY_FN.get_or_init(|| {
+            let name = crate::win::wide("powrprof.dll");
+            // SAFETY: powrprof.dll is linked by this binary and permanently loaded.
+            let m = unsafe { GetModuleHandleW(name.as_ptr()) };
+            if m.is_null() {
+                return None;
+            }
+            // SAFETY: matches PowerGetEffectiveOverlayScheme(GUID*).
+            unsafe { crate::sys::dlsym::<FnOverlay>(m, c"PowerGetEffectiveOverlayScheme") }
+        });
+        let mode = if energy_saver {
+            Some("Energy Saver")
+        } else if let Some(f) = overlay_fn {
+            let mut raw = GUID::default();
+            // SAFETY: valid GUID out-pointer.
+            if unsafe { f(&mut raw) } == 0 {
+                let g = Guid::new(raw.d1, raw.d2, raw.d3, raw.d4);
+                power_mode_name(&g, false)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (plan, mode)
+    }
 }
 
 #[cfg(windows)]
 pub(crate) use imp::{
     WinBatteryReader, WinWifi, on_removable_bus, query_acpi_thermal_names, query_cpu_clusters, query_drive_temps, query_drive_temps_into, query_nvme_smart,
-    query_sys_perf_info,
+    query_power_policy, query_sys_perf_info,
 };
 
 // ---------------------------------------------------------------- account names
@@ -2664,5 +2837,32 @@ mod tests {
         assert_eq!(friendly_acpi_zone(r"\_TZ.TZ00", None), ("board", "Thermal Zone 0".into()));
         assert_eq!(friendly_acpi_zone(r"\_TZ.THM1", None), ("board", "Thermal Zone 1".into()));
         assert_eq!(friendly_acpi_zone(r"\_SB.PCI0.EC.SKIN", None), ("board", "Chassis Skin".into()));
+    }
+
+    #[test]
+    fn formats_windows_services_and_maps_power_policy_guids() {
+        assert_eq!(format_win_services(vec![]), None);
+        assert_eq!(format_win_services(vec!["Audiosrv".into()]).as_deref(), Some("svc:Audiosrv"));
+        assert_eq!(
+            format_win_services(vec!["lmhosts".into(), "Dhcp".into(), "dhcp".into(), "EventLog\t\n".into()]).as_deref(),
+            Some("svc:Dhcp,EventLog,lmhosts")
+        );
+        // Many services sharing one svchost stay within MAX_CGROUP_LABEL_LEN with +N suffix
+        let many: Vec<String> = (0..15).map(|i| format!("ServiceName{i:02}")).collect();
+        let lbl = format_win_services(many).unwrap();
+        assert!(lbl.len() <= crate::collect::cgroup::MAX_CGROUP_LABEL_LEN, "{lbl}");
+        assert!(lbl.starts_with("svc:ServiceName00,") && lbl.contains(",+"), "{lbl}");
+
+        // Power Plan & Power Mode GUID mapping
+        let balanced = Guid::new(0x381b_4222, 0xf694, 0x41f0, [0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e]);
+        let best_perf = Guid::new(0xded5_74b5, 0x45a0, 0x4f42, [0x87, 0x37, 0x46, 0x34, 0x5c, 0x09, 0xc2, 0x38]);
+        let efficiency = Guid::new(0x961c_c777, 0x2547, 0x4f9d, [0x81, 0x74, 0x7d, 0x86, 0x18, 0x1b, 0x8a, 0x7a]);
+        let unknown = Guid::new(0x1111_2222, 0x3333, 0x4444, [5; 8]);
+        assert_eq!(power_plan_name(&balanced), Some("Balanced"));
+        assert_eq!(power_plan_name(&unknown), None);
+        assert_eq!(power_mode_name(&best_perf, false), Some("Best Performance"));
+        assert_eq!(power_mode_name(&efficiency, false), Some("Best Power Efficiency"));
+        assert_eq!(power_mode_name(&best_perf, true), Some("Energy Saver"));
+        assert_eq!(power_mode_name(&unknown, false), None);
     }
 }

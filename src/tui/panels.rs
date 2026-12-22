@@ -2294,8 +2294,7 @@ fn inspect_line(cx: &btop::Ctx, d: &procs::Inspect, wake_rate: Option<f64>) -> S
     if let (Some(res), Some(fp)) = (d.resident, d.footprint) {
         sep(&mut l);
         let _ = write!(l, "res {} footprint {}", cx.human(res as f64, ""), cx.human(fp as f64, ""));
-    }
-    if let Some(a) = d.anon {
+    } else if let Some(a) = d.anon {
         sep(&mut l);
         let _ = write!(l, "private {}", cx.human(a as f64, ""));
         if let Some(f) = d.file {
@@ -2305,7 +2304,12 @@ fn inspect_line(cx: &btop::Ctx, d: &procs::Inspect, wake_rate: Option<f64>) -> S
             let _ = write!(l, " shared {}", cx.human(sh as f64, ""));
         }
         if let Some(sw) = d.swap.filter(|&x| x > 0) {
-            let _ = write!(l, " swap {}", cx.human(sw as f64, ""));
+            sep(&mut l);
+            let _ = write!(l, "swap {}", cx.human(sw as f64, ""));
+        }
+        if let Some(res) = d.resident.filter(|&r| r > a) {
+            sep(&mut l);
+            let _ = write!(l, "res {}", cx.human(res as f64, ""));
         }
     }
     if let Some((v, i)) = d.ctx {
@@ -2397,7 +2401,12 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail, hover: Opti
     let ppid_part = if row.ppid > 0 { sf!(16, "ppid {}", row.ppid) } else { sf!(16, "") };
     let thr_part = if row.threads > 0 { sf!(16, "thr {}", row.threads) } else { sf!(16, "") };
     let user_part = if cx.privacy == 0 && !row.user.is_empty() { sf!(24, "{}", row.user) } else { sf!(24, "") };
-    let cg_part = if g.r.h < 6 && !row.cgroup.is_empty() { sf!(64, "cgroup {}", cx.cgroup(&row.cgroup)) } else { sf!(64, "") };
+    let cg_part = if g.r.h < 6 && !row.cgroup.is_empty() {
+        let shown = cx.cgroup(&row.cgroup);
+        if let Some(svc) = shown.strip_prefix("svc:") { sf!(64, "service {svc}") } else { sf!(64, "cgroup {shown}") }
+    } else {
+        sf!(64, "")
+    };
     let l0 = if w >= 56 {
         join_fit(&[&id_part, &ppid_part, &st_part, &thr_part, &user_part, &cg_part], " ", left_w)
     } else {
@@ -2690,8 +2699,13 @@ fn detail_extras(cx: &btop::Ctx, row: &procs::Row, e12span: f64) -> String {
         if !parts.is_empty() {
             parts.push_str(" · ");
         }
-        parts.push_str("cgroup ");
-        parts.push_str(&shown);
+        if let Some(svc) = shown.strip_prefix("svc:") {
+            parts.push_str("service ");
+            parts.push_str(svc);
+        } else {
+            parts.push_str("cgroup ");
+            parts.push_str(&shown);
+        }
     }
     parts
 }

@@ -1204,6 +1204,13 @@ pub struct Scanner {
     win_gpu_prev: HashMap<i32, (u64, i64), sys::FastBuildHasher>,
     #[cfg(windows)]
     win_gpu_next: HashMap<i32, (u64, i64), sys::FastBuildHasher>,
+    /// Windows: active Win32 service PID -> `"svc:..."` map (refreshed every 10 s).
+    #[cfg(windows)]
+    win_svcs: HashMap<u32, String>,
+    #[cfg(windows)]
+    win_svcs_ns: u64,
+    #[cfg(windows)]
+    win_svc_helper: crate::win_helper::Client,
     #[cfg(target_os = "linux")]
     drm: Option<crate::procgpu::ProcDrmScan>,
     // network (macOS nettop), on demand
@@ -1289,6 +1296,12 @@ impl Scanner {
             win_gpu_prev: HashMap::default(),
             #[cfg(windows)]
             win_gpu_next: HashMap::default(),
+            #[cfg(windows)]
+            win_svcs: HashMap::new(),
+            #[cfg(windows)]
+            win_svcs_ns: 0,
+            #[cfg(windows)]
+            win_svc_helper: crate::win_helper::Client::default(),
             #[cfg(target_os = "linux")]
             drm: (root == "/proc" && crate::procgpu::has_drm()).then(crate::procgpu::ProcDrmScan::new),
             net: NetPoller::default(),
@@ -2186,7 +2199,7 @@ impl Scanner {
                 }
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let _ = now_ns;
         #[cfg(target_os = "macos")]
         let helper_meta: HashMap<i32, crate::macos_helper::MetaRow, sys::FastBuildHasher> = if self.helper.is_active() {
@@ -2197,6 +2210,23 @@ impl Scanner {
         };
         #[cfg(windows)]
         let mut cmd_buf = Vec::new();
+        #[cfg(windows)]
+        {
+            const WIN_SVCS_EVERY_NS: u64 = 10_000_000_000;
+            if self.win_svcs_ns == 0 || now_ns.saturating_sub(self.win_svcs_ns) >= WIN_SVCS_EVERY_NS {
+                self.win_svcs_ns = now_ns.max(1);
+                match crate::win::procs::service_pids() {
+                    Ok(map) => self.win_svcs = map,
+                    Err(5) => {
+                        self.win_svc_helper.try_connect();
+                        if let Some(map) = self.win_svc_helper.query_services() {
+                            self.win_svcs = map;
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
         for i in top {
             let pid = self.list[i].pid;
             let (start, hit) = self.meta_hit(i, o.args);
@@ -2214,28 +2244,54 @@ impl Scanner {
                         self.list[i].state = m.state;
                     }
                 }
-                let args = if o.args { m.args.as_deref().unwrap_or("") } else { "" };
+                #[cfg(windows)]
+                let cg = self.win_svcs.get(&(pid as u32)).map(String::as_str).or_else(|| m.cgroup.as_deref().filter(|s| !s.starts_with("svc:")));
+                #[cfg(not(windows))]
+                let cg = m.cgroup.as_deref();
+                let raw_args = if o.args { m.args.as_deref().unwrap_or("") } else { "" };
                 let bundle = if o.args { m.bundle.as_deref() } else { None };
+                #[cfg(windows)]
+                let svc_args: String;
+                #[cfg(windows)]
+                let args = if o.args
+                    && let Some(svc) = cg.and_then(|s| s.strip_prefix("svc:"))
+                    && (raw_args.is_empty() || self.list[i].name.eq_ignore_ascii_case("svchost"))
+                {
+                    svc_args = if raw_args.is_empty() { svc.to_string() } else { format!("{svc} · {raw_args}") };
+                    svc_args.as_str()
+                } else {
+                    raw_args
+                };
+                #[cfg(not(windows))]
+                let args = raw_args;
                 #[cfg(target_os = "macos")]
                 {
                     self.list[i].e12 = self.apps.ledger.total(&self.list[i].name);
                 }
-                write_row(out, &self.list[i], &m.user, args, m.cgroup.as_deref(), bundle);
+                write_row(out, &self.list[i], &m.user, args, cg, bundle);
                 continue;
             }
             #[cfg(windows)]
-            let (user, args) = (
-                crate::win::procs::user_of(pid as u32).unwrap_or_default(),
-                if o.args {
+            let (user, args, cgroup) = {
+                let cg = self.win_svcs.get(&(pid as u32)).cloned();
+                let mut cmd = if o.args {
                     crate::win::command_line(pid as u32, &mut cmd_buf).map(|a| sys::str_prefix(&a, 512).to_string()).unwrap_or_default()
                 } else {
                     String::new()
-                },
-            );
+                };
+                if o.args
+                    && let Some(svc) = cg.as_deref().and_then(|s| s.strip_prefix("svc:"))
+                    && (cmd.is_empty() || self.list[i].name.eq_ignore_ascii_case("svchost"))
+                {
+                    cmd = if cmd.is_empty() { svc.to_string() } else { format!("{svc} · {cmd}") };
+                }
+                (crate::win::procs::user_of(pid as u32).unwrap_or_default(), cmd, cg)
+            };
             #[cfg(unix)]
             let mut user = String::new();
             #[cfg(unix)]
             let mut args = String::new();
+            #[cfg(unix)]
             #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
             let mut cgroup: Option<String> = None;
             #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
@@ -2594,7 +2650,7 @@ pub struct Inspect {
     pub swap: Option<u64>,
     /// Linux: voluntary / involuntary context switches
     pub ctx: Option<(u64, u64)>,
-    /// macOS: total context switches from `PROC_PIDTASKINFO`
+    /// macOS / Windows: total context switches (`PROC_PIDTASKINFO` / `SYSTEM_THREAD_INFORMATION.ContextSwitches`)
     pub csw: Option<u64>,
 }
 
@@ -2703,9 +2759,12 @@ pub fn inspect(pid: i32) -> Inspect {
     inspect_mac(pid, &mut out);
     #[cfg(windows)]
     {
-        if let Some((handles, mem)) = crate::win::procs::find_pid(pid as u32) {
-            out.fds = Some(handles as usize);
-            out.resident = Some(mem);
+        if let Some(info) = crate::win::procs::find_pid(pid as u32) {
+            out.fds = Some(info.handles as usize);
+            out.resident = Some(info.working_set);
+            out.anon = Some(info.private_ws);
+            out.swap = Some(info.pagefile.saturating_sub(info.private_ws));
+            out.csw = Some(info.ctx_switches);
         }
         out.arch = crate::win::procs::arch_of(pid as u32);
     }
@@ -3933,7 +3992,8 @@ mod tests {
         let d = inspect(me);
         // a priority class (CI runners start tests below normal)
         assert!(matches!(d.nice, Some(-10 | -5 | 0 | 10 | 19)), "{d:?}");
-        assert!(d.fds.unwrap() >= 3 && d.resident.unwrap() > 0, "{d:?}");
+        assert!(d.fds.unwrap() >= 3 && d.resident.unwrap() > 0 && d.anon.unwrap() > 0 && d.csw.unwrap() > 0, "{d:?}");
+        assert!(d.arch.is_some(), "{d:?}");
         let mut s = Scanner::new();
         s.scan(sys::mono_ns(), None);
         std::thread::sleep(std::time::Duration::from_millis(200));
