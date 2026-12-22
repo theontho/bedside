@@ -618,7 +618,11 @@ pub(crate) fn power_of<'a>(info: &'a Info, look: Look) -> Power<'a> {
         if let Some(w) = look("p.npu").filter(|&w| w > 0.05) {
             p.add("NPU", Some(w), None);
         }
-        p.total = Some(cpuw + look("p.gpu").unwrap_or(0.0) + look("p.ane").unwrap_or(0.0) + look("p.npu").unwrap_or(0.0));
+        let dram = look("p.dram");
+        if dram.is_some() {
+            p.add("DRAM", dram, None);
+        }
+        p.total = Some(cpuw + look("p.gpu").unwrap_or(0.0) + look("p.ane").unwrap_or(0.0) + look("p.npu").unwrap_or(0.0) + dram.unwrap_or(0.0));
         p.label = "chip";
         return p;
     }
@@ -776,6 +780,20 @@ fn windows_meter_power() {
     assert_eq!(p.total, Some(6.0));
     assert!(p.parts.iter().any(|part| part.label == "NPU" && part.w == Some(1.0)));
     assert!(p.parts.iter().any(|part| part.label == "Other" && part.w == Some(3.0)));
+}
+
+#[test]
+fn chip_power_includes_dram_without_system_meter() {
+    let info = Info::default();
+    let p = power_of(&info, &|name| match name {
+        "p.cpu" => Some(2.0),
+        "p.gpu" => Some(1.0),
+        "p.npu" => Some(0.5),
+        "p.dram" => Some(0.25),
+        _ => None,
+    });
+    assert_eq!(p.total, Some(3.75));
+    assert!(p.parts.iter().any(|part| part.label == "DRAM" && part.w == Some(0.25)));
 }
 
 #[test]

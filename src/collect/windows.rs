@@ -34,7 +34,7 @@
 use super::nvml::{self, Nvml};
 use super::parse::core_summary;
 use super::wingpu::{self, WinGpu};
-use super::winperf::{Query, Readings};
+use super::winperf::{Queries, Readings};
 use super::winsensors::{self, DriveTemps, SysPerfCounters, SystemPowerFallback, WifiSample, WinBatteryReader, WinWifi};
 use super::{Prof, clean_cpu_name, kib_per_s};
 use crate::collect::fs::Fs;
@@ -168,7 +168,7 @@ pub struct Win {
     last_medium: Option<u64>,
     power_buf: Vec<PROCESSOR_POWER_INFORMATION>,
     mhz_last: Option<f64>,
-    query: Option<Query>,
+    queries: Queries,
     readings: Readings,
     fs: Fs,
     cpu_name: String,
@@ -249,7 +249,7 @@ impl Win {
             last_medium: None,
             power_buf: Vec::new(),
             mhz_last: None,
-            query: Query::open(),
+            queries: Queries::default(),
             readings: Readings::default(),
             fs: Fs::default(),
             cpu_name: String::new(),
@@ -355,6 +355,7 @@ impl Win {
             }
         }
         self.scan_disks(reg);
+        self.queries.rescan();
         self.wifi.try_open();
         self.batt_reader.refresh_info();
     }
@@ -429,7 +430,7 @@ impl Win {
         self.sample_wifi(reg, s, slow_tick);
         self.sample_battery(reg, s, slow_tick, now_ns);
         let on_battery = self.batt_ids.is_some_and(|ids| s.get(ids[1]) == 0);
-        let actual = self.query.as_mut().and_then(|q| q.sample(&mut self.readings, on_battery));
+        let actual = self.queries.sample(&mut self.readings, on_battery, medium_tick);
         self.readings.record(reg, s);
         if actual.is_some() || medium_tick {
             self.mhz_last = actual.or_else(|| cpu_mhz(self.ncores.max(1), &mut self.power_buf));

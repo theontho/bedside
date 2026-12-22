@@ -1,5 +1,5 @@
-//! PerfLib V2 consumer. One local query, one call per sample. Only the
-//! query handle and its buffer need Windows; decode the bytes on any host.
+//! PerfLib V2 consumer. Query energy and clocks together; reading ACPI
+//! thermal zones can take several ms, so query them on the 5 s tick.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use super::winsensors::Guid;
@@ -22,8 +22,9 @@ enum Counter {
     Base,
 }
 use Counter::*;
-const COUNTERS: [(Guid, u32, Counter); 5] =
-    [(THERMAL, 3, Temperature), (METER, 2, Energy), (METER, 1, Time), (PROCESSOR, 33, Frequency), (PROCESSOR, 34, Base)];
+type Spec = (Guid, u32, Counter);
+const ZONES: [Spec; 1] = [(THERMAL, 3, Temperature)];
+const RATES: [Spec; 4] = [(METER, 2, Energy), (METER, 1, Time), (PROCESSOR, 33, Frequency), (PROCESSOR, 34, Base)];
 
 /// PERF_COUNTER_IDENTIFIER with a padded L"*" instance name (perflib.h).
 #[repr(C, align(8))]
@@ -81,7 +82,7 @@ fn parse(mut data: &[u8], order: &[Counter], name: &mut String, mut read: impl F
             name.clear();
             let words = inst[8..].chunks_exact(2).map(|w| u16::from_le_bytes([w[0], w[1]]));
             for ch in char::decode_utf16(words) {
-                match ch.ok()? {
+                match ch.unwrap_or(char::REPLACEMENT_CHARACTER) {
                     '\0' => {
                         if matches!(kind, Energy | Time) {
                             name.make_ascii_lowercase();
@@ -154,7 +155,6 @@ pub(super) struct Readings {
 
 impl Readings {
     fn update(&mut self, data: &[u8], order: &[Counter], on_battery: bool) -> Option<f64> {
-        self.watts.fill(None);
         let mut nz = 0;
         let ok = parse(data, order, &mut self.name, |kind, name, v| match kind {
             Temperature => {
@@ -181,13 +181,20 @@ impl Readings {
             }
             Energy | Time => pair(&mut self.meters, name).cur[usize::from(kind == Time)] = Some(v),
         });
+        // Only replace the sources this query sampled. A failed thermal
+        // read clears the held zones but must not reset either rate baseline.
+        if order.contains(&Temperature) {
+            self.zones.truncate(if ok.is_some() { nz } else { 0 });
+            if order.len() == 1 {
+                return None;
+            }
+        }
+        self.watts.fill(None);
         if ok.is_none() {
-            self.zones.clear();
             self.cores.clear();
             self.meters.clear();
             return None;
         }
-        self.zones.truncate(nz);
         self.meters.retain(|name, meter| {
             // Energy in pWh, Time in ms: 1 pWh/ms = 3.6e-6 W.
             if let Some(w) = meter.ratio(false).map(|r| r * 3.6e-6)
@@ -236,8 +243,26 @@ impl Readings {
     }
 }
 
+fn data(buf: &mut Vec<u64>, mut query: impl FnMut(&mut [u64], &mut u32) -> u32) -> Option<&[u8]> {
+    const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+    let mut used = 0;
+    for _ in 0..2 {
+        let bytes = size_of_val(buf.as_slice()) as u32;
+        let status = query(buf, &mut used);
+        match status {
+            0 if used <= bytes => {
+                // SAFETY: the initialized prefix, borrowed until the next query.
+                return Some(unsafe { std::slice::from_raw_parts(buf.as_ptr().cast(), used as usize) });
+            }
+            ERROR_NOT_ENOUGH_MEMORY if used > bytes && used <= 1024 * 1024 => buf.resize((used as usize).div_ceil(8), 0),
+            _ => return None,
+        }
+    }
+    None
+}
+
 #[cfg(windows)]
-pub(super) use native::Query;
+pub(super) use native::Queries;
 
 #[cfg(windows)]
 mod native {
@@ -252,7 +277,27 @@ mod native {
         fn PerfQueryCounterData(query: usize, data: *mut u64, bytes: u32, used: *mut u32) -> u32;
     }
 
-    pub(in crate::collect) struct Query {
+    #[derive(Default)]
+    pub(in crate::collect) struct Queries {
+        rates: Option<Query>,
+        zones: Option<Query>,
+    }
+
+    impl Queries {
+        pub(in crate::collect) fn rescan(&mut self) {
+            Query::refresh(&mut self.rates, RATES);
+            Query::refresh(&mut self.zones, ZONES);
+        }
+
+        pub(in crate::collect) fn sample(&mut self, readings: &mut Readings, on_battery: bool, medium_tick: bool) -> Option<f64> {
+            if medium_tick && let Some(q) = &mut self.zones {
+                q.sample(readings, on_battery);
+            }
+            self.rates.as_mut()?.sample(readings, on_battery)
+        }
+    }
+
+    struct Query {
         handle: usize,
         order: Vec<Counter>,
         buf: Vec<u64>,
@@ -266,11 +311,19 @@ mod native {
     }
 
     impl Query {
-        pub(in crate::collect) fn open() -> Option<Self> {
-            Self::new(COUNTERS)
+        // Providers can register after the daemon starts. Keep a working
+        // partial query unless the retry finds more counters.
+        fn refresh<const N: usize>(slot: &mut Option<Self>, specs: [Spec; N]) {
+            let have = slot.as_ref().map_or(0, |q| q.order.len());
+            if have < N
+                && let Some(q) = Self::new(specs)
+                && q.order.len() > have
+            {
+                *slot = Some(q);
+            }
         }
 
-        fn new(specs: [(Guid, u32, Counter); 5]) -> Option<Self> {
+        fn new<const N: usize>(specs: [Spec; N]) -> Option<Self> {
             let mut handle = 0;
             // SAFETY: local machine, valid out-pointer.
             if unsafe { PerfOpenQueryHandle(std::ptr::null(), &mut handle) } != 0 {
@@ -303,7 +356,7 @@ mod native {
                 }
             }
             let count = used as usize / size_of::<Identifier>();
-            let mut order = [None; 5];
+            let mut order = [None; N];
             for id in &ids[..count] {
                 if id.size as usize != size_of::<Identifier>() {
                     return None;
@@ -315,39 +368,33 @@ mod native {
             Some(q)
         }
 
-        fn data(handle: usize, buf: &mut Vec<u64>) -> Option<&[u8]> {
-            const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
-            let mut used = 0;
-            for _ in 0..2 {
-                let bytes = size_of_val(buf.as_slice()) as u32;
-                // SAFETY: live query and an 8-aligned buffer of `bytes` bytes.
-                let status = unsafe { PerfQueryCounterData(handle, buf.as_mut_ptr(), bytes, &mut used) };
-                match status {
-                    0 if used <= bytes => {
-                        // SAFETY: the initialized prefix, borrowed until the next query.
-                        return Some(unsafe { std::slice::from_raw_parts(buf.as_ptr().cast(), used as usize) });
-                    }
-                    ERROR_NOT_ENOUGH_MEMORY if used > bytes && used <= 1024 * 1024 => buf.resize((used as usize).div_ceil(8), 0),
-                    _ => return None,
-                }
-            }
-            None
-        }
-
-        pub(in crate::collect) fn sample(&mut self, readings: &mut Readings, on_battery: bool) -> Option<f64> {
-            readings.update(Self::data(self.handle, &mut self.buf).unwrap_or_default(), &self.order, on_battery)
+        fn sample(&mut self, readings: &mut Readings, on_battery: bool) -> Option<f64> {
+            let bytes = data(&mut self.buf, |buf, used| {
+                // SAFETY: live query and a writable, 8-aligned buffer of the supplied size.
+                unsafe { PerfQueryCounterData(self.handle, buf.as_mut_ptr(), size_of_val(buf) as u32, used) }
+            });
+            readings.update(bytes.unwrap_or_default(), &self.order, on_battery)
         }
     }
 
     #[test]
     #[ignore]
     fn query_cost() {
-        let mut q = Query::open().unwrap();
+        let [energy, time, freq, base] = RATES;
+        measure([energy, time], 10000);
+        measure([freq, base], 10000);
+        measure(RATES, 10000);
+        measure(ZONES, 2500);
+        measure([ZONES[0], energy, time, freq, base], 2500);
+    }
+
+    #[cfg(test)]
+    fn measure<const N: usize>(specs: [Spec; N], n: u64) {
+        let Some(mut q) = Query::new(specs) else { return };
         let mut r = Readings::default();
         let (mut reg, mut s) = (Registry::new(), Sample::new());
         q.sample(&mut r, false);
         let (cpu, wall) = (crate::win::process_cpu_ns(), crate::sys::mono_ns());
-        let n = 5000;
         for _ in 0..n {
             q.sample(&mut r, false);
             r.record(&mut reg, &mut s);
@@ -362,12 +409,19 @@ mod native {
 
     #[test]
     fn absent_counter_set() {
-        let mut specs = COUNTERS;
-        specs[0].0 = Guid::default();
-        if let Some(q) = Query::new(specs) {
-            assert!(!q.order.contains(&Temperature));
-        }
-        assert!(Query::new([(Guid::default(), 3, Temperature); 5]).is_none());
+        // Processor Frequency (17) is available even on Windows versions
+        // without Actual Frequency. A bogus set fails only its own identifier.
+        let good = (PROCESSOR, 17, Frequency);
+        let bad = (Guid::default(), 3, Temperature);
+        let mut slot = None;
+        Query::refresh(&mut slot, [bad]);
+        assert!(slot.is_none());
+        Query::refresh(&mut slot, [bad, good]);
+        assert_eq!(slot.as_ref().unwrap().order, [Frequency]);
+        Query::refresh(&mut slot, [bad, bad]);
+        assert_eq!(slot.as_ref().unwrap().order, [Frequency]);
+        Query::refresh(&mut slot, [good, (PROCESSOR, 18, Base)]);
+        assert_eq!(slot.unwrap().order.len(), 2);
     }
 }
 
@@ -406,6 +460,96 @@ mod tests {
         assert!(r.watts.iter().all(Option::is_none));
         r.update(SECOND, ORDER, true);
         assert!(r.watts[5].is_none());
+    }
+
+    #[test]
+    fn thermal_tick_holds_zones_without_resetting_rates() {
+        // Split the captured query immediately before the thermal counter.
+        const AT: usize = 2720;
+        let mut zones = [&FIRST[..48], &FIRST[AT..]].concat();
+        let mut fast = SECOND[..AT].to_vec();
+        for (b, count) in [(&mut zones, 1u32), (&mut fast, 4)] {
+            let size = b.len() as u32;
+            b[..4].copy_from_slice(&size.to_le_bytes());
+            b[4..8].copy_from_slice(&count.to_le_bytes());
+        }
+        let mut r = Readings::default();
+        r.update(FIRST, ORDER, false);
+        r.update(&zones, &[Temperature], false);
+        let held = r.zones.clone();
+        assert_eq!(held.len(), 12);
+        assert!(r.update(&fast, &ORDER[..4], false).is_some());
+        assert_eq!(r.zones, held);
+        let watts = r.watts;
+        assert!(watts[0].is_some());
+        r.update(&[], &[Temperature], false);
+        assert!(r.zones.is_empty());
+        assert_eq!(r.watts, watts);
+        assert_eq!(r.cores.len(), 18);
+    }
+
+    #[test]
+    fn malformed_zone_name_only_replaces_the_bad_character() {
+        let mut b = SECOND.to_vec();
+        // Unpaired high surrogate in the first thermal zone (\\_SB.TZ37).
+        b[2752..2754].copy_from_slice(&0xd800u16.to_le_bytes());
+        let mut r = Readings::default();
+        r.update(FIRST, ORDER, false);
+        assert!(r.update(&b, ORDER, false).is_some());
+        assert!(r.watts[0].is_some());
+        assert_eq!(r.zones.len(), 12);
+        assert_eq!(r.zones[0].0, "\u{fffd}_SB.TZ37");
+    }
+
+    #[test]
+    fn rate_pairs_follow_names_not_instance_order() {
+        let mut b = SECOND.to_vec();
+        // Swap two processor numerators (0,17 and 0,16) and two energy
+        // readings (PSU_USB and SYSTEM), leaving the denominators in place.
+        b[160..240].rotate_left(40);
+        b[1792..1872].rotate_left(40);
+        let mut r = Readings::default();
+        r.update(FIRST, ORDER, false);
+        let mut reference = Readings::default();
+        reference.update(FIRST, ORDER, false);
+        assert_eq!(r.update(&b, ORDER, false), reference.update(SECOND, ORDER, false));
+        assert_eq!(r.watts, reference.watts);
+    }
+
+    #[test]
+    fn meter_time_must_advance() {
+        let mut p = Pair { prev: Some((100, 20)), cur: [Some(200), Some(20)] };
+        assert_eq!(p.ratio(false), None);
+        p.cur = [Some(260), Some(30)];
+        assert_eq!(p.ratio(false), Some(6.0));
+    }
+
+    #[test]
+    fn data_grows_and_retries_once() {
+        let mut buf = vec![0; 1];
+        let mut calls = 0;
+        let result = data(&mut buf, |words, used| {
+            calls += 1;
+            *used = 17;
+            if calls == 1 {
+                return 8; // ERROR_NOT_ENOUGH_MEMORY
+            }
+            assert_eq!(words.len(), 3);
+            words.fill(u64::MAX);
+            0
+        });
+        assert_eq!(result.unwrap(), &[255; 17]);
+        assert_eq!(calls, 2);
+        let mut calls = 0;
+        assert!(
+            data(&mut buf, |words, used| {
+                calls += 1;
+                *used = size_of_val(words) as u32 + 8;
+                8
+            })
+            .is_none()
+        );
+        assert_eq!(calls, 2);
     }
 
     #[test]

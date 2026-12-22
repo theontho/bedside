@@ -137,7 +137,7 @@ every 30 s):
 - Fans (`fan.N`, plus target RPM `F<N>Tg` in sensors), Bluetooth/Apple HID
   peripheral batteries (`AppleDeviceManagementHIDEventService` in sensors),
   battery power (`batt.w`, + charging / − discharging) and
-  on laptops the power drawn from the adapter (`p.in`);
+  on laptops the power drawn from the adapter (`p.in`, 0 on battery);
   for the sensors box every SMC temperature, power, voltage and current key
   and the battery's health, cycles, charge rate, time remaining and adapter
   watts.
@@ -153,15 +153,17 @@ Server 2016 and newer, which is what Rust supports):
   ACPI zone. This is a proxy, not necessarily the CPU die: Windows gives
   paths, not the locations of the sensors. Thermal Zone Information's
   High Precision Temperature is in tenths of a kelvin; zero (inactive)
-  and readings outside 0–125 °C are ignored.
+  and readings outside 0–125 °C are ignored. The zones are read every
+  5 s and held between readings.
 - Where available, Energy Meter gives interval-average watts from changes
   in Energy (picowatt-hours) and Time (milliseconds). `p.cpu` sums the
   `cpu_cluster_*` rails; `p.gpu`, `p.npu`, `p.dram` and `p.sys` are the
-  GPU, NPU, memory and whole system. `p.in` is positive `psu_usb` adapter
-  input, omitted on battery. The system reading already includes the
-  components. These meters, thermal zones and Actual Frequency use one
-  PerfLib V2 query per sample, without WMI or PDH. The sets and rails
-  depend on the hardware and firmware; missing readings are omitted.
+  GPU, NPU, memory and whole system. The system reading already includes
+  the components. `p.in` is the `psu_usb` adapter input; it leaves a gap
+  on battery or when the meter reports no positive input on AC.
+  Energy Meter and Actual Frequency share one PerfLib V2 query per sample;
+  the slower thermal zones use a separate query. Neither needs WMI or PDH.
+  The sets and rails depend on the hardware and firmware.
 - A 1/5/15-minute load average. Windows keeps none, so bedside computes the
   Unix one: runnable threads counted every 5 s, damped the same way, along
   with `procs.blk` (threads waiting on paging/memory I/O).
