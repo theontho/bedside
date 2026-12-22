@@ -1891,12 +1891,89 @@ fn mobile_graphs_are_tall_and_layout_is_clean() {
         assert!(p92.gpu.h >= p91.gpu.h && p92.gpu.h >= 12, "p91.gpu={} p92.gpu={}", p91.gpu.h, p92.gpu.h);
     }
 
-    // core_summary_fit preserves max cN when no core >= 90%
+    // core_summary_fit preserves max core label when no core >= 90%
     let mut st = fake_state(&cfg, true);
     for v in &mut st.dir.vals {
         *v = (*v).min(60);
     }
-    assert!(core_summary_fit(&st, 10, 20).contains("max c"));
+    assert!(core_summary_fit(&st, 10, 20).contains("max E"));
+    assert_eq!(&*cpu::core_label(&st, 0), "E0");
+    assert_eq!(&*cpu::core_label(&st, 1), "E1");
+    assert_eq!(&*cpu::core_label(&st, 2), "P2");
+
+    // Homogeneous CPU keeps C0..CN and max cN
+    let linux_st = fake_state(&cfg, false);
+    assert_eq!(&*cpu::core_label(&linux_st, 0), "C0");
+    assert!(core_summary_fit(&linux_st, 8, 40).contains("max c"));
+
+    // 3-tier Apple Silicon (E / S / P) shows E/S/P core labels, S% in summary, and two cluster breaks
+    st.info.set(b"host=mac-mini-m6\nos=macos\ncpu=Apple M6\ncores=12\ncores.e=6\ncores.s=2\ngpu.m0=Apple M6 GPU\n");
+    assert_eq!(&*cpu::core_label(&st, 5), "E5");
+    assert_eq!(&*cpu::core_label(&st, 6), "S6");
+    assert_eq!(&*cpu::core_label(&st, 7), "S7");
+    assert_eq!(&*cpu::core_label(&st, 8), "P8");
+    assert_eq!(&*cpu::core_label(&st, 11), "P11");
+    for (k, v) in [("cpu.e", 12), ("cpu.p", 34), ("cpu.s", 88)] {
+        if let Some(&idx) = st.dir.map.get(k) {
+            st.dir.vals[idx] = v;
+        } else {
+            let idx = st.dir.names.len();
+            st.dir.names.push(k.into());
+            st.dir.scales.push(1);
+            st.dir.vals.push(v);
+            st.dir.map.insert(k.into(), idx);
+        }
+    }
+    let sum3 = core_summary_fit(&st, 10, 80);
+    assert!(sum3.contains("E 12% S 88% P 34%"), "{sum3}");
+
+    // Per-tier CPU clocks, Apple ANE/media detail, and unified memory bandwidth
+    for (k, v, sc) in [
+        ("cpu.mhz", 1800, 1),
+        ("cpu.e.mhz", 1000, 1),
+        ("cpu.s.mhz", 3200, 1),
+        ("cpu.p.mhz", 2400, 1),
+        ("ane.u", 42, 1),
+        ("p.ane", 18, 10),
+        ("media.enc", 15, 1),
+        ("media.dec", 30, 1),
+        ("mem.bw", 968, 10),
+    ] {
+        if let Some(&idx) = st.dir.map.get(k) {
+            st.dir.vals[idx] = v;
+            st.dir.scales[idx] = sc;
+        } else {
+            let idx = st.dir.names.len();
+            st.dir.names.push(k.into());
+            st.dir.scales.push(sc);
+            st.dir.vals.push(v);
+            st.dir.map.insert(k.into(), idx);
+        }
+    }
+    assert_eq!(&*cpu::cpu_freq_tag(&st.dir, true, 56, 8), "E 1.0 S 3.2 P 2.4 GHz");
+    assert_eq!(&*cpu::cpu_freq_tag(&st.dir, true, 24, 8), "1.8 GHz");
+    assert_eq!(&*cpu::cpu_freq_tag(&st.dir, false, 56, 8), "");
+    let mut ms = Screen::default();
+    ms.resize(120, 48);
+    st.draw(&mut ms);
+    let rendered = screen_lines(&ms).join("\n");
+    assert!(rendered.contains("E 1.0 S 3.2 P 2.4 GHz"), "per-tier clocks:\n{rendered}");
+    assert!(rendered.contains("ANE 42% 1.8W") && rendered.contains("enc 15% dec 30%"), "ANE/media detail:\n{rendered}");
+    assert!(rendered.contains("96.8 GB/s"), "mem.bw tag:\n{rendered}");
+    let mut wr = CoreWrap::new(80, &[(0, Some('E')), (6, Some('S')), (8, Some('P'))]);
+    let mut seps = Vec::new();
+    let mut tags = Vec::new();
+    for i in 0..12 {
+        let (_, sx, tag, _) = wr.place(i, 2);
+        if sx.is_some() {
+            seps.push(i);
+        }
+        if let Some((_, ch)) = tag {
+            tags.push((i, ch));
+        }
+    }
+    assert_eq!(seps, vec![6, 8]);
+    assert_eq!(tags, vec![(0, 'E'), (6, 'S'), (8, 'P')]);
 }
 
 #[test]
@@ -2848,4 +2925,23 @@ fn proc_box_renders_recorded_top_history_cgroups_and_drive_sensors() {
         hov_txt.contains(&format!("hist {clock0}")) && hov_txt.contains("train.py") && !hov_txt.contains("rsync"),
         "expected single hovered snapshot:\n{hov_txt}"
     );
+}
+
+#[test]
+fn pi4_modeled_power_renders_squiggly_estimate_indicators() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    st.info.set(
+        b"host=rpi4-hermes\nos=linux\ncpu=Cortex-A72\ncores=4\nboard=Raspberry Pi 4 Model B Rev 1.2\npower_method=model\nprice_per_kwh=0.55\ncurrency=$\n",
+    );
+    with_series(&mut st, &[("p.sys", 3.2, 10), ("p.cpu", 0.4, 10), ("p.gpu", 0.0, 10), ("cpu.mhz", 600.0, 1)]);
+    st.panel_show[BOX_POWER] = Some(true);
+    let mut s = Screen::default();
+    s.resize(120, 42);
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let txt = screen_lines(&s).join("\n");
+    assert!(txt.contains("↯≈3.2W"), "expected squiggly CPU/header power tag:\n{txt}");
+    assert!(txt.contains("≈3.2W total · board (est.)"), "expected power box est header:\n{txt}");
+    assert!(txt.contains("at ≈3.2W wall est."), "expected cost line without +30W baseline:\n{txt}");
 }

@@ -3,7 +3,22 @@
 use super::*;
 use crate::proto::marks::MarkKind;
 
-/// "E 36% P 27% · max c2 57% · 3 of 12 ≥90%".
+/// Short label for logical CPU `i`: `"E0"`, `"S6"`, `"P8"` on hybrid Apple
+/// Silicon (`cores.e > 0`), or `"C0"`, `"C1"`, ... on homogeneous CPUs.
+pub(super) fn core_label(st: &State, i: usize) -> crate::tui::SBuf<8> {
+    let n_e = st.info.num("cores.e").map_or(0, |n| n.max(0.0) as usize);
+    let prefix = if n_e == 0 {
+        'C'
+    } else if i < n_e {
+        'E'
+    } else {
+        let n_s = st.info.num("cores.s").map_or(0, |n| n.max(0.0) as usize);
+        if n_s > 0 && i < n_e + n_s { 'S' } else { 'P' }
+    };
+    sf!(8, "{prefix}{i}")
+}
+
+/// "E 36% P 27% · max P2 57% · 3 of 12 ≥90%".
 fn core_summary(st: &State, nc: usize) -> crate::tui::SBuf<128> {
     core_summary_inner(st, nc, None)
 }
@@ -30,14 +45,16 @@ fn core_summary_inner(st: &State, nc: usize, max_w: Option<usize>) -> crate::tui
             hot += 1;
         }
     }
-    let ep = match (d.get("cpu.e"), d.get("cpu.p")) {
-        (Some(e), Some(p)) => sf!(40, "E {e:.0}% P {p:.0}% · "),
-        _ => sf!(40, ""),
+    let ep = match (d.get("cpu.e"), d.get("cpu.p"), d.get("cpu.s")) {
+        (Some(e), Some(p), Some(su)) => sf!(48, "E {e:.0}% S {su:.0}% P {p:.0}% · "),
+        (Some(e), Some(p), None) => sf!(48, "E {e:.0}% P {p:.0}% · "),
+        _ => sf!(48, ""),
     };
     if let Some(mx) = d.get("cpu.max") {
         topv = mx;
     }
-    let base = sf!(128, "{ep}max c{top} {topv:.0}%");
+    let top_lbl = if st.info.num("cores.e").is_some_and(|e| e > 0.0) { core_label(st, top) } else { sf!(8, "c{top}") };
+    let base = sf!(128, "{ep}max {top_lbl} {topv:.0}%");
     let hots = if hot > 0 { sf!(32, " · {hot} of {nc} ≥90%") } else { sf!(32, "") };
     if !hots.is_empty() && max_w.is_none_or(|w| ulen(&base) + ulen(&hots) <= w) { sf!(128, "{base}{hots}") } else { base }
 }
@@ -334,8 +351,9 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
                 }
             }
         }
-        if let Some(w) = st.power(&|n| d.get(n)).total {
-            let tx = sf!(24, "↯{}", watts_str(w));
+        let pw = st.power(&|n| d.get(n));
+        if let Some(w) = pw.total {
+            let tx = sf!(24, "↯{}", watts_est_str(w, pw.estimated));
             // power does not squeeze the host name (only the battery may)
             if end > hx + host_w + ulen(&tx) + 3 {
                 end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(&tx, cx.warn_st())], false));
@@ -446,11 +464,7 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
     let pin = cx.reg(pr).sub(1, 1, pr.w.saturating_sub(2), pr.h.saturating_sub(2));
     {
         let model = st.cpu_model();
-        let freq = match d.get("cpu.mhz").filter(|_| cx.o.cpu_freq) {
-            Some(m) if m >= 1000.0 => sf!(24, "{:.1} GHz", m / 1000.0),
-            Some(m) => sf!(24, "{m:.0} MHz"),
-            None => sf!(24, ""),
-        };
+        let freq = cpu_freq_tag(d, cx.o.cpu_freq, pr.w, model.len());
         let fw = if freq.is_empty() { 0 } else { ulen(&freq) + 3 };
         let mlen = model.len().min(pr.w.saturating_sub(fw + 6));
         tag(cx, s, pr, 2, 0, th.div_line, &[(cut(&model, mlen), cx.title_st())], false);
@@ -505,9 +519,39 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
     }
 }
 
+/// CPU header frequency tag: per-tier Apple Silicon clocks (`E 1.0 S 3.2 P 2.4 GHz`)
+/// when active and fitting alongside the CPU model, else the single mean `cpu.mhz`.
+pub(super) fn cpu_freq_tag(d: &crate::tui::Dir, enabled: bool, panel_w: usize, model_len: usize) -> crate::tui::SBuf<32> {
+    if !enabled {
+        return sf!(32, "");
+    }
+    let tiers =
+        [("E", d.get("cpu.e.mhz").filter(|&m| m > 0.0)), ("S", d.get("cpu.s.mhz").filter(|&m| m > 0.0)), ("P", d.get("cpu.p.mhz").filter(|&m| m > 0.0))];
+    let n_active = tiers.iter().filter(|(_, v)| v.is_some()).count();
+    if n_active >= 2 {
+        let mut s = crate::tui::SBuf::<32>::new();
+        for (lbl, v) in tiers {
+            let Some(m) = v else { continue };
+            if !s.is_empty() {
+                let _ = write!(s, " ");
+            }
+            let _ = write!(s, "{lbl} {:.1}", m / 1000.0);
+        }
+        let _ = write!(s, " GHz");
+        if panel_w >= model_len.min(12) + ulen(&s) + 8 {
+            return s;
+        }
+    }
+    match d.get("cpu.mhz") {
+        Some(m) if m >= 1000.0 => sf!(32, "{:.1} GHz", m / 1000.0),
+        Some(m) => sf!(32, "{m:.0} MHz"),
+        None => sf!(32, ""),
+    }
+}
+
 /// The GPU details as one dim line under the GPU row: SM clock and throttle
-/// reason (NVIDIA), power against its limit, and the shared-memory pool (AMD
-/// GTT). False when there is nothing.
+/// reason (NVIDIA), power against its limit, Apple Silicon ANE/media engines,
+/// and the shared-memory pool (AMD GTT). False when there is nothing.
 fn has_detail(st: &State, row: &GpuRow) -> bool {
     let d = &st.dir;
     let pre = &row.prefix;
@@ -515,7 +559,7 @@ fn has_detail(st: &State, row: &GpuRow) -> bool {
     match row.kind {
         GpuKind::Nvidia => has("sm") || has("pl"),
         GpuKind::Amd => has("gttt") || has("pl"),
-        GpuKind::Apple => has("clk") || has("pl"),
+        GpuKind::Apple => has("clk") || has("pl") || d.has("ane.u") || d.has("media.enc") || d.has("media.dec"),
         GpuKind::Other => has("sm") || has("pl"),
     }
 }
@@ -535,10 +579,22 @@ fn gpu_detail(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) -> bool {
         let sep = if warn { " · " } else { "" };
         parts.push(sf!(48, "{clk:.0} MHz{sep}{}", why.unwrap_or("")));
     }
-    if row.kind == GpuKind::Apple
-        && let Some(clk) = k("clk")
-    {
-        parts.push(sf!(48, "{clk:.0} MHz"));
+    if row.kind == GpuKind::Apple {
+        if let Some(clk) = k("clk") {
+            parts.push(sf!(48, "{clk:.0} MHz"));
+        }
+        if let Some(u) = d.get("ane.u") {
+            match d.get("p.ane").filter(|&w| w > 0.05) {
+                Some(w) => parts.push(sf!(48, "ANE {u:.0}% {}", watts_str(w))),
+                None => parts.push(sf!(48, "ANE {u:.0}%")),
+            }
+        }
+        match (d.get("media.enc"), d.get("media.dec")) {
+            (Some(e), Some(dc)) => parts.push(sf!(48, "enc {e:.0}% dec {dc:.0}%")),
+            (Some(e), None) => parts.push(sf!(48, "enc {e:.0}%")),
+            (None, Some(dc)) => parts.push(sf!(48, "dec {dc:.0}%")),
+            (None, None) => {}
+        }
     }
     if let (Some(w), Some(l)) = (row.watts, k("pl"))
         && l > 0.0
@@ -630,11 +686,19 @@ pub(super) fn gpu_info_parts(st: &State, cx: &Ctx, row: &GpuRow) -> Vec<(crate::
     if let Some(f) = k("fan") {
         parts.push((sf!(40, "fan {:.0}%", f), false));
     }
-    if let Some(e) = k("enc") {
+    if let Some(e) = k("enc").or_else(|| (row.kind == GpuKind::Apple).then(|| d.get("media.enc")).flatten()) {
         parts.push((sf!(40, "enc {:.0}%", e), false));
     }
-    if let Some(e) = k("dec") {
+    if let Some(e) = k("dec").or_else(|| (row.kind == GpuKind::Apple).then(|| d.get("media.dec")).flatten()) {
         parts.push((sf!(40, "dec {:.0}%", e), false));
+    }
+    if row.kind == GpuKind::Apple
+        && let Some(u) = d.get("ane.u")
+    {
+        match d.get("p.ane").filter(|&w| w > 0.05) {
+            Some(w) => parts.push((sf!(40, "ANE {u:.0}% {}", watts_str(w)), false)),
+            None => parts.push((sf!(40, "ANE {u:.0}%"), false)),
+        }
     }
     if let (Some(w), Some(l)) = (row.watts, k("pl"))
         && l > 0.0
@@ -940,7 +1004,8 @@ pub(super) fn cpu_line(st: &State, s: &mut Screen, g: Reg, target: HoverTarget, 
     let cpu = d.get("cpu");
     let temp = d.get("t.cpu");
     let ttxt = temp.map_or(sf!(16, ""), |c| cx.temp(c));
-    let watts = cpu_watts(st).map_or(sf!(16, ""), watts_str);
+    let est = st.info.get("power_method") == Some("model");
+    let watts = cpu_watts(st).map_or(sf!(16, ""), |w| watts_est_str(w, est));
     let mut right = 5; // " 100%"
     if !ttxt.is_empty() {
         right += 1 + ulen(&ttxt);
@@ -996,7 +1061,8 @@ fn core_entry(
     graphs: &mut GraphZones,
 ) {
     let cx = g.cx;
-    g.text(s, 0, 0, &sf!(8, "C{i}"), BOLD);
+    let lbl = core_label(st, i);
+    g.text(s, 0, 0, &lbl, BOLD);
     let mut x = lw + 1;
     let name = sf!(16, "c.{i}");
     let tname = sf!(16, "t.c.{i}");
@@ -1009,7 +1075,7 @@ fn core_entry(
             graph::draw_crosshair(s, g.r.x + x, g.r.y, 1, col, cx.th.hi_fg, cx.o.graph_symbol);
             let tsrc = track(st, &tname);
             let t_opt = (!matches!(tsrc, BSrc::None)).then_some(&tsrc as &dyn Src);
-            draw_core_cpu_hover(st, cx, s, box_r, gw, col, i, &src, t_opt, bottom_left_keep, hits, graphs);
+            draw_core_cpu_hover(st, cx, s, box_r, gw, col, &lbl, &src, t_opt, bottom_left_keep, hits, graphs);
         }
         x += gw;
     }
@@ -1024,7 +1090,6 @@ fn core_entry(
             graphs.add(g.r.x + x + 1, g.r.y, 5, 1, kind);
             if let Some(col) = st.hover_col(kind, 5) {
                 graph::draw_crosshair(s, g.r.x + x + 1, g.r.y, 1, col, cx.th.hi_fg, cx.o.graph_symbol);
-                let lbl = sf!(8, "C{i}");
                 let target = HoverTarget::Box { r: box_r, col: cx.th.cpu_box, bottom_left_keep, bare_left_keep: 9 };
                 draw_temp_spark_hover(st, cx, s, target, 5, col, &lbl, &tsrc, Some(hits), Some(graphs));
             }
@@ -1036,8 +1101,19 @@ fn core_entry(
     }
 }
 
-fn e_break(st: &State) -> Option<usize> {
-    st.info.num("cores.e").map(|e| e.max(0.0) as usize)
+fn core_tiers(st: &State, nc: usize) -> ([(usize, Option<char>); 3], usize) {
+    let e = st.info.num("cores.e").map_or(0, |n| n.max(0.0) as usize);
+    if e == 0 || e >= nc {
+        return ([(0, None); 3], 0);
+    }
+    let s = st.info.num("cores.s").map_or(0, |n| n.max(0.0) as usize);
+    if s > 0 && e + s < nc {
+        ([(0, Some('E')), (e, Some('S')), (e + s, Some('P'))], 3)
+    } else if s > 0 {
+        ([(0, Some('E')), (e, Some('S')), (0, None)], 2)
+    } else {
+        ([(0, Some('E')), (e, Some('P')), (0, None)], 2)
+    }
 }
 
 /// Core `i`'s compact number and its value.
@@ -1046,12 +1122,13 @@ fn core_number(st: &State, i: usize) -> (Option<f64>, crate::tui::SBuf<8>) {
     (v, sf!(8, "{:.0}", v.unwrap_or(0.0).clamp(0.0, 100.0)))
 }
 
-/// Rows of the compact per-core numbers ("51 50 │ 72 53 ...") at width w.
+/// Rows of the compact per-core numbers ("E 51 50 │ P 72 53 ...") at width w.
 fn core_number_rows(st: &State, nc: usize, w: usize) -> usize {
     if nc == 0 {
         return 0;
     }
-    let mut wr = CoreWrap::new(w, e_break(st));
+    let (tiers, n) = core_tiers(st, nc);
+    let mut wr = CoreWrap::new(w, &tiers[..n]);
     for i in 0..nc {
         wr.place(i, core_number(st, i).1.len());
     }
@@ -1063,15 +1140,19 @@ fn core_numbers(st: &State, s: &mut Screen, g: Reg, nc: usize) -> usize {
     if nc == 0 {
         return 0;
     }
-    let mut wr = CoreWrap::new(g.r.w, e_break(st));
+    let (tiers, n) = core_tiers(st, nc);
+    let mut wr = CoreWrap::new(g.r.w, &tiers[..n]);
     for i in 0..nc {
         let (v, txt) = core_number(st, i);
-        let (_, sep_x, x) = wr.place(i, txt.len());
+        let (_, sep_x, tag_pos, x) = wr.place(i, txt.len());
         if wr.row >= g.r.h {
             return wr.row;
         }
         if let Some(sx) = sep_x {
             g.put(s, sx, wr.row, '│', PLAIN);
+        }
+        if let Some((tx, ch)) = tag_pos {
+            g.put(s, tx, wr.row, ch, cx.gtext());
         }
         g.text(s, x, wr.row, &txt, cx.pct_style(v));
     }

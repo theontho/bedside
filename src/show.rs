@@ -41,6 +41,8 @@ pub struct Cols {
     idx_net_tx: Range<usize>,
     idx_gpu: Option<[usize; 3]>,
     idx_power: Option<usize>,
+    /// True when power comes from a software power model (`power_method=model`).
+    power_est: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -107,6 +109,7 @@ impl Cols {
             idx_net_tx: 0..0,
             idx_gpu: None,
             idx_power: None,
+            power_est: false,
         };
         let mut q: Vec<String> = FIXED.iter().map(|s| s.to_string()).collect();
         if press == Press::Stall {
@@ -134,6 +137,11 @@ impl Cols {
         }
         c.query = q;
         c
+    }
+
+    pub fn with_power_est(mut self, est: bool) -> Self {
+        self.power_est = est;
+        self
     }
 
     pub fn header(&self) -> String {
@@ -188,7 +196,7 @@ impl Cols {
         }
         fn push_col(out: &mut String, width: usize, s: &str) {
             out.push(' ');
-            for _ in s.len()..width {
+            for _ in s.chars().count()..width {
                 out.push(' ');
             }
             out.push_str(s);
@@ -259,7 +267,16 @@ impl Cols {
         push_num(cell, fixed[9], 0);
         push_col(out, 5, cell);
         cell.clear();
-        push_num(cell, power, 0);
+        if let Some(w) = power {
+            if self.power_est {
+                cell.push('≈');
+                push_num(cell, Some(w), usize::from(w < 10.0));
+            } else {
+                push_num(cell, Some(w), 0);
+            }
+        } else {
+            cell.push('-');
+        }
         push_col(out, 6, cell);
         // gpu W/°C/%
         cell.clear();
@@ -435,7 +452,7 @@ pub fn run(cfg: &Config, host: Option<&str>, opts: Opts) -> io::Result<()> {
 }
 
 fn cols_of(src: &Source) -> Cols {
-    Cols::new(&src.names, &|i| src.get(&format!("if.{i}")).map(str::to_string))
+    Cols::new(&src.names, &|i| src.get(&format!("if.{i}")).map(str::to_string)).with_power_est(src.get("power_method") == Some("model"))
 }
 
 pub fn show_to(out: &mut dyn Write, cfg: &Config, host: Option<&str>, opts: Opts) -> io::Result<()> {
@@ -541,6 +558,10 @@ mod tests {
         let cols = Cols::new(&names(&["cpu", "p.module", "p.module.5v"]), &|_| None);
         let row = cols.row(0, &|n| (n == "p.module").then_some(12.0));
         assert_eq!(row.split_whitespace().rev().nth(1), Some("12"));
+
+        let est = Cols::new(&names(&["cpu", "p.sys"]), &|_| None).with_power_est(true);
+        let row_est = est.row(0, &|n| (n == "p.sys").then_some(3.2));
+        assert_eq!(row_est.split_whitespace().rev().nth(1), Some("≈3.2"), "{row_est}");
     }
 
     #[test]

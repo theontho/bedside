@@ -113,8 +113,11 @@ pub(super) fn on_energy(h: &mut FHost, r: &proto::RFrame, start: i64) {
 /// The energy at the wall in a power query's answer from a host with this
 /// info and sampling interval.
 pub(super) fn energy_of(info: &super::Info, interval_s: u32, r: &proto::RFrame, start: i64) -> Energy {
-    let params =
-        crate::energy::Params { baseline_watts: info.num("baseline_watts").unwrap_or(30.0), psu_efficiency: info.num("psu_efficiency").unwrap_or(0.9) };
+    let params = crate::energy::Params {
+        baseline_watts: info.num("baseline_watts").unwrap_or(30.0),
+        psu_efficiency: info.num("psu_efficiency").unwrap_or(0.9),
+        model: info.get("power_method") == Some("model"),
+    };
     let names: Vec<String> = r.series.iter().map(|s| s.name.clone()).collect();
     let plan = crate::energy::WallPlan::new(&names, |nm| names.iter().position(|x| x == nm), params);
     let (mut j, mut cov) = (0.0, 0.0);
@@ -369,6 +372,7 @@ pub(super) struct RowV {
     pub cpu: Option<f64>,
     pub mem: Option<f64>,
     pub watts: Option<f64>,
+    pub watts_est: bool,
     pub gpu: Option<f64>,
     pub load: Option<f64>,
     pub up: Option<f64>,
@@ -396,7 +400,9 @@ pub(super) fn row_v(h: &FHost) -> RowV {
     let d = &h.dir;
     r.cpu = d.get("cpu");
     r.mem = ram_pct(&|n| d.get(n));
-    r.watts = power_of(&h.info, &|n| d.get(n)).total;
+    let pw = power_of(&h.info, &|n| d.get(n));
+    r.watts = pw.total;
+    r.watts_est = pw.estimated;
     r.gpu = gpus_of(&h.info).filter_map(|g| d.get(&sf!(32, "{}.u", g.prefix))).reduce(f64::max);
     r.load = d.get("load1");
     if let Some(boot) = h.info.num("boot") {
@@ -601,7 +607,9 @@ pub(super) fn draw_table(
                 Col::Cpu => (pct(r.cpu), cx.pct_style(r.cpu)),
                 Col::Mem => (pct(r.mem), cx.pct_style(r.mem)),
                 Col::Gpu => (pct(r.gpu), cx.pct_style(r.gpu)),
-                Col::Power => (r.watts.map_or(sf!(24, "-"), |v| sf!(24, "{}", watts_str(v))), if r.watts.is_some() { Style::PLAIN } else { Style::DIM }),
+                Col::Power => {
+                    (r.watts.map_or(sf!(24, "-"), |v| sf!(24, "{}", watts_est_str(v, r.watts_est))), if r.watts.is_some() { Style::PLAIN } else { Style::DIM })
+                }
                 Col::Load => (r.load.map_or(sf!(24, "-"), |l| if l >= 100.0 { sf!(24, "{l:.0}") } else { sf!(24, "{l:.1}") }), Style::PLAIN),
                 Col::Up => (r.up.map_or(sf!(24, "-"), |u| sf!(24, "{}", up_str(u))), cx.gtext()),
             };
@@ -717,13 +725,14 @@ pub(super) fn sort_hint(f: &Fleet) -> SBuf<64> {
 pub(super) struct PRow {
     pub kwh: Option<f64>,
     pub watts: Option<f64>,
+    pub watts_est: bool,
     pub cost: Option<f64>,
     pub cur: String,
     pub hours: Option<f64>,
 }
 
 fn prow(h: &FHost, start: i64) -> PRow {
-    let mut r = PRow { cur: h.info.get("currency").unwrap_or("$").to_string(), ..PRow::default() };
+    let mut r = PRow { cur: h.info.get("currency").unwrap_or("$").to_string(), watts_est: h.info.get("power_method") == Some("model"), ..PRow::default() };
     if let Some(e) = h.energy.filter(|e| e.start == start) {
         r.kwh = Some(e.wh / 1000.0);
         r.hours = Some(e.covered_s / 3600.0);
@@ -787,10 +796,15 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
         let wait = |bit: u8| if pend & bit != 0 { sf!(24, "…") } else { sf!(24, "-") };
         let (txt, st): (SBuf<24>, Style) = match c {
             PCol::Host => return,
-            PCol::Kwh => (r.kwh.map_or(wait(PEND_ENERGY), kwh_str), cx.warn_st()),
-            PCol::Watts => (r.watts.map_or(wait(PEND_ENERGY), |v| sf!(24, "{}", watts_str(v))), Style::PLAIN),
+            PCol::Kwh => (r.kwh.map_or(wait(PEND_ENERGY), |k| if r.watts_est { sf!(24, "≈{}", kwh_str(k)) } else { kwh_str(k) }), cx.warn_st()),
+            PCol::Watts => (r.watts.map_or(wait(PEND_ENERGY), |v| sf!(24, "{}", watts_est_str(v, r.watts_est))), Style::PLAIN),
             PCol::Hours => (r.hours.map_or(wait(PEND_ENERGY), |v| if v < 10.0 { sf!(24, "{v:.1}h") } else { sf!(24, "{v:.0}h") }), cx.gtext()),
-            PCol::Cost => (r.cost.map_or(if r.kwh.is_some() { sf!(24, "-") } else { wait(PEND_ENERGY) }, |v| cur_str(&r.cur, v)), Style::PLAIN),
+            PCol::Cost => (
+                r.cost.map_or(if r.kwh.is_some() { sf!(24, "-") } else { wait(PEND_ENERGY) }, |v| {
+                    if r.watts_est { sf!(24, "≈{}", cur_str(&r.cur, v)) } else { cur_str(&r.cur, v) }
+                }),
+                Style::PLAIN,
+            ),
         };
         let st = if &*txt == "-" || &*txt == "…" { Style::DIM } else { st };
         value_cell(s, x, y, cw, &txt, st);
@@ -817,6 +831,7 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
         let t = PRow {
             kwh: sum(&|r| r.kwh),
             watts: sum(&|r| r.watts),
+            watts_est: false,
             cost: if one_cur { sum(&|r| r.cost) } else { None },
             cur: curs.first().copied().unwrap_or("$").to_string(),
             hours: None,

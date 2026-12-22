@@ -12,7 +12,7 @@ use super::graph::{self, ColorBy, Grad};
 use super::input::{Act, GraphHover, GraphKind, GraphZones, Hint, Hits, Nav};
 use super::opener::{Opener, lost_wait_ms, refusal, refused_wait_ms, retryable};
 use super::term::{Ink, Screen, Style};
-use super::{Dir, GpuKind, Hist, Info, gpus_of, power_of, sf, short_gpu_name, ulen, watts_str};
+use super::{Dir, GpuKind, Hist, Info, gpus_of, power_of, sf, short_gpu_name, ulen, watts_est_str};
 use crate::config::Host as CfgHost;
 use crate::proto::{self, Conn, ConnError, Fill, resp};
 use crate::sys::{self, LocalStream};
@@ -1187,10 +1187,12 @@ fn host_box(
     let span_ms = h.card_span_ms(in_.r.w, in_.r.h, cx.o.graph_symbol.cols());
     // the last live values of a host shown from its copy are stale
     let live = h.have && !h.copy_shown();
-    let pw = if live { power_of(&h.info, &|n| h.dir.get(n)).total } else { None };
+    let pw = if live { Some(power_of(&h.info, &|n| h.dir.get(n))) } else { None };
     let mut end = r.w - 1;
-    if let Some(w) = pw {
-        let txt = sf!(24, "↯{}", watts_str(w));
+    if let Some(pw) = pw
+        && let Some(w) = pw.total
+    {
+        let txt = sf!(24, "↯{}", watts_est_str(w, pw.estimated));
         if end > x + ulen(&txt) + 4 {
             end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(&txt, cx.warn_st())], false));
         }

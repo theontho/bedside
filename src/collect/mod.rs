@@ -17,8 +17,10 @@ pub mod cgroup_series;
 pub mod fs;
 pub mod netif;
 pub mod parse;
+pub mod rpi_power;
 pub mod smart_raw;
 pub mod storage_health;
+pub mod vcio_raw;
 
 #[cfg(target_os = "linux")]
 pub mod linux;

@@ -95,6 +95,8 @@ pub enum Unit {
     Rpm,
     /// stalled milliseconds per second (PSI totals)
     MsPerS,
+    /// memory / fabric bandwidth (GB/s)
+    GigaBytesPerS,
 }
 
 /// Display unit from a series name (see docs/PROTOCOL.md, "Series").
@@ -111,6 +113,7 @@ pub fn unit_of(name: &str) -> Unit {
         Some("MHz") => Unit::Mhz,
         Some("rpm") => Unit::Rpm,
         Some("ms/s") => Unit::MsPerS,
+        Some("GB/s") => Unit::GigaBytesPerS,
         Some(_) => Unit::Count,
         None => {
             if name.ends_with(".temp") {
@@ -134,6 +137,7 @@ pub fn unit_suffix(u: Unit) -> &'static str {
         Unit::Mhz => "MHz",
         Unit::Rpm => "rpm",
         Unit::MsPerS => "ms/s",
+        Unit::GigaBytesPerS => "GB/s",
         _ => "",
     }
 }
@@ -284,6 +288,14 @@ mod tests {
         assert_eq!(unit_of("n.eth0.rx"), Unit::Kibps);
         assert_eq!(unit_of("n.eth0.rxtot"), Unit::Mib);
         assert_eq!(unit_of("cpu.mhz"), Unit::Mhz);
+        assert_eq!(unit_of("cpu.e.mhz"), Unit::Mhz);
+        assert_eq!(unit_of("cpu.s.mhz"), Unit::Mhz);
+        assert_eq!(unit_of("cpu.p.mhz"), Unit::Mhz);
+        assert_eq!(unit_of("ane.u"), Unit::Pct);
+        assert_eq!(unit_of("media.enc"), Unit::Pct);
+        assert_eq!(unit_of("media.dec"), Unit::Pct);
+        assert_eq!(unit_of("mem.bw"), Unit::GigaBytesPerS);
+        assert_eq!(unit_of("wifi.cca"), Unit::Pct);
         assert_eq!(unit_of("m0.clk"), Unit::Mhz);
         assert_eq!(unit_of("t.c.3"), Unit::Celsius);
         assert_eq!(unit_of("load15"), Unit::Load);

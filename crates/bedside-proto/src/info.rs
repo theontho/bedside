@@ -271,11 +271,12 @@ impl Info {
     }
 
     /// The host's CPUs: `cores` logical CPUs, of which `cores.e` are
-    /// efficiency cores (Apple Silicon).
+    /// efficiency cores and `cores.s` are super cores (Apple Silicon).
     pub fn cores(&self) -> Option<Cores> {
         let logical = self.get("cores")?.trim().parse().ok()?;
         let efficiency = self.get("cores.e").and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-        Some(Cores { logical, efficiency })
+        let super_cores = self.get("cores.s").and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        Some(Cores { logical, efficiency, super_cores })
     }
 
     /// The CPU model (`cpu`).
@@ -376,12 +377,15 @@ pub struct Cores {
     /// efficiency cores (`cores.e`, Apple Silicon; 0 elsewhere): logical
     /// CPUs `c.0 .. c.(efficiency-1)`
     pub efficiency: u32,
+    /// super cores (`cores.s`, 3-tier Apple Silicon such as M6; 0 elsewhere):
+    /// logical CPUs `c.efficiency .. c.(efficiency + super_cores - 1)`
+    pub super_cores: u32,
 }
 
 impl Cores {
     /// Performance cores (or all logical CPUs where there is no split).
     pub fn performance(&self) -> u32 {
-        self.logical.saturating_sub(self.efficiency)
+        self.logical.saturating_sub(self.efficiency).saturating_sub(self.super_cores)
     }
 }
 
@@ -570,7 +574,9 @@ fs.root=/\nfs.tank=/tank\nfs.tank.dev=sdb,sdc\nhome_fs=tank\n",
         );
         assert_eq!(i.os(), Some(Os::MacOs));
         let c = i.cores().unwrap();
-        assert_eq!((c.logical, c.efficiency, c.performance()), (14, 4, 10));
+        assert_eq!((c.logical, c.efficiency, c.super_cores, c.performance()), (14, 4, 0, 10));
+        let m6 = Info::parse(b"os=macos\ncores=12\ncores.e=6\ncores.s=2\ncpu=Apple M6\n").cores().unwrap();
+        assert_eq!((m6.logical, m6.efficiency, m6.super_cores, m6.performance()), (12, 6, 2, 4));
         assert_eq!(i.cpu_model(), Some("Apple M4 Pro"));
         assert_eq!(i.boot(), Some(UNIX_EPOCH + Duration::from_secs(1_800_000_000)));
         assert_eq!(i.interval_duration(), Some(Duration::from_millis(500)));

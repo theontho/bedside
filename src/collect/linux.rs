@@ -7,6 +7,8 @@ use super::netif;
 use super::nvml::{self, Nvml};
 use super::parse::{self, CpuTicks, DiskCounters};
 use super::rapl::{Mode, Rapl};
+use super::rpi_power::{self, PeriphState, Pi4Model, client as vcio};
+use super::vcio_raw::VcioReading;
 use super::{Prof, clean_cpu_name};
 use crate::sensors::{self, Hwmon};
 use crate::series::{Registry, Sample};
@@ -607,6 +609,18 @@ pub struct Linux {
     /// chassis fans also become series (t.board, fan.N)
     hw: Hwmon,
     module_ids: Option<[u32; 4]>,
+    /// Single-rail I2C INA2xx hardware power monitor (`p.module`)
+    ina_power_id: Option<u32>,
+    /// Raspberry Pi 4 software power model state (active only when no hardware
+    /// power monitor is present)
+    pi4_model: Option<Pi4Model>,
+    /// `(p.sys, p.cpu, Option<p.gpu>)` series ids for the Pi 4 power model
+    pi4_ids: Option<(u32, u32, Option<u32>)>,
+    pi4_periph: PeriphState,
+    pi4_wall_last: Option<f64>,
+    /// Raspberry Pi VideoCore `/dev/vcio` mailbox client (direct or `bedside-vcio`)
+    vcio: vcio::Vcio,
+    vcio_last: VcioReading,
     orin_gpu_temp: Option<File>,
     jetson_load: Option<(u32, File)>,
     board_id: Option<u32>,
@@ -809,6 +823,13 @@ impl Linux {
             prof: Prof::new(PHASES, sys::mono_ns),
             hw: Hwmon::default(),
             module_ids: None,
+            ina_power_id: None,
+            pi4_model: None,
+            pi4_ids: None,
+            pi4_periph: PeriphState::default(),
+            pi4_wall_last: None,
+            vcio: vcio::Vcio::new_inactive(),
+            vcio_last: VcioReading::default(),
             orin_gpu_temp: None,
             jetson_load: None,
             board_id: None,
@@ -836,6 +857,16 @@ impl Linux {
         l.rapl = Rapl::new(now_ns);
         if l.rapl.mode != Mode::None {
             l.add_rapl(reg);
+        }
+        l.pi4_model = l.board.as_deref().and_then(rpi_power::parse_pi4_model);
+        if l.board.as_deref().is_some_and(|b| b.starts_with("Raspberry Pi")) {
+            l.vcio = vcio::Vcio::new(now_ns);
+            if l.vcio.mode != vcio::Mode::None {
+                l.vcio_last = l.vcio.read(now_ns);
+            }
+        }
+        if l.pi4_model.is_some() {
+            l.pi4_periph = rpi_power::probe_peripherals_in(Path::new("/sys"));
         }
         l.rescan(reg, now_ns);
         l.last_scan = now_ns;
@@ -1079,8 +1110,40 @@ impl Linux {
         if self.rapl.retry(now_ns) {
             self.add_rapl(reg);
         }
+        if self.vcio.retry(now_ns) {
+            self.vcio_last = self.vcio.read(now_ns);
+        }
+        self.sync_pi4_power(reg);
         if let Some(cg) = &mut self.cgroup {
             cg.reopen_missing();
+        }
+    }
+
+    fn has_hw_power(&self) -> bool {
+        self.rapl.mode != Mode::None || self.module_ids.is_some() || self.ina_power_id.is_some() || self.amd.iter().any(|a| a.apu)
+    }
+
+    /// Enable the Raspberry Pi 4 software power model only when no real
+    /// hardware power meter (RAPL, INA3221, INA2xx, AMD APU) is present.
+    fn sync_pi4_power(&mut self, reg: &mut Registry) {
+        if self.pi4_model.is_none() || self.has_hw_power() {
+            self.pi4_ids = None;
+            self.pi4_wall_last = None;
+            return;
+        }
+        let want_gpu = self.v3d.is_some();
+        match &mut self.pi4_ids {
+            Some((_, _, gpu)) => {
+                if want_gpu && gpu.is_none() {
+                    *gpu = Some(reg.add("p.gpu", 10));
+                }
+            }
+            None => {
+                let p_sys = reg.add("p.sys", 10);
+                let p_cpu = reg.add("p.cpu", 10);
+                let p_gpu = want_gpu.then(|| reg.add("p.gpu", 10));
+                self.pi4_ids = Some((p_sys, p_cpu, p_gpu));
+            }
         }
     }
 
@@ -1091,6 +1154,7 @@ impl Linux {
             self.hw.scan();
             self.module_ids =
                 self.hw.has_orin_power().then(|| ["p.module", "p.module.gpu_soc", "p.module.cpu_cv", "p.module.5v"].map(|name| reg.add(name, 10)));
+            self.ina_power_id = (self.module_ids.is_none() && self.hw.has_ina_power()).then(|| reg.add("p.module", 10));
             self.hw.scan_ns = sys::mono_ns();
             self.fan_ids.clear();
             let mut fans = 0;
@@ -1183,6 +1247,15 @@ impl Linux {
         }
         if let Some(b) = self.battery() {
             b.write(out);
+        }
+        if let Some(v) = self.vcio_last.core_volts() {
+            sensors::write_row(out, "voltage", "Core", "V", Some(v), None);
+        }
+        if let Some(c) = self.vcio_last.pmic_celsius() {
+            sensors::write_row(out, "board", "PMIC", "C", Some(c), None);
+        }
+        if self.pi4_ids.is_some() {
+            sensors::write_row(out, "power", "Board (est.)", "W", self.pi4_wall_last, None);
         }
         if let Some((_, id)) = self.uv
             && let Some(v) = sval(id)
@@ -1467,6 +1540,10 @@ impl Linux {
             for (id, watts) in ids.into_iter().zip([gpu + cpu + sys, gpu, cpu, sys]) {
                 s.set_f(id, 10, watts);
             }
+        } else if let Some(id) = self.ina_power_id
+            && let Some(watts) = self.hw.sample_ina_power()
+        {
+            s.set_f(id, 10, watts);
         }
         if medium_tick {
             self.last_medium = Some(now_ns);
@@ -1476,7 +1553,14 @@ impl Linux {
             if !self.freq.is_empty() || self.f_cpuinfo.is_some() {
                 self.mhz_last = self.read_mhz(&mut buf);
             }
+            if self.vcio.mode != vcio::Mode::None {
+                self.vcio_last = self.vcio.read(now_ns);
+            }
         }
+        if slow_tick && self.pi4_model.is_some() {
+            self.pi4_periph = rpi_power::probe_peripherals_in(Path::new("/sys"));
+        }
+        self.sample_pi4_power(reg, s);
         if !self.ct_files.is_empty() {
             for (&(slot, id), _) in self.ct_of_cpu.iter().zip(&self.cores_prev).filter(|(_, ticks)| **ticks != [0; 8]) {
                 if let Some(Some(v)) = self.ct_last.get(slot) {
@@ -1932,6 +2016,49 @@ impl Linux {
         }
     }
 
+    /// Raspberry Pi 4 software power estimation model (`p.sys`, `p.cpu`, `p.gpu`).
+    fn sample_pi4_power(&mut self, reg: &Registry, s: &mut Sample) {
+        let (Some(model), Some((p_sys, p_cpu, p_gpu))) = (self.pi4_model, self.pi4_ids) else {
+            return;
+        };
+        let Some(cpu_pct) = super::sval(reg, s, self.id.cpu) else {
+            return;
+        };
+        let cpu_mhz = self.mhz_last.unwrap_or(600.0);
+        let v3d_pct = self.v3d.as_ref().and_then(|v| super::sval(reg, s, v.id));
+        let cpu_temp_c = self.temps.iter().find(|t| t.name == "cpu").and_then(|t| t.last).map(|c| c as f64);
+        let (mut eth_kib_s, mut wifi_kib_s) = (0.0, 0.0);
+        for n in &self.nets {
+            if !n.seen {
+                continue;
+            }
+            let rate = super::sval(reg, s, n.ids[0]).unwrap_or(0.0) + super::sval(reg, s, n.ids[1]).unwrap_or(0.0);
+            match n.kind {
+                "ether" => eth_kib_s += rate,
+                "wifi" => wifi_kib_s += rate,
+                _ => {}
+            }
+        }
+        let est = rpi_power::estimate(&rpi_power::Pi4Input {
+            model,
+            cpu_pct,
+            cpu_mhz,
+            core_v: self.vcio_last.core_volts(),
+            v3d_pct,
+            cpu_temp_c,
+            periph: self.pi4_periph,
+            eth_kib_s,
+            wifi_kib_s,
+            psu_efficiency: rpi_power::DEFAULT_PSU_EFFICIENCY,
+        });
+        s.set_f(p_sys, 10, est.wall_w);
+        s.set_f(p_cpu, 10, est.cpu_w);
+        if let (Some(gid), Some(gw)) = (p_gpu, est.gpu_w) {
+            s.set_f(gid, 10, gw);
+        }
+        self.pi4_wall_last = Some(est.wall_w);
+    }
+
     /// Raspberry Pi: V3D GPU busy % and the firmware's under-voltage alarm.
     fn sample_pi(&mut self, s: &mut Sample) {
         if let Some(v3d) = &mut self.v3d {
@@ -2037,6 +2164,18 @@ impl Linux {
             Mode::Helper => out.push_str("rapl=helper\n"),
             Mode::Direct => out.push_str("rapl=direct\n"),
             Mode::None => {}
+        }
+        if self.pi4_ids.is_some() {
+            out.push_str("power_method=model\n");
+        }
+        match self.vcio.mode {
+            vcio::Mode::Helper => out.push_str("vcio=helper\n"),
+            vcio::Mode::Direct => out.push_str("vcio=direct\n"),
+            vcio::Mode::None => {
+                if !self.vcio.problem.is_empty() {
+                    let _ = writeln!(out, "note.vcio={}", self.vcio.problem);
+                }
+            }
         }
         for (k, &(_, item)) in self.fan_ids.iter().enumerate() {
             let it = &self.hw.items[item];

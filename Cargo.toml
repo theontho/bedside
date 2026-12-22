@@ -68,6 +68,13 @@ path = "src/bin/bedside-rapl.rs"
 name = "bedside-smart"
 path = "src/bin/bedside-smart.rs"
 
+# Linux (Raspberry Pi): optional helper for reading /dev/vcio VideoCore mailbox
+# telemetry (core voltage, PMIC temperature) when the daemon user is not in the
+# `video` group, given cap_dac_override (INSTALL.md, "Raspberry Pi VideoCore helper")
+[[bin]]
+name = "bedside-vcio"
+path = "src/bin/bedside-vcio.rs"
+
 # What a build includes (docs/FEATURES.md). Everything is on by default; a
 # build without a feature behaves like a daemon with it switched off in
 # config.toml, and a config that turns on a feature that is not built in gets

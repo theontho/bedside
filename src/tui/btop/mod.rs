@@ -13,7 +13,7 @@
 use super::graph::{self, ColorBy, Grad};
 use super::input::{Act, GraphKind, GraphZones, Hits};
 use super::term::{Ink, Screen, Style};
-use super::{CoreWrap, GpuKind, Hist, Power, Src, State, View, btheme, cut, sf, short_gpu_name, sys, ulen, watts_str};
+use super::{CoreWrap, GpuKind, Hist, Power, Src, State, View, btheme, cut, sf, short_gpu_name, sys, ulen, watts_est_str, watts_str};
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
@@ -54,7 +54,7 @@ fn draw_ticker(st: &mut State, cx: &Ctx, s: &mut Screen) {
             }
             let pw = st.power(&|n| st.dir.get(n));
             let pws = match pw.total {
-                Some(t) => sf!(24, "↯{} ", watts_str(t)),
+                Some(t) => sf!(24, "↯{} ", watts_est_str(t, pw.estimated)),
                 None => sf!(24, ""),
             };
             let right = sf!(64, "{pws}▼{} ▲{}", dv.rx.map_or(sf!(24, "-"), mbps), dv.tx.map_or(sf!(24, "-"), mbps));
@@ -254,7 +254,7 @@ fn power_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, pw: &Power, hits: &m
     let d = &st.dir;
     let mut x = in_.text(s, 0, 0, "↯ ", cx.warn_st());
     if let Some(tot) = pw.total {
-        x += in_.text(s, x, 0, &watts_str(tot), BOLD);
+        x += in_.text(s, x, 0, &watts_est_str(tot, pw.estimated), BOLD);
         x += in_.text(s, x, 0, &sf!(96, " total · {}", pw.label), PLAIN);
     } else {
         x += in_.text(s, x, 0, "total n/a", PLAIN);
@@ -311,9 +311,9 @@ fn power_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, pw: &Power, hits: &m
             continue;
         };
         let share = match (pt.limit, pw.total) {
-            (Some(l), _) => sf!(40, "{} of {l:.0}W", watts_str(w)),
-            (None, Some(_)) => sf!(40, "{} {:3.0}%", watts_str(w), 100.0 * w / reference),
-            _ => sf!(40, "{}", watts_str(w)),
+            (Some(l), _) => sf!(40, "{} of {l:.0}W", watts_est_str(w, pw.estimated)),
+            (None, Some(_)) => sf!(40, "{} {:3.0}%", watts_est_str(w, pw.estimated), 100.0 * w / reference),
+            _ => sf!(40, "{}", watts_est_str(w, pw.estimated)),
         };
         let rw = ulen(&share);
         if g.r.w > lw + 1 + rw + 2 {

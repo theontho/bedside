@@ -12,6 +12,7 @@ const FIXED: [&str; 8] = [series::P_MODULE, series::P_SYS, series::P_APU, series
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     System,
+    Model,
     Estimate,
 }
 
@@ -19,12 +20,14 @@ impl Method {
     pub fn tag(self) -> &'static str {
         match self {
             Method::System => "system",
+            Method::Model => "model",
             Method::Estimate => "estimate",
         }
     }
     pub fn text(self) -> &'static str {
         match self {
             Method::System => "whole machine (battery controller)",
+            Method::Model => "estimated: software power model (CPU/GPU/freq/voltage)",
             Method::Estimate => "estimated: (measured parts + baseline) / PSU efficiency",
         }
     }
@@ -40,11 +43,14 @@ pub struct Wall {
 pub struct Params {
     pub baseline_watts: f64,
     pub psu_efficiency: f64,
+    /// True when `p.sys` comes from a software power model (e.g. Raspberry Pi 4)
+    /// rather than a hardware whole-system sensor.
+    pub model: bool,
 }
 
 impl Default for Params {
     fn default() -> Self {
-        Params { baseline_watts: 30.0, psu_efficiency: 0.9 }
+        Params { baseline_watts: 30.0, psu_efficiency: 0.9, model: false }
     }
 }
 
@@ -53,7 +59,7 @@ impl Default for Params {
 #[cfg(test)]
 pub fn wall(look: &dyn Fn(&str) -> Option<f64>, names: &[String], p: Params) -> Option<Wall> {
     if let Some(w) = look(series::P_SYS) {
-        return Some(Wall { w, method: Method::System });
+        return Some(Wall { w, method: if p.model { Method::Model } else { Method::System } });
     }
     let mut parts: Option<f64> = None;
     if let Some(w) = look(series::P_MODULE).or_else(|| look(series::P_APU)) {
@@ -107,7 +113,7 @@ impl WallPlan {
     #[inline]
     pub fn eval(&self, get: impl Fn(usize) -> Option<f64>) -> Option<Wall> {
         if let Some(w) = self.p_sys.and_then(&get) {
-            return Some(Wall { w, method: Method::System });
+            return Some(Wall { w, method: if self.params.model { Method::Model } else { Method::System } });
         }
         let mut parts: Option<f64> = None;
         if let Some(w) = self.p_module.and_then(&get).or_else(|| self.p_apu.and_then(&get)) {
@@ -170,17 +176,20 @@ mod tests {
     fn module_is_a_measured_part_and_sys_takes_precedence() {
         let names = inputs(&["p.module".into(), "p.module.5v".into(), "g0.pw".into(), "p.sys".into()]);
         assert_eq!(names, ["p.module", "g0.pw", "p.sys"]);
-        let plan = WallPlan::new(&names, |n| names.iter().position(|x| x == n), Params { baseline_watts: 2.0, psu_efficiency: 0.8 });
+        let plan = WallPlan::new(&names, |n| names.iter().position(|x| x == n), Params { baseline_watts: 2.0, psu_efficiency: 0.8, model: false });
         let est = plan.eval(|i| [Some(10.0), Some(4.0), None][i]).unwrap();
         assert_eq!((est.method, est.w), (Method::Estimate, 15.0));
         let sys = plan.eval(|i| [Some(10.0), Some(4.0), Some(18.0)][i]).unwrap();
         assert_eq!((sys.method, sys.w), (Method::System, 18.0));
+        let model_plan = WallPlan::new(&names, |n| names.iter().position(|x| x == n), Params { baseline_watts: 30.0, psu_efficiency: 0.9, model: true });
+        let m = model_plan.eval(|i| [None, None, Some(3.2)][i]).unwrap();
+        assert_eq!((m.method, m.w), (Method::Model, 3.2));
     }
 
     #[test]
     fn wall_rules() {
         let names: Vec<String> = ["p.pkg", "g0.pw", "g0.pl", "cpu"].iter().map(|s| s.to_string()).collect();
-        let a = wall(&look(&[("p.pkg", 70.0), ("g0.pw", 200.0)]), &names, Params { baseline_watts: 30.0, psu_efficiency: 0.75 }).unwrap();
+        let a = wall(&look(&[("p.pkg", 70.0), ("g0.pw", 200.0)]), &names, Params { baseline_watts: 30.0, psu_efficiency: 0.75, model: false }).unwrap();
         assert!((a.w - 400.0).abs() < 1e-9);
         assert_eq!(a.method, Method::Estimate);
         let b = wall(&look(&[("p.sys", 20.0), ("p.cpu", 5.0)]), &names, Params::default()).unwrap();
@@ -188,7 +197,7 @@ mod tests {
         assert!(wall(&look(&[]), &names, Params::default()).is_none());
         assert!(!is_gpu_power("g0.pl") && is_gpu_power("a1.pw") && is_gpu_power("i0.pw") && !is_gpu_power("g0foo.pw") && !is_gpu_power("p.gpu"));
         // WallPlan matches wall() identically
-        let plan = WallPlan::new(&names, |nm| names.iter().position(|x| x == nm), Params { baseline_watts: 30.0, psu_efficiency: 0.75 });
+        let plan = WallPlan::new(&names, |nm| names.iter().position(|x| x == nm), Params { baseline_watts: 30.0, psu_efficiency: 0.75, model: false });
         let vals = [Some(70.0), Some(200.0), None, Some(10.0)];
         let p = plan.eval(|i| vals[i]).unwrap();
         assert!((p.w - a.w).abs() < 1e-12 && p.method == a.method);

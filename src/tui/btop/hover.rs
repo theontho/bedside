@@ -688,7 +688,7 @@ pub(super) fn draw_power_hover(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, w:
     let t_comp = sample_time_label(st, cx, n, idx, z_bucket, true);
     let hist_pw = st.power(&|name| read_src(&track(st, name), n, idx, z_bucket));
     let tot = read_src(total_src, n, idx, z_bucket).or(hist_pw.total);
-    let tot_s = tot.map_or(sf!(16, "-"), watts_str);
+    let tot_s = tot.map_or(sf!(16, "-"), |w| watts_est_str(w, hist_pw.estimated));
 
     // Format up to 3 non-empty power parts (e.g. "CPU 22W GPU 15W") when tracked.
     let mut parts_buf = crate::tui::SBuf::<64>::new();
@@ -701,7 +701,7 @@ pub(super) fn draw_power_hover(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, w:
             if shown > 0 {
                 let _ = write!(parts_buf, " ");
             }
-            let _ = write!(parts_buf, "{} {}", pt.label, watts_str(w_val));
+            let _ = write!(parts_buf, "{} {}", pt.label, watts_est_str(w_val, hist_pw.estimated));
             shown += 1;
         }
     }
@@ -758,7 +758,7 @@ pub(super) fn draw_core_cpu_hover(
     r: Rect,
     w: usize,
     col: usize,
-    core_i: usize,
+    core_lbl: &str,
     src: &dyn Src,
     temp_src: Option<&dyn Src>,
     bottom_left_keep: usize,
@@ -771,7 +771,7 @@ pub(super) fn draw_core_cpu_hover(
     let t_comp = sample_time_label(st, cx, n, idx, z_bucket, true);
     let v = read_src(src, n, idx, z_bucket);
     let vs = fmt_pct_opt(v);
-    let lbl = sf!(16, "C{core_i} ");
+    let lbl = sf!(16, "{core_lbl} ");
     if let Some(c) = temp_src.and_then(|ts| read_src(ts, n, idx, z_bucket)) {
         let ts = cx.temp(c);
         let tst = cx.temp_style(c);

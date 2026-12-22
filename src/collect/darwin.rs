@@ -770,17 +770,27 @@ const IFMIB_IFALLDATA: c_int = 3;
 const IFDATA_GENERAL: c_int = 1;
 const IFMD_NAME_LEN: usize = 16;
 const IFMD_FLAGS_OFF: usize = 20;
+const IFMD_IPACKETS_OFF: usize = 76;
+const IFMD_IERRORS_OFF: usize = 84;
+const IFMD_OPACKETS_OFF: usize = 92;
+const IFMD_OERRORS_OFF: usize = 100;
 const IFMD_IBYTES_OFF: usize = 116;
 const IFMD_OBYTES_OFF: usize = 124;
+const IFMD_IQDROPS_OFF: usize = 148;
 
 /// Parsed fields of a macOS `struct ifmibdata` (`IFDATA_GENERAL`), carrying
-/// true 64-bit `ifi_ibytes`/`ifi_obytes` counters.
+/// true 64-bit byte, packet, error, and drop counters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IfMibEntry<'a> {
     pub name: &'a [u8],
     pub flags: u32,
     pub ibytes: u64,
     pub obytes: u64,
+    pub ipackets: u64,
+    pub opackets: u64,
+    pub ierrors: u64,
+    pub oerrors: u64,
+    pub iqdrops: u64,
 }
 
 /// Parse one 180-byte `struct ifmibdata` record.
@@ -790,10 +800,19 @@ pub fn parse_ifmib_record(rec: &[u8]) -> Option<IfMibEntry<'_>> {
     }
     let raw_name = &rec[..IFMD_NAME_LEN];
     let end = raw_name.iter().position(|&b| b == 0).unwrap_or(IFMD_NAME_LEN);
+    let u64_at = |off: usize| Some(u64::from_le_bytes(rec[off..off + 8].try_into().ok()?));
     let flags = u32::from_le_bytes(rec[IFMD_FLAGS_OFF..IFMD_FLAGS_OFF + 4].try_into().ok()?);
-    let ibytes = u64::from_le_bytes(rec[IFMD_IBYTES_OFF..IFMD_IBYTES_OFF + 8].try_into().ok()?);
-    let obytes = u64::from_le_bytes(rec[IFMD_OBYTES_OFF..IFMD_OBYTES_OFF + 8].try_into().ok()?);
-    Some(IfMibEntry { name: &raw_name[..end], flags, ibytes, obytes })
+    Some(IfMibEntry {
+        name: &raw_name[..end],
+        flags,
+        ibytes: u64_at(IFMD_IBYTES_OFF)?,
+        obytes: u64_at(IFMD_OBYTES_OFF)?,
+        ipackets: u64_at(IFMD_IPACKETS_OFF)?,
+        opackets: u64_at(IFMD_OPACKETS_OFF)?,
+        ierrors: u64_at(IFMD_IERRORS_OFF)?,
+        oerrors: u64_at(IFMD_OERRORS_OFF)?,
+        iqdrops: u64_at(IFMD_IQDROPS_OFF)?,
+    })
 }
 
 /// Fetch one interface's `ifmibdata` directly by BSD interface index via
@@ -879,6 +898,123 @@ pub fn sysctl_str(name: &CStr) -> Option<String> {
     Some(String::from_utf8_lossy(&buf[..n]).into_owned())
 }
 
+/// Kernel TCP statistics (`net.inet.tcp.stats` + `net.inet.tcp.pcblist`).
+/// On macOS 15+/26+/27+ unprivileged processes get zeroed counters / empty
+/// pcblist, so `macos-helper` (`T` query, running as root) reads this directly.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TcpStats {
+    pub estab: u64,
+    pub retrans: u64,
+    pub active: u64,
+    pub passive: u64,
+}
+
+/// Parse `net.inet.tcp.stats` (`struct tcpstat`, 912 bytes on arm64/x86_64):
+/// `tcps_connattempt` @ 0, `tcps_accepts` @ 4, `tcps_sndrexmitpack` @ 72.
+pub fn parse_tcpstat_bytes(buf: &[u8]) -> Option<(u64, u64, u64)> {
+    if buf.len() < 76 {
+        return None;
+    }
+    let u32_at = |off: usize| Some(u32::from_le_bytes(buf[off..off + 4].try_into().ok()?) as u64);
+    Some((u32_at(72)?, u32_at(0)?, u32_at(4)?))
+}
+
+/// Count `TCPS_ESTABLISHED` (`t_state == 4` at offset 244 of `struct xtcpcb`,
+/// 524 bytes) entries in a `net.inet.tcp.pcblist` buffer.
+pub fn parse_pcblist_established(buf: &[u8]) -> Option<u64> {
+    const XINPGEN_SIZE: usize = 24;
+    const XTCPCB_SIZE: usize = 524;
+    const T_STATE_OFF: usize = 244;
+    const TCPS_ESTABLISHED: i32 = 4;
+    if buf.len() <= 2 * XINPGEN_SIZE {
+        return None;
+    }
+    let mut off = u32::from_le_bytes(buf[0..4].try_into().ok()?) as usize;
+    if off < XINPGEN_SIZE || off >= buf.len() {
+        return None;
+    }
+    let mut total = 0u64;
+    let mut estab = 0u64;
+    while off + XINPGEN_SIZE <= buf.len() {
+        let len = u32::from_le_bytes(buf[off..off + 4].try_into().ok()?) as usize;
+        if len <= XINPGEN_SIZE || off + len > buf.len() {
+            break;
+        }
+        if len >= XTCPCB_SIZE {
+            total += 1;
+            let state = i32::from_le_bytes(buf[off + T_STATE_OFF..off + T_STATE_OFF + 4].try_into().ok()?);
+            if state == TCPS_ESTABLISHED {
+                estab += 1;
+            }
+        }
+        off += len;
+    }
+    (total > 0).then_some(estab)
+}
+
+/// Read live macOS TCP counters (`estab`, `retrans`, `active`, `passive`).
+/// Returns `None` when the kernel redacts both `tcp.stats` and `pcblist`
+/// (unprivileged caller on modern macOS).
+pub fn read_tcp_stats() -> Option<TcpStats> {
+    let mut ts_buf = [0u8; 1024];
+    let ts_len = sysctl_raw(c"net.inet.tcp.stats", ts_buf.as_mut_ptr().cast(), ts_buf.len()).unwrap_or(0);
+    let (retrans, active, passive) = parse_tcpstat_bytes(&ts_buf[..ts_len]).unwrap_or((0, 0, 0));
+
+    let mut need = 0usize;
+    let mut estab = None;
+    // SAFETY: null oldp queries required pcblist size.
+    if unsafe { libc::sysctlbyname(c"net.inet.tcp.pcblist".as_ptr(), std::ptr::null_mut(), &mut need, std::ptr::null_mut(), 0) } == 0
+        && need > 48
+        && need < 16 * 1024 * 1024
+    {
+        let mut pbuf = vec![0u8; need + 8192];
+        let mut cap = pbuf.len();
+        // SAFETY: pbuf is writable for cap bytes.
+        if unsafe { libc::sysctlbyname(c"net.inet.tcp.pcblist".as_ptr(), pbuf.as_mut_ptr().cast(), &mut cap, std::ptr::null_mut(), 0) } == 0 {
+            estab = parse_pcblist_established(&pbuf[..cap.min(pbuf.len())]);
+        }
+    }
+    // On modern macOS, unprivileged callers get redacted all-zero tcp.stats
+    // even when pcblist returns their own sockets; require non-zero tcp.stats
+    // counters so we never seed a zero baseline before the root helper answers.
+    if retrans == 0 && active == 0 && passive == 0 {
+        return None;
+    }
+    Some(TcpStats { estab: estab.unwrap_or(0), retrans, active, passive })
+}
+
+/// Read Bluetooth / Apple wireless HID peripheral batteries (Magic Keyboard,
+/// Magic Trackpad, Magic Mouse, etc.) via unprivileged IORegistry
+/// `AppleDeviceManagementHIDEventService` (`Product` + `BatteryPercent`).
+pub fn read_bt_batteries() -> Vec<(String, f64)> {
+    let mut out = Vec::new();
+    let mut iter: io_object_t = 0;
+    // SAFETY: literal class name; matching dict consumed; iter is a valid out-pointer.
+    if unsafe { IOServiceGetMatchingServices(0, IOServiceMatching(c"AppleDeviceManagementHIDEventService".as_ptr()), &mut iter) } != 0 {
+        return out;
+    }
+    let k_prod = cfstr("Product");
+    let k_pct = cfstr("BatteryPercent");
+    let mut seen: Vec<String> = Vec::new();
+    loop {
+        let obj = IOIteratorNext(iter);
+        if obj == 0 {
+            break;
+        }
+        if let Some(pct) = io_property(obj, &k_pct).and_then(|p| to_i64(p.ptr())).filter(|&v| (0..=100).contains(&v)) {
+            let name = io_property(obj, &k_prod).map(|p| to_string(p.ptr())).unwrap_or_default();
+            let name = name.trim().to_string();
+            if !name.is_empty() && !seen.iter().any(|s| s == &name) && out.len() < 16 {
+                seen.push(name.clone());
+                out.push((name, pct as f64));
+            }
+        }
+        IOObjectRelease(obj);
+    }
+    IOObjectRelease(iter);
+    out
+}
+
 // ---------------------------------------------------------------- dlsym tables
 
 fn dl_open(path: &CStr) -> Option<*mut c_void> {
@@ -900,6 +1036,7 @@ pub struct IOReport {
     pub create_samples: unsafe extern "C" fn(*const c_void, D, D) -> D,
     pub create_samples_delta: unsafe extern "C" fn(D, D, D) -> D,
     pub channel_get_group: unsafe extern "C" fn(D) -> D,
+    pub channel_get_sub_group: unsafe extern "C" fn(D) -> D,
     pub channel_get_channel_name: unsafe extern "C" fn(D) -> D,
     pub channel_get_unit_label: unsafe extern "C" fn(D) -> D,
     pub simple_get_integer_value: unsafe extern "C" fn(D, i32) -> i64,
@@ -920,6 +1057,7 @@ impl IOReport {
                 create_samples: dl_sym(h, c"IOReportCreateSamples")?,
                 create_samples_delta: dl_sym(h, c"IOReportCreateSamplesDelta")?,
                 channel_get_group: dl_sym(h, c"IOReportChannelGetGroup")?,
+                channel_get_sub_group: dl_sym(h, c"IOReportChannelGetSubGroup")?,
                 channel_get_channel_name: dl_sym(h, c"IOReportChannelGetChannelName")?,
                 channel_get_unit_label: dl_sym(h, c"IOReportChannelGetUnitLabel")?,
                 simple_get_integer_value: dl_sym(h, c"IOReportSimpleGetIntegerValue")?,

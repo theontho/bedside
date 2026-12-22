@@ -44,8 +44,18 @@ every 30 s):
   SATA drives. A spinning disk that does no I/O is read only every 30
   minutes, because reading it may keep it from going to standby.
 - Battery charge, AC state and time left (`batt`, `ac`, `batt.min`).
-- Raspberry Pi: GPU use (`v0.u`) and the firmware's under-voltage alarm
-  (`pi.uv`).
+- Raspberry Pi: GPU use (`v0.u`), the firmware's under-voltage alarm
+  (`pi.uv`), and on Raspberry Pi 4 / 400 / CM4 (when no hardware power sensor
+  is present) a software power model estimating whole-board AC wall power
+  (`p.sys`), CPU power (`p.cpu`), and V3D GPU power (`p.gpu`) from CPU
+  utilization, frequency, core voltage, V3D utilization, die temperature, and
+  active onboard peripherals (Ethernet, Wi-Fi, Bluetooth, HDMI), marked with
+  `≈` (`power_method=model`). Live core voltage and PMIC die temperature are
+  read from `/dev/vcio` directly (when in the `video` group) or via the
+  optional [bedside-vcio helper](../INSTALL.md#raspberry-pi), falling back
+  to the BCM2711 DVFS `V(f)` curve otherwise. An external I²C `ina2xx`
+  (`ina219`/`ina226`/`ina260`) hwmon power sensor is read directly as
+  `p.module` and supersedes the model.
 - Jetson AGX Orin: the module's input power and its three rails
   (`p.module`, `p.module.gpu_soc`, `p.module.cpu_cv`, `p.module.5v`).
 - NVIDIA GPUs through NVML (a GPU that takes over a quarter of a second to
@@ -77,40 +87,56 @@ every 30 s):
   (`t.board`) and battery power (`batt.w`) are also stored.
 
 **macOS** (every 2 s, no sudo):
-- CPU per core with efficiency/performance cluster averages, the busiest
-  core and the cores at or above 80 %; 1/5/15-minute load; active-residency
-  weighted CPU frequency (`cpu.mhz`, Apple Silicon via IOReport DVFS +
-  `pmgr` tables).
+- CPU per core with efficiency/performance (and on 3-tier M6+ chips, super)
+  cluster averages, the busiest core and the cores at or above 80 %;
+  1/5/15-minute load; active-residency weighted CPU frequency (`cpu.mhz`,
+  Apple Silicon via IOReport DVFS + `pmgr` / `pmgr-child` tables).
 - Memory as Activity Monitor computes it, split into app, wired, compressed,
   cached files and free, and swap; the memory-pressure percentage
   (`mem.press.pct`, 0–100 as Activity Monitor shows) and jetsam band
   (`mem.press`: 1 normal, 2 warn, 4 critical), decompressions per second and
   what the compressor holds uncompressed.
 - Wi-Fi, Ethernet, Tailscale and [other VPN](#network-interfaces) traffic,
-  separately, with totals since boot.
-- Wi-Fi PHY stats (`wifi.rssi`, `wifi.noise`, `wifi.rate`) every 10 s: read
-  from `macos-helper` (`wdutil info`) when active, with an unprivileged
-  CoreWLAN (`CWInterface` `rssiValue`, `noiseMeasurement`, `transmitRate`)
-  fallback loaded via `dlopen` / Objective-C runtime when the helper is not
-  installed (no sudo or Location Services required).
+  separately, with totals since boot, plus 30 s packet, error and drop rates
+  on physical interfaces (`IFMIB_IFDATA`) and TCP connection/retransmit stats
+  (`tcp.estab`, `tcp.retrans`, `tcp.active`, `tcp.passive`, vended via
+  `macos-helper` `T` or direct `sysctl`).
+- Wi-Fi PHY stats (`wifi.rssi`, `wifi.noise`, `wifi.rate`, plus `wifi.cca`
+  and `wifi.channel` from `wdutil info`) every 10 s: read from `macos-helper`
+  when active, with an unprivileged CoreWLAN (`CWInterface` `rssiValue`,
+  `noiseMeasurement`, `transmitRate`) fallback loaded via `dlopen` /
+  Objective-C runtime when the helper is not installed (no sudo or Location
+  Services required).
 - Every physical disk, including external drives attached later (looked
-  for every 60 s); disk images are skipped; plus unprivileged internal NVMe
-  SMART health, wear, spare, power-on hours and media errors every 5 minutes
-  via `IOKit` `NVMeSMARTLib.plugin`.
-- From IOReport: CPU, GPU, ANE and DRAM power, GPU utilization, and Apple
-  Silicon CPU/GPU clock frequencies (`cpu.mhz`, `m0.clk`) mapped from
-  DVFS state residency via `pmgr` `voltage-states*` tables.
+  for every 60 s); disk images are skipped; read/write throughput, busy %,
+  and 30 s read/write IOPS and mean latency (`d.<d>.rio`, `.wio`, `.await`),
+  plus unprivileged internal NVMe SMART health, wear, spare, power-on hours
+  and media errors every 5 minutes via `IOKit` `NVMeSMARTLib.plugin`.
+- From IOReport: CPU, GPU, ANE and DRAM power (on M6+, where unprivileged
+  `Energy Model` omits CPU/ANE rails, `macos-helper` vends `powermetrics`
+  power when running and unprivileged `p.cpu` falls back to `PMP` / `Energy`
+  histograms), GPU utilization, Apple Neural Engine active residency (`ane.u`),
+  hardware video encoder/decoder residency (`media.enc`, `media.dec`), unified
+  memory bandwidth (`mem.bw` via `PMP` / `DCS BW`), and Apple Silicon CPU/GPU
+  clock frequencies (`cpu.mhz`, per-tier `cpu.{e,s,p}.mhz`, `m0.clk`) mapped
+  from DVFS state residency via `pmgr` / `pmgr-child` `voltage-states*` tables.
 - GPU unified memory in use and allocated (`AGXAccelerator` PerformanceStatistics)
   on Apple Silicon; on Intel Macs and eGPUs (when Apple Silicon `IOReport` and
   `AGXAccelerator` are absent), generic `IOAccelerator` `PerformanceStatistics`
   (`Device Utilization %`, `vramUsedBytes`/`inUseSystemMemory`, `VRAM,totalMB`)
   populates `g0.u`, `g0.mem`, and `g0.memt` without sudo.
-- From the SMC (no sudo): whole-system power (`PSTR`, every sample) and
-  built-in display power (`PDBR`/`PBwo`).
-- Whole-machine power from the battery controller when the SMC is unavailable.
+- From the SMC (no sudo): whole-system power (`PSTR`, every sample; on
+  desktop Macs without a battery, plus `PowerTelemetryData`
+  `AdapterEfficiencyLoss` for the internal AC/DC PSU) and built-in display
+  power (`PDBR`/`PBwo`).
+- Whole-machine power from `AppleSmartBattery` `PowerTelemetryData`
+  (`WallEnergyEstimate` on desktop Macs, else `SystemLoad`) when the SMC is
+  unavailable.
 - Temperatures (IOHID and AppleSMC die sensors, including per-core `t.c.N`
   on Apple Silicon), thermal pressure, battery and AC state.
-- Fans (`fan.N`), battery power (`batt.w`, + charging / − discharging) and
+- Fans (`fan.N`, plus target RPM `F<N>Tg` in sensors), Bluetooth/Apple HID
+  peripheral batteries (`AppleDeviceManagementHIDEventService` in sensors),
+  battery power (`batt.w`, + charging / − discharging) and
   on laptops the power drawn from the adapter (`p.in`);
   for the sensors box every SMC temperature, power, voltage and current key
   and the battery's health, cycles, charge rate, time remaining and adapter

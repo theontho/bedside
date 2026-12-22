@@ -69,6 +69,12 @@ pub(super) fn mem_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut 
     if in_.r.w < 8 || in_.r.h == 0 {
         return;
     }
+    if let Some(bw) = d.get("mem.bw").filter(|&bw| bw >= 0.0) {
+        let txt = if bw >= 100.0 { sf!(24, "{bw:.0} GB/s") } else { sf!(24, "{bw:.1} GB/s") };
+        if !cx.bare && r.w >= ulen(&txt) + 12 {
+            tag_r(cx, s, r, r.w - 1, 0, cx.th.mem_box, &[(&txt, cx.gtext())], false);
+        }
+    }
     if let Some(pm) = d.get("psi.mem").filter(|&pm| pm >= 1.0) {
         if cx.bare {
             tag_r(cx, s, r, r.w - 1, 0, cx.th.mem_box, &[(&sf!(24, "psi {pm:.0}%"), cx.warn_st())], false);
