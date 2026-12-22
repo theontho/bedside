@@ -41,6 +41,7 @@ pub use macos::Mac as Collector;
 pub mod windows;
 #[cfg(any(windows, test))]
 pub mod wingpu;
+#[cfg(any(windows, test))]
 pub(crate) mod winperf;
 #[cfg(any(windows, test))]
 pub mod winsensors;

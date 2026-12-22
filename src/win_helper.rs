@@ -22,6 +22,7 @@
 //! before sending anything, and falls back silently when the helper is absent.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+#[cfg(any(windows, test))]
 use crate::collect::winperf::Counter;
 use std::io;
 
@@ -35,6 +36,7 @@ pub fn pipe_path() -> String {
     crate::sys::getenv("BEDSIDE_WIN_HELPER_PIPE").filter(|s| !s.is_empty()).unwrap_or_else(|| DEFAULT_PIPE.to_string())
 }
 
+#[cfg(any(windows, test))]
 pub fn counter_to_u8(c: Counter) -> u8 {
     match c {
         Counter::Temperature => 0,
@@ -48,6 +50,7 @@ pub fn counter_to_u8(c: Counter) -> u8 {
     }
 }
 
+#[cfg(any(windows, test))]
 pub fn u8_to_counter(b: u8) -> Option<Counter> {
     match b {
         0 => Some(Counter::Temperature),
@@ -63,17 +66,20 @@ pub fn u8_to_counter(b: u8) -> Option<Counter> {
 }
 
 /// Encode a `V` (version) reply: `[0, HELPER_VERSION]`.
+#[cfg(any(windows, test))]
 pub fn encode_version() -> [u8; 2] {
     [0, HELPER_VERSION]
 }
 
 /// True when `buf` is a matching version reply.
+#[cfg(any(windows, test))]
 pub fn decode_version(buf: [u8; 2]) -> bool {
     buf[0] == 0 && buf[1] == HELPER_VERSION
 }
 
 /// Encode an `R` or `Z` reply into `out`:
 /// `status (u8)`, `order_len (u8)`, `order[order_len]`, `data_len (u32 LE)`, `data[data_len]`.
+#[cfg(any(windows, test))]
 pub fn encode_query(out: &mut Vec<u8>, order: &[Counter], data: &[u8]) {
     out.clear();
     if order.is_empty() || order.len() > MAX_ORDER || data.is_empty() || data.len() > MAX_RESP {
