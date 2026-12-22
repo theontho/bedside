@@ -796,11 +796,18 @@ impl<'a> Daemon<'a> {
             && let Some(ac_val) = crate::collect::sval(&self.reg, &self.sample, ai)
         {
             let cur = ac_val >= 0.5;
-            if let Some(prev) = self.last_ac.replace(cur)
-                && prev != cur
-                && let Some(m) = self.marks.power_changed(t, cur)
-            {
-                self.new_marks.push(proto::events::EventKind::Mark(m));
+            match self.last_ac {
+                None => self.last_ac = Some(cur),
+                Some(prev) if prev != cur => {
+                    // Only advance `last_ac` once the mark is actually recorded;
+                    // if rejected by the 60 s debounce, keep retrying until the
+                    // sustained state can be recorded (while brief glitches revert).
+                    if let Some(m) = self.marks.power_changed(t, cur) {
+                        self.last_ac = Some(cur);
+                        self.new_marks.push(proto::events::EventKind::Mark(m));
+                    }
+                }
+                Some(_) => {}
             }
         }
         if let Some(cg) = &mut self.cgroups {

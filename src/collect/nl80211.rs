@@ -131,15 +131,20 @@ fn chan_width_mhz(code: u32) -> Option<u16> {
 }
 
 /// Compute Wi-Fi channel utilization (CCA busy %) from `(active_ms, busy_ms)`
-/// counters, handling both cumulative counters (delta) and per-dwell snapshot
-/// counters (such as `ath12k`).
-pub fn survey_cca_pct(prev: Option<(u64, u64)>, cur: (u64, u64)) -> Option<f64> {
+/// counters, distinguishing cumulative radio counters from per-dwell scan
+/// snapshots (such as `ath12k`) using the poll interval `elapsed_ms`:
+/// a cumulative counter over a 10 s poll advances by at least a quarter of
+/// `elapsed_ms` (min 500 ms) with `delta_busy <= delta_active`; smaller jumps
+/// (such as consecutive 50–120 ms scan dwells) are evaluated directly as a
+/// snapshot (`busy / active`).
+pub fn survey_cca_pct(prev: Option<(u64, u64)>, cur: (u64, u64), elapsed_ms: u64) -> Option<f64> {
     let (act, busy) = cur;
     if act == 0 {
         return None;
     }
+    let min_cum_delta = (elapsed_ms / 4).max(500);
     let (da, db) = match prev {
-        Some((pa, pb)) if act > pa && busy >= pb => (act - pa, busy - pb),
+        Some((pa, pb)) if act > pa && busy >= pb && (act - pa) >= min_cum_delta && (busy - pb) <= (act - pa) => (act - pa, busy - pb),
         _ => (act, busy),
     };
     (da > 0).then(|| ((db as f64 / da as f64) * 100.0).clamp(0.0, 100.0))
@@ -692,9 +697,13 @@ mod tests {
         assert!(parse_survey_reply(&stream, family, 22, &mut sv));
         let sv = sv.unwrap();
         assert_eq!((sv.freq_mhz, sv.noise_dbm, sv.active_ms, sv.busy_ms), (Some(5765), Some(-96), Some(50), Some(5)));
-        // Snapshot mode (no prev or non-monotonic dwell): 5/50 = 10%
-        assert_eq!(survey_cca_pct(None, (50, 5)), Some(10.0));
-        // Cumulative delta mode: +1000ms active, +250ms busy = 25%
-        assert_eq!(survey_cca_pct(Some((50, 5)), (1050, 255)), Some(25.0));
+        // Snapshot mode (no prev): 5/50 = 10%
+        assert_eq!(survey_cca_pct(None, (50, 5), 10_000), Some(10.0));
+        // Consecutive per-dwell snapshots that happen to increase slightly ((100, 20) -> (120, 40)):
+        // delta active (20 ms) is far below poll interval (10 s) -> snapshot 40/120 = 33.3%, NOT 100%.
+        let snap = survey_cca_pct(Some((100, 20)), (120, 40), 10_000).unwrap();
+        assert!((snap - 33.333).abs() < 0.01, "{snap}");
+        // Cumulative delta mode over 10 s poll: +10_000 ms active, +2_500 ms busy = 25%
+        assert_eq!(survey_cca_pct(Some((50_000, 5_000)), (60_000, 7_500), 10_000), Some(25.0));
     }
 }

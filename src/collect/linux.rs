@@ -365,6 +365,7 @@ fn sample_wifi(w: &mut WifiState, wifi_ifaces: &[u32], reg: &mut Registry, s: &m
         let mut nl_phy = None;
         let mut nl_survey = None;
         let mut nl_chan = None;
+        let mut nl_ifindex = None;
         if !wifi_ifaces.is_empty() {
             if !w.nl_tried {
                 w.nl_tried = true;
@@ -374,6 +375,7 @@ fn sample_wifi(w: &mut WifiState, wifi_ifaces: &[u32], reg: &mut Registry, s: &m
                 for &ifindex in wifi_ifaces {
                     if let Some(phy) = nl.query_station(ifindex) {
                         nl_phy = Some(phy);
+                        nl_ifindex = Some(ifindex);
                         nl_survey = nl.query_survey(ifindex);
                         nl_chan = nl.query_interface(ifindex).and_then(super::nl80211::WifiChannel::format_short);
                         break;
@@ -388,8 +390,10 @@ fn sample_wifi(w: &mut WifiState, wifi_ifaces: &[u32], reg: &mut Registry, s: &m
         let rate = nl_phy.and_then(|p| p.rate_mbps);
         let cca = nl_survey.and_then(|sv| {
             let cur = (sv.active_ms?, sv.busy_ms?);
-            let pct = super::nl80211::survey_cca_pct(w.prev_survey, cur);
-            w.prev_survey = Some(cur);
+            let ifx = nl_ifindex?;
+            let prev = w.prev_survey.filter(|&(p_ifx, p_freq, _, _)| p_ifx == ifx && p_freq == sv.freq_mhz).map(|(_, _, a, b)| (a, b));
+            let pct = super::nl80211::survey_cca_pct(prev, cur, SLOW_DEV_NS / 1_000_000);
+            w.prev_survey = Some((ifx, sv.freq_mhz, cur.0, cur.1));
             pct
         });
         if nl_survey.is_none() {
@@ -1252,7 +1256,8 @@ struct WifiState {
     ids: Option<[u32; 2]>,
     rate_id: Option<u32>,
     cca_id: Option<u32>,
-    prev_survey: Option<(u64, u64)>,
+    /// `(ifindex, freq_mhz, active_ms, busy_ms)` baseline; reset if iface or channel changes.
+    prev_survey: Option<(u32, Option<u32>, u64, u64)>,
     channel: String,
     last: Option<WifiLast>,
 }
