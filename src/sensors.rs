@@ -248,6 +248,8 @@ pub struct Hwmon {
     pub items: Vec<Item>,
     // Voltage/current item indices on a single Jetson AGX Orin INA3221.
     orin: Option<[(usize, usize); 3]>,
+    // Single-rail I2C INA2xx power monitor (e.g. INA219/INA226/INA260 power1_input).
+    ina_power: Option<usize>,
     pub scan_ns: u64,
     read_ns: u64,
     slow_ns: u64,
@@ -255,7 +257,7 @@ pub struct Hwmon {
 
 impl Default for Hwmon {
     fn default() -> Self {
-        Hwmon { root: "/sys/class/hwmon".into(), items: Vec::new(), orin: None, scan_ns: 0, read_ns: 0, slow_ns: 0 }
+        Hwmon { root: "/sys/class/hwmon".into(), items: Vec::new(), orin: None, ina_power: None, scan_ns: 0, read_ns: 0, slow_ns: 0 }
     }
 }
 
@@ -374,6 +376,7 @@ impl Hwmon {
     pub fn scan(&mut self) {
         self.items.clear();
         self.orin = None;
+        self.ina_power = None;
         // hwmonN in numeric order, so the list order is stable
         for hw in hwmon_dirs(&self.root) {
             self.scan_chip(&hw);
@@ -422,11 +425,13 @@ impl Hwmon {
                 continue;
             }
             let Ok(fd) = std::fs::File::open(format!("{dir}/{f}")) else { continue };
+            let is_ina2xx = matches!(chip.as_str(), "ina209" | "ina219" | "ina226" | "ina230" | "ina238" | "ina260");
             // a GPU keeps its fans, voltages and currents in its own group
             let igroup: &'static str = match kind {
                 Kind::Fan if group != "gpu" => "fans",
                 Kind::In if group != "gpu" => "voltage",
                 Kind::Curr if group != "gpu" => "current",
+                Kind::Power if is_ina2xx => "power",
                 _ => group,
             };
             let board = group == "board" && kind == Kind::Temp;
@@ -444,6 +449,9 @@ impl Hwmon {
             };
             let max =
                 read_trim(&format!("{dir}/{pre}{n}_{max_name}")).and_then(|m| m.parse::<f64>().ok()).filter(|&m| m > 0.0).map(|m| m / KIND_DIV[kind as usize]);
+            if is_ina2xx && kind == Kind::Power && n == 1 && self.ina_power.is_none() {
+                self.ina_power = Some(self.items.len());
+            }
             if chip == "ina3221" && (1..=3).contains(&n) {
                 let pair = &mut rails[n as usize - 1];
                 match kind {
@@ -481,6 +489,17 @@ impl Hwmon {
 
     pub fn has_orin_power(&self) -> bool {
         self.orin.is_some()
+    }
+
+    pub fn has_ina_power(&self) -> bool {
+        self.ina_power.is_some()
+    }
+
+    /// Read single-rail INA2xx hardware power monitor (watts).
+    pub fn sample_ina_power(&mut self) -> Option<f64> {
+        let idx = self.ina_power?;
+        read_item(&mut self.items[idx]);
+        self.items[idx].value
     }
 
     /// Read all six inputs each sample. Never report a partial module total.
@@ -1171,5 +1190,26 @@ mod tests {
             ("other", Raw, *b"TX9Z"),
         ]);
         assert_eq!(labels, ["CPU Die", "Efficiency Core 1", "Efficiency Core 2", "Thunderbolt", "TX9Z"]);
+    }
+
+    #[test]
+    fn ina2xx_hwmon_single_rail_power_monitor() {
+        let root = crate::store::TmpDir::new("ina219");
+        let put = |name: &str, value: &str| {
+            let path = root.0.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, value).unwrap();
+        };
+        put("hwmon0/name", "ina219\n");
+        put("hwmon0/in1_input", "5100\n");
+        put("hwmon0/curr1_input", "620\n");
+        put("hwmon0/power1_input", "3162000\n");
+        let mut h = Hwmon { root: root.0.to_string_lossy().into_owned(), ..Hwmon::default() };
+        h.scan();
+        assert!(h.has_ina_power());
+        assert!((h.sample_ina_power().unwrap() - 3.162).abs() < 1e-6);
+        let mut rows = String::new();
+        h.write(&mut rows);
+        assert!(rows.contains("power\tina219 power1\tW\t3.16\n"), "{rows}");
     }
 }

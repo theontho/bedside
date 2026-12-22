@@ -67,8 +67,8 @@ for h in "$@"; do
   fi
   sys=$(ssh -o BatchMode=yes "$h" 'uname -sm')
   case $sys in
-    "Linux x86_64") dir=$(linux_bin x86_64-unknown-linux-gnu); files="bedside bedside-rapl bedside-smart" ;;
-    "Linux aarch64") dir=$(linux_bin aarch64-unknown-linux-gnu); files="bedside bedside-rapl bedside-smart" ;;
+    "Linux x86_64") dir=$(linux_bin x86_64-unknown-linux-gnu); files="bedside bedside-rapl bedside-smart bedside-vcio" ;;
+    "Linux aarch64") dir=$(linux_bin aarch64-unknown-linux-gnu); files="bedside bedside-rapl bedside-smart bedside-vcio" ;;
     Darwin*)
       [ -n "$build" ] && (cd "$here" && cargo build -q --locked --release)
       dir=$here/target/release
@@ -129,6 +129,7 @@ restore_helper() {
 }
 restore_helper bedside-rapl cap_dac_read_search "CPU power"
 restore_helper bedside-smart cap_dac_read_search,cap_sys_rawio,cap_sys_admin "drive SMART"
+restore_helper bedside-vcio cap_dac_override "Raspberry Pi VideoCore voltage/PMIC"
 if [ -f bedside.new ]; then
   chmod 0755 bedside.new && mv -f bedside.new bedside
 fi

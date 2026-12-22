@@ -64,6 +64,15 @@ pub(crate) fn watts_str(w: f64) -> SBuf<16> {
     if w < 10.0 { sf!(16, "{w:.1}W") } else { sf!(16, "{w:.0}W") }
 }
 
+/// Watts formatted with a leading `≈` when the reading comes from a software
+/// power model rather than a hardware meter.
+pub(crate) fn watts_est_str(w: f64, est: bool) -> SBuf<16> {
+    if !est {
+        return watts_str(w);
+    }
+    if w < 10.0 { sf!(16, "≈{w:.1}W") } else { sf!(16, "≈{w:.0}W") }
+}
+
 /// Format a live graph's visible timespan from milliseconds: `"<1s"`, `"23s"`,
 /// `"1m30s"`, `"2m"`, `"1h15m"`, etc.
 pub(crate) fn live_span_str(ms: u64) -> SBuf<24> {

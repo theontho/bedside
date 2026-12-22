@@ -351,8 +351,9 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
                 }
             }
         }
-        if let Some(w) = st.power(&|n| d.get(n)).total {
-            let tx = sf!(24, "↯{}", watts_str(w));
+        let pw = st.power(&|n| d.get(n));
+        if let Some(w) = pw.total {
+            let tx = sf!(24, "↯{}", watts_est_str(w, pw.estimated));
             // power does not squeeze the host name (only the battery may)
             if end > hx + host_w + ulen(&tx) + 3 {
                 end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(&tx, cx.warn_st())], false));
@@ -1003,7 +1004,8 @@ pub(super) fn cpu_line(st: &State, s: &mut Screen, g: Reg, target: HoverTarget, 
     let cpu = d.get("cpu");
     let temp = d.get("t.cpu");
     let ttxt = temp.map_or(sf!(16, ""), |c| cx.temp(c));
-    let watts = cpu_watts(st).map_or(sf!(16, ""), watts_str);
+    let est = st.info.get("power_method") == Some("model");
+    let watts = cpu_watts(st).map_or(sf!(16, ""), |w| watts_est_str(w, est));
     let mut right = 5; // " 100%"
     if !ttxt.is_empty() {
         right += 1 + ulen(&ttxt);

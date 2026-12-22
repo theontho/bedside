@@ -453,6 +453,9 @@ pub(crate) struct PowerPart {
 pub(crate) struct Power<'a> {
     pub(super) total: Option<f64>,
     pub(super) label: &'static str,
+    /// True when the reading is produced by a software power model (e.g.
+    /// Raspberry Pi 4) rather than a hardware meter: rendered with `≈`.
+    pub(super) estimated: bool,
     pub(super) parts: Vec<PowerPart>,
     pub(super) note: &'a str,
 }
@@ -558,7 +561,8 @@ pub(crate) fn gpus_of(info: &Info) -> impl Iterator<Item = Gpu<'_>> {
 pub(crate) fn power_of<'a>(info: &'a Info, look: Look) -> Power<'a> {
     let mut p = Power::default();
     if let Some(sysw) = look("p.sys") {
-        // macOS: whole machine from the battery controller
+        let model = info.get("power_method") == Some("model");
+        // whole-system power (macOS battery controller, or Linux software model)
         p.add("CPU", look("p.cpu"), None);
         p.add("GPU", look("p.gpu"), None);
         if let Some(a) = look("p.ane").filter(|&a| a > 0.05) {
@@ -575,7 +579,13 @@ pub(crate) fn power_of<'a>(info: &'a Info, look: Look) -> Power<'a> {
             p.add("Other", Some(sysw - known), None);
         }
         p.total = Some(sysw);
-        p.label = "whole Mac";
+        if model {
+            p.estimated = true;
+            p.label = "board (est.)";
+            p.note = info.get("note.vcio").unwrap_or("estimated from CPU/GPU/freq/voltage model");
+        } else {
+            p.label = "whole Mac";
+        }
         return p;
     }
     if let Some(module) = look("p.module") {
@@ -729,13 +739,15 @@ impl<'c> State<'c> {
             return Some(sf!(128, "{} window: {kwh:.2} kWh = {cur}{:.2} ({cur}{price:.2}/kWh)", self.mode.name(), kwh * price));
         }
         let t = pw.total?;
-        let whole = pw.label == "whole Mac";
+        let whole_measured = pw.label == "whole Mac";
+        let whole_wall = whole_measured || pw.estimated;
         let base = self.info.num("baseline_watts").unwrap_or(30.0);
         let eff = self.info.num("psu_efficiency").unwrap_or(0.9);
-        let wall = if whole { t } else { (t + base) / eff };
-        let approx = if whole { "" } else { "≈" };
-        let tag = if whole { "" } else { " wall est." };
-        Some(sf!(128, "{cur}{:.3}/h · {cur}{:.2}/day at {approx}{wall:.0}W{tag}", wall / 1000.0 * price, wall * 24.0 / 1000.0 * price))
+        let wall = if whole_wall { t } else { (t + base) / eff };
+        let approx = if whole_measured { "" } else { "≈" };
+        let tag = if whole_measured { "" } else { " wall est." };
+        let ws = watts_str(wall);
+        Some(sf!(128, "{cur}{:.3}/h · {cur}{:.2}/day at {approx}{ws}{tag}", wall / 1000.0 * price, wall * 24.0 / 1000.0 * price))
     }
 
     pub(super) fn power(&self, look: Look) -> Power<'_> {
@@ -753,6 +765,23 @@ fn orin_power_keeps_shared_rails_distinct() {
         "p.module.5v" => Some(3.0),
         _ => None,
     });
-    assert_eq!((p.label, p.total), ("module", Some(10.0)));
+    assert_eq!((p.label, p.total, p.estimated), ("module", Some(10.0), false));
     assert_eq!(p.parts.iter().map(|part| (part.label, part.w)).collect::<Vec<_>>(), [("GPU+SoC", Some(5.0)), ("CPU+CV", Some(2.0)), ("5V", Some(3.0))]);
+}
+
+#[test]
+fn modeled_pi4_power_is_marked_estimated() {
+    let mut info = Info::default();
+    info.set(b"os=linux\nboard=Raspberry Pi 4 Model B Rev 1.4\npower_method=model\n");
+    let p = power_of(&info, &|name| match name {
+        "p.sys" => Some(3.2),
+        "p.cpu" => Some(0.3),
+        "p.gpu" => Some(0.0),
+        _ => None,
+    });
+    assert!(p.estimated);
+    assert_eq!(p.label, "board (est.)");
+    assert_eq!(p.total, Some(3.2));
+    assert!(p.note.contains("estimated"));
+    assert_eq!(p.parts.iter().map(|part| part.label).collect::<Vec<_>>(), ["CPU", "GPU", "Other"]);
 }

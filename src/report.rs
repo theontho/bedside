@@ -252,7 +252,11 @@ impl<'a> Source<'a> {
     }
 
     pub fn params(&self) -> Params {
-        Params { baseline_watts: self.num("baseline_watts").unwrap_or(30.0), psu_efficiency: self.num("psu_efficiency").unwrap_or(0.9) }
+        Params {
+            baseline_watts: self.num("baseline_watts").unwrap_or(30.0),
+            psu_efficiency: self.num("psu_efficiency").unwrap_or(0.9),
+            model: self.get("power_method") == Some("model"),
+        }
     }
 
     pub fn query(&mut self, names: &[&str], start: i64, end: i64, step: u32) -> io::Result<RFrame> {
@@ -1186,9 +1190,11 @@ fn summary_text(s: &Summary) -> String {
     o.push('\n');
     match es.method {
         Some(m) => {
-            let _ = writeln!(o, "energy   {:.2} kWh over {:.1} h  ·  avg {:.0} W  ·  {}", es.kwh, es.covered_s / 3600.0, es.avg_w, m.text());
+            let approx = if m == energy::Method::Model { "≈" } else { "" };
+            let avg_s = if es.avg_w < 10.0 && m == energy::Method::Model { format!("{:.1}", es.avg_w) } else { format!("{:.0}", es.avg_w) };
+            let _ = writeln!(o, "energy   {approx}{:.2} kWh over {:.1} h  ·  avg {approx}{avg_s} W  ·  {}", es.kwh, es.covered_s / 3600.0, m.text());
             if let Some(p) = price {
-                let _ = writeln!(o, "cost     {cur}{:.2} at {cur}{p}/kWh", es.kwh * p);
+                let _ = writeln!(o, "cost     {approx}{cur}{:.2} at {cur}{p}/kWh", es.kwh * p);
             }
             if let Some(w) = es.idle_w {
                 let _ = write!(o, "idle     floor (p5) {w:.0} W  ·  {:.0} kWh/year", w * 8.766);

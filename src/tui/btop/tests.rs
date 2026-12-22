@@ -2926,3 +2926,22 @@ fn proc_box_renders_recorded_top_history_cgroups_and_drive_sensors() {
         "expected single hovered snapshot:\n{hov_txt}"
     );
 }
+
+#[test]
+fn pi4_modeled_power_renders_squiggly_estimate_indicators() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    st.info.set(
+        b"host=rpi4-hermes\nos=linux\ncpu=Cortex-A72\ncores=4\nboard=Raspberry Pi 4 Model B Rev 1.2\npower_method=model\nprice_per_kwh=0.55\ncurrency=$\n",
+    );
+    with_series(&mut st, &[("p.sys", 3.2, 10), ("p.cpu", 0.4, 10), ("p.gpu", 0.0, 10), ("cpu.mhz", 600.0, 1)]);
+    st.panel_show[BOX_POWER] = Some(true);
+    let mut s = Screen::default();
+    s.resize(120, 42);
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let txt = screen_lines(&s).join("\n");
+    assert!(txt.contains("↯≈3.2W"), "expected squiggly CPU/header power tag:\n{txt}");
+    assert!(txt.contains("≈3.2W total · board (est.)"), "expected power box est header:\n{txt}");
+    assert!(txt.contains("at ≈3.2W wall est."), "expected cost line without +30W baseline:\n{txt}");
+}

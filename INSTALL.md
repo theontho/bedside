@@ -86,14 +86,15 @@ service files ([Run the daemon as a user service](#run-the-daemon-as-a-user-serv
 
 ## Installing from an archive
 
-The archive holds the binary, `bedside` (and on Linux the `bedside-rapl`
-and `bedside-smart` helpers), with no dependencies beyond the system C
+The archive holds the binary, `bedside` (and on Linux the `bedside-rapl`,
+`bedside-smart` and `bedside-vcio` helpers), with no dependencies beyond the system C
 library. Install it for your user:
 
 ```sh
 install -m 0755 bedside ~/.local/bin/bedside      # make sure ~/.local/bin is on PATH
 install -m 0755 bedside-rapl ~/.local/bin/        # Linux: the CPU power helper (below)
 install -m 0755 bedside-smart ~/.local/bin/       # Linux: the SMART health helper (below)
+install -m 0755 bedside-vcio ~/.local/bin/        # Linux (Pi): VideoCore mailbox helper (below)
 bedside --version
 bedside                                          # TUI; samples by itself until a daemon runs
 ```
@@ -389,8 +390,33 @@ changes on the Pi itself:
 - **Memory and I/O stall (PSI):** Raspberry Pi OS kernels build PSI but
   turn it off. Add `psi=1` to `/boot/firmware/cmdline.txt` and reboot to
   get `psi.*` and the memory-stall graph.
-- **Power:** the Pi 4 has no power sensor, so there are no watts and no
-  energy totals.
+- **Power (Raspberry Pi 4 / 400 / CM4):** the Pi 4's MxL7704 PMIC has no
+  current sensor, so bedside estimates whole-board AC wall power (`p.sys`),
+  CPU power (`p.cpu`), and V3D GPU power (`p.gpu`) from a hardware model
+  (CPU utilization, frequency, voltage, V3D busy %, die temperature, and
+  active Ethernet/Wi-Fi/Bluetooth/HDMI peripherals). Modeled power is marked
+  with `≈` across the TUI, Fleet, `show`, and `summary` (`power_method=model`).
+  Without extra privileges, the model uses a BCM2711 `V(f)` lookup table.
+  For live core rail voltage (`V_core`) and PMIC die temperature via
+  `/dev/vcio`, either add the daemon user to the `video` group:
+
+  ```sh
+  sudo usermod -aG video "$USER"
+  ```
+
+  or install `bedside-vcio` with `cap_dac_override=ep` (it opens `/dev/vcio`
+  read-only once, drops all capabilities, sets `PR_SET_NO_NEW_PRIVS`, and
+  only answers fixed read-only `measure_volts core` / `measure_temp pmic`
+  queries; protocol in
+  [docs/PROTOCOL.md](docs/PROTOCOL.md#bedside-vcio-helper-protocol)):
+
+  ```sh
+  sudo setcap cap_dac_override=ep "$(dirname "$(command -v bedside)")/bedside-vcio"
+  ```
+
+  If an external I²C `ina219`/`ina226`/`ina260` power monitor is attached
+  through the Linux `ina2xx` hwmon driver, bedside reads its real hardware
+  `power1_input` as `p.module` and automatically disables the software model.
 
 ## All-UID processes and sockets on macOS (optional)
 

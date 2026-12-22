@@ -140,6 +140,7 @@ jobs:
             if [[ "$TARGET" == *linux* ]]; then
               install -m 0755 "target/$TARGET/release/bedside-rapl" "dist/$name/bedside-rapl"
               install -m 0755 "target/$TARGET/release/bedside-smart" "dist/$name/bedside-smart"
+              install -m 0755 "target/$TARGET/release/bedside-vcio" "dist/$name/bedside-vcio"
             fi
             tar -C dist -czf "dist/$name.tar.gz" "$name"
             tar -tzvf "dist/$name.tar.gz"
@@ -163,6 +164,7 @@ jobs:
           install -Dm 0755 "target/$TARGET/release/bedside" "$root/usr/bin/bedside"
           install -Dm 0755 "target/$TARGET/release/bedside-rapl" "$root/usr/bin/bedside-rapl"
           install -Dm 0755 "target/$TARGET/release/bedside-smart" "$root/usr/bin/bedside-smart"
+          install -Dm 0755 "target/$TARGET/release/bedside-vcio" "$root/usr/bin/bedside-vcio"
           install -Dm 0644 README.md "$root/usr/share/doc/bedside/README.md"
           install -Dm 0644 INSTALL.md "$root/usr/share/doc/bedside/INSTALL.md"
           install -Dm 0644 LICENSE "$root/usr/share/licenses/bedside/LICENSE"
@@ -206,6 +208,7 @@ jobs:
           /usr/bin/bedside
           /usr/bin/bedside-rapl
           /usr/bin/bedside-smart
+          /usr/bin/bedside-vcio
           /usr/lib/systemd/user/bedside.service
           %doc /usr/share/doc/bedside
           %license /usr/share/licenses/bedside/LICENSE
@@ -260,6 +263,7 @@ jobs:
             if [[ "$TARGET" == *linux* ]]; then
               install -m 0755 "$rel/bedside-rapl" "dist/$name/bedside-rapl"
               install -m 0755 "$rel/bedside-smart" "dist/$name/bedside-smart"
+              install -m 0755 "$rel/bedside-vcio" "dist/$name/bedside-vcio"
             fi
             tar -C dist -czf "dist/$name.tar.gz" "$name"
             tar -tzvf "dist/$name.tar.gz"

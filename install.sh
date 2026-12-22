@@ -84,6 +84,7 @@ if [ "$(uname -s)" = Linux ]; then
   }
   install_helper bedside-rapl cap_dac_read_search "CPU power"
   install_helper bedside-smart cap_dac_read_search,cap_sys_rawio,cap_sys_admin "drive SMART"
+  install_helper bedside-vcio cap_dac_override "Raspberry Pi VideoCore voltage/PMIC"
 fi
 
 [ -n "$service" ] || exit 0
