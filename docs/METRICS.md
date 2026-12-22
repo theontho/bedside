@@ -145,9 +145,23 @@ every 30 s):
 **Windows** (every second, no administrator rights; Windows 10 or Windows
 Server 2016 and newer, which is what Rust supports):
 - CPU per logical processor, with the busiest core and the cores at or
-  above 80 %, the user/system split and the mean clock. (The clock
-  Windows gives, `cpu.mhz`, may leave out turbo boost: take it as a rough
-  figure.)
+  above 80 % and the user/system split. `cpu.mhz` is the mean of
+  Processor Information's Actual Frequency across logical processors
+  with a reading over the interval. Without it, `CallNtPowerInformation`
+  every 5 s gives a rough clock that may miss turbo boost.
+- On machines that expose thermal zones, `t.cpu` is the hottest active
+  ACPI zone. This is a proxy, not necessarily the CPU die: Windows gives
+  paths, not the locations of the sensors. Thermal Zone Information's
+  High Precision Temperature is in tenths of a kelvin; zero (inactive)
+  and readings outside 0–125 °C are ignored.
+- Where available, Energy Meter gives interval-average watts from changes
+  in Energy (picowatt-hours) and Time (milliseconds). `p.cpu` sums the
+  `cpu_cluster_*` rails; `p.gpu`, `p.npu`, `p.dram` and `p.sys` are the
+  GPU, NPU, memory and whole system. `p.in` is positive `psu_usb` adapter
+  input, omitted on battery. The system reading already includes the
+  components. These meters, thermal zones and Actual Frequency use one
+  PerfLib V2 query per sample, without WMI or PDH. The sets and rails
+  depend on the hardware and firmware; missing readings are omitted.
 - A 1/5/15-minute load average. Windows keeps none, so bedside computes the
   Unix one: runnable threads counted every 5 s, damped the same way, along
   with `procs.blk` (threads waiting on paging/memory I/O).
@@ -183,12 +197,11 @@ Server 2016 and newer, which is what Rust supports):
   `IOCTL_BATTERY_*` details (`batt.w` power rate, health, design/full Wh,
   cycles, voltage, current, temperature and time remaining) in the sensors
   panel, where several batteries count as one; and process count.
-- Sensors panel (`sensors=1`) exposing drive temperatures, NVIDIA GPU
-  sensors and battery details whenever any of those sources is present.
+- Sensors panel (`sensors=1`) exposing individual thermal zones by ACPI
+  path, power rails, drive temperatures, NVIDIA GPU sensors and battery
+  details when present. No general chassis fan readings.
 - Canonical IANA timezone name (`tz=`) mapped from
   `GetDynamicTimeZoneInformation` via CLDR `windowsZones.xml`.
-- No CPU or chassis temperatures, fans or CPU power: Windows exposes them
-  only to a kernel driver or to WMI with administrator rights.
 
 **Processes** (all three, live on request and periodic recorded snapshots): the
 interactive process box asks the daemon for live top processes by CPU, memory,
@@ -206,7 +219,7 @@ without root:
 | memory | every process (resident, `/proc/<pid>/stat`) | own user's (physical footprint) | every process (private working set) |
 | disk read/write | own user's (`/proc/<pid>/io` needs ptrace access) | own user's (`ri_diskio_*`) | every process (I/O transfer counts) |
 | network | n/a: Linux has no per-process byte counters without eBPF/root | every process, from `nettop -L 1`, run every 5 s on a thread of its own, only while sorted by net | n/a |
-| energy | estimate: CPU-time share × CPU package power (RAPL or APU), shown as `W est` | measured by the kernel (`ri_energy_nj`) for own user's processes | n/a |
+| energy | estimate: CPU-time share × CPU package power (RAPL or APU), shown as `W est` | measured by the kernel (`ri_energy_nj`) for own user's processes | estimate: CPU-time share × `p.cpu` when metered (`W est`) |
 | GPU % & VRAM | NVIDIA via NVML (`gpu%`, `gpu_mem`); AMD/Intel (`amdgpu`, `i915`, `xe`) via `/proc/<pid>/fdinfo` (read on demand for selected rows) | Apple GPU % via `IOAccelerator` / `AGXDeviceUserClient` `AppUsage` (unified memory is in `phys_footprint`; `gpu_mem` is `-`) | NVIDIA via NVML (`nvml.dll`: `gpu%` and `gpu_mem`) |
 
 Per-process `gpu%` and `gpu_mem` (VRAM) are carried in the `P` protocol and

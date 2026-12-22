@@ -1,13 +1,14 @@
 //! Whole-machine ("wall") power from the recorded series, shared by the TUI
 //! cost line, `summary` and `export`. Rules, in order:
-//!   1. p.sys  (macOS battery controller)         -> whole machine, DC side
+//!   1. p.sys  (battery controller or Energy Meter)         -> whole machine, DC side
 //!   2. measured parts, estimated wall = (parts + baseline_watts) / psu_efficiency
-//!      parts = p.module, or p.apu, or p.cpu + p.gpu + p.ane + p.dram, or p.pkg + every gN.pw / aN.pw / iN.pw.
+//!      parts = p.module, or p.apu, or p.cpu + p.gpu + p.ane/p.npu + p.dram, or p.pkg + every gN.pw / aN.pw / iN.pw.
 
 use bedside_proto::series::{self, PowerRole};
 
 /// The power series besides the GPUs' own.
-const FIXED: [&str; 8] = [series::P_MODULE, series::P_SYS, series::P_APU, series::P_CPU, series::P_GPU, series::P_ANE, series::P_DRAM, series::P_PKG];
+const FIXED: [&str; 9] =
+    [series::P_MODULE, series::P_SYS, series::P_APU, series::P_CPU, series::P_GPU, series::P_ANE, series::P_NPU, series::P_DRAM, series::P_PKG];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
@@ -26,7 +27,7 @@ impl Method {
     }
     pub fn text(self) -> &'static str {
         match self {
-            Method::System => "whole machine (battery controller)",
+            Method::System => "whole machine",
             Method::Model => "estimated: software power model (CPU/GPU/freq/voltage)",
             Method::Estimate => "estimated: (measured parts + baseline) / PSU efficiency",
         }
@@ -65,7 +66,12 @@ pub fn wall(look: &dyn Fn(&str) -> Option<f64>, names: &[String], p: Params) -> 
     if let Some(w) = look(series::P_MODULE).or_else(|| look(series::P_APU)) {
         parts = Some(w);
     } else if let Some(w) = look(series::P_CPU) {
-        parts = Some(w + look(series::P_GPU).unwrap_or(0.0) + look(series::P_ANE).unwrap_or(0.0) + look(series::P_DRAM).unwrap_or(0.0));
+        parts = Some(
+            w + look(series::P_GPU).unwrap_or(0.0)
+                + look(series::P_ANE).unwrap_or(0.0)
+                + look(series::P_NPU).unwrap_or(0.0)
+                + look(series::P_DRAM).unwrap_or(0.0),
+        );
     } else {
         parts = look(series::P_PKG).or(parts);
         for n in names.iter().filter(|n| is_gpu_power(n)) {
@@ -87,6 +93,7 @@ pub struct WallPlan {
     p_cpu: Option<usize>,
     p_gpu: Option<usize>,
     p_ane: Option<usize>,
+    p_npu: Option<usize>,
     p_dram: Option<usize>,
     p_pkg: Option<usize>,
     gpus: Vec<usize>,
@@ -103,6 +110,7 @@ impl WallPlan {
             p_cpu: find_idx(series::P_CPU),
             p_gpu: find_idx(series::P_GPU),
             p_ane: find_idx(series::P_ANE),
+            p_npu: find_idx(series::P_NPU),
             p_dram: find_idx(series::P_DRAM),
             p_pkg: find_idx(series::P_PKG),
             gpus,
@@ -119,7 +127,12 @@ impl WallPlan {
         if let Some(w) = self.p_module.and_then(&get).or_else(|| self.p_apu.and_then(&get)) {
             parts = Some(w);
         } else if let Some(w) = self.p_cpu.and_then(&get) {
-            parts = Some(w + self.p_gpu.and_then(&get).unwrap_or(0.0) + self.p_ane.and_then(&get).unwrap_or(0.0) + self.p_dram.and_then(&get).unwrap_or(0.0));
+            parts = Some(
+                w + self.p_gpu.and_then(&get).unwrap_or(0.0)
+                    + self.p_ane.and_then(&get).unwrap_or(0.0)
+                    + self.p_npu.and_then(&get).unwrap_or(0.0)
+                    + self.p_dram.and_then(&get).unwrap_or(0.0),
+            );
         } else {
             parts = self.p_pkg.and_then(&get).or(parts);
             for &g in &self.gpus {
@@ -184,6 +197,16 @@ mod tests {
         let model_plan = WallPlan::new(&names, |n| names.iter().position(|x| x == n), Params { baseline_watts: 30.0, psu_efficiency: 0.9, model: true });
         let m = model_plan.eval(|i| [None, None, Some(3.2)][i]).unwrap();
         assert_eq!((m.method, m.w), (Method::Model, 3.2));
+    }
+
+    #[test]
+    fn windows_rails_without_system_meter() {
+        let names = inputs(&["p.cpu".into(), "p.npu".into(), "p.in".into()]);
+        assert_eq!(names, ["p.cpu", "p.npu"]);
+        let params = Params { baseline_watts: 0.0, psu_efficiency: 1.0 };
+        let plan = WallPlan::new(&names, |n| names.iter().position(|x| x == n), params);
+        assert_eq!(plan.eval(|i| Some([2.0, 1.0][i])).unwrap().w, 3.0);
+        assert_eq!(wall(&look(&[("p.cpu", 2.0), ("p.npu", 1.0)]), &names, params).unwrap().w, 3.0);
     }
 
     #[test]

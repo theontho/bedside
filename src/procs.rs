@@ -18,7 +18,7 @@
 //!   every 5 s on a thread of its own while a client sorts by network.
 //! - Windows: NtQuerySystemInformation lists every process of every user:
 //!   CPU time, private working set, I/O bytes (all reads and writes, not
-//!   only disk). No per-process network or energy.
+//!   only disk). No per-process network; CPU power split by CPU time when metered.
 // The Linux readers (procfs, hwmon) are compiled everywhere so their
 // tests run on any host; the few macOS-only items say so one by one.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -908,7 +908,24 @@ pub fn next_period(cur: u64, procs: usize) -> u64 {
     }
 }
 
-/// The mean CPU package power over a scan window, for the Linux energy
+#[cfg(any(windows, test))]
+fn split_cpu_watts(list: &mut [Proc], watts: f64) {
+    let total: f32 = list.iter().filter_map(|p| p.cpu).sum();
+    if total > 0.0 {
+        for p in list {
+            p.watts = p.cpu.map(|cpu| watts as f32 * cpu / total);
+        }
+    }
+}
+
+#[test]
+fn windows_cpu_watts_share() {
+    let mut list = [Proc::default(), Proc { cpu: Some(150.0), ..Default::default() }, Proc { cpu: Some(50.0), ..Default::default() }];
+    split_cpu_watts(&mut list, 8.0);
+    assert_eq!(list.map(|p| p.watts), [None, Some(6.0), Some(2.0)]);
+}
+
+/// The mean CPU package power over a scan window, for the Linux and Windows energy
 /// split: the caller adds each sample taken since the last scan and takes
 /// the mean at the next one, so a 4 s window splits 4 s of power, not the
 /// last second's.
@@ -1165,7 +1182,7 @@ impl Scanner {
             unreadable: 0,
             period_ns: PERIOD_SMALL_NS,
             users: Users::default(),
-            energy_est: sys::IS_LINUX,
+            energy_est: sys::IS_LINUX || sys::IS_WINDOWS,
             #[cfg(unix)]
             croot: std::ffi::CString::new(root).unwrap_or_default(),
             dtks: Vec::new(),
@@ -1373,7 +1390,7 @@ impl Scanner {
     }
 
     /// Read every process; rates are against the previous scan. `cpu_w` is
-    /// the CPU package power for the Linux energy estimate (None: none).
+    /// the CPU package power for the Linux and Windows energy estimate (None: none).
     #[cfg(test)]
     pub fn scan(&mut self, now_ns: u64, cpu_w: Option<f64>) {
         self.scan_with_gpu(now_ns, cpu_w, None);
@@ -1397,8 +1414,12 @@ impl Scanner {
         }
         #[cfg(windows)]
         {
-            let _ = cpu_w;
             self.scan_win(dt);
+            // CPU percentages cover the same scan window; PID 0 (idle)
+            // is already excluded by scan_raw.
+            if let Some(w) = cpu_w {
+                split_cpu_watts(&mut self.list, w);
+            }
         }
         #[cfg(any(target_os = "linux", windows))]
         if let Some(nv) = nv {

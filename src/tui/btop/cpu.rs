@@ -65,7 +65,7 @@ fn count_cores(st: &State) -> usize {
 
 fn cpu_watts(st: &State) -> Option<f64> {
     let d = &st.dir;
-    d.get("p.pkg").or_else(|| d.get("p.apu.cpu")).or_else(|| if d.get("p.sys").is_some() || d.get("p.gpu").is_some() { d.get("p.cpu") } else { None })
+    d.get("p.pkg").or_else(|| d.get("p.apu.cpu")).or_else(|| d.get("p.cpu"))
 }
 
 pub(super) struct GpuRow<'a> {

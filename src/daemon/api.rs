@@ -174,7 +174,7 @@ impl Daemon<'_> {
         }
     }
 
-    /// CPU package power for the Linux per-process energy estimate.
+    /// CPU power for the Linux and Windows per-process energy estimate.
     pub(super) fn cpu_watts(&self) -> Option<f64> {
         ["p.pkg", "p.apu.cpu", "p.cpu"].iter().find_map(|n| crate::collect::sval(&self.reg, &self.sample, self.reg.find(n)?))
     }

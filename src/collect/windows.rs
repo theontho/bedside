@@ -20,7 +20,7 @@
 //!   and link rate via dynamically loaded `wlanapi.dll` every 10 s.
 //! - Filesystems: fixed drives (collect::fs). Battery: GetSystemPowerStatus
 //!   plus unprivileged IOCTL_BATTERY_* details for `batt.w` and the sensors
-//!   panel. CPU clock: CallNtPowerInformation. Paging: `majflt` and `swap.out`
+//!   panel. Paging: `majflt` and `swap.out`
 //!   from NtQuerySystemInformation(SystemPerformanceInformation), and
 //!   `procs.blk` from paging-blocked thread wait reasons.
 //! - GPUs: NVIDIA GPUs via dynamically loaded `nvml.dll` (utilization, VRAM,
@@ -28,12 +28,13 @@
 //!   sensors); AMD, Intel and virtual GPUs (or NVIDIA when `nvml.dll` is
 //!   absent) via dynamically loaded `dxgi.dll` and `gdi32.dll` D3DKMT
 //!   (utilization and dedicated/shared VRAM, skipping software renderers).
-//!
-//! CPU/chassis temperatures, fans and CPU power need a kernel driver or WMI
-//! with administrator rights on Windows; they are not read.
+//! - PerfLib V2 (where provided): ACPI zone temperatures, Energy Meter
+//!   rails and per-core Actual Frequency (fallback: CallNtPowerInformation).
+//!   No general chassis fan reader.
 use super::nvml::{self, Nvml};
 use super::parse::core_summary;
 use super::wingpu::{self, WinGpu};
+use super::winperf::{Query, Readings};
 use super::winsensors::{self, DriveTemps, SysPerfCounters, SystemPowerFallback, WifiSample, WinBatteryReader, WinWifi};
 use super::{Prof, clean_cpu_name, kib_per_s};
 use crate::collect::fs::Fs;
@@ -167,6 +168,8 @@ pub struct Win {
     last_medium: Option<u64>,
     power_buf: Vec<PROCESSOR_POWER_INFORMATION>,
     mhz_last: Option<f64>,
+    query: Option<Query>,
+    readings: Readings,
     fs: Fs,
     cpu_name: String,
     boot: i64,
@@ -246,6 +249,8 @@ impl Win {
             last_medium: None,
             power_buf: Vec::new(),
             mhz_last: None,
+            query: Query::open(),
+            readings: Readings::default(),
             fs: Fs::default(),
             cpu_name: String::new(),
             // SAFETY: no arguments.
@@ -419,14 +424,19 @@ impl Win {
         self.prof.mark(4, &mut pt);
         if medium_tick {
             self.last_medium = Some(now_ns);
-            self.mhz_last = cpu_mhz(self.ncores.max(1), &mut self.power_buf);
-        }
-        if let Some(v) = self.mhz_last {
-            s.set_f(self.id.mhz, 1, v);
         }
         self.sample_drive_temps(reg, s, medium_tick);
         self.sample_wifi(reg, s, slow_tick);
         self.sample_battery(reg, s, slow_tick, now_ns);
+        let on_battery = self.batt_ids.is_some_and(|ids| s.get(ids[1]) == 0);
+        let actual = self.query.as_mut().and_then(|q| q.sample(&mut self.readings, on_battery));
+        self.readings.record(reg, s);
+        if actual.is_some() || medium_tick {
+            self.mhz_last = actual.or_else(|| cpu_mhz(self.ncores.max(1), &mut self.power_buf));
+        }
+        if let Some(v) = self.mhz_last {
+            s.set_f(self.id.mhz, 1, v);
+        }
         self.fs.sample(reg, s, now_ns);
         let disks = &self.disks;
         self.storage_health.sample_with(reg, s, now_ns, |_| {
@@ -913,15 +923,17 @@ impl Win {
     }
 
     pub(crate) fn has_sensors(&self) -> bool {
-        self.nv.is_some()
+        self.readings.has_sensors()
+            || self.nv.is_some()
             || self.batt_ids.is_some()
             || self.disks.iter().any(|d| d.temps.as_ref().is_some_and(|t| !t.sensors.is_empty()))
             || self.storage_health.has_sensors()
     }
 
-    /// Drive temperatures, NVIDIA GPU sensors (NVML), and battery details
+    /// Thermal zones, power rails, drives, NVIDIA GPU sensors and battery details
     /// (`IOCTL_BATTERY_*` with `GetSystemPowerStatus` fallback).
     pub fn sensor_list(&mut self, reg: &Registry, s: &Sample, out: &mut String) {
+        self.readings.write_sensors(out);
         let sval = |id: u32| super::sval(reg, s, id);
         for d in &self.disks {
             if let Some(t) = &d.temps {

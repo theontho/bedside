@@ -194,6 +194,7 @@ impl Tracks {
                 | "p.cpu"
                 | "p.gpu"
                 | "p.ane"
+                | "p.npu"
                 | "p.dram"
                 | "p.display"
                 | "p.module"
@@ -562,11 +563,14 @@ pub(crate) fn power_of<'a>(info: &'a Info, look: Look) -> Power<'a> {
     let mut p = Power::default();
     if let Some(sysw) = look("p.sys") {
         let model = info.get("power_method") == Some("model");
-        // whole-system power (macOS battery controller, or Linux software model)
+        // Whole machine from the battery controller, Windows Energy Meter, or Linux software model.
         p.add("CPU", look("p.cpu"), None);
         p.add("GPU", look("p.gpu"), None);
         if let Some(a) = look("p.ane").filter(|&a| a > 0.05) {
             p.add("ANE", Some(a), None);
+        }
+        if let Some(w) = look("p.npu").filter(|&w| w > 0.05) {
+            p.add("NPU", Some(w), None);
         }
         if let Some(a) = look("p.dram") {
             p.add("DRAM", Some(a), None);
@@ -584,7 +588,7 @@ pub(crate) fn power_of<'a>(info: &'a Info, look: Look) -> Power<'a> {
             p.label = "board (est.)";
             p.note = info.get("note.vcio").unwrap_or("estimated from CPU/GPU/freq/voltage model");
         } else {
-            p.label = "whole Mac";
+            p.label = if info.get("os") == Some("windows") { "system" } else { "whole Mac" };
         }
         return p;
     }
@@ -611,7 +615,10 @@ pub(crate) fn power_of<'a>(info: &'a Info, look: Look) -> Power<'a> {
     if let Some(cpuw) = look("p.cpu") {
         p.add("CPU", Some(cpuw), None);
         p.add("GPU", look("p.gpu"), None);
-        p.total = Some(cpuw + look("p.gpu").unwrap_or(0.0) + look("p.ane").unwrap_or(0.0));
+        if let Some(w) = look("p.npu").filter(|&w| w > 0.05) {
+            p.add("NPU", Some(w), None);
+        }
+        p.total = Some(cpuw + look("p.gpu").unwrap_or(0.0) + look("p.ane").unwrap_or(0.0) + look("p.npu").unwrap_or(0.0));
         p.label = "chip";
         return p;
     }
@@ -656,9 +663,9 @@ impl<'c> State<'c> {
 
     /// Series needed for graphs (history queries).
     pub(super) fn graph_names(&self) -> Vec<&str> {
-        const FIXED: [&str; 20] = [
+        const FIXED: [&str; 21] = [
             "cpu", "mem.used", "mem.total", "p.pkg", "p.core", "p.psys", "p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx", "p.sys", "p.cpu", "p.gpu", "p.ane",
-            "p.dram", "p.display", "p.module", "p.module.gpu_soc", "p.module.cpu_cv", "p.module.5v",
+            "p.npu", "p.dram", "p.display", "p.module", "p.module.gpu_soc", "p.module.cpu_cv", "p.module.5v",
         ];
         const MAX: usize = 512;
         let mut v: Vec<&str> = FIXED.to_vec();
@@ -726,7 +733,7 @@ impl<'c> State<'c> {
     }
 
     /// The cost line under the power parts: the zoom window's energy and
-    /// cost, or the cost per hour and day at the wall (the whole Mac, or
+    /// cost, or the cost per hour and day at the wall (the whole machine, or
     /// estimated from the total). None without a price.
     pub(super) fn cost_line(&self, pw: &Power) -> Option<SBuf<128>> {
         let price = self.info.num("price_per_kwh")?;
@@ -739,7 +746,7 @@ impl<'c> State<'c> {
             return Some(sf!(128, "{} window: {kwh:.2} kWh = {cur}{:.2} ({cur}{price:.2}/kWh)", self.mode.name(), kwh * price));
         }
         let t = pw.total?;
-        let whole_measured = pw.label == "whole Mac";
+        let whole_measured = matches!(pw.label, "whole Mac" | "system");
         let whole_wall = whole_measured || pw.estimated;
         let base = self.info.num("baseline_watts").unwrap_or(30.0);
         let eff = self.info.num("psu_efficiency").unwrap_or(0.9);
@@ -753,6 +760,22 @@ impl<'c> State<'c> {
     pub(super) fn power(&self, look: Look) -> Power<'_> {
         power_of(&self.info, look)
     }
+}
+
+#[test]
+fn windows_meter_power() {
+    let mut info = Info::default();
+    info.set(b"os=windows\n");
+    let p = power_of(&info, &|name| match name {
+        "p.cpu" => Some(2.0),
+        "p.npu" => Some(1.0),
+        "p.sys" => Some(6.0),
+        _ => None,
+    });
+    assert_eq!(p.label, "system");
+    assert_eq!(p.total, Some(6.0));
+    assert!(p.parts.iter().any(|part| part.label == "NPU" && part.w == Some(1.0)));
+    assert!(p.parts.iter().any(|part| part.label == "Other" && part.w == Some(3.0)));
 }
 
 #[test]

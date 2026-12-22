@@ -84,7 +84,7 @@ pub const SWAP_TOTAL: &str = "swap.total";
 /// swap in use: MiB (scale 1)
 pub const SWAP_USED: &str = "swap.used";
 
-/// whole-Mac power from the battery controller: W (scale 10)
+/// whole-machine power (Mac battery controller or Windows Energy Meter): W (scale 10)
 pub const P_SYS: &str = "p.sys";
 /// Linux RAPL platform (`psys`) power: W (scale 10)
 pub const P_PSYS: &str = "p.psys";
@@ -96,17 +96,19 @@ pub const P_CORE: &str = "p.core";
 pub const P_APU: &str = "p.apu";
 /// Jetson AGX Orin module input power: W (scale 10)
 pub const P_MODULE: &str = "p.module";
-/// Apple CPU power: W (scale 10)
+/// Apple or Windows CPU power: W (scale 10)
 pub const P_CPU: &str = "p.cpu";
-/// Apple GPU power: W (scale 10)
+/// Apple or Windows GPU power: W (scale 10)
 pub const P_GPU: &str = "p.gpu";
 /// Apple Neural Engine power: W (scale 10)
 pub const P_ANE: &str = "p.ane";
-/// RAPL or Apple DRAM power: W (scale 10)
+/// Neural processing unit power (Windows Energy Meter): W (scale 10)
+pub const P_NPU: &str = "p.npu";
+/// RAPL, Apple or Windows DRAM power: W (scale 10)
 pub const P_DRAM: &str = "p.dram";
 /// Mac built-in display backlight power: W (scale 10)
 pub const P_DISPLAY: &str = "p.display";
-/// Mac laptops: power from the adapter: W (scale 10)
+/// Mac or Windows laptop adapter input: W (scale 10)
 pub const P_IN: &str = "p.in";
 
 /// battery charge: % (scale 1)
@@ -310,7 +312,7 @@ pub fn power_role(name: &str) -> Option<PowerRole> {
         P_PKG | P_APU => Some(PowerRole::CpuPackage),
         P_CORE | P_CPU | "p.apu.cpu" => Some(PowerRole::CpuSubrail),
         P_GPU | "p.apu.gfx" => Some(PowerRole::Gpu),
-        P_ANE => Some(PowerRole::Accelerator),
+        P_ANE | P_NPU => Some(PowerRole::Accelerator),
         P_DRAM => Some(PowerRole::Memory),
         P_DISPLAY => Some(PowerRole::Display),
         _ => {
@@ -681,6 +683,7 @@ mod tests {
             (P_CPU, "W"),
             (P_GPU, "W"),
             (P_ANE, "W"),
+            (P_NPU, "W"),
             (P_DRAM, "W"),
             (P_DISPLAY, "W"),
             (P_IN, "W"),
@@ -729,6 +732,7 @@ mod tests {
             ("i1.pw", PowerRole::Gpu, false, true),
             ("m0.pw", PowerRole::Gpu, false, true),
             (P_ANE, PowerRole::Accelerator, false, true),
+            (P_NPU, PowerRole::Accelerator, false, true),
             (P_DRAM, PowerRole::Memory, false, true),
             (P_DISPLAY, PowerRole::Display, false, true),
             ("p.apu.soc", PowerRole::Other, false, true),
@@ -858,6 +862,7 @@ mod tests {
             (P_CPU, SeriesGroup::Power),
             (P_GPU, SeriesGroup::Power),
             (P_ANE, SeriesGroup::Power),
+            (P_NPU, SeriesGroup::Power),
             (P_DRAM, SeriesGroup::Power),
             (P_DISPLAY, SeriesGroup::Power),
             (P_IN, SeriesGroup::Power),
