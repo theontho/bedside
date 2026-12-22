@@ -1317,6 +1317,7 @@ pub struct Mac {
     /// TCP stats (30 s averages, from helper `T` or direct sysctl)
     tcp_ids: Option<[u32; 4]>,
     tcp_prev: Option<d::TcpStats>,
+    tcp_from_helper: bool,
     tcp_retrans_held: Option<f64>,
     batt_w_id: Option<u32>,
     batt_w_last: Option<f64>,
@@ -1578,6 +1579,7 @@ impl Mac {
             bt_batts: Vec::new(),
             tcp_ids: None,
             tcp_prev: None,
+            tcp_from_helper: false,
             tcp_retrans_held: None,
             batt_w_id: None,
             batt_w_last: None,
@@ -2377,12 +2379,16 @@ impl Mac {
 
     fn sample_tcp(&mut self, reg: &mut Registry, s: &mut Sample, rate: Option<f64>) {
         if let Some(wide) = rate {
-            let cur = self
-                .wifi
-                .latest_tcp()
-                .map(|t| d::TcpStats { estab: t.estab, retrans: t.retrans, active: t.active, passive: t.passive })
-                .or_else(d::read_tcp_stats);
+            let helper_t = self.wifi.latest_tcp().map(|t| d::TcpStats { estab: t.estab, retrans: t.retrans, active: t.active, passive: t.passive });
+            let (from_helper, cur) = match helper_t {
+                Some(t) => (true, Some(t)),
+                None => (false, d::read_tcp_stats()),
+            };
             if let Some(t) = cur {
+                if self.tcp_prev.is_some() && from_helper != self.tcp_from_helper {
+                    self.tcp_prev = None;
+                }
+                self.tcp_from_helper = from_helper;
                 let ids = *self
                     .tcp_ids
                     .get_or_insert_with(|| [reg.add("tcp.estab", 1), reg.add("tcp.retrans", 100), reg.add("tcp.active", 100), reg.add("tcp.passive", 100)]);

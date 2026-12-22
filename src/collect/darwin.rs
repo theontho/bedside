@@ -974,7 +974,10 @@ pub fn read_tcp_stats() -> Option<TcpStats> {
             estab = parse_pcblist_established(&pbuf[..cap.min(pbuf.len())]);
         }
     }
-    if estab.is_none() && retrans == 0 && active == 0 && passive == 0 {
+    // On modern macOS, unprivileged callers get redacted all-zero tcp.stats
+    // even when pcblist returns their own sockets; require non-zero tcp.stats
+    // counters so we never seed a zero baseline before the root helper answers.
+    if retrans == 0 && active == 0 && passive == 0 {
         return None;
     }
     Some(TcpStats { estab: estab.unwrap_or(0), retrans, active, passive })
