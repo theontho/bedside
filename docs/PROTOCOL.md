@@ -1042,10 +1042,12 @@ as a generic error:
 | `os` | `linux` | `linux`, `macos` or `windows` |
 | `cpu` | `Ryzen 5 5600X 6-Core` | CPU model (ARM without a model name: the core, `Cortex-A72`) |
 | `cores` | `12` | logical CPUs |
-| `cores.e` | `2` | efficiency cores (Apple Silicon; they are `c.0 .. c.(e-1)`) |
+| `cores.e` | `2` | efficiency cores (Apple Silicon, and Windows hybrid CPUs whose efficiency cores form a leading prefix such as Snapdragon X2 Elite; they are `c.0 .. c.(e-1)`) |
 | `cores.s` | `2` | super cores on 3-tier Apple Silicon such as M6 (`c.e .. c.(e+s-1)`); absent on 2-tier and homogeneous CPUs |
+| `cores.types` | `EEEEEEPPPPPPPPPPPP` | optional per-logical-core cluster map (`E` efficiency, `P` performance, `S` super, `C` generic), one ASCII letter per logical CPU (`c.0 .. c.(cores-1)`). Emitted by Windows on heterogeneous CPUs (including P-first Intel Hybrid and 3-tier hybrids) and used by the TUI to label per-core indicators (`E0`, `P6`, `S12`). Absent on homogeneous hosts |
 | `gpu.<p>` | `gpu.g0=RTX 3090` | one per GPU; `<p>` is the series prefix: `gN` NVIDIA (and Windows DXGI/D3DKMT / macOS `IOAccelerator` GPUs), `aN` AMD, `iN` Intel (`i915`/`xe`), `m0` Apple, `v0` Broadcom V3D (Raspberry Pi) |
-| `gpu_series.<p>` | `gpu_series.a0=amd,a0.u,a0.vram,a0.vramt,a0.pw,a0.t` | one per GPU: its vendor (`nvidia`, `amd`, `intel`, `apple`, `broadcom`, `other`), then the names of its usage (%), memory used and memory total (MiB), power (W) and temperature (°C) series, comma-separated, empty where it has none. Later versions may append fields. Read it instead of guessing names from the prefix letter |
+| `gpu_series.<p>` | `gpu_series.a0=amd,a0.u,a0.vram,a0.vramt,a0.pw,a0.t` | one per GPU: its vendor (`nvidia`, `amd`, `intel`, `qualcomm`, `apple`, `broadcom`, `other`), then the names of its usage (%), memory used and memory total (MiB), power (W) and temperature (°C) series, comma-separated, empty where it has none. Later versions may append fields. Read it instead of guessing names from the prefix letter |
+| `npu` | `Qualcomm Hexagon NPU` | Windows: hardware NPU model name discovered via DXCore (`npu.u`, `npu.mem`, `npu.memt`) |
 | `board` | `board=Raspberry Pi 4 Model B Rev 1.2` | Linux: the device tree's model (ARM boards); absent elsewhere |
 | `container` | `1` | Linux: `1` when the daemon detected a container environment (Docker, Kubernetes, Podman, LXC); absent on bare-metal and VM hosts |
 | `cgroup.cpu_quota` | `1.5` | Linux containers: tightest effective cgroup v2 CPU limit in cores (`cpu.max` / `cpuset.cpus.effective`) when strictly below `cores`; absent when unlimited or outside a container |
@@ -1130,7 +1132,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `cpu.irq` | % | 10 | Linux: time in hardware and software interrupts (every 30 s; part of `cpu.sys`) |
 | `cpu.steal` | % | 10 | Linux: time the hypervisor gave to other machines (every 30 s; from the first time there is any) |
 | `ctxt`, `intr` | /s | 1 | Linux: context switches and interrupts (every 30 s; 2 significant digits) |
-| `cpu.e`, `cpu.p`, `cpu.s` | % | 1 | Apple efficiency / performance / super (3-tier chips such as M6) clusters |
+| `cpu.e`, `cpu.p`, `cpu.s` | % | 1 | efficiency / performance / super clusters (Apple Silicon including 3-tier M6, and Windows hybrid CPUs via `GetSystemCpuSetInformation`) |
 | `c.N` | % | 1 | per logical CPU |
 | `cpu.max` | % | 10 | busiest logical CPU (single-thread saturation the average hides) |
 | `cpu.nbusy` | | 1 | logical CPUs at or above 80 % busy |
@@ -1198,6 +1200,8 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `iN.pw`, `iN.pl` | W | 10, 1 | Intel discrete GPU board power (`power1_*` or `energy1_input`) and power limit (`power1_cap` / `power1_max`) |
 | `iN.t` | °C | 1 | Intel discrete GPU temperature (`temp1_input`) |
 | `v0.u` | % | 1 | Raspberry Pi V3D busy: the busiest queue's share of the time in the driver's `gpu_stats` (kernel 6.8+) |
+| `npu.u` | % | 1 | Windows NPU engine utilization (DXCore + D3DKMT) |
+| `npu.mem`, `npu.memt` | MiB | 1 | Windows NPU memory used / total (DXCore + D3DKMT, every 5 s) |
 | `pi.uv` | 0/1 | 1 | Raspberry Pi firmware under-voltage alarm (`rpi_volt` `in0_lcrit_alarm`) |
 | `m0.u` | % | 1 | Apple GPU active residency |
 | `m0.mem`, `m0.memt` | MiB | 1 | Apple GPU: unified memory it has in use / allocated (every few seconds) |

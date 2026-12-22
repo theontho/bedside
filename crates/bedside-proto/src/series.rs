@@ -38,9 +38,9 @@ pub const CPU_SYS: &str = "cpu.sys";
 pub const CPU_IOW: &str = "cpu.iow";
 /// CPU time of niced processes: % (scale 1)
 pub const CPU_NICE: &str = "cpu.nice";
-/// Apple efficiency cluster busy: % (scale 1)
+/// Efficiency cluster busy (Apple Silicon, Windows hybrid CPUs): % (scale 1)
 pub const CPU_E: &str = "cpu.e";
-/// Apple performance cluster busy: % (scale 1)
+/// Performance cluster busy (Apple Silicon, Windows hybrid CPUs): % (scale 1)
 pub const CPU_P: &str = "cpu.p";
 /// Apple super cluster busy (3-tier chips such as M6): % (scale 1)
 pub const CPU_S: &str = "cpu.s";
@@ -104,6 +104,12 @@ pub const P_GPU: &str = "p.gpu";
 pub const P_ANE: &str = "p.ane";
 /// Neural processing unit power (Windows Energy Meter): W (scale 10)
 pub const P_NPU: &str = "p.npu";
+/// NPU engine utilization (Windows MCDM/DXCore): % (scale 1)
+pub const NPU_U: &str = "npu.u";
+/// NPU memory used (Windows MCDM/DXCore): MiB (scale 1)
+pub const NPU_MEM: &str = "npu.mem";
+/// NPU memory total (Windows MCDM/DXCore): MiB (scale 1)
+pub const NPU_MEMT: &str = "npu.memt";
 /// RAPL, Apple or Windows DRAM power: W (scale 10)
 pub const P_DRAM: &str = "p.dram";
 /// Mac built-in display backlight power: W (scale 10)
@@ -263,6 +269,8 @@ pub enum SeriesGroup {
     /// GPU utilization, memory, clocks, temperature, fan, and power (`gN.*`,
     /// `aN.*`, `iN.*`, `mN.*`, `vN.*`).
     Gpu,
+    /// Dedicated accelerator utilization and memory (`npu.*`).
+    Accelerator,
     /// System and component power rails and power alarms (`p.*`, `pi.uv`).
     Power,
     /// Temperatures and thermal pressure (`t.*`, `thermal`).
@@ -424,6 +432,7 @@ pub fn group(name: &str) -> SeriesGroup {
         "psi" | "stall" => SeriesGroup::Pressure,
         "procs" | "cg" => SeriesGroup::Process,
         "ane" | "media" => SeriesGroup::Gpu,
+        "npu" => SeriesGroup::Accelerator,
         _ if is_gpu_prefix(head) => SeriesGroup::Gpu,
         _ => SeriesGroup::Other,
     }
@@ -488,6 +497,11 @@ pub fn unit(name: &str) -> Option<&'static str> {
             "cpu" => "%",
             "mem" => "MiB",
             "r" | "w" => "KiB/s",
+            _ => return None,
+        },
+        "npu" => match rest {
+            "u" => "%",
+            "mem" | "memt" => "MiB",
             _ => return None,
         },
         _ if is_gpu_prefix(head) => match rest {
@@ -667,6 +681,10 @@ mod tests {
             ("m0.t", "°C"),
             ("m0.clk", "MHz"),
             ("v0.u", "%"),
+            // NPU
+            (NPU_U, "%"),
+            (NPU_MEM, "MiB"),
+            (NPU_MEMT, "MiB"),
             // Power & Battery
             (P_SYS, "W"),
             (P_PSYS, "W"),
@@ -846,6 +864,10 @@ mod tests {
             (MEDIA_ENC, SeriesGroup::Gpu),
             (MEDIA_DEC, SeriesGroup::Gpu),
             ("v0.u", SeriesGroup::Gpu),
+            // Accelerator / NPU
+            (NPU_U, SeriesGroup::Accelerator),
+            (NPU_MEM, SeriesGroup::Accelerator),
+            (NPU_MEMT, SeriesGroup::Accelerator),
             // Power
             (P_SYS, SeriesGroup::Power),
             (P_PSYS, SeriesGroup::Power),

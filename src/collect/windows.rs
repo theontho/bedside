@@ -33,9 +33,9 @@
 //!   No general chassis fan reader.
 use super::nvml::{self, Nvml};
 use super::parse::core_summary;
-use super::wingpu::{self, WinGpu};
+use super::wingpu::{self, WinGpu, WinNpu};
 use super::winperf::{Queries, Readings};
-use super::winsensors::{self, DriveTemps, SysPerfCounters, SystemPowerFallback, WifiSample, WinBatteryReader, WinWifi};
+use super::winsensors::{self, CpuClusters, DriveTemps, SysPerfCounters, SystemPowerFallback, WifiSample, WinBatteryReader, WinWifi};
 use super::{Prof, clean_cpu_name, kib_per_s};
 use crate::collect::fs::Fs;
 use crate::sensors::Battery;
@@ -155,8 +155,12 @@ pub struct Win {
     generic_gpu: Option<WinGpu>,
     /// (gN index, [u, mem, memt] series ids)
     generic_gpu_ids: Vec<(usize, [u32; 3])>,
+    npu: Option<WinNpu>,
+    npu_ids: Option<[u32; 3]>,
     id: Ids,
     core_ids: Vec<u32>,
+    cpu_clusters: CpuClusters,
+    cpu_ep_ids: Option<[u32; 2]>,
     prev: Vec<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION>,
     cur: Vec<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION>,
     active_cores: usize,
@@ -223,6 +227,11 @@ impl Win {
         self.nv.as_ref()
     }
 
+    /// Active generic DXGI/D3DKMT GPU handle, for per-process GPU queries.
+    pub(crate) fn generic_gpu(&self) -> Option<&WinGpu> {
+        self.generic_gpu.as_ref()
+    }
+
     pub fn new(reg: &mut Registry) -> io::Result<Win> {
         let mut w = Win {
             nv: None,
@@ -236,8 +245,12 @@ impl Win {
             last_slow_dev: None,
             generic_gpu: None,
             generic_gpu_ids: Vec::new(),
+            npu: None,
+            npu_ids: None,
             id: Ids::default(),
             core_ids: Vec::new(),
+            cpu_clusters: CpuClusters::default(),
+            cpu_ep_ids: None,
             prev: Vec::new(),
             cur: Vec::new(),
             active_cores: active_processor_count(),
@@ -342,10 +355,15 @@ impl Win {
                 self.generic_gpu_ids.push((gi, wingpu::register_generic_series(reg, gi)));
             }
         }
+        self.npu = WinNpu::load();
+        if self.npu.is_some() && self.npu_ids.is_none() {
+            self.npu_ids = Some(wingpu::register_npu_series(reg));
+        }
     }
 
     fn rescan(&mut self, reg: &mut Registry) {
         self.active_cores = active_processor_count();
+        self.cpu_clusters = winsensors::query_cpu_clusters();
         // a disk whose last reading failed was unplugged; its number goes to
         // the next one
         self.disks.retain(|d| d.prev.is_some());
@@ -520,6 +538,8 @@ impl Win {
         }
         if self.prev.len() == n {
             let (mut tot, mut idle, mut user) = (0u64, 0u64, 0u64);
+            let (mut e_busy, mut e_tot, mut p_busy, mut p_tot) = (0u64, 0u64, 0u64, 0u64);
+            let has_ep = self.cpu_clusters.is_efficiency.len() == n;
             let busy = &mut self.busy;
             busy.clear();
             for (i, (c, p)) in self.cur[..n].iter().zip(&self.prev).enumerate() {
@@ -527,11 +547,22 @@ impl Win {
                 let dk = c.KernelTime.wrapping_sub(p.KernelTime).max(0) as u64;
                 let du = c.UserTime.wrapping_sub(p.UserTime).max(0) as u64;
                 let t = dk + du; // kernel time includes idle time
+                let ci = di.min(t);
+                let cb = t - ci;
                 tot += t;
-                idle += di.min(t);
+                idle += ci;
                 user += du;
+                if has_ep {
+                    if self.cpu_clusters.is_efficiency[i] {
+                        e_busy += cb;
+                        e_tot += t;
+                    } else {
+                        p_busy += cb;
+                        p_tot += t;
+                    }
+                }
                 if t > 0 {
-                    let b = 100.0 * (t - di.min(t)) as f64 / t as f64;
+                    let b = 100.0 * cb as f64 / t as f64;
                     s.set_f(self.core_ids[i], 1, b);
                     busy.push(b);
                 }
@@ -541,6 +572,15 @@ impl Win {
                 s.set_f(self.id.cpu, 10, 100.0 * b / tot as f64);
                 s.set_f(self.id.usr, 1, 100.0 * user as f64 / tot as f64);
                 s.set_f(self.id.sys, 1, 100.0 * (b - user as f64).max(0.0) / tot as f64);
+            }
+            if has_ep && (e_tot > 0 || p_tot > 0) {
+                let [e_id, p_id] = *self.cpu_ep_ids.get_or_insert_with(|| [reg.add("cpu.e", 1), reg.add("cpu.p", 1)]);
+                if e_tot > 0 {
+                    s.set_f(e_id, 1, 100.0 * e_busy as f64 / e_tot as f64);
+                }
+                if p_tot > 0 {
+                    s.set_f(p_id, 1, 100.0 * p_busy as f64 / p_tot as f64);
+                }
             }
             if let Some((mx, nb)) = core_summary(busy.iter().copied()) {
                 s.set_f(self.id.cmax, 10, mx);
@@ -846,6 +886,10 @@ impl Win {
             }
             lost |= gg.lost();
         }
+        if let (Some(npu), Some(ids)) = (&mut self.npu, self.npu_ids) {
+            let st = npu.sample(dt, medium_tick || slow_tick);
+            wingpu::apply_generic_sample(s, ids, st);
+        }
         lost
     }
 
@@ -969,6 +1013,12 @@ impl Win {
         self.fs.info(out);
         self.storage_health.info(out);
         let _ = write!(out, "cpu={}\ncores={}\nboot={}\n", self.cpu_name, self.ncores, self.boot);
+        if self.cpu_clusters.leading_e > 0 && self.cpu_clusters.is_efficiency.len() == self.ncores {
+            let _ = writeln!(out, "cores.e={}", self.cpu_clusters.leading_e);
+        }
+        if !self.cpu_clusters.types.is_empty() && self.cpu_clusters.types.len() == self.ncores {
+            let _ = writeln!(out, "cores.types={}", self.cpu_clusters.types);
+        }
         if let Some(nv) = &self.nv {
             for i in 0..nv.n() {
                 wingpu::write_nvml_info(out, nv.slot(i), nv.dev_name(i));
@@ -978,9 +1028,13 @@ impl Win {
             }
         }
         if let Some(gg) = &self.generic_gpu {
+            let p_gpu = (self.nv.is_none() && self.generic_gpu_ids.len() == 1 && self.readings.has_gpu_power()).then_some("p.gpu");
             for (k, &(gi, _)) in self.generic_gpu_ids.iter().enumerate() {
-                wingpu::write_generic_info(out, gi, gg.dev_name(k), gg.dev_vendor(k));
+                wingpu::write_generic_info(out, gi, gg.dev_name(k), gg.dev_vendor(k), p_gpu);
             }
+        }
+        if let Some(npu) = &self.npu {
+            let _ = writeln!(out, "npu={}", npu.name());
         }
         let gpus_over = self.nv.as_ref().is_some_and(|nv| nv.over);
         let over = [(self.nets_over, "interfaces"), (self.fs.over, "filesystems"), (gpus_over, "GPUs")];
@@ -998,6 +1052,11 @@ impl Win {
         }
         if self.has_sensors() {
             out.push_str("sensors=1\n");
+        }
+        if self.queries.using_helper() {
+            out.push_str("helper=1\n");
+        } else if self.queries.access_denied() {
+            out.push_str("note.power=PerfLib V2 denied; install helper ('bedside service enable --helper' as Administrator)\n");
         }
     }
 
@@ -1251,5 +1310,16 @@ mod tests {
         let mut sensors_out = String::new();
         w.sensor_list(&reg, &s, &mut sensors_out);
         assert_eq!(parsed.serves_sensors(), w.has_sensors());
+        if let Some(gg) = w.generic_gpu() {
+            let mut scanner = crate::procs::Scanner::new();
+            let t0 = sys::mono_ns();
+            scanner.scan_with_gpu(t0, None, w.nvml());
+            scanner.fill_win_gpu(gg);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let t1 = sys::mono_ns();
+            scanner.scan_with_gpu(t1, None, w.nvml());
+            scanner.fill_win_gpu(gg);
+            assert!(!scanner.list.is_empty());
+        }
     }
 }

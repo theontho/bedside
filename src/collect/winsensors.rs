@@ -825,6 +825,83 @@ pub(crate) fn physical_drive_wide(n: usize) -> ([u16; 24], usize) {
     (buf, len)
 }
 
+/// Per-logical-processor efficiency classification from
+/// `GetSystemCpuSetInformation` (ordered by `(group, logical_processor)` to
+/// match `SystemProcessorPerformanceInformation`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CpuClusters {
+    /// `true` for cores in the lowest `EfficiencyClass` on heterogeneous CPUs
+    /// (Snapdragon X / X2, Intel Hybrid, AMD Zen 4c/5c). Empty on homogeneous CPUs.
+    pub is_efficiency: Vec<bool>,
+    /// Non-zero only when all efficiency cores form the contiguous prefix
+    /// `0..leading_e` (as on Snapdragon X2 Elite and Apple Silicon), so
+    /// `cores.e` matches `bedside-proto`'s prefix contract.
+    pub leading_e: usize,
+    /// Per-logical-core cluster map (`E`, `P`, `S`), one ASCII character per
+    /// logical CPU in `(group, logical_processor)` order. Empty on homogeneous CPUs.
+    pub types: String,
+}
+
+/// Parse a raw `SYSTEM_CPU_SET_INFORMATION` stream into [`CpuClusters`].
+/// Pure logic compiled on every platform for CI tests.
+pub(crate) fn parse_cpu_sets(bytes: &[u8]) -> CpuClusters {
+    const CPU_SET_INFORMATION: u32 = 0;
+    const MIN_RECORD: usize = 24;
+    const MAX_CORES: usize = 1024;
+    let mut entries: Vec<(u16, u8, u8)> = Vec::new();
+    let mut off = 0usize;
+    while off.checked_add(MIN_RECORD).is_some_and(|end| end <= bytes.len()) {
+        let size = le_u32(bytes, off) as usize;
+        if size < MIN_RECORD || off.checked_add(size).is_none_or(|end| end > bytes.len()) {
+            break;
+        }
+        let ty = le_u32(bytes, off + 4);
+        if ty == CPU_SET_INFORMATION && entries.len() < MAX_CORES {
+            let group = le_u16(bytes, off + 12);
+            let lp = bytes[off + 14];
+            let eff = bytes[off + 18];
+            entries.push((group, lp, eff));
+        }
+        off += size;
+    }
+    entries.sort_unstable_by_key(|&(g, lp, _)| (g, lp));
+    entries.dedup_by_key(|&mut (g, lp, _)| (g, lp));
+    let Some(&(_, _, first_eff)) = entries.first() else {
+        return CpuClusters::default();
+    };
+    let (mut min_eff, mut max_eff) = (first_eff, first_eff);
+    let mut distinct_eff = [first_eff; 3];
+    let mut n_distinct = 1usize;
+    for &(_, _, eff) in &entries {
+        min_eff = min_eff.min(eff);
+        max_eff = max_eff.max(eff);
+        if !distinct_eff[..n_distinct].contains(&eff) && n_distinct < distinct_eff.len() {
+            distinct_eff[n_distinct] = eff;
+            n_distinct += 1;
+        }
+    }
+    if min_eff == max_eff {
+        return CpuClusters::default();
+    }
+    let is_efficiency: Vec<bool> = entries.iter().map(|&(_, _, eff)| eff == min_eff).collect();
+    let first_p = is_efficiency.iter().position(|&e| !e).unwrap_or(is_efficiency.len());
+    let leading_e = if first_p > 0 && is_efficiency[first_p..].iter().all(|&e| !e) { first_p } else { 0 };
+    let three_tier = n_distinct >= 3;
+    let types: String = entries
+        .iter()
+        .map(|&(_, _, eff)| {
+            if eff == min_eff {
+                'E'
+            } else if three_tier && eff == max_eff {
+                'S'
+            } else {
+                'P'
+            }
+        })
+        .collect();
+    CpuClusters { is_efficiency, leading_e, types }
+}
+
 /// Sum `(total_bytes, used_bytes)` across a `SYSTEM_PAGEFILE_INFORMATION`
 /// linked list written by `NtQuerySystemInformation(18)`.
 pub(crate) fn parse_pagefiles(bytes: &[u8], page_size: u64) -> (u64, u64) {
@@ -924,10 +1001,30 @@ mod imp {
     use crate::sys::dlsym as sym;
     use crate::win::Handle;
     use crate::win::ffi::{
-        BOOL, CreateFileW, DeviceIoControl, FILE_SHARE_READ, FILE_SHARE_WRITE, FreeLibrary, GENERIC_READ, HANDLE, HMODULE, INVALID_HANDLE_VALUE,
-        LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, NtQuerySystemInformation, OPEN_EXISTING, STATUS_INFO_LENGTH_MISMATCH, SystemPerformanceInformation,
+        BOOL, CreateFileW, DeviceIoControl, FILE_SHARE_READ, FILE_SHARE_WRITE, FreeLibrary, GENERIC_READ, GetSystemCpuSetInformation, HANDLE, HMODULE,
+        INVALID_HANDLE_VALUE, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, NtQuerySystemInformation, OPEN_EXISTING, STATUS_INFO_LENGTH_MISMATCH,
+        SystemPerformanceInformation,
     };
     use std::ffi::c_void;
+
+    /// Query `GetSystemCpuSetInformation` to classify efficiency vs performance
+    /// cores on heterogeneous Windows CPUs (Snapdragon X/X2, Intel Hybrid, AMD).
+    pub(crate) fn query_cpu_clusters() -> CpuClusters {
+        let mut need = 0u32;
+        // SAFETY: null buffer queries required byte count.
+        unsafe { GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut need, std::ptr::null_mut(), 0) };
+        if !(24..=1024 * 1024).contains(&need) {
+            return CpuClusters::default();
+        }
+        let mut buf = vec![0u8; need as usize];
+        let mut got = 0u32;
+        // SAFETY: buf holds need writable bytes.
+        let ok = unsafe { GetSystemCpuSetInformation(buf.as_mut_ptr().cast(), need, &mut got, std::ptr::null_mut(), 0) };
+        if ok == 0 {
+            return CpuClusters::default();
+        }
+        parse_cpu_sets(&buf[..(got as usize).min(buf.len())])
+    }
 
     /// Query `StorageDeviceTemperatureProperty` on an already-open
     /// `\\.\PhysicalDriveN` handle (opened with `dwDesiredAccess = 0`: no
@@ -1618,7 +1715,9 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub(crate) use imp::{WinBatteryReader, WinWifi, on_removable_bus, query_drive_temps, query_drive_temps_into, query_nvme_smart, query_sys_perf_info};
+pub(crate) use imp::{
+    WinBatteryReader, WinWifi, on_removable_bus, query_cpu_clusters, query_drive_temps, query_drive_temps_into, query_nvme_smart, query_sys_perf_info,
+};
 
 // ---------------------------------------------------------------- account names
 
@@ -2075,5 +2174,62 @@ mod tests {
         wrong_proto[8..12].copy_from_slice(&1u32.to_le_bytes());
         assert_eq!(parse_nvme_protocol_descriptor("disk0", &wrong_proto), None);
         assert_eq!(parse_nvme_protocol_descriptor("disk0", &buf[..100]), None);
+    }
+
+    #[test]
+    fn parses_cpu_set_efficiency_clusters() {
+        let make = |items: &[(u16, u8, u8)]| {
+            let mut out = Vec::with_capacity(items.len() * 32);
+            for &(grp, lp, eff) in items {
+                let mut rec = [0u8; 32];
+                rec[0..4].copy_from_slice(&32u32.to_le_bytes()); // Size
+                rec[4..8].copy_from_slice(&0u32.to_le_bytes()); // CpuSetInformation
+                rec[12..14].copy_from_slice(&grp.to_le_bytes());
+                rec[14] = lp;
+                rec[18] = eff;
+                out.extend_from_slice(&rec);
+            }
+            out
+        };
+
+        // Homogeneous CPU -> empty (no cpu.e/cpu.p)
+        let homo = make(&[(0, 0, 0), (0, 1, 0), (0, 2, 0), (0, 3, 0)]);
+        assert_eq!(parse_cpu_sets(&homo), CpuClusters::default());
+
+        // Snapdragon X2 Elite (18 cores: 6 E-cores first, then 12 P-cores)
+        let mut x2 = Vec::new();
+        for lp in 0..18u8 {
+            x2.push((0u16, lp, u8::from(lp >= 6)));
+        }
+        let parsed = parse_cpu_sets(&make(&x2));
+        assert_eq!(parsed.is_efficiency.len(), 18);
+        assert_eq!(parsed.leading_e, 6);
+        assert_eq!(parsed.types, "EEEEEEPPPPPPPPPPPP");
+        assert!(parsed.is_efficiency[..6].iter().all(|&e| e));
+        assert!(parsed.is_efficiency[6..].iter().all(|&e| !e));
+
+        // Intel Hybrid (P-cores first, E-cores last): classifies both, omits leading cores.e, emits types
+        let intel = make(&[(0, 0, 1), (0, 1, 1), (0, 2, 0), (0, 3, 0)]);
+        let parsed = parse_cpu_sets(&intel);
+        assert_eq!(parsed.is_efficiency, vec![false, false, true, true]);
+        assert_eq!(parsed.leading_e, 0);
+        assert_eq!(parsed.types, "PPEE");
+
+        // 3-tier hybrid (E + P + S): lowest=E, middle=P, highest=S
+        let tri = make(&[(0, 0, 0), (0, 1, 0), (0, 2, 1), (0, 3, 1), (0, 4, 2), (0, 5, 2)]);
+        let parsed = parse_cpu_sets(&tri);
+        assert_eq!(parsed.leading_e, 2);
+        assert_eq!(parsed.types, "EEPPSS");
+
+        // Unsorted / multi-group entries sort into (group, lp) order
+        let multi = make(&[(1, 0, 1), (0, 1, 0), (0, 0, 0)]);
+        let parsed = parse_cpu_sets(&multi);
+        assert_eq!(parsed.is_efficiency, vec![true, true, false]);
+        assert_eq!(parsed.leading_e, 2);
+        assert_eq!(parsed.types, "EEP");
+
+        // Truncated / bogus size stops cleanly
+        assert_eq!(parse_cpu_sets(&[0u8; 10]), CpuClusters::default());
+        assert_eq!(parse_cpu_sets(&[4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), CpuClusters::default());
     }
 }

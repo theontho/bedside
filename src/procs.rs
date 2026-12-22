@@ -1145,9 +1145,13 @@ pub struct Scanner {
     /// reusable pid -> index map into `table.procs` (macOS)
     #[cfg(target_os = "macos")]
     table_by_pid: HashMap<i32, usize, sys::FastBuildHasher>,
-    // per-PID GPU (NVML on Linux/Windows; DRM fdinfo on Linux)
+    // per-PID GPU (NVML on Linux/Windows; DRM fdinfo on Linux; WDDM D3DKMT on Windows)
     #[cfg(any(target_os = "linux", windows))]
     nvml: crate::procgpu::NvmlProcScan,
+    #[cfg(windows)]
+    win_gpu_prev: HashMap<i32, (u64, i64), sys::FastBuildHasher>,
+    #[cfg(windows)]
+    win_gpu_next: HashMap<i32, (u64, i64), sys::FastBuildHasher>,
     #[cfg(target_os = "linux")]
     drm: Option<crate::procgpu::ProcDrmScan>,
     // network (macOS nettop), on demand
@@ -1229,6 +1233,10 @@ impl Scanner {
             table_by_pid: HashMap::default(),
             #[cfg(any(target_os = "linux", windows))]
             nvml: Default::default(),
+            #[cfg(windows)]
+            win_gpu_prev: HashMap::default(),
+            #[cfg(windows)]
+            win_gpu_next: HashMap::default(),
             #[cfg(target_os = "linux")]
             drm: (root == "/proc" && crate::procgpu::has_drm()).then(crate::procgpu::ProcDrmScan::new),
             net: NetPoller::default(),
@@ -1317,6 +1325,10 @@ impl Scanner {
         #[cfg(windows)]
         {
             self.win_buf = Vec::new();
+            self.win_gpu_prev.clear();
+            self.win_gpu_prev.shrink_to_fit();
+            self.win_gpu_next.clear();
+            self.win_gpu_next.shrink_to_fit();
         }
         #[cfg(target_os = "macos")]
         {
@@ -1459,6 +1471,37 @@ impl Scanner {
                 }
             }
         });
+    }
+
+    /// Populate per-process GPU % and committed GPU memory for non-NVIDIA
+    /// Windows GPUs (Qualcomm Adreno, AMD, Intel, or NVIDIA without NVML) via
+    /// WDDM `D3DKMTQueryStatistics`. Runs right after [`Self::scan_with_gpu`]
+    /// so `self.prev` holds the current scan's process start times and
+    /// `self.window_s` holds the elapsed scan window.
+    #[cfg(windows)]
+    pub(crate) fn fill_win_gpu(&mut self, gpu: &crate::collect::wingpu::WinGpu) {
+        self.win_gpu_next.clear();
+        for p in &mut self.list {
+            if p.gpu.is_some() || p.gpu_mem.is_some() || p.pid <= 0 {
+                continue;
+            }
+            let Some((cur_rt, cur_mem)) = gpu.query_proc_stats(p.pid as u32) else {
+                continue;
+            };
+            let cur_start = self.prev.get(&p.pid).map_or(0, |v| v.start);
+            let prev = self.win_gpu_prev.get(&p.pid).copied();
+            let reused = prev.is_some_and(|(old_start, _)| cur_start == 0 || old_start == 0 || old_start != cur_start);
+            let pct = crate::collect::wingpu::proc_gpu_pct(prev.map(|(_, rt)| rt), cur_rt, reused, self.window_s);
+            self.win_gpu_next.insert(p.pid, (cur_start, cur_rt));
+            if cur_mem > 0 || cur_rt > 0 || pct.is_some_and(|v| v > 0.0) {
+                p.gpu = pct;
+                if cur_mem > 0 {
+                    p.gpu_mem = Some(cur_mem);
+                }
+            }
+        }
+        std::mem::swap(&mut self.win_gpu_prev, &mut self.win_gpu_next);
+        self.win_gpu_next.clear();
     }
 
     /// The process root's fd, for openat (None when it could not be opened).

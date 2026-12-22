@@ -315,6 +315,25 @@ restarts the daemon on it. The files it installs (or copy them by hand):
   exists already and does not belong to the administrators (any user can
   make directories in `%ProgramData%`), and gives both to them. To remove the
   service completely after disabling it, run `sc.exe delete bedside`.
+- Windows (optional read-only PerfLib V2 helper, `--helper`): Windows denies
+  PerfLib V2 counters (Energy Meter power rails, ACPI thermal zones, and
+  Processor Actual Frequency) to non-interactive standard logons—including
+  the default per-user S4U Scheduled Task, SSH, and remote terminals—unless
+  the user is in `Performance Monitor Users` or elevated. Install the narrow
+  read-only `bedside-helper` service once from an elevated Administrator shell
+  (from an install under `C:\Program Files\bedside\bin\bedside.exe`):
+
+  ```powershell
+  bedside service enable --helper             # register and start read-only LocalSystem helper `bedside-helper`
+  bedside service status --helper             # helper service state and pipe probe
+  bedside service disable --helper            # stop and disable the helper
+  ```
+
+  `bedside-helper` listens only locally on `\\.\pipe\bedside-win-helper`
+  (`PIPE_REJECT_REMOTE_CLIENTS`) and serves only raw PerfLib V2 counter
+  reads (no files, configs, process arguments, or writes). Unprivileged
+  `bedside` daemons and standalone TUIs use it automatically when direct
+  PerfLib V2 returns access denied.
 
 Manifest templates for Homebrew, Scoop (`packaging/scoop/bedside.json`),
 winget (`packaging/winget/`) and pacman are rendered for a release with

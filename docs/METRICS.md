@@ -145,7 +145,10 @@ every 30 s):
 **Windows** (every second, no administrator rights; Windows 10 or Windows
 Server 2016 and newer, which is what Rust supports):
 - CPU per logical processor, with the busiest core and the cores at or
-  above 80 % and the user/system split. `cpu.mhz` is the mean of
+  above 80 % and the user/system split; on hybrid CPUs (Snapdragon X / X2,
+  Intel Hybrid, AMD Zen 4c/5c), efficiency and performance cluster averages
+  (`cpu.e`, `cpu.p`, and `cores.e` when efficiency cores form the leading
+  prefix) from `GetSystemCpuSetInformation`. `cpu.mhz` is the mean of
   Processor Information's Actual Frequency across logical processors
   with a reading over the interval. Without it, `CallNtPowerInformation`
   every 5 s gives a rough clock that may miss turbo boost.
@@ -163,6 +166,10 @@ Server 2016 and newer, which is what Rust supports):
   on battery or when the meter reports no positive input on AC.
   Energy Meter and Actual Frequency share one PerfLib V2 query per sample;
   the slower thermal zones use a separate query. Neither needs WMI or PDH.
+  In non-interactive standard logons (per-user S4U Scheduled Task, SSH,
+  remote terminals) where Windows denies direct PerfLib V2 access, bedside
+  automatically falls back to the optional read-only `bedside-helper`
+  service (`bedside service enable --helper`, see INSTALL.md).
   The sets and rails depend on the hardware and firmware.
 - A 1/5/15-minute load average. Windows keeps none, so bedside computes the
   Unix one: runnable threads counted every 5 s, damped the same way, along
@@ -190,11 +197,17 @@ Server 2016 and newer, which is what Rust supports):
   rights: utilization, memory, power, clocks, throttle reasons, fan,
   P-state, NVENC/NVDEC utilization, and GPU temperature, fan and power in
   the sensors panel.
-- AMD, Intel and virtual GPUs (and NVIDIA when `nvml.dll` is absent)
-  through DXGI (`dxgi.dll`) and D3DKMT (`gdi32.dll`), without administrator
-  rights: engine utilization and dedicated or shared VRAM, skipping
-  software renderers (Microsoft Basic Render Driver) and deduplicating
-  adapters already reported by NVML.
+- AMD, Intel, Qualcomm Adreno and virtual GPUs (and NVIDIA when `nvml.dll` is
+  absent) through DXGI (`dxgi.dll`) and D3DKMT (`gdi32.dll`), without
+  administrator rights: engine utilization and dedicated or shared/unified
+  GPU memory (including aperture segments on integrated GPUs with a small
+  carveout), skipping software renderers (Microsoft Basic Render Driver) and
+  deduplicating adapters already reported by NVML.
+- Hardware NPUs (Qualcomm Hexagon NPU on Snapdragon X / X2, Intel AI Boost,
+  AMD Ryzen AI) via DXCore (`dxcore.dll`, `D3D12_GENERIC_ML` compute-only
+  adapters) and D3DKMT (`gdi32.dll`), without administrator rights: engine
+  utilization (`npu.u`), memory (`npu.mem`, `npu.memt`) and model name
+  (`npu=`).
 - Battery and AC state (`GetSystemPowerStatus`), plus unprivileged
   `IOCTL_BATTERY_*` details (`batt.w` power rate, health, design/full Wh,
   cycles, voltage, current, temperature and time remaining) in the sensors
@@ -222,7 +235,7 @@ without root:
 | disk read/write | own user's (`/proc/<pid>/io` needs ptrace access) | own user's (`ri_diskio_*`) | every process (I/O transfer counts) |
 | network | n/a: Linux has no per-process byte counters without eBPF/root | every process, from `nettop -L 1`, run every 5 s on a thread of its own, only while sorted by net | n/a |
 | energy | estimate: CPU-time share × CPU package power (RAPL or APU), shown as `W est` | measured by the kernel (`ri_energy_nj`) for own user's processes | estimate: CPU-time share × `p.cpu` when metered (`W est`) |
-| GPU % & VRAM | NVIDIA via NVML (`gpu%`, `gpu_mem`); AMD/Intel (`amdgpu`, `i915`, `xe`) via `/proc/<pid>/fdinfo` (read on demand for selected rows) | Apple GPU % via `IOAccelerator` / `AGXDeviceUserClient` `AppUsage` (unified memory is in `phys_footprint`; `gpu_mem` is `-`) | NVIDIA via NVML (`nvml.dll`: `gpu%` and `gpu_mem`) |
+| GPU % & VRAM | NVIDIA via NVML (`gpu%`, `gpu_mem`); AMD/Intel (`amdgpu`, `i915`, `xe`) via `/proc/<pid>/fdinfo` (read on demand for selected rows) | Apple GPU % via `IOAccelerator` / `AGXDeviceUserClient` `AppUsage` (unified memory is in `phys_footprint`; `gpu_mem` is `-`) | NVIDIA via NVML (`nvml.dll`: `gpu%` and `gpu_mem`); Qualcomm Adreno, AMD, Intel and fallback GPUs via WDDM `D3DKMTQueryStatistics` for own-user processes (`gpu%` and `gpu_mem`) |
 
 Per-process `gpu%` and `gpu_mem` (VRAM) are carried in the `P` protocol and
 shown in the TUI process detail card (`Enter`). On macOS, `AGXDeviceUserClient`

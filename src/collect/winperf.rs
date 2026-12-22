@@ -14,7 +14,7 @@ const METER: Guid = Guid { d1: 0x06ebf20d, d2: 0x17fb, d3: 0x4338, d4: [0xa0, 0x
 const PROCESSOR: Guid = Guid { d1: 0xb4fc721a, d2: 0x0378, d3: 0x476f, d4: [0x89, 0xba, 0xa5, 0xa7, 0x9f, 0x81, 0x0b, 0x36] };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Counter {
+pub(crate) enum Counter {
     Temperature,
     Energy,
     Time,
@@ -22,9 +22,9 @@ enum Counter {
     Base,
 }
 use Counter::*;
-type Spec = (Guid, u32, Counter);
-const ZONES: [Spec; 1] = [(THERMAL, 3, Temperature)];
-const RATES: [Spec; 4] = [(METER, 2, Energy), (METER, 1, Time), (PROCESSOR, 33, Frequency), (PROCESSOR, 34, Base)];
+pub(crate) type Spec = (Guid, u32, Counter);
+pub(crate) const ZONES: [Spec; 1] = [(THERMAL, 3, Temperature)];
+pub(crate) const RATES: [Spec; 4] = [(METER, 2, Energy), (METER, 1, Time), (PROCESSOR, 33, Frequency), (PROCESSOR, 34, Base)];
 
 /// PERF_COUNTER_IDENTIFIER with a padded L"*" instance name (perflib.h).
 #[repr(C, align(8))]
@@ -229,6 +229,10 @@ impl Readings {
         }
     }
 
+    pub(super) fn has_gpu_power(&self) -> bool {
+        self.ids[1].is_some()
+    }
+
     pub(super) fn has_sensors(&self) -> bool {
         !self.zones.is_empty() || self.watts.iter().any(Option::is_some)
     }
@@ -265,8 +269,11 @@ fn data(buf: &mut Vec<u64>, mut query: impl FnMut(&mut [u64], &mut u32) -> u32) 
 pub(super) use native::Queries;
 
 #[cfg(windows)]
-mod native {
+pub(crate) mod native {
     use super::*;
+    pub(crate) use super::{RATES, ZONES};
+
+    const ERROR_ACCESS_DENIED: u32 = 5;
 
     #[link(name = "advapi32")]
     unsafe extern "system" {
@@ -281,23 +288,57 @@ mod native {
     pub(in crate::collect) struct Queries {
         rates: Option<Query>,
         zones: Option<Query>,
+        denied: bool,
+        helper: crate::win_helper::Client,
+        h_order: Vec<Counter>,
+        h_data: Vec<u8>,
     }
 
     impl Queries {
         pub(in crate::collect) fn rescan(&mut self) {
-            Query::refresh(&mut self.rates, RATES);
-            Query::refresh(&mut self.zones, ZONES);
+            let mut denied = false;
+            Query::refresh_with_denied(&mut self.rates, RATES, &mut denied);
+            Query::refresh_with_denied(&mut self.zones, ZONES, &mut denied);
+            self.denied = denied && self.rates.is_none() && self.zones.is_none();
+            if self.rates.is_none() && self.zones.is_none() {
+                self.helper.try_connect();
+            }
+        }
+
+        pub(in crate::collect) fn using_helper(&self) -> bool {
+            self.rates.is_none() && self.zones.is_none() && self.helper.connected()
+        }
+
+        pub(in crate::collect) fn access_denied(&self) -> bool {
+            self.denied && !self.helper.connected()
         }
 
         pub(in crate::collect) fn sample(&mut self, readings: &mut Readings, on_battery: bool, medium_tick: bool) -> Option<f64> {
-            if medium_tick && let Some(q) = &mut self.zones {
-                q.sample(readings, on_battery);
+            if self.rates.is_some() || self.zones.is_some() {
+                if medium_tick && let Some(q) = &mut self.zones {
+                    q.sample(readings, on_battery);
+                }
+                return self.rates.as_mut()?.sample(readings, on_battery);
             }
-            self.rates.as_mut()?.sample(readings, on_battery)
+            if !self.helper.connected() {
+                return None;
+            }
+            if medium_tick {
+                if self.helper.query(b'Z', &mut self.h_order, &mut self.h_data) {
+                    readings.update(&self.h_data, &self.h_order, on_battery);
+                } else {
+                    readings.update(&[], &[Temperature], on_battery);
+                }
+            }
+            if self.helper.query(b'R', &mut self.h_order, &mut self.h_data) {
+                readings.update(&self.h_data, &self.h_order, on_battery)
+            } else {
+                readings.update(&[], &[Energy, Time, Frequency, Base], on_battery)
+            }
         }
     }
 
-    struct Query {
+    pub(crate) struct Query {
         handle: usize,
         order: Vec<Counter>,
         buf: Vec<u64>,
@@ -313,20 +354,35 @@ mod native {
     impl Query {
         // Providers can register after the daemon starts. Keep a working
         // partial query unless the retry finds more counters.
-        fn refresh<const N: usize>(slot: &mut Option<Self>, specs: [Spec; N]) {
+        pub(crate) fn refresh<const N: usize>(slot: &mut Option<Self>, specs: [Spec; N]) {
+            let mut denied = false;
+            Self::refresh_with_denied(slot, specs, &mut denied);
+        }
+
+        fn refresh_with_denied<const N: usize>(slot: &mut Option<Self>, specs: [Spec; N], denied: &mut bool) {
             let have = slot.as_ref().map_or(0, |q| q.order.len());
             if have < N
-                && let Some(q) = Self::new(specs)
+                && let Some(q) = Self::new_with_denied(specs, denied)
                 && q.order.len() > have
             {
                 *slot = Some(q);
             }
         }
 
+        #[cfg(test)]
         fn new<const N: usize>(specs: [Spec; N]) -> Option<Self> {
+            let mut denied = false;
+            Self::new_with_denied(specs, &mut denied)
+        }
+
+        fn new_with_denied<const N: usize>(specs: [Spec; N], denied: &mut bool) -> Option<Self> {
             let mut handle = 0;
             // SAFETY: local machine, valid out-pointer.
-            if unsafe { PerfOpenQueryHandle(std::ptr::null(), &mut handle) } != 0 {
+            let open_rc = unsafe { PerfOpenQueryHandle(std::ptr::null(), &mut handle) };
+            if open_rc != 0 {
+                if open_rc == ERROR_ACCESS_DENIED {
+                    *denied = true;
+                }
                 return None;
             }
             let mut q = Self { handle, order: Vec::new(), buf: Vec::new() };
@@ -344,7 +400,17 @@ mod native {
             // each wildcard name. Info returns only the successful additions,
             // in provider order, not necessarily the order we asked for.
             unsafe {
-                if PerfAddCounters(handle, ids.as_mut_ptr(), bytes) != 0 || ids.iter().all(|id| id.status != 0) {
+                let add_rc = PerfAddCounters(handle, ids.as_mut_ptr(), bytes);
+                if add_rc != 0 {
+                    if add_rc == ERROR_ACCESS_DENIED {
+                        *denied = true;
+                    }
+                    return None;
+                }
+                if ids.iter().all(|id| id.status != 0) {
+                    if ids.iter().any(|id| id.status == ERROR_ACCESS_DENIED) {
+                        *denied = true;
+                    }
                     return None;
                 }
                 if PerfQueryCounterInfo(handle, ids.as_mut_ptr(), bytes, &mut used) != 0
@@ -366,6 +432,14 @@ mod native {
             q.order = order[..count].iter().copied().collect::<Option<_>>()?;
             q.buf.resize(1024, 0);
             Some(q)
+        }
+
+        pub(crate) fn sample_raw(&mut self) -> Option<(&[Counter], &[u8])> {
+            let bytes = data(&mut self.buf, |buf, used| {
+                // SAFETY: live query and a writable, 8-aligned buffer of the supplied size.
+                unsafe { PerfQueryCounterData(self.handle, buf.as_mut_ptr(), size_of_val(buf) as u32, used) }
+            })?;
+            Some((&self.order, bytes))
         }
 
         fn sample(&mut self, readings: &mut Readings, on_battery: bool) -> Option<f64> {
@@ -407,8 +481,36 @@ mod native {
         );
     }
 
+    #[cfg(test)]
+    fn perflib_access_denied() -> bool {
+        let mut handle = 0;
+        // SAFETY: local machine, valid out-pointer.
+        if unsafe { PerfOpenQueryHandle(std::ptr::null(), &mut handle) } != 0 {
+            return true;
+        }
+        let mut id = Identifier {
+            set: PROCESSOR,
+            size: size_of::<Identifier>() as u32,
+            counter: 17,
+            instance: u32::MAX,
+            name: [u16::from(b'*'), 0, 0, 0],
+            ..Default::default()
+        };
+        // SAFETY: live handle and complete wildcard identifier.
+        let rc = unsafe { PerfAddCounters(handle, &mut id, size_of::<Identifier>() as u32) };
+        // SAFETY: handle opened above.
+        unsafe { PerfCloseQueryHandle(handle) };
+        const ERROR_ACCESS_DENIED: u32 = 5;
+        rc == ERROR_ACCESS_DENIED
+    }
+
     #[test]
     fn absent_counter_set() {
+        // Non-interactive SSH logons without INTERACTIVE or Performance Monitor
+        // Users receive ERROR_ACCESS_DENIED from PerfAddCounters.
+        if perflib_access_denied() {
+            return;
+        }
         // Processor Frequency (17) is available even on Windows versions
         // without Actual Frequency. A bogus set fails only its own identifier.
         let good = (PROCESSOR, 17, Frequency);

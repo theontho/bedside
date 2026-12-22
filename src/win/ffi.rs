@@ -409,6 +409,7 @@ pub const CP_UTF8: u32 = 65001;
 // processes
 pub const PROCESS_TERMINATE: u32 = 0x0001;
 pub const PROCESS_SET_INFORMATION: u32 = 0x0200;
+pub const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
 pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 pub const SYNCHRONIZE: u32 = 0x0010_0000;
 pub const WAIT_OBJECT_0: u32 = 0;
@@ -517,6 +518,7 @@ unsafe extern "system" {
     pub fn GetProcessIoCounters(h: HANDLE, io: *mut IO_COUNTERS) -> BOOL;
     pub fn GetActiveProcessorCount(group: u16) -> u32;
     pub fn GetActiveProcessorGroupCount() -> u16;
+    pub fn GetSystemCpuSetInformation(info: *mut c_void, buf_len: u32, ret_len: *mut u32, proc: HANDLE, flags: u32) -> BOOL;
     pub fn GetComputerNameExW(kind: u32, buf: *mut u16, n: *mut u32) -> BOOL;
     pub fn OpenProcess(access: u32, inherit: BOOL, pid: u32) -> HANDLE;
     pub fn TerminateProcess(h: HANDLE, code: u32) -> BOOL;

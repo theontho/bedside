@@ -84,8 +84,11 @@ impl Cols {
         let gpu = [("g0.pw", "g0.t", "g0.u"), ("a0.pw", "t.agpu", "a0.u"), ("p.gpu", "m0.t", "m0.u"), ("v0.pw", "v0.t", "v0.u")]
             .into_iter()
             .find(|(_, _, u)| has(u))
-            .map(|(w, t, u)| [w.to_string(), t.to_string(), u.to_string()]);
-        let power = ["p.sys", "p.module", "p.pkg", "p.apu"].into_iter().find(|p| has(p)).map(str::to_string);
+            .map(|(w, t, u)| {
+                let w = if u == "g0.u" && !has(w) && has("p.gpu") { "p.gpu" } else { w };
+                [w.to_string(), t.to_string(), u.to_string()]
+            });
+        let power = ["p.sys", "p.module", "p.pkg", "p.apu", "p.cpu"].into_iter().find(|p| has(p)).map(str::to_string);
         let press = if has("stall.mem") {
             Press::Stall
         } else if has("mem.press.pct") || has("mem.press") {
@@ -639,6 +642,16 @@ mod tests {
             _ => None,
         });
         assert!(row_pct.contains("        25% "), "{row_pct}");
+    }
+
+    #[test]
+    fn windows_columns_pair_igpu_with_p_gpu_and_fallback_to_p_cpu() {
+        let all = names(&["cpu", "cpu.max", "g0.u", "p.gpu", "p.cpu"]);
+        let c = Cols::new(&all, &|_| None);
+        let vals = [("cpu", 12.0), ("cpu.max", 40.0), ("g0.u", 18.0), ("p.gpu", 2.4), ("p.cpu", 4.6)];
+        let get = |n: &str| vals.iter().find(|v| v.0 == n).map(|v| v.1);
+        let row = c.row(0, &get);
+        assert!(row.ends_with("      5       2/-/18"), "{row}");
     }
 
     #[test]

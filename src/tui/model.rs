@@ -195,6 +195,7 @@ impl Tracks {
                 | "p.gpu"
                 | "p.ane"
                 | "p.npu"
+                | "npu.u"
                 | "p.dram"
                 | "p.display"
                 | "p.module"
@@ -529,7 +530,7 @@ pub(crate) fn phys_net(info: &Info, names: &[String], look: Look) -> Option<(f64
 /// RX 7900 XTX" → "RX 7900 XTX". A word stays when what follows it would
 /// not name the GPU ("Radeon (integrated)", "Radeon").
 pub(crate) fn short_gpu_name(name: &str) -> &str {
-    const VENDOR: [&str; 7] = ["NVIDIA ", "GeForce ", "AMD ", "Radeon ", "Apple ", "Intel(R) ", "Intel "];
+    const VENDOR: [&str; 9] = ["NVIDIA ", "GeForce ", "AMD ", "Radeon ", "Apple ", "Intel(R) ", "Intel ", "Qualcomm(R) ", "Qualcomm "];
     let mut s = name.trim();
     while let Some(rest) = VENDOR.iter().find_map(|v| s.strip_prefix(v)).map(str::trim_start) {
         if rest.is_empty() || rest.starts_with('(') {
@@ -667,9 +668,9 @@ impl<'c> State<'c> {
 
     /// Series needed for graphs (history queries).
     pub(super) fn graph_names(&self) -> Vec<&str> {
-        const FIXED: [&str; 21] = [
+        const FIXED: [&str; 22] = [
             "cpu", "mem.used", "mem.total", "p.pkg", "p.core", "p.psys", "p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx", "p.sys", "p.cpu", "p.gpu", "p.ane",
-            "p.npu", "p.dram", "p.display", "p.module", "p.module.gpu_soc", "p.module.cpu_cv", "p.module.5v",
+            "p.npu", "npu.u", "p.dram", "p.display", "p.module", "p.module.gpu_soc", "p.module.cpu_cv", "p.module.5v",
         ];
         const MAX: usize = 512;
         let mut v: Vec<&str> = FIXED.to_vec();

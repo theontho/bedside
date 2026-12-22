@@ -42,12 +42,17 @@ pub const WIN_SERVICE: &str = "bedside";
 pub const WIN_SERVICE_DISPLAY: &str = "bedside daemon";
 pub const WIN_SERVICE_DESC: &str = "bedside daemon: samples the machine and serves the read-only API";
 pub const WIN_SYSTEM_PIPE: &str = r"\\.\pipe\bedside-system";
+pub const WIN_HELPER_SERVICE: &str = "bedside-helper";
+pub const WIN_HELPER_DISPLAY: &str = "bedside PerfLib helper";
+pub const WIN_HELPER_DESC: &str = "bedside read-only PerfLib V2 helper: serves energy meter, thermal zones and CPU clocks to local bedside processes";
 const TASK_XML: &str = include_str!("../contrib/bedside-task.xml");
 
 #[derive(Default, Clone, Debug)]
 pub struct Opts {
     pub dry_run: bool,
     pub system: bool,
+    /// Windows: manage the optional LocalSystem PerfLib V2 helper service (`bedside-helper`)
+    pub helper: bool,
     /// `helper-plist`: the helper also reads environments
     pub allow_env: bool,
     pub config: Option<String>,
@@ -329,7 +334,37 @@ fn render_win_service_bin_path(bin: &str, config: &str, data: &str, socket: &str
     )
 }
 
+fn render_win_helper_bin_path(bin: &str, socket: Option<&str>) -> String {
+    match socket {
+        Some(s) if !s.is_empty() => format!("{} win-helper --windows-service --socket {}", win_quote(bin), win_quote(s)),
+        _ => format!("{} win-helper --windows-service", win_quote(bin)),
+    }
+}
+
 fn plan(env: &Env, verb: &str, opts: &Opts) -> Option<Vec<Step>> {
+    if opts.helper {
+        return match (env.os, verb) {
+            (Os::Windows, "enable") => {
+                let bin_path = render_win_helper_bin_path(&env.bin, opts.socket.as_deref());
+                Some(vec![
+                    Step::Try(cmd(&["sc.exe", "stop", WIN_HELPER_SERVICE])),
+                    Step::WaitServiceStopped(WIN_HELPER_SERVICE.into()),
+                    Step::Try(cmd(&["sc.exe", "create", WIN_HELPER_SERVICE, "binPath=", &bin_path, "start=", "auto", "DisplayName=", WIN_HELPER_DISPLAY])),
+                    Step::Run(cmd(&["sc.exe", "config", WIN_HELPER_SERVICE, "binPath=", &bin_path, "start=", "auto", "DisplayName=", WIN_HELPER_DISPLAY])),
+                    Step::Run(cmd(&["sc.exe", "description", WIN_HELPER_SERVICE, WIN_HELPER_DESC])),
+                    Step::Run(cmd(&["sc.exe", "failure", WIN_HELPER_SERVICE, "reset=", "86400", "actions=", "restart/60000/restart/60000/restart/60000"])),
+                    Step::Run(cmd(&["sc.exe", "failureflag", WIN_HELPER_SERVICE, "1"])),
+                    Step::Run(cmd(&["sc.exe", "start", WIN_HELPER_SERVICE])),
+                ])
+            }
+            (Os::Windows, "disable") => Some(vec![
+                Step::Try(cmd(&["sc.exe", "stop", WIN_HELPER_SERVICE])),
+                Step::WaitServiceStopped(WIN_HELPER_SERVICE.into()),
+                Step::Run(cmd(&["sc.exe", "config", WIN_HELPER_SERVICE, "start=", "disabled"])),
+            ]),
+            _ => None,
+        };
+    }
     let ctl = |a: &[&str]| {
         let mut v = cmd(&["systemctl", "--user"]);
         v.extend(cmd(a));
@@ -569,14 +604,18 @@ fn sc_start_type(text: &str) -> Option<&'static str> {
     None
 }
 
-fn query_win_service() -> Option<(&'static str, Option<&'static str>)> {
-    let out = Command::new("sc.exe").args(["query", WIN_SERVICE]).output().ok()?;
+fn query_win_service_named(name: &str) -> Option<(&'static str, Option<&'static str>)> {
+    let out = Command::new("sc.exe").args(["query", name]).output().ok()?;
     if !out.status.success() {
         return None;
     }
     let state = sc_query_state(&String::from_utf8_lossy(&out.stdout))?;
-    let start = capture(&["sc.exe", "qc", WIN_SERVICE]).and_then(|t| sc_start_type(&t));
+    let start = capture(&["sc.exe", "qc", name]).and_then(|t| sc_start_type(&t));
     Some((state, start))
+}
+
+fn query_win_service() -> Option<(&'static str, Option<&'static str>)> {
+    query_win_service_named(WIN_SERVICE)
 }
 
 fn status(env: &Env, cfg: &Config, opts: &Opts) -> io::Result<()> {
@@ -588,6 +627,23 @@ fn status(env: &Env, cfg: &Config, opts: &Opts) -> io::Result<()> {
             if let Some(note) = linger(env.uid) {
                 println!("{note}");
             }
+        }
+        Os::Windows if opts.helper => {
+            let pipe = opts.socket.clone().unwrap_or_else(crate::win_helper::pipe_path);
+            match query_win_service_named(WIN_HELPER_SERVICE) {
+                Some((state, Some(start))) => println!("service {WIN_HELPER_SERVICE}: {state} ({start})"),
+                Some((state, None)) => println!("service {WIN_HELPER_SERVICE}: {state}"),
+                None => println!("service {WIN_HELPER_SERVICE}: not installed"),
+            }
+            #[cfg(windows)]
+            if crate::win_helper::probe_pipe(&pipe) {
+                println!("helper pipe {pipe}: active");
+            } else {
+                println!("helper pipe {pipe}: not answering");
+            }
+            #[cfg(not(windows))]
+            println!("helper pipe {pipe}");
+            return Ok(());
         }
         Os::Windows if opts.system => {
             let (_config, data, socket, log) = win_service_paths(env, opts);
@@ -609,6 +665,15 @@ fn status(env: &Env, cfg: &Config, opts: &Opts) -> io::Result<()> {
                 match start {
                     Some(st) => println!("service {WIN_SERVICE}: {svc_state} ({st})  ·  log {log}"),
                     None => println!("service {WIN_SERVICE}: {svc_state}  ·  log {log}"),
+                }
+            }
+            #[cfg(windows)]
+            {
+                let hpipe = crate::win_helper::pipe_path();
+                if crate::win_helper::probe_pipe(&hpipe) {
+                    println!("{WIN_HELPER_SERVICE}: active ({hpipe})");
+                } else {
+                    println!("{WIN_HELPER_SERVICE}: not running (optional; 'bedside service enable --helper' as Administrator for PerfLib V2)");
                 }
             }
         }
@@ -697,11 +762,15 @@ fn this_env(cfg: &Config) -> io::Result<Env> {
 pub fn run(cfg: &Config, verb: Option<&str>, mut opts: Opts) -> io::Result<()> {
     let env = this_env(cfg)?;
     let verb = verb.unwrap_or("status");
-    if opts.system && env.os != Os::Windows {
-        crate::elog!("--system is only supported on Windows (on Linux/macOS, bedside service manages the user service)");
+    if (opts.system || opts.helper) && env.os != Os::Windows {
+        crate::elog!("--system and --helper are only supported on Windows (on Linux/macOS, bedside service manages the user service)");
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "BadArgs"));
     }
-    if opts.system && verb == "enable" {
+    if opts.system && opts.helper {
+        crate::elog!("--system and --helper cannot be combined");
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "BadArgs"));
+    }
+    if (opts.system || opts.helper) && verb == "enable" {
         let cwd = std::env::current_dir()?;
         if let Some(c) = opts.config.as_deref() {
             opts.config = Some(resolve_win_override(c, &cwd));
@@ -737,7 +806,7 @@ pub fn run(cfg: &Config, verb: Option<&str>, mut opts: Opts) -> io::Result<()> {
         return helper_plist(&env, opts.allow_env);
     }
     let Some(steps) = plan(&env, verb, &opts) else {
-        crate::elog!("usage: bedside service enable | disable | status | helper-plist [--system] [--dry-run]");
+        crate::elog!("usage: bedside service enable | disable | status | helper-plist [--system | --helper] [--dry-run]");
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "BadArgs"));
     };
     if opts.dry_run {
@@ -747,15 +816,22 @@ pub fn run(cfg: &Config, verb: Option<&str>, mut opts: Opts) -> io::Result<()> {
         return Ok(());
     }
     if let Err(e) = execute(&steps) {
-        if opts.system {
-            crate::elog!("hint: --system manages a Windows Service and requires an elevated Administrator shell");
+        if opts.system || opts.helper {
+            let flag = if opts.helper { "--helper" } else { "--system" };
+            crate::elog!("hint: {flag} manages a Windows Service and requires an elevated Administrator shell");
         }
         return Err(e);
     }
-    match (verb, opts.system) {
-        ("enable", true) => println!("enabled: Windows Service {WIN_SERVICE} runs now and at boot as LocalSystem (bedside service disable --system stops it)"),
-        ("disable", true) => println!("disabled: Windows Service {WIN_SERVICE} is stopped and does not start at boot"),
-        ("enable", false) => {
+    match (verb, opts.system, opts.helper) {
+        ("enable", _, true) => {
+            println!("enabled: Windows Service {WIN_HELPER_SERVICE} runs now and at boot as LocalSystem (bedside service disable --helper stops it)")
+        }
+        ("disable", _, true) => println!("disabled: Windows Service {WIN_HELPER_SERVICE} is stopped and does not start at boot"),
+        ("enable", true, false) => {
+            println!("enabled: Windows Service {WIN_SERVICE} runs now and at boot as LocalSystem (bedside service disable --system stops it)")
+        }
+        ("disable", true, false) => println!("disabled: Windows Service {WIN_SERVICE} is stopped and does not start at boot"),
+        ("enable", false, false) => {
             println!("enabled: the daemon runs now and at login (bedside service disable stops it)");
             if env.os == Os::Linux
                 && let Some(note) = linger(env.uid)
@@ -1042,5 +1118,40 @@ SERVICE_NAME: bedside
         assert_eq!(sc_start_type("        START_TYPE         : 4   DISABLED\n"), Some("disabled"));
         assert_eq!(sc_start_type("        START_TYPE         : 3   DEMAND_START\n"), Some("manual"));
         assert_eq!(sc_start_type("not found"), None);
+    }
+
+    #[test]
+    fn windows_helper_enable_and_disable_plan() {
+        let e = Env {
+            os: Os::Windows,
+            bin: r"C:\Program Files\bedside\bin\bedside.exe".into(),
+            home: r"C:\Users\dev".into(),
+            uid: 0,
+            unit_dir: r"C:\Users\dev\AppData\Local\bedside".into(),
+            user: r"PC\dev".into(),
+            program_data: r"C:\ProgramData\bedside".into(),
+            socket: r"\\.\pipe\bedside-dev".into(),
+            data: r"C:\Users\dev\AppData\Local\bedside".into(),
+        };
+        let helper_opts = Opts { helper: true, ..Opts::default() };
+        let hsteps = plan(&e, "enable", &helper_opts).unwrap();
+        let expected_hbin = r#""C:\Program Files\bedside\bin\bedside.exe" win-helper --windows-service"#;
+        assert_eq!(hsteps[0], Step::Try(cmd(&["sc.exe", "stop", WIN_HELPER_SERVICE])));
+        assert_eq!(hsteps[1], Step::WaitServiceStopped(WIN_HELPER_SERVICE.into()));
+        assert_eq!(
+            hsteps[2],
+            Step::Try(cmd(&["sc.exe", "create", WIN_HELPER_SERVICE, "binPath=", expected_hbin, "start=", "auto", "DisplayName=", WIN_HELPER_DISPLAY]))
+        );
+        assert_eq!(
+            hsteps[3],
+            Step::Run(cmd(&["sc.exe", "config", WIN_HELPER_SERVICE, "binPath=", expected_hbin, "start=", "auto", "DisplayName=", WIN_HELPER_DISPLAY]))
+        );
+        assert_eq!(hsteps[7], Step::Run(cmd(&["sc.exe", "start", WIN_HELPER_SERVICE])));
+
+        let hoff: Vec<String> = plan(&e, "disable", &helper_opts).unwrap().iter().map(describe).collect();
+        assert_eq!(
+            hoff,
+            ["sc.exe stop bedside-helper (may fail)", "wait until Windows Service bedside-helper is stopped", "sc.exe config bedside-helper start= disabled",]
+        );
     }
 }

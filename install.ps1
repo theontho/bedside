@@ -231,21 +231,34 @@ function Assert-SafeSystemPrefix {
     }
 }
 
-function Stop-RunningServiceIfNeeded {
-    param([switch]$UseSystem)
-    if ($UseSystem) {
-        & sc.exe stop bedside *> $null
+function Stop-NamedWinService {
+    param([string]$Name)
+    $q = & sc.exe query $Name 2>&1
+    $wasRunning = ($LASTEXITCODE -eq 0) -and (($q -join "`n") -match 'RUNNING|START_PENDING')
+    if ($wasRunning) {
+        & sc.exe stop $Name *> $null
         for ($i = 0; $i -lt 25; $i++) {
-            $q = & sc.exe query bedside 2>&1
-            if ($LASTEXITCODE -ne 0 -or ($q -join "`n") -match 'STOPPED') {
+            $q2 = & sc.exe query $Name 2>&1
+            if ($LASTEXITCODE -ne 0 -or ($q2 -join "`n") -match 'STOPPED') {
                 break
             }
             Start-Sleep -Milliseconds 200
         }
+    }
+    return $wasRunning
+}
+
+function Stop-RunningServiceIfNeeded {
+    param([switch]$UseSystem)
+    $restartedHelper = $false
+    if ($UseSystem) {
+        $null = Stop-NamedWinService -Name "bedside"
+        $restartedHelper = Stop-NamedWinService -Name "bedside-helper"
     } else {
         & schtasks.exe /End /TN bedside *> $null
         Start-Sleep -Milliseconds 300
     }
+    return $restartedHelper
 }
 
 if (-not $Prefix) {
@@ -338,8 +351,9 @@ try {
 
     New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
 
+    $restartHelper = $false
     if ($Service -and (Test-Path $DestExe)) {
-        Stop-RunningServiceIfNeeded -UseSystem:$System
+        $restartHelper = Stop-RunningServiceIfNeeded -UseSystem:$System
     }
 
     $stagedExe = "$DestExe.new"
@@ -377,6 +391,9 @@ try {
         if ($LASTEXITCODE -ne 0) {
             throw "$DestExe $($svcArgs -join ' ') failed with exit code $LASTEXITCODE"
         }
+    }
+    if ($restartHelper) {
+        & sc.exe start bedside-helper *> $null
     }
 } finally {
     if ($TempDir -and (Test-Path $TempDir)) {
