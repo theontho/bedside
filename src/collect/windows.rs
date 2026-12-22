@@ -1203,10 +1203,11 @@ impl Win {
             || self.storage_health.has_sensors()
     }
 
-    /// Thermal zones, power rails, power plan/mode, drives, NVIDIA GPU sensors
-    /// and battery details (`IOCTL_BATTERY_*` with `GetSystemPowerStatus` fallback).
+    /// Thermal zones, power rails, per-core clocks, power plan/mode, drives,
+    /// NVIDIA GPU sensors and battery details (`IOCTL_BATTERY_*` with `GetSystemPowerStatus` fallback).
     pub fn sensor_list(&mut self, reg: &Registry, s: &Sample, out: &mut String) {
         self.readings.write_sensors(out);
+        self.readings.write_core_clocks(&self.cpu_clusters, out);
         let now_ns = sys::mono_ns();
         if self.power_policy_ns == 0 || now_ns.saturating_sub(self.power_policy_ns) >= 2_000_000_000 {
             self.power_policy = winsensors::query_power_policy();

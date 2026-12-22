@@ -419,6 +419,22 @@ impl Readings {
         }
     }
 
+    /// Each logical processor's Actual Frequency over the last interval, in
+    /// the sensors panel's `frequency` group (live only, as on Linux: a
+    /// series per core would be the largest part of the store). Hybrid CPUs
+    /// label cores by tier (`E-core 0`), like Linux.
+    pub(super) fn write_core_clocks(&self, clusters: &super::winsensors::CpuClusters, out: &mut String) {
+        let tiers = clusters.types.as_bytes();
+        for (n, (&(g, p), core)) in self.cores.iter().enumerate() {
+            let cpu = u8::try_from(p).ok().and_then(|lp| clusters.core_keys.binary_search(&(g, lp)).ok());
+            let label = match cpu {
+                Some(i) if tiers.len() == clusters.core_keys.len() => crate::sensors::cpu_freq_label(tiers, i),
+                _ => crate::sensors::cpu_freq_label(&[], n),
+            };
+            crate::sensors::write_row(out, "frequency", &label, "MHz", core.last_val, None);
+        }
+    }
+
     pub(super) fn has_gpu_power(&self) -> bool {
         self.ids[1].is_some()
     }
@@ -887,6 +903,37 @@ mod tests {
         assert!(r.watts.iter().all(Option::is_none));
         r.update(SECOND, ORDER, true);
         assert!(r.watts[5].is_none());
+    }
+
+    #[test]
+    fn core_clocks_in_the_sensors_panel_follow_linux_labels() {
+        let mut r = Readings::default();
+        r.update(FIRST, ORDER, false);
+        r.update(SECOND, ORDER, false);
+        let rows = |clusters: &crate::collect::winsensors::CpuClusters| {
+            let mut out = String::new();
+            r.write_core_clocks(clusters, &mut out);
+            out.lines().map(|l| l.split('\t').take(3).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>()
+        };
+        let homogeneous = rows(&Default::default());
+        assert_eq!(homogeneous.len(), 18);
+        assert_eq!((homogeneous[0].as_str(), homogeneous[17].as_str()), ("frequency CPU 0 MHz", "frequency CPU 17 MHz"));
+        let hybrid = rows(&crate::collect::winsensors::CpuClusters {
+            is_efficiency: (0..18).map(|i| i < 6).collect(),
+            leading_e: 6,
+            types: "EEEEEEPPPPPPSSSSSS".into(),
+            core_keys: (0..18u8).map(|lp| (0u16, lp)).collect(),
+        });
+        assert_eq!(
+            [&hybrid[0], &hybrid[5], &hybrid[6], &hybrid[12], &hybrid[17]],
+            ["frequency E-core 0 MHz", "frequency E-core 5 MHz", "frequency P-core 0 MHz", "frequency S-core 0 MHz", "frequency S-core 5 MHz"]
+        );
+        // No interval yet (first sample): no rows rather than zeros.
+        let mut first = Readings::default();
+        first.update(FIRST, ORDER, false);
+        let mut out = String::new();
+        first.write_core_clocks(&Default::default(), &mut out);
+        assert_eq!(out, "");
     }
 
     #[test]

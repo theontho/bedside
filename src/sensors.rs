@@ -15,6 +15,19 @@ pub fn field(out: &mut String, s: &str) {
     out.extend(s.chars().map(|ch| if ch == '\t' || ch == '\n' || ch == '\r' { ' ' } else { ch }));
 }
 
+/// Human-readable label for a logical CPU in the frequency sensor list
+/// (`E-core 0`, `P-core 0`, `S-core 0`, or `CPU 0` when homogeneous), from
+/// one tier byte per logical CPU (`tiers` is empty on homogeneous CPUs).
+pub fn cpu_freq_label(tiers: &[u8], cpu: usize) -> String {
+    match tiers.get(cpu).copied() {
+        Some(k @ (b'E' | b'P' | b'S')) => {
+            let idx = tiers[..cpu].iter().filter(|&&t| t == k).count();
+            format!("{}-core {idx}", k as char)
+        }
+        _ => format!("CPU {cpu}"),
+    }
+}
+
 /// The Raspberry Pi firmware's under-voltage alarm: "now" (value 0 in unit
 /// `ago`), `age_s`, the seconds since the daemon last saw it, or "no" when
 /// it has not seen it since it started. (The firmware's own since-boot bit is no help:
