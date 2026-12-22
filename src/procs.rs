@@ -405,6 +405,7 @@ pub(crate) fn proc_exec_path2(raw: &[u8]) -> Option<&str> {
 ///
 /// Nested helper bundles (e.g. `.../Brave Browser.app/Contents/Frameworks/Brave Browser Helper.app/...`)
 /// roll up to the outer `.app` bundle.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn mac_app_bundle_from_exec(exec_path: &str) -> Option<&str> {
     if !exec_path.starts_with('/') {
         return None;
