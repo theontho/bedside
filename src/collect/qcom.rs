@@ -259,6 +259,8 @@ pub struct QcomDebug {
     cdsp_file: Option<File>,
     gem_file: Option<File>,
     helper: Option<Helper>,
+    helper_cdsp: bool,
+    helper_gem: bool,
     helper_path: Option<PathBuf>,
     prev_cdsp: Option<(u64, u64)>,
     gem_res_bytes: Option<u64>,
@@ -281,6 +283,8 @@ impl QcomDebug {
             cdsp_file: None,
             gem_file: None,
             helper: None,
+            helper_cdsp: false,
+            helper_gem: false,
             helper_path: None,
             prev_cdsp: None,
             gem_res_bytes: None,
@@ -310,14 +314,18 @@ impl QcomDebug {
             let mut cloned = f.try_clone().ok();
             cloned.as_mut().and_then(read_direct_gem).is_some()
         });
-        if cdsp_file.is_some() || gem_file.is_some() {
-            q.has_cdsp = cdsp_file.is_some();
-            q.has_gem = gem_file.is_some();
-            q.cdsp_file = cdsp_file;
-            q.gem_file = gem_file;
+        q.has_cdsp = cdsp_file.is_some();
+        q.has_gem = gem_file.is_some();
+        q.cdsp_file = cdsp_file;
+        q.gem_file = gem_file;
+        if q.has_cdsp && q.has_gem {
             q.mode = Mode::Direct;
             return q;
         }
+        if q.has_cdsp || q.has_gem {
+            q.mode = Mode::Direct;
+        }
+        // Probe `bedside-read` for whichever source(s) were not directly readable.
         q.use_helpers(helper_candidates, now_ns);
         q
     }
@@ -333,7 +341,7 @@ impl QcomDebug {
         self.sigs = vec![None; paths.len()];
         self.paths = paths;
         self.next_check_ns = now_ns + RETRY_NS;
-        if !self.spawn_helper(now_ns) {
+        if !self.spawn_helper(now_ns) && self.mode == Mode::None {
             self.problem = NO_HELPER;
         }
     }
@@ -363,14 +371,22 @@ impl QcomDebug {
             h.stop();
             return false;
         };
-        if cdsp.is_none() && gem.is_none() {
+        let need_cdsp = self.cdsp_file.is_none() && cdsp.is_some();
+        let need_gem = self.gem_file.is_none() && gem.is_some();
+        if !need_cdsp && !need_gem {
             h.stop();
             return false;
         }
-        self.has_cdsp = cdsp.is_some();
-        self.has_gem = gem.is_some();
-        self.prev_cdsp = cdsp.map(|t| (t, now_ns));
-        self.gem_res_bytes = gem;
+        self.helper_cdsp = need_cdsp;
+        self.helper_gem = need_gem;
+        self.has_cdsp = self.cdsp_file.is_some() || need_cdsp;
+        self.has_gem = self.gem_file.is_some() || need_gem;
+        if need_cdsp {
+            self.prev_cdsp = cdsp.map(|t| (t, now_ns));
+        }
+        if need_gem {
+            self.gem_res_bytes = gem;
+        }
         self.helper = Some(h);
         self.helper_path = Some(path.to_path_buf());
         self.mode = Mode::Helper;
@@ -380,7 +396,7 @@ impl QcomDebug {
     /// Re-check for a newly installed or `setcap`'d `bedside-read` at most once
     /// per minute, or restart a dead helper with exponential backoff.
     pub fn retry(&mut self, now_ns: u64) -> bool {
-        if !self.want_helper || self.mode != Mode::None || now_ns < self.next_check_ns {
+        if !self.want_helper || self.helper.is_some() || now_ns < self.next_check_ns {
             return false;
         }
         self.next_check_ns = now_ns + RETRY_NS;
@@ -407,9 +423,17 @@ impl QcomDebug {
         if let Some(h) = self.helper.take() {
             h.stop();
         }
-        self.prev_cdsp = None;
-        self.gem_res_bytes = None;
-        self.mode = Mode::None;
+        if self.helper_cdsp {
+            self.prev_cdsp = None;
+        }
+        if self.helper_gem {
+            self.gem_res_bytes = None;
+        }
+        self.helper_cdsp = false;
+        self.helper_gem = false;
+        self.has_cdsp = self.cdsp_file.is_some();
+        self.has_gem = self.gem_file.is_some();
+        self.mode = if self.has_cdsp || self.has_gem { Mode::Direct } else { Mode::None };
         self.problem = "bedside-read helper stopped answering";
         if now_ns.saturating_sub(self.started_ns) >= STABLE_NS {
             self.backoff_ns = RETRY_NS;
@@ -426,31 +450,39 @@ impl QcomDebug {
     /// Sample CDSP sleep residency every tick (~0.04 ms) and global GEM resident
     /// memory on `medium_tick` (every 5 s, ~2 ms, held in between).
     pub fn sample(&mut self, now_ns: u64, medium_tick: bool) -> QcomReading {
-        let mut cdsp_cur = None;
-        match self.mode {
-            Mode::None => return QcomReading::default(),
-            Mode::Direct => {
-                if let Some(f) = &self.cdsp_file {
-                    cdsp_cur = read_direct_cdsp(f);
-                }
-                if medium_tick && let Some(f) = &mut self.gem_file {
-                    self.gem_res_bytes = read_direct_gem(f);
-                }
-            }
-            Mode::Helper => {
-                let cmd = match (self.has_cdsp, self.has_gem && medium_tick) {
-                    (true, true) => &b"q\n"[..],
-                    (true, false) => &b"qn\n"[..],
-                    (false, true) => &b"qg\n"[..],
-                    (false, false) => return QcomReading { npu_busy_pct: None, gem_res_bytes: self.gem_res_bytes },
-                };
+        if self.mode == Mode::None {
+            return QcomReading::default();
+        }
+        let mut cdsp_cur = self.cdsp_file.as_ref().and_then(read_direct_cdsp);
+        if medium_tick && let Some(f) = &mut self.gem_file {
+            self.gem_res_bytes = read_direct_gem(f);
+        }
+        if self.helper.is_some() {
+            let cmd = match (self.helper_cdsp, self.helper_gem && medium_tick) {
+                (true, true) => Some(&b"q\n"[..]),
+                (true, false) => Some(&b"qn\n"[..]),
+                (false, true) => Some(&b"qg\n"[..]),
+                (false, false) => None,
+            };
+            if let Some(cmd) = cmd {
                 let Some(resp) = self.helper.as_mut().and_then(|h| h.request(cmd)) else {
                     self.helper_died(now_ns);
-                    return QcomReading::default();
+                    // Preserve any direct reading captured above even if the helper died.
+                    let npu_busy_pct = cdsp_cur.and_then(|cur| {
+                        let pct = self.prev_cdsp.and_then(|(prev_t, prev_ns)| {
+                            let dt_s = now_ns.saturating_sub(prev_ns) as f64 / 1e9;
+                            cdsp_busy_pct(prev_t, cur, dt_s)
+                        });
+                        self.prev_cdsp = Some((cur, now_ns));
+                        pct
+                    });
+                    return QcomReading { npu_busy_pct, gem_res_bytes: self.gem_res_bytes };
                 };
                 if let Some((c, g)) = parse_v1(resp) {
-                    cdsp_cur = c;
-                    if medium_tick && self.has_gem {
+                    if self.helper_cdsp {
+                        cdsp_cur = c;
+                    }
+                    if medium_tick && self.helper_gem {
                         self.gem_res_bytes = g;
                     }
                 }
@@ -574,5 +606,24 @@ mod tests {
         assert_eq!(r.gem_res_bytes, Some(622_157_824));
         drop(q);
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    }
+
+    #[test]
+    fn partial_direct_access_still_uses_helper_for_missing_source() {
+        let tmp = crate::store::TmpDir::new("qcom-hybrid");
+        let cdsp = tmp.0.join("cdsp");
+        std::fs::write(&cdsp, "Count: 1\nAccumulated Duration: 100000000\n").unwrap();
+        let script = write_script(&tmp.0, "fake-gem-helper", "#!/bin/sh\nwhile read -r cmd; do\n  echo \"v1 gem_res:512000000\"\ndone\n");
+        // Direct CDSP readable, GEM missing directly -> helper supplies GEM while CDSP stays direct.
+        let mut q = QcomDebug::new_at(&cdsp, &tmp.0.join("nodri"), vec![script], 1_000_000_000);
+        assert_eq!(q.mode, Mode::Helper);
+        assert!(q.has_cdsp && q.has_gem);
+        assert!(q.cdsp_file.is_some() && !q.helper_cdsp && q.helper_gem);
+        let r1 = q.sample(1_000_000_000, true);
+        assert_eq!(r1.gem_res_bytes, Some(512_000_000));
+        std::fs::write(&cdsp, "Count: 2\nAccumulated Duration: 109600000\n").unwrap();
+        let r2 = q.sample(2_000_000_000, false);
+        assert!((r2.npu_busy_pct.unwrap() - 50.0).abs() < 0.01, "{:?}", r2.npu_busy_pct);
+        assert_eq!(r2.gem_res_bytes, Some(512_000_000));
     }
 }

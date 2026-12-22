@@ -442,6 +442,10 @@ pub(crate) struct Derived {
     pub(super) cpu: Option<f64>,
     pub(super) gpu: [Option<f64>; MAX_GPUS],
     pub(super) watts: Option<f64>,
+    /// System consumption watts only (excludes uncalibrated battery charging).
+    pub(super) draw_watts: Option<f64>,
+    pub(super) watts_charging: bool,
+    pub(super) watts_est: bool,
     pub(super) ram: Option<f64>, // % of memory used
     pub(super) rx: Option<f64>,  // bytes/s, physical interfaces
     pub(super) tx: Option<f64>,
@@ -753,7 +757,11 @@ impl<'c> State<'c> {
         for (i, g) in self.gpus().enumerate() {
             d.gpu[i] = look(&sf!(32, "{}.u", g.prefix));
         }
-        d.watts = self.power(look).total;
+        let pw = self.power(look);
+        d.watts = pw.total;
+        d.watts_charging = pw.total.is_some() && pw.label == "charging";
+        d.draw_watts = if d.watts_charging { None } else { pw.total };
+        d.watts_est = pw.estimated;
         if let Some((rx, tx)) = phys_net(&self.info, &self.dir.names, look) {
             d.rx = Some(rx);
             d.tx = Some(tx);
@@ -792,8 +800,12 @@ impl<'c> State<'c> {
             return Some(sf!(128, "{} window: loading…", self.mode.name()));
         }
         if self.zoomed() {
+            if self.z.kwh_charging_only {
+                return None;
+            }
             let kwh = self.z.kwh;
-            return Some(sf!(128, "{} window: {kwh:.2} kWh = {cur}{:.2} ({cur}{price:.2}/kWh)", self.mode.name(), kwh * price));
+            let approx = if self.z.kwh_est { "≈" } else { "" };
+            return Some(sf!(128, "{} window: {approx}{kwh:.2} kWh = {approx}{cur}{:.2} ({cur}{price:.2}/kWh)", self.mode.name(), kwh * price));
         }
         if pw.label == "charging" {
             return None;
@@ -929,4 +941,36 @@ fn battery_power_fallback_and_adreno_tracks() {
     st.info = info_est.clone();
     let est_cost = st.cost_line(&est).unwrap();
     assert!(est_cost.contains("at ≈8.6W"), "{est_cost}");
+
+    // Zoomed windows exclude uncalibrated charging-only buckets from energy accumulation.
+    let mut zst = State::new(&cfg);
+    zst.info = info.clone();
+    zst.mode = Mode::H1;
+    let enc = |vals: &[i64]| {
+        let mut aggs = Vec::with_capacity(vals.len());
+        for &v in vals {
+            let a = crate::proto::Agg { n: 1800, sum: (v * 1800) as f64, min: v, max: v, secs: 1800 };
+            aggs.push(a);
+        }
+        let qr = crate::proto::QueryResult {
+            start: 1_700_000_000,
+            step: 1800,
+            nb: vals.len(),
+            tier: "1m".into(),
+            series: vec![crate::proto::SeriesResult { name: "batt.w".into(), scale: 10, aggs }],
+        };
+        let mut f = Vec::new();
+        crate::proto::history_frame(&mut f, &qr, None).unwrap();
+        f[5..].to_vec()
+    };
+    // Pure charging (+24W for 1h) -> 0 kWh and no zoomed cost line.
+    zst.on_result(&enc(&[240, 240]));
+    assert_eq!(zst.z.kwh, 0.0);
+    assert!(zst.z.kwh_charging_only);
+    assert!(zst.cost_line(&chg).is_none());
+    // Mixed window (0.5h discharging at 10W + 0.5h charging at +24W) -> only 0.005 kWh from discharge.
+    zst.on_result(&enc(&[-100, 240]));
+    assert!((zst.z.kwh - 0.005).abs() < 1e-6, "{}", zst.z.kwh);
+    assert!(!zst.z.kwh_charging_only);
+    assert!(zst.cost_line(&dis).unwrap().contains("0.01 kWh"));
 }

@@ -905,7 +905,10 @@ impl EnergyAcc {
             if covered <= 0.0 {
                 continue;
             }
-            self.es.method = Some(wl.method);
+            self.es.method = Some(match self.es.method {
+                Some(energy::Method::BatteryModel) if wl.method == energy::Method::System => energy::Method::BatteryModel,
+                _ => wl.method,
+            });
             self.joules += wl.w * covered;
             self.es.covered_s += covered;
             self.ws.push((wl.w, covered));
@@ -1191,8 +1194,8 @@ fn summary_text(s: &Summary) -> String {
     o.push('\n');
     match es.method {
         Some(m) => {
-            let approx = if m == energy::Method::Model { "≈" } else { "" };
-            let avg_s = if es.avg_w < 10.0 && m == energy::Method::Model { format!("{:.1}", es.avg_w) } else { format!("{:.0}", es.avg_w) };
+            let approx = if m.is_model() { "≈" } else { "" };
+            let avg_s = if es.avg_w < 10.0 && m.is_model() { format!("{:.1}", es.avg_w) } else { format!("{:.0}", es.avg_w) };
             let _ = writeln!(o, "energy   {approx}{:.2} kWh over {:.1} h  ·  avg {approx}{avg_s} W  ·  {}", es.kwh, es.covered_s / 3600.0, m.text());
             if let Some(p) = price {
                 let _ = writeln!(o, "cost     {approx}{cur}{:.2} at {cur}{p}/kWh", es.kwh * p);

@@ -61,6 +61,8 @@ pub struct Energy {
     pub wh: f64,
     /// seconds with power samples
     pub covered_s: f64,
+    /// true when any bucket used a software or battery-calibrated power model
+    pub estimated: bool,
 }
 
 // ------------------------------------------------------------- periods
@@ -121,7 +123,7 @@ pub(super) fn energy_of(info: &super::Info, interval_s: u32, r: &proto::RFrame, 
     };
     let names: Vec<String> = r.series.iter().map(|s| s.name.clone()).collect();
     let plan = crate::energy::WallPlan::new(&names, |nm| names.iter().position(|x| x == nm), params);
-    let (mut j, mut cov) = (0.0, 0.0);
+    let (mut j, mut cov, mut estimated) = (0.0, 0.0, false);
     for i in 0..r.nb as usize {
         let Some(wl) = plan.eval(|k| r.series[k].avg(i)) else { continue };
         let c = crate::energy::answer_secs(r, i, interval_s);
@@ -130,8 +132,9 @@ pub(super) fn energy_of(info: &super::Info, interval_s: u32, r: &proto::RFrame, 
         }
         j += wl.w * c;
         cov += c;
+        estimated |= wl.method.is_model();
     }
-    Energy { start, wh: j / 3600.0, covered_s: cov }
+    Energy { start, wh: j / 3600.0, covered_s: cov, estimated }
 }
 
 /// The period view's request to one host (live, handshake done): every
@@ -738,6 +741,7 @@ fn prow(h: &FHost, start: i64) -> PRow {
         r.kwh = Some(e.wh / 1000.0);
         r.hours = Some(e.covered_s / 3600.0);
         r.watts = (e.covered_s > 0.0).then(|| e.wh * 3600.0 / e.covered_s);
+        r.watts_est |= e.estimated;
         r.cost = h.info.num("price_per_kwh").map(|p| e.wh / 1000.0 * p);
     }
     r
@@ -1381,7 +1385,7 @@ mod tests {
             live(&mut f, i, &format!("host-{i:02}"), 5.0, 30.0, Some(50.0));
             let h = &mut f.hosts[i];
             h.info.set(format!("host=host-{i:02}\nprice_per_kwh=0.25\ncurrency=$\n").as_bytes());
-            h.energy = Some(Energy { start, wh: 1000.0 * (i + 1) as f64, covered_s: 36000.0 });
+            h.energy = Some(Energy { start, wh: 1000.0 * (i + 1) as f64, covered_s: 36000.0, estimated: false });
         }
         assert!(f.on_key(b'e'));
         assert!(f.period_on);
@@ -1486,7 +1490,7 @@ mod tests {
         assert!(t.contains("30%"), "{t}");
         f.period_on = true;
         f.hosts[0].info.set(b"host=box\nprice_per_kwh=9e9\ncurrency=CHF\n");
-        f.hosts[0].energy = Some(Energy { start: period_start(1, sys::now()), wh: 5000.0, covered_s: 3600.0 });
+        f.hosts[0].energy = Some(Energy { start: period_start(1, sys::now()), wh: 5000.0, covered_s: 3600.0, estimated: false });
         s.clear();
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None, None, None);
         let t = line(&s, 2);

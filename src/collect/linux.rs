@@ -517,9 +517,7 @@ fn sample_adreno_gpu(g: &mut AdrenoState, temps: &[File], msm: Option<MsmGpuSamp
         };
         if let Some(u) = msm.and_then(|m| m.util_pct) {
             s.set(id, u.round() as i64);
-        } else if msm.is_none_or(|m| m.clients == 0)
-            && let Some(pct) = pm_pct
-        {
+        } else if let Some(pct) = pm_pct {
             s.set(id, pct);
         }
     }

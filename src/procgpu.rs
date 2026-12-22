@@ -737,7 +737,6 @@ mod linux {
             let mut sum_frac = 0.0f64;
             let mut any_util = false;
             let mut sum_res = 0u64;
-            let mut sum_shared = 0u64;
             let mut any_mem = false;
             let mut clients = 0usize;
             for &(pid, fd) in &self.targets {
@@ -762,7 +761,6 @@ mod linux {
                 clients += 1;
                 if c.has_vram {
                     sum_res = sum_res.saturating_add(c.vram);
-                    sum_shared = sum_shared.saturating_add(c.shared_mem);
                     any_mem = true;
                 }
                 if c.has_busy {
@@ -777,11 +775,11 @@ mod linux {
                 }
             }
             self.prev = next_prev;
-            MsmGpuSample {
-                util_pct: any_util.then(|| (sum_frac * 100.0).clamp(0.0, 100.0)),
-                mem_bytes: any_mem.then(|| sum_res.saturating_sub(sum_shared / 2)),
-                clients,
-            }
+            // Approximate aggregate of `drm-resident-memory` across unique readable
+            // clients (exact for a single client; may overcount buffers shared across
+            // multiple readable clients when authoritative `dri/<msm>/gem` via
+            // `bedside-read` is unavailable).
+            MsmGpuSample { util_pct: any_util.then(|| (sum_frac * 100.0).clamp(0.0, 100.0)), mem_bytes: any_mem.then_some(sum_res), clients }
         }
     }
 }
@@ -925,18 +923,16 @@ drm-total-memory:\t126800 KiB\ndrm-shared-memory:\t37632 KiB\ndrm-resident-memor
             std::fs::write(pdir.join(format!("fdinfo/{fd}")), body).unwrap();
         }
         let mut scan = MsmGpuScan::new_at(root.0.to_str().unwrap());
-        // Tick 1 (baseline): util_pct is None, memory is immediate: (200+100) - (40+40)/2 = 260 MiB
+        // Tick 1 (baseline): util_pct is None, memory sums unique clients (200 + 100 = 300 MiB).
         let s1 = scan.sample(1_000_000_000, true);
         assert_eq!(s1.clients, 2);
         assert_eq!(s1.util_pct, None);
-        assert_eq!(s1.mem_bytes, Some(260 << 20));
+        assert_eq!(s1.mem_bytes, Some(300 << 20));
 
-        // Tick 2 (+1s): client 15 +100ms (10%), client 36 +50ms (5%) -> 15% total
-        std::fs::write(
-            root.0.join("100/fdinfo/3"),
-            "drm-driver:\tmsm\ndrm-client-id:\t15\ndrm-engine-gpu:\t200000000 ns\ndrm-resident-memory:\t220 MiB\ndrm-shared-memory:\t40 MiB\n",
-        )
-        .unwrap();
+        // Tick 2 (+1s): update both duplicate fds of client 15 (same kernel file description) + client 36.
+        let c15_t2 = "drm-driver:\tmsm\ndrm-client-id:\t15\ndrm-engine-gpu:\t200000000 ns\ndrm-resident-memory:\t220 MiB\ndrm-shared-memory:\t40 MiB\n";
+        std::fs::write(root.0.join("100/fdinfo/3"), c15_t2).unwrap();
+        std::fs::write(root.0.join("100/fdinfo/4"), c15_t2).unwrap();
         std::fs::write(
             root.0.join("200/fdinfo/7"),
             "drm-driver:\tmsm\ndrm-client-id:\t36\ndrm-engine-gpu:\t100000000 ns\ndrm-resident-memory:\t100 MiB\ndrm-shared-memory:\t40 MiB\n",
@@ -945,7 +941,23 @@ drm-total-memory:\t126800 KiB\ndrm-shared-memory:\t37632 KiB\ndrm-resident-memor
         let s2 = scan.sample(2_000_000_000, false);
         assert_eq!(s2.clients, 2);
         assert!((s2.util_pct.unwrap() - 15.0).abs() < 0.01, "{:?}", s2.util_pct);
-        assert_eq!(s2.mem_bytes, Some(280 << 20));
+        assert_eq!(s2.mem_bytes, Some(320 << 20));
+
+        // Single readable client with shared memory must not under-report its resident bytes.
+        let one = crate::store::TmpDir::new("procgpu-msm-one");
+        let pdir = one.0.join("300");
+        std::fs::create_dir_all(pdir.join("fd")).unwrap();
+        std::fs::create_dir_all(pdir.join("fdinfo")).unwrap();
+        std::os::unix::fs::symlink("/dev/dri/renderD128", pdir.join("fd/3")).unwrap();
+        std::fs::write(
+            pdir.join("fdinfo/3"),
+            "drm-driver:\tmsm\ndrm-client-id:\t9\ndrm-engine-gpu:\t0 ns\ndrm-resident-memory:\t100 MiB\ndrm-shared-memory:\t40 MiB\n",
+        )
+        .unwrap();
+        let mut scan_one = MsmGpuScan::new_at(one.0.to_str().unwrap());
+        let so = scan_one.sample(1_000_000_000, true);
+        assert_eq!(so.clients, 1);
+        assert_eq!(so.mem_bytes, Some(100 << 20));
     }
 
     #[test]

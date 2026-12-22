@@ -344,7 +344,6 @@ impl<'a> Daemon<'a> {
         };
         #[cfg(feature = "storage")]
         d.replan();
-        d.seed_power_est();
         Ok(d)
     }
 
@@ -653,6 +652,9 @@ impl<'a> Daemon<'a> {
         // prime rate counters
         self.sample.reset(self.reg.count(), now);
         self.col.sample(&mut self.reg, &mut self.sample);
+        // Seed after WAL recovery and initial collector registration so
+        // unsealed current-hour battery discharge samples are included.
+        self.seed_power_est();
         if !self.cfg.custom_dir.as_os_str().is_empty() {
             let max_age = std::time::Duration::from_secs(self.cfg.custom_max_age.unsigned_abs());
             self.custom = crate::custom::Custom::start(self.cfg.custom_dir.clone(), max_age);

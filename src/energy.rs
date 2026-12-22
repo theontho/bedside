@@ -15,6 +15,7 @@ const FIXED: [&str; 10] =
 pub enum Method {
     System,
     Model,
+    BatteryModel,
     Estimate,
 }
 
@@ -23,6 +24,7 @@ impl Method {
         match self {
             Method::System => "system",
             Method::Model => "model",
+            Method::BatteryModel => "battery_model",
             Method::Estimate => "estimate",
         }
     }
@@ -30,8 +32,13 @@ impl Method {
         match self {
             Method::System => "whole machine",
             Method::Model => "estimated: software power model (CPU/GPU/freq/voltage)",
+            Method::BatteryModel => "estimated: battery-calibrated AC power model",
             Method::Estimate => "estimated: (measured parts + baseline) / PSU efficiency",
         }
+    }
+    /// True for whole-machine software/battery power models rendered with `≈`.
+    pub fn is_model(self) -> bool {
+        matches!(self, Method::Model | Method::BatteryModel)
     }
 }
 
@@ -95,7 +102,7 @@ pub fn wall(look: &dyn Fn(&str) -> Option<f64>, names: &[String], p: Params) -> 
         if let Some((base, slope)) = p.power_est
             && let Some(cpu) = look(series::CPU)
         {
-            return Some(Wall { w: PowerEst::eval(base, slope, cpu), method: Method::Estimate });
+            return Some(Wall { w: PowerEst::eval(base, slope, cpu), method: Method::BatteryModel });
         }
     }
     None
@@ -172,7 +179,7 @@ impl WallPlan {
             if let Some((base, slope)) = self.params.power_est
                 && let Some(cpu) = self.cpu.and_then(&get)
             {
-                return Some(Wall { w: PowerEst::eval(base, slope, cpu), method: Method::Estimate });
+                return Some(Wall { w: PowerEst::eval(base, slope, cpu), method: Method::BatteryModel });
             }
         }
         None
@@ -251,9 +258,10 @@ impl PowerEst {
             let base = (my - slope * mx).clamp(1.0, 60.0);
             (base, slope)
         } else {
-            let base = my.clamp(1.0, 60.0);
-            let slope = (base * 3.0).clamp(12.0, 80.0);
-            (base, slope)
+            // Too little CPU-load variation to separate idle power from slope:
+            // anchor to the observed mean as a constant estimate until varied
+            // load samples arrive (never add a guessed slope on top of `my`).
+            (my.clamp(1.0, 200.0), 0.0)
         };
         Some((base, slope))
     }
@@ -360,9 +368,9 @@ mod tests {
         let est_params = Params { power_est: Some((4.5, 40.0)), ..Params::default() };
         let est_plan = WallPlan::new(&names, |nm| names.iter().position(|x| x == nm), est_params);
         let ac_w = wall(&look(&[("cpu", 10.0), ("batt.w", 12.0)]), &names, est_params).unwrap();
-        assert!((ac_w.w - 8.5).abs() < 1e-9 && ac_w.method == Method::Estimate);
+        assert!((ac_w.w - 8.5).abs() < 1e-9 && ac_w.method == Method::BatteryModel && ac_w.method.is_model());
         let p_ac = est_plan.eval(|i| [Some(10.0), Some(12.0)][i]).unwrap();
-        assert!((p_ac.w - 8.5).abs() < 1e-9 && p_ac.method == Method::Estimate);
+        assert!((p_ac.w - 8.5).abs() < 1e-9 && p_ac.method == Method::BatteryModel);
         // While discharging, exact -batt.w still wins over power_est.
         let p_bat = est_plan.eval(|i| [Some(10.0), Some(-6.2)][i]).unwrap();
         assert!((p_bat.w - 6.2).abs() < 1e-9 && p_bat.method == Method::System);
@@ -391,13 +399,21 @@ mod tests {
         assert_eq!(s, "4.5,30.0");
         assert_eq!(PowerEst::parse_info(&s), Some((4.5, 30.0)));
         assert!((PowerEst::eval(4.5, 30.0, 50.0) - 19.5).abs() < 1e-6);
-        // Idle-only points still produce a sensible clamped base and default slope.
+        // Low-variance samples anchor to the observed mean as a constant estimate
+        // rather than inventing a slope on top of `my`.
         let mut idle = PowerEst::default();
         for _ in 0..6 {
             idle.push(2.0, 4.8);
         }
         let (ib, is) = idle.fit().unwrap();
-        assert!((ib - 4.8).abs() < 1e-6 && is >= 12.0, "({ib}, {is})");
+        assert!((ib - 4.8).abs() < 1e-6 && is == 0.0, "({ib}, {is})");
+        let mut loaded = PowerEst::default();
+        for _ in 0..5 {
+            loaded.push(100.0, 30.0);
+        }
+        let (lb, ls) = loaded.fit().unwrap();
+        assert!((lb - 30.0).abs() < 1e-6 && ls == 0.0, "({lb}, {ls})");
+        assert!((PowerEst::eval(lb, ls, 100.0) - 30.0).abs() < 1e-6);
         // Malformed INFO values rejected.
         assert!(PowerEst::parse_info("bad").is_none());
         assert!(PowerEst::parse_info("-1,10").is_none());

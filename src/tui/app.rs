@@ -197,6 +197,9 @@ impl App<'_> {
                     dirty = true;
                 }
             }
+            if self.st.view == View::Host {
+                self.st.maybe_refresh_info();
+            }
             if self.st.view == View::Host
                 && let Some(cn) = self.st.conn.as_mut()
             {

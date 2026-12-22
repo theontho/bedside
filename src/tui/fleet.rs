@@ -105,6 +105,9 @@ pub struct FHost {
     top_home: bool,
     top_cpu: Option<f64>,
     top_req_ns: u64,
+    /// when `INFO` was last received/requested (60 s periodic refresh picks up
+    /// dynamic keys such as calibrated `power_est`)
+    info_req_ns: u64,
     /// scheduled one-shot follow-up time after a cold baseline reply (0: none)
     top_followup_at_ns: u64,
     /// true when the latest regular poll may trigger one cold-start follow-up
@@ -157,6 +160,7 @@ impl FHost {
             top_home: false,
             top_cpu: None,
             top_req_ns: 0,
+            info_req_ns: 0,
             top_followup_at_ns: 0,
             top_retry_armed: false,
             frame_buf: Vec::new(),
@@ -258,6 +262,7 @@ impl FHost {
 
     fn lost(&mut self) {
         self.conn = None;
+        self.info_req_ns = 0;
         self.schedule();
     }
 
@@ -580,6 +585,18 @@ impl Fleet {
                     let _ = cn.send(&[6, 0, 0, 0, b'p', 0, 1, 0, 0, 0]); // cpu, n = 1, no pid list
                 }
             }
+            if h.have
+                && h.state == HostState::Live
+                && h.info_req_ns != 0
+                && now.saturating_sub(h.info_req_ns) >= 60_000_000_000
+                && let Some(cn) = h.conn.as_mut()
+            {
+                let mut b = Vec::with_capacity(8);
+                proto::empty_frame(&mut b, proto::req::INFO);
+                if cn.send(&b).is_ok() {
+                    h.info_req_ns = now.max(1);
+                }
+            }
             if h.conn.is_some() {
                 let quiet = (3 * h.interval_s as u64 * 1_000_000_000).max(10_000_000_000);
                 if now.saturating_sub(h.last_frame_ns) > quiet {
@@ -776,6 +793,7 @@ fn drain(h: &mut FHost) -> Got {
             }
             resp::INFO => {
                 h.on_info(&p, matches!(crate::tz::view(), crate::tz::View::Host));
+                h.info_req_ns = sys::mono_ns().max(1);
                 got.info = true;
             }
             _ => {}

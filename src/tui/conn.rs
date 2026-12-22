@@ -171,6 +171,7 @@ impl<'c> State<'c> {
         }
         self.have_data = restored.is_some();
         self.connect_ns = sys::mono_ns();
+        self.info_req_ns = 0;
         if restored.is_none() {
             self.layout_hint = shown.or(self.layout_hint);
         }
@@ -614,6 +615,7 @@ impl<'c> State<'c> {
                 resp::LIVE => self.on_live(&p),
                 resp::INFO => {
                     self.info.set(&p);
+                    self.info_req_ns = sys::mono_ns().max(1);
                     if let Some(pf) = self.prefill.as_mut() {
                         pf.info = true;
                         self.interval_s = self.info.num("interval").unwrap_or(1.0).clamp(1.0, 3600.0) as u32;
@@ -646,6 +648,25 @@ impl<'c> State<'c> {
         }
         self.frame_buf = p;
         got
+    }
+
+    /// Refresh `INFO` once a minute on an open daemon connection so newly
+    /// calibrated keys (such as `power_est`) reach long-lived TUI sessions.
+    pub(super) fn maybe_refresh_info(&mut self) {
+        const INFO_EVERY_NS: u64 = 60_000_000_000;
+        if self.info_req_ns == 0 || self.prefill.is_some() {
+            return;
+        }
+        let now = sys::mono_ns();
+        if now.saturating_sub(self.info_req_ns) < INFO_EVERY_NS {
+            return;
+        }
+        let Some(cn) = self.conn.as_mut() else { return };
+        let mut b = Vec::with_capacity(8);
+        proto::empty_frame(&mut b, proto::req::INFO);
+        if cn.send(&b).is_ok() {
+            self.info_req_ns = now.max(1);
+        }
     }
 
     pub(super) fn on_directory(&mut self, p: &[u8]) {
