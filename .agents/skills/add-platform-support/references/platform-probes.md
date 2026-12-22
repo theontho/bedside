@@ -10,7 +10,7 @@ Run these first on the target machine:
 ```sh
 ./target/release/bedside bench-sample -n 5
 ./target/release/bedside status
-./target/release/bedside export --since 2m --prom
+./target/release/bedside export --prom
 ./target/release/bedside --dump 160x45
 ```
 
@@ -167,8 +167,11 @@ Get-Item "HKLM:\HARDWARE\ACPI\DSDT\*" -ErrorAction SilentlyContinue
 ## 5. Adding a Brand-New OS (e.g., FreeBSD, OpenBSD)
 
 Minimum viable checklist before opening a PR:
-1. New collector module in `src/collect/<os>.rs` implementing the `Collector`
-   trait (`sample`, `info`, `sensors`, optional `procs` / `listening` / `fs`).
+1. New collector module in `src/collect/<os>.rs` implementing the concrete
+   `Collector` API documented at the top of `src/collect/mod.rs` (`new`,
+   `sample`, `info`, `set_profile`, `profile`), conditionally re-exported as
+   `pub use <os>::<Type> as Collector` in `src/collect/mod.rs` (and extend the
+   `compile_error!` `cfg` guard there).
 2. Platform `cfg` branches in `src/sys.rs`, `src/procs.rs`, `src/listening.rs`,
    `src/collect/fs.rs`, `src/collect/storage_health.rs`, `src/service.rs`, and
    `src/machineid.rs`.

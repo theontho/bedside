@@ -131,9 +131,12 @@ was a real bug caught by CI, libFuzzer, or code review during platform bring-ups
 
 - **Check all targets & feature sets:** Types shared across OS parsers or tests
   (like `Guid` in `winsensors.rs`) must compile on non-target OSes too.
-- **Condition OS-version-specific test assertions:** Do not assert fields that
-  require newer OS builds (e.g., `IsWow64Process2` on Windows 10 1709+)
-  unconditionally on older supported builds.
+- **Condition OS-version- and VM-dependent test assertions:** Do not assert
+  that live OS/hardware probes return `Some` unconditionally in unit tests —
+  GitHub Actions VMs and older OS builds routinely omit hardware-backed APIs
+  (e.g., `IOPMCopyActivePMPreferences` on macOS VMs, `IsWow64Process2` on
+  Windows 10 < 1709). Validate returned values inside `if let Some(...)` and
+  unit-test the pure parsing logic deterministically.
 - **Keep clippy clean across toolchains:** Run strict `clippy -- -D warnings`
   on both default features and `--no-default-features`, plus `cargo doc -D
   warnings` and `tools/check-links.py` / `tools/check-features.py`.

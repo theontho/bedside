@@ -62,7 +62,7 @@ Run on the target machine before changing code:
    cargo build --release
    ./target/release/bedside bench-sample -n 5
    ./target/release/bedside status
-   ./target/release/bedside export --since 2m --prom | head -n 120
+   ./target/release/bedside export --prom | head -n 120
    ./target/release/bedside --dump 160x45
    ```
 2. Probe every OS/hardware telemetry interface using
