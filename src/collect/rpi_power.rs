@@ -428,7 +428,7 @@ pub mod client {
                     }
                     // SAFETY: fd was just opened.
                     unsafe { libc::close(fd) };
-                    return v;
+                    v
                 }
                 Err(e) if e == libc::EACCES || e == libc::EPERM => {
                     v.use_helpers(helper_paths(), now_ns);

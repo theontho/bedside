@@ -1173,7 +1173,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `md.<name>.degraded` | | 1 | Linux mdraid failed/missing member count |
 | `n.<if>.rx`, `n.<if>.tx` | KiB/s | 1 | 2 significant digits; physical interfaces, Tailscale and other tunnels, and on Linux bridges, bonds and VLANs. Tunnels other than Tailscale, and bridges, bonds and VLANs, are added once they are up and have carried traffic. Skipped: loopback, veth pairs, the taps of virtual machines. Inside a container its own end (`eth0`) is recorded as `ether` |
 | `n.<if>.rxpk`, `n.<if>.txpk` | /s | 100 | Linux & macOS, `ether` and `wifi`: packets (30 s averages) |
-| `n.<if>.rxerr`, `.txerr`, `.rxdrop`, `.txdrop` | /s | 100 | Linux & macOS, `ether` and `wifi`: errors and dropped packets (30 s averages) |
+| `n.<if>.rxerr`, `.txerr`, `.rxdrop`, `.txdrop` | /s | 100 | Linux & macOS, `ether` and `wifi`: errors and dropped packets (30 s averages; `.txdrop` Linux only) |
 | `tcp.estab` | | 1 | Linux & macOS (via `macos-helper` `T`, or direct `sysctl` when permitted): established TCP connections (every 30 s) |
 | `tcp.retrans`, `tcp.active`, `tcp.passive` | /s | 100 | Linux & macOS: TCP segments sent again, connections opened and connections accepted (30 s averages) |
 | `n.<if>.rxtot`, `n.<if>.txtot` | MiB | 1 | bytes received / sent since the interface came up (normally boot) |

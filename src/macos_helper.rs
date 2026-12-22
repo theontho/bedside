@@ -730,7 +730,8 @@ mod imp {
     #[derive(Default)]
     struct WifiShared {
         last: std::sync::Mutex<Option<WifiInfo>>,
-        last_tcp: std::sync::Mutex<Option<TcpInfo>>,
+        /// `(captured_mono_ns, stats)` of the latest successful `T` query.
+        last_tcp: std::sync::Mutex<Option<(u64, TcpInfo)>>,
         active: AtomicBool,
         stop: AtomicBool,
     }
@@ -763,7 +764,7 @@ mod imp {
                         }
                         // Also poll kernel TCP stats (`T`) every 30 s on the same helper connection.
                         if tick.is_multiple_of(3) {
-                            let tcp = c.call(b"T\n", 400).and_then(|txt| parse_tcp_response(&txt));
+                            let tcp = c.call(b"T\n", 400).and_then(|txt| parse_tcp_response(&txt)).map(|info| (crate::sys::mono_ns(), info));
                             if let Ok(mut lt) = t.last_tcp.lock() {
                                 *lt = tcp;
                             }
@@ -790,9 +791,10 @@ mod imp {
             sh.last.lock().ok()?.clone()
         }
 
-        /// The last TCP statistics reading from `T` (`None` before first answer
-        /// or without a helper supporting `T`).
-        pub fn latest_tcp(&mut self) -> Option<TcpInfo> {
+        /// The last TCP statistics reading from `T` with its monotonic capture
+        /// timestamp (`None` before first answer, on poll failure, or without a
+        /// helper supporting `T`).
+        pub fn latest_tcp(&mut self) -> Option<(u64, TcpInfo)> {
             let sh = self.ensure_started()?;
             sh.last_tcp.lock().ok().and_then(|l| *l)
         }

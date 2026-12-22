@@ -43,6 +43,11 @@ const GMEM_EVERY_NS: u64 = 4_900_000_000;
 const DISP_EVERY_NS: u64 = 4_900_000_000;
 const PROF_NAMES: [&str; 10] = ["scan", "cpu", "mem", "net", "disk", "ioreport", "battery", "temps", "thermal", "procs"];
 
+/// Per-interface 30 s detail series available from macOS `IFMIB_IFDATA`.
+/// (`txdrop` is intentionally omitted: `struct ifmibdata` does not expose a
+/// transmit drop counter on macOS.)
+const MAC_NET_DETAIL: [&str; 5] = ["rxpk", "txpk", "rxerr", "txerr", "rxdrop"];
+
 struct Net {
     name: String,
     kind: &'static str,
@@ -50,11 +55,11 @@ struct Net {
     /// rx tx rxtot txtot
     ids: [u32; 4],
     prev: Option<[u64; 2]>,
-    /// rxpk txpk rxerr txerr rxdrop txdrop (ether/wifi only, 30 s averages)
-    detail: Option<[u32; 6]>,
-    prev_detail: Option<[u64; 6]>,
-    /// held 30 s error/drop rates (emitted between 30 s ticks, like Linux)
-    err_held: [Option<f64>; 4],
+    /// rxpk txpk rxerr txerr rxdrop (ether/wifi only, 30 s averages)
+    detail: Option<[u32; 5]>,
+    prev_detail: Option<[u64; 5]>,
+    /// held 30 s error/drop rates: rxerr txerr rxdrop (emitted between 30 s ticks, like Linux)
+    err_held: [Option<f64>; 3],
     seen: bool,
 }
 
@@ -1314,9 +1319,10 @@ pub struct Mac {
     fan_tg_last: Vec<Option<f64>>,
     /// Bluetooth / Apple wireless HID peripheral batteries (refreshed every 60 s)
     bt_batts: Vec<(String, f64)>,
-    /// TCP stats (30 s averages, from helper `T` or direct sysctl)
+    /// TCP stats (30 s averages, from helper `T` or direct sysctl):
+    /// `(captured_mono_ns, counters)` for exact elapsed-time deltas.
     tcp_ids: Option<[u32; 4]>,
-    tcp_prev: Option<d::TcpStats>,
+    tcp_prev: Option<(u64, d::TcpStats)>,
     tcp_from_helper: bool,
     tcp_retrans_held: Option<f64>,
     batt_w_id: Option<u32>,
@@ -1947,8 +1953,8 @@ impl Mac {
             }
             vpns += usize::from(kind == "vpn");
             let ids = super::net_ids(reg, name);
-            let detail = matches!(kind, "ether" | "wifi").then(|| super::parse::NET_DETAIL.map(|k| reg.add(&format!("n.{name}.{k}"), 100)));
-            self.nets.push(Net { name: name.to_owned(), kind, index, ids, prev: None, detail, prev_detail: None, err_held: [None; 4], seen: true });
+            let detail = matches!(kind, "ether" | "wifi").then(|| MAC_NET_DETAIL.map(|k| reg.add(&format!("n.{name}.{k}"), 100)));
+            self.nets.push(Net { name: name.to_owned(), kind, index, ids, prev: None, detail, prev_detail: None, err_held: [None; 3], seen: true });
         });
         if let Some(max) = full {
             self.truncate("interfaces", max);
@@ -2089,7 +2095,7 @@ impl Mac {
         self.sample_mem(s, dt);
         self.prof.mark(2, &mut pt);
         self.sample_net(s, dt, rate);
-        self.sample_tcp(reg, s, rate);
+        self.sample_tcp(reg, s, now_ns, rate);
         self.prof.mark(3, &mut pt);
         self.sample_disk(s, dt, rate);
         self.fs.sample(reg, s, now_ns);
@@ -2353,11 +2359,11 @@ impl Mac {
                 super::set_net(s, &n.ids, &mut n.prev, e.ibytes, e.obytes, dt);
                 if let Some(ids) = n.detail {
                     if let Some(wide) = rate {
-                        let cur = [e.ipackets, e.opackets, e.ierrors, e.oerrors, e.iqdrops, 0];
+                        let cur = [e.ipackets, e.opackets, e.ierrors, e.oerrors, e.iqdrops];
                         if let Some(p) = n.prev_detail.replace(cur)
                             && wide > 0.0
                         {
-                            for k in 0..6 {
+                            for k in 0..5 {
                                 let v = slow_rate(cur[k].saturating_sub(p[k]), wide);
                                 if k < 2 {
                                     s.set_f(ids[k], 100, v);
@@ -2367,38 +2373,39 @@ impl Mac {
                             }
                         }
                     }
-                    for k in 0..4 {
+                    for k in 0..3 {
                         if let Some(v) = n.err_held[k] {
                             s.set_f(ids[k + 2], 100, v);
                         }
                     }
                 }
+            } else {
+                // Missed IFMIB read: clear byte baseline immediately and, on a
+                // 30 s rate tick, clear detail baseline + held error/drop rates
+                // so recovery does not divide multi-interval growth by one tick.
+                n.prev = None;
+                if rate.is_some() {
+                    n.prev_detail = None;
+                    n.err_held = [None; 3];
+                }
             }
         }
     }
 
-    fn sample_tcp(&mut self, reg: &mut Registry, s: &mut Sample, rate: Option<f64>) {
-        if let Some(wide) = rate {
-            let helper_t = self.wifi.latest_tcp().map(|t| d::TcpStats { estab: t.estab, retrans: t.retrans, active: t.active, passive: t.passive });
-            let (from_helper, cur) = match helper_t {
-                Some(t) => (true, Some(t)),
-                None => (false, d::read_tcp_stats()),
+    fn sample_tcp(&mut self, reg: &mut Registry, s: &mut Sample, now_ns: u64, rate: Option<f64>) {
+        if rate.is_some() {
+            let reading = match self.wifi.latest_tcp() {
+                Some((cap_ns, t)) => Some((true, cap_ns, d::TcpStats { estab: t.estab, retrans: t.retrans, active: t.active, passive: t.passive })),
+                None => d::read_tcp_stats().map(|t| (false, now_ns, t)),
             };
-            if let Some(t) = cur {
-                if self.tcp_prev.is_some() && from_helper != self.tcp_from_helper {
-                    self.tcp_prev = None;
-                }
-                self.tcp_from_helper = from_helper;
+            if let Some((estab, rates)) = advance_tcp_rates(&mut self.tcp_prev, &mut self.tcp_from_helper, &mut self.tcp_retrans_held, reading) {
                 let ids = *self
                     .tcp_ids
                     .get_or_insert_with(|| [reg.add("tcp.estab", 1), reg.add("tcp.retrans", 100), reg.add("tcp.active", 100), reg.add("tcp.passive", 100)]);
-                s.set(ids[0], t.estab as i64);
-                if let Some(p) = self.tcp_prev.replace(t)
-                    && wide > 0.0
-                {
-                    self.tcp_retrans_held = Some(slow_rate(t.retrans.saturating_sub(p.retrans), wide));
-                    s.set_f(ids[2], 100, slow_rate(t.active.saturating_sub(p.active), wide));
-                    s.set_f(ids[3], 100, slow_rate(t.passive.saturating_sub(p.passive), wide));
+                s.set(ids[0], estab as i64);
+                if let Some((active, passive)) = rates {
+                    s.set_f(ids[2], 100, active);
+                    s.set_f(ids[3], 100, passive);
                 }
             }
         }
@@ -2413,7 +2420,14 @@ impl Mac {
             if obj == 0 {
                 continue;
             }
-            let Some(cur) = self.disk_stats(obj) else { continue };
+            let Some(cur) = self.disk_stats(obj) else {
+                let dk = &mut self.disks[i];
+                dk.prev = None;
+                if rate.is_some() {
+                    dk.prev_io = None;
+                }
+                continue;
+            };
             let dk = &mut self.disks[i];
             if let Some(p) = dk.prev
                 && dt > 0.0
@@ -3305,6 +3319,48 @@ fn split_tunnels<'a>(addrs: impl Iterator<Item = (&'a str, u8, u8)>) -> (Option<
     (tailscale, rest)
 }
 
+/// Advance the TCP rate baseline from a timestamped snapshot
+/// `(from_helper, captured_mono_ns, stats)`.
+///
+/// - `None` (helper failed and direct sysctl was redacted) clears `prev` and
+///   `retrans_held` so recovery never divides multi-interval growth by one tick.
+/// - Switching sources resets the baseline without emitting a bogus delta.
+/// - Re-seeing the same cached helper `captured_mono_ns` leaves the baseline
+///   and held retransmit rate untouched rather than emitting zeros.
+/// - Otherwise divides deltas by actual snapshot elapsed time (`cap_ns - prev_ns`).
+fn advance_tcp_rates(
+    prev: &mut Option<(u64, d::TcpStats)>,
+    from_helper: &mut bool,
+    retrans_held: &mut Option<f64>,
+    reading: Option<(bool, u64, d::TcpStats)>,
+) -> Option<(u64, Option<(f64, f64)>)> {
+    let Some((src_helper, cap_ns, t)) = reading else {
+        *prev = None;
+        *retrans_held = None;
+        return None;
+    };
+    if prev.is_some() && src_helper != *from_helper {
+        *prev = None;
+        *retrans_held = None;
+    }
+    *from_helper = src_helper;
+    if let Some((prev_ns, p)) = *prev {
+        if cap_ns <= prev_ns {
+            return Some((t.estab, None));
+        }
+        let elapsed = (cap_ns - prev_ns) as f64 / 1e9;
+        *prev = Some((cap_ns, t));
+        *retrans_held = Some(slow_rate(t.retrans.saturating_sub(p.retrans), elapsed));
+        let active = slow_rate(t.active.saturating_sub(p.active), elapsed);
+        let passive = slow_rate(t.passive.saturating_sub(p.passive), elapsed);
+        Some((t.estab, Some((active, passive))))
+    } else {
+        *prev = Some((cap_ns, t));
+        Some((t.estab, None))
+    }
+}
+
+/// Read-only unit tests for macOS helpers and collectors.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4321,6 +4377,57 @@ mod tests {
 
     /// CPU per call of the parts sampled on the collector's tick:
     /// `cargo test --release call_costs -- --ignored --nocapture`.
+    #[test]
+    fn mac_net_detail_omits_unmeasured_txdrop() {
+        assert!(!MAC_NET_DETAIL.contains(&"txdrop"));
+        assert_eq!(MAC_NET_DETAIL, ["rxpk", "txpk", "rxerr", "txerr", "rxdrop"]);
+    }
+
+    #[test]
+    fn advance_tcp_rates_uses_capture_timestamps_and_resets_on_failure() {
+        let mut prev = None;
+        let mut from_helper = false;
+        let mut retrans_held = None;
+
+        // First helper snapshot seeds baseline only.
+        let s0 = d::TcpStats { estab: 10, retrans: 100, active: 1000, passive: 500 };
+        assert_eq!(advance_tcp_rates(&mut prev, &mut from_helper, &mut retrans_held, Some((true, 100 * SEC, s0))), Some((10, None)));
+        assert_eq!(retrans_held, None);
+
+        // Same cached snapshot timestamp on next tick: no bogus 0/s delta.
+        assert_eq!(advance_tcp_rates(&mut prev, &mut from_helper, &mut retrans_held, Some((true, 100 * SEC, s0))), Some((10, None)));
+        assert_eq!(retrans_held, None);
+
+        // New helper snapshot 31 s later: divides by actual 31 s elapsed (exact 100/s active).
+        let s1 = d::TcpStats { estab: 12, retrans: 131, active: 4100, passive: 1120 };
+        let (estab, rates) = advance_tcp_rates(&mut prev, &mut from_helper, &mut retrans_held, Some((true, 131 * SEC, s1))).unwrap();
+        assert_eq!(estab, 12);
+        let (active, passive) = rates.unwrap();
+        assert!((active - 100.0).abs() < 1e-6, "active={active}");
+        assert!((passive - 20.0).abs() < 1e-6, "passive={passive}");
+        assert!((retrans_held.unwrap() - 1.0).abs() < 1e-6);
+
+        // Re-seeing s1 before helper polls again preserves retrans_held and emits no new delta.
+        assert_eq!(advance_tcp_rates(&mut prev, &mut from_helper, &mut retrans_held, Some((true, 131 * SEC, s1))), Some((12, None)));
+        assert!((retrans_held.unwrap() - 1.0).abs() < 1e-6);
+
+        // Failed read clears baseline and held retransmits so recovery never inflates rates.
+        assert_eq!(advance_tcp_rates(&mut prev, &mut from_helper, &mut retrans_held, None), None);
+        assert_eq!(prev, None);
+        assert_eq!(retrans_held, None);
+
+        // Recovery after failure starts fresh baseline without emitting an inflated delta.
+        let s2 = d::TcpStats { estab: 15, retrans: 500, active: 9000, passive: 3000 };
+        assert_eq!(advance_tcp_rates(&mut prev, &mut from_helper, &mut retrans_held, Some((true, 195 * SEC, s2))), Some((15, None)));
+        assert_eq!(retrans_held, None);
+
+        // Switching source (helper -> direct) resets baseline cleanly.
+        let s3 = d::TcpStats { estab: 16, retrans: 530, active: 9300, passive: 3300 };
+        assert_eq!(advance_tcp_rates(&mut prev, &mut from_helper, &mut retrans_held, Some((false, 225 * SEC, s3))), Some((16, None)));
+        assert!(!from_helper);
+        assert_eq!(retrans_held, None);
+    }
+
     #[test]
     #[ignore]
     fn call_costs() {
