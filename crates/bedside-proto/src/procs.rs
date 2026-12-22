@@ -9,12 +9,12 @@
 //! ```text
 //! pid  user  cpu%  mem_bytes  read_B/s  write_B/s  rx_B/s  tx_B/s  watts  name  args
 //! ppid  state  threads  time_s  read_total  write_total  rx_total  tx_total  gpu%  e12_J  sleep
-//! start_ms  pgid  tpgid  gpu_mem  cgroup
+//! start_ms  pgid  tpgid  gpu_mem  cgroup  app_bundle
 //! ```
 //!
-//! (one line per process on the wire; `gpu_mem` and `cgroup` are optional
-//! trailing columns for compatibility with older daemons that send 25 or
-//! 26 columns). `-` is a value that is not known; a row with fewer than
+//! (one line per process on the wire; `gpu_mem`, `cgroup`, and `app_bundle`
+//! are optional trailing columns for compatibility with older daemons that
+//! send 25–27 columns). `-` is a value that is not known; a row with fewer than
 //! [`COLUMNS`] columns is malformed and skipped.
 //!
 //! ```
@@ -270,6 +270,10 @@ pub struct Process {
     /// `docker:a1b2c3d4e5f6`, `postgres.service`, `session-2.scope`);
     /// None for the root cgroup, unsupported platforms, or older daemons
     pub cgroup: Option<String>,
+    /// outermost `.app` bundle name derived from the kernel executable path
+    /// (macOS, e.g. `Brave Browser.app`, `Visual Studio Code - Insiders.app`);
+    /// None for non-bundle processes, other platforms, or older daemons
+    pub app_bundle: Option<String>,
 }
 
 impl Process {
@@ -447,6 +451,7 @@ pub fn parse(payload: &[u8]) -> Result<Processes, Corrupt> {
         r.tpgid = id(f.next());
         r.gpu_mem = uint(f.next());
         r.cgroup = f.next().filter(|s| !s.is_empty() && *s != "-").map(str::to_string);
+        r.app_bundle = f.next().filter(|s| !s.is_empty() && *s != "-").map(str::to_string);
         p.processes.push(r);
     }
     Ok(p)
@@ -543,6 +548,10 @@ pub fn write(out: &mut String, p: &Processes) {
         match r.cgroup.as_deref().map(|s| utf8_prefix(s, MAX_CGROUP_LEN)).filter(|s| !s.is_empty() && *s != "-") {
             Some(cg) => text(out, cg),
             None => out.push('-'),
+        }
+        if let Some(bundle) = r.app_bundle.as_deref().map(|s| utf8_prefix(s, MAX_CGROUP_LEN)).filter(|s| !s.is_empty() && *s != "-") {
+            out.push('\t');
+            text(out, bundle);
         }
         out.push('\n');
     }

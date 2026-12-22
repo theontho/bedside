@@ -880,8 +880,8 @@ impl PanelState {
             }
             let (is_cgroup, key_str) = if !r.cgroup.is_empty() {
                 (true, r.cgroup.as_str())
-            } else if let Some(bundle) = mac_app_bundle(&r.args) {
-                (false, bundle)
+            } else if !r.bundle.is_empty() {
+                (false, r.bundle.as_str())
             } else if !r.name.is_empty() {
                 (false, r.name.as_str())
             } else {
@@ -1198,34 +1198,6 @@ fn row_rank(r: &procs::Row, k: Key) -> Option<f64> {
         Key::Energy => r.watts,
         Key::Time => r.time,
     }
-}
-
-/// Extract the outermost macOS `.app` bundle name (e.g. `"Brave Browser.app"`)
-/// from a process command line whose executable lives inside `<dir>/<Name>.app/Contents/<subdir>/`.
-///
-/// Nested helper bundles (e.g. `.../Brave Browser.app/Contents/Frameworks/Brave Browser Helper.app/...`)
-/// roll up to the outer `.app` bundle so Activity Monitor–style app grouping merges
-/// renderers, GPU helpers, and XPC services under one row.
-fn mac_app_bundle(args: &str) -> Option<&str> {
-    if !args.starts_with('/') {
-        return None;
-    }
-    const MARKER: &str = ".app/Contents/";
-    let at = args.find(MARKER)?;
-    let prefix = &args[..at];
-    // Reject commands whose argument happens to mention a `.app/Contents/` path
-    // (e.g. `/usr/bin/open /Applications/Safari.app/Contents/Info.plist` or
-    // `/usr/bin/ls -l /Applications/Safari.app/Contents/...`).
-    if prefix.contains(" /") || prefix.contains(" -") {
-        return None;
-    }
-    let rest = &args[at + MARKER.len()..];
-    if !["MacOS/", "Frameworks/", "Helpers/", "XPCServices/", "Library/", "PlugIns/", "Resources/", "SharedSupport/"].iter().any(|sub| rest.starts_with(sub)) {
-        return None;
-    }
-    let slash = prefix.rfind('/')?;
-    let name = &args[slash + 1..at + 4];
-    (!name.starts_with('.') && name.len() > 4).then_some(name)
 }
 
 fn group_display_label<'a>(cx: &btop::Ctx, g: &'a GroupRollup<'_>) -> Cow<'a, str> {
@@ -3970,36 +3942,25 @@ mod tests {
     }
 
     #[test]
-    fn mac_app_bundle_extracts_outer_bundle_and_groups_helpers() {
-        assert_eq!(mac_app_bundle("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser --flag"), Some("Brave Browser.app"));
-        assert_eq!(
-            mac_app_bundle(
-                "/Applications/Brave Browser.app/Contents/Frameworks/Brave Browser Helper (Renderer).app/Contents/MacOS/Brave Browser Helper (Renderer) --type=renderer"
-            ),
-            Some("Brave Browser.app")
-        );
-        assert_eq!(mac_app_bundle("/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"), Some("Terminal.app"));
-        // Must not treat a `.app/Contents/` CLI argument as the running process's bundle.
-        assert_eq!(mac_app_bundle("/usr/bin/open /Applications/Safari.app/Contents/Info.plist"), None);
-        assert_eq!(mac_app_bundle("/bin/ls -la /Applications/Safari.app/Contents/MacOS/Safari"), None);
-        assert_eq!(mac_app_bundle("open /Applications/Safari.app/Contents/MacOS/Safari"), None);
-        assert_eq!(mac_app_bundle("/usr/local/bin/rustc"), None);
-
-        // Verify groups_of merges main app + nested helper bundles into one app group.
+    fn mac_app_bundle_groups_helpers_and_ignores_cli_args() {
+        // Verify groups_of merges main app + nested helper bundles (including hyphenated app
+        // names) via `row.bundle` while keeping CLI processes with `.app/Contents/` arguments ungrouped.
         let cfg = crate::config::Config::default();
         let mut st = State::new(&cfg);
         st.info.set(b"host=mac\nos=macos\ncores=12\nprocs=cpu,mem\n");
-        let payload = b"sort=cpu\nkeys=cpu,mem\nprocs=3\nwindow=2.00\n\n\
-            100\tmac\t15.0\t2000\t-\t-\t-\t-\t-\tBrave Browser\t/Applications/Brave Browser.app/Contents/MacOS/Brave Browser\t0\tS\t1\t10.00\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\n\
-            101\tmac\t25.0\t3000\t-\t-\t-\t-\t-\tBrave Browser Helper\t/Applications/Brave Browser.app/Contents/Frameworks/Brave Browser Helper (Renderer).app/Contents/MacOS/Brave Browser Helper (Renderer) --type=renderer\t0\tS\t1\t20.00\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\n\
-            102\tmac\t5.0\t1000\t-\t-\t-\t-\t-\tzsh\t/bin/zsh\t0\tS\t1\t1.00\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\n";
+        let payload = b"sort=cpu\nkeys=cpu,mem\nprocs=4\nwindow=2.00\n\n\
+            100\tmac\t15.0\t2000\t-\t-\t-\t-\t-\tElectron\t/Applications/Visual Studio Code - Insiders.app/Contents/MacOS/Electron\t0\tS\t1\t10.00\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\tVisual Studio Code - Insiders.app\n\
+            101\tmac\t25.0\t3000\t-\t-\t-\t-\t-\tCode Helper\t/Applications/Visual Studio Code - Insiders.app/Contents/Frameworks/Code - Insiders Helper (Renderer).app/Contents/MacOS/Code - Insiders Helper (Renderer)\t0\tS\t1\t20.00\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\tVisual Studio Code - Insiders.app\n\
+            102\tmac\t10.0\t1000\t-\t-\t-\t-\t-\tcat\t/bin/cat Applications/Foo.app/Contents/Resources/config.json\t0\tS\t1\t1.00\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\n\
+            103\tmac\t5.0\t1000\t-\t-\t-\t-\t-\tzsh\t/bin/zsh\t0\tS\t1\t1.00\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\n";
         st.pv.on_procs(payload);
         let groups = PanelState::groups_of(&st.pv.rows, &st.pv, &btop::Ctx::DEFAULT);
-        assert_eq!(groups.len(), 2);
-        assert_eq!((groups[0].id.key.as_str(), groups[0].id.is_cgroup, groups[0].count), ("Brave Browser.app", false, 2));
+        assert_eq!(groups.len(), 3);
+        assert_eq!((groups[0].id.key.as_str(), groups[0].id.is_cgroup, groups[0].count), ("Visual Studio Code - Insiders.app", false, 2));
         assert_eq!(groups[0].agg.cpu, Some(40.0));
         assert_eq!(groups[0].agg.mem, Some(5000.0));
-        assert_eq!((groups[1].id.key.as_str(), groups[1].id.is_cgroup, groups[1].count), ("zsh", false, 1));
+        assert_eq!((groups[1].id.key.as_str(), groups[1].id.is_cgroup, groups[1].count), ("cat", false, 1));
+        assert_eq!((groups[2].id.key.as_str(), groups[2].id.is_cgroup, groups[2].count), ("zsh", false, 1));
     }
 
     #[test]

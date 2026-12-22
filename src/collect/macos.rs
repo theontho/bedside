@@ -1678,7 +1678,8 @@ impl Mac {
             if ior.has_mem_bw {
                 m.mem_bw_id = Some(reg.add("mem.bw", 10));
             }
-            let r = ior.r;
+        }
+        if let Some(r) = m.ior.as_ref().map(|ior| ior.r).or_else(d::IOReport::load) {
             m.ior_intr = m.init_ioreport_intr(r, reg);
         }
         m.temps = m.init_temps(reg);
@@ -1726,8 +1727,30 @@ impl Mac {
         let g = d::cfstr("Interrupt Statistics (by index)");
         // SAFETY: CFString argument; result is +1 (Copy rule).
         let ch0 = Cf::new(unsafe { (r.copy_channels_in_group)(g.ptr(), std::ptr::null(), 0, 0, 0) })?;
+        let arr0 = d::dict_get(ch0.ptr(), &self.k.channels);
+        if arr0.is_null() {
+            return None;
+        }
         // SAFETY: ch0 is a CFDictionary; the copy is +1.
-        let ch = Cf::new(unsafe { d::CFDictionaryCreateMutableCopy(std::ptr::null(), d::CFDictionaryGetCount(ch0.ptr()), ch0.ptr()) })?;
+        let ch = Cf::new(unsafe { d::CFDictionaryCreateMutableCopy(std::ptr::null(), 0, ch0.ptr()) })?;
+        // SAFETY: kCFTypeArrayCallBacks is the CF-provided callbacks struct; result is +1.
+        let keep = Cf::new(unsafe { d::CFArrayCreateMutable(std::ptr::null(), 0, &d::kCFTypeArrayCallBacks) })?;
+        let mut nbuf = [0u8; 256];
+        let mut kept = 0usize;
+        d::for_each_array_item(arr0, |it| {
+            // SAFETY: `it` is a channel dictionary from `arr0` (borrowed).
+            let name = d::to_str(unsafe { (r.channel_get_channel_name)(it) }, &mut nbuf);
+            if is_first_level_intr_channel(name) {
+                // SAFETY: `keep` is a mutable CFArray retaining its values.
+                unsafe { d::CFArrayAppendValue(keep.ptr(), it) };
+                kept += 1;
+            }
+        });
+        if kept == 0 {
+            return None;
+        }
+        // SAFETY: `ch` is a mutable CFDictionary with CFType callbacks.
+        unsafe { d::CFDictionarySetValue(ch.ptr(), self.k.channels.ptr(), keep.ptr()) };
         let mut subbed: CFTypeRef = std::ptr::null();
         // SAFETY: ch is a channel dictionary; subbed is a valid out-pointer (+1 on success).
         let sub = unsafe { (r.create_subscription)(std::ptr::null(), ch.ptr(), &mut subbed, 0, std::ptr::null()) };
@@ -3392,6 +3415,13 @@ fn split_tunnels<'a>(addrs: impl Iterator<Item = (&'a str, u8, u8)>) -> (Option<
     (tailscale, rest)
 }
 
+/// Whether an `Interrupt Statistics (by index)` channel represents the
+/// first-level hardware interrupt count (excluding second-level handler counts,
+/// handler CPU/system times in MATUs, and wakeup statistics).
+fn is_first_level_intr_channel(name: &str) -> bool {
+    name.trim() == "First Level Interrupt Handler Count"
+}
+
 /// Advance the TCP rate baseline from a timestamped snapshot
 /// `(from_helper, captured_mono_ns, stats)`.
 ///
@@ -4499,6 +4529,16 @@ mod tests {
         assert_eq!(advance_tcp_rates(&mut prev, &mut from_helper, &mut retrans_held, Some((false, 225 * SEC, s3))), Some((16, None)));
         assert!(!from_helper);
         assert_eq!(retrans_held, None);
+    }
+
+    #[test]
+    fn first_level_intr_channel_filter() {
+        assert!(is_first_level_intr_channel("               First Level Interrupt Handler Count"));
+        assert!(is_first_level_intr_channel("First Level Interrupt Handler Count"));
+        assert!(!is_first_level_intr_channel("              Second Level Interrupt Handler Count"));
+        assert!(!is_first_level_intr_channel("        First Level Interrupt Handler Time (MATUs)"));
+        assert!(!is_first_level_intr_channel("   Second Level Interrupt Handler CPU Time (MATUs)"));
+        assert!(!is_first_level_intr_channel("Second Level Interrupt Handler System Time (MATUs)"));
     }
 
     #[test]
