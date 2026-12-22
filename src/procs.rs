@@ -476,6 +476,33 @@ pub(crate) fn mac_env(pid: i32, buf: &mut Vec<u8>, names: &[String]) -> Option<V
     Some(crate::listening::pick_env(block, names))
 }
 
+/// All `NAME=value` environment entries of `pid` from `KERN_PROCARGS2`
+/// (macOS; used by `macos-helper`'s `EA` query for own-UID processes).
+#[cfg(target_os = "macos")]
+pub(crate) fn mac_env_all(pid: i32, buf: &mut Vec<u8>) -> Option<Vec<String>> {
+    if buf.len() < 1 << 20 {
+        *buf = vec![0u8; 1 << 20];
+    }
+    let mut len = buf.len();
+    let mut mib = [libc::CTL_KERN, 49, pid]; // KERN_PROCARGS2
+    // SAFETY: buf holds len bytes; mib has 3 entries.
+    if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr() as *mut libc::c_void, &mut len, std::ptr::null_mut(), 0) } != 0 {
+        return None;
+    }
+    let block = procargs2_env(&buf[..len]);
+    let mut out = Vec::new();
+    for entry in block.split(|&b| b == 0) {
+        if entry.is_empty() {
+            break;
+        }
+        out.push(String::from_utf8_lossy(entry).into_owned());
+        if out.len() >= 8192 {
+            break;
+        }
+    }
+    Some(out)
+}
+
 /// The arguments of a KERN_PROCARGS2 buffer joined by spaces, at most
 /// `max` bytes.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -1872,6 +1899,9 @@ impl Scanner {
             }
             for r in rows {
                 self.push_mac_proc(dt, r.pid, r.start, r.cpu_ns, r.mem, r.rd, r.wr, r.energy_nj);
+                if let Some(p) = self.list.last_mut() {
+                    p.threads = r.threads;
+                }
             }
             return;
         }
@@ -2269,6 +2299,11 @@ impl Scanner {
                 let args = raw_args;
                 #[cfg(target_os = "macos")]
                 {
+                    if self.list[i].threads == 0
+                        && let Some((thr, _)) = crate::collect::darwin::read_task_info(pid)
+                    {
+                        self.list[i].threads = thr;
+                    }
                     self.list[i].e12 = self.apps.ledger.total(&self.list[i].name);
                 }
                 write_row(out, &self.list[i], &m.user, args, cg, bundle);
@@ -2361,6 +2396,11 @@ impl Scanner {
             }
             #[cfg(target_os = "macos")]
             {
+                if self.list[i].threads == 0
+                    && let Some((thr, _)) = crate::collect::darwin::read_task_info(pid)
+                {
+                    self.list[i].threads = thr;
+                }
                 self.list[i].e12 = self.apps.ledger.total(&self.list[i].name);
             }
             #[cfg(windows)]
@@ -2773,7 +2813,7 @@ pub fn inspect(pid: i32) -> Inspect {
     #[cfg(target_os = "linux")]
     inspect_linux_at("/proc", pid, &mut out);
     #[cfg(target_os = "macos")]
-    inspect_mac(pid, &mut out);
+    inspect_mac_with_helper(pid, &mut out);
     #[cfg(windows)]
     {
         if let Some(info) = crate::win::procs::find_pid(pid as u32) {
@@ -2883,6 +2923,32 @@ fn inspect_mac(pid: i32, out: &mut Inspect) {
         }
         out.fds = Some(cnt);
         return;
+    }
+}
+
+/// Fill missing macOS `Inspect` fields via the optional root `macos-helper`
+/// (`I <pid>`) when unprivileged `proc_pid_rusage`/`proc_pidinfo` hit `EPERM`.
+#[cfg(target_os = "macos")]
+fn inspect_mac_with_helper(pid: i32, out: &mut Inspect) {
+    inspect_mac(pid, out);
+    if out.footprint.is_none()
+        && out.threads.is_none()
+        && out.fds.is_none()
+        && let Some(h) = crate::macos_helper::inspect_pid(pid)
+    {
+        out.idle_wakeups = out.idle_wakeups.or(h.idle_wakeups);
+        out.resident = out.resident.or(h.resident);
+        out.footprint = out.footprint.or(h.footprint);
+        out.threads = out.threads.or(h.threads);
+        out.csw = out.csw.or(h.csw);
+        if out.fds.is_none()
+            && let Some(n) = h.fds
+        {
+            out.fds = Some(n);
+            out.files = h.files;
+            out.sockets = h.sockets;
+            out.pipes = h.pipes;
+        }
     }
 }
 

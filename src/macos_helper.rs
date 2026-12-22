@@ -8,9 +8,16 @@
 //! - `V\n` -> version/health check (`ok 2\n\n`, [`HELPER_VERSION`]); the
 //!   client asks once per connection and treats a helper of another
 //!   version as absent
-//! - `P\n` -> all-UID process rusage snapshot (`proc_pid_rusage` v6/v4)
+//! - `C\n` -> capabilities list (`P,M,W,R,T,S,E,I,H,EA,bundle,threads\n\n`,
+//!   [`HELPER_CAPS`]); older v2 helpers answer `err unknown\n\n` so the
+//!   daemon can surface a stale-helper warning without breaking compatibility
+//! - `P\n` -> all-UID process rusage snapshot (`proc_pid_rusage` v6/v4,
+//!   plus optional 8th column `threads` from `PROC_PIDTASKINFO`)
 //! - `M <0|1> <pid1,pid2,...>\n` -> metadata (`proc_name`, `BsdShortInfo`,
 //!   optional `KERN_PROCARGS2`) for up to 500 PIDs
+//! - `I <pid>\n` -> numeric process detail card (`idle_wakeups`, `resident`,
+//!   `footprint`, `threads`, `csw`, `fds`/`files`/`sockets`/`pipes`) for any PID
+//! - `H <pid>\n` -> thread list (`tid`, `state`, `cpu_ns`, `name`) for any PID
 //! - `W\n` -> rate-limited Wi-Fi PHY snapshot from `/usr/bin/wdutil info`
 //! - `R\n` -> rate-limited Apple Silicon power rails from `/usr/bin/powermetrics`
 //!   (CPU/GPU/ANE/DRAM watts; lazily started, stops when idle)
@@ -23,6 +30,8 @@
 //!   client's own user (any for a root client): the kernel no longer shows
 //!   a user its own processes' environments unprivileged, and another
 //!   user's could hold secrets their `ps` never showed
+//! - `EA <pid>\n` -> full environment of one own-UID process (`--allow-env`
+//!   only, same peer-UID and PID-reuse check as `E`)
 //!
 //! When the helper is not installed or unreachable, `bedside` falls back
 //! silently to its unprivileged macOS collectors.
@@ -36,6 +45,9 @@ pub const DEFAULT_SOCK: &str = "/var/run/bedside-helper.sock";
 /// The helper's protocol version, in its `V` answer: 2 since bedside
 /// 0.4.0 (every query above).
 pub const HELPER_VERSION: u32 = 2;
+/// Capabilities advertised by the helper's `C\n` query so the daemon can detect
+/// an older v2 helper missing newer queries or columns (`T`, `R`, `bundle`, `threads`).
+pub const HELPER_CAPS: &str = "P,M,W,R,T,S,E,I,H,EA,bundle,threads";
 pub const MAX_META_PIDS: usize = 500;
 /// Longest answer the client reads.
 const MAX_RESP: usize = 2 << 20;
@@ -76,6 +88,8 @@ pub struct ProcRow {
     pub rd: u64,
     pub wr: u64,
     pub energy_nj: Option<u64>,
+    /// Live thread count from `PROC_PIDTASKINFO` (`0` when absent/older helper).
+    pub threads: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,12 +139,40 @@ pub struct TcpInfo {
     pub passive: u64,
 }
 
+/// Numeric detail-card counters for one PID from the helper's `I <pid>` query
+/// (no file paths or secrets).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InspectInfo {
+    pub idle_wakeups: Option<u64>,
+    pub resident: Option<u64>,
+    pub footprint: Option<u64>,
+    pub threads: Option<u32>,
+    pub csw: Option<u64>,
+    pub fds: Option<usize>,
+    pub files: usize,
+    pub sockets: usize,
+    pub pipes: usize,
+}
+
+/// One thread row from the helper's `H <pid>` query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadRow {
+    pub tid: u64,
+    pub state: String,
+    pub cpu_ns: u64,
+    pub name: String,
+}
+
 // ---------------------------------------------------------------- wire format
 
 pub use crate::sensors::field as sanitize_field;
 
 pub fn format_proc_row(out: &mut String, r: &ProcRow) {
-    let _ = writeln!(out, "{}\t{}\t{}\t{}\t{}\t{}\t{}", r.pid, r.start, r.cpu_ns, r.mem, r.rd, r.wr, r.energy_nj.unwrap_or(0));
+    if r.threads > 0 {
+        let _ = writeln!(out, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", r.pid, r.start, r.cpu_ns, r.mem, r.rd, r.wr, r.energy_nj.unwrap_or(0), r.threads);
+    } else {
+        let _ = writeln!(out, "{}\t{}\t{}\t{}\t{}\t{}\t{}", r.pid, r.start, r.cpu_ns, r.mem, r.rd, r.wr, r.energy_nj.unwrap_or(0));
+    }
 }
 
 pub fn parse_procs_response(text: &str) -> (Vec<ProcRow>, usize) {
@@ -156,9 +198,27 @@ pub fn parse_procs_response(text: &str) -> (Vec<ProcRow>, usize) {
         ) else {
             continue;
         };
-        rows.push(ProcRow { pid, start, cpu_ns, mem, rd, wr, energy_nj: (en > 0).then_some(en) });
+        let threads = f.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        rows.push(ProcRow { pid, start, cpu_ns, mem, rd, wr, energy_nj: (en > 0).then_some(en), threads });
     }
     (rows, unreadable)
+}
+
+/// Parse a `C\n` helper capability answer; returns `None` when the helper is an
+/// older v2 binary that answers `err unknown` or empty.
+pub fn parse_caps_response(text: &str) -> Option<Vec<&str>> {
+    let line = text.lines().next()?.trim();
+    if line.is_empty() || line.starts_with("err ") {
+        return None;
+    }
+    let caps: Vec<&str> = line.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    (!caps.is_empty()).then_some(caps)
+}
+
+/// True when the helper's `C\n` answer is missing any capability of [`HELPER_CAPS`].
+pub fn caps_are_stale(text: &str) -> bool {
+    let Some(got) = parse_caps_response(text) else { return true };
+    HELPER_CAPS.split(',').any(|want| !got.contains(&want))
 }
 
 pub fn format_meta_row(out: &mut String, r: &MetaRow) {
@@ -278,6 +338,7 @@ pub fn parse_meta_response(text: &str) -> Vec<MetaRow> {
 /// Parse `/usr/bin/wdutil info` stdout (WIFI section) for PHY metrics.
 pub fn parse_wdutil_info(text: &str) -> WifiInfo {
     let mut w = WifiInfo::default();
+    let mut phy_mode = "";
     let mut in_wifi = false;
     for raw in text.lines() {
         let line = raw.trim();
@@ -307,8 +368,24 @@ pub fn parse_wdutil_info(text: &str) -> WifiInfo {
                     v.split_whitespace().next().and_then(|t| t.trim_end_matches('%').parse::<f64>().ok()).filter(|x| x.is_finite()).map(|x| x.round() as i32);
             }
             "Channel" => w.channel = v.to_string(),
+            "PHY Mode" => {
+                phy_mode = match v.to_ascii_lowercase().as_str() {
+                    "11be" | "802.11be" => "be",
+                    "11ax" | "802.11ax" => "ax",
+                    "11ac" | "802.11ac" => "ac",
+                    "11n" | "802.11n" => "n",
+                    "11g" | "802.11g" => "g",
+                    "11a" | "802.11a" => "a",
+                    "11b" | "802.11b" => "b",
+                    _ => "",
+                };
+            }
             _ => {}
         }
+    }
+    if !w.channel.is_empty() && !phy_mode.is_empty() && !w.channel.contains(' ') {
+        w.channel.push(' ');
+        w.channel.push_str(phy_mode);
     }
     w
 }
@@ -477,6 +554,105 @@ pub fn parse_tcp_response(text: &str) -> Option<TcpInfo> {
     any.then_some(t)
 }
 
+pub fn format_inspect(out: &mut String, d: &InspectInfo) {
+    if let Some(v) = d.idle_wakeups {
+        let _ = writeln!(out, "idle_wakeups={v}");
+    }
+    if let Some(v) = d.resident {
+        let _ = writeln!(out, "resident={v}");
+    }
+    if let Some(v) = d.footprint {
+        let _ = writeln!(out, "footprint={v}");
+    }
+    if let Some(v) = d.threads {
+        let _ = writeln!(out, "threads={v}");
+    }
+    if let Some(v) = d.csw {
+        let _ = writeln!(out, "csw={v}");
+    }
+    if let Some(v) = d.fds {
+        let _ = writeln!(out, "fds={v}");
+        let _ = writeln!(out, "files={}", d.files);
+        let _ = writeln!(out, "sockets={}", d.sockets);
+        let _ = writeln!(out, "pipes={}", d.pipes);
+    }
+}
+
+pub fn parse_inspect_response(text: &str) -> Option<InspectInfo> {
+    if text.starts_with("err ") {
+        return None;
+    }
+    let mut d = InspectInfo::default();
+    for line in text.split('\n') {
+        if line.is_empty() {
+            break;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        match k {
+            "idle_wakeups" => d.idle_wakeups = v.parse().ok(),
+            "resident" => d.resident = v.parse().ok(),
+            "footprint" => d.footprint = v.parse().ok(),
+            "threads" => d.threads = v.parse().ok(),
+            "csw" => d.csw = v.parse().ok(),
+            "fds" => d.fds = v.parse().ok(),
+            "files" => d.files = v.parse().unwrap_or(0),
+            "sockets" => d.sockets = v.parse().unwrap_or(0),
+            "pipes" => d.pipes = v.parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    let has_any = d.idle_wakeups.is_some() || d.resident.is_some() || d.footprint.is_some() || d.threads.is_some() || d.csw.is_some() || d.fds.is_some();
+    has_any.then_some(d)
+}
+
+pub fn format_thread_row(out: &mut String, r: &ThreadRow) {
+    let _ = write!(out, "{}\t", r.tid);
+    sanitize_field(out, &r.state);
+    let _ = write!(out, "\t{}\t", r.cpu_ns);
+    sanitize_field(out, &r.name);
+    out.push('\n');
+}
+
+pub fn parse_threads_response(text: &str) -> Option<Vec<ThreadRow>> {
+    if text.starts_with("err ") {
+        return None;
+    }
+    let mut rows = Vec::new();
+    for line in text.split('\n') {
+        if line.is_empty() {
+            break;
+        }
+        let mut f = line.split('\t');
+        let (Some(tid), Some(state), Some(cpu_ns)) =
+            (f.next().and_then(|s| s.parse::<u64>().ok()), f.next().map(str::to_string), f.next().and_then(|s| s.parse::<u64>().ok()))
+        else {
+            continue;
+        };
+        let name = f.next().unwrap_or("").to_string();
+        rows.push(ThreadRow { tid, state, cpu_ns, name });
+    }
+    Some(rows)
+}
+
+/// Parse an `EA <pid>` full-environment answer:
+/// - `Ok(lines)` on success (possibly empty)
+/// - `Err(None)` when the helper rejected the command (`err unknown`, older helper)
+/// - `Err(Some(msg))` for an actionable policy/access error (`--allow-env`, not own, gone)
+pub fn parse_env_all_response(text: &str) -> Result<Vec<String>, Option<String>> {
+    if let Some(rest) = text.strip_prefix("err ") {
+        let msg = rest.lines().next().unwrap_or("").trim();
+        return match msg {
+            "unknown" => Err(None),
+            "not own" => Err(Some("only for your own processes".into())),
+            "gone" => Err(Some("the process has exited".into())),
+            m if m.contains("--allow-env") => Err(Some("start macos-helper with --allow-env to inspect own-process environments".into())),
+            m => Err(Some(m.to_string())),
+        };
+    }
+    let lines: Vec<String> = text.split('\n').take_while(|l| !l.is_empty()).map(str::to_string).collect();
+    Ok(lines)
+}
+
 // ---------------------------------------------------------------- macOS client & server
 
 #[cfg(target_os = "macos")]
@@ -505,6 +681,9 @@ mod imp {
     pub struct Client {
         path: String,
         stream: Option<UnixStream>,
+        /// Incremented on every freshly established helper connection so
+        /// callers can invalidate cached helper capabilities across reconnects.
+        conn_gen: u64,
         last_try_ns: u64,
         /// how long after `last_try_ns` to connect again
         wait_ns: u64,
@@ -516,7 +695,16 @@ mod imp {
 
     impl Client {
         pub fn new(path: String) -> Self {
-            Client { path, stream: None, last_try_ns: 0, wait_ns: RECONNECT_NS, active: false, buf: Vec::with_capacity(64 * 1024), version_logged: false }
+            Client {
+                path,
+                stream: None,
+                conn_gen: 0,
+                last_try_ns: 0,
+                wait_ns: RECONNECT_NS,
+                active: false,
+                buf: Vec::with_capacity(64 * 1024),
+                version_logged: false,
+            }
         }
 
         pub fn default_path() -> Self {
@@ -525,6 +713,10 @@ mod imp {
 
         pub fn is_active(&self) -> bool {
             self.active
+        }
+
+        pub fn conn_gen(&self) -> u64 {
+            self.conn_gen
         }
 
         fn ensure_conn(&mut self, timeout_ms: u64) -> bool {
@@ -561,6 +753,7 @@ mod imp {
                     }
                 }
                 self.stream = Some(s);
+                self.conn_gen = self.conn_gen.wrapping_add(1).max(1);
             }
             if let Some(s) = self.stream.as_mut() {
                 let _ = s.set_read_timeout(Some(Duration::from_millis(timeout_ms)));
@@ -695,6 +888,61 @@ mod imp {
             let text = self.call(b"W\n", 1800)?;
             Some(parse_wifi_response(&text))
         }
+
+        pub fn inspect(&mut self, pid: i32) -> Option<InspectInfo> {
+            if pid <= 0 {
+                return None;
+            }
+            let text = self.call(format!("I {pid}\n").as_bytes(), 400)?;
+            parse_inspect_response(&text)
+        }
+
+        pub fn threads(&mut self, pid: i32) -> Option<Vec<ThreadRow>> {
+            if pid <= 0 {
+                return None;
+            }
+            let text = self.call(format!("H {pid}\n").as_bytes(), 800)?;
+            parse_threads_response(&text)
+        }
+
+        pub fn env_all(&mut self, pid: i32) -> Option<Result<Vec<String>, String>> {
+            if pid <= 0 {
+                return None;
+            }
+            let text = self.call(format!("EA {pid}\n").as_bytes(), 800)?;
+            match parse_env_all_response(&text) {
+                Ok(v) => Some(Ok(v)),
+                Err(Some(e)) => Some(Err(e)),
+                Err(None) => None,
+            }
+        }
+    }
+
+    fn with_shared_client<T>(f: impl FnOnce(&mut Client) -> Option<T>) -> Option<T> {
+        static SHARED: std::sync::OnceLock<std::sync::Mutex<Client>> = std::sync::OnceLock::new();
+        let m = SHARED.get_or_init(|| {
+            let mut c = Client::default_path();
+            c.version_logged = true;
+            std::sync::Mutex::new(c)
+        });
+        let mut guard = m.lock().ok()?;
+        f(&mut guard)
+    }
+
+    /// Query numeric detail-card counters for `pid` from the optional helper.
+    pub fn inspect_pid(pid: i32) -> Option<InspectInfo> {
+        with_shared_client(|c| c.inspect(pid))
+    }
+
+    /// Query thread list for `pid` from the optional helper.
+    pub fn pid_threads(pid: i32) -> Option<Vec<ThreadRow>> {
+        with_shared_client(|c| c.threads(pid))
+    }
+
+    /// Query full environment of an own-UID `pid` from the optional helper
+    /// (`--allow-env` only). Returns `None` when no helper supports `EA`.
+    pub fn pid_env_all(pid: i32) -> Option<Result<Vec<String>, String>> {
+        with_shared_client(|c| c.env_all(pid))
     }
 
     /// The version in the `V` answer on a fresh connection to the helper
@@ -738,7 +986,13 @@ mod imp {
         last: std::sync::Mutex<Option<WifiInfo>>,
         /// `(captured_mono_ns, stats)` of the latest successful `T` query.
         last_tcp: std::sync::Mutex<Option<(u64, TcpInfo)>>,
+        /// IEEE 802.11 channel number from CoreWLAN (`<= 0` when unassociated),
+        /// used by the unprivileged IOReport CCA fallback when helper lacks `cca`.
+        cca_channel: std::sync::atomic::AtomicI32,
+        /// Latest unprivileged IOReport `(sampled_channel, cca_pct)` pair.
+        last_cca: std::sync::Mutex<Option<(i32, i32)>>,
         active: AtomicBool,
+        stale: AtomicBool,
         stop: AtomicBool,
     }
 
@@ -762,11 +1016,61 @@ mod imp {
                 let spawned = std::thread::Builder::new().name("helper-wifi".into()).spawn(move || {
                     let mut c = Client::new(path);
                     let mut tick = 0u64;
+                    let mut cca_tried = false;
+                    let mut cca_reader: Option<d::WifiCcaReader> = None;
+                    let mut stale_logged = false;
+                    let mut caps_checked_gen: u64 = 0;
                     while !t.stop.load(Ordering::Relaxed) {
                         let w = c.wifi();
-                        t.active.store(c.is_active(), Ordering::Relaxed);
+                        let active = c.is_active();
+                        t.active.store(active, Ordering::Relaxed);
+                        if active && c.conn_gen() != caps_checked_gen {
+                            match c.call(b"C\n", 250) {
+                                Some(txt) => {
+                                    caps_checked_gen = c.conn_gen();
+                                    let stale = caps_are_stale(&txt);
+                                    t.stale.store(stale, Ordering::Relaxed);
+                                    if !stale {
+                                        stale_logged = false;
+                                    } else if !stale_logged {
+                                        stale_logged = true;
+                                        if !io::IsTerminal::is_terminal(&io::stderr()) {
+                                            crate::elog!(
+                                                "macOS helper at {} is older than this bedside (missing newer capabilities such as TCP stats, .app bundles, or thread counts); update {} and run: sudo launchctl kickstart -k system/{}",
+                                                c.path,
+                                                crate::service::HELPER_BIN,
+                                                crate::service::HELPER_LABEL
+                                            );
+                                        }
+                                    }
+                                }
+                                None => {
+                                    caps_checked_gen = 0;
+                                    t.stale.store(false, Ordering::Relaxed);
+                                }
+                            }
+                        } else if !active {
+                            caps_checked_gen = 0;
+                            t.stale.store(false, Ordering::Relaxed);
+                        }
+                        let helper_has_cca = w.as_ref().is_some_and(|x| x.cca.is_some());
                         if let Ok(mut l) = t.last.lock() {
                             *l = w;
+                        }
+                        let ch = t.cca_channel.load(Ordering::Relaxed);
+                        if helper_has_cca || ch <= 0 {
+                            if let Ok(mut lc) = t.last_cca.lock() {
+                                *lc = None;
+                            }
+                        } else {
+                            if !cca_tried {
+                                cca_tried = true;
+                                cca_reader = d::WifiCcaReader::open();
+                            }
+                            let val = cca_reader.as_mut().and_then(|r| r.read_cca(ch)).filter(|v| (0..=100).contains(v)).map(|v| (ch, v));
+                            if let Ok(mut lc) = t.last_cca.lock() {
+                                *lc = if t.cca_channel.load(Ordering::Relaxed) == ch { val } else { None };
+                            }
                         }
                         // Also poll kernel TCP stats (`T`) every 30 s on the same helper connection.
                         if tick.is_multiple_of(3) {
@@ -797,6 +1101,45 @@ mod imp {
             sh.last.lock().ok()?.clone()
         }
 
+        /// Update the active Wi-Fi channel number (from unprivileged CoreWLAN)
+        /// for the background IOReport CCA fallback. Invalidates any CCA cached
+        /// for a different channel and unparks the poller when changing to a
+        /// positive channel number.
+        pub fn set_cca_channel(&mut self, ch: i32) {
+            let Some(sh) = self.ensure_started() else { return };
+            let prev = sh.cca_channel.swap(ch, Ordering::Relaxed);
+            if prev != ch {
+                if let Ok(mut lc) = sh.last_cca.lock()
+                    && lc.is_some_and(|(sampled_ch, _)| sampled_ch != ch)
+                {
+                    *lc = None;
+                }
+                if ch > 0
+                    && let Some(h) = &self.thread
+                {
+                    h.thread().unpark();
+                }
+            }
+        }
+
+        /// Latest unprivileged IOReport CCA % (`0..=100`) sampled for `ch`.
+        pub fn latest_cca(&self, ch: i32) -> Option<i32> {
+            if ch <= 0 {
+                return None;
+            }
+            let (sampled_ch, pct) = (*self.shared.as_ref()?.last_cca.lock().ok()?)?;
+            (sampled_ch == ch && (0..=100).contains(&pct)).then_some(pct)
+        }
+
+        #[cfg(test)]
+        pub(super) fn seed_cca_for_test(&self, ch: i32, pct: i32) {
+            if let Some(sh) = self.shared.as_ref()
+                && let Ok(mut lc) = sh.last_cca.lock()
+            {
+                *lc = Some((ch, pct));
+            }
+        }
+
         /// The last TCP statistics reading from `T` with its monotonic capture
         /// timestamp (`None` before first answer, on poll failure, or without a
         /// helper supporting `T`).
@@ -808,6 +1151,11 @@ mod imp {
         /// The helper answered the thread's last request.
         pub fn is_active(&self) -> bool {
             self.shared.as_ref().is_some_and(|sh| sh.active.load(Ordering::Relaxed))
+        }
+
+        /// The active helper is missing capabilities added after its build.
+        pub fn is_stale(&self) -> bool {
+            self.shared.as_ref().is_some_and(|sh| sh.active.load(Ordering::Relaxed) && sh.stale.load(Ordering::Relaxed))
         }
     }
 
@@ -1013,6 +1361,10 @@ mod imp {
                 let _ = write!(out, "ok {HELPER_VERSION}\n\n");
                 return;
             }
+            if line == "C" {
+                let _ = write!(out, "{HELPER_CAPS}\n\n");
+                return;
+            }
             if line == "P" {
                 self.handle_procs(out);
                 out.push('\n');
@@ -1020,6 +1372,21 @@ mod imp {
             }
             if let Some(rest) = line.strip_prefix("M ") {
                 self.handle_meta(rest, out);
+                out.push('\n');
+                return;
+            }
+            if let Some(rest) = line.strip_prefix("I ") {
+                self.handle_inspect(rest, out);
+                out.push('\n');
+                return;
+            }
+            if let Some(rest) = line.strip_prefix("H ") {
+                self.handle_threads(rest, out);
+                out.push('\n');
+                return;
+            }
+            if let Some(rest) = line.strip_prefix("EA ") {
+                self.handle_env_all(rest, peer, out);
                 out.push('\n');
                 return;
             }
@@ -1065,7 +1432,10 @@ mod imp {
                     continue;
                 }
                 match self.rusage.proc_row(pid, &mut ri) {
-                    Some(r) => format_proc_row(out, &r),
+                    Some(mut r) => {
+                        r.threads = d::read_task_info(pid).map_or(0, |(t, _)| t);
+                        format_proc_row(out, &r);
+                    }
                     None => unreadable += 1,
                 }
             }
@@ -1082,6 +1452,139 @@ mod imp {
                 }
                 let (uid, ppid, state) = m.ids.unwrap_or((0, 0, '\0'));
                 format_meta_row(out, &MetaRow { pid, uid, ppid, state, name: m.name, args: m.args, bundle: m.bundle });
+            }
+        }
+
+        /// `I <pid>`: numeric detail-card counters for any process (`Enter` inspect).
+        fn handle_inspect(&mut self, rest: &str, out: &mut String) {
+            let Ok(pid) = rest.trim().parse::<i32>() else { return };
+            if pid <= 0 {
+                return;
+            }
+            let mut info = InspectInfo::default();
+            // SAFETY: RusageV6 is plain old data.
+            let mut ri: d::RusageV6 = unsafe { std::mem::zeroed() };
+            // SAFETY: ri is larger than rusage_info_v4.
+            if unsafe { d::proc_pid_rusage(pid, 4, &mut ri) } == 0 {
+                info.idle_wakeups = Some(ri.f[2]);
+                info.resident = Some(ri.f[6]);
+                info.footprint = Some(ri.f[7]);
+            }
+            if let Some((threads, csw)) = d::read_task_info(pid) {
+                info.threads = Some(threads);
+                info.csw = Some(csw);
+            }
+            const MAX_FDS: usize = 65536;
+            let mut cap = 1024usize;
+            let mut fds = vec![0u32; cap * 2];
+            loop {
+                let bytes = (cap * 8) as i32;
+                // SAFETY: fds holds `bytes` bytes.
+                let n = unsafe { d::proc_pidinfo(pid, 1, 0, fds.as_mut_ptr().cast(), bytes) };
+                if n <= 0 {
+                    break;
+                }
+                let cnt = n as usize / 8;
+                if cnt >= cap && cap < MAX_FDS {
+                    cap = (cap * 4).min(MAX_FDS);
+                    fds.resize(cap * 2, 0);
+                    continue;
+                }
+                for i in 0..cnt {
+                    match fds[2 * i + 1] {
+                        1 => info.files += 1,
+                        2 => info.sockets += 1,
+                        6 => info.pipes += 1,
+                        _ => {}
+                    }
+                }
+                info.fds = Some(cnt);
+                break;
+            }
+            format_inspect(out, &info);
+        }
+
+        /// `H <pid>`: thread list (`tid`, `state`, `cpu_ns`, `name`) for any process.
+        fn handle_threads(&mut self, rest: &str, out: &mut String) {
+            let Ok(pid) = rest.trim().parse::<i32>() else { return };
+            if pid <= 0 {
+                return;
+            }
+            const MAX_THREADS: usize = 8192;
+            const THREAD_BY_ID: i32 = 15;
+            const LIST_THREAD_IDS: i32 = 28;
+            let mut ids = vec![0u64; MAX_THREADS];
+            let sz = (ids.len() * 8) as i32;
+            // SAFETY: ids is writable for `sz` bytes.
+            let n = unsafe { d::proc_pidinfo(pid, LIST_THREAD_IDS, 0, ids.as_mut_ptr().cast(), sz) }.max(0) as usize / 8;
+            for &id in &ids[..n.min(MAX_THREADS)] {
+                let mut t = [0u8; 112];
+                // SAFETY: t is a 112-byte proc_threadinfo buffer.
+                if unsafe { d::proc_pidinfo(pid, THREAD_BY_ID, id, t.as_mut_ptr().cast(), t.len() as i32) } != t.len() as i32 {
+                    continue;
+                }
+                let ns = |at: usize| u64::from_ne_bytes(t[at..at + 8].try_into().unwrap_or_default());
+                let state = match t[24] {
+                    1 => "running",
+                    2 => "stopped",
+                    3 => "waiting",
+                    4 => "blocked",
+                    5 => "halted",
+                    _ => "-",
+                };
+                let name = t[48..].split(|&b| b == 0).next().unwrap_or_default();
+                format_thread_row(
+                    out,
+                    &ThreadRow { tid: id, state: state.into(), cpu_ns: ns(0).saturating_add(ns(8)), name: String::from_utf8_lossy(name).into_owned() },
+                );
+            }
+        }
+
+        /// `EA <pid>`: full environment of one process belonging to `peer`
+        /// (strictly gated on `--allow-env` and before/after PID-reuse check).
+        fn handle_env_all(&mut self, rest: &str, peer: u32, out: &mut String) {
+            if !self.env {
+                out.push_str("err environments are off (--allow-env)\n");
+                return;
+            }
+            let Ok(pid) = rest.trim().parse::<i32>() else {
+                out.push_str("err gone\n");
+                return;
+            };
+            if pid <= 0 {
+                out.push_str("err gone\n");
+                return;
+            }
+            let who = |pid: i32| -> Option<([u32; 3], i64)> {
+                let k = crate::procs::kinfo(pid).filter(|k| k.pid == pid)?;
+                Some((uids(pid)?, k.start_ms))
+            };
+            let Some(before) = who(pid) else {
+                out.push_str("err gone\n");
+                return;
+            };
+            if !env_allowed(before.0, peer) {
+                out.push_str("err not own\n");
+                return;
+            }
+            let mut lines = match crate::procs::mac_env_all(pid, &mut self.args_buf) {
+                Some(v) => v,
+                None => {
+                    out.push_str("err gone\n");
+                    return;
+                }
+            };
+            if who(pid) != Some(before) {
+                out.push_str("err gone\n");
+                return;
+            }
+            lines.sort();
+            for entry in lines.into_iter().take(8192) {
+                if out.len() + entry.len() + 2 > MAX_RESP - 4096 {
+                    break;
+                }
+                sanitize_field(out, &entry);
+                out.push('\n');
             }
         }
 
@@ -1464,7 +1967,7 @@ mod imp {
 #[cfg(all(target_os = "macos", test))]
 pub use imp::serve;
 #[cfg(target_os = "macos")]
-pub use imp::{Client, PowerPoller, WifiPoller, probe_default, probe_path, run};
+pub use imp::{Client, PowerPoller, WifiPoller, inspect_pid, pid_env_all, pid_threads, probe_default, probe_path, run};
 
 #[cfg(not(target_os = "macos"))]
 pub fn run(_sock_path: Option<&str>, _allow_uid: Option<u32>, _allow_gid: Option<u32>, _env: bool) -> std::io::Result<()> {
@@ -1478,15 +1981,22 @@ mod tests {
     #[test]
     fn procs_and_meta_wire_round_trip() {
         let mut s = String::new();
-        format_proc_row(&mut s, &ProcRow { pid: 42, start: 999, cpu_ns: 12345, mem: 65536, rd: 100, wr: 200, energy_nj: Some(777) });
-        format_proc_row(&mut s, &ProcRow { pid: 99, start: 1000, cpu_ns: 0, mem: 4096, rd: 0, wr: 0, energy_nj: None });
+        format_proc_row(&mut s, &ProcRow { pid: 42, start: 999, cpu_ns: 12345, mem: 65536, rd: 100, wr: 200, energy_nj: Some(777), threads: 6 });
+        format_proc_row(&mut s, &ProcRow { pid: 99, start: 1000, cpu_ns: 0, mem: 4096, rd: 0, wr: 0, energy_nj: None, threads: 0 });
         s.push_str("unreadable\t3\n\n");
         let (rows, unreadable) = parse_procs_response(&s);
         assert_eq!(unreadable, 3);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].pid, 42);
         assert_eq!(rows[0].energy_nj, Some(777));
+        assert_eq!(rows[0].threads, 6);
         assert_eq!(rows[1].energy_nj, None);
+        assert_eq!(rows[1].threads, 0);
+
+        // Capability negotiation: current caps are fresh; missing caps or err unknown are stale.
+        assert!(!caps_are_stale(&format!("{HELPER_CAPS}\n\n")));
+        assert!(caps_are_stale("err unknown\n\n"));
+        assert!(caps_are_stale("P,M,W,S,E\n\n"));
 
         let mut ms = String::new();
         format_meta_row(
@@ -1539,6 +2049,62 @@ BLUETOOTH
         format_wifi(&mut wire, &w);
         wire.push('\n');
         assert_eq!(parse_wifi_response(&wire), w);
+
+        // PHY Mode enriches the channel tag when present.
+        let with_phy = "\
+WIFI
+    RSSI                 : -58 dBm
+    Noise                : -90 dBm
+    Tx Rate              : 1200 Mbps
+    CCA                  : 15 %
+    Channel              : 5g153/80
+    PHY Mode             : 11ax
+";
+        assert_eq!(parse_wdutil_info(with_phy).channel, "5g153/80 ax");
+    }
+
+    #[test]
+    fn inspect_threads_and_env_all_wire_round_trip() {
+        let orig = InspectInfo {
+            idle_wakeups: Some(42),
+            resident: Some(1024),
+            footprint: Some(2048),
+            threads: Some(7),
+            csw: Some(9001),
+            fds: Some(15),
+            files: 8,
+            sockets: 3,
+            pipes: 2,
+        };
+        let mut s = String::new();
+        format_inspect(&mut s, &orig);
+        s.push('\n');
+        assert_eq!(parse_inspect_response(&s), Some(orig));
+        assert_eq!(parse_inspect_response("err unknown\n\n"), None);
+        assert_eq!(parse_inspect_response("\n"), None);
+        // Malformed duplicate clearing the only populated counter must return None.
+        assert_eq!(parse_inspect_response("threads=1\nthreads=x\n\n"), None);
+        assert_eq!(parse_inspect_response("rssw=1i=i6.0\ncsw=0\ncsw=bps\n\n"), None);
+        // If another counter stays populated, the response remains valid and round-trips.
+        let partial = parse_inspect_response("threads=2\ncsw=0\ncsw=bps\n\n").expect("threads still populated");
+        assert_eq!(partial.threads, Some(2));
+        assert_eq!(partial.csw, None);
+        let mut ps = String::new();
+        format_inspect(&mut ps, &partial);
+        ps.push('\n');
+        assert_eq!(parse_inspect_response(&ps), Some(partial));
+
+        let mut ts = String::new();
+        format_thread_row(&mut ts, &ThreadRow { tid: 123, state: "running".into(), cpu_ns: 5_000_000_000, name: "worker\t1".into() });
+        ts.push('\n');
+        let got = parse_threads_response(&ts).unwrap();
+        assert_eq!(got, vec![ThreadRow { tid: 123, state: "running".into(), cpu_ns: 5_000_000_000, name: "worker 1".into() }]);
+        assert_eq!(parse_threads_response("err unknown\n\n"), None);
+
+        assert_eq!(parse_env_all_response("A=1\nB=two\n\n"), Ok(vec!["A=1".into(), "B=two".into()]));
+        assert_eq!(parse_env_all_response("err unknown\n\n"), Err(None));
+        assert_eq!(parse_env_all_response("err not own\n\n"), Err(Some("only for your own processes".into())));
+        assert!(parse_env_all_response("err environments are off (--allow-env)\n\n").unwrap_err().unwrap().contains("--allow-env"));
     }
 
     #[test]
@@ -1622,12 +2188,17 @@ Combined Power (CPU + GPU + ANE): 1466 mW
         assert!(cl.ping());
         let (rows, _unreadable) = cl.procs().expect("P response");
         let me = std::process::id() as i32;
-        assert!(rows.iter().any(|r| r.pid == me), "current pid must appear in P snapshot");
+        let my_row = rows.iter().find(|r| r.pid == me).expect("current pid must appear in P snapshot");
+        assert!(my_row.threads >= 1, "P row should include thread count");
         let meta = cl.meta(&[me], true).expect("M response");
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].pid, me);
         assert_eq!(meta[0].uid, my_uid);
         assert!(!meta[0].name.is_empty());
+        let insp = cl.inspect(me).expect("I response");
+        assert!(insp.threads.is_some_and(|t| t >= 1) && insp.fds.is_some_and(|f| f >= 1), "{insp:?}");
+        let thrs = cl.threads(me).expect("H response");
+        assert!(!thrs.is_empty(), "H should return current process threads");
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let (socks, _unreadable) = cl.listening().expect("S response");
@@ -1640,6 +2211,12 @@ Combined Power (CPU + GPU + ANE): 1466 mW
         // as it was at exec, at most MAX_ENV_VALUE bytes of it
         let path = std::env::var("PATH").unwrap_or_default();
         assert_eq!(env[&me][0].1, crate::sys::str_prefix(&path, bedside_proto::listening::MAX_ENV_VALUE));
+        // EA returns full own-UID environment and refuses root PID 1 (when unprivileged)
+        let ea = cl.env_all(me).expect("EA response").expect("EA own pid ok");
+        assert!(ea.iter().any(|l| l.starts_with("PATH=")), "{ea:?}");
+        if my_uid != 0 {
+            assert_eq!(cl.env_all(1).expect("EA pid 1 response"), Err("only for your own processes".into()));
+        }
 
         stop.store(true, Ordering::Relaxed);
         let _ = h.join();
@@ -1690,6 +2267,8 @@ Combined Power (CPU + GPU + ANE): 1466 mW
         let h = Scratch::new("hlpe", false);
         let mut cl = Client::new(h.sock.clone());
         assert_eq!(cl.env(&[std::process::id() as i32], &["PATH".to_string()]), None);
+        let ea_off = cl.env_all(std::process::id() as i32).expect("EA response");
+        assert!(ea_off.as_ref().is_err_and(|e| e.contains("--allow-env")), "{ea_off:?}");
         assert!(cl.ping(), "the other queries are answered");
         use imp::env_allowed;
         assert!(env_allowed([501; 3], 501));
@@ -1874,6 +2453,102 @@ Combined Power (CPU + GPU + ANE): 1466 mW
         assert_eq!(got.ane_w, Some(1.45));
         assert_eq!(got.dram_w, None);
         assert!(p.is_active());
+        drop(p);
+        let _ = h.join();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn wifi_poller_rechecks_caps_after_internal_reconnect_and_tags_cca_by_channel() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        let dir = crate::store::TmpDir::new("hlpc");
+        let sock = dir.0.join("h.sock");
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+
+        let h = std::thread::spawn(move || {
+            // Connection 1: stale helper (does not know `C`), then closes after `T`
+            // so the next `W` forces an internal reconnect inside `Client::call`.
+            let (mut c1, _) = l.accept().unwrap();
+            let mut r1 = BufReader::new(c1.try_clone().unwrap());
+            let mut line = String::new();
+            for _ in 0..4 {
+                line.clear();
+                if r1.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                match line.trim() {
+                    "V" => {
+                        let _ = c1.write_all(format!("ok {HELPER_VERSION}\n\n").as_bytes());
+                    }
+                    "W" => {
+                        let _ = c1.write_all(b"rssi=-61\nnoise=-90\ncca=5\n\n");
+                    }
+                    "C" => {
+                        let _ = c1.write_all(b"err unknown\n\n");
+                    }
+                    "T" => {
+                        let _ = c1.write_all(b"estab=1\nretrans=0\nactive=1\npassive=0\n\n");
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            drop(r1);
+            drop(c1);
+
+            // Connection 2: upgraded helper answering `C` with full capabilities.
+            let (mut c2, _) = l.accept().unwrap();
+            let mut r2 = BufReader::new(c2.try_clone().unwrap());
+            loop {
+                line.clear();
+                if r2.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                match line.trim() {
+                    "V" => {
+                        let _ = c2.write_all(format!("ok {HELPER_VERSION}\n\n").as_bytes());
+                    }
+                    "W" => {
+                        let _ = c2.write_all(b"rssi=-55\nnoise=-90\ncca=5\n\n");
+                    }
+                    "C" => {
+                        let _ = c2.write_all(format!("{HELPER_CAPS}\n\n").as_bytes());
+                    }
+                    "T" => {
+                        let _ = c2.write_all(b"estab=2\nretrans=0\nactive=2\npassive=0\n\n");
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let mut p = WifiPoller::new(sock.to_string_lossy().into_owned());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !p.is_stale() && std::time::Instant::now() < until {
+            let _ = p.latest();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(p.is_active());
+        assert!(p.is_stale(), "first connection should be detected as stale");
+
+        // Verify channel-tagged CCA lookup and invalidation on channel change.
+        p.seed_cca_for_test(36, 18);
+        assert_eq!(p.latest_cca(36), Some(18));
+        assert_eq!(p.latest_cca(153), None);
+        assert_eq!(p.latest_cca(0), None);
+        // Changing channel clears the cached channel-36 CCA and unparks the poller,
+        // which also drives the immediate internal reconnect to connection 2!
+        p.set_cca_channel(153);
+        assert_eq!(p.latest_cca(36), None);
+
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while p.is_stale() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(p.is_active());
+        assert!(!p.is_stale(), "stale flag must clear after internal reconnect to upgraded helper");
+        assert_eq!(p.latest().and_then(|w| w.rssi), Some(-55));
+
         drop(p);
         let _ = h.join();
     }

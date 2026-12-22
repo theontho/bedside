@@ -149,7 +149,7 @@ impl RusageReader {
         } else {
             None
         };
-        Some(crate::macos_helper::ProcRow { pid, start: f[8], cpu_ns, mem: f[7], rd: f[16], wr: f[17], energy_nj })
+        Some(crate::macos_helper::ProcRow { pid, start: f[8], cpu_ns, mem: f[7], rd: f[16], wr: f[17], energy_nj, threads: 0 })
     }
 
     /// proc_pid_rusage of `pid` into `ri`: v6 (Some(true)), else v4 (macOS

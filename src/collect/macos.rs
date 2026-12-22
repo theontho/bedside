@@ -520,8 +520,10 @@ enum ChanKind {
     MediaEnc,
     /// `SoC Stats` / `Device States` video decoder (`AVD_SYS`)
     MediaDec,
-    /// `PMP` / `DCS BW` unified memory bandwidth (`AMCC RD+WR`, GB/s histogram)
+    /// `PMP` / `DCS BW` unified memory bandwidth (`AMCC RD+WR` on M6+, `RD+WR` on M1–M5, GB/s histogram)
     PmpMemBw,
+    /// `AMC Stats` / `Perf Counters` exact DRAM bandwidth counter (`DCS`, bytes)
+    AmcMemBw,
 }
 
 /// Approximate `PMP` / `Energy` histogram sampling rate (Hz) while a power
@@ -584,10 +586,17 @@ fn classify_soc_device(name: &str) -> Option<ChanKind> {
     }
 }
 
-/// Match `PMP` / `DCS BW` total unified-memory bandwidth channel (`AMCC RD+WR`).
+/// Match `PMP` / `DCS BW` total unified-memory bandwidth channel (`AMCC RD+WR`
+/// on M6+ or `RD+WR` on M1–M5).
 fn classify_pmp_bw(name: &str) -> Option<ChanKind> {
     let rest = strip_die_prefix(name)?;
-    (rest == "AMCC RD+WR").then_some(ChanKind::PmpMemBw)
+    (rest == "AMCC RD+WR" || rest == "RD+WR").then_some(ChanKind::PmpMemBw)
+}
+
+/// Match `AMC Stats` / `Perf Counters` exact total DRAM byte counter (`DCS`).
+fn classify_amc_bw(name: &str) -> Option<ChanKind> {
+    let rest = strip_die_prefix(name)?;
+    (rest == "DCS").then_some(ChanKind::AmcMemBw)
 }
 
 /// Match `PMP` / `Energy` watt-histogram channels (`EACC0`, `EACC0 SRAM`,
@@ -673,6 +682,8 @@ fn classify_channel(group: &str, sub_group: &str, name: &str) -> ChanKind {
         classify_pmp_energy(name).unwrap_or(ChanKind::Skip)
     } else if group == "PMP" && sub_group == "DCS BW" {
         classify_pmp_bw(name).unwrap_or(ChanKind::Skip)
+    } else if group == "AMC Stats" && sub_group == "Perf Counters" {
+        classify_amc_bw(name).unwrap_or(ChanKind::Skip)
     } else if group == "SoC Stats" && sub_group == "Device States" {
         classify_soc_device(name).unwrap_or(ChanKind::Skip)
     } else {
@@ -761,6 +772,8 @@ struct PowerDelta {
     media_dec_all: f64,
     have_mem_bw: bool,
     mem_bw_gbs: f64,
+    have_amc_mem_bw: bool,
+    amc_mem_bw_bytes: f64,
 }
 
 /// Residency-weighted mean frequency in MHz from active DVFS states. When
@@ -822,6 +835,12 @@ fn power_delta(r: &d::IOReport, items: &[CFTypeRef], slots: &mut Vec<ChanSlot>, 
             ChanKind::Dram => {
                 out.dram_j += j();
                 out.have_dram_energy = true;
+            }
+            ChanKind::AmcMemBw => {
+                // SAFETY: `AMC Stats` / `Perf Counters` `DCS` is a simple integer byte counter.
+                let v = unsafe { (r.simple_get_integer_value)(it, 0) };
+                out.amc_mem_bw_bytes += v.max(0) as f64;
+                out.have_amc_mem_bw = true;
             }
             ChanKind::GpuPh
             | ChanKind::CpuDvfsE
@@ -1306,6 +1325,8 @@ pub struct Mac {
     smc_gpu_temp: Vec<(u32, [u32; 2])>,
     hid_has_mtr: [bool; 2],
     agx: io_object_t,
+    /// Apple Silicon GPU core count from `AGXAccelerator` `gpu-core-count`, when exposed.
+    gpu_cores: Option<u32>,
     /// Generic `IOAccelerator` GPUs (Intel Mac / eGPU fallback when Apple
     /// Silicon `IOReport` and `AGXAccelerator` are absent).
     ioacc_gpus: Vec<IoAccGpu>,
@@ -1579,6 +1600,7 @@ impl Mac {
             smc_gpu_temp: Vec::new(),
             hid_has_mtr: [false; 2],
             agx: 0,
+            gpu_cores: None,
             ioacc_gpus: Vec::new(),
             gmem_ns: 0,
             gmem_last: None,
@@ -1709,6 +1731,10 @@ impl Mac {
         m.init_fans(reg);
         // SAFETY: literal class name; the matching dictionary is consumed by the call.
         m.agx = unsafe { d::IOServiceGetMatchingService(0, d::IOServiceMatching(c"AGXAccelerator".as_ptr())) };
+        if m.agx != 0 {
+            let k_gc = d::cfstr("gpu-core-count");
+            m.gpu_cores = d::io_property(m.agx, &k_gc).and_then(|p| d::to_i64(p.ptr())).filter(|&c| c > 0 && c <= 256).map(|c| c as u32);
+        }
         if m.ior.is_none() && m.agx == 0 {
             m.init_ioacc_gpus(reg);
         }
@@ -1763,8 +1789,13 @@ impl Mac {
 
     fn init_ioreport(&self, dvfs: DvfsTables) -> Option<Ior> {
         let r = d::IOReport::load()?;
-        let mut groups: Vec<(&str, Option<&str>)> =
-            vec![("Energy Model", None), ("GPU Stats", Some("GPU Performance States")), ("SoC Stats", Some("Device States")), ("PMP", Some("DCS BW"))];
+        let mut groups: Vec<(&str, Option<&str>)> = vec![
+            ("Energy Model", None),
+            ("GPU Stats", Some("GPU Performance States")),
+            ("SoC Stats", Some("Device States")),
+            ("AMC Stats", Some("Perf Counters")),
+            ("PMP", Some("DCS BW")),
+        ];
         if !dvfs.ecpu.is_empty() || !dvfs.pcpu.is_empty() {
             groups.push(("CPU Stats", Some("CPU Complex Performance States")));
             if self.n_s > 0 && !dvfs.pcpu.is_empty() {
@@ -1791,18 +1822,24 @@ impl Mac {
         // Detect whether Energy Model exposes CPU / GPU / ANE energy directly (M1–M5).
         // On M6 (`pmgr2,arch`), Energy Model omits CPU Energy and ANE; only then
         // merge `PMP` / `Energy` histograms and enable `macos-helper` `R` polling.
-        let (mut has_em_cpu, mut has_em_gpu, mut has_em_ane) = (false, false, false);
+        let (mut has_em_cpu, mut has_em_gpu, mut has_em_ane, mut has_amc_bw) = (false, false, false, false);
         let (mut gbuf, mut sgbuf, mut nbuf) = ([0u8; 256], [0u8; 256], [0u8; 256]);
         let arr0 = d::dict_get(all.ptr(), &self.k.channels);
         if !arr0.is_null() {
             d::for_each_array_item(arr0, |it| {
                 // SAFETY: it is an IOReport channel dictionary; Get rule (borrowed).
                 let grp = d::to_str(unsafe { (r.channel_get_group)(it) }, &mut gbuf);
+                // SAFETY: as above.
+                let sgrp = d::to_str(unsafe { (r.channel_get_sub_group)(it) }, &mut sgbuf);
+                // SAFETY: as above.
+                let name = d::to_str(unsafe { (r.channel_get_channel_name)(it) }, &mut nbuf);
+                if grp == "AMC Stats" && sgrp == "Perf Counters" && classify_amc_bw(name).is_some() {
+                    has_amc_bw = true;
+                    return;
+                }
                 if grp != "Energy Model" {
                     return;
                 }
-                // SAFETY: as above.
-                let name = d::to_str(unsafe { (r.channel_get_channel_name)(it) }, &mut nbuf);
                 if name == "CPU Energy" {
                     has_em_cpu = true;
                 } else if name == "GPU Energy" || name == "GPU0" {
@@ -1842,6 +1879,7 @@ impl Mac {
                     ChanKind::Skip => false,
                     ChanKind::PmpCpu => want_pmp_cpu,
                     ChanKind::PmpGpu => want_pmp_gpu,
+                    ChanKind::PmpMemBw => !has_amc_bw,
                     ChanKind::CpuDvfsS | ChanKind::CpuDvfsM => self.n_s > 0,
                     _ => true,
                 };
@@ -1853,7 +1891,7 @@ impl Mac {
                         ChanKind::AneDev => has_ane_dev = true,
                         ChanKind::MediaEnc => has_media_enc = true,
                         ChanKind::MediaDec => has_media_dec = true,
-                        ChanKind::PmpMemBw => has_mem_bw = true,
+                        ChanKind::PmpMemBw | ChanKind::AmcMemBw => has_mem_bw = true,
                         _ => {}
                     }
                     // SAFETY: keep is a mutable CFArray retaining its values.
@@ -2582,7 +2620,13 @@ impl Mac {
         self.ane_u_last = (p.ane_all > 0.0).then(|| (100.0 * p.ane_busy / p.ane_all).clamp(0.0, 100.0));
         self.media_enc_last = (p.media_enc_all > 0.0).then(|| (100.0 * p.media_enc_busy / p.media_enc_all).clamp(0.0, 100.0));
         self.media_dec_last = (p.media_dec_all > 0.0).then(|| (100.0 * p.media_dec_busy / p.media_dec_all).clamp(0.0, 100.0));
-        self.mem_bw_last = p.have_mem_bw.then_some(p.mem_bw_gbs);
+        self.mem_bw_last = if p.have_amc_mem_bw && dt > 0.0 {
+            Some(p.amc_mem_bw_bytes / (1e9 * dt))
+        } else if p.have_mem_bw {
+            Some(p.mem_bw_gbs)
+        } else {
+            None
+        };
     }
 
     /// SMC power keys (as macmon reads them): PSTR = whole-system power,
@@ -2872,14 +2916,27 @@ impl Mac {
         }
         // no max: the SMC publishes no temperature limit (no Tjmax key on
         // Apple Silicon; an Intel Mac's is in an MSR that needs root)
+        let mut have_smc_gpu = false;
         for k in &self.smc_list {
             let v = k.value.filter(|x| smc_plausible(k.kind, *x));
+            if k.group == "gpu" && v.is_some() {
+                have_smc_gpu = true;
+            }
             write_row(out, k.group, &k.label, k.unit, v, None);
+        }
+        // When Apple Silicon GPU SMC diodes (`Tg0*`) are power-gated at idle
+        // (~0–9.2 C), surface the IOHID GPU fallback temperature so the `gpu`
+        // group stays populated in `⁷sensors`.
+        if !have_smc_gpu && let Some(t) = self.temp_last[1] {
+            write_row(out, "gpu", "GPU Die", "C", Some(t), None);
         }
         if !self.has_batt
             && let Some(loss) = self.psu_loss_last
         {
             write_row(out, "power", "Internal PSU Loss", "W", Some(loss), None);
+        }
+        if let Some(mode) = d::read_power_mode(!self.has_batt || self.ac_last.unwrap_or(1) != 0) {
+            crate::sensors::write_text(out, "power", "Power Mode", mode);
         }
         for k in 0..self.fan_ids.len() {
             write_row(out, "fans", &format!("Fan {}", k + 1), "rpm", self.fan_last[k], self.fan_max[k]);
@@ -3045,19 +3102,34 @@ impl Mac {
         }
     }
 
-    fn read_corewlan_wifi(&mut self) -> Option<crate::macos_helper::WifiInfo> {
+    fn read_corewlan_wifi(&mut self) -> Option<(crate::macos_helper::WifiInfo, i32)> {
         if !self.cw_tried {
             self.cw_tried = true;
             self.cw = d::CoreWlan::load();
         }
-        let (power_on, associated, rssi, noise, tx_rate) = self.cw?.read_phy()?;
-        parse_corewlan_phy(power_on, associated, rssi, noise, tx_rate)
+        let phy = self.cw?.read_phy()?;
+        let ch_num = if phy.power_on && phy.associated && phy.channel_num > 0 { phy.channel_num as i32 } else { 0 };
+        let w = parse_corewlan_phy(phy, self.wifi.latest_cca(ch_num))?;
+        Some((w, ch_num))
     }
 
     fn read_wifi_slow(&mut self, reg: &mut Registry) {
         let helper_w = self.wifi.latest();
-        let need_fallback = helper_w.as_ref().is_none_or(|w| w.rssi.is_none() || w.noise.is_none() || w.tx_rate.is_none());
-        let cw_w = if need_fallback { self.read_corewlan_wifi() } else { None };
+        let need_fallback =
+            helper_w.as_ref().is_none_or(|w| w.rssi.is_none() || w.noise.is_none() || w.tx_rate.is_none() || w.cca.is_none() || w.channel.is_empty());
+        let (cw_w, cw_ch) = if need_fallback {
+            match self.read_corewlan_wifi() {
+                Some((w, ch)) => (Some(w), ch),
+                None => (None, 0),
+            }
+        } else {
+            (None, 0)
+        };
+        if helper_w.as_ref().is_some_and(|w| w.cca.is_some()) {
+            self.wifi.set_cca_channel(0);
+        } else if need_fallback {
+            self.wifi.set_cca_channel(cw_ch);
+        }
         let Some(w) = resolve_wifi(helper_w.as_ref(), cw_w.as_ref()) else {
             self.wifi_last = [None; 3];
             self.wifi_cca_last = None;
@@ -3189,7 +3261,14 @@ impl Mac {
             let _ = writeln!(out, "boot={}", bt.tv_sec);
         }
         if self.ior.is_some() {
-            let _ = writeln!(out, "gpu.m0={} GPU\ngpu_series.m0=apple,m0.u,m0.mem,m0.memt,p.gpu,m0.t", self.cpu_name);
+            match self.gpu_cores {
+                Some(c) => {
+                    let _ = writeln!(out, "gpu.m0={} GPU ({c}-core)\ngpu_series.m0=apple,m0.u,m0.mem,m0.memt,p.gpu,m0.t", self.cpu_name);
+                }
+                None => {
+                    let _ = writeln!(out, "gpu.m0={} GPU\ngpu_series.m0=apple,m0.u,m0.mem,m0.memt,p.gpu,m0.t", self.cpu_name);
+                }
+            }
         } else {
             for (i, g) in self.ioacc_gpus.iter().enumerate() {
                 format_ioacc_gpu_info(i, &g.name, g.vendor, out);
@@ -3224,6 +3303,9 @@ impl Mac {
         }
         if self.wifi.is_active() || self.helper_power.is_active() || crate::macos_helper::probe_default() {
             out.push_str("helper=1\n");
+        }
+        if self.wifi.is_stale() {
+            let _ = writeln!(out, "note.helper=stale (update {})", crate::service::HELPER_BIN);
         }
     }
 
@@ -3320,21 +3402,25 @@ fn desktop_wall_watts(dc_w: f64, has_batt: bool, psu_loss_w: Option<f64>) -> f64
 
 /// Convert raw CoreWLAN `CWInterface` readings into a `WifiInfo`. Returns
 /// `None` when Wi-Fi is off, unassociated, or has no valid PHY readings.
-fn parse_corewlan_phy(power_on: bool, associated: bool, rssi: isize, noise: isize, tx_rate: f64) -> Option<crate::macos_helper::WifiInfo> {
-    if !power_on || !associated {
+/// Convert raw CoreWLAN `CWInterface` + `CWChannel` PHY readings (plus optional
+/// background IOReport CCA %) into `WifiInfo`.
+fn parse_corewlan_phy(phy: d::CoreWlanPhy, fallback_cca: Option<i32>) -> Option<crate::macos_helper::WifiInfo> {
+    if !phy.power_on || !phy.associated {
         return None;
     }
-    let rssi = (-128..0).contains(&rssi).then_some(rssi as i32);
-    let noise = (-128..0).contains(&noise).then_some(noise as i32);
-    let tx_rate = (tx_rate.is_finite() && tx_rate > 0.0).then_some(tx_rate);
+    let rssi = (-128..0).contains(&phy.rssi).then_some(phy.rssi as i32);
+    let noise = (-128..0).contains(&phy.noise).then_some(phy.noise as i32);
+    let tx_rate = (phy.tx_rate.is_finite() && phy.tx_rate > 0.0).then_some(phy.tx_rate);
     if rssi.is_none() && noise.is_none() && tx_rate.is_none() {
         return None;
     }
-    Some(crate::macos_helper::WifiInfo { rssi, noise, tx_rate, ..Default::default() })
+    let cca = fallback_cca.filter(|&c| (0..=100).contains(&c));
+    let channel = d::format_corewlan_channel(phy.channel_num, phy.channel_band, phy.channel_width, phy.phy_mode);
+    Some(crate::macos_helper::WifiInfo { rssi, noise, tx_rate, cca, channel })
 }
 
 /// Merge Wi-Fi PHY readings with `macos-helper` taking precedence over the
-/// unprivileged CoreWLAN fallback on every field the helper provides.
+/// unprivileged CoreWLAN + IOReport fallback on every field the helper provides.
 fn resolve_wifi(helper: Option<&crate::macos_helper::WifiInfo>, fallback: Option<&crate::macos_helper::WifiInfo>) -> Option<crate::macos_helper::WifiInfo> {
     let rssi = helper.and_then(|h| h.rssi).or_else(|| fallback.and_then(|f| f.rssi));
     let noise = helper.and_then(|h| h.noise).or_else(|| fallback.and_then(|f| f.noise));
@@ -3342,13 +3428,12 @@ fn resolve_wifi(helper: Option<&crate::macos_helper::WifiInfo>, fallback: Option
     if rssi.is_none() && noise.is_none() && tx_rate.is_none() {
         return None;
     }
-    Some(crate::macos_helper::WifiInfo {
-        rssi,
-        noise,
-        tx_rate,
-        cca: helper.and_then(|h| h.cca),
-        channel: helper.map(|h| h.channel.clone()).unwrap_or_default(),
-    })
+    let cca = helper.and_then(|h| h.cca).or_else(|| fallback.and_then(|f| f.cca));
+    let channel = helper
+        .and_then(|h| (!h.channel.is_empty()).then(|| h.channel.clone()))
+        .or_else(|| fallback.and_then(|f| (!f.channel.is_empty()).then(|| f.channel.clone())))
+        .unwrap_or_default();
+    Some(crate::macos_helper::WifiInfo { rssi, noise, tx_rate, cca, channel })
 }
 
 #[cfg(test)]
@@ -3842,7 +3927,10 @@ mod tests {
         assert_eq!(classify_channel("PMP", "Energy", "AGX"), PmpGpu);
         assert_eq!(classify_channel("PMP", "Energy", "AGX SRAM"), PmpGpu);
         assert_eq!(classify_channel("PMP", "DCS BW", "AMCC RD+WR"), PmpMemBw);
+        assert_eq!(classify_channel("PMP", "DCS BW", "RD+WR"), PmpMemBw);
         assert_eq!(classify_channel("PMP", "DCS BW", "AMCC RD"), Skip);
+        assert_eq!(classify_channel("AMC Stats", "Perf Counters", "DCS"), AmcMemBw);
+        assert_eq!(classify_channel("AMC Stats", "Perf Counters", "DCS RD"), Skip);
         assert_eq!(classify_channel("PMP", "SOC Floor", "EACC0"), Skip);
         assert_eq!(classify_channel("PMP", "AF BW", "AGX RD"), Skip);
         assert_eq!(classify_channel("SoC Stats", "Device States", "ANE0_SYS"), AneDev);
@@ -3964,6 +4052,11 @@ mod tests {
                         }
                     }
                 }
+            } else if grp == "AMC Stats" && sgrp == "Perf Counters" && classify_amc_bw(&name).is_some() {
+                // SAFETY: `DCS` is a simple integer byte counter.
+                let v = unsafe { (r.simple_get_integer_value)(it, 0) };
+                o.amc_mem_bw_bytes += v.max(0) as f64;
+                o.have_amc_mem_bw = true;
             } else if grp == "PMP"
                 && (sgrp == "Energy" || sgrp == "DCS BW")
                 && let Some(kind) = if sgrp == "Energy" { classify_pmp_energy(&name) } else { classify_pmp_bw(&name) }
@@ -4303,34 +4396,48 @@ mod tests {
     #[test]
     fn corewlan_phy_and_helper_precedence() {
         use crate::macos_helper::WifiInfo;
+        let mk = |power_on, associated, rssi, noise, tx_rate, channel_num, channel_band, channel_width, phy_mode| d::CoreWlanPhy {
+            power_on,
+            associated,
+            rssi,
+            noise,
+            tx_rate,
+            channel_num,
+            channel_band,
+            channel_width,
+            phy_mode,
+        };
 
         // Off or unassociated -> None
-        assert_eq!(parse_corewlan_phy(false, true, -55, -90, 866.0), None);
-        assert_eq!(parse_corewlan_phy(true, false, -55, -90, 866.0), None);
+        assert_eq!(parse_corewlan_phy(mk(false, true, -55, -90, 866.0, 153, 2, 3, 6), None), None);
+        assert_eq!(parse_corewlan_phy(mk(true, false, -55, -90, 866.0, 153, 2, 3, 6), None), None);
         // Associated with all zeros / invalid readings -> None
-        assert_eq!(parse_corewlan_phy(true, true, 0, 0, 0.0), None);
-        assert_eq!(parse_corewlan_phy(true, true, 5, 0, f64::NAN), None);
+        assert_eq!(parse_corewlan_phy(mk(true, true, 0, 0, 0.0, 0, 0, 0, 0), None), None);
+        assert_eq!(parse_corewlan_phy(mk(true, true, 5, 0, f64::NAN, 0, 0, 0, 0), None), None);
 
-        // Valid associated reading
-        let cw = parse_corewlan_phy(true, true, -59, -87, 576.0).expect("corewlan");
+        // Valid associated reading with channel + PHY mode + IOReport CCA fallback
+        let cw = parse_corewlan_phy(mk(true, true, -59, -87, 576.0, 153, 2, 3, 6), Some(19)).expect("corewlan");
         assert_eq!(cw.rssi, Some(-59));
         assert_eq!(cw.noise, Some(-87));
         assert_eq!(cw.tx_rate, Some(576.0));
+        assert_eq!(cw.cca, Some(19));
+        assert_eq!(cw.channel, "5g153/80 ax");
 
         // Helper takes strict precedence over CoreWLAN when active
         let helper = WifiInfo { rssi: Some(-52), noise: Some(-91), tx_rate: Some(1200.0), cca: Some(12), channel: "36 (5GHz, 80MHz)".into() };
         let resolved = resolve_wifi(Some(&helper), Some(&cw)).expect("helper wins");
         assert_eq!(resolved, helper);
 
-        // Partial helper fills missing fields from CoreWLAN
-        let partial = WifiInfo { rssi: Some(-53), noise: None, tx_rate: None, cca: Some(8), channel: "149".into() };
+        // Partial helper fills missing fields (including channel & cca) from CoreWLAN/IOReport
+        let partial = WifiInfo { rssi: Some(-53), noise: None, tx_rate: None, cca: None, channel: String::new() };
         let merged = resolve_wifi(Some(&partial), Some(&cw)).expect("merged");
         assert_eq!(merged.rssi, Some(-53));
         assert_eq!(merged.noise, Some(-87));
         assert_eq!(merged.tx_rate, Some(576.0));
-        assert_eq!(merged.cca, Some(8));
+        assert_eq!(merged.cca, Some(19));
+        assert_eq!(merged.channel, "5g153/80 ax");
 
-        // Without helper (None or empty), CoreWLAN supplies PHY metrics
+        // Without helper (None or empty), CoreWLAN supplies PHY + channel + CCA
         assert_eq!(resolve_wifi(None, Some(&cw)), Some(cw.clone()));
         assert_eq!(resolve_wifi(Some(&WifiInfo::default()), Some(&cw)), Some(cw));
 
@@ -4340,8 +4447,8 @@ mod tests {
 
         // Live CoreWLAN dynamic lookup on macOS should load cleanly without sudo
         let loaded = d::CoreWlan::load().expect("CoreWLAN framework loads on macOS");
-        if let Some((power_on, associated, rssi, noise, tx_rate)) = loaded.read_phy()
-            && let Some(w) = parse_corewlan_phy(power_on, associated, rssi, noise, tx_rate)
+        if let Some(phy) = loaded.read_phy()
+            && let Some(w) = parse_corewlan_phy(phy, None)
         {
             if let Some(r) = w.rssi {
                 assert!((-128..0).contains(&r), "plausible rssi: {r}");
@@ -4398,10 +4505,14 @@ mod tests {
         assert_eq!(classify_cpu_core_dvfs("EACC_ECPU0"), None);
         assert_eq!(classify_cpu_core_dvfs("PACC0_CPM"), None);
 
-        // PMP DCS BW histogram labels
+        // PMP DCS BW histogram labels & AMC Stats exact byte counter
         assert_eq!(classify_pmp_bw("AMCC RD+WR"), Some(ChanKind::PmpMemBw));
+        assert_eq!(classify_pmp_bw("RD+WR"), Some(ChanKind::PmpMemBw));
         assert_eq!(classify_pmp_bw("DIE_0_AMCC RD+WR"), Some(ChanKind::PmpMemBw));
         assert_eq!(classify_pmp_bw("AMCC RD"), None);
+        assert_eq!(classify_amc_bw("DCS"), Some(ChanKind::AmcMemBw));
+        assert_eq!(classify_amc_bw("DIE_0_DCS"), Some(ChanKind::AmcMemBw));
+        assert_eq!(classify_amc_bw("DCS RD"), None);
         assert_eq!(parse_pmp_bucket_gbs("   4GB/s"), Some(4.0));
         assert_eq!(parse_pmp_bucket_gbs(" 100GB/s"), Some(100.0));
         assert_eq!(parse_pmp_bucket_gbs("12W"), None);

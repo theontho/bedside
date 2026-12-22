@@ -800,6 +800,19 @@ pub fn helper(data: &[u8]) {
         crate::listening::format_helper(&mut s, &socks, unreadable);
         Some(s + "\n")
     });
+    written_twice("inspect", data, |d| {
+        let info = h::parse_inspect_response(&parsed(d))?;
+        let mut s = String::new();
+        h::format_inspect(&mut s, &info);
+        Some(s + "\n")
+    });
+    written_twice("threads", data, |d| {
+        let rows = h::parse_threads_response(&parsed(d))?;
+        let mut s = String::new();
+        rows.iter().for_each(|r| h::format_thread_row(&mut s, r));
+        Some(s + "\n")
+    });
+    let _ = h::parse_env_all_response(&parsed(data));
     for line in parsed(data).lines() {
         if let Some(rest) = line.strip_prefix("M ") {
             let (_, pids) = h::parse_meta_request(rest);

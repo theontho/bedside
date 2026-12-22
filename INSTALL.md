@@ -466,11 +466,14 @@ changes on the Pi itself:
 Without root, macOS restricts `proc_pid_rusage` and `KERN_PROCARGS2` to the
 daemon user's own processes (hiding system daemons like `WindowServer` and
 `kernel_task`), and hides other users' sockets from `bedside ports`.
-Wi-Fi PHY metrics (`wifi.rssi`, `wifi.noise`, `wifi.rate`) work without
-root via CoreWLAN, and when the helper is installed it also supplies them
-via `/usr/bin/wdutil info`. Through the helper, `bedside` sees every
-user's processes and listening sockets (a helper of another version is not
-used, and the daemon logs that once).
+Wi-Fi PHY metrics (`wifi.rssi`, `wifi.noise`, `wifi.rate`, `wifi.channel`,
+and `wifi.cca`) work without root via CoreWLAN and IOReport, and when the
+helper is installed it also supplies them via `/usr/bin/wdutil info`.
+Through the helper, `bedside` sees every user's processes (including
+`Enter` detail counters and `O` → `t` threads), kernel TCP stats, and
+listening sockets (a helper of another version is not used, and an older
+helper missing newer capabilities is flagged in `bedside status` and the
+daemon log).
 
 `bedside macos-helper` is an optional, narrow, read-only LaunchDaemon
 listening on `/var/run/bedside-helper.sock` (mode `0600`, for your user
@@ -492,9 +495,10 @@ updated (`/var/log/bedside-helper.log` says why): `sudo launchctl bootout
 system/com.theontho.bedside-helper`, then the steps above. `bedside service
 helper-plist` prints the steps too, and how to uninstall it.
 
-The helper does not read environment variables (`bedside ports --env`)
-unless the plist is made with `service helper-plist --allow-env`: it would
-then read those of your own processes for any program that runs as you.
+The helper does not read environment variables (`bedside ports --env` and
+`O` → `e` on your own processes in the TUI) unless the plist is made with
+`service helper-plist --allow-env`: it would then read those of your own
+processes for any program that runs as you.
 
 When the helper is not installed or stopped, `bedside daemon` silently falls
 back to its unprivileged macOS collectors (including CoreWLAN for Wi-Fi

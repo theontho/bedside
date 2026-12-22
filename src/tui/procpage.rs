@@ -25,6 +25,9 @@ pub(crate) struct View {
     name: String,
     /// when the process started: a pid used again is another process
     start: u64,
+    /// true for the user's own process (threads, files, and env); false on
+    /// macOS when opened via `macos-helper` for another user's threads only.
+    own_only: bool,
     page: Page,
     /// the page's lines, or why there are none
     lines: Result<Vec<String>, String>,
@@ -34,24 +37,54 @@ pub(crate) struct View {
 impl View {
     /// The threads of `pid`; Err: not a process the page is for.
     pub fn open(pid: i32, name: &str) -> Result<View, String> {
-        let start = own_start(pid)?;
-        let mut v = View { pid, name: name.into(), start, page: Page::Threads, lines: Ok(Vec::new()), scroll: ListScroll::default() };
-        v.read(Page::Threads);
-        Ok(v)
+        match own_start(pid) {
+            Ok(start) => {
+                let mut v = View { pid, name: name.into(), start, own_only: true, page: Page::Threads, lines: Ok(Vec::new()), scroll: ListScroll::default() };
+                v.read(Page::Threads);
+                Ok(v)
+            }
+            #[cfg(target_os = "macos")]
+            Err(e) if e == NOT_OWN => {
+                let start = mac::any_start(pid)?;
+                let rows = mac::helper_threads(pid).ok_or(e)?;
+                if mac::any_start(pid).ok() != Some(start) {
+                    return Err(GONE.into());
+                }
+                Ok(View { pid, name: name.into(), start, own_only: false, page: Page::Threads, lines: Ok(rows), scroll: ListScroll::default() })
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn read(&mut self, page: Page) {
         self.page = page;
         self.scroll = ListScroll::default();
+        let check = |own: bool, pid: i32| -> Result<u64, String> {
+            #[cfg(target_os = "macos")]
+            if !own {
+                return mac::any_start(pid);
+            }
+            let _ = own;
+            own_start(pid)
+        };
         let same = |r: Result<u64, String>| r.and_then(|s| if s == self.start { Ok(()) } else { Err(GONE.to_string()) });
-        self.lines = same(own_start(self.pid))
-            .and_then(|()| match page {
-                Page::Threads => threads(self.pid),
-                Page::Files => files(self.pid),
-                Page::Env => env(self.pid),
+        self.lines = same(check(self.own_only, self.pid))
+            .and_then(|()| {
+                #[cfg(target_os = "macos")]
+                if !self.own_only {
+                    return match page {
+                        Page::Threads => mac::helper_threads(self.pid).ok_or_else(|| UNREADABLE.to_string()),
+                        Page::Files | Page::Env => Err(NOT_OWN.to_string()),
+                    };
+                }
+                match page {
+                    Page::Threads => threads(self.pid),
+                    Page::Files => files(self.pid),
+                    Page::Env => env(self.pid),
+                }
             })
             // still the same process after it was read
-            .and_then(|l| same(own_start(self.pid)).map(|()| l));
+            .and_then(|l| same(check(self.own_only, self.pid)).map(|()| l));
     }
 
     /// A key on the page; true when it did something.
@@ -395,10 +428,27 @@ mod mac {
     const THREAD_BY_ID: i32 = 15;
     const LIST_THREAD_IDS: i32 = 28;
     const FD_VNODE_PATH: i32 = 2;
+    const FD_SOCKET_INFO: i32 = 3;
     /// struct vnode_fdinfowithpath: proc_fileinfo (24), vnode_info (152),
     /// the path (1024)
     const VNODE_PATH_SIZE: usize = 1200;
     const VNODE_PATH_AT: usize = 176;
+    /// sizeof(struct socket_fdinfo) and offsets from `<sys/proc_info.h>` (arm64/x86_64).
+    pub(super) const SFI_SIZE: usize = 792;
+    pub(super) const SOI_PROTOCOL: usize = 180;
+    pub(super) const SOI_KIND: usize = 256;
+    pub(super) const INSI_FPORT: usize = 264;
+    pub(super) const INSI_LPORT: usize = 268;
+    pub(super) const INSI_VFLAG: usize = 288;
+    pub(super) const INSI_FADDR: usize = 296;
+    pub(super) const INSI_LADDR: usize = 312;
+    pub(super) const TCPSI_STATE: usize = 344;
+    pub(super) const UNSI_ADDR_PATH: usize = 282;
+    pub(super) const UNSI_CADDR_PATH: usize = 537;
+    pub(super) const SOCKINFO_IN: i32 = 1;
+    pub(super) const SOCKINFO_TCP: i32 = 2;
+    pub(super) const SOCKINFO_UN: i32 = 3;
+    pub(super) const INI_IPV6: u8 = 2;
 
     unsafe extern "C" {
         fn proc_pidfdinfo(pid: i32, fd: i32, flavor: i32, buf: *mut libc::c_void, size: i32) -> i32;
@@ -410,6 +460,84 @@ mod mac {
         // SAFETY: buf is writable for `size` bytes, and the callers' types
         // (integers) take any of them.
         unsafe { proc_pidinfo(pid, flavor, arg, buf.as_mut_ptr().cast(), size) }.max(0) as usize
+    }
+
+    pub fn any_start(pid: i32) -> Result<u64, String> {
+        Ok(crate::procs::kinfo(pid).ok_or(GONE)?.start_ms as u64)
+    }
+
+    pub fn helper_threads(pid: i32) -> Option<Vec<String>> {
+        let rows = crate::macos_helper::pid_threads(pid)?;
+        if rows.is_empty() {
+            return None;
+        }
+        Some(rows.into_iter().map(|r| thread_line(r.tid, &r.state, r.cpu_ns as f64 / 1e9, &r.name)).collect())
+    }
+
+    /// Format a `struct socket_fdinfo` (`PROC_PIDFDSOCKETINFO`) into a concise
+    /// human-readable endpoint description (`tcp ...`, `udp ...`, `unix ...`).
+    pub(super) fn decode_socket_fd(b: &[u8]) -> Option<String> {
+        use std::net::IpAddr;
+        if b.len() < SFI_SIZE {
+            return None;
+        }
+        let i32_at = |at: usize| i32::from_ne_bytes(b[at..at + 4].try_into().unwrap_or_default());
+        let addr_at = |at: usize, ipv6: bool| -> Option<IpAddr> {
+            let raw: [u8; 16] = b[at..at + 16].try_into().ok()?;
+            if ipv6 { Some(IpAddr::from(raw)) } else { Some(IpAddr::from(<[u8; 4]>::try_from(&raw[12..16]).ok()?)) }
+        };
+        let fmt_ep = |a: IpAddr, port: u16| match a {
+            IpAddr::V4(v4) => format!("{v4}:{port}"),
+            IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+        };
+        match i32_at(SOI_KIND) {
+            SOCKINFO_TCP => {
+                let ipv6 = b[INSI_VFLAG] & INI_IPV6 != 0;
+                let lport = u16::from_be(i32_at(INSI_LPORT) as u16);
+                let fport = u16::from_be(i32_at(INSI_FPORT) as u16);
+                let laddr = addr_at(INSI_LADDR, ipv6)?;
+                let st = match i32_at(TCPSI_STATE) {
+                    0 => "CLOSED",
+                    1 => "LISTEN",
+                    2 => "SYN_SENT",
+                    3 => "SYN_RECV",
+                    4 => "ESTABLISHED",
+                    5 => "CLOSE_WAIT",
+                    6 => "FIN_WAIT_1",
+                    7 => "CLOSING",
+                    8 => "LAST_ACK",
+                    9 => "FIN_WAIT_2",
+                    10 => "TIME_WAIT",
+                    _ => "",
+                };
+                let lep = fmt_ep(laddr, lport);
+                if fport == 0 {
+                    Some(if st.is_empty() { format!("tcp {lep}") } else { format!("tcp {lep} ({st})") })
+                } else {
+                    let fep = fmt_ep(addr_at(INSI_FADDR, ipv6)?, fport);
+                    Some(if st.is_empty() { format!("tcp {lep} -> {fep}") } else { format!("tcp {lep} -> {fep} ({st})") })
+                }
+            }
+            SOCKINFO_IN if i32_at(SOI_PROTOCOL) == libc::IPPROTO_UDP => {
+                let ipv6 = b[INSI_VFLAG] & INI_IPV6 != 0;
+                let lport = u16::from_be(i32_at(INSI_LPORT) as u16);
+                let fport = u16::from_be(i32_at(INSI_FPORT) as u16);
+                let lep = fmt_ep(addr_at(INSI_LADDR, ipv6)?, lport);
+                if fport == 0 { Some(format!("udp {lep}")) } else { Some(format!("udp {lep} -> {}", fmt_ep(addr_at(INSI_FADDR, ipv6)?, fport))) }
+            }
+            SOCKINFO_UN => {
+                let cstr = |off: usize| -> Option<String> {
+                    let end = (off + 104).min(b.len());
+                    let s = b[off..end].split(|&c| c == 0).next().unwrap_or_default();
+                    (!s.is_empty()).then(|| String::from_utf8_lossy(s).into_owned())
+                };
+                match cstr(UNSI_ADDR_PATH).or_else(|| cstr(UNSI_CADDR_PATH)) {
+                    Some(path) => Some(format!("unix {path}")),
+                    None => Some("unix socket".into()),
+                }
+            }
+            _ => None,
+        }
     }
 
     pub fn own_start(pid: i32) -> Result<u64, String> {
@@ -479,7 +607,17 @@ mod mac {
                 }
                 "file"
             }
-            2 => "socket",
+            2 => {
+                let mut sfi = [0u8; SFI_SIZE];
+                // SAFETY: sfi holds SFI_SIZE bytes matching struct socket_fdinfo.
+                let n = unsafe { proc_pidfdinfo(pid, fd, FD_SOCKET_INFO, sfi.as_mut_ptr().cast(), SFI_SIZE as i32) };
+                if n as usize == SFI_SIZE
+                    && let Some(desc) = decode_socket_fd(&sfi)
+                {
+                    return desc;
+                }
+                "socket"
+            }
             3 => "shared memory",
             4 => "semaphore",
             5 => "kqueue",
@@ -497,7 +635,13 @@ mod mac {
         // SAFETY: buf holds len bytes; mib has 3 entries.
         let rc = unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) };
         let v = if rc == 0 { env_lines(crate::procs::procargs2_env(&buf[..len])) } else { Vec::new() };
-        if v.is_empty() { Err("macOS gives a process's environment to root only".into()) } else { Ok(v) }
+        if !v.is_empty() {
+            return Ok(v);
+        }
+        if let Some(res) = crate::macos_helper::pid_env_all(pid) {
+            return res;
+        }
+        Err("macOS gives a process's environment to root only".into())
     }
 }
 
@@ -527,9 +671,62 @@ mod tests {
         assert_eq!(v.lines.as_ref().unwrap_err(), GONE);
         // SAFETY: geteuid cannot fail.
         if unsafe { libc::geteuid() } != 0 {
-            assert_eq!(View::open(1, "init").err().as_deref(), Some(NOT_OWN));
+            match View::open(1, "init") {
+                Err(e) => assert_eq!(e, NOT_OWN),
+                #[cfg(target_os = "macos")]
+                Ok(mut init_v) => {
+                    // When the updated root helper is active, threads of PID 1 are readable
+                    // while files and environment remain restricted to own processes.
+                    assert!(init_v.lines.as_ref().is_ok_and(|l| !l.is_empty()));
+                    assert!(init_v.on_key(b'f'));
+                    assert_eq!(init_v.lines.as_ref().unwrap_err(), NOT_OWN);
+                    assert!(init_v.on_key(b'e'));
+                    assert_eq!(init_v.lines.as_ref().unwrap_err(), NOT_OWN);
+                }
+                #[cfg(not(target_os = "macos"))]
+                Ok(_) => panic!("expected NOT_OWN for PID 1"),
+            }
         }
         assert_eq!(View::open(i32::MAX, "none").err().as_deref(), Some(GONE));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_socket_fd_decodes_tcp_udp_and_unix() {
+        let put_i32 = |b: &mut [u8], at: usize, v: i32| b[at..at + 4].copy_from_slice(&v.to_ne_bytes());
+
+        // TCP IPv4 LISTEN on 127.0.0.1:8080
+        let mut b = [0u8; mac::SFI_SIZE];
+        put_i32(&mut b, mac::SOI_KIND, mac::SOCKINFO_TCP);
+        put_i32(&mut b, mac::TCPSI_STATE, 1);
+        put_i32(&mut b, mac::INSI_LPORT, i32::from(8080u16.to_be()));
+        b[mac::INSI_LADDR + 12..mac::INSI_LADDR + 16].copy_from_slice(&[127, 0, 0, 1]);
+        assert_eq!(mac::decode_socket_fd(&b).as_deref(), Some("tcp 127.0.0.1:8080 (LISTEN)"));
+
+        // TCP IPv6 ESTABLISHED [::1]:443 -> [::1]:54321
+        let mut b6 = [0u8; mac::SFI_SIZE];
+        put_i32(&mut b6, mac::SOI_KIND, mac::SOCKINFO_TCP);
+        put_i32(&mut b6, mac::TCPSI_STATE, 4);
+        b6[mac::INSI_VFLAG] = mac::INI_IPV6;
+        put_i32(&mut b6, mac::INSI_LPORT, i32::from(443u16.to_be()));
+        put_i32(&mut b6, mac::INSI_FPORT, i32::from(54321u16.to_be()));
+        b6[mac::INSI_LADDR + 15] = 1;
+        b6[mac::INSI_FADDR + 15] = 1;
+        assert_eq!(mac::decode_socket_fd(&b6).as_deref(), Some("tcp [::1]:443 -> [::1]:54321 (ESTABLISHED)"));
+
+        // UDP bound on 0.0.0.0:5353
+        let mut bu = [0u8; mac::SFI_SIZE];
+        put_i32(&mut bu, mac::SOI_KIND, mac::SOCKINFO_IN);
+        put_i32(&mut bu, mac::SOI_PROTOCOL, libc::IPPROTO_UDP);
+        put_i32(&mut bu, mac::INSI_LPORT, i32::from(5353u16.to_be()));
+        assert_eq!(mac::decode_socket_fd(&bu).as_deref(), Some("udp 0.0.0.0:5353"));
+
+        // UNIX domain socket with path
+        let mut bx = [0u8; mac::SFI_SIZE];
+        put_i32(&mut bx, mac::SOI_KIND, mac::SOCKINFO_UN);
+        let p = b"/var/run/bedside-helper.sock";
+        bx[mac::UNSI_ADDR_PATH..mac::UNSI_ADDR_PATH + p.len()].copy_from_slice(p);
+        assert_eq!(mac::decode_socket_fd(&bx).as_deref(), Some("unix /var/run/bedside-helper.sock"));
     }
 
     /// Linux's files, from a made-up /proc.

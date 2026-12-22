@@ -126,12 +126,14 @@ every 30 s):
   on physical interfaces (`IFMIB_IFDATA`) and TCP connection/retransmit stats
   (`tcp.estab`, `tcp.retrans`, `tcp.active`, `tcp.passive`, vended via
   `macos-helper` `T` or direct `sysctl`).
-- Wi-Fi PHY stats (`wifi.rssi`, `wifi.noise`, `wifi.rate`, plus `wifi.cca`
-  and `wifi.channel` from `wdutil info`) every 10 s: read from `macos-helper`
-  when active, with an unprivileged CoreWLAN (`CWInterface` `rssiValue`,
-  `noiseMeasurement`, `transmitRate`) fallback loaded via `dlopen` /
-  Objective-C runtime when the helper is not installed (no sudo or Location
-  Services required).
+- Wi-Fi PHY stats (`wifi.rssi`, `wifi.noise`, `wifi.rate`, `wifi.cca`, and
+  `wifi.channel` including PHY generation such as `5g153/80 ax`) every 10 s:
+  read from `macos-helper` (`wdutil info`) when active, with an unprivileged
+  fallback via CoreWLAN (`CWInterface` `rssiValue`, `noiseMeasurement`,
+  `transmitRate`, `wlanChannel`, `activePHYMode`) and IOReport
+  (`Channel / CCA Last Reported`, sampled on the background poller thread) when
+  the helper is not installed or omits a field (no sudo or Location Services
+  required).
 - Every physical disk, including external drives attached later (looked
   for every 60 s); disk images are skipped; read/write throughput, busy %,
   and 30 s read/write IOPS and mean latency (`d.<d>.rio`, `.wio`, `.await`),
@@ -142,12 +144,14 @@ every 30 s):
   power when running and unprivileged `p.cpu` falls back to `PMP` / `Energy`
   histograms), GPU utilization, Apple Neural Engine active residency (`ane.u`),
   hardware video encoder/decoder residency (`media.enc`, `media.dec`), unified
-  memory bandwidth (`mem.bw` via `PMP` / `DCS BW`), and Apple Silicon CPU/GPU
+  memory bandwidth (`mem.bw` via exact `AMC Stats` / `Perf Counters` `DCS`
+  byte counters, falling back to `PMP` / `DCS BW` histograms), and Apple Silicon CPU/GPU
   clock frequencies (`cpu.mhz`, per-tier `cpu.{e,s,p}.mhz`, `m0.clk`) mapped
   from DVFS state residency via `pmgr` / `pmgr-child` `voltage-states*` tables.
-- GPU unified memory in use and allocated (`AGXAccelerator` PerformanceStatistics)
-  on Apple Silicon; on Intel Macs and eGPUs (when Apple Silicon `IOReport` and
-  `AGXAccelerator` are absent), generic `IOAccelerator` `PerformanceStatistics`
+- GPU unified memory in use and allocated (`AGXAccelerator` PerformanceStatistics,
+  plus GPU core count from `gpu-core-count` in `gpu.m0`) on Apple Silicon; on
+  Intel Macs and eGPUs (when Apple Silicon `IOReport` and `AGXAccelerator` are
+  absent), generic `IOAccelerator` `PerformanceStatistics`
   (`Device Utilization %`, `vramUsedBytes`/`inUseSystemMemory`, `VRAM,totalMB`)
   populates `g0.u`, `g0.mem`, and `g0.memt` without sudo.
 - From the SMC (no sudo): whole-system power (`PSTR`, every sample; on
@@ -170,8 +174,10 @@ every 30 s):
   battery power (`batt.w`, + charging / − discharging) and
   on laptops the power drawn from the adapter (`p.in`, 0 on battery);
   for the sensors box every SMC temperature, power, voltage and current key
-  and the battery's health, cycles, charge rate, time remaining and adapter
-  watts.
+  (falling back to IOHID GPU temperature when Apple Silicon GPU diodes are
+  power-gated at idle), the active macOS Power Mode (`Low Power`, `Automatic`,
+  `High Power` via `IOPMCopyActivePMPreferences`), and the battery's health,
+  cycles, charge rate, time remaining and adapter watts.
 
 **Windows** (every second, no administrator rights; Windows 10 or Windows
 Server 2016 and newer, which is what Rust supports):

@@ -946,7 +946,7 @@ pub fn for_each_if_mib(buf: &mut Vec<u8>, mut f: impl FnMut(IfMibEntry<'_>)) {
         // SAFETY: buf is writable for len bytes.
         let r = unsafe { libc::sysctl(mib.as_mut_ptr(), mib.len() as c_uint, buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) };
         if r == 0 {
-            for rec in buf[..len.min(buf.len())].chunks_exact(IFMIB_SIZE) {
+            for rec in buf[..len.min(buf.len())].as_chunks::<IFMIB_SIZE>().0 {
                 if let Some(e) = parse_ifmib_record(rec) {
                     f(e);
                 }
@@ -1226,6 +1226,171 @@ impl Sc {
     }
 }
 
+/// Raw PHY fields returned by CoreWLAN `CWInterface` + `CWChannel`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CoreWlanPhy {
+    pub power_on: bool,
+    pub associated: bool,
+    pub rssi: isize,
+    pub noise: isize,
+    pub tx_rate: f64,
+    pub channel_num: isize,
+    /// `CWChannelBand`: 1 = 2.4 GHz, 2 = 5 GHz, 3 = 6 GHz.
+    pub channel_band: isize,
+    /// `CWChannelWidth`: 1 = 20 MHz, 2 = 40 MHz, 3 = 80 MHz, 4 = 160 MHz, 5 = 320 MHz.
+    pub channel_width: isize,
+    /// `CWPHYMode`: 1 = 11a, 2 = 11b, 3 = 11g, 4 = 11n, 5 = 11ac, 6 = 11ax, 7 = 11be.
+    pub phy_mode: isize,
+}
+
+/// Format CoreWLAN `CWChannel` + `CWPHYMode` into the compact channel tag
+/// (e.g. `"5g153/80 ax"`, `"2g6/20"`).
+pub fn format_corewlan_channel(num: isize, band: isize, width: isize, phy_mode: isize) -> String {
+    if num <= 0 {
+        return String::new();
+    }
+    let band_pfx = match band {
+        1 => "2g",
+        2 => "5g",
+        3 => "6g",
+        _ => "",
+    };
+    let width_mhz: Option<u32> = match width {
+        1 => Some(20),
+        2 => Some(40),
+        3 => Some(80),
+        4 => Some(160),
+        5 => Some(320),
+        _ => None,
+    };
+    let phy = match phy_mode {
+        1 => " a",
+        2 => " b",
+        3 => " g",
+        4 => " n",
+        5 => " ac",
+        6 => " ax",
+        7 => " be",
+        _ => "",
+    };
+    match width_mhz {
+        Some(w) => format!("{band_pfx}{num}/{w}{phy}"),
+        None => format!("{band_pfx}{num}{phy}"),
+    }
+}
+
+/// Parse an IOReport `Channel / CCA Last Reported` channel name such as
+/// `"Channel CCA 153"` or `"Channel CCA   1"` into its IEEE 802.11 channel number.
+pub fn parse_cca_channel_num(name: &str) -> Option<i32> {
+    let rest = name.trim().strip_prefix("Channel CCA")?.trim();
+    let num: i32 = rest.parse().ok()?;
+    (num > 0).then_some(num)
+}
+
+/// Persistent unprivileged IOReport reader for Wi-Fi channel busyness (CCA %,
+/// `Channel / CCA Last Reported`). Intended to run on a background polling
+/// thread (each sample talks to the WLAN driver, ~25–30 ms wall time).
+pub struct WifiCcaReader {
+    r: IOReport,
+    sub: *const c_void,
+    chans: Cf,
+    _subbed: Option<Cf>,
+    k_channels: Cf,
+    items: Vec<CFTypeRef>,
+}
+
+// SAFETY: only used from the single background poller thread that owns it.
+unsafe impl Send for WifiCcaReader {}
+
+impl WifiCcaReader {
+    pub fn open() -> Option<WifiCcaReader> {
+        let r = IOReport::load()?;
+        let g = cfstr("Channel");
+        let sg = cfstr("CCA Last Reported");
+        // SAFETY: CFString arguments; result is +1 (Copy rule).
+        let ch0 = Cf::new(unsafe { (r.copy_channels_in_group)(g.ptr(), sg.ptr(), 0, 0, 0) })?;
+        let k_channels = cfstr("IOReportChannels");
+        let arr0 = dict_get(ch0.ptr(), &k_channels);
+        if arr0.is_null() {
+            return None;
+        }
+        // SAFETY: ch0 is a CFDictionary; result is +1.
+        let ch = Cf::new(unsafe { CFDictionaryCreateMutableCopy(std::ptr::null(), 0, ch0.ptr()) })?;
+        let mut subbed: CFTypeRef = std::ptr::null();
+        // SAFETY: ch is a channel dictionary; subbed is a valid out-pointer (+1 on success).
+        let sub = unsafe { (r.create_subscription)(std::ptr::null(), ch.ptr(), &mut subbed, 0, std::ptr::null()) };
+        let _subbed = Cf::new(subbed);
+        if sub.is_null() {
+            return None;
+        }
+        Some(WifiCcaReader { r, sub, chans: ch, _subbed, k_channels, items: Vec::new() })
+    }
+
+    /// Read the last reported CCA % (0..=100) for `channel_num`.
+    pub fn read_cca(&mut self, channel_num: i32) -> Option<i32> {
+        if channel_num <= 0 {
+            return None;
+        }
+        // SAFETY: sub and chans came from a successful IOReportCreateSubscription; result is +1.
+        let sample = Cf::new(unsafe { (self.r.create_samples)(self.sub, self.chans.ptr(), std::ptr::null()) })?;
+        array_items_into(dict_get(sample.ptr(), &self.k_channels), &mut self.items);
+        let mut buf = [0u8; 256];
+        for &it in &self.items {
+            // SAFETY: `it` is a channel dictionary from `sample`.
+            let name = to_str(unsafe { (self.r.channel_get_channel_name)(it) }, &mut buf);
+            if parse_cca_channel_num(name) == Some(channel_num) {
+                // kIOReportFormatSimple = 1
+                // SAFETY: `it` is a channel dictionary from `sample`.
+                if unsafe { (self.r.channel_get_format)(it) } == 1 {
+                    // SAFETY: format 1 is simple integer.
+                    let v = unsafe { (self.r.simple_get_integer_value)(it, 0) };
+                    return (0..=100).contains(&v).then_some(v as i32);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Map macOS PowerManagement preference values (`LowPowerMode`, `HighPowerMode`,
+/// `PowerMode`) to a human-readable Power Mode label matching Windows sensors.
+pub fn parse_power_mode(low_power: Option<i64>, high_power: Option<i64>, power_mode: Option<i64>) -> Option<&'static str> {
+    if high_power.is_some_and(|v| v != 0) || power_mode == Some(2) {
+        Some("High Power")
+    } else if low_power.is_some_and(|v| v != 0) || power_mode == Some(1) {
+        Some("Low Power")
+    } else if low_power.is_some() || high_power.is_some() || power_mode.is_some() {
+        Some("Automatic")
+    } else {
+        None
+    }
+}
+
+/// Read the active macOS Power Mode (`"Low Power"`, `"Automatic"`, or
+/// `"High Power"`) from IOKit `IOPMCopyActivePMPreferences` without sudo or
+/// subprocesses. `on_ac` selects `"AC Power"` vs `"Battery Power"` (desktop
+/// Macs with `on_ac = true` use `"AC Power"`).
+pub fn read_power_mode(on_ac: bool) -> Option<&'static str> {
+    use std::sync::OnceLock;
+    static FN: OnceLock<Option<unsafe extern "C" fn() -> CFTypeRef>> = OnceLock::new();
+    let copy_prefs = (*FN.get_or_init(|| {
+        let h = dl_open(c"/System/Library/Frameworks/IOKit.framework/IOKit")?;
+        // SAFETY: `IOPMCopyActivePMPreferences` takes no args and returns a +1 CFDictionaryRef.
+        unsafe { dl_sym(h, c"IOPMCopyActivePMPreferences") }
+    }))?;
+    // SAFETY: returns a +1 CFDictionaryRef or NULL.
+    let prefs = Cf::new(unsafe { copy_prefs() })?;
+    let k_src = cfstr(if on_ac { "AC Power" } else { "Battery Power" });
+    let src = dict_get(prefs.ptr(), &k_src);
+    if src.is_null() {
+        return None;
+    }
+    let k_low = cfstr("LowPowerMode");
+    let k_high = cfstr("HighPowerMode");
+    let k_mode = cfstr("PowerMode");
+    parse_power_mode(dict_i64(src, &k_low), dict_i64(src, &k_high), dict_i64(src, &k_mode))
+}
+
 /// Public CoreWLAN.framework Wi-Fi PHY statistics loaded dynamically via the
 /// Objective-C runtime (no sudo, no Location Services, no subprocesses).
 #[derive(Clone, Copy)]
@@ -1235,6 +1400,10 @@ pub struct CoreWlan {
     sel_interface: *mut c_void,
     sel_power_on: *mut c_void,
     sel_wlan_channel: *mut c_void,
+    sel_ch_num: *mut c_void,
+    sel_ch_band: *mut c_void,
+    sel_ch_width: *mut c_void,
+    sel_phy_mode: *mut c_void,
     sel_rssi: *mut c_void,
     sel_noise: *mut c_void,
     sel_tx_rate: *mut c_void,
@@ -1266,6 +1435,10 @@ impl CoreWlan {
                 sel_interface: reg_sel(c"interface".as_ptr()),
                 sel_power_on: reg_sel(c"powerOn".as_ptr()),
                 sel_wlan_channel: reg_sel(c"wlanChannel".as_ptr()),
+                sel_ch_num: reg_sel(c"channelNumber".as_ptr()),
+                sel_ch_band: reg_sel(c"channelBand".as_ptr()),
+                sel_ch_width: reg_sel(c"channelWidth".as_ptr()),
+                sel_phy_mode: reg_sel(c"activePHYMode".as_ptr()),
                 sel_rssi: reg_sel(c"rssiValue".as_ptr()),
                 sel_noise: reg_sel(c"noiseMeasurement".as_ptr()),
                 sel_tx_rate: reg_sel(c"transmitRate".as_ptr()),
@@ -1279,9 +1452,9 @@ impl CoreWlan {
         }
     }
 
-    /// Read `(power_on, associated, rssi_dbm, noise_dbm, tx_rate_mbps)` from
-    /// the default `CWInterface` (None when no Wi-Fi interface exists).
-    pub fn read_phy(&self) -> Option<(bool, bool, isize, isize, f64)> {
+    /// Read PHY stats and channel metadata from the default `CWInterface`
+    /// (`None` when no Wi-Fi interface exists).
+    pub fn read_phy(&self) -> Option<CoreWlanPhy> {
         struct PoolGuard {
             pool: *mut c_void,
             pop: unsafe extern "C" fn(*mut c_void),
@@ -1293,7 +1466,7 @@ impl CoreWlan {
             }
         }
         // SAFETY: autorelease pool covers all autoreleased ObjC objects; all
-        // selectors match documented CWWiFiClient / CWInterface methods.
+        // selectors match documented CWWiFiClient / CWInterface / CWChannel methods.
         unsafe {
             let _guard = PoolGuard { pool: (self.pool_push)(), pop: self.pool_pop };
             let client = (self.msg_id)(self.cls, self.sel_shared);
@@ -1306,16 +1479,20 @@ impl CoreWlan {
             }
             let power_on = (self.msg_bool)(iface, self.sel_power_on) != 0;
             if !power_on {
-                return Some((false, false, 0, 0, 0.0));
+                return Some(CoreWlanPhy::default());
             }
-            let associated = !(self.msg_id)(iface, self.sel_wlan_channel).is_null();
-            if !associated {
-                return Some((true, false, 0, 0, 0.0));
+            let ch = (self.msg_id)(iface, self.sel_wlan_channel);
+            if ch.is_null() {
+                return Some(CoreWlanPhy { power_on: true, ..Default::default() });
             }
             let rssi = (self.msg_isize)(iface, self.sel_rssi);
             let noise = (self.msg_isize)(iface, self.sel_noise);
             let tx_rate = (self.msg_f64)(iface, self.sel_tx_rate);
-            Some((power_on, associated, rssi, noise, tx_rate))
+            let channel_num = (self.msg_isize)(ch, self.sel_ch_num);
+            let channel_band = (self.msg_isize)(ch, self.sel_ch_band);
+            let channel_width = (self.msg_isize)(ch, self.sel_ch_width);
+            let phy_mode = (self.msg_isize)(iface, self.sel_phy_mode);
+            Some(CoreWlanPhy { power_on: true, associated: true, rssi, noise, tx_rate, channel_num, channel_band, channel_width, phy_mode })
         }
     }
 }
@@ -1336,5 +1513,31 @@ mod tests {
                 assert!((-40..=150).contains(&t), "temp_c out of range: {t}");
             }
         }
+    }
+
+    #[test]
+    fn corewlan_channel_cca_and_power_mode_formatting() {
+        assert_eq!(format_corewlan_channel(153, 2, 3, 6), "5g153/80 ax");
+        assert_eq!(format_corewlan_channel(153, 2, 3, 0), "5g153/80");
+        assert_eq!(format_corewlan_channel(6, 1, 1, 4), "2g6/20 n");
+        assert_eq!(format_corewlan_channel(37, 3, 4, 7), "6g37/160 be");
+        assert_eq!(format_corewlan_channel(1, 3, 5, 0), "6g1/320");
+        assert_eq!(format_corewlan_channel(36, 2, 0, 5), "5g36 ac");
+        assert_eq!(format_corewlan_channel(0, 2, 3, 6), "");
+
+        assert_eq!(parse_cca_channel_num("Channel CCA 153"), Some(153));
+        assert_eq!(parse_cca_channel_num("Channel CCA   1"), Some(1));
+        assert_eq!(parse_cca_channel_num("Channel CCA  36"), Some(36));
+        assert_eq!(parse_cca_channel_num("Channel Noise 153"), None);
+        assert_eq!(parse_cca_channel_num("Channel CCA 0"), None);
+
+        assert_eq!(parse_power_mode(Some(0), None, None), Some("Automatic"));
+        assert_eq!(parse_power_mode(Some(1), None, None), Some("Low Power"));
+        assert_eq!(parse_power_mode(Some(0), Some(1), None), Some("High Power"));
+        assert_eq!(parse_power_mode(None, None, Some(2)), Some("High Power"));
+        assert_eq!(parse_power_mode(None, None, Some(1)), Some("Low Power"));
+        assert_eq!(parse_power_mode(None, None, Some(0)), Some("Automatic"));
+        assert_eq!(parse_power_mode(None, None, None), None);
+        assert!(read_power_mode(true).is_some(), "IOPMCopyActivePMPreferences should report a power mode");
     }
 }
