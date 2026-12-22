@@ -880,6 +880,8 @@ impl PanelState {
             }
             let (is_cgroup, key_str) = if !r.cgroup.is_empty() {
                 (true, r.cgroup.as_str())
+            } else if !r.bundle.is_empty() {
+                (false, r.bundle.as_str())
             } else if !r.name.is_empty() {
                 (false, r.name.as_str())
             } else {
@@ -2274,6 +2276,10 @@ fn inspect_line(cx: &btop::Ctx, d: &procs::Inspect, wake_rate: Option<f64>) -> S
         sep(&mut l);
         l.push_str(a);
     }
+    if let Some(t) = d.threads {
+        sep(&mut l);
+        let _ = write!(l, "{t} thr");
+    }
     if let Some(w) = d.idle_wakeups {
         sep(&mut l);
         match wake_rate {
@@ -2305,6 +2311,9 @@ fn inspect_line(cx: &btop::Ctx, d: &procs::Inspect, wake_rate: Option<f64>) -> S
     if let Some((v, i)) = d.ctx {
         sep(&mut l);
         let _ = write!(l, "ctxsw {v}/{i}");
+    } else if let Some(c) = d.csw {
+        sep(&mut l);
+        let _ = write!(l, "ctxsw {c}");
     }
     l
 }
@@ -3930,5 +3939,46 @@ mod tests {
         let _ = render(&mut st, 90, 20);
         assert_eq!(st.pv.view_len, 501, "header + all 500 members must fit in glines");
         assert_eq!(st.pv.max_scroll(), 501 - st.pv.visible, "all 501 lines must be reachable");
+    }
+
+    #[test]
+    fn mac_app_bundle_groups_helpers_and_ignores_cli_args() {
+        // Verify groups_of merges main app + nested helper bundles (including hyphenated app
+        // names) via `row.bundle` while keeping CLI processes with `.app/Contents/` arguments ungrouped.
+        let cfg = crate::config::Config::default();
+        let mut st = State::new(&cfg);
+        st.info.set(b"host=mac\nos=macos\ncores=12\nprocs=cpu,mem\n");
+        let payload = b"sort=cpu\nkeys=cpu,mem\nprocs=4\nwindow=2.00\n\n\
+            100\tmac\t15.0\t2000\t-\t-\t-\t-\t-\tElectron\t/Applications/Visual Studio Code - Insiders.app/Contents/MacOS/Electron\t0\tS\t1\t10.00\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\tVisual Studio Code - Insiders.app\n\
+            101\tmac\t25.0\t3000\t-\t-\t-\t-\t-\tCode Helper\t/Applications/Visual Studio Code - Insiders.app/Contents/Frameworks/Code - Insiders Helper (Renderer).app/Contents/MacOS/Code - Insiders Helper (Renderer)\t0\tS\t1\t20.00\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\tVisual Studio Code - Insiders.app\n\
+            102\tmac\t10.0\t1000\t-\t-\t-\t-\t-\tcat\t/bin/cat Applications/Foo.app/Contents/Resources/config.json\t0\tS\t1\t1.00\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\n\
+            103\tmac\t5.0\t1000\t-\t-\t-\t-\t-\tzsh\t/bin/zsh\t0\tS\t1\t1.00\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\n";
+        st.pv.on_procs(payload);
+        let groups = PanelState::groups_of(&st.pv.rows, &st.pv, &btop::Ctx::DEFAULT);
+        assert_eq!(groups.len(), 3);
+        assert_eq!((groups[0].id.key.as_str(), groups[0].id.is_cgroup, groups[0].count), ("Visual Studio Code - Insiders.app", false, 2));
+        assert_eq!(groups[0].agg.cpu, Some(40.0));
+        assert_eq!(groups[0].agg.mem, Some(5000.0));
+        assert_eq!((groups[1].id.key.as_str(), groups[1].id.is_cgroup, groups[1].count), ("cat", false, 1));
+        assert_eq!((groups[2].id.key.as_str(), groups[2].id.is_cgroup, groups[2].count), ("zsh", false, 1));
+    }
+
+    #[test]
+    fn inspect_line_renders_macos_threads_and_csw() {
+        let ins = procs::Inspect {
+            nice: Some(0),
+            fds: Some(12),
+            sockets: 3,
+            files: 7,
+            pipes: 2,
+            arch: Some("Apple"),
+            threads: Some(9),
+            idle_wakeups: Some(500),
+            csw: Some(4200),
+            ..Default::default()
+        };
+        let line = inspect_line(&btop::Ctx::DEFAULT, &ins, Some(15.0));
+        assert!(line.contains("Apple · 9 thr · 15 wakeups/s"), "unexpected inspect line: {line}");
+        assert!(line.ends_with(" · ctxsw 4200"), "expected ctxsw in inspect line: {line}");
     }
 }

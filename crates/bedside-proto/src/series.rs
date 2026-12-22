@@ -447,7 +447,8 @@ pub fn unit(name: &str) -> Option<&'static str> {
     let fixed = match name {
         "cpu" | "cpu.usr" | "cpu.sys" | "cpu.iow" | "cpu.nice" | "cpu.e" | "cpu.p" | "cpu.s" | "cpu.max" | "cpu.irq" | "cpu.steal" | "batt" | "arc.hit"
         | "mem.press.pct" | "ane.u" | "media.enc" | "media.dec" | "wifi.cca" => Some("%"),
-        "cpu.nbusy" | "load1" | "load5" | "load15" | "procs.run" | "procs.blk" | "mem.press" | "thermal" | "procs" | "ac" | "pi.uv" | "tcp.estab" => Some(""),
+        "cpu.nbusy" | "load1" | "load5" | "load15" | "procs.run" | "procs.blk" | "procs.threads" | "mem.press" | "thermal" | "procs" | "ac" | "pi.uv"
+        | "tcp.estab" => Some(""),
         "cpu.mhz" | "cpu.e.mhz" | "cpu.p.mhz" | "cpu.s.mhz" => Some("MHz"),
         "mem.bw" => Some("GB/s"),
         "forks" | "mem.dcmp" | "ctxt" | "intr" | "tcp.retrans" | "tcp.active" | "tcp.passive" => Some("/s"),
@@ -585,6 +586,7 @@ mod tests {
             (PROCS, ""),
             ("procs.run", ""),
             ("procs.blk", ""),
+            ("procs.threads", ""),
             ("forks", "/s"),
             ("psi.cpu", "%"),
             ("psi.mem", "%"),
@@ -915,6 +917,7 @@ mod tests {
             (PROCS, SeriesGroup::Process),
             ("procs.run", SeriesGroup::Process),
             ("procs.blk", SeriesGroup::Process),
+            ("procs.threads", SeriesGroup::Process),
             ("forks", SeriesGroup::Process),
             // Other / malformed
             ("", SeriesGroup::Other),

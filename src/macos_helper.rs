@@ -86,6 +86,7 @@ pub struct MetaRow {
     pub state: char,
     pub name: String,
     pub args: String,
+    pub bundle: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -166,6 +167,10 @@ pub fn format_meta_row(out: &mut String, r: &MetaRow) {
     sanitize_field(out, &r.name);
     out.push('\t');
     sanitize_field(out, &r.args);
+    if !r.bundle.is_empty() {
+        out.push('\t');
+        sanitize_field(out, &r.bundle);
+    }
     out.push('\n');
 }
 
@@ -264,7 +269,8 @@ pub fn parse_meta_response(text: &str) -> Vec<MetaRow> {
         let state = f.next().and_then(|s| s.chars().next()).filter(|&c| c != '-').unwrap_or('\0');
         let name = f.next().unwrap_or("").to_string();
         let args = f.next().unwrap_or("").to_string();
-        rows.push(MetaRow { pid, uid, ppid, state, name, args });
+        let bundle = f.next().unwrap_or("").to_string();
+        rows.push(MetaRow { pid, uid, ppid, state, name, args, bundle });
     }
     rows
 }
@@ -1075,7 +1081,7 @@ mod imp {
                     continue;
                 }
                 let (uid, ppid, state) = m.ids.unwrap_or((0, 0, '\0'));
-                format_meta_row(out, &MetaRow { pid, uid, ppid, state, name: m.name, args: m.args });
+                format_meta_row(out, &MetaRow { pid, uid, ppid, state, name: m.name, args: m.args, bundle: m.bundle });
             }
         }
 
@@ -1483,10 +1489,22 @@ mod tests {
         assert_eq!(rows[1].energy_nj, None);
 
         let mut ms = String::new();
-        format_meta_row(&mut ms, &MetaRow { pid: 42, uid: 0, ppid: 1, state: 'R', name: "Window\tServer".into(), args: "/System/bin\n--flag".into() });
+        format_meta_row(
+            &mut ms,
+            &MetaRow {
+                pid: 42,
+                uid: 0,
+                ppid: 1,
+                state: 'R',
+                name: "Window\tServer".into(),
+                args: "/System/bin\n--flag".into(),
+                bundle: "Visual Studio Code - Insiders.app".into(),
+            },
+        );
         ms.push('\n');
         let mrows = parse_meta_response(&ms);
         assert_eq!(mrows.len(), 1);
+        assert_eq!(mrows[0].bundle, "Visual Studio Code - Insiders.app");
         assert_eq!(mrows[0].uid, 0);
         assert_eq!(mrows[0].ppid, 1);
         assert_eq!(mrows[0].state, 'R');

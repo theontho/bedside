@@ -244,7 +244,11 @@ impl Fs {
                     {
                         e.devs = linux::devs(pk.key, pk.zfs);
                     }
-                    #[cfg(not(target_os = "linux"))]
+                    #[cfg(target_os = "macos")]
+                    {
+                        e.devs = mac::devs(pk.key);
+                    }
+                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                     let _ = &mut e;
                     self.entries.push(e);
                     self.entries.len() - 1
@@ -560,7 +564,7 @@ fn folder_only(names: &[u16]) -> Option<String> {
 
 /// Add `disk` to the comma-separated list unless it is there (or the list
 /// is full: DEVS_MAX bytes, about 100 disk names).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 fn append_disk(out: &mut String, disk: &str) {
     if out.split(',').any(|x| x == disk) {
         return;
@@ -750,7 +754,7 @@ mod linux {
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use super::{MAX_MOUNTS, Mnt, PATH_MAX, clip};
+    use super::{MAX_MOUNTS, Mnt, PATH_MAX, append_disk, clip};
 
     const MNT_LOCAL: u32 = 0x1000;
     const MNT_DONTBROWSE: u32 = 0x100000;
@@ -818,6 +822,10 @@ mod mac {
             let e = 4 + dn[4..].bytes().take_while(u8::is_ascii_digit).count();
             let key = if ty == "apfs" { &dn[..e] } else { dn };
             let bs = st.f_bsize as u64;
+            // APFS allocates inodes on demand; FAT/exFAT/NTFS don't have fixed
+            // inode tables either. Fixed-inode filesystems (HFS+, UFS, etc.)
+            // report meaningful f_files/f_ffree.
+            let dynamic_inodes = matches!(ty.as_ref(), "apfs" | "exfat" | "msdos" | "vfat" | "ntfs");
             out.push(Mnt {
                 key: clip(key, PATH_MAX),
                 mount: clip(&mnt, PATH_MAX),
@@ -826,11 +834,33 @@ mod mac {
                 size: st.f_blocks.saturating_mul(bs),
                 avail: st.f_bavail.saturating_mul(bs),
                 used: st.f_blocks.saturating_sub(st.f_bfree).saturating_mul(bs),
-                // APFS makes them on demand
-                inodes: None,
+                inodes: (st.f_files > 0 && !dynamic_inodes).then_some((st.f_files, st.f_ffree)),
             });
         }
         (out, all)
+    }
+
+    /// Backing physical whole-disk names (as in `d.<d>` and `smart.<d>`) for a
+    /// macOS filesystem key (APFS container `disk3` -> `disk0`, or partition
+    /// `disk4s1` -> `disk4`).
+    pub(super) fn devs(key: &str) -> String {
+        let mut out = String::new();
+        for d in crate::collect::darwin::physical_whole_disks(key) {
+            append_disk(&mut out, &d);
+        }
+        if out.is_empty()
+            && let Some(whole) = whole_disk_name(key)
+        {
+            append_disk(&mut out, whole);
+        }
+        out
+    }
+
+    /// Strip slice/partition suffixes from a BSD disk name (`disk4s1` -> `disk4`).
+    pub(super) fn whole_disk_name(dev: &str) -> Option<&str> {
+        let rest = dev.strip_prefix("disk")?;
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        (digits > 0).then_some(&dev[..4 + digits])
     }
 }
 
@@ -1123,5 +1153,23 @@ mod tests {
         let mnts: Vec<Mnt> = ["/dev/sda1", "/dev/sdb1", "/dev/sdc1", "/dev/sdd1"].iter().map(|k| mnt(k, "/data", false, 2, 1, 1)).collect();
         let labels: Vec<String> = pick_all(&mnts).into_iter().map(|p| p.label).collect();
         assert_eq!(labels, ["data", "data-2", "data-3", "data-4"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_whole_disk_name_and_live_root_dev() {
+        assert_eq!(mac::whole_disk_name("disk0"), Some("disk0"));
+        assert_eq!(mac::whole_disk_name("disk4s1"), Some("disk4"));
+        assert_eq!(mac::whole_disk_name("disk12s3s1"), Some("disk12"));
+        assert_eq!(mac::whole_disk_name("sda1"), None);
+        assert_eq!(mac::whole_disk_name("disk"), None);
+        // Live macOS root volume must resolve to at least one physical whole disk (e.g. disk0).
+        let mut fs = Fs::default();
+        let mut reg = Registry::new();
+        let mut s = Sample::new();
+        fs.sample(&mut reg, &mut s, 0);
+        let mut info = String::new();
+        fs.info(&mut info);
+        assert!(info.contains("fs.root.dev=disk"), "expected fs.root.dev=diskN in macOS info:\n{info}");
     }
 }

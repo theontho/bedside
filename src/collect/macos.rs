@@ -475,6 +475,19 @@ struct Ior {
     has_mem_bw: bool,
 }
 
+/// Separate 30 s `IOReport` subscription for `Interrupt Statistics (by index)`
+/// so its ~1,000 channels never run on the 4 s power sampling path.
+struct IorIntr {
+    r: d::IOReport,
+    sub: *const c_void,
+    chans: Cf,
+    _subbed: Option<Cf>,
+    prev: Option<Cf>,
+    prev_ns: u64,
+    items: Vec<CFTypeRef>,
+    id: u32,
+}
+
 /// What `sample_power` does with an IOReport channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChanKind {
@@ -1245,6 +1258,8 @@ pub struct Mac {
     oid_mpress_pct: Option<d::SysctlOid>,
     oid_swap: Option<d::SysctlOid>,
     ior: Option<Ior>,
+    ior_intr: Option<IorIntr>,
+    procs_threads_id: Option<u32>,
     power_last: [Option<f64>; 5],
     cpu_mhz_id: Option<u32>,
     cpu_mhz_last: Option<f64>,
@@ -1525,6 +1540,8 @@ impl Mac {
             oid_mpress_pct: d::SysctlOid::resolve(c"kern.memorystatus_level"),
             oid_swap: d::SysctlOid::resolve(c"vm.swapusage"),
             ior: None,
+            ior_intr: None,
+            procs_threads_id: None,
             power_last: [None; 5],
             cpu_mhz_id: None,
             cpu_mhz_last: None,
@@ -1662,6 +1679,9 @@ impl Mac {
                 m.mem_bw_id = Some(reg.add("mem.bw", 10));
             }
         }
+        if let Some(r) = m.ior.as_ref().map(|ior| ior.r).or_else(d::IOReport::load) {
+            m.ior_intr = m.init_ioreport_intr(r, reg);
+        }
         m.temps = m.init_temps(reg);
         // SAFETY: literal class name; the matching dictionary is consumed by the call.
         m.batt = unsafe { d::IOServiceGetMatchingService(0, d::IOServiceMatching(c"AppleSmartBattery".as_ptr())) };
@@ -1702,6 +1722,44 @@ impl Mac {
     }
 
     // ------------------------------------------------------------ setup
+
+    fn init_ioreport_intr(&self, r: d::IOReport, reg: &mut Registry) -> Option<IorIntr> {
+        let g = d::cfstr("Interrupt Statistics (by index)");
+        // SAFETY: CFString argument; result is +1 (Copy rule).
+        let ch0 = Cf::new(unsafe { (r.copy_channels_in_group)(g.ptr(), std::ptr::null(), 0, 0, 0) })?;
+        let arr0 = d::dict_get(ch0.ptr(), &self.k.channels);
+        if arr0.is_null() {
+            return None;
+        }
+        // SAFETY: ch0 is a CFDictionary; the copy is +1.
+        let ch = Cf::new(unsafe { d::CFDictionaryCreateMutableCopy(std::ptr::null(), 0, ch0.ptr()) })?;
+        // SAFETY: kCFTypeArrayCallBacks is the CF-provided callbacks struct; result is +1.
+        let keep = Cf::new(unsafe { d::CFArrayCreateMutable(std::ptr::null(), 0, &d::kCFTypeArrayCallBacks) })?;
+        let mut nbuf = [0u8; 256];
+        let mut kept = 0usize;
+        d::for_each_array_item(arr0, |it| {
+            // SAFETY: `it` is a channel dictionary from `arr0` (borrowed).
+            let name = d::to_str(unsafe { (r.channel_get_channel_name)(it) }, &mut nbuf);
+            if is_first_level_intr_channel(name) {
+                // SAFETY: `keep` is a mutable CFArray retaining its values.
+                unsafe { d::CFArrayAppendValue(keep.ptr(), it) };
+                kept += 1;
+            }
+        });
+        if kept == 0 {
+            return None;
+        }
+        // SAFETY: `ch` is a mutable CFDictionary with CFType callbacks.
+        unsafe { d::CFDictionarySetValue(ch.ptr(), self.k.channels.ptr(), keep.ptr()) };
+        let mut subbed: CFTypeRef = std::ptr::null();
+        // SAFETY: ch is a channel dictionary; subbed is a valid out-pointer (+1 on success).
+        let sub = unsafe { (r.create_subscription)(std::ptr::null(), ch.ptr(), &mut subbed, 0, std::ptr::null()) };
+        let _subbed = Cf::new(subbed);
+        if sub.is_null() {
+            return None;
+        }
+        Some(IorIntr { r, sub, chans: ch, _subbed, prev: None, prev_ns: 0, items: Vec::new(), id: reg.add("intr", 1) })
+    }
 
     fn init_ioreport(&self, dvfs: DvfsTables) -> Option<Ior> {
         let r = d::IOReport::load()?;
@@ -2096,6 +2154,9 @@ impl Mac {
         self.prof.mark(2, &mut pt);
         self.sample_net(s, dt, rate);
         self.sample_tcp(reg, s, now_ns, rate);
+        if rate.is_some() {
+            self.sample_intr(s, now_ns);
+        }
         self.prof.mark(3, &mut pt);
         self.sample_disk(s, dt, rate);
         self.fs.sample(reg, s, now_ns);
@@ -2209,7 +2270,7 @@ impl Mac {
         self.prof.mark(8, &mut pt);
         if self.last_procs == 0 || now_ns - self.last_procs >= 30 * SEC {
             self.last_procs = now_ns;
-            self.scan_procs(s);
+            self.scan_procs(reg, s);
         }
         self.prof.mark(9, &mut pt);
     }
@@ -2449,6 +2510,37 @@ impl Mac {
                 }
             }
         }
+    }
+
+    fn sample_intr(&mut self, s: &mut Sample, now_ns: u64) {
+        let Some(intr) = &mut self.ior_intr else { return };
+        let r = intr.r;
+        // SAFETY: sub and chans came from a successful IOReportCreateSubscription; result is +1.
+        let Some(cur) = Cf::new(unsafe { (r.create_samples)(intr.sub, intr.chans.ptr(), std::ptr::null()) }) else { return };
+        let prev_ns = intr.prev_ns;
+        intr.prev_ns = now_ns;
+        let Some(prev) = intr.prev.replace(cur) else { return };
+        let elapsed = (now_ns.saturating_sub(prev_ns)) as f64 / 1e9;
+        if elapsed <= 0.0 {
+            return;
+        }
+        let cur = intr.prev.as_ref().map_or(std::ptr::null(), Cf::ptr);
+        // SAFETY: two sample dictionaries from the same subscription; result is +1.
+        let Some(delta) = Cf::new(unsafe { (r.create_samples_delta)(prev.ptr(), cur, std::ptr::null()) }) else { return };
+        d::array_items_into(d::dict_get(delta.ptr(), &self.k.channels), &mut intr.items);
+        let mut total: u64 = 0;
+        for &it in &intr.items {
+            // kIOReportFormatSimple = 1
+            // SAFETY: `it` is a channel dictionary from `delta`.
+            if unsafe { (r.channel_get_format)(it) } == 1 {
+                // SAFETY: format 1 is simple integer.
+                let v = unsafe { (r.simple_get_integer_value)(it, 0) };
+                if v > 0 {
+                    total = total.saturating_add(v as u64);
+                }
+            }
+        }
+        s.set_f(intr.id, 1, super::parse::sig(total as f64 / elapsed, 2));
     }
 
     fn sample_power(&mut self, now_ns: u64) {
@@ -3068,9 +3160,13 @@ impl Mac {
         }
     }
 
-    fn scan_procs(&mut self, s: &mut Sample) {
+    fn scan_procs(&mut self, reg: &mut Registry, s: &mut Sample) {
         if let Some(n) = count_procs() {
             s.set(self.id.procs, n);
+        }
+        if let Some(t) = d::system_thread_count(self.host) {
+            let id = *self.procs_threads_id.get_or_insert_with(|| reg.add("procs.threads", 1));
+            s.set(id, i64::from(t));
         }
     }
 
@@ -3317,6 +3413,13 @@ fn split_tunnels<'a>(addrs: impl Iterator<Item = (&'a str, u8, u8)>) -> (Option<
         }
     }
     (tailscale, rest)
+}
+
+/// Whether an `Interrupt Statistics (by index)` channel represents the
+/// first-level hardware interrupt count (excluding second-level handler counts,
+/// handler CPU/system times in MATUs, and wakeup statistics).
+fn is_first_level_intr_channel(name: &str) -> bool {
+    name.trim() == "First Level Interrupt Handler Count"
 }
 
 /// Advance the TCP rate baseline from a timestamped snapshot
@@ -4426,6 +4529,25 @@ mod tests {
         assert_eq!(advance_tcp_rates(&mut prev, &mut from_helper, &mut retrans_held, Some((false, 225 * SEC, s3))), Some((16, None)));
         assert!(!from_helper);
         assert_eq!(retrans_held, None);
+    }
+
+    #[test]
+    fn first_level_intr_channel_filter() {
+        assert!(is_first_level_intr_channel("               First Level Interrupt Handler Count"));
+        assert!(is_first_level_intr_channel("First Level Interrupt Handler Count"));
+        assert!(!is_first_level_intr_channel("              Second Level Interrupt Handler Count"));
+        assert!(!is_first_level_intr_channel("        First Level Interrupt Handler Time (MATUs)"));
+        assert!(!is_first_level_intr_channel("   Second Level Interrupt Handler CPU Time (MATUs)"));
+        assert!(!is_first_level_intr_channel("Second Level Interrupt Handler System Time (MATUs)"));
+    }
+
+    #[test]
+    fn live_system_thread_count_and_task_info() {
+        let threads = d::system_thread_count(d::mach_host_self()).expect("system thread count");
+        assert!(threads >= 10, "expected >= 10 system threads, got {threads}");
+        let (self_threads, self_csw) = d::read_task_info(std::process::id() as c_int).expect("self task info");
+        assert!(self_threads >= 1, "expected >= 1 thread for self, got {self_threads}");
+        assert!(self_csw >= 1, "expected >= 1 context switch for self, got {self_csw}");
     }
 
     #[test]

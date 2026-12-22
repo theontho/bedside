@@ -388,6 +388,40 @@ pub(crate) fn no_controls(s: String, with: char) -> String {
 }
 
 /// macOS KERN_PROCARGS2 buffer: i32 argc, exec path, NULs, argc strings.
+/// Returns the NUL-terminated kernel executable path (before `argv[]`), if valid UTF-8.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn proc_exec_path2(raw: &[u8]) -> Option<&str> {
+    if raw.len() < 5 {
+        return None;
+    }
+    let tail = &raw[4..];
+    let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+    (end > 0).then(|| std::str::from_utf8(&tail[..end]).ok()).flatten()
+}
+
+/// Extract the outermost macOS `.app` bundle name (e.g. `"Brave Browser.app"`,
+/// `"Visual Studio Code - Insiders.app"`) from a process's kernel executable
+/// path (never from space-joined CLI arguments).
+///
+/// Nested helper bundles (e.g. `.../Brave Browser.app/Contents/Frameworks/Brave Browser Helper.app/...`)
+/// roll up to the outer `.app` bundle.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn mac_app_bundle_from_exec(exec_path: &str) -> Option<&str> {
+    if !exec_path.starts_with('/') {
+        return None;
+    }
+    const MARKER: &str = ".app/Contents/";
+    let at = exec_path.find(MARKER)?;
+    let rest = &exec_path[at + MARKER.len()..];
+    if !["MacOS/", "Frameworks/", "Helpers/", "XPCServices/", "Library/", "PlugIns/", "Resources/", "SharedSupport/"].iter().any(|sub| rest.starts_with(sub)) {
+        return None;
+    }
+    let slash = exec_path[..at].rfind('/')?;
+    let name = &exec_path[slash + 1..at + 4];
+    (!name.starts_with('.') && name.len() > 4).then_some(name)
+}
+
+/// macOS KERN_PROCARGS2 buffer: i32 argc, exec path, NULs, argc strings.
 /// Returns argc and the bytes from the first argument on.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn procargs2_split(raw: &[u8]) -> Option<(i32, &[u8])> {
@@ -477,6 +511,8 @@ pub(crate) struct MacMeta {
     pub ids: Option<(u32, i32, char)>,
     /// joined arguments, at most 512 bytes (empty unless asked for)
     pub args: String,
+    /// outermost `.app` bundle name from `KERN_PROCARGS2` exec path (empty if none)
+    pub bundle: String,
 }
 
 /// `pid`'s name, ids and, given a buffer for KERN_PROCARGS2, arguments.
@@ -503,6 +539,7 @@ pub(crate) fn mac_meta(pid: i32, args_buf: Option<&mut Vec<u8>>) -> MacMeta {
         (si.uid, si.ppid as i32, state)
     });
     let mut args = String::new();
+    let mut bundle = String::new();
     if let Some(buf) = args_buf {
         // the argument area includes the environment: it can be far over a
         // page, and a short buffer fails the call
@@ -513,10 +550,14 @@ pub(crate) fn mac_meta(pid: i32, args_buf: Option<&mut Vec<u8>>) -> MacMeta {
         let mut mib = [libc::CTL_KERN, 49, pid]; // KERN_PROCARGS2
         // SAFETY: buf holds len bytes; mib has 3 entries.
         if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr() as *mut libc::c_void, &mut len, std::ptr::null_mut(), 0) } == 0 {
-            args = proc_args2(&buf[..len], 512);
+            let raw = &buf[..len];
+            args = proc_args2(raw, 512);
+            if let Some(b) = proc_exec_path2(raw).and_then(mac_app_bundle_from_exec) {
+                bundle = no_controls(sys::str_prefix(b, crate::collect::cgroup::MAX_CGROUP_LABEL_LEN).to_string(), ' ');
+            }
         }
     }
-    MacMeta { name, ids, args }
+    MacMeta { name, ids, args, bundle }
 }
 
 /// One line of `nettop -P -L 1 -x -J bytes_in,bytes_out`: "name.pid,in,out,".
@@ -610,6 +651,8 @@ pub struct Row {
     pub start_ms: Option<i64>,
     /// normalized cgroup v2 container or systemd unit label (Linux; empty when absent)
     pub cgroup: String,
+    /// outermost `.app` bundle name from the kernel executable path (macOS; empty when absent)
+    pub bundle: String,
 }
 
 fn opt_num(s: &str) -> Option<f64> {
@@ -697,6 +740,8 @@ pub fn parse(payload: &[u8], max: usize) -> (Header, Vec<Row>) {
         let gpu_mem = opt_u64(next());
         let cg = next();
         let cgroup = if cg == "-" { String::new() } else { cg.to_string() };
+        let bnd = next();
+        let bundle = if bnd == "-" { String::new() } else { bnd.to_string() };
         rows.push(Row {
             pid,
             ppid,
@@ -723,6 +768,7 @@ pub fn parse(payload: &[u8], max: usize) -> (Header, Vec<Row>) {
             sleep,
             start_ms,
             cgroup,
+            bundle,
         });
     }
     (hdr, rows)
@@ -738,7 +784,7 @@ fn num(out: &mut String, v: Option<f64>, prec: usize) {
 }
 
 /// Write one row (see parse for the column order).
-pub fn write_row(out: &mut String, p: &Proc, user: &str, args: &str, cgroup: Option<&str>) {
+pub fn write_row(out: &mut String, p: &Proc, user: &str, args: &str, cgroup: Option<&str>, bundle: Option<&str>) {
     let _ = write!(out, "{}\t", p.pid);
     field(out, user);
     out.push('\t');
@@ -802,6 +848,10 @@ pub fn write_row(out: &mut String, p: &Proc, user: &str, args: &str, cgroup: Opt
     match cgroup.map(|s| sys::str_prefix(s, crate::collect::cgroup::MAX_CGROUP_LABEL_LEN)).filter(|s| !s.is_empty() && *s != "-") {
         Some(cg) => field(out, cg),
         None => out.push('-'),
+    }
+    if let Some(b) = bundle.map(|s| sys::str_prefix(s, crate::collect::cgroup::MAX_CGROUP_LABEL_LEN)).filter(|s| !s.is_empty() && *s != "-") {
+        out.push('\t');
+        field(out, b);
     }
     out.push('\n');
 }
@@ -967,6 +1017,8 @@ struct ProcMeta {
     args: Option<String>,
     /// Linux: cached normalized cgroup v2 label (read once per `(pid, start)`).
     cgroup: Option<String>,
+    /// macOS: cached outermost `.app` bundle name from `KERN_PROCARGS2` exec path.
+    bundle: Option<String>,
 }
 
 /// Per-process network bytes of one run of nettop, and the rates since the
@@ -2022,6 +2074,7 @@ impl Scanner {
                             user: user.clone(),
                             args: None,
                             cgroup: None,
+                            bundle: None,
                         },
                     );
                 }
@@ -2162,11 +2215,12 @@ impl Scanner {
                     }
                 }
                 let args = if o.args { m.args.as_deref().unwrap_or("") } else { "" };
+                let bundle = if o.args { m.bundle.as_deref() } else { None };
                 #[cfg(target_os = "macos")]
                 {
                     self.list[i].e12 = self.apps.ledger.total(&self.list[i].name);
                 }
-                write_row(out, &self.list[i], &m.user, args, m.cgroup.as_deref());
+                write_row(out, &self.list[i], &m.user, args, m.cgroup.as_deref(), bundle);
                 continue;
             }
             #[cfg(windows)]
@@ -2184,6 +2238,8 @@ impl Scanner {
             let mut args = String::new();
             #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
             let mut cgroup: Option<String> = None;
+            #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+            let mut bundle: Option<String> = None;
             #[cfg(target_os = "linux")]
             {
                 let mut pbuf = [0u8; 12];
@@ -2229,6 +2285,9 @@ impl Scanner {
                     user = self.users.name(hm.uid).to_string();
                     if o.args {
                         args = hm.args.clone();
+                        if !hm.bundle.is_empty() {
+                            bundle = Some(hm.bundle.clone());
+                        }
                     }
                 } else {
                     let m = mac_meta(pid, o.args.then_some(&mut self.args_buf));
@@ -2241,13 +2300,16 @@ impl Scanner {
                         self.list[i].state = state;
                     }
                     args = m.args;
+                    if !m.bundle.is_empty() {
+                        bundle = Some(m.bundle);
+                    }
                 }
             }
             #[cfg(target_os = "macos")]
             {
                 self.list[i].e12 = self.apps.ledger.total(&self.list[i].name);
             }
-            write_row(out, &self.list[i], &user, &args, cgroup.as_deref());
+            write_row(out, &self.list[i], &user, &args, cgroup.as_deref(), bundle.as_deref());
             if start != 0 {
                 self.meta.insert(
                     pid,
@@ -2260,6 +2322,7 @@ impl Scanner {
                         user,
                         args: if o.args { Some(args) } else { None },
                         cgroup,
+                        bundle,
                     },
                 );
             }
@@ -2517,6 +2580,8 @@ pub struct Inspect {
     pub pipes: usize,
     /// macOS: "Apple" or "Intel" (Rosetta 2 translated, or an Intel Mac)
     pub arch: Option<&'static str>,
+    /// macOS: thread count from `PROC_PIDTASKINFO`
+    pub threads: Option<u32>,
     /// macOS: package idle wakeups since start (ri_pkg_idle_wkups)
     pub idle_wakeups: Option<u64>,
     /// macOS: resident and footprint bytes
@@ -2529,6 +2594,8 @@ pub struct Inspect {
     pub swap: Option<u64>,
     /// Linux: voluntary / involuntary context switches
     pub ctx: Option<(u64, u64)>,
+    /// macOS: total context switches from `PROC_PIDTASKINFO`
+    pub csw: Option<u64>,
 }
 
 /// Fields of /proc/<pid>/status the inspector shows (kB values in bytes).
@@ -2709,6 +2776,10 @@ fn inspect_mac(pid: i32, out: &mut Inspect) {
         out.idle_wakeups = Some(ri.f[2]);
         out.resident = Some(ri.f[6]);
         out.footprint = Some(ri.f[7]);
+    }
+    if let Some((threads, csw)) = d::read_task_info(pid) {
+        out.threads = Some(threads);
+        out.csw = Some(csw);
     }
     // PROC_PIDLISTFDS: an array of proc_fdinfo { int32 fd; uint32 type }
     let mut cap = 1024usize;
@@ -3003,7 +3074,7 @@ mod tests {
     fn write_row_and_parse_preserve_start_ms() {
         let mut out = String::from("\n");
         let p = Proc { pid: 42, ppid: 1, state: 'S', threads: 2, start_ms: Some(1_700_000_123_456), ..Default::default() };
-        write_row(&mut out, &p, "alice", "sleep 10", None);
+        write_row(&mut out, &p, "alice", "sleep 10", None, None);
         let (_, rows) = parse(out.as_bytes(), 8);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].pid, 42);
@@ -3011,7 +3082,7 @@ mod tests {
 
         let mut no_start = String::from("\n");
         let p2 = Proc { pid: 43, ppid: 1, state: 'S', threads: 1, start_ms: Some(0), ..Default::default() };
-        write_row(&mut no_start, &p2, "alice", "sleep 10", None);
+        write_row(&mut no_start, &p2, "alice", "sleep 10", None, None);
         let (_, rows2) = parse(no_start.as_bytes(), 8);
         assert_eq!(rows2[0].start_ms, None);
     }
@@ -3061,7 +3132,7 @@ mod tests {
         };
         // set_name would clean the tab; the wire format must cope anyway
         p.name = "my\tproc".to_string();
-        write_row(&mut b, &p, "alice", "my proc --flag\twith tab", None);
+        write_row(&mut b, &p, "alice", "my proc --flag\twith tab", None, None);
         b += "88\tbob\t1.0\t-\t-\t-\t-\t-\t-\tsh\t\textra\tcolumns\n";
         let (hdr, rows) = parse(b.as_bytes(), 4);
         assert_eq!(rows.len(), 2);
@@ -3088,7 +3159,7 @@ mod tests {
         // GPU %, VRAM bytes, 12-hour joules, assertion codes, cgroup; e12span header
         let mut b = String::from("sort=cpu\ne12span=3600\n\n");
         let q = Proc { pid: 5, gpu: Some(12.5), gpu_mem: Some(2_147_483_648), e12: Some(3600.4), sleep: "sys,disp".into(), ..Default::default() };
-        write_row(&mut b, &q, "u", "", Some("docker:a1b2c3d4e5f6"));
+        write_row(&mut b, &q, "u", "", Some("docker:a1b2c3d4e5f6"), Some("Visual Studio Code - Insiders.app"));
         let (h, r) = parse(b.as_bytes(), 4);
         assert_eq!(h.e12span, 3600.0);
         assert_eq!(r[0].gpu, Some(12.5));
@@ -3096,16 +3167,54 @@ mod tests {
         assert_eq!(r[0].e12, Some(3600.0));
         assert_eq!(r[0].sleep, "sys,disp");
         assert_eq!(r[0].cgroup, "docker:a1b2c3d4e5f6");
+        assert_eq!(r[0].bundle, "Visual Studio Code - Insiders.app");
         let proto_p = bedside_proto::procs::parse(b.as_bytes()).unwrap();
         assert_eq!(
-            (proto_p.processes[0].gpu, proto_p.processes[0].gpu_mem, proto_p.processes[0].cgroup.as_deref()),
-            (Some(12.5), Some(2_147_483_648), Some("docker:a1b2c3d4e5f6"))
+            (proto_p.processes[0].gpu, proto_p.processes[0].gpu_mem, proto_p.processes[0].cgroup.as_deref(), proto_p.processes[0].app_bundle.as_deref(),),
+            (Some(12.5), Some(2_147_483_648), Some("docker:a1b2c3d4e5f6"), Some("Visual Studio Code - Insiders.app"))
         );
         // an old or garbled answer: no rows, defaults
         assert!(parse(b"", 4).1.is_empty());
         let (h, r) = parse(b"sort=bogus\n\nnot-a-pid\tx\n", 4);
         assert!(r.is_empty());
         assert_eq!(h.sort, Key::Cpu);
+    }
+
+    #[test]
+    fn kern_procargs2_exec_path_detects_app_bundles_without_arg_false_positives() {
+        let make_procargs2 = |exec: &str, argv: &[&str]| -> Vec<u8> {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&(argv.len() as i32).to_le_bytes());
+            raw.extend_from_slice(exec.as_bytes());
+            raw.extend_from_slice(b"\0\0\0");
+            for a in argv {
+                raw.extend_from_slice(a.as_bytes());
+                raw.push(0);
+            }
+            raw
+        };
+
+        // Hyphenated app name ("Visual Studio Code - Insiders.app") must match!
+        let vscode = make_procargs2(
+            "/Applications/Visual Studio Code - Insiders.app/Contents/MacOS/Electron",
+            &["/Applications/Visual Studio Code - Insiders.app/Contents/MacOS/Electron", "--type=renderer"],
+        );
+        assert_eq!(proc_exec_path2(&vscode).and_then(mac_app_bundle_from_exec), Some("Visual Studio Code - Insiders.app"));
+
+        // Nested helper bundle rolls up to the outer `.app` bundle.
+        let brave_helper = make_procargs2(
+            "/Applications/Brave Browser.app/Contents/Frameworks/Brave Browser Helper (Renderer).app/Contents/MacOS/Brave Browser Helper (Renderer)",
+            &["Brave Browser Helper (Renderer)", "--type=renderer"],
+        );
+        assert_eq!(proc_exec_path2(&brave_helper).and_then(mac_app_bundle_from_exec), Some("Brave Browser.app"));
+
+        // CLI process passing a relative or absolute `.app/Contents/...` argument must NOT match!
+        let cat_rel = make_procargs2("/bin/cat", &["/bin/cat", "Applications/Foo.app/Contents/Resources/config.json"]);
+        assert_eq!(proc_args2(&cat_rel, 512), "/bin/cat Applications/Foo.app/Contents/Resources/config.json");
+        assert_eq!(proc_exec_path2(&cat_rel).and_then(mac_app_bundle_from_exec), None);
+
+        let open_abs = make_procargs2("/usr/bin/open", &["/usr/bin/open", "/Applications/Safari.app/Contents/Info.plist"]);
+        assert_eq!(proc_exec_path2(&open_abs).and_then(mac_app_bundle_from_exec), None);
     }
 
     #[test]
@@ -3237,6 +3346,7 @@ mod tests {
                 user: "alice".into(),
                 args: Some("worker --run".into()),
                 cgroup: Some("docker:a1b2c3d4e5f6".into()),
+                bundle: None,
             },
         );
         let mut out = String::new();

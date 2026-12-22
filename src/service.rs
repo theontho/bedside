@@ -693,12 +693,53 @@ fn status(env: &Env, cfg: &Config, opts: &Opts) -> io::Result<()> {
                 } else {
                     println!("{HELPER_LABEL}: not running (optional; 'bedside service helper-plist' for setup)");
                 }
+                if helper_binary_stale(Path::new(&env.bin), Path::new(HELPER_BIN)) == Some(true) {
+                    println!(
+                        "warning: {HELPER_BIN} differs from {} (update with: sudo install -o root -g wheel -m 755 \"{}\" {HELPER_BIN} && sudo launchctl kickstart -k system/{HELPER_LABEL})",
+                        env.bin, env.bin
+                    );
+                }
             }
         }
     }
     let what = if sys::IS_WINDOWS { "pipe" } else { "socket" };
     println!("{what} {}  ·  data {}  (bedside status for the daemon's view)", cfg.socket, cfg.data_dir.display());
     Ok(())
+}
+
+/// Compare the installed macOS privileged helper binary (`helper_bin`) against
+/// the running `bedside` binary (`current_bin`). Returns `None` if `helper_bin`
+/// does not exist or either file cannot be opened, `Some(false)` if they are
+/// the same file or have identical bytes, and `Some(true)` if the helper copy
+/// is stale after an upgrade.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn helper_binary_stale(current_bin: &Path, helper_bin: &Path) -> Option<bool> {
+    if !helper_bin.exists() {
+        return None;
+    }
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(current_bin), std::fs::canonicalize(helper_bin))
+        && a == b
+    {
+        return Some(false);
+    }
+    let mut fa = std::fs::File::open(current_bin).ok()?;
+    let mut fb = std::fs::File::open(helper_bin).ok()?;
+    if fa.metadata().ok()?.len() != fb.metadata().ok()?.len() {
+        return Some(true);
+    }
+    use std::io::Read as _;
+    let mut ba = [0u8; 64 * 1024];
+    let mut bb = [0u8; 64 * 1024];
+    loop {
+        let na = fa.read(&mut ba).ok()?;
+        if na == 0 {
+            return Some(false);
+        }
+        fb.read_exact(&mut bb[..na]).ok()?;
+        if ba[..na] != bb[..na] {
+            return Some(true);
+        }
+    }
 }
 
 /// A package manager's path for the binary that survives upgrades, for one
@@ -1153,5 +1194,27 @@ SERVICE_NAME: bedside
             hoff,
             ["sc.exe stop bedside-helper (may fail)", "wait until Windows Service bedside-helper is stopped", "sc.exe config bedside-helper start= disabled",]
         );
+    }
+
+    #[test]
+    fn helper_binary_stale_detects_missing_matching_and_diverged_copies() {
+        let dir = crate::store::TmpDir::new("helper-stale");
+        let cur = Path::new(&dir.0).join("bedside");
+        let hlp = Path::new(&dir.0).join("helper");
+        std::fs::write(&cur, b"binary-v2-payload").unwrap();
+
+        // Missing helper binary -> None
+        assert_eq!(helper_binary_stale(&cur, &hlp), None);
+        // Same path -> Some(false)
+        assert_eq!(helper_binary_stale(&cur, &cur), Some(false));
+        // Identical copy -> Some(false)
+        std::fs::write(&hlp, b"binary-v2-payload").unwrap();
+        assert_eq!(helper_binary_stale(&cur, &hlp), Some(false));
+        // Same length, different bytes -> Some(true)
+        std::fs::write(&hlp, b"binary-v1-payload").unwrap();
+        assert_eq!(helper_binary_stale(&cur, &hlp), Some(true));
+        // Different length -> Some(true)
+        std::fs::write(&hlp, b"short").unwrap();
+        assert_eq!(helper_binary_stale(&cur, &hlp), Some(true));
     }
 }

@@ -661,7 +661,7 @@ matches=12                     the request looked for a name: how many processes
 
 pid  user  cpu%  mem_bytes  read_B/s  write_B/s  rx_B/s  tx_B/s  watts  name  args
 ppid  state  threads  time_s  read_total  write_total  rx_total  tx_total  gpu%  e12_J  sleep
-start_ms  pgid  tpgid  gpu_mem  cgroup
+start_ms  pgid  tpgid  gpu_mem  cgroup  app_bundle
 ```
 
 The second and third lines continue the same row (one line per process on
@@ -730,6 +730,12 @@ The last five columns:
   app scopes such as `org.mozilla.firefox`). `-` for the root cgroup (`/`),
   unreadable paths, macOS, and Windows. Older daemons send 25 or 26 columns
   without `cgroup`; clients treat the absent column as unknown.
+- `app_bundle`: outermost `.app` bundle name on macOS derived from the
+  kernel executable path in `KERN_PROCARGS2` (e.g. `Brave Browser.app`,
+  `Visual Studio Code - Insiders.app`, capped at 64 bytes), used to group
+  app and nested helper subprocesses without misclassifying CLI arguments.
+  Omitted (or `-`) for non-bundle processes, Linux, Windows, and older
+  daemons.
 
 A field that is not available is `-` (e.g. disk I/O of another user's process
 on Linux, net everywhere but macOS). `cpu%` is of one core (can exceed 100).
@@ -1057,7 +1063,7 @@ as a generic error:
 | `truncated` | `disks,interfaces` | what the machine has more of than bedside records (also logged); absent when everything fits |
 | `note.cgroup` | text | Linux: this container has only cgroup v1, whose limits are not read |
 | `fs.<label>` | `fs.root=/` | mount point of filesystem series `fs.<label>.used`, `.size` and `.avail` (see [Series](#series)); labels hold only letters, digits, `_` and `-` |
-| `fs.<label>.dev` | `fs.nas.dev=sdb,sdc,sdd` | block devices (`d.<d>` series) under the filesystem: the disk of a partition, the slaves of a dm/md device, the member disks of a ZFS pool (Linux) |
+| `fs.<label>.dev` | `fs.nas.dev=sdb,sdc,sdd` | block devices (`d.<d>` series) under the filesystem: the disk of a partition, the slaves of a dm/md device, the member disks of a ZFS pool (Linux), or the backing physical whole disk(s) of an APFS container or partition (macOS) |
 | `home_fs` | `home_fs=root` | label of the filesystem that holds the daemon user's home directory (absent when it is none of the `fs.<label>`) |
 | `boot` | `1795946074` | boot time, Unix seconds (uptime = sample time − boot) |
 | `addr.<if>` | `addr.eth0=192.168.1.5` | first IPv4 address of the interface when the host description was made |
@@ -1131,7 +1137,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `cpu.usr`, `cpu.sys`, `cpu.iow`, `cpu.nice` | % | 1 | split (`iow` Linux only) |
 | `cpu.irq` | % | 10 | Linux: time in hardware and software interrupts (every 30 s; part of `cpu.sys`) |
 | `cpu.steal` | % | 10 | Linux: time the hypervisor gave to other machines (every 30 s; from the first time there is any) |
-| `ctxt`, `intr` | /s | 1 | Linux: context switches and interrupts (every 30 s; 2 significant digits) |
+| `ctxt`, `intr` | /s | 1 | Linux: context switches and interrupts; macOS: first-level hardware interrupts (`intr` via `IOReport` `Interrupt Statistics (by index)`) (every 30 s; 2 significant digits) |
 | `cpu.e`, `cpu.p`, `cpu.s` | % | 1 | efficiency / performance / super clusters (Apple Silicon including 3-tier M6, and Windows hybrid CPUs via `GetSystemCpuSetInformation`) |
 | `c.N` | % | 1 | per logical CPU |
 | `cpu.max` | % | 10 | busiest logical CPU (single-thread saturation the average hides) |
@@ -1140,6 +1146,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `cpu.mhz` | MHz | 1 | mean current frequency over all CPUs (Linux `scaling_cur_freq`, else `/proc/cpuinfo`, every 5 s; Windows Actual Frequency, falling back to `CallNtPowerInformation` every 5 s; macOS Apple Silicon IOReport DVFS + `pmgr` / `pmgr-child` tables, active-cluster weighted mean every 4 s) |
 | `cpu.e.mhz`, `cpu.p.mhz`, `cpu.s.mhz` | MHz | 1 | Apple Silicon per-tier active-residency weighted frequencies (efficiency, performance, and super on 3-tier chips such as M6; `0` when a tier is idle, every 4 s) |
 | `procs.run`, `procs.blk` | | 1 | runnable / blocked (Linux; Windows: runnable threads and threads waiting on paging/memory I/O) |
+| `procs.threads` | | 1 | macOS: total system thread count (`processor_set_statistics`, every 30 s) |
 | `forks` | /s | 1 | 2 significant digits |
 | `psi.cpu`, `psi.mem`, `psi.io` (+ `.f` for "full") | % | 1 | share of the interval stalled, from PSI totals |
 | `stall.cpu`, `stall.mem`, `stall.io` (+ `.f`) | ms/s | 1 | the same stall time as milliseconds per second (10× the resolution of `psi.*`; Linux) |
@@ -1161,7 +1168,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `fs.<label>.size` | MiB | 1 | filesystem size (labels and mount points in the info, `fs.<label>`) |
 | `fs.<label>.avail` | MiB | 1 | space available to unprivileged users (`statfs` `f_bavail`, Windows `GetDiskFreeSpaceEx`) |
 | `fs.<label>.used` | MiB | 1 | size − avail: what users cannot write any more, so used + avail = size as `df` shows it. It counts blocks reserved for root, and space shared by other datasets or volumes of a ZFS pool or APFS container (a pool's size is its datasets' used plus its free space) |
-| `fs.<label>.iused`, `fs.<label>.itotal` | | 1 | Linux: inodes in use and in all (every 30 s); absent where they are made on demand (btrfs, ZFS, FAT) |
+| `fs.<label>.iused`, `fs.<label>.itotal` | | 1 | Linux & macOS: inodes in use and in all (every 30 s); absent where they are made on demand (btrfs, ZFS, APFS, FAT/exFAT/NTFS) |
 | `d.<d>.r`, `d.<d>.w` | KiB/s | 1 | 2 significant digits |
 | `d.<d>.u` | % | 1 | busy time |
 | `d.<d>.rio`, `d.<d>.wio` | /s | 10 | Linux & macOS: read and write requests completed (30 s averages) |
