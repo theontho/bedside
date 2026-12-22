@@ -1001,6 +1001,9 @@ pub fn smc_describe(key: &[u8]) -> Option<(&'static str, SmcLabel)> {
             if &key[1..3] == b"fC" {
                 return Some(("other", Family("Fan Intake")));
             }
+            if key[1] == b'D' && key[2].is_ascii_digit() && key[3].is_ascii_digit() {
+                return Some(("other", Family("Display Zone")));
+            }
             Some(match k1 {
                 b'p' => ("cpu", Family("Performance Core")),
                 b'e' => ("cpu", Family("Efficiency Core")),
@@ -1012,6 +1015,7 @@ pub fn smc_describe(key: &[u8]) -> Option<(&'static str, SmcLabel)> {
                 b'H' => ("drives", Family("SSD")),
                 b'N' => ("drives", Family("SSD NAND")),
                 b'T' => ("other", Family("Thunderbolt")),
+                b'a' if key[2].is_ascii_digit() => ("soc", Family("SoC Sensor")),
                 b'a' => ("other", Family("Airflow")),
                 b'W' => ("other", Family("Wi-Fi")),
                 _ => ("other", Raw),
@@ -1049,17 +1053,25 @@ pub fn is_m1_family(cpu_name: &str) -> bool {
 }
 
 /// [`smc_describe`], with the M1 family's core sensors named as Performance /
-/// Efficiency cores and its other `Tp` keys as plain CPU sensors.
+/// Efficiency cores and its other `Tp` / `Te` summary keys as plain CPU sensors.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn smc_describe_on(key: &[u8], m1: bool) -> Option<(&'static str, SmcLabel)> {
     let g = smc_describe(key)?;
-    if m1 && key[0] == b'T' && key[1] == b'p' {
-        let fam = match M1_CORE_KEYS.iter().find(|(k, _)| k[..] == *key).map(|&(_, l)| l) {
-            Some("E-core") => "Efficiency Core",
-            Some("P-core") => "Performance Core",
-            _ => "CPU Sensor",
-        };
-        return Some(("cpu", SmcLabel::Family(fam)));
+    if m1 && key[0] == b'T' {
+        if key[1] == b'p' {
+            let fam = match M1_CORE_KEYS.iter().find(|(k, _)| k[..] == *key).map(|&(_, l)| l) {
+                Some("E-core") => "Efficiency Core",
+                Some("P-core") => "Performance Core",
+                _ => "CPU Sensor",
+            };
+            return Some(("cpu", SmcLabel::Family(fam)));
+        }
+        // On M1/M1 Pro, `Te00/Te01/Te02` are CPU die min/avg/max summary sensors
+        // (matching `TCMb`/`TCMz`), not individual Efficiency Cores (which are
+        // `Tp09` and `Tp0T`).
+        if key[1] == b'e' {
+            return Some(("cpu", SmcLabel::Family("CPU Sensor")));
+        }
     }
     Some(g)
 }
@@ -1109,7 +1121,7 @@ fn smc_pmu_rail_label(key: &[u8]) -> SmcLabel {
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn smc_power_label(key: &[u8]) -> SmcLabel {
-    const NAMES: [(&[u8], &str); 17] = [
+    const NAMES: [(&[u8], &str); 22] = [
         (b"PSTR", "System Total"),
         (b"PDTR", "DC Input"),
         (b"PD0R", "DC Input Rail"),
@@ -1117,16 +1129,21 @@ fn smc_power_label(key: &[u8]) -> SmcLabel {
         (b"PDBR", "Display Backlight"),
         (b"PBwo", "Display Backlight"),
         (b"PHPC", "Chip Package"),
+        (b"PHPS", "SoC Package"),
         (b"PPSM", "Chip Package Avg"),
         (b"PHPM", "Platform Baseline"),
         (b"PPMR", "SoC Main Rail"),
         (b"PPSR", "SSD Rail"),
         (b"PO5R", "5V Rail"),
+        (b"P5SR", "5V System Rail"),
         (b"PMVC", "Main 3.8V Bus"),
+        (b"PMVR", "Main Voltage Regulator"),
         (b"PN00", "NAND Storage"),
         (b"PUTC", "USB-C Ports"),
         (b"PUFC", "USB-C Front"),
         (b"PURC", "USB-C Rear"),
+        (b"PU1R", "USB-C Port 1"),
+        (b"PU2R", "USB-C Port 2"),
     ];
     if let Some((_, name)) = NAMES.iter().find(|n| n.0 == key) {
         return SmcLabel::Exact(name);
@@ -1139,7 +1156,8 @@ fn smc_power_label(key: &[u8]) -> SmcLabel {
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn smc_voltage_label(key: &[u8]) -> SmcLabel {
-    const NAMES: [(&[u8], &str); 4] = [(b"VD0R", "DC Input"), (b"VMVC", "Main 3.8V Bus"), (b"VSPC", "SoC 3.8V Rail"), (b"VRTC", "Clock Battery (RTC)")];
+    const NAMES: [(&[u8], &str); 5] =
+        [(b"VD0R", "DC Input"), (b"VMVC", "Main 3.8V Bus"), (b"VSPC", "SoC 3.8V Rail"), (b"VP0R", "Battery Bus"), (b"VRTC", "Clock Battery (RTC)")];
     if let Some((_, name)) = NAMES.iter().find(|n| n.0 == key) {
         return SmcLabel::Exact(name);
     }
@@ -1148,14 +1166,20 @@ fn smc_voltage_label(key: &[u8]) -> SmcLabel {
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn smc_current_label(key: &[u8]) -> SmcLabel {
-    const NAMES: [(&[u8], &str); 7] = [
+    const NAMES: [(&[u8], &str); 13] = [
         (b"ID0R", "DC Input"),
+        (b"IDBR", "Display Backlight"),
+        (b"IPBR", "Battery"),
         (b"IMVC", "Main 3.8V Bus"),
+        (b"IMVR", "Main Voltage Regulator"),
         (b"IO5R", "5V Rail"),
+        (b"I5SR", "5V System Rail"),
         (b"IPMR", "SoC Main Rail"),
         (b"IPSR", "SSD Rail"),
         (b"IUFC", "USB-C Front"),
         (b"IURC", "USB-C Rear"),
+        (b"IU1R", "USB-C Port 1"),
+        (b"IU2R", "USB-C Port 2"),
     ];
     if let Some((_, name)) = NAMES.iter().find(|n| n.0 == key) {
         return SmcLabel::Exact(name);
@@ -1541,12 +1565,20 @@ mod tests {
         assert_eq!(Raw.as_str(), "");
         assert!(smc_describe(b"F0Ac").is_none() && smc_describe(b"Tp0").is_none());
 
-        // M1 family: cores by iStat's map, other Tp keys plain CPU sensors
+        // M1 family: cores by iStat's map, other Tp and Te summary keys plain CPU sensors
         assert_eq!(smc_describe_on(b"Tp09", true), Some(("cpu", Family("Efficiency Core"))));
         assert_eq!(smc_describe_on(b"Tp0b", true), Some(("cpu", Family("Performance Core"))));
         assert_eq!(smc_describe_on(b"Tp02", true), Some(("cpu", Family("CPU Sensor"))));
+        assert_eq!(smc_describe_on(b"Te00", true), Some(("cpu", Family("CPU Sensor"))));
+        assert_eq!(smc_describe_on(b"Te01", false), Some(("cpu", Family("Efficiency Core"))));
         assert_eq!(smc_describe_on(b"Tp02", false), Some(("cpu", Family("Performance Core"))));
         assert_eq!(smc_describe_on(b"Tg05", true), smc_describe(b"Tg05"));
+        assert_eq!(smc_describe(b"Ta00"), Some(("soc", Family("SoC Sensor"))));
+        assert_eq!(smc_describe(b"TaLP"), Some(("other", Family("Airflow"))));
+        assert_eq!(smc_describe(b"TD00"), Some(("other", Family("Display Zone"))));
+        assert_eq!(smc_describe(b"PMVR"), Some(("power", Exact("Main Voltage Regulator"))));
+        assert_eq!(smc_describe(b"IDBR"), Some(("current", Exact("Display Backlight"))));
+        assert_eq!(smc_describe(b"VP0R"), Some(("voltage", Exact("Battery Bus"))));
         assert!(is_m1_family("Apple M1") && is_m1_family("Apple M1 Pro") && !is_m1_family("Apple M10") && !is_m1_family("Apple M2 Max"));
 
         // Three-tier formatting: exact names stay clean, families number 1..N when >1,

@@ -1391,7 +1391,7 @@ mod tests {
         assert!(replace_file(&d.join("dir"), b"x").is_err());
         // two writers at once: one of the two texts, whole
         std::thread::scope(|s| {
-            for b in [b'a', b'b'] {
+            for b in *b"ab" {
                 let p = d.join("link");
                 s.spawn(move || (0..20).for_each(|_| replace_file(&p, &[b; 4096]).unwrap()));
             }

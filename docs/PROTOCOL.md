@@ -1081,6 +1081,7 @@ as a generic error:
 | `note.vcio` | text | Linux (Raspberry Pi): why `/dev/vcio` is unavailable (add user to `video` group or install `bedside-vcio`) |
 | `note.power` | `IOReport unavailable` | macOS: why the `p.*` power series are missing |
 | `helper` | `1` | macOS: the root helper (`bedside macos-helper`) answers |
+| `note.helper` | `stale (update /Library/PrivilegedHelperTools/bedside)` | macOS: the active helper binary is older than the daemon and missing newer capabilities (`C` query) |
 | `nvml_paged_kib` | `18868` | NVML init memory paged out at start |
 | `price_per_kwh`, `currency` | `0.55`, `$` | from the config |
 | `baseline_watts`, `psu_efficiency` | `30`, `0.9` | wall-power estimate parameters |
@@ -1161,7 +1162,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `mem.press` | | 1 | macOS memory-pressure level: 1 normal, 2 warn, 4 critical (`kern.memorystatus_vm_pressure_level`) |
 | `mem.press.pct` | % | 1 | macOS memory-pressure percentage: `100 − kern.memorystatus_level` (0–100, matching Activity Monitor) |
 | `mem.dcmp` | /s | 1 | macOS decompressions per second; 2 significant digits |
-| `mem.bw` | GB/s | 10 | Apple Silicon unified memory bandwidth (read + write, IOReport `PMP` / `DCS BW` `AMCC RD+WR`, every 4 s) |
+| `mem.bw` | GB/s | 10 | Apple Silicon unified memory bandwidth (read + write, exact `AMC Stats` / `Perf Counters` `DCS` byte counters on M1–M5, falling back to `PMP` / `DCS BW` `AMCC RD+WR` / `RD+WR` histograms, every 4 s) |
 | `swap.total`, `swap.used` | MiB | 1 | |
 | `swap.in`, `swap.out`, `majflt` | pages/s | 1 | 2 significant digits; macOS `majflt` = page-ins; Windows emits `majflt` (`PageReadCount`) and `swap.out` (`DirtyPagesWriteCount`) from `SystemPerformanceInformation` |
 | `zram.orig`, `zram.mem` | MiB | 1 | |
@@ -1239,7 +1240,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `t.board` | °C | 1 | hottest motherboard sensor (Super I/O, WMI or EC hwmon chips; Linux) |
 | `wifi.rssi`, `wifi.noise` | dBm | 1 | Wi-Fi signal and noise (macOS: `macos-helper` when active, else unprivileged CoreWLAN fallback, every 10 s; Linux: unprivileged `nl80211` station query with `/proc/net/wireless` fallback for signal and noise, first associated interface, every 10 s; Windows `wlanapi.dll` `wifi.rssi` every 10 s via location-free `wlan_intf_opcode_realtime_connection_quality`, `wlan_intf_opcode_rssi`, or signal-quality mapping) |
 | `wifi.rate` | Mb/s | 10 | Wi-Fi link rate (macOS: `macos-helper` when active, else unprivileged CoreWLAN fallback; Linux: unprivileged `nl80211` TX/RX station bitrate; Windows `wlanapi.dll` `ulTxRate`/`ulRxRate`, every 10 s) |
-| `wifi.cca` | % | 1 | Wi-Fi channel utilization / airtime busy % (macOS `macos-helper` `wdutil info`, Linux unprivileged `nl80211` `GET_SURVEY`, every 10 s; channel string in `wifi.channel` info key) |
+| `wifi.cca` | % | 1 | Wi-Fi channel utilization / airtime busy % (macOS: `macos-helper` `wdutil info`, falling back to unprivileged IOReport `Channel / CCA Last Reported` on the background poller thread; Linux: unprivileged `nl80211` `GET_SURVEY`, every 10 s; channel and PHY mode string in `wifi.channel` info key via `wdutil` or unprivileged CoreWLAN `CWChannel`/`activePHYMode` on macOS, or `nl80211` on Linux) |
 | `thermal` | | 1 | thermal pressure (0 nominal .. 4: macOS `thermalState`; Linux max cooling-device throttle ratio) |
 | `x.<name>` | | 100 | custom metrics: the numbers in the files of `[custom] dir`, every 10 s (docs/METRICS.md, "Custom metrics") |
 | `cg.<label>.cpu` | % | 10 | Linux `[cgroups]`: cgroup v2 CPU usage (% of one core, from `cpu.stat`), sparse every `[cgroups] every` |

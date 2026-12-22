@@ -514,6 +514,9 @@ impl StorageHealth {
         for e in self.smart.iter().filter(|e| e.seen) {
             let status = if e.data.healthy { "ok".to_string() } else { format!("warn(0x{:02x})", e.data.critical_warning) };
             write_text(out, "drives", &format!("{} health", e.data.dev), &status);
+            if let Some(t) = e.data.temp_c {
+                write_row(out, "drives", &format!("{} temp", e.data.dev), "C", Some(f64::from(t)), None);
+            }
             if let Some(wear) = e.data.wear_pct {
                 write_row(out, "drives", &format!("{} wear", e.data.dev), "%", Some(f64::from(wear)), Some(100.0));
             }
@@ -777,6 +780,7 @@ unused devices: <none>
         assert!(sens.contains("drives\tZFS nas\t\tONLINE"), "{sens}");
         assert!(sens.contains("drives\tmd md0\t\traid1 1/2 degraded"), "{sens}");
         assert!(sens.contains("drives\tnvme0 health\t\twarn(0x04)"), "{sens}");
+        assert!(sens.contains("drives\tnvme0 temp\tC\t41.00"), "{sens}");
         assert!(sens.contains("drives\tnvme0 wear\t%\t12\t100"), "{sens}");
         assert!(sens.contains("drives\tnvme0 spare\t%\t95\t100"), "{sens}");
         assert!(sens.contains("drives\tnvme0 power-on\th\t500"), "{sens}");
