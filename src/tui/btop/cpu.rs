@@ -30,9 +30,10 @@ fn core_summary_inner(st: &State, nc: usize, max_w: Option<usize>) -> crate::tui
             hot += 1;
         }
     }
-    let ep = match (d.get("cpu.e"), d.get("cpu.p")) {
-        (Some(e), Some(p)) => sf!(40, "E {e:.0}% P {p:.0}% · "),
-        _ => sf!(40, ""),
+    let ep = match (d.get("cpu.e"), d.get("cpu.p"), d.get("cpu.s")) {
+        (Some(e), Some(p), Some(su)) => sf!(48, "E {e:.0}% P {p:.0}% S {su:.0}% · "),
+        (Some(e), Some(p), None) => sf!(48, "E {e:.0}% P {p:.0}% · "),
+        _ => sf!(48, ""),
     };
     if let Some(mx) = d.get("cpu.max") {
         topv = mx;
@@ -1036,8 +1037,10 @@ fn core_entry(
     }
 }
 
-fn e_break(st: &State) -> Option<usize> {
-    st.info.num("cores.e").map(|e| e.max(0.0) as usize)
+fn cluster_breaks(st: &State) -> [Option<usize>; 2] {
+    let e = st.info.num("cores.e").map(|n| n.max(0.0) as usize).filter(|&n| n > 0);
+    let s = st.info.num("cores.s").map(|n| n.max(0.0) as usize).filter(|&n| n > 0);
+    [e, e.zip(s).map(|(e, s)| e + s)]
 }
 
 /// Core `i`'s compact number and its value.
@@ -1051,7 +1054,7 @@ fn core_number_rows(st: &State, nc: usize, w: usize) -> usize {
     if nc == 0 {
         return 0;
     }
-    let mut wr = CoreWrap::new(w, e_break(st));
+    let mut wr = CoreWrap::new(w, cluster_breaks(st));
     for i in 0..nc {
         wr.place(i, core_number(st, i).1.len());
     }
@@ -1063,7 +1066,7 @@ fn core_numbers(st: &State, s: &mut Screen, g: Reg, nc: usize) -> usize {
     if nc == 0 {
         return 0;
     }
-    let mut wr = CoreWrap::new(g.r.w, e_break(st));
+    let mut wr = CoreWrap::new(g.r.w, cluster_breaks(st));
     for i in 0..nc {
         let (v, txt) = core_number(st, i);
         let (_, sep_x, x) = wr.place(i, txt.len());

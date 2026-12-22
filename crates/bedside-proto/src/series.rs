@@ -42,6 +42,8 @@ pub const CPU_NICE: &str = "cpu.nice";
 pub const CPU_E: &str = "cpu.e";
 /// Apple performance cluster busy: % (scale 1)
 pub const CPU_P: &str = "cpu.p";
+/// Apple super cluster busy (3-tier chips such as M6): % (scale 1)
+pub const CPU_S: &str = "cpu.s";
 /// the busiest logical CPU: % (scale 10)
 pub const CPU_MAX: &str = "cpu.max";
 /// logical CPUs at or above 80 % busy (scale 1)
@@ -417,7 +419,7 @@ pub fn group(name: &str) -> SeriesGroup {
 /// (`gN.*`, `aN.*`, `iN.*`, `m0.*`, `v0.*`).
 pub fn unit(name: &str) -> Option<&'static str> {
     let fixed = match name {
-        "cpu" | "cpu.usr" | "cpu.sys" | "cpu.iow" | "cpu.nice" | "cpu.e" | "cpu.p" | "cpu.max" | "cpu.irq" | "cpu.steal" | "batt" | "arc.hit"
+        "cpu" | "cpu.usr" | "cpu.sys" | "cpu.iow" | "cpu.nice" | "cpu.e" | "cpu.p" | "cpu.s" | "cpu.max" | "cpu.irq" | "cpu.steal" | "batt" | "arc.hit"
         | "mem.press.pct" => Some("%"),
         "cpu.nbusy" | "load1" | "load5" | "load15" | "procs.run" | "procs.blk" | "mem.press" | "thermal" | "procs" | "ac" | "pi.uv" | "tcp.estab" => Some(""),
         "cpu.mhz" => Some("MHz"),

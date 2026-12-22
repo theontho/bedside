@@ -1897,6 +1897,30 @@ fn mobile_graphs_are_tall_and_layout_is_clean() {
         *v = (*v).min(60);
     }
     assert!(core_summary_fit(&st, 10, 20).contains("max c"));
+
+    // 3-tier Apple Silicon (E / P / S) shows S% in summary and two cluster breaks
+    for (k, v) in [("cpu.e", 12), ("cpu.p", 34), ("cpu.s", 88)] {
+        if let Some(&idx) = st.dir.map.get(k) {
+            st.dir.vals[idx] = v;
+        } else {
+            let idx = st.dir.names.len();
+            st.dir.names.push(k.into());
+            st.dir.scales.push(1);
+            st.dir.vals.push(v);
+            st.dir.map.insert(k.into(), idx);
+        }
+    }
+    let sum3 = core_summary_fit(&st, 10, 80);
+    assert!(sum3.contains("E 12%") && sum3.contains("P 34%") && sum3.contains("S 88%"), "{sum3}");
+    let mut wr = CoreWrap::new(80, [Some(6), Some(8)]);
+    let mut seps = Vec::new();
+    for i in 0..12 {
+        let (_, sx, _) = wr.place(i, 2);
+        if sx.is_some() {
+            seps.push(i);
+        }
+    }
+    assert_eq!(seps, vec![6, 8]);
 }
 
 #[test]

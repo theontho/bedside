@@ -77,10 +77,10 @@ every 30 s):
   (`t.board`) and battery power (`batt.w`) are also stored.
 
 **macOS** (every 2 s, no sudo):
-- CPU per core with efficiency/performance cluster averages, the busiest
-  core and the cores at or above 80 %; 1/5/15-minute load; active-residency
-  weighted CPU frequency (`cpu.mhz`, Apple Silicon via IOReport DVFS +
-  `pmgr` tables).
+- CPU per core with efficiency/performance (and on 3-tier M6+ chips, super)
+  cluster averages, the busiest core and the cores at or above 80 %;
+  1/5/15-minute load; active-residency weighted CPU frequency (`cpu.mhz`,
+  Apple Silicon via IOReport DVFS + `pmgr` / `pmgr-child` tables).
 - Memory as Activity Monitor computes it, split into app, wired, compressed,
   cached files and free, and swap; the memory-pressure percentage
   (`mem.press.pct`, 0–100 as Activity Monitor shows) and jetsam band
@@ -97,9 +97,10 @@ every 30 s):
   for every 60 s); disk images are skipped; plus unprivileged internal NVMe
   SMART health, wear, spare, power-on hours and media errors every 5 minutes
   via `IOKit` `NVMeSMARTLib.plugin`.
-- From IOReport: CPU, GPU, ANE and DRAM power, GPU utilization, and Apple
-  Silicon CPU/GPU clock frequencies (`cpu.mhz`, `m0.clk`) mapped from
-  DVFS state residency via `pmgr` `voltage-states*` tables.
+- From IOReport: CPU, GPU, ANE and DRAM power (with `PMP` / `Energy` fallback
+  for CPU power on M6+ where `Energy Model` omits it), GPU utilization, and
+  Apple Silicon CPU/GPU clock frequencies (`cpu.mhz`, `m0.clk`) mapped from
+  DVFS state residency via `pmgr` / `pmgr-child` `voltage-states*` tables.
 - GPU unified memory in use and allocated (`AGXAccelerator` PerformanceStatistics)
   on Apple Silicon; on Intel Macs and eGPUs (when Apple Silicon `IOReport` and
   `AGXAccelerator` are absent), generic `IOAccelerator` `PerformanceStatistics`

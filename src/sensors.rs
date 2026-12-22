@@ -629,6 +629,18 @@ pub fn smc_group(key: &[u8]) -> Option<(&'static str, &'static str)> {
             if &key[2..] == b"0P" && k1 == b's' {
                 return Some(("other", "Palm rest"));
             }
+            if k1 == b'V' {
+                return Some(match key {
+                    b"TVDC" => ("cpu", "CPU die"),
+                    b"TVDE" => ("cpu", "E-cluster"),
+                    b"TVDP" => ("cpu", "P-cluster"),
+                    b"TVDG" => ("gpu", "GPU die"),
+                    b"TVDA" => ("soc", "ANE die"),
+                    b"TVD0" => ("soc", "Die max"),
+                    b"TVN0" | b"TVN1" | b"TVNS" => ("drives", "NAND"),
+                    _ => ("other", ""),
+                });
+            }
             Some(match k1 {
                 b'p' => ("cpu", "P-core"),
                 b'e' => ("cpu", "E-core"),
@@ -688,7 +700,8 @@ pub fn smc_group_on(key: &[u8], m1: bool) -> Option<(&'static str, &'static str)
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn smc_power_name(key: &[u8]) -> &'static str {
-    const NAMES: [(&[u8], &str); 5] = [(b"PSTR", "System total"), (b"PDTR", "DC in"), (b"PPBR", "Battery"), (b"PDBR", "Display"), (b"PBwo", "Display")];
+    const NAMES: [(&[u8], &str); 6] =
+        [(b"PSTR", "System total"), (b"PDTR", "DC in"), (b"PPBR", "Battery"), (b"PDBR", "Display"), (b"PBwo", "Display"), (b"PHPC", "SoC package")];
     NAMES.iter().find(|n| n.0 == key).map_or("", |n| n.1)
 }
 
@@ -969,6 +982,10 @@ mod tests {
         assert_eq!(smc_group(b"Tg0D").unwrap().0, "gpu");
         assert_eq!(smc_group(b"Ts0P").unwrap().1, "Palm rest");
         assert_eq!(smc_group(b"PSTR").unwrap().1, "System total");
+        assert_eq!(smc_group(b"PHPC"), Some(("power", "SoC package")));
+        assert_eq!(smc_group(b"TVDG"), Some(("gpu", "GPU die")));
+        assert_eq!(smc_group(b"TVDC"), Some(("cpu", "CPU die")));
+        assert_eq!(smc_group(b"TVN0"), Some(("drives", "NAND")));
         assert_eq!(smc_group(b"VD0R").unwrap().0, "voltage");
         assert!(smc_group(b"F0Ac").is_none() && smc_group(b"Tp0").is_none());
         // the M1 family: cores by iStat's map, the other Tp keys plain CPU

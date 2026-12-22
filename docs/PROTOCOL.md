@@ -1043,6 +1043,7 @@ as a generic error:
 | `cpu` | `Ryzen 5 5600X 6-Core` | CPU model (ARM without a model name: the core, `Cortex-A72`) |
 | `cores` | `12` | logical CPUs |
 | `cores.e` | `2` | efficiency cores (Apple Silicon; they are `c.0 .. c.(e-1)`) |
+| `cores.s` | `2` | super cores on 3-tier Apple Silicon such as M6 (`c.e .. c.(e+s-1)`); absent on 2-tier and homogeneous CPUs |
 | `gpu.<p>` | `gpu.g0=RTX 3090` | one per GPU; `<p>` is the series prefix: `gN` NVIDIA (and Windows DXGI/D3DKMT / macOS `IOAccelerator` GPUs), `aN` AMD, `iN` Intel (`i915`/`xe`), `m0` Apple, `v0` Broadcom V3D (Raspberry Pi) |
 | `gpu_series.<p>` | `gpu_series.a0=amd,a0.u,a0.vram,a0.vramt,a0.pw,a0.t` | one per GPU: its vendor (`nvidia`, `amd`, `intel`, `apple`, `broadcom`, `other`), then the names of its usage (%), memory used and memory total (MiB), power (W) and temperature (°C) series, comma-separated, empty where it has none. Later versions may append fields. Read it instead of guessing names from the prefix letter |
 | `board` | `board=Raspberry Pi 4 Model B Rev 1.2` | Linux: the device tree's model (ARM boards); absent elsewhere |
@@ -1126,12 +1127,12 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `cpu.irq` | % | 10 | Linux: time in hardware and software interrupts (every 30 s; part of `cpu.sys`) |
 | `cpu.steal` | % | 10 | Linux: time the hypervisor gave to other machines (every 30 s; from the first time there is any) |
 | `ctxt`, `intr` | /s | 1 | Linux: context switches and interrupts (every 30 s; 2 significant digits) |
-| `cpu.e`, `cpu.p` | % | 1 | Apple efficiency / performance clusters |
+| `cpu.e`, `cpu.p`, `cpu.s` | % | 1 | Apple efficiency / performance / super (3-tier chips such as M6) clusters |
 | `c.N` | % | 1 | per logical CPU |
 | `cpu.max` | % | 10 | busiest logical CPU (single-thread saturation the average hides) |
 | `cpu.nbusy` | | 1 | logical CPUs at or above 80 % busy |
 | `load1`, `load5`, `load15` | | 100 | 1, 5 and 15-minute load averages |
-| `cpu.mhz` | MHz | 1 | mean current frequency over all CPUs (Linux `scaling_cur_freq`, else `/proc/cpuinfo`, every 5 s; Windows `CallNtPowerInformation`, every 5 s; macOS Apple Silicon IOReport DVFS + `pmgr` tables, active-cluster weighted mean every 4 s) |
+| `cpu.mhz` | MHz | 1 | mean current frequency over all CPUs (Linux `scaling_cur_freq`, else `/proc/cpuinfo`, every 5 s; Windows `CallNtPowerInformation`, every 5 s; macOS Apple Silicon IOReport DVFS + `pmgr` / `pmgr-child` tables, active-cluster weighted mean every 4 s) |
 | `procs.run`, `procs.blk` | | 1 | runnable / blocked (Linux; Windows: runnable threads and threads waiting on paging/memory I/O) |
 | `forks` | /s | 1 | 2 significant digits |
 | `psi.cpu`, `psi.mem`, `psi.io` (+ `.f` for "full") | % | 1 | share of the interval stalled, from PSI totals |
@@ -1196,12 +1197,12 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `m0.u` | % | 1 | Apple GPU active residency |
 | `m0.mem`, `m0.memt` | MiB | 1 | Apple GPU: unified memory it has in use / allocated (every few seconds) |
 | `m0.t` | °C | 1 | Apple GPU temperature |
-| `m0.clk` | MHz | 1 | Apple GPU effective clock while active (`0` when `OFF`; IOReport `GPUPH` + `pmgr` DVFS, every 4 s) |
+| `m0.clk` | MHz | 1 | Apple GPU effective clock while active (`0` when `OFF`; IOReport `GPUPH` + `pmgr` / `pmgr-child` / `sgx` DVFS, every 4 s) |
 | `p.module` | W | 10 | Jetson AGX Orin module input, sum of all three rails below when available |
 | `p.module.gpu_soc`, `p.module.cpu_cv`, `p.module.5v` | W | 10 | INA3221 VDD_GPU_SOC, VDD_CPU_CV and VIN_SYS_5V0 respectively (mV × mA / 10⁶) |
 | `p.pkg`, `p.core`, `p.psys` | W | 10 | Linux RAPL / `amd_energy` package (summed across sockets), CPU cores, and platform (`psys`) power |
 | `p.apu`, `p.apu.cpu`, `p.apu.soc`, `p.apu.gfx` | W | 10 | AMD APU (gpu_metrics) |
-| `p.cpu`, `p.gpu`, `p.ane`, `p.dram` | W | 10 | Apple IOReport energy model (4 s averages). On Linux, `p.dram` is RAPL DRAM power. |
+| `p.cpu`, `p.gpu`, `p.ane`, `p.dram` | W | 10 | Apple IOReport energy model (4 s averages; on M6+, where `Energy Model` omits CPU energy, `p.cpu` falls back to `PMP` / `Energy` histograms and absent rails are omitted). On Linux, `p.dram` is RAPL DRAM power. |
 | `p.sys` | W | 10 | whole Mac (SMC `PSTR`, every sample; without it the battery controller's `SystemLoad`) |
 | `p.display` | W | 10 | Mac built-in display backlight (SMC `PDBR`, or `PBwo` on M5; about every 5 s, instantaneous); absent without such a key |
 | `p.in` | W | 10 | Mac laptops: power drawn from the adapter, 0 on battery (PowerTelemetryData `SystemPowerIn`, every 10 s) |
