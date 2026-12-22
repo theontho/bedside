@@ -59,11 +59,14 @@ pub struct Params {
     /// from `INFO` `power_est`, used only when no direct power rail exists and
     /// `batt.w >= -0.05` (plugged into AC).
     pub power_est: Option<(f64, f64)>,
+    /// Optional GPU-utilization slope (watts per 100% GPU busy) from `INFO`
+    /// `power_est.gpu` when calibrated alongside `power_est`.
+    pub power_est_gpu: f64,
 }
 
 impl Default for Params {
     fn default() -> Self {
-        Params { baseline_watts: 30.0, psu_efficiency: 0.9, model: false, power_est: None }
+        Params { baseline_watts: 30.0, psu_efficiency: 0.9, model: false, power_est: None, power_est_gpu: 0.0 }
     }
 }
 
@@ -102,7 +105,8 @@ pub fn wall(look: &dyn Fn(&str) -> Option<f64>, names: &[String], p: Params) -> 
         if let Some((base, slope)) = p.power_est
             && let Some(cpu) = look(series::CPU)
         {
-            return Some(Wall { w: PowerEst::eval(base, slope, cpu), method: Method::BatteryModel });
+            let gpu = names.iter().find(|n| is_gpu_util(n)).and_then(|n| look(n)).unwrap_or(0.0);
+            return Some(Wall { w: PowerEst::eval_with_gpu(base, slope, p.power_est_gpu, cpu, gpu), method: Method::BatteryModel });
         }
     }
     None
@@ -122,6 +126,7 @@ pub struct WallPlan {
     p_pkg: Option<usize>,
     batt_w: Option<usize>,
     cpu: Option<usize>,
+    gpu_u: Option<usize>,
     gpus: Vec<usize>,
     params: Params,
 }
@@ -129,6 +134,7 @@ pub struct WallPlan {
 impl WallPlan {
     pub fn new(all_names: &[String], find_idx: impl Fn(&str) -> Option<usize>, params: Params) -> Self {
         let gpus = all_names.iter().filter(|n| is_gpu_power(n)).filter_map(|n| find_idx(n)).collect();
+        let gpu_u = all_names.iter().find(|n| is_gpu_util(n)).and_then(|n| find_idx(n));
         WallPlan {
             p_sys: find_idx(series::P_SYS),
             p_module: find_idx(series::P_MODULE),
@@ -141,6 +147,7 @@ impl WallPlan {
             p_pkg: find_idx(series::P_PKG),
             batt_w: find_idx(series::BATT_W),
             cpu: find_idx(series::CPU),
+            gpu_u,
             gpus,
             params,
         }
@@ -179,7 +186,8 @@ impl WallPlan {
             if let Some((base, slope)) = self.params.power_est
                 && let Some(cpu) = self.cpu.and_then(&get)
             {
-                return Some(Wall { w: PowerEst::eval(base, slope, cpu), method: Method::BatteryModel });
+                let gpu = self.gpu_u.and_then(&get).unwrap_or(0.0);
+                return Some(Wall { w: PowerEst::eval_with_gpu(base, slope, self.params.power_est_gpu, cpu, gpu), method: Method::BatteryModel });
             }
         }
         None
@@ -191,14 +199,26 @@ pub fn is_gpu_power(n: &str) -> bool {
     matches!(n.as_bytes().first(), Some(b'g' | b'a' | b'i')) && series::power_role(n) == Some(PowerRole::Gpu)
 }
 
+/// Primary GPU utilization series (`q0.u`, `g0.u`, `a0.u`, `i0.u`, `m0.u`, `v0.u`).
+pub fn is_gpu_util(n: &str) -> bool {
+    let b = n.as_bytes();
+    b.len() >= 4 && matches!(b[0], b'q' | b'g' | b'a' | b'i' | b'm' | b'v') && b[1].is_ascii_digit() && n.ends_with(".u")
+}
+
 /// The series `wall` may read, for a query. On battery-only hosts (no direct
-/// power rail besides `batt.w`), also includes `cpu` so battery-calibrated AC
-/// estimation works in `summary`, `export --wall`, and the fleet period view.
+/// power rail besides `batt.w`), also includes `cpu` (and the primary GPU
+/// utilization series, if any) so battery-calibrated AC estimation works in
+/// `summary`, `export --wall`, and the fleet period view.
 pub fn inputs(names: &[String]) -> Vec<String> {
     let mut out: Vec<String> = names.iter().filter(|n| is_gpu_power(n) || FIXED.contains(&n.as_str())).cloned().collect();
     let only_batt = out.len() == 1 && out[0] == series::BATT_W;
-    if only_batt && names.iter().any(|n| n == series::CPU) {
-        out.push(series::CPU.to_string());
+    if only_batt {
+        if names.iter().any(|n| n == series::CPU) {
+            out.push(series::CPU.to_string());
+        }
+        if let Some(gu) = names.iter().find(|n| is_gpu_util(n)) {
+            out.push(gu.clone());
+        }
     }
     out
 }
@@ -216,45 +236,79 @@ pub fn bucket_secs(covered: Option<f64>, n: i64, interval: u32, step: u32) -> f6
     }
 }
 
-/// Online 1D ordinary least-squares estimator of whole-machine system power on
-/// AC (`W ≈ base_w + slope_w * cpu_frac`), calibrated solely from a laptop's
-/// own measured battery discharge history (`ac == 0 && batt.w < -0.1`).
+/// Online 2D ordinary least-squares estimator of whole-machine system power on
+/// AC (`W ≈ base_w + cpu_slope * cpu_frac + gpu_slope * gpu_frac`), calibrated
+/// solely from a laptop's own measured battery discharge history
+/// (`ac == 0 && batt.w < -0.1`). Falls back to 1D CPU regression when GPU
+/// variance is low, and to a constant mean estimate when CPU variance is low.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PowerEst {
     n: u64,
     sum_x: f64,
+    sum_g: f64,
     sum_y: f64,
     sum_xx: f64,
+    sum_gg: f64,
+    sum_xg: f64,
     sum_xy: f64,
+    sum_gy: f64,
 }
 
 impl PowerEst {
     /// Record one measured battery discharge observation (`cpu_pct` in 0..=100,
-    /// `discharge_w` > 0 in watts).
+    /// `discharge_w` > 0 in watts) with `gpu_pct = 0.0`.
+    #[cfg(test)]
     pub fn push(&mut self, cpu_pct: f64, discharge_w: f64) {
-        if !cpu_pct.is_finite() || !discharge_w.is_finite() || !(0.2..=300.0).contains(&discharge_w) {
+        self.push_with_gpu(cpu_pct, 0.0, discharge_w);
+    }
+
+    /// Record one measured battery discharge observation (`cpu_pct`, `gpu_pct`
+    /// in 0..=100, `discharge_w` > 0 in watts).
+    pub fn push_with_gpu(&mut self, cpu_pct: f64, gpu_pct: f64, discharge_w: f64) {
+        if !cpu_pct.is_finite() || !gpu_pct.is_finite() || !discharge_w.is_finite() || !(0.2..=300.0).contains(&discharge_w) {
             return;
         }
         let x = (cpu_pct / 100.0).clamp(0.0, 1.0);
+        let g = (gpu_pct / 100.0).clamp(0.0, 1.0);
         self.n = self.n.saturating_add(1);
         self.sum_x += x;
+        self.sum_g += g;
         self.sum_y += discharge_w;
         self.sum_xx += x * x;
+        self.sum_gg += g * g;
+        self.sum_xg += x * g;
         self.sum_xy += x * discharge_w;
+        self.sum_gy += g * discharge_w;
     }
 
-    /// Fitted `(base_w, slope_w)` once at least 5 discharge observations exist.
-    pub fn fit(&self) -> Option<(f64, f64)> {
+    /// Fitted `(base_w, cpu_slope_w, gpu_slope_w)` once at least 5 discharge
+    /// observations exist.
+    pub fn fit_full(&self) -> Option<(f64, f64, f64)> {
         if self.n < 5 {
             return None;
         }
         let n = self.n as f64;
         let mx = self.sum_x / n;
+        let mg = self.sum_g / n;
         let my = self.sum_y / n;
         let var_x = (self.sum_xx / n - mx * mx).max(0.0);
+        let var_g = (self.sum_gg / n - mg * mg).max(0.0);
+        let cov_xg = self.sum_xg / n - mx * mg;
+        let cov_xy = self.sum_xy / n - mx * my;
+        let cov_gy = self.sum_gy / n - mg * my;
+        let det = var_x * var_g - cov_xg * cov_xg;
+        if var_x >= 0.0005 && var_g >= 0.002 && det > 1e-6 {
+            let raw_a = (var_g * cov_xy - cov_xg * cov_gy) / det;
+            let raw_b = (var_x * cov_gy - cov_xg * cov_xy) / det;
+            if raw_b >= 1.0 {
+                let a = raw_a.clamp(4.0, 150.0);
+                let b = raw_b.clamp(0.0, 100.0);
+                let base = (my - a * mx - b * mg).clamp(1.0, 60.0);
+                return Some((base, a, b));
+            }
+        }
         let (base, slope) = if var_x >= 0.0005 {
-            let cov = self.sum_xy / n - mx * my;
-            let slope = (cov / var_x).clamp(4.0, 150.0);
+            let slope = (cov_xy / var_x).clamp(4.0, 150.0);
             let base = (my - slope * mx).clamp(1.0, 60.0);
             (base, slope)
         } else {
@@ -263,13 +317,24 @@ impl PowerEst {
             // load samples arrive (never add a guessed slope on top of `my`).
             (my.clamp(1.0, 200.0), 0.0)
         };
-        Some((base, slope))
+        Some((base, slope, 0.0))
+    }
+
+    /// Fitted `(base_w, cpu_slope_w)` once at least 5 discharge observations exist.
+    pub fn fit(&self) -> Option<(f64, f64)> {
+        self.fit_full().map(|(b, a, _)| (b, a))
     }
 
     /// Format as `INFO` value `base,slope` (e.g. `"4.6,43.6"`).
     pub fn format_info(&self) -> Option<String> {
         let (b, s) = self.fit()?;
         Some(format!("{b:.1},{s:.1}"))
+    }
+
+    /// Format optional `INFO` `power_est.gpu` slope when calibrated (`>= 1.0 W`).
+    pub fn format_gpu_info(&self) -> Option<String> {
+        let (_, _, g) = self.fit_full()?;
+        (g >= 1.0).then(|| format!("{g:.1}"))
     }
 
     /// Parse `INFO` `power_est=base,slope`.
@@ -280,9 +345,21 @@ impl PowerEst {
         (base.is_finite() && slope.is_finite() && (0.5..=200.0).contains(&base) && (0.0..=500.0).contains(&slope)).then_some((base, slope))
     }
 
+    /// Parse optional `INFO` `power_est.gpu=slope`.
+    pub fn parse_gpu_info(s: &str) -> Option<f64> {
+        let g: f64 = s.trim().parse().ok()?;
+        (g.is_finite() && (0.0..=300.0).contains(&g)).then_some(g)
+    }
+
     /// Estimated whole-machine watts at `cpu_pct` (0..=100).
+    #[cfg(test)]
     pub fn eval(base: f64, slope: f64, cpu_pct: f64) -> f64 {
-        (base + slope * (cpu_pct / 100.0).clamp(0.0, 1.0)).max(0.5)
+        Self::eval_with_gpu(base, slope, 0.0, cpu_pct, 0.0)
+    }
+
+    /// Estimated whole-machine watts at `cpu_pct` and `gpu_pct` (0..=100).
+    pub fn eval_with_gpu(base: f64, cpu_slope: f64, gpu_slope: f64, cpu_pct: f64, gpu_pct: f64) -> f64 {
+        (base + cpu_slope * (cpu_pct / 100.0).clamp(0.0, 1.0) + gpu_slope * (gpu_pct / 100.0).clamp(0.0, 1.0)).max(0.5)
     }
 }
 
@@ -306,14 +383,12 @@ mod tests {
     fn module_is_a_measured_part_and_sys_takes_precedence() {
         let names = inputs(&["p.module".into(), "p.module.5v".into(), "g0.pw".into(), "p.sys".into()]);
         assert_eq!(names, ["p.module", "g0.pw", "p.sys"]);
-        let plan =
-            WallPlan::new(&names, |n| names.iter().position(|x| x == n), Params { baseline_watts: 2.0, psu_efficiency: 0.8, model: false, power_est: None });
+        let plan = WallPlan::new(&names, |n| names.iter().position(|x| x == n), Params { baseline_watts: 2.0, psu_efficiency: 0.8, ..Params::default() });
         let est = plan.eval(|i| [Some(10.0), Some(4.0), None][i]).unwrap();
         assert_eq!((est.method, est.w), (Method::Estimate, 15.0));
         let sys = plan.eval(|i| [Some(10.0), Some(4.0), Some(18.0)][i]).unwrap();
         assert_eq!((sys.method, sys.w), (Method::System, 18.0));
-        let model_plan =
-            WallPlan::new(&names, |n| names.iter().position(|x| x == n), Params { baseline_watts: 30.0, psu_efficiency: 0.9, model: true, power_est: None });
+        let model_plan = WallPlan::new(&names, |n| names.iter().position(|x| x == n), Params { model: true, ..Params::default() });
         let m = model_plan.eval(|i| [None, None, Some(3.2)][i]).unwrap();
         assert_eq!((m.method, m.w), (Method::Model, 3.2));
     }
@@ -322,7 +397,7 @@ mod tests {
     fn windows_rails_without_system_meter() {
         let names = inputs(&["p.cpu".into(), "p.npu".into(), "p.in".into()]);
         assert_eq!(names, ["p.cpu", "p.npu"]);
-        let params = Params { baseline_watts: 0.0, psu_efficiency: 1.0, model: false, power_est: None };
+        let params = Params { baseline_watts: 0.0, psu_efficiency: 1.0, ..Params::default() };
         let plan = WallPlan::new(&names, |n| names.iter().position(|x| x == n), params);
         assert_eq!(plan.eval(|i| Some([2.0, 1.0][i])).unwrap().w, 3.0);
         assert_eq!(wall(&look(&[("p.cpu", 2.0), ("p.npu", 1.0)]), &names, params).unwrap().w, 3.0);
@@ -331,8 +406,7 @@ mod tests {
     #[test]
     fn wall_rules() {
         let names: Vec<String> = ["p.pkg", "g0.pw", "g0.pl", "cpu"].iter().map(|s| s.to_string()).collect();
-        let a = wall(&look(&[("p.pkg", 70.0), ("g0.pw", 200.0)]), &names, Params { baseline_watts: 30.0, psu_efficiency: 0.75, model: false, power_est: None })
-            .unwrap();
+        let a = wall(&look(&[("p.pkg", 70.0), ("g0.pw", 200.0)]), &names, Params { baseline_watts: 30.0, psu_efficiency: 0.75, ..Params::default() }).unwrap();
         assert!((a.w - 400.0).abs() < 1e-9);
         assert_eq!(a.method, Method::Estimate);
         let b = wall(&look(&[("p.sys", 20.0), ("p.cpu", 5.0)]), &names, Params::default()).unwrap();
@@ -340,11 +414,7 @@ mod tests {
         assert!(wall(&look(&[]), &names, Params::default()).is_none());
         assert!(!is_gpu_power("g0.pl") && is_gpu_power("a1.pw") && is_gpu_power("i0.pw") && !is_gpu_power("g0foo.pw") && !is_gpu_power("p.gpu"));
         // WallPlan matches wall() identically
-        let plan = WallPlan::new(
-            &names,
-            |nm| names.iter().position(|x| x == nm),
-            Params { baseline_watts: 30.0, psu_efficiency: 0.75, model: false, power_est: None },
-        );
+        let plan = WallPlan::new(&names, |nm| names.iter().position(|x| x == nm), Params { baseline_watts: 30.0, psu_efficiency: 0.75, ..Params::default() });
         let vals = [Some(70.0), Some(200.0), None, Some(10.0)];
         let p = plan.eval(|i| vals[i]).unwrap();
         assert!((p.w - a.w).abs() < 1e-12 && p.method == a.method);
@@ -414,8 +484,20 @@ mod tests {
         let (lb, ls) = loaded.fit().unwrap();
         assert!((lb - 30.0).abs() < 1e-6 && ls == 0.0, "({lb}, {ls})");
         assert!((PowerEst::eval(lb, ls, 100.0) - 30.0).abs() < 1e-6);
+        // 2D CPU+GPU OLS separates GPU draw accurately when GPU load varies.
+        let mut est_2d = PowerEst::default();
+        // True model: 4.0 + 30.0 * cpu_frac + 15.0 * gpu_frac
+        for &(cpu, gpu) in &[(0.0, 0.0), (50.0, 0.0), (0.0, 50.0), (50.0, 50.0), (100.0, 20.0), (20.0, 100.0)] {
+            est_2d.push_with_gpu(cpu, gpu, 4.0 + 30.0 * (cpu / 100.0) + 15.0 * (gpu / 100.0));
+        }
+        let (b2, a2, g2) = est_2d.fit_full().unwrap();
+        assert!((b2 - 4.0).abs() < 1e-5 && (a2 - 30.0).abs() < 1e-5 && (g2 - 15.0).abs() < 1e-5, "({b2}, {a2}, {g2})");
+        assert_eq!(est_2d.format_gpu_info().as_deref(), Some("15.0"));
+        assert_eq!(PowerEst::parse_gpu_info("15.0"), Some(15.0));
+        assert!((PowerEst::eval_with_gpu(b2, a2, g2, 20.0, 40.0) - 16.0).abs() < 1e-5);
         // Malformed INFO values rejected.
         assert!(PowerEst::parse_info("bad").is_none());
         assert!(PowerEst::parse_info("-1,10").is_none());
+        assert!(PowerEst::parse_gpu_info("-5").is_none());
     }
 }

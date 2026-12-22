@@ -353,15 +353,19 @@ fn sample_intel_gpu(g: &mut IntelGpuState, s: &mut Sample, dt: f64) {
     }
 }
 
-/// Wi-Fi signal, noise, and link rate of the first associated wireless
-/// interface (`wifi.rssi`, `wifi.noise`, `wifi.rate`), refreshed on
-/// `slow_tick` (10 s) and held in between; cleared if Wi-Fi disappears on a
-/// refresh. Prefers unprivileged `nl80211` (which also reports `wifi.rate`
-/// and works on drivers without WEXT such as `ath12k`), falling back to
-/// `/proc/net/wireless` for signal and noise.
+/// Wi-Fi signal, noise, link rate, channel utilization (CCA %), and operating
+/// channel of the first associated wireless interface (`wifi.rssi`,
+/// `wifi.noise`, `wifi.rate`, `wifi.cca`, `INFO` `wifi.channel`), refreshed on
+/// `slow_tick` (10 s) and held in between. Prefers unprivileged `nl80211`
+/// (which works on drivers without WEXT such as `ath12k` and exposes station
+/// bitrate, operating channel/width, and channel survey noise + CCA), falling
+/// back to `/proc/net/wireless` for signal and noise.
 fn sample_wifi(w: &mut WifiState, wifi_ifaces: &[u32], reg: &mut Registry, s: &mut Sample, slow_tick: bool) {
     if slow_tick {
         let mut nl_phy = None;
+        let mut nl_survey = None;
+        let mut nl_chan = None;
+        let mut nl_ifindex = None;
         if !wifi_ifaces.is_empty() {
             if !w.nl_tried {
                 w.nl_tried = true;
@@ -371,6 +375,9 @@ fn sample_wifi(w: &mut WifiState, wifi_ifaces: &[u32], reg: &mut Registry, s: &m
                 for &ifindex in wifi_ifaces {
                     if let Some(phy) = nl.query_station(ifindex) {
                         nl_phy = Some(phy);
+                        nl_ifindex = Some(ifindex);
+                        nl_survey = nl.query_survey(ifindex);
+                        nl_chan = nl.query_interface(ifindex).and_then(super::nl80211::WifiChannel::format_short);
                         break;
                     }
                 }
@@ -379,17 +386,32 @@ fn sample_wifi(w: &mut WifiState, wifi_ifaces: &[u32], reg: &mut Registry, s: &m
         let mut b = [0u8; 1024];
         let proc_w = read_text_one(&w.file, &mut b).and_then(parse::parse_wireless);
         let rssi = nl_phy.and_then(|p| p.rssi_dbm.map(i64::from)).or_else(|| proc_w.map(|(_, l, _)| l.round() as i64));
-        let noise = proc_w.and_then(|(_, _, n)| n.map(|v| v.round() as i64));
+        let noise = nl_survey.and_then(|sv| sv.noise_dbm.map(i64::from)).or_else(|| proc_w.and_then(|(_, _, n)| n.map(|v| v.round() as i64)));
         let rate = nl_phy.and_then(|p| p.rate_mbps);
+        let cca = nl_survey.and_then(|sv| {
+            let cur = (sv.active_ms?, sv.busy_ms?);
+            let ifx = nl_ifindex?;
+            let prev = w.prev_survey.filter(|&(p_ifx, p_freq, _, _)| p_ifx == ifx && p_freq == sv.freq_mhz).map(|(_, _, a, b)| (a, b));
+            let pct = super::nl80211::survey_cca_pct(prev, cur, SLOW_DEV_NS / 1_000_000);
+            w.prev_survey = Some((ifx, sv.freq_mhz, cur.0, cur.1));
+            pct
+        });
+        if nl_survey.is_none() {
+            w.prev_survey = None;
+        }
+        w.channel = nl_chan.unwrap_or_default();
         if (rssi.is_some() || noise.is_some()) && w.ids.is_none() {
             w.ids = Some([reg.add("wifi.rssi", 1), reg.add("wifi.noise", 1)]);
         }
         if rate.is_some() && w.rate_id.is_none() {
             w.rate_id = Some(reg.add("wifi.rate", 10));
         }
-        w.last = (rssi.is_some() || noise.is_some() || rate.is_some()).then_some((rssi, noise, rate));
+        if cca.is_some() && w.cca_id.is_none() {
+            w.cca_id = Some(reg.add("wifi.cca", 1));
+        }
+        w.last = (rssi.is_some() || noise.is_some() || rate.is_some() || cca.is_some()).then_some(WifiLast { rssi, noise, rate, cca });
     }
-    if let Some((rssi, noise, rate)) = w.last {
+    if let Some(WifiLast { rssi, noise, rate, cca }) = w.last {
         if let Some(ids) = w.ids {
             if let Some(v) = rssi {
                 s.set(ids[0], v);
@@ -400,6 +422,212 @@ fn sample_wifi(w: &mut WifiState, wifi_ifaces: &[u32], reg: &mut Registry, s: &m
         }
         if let (Some(id), Some(r)) = (w.rate_id, rate) {
             s.set_f(id, 10, r);
+        }
+        if let (Some(id), Some(c)) = (w.cca_id, cca) {
+            s.set_f(id, 1, c);
+        }
+    }
+}
+
+/// Hardware video codec runtime-PM state (e.g. Qualcomm Iris `qcom-iris-decoder`
+/// / `qcom-iris-encoder` or Venus/Hantro/RKVDEC under `/sys/class/video4linux`).
+struct MediaCodecState {
+    active_ms: File,
+    suspended_ms: File,
+    prev_pm: Option<(u64, u64)>,
+    id_dec: u32,
+    last_pct: Option<i64>,
+}
+
+fn is_video_codec_name(name: &str) -> bool {
+    let lo = name.to_ascii_lowercase();
+    lo.contains("iris-decoder")
+        || lo.contains("iris-encoder")
+        || lo.contains("venus-dec")
+        || lo.contains("venus-enc")
+        || lo.contains("hantro")
+        || lo.contains("rkvdec")
+}
+
+/// Discover a Linux V4L2 hardware video codec device with runtime-PM counters.
+fn discover_media_codec_in(v4l_root: &Path) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let mut names = sys::list_dir(v4l_root);
+    names.sort_unstable();
+    for name in names {
+        if !name.starts_with("video") {
+            continue;
+        }
+        let base = v4l_root.join(&name);
+        let Some(vname) = sys::read_small(base.join("name")) else { continue };
+        if !is_video_codec_name(vname.trim()) {
+            continue;
+        }
+        let dev = std::fs::canonicalize(base.join("device")).ok()?;
+        let act = dev.join("power/runtime_active_time");
+        let susp = dev.join("power/runtime_suspended_time");
+        if act.exists() && susp.exists() {
+            return Some((act, susp));
+        }
+    }
+    None
+}
+
+/// Linux thermal cooling device throttle state (`/sys/class/thermal/cooling_device*`).
+struct CoolingState {
+    label: String,
+    cur_file: File,
+    max_state: u64,
+    last_cur: u64,
+}
+
+fn friendly_cooling_label(ty: &str) -> Option<String> {
+    if let Some(rest) = ty.strip_prefix("cpufreq-cpu") {
+        return Some(format!("CPU cluster {rest} throttle"));
+    }
+    if ty.starts_with("devfreq-") && ty.contains("gpu") {
+        return Some("GPU throttle".into());
+    }
+    if ty == "ath12k_thermal" || ty.starts_with("iwlwifi") {
+        return Some("Wi-Fi throttle".into());
+    }
+    if ty == "intel_powerclamp" || ty == "Processor" {
+        return Some("CPU throttle".into());
+    }
+    None
+}
+
+fn discover_cooling_devices_in(thermal_root: &Path) -> Vec<CoolingState> {
+    let mut names = sys::list_dir(thermal_root);
+    names.sort_unstable();
+    let mut out = Vec::new();
+    for name in names {
+        if !name.starts_with("cooling_device") {
+            continue;
+        }
+        let base = thermal_root.join(&name);
+        let Some(ty) = sys::read_small(base.join("type")) else { continue };
+        let Some(label) = friendly_cooling_label(ty.trim()) else { continue };
+        let Some(max_state) = sys::read_small(base.join("max_state")).and_then(|s| parse::parse_u64(&s)) else { continue };
+        if max_state == 0 {
+            continue;
+        }
+        let Some(cur_file) = open(base.join("cur_state")) else { continue };
+        out.push(CoolingState { label, cur_file, max_state, last_cur: 0 });
+    }
+    out
+}
+
+/// Map max cooling-device throttle fraction (`0.0..=1.0`) to macOS-compatible
+/// `thermal` pressure level (`0` nominal .. `4` critical).
+fn thermal_level_from_ratio(ratio: f64) -> i64 {
+    if ratio <= 0.0 {
+        0
+    } else if ratio < 0.25 {
+        1
+    } else if ratio < 0.50 {
+        2
+    } else if ratio < 0.75 {
+        3
+    } else {
+        4
+    }
+}
+
+/// Read the first readable display backlight brightness percentage (`0.0..=100.0`)
+/// from `/sys/class/backlight/*` (e.g. `dp_aux_backlight` on eDP OLED panels).
+fn read_backlight_pct_in(root: &Path) -> Option<f64> {
+    let mut names = sys::list_dir(root);
+    names.sort_unstable();
+    for name in names {
+        let base = root.join(&name);
+        let Some(cur) = sys::read_small(base.join("brightness")).and_then(|s| parse::parse_u64(&s)) else { continue };
+        let Some(max) = sys::read_small(base.join("max_brightness")).and_then(|s| parse::parse_u64(&s)) else { continue };
+        if max > 0 {
+            return Some(((cur as f64 / max as f64) * 100.0).clamp(0.0, 100.0));
+        }
+    }
+    None
+}
+
+/// Write Linux devfreq memory/cache sensors (`ddr`, `llcc`, `ddr-qos`),
+/// display backlight, CPU governor / ACPI platform profile, and online USB-C PD
+/// power supply readings into the sensors panel output.
+fn write_linux_extra_sensors(devfreq_root: &Path, ps_root: &Path, bl_root: &Path, cpu_root: &Path, acpi_profile: &Path, out: &mut String) {
+    let read_mhz = |p: &Path| sys::read_small(p).and_then(|s| parse::parse_u64(&s)).filter(|&hz| hz > 0).map(|hz| hz as f64 / 1e6);
+    if let Some(cur) = read_mhz(&devfreq_root.join("ddr/cur_freq")) {
+        let max = read_mhz(&devfreq_root.join("ddr/max_freq"));
+        sensors::write_row(out, "memory", "DDR Clock", "MHz", Some(cur), max);
+    }
+    if let Some(cur) = sys::read_small(devfreq_root.join("ddr-qos/cur_freq")).and_then(|s| parse::parse_u64(&s)) {
+        let max = sys::read_small(devfreq_root.join("ddr-qos/max_freq")).and_then(|s| parse::parse_u64(&s)).filter(|&m| m > 0);
+        if let Some(m) = max {
+            let pct = ((cur as f64 / m as f64) * 100.0).clamp(0.0, 100.0);
+            sensors::write_row(out, "memory", "DDR Demand", "%", Some(pct), Some(100.0));
+        }
+    }
+    if let Some(cur) = read_mhz(&devfreq_root.join("llcc/cur_freq")) {
+        let max = read_mhz(&devfreq_root.join("llcc/max_freq"));
+        sensors::write_row(out, "soc", "System Cache (LLCC)", "MHz", Some(cur), max);
+    }
+    if let Some(pct) = read_backlight_pct_in(bl_root) {
+        sensors::write_row(out, "power", "Display brightness", "%", Some(pct), Some(100.0));
+    }
+    if let Some(prof) = sys::read_small(acpi_profile) {
+        let t = prof.trim();
+        if !t.is_empty() {
+            sensors::write_text(out, "power", "Power profile", t);
+        }
+    }
+    if let Some(gov) =
+        sys::read_small(cpu_root.join("cpufreq/policy0/scaling_governor")).or_else(|| sys::read_small(cpu_root.join("cpu0/cpufreq/scaling_governor")))
+    {
+        let t = gov.trim();
+        if !t.is_empty() {
+            sensors::write_text(out, "power", "CPU governor", t);
+        }
+    }
+    if let Some(epp) = sys::read_small(cpu_root.join("cpufreq/policy0/energy_performance_preference"))
+        .or_else(|| sys::read_small(cpu_root.join("cpu0/cpufreq/energy_performance_preference")))
+    {
+        let t = epp.trim();
+        if !t.is_empty() && t != "default" {
+            sensors::write_text(out, "power", "Power preference", t);
+        }
+    }
+    // Online USB-C Power Delivery sources & battery charge-limit threshold.
+    let mut ps_names = sys::list_dir(ps_root);
+    ps_names.sort_unstable();
+    let mut pd_idx = 0usize;
+    for name in ps_names {
+        let base = ps_root.join(&name);
+        let Some(ty) = sys::read_small(base.join("type")) else { continue };
+        match ty.trim() {
+            "Battery" => {
+                if let Some(lim) = sys::read_small(base.join("charge_control_end_threshold")).and_then(|s| parse::parse_u64(&s))
+                    && (1..100).contains(&lim)
+                {
+                    sensors::write_row(out, "battery", "Charge limit", "%", Some(lim as f64), Some(100.0));
+                }
+            }
+            "USB" if name.contains("ucsi") || name.contains("pd") || name.contains("typec") => {
+                let online = sys::read_small(base.join("online")).and_then(|s| parse::parse_u64(&s)).unwrap_or(0);
+                if online == 0 {
+                    continue;
+                }
+                pd_idx += 1;
+                let lbl = if pd_idx == 1 { "USB-C PD".to_string() } else { format!("USB-C PD {pd_idx}") };
+                let v_now = sys::read_small(base.join("voltage_now")).and_then(|s| parse::parse_u64(&s)).unwrap_or(0) as f64 / 1e6;
+                let i_now = sys::read_small(base.join("current_now")).and_then(|s| parse::parse_u64(&s)).unwrap_or(0) as f64 / 1e6;
+                let v_max = sys::read_small(base.join("voltage_max")).and_then(|s| parse::parse_u64(&s)).unwrap_or(0) as f64 / 1e6;
+                let i_max = sys::read_small(base.join("current_max")).and_then(|s| parse::parse_u64(&s)).unwrap_or(0) as f64 / 1e6;
+                let max_w = (v_max > 0.0 && i_max > 0.0).then_some(v_max * i_max);
+                if v_now > 0.0 && i_now > 0.0 {
+                    sensors::write_row(out, "power", &lbl, "W", Some(v_now * i_now), max_w);
+                } else if let Some(mw) = max_w {
+                    sensors::write_text(out, "power", &lbl, &format!("{v_max:.0}V · {i_max:.1}A ({mw:.0}W max)"));
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -789,8 +1017,12 @@ struct Ids {
     load5: u32,
     load15: u32,
     mhz: u32,
+    mhz_e: Option<u32>,
+    mhz_p: Option<u32>,
+    mhz_s: Option<u32>,
     run: u32,
     blk: u32,
+    threads: u32,
     forks: u32,
     psi: [u32; 6],
     /// stall.* ms/s, same order as psi
@@ -944,6 +1176,11 @@ pub struct Linux {
     freq: Vec<(usize, File)>,
     f_cpuinfo: Option<File>,
     mhz_last: Option<f64>,
+    mhz_tiers_last: [Option<f64>; 3],
+    media_codec: Option<MediaCodecState>,
+    cooling: Vec<CoolingState>,
+    thermal_id: Option<u32>,
+    thermal_last: Option<i64>,
     last_medium: Option<u64>,
     /// Intel coretemp "Core K" inputs and their last values
     ct_files: Vec<File>,
@@ -1004,13 +1241,25 @@ pub struct Linux {
     storage_health: super::storage_health::StorageHealth,
 }
 
+#[derive(Clone, Copy)]
+struct WifiLast {
+    rssi: Option<i64>,
+    noise: Option<i64>,
+    rate: Option<f64>,
+    cca: Option<f64>,
+}
+
 struct WifiState {
     file: Option<File>,
     nl: Option<Nl80211>,
     nl_tried: bool,
     ids: Option<[u32; 2]>,
     rate_id: Option<u32>,
-    last: Option<(Option<i64>, Option<i64>, Option<f64>)>,
+    cca_id: Option<u32>,
+    /// `(ifindex, freq_mhz, active_ms, busy_ms)` baseline; reset if iface or channel changes.
+    prev_survey: Option<(u32, Option<u32>, u64, u64)>,
+    channel: String,
+    last: Option<WifiLast>,
 }
 
 /// Broadcom V3D `gpu_stats` state with reusable per-queue runtime buffers
@@ -1177,6 +1426,11 @@ impl Linux {
             freq: Vec::new(),
             f_cpuinfo: None,
             mhz_last: None,
+            mhz_tiers_last: [None; 3],
+            media_codec: None,
+            cooling: Vec::new(),
+            thermal_id: None,
+            thermal_last: None,
             last_medium: None,
             ct_files: Vec::new(),
             ct_last: Vec::new(),
@@ -1203,7 +1457,17 @@ impl Linux {
             batt_file: None,
             batt_last: None,
             hw_sig: None,
-            wifi: WifiState { file: open("/proc/net/wireless"), nl: None, nl_tried: false, ids: None, rate_id: None, last: None },
+            wifi: WifiState {
+                file: open("/proc/net/wireless"),
+                nl: None,
+                nl_tried: false,
+                ids: None,
+                rate_id: None,
+                cca_id: None,
+                prev_survey: None,
+                channel: String::new(),
+                last: None,
+            },
             board: None,
             v3d: None,
             uv: None,
@@ -1239,6 +1503,15 @@ impl Linux {
             if l.qcom.has_cdsp && l.npu_u_id.is_none() {
                 l.npu_u_id = Some(reg.add("npu.u", 1));
             }
+        }
+        if let Some((act, susp)) = discover_media_codec_in(Path::new("/sys/class/video4linux"))
+            && let (Some(fa), Some(fs)) = (open(act), open(susp))
+        {
+            l.media_codec = Some(MediaCodecState { active_ms: fa, suspended_ms: fs, prev_pm: None, id_dec: reg.add("media.dec", 1), last_pct: None });
+        }
+        l.cooling = discover_cooling_devices_in(Path::new("/sys/class/thermal"));
+        if !l.cooling.is_empty() {
+            l.thermal_id = Some(reg.add("thermal", 1));
         }
         l.last_scan = now_ns;
         Ok(l)
@@ -1299,6 +1572,7 @@ impl Linux {
         id.load15 = r.add("load15", 100);
         id.run = r.add("procs.run", 1);
         id.blk = r.add("procs.blk", 1);
+        id.threads = r.add("procs.threads", 1);
         id.forks = r.add("forks", 1);
         for (i, n) in ["psi.cpu", "psi.cpu.f", "psi.mem", "psi.mem.f", "psi.io", "psi.io.f"].iter().enumerate() {
             id.psi[i] = r.add(n, 1);
@@ -1359,18 +1633,43 @@ impl Linux {
             }
         }
         self.id.mhz = reg.add("cpu.mhz", 1);
+        if !self.freq.is_empty() {
+            if self.core_tiers.contains(&b'E') {
+                self.id.mhz_e = Some(reg.add("cpu.e.mhz", 1));
+            }
+            if self.core_tiers.contains(&b'P') {
+                self.id.mhz_p = Some(reg.add("cpu.p.mhz", 1));
+            }
+            if self.core_tiers.contains(&b'S') {
+                self.id.mhz_s = Some(reg.add("cpu.s.mhz", 1));
+            }
+        }
     }
 
-    fn read_mhz(&self, buf: &mut [u8]) -> Option<f64> {
+    fn read_mhz(&self, buf: &mut [u8]) -> (Option<f64>, [Option<f64>; 3]) {
         if !self.freq.is_empty() {
             let (mut sum, mut n) = (0f64, 0usize);
-            for v in self.freq.iter().filter_map(|(_, f)| read_u64(f)) {
-                sum += v as f64;
+            let mut tsum = [0f64; 3];
+            let mut tn = [0usize; 3];
+            for &(cpu, ref f) in &self.freq {
+                let Some(v) = read_u64(f) else { continue };
+                let khz = v as f64;
+                sum += khz;
                 n += 1;
+                if let Some(ti) = match self.core_tiers.get(cpu).copied() {
+                    Some(b'E') => Some(0),
+                    Some(b'P') => Some(1),
+                    Some(b'S') => Some(2),
+                    _ => None,
+                } {
+                    tsum[ti] += khz;
+                    tn[ti] += 1;
+                }
             }
-            return (n > 0).then(|| sum / n as f64 / 1000.0);
+            let tiers = std::array::from_fn(|i| (tn[i] > 0).then(|| tsum[i] / tn[i] as f64 / 1000.0));
+            return ((n > 0).then(|| sum / n as f64 / 1000.0), tiers);
         }
-        parse::parse_cpuinfo_mhz(read_text(&self.f_cpuinfo, buf)?)
+        (parse::parse_cpuinfo_mhz(read_text(&self.f_cpuinfo, buf).unwrap_or("")), [None; 3])
     }
 
     /// Map coretemp "Core K" inputs of package P to the logical CPUs whose
@@ -1680,6 +1979,30 @@ impl Linux {
                 }
             }
         }
+        if let Some(mc) = &self.media_codec {
+            sensors::write_row(out, "gpu", "Video codec", "%", mc.last_pct.map(|v| v as f64), Some(100.0));
+        }
+        if !self.cooling.is_empty() {
+            let mut any_throttled = false;
+            for c in &self.cooling {
+                if c.last_cur > 0 {
+                    any_throttled = true;
+                    let pct = ((c.last_cur as f64 / c.max_state as f64) * 100.0).clamp(0.0, 100.0);
+                    sensors::write_row(out, "soc", &c.label, "%", Some(pct), Some(100.0));
+                }
+            }
+            if !any_throttled {
+                sensors::write_text(out, "soc", "Thermal throttle", "none");
+            }
+        }
+        write_linux_extra_sensors(
+            Path::new("/sys/class/devfreq"),
+            Path::new("/sys/class/power_supply"),
+            Path::new("/sys/class/backlight"),
+            Path::new("/sys/devices/system/cpu"),
+            Path::new("/sys/firmware/acpi/platform_profile"),
+            out,
+        );
         self.storage_health.write_sensors(out);
     }
 
@@ -2022,7 +2345,28 @@ impl Linux {
                 *last = max_temp(files);
             }
             if !self.freq.is_empty() || self.f_cpuinfo.is_some() {
-                self.mhz_last = self.read_mhz(&mut buf);
+                (self.mhz_last, self.mhz_tiers_last) = self.read_mhz(&mut buf);
+            }
+            if let Some(mc) = &mut self.media_codec {
+                if let (Some(act), Some(susp)) = (read_u64(&mc.active_ms), read_u64(&mc.suspended_ms)) {
+                    mc.last_pct = mc.prev_pm.and_then(|prev| adreno_busy_pct(prev, (act, susp)));
+                    mc.prev_pm = Some((act, susp));
+                } else {
+                    mc.prev_pm = None;
+                    mc.last_pct = None;
+                }
+            }
+            if !self.cooling.is_empty() {
+                let mut max_ratio = 0.0f64;
+                for c in &mut self.cooling {
+                    let cur = read_u64(&c.cur_file).unwrap_or(0).min(c.max_state);
+                    c.last_cur = cur;
+                    let r = cur as f64 / c.max_state as f64;
+                    if r > max_ratio {
+                        max_ratio = r;
+                    }
+                }
+                self.thermal_last = Some(thermal_level_from_ratio(max_ratio));
             }
             if self.vcio.mode != vcio::Mode::None {
                 self.vcio_last = self.vcio.read(now_ns);
@@ -2050,6 +2394,19 @@ impl Linux {
         }
         if let Some(v) = self.mhz_last {
             s.set_f(self.id.mhz, 1, v);
+        }
+        for (id_opt, val_opt) in [(self.id.mhz_e, self.mhz_tiers_last[0]), (self.id.mhz_p, self.mhz_tiers_last[1]), (self.id.mhz_s, self.mhz_tiers_last[2])] {
+            if let (Some(id), Some(v)) = (id_opt, val_opt) {
+                s.set_f(id, 1, v);
+            }
+        }
+        if let Some(mc) = &self.media_codec
+            && let Some(pct) = mc.last_pct
+        {
+            s.set(mc.id_dec, pct);
+        }
+        if let (Some(id), Some(lvl)) = (self.thermal_id, self.thermal_last) {
+            s.set(id, lvl);
         }
         if slow_tick {
             self.hw.refresh_stored();
@@ -2252,10 +2609,13 @@ impl Linux {
             s.set_f(id.iow, 1, sp.iow);
             s.set_f(id.nice, 1, sp.nice);
         }
-        if let Some(v) = read_text_one(&self.f_load, buf).and_then(parse::parse_load) {
+        if let Some((v, threads)) = read_text_one(&self.f_load, buf).and_then(parse::parse_load_threads) {
             s.set_f(id.load1, 100, v[0]);
             s.set_f(id.load5, 100, v[1]);
             s.set_f(id.load15, 100, v[2]);
+            if let Some(t) = threads {
+                s.set(id.threads, t.min(i64::MAX as u64) as i64);
+            }
         }
     }
 
@@ -2702,6 +3062,9 @@ impl Linux {
                 let _ = writeln!(out, "addr.{}={a}", n.name);
             }
         }
+        if !self.wifi.channel.is_empty() {
+            let _ = writeln!(out, "wifi.channel={}", self.wifi.channel);
+        }
         if !self.rapl.problem.is_empty() && self.rapl.mode == Mode::None {
             let _ = writeln!(out, "note.rapl={}", self.rapl.problem);
         }
@@ -3059,7 +3422,17 @@ mod tests {
         let hdr = "Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE\n face | tus | link level noise |  nwid  crypt   frag  retry   misc | beacon | 22\n";
         std::fs::write(&path, format!("{hdr} wlan0: 0000   70.  -42.  -95.       0      0      0      0      0        0\n")).unwrap();
         let mut reg = Registry::new();
-        let mut w = WifiState { file: open(&path), nl: None, nl_tried: true, ids: None, rate_id: None, last: None };
+        let mut w = WifiState {
+            file: open(&path),
+            nl: None,
+            nl_tried: true,
+            ids: None,
+            rate_id: None,
+            cca_id: None,
+            prev_survey: None,
+            channel: String::new(),
+            last: None,
+        };
         let mut s = Sample::new();
 
         let step = |w: &mut WifiState, reg: &mut Registry, s: &mut Sample, slow: bool| {
@@ -3356,6 +3729,85 @@ mod tests {
         put(&rtmp.0, "remoteproc2/name", "cdsp\n");
         put(&rtmp.0, "remoteproc2/state", "running\n");
         assert_eq!(discover_qcom_cdsp_state(&rtmp.0), Some(rtmp.0.join("remoteproc2/state")));
+    }
+
+    #[test]
+    fn snapdragon_extras_codec_cooling_devfreq_pd_and_load_threads() {
+        // 1. /proc/loadavg thread count parsing
+        let (l, thr) = parse::parse_load_threads("0.42 0.38 0.35 2/842 12345\n").unwrap();
+        assert_eq!(l, [0.42, 0.38, 0.35]);
+        assert_eq!(thr, Some(842));
+
+        // 2. Thermal throttle ratio mapping (0..=4)
+        assert_eq!(thermal_level_from_ratio(0.0), 0);
+        assert_eq!(thermal_level_from_ratio(0.1), 1);
+        assert_eq!(thermal_level_from_ratio(0.3), 2);
+        assert_eq!(thermal_level_from_ratio(0.6), 3);
+        assert_eq!(thermal_level_from_ratio(0.9), 4);
+
+        // 3. Qualcomm Iris video codec runtime-PM discovery
+        let vtmp = crate::store::TmpDir::new("iris-v4l");
+        let dev = vtmp.0.join("aa00000.video-codec");
+        put(&dev, "power/runtime_active_time", "1000\n");
+        put(&dev, "power/runtime_suspended_time", "9000\n");
+        put(&vtmp.0, "v4l/video16/name", "qcom-iris-decoder\n");
+        std::os::unix::fs::symlink(&dev, vtmp.0.join("v4l/video16/device")).unwrap();
+        assert!(discover_media_codec_in(&vtmp.0.join("v4l")).is_some());
+
+        // 4. Cooling device discovery
+        let ctmp = crate::store::TmpDir::new("cooling");
+        put(&ctmp.0, "cooling_device0/type", "cpufreq-cpu0\n");
+        put(&ctmp.0, "cooling_device0/cur_state", "2\n");
+        put(&ctmp.0, "cooling_device0/max_state", "18\n");
+        put(&ctmp.0, "cooling_device1/type", "devfreq-3d00000.gpu\n");
+        put(&ctmp.0, "cooling_device1/cur_state", "0\n");
+        put(&ctmp.0, "cooling_device1/max_state", "10\n");
+        put(&ctmp.0, "cooling_device2/type", "ath12k_thermal\n");
+        put(&ctmp.0, "cooling_device2/cur_state", "0\n");
+        put(&ctmp.0, "cooling_device2/max_state", "100\n");
+        let cool = discover_cooling_devices_in(&ctmp.0);
+        assert_eq!(cool.len(), 3);
+        assert_eq!(cool[0].label, "CPU cluster 0 throttle");
+        assert_eq!(cool[1].label, "GPU throttle");
+        assert_eq!(cool[2].label, "Wi-Fi throttle");
+
+        // 5. Devfreq (DDR/LLCC/DDR-QoS), backlight, governor, charge limit, and USB-C PD sensors
+        let stmp = crate::store::TmpDir::new("extra-sensors");
+        put(&stmp.0, "devfreq/ddr/cur_freq", "2736000000\n");
+        put(&stmp.0, "devfreq/ddr/max_freq", "4761000000\n");
+        put(&stmp.0, "devfreq/ddr-qos/cur_freq", "25\n");
+        put(&stmp.0, "devfreq/ddr-qos/max_freq", "100\n");
+        put(&stmp.0, "devfreq/llcc/cur_freq", "725000000\n");
+        put(&stmp.0, "devfreq/llcc/max_freq", "1211000000\n");
+        put(&stmp.0, "backlight/dp_aux_backlight/brightness", "1024\n");
+        put(&stmp.0, "backlight/dp_aux_backlight/max_brightness", "2048\n");
+        put(&stmp.0, "cpu/cpufreq/policy0/scaling_governor", "schedutil\n");
+        put(&stmp.0, "acpi_profile", "balanced\n");
+        put(&stmp.0, "ps/bat0/type", "Battery\n");
+        put(&stmp.0, "ps/bat0/charge_control_end_threshold", "80\n");
+        put(&stmp.0, "ps/ucsi-source-psy-01/type", "USB\n");
+        put(&stmp.0, "ps/ucsi-source-psy-01/online", "1\n");
+        put(&stmp.0, "ps/ucsi-source-psy-01/voltage_now", "20000000\n");
+        put(&stmp.0, "ps/ucsi-source-psy-01/current_now", "2000000\n");
+        put(&stmp.0, "ps/ucsi-source-psy-01/voltage_max", "20000000\n");
+        put(&stmp.0, "ps/ucsi-source-psy-01/current_max", "3250000\n");
+        let mut out = String::from("t=1\n\n");
+        write_linux_extra_sensors(
+            &stmp.0.join("devfreq"),
+            &stmp.0.join("ps"),
+            &stmp.0.join("backlight"),
+            &stmp.0.join("cpu"),
+            &stmp.0.join("acpi_profile"),
+            &mut out,
+        );
+        assert!(out.contains("memory\tDDR Clock\tMHz\t2736"), "{out}");
+        assert!(out.contains("memory\tDDR Demand\t%\t25"), "{out}");
+        assert!(out.contains("soc\tSystem Cache (LLCC)\tMHz\t725"), "{out}");
+        assert!(out.contains("power\tDisplay brightness\t%\t50"), "{out}");
+        assert!(out.contains("power\tPower profile\t\tbalanced"), "{out}");
+        assert!(out.contains("power\tCPU governor\t\tschedutil"), "{out}");
+        assert!(out.contains("battery\tCharge limit\t%\t80"), "{out}");
+        assert!(out.contains("power\tUSB-C PD\tW\t40"), "{out}");
     }
 
     /// Live check on a real host: `cargo test sample_live -- --ignored --nocapture`.

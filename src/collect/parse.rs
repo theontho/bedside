@@ -661,13 +661,21 @@ pub fn parse_mm_stat(text: &str) -> Option<[u64; 3]> {
 }
 
 /// 1, 5 and 15-minute load averages from /proc/loadavg.
+#[cfg(test)]
 pub fn parse_load(text: &str) -> Option<[f64; 3]> {
+    parse_load_threads(text).map(|(l, _)| l)
+}
+
+/// 1, 5 and 15-minute load averages plus total kernel scheduling entities
+/// (threads) from `/proc/loadavg` field 4 (`running/total`).
+pub fn parse_load_threads(text: &str) -> Option<([f64; 3], Option<u64>)> {
     let mut f = fields(text);
     let mut out = [0f64; 3];
     for o in out.iter_mut() {
         *o = f.next()?.parse().ok()?;
     }
-    Some(out)
+    let threads = f.next().and_then(|s| s.split_once('/')).and_then(|(_, tot)| parse_u64(tot));
+    Some((out, threads))
 }
 
 /// "btime N" from /proc/stat: boot time in Unix seconds.

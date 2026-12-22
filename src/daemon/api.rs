@@ -183,10 +183,18 @@ impl Daemon<'_> {
             let bw = crate::collect::sval(&self.reg, &self.sample, id)?;
             if bw < -0.05 {
                 Some(-bw)
-            } else if let Some((base, slope)) = self.power_est.fit()
+            } else if let Some((base, slope, gpu_slope)) = self.power_est.fit_full()
                 && let Some(cpu) = self.reg.find("cpu").and_then(|cid| crate::collect::sval(&self.reg, &self.sample, cid))
             {
-                Some(crate::energy::PowerEst::eval(base, slope, cpu))
+                let gpu = self
+                    .reg
+                    .list
+                    .iter()
+                    .enumerate()
+                    .find(|(_, s)| crate::energy::is_gpu_util(&s.name))
+                    .and_then(|(id, _)| crate::collect::sval(&self.reg, &self.sample, id as u32))
+                    .unwrap_or(0.0);
+                Some(crate::energy::PowerEst::eval_with_gpu(base, slope, gpu_slope, cpu, gpu))
             } else {
                 None
             }

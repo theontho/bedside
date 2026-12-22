@@ -627,6 +627,7 @@ fn status(env: &Env, cfg: &Config, opts: &Opts) -> io::Result<()> {
             if let Some(note) = linger(env.uid) {
                 println!("{note}");
             }
+            print_linux_helper_status(Path::new(&env.bin));
         }
         Os::Windows if opts.helper => {
             let pipe = opts.socket.clone().unwrap_or_else(crate::win_helper::pipe_path);
@@ -705,6 +706,81 @@ fn status(env: &Env, cfg: &Config, opts: &Opts) -> io::Result<()> {
     let what = if sys::IS_WINDOWS { "pipe" } else { "socket" };
     println!("{what} {}  ·  data {}  (bedside status for the daemon's view)", cfg.socket, cfg.data_dir.display());
     Ok(())
+}
+
+/// Parse `getcap` output (e.g. `"/usr/local/bin/bedside-read cap_dac_read_search=ep"`,
+/// legacy `"... = cap_dac_read_search+ep"`, or multi-clause `"... cap_dac_read_search=ep cap_sys_admin=ep"`)
+/// and verify that every capability in `req_caps` has both effective (`e`) and permitted (`p`) flags.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn getcap_has_effective_caps(getcap_out: &str, req_caps: &[&str]) -> bool {
+    let mut granted: Vec<&str> = Vec::new();
+    let mut has_all = false;
+    for line in getcap_out.lines() {
+        for tok in line.split_whitespace().rev() {
+            if tok == "=" {
+                break;
+            }
+            let Some((caps_part, flags)) = tok.split_once('=').or_else(|| tok.split_once('+')) else {
+                break;
+            };
+            if !caps_part.starts_with("cap_") && caps_part != "all" {
+                break;
+            }
+            if flags.contains('e') && flags.contains('p') {
+                if caps_part == "all" {
+                    has_all = true;
+                } else {
+                    for cap in caps_part.split(',') {
+                        if !cap.is_empty() {
+                            granted.push(cap.trim());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    has_all || req_caps.iter().all(|req| granted.contains(req))
+}
+
+/// Status summary for an installed Linux privilege helper next to `bedside`.
+/// `getcap_out` is `Some(stdout)` when `getcap` ran and exited 0, or `None`
+/// when `getcap` is unavailable or failed.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn linux_helper_status_line(bedside_bin: &Path, helper_bin: &Path, name: &str, req_caps: &[&str], getcap_out: Option<&str>) -> Option<String> {
+    let hmeta = std::fs::metadata(helper_bin).ok()?;
+    let caps_joined = req_caps.join(",");
+    let stale = std::fs::metadata(bedside_bin)
+        .ok()
+        .and_then(|bm| bm.modified().ok().zip(hmeta.modified().ok()))
+        .is_some_and(|(bt, ht)| bt.duration_since(ht).is_ok_and(|d| d.as_secs() > 60));
+    let mut msg = match getcap_out {
+        Some(out) if getcap_has_effective_caps(out, req_caps) => format!("{name}: ok ({})", helper_bin.display()),
+        Some(_) => format!("{name}: missing caps (sudo setcap {caps_joined}=ep {})", helper_bin.display()),
+        None => format!("{name}: installed ({}; getcap unavailable)", helper_bin.display()),
+    };
+    if stale {
+        msg.push_str("  [warning: older than bedside binary]");
+    }
+    Some(msg)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn print_linux_helper_status(bedside_bin: &Path) {
+    let Some(dir) = bedside_bin.parent() else { return };
+    for (name, caps) in [
+        ("bedside-read", &["cap_dac_read_search"][..]),
+        ("bedside-smart", &["cap_dac_read_search", "cap_sys_rawio", "cap_sys_admin"][..]),
+        ("bedside-vcio", &["cap_dac_override"][..]),
+    ] {
+        let p = dir.join(name);
+        if !p.exists() {
+            continue;
+        }
+        let cap_out = Command::new("getcap").arg(&p).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        if let Some(line) = linux_helper_status_line(bedside_bin, &p, name, caps, cap_out.as_deref()) {
+            println!("{line}");
+        }
+    }
 }
 
 /// Compare the installed macOS privileged helper binary (`helper_bin`) against
@@ -1216,5 +1292,38 @@ SERVICE_NAME: bedside
         // Different length -> Some(true)
         std::fs::write(&hlp, b"short").unwrap();
         assert_eq!(helper_binary_stale(&cur, &hlp), Some(true));
+    }
+
+    #[test]
+    fn linux_helper_status_reports_caps_and_missing_caps() {
+        let dir = crate::store::TmpDir::new("linux-helper-status");
+        let cur = Path::new(&dir.0).join("bedside");
+        let hlp = Path::new(&dir.0).join("bedside-read");
+        std::fs::write(&cur, b"bin").unwrap();
+        assert!(linux_helper_status_line(&cur, &hlp, "bedside-read", &["cap_dac_read_search"], None).is_none());
+        std::fs::write(&hlp, b"hlp").unwrap();
+        let ok = linux_helper_status_line(&cur, &hlp, "bedside-read", &["cap_dac_read_search"], Some("/usr/local/bin/bedside-read cap_dac_read_search=ep\n"))
+            .unwrap();
+        assert!(ok.starts_with("bedside-read: ok "), "{ok}");
+        // Older libcap `= cap_dac_read_search+ep` format also accepted.
+        let ok_old =
+            linux_helper_status_line(&cur, &hlp, "bedside-read", &["cap_dac_read_search"], Some("/usr/local/bin/bedside-read = cap_dac_read_search+ep\n"))
+                .unwrap();
+        assert!(ok_old.starts_with("bedside-read: ok "), "{ok_old}");
+        // Multi-clause and path-with-spaces getcap output also parsed cleanly.
+        assert!(getcap_has_effective_caps(
+            "/my dir/bedside-smart cap_dac_read_search=ep cap_sys_rawio,cap_sys_admin=ep\n",
+            &["cap_dac_read_search", "cap_sys_rawio", "cap_sys_admin"]
+        ));
+        // Permitted-only (`=p`, not effective) must NOT report ok.
+        let perm_only =
+            linux_helper_status_line(&cur, &hlp, "bedside-read", &["cap_dac_read_search"], Some("/usr/local/bin/bedside-read cap_dac_read_search=p\n"))
+                .unwrap();
+        assert!(perm_only.contains("missing caps"), "{perm_only}");
+        let miss = linux_helper_status_line(&cur, &hlp, "bedside-read", &["cap_dac_read_search"], Some("")).unwrap();
+        assert!(miss.contains("missing caps") && miss.contains("sudo setcap cap_dac_read_search=ep"), "{miss}");
+        // Unavailable getcap must NOT falsely report missing caps.
+        let unavail = linux_helper_status_line(&cur, &hlp, "bedside-read", &["cap_dac_read_search"], None).unwrap();
+        assert!(unavail.contains("getcap unavailable") && !unavail.contains("missing caps"), "{unavail}");
     }
 }

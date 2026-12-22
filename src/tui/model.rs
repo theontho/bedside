@@ -672,7 +672,9 @@ pub(crate) fn power_of<'a>(info: &'a Info, look: Look) -> Power<'a> {
                     if let Some((base, slope)) = info.get("power_est").and_then(crate::energy::PowerEst::parse_info)
                         && let Some(cpu) = look("cpu")
                     {
-                        p.total = Some(crate::energy::PowerEst::eval(base, slope, cpu));
+                        let gpu_slope = info.get("power_est.gpu").and_then(crate::energy::PowerEst::parse_gpu_info).unwrap_or(0.0);
+                        let gpu = if gpu_slope > 0.0 { gpus_of(info).next().and_then(|g| look(&sf!(32, "{}.u", g.prefix))).unwrap_or(0.0) } else { 0.0 };
+                        p.total = Some(crate::energy::PowerEst::eval_with_gpu(base, slope, gpu_slope, cpu, gpu));
                         p.estimated = true;
                         p.label = "est. from battery";
                         p.note = "on AC · calibrated from battery history";

@@ -35,9 +35,14 @@ const CTRL_CMD_GETFAMILY: u8 = 3;
 const CTRL_ATTR_FAMILY_ID: u16 = 1;
 const CTRL_ATTR_FAMILY_NAME: u16 = 2;
 
+const NL80211_CMD_GET_INTERFACE: u8 = 5;
 const NL80211_CMD_GET_STATION: u8 = 17;
+const NL80211_CMD_GET_SURVEY: u8 = 50;
 const NL80211_ATTR_IFINDEX: u16 = 3;
 const NL80211_ATTR_STA_INFO: u16 = 21;
+const NL80211_ATTR_WIPHY_FREQ: u16 = 38;
+const NL80211_ATTR_SURVEY_INFO: u16 = 84;
+const NL80211_ATTR_CHANNEL_WIDTH: u16 = 159;
 
 const NL80211_STA_INFO_SIGNAL: u16 = 7;
 const NL80211_STA_INFO_TX_BITRATE: u16 = 8;
@@ -47,6 +52,20 @@ const NL80211_STA_INFO_RX_BITRATE: u16 = 14;
 const NL80211_RATE_INFO_BITRATE: u16 = 1;
 const NL80211_RATE_INFO_BITRATE32: u16 = 5;
 
+const NL80211_SURVEY_INFO_FREQUENCY: u16 = 1;
+const NL80211_SURVEY_INFO_NOISE: u16 = 2;
+const NL80211_SURVEY_INFO_IN_USE: u16 = 3;
+const NL80211_SURVEY_INFO_TIME: u16 = 4;
+const NL80211_SURVEY_INFO_TIME_BUSY: u16 = 5;
+
+const NL80211_CHAN_WIDTH_20_NOHT: u32 = 0;
+const NL80211_CHAN_WIDTH_20: u32 = 1;
+const NL80211_CHAN_WIDTH_40: u32 = 2;
+const NL80211_CHAN_WIDTH_80: u32 = 3;
+const NL80211_CHAN_WIDTH_80P80: u32 = 4;
+const NL80211_CHAN_WIDTH_160: u32 = 5;
+const NL80211_CHAN_WIDTH_320: u32 = 13;
+
 /// Signal strength and link rate reported by `nl80211` for an associated station.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct WifiPhy {
@@ -54,6 +73,81 @@ pub struct WifiPhy {
     pub rssi_dbm: Option<i8>,
     /// Negotiated link rate in Mb/s (TX preferred, RX fallback).
     pub rate_mbps: Option<f64>,
+}
+
+/// Active channel information from `NL80211_CMD_GET_INTERFACE`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WifiChannel {
+    /// Operating center/primary frequency in MHz (e.g. `5765`).
+    pub freq_mhz: u32,
+    /// Channel width in MHz (`20`, `40`, `80`, `160`, `320`).
+    pub width_mhz: Option<u16>,
+}
+
+impl WifiChannel {
+    /// Compact band/channel/width string matching macOS `wdutil` style:
+    /// e.g. `"5g153/80"`, `"2g6/20"`, `"6g37/160"`.
+    pub fn format_short(self) -> Option<String> {
+        let (band, ch) = freq_to_band_channel(self.freq_mhz)?;
+        match self.width_mhz {
+            Some(w) => Some(format!("{band}{ch}/{w}")),
+            None => Some(format!("{band}{ch}")),
+        }
+    }
+}
+
+/// Active-channel radio survey from `NL80211_CMD_GET_SURVEY`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WifiSurvey {
+    pub freq_mhz: Option<u32>,
+    /// Noise floor in dBm (e.g. `-96`), validated in `-128..=-1`.
+    pub noise_dbm: Option<i8>,
+    /// Radio active time on this channel (ms).
+    pub active_ms: Option<u64>,
+    /// Channel busy / CCA time on this channel (ms).
+    pub busy_ms: Option<u64>,
+}
+
+/// Convert IEEE 802.11 frequency (MHz) to `(band_prefix, channel_number)`.
+pub fn freq_to_band_channel(freq_mhz: u32) -> Option<(&'static str, u32)> {
+    match freq_mhz {
+        2412..=2472 if (freq_mhz - 2407).is_multiple_of(5) => Some(("2g", (freq_mhz - 2407) / 5)),
+        2484 => Some(("2g", 14)),
+        5180..=5885 if (freq_mhz - 5000).is_multiple_of(5) => Some(("5g", (freq_mhz - 5000) / 5)),
+        5955..=7115 if (freq_mhz - 5950).is_multiple_of(5) => Some(("6g", (freq_mhz - 5950) / 5)),
+        _ => None,
+    }
+}
+
+fn chan_width_mhz(code: u32) -> Option<u16> {
+    match code {
+        NL80211_CHAN_WIDTH_20_NOHT | NL80211_CHAN_WIDTH_20 => Some(20),
+        NL80211_CHAN_WIDTH_40 => Some(40),
+        NL80211_CHAN_WIDTH_80 => Some(80),
+        NL80211_CHAN_WIDTH_80P80 | NL80211_CHAN_WIDTH_160 => Some(160),
+        NL80211_CHAN_WIDTH_320 => Some(320),
+        _ => None,
+    }
+}
+
+/// Compute Wi-Fi channel utilization (CCA busy %) from `(active_ms, busy_ms)`
+/// counters, distinguishing cumulative radio counters from per-dwell scan
+/// snapshots (such as `ath12k`) using the poll interval `elapsed_ms`:
+/// a cumulative counter over a 10 s poll advances by at least a quarter of
+/// `elapsed_ms` (min 500 ms) with `delta_busy <= delta_active`; smaller jumps
+/// (such as consecutive 50–120 ms scan dwells) are evaluated directly as a
+/// snapshot (`busy / active`).
+pub fn survey_cca_pct(prev: Option<(u64, u64)>, cur: (u64, u64), elapsed_ms: u64) -> Option<f64> {
+    let (act, busy) = cur;
+    if act == 0 {
+        return None;
+    }
+    let min_cum_delta = (elapsed_ms / 4).max(500);
+    let (da, db) = match prev {
+        Some((pa, pb)) if act > pa && busy >= pb && (act - pa) >= min_cum_delta && (busy - pb) <= (act - pa) => (act - pa, busy - pb),
+        _ => (act, busy),
+    };
+    (da > 0).then(|| ((db as f64 / da as f64) * 100.0).clamp(0.0, 100.0))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +167,10 @@ fn read_u16_ne(b: &[u8]) -> Option<u16> {
 
 fn read_u32_ne(b: &[u8]) -> Option<u32> {
     Some(u32::from_ne_bytes(b.get(..4)?.try_into().ok()?))
+}
+
+fn read_u64_ne(b: &[u8]) -> Option<u64> {
+    Some(u64::from_ne_bytes(b.get(..8)?.try_into().ok()?))
 }
 
 fn push_nla(buf: &mut Vec<u8>, nla_type: u16, payload: &[u8]) {
@@ -109,6 +207,20 @@ pub fn build_get_family_msg(seq: u32) -> Vec<u8> {
 /// Build an `NL80211_CMD_GET_STATION` dump request for interface `ifindex`.
 pub fn build_get_station_msg(family_id: u16, seq: u32, ifindex: u32) -> Vec<u8> {
     finish_genl_msg(family_id, NLM_F_REQUEST | NLM_F_DUMP, seq, NL80211_CMD_GET_STATION, |buf| {
+        push_nla(buf, NL80211_ATTR_IFINDEX, &ifindex.to_ne_bytes());
+    })
+}
+
+/// Build an `NL80211_CMD_GET_INTERFACE` request for interface `ifindex`.
+pub fn build_get_interface_msg(family_id: u16, seq: u32, ifindex: u32) -> Vec<u8> {
+    finish_genl_msg(family_id, NLM_F_REQUEST, seq, NL80211_CMD_GET_INTERFACE, |buf| {
+        push_nla(buf, NL80211_ATTR_IFINDEX, &ifindex.to_ne_bytes());
+    })
+}
+
+/// Build an `NL80211_CMD_GET_SURVEY` dump request for interface `ifindex`.
+pub fn build_get_survey_msg(family_id: u16, seq: u32, ifindex: u32) -> Vec<u8> {
+    finish_genl_msg(family_id, NLM_F_REQUEST | NLM_F_DUMP, seq, NL80211_CMD_GET_SURVEY, |buf| {
         push_nla(buf, NL80211_ATTR_IFINDEX, &ifindex.to_ne_bytes());
     })
 }
@@ -248,6 +360,64 @@ pub fn parse_station_reply(reply: &[u8], family_id: u16, expect_seq: u32, out: &
     status == MsgStatus::Done
 }
 
+/// Extract active channel frequency and width from an `NL80211_CMD_GET_INTERFACE` reply.
+pub fn parse_interface_reply(reply: &[u8], family_id: u16, expect_seq: u32) -> Option<WifiChannel> {
+    let mut freq = None;
+    let mut width = None;
+    let _ = parse_nl_messages(reply, expect_seq, |msg_type, attrs| {
+        if msg_type != family_id {
+            return;
+        }
+        for (ty, payload) in iter_nlas(attrs) {
+            match ty {
+                NL80211_ATTR_WIPHY_FREQ if payload.len() >= 4 => freq = read_u32_ne(payload),
+                NL80211_ATTR_CHANNEL_WIDTH if payload.len() >= 4 => width = read_u32_ne(payload).and_then(chan_width_mhz),
+                _ => {}
+            }
+        }
+    });
+    freq.filter(|&f| f > 0).map(|freq_mhz| WifiChannel { freq_mhz, width_mhz: width })
+}
+
+fn parse_survey_info(attrs: &[u8]) -> (bool, WifiSurvey) {
+    let mut in_use = false;
+    let mut out = WifiSurvey::default();
+    for (ty, payload) in iter_nlas(attrs) {
+        match ty {
+            NL80211_SURVEY_INFO_IN_USE => in_use = true,
+            NL80211_SURVEY_INFO_FREQUENCY if payload.len() >= 4 => out.freq_mhz = read_u32_ne(payload),
+            NL80211_SURVEY_INFO_NOISE if !payload.is_empty() => {
+                let raw = payload[0] as i8;
+                out.noise_dbm = (raw < 0).then_some(raw);
+            }
+            NL80211_SURVEY_INFO_TIME if payload.len() >= 8 => out.active_ms = read_u64_ne(payload),
+            NL80211_SURVEY_INFO_TIME_BUSY if payload.len() >= 8 => out.busy_ms = read_u64_ne(payload),
+            _ => {}
+        }
+    }
+    (in_use, out)
+}
+
+/// Extract the in-use channel survey entry from one datagram of an
+/// `NL80211_CMD_GET_SURVEY` dump reply into `out`.
+pub fn parse_survey_reply(reply: &[u8], family_id: u16, expect_seq: u32, out: &mut Option<WifiSurvey>) -> bool {
+    let status = parse_nl_messages(reply, expect_seq, |msg_type, attrs| {
+        if msg_type != family_id || out.is_some() {
+            return;
+        }
+        for (ty, payload) in iter_nlas(attrs) {
+            if ty == NL80211_ATTR_SURVEY_INFO {
+                let (in_use, sv) = parse_survey_info(payload);
+                if in_use {
+                    *out = Some(sv);
+                    return;
+                }
+            }
+        }
+    });
+    status == MsgStatus::Done
+}
+
 /// Persistent unprivileged `NETLINK_GENERIC` socket for `nl80211` queries.
 #[cfg(target_os = "linux")]
 pub struct Nl80211 {
@@ -356,6 +526,37 @@ impl Nl80211 {
         }
         (phy.rssi_dbm.is_some() || phy.rate_mbps.is_some()).then_some(phy)
     }
+
+    /// Query the operating channel/width of interface `ifindex`.
+    pub fn query_interface(&mut self, ifindex: u32) -> Option<WifiChannel> {
+        let seq = self.next_seq();
+        let req = build_get_interface_msg(self.family_id, seq, ifindex);
+        if !self.send_kernel(&req) {
+            return None;
+        }
+        let mut buf = [0u8; 4096];
+        let n = self.recv_once(&mut buf)?;
+        parse_interface_reply(&buf[..n], self.family_id, seq)
+    }
+
+    /// Query the in-use channel survey (noise floor and busy/active airtime)
+    /// for interface `ifindex`.
+    pub fn query_survey(&mut self, ifindex: u32) -> Option<WifiSurvey> {
+        let seq = self.next_seq();
+        let req = build_get_survey_msg(self.family_id, seq, ifindex);
+        if !self.send_kernel(&req) {
+            return None;
+        }
+        let mut buf = [0u8; 16384];
+        let mut out = None;
+        for _ in 0..32 {
+            let Some(n) = self.recv_once(&mut buf) else { break };
+            if parse_survey_reply(&buf[..n], self.family_id, seq, &mut out) {
+                break;
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -459,5 +660,50 @@ mod tests {
         assert!(parse_station_reply(&[4, 0, 0, 0, 34, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0], 34, 1, &mut phy));
         assert_eq!(phy, WifiPhy::default());
         assert_eq!(parse_ctrl_family_id(&[0xff; 24], 1), None);
+    }
+
+    #[test]
+    fn parse_interface_channel_and_survey_in_use() {
+        let family = 34u16;
+        let iface_reply = finish_genl_msg(family, 0, 21, 7, |buf| {
+            push_nla(buf, NL80211_ATTR_WIPHY_FREQ, &5765u32.to_ne_bytes());
+            push_nla(buf, NL80211_ATTR_CHANNEL_WIDTH, &NL80211_CHAN_WIDTH_80.to_ne_bytes());
+        });
+        let ch = parse_interface_reply(&iface_reply, family, 21).unwrap();
+        assert_eq!(ch, WifiChannel { freq_mhz: 5765, width_mhz: Some(80) });
+        assert_eq!(ch.format_short().as_deref(), Some("5g153/80"));
+        assert_eq!(WifiChannel { freq_mhz: 2437, width_mhz: Some(20) }.format_short().as_deref(), Some("2g6/20"));
+        assert_eq!(WifiChannel { freq_mhz: 6135, width_mhz: Some(320) }.format_short().as_deref(), Some("6g37/320"));
+
+        // Survey dump: one idle channel, then one [in use] channel with noise -96 dBm and 5/50 ms busy.
+        let mut s1 = Vec::new();
+        push_nla(&mut s1, NL80211_SURVEY_INFO_FREQUENCY, &2412u32.to_ne_bytes());
+        push_nla(&mut s1, NL80211_SURVEY_INFO_NOISE, &[(-90i8) as u8]);
+        let mut s2 = Vec::new();
+        push_nla(&mut s2, NL80211_SURVEY_INFO_FREQUENCY, &5765u32.to_ne_bytes());
+        push_nla(&mut s2, NL80211_SURVEY_INFO_IN_USE, &[]);
+        push_nla(&mut s2, NL80211_SURVEY_INFO_NOISE, &[(-96i8) as u8]);
+        push_nla(&mut s2, NL80211_SURVEY_INFO_TIME, &50u64.to_ne_bytes());
+        push_nla(&mut s2, NL80211_SURVEY_INFO_TIME_BUSY, &5u64.to_ne_bytes());
+        let mut b1 = vec![51, 1, 0, 0];
+        push_nla(&mut b1, NL80211_ATTR_SURVEY_INFO | 0x8000, &s1);
+        let mut b2 = vec![51, 1, 0, 0];
+        push_nla(&mut b2, NL80211_ATTR_SURVEY_INFO | 0x8000, &s2);
+        let mut stream = Vec::new();
+        push_raw_nlmsg(&mut stream, family, NLM_F_MULTI, 22, &b1);
+        push_raw_nlmsg(&mut stream, family, NLM_F_MULTI, 22, &b2);
+        push_raw_nlmsg(&mut stream, NLMSG_DONE, NLM_F_MULTI, 22, &0i32.to_ne_bytes());
+        let mut sv = None;
+        assert!(parse_survey_reply(&stream, family, 22, &mut sv));
+        let sv = sv.unwrap();
+        assert_eq!((sv.freq_mhz, sv.noise_dbm, sv.active_ms, sv.busy_ms), (Some(5765), Some(-96), Some(50), Some(5)));
+        // Snapshot mode (no prev): 5/50 = 10%
+        assert_eq!(survey_cca_pct(None, (50, 5), 10_000), Some(10.0));
+        // Consecutive per-dwell snapshots that happen to increase slightly ((100, 20) -> (120, 40)):
+        // delta active (20 ms) is far below poll interval (10 s) -> snapshot 40/120 = 33.3%, NOT 100%.
+        let snap = survey_cca_pct(Some((100, 20)), (120, 40), 10_000).unwrap();
+        assert!((snap - 33.333).abs() < 0.01, "{snap}");
+        // Cumulative delta mode over 10 s poll: +10_000 ms active, +2_500 ms busy = 25%
+        assert_eq!(survey_cca_pct(Some((50_000, 5_000)), (60_000, 7_500), 10_000), Some(25.0));
     }
 }

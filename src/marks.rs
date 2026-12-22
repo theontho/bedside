@@ -134,6 +134,19 @@ impl Marks {
         Some(m)
     }
 
+    /// Record an AC ↔ battery power-source transition (`power: AC connected` /
+    /// `power: on battery`), debounced so a noisy charger never spams marks.
+    pub fn power_changed(&mut self, now: i64, on_ac: bool) -> Option<Mark> {
+        let kind = MarkKind::Other("power".into());
+        let text = if on_ac { "AC connected" } else { "on battery" };
+        if self.list.iter().rev().find(|m| m.kind == kind).is_some_and(|m| m.text == text || m.t.abs_diff(now) < START_AGAIN as u64) {
+            return None;
+        }
+        let m = Mark::new(now, kind).with_text(text);
+        self.add(m.clone());
+        Some(m)
+    }
+
     /// Bring the file up to date: `line` is what it lacks, unless it is
     /// stale. One that cannot be written is written whole the next time.
     fn write(&mut self, line: Option<&str>) {
@@ -273,5 +286,19 @@ mod tests {
         m.expire(T + 5000);
         assert_eq!(kinds(&m), [("note", 9000)]);
         assert_eq!(Marks::open(Some(p)).list, m.list);
+    }
+
+    #[test]
+    fn power_change_marks_transition_and_debounce() {
+        let mut m = Marks::open(None);
+        let first = m.power_changed(T, true).unwrap();
+        assert_eq!((first.kind.name(), first.text.as_str()), ("power", "AC connected"));
+        // Same state ignored
+        assert!(m.power_changed(T + 10, true).is_none());
+        // Flip within 60s debounced
+        assert!(m.power_changed(T + 30, false).is_none());
+        // Flip after 60s recorded
+        let bat = m.power_changed(T + 120, false).unwrap();
+        assert_eq!((bat.kind.name(), bat.text.as_str()), ("power", "on battery"));
     }
 }

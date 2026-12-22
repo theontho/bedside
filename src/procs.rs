@@ -2675,6 +2675,7 @@ pub fn parse_status_detail(text: &str, out: &mut Inspect) {
         let Some((k, v)) = line.split_once(':') else { continue };
         let num = || v.trim().trim_end_matches("kB").trim().parse::<u64>().ok();
         match k {
+            "Threads" => out.threads = num().map(|x| x.min(u32::MAX as u64) as u32),
             "RssAnon" => out.anon = num().map(|x| x.saturating_mul(1024)),
             "RssFile" => out.file = num().map(|x| x.saturating_mul(1024)),
             "RssShmem" => out.shmem = num().map(|x| x.saturating_mul(1024)),

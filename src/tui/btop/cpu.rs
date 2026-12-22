@@ -663,7 +663,7 @@ fn has_detail(st: &State, row: &GpuRow) -> bool {
         GpuKind::Nvidia => has("sm") || has("pl"),
         GpuKind::Amd => has("gttt") || has("pl"),
         GpuKind::Apple => has("clk") || has("pl") || d.has("ane.u") || d.has("media.enc") || d.has("media.dec"),
-        GpuKind::Other => has("sm") || has("pl"),
+        GpuKind::Other => has("sm") || has("pl") || d.has("media.enc") || d.has("media.dec"),
     }
 }
 
@@ -692,6 +692,8 @@ fn gpu_detail(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) -> bool {
                 None => parts.push(sf!(48, "ANE {u:.0}%")),
             }
         }
+    }
+    if matches!(row.kind, GpuKind::Apple | GpuKind::Other) {
         match (d.get("media.enc"), d.get("media.dec")) {
             (Some(e), Some(dc)) => parts.push(sf!(48, "enc {e:.0}% dec {dc:.0}%")),
             (Some(e), None) => parts.push(sf!(48, "enc {e:.0}%")),
@@ -789,10 +791,10 @@ pub(super) fn gpu_info_parts(st: &State, cx: &Ctx, row: &GpuRow) -> Vec<(crate::
     if let Some(f) = k("fan") {
         parts.push((sf!(40, "fan {:.0}%", f), false));
     }
-    if let Some(e) = k("enc").or_else(|| (row.kind == GpuKind::Apple).then(|| d.get("media.enc")).flatten()) {
+    if let Some(e) = k("enc").or_else(|| matches!(row.kind, GpuKind::Apple | GpuKind::Other).then(|| d.get("media.enc")).flatten()) {
         parts.push((sf!(40, "enc {:.0}%", e), false));
     }
-    if let Some(e) = k("dec").or_else(|| (row.kind == GpuKind::Apple).then(|| d.get("media.dec")).flatten()) {
+    if let Some(e) = k("dec").or_else(|| matches!(row.kind, GpuKind::Apple | GpuKind::Other).then(|| d.get("media.dec")).flatten()) {
         parts.push((sf!(40, "dec {:.0}%", e), false));
     }
     if row.kind == GpuKind::Apple

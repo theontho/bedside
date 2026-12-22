@@ -257,6 +257,7 @@ impl<'a> Source<'a> {
             psu_efficiency: self.num("psu_efficiency").unwrap_or(0.9),
             model: self.get("power_method") == Some("model"),
             power_est: self.get("power_est").and_then(energy::PowerEst::parse_info),
+            power_est_gpu: self.get("power_est.gpu").and_then(energy::PowerEst::parse_gpu_info).unwrap_or(0.0),
         }
     }
 
