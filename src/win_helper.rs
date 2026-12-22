@@ -26,7 +26,7 @@ use crate::collect::winperf::Counter;
 use std::io;
 
 pub const DEFAULT_PIPE: &str = r"\\.\pipe\bedside-win-helper";
-pub const HELPER_VERSION: u8 = 1;
+pub const HELPER_VERSION: u8 = 2;
 pub const MAX_RESP: usize = 1024 * 1024;
 const MAX_ORDER: usize = 8;
 
@@ -42,6 +42,9 @@ pub fn counter_to_u8(c: Counter) -> u8 {
         Counter::Time => 2,
         Counter::Frequency => 3,
         Counter::Base => 4,
+        Counter::PassiveLimit => 5,
+        Counter::ThrottleReason => 6,
+        Counter::PowerMeter => 7,
     }
 }
 
@@ -52,6 +55,9 @@ pub fn u8_to_counter(b: u8) -> Option<Counter> {
         2 => Some(Counter::Time),
         3 => Some(Counter::Frequency),
         4 => Some(Counter::Base),
+        5 => Some(Counter::PassiveLimit),
+        6 => Some(Counter::ThrottleReason),
+        7 => Some(Counter::PowerMeter),
         _ => None,
     }
 }
@@ -721,7 +727,7 @@ mod tests {
         assert!(!decode_version([0, HELPER_VERSION + 1]));
 
         let mut buf = Vec::new();
-        let order = [Counter::Frequency, Counter::Base, Counter::Energy, Counter::Time];
+        let order = [Counter::Frequency, Counter::Base, Counter::Energy, Counter::Time, Counter::PowerMeter, Counter::PassiveLimit, Counter::ThrottleReason];
         let payload = [0xAAu8; 64];
         encode_query(&mut buf, &order, &payload);
         let (mut got_order, mut got_data) = (Vec::new(), Vec::new());

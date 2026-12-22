@@ -612,13 +612,14 @@ pub(super) fn sweep_idle(clients: &mut [Client], now: u64) {
 
 /// The local socket (Unix) or named pipe (Windows) for the CLI and the TUI.
 pub(super) fn listen_local(path: &str) -> io::Result<LocalListener> {
-    if proto::connect(path).is_ok() {
-        return Err(io::Error::new(ErrorKind::AddrInUse, "AlreadyRunning"));
-    }
     // a stale socket from a crashed daemon (nobody answered); a pipe goes
-    // away with its process
+    // away with its process and FILE_FLAG_FIRST_PIPE_INSTANCE rejects a second
+    // listener on the exact pipe without hitting any client --system fallback
     #[cfg(unix)]
     {
+        if proto::connect(path).is_ok() {
+            return Err(io::Error::new(ErrorKind::AddrInUse, "AlreadyRunning"));
+        }
         // (only a socket: a mistyped path must not delete a file)
         use std::os::unix::fs::FileTypeExt;
         if let Ok(m) = std::fs::symlink_metadata(path) {
@@ -631,7 +632,7 @@ pub(super) fn listen_local(path: &str) -> io::Result<LocalListener> {
             sys::mkdirp(parent)?;
         }
     }
-    let l = LocalListener::bind(path)?;
+    let l = LocalListener::bind(path).map_err(|e| if e.kind() == ErrorKind::AddrInUse { io::Error::new(ErrorKind::AddrInUse, "AlreadyRunning") } else { e })?;
     #[cfg(unix)]
     {
         std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;

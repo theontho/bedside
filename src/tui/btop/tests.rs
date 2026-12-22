@@ -3006,6 +3006,15 @@ npu=Qualcomm Hexagon NPU\n",
     assert!(txt.contains("Adreno(TM) X2-90 GPU"), "expected Qualcomm GPU row:\n{txt}");
     assert!(txt.contains("NPU") && txt.contains("42%") && txt.contains("474M"), "expected NPU row:\n{txt}");
     assert!(txt.contains("0.9W") && txt.contains("1.2W"), "expected GPU p.gpu and NPU p.npu watts:\n{txt}");
+
+    // NPU utilization sparkline hover
+    let nz = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::NpuUtilSpark).expect("NpuUtilSpark zone");
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", nz.x + nz.w, nz.y + 1).as_bytes()));
+    s.clipped = 0;
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let nhtxt = screen_lines(&s).join("\n");
+    assert!(nhtxt.contains("NPU 42%"), "expected NPU hover readout:\n{nhtxt}");
 }
 
 #[test]

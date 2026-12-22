@@ -11,20 +11,24 @@ use std::collections::BTreeMap;
 // Meter and Processor Information, respectively.
 const THERMAL: Guid = Guid { d1: 0x52bc5412, d2: 0xdac2, d3: 0x449c, d4: [0x8b, 0xc2, 0x96, 0x44, 0x38, 0x88, 0xfe, 0x6b] };
 const METER: Guid = Guid { d1: 0x06ebf20d, d2: 0x17fb, d3: 0x4338, d4: [0xa0, 0x8d, 0x7a, 0x99, 0xf1, 0x7c, 0xa6, 0x78] };
+const POWER_METER: Guid = Guid { d1: 0xad8644c4, d2: 0xae02, d3: 0x4b22, d4: [0x99, 0x0d, 0x52, 0xb4, 0x91, 0xf9, 0x1c, 0x26] };
 const PROCESSOR: Guid = Guid { d1: 0xb4fc721a, d2: 0x0378, d3: 0x476f, d4: [0x89, 0xba, 0xa5, 0xa7, 0x9f, 0x81, 0x0b, 0x36] };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Counter {
     Temperature,
+    PassiveLimit,
+    ThrottleReason,
     Energy,
     Time,
+    PowerMeter,
     Frequency,
     Base,
 }
 use Counter::*;
 pub(crate) type Spec = (Guid, u32, Counter);
-pub(crate) const ZONES: [Spec; 1] = [(THERMAL, 3, Temperature)];
-pub(crate) const RATES: [Spec; 4] = [(METER, 2, Energy), (METER, 1, Time), (PROCESSOR, 33, Frequency), (PROCESSOR, 34, Base)];
+pub(crate) const ZONES: [Spec; 3] = [(THERMAL, 3, Temperature), (THERMAL, 1, PassiveLimit), (THERMAL, 2, ThrottleReason)];
+pub(crate) const RATES: [Spec; 5] = [(METER, 2, Energy), (METER, 1, Time), (POWER_METER, 1, PowerMeter), (PROCESSOR, 33, Frequency), (PROCESSOR, 34, Base)];
 
 /// PERF_COUNTER_IDENTIFIER with a padded L"*" instance name (perflib.h).
 #[repr(C, align(8))]
@@ -84,7 +88,7 @@ fn parse(mut data: &[u8], order: &[Counter], name: &mut String, mut read: impl F
             for ch in char::decode_utf16(words) {
                 match ch.unwrap_or(char::REPLACEMENT_CHARACTER) {
                     '\0' => {
-                        if matches!(kind, Energy | Time) {
+                        if matches!(kind, Energy | Time | PowerMeter) {
                             name.make_ascii_lowercase();
                         }
                         read(kind, name, v);
@@ -123,6 +127,8 @@ fn pair<'a>(map: &'a mut BTreeMap<String, Pair>, name: &str) -> &'a mut Pair {
     map.get_mut(name).unwrap()
 }
 
+const SYSTEM_RAIL_IDX: usize = 4;
+
 const RAILS: [(&str, &str, &str); 6] = [
     ("cpu_cluster_", "p.cpu", "CPU"),
     ("gpu", "p.gpu", "GPU"),
@@ -131,6 +137,10 @@ const RAILS: [(&str, &str, &str); 6] = [
     ("system", "p.sys", "System"),
     ("psu_usb", "p.in", "Adapter input"),
 ];
+
+/// Additional SoC rails (Snapdragon X / X2, etc.) shown in the Sensors panel
+/// without adding redundant power series or double-counting into `p.sys`.
+const EXTRA_RAILS: [(&str, &str); 4] = [("soc", "SoC"), ("infra", "Infra"), ("multimedia", "Multimedia"), ("usbc_total", "USB-C")];
 
 fn rail(name: &str) -> Option<usize> {
     let key = if let Some(cluster) = name.strip_prefix("cpu_cluster_") {
@@ -142,20 +152,52 @@ fn rail(name: &str) -> Option<usize> {
     RAILS.iter().position(|&(instance, _, _)| instance == key)
 }
 
+fn extra_rail(name: &str) -> Option<usize> {
+    EXTRA_RAILS.iter().position(|&(instance, _)| instance == name)
+}
+
+/// Map Windows thermal zone `% Passive Limit` (100 = nominal) and `Throttle
+/// Reasons` bitmask to `bedside`'s `thermal` scale (`0` nominal, `1` fair,
+/// `2` serious, `3` critical).
+pub(crate) fn thermal_level(passive_min: Option<u64>, throttle_reasons: u64) -> Option<i64> {
+    if passive_min.is_none() && throttle_reasons == 0 {
+        return None;
+    }
+    let p = passive_min.unwrap_or(100);
+    Some(if p <= 50 {
+        3
+    } else if p <= 75 {
+        2
+    } else if p < 100 || throttle_reasons != 0 {
+        1
+    } else {
+        0
+    })
+}
+
 #[derive(Default)]
 pub(super) struct Readings {
     name: String,
     cores: BTreeMap<String, Pair>,
     meters: BTreeMap<String, Pair>,
     zones: Vec<(String, f64)>,
+    passive_min: Option<u64>,
+    throttle_reasons: u64,
     watts: [Option<f64>; RAILS.len()],
+    extra_watts: [Option<f64>; EXTRA_RAILS.len()],
     ids: [Option<u32>; RAILS.len()],
     temp_id: Option<u32>,
+    thermal_id: Option<u32>,
 }
 
 impl Readings {
     fn update(&mut self, data: &[u8], order: &[Counter], on_battery: bool) -> Option<f64> {
         let mut nz = 0;
+        let mut min_passive: Option<u64> = None;
+        let mut throttle_mask = 0u64;
+        let mut pm_total: Option<f64> = None;
+        let mut pm_sum = 0.0f64;
+        let mut pm_any = false;
         let ok = parse(data, order, &mut self.name, |kind, name, v| match kind {
             Temperature => {
                 // High Precision Temperature is in tenths of kelvin. Some
@@ -168,6 +210,29 @@ impl Readings {
                     name.clone_into(&mut self.zones[nz].0);
                     self.zones[nz].1 = c;
                     nz += 1;
+                }
+            }
+            PassiveLimit => {
+                if v <= 100 && !name.is_empty() {
+                    min_passive = Some(min_passive.map_or(v, |m| m.min(v)));
+                }
+            }
+            ThrottleReason => {
+                if !name.is_empty() {
+                    throttle_mask |= v;
+                }
+            }
+            PowerMeter => {
+                // ACPI Power Meter reports milliwatts. Prefer _total when
+                // present; otherwise sum individual meters.
+                if v > 0 && v < 10_000_000 {
+                    let w = v as f64 / 1000.0;
+                    if name == "_total" {
+                        pm_total = Some(w);
+                    } else if !name.is_empty() {
+                        pm_sum += w;
+                        pm_any = true;
+                    }
                 }
             }
             Frequency | Base => {
@@ -183,13 +248,18 @@ impl Readings {
         });
         // Only replace the sources this query sampled. A failed thermal
         // read clears the held zones but must not reset either rate baseline.
-        if order.contains(&Temperature) {
+        let is_zones = order.iter().any(|c| matches!(c, Temperature | PassiveLimit | ThrottleReason));
+        let is_rates = order.iter().any(|c| matches!(c, Energy | Time | PowerMeter | Frequency | Base));
+        if is_zones {
             self.zones.truncate(if ok.is_some() { nz } else { 0 });
-            if order.len() == 1 {
+            self.passive_min = if ok.is_some() { min_passive } else { None };
+            self.throttle_reasons = if ok.is_some() { throttle_mask } else { 0 };
+            if !is_rates {
                 return None;
             }
         }
         self.watts.fill(None);
+        self.extra_watts.fill(None);
         if ok.is_none() {
             self.cores.clear();
             self.meters.clear();
@@ -197,14 +267,20 @@ impl Readings {
         }
         self.meters.retain(|name, meter| {
             // Energy in pWh, Time in ms: 1 pWh/ms = 3.6e-6 W.
-            if let Some(w) = meter.ratio(false).map(|r| r * 3.6e-6)
-                && let Some(i) = rail(name)
-                && (name != "psu_usb" || (!on_battery && w > 0.0))
-            {
-                *self.watts[i].get_or_insert(0.0) += w;
+            if let Some(w) = meter.ratio(false).map(|r| r * 3.6e-6) {
+                if let Some(i) = rail(name) {
+                    if name != "psu_usb" || (!on_battery && w > 0.0) {
+                        *self.watts[i].get_or_insert(0.0) += w;
+                    }
+                } else if let Some(ei) = extra_rail(name) {
+                    *self.extra_watts[ei].get_or_insert(0.0) += w;
+                }
             }
             meter.prev.is_some()
         });
+        if self.watts[SYSTEM_RAIL_IDX].is_none() {
+            self.watts[SYSTEM_RAIL_IDX] = pm_total.or_else(|| pm_any.then_some(pm_sum));
+        }
         // Actual Frequency is PERF_AVERAGE_BULK: delta numerator / delta
         // 32-bit base, in MHz. A parked core may have no base ticks.
         let (mut sum, mut n) = (0.0, 0);
@@ -222,6 +298,9 @@ impl Readings {
         if let Some(t) = self.zones.iter().map(|z| z.1).reduce(f64::max) {
             s.set_f(*self.temp_id.get_or_insert_with(|| reg.add("t.cpu", 1)), 1, t);
         }
+        if let Some(lvl) = thermal_level(self.passive_min, self.throttle_reasons) {
+            s.set(*self.thermal_id.get_or_insert_with(|| reg.add("thermal", 1)), lvl);
+        }
         for (i, &(_, series, _)) in RAILS.iter().enumerate() {
             if let Some(w) = self.watts[i] {
                 s.set_f(*self.ids[i].get_or_insert_with(|| reg.add(series, 10)), 10, w);
@@ -234,15 +313,21 @@ impl Readings {
     }
 
     pub(super) fn has_sensors(&self) -> bool {
-        !self.zones.is_empty() || self.watts.iter().any(Option::is_some)
+        !self.zones.is_empty() || self.watts.iter().any(Option::is_some) || self.extra_watts.iter().any(Option::is_some)
     }
 
     pub(super) fn write_sensors(&self, out: &mut String) {
         for ((_, _, label), w) in RAILS.into_iter().zip(self.watts) {
             crate::sensors::write_row(out, "power", label, "W", w, None);
         }
+        for ((_, label), w) in EXTRA_RAILS.into_iter().zip(self.extra_watts) {
+            crate::sensors::write_row(out, "power", label, "W", w, None);
+        }
         for (name, c) in &self.zones {
             crate::sensors::write_row(out, "thermal zones", name, "C", Some(*c), None);
+        }
+        if let Some(p) = self.passive_min.filter(|&p| p < 100) {
+            crate::sensors::write_row(out, "thermal zones", "Passive limit", "%", Some(p as f64), Some(100.0));
         }
     }
 }
@@ -327,13 +412,13 @@ pub(crate) mod native {
                 if self.helper.query(b'Z', &mut self.h_order, &mut self.h_data) {
                     readings.update(&self.h_data, &self.h_order, on_battery);
                 } else {
-                    readings.update(&[], &[Temperature], on_battery);
+                    readings.update(&[], &[Temperature, PassiveLimit, ThrottleReason], on_battery);
                 }
             }
             if self.helper.query(b'R', &mut self.h_order, &mut self.h_data) {
                 readings.update(&self.h_data, &self.h_order, on_battery)
             } else {
-                readings.update(&[], &[Energy, Time, Frequency, Base], on_battery)
+                readings.update(&[], &[Energy, Time, PowerMeter, Frequency, Base], on_battery)
             }
         }
     }
@@ -454,7 +539,7 @@ pub(crate) mod native {
     #[test]
     #[ignore]
     fn query_cost() {
-        let [energy, time, freq, base] = RATES;
+        let [energy, time, _pm, freq, base] = RATES;
         measure([energy, time], 10000);
         measure([freq, base], 10000);
         measure(RATES, 10000);
@@ -677,5 +762,70 @@ mod tests {
         r.update(&b, ORDER, false);
         assert_eq!(r.update(SECOND, ORDER, false), None);
         assert!(r.watts[0].is_some());
+    }
+
+    #[test]
+    fn thermal_level_power_meter_fallback_and_extra_rails() {
+        assert_eq!(thermal_level(None, 0), None);
+        assert_eq!(thermal_level(Some(100), 0), Some(0));
+        assert_eq!(thermal_level(Some(100), 1), Some(1));
+        assert_eq!(thermal_level(Some(90), 0), Some(1));
+        assert_eq!(thermal_level(Some(75), 0), Some(2));
+        assert_eq!(thermal_level(Some(50), 0), Some(3));
+        assert_eq!(thermal_level(Some(0), 0), Some(3));
+
+        // Extra Snapdragon X2 SoC rails (soc, infra, multimedia, usbc_total)
+        // are parsed from real captures into Sensors without double-counting p.sys.
+        let mut r = Readings::default();
+        r.update(FIRST, ORDER, false);
+        r.update(SECOND, ORDER, false);
+        let mut sensors = String::new();
+        r.write_sensors(&mut sensors);
+        assert!(sensors.contains("power\tSoC\tW\t"), "expected SoC rail in sensors:\n{sensors}");
+        assert!(sensors.contains("power\tInfra\tW\t"), "expected Infra rail in sensors:\n{sensors}");
+
+        // Synthetic PerfLib V2 buffer with ACPI Power Meter only -> falls back to p.sys
+        let build_single = |inst_name: &str, val: u64| -> Vec<u8> {
+            let mut w: Vec<u16> = inst_name.encode_utf16().chain(Some(0)).collect();
+            while !(8 + w.len() * 2).is_multiple_of(8) {
+                w.push(0);
+            }
+            let inst_sz = 8 + w.len() * 2;
+            let row_sz = inst_sz + 16;
+            let multi_sz = 8 + row_sz;
+            let counter_sz = 16 + multi_sz;
+            let total_sz = 48 + counter_sz;
+            let mut buf = vec![0u8; total_sz];
+            buf[0..4].copy_from_slice(&(total_sz as u32).to_le_bytes());
+            buf[4..8].copy_from_slice(&1u32.to_le_bytes());
+            // PERF_COUNTER_HEADER at 48
+            buf[52..56].copy_from_slice(&4u32.to_le_bytes()); // PERF_MULTIPLE_INSTANCES
+            buf[56..60].copy_from_slice(&(counter_sz as u32).to_le_bytes());
+            // PERF_MULTI_INSTANCES at 64
+            buf[64..68].copy_from_slice(&(multi_sz as u32).to_le_bytes());
+            buf[68..72].copy_from_slice(&1u32.to_le_bytes());
+            // PERF_INSTANCE_HEADER at 72
+            buf[72..76].copy_from_slice(&(inst_sz as u32).to_le_bytes());
+            for (k, ch) in w.iter().enumerate() {
+                buf[80 + k * 2..82 + k * 2].copy_from_slice(&ch.to_le_bytes());
+            }
+            // PERF_COUNTER_DATA at 72 + inst_sz
+            let d = 72 + inst_sz;
+            buf[d..d + 4].copy_from_slice(&8u32.to_le_bytes());
+            buf[d + 4..d + 8].copy_from_slice(&16u32.to_le_bytes());
+            buf[d + 8..d + 16].copy_from_slice(&val.to_le_bytes());
+            buf
+        };
+        let pm_buf = build_single("_Total", 4250);
+        let mut r2 = Readings::default();
+        r2.update(&pm_buf, &[PowerMeter], false);
+        assert_eq!(r2.watts[SYSTEM_RAIL_IDX], Some(4.25));
+
+        let pl_buf = build_single(r"\_SB.TZ0", 70);
+        r2.update(&pl_buf, &[PassiveLimit], false);
+        assert_eq!(thermal_level(r2.passive_min, r2.throttle_reasons), Some(2));
+        let mut s2 = String::new();
+        r2.write_sensors(&mut s2);
+        assert!(s2.contains("thermal zones\tPassive limit\t%\t70\t100\n"), "{s2}");
     }
 }

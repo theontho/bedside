@@ -686,6 +686,7 @@ pub struct PROCESS_BASIC_INFORMATION {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     pub fn ReadProcessMemory(h: HANDLE, addr: *const c_void, buf: *mut c_void, n: usize, read: *mut usize) -> BOOL;
+    pub fn GetModuleHandleW(name: *const u16) -> HMODULE;
     pub fn LoadLibraryExW(name: *const u16, file: HANDLE, flags: u32) -> HMODULE;
     pub fn FreeLibrary(module: HMODULE) -> BOOL;
     pub fn GetProcAddress(module: HMODULE, name: *const std::ffi::c_char) -> FARPROC;

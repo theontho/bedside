@@ -701,42 +701,96 @@ pub(crate) fn build_battery(
 
 /// Offset of `PageReadCount` (`ULONG`) in `SYSTEM_PERFORMANCE_INFORMATION`.
 pub(crate) const SYS_PERF_PAGE_READ_COUNT_OFF: usize = 0x50;
+/// Offset of `PageReadIoCount` (`ULONG`) in `SYSTEM_PERFORMANCE_INFORMATION`.
+pub(crate) const SYS_PERF_PAGE_READ_IO_COUNT_OFF: usize = 0x54;
 /// Offset of `DirtyPagesWriteCount` (`ULONG`) in `SYSTEM_PERFORMANCE_INFORMATION`.
 pub(crate) const SYS_PERF_DIRTY_PAGES_WRITE_COUNT_OFF: usize = 0x60;
-/// Minimum byte length needed to read both paging counters safely.
+/// Minimum byte length needed to read paging counters safely.
 pub(crate) const SYS_PERF_MIN_BYTES: usize = 0x64;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SysPerfCounters {
-    /// Hard page faults resolved from disk (`\Memory\Pages Input/sec`, pages).
+    /// Pages read from disk to resolve hard page faults (`\Memory\Pages Input/sec`, pages).
     pub page_read_count: u32,
+    /// Hard page fault read I/Os (`\Memory\Page Reads/sec`, ops).
+    pub page_read_io_count: u32,
     /// Dirty pages written to the pagefile (`\Memory\Pages Output/sec`, pages).
     pub dirty_pages_write_count: u32,
 }
 
-/// Extract `PageReadCount` and `DirtyPagesWriteCount` from a raw
-/// `SYSTEM_PERFORMANCE_INFORMATION` buffer. Resilient to trailing struct growth
-/// across Windows 10/11/Server builds.
+/// Extract `PageReadCount`, `PageReadIoCount`, and `DirtyPagesWriteCount` from
+/// a raw `SYSTEM_PERFORMANCE_INFORMATION` buffer. Resilient to trailing struct
+/// growth across Windows 10/11/Server builds.
 pub(crate) fn parse_sys_perf_info(bytes: &[u8]) -> Option<SysPerfCounters> {
     if bytes.len() < SYS_PERF_MIN_BYTES {
         return None;
     }
     Some(SysPerfCounters {
         page_read_count: le_u32(bytes, SYS_PERF_PAGE_READ_COUNT_OFF),
+        page_read_io_count: le_u32(bytes, SYS_PERF_PAGE_READ_IO_COUNT_OFF),
         dirty_pages_write_count: le_u32(bytes, SYS_PERF_DIRTY_PAGES_WRITE_COUNT_OFF),
     })
 }
 
-/// Compute `(majflt_per_s, swap_out_per_s)` in pages/s (2 significant digits)
-/// from two consecutive `SYSTEM_PERFORMANCE_INFORMATION` snapshots.
+/// Compute `(majflt_per_s, swap_in_per_s, swap_out_per_s)` (2 significant
+/// digits) from two consecutive `SYSTEM_PERFORMANCE_INFORMATION` snapshots.
 /// Uses 32-bit `wrapping_sub` because NT's counters are `ULONG`.
-pub(crate) fn paging_rates(prev: SysPerfCounters, cur: SysPerfCounters, dt_s: f64) -> Option<(f64, f64)> {
+pub(crate) fn paging_rates(prev: SysPerfCounters, cur: SysPerfCounters, dt_s: f64) -> Option<(f64, f64, f64)> {
     if dt_s <= 0.0 || !dt_s.is_finite() {
         return None;
     }
-    let majflt = parse::sig(f64::from(cur.page_read_count.wrapping_sub(prev.page_read_count)) / dt_s, 2);
+    let majflt = parse::sig(f64::from(cur.page_read_io_count.wrapping_sub(prev.page_read_io_count)) / dt_s, 2);
+    let swap_in = parse::sig(f64::from(cur.page_read_count.wrapping_sub(prev.page_read_count)) / dt_s, 2);
     let swap_out = parse::sig(f64::from(cur.dirty_pages_write_count.wrapping_sub(prev.dirty_pages_write_count)) / dt_s, 2);
-    Some((majflt, swap_out))
+    Some((majflt, swap_in, swap_out))
+}
+
+/// Windows memory pressure `(pct, level)` from commit charge (`CommitTotal /
+/// CommitLimit`). `level` follows `bedside`'s `mem.press` bands: `1` normal,
+/// `2` warn (`>= 75%`), `4` critical (`>= 90%`).
+pub(crate) fn windows_mem_pressure(commit_total: u64, commit_limit: u64) -> Option<(f64, i64)> {
+    if commit_limit == 0 {
+        return None;
+    }
+    let pct = (100.0 * commit_total as f64 / commit_limit as f64).clamp(0.0, 100.0);
+    let level = if pct >= 90.0 {
+        4
+    } else if pct >= 75.0 {
+        2
+    } else {
+        1
+    };
+    Some((pct, level))
+}
+
+/// Architecture / Prism emulation label from `IsWow64Process2` machine codes.
+pub(crate) fn win_arch_label(process_machine: u16, native_machine: u16) -> Option<&'static str> {
+    const UNKNOWN: u16 = 0x0000;
+    const I386: u16 = 0x014C;
+    const ARMNT: u16 = 0x01C4;
+    const AMD64: u16 = 0x8664;
+    const ARM64: u16 = 0xAA64;
+    match native_machine {
+        ARM64 => match process_machine {
+            UNKNOWN | ARM64 => Some("ARM64"),
+            AMD64 => Some("x64 (Prism)"),
+            I386 => Some("x86 (Prism)"),
+            ARMNT => Some("ARM32"),
+            _ => None,
+        },
+        AMD64 => match process_machine {
+            UNKNOWN | AMD64 => Some("x64"),
+            I386 => Some("x86"),
+            _ => None,
+        },
+        I386 => Some("x86"),
+        _ => None,
+    }
+}
+
+/// Allocation-free case-insensitive ASCII exact match on a UTF-16 slice.
+pub(crate) fn wide_eq_ascii_ci(wide: &[u16], target_lower: &[u8]) -> bool {
+    wide.len() == target_lower.len() && wide.iter().zip(target_lower).all(|(&w, &t)| w < 0x80 && (w as u8).to_ascii_lowercase() == t)
 }
 
 // ---------------------------------------------------------------- pure hot-path helpers
@@ -2028,19 +2082,37 @@ mod tests {
         assert_eq!(parse_sys_perf_info(&[0u8; 0x63]), None);
         let mut raw = [0u8; 352];
         raw[0x50..0x54].copy_from_slice(&1000u32.to_le_bytes());
+        raw[0x54..0x58].copy_from_slice(&400u32.to_le_bytes());
         raw[0x60..0x64].copy_from_slice(&250u32.to_le_bytes());
         let c1 = parse_sys_perf_info(&raw).unwrap();
-        assert_eq!(c1, SysPerfCounters { page_read_count: 1000, dirty_pages_write_count: 250 });
+        assert_eq!(c1, SysPerfCounters { page_read_count: 1000, page_read_io_count: 400, dirty_pages_write_count: 250 });
 
-        let c2 = SysPerfCounters { page_read_count: 1045, dirty_pages_write_count: 270 };
-        assert_eq!(paging_rates(c1, c2, 1.0), Some((45.0, 20.0)));
+        let c2 = SysPerfCounters { page_read_count: 1045, page_read_io_count: 412, dirty_pages_write_count: 270 };
+        assert_eq!(paging_rates(c1, c2, 1.0), Some((12.0, 45.0, 20.0)));
         assert_eq!(paging_rates(c1, c2, 0.0), None);
         assert_eq!(paging_rates(c1, c2, f64::NAN), None);
 
         // 32-bit ULONG wraparound
-        let before = SysPerfCounters { page_read_count: u32::MAX - 9, dirty_pages_write_count: u32::MAX - 4 };
-        let after = SysPerfCounters { page_read_count: 10, dirty_pages_write_count: 5 };
-        assert_eq!(paging_rates(before, after, 1.0), Some((20.0, 10.0)));
+        let before = SysPerfCounters { page_read_count: u32::MAX - 9, page_read_io_count: u32::MAX - 2, dirty_pages_write_count: u32::MAX - 4 };
+        let after = SysPerfCounters { page_read_count: 10, page_read_io_count: 5, dirty_pages_write_count: 5 };
+        assert_eq!(paging_rates(before, after, 1.0), Some((8.0, 20.0, 10.0)));
+
+        // Memory pressure bands
+        assert_eq!(windows_mem_pressure(0, 0), None);
+        assert_eq!(windows_mem_pressure(40, 100), Some((40.0, 1)));
+        assert_eq!(windows_mem_pressure(75, 100), Some((75.0, 2)));
+        assert_eq!(windows_mem_pressure(92, 100), Some((92.0, 4)));
+
+        // ARM64 Prism & x64 process arch labels
+        assert_eq!(win_arch_label(0x0000, 0xAA64), Some("ARM64"));
+        assert_eq!(win_arch_label(0x8664, 0xAA64), Some("x64 (Prism)"));
+        assert_eq!(win_arch_label(0x014C, 0xAA64), Some("x86 (Prism)"));
+        assert_eq!(win_arch_label(0x0000, 0x8664), Some("x64"));
+        assert_eq!(win_arch_label(0x014C, 0x8664), Some("x86"));
+
+        let mc: Vec<u16> = "Memory Compression".encode_utf16().collect();
+        assert!(wide_eq_ascii_ci(&mc, b"memory compression"));
+        assert!(!wide_eq_ascii_ci(&mc, b"memory"));
     }
 
     #[test]

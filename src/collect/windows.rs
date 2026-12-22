@@ -75,8 +75,12 @@ struct Ids {
     mfree: u32,
     mwired: u32,
     mapp: u32,
+    mcomp: u32,
+    mpress: u32,
+    mpress_pct: u32,
     swused: u32,
     swtotal: u32,
+    swin: u32,
     swout: u32,
     majflt: u32,
     procs: u32,
@@ -155,6 +159,8 @@ pub struct Win {
     generic_gpu: Option<WinGpu>,
     /// (gN index, [u, mem, memt] series ids)
     generic_gpu_ids: Vec<(usize, [u32; 3])>,
+    /// optional (gN.enc, gN.dec) series ids per generic GPU with video engines
+    generic_gpu_enc_dec: Vec<(Option<u32>, Option<u32>)>,
     npu: Option<WinNpu>,
     npu_ids: Option<[u32; 3]>,
     id: Ids,
@@ -183,12 +189,16 @@ pub struct Win {
     pf_buf: Vec<u64>,
     perf_buf: Vec<u64>,
     perf_prev: Option<SysPerfCounters>,
+    /// WorkingSetSize (bytes) of Windows' "Memory Compression" process from scan_brief
+    mem_comp_bytes: u64,
     wifi: WinWifi,
     wifi_ids: Option<[u32; 2]>,
     wifi_last: Option<WifiSample>,
     batt_ids: Option<[u32; 3]>,
     batt_w_id: Option<u32>,
     batt_w_last: Option<f64>,
+    batt_t_id: Option<u32>,
+    batt_t_last: Option<f64>,
     batt_reader: WinBatteryReader,
     batt_sensor: Option<Battery>,
     batt_sensor_ns: u64,
@@ -232,6 +242,11 @@ impl Win {
         self.generic_gpu.as_ref()
     }
 
+    /// Active DXCore/D3DKMT hardware NPU handle, for per-process accelerator queries.
+    pub(crate) fn npu(&self) -> Option<&WinNpu> {
+        self.npu.as_ref()
+    }
+
     pub fn new(reg: &mut Registry) -> io::Result<Win> {
         let mut w = Win {
             nv: None,
@@ -245,6 +260,7 @@ impl Win {
             last_slow_dev: None,
             generic_gpu: None,
             generic_gpu_ids: Vec::new(),
+            generic_gpu_enc_dec: Vec::new(),
             npu: None,
             npu_ids: None,
             id: Ids::default(),
@@ -274,12 +290,15 @@ impl Win {
             pf_buf: Vec::new(),
             perf_buf: Vec::new(),
             perf_prev: None,
+            mem_comp_bytes: 0,
             wifi: WinWifi::default(),
             wifi_ids: None,
             wifi_last: None,
             batt_ids: None,
             batt_w_id: None,
             batt_w_last: None,
+            batt_t_id: None,
+            batt_t_last: None,
             batt_reader: WinBatteryReader::default(),
             batt_sensor: None,
             batt_sensor_ns: 0,
@@ -304,8 +323,12 @@ impl Win {
         id.mfree = r.add("mem.free", 1);
         id.mwired = r.add("mem.wired", 1);
         id.mapp = r.add("mem.app", 1);
+        id.mcomp = r.add("mem.comp", 1);
+        id.mpress = r.add("mem.press", 1);
+        id.mpress_pct = r.add("mem.press.pct", 1);
         id.swused = r.add("swap.used", 1);
         id.swtotal = r.add("swap.total", 1);
+        id.swin = r.add("swap.in", 1);
         id.swout = r.add("swap.out", 1);
         id.majflt = r.add("majflt", 1);
         id.procs = r.add("procs", 1);
@@ -336,6 +359,7 @@ impl Win {
         self.nv_slow.clear();
         self.nv_mem.clear();
         self.generic_gpu_ids.clear();
+        self.generic_gpu_enc_dec.clear();
         self.nv = Nvml::load();
         if let Some(nv) = &mut self.nv {
             nv.keep_slots(&mut self.gpu_known);
@@ -351,8 +375,11 @@ impl Win {
         if let Some(gg) = &self.generic_gpu {
             let names: Vec<&str> = (0..gg.n()).map(|k| gg.dev_name(k)).collect();
             let found: Vec<(usize, String)> = (0..gg.n()).map(|k| (nv_count + k, wingpu::generic_id(&names, k))).collect();
-            for gi in nvml::assign_slots(&mut self.gpu_known, &found) {
+            for (k, gi) in nvml::assign_slots(&mut self.gpu_known, &found).into_iter().enumerate() {
                 self.generic_gpu_ids.push((gi, wingpu::register_generic_series(reg, gi)));
+                let enc_id = gg.has_encode(k).then(|| reg.add(&format!("g{gi}.enc"), 1));
+                let dec_id = gg.has_decode(k).then(|| reg.add(&format!("g{gi}.dec"), 1));
+                self.generic_gpu_enc_dec.push((enc_id, dec_id));
             }
         }
         self.npu = WinNpu::load();
@@ -596,12 +623,15 @@ impl Win {
     /// Process, runnable-thread and paging-blocked thread counts (one system
     /// call), load; `dt` is the time since the last call.
     fn sample_procs(&mut self, s: &mut Sample, dt: f64) {
-        let (mut n, mut run, mut blk) = (0i64, 0u32, 0u32);
+        let (mut n, mut run, mut blk, mut comp_bytes) = (0i64, 0u32, 0u32, 0u64);
         let mut buf = std::mem::take(&mut self.proc_buf);
-        let ok = crate::win::procs::scan_brief(&mut buf, |_name, runnable, blocked| {
+        let ok = crate::win::procs::scan_brief(&mut buf, |name, runnable, blocked, ws| {
             n += 1;
             run += runnable;
             blk += blocked;
+            if winsensors::wide_eq_ascii_ci(name, b"memory compression") {
+                comp_bytes = ws;
+            }
         });
         // the scan reserves room for growth; keep it from creeping past 4 MiB
         if buf.capacity() > winsensors::PROC_BUF_MAX_RETAIN_WORDS {
@@ -611,6 +641,7 @@ impl Win {
         if !ok {
             return;
         }
+        self.mem_comp_bytes = comp_bytes;
         s.set(self.id.procs, n);
         s.set(self.id.run, run as i64);
         s.set(self.id.blk, blk as i64);
@@ -637,26 +668,33 @@ impl Win {
             if ok_pi {
                 let page = pi.PageSize as u64;
                 let wired = pi.KernelNonpaged as u64 * page;
+                let comp = self.mem_comp_bytes.min(used.saturating_sub(wired));
                 // the system cache counts the standby list (part of
                 // available memory) and the cache's working set
                 let cache = pi.SystemCache as u64 * page;
                 s.set(id.mwired, mib(wired));
+                s.set(id.mcomp, mib(comp));
                 s.set(id.mcache, mib(cache));
                 s.set(id.mfree, mib(m.ullAvailPhys.saturating_sub(cache)));
-                s.set(id.mapp, mib(used.saturating_sub(wired)));
+                s.set(id.mapp, mib(used.saturating_sub(wired).saturating_sub(comp)));
+                if let Some((pct, level)) = winsensors::windows_mem_pressure(pi.CommitTotal as u64, pi.CommitLimit as u64) {
+                    s.set_f(id.mpress_pct, 1, pct);
+                    s.set(id.mpress, level);
+                }
             }
         }
         let page_size = if ok_pi && pi.PageSize > 0 { pi.PageSize as u64 } else { 4096 };
-        let (swtotal, swused, swout, majflt) = (id.swtotal, id.swused, id.swout, id.majflt);
+        let (swtotal, swused, swin, swout, majflt) = (id.swtotal, id.swused, id.swin, id.swout, id.majflt);
         if let Some((total, used)) = self.pagefiles(page_size) {
             s.set(swtotal, mib(total));
             s.set(swused, mib(used));
         }
         if let Some(cur) = winsensors::query_sys_perf_info(&mut self.perf_buf) {
             if let Some(prev) = self.perf_prev
-                && let Some((mf, so)) = winsensors::paging_rates(prev, cur, dt)
+                && let Some((mf, si, so)) = winsensors::paging_rates(prev, cur, dt)
             {
                 s.set_f(majflt, 1, mf);
+                s.set_f(swin, 1, si);
                 s.set_f(swout, 1, so);
             }
             self.perf_prev = Some(cur);
@@ -883,6 +921,14 @@ impl Win {
             for (k, &(_, ids)) in self.generic_gpu_ids.iter().enumerate() {
                 let st = gg.sample(k, dt, read_mem);
                 wingpu::apply_generic_sample(s, ids, st);
+                if let Some(&(enc_id, dec_id)) = self.generic_gpu_enc_dec.get(k) {
+                    if let (Some(id), Some(v)) = (enc_id, st.enc) {
+                        s.set(id, i64::from(v));
+                    }
+                    if let (Some(id), Some(v)) = (dec_id, st.dec) {
+                        s.set(id, i64::from(v));
+                    }
+                }
             }
             lost |= gg.lost();
         }
@@ -960,10 +1006,15 @@ impl Win {
             self.batt_sensor = self.batt_reader.read(fb);
             self.batt_sensor_ns = now_ns;
             self.batt_w_last = self.batt_sensor.as_ref().and_then(|b| b.watts);
+            self.batt_t_last = self.batt_sensor.as_ref().and_then(|b| b.temp);
         }
         if let Some(w) = self.batt_w_last {
             let id = *self.batt_w_id.get_or_insert_with(|| reg.add("batt.w", 10));
             s.set_f(id, 10, w);
+        }
+        if let Some(t) = self.batt_t_last {
+            let id = *self.batt_t_id.get_or_insert_with(|| reg.add("t.batt", 1));
+            s.set_f(id, 1, t);
         }
     }
 
@@ -1310,15 +1361,15 @@ mod tests {
         let mut sensors_out = String::new();
         w.sensor_list(&reg, &s, &mut sensors_out);
         assert_eq!(parsed.serves_sensors(), w.has_sensors());
-        if let Some(gg) = w.generic_gpu() {
+        if w.generic_gpu().is_some() || w.npu().is_some() {
             let mut scanner = crate::procs::Scanner::new();
             let t0 = sys::mono_ns();
             scanner.scan_with_gpu(t0, None, w.nvml());
-            scanner.fill_win_gpu(gg);
+            scanner.fill_win_gpu(w.generic_gpu(), w.npu());
             std::thread::sleep(std::time::Duration::from_millis(50));
             let t1 = sys::mono_ns();
             scanner.scan_with_gpu(t1, None, w.nvml());
-            scanner.fill_win_gpu(gg);
+            scanner.fill_win_gpu(w.generic_gpu(), w.npu());
             assert!(!scanner.list.is_empty());
         }
     }

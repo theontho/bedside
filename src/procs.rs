@@ -1479,14 +1479,22 @@ impl Scanner {
     /// so `self.prev` holds the current scan's process start times and
     /// `self.window_s` holds the elapsed scan window.
     #[cfg(windows)]
-    pub(crate) fn fill_win_gpu(&mut self, gpu: &crate::collect::wingpu::WinGpu) {
+    pub(crate) fn fill_win_gpu(&mut self, gpu: Option<&crate::collect::wingpu::WinGpu>, npu: Option<&crate::collect::wingpu::WinNpu>) {
+        if gpu.is_none() && npu.is_none() {
+            return;
+        }
         self.win_gpu_next.clear();
         for p in &mut self.list {
             if p.gpu.is_some() || p.gpu_mem.is_some() || p.pid <= 0 {
                 continue;
             }
-            let Some((cur_rt, cur_mem)) = gpu.query_proc_stats(p.pid as u32) else {
-                continue;
+            let pid = p.pid as u32;
+            let gs = gpu.and_then(|g| g.query_proc_stats(pid));
+            let ns = npu.and_then(|n| n.query_proc_stats(pid));
+            let (cur_rt, cur_mem) = match (gs, ns) {
+                (Some((gr, gm)), Some((nr, nm))) => (gr.saturating_add(nr), gm.saturating_add(nm)),
+                (Some(x), None) | (None, Some(x)) => x,
+                (None, None) => continue,
             };
             let cur_start = self.prev.get(&p.pid).map_or(0, |v| v.start);
             let prev = self.win_gpu_prev.get(&p.pid).copied();
@@ -2627,9 +2635,12 @@ pub fn inspect(pid: i32) -> Inspect {
     #[cfg(target_os = "macos")]
     inspect_mac(pid, &mut out);
     #[cfg(windows)]
-    if let Some((handles, mem)) = crate::win::procs::find_pid(pid as u32) {
-        out.fds = Some(handles as usize);
-        out.resident = Some(mem);
+    {
+        if let Some((handles, mem)) = crate::win::procs::find_pid(pid as u32) {
+            out.fds = Some(handles as usize);
+            out.resident = Some(mem);
+        }
+        out.arch = crate::win::procs::arch_of(pid as u32);
     }
     out
 }

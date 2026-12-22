@@ -60,15 +60,40 @@ pub fn find_pid(pid: u32) -> Option<(u32, u64)> {
 }
 
 /// Like `scan` with only the image name (UTF-16, borrowed from `buf`), the
-/// threads running or ready to run (for the load average), and the threads
-/// blocked on paging/memory I/O (`procs.blk`): nothing is allocated per process
-/// and per-thread suspended-state tracking is skipped. The calling thread,
-/// always running here, is not counted.
-pub fn scan_brief(buf: &mut Vec<u64>, mut f: impl FnMut(&[u16], u32, u32)) -> bool {
-    walk::<false>(buf, |_, name, _, runnable, blocked| {
-        f(name, runnable, blocked);
+/// threads running or ready to run (for the load average), the threads
+/// blocked on paging/memory I/O (`procs.blk`), and the process's working set
+/// in bytes (used to read the `"Memory Compression"` process with zero extra
+/// syscalls). The calling thread, always running here, is not counted.
+pub fn scan_brief(buf: &mut Vec<u64>, mut f: impl FnMut(&[u16], u32, u32, u64)) -> bool {
+    walk::<false>(buf, |e, name, _, runnable, blocked| {
+        f(name, runnable, blocked, e.WorkingSetSize as u64);
         true
     })
+}
+
+/// Architecture / Prism emulation label for `pid` via `IsWow64Process2`
+/// (`"ARM64"`, `"x64 (Prism)"`, `"x86 (Prism)"`, `"x64"`, `"x86"`).
+/// Returns `None` if the process cannot be opened or the API is absent.
+pub fn arch_of(pid: u32) -> Option<&'static str> {
+    type FnIsWow64Process2 = unsafe extern "system" fn(HANDLE, *mut u16, *mut u16) -> BOOL;
+    static FN: std::sync::OnceLock<Option<FnIsWow64Process2>> = std::sync::OnceLock::new();
+    let f = (*FN.get_or_init(|| {
+        let k32 = super::wide("kernel32.dll");
+        // SAFETY: NUL-terminated kernel32 module name; kernel32 is permanently loaded.
+        let m = unsafe { GetModuleHandleW(k32.as_ptr()) };
+        if m.is_null() {
+            return None;
+        }
+        // SAFETY: IsWow64Process2 signature matches wow64apiset.h.
+        unsafe { crate::sys::dlsym::<FnIsWow64Process2>(m, c"IsWow64Process2") }
+    }))?;
+    let p = Handle::process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let (mut proc_m, mut native_m) = (0u16, 0u16);
+    // SAFETY: valid process handle and writable u16 out-pointers.
+    if unsafe { f(p.0, &mut proc_m, &mut native_m) } == 0 {
+        return None;
+    }
+    crate::collect::winsensors::win_arch_label(proc_m, native_m)
 }
 
 /// Every process entry with its image name, state (when `NEED_STATE`),

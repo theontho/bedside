@@ -199,17 +199,13 @@ impl Daemon<'_> {
             self.procs_w = procs::PowerMean::default();
             self.procs.scan_with_gpu(now, self.cpu_watts(), self.col.nvml());
             #[cfg(windows)]
-            if let Some(gg) = self.col.generic_gpu() {
-                self.procs.fill_win_gpu(gg);
-            }
+            self.procs.fill_win_gpu(self.col.generic_gpu(), self.col.npu());
         } else if self.procs.due(now, 0) {
             // a request before the next tick: fresh rates
             let mean = self.procs_w.take(self.cpu_watts());
             self.procs.scan_with_gpu(now, mean, self.col.nvml());
             #[cfg(windows)]
-            if let Some(gg) = self.col.generic_gpu() {
-                self.procs.fill_win_gpu(gg);
-            }
+            self.procs.fill_win_gpu(self.col.generic_gpu(), self.col.npu());
         }
         self.procs_until_ns = sys::mono_ns() + 10_000_000_000;
         let args = disclose(&self.cfg.proc_args, session, false);

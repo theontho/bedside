@@ -479,7 +479,7 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
             }
         }
         if has_npu && y < in_.r.h {
-            npu_line(st, s, in_.sub(0, y, w, 1), gr.first().map_or(4, |g| g.lw));
+            npu_line(st, s, in_.sub(0, y, w, 1), gr.first().map_or(4, |g| g.lw), cpu_target, Some(hits), graphs);
             y += 1;
         }
         if has_load && y < in_.r.h {
@@ -554,12 +554,12 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
         }
     }
     if has_npu && y < pin.r.h {
-        npu_line(st, s, pin.sub(0, y, pin.r.w, 1), gr.first().map_or(4, |g| g.lw));
+        npu_line(st, s, pin.sub(0, y, pin.r.w, 1), gr.first().map_or(4, |g| g.lw), cpu_target, Some(hits), graphs);
     }
 }
 
 /// "NPU ■■■  12% ⣀⣤ 474M/7.8G 1.2W": utilization, sparkline, memory, power.
-fn npu_line(st: &State, s: &mut Screen, g: Reg, lw: usize) {
+fn npu_line(st: &State, s: &mut Screen, g: Reg, lw: usize, target: HoverTarget, hits: Option<&mut Hits>, graphs: &mut GraphZones) {
     let cx = g.cx;
     let d = &st.dir;
     let w = g.r.w;
@@ -596,6 +596,12 @@ fn npu_line(st: &State, s: &mut Screen, g: Reg, lw: usize) {
     if lens[0] > 0 && x + 6 <= w {
         let src = track(st, "npu.u");
         g.graph_at(s, x + 1, 0, 5, 1, &src, spark_opts(cx, cx.th.cpu));
+        let kind = GraphKind::NpuUtilSpark;
+        graphs.add(g.r.x + x + 1, g.r.y, 5, 1, kind);
+        if let Some(col) = st.hover_col(kind, 5) {
+            graph::draw_crosshair(s, g.r.x + x + 1, g.r.y, 1, col, cx.th.hi_fg, cx.o.graph_symbol);
+            draw_gpu_util_spark_hover(st, cx, s, target, 5, col, "NPU", &src, hits, Some(graphs));
+        }
         x += 6;
     }
     if lens[1] > 0 && x + 1 + lens[1] <= w {

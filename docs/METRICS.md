@@ -153,19 +153,24 @@ Server 2016 and newer, which is what Rust supports):
   with a reading over the interval. Without it, `CallNtPowerInformation`
   every 5 s gives a rough clock that may miss turbo boost.
 - On machines that expose thermal zones, `t.cpu` is the hottest active
-  ACPI zone. This is a proxy, not necessarily the CPU die: Windows gives
-  paths, not the locations of the sensors. Thermal Zone Information's
+  ACPI zone, and `thermal` reports the passive throttling level (`0` nominal,
+  `1` fair, `2` serious, `3` critical) from `% Passive Limit` and
+  `Throttle Reasons`. This is a proxy, not necessarily the CPU die: Windows
+  gives paths, not the locations of the sensors. Thermal Zone Information's
   High Precision Temperature is in tenths of a kelvin; zero (inactive)
   and readings outside 0–125 °C are ignored. The zones are read every
   5 s and held between readings.
 - Where available, Energy Meter gives interval-average watts from changes
   in Energy (picowatt-hours) and Time (milliseconds). `p.cpu` sums the
   `cpu_cluster_*` rails; `p.gpu`, `p.npu`, `p.dram` and `p.sys` are the
-  GPU, NPU, memory and whole system. The system reading already includes
-  the components. `p.in` is the `psu_usb` adapter input; it leaves a gap
-  on battery or when the meter reports no positive input on AC.
-  Energy Meter and Actual Frequency share one PerfLib V2 query per sample;
-  the slower thermal zones use a separate query. Neither needs WMI or PDH.
+  GPU, NPU, memory and whole system (with ACPI `Power Meter` as a fallback
+  for `p.sys` when Energy Meter lacks a `system` rail). Additional SoC rails
+  (`soc`, `infra`, `multimedia`, `usbc_total`) appear in the Sensors panel.
+  The system reading already includes the components. `p.in` is the `psu_usb`
+  adapter input; it leaves a gap on battery or when the meter reports no
+  positive input on AC. Energy Meter, Power Meter and Actual Frequency share
+  one PerfLib V2 query per sample; the slower thermal zones use a separate
+  query. Neither needs WMI or PDH.
   In non-interactive standard logons (per-user S4U Scheduled Task, SSH,
   remote terminals) where Windows denies direct PerfLib V2 access, bedside
   automatically falls back to the optional read-only `bedside-helper`
@@ -174,10 +179,13 @@ Server 2016 and newer, which is what Rust supports):
 - A 1/5/15-minute load average. Windows keeps none, so bedside computes the
   Unix one: runnable threads counted every 5 s, damped the same way, along
   with `procs.blk` (threads waiting on paging/memory I/O).
-- Memory: app, kernel (non-paged pool), cache (the standby list and the
-  system cache), free and available, as Task Manager counts them; page
-  files as swap, plus `majflt` (hard page faults) and `swap.out` (pagefile
-  writes) from `NtQuerySystemInformation(SystemPerformanceInformation)`.
+- Memory: app, kernel (non-paged pool), compressed (`mem.comp`, from the
+  `"Memory Compression"` system process working set), cache (the standby list
+  and the system cache), free and available, as Task Manager counts them;
+  commit-charge pressure (`mem.press.pct`, `mem.press`); page files as swap,
+  plus `majflt` (hard page fault read I/Os), `swap.in` (pages read from disk)
+  and `swap.out` (pagefile writes) from
+  `NtQuerySystemInformation(SystemPerformanceInformation)`.
 - Disk I/O per physical disk (read/write rate, busy %), drive temperatures
   (`t.diskN` via `IOCTL_STORAGE_QUERY_PROPERTY` `StorageDeviceTemperatureProperty`,
   every 5 s, when reported by the drive), space per fixed drive and per volume
