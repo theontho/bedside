@@ -678,14 +678,20 @@ mod linux {
     ///
     /// Discovers `(pid, fd)` pairs holding `msm` DRM clients periodically (e.g.
     /// every 10 s `slow_tick`), then on each 1 s tick reads only those few
-    /// cached `fdinfo` files.
+    /// cached `fdinfo` files using reusable scratch buffers.
     pub struct MsmGpuScan {
         root: String,
         targets: Vec<(i32, i32)>,
         prev: HashMap<u64, (u64, u64), sys::FastBuildHasher>,
+        next_prev: HashMap<u64, (u64, u64), sys::FastBuildHasher>,
+        seen_keys: Vec<u64>,
+        fds_scratch: Vec<i32>,
         buf: Vec<u8>,
+        last_discover_ns: u64,
         dirty: bool,
     }
+
+    const MSM_DIRTY_MIN_NS: u64 = 5_000_000_000;
 
     impl MsmGpuScan {
         pub fn new() -> Self {
@@ -693,33 +699,44 @@ mod linux {
         }
 
         pub fn new_at(root: &str) -> Self {
-            Self { root: root.to_string(), targets: Vec::new(), prev: HashMap::default(), buf: vec![0; 8192], dirty: true }
+            Self {
+                root: root.to_string(),
+                targets: Vec::new(),
+                prev: HashMap::default(),
+                next_prev: HashMap::default(),
+                seen_keys: Vec::new(),
+                fds_scratch: Vec::new(),
+                buf: vec![0; 8192],
+                last_discover_ns: 0,
+                dirty: true,
+            }
         }
 
         /// Rediscover `(pid, fd)` pairs pointing to `msm` DRM clients.
-        fn discover(&mut self) {
+        fn discover(&mut self, now_ns: u64) {
             self.targets.clear();
+            self.seen_keys.clear();
+            self.last_discover_ns = now_ns;
             let Ok(rd) = std::fs::read_dir(&self.root) else { return };
-            let mut fds = Vec::new();
-            let mut seen_keys: Vec<u64> = Vec::new();
             for entry in rd.flatten() {
                 let Ok(name) = entry.file_name().into_string() else { continue };
                 let Ok(pid) = name.parse::<i32>() else { continue };
                 if pid <= 0 {
                     continue;
                 }
-                list_drm_fds_at(&self.root, pid, &mut fds);
-                for &fd in &fds {
+                list_drm_fds_at(&self.root, pid, &mut self.fds_scratch);
+                for i in 0..self.fds_scratch.len() {
+                    let fd = self.fds_scratch[i];
                     let Some(len) = read_fdinfo_at(&self.root, pid, fd, &mut self.buf) else { continue };
                     let Some(c) = std::str::from_utf8(&self.buf[..len]).ok().and_then(parse_fdinfo) else { continue };
                     if !c.is_msm {
                         continue;
                     }
                     if c.key != 0 {
-                        if seen_keys.contains(&c.key) {
+                        if self.seen_keys.contains(&c.key) {
                             continue;
                         }
-                        seen_keys.push(c.key);
+                        self.seen_keys.push(c.key);
                     }
                     self.targets.push((pid, fd));
                 }
@@ -727,13 +744,14 @@ mod linux {
             self.dirty = false;
         }
 
-        /// Sample cached `msm` clients (re-discovering when `rescan` or a cached fd vanished).
+        /// Sample cached `msm` clients (re-discovering on `rescan` or at most
+        /// once every 5 s after a cached fd vanishes).
         pub fn sample(&mut self, now_ns: u64, rescan: bool) -> MsmGpuSample {
-            if rescan || self.dirty {
-                self.discover();
+            if rescan || self.last_discover_ns == 0 || (self.dirty && now_ns.saturating_sub(self.last_discover_ns) >= MSM_DIRTY_MIN_NS) {
+                self.discover(now_ns);
             }
-            let mut seen_keys: Vec<u64> = Vec::new();
-            let mut next_prev: HashMap<u64, (u64, u64), sys::FastBuildHasher> = HashMap::default();
+            self.seen_keys.clear();
+            self.next_prev.clear();
             let mut sum_frac = 0.0f64;
             let mut any_util = false;
             let mut sum_res = 0u64;
@@ -753,10 +771,10 @@ mod linux {
                     continue;
                 }
                 if c.key != 0 {
-                    if seen_keys.contains(&c.key) {
+                    if self.seen_keys.contains(&c.key) {
                         continue;
                     }
-                    seen_keys.push(c.key);
+                    self.seen_keys.push(c.key);
                 }
                 clients += 1;
                 if c.has_vram {
@@ -771,10 +789,10 @@ mod linux {
                         sum_frac += c.busy_ns.saturating_sub(prev_busy) as f64 / (now_ns - prev_t) as f64;
                         any_util = true;
                     }
-                    next_prev.insert(k, (c.busy_ns, now_ns));
+                    self.next_prev.insert(k, (c.busy_ns, now_ns));
                 }
             }
-            self.prev = next_prev;
+            std::mem::swap(&mut self.prev, &mut self.next_prev);
             // Approximate aggregate of `drm-resident-memory` across unique readable
             // clients (exact for a single client; may overcount buffers shared across
             // multiple readable clients when authoritative `dri/<msm>/gem` via

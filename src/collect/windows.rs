@@ -542,14 +542,14 @@ impl Win {
             self.mhz_last = actual.or_else(|| cpu_mhz(self.ncores.max(1), &mut self.power_buf));
         }
         if let Some(v) = self.mhz_last {
-            s.set_f(self.id.mhz, 1, v);
+            s.set_f(self.id.mhz, 1, super::parse::quantize_mhz(v));
         }
         if actual.is_some() && !self.cpu_clusters.core_keys.is_empty() {
             const CLUSTER_MHZ_NAMES: [&str; 3] = ["cpu.e.mhz", "cpu.p.mhz", "cpu.s.mhz"];
             for (i, mhz) in self.readings.cluster_mhz(&self.cpu_clusters).into_iter().enumerate() {
                 if let Some(v) = mhz {
                     let id = *self.cpu_cluster_mhz_ids[i].get_or_insert_with(|| reg.add(CLUSTER_MHZ_NAMES[i], 1));
-                    s.set_f(id, 1, v);
+                    s.set_f(id, 1, super::parse::quantize_mhz(v));
                 }
             }
         }
@@ -1150,7 +1150,7 @@ impl Win {
                 s.set(ids[0], i64::from(rssi));
             }
             if let Some(rate) = w.rate_mbps {
-                s.set_f(ids[1], 10, rate);
+                s.set_f(ids[1], 10, super::parse::quantize_wifi_rate(rate));
             }
         }
     }

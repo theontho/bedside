@@ -421,7 +421,7 @@ fn sample_wifi(w: &mut WifiState, wifi_ifaces: &[u32], reg: &mut Registry, s: &m
             }
         }
         if let (Some(id), Some(r)) = (w.rate_id, rate) {
-            s.set_f(id, 10, r);
+            s.set_f(id, 10, parse::quantize_wifi_rate(r));
         }
         if let (Some(id), Some(c)) = (w.cca_id, cca) {
             s.set_f(id, 1, c);
@@ -786,7 +786,7 @@ fn max_temp(files: &[File]) -> Option<i64> {
     files.iter().filter_map(read_temp).filter(|&t| t > -40 && t < 200 && t != 0).max()
 }
 
-fn sample_adreno_gpu(g: &mut AdrenoState, temps: &[File], msm: Option<MsmGpuSample>, gem_res_bytes: Option<u64>, host_mem_bytes: u64, s: &mut Sample) {
+fn sample_adreno_gpu(g: &mut AdrenoState, temp: Option<i64>, msm: Option<MsmGpuSample>, gem_res_bytes: Option<u64>, host_mem_bytes: u64, s: &mut Sample) {
     if let Some(id) = g.id_u {
         // Keep runtime-PM baseline warm even when `msm` fdinfo supplies real GPU busy %.
         let pm_pct = if let (Some(act), Some(susp)) = (g.active_ms.as_ref().and_then(read_u64), g.suspended_ms.as_ref().and_then(read_u64)) {
@@ -822,7 +822,7 @@ fn sample_adreno_gpu(g: &mut AdrenoState, temps: &[File], msm: Option<MsmGpuSamp
             s.set(id, ((hz.saturating_add(500_000)) / 1_000_000).min(i64::MAX as u64) as i64);
         }
     }
-    if let (Some(id), Some(t)) = (g.id_t, max_temp(temps)) {
+    if let (Some(id), Some(t)) = (g.id_t, temp) {
         s.set(id, t);
     }
 }
@@ -1197,10 +1197,12 @@ pub struct Linux {
     msm_scan: Option<MsmGpuScan>,
     /// Optional Tier-1 `bedside-read` helper (or direct debugfs) for Hexagon NPU `cdsp` and global `msm` GEM memory
     qcom: QcomDebug,
-    /// Qualcomm multi-zone GPU thermal files (maximum -> `q0.t`)
+    /// Qualcomm multi-zone GPU thermal files (maximum -> `q0.t`, cached on `medium_tick`)
     adreno_temps: Vec<File>,
-    /// Qualcomm Hexagon NPU (HVX/HMX) thermal files (maximum -> `t.npu`)
+    adreno_temp_last: Option<i64>,
+    /// Qualcomm Hexagon NPU (HVX/HMX) thermal files (maximum -> `t.npu`, cached on `medium_tick`)
     npu_temps: Vec<File>,
+    npu_temp_last: Option<i64>,
     npu_temp_id: Option<u32>,
     /// Qualcomm Hexagon NPU active utilization % (`npu.u`) from `qcom_stats/cdsp`
     npu_u_id: Option<u32>,
@@ -1458,7 +1460,9 @@ impl Linux {
             msm_scan: None,
             qcom: QcomDebug::new_inactive(),
             adreno_temps: Vec::new(),
+            adreno_temp_last: None,
             npu_temps: Vec::new(),
+            npu_temp_last: None,
             npu_temp_id: None,
             npu_u_id: None,
             cdsp_state: discover_qcom_cdsp_state(Path::new("/sys/class/remoteproc")).and_then(open),
@@ -2373,9 +2377,15 @@ impl Linux {
         {
             s.set(id, t);
         }
-        if let Some(id) = self.npu_temp_id
-            && let Some(t) = max_temp(&self.npu_temps)
-        {
+        if medium_tick {
+            if !self.npu_temps.is_empty() {
+                self.npu_temp_last = max_temp(&self.npu_temps);
+            }
+            if !self.adreno_temps.is_empty() {
+                self.adreno_temp_last = max_temp(&self.adreno_temps);
+            }
+        }
+        if let (Some(id), Some(t)) = (self.npu_temp_id, self.npu_temp_last) {
             s.set(id, t);
         }
         self.sample_pi(s);
@@ -2447,11 +2457,11 @@ impl Linux {
             }
         }
         if let Some(v) = self.mhz_last {
-            s.set_f(self.id.mhz, 1, v);
+            s.set_f(self.id.mhz, 1, parse::quantize_mhz(v));
         }
         for (id_opt, val_opt) in [(self.id.mhz_e, self.mhz_tiers_last[0]), (self.id.mhz_p, self.mhz_tiers_last[1]), (self.id.mhz_s, self.mhz_tiers_last[2])] {
             if let (Some(id), Some(v)) = (id_opt, val_opt) {
-                s.set_f(id, 1, v);
+                s.set_f(id, 1, parse::quantize_mhz(v));
             }
         }
         if let Some(mc) = &self.media_codec
@@ -2950,9 +2960,9 @@ impl Linux {
         }
         let msm = self.msm_scan.as_mut().map(|sc| sc.sample(now_ns, slow_tick));
         for (i, g) in self.adreno.iter_mut().enumerate() {
-            let temps: &[File] = if i == 0 { &self.adreno_temps } else { &[] };
+            let temp = if i == 0 { self.adreno_temp_last } else { None };
             let (m, gem) = if i == 0 { (msm, qcom_r.gem_res_bytes) } else { (None, None) };
-            sample_adreno_gpu(g, temps, m, gem, self.host_mem_bytes, s);
+            sample_adreno_gpu(g, temp, m, gem, self.host_mem_bytes, s);
         }
     }
 
