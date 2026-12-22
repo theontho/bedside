@@ -182,6 +182,9 @@ struct ZoneReading {
     group: &'static str,
     label: String,
     temp: f64,
+    /// The zone has reported two different temperatures since it was first
+    /// read, so it is a live sensor rather than a frozen firmware value.
+    varied: bool,
 }
 
 #[derive(Default)]
@@ -193,8 +196,8 @@ pub(super) struct Readings {
     /// Cached hottest CPU / GPU zone temps, recomputed only on 5 s zone ticks.
     cpu_temp: Option<f64>,
     gpu_temp: Option<f64>,
-    /// ACPI DSDT/SSDT `_STR` descriptions keyed by uppercase NameSeg (e.g. "TZ6" -> "GPU Thermal Zone").
-    zone_names: BTreeMap<String, String>,
+    /// ACPI DSDT/SSDT `_STR` descriptions and constant `_TMP` placeholders.
+    acpi: super::winsensors::AcpiThermalZones,
     passive_min: Option<u64>,
     throttle_reasons: u64,
     watts: [Option<f64>; RAILS.len()],
@@ -205,8 +208,8 @@ pub(super) struct Readings {
 }
 
 impl Readings {
-    pub(super) fn with_zone_names(zone_names: BTreeMap<String, String>) -> Self {
-        Self { zone_names, ..Default::default() }
+    pub(super) fn with_acpi_zones(acpi: super::winsensors::AcpiThermalZones) -> Self {
+        Self { acpi, ..Default::default() }
     }
 
     fn recompute_zone_temps(&mut self) {
@@ -214,7 +217,11 @@ impl Readings {
         let mut any_max: Option<f64> = None;
         let mut gpu_max: Option<f64> = None;
         for z in &self.zones {
-            any_max = Some(any_max.map_or(z.temp, |m| m.max(z.temp)));
+            // Without a CPU zone, fall back only to zones seen to change: a
+            // desktop board's lone ACPI zone is often a frozen value.
+            if z.varied {
+                any_max = Some(any_max.map_or(z.temp, |m| m.max(z.temp)));
+            }
             if z.group == "cpu" {
                 cpu_max = Some(cpu_max.map_or(z.temp, |m| m.max(z.temp)));
             } else if z.group == "gpu" {
@@ -260,8 +267,17 @@ impl Readings {
         let mut pm_total: Option<f64> = None;
         let mut pm_sum = 0.0f64;
         let mut pm_any = false;
+        // Placeholder zones (constant ACPI `_TMP`) are dropped entirely; their
+        // passive limit and throttle reasons wait until the temperature
+        // counter has confirmed which zones those are.
+        let mut constant_zones: Vec<String> = Vec::new();
+        let mut zone_limits: Vec<(String, Counter, u64)> = Vec::new();
         let ok = parse(data, order, &mut self.name, |kind, name, v| match kind {
             Temperature => {
+                if self.acpi.is_constant(name, v) {
+                    constant_zones.push(name.to_owned());
+                    return;
+                }
                 // High Precision Temperature is in tenths of kelvin. Some
                 // firmware publishes inactive zones as zero.
                 let c = v as f64 / 10.0 - 273.15;
@@ -269,17 +285,24 @@ impl Readings {
                     if nz == self.zones.len() {
                         self.zones.push(ZoneReading::default());
                     }
-                    if self.zones[nz].raw != name {
+                    let z = &mut self.zones[nz];
+                    if z.raw != name {
                         let seg = super::winsensors::acpi_zone_seg(name);
-                        let (group, label) = super::winsensors::friendly_acpi_zone(name, self.zone_names.get(&seg).map(String::as_str));
-                        self.zones[nz].raw.clear();
-                        self.zones[nz].raw.push_str(name);
-                        self.zones[nz].group = group;
-                        self.zones[nz].label = label;
+                        let (group, label) = super::winsensors::friendly_acpi_zone(name, self.acpi.names.get(&seg).map(String::as_str));
+                        z.raw.clear();
+                        z.raw.push_str(name);
+                        z.group = group;
+                        z.label = label;
+                        z.varied = false;
+                    } else if z.temp != c {
+                        z.varied = true;
                     }
-                    self.zones[nz].temp = c;
+                    z.temp = c;
                     nz += 1;
                 }
+            }
+            PassiveLimit | ThrottleReason if !name.is_empty() && !self.acpi.constant_tmp.is_empty() => {
+                zone_limits.push((name.to_owned(), kind, v));
             }
             PassiveLimit => {
                 if v <= 100 && !name.is_empty() {
@@ -314,6 +337,16 @@ impl Readings {
             }
             Energy | Time => pair(&mut self.meters, name).cur[usize::from(kind == Time)] = Some(v),
         });
+        for (name, kind, v) in zone_limits {
+            if constant_zones.contains(&name) {
+                continue;
+            }
+            match kind {
+                PassiveLimit if v <= 100 => min_passive = Some(min_passive.map_or(v, |m| m.min(v))),
+                ThrottleReason => throttle_mask |= v,
+                _ => {}
+            }
+        }
         // Only replace the sources this query sampled. A failed thermal
         // read clears the held zones but must not reset either rate baseline.
         let is_zones = order.iter().any(|c| matches!(c, Temperature | PassiveLimit | ThrottleReason));
@@ -705,6 +738,121 @@ mod tests {
     const SECOND: &[u8] = include_bytes!("../../tests/fixtures/zenbook-1.bin");
     const ORDER: &[Counter] = &[Frequency, Base, Energy, Time, Temperature];
 
+    /// A PerfLib V2 buffer (as from `PerfQueryCounterData`) holding one
+    /// multi-instance counter per entry of `counters`, each a list of
+    /// `(instance name, 64-bit value)` rows.
+    fn perf_buffer(counters: &[&[(&str, u64)]]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for rows in counters {
+            let mut multi = Vec::new();
+            for (name, val) in rows.iter() {
+                let mut w: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+                while !(8 + w.len() * 2).is_multiple_of(8) {
+                    w.push(0);
+                }
+                let inst_sz = 8 + w.len() * 2;
+                multi.extend_from_slice(&(inst_sz as u32).to_le_bytes()); // PERF_INSTANCE_HEADER
+                multi.extend_from_slice(&[0; 4]);
+                w.iter().for_each(|ch| multi.extend_from_slice(&ch.to_le_bytes()));
+                multi.extend_from_slice(&8u32.to_le_bytes()); // PERF_COUNTER_DATA
+                multi.extend_from_slice(&16u32.to_le_bytes());
+                multi.extend_from_slice(&val.to_le_bytes());
+            }
+            let multi_sz = 8 + multi.len();
+            body.extend_from_slice(&[0; 4]); // PERF_COUNTER_HEADER: status
+            body.extend_from_slice(&4u32.to_le_bytes()); // PERF_MULTIPLE_INSTANCES
+            body.extend_from_slice(&(16 + multi_sz as u32).to_le_bytes());
+            body.extend_from_slice(&[0; 4]);
+            body.extend_from_slice(&(multi_sz as u32).to_le_bytes()); // PERF_MULTI_INSTANCES
+            body.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+            body.extend_from_slice(&multi);
+        }
+        let mut buf = vec![0u8; 48]; // PERF_DATA_HEADER
+        buf[0..4].copy_from_slice(&(48 + body.len() as u32).to_le_bytes());
+        buf[4..8].copy_from_slice(&(counters.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&body);
+        buf
+    }
+
+    /// One 5 s zone query: each zone's `(name, tenths of a kelvin, % passive
+    /// limit, throttle reasons)`, with counters in `ZONES` order.
+    fn zone_tick(r: &mut Readings, zones: &[(&str, u64, u64, u64)]) {
+        let temps: Vec<_> = zones.iter().map(|&(n, t, _, _)| (n, t)).collect();
+        let passive: Vec<_> = zones.iter().map(|&(n, _, p, _)| (n, p)).collect();
+        let reasons: Vec<_> = zones.iter().map(|&(n, _, _, x)| (n, x)).collect();
+        let order = ZONES.map(|(_, _, c)| c);
+        assert_eq!(r.update(&perf_buffer(&[&temps, &passive, &reasons]), &order, false), None);
+    }
+
+    fn recorded(r: &mut Readings) -> (Option<i64>, Option<i64>, String) {
+        let (mut reg, mut s) = (Registry::new(), Sample::new());
+        (r.temp_id, r.thermal_id) = (None, None); // series ids of a fresh registry
+        r.record(&mut reg, &mut s);
+        let mut sensors = String::new();
+        r.write_sensors(&mut sensors);
+        (reg.find("t.cpu").map(|id| s.get(id)), reg.find("thermal").map(|id| s.get(id)), sensors)
+    }
+
+    #[test]
+    fn constant_acpi_zone_is_not_cpu_temperature_or_throttling() {
+        // A desktop board's lone zone: constant `_TMP` 2900 (16.9 °C) with
+        // `_PSV` at the same value, so Windows reports Throttle Reasons = 1.
+        let acpi = crate::collect::winsensors::AcpiThermalZones { constant_tmp: [("TZ10".into(), 2900)].into(), ..Default::default() };
+        let mut r = Readings::with_acpi_zones(acpi.clone());
+        for _ in 0..3 {
+            zone_tick(&mut r, &[(r"\_TZ.TZ10", 2900, 100, 1)]);
+        }
+        assert!(r.zones.is_empty());
+        assert_eq!(recorded(&mut r), (None, None, String::new()));
+        assert!(!r.has_sensors());
+
+        // Without the ACPI evidence the same frozen zone is shown in the
+        // sensors panel but never becomes t.cpu; its throttling still counts.
+        let mut r = Readings::default();
+        for _ in 0..3 {
+            zone_tick(&mut r, &[(r"\_TZ.TZ10", 2900, 100, 1)]);
+        }
+        let (t_cpu, thermal, sensors) = recorded(&mut r);
+        assert_eq!((t_cpu, thermal), (None, Some(1)));
+        assert!(sensors.contains("board\tThermal Zone 10\tC\t16.85"), "{sensors}");
+
+        // A real zone sharing the placeholder's NameSeg reads something else:
+        // the ACPI guess is wrong, so it is a sensor after all.
+        let mut r = Readings::with_acpi_zones(acpi.clone());
+        zone_tick(&mut r, &[(r"\_SB.TZ10", 3132, 100, 0)]);
+        zone_tick(&mut r, &[(r"\_SB.TZ10", 3142, 90, 0)]);
+        let (t_cpu, thermal, _) = recorded(&mut r);
+        assert_eq!((t_cpu, thermal), (Some(41), Some(1)));
+
+        // Next to a live zone, only the placeholder's limits are dropped.
+        let mut r = Readings::with_acpi_zones(acpi);
+        zone_tick(&mut r, &[(r"\_TZ.TZ10", 2900, 100, 1), (r"\_TZ.TZ00", 3132, 100, 0)]);
+        zone_tick(&mut r, &[(r"\_TZ.TZ10", 2900, 100, 1), (r"\_TZ.TZ00", 3152, 100, 0)]);
+        let (t_cpu, thermal, sensors) = recorded(&mut r);
+        assert_eq!((t_cpu, thermal), (Some(42), Some(0)));
+        assert!(sensors.contains("Thermal Zone 0\t") && !sensors.contains("Thermal Zone 10"), "{sensors}");
+    }
+
+    #[test]
+    fn unnamed_zone_feeds_cpu_temperature_once_it_changes() {
+        let mut r = Readings::default();
+        zone_tick(&mut r, &[(r"\_TZ.THRM", 3010, 100, 0)]);
+        zone_tick(&mut r, &[(r"\_TZ.THRM", 3010, 100, 0)]);
+        assert_eq!(recorded(&mut r).0, None, "a zone frozen at 27.8 °C is not the CPU");
+        zone_tick(&mut r, &[(r"\_TZ.THRM", 3020, 100, 0)]);
+        assert_eq!(recorded(&mut r).0, Some(29));
+        // Held between ticks; a different zone in the slot starts over.
+        zone_tick(&mut r, &[(r"\_TZ.THRM", 3020, 100, 0)]);
+        assert_eq!(recorded(&mut r).0, Some(29));
+        zone_tick(&mut r, &[(r"\_TZ.TZ01", 3200, 100, 0)]);
+        assert_eq!(recorded(&mut r).0, None);
+        // A zone that firmware names as the CPU counts at once.
+        let names = [("TZ02".to_string(), "CPU Thermal Zone".to_string())].into();
+        let mut r = Readings::with_acpi_zones(crate::collect::winsensors::AcpiThermalZones { names, ..Default::default() });
+        zone_tick(&mut r, &[(r"\_TZ.TZ02", 3232, 100, 0)]);
+        assert_eq!(recorded(&mut r).0, Some(50));
+    }
+
     #[test]
     fn zenbook_samples() {
         let mut r = Readings::default();
@@ -873,7 +1021,7 @@ mod tests {
         names.insert("TZ11".into(), "NSP Thermal Zone".into());
         names.insert("TZ37".into(), "SOC CPU".into());
         names.insert("TZ99".into(), "Critical Thermal Zones for All Internal TSENS".into());
-        let mut r = Readings::with_zone_names(names);
+        let mut r = Readings::with_acpi_zones(crate::collect::winsensors::AcpiThermalZones { names, ..Default::default() });
         r.update(FIRST, ORDER, false);
         r.update(SECOND, ORDER, false);
         assert!(r.gpu_temp().is_some(), "expected GPU temp from TZ6");
@@ -888,43 +1036,12 @@ mod tests {
         assert!(sensors.contains("soc\tSoC Peak\tC\t"), "expected SoC Peak:\n{sensors}");
 
         // Synthetic PerfLib V2 buffer with ACPI Power Meter only -> falls back to p.sys
-        let build_single = |inst_name: &str, val: u64| -> Vec<u8> {
-            let mut w: Vec<u16> = inst_name.encode_utf16().chain(Some(0)).collect();
-            while !(8 + w.len() * 2).is_multiple_of(8) {
-                w.push(0);
-            }
-            let inst_sz = 8 + w.len() * 2;
-            let row_sz = inst_sz + 16;
-            let multi_sz = 8 + row_sz;
-            let counter_sz = 16 + multi_sz;
-            let total_sz = 48 + counter_sz;
-            let mut buf = vec![0u8; total_sz];
-            buf[0..4].copy_from_slice(&(total_sz as u32).to_le_bytes());
-            buf[4..8].copy_from_slice(&1u32.to_le_bytes());
-            // PERF_COUNTER_HEADER at 48
-            buf[52..56].copy_from_slice(&4u32.to_le_bytes()); // PERF_MULTIPLE_INSTANCES
-            buf[56..60].copy_from_slice(&(counter_sz as u32).to_le_bytes());
-            // PERF_MULTI_INSTANCES at 64
-            buf[64..68].copy_from_slice(&(multi_sz as u32).to_le_bytes());
-            buf[68..72].copy_from_slice(&1u32.to_le_bytes());
-            // PERF_INSTANCE_HEADER at 72
-            buf[72..76].copy_from_slice(&(inst_sz as u32).to_le_bytes());
-            for (k, ch) in w.iter().enumerate() {
-                buf[80 + k * 2..82 + k * 2].copy_from_slice(&ch.to_le_bytes());
-            }
-            // PERF_COUNTER_DATA at 72 + inst_sz
-            let d = 72 + inst_sz;
-            buf[d..d + 4].copy_from_slice(&8u32.to_le_bytes());
-            buf[d + 4..d + 8].copy_from_slice(&16u32.to_le_bytes());
-            buf[d + 8..d + 16].copy_from_slice(&val.to_le_bytes());
-            buf
-        };
-        let pm_buf = build_single("_Total", 4250);
+        let pm_buf = perf_buffer(&[&[("_Total", 4250)]]);
         let mut r2 = Readings::default();
         r2.update(&pm_buf, &[PowerMeter], false);
         assert_eq!(r2.watts[SYSTEM_RAIL_IDX], Some(4.25));
 
-        let pl_buf = build_single(r"\_SB.TZ0", 70);
+        let pl_buf = perf_buffer(&[&[(r"\_SB.TZ0", 70)]]);
         r2.update(&pl_buf, &[PassiveLimit], false);
         assert_eq!(thermal_level(r2.passive_min, r2.throttle_reasons), Some(2));
         let mut s2 = String::new();

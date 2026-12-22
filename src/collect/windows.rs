@@ -313,7 +313,7 @@ impl Win {
             power_buf: Vec::new(),
             mhz_last: None,
             queries: Queries::default(),
-            readings: Readings::with_zone_names(winsensors::query_acpi_thermal_names()),
+            readings: Readings::with_acpi_zones(winsensors::query_acpi_thermal_zones()),
             fs: Fs::default(),
             cpu_name: String::new(),
             // SAFETY: no arguments.
