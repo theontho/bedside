@@ -637,9 +637,30 @@ pub fn smc_group(key: &[u8]) -> Option<(&'static str, &'static str)> {
                     b"TVDG" => ("gpu", "GPU die"),
                     b"TVDA" => ("soc", "ANE die"),
                     b"TVD0" => ("soc", "Die max"),
+                    b"TVS0" => ("soc", "SoC virtual"),
                     b"TVN0" | b"TVN1" | b"TVNS" => ("drives", "NAND"),
                     _ => ("other", ""),
                 });
+            }
+            if let Some(exact) = match key {
+                b"TPMP" => Some(("other", "PMU package")),
+                b"TPSD" => Some(("other", "PSU die")),
+                b"TPSP" => Some(("other", "PSU proximity")),
+                b"TMVR" => Some(("other", "Main VRM")),
+                b"TIED" => Some(("other", "I/O die")),
+                b"TUVS" => Some(("other", "USB-C")),
+                _ => None,
+            } {
+                return Some(exact);
+            }
+            if &key[1..3] == b"PD" {
+                return Some(("other", "PMU die"));
+            }
+            if &key[1..3] == b"RD" {
+                return Some(("other", "Aux PMU die"));
+            }
+            if &key[1..3] == b"fC" {
+                return Some(("other", "Fan airflow"));
             }
             Some(match k1 {
                 b'p' => ("cpu", "P-core"),
@@ -650,14 +671,16 @@ pub fn smc_group(key: &[u8]) -> Option<(&'static str, &'static str)> {
                 b's' | b'S' => ("soc", "SoC"),
                 b'B' => ("battery", "Battery"),
                 b'H' => ("drives", "SSD"),
+                b'N' => ("drives", "NAND"),
+                b'T' => ("other", "Thunderbolt"),
                 b'a' => ("other", "Airflow"),
                 b'W' => ("other", "Wi-Fi"),
                 _ => ("other", ""),
             })
         }
         b'P' => Some(("power", smc_power_name(key))),
-        b'V' => Some(("voltage", if key == b"VD0R" { "DC in" } else { "" })),
-        b'I' => Some(("current", if key == b"ID0R" { "DC in" } else { "" })),
+        b'V' => Some(("voltage", smc_voltage_name(key))),
+        b'I' => Some(("current", smc_current_name(key))),
         _ => None,
     }
 }
@@ -698,11 +721,72 @@ pub fn smc_group_on(key: &[u8], m1: bool) -> Option<(&'static str, &'static str)
     Some(g)
 }
 
+/// Common PMU buck / LDO naming for `P*`, `V*`, and `I*` SMC rail keys.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn smc_pmu_rail_name(key: &[u8]) -> &'static str {
+    match (key[1], key[3]) {
+        (b'P', b'b') => "PMU buck",
+        (b'P', b'l') => "PMU LDO",
+        (b'R', b'b') => "Aux PMU buck",
+        (b'R', b'l') => "Aux PMU LDO",
+        _ => "",
+    }
+}
+
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn smc_power_name(key: &[u8]) -> &'static str {
-    const NAMES: [(&[u8], &str); 6] =
-        [(b"PSTR", "System total"), (b"PDTR", "DC in"), (b"PPBR", "Battery"), (b"PDBR", "Display"), (b"PBwo", "Display"), (b"PHPC", "SoC package")];
-    NAMES.iter().find(|n| n.0 == key).map_or("", |n| n.1)
+    const NAMES: [(&[u8], &str); 17] = [
+        (b"PSTR", "System total"),
+        (b"PDTR", "DC in"),
+        (b"PD0R", "DC in rail"),
+        (b"PPBR", "Battery"),
+        (b"PDBR", "Display"),
+        (b"PBwo", "Display"),
+        (b"PHPC", "SoC package"),
+        (b"PPSM", "SoC package"),
+        (b"PHPM", "Platform base"),
+        (b"PPMR", "SoC main rail"),
+        (b"PPSR", "SSD rail"),
+        (b"PO5R", "5V rail"),
+        (b"PMVC", "Main bus"),
+        (b"PN00", "NAND"),
+        (b"PUTC", "USB-C total"),
+        (b"PUFC", "USB-C front"),
+        (b"PURC", "USB-C rear"),
+    ];
+    if let Some((_, name)) = NAMES.iter().find(|n| n.0 == key) {
+        return name;
+    }
+    if key[1] == b'Z' {
+        return "Power zone";
+    }
+    smc_pmu_rail_name(key)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn smc_voltage_name(key: &[u8]) -> &'static str {
+    const NAMES: [(&[u8], &str); 4] = [(b"VD0R", "DC in"), (b"VMVC", "Main bus"), (b"VSPC", "SoC main"), (b"VRTC", "RTC")];
+    if let Some((_, name)) = NAMES.iter().find(|n| n.0 == key) {
+        return name;
+    }
+    smc_pmu_rail_name(key)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn smc_current_name(key: &[u8]) -> &'static str {
+    const NAMES: [(&[u8], &str); 7] = [
+        (b"ID0R", "DC in"),
+        (b"IMVC", "Main bus"),
+        (b"IO5R", "5V rail"),
+        (b"IPMR", "SoC main rail"),
+        (b"IPSR", "SSD rail"),
+        (b"IUFC", "USB-C front"),
+        (b"IURC", "USB-C rear"),
+    ];
+    if let Some((_, name)) = NAMES.iter().find(|n| n.0 == key) {
+        return name;
+    }
+    smc_pmu_rail_name(key)
 }
 
 #[cfg(test)]
@@ -986,7 +1070,23 @@ mod tests {
         assert_eq!(smc_group(b"TVDG"), Some(("gpu", "GPU die")));
         assert_eq!(smc_group(b"TVDC"), Some(("cpu", "CPU die")));
         assert_eq!(smc_group(b"TVN0"), Some(("drives", "NAND")));
-        assert_eq!(smc_group(b"VD0R").unwrap().0, "voltage");
+        assert_eq!(smc_group(b"TVS0"), Some(("soc", "SoC virtual")));
+        assert_eq!(smc_group(b"TN00"), Some(("drives", "NAND")));
+        assert_eq!(smc_group(b"TPD0"), Some(("other", "PMU die")));
+        assert_eq!(smc_group(b"TRD5"), Some(("other", "Aux PMU die")));
+        assert_eq!(smc_group(b"TPSD"), Some(("other", "PSU die")));
+        assert_eq!(smc_group(b"TT0P"), Some(("other", "Thunderbolt")));
+        assert_eq!(smc_group(b"TfC1"), Some(("other", "Fan airflow")));
+        assert_eq!(smc_group(b"PPMR"), Some(("power", "SoC main rail")));
+        assert_eq!(smc_group(b"PUTC"), Some(("power", "USB-C total")));
+        assert_eq!(smc_group(b"PPjl"), Some(("power", "PMU LDO")));
+        assert_eq!(smc_group(b"PR5b"), Some(("power", "Aux PMU buck")));
+        assert_eq!(smc_group(b"PZC0"), Some(("power", "Power zone")));
+        assert_eq!(smc_group(b"VD0R"), Some(("voltage", "DC in")));
+        assert_eq!(smc_group(b"VRTC"), Some(("voltage", "RTC")));
+        assert_eq!(smc_group(b"VP7l"), Some(("voltage", "PMU LDO")));
+        assert_eq!(smc_group(b"IPMR"), Some(("current", "SoC main rail")));
+        assert_eq!(smc_group(b"IR8b"), Some(("current", "Aux PMU buck")));
         assert!(smc_group(b"F0Ac").is_none() && smc_group(b"Tp0").is_none());
         // the M1 family: cores by iStat's map, the other Tp keys plain CPU
         assert_eq!(smc_group_on(b"Tp09", true), Some(("cpu", "E-core")));

@@ -2646,6 +2646,11 @@ impl Mac {
             let v = k.value.filter(|x| smc_plausible(k.kind, *x));
             write_row(out, k.group, &k.label, k.unit, v, None);
         }
+        if !self.has_batt
+            && let Some(loss) = self.psu_loss_last
+        {
+            write_row(out, "power", "Internal PSU loss", "W", Some(loss), None);
+        }
         for k in 0..self.fan_ids.len() {
             write_row(out, "fans", &format!("Fan {}", k + 1), "rpm", self.fan_last[k], self.fan_max[k]);
         }
