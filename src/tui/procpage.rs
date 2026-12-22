@@ -11,7 +11,6 @@ use super::term::{Screen, Style};
 use super::ulen;
 
 /// Most lines read for a page.
-#[cfg(unix)]
 const MAX_LINES: usize = 8192;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -118,7 +117,13 @@ impl View {
         };
         let head = match self.page {
             Page::Threads => "     TID  STATE         CPU TIME  NAME",
-            Page::Files => "  FD  OPEN",
+            Page::Files => {
+                if cfg!(windows) {
+                    "  HANDLE  OPEN"
+                } else {
+                    "  FD  OPEN"
+                }
+            }
             Page::Env => "VARIABLE",
         };
         in_.text(s, 1, 1, head, cx.title_st());
@@ -134,34 +139,9 @@ impl View {
 }
 
 const GONE: &str = "the process has exited";
-#[cfg(unix)]
 const NOT_OWN: &str = "only for your own processes";
-#[cfg(unix)]
 const UNREADABLE: &str = "the system does not let bedside read this";
 
-/// When `pid` started, in the system's own unit; Err: it has exited or is
-/// another user's.
-#[cfg(windows)]
-fn own_start(_: i32) -> Result<u64, String> {
-    Err("threads, files and environment: not on Windows".into())
-}
-
-#[cfg(windows)]
-fn threads(_: i32) -> Result<Vec<String>, String> {
-    Err(GONE.into())
-}
-
-#[cfg(windows)]
-fn files(_: i32) -> Result<Vec<String>, String> {
-    Err(GONE.into())
-}
-
-#[cfg(windows)]
-fn env(_: i32) -> Result<Vec<String>, String> {
-    Err(GONE.into())
-}
-
-#[cfg(unix)]
 fn thread_line(tid: u64, state: &str, cpu: f64, name: &str) -> String {
     format!("{tid:>8}  {state:<12} {:>9}  {name}", &*super::panels::fmt_time(cpu))
 }
@@ -178,6 +158,149 @@ fn env_lines(block: &[u8]) -> Vec<String> {
 use linux::{env, files, own_start, threads};
 #[cfg(target_os = "macos")]
 use mac::{env, files, own_start, threads};
+#[cfg(windows)]
+use win::{env, files, own_start, threads};
+
+#[cfg(windows)]
+mod win {
+    use super::*;
+    use crate::win::Handle;
+    use crate::win::ffi::*;
+
+    pub fn own_start(pid: i32) -> Result<u64, String> {
+        let Ok(pid) = u32::try_from(pid) else { return Err(GONE.into()) };
+        if pid == 0 {
+            return Err(NOT_OWN.into());
+        }
+        let Some(start) = crate::win::procs::start_of(pid) else {
+            // Distinguish exited process from another user's unreadable process.
+            return if crate::win::procs::find_pid(pid).is_some() { Err(NOT_OWN.into()) } else { Err(GONE.into()) };
+        };
+        if pid != std::process::id() {
+            let me = crate::win::procs::my_sid().ok_or_else(|| UNREADABLE.to_string())?;
+            let owner = crate::win::procs::sid_of(pid).ok_or_else(|| NOT_OWN.to_string())?;
+            if owner != me {
+                return Err(NOT_OWN.into());
+            }
+        }
+        Ok(start)
+    }
+
+    pub fn threads(pid: i32) -> Result<Vec<String>, String> {
+        let Ok(pid) = u32::try_from(pid) else { return Err(GONE.into()) };
+        let list = crate::win::procs::threads_of(pid, MAX_LINES).ok_or_else(|| GONE.to_string())?;
+        Ok(list.into_iter().map(|t| thread_line(t.tid, t.state, t.cpu_s, &t.name)).collect())
+    }
+
+    /// Classify a file handle using non-blocking `NtQueryVolumeInformationFile`
+    /// (`FileFsDeviceInformation`), calling `GetFinalPathNameByHandleW` only on
+    /// disk / filesystem devices so synchronous pipes can never hang.
+    fn describe_file_handle(h: HANDLE) -> Option<String> {
+        let mut iosb = IO_STATUS_BLOCK::default();
+        let mut dev = FILE_FS_DEVICE_INFORMATION::default();
+        // SAFETY: valid handle and writable out-structs.
+        let st = unsafe {
+            NtQueryVolumeInformationFile(
+                h,
+                &mut iosb,
+                (&mut dev as *mut FILE_FS_DEVICE_INFORMATION).cast(),
+                std::mem::size_of::<FILE_FS_DEVICE_INFORMATION>() as u32,
+                FileFsDeviceInformation,
+            )
+        };
+        if st != 0 {
+            return None;
+        }
+        match dev.DeviceType {
+            FILE_DEVICE_DISK | FILE_DEVICE_DISK_FILE_SYSTEM | FILE_DEVICE_NETWORK_FILE_SYSTEM => {
+                let mut buf = [0u16; 1024];
+                // SAFETY: buf holds buf.len() UTF-16 units.
+                let n = unsafe { GetFinalPathNameByHandleW(h, buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
+                if n > 0 && n < buf.len() {
+                    let s = String::from_utf16_lossy(&buf[..n]);
+                    let clean = s.strip_prefix(r"\\?\UNC\").map(|r| format!(r"\\{r}")).or_else(|| s.strip_prefix(r"\\?\").map(str::to_string)).unwrap_or(s);
+                    Some(clean)
+                } else {
+                    Some("file".into())
+                }
+            }
+            FILE_DEVICE_NAMED_PIPE => Some("pipe".into()),
+            FILE_DEVICE_NETWORK => Some("socket".into()),
+            FILE_DEVICE_CONSOLE => Some("console".into()),
+            _ => None,
+        }
+    }
+
+    pub fn files(pid: i32) -> Result<Vec<String>, String> {
+        let Ok(pid) = u32::try_from(pid) else { return Err(GONE.into()) };
+        let is_self = pid == std::process::id();
+        let proc_h =
+            if is_self { None } else { Some(Handle::process(pid, PROCESS_QUERY_INFORMATION | PROCESS_DUP_HANDLE).ok_or_else(|| UNREADABLE.to_string())?) };
+        // SAFETY: GetCurrentProcess returns a pseudo-handle that needs no closing.
+        let cur_proc = unsafe { GetCurrentProcess() };
+        let target_h = proc_h.as_ref().map_or(cur_proc, |h| h.0);
+
+        let mut buf: Vec<u64> = vec![0; 4096];
+        let mut ret = 0u32;
+        let mut ok = false;
+        for _ in 0..4 {
+            let cap = (buf.len() * 8).min(u32::MAX as usize) as u32;
+            // SAFETY: buf is 8-aligned with `cap` writable bytes.
+            let st = unsafe { NtQueryInformationProcess(target_h, ProcessHandleInformation, buf.as_mut_ptr().cast(), cap, &mut ret) };
+            if st == STATUS_INFO_LENGTH_MISMATCH {
+                let want = ((ret as usize).max(buf.len() * 16) + 4096).min(16 << 20);
+                buf.resize(want.div_ceil(8), 0);
+                continue;
+            }
+            ok = st == 0;
+            break;
+        }
+        if !ok {
+            return Err(UNREADABLE.into());
+        }
+        let bytes_len = (ret as usize).min(buf.len() * 8);
+        if bytes_len < 16 {
+            return Ok(Vec::new());
+        }
+        // SAFETY: header is two usizes (NumberOfHandles, Reserved), followed by entries.
+        let snap = unsafe { &*(buf.as_ptr() as *const PROCESS_HANDLE_SNAPSHOT_INFORMATION) };
+        let esz = std::mem::size_of::<PROCESS_HANDLE_TABLE_ENTRY_INFO>();
+        let max_fit = (bytes_len - 16) / esz;
+        let n = snap.NumberOfHandles.min(max_fit).min(MAX_LINES);
+        let mut out: Vec<(usize, String)> = Vec::new();
+        for i in 0..n {
+            // SAFETY: i < max_fit guarantees entry is within buf[..bytes_len].
+            let ent = unsafe { &*((buf.as_ptr() as *const u8).add(16 + i * esz) as *const PROCESS_HANDLE_TABLE_ENTRY_INFO) };
+            let hv = ent.HandleValue;
+            if hv.is_null() {
+                continue;
+            }
+            let desc = if is_self {
+                describe_file_handle(hv)
+            } else {
+                let mut dup: HANDLE = std::ptr::null_mut();
+                // SAFETY: valid process handles and out-pointer.
+                if unsafe { DuplicateHandle(target_h, hv, cur_proc, &mut dup, 0, 0, DUPLICATE_SAME_ACCESS) } != 0 && !dup.is_null() {
+                    let dup = Handle(dup);
+                    describe_file_handle(dup.0)
+                } else {
+                    None
+                }
+            };
+            if let Some(d) = desc {
+                let val = hv as usize;
+                out.push((val, format!("{val:>6x}  {d}")));
+            }
+        }
+        out.sort_by_key(|(v, _)| *v);
+        Ok(out.into_iter().map(|(_, l)| l).collect())
+    }
+
+    pub fn env(pid: i32) -> Result<Vec<String>, String> {
+        let Ok(pid) = u32::try_from(pid) else { return Err(GONE.into()) };
+        crate::win::procs::env_of(pid, MAX_LINES).ok_or_else(|| UNREADABLE.to_string())
+    }
+}
 
 /// From `/proc`; compiled for macOS too, where the tests read a made-up one.
 #[cfg(unix)]
@@ -436,5 +559,56 @@ mod tests {
         assert_eq!(linux::files_at(r, 42).unwrap(), ["   3  socket:[99]", "  10  /var/log/x"]);
         assert_eq!(linux::env_at(r, 42).unwrap(), ["A=1", "B=2"]);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod win_tests {
+    use super::*;
+
+    #[test]
+    fn reads_own_and_child_process_on_windows() {
+        let pid = std::process::id() as i32;
+        let path = std::env::current_exe().unwrap();
+        let held = std::fs::File::open(&path).unwrap();
+        let mut v = View::open(pid, "me").unwrap();
+        let lines = v.lines.as_ref().unwrap();
+        assert!(!lines.is_empty(), "expected at least one thread");
+        assert!(v.on_key(b'f'));
+        let fname = path.file_name().unwrap().to_str().unwrap();
+        assert!(v.lines.as_ref().unwrap().iter().any(|l| l.contains(fname)), "expected open exe handle {fname:?} in {:?}", v.lines);
+        drop(held);
+        assert!(v.on_key(b'e') && v.page == Page::Env);
+        assert!(v.lines.as_ref().unwrap().iter().any(|l| l.to_ascii_uppercase().starts_with("PATH=")));
+
+        // PID reuse guard
+        v.start += 1;
+        assert!(v.on_key(b'e'));
+        assert_eq!(v.lines.as_ref().unwrap_err(), GONE);
+
+        // Non-existent PID -> GONE; System (PID 4) -> NOT_OWN
+        assert_eq!(View::open(i32::MAX, "none").err().as_deref(), Some(GONE));
+        assert_eq!(View::open(4, "System").err().as_deref(), Some(NOT_OWN));
+
+        // Child process: verify cross-process threads, files, and PEB environment reading
+        let mut child =
+            std::process::Command::new("cmd.exe").args(["/C", "ping -n 30 127.0.0.1 >nul"]).env("BEDSIDE_PROCPAGE_TEST", "hello_peb").spawn().unwrap();
+        let cpid = child.id() as i32;
+        // Brief pause for child process startup/PEB initialization
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let cv = View::open(cpid, "cmd");
+        let env_res = win::env(cpid);
+        let _ = child.kill();
+        let _ = child.wait();
+        let cv = cv.expect("View::open on own child process");
+        assert!(!cv.lines.as_ref().unwrap().is_empty());
+        let env_lines = env_res.expect("win::env on own child process");
+        assert!(env_lines.iter().any(|l| l == "BEDSIDE_PROCPAGE_TEST=hello_peb"), "missing test env var in {env_lines:?}");
+    }
+
+    #[test]
+    fn env_lines_utf16_splits_and_sorts() {
+        let block: Vec<u16> = "B=2\0A=1\0\0IGNORED=3\0".encode_utf16().collect();
+        assert_eq!(crate::win::procs::env_lines_utf16(&block, MAX_LINES), ["A=1", "B=2"]);
     }
 }

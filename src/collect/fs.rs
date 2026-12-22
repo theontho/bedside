@@ -248,7 +248,11 @@ impl Fs {
                     {
                         e.devs = mac::devs(pk.key);
                     }
-                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                    #[cfg(windows)]
+                    {
+                        e.devs = win::devs(pk.mount);
+                    }
+                    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
                     let _ = &mut e;
                     self.entries.push(e);
                     self.entries.len() - 1
@@ -550,6 +554,71 @@ mod win {
         }
         // SAFETY: h is the open search, closed once.
         unsafe { FindVolumeClose(h) };
+    }
+
+    /// Physical disk names (`disk0`, ...) backing the Windows volume mounted at
+    /// `mount` (e.g. `C:\` or `C:\mnt\data\`), via unprivileged
+    /// `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`.
+    pub(super) fn devs(mount: &str) -> String {
+        let mut mount_w: Vec<u16> = mount.encode_utf16().collect();
+        if !mount.ends_with('\\') {
+            mount_w.push(b'\\' as u16);
+        }
+        mount_w.push(0);
+        let mut vol = [0u16; 64];
+        // SAFETY: mount_w is NUL-terminated; vol holds 64 UTF-16 units.
+        let dev_path = if unsafe { GetVolumeNameForVolumeMountPointW(mount_w.as_ptr(), vol.as_mut_ptr(), vol.len() as u32) } != 0 {
+            let s = crate::win::from_wide(&vol);
+            s.trim_end_matches('\\').to_string()
+        } else if mount.len() >= 2 && mount.as_bytes()[1] == b':' {
+            format!(r"\\.\{}:", mount.as_bytes()[0] as char)
+        } else {
+            return String::new();
+        };
+        let path_w = crate::win::wide(&dev_path);
+        // SAFETY: path_w is NUL-terminated; access=0 opens the volume metadata without admin rights.
+        let h = unsafe { CreateFileW(path_w.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null_mut(), OPEN_EXISTING, 0, std::ptr::null_mut()) };
+        if h == INVALID_HANDLE_VALUE || h.is_null() {
+            return String::new();
+        }
+        let mut buf = vec![0u8; 8 + 24 * 8];
+        let mut ret = 0u32;
+        let mut ok = false;
+        for _ in 0..2 {
+            // SAFETY: buf is writable for its length.
+            if unsafe {
+                DeviceIoControl(
+                    h,
+                    IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+                    std::ptr::null_mut(),
+                    0,
+                    buf.as_mut_ptr().cast(),
+                    buf.len() as u32,
+                    &mut ret,
+                    std::ptr::null_mut(),
+                )
+            } != 0
+            {
+                ok = true;
+                break;
+            }
+            // SAFETY: no arguments.
+            if unsafe { GetLastError() } == ERROR_MORE_DATA && buf.len() < 4096 {
+                buf.resize(4096, 0);
+                continue;
+            }
+            break;
+        }
+        // SAFETY: h was opened by CreateFileW above.
+        unsafe { CloseHandle(h) };
+        if !ok {
+            return String::new();
+        }
+        let mut out = String::new();
+        for n in crate::collect::winsensors::parse_volume_disk_extents(&buf[..(ret as usize).min(buf.len())]) {
+            super::append_disk(&mut out, &format!("disk{n}"));
+        }
+        out
     }
 }
 
@@ -1171,5 +1240,17 @@ mod tests {
         let mut info = String::new();
         fs.info(&mut info);
         assert!(info.contains("fs.root.dev=disk"), "expected fs.root.dev=diskN in macOS info:\n{info}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_live_fs_maps_volume_to_physical_disk() {
+        let mut fs = Fs::default();
+        let mut reg = Registry::new();
+        let mut s = Sample::new();
+        fs.sample(&mut reg, &mut s, 0);
+        let mut info = String::new();
+        fs.info(&mut info);
+        assert!(info.contains(".dev=disk"), "expected fs.<vol>.dev=diskN in Windows info:\n{info}");
     }
 }

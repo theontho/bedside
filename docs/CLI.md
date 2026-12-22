@@ -28,6 +28,8 @@ bedside summary --since 7d [--until T] [--metrics a,b] [--json] [--tz Z]
                                                   kWh, cost, idle floor and its yearly cost,
                                                   cpu/load1/mem.used by local hour of day
 bedside ports [--json] [--env A,B]                listening TCP and UDP sockets and their processes
+bedside top [--at T | --since 1h] [--until T] [--sort cpu|mem|disk|gpu] [-n 10]
+       [--json] [--tz ZONE]                       recorded top processes at a past time or over a range
 bedside mark TEXT                                 keep TEXT as a note on now, with the history
 bedside marks [--since 7d] [--until T] [--json] [--tz Z]
                                                   those notes, and the boots, suspends and
@@ -64,7 +66,7 @@ The man page: `bedside man > ~/.local/share/man/man1/bedside.1`.
 Every command except `import-btop`, `macos-helper`, `win-helper`,
 `completions` and `man` also accepts
 `--config PATH`, `--data DIR` and `--socket PATH`. The TUI, `show`, `tail`,
-`summary`, `ports`, `marks` and `export`
+`summary`, `ports`, `top`, `marks` and `export`
 also take `--host NAME|ADDR` (a `[hosts]` name or an address) and `--token
 file:PATH|env:VAR` (the token for that `--host`, else its `[hosts]`
 entry's).
@@ -87,7 +89,7 @@ local time such as `2026-12-01`, `"2026-12-01 08:00"` or
 Without them `summary` covers the last 7 days and `export` the last day,
 both up to now.
 
-**Time zones.** `--tz` (the TUI, `summary`, `export`; the
+**Time zones.** `--tz` (the TUI, `summary`, `export`, `marks`, `top`; the
 config's `tz` sets the default) names the zone days and times are shown
 in: `local` (this machine's, the default), `host` (the host's: its
 daemon's `tz`, else its UTC offset), `UTC`, an IANA name
@@ -115,8 +117,8 @@ socket, or `--host`), which includes the current hour. Without a running
 daemon they read the data directory directly, the current hour from the
 write-ahead log, so right after a crash and reboot `bedside show` prints the
 last seconds before it. On a machine running the history collector
-(docs/COLLECTOR.md), `summary --host H` and `export --host H` read the copy
-when H does not answer. `show` prints:
+(docs/COLLECTOR.md), `summary --host H`, `export --host H`, `marks --host H`,
+and `top --host H` read the copy when H does not answer. `show` prints:
 
 ```
 time      cpu% core% busy     u/s/io%  load availG swapG stall m/io disk r/w MB/s net rx/tx MB/s  tCPU      W   gpu W/°C/%
@@ -248,9 +250,17 @@ in a loop:
 - `bedside mark "new kernel"`: a note on this moment, so that a later look
   at the history says what changed then. The local daemon keeps it (one
   line, at most 200 bytes) as long as the longest `[retention]`.
+- `bedside top [--at T | --since 1h] [--until T] [--sort cpu|mem|disk|gpu] [-n 10] [--json]`:
+  query periodic recorded top-process snapshots (`[top_procs]`, on by default
+  every 60 s). `--at T` shows the nearest recorded snapshot to `T` (e.g.
+  `--at 03:00` or `--at "2026-12-08 13:40"`); `--since`/`--until` summarizes
+  peak and average CPU, memory, disk I/O and GPU usage per `(user, name)` over
+  the range. Reads from the daemon (`j`/`J`), local `top_procs/` files when no
+  daemon runs, or the collector copy for an offline `--host`.
 - `bedside marks --since 7d`: those notes, with the marks the daemon makes
   itself: the machine's boots, suspends of a minute or longer, and the
-  daemon's own starts. Without a daemon it reads the file. `--json`:
+  daemon's own starts. Without a daemon it reads the file (or the collector
+  copy for an offline `--host`). `--json`:
   `{"host", "marks": [{"t", "end", "kind", "text"}]}` (`end` is null except
   for a suspend).
 - `bedside ports`: what listens on the host (each listening TCP socket and
@@ -263,7 +273,7 @@ in a loop:
   control characters): from a local daemon, or over TCP from one whose
   `[api] proc_env` allows it (by default: with a token; docs/CONFIG.md); on
   macOS only for the daemon's own process unless the root helper runs with `--allow-env`,
-  and then for its user's processes; not on Windows.
+  and then for its user's processes; on Windows for accessible own-user processes (from the PEB).
 
 Add `--host NAME` to ask another machine's daemon. Running the daemon is
 opt-in (`bedside service enable`); do not enable or disable it, change its
@@ -307,6 +317,9 @@ whether they were sent.
 `show --json`: `host`, `interval` and `samples`; `show --ndjson` and `tail
 --ndjson` write the samples one a line. Each has `time`, `unix` and the
 series the table is made of, by name.
+
+`top --json`: `host`, `start`, `end`, and `snapshots`, each with `t` and
+`procs` (`pid`, `user`, `name`, `cpu`, `mem`, `rd`, `wr`, `gpu`, `gpu_mem`).
 
 ## Over SSH
 

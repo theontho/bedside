@@ -391,6 +391,8 @@ pub enum CpuStat {
     /// niced user time (`cpu.nice`)
     Nice,
     Iowait,
+    /// hardware/DPC interrupt time (`cpu.irq`)
+    Irq,
 }
 
 impl CpuStat {
@@ -401,6 +403,7 @@ impl CpuStat {
             CpuStat::System => "system",
             CpuStat::Nice => "nice",
             CpuStat::Iowait => "iowait",
+            CpuStat::Irq => "irq",
         }
     }
     pub fn parse(v: &str) -> Option<Self> {
@@ -410,6 +413,7 @@ impl CpuStat {
             "system" | "sys" => Some(CpuStat::System),
             "nice" => Some(CpuStat::Nice),
             "iowait" | "iow" => Some(CpuStat::Iowait),
+            "irq" | "dpc" => Some(CpuStat::Irq),
             _ => None,
         }
     }
@@ -419,7 +423,8 @@ impl CpuStat {
             CpuStat::User => CpuStat::System,
             CpuStat::System => CpuStat::Nice,
             CpuStat::Nice => CpuStat::Iowait,
-            CpuStat::Iowait => CpuStat::Total,
+            CpuStat::Iowait => CpuStat::Irq,
+            CpuStat::Irq => CpuStat::Total,
         }
     }
 }
@@ -434,6 +439,7 @@ pub enum CpuLower {
     System,
     Nice,
     Iowait,
+    Irq,
 }
 
 impl CpuLower {
@@ -446,6 +452,7 @@ impl CpuLower {
             CpuLower::System => "system",
             CpuLower::Nice => "nice",
             CpuLower::Iowait => "iowait",
+            CpuLower::Irq => "irq",
         }
     }
     pub fn parse(v: &str) -> Option<Self> {
@@ -457,6 +464,7 @@ impl CpuLower {
             "system" | "sys" => Some(CpuLower::System),
             "nice" => Some(CpuLower::Nice),
             "iowait" | "iow" => Some(CpuLower::Iowait),
+            "irq" | "dpc" => Some(CpuLower::Irq),
             _ => None,
         }
     }
@@ -468,7 +476,8 @@ impl CpuLower {
             CpuLower::User => CpuLower::System,
             CpuLower::System => CpuLower::Nice,
             CpuLower::Nice => CpuLower::Iowait,
-            CpuLower::Iowait => CpuLower::Auto,
+            CpuLower::Iowait => CpuLower::Irq,
+            CpuLower::Irq => CpuLower::Auto,
         }
     }
 }

@@ -36,8 +36,9 @@ host is told to upgrade itself.
 
 `f` (or `--fleet`) shows every host in `[hosts]` at once, one box each:
 CPU, GPU and RAM meters with short histories, a CPU graph with the GPU
-mirrored below when there is room, power, battery and the live graph
-timespan (`live 2m36s`, computed from the rendered graph width and that
+mirrored below when there is room, power, battery, any active hardware or
+storage health alert (`!ZFS`, `!RAID`, `!SMART`, `!UV`, `!THRM`) and the live
+graph timespan (`live 2m36s`, computed from the rendered graph width and that
 host's own sample interval, degrading cleanly on narrow cards) in the
 top border, the CPU and GPU models in the bottom one (`Ryzen 5 5600X
 6-Core · RTX 3090`; the CPU's alone when both do not fit; offline
@@ -55,7 +56,10 @@ hosts than fit the view scrolls by card rows and the footer counts the
 hosts above and below. Up to 256 hosts are shown; more are counted.
 
 When the cards do not fit, the view shows a table instead, one line per
-host: a state dot, its number (`1`-`9` open it), state, CPU, memory, power,
+host: a state dot, its number (`1`-`9` open it), state (showing `!ZFS`,
+`!RAID`, `!SMRT`, `!UV` or `!THRM` in warning colour when a live host reports
+an alert, and sorting alerting hosts above healthy ones under state sort `s`),
+CPU, memory, power,
 busiest GPU, load, uptime and, on wide screens, a CPU history (showing
 its timespan in the column header when every host shares the same
 interval); columns drop out as the window narrows, and a value too wide
@@ -81,9 +85,10 @@ it pulls each host's 1-minute and 15-minute buckets over the protocol
 every 15 minutes (TCP with the `[hosts]` tokens, or `ssh HOST bedside
 connect --stdio`; nothing new listens on the hosts), catches up after an
 outage, and keeps them under its own size budget. On that machine,
-`summary --host H` and `export --host H` read the copy when H does not
-answer, and the fleet view shows the copy's CPU history and period energy
-for such a host, marked `(copy)`. `bedside status` lists each host's copy.
+`summary --host H`, `export --host H`, `marks --host H`, and `top --host H`
+read the copy when H does not answer, and the fleet view shows the copy's
+CPU history and period energy for such a host, marked `(copy)`. `bedside
+status` lists each host's copy.
 
 ```toml
 [collector]

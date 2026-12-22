@@ -177,13 +177,20 @@ every 30 s):
 Server 2016 and newer, which is what Rust supports):
 - CPU per logical processor, with the busiest core and the cores at or
   above 80 % and the user/system split, plus DPC/interrupt CPU % (`cpu.irq`)
-  and interrupt rate (`intr`, /s) from `SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION`;
-  on hybrid CPUs (Snapdragon X / X2, Intel Hybrid, AMD Zen 4c/5c), efficiency
-  and performance cluster averages (`cpu.e`, `cpu.p`, and `cores.e` when
-  efficiency cores form the leading prefix) from `GetSystemCpuSetInformation`. `cpu.mhz` is the mean of
-  Processor Information's Actual Frequency across logical processors
-  with a reading over the interval. Without it, `CallNtPowerInformation`
-  every 5 s gives a rough clock that may miss turbo boost.
+  and interrupt rate (`intr`, /s) from `SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION`,
+  context switches (`ctxt`, /s, every 30 s) from `SystemPerformanceInformation`,
+  and system-wide thread count (`procs.threads`, every 30 s) from
+  `GetPerformanceInfo`;
+  on hybrid CPUs (Snapdragon X / X2, Intel Hybrid, AMD Zen 4c/5c), efficiency,
+  performance, and (on 3-tier chips) super cluster averages (`cpu.e`, `cpu.p`,
+  `cpu.s`, and `cores.e` when efficiency cores form the leading prefix) from
+  `GetSystemCpuSetInformation`, plus per-cluster frequencies (`cpu.e.mhz`,
+  `cpu.p.mhz`, `cpu.s.mhz`) from Processor Information's Actual Frequency.
+  `cpu.mhz` is the mean of Processor Information's Actual Frequency across
+  logical processors with a reading over the interval. Without it,
+  `CallNtPowerInformation` every 5 s gives a rough clock that may miss turbo boost.
+  The background daemon and `bedside-helper` opt into Windows 11 Efficiency Mode
+  (EcoQoS) so 1 Hz ticks stay on efficiency cores.
 - On machines that expose thermal zones, bedside reads ACPI DSDT/SSDT
   `_STR` descriptions from `HKLM\HARDWARE\ACPI\{DSDT,SSDT}` (unprivileged)
   to give zones friendly names and canonical groups (`cpu`, `gpu`, `soc`,
@@ -222,11 +229,18 @@ Server 2016 and newer, which is what Rust supports):
   plus `majflt` (hard page fault read I/Os), `swap.in` (pages read from disk)
   and `swap.out` (pagefile writes) from
   `NtQuerySystemInformation(SystemPerformanceInformation)`.
-- Disk I/O per physical disk (read/write rate, busy %), drive temperatures
+- Disk I/O per physical disk (read/write rate, busy %, plus 30 s read/write
+  IOPS and mean latency `d.<d>.rio`, `.wio`, `.await` from
+  `IOCTL_DISK_PERFORMANCE`), drive temperatures
   (`t.diskN` via `IOCTL_STORAGE_QUERY_PROPERTY` `StorageDeviceTemperatureProperty`,
   every 5 s, when reported by the drive), space per fixed drive and per volume
-  mounted in a folder, and network rates and totals for Ethernet, Wi-Fi,
-  mobile broadband, Tailscale and [other VPN](#network-interfaces) adapters.
+  mounted in a folder (mapped to backing physical disk(s) `fs.<label>.dev` via
+  `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS` so SMART badges attach directly to
+  volumes), and network rates, totals, and 30 s packet/error/drop rates
+  (`rxpk`, `txpk`, `rxerr`, `txerr`, `rxdrop`, `txdrop`) for Ethernet, Wi-Fi,
+  mobile broadband, Tailscale and [other VPN](#network-interfaces) adapters,
+  plus 30 s system-wide TCP stats (`tcp.estab`, `tcp.retrans`, `tcp.active`,
+  `tcp.passive`) via `GetTcpStatisticsEx` (IPv4 + IPv6).
   An external disk on USB, FireWire or an SD slot is opened for each reading,
   so that it can be removed safely; fixed NVMe drives also report SMART health,
   wear, spare, power-on hours and media errors every 5 minutes via

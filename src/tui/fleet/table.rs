@@ -389,7 +389,7 @@ fn state_rank(h: &FHost) -> u8 {
         HostState::Down => 3,
         HostState::Live if h.have && h.live_seen => {
             let age = sys::mono_ns().saturating_sub(h.last_frame_ns) / 1_000_000_000;
-            if age > 2 * h.interval_s as u64 { 2 } else { 0 }
+            if age > 2 * h.interval_s as u64 || super::health_alert(h).is_some() { 2 } else { 0 }
         }
         HostState::Idle if h.have => 0,
         _ => 1,
@@ -437,7 +437,13 @@ fn state_short(h: &FHost) -> (SBuf<16>, bool) {
     match h.state {
         HostState::Live if h.have && h.live_seen => {
             let age = sys::mono_ns().saturating_sub(h.last_frame_ns) / 1_000_000_000;
-            if age > 2 * h.interval_s as u64 { (sf!(16, "{age}s"), true) } else { (sf!(16, "live"), false) }
+            if age > 2 * h.interval_s as u64 {
+                (sf!(16, "{age}s"), true)
+            } else if let Some((_, short)) = super::health_alert(h) {
+                (sf!(16, "{short}"), true)
+            } else {
+                (sf!(16, "live"), false)
+            }
         }
         HostState::Live | HostState::Connecting => (sf!(16, "conn"), false),
         HostState::AuthFailed => (sf!(16, "auth"), true),

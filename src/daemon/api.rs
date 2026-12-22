@@ -761,13 +761,7 @@ mod tests {
             let me = ls.listeners.iter().find(|r| r.port == port && r.pid == Some(std::process::id())).expect("our listener");
             let want_env = !tcp;
             use proto::listening::EnvStatus;
-            let want = if !want_env {
-                EnvStatus::Withheld
-            } else if cfg!(windows) {
-                EnvStatus::Unsupported
-            } else {
-                EnvStatus::Sent
-            };
+            let want = if !want_env { EnvStatus::Withheld } else { EnvStatus::Sent };
             assert_eq!(ls.env, want, "{proc_args} tcp={tcp}");
             assert_eq!(me.env.is_some(), want == EnvStatus::Sent, "{proc_args} tcp={tcp}");
         }

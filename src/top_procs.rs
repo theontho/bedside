@@ -328,6 +328,68 @@ impl Store {
     }
 }
 
+/// Merge `incoming` snapshots into daily UTC TSV files under `dir`, skipping
+/// timestamps already present in each day file so repeated collector pulls are
+/// idempotent.
+pub fn merge_snapshots(dir: &Path, incoming: &[TopSnapshot]) -> io::Result<()> {
+    if incoming.is_empty() {
+        return Ok(());
+    }
+    let mut by_day: std::collections::BTreeMap<i64, Vec<&TopSnapshot>> = std::collections::BTreeMap::new();
+    for snap in incoming {
+        if !snap.procs.is_empty() {
+            by_day.entry(day_index(snap.t)).or_default().push(snap);
+        }
+    }
+    if by_day.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(dir)?;
+    let mut buf = String::with_capacity(1024);
+    for (day, mut list) in by_day {
+        list.sort_by_key(|s| s.t);
+        let path = dir.join(day_filename(day));
+        let mut seen = std::collections::HashSet::new();
+        if let Ok(f) = File::open(&path) {
+            let mut r = BufReader::new(f);
+            let mut line = String::new();
+            while r.read_line(&mut line).unwrap_or(0) > 0 {
+                if let Some(ts) = line.split('\t').next().and_then(|s| s.parse::<i64>().ok()) {
+                    seen.insert(ts);
+                }
+                line.clear();
+            }
+        }
+        buf.clear();
+        for snap in list {
+            if seen.insert(snap.t) {
+                encode_snapshot_lines(snap, &mut buf);
+            }
+        }
+        if !buf.is_empty() {
+            let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+            f.write_all(buf.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+/// List daily UTC TSV files in `dir` as `(day_index, filename, size_bytes)`,
+/// sorted oldest first.
+#[cfg_attr(not(feature = "collector"), allow(dead_code))]
+pub fn list_day_files(dir: &Path) -> Vec<(i64, String, u64)> {
+    let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
+    let mut out = Vec::new();
+    for ent in rd.flatten() {
+        let Some(fname) = ent.file_name().into_string().ok() else { continue };
+        let Some(day) = parse_day_filename(&fname) else { continue };
+        let sz = ent.metadata().map(|m| m.len()).unwrap_or(0);
+        out.push((day, fname, sz));
+    }
+    out.sort_unstable_by_key(|(day, _, _)| *day);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,5 +481,28 @@ mod tests {
         assert!(queried.len() <= MAX_SNAPSHOTS, "len={}", queried.len());
         assert_eq!(queried.first().unwrap().t, t0);
         assert_eq!(queried.last().unwrap().t, t0 + (total - 1) * 10);
+    }
+
+    #[test]
+    fn merge_snapshots_is_idempotent_and_prunes() {
+        let dir = TmpDir::new("merge");
+        let t0 = 1_800_000_000;
+        let s1 = TopSnapshot::new(t0, vec![TopProc::new(10, "alice", "cargo").with_cpu(55.0)]);
+        let s2 = TopSnapshot::new(t0 + 60, vec![TopProc::new(11, "alice", "rustc").with_cpu(95.0)]);
+        let s3 = TopSnapshot::new(t0 + 3 * 86400, vec![TopProc::new(12, "alice", "python").with_cpu(40.0)]);
+        merge_snapshots(&dir.0, &[s2.clone(), s1.clone()]).unwrap();
+        // Repeat s1/s2 and add s3: must not duplicate s1 or s2
+        merge_snapshots(&dir.0, &[s1.clone(), s2.clone(), s3.clone()]).unwrap();
+        let got = query_dir(&dir.0, t0 - 1, t0 + 4 * 86400).unwrap();
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0].t, t0);
+        assert_eq!(got[1].t, t0 + 60);
+        assert_eq!(got[2].t, t0 + 3 * 86400);
+
+        // list_day_files reports both day files sorted oldest first with non-zero sizes
+        let listed = list_day_files(&dir.0);
+        assert_eq!(listed.len(), 2);
+        assert!(listed[0].0 < listed[1].0);
+        assert!(listed[0].2 > 0 && listed[1].2 > 0);
     }
 }

@@ -51,6 +51,8 @@ const MAX_NETS: usize = 64;
 const RESCAN_NS: u64 = 60_000_000_000;
 const MEDIUM_NS: u64 = 5_000_000_000;
 const SLOW_DEV_NS: u64 = 10_000_000_000;
+/// Slow rate series (disk IOPS/await, net packets/errors/drops, TCP, ctxt, threads)
+const STAT30_NS: u64 = 30_000_000_000;
 /// The system process list (processes, threads, load) is read this
 /// often: it is the costliest call here, a few ms with ~1000 threads.
 const LOAD_NS: u64 = 5_000_000_000;
@@ -65,6 +67,7 @@ struct Ids {
     sys: u32,
     irq: u32,
     intr: u32,
+    ctxt: u32,
     load1: u32,
     load5: u32,
     load15: u32,
@@ -86,6 +89,7 @@ struct Ids {
     swout: u32,
     majflt: u32,
     procs: u32,
+    procs_threads: u32,
     cmax: u32,
     cbusy: u32,
     mhz: u32,
@@ -98,8 +102,12 @@ struct Disk {
     /// letting it go, so it is opened for each reading
     h: Option<Handle>,
     ids: [u32; 3],
+    /// rio wio await (30 s averages)
+    io_ids: [u32; 3],
     /// bytes read, bytes written, idle time, query time (100 ns)
     prev: Option<[u64; 4]>,
+    /// ReadCount, WriteCount, ReadTime + WriteTime (100 ns) at last 30 s tick
+    io_prev: Option<[u64; 3]>,
     /// lazily registered `t.<name>` series id
     temp_id: Option<u32>,
     /// None = probe on next medium tick, Some(false) = retry on 60 s rescan
@@ -133,6 +141,11 @@ struct Net {
     kind: &'static str,
     ids: [u32; 4],
     prev: Option<[u64; 2]>,
+    /// rxpk txpk rxerr txerr rxdrop txdrop (ether/wifi only, 30 s averages)
+    detail: Option<[u32; 6]>,
+    prev_detail: Option<[u64; 6]>,
+    /// held 30 s error/drop rates: rxerr txerr rxdrop txdrop
+    err_held: [Option<f64>; 4],
     seen: bool,
     /// True when the interface disappeared (`ERROR_FILE_NOT_FOUND` or absent
     /// from `GetIfTable2`), so 1 Hz ticks skip `GetIfEntry2` until the next
@@ -171,6 +184,8 @@ pub struct Win {
     core_ids: Vec<u32>,
     cpu_clusters: CpuClusters,
     cpu_ep_ids: Option<[u32; 2]>,
+    cpu_s_id: Option<u32>,
+    cpu_cluster_mhz_ids: [Option<u32>; 3],
     prev: Vec<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION>,
     cur: Vec<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION>,
     active_cores: usize,
@@ -181,6 +196,10 @@ pub struct Win {
     nets: Vec<Net>,
     last_scan: u64,
     last_medium: Option<u64>,
+    last_stat30: u64,
+    ctxt_prev: Option<u32>,
+    tcp_ids: Option<[u32; 4]>,
+    tcp_prev: Option<[u32; 3]>,
     power_buf: Vec<PROCESSOR_POWER_INFORMATION>,
     mhz_last: Option<f64>,
     queries: Queries,
@@ -275,6 +294,8 @@ impl Win {
             core_ids: Vec::new(),
             cpu_clusters: CpuClusters::default(),
             cpu_ep_ids: None,
+            cpu_s_id: None,
+            cpu_cluster_mhz_ids: [None; 3],
             prev: Vec::new(),
             cur: Vec::new(),
             active_cores: active_processor_count(),
@@ -285,6 +306,10 @@ impl Win {
             nets: Vec::new(),
             last_scan: 0,
             last_medium: None,
+            last_stat30: 0,
+            ctxt_prev: None,
+            tcp_ids: None,
+            tcp_prev: None,
             power_buf: Vec::new(),
             mhz_last: None,
             queries: Queries::default(),
@@ -324,6 +349,7 @@ impl Win {
         id.sys = r.add("cpu.sys", 1);
         id.irq = r.add("cpu.irq", 10);
         id.intr = r.add("intr", 1);
+        id.ctxt = r.add("ctxt", 1);
         id.load1 = r.add("load1", 100);
         id.load5 = r.add("load5", 100);
         id.load15 = r.add("load15", 100);
@@ -345,6 +371,7 @@ impl Win {
         id.swout = r.add("swap.out", 1);
         id.majflt = r.add("majflt", 1);
         id.procs = r.add("procs", 1);
+        id.procs_threads = r.add("procs.threads", 1);
         id.cmax = r.add("cpu.max", 10);
         id.cbusy = r.add("cpu.nbusy", 1);
         id.mhz = r.add("cpu.mhz", 1);
@@ -431,11 +458,12 @@ impl Win {
             }
             let name = format!("disk{n}");
             let ids = super::disk_ids(reg, &name);
+            let io_ids = [("rio", 10), ("wio", 10), ("await", 100)].map(|(k, sc)| reg.add(&format!("d.{name}.{k}"), sc));
             let temps = winsensors::query_drive_temps(h.0);
             let temp_supported = Some(temps.is_some());
             let temp_id = temps.as_ref().map(|_| reg.add(&format!("t.{name}"), 1));
             let h = (!winsensors::on_removable_bus(h.0)).then_some(h);
-            self.disks.push(Disk { num: n, name, h, ids, prev: None, temp_id, temp_supported, temps });
+            self.disks.push(Disk { num: n, name, h, ids, io_ids, prev: None, io_prev: None, temp_id, temp_supported, temps });
         }
     }
 
@@ -448,6 +476,16 @@ impl Win {
             self.last_scan = now_ns;
         }
         let dt = if self.prev_ns != 0 { (now_ns - self.prev_ns) as f64 / 1e9 } else { 0.0 };
+        let stat30_dt = if self.last_stat30 == 0 {
+            self.last_stat30 = now_ns;
+            None
+        } else if now_ns.saturating_sub(self.last_stat30) >= STAT30_NS {
+            let wide = (now_ns - self.last_stat30) as f64 / 1e9;
+            self.last_stat30 = now_ns;
+            Some(wide)
+        } else {
+            None
+        };
         self.sample_cpu(reg, s, now_ns);
         self.prof.mark(0, &mut pt);
         if self.last_load.is_none_or(|t| now_ns - t >= LOAD_NS) {
@@ -461,10 +499,11 @@ impl Win {
             s.set_f(self.id.load15, 100, l[2]);
         }
         self.prof.mark(1, &mut pt);
-        self.sample_mem(s, dt);
+        self.sample_mem(s, dt, stat30_dt);
         self.prof.mark(2, &mut pt);
-        self.sample_disks(s, dt);
-        self.sample_nets(reg, s, dt, rescan || self.prev_ns == 0);
+        self.sample_disks(s, dt, stat30_dt);
+        self.sample_nets(reg, s, dt, rescan || self.prev_ns == 0, stat30_dt);
+        self.sample_tcp(reg, s, stat30_dt, self.prev_ns == 0);
         self.prof.mark(3, &mut pt);
         let medium_tick = self.last_medium.is_none_or(|t| now_ns - t >= MEDIUM_NS);
         let slow_tick = self.last_slow_dev.is_none_or(|t| now_ns - t >= SLOW_DEV_NS);
@@ -504,6 +543,15 @@ impl Win {
         }
         if let Some(v) = self.mhz_last {
             s.set_f(self.id.mhz, 1, v);
+        }
+        if actual.is_some() && !self.cpu_clusters.core_keys.is_empty() {
+            const CLUSTER_MHZ_NAMES: [&str; 3] = ["cpu.e.mhz", "cpu.p.mhz", "cpu.s.mhz"];
+            for (i, mhz) in self.readings.cluster_mhz(&self.cpu_clusters).into_iter().enumerate() {
+                if let Some(v) = mhz {
+                    let id = *self.cpu_cluster_mhz_ids[i].get_or_insert_with(|| reg.add(CLUSTER_MHZ_NAMES[i], 1));
+                    s.set_f(id, 1, v);
+                }
+            }
         }
         self.fs.sample(reg, s, now_ns);
         let disks = &self.disks;
@@ -589,8 +637,9 @@ impl Win {
         }
         if self.prev.len() == n {
             let (mut tot, mut idle, mut user, mut irq_time, mut intr_cnt) = (0u64, 0u64, 0u64, 0u64, 0u64);
-            let (mut e_busy, mut e_tot, mut p_busy, mut p_tot) = (0u64, 0u64, 0u64, 0u64);
-            let has_ep = self.cpu_clusters.is_efficiency.len() == n;
+            let (mut e_busy, mut e_tot, mut p_busy, mut p_tot, mut s_busy, mut s_tot) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+            let types = self.cpu_clusters.types.as_bytes();
+            let has_clusters = types.len() == n;
             let busy = &mut self.busy;
             busy.clear();
             for (i, (c, p)) in self.cur[..n].iter().zip(&self.prev).enumerate() {
@@ -607,13 +656,20 @@ impl Win {
                 user += du;
                 irq_time = irq_time.saturating_add(ddpc.saturating_add(dirq).min(cb));
                 intr_cnt = intr_cnt.saturating_add(u64::from(c.InterruptCount.wrapping_sub(p.InterruptCount)));
-                if has_ep {
-                    if self.cpu_clusters.is_efficiency[i] {
-                        e_busy += cb;
-                        e_tot += t;
-                    } else {
-                        p_busy += cb;
-                        p_tot += t;
+                if has_clusters {
+                    match types[i] {
+                        b'E' => {
+                            e_busy += cb;
+                            e_tot += t;
+                        }
+                        b'S' => {
+                            s_busy += cb;
+                            s_tot += t;
+                        }
+                        _ => {
+                            p_busy += cb;
+                            p_tot += t;
+                        }
                     }
                 }
                 if t > 0 {
@@ -632,13 +688,17 @@ impl Win {
             if cpu_dt > 0.0 {
                 s.set_f(self.id.intr, 1, super::parse::sig(intr_cnt as f64 / cpu_dt, 2));
             }
-            if has_ep && (e_tot > 0 || p_tot > 0) {
+            if has_clusters && (e_tot > 0 || p_tot > 0 || s_tot > 0) {
                 let [e_id, p_id] = *self.cpu_ep_ids.get_or_insert_with(|| [reg.add("cpu.e", 1), reg.add("cpu.p", 1)]);
                 if e_tot > 0 {
                     s.set_f(e_id, 1, 100.0 * e_busy as f64 / e_tot as f64);
                 }
                 if p_tot > 0 {
                     s.set_f(p_id, 1, 100.0 * p_busy as f64 / p_tot as f64);
+                }
+                if s_tot > 0 {
+                    let s_id = *self.cpu_s_id.get_or_insert_with(|| reg.add("cpu.s", 1));
+                    s.set_f(s_id, 1, 100.0 * s_busy as f64 / s_tot as f64);
                 }
             }
             if let Some((mx, nb)) = core_summary(busy.iter().copied()) {
@@ -684,7 +744,7 @@ impl Win {
         }
     }
 
-    fn sample_mem(&mut self, s: &mut Sample, dt: f64) {
+    fn sample_mem(&mut self, s: &mut Sample, dt: f64, stat30_dt: Option<f64>) {
         let id = &self.id;
         let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
         let mut pi = PERFORMANCE_INFORMATION { cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32, ..Default::default() };
@@ -692,6 +752,9 @@ impl Win {
         let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
         let ok_pi = unsafe { K32GetPerformanceInfo(&mut pi, pi.cb) } != 0;
         let mib = |b: u64| (b.saturating_add(1 << 19) >> 20) as i64;
+        if ok_pi && (stat30_dt.is_some() || self.prev_ns == 0) && pi.ThreadCount > 0 {
+            s.set(id.procs_threads, i64::from(pi.ThreadCount));
+        }
         if ok {
             let used = m.ullTotalPhys.saturating_sub(m.ullAvailPhys);
             s.set(id.mtotal, mib(m.ullTotalPhys));
@@ -716,7 +779,7 @@ impl Win {
             }
         }
         let page_size = if ok_pi && pi.PageSize > 0 { pi.PageSize as u64 } else { 4096 };
-        let (swtotal, swused, swin, swout, majflt) = (id.swtotal, id.swused, id.swin, id.swout, id.majflt);
+        let (swtotal, swused, swin, swout, majflt, ctxt_id) = (id.swtotal, id.swused, id.swin, id.swout, id.majflt, id.ctxt);
         if let Some((total, used)) = self.pagefiles(page_size) {
             s.set(swtotal, mib(total));
             s.set(swused, mib(used));
@@ -729,9 +792,21 @@ impl Win {
                 s.set_f(swin, 1, si);
                 s.set_f(swout, 1, so);
             }
+            if let Some(cs) = cur.context_switches {
+                if let Some(wide) = stat30_dt {
+                    if let Some(prev_cs) = self.ctxt_prev.replace(cs)
+                        && let Some(rate) = winsensors::ctxt_rate(prev_cs, cs, wide)
+                    {
+                        s.set_f(ctxt_id, 1, rate);
+                    }
+                } else if self.ctxt_prev.is_none() {
+                    self.ctxt_prev = Some(cs);
+                }
+            }
             self.perf_prev = Some(cur);
         } else {
             self.perf_prev = None;
+            self.ctxt_prev = None;
         }
     }
 
@@ -760,10 +835,11 @@ impl Win {
         None
     }
 
-    fn sample_disks(&mut self, s: &mut Sample, dt: f64) {
+    fn sample_disks(&mut self, s: &mut Sample, dt: f64, stat30_dt: Option<f64>) {
         for d in &mut self.disks {
             let Some(p) = d.with_handle(disk_perf).flatten() else {
                 d.prev = None;
+                d.io_prev = None;
                 continue;
             };
             let cur = [p.BytesRead as u64, p.BytesWritten as u64, p.IdleTime as u64, p.QueryTime as u64];
@@ -779,6 +855,20 @@ impl Win {
                 }
             }
             d.prev = Some(cur);
+            let io_cur = [u64::from(p.ReadCount), u64::from(p.WriteCount), (p.ReadTime.max(0) as u64).saturating_add(p.WriteTime.max(0) as u64)];
+            if let Some(wide) = stat30_dt {
+                if let Some(prev_io) = d.io_prev.replace(io_cur)
+                    && let Some((rio, wio, await_ms)) = winsensors::disk_io_since(io_cur, prev_io, wide)
+                {
+                    s.set_f(d.io_ids[0], 10, rio);
+                    s.set_f(d.io_ids[1], 10, wio);
+                    if let Some(ms) = await_ms {
+                        s.set_f(d.io_ids[2], 100, ms);
+                    }
+                }
+            } else if d.io_prev.is_none() {
+                d.io_prev = Some(io_cur);
+            }
         }
     }
 
@@ -786,14 +876,16 @@ impl Win {
     /// kernel table copy) on 1 Hz ticks; full `GetIfTable2` only on startup
     /// and 60 s rescan, reusing the returned table rows directly to avoid
     /// redundant `GetIfEntry2` calls on rescan ticks.
-    fn sample_nets(&mut self, reg: &mut Registry, s: &mut Sample, dt: f64, rescan: bool) {
-        if rescan && self.scan_and_sample_nets(reg, s, dt) {
+    fn sample_nets(&mut self, reg: &mut Registry, s: &mut Sample, dt: f64, rescan: bool, stat30_dt: Option<f64>) {
+        if rescan && self.scan_and_sample_nets(reg, s, dt, stat30_dt) {
             return;
         }
         for n in &mut self.nets {
             if n.suppressed || n.absent {
                 n.seen = false;
                 n.prev = None;
+                n.prev_detail = None;
+                n.err_held = [None; 4];
                 continue;
             }
             // SAFETY: plain data; all zeroes is a valid MIB_IF_ROW2.
@@ -804,6 +896,8 @@ impl Win {
             if rc != 0 {
                 n.seen = false;
                 n.prev = None;
+                n.prev_detail = None;
+                n.err_held = [None; 4];
                 if rc == ERROR_FILE_NOT_FOUND {
                     n.absent = true;
                 }
@@ -811,6 +905,7 @@ impl Win {
             }
             n.seen = true;
             super::set_net(s, &n.ids, &mut n.prev, row.InOctets, row.OutOctets, dt);
+            record_net_detail(s, n, &row, stat30_dt);
         }
     }
 
@@ -819,7 +914,7 @@ impl Win {
     /// and virtual switches are skipped. Also records counters directly from
     /// the returned table rows so rescan ticks make zero extra `GetIfEntry2`
     /// calls.
-    fn scan_and_sample_nets(&mut self, reg: &mut Registry, s: &mut Sample, dt: f64) -> bool {
+    fn scan_and_sample_nets(&mut self, reg: &mut Registry, s: &mut Sample, dt: f64, stat30_dt: Option<f64>) -> bool {
         let mut t: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
         // SAFETY: GetIfTable2 allocates the table; freed below.
         if unsafe { GetIfTable2(&mut t) } != 0 || t.is_null() {
@@ -851,6 +946,10 @@ impl Win {
                 if !n.suppressed {
                     n.seen = true;
                     super::set_net(s, &n.ids, &mut n.prev, r.InOctets, r.OutOctets, dt);
+                    record_net_detail(s, n, r, stat30_dt);
+                } else {
+                    n.prev_detail = None;
+                    n.err_held = [None; 4];
                 }
                 continue;
             }
@@ -883,18 +982,62 @@ impl Win {
                 name = format!("{name}-{}", r.InterfaceIndex);
             }
             let ids = super::net_ids(reg, &name);
+            let detail = matches!(kind, "ether" | "wifi").then(|| super::parse::NET_DETAIL.map(|k| reg.add(&format!("n.{name}.{k}"), 100)));
             let mut prev = None;
             super::set_net(s, &ids, &mut prev, r.InOctets, r.OutOctets, dt);
-            self.nets.push(Net { luid: r.InterfaceLuid, index: r.InterfaceIndex, name, kind, ids, prev, seen: true, absent: false, suppressed: false });
+            let prev_detail = detail.map(|_| net_detail_counters(r));
+            self.nets.push(Net {
+                luid: r.InterfaceLuid,
+                index: r.InterfaceIndex,
+                name,
+                kind,
+                ids,
+                prev,
+                detail,
+                prev_detail,
+                err_held: [None; 4],
+                seen: true,
+                absent: false,
+                suppressed: false,
+            });
         }
         for n in &mut self.nets {
             if n.absent {
                 n.prev = None;
+                n.prev_detail = None;
+                n.err_held = [None; 4];
             }
         }
         // SAFETY: allocated by GetIfTable2.
         unsafe { FreeMibTable(t.cast()) };
         true
+    }
+
+    /// System-wide TCP stats (`tcp.estab`, `tcp.retrans`, `tcp.active`,
+    /// `tcp.passive`) every 30 s via unprivileged `GetTcpStatisticsEx` (IPv4 + IPv6).
+    fn sample_tcp(&mut self, reg: &mut Registry, s: &mut Sample, stat30_dt: Option<f64>, first: bool) {
+        if !first && stat30_dt.is_none() {
+            return;
+        }
+        let Some((estab, cur)) = query_tcp_stats() else {
+            self.tcp_prev = None;
+            return;
+        };
+        let ids = *self
+            .tcp_ids
+            .get_or_insert_with(|| [reg.add("tcp.estab", 1), reg.add("tcp.retrans", 100), reg.add("tcp.active", 100), reg.add("tcp.passive", 100)]);
+        s.set(ids[0], i64::from(estab));
+        if let Some(wide) = stat30_dt {
+            if let Some(prev) = self.tcp_prev.replace(cur)
+                && let Some((retrans, active, passive)) = winsensors::tcp_rates_since(prev, cur, wide)
+            {
+                s.set_f(ids[1], 100, retrans);
+                s.set_f(ids[2], 100, active);
+                s.set_f(ids[3], 100, passive);
+            }
+        } else if self.tcp_prev.is_none() {
+            self.tcp_prev = Some(cur);
+        }
     }
 
     /// True when a GPU that should answer did not.
@@ -1082,8 +1225,7 @@ impl Win {
             }
         }
         if let Some(nv) = &self.nv {
-            for i in 0..nv.n() {
-                let ids = self.nv_ids[i];
+            for (i, &ids) in self.nv_ids.iter().enumerate().take(nv.n()) {
                 let name = nv.dev_name(i);
                 crate::sensors::write_row(out, "gpu", &format!("{name} Die"), "C", sval(ids[6]), None);
                 crate::sensors::write_row(out, "gpu", &format!("{name} Fan"), "%", sval(ids[10]), Some(100.0));
@@ -1166,6 +1308,60 @@ impl Win {
     pub fn profile(&self) -> Vec<(&'static str, u64)> {
         self.prof.list()
     }
+}
+
+fn net_detail_counters(r: &MIB_IF_ROW2) -> [u64; 6] {
+    [r.InUcastPkts.saturating_add(r.InNUcastPkts), r.OutUcastPkts.saturating_add(r.OutNUcastPkts), r.InErrors, r.OutErrors, r.InDiscards, r.OutDiscards]
+}
+
+fn record_net_detail(s: &mut Sample, n: &mut Net, r: &MIB_IF_ROW2, stat30_dt: Option<f64>) {
+    let Some(ids) = n.detail else { return };
+    if let Some(wide) = stat30_dt {
+        let cur = net_detail_counters(r);
+        if let Some(prev) = n.prev_detail.replace(cur)
+            && let Some(rates) = winsensors::net_detail_rates(prev, cur, wide)
+        {
+            s.set_f(ids[0], 100, rates[0]);
+            s.set_f(ids[1], 100, rates[1]);
+            for k in 0..4 {
+                n.err_held[k] = Some(rates[k + 2]);
+                s.set_f(ids[k + 2], 100, rates[k + 2]);
+            }
+        }
+    } else {
+        if n.prev_detail.is_none() {
+            n.prev_detail = Some(net_detail_counters(r));
+        }
+        for (k, v) in n.err_held.iter().enumerate() {
+            if let Some(rate) = v {
+                s.set_f(ids[k + 2], 100, *rate);
+            }
+        }
+    }
+}
+
+/// Summed IPv4 + IPv6 TCP stats from `GetTcpStatisticsEx`:
+/// `(estab, [retrans, active, passive])`.
+fn query_tcp_stats() -> Option<(u32, [u32; 3])> {
+    const AF_INET: u32 = 2;
+    const AF_INET6: u32 = 23;
+    let mut ok_any = false;
+    let mut estab = 0u32;
+    let mut retrans = 0u32;
+    let mut active = 0u32;
+    let mut passive = 0u32;
+    for af in [AF_INET, AF_INET6] {
+        let mut st = MIB_TCPSTATS_LH::default();
+        // SAFETY: st is a valid MIB_TCPSTATS_LH out-pointer.
+        if unsafe { GetTcpStatisticsEx(&mut st, af) } == 0 {
+            ok_any = true;
+            estab = estab.saturating_add(st.dwCurrEstab);
+            retrans = retrans.wrapping_add(st.dwRetransSegs);
+            active = active.wrapping_add(st.dwActiveOpens);
+            passive = passive.wrapping_add(st.dwPassiveOpens);
+        }
+    }
+    ok_any.then_some((estab, [retrans, active, passive]))
 }
 
 fn read_system_power_fallback() -> Option<SystemPowerFallback> {
@@ -1306,6 +1502,9 @@ mod tests {
             kind: "ether",
             ids: [1, 2, 3, 4],
             prev: Some([100, 200]),
+            detail: None,
+            prev_detail: None,
+            err_held: [None; 4],
             seen: true,
             absent: false,
             suppressed: false,
@@ -1365,10 +1564,10 @@ mod tests {
         let mut w = Win::new(&mut reg).unwrap();
         let mut s = Sample::new();
         s.reset(reg.count(), sys::now());
-        t("mem", &mut || w.sample_mem(&mut s, 1.0));
-        t("net table", &mut || w.sample_nets(&mut reg, &mut s, 1.0, true));
-        t("net entries", &mut || w.sample_nets(&mut reg, &mut s, 1.0, false));
-        t("disks", &mut || w.sample_disks(&mut s, 1.0));
+        t("mem", &mut || w.sample_mem(&mut s, 1.0, None));
+        t("net table", &mut || w.sample_nets(&mut reg, &mut s, 1.0, true, None));
+        t("net entries", &mut || w.sample_nets(&mut reg, &mut s, 1.0, false, None));
+        t("disks", &mut || w.sample_disks(&mut s, 1.0, None));
         t("batt", &mut || w.sample_battery(&mut reg, &mut s, false, sys::mono_ns()));
     }
 

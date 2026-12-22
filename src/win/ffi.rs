@@ -184,7 +184,17 @@ const _: () = {
     assert!(std::mem::offset_of!(MIB_IF_ROW2, InOctets) == 1208);
     assert!(std::mem::offset_of!(MIB_IF_ROW2, OutOctets) == 1280);
     assert!(std::mem::size_of::<DISK_PERFORMANCE>() == 88);
+    assert!(std::mem::size_of::<MIB_TCPSTATS_LH>() == 60);
+    assert!(std::mem::offset_of!(MIB_TCPSTATS_LH, dwActiveOpens) == 16);
+    assert!(std::mem::offset_of!(MIB_TCPSTATS_LH, dwPassiveOpens) == 20);
+    assert!(std::mem::offset_of!(MIB_TCPSTATS_LH, dwCurrEstab) == 32);
+    assert!(std::mem::offset_of!(MIB_TCPSTATS_LH, dwRetransSegs) == 44);
     assert!(std::mem::size_of::<SERVICE_STATUS>() == 28);
+    assert!(std::mem::size_of::<PROCESS_BASIC_INFORMATION>() == 48);
+    assert!(std::mem::offset_of!(PROCESS_BASIC_INFORMATION, PebBaseAddress) == 8);
+    assert!(std::mem::size_of::<PROCESS_HANDLE_TABLE_ENTRY_INFO>() == 40);
+    assert!(std::mem::size_of::<IO_STATUS_BLOCK>() == 16);
+    assert!(std::mem::size_of::<FILE_FS_DEVICE_INFORMATION>() == 8);
     assert!(std::mem::size_of::<SERVICE_STATUS_PROCESS>() == 36);
     assert!(std::mem::size_of::<ENUM_SERVICE_STATUS_PROCESSW>() == 56);
     assert!(std::mem::size_of::<SYSTEMTIME>() == 16);
@@ -194,8 +204,66 @@ const _: () = {
 pub const SystemPerformanceInformation: u32 = 2;
 pub const SystemProcessInformation: u32 = 5;
 pub const SystemProcessorPerformanceInformation: u32 = 8;
+pub const ProcessHandleInformation: u32 = 51;
 pub const ProcessCommandLineInformation: u32 = 60;
 pub const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+
+pub const PROCESS_DUP_HANDLE: u32 = 0x0040;
+pub const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
+pub const DUPLICATE_SAME_ACCESS: u32 = 0x0002;
+pub const FileFsDeviceInformation: u32 = 4;
+pub const FILE_DEVICE_DISK: u32 = 0x0000_0007;
+pub const FILE_DEVICE_DISK_FILE_SYSTEM: u32 = 0x0000_0008;
+pub const FILE_DEVICE_NAMED_PIPE: u32 = 0x0000_0011;
+pub const FILE_DEVICE_NETWORK: u32 = 0x0000_0012;
+pub const FILE_DEVICE_NETWORK_FILE_SYSTEM: u32 = 0x0000_0014;
+pub const FILE_DEVICE_CONSOLE: u32 = 0x0000_0050;
+
+pub const ProcessPowerThrottling: u32 = 4;
+pub const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+pub const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct PROCESS_POWER_THROTTLING_STATE {
+    pub Version: u32,
+    pub ControlMask: u32,
+    pub StateMask: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PROCESS_HANDLE_TABLE_ENTRY_INFO {
+    pub HandleValue: HANDLE,
+    pub HandleCount: usize,
+    pub PointerCount: usize,
+    pub GrantedAccess: u32,
+    pub ObjectTypeIndex: u32,
+    pub HandleAttributes: u32,
+    pub Reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PROCESS_HANDLE_SNAPSHOT_INFORMATION {
+    pub NumberOfHandles: usize,
+    pub Reserved: usize,
+    pub Handles: [PROCESS_HANDLE_TABLE_ENTRY_INFO; 1],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct IO_STATUS_BLOCK {
+    pub status_or_ptr: usize,
+    pub information: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FILE_FS_DEVICE_INFORMATION {
+    pub DeviceType: u32,
+    pub Characteristics: u32,
+}
 
 /// KWAIT_REASON values indicating a thread is waiting on memory/paging I/O.
 pub const WAIT_FREE_PAGE: u32 = 1;
@@ -348,6 +416,28 @@ pub struct DISK_PERFORMANCE {
     pub StorageManagerName: [u16; 8],
 }
 pub const IOCTL_DISK_PERFORMANCE: u32 = 0x0007_0020;
+/// `CTL_CODE(IOCTL_VOLUME_BASE = 'V' = 0x56, 0, METHOD_BUFFERED = 0, FILE_ANY_ACCESS = 0)`.
+pub const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MIB_TCPSTATS_LH {
+    pub dwRtoAlgorithm: u32,
+    pub dwRtoMin: u32,
+    pub dwRtoMax: u32,
+    pub dwMaxConn: u32,
+    pub dwActiveOpens: u32,
+    pub dwPassiveOpens: u32,
+    pub dwAttemptFails: u32,
+    pub dwEstabResets: u32,
+    pub dwCurrEstab: u32,
+    pub dwInSegs: u32,
+    pub dwOutSegs: u32,
+    pub dwRetransSegs: u32,
+    pub dwInErrs: u32,
+    pub dwOutRsts: u32,
+    pub dwNumConns: u32,
+}
 
 // console
 #[repr(C)]
@@ -525,6 +615,9 @@ unsafe extern "system" {
     pub fn GetSystemCpuSetInformation(info: *mut c_void, buf_len: u32, ret_len: *mut u32, proc: HANDLE, flags: u32) -> BOOL;
     pub fn GetComputerNameExW(kind: u32, buf: *mut u16, n: *mut u32) -> BOOL;
     pub fn OpenProcess(access: u32, inherit: BOOL, pid: u32) -> HANDLE;
+    pub fn OpenThread(access: u32, inherit: BOOL, tid: u32) -> HANDLE;
+    pub fn DuplicateHandle(src_proc: HANDLE, src: HANDLE, dst_proc: HANDLE, dst: *mut HANDLE, access: u32, inherit: BOOL, opts: u32) -> BOOL;
+    pub fn GetFinalPathNameByHandleW(h: HANDLE, buf: *mut u16, len: u32, flags: u32) -> u32;
     pub fn TerminateProcess(h: HANDLE, code: u32) -> BOOL;
     pub fn GetExitCodeProcess(h: HANDLE, code: *mut u32) -> BOOL;
     pub fn GetPriorityClass(h: HANDLE) -> u32;
@@ -536,6 +629,7 @@ unsafe extern "system" {
     pub fn FindFirstVolumeW(name: *mut u16, len: u32) -> HANDLE;
     pub fn FindNextVolumeW(find: HANDLE, name: *mut u16, len: u32) -> BOOL;
     pub fn FindVolumeClose(find: HANDLE) -> BOOL;
+    pub fn GetVolumeNameForVolumeMountPointW(mount: *const u16, name: *mut u16, len: u32) -> BOOL;
     pub fn GetVolumePathNamesForVolumeNameW(volume: *const u16, names: *mut u16, len: u32, needed: *mut u32) -> BOOL;
     pub fn GetLogicalDriveStringsW(n: u32, buf: *mut u16) -> u32;
     pub fn GetDriveTypeW(root: *const u16) -> u32;
@@ -597,6 +691,7 @@ unsafe extern "system" {
 unsafe extern "system" {
     pub fn NtQuerySystemInformation(class: u32, buf: *mut c_void, n: u32, ret: *mut u32) -> i32;
     pub fn NtQueryInformationProcess(h: HANDLE, class: u32, buf: *mut c_void, n: u32, ret: *mut u32) -> i32;
+    pub fn NtQueryVolumeInformationFile(h: HANDLE, iosb: *mut IO_STATUS_BLOCK, fs_info: *mut c_void, len: u32, class: u32) -> i32;
 }
 
 #[link(name = "powrprof")]
@@ -614,6 +709,7 @@ unsafe extern "system" {
     pub fn GetIpAddrTable(t: *mut u8, n: *mut u32, order: BOOL) -> u32;
     pub fn GetExtendedTcpTable(t: *mut c_void, n: *mut u32, order: BOOL, af: u32, class: u32, reserved: u32) -> u32;
     pub fn GetExtendedUdpTable(t: *mut c_void, n: *mut u32, order: BOOL, af: u32, class: u32, reserved: u32) -> u32;
+    pub fn GetTcpStatisticsEx(stats: *mut MIB_TCPSTATS_LH, family: u32) -> u32;
 }
 /// TCP_TABLE_CLASS: listening sockets with their owning pid
 pub const TCP_TABLE_OWNER_PID_LISTENER: u32 = 3;

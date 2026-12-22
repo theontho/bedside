@@ -423,19 +423,35 @@ mod imp {
         Ok(n as usize)
     }
 
+    const RATES_CACHE_NS: u64 = 400_000_000;
+    const ZONES_CACHE_NS: u64 = 2_000_000_000;
     const SVCS_CACHE_NS: u64 = 5_000_000_000;
 
     struct PerfState {
         rates: Option<Query>,
         zones: Option<Query>,
         last_rescan_ns: u64,
+        rates_reply: Vec<u8>,
+        rates_ns: u64,
+        zones_reply: Vec<u8>,
+        zones_ns: u64,
         svcs: Vec<u8>,
         svcs_ns: u64,
     }
 
     impl PerfState {
         fn new() -> Self {
-            let mut st = Self { rates: None, zones: None, last_rescan_ns: 0, svcs: Vec::new(), svcs_ns: 0 };
+            let mut st = Self {
+                rates: None,
+                zones: None,
+                last_rescan_ns: 0,
+                rates_reply: Vec::new(),
+                rates_ns: 0,
+                zones_reply: Vec::new(),
+                zones_ns: 0,
+                svcs: Vec::new(),
+                svcs_ns: 0,
+            };
             st.maybe_rescan();
             st
         }
@@ -452,14 +468,24 @@ mod imp {
 
         fn query(&mut self, which: u8, out: &mut Vec<u8>) {
             self.maybe_rescan();
-            let q = if which == b'Z' { &mut self.zones } else { &mut self.rates };
-            if let Some(q) = q
-                && let Some((order, data)) = q.sample_raw()
-            {
-                encode_query(out, order, data);
-                return;
+            let now = crate::sys::mono_ns();
+            let (ttl, cache_ns, cache, q) = if which == b'Z' {
+                (ZONES_CACHE_NS, &mut self.zones_ns, &mut self.zones_reply, &mut self.zones)
+            } else {
+                (RATES_CACHE_NS, &mut self.rates_ns, &mut self.rates_reply, &mut self.rates)
+            };
+            if *cache_ns == 0 || now.saturating_sub(*cache_ns) >= ttl {
+                *cache_ns = now.max(1);
+                if let Some(q) = q
+                    && let Some((order, data)) = q.sample_raw()
+                {
+                    encode_query(cache, order, data);
+                } else {
+                    encode_query(cache, &[], &[]);
+                }
             }
-            encode_query(out, &[], &[]);
+            out.clear();
+            out.extend_from_slice(cache);
         }
 
         fn query_services(&mut self, out: &mut Vec<u8>) {
@@ -578,6 +604,7 @@ mod imp {
     }
 
     fn run_loop(pipe_name: &str, allow_local_users: bool, on_ready: impl FnOnce()) -> io::Result<()> {
+        crate::win::enable_efficiency_mode();
         STOP.store(false, Ordering::Release);
         let stop = Arc::new(make_event()?);
         STOP_EVENT.store(stop.0 as usize, Ordering::Release);
@@ -925,7 +952,17 @@ mod imp {
             let sd = Sd::for_helper(false).unwrap();
             let pipe = create_instance(&name, &sd, true).unwrap();
             let stop = Arc::new(make_event().unwrap());
-            let state = Arc::new(Mutex::new(PerfState { rates: None, zones: None, last_rescan_ns: 1, svcs: Vec::new(), svcs_ns: 0 }));
+            let state = Arc::new(Mutex::new(PerfState {
+                rates: None,
+                zones: None,
+                last_rescan_ns: 1,
+                rates_reply: Vec::new(),
+                rates_ns: 0,
+                zones_reply: Vec::new(),
+                zones_ns: 0,
+                svcs: Vec::new(),
+                svcs_ns: 0,
+            }));
             let slots = Arc::new(Mutex::new(ClientSlots::default()));
             assert!(slots.lock().unwrap().try_acquire("idle-user"));
             let (st_srv, sl_srv, stop_srv) = (state.clone(), slots.clone(), stop.clone());

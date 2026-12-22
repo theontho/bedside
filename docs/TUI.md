@@ -54,11 +54,12 @@ that row back to the view.
 | `p` | privacy level for screenshots |
 | `r` | reconnect now |
 | `c` `m` `d` `n` `e` | sort the process box by CPU, memory, disk, network or energy; `T` by cumulative CPU time, TIME+ (only the keys the host offers); the active key again (or a tap on its tag) reverses the order |
-| `Enter` | detail card of the selected process (or selected group in Group mode): totals (TIME+, disk and network bytes), per-process GPU % and VRAM (`gpu_mem`), Linux cgroup/systemd unit (`cgroup`), the ports it listens on (`listens tcp :80 · udp 127.0.0.1:53`, in boxes 16 rows or taller) and, on the local host, nice, open files and sockets, memory split (Linux private/file/shared/swap; macOS resident/footprint), architecture (Apple or Intel under Rosetta 2) and idle wakeups (macOS); in Group mode shows summed metrics and top member PIDs |
+| `Enter` | detail card of the selected process (or selected group in Group mode): totals (TIME+, disk and network bytes), per-process GPU % and VRAM (`gpu_mem`), Linux cgroup/systemd unit (`cgroup`) or Windows service host (`service <name>`), the ports it listens on (`listens tcp :80 · udp 127.0.0.1:53`, in boxes 16 rows or taller) and, on the local host, nice, open files and sockets (or Windows handles, working set, private working set, swap/commit and context switches), memory split (Linux private/file/shared/swap; macOS resident/footprint, threads and context switches), architecture (Apple/Rosetta 2 on macOS; ARM64/Prism/x64/x86 on Windows) and idle wakeups (macOS); in Group mode shows summed metrics and top member PIDs |
 | `K` / `X` | local host only, after a `y`: SIGTERM the selected process / signal menu (`1`–`6` TERM KILL HUP INT STOP CONT, `0` any other signal, typed by name or number and `Enter`, `+`/`-` renice by 5; on Windows end, suspend, resume and priority) |
 | `O` | local host only, for your own processes: the selected process's threads (`t`), open files (`f`) and environment (`e`) ([below](#inside-a-process)) |
 | `o` / `H` / `C` | process box: only your own processes / hide the Linux kernel threads / CPU% of one core or of all cores (`proc_per_core`, saved) |
-| `/` `t` `G` `x` | process box: filter by name, command line, user, cgroup or pid (text in any case, or a regular expression after a `!`: `!^(node\|python)`; at privacy 1 and 2 only by what is shown) / tree view / group view (`Grp`, rolls up by Linux cgroup/container/systemd unit or program name fallback) / collapse children in tree or expand/fold members in group view |
+| `/` `t` `G` `x` | process box: filter by name, command line, user, cgroup or pid (text in any case, or a regular expression after a `!`: `!^(node\|python)`; at privacy 1 and 2 only by what is shown) / tree view / group view (`Grp`, rolls up by Linux cgroup/container/systemd unit, macOS `.app` bundle, Windows `svc:<name>`, or program name fallback) / collapse children in tree or expand/fold members in group view |
+| `U` / `V` | process box: toggle Linux configured `[cgroups]` unit history view (`U`); sort zoomed recorded top processes by GPU (`V`, alongside `c`/`m`/`d`) |
 | `Space` `u` `%` | process box: pause the list / keep the order (lazy sort) / memory as % |
 | `i` / `I` | net box: cycle the interface shown / disk box: mirrored read and write graphs |
 | `↑` `↓` `PgUp` `PgDn` | scroll the process list while it is on screen, else a page taller than the window |
@@ -101,7 +102,7 @@ is read and shown only after `e`. At privacy 1 and 2 the page does not open.
 |---|---|---|---|
 | Linux | yes | yes, with paths; sockets by inode | yes, as the process was started with |
 | macOS | yes | yes, with paths; sockets, pipes and the rest by kind only | only to root: the system withholds it, and the page says so |
-| Windows | no | no | no |
+| Windows | yes, with thread descriptions | yes, disk paths plus pipe, socket and console handles | yes, for own processes (from the PEB) |
 
 On Linux a process that guards itself (it changed user, or is not dumpable)
 counts as root's, so the page does not open for it.
@@ -120,8 +121,10 @@ same adaptive layout.
   - the CPU row and per-core rows with history and %, plus temperatures
     where the host reports them per core;
   - load, with the runnable and blocked tasks on Linux (`run 45 blk 1`),
-    GPU rows and the GPU detail line (NVIDIA clock and throttle reason,
-    power against the limit, AMD shared memory). A GPU row is labelled
+    GPU rows, an NPU row on Windows hosts with an MCDM/DXCore NPU (`npu.u`,
+    memory and `p.npu`), and the GPU detail line (NVIDIA clock and throttle
+    reason, power against the limit, AMD shared memory, Apple Silicon ANE and
+    video encoder/decoder residency). A GPU row is labelled
     with its model where there is room (`RTX 3090`, `Apple M1 Pro GPU`,
     shortened to `M1 Pro GPU` when tight, in place of the row's small
     histories), else `GPU` / `GPU0`;
@@ -130,9 +133,10 @@ same adaptive layout.
     and the non-zero "full" shares (every task stalled), as far as they
     fit (`pressure  cpu 2%  mem 0%  io 0%  stall cpu 2ms/s`); hosts
     without PSI (macOS) have none;
-  - where the CPU time goes: `usr 5%  sys 22%  nice 63%  iow 1%` (`nice`:
-    niced user time; `iow` Linux only). The graph's `cpu_graph_upper` and
-    `cpu_graph_lower` draw any one of them;
+  - where the CPU time goes: `usr 5%  sys 22%  nice 63%  iow 1%  irq 1%`
+    (`nice`: niced user time; `iow`: Linux only; `irq`: Linux and Windows
+    DPC/interrupt time). The graph's `cpu_graph_upper` and `cpu_graph_lower`
+    draw any one of them;
   - E/P averages and the busiest core.
 
   With the GPU box on, the GPU rows and the mirrored GPU graph move there.
@@ -157,7 +161,9 @@ same adaptive layout.
   second row in a tall box. `mem_graphs = "split"` gives one graph per
   kind.
 - **disks:** I/O rates, an `IO%` sparkline and Used/Free meters per
-  filesystem, plus swap (with pages in and out a second) and disks without
+  filesystem, SMART health/wear badges (`ok 8%w`, `SMART WARN`) attached to
+  volumes via their backing physical disk(s), ZFS pool and mdraid array
+  health badges, plus swap (with pages in and out a second) and disks without
   a filesystem.
 - **net:** download above the centre line and upload below it, with a rates
   box.
@@ -166,12 +172,17 @@ same adaptive layout.
   cost line.
 - **proc:** the top processes with pid, program and command line, user,
   CPU %, memory, disk and network rates and watts (measured on macOS, an
-  estimate from CPU share of package power on Linux). Pressing `G` (or
+  estimate from CPU share of package power on Linux and Windows). While
+  zoomed into history on a daemon with `[top_procs]`, the box switches to
+  recorded historical top processes (`c`/`m`/`d`/`V` sort by CPU, memory,
+  disk, or GPU). On Linux hosts with `[cgroups]` configured, `U` toggles the
+  per-unit historical series view. Pressing `G` (or
   tapping `Grp` in the box header) switches to **Group mode**, rolling up
   processes by Linux cgroup v2 container/systemd unit (`docker:<id>`,
   `podman:<id>`, `ctr:<id>`, `crio:<id>`, `lxc:<name>`, `nspawn:<name>`,
-  `foo.service`, `session-2.scope`) and falling back cleanly to program
-  name on macOS, Windows, and ungrouped Linux processes — summing CPU %,
+  `foo.service`, `session-2.scope`), macOS `.app` bundle, or Windows service
+  host (`svc:<name>`), and falling back cleanly to program
+  name for ungrouped processes — summing CPU %,
   memory, disk, net, watts, GPU %, VRAM, threads, and TIME+ with member
   counts (`x` expands members inline; `Enter` opens the group summary card
   with member PIDs; on hosts with more than 500 readable processes, the

@@ -54,6 +54,189 @@ pub struct WinPidInspect {
     pub ctx_switches: u64,
 }
 
+/// One thread of a Windows process for the `O` inspector page.
+#[derive(Clone, Debug)]
+pub struct WinThreadInfo {
+    pub tid: u64,
+    pub state: &'static str,
+    pub cpu_s: f64,
+    pub name: String,
+}
+
+/// Optional thread name via dynamically loaded `GetThreadDescription` (Win10 1607+).
+fn thread_description(tid: u32) -> String {
+    type FnGetThreadDescription = unsafe extern "system" fn(HANDLE, *mut *mut u16) -> i32;
+    static FN: std::sync::OnceLock<Option<FnGetThreadDescription>> = std::sync::OnceLock::new();
+    let Some(f) = *FN.get_or_init(|| {
+        let k32 = super::wide("kernel32.dll");
+        // SAFETY: kernel32 is permanently loaded.
+        let m = unsafe { GetModuleHandleW(k32.as_ptr()) };
+        if m.is_null() { None } else { unsafe { crate::sys::dlsym::<FnGetThreadDescription>(m, c"GetThreadDescription") } }
+    }) else {
+        return String::new();
+    };
+    // SAFETY: OpenThread takes a thread id and access mask.
+    let h = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid) };
+    if h.is_null() {
+        return String::new();
+    }
+    let h = Handle(h);
+    let mut ptr: *mut u16 = std::ptr::null_mut();
+    // SAFETY: valid thread handle and out-pointer.
+    let hr = unsafe { f(h.0, &mut ptr) };
+    if hr < 0 || ptr.is_null() {
+        return String::new();
+    }
+    // SAFETY: GetThreadDescription returns a LocalAlloc'd NUL-terminated UTF-16 string.
+    let name = unsafe {
+        let len = (0..256).take_while(|&i| *ptr.add(i) != 0).count();
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    };
+    // SAFETY: allocated by LocalAlloc per GetThreadDescription docs.
+    unsafe { LocalFree(ptr.cast()) };
+    name
+}
+
+/// List every thread of `pid` (up to `max_lines`) from `SystemProcessInformation`.
+/// Returns `None` if `pid` is not found in the process table.
+pub fn threads_of(pid: u32, max_lines: usize) -> Option<Vec<WinThreadInfo>> {
+    let mut buf: Vec<u64> = Vec::new();
+    buf.reserve_exact(PROC_BUF_INIT_WORDS);
+    let mut ok = false;
+    let mut ret = 0u32;
+    for _ in 0..5 {
+        let cap_bytes = (buf.capacity().saturating_mul(8)).min(u32::MAX as usize) as u32;
+        ret = 0;
+        // SAFETY: buf has capacity for cap_bytes bytes, 8-aligned.
+        let st = unsafe { NtQuerySystemInformation(SystemProcessInformation, buf.as_mut_ptr().cast(), cap_bytes, &mut ret) };
+        if st == STATUS_INFO_LENGTH_MISMATCH {
+            let next_words = next_proc_buf_words(buf.capacity(), ret)?;
+            buf.reserve_exact(next_words);
+            continue;
+        }
+        ok = st == 0;
+        break;
+    }
+    if !ok {
+        return None;
+    }
+    let total = (ret as usize).min(buf.capacity().saturating_mul(8));
+    let base = buf.as_ptr() as *const u8;
+    let mut off = 0usize;
+    loop {
+        if off.saturating_add(std::mem::size_of::<SYSTEM_PROCESS_INFORMATION>()) > total {
+            break;
+        }
+        // SAFETY: entry is within the kernel buffer.
+        let e = unsafe { &*(base.add(off) as *const SYSTEM_PROCESS_INFORMATION) };
+        if e.UniqueProcessId as u32 == pid {
+            let n = (e.NumberOfThreads as usize).min(max_lines);
+            let tsz = std::mem::size_of::<SYSTEM_THREAD_INFORMATION>();
+            let t0 = off + std::mem::size_of::<SYSTEM_PROCESS_INFORMATION>();
+            let mut out = Vec::with_capacity(n);
+            for k in 0..n {
+                if t0 + (k + 1) * tsz > total {
+                    break;
+                }
+                // SAFETY: thread entry is in bounds.
+                let t = unsafe { &*(base.add(t0 + k * tsz) as *const SYSTEM_THREAD_INFORMATION) };
+                let tid = t.UniqueThread as u64;
+                let state = match t.ThreadState {
+                    0 => "init",
+                    1 | 7 => "ready",
+                    2 => "running",
+                    3 => "standby",
+                    4 => "ended",
+                    5 if t.WaitReason == WAIT_SUSPENDED => "stopped",
+                    5 if matches!(t.WaitReason, WAIT_FREE_PAGE | WAIT_PAGE_IN | WAIT_WR_FREE_PAGE | WAIT_WR_PAGE_IN | WAIT_WR_PAGE_OUT) => "disk wait",
+                    5 => "waiting",
+                    6 => "transition",
+                    _ => "-",
+                };
+                let cpu_s = (t.UserTime as u64).saturating_add(t.KernelTime as u64) as f64 / 1e7;
+                let name = thread_description(tid as u32);
+                out.push(WinThreadInfo { tid, state, cpu_s, name });
+            }
+            out.sort_by_key(|t| t.tid);
+            return Some(out);
+        }
+        if e.NextEntryOffset == 0 {
+            break;
+        }
+        let next = off.saturating_add(e.NextEntryOffset as usize);
+        if next <= off {
+            break;
+        }
+        off = next;
+    }
+    None
+}
+
+/// Split a double-NUL-terminated UTF-16 environment block into sorted `NAME=value` lines.
+pub fn env_lines_utf16(block: &[u16], max_lines: usize) -> Vec<String> {
+    let mut v: Vec<String> = block.split(|&c| c == 0).take_while(|s| !s.is_empty()).take(max_lines).map(String::from_utf16_lossy).collect();
+    v.sort();
+    v
+}
+
+/// Read the environment variables (`NAME=value`, sorted) of an accessible
+/// Windows process (`pid`), using `std::env::vars_os()` (lossy UTF-8) for self
+/// and reading the 64-bit PEB `RTL_USER_PROCESS_PARAMETERS.Environment` block
+/// otherwise.
+pub fn env_of(pid: u32, max_lines: usize) -> Option<Vec<String>> {
+    if pid == std::process::id() {
+        let mut v: Vec<String> = std::env::vars_os().take(max_lines).map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.to_string_lossy())).collect();
+        v.sort();
+        return Some(v);
+    }
+    let proc_h = Handle::process(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ)?;
+    let mut pbi = PROCESS_BASIC_INFORMATION::default();
+    let mut ret = 0u32;
+    // SAFETY: pbi is writable for its full size.
+    if unsafe {
+        NtQueryInformationProcess(
+            proc_h.0,
+            ProcessBasicInformation,
+            (&mut pbi as *mut PROCESS_BASIC_INFORMATION).cast(),
+            std::mem::size_of::<PROCESS_BASIC_INFORMATION>() as u32,
+            &mut ret,
+        )
+    } != 0
+        || pbi.PebBaseAddress == 0
+    {
+        return None;
+    }
+    let read_usize = |addr: usize| -> Option<usize> {
+        let mut val = 0usize;
+        let mut got = 0usize;
+        // SAFETY: val is writable for size_of::<usize>() bytes.
+        let ok =
+            unsafe { ReadProcessMemory(proc_h.0, addr as *const std::ffi::c_void, (&mut val as *mut usize).cast(), std::mem::size_of::<usize>(), &mut got) };
+        (ok != 0 && got == std::mem::size_of::<usize>()).then_some(val)
+    };
+    // 64-bit PEB.ProcessParameters is at offset 0x20; RTL_USER_PROCESS_PARAMETERS.Environment at 0x80, EnvironmentSize at 0x3F0.
+    let peb = pbi.PebBaseAddress;
+    let params = read_usize(peb.checked_add(0x20)?)?;
+    if params == 0 {
+        return None;
+    }
+    let env_ptr = read_usize(params.checked_add(0x80)?)?;
+    let env_sz = read_usize(params.checked_add(0x3F0)?).unwrap_or(0);
+    if env_ptr == 0 || env_sz < 2 {
+        return None;
+    }
+    let bytes_to_read = env_sz.min(1 << 20);
+    let mut raw = vec![0u16; bytes_to_read / 2];
+    let mut got = 0usize;
+    // SAFETY: raw holds raw.len() * 2 writable bytes.
+    let ok = unsafe { ReadProcessMemory(proc_h.0, env_ptr as *const std::ffi::c_void, raw.as_mut_ptr().cast(), raw.len() * 2, &mut got) };
+    if ok == 0 || got < 2 {
+        return None;
+    }
+    raw.truncate(got / 2);
+    Some(env_lines_utf16(&raw, max_lines))
+}
+
 /// Find inspector counters for a single `pid` without allocating any process
 /// names and stopping as soon as the entry is visited.
 pub fn find_pid(pid: u32) -> Option<WinPidInspect> {

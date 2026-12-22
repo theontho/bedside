@@ -123,9 +123,10 @@ it against `SHA256SUMS`, installs `bedside.exe` into
 # latest release (adds %LOCALAPPDATA%\bedside\bin to User PATH)
 .\install.ps1
 
-# also enable and start the per-user daemon (or add -System from an Administrator shell for a headless Windows Service)
+# also enable and start the per-user daemon (or add -System / -Helper from an Administrator shell)
 .\install.ps1 -Service
 .\install.ps1 -Service -System
+.\install.ps1 -Service -Helper
 
 # daemon-only lite build, specific version, or build from a local git checkout
 .\install.ps1 -Lite -Version 0.4.0

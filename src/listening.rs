@@ -716,12 +716,12 @@ impl Collector {
             });
         }
         let mut l = listing(0, "iphlpapi");
-        // another process's environment block is in its memory: not read
         if !env.is_empty() {
-            l.env = EnvStatus::Unsupported;
+            l.env = EnvStatus::Sent;
         }
         let mut cmd_buf = Vec::new();
         let mut cmds: std::collections::HashMap<u32, Option<String>> = std::collections::HashMap::new();
+        let mut envs: std::collections::HashMap<u32, Option<Vec<(String, String)>>> = std::collections::HashMap::new();
         for s in socks {
             let mut r = Listener::new(s.proto, s.addr, s.port);
             r.pid = s.pid;
@@ -732,6 +732,24 @@ impl Collector {
                 }
                 if args {
                     r.args = cmds.entry(pid).or_insert_with(|| crate::win::command_line(pid, &mut cmd_buf).map(|a| cut_args(&a))).clone();
+                }
+                if !env.is_empty() {
+                    r.env = envs
+                        .entry(pid)
+                        .or_insert_with(|| {
+                            let lines = crate::win::procs::env_of(pid, 8192)?;
+                            let mut picked = Vec::new();
+                            for want in env {
+                                if let Some(val) = lines.iter().find_map(|line| {
+                                    let (k, v) = line.split_once('=')?;
+                                    k.eq_ignore_ascii_case(want).then_some(v)
+                                }) {
+                                    picked.push((want.clone(), crate::sys::str_prefix(val, bedside_proto::listening::MAX_ENV_VALUE).to_string()));
+                                }
+                            }
+                            Some(picked)
+                        })
+                        .clone();
                 }
             }
             l.listeners.push(r);
@@ -826,24 +844,19 @@ mod tests {
         assert_eq!(pick_env(b"X=\xff\0", &names(&["X"]))[0].1, "\u{fffd}");
     }
 
-    /// The daemon's own environment, where the OS gives it (Linux, macOS;
-    /// Windows says it does not).
+    /// The daemon's own environment (Linux, macOS and Windows).
     #[test]
     fn own_listener_environment() {
         let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = tcp.local_addr().unwrap().port();
         let l = Collector::new().collect_with(false, &["PATH".to_string(), "BEDSIDE_NOT_SET_ANYWHERE".to_string()]).unwrap();
         let me = l.listeners.iter().find(|r| r.port == port && r.pid == Some(std::process::id())).unwrap();
-        if cfg!(windows) {
-            assert_eq!((l.env, me.env.as_ref()), (EnvStatus::Unsupported, None));
-        } else {
-            assert_eq!(l.env, EnvStatus::Sent);
-            let env = me.env.as_ref().expect("own environment");
-            assert_eq!(env.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["PATH"]);
-            // as it was at exec, at most MAX_ENV_VALUE bytes of it
-            let path = std::env::var("PATH").unwrap_or_default();
-            assert_eq!(env[0].1, crate::sys::str_prefix(&path, bedside_proto::listening::MAX_ENV_VALUE));
-        }
+        assert_eq!(l.env, EnvStatus::Sent);
+        let env = me.env.as_ref().expect("own environment");
+        assert_eq!(env.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["PATH"]);
+        // as it was at exec, at most MAX_ENV_VALUE bytes of it
+        let path = std::env::var("PATH").unwrap_or_default();
+        assert_eq!(env[0].1, crate::sys::str_prefix(&path, bedside_proto::listening::MAX_ENV_VALUE));
     }
 
     /// A socket this process listens on is found, with this process.
