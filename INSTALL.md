@@ -308,10 +308,15 @@ restarts the daemon on it. The files it installs (or copy them by hand):
   boot startup, SCM failure recovery (restart after 60 s), and clean
   shutdown on stop or machine reboot. By default it keeps its config, store
   and `bedside.log` in `%ProgramData%\bedside` and serves local
-  Administrators on `\\.\pipe\bedside-system` (pass `--config`, `--data` or
+  users on `\\.\pipe\bedside-system` (pass `--config`, `--data` or
   `--socket` to `service enable --system` to override them; query it locally
-  with `bedside status --socket \\.\pipe\bedside-system`). Because it runs
-  as LocalSystem, `enable` refuses a `bedside.exe` outside Program Files
+  with `bedside status --socket \\.\pipe\bedside-system`). Normally the TUI
+  and CLI try your per-user daemon first, then the service if that pipe is
+  missing or closes or speaks the wrong protocol during the hello. `status`
+  reports the pipe used. Standard users get [read-only monitoring](docs/SECURITY.md#the-local-socket),
+  without command lines or environments. Elevate for storage settings,
+  reloads or adding marks. Upgrade both daemon and client for this access.
+  Because it runs as LocalSystem, `enable` refuses a `bedside.exe` outside Program Files
   and the Windows directory, and a data directory or `config.toml` that
   exists already and does not belong to the administrators (any user can
   make directories in `%ProgramData%`), and gives both to them. To remove the

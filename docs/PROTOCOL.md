@@ -74,7 +74,10 @@ Limits:
   connections (a new one displaces its longest-idle, or is closed when all
   have subscribed), and one token at most 16 (a new one displaces the
   token's own oldest, an idle one first). On the local socket the daemon
-  serves only processes of its own user (and root).
+  serves only processes of its own user (and root). The Windows LocalSystem
+  daemon also allows [local readers](SECURITY.md#the-local-socket): after
+  the hello, only `i`, `s`, `c`, `p`, `n`, `t` with zero names, `y`, `r`,
+  `m` and `j`. They never get command lines, including in `H` events.
 - **Turns.** The daemon answers one client's pipelined requests for up to
   50 ms, then the other clients, and stops for the sample when it is due;
   the rest of the requests wait for the client's next turn, and are all
@@ -353,8 +356,8 @@ and show no process or sensors box otherwise.
 
 `l` makes the daemon re-read `[retention]` and `[budget]` from its config
 file, as SIGHUP does (`bedside reload` sends it); the tiers and budgets
-apply from the next retention pass (the hourly seal). It and `u` are the
-only requests that change anything, so they are served on the local socket
+apply from the next retention pass (the hourly seal). It, `u` and `w` are the
+only requests that change anything, so they are served on the trusted local socket
 or pipe only: a TCP client gets `E` `LocalOnly` (authenticated or not). A
 config file the daemon cannot parse is answered `E` `ReloadFailed` and the
 settings stay as they were.
@@ -1028,7 +1031,8 @@ as a generic error:
 | `TooLarge` | a history answer would exceed 16 MiB |
 | `Corrupt` | a request payload that does not decode |
 | `UnknownRequest` | a request type the daemon does not know |
-| `LocalOnly` | `l`, `v` or `u` over TCP |
+| `LocalOnly` | `l`, `v`, `w` or `u` over TCP |
+| `AdminRequired` | a Windows system pipe reader requested anything outside the read-only list, including `t` with environment names |
 | `ReloadFailed` | `l` or `u` when the config file could not be applied |
 | `SaveFailed` | `u` when the config file could not be read or written; nothing changed |
 | `Sys` | `a` when the daemon could not draw a nonce (and the connection is closed); `t` when it could read no socket table |
@@ -1117,7 +1121,7 @@ machine with none of them sends no `machine_id`. (Sheprd reads no
 
 The id names the machine, not a person, so `[api] proc_args` and
 `proc_env` do not govern it, and the safe view keeps it: the local socket
-or pipe and every TCP client that authenticated with a token get it. A daemon whose TCP `auth` is `off` leaves
+or pipe (except Windows system pipe readers) and every TCP client that authenticated with a token get it. A daemon whose TCP `auth` is `off` leaves
 it out of the info it sends over TCP, where anyone who reaches the port
 reads the info.
 

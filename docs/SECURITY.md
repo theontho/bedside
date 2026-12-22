@@ -1,31 +1,49 @@
 # Security
 
-bedside's daemon serves read-only data to three kinds of client: processes
-of your own user through the local socket, other machines through an
-optional TCP listener that needs a token, and anyone who can run
-`bedside connect --stdio` over SSH as you. No request names a file, and
+bedside's daemon serves monitoring data through a local socket or pipe,
+an optional TCP listener and `bedside connect --stdio` over SSH. No request names a file, and
 two write. A mark (`w`, `bedside mark`) adds one short line to the daemon's
 bounded file of marks. The storage settings (`u`, what `bedside storage --target`
 and the TUI's storage page send) go into `[retention]` and `[budget]` of the
 daemon's own config file, and so decide how much history is kept. Both, and
-`reload`, which re-reads that file, are for local clients, `connect
---stdio` included, and refused over TCP. The daemon runs without root (the
+`reload`, which re-reads that file, are for trusted local clients only (`connect
+--stdio` inherits the account's rights), and refused over TCP. Except for the
+optional Windows system service, the daemon runs without root (the
 optional root helpers are narrow and read-only; INSTALL.md).
 
 ## The local socket
 
 The CLI and the TUI reach the local daemon through a Unix socket, or on
-Windows through a named pipe, `\\.\pipe\bedside-<your SID>` (or
-`\\.\pipe\bedside-system` for a `--system` Windows Service, restricted to
-Administrators and SYSTEM), that only your account (and SYSTEM) can open
-and that refuses other machines; a client checks the pipe belongs to you
-before it sends anything. The optional `bedside-helper` Windows Service
+Windows through a named pipe. The per-user pipe, `\\.\pipe\bedside-<your SID>`,
+admits your account and SYSTEM. Clients check the owner before sending any
+bytes: your account, SYSTEM or Administrators for per-user pipes; **only
+SYSTEM or Administrators** for `\\.\pipe\bedside-system`.
+
+The LocalSystem daemon also admits authenticated local users for monitoring.
+It rejects remote pipe opens, not local processes started through SSH.
+Users get data access without permission to create pipe instances, and a
+Medium integrity label bars Low integrity reads and writes. After reading
+the first byte the daemon checks the pipe client's token, not a PID or a
+claim in a request. Only SYSTEM and enabled Administrators get trusted
+local access. A non-elevated administrator is a reader too.
+
+Readers can see host metrics, history, sensors, marks (including note
+text), process names and statistics, listening ports and events. Don't
+put secrets in marks or custom metrics. They never get `machine_id`,
+command lines (even with `proc_args = "all"`), process environments or
+handle inspection. `ports --env` (even for your own processes), `reload`,
+storage settings including reads, adding marks and unrecognized requests
+get `AdminRequired`. Use an elevated shell for administration. The daemon
+limits pending handshakes and readers separately (32 each, 8 per SID),
+waits up to three seconds for the first byte and bounds blocked writes.
+
+The optional `bedside-helper` Windows Service
 (`bedside win-helper`) exposes only read-only PerfLib V2 counter queries
 over `\\.\pipe\bedside-win-helper` to local authenticated users
 (`PIPE_REJECT_REMOTE_CLIENTS`; clients verify SYSTEM/Administrators
 ownership before sending anything).
 
-The socket is mode 0600 in a directory created mode 0700 (more below).
+The Unix socket is mode 0600 in a directory created mode 0700 (more below).
 
 ## The TCP API
 
@@ -195,7 +213,7 @@ encrypts the traffic. It ends when the client closes its end.
   file or writes data; `reload`, the storage settings and new marks are refused.
   Process command lines (`proc_args`) and the
   environment variables a listening-sockets request names (`proc_env`)
-  go by default (`"auto"`) to local clients and to TCP clients that
+  go by default (`"auto"`) to trusted local clients and to TCP clients that
   authenticated with a token (so over an [encrypted](#encryption)
   session), and to no other TCP client: those get program names and
   `env=withheld`. Command lines and environments carry secrets (passwords
@@ -222,6 +240,5 @@ encrypts the traffic. It ends when the client closes its end.
   directory.
 - **The local socket** is mode 0600 in a directory created mode 0700, and the daemon
   also checks that each connecting process runs as its own user (or
-  root); on Windows the pipe admits only its user and SYSTEM and refuses
-  other machines. Anyone who can run as your user can read everything,
+  root); Windows pipes [refuse remote opens](#the-local-socket). Anyone who can run as your user can read everything,
   as with any of your files.

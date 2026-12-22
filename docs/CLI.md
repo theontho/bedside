@@ -289,6 +289,7 @@ number that is not known is `null`. Times are Unix seconds.
 
 | Field | |
 |---|---|
+| `socket` | local address; on Windows, the pipe actually used on a successful connection, including fallback to the system service |
 | `running` | a daemon accepted the connection on `socket` |
 | `answered` | it gave its info; false also for a daemon of another protocol version |
 | `error` | why not |
