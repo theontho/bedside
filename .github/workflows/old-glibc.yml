@@ -30,7 +30,7 @@ jobs:
           set -euo pipefail
           docker run --rm -v "$PWD:/src" -w /src -e CARGO_TARGET_DIR=/src/target/glibc -e BEDSIDE_BUILD=release rust:1.96.1-slim-bullseye sh -euc '
             cargo build --locked --release
-            for b in bedside bedside-rapl bedside-smart bedside-vcio; do
+            for b in bedside bedside-read bedside-smart bedside-vcio; do
               v=$(objdump -T "target/glibc/release/$b" | grep -o "GLIBC_[0-9.]*" | sort -Vu | tail -1)
               echo "$b needs $v"
               [ "$(printf "%s\n" "$v" GLIBC_2.31 | sort -V | tail -1)" = GLIBC_2.31 ]

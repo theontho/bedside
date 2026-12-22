@@ -174,9 +174,23 @@ impl Daemon<'_> {
         }
     }
 
-    /// CPU power for the Linux and Windows per-process energy estimate.
+    /// CPU power (or whole-system battery draw when discharging, or
+    /// battery-calibrated AC estimate when plugged in without RAPL/EMI) for
+    /// the Linux and Windows per-process energy estimate.
     pub(super) fn cpu_watts(&self) -> Option<f64> {
-        ["p.pkg", "p.apu.cpu", "p.cpu"].iter().find_map(|n| crate::collect::sval(&self.reg, &self.sample, self.reg.find(n)?))
+        ["p.pkg", "p.apu.cpu", "p.cpu"].iter().find_map(|n| crate::collect::sval(&self.reg, &self.sample, self.reg.find(n)?)).or_else(|| {
+            let id = self.reg.find("batt.w")?;
+            let bw = crate::collect::sval(&self.reg, &self.sample, id)?;
+            if bw < -0.05 {
+                Some(-bw)
+            } else if let Some((base, slope)) = self.power_est.fit()
+                && let Some(cpu) = self.reg.find("cpu").and_then(|cid| crate::collect::sval(&self.reg, &self.sample, cid))
+            {
+                Some(crate::energy::PowerEst::eval(base, slope, cpu))
+            } else {
+                None
+            }
+        })
     }
 
     /// Answer a process request. A cold start (nobody asked in the last

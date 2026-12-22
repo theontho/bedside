@@ -259,7 +259,7 @@ def main():
     dpid = find_pid("bedside", "daemon")
     if dpid is None:
         sys.exit("no bedside daemon is running")
-    rpid = find_pid("bedside-rapl")
+    rpid = find_pid("bedside-read")
     extra = {"daemon": dpid}
     if rpid:
         extra["rapl"] = rpid

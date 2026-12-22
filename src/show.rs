@@ -81,14 +81,21 @@ impl Cols {
             v.sort_unstable();
             v
         };
-        let gpu = [("g0.pw", "g0.t", "g0.u"), ("a0.pw", "t.agpu", "a0.u"), ("p.gpu", "m0.t", "m0.u"), ("v0.pw", "v0.t", "v0.u")]
-            .into_iter()
-            .find(|(_, _, u)| has(u))
-            .map(|(w, t, u)| {
-                let w = if u == "g0.u" && !has(w) && has("p.gpu") { "p.gpu" } else { w };
-                [w.to_string(), t.to_string(), u.to_string()]
-            });
-        let power = ["p.sys", "p.module", "p.pkg", "p.apu", "p.cpu"].into_iter().find(|p| has(p)).map(str::to_string);
+        let gpu = [
+            ("g0.pw", "g0.t", "g0.u"),
+            ("a0.pw", "t.agpu", "a0.u"),
+            ("i0.pw", "i0.t", "i0.u"),
+            ("p.gpu", "m0.t", "m0.u"),
+            ("q0.pw", "q0.t", "q0.u"),
+            ("v0.pw", "v0.t", "v0.u"),
+        ]
+        .into_iter()
+        .find(|(_, _, u)| has(u))
+        .map(|(w, t, u)| {
+            let w = if u == "g0.u" && !has(w) && has("p.gpu") { "p.gpu" } else { w };
+            [w.to_string(), t.to_string(), u.to_string()]
+        });
+        let power = ["p.sys", "p.module", "p.pkg", "p.apu", "p.cpu", "batt.w"].into_iter().find(|p| has(p)).map(str::to_string);
         let press = if has("stall.mem") {
             Press::Stall
         } else if has("mem.press.pct") || has("mem.press") {
@@ -187,7 +194,7 @@ impl Cols {
         let disk_w = sum_range(&self.idx_disk_w);
         let net_rx = sum_range(&self.idx_net_rx);
         let net_tx = sum_range(&self.idx_net_tx);
-        let power = self.idx_power.and_then(at);
+        let power = self.idx_power.and_then(at).and_then(|w| if self.power.as_deref() == Some("batt.w") { (w < -0.05).then_some(-w) } else { Some(w) });
         let gpu = self.idx_gpu.map(|[w, tc, u]| [at(w), at(tc), at(u)]);
         fn push_num(buf: &mut String, v: Option<f64>, d: usize) {
             match v {
@@ -565,6 +572,27 @@ mod tests {
         let est = Cols::new(&names(&["cpu", "p.sys"]), &|_| None).with_power_est(true);
         let row_est = est.row(0, &|n| (n == "p.sys").then_some(3.2));
         assert_eq!(row_est.split_whitespace().rev().nth(1), Some("≈3.2"), "{row_est}");
+    }
+
+    #[test]
+    fn battery_discharge_watts_in_show() {
+        let cols = Cols::new(&names(&["cpu", "batt.w"]), &|_| None);
+        let dis = cols.row(0, &|n| (n == "batt.w").then_some(-6.8));
+        assert_eq!(dis.split_whitespace().rev().nth(1), Some("7"), "{dis}");
+        let chg = cols.row(0, &|n| (n == "batt.w").then_some(22.0));
+        assert_eq!(chg.split_whitespace().rev().nth(1), Some("-"), "{chg}");
+    }
+
+    #[test]
+    fn qualcomm_gpu_in_show() {
+        let cols = Cols::new(&names(&["cpu", "t.cpu", "q0.u", "q0.t", "q0.sm"]), &|_| None);
+        let row = cols.row(0, &|n| match n {
+            "t.cpu" => Some(34.0),
+            "q0.t" => Some(29.0),
+            "q0.u" => Some(12.0),
+            _ => None,
+        });
+        assert!(row.ends_with("    34      -      -/29/12"), "{row}");
     }
 
     #[test]

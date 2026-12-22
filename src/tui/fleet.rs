@@ -30,9 +30,9 @@ const TOP_EVERY_NS: u64 = 15_000_000_000;
 /// (`cpu` unknown on the first scan), after the daemon's 2 s rate scan.
 const TOP_FOLLOWUP_NS: u64 = 2_500_000_000;
 const PREFILL_SAMPLES: i64 = 300;
-const PREFILL_NAMES: [&str; 19] = [
+const PREFILL_NAMES: [&str; 20] = [
     "cpu", "mem.used", "mem.total", "p.sys", "p.cpu", "p.gpu", "p.ane", "p.npu", "p.dram", "p.display", "p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx",
-    "p.pkg", "p.module", "p.module.gpu_soc", "p.module.cpu_cv", "p.module.5v",
+    "p.pkg", "p.module", "p.module.gpu_soc", "p.module.cpu_cv", "p.module.5v", "batt.w",
 ];
 
 /// The fleet's sub-view: the cards (or the table), or the energy and cost
@@ -1187,15 +1187,12 @@ fn host_box(
     let span_ms = h.card_span_ms(in_.r.w, in_.r.h, cx.o.graph_symbol.cols());
     // the last live values of a host shown from its copy are stale
     let live = h.have && !h.copy_shown();
-    let pw = if live { Some(power_of(&h.info, &|n| h.dir.get(n))) } else { None };
+    let pw = if live { crate::tui::power_badge(&power_of(&h.info, &|n| h.dir.get(n))) } else { None };
     let mut end = r.w - 1;
-    if let Some(pw) = pw
-        && let Some(w) = pw.total
+    if let Some(txt) = pw
+        && end > x + ulen(&txt) + 4
     {
-        let txt = sf!(24, "↯{}", watts_est_str(w, pw.estimated));
-        if end > x + ulen(&txt) + 4 {
-            end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(&txt, cx.warn_st())], false));
-        }
+        end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(&txt, cx.warn_st())], false));
     }
     // battery, as the host view shows it: BAT▼ 82% with a short meter
     if live && let Some(bp) = h.dir.get("batt") {

@@ -78,7 +78,7 @@
   <div class="cols-3">
     <div class="card">
       <h3>Linux metrics</h3>
-      <p>Per-core CPU, frequencies, core temps, load, PSI pressure, and cgroup v2 container CPU/memory quotas; macOS-style memory breakdown (used/kernel/zram/cache/ZFS ARC); disks and network with Tailscale separated; every <code>hwmon</code> sensor; NVIDIA (NVML), AMD (<code>gpu_metrics</code>), Intel (<code>i915</code>/<code>xe</code>), Jetson and Raspberry Pi V3D GPUs; multi-socket RAPL and <code>amd_energy</code> watts via <code>bedside-rapl</code>.</p>
+      <p>Per-core CPU (E/P/S tiers), frequencies, core temps, load, PSI pressure, and cgroup v2 container CPU/memory quotas; macOS-style memory breakdown (used/kernel/zram/cache/ZFS ARC); disks and network with Tailscale separated; every <code>hwmon</code> sensor; NVIDIA (NVML), AMD (<code>gpu_metrics</code>), Intel (<code>i915</code>/<code>xe</code>), Qualcomm Adreno/Hexagon, Jetson and Raspberry Pi V3D GPUs; multi-socket RAPL, <code>amd_energy</code>, and Qualcomm NPU/GPU debugfs via <code>bedside-read</code>.</p>
     </div>
     <div class="card">
       <h3>macOS metrics (no sudo)</h3>
@@ -163,8 +163,8 @@ sudo pacman -Sy bedside-bin</code></pre>
       <pre class="code-block"><code>./install.sh                  # cargo build --release, ~/.local/bin/bedside
 ./install.sh --service        # plus a systemd user unit or LaunchAgent
 
-# Optional, Linux: CPU package watts through the bedside-rapl helper
-sudo setcap cap_dac_read_search=ep ~/.local/bin/bedside-rapl</code></pre>
+# Optional, Linux Tier-1: read-only counters (RAPL watts, Qualcomm NPU/GPU)
+sudo setcap cap_dac_read_search=ep ~/.local/bin/bedside-read</code></pre>
     </div>
     <div>
       <h3>Everyday commands</h3>

@@ -990,7 +990,7 @@ fn help_overlay_options_presets_disk_io_net_iface_temp_scale_and_base10() {
     st.draw(&mut s);
     assert!(screen_has(&s, "models"));
     let to = btheme::TextOpts { disks_filter: "exclude=/srv/models".into(), ..Default::default() };
-    st.look.apply_config(*st.look.opts(), to, &[]);
+    st.look.apply_config_in::<String, String>(*st.look.opts(), to, &[], None);
     s.clear();
     st.draw(&mut s);
     assert!(screen_has(&s, "root") && !screen_has(&s, "models") && !screen_has(&s, "sda"));
@@ -1393,10 +1393,13 @@ fn a_page_taller_than_the_window_scrolls_by_keys_and_wheel() {
     st.draw(&mut s);
     assert!(st.vmax > 0 && st.vscroll == 0);
     assert!(!st.procs_on_screen);
-    // the footer says how much is below, and draws a thumb on the right border
+    // the footer says how much is below, and draws a thumb in its dedicated
+    // rightmost column without overwriting the box's right border or corners
     let foot = (0..80).map(|x| s.back[23 * 80 + x].ch).collect::<String>();
     assert!(foot.contains(&format!("▼ {} rows", st.vmax)) && foot.contains("panels"), "{foot}");
     assert_eq!(s.back[79].ch, '┃');
+    assert_eq!(s.back[78].ch, '╮');
+    assert_eq!(s.back[80 + 78].ch, '│');
     // PgDn: the page moves a window less a row
     assert!(st.on_keys(b"\x1b[6~"));
     assert_eq!(st.vscroll, 22);
@@ -1447,6 +1450,99 @@ fn a_page_taller_than_the_window_scrolls_by_keys_and_wheel() {
     st.draw(&mut s);
     assert_eq!(st.vmax, 0);
     assert!(!st.on_keys(b"\x1b[1;2B"));
+}
+
+#[test]
+fn battery_only_host_renders_power_graph_box_on_battery_and_ac() {
+    let cfg = Config::default();
+    let mut st = State::new(&cfg);
+    st.build = crate::sys::Build { dev: false, label: "", bar: "", ..crate::sys::BUILD };
+    st.prefill_ns = 100_000_000;
+    st.hosts.push(Host { name: "local".into(), addr: "/nonexistent".into(), token: String::new() });
+    st.dir.set_all(
+        [("cpu", 1), ("mem.total", 1), ("mem.used", 1), ("mem.avail", 1), ("q0.u", 1), ("q0.t", 1), ("batt.w", 10), ("batt", 1), ("ac", 1), ("batt.min", 1)]
+            .into_iter(),
+    );
+    st.dir.vals = vec![12, 16000, 4000, 12000, 5, 35, -68, 95, 0, 600];
+    st.info.set(
+        b"host=lin-zenbook\nos=linux\ncpu=Qualcomm Oryon-2\ncores=18\ngpu.q0=Qualcomm Adreno\nboot=1700000000\nprice_per_kwh=0.55\ncurrency=$\nbaseline_watts=30\npsu_efficiency=0.9\n",
+    );
+    st.tracks.sync(&st.dir.names);
+    for _ in 0..120 {
+        st.h_watts.push(Some(6.8));
+    }
+    st.have_data = true;
+    st.hist_upto = Some(sys::now());
+    assert!(st.has_power());
+
+    let mut s = Screen::default();
+    s.resize(160, 44);
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let out = screen_lines(&s).join("\n");
+    assert!(out.contains("⁵power"), "power box missing:\n{out}");
+    assert!(out.contains("6.8W total · battery"), "battery total missing:\n{out}");
+    assert!(out.contains("at 6.8W") && !out.contains("wall est."), "cost line should not add desktop baseline:\n{out}");
+    assert!(st.graphs.items.iter().any(|z| z.kind == GraphKind::Power), "power graph zone missing");
+
+    // On AC charging without calibration: shows +24W in the corner, "+24W · charging" + Charge bar.
+    st.dir.vals[6] = 245; // +24.5W charging
+    st.dir.vals[8] = 1; // ac=1
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let out_ac = screen_lines(&s).join("\n");
+    assert!(out_ac.contains("↯+24W") && out_ac.contains("+24W · charging") && out_ac.contains("Charge"), "AC charging view:\n{out_ac}");
+
+    // On AC with self-calibrated power_est in INFO: shows ≈ estimated watts in corner & power box + Charge bar.
+    let cur = st.info.as_str().to_string();
+    st.info.set(format!("{cur}power_est=4.5,40.0\n").as_bytes());
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let out_est = screen_lines(&s).join("\n");
+    // cpu=12% -> 4.5 + 40*0.12 = 9.3W
+    assert!(out_est.contains("↯≈9.3W") && out_est.contains("≈9.3W total · est. from battery") && out_est.contains("Charge"), "AC estimated view:\n{out_est}");
+}
+
+#[test]
+fn heterogeneous_cores_label_e_p_s_and_summarize_clusters() {
+    let cfg = Config::default();
+    let mut st = State::new(&cfg);
+    st.build = crate::sys::Build { dev: false, label: "", bar: "", ..crate::sys::BUILD };
+    st.prefill_ns = 100_000_000;
+    st.hosts.push(Host { name: "local".into(), addr: "/nonexistent".into(), token: String::new() });
+    let mut names: Vec<String> = ["cpu", "cpu.e", "cpu.p", "cpu.s", "mem.total", "mem.used", "mem.avail"].into_iter().map(String::from).collect();
+    names.extend((0..10).map(|i| format!("c.{i}")));
+    st.dir.set_all(names.iter().map(|n| (n.as_str(), 1)));
+    // cpu=25, E=12, P=30, S=75, mem=16G/4G/12G, c.0..9 (c.8 = S0 is busiest at 80%)
+    st.dir.vals = vec![25, 12, 30, 75, 16000, 4000, 12000, 10, 14, 11, 13, 25, 35, 28, 32, 80, 70];
+    st.info.set(b"host=tri\nos=linux\ncpu=TriCluster\ncores=10\ncores.types=EEEEPPPPSS\nboot=1700000000\n");
+    st.tracks.sync(&st.dir.names);
+    st.have_data = true;
+    st.hist_upto = Some(sys::now());
+
+    // Per-core labels: E0..E3, P4..P7, S8..S9.
+    let got: Vec<String> = (0..10).map(|i| cpu::core_label(&st, i).to_string()).collect();
+    assert_eq!(got, ["E0", "E1", "E2", "E3", "P4", "P5", "P6", "P7", "S8", "S9"]);
+
+    let mut s = Screen::default();
+    s.resize(160, 40);
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let out = screen_lines(&s).join("\n");
+    assert!(out.contains("E0") && out.contains("P4") && out.contains("S8") && out.contains("S9"), "missing E/P/S labels:\n{out}");
+    assert!(out.contains("E 12% S 75% P 30% · max S8 80%"), "missing E/P/S summary:\n{out}");
+
+    // Narrow compact view draws both E|P and P|S cluster breaks with tier tags.
+    s.resize(80, 40);
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let narrow = screen_lines(&s).join("\n");
+    assert!(narrow.contains("E 10 14 11 13 │ P 25 35 28 32 │ S 80 70"), "missing dual cluster breaks:\n{narrow}");
+
+    // Non-contiguous cores.types (P-first Intel hybrid): P0..P3 then E4..E7.
+    st.info.set(b"host=intel\nos=linux\ncpu=Hybrid\ncores=8\ncores.types=PPPPEEEE\nboot=1700000000\n");
+    let intel: Vec<String> = (0..8).map(|i| cpu::core_label(&st, i).to_string()).collect();
+    assert_eq!(intel, ["P0", "P1", "P2", "P3", "E4", "E5", "E6", "E7"]);
 }
 
 #[test]
@@ -3109,4 +3205,62 @@ fn hybrid_core_labels_support_ep_eps_and_p_first_layouts() {
     bad.info.set(b"os=linux\nhost=bad\ncpu=Test\ncores=8\ncores.e=1e30\ncores.p=1e30\ncores.s=1\n");
     assert_eq!(cpu::core_kind(&bad, 0, 8), 'C');
     assert_eq!(cpu::core_kind(&bad, 7, 8), 'C');
+}
+
+#[test]
+fn npu_row_renders_temp_and_zoom_when_present() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    let mut names = st.dir.names.clone();
+    let mut vals = st.dir.vals.clone();
+    let mut scales = st.dir.scales.clone();
+    for (k, v, sc) in [("npu.u", 27, 1), ("npu.mem", 512, 1), ("npu.memt", 8192, 1), ("t.npu", 36, 1), ("p.npu", 12, 10)] {
+        names.push(k.into());
+        vals.push(v);
+        scales.push(sc);
+    }
+    st.dir.set_all(names.iter().zip(scales.iter()).map(|(n, &s)| (n.as_str(), s)));
+    st.dir.vals = vals;
+    st.tracks.sync(&st.dir.names);
+    let dir = &st.dir;
+    st.tracks.push(&|n| dir.get(n));
+    let cur = st.info.as_str().to_string();
+    st.info.set(format!("{cur}npu=Qualcomm Hexagon\n").as_bytes());
+
+    let mut s = Screen::default();
+    s.resize(160, 42);
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let txt = screen_lines(&s).join("\n");
+    assert!(txt.contains("NPU") && txt.contains("27%") && txt.contains("36°C"), "expected NPU util and temp:\n{txt}");
+
+    // Hovering the NPU utilization sparkline renders a tooltip with the NPU %.
+    let nz = st.graphs.items.iter().copied().find(|z| z.kind == GraphKind::NpuUtilSpark).expect("missing NpuUtilSpark zone");
+    assert!(st.on_keys(format!("\x1b[<35;{};{}M", nz.x + nz.w, nz.y + 1).as_bytes()));
+    s.clipped = 0;
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let hov = screen_lines(&s).join("\n");
+    assert!(hov.contains("┆ ") && hov.contains("NPU 27%"), "expected NPU hover tooltip:\n{hov}");
+
+    // Zoomed mode reads NPU history buckets rather than live dir value.
+    let ti = st.tracks.find("npu.u").unwrap();
+    st.tracks.z[ti] = vec![64.0; 10];
+    st.z.start = 1_700_000_000;
+    st.z.end = 1_700_000_600;
+    st.z.n = 10;
+    st.mode = Mode::H1;
+    st.hover = None;
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let zoomed = screen_lines(&s).join("\n");
+    assert!(zoomed.contains("64%"), "expected zoomed NPU %:\n{zoomed}");
+
+    // Narrow layout also renders cleanly with zero clipping.
+    st.mode = Mode::Live;
+    s.resize(80, 40);
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let narrow = screen_lines(&s).join("\n");
+    assert!(narrow.contains("27%"), "expected NPU util in narrow layout:\n{narrow}");
 }

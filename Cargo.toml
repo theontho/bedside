@@ -56,14 +56,17 @@ include = ["/build.rs", "/src/**/*.rs", "/src/**/*.toml", "/tests/**/*.rs", "/te
 name = "bedside"
 path = "src/main.rs"
 
-# Linux: reads the root-only RAPL counters for the daemon, given
-# cap_dac_read_search (INSTALL.md, "CPU power on Linux")
+# Linux Tier-1 helper: reads root-only sysfs/debugfs counters (RAPL /
+# amd_energy CPU power, Qualcomm CDSP NPU residency and msm GEM memory),
+# opens fixed read-only fds at startup and immediately drops all capabilities
+# (cap_dac_read_search=ep; INSTALL.md, "Linux privileged helpers (two-tier model)")
 [[bin]]
-name = "bedside-rapl"
-path = "src/bin/bedside-rapl.rs"
+name = "bedside-read"
+path = "src/bin/bedside-read.rs"
 
-# Linux: optional helper for root-only NVMe/SATA SMART health logs, given
-# cap_dac_read_search,cap_sys_rawio,cap_sys_admin (INSTALL.md, "Disk SMART health on Linux (optional)")
+# Linux Tier-2 helper: optional helper for root-only NVMe/SATA SMART health
+# ioctls, given cap_dac_read_search,cap_sys_rawio,cap_sys_admin=ep
+# (INSTALL.md, "Linux privileged helpers (two-tier model)")
 [[bin]]
 name = "bedside-smart"
 path = "src/bin/bedside-smart.rs"

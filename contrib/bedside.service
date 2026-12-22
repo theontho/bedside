@@ -2,7 +2,7 @@
 Description=bedside system stats daemon
 
 # No NoNewPrivileges= here, nor the sandbox settings that imply it: it would
-# take away the file capability bedside-rapl reads the CPU's energy with.
+# take away the file capabilities bedside-read and bedside-smart use.
 [Service]
 ExecStart=%h/.local/bin/bedside daemon
 Restart=always

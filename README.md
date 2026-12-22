@@ -88,10 +88,11 @@ names for screenshots and `q` quits. Set `price_per_kwh` in
 
 ### Platforms
 
-- **Linux**: per-core CPU, PSI pressure, RAPL/`amd_energy` power (directly
-  or via `bedside-rapl`), NVIDIA (NVML), AMD (`gpu_metrics`), Intel
-  (`i915`/`xe`), Jetson and Raspberry Pi V3D GPUs, ZFS ARC, every `hwmon`
-  sensor, and cgroup v2 container CPU/memory quota awareness.
+- **Linux**: per-core CPU (with E/P/S tiers), PSI pressure, RAPL/`amd_energy`
+  power and Qualcomm Hexagon NPU/Adreno debugfs (directly or via `bedside-read`),
+  NVIDIA (NVML), AMD (`gpu_metrics`), Intel (`i915`/`xe`), Qualcomm Adreno,
+  Jetson and Raspberry Pi V3D GPUs, ZFS ARC, every `hwmon` sensor, NVMe/SATA
+  SMART (via `bedside-smart`), and cgroup v2 container CPU/memory quota awareness.
 - **macOS** (no sudo): Apple Silicon E/P clusters, IOReport power and DVFS
   clocks, SMC whole-system and display watts, AGX unified GPU memory,
   Intel/AMD GPU support (`IOAccelerator`), unprivileged CoreWLAN Wi-Fi PHY

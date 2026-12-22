@@ -78,6 +78,7 @@ fn core_summary_inner(st: &State, nc: usize, max_w: Option<usize>) -> crate::tui
         (Some(e), Some(p), Some(su)) => sf!(48, "E {e:.0}% S {su:.0}% P {p:.0}% · "),
         (None, Some(p), Some(su)) => sf!(48, "S {su:.0}% P {p:.0}% · "),
         (Some(e), Some(p), None) => sf!(48, "E {e:.0}% P {p:.0}% · "),
+        (Some(e), None, Some(su)) => sf!(48, "E {e:.0}% S {su:.0}% · "),
         _ => sf!(48, ""),
     };
     if let Some(mx) = d.get("cpu.max") {
@@ -219,7 +220,7 @@ struct CpuPanelLayout {
 fn cpu_panel_layout(st: &State, cx: &Ctx, in_r: Rect, nc: usize, gr: &[GpuRow], has_load: bool, has_npu: bool) -> CpuPanelLayout {
     let d = &st.dir;
     let ng = gr.len();
-    let lw = ulen(&sf!(8, "C{}", nc.saturating_sub(1))).max(3);
+    let lw = (0..nc).map(|i| ulen(&core_label(st, i))).max().unwrap_or(2).max(3);
     // the GPU detail line is optional: only when the cores still fit in two
     // columns with it
     let base_rows = 1 + ng + usize::from(has_load) + usize::from(has_npu);
@@ -322,8 +323,8 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
     let nc = count_cores(st);
     let mut gr = if with_gpu { gpu_rows(st) } else { Vec::new() };
     let ng = gr.len();
-    let has_load = d.has("load1");
     let has_npu = d.has("npu.u");
+    let has_load = d.has("load1");
     let panel = (!narrow).then(|| cpu_panel_layout(st, cx, in_.r, nc, &gr, has_load, has_npu));
     let graph_w = panel.as_ref().map_or(in_.r.w, |p| p.graph_w);
     // top border: host (and cache age), clock, then from the right the
@@ -383,9 +384,7 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
                 }
             }
         }
-        let pw = st.power(&|n| d.get(n));
-        if let Some(w) = pw.total {
-            let tx = sf!(24, "↯{}", watts_est_str(w, pw.estimated));
+        if let Some(tx) = crate::tui::power_badge(&st.power(&|n| d.get(n))) {
             // power does not squeeze the host name (only the battery may)
             if end > hx + host_w + ulen(&tx) + 3 {
                 end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(&tx, cx.warn_st())], false));
@@ -531,7 +530,7 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
             if c > 0 {
                 pin.put(s, x0 - 1, y + row, '│', cx.div_st());
             }
-            core_entry(st, s, r, pin.sub(x0, y + row, ew, 1), i, lw, gw, temp_on, hover_left_keep, hits, graphs);
+            core_entry(st, s, r, pin.sub(x0, y + row, ew, 1), nc, i, lw, gw, temp_on, hover_left_keep, hits, graphs);
         }
         y += core_rows;
     }
@@ -558,21 +557,27 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
     }
 }
 
-/// "NPU ■■■  12% ⣀⣤ 474M/7.8G 1.2W": utilization, sparkline, memory, power.
+/// "NPU ■■■  12% ⣀⣤ 474M/7.8G 36°C 1.2W": utilization, sparkline, memory, temp, power.
 fn npu_line(st: &State, s: &mut Screen, g: Reg, lw: usize, target: HoverTarget, hits: Option<&mut Hits>, graphs: &mut GraphZones) {
     let cx = g.cx;
     let d = &st.dir;
     let w = g.r.w;
-    let util = d.get("npu.u");
+    let util = if st.zoomed() {
+        st.tracks.find("npu.u").and_then(|ti| crate::tui::last_z(&st.tracks.z[ti][..st.z.n.min(st.tracks.z[ti].len())])).or_else(|| d.get("npu.u"))
+    } else {
+        d.get("npu.u")
+    };
     let mem = match (d.get("npu.mem"), d.get("npu.memt")) {
         (Some(u), Some(tt)) if tt > 0.0 => sf!(32, "{}/{}", cx.mib(u), cx.mib(tt)),
         _ => sf!(32, ""),
     };
+    let temp = d.get("t.npu");
+    let ttxt = temp.map_or(sf!(16, ""), |c| cx.temp(c));
     let watts = d.get("p.npu").filter(|&v| v > 0.05).map_or(sf!(16, ""), watts_str);
     let lw = lw.max(4).min(w.saturating_sub(5).max(4));
-    let mut lens = [6usize, ulen(&mem), ulen(&watts)];
+    let mut lens = [6usize, ulen(&mem), ulen(&ttxt), ulen(&watts)];
     let mut right = 5 + lens.iter().filter(|&&l| l > 0).map(|l| 1 + l).sum::<usize>();
-    for k in [2, 1, 0] {
+    for k in [3, 2, 1, 0] {
         if lw + 8 + right <= w {
             break;
         }
@@ -609,6 +614,10 @@ fn npu_line(st: &State, s: &mut Screen, g: Reg, lw: usize, target: HoverTarget, 
         x += g.text(s, x, 0, &mem, PLAIN);
     }
     if lens[2] > 0 && x + 1 + lens[2] <= w {
+        x += 1;
+        x += g.text(s, x, 0, &ttxt, cx.temp_style(temp.unwrap_or(0.0)));
+    }
+    if lens[3] > 0 && x + 1 + lens[3] <= w {
         g.text(s, x + 1, 0, &watts, PLAIN);
     }
 }
@@ -1146,6 +1155,7 @@ fn core_entry(
     s: &mut Screen,
     box_r: Rect,
     g: Reg,
+    _nc: usize,
     i: usize,
     lw: usize,
     gw: usize,

@@ -1,15 +1,18 @@
 //! Linux sampler: /proc and /sys through files kept open and re-read with
-//! pread, NVML through dlopen, RAPL directly or through the bedside-rapl
-//! helper. No process is spawned per sample.
+//! pread, NVML through dlopen, and root-only sysfs/debugfs counters directly
+//! or through the Tier-1 bedside-read helper. No process is spawned per sample.
 use super::cgroup::{self, ContainerCgroup};
 use super::fs::Fs;
 use super::netif;
+use super::nl80211::Nl80211;
 use super::nvml::{self, Nvml};
 use super::parse::{self, CpuTicks, DiskCounters};
+use super::qcom::{Mode as QcomMode, QcomDebug};
 use super::rapl::{Mode, Rapl};
 use super::rpi_power::{self, PeriphState, Pi4Model, client as vcio};
 use super::vcio_raw::VcioReading;
 use super::{Prof, clean_cpu_name};
+use crate::procgpu::{MsmGpuSample, MsmGpuScan};
 use crate::sensors::{self, Hwmon};
 use crate::series::{Registry, Sample};
 use crate::sys;
@@ -52,6 +55,7 @@ struct DiskState {
 struct NetState {
     name: String,
     kind: &'static str,
+    ifindex: Option<u32>,
     ids: [u32; 4], // rx tx rxtot txtot
     prev: Option<[u64; 2]>,
     /// packets, errors and drops (`parse::NET_DETAIL`) of a physical NIC,
@@ -349,26 +353,348 @@ fn sample_intel_gpu(g: &mut IntelGpuState, s: &mut Sample, dt: f64) {
     }
 }
 
-/// Wi-Fi signal and noise of the first associated wireless interface
-/// (wifi.rssi / wifi.noise, as macOS reports them through its helper),
-/// refreshed on `slow_tick` (10 s) and held in between; cleared if Wi-Fi
-/// disappears on a refresh.
-fn sample_wifi(w: &mut WifiState, reg: &mut Registry, s: &mut Sample, slow_tick: bool) {
+/// Wi-Fi signal, noise, and link rate of the first associated wireless
+/// interface (`wifi.rssi`, `wifi.noise`, `wifi.rate`), refreshed on
+/// `slow_tick` (10 s) and held in between; cleared if Wi-Fi disappears on a
+/// refresh. Prefers unprivileged `nl80211` (which also reports `wifi.rate`
+/// and works on drivers without WEXT such as `ath12k`), falling back to
+/// `/proc/net/wireless` for signal and noise.
+fn sample_wifi(w: &mut WifiState, wifi_ifaces: &[u32], reg: &mut Registry, s: &mut Sample, slow_tick: bool) {
     if slow_tick {
-        let mut b = [0u8; 1024];
-        w.last = read_text_one(&w.file, &mut b).and_then(parse::parse_wireless).map(|(_, level, noise)| {
-            if w.ids.is_none() {
-                w.ids = Some([reg.add("wifi.rssi", 1), reg.add("wifi.noise", 1)]);
+        let mut nl_phy = None;
+        if !wifi_ifaces.is_empty() {
+            if !w.nl_tried {
+                w.nl_tried = true;
+                w.nl = Nl80211::open();
             }
-            (level.round() as i64, noise.map(|n| n.round() as i64))
-        });
+            if let Some(nl) = &mut w.nl {
+                for &ifindex in wifi_ifaces {
+                    if let Some(phy) = nl.query_station(ifindex) {
+                        nl_phy = Some(phy);
+                        break;
+                    }
+                }
+            }
+        }
+        let mut b = [0u8; 1024];
+        let proc_w = read_text_one(&w.file, &mut b).and_then(parse::parse_wireless);
+        let rssi = nl_phy.and_then(|p| p.rssi_dbm.map(i64::from)).or_else(|| proc_w.map(|(_, l, _)| l.round() as i64));
+        let noise = proc_w.and_then(|(_, _, n)| n.map(|v| v.round() as i64));
+        let rate = nl_phy.and_then(|p| p.rate_mbps);
+        if (rssi.is_some() || noise.is_some()) && w.ids.is_none() {
+            w.ids = Some([reg.add("wifi.rssi", 1), reg.add("wifi.noise", 1)]);
+        }
+        if rate.is_some() && w.rate_id.is_none() {
+            w.rate_id = Some(reg.add("wifi.rate", 10));
+        }
+        w.last = (rssi.is_some() || noise.is_some() || rate.is_some()).then_some((rssi, noise, rate));
     }
-    if let (Some(ids), Some((level, noise))) = (w.ids, w.last) {
-        s.set(ids[0], level);
-        if let Some(n) = noise {
-            s.set(ids[1], n);
+    if let Some((rssi, noise, rate)) = w.last {
+        if let Some(ids) = w.ids {
+            if let Some(v) = rssi {
+                s.set(ids[0], v);
+            }
+            if let Some(n) = noise {
+                s.set(ids[1], n);
+            }
+        }
+        if let (Some(id), Some(r)) = (w.rate_id, rate) {
+            s.set_f(id, 10, r);
         }
     }
+}
+
+/// Discovered sysfs paths for a Qualcomm Adreno GPU under `/sys/class/devfreq`.
+#[derive(Debug, PartialEq, Eq)]
+struct AdrenoPaths {
+    name: &'static str,
+    cur_freq: std::path::PathBuf,
+    active_ms: std::path::PathBuf,
+    suspended_ms: std::path::PathBuf,
+    runtime_status: std::path::PathBuf,
+}
+
+/// Discover Qualcomm Adreno GPUs exposed via devfreq (`device/driver` -> `adreno`).
+fn discover_adreno_in(devfreq_root: &Path) -> Vec<AdrenoPaths> {
+    let mut names = sys::list_dir(devfreq_root);
+    names.sort_unstable();
+    let mut out = Vec::new();
+    for name in names {
+        let base = devfreq_root.join(&name);
+        let drv = std::fs::read_link(base.join("device/driver")).ok();
+        if drv.as_ref().and_then(|p| p.file_name()).and_then(|s| s.to_str()) != Some("adreno") {
+            continue;
+        }
+        let model = std::fs::read(base.join("device/of_node/compatible")).ok().map_or("Qualcomm Adreno", |b| parse::qcom_adreno_name(&b));
+        out.push(AdrenoPaths {
+            name: model,
+            cur_freq: base.join("cur_freq"),
+            active_ms: base.join("device/power/runtime_active_time"),
+            suspended_ms: base.join("device/power/runtime_suspended_time"),
+            runtime_status: base.join("device/power/runtime_status"),
+        });
+    }
+    out
+}
+
+/// Discover Qualcomm Hexagon Compute DSP (NPU) `state` sysfs file under `/sys/class/remoteproc`.
+fn discover_qcom_cdsp_state(remoteproc_root: &Path) -> Option<std::path::PathBuf> {
+    let mut entries = sys::list_dir(remoteproc_root);
+    entries.sort_unstable();
+    for name in entries {
+        let base = remoteproc_root.join(&name);
+        if sys::read_small(base.join("name")).as_deref() == Some("cdsp") {
+            let st = base.join("state");
+            if st.exists() {
+                return Some(st);
+            }
+        }
+    }
+    None
+}
+
+struct AdrenoState {
+    idx: usize,
+    name: &'static str,
+    cur_freq: Option<File>,
+    active_ms: Option<File>,
+    suspended_ms: Option<File>,
+    runtime_status: Option<File>,
+    prev_pm: Option<(u64, u64)>,
+    id_u: Option<u32>,
+    id_mem: Option<u32>,
+    id_memt: Option<u32>,
+    id_sm: Option<u32>,
+    id_t: Option<u32>,
+}
+
+fn open_adreno_gpu(p: &AdrenoPaths, idx: usize, has_temp: bool, reg: &mut Registry) -> Option<AdrenoState> {
+    let cur_freq = open(&p.cur_freq);
+    let active_ms = open(&p.active_ms);
+    let suspended_ms = open(&p.suspended_ms);
+    let runtime_status = open(&p.runtime_status);
+    let has_pm = active_ms.is_some() && suspended_ms.is_some();
+    if !has_pm && cur_freq.is_none() && !has_temp {
+        return None;
+    }
+    let id_u = (has_pm || idx == 0).then(|| reg.add(&format!("q{idx}.u"), 1));
+    let id_mem = (idx == 0).then(|| reg.add(&format!("q{idx}.mem"), 1));
+    let id_memt = (idx == 0).then(|| reg.add(&format!("q{idx}.memt"), 1));
+    let id_sm = cur_freq.is_some().then(|| reg.add(&format!("q{idx}.sm"), 1));
+    let id_t = has_temp.then(|| reg.add(&format!("q{idx}.t"), 1));
+    Some(AdrenoState { idx, name: p.name, cur_freq, active_ms, suspended_ms, runtime_status, prev_pm: None, id_u, id_mem, id_memt, id_sm, id_t })
+}
+
+/// Active residency % from consecutive `(runtime_active_time, runtime_suspended_time)` ms pairs.
+fn adreno_busy_pct(prev: (u64, u64), cur: (u64, u64)) -> Option<i64> {
+    if cur.0 < prev.0 || cur.1 < prev.1 {
+        return None;
+    }
+    let d_act = cur.0 - prev.0;
+    let d_susp = cur.1 - prev.1;
+    let total = d_act.saturating_add(d_susp);
+    if total == 0 {
+        return None;
+    }
+    Some(((d_act.saturating_mul(100).saturating_add(total / 2)) / total).min(100) as i64)
+}
+
+/// Maximum plausible temperature (°C) across a group of thermal zone files.
+fn max_temp(files: &[File]) -> Option<i64> {
+    files.iter().filter_map(read_temp).filter(|&t| t > -40 && t < 200 && t != 0).max()
+}
+
+fn sample_adreno_gpu(g: &mut AdrenoState, temps: &[File], msm: Option<MsmGpuSample>, gem_res_bytes: Option<u64>, host_mem_bytes: u64, s: &mut Sample) {
+    if let Some(id) = g.id_u {
+        // Keep runtime-PM baseline warm even when `msm` fdinfo supplies real GPU busy %.
+        let pm_pct = if let (Some(act), Some(susp)) = (g.active_ms.as_ref().and_then(read_u64), g.suspended_ms.as_ref().and_then(read_u64)) {
+            let pct = g.prev_pm.and_then(|prev| adreno_busy_pct(prev, (act, susp)));
+            g.prev_pm = Some((act, susp));
+            pct
+        } else {
+            g.prev_pm = None;
+            None
+        };
+        if let Some(u) = msm.and_then(|m| m.util_pct) {
+            s.set(id, u.round() as i64);
+        } else if msm.is_none_or(|m| m.clients == 0)
+            && let Some(pct) = pm_pct
+        {
+            s.set(id, pct);
+        }
+    }
+    if let (Some(id), Some(bytes)) = (g.id_mem, gem_res_bytes.or_else(|| msm.and_then(|m| m.mem_bytes))) {
+        s.set(id, (bytes >> 20) as i64);
+    }
+    if let Some(id) = g.id_memt
+        && host_mem_bytes > 0
+    {
+        s.set(id, ((host_mem_bytes / 2) >> 20) as i64);
+    }
+    if let Some(id) = g.id_sm {
+        let suspended = g.runtime_status.as_ref().is_some_and(|f| {
+            let mut b = [0u8; 32];
+            pread_one(f, &mut b).is_some_and(|raw| text(raw).trim() == "suspended")
+        });
+        if suspended {
+            s.set(id, 0);
+        } else if let Some(hz) = g.cur_freq.as_ref().and_then(read_u64) {
+            s.set(id, ((hz.saturating_add(500_000)) / 1_000_000).min(i64::MAX as u64) as i64);
+        }
+    }
+    if let (Some(id), Some(t)) = (g.id_t, max_temp(temps)) {
+        s.set(id, t);
+    }
+}
+
+/// Per-core tier (`b'E'` efficiency, `b'P'` performance, `b'S'` super/prime)
+/// detected from Linux `/sys/devices/system/cpu/cpuN/{cpu_capacity,cpufreq/cpuinfo_max_freq}`.
+/// Returns an empty `Vec` for homogeneous CPUs (all cores in one tier).
+fn detect_core_tiers_in(cpu_root: &Path) -> Vec<u8> {
+    let mut cpus = parse::cpu_numbers(&sys::list_dir(cpu_root));
+    cpus.sort_unstable();
+    let Some(&max_cpu) = cpus.last() else { return Vec::new() };
+    let nc = max_cpu + 1;
+    if !(2..=parse::MAX_CPUS).contains(&nc) {
+        return Vec::new();
+    }
+    let read_metric = |subpath: &str| -> Option<Vec<u64>> {
+        let mut vals = vec![0u64; nc];
+        for &c in &cpus {
+            let v = sys::read_small(cpu_root.join(format!("cpu{c}/{subpath}"))).and_then(|s| parse::parse_u64(&s))?;
+            if v == 0 {
+                return None;
+            }
+            vals[c] = v;
+        }
+        // Only trust when every logical slot 0..nc has a positive metric.
+        vals.iter().all(|&v| v > 0).then_some(vals)
+    };
+    let vals = read_metric("cpu_capacity").or_else(|| read_metric("cpufreq/cpuinfo_max_freq"));
+    let Some(vals) = vals else { return Vec::new() };
+
+    // Cluster distinct sorted values into tiers (merge values within 5% of a tier anchor).
+    let mut sorted = vals.clone();
+    sorted.sort_unstable();
+    let mut anchors: Vec<u64> = Vec::new();
+    for v in sorted {
+        if anchors.last().is_none_or(|&a| v.saturating_sub(a) * 20 > a) {
+            anchors.push(v);
+        }
+    }
+    if anchors.len() < 2 {
+        return Vec::new();
+    }
+    let tier_of = |v: u64| -> usize { anchors.iter().enumerate().min_by_key(|(_, a)| v.abs_diff(**a)).map_or(0, |(idx, _)| idx) };
+    let last = anchors.len() - 1;
+    vals.into_iter()
+        .map(|v| {
+            let t = tier_of(v);
+            if anchors.len() == 2 {
+                if t == 0 { b'E' } else { b'P' }
+            } else if t == 0 {
+                b'E'
+            } else if t == last {
+                b'S'
+            } else {
+                b'P'
+            }
+        })
+        .collect()
+}
+
+/// Format Linux heterogeneous core topology lines for `INFO`:
+/// emits `cores.e=<n>` when 2-tier efficiency cores form a leading prefix (for
+/// older clients) and always emits `cores.types=<E|P|S>...` so any layout
+/// (2-tier, 3-tier E/P/S, or P-first Intel hybrid) labels every logical CPU.
+fn write_core_tiers_info(tiers: &[u8], out: &mut String) {
+    use std::fmt::Write as _;
+    if tiers.is_empty() {
+        return;
+    }
+    let n_e = tiers.iter().filter(|&&t| t == b'E').count();
+    let n_s = tiers.iter().filter(|&&t| t == b'S').count();
+    if n_e > 0 && n_s == 0 && n_e < tiers.len() && tiers[..n_e].iter().all(|&t| t == b'E') {
+        let _ = writeln!(out, "cores.e={n_e}");
+    }
+    if let Ok(types) = std::str::from_utf8(tiers) {
+        let _ = writeln!(out, "cores.types={types}");
+    }
+}
+
+/// Build `(cluster_id, core_id) -> "E-core 0" / "P-core 4" / "S-core 0"` for
+/// naming Qualcomm per-core thermal zones cleanly in the sensors panel.
+fn build_qcom_core_labels(cpu_root: &Path, tiers: &[u8]) -> std::collections::HashMap<(u64, u64), String> {
+    let mut out = std::collections::HashMap::new();
+    let mut cpus = parse::cpu_numbers(&sys::list_dir(cpu_root));
+    cpus.sort_unstable();
+    let (mut ne, mut np, mut ns) = (0usize, 0usize, 0usize);
+    for cpu in cpus {
+        let label = match tiers.get(cpu).copied() {
+            Some(b'E') => {
+                let s = format!("E-core {ne}");
+                ne += 1;
+                s
+            }
+            Some(b'P') => {
+                let s = format!("P-core {np}");
+                np += 1;
+                s
+            }
+            Some(b'S') => {
+                let s = format!("S-core {ns}");
+                ns += 1;
+                s
+            }
+            _ => format!("CPU Core {cpu}"),
+        };
+        let topo = |f: &str| sys::read_small(cpu_root.join(format!("cpu{cpu}/topology/{f}"))).and_then(|s| parse::parse_u64(&s));
+        let Some(core) = topo("core_id") else { continue };
+        let cluster = topo("cluster_id").filter(|&c| c < 65535).or_else(|| topo("physical_package_id")).unwrap_or(0);
+        out.entry((cluster, core)).or_insert(label);
+    }
+    out
+}
+
+/// Human-readable label for a logical CPU in the frequency sensor list
+/// (`E-core 0`, `P-core 0`, `S-core 0`, or `CPU 0` when homogeneous).
+fn cpu_freq_label(tiers: &[u8], cpu: usize) -> String {
+    match tiers.get(cpu).copied() {
+        Some(k @ (b'E' | b'P' | b'S')) => {
+            let idx = tiers[..cpu].iter().filter(|&&t| t == k).count();
+            format!("{}-core {idx}", k as char)
+        }
+        _ => format!("CPU {cpu}"),
+    }
+}
+
+/// Map Qualcomm `cpu_<cluster>_<core>[_<sensor>]_thermal` entries onto logical
+/// CPU indices using `/sys/devices/system/cpu/cpuN/topology/{cluster_id,core_id}`.
+fn build_qcom_core_map(cpu_root: &Path, cpu_multi: &[(String, String)]) -> Vec<(usize, Vec<String>)> {
+    let mut cpus: Vec<(usize, u64, u64)> = parse::cpu_numbers(&sys::list_dir(cpu_root))
+        .into_iter()
+        .filter_map(|cpu| {
+            let topo = |f: &str| sys::read_small(cpu_root.join(format!("cpu{cpu}/topology/{f}"))).and_then(|s| parse::parse_u64(&s));
+            let core = topo("core_id")?;
+            let cluster = topo("cluster_id").filter(|&c| c < 65535).or_else(|| topo("physical_package_id")).unwrap_or(0);
+            Some((cpu, cluster, core))
+        })
+        .collect();
+    cpus.sort_unstable_by_key(|&(cpu, _, _)| cpu);
+    let mut out = Vec::new();
+    for (cpu, cluster, core) in cpus {
+        let paths: Vec<String> = cpu_multi
+            .iter()
+            .filter_map(|(name, path)| {
+                let (c, k) = sensors::parse_qcom_cpu_core_sensor(name)?;
+                (c == cluster && k == core).then(|| path.clone())
+            })
+            .collect();
+        if !paths.is_empty() {
+            out.push((cpu, paths));
+        }
+    }
+    out
 }
 
 /// Extract rounded GPU temperature (°C) and busy percentage (0..=100) from an
@@ -498,6 +824,9 @@ struct Ids {
     rapl_core: Option<u32>,
     rapl_dram: Option<u32>,
     rapl_psys: Option<u32>,
+    cpu_e: Option<u32>,
+    cpu_p: Option<u32>,
+    cpu_s: Option<u32>,
     procs: u32,
 }
 
@@ -551,6 +880,8 @@ pub struct Linux {
     tcp_prev: Option<parse::TcpCounters>,
     cores_prev: Vec<CpuTicks>,
     cores_cur: Vec<CpuTicks>,
+    /// Per-core tier (`b'E'`, `b'P'`, `b'S'`) when heterogeneous, empty when homogeneous.
+    core_tiers: Vec<u8>,
     ncores: usize,
     total_prev: Option<CpuTicks>,
     forks_prev: Option<u64>,
@@ -576,6 +907,26 @@ pub struct Linux {
     amd_known: Vec<String>,
     intel: Vec<IntelGpuState>,
     intel_known: Vec<String>,
+    /// Qualcomm Adreno GPUs discovered via `/sys/class/devfreq` (`qN.*`)
+    adreno: Vec<AdrenoState>,
+    /// Unprivileged `msm` DRM `fdinfo` scanner for real Adreno GPU busy % and resident memory
+    msm_scan: Option<MsmGpuScan>,
+    /// Optional Tier-1 `bedside-read` helper (or direct debugfs) for Hexagon NPU `cdsp` and global `msm` GEM memory
+    qcom: QcomDebug,
+    /// Qualcomm multi-zone GPU thermal files (maximum -> `q0.t`)
+    adreno_temps: Vec<File>,
+    /// Qualcomm Hexagon NPU (HVX/HMX) thermal files (maximum -> `t.npu`)
+    npu_temps: Vec<File>,
+    npu_temp_id: Option<u32>,
+    /// Qualcomm Hexagon NPU active utilization % (`npu.u`) from `qcom_stats/cdsp`
+    npu_u_id: Option<u32>,
+    /// Qualcomm Hexagon CDSP remoteproc `state` file (for sensors panel + `npu=` info)
+    cdsp_state: Option<File>,
+    /// Qualcomm multi-zone CPU thermal files (maximum -> `t.cpu`)
+    cpu_multi_files: Vec<File>,
+    cpu_multi_id: Option<u32>,
+    /// Qualcomm per-core thermal sensors: `(cpu_idx, t.c.N id, files, last_max)`
+    qcom_core_temps: Vec<(usize, u32, Vec<File>, Option<i64>)>,
     /// this is a container's network namespace
     in_container: bool,
     nv_ids: Vec<[u32; 14]>,
@@ -657,8 +1008,11 @@ pub struct Linux {
 
 struct WifiState {
     file: Option<File>,
+    nl: Option<Nl80211>,
+    nl_tried: bool,
     ids: Option<[u32; 2]>,
-    last: Option<(i64, Option<i64>)>,
+    rate_id: Option<u32>,
+    last: Option<(Option<i64>, Option<i64>, Option<f64>)>,
 }
 
 /// Broadcom V3D `gpu_stats` state with reusable per-queue runtime buffers
@@ -774,6 +1128,7 @@ impl Linux {
             tcp_prev: None,
             cores_prev: Vec::new(),
             cores_cur: Vec::new(),
+            core_tiers: detect_core_tiers_in(Path::new("/sys/devices/system/cpu")),
             ncores: 0,
             total_prev: None,
             forks_prev: None,
@@ -798,6 +1153,17 @@ impl Linux {
             amd_known: Vec::new(),
             intel: Vec::new(),
             intel_known: Vec::new(),
+            adreno: Vec::new(),
+            msm_scan: None,
+            qcom: QcomDebug::new_inactive(),
+            adreno_temps: Vec::new(),
+            npu_temps: Vec::new(),
+            npu_temp_id: None,
+            npu_u_id: None,
+            cdsp_state: discover_qcom_cdsp_state(Path::new("/sys/class/remoteproc")).and_then(open),
+            cpu_multi_files: Vec::new(),
+            cpu_multi_id: None,
+            qcom_core_temps: Vec::new(),
             in_container: false,
             nv_ids: Vec::new(),
             nv_slow: Vec::new(),
@@ -839,7 +1205,7 @@ impl Linux {
             batt_file: None,
             batt_last: None,
             hw_sig: None,
-            wifi: WifiState { file: open("/proc/net/wireless"), ids: None, last: None },
+            wifi: WifiState { file: open("/proc/net/wireless"), nl: None, nl_tried: false, ids: None, rate_id: None, last: None },
             board: None,
             v3d: None,
             uv: None,
@@ -869,6 +1235,13 @@ impl Linux {
             l.pi4_periph = rpi_power::probe_peripherals_in(Path::new("/sys"));
         }
         l.rescan(reg, now_ns);
+        let has_qcom = !l.adreno.is_empty() || l.cdsp_state.is_some() || !l.npu_temps.is_empty();
+        if has_qcom {
+            l.qcom = QcomDebug::new(true, now_ns);
+            if l.qcom.has_cdsp && l.npu_u_id.is_none() {
+                l.npu_u_id = Some(reg.add("npu.u", 1));
+            }
+        }
         l.last_scan = now_ns;
         Ok(l)
     }
@@ -957,6 +1330,15 @@ impl Linux {
         }
         id.cmax = r.add("cpu.max", 10);
         id.cbusy = r.add("cpu.nbusy", 1);
+        if self.core_tiers.contains(&b'E') {
+            id.cpu_e = Some(r.add("cpu.e", 1));
+        }
+        if self.core_tiers.contains(&b'P') {
+            id.cpu_p = Some(r.add("cpu.p", 1));
+        }
+        if self.core_tiers.contains(&b'S') {
+            id.cpu_s = Some(r.add("cpu.s", 1));
+        }
         // kernels without PSI (or with psi=0) get no stall.* series
         if self.f_psi.iter().any(Option::is_some) {
             for (i, n) in ["stall.cpu", "stall.cpu.f", "stall.mem", "stall.mem.f", "stall.io", "stall.io.f"].iter().enumerate() {
@@ -1051,6 +1433,7 @@ impl Linux {
                 t.split('\n')
                     .filter(|l| l.starts_with("model name"))
                     .find_map(|l| l.find(':').map(|c| clean_cpu_name(l[c + 1..].trim_matches(' '))))
+                    .or_else(|| std::fs::read("/proc/device-tree/compatible").ok().and_then(|b| parse::qcom_soc_name(&b).map(str::to_string)))
                     .or_else(|| parse::arm_cpu_name(t))
             })
             .unwrap_or_else(|| "CPU".into());
@@ -1095,6 +1478,15 @@ impl Linux {
             self.scan_intel(reg, &names);
             self.scan_v3d(reg, &names);
         }
+        if self.adreno.is_empty() {
+            self.scan_adreno(reg);
+        } else if hw_changed
+            && !self.adreno_temps.is_empty()
+            && let Some(g) = self.adreno.first_mut()
+            && g.id_t.is_none()
+        {
+            g.id_t = Some(reg.add(&format!("q{}.t", g.idx), 1));
+        }
         #[cfg(target_arch = "aarch64")]
         {
             self.jetson_load = jetson_load(Path::new("/sys/bus/platform/drivers")).and_then(|load| {
@@ -1114,6 +1506,9 @@ impl Linux {
             self.vcio_last = self.vcio.read(now_ns);
         }
         self.sync_pi4_power(reg);
+        if self.qcom.retry(now_ns) && self.qcom.has_cdsp && self.npu_u_id.is_none() {
+            self.npu_u_id = Some(reg.add("npu.u", 1));
+        }
         if let Some(cg) = &mut self.cgroup {
             cg.reopen_missing();
         }
@@ -1151,6 +1546,7 @@ impl Linux {
     /// the Orin inputs give p.module and a battery gives batt.w. The rest of hwmon is read only for the panel.
     fn scan_sensors(&mut self, reg: &mut Registry, hw_changed: bool) {
         if hw_changed {
+            self.hw.set_core_labels(build_qcom_core_labels(Path::new("/sys/devices/system/cpu"), &self.core_tiers));
             self.hw.scan();
             self.module_ids =
                 self.hw.has_orin_power().then(|| ["p.module", "p.module.gpu_soc", "p.module.cpu_cv", "p.module.5v"].map(|name| reg.add(name, 10)));
@@ -1200,11 +1596,11 @@ impl Linux {
         self.hw.refresh_all(sys::mono_ns());
         self.hw.write(out);
         if let Some(cpu) = self.temps.iter().find(|t| t.name == "cpu" && t.path.starts_with("/sys/class/thermal/")) {
-            sensors::write_row(out, "cpu", "cpu-thermal", "C", sval(cpu.id), None);
+            sensors::write_row(out, "cpu", "CPU", "C", sval(cpu.id), None);
         }
         // live only: a series per core would be the largest part of the store
         for (cpu, f) in &self.freq {
-            sensors::write_row(out, "frequency", &format!("cpu{cpu}"), "MHz", read_u64(f).map(|khz| (khz / 1000) as f64), None);
+            sensors::write_row(out, "frequency", &cpu_freq_label(&self.core_tiers, *cpu), "MHz", read_u64(f).map(|khz| (khz / 1000) as f64), None);
         }
         if self.rapl.mode != Mode::None {
             if let Some(id) = self.id.pkg {
@@ -1266,6 +1662,26 @@ impl Linux {
         if let Some(v3d) = &self.v3d {
             sensors::write_row(out, "gpu", "V3D busy", "%", sval(v3d.id), Some(100.0));
         }
+        for g in &self.adreno {
+            if let Some(id) = g.id_u {
+                sensors::write_row(out, "gpu", "Adreno busy", "%", sval(id), Some(100.0));
+            }
+            if let Some(id) = g.id_sm {
+                sensors::write_row(out, "gpu", "Adreno clock", "MHz", sval(id), None);
+            }
+        }
+        if let Some(id) = self.npu_u_id {
+            sensors::write_row(out, "npu", "Hexagon NPU busy", "%", sval(id), Some(100.0));
+        }
+        if let Some(f) = &self.cdsp_state {
+            let mut b = [0u8; 32];
+            if let Some(raw) = pread_one(f, &mut b) {
+                let st = text(raw).trim();
+                if !st.is_empty() {
+                    sensors::write_text(out, "npu", "Hexagon NPU", st);
+                }
+            }
+        }
         self.storage_health.write_sensors(out);
     }
 
@@ -1312,6 +1728,9 @@ impl Linux {
         for name in &names {
             if let Some(n) = self.nets.iter_mut().find(|n| n.name == *name) {
                 n.seen = true;
+                if n.kind == "wifi" {
+                    n.ifindex = sys::read_small(net_root.join(name).join("ifindex")).and_then(|s| s.parse::<u32>().ok());
+                }
                 continue;
             }
             match netif::kind(net_root, name, self.in_container) {
@@ -1345,7 +1764,8 @@ impl Linux {
         }
         let ids = super::net_ids(reg, name);
         let detail = matches!(kind, "ether" | "wifi").then(|| parse::NET_DETAIL.map(|k| reg.add(&format!("n.{name}.{k}"), 100)));
-        self.nets.push(NetState { name: name.to_string(), kind, ids, prev: None, detail, prev_detail: None, seen: true });
+        let ifindex = (kind == "wifi").then(|| sys::read_small(format!("/sys/class/net/{name}/ifindex")).and_then(|s| s.parse::<u32>().ok())).flatten();
+        self.nets.push(NetState { name: name.to_string(), kind, ifindex, ids, prev: None, detail, prev_detail: None, seen: true });
     }
 
     fn scan_temps(&mut self, reg: &mut Registry) {
@@ -1371,6 +1791,30 @@ impl Linux {
         }
         if !sync_temps(&mut self.temps, reg, &found.temps) {
             self.truncate("temperatures", MAX_TEMPS);
+        }
+        self.cpu_multi_files.clear();
+        self.qcom_core_temps.clear();
+        if !found.temps.iter().any(|(name, _)| name == "cpu") && !found.cpu_multi.is_empty() {
+            for (_, path) in &found.cpu_multi {
+                if let Some(f) = open(path) {
+                    self.cpu_multi_files.push(f);
+                }
+            }
+            if !self.cpu_multi_files.is_empty() && self.cpu_multi_id.is_none() {
+                self.cpu_multi_id = Some(reg.add("t.cpu", 1));
+            }
+            for (cpu, paths) in build_qcom_core_map(Path::new("/sys/devices/system/cpu"), &found.cpu_multi) {
+                let files: Vec<File> = paths.iter().filter_map(open).collect();
+                if !files.is_empty() {
+                    let id = reg.add(&format!("t.c.{cpu}"), 1);
+                    self.qcom_core_temps.push((cpu, id, files, None));
+                }
+            }
+        }
+        self.adreno_temps = found.gpu_multi.iter().filter_map(open).collect();
+        self.npu_temps = found.npu_multi.iter().filter_map(open).collect();
+        if !self.npu_temps.is_empty() && self.npu_temp_id.is_none() {
+            self.npu_temp_id = Some(reg.add("t.npu", 1));
         }
     }
 
@@ -1488,6 +1932,22 @@ impl Linux {
         }
     }
 
+    fn scan_adreno(&mut self, reg: &mut Registry) {
+        if !self.adreno.is_empty() {
+            return;
+        }
+        let found = discover_adreno_in(Path::new("/sys/class/devfreq"));
+        for (i, p) in found.iter().enumerate() {
+            let has_temp = i == 0 && !self.adreno_temps.is_empty();
+            if let Some(g) = open_adreno_gpu(p, i, has_temp, reg) {
+                self.adreno.push(g);
+            }
+        }
+        if !self.adreno.is_empty() && self.msm_scan.is_none() {
+            self.msm_scan = Some(MsmGpuScan::new());
+        }
+    }
+
     // ------------------------------------------------------------ sampling
 
     pub fn sample(&mut self, reg: &mut Registry, s: &mut Sample) {
@@ -1533,6 +1993,16 @@ impl Linux {
         let disks = &self.disks;
         let ios = |name: &str| disks.iter().find(|d| d.name == name)?.prev.map(|c| c.rd_ios.wrapping_add(c.wr_ios));
         sample_temps(&mut self.temps, slow_tick, now_ns, ios, s);
+        if let Some(id) = self.cpu_multi_id
+            && let Some(t) = max_temp(&self.cpu_multi_files)
+        {
+            s.set(id, t);
+        }
+        if let Some(id) = self.npu_temp_id
+            && let Some(t) = max_temp(&self.npu_temps)
+        {
+            s.set(id, t);
+        }
         self.sample_pi(s);
         if let Some(ids) = self.module_ids
             && let Some([gpu, cpu, sys]) = self.hw.sample_orin()
@@ -1550,6 +2020,9 @@ impl Linux {
             for (last, f) in self.ct_last.iter_mut().zip(&self.ct_files) {
                 *last = read_temp(f);
             }
+            for (_, _, files, last) in &mut self.qcom_core_temps {
+                *last = max_temp(files);
+            }
             if !self.freq.is_empty() || self.f_cpuinfo.is_some() {
                 self.mhz_last = self.read_mhz(&mut buf);
             }
@@ -1565,6 +2038,15 @@ impl Linux {
             for (&(slot, id), _) in self.ct_of_cpu.iter().zip(&self.cores_prev).filter(|(_, ticks)| **ticks != [0; 8]) {
                 if let Some(Some(v)) = self.ct_last.get(slot) {
                     s.set(id, *v);
+                }
+            }
+        }
+        if !self.qcom_core_temps.is_empty() {
+            for &(cpu, id, _, last) in &self.qcom_core_temps {
+                if let Some(v) = last
+                    && self.cores_prev.get(cpu).is_some_and(|ticks| *ticks != [0; 8])
+                {
+                    s.set(id, v);
                 }
             }
         }
@@ -1607,7 +2089,9 @@ impl Linux {
                 }
             }
         }
-        sample_wifi(&mut self.wifi, reg, s, slow_tick);
+        let wifi_ifaces: Vec<u32> =
+            if slow_tick { self.nets.iter().filter(|n| n.seen && n.kind == "wifi").filter_map(|n| n.ifindex).collect() } else { Vec::new() };
+        sample_wifi(&mut self.wifi, &wifi_ifaces, reg, s, slow_tick);
         self.prof.mark(0, &mut pt);
 
         if self.rapl.mode != Mode::None {
@@ -1629,6 +2113,7 @@ impl Linux {
         self.prof.mark(2, &mut pt);
         self.sample_amd(s, medium_tick);
         self.sample_intel(s, dt);
+        self.sample_adreno(s, now_ns, medium_tick, slow_tick);
         self.prof.mark(3, &mut pt);
 
         if slow_tick {
@@ -1680,7 +2165,10 @@ impl Linux {
                 host_split = Some(sp);
             }
             let mut summary: Option<(f64, i64)> = None;
-            for ((prev, cur), &core) in self.cores_prev.iter().zip(&self.cores_cur).zip(&self.core_ids) {
+            let (mut sum_e, mut cnt_e) = (0.0f64, 0u32);
+            let (mut sum_p, mut cnt_p) = (0.0f64, 0u32);
+            let (mut sum_s, mut cnt_s) = (0.0f64, 0u32);
+            for (i, ((prev, cur), &core)) in self.cores_prev.iter().zip(&self.cores_cur).zip(&self.core_ids).enumerate() {
                 if let Some(b) = parse::cpu_busy(prev, cur) {
                     s.set_f(core, 1, b);
                     let (mx, n) = summary.get_or_insert((f64::NEG_INFINITY, 0));
@@ -1688,11 +2176,41 @@ impl Linux {
                     if b >= parse::BUSY_CORE_PCT {
                         *n += 1;
                     }
+                    match self.core_tiers.get(i).copied() {
+                        Some(b'E') => {
+                            sum_e += b;
+                            cnt_e += 1;
+                        }
+                        Some(b'P') => {
+                            sum_p += b;
+                            cnt_p += 1;
+                        }
+                        Some(b'S') => {
+                            sum_s += b;
+                            cnt_s += 1;
+                        }
+                        _ => {}
+                    }
                 }
             }
             if let Some((mx, n)) = summary {
                 s.set_f(id.cmax, 10, mx);
                 s.set(id.cbusy, n);
+            }
+            if let Some(eid) = id.cpu_e
+                && cnt_e > 0
+            {
+                s.set_f(eid, 1, sum_e / f64::from(cnt_e));
+            }
+            if let Some(pid) = id.cpu_p
+                && cnt_p > 0
+            {
+                s.set_f(pid, 1, sum_p / f64::from(cnt_p));
+            }
+            if let Some(sid) = id.cpu_s
+                && cnt_s > 0
+            {
+                s.set_f(sid, 1, sum_s / f64::from(cnt_s));
             }
             self.total_prev = Some(st.total);
             self.ncores = st.ncores;
@@ -2010,6 +2528,22 @@ impl Linux {
         }
     }
 
+    fn sample_adreno(&mut self, s: &mut Sample, now_ns: u64, medium_tick: bool, slow_tick: bool) {
+        let qcom_r = if self.qcom.mode != QcomMode::None { self.qcom.sample(now_ns, medium_tick) } else { Default::default() };
+        if let (Some(id), Some(pct)) = (self.npu_u_id, qcom_r.npu_busy_pct) {
+            s.set(id, pct.round() as i64);
+        }
+        if self.adreno.is_empty() {
+            return;
+        }
+        let msm = self.msm_scan.as_mut().map(|sc| sc.sample(now_ns, slow_tick));
+        for (i, g) in self.adreno.iter_mut().enumerate() {
+            let temps: &[File] = if i == 0 { &self.adreno_temps } else { &[] };
+            let (m, gem) = if i == 0 { (msm, qcom_r.gem_res_bytes) } else { (None, None) };
+            sample_adreno_gpu(g, temps, m, gem, self.host_mem_bytes, s);
+        }
+    }
+
     fn scan_procs(&mut self, s: &mut Sample) {
         if let Some(dir) = sys::ProcDir::open(c"/proc") {
             s.set(self.id.procs, dir.count() as i64);
@@ -2104,6 +2638,7 @@ impl Linux {
         self.fs.info(out);
         self.storage_health.info(out);
         let _ = write!(out, "cpu={}\ncores={}\n", self.cpu_name, self.ncores);
+        write_core_tiers_info(&self.core_tiers, out);
         if let Some(b) = &self.board {
             let _ = writeln!(out, "board={b}");
         }
@@ -2150,6 +2685,18 @@ impl Linux {
             let t = if g.id_t.is_some() { format!("i{i}.t") } else { String::new() };
             let _ = writeln!(out, "gpu_series.i{i}=intel,{u},{mem},{memt},{pw},{t}");
         }
+        for g in &self.adreno {
+            let i = g.idx;
+            let _ = writeln!(out, "gpu.q{i}={}", g.name);
+            let u = if g.id_u.is_some() { format!("q{i}.u") } else { String::new() };
+            let mem = if g.id_mem.is_some() { format!("q{i}.mem") } else { String::new() };
+            let memt = if g.id_memt.is_some() { format!("q{i}.memt") } else { String::new() };
+            let t = if g.id_t.is_some() { format!("q{i}.t") } else { String::new() };
+            let _ = writeln!(out, "gpu_series.q{i}=qualcomm,{u},{mem},{memt},,{t}");
+        }
+        if self.cdsp_state.is_some() || !self.npu_temps.is_empty() || self.npu_u_id.is_some() {
+            out.push_str("npu=Qualcomm Hexagon\n");
+        }
         let addrs = sys::ipv4_addrs();
         for n in &self.nets {
             let _ = writeln!(out, "if.{}={}", n.name, n.kind);
@@ -2176,6 +2723,14 @@ impl Linux {
                     let _ = writeln!(out, "note.vcio={}", self.vcio.problem);
                 }
             }
+        }
+        if !self.qcom.problem.is_empty() && self.qcom.mode == QcomMode::None {
+            let _ = writeln!(out, "note.qcom={}", self.qcom.problem);
+        }
+        match self.qcom.mode {
+            QcomMode::Helper => out.push_str("qcom=helper\n"),
+            QcomMode::Direct => out.push_str("qcom=direct\n"),
+            QcomMode::None => {}
         }
         for (k, &(_, item)) in self.fan_ids.iter().enumerate() {
             let it = &self.hw.items[item];
@@ -2506,12 +3061,12 @@ mod tests {
         let hdr = "Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE\n face | tus | link level noise |  nwid  crypt   frag  retry   misc | beacon | 22\n";
         std::fs::write(&path, format!("{hdr} wlan0: 0000   70.  -42.  -95.       0      0      0      0      0        0\n")).unwrap();
         let mut reg = Registry::new();
-        let mut w = WifiState { file: open(&path), ids: None, last: None };
+        let mut w = WifiState { file: open(&path), nl: None, nl_tried: true, ids: None, rate_id: None, last: None };
         let mut s = Sample::new();
 
         let step = |w: &mut WifiState, reg: &mut Registry, s: &mut Sample, slow: bool| {
             s.reset(reg.count(), sys::now());
-            sample_wifi(w, reg, s, slow);
+            sample_wifi(w, &[], reg, s, slow);
             let get = |n: &str| reg.find(n).map(|id| s.get(id)).filter(|&v| v != crate::codec::MISSING);
             (get("wifi.rssi"), get("wifi.noise"))
         };
@@ -2666,6 +3221,143 @@ mod tests {
         // v2.0 (content_revision == 0) has a different header layout -> (None, None)
         gm[3] = 0;
         assert_eq!(amd_metrics_v2_temp_busy(&gm), (None, None));
+    }
+
+    #[test]
+    fn adreno_gpu_discovery_and_sampling() {
+        let tmp = crate::store::TmpDir::new("adreno");
+        let root = &tmp.0;
+        std::fs::create_dir_all(root.join("drivers/adreno")).unwrap();
+        std::fs::create_dir_all(root.join("drivers/other")).unwrap();
+        put(root, "devfreq/3d00000.gpu/cur_freq", "680000000\n");
+        put(root, "devfreq/3d00000.gpu/device/power/runtime_active_time", "1000\n");
+        put(root, "devfreq/3d00000.gpu/device/power/runtime_suspended_time", "9000\n");
+        put(root, "devfreq/3d00000.gpu/device/power/runtime_status", "suspended\n");
+        std::os::unix::fs::symlink(root.join("drivers/adreno"), root.join("devfreq/3d00000.gpu/device/driver")).unwrap();
+        put(root, "devfreq/1d84000.ufshc/cur_freq", "200000000\n");
+        std::fs::create_dir_all(root.join("devfreq/1d84000.ufshc/device")).unwrap();
+        std::os::unix::fs::symlink(root.join("drivers/other"), root.join("devfreq/1d84000.ufshc/device/driver")).unwrap();
+        put(root, "t0", "29400\n");
+        put(root, "t1", "33600\n");
+
+        let found = discover_adreno_in(&root.join("devfreq"));
+        assert_eq!(found.len(), 1);
+        let temps = vec![open(root.join("t0")).unwrap(), open(root.join("t1")).unwrap()];
+        let mut reg = Registry::new();
+        let mut gpu = open_adreno_gpu(&found[0], 0, true, &mut reg).unwrap();
+        let mut s = Sample::new();
+
+        // First sample establishes PM baseline; suspended -> 0 MHz; max temp -> 34 C; memt = 16 GiB / 2 = 8192 MiB
+        let host_mem = 16u64 << 30;
+        s.reset(reg.count(), sys::now());
+        sample_adreno_gpu(&mut gpu, &temps, None, None, host_mem, &mut s);
+        assert_eq!(s.get(reg.find("q0.u").unwrap()), crate::codec::MISSING);
+        assert_eq!(s.get(reg.find("q0.mem").unwrap()), crate::codec::MISSING);
+        assert_eq!(s.get(reg.find("q0.memt").unwrap()), 8192);
+        assert_eq!(s.get(reg.find("q0.sm").unwrap()), 0);
+        assert_eq!(s.get(reg.find("q0.t").unwrap()), 34);
+
+        // Active with 750 ms active / 250 ms suspended -> 75% busy fallback, 680 MHz
+        put(root, "devfreq/3d00000.gpu/device/power/runtime_active_time", "1750\n");
+        put(root, "devfreq/3d00000.gpu/device/power/runtime_suspended_time", "9250\n");
+        put(root, "devfreq/3d00000.gpu/device/power/runtime_status", "active\n");
+        s.reset(reg.count(), sys::now());
+        sample_adreno_gpu(&mut gpu, &temps, None, None, host_mem, &mut s);
+        assert_eq!(s.get(reg.find("q0.u").unwrap()), 75);
+        assert_eq!(s.get(reg.find("q0.sm").unwrap()), 680);
+        assert_eq!(s.get(reg.find("q0.t").unwrap()), 34);
+
+        // Real `msm` fdinfo overrides PM busy % and supplies unprivileged memory;
+        // privileged global GEM resident bytes override fdinfo memory when present.
+        let msm = MsmGpuSample { util_pct: Some(12.4), mem_bytes: Some(460 << 20), clients: 3 };
+        s.reset(reg.count(), sys::now());
+        sample_adreno_gpu(&mut gpu, &temps, Some(msm), None, host_mem, &mut s);
+        assert_eq!(s.get(reg.find("q0.u").unwrap()), 12);
+        assert_eq!(s.get(reg.find("q0.mem").unwrap()), 460);
+
+        s.reset(reg.count(), sys::now());
+        sample_adreno_gpu(&mut gpu, &temps, Some(msm), Some(593 << 20), host_mem, &mut s);
+        assert_eq!(s.get(reg.find("q0.u").unwrap()), 12);
+        assert_eq!(s.get(reg.find("q0.mem").unwrap()), 593);
+
+        // Counter reset is safely ignored without underflow
+        assert_eq!(adreno_busy_pct((2000, 5000), (100, 5000)), None);
+        assert_eq!(adreno_busy_pct((2000, 5000), (2000, 5000)), None);
+    }
+
+    #[test]
+    fn qcom_core_map_matches_cluster_and_core_topology() {
+        let tmp = crate::store::TmpDir::new("qcom-topo");
+        let root = &tmp.0;
+        for (cpu, cluster, core) in [(0, 0, 0), (1, 0, 1), (6, 1, 0)] {
+            put(root, &format!("cpu{cpu}/topology/cluster_id"), &format!("{cluster}\n"));
+            put(root, &format!("cpu{cpu}/topology/core_id"), &format!("{core}\n"));
+        }
+        let multi = vec![
+            ("cpu_0_0_0_thermal".into(), "/hw/0".into()),
+            ("cpu_0_0_1_thermal".into(), "/hw/1".into()),
+            ("cpu_1_0_0_thermal".into(), "/hw/6".into()),
+            ("cpuss0_thermal".into(), "/hw/ss".into()),
+        ];
+        let map = build_qcom_core_map(root, &multi);
+        assert_eq!(map, vec![(0, vec!["/hw/0".into(), "/hw/1".into()]), (6, vec!["/hw/6".into()])]);
+    }
+
+    #[test]
+    fn detect_core_tiers_handles_homogeneous_two_tier_three_tier_and_non_contiguous() {
+        // 1. Homogeneous: returns empty.
+        let tmp = crate::store::TmpDir::new("tiers-hom");
+        for c in 0..4 {
+            put(&tmp.0, &format!("cpu{c}/cpu_capacity"), "1024\n");
+        }
+        assert!(detect_core_tiers_in(&tmp.0).is_empty());
+
+        // 2. Two-tier Snapdragon-style (6 E @ 553, 12 P @ 1024): contiguous cores.e=6.
+        let tmp2 = crate::store::TmpDir::new("tiers-2");
+        for c in 0..6 {
+            put(&tmp2.0, &format!("cpu{c}/cpu_capacity"), "553\n");
+        }
+        for c in 6..18 {
+            put(&tmp2.0, &format!("cpu{c}/cpu_capacity"), "1024\n");
+        }
+        let t2 = detect_core_tiers_in(&tmp2.0);
+        assert_eq!(t2, [vec![b'E'; 6], vec![b'P'; 12]].concat());
+        let mut info2 = String::new();
+        write_core_tiers_info(&t2, &mut info2);
+        assert_eq!(info2, "cores.e=6\ncores.types=EEEEEEPPPPPPPPPPPP\n");
+
+        // 3. Three-tier (4 E, 4 P, 2 S) via cpu_capacity: emits cores.types.
+        let tmp3 = crate::store::TmpDir::new("tiers-3");
+        for (c, cap) in [(0, 400), (1, 400), (2, 400), (3, 400), (4, 800), (5, 800), (6, 800), (7, 800), (8, 1024), (9, 1024)] {
+            put(&tmp3.0, &format!("cpu{c}/cpu_capacity"), &format!("{cap}\n"));
+        }
+        let t3 = detect_core_tiers_in(&tmp3.0);
+        assert_eq!(t3, b"EEEEPPPPSS");
+        let mut info3 = String::new();
+        write_core_tiers_info(&t3, &mut info3);
+        assert_eq!(info3, "cores.types=EEEEPPPPSS\n");
+
+        // 4. Non-contiguous hybrid (Intel P-first via cpufreq fallback): emits cores.types.
+        let tmp4 = crate::store::TmpDir::new("tiers-intel");
+        for c in 0..4 {
+            put(&tmp4.0, &format!("cpu{c}/cpufreq/cpuinfo_max_freq"), "5400000\n");
+        }
+        for c in 4..8 {
+            put(&tmp4.0, &format!("cpu{c}/cpufreq/cpuinfo_max_freq"), "4200000\n");
+        }
+        let t4 = detect_core_tiers_in(&tmp4.0);
+        assert_eq!(t4, b"PPPPEEEE");
+        let mut info4 = String::new();
+        write_core_tiers_info(&t4, &mut info4);
+        assert_eq!(info4, "cores.types=PPPPEEEE\n");
+
+        // 5. Hexagon CDSP remoteproc discovery.
+        let rtmp = crate::store::TmpDir::new("qcom-rproc");
+        put(&rtmp.0, "remoteproc1/name", "adsp\n");
+        put(&rtmp.0, "remoteproc1/state", "running\n");
+        put(&rtmp.0, "remoteproc2/name", "cdsp\n");
+        put(&rtmp.0, "remoteproc2/state", "running\n");
+        assert_eq!(discover_qcom_cdsp_state(&rtmp.0), Some(rtmp.0.join("remoteproc2/state")));
     }
 
     /// Live check on a real host: `cargo test sample_live -- --ignored --nocapture`.

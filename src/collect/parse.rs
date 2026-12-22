@@ -887,6 +887,36 @@ pub fn dt_model(raw: &[u8]) -> Option<String> {
     (!s.is_empty() && s.len() <= 80).then_some(s)
 }
 
+/// Qualcomm Snapdragon SoC name from NUL-separated `/proc/device-tree/compatible`.
+pub fn qcom_soc_name(raw: &[u8]) -> Option<&'static str> {
+    for tok in raw.split(|&b| b == 0).filter_map(|s| std::str::from_utf8(s).ok()) {
+        match tok.trim() {
+            "qcom,glymur" => return Some("Snapdragon X2 Elite"),
+            "qcom,x1e80100" | "qcom,x1e001de" => return Some("Snapdragon X Elite"),
+            "qcom,x1p42100" | "qcom,x1p64100" => return Some("Snapdragon X Plus"),
+            "qcom,sc8280xp" => return Some("Snapdragon 8cx Gen 3"),
+            "qcom,sc8180x" => return Some("Snapdragon 8cx"),
+            "qcom,sc7280" => return Some("Snapdragon 7c+ Gen 3"),
+            "qcom,sc7180" => return Some("Snapdragon 7c"),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Qualcomm Adreno GPU model name from NUL-separated `of_node/compatible`.
+pub fn qcom_adreno_name(raw: &[u8]) -> &'static str {
+    for tok in raw.split(|&b| b == 0).filter_map(|s| std::str::from_utf8(s).ok()) {
+        match tok.trim() {
+            "qcom,adreno-44070001" => return "Qualcomm Adreno X2-90",
+            "qcom,adreno-43050a01" | "qcom,adreno-43050c01" => return "Qualcomm Adreno X1-85",
+            "qcom,adreno-43050a00" => return "Qualcomm Adreno X1-45",
+            _ => {}
+        }
+    }
+    "Qualcomm Adreno"
+}
+
 /// Broadcom V3D `gpu_stats` (Raspberry Pi 4/5): parse per-queue runtimes into
 /// a reusable `run` buffer and return the timestamp (nanoseconds).
 pub fn parse_v3d_stats_into(text: &str, run: &mut Vec<u64>) -> Option<u64> {
@@ -1111,7 +1141,7 @@ pub fn discover_amd_energy_zones(hwmon_root: &std::path::Path) -> Vec<RaplZonePa
     out
 }
 
-/// Parse a `bedside-rapl` v2 response line (`v2 pkg:123:456 dram:78:90 ...`)
+/// Parse a `bedside-read` RAPL v2 response line (`v2 pkg:123:456 dram:78:90 ...`)
 /// into a reusable `out` buffer. Returns false if the line is not a valid v2 response.
 pub fn parse_rapl_helper_v2_into(line: &str, out: &mut Vec<(RaplDomain, Option<u64>, u64)>) -> bool {
     out.clear();
@@ -1146,7 +1176,7 @@ pub fn parse_rapl_helper_v2_into(line: &str, out: &mut Vec<(RaplDomain, Option<u
     true
 }
 
-/// Parse a `bedside-rapl` v2 response line: `v2 pkg:123:456 dram:78:90 ...`.
+/// Parse a `bedside-read` RAPL v2 response line: `v2 pkg:123:456 dram:78:90 ...`.
 #[cfg(test)]
 pub fn parse_rapl_helper_v2(line: &str) -> Option<Vec<(RaplDomain, Option<u64>, u64)>> {
     let mut out = Vec::new();
@@ -1617,6 +1647,12 @@ size                            4    2147483648
         assert_eq!(arm_cpu_name("CPU implementer : 0x41\nCPU part : 0xd0b\n").as_deref(), Some("Cortex-A76"));
         assert_eq!(arm_cpu_name("CPU implementer : 0x41\nCPU part : 0xfff\n").as_deref(), Some("ARM 0x41/0xfff"));
         assert_eq!(arm_cpu_name("model name : AMD Ryzen\n"), None);
+        assert_eq!(qcom_soc_name(b"asus,zenbook-a14-ux3407na\0qcom,glymur\0"), Some("Snapdragon X2 Elite"));
+        assert_eq!(qcom_soc_name(b"lenovo,thinkpad-t14s\0qcom,x1e80100\0"), Some("Snapdragon X Elite"));
+        assert_eq!(qcom_soc_name(b"raspberrypi,4-model-b\0brcm,bcm2711\0"), None);
+        assert_eq!(qcom_adreno_name(b"qcom,adreno-44070001\0qcom,adreno\0"), "Qualcomm Adreno X2-90");
+        assert_eq!(qcom_adreno_name(b"qcom,adreno-43050a01\0qcom,adreno\0"), "Qualcomm Adreno X1-85");
+        assert_eq!(qcom_adreno_name(b"qcom,adreno\0"), "Qualcomm Adreno");
         assert_eq!(dt_model(b"Raspberry Pi 4 Model B Rev 1.2\0").as_deref(), Some("Raspberry Pi 4 Model B Rev 1.2"));
         assert_eq!(dt_model(b"\0"), None);
         let a = parse_v3d_stats("queue\ttimestamp\tjobs\truntime\nbin\t1000\t0\t0\nrender\t1000\t3\t500\n").unwrap();

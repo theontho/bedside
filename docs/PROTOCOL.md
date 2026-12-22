@@ -1048,12 +1048,12 @@ as a generic error:
 | `os` | `linux` | `linux`, `macos` or `windows` |
 | `cpu` | `Ryzen 5 5600X 6-Core` | CPU model (ARM without a model name: the core, `Cortex-A72`) |
 | `cores` | `12` | logical CPUs |
-| `cores.e` | `2` | efficiency cores (Apple Silicon, and Windows hybrid CPUs whose efficiency cores form a leading prefix such as Snapdragon X2 Elite; they are `c.0 .. c.(e-1)`) |
+| `cores.e` | `2` | efficiency cores (Apple Silicon, and Linux/Windows hybrid CPUs whose efficiency cores form a leading prefix such as Snapdragon X2 Elite; they are `c.0 .. c.(e-1)`) |
 | `cores.s` | `2` | super cores on 3-tier Apple Silicon such as M6 (`c.e .. c.(e+s-1)`); absent on 2-tier and homogeneous CPUs |
-| `cores.types` | `EEEEEEPPPPPPPPPPPP` | optional per-logical-core cluster map (`E` efficiency, `P` performance, `S` super, `C` generic), one ASCII letter per logical CPU (`c.0 .. c.(cores-1)`). Emitted by Windows on heterogeneous CPUs (including P-first Intel Hybrid and 3-tier hybrids) and used by the TUI to label per-core indicators (`E0`, `P6`, `S12`). Absent on homogeneous hosts |
-| `gpu.<p>` | `gpu.g0=RTX 3090` | one per GPU; `<p>` is the series prefix: `gN` NVIDIA (and Windows DXGI/D3DKMT / macOS `IOAccelerator` GPUs), `aN` AMD, `iN` Intel (`i915`/`xe`), `m0` Apple, `v0` Broadcom V3D (Raspberry Pi) |
+| `cores.types` | `EEEEEEPPPPPPPPPPPP` | optional per-logical-core cluster map (`E` efficiency, `P` performance, `S` super, `C` generic), one ASCII letter per logical CPU (`c.0 .. c.(cores-1)`). Emitted by Linux and Windows on heterogeneous CPUs (including P-first Intel Hybrid and 3-tier hybrids) and used by the TUI to label per-core indicators (`E0`, `P6`, `S12`). Absent on homogeneous hosts |
+| `gpu.<p>` | `gpu.g0=RTX 3090` | one per GPU; `<p>` is the series prefix: `gN` NVIDIA (and Windows DXGI/D3DKMT / macOS `IOAccelerator` GPUs), `aN` AMD, `iN` Intel (`i915`/`xe`), `m0` Apple, `v0` Broadcom V3D (Raspberry Pi), `qN` Qualcomm Adreno |
 | `gpu_series.<p>` | `gpu_series.a0=amd,a0.u,a0.vram,a0.vramt,a0.pw,a0.t` | one per GPU: its vendor (`nvidia`, `amd`, `intel`, `qualcomm`, `apple`, `broadcom`, `other`), then the names of its usage (%), memory used and memory total (MiB), power (W) and temperature (°C) series, comma-separated, empty where it has none. Later versions may append fields. Read it instead of guessing names from the prefix letter |
-| `npu` | `Qualcomm Hexagon NPU` | Windows: hardware NPU model name discovered via DXCore (`npu.u`, `npu.mem`, `npu.memt`) |
+| `npu` | `Qualcomm Hexagon NPU` | hardware NPU model name when detected (Windows DXCore; Linux Qualcomm CDSP) |
 | `board` | `board=Raspberry Pi 4 Model B Rev 1.2` | Linux: the device tree's model (ARM boards); absent elsewhere |
 | `container` | `1` | Linux: `1` when the daemon detected a container environment (Docker, Kubernetes, Podman, LXC); absent on bare-metal and VM hosts |
 | `cgroup.cpu_quota` | `1.5` | Linux containers: tightest effective cgroup v2 CPU limit in cores (`cpu.max` / `cpuset.cpus.effective`) when strictly below `cores`; absent when unlimited or outside a container |
@@ -1070,6 +1070,7 @@ as a generic error:
 | `rapl` | `helper` | how CPU package power is read: `direct`, `helper` |
 | `cg.<label>` | `cg.postgresql=/system.slice/postgresql.service` | Linux: opt-in `[cgroups]` mapping from sanitized label to cgroup v2 relative path |
 | `note.rapl` | text | why CPU power is unavailable |
+| `power_est` | `4.6,43.6` | battery-only hosts: self-calibrated linear AC system power model (`base_w,slope_w` learned from battery discharge history, rendered with `≈`) |
 | `zfs.<pool>` | `ONLINE` | Linux: ZFS pool state (`ONLINE`, `DEGRADED`, `FAULTED`, `OFFLINE`, `REMOVED`, `UNAVAIL`) |
 | `md.<name>` | `raid1 2/2 clean` | Linux: mdraid level, active/total disks, and state (`clean`, `degraded`, `syncing`, `inactive`) |
 | `smart.<dev>` | `ok` | drive SMART status (`ok`, or `warn(0xXX)` when critical warning / health fail is asserted) |
@@ -1138,7 +1139,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `cpu.irq` | % | 10 | Linux: time in hardware and software interrupts (every 30 s; part of `cpu.sys`); Windows: DPC + interrupt time from `SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION` |
 | `cpu.steal` | % | 10 | Linux: time the hypervisor gave to other machines (every 30 s; from the first time there is any) |
 | `ctxt`, `intr` | /s | 1 | context switches (Linux, every 30 s) and interrupts (Linux and macOS `IOReport` `Interrupt Statistics (by index)` every 30 s; Windows `InterruptCount` every sample; 2 significant digits) |
-| `cpu.e`, `cpu.p`, `cpu.s` | % | 1 | efficiency / performance / super clusters (Apple Silicon including 3-tier M6, and Windows hybrid CPUs via `GetSystemCpuSetInformation`) |
+| `cpu.e`, `cpu.p`, `cpu.s` | % | 1 | efficiency / performance / super clusters (Apple Silicon including 3-tier M6, Linux heterogeneous CPUs, and Windows hybrid CPUs via `GetSystemCpuSetInformation`) |
 | `c.N` | % | 1 | per logical CPU |
 | `cpu.max` | % | 10 | busiest logical CPU (single-thread saturation the average hides) |
 | `cpu.nbusy` | | 1 | logical CPUs at or above 80 % busy |
@@ -1187,7 +1188,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `tcp.retrans`, `tcp.active`, `tcp.passive` | /s | 100 | Linux & macOS: TCP segments sent again, connections opened and connections accepted (30 s averages) |
 | `n.<if>.rxtot`, `n.<if>.txtot` | MiB | 1 | bytes received / sent since the interface came up (normally boot) |
 | `t.cpu`, `t.nvmeN`, `t.<d>`, `t.ssd`, `t.batt` | °C | 1 | on Windows `t.cpu` is the hottest active ACPI thermal zone (every 5 s, held between readings); on Linux a second processor package is `t.cpu1`, and so on; a spinning disk doing no I/O is read every 30 minutes, not to keep it from standby |
-| `t.c.N` | °C | 1 | per logical CPU: Linux Intel coretemp "Core K" (every 5 s; absent on AMD k10temp), macOS Apple Silicon M1 SMC core keys / M2+ IOHID MTR sensors (every 10 s) |
+| `t.c.N` | °C | 1 | per logical CPU: Linux Intel coretemp "Core K" and Qualcomm Snapdragon per-core thermal zones (every 5 s; absent on AMD k10temp), macOS Apple Silicon M1 SMC core keys / M2+ IOHID MTR sensors (every 10 s) |
 | `gN.u`, `gN.mu` | % | 1 | NVIDIA GPU / memory controller utilization; also Windows DXGI/D3DKMT GPUs (`gN.u`) and Intel Mac / eGPU `IOAccelerator` (`gN.u` when Apple Silicon `IOReport`/`AGXAccelerator` is absent). On [Jetson](METRICS.md#jetson-gpu-load), `gN.u` falls back to sysfs `load` (0–1000, rounded to whole percent). Without NVML, only `g0.u` is supplied by this fallback |
 | `gN.mem`, `gN.memt` | MiB | 1 | VRAM used / total (NVIDIA NVML, Windows DXGI/D3DKMT, or Intel Mac / eGPU `IOAccelerator` `PerformanceStatistics`) |
 | `gN.pw` | W | 10 | board power |
@@ -1207,8 +1208,13 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `iN.pw`, `iN.pl` | W | 10, 1 | Intel discrete GPU board power (`power1_*` or `energy1_input`) and power limit (`power1_cap` / `power1_max`) |
 | `iN.t` | °C | 1 | Intel discrete GPU temperature (`temp1_input`) |
 | `v0.u` | % | 1 | Raspberry Pi V3D busy: the busiest queue's share of the time in the driver's `gpu_stats` (kernel 6.8+) |
-| `npu.u` | % | 1 | Windows NPU engine utilization (DXCore + D3DKMT) |
+| `qN.u` | % | 1 | Qualcomm Adreno GPU busy: summed `msm` DRM `fdinfo` `drm-engine-gpu` ns deltas when readable, else devfreq runtime PM active residency |
+| `qN.mem`, `qN.memt` | MiB | 1 | Qualcomm Adreno GPU resident memory (authoritative `dri/<msm>/gem` via `bedside-read` when installed, else unprivileged `msm` `fdinfo` `drm-resident-memory`) and shared GPU memory budget (50% of host RAM) |
+| `qN.sm` | MHz | 1 | Qualcomm Adreno GPU clock (`cur_freq`, `0` when runtime-suspended) |
+| `qN.t` | °C | 1 | Qualcomm Adreno GPU temperature (hottest `gpu_*` / `gpuss_*` thermal zone) |
+| `npu.u` | % | 1 | Neural accelerator / NPU engine utilization (Windows DXCore + D3DKMT; Linux Qualcomm Hexagon from 19.2 MHz XO CDSP sleep residency via `bedside-read`) |
 | `npu.mem`, `npu.memt` | MiB | 1 | Windows NPU memory used / total (DXCore + D3DKMT, every 5 s) |
+| `t.npu` | °C | 1 | NPU temperature (Linux Qualcomm: hottest `nsphvx*` / `nsphmx*` / `nsp_*` / `cdsp_*` thermal zone) |
 | `pi.uv` | 0/1 | 1 | Raspberry Pi firmware under-voltage alarm (`rpi_volt` `in0_lcrit_alarm`) |
 | `m0.u` | % | 1 | Apple GPU active residency |
 | `m0.mem`, `m0.memt` | MiB | 1 | Apple GPU: unified memory it has in use / allocated (every few seconds) |
@@ -1230,8 +1236,8 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `batt.w` | W | 10 | battery power, + charging / − discharging (macOS Voltage × Amperage, Linux `power_now` or current × voltage, Windows `IOCTL_BATTERY_QUERY_STATUS` rate; every 10 s on macOS/Windows) |
 | `fan.N` | rpm | 1 | chassis fans: macOS SMC `F<N>Ac` (every 10 s), Linux hwmon fans of board/EC chips (`fanN_input`, up to 32); labels in info |
 | `t.board` | °C | 1 | hottest motherboard sensor (Super I/O, WMI or EC hwmon chips; Linux) |
-| `wifi.rssi`, `wifi.noise` | dBm | 1 | Wi-Fi signal and noise (macOS: `macos-helper` when active, else unprivileged CoreWLAN fallback, every 10 s; Linux `/proc/net/wireless`, first associated interface; Windows `wlanapi.dll` `wifi.rssi` every 10 s via location-free `wlan_intf_opcode_realtime_connection_quality`, `wlan_intf_opcode_rssi`, or signal-quality mapping) |
-| `wifi.rate` | Mb/s | 10 | Wi-Fi link rate (macOS: `macos-helper` when active, else unprivileged CoreWLAN fallback; Windows `wlanapi.dll` `ulTxRate`/`ulRxRate`, every 10 s) |
+| `wifi.rssi`, `wifi.noise` | dBm | 1 | Wi-Fi signal and noise (macOS: `macos-helper` when active, else unprivileged CoreWLAN fallback, every 10 s; Linux: unprivileged `nl80211` station query with `/proc/net/wireless` fallback for signal and noise, first associated interface, every 10 s; Windows `wlanapi.dll` `wifi.rssi` every 10 s via location-free `wlan_intf_opcode_realtime_connection_quality`, `wlan_intf_opcode_rssi`, or signal-quality mapping) |
+| `wifi.rate` | Mb/s | 10 | Wi-Fi link rate (macOS: `macos-helper` when active, else unprivileged CoreWLAN fallback; Linux: unprivileged `nl80211` TX/RX station bitrate; Windows `wlanapi.dll` `ulTxRate`/`ulRxRate`, every 10 s) |
 | `wifi.cca` | % | 1 | macOS: Wi-Fi channel utilization / airtime busy % (`macos-helper` `wdutil info`, every 10 s; channel string in `wifi.channel` info key) |
 | `thermal` | | 1 | macOS thermal pressure (0 nominal .. 4) |
 | `x.<name>` | | 100 | custom metrics: the numbers in the files of `[custom] dir`, every 10 s (docs/METRICS.md, "Custom metrics") |
@@ -1255,32 +1261,39 @@ Whole-machine power for cost figures is `p.sys` if present,
 else `(measured parts + baseline_watts) / psu_efficiency`, where parts are
 `p.module`, or `p.apu`, or `p.cpu + p.gpu + p.ane + p.npu + p.dram`, or `p.pkg + Σ gN.pw + Σ aN.pw + Σ iN.pw`.
 
-## bedside-rapl helper protocol
+## bedside-read helper protocol
 
-`bedside-rapl` (installed with `cap_dac_read_search`) talks over its stdin and
-stdout, one line each way:
+`bedside-read` (Tier-1 read-only helper, installed with `cap_dac_read_search=ep`)
+opens only fixed read-only kernel sysfs/debugfs counter files at startup —
+RAPL `intel-rapl:*` powercap zones (falling back to `amd_energy`/`zenergy`
+hwmon `energy*_input`), `/sys/kernel/debug/qcom_stats/cdsp`, and
+`/sys/kernel/debug/dri/<msm>/gem` — then immediately drops every capability
+and sets `PR_SET_NO_NEW_PRIVS` before reading stdin. It never opens another
+file and talks over stdin/stdout, one line each way:
 
-- `m\n` (v2 multi-zone request) → `v2 <kind>:<energy_uj>:<max_uj> ...\n`,
+- `m\n` (RAPL v2 multi-zone) → `v2 <kind>:<energy_uj>:<max_uj> ...\n`,
   with one token per counter found (`kind` is `pkg`, `core`, `dram` or `psys`;
   `-` for an unavailable value, also of a counter that could not be opened,
   so a sum over several never looks complete without it; `0` when
   `max_energy_range_uj` is absent; `v2 -\n` when no counter was found);
-- any other line, such as `z\n` (legacy 4-field request) → `<pkg_uj>
-  <child_uj> <pkg_max_uj> <child_max_uj>\n`, `-` for an unavailable field;
+- `z\n` (legacy RAPL 4-field) → `<pkg_uj> <child_uj> <pkg_max_uj>
+  <child_max_uj>\n`, `-` for an unavailable field;
+- `qn\n` (Qualcomm Hexagon CDSP fast path) → `v1 cdsp:<ticks>\n` (19.2 MHz XO
+  `Accumulated Duration` sleep ticks, or `v1 -\n` when unavailable);
+- `qg\n` (Qualcomm Adreno/msm GEM memory) → `v1 gem_res:<bytes>\n` (global
+  `msm` GEM `Resident:` bytes, or `v1 -\n` when unavailable);
+- `q\n` (Qualcomm probe / both) → `v1 cdsp:<ticks> gem_res:<bytes>\n`
+  (omitting unavailable fields, or `v1 -\n` when neither opened);
 - it exits at EOF.
 
-The helper discovers all `intel-rapl:<N>` and `intel-rapl:<N>:<M>` powercap
-zones (`package-*`, `core`, `dram`, `psys`), falling back to `amd_energy` /
-`zenergy` hwmon `energy*_input` (`Esocket*`, `Ecore*`) when no powercap zone
-opens, before dropping all capabilities. The Linux collector probes with `m\n`
-and falls back transparently to legacy 4-field parsing when talking to an older
-helper. Each counter wraps independently at its `max_energy_range_uj` before
+Each RAPL counter wraps independently at its `max_energy_range_uj` before
 summing sockets or cores in the same domain (`p.pkg`, `p.core`, `p.dram`,
 `p.psys`).
 
 ## bedside-smart helper protocol
 
-`bedside-smart` (installed with `cap_dac_read_search,cap_sys_rawio,cap_sys_admin=ep`) sets
+`bedside-smart` (Tier-2 block-device ioctl helper, installed with
+`cap_dac_read_search,cap_sys_rawio,cap_sys_admin=ep`) sets
 `PR_SET_NO_NEW_PRIVS`, discovers NVMe controllers under `/sys/class/nvme` and
 non-removable SATA devices under `/sys/block`, and talks over its stdin and
 stdout, one line each way (never accepting device paths from stdin):

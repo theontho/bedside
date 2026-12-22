@@ -256,6 +256,7 @@ impl<'a> Source<'a> {
             baseline_watts: self.num("baseline_watts").unwrap_or(30.0),
             psu_efficiency: self.num("psu_efficiency").unwrap_or(0.9),
             model: self.get("power_method") == Some("model"),
+            power_est: self.get("power_est").and_then(energy::PowerEst::parse_info),
         }
     }
 

@@ -426,7 +426,12 @@ impl<'c> State<'c> {
         if !self.pv.want_procs && !self.pv.want_sensors {
             return;
         }
-        let cpu_w = self.dir.get("p.pkg").or_else(|| self.dir.get("p.apu.cpu")).or_else(|| self.dir.get("p.cpu"));
+        let cpu_w = self
+            .dir
+            .get("p.pkg")
+            .or_else(|| self.dir.get("p.apu.cpu"))
+            .or_else(|| self.dir.get("p.cpu"))
+            .or_else(|| self.dir.get("batt.w").filter(|&w| w < -0.05).map(|w| -w));
         let l = &mut **l;
         if self.pv.want_procs {
             l.procs_w.add(cpu_w);

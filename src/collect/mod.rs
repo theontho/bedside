@@ -16,6 +16,7 @@ pub mod cgroup;
 pub mod cgroup_series;
 pub mod fs;
 pub mod netif;
+pub mod nl80211;
 pub mod parse;
 pub mod rpi_power;
 pub mod smart_raw;
@@ -25,6 +26,8 @@ pub mod vcio_raw;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod nvml;
+#[cfg(target_os = "linux")]
+pub mod qcom;
 #[cfg(target_os = "linux")]
 pub mod rapl;
 #[cfg(target_os = "linux")]

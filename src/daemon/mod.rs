@@ -230,6 +230,9 @@ pub struct Daemon<'a> {
     feed: Option<events::Feed>,
     /// CPU package power over the current scan window (energy split)
     procs_w: procs::PowerMean,
+    /// Self-calibrated AC system power estimator from battery discharge history
+    power_est: crate::energy::PowerEst,
+    power_est_last_ns: u64,
     /// TCP authentication ([api] auth) and the tokens it checks
     mode: Mode,
     tokens: Option<auth::Tokens>,
@@ -325,6 +328,8 @@ impl<'a> Daemon<'a> {
             top_last_prune: 0,
             feed: None,
             procs_w: procs::PowerMean::default(),
+            power_est: crate::energy::PowerEst::default(),
+            power_est_last_ns: 0,
             mode,
             tokens,
             limiter: auth::Limiter::default(),
@@ -339,7 +344,67 @@ impl<'a> Daemon<'a> {
         };
         #[cfg(feature = "storage")]
         d.replan();
+        d.seed_power_est();
         Ok(d)
+    }
+
+    /// True when the host measures whole-machine or component power rails directly
+    /// (so battery-calibrated AC estimation is unnecessary).
+    pub(super) fn has_direct_power_rail(&self) -> bool {
+        ["p.sys", "p.psys", "p.pkg", "p.apu", "p.module", "p.cpu"].iter().any(|n| self.reg.find(n).is_some())
+            || self.reg.list.iter().any(|s| crate::energy::is_gpu_power(&s.name))
+    }
+
+    /// Seed the AC power estimator from recent battery discharge history in the store.
+    fn seed_power_est(&mut self) {
+        if self.reg.find("batt.w").is_none() || self.has_direct_power_rail() {
+            return;
+        }
+        let now = sys::now();
+        let feed_range = |db: &mut Db, reg: &Registry, est: &mut crate::energy::PowerEst, span_s: i64, step: u32| {
+            let res = db.query(reg, &["batt.w", "ac", "cpu"], now - span_s, now, step);
+            if res.series.len() != 3 {
+                return;
+            }
+            let sb = res.series[0].scale.max(1) as f64;
+            let sa = res.series[1].scale.max(1) as f64;
+            let sc = res.series[2].scale.max(1) as f64;
+            for i in 0..res.nb {
+                if let (Some(bw), Some(ac), Some(cpu)) =
+                    (res.series[0].aggs[i].avg().map(|v| v / sb), res.series[1].aggs[i].avg().map(|v| v / sa), res.series[2].aggs[i].avg().map(|v| v / sc))
+                    && ac < 0.1
+                    && bw < -0.1
+                {
+                    est.push(cpu, -bw);
+                }
+            }
+        };
+        // Prefer 1m rollups over the last 7 days (smooths battery gauge lag);
+        // fall back to 10s raw buckets over the last hour on a fresh daemon.
+        feed_range(&mut self.db, &self.reg, &mut self.power_est, 7 * 86400, 60);
+        if self.power_est.fit().is_none() {
+            feed_range(&mut self.db, &self.reg, &mut self.power_est, 3600, 10);
+        }
+    }
+
+    /// Feed a live battery discharge point into the AC estimator once a minute.
+    fn update_power_est(&mut self, now_ns: u64) {
+        if now_ns.saturating_sub(self.power_est_last_ns) < 60_000_000_000 || self.has_direct_power_rail() {
+            return;
+        }
+        let (Some(bi), Some(ai), Some(ci)) = (self.reg.find("batt.w"), self.reg.find("ac"), self.reg.find("cpu")) else {
+            return;
+        };
+        if let (Some(bw), Some(ac), Some(cpu)) = (
+            crate::collect::sval(&self.reg, &self.sample, bi),
+            crate::collect::sval(&self.reg, &self.sample, ai),
+            crate::collect::sval(&self.reg, &self.sample, ci),
+        ) && ac < 0.1
+            && bw < -0.1
+        {
+            self.power_est.push(cpu, -bw);
+            self.power_est_last_ns = now_ns;
+        }
     }
 
     /// Plan the storage settings of the config (crate::storageplan::resolve)
@@ -402,6 +467,11 @@ impl<'a> Daemon<'a> {
             s += &format!("price_per_kwh={p}\ncurrency={}\n", c.currency);
         }
         s += &format!("baseline_watts={}\npsu_efficiency={}\n", c.baseline_watts, c.psu_efficiency);
+        if !self.has_direct_power_rail()
+            && let Some(pe) = self.power_est.format_info()
+        {
+            s += &format!("power_est={pe}\n");
+        }
         s += &format!("procs={}\n", self.procs.keys_text());
         // the local socket answers `v` and `u` (storage settings)
         #[cfg(feature = "storage")]
@@ -698,6 +768,7 @@ impl<'a> Daemon<'a> {
             c.sample(&mut self.reg, &mut self.sample);
         }
         let now = sys::mono_ns();
+        self.update_power_est(now);
         if let Some(cg) = &mut self.cgroups {
             cg.sample(&mut self.reg, &mut self.sample, now);
         }

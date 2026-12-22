@@ -65,8 +65,8 @@ class Bedside < Formula
 
   def install
     bin.install "bedside"
-    # releases made before the helper existed ship none
-    bin.install "bedside-rapl" if OS.linux? && File.exist?("bedside-rapl")
+    # releases made before the helpers existed ship none
+    bin.install "bedside-read" if OS.linux? && File.exist?("bedside-read")
     bin.install "bedside-smart" if OS.linux? && File.exist?("bedside-smart")
     bin.install "bedside-vcio" if OS.linux? && File.exist?("bedside-vcio")
     doc.install "README.md", "INSTALL.md"
@@ -139,8 +139,8 @@ sha256sums_aarch64=('$(sha "$lin_arm.tar.gz")')
 package() {
   cd "bedside-\$pkgver-\$CARCH-unknown-linux-gnu"
   install -Dm755 bedside "\$pkgdir/usr/bin/bedside"
-  # releases made before the helper existed ship none
-  if [ -e bedside-rapl ]; then install -Dm755 bedside-rapl "\$pkgdir/usr/bin/bedside-rapl"; fi
+  # releases made before the helpers existed ship none
+  if [ -e bedside-read ]; then install -Dm755 bedside-read "\$pkgdir/usr/bin/bedside-read"; fi
   if [ -e bedside-smart ]; then install -Dm755 bedside-smart "\$pkgdir/usr/bin/bedside-smart"; fi
   if [ -e bedside-vcio ]; then install -Dm755 bedside-vcio "\$pkgdir/usr/bin/bedside-vcio"; fi
   install -Dm644 LICENSE "\$pkgdir/usr/share/licenses/\$pkgname/LICENSE"

@@ -86,14 +86,14 @@ service files ([Run the daemon as a user service](#run-the-daemon-as-a-user-serv
 
 ## Installing from an archive
 
-The archive holds the binary, `bedside` (and on Linux the `bedside-rapl`,
+The archive holds the binary, `bedside` (and on Linux the `bedside-read`,
 `bedside-smart` and `bedside-vcio` helpers), with no dependencies beyond the system C
 library. Install it for your user:
 
 ```sh
 install -m 0755 bedside ~/.local/bin/bedside      # make sure ~/.local/bin is on PATH
-install -m 0755 bedside-rapl ~/.local/bin/        # Linux: the CPU power helper (below)
-install -m 0755 bedside-smart ~/.local/bin/       # Linux: the SMART health helper (below)
+install -m 0755 bedside-read ~/.local/bin/        # Linux Tier-1: read-only counters helper (below)
+install -m 0755 bedside-smart ~/.local/bin/       # Linux Tier-2: SMART health helper (below)
 install -m 0755 bedside-vcio ~/.local/bin/        # Linux (Pi): VideoCore mailbox helper (below)
 bedside --version
 bedside                                          # TUI; samples by itself until a daemon runs
@@ -169,7 +169,7 @@ NAS, a small board. Take the full build on a machine where you run the TUI
 or the history collector. The saving is disk and download; an idle lite
 daemon uses about as much memory as a full one.
 
-The binary in each archive, MB (`bedside-rapl` and `bedside-smart`, the
+The binary in each archive, MB (`bedside-read` and `bedside-smart`, the
 Linux helpers, are the same in both):
 
 | Target | full | lite |
@@ -346,57 +346,80 @@ The TCP API, when enabled in the config, needs per-client tokens
 (`bedside token add NAME`; docs/SECURITY.md). See README.md for what to do
 next, and docs/CONFIG.md for the configuration.
 
-## CPU power on Linux (optional)
+## Linux privileged helpers (two-tier model)
 
-Since 2020 the RAPL energy counters are readable by root only. `bedside-rapl`
-is a tiny helper: it opens the counters, drops every capability, sets
-`no_new_privs` and then only answers "read the counter" requests over a pipe
-(protocol in [docs/PROTOCOL.md](docs/PROTOCOL.md#bedside-rapl-helper-protocol)).
-It is part of bedside: `install.sh`, the release archives and the Linux
-packages install it next to `bedside`, which looks for it there and in
-`/usr/local/bin`. Give it its capability once (again after each update,
-since a capability belongs to the file):
+`bedside` itself always runs unprivileged. On Linux, optional root-only
+telemetry is split into **two small helpers by privilege tier** so you only
+grant the capabilities you actually want:
+
+### Tier 1: `bedside-read` (`cap_dac_read_search`, open-and-drop)
+
+`bedside-read` covers all root-only read-only kernel sysfs and debugfs counters:
+
+- **CPU power (x86/AMD):** RAPL powercap (`energy_uj` across sockets, `core`,
+  `dram`, `psys`) and `amd_energy`/`zenergy` hwmon energy counters.
+- **Qualcomm Snapdragon (ARM64):** Hexagon NPU CDSP sleep residency
+  (`/sys/kernel/debug/qcom_stats/cdsp` → `npu.u`) and authoritative global
+  Adreno/msm GEM resident memory (`/sys/kernel/debug/dri/<msm>/gem` → upgrades
+  `q0.mem` over unprivileged `msm` `fdinfo`).
+
+At startup `bedside-read` closes all inherited descriptors, opens only those
+fixed read-only kernel files (never taking paths from stdin, args, or env),
+then **immediately drops every capability** (`CapEff = CapPrm = CapInh = 0`)
+and sets `PR_SET_NO_NEW_PRIVS` before reading any input (protocol in
+[docs/PROTOCOL.md](docs/PROTOCOL.md#bedside-read-helper-protocol)).
+
+Grant its capability once (and again after updates, since file capabilities
+belong to the inode):
 
 ```sh
-sudo setcap cap_dac_read_search=ep "$(dirname "$(command -v bedside)")/bedside-rapl"
+sudo setcap cap_dac_read_search=ep "$(dirname "$(command -v bedside)")/bedside-read"
 ```
 
-It is not granted by default: the counters were made root-only because
-other users can learn about the machine's work from its power use, and the
-capability lets any user who can run the helper read them.
+It is not granted by default because RAPL and debugfs counters are root-only
+to limit cross-user side channels. While `bedside-read` is missing or lacks
+its capability, `bedside` stats candidate paths once a minute and picks it up
+automatically within about a minute of `setcap` or install, without restarting
+the daemon. A helper that dies restarts with doubling backoff (up to an hour).
 
-The daemon looks for the helper next to its own binary, then in
-`/usr/local/bin`. Without the helper, power figures cover the GPUs only.
-While the helper is missing or lacks its capability, the daemon stats those
-files once a minute and starts using the helper within about a minute of
-`setcap` or an install, without a restart. A helper that dies is restarted
-within a minute, waiting up to twice as long each time it dies again soon
-after (at most an hour).
+### Tier 2: `bedside-smart` (`cap_dac_read_search,cap_sys_rawio,cap_sys_admin`)
 
-## Disk SMART health on Linux (optional)
+Reading NVMe and SATA SMART health pages requires opening `/dev/nvme*` /
+`/dev/sd*` and issuing `NVME_IOCTL_ADMIN_CMD` / `SG_IO` ioctls, which require
+higher privileges and runtime device access (hotplug/reopen). Keeping this in
+its own Tier-2 binary ensures users who only want Tier-1 read-only metrics
+never grant `CAP_SYS_ADMIN`/`CAP_SYS_RAWIO` to anything.
 
-Reading NVMe and SATA SMART health pages requires opening `/dev/nvme*` and
-issuing `NVME_IOCTL_ADMIN_CMD` / `SG_IO` ioctls, which the kernel restricts to
-privileged processes. `bedside-smart` is a small helper that sets
-`PR_SET_NO_NEW_PRIVS`, discovers drives strictly from `/sys/class/nvme` and
-`/sys/block` (never taking paths from stdin), and answers `s`/`S` queries over
-a pipe (protocol in
-[docs/PROTOCOL.md](docs/PROTOCOL.md#bedside-smart-helper-protocol)).
-`install.sh`, the release archives, and the Linux packages install it next to
-`bedside`. Grant its capabilities once (and again after updates):
+`bedside-smart` sets `PR_SET_NO_NEW_PRIVS`, discovers drives strictly from
+`/sys/class/nvme` and `/sys/block` (never taking paths from stdin), and
+answers `s`/`S` queries over a pipe (protocol in
+[docs/PROTOCOL.md](docs/PROTOCOL.md#bedside-smart-helper-protocol)). Grant its
+capabilities once (and again after updates):
 
 ```sh
 sudo setcap cap_dac_read_search,cap_sys_rawio,cap_sys_admin=ep "$(dirname "$(command -v bedside)")/bedside-smart"
 ```
 
-They are not granted by default because `CAP_DAC_READ_SEARCH` allows read-only
-opening of `/dev/nvme*` / `/dev/sd*` device nodes while
-`CAP_SYS_ADMIN`/`CAP_SYS_RAWIO` let the helper issue read-only SMART ioctls to
-fixed block devices. Without
-`bedside-smart`, ZFS pool state, mdraid state, and NVMe controller liveness in
-`/sys/class/nvme/*/state` still work without privileges; SMART health, wear,
-spare, power-on hours, and error counts appear within ~5 minutes once
-`setcap` is granted.
+Without `bedside-smart`, ZFS pool state, mdraid state, and NVMe controller
+liveness in `/sys/class/nvme/*/state` still work without privileges; SMART
+health, wear, spare, power-on hours, and error counts appear within ~5 minutes
+once `setcap` is granted.
+
+### Migrating from `bedside-rapl` / `bedside-qcom`
+
+`bedside-read` replaces the earlier `bedside-rapl` (and development
+`bedside-qcom`) helpers. `./install.sh` and `tools/deploy.sh` remove the old
+binaries automatically; if you manage `/usr/local/bin` or `~/.local/bin`
+manually:
+
+```sh
+bin_dir="$(dirname "$(command -v bedside)")"
+sudo rm -f "$bin_dir/bedside-rapl" "$bin_dir/bedside-qcom"
+sudo setcap cap_dac_read_search=ep "$bin_dir/bedside-read"
+```
+
+The running daemon picks up `bedside-read` automatically within about a minute
+(or immediately on `systemctl --user restart bedside`).
 
 ## Raspberry Pi
 

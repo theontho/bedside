@@ -158,7 +158,7 @@ impl Tracks {
         if name.starts_with("t.c.") || name == "t.cpu" {
             return true;
         }
-        if b.len() > 2 && matches!(b[0], b'g' | b'a' | b'm' | b'v' | b'i') && b[1].is_ascii_digit() && name.ends_with(".t") {
+        if b.len() > 2 && matches!(b[0], b'g' | b'a' | b'm' | b'v' | b'i' | b'q') && b[1].is_ascii_digit() && name.ends_with(".t") {
             return true;
         }
         if name == "t.agpu" {
@@ -166,7 +166,7 @@ impl Tracks {
         }
         // GPU memory in use (VRAM/GMEM/SHRD history) and board power (GPU box)
         if b.len() > 2
-            && matches!(b[0], b'g' | b'a' | b'm' | b'v' | b'i')
+            && matches!(b[0], b'g' | b'a' | b'm' | b'v' | b'i' | b'q')
             && b[1].is_ascii_digit()
             && (name.ends_with(".mem") || name.ends_with(".vram") || name.ends_with(".gtt") || name.ends_with(".pw"))
         {
@@ -207,6 +207,9 @@ impl Tracks {
                 | "p.apu.gfx"
                 | "p.apu.soc"
                 | "p.pkg"
+                | "npu.mem"
+                | "t.npu"
+                | "batt.w"
         )
     }
 
@@ -455,8 +458,8 @@ pub(crate) struct PowerPart {
 pub(crate) struct Power<'a> {
     pub(super) total: Option<f64>,
     pub(super) label: &'static str,
-    /// True when the reading is produced by a software power model (e.g.
-    /// Raspberry Pi 4) rather than a hardware meter: rendered with `≈`.
+    /// True when `total` is estimated (e.g. Raspberry Pi 4 software power
+    /// model or battery-calibrated AC estimate): rendered with `≈`.
     pub(super) estimated: bool,
     pub(super) parts: Vec<PowerPart>,
     pub(super) note: &'a str,
@@ -646,15 +649,55 @@ pub(crate) fn power_of<'a>(info: &'a Info, look: Look) -> Power<'a> {
         (None, true) => {
             p.total = Some(gsum);
             p.label = "GPU only";
-            p.note = info.get("note.rapl").unwrap_or("CPU power: RAPL is root-only (install bedside-rapl)");
+            p.note = info.get("note.rapl").unwrap_or("CPU power: RAPL is root-only (install bedside-read)");
         }
         (Some(x), false) => {
             p.total = Some(x);
             p.label = "CPU";
         }
-        (None, false) => {}
+        (None, false) => {
+            if let Some(bw) = look("batt.w") {
+                p.parts.clear();
+                if bw < -0.05 {
+                    p.total = Some(-bw);
+                    p.label = "battery";
+                } else {
+                    if bw > 0.05 {
+                        p.add("Charge", Some(bw), None);
+                    }
+                    if let Some((base, slope)) = info.get("power_est").and_then(crate::energy::PowerEst::parse_info)
+                        && let Some(cpu) = look("cpu")
+                    {
+                        p.total = Some(crate::energy::PowerEst::eval(base, slope, cpu));
+                        p.estimated = true;
+                        p.label = "est. from battery";
+                        p.note = "on AC · calibrated from battery history";
+                    } else {
+                        if bw > 0.05 {
+                            p.total = Some(bw);
+                            p.label = "charging";
+                        }
+                        p.note = "on AC (system draw measured on battery)";
+                    }
+                }
+            }
+        }
     }
     p
+}
+
+/// Compact corner power badge: `↯6.4W` for measured draw, `↯≈5.5W` for
+/// estimated draw, `↯+12W` for battery charge.
+pub(super) fn power_badge(pw: &Power) -> Option<SBuf<24>> {
+    let w = pw.total?;
+    let prefix = if pw.estimated {
+        "≈"
+    } else if pw.label == "charging" {
+        "+"
+    } else {
+        ""
+    };
+    Some(sf!(24, "↯{prefix}{}", watts_str(w)))
 }
 
 impl<'c> State<'c> {
@@ -668,9 +711,9 @@ impl<'c> State<'c> {
 
     /// Series needed for graphs (history queries).
     pub(super) fn graph_names(&self) -> Vec<&str> {
-        const FIXED: [&str; 22] = [
+        const FIXED: [&str; 23] = [
             "cpu", "mem.used", "mem.total", "p.pkg", "p.core", "p.psys", "p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx", "p.sys", "p.cpu", "p.gpu", "p.ane",
-            "p.npu", "npu.u", "p.dram", "p.display", "p.module", "p.module.gpu_soc", "p.module.cpu_cv", "p.module.5v",
+            "p.npu", "npu.u", "p.dram", "p.display", "p.module", "p.module.gpu_soc", "p.module.cpu_cv", "p.module.5v", "batt.w",
         ];
         const MAX: usize = 512;
         let mut v: Vec<&str> = FIXED.to_vec();
@@ -679,8 +722,10 @@ impl<'c> State<'c> {
                 break;
             }
             let b = name.as_bytes();
-            let is_gpu =
-                b.len() > 2 && matches!(b[0], b'g' | b'a' | b'm' | b'v' | b'i') && b[1].is_ascii_digit() && (name.ends_with(".u") || name.ends_with(".pw"));
+            let is_gpu = b.len() > 2
+                && matches!(b[0], b'g' | b'a' | b'm' | b'v' | b'i' | b'q')
+                && b[1].is_ascii_digit()
+                && (name.ends_with(".u") || name.ends_with(".pw"));
             let is_net = name.starts_with("n.") && (name.ends_with(".rx") || name.ends_with(".tx"));
             if is_gpu || is_net {
                 v.push(name);
@@ -750,8 +795,11 @@ impl<'c> State<'c> {
             let kwh = self.z.kwh;
             return Some(sf!(128, "{} window: {kwh:.2} kWh = {cur}{:.2} ({cur}{price:.2}/kWh)", self.mode.name(), kwh * price));
         }
+        if pw.label == "charging" {
+            return None;
+        }
         let t = pw.total?;
-        let whole_measured = matches!(pw.label, "whole Mac" | "system");
+        let whole_measured = matches!(pw.label, "whole Mac" | "system" | "battery");
         let whole_wall = whole_measured || pw.estimated;
         let base = self.info.num("baseline_watts").unwrap_or(30.0);
         let eff = self.info.num("psu_efficiency").unwrap_or(0.9);
@@ -826,4 +874,59 @@ fn modeled_pi4_power_is_marked_estimated() {
     assert_eq!(p.total, Some(3.2));
     assert!(p.note.contains("estimated"));
     assert_eq!(p.parts.iter().map(|part| part.label).collect::<Vec<_>>(), ["CPU", "GPU", "Other"]);
+}
+
+#[test]
+fn battery_power_fallback_and_adreno_tracks() {
+    let mut info = Info::default();
+    info.set(b"gpu.q0=Qualcomm Adreno\nprice_per_kwh=0.50\ncurrency=$\nbaseline_watts=30\npsu_efficiency=0.9\n");
+
+    // Discharging: whole-machine battery draw with no fake CPU/GPU n/a parts.
+    let dis = power_of(&info, &|n| (n == "batt.w").then_some(-6.4));
+    assert_eq!((dis.label, dis.total, dis.parts.len(), dis.note), ("battery", Some(6.4), 0, ""));
+
+    // Charging on AC: surfaces +charging total for corner/graph + Charge part + AC note, and skips $/day cost estimate.
+    let chg = power_of(&info, &|n| (n == "batt.w").then_some(24.0));
+    assert_eq!((chg.label, chg.total, chg.parts.len()), ("charging", Some(24.0), 1));
+    assert_eq!((chg.parts[0].label, chg.parts[0].w), ("Charge", Some(24.0)));
+    assert_eq!(power_badge(&chg).as_deref(), Some("↯+24W"));
+    assert_eq!(power_badge(&dis).as_deref(), Some("↯6.4W"));
+    assert!(chg.note.starts_with("on AC"), "{}", chg.note);
+
+    // Full on AC: no total, AC note.
+    let full = power_of(&info, &|n| (n == "batt.w").then_some(0.0));
+    assert_eq!((full.total, full.parts.len()), (None, 0));
+    assert!(full.note.starts_with("on AC"), "{}", full.note);
+
+    // Track & graph discovery include batt.w and Qualcomm Adreno q0.*.
+    assert!(Tracks::wanted("batt.w"));
+    assert!(Tracks::wanted("q0.t"));
+    assert!(Tracks::wanted("q0.pw"));
+    let cfg = crate::config::Config::default();
+    let mut st = State::new(&cfg);
+    st.info = info.clone();
+    st.dir.set_all([("cpu", 1), ("q0.u", 1), ("q0.t", 1), ("batt.w", 10)].into_iter());
+    assert!(st.has_power());
+    let gn = st.graph_names();
+    assert!(gn.contains(&"batt.w") && gn.contains(&"q0.u"), "{gn:?}");
+    let cost = st.cost_line(&dis).unwrap();
+    assert!(cost.contains("at 6.4W") && !cost.contains("wall est."), "{cost}");
+    assert!(st.cost_line(&chg).is_none());
+
+    // With calibrated power_est in INFO, AC falls back to ≈ estimated whole-machine power.
+    let mut info_est = info.clone();
+    info_est.set(b"gpu.q0=Qualcomm Adreno\nprice_per_kwh=0.50\ncurrency=$\npower_est=4.6,40.0\n");
+    let est = power_of(&info_est, &|n| match n {
+        "batt.w" => Some(12.0),
+        "cpu" => Some(10.0),
+        _ => None,
+    });
+    assert!(est.estimated);
+    assert!((est.total.unwrap() - 8.6).abs() < 1e-6);
+    assert_eq!(power_badge(&est).as_deref(), Some("↯≈8.6W"));
+    assert_eq!(est.parts.len(), 1);
+    assert_eq!(est.parts[0].label, "Charge");
+    st.info = info_est.clone();
+    let est_cost = st.cost_line(&est).unwrap();
+    assert!(est_cost.contains("at ≈8.6W"), "{est_cost}");
 }

@@ -38,11 +38,11 @@ pub const CPU_SYS: &str = "cpu.sys";
 pub const CPU_IOW: &str = "cpu.iow";
 /// CPU time of niced processes: % (scale 1)
 pub const CPU_NICE: &str = "cpu.nice";
-/// Efficiency cluster busy (Apple Silicon, Windows hybrid CPUs): % (scale 1)
+/// Efficiency cluster busy (Apple Silicon, hybrid Linux/Windows CPUs): % (scale 1)
 pub const CPU_E: &str = "cpu.e";
-/// Performance cluster busy (Apple Silicon, Windows hybrid CPUs): % (scale 1)
+/// Performance cluster busy (Apple Silicon, hybrid Linux/Windows CPUs): % (scale 1)
 pub const CPU_P: &str = "cpu.p";
-/// Apple super cluster busy (3-tier chips such as M6): % (scale 1)
+/// Super / prime cluster busy (3-tier chips such as M6 / Oryon): % (scale 1)
 pub const CPU_S: &str = "cpu.s";
 /// the busiest logical CPU: % (scale 10)
 pub const CPU_MAX: &str = "cpu.max";
@@ -102,13 +102,13 @@ pub const P_CPU: &str = "p.cpu";
 pub const P_GPU: &str = "p.gpu";
 /// Apple Neural Engine power: W (scale 10)
 pub const P_ANE: &str = "p.ane";
-/// Neural processing unit power (Windows Energy Meter): W (scale 10)
+/// NPU / neural accelerator power: W (scale 10)
 pub const P_NPU: &str = "p.npu";
-/// NPU engine utilization (Windows MCDM/DXCore): % (scale 1)
+/// NPU engine utilization: % (scale 1)
 pub const NPU_U: &str = "npu.u";
-/// NPU memory used (Windows MCDM/DXCore): MiB (scale 1)
+/// NPU memory used: MiB (scale 1)
 pub const NPU_MEM: &str = "npu.mem";
-/// NPU memory total (Windows MCDM/DXCore): MiB (scale 1)
+/// NPU memory budget / total: MiB (scale 1)
 pub const NPU_MEMT: &str = "npu.memt";
 /// RAPL, Apple or Windows DRAM power: W (scale 10)
 pub const P_DRAM: &str = "p.dram";
@@ -125,6 +125,8 @@ pub const BATT_W: &str = "batt.w";
 pub const AC: &str = "ac";
 /// CPU temperature: °C (scale 1)
 pub const T_CPU: &str = "t.cpu";
+/// NPU temperature: °C (scale 1)
+pub const T_NPU: &str = "t.npu";
 /// processes (scale 1)
 pub const PROCS: &str = "procs";
 
@@ -267,9 +269,9 @@ pub enum SeriesGroup {
     /// Wi-Fi signal, noise, and link rate (`wifi.*`).
     Wifi,
     /// GPU utilization, memory, clocks, temperature, fan, and power (`gN.*`,
-    /// `aN.*`, `iN.*`, `mN.*`, `vN.*`).
+    /// `aN.*`, `iN.*`, `mN.*`, `vN.*`, `qN.*`).
     Gpu,
-    /// Dedicated accelerator utilization and memory (`npu.*`).
+    /// Dedicated accelerator / NPU utilization and memory (`npu.*`).
     Accelerator,
     /// System and component power rails and power alarms (`p.*`, `pi.uv`).
     Power,
@@ -503,6 +505,9 @@ pub fn unit(name: &str) -> Option<&'static str> {
         "npu" => match rest {
             "u" => "%",
             "mem" | "memt" => "MiB",
+            "pw" => "W",
+            "t" => "°C",
+            "clk" => "MHz",
             _ => return None,
         },
         _ if is_gpu_prefix(head) => match rest {
@@ -518,10 +523,10 @@ pub fn unit(name: &str) -> Option<&'static str> {
     })
 }
 
-/// `gN`, `aN`, `iN`, `m0`, `v0`: a GPU's series prefix.
+/// `gN`, `aN`, `iN`, `m0`, `v0`, `qN`: a GPU's series prefix.
 fn is_gpu_prefix(p: &str) -> bool {
     let b = p.as_bytes();
-    b.len() >= 2 && matches!(b[0], b'g' | b'a' | b'i' | b'm' | b'v') && b[1..].iter().all(u8::is_ascii_digit)
+    b.len() >= 2 && matches!(b[0], b'g' | b'a' | b'i' | b'm' | b'v' | b'q') && b[1..].iter().all(u8::is_ascii_digit)
 }
 
 fn is_ascii_digits(s: &str) -> bool {
@@ -683,10 +688,17 @@ mod tests {
             ("m0.t", "°C"),
             ("m0.clk", "MHz"),
             ("v0.u", "%"),
+            ("q0.u", "%"),
+            ("q0.mem", "MiB"),
+            ("q0.memt", "MiB"),
+            ("q0.sm", "MHz"),
+            ("q0.t", "°C"),
             // NPU
             (NPU_U, "%"),
             (NPU_MEM, "MiB"),
             (NPU_MEMT, "MiB"),
+            (T_NPU, "°C"),
+            (P_NPU, "W"),
             // Power & Battery
             (P_SYS, "W"),
             (P_PSYS, "W"),
@@ -866,6 +878,11 @@ mod tests {
             (MEDIA_ENC, SeriesGroup::Gpu),
             (MEDIA_DEC, SeriesGroup::Gpu),
             ("v0.u", SeriesGroup::Gpu),
+            ("q0.u", SeriesGroup::Gpu),
+            ("q0.mem", SeriesGroup::Gpu),
+            ("q0.memt", SeriesGroup::Gpu),
+            ("q0.sm", SeriesGroup::Gpu),
+            ("q0.t", SeriesGroup::Gpu),
             // Accelerator / NPU
             (NPU_U, SeriesGroup::Accelerator),
             (NPU_MEM, SeriesGroup::Accelerator),

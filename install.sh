@@ -3,8 +3,9 @@
 #
 #   ./install.sh [--service] [PREFIX]     (in any order; PREFIX defaults to ~/.local)
 #
-# Installs PREFIX/bin/bedside (release build), and on Linux PREFIX/bin/bedside-rapl,
-# the CPU power helper (give it its capability once; see INSTALL.md). With
+# Installs PREFIX/bin/bedside (release build), and on Linux the two optional
+# helpers PREFIX/bin/bedside-read (Tier-1 read-only counters) and
+# PREFIX/bin/bedside-smart (Tier-2 SMART ioctls); see INSTALL.md. With
 # --service it then runs
 # `PREFIX/bin/bedside service enable`, which installs and (re)starts the daemon
 # as a user service: contrib/bedside.service as a systemd user unit on Linux,
@@ -82,7 +83,23 @@ if [ "$(uname -s)" = Linux ]; then
       fi
     fi
   }
-  install_helper bedside-rapl cap_dac_read_search "CPU power"
+  # Migrate obsolete single-purpose Tier-1 helpers into bedside-read
+  migrated_read_cap=
+  for old in bedside-rapl bedside-qcom; do
+    old_dst=$prefix/bin/$old
+    if [ -e "$old_dst" ]; then
+      if command -v getcap > /dev/null && has_all_caps "$old_dst" cap_dac_read_search; then
+        migrated_read_cap=1
+      fi
+      rm -f "$old_dst"
+      echo "removed obsolete $old_dst (replaced by $prefix/bin/bedside-read)"
+    fi
+  done
+  install_helper bedside-read cap_dac_read_search "read-only counters (RAPL CPU power, Qualcomm NPU/GPU debugfs)"
+  if [ -n "$migrated_read_cap" ] && ! { command -v getcap > /dev/null && has_all_caps "$prefix/bin/bedside-read" cap_dac_read_search; }; then
+    echo "migration: grant cap_dac_read_search to the unified helper:"
+    echo "  sudo setcap cap_dac_read_search=ep $prefix/bin/bedside-read"
+  fi
   install_helper bedside-smart cap_dac_read_search,cap_sys_rawio,cap_sys_admin "drive SMART"
   install_helper bedside-vcio cap_dac_override "Raspberry Pi VideoCore voltage/PMIC"
 fi

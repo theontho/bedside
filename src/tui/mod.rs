@@ -566,7 +566,7 @@ impl<'c> State<'c> {
     fn has_power(&self) -> bool {
         self.dir.names.iter().any(|n| {
             let b = n.as_bytes();
-            n.starts_with("p.") || (b.len() > 3 && b[1].is_ascii_digit() && n.ends_with(".pw"))
+            n == "batt.w" || n.starts_with("p.") || (b.len() > 3 && b[1].is_ascii_digit() && n.ends_with(".pw"))
         })
     }
 

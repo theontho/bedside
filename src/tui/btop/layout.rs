@@ -172,11 +172,8 @@ pub fn plan_with(w: usize, h: usize, o: Opts) -> Plan {
         return empty_plan(Kind::Ticker, h);
     }
     let vis = o.visible();
-    let lay = |avail: usize| match kind {
-        Kind::Strip => strip_plan(w, avail, vis),
-        Kind::Wide | Kind::Medium => grid_plan(w, avail, kind, vis),
-        _ => narrow_plan(w, avail, vis),
-    };
+    let mobile = w < BARE_BELOW;
+    let lay = |avail: usize| layout_for(w, avail, kind, vis, mobile);
     // short panes give the footer row to the boxes, unless the page
     // scrolls: then the footer shows how much is above and below
     if touch_dock(w, h) {
@@ -191,15 +188,34 @@ pub fn plan_with(w: usize, h: usize, o: Opts) -> Plan {
     lay(h - 1)
 }
 
+/// Re-lay out an already-chosen `Plan` into a narrower content width (e.g.
+/// `w - 1` when reserving a dedicated right-hand scrollbar column), preserving
+/// the layout `Kind`, footer row, and narrow/mobile height rules of the full
+/// terminal width so boundary sizes like `w = 64` or `w = 100` never flip mode.
+pub(super) fn plan_in_width(content_w: usize, p: Plan, o: Opts, mobile: bool) -> Plan {
+    if p.kind == Kind::Ticker {
+        return p;
+    }
+    layout_for(content_w, p.footer_y, p.kind, o.visible(), mobile)
+}
+
+fn layout_for(w: usize, avail: usize, kind: Kind, vis: [bool; BOX_COUNT], mobile: bool) -> Plan {
+    match kind {
+        Kind::Strip => strip_plan(w, avail, vis),
+        Kind::Wide | Kind::Medium => grid_plan(w, avail, kind, vis),
+        _ => narrow_plan(w, avail, vis, mobile),
+    }
+}
+
 /// Stacked boxes, full width (narrow windows, phones in portrait): cpu mem
 /// disks net gpu power procs sensors from the top. When every box gets the
 /// height it needs to be readable (`TALL_H`), the window is shared by
 /// weight; otherwise the boxes get those heights on a taller page that
 /// scrolls, so no box is dropped or squeezed.
-fn narrow_plan(w: usize, avail: usize, vis: [bool; BOX_COUNT]) -> Plan {
+fn narrow_plan(w: usize, avail: usize, vis: [bool; BOX_COUNT], mobile: bool) -> Plan {
     const WEIGHTS: [usize; 8] = [42, 14, 10, 14, 20, 16, 24, 14];
     let present = [vis[BOX_CPU], vis[BOX_MEM], vis[BOX_DISKS], vis[BOX_NET], vis[BOX_GPU], vis[BOX_POWER], vis[BOX_PROCS], vis[BOX_SENSORS]];
-    let tall_h = if w < BARE_BELOW { MOBILE_TALL_H } else { TALL_H };
+    let tall_h = if mobile { MOBILE_TALL_H } else { TALL_H };
     let tall: usize = present.iter().zip(tall_h).map(|(&on, th)| if on { th } else { 0 }).sum();
     let mut hs = [0usize; 8];
     let page_h = if tall > avail {

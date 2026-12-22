@@ -1,7 +1,7 @@
 //! RAPL energy counters (multi-socket packages, core/DRAM children, psys,
 //! and AMD `amd_energy`/`zenergy` hwmon fallback): read directly when
-//! permitted, else through the `bedside-rapl` helper (docs/PROTOCOL.md,
-//! "bedside-rapl helper protocol"), installed with cap_dac_read_search.
+//! permitted, else through the Tier-1 `bedside-read` helper (docs/PROTOCOL.md,
+//! "bedside-read helper protocol"), installed with cap_dac_read_search.
 //!
 //! While the helper is missing or lacks its capability, `retry` looks again
 //! about once a minute: one stat of each candidate file, and a new spawn only
@@ -83,16 +83,17 @@ const RETRY_NS: u64 = 60_000_000_000;
 const RESTART_MAX_NS: u64 = 3_600_000_000_000;
 /// A helper that ran this long before dying restarts after RETRY_NS again.
 const STABLE_NS: u64 = 600_000_000_000;
-const NO_HELPER: &str = "RAPL is root-only; install bedside-rapl with cap_dac_read_search (see INSTALL.md)";
+const NO_HELPER: &str = "RAPL is root-only; install bedside-read with cap_dac_read_search (see INSTALL.md)";
 
 fn helper_paths() -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::fs::read_link("/proc/self/exe")
         && let Some(dir) = exe.parent()
     {
-        paths.push(dir.join("bedside-rapl"));
+        paths.push(dir.join("bedside-read"));
     }
-    paths.push(PathBuf::from("/usr/local/bin/bedside-rapl"));
+    paths.push(PathBuf::from("/usr/local/bin/bedside-read"));
+    paths.push(PathBuf::from("/usr/bin/bedside-read"));
     paths
 }
 
@@ -222,7 +223,7 @@ impl Rapl {
         let mut max = Vec::new();
         // Require every discovered counter to be directly readable; if any
         // socket/channel is unreadable (e.g. root-only permissions), return
-        // false so `new_at` falls back to `bedside-rapl` instead of emitting a
+        // false so `new_at` falls back to `bedside-read` instead of emitting a
         // partial sum for an incomplete domain.
         for z in zones {
             let Ok(f) = File::open(&z.energy_path) else {
@@ -263,7 +264,10 @@ impl Rapl {
             return r;
         }
         if pc.is_empty() && amd.is_empty() {
-            r.problem = "no RAPL powercap zone";
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            {
+                r.problem = "no RAPL powercap zone";
+            }
             return r;
         }
         r.use_helpers(helper_candidates, now_ns);
@@ -341,11 +345,11 @@ impl Rapl {
         }
         self.prev.fill(None);
         self.mode = Mode::None;
-        self.problem = "bedside-rapl helper stopped answering";
+        self.problem = "bedside-read helper stopped answering";
         if now_ns.saturating_sub(self.started_ns) >= STABLE_NS {
             self.backoff_ns = RETRY_NS;
         }
-        crate::elog!("CPU power: bedside-rapl stopped answering; restarting it within {} s", self.backoff_ns / 1_000_000_000);
+        crate::elog!("CPU power: bedside-read stopped answering; restarting it within {} s", self.backoff_ns / 1_000_000_000);
         self.plan_restart(now_ns);
         self.backoff_ns = (self.backoff_ns * 2).min(RESTART_MAX_NS);
     }
@@ -745,7 +749,7 @@ mod tests {
         let _ = r.watts(S);
         let _ = r.watts(2 * S); // dies here
         assert_eq!(r.mode, Mode::None);
-        assert_eq!(r.problem, "bedside-rapl helper stopped answering");
+        assert_eq!(r.problem, "bedside-read helper stopped answering");
         assert!(!r.retry(59 * S), "next check at 60 s");
         assert_eq!(spawns_at_least(&dir, 1), 1);
         assert!(r.retry(60 * S));
