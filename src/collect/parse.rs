@@ -115,6 +115,25 @@ pub fn sig(v: f64, digits: u8) -> f64 {
     (v / p).round() * p
 }
 
+/// Round MHz clocks to the nearest 10 MHz (0.01 GHz precision, 10x finer than
+/// TUI display) so 1 MHz jitter does not bloat columnar chunk deltas.
+pub fn quantize_mhz(v: f64) -> f64 {
+    if !v.is_finite() || v <= 0.0 {
+        return 0.0;
+    }
+    (v / 10.0).round() * 10.0
+}
+
+/// Round Wi-Fi link rates >= 10 Mbps to integer Mbps (stored at scale 10) so
+/// sub-Mbps jitter on high-speed links does not bloat chunk deltas while
+/// preserving 0.1 Mbps precision for slow links.
+pub fn quantize_wifi_rate(mbps: f64) -> f64 {
+    if !mbps.is_finite() || mbps <= 0.0 {
+        return 0.0;
+    }
+    if mbps >= 10.0 { mbps.round() } else { mbps }
+}
+
 pub fn fields(line: &str) -> impl Iterator<Item = &str> {
     line.split([' ', '\t']).filter(|s| !s.is_empty())
 }
@@ -2002,5 +2021,16 @@ size                            4    2147483648
         assert!(!parse_rapl_helper_v2_into("legacy 1 2 3 4", &mut rapl));
         assert!(parse_rapl_helper_v2_into("v2 -", &mut rapl));
         assert!(rapl.is_empty());
+
+        // Clock (10 MHz) and high-rate Wi-Fi (1 Mbps) quantization for chunk compression
+        assert_eq!(quantize_mhz(3154.0), 3150.0);
+        assert_eq!(quantize_mhz(3156.0), 3160.0);
+        assert_eq!(quantize_mhz(0.0), 0.0);
+        assert_eq!(quantize_mhz(-5.0), 0.0);
+        assert_eq!(quantize_mhz(f64::NAN), 0.0);
+        assert_eq!(quantize_wifi_rate(1441.2), 1441.0);
+        assert_eq!(quantize_wifi_rate(866.7), 867.0);
+        assert_eq!(quantize_wifi_rate(6.5), 6.5);
+        assert_eq!(quantize_wifi_rate(0.0), 0.0);
     }
 }

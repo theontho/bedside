@@ -2214,19 +2214,19 @@ impl Mac {
             }
         }
         if let (Some(id), Some(mhz)) = (self.cpu_mhz_id, self.cpu_mhz_last) {
-            s.set_f(id, 1, mhz);
+            s.set_f(id, 1, super::parse::quantize_mhz(mhz));
         }
         if let (Some(id), Some(mhz)) = (self.cpu_e_mhz_id, self.cpu_e_mhz_last) {
-            s.set_f(id, 1, mhz);
+            s.set_f(id, 1, super::parse::quantize_mhz(mhz));
         }
         if let (Some(id), Some(mhz)) = (self.cpu_p_mhz_id, self.cpu_p_mhz_last) {
-            s.set_f(id, 1, mhz);
+            s.set_f(id, 1, super::parse::quantize_mhz(mhz));
         }
         if let (Some(id), Some(mhz)) = (self.cpu_s_mhz_id, self.cpu_s_mhz_last) {
-            s.set_f(id, 1, mhz);
+            s.set_f(id, 1, super::parse::quantize_mhz(mhz));
         }
         if let (Some(id), Some(clk)) = (self.gpu_clk_id, self.gpu_clk_last) {
-            s.set_f(id, 1, clk);
+            s.set_f(id, 1, super::parse::quantize_mhz(clk));
         }
         if let (Some(id), Some(u)) = (self.ane_u_id, self.ane_u_last) {
             s.set_f(id, 1, u);
@@ -2263,7 +2263,7 @@ impl Mac {
                 s.set(ids[1], v.round() as i64);
             }
             if let Some(v) = self.wifi_last[2] {
-                s.set_f(ids[2], 10, v);
+                s.set_f(ids[2], 10, super::parse::quantize_wifi_rate(v));
             }
         }
         if let (Some(id), Some(cca)) = (self.wifi_cca_id, self.wifi_cca_last) {
@@ -3114,22 +3114,18 @@ impl Mac {
     }
 
     fn read_wifi_slow(&mut self, reg: &mut Registry) {
-        let helper_w = self.wifi.latest();
-        let need_fallback =
-            helper_w.as_ref().is_none_or(|w| w.rssi.is_none() || w.noise.is_none() || w.tx_rate.is_none() || w.cca.is_none() || w.channel.is_empty());
-        let (cw_w, cw_ch) = if need_fallback {
-            match self.read_corewlan_wifi() {
-                Some((w, ch)) => (Some(w), ch),
-                None => (None, 0),
-            }
-        } else {
-            (None, 0)
+        // Try unprivileged CoreWLAN + IOReport CCA first so `macos-helper`
+        // does not spawn `/usr/bin/wdutil info` every 10 s when unprivileged
+        // Wi-Fi telemetry is already complete.
+        let (cw_w, cw_ch) = match self.read_corewlan_wifi() {
+            Some((w, ch)) => (Some(w), ch),
+            None => (None, 0),
         };
-        if helper_w.as_ref().is_some_and(|w| w.cca.is_some()) {
-            self.wifi.set_cca_channel(0);
-        } else if need_fallback {
-            self.wifi.set_cca_channel(cw_ch);
-        }
+        let cw_complete = cw_w.as_ref().is_some_and(|w| w.rssi.is_some() && w.noise.is_some() && w.tx_rate.is_some() && !w.channel.is_empty());
+        let need_helper_wifi = !cw_complete || (cw_ch > 0 && self.wifi.cca_unavailable());
+        self.wifi.set_need_wifi(need_helper_wifi);
+        self.wifi.set_cca_channel(cw_ch);
+        let helper_w = self.wifi.latest();
         let Some(w) = resolve_wifi(helper_w.as_ref(), cw_w.as_ref()) else {
             self.wifi_last = [None; 3];
             self.wifi_cca_last = None;

@@ -771,16 +771,19 @@ pub fn bench_sample(args: &Args) -> io::Result<()> {
     // Warm up any one-time CPU clock calibration (e.g. ARM64 cycle-to-ns)
     // before starting either wall or CPU benchmark timers.
     let _ = rusage_us();
-    let t0 = sys::mono_ns();
     let r0 = rusage_us();
+    let mut wall_ns = 0u64;
     for _ in 0..n {
-        std::thread::sleep(std::time::Duration::from_millis(pause));
+        if pause > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(pause));
+        }
         s.reset(reg.count(), sys::now());
+        let s0 = sys::mono_ns();
         col.sample(&mut reg, &mut s);
+        wall_ns += sys::mono_ns().saturating_sub(s0);
     }
-    let el = (sys::mono_ns() - t0).saturating_sub(n * pause * 1_000_000);
     let cpu = rusage_us() - r0;
-    let mut o = format!("{} series, {n} samples, avg {} us/sample wall, {} us/sample CPU\n", reg.count(), el / n / 1000, cpu / n as i64);
+    let mut o = format!("{} series, {n} samples, avg {} us/sample wall, {} us/sample CPU\n", reg.count(), wall_ns / n / 1000, cpu / n as i64);
     for (name, ns) in col.profile() {
         let _ = writeln!(o, "  {name:<9} {} us", ns / n / 1000);
     }

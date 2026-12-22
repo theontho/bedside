@@ -977,6 +977,11 @@ mod imp {
     /// and ends when the poller is dropped.
     pub struct WifiPoller {
         path: String,
+        /// Initial value for `WifiShared::need_wifi` when the thread starts.
+        /// Defaults to `true` so callers using `WifiPoller::new` directly poll
+        /// `W\n`; `Mac::read_wifi_slow` disables `W\n` when unprivileged
+        /// CoreWLAN + IOReport already supply complete Wi-Fi telemetry.
+        need_wifi_init: bool,
         shared: Option<std::sync::Arc<WifiShared>>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
@@ -991,6 +996,12 @@ mod imp {
         cca_channel: std::sync::atomic::AtomicI32,
         /// Latest unprivileged IOReport `(sampled_channel, cca_pct)` pair.
         last_cca: std::sync::Mutex<Option<(i32, i32)>>,
+        /// True once unprivileged `WifiCcaReader::open()` was attempted and returned `None`.
+        cca_unavailable: AtomicBool,
+        /// Whether the collector needs helper `W\n` (`wdutil info`) polling.
+        /// When `false`, the poller skips `W\n` (avoiding 360 root `wdutil`
+        /// spawns/hour) and uses cheap `V\n` pings for connection health.
+        need_wifi: AtomicBool,
         active: AtomicBool,
         stale: AtomicBool,
         stop: AtomicBool,
@@ -1002,7 +1013,7 @@ mod imp {
 
     impl WifiPoller {
         pub fn new(path: String) -> Self {
-            WifiPoller { path, shared: None, thread: None }
+            WifiPoller { path, need_wifi_init: true, shared: None, thread: None }
         }
 
         pub fn default_path() -> Self {
@@ -1011,7 +1022,7 @@ mod imp {
 
         fn ensure_started(&mut self) -> Option<&std::sync::Arc<WifiShared>> {
             if self.shared.is_none() {
-                let sh = std::sync::Arc::new(WifiShared::default());
+                let sh = std::sync::Arc::new(WifiShared { need_wifi: AtomicBool::new(self.need_wifi_init), ..Default::default() });
                 let (t, path) = (sh.clone(), self.path.clone());
                 let spawned = std::thread::Builder::new().name("helper-wifi".into()).spawn(move || {
                     let mut c = Client::new(path);
@@ -1021,7 +1032,12 @@ mod imp {
                     let mut stale_logged = false;
                     let mut caps_checked_gen: u64 = 0;
                     while !t.stop.load(Ordering::Relaxed) {
-                        let w = c.wifi();
+                        let w = if t.need_wifi.load(Ordering::Relaxed) {
+                            c.wifi()
+                        } else {
+                            let _ = c.ping();
+                            None
+                        };
                         let active = c.is_active();
                         t.active.store(active, Ordering::Relaxed);
                         if active && c.conn_gen() != caps_checked_gen {
@@ -1062,14 +1078,22 @@ mod imp {
                             if let Ok(mut lc) = t.last_cca.lock() {
                                 *lc = None;
                             }
+                            if ch <= 0 {
+                                t.cca_unavailable.store(false, Ordering::Relaxed);
+                            }
                         } else {
                             if !cca_tried {
                                 cca_tried = true;
                                 cca_reader = d::WifiCcaReader::open();
                             }
                             let val = cca_reader.as_mut().and_then(|r| r.read_cca(ch)).filter(|v| (0..=100).contains(v)).map(|v| (ch, v));
-                            if let Ok(mut lc) = t.last_cca.lock() {
-                                *lc = if t.cca_channel.load(Ordering::Relaxed) == ch { val } else { None };
+                            if t.cca_channel.load(Ordering::Relaxed) == ch {
+                                t.cca_unavailable.store(val.is_none(), Ordering::Relaxed);
+                                if let Ok(mut lc) = t.last_cca.lock() {
+                                    *lc = val;
+                                }
+                            } else if let Ok(mut lc) = t.last_cca.lock() {
+                                *lc = None;
                             }
                         }
                         // Also poll kernel TCP stats (`T`) every 30 s on the same helper connection.
@@ -1094,6 +1118,31 @@ mod imp {
             self.shared.as_ref()
         }
 
+        /// Control whether the poller asks the helper for `W\n` (`wdutil info`).
+        /// Set to `false` when unprivileged CoreWLAN + IOReport already supply
+        /// complete Wi-Fi metrics so `macos-helper` does not spawn `wdutil`.
+        pub fn set_need_wifi(&mut self, need: bool) {
+            self.need_wifi_init = need;
+            if let Some(sh) = &self.shared {
+                let prev = sh.need_wifi.swap(need, Ordering::Relaxed);
+                if !prev && need {
+                    if let Some(h) = &self.thread {
+                        h.thread().unpark();
+                    }
+                } else if prev
+                    && !need
+                    && let Ok(mut l) = sh.last.lock()
+                {
+                    *l = None;
+                }
+            }
+        }
+
+        /// True after unprivileged IOReport CCA failed to open on this host.
+        pub fn cca_unavailable(&self) -> bool {
+            self.shared.as_ref().is_some_and(|sh| sh.cca_unavailable.load(Ordering::Relaxed))
+        }
+
         /// The last reading (None before the first answer or without a
         /// helper); starts the thread on the first call.
         pub fn latest(&mut self) -> Option<WifiInfo> {
@@ -1109,6 +1158,7 @@ mod imp {
             let Some(sh) = self.ensure_started() else { return };
             let prev = sh.cca_channel.swap(ch, Ordering::Relaxed);
             if prev != ch {
+                sh.cca_unavailable.store(false, Ordering::Relaxed);
                 if let Ok(mut lc) = sh.last_cca.lock()
                     && lc.is_some_and(|(sampled_ch, _)| sampled_ch != ch)
                 {
@@ -2548,6 +2598,71 @@ Combined Power (CPU + GPU + ANE): 1466 mW
         assert!(p.is_active());
         assert!(!p.is_stale(), "stale flag must clear after internal reconnect to upgraded helper");
         assert_eq!(p.latest().and_then(|w| w.rssi), Some(-55));
+
+        drop(p);
+        let _ = h.join();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn wifi_poller_skips_w_until_needed() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = crate::store::TmpDir::new("hlpw0");
+        let sock = dir.0.join("h.sock");
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let w_calls = Arc::new(AtomicUsize::new(0));
+        let w_srv = w_calls.clone();
+
+        let h = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut r = BufReader::new(c.try_clone().unwrap());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if r.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                match line.trim() {
+                    "V" => {
+                        let _ = c.write_all(format!("ok {HELPER_VERSION}\n\n").as_bytes());
+                    }
+                    "C" => {
+                        let _ = c.write_all(format!("{HELPER_CAPS}\n\n").as_bytes());
+                    }
+                    "T" => {
+                        let _ = c.write_all(b"estab=4\nretrans=0\nactive=2\npassive=1\n\n");
+                    }
+                    "W" => {
+                        w_srv.fetch_add(1, Ordering::Relaxed);
+                        let _ = c.write_all(b"rssi=-58\nnoise=-90\ncca=9\n\n");
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let mut p = WifiPoller::new(sock.to_string_lossy().into_owned());
+        p.set_need_wifi(false);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while p.latest_tcp().is_none() && std::time::Instant::now() < until {
+            let _ = p.latest();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(p.is_active());
+        assert!(!p.is_stale());
+        assert_eq!(w_calls.load(Ordering::Relaxed), 0, "must not send W while need_wifi is false");
+        assert_eq!(p.latest(), None);
+
+        // Enabling need_wifi unparks the poller and fetches W on demand.
+        p.set_need_wifi(true);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while p.latest().is_none() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(w_calls.load(Ordering::Relaxed) >= 1);
+        assert_eq!(p.latest().and_then(|w| w.rssi), Some(-58));
 
         drop(p);
         let _ = h.join();
