@@ -46,7 +46,7 @@ fn core_summary_inner(st: &State, nc: usize, max_w: Option<usize>) -> crate::tui
         }
     }
     let ep = match (d.get("cpu.e"), d.get("cpu.p"), d.get("cpu.s")) {
-        (Some(e), Some(p), Some(su)) => sf!(48, "E {e:.0}% P {p:.0}% S {su:.0}% · "),
+        (Some(e), Some(p), Some(su)) => sf!(48, "E {e:.0}% S {su:.0}% P {p:.0}% · "),
         (Some(e), Some(p), None) => sf!(48, "E {e:.0}% P {p:.0}% · "),
         _ => sf!(48, ""),
     };

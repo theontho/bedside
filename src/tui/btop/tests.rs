@@ -1925,7 +1925,7 @@ fn mobile_graphs_are_tall_and_layout_is_clean() {
         }
     }
     let sum3 = core_summary_fit(&st, 10, 80);
-    assert!(sum3.contains("E 12%") && sum3.contains("P 34%") && sum3.contains("S 88%"), "{sum3}");
+    assert!(sum3.contains("E 12% S 88% P 34%"), "{sum3}");
     let mut wr = CoreWrap::new(80, &[(0, Some('E')), (6, Some('S')), (8, Some('P'))]);
     let mut seps = Vec::new();
     let mut tags = Vec::new();
